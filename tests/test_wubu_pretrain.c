@@ -4,6 +4,8 @@
 #include "wubu_space.h"
 #include "wubu_hive.h"
 #include "wubu_pretrain.h"
+#include "wubu_opt.h"
+#include "wubu_bench.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -413,6 +415,55 @@ static void test_end_to_end_v2(void)
     }
 }
 
+
+static void test_v3_optimizers_and_standards(void)
+{
+    printf("[v3] WuBuMath optimizers (HoloGrad, hclip, warmup-cosine) & standard benchmarks...\n");
+
+    /* 1. Holographic gradient decomposition exactness (HolographicOptimizer.lean) */
+    WuBuHoloGrad hg;
+    wubu_holo_zero(&hg, 1);
+    double exact_sum = 0.0;
+    double samples[8] = { 123.456789, -987.654321, 0.0001234, 3.1415926535, -6.2831853071, 42.0, -0.5, 19.75 };
+    for (int i = 0; i < 8; i++) {
+        wubu_holo_add(&hg, samples[i]);
+        exact_sum += samples[i];
+    }
+    double rec = wubu_holo_reconstruct(&hg);
+    CHECK(fabs(rec - exact_sum) < 1e-11, "HoloGrad exact conservation err=%.3e", fabs(rec - exact_sum));
+    CHECK(hg.r > -WUBU_PI - 1e-12 && hg.r <= WUBU_PI + 1e-12, "HoloGrad remainder in (-pi, pi]: %.4f", hg.r);
+
+    /* 2. Conformal-aware hyperbolic tangent-norm clipping (wubu_hclip.c) */
+    double x[4] = { 0.4, 0.3, 0.2, 0.1 };
+    double g[4] = { 10.0, -10.0, 5.0, -5.0 };
+    double r_norm_before = wubu_hclip_tangent(1.0, x, g, 4, 1.0);
+    double r_norm_after  = wubu_hclip_tangent(1.0, x, g, 4, 1.0);
+    CHECK(r_norm_before > 1.0 && fabs(r_norm_after - 1.0) < 1e-9,
+          "hclip tangent norm: before=%.4f after=%.6f", r_norm_before, r_norm_after);
+
+    /* 3. Warmup + cosine LR schedule (wubu_lr_schedule.c) */
+    double lr0   = wubu_lr_warmup_cosine(0, 10, 100, 0.1, 0.01);
+    double lr10  = wubu_lr_warmup_cosine(10, 10, 100, 0.1, 0.01);
+    double lr55  = wubu_lr_warmup_cosine(55, 10, 100, 0.1, 0.01);
+    double lr100 = wubu_lr_warmup_cosine(100, 10, 100, 0.1, 0.01);
+    CHECK(fabs(lr0 - 0.01) < 1e-9 && fabs(lr10 - 0.1) < 1e-9 && lr55 > 0.05 && lr55 < 0.06 && fabs(lr100 - 0.01) < 1e-9,
+          "warmup-cosine schedule: %.4f %.4f %.4f %.4f", lr0, lr10, lr55, lr100);
+
+    /* 4. Balanced Binary Tree Hierarchy gate: WuBu Poincare beats matched Euclidean at d=4 */
+    WuBuTreeBenchResult tb;
+    CHECK(wubu_bench_tree_hierarchy(5, 4, 220, &tb) == 0, "tree hierarchy benchmark ran");
+    CHECK(tb.wubu_d_avg < tb.euc_d_avg,
+          "WuBu Poincare lower D_avg than matched Euclidean: %.4f vs %.4f", tb.wubu_d_avg, tb.euc_d_avg);
+    CHECK(tb.wubu_map > tb.euc_map,
+          "WuBu Poincare higher mAP than matched Euclidean: %.4f vs %.4f", tb.wubu_map, tb.euc_map);
+
+    /* 5. TinyShakespeare sequence model smoke test (offline fallback or canonical) */
+    WuBuShakeBenchResult sb;
+    CHECK(wubu_bench_tinyshakespeare("data/tinyshakespeare.txt", 2, 12, &sb) == 0, "TinyShakespeare smoke ran");
+    CHECK(sb.wubu_params == sb.euc_params && sb.wubu_val_loss < 4.5 && sb.wubu_val_loss > 0.0,
+          "TinyShakespeare matched params=%zu val_loss=%.4f", sb.wubu_params, sb.wubu_val_loss);
+}
+
 int main(void)
 {
     test_level0_register();
@@ -420,7 +471,8 @@ int main(void)
     test_level2_space_and_fd_grads();
     test_level3_hive();
     test_end_to_end_v2();
+    test_v3_optimizers_and_standards();
 
-    printf("\n=== WuBuPreTrain v2 Test Summary: %d passed, %d failed ===\n", g_pass, g_fail);
+    printf("\n=== WuBuPreTrain v3 Test Summary: %d passed, %d failed ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

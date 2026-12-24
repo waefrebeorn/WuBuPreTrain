@@ -1,5 +1,6 @@
 CC      := gcc
 CFLAGS  := -std=c11 -O2 -Wall -Wextra -Werror -Iinclude -D_POSIX_C_SOURCE=200809L
+FASTFLG := -std=c11 -O3 -march=native -Wall -Wextra -Werror -Iinclude -D_POSIX_C_SOURCE=200809L
 LDFLAGS := -lm -lpthread
 
 SRCS := src/wubu_plato_key.c \
@@ -7,11 +8,13 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_tiling.c \
         src/wubu_space.c \
         src/wubu_hive.c \
-        src/wubu_pretrain.c
+        src/wubu_opt.c \
+        src/wubu_pretrain.c \
+        src/wubu_bench.c
 
 OBJS := $(SRCS:.c=.o)
 
-.PHONY: all test san demo clean
+.PHONY: all fast test san demo bench data clean
 
 all: wubu_pretrain test_wubu_pretrain
 
@@ -20,6 +23,11 @@ all: wubu_pretrain test_wubu_pretrain
 
 wubu_pretrain: $(OBJS) src/main.o
 	$(CC) $(CFLAGS) $(OBJS) src/main.o -o $@ $(LDFLAGS)
+
+wubu_pretrain_fast: $(SRCS) src/main.c
+	$(CC) $(FASTFLG) $(SRCS) src/main.c -o $@ $(LDFLAGS)
+
+fast: wubu_pretrain_fast
 
 test_wubu_pretrain: $(OBJS) tests/test_wubu_pretrain.o
 	$(CC) $(CFLAGS) $(OBJS) tests/test_wubu_pretrain.o -o $@ $(LDFLAGS)
@@ -34,5 +42,12 @@ san:
 demo: wubu_pretrain
 	./wubu_pretrain --demo
 
+data:
+	mkdir -p data
+	curl -sSL https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt -o data/tinyshakespeare.txt
+
+bench: wubu_pretrain_fast
+	./wubu_pretrain_fast --bench
+
 clean:
-	rm -f $(OBJS) src/main.o tests/test_wubu_pretrain.o wubu_pretrain test_wubu_pretrain test_wubu_pretrain_san *.ckpt
+	rm -f $(OBJS) src/main.o tests/test_wubu_pretrain.o wubu_pretrain wubu_pretrain_fast test_wubu_pretrain test_wubu_pretrain_san *.ckpt

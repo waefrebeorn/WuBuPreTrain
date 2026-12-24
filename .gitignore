@@ -1,5 +1,6 @@
 # Build artifacts
 wubu_pretrain
+wubu_pretrain_fast
 test_wubu_pretrain
 test_wubu_pretrain_san
 *.o
@@ -8,3 +9,6 @@ test_wubu_pretrain_san
 *.bin
 *.ckpt
 .DS_Store
+
+# Downloaded benchmark datasets (reproducible via 'make data')
+data/

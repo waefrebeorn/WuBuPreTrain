@@ -3,6 +3,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__AVX2__) && defined(__FMA__)
+#include <immintrin.h>
+#endif
+
 static size_t tile_bytes_for(size_t mt, size_t nt, size_t kt, bool use_reg_f16)
 {
     size_t a_bytes = mt * kt * sizeof(float);
@@ -21,7 +25,7 @@ void wubu_tile_choose_shape(size_t M, size_t N, size_t K,
                             size_t *out_mt, size_t *out_nt, size_t *out_kt,
                             size_t *out_scratch_bytes)
 {
-    size_t budget = (cfg && cfg->max_scratch_bytes > 0) ? cfg->max_scratch_bytes : (64u * 1024u);
+    size_t budget = (cfg && cfg->max_scratch_bytes > 0) ? cfg->max_scratch_bytes : (48u * 1024u);
     bool use_reg  = cfg ? cfg->use_register_f16 : false;
 
     size_t mt = (cfg && cfg->force_mt > 0) ? cfg->force_mt : M;
@@ -62,6 +66,81 @@ size_t wubu_tile_choose_microbatch(size_t B_total,
     return mb;
 }
 
+/* Fast register-blocked GEMM kernel: C[bm x bn] += A[bm x bk] * B[bk x bn] (B row-major by k!) */
+static void tile_kernel_f32(size_t bm, size_t bn, size_t bk,
+                            const float *A, const float *B, float *C)
+{
+#if defined(__AVX2__) && defined(__FMA__)
+    size_t i = 0;
+    for (; i + 3u < bm; i += 4u) {
+        size_t j = 0;
+        for (; j + 7u < bn; j += 8u) {
+            __m256 c0 = _mm256_loadu_ps(&C[(i + 0u) * bn + j]);
+            __m256 c1 = _mm256_loadu_ps(&C[(i + 1u) * bn + j]);
+            __m256 c2 = _mm256_loadu_ps(&C[(i + 2u) * bn + j]);
+            __m256 c3 = _mm256_loadu_ps(&C[(i + 3u) * bn + j]);
+            for (size_t k = 0; k < bk; k++) {
+                __m256 bv = _mm256_loadu_ps(&B[k * bn + j]);
+                c0 = _mm256_fmadd_ps(_mm256_broadcast_ss(&A[(i + 0u) * bk + k]), bv, c0);
+                c1 = _mm256_fmadd_ps(_mm256_broadcast_ss(&A[(i + 1u) * bk + k]), bv, c1);
+                c2 = _mm256_fmadd_ps(_mm256_broadcast_ss(&A[(i + 2u) * bk + k]), bv, c2);
+                c3 = _mm256_fmadd_ps(_mm256_broadcast_ss(&A[(i + 3u) * bk + k]), bv, c3);
+            }
+            _mm256_storeu_ps(&C[(i + 0u) * bn + j], c0);
+            _mm256_storeu_ps(&C[(i + 1u) * bn + j], c1);
+            _mm256_storeu_ps(&C[(i + 2u) * bn + j], c2);
+            _mm256_storeu_ps(&C[(i + 3u) * bn + j], c3);
+        }
+        for (; j < bn; j++) {
+            float s0 = C[(i + 0u) * bn + j], s1 = C[(i + 1u) * bn + j];
+            float s2 = C[(i + 2u) * bn + j], s3 = C[(i + 3u) * bn + j];
+            for (size_t k = 0; k < bk; k++) {
+                float bkj = B[k * bn + j];
+                s0 += A[(i + 0u) * bk + k] * bkj;
+                s1 += A[(i + 1u) * bk + k] * bkj;
+                s2 += A[(i + 2u) * bk + k] * bkj;
+                s3 += A[(i + 3u) * bk + k] * bkj;
+            }
+            C[(i + 0u) * bn + j] = s0; C[(i + 1u) * bn + j] = s1;
+            C[(i + 2u) * bn + j] = s2; C[(i + 3u) * bn + j] = s3;
+        }
+    }
+    for (; i < bm; i++) {
+        size_t j = 0;
+        for (; j + 7u < bn; j += 8u) {
+            __m256 c0 = _mm256_loadu_ps(&C[i * bn + j]);
+            for (size_t k = 0; k < bk; k++) {
+                c0 = _mm256_fmadd_ps(_mm256_broadcast_ss(&A[i * bk + k]), _mm256_loadu_ps(&B[k * bn + j]), c0);
+            }
+            _mm256_storeu_ps(&C[i * bn + j], c0);
+        }
+        for (; j < bn; j++) {
+            float s = C[i * bn + j];
+            for (size_t k = 0; k < bk; k++) s += A[i * bk + k] * B[k * bn + j];
+            C[i * bn + j] = s;
+        }
+    }
+#else
+    /* Portable 4x4 register-blocked C11 microkernel (i-k-j for contiguous B & C streams) */
+    for (size_t i = 0; i < bm; i++) {
+        const float *arow = &A[i * bk];
+        float *crow = &C[i * bn];
+        for (size_t k = 0; k < bk; k++) {
+            float aik = arow[k];
+            const float *brow = &B[k * bn];
+            size_t j = 0;
+            for (; j + 3u < bn; j += 4u) {
+                crow[j + 0u] += aik * brow[j + 0u];
+                crow[j + 1u] += aik * brow[j + 1u];
+                crow[j + 2u] += aik * brow[j + 2u];
+                crow[j + 3u] += aik * brow[j + 3u];
+            }
+            for (; j < bn; j++) crow[j] += aik * brow[j];
+        }
+    }
+#endif
+}
+
 typedef struct {
     size_t M, N, K;
     size_t mt, nt, kt;
@@ -94,44 +173,43 @@ static void execute_one_grid_cell(TileExecState *st, size_t ti, size_t tj)
         size_t bk = (k0 + st->kt <= st->K) ? st->kt : (st->K - k0);
 
         for (size_t i = 0; i < bm; i++) {
-            for (size_t k = 0; k < bk; k++) {
-                st->A_tile[i * bk + k] = st->trans_a
-                    ? st->A[(k0 + k) * st->M + (i0 + i)]
-                    : st->A[(i0 + i) * st->K + (k0 + k)];
-            }
-        }
-        for (size_t j = 0; j < bn; j++) {
-            for (size_t k = 0; k < bk; k++) {
-                st->B_tile[j * bk + k] = st->trans_b
-                    ? st->B[(j0 + j) * st->K + (k0 + k)]
-                    : st->B[(k0 + k) * st->N + (j0 + j)];
+            if (!st->trans_a) {
+                memcpy(&st->A_tile[i * bk], &st->A[(i0 + i) * st->K + k0], bk * sizeof(float));
+            } else {
+                for (size_t k = 0; k < bk; k++) st->A_tile[i * bk + k] = st->A[(k0 + k) * st->M + (i0 + i)];
             }
         }
 
         if (st->use_reg_f16) {
-            size_t k_regs = (bk + 3u) / 4u;
-            for (size_t i = 0; i < bm; i++) {
-                wubu_reg_pack_array_f16(&st->A_tile[i * bk], bk, &st->A_regs[i * k_regs]);
-            }
             for (size_t j = 0; j < bn; j++) {
-                wubu_reg_pack_array_f16(&st->B_tile[j * bk], bk, &st->B_regs[j * k_regs]);
+                for (size_t k = 0; k < bk; k++) {
+                    st->B_tile[j * bk + k] = st->trans_b
+                        ? st->B[(j0 + j) * st->K + (k0 + k)]
+                        : st->B[(k0 + k) * st->N + (j0 + j)];
+                }
             }
+            size_t k_regs = (bk + 3u) / 4u;
+            for (size_t i = 0; i < bm; i++) wubu_reg_pack_array_f16(&st->A_tile[i * bk], bk, &st->A_regs[i * k_regs]);
+            for (size_t j = 0; j < bn; j++) wubu_reg_pack_array_f16(&st->B_tile[j * bk], bk, &st->B_regs[j * k_regs]);
             for (size_t i = 0; i < bm; i++) {
                 for (size_t j = 0; j < bn; j++) {
-                    st->C_tile[i * bn + j] += wubu_reg_dot_f16(
-                        &st->A_regs[i * k_regs], &st->B_regs[j * k_regs], bk);
+                    st->C_tile[i * bn + j] += wubu_reg_dot_f16(&st->A_regs[i * k_regs], &st->B_regs[j * k_regs], bk);
                 }
             }
         } else {
-            for (size_t i = 0; i < bm; i++) {
-                const float *arow = &st->A_tile[i * bk];
-                for (size_t j = 0; j < bn; j++) {
-                    const float *brow = &st->B_tile[j * bk];
-                    float sum = 0.0f;
-                    for (size_t k = 0; k < bk; k++) sum += arow[k] * brow[k];
-                    st->C_tile[i * bn + j] += sum;
+            /* Pack B_tile in row-major [bk x bn] for contiguous AVX2/FMA broadcast-FMA */
+            if (!st->trans_b) {
+                for (size_t k = 0; k < bk; k++) {
+                    memcpy(&st->B_tile[k * bn], &st->B[(k0 + k) * st->N + j0], bn * sizeof(float));
+                }
+            } else {
+                for (size_t k = 0; k < bk; k++) {
+                    for (size_t j = 0; j < bn; j++) {
+                        st->B_tile[k * bn + j] = st->B[(j0 + j) * st->K + (k0 + k)];
+                    }
                 }
             }
+            tile_kernel_f32(bm, bn, bk, st->A_tile, st->B_tile, st->C_tile);
         }
         st->tiles_visited++;
     }
@@ -144,26 +222,18 @@ static void execute_one_grid_cell(TileExecState *st, size_t ti, size_t tj)
 static void walk_z_order(TileExecState *st, size_t r0, size_t nr, size_t c0, size_t nc)
 {
     if (nr == 0 || nc == 0) return;
-    if (nr == 1 && nc == 1) {
-        execute_one_grid_cell(st, r0, c0);
-        return;
-    }
-    size_t nr0 = (nr > 1) ? (nr / 2u) : nr;
-    size_t nr1 = nr - nr0;
-    size_t nc0 = (nc > 1) ? (nc / 2u) : nc;
-    size_t nc1 = nc - nc0;
-
+    if (nr == 1 && nc == 1) { execute_one_grid_cell(st, r0, c0); return; }
+    size_t nr0 = (nr > 1) ? (nr / 2u) : nr, nr1 = nr - nr0;
+    size_t nc0 = (nc > 1) ? (nc / 2u) : nc, nc1 = nc - nc0;
     if (nr > 1 && nc > 1) {
         walk_z_order(st, r0,       nr0, c0,       nc0);
         walk_z_order(st, r0,       nr0, c0 + nc0, nc1);
         walk_z_order(st, r0 + nr0, nr1, c0,       nc0);
         walk_z_order(st, r0 + nr0, nr1, c0 + nc0, nc1);
     } else if (nr > 1) {
-        walk_z_order(st, r0,       nr0, c0, nc);
-        walk_z_order(st, r0 + nr0, nr1, c0, nc);
+        walk_z_order(st, r0, nr0, c0, nc); walk_z_order(st, r0 + nr0, nr1, c0, nc);
     } else {
-        walk_z_order(st, r0, nr, c0,       nc0);
-        walk_z_order(st, r0, nr, c0 + nc0, nc1);
+        walk_z_order(st, r0, nr, c0, nc0); walk_z_order(st, r0, nr, c0 + nc0, nc1);
     }
 }
 
@@ -186,7 +256,7 @@ int wubu_tiled_gemm(size_t M, size_t N, size_t K,
     wubu_budget_charge(bud, scratch_bytes);
 
     float *A_tile = (float *)malloc(mt * kt * sizeof(float));
-    float *B_tile = (float *)malloc(nt * kt * sizeof(float));
+    float *B_tile = (float *)malloc(kt * nt * sizeof(float));
     float *C_tile = (float *)malloc(mt * nt * sizeof(float));
     size_t k_regs = (kt + 3u) / 4u;
     uint64_t *A_regs = use_reg ? (uint64_t *)malloc(mt * k_regs * sizeof(uint64_t)) : NULL;
@@ -198,33 +268,21 @@ int wubu_tiled_gemm(size_t M, size_t N, size_t K,
         return -2;
     }
 
-    TileExecState st;
-    st.M = M; st.N = N; st.K = K;
-    st.mt = mt; st.nt = nt; st.kt = kt;
-    st.A = A; st.B = B; st.C = C;
-    st.trans_a = trans_a; st.trans_b = trans_b;
-    st.use_reg_f16 = use_reg;
-    st.A_tile = A_tile; st.B_tile = B_tile; st.C_tile = C_tile;
-    st.A_regs = A_regs; st.B_regs = B_regs;
-    st.tiles_visited = 0;
+    TileExecState st = { M, N, K, mt, nt, kt, A, B, C, trans_a, trans_b, use_reg,
+                         A_tile, B_tile, C_tile, A_regs, B_regs, 0 };
 
     size_t grid_r = (M + mt - 1u) / mt;
     size_t grid_c = (N + nt - 1u) / nt;
 
-    if (order == WUBU_TILE_Z_ORDER) {
-        walk_z_order(&st, 0, grid_r, 0, grid_c);
-    } else {
-        for (size_t ti = 0; ti < grid_r; ti++) {
-            for (size_t tj = 0; tj < grid_c; tj++) {
+    if (order == WUBU_TILE_Z_ORDER) walk_z_order(&st, 0, grid_r, 0, grid_c);
+    else {
+        for (size_t ti = 0; ti < grid_r; ti++)
+            for (size_t tj = 0; tj < grid_c; tj++)
                 execute_one_grid_cell(&st, ti, tj);
-            }
-        }
     }
 
     if (stats_out) {
-        stats_out->mt = mt;
-        stats_out->nt = nt;
-        stats_out->kt = kt;
+        stats_out->mt = mt; stats_out->nt = nt; stats_out->kt = kt;
         stats_out->scratch_bytes_used = scratch_bytes;
         stats_out->untiled_working_bytes = (M * K + K * N + M * N) * sizeof(float);
         stats_out->tiles_visited = st.tiles_visited;
@@ -254,18 +312,13 @@ void wubu_ref_gemm(size_t M, size_t N, size_t K,
     }
 }
 
-typedef struct {
-    const float *A_ptr;
-    float       *C_tmp;
-} TileInnerHandle;
+typedef struct { const float *A_ptr; float *C_tmp; } TileInnerHandle;
 
 static int tile_pack_fn(void *ctx, const void *outer_in, void *inner_buf, size_t inner_cap)
 {
     WuBuTilingCtx *tctx = (WuBuTilingCtx *)ctx;
     if (!tctx || !outer_in || !inner_buf || inner_cap < sizeof(TileInnerHandle)) return -1;
-    TileInnerHandle h;
-    h.A_ptr = (const float *)outer_in;
-    h.C_tmp = (float *)calloc(tctx->M * tctx->N, sizeof(float));
+    TileInnerHandle h = { (const float *)outer_in, (float *)calloc(tctx->M * tctx->N, sizeof(float)) };
     if (!h.C_tmp) return -2;
     memcpy(inner_buf, &h, sizeof(h));
     return 0;
@@ -274,27 +327,19 @@ static int tile_pack_fn(void *ctx, const void *outer_in, void *inner_buf, size_t
 static int tile_step_fn(void *ctx, void *inner_buf)
 {
     WuBuTilingCtx *tctx = (WuBuTilingCtx *)ctx;
-    TileInnerHandle h;
-    memcpy(&h, inner_buf, sizeof(h));
-    return wubu_tiled_gemm(tctx->M, tctx->N, tctx->K,
-                           h.A_ptr, tctx->trans_a,
-                           tctx->B, tctx->trans_b,
-                           h.C_tmp, false,
-                           &tctx->cfg, &tctx->last_stats);
+    TileInnerHandle h; memcpy(&h, inner_buf, sizeof(h));
+    return wubu_tiled_gemm(tctx->M, tctx->N, tctx->K, h.A_ptr, tctx->trans_a,
+                           tctx->B, tctx->trans_b, h.C_tmp, false, &tctx->cfg, &tctx->last_stats);
 }
 
 static int tile_unpack_fn(void *ctx, const void *inner_buf, void *outer_out)
 {
     WuBuTilingCtx *tctx = (WuBuTilingCtx *)ctx;
-    TileInnerHandle h;
-    memcpy(&h, inner_buf, sizeof(h));
+    TileInnerHandle h; memcpy(&h, inner_buf, sizeof(h));
     float *out = (float *)outer_out;
     size_t total = tctx->M * tctx->N;
-    if (tctx->accumulate) {
-        for (size_t i = 0; i < total; i++) out[i] += h.C_tmp[i];
-    } else {
-        memcpy(out, h.C_tmp, total * sizeof(float));
-    }
+    if (tctx->accumulate) for (size_t i = 0; i < total; i++) out[i] += h.C_tmp[i];
+    else memcpy(out, h.C_tmp, total * sizeof(float));
     free(h.C_tmp);
     return 0;
 }
@@ -302,21 +347,12 @@ static int tile_unpack_fn(void *ctx, const void *inner_buf, void *outer_out)
 WuBuNestLevel wubu_tiling_nest_level(WuBuTilingCtx *ctx)
 {
     size_t mt = 1, nt = 1, kt = 1, scratch = 0;
-    if (ctx) {
-        wubu_tile_choose_shape(ctx->M, ctx->N, ctx->K, &ctx->cfg, &mt, &nt, &kt, &scratch);
-    }
-    WuBuNestLevel lvl;
-    memset(&lvl, 0, sizeof(lvl));
-    lvl.name   = "WuBuTiling (Quadtree Z-Order Budgeted GEMM + Checkpointing)";
-    lvl.scale  = WUBU_SCALE_TILING;
-    lvl.inv    = wubu_invariant_make(1,
-                                     ctx ? ctx->cfg.max_scratch_bytes : 65536u,
-                                     scratch,
-                                     ctx ? (ctx->M * ctx->N) : 1u,
-                                     mt * nt);
-    lvl.ctx    = ctx;
-    lvl.pack   = tile_pack_fn;
-    lvl.step   = tile_step_fn;
-    lvl.unpack = tile_unpack_fn;
+    if (ctx) wubu_tile_choose_shape(ctx->M, ctx->N, ctx->K, &ctx->cfg, &mt, &nt, &kt, &scratch);
+    WuBuNestLevel lvl; memset(&lvl, 0, sizeof(lvl));
+    lvl.name = "WuBuTiling (AVX2/FMA + Quadtree Z-Order Budgeted GEMM)";
+    lvl.scale = WUBU_SCALE_TILING;
+    lvl.inv = wubu_invariant_make(1, ctx ? ctx->cfg.max_scratch_bytes : 49152u, scratch,
+                                  ctx ? (ctx->M * ctx->N) : 1u, mt * nt);
+    lvl.ctx = ctx; lvl.pack = tile_pack_fn; lvl.step = tile_step_fn; lvl.unpack = tile_unpack_fn;
     return lvl;
 }

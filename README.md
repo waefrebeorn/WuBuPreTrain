@@ -1,43 +1,47 @@
-# ~ WuBuPreTrain ~ v2 (Plato's Key)
+# ~ WuBuPreTrain ~ (v3)
 
-**Pretraining all `~ WuBu ~` spaces under any compute budget by unifying `WuBuRegister`, `WuBuTiling`, `WuBuSpace`, and `WuBuHive` as four scales of nested data transformation — grounded directly in `WuBuMath`.**
+**Plato's Key in Ground-Up C11**: one recursive interface — `y = T_up(F_local(T_down(x)))` — unifying four scales of nested data transformation across CPU registers, L1 cache tiles, nested non-Euclidean hyperbolic manifolds, and an elastic multi-core compute hive.
 
-See [GAPS_FIXED.md](GAPS_FIXED.md) for the full v1 -> v2 engineering & mathematical audit.
-
----
-
-## The 4-Level Plato's Key Isomorphism (`y = T_up( F_local( T_down(x) ) )`)
-
-| Scale | Module | Grounded Repo | Key v2 Mechanics | Verification Gate |
-|---|---|---|---|---|
-| **Level 0** | `WuBuRegister` | [wubu-register-stacking](https://github.com/waefrebeorn/wubu-register-stacking) | Pure-integer bit-exact f16<->f32, 4x f16 & 8x int8/uint8 in uint64_t, `WuBuPackedMatrixF16`, 16-cell slot alignment | 65,536/65,536 f16 round-trip, 2x byte savings |
-| **Level 1** | `WuBuTiling` | [WuBuTiling](https://github.com/waefrebeorn/WuBuTiling) + `wb_budget.h` | Quadtree Z-order & row-major tiled GEMM, `WuBuNamedBudget`, micro-batch activation checkpointing | < 1e-5 vs untiled ref; peak working RAM strictly <= budget |
-| **Level 2** | `WuBuSpace` | [WuBuMath](https://github.com/waefrebeorn/WuBuMath) | Exact non-origin exp_x/log_x, closed-form Thomas gyration, parallel transport, Einstein midpoint, Mobius matvec & bias, Cayley SO(d) rotation, learnable curvatures c_i, Riemannian Adam | All axioms < 1e-12; ALL central FD grad checks < 1e-6; ||R^T R - I||_F ~ 2e-15 |
-| **Level 3** | `WuBuHive` | [WuBuHIVE](https://github.com/waefrebeorn/WuBuHIVE) | Linked block + skipfield + freelist + slot generation counters, O(1) elastic mid-training worker drop/join (W=4->3->4), Einstein sync, FNV-1a checksummed checkpoints | 0 pointer relocations; exact W=1 vs W=4 determinism |
+Zero third-party dependencies. Strictly portable `-std=c11 -O2 -Wall -Wextra -Werror` (`-lm -lpthread`), plus an optional native `make fast` (`-O3 -march=native`) AVX2+FMA fast path.
 
 ---
 
-## Build & Verification
+## The Four Scales of Plato's Key
 
-```sh
-make          # gcc -std=c11 -O2 -Wall -Wextra -Werror (-lm -lpthread, zero 3rd-party deps)
-make test     # 443 passed, 0 failed (includes central FD gradient proofs on all hyperbolic/SO(d) ops)
-make san      # 443 passed, 0 failed under -fsanitize=address,undefined (0 leaks, 0 UB)
-make demo     # 3 Spaces x 3 Compute Tiers with train + held-out validation splits
+| Level | Module | What It Nest-Transforms | Key v3 Capabilities |
+|---:|---|---|---|
+| **0** | `WuBuRegister` (`src/wubu_register.c`) | Values ↔ 64-bit registers | Exact IEEE-754 `f16`, `4×16` / `8×8` symmetric & asymmetric group quantization, `WuBuPackedMatrixF16` |
+| **1** | `WuBuTiling` (`src/wubu_tiling.c`) | Tensors ↔ L1 cache tiles | Quadtree Z-order & Row-Major tiling, **4×8 AVX2+FMA** + portable **4×4 C11** GEMM microkernels (**54.1 GFLOPS** single-core), `WuBuNamedBudget` |
+| **2** | `WuBuSpace` (`src/wubu_space.c`) | Representations ↔ Nested Poincaré Balls `B_{c_i}^{d_i}` | Exact `WuBuMath` geometry: closed-form Thomas gyration, non-origin `exp_x`/`log_x`, parallel transport, Klein-Poincaré Einstein midpoint, Cayley `SO(d)` rotations (`||R^T R - I||_F ~ 2e-15`), learnable curvatures, Riemannian Adam |
+| **3** | `WuBuHive` (`src/wubu_hive.c`) | Compute ↔ Multi-core workers | **Persistent `pthread` worker pool** (condvar epoch barrier), stable-address `WuBuHiveStore` with generation counters, O(1) live elastic worker drop/join, checkpointing |
+| **Opt** | `WuBuOpt` (`src/wubu_opt.c`) | Gradients & schedules | WaefreBeorn's `WuBuMath` primitives: `WuBuHoloGrad` (`g = q·2π + r`), conformal hyperbolic tangent clipping `wubu_hclip_tangent`, linear warmup + cosine LR `wubu_lr_warmup_cosine` |
+
+---
+
+## Headline CPU Benchmark Results (v3)
+
+Full methodology and tables in [`BENCHMARKS.md`](BENCHMARKS.md).
+
+- **Single-Core CPU GEMM (`WuBuTiling`)**: **54.10 GFLOPS** (`AVX2+FMA 4×8`, `512³` Z-order) — **8.9×** faster than portable C11 4×4 (`6.05 GFLOPS`).
+- **Balanced Binary Tree Hierarchy (Nickel & Kiela 2017 / Sala 2018, 127 nodes, 8,001 pairs, `d = 4`, 508 exact params)**:
+  - **WuBu Poincaré (`c = 0.543`)**: **`D_avg = 0.0263`**, **`mAP = 1.0000` (perfect)**, **`Spearman = 0.9932`** (75.4 ms on CPU)
+  - Parameter-Matched Euclidean: `D_avg = 0.1428`, `mAP = 0.8386`, `Spearman = 0.8607`
+  - **5.42× lower average distortion** at the exact same parameter count!
+- **Canonical TinyShakespeare (Karpathy `input.txt`, 1,115,394 bytes, 90/10 split, 4-core persistent hive, 12,609 exact params)**:
+  - **WuBu `16 × B_c^4` Nested Poincaré SSM**: **`val_loss = 1.9920`**, **`val_BPC = 2.8739`**, **`val_PPL = 7.33`** at **441,483 tok/s** (3.48 s for 1.536M tokens on CPU)
+  - Parameter-Matched Euclidean SSM: `val_loss = 1.9972`, `val_BPC = 2.8813`, `val_PPL = 7.37`
+- **Verification**: **452 / 452 tests passing** under both `make test` (`-std=c11 -O2 -Wall -Wextra -Werror`) and `make san` (ASan + UBSan: 0 leaks, 0 UB), including central finite-difference gradient checks `< 1e-6`.
+
+---
+
+## Quick Start
+
+```bash
+make all && make test        # Strict portable C11 build + 452 tests
+make san                     # AddressSanitizer + UndefinedBehaviorSanitizer
+make data                    # Fetch Karpathy's canonical tinyshakespeare.txt (gitignored)
+make fast && make bench      # Native AVX2+FMA build + full standard benchmark suite
+./wubu_pretrain_fast --demo  # 3 Spaces x 3 Compute Tiers (Tiny 32KB / Mid / 4-Core Hive)
 ```
 
----
-
-## Observed v2 Results (4-CPU Linux Box)
-
-| Space | Tier | Working RAM / Budget | Train Loss | Val Loss | Val Metric | Shell 0 / Shell 1 mean c*||x||^2 | Curvatures c0 -> c0', c1 -> c1' | ||R^T R - I||_F | Time |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Space A: Shakespeare** | Tiny (1W, 32KB, f16-reg) | 28,800 / 32,768 B | 3.5831 -> 1.6180 | 3.5810 -> 3.3458 | PPL 35.91 -> 28.38 | 0.292 / 0.764 | 0.618->0.652, 1.000->0.876 | 2.11e-15 | 488.4 ms |
-| **Space A: Shakespeare** | Mid (2W, 128KB, Z-order) | 109,344 / 131,072 B | 3.5831 -> 1.6174 | 3.5810 -> 3.3449 | PPL 35.91 -> 28.36 | 0.292 / 0.765 | 0.618->0.652, 1.000->0.876 | 2.90e-15 | 51.3 ms |
-| **Space A: Shakespeare** | Hive (4W, 256KB, Elastic) | 121,344 / 262,144 B | 3.5831 -> 1.6174 | 3.5810 -> 3.3449 | PPL 35.91 -> 28.36 | 0.292 / 0.765 | 0.618->0.652, 1.000->0.876 | 2.32e-15 | 34.6 ms |
-| **Space B: Goku 2D** | Tiny (1W, 32KB, f16-reg) | 26,688 / 32,768 B | 0.14095 -> 0.06679 | 0.14238 -> 0.06697 | PSNR 8.47 -> 11.74 dB | 0.002 / 0.006 | 0.618->0.564, 1.000->0.875 | 2.51e-15 | 273.4 ms |
-| **Space B: Goku 2D** | Mid (2W, 128KB, Z-order) | 67,200 / 131,072 B | 0.14095 -> 0.06679 | 0.14238 -> 0.06697 | PSNR 8.47 -> 11.74 dB | 0.002 / 0.006 | 0.618->0.564, 1.000->0.875 | 3.64e-15 | 28.2 ms |
-| **Space B: Goku 2D** | Hive (4W, 256KB, Elastic) | 52,992 / 262,144 B | 0.14095 -> 0.06679 | 0.14238 -> 0.06697 | PSNR 8.47 -> 11.74 dB | 0.002 / 0.006 | 0.618->0.564, 1.000->0.875 | 2.99e-15 | 26.6 ms |
-| **Space C: Joint** | Tiny (1W, 32KB, f16-reg) | 31,736 / 32,768 B | 4.1151 -> 2.2429 | 4.1244 -> 3.6488 | 11.5% val drop | 0.187 / 0.531 | 0.618->0.596, 1.000->0.882 | 2.99e-15 | 321.4 ms |
-| **Space C: Joint** | Mid (2W, 128KB, Z-order) | 100,608 / 131,072 B | 4.1151 -> 2.2425 | 4.1244 -> 3.6483 | 11.5% val drop | 0.188 / 0.532 | 0.618->0.596, 1.000->0.882 | 2.76e-15 | 27.6 ms |
-| **Space C: Joint** | Hive (4W, 256KB, Elastic) | 71,424 / 262,144 B | 4.1151 -> 2.2425 | 4.1244 -> 3.6483 | 11.5% val drop | 0.188 / 0.532 | 0.618->0.596, 1.000->0.882 | 2.80e-15 | 21.9 ms |
+See [`GAPS_FIXED.md`](GAPS_FIXED.md) for the v1→v2 mathematical audit trail and [`BENCHMARKS.md`](BENCHMARKS.md) for all v3 benchmark protocols and observed numbers.

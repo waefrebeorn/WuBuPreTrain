@@ -1,4 +1,5 @@
 #include "wubu_pretrain.h"
+#include "wubu_bench.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,7 +35,8 @@ static void print_result(const char *tier_label, const WuBuPretrainResult *r)
 
 int main(int argc, char **argv)
 {
-    bool run_demo = (argc == 1);
+    bool run_demo  = (argc == 1);
+    bool run_bench = false;
     int space_sel = -1;
     WuBuComputeTier tier = WUBU_TIER_HIVE;
     int override_workers = 0;
@@ -45,6 +47,7 @@ int main(int argc, char **argv)
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--demo") == 0) run_demo = true;
+        else if (strcmp(argv[i], "--bench") == 0) { run_bench = true; run_demo = false; }
         else if (strcmp(argv[i], "--space") == 0 && i + 1 < argc) {
             i++;
             if (strcmp(argv[i], "shakespeare") == 0) space_sel = WUBU_SPACE_SHAKESPEARE;
@@ -64,8 +67,10 @@ int main(int argc, char **argv)
         } else if (strcmp(argv[i], "--f16") == 0) override_f16 = 1;
     }
 
+    if (run_bench) return wubu_bench_run_all();
+
     printf("================================================================================\n");
-    printf("  ~ WuBuPreTrain v2 ~  Plato's Key (Exact WuBuMath + Elastic Hive + Checkpointing)\n");
+    printf("  ~ WuBuPreTrain v3 ~  Plato's Key (AVX2+FMA + Persistent Hive + WuBuMath)\n");
     printf("================================================================================\n");
 
     if (run_demo) {
