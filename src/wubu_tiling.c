@@ -34,23 +34,32 @@ void wubu_tile_choose_shape(size_t M, size_t N, size_t K,
     if (nt == 0) nt = 1;
     if (kt == 0) kt = 1;
 
-    /* Shrink largest dimension by half until scratch strictly fits budget. */
     while (tile_bytes_for(mt, nt, kt, use_reg) > budget && (mt > 1 || nt > 1 || kt > 1)) {
-        if (kt >= mt && kt >= nt && kt > 1) {
-            kt = (kt + 1u) / 2u;
-        } else if (mt >= nt && mt > 1) {
-            mt = (mt + 1u) / 2u;
-        } else if (nt > 1) {
-            nt = (nt + 1u) / 2u;
-        } else {
-            break;
-        }
+        if (kt >= mt && kt >= nt && kt > 1)      kt = (kt + 1u) / 2u;
+        else if (mt >= nt && mt > 1)             mt = (mt + 1u) / 2u;
+        else if (nt > 1)                         nt = (nt + 1u) / 2u;
+        else break;
     }
 
     if (out_mt) *out_mt = mt;
     if (out_nt) *out_nt = nt;
     if (out_kt) *out_kt = kt;
     if (out_scratch_bytes) *out_scratch_bytes = tile_bytes_for(mt, nt, kt, use_reg);
+}
+
+size_t wubu_tile_choose_microbatch(size_t B_total,
+                                   size_t act_bytes_per_sample,
+                                   size_t tile_scratch_budget,
+                                   size_t total_working_budget)
+{
+    if (B_total == 0) return 0;
+    if (act_bytes_per_sample == 0) return B_total;
+    if (total_working_budget <= tile_scratch_budget) return 1;
+    size_t avail = total_working_budget - tile_scratch_budget;
+    size_t mb = avail / act_bytes_per_sample;
+    if (mb < 1) mb = 1;
+    if (mb > B_total) mb = B_total;
+    return mb;
 }
 
 typedef struct {
@@ -77,7 +86,6 @@ static void execute_one_grid_cell(TileExecState *st, size_t ti, size_t tj)
     size_t bm = (i0 + st->mt <= st->M) ? st->mt : (st->M - i0);
     size_t bn = (j0 + st->nt <= st->N) ? st->nt : (st->N - j0);
 
-    /* Load existing C_tile */
     for (size_t i = 0; i < bm; i++) {
         memcpy(&st->C_tile[i * bn], &st->C[(i0 + i) * st->N + j0], bn * sizeof(float));
     }
@@ -85,25 +93,21 @@ static void execute_one_grid_cell(TileExecState *st, size_t ti, size_t tj)
     for (size_t k0 = 0; k0 < st->K; k0 += st->kt) {
         size_t bk = (k0 + st->kt <= st->K) ? st->kt : (st->K - k0);
 
-        /* T_down: pack A_tile [bm x bk] and B_tile [bn x bk] (row-major by n for dot) */
         for (size_t i = 0; i < bm; i++) {
             for (size_t k = 0; k < bk; k++) {
-                float aval = st->trans_a
+                st->A_tile[i * bk + k] = st->trans_a
                     ? st->A[(k0 + k) * st->M + (i0 + i)]
                     : st->A[(i0 + i) * st->K + (k0 + k)];
-                st->A_tile[i * bk + k] = aval;
             }
         }
         for (size_t j = 0; j < bn; j++) {
             for (size_t k = 0; k < bk; k++) {
-                float bval = st->trans_b
+                st->B_tile[j * bk + k] = st->trans_b
                     ? st->B[(j0 + j) * st->K + (k0 + k)]
                     : st->B[(k0 + k) * st->N + (j0 + j)];
-                st->B_tile[j * bk + k] = bval;
             }
         }
 
-        /* F_local: inner tile multiply */
         if (st->use_reg_f16) {
             size_t k_regs = (bk + 3u) / 4u;
             for (size_t i = 0; i < bm; i++) {
@@ -124,9 +128,7 @@ static void execute_one_grid_cell(TileExecState *st, size_t ti, size_t tj)
                 for (size_t j = 0; j < bn; j++) {
                     const float *brow = &st->B_tile[j * bk];
                     float sum = 0.0f;
-                    for (size_t k = 0; k < bk; k++) {
-                        sum += arow[k] * brow[k];
-                    }
+                    for (size_t k = 0; k < bk; k++) sum += arow[k] * brow[k];
                     st->C_tile[i * bn + j] += sum;
                 }
             }
@@ -134,13 +136,11 @@ static void execute_one_grid_cell(TileExecState *st, size_t ti, size_t tj)
         st->tiles_visited++;
     }
 
-    /* T_up: write back C_tile */
     for (size_t i = 0; i < bm; i++) {
         memcpy(&st->C[(i0 + i) * st->N + j0], &st->C_tile[i * bn], bn * sizeof(float));
     }
 }
 
-/* Quadtree Z-order walk over [r0, r0+nr) x [c0, c0+nc) tile grid (matches WuBuTiling). */
 static void walk_z_order(TileExecState *st, size_t r0, size_t nr, size_t c0, size_t nc)
 {
     if (nr == 0 || nc == 0) return;
@@ -175,15 +175,15 @@ int wubu_tiled_gemm(size_t M, size_t N, size_t K,
                     WuBuTileStats *stats_out)
 {
     if (!A || !B || !C || M == 0 || N == 0 || K == 0) return -1;
-
-    if (!accumulate) {
-        memset(C, 0, M * N * sizeof(float));
-    }
+    if (!accumulate) memset(C, 0, M * N * sizeof(float));
 
     size_t mt = 0, nt = 0, kt = 0, scratch_bytes = 0;
     wubu_tile_choose_shape(M, N, K, cfg, &mt, &nt, &kt, &scratch_bytes);
     bool use_reg = cfg ? cfg->use_register_f16 : false;
     WuBuTileOrder order = cfg ? cfg->order : WUBU_TILE_Z_ORDER;
+    WuBuNamedBudget *bud = cfg ? cfg->budget : NULL;
+
+    wubu_budget_charge(bud, scratch_bytes);
 
     float *A_tile = (float *)malloc(mt * kt * sizeof(float));
     float *B_tile = (float *)malloc(nt * kt * sizeof(float));
@@ -194,6 +194,7 @@ int wubu_tiled_gemm(size_t M, size_t N, size_t K,
 
     if (!A_tile || !B_tile || !C_tile || (use_reg && (!A_regs || !B_regs))) {
         free(A_tile); free(B_tile); free(C_tile); free(A_regs); free(B_regs);
+        wubu_budget_release(bud, scratch_bytes);
         return -2;
     }
 
@@ -229,11 +230,8 @@ int wubu_tiled_gemm(size_t M, size_t N, size_t K,
         stats_out->tiles_visited = st.tiles_visited;
     }
 
-    free(A_tile);
-    free(B_tile);
-    free(C_tile);
-    free(A_regs);
-    free(B_regs);
+    free(A_tile); free(B_tile); free(C_tile); free(A_regs); free(B_regs);
+    wubu_budget_release(bud, scratch_bytes);
     return 0;
 }
 
@@ -242,9 +240,7 @@ void wubu_ref_gemm(size_t M, size_t N, size_t K,
                    const float *B, bool trans_b,
                    float *C, bool accumulate)
 {
-    if (!accumulate) {
-        memset(C, 0, M * N * sizeof(float));
-    }
+    if (!accumulate) memset(C, 0, M * N * sizeof(float));
     for (size_t i = 0; i < M; i++) {
         for (size_t j = 0; j < N; j++) {
             float sum = 0.0f;
@@ -257,8 +253,6 @@ void wubu_ref_gemm(size_t M, size_t N, size_t K,
         }
     }
 }
-
-/* ---------------- Plato's Key Level-1 Adapter ---------------- */
 
 typedef struct {
     const float *A_ptr;
@@ -313,7 +307,7 @@ WuBuNestLevel wubu_tiling_nest_level(WuBuTilingCtx *ctx)
     }
     WuBuNestLevel lvl;
     memset(&lvl, 0, sizeof(lvl));
-    lvl.name   = "WuBuTiling (Quadtree Z-Order Budgeted GEMM)";
+    lvl.name   = "WuBuTiling (Quadtree Z-Order Budgeted GEMM + Checkpointing)";
     lvl.scale  = WUBU_SCALE_TILING;
     lvl.inv    = wubu_invariant_make(1,
                                      ctx ? ctx->cfg.max_scratch_bytes : 65536u,

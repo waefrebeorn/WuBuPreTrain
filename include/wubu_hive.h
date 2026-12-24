@@ -1,13 +1,13 @@
 /*
- * wubu_hive.h -- Level 3: WuBuHive (Stable-Address Substrate + Multi-Worker Compute Hive).
+ * wubu_hive.h -- Level 3: WuBuHive (Stable-Address Store + Elastic Multi-Worker Swarm).
  *
- * Unifies two aspects of WaefreBeorn's WuBuHIVE architecture:
- *   1. Stable-address storage (WuBuHiveStore): linked fixed-capacity blocks +
- *      1-byte skipfield + intrusive freelist. O(1) emit/drop; pointers never move.
- *   2. Multi-worker compute hive (WuBuComputeHive): pthread worker cells hosted
- *      inside a WuBuHiveStore, executing parallel tiled local steps and synchronizing
- *      via deterministic gradient averaging + hyperbolic tangent-space Frechet mean,
- *      with binary checkpoint/resume across arbitrary worker counts W = 1, 2, 4, ...
+ * Grounded in waefrebeorn/WuBuHIVE (wb_hive.h / wb_budget.h):
+ *   1. WuBuHiveStore: linked fixed-capacity blocks + 1-byte skipfield + freelist +
+ *      per-slot generation counters (O(1) emit/drop, stable pointers, zero relocation).
+ *   2. WuBuComputeHive: hosts ALL live worker cells directly inside WuBuHiveStore,
+ *      supports O(1) elastic mid-training worker drop & join without moving surviving
+ *      cells, deterministic ordered gradient aggregation, Einstein midpoint manifold
+ *      synchronization, and FNV-1a checksummed binary checkpoint/resume.
  */
 #ifndef WUBU_HIVE_H
 #define WUBU_HIVE_H
@@ -17,15 +17,14 @@
 #include <stdbool.h>
 #include "wubu_plato_key.h"
 
-/* ---------------- Part 1: WuBuHiveStore (stable-address block+skipfield+freelist) ---------------- */
-
 typedef struct WuBuHiveBlock {
-    unsigned char        *elems;      /* block_cap * elem_size inline storage */
-    uint8_t              *skip;       /* 0 = live, 1 = erased/free */
+    unsigned char        *elems;
+    uint8_t              *skip;
+    uint32_t             *gen;        /* per-slot generation counter (wb_hive.h) */
     size_t                cap;
-    size_t                bump;       /* high-water mark of never-used slots */
+    size_t                bump;
     size_t                live;
-    size_t                free_head;  /* SIZE_MAX if freelist empty */
+    size_t                free_head;
     struct WuBuHiveBlock *next;
 } WuBuHiveBlock;
 
@@ -42,28 +41,28 @@ typedef struct {
     size_t         index;
 } WuBuHiveIter;
 
-int   wubu_hive_store_init(WuBuHiveStore *h, size_t elem_size, size_t block_cap);
-void  wubu_hive_store_destroy(WuBuHiveStore *h);
-void *wubu_hive_emit(WuBuHiveStore *h);
-int   wubu_hive_drop(WuBuHiveStore *h, void *ptr);
-void *wubu_hive_first(const WuBuHiveStore *h, WuBuHiveIter *it);
-void *wubu_hive_next(const WuBuHiveStore *h, WuBuHiveIter *it);
+int      wubu_hive_store_init(WuBuHiveStore *h, size_t elem_size, size_t block_cap);
+void     wubu_hive_store_destroy(WuBuHiveStore *h);
+void    *wubu_hive_emit(WuBuHiveStore *h);
+int      wubu_hive_drop(WuBuHiveStore *h, void *ptr);
+uint32_t wubu_hive_slot_gen(const WuBuHiveStore *h, const void *ptr);
+void    *wubu_hive_first(const WuBuHiveStore *h, WuBuHiveIter *it);
+void    *wubu_hive_next(const WuBuHiveStore *h, WuBuHiveIter *it);
 
-/* ---------------- Part 2: WuBuComputeHive (pthread multi-worker swarm) ---------------- */
-
-typedef void (*wubu_hive_worker_fn)(int worker_id,
-                                    int num_workers,
+typedef void (*wubu_hive_worker_fn)(int worker_rank,
+                                    int active_workers,
                                     void *shared_ctx,
-                                    float *local_grad,
+                                    double *local_grad,
                                     size_t n_params,
                                     double *local_loss_out,
                                     size_t *local_samples_out);
 
 typedef struct {
-    int            num_workers;
+    int            active_workers;
+    int            next_worker_id;
     size_t         n_params;
-    WuBuHiveStore  cell_store;     /* Stable-address store of worker cells */
-    float         *agg_grad;       /* Deterministically aggregated gradient [n_params] */
+    WuBuHiveStore  cell_store;     /* Stable-address store hosting all live worker cells */
+    double        *agg_grad;       /* Deterministically aggregated gradient [n_params] */
     double         last_loss;
     size_t         last_samples;
     uint64_t       sync_rounds;
@@ -72,36 +71,35 @@ typedef struct {
 int  wubu_compute_hive_init(WuBuComputeHive *hive, int num_workers, size_t n_params);
 void wubu_compute_hive_destroy(WuBuComputeHive *hive);
 
-/* Run one parallel hive round across num_workers pthreads and deterministically
- * average local gradients in worker order 0..W-1. */
+/* Elastic O(1) worker join/drop mid-training via WuBuHiveStore freelist/skipfield */
+int  wubu_compute_hive_add_worker(WuBuComputeHive *hive);
+int  wubu_compute_hive_drop_worker(WuBuComputeHive *hive);
+
 int  wubu_compute_hive_step(WuBuComputeHive *hive,
                             wubu_hive_worker_fn worker_fn,
                             void *shared_ctx,
                             double *out_avg_loss);
 
-/* Hyperbolic tangent-space Frechet aggregation of W points x_0..x_{W-1} in B_c^d:
- *   mean = exp_0( (1/W) * sum_w log_0(x_w) )
- * Strictly preserves ball closure c * ||mean||^2 < 1. */
-void wubu_hive_frechet_mean(double c,
-                            const double *const *points,
-                            int num_points,
-                            double *out_mean,
-                            size_t d);
+/* Hyperbolic Einstein midpoint aggregation across W worker manifold points */
+void wubu_hive_einstein_sync(double c,
+                             const double *const *points,
+                             const double *weights,
+                             int num_points,
+                             double *out_mean,
+                             size_t d);
 
-/* Binary checkpoint save/load with magic header + FNV-1a checksum. */
 int  wubu_hive_checkpoint_save(const char *path,
                                uint32_t space_id,
                                uint64_t step,
-                               const float *params,
+                               const double *params,
                                size_t n_params);
 
 int  wubu_hive_checkpoint_load(const char *path,
                                uint32_t *out_space_id,
                                uint64_t *out_step,
-                               float *params,
+                               double *params,
                                size_t n_params);
 
-/* Plato's Key Level-3 context. */
 typedef struct {
     WuBuComputeHive    *hive;
     wubu_hive_worker_fn worker_fn;

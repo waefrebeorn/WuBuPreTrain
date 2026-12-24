@@ -5,8 +5,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* ---------------- Part 1: WuBuHiveStore (Block + Skipfield + Freelist) ---------------- */
-
 static size_t align_elem_size(size_t sz)
 {
     size_t min_sz = sizeof(size_t);
@@ -22,13 +20,12 @@ static WuBuHiveBlock *hive_block_new(size_t elem_size, size_t cap)
     if (!b) return NULL;
     b->elems = (unsigned char *)calloc(cap, elem_size);
     b->skip  = (uint8_t *)malloc(cap);
-    if (!b->elems || !b->skip) {
-        free(b->elems);
-        free(b->skip);
-        free(b);
+    b->gen   = (uint32_t *)calloc(cap, sizeof(uint32_t));
+    if (!b->elems || !b->skip || !b->gen) {
+        free(b->elems); free(b->skip); free(b->gen); free(b);
         return NULL;
     }
-    memset(b->skip, 1, cap); /* all slots start free/skipped */
+    memset(b->skip, 1, cap);
     b->cap       = cap;
     b->bump      = 0;
     b->live      = 0;
@@ -56,6 +53,7 @@ void wubu_hive_store_destroy(WuBuHiveStore *h)
         WuBuHiveBlock *nxt = b->next;
         free(b->elems);
         free(b->skip);
+        free(b->gen);
         free(b);
         b = nxt;
     }
@@ -76,6 +74,7 @@ void *wubu_hive_emit(WuBuHiveStore *h)
             memcpy(&next_free, slot, sizeof(size_t));
             b->free_head = next_free;
             b->skip[idx] = 0;
+            b->gen[idx]++;
             b->live++;
             h->total_live++;
             memset(slot, 0, h->elem_size);
@@ -85,6 +84,7 @@ void *wubu_hive_emit(WuBuHiveStore *h)
             size_t idx = b->bump++;
             unsigned char *slot = b->elems + idx * h->elem_size;
             b->skip[idx] = 0;
+            b->gen[idx]++;
             b->live++;
             h->total_live++;
             memset(slot, 0, h->elem_size);
@@ -101,6 +101,7 @@ void *wubu_hive_emit(WuBuHiveStore *h)
 
     size_t idx = nb->bump++;
     nb->skip[idx] = 0;
+    nb->gen[idx]++;
     nb->live++;
     h->total_live++;
     return nb->elems + idx * h->elem_size;
@@ -118,7 +119,7 @@ int wubu_hive_drop(WuBuHiveStore *h, void *ptr)
             size_t off = (size_t)(p - lo);
             if (off % h->elem_size != 0) return -2;
             size_t idx = off / h->elem_size;
-            if (b->skip[idx] != 0) return -3; /* double drop */
+            if (b->skip[idx] != 0) return -3;
             b->skip[idx] = 1;
             memcpy(p, &b->free_head, sizeof(size_t));
             b->free_head = idx;
@@ -131,24 +132,26 @@ int wubu_hive_drop(WuBuHiveStore *h, void *ptr)
     return -4;
 }
 
-static void *hive_advance(WuBuHiveIter *it)
+uint32_t wubu_hive_slot_gen(const WuBuHiveStore *h, const void *ptr)
 {
-    while (it->block) {
-        while (it->index < it->block->bump) {
-            size_t i = it->index++;
-            if (it->block->skip[i] == 0) {
-                return it->block->elems + i * 0; /* unused */
-            }
+    if (!h || !ptr) return 0;
+    const unsigned char *p = (const unsigned char *)ptr;
+    const WuBuHiveBlock *b = h->head;
+    while (b) {
+        const unsigned char *lo = b->elems;
+        const unsigned char *hi = b->elems + b->cap * h->elem_size;
+        if (p >= lo && p < hi) {
+            size_t off = (size_t)(p - lo);
+            if (off % h->elem_size != 0) return 0;
+            return b->gen[off / h->elem_size];
         }
-        it->block = it->block->next;
-        it->index = 0;
+        b = b->next;
     }
-    return NULL;
+    return 0;
 }
 
 void *wubu_hive_first(const WuBuHiveStore *h, WuBuHiveIter *it)
 {
-    (void)hive_advance;
     if (!h || !it) return NULL;
     it->block = h->head;
     it->index = 0;
@@ -171,14 +174,15 @@ void *wubu_hive_next(const WuBuHiveStore *h, WuBuHiveIter *it)
     return NULL;
 }
 
-/* ---------------- Part 2: WuBuComputeHive (Multi-Worker Swarm) ---------------- */
+/* ---------------- Elastic Multi-Worker Compute Hive ---------------- */
 
 typedef struct {
-    int                 worker_id;
-    int                 num_workers;
+    int                 stable_id;
+    int                 rank;
+    int                 active_workers;
     wubu_hive_worker_fn fn;
     void               *shared_ctx;
-    float              *local_grad;
+    double             *local_grad;
     size_t              n_params;
     double              local_loss;
     size_t              local_samples;
@@ -187,44 +191,67 @@ typedef struct {
 static void *hive_worker_trampoline(void *arg)
 {
     WuBuWorkerCell *cell = (WuBuWorkerCell *)arg;
-    memset(cell->local_grad, 0, cell->n_params * sizeof(float));
+    memset(cell->local_grad, 0, cell->n_params * sizeof(double));
     cell->local_loss    = 0.0;
     cell->local_samples = 0;
-    cell->fn(cell->worker_id, cell->num_workers, cell->shared_ctx,
+    cell->fn(cell->rank, cell->active_workers, cell->shared_ctx,
              cell->local_grad, cell->n_params,
              &cell->local_loss, &cell->local_samples);
     return NULL;
+}
+
+int wubu_compute_hive_add_worker(WuBuComputeHive *hive)
+{
+    if (!hive) return -1;
+    WuBuWorkerCell *cell = (WuBuWorkerCell *)wubu_hive_emit(&hive->cell_store);
+    if (!cell) return -2;
+    cell->stable_id  = hive->next_worker_id++;
+    cell->n_params   = hive->n_params;
+    cell->local_grad = (double *)calloc(hive->n_params, sizeof(double));
+    if (!cell->local_grad) {
+        wubu_hive_drop(&hive->cell_store, cell);
+        return -3;
+    }
+    hive->active_workers = (int)hive->cell_store.total_live;
+    return 0;
+}
+
+int wubu_compute_hive_drop_worker(WuBuComputeHive *hive)
+{
+    if (!hive || hive->cell_store.total_live <= 1u) return -1;
+    /* Drop the worker cell with the highest stable_id in O(1) via WuBuHiveStore */
+    WuBuWorkerCell *victim = NULL;
+    WuBuHiveIter it;
+    for (WuBuWorkerCell *c = (WuBuWorkerCell *)wubu_hive_first(&hive->cell_store, &it);
+         c != NULL;
+         c = (WuBuWorkerCell *)wubu_hive_next(&hive->cell_store, &it)) {
+        if (!victim || c->stable_id > victim->stable_id) victim = c;
+    }
+    if (!victim) return -2;
+    free(victim->local_grad);
+    victim->local_grad = NULL;
+    if (wubu_hive_drop(&hive->cell_store, victim) != 0) return -3;
+    hive->active_workers = (int)hive->cell_store.total_live;
+    return 0;
 }
 
 int wubu_compute_hive_init(WuBuComputeHive *hive, int num_workers, size_t n_params)
 {
     if (!hive || num_workers <= 0 || n_params == 0) return -1;
     memset(hive, 0, sizeof(*hive));
-    hive->num_workers = num_workers;
-    hive->n_params    = n_params;
+    hive->n_params = n_params;
 
-    if (wubu_hive_store_init(&hive->cell_store, sizeof(WuBuWorkerCell), (size_t)num_workers) != 0) {
-        return -2;
-    }
-    hive->agg_grad = (float *)calloc(n_params, sizeof(float));
+    size_t bcap = (num_workers < 8) ? 8u : (size_t)num_workers;
+    if (wubu_hive_store_init(&hive->cell_store, sizeof(WuBuWorkerCell), bcap) != 0) return -2;
+    hive->agg_grad = (double *)calloc(n_params, sizeof(double));
     if (!hive->agg_grad) {
         wubu_hive_store_destroy(&hive->cell_store);
         return -3;
     }
-
     for (int w = 0; w < num_workers; w++) {
-        WuBuWorkerCell *cell = (WuBuWorkerCell *)wubu_hive_emit(&hive->cell_store);
-        if (!cell) {
+        if (wubu_compute_hive_add_worker(hive) != 0) {
             wubu_compute_hive_destroy(hive);
             return -4;
-        }
-        cell->worker_id   = w;
-        cell->num_workers = num_workers;
-        cell->n_params    = n_params;
-        cell->local_grad  = (float *)calloc(n_params, sizeof(float));
-        if (!cell->local_grad) {
-            wubu_compute_hive_destroy(hive);
-            return -5;
         }
     }
     return 0;
@@ -250,106 +277,85 @@ int wubu_compute_hive_step(WuBuComputeHive *hive,
                            void *shared_ctx,
                            double *out_avg_loss)
 {
-    if (!hive || !worker_fn) return -1;
-    int W = hive->num_workers;
+    if (!hive || !worker_fn || hive->active_workers <= 0) return -1;
+    int W = hive->active_workers;
 
-    /* Collect stable cell pointers ordered by worker_id 0..W-1 for deterministic aggregation */
-    WuBuWorkerCell **ordered = (WuBuWorkerCell **)calloc((size_t)W, sizeof(WuBuWorkerCell *));
+    WuBuWorkerCell **cells = (WuBuWorkerCell **)calloc((size_t)W, sizeof(WuBuWorkerCell *));
     pthread_t *threads = (W > 1) ? (pthread_t *)calloc((size_t)W, sizeof(pthread_t)) : NULL;
-    if (!ordered || (W > 1 && !threads)) {
-        free(ordered);
-        free(threads);
-        return -2;
-    }
+    if (!cells || (W > 1 && !threads)) { free(cells); free(threads); return -2; }
 
+    int count = 0;
     WuBuHiveIter it;
     for (WuBuWorkerCell *c = (WuBuWorkerCell *)wubu_hive_first(&hive->cell_store, &it);
-         c != NULL;
+         c != NULL && count < W;
          c = (WuBuWorkerCell *)wubu_hive_next(&hive->cell_store, &it)) {
-        if (c->worker_id >= 0 && c->worker_id < W) {
-            c->fn         = worker_fn;
-            c->shared_ctx = shared_ctx;
-            ordered[c->worker_id] = c;
+        cells[count++] = c;
+    }
+    /* Sort by stable_id ascending for deterministic aggregation order */
+    for (int i = 0; i < count; i++) {
+        for (int j = i + 1; j < count; j++) {
+            if (cells[j]->stable_id < cells[i]->stable_id) {
+                WuBuWorkerCell *t = cells[i]; cells[i] = cells[j]; cells[j] = t;
+            }
         }
     }
+    for (int i = 0; i < count; i++) {
+        cells[i]->rank           = i;
+        cells[i]->active_workers = count;
+        cells[i]->fn             = worker_fn;
+        cells[i]->shared_ctx     = shared_ctx;
+    }
 
-    if (W == 1) {
-        hive_worker_trampoline(ordered[0]);
+    if (count == 1) {
+        hive_worker_trampoline(cells[0]);
     } else {
-        for (int w = 0; w < W; w++) {
-            if (pthread_create(&threads[w], NULL, hive_worker_trampoline, ordered[w]) != 0) {
+        for (int w = 0; w < count; w++) {
+            if (pthread_create(&threads[w], NULL, hive_worker_trampoline, cells[w]) != 0) {
                 for (int k = 0; k < w; k++) pthread_join(threads[k], NULL);
-                free(ordered);
-                free(threads);
+                free(cells); free(threads);
                 return -3;
             }
         }
-        for (int w = 0; w < W; w++) {
-            pthread_join(threads[w], NULL);
-        }
+        for (int w = 0; w < count; w++) pthread_join(threads[w], NULL);
     }
 
-    /* Deterministic ordered reduction across workers 0..W-1 */
-    memset(hive->agg_grad, 0, hive->n_params * sizeof(float));
+    memset(hive->agg_grad, 0, hive->n_params * sizeof(double));
     double total_loss = 0.0;
     size_t total_samples = 0;
 
-    for (int w = 0; w < W; w++) {
-        WuBuWorkerCell *c = ordered[w];
-        total_loss    += c->local_loss;
-        total_samples += c->local_samples;
+    for (int w = 0; w < count; w++) {
+        total_loss    += cells[w]->local_loss;
+        total_samples += cells[w]->local_samples;
         for (size_t i = 0; i < hive->n_params; i++) {
-            hive->agg_grad[i] += c->local_grad[i];
+            hive->agg_grad[i] += cells[w]->local_grad[i];
         }
     }
 
     if (total_samples > 0) {
-        float inv_s = 1.0f / (float)total_samples;
-        for (size_t i = 0; i < hive->n_params; i++) {
-            hive->agg_grad[i] *= inv_s;
-        }
-        hive->last_loss = total_loss / (double)total_samples;
+        double inv_s = 1.0 / (double)total_samples;
+        for (size_t i = 0; i < hive->n_params; i++) hive->agg_grad[i] *= inv_s;
+        hive->last_loss = total_loss * inv_s;
     } else {
         hive->last_loss = 0.0;
     }
     hive->last_samples = total_samples;
     hive->sync_rounds++;
-
     if (out_avg_loss) *out_avg_loss = hive->last_loss;
 
-    free(ordered);
+    free(cells);
     free(threads);
     return 0;
 }
 
-void wubu_hive_frechet_mean(double c,
-                            const double *const *points,
-                            int num_points,
-                            double *out_mean,
-                            size_t d)
+void wubu_hive_einstein_sync(double c,
+                             const double *const *points,
+                             const double *weights,
+                             int num_points,
+                             double *out_mean,
+                             size_t d)
 {
-    if (!points || num_points <= 0 || !out_mean || d == 0) return;
-    double *tan_acc = (double *)calloc(d, sizeof(double));
-    double *tan_tmp = (double *)calloc(d, sizeof(double));
-    if (!tan_acc || !tan_tmp) {
-        free(tan_acc);
-        free(tan_tmp);
-        return;
-    }
-    for (int w = 0; w < num_points; w++) {
-        wubu_log_map_zero(c, points[w], tan_tmp, d);
-        for (size_t i = 0; i < d; i++) tan_acc[i] += tan_tmp[i];
-    }
-    double inv_w = 1.0 / (double)num_points;
-    for (size_t i = 0; i < d; i++) tan_acc[i] *= inv_w;
-    wubu_exp_map_zero(c, tan_acc, out_mean, d);
-    wubu_ball_project(c, out_mean, d, WUBU_BALL_EPS);
-
-    free(tan_acc);
-    free(tan_tmp);
+    wubu_einstein_midpoint_poincare(c, points, weights, num_points, out_mean, d);
 }
-
-/* ---------------- Binary Checkpoint Save / Load ---------------- */
 
 static uint64_t fnv1a_64(const void *data, size_t len)
 {
@@ -363,19 +369,19 @@ static uint64_t fnv1a_64(const void *data, size_t len)
 }
 
 typedef struct {
-    char     magic[4];   /* "WUBU" */
-    uint32_t version;    /* 1 */
+    char     magic[4];
+    uint32_t version;
     uint32_t space_id;
     uint32_t reserved;
     uint64_t step;
     uint64_t n_params;
-    uint64_t checksum;   /* FNV-1a over params float bytes */
+    uint64_t checksum;
 } WuBuCkptHeader;
 
 int wubu_hive_checkpoint_save(const char *path,
                               uint32_t space_id,
                               uint64_t step,
-                              const float *params,
+                              const double *params,
                               size_t n_params)
 {
     if (!path || !params || n_params == 0) return -1;
@@ -383,16 +389,16 @@ int wubu_hive_checkpoint_save(const char *path,
     if (!fp) return -2;
 
     WuBuCkptHeader hdr;
-    memcpy(hdr.magic, "WUBU", 4);
-    hdr.version  = 1u;
+    memcpy(hdr.magic, "WUB2", 4);
+    hdr.version  = 2u;
     hdr.space_id = space_id;
     hdr.reserved = 0u;
     hdr.step     = step;
     hdr.n_params = (uint64_t)n_params;
-    hdr.checksum = fnv1a_64(params, n_params * sizeof(float));
+    hdr.checksum = fnv1a_64(params, n_params * sizeof(double));
 
     size_t w1 = fwrite(&hdr, sizeof(hdr), 1, fp);
-    size_t w2 = fwrite(params, sizeof(float), n_params, fp);
+    size_t w2 = fwrite(params, sizeof(double), n_params, fp);
     fclose(fp);
     return (w1 == 1 && w2 == n_params) ? 0 : -3;
 }
@@ -400,7 +406,7 @@ int wubu_hive_checkpoint_save(const char *path,
 int wubu_hive_checkpoint_load(const char *path,
                               uint32_t *out_space_id,
                               uint64_t *out_step,
-                              float *params,
+                              double *params,
                               size_t n_params)
 {
     if (!path || !params || n_params == 0) return -1;
@@ -409,25 +415,18 @@ int wubu_hive_checkpoint_load(const char *path,
 
     WuBuCkptHeader hdr;
     if (fread(&hdr, sizeof(hdr), 1, fp) != 1) { fclose(fp); return -3; }
-    if (memcmp(hdr.magic, "WUBU", 4) != 0 || hdr.version != 1u || hdr.n_params != (uint64_t)n_params) {
+    if (memcmp(hdr.magic, "WUB2", 4) != 0 || hdr.version != 2u || hdr.n_params != (uint64_t)n_params) {
         fclose(fp);
         return -4;
     }
-    if (fread(params, sizeof(float), n_params, fp) != n_params) {
-        fclose(fp);
-        return -5;
-    }
+    if (fread(params, sizeof(double), n_params, fp) != n_params) { fclose(fp); return -5; }
     fclose(fp);
 
-    if (fnv1a_64(params, n_params * sizeof(float)) != hdr.checksum) {
-        return -6;
-    }
+    if (fnv1a_64(params, n_params * sizeof(double)) != hdr.checksum) return -6;
     if (out_space_id) *out_space_id = hdr.space_id;
     if (out_step)     *out_step     = hdr.step;
     return 0;
 }
-
-/* ---------------- Plato's Key Level-3 Adapter ---------------- */
 
 static int hive_pack_fn(void *ctx, const void *outer_in, void *inner_buf, size_t inner_cap)
 {
@@ -453,21 +452,19 @@ static int hive_step_fn(void *ctx, void *inner_buf)
 static int hive_unpack_fn(void *ctx, const void *inner_buf, void *outer_out)
 {
     (void)ctx;
-    if (outer_out && inner_buf) {
-        memcpy(outer_out, inner_buf, sizeof(double));
-    }
+    if (outer_out && inner_buf) memcpy(outer_out, inner_buf, sizeof(double));
     return 0;
 }
 
 WuBuNestLevel wubu_hive_nest_level(WuBuHiveCtx *ctx)
 {
-    size_t w = (ctx && ctx->hive) ? (size_t)ctx->hive->num_workers : 1u;
+    size_t w = (ctx && ctx->hive) ? (size_t)ctx->hive->active_workers : 1u;
     size_t np = (ctx && ctx->hive) ? ctx->hive->n_params : 1u;
     WuBuNestLevel lvl;
     memset(&lvl, 0, sizeof(lvl));
-    lvl.name   = "WuBuHive (Stable-Address Multi-Worker Compute Swarm)";
+    lvl.name   = "WuBuHive (Elastic Stable-Address Multi-Worker Swarm)";
     lvl.scale  = WUBU_SCALE_HIVE;
-    lvl.inv    = wubu_invariant_make(3, np * sizeof(float) * (w + 1u), np * sizeof(float) * (w + 1u), np, w);
+    lvl.inv    = wubu_invariant_make(3, np * sizeof(double) * (w + 1u), np * sizeof(double) * (w + 1u), np, w);
     lvl.ctx    = ctx;
     lvl.pack   = hive_pack_fn;
     lvl.step   = hive_step_fn;

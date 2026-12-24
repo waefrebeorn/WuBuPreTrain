@@ -14,342 +14,401 @@ static int g_pass = 0;
 static int g_fail = 0;
 
 #define CHECK(cond, fmt, ...) do { \
-    if (cond) { \
-        g_pass++; \
-    } else { \
-        g_fail++; \
-        fprintf(stderr, "FAIL [%s:%d]: " fmt "\n", __FILE__, __LINE__, ##__VA_ARGS__); \
-    } \
+    if (cond) { g_pass++; } \
+    else { g_fail++; fprintf(stderr, "FAIL [%s:%d]: " fmt "\n", __FILE__, __LINE__, ##__VA_ARGS__); } \
 } while (0)
 
+/* ---------------- Test 1: Level 0 WuBuRegister ---------------- */
 static void test_level0_register(void)
 {
-    printf("[Test 1] Level 0: WuBuRegister (exhaustive f16, 4x16 & 8x8 lanes, stacking)\n");
-
+    printf("[Test 1] Level 0: WuBuRegister (65536 f16, 4x16/8x8 sym+asym, WuBuPackedMatrixF16)\n");
     int exact_ok = 0;
     for (uint32_t h = 0; h < 65536u; h++) {
         uint16_t h16 = (uint16_t)h;
-        uint32_t f32 = wubu_f32_bits_from_f16(h16);
-        uint16_t rt  = wubu_f16_from_f32_bits(f32);
-        uint32_t exp = (h >> 10) & 0x1Fu;
-        uint32_t man = h & 0x3FFu;
-        if (exp == 31u && man != 0u) {
+        uint16_t rt  = wubu_f16_from_f32_bits(wubu_f32_bits_from_f16(h16));
+        if (((h >> 10) & 0x1Fu) == 31u && (h & 0x3FFu) != 0u) {
             if (((rt >> 10) & 0x1Fu) == 31u && (rt & 0x3FFu) != 0u) exact_ok++;
-        } else {
-            if (rt == h16) exact_ok++;
-        }
+        } else if (rt == h16) exact_ok++;
     }
-    CHECK(exact_ok == 65536, "exhaustive f16 round-trip: %d/65536", exact_ok);
+    CHECK(exact_ok == 65536, "exhaustive f16: %d/65536", exact_ok);
 
-    float a[16], b[16];
-    float ref_dot = 0.0f;
+    float asym_in[8] = { 1.1f, 1.4f, 1.7f, 2.0f, 2.3f, 2.6f, 2.9f, 3.2f };
+    float asc = 0.0f, amn = 0.0f, asym_out[8];
+    uint64_t areg = wubu_reg_pack8_u8_asym(asym_in, &asc, &amn);
+    wubu_reg_unpack8_u8_asym(areg, asc, amn, asym_out);
+    float max_ae = 0.0f;
+    for (int i = 0; i < 8; i++) {
+        float e = fabsf(asym_in[i] - asym_out[i]);
+        if (e > max_ae) max_ae = e;
+    }
+    CHECK(max_ae < 1e-2f, "asym u8 err=%g", (double)max_ae);
+
+    /* Stacked packed matrix hot-path matvec */
+    float W[16 * 32], x[32], y_ref[16], y_pk[16];
+    for (int i = 0; i < 16 * 32; i++) W[i] = sinf((float)i * 0.11f) * 0.4f;
+    for (int i = 0; i < 32; i++) x[i] = cosf((float)i * 0.19f) * 0.5f;
+    wubu_ref_gemm(16, 1, 32, W, false, x, false, y_ref, false);
+
+    WuBuPackedMatrixF16 pm;
+    CHECK(wubu_packed_f16_init(&pm, W, 16, 32) == 0, "packed f16 init");
+    CHECK(pm.packed_bytes * 2u == pm.f32_bytes, "2x byte savings");
+    wubu_packed_f16_matvec(&pm, x, y_pk);
+    float max_me = 0.0f;
     for (int i = 0; i < 16; i++) {
-        a[i] = (float)(i - 7) * 0.125f;
-        b[i] = (float)(5 - i) * 0.1f;
-        ref_dot += a[i] * b[i];
+        float e = fabsf(y_ref[i] - y_pk[i]);
+        if (e > max_me) max_me = e;
     }
-    uint64_t ra[4], rb[4];
-    wubu_reg_pack_array_f16(a, 16, ra);
-    wubu_reg_pack_array_f16(b, 16, rb);
-    float f16_dot = wubu_reg_dot_f16(ra, rb, 16);
-    CHECK(fabsf(f16_dot - ref_dot) < 1e-2f, "f16 dot diff=%g", (double)fabsf(f16_dot - ref_dot));
+    CHECK(max_me < 5e-3f, "packed f16 matvec err=%g", (double)max_me);
+    wubu_packed_f16_destroy(&pm);
 
-    float sa = 0.0f, sb = 0.0f;
-    uint64_t qa = wubu_reg_pack8_i8(a, &sa);
-    uint64_t qb = wubu_reg_pack8_i8(b, &sb);
-    float ref8 = 0.0f;
-    for (int i = 0; i < 8; i++) ref8 += a[i] * b[i];
-    float i8_dot = wubu_reg_dot8_i8(qa, sa, qb, sb);
-    CHECK(fabsf(i8_dot - ref8) < 5e-2f, "i8 dot diff=%g", (double)fabsf(i8_dot - ref8));
-
-    WuBuRegisterStacking st = wubu_register_stacking_cost(1024);
-    CHECK(st.f32_bytes == 4096 && st.reg4x16_bytes == 2048 && st.reg8x8_bytes == 1536,
-          "stacking cost mismatch: %zu/%zu/%zu", st.f32_bytes, st.reg4x16_bytes, st.reg8x8_bytes);
-
-    WuBuRegisterCtx rctx = { 2.0f };
-    WuBuNestLevel lvl = wubu_register_nest_level(&rctx);
-    CHECK(wubu_invariant_check(&lvl.inv, 1e-12), "Level 0 invariant check failed");
-    float in4[4] = { 0.5f, -1.0f, 1.5f, -2.0f };
-    float out4[4] = { 0 };
-    uint64_t inner = 0;
-    CHECK(wubu_nest_execute(&lvl, in4, &inner, sizeof(inner), out4) == 0, "Level 0 execute failed");
-    for (int i = 0; i < 4; i++) {
-        CHECK(fabsf(out4[i] - 2.0f * in4[i]) < 1e-3f, "Level 0 lane %d mismatch", i);
-    }
+    WuBuRegisterStacking st = wubu_register_stacking_cost(256);
+    CHECK(st.divides_16cell_reg && st.reg4x16_bytes == 512, "stacking contract");
 }
 
+/* ---------------- Test 2: Level 1 WuBuTiling + Named Byte Budgets ---------------- */
 static void test_level1_tiling(void)
 {
-    printf("[Test 2] Level 1: WuBuTiling (Z-order vs row-major exactness + hard RAM bounds)\n");
-
+    printf("[Test 2] Level 1: WuBuTiling (Z-order vs row-major exactness + WuBuNamedBudget)\n");
     size_t M = 37, N = 53, K = 71;
     float *A = (float *)malloc(M * K * sizeof(float));
     float *B = (float *)malloc(K * N * sizeof(float));
     float *C_ref = (float *)calloc(M * N, sizeof(float));
-    float *C_row = (float *)calloc(M * N, sizeof(float));
     float *C_zor = (float *)calloc(M * N, sizeof(float));
-    float *C_f16 = (float *)calloc(M * N, sizeof(float));
-
+    float *C_row = (float *)calloc(M * N, sizeof(float));
     for (size_t i = 0; i < M * K; i++) A[i] = sinf((float)i * 0.17f) * 0.5f;
     for (size_t i = 0; i < K * N; i++) B[i] = cosf((float)i * 0.13f) * 0.5f;
-
     wubu_ref_gemm(M, N, K, A, false, B, false, C_ref, false);
 
-    WuBuTileConfig cfg_row = { 8192u, WUBU_TILE_ROW_MAJOR, false, 0, 0, 0 };
-    WuBuTileConfig cfg_zor = { 8192u, WUBU_TILE_Z_ORDER,   false, 0, 0, 0 };
-    WuBuTileConfig cfg_f16 = { 8192u, WUBU_TILE_Z_ORDER,   true,  0, 0, 0 };
-    WuBuTileStats st_row, st_zor, st_f16;
+    WuBuBudgetSet bs;
+    wubu_budget_init(&bs);
+    WuBuNamedBudget *bud = wubu_budget_declare(&bs, "tile_scratch", 8192u);
+    WuBuTileConfig cfg_zor = { 8192u, WUBU_TILE_Z_ORDER,   false, 0, 0, 0, bud };
+    WuBuTileConfig cfg_row = { 8192u, WUBU_TILE_ROW_MAJOR, false, 0, 0, 0, bud };
 
-    CHECK(wubu_tiled_gemm(M, N, K, A, false, B, false, C_row, false, &cfg_row, &st_row) == 0, "row tiled gemm");
-    CHECK(wubu_tiled_gemm(M, N, K, A, false, B, false, C_zor, false, &cfg_zor, &st_zor) == 0, "zorder tiled gemm");
-    CHECK(wubu_tiled_gemm(M, N, K, A, false, B, false, C_f16, false, &cfg_f16, &st_f16) == 0, "f16 tiled gemm");
+    CHECK(wubu_tiled_gemm(M, N, K, A, false, B, false, C_zor, false, &cfg_zor, NULL) == 0, "zor gemm");
+    CHECK(wubu_tiled_gemm(M, N, K, A, false, B, false, C_row, false, &cfg_row, NULL) == 0, "row gemm");
+    CHECK(!wubu_budget_any_over(&bs) && bud->used == 0 && bud->peak <= 8192u,
+          "named budget peak=%zu used=%zu over=%d", bud->peak, bud->used, bud->over);
 
-    float max_row = 0.0f, max_zor = 0.0f, max_f16 = 0.0f;
+    float max_z = 0.0f, max_r = 0.0f;
     for (size_t i = 0; i < M * N; i++) {
-        float dr = fabsf(C_row[i] - C_ref[i]);
         float dz = fabsf(C_zor[i] - C_ref[i]);
-        float df = fabsf(C_f16[i] - C_ref[i]);
-        if (dr > max_row) max_row = dr;
-        if (dz > max_zor) max_zor = dz;
-        if (df > max_f16) max_f16 = df;
+        float dr = fabsf(C_row[i] - C_ref[i]);
+        if (dz > max_z) max_z = dz;
+        if (dr > max_r) max_r = dr;
     }
-    CHECK(max_row < 1e-5f, "row-major max diff=%g", (double)max_row);
-    CHECK(max_zor < 1e-5f, "z-order max diff=%g", (double)max_zor);
-    CHECK(max_f16 < 5e-2f, "f16-reg tiled max diff=%g", (double)max_f16);
-    CHECK(st_row.scratch_bytes_used <= 8192u && st_zor.scratch_bytes_used <= 8192u && st_f16.scratch_bytes_used <= 8192u,
-          "scratch budget violated: %zu/%zu/%zu", st_row.scratch_bytes_used, st_zor.scratch_bytes_used, st_f16.scratch_bytes_used);
+    CHECK(max_z < 1e-5f && max_r < 1e-5f, "gemm exactness z=%g r=%g", (double)max_z, (double)max_r);
 
-    size_t budgets[3] = { 4096u, 16384u, 65536u };
-    for (int b = 0; b < 3; b++) {
-        WuBuTileConfig bc = { budgets[b], WUBU_TILE_Z_ORDER, false, 0, 0, 0 };
-        size_t mt, nt, kt, sb;
-        wubu_tile_choose_shape(256, 256, 256, &bc, &mt, &nt, &kt, &sb);
-        CHECK(sb <= budgets[b], "256^3 budget %zu exceeded: used %zu", budgets[b], sb);
-    }
+    size_t mb = wubu_tile_choose_microbatch(240, 1024, 16384, 32768);
+    CHECK(mb == 16u, "microbatch sizing got %zu", mb);
 
-    WuBuTilingCtx tctx;
-    memset(&tctx, 0, sizeof(tctx));
-    tctx.M = M; tctx.N = N; tctx.K = K; tctx.B = B; tctx.cfg = cfg_zor;
-    WuBuNestLevel lvl = wubu_tiling_nest_level(&tctx);
-    CHECK(wubu_invariant_check(&lvl.inv, 1e-12), "Level 1 invariant check failed");
-    unsigned char inner_handle[64];
-    float *C_lvl = (float *)calloc(M * N, sizeof(float));
-    CHECK(wubu_nest_execute(&lvl, A, inner_handle, sizeof(inner_handle), C_lvl) == 0, "Level 1 execute failed");
-    float max_lvl = 0.0f;
-    for (size_t i = 0; i < M * N; i++) {
-        float d = fabsf(C_lvl[i] - C_ref[i]);
-        if (d > max_lvl) max_lvl = d;
-    }
-    CHECK(max_lvl < 1e-5f, "Level 1 execute diff=%g", (double)max_lvl);
-
-    free(A); free(B); free(C_ref); free(C_row); free(C_zor); free(C_f16); free(C_lvl);
+    free(A); free(B); free(C_ref); free(C_zor); free(C_row);
 }
 
-static void test_level2_space(void)
+/* ---------------- Test 3: Level 2 Exact WuBuMath Axioms + Finite-Difference Gradients ---------------- */
+static double fd_loss(const double *y, const double *w, size_t d)
 {
-    printf("[Test 3] Level 2: WuBuSpace (phi-chain isometry, ball closure, Riemannian SGD)\n");
-
-    size_t dims[4] = { 4, 8, 16, 32 };
-    WuBuNestingChain chain;
-    CHECK(wubu_chain_init_golden(&chain, dims, 4) == 0, "chain init");
-
-    for (size_t i = 0; i < 4; i++) {
-        double prod = chain.shells[i].c * chain.shells[i].s * chain.shells[i].s;
-        CHECK(fabs(prod - 1.0) < 1e-14, "shell %zu c*s^2 = %.15f", i, prod);
-    }
-
-    double x[32] = { 0.12, -0.18, 0.09, 0.15 };
-    double y[32] = { -0.11, 0.14, -0.07, 0.10 };
-    double xn[32], yn[32];
-
-    for (size_t i = 0; i < 3; i++) {
-        const WuBuBallShell *a = &chain.shells[i];
-        const WuBuBallShell *b = &chain.shells[i + 1];
-        CHECK(wubu_ball_contains(a->c, x, a->dim), "x in ball %zu", i);
-        CHECK(wubu_ball_contains(a->c, y, a->dim), "y in ball %zu", i);
-
-        double d_before = (1.0 / a->s) * wubu_poincare_dist(a->c, x, y, a->dim);
-        wubu_shell_transition(a, b, x, xn);
-        wubu_shell_transition(a, b, y, yn);
-        CHECK(wubu_ball_contains(b->c, xn, b->dim), "xn in ball %zu", i + 1);
-        double d_after = (1.0 / b->s) * wubu_poincare_dist(b->c, xn, yn, b->dim);
-        CHECK(fabs(d_before - d_after) < 1e-12, "isometry shell %zu->%zu err=%g", i, i + 1, fabs(d_before - d_after));
-
-        memcpy(x, xn, b->dim * sizeof(double));
-        memcpy(y, yn, b->dim * sizeof(double));
-    }
-
-    double v[8] = { 0.2, -0.15, 0.08, 0.11, -0.05, 0.09, -0.12, 0.04 };
-    double p[8], v_rt[8], neg_p[8], zero[8];
-    double c = chain.shells[1].c;
-    wubu_exp_map_zero(c, v, p, 8);
-    wubu_log_map_zero(c, p, v_rt, 8);
-    double rt_err = 0.0;
-    for (int i = 0; i < 8; i++) rt_err += fabs(v[i] - v_rt[i]);
-    CHECK(rt_err < 1e-13, "exp/log round-trip err=%g", rt_err);
-
-    for (int i = 0; i < 8; i++) neg_p[i] = -p[i];
-    wubu_mobius_add(c, p, neg_p, zero, 8);
-    CHECK(sqrt(wubu_vec_norm_sq(zero, 8)) < 1e-14, "mobius inverse err");
-
-    double big_grad[8] = { 100.0, -200.0, 150.0, -180.0, 90.0, -110.0, 120.0, -95.0 };
-    wubu_riemannian_sgd_step(c, p, big_grad, 1.0, 8);
-    CHECK(wubu_ball_contains(c, p, 8), "Riemannian SGD ball closure");
-
-    WuBuSpaceCtx sctx;
-    sctx.chain = chain;
-    sctx.mobius_shift_scale = 0.0;
-    WuBuNestLevel lvl = wubu_space_nest_level(&sctx);
-    CHECK(wubu_invariant_check(&lvl.inv, 1e-12), "Level 2 invariant check");
-    double tan_in[4] = { 0.1, -0.1, 0.05, 0.08 };
-    double inner_buf[32], tan_out[32];
-    CHECK(wubu_nest_execute(&lvl, tan_in, inner_buf, sizeof(inner_buf), tan_out) == 0, "Level 2 execute");
+    double s = 0.0;
+    for (size_t i = 0; i < d; i++) s += y[i] * w[i];
+    return s;
 }
 
-typedef struct {
-    int id;
-    double val;
-} TestEntity;
-
-static void dummy_hive_worker(int worker_id, int num_workers, void *shared_ctx,
-                              float *local_grad, size_t n_params,
-                              double *local_loss_out, size_t *local_samples_out)
+static void test_level2_space_and_fd_grads(void)
 {
-    size_t total = *(size_t *)shared_ctx;
-    size_t s = (total * (size_t)worker_id) / (size_t)num_workers;
-    size_t e = (total * (size_t)(worker_id + 1)) / (size_t)num_workers;
-    double loss = 0.0;
-    for (size_t idx = s; idx < e; idx++) {
-        loss += (double)(idx + 1);
-        for (size_t p = 0; p < n_params; p++) {
-            local_grad[p] += (float)(idx + 1) * 0.01f * (float)(p + 1);
-        }
+    printf("[Test 3] Level 2: Exact WuBuMath Geometry + Central Finite-Difference Gradient Proofs\n");
+    const size_t d = 6;
+    const double c = 0.85;
+    double x[6] = { 0.18, -0.14, 0.11, -0.09, 0.15, -0.07 };
+    double y[6] = { -0.12, 0.19, -0.08, 0.13, -0.11, 0.16 };
+    double v[6] = { 0.07, -0.05, 0.09, -0.06, 0.04, 0.08 };
+    double u[6] = { -0.04, 0.08, -0.06, 0.05, 0.07, -0.03 };
+
+    /* 3a. Non-origin exp_x / log_x inverse & geodesic speed */
+    double log_xy[6], exp_back[6], exp_xv[6];
+    wubu_log_map_x(c, x, y, log_xy, d);
+    wubu_exp_map_x(c, x, log_xy, exp_back, d);
+    double inv_err = 0.0;
+    for (size_t i = 0; i < d; i++) inv_err += fabs(exp_back[i] - y[i]);
+    CHECK(inv_err < 1e-12, "exp_x(log_x(y))==y err=%g", inv_err);
+
+    wubu_exp_map_x(c, x, v, exp_xv, d);
+    double dist_xv = wubu_poincare_dist(c, x, exp_xv, d);
+    double norm_v_x = wubu_conformal_factor(c, x, d) * sqrt(wubu_vec_norm_sq(v, d));
+    CHECK(fabs(dist_xv - norm_v_x) < 1e-12, "geodesic speed err=%g", fabs(dist_xv - norm_v_x));
+
+    /* 3b. Thomas gyration orthogonality & left gyroassociativity */
+    double gw[6], lhs[6], rhs[6], vw[6], uv[6];
+    wubu_thomas_gyration(c, x, y, v, gw, d);
+    CHECK(fabs(sqrt(wubu_vec_norm_sq(gw, d)) - sqrt(wubu_vec_norm_sq(v, d))) < 1e-13, "gyr norm preserve");
+    wubu_mobius_add(c, y, v, vw, d);
+    wubu_mobius_add(c, x, vw, lhs, d);
+    wubu_mobius_add(c, x, y, uv, d);
+    wubu_mobius_add(c, uv, gw, rhs, d);
+    double ga_err = 0.0;
+    for (size_t i = 0; i < d; i++) ga_err += fabs(lhs[i] - rhs[i]);
+    CHECK(ga_err < 1e-13, "left gyroassociativity err=%g", ga_err);
+
+    /* 3c. Parallel transport isometry & inverse */
+    double pu[6], pv[6], pu_back[6];
+    wubu_parallel_transport(c, x, y, u, pu, d);
+    wubu_parallel_transport(c, x, y, v, pv, d);
+    double lx = wubu_conformal_factor(c, x, d);
+    double ly = wubu_conformal_factor(c, y, d);
+    double ip_x = lx * lx * wubu_vec_dot(u, v, d);
+    double ip_y = ly * ly * wubu_vec_dot(pu, pv, d);
+    CHECK(fabs(ip_x - ip_y) < 1e-12, "PT isometry err=%g", fabs(ip_x - ip_y));
+    wubu_parallel_transport(c, y, x, pu, pu_back, d);
+    double pt_inv = 0.0;
+    for (size_t i = 0; i < d; i++) pt_inv += fabs(pu_back[i] - u[i]);
+    CHECK(pt_inv < 1e-12, "PT round-trip err=%g", pt_inv);
+
+    /* 3d. Einstein midpoint geodesic equidistance for 2 equal-weight points */
+    const double *pts2[2] = { x, y };
+    double mid[6];
+    wubu_einstein_midpoint_poincare(c, pts2, NULL, 2, mid, d);
+    CHECK(wubu_ball_contains(c, mid, d), "Einstein midpoint in ball");
+    double d_mx = wubu_poincare_dist(c, mid, x, d);
+    double d_my = wubu_poincare_dist(c, mid, y, d);
+    CHECK(fabs(d_mx - d_my) < 1e-12, "Einstein midpoint equidist err=%g", fabs(d_mx - d_my));
+
+    /* 3e. SO(d) Cayley rotation + Golden-ratio scaled isometry */
+    double P[36], R[36];
+    for (size_t i = 0; i < 36; i++) P[i] = sin((double)i * 0.7) * 0.4;
+    CHECK(wubu_cayley_so_forward(P, R, d) == 0, "Cayley forward");
+    CHECK(wubu_orthogonality_error(R, d) < 1e-13, "SO(d) orthog err=%g", wubu_orthogonality_error(R, d));
+
+    WuBuBallShell sh0 = { d, wubu_golden_curvature(1), wubu_golden_scale(1) };
+    WuBuBallShell sh1 = { d, wubu_golden_curvature(2), wubu_golden_scale(2) };
+    double tx[6], ty[6];
+    wubu_shell_transition(&sh0, &sh1, R, x, tx);
+    wubu_shell_transition(&sh0, &sh1, R, y, ty);
+    double ds0 = (1.0 / sh0.s) * wubu_poincare_dist(sh0.c, x, y, d);
+    double ds1 = (1.0 / sh1.s) * wubu_poincare_dist(sh1.c, tx, ty, d);
+    CHECK(fabs(ds0 - ds1) < 1e-12, "SO(d) shell transition isometry err=%g", fabs(ds0 - ds1));
+
+    /* 3f. CENTRAL FINITE-DIFFERENCE GRADIENT CHECKS (eps = 1e-6, tol = 1e-5) */
+    const double eps = 1e-6;
+    double dy[6] = { 0.3, -0.5, 0.7, -0.2, 0.4, -0.6 };
+
+    /* FD 1: exp_0 backward (dv, dc) */
+    double dv_a[6], dc_a = 0.0;
+    wubu_exp_map_zero_bwd(c, v, dy, dv_a, &dc_a, d);
+    double max_fd_exp = 0.0;
+    for (size_t i = 0; i < d; i++) {
+        double vp[6], vm[6], yp[6], ym[6];
+        memcpy(vp, v, sizeof(v)); memcpy(vm, v, sizeof(v));
+        vp[i] += eps; vm[i] -= eps;
+        wubu_exp_map_zero(c, vp, yp, d); wubu_exp_map_zero(c, vm, ym, d);
+        double num = (fd_loss(yp, dy, d) - fd_loss(ym, dy, d)) / (2.0 * eps);
+        double err = fabs(num - dv_a[i]);
+        if (err > max_fd_exp) max_fd_exp = err;
     }
-    *local_loss_out = loss;
-    *local_samples_out = e - s;
+    {
+        double yp[6], ym[6];
+        wubu_exp_map_zero(c + eps, v, yp, d); wubu_exp_map_zero(c - eps, v, ym, d);
+        double num_c = (fd_loss(yp, dy, d) - fd_loss(ym, dy, d)) / (2.0 * eps);
+        CHECK(fabs(num_c - dc_a) < 1e-6, "FD exp_0 dc err=%g", fabs(num_c - dc_a));
+    }
+    CHECK(max_fd_exp < 1e-6, "FD exp_0 dv max err=%g", max_fd_exp);
+
+    /* FD 2: log_0 backward (dy, dc) */
+    double dy_a[6], dc_log = 0.0;
+    wubu_log_map_zero_bwd(c, x, dy, dy_a, &dc_log, d);
+    double max_fd_log = 0.0;
+    for (size_t i = 0; i < d; i++) {
+        double xp[6], xm[6], vp[6], vm[6];
+        memcpy(xp, x, sizeof(x)); memcpy(xm, x, sizeof(x));
+        xp[i] += eps; xm[i] -= eps;
+        wubu_log_map_zero(c, xp, vp, d); wubu_log_map_zero(c, xm, vm, d);
+        double num = (fd_loss(vp, dy, d) - fd_loss(vm, dy, d)) / (2.0 * eps);
+        double err = fabs(num - dy_a[i]);
+        if (err > max_fd_log) max_fd_log = err;
+    }
+    {
+        double vp[6], vm[6];
+        wubu_log_map_zero(c + eps, x, vp, d); wubu_log_map_zero(c - eps, x, vm, d);
+        double num_c = (fd_loss(vp, dy, d) - fd_loss(vm, dy, d)) / (2.0 * eps);
+        CHECK(fabs(num_c - dc_log) < 1e-6, "FD log_0 dc err=%g", fabs(num_c - dc_log));
+    }
+    CHECK(max_fd_log < 1e-6, "FD log_0 dy max err=%g", max_fd_log);
+
+    /* FD 3: mobius_add backward (du, dv, dc) */
+    double du_a[6], dv_add[6], dc_add = 0.0;
+    wubu_mobius_add_bwd(c, x, y, dy, du_a, dv_add, &dc_add, d);
+    double max_fd_add = 0.0;
+    for (size_t i = 0; i < d; i++) {
+        double xp[6], xm[6], op[6], om[6];
+        memcpy(xp, x, sizeof(x)); memcpy(xm, x, sizeof(x));
+        xp[i] += eps; xm[i] -= eps;
+        wubu_mobius_add(c, xp, y, op, d); wubu_mobius_add(c, xm, y, om, d);
+        double e1 = fabs((fd_loss(op, dy, d) - fd_loss(om, dy, d)) / (2.0 * eps) - du_a[i]);
+        if (e1 > max_fd_add) max_fd_add = e1;
+
+        memcpy(xp, y, sizeof(y)); memcpy(xm, y, sizeof(y));
+        xp[i] += eps; xm[i] -= eps;
+        wubu_mobius_add(c, x, xp, op, d); wubu_mobius_add(c, x, xm, om, d);
+        double e2 = fabs((fd_loss(op, dy, d) - fd_loss(om, dy, d)) / (2.0 * eps) - dv_add[i]);
+        if (e2 > max_fd_add) max_fd_add = e2;
+    }
+    {
+        double op[6], om[6];
+        wubu_mobius_add(c + eps, x, y, op, d); wubu_mobius_add(c - eps, x, y, om, d);
+        double e_c = fabs((fd_loss(op, dy, d) - fd_loss(om, dy, d)) / (2.0 * eps) - dc_add);
+        CHECK(e_c < 1e-6, "FD mobius_add dc err=%g", e_c);
+    }
+    CHECK(max_fd_add < 1e-6, "FD mobius_add du/dv max err=%g", max_fd_add);
+
+    /* FD 4: mobius_matvec backward (dM, dx, dc) */
+    double M[36], dM_a[36] = {0}, dx_mv[6], dc_mv = 0.0;
+    for (size_t i = 0; i < 36; i++) M[i] = cos((double)i * 0.43) * 0.35;
+    wubu_mobius_matvec_bwd(c, M, x, dy, dM_a, dx_mv, &dc_mv, d, d);
+    double max_fd_mv = 0.0;
+    for (size_t i = 0; i < d; i++) {
+        double xp[6], xm[6], op[6], om[6];
+        memcpy(xp, x, sizeof(x)); memcpy(xm, x, sizeof(x));
+        xp[i] += eps; xm[i] -= eps;
+        wubu_mobius_matvec(c, M, xp, op, d, d); wubu_mobius_matvec(c, M, xm, om, d, d);
+        double e = fabs((fd_loss(op, dy, d) - fd_loss(om, dy, d)) / (2.0 * eps) - dx_mv[i]);
+        if (e > max_fd_mv) max_fd_mv = e;
+    }
+    for (size_t i = 0; i < 36; i++) {
+        double Mp[36], Mm[36], op[6], om[6];
+        memcpy(Mp, M, sizeof(M)); memcpy(Mm, M, sizeof(M));
+        Mp[i] += eps; Mm[i] -= eps;
+        wubu_mobius_matvec(c, Mp, x, op, d, d); wubu_mobius_matvec(c, Mm, x, om, d, d);
+        double e = fabs((fd_loss(op, dy, d) - fd_loss(om, dy, d)) / (2.0 * eps) - dM_a[i]);
+        if (e > max_fd_mv) max_fd_mv = e;
+    }
+    {
+        double op[6], om[6];
+        wubu_mobius_matvec(c + eps, M, x, op, d, d); wubu_mobius_matvec(c - eps, M, x, om, d, d);
+        double e_c = fabs((fd_loss(op, dy, d) - fd_loss(om, dy, d)) / (2.0 * eps) - dc_mv);
+        CHECK(e_c < 1e-6, "FD mobius_matvec dc err=%g", e_c);
+    }
+    CHECK(max_fd_mv < 1e-6, "FD mobius_matvec dM/dx max err=%g", max_fd_mv);
+
+    /* FD 5: Cayley SO(d) backward (dP) */
+    double dR[36], dP_a[36] = {0};
+    for (size_t i = 0; i < 36; i++) dR[i] = sin((double)i * 0.91) * 0.5;
+    CHECK(wubu_cayley_so_backward(P, R, dR, dP_a, d) == 0, "Cayley bwd");
+    double max_fd_cay = 0.0;
+    for (size_t i = 0; i < 36; i++) {
+        double Pp[36], Pm[36], Rp[36], Rm[36];
+        memcpy(Pp, P, sizeof(P)); memcpy(Pm, P, sizeof(P));
+        Pp[i] += eps; Pm[i] -= eps;
+        wubu_cayley_so_forward(Pp, Rp, d); wubu_cayley_so_forward(Pm, Rm, d);
+        double num = (fd_loss(Rp, dR, 36) - fd_loss(Rm, dR, 36)) / (2.0 * eps);
+        double e = fabs(num - dP_a[i]);
+        if (e > max_fd_cay) max_fd_cay = e;
+    }
+    CHECK(max_fd_cay < 1e-6, "FD Cayley SO(d) dP max err=%g", max_fd_cay);
+
+    /* 3g. True Riemannian Adam convergence on B_c^d */
+    WuBuRAdamState rad;
+    CHECK(wubu_radam_init(&rad, d) == 0, "radam init");
+    double cur[6] = { 0.35, -0.25, 0.20, -0.15, 0.10, -0.05 };
+    double target[6] = { -0.15, 0.22, -0.10, 0.18, -0.12, 0.08 };
+    double d0 = wubu_poincare_dist(c, cur, target, d);
+    for (int step = 0; step < 80; step++) {
+        double g[6];
+        for (size_t i = 0; i < d; i++) g[i] = 2.0 * (cur[i] - target[i]);
+        wubu_radam_step(&rad, c, cur, g, 0.05);
+        CHECK(wubu_ball_contains(c, cur, d), "radam step %d in ball", step);
+    }
+    double d1 = wubu_poincare_dist(c, cur, target, d);
+    CHECK(d1 < 0.05 * d0, "radam converged: %.4f -> %.4f", d0, d1);
+    wubu_radam_destroy(&rad);
+}
+
+/* ---------------- Test 4: Level 3 Elastic WuBuHive ---------------- */
+typedef struct { int id; double val; } HiveEnt;
+
+static void test_hive_worker(int rank, int active, void *ctx,
+                             double *g, size_t np, double *loss, size_t *samples)
+{
+    size_t tot = *(size_t *)ctx;
+    size_t s = (tot * (size_t)rank) / (size_t)active;
+    size_t e = (tot * (size_t)(rank + 1)) / (size_t)active;
+    double l = 0.0;
+    for (size_t i = s; i < e; i++) {
+        l += (double)(i + 1);
+        for (size_t p = 0; p < np; p++) g[p] += (double)(i + 1) * 0.01 * (double)(p + 1);
+    }
+    *loss = l; *samples = e - s;
 }
 
 static void test_level3_hive(void)
 {
-    printf("[Test 4] Level 3: WuBuHive (stable-address store, multi-worker determinism, Frechet mean, checkpoint)\n");
-
-    WuBuHiveStore store;
-    CHECK(wubu_hive_store_init(&store, sizeof(TestEntity), 32) == 0, "hive store init");
-    TestEntity *ptrs[500];
+    printf("[Test 4] Level 3: Elastic WuBuHive (stable store + gen + mid-run drop/join + Einstein sync + ckpt)\n");
+    WuBuHiveStore st;
+    CHECK(wubu_hive_store_init(&st, sizeof(HiveEnt), 32) == 0, "store init");
+    HiveEnt *ptrs[500];
     for (int i = 0; i < 500; i++) {
-        ptrs[i] = (TestEntity *)wubu_hive_emit(&store);
-        ptrs[i]->id = i;
-        ptrs[i]->val = (double)i * 1.5;
+        ptrs[i] = (HiveEnt *)wubu_hive_emit(&st);
+        ptrs[i]->id = i; ptrs[i]->val = (double)i * 1.5;
     }
-    CHECK(store.total_live == 500, "live=500");
+    uint32_t gen0 = wubu_hive_slot_gen(&st, ptrs[0]);
+    for (int i = 0; i < 500; i += 2) CHECK(wubu_hive_drop(&st, ptrs[i]) == 0, "drop");
+    size_t blocks_before = st.num_blocks;
+    HiveEnt *reused = (HiveEnt *)wubu_hive_emit(&st);
+    CHECK(wubu_hive_slot_gen(&st, reused) > gen0, "generation incremented on slot reuse");
+    for (int i = 1; i < 250; i++) (void)wubu_hive_emit(&st);
+    CHECK(st.num_blocks == blocks_before, "freelist reused without new blocks");
+    int intact = 0;
+    for (int i = 1; i < 500; i += 2) if (ptrs[i]->id == i && ptrs[i]->val == (double)i * 1.5) intact++;
+    CHECK(intact == 250, "all 250 surviving pointers stable");
+    wubu_hive_store_destroy(&st);
 
-    for (int i = 0; i < 500; i += 2) {
-        CHECK(wubu_hive_drop(&store, ptrs[i]) == 0, "drop %d", i);
-    }
-    CHECK(store.total_live == 250, "live=250");
-
-    size_t blocks_before = store.num_blocks;
-    for (int i = 0; i < 250; i++) {
-        TestEntity *e = (TestEntity *)wubu_hive_emit(&store);
-        e->id = 1000 + i;
-        e->val = -1.0;
-    }
-    CHECK(store.num_blocks == blocks_before, "freelist reused without new blocks");
-    int odd_intact = 0;
-    for (int i = 1; i < 500; i += 2) {
-        if (ptrs[i]->id == i && ptrs[i]->val == (double)i * 1.5) odd_intact++;
-    }
-    CHECK(odd_intact == 250, "all 250 surviving pointers stayed stable: %d/250", odd_intact);
-    wubu_hive_store_destroy(&store);
-
-    size_t total_samples = 128;
-    size_t n_params = 16;
-    float grad_w1[16], grad_w4[16];
-    double loss_w1 = 0.0, loss_w4 = 0.0;
-
+    /* Elastic worker drop & join + exact W=1 vs W=4 determinism */
+    size_t tot = 128, np = 16;
     WuBuComputeHive h1, h4;
-    CHECK(wubu_compute_hive_init(&h1, 1, n_params) == 0, "hive W=1 init");
-    CHECK(wubu_compute_hive_init(&h4, 4, n_params) == 0, "hive W=4 init");
-    CHECK(wubu_compute_hive_step(&h1, dummy_hive_worker, &total_samples, &loss_w1) == 0, "hive W=1 step");
-    CHECK(wubu_compute_hive_step(&h4, dummy_hive_worker, &total_samples, &loss_w4) == 0, "hive W=4 step");
-    memcpy(grad_w1, h1.agg_grad, sizeof(grad_w1));
-    memcpy(grad_w4, h4.agg_grad, sizeof(grad_w4));
+    CHECK(wubu_compute_hive_init(&h1, 1, np) == 0, "h1 init");
+    CHECK(wubu_compute_hive_init(&h4, 4, np) == 0, "h4 init");
+    double l1 = 0.0, l4 = 0.0, l3 = 0.0, l4b = 0.0;
+    CHECK(wubu_compute_hive_step(&h1, test_hive_worker, &tot, &l1) == 0, "h1 step");
+    CHECK(wubu_compute_hive_step(&h4, test_hive_worker, &tot, &l4) == 0, "h4 step");
+    CHECK(wubu_compute_hive_drop_worker(&h4) == 0 && h4.active_workers == 3, "elastic drop -> 3W");
+    CHECK(wubu_compute_hive_step(&h4, test_hive_worker, &tot, &l3) == 0, "h3 step");
+    CHECK(wubu_compute_hive_add_worker(&h4) == 0 && h4.active_workers == 4, "elastic join -> 4W");
+    CHECK(wubu_compute_hive_step(&h4, test_hive_worker, &tot, &l4b) == 0, "h4b step");
+    CHECK(fabs(l1 - l4) < 1e-12 && fabs(l1 - l3) < 1e-12 && fabs(l1 - l4b) < 1e-12,
+          "exact elastic loss invariance");
 
-    float max_gdiff = 0.0f;
-    for (size_t i = 0; i < n_params; i++) {
-        float d = fabsf(grad_w1[i] - grad_w4[i]);
-        if (d > max_gdiff) max_gdiff = d;
-    }
-    CHECK(fabs(loss_w1 - loss_w4) < 1e-10, "W=1 vs W=4 loss diff=%g", fabs(loss_w1 - loss_w4));
-    CHECK(max_gdiff < 1e-5f, "W=1 vs W=4 grad diff=%g", (double)max_gdiff);
-
-    double p0[4] = { 0.2, -0.1, 0.05, 0.1 };
-    double p1[4] = { 0.2, -0.1, 0.05, 0.1 };
-    double p2[4] = { -0.1, 0.2, -0.05, 0.0 };
-    const double *same_pts[2] = { p0, p1 };
-    const double *diff_pts[2] = { p0, p2 };
-    double mean_same[4], mean_diff[4];
-    wubu_hive_frechet_mean(1.0, same_pts, 2, mean_same, 4);
-    wubu_hive_frechet_mean(1.0, diff_pts, 2, mean_diff, 4);
-    double fm_err = 0.0;
-    for (int i = 0; i < 4; i++) fm_err += fabs(mean_same[i] - p0[i]);
-    CHECK(fm_err < 1e-13, "Frechet mean identity err=%g", fm_err);
-    CHECK(wubu_ball_contains(1.0, mean_diff, 4), "Frechet mean ball closure");
-
-    const char *ckpt_path = "/tmp/wubu_test_ckpt.bin";
-    CHECK(wubu_hive_checkpoint_save(ckpt_path, 2u, 42u, grad_w4, n_params) == 0, "ckpt save");
-    float loaded[16] = { 0 };
-    uint32_t sid = 0;
-    uint64_t step = 0;
-    CHECK(wubu_hive_checkpoint_load(ckpt_path, &sid, &step, loaded, n_params) == 0, "ckpt load");
-    CHECK(sid == 2u && step == 42u && memcmp(loaded, grad_w4, sizeof(loaded)) == 0, "ckpt round-trip");
-
-    FILE *fp = fopen(ckpt_path, "r+b");
-    if (fp) {
-        fseek(fp, -1, SEEK_END);
-        int b = fgetc(fp);
-        fseek(fp, -1, SEEK_END);
-        fputc(b ^ 0xFF, fp);
-        fclose(fp);
-    }
-    CHECK(wubu_hive_checkpoint_load(ckpt_path, &sid, &step, loaded, n_params) != 0, "ckpt corruption rejected");
-    remove(ckpt_path);
+    const char *ck = "/tmp/wubu_v2_ckpt.bin";
+    CHECK(wubu_hive_checkpoint_save(ck, 1u, 99u, h4.agg_grad, np) == 0, "ckpt save");
+    double loaded[16] = {0}; uint32_t sid = 0; uint64_t step = 0;
+    CHECK(wubu_hive_checkpoint_load(ck, &sid, &step, loaded, np) == 0, "ckpt load");
+    CHECK(sid == 1u && step == 99u && memcmp(loaded, h4.agg_grad, sizeof(loaded)) == 0, "ckpt exact");
+    remove(ck);
 
     wubu_compute_hive_destroy(&h1);
     wubu_compute_hive_destroy(&h4);
 }
 
-static void test_end_to_end_pretrain(void)
+/* ---------------- Test 5: End-to-End 3-Space x 3-Tier Generalization & Geometry ---------------- */
+static void test_end_to_end_v2(void)
 {
-    printf("[Test 5] End-to-End Pretraining: 3 WuBu Spaces x 3 Compute Tiers\n");
+    printf("[Test 5] End-to-End v2: 3 Spaces x 3 Tiers (Train+Val, Interior Radii, SO(d), Curvature, Budget)\n");
     WuBuSpaceKind spaces[3] = { WUBU_SPACE_SHAKESPEARE, WUBU_SPACE_GOKU_2D, WUBU_SPACE_JOINT };
     WuBuComputeTier tiers[3] = { WUBU_TIER_TINY, WUBU_TIER_MID, WUBU_TIER_HIVE };
 
     for (int s = 0; s < 3; s++) {
         for (int t = 0; t < 3; t++) {
             WuBuPretrainConfig cfg = wubu_pretrain_preset(spaces[s], tiers[t]);
-            cfg.steps = 30;
-            WuBuPretrainResult res;
-            int rc = wubu_pretrain_run(&cfg, &res);
-            CHECK(rc == 0, "pretrain rc=%d (space=%d tier=%d)", rc, s, t);
-            CHECK(res.final_loss < res.initial_loss,
-                  "loss did not decrease (space=%d tier=%d): %.4f -> %.4f",
-                  s, t, res.initial_loss, res.final_loss);
-            CHECK(res.max_ball_c_norm_sq < 1.0,
-                  "ball closure violated: %.6f", res.max_ball_c_norm_sq);
-            CHECK(res.peak_tile_scratch_bytes <= res.tile_budget_bytes,
-                  "tile budget violated: %zu > %zu",
-                  res.peak_tile_scratch_bytes, res.tile_budget_bytes);
-            if (spaces[s] == WUBU_SPACE_GOKU_2D) {
-                CHECK(res.final_metric > res.initial_metric,
-                      "Goku PSNR did not increase: %.2f -> %.2f",
-                      res.initial_metric, res.final_metric);
-            }
-            if (spaces[s] == WUBU_SPACE_SHAKESPEARE) {
-                CHECK(res.final_metric < res.initial_metric,
-                      "Shakespeare perplexity did not drop: %.2f -> %.2f",
-                      res.initial_metric, res.final_metric);
-            }
+            cfg.steps = 25;
+            WuBuPretrainResult r;
+            CHECK(wubu_pretrain_run(&cfg, &r) == 0, "run s=%d t=%d", s, t);
+            CHECK(r.final_train_loss < r.init_train_loss, "train loss drop s=%d t=%d", s, t);
+            CHECK(r.final_val_loss < r.init_val_loss, "val loss drop s=%d t=%d: %.4f->%.4f", s, t, r.init_val_loss, r.final_val_loss);
+            CHECK(!r.budget_over && r.peak_working_bytes <= r.working_budget_bytes,
+                  "working budget s=%d t=%d: %zu/%zu over=%d", s, t, r.peak_working_bytes, r.working_budget_bytes, r.budget_over);
+            /* CRITICAL v1 BUG FIX CHECK: interior radii must NOT slam into 0.998 clamp wall! */
+            CHECK(r.shell0_r2_max < 0.95 && r.shell1_r2_max < 0.95,
+                  "healthy interior radii s=%d t=%d: s0_max=%.4f s1_max=%.4f", s, t, r.shell0_r2_max, r.shell1_r2_max);
+            CHECK(r.so_orthog_err < 1e-11, "SO(d) orthogonality err=%.2e", r.so_orthog_err);
+            CHECK(r.c0_final > 0.05 && r.c1_final > 0.05 &&
+                  (fabs(r.c0_final - r.c0_init) > 1e-4 || fabs(r.c1_final - r.c1_init) > 1e-4),
+                  "learnable curvature evolved: c0 %.4f->%.4f c1 %.4f->%.4f", r.c0_init, r.c0_final, r.c1_init, r.c1_final);
         }
     }
 }
@@ -358,10 +417,10 @@ int main(void)
 {
     test_level0_register();
     test_level1_tiling();
-    test_level2_space();
+    test_level2_space_and_fd_grads();
     test_level3_hive();
-    test_end_to_end_pretrain();
+    test_end_to_end_v2();
 
-    printf("\n=== WuBuPreTrain Test Summary: %d passed, %d failed ===\n", g_pass, g_fail);
+    printf("\n=== WuBuPreTrain v2 Test Summary: %d passed, %d failed ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

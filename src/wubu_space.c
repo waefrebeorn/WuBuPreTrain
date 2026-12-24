@@ -1,5 +1,6 @@
 #include "wubu_space.h"
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 int wubu_chain_init_golden(WuBuNestingChain *chain, const size_t *dims, size_t num_shells)
@@ -58,13 +59,39 @@ void wubu_mobius_add(double c, const double *u, const double *v, double *out, si
     double vv = wubu_vec_norm_sq(v, d);
     double uv = wubu_vec_dot(u, v, d);
 
-    double coef_u = 1.0 + 2.0 * c * uv + c * vv;
-    double coef_v = 1.0 - c * uu;
-    double denom  = 1.0 + 2.0 * c * uv + c * c * uu * vv;
-    if (fabs(denom) < 1e-15) denom = 1e-15;
+    double A = 1.0 + 2.0 * c * uv + c * vv;
+    double B = 1.0 - c * uu;
+    double D = 1.0 + 2.0 * c * uv + c * c * uu * vv;
+    if (fabs(D) < 1e-15) D = 1e-15;
 
     for (size_t i = 0; i < d; i++) {
-        out[i] = (coef_u * u[i] + coef_v * v[i]) / denom;
+        out[i] = (A * u[i] + B * v[i]) / D;
+    }
+}
+
+/* Exact closed-form Thomas gyration gyr[u, v]w (orthogonal on R^d for all w):
+ *   A = -c^2 <u,w> ||v||^2 + c <v,w> + 2 c^2 <u,v> <v,w>
+ *   B = -c^2 <v,w> ||u||^2 - c <u,w>
+ *   D = 1 + 2 c <u,v> + c^2 ||u||^2 ||v||^2
+ *   gyr[u,v]w = w + 2 * (A * u + B * v) / D
+ */
+void wubu_thomas_gyration(double c, const double *u, const double *v, const double *w, double *out, size_t d)
+{
+    double uu = wubu_vec_norm_sq(u, d);
+    double vv = wubu_vec_norm_sq(v, d);
+    double uv = wubu_vec_dot(u, v, d);
+    double uw = wubu_vec_dot(u, w, d);
+    double vw = wubu_vec_dot(v, w, d);
+
+    double c2 = c * c;
+    double A  = -c2 * uw * vv + c * vw + 2.0 * c2 * uv * vw;
+    double B  = -c2 * vw * uu - c * uw;
+    double D  = 1.0 + 2.0 * c * uv + c2 * uu * vv;
+    if (fabs(D) < 1e-15) D = 1e-15;
+    double invD = 2.0 / D;
+
+    for (size_t i = 0; i < d; i++) {
+        out[i] = w[i] + invD * (A * u[i] + B * v[i]);
     }
 }
 
@@ -94,6 +121,72 @@ void wubu_log_map_zero(double c, const double *y, double *out, size_t d)
     for (size_t i = 0; i < d; i++) out[i] = factor * y[i];
 }
 
+/* Exact non-origin exp_x^c(v) = x (+)_c ( tanh(sqrt(c) * lambda_x * ||v|| / 2) * v / (sqrt(c) * ||v||) ) */
+void wubu_exp_map_x(double c, const double *x, const double *v, double *out, size_t d)
+{
+    double sc = sqrt(c);
+    double nv = sqrt(wubu_vec_norm_sq(v, d));
+    if (nv < 1e-12) {
+        memcpy(out, x, d * sizeof(double));
+        return;
+    }
+    double lam_x = wubu_conformal_factor(c, x, d);
+    double coeff = tanh(0.5 * sc * lam_x * nv) / (sc * nv);
+    double stack_tmp[256];
+    double *second = (d <= 256u) ? stack_tmp : (double *)malloc(d * sizeof(double));
+    if (!second) return;
+    for (size_t i = 0; i < d; i++) second[i] = coeff * v[i];
+    wubu_mobius_add(c, x, second, out, d);
+    if (second != stack_tmp) free(second);
+}
+
+/* Exact non-origin log_x^c(y) = (2 / (sqrt(c) * lambda_x)) * atanh(sqrt(c) * ||u||) * (u / ||u||),
+ * where u = (-x) (+)_c y */
+void wubu_log_map_x(double c, const double *x, const double *y, double *out, size_t d)
+{
+    double stack_nx[256], stack_u[256];
+    double *neg_x = (d <= 256u) ? stack_nx : (double *)malloc(d * sizeof(double));
+    double *u     = (d <= 256u) ? stack_u  : (double *)malloc(d * sizeof(double));
+    if (!neg_x || !u) {
+        if (neg_x != stack_nx) free(neg_x);
+        if (u != stack_u) free(u);
+        return;
+    }
+    for (size_t i = 0; i < d; i++) neg_x[i] = -x[i];
+    wubu_mobius_add(c, neg_x, y, u, d);
+
+    double sc = sqrt(c);
+    double nu = sqrt(wubu_vec_norm_sq(u, d));
+    double lam_x = wubu_conformal_factor(c, x, d);
+    if (nu < 1e-12) {
+        double scale = 2.0 / lam_x;
+        for (size_t i = 0; i < d; i++) out[i] = scale * u[i];
+    } else {
+        double arg = sc * nu;
+        if (arg >= 1.0 - 1e-12) arg = 1.0 - 1e-12;
+        double coeff = (2.0 / (sc * lam_x)) * atanh(arg) / nu;
+        for (size_t i = 0; i < d; i++) out[i] = coeff * u[i];
+    }
+    if (neg_x != stack_nx) free(neg_x);
+    if (u != stack_u) free(u);
+}
+
+/* Exact parallel transport P_{x->y}(v) = (lambda_x / lambda_y) * gyr[y, -x] v */
+void wubu_parallel_transport(double c, const double *x, const double *y, const double *v, double *out, size_t d)
+{
+    if (d == 0) return;
+    double stack_nx[256];
+    double *neg_x = (d <= 256u) ? stack_nx : (double *)malloc(d * sizeof(double));
+    if (!neg_x) return;
+    for (size_t i = 0; i < d; i++) neg_x[i] = -x[i];
+
+    wubu_thomas_gyration(c, y, neg_x, v, out, d);
+    double ratio = wubu_conformal_factor(c, x, d) / wubu_conformal_factor(c, y, d);
+    for (size_t i = 0; i < d; i++) out[i] *= ratio;
+
+    if (neg_x != stack_nx) free(neg_x);
+}
+
 double wubu_poincare_dist(double c, const double *x, const double *y, size_t d)
 {
     double xx = wubu_vec_norm_sq(x, d);
@@ -111,132 +204,512 @@ double wubu_poincare_dist(double c, const double *x, const double *y, size_t d)
     return (1.0 / sqrt(c)) * acosh(1.0 + delta);
 }
 
+/* Exact Einstein midpoint in Klein coordinates mapped back to Poincare ball */
+void wubu_einstein_midpoint_poincare(double c,
+                                     const double *const *points,
+                                     const double *weights,
+                                     int num_points,
+                                     double *out,
+                                     size_t d)
+{
+    if (!points || num_points <= 0 || !out || d == 0) return;
+    double *k_acc = (double *)calloc(d, sizeof(double));
+    if (!k_acc) return;
+    double denom = 0.0;
+
+    for (int p = 0; p < num_points; p++) {
+        const double *x = points[p];
+        double xx = wubu_vec_norm_sq(x, d);
+        double w  = weights ? weights[p] : 1.0;
+        /* Poincare -> Klein: k = 2*x / (1 + c*||x||^2) */
+        double pk_scale = 2.0 / (1.0 + c * xx);
+        /* Lorentz factor gamma = 1 / sqrt(1 - c*||k||^2) = (1 + c*||x||^2) / (1 - c*||x||^2) */
+        double one_minus = 1.0 - c * xx;
+        if (one_minus < 1e-12) one_minus = 1e-12;
+        double gamma = (1.0 + c * xx) / one_minus;
+        double wg = w * gamma;
+        denom += wg;
+        for (size_t i = 0; i < d; i++) {
+            k_acc[i] += wg * (pk_scale * x[i]);
+        }
+    }
+
+    if (fabs(denom) < 1e-15) denom = 1e-15;
+    for (size_t i = 0; i < d; i++) k_acc[i] /= denom;
+
+    /* Klein -> Poincare: x = k / (1 + sqrt(1 - c*||k||^2)) */
+    double kk = wubu_vec_norm_sq(k_acc, d);
+    double inside = 1.0 - c * kk;
+    if (inside < 1e-15) inside = 1e-15;
+    double kp_scale = 1.0 / (1.0 + sqrt(inside));
+    for (size_t i = 0; i < d; i++) out[i] = kp_scale * k_acc[i];
+    wubu_ball_project(c, out, d, WUBU_BALL_EPS);
+
+    free(k_acc);
+}
+
+/* Exact Mobius matrix-vector product M (x)_c x */
+void wubu_mobius_matvec(double c, const double *M, const double *x, double *out, size_t out_d, size_t in_d)
+{
+    double stack_z[256];
+    double *z = (out_d <= 256u) ? stack_z : (double *)malloc(out_d * sizeof(double));
+    if (!z) return;
+
+    for (size_t r = 0; r < out_d; r++) {
+        double sum = 0.0;
+        const double *row = &M[r * in_d];
+        for (size_t j = 0; j < in_d; j++) sum += row[j] * x[j];
+        z[r] = sum;
+    }
+
+    double sc = sqrt(c);
+    double nx = sqrt(wubu_vec_norm_sq(x, in_d));
+    double nz = sqrt(wubu_vec_norm_sq(z, out_d));
+
+    if (nx < 1e-10 || nz < 1e-10) {
+        memcpy(out, z, out_d * sizeof(double));
+    } else {
+        double ux = sc * nx;
+        if (ux >= 1.0 - 1e-12) ux = 1.0 - 1e-12;
+        double alpha = (nz / nx) * atanh(ux);
+        double coeff = tanh(alpha) / (sc * nz);
+        for (size_t r = 0; r < out_d; r++) out[r] = coeff * z[r];
+    }
+
+    if (z != stack_z) free(z);
+}
+
 void wubu_shell_transition(const WuBuBallShell *from,
                            const WuBuBallShell *to,
+                           const double *R_opt,
                            const double *x_in,
                            double *x_out)
 {
-    double ratio = to->s / from->s; /* equals sqrt(c_from / c_to) */
+    double ratio = to->s / from->s; /* sqrt(c_from / c_to) */
     size_t copy_d = (from->dim < to->dim) ? from->dim : to->dim;
-    for (size_t i = 0; i < copy_d; i++) {
-        x_out[i] = ratio * x_in[i];
-    }
-    for (size_t i = copy_d; i < to->dim; i++) {
-        x_out[i] = 0.0;
+    double stack_tmp[256];
+    double *scaled = (to->dim <= 256u) ? stack_tmp : (double *)malloc(to->dim * sizeof(double));
+    if (!scaled) return;
+
+    for (size_t i = 0; i < copy_d; i++) scaled[i] = ratio * x_in[i];
+    for (size_t i = copy_d; i < to->dim; i++) scaled[i] = 0.0;
+
+    if (R_opt) {
+        for (size_t r = 0; r < to->dim; r++) {
+            double s = 0.0;
+            const double *row = &R_opt[r * to->dim];
+            for (size_t j = 0; j < to->dim; j++) s += row[j] * scaled[j];
+            x_out[r] = s;
+        }
+    } else {
+        memcpy(x_out, scaled, to->dim * sizeof(double));
     }
     if (to->dim < from->dim) {
         wubu_ball_project(to->c, x_out, to->dim, WUBU_BALL_EPS);
     }
+    if (scaled != stack_tmp) free(scaled);
 }
 
-void wubu_riemannian_sgd_step(double c, double *x, const double *euc_grad, double lr, size_t d)
-{
-    double nsq = wubu_vec_norm_sq(x, d);
-    double inv_lambda_sq = (1.0 - c * nsq);
-    if (inv_lambda_sq < 1e-6) inv_lambda_sq = 1e-6;
-    double riemann_scale = 0.25 * inv_lambda_sq * inv_lambda_sq;
+/* ---------------- Exact Analytical Backward Passes ---------------- */
 
-    double step_tan[256];
-    double step_ball[256];
-    double updated[256];
-    /* Handle arbitrarily large d via chunked fallback if needed; common d <= 256 */
-    if (d <= 256) {
-        for (size_t i = 0; i < d; i++) {
-            step_tan[i] = -lr * riemann_scale * euc_grad[i];
+void wubu_exp_map_zero_bwd(double c, const double *v, const double *dy,
+                           double *dv_out, double *dc_out, size_t d)
+{
+    double sc = sqrt(c);
+    double r  = sqrt(wubu_vec_norm_sq(v, d));
+    if (r < 1e-8) {
+        memcpy(dv_out, dy, d * sizeof(double));
+        if (dc_out) *dc_out = 0.0;
+        return;
+    }
+    double u     = sc * r;
+    double th    = tanh(u);
+    double g     = th / u;
+    double sech2 = 1.0 - th * th;
+    double gp    = (u * sech2 - th) / (u * u);
+    double dot   = wubu_vec_dot(dy, v, d);
+
+    double coef = (gp * sc / r) * dot;
+    for (size_t i = 0; i < d; i++) {
+        dv_out[i] = g * dy[i] + coef * v[i];
+    }
+    if (dc_out) *dc_out = gp * (r / (2.0 * sc)) * dot;
+}
+
+void wubu_log_map_zero_bwd(double c, const double *y, const double *dv,
+                           double *dy_out, double *dc_out, size_t d)
+{
+    double sc = sqrt(c);
+    double r  = sqrt(wubu_vec_norm_sq(y, d));
+    if (r < 1e-8) {
+        memcpy(dy_out, dv, d * sizeof(double));
+        if (dc_out) *dc_out = 0.0;
+        return;
+    }
+    double u = sc * r;
+    if (u >= 1.0 - 1e-10) u = 1.0 - 1e-10;
+    double ath = atanh(u);
+    double h   = ath / u;
+    double hp  = (u / (1.0 - u * u) - ath) / (u * u);
+    double dot = wubu_vec_dot(dv, y, d);
+
+    double coef = (hp * sc / r) * dot;
+    for (size_t i = 0; i < d; i++) {
+        dy_out[i] = h * dv[i] + coef * y[i];
+    }
+    if (dc_out) *dc_out = hp * (r / (2.0 * sc)) * dot;
+}
+
+void wubu_mobius_add_bwd(double c, const double *u, const double *v, const double *dy,
+                         double *du_out, double *dv_out, double *dc_out, size_t d)
+{
+    double uu = wubu_vec_norm_sq(u, d);
+    double vv = wubu_vec_norm_sq(v, d);
+    double uv = wubu_vec_dot(u, v, d);
+
+    double A = 1.0 + 2.0 * c * uv + c * vv;
+    double B = 1.0 - c * uu;
+    double D = 1.0 + 2.0 * c * uv + c * c * uu * vv;
+    if (fabs(D) < 1e-15) D = 1e-15;
+    double invD = 1.0 / D;
+
+    double gu = 0.0, gv = 0.0, gy = 0.0;
+    for (size_t i = 0; i < d; i++) {
+        double gi = dy[i] * invD;
+        double yi = (A * u[i] + B * v[i]) * invD;
+        gu += gi * u[i];
+        gv += gi * v[i];
+        gy += gi * yi;
+    }
+
+    double dA = gu;
+    double dB = gv;
+    double dD = -gy;
+
+    double duu = -c * dB + c * c * vv * dD;
+    double dvv =  c * dA + c * c * uu * dD;
+    double duv = 2.0 * c * dA + 2.0 * c * dD;
+
+    for (size_t i = 0; i < d; i++) {
+        double gi = dy[i] * invD;
+        du_out[i] = A * gi + 2.0 * duu * u[i] + duv * v[i];
+        dv_out[i] = B * gi + 2.0 * dvv * v[i] + duv * u[i];
+    }
+    if (dc_out) {
+        *dc_out = (2.0 * uv + vv) * dA - uu * dB + (2.0 * uv + 2.0 * c * uu * vv) * dD;
+    }
+}
+
+void wubu_mobius_matvec_bwd(double c, const double *M, const double *x, const double *dy,
+                            double *dM_acc, double *dx_out, double *dc_out,
+                            size_t out_d, size_t in_d)
+{
+    double stack_z[256], stack_dz[256];
+    double *z  = (out_d <= 256u) ? stack_z  : (double *)malloc(out_d * sizeof(double));
+    double *dz = (out_d <= 256u) ? stack_dz : (double *)malloc(out_d * sizeof(double));
+    if (!z || !dz) {
+        if (z != stack_z) free(z);
+        if (dz != stack_dz) free(dz);
+        return;
+    }
+
+    for (size_t r = 0; r < out_d; r++) {
+        double sum = 0.0;
+        const double *row = &M[r * in_d];
+        for (size_t j = 0; j < in_d; j++) sum += row[j] * x[j];
+        z[r] = sum;
+    }
+
+    double sc = sqrt(c);
+    double nx = sqrt(wubu_vec_norm_sq(x, in_d));
+    double nz = sqrt(wubu_vec_norm_sq(z, out_d));
+
+    if (nx < 1e-8 || nz < 1e-8) {
+        memcpy(dz, dy, out_d * sizeof(double));
+        for (size_t j = 0; j < in_d; j++) dx_out[j] = 0.0;
+        for (size_t r = 0; r < out_d; r++) {
+            for (size_t j = 0; j < in_d; j++) {
+                if (dM_acc) dM_acc[r * in_d + j] += dz[r] * x[j];
+                dx_out[j] += M[r * in_d + j] * dz[r];
+            }
         }
-        wubu_exp_map_zero(c, step_tan, step_ball, d);
-        wubu_mobius_add(c, x, step_ball, updated, d);
-        wubu_ball_project(c, updated, d, WUBU_BALL_EPS);
-        memcpy(x, updated, d * sizeof(double));
+        if (dc_out) *dc_out = 0.0;
     } else {
-        for (size_t i = 0; i < d; i++) {
-            x[i] -= lr * riemann_scale * euc_grad[i];
+        double ux = sc * nx;
+        if (ux >= 1.0 - 1e-10) ux = 1.0 - 1e-10;
+        double ax    = atanh(ux);
+        double alpha = (nz / nx) * ax;
+        double th    = tanh(alpha);
+        double coeff = th / (sc * nz);
+
+        double d_coeff = wubu_vec_dot(dy, z, out_d);
+        double d_th    = d_coeff / (sc * nz);
+        double d_nz    = -d_coeff * coeff / nz;
+        double d_sc    = -d_coeff * coeff / sc;
+
+        double d_alpha = d_th * (1.0 - th * th);
+        d_nz          += d_alpha * (ax / nx);
+        double d_nx    = -d_alpha * (alpha / nx);
+        double d_ax    = d_alpha * (nz / nx);
+
+        double d_ux    = d_ax / (1.0 - ux * ux);
+        d_nx          += d_ux * sc;
+        d_sc          += d_ux * nx;
+
+        double z_coef = d_nz / nz;
+        for (size_t r = 0; r < out_d; r++) {
+            dz[r] = coeff * dy[r] + z_coef * z[r];
         }
-        wubu_ball_project(c, x, d, WUBU_BALL_EPS);
+
+        double x_coef = d_nx / nx;
+        for (size_t j = 0; j < in_d; j++) dx_out[j] = x_coef * x[j];
+        for (size_t r = 0; r < out_d; r++) {
+            const double *row = &M[r * in_d];
+            double dzr = dz[r];
+            for (size_t j = 0; j < in_d; j++) {
+                if (dM_acc) dM_acc[r * in_d + j] += dzr * x[j];
+                dx_out[j] += row[j] * dzr;
+            }
+        }
+        if (dc_out) *dc_out = d_sc / (2.0 * sc);
     }
+
+    if (z != stack_z) free(z);
+    if (dz != stack_dz) free(dz);
 }
 
-/* ---------------- Float32 Layer Helpers ---------------- */
+/* ---------------- Learnable SO(d) Cayley Rotation ---------------- */
 
-void wubu_f32_ball_project(float c, float *x, size_t d)
+/* Solve L * X = RHS for d x d matrices using Gaussian elimination with partial pivoting. */
+static int solve_linear_system(const double *L_in, const double *RHS_in, double *X_out, size_t d)
 {
-    float nsq = 0.0f;
-    for (size_t i = 0; i < d; i++) nsq += x[i] * x[i];
-    float max_r = (1.0f - 1e-3f) / sqrtf(c);
-    float max_nsq = max_r * max_r;
-    if (nsq > max_nsq && nsq > 0.0f) {
-        float sc = max_r / sqrtf(nsq);
-        for (size_t i = 0; i < d; i++) x[i] *= sc;
+    double *M = (double *)malloc(d * d * sizeof(double));
+    double *B = (double *)malloc(d * d * sizeof(double));
+    if (!M || !B) { free(M); free(B); return -1; }
+    memcpy(M, L_in, d * d * sizeof(double));
+    memcpy(B, RHS_in, d * d * sizeof(double));
+
+    for (size_t k = 0; k < d; k++) {
+        size_t piv = k;
+        double mx = fabs(M[k * d + k]);
+        for (size_t i = k + 1; i < d; i++) {
+            double v = fabs(M[i * d + k]);
+            if (v > mx) { mx = v; piv = i; }
+        }
+        if (mx < 1e-14) { free(M); free(B); return -2; }
+        if (piv != k) {
+            for (size_t j = 0; j < d; j++) {
+                double t1 = M[k * d + j]; M[k * d + j] = M[piv * d + j]; M[piv * d + j] = t1;
+                double t2 = B[k * d + j]; B[k * d + j] = B[piv * d + j]; B[piv * d + j] = t2;
+            }
+        }
+        double diag = M[k * d + k];
+        for (size_t i = k + 1; i < d; i++) {
+            double factor = M[i * d + k] / diag;
+            if (factor == 0.0) continue;
+            for (size_t j = k; j < d; j++) M[i * d + j] -= factor * M[k * d + j];
+            for (size_t j = 0; j < d; j++) B[i * d + j] -= factor * B[k * d + j];
+        }
     }
+
+    for (size_t ii = d; ii > 0; ii--) {
+        size_t i = ii - 1;
+        double diag = M[i * d + i];
+        for (size_t j = 0; j < d; j++) {
+            double s = B[i * d + j];
+            for (size_t k = i + 1; k < d; k++) s -= M[i * d + k] * X_out[k * d + j];
+            X_out[i * d + j] = s / diag;
+        }
+    }
+
+    free(M);
+    free(B);
+    return 0;
 }
 
-void wubu_f32_exp_map_zero(float c, const float *v, float *out, size_t d)
+int wubu_cayley_so_forward(const double *P, double *R, size_t d)
 {
-    float sc = sqrtf(c);
-    float nsq = 0.0f;
-    for (size_t i = 0; i < d; i++) nsq += v[i] * v[i];
-    float n = sqrtf(nsq);
-    if (n < 1e-6f) {
-        memcpy(out, v, d * sizeof(float));
+    double *IpA = (double *)malloc(d * d * sizeof(double));
+    double *ImA = (double *)malloc(d * d * sizeof(double));
+    if (!IpA || !ImA) { free(IpA); free(ImA); return -1; }
+
+    for (size_t i = 0; i < d; i++) {
+        for (size_t j = 0; j < d; j++) {
+            double a = 0.5 * (P[i * d + j] - P[j * d + i]);
+            double eye = (i == j) ? 1.0 : 0.0;
+            IpA[i * d + j] = eye + a;
+            ImA[i * d + j] = eye - a;
+        }
+    }
+    int rc = solve_linear_system(IpA, ImA, R, d);
+    free(IpA);
+    free(ImA);
+    return rc;
+}
+
+/* Exact Cayley backward:
+ *   A = 0.5*(P - P^T),  (I + A) R = (I - A)
+ *   G = -(I + A)^{-T} * dR * (I + R)^T   (note (I + A)^T = I - A since A is skew!)
+ *   dP += 0.5 * (G - G^T)
+ */
+int wubu_cayley_so_backward(const double *P, const double *R, const double *dR, double *dP_acc, size_t d)
+{
+    if (d == 0) return 0;
+    double *ImA = (double *)calloc(d * d, sizeof(double));
+    double *RHS = (double *)calloc(d * d, sizeof(double));
+    double *G   = (double *)malloc(d * d * sizeof(double));
+    if (!ImA || !RHS || !G) { free(ImA); free(RHS); free(G); return -1; }
+
+    for (size_t i = 0; i < d; i++) {
+        for (size_t j = 0; j < d; j++) {
+            double a = 0.5 * (P[i * d + j] - P[j * d + i]);
+            ImA[i * d + j] = ((i == j) ? 1.0 : 0.0) - a; /* (I + A)^T */
+        }
+    }
+
+    /* RHS = -dR * (I + R)^T */
+    for (size_t i = 0; i < d; i++) {
+        for (size_t j = 0; j < d; j++) {
+            double s = dR[i * d + j]; /* from I^T */
+            for (size_t k = 0; k < d; k++) s += dR[i * d + k] * R[j * d + k];
+            RHS[i * d + j] = -s;
+        }
+    }
+
+    int rc = solve_linear_system(ImA, RHS, G, d);
+    if (rc == 0) {
+        for (size_t i = 0; i < d; i++) {
+            for (size_t j = 0; j < d; j++) {
+                dP_acc[i * d + j] += 0.5 * (G[i * d + j] - G[j * d + i]);
+            }
+        }
+    }
+
+    free(ImA);
+    free(RHS);
+    free(G);
+    return rc;
+}
+
+double wubu_orthogonality_error(const double *R, size_t d)
+{
+    double err_sq = 0.0;
+    for (size_t i = 0; i < d; i++) {
+        for (size_t j = 0; j < d; j++) {
+            double dot = 0.0;
+            for (size_t k = 0; k < d; k++) dot += R[k * d + i] * R[k * d + j];
+            double diff = dot - ((i == j) ? 1.0 : 0.0);
+            err_sq += diff * diff;
+        }
+    }
+    return sqrt(err_sq);
+}
+
+/* ---------------- Learnable Curvature Reparameterization ---------------- */
+
+double wubu_curvature_from_raw(double alpha, double c_min)
+{
+    double sp = (alpha > 20.0) ? alpha : ((alpha < -20.0) ? exp(alpha) : log1p(exp(alpha)));
+    return sp + c_min;
+}
+
+double wubu_curvature_d_raw(double alpha)
+{
+    if (alpha >= 0.0) {
+        double ez = exp(-alpha);
+        return 1.0 / (1.0 + ez);
+    }
+    double ez = exp(alpha);
+    return ez / (1.0 + ez);
+}
+
+double wubu_raw_from_curvature(double c, double c_min)
+{
+    double y = c - c_min;
+    if (y < 1e-6) y = 1e-6;
+    if (y > 20.0) return y;
+    return log(expm1(y));
+}
+
+/* ---------------- True Riemannian Adam with Parallel Transport ---------------- */
+
+int wubu_radam_init(WuBuRAdamState *st, size_t dim)
+{
+    if (!st || dim == 0) return -1;
+    memset(st, 0, sizeof(*st));
+    st->dim   = dim;
+    st->m     = (double *)calloc(dim, sizeof(double));
+    if (!st->m) return -2;
+    st->v     = 0.0;
+    st->beta1 = 0.9;
+    st->beta2 = 0.999;
+    st->eps   = 1e-8;
+    st->t     = 0;
+    return 0;
+}
+
+void wubu_radam_destroy(WuBuRAdamState *st)
+{
+    if (!st) return;
+    free(st->m);
+    memset(st, 0, sizeof(*st));
+}
+
+void wubu_radam_step(WuBuRAdamState *st, double c, double *x, const double *euc_grad, double lr)
+{
+    if (!st || !x || !euc_grad) return;
+    size_t d = st->dim;
+    double stack_old[256], stack_gr[256], stack_step[256], stack_mt[256];
+    double *x_old  = (d <= 256u) ? stack_old  : (double *)malloc(d * sizeof(double));
+    double *g_riem = (d <= 256u) ? stack_gr   : (double *)malloc(d * sizeof(double));
+    double *step_v = (d <= 256u) ? stack_step : (double *)malloc(d * sizeof(double));
+    double *m_new  = (d <= 256u) ? stack_mt   : (double *)malloc(d * sizeof(double));
+    if (!x_old || !g_riem || !step_v || !m_new) {
+        if (x_old != stack_old) free(x_old);
+        if (g_riem != stack_gr) free(g_riem);
+        if (step_v != stack_step) free(step_v);
+        if (m_new != stack_mt) free(m_new);
         return;
     }
-    float factor = tanhf(sc * n) / (sc * n);
-    for (size_t i = 0; i < d; i++) out[i] = factor * v[i];
-    wubu_f32_ball_project(c, out, d);
-}
 
-void wubu_f32_log_map_zero(float c, const float *y, float *out, size_t d)
-{
-    float sc = sqrtf(c);
-    float nsq = 0.0f;
-    for (size_t i = 0; i < d; i++) nsq += y[i] * y[i];
-    float n = sqrtf(nsq);
-    if (n < 1e-6f) {
-        memcpy(out, y, d * sizeof(float));
-        return;
-    }
-    float arg = sc * n;
-    if (arg > 0.999f) arg = 0.999f;
-    float factor = atanhf(arg) / (sc * n);
-    for (size_t i = 0; i < d; i++) out[i] = factor * y[i];
-}
+    memcpy(x_old, x, d * sizeof(double));
+    double lam = wubu_conformal_factor(c, x_old, d);
+    double inv_lam_sq = 1.0 / (lam * lam); /* ((1 - c||x||^2)^2) / 4 */
 
-void wubu_f32_mobius_add(float c, const float *u, const float *v, float *out, size_t d)
-{
-    float uu = 0.0f, vv = 0.0f, uv = 0.0f;
+    /* 1. Convert Euclidean gradient to Riemannian gradient g_R in T_x B_c^d */
+    double g_riem_norm_sq = 0.0;
     for (size_t i = 0; i < d; i++) {
-        uu += u[i] * u[i];
-        vv += v[i] * v[i];
-        uv += u[i] * v[i];
+        g_riem[i] = inv_lam_sq * euc_grad[i];
+        g_riem_norm_sq += g_riem[i] * g_riem[i];
     }
-    float cu = 1.0f + 2.0f * c * uv + c * vv;
-    float cv = 1.0f - c * uu;
-    float dn = 1.0f + 2.0f * c * uv + c * c * uu * vv;
-    if (fabsf(dn) < 1e-7f) dn = 1e-7f;
-    for (size_t i = 0; i < d; i++) {
-        out[i] = (cu * u[i] + cv * v[i]) / dn;
-    }
-    wubu_f32_ball_project(c, out, d);
-}
+    /* Riemannian squared norm: ||g_R||_x^2 = lambda_x^2 * ||g_R||_E^2 */
+    double g_norm_x_sq = (lam * lam) * g_riem_norm_sq;
 
-void wubu_f32_riemannian_update(float c, float *x, const float *euc_grad, float lr, size_t d)
-{
-    float nsq = 0.0f;
-    for (size_t i = 0; i < d; i++) nsq += x[i] * x[i];
-    float t = 1.0f - c * nsq;
-    if (t < 1e-4f) t = 1e-4f;
-    float rscale = 0.25f * t * t;
-    for (size_t i = 0; i < d; i++) {
-        x[i] -= lr * rscale * euc_grad[i];
-    }
-    wubu_f32_ball_project(c, x, d);
-}
+    st->t++;
+    double bc1 = 1.0 - pow(st->beta1, (double)st->t);
+    double bc2 = 1.0 - pow(st->beta2, (double)st->t);
 
-float wubu_f32_max_ball_radius_sq(float c, const float *x, size_t d)
-{
-    float nsq = 0.0f;
-    for (size_t i = 0; i < d; i++) nsq += x[i] * x[i];
-    return c * nsq;
+    /* 2. Moment updates in T_x B_c^d */
+    for (size_t i = 0; i < d; i++) {
+        st->m[i] = st->beta1 * st->m[i] + (1.0 - st->beta1) * g_riem[i];
+    }
+    st->v = st->beta2 * st->v + (1.0 - st->beta2) * g_norm_x_sq;
+
+    double denom = sqrt(st->v / bc2) + st->eps;
+    double step_scale = -lr / (bc1 * denom);
+    for (size_t i = 0; i < d; i++) step_v[i] = step_scale * st->m[i];
+
+    /* 3. Exact non-origin exponential map retraction: x_new = exp_x^c(step_v) */
+    wubu_exp_map_x(c, x_old, step_v, x, d);
+
+    /* 4. Parallel transport first moment from T_{x_old} to T_{x_new} */
+    wubu_parallel_transport(c, x_old, x, st->m, m_new, d);
+    memcpy(st->m, m_new, d * sizeof(double));
+
+    if (x_old != stack_old) free(x_old);
+    if (g_riem != stack_gr) free(g_riem);
+    if (step_v != stack_step) free(step_v);
+    if (m_new != stack_mt) free(m_new);
 }
 
 /* ---------------- Plato's Key Level-2 Adapter ---------------- */
@@ -262,7 +735,7 @@ static int space_step_fn(void *ctx, void *inner_buf)
         const WuBuBallShell *a = &sctx->chain.shells[i];
         const WuBuBallShell *b = &sctx->chain.shells[i + 1];
         if (b->dim > 256) return -3;
-        wubu_shell_transition(a, b, cur, tmp);
+        wubu_shell_transition(a, b, NULL, cur, tmp);
         memcpy(cur, tmp, b->dim * sizeof(double));
     }
     return 0;
@@ -283,7 +756,7 @@ WuBuNestLevel wubu_space_nest_level(WuBuSpaceCtx *ctx)
     size_t max_d = (d0 > dl) ? d0 : dl;
     WuBuNestLevel lvl;
     memset(&lvl, 0, sizeof(lvl));
-    lvl.name   = "WuBuSpace (Golden-Ratio Nested Poincare Balls)";
+    lvl.name   = "WuBuSpace (Exact WuBuMath Poincare Geometry + SO(d) + RAdam)";
     lvl.scale  = WUBU_SCALE_MANIFOLD;
     lvl.inv    = wubu_invariant_make(2, max_d * sizeof(double), max_d * sizeof(double), d0, dl);
     lvl.ctx    = ctx;

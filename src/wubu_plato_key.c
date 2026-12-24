@@ -1,5 +1,6 @@
 #include "wubu_plato_key.h"
 #include <math.h>
+#include <string.h>
 
 double wubu_golden_curvature(int level_idx)
 {
@@ -36,6 +37,55 @@ bool wubu_invariant_check(const WuBuScaleInvariant *inv, double tol)
     if (fabs(prod - 1.0) > tol) return false;
     if (inv->budget_bytes > 0 && inv->active_bytes > inv->budget_bytes) return false;
     return true;
+}
+
+void wubu_budget_init(WuBuBudgetSet *bs)
+{
+    if (!bs) return;
+    memset(bs, 0, sizeof(*bs));
+}
+
+WuBuNamedBudget *wubu_budget_declare(WuBuBudgetSet *bs, const char *name, size_t limit)
+{
+    if (!bs || !name) return NULL;
+    for (int i = 0; i < bs->count; i++) {
+        if (strcmp(bs->entries[i].name, name) == 0) {
+            bs->entries[i].limit = limit;
+            return &bs->entries[i];
+        }
+    }
+    if (bs->count >= WUBU_BUDGET_MAX) return NULL;
+    WuBuNamedBudget *b = &bs->entries[bs->count++];
+    b->name  = name;
+    b->limit = limit;
+    b->used  = 0;
+    b->peak  = 0;
+    b->over  = 0;
+    return b;
+}
+
+void wubu_budget_charge(WuBuNamedBudget *b, size_t bytes)
+{
+    if (!b) return;
+    b->used += bytes;
+    if (b->used > b->peak) b->peak = b->used;
+    if (b->limit > 0 && b->used > b->limit) b->over = 1;
+}
+
+void wubu_budget_release(WuBuNamedBudget *b, size_t bytes)
+{
+    if (!b) return;
+    if (bytes >= b->used) b->used = 0;
+    else b->used -= bytes;
+}
+
+bool wubu_budget_any_over(const WuBuBudgetSet *bs)
+{
+    if (!bs) return false;
+    for (int i = 0; i < bs->count; i++) {
+        if (bs->entries[i].over) return true;
+    }
+    return false;
 }
 
 int wubu_nest_execute(WuBuNestLevel *lvl,

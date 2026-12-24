@@ -2,55 +2,67 @@
  * wubu_register.h -- Level 0: WuBuRegister (Register-Level Nesting).
  *
  * Aligned with waefrebeorn/wubu-register-stacking:
- *   - Pure integer bit work for IEEE-754 binary16 <-> binary32 (no float ops in conversion)
+ *   - Pure integer bit work for IEEE-754 binary16 <-> binary32 (no FP in path)
  *   - Three separable axes:
- *       1. Precision (correctness contract): bit-exact f16<->f32 & symmetric int8
- *       2. Packing   (time contract):        4x f16 lanes or 8x int8 lanes per uint64_t
- *       3. Stacking  (memory contract):      explicit byte cost per stacked group
- *   - Zero heap allocation in inner kernels.
+ *       1. Precision (correctness): bit-exact f16, symmetric int8, asymmetric uint8 group quant
+ *       2. Packing   (time):        4x f16 or 8x int8 lanes per uint64_t register
+ *       3. Stacking  (memory):      exact byte budget & slot alignment contract
+ *   - Packed weight tensor storage (WuBuPackedMatrix) used directly in pretraining hot path.
  */
 #ifndef WUBU_REGISTER_H
 #define WUBU_REGISTER_H
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdbool.h>
 #include "wubu_plato_key.h"
 
-/* Pure-integer IEEE-754 binary16 <-> binary32 bit conversions (no FP in path). */
 uint32_t wubu_f32_bits_from_f16(uint16_t h);
 uint16_t wubu_f16_from_f32_bits(uint32_t f);
-
 float    wubu_f16_to_f32(uint16_t h);
 uint16_t wubu_f32_to_f16(float x);
 
-/* 4-lane f16 packed inside a single 64-bit register (64 bits = 4 x 16 bits). */
+/* 4-lane f16 in uint64_t */
 uint64_t wubu_reg_pack4_f16(const float in[4]);
 void     wubu_reg_unpack4_f16(uint64_t reg, float out[4]);
-
-/* Pack/unpack arbitrary float array into 4-lane uint64_t registers (ceil(n/4) regs). */
 size_t   wubu_reg_pack_array_f16(const float *src, size_t n, uint64_t *dst_regs);
 void     wubu_reg_unpack_array_f16(const uint64_t *src_regs, size_t n, float *dst);
-
-/* Zero-heap register-packed dot product over 4-lane f16 uint64_t streams. */
 float    wubu_reg_dot_f16(const uint64_t *a_regs, const uint64_t *b_regs, size_t n);
 
-/* 8-lane symmetric int8 packed inside a single 64-bit register (64 bits = 8 x 8 bits). */
+/* 8-lane symmetric int8 in uint64_t (Q8_0-style group scale) */
 uint64_t wubu_reg_pack8_i8(const float in[8], float *out_scale);
 void     wubu_reg_unpack8_i8(uint64_t reg, float scale, float out[8]);
 float    wubu_reg_dot8_i8(uint64_t a_reg, float a_scale, uint64_t b_reg, float b_scale);
 
-/* Stacking memory contract: exact bytes for n elements in f32, 4x16, and 8x8 formats. */
+/* 8-lane asymmetric uint8 in uint64_t (scale + zero-point offset) */
+uint64_t wubu_reg_pack8_u8_asym(const float in[8], float *out_scale, float *out_min);
+void     wubu_reg_unpack8_u8_asym(uint64_t reg, float scale, float min_val, float out[8]);
+
+/* Stacked packed matrix for hot-path weight storage */
+typedef struct {
+    size_t    rows;
+    size_t    cols;
+    size_t    regs_per_row;
+    uint64_t *regs;          /* rows * regs_per_row uint64_t (4x f16 each) */
+    size_t    f32_bytes;
+    size_t    packed_bytes;
+} WuBuPackedMatrixF16;
+
+int  wubu_packed_f16_init(WuBuPackedMatrixF16 *pm, const float *src, size_t rows, size_t cols);
+void wubu_packed_f16_destroy(WuBuPackedMatrixF16 *pm);
+void wubu_packed_f16_matvec(const WuBuPackedMatrixF16 *pm, const float *x, float *y);
+
 typedef struct {
     size_t n_elems;
     size_t f32_bytes;
     size_t reg4x16_bytes;
-    size_t reg8x8_bytes;   /* includes 1 float scale per 8-lane group */
+    size_t reg8x8_sym_bytes;
+    size_t reg8x8_asym_bytes;
+    bool   divides_16cell_reg; /* matches f16_quant_slots.c TILING contract */
 } WuBuRegisterStacking;
 
 WuBuRegisterStacking wubu_register_stacking_cost(size_t n_elems);
 
-/* Plato's Key Level-0 context: packs 4 floats into 1 uint64_t register, applies
- * a lane-wise scale in register space, and unpacks back to 4 floats. */
 typedef struct {
     float scale;
 } WuBuRegisterCtx;
