@@ -1,0 +1,10 @@
+# Build artifacts
+wubu_pretrain
+test_wubu_pretrain
+test_wubu_pretrain_san
+*.o
+*.a
+*.d
+*.bin
+*.ckpt
+.DS_Store
