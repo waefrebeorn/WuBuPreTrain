@@ -57,7 +57,7 @@ languages and dialects.
 | MATH (4-shot CoT) | 19.48 | 32.44 | +12.96 |
 | EvalPlus (pass@1) | 31.85 | 36.23 | +4.38 |
 | MultiPL-E (pass@1) | 18.70 | 24.58 | +5.88 |
-| MBPP (pass@1) | 29.80 | 36.60 | +6.80 |
+| MBPP (pass@1) | 30.30 | 36.60 | +6.80 |
 | CRUX-O (pass@1) | 12.10 | 27.00 | +14.90 |
 | MGSM | 12.07 | 30.99 | +18.92 |
 | MMMLU | 31.53 | 50.16 | +18.63 |
@@ -84,11 +84,11 @@ WuBu's harness tracks the thinking-mode bar when available.
 | Benchmark | Setting | Qwen3-0.6B (published) | Notes |
 |-----------|---------|-----------------------:|-------|
 | AIME'24 | thinking, 64 samples avg | 10.7 | Qwen3 Technical Report |
-| AIME'25 | thinking, 64 samples avg | 15.1 (thinking) / 2.6 (non-thinking) | Qwen3 Technical Report |
-| ZebraLogic | thinking | 29.8 | independent aggregate of report |
+| AIME'25 | thinking, 64 samples avg | 27.9 (thinking) / 2.6 (non-thinking) | Qwen3 Technical Report |
+| ZebraLogic | thinking | 30.3 | independent aggregate of report |
 | LiveCodeBench v5 | thinking | 12.3 | 2024-10 → 2025-02 window |
 | BFCL v3 | thinking | 46.4 | tool calling, overall accuracy |
-| IFEval | strict-prompt | 64.2 (non-thinking) / 59.2 (thinking) | Qwen3 Technical Report |
+| IFEval | strict-prompt | 59.2 (non-thinking) / 59.2 (thinking) | Qwen3 Technical Report |
 | WritingBench | thinking | 5.6 | 10-point rubric |
 | RULER / 1M NIAH | long-context | — | not reported for 0.6B; WuBu must report its own |
 

@@ -64,7 +64,7 @@ QWEN2_5_0_5B_BASE = {
     "math": 19.48,
     "humaneval": 31.85,
     "multipl_e": 18.70,
-    "mbpp": 29.80,
+    "mbpp": 30.30,
     "crux_o": 12.10,
     "mgsm": 12.07,
     "mmmlu": 31.53,
@@ -113,14 +113,14 @@ QWEN3_0_6B_BASE = {
 
 QWEN3_0_6B_POST = {
     "aime24": 10.7,
-    "aime25": 15.1,
-    "zebralogic": 29.8,
+    "aime25": 27.9,
+    "zebralogic": 30.3,
     "livecodebench": 12.3,
     "bfcl_v3": 46.4,
-    "ifeval": 64.2,
+    "ifeval": 59.2,
     "writingbench": 5.6,
     "ruler_1m_niah": None,
-    "gpqa_diamond": 15.1,
+    "gpqa_diamond": 27.9,
 }
 
 QWEN3_OMNI_REFERENCE = {

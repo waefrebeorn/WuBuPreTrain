@@ -28,6 +28,7 @@ TEST_EXTRA_SRCS := src/wubu_ball_moe.c \
                    src/wubu_ball_ttc.c \
                    src/wubu_byte_patch.c \
   src/wubu_flex_train.c \
+  src/wubu_bitball.c \
                    src/wubu_curriculum.c \
                    src/wubu_hive_mesh.c \
                    src/wubu_kernels.c \
@@ -61,7 +62,7 @@ DEPS := $(OBJ_STD:.o=.d) $(OBJ_FAST:.o=.d) $(OBJ_SAN:.o=.d) \
 
 .PHONY: all fast wubu-model wubu-fast stream test test-all san san-all tsan eval-regress demo bench data corpus clean check-headers
 
-all: wubu_pretrain wubu test_wubu_pretrain test_flex_train
+all: wubu_pretrain wubu test_wubu_pretrain test_flex_train test_standards_gate test_flex_infer test_bitball
 
 obj/std/%.o: %.c
 	@mkdir -p $(dir $@)
