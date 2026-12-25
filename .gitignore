@@ -7,6 +7,8 @@ test_wubu_pretrain
 test_wubu_pretrain_san
 test_kvfs_pager
 test_kvfs_pager_san
+test_plato_absorb
+test_plato_absorb_san
 *.o
 *.a
 *.d
