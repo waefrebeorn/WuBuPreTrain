@@ -1,0 +1,72 @@
+{
+  "01_hyperbolic_architecture": {
+    "q4_matched": 115,
+    "x_hits": 10,
+    "arxiv_hits": 10,
+    "github_hits": 10,
+    "fx_fetched": 0
+  },
+  "02_tiny_slm_pretraining": {
+    "q4_matched": 46,
+    "x_hits": 10,
+    "arxiv_hits": 10,
+    "github_hits": 10,
+    "fx_fetched": 0
+  },
+  "03_optimizers_stability": {
+    "q4_matched": 57,
+    "x_hits": 10,
+    "arxiv_hits": 10,
+    "github_hits": 10,
+    "fx_fetched": 0
+  },
+  "04_data_curriculum_replay": {
+    "q4_matched": 75,
+    "x_hits": 10,
+    "arxiv_hits": 0,
+    "github_hits": 0,
+    "fx_fetched": 0
+  },
+  "05_byte_patch_mtp": {
+    "q4_matched": 46,
+    "x_hits": 0,
+    "arxiv_hits": 0,
+    "github_hits": 0,
+    "fx_fetched": 0
+  },
+  "06_long_context_memory": {
+    "q4_matched": 107,
+    "x_hits": 0,
+    "arxiv_hits": 0,
+    "github_hits": 0,
+    "fx_fetched": 0
+  },
+  "07_cpu_simd_c11_speed": {
+    "q4_matched": 55,
+    "x_hits": 10,
+    "arxiv_hits": 10,
+    "github_hits": 10,
+    "fx_fetched": 0
+  },
+  "08_training_loop_hive": {
+    "q4_matched": 79,
+    "x_hits": 10,
+    "arxiv_hits": 10,
+    "github_hits": 10,
+    "fx_fetched": 0
+  },
+  "09_checkpoints_modularity": {
+    "q4_matched": 12,
+    "x_hits": 10,
+    "arxiv_hits": 10,
+    "github_hits": 10,
+    "fx_fetched": 0
+  },
+  "10_evals_hygiene_safety": {
+    "q4_matched": 37,
+    "x_hits": 10,
+    "arxiv_hits": 0,
+    "github_hits": 0,
+    "fx_fetched": 0
+  }
+}

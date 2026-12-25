@@ -1,6 +1,9 @@
 CC      := gcc
-CFLAGS  := -std=c11 -O2 -Wall -Wextra -Werror -Iinclude -D_POSIX_C_SOURCE=200809L
-FASTFLG := -std=c11 -O3 -march=native -Wall -Wextra -Werror -Iinclude -D_POSIX_C_SOURCE=200809L
+COMMON  := -std=c11 -Wall -Wextra -Werror -Iinclude -D_POSIX_C_SOURCE=200809L
+DEPFLG  := -MMD -MP
+CFLAGS  := $(COMMON) -O2 $(DEPFLG)
+FASTFLG := $(COMMON) -O3 -march=native $(DEPFLG)
+SANFLG  := $(COMMON) -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer $(DEPFLG)
 LDFLAGS := -lm -lpthread
 
 SRCS := src/wubu_plato_key.c \
@@ -11,30 +14,47 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_opt.c \
         src/wubu_pretrain.c \
         src/wubu_bench.c \
+        src/wubu_ball_attn.c \
         src/wubu_model.c
 
-OBJS := $(SRCS:.c=.o)
+OBJ_STD  := $(patsubst %.c,obj/std/%.o,$(SRCS))
+OBJ_FAST := $(patsubst %.c,obj/fast/%.o,$(SRCS))
+OBJ_SAN  := $(patsubst %.c,obj/san/%.o,$(SRCS))
 
-.PHONY: all fast wubu-model wubu-fast stream test san demo bench data corpus clean
+DEPS := $(OBJ_STD:.o=.d) $(OBJ_FAST:.o=.d) $(OBJ_SAN:.o=.d) \
+        obj/std/src/main.d obj/fast/src/main.d \
+        obj/std/src/wubu_main.d obj/fast/src/wubu_main.d \
+        obj/std/tests/test_wubu_pretrain.d obj/san/tests/test_wubu_pretrain.d
+
+.PHONY: all fast wubu-model wubu-fast stream test san eval-regress demo bench data corpus clean
 
 all: wubu_pretrain wubu test_wubu_pretrain
 
-%.o: %.c
+obj/std/%.o: %.c
+	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-wubu_pretrain: $(OBJS) src/main.o
-	$(CC) $(CFLAGS) $(OBJS) src/main.o -o $@ $(LDFLAGS)
+obj/fast/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(FASTFLG) -c $< -o $@
 
-wubu_pretrain_fast: $(SRCS) src/main.c
-	$(CC) $(FASTFLG) $(SRCS) src/main.c -o $@ $(LDFLAGS)
+obj/san/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(SANFLG) -c $< -o $@
 
-fast: wubu_pretrain_fast
+wubu_pretrain: $(OBJ_STD) obj/std/src/main.o
+	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
-wubu: $(OBJS) src/wubu_main.o
-	$(CC) $(CFLAGS) $(OBJS) src/wubu_main.o -o $@ $(LDFLAGS)
+wubu_pretrain_fast: $(OBJ_FAST) obj/fast/src/main.o
+	$(CC) $(FASTFLG) $^ -o $@ $(LDFLAGS)
 
-wubu_fast: $(SRCS) src/wubu_main.c
-	$(CC) $(FASTFLG) $(SRCS) src/wubu_main.c -o $@ $(LDFLAGS)
+fast: wubu_pretrain_fast wubu_fast
+
+wubu: $(OBJ_STD) obj/std/src/wubu_main.o
+	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
+
+wubu_fast: $(OBJ_FAST) obj/fast/src/wubu_main.o
+	$(CC) $(FASTFLG) $^ -o $@ $(LDFLAGS)
 
 wubu-model: wubu
 wubu-fast: wubu_fast
@@ -45,15 +65,20 @@ stream: wubu_fast
 	  | ./wubu_fast --stream-stdin --ring-kb 256 --scale base --steps 500 --batch 16 --workers 4 \
 	    --val data/wubu_val.txt --live-probes --save checkpoints/wubu.wubu --save-opt
 
-test_wubu_pretrain: $(OBJS) tests/test_wubu_pretrain.o
-	$(CC) $(CFLAGS) $(OBJS) tests/test_wubu_pretrain.o -o $@ $(LDFLAGS)
+test_wubu_pretrain: $(OBJ_STD) obj/std/tests/test_wubu_pretrain.o
+	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
 test: test_wubu_pretrain
 	./test_wubu_pretrain
 
-san:
-	$(CC) -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer -Iinclude -D_POSIX_C_SOURCE=200809L $(SRCS) tests/test_wubu_pretrain.c -o test_wubu_pretrain_san $(LDFLAGS)
+test_wubu_pretrain_san: $(OBJ_SAN) obj/san/tests/test_wubu_pretrain.o
+	$(CC) $(SANFLG) $^ -o $@ $(LDFLAGS)
+
+san: test_wubu_pretrain_san
 	./test_wubu_pretrain_san
+
+eval-regress:
+	./scripts/wubu_regression_eval.sh
 
 demo: wubu_pretrain
 	./wubu_pretrain --demo
@@ -69,4 +94,6 @@ bench: wubu_pretrain_fast
 	./wubu_pretrain_fast --bench
 
 clean:
-	rm -f $(OBJS) src/main.o src/wubu_main.o tests/test_wubu_pretrain.o wubu_pretrain wubu_pretrain_fast wubu wubu_fast test_wubu_pretrain test_wubu_pretrain_san *.ckpt
+	rm -rf obj src/*.o tests/*.o wubu_pretrain wubu_pretrain_fast wubu wubu_fast test_wubu_pretrain test_wubu_pretrain_san *.ckpt
+
+-include $(DEPS)

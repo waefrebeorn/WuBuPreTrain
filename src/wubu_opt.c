@@ -1,6 +1,8 @@
 #include "wubu_opt.h"
 #include "wubu_space.h"
+#include "wubu_tiling.h"
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 void wubu_holo_decompose(double g, int64_t *out_q, double *out_r)
@@ -64,4 +66,128 @@ double wubu_lr_warmup_cosine(int step, int warmup_steps, int total_steps, double
     if (progress < 0.0) progress = 0.0;
     if (progress > 1.0) progress = 1.0;
     return lr_min + 0.5 * (lr_max - lr_min) * (1.0 + cos(WUBU_PI * progress));
+}
+
+double wubu_lr_wsd(int step, int total_steps,
+                   double warmup_frac, double decay_frac,
+                   double lr_max, double min_lr_ratio,
+                   bool anneal_only)
+{
+    if (min_lr_ratio < 0.0) min_lr_ratio = 0.0;
+    if (min_lr_ratio > 1.0) min_lr_ratio = 1.0;
+    double lr_min = lr_max * min_lr_ratio;
+
+    if (total_steps <= 0) return lr_max;
+    if (step < 0) step = 0;
+
+    if (anneal_only) {
+        double progress = (total_steps > 1) ? ((double)step / (double)(total_steps - 1)) : 1.0;
+        if (progress < 0.0) progress = 0.0;
+        if (progress > 1.0) progress = 1.0;
+        return lr_min + 0.5 * (lr_max - lr_min) * (1.0 + cos(WUBU_PI * progress));
+    }
+
+    if (warmup_frac < 0.0) warmup_frac = 0.0;
+    if (warmup_frac > 1.0) warmup_frac = 1.0;
+    if (decay_frac  < 0.0) decay_frac  = 0.0;
+    if (decay_frac  > 1.0) decay_frac  = 1.0;
+
+    int w_steps = (warmup_frac > 0.0) ? (int)floor(warmup_frac * (double)total_steps + 0.5) : 0;
+    if (w_steps > total_steps) w_steps = total_steps;
+
+    int d_steps = (decay_frac > 0.0) ? (int)floor(decay_frac * (double)total_steps + 0.5) : 0;
+    if (d_steps > total_steps - w_steps) d_steps = total_steps - w_steps;
+
+    if (w_steps > 0 && step < w_steps) {
+        return lr_max * (double)(step + 1) / (double)w_steps;
+    }
+
+    int decay_start = total_steps - d_steps;
+    if (d_steps > 0 && step >= decay_start) {
+        double progress = (d_steps > 1) ? ((double)(step - decay_start) / (double)(d_steps - 1)) : 1.0;
+        if (progress < 0.0) progress = 0.0;
+        if (progress > 1.0) progress = 1.0;
+        return lr_min + 0.5 * (lr_max - lr_min) * (1.0 + cos(WUBU_PI * progress));
+    }
+
+    return lr_max;
+}
+
+int wubu_newton_schulz5(float *G, size_t rows, size_t cols,
+                        int steps, double a, double b, double c, double eps)
+{
+    if (!G || rows == 0u || cols == 0u || steps < 0) return -1;
+    if (steps == 0) return 0;
+
+    const size_t total = rows * cols;
+    double norm2 = 0.0;
+    for (size_t i = 0; i < total; i++) {
+        double v = (double)G[i];
+        norm2 += v * v;
+    }
+    if (norm2 <= 1e-30) return 0;
+
+    const double inv_norm = 1.0 / (sqrt(norm2) + (eps > 0.0 ? eps : 1e-7));
+    const bool transposed = (rows > cols);
+    const size_t m = transposed ? cols : rows; /* m <= n */
+    const size_t n = transposed ? rows : cols;
+
+    const size_t mn = m * n;
+    const size_t mm = m * m;
+    float *buf = (float *)malloc((2u * mn + 3u * mm) * sizeof(float));
+    if (!buf) return -1;
+
+    float *X     = buf;
+    float *X_new = X + mn;
+    float *A     = X_new + mn;
+    float *A2    = A + mm;
+    float *B     = A2 + mm;
+
+    if (transposed) {
+        for (size_t r = 0; r < rows; r++) {
+            for (size_t k = 0; k < cols; k++) {
+                X[k * rows + r] = (float)((double)G[r * cols + k] * inv_norm);
+            }
+        }
+    } else {
+        for (size_t i = 0; i < total; i++) {
+            X[i] = (float)((double)G[i] * inv_norm);
+        }
+    }
+
+    WuBuTileConfig tcfg;
+    memset(&tcfg, 0, sizeof(tcfg));
+    tcfg.max_scratch_bytes = 64u * 1024u;
+    tcfg.order = WUBU_TILE_Z_ORDER;
+    for (int it = 0; it < steps; it++) {
+        /* A = X X^T (m x m) */
+        wubu_tiled_gemm(m, m, n, X, false, X, true, A, false, &tcfg, NULL);
+        /* A2 = A A (m x m) */
+        wubu_tiled_gemm(m, m, m, A, false, A, false, A2, false, &tcfg, NULL);
+        /* B = b * A + c * A2 (m x m) */
+        for (size_t i = 0; i < mm; i++) {
+            B[i] = (float)(b * (double)A[i] + c * (double)A2[i]);
+        }
+        /* X_new = B X + a X (m x n) */
+        wubu_tiled_gemm(m, n, m, B, false, X, false, X_new, false, &tcfg, NULL);
+        for (size_t i = 0; i < mn; i++) {
+            X_new[i] = (float)(a * (double)X[i] + (double)X_new[i]);
+        }
+        float *tmp = X;
+        X = X_new;
+        X_new = tmp;
+    }
+
+    if (transposed) {
+        for (size_t r = 0; r < rows; r++) {
+            for (size_t k = 0; k < cols; k++) {
+                G[r * cols + k] = X[k * rows + r];
+            }
+        }
+    } else {
+        memcpy(G, X, total * sizeof(float));
+    }
+
+    free(buf);
+    return 0;
 }

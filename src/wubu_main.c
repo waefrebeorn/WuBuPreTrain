@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 static uint8_t *read_entire_file(const char *path, size_t *out_len)
 {
@@ -24,6 +25,349 @@ static uint8_t *read_entire_file(const char *path, size_t *out_len)
     return buf;
 }
 
+typedef struct {
+    bool           has_z_loss;
+    double         z_loss;
+    bool           has_opt_type;
+    WuBuOptType    opt_type;
+    bool           has_muon_lr;
+    double         muon_lr;
+    bool           has_muon_mom;
+    double         muon_mom;
+    bool           has_muon_ns_steps;
+    int            muon_ns_steps;
+    bool           has_schedule;
+    WuBuLrSchedule schedule;
+    bool           has_wsd_decay_frac;
+    double         wsd_decay_frac;
+    bool           has_rope_base;
+    double         rope_base;
+    bool           has_rope_scale;
+    double         rope_scale;
+} WuBuCliTrainOverrides;
+
+static void apply_pretrain_overrides(WuBuConfig *cfg, const WuBuCliTrainOverrides *o)
+{
+    if (o->has_z_loss)           cfg->z_loss         = (float)o->z_loss;
+    if (o->has_opt_type)         cfg->opt_type       = (uint32_t)o->opt_type;
+    if (o->has_muon_lr)          cfg->muon_lr        = (float)o->muon_lr;
+    if (o->has_muon_mom)         cfg->muon_beta      = (float)o->muon_mom;
+    if (o->has_muon_ns_steps)    cfg->ns_steps       = (uint32_t)o->muon_ns_steps;
+    if (o->has_schedule)         cfg->lr_schedule    = (uint32_t)o->schedule;
+    if (o->has_wsd_decay_frac)   cfg->decay_frac     = (float)o->wsd_decay_frac;
+    if (o->has_rope_base)        cfg->rope_base      = (float)o->rope_base;
+    if (o->has_rope_scale)       cfg->ctx_scale      = (float)o->rope_scale;
+}
+
+static bool build_dist_peers(char *buf, size_t cap, const char *host, int port, int world)
+{
+    if (!host || !buf || cap == 0u) return false;
+    size_t off = 0u;
+    for (int i = 0; i < world; i++) {
+        int n = snprintf(buf + off, cap - off, "%s%s:%d", i ? "," : "", host, port);
+        if (n < 0 || (size_t)n >= cap - off) return false;
+        off += (size_t)n;
+    }
+    return true;
+}
+
+typedef struct {
+    int      has_window, has_c_init, has_c_min, has_c_max;
+    int      has_temp, has_tbeta, has_nest_decay;
+    uint32_t window;
+    float    c_init, c_min, c_max, temp, tbeta, nest_decay;
+} WuBuAttnOverrides;
+
+static int any_attn_override(const WuBuAttnOverrides *o)
+{
+    return o->has_window || o->has_c_init || o->has_c_min || o->has_c_max ||
+           o->has_temp || o->has_tbeta || o->has_nest_decay;
+}
+
+static void apply_attn_overrides(WuBuConfig *cfg, const WuBuAttnOverrides *o)
+{
+    if (o->has_window)     cfg->attn_window       = o->window;
+    if (o->has_c_init)     cfg->attn_c_init       = o->c_init;
+    if (o->has_c_min)      cfg->attn_c_min        = o->c_min;
+    if (o->has_c_max)      cfg->attn_c_max        = o->c_max;
+    if (o->has_temp)       cfg->attn_temp         = o->temp;
+    if (o->has_tbeta)      cfg->attn_tangent_beta = o->tbeta;
+    if (o->has_nest_decay) cfg->attn_nest_decay   = o->nest_decay;
+}
+
+static int load_model_with_attn(WuBuModel *m, const char *path, const WuBuAttnOverrides *ao)
+{
+    if (!any_attn_override(ao)) return wubu_load(m, path);
+    WuBuModel base;
+    if (wubu_load(&base, path) != 0) return -1;
+    WuBuConfig oc = base.cfg;
+    apply_attn_overrides(&oc, ao);
+    wubu_free(&base);
+    size_t loaded = 0, total = 0;
+    int rc = wubu_load_warm(m, path, &oc, &loaded, &total);
+    if (rc == 0) {
+        printf("[WuBu] Warm-started %s: %zu/%zu tensors loaded (new atomic ball cleanly init)\n",
+               path, loaded, total);
+    }
+    return rc;
+}
+
+
+/* ── Fast exact byte-level log-probability evaluator (--eval-logprobs) ── */
+
+static int read_dynamic_line(FILE *fp, char **buf, size_t *cap, size_t *out_len)
+{
+    if (*cap == 0u) {
+        *cap = 4096u;
+        *buf = (char *)malloc(*cap);
+        if (!*buf) return -1;
+    }
+    size_t len = 0u;
+    int ch;
+    while ((ch = fgetc(fp)) != EOF) {
+        if (len + 2u >= *cap) {
+            size_t ncap = (*cap) * 2u;
+            char *nb = (char *)realloc(*buf, ncap);
+            if (!nb) return -1;
+            *buf = nb;
+            *cap = ncap;
+        }
+        if (ch == '\n') break;
+        (*buf)[len++] = (char)ch;
+    }
+    if (ch == EOF && len == 0u) return 0;
+    if (len > 0u && (*buf)[len - 1u] == '\r') len--;
+    (*buf)[len] = '\0';
+    *out_len = len;
+    return 1;
+}
+
+static int hex_val(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+static int append_byte(uint8_t **out, size_t *len, size_t *cap, uint8_t b)
+{
+    if (*len + 2u >= *cap) {
+        size_t ncap = (*cap == 0u) ? 256u : (*cap * 2u);
+        uint8_t *nb = (uint8_t *)realloc(*out, ncap);
+        if (!nb) return -1;
+        *out = nb;
+        *cap = ncap;
+    }
+    (*out)[(*len)++] = b;
+    return 0;
+}
+
+static int append_utf8(uint8_t **out, size_t *len, size_t *cap, uint32_t cp)
+{
+    if (cp <= 0x7Fu) {
+        return append_byte(out, len, cap, (uint8_t)cp);
+    } else if (cp <= 0x7FFu) {
+        if (append_byte(out, len, cap, (uint8_t)(0xC0u | (cp >> 6))) != 0) return -1;
+        return append_byte(out, len, cap, (uint8_t)(0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0xFFFFu) {
+        if (append_byte(out, len, cap, (uint8_t)(0xE0u | (cp >> 12))) != 0) return -1;
+        if (append_byte(out, len, cap, (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu))) != 0) return -1;
+        return append_byte(out, len, cap, (uint8_t)(0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0x10FFFFu) {
+        if (append_byte(out, len, cap, (uint8_t)(0xF0u | (cp >> 18))) != 0) return -1;
+        if (append_byte(out, len, cap, (uint8_t)(0x80u | ((cp >> 12) & 0x3Fu))) != 0) return -1;
+        if (append_byte(out, len, cap, (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu))) != 0) return -1;
+        return append_byte(out, len, cap, (uint8_t)(0x80u | (cp & 0x3Fu)));
+    }
+    return 0;
+}
+
+/* Extract a JSON string field value by exact key name from a flat JSON object line. */
+static int extract_json_string_field(const char *line, const char *key,
+                                     uint8_t **out_buf, size_t *out_len)
+{
+    *out_buf = NULL;
+    *out_len = 0u;
+    size_t klen = strlen(key);
+    const char *p = line;
+    while (*p) {
+        /* Find next quoted string */
+        while (*p && *p != '"') p++;
+        if (*p != '"') break;
+        p++;
+        const char *kstart = p;
+        while (*p && *p != '"') {
+            if (*p == '\\' && p[1]) p += 2;
+            else p++;
+        }
+        if (*p != '"') break;
+        size_t found_len = (size_t)(p - kstart);
+        p++; /* skip closing quote */
+        const char *after_key = p;
+        while (*after_key == ' ' || *after_key == '\t') after_key++;
+        if (*after_key == ':' && found_len == klen && memcmp(kstart, key, klen) == 0) {
+            after_key++;
+            while (*after_key == ' ' || *after_key == '\t') after_key++;
+            if (*after_key != '"') return -1;
+            after_key++;
+            size_t cap = 0u, len = 0u;
+            uint8_t *buf = NULL;
+            while (*after_key && *after_key != '"') {
+                if (*after_key == '\\' && after_key[1]) {
+                    after_key++;
+                    char esc = *after_key++;
+                    switch (esc) {
+                        case '"':  if (append_byte(&buf, &len, &cap, '"')  != 0) { free(buf); return -1; } break;
+                        case '\\': if (append_byte(&buf, &len, &cap, '\\') != 0) { free(buf); return -1; } break;
+                        case '/':  if (append_byte(&buf, &len, &cap, '/')  != 0) { free(buf); return -1; } break;
+                        case 'b':  if (append_byte(&buf, &len, &cap, '\b') != 0) { free(buf); return -1; } break;
+                        case 'f':  if (append_byte(&buf, &len, &cap, '\f') != 0) { free(buf); return -1; } break;
+                        case 'n':  if (append_byte(&buf, &len, &cap, '\n') != 0) { free(buf); return -1; } break;
+                        case 'r':  if (append_byte(&buf, &len, &cap, '\r') != 0) { free(buf); return -1; } break;
+                        case 't':  if (append_byte(&buf, &len, &cap, '\t') != 0) { free(buf); return -1; } break;
+                        case 'u': {
+                            int h0 = after_key[0] ? hex_val(after_key[0]) : -1;
+                            int h1 = (h0 >= 0 && after_key[1]) ? hex_val(after_key[1]) : -1;
+                            int h2 = (h1 >= 0 && after_key[2]) ? hex_val(after_key[2]) : -1;
+                            int h3 = (h2 >= 0 && after_key[3]) ? hex_val(after_key[3]) : -1;
+                            if (h3 < 0) { free(buf); return -1; }
+                            uint32_t cp = (uint32_t)((h0 << 12) | (h1 << 8) | (h2 << 4) | h3);
+                            after_key += 4;
+                            /* Handle UTF-16 surrogate pair if present */
+                            if (cp >= 0xD800u && cp <= 0xDBFFu && after_key[0] == '\\' && after_key[1] == 'u') {
+                                int l0 = after_key[2] ? hex_val(after_key[2]) : -1;
+                                int l1 = (l0 >= 0 && after_key[3]) ? hex_val(after_key[3]) : -1;
+                                int l2 = (l1 >= 0 && after_key[4]) ? hex_val(after_key[4]) : -1;
+                                int l3 = (l2 >= 0 && after_key[5]) ? hex_val(after_key[5]) : -1;
+                                if (l3 >= 0) {
+                                    uint32_t lo = (uint32_t)((l0 << 12) | (l1 << 8) | (l2 << 4) | l3);
+                                    if (lo >= 0xDC00u && lo <= 0xDFFFu) {
+                                        cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                                        after_key += 6;
+                                    }
+                                }
+                            }
+                            if (append_utf8(&buf, &len, &cap, cp) != 0) { free(buf); return -1; }
+                            break;
+                        }
+                        default:
+                            if (append_byte(&buf, &len, &cap, (uint8_t)esc) != 0) { free(buf); return -1; }
+                            break;
+                    }
+                } else {
+                    if (append_byte(&buf, &len, &cap, (uint8_t)(*after_key++)) != 0) { free(buf); return -1; }
+                }
+            }
+            if (!buf) {
+                buf = (uint8_t *)calloc(1u, 1u);
+                if (!buf) return -1;
+            } else {
+                buf[len] = 0u;
+            }
+            *out_buf = buf;
+            *out_len = len;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static double log_softmax_byte(const float *logits, uint8_t target)
+{
+    double max_l = (double)logits[0];
+    for (size_t v = 1u; v < WUBU_MODEL_VOCAB; v++) {
+        if ((double)logits[v] > max_l) max_l = (double)logits[v];
+    }
+    double sum_exp = 0.0;
+    for (size_t v = 0u; v < WUBU_MODEL_VOCAB; v++) {
+        sum_exp += exp((double)logits[v] - max_l);
+    }
+    return (double)logits[target] - max_l - log(sum_exp);
+}
+
+static int run_eval_logprobs_stdin(const WuBuModel *m)
+{
+    WuBuState st;
+    if (wubu_state_init(&st, &m->cfg) != 0) return -1;
+
+    char *line = NULL;
+    size_t cap = 0u, llen = 0u;
+    float logits[WUBU_MODEL_VOCAB];
+    int rc = 0;
+
+    while (1) {
+        int r = read_dynamic_line(stdin, &line, &cap, &llen);
+        if (r < 0) { rc = -1; break; }
+        if (r == 0) break;
+        if (llen == 0u) continue;
+
+        uint8_t *prompt_buf = NULL, *cont_buf = NULL;
+        size_t prompt_len = 0u, cont_len = 0u;
+
+        const char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '{') {
+            if (extract_json_string_field(p, "prompt", &prompt_buf, &prompt_len) != 0 ||
+                extract_json_string_field(p, "continuation", &cont_buf, &cont_len) != 0) {
+                free(prompt_buf);
+                free(cont_buf);
+                fprintf(stderr, "ERROR: --eval-logprobs failed to parse JSONL line\n");
+                rc = -1;
+                break;
+            }
+        } else {
+            const char *tab = strchr(line, '\t');
+            if (!tab) {
+                fprintf(stderr, "ERROR: --eval-logprobs expected JSONL or prompt\\tcontinuation\n");
+                rc = -1;
+                break;
+            }
+            prompt_len = (size_t)(tab - line);
+            cont_len = llen - prompt_len - 1u;
+            prompt_buf = (uint8_t *)malloc(prompt_len + 1u);
+            cont_buf   = (uint8_t *)malloc(cont_len + 1u);
+            if (!prompt_buf || !cont_buf) {
+                free(prompt_buf); free(cont_buf);
+                rc = -1; break;
+            }
+            if (prompt_len > 0u) memcpy(prompt_buf, line, prompt_len);
+            if (cont_len > 0u) memcpy(cont_buf, tab + 1, cont_len);
+            prompt_buf[prompt_len] = 0u;
+            cont_buf[cont_len] = 0u;
+        }
+
+        wubu_state_reset(&st);
+        if (prompt_len == 0u) {
+            wubu_step_token(m, &st, (uint8_t)'\n', logits);
+        } else {
+            for (size_t i = 0u; i < prompt_len; i++) {
+                wubu_step_token(m, &st, prompt_buf[i], logits);
+            }
+        }
+
+        double sum_logp = 0.0;
+        for (size_t j = 0u; j < cont_len; j++) {
+            sum_logp += log_softmax_byte(logits, cont_buf[j]);
+            if (j + 1u < cont_len) {
+                wubu_step_token(m, &st, cont_buf[j], logits);
+            }
+        }
+        double mean_logp = (cont_len > 0u) ? (sum_logp / (double)cont_len) : 0.0;
+        printf("{\"sum_logp\": %.8f, \"mean_logp\": %.8f, \"n_bytes\": %zu}\n",
+               sum_logp, mean_logp, cont_len);
+
+        free(prompt_buf);
+        free(cont_buf);
+    }
+
+    fflush(stdout);
+    free(line);
+    wubu_state_free(&st);
+    return rc;
+}
+
+
 static void print_usage(const char *prog)
 {
     printf("WuBu -- Live-Use, Live-Testing C11 Nested Hyperbolic Base Model\n");
@@ -32,11 +376,21 @@ static void print_usage(const char *prog)
            "             [--steps N] [--max-seconds S] [--batch B] [--workers W] [--lr LR]\n"
            "             [--loops K] [--loop-alpha A] [--stoch-loops] [--contrastive-loop gamma]\n"
            "             [--lambda-conf F] [--tangent-beta F] [--c-min-base F] [--c-min-ratio F]\n"
+"             [--mtp-steps K] [--mtp-weight F] [--patch-size P] [--patch-entropy-thresh F]\n"
+"             [--delta-mem] [--delta-rank R] [--delta-beta-init F]\n"
+"             [--logit-softcap F] [--ema-decay F]\n"
+           "             [--attn-window W] [--attn-c-init C] [--attn-c-min C] [--attn-c-max C]\n"
+           "             [--attn-temp T] [--attn-tangent-beta B] [--attn-nest-decay R]\n"
+           "             [--z-loss F] [--opt adamw|muon] [--muon-lr F] [--muon-mom F]\n"
+           "             [--muon-ns-steps N] [--grad-accum N] [--schedule cosine|wsd] [--wsd-decay-frac F]\n"
+           "             [--rope-base F] [--rope-scale F]\n"
+           "             [--dist-rank R] [--dist-world W] [--dist-master HOST] [--dist-port P]\n"
            "             [--resume <in.wubu>] [--save <out.wubu>] [--save-opt] [--live-probes]\n", prog);
     printf("  Stream: python3 scripts/stream_parquet.py | %s --stream-stdin [--ring-kb 256]\n"
            "             [--val <val.txt>] [--steps N] [--max-seconds S] [--resume <in.wubu>] [--save <out.wubu>]\n"
            "             [--loops K] [--stoch-loops] [--contrastive-loop gamma]\n", prog);
     printf("  Eval:   %s --eval <ckpt.wubu> [--val <val.txt>] [--val-domains name:path,...] [--loops K]\n", prog);
+    printf("  LogP:   %s --eval-logprobs <ckpt.wubu> [--stdin-jsonl] [--loops K]\n", prog);
     printf("  Infer:  %s --load <ckpt.wubu> --prompt \"...\" [--tokens N] [--temp T] [--top-p P] [--seed S]\n"
            "             [--loops K] [--contrastive-loop gamma]\n", prog);
     printf("  Live:   %s --load <ckpt.wubu> --live [--adapt-steps 3] [--adapt-lr 1e-3] [--save <out.wubu>]\n"
@@ -69,6 +423,8 @@ int main(int argc, char **argv)
     const char *save_path    = "checkpoints/wubu.wubu";
     const char *load_path    = NULL;
     const char *eval_path    = NULL;
+    const char *eval_lp_path = NULL;
+    bool        stdin_jsonl  = false;
     const char *prompt       = NULL;
     bool        stream_stdin = false;
     bool        interactive  = false;
@@ -92,6 +448,45 @@ int main(int argc, char **argv)
     double c_min_base         = 0.05;
     bool   has_c_min_ratio    = false;
     double c_min_ratio        = 1.6180339887498948482;
+    bool   has_mtp_steps      = false;
+    int    mtp_steps          = 1;
+    bool   has_mtp_weight     = false;
+    double mtp_weight         = 0.3;
+    bool   has_patch_size     = false;
+    int    patch_size         = 1;
+    bool   has_patch_entropy  = false;
+    double patch_entropy_thresh = 0.0;
+    bool   delta_mem          = false;
+    bool   has_delta_rank     = false;
+    int    delta_rank         = 0;
+    bool   has_delta_beta     = false;
+    double delta_beta_init    = 0.15;
+    bool   has_logit_softcap  = false;
+    double logit_softcap      = 0.0;
+    double ema_decay          = 0.0;
+
+    int    has_attn_window     = 0;
+    int    has_attn_c_init     = 0;
+    int    has_attn_c_min      = 0;
+    int    has_attn_c_max      = 0;
+    int    has_attn_temp       = 0;
+    int    has_attn_tbeta      = 0;
+    int    has_attn_nest_decay = 0;
+    uint32_t attn_window_cli     = 0u;
+    double   attn_c_init_cli     = 0.0;
+    double   attn_c_min_cli      = 0.0;
+    double   attn_c_max_cli      = 0.0;
+    double   attn_temp_cli       = 0.0;
+    double   attn_tbeta_cli      = 0.0;
+    double   attn_nest_decay_cli = 0.0;
+
+    WuBuCliTrainOverrides pretrain_ov;
+    memset(&pretrain_ov, 0, sizeof(pretrain_ov));
+    int        grad_accum      = 1;
+    int        dist_rank       = 0;
+    int        dist_world      = 1;
+    int        dist_port       = 29500;
+    const char *dist_master    = "127.0.0.1";
 
     int    steps       = 600;
     double max_seconds = 0.0;
@@ -116,6 +511,8 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--save") == 0 && i + 1 < argc)         save_path    = argv[++i];
         else if (strcmp(argv[i], "--load") == 0 && i + 1 < argc)         load_path    = argv[++i];
         else if (strcmp(argv[i], "--eval") == 0 && i + 1 < argc)         eval_path    = argv[++i];
+        else if (strcmp(argv[i], "--eval-logprobs") == 0 && i + 1 < argc) eval_lp_path = argv[++i];
+        else if (strcmp(argv[i], "--stdin-jsonl") == 0)                  stdin_jsonl  = true;
         else if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc)       prompt       = argv[++i];
         else if (strcmp(argv[i], "--interactive") == 0)                  interactive  = true;
         else if (strcmp(argv[i], "--live") == 0)                         live_mode    = true;
@@ -155,6 +552,127 @@ int main(int argc, char **argv)
             c_min_ratio = atof(argv[++i]);
             has_c_min_ratio = true;
         }
+        else if (strcmp(argv[i], "--mtp-steps") == 0 && i + 1 < argc) {
+            mtp_steps = atoi(argv[++i]);
+            if (mtp_steps < 1) mtp_steps = 1;
+            if (mtp_steps > (int)WUBU_MODEL_MAX_MTP_STEPS) mtp_steps = (int)WUBU_MODEL_MAX_MTP_STEPS;
+            has_mtp_steps = true;
+        }
+        else if (strcmp(argv[i], "--mtp-weight") == 0 && i + 1 < argc) {
+            mtp_weight = atof(argv[++i]);
+            if (mtp_weight < 0.0) mtp_weight = 0.0;
+            has_mtp_weight = true;
+        }
+        else if (strcmp(argv[i], "--patch-size") == 0 && i + 1 < argc) {
+            patch_size = atoi(argv[++i]);
+            if (patch_size < 1) patch_size = 1;
+            if (patch_size > (int)WUBU_MODEL_MAX_PATCH_SIZE) patch_size = (int)WUBU_MODEL_MAX_PATCH_SIZE;
+            has_patch_size = true;
+        }
+        else if (strcmp(argv[i], "--patch-entropy-thresh") == 0 && i + 1 < argc) {
+            patch_entropy_thresh = atof(argv[++i]);
+            if (patch_entropy_thresh < 0.0) patch_entropy_thresh = 0.0;
+            has_patch_entropy = true;
+        }
+        else if (strcmp(argv[i], "--delta-mem") == 0)                    delta_mem    = true;
+        else if (strcmp(argv[i], "--delta-rank") == 0 && i + 1 < argc) {
+            delta_rank = atoi(argv[++i]);
+            if (delta_rank < 0) delta_rank = 0;
+            if (delta_rank > 32) delta_rank = 32;
+            has_delta_rank = true;
+        }
+        else if (strcmp(argv[i], "--delta-beta-init") == 0 && i + 1 < argc) {
+            delta_beta_init = atof(argv[++i]);
+            has_delta_beta = true;
+        }
+        else if (strcmp(argv[i], "--logit-softcap") == 0 && i + 1 < argc) {
+            logit_softcap = atof(argv[++i]);
+            if (logit_softcap < 0.0) logit_softcap = 0.0;
+            has_logit_softcap = true;
+        }
+        else if (strcmp(argv[i], "--ema-decay") == 0 && i + 1 < argc) {
+            ema_decay = atof(argv[++i]);
+            if (ema_decay < 0.0) ema_decay = 0.0;
+            if (ema_decay >= 1.0) ema_decay = 0.9999;
+        }
+        else if (strcmp(argv[i], "--attn-window") == 0 && i + 1 < argc) {
+            long v = atol(argv[++i]);
+            attn_window_cli = (v > 0) ? (uint32_t)v : 0u;
+            has_attn_window = 1;
+        }
+        else if (strcmp(argv[i], "--attn-c-init") == 0 && i + 1 < argc) {
+            attn_c_init_cli = atof(argv[++i]);
+            has_attn_c_init = 1;
+        }
+        else if (strcmp(argv[i], "--attn-c-min") == 0 && i + 1 < argc) {
+            attn_c_min_cli = atof(argv[++i]);
+            has_attn_c_min = 1;
+        }
+        else if (strcmp(argv[i], "--attn-c-max") == 0 && i + 1 < argc) {
+            attn_c_max_cli = atof(argv[++i]);
+            has_attn_c_max = 1;
+        }
+        else if (strcmp(argv[i], "--attn-temp") == 0 && i + 1 < argc) {
+            attn_temp_cli = atof(argv[++i]);
+            has_attn_temp = 1;
+        }
+        else if (strcmp(argv[i], "--attn-tangent-beta") == 0 && i + 1 < argc) {
+            attn_tbeta_cli = atof(argv[++i]);
+            has_attn_tbeta = 1;
+        }
+        else if (strcmp(argv[i], "--attn-nest-decay") == 0 && i + 1 < argc) {
+            attn_nest_decay_cli = atof(argv[++i]);
+            has_attn_nest_decay = 1;
+        }
+        else if (strcmp(argv[i], "--z-loss") == 0 && i + 1 < argc) {
+            pretrain_ov.z_loss = atof(argv[++i]);
+            if (pretrain_ov.z_loss < 0.0) pretrain_ov.z_loss = 0.0;
+            pretrain_ov.has_z_loss = true;
+        }
+        else if (strcmp(argv[i], "--opt") == 0 && i + 1 < argc) {
+            const char *v = argv[++i];
+            pretrain_ov.opt_type = (strcmp(v, "muon") == 0) ? WUBU_OPT_MUON : WUBU_OPT_ADAMW;
+            pretrain_ov.has_opt_type = true;
+        }
+        else if (strcmp(argv[i], "--muon-lr") == 0 && i + 1 < argc) {
+            pretrain_ov.muon_lr = atof(argv[++i]);
+            pretrain_ov.has_muon_lr = true;
+        }
+        else if (strcmp(argv[i], "--muon-mom") == 0 && i + 1 < argc) {
+            pretrain_ov.muon_mom = atof(argv[++i]);
+            pretrain_ov.has_muon_mom = true;
+        }
+        else if (strcmp(argv[i], "--muon-ns-steps") == 0 && i + 1 < argc) {
+            pretrain_ov.muon_ns_steps = atoi(argv[++i]);
+            if (pretrain_ov.muon_ns_steps < 1) pretrain_ov.muon_ns_steps = 1;
+            pretrain_ov.has_muon_ns_steps = true;
+        }
+        else if (strcmp(argv[i], "--schedule") == 0 && i + 1 < argc) {
+            const char *v = argv[++i];
+            pretrain_ov.schedule = (strcmp(v, "wsd") == 0) ? WUBU_LR_WSD : WUBU_LR_COSINE;
+            pretrain_ov.has_schedule = true;
+        }
+        else if (strcmp(argv[i], "--wsd-decay-frac") == 0 && i + 1 < argc) {
+            pretrain_ov.wsd_decay_frac = atof(argv[++i]);
+            pretrain_ov.has_wsd_decay_frac = true;
+        }
+        else if (strcmp(argv[i], "--rope-base") == 0 && i + 1 < argc) {
+            pretrain_ov.rope_base = atof(argv[++i]);
+            pretrain_ov.has_rope_base = true;
+        }
+        else if (strcmp(argv[i], "--rope-scale") == 0 && i + 1 < argc) {
+            pretrain_ov.rope_scale = atof(argv[++i]);
+            if (pretrain_ov.rope_scale <= 0.0) pretrain_ov.rope_scale = 1.0;
+            pretrain_ov.has_rope_scale = true;
+        }
+        else if (strcmp(argv[i], "--grad-accum") == 0 && i + 1 < argc) {
+            grad_accum = atoi(argv[++i]);
+            if (grad_accum < 1) grad_accum = 1;
+        }
+        else if (strcmp(argv[i], "--dist-rank") == 0 && i + 1 < argc)  dist_rank  = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--dist-world") == 0 && i + 1 < argc) dist_world = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--dist-master") == 0 && i + 1 < argc) dist_master = argv[++i];
+        else if (strcmp(argv[i], "--dist-port") == 0 && i + 1 < argc)  dist_port  = atoi(argv[++i]);
         else if (strcmp(argv[i], "--steps") == 0 && i + 1 < argc)        steps        = atoi(argv[++i]);
         else if (strcmp(argv[i], "--max-seconds") == 0 && i + 1 < argc)  max_seconds  = atof(argv[++i]);
         else if (strcmp(argv[i], "--batch") == 0 && i + 1 < argc)        batch_size   = atoi(argv[++i]);
@@ -177,13 +695,30 @@ int main(int argc, char **argv)
         }
     }
 
+    WuBuAttnOverrides ao;
+    memset(&ao, 0, sizeof(ao));
+    ao.has_window     = has_attn_window;
+    ao.has_c_init     = has_attn_c_init;
+    ao.has_c_min      = has_attn_c_min;
+    ao.has_c_max      = has_attn_c_max;
+    ao.has_temp       = has_attn_temp;
+    ao.has_tbeta      = has_attn_tbeta;
+    ao.has_nest_decay = has_attn_nest_decay;
+    ao.window         = attn_window_cli;
+    ao.c_init         = (float)attn_c_init_cli;
+    ao.c_min          = (float)attn_c_min_cli;
+    ao.c_max          = (float)attn_c_max_cli;
+    ao.temp           = (float)attn_temp_cli;
+    ao.tbeta          = (float)attn_tbeta_cli;
+    ao.nest_decay     = (float)attn_nest_decay_cli;
+
     if (train_path || stream_stdin) {
         size_t val_len = 0;
         uint8_t *val_buf = val_path ? read_entire_file(val_path, &val_len) : NULL;
 
         WuBuModel m;
         if (resume_path) {
-            if (wubu_load(&m, resume_path) != 0) {
+            if (load_model_with_attn(&m, resume_path, &ao) != 0) {
                 fprintf(stderr, "ERROR: failed to resume from %s\n", resume_path);
                 free(val_buf);
                 return 1;
@@ -195,6 +730,24 @@ int main(int argc, char **argv)
             if (has_tangent_beta) m.cfg.tangent_beta = (float)tangent_beta;
             if (has_c_min_base) m.cfg.c_min_base = (float)c_min_base;
             if (has_c_min_ratio) m.cfg.c_min_ratio = (float)c_min_ratio;
+            if (has_logit_softcap) m.cfg.logit_softcap = (float)logit_softcap;
+            if (has_mtp_steps || has_mtp_weight || has_patch_size || has_patch_entropy || delta_mem || has_delta_rank || has_delta_beta) {
+                WuBuConfig ov = m.cfg;
+                if (has_mtp_steps) ov.mtp_steps = (uint32_t)mtp_steps;
+                if (has_mtp_weight) ov.mtp_weight = (float)mtp_weight;
+                if (has_patch_size) ov.patch_size = (uint32_t)patch_size;
+                if (has_patch_entropy) ov.patch_entropy_thresh = (float)patch_entropy_thresh;
+                if (delta_mem || has_delta_rank || has_delta_beta) ov.delta_mem = 1u;
+                if (has_delta_rank) ov.delta_rank = (uint32_t)delta_rank;
+                if (has_delta_beta) ov.delta_beta_init = (float)delta_beta_init;
+                wubu_free(&m);
+                if (wubu_load_with_config(&m, resume_path, &ov) != 0) {
+                    fprintf(stderr, "ERROR: failed to warm-start resume from %s\n", resume_path);
+                    free(val_buf);
+                    return 1;
+                }
+            }
+            apply_pretrain_overrides(&m.cfg, &pretrain_ov);
             printf("[WuBu] Resumed %s at step=%llu tokens=%llu best_bpc=%.4f\n",
                    resume_path, (unsigned long long)m.step, (unsigned long long)m.tokens_seen, m.best_val_bpc);
         } else {
@@ -207,6 +760,16 @@ int main(int argc, char **argv)
             if (has_tangent_beta) cfg.tangent_beta = (float)tangent_beta;
             if (has_c_min_base) cfg.c_min_base = (float)c_min_base;
             if (has_c_min_ratio) cfg.c_min_ratio = (float)c_min_ratio;
+            if (has_mtp_steps) cfg.mtp_steps = (uint32_t)mtp_steps;
+            if (has_mtp_weight) cfg.mtp_weight = (float)mtp_weight;
+            if (has_patch_size) cfg.patch_size = (uint32_t)patch_size;
+            if (has_patch_entropy) cfg.patch_entropy_thresh = (float)patch_entropy_thresh;
+            if (delta_mem || has_delta_rank || has_delta_beta) cfg.delta_mem = 1u;
+            if (has_delta_rank) cfg.delta_rank = (uint32_t)delta_rank;
+            if (has_delta_beta) cfg.delta_beta_init = (float)delta_beta_init;
+            if (has_logit_softcap) cfg.logit_softcap = (float)logit_softcap;
+            apply_pretrain_overrides(&cfg, &pretrain_ov);
+            apply_attn_overrides(&cfg, &ao);
             if (wubu_init(&m, &cfg, seed) != 0) {
                 fprintf(stderr, "ERROR: model init failed\n");
                 free(val_buf);
@@ -233,7 +796,35 @@ int main(int argc, char **argv)
         tc.save_opt_state = save_opt;
         tc.live_probes    = live_probes;
         tc.stoch_loops    = stoch_loops;
+        tc.ema_decay      = ema_decay;
         tc.save_path      = save_path;
+        tc.grad_accum     = grad_accum;
+        tc.lr_schedule    = (WuBuLrSchedule)m.cfg.lr_schedule;
+        tc.warmup_frac    = (double)m.cfg.warmup_frac;
+        tc.decay_frac     = (double)m.cfg.decay_frac;
+        tc.min_lr_ratio   = (double)m.cfg.min_lr_ratio;
+        tc.anneal_only    = false;
+        tc.z_loss         = (double)m.cfg.z_loss;
+        tc.opt_type       = (WuBuOptType)m.cfg.opt_type;
+        tc.muon_lr        = (double)m.cfg.muon_lr;
+        tc.muon_beta      = (double)m.cfg.muon_beta;
+        tc.ns_steps       = (int)m.cfg.ns_steps;
+        tc.ns_a           = (double)m.cfg.ns_a;
+        tc.ns_b           = (double)m.cfg.ns_b;
+        tc.ns_c           = (double)m.cfg.ns_c;
+        char dist_peers[2048];
+        dist_peers[0] = '\0';
+        if (dist_world > 1) {
+            if (!build_dist_peers(dist_peers, sizeof(dist_peers), dist_master, dist_port, dist_world)) {
+                fprintf(stderr, "ERROR: invalid --dist-* peer configuration\n");
+                wubu_free(&m);
+                free(val_buf);
+                return 1;
+            }
+        }
+        tc.hive_rank      = dist_rank;
+        tc.hive_world     = dist_world;
+        tc.hive_peers     = (dist_world > 1) ? dist_peers : NULL;
 
         WuBuTrainStats st;
         int rc = 0;
@@ -272,11 +863,38 @@ int main(int argc, char **argv)
         return rc;
     }
 
+    if (eval_lp_path) {
+        WuBuModel m;
+        if (wubu_load(&m, eval_lp_path) != 0) {
+            fprintf(stderr, "ERROR: cannot load checkpoint %s\n", eval_lp_path);
+            return 1;
+        }
+        if (loops > 0) m.cfg.n_loops = (uint32_t)loops;
+        if (has_loop_alpha) m.cfg.loop_alpha = (float)loop_alpha;
+        if (has_contrastive) m.cfg.contrastive_gamma = (float)contrastive_gamma;
+        (void)stdin_jsonl;
+        int rc = run_eval_logprobs_stdin(&m);
+        wubu_free(&m);
+        return rc;
+    }
+
     if (eval_path) {
         WuBuModel m;
-        if (wubu_load(&m, eval_path) != 0) {
+        if (load_model_with_attn(&m, eval_path, &ao) != 0) {
             fprintf(stderr, "ERROR: cannot load checkpoint %s\n", eval_path);
             return 1;
+        }
+        if (has_mtp_steps || has_mtp_weight || has_patch_size || has_patch_entropy) {
+            WuBuConfig ov = m.cfg;
+            if (has_mtp_steps) ov.mtp_steps = (uint32_t)mtp_steps;
+            if (has_mtp_weight) ov.mtp_weight = (float)mtp_weight;
+            if (has_patch_size) ov.patch_size = (uint32_t)patch_size;
+            if (has_patch_entropy) ov.patch_entropy_thresh = (float)patch_entropy_thresh;
+            wubu_free(&m);
+            if (wubu_load_with_config(&m, eval_path, &ov) != 0) {
+                fprintf(stderr, "ERROR: cannot warm-start load checkpoint %s\n", eval_path);
+                return 1;
+            }
         }
         if (loops > 0) m.cfg.n_loops = (uint32_t)loops;
         if (has_loop_alpha) m.cfg.loop_alpha = (float)loop_alpha;
@@ -285,6 +903,7 @@ int main(int argc, char **argv)
         if (has_tangent_beta) m.cfg.tangent_beta = (float)tangent_beta;
         if (has_c_min_base) m.cfg.c_min_base = (float)c_min_base;
         if (has_c_min_ratio) m.cfg.c_min_ratio = (float)c_min_ratio;
+        apply_pretrain_overrides(&m.cfg, &pretrain_ov);
         printf("[WuBu Eval] %s | mode=%s | params=%zu (%uL, d=%u, H=%u, ff=%u, ctx=%u) | step=%llu tokens=%llu\n",
                eval_path, m.cfg.euclidean_mode ? "EUCLID" : "POINCARE",
                m.n_params, m.cfg.n_layers, m.cfg.d_model, m.cfg.n_heads,
@@ -294,6 +913,13 @@ int main(int argc, char **argv)
             printf("%s%.4f", l ? ", " : "", wubu_layer_curvature(&m, l));
         }
         printf("]\n");
+        if (m.cfg.delta_mem != 0u) {
+            uint32_t dR = m.cfg.delta_rank;
+            if (dR == 0u) dR = m.cfg.d_model / m.cfg.n_heads;
+            if (dR > 32u) dR = 32u;
+            printf("  DeltaNet-2 associative memory: rank R=%u/head (DR=%u) | beta_init=%.3f\n",
+                   dR, dR * m.cfg.n_heads, (double)m.cfg.delta_beta_init);
+        }
 
         double overall_bpc = m.best_val_bpc, overall_ppl = 0.0;
         if (val_path) {
@@ -348,9 +974,21 @@ int main(int argc, char **argv)
 
     if (load_path) {
         WuBuModel m;
-        if (wubu_load(&m, load_path) != 0) {
+        if (load_model_with_attn(&m, load_path, &ao) != 0) {
             fprintf(stderr, "ERROR: cannot load checkpoint %s\n", load_path);
             return 1;
+        }
+        if (has_mtp_steps || has_mtp_weight || has_patch_size || has_patch_entropy) {
+            WuBuConfig ov = m.cfg;
+            if (has_mtp_steps) ov.mtp_steps = (uint32_t)mtp_steps;
+            if (has_mtp_weight) ov.mtp_weight = (float)mtp_weight;
+            if (has_patch_size) ov.patch_size = (uint32_t)patch_size;
+            if (has_patch_entropy) ov.patch_entropy_thresh = (float)patch_entropy_thresh;
+            wubu_free(&m);
+            if (wubu_load_with_config(&m, load_path, &ov) != 0) {
+                fprintf(stderr, "ERROR: cannot warm-start load checkpoint %s\n", load_path);
+                return 1;
+            }
         }
         if (loops > 0) m.cfg.n_loops = (uint32_t)loops;
         if (has_loop_alpha) m.cfg.loop_alpha = (float)loop_alpha;
@@ -359,6 +997,7 @@ int main(int argc, char **argv)
         if (has_tangent_beta) m.cfg.tangent_beta = (float)tangent_beta;
         if (has_c_min_base) m.cfg.c_min_base = (float)c_min_base;
         if (has_c_min_ratio) m.cfg.c_min_ratio = (float)c_min_ratio;
+        apply_pretrain_overrides(&m.cfg, &pretrain_ov);
         if (live_mode || interactive) {
             printf("WuBu %s REPL (type text + Enter; commands: /save, Ctrl+D to quit)\n",
                    live_mode ? "LIVE-USE + LIVE-ADAPT" : "Interactive");

@@ -109,4 +109,20 @@ typedef struct {
 
 WuBuNestLevel wubu_hive_nest_level(WuBuHiveCtx *ctx);
 
+/* Distributed multi-node WuBuHive (WuBu) over POSIX TCP */
+typedef struct {
+    int      rank;
+    int      world_size;
+    int      listen_fd;
+    int     *peer_fds;      /* rank 0: array of world_size fds (peer_fds[r] for r=1..world-1); rank>0: peer_fds[0] is fd to rank 0 */
+    uint64_t sync_rounds;
+    uint64_t bytes_sent;
+    uint64_t bytes_recv;
+} WuBuDistHive;
+
+int  wubu_dist_hive_init(WuBuDistHive *dh, int rank, int world_size, const char *peers_csv);
+void wubu_dist_hive_destroy(WuBuDistHive *dh);
+int  wubu_dist_hive_allreduce_f64(WuBuDistHive *dh, double *buf, size_t n_elems, bool average);
+int  wubu_dist_hive_bcast_f32(WuBuDistHive *dh, float *buf, size_t n_elems);
+
 #endif /* WUBU_HIVE_H */

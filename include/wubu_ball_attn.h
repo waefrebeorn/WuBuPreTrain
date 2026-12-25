@@ -1,0 +1,85 @@
+/*
+ * wubu_ball_attn.h -- Modular Atomic Poincare Ball Attention (WuBu).
+ *
+ * Self-contained causal sliding-window attention block on a product of Poincare
+ * balls B_{c_attn}^{d_h}. Supports:
+ *   - bounded smooth learnable curvature c_attn via sigmoid reparameterization
+ *   - learnable per-head inverse temperature beta_h = exp(log_beta_h)
+ *   - smooth SO(d_h)-equivariant tangent lift (u -> w = u/sqrt(1+tau||u||^2) -> exp_0)
+ *   - exact Klein-Poincare Einstein midpoint aggregation
+ *   - causal window W + atomic nested summary ball (rho = nest_decay)
+ *   - exact analytical backward (including BPTT through k_nest/v_nest)
+ *   - clean Euclidean sliding-window scaled dot-product baseline
+ *   - O(W) recurrent ring-buffer state matching the sequence forward
+ */
+#ifndef WUBU_BALL_ATTN_H
+#define WUBU_BALL_ATTN_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifndef WUBU_BALL_ATTN_MAX_HEADS
+#define WUBU_BALL_ATTN_MAX_HEADS 64u
+#endif
+
+typedef struct {
+    uint32_t attn_window;   /* 0 = off, >0 = causal window W */
+    uint32_t n_heads;
+    uint32_t d_head;
+    uint32_t d_model;
+    double   c_min;
+    double   c_max;
+    double   tangent_beta;
+    double   nest_decay;
+    int      euclidean_mode; /* 0 = Poincare, 1 = Euclidean baseline */
+} WuBuBallAttnCfg;
+
+/* Per-schedule-slot O(W) recurrent state (ring buffer + nested summary ball). */
+typedef struct {
+    float   *k_ring;     /* [W * D] */
+    float   *v_ring;     /* [W * D] */
+    float   *k_nest;     /* [D] */
+    float   *v_nest;     /* [D] */
+    uint32_t count;      /* tokens processed into this slot */
+    uint32_t nest_count; /* number of evictions folded into the nested ball */
+} WuBuBallAttnSlotState;
+
+typedef struct WuBuBallAttnCache WuBuBallAttnCache;
+
+double wubu_ball_attn_curvature(double c_min, double c_max, double alpha_c);
+double wubu_ball_attn_curvature_deriv(double c_min, double c_max, double alpha_c);
+
+int  wubu_ball_attn_slot_init(WuBuBallAttnSlotState *st, const WuBuBallAttnCfg *cfg);
+void wubu_ball_attn_slot_reset(WuBuBallAttnSlotState *st, const WuBuBallAttnCfg *cfg);
+void wubu_ball_attn_slot_free(WuBuBallAttnSlotState *st);
+
+int  wubu_ball_attn_forward(const WuBuBallAttnCfg *cfg,
+                            const float *x, const float *ln_w,
+                            const float *w_q, const float *w_k,
+                            const float *w_v, const float *w_o,
+                            const float *alpha_c, const float *log_beta,
+                            size_t T, float *out, double *out_max_bn2,
+                            WuBuBallAttnCache **out_cache);
+
+void wubu_ball_attn_backward(const WuBuBallAttnCfg *cfg,
+                             const WuBuBallAttnCache *cache,
+                             const float *d_out, size_t T,
+                             float *dx_acc,
+                             const float *w_q, const float *w_k,
+                             const float *w_v, const float *w_o,
+                             double *d_ln_w,
+                             double *d_w_q, double *d_w_k,
+                             double *d_w_v, double *d_w_o,
+                             double *d_alpha_c, double *d_log_beta);
+
+void wubu_ball_attn_cache_free(WuBuBallAttnCache *cache);
+
+int  wubu_ball_attn_step(const WuBuBallAttnCfg *cfg,
+                         WuBuBallAttnSlotState *st,
+                         const float *x, const float *ln_w,
+                         const float *w_q, const float *w_k,
+                         const float *w_v, const float *w_o,
+                         const float *alpha_c, const float *log_beta,
+                         float *out, double *out_max_bn2);
+
+#endif /* WUBU_BALL_ATTN_H */

@@ -1,0 +1,1122 @@
+#include "wubu_ball_attn.h"
+#include "wubu_space.h"
+#include "wubu_tiling.h"
+
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define WBA_STACK_D 64u
+
+/* ---------------- Scalar helpers ---------------- */
+static double wba_sigmoid(double x)
+{
+    if (x >= 0.0) {
+        double e = exp(-x);
+        return 1.0 / (1.0 + e);
+    }
+    double e = exp(x);
+    return e / (1.0 + e);
+}
+
+double wubu_ball_attn_curvature(double c_min, double c_max, double alpha_c)
+{
+    return c_min + (c_max - c_min) * wba_sigmoid(alpha_c);
+}
+
+double wubu_ball_attn_curvature_deriv(double c_min, double c_max, double alpha_c)
+{
+    double s = wba_sigmoid(alpha_c);
+    return (c_max - c_min) * s * (1.0 - s);
+}
+
+/* ---------------- Recurrent slot state ---------------- */
+int wubu_ball_attn_slot_init(WuBuBallAttnSlotState *st, const WuBuBallAttnCfg *cfg)
+{
+    if (!st || !cfg || cfg->attn_window == 0u || cfg->d_model == 0u) return -1;
+    memset(st, 0, sizeof(*st));
+    size_t D = cfg->d_model;
+    size_t W = cfg->attn_window;
+    st->k_ring = (float *)calloc(W * D, sizeof(float));
+    st->v_ring = (float *)calloc(W * D, sizeof(float));
+    st->k_nest = (float *)calloc(D, sizeof(float));
+    st->v_nest = (float *)calloc(D, sizeof(float));
+    if (!st->k_ring || !st->v_ring || !st->k_nest || !st->v_nest) {
+        wubu_ball_attn_slot_free(st);
+        return -1;
+    }
+    return 0;
+}
+
+void wubu_ball_attn_slot_reset(WuBuBallAttnSlotState *st, const WuBuBallAttnCfg *cfg)
+{
+    if (!st || !cfg) return;
+    size_t D = cfg->d_model;
+    size_t W = cfg->attn_window;
+    if (st->k_ring) memset(st->k_ring, 0, W * D * sizeof(float));
+    if (st->v_ring) memset(st->v_ring, 0, W * D * sizeof(float));
+    if (st->k_nest) memset(st->k_nest, 0, D * sizeof(float));
+    if (st->v_nest) memset(st->v_nest, 0, D * sizeof(float));
+    st->count = 0;
+    st->nest_count = 0;
+}
+
+void wubu_ball_attn_slot_free(WuBuBallAttnSlotState *st)
+{
+    if (!st) return;
+    free(st->k_ring);
+    free(st->v_ring);
+    free(st->k_nest);
+    free(st->v_nest);
+    memset(st, 0, sizeof(*st));
+}
+
+/* ---------------- Local rmsnorm (matches wubu_model.c) ---------------- */
+static void wba_rmsnorm_fwd(const float *x, const float *w, float *y,
+                            float *rrms_out, size_t T, size_t D)
+{
+    const float eps = 1e-5f;
+    for (size_t t = 0; t < T; t++) {
+        const float *xt = x + t * D;
+        float *yt = y + t * D;
+        double ss = 0.0;
+        for (size_t j = 0; j < D; j++) ss += (double)xt[j] * (double)xt[j];
+        float r = (float)(1.0 / sqrt(ss / (double)D + (double)eps));
+        if (rrms_out) rrms_out[t] = r;
+        for (size_t j = 0; j < D; j++) yt[j] = xt[j] * r * w[j];
+    }
+}
+
+static void wba_rmsnorm_bwd(const float *x, const float *w, const float *rrms,
+                            const float *dy, float *dx_acc, double *dw,
+                            size_t T, size_t D)
+{
+    for (size_t t = 0; t < T; t++) {
+        const float *xt = x + t * D;
+        const float *dyt = dy + t * D;
+        float *dxt = dx_acc + t * D;
+        double r = (double)rrms[t];
+        double dot = 0.0;
+        for (size_t j = 0; j < D; j++) {
+            double g = (double)dyt[j];
+            dw[j] += g * (double)xt[j] * r;
+            dot += g * (double)w[j] * (double)xt[j];
+        }
+        double scale = (r * r * dot) / (double)D;
+        for (size_t j = 0; j < D; j++) {
+            dxt[j] += (float)(r * ((double)dyt[j] * (double)w[j] - (double)xt[j] * scale));
+        }
+    }
+}
+
+/* ---------------- Tangent lift u -> exp_0(u / sqrt(1 + tau||u||^2)) ---------------- */
+static void wba_lift_fwd(double c, double tau, const double *u, double *p, size_t d)
+{
+    double u2 = 0.0;
+    for (size_t j = 0; j < d; j++) u2 += u[j] * u[j];
+    double inv_s = 1.0 / sqrt(1.0 + tau * u2);
+    double w[WBA_STACK_D] = {0};
+    for (size_t j = 0; j < d; j++) w[j] = u[j] * inv_s;
+    wubu_exp_map_zero(c, w, p, d);
+}
+
+static void wba_lift_bwd(double c, double tau, const double *u, const double *dp,
+                         double *du_out, double *dc_acc, size_t d)
+{
+    double u2 = 0.0;
+    for (size_t j = 0; j < d; j++) u2 += u[j] * u[j];
+    double s = sqrt(1.0 + tau * u2);
+    double inv_s = 1.0 / s;
+    double w[WBA_STACK_D] = {0};
+    double dw[WBA_STACK_D] = {0};
+    for (size_t j = 0; j < d; j++) w[j] = u[j] * inv_s;
+    double dc_exp = 0.0;
+    wubu_exp_map_zero_bwd(c, w, dp, dw, &dc_exp, d);
+    *dc_acc += dc_exp;
+    double udw = 0.0;
+    for (size_t j = 0; j < d; j++) udw += u[j] * dw[j];
+    double inv_s3 = inv_s * inv_s * inv_s;
+    for (size_t j = 0; j < d; j++) {
+        du_out[j] = inv_s * dw[j] - tau * inv_s3 * udw * u[j];
+    }
+}
+
+/* ---------------- Exact Klein-Poincare Einstein midpoint ---------------- */
+static void wba_midpoint_fwd(double c, const double *const *pts, const double *w,
+                             int n, double *out, size_t d)
+{
+    double mK[WBA_STACK_D];
+    for (size_t j = 0; j < d; j++) mK[j] = 0.0;
+    double S = 0.0;
+    for (int i = 0; i < n; i++) {
+        const double *p = pts[i];
+        double r2 = 0.0;
+        for (size_t j = 0; j < d; j++) r2 += p[j] * p[j];
+        double a = 1.0 - c * r2;
+        if (a < 1e-12) a = 1e-12;
+        double gamma = 2.0 / a - 1.0;
+        double wi = w ? w[i] : 1.0;
+        S += wi * gamma;
+        double scale = 2.0 * wi / a;
+        for (size_t j = 0; j < d; j++) mK[j] += scale * p[j];
+    }
+    if (fabs(S) < 1e-15) S = 1e-15;
+    double invS = 1.0 / S;
+    double k2 = 0.0;
+    for (size_t j = 0; j < d; j++) { mK[j] *= invS; k2 += mK[j] * mK[j]; }
+    double inside = 1.0 - c * k2;
+    if (inside < 1e-15) inside = 1e-15;
+    double denom = 1.0 + sqrt(inside);
+    for (size_t j = 0; j < d; j++) out[j] = mK[j] / denom;
+}
+
+static void wba_midpoint_bwd(double c, const double *const *pts, const double *w,
+                             int n, const double *dmP, double *const *dpts,
+                             double *dw, double *dc_acc, size_t d)
+{
+    double mK[WBA_STACK_D];
+    for (size_t j = 0; j < d; j++) mK[j] = 0.0;
+    double S = 0.0;
+    for (int i = 0; i < n; i++) {
+        const double *p = pts[i];
+        double r2 = 0.0;
+        for (size_t j = 0; j < d; j++) r2 += p[j] * p[j];
+        double a = 1.0 - c * r2;
+        if (a < 1e-12) a = 1e-12;
+        double gamma = 2.0 / a - 1.0;
+        double wi = w ? w[i] : 1.0;
+        S += wi * gamma;
+        double scale = 2.0 * wi / a;
+        for (size_t j = 0; j < d; j++) mK[j] += scale * p[j];
+    }
+    if (fabs(S) < 1e-15) S = 1e-15;
+    double invS = 1.0 / S;
+    for (size_t j = 0; j < d; j++) mK[j] *= invS;
+
+    double k2 = 0.0;
+    for (size_t j = 0; j < d; j++) k2 += mK[j] * mK[j];
+    double inside = 1.0 - c * k2;
+    if (inside < 1e-15) inside = 1e-15;
+    double rad = sqrt(inside);
+    double q = 1.0 + rad;
+
+    double gdotM = 0.0;
+    for (size_t j = 0; j < d; j++) gdotM += dmP[j] * mK[j];
+
+    double A = 1.0 / q;
+    double B = c / (q * q * (rad > 1e-15 ? rad : 1e-15));
+    double gK[WBA_STACK_D];
+    for (size_t j = 0; j < d; j++) gK[j] = A * dmP[j] + B * gdotM * mK[j];
+
+    *dc_acc += gdotM * k2 / (2.0 * rad * q * q);
+
+    double hdotM = 0.0;
+    for (size_t j = 0; j < d; j++) hdotM += gK[j] * mK[j];
+
+    for (int i = 0; i < n; i++) {
+        const double *p = pts[i];
+        double r2 = 0.0;
+        for (size_t j = 0; j < d; j++) r2 += p[j] * p[j];
+        double a = 1.0 - c * r2;
+        if (a < 1e-12) a = 1e-12;
+        double gamma = 2.0 / a - 1.0;
+        double wi = w ? w[i] : 1.0;
+        double hdotv = 0.0;
+        for (size_t j = 0; j < d; j++) hdotv += gK[j] * p[j];
+        double diff = hdotv - hdotM;
+        if (dw) {
+            double t = 0.0;
+            for (size_t j = 0; j < d; j++) {
+                t += gK[j] * ((2.0 / a) * p[j] - gamma * mK[j]);
+            }
+            dw[i] += t * invS;
+        }
+        double vcoef = 4.0 * c * wi / (a * a);
+        double acc_coef = 2.0 * wi / a;
+        for (size_t j = 0; j < d; j++) {
+            dpts[i][j] += invS * (acc_coef * gK[j] + vcoef * diff * p[j]);
+        }
+        *dc_acc += invS * (2.0 * wi * r2 / (a * a)) * diff;
+    }
+}
+
+/* ---------------- Smooth squared Poincare geodesic distance score ---------------- */
+static double wba_geo_score_fwd(double c, double beta, const double *q,
+                                const double *k, size_t d)
+{
+    double diff2 = 0.0, q2 = 0.0, k2 = 0.0;
+    for (size_t j = 0; j < d; j++) {
+        double dj = q[j] - k[j];
+        diff2 += dj * dj;
+        q2 += q[j] * q[j];
+        k2 += k[j] * k[j];
+    }
+    double d1 = 1.0 - c * q2;
+    if (d1 < 1e-9) d1 = 1e-9;
+    double d2 = 1.0 - c * k2;
+    if (d2 < 1e-9) d2 = 1e-9;
+    double delta = 2.0 * c * diff2 / (d1 * d2);
+    double f;
+    if (delta < 1e-6) {
+        f = 2.0 * delta * (1.0 - delta / 6.0);
+    } else {
+        double a = acosh(1.0 + delta);
+        f = a * a;
+    }
+    double D2 = f / c;
+    return -0.5 * beta * D2 / sqrt((double)d);
+}
+
+static void wba_geo_score_bwd(double c, double beta, const double *q, const double *k,
+                              size_t d, double dL_ds, double *dq, double *dk,
+                              double *dc_acc, double *dbeta_acc)
+{
+    double diff2 = 0.0, q2 = 0.0, k2 = 0.0;
+    for (size_t j = 0; j < d; j++) {
+        double dj = q[j] - k[j];
+        diff2 += dj * dj;
+        q2 += q[j] * q[j];
+        k2 += k[j] * k[j];
+    }
+    double d1 = 1.0 - c * q2;
+    if (d1 < 1e-9) d1 = 1e-9;
+    double d2 = 1.0 - c * k2;
+    if (d2 < 1e-9) d2 = 1e-9;
+    double delta = 2.0 * c * diff2 / (d1 * d2);
+    double f, fp;
+    if (delta < 1e-6) {
+        f = 2.0 * delta * (1.0 - delta / 6.0);
+        fp = 2.0 * (1.0 - delta / 3.0);
+    } else {
+        double a = acosh(1.0 + delta);
+        f = a * a;
+        fp = 2.0 * a / sqrt(delta * (delta + 2.0));
+    }
+    double D2 = f / c;
+    double sqD = sqrt((double)d);
+    double s_delta = -0.5 * beta * fp / (c * sqD);
+    double pdelta_pc = delta / c
+                     + 2.0 * c * diff2 * (q2 * d2 + k2 * d1) / ((d1 * d2) * (d1 * d2));
+    double s_c = 0.5 * beta * f / (sqD * c * c);
+    double s_beta = -0.5 * D2 / sqD;
+
+    double L_delta = dL_ds * s_delta;
+    *dc_acc += dL_ds * s_c + L_delta * pdelta_pc;
+    *dbeta_acc += dL_ds * s_beta;
+
+    double g = 4.0 * c / (d1 * d2);
+    double cdiff_d1 = c * diff2 / d1;
+    double cdiff_d2 = c * diff2 / d2;
+    for (size_t j = 0; j < d; j++) {
+        double qk = q[j] - k[j];
+        dq[j] += L_delta * g * (qk + cdiff_d1 * q[j]);
+        dk[j] += L_delta * g * (-qk + cdiff_d2 * k[j]);
+    }
+}
+
+/* ---------------- Sequence cache ---------------- */
+struct WuBuBallAttnCache {
+    size_t T, D, H, DH, W, max_slots, nnest;
+    double c;
+    double alpha_c;
+    double *beta;
+    float  *x;
+    float  *ln_w;
+    float  *xn;
+    float  *rrms;
+    float  *Uq, *Uk, *Uv;
+    double *q, *k, *v;
+    double *mP;
+    float  *y;
+    double *knest, *vnest;
+    double *p;
+};
+
+void wubu_ball_attn_cache_free(WuBuBallAttnCache *c)
+{
+    if (!c) return;
+    free(c->beta);
+    free(c->x);
+    free(c->ln_w);
+    free(c->xn);
+    free(c->rrms);
+    free(c->Uq);
+    free(c->Uk);
+    free(c->Uv);
+    free(c->q);
+    free(c->k);
+    free(c->v);
+    free(c->mP);
+    free(c->y);
+    free(c->knest);
+    free(c->vnest);
+    free(c->p);
+    free(c);
+}
+
+static WuBuTileConfig wba_tile_cfg(void)
+{
+    WuBuTileConfig tcfg;
+    memset(&tcfg, 0, sizeof(tcfg));
+    tcfg.max_scratch_bytes = 64u * 1024u;
+    tcfg.order = WUBU_TILE_Z_ORDER;
+    tcfg.use_register_f16 = false;
+    return tcfg;
+}
+
+/* Build slot pointers for token t, head h. rho_pos indicates nesting active. */
+static int wba_slot_map(size_t t, size_t W, int rho_pos, size_t h, size_t D, size_t DH,
+                        const double *k, const double *v,
+                        const double *knest, const double *vnest,
+                        const double **kp, const double **vp)
+{
+    if (t < W) {
+        for (size_t i = 0; i <= t; i++) {
+            kp[i] = k + i * D + h * DH;
+            vp[i] = v + i * D + h * DH;
+        }
+        return (int)(t + 1u);
+    }
+    if (rho_pos) {
+        kp[0] = knest + (t - W) * D + h * DH;
+        vp[0] = vnest + (t - W) * D + h * DH;
+        for (size_t i = 1; i <= W; i++) {
+            size_t s = t - W + i;
+            kp[i] = k + s * D + h * DH;
+            vp[i] = v + s * D + h * DH;
+        }
+        return (int)(W + 1u);
+    }
+    for (size_t i = 0; i < W; i++) {
+        size_t s = t - W + 1u + i;
+        kp[i] = k + s * D + h * DH;
+        vp[i] = v + s * D + h * DH;
+    }
+    return (int)W;
+}
+
+/* ---------------- Sequence forward ---------------- */
+int wubu_ball_attn_forward(const WuBuBallAttnCfg *cfg,
+                           const float *x, const float *ln_w,
+                           const float *w_q, const float *w_k,
+                           const float *w_v, const float *w_o,
+                           const float *alpha_c, const float *log_beta,
+                           size_t T, float *out, double *out_max_bn2,
+                           WuBuBallAttnCache **out_cache)
+{
+    if (!cfg || !x || !ln_w || !w_q || !w_k || !w_v || !w_o ||
+        !alpha_c || !log_beta || !out || T == 0u || cfg->attn_window == 0u) {
+        return -1;
+    }
+    const size_t D  = cfg->d_model;
+    const size_t H  = cfg->n_heads;
+    const size_t DH = cfg->d_head;
+    const size_t W  = cfg->attn_window;
+    if (D == 0u || H == 0u || DH == 0u || DH > WBA_STACK_D ||
+        H > WUBU_BALL_ATTN_MAX_HEADS) {
+        return -1;
+    }
+    const bool euc = (cfg->euclidean_mode != 0);
+    const double c = wubu_ball_attn_curvature(cfg->c_min, cfg->c_max, (double)*alpha_c);
+    const double tau = cfg->tangent_beta;
+    const double rho = cfg->nest_decay;
+
+    WuBuBallAttnCache *cache = (WuBuBallAttnCache *)calloc(1, sizeof(*cache));
+    if (!cache) return -1;
+    cache->T = T; cache->D = D; cache->H = H; cache->DH = DH;
+    cache->W = W; cache->max_slots = W + 1u;
+    cache->nnest = (T > W) ? (T - W) : 0u;
+    cache->c = c;
+    cache->alpha_c = (double)*alpha_c;
+
+    size_t TD = T * D;
+    cache->beta  = (double *)malloc(H * sizeof(double));
+    cache->x     = (float *)malloc(TD * sizeof(float));
+    cache->ln_w  = (float *)malloc(D * sizeof(float));
+    cache->xn    = (float *)malloc(TD * sizeof(float));
+    cache->rrms  = (float *)malloc(T * sizeof(float));
+    cache->Uq    = (float *)malloc(TD * sizeof(float));
+    cache->Uk    = (float *)malloc(TD * sizeof(float));
+    cache->Uv    = (float *)malloc(TD * sizeof(float));
+    cache->q     = (double *)malloc(TD * sizeof(double));
+    cache->k     = (double *)malloc(TD * sizeof(double));
+    cache->v     = (double *)malloc(TD * sizeof(double));
+    cache->mP    = (double *)malloc(TD * sizeof(double));
+    cache->y     = (float *)malloc(TD * sizeof(float));
+    cache->knest = cache->nnest ? (double *)malloc(cache->nnest * D * sizeof(double)) : NULL;
+    cache->vnest = cache->nnest ? (double *)malloc(cache->nnest * D * sizeof(double)) : NULL;
+    cache->p     = (double *)malloc(T * H * cache->max_slots * sizeof(double));
+
+    const double **kp = (const double **)malloc(cache->max_slots * sizeof(*kp));
+    const double **vp = (const double **)malloc(cache->max_slots * sizeof(*vp));
+    double *scores = (double *)malloc(cache->max_slots * sizeof(double));
+    double *pw = (double *)malloc(cache->max_slots * sizeof(double));
+
+    int rc = 0;
+    if (!cache->beta || !cache->x || !cache->ln_w || !cache->xn || !cache->rrms ||
+        !cache->Uq || !cache->Uk || !cache->Uv || !cache->q || !cache->k ||
+        !cache->v || !cache->mP || !cache->y || !cache->p ||
+        (cache->nnest && (!cache->knest || !cache->vnest)) ||
+        !kp || !vp || !scores || !pw) {
+        rc = -1;
+        goto cleanup;
+    }
+
+    memcpy(cache->x, x, TD * sizeof(float));
+    memcpy(cache->ln_w, ln_w, D * sizeof(float));
+    for (size_t h = 0; h < H; h++) cache->beta[h] = exp((double)log_beta[h]);
+
+    wba_rmsnorm_fwd(x, ln_w, cache->xn, cache->rrms, T, D);
+
+    WuBuTileConfig tcfg = wba_tile_cfg();
+    if (wubu_tiled_gemm(T, D, D, cache->xn, false, w_q, true, cache->Uq, false, &tcfg, NULL) != 0 ||
+        wubu_tiled_gemm(T, D, D, cache->xn, false, w_k, true, cache->Uk, false, &tcfg, NULL) != 0 ||
+        wubu_tiled_gemm(T, D, D, cache->xn, false, w_v, true, cache->Uv, false, &tcfg, NULL) != 0) {
+        rc = -1;
+        goto cleanup;
+    }
+
+    double max_bn2 = 0.0;
+    double uq[WBA_STACK_D], uk[WBA_STACK_D], uv[WBA_STACK_D];
+
+    for (size_t t = 0; t < T; t++) {
+        for (size_t h = 0; h < H; h++) {
+            size_t base = t * D + h * DH;
+            if (euc) {
+                for (size_t j = 0; j < DH; j++) {
+                    cache->q[base + j] = (double)cache->Uq[base + j];
+                    cache->k[base + j] = (double)cache->Uk[base + j];
+                    cache->v[base + j] = (double)cache->Uv[base + j];
+                }
+            } else {
+                for (size_t j = 0; j < DH; j++) {
+                    uq[j] = (double)cache->Uq[base + j];
+                    uk[j] = (double)cache->Uk[base + j];
+                    uv[j] = (double)cache->Uv[base + j];
+                }
+                wba_lift_fwd(c, tau, uq, cache->q + base, DH);
+                wba_lift_fwd(c, tau, uk, cache->k + base, DH);
+                wba_lift_fwd(c, tau, uv, cache->v + base, DH);
+                double qn2 = 0.0, kn2 = 0.0, vn2 = 0.0;
+                for (size_t j = 0; j < DH; j++) {
+                    double qv = cache->q[base + j];
+                    double kv = cache->k[base + j];
+                    double vv = cache->v[base + j];
+                    qn2 += qv * qv;
+                    kn2 += kv * kv;
+                    vn2 += vv * vv;
+                }
+                if (c * qn2 > max_bn2) max_bn2 = c * qn2;
+                if (c * kn2 > max_bn2) max_bn2 = c * kn2;
+                if (c * vn2 > max_bn2) max_bn2 = c * vn2;
+            }
+        }
+    }
+
+    if (!euc && rho > 0.0 && cache->nnest > 0u) {
+        double w2[2] = { rho, 1.0 };
+        for (size_t e = 0; e < cache->nnest; e++) {
+            for (size_t h = 0; h < H; h++) {
+                size_t ebase = e * D + h * DH;
+                size_t nebase = e * D + h * DH;
+                if (e == 0u) {
+                    memcpy(cache->knest + nebase, cache->k + ebase, DH * sizeof(double));
+                    memcpy(cache->vnest + nebase, cache->v + ebase, DH * sizeof(double));
+                } else {
+                    const double *kpts[2] = {
+                        cache->knest + (e - 1u) * D + h * DH,
+                        cache->k + ebase
+                    };
+                    const double *vpts[2] = {
+                        cache->vnest + (e - 1u) * D + h * DH,
+                        cache->v + ebase
+                    };
+                    wba_midpoint_fwd(c, kpts, w2, 2, cache->knest + nebase, DH);
+                    wba_midpoint_fwd(c, vpts, w2, 2, cache->vnest + nebase, DH);
+                }
+                double knn2 = 0.0, vnn2 = 0.0;
+                for (size_t j = 0; j < DH; j++) {
+                    double kn = cache->knest[nebase + j];
+                    double vn = cache->vnest[nebase + j];
+                    knn2 += kn * kn;
+                    vnn2 += vn * vn;
+                }
+                if (c * knn2 > max_bn2) max_bn2 = c * knn2;
+                if (c * vnn2 > max_bn2) max_bn2 = c * vnn2;
+            }
+        }
+    }
+
+    const double inv_sqD = 1.0 / sqrt((double)DH);
+
+    for (size_t t = 0; t < T; t++) {
+        for (size_t h = 0; h < H; h++) {
+            int nslots;
+            if (euc || rho <= 0.0) {
+                nslots = wba_slot_map(t, W, 0, h, D, DH,
+                                      cache->k, cache->v, NULL, NULL, kp, vp);
+            } else {
+                nslots = wba_slot_map(t, W, 1, h, D, DH,
+                                      cache->k, cache->v, cache->knest, cache->vnest, kp, vp);
+            }
+            const double *qt = cache->q + t * D + h * DH;
+            double *pstore = cache->p + (t * H + h) * cache->max_slots;
+
+            if (euc) {
+                for (int i = 0; i < nslots; i++) {
+                    double dot = 0.0;
+                    for (size_t j = 0; j < DH; j++) dot += qt[j] * kp[i][j];
+                    scores[i] = cache->beta[h] * dot * inv_sqD;
+                }
+                double mx = -1e30;
+                for (int i = 0; i < nslots; i++) if (scores[i] > mx) mx = scores[i];
+                double sum = 0.0;
+                for (int i = 0; i < nslots; i++) { pw[i] = exp(scores[i] - mx); sum += pw[i]; }
+                for (int i = 0; i < nslots; i++) { pw[i] /= sum; pstore[i] = pw[i]; }
+                float *yt = cache->y + t * D + h * DH;
+                for (size_t j = 0; j < DH; j++) yt[j] = 0.0f;
+                for (int i = 0; i < nslots; i++) {
+                    for (size_t j = 0; j < DH; j++) yt[j] += (float)(pw[i] * vp[i][j]);
+                }
+            } else {
+                for (int i = 0; i < nslots; i++) {
+                    scores[i] = wba_geo_score_fwd(c, cache->beta[h], qt, kp[i], DH);
+                }
+                double mx = -1e30;
+                for (int i = 0; i < nslots; i++) if (scores[i] > mx) mx = scores[i];
+                double sum = 0.0;
+                for (int i = 0; i < nslots; i++) { pw[i] = exp(scores[i] - mx); sum += pw[i]; }
+                for (int i = 0; i < nslots; i++) { pw[i] /= sum; pstore[i] = pw[i]; }
+
+                double mP_t[WBA_STACK_D];
+                wba_midpoint_fwd(c, vp, pw, nslots, mP_t, DH);
+                double mn2 = 0.0;
+                for (size_t j = 0; j < DH; j++) {
+                    cache->mP[t * D + h * DH + j] = mP_t[j];
+                    mn2 += mP_t[j] * mP_t[j];
+                }
+                if (c * mn2 > max_bn2) max_bn2 = c * mn2;
+                double yh[WBA_STACK_D];
+                wubu_log_map_zero(c, mP_t, yh, DH);
+                for (size_t j = 0; j < DH; j++) cache->y[t * D + h * DH + j] = (float)yh[j];
+            }
+        }
+    }
+
+    if (wubu_tiled_gemm(T, D, D, cache->y, false, w_o, true, out, false, &tcfg, NULL) != 0) {
+        rc = -1;
+        goto cleanup;
+    }
+
+    if (out_max_bn2) *out_max_bn2 = max_bn2;
+
+cleanup:
+    free(kp);
+    free(vp);
+    free(scores);
+    free(pw);
+    if (rc == 0 && out_cache) {
+        *out_cache = cache;
+    } else {
+        wubu_ball_attn_cache_free(cache);
+    }
+    return rc;
+}
+
+/* ---------------- Sequence backward ---------------- */
+void wubu_ball_attn_backward(const WuBuBallAttnCfg *cfg,
+                             const WuBuBallAttnCache *cache,
+                             const float *d_out, size_t T,
+                             float *dx_acc,
+                             const float *w_q, const float *w_k,
+                             const float *w_v, const float *w_o,
+                             double *d_ln_w,
+                             double *d_w_q, double *d_w_k,
+                             double *d_w_v, double *d_w_o,
+                             double *d_alpha_c, double *d_log_beta)
+{
+    if (!cfg || !cache || !d_out || !cache->x || T == 0u) return;
+    const size_t D  = cache->D;
+    const size_t H  = cache->H;
+    const size_t DH = cache->DH;
+    const size_t W  = cache->W;
+    const size_t max_slots = cache->max_slots;
+    const bool euc = (cfg->euclidean_mode != 0);
+    const double c = cache->c;
+    const double tau = cfg->tangent_beta;
+    const double rho = cfg->nest_decay;
+    const size_t nnest = cache->nnest;
+    const size_t TD = T * D;
+    const double inv_sqD = 1.0 / sqrt((double)DH);
+
+    float *dy     = (float *)malloc(TD * sizeof(float));
+    float *dw_tmp = (float *)malloc(D * D * sizeof(float));
+    float *dUqF   = (float *)calloc(TD, sizeof(float));
+    float *dUkF   = (float *)calloc(TD, sizeof(float));
+    float *dUvF   = (float *)calloc(TD, sizeof(float));
+    float *dxn    = (float *)calloc(TD, sizeof(float));
+    double *dq    = (double *)calloc(TD, sizeof(double));
+    double *dk    = (double *)calloc(TD, sizeof(double));
+    double *dv    = (double *)calloc(TD, sizeof(double));
+    double *dkN   = (double *)calloc(nnest ? nnest * D : 1u, sizeof(double));
+    double *dvN   = (double *)calloc(nnest ? nnest * D : 1u, sizeof(double));
+    double *dbeta = (double *)calloc(H, sizeof(double));
+
+    const double **kp = (const double **)malloc(max_slots * sizeof(*kp));
+    const double **vp = (const double **)malloc(max_slots * sizeof(*vp));
+    double **dkp = (double **)malloc(max_slots * sizeof(*dkp));
+    double **dvp = (double **)malloc(max_slots * sizeof(*dvp));
+    double *dp = (double *)malloc(max_slots * sizeof(double));
+    double *pw = (double *)malloc(max_slots * sizeof(double));
+
+    if (!dy || !dw_tmp || !dUqF || !dUkF || !dUvF || !dxn || !dq || !dk || !dv ||
+        !dkN || !dvN || !dbeta || !kp || !vp || !dkp || !dvp || !dp || !pw) {
+        goto cleanup;
+    }
+
+    WuBuTileConfig tcfg = wba_tile_cfg();
+    double d_c = 0.0;
+
+    /* out projection: out = y * W_o^T */
+    if (wubu_tiled_gemm(T, D, D, d_out, false, w_o,
+                        false, dy, false, &tcfg, NULL) != 0) goto cleanup;
+    if (wubu_tiled_gemm(D, D, T, d_out, true, cache->y, false, dw_tmp, false, &tcfg, NULL) != 0) goto cleanup;
+    for (size_t i = 0; i < D * D; i++) d_w_o[i] += (double)dw_tmp[i];
+
+    for (size_t t = 0; t < T; t++) {
+        for (size_t h = 0; h < H; h++) {
+            int nslots;
+            int rho_pos = (!euc && rho > 0.0) ? 1 : 0;
+            nslots = wba_slot_map(t, W, rho_pos, h, D, DH,
+                                  cache->k, cache->v, cache->knest, cache->vnest, kp, vp);
+            for (int i = 0; i < nslots; i++) {
+                if (t < W) {
+                    size_t s = (size_t)i;
+                    dkp[i] = dk + s * D + h * DH;
+                    dvp[i] = dv + s * D + h * DH;
+                } else if (rho_pos) {
+                    if (i == 0) {
+                        dkp[i] = dkN + (t - W) * D + h * DH;
+                        dvp[i] = dvN + (t - W) * D + h * DH;
+                    } else {
+                        size_t s = t - W + (size_t)i;
+                        dkp[i] = dk + s * D + h * DH;
+                        dvp[i] = dv + s * D + h * DH;
+                    }
+                } else {
+                    size_t s = t - W + 1u + (size_t)i;
+                    dkp[i] = dk + s * D + h * DH;
+                    dvp[i] = dv + s * D + h * DH;
+                }
+            }
+
+            const double *qt = cache->q + t * D + h * DH;
+            const double *pstore = cache->p + (t * H + h) * max_slots;
+            for (int i = 0; i < nslots; i++) pw[i] = pstore[i];
+
+            double dyt[WBA_STACK_D];
+            for (size_t j = 0; j < DH; j++) dyt[j] = (double)dy[t * D + h * DH + j];
+
+            double *dqt = dq + t * D + h * DH;
+
+            if (euc) {
+                for (int i = 0; i < nslots; i++) {
+                    double dot = 0.0;
+                    for (size_t j = 0; j < DH; j++) dot += dyt[j] * vp[i][j];
+                    dp[i] = dot;
+                }
+                for (int i = 0; i < nslots; i++) {
+                    for (size_t j = 0; j < DH; j++) dvp[i][j] += pw[i] * dyt[j];
+                }
+                double sum_pdp = 0.0;
+                for (int i = 0; i < nslots; i++) sum_pdp += pw[i] * dp[i];
+                for (int i = 0; i < nslots; i++) {
+                    double ds = pw[i] * (dp[i] - sum_pdp);
+                    double qk = 0.0;
+                    for (size_t j = 0; j < DH; j++) qk += qt[j] * kp[i][j];
+                    dbeta[h] += ds * qk * inv_sqD;
+                    double coef = ds * cache->beta[h] * inv_sqD;
+                    for (size_t j = 0; j < DH; j++) {
+                        dqt[j] += coef * kp[i][j];
+                        dkp[i][j] += coef * qt[j];
+                    }
+                }
+            } else {
+                double mP_t[WBA_STACK_D], dmP[WBA_STACK_D];
+                for (size_t j = 0; j < DH; j++) mP_t[j] = cache->mP[t * D + h * DH + j];
+                double dc_log = 0.0;
+                wubu_log_map_zero_bwd(c, mP_t, dyt, dmP, &dc_log, DH);
+                d_c += dc_log;
+                for (int i = 0; i < nslots; i++) dp[i] = 0.0;
+                wba_midpoint_bwd(c, vp, pw, nslots, dmP, dvp, dp, &d_c, DH);
+
+                double sum_pdp = 0.0;
+                for (int i = 0; i < nslots; i++) sum_pdp += pw[i] * dp[i];
+                for (int i = 0; i < nslots; i++) {
+                    double ds = pw[i] * (dp[i] - sum_pdp);
+                    double dbeta_h = 0.0;
+                    wba_geo_score_bwd(c, cache->beta[h], qt, kp[i], DH, ds,
+                                      dqt, dkp[i], &d_c, &dbeta_h);
+                    dbeta[h] += dbeta_h;
+                }
+            }
+        }
+    }
+
+    /* Nest recurrence BPTT (t = T-1 .. W) */
+    if (!euc && rho > 0.0 && nnest > 0u) {
+        double w2[2] = { rho, 1.0 };
+        for (size_t ee = nnest; ee-- > 0u; ) {
+            for (size_t h = 0; h < H; h++) {
+                double *dkn = dkN + ee * D + h * DH;
+                double *dvn = dvN + ee * D + h * DH;
+                if (ee == 0u) {
+                    for (size_t j = 0; j < DH; j++) {
+                        dk[h * DH + j] += dkn[j];
+                        dv[h * DH + j] += dvn[j];
+                    }
+                } else {
+                    const double *kpts[2] = {
+                        cache->knest + (ee - 1u) * D + h * DH,
+                        cache->k + ee * D + h * DH
+                    };
+                    const double *vpts[2] = {
+                        cache->vnest + (ee - 1u) * D + h * DH,
+                        cache->v + ee * D + h * DH
+                    };
+                    double *kdst[2] = {
+                        dkN + (ee - 1u) * D + h * DH,
+                        dk + ee * D + h * DH
+                    };
+                    double *vdst[2] = {
+                        dvN + (ee - 1u) * D + h * DH,
+                        dv + ee * D + h * DH
+                    };
+                    wba_midpoint_bwd(c, kpts, w2, 2, dkn, kdst, NULL, &d_c, DH);
+                    wba_midpoint_bwd(c, vpts, w2, 2, dvn, vdst, NULL, &d_c, DH);
+                }
+            }
+        }
+    }
+
+    /* Tangent-lift backward (or identity in Euclidean mode) */
+    for (size_t t = 0; t < T; t++) {
+        for (size_t h = 0; h < H; h++) {
+            size_t base = t * D + h * DH;
+            if (euc) {
+                for (size_t j = 0; j < DH; j++) {
+                    dUqF[base + j] = (float)dq[base + j];
+                    dUkF[base + j] = (float)dk[base + j];
+                    dUvF[base + j] = (float)dv[base + j];
+                }
+            } else {
+                double u[WBA_STACK_D], du[WBA_STACK_D];
+                for (size_t j = 0; j < DH; j++) u[j] = (double)cache->Uq[base + j];
+                wba_lift_bwd(c, tau, u, dq + base, du, &d_c, DH);
+                for (size_t j = 0; j < DH; j++) dUqF[base + j] = (float)du[j];
+
+                for (size_t j = 0; j < DH; j++) u[j] = (double)cache->Uk[base + j];
+                wba_lift_bwd(c, tau, u, dk + base, du, &d_c, DH);
+                for (size_t j = 0; j < DH; j++) dUkF[base + j] = (float)du[j];
+
+                for (size_t j = 0; j < DH; j++) u[j] = (double)cache->Uv[base + j];
+                wba_lift_bwd(c, tau, u, dv + base, du, &d_c, DH);
+                for (size_t j = 0; j < DH; j++) dUvF[base + j] = (float)du[j];
+            }
+        }
+    }
+
+    /* Projection backward */
+    if (wubu_tiled_gemm(D, D, T, dUqF, true, cache->xn, false, dw_tmp, false, &tcfg, NULL) != 0) goto cleanup;
+    for (size_t i = 0; i < D * D; i++) d_w_q[i] += (double)dw_tmp[i];
+    if (wubu_tiled_gemm(D, D, T, dUkF, true, cache->xn, false, dw_tmp, false, &tcfg, NULL) != 0) goto cleanup;
+    for (size_t i = 0; i < D * D; i++) d_w_k[i] += (double)dw_tmp[i];
+    if (wubu_tiled_gemm(D, D, T, dUvF, true, cache->xn, false, dw_tmp, false, &tcfg, NULL) != 0) goto cleanup;
+    for (size_t i = 0; i < D * D; i++) d_w_v[i] += (double)dw_tmp[i];
+
+    if (wubu_tiled_gemm(T, D, D, dUqF, false, w_q, false, dxn, false, &tcfg, NULL) != 0) goto cleanup;
+    if (wubu_tiled_gemm(T, D, D, dUkF, false, w_k, false, dxn, true, &tcfg, NULL) != 0) goto cleanup;
+    if (wubu_tiled_gemm(T, D, D, dUvF, false, w_v, false, dxn, true, &tcfg, NULL) != 0) goto cleanup;
+
+    /* ln_attn rmsnorm backward (accumulates into dx_acc) */
+    wba_rmsnorm_bwd(cache->x, cache->ln_w, cache->rrms, dxn, dx_acc, d_ln_w, T, D);
+
+    if (d_alpha_c) {
+        *d_alpha_c += d_c * wubu_ball_attn_curvature_deriv(cfg->c_min, cfg->c_max,
+                                                            cache->alpha_c);
+    }
+    if (d_log_beta) {
+        for (size_t h = 0; h < H; h++) {
+            d_log_beta[h] += dbeta[h] * cache->beta[h];
+        }
+    }
+
+cleanup:
+    free(dy);
+    free(dw_tmp);
+    free(dUqF);
+    free(dUkF);
+    free(dUvF);
+    free(dxn);
+    free(dq);
+    free(dk);
+    free(dv);
+    free(dkN);
+    free(dvN);
+    free(dbeta);
+    free(kp);
+    free(vp);
+    free(dkp);
+    free(dvp);
+    free(dp);
+    free(pw);
+}
+
+/* ---------------- Recurrent single-token step ---------------- */
+static void wba_matvec(const float *W, const float *x, float *y, size_t rows, size_t cols)
+{
+    for (size_t r = 0; r < rows; r++) {
+        const float *wr = W + r * cols;
+        double acc = 0.0;
+        for (size_t c = 0; c < cols; c++) acc += (double)wr[c] * (double)x[c];
+        y[r] = (float)acc;
+    }
+}
+
+int wubu_ball_attn_step(const WuBuBallAttnCfg *cfg,
+                        WuBuBallAttnSlotState *st,
+                        const float *x, const float *ln_w,
+                        const float *w_q, const float *w_k,
+                        const float *w_v, const float *w_o,
+                        const float *alpha_c, const float *log_beta,
+                        float *out, double *out_max_bn2)
+{
+    if (!cfg || !st || !x || !ln_w || !w_q || !w_k || !w_v || !w_o ||
+        !alpha_c || !log_beta || !out || cfg->attn_window == 0u) {
+        return -1;
+    }
+    const size_t D  = cfg->d_model;
+    const size_t H  = cfg->n_heads;
+    const size_t DH = cfg->d_head;
+    const size_t W  = cfg->attn_window;
+    if (DH == 0u || DH > WBA_STACK_D || H > WUBU_BALL_ATTN_MAX_HEADS) return -1;
+    const bool euc = (cfg->euclidean_mode != 0);
+    const double c = wubu_ball_attn_curvature(cfg->c_min, cfg->c_max, (double)*alpha_c);
+    const double tau = cfg->tangent_beta;
+    const double rho = cfg->nest_decay;
+
+    float *xn   = (float *)malloc(D * sizeof(float));
+    float *uq   = (float *)malloc(D * sizeof(float));
+    float *uk   = (float *)malloc(D * sizeof(float));
+    float *uv   = (float *)malloc(D * sizeof(float));
+    double *qh  = (double *)malloc(D * sizeof(double));
+    double *kh  = (double *)malloc(D * sizeof(double));
+    double *vh  = (double *)malloc(D * sizeof(double));
+    double *yh  = (double *)malloc(D * sizeof(double));
+    const double **kp = (const double **)malloc((W + 1u) * sizeof(*kp));
+    const double **vp = (const double **)malloc((W + 1u) * sizeof(*vp));
+    double *slotK = (double *)malloc((W + 1u) * D * sizeof(double));
+    double *slotV = (double *)malloc((W + 1u) * D * sizeof(double));
+    double *scores = (double *)malloc((W + 1u) * sizeof(double));
+    double *pw = (double *)malloc((W + 1u) * sizeof(double));
+
+    int rc = 0;
+    if (!xn || !uq || !uk || !uv || !qh || !kh || !vh || !yh || !kp || !vp ||
+        !slotK || !slotV || !scores || !pw) {
+        rc = -1;
+        goto cleanup;
+    }
+
+    float rrms = 0.0f;
+    wba_rmsnorm_fwd(x, ln_w, xn, &rrms, 1u, D);
+    (void)rrms;
+    wba_matvec(w_q, xn, uq, D, D);
+    wba_matvec(w_k, xn, uk, D, D);
+    wba_matvec(w_v, xn, uv, D, D);
+
+    double max_bn2 = 0.0;
+    double uvec[WBA_STACK_D];
+    for (size_t h = 0; h < H; h++) {
+        size_t base = h * DH;
+        if (euc) {
+            for (size_t j = 0; j < DH; j++) {
+                qh[base + j] = (double)uq[base + j];
+                kh[base + j] = (double)uk[base + j];
+                vh[base + j] = (double)uv[base + j];
+            }
+        } else {
+            for (size_t j = 0; j < DH; j++) uvec[j] = (double)uq[base + j];
+            wba_lift_fwd(c, tau, uvec, qh + base, DH);
+            for (size_t j = 0; j < DH; j++) uvec[j] = (double)uk[base + j];
+            wba_lift_fwd(c, tau, uvec, kh + base, DH);
+            for (size_t j = 0; j < DH; j++) uvec[j] = (double)uv[base + j];
+            wba_lift_fwd(c, tau, uvec, vh + base, DH);
+            double qn2 = 0.0, kn2 = 0.0, vn2 = 0.0;
+            for (size_t j = 0; j < DH; j++) {
+                qn2 += qh[base + j] * qh[base + j];
+                kn2 += kh[base + j] * kh[base + j];
+                vn2 += vh[base + j] * vh[base + j];
+            }
+            if (c * qn2 > max_bn2) max_bn2 = c * qn2;
+            if (c * kn2 > max_bn2) max_bn2 = c * kn2;
+            if (c * vn2 > max_bn2) max_bn2 = c * vn2;
+        }
+    }
+
+    uint32_t t = st->count;
+    uint32_t pos = (uint32_t)(t % W);
+
+    /* Evict oldest ring entry into nested summary ball (hyperbolic + nesting). */
+    if (!euc && rho > 0.0 && t >= W) {
+        for (size_t h = 0; h < H; h++) {
+            double ke[WBA_STACK_D], ve[WBA_STACK_D];
+            double kn[WBA_STACK_D], vn[WBA_STACK_D];
+            for (size_t j = 0; j < DH; j++) {
+                ke[j] = (double)st->k_ring[(size_t)pos * D + h * DH + j];
+                ve[j] = (double)st->v_ring[(size_t)pos * D + h * DH + j];
+            }
+            if (st->nest_count == 0u) {
+                memcpy(kn, ke, DH * sizeof(double));
+                memcpy(vn, ve, DH * sizeof(double));
+            } else {
+                double w2[2] = { rho, 1.0 };
+                double kprev[WBA_STACK_D], vprev[WBA_STACK_D];
+                for (size_t j = 0; j < DH; j++) {
+                    kprev[j] = (double)st->k_nest[h * DH + j];
+                    vprev[j] = (double)st->v_nest[h * DH + j];
+                }
+                const double *kpts[2] = { kprev, ke };
+                const double *vpts[2] = { vprev, ve };
+                wba_midpoint_fwd(c, kpts, w2, 2, kn, DH);
+                wba_midpoint_fwd(c, vpts, w2, 2, vn, DH);
+            }
+            double knn2 = 0.0, vnn2 = 0.0;
+            for (size_t j = 0; j < DH; j++) {
+                st->k_nest[h * DH + j] = (float)kn[j];
+                st->v_nest[h * DH + j] = (float)vn[j];
+                knn2 += kn[j] * kn[j];
+                vnn2 += vn[j] * vn[j];
+            }
+            if (c * knn2 > max_bn2) max_bn2 = c * knn2;
+            if (c * vnn2 > max_bn2) max_bn2 = c * vnn2;
+        }
+        st->nest_count++;
+    }
+
+    /* Push current lifted key/value into ring. */
+    for (size_t j = 0; j < D; j++) {
+        st->k_ring[(size_t)pos * D + j] = (float)kh[j];
+        st->v_ring[(size_t)pos * D + j] = (float)vh[j];
+    }
+
+    /* Build slot point arrays (into slotK/slotV) for the active window. */
+    int nslots = 0;
+    if (t < W) {
+        nslots = (int)(t + 1u);
+        for (uint32_t i = 0; i <= t; i++) {
+            for (size_t j = 0; j < D; j++) {
+                slotK[(size_t)i * D + j] = (double)st->k_ring[(size_t)i * D + j];
+                slotV[(size_t)i * D + j] = (double)st->v_ring[(size_t)i * D + j];
+            }
+        }
+    } else if (!euc && rho > 0.0) {
+        nslots = (int)(W + 1u);
+        for (size_t j = 0; j < D; j++) {
+            slotK[j] = (double)st->k_nest[j];
+            slotV[j] = (double)st->v_nest[j];
+        }
+        for (uint32_t i = 1; i <= W; i++) {
+            uint32_t s = t - W + i;
+            uint32_t ridx = (uint32_t)(s % W);
+            for (size_t j = 0; j < D; j++) {
+                slotK[(size_t)i * D + j] = (double)st->k_ring[(size_t)ridx * D + j];
+                slotV[(size_t)i * D + j] = (double)st->v_ring[(size_t)ridx * D + j];
+            }
+        }
+    } else {
+        nslots = (int)W;
+        for (uint32_t i = 0; i < W; i++) {
+            uint32_t s = t - W + 1u + i;
+            uint32_t ridx = (uint32_t)(s % W);
+            for (size_t j = 0; j < D; j++) {
+                slotK[(size_t)i * D + j] = (double)st->k_ring[(size_t)ridx * D + j];
+                slotV[(size_t)i * D + j] = (double)st->v_ring[(size_t)ridx * D + j];
+            }
+        }
+    }
+
+    const double inv_sqD = 1.0 / sqrt((double)DH);
+    for (size_t h = 0; h < H; h++) {
+        for (int i = 0; i < nslots; i++) {
+            kp[i] = slotK + (size_t)i * D + h * DH;
+            vp[i] = slotV + (size_t)i * D + h * DH;
+        }
+        const double *qt = qh + h * DH;
+        double beta_h = exp((double)log_beta[h]);
+
+        if (euc) {
+            for (int i = 0; i < nslots; i++) {
+                double dot = 0.0;
+                for (size_t j = 0; j < DH; j++) dot += qt[j] * kp[i][j];
+                scores[i] = beta_h * dot * inv_sqD;
+            }
+            double mx = -1e30;
+            for (int i = 0; i < nslots; i++) if (scores[i] > mx) mx = scores[i];
+            double sum = 0.0;
+            for (int i = 0; i < nslots; i++) { pw[i] = exp(scores[i] - mx); sum += pw[i]; }
+            for (int i = 0; i < nslots; i++) pw[i] /= sum;
+            for (size_t j = 0; j < DH; j++) {
+                double acc = 0.0;
+                for (int i = 0; i < nslots; i++) acc += pw[i] * vp[i][j];
+                yh[h * DH + j] = acc;
+            }
+        } else {
+            for (int i = 0; i < nslots; i++) {
+                scores[i] = wba_geo_score_fwd(c, beta_h, qt, kp[i], DH);
+            }
+            double mx = -1e30;
+            for (int i = 0; i < nslots; i++) if (scores[i] > mx) mx = scores[i];
+            double sum = 0.0;
+            for (int i = 0; i < nslots; i++) { pw[i] = exp(scores[i] - mx); sum += pw[i]; }
+            for (int i = 0; i < nslots; i++) pw[i] /= sum;
+
+            double mP_t[WBA_STACK_D];
+            wba_midpoint_fwd(c, vp, pw, nslots, mP_t, DH);
+            double mn2 = 0.0;
+            for (size_t j = 0; j < DH; j++) mn2 += mP_t[j] * mP_t[j];
+            if (c * mn2 > max_bn2) max_bn2 = c * mn2;
+            double y_t[WBA_STACK_D];
+            wubu_log_map_zero(c, mP_t, y_t, DH);
+            for (size_t j = 0; j < DH; j++) yh[h * DH + j] = y_t[j];
+        }
+    }
+
+    /* out = W_o * y  (use a temp because wba_matvec does not support aliasing) */
+    {
+        float *otmp = (float *)malloc(D * sizeof(float));
+        if (!otmp) { rc = -1; goto cleanup; }
+        for (size_t j = 0; j < D; j++) otmp[j] = (float)yh[j];
+        wba_matvec(w_o, otmp, out, D, D);
+        free(otmp);
+    }
+
+    st->count = t + 1u;
+    if (out_max_bn2) *out_max_bn2 = max_bn2;
+
+cleanup:
+    free(xn);
+    free(uq);
+    free(uk);
+    free(uv);
+    free(qh);
+    free(kh);
+    free(vh);
+    free(yh);
+    free(kp);
+    free(vp);
+    free(slotK);
+    free(slotV);
+    free(scores);
+    free(pw);
+    return rc;
+}

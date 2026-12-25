@@ -1,0 +1,971 @@
+#!/usr/bin/env python3
+"""Live, deterministic benchmark scorecard for WuBu.
+
+The script streams small held-out slices from the Hugging Face Datasets Server,
+scores candidate continuations with the model binary's byte-normalized
+log-likelihood interface, and falls back to built-in realistic mini-probes when
+the network is disabled or unavailable.
+"""
+
+import argparse
+import json
+import math
+import os
+import random
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+
+TITLE = "WuBu -- Live 2026 Intelligence Standard Scorecard"
+HF_ROWS_ENDPOINT = "https://datasets-server.huggingface.co/rows"
+USER_AGENT = "WuBu-WuBu-Scorecard/1.0"
+DEFAULT_BENCHMARKS = (
+    "arc_easy",
+    "arc_challenge",
+    "hellaswag",
+    "piqa",
+    "mmlu_redux",
+    "gsm8k",
+    "humaneval",
+)
+REFERENCE_MODELS = (
+    "Qwen2.5-0.5B",
+    "Qwen3-0.6B",
+    "Gemma 3n E4B",
+    "Gemma 4 E4B",
+)
+MMLU_CONFIGS = (
+    "college_computer_science",
+    "high_school_physics",
+    "elementary_mathematics",
+    "world_religions",
+)
+
+# Published reference scores only. None means the benchmark was not officially
+# reported for that model (shown as "-" in the table).
+REFERENCE_BASELINES = {
+    "Qwen2.5-0.5B": {
+        "arc_easy": None,
+        "arc_challenge": 35.6,
+        "hellaswag": 52.1,
+        "piqa": None,
+        "mmlu_redux": 45.1,
+        "gsm8k": 41.6,
+        "humaneval": 30.5,
+    },
+    "Qwen3-0.6B": {
+        "arc_easy": None,
+        "arc_challenge": None,
+        "hellaswag": None,
+        "piqa": None,
+        "mmlu_redux": 51.26,
+        "gsm8k": 59.59,
+        "humaneval": None,
+    },
+    "Gemma 3n E4B": {
+        "arc_easy": 81.6,
+        "arc_challenge": 61.6,
+        "hellaswag": 78.6,
+        "piqa": 81.0,
+        "mmlu_redux": None,
+        "gsm8k": None,
+        "humaneval": 75.0,
+    },
+    "Gemma 4 E4B": {
+        "arc_easy": None,
+        "arc_challenge": None,
+        "hellaswag": None,
+        "piqa": None,
+        "mmlu_redux": None,
+        "gsm8k": None,
+        "humaneval": None,
+    },
+}
+
+REFERENCE_SOURCES = {
+    "Qwen2.5-0.5B": {
+        "url": "https://arxiv.org/abs/2412.15115",
+        "setting": "pre-trained/base row in the technical report",
+    },
+    "Qwen3-0.6B": {
+        "url": "https://arxiv.org/abs/2505.09388",
+        "setting": "pre-trained/base row in the technical report",
+    },
+    "Gemma 3n E4B": {
+        "url": "https://huggingface.co/google/gemma-3n-E4B",
+        "setting": "pre-trained rows for ARC/HellaSwag/PIQA and instruct row for HumanEval",
+    },
+    "Gemma 4 E4B": {
+        "url": "https://ai.google.dev/gemma/docs/core/model_card_4",
+        "setting": "official model card; the listed benchmarks were not reported",
+    },
+}
+
+MAX_PROMPT_CHARS = 6000
+MAX_CONTINUATION_CHARS = 4000
+SCORE_BATCH_ITEMS = 8
+SCORE_BATCH_REQUESTS = 64
+MAX_HTTP_BYTES = 8 * 1024 * 1024
+
+
+class HfLoadError(RuntimeError):
+    pass
+
+
+class EvalError(RuntimeError):
+    pass
+
+
+def _clip(text, limit):
+    text = str(text)
+    if len(text) <= limit:
+        return text
+    return text[:limit]
+
+
+def _format_number(value):
+    rounded = round(value)
+    if abs(value - rounded) < 1e-9:
+        return str(int(rounded))
+    return ("%.2f" % value).rstrip("0").rstrip(".")
+
+
+def _finite_number(text):
+    cleaned = str(text).rsplit("####", 1)[-1].strip().replace(",", "")
+    for token in cleaned.replace("$", " ").replace("%", " ").split():
+        stripped = token.strip("()[]{}:;")
+        if stripped.endswith("."):
+            stripped = stripped[:-1]
+        try:
+            value = float(stripped)
+        except ValueError:
+            continue
+        if math.isfinite(value):
+            return value
+    return None
+
+
+def _mc_item(prompt, choices, gold):
+    return {
+        "prompt": prompt,
+        "choices": list(choices),
+        "gold": int(gold),
+        "continuation_prefix": " ",
+    }
+
+
+def _parse_answer_index(answer, labels=None):
+    if isinstance(answer, bool):
+        raise ValueError("boolean is not a valid answer index")
+    if isinstance(answer, int):
+        return answer
+    text = str(answer).strip()
+    if labels:
+        label_texts = [str(label).strip() for label in labels]
+        if text in label_texts:
+            return label_texts.index(text)
+        upper_labels = [label.upper() for label in label_texts]
+        if text.upper() in upper_labels:
+            return upper_labels.index(text.upper())
+    if text.isdigit():
+        return int(text)
+    if len(text) == 1 and text.upper().isalpha():
+        return ord(text.upper()) - ord("A")
+    raise ValueError("Cannot interpret answer %r" % (answer,))
+
+
+def _numeric_distractor_choices(gold, item_index):
+    candidates = [
+        gold + 1.0,
+        gold - 1.0,
+        gold * 2.0,
+        gold + 10.0,
+        max(1.0, round(gold * 0.5)),
+        round(gold * 1.1),
+    ]
+    selected = []
+    for value in candidates:
+        if not math.isfinite(value):
+            continue
+        if any(abs(value - existing) < 1e-9 for existing in [gold] + selected):
+            continue
+        selected.append(value)
+        if len(selected) == 3:
+            break
+    offset = 2
+    while len(selected) < 3:
+        value = gold + float(offset)
+        if not any(abs(value - existing) < 1e-9 for existing in [gold] + selected):
+            selected.append(value)
+        offset += 1
+
+    options = [gold] + selected
+    rng = random.Random(2026000 + item_index * 1009)
+    rng.shuffle(options)
+    gold_index = next(i for i, value in enumerate(options) if abs(value - gold) < 1e-9)
+    return [_format_number(value) for value in options], gold_index
+
+
+def _make_gsm8k_item(question, answer_value, item_index):
+    choices, gold_index = _numeric_distractor_choices(answer_value, item_index)
+    option_lines = "\n".join(
+        "%s. %s" % (chr(ord("A") + i), choice)
+        for i, choice in enumerate(choices)
+    )
+    prompt = (
+        "Question: %s\n\nChoices:\n%s\nAnswer:"
+        % (str(question).strip(), option_lines)
+    )
+    return _mc_item(prompt, choices, gold_index)
+
+
+def _humaneval_distractors(canonical, item_index):
+    base = canonical.rstrip("\n")
+    candidates = [
+        "    pass\n",
+        "    raise NotImplementedError\n",
+        base + "\n    return None\n",
+    ]
+    mutation_pairs = (
+        (" + ", " - "),
+        (" == ", " != "),
+        (" > ", " < "),
+        (" < ", " > "),
+    )
+    mutated = canonical
+    for old, new in mutation_pairs[item_index % len(mutation_pairs):] + mutation_pairs[:item_index % len(mutation_pairs)]:
+        if old in mutated:
+            mutated = mutated.replace(old, new, 1)
+            break
+    if mutated == canonical:
+        mutated = "    return None\n"
+    if not mutated.endswith("\n"):
+        mutated += "\n"
+    candidates.append(mutated)
+
+    result = []
+    seen = {canonical}
+    for candidate in candidates:
+        if candidate not in seen:
+            result.append(candidate)
+            seen.add(candidate)
+        if len(result) == 3:
+            return result
+    suffix = 1
+    while len(result) < 3:
+        candidate = "    return None  # distractor %d\n" % suffix
+        if candidate not in seen:
+            result.append(candidate)
+            seen.add(candidate)
+        suffix += 1
+    return result
+
+
+def _make_humaneval_item(prompt, canonical, item_index):
+    distractors = _humaneval_distractors(canonical, item_index)
+    choices = [canonical] + distractors
+    rng = random.Random(2026123 + item_index * 3571)
+    rng.shuffle(choices)
+    canonical_index = choices.index(canonical)
+    return {
+        "prompt": _clip(prompt, MAX_PROMPT_CHARS),
+        "choices": choices,
+        "gold": canonical_index,
+        "canonical_index": canonical_index,
+        "continuation_prefix": "",
+    }
+
+
+def _convert_arc_row(row):
+    choices_obj = row["choices"]
+    texts = choices_obj["text"]
+    labels = choices_obj.get("label", [])
+    gold = _parse_answer_index(row["answerKey"], labels)
+    if gold < 0 or gold >= len(texts):
+        raise ValueError("ARC answer index out of range")
+    prompt = "Question: %s\nAnswer:" % str(row["question"]).strip()
+    return _mc_item(prompt, [str(text).strip() for text in texts], gold)
+
+
+def _convert_hellaswag_row(row):
+    endings = [str(ending).strip() for ending in row["endings"]]
+    gold = _parse_answer_index(row["label"])
+    if gold < 0 or gold >= len(endings):
+        raise ValueError("HellaSwag label out of range")
+    prompt = "%s\nMost plausible continuation:" % str(row["ctx"]).strip()
+    return _mc_item(prompt, endings, gold)
+
+
+def _convert_piqa_row(row):
+    choices = [str(row["sol1"]).strip(), str(row["sol2"]).strip()]
+    gold = _parse_answer_index(row["label"])
+    if gold not in (0, 1):
+        raise ValueError("PIQA label out of range")
+    prompt = "Goal: %s\nBest solution:" % str(row["goal"]).strip()
+    return _mc_item(prompt, choices, gold)
+
+
+def _convert_mmlu_row(row):
+    choices = [str(choice).strip() for choice in row["choices"]]
+    gold = _parse_answer_index(row["answer"])
+    if gold < 0 or gold >= len(choices):
+        raise ValueError("MMLU answer index out of range")
+    prompt = "Question: %s\nAnswer:" % str(row["question"]).strip()
+    return _mc_item(prompt, choices, gold)
+
+
+def _convert_gsm8k_row(row, item_index):
+    answer_value = _finite_number(row["answer"])
+    if answer_value is None:
+        raise ValueError("GSM8K final answer is not numeric")
+    return _make_gsm8k_item(row["question"], answer_value, item_index)
+
+
+def _convert_humaneval_row(row, item_index):
+    return _make_humaneval_item(
+        str(row["prompt"]).rstrip() + "\n",
+        str(row["canonical_solution"]),
+        item_index,
+    )
+
+
+def _read_json_url(url, timeout):
+    request = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": USER_AGENT,
+            "Accept": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            raw = response.read(MAX_HTTP_BYTES + 1)
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise HfLoadError(str(exc)) from exc
+    if len(raw) > MAX_HTTP_BYTES:
+        raise HfLoadError("HF response exceeded the bounded memory limit")
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HfLoadError("HF returned invalid JSON") from exc
+
+
+def _fetch_hf_page(dataset, config, split, offset, length, timeout):
+    query = urllib.parse.urlencode(
+        {
+            "dataset": dataset,
+            "config": config,
+            "split": split,
+            "offset": offset,
+            "length": min(max(length, 1), 100),
+        }
+    )
+    payload = _read_json_url("%s?%s" % (HF_ROWS_ENDPOINT, query), timeout)
+    if not isinstance(payload, dict):
+        raise HfLoadError("HF response was not an object")
+    if payload.get("error"):
+        raise HfLoadError(str(payload["error"]))
+    rows = payload.get("rows")
+    if not isinstance(rows, list):
+        raise HfLoadError("HF response did not contain a rows list")
+    return rows
+
+
+def _collect_hf_items(dataset, config, split, target, timeout, converter):
+    items = []
+    offset = 0
+    while len(items) < target:
+        length = min(100, max(8, target - len(items)))
+        rows = _fetch_hf_page(dataset, config, split, offset, length, timeout)
+        if not rows:
+            break
+        for local_index, wrapped in enumerate(rows):
+            row = wrapped.get("row", wrapped) if isinstance(wrapped, dict) else None
+            if not isinstance(row, dict):
+                continue
+            try:
+                items.append(converter(row, offset + local_index))
+            except (KeyError, IndexError, TypeError, ValueError):
+                continue
+            if len(items) >= target:
+                break
+        offset += len(rows)
+        if len(rows) < length:
+            break
+    return items[:target]
+
+
+def _load_live_mmlu(n_samples, timeout):
+    per_config = max(4, int(math.ceil(n_samples / float(len(MMLU_CONFIGS)))))
+    buckets = []
+    for config in MMLU_CONFIGS:
+        bucket = _collect_hf_items(
+            "edinburgh-dawg/mmlu-redux-2.0",
+            config,
+            "test",
+            per_config,
+            timeout,
+            lambda row, _index: _convert_mmlu_row(row),
+        )
+        if not bucket:
+            raise HfLoadError("MMLU-redux config %s returned no rows" % config)
+        buckets.append(bucket)
+    items = []
+    cursor = 0
+    while len(items) < n_samples:
+        added = False
+        for bucket in buckets:
+            if cursor < len(bucket):
+                items.append(bucket[cursor])
+                added = True
+                if len(items) >= n_samples:
+                    break
+        if not added:
+            break
+        cursor += 1
+    return items
+
+
+def _load_live_items(name, n_samples, timeout):
+    if name in ("arc_easy", "arc_challenge"):
+        config = "ARC-Easy" if name == "arc_easy" else "ARC-Challenge"
+        return _collect_hf_items(
+            "allenai/ai2_arc",
+            config,
+            "test",
+            n_samples,
+            timeout,
+            lambda row, _index: _convert_arc_row(row),
+        )
+    if name == "hellaswag":
+        return _collect_hf_items(
+            "Rowan/hellaswag",
+            "default",
+            "validation",
+            n_samples,
+            timeout,
+            lambda row, _index: _convert_hellaswag_row(row),
+        )
+    if name == "piqa":
+        return _collect_hf_items(
+            "baber/piqa",
+            "default",
+            "validation",
+            n_samples,
+            timeout,
+            lambda row, _index: _convert_piqa_row(row),
+        )
+    if name == "mmlu_redux":
+        return _load_live_mmlu(n_samples, timeout)
+    if name == "gsm8k":
+        return _collect_hf_items(
+            "openai/gsm8k",
+            "main",
+            "test",
+            n_samples,
+            timeout,
+            _convert_gsm8k_row,
+        )
+    if name == "humaneval":
+        return _collect_hf_items(
+            "openai/openai_humaneval",
+            "openai_humaneval",
+            "test",
+            n_samples,
+            timeout,
+            _convert_humaneval_row,
+        )
+    raise ValueError("unknown benchmark %s" % name)
+
+
+def _offline_mc_rows():
+    return {
+        "arc_easy": [
+            ("Which planet is known as the Red Planet?", ["Venus", "Mars", "Jupiter", "Mercury"], 1),
+            ("What is the chemical symbol for water?", ["H2O", "CO2", "O2", "NaCl"], 0),
+            ("Which organ pumps blood through the human body?", ["Heart", "Liver", "Lungs", "Kidney"], 0),
+            ("What force keeps planets in orbit around the Sun?", ["Gravity", "Magnetism", "Friction", "Electric force"], 0),
+            ("Which gas do plants absorb from the air for photosynthesis?", ["Carbon dioxide", "Oxygen", "Nitrogen", "Helium"], 0),
+            ("What is the largest ocean on Earth?", ["Pacific Ocean", "Atlantic Ocean", "Indian Ocean", "Arctic Ocean"], 0),
+            ("Which solid becomes liquid water at 0 degrees Celsius under standard pressure?", ["Ice", "Salt", "Iron", "Glass"], 0),
+            ("Which unit measures electric current?", ["Ampere", "Volt", "Ohm", "Watt"], 0),
+        ],
+        "arc_challenge": [
+            ("A sealed balloon expands when warmed. Which statement best explains the expansion?", ["The gas particles move faster and exert greater pressure.", "The balloon material gains mass.", "The gas particles disappear.", "The outside air pushes the balloon inward."], 0),
+            ("Why does salt lower the freezing point of water?", ["Salt ions interfere with the organized ice crystal structure.", "Salt raises the temperature of the water.", "Salt removes heat from the water.", "Salt turns water into a gas."], 0),
+            ("Why does a metal spoon feel colder than a wooden spoon at room temperature?", ["Metal conducts heat away from the hand more quickly.", "Metal has a lower temperature than wood.", "Wood generates heat.", "Metal contains more air."], 0),
+            ("Why does the Moon always show roughly the same face to Earth?", ["Its rotation period equals its orbital period.", "It does not rotate.", "Earth rotates around the Moon.", "The Moon has no gravity."], 0),
+            ("A bacterial population becomes resistant after repeated antibiotic use. Which explanation is best?", ["Resistant individuals survive and reproduce more often.", "Bacteria learn to avoid the drug during their lifetime.", "Antibiotics make bacteria stronger by design.", "All bacteria become resistant at the same instant."], 0),
+            ("Two sound waves arrive in phase and produce a louder sound. This is an example of:", ["constructive interference", "destructive interference", "refraction", "polarization"], 0),
+            ("Why are fossil fuels classified as nonrenewable?", ["They form over millions of years and are consumed faster than they are replaced.", "They cannot be burned.", "They are made from living plants each year.", "They exist only in the atmosphere."], 0),
+            ("A passenger lurches forward when a bus stops suddenly. Which principle explains this?", ["inertia", "gravity", "buoyancy", "diffraction"], 0),
+        ],
+        "hellaswag": [
+            ("A woman places a pot of water on the stove and turns on the burner. After a few minutes, she", ["adds pasta to the boiling water.", "puts the pot in the refrigerator.", "turns off the lights and leaves.", "paints the stove blue."], 0),
+            ("A gardener plants tomato seeds in small pots and waters them daily. A week later, the gardener", ["sees tiny green seedlings emerge.", "finds a bicycle in the pots.", "freezes the seeds in a block of ice.", "replaces the soil with sand."], 0),
+            ("A cyclist approaches a red traffic light and squeezes the brakes. The bicycle", ["slows to a stop before the intersection.", "accelerates into the intersection.", "turns into a boat.", "rolls backward up a hill."], 0),
+            ("A man picks up a guitar, tunes the strings, and places his fingers on the frets. He then", ["strums a chord.", "waters the guitar.", "puts it in the dishwasher.", "cuts the strings with scissors."], 0),
+            ("A dog hears the doorbell and runs toward the hallway. When the owner opens the door, the dog", ["wags its tail and greets them.", "hides under the stove.", "starts reading a book.", "turns off the porch light."], 0),
+            ("A student sharpens a pencil and opens a notebook to the homework page. The student", ["begins writing down the answers.", "puts the pencil in the freezer.", "closes the notebook and starts cooking.", "throws the notebook outside."], 0),
+            ("A cook cracks an egg into a hot frying pan. The egg white", ["begins to set around the yolk.", "freezes into ice cubes.", "turns into flour.", "jumps out of the pan."], 0),
+            ("A librarian slides a returned book onto the shelf and turns to the cart. She", ["pushes the cart down the aisle.", "puts the cart in the swimming pool.", "climbs the bookshelf.", "turns the book into a computer."], 0),
+        ],
+        "piqa": [
+            ("How do you keep a pot from boiling over on a stove?", ["Reduce the heat and stir the liquid.", "Seal the pot and shake it."], 0),
+            ("How should you safely remove a hot baking tray from an oven?", ["Use dry oven mitts and pull the rack out slowly.", "Grab the tray with a wet dish towel."], 0),
+            ("What is a good way to store leftover soup?", ["Cool it and place it in a sealed container in the refrigerator.", "Leave it uncovered on the counter overnight."], 0),
+            ("How can you prevent a bicycle chain from rusting?", ["Keep it clean and lightly oiled.", "Cover it with table salt."], 0),
+            ("How do you remove a red wine stain from a washable shirt?", ["Blot it and wash it promptly with suitable detergent.", "Rub it with melted butter and leave it in sunlight."], 0),
+            ("What should you do before drilling a hole in a wall?", ["Check for hidden pipes and wires with a suitable detector.", "Fill the drill with water and run it continuously."], 0),
+            ("How do you make a paper airplane fly farther?", ["Fold it symmetrically and throw it level in still air.", "Crumple it into a ball and throw it downward."], 0),
+            ("What is the safest way to cross a busy street?", ["Use a crosswalk after checking that traffic has stopped.", "Run between moving cars without looking."], 0),
+        ],
+        "mmlu_redux": [
+            ("Which data structure stores elements in first-in, first-out order?", ["Queue", "Stack", "Heap", "Trie"], 0),
+            ("What is the average-case time complexity of binary search on a sorted array?", ["O(log n)", "O(n)", "O(n log n)", "O(1)"], 0),
+            ("A net force of 10 N acts on a 2 kg object. What is its acceleration?", ["5 m/s^2", "20 m/s^2", "0.2 m/s^2", "12 m/s^2"], 0),
+            ("Which quantity is measured in joules?", ["Energy", "Power", "Force", "Current"], 0),
+            ("What is 3/4 + 1/4?", ["1", "4/8", "3/8", "2"], 0),
+            ("A rectangle is 6 cm long and 4 cm wide. What is its perimeter?", ["20 cm", "24 cm", "10 cm", "12 cm"], 0),
+            ("Which religion traces its origins to the teachings of Siddhartha Gautama?", ["Buddhism", "Hinduism", "Judaism", "Sikhism"], 0),
+            ("What is the primary scripture of Islam called?", ["The Quran", "The Torah", "The Tripitaka", "The Bhagavad Gita"], 0),
+        ],
+    }
+
+
+def _offline_gsm8k_rows():
+    return [
+        ("A bakery sells 12 cupcakes in the morning and 18 in the afternoon. How many cupcakes does it sell in total?", 30.0),
+        ("Tom has 45 marbles and gives 17 to his sister. How many marbles remain?", 28.0),
+        ("A box holds 6 pencils. How many pencils are in 8 boxes?", 48.0),
+        ("Maya reads 15 pages per day for 7 days. How many pages does she read?", 105.0),
+        ("A train travels 60 miles per hour for 3 hours. How far does it travel?", 180.0),
+        ("There are 72 cookies shared equally among 9 friends. How many cookies does each friend get?", 8.0),
+        ("A shirt costs 25 dollars and a hat costs 12 dollars. What is the total cost?", 37.0),
+        ("A tank has 120 liters of water and 35 liters are used. How many liters remain?", 85.0),
+    ]
+
+
+def _offline_humaneval_rows():
+    return [
+        ("def add(a, b):\n    \"\"\"Return the sum of a and b.\"\"\"", "    return a + b\n"),
+        ("def is_even(n):\n    \"\"\"Return True when n is even.\"\"\"", "    return n % 2 == 0\n"),
+        ("def square(n):\n    \"\"\"Return n squared.\"\"\"", "    return n * n\n"),
+        ("def max_of_two(a, b):\n    \"\"\"Return the larger of a and b.\"\"\"", "    return a if a >= b else b\n"),
+        ("def count_vowels(text):\n    \"\"\"Return the number of vowel characters in text.\"\"\"", "    return sum(1 for ch in text.lower() if ch in \"aeiou\")\n"),
+        ("def reverse_string(text):\n    \"\"\"Return text reversed.\"\"\"", "    return text[::-1]\n"),
+        ("def fahrenheit_to_celsius(f):\n    \"\"\"Convert Fahrenheit to Celsius.\"\"\"", "    return (f - 32.0) * 5.0 / 9.0\n"),
+        ("def sum_list(values):\n    \"\"\"Return the sum of all values.\"\"\"", "    total = 0\n    for value in values:\n        total += value\n    return total\n"),
+    ]
+
+
+def _offline_items(name):
+    if name in _offline_mc_rows():
+        rows = _offline_mc_rows()[name]
+        result = []
+        for question, choices, gold in rows:
+            if name == "hellaswag":
+                prompt = question + "\nMost plausible continuation:"
+            elif name == "piqa":
+                prompt = "Goal: " + question + "\nBest solution:"
+            else:
+                prompt = "Question: " + question + "\nAnswer:"
+            result.append(_mc_item(prompt, choices, gold))
+        return result
+    if name == "gsm8k":
+        return [
+            _make_gsm8k_item(question, answer, index)
+            for index, (question, answer) in enumerate(_offline_gsm8k_rows())
+        ]
+    if name == "humaneval":
+        return [
+            _make_humaneval_item(prompt + "\n", solution, index)
+            for index, (prompt, solution) in enumerate(_offline_humaneval_rows())
+        ]
+    raise ValueError("unknown benchmark %s" % name)
+
+
+def _load_items(name, n_samples, timeout, offline):
+    if offline:
+        return _offline_items(name)[:n_samples], "offline_probe"
+    try:
+        items = _load_live_items(name, n_samples, timeout)
+        if not items:
+            raise HfLoadError("HF returned no usable rows")
+        return items[:n_samples], "hf_live"
+    except HfLoadError as exc:
+        sys.stderr.write(
+            "[scorecard] %s: HF unavailable (%s); using offline_probe\n"
+            % (name, exc)
+        )
+        return _offline_items(name)[:n_samples], "offline_probe"
+
+
+def _invoke_logprobs(bin_path, checkpoint, requests):
+    payload = "".join(
+        json.dumps(request, ensure_ascii=False) + "\n" for request in requests
+    )
+    command = [bin_path, "--eval-logprobs", checkpoint, "--stdin-jsonl"]
+    process_timeout = max(180, 12 * 10)
+    try:
+        completed = subprocess.run(
+            command,
+            input=payload,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=process_timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise EvalError("failed to execute evaluator: %s" % exc) from exc
+    if completed.returncode != 0:
+        detail = completed.stderr.strip() or completed.stdout.strip()
+        raise EvalError(
+            "evaluator exited with status %d: %s"
+            % (completed.returncode, _clip(detail, 1000))
+        )
+    lines = [line for line in completed.stdout.splitlines() if line.strip()]
+    if len(lines) != len(requests):
+        raise EvalError(
+            "evaluator returned %d lines for %d requests"
+            % (len(lines), len(requests))
+        )
+    records = []
+    for line in lines:
+        try:
+            record = json.loads(line)
+            sum_logp = float(record["sum_logp"])
+            n_bytes = int(record.get("n_bytes", 0))
+            mean_value = record.get("mean_logp")
+            mean_logp = float(mean_value) if mean_value is not None else (
+                sum_logp / n_bytes if n_bytes > 0 else sum_logp
+            )
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            raise EvalError("invalid evaluator JSON line") from exc
+        if not (math.isfinite(sum_logp) and math.isfinite(mean_logp)):
+            raise EvalError("evaluator returned a non-finite log-probability")
+        records.append(
+            {
+                "sum_logp": sum_logp,
+                "mean_logp": mean_logp,
+                "n_bytes": max(n_bytes, 0),
+            }
+        )
+    return records
+
+
+def _evaluate_items(bin_path, checkpoint, items):
+    correct_norm = 0
+    correct_raw = 0
+    random_total = 0.0
+    canonical_bpc = []
+
+    for chunk_start in range(0, len(items), SCORE_BATCH_ITEMS):
+        chunk = items[chunk_start:chunk_start + SCORE_BATCH_ITEMS]
+        requests = []
+        owners = []
+        for local_index, item in enumerate(chunk):
+            prefix = item.get("continuation_prefix", " ")
+            for choice_index, choice in enumerate(item["choices"]):
+                requests.append(
+                    {
+                        "prompt": _clip(item["prompt"], MAX_PROMPT_CHARS),
+                        "continuation": _clip(
+                            prefix + str(choice), MAX_CONTINUATION_CHARS
+                        ),
+                    }
+                )
+                owners.append((local_index, choice_index))
+
+        records = []
+        for request_start in range(0, len(requests), SCORE_BATCH_REQUESTS):
+            request_end = min(
+                len(requests), request_start + SCORE_BATCH_REQUESTS
+            )
+            records.extend(
+                _invoke_logprobs(
+                    bin_path,
+                    checkpoint,
+                    requests[request_start:request_end],
+                )
+            )
+
+        by_item = {}
+        for owner, record in zip(owners, records):
+            by_item.setdefault(owner[0], []).append((owner[1], record))
+
+        for local_index, item in enumerate(chunk):
+            choice_records = by_item[local_index]
+            if len(choice_records) != len(item["choices"]):
+                raise EvalError("internal choice count mismatch")
+            choice_records.sort(key=lambda pair: pair[0])
+            raw_records = [record for _choice_index, record in choice_records]
+            best_norm = max(
+                range(len(raw_records)),
+                key=lambda index: (
+                    raw_records[index]["mean_logp"],
+                    raw_records[index]["sum_logp"],
+                ),
+            )
+            best_raw = max(
+                range(len(raw_records)),
+                key=lambda index: raw_records[index]["sum_logp"],
+            )
+            if best_norm == item["gold"]:
+                correct_norm += 1
+            if best_raw == item["gold"]:
+                correct_raw += 1
+            random_total += 100.0 / len(item["choices"])
+
+            if "canonical_index" in item:
+                canonical_record = raw_records[item["canonical_index"]]
+                n_bytes = canonical_record["n_bytes"]
+                if n_bytes > 0:
+                    canonical_bpc.append(
+                        -canonical_record["sum_logp"]
+                        / (float(n_bytes) * math.log(2.0))
+                    )
+
+    count = len(items)
+    if count == 0:
+        raise EvalError("cannot score an empty benchmark slice")
+    result = {
+        "acc_norm": 100.0 * correct_norm / count,
+        "acc_raw": 100.0 * correct_raw / count,
+        "random_baseline": random_total / count,
+    }
+    if canonical_bpc:
+        result["canonical_bpc"] = sum(canonical_bpc) / len(canonical_bpc)
+    return result
+
+
+def _evaluate_benchmark(name, args):
+    started = time.monotonic()
+    items, source = _load_items(
+        name, args.n_samples, args.timeout, args.offline
+    )
+    metrics = _evaluate_items(args.bin, args.checkpoint, items)
+    metrics.update(
+        {
+            "n_samples": len(items),
+            "source": source,
+            "elapsed_sec": round(time.monotonic() - started, 4),
+        }
+    )
+    return metrics
+
+
+def _atomic_write_json(path, data):
+    target = Path(path)
+    if target.parent != Path("."):
+        target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(target.name + ".tmp")
+    try:
+        with temporary.open("w", encoding="utf-8") as handle:
+            json.dump(data, handle, indent=2, ensure_ascii=False)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(str(temporary), str(target))
+    finally:
+        if temporary.exists():
+            try:
+                temporary.unlink()
+            except OSError:
+                pass
+
+
+def _update_sitrep(path, scorecard):
+    target = Path(path)
+    if target.exists():
+        try:
+            with target.open("r", encoding="utf-8") as handle:
+                merged = json.load(handle)
+        except (OSError, json.JSONDecodeError) as exc:
+            raise EvalError("cannot read existing sitrep: %s" % exc) from exc
+        if not isinstance(merged, dict):
+            raise EvalError("existing sitrep must contain a JSON object")
+    else:
+        merged = {}
+    merged["scorecard"] = {
+        "timestamp": scorecard["timestamp"],
+        "checkpoint": scorecard["checkpoint"],
+        "macro_average": scorecard["macro_average"],
+        "benchmarks": {
+            name: {
+                "acc_norm": value["acc_norm"],
+                "acc_raw": value["acc_raw"],
+                "n_samples": value["n_samples"],
+                "source": value["source"],
+                "random_baseline": value["random_baseline"],
+            }
+            for name, value in scorecard["benchmarks"].items()
+        },
+    }
+    _atomic_write_json(target, merged)
+
+
+def _display_value(value):
+    if value is None:
+        return "-"
+    return "%.1f" % value
+
+
+def _print_scorecard(scorecard):
+    benchmarks = scorecard["benchmarks"]
+    headers = [
+        "Benchmark",
+        "WuBu (acc_norm %)",
+        "Source",
+        "N",
+        "Random",
+    ] + list(REFERENCE_MODELS)
+    rows = []
+    for name, metrics in benchmarks.items():
+        row = [
+            name,
+            _display_value(metrics["acc_norm"]),
+            metrics["source"],
+            str(metrics["n_samples"]),
+            _display_value(metrics["random_baseline"]),
+        ]
+        for model in REFERENCE_MODELS:
+            row.append(
+                _display_value(REFERENCE_BASELINES[model].get(name))
+            )
+        rows.append(row)
+
+    macro = scorecard["macro_average"]
+    macro_row = [
+        "MACRO AVERAGE",
+        _display_value(macro["acc_norm"]),
+        (next(iter({v["source"] for v in benchmarks.values()})) if len({v["source"] for v in benchmarks.values()}) == 1 else "mixed"),
+        str(sum(value["n_samples"] for value in benchmarks.values())),
+        _display_value(macro["random_baseline"]),
+    ] + ["-"] * len(REFERENCE_MODELS)
+    rows.append(macro_row)
+    widths = [
+        max([len(headers[index])] + [len(row[index]) for row in rows])
+        for index in range(len(headers))
+    ]
+
+    def render(row):
+        return "  ".join(
+            cell.ljust(widths[index]) if index < 3 else cell.rjust(widths[index])
+            for index, cell in enumerate(row)
+        )
+
+    print(TITLE)
+    print("")
+    print(render(headers))
+    print("  ".join("-" * width for width in widths))
+    for row in rows:
+        print(render(row))
+    print("")
+    print(
+        "Published references use official model cards/reports; '-' means "
+        "the benchmark was not officially reported."
+    )
+    print(
+        "Qwen references are base/pre-trained rows; Gemma 3n uses its "
+        "official PT/IT rows as reported."
+    )
+    if "canonical_bpc" in benchmarks.get("humaneval", {}):
+        print(
+            "HumanEval canonical-solution BPC: %.4f"
+            % benchmarks["humaneval"]["canonical_bpc"]
+        )
+
+
+def _positive_int(value):
+    parsed = int(value)
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return parsed
+
+
+def _parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Score a WuBu checkpoint on live and offline probes."
+    )
+    parser.add_argument("--checkpoint", required=True)
+    parser.add_argument("--bin", default="./wubu_fast")
+    parser.add_argument("--n-samples", type=_positive_int, default=50)
+    parser.add_argument("--benchmarks", default="all")
+    parser.add_argument("--out", default="checkpoints/scorecard.json")
+    parser.add_argument("--update-sitrep", default=None)
+    parser.add_argument("--offline", action="store_true")
+    parser.add_argument("--timeout", type=_positive_int, default=12)
+    return parser.parse_args(argv)
+
+
+def _selected_benchmarks(value):
+    requested = [part.strip() for part in value.split(",") if part.strip()]
+    if not requested or "all" in requested:
+        return list(DEFAULT_BENCHMARKS)
+    unknown = [name for name in requested if name not in DEFAULT_BENCHMARKS]
+    if unknown:
+        raise ValueError("unknown benchmark(s): %s" % ", ".join(unknown))
+    requested_set = set(requested)
+    return [name for name in DEFAULT_BENCHMARKS if name in requested_set]
+
+
+def main(argv=None):
+    args = _parse_args(argv)
+    try:
+        benchmark_names = _selected_benchmarks(args.benchmarks)
+    except ValueError as exc:
+        sys.stderr.write("[scorecard] %s\n" % exc)
+        return 2
+    if not os.path.isfile(args.checkpoint):
+        sys.stderr.write("[scorecard] checkpoint not found: %s\n" % args.checkpoint)
+        return 2
+    if not os.path.isfile(args.bin):
+        sys.stderr.write("[scorecard] evaluator binary not found: %s\n" % args.bin)
+        return 2
+
+    metrics = {}
+    for name in benchmark_names:
+        try:
+            metrics[name] = _evaluate_benchmark(name, args)
+        except (EvalError, HfLoadError, ValueError) as exc:
+            sys.stderr.write("[scorecard] %s failed: %s\n" % (name, exc))
+            return 1
+
+    macro_average = {
+        "acc_norm": sum(m["acc_norm"] for m in metrics.values()) / len(metrics),
+        "acc_raw": sum(m["acc_raw"] for m in metrics.values()) / len(metrics),
+        "random_baseline": (
+            sum(m["random_baseline"] for m in metrics.values()) / len(metrics)
+        ),
+    }
+    scorecard = {
+        "title": TITLE,
+        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "checkpoint": args.checkpoint,
+        "evaluator_bin": args.bin,
+        "benchmarks": metrics,
+        "macro_average": macro_average,
+        "reference_baselines": REFERENCE_BASELINES,
+        "reference_sources": REFERENCE_SOURCES,
+    }
+
+    _print_scorecard(scorecard)
+    try:
+        _atomic_write_json(args.out, scorecard)
+        if args.update_sitrep:
+            _update_sitrep(args.update_sitrep, scorecard)
+    except (EvalError, OSError) as exc:
+        sys.stderr.write("[scorecard] write failed: %s\n" % exc)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

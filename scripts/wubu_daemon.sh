@@ -14,6 +14,7 @@ CFG_JSON="$REPO_DIR/checkpoints/loop_config.json"
 LOCKFILE="$REPO_DIR/checkpoints/wubu_daemon.lock"
 PIDFILE="$REPO_DIR/checkpoints/wubu_daemon.pid"
 SITREP_JSON="$REPO_DIR/checkpoints/sitrep.json"
+PARQUET_OFFSETS="$REPO_DIR/checkpoints/parquet_offsets.json"
 LOG_MD="$REPO_DIR/checkpoints/training_log.md"
 DAEMON_LOG="$REPO_DIR/checkpoints/daemon.log"
 
@@ -59,24 +60,74 @@ if os.path.exists(cfg_path):
             cfg.update(json.load(f))
     except Exception:
         pass
-ds_list = cfg.get("datasets") or [{"dataset": "HuggingFaceFW/fineweb-edu", "config": "sample-10BT", "split": "train", "field": "text"}]
-ds = ds_list[(cycle - 1) % len(ds_list)]
+raw_ds = cfg.get("datasets") or [{"dataset": "HuggingFaceFW/fineweb-edu", "config": "sample-10BT", "split": "train", "field": "text"}]
+if isinstance(raw_ds, dict):
+    raw_ds = [raw_ds]
+mix = []
+for entry in raw_ds:
+    if not isinstance(entry, dict):
+        continue
+    item = {
+        "dataset": entry.get("dataset", "HuggingFaceFW/fineweb-edu"),
+        "config": entry.get("config", "sample-10BT"),
+        "split": entry.get("split", "train"),
+        "field": entry.get("field", "text"),
+        "weight": float(entry.get("weight", 1.0)),
+    }
+    if entry.get("offset") is not None:
+        item["offset"] = int(entry["offset"])
+    mix.append(item)
+if not mix:
+    mix = [{"dataset": "HuggingFaceFW/fineweb-edu", "config": "sample-10BT", "split": "train", "field": "text", "weight": 1.0}]
+primary = mix[0]
+mix_label = "+".join(str(e["dataset"]) for e in mix) if len(mix) > 1 else str(primary["dataset"])
 extra = []
 for k, flag in [("loops", "--loops"), ("loop_alpha", "--loop-alpha"), ("lambda_conf", "--lambda-conf"), ("tangent_beta", "--tangent-beta"), ("c_min_base", "--c-min-base"), ("c_min_ratio", "--c-min-ratio")]:
     if k in cfg and cfg[k] is not None:
         extra.append(f"{flag} {cfg[k]}")
+for k, flag, allowed in [
+    ("opt", "--opt", ("adamw", "muon")),
+    ("lr_schedule", "--lr-schedule", ("wsd", "cosine")),
+    ("muon_lr", "--muon-lr", None),
+    ("z_loss", "--z-loss", None),
+    ("grad_accum", "--grad-accum", None),
+    ("decay_frac", "--decay-frac", None),
+    ("rope_base", "--rope-base", None),
+    ("ctx_scale", "--ctx-scale", None),
+]:
+    if k in cfg and cfg[k] is not None:
+        val = cfg[k]
+        if allowed is not None and str(val).lower() not in allowed:
+            continue
+        extra.append(f"{flag} {val}")
 extra_flags = " ".join(extra)
-print(f"{cfg['chunk_steps']}|{cfg['batch']}|{cfg['workers']}|{cfg['lr']}|{cfg['max_bytes']}|{cfg['row_stride']}|{cfg['sleep_sec']}|{cfg.get('replay_ratio', 0.50)}|{ds['dataset']}|{ds['config']}|{ds['split']}|{ds['field']}|{extra_flags}")
+mix_json = json.dumps(mix, separators=(",", ":"))
+print(f"{cfg['chunk_steps']}|{cfg['batch']}|{cfg['workers']}|{cfg['lr']}|{cfg['max_bytes']}|{cfg['row_stride']}|{cfg['sleep_sec']}|{cfg.get('replay_ratio', 0.50)}|{mix_label}|{primary['config']}|{primary['split']}|{primary['field']}|{extra_flags}|{mix_json}")
 PYEOF
 }
 
 get_offset() {
-  python3 - "$SITREP_JSON" << 'PYEOF'
+  python3 - "$PARQUET_OFFSETS" "$SITREP_JSON" << 'PYEOF'
 import json, sys, os
-p = sys.argv[1]
-if os.path.exists(p):
+off_path, sitrep = sys.argv[1], sys.argv[2]
+try:
+    if os.path.exists(off_path):
+        with open(off_path) as f:
+            data = json.load(f)
+        if isinstance(data, dict) and data:
+            total = 0
+            for v in data.values():
+                try:
+                    total += int(v)
+                except (TypeError, ValueError):
+                    pass
+            print(total)
+            sys.exit(0)
+except Exception:
+    pass
+if os.path.exists(sitrep):
     try:
-        with open(p) as f:
+        with open(sitrep) as f:
             print(int(json.load(f).get("parquet_offset", 0)))
             sys.exit(0)
     except Exception:
@@ -140,6 +191,21 @@ if fw_bpc is not None:
     if best_fw_bpc is None or fb < float(best_fw_bpc):
         best_fw_bpc = fb
 
+parquet_offsets = {}
+offsets_path = os.path.join(os.path.dirname(sitrep_path) or ".", "parquet_offsets.json")
+try:
+    if os.path.exists(offsets_path):
+        with open(offsets_path) as f:
+            loaded = json.load(f)
+        if isinstance(loaded, dict):
+            for k, v in loaded.items():
+                try:
+                    parquet_offsets[str(k)] = int(v)
+                except (TypeError, ValueError):
+                    pass
+except Exception:
+    parquet_offsets = {}
+
 data = {
     "updated_at": now,
     "status": status,
@@ -148,6 +214,7 @@ data = {
     "dataset": dataset,
     "replay_ratio": float(replay_ratio),
     "parquet_offset": int(offset),
+    "parquet_offsets": parquet_offsets,
     "step": int(step) if step else prev.get("step"),
     "tokens_seen": int(tokens) if tokens else prev.get("tokens_seen"),
     "val_bpc": float(val_bpc) if val_bpc else prev.get("val_bpc"),
@@ -201,12 +268,17 @@ while true; do
     continue
   fi
 
-  IFS='|' read -r CHUNK_STEPS BATCH WORKERS LR MAX_BYTES ROW_STRIDE SLEEP_BETWEEN REPLAY_RATIO DS_NAME DS_CFG DS_SPLIT DS_FIELD EXTRA_FLAGS <<< "$(read_cfg "$cycle")"
+  IFS='|' read -r CHUNK_STEPS BATCH WORKERS LR MAX_BYTES ROW_STRIDE SLEEP_BETWEEN REPLAY_RATIO DS_NAME DS_CFG DS_SPLIT DS_FIELD EXTRA_FLAGS MIX_SPEC <<< "$(read_cfg "$cycle")"
   offset=$(get_offset)
-  write_sitrep_and_protect_best "training" "" "" "$cycle" "$offset" "$DS_NAME" "$REPLAY_RATIO" "streaming $DS_NAME + ${REPLAY_RATIO} replay ($CHUNK_STEPS steps, lr=$LR, offset=$offset)"
+  write_sitrep_and_protect_best "training" "" "" "$cycle" "$offset" "$DS_NAME" "$REPLAY_RATIO" "streaming weighted mix ($DS_NAME) + ${REPLAY_RATIO} replay ($CHUNK_STEPS steps, lr=$LR, offset=$offset)"
 
-  if python3 "$REPO_DIR/scripts/stream_parquet.py"        --dataset "$DS_NAME" --config "$DS_CFG" --split "$DS_SPLIT" --field "$DS_FIELD"        --offset "$offset" --max-bytes "$MAX_BYTES"        --replay-file "$REPLAY_FILE" --replay-ratio "$REPLAY_RATIO" 2>>"$DAEMON_LOG" |      "$REPO_DIR/wubu_fast" --stream-stdin --resume "$CKPT" --save "$CKPT" --save-opt        --steps "$CHUNK_STEPS" --batch "$BATCH" --workers "$WORKERS" --lr "$LR" $EXTRA_FLAGS >>"$DAEMON_LOG" 2>&1; then
-    next_offset=$((offset + ROW_STRIDE))
+  if python3 "$REPO_DIR/scripts/stream_parquet.py" \
+        --mix-spec "$MIX_SPEC" --offsets-file "$PARQUET_OFFSETS" --seed "$cycle" \
+        --max-bytes "$MAX_BYTES" \
+        --replay-file "$REPLAY_FILE" --replay-ratio "$REPLAY_RATIO" 2>>"$DAEMON_LOG" | \
+      "$REPO_DIR/wubu_fast" --stream-stdin --resume "$CKPT" --save "$CKPT" --save-opt \
+        --steps "$CHUNK_STEPS" --batch "$BATCH" --workers "$WORKERS" --lr "$LR" $EXTRA_FLAGS >>"$DAEMON_LOG" 2>&1; then
+    next_offset=$(get_offset)
     eval_out=$("$REPO_DIR/wubu_fast" --eval "$CKPT" --val "$VAL_FILE" 2>&1 || true)
     fw_eval_out=""
     [ -s "$FW_VAL_FILE" ] && fw_eval_out=$("$REPO_DIR/wubu_fast" --eval "$CKPT" --val "$FW_VAL_FILE" 2>&1 || true)

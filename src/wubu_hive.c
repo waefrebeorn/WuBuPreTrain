@@ -1,9 +1,19 @@
+#define _POSIX_C_SOURCE 200809L
+
 #include "wubu_hive.h"
 #include "wubu_space.h"
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+#include <time.h>
+#include <unistd.h>
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <netdb.h>
 
 static size_t align_elem_size(size_t sz)
 {
@@ -430,4 +440,347 @@ WuBuNestLevel wubu_hive_nest_level(WuBuHiveCtx *ctx)
     lvl.inv = wubu_invariant_make(3, np * sizeof(double) * (w + 1u), np * sizeof(double) * (w + 1u), np, w);
     lvl.ctx = ctx; lvl.pack = hive_pack_fn; lvl.step = hive_step_fn; lvl.unpack = hive_unpack_fn;
     return lvl;
+}
+
+/* ---------------------------------------------------------------------------
+ * Distributed multi-node WuBuHive (WuBu) over POSIX TCP.
+ * ------------------------------------------------------------------------- */
+
+static int hive_set_nodelay(int fd)
+{
+    int one = 1;
+    return setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) == 0 ? 0 : -1;
+}
+
+static int hive_send_all(int fd, const void *buf, size_t len)
+{
+    const unsigned char *p = (const unsigned char *)buf;
+    while (len > 0) {
+        ssize_t n = send(fd, p, len, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        p += (size_t)n;
+        len -= (size_t)n;
+    }
+    return 0;
+}
+
+static int hive_recv_all(int fd, void *buf, size_t len)
+{
+    unsigned char *p = (unsigned char *)buf;
+    while (len > 0) {
+        ssize_t n = recv(fd, p, len, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        p += (size_t)n;
+        len -= (size_t)n;
+    }
+    return 0;
+}
+
+static int hive_parse_hostport(const char *s, size_t len,
+                               char *host, size_t host_cap,
+                               char *port, size_t port_cap)
+{
+    while (len > 0 && (s[0] == ' ' || s[0] == '\t')) { s++; len--; }
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t' ||
+                       s[len - 1] == '\r' || s[len - 1] == '\n')) {
+        len--;
+    }
+    if (len == 0 || host_cap == 0 || port_cap == 0) return -1;
+
+    size_t colon = SIZE_MAX;
+    for (size_t i = len; i > 0; i--) {
+        if (s[i - 1] == ':') { colon = i - 1; break; }
+    }
+    if (colon == SIZE_MAX) return -1;
+
+    const char *hs = s;
+    size_t hlen = colon;
+    const char *ps = s + colon + 1;
+    size_t plen = len - colon - 1;
+    if (hlen >= 2 && hs[0] == '[' && hs[hlen - 1] == ']') {
+        hs++;
+        hlen -= 2;
+    }
+    if (plen == 0 || hlen >= host_cap || plen >= port_cap) return -1;
+
+    memcpy(host, hs, hlen);
+    host[hlen] = '\0';
+    memcpy(port, ps, plen);
+    port[plen] = '\0';
+    return 0;
+}
+
+static int hive_bind_listen(const char *host, const char *port, int backlog)
+{
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_PASSIVE;
+
+    if (getaddrinfo(host[0] != '\0' ? host : NULL, port, &hints, &res) != 0) return -1;
+
+    int lfd = -1;
+    for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
+        int fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (fd < 0) continue;
+        int one = 1;
+        if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) != 0) {
+            close(fd);
+            continue;
+        }
+        if (bind(fd, ai->ai_addr, ai->ai_addrlen) == 0 &&
+            listen(fd, backlog > 0 ? backlog : 1) == 0) {
+            lfd = fd;
+            break;
+        }
+        close(fd);
+    }
+    freeaddrinfo(res);
+    return lfd;
+}
+
+static int hive_connect_retry(const char *host, const char *port, int timeout_ms)
+{
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+
+    if (getaddrinfo(host, port, &hints, &res) != 0) return -1;
+
+    struct timespec start;
+    if (clock_gettime(CLOCK_MONOTONIC, &start) != 0) {
+        freeaddrinfo(res);
+        return -1;
+    }
+
+    int fd = -1;
+    for (;;) {
+        for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
+            int sfd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+            if (sfd < 0) continue;
+            if (connect(sfd, ai->ai_addr, ai->ai_addrlen) == 0) {
+                if (hive_set_nodelay(sfd) != 0) {
+                    close(sfd);
+                    freeaddrinfo(res);
+                    return -1;
+                }
+                fd = sfd;
+                break;
+            }
+            close(sfd);
+        }
+        if (fd >= 0) break;
+
+        struct timespec now;
+        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) break;
+        long elapsed_ms = (long)(now.tv_sec - start.tv_sec) * 1000L +
+                          (long)(now.tv_nsec - start.tv_nsec) / 1000000L;
+        if (elapsed_ms >= timeout_ms) break;
+
+        struct timespec ts;
+        ts.tv_sec = 0;
+        ts.tv_nsec = 15000000L;
+        while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {
+        }
+    }
+    freeaddrinfo(res);
+    return fd;
+}
+
+int wubu_dist_hive_init(WuBuDistHive *dh, int rank, int world_size, const char *peers_csv)
+{
+    if (!dh) return -1;
+    memset(dh, 0, sizeof(*dh));
+    dh->rank = rank;
+    dh->world_size = world_size;
+    dh->listen_fd = -1;
+
+    if (world_size <= 1) {
+        dh->rank = 0;
+        dh->world_size = 1;
+        return 0;
+    }
+    if (rank < 0 || rank >= world_size || !peers_csv) return -1;
+
+    int count = 1;
+    for (const char *c = peers_csv; *c != '\0'; c++) {
+        if (*c == ',') count++;
+    }
+    if (count < world_size) return -1;
+
+    const char *comma = strchr(peers_csv, ',');
+    size_t entry_len = comma ? (size_t)(comma - peers_csv) : strlen(peers_csv);
+    char host[256];
+    char port[32];
+    if (hive_parse_hostport(peers_csv, entry_len, host, sizeof(host),
+                            port, sizeof(port)) != 0) {
+        return -1;
+    }
+
+    if (rank == 0) {
+        int lfd = hive_bind_listen(host, port, world_size);
+        if (lfd < 0) return -1;
+        dh->listen_fd = lfd;
+
+        dh->peer_fds = (int *)malloc((size_t)world_size * sizeof(int));
+        if (!dh->peer_fds) {
+            wubu_dist_hive_destroy(dh);
+            return -1;
+        }
+        for (int r = 0; r < world_size; r++) dh->peer_fds[r] = -1;
+
+        int accepted = 0;
+        while (accepted < world_size - 1) {
+            int fd;
+            do {
+                fd = accept(lfd, NULL, NULL);
+            } while (fd < 0 && errno == EINTR);
+            if (fd < 0) {
+                wubu_dist_hive_destroy(dh);
+                return -1;
+            }
+            if (hive_set_nodelay(fd) != 0) {
+                close(fd);
+                wubu_dist_hive_destroy(dh);
+                return -1;
+            }
+            int32_t peer_rank = 0;
+            if (hive_recv_all(fd, &peer_rank, sizeof(peer_rank)) != 0) {
+                close(fd);
+                wubu_dist_hive_destroy(dh);
+                return -1;
+            }
+            if (peer_rank <= 0 || peer_rank >= world_size ||
+                dh->peer_fds[peer_rank] != -1) {
+                close(fd);
+                wubu_dist_hive_destroy(dh);
+                return -1;
+            }
+            dh->peer_fds[peer_rank] = fd;
+            accepted++;
+        }
+        close(lfd);
+        dh->listen_fd = -1;
+        return 0;
+    }
+
+    int fd = hive_connect_retry(host, port, 5000);
+    if (fd < 0) return -1;
+
+    dh->peer_fds = (int *)malloc(sizeof(int));
+    if (!dh->peer_fds) {
+        close(fd);
+        return -1;
+    }
+    dh->peer_fds[0] = fd;
+
+    int32_t rank32 = (int32_t)rank;
+    if (hive_send_all(fd, &rank32, sizeof(rank32)) != 0) {
+        wubu_dist_hive_destroy(dh);
+        return -1;
+    }
+    return 0;
+}
+
+void wubu_dist_hive_destroy(WuBuDistHive *dh)
+{
+    if (!dh) return;
+    if (dh->listen_fd >= 0) {
+        close(dh->listen_fd);
+        dh->listen_fd = -1;
+    }
+    if (dh->peer_fds) {
+        if (dh->rank == 0) {
+            for (int r = 1; r < dh->world_size; r++) {
+                if (dh->peer_fds[r] >= 0) close(dh->peer_fds[r]);
+            }
+        } else if (dh->peer_fds[0] >= 0) {
+            close(dh->peer_fds[0]);
+        }
+        free(dh->peer_fds);
+        dh->peer_fds = NULL;
+    }
+    dh->sync_rounds = 0;
+    dh->bytes_sent = 0;
+    dh->bytes_recv = 0;
+}
+
+int wubu_dist_hive_allreduce_f64(WuBuDistHive *dh, double *buf, size_t n_elems, bool average)
+{
+    if (!dh || (!buf && n_elems > 0)) return -1;
+    if (dh->world_size <= 1) return 0;
+    if (n_elems > SIZE_MAX / sizeof(double)) return -1;
+    if (n_elems == 0) {
+        dh->sync_rounds++;
+        return 0;
+    }
+
+    size_t nbytes = n_elems * sizeof(double);
+    if (dh->rank == 0) {
+        if (!dh->peer_fds) return -1;
+        double *tmp = (double *)malloc(nbytes);
+        if (!tmp) return -1;
+
+        for (int r = 1; r < dh->world_size; r++) {
+            int fd = dh->peer_fds[r];
+            if (fd < 0) { free(tmp); return -1; }
+            if (hive_recv_all(fd, tmp, nbytes) != 0) { free(tmp); return -1; }
+            dh->bytes_recv += (uint64_t)nbytes;
+            for (size_t i = 0; i < n_elems; i++) buf[i] += tmp[i];
+        }
+        if (average) {
+            double inv = 1.0 / (double)dh->world_size;
+            for (size_t i = 0; i < n_elems; i++) buf[i] *= inv;
+        }
+        for (int r = 1; r < dh->world_size; r++) {
+            int fd = dh->peer_fds[r];
+            if (fd < 0) { free(tmp); return -1; }
+            if (hive_send_all(fd, buf, nbytes) != 0) { free(tmp); return -1; }
+            dh->bytes_sent += (uint64_t)nbytes;
+        }
+        free(tmp);
+    } else {
+        if (!dh->peer_fds || dh->peer_fds[0] < 0) return -1;
+        int fd = dh->peer_fds[0];
+        if (hive_send_all(fd, buf, nbytes) != 0) return -1;
+        dh->bytes_sent += (uint64_t)nbytes;
+        if (hive_recv_all(fd, buf, nbytes) != 0) return -1;
+        dh->bytes_recv += (uint64_t)nbytes;
+    }
+    dh->sync_rounds++;
+    return 0;
+}
+
+int wubu_dist_hive_bcast_f32(WuBuDistHive *dh, float *buf, size_t n_elems)
+{
+    if (!dh || (!buf && n_elems > 0)) return -1;
+    if (dh->world_size <= 1 || n_elems == 0) return 0;
+    if (n_elems > SIZE_MAX / sizeof(float)) return -1;
+
+    size_t nbytes = n_elems * sizeof(float);
+    if (dh->rank == 0) {
+        if (!dh->peer_fds) return -1;
+        for (int r = 1; r < dh->world_size; r++) {
+            int fd = dh->peer_fds[r];
+            if (fd < 0) return -1;
+            if (hive_send_all(fd, buf, nbytes) != 0) return -1;
+            dh->bytes_sent += (uint64_t)nbytes;
+        }
+    } else {
+        if (!dh->peer_fds || dh->peer_fds[0] < 0) return -1;
+        int fd = dh->peer_fds[0];
+        if (hive_recv_all(fd, buf, nbytes) != 0) return -1;
+        dh->bytes_recv += (uint64_t)nbytes;
+    }
+    return 0;
 }

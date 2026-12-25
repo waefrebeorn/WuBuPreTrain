@@ -16,9 +16,10 @@ test_wubu_pretrain_san
 # Downloaded benchmark datasets & corpus (reproducible via 'make data' / 'make corpus')
 data/
 
-# Trained binary model weights (published to Hugging Face WaefreBeorn/WuBu)
+# Trained binary model weights (published to Hugging Face WaefreBeorn/WuBu-v0.01)
 checkpoints/
 
 # Python bytecode
 __pycache__/
 *.pyc
+obj/

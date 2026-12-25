@@ -22,11 +22,16 @@
 #include <stdbool.h>
 #include <stdio.h>
 
+#include "wubu_ball_attn.h"
+#include "wubu_opt.h"
+
 #define WUBU_MAGIC      "WUBUWUBU"
 #define WUBU_MODEL_CONV_K     4u
 #define WUBU_MODEL_VOCAB      256u
 #define WUBU_MODEL_MAX_LAYERS 16u
 #define WUBU_MODEL_MAX_LOOPS  8u
+#define WUBU_MODEL_MAX_MTP_STEPS  8u
+#define WUBU_MODEL_MAX_PATCH_SIZE 16u
 
 typedef enum {
     WUBU_SCALE_TINY    = 0,  /* 2L, d=64,  H=8,  ff=128, ctx=64  (~107K params) */
@@ -49,6 +54,37 @@ typedef struct {
     float    tangent_beta;      /* curvature-scaled tangent lift beta (default 0.55, CLI --tangent-beta) */
     float    c_min_base;        /* base curvature floor c_min_0 (default 0.05, CLI --c-min-base) */
     float    c_min_ratio;       /* per-shell curvature floor ratio (default phi, CLI --c-min-ratio) */
+    /* Atomic Poincare Ball Attention (defaults set only in wubu_preset) */
+    uint32_t attn_window;       /* 0 = off, >0 = causal window W */
+    float    attn_c_init;       /* initial bounded curvature c_attn */
+    float    attn_c_min;        /* curvature lower bound */
+    float    attn_c_max;        /* curvature upper bound */
+    float    attn_temp;         /* initial inverse-temperature scale */
+    float    attn_tangent_beta; /* tangent lift beta_tau */
+    float    attn_nest_decay;   /* nested summary ball decay rho */
+    /* Pretraining core upgrades */
+    float    z_loss;            /* logit z-loss coefficient (default 0.0f, CLI --z-loss) */
+    uint32_t opt_type;          /* 0=AdamW, 1=Muon (default 0, CLI --opt adamw|muon) */
+    float    muon_lr;           /* Muon orthogonalized LR (default 0.02f, CLI --muon-lr) */
+    float    muon_beta;         /* Muon Nesterov momentum (default 0.95f, CLI --muon-mom) */
+    uint32_t ns_steps;          /* Newton-Schulz iterations (default 5u, CLI --muon-ns-steps) */
+    float    ns_a;              /* NS coefficient a */
+    float    ns_b;              /* NS coefficient b */
+    float    ns_c;              /* NS coefficient c */
+    uint32_t lr_schedule;       /* 0=Cosine, 1=WSD (default 0, CLI --schedule) */
+    float    warmup_frac;       /* WSD warmup fraction (default 0.05f) */
+    float    decay_frac;        /* WSD decay fraction (default 0.10f, CLI --wsd-decay-frac) */
+    float    min_lr_ratio;      /* WSD min LR fraction (default 0.05f) */
+    float    rope_base;         /* Geodesic RoPE base (default 10000.0f, <=0 disables) */
+    float    ctx_scale;         /* Geodesic context phase scale (default 1.0f, CLI --rope-scale) */
+    uint32_t mtp_steps;            /* default 1; 2..8 enables K-1 auxiliary MTP heads */
+    float    mtp_weight;           /* default 0.3f */
+    uint32_t patch_size;           /* default 1; 2..16 enables byte-to-patch Poincare nesting */
+    float    patch_entropy_thresh; /* default 0.0f; >0 enables dynamic entropy boundary hook */
+    uint32_t delta_mem;         /* 0 = off (default), 1 = enable Gated DeltaNet-2 associative memory */
+    uint32_t delta_rank;        /* per-head state rank R (0 = default d_model/n_heads, max 32) */
+    float    delta_beta_init;   /* initial write strength in (0,1), default 0.15f */
+    float    logit_softcap;     /* Gemma-style cap*tanh(z/cap) on logits (0 disables, CLI --logit-softcap) */
 } WuBuConfig;
 
 typedef struct {
@@ -57,6 +93,9 @@ typedef struct {
     float         *params;
     float         *opt_m;
     float         *opt_v;
+    float         *ema_params;
+    uint64_t       ema_steps;
+    float         *opt_muon;    /* lazily allocated momentum buffer for Muon 2D hidden matrices */
     uint64_t       step;
     uint64_t       tokens_seen;
     double         best_val_bpc;
@@ -81,6 +120,33 @@ typedef struct {
     size_t         lo_w_gate;
     size_t         lo_w_up;
     size_t         lo_w_down;
+    /* Per-layer attention offsets (valid only when cfg.attn_window > 0) */
+    size_t         lo_ln_attn;
+    size_t         lo_w_q;
+    size_t         lo_w_k;
+    size_t         lo_w_v;
+    size_t         lo_w_o;
+    size_t         lo_alpha_c_attn;
+    size_t         lo_log_beta_attn;
+    /* Gated DeltaNet-2 associative memory offsets (present only when cfg.delta_mem != 0) */
+    size_t         lo_delta_wk;
+    size_t         lo_delta_wq;
+    size_t         lo_delta_wv;
+    size_t         lo_delta_wa;
+    size_t         lo_delta_ba;
+    size_t         lo_delta_wb;
+    size_t         lo_delta_bb;
+    size_t         lo_delta_wo;
+    /* Multi-Token Prediction offsets (0/1 when mtp_steps <= 1) */
+    size_t         off_mtp;
+    size_t         mtp_stride;     /* D (ln) + D*2*D (w_proj) + V*D (w_head) + V (bias) */
+    size_t         mo_ln, mo_w_proj, mo_w_head, mo_bias;
+    /* Byte-to-Patch Poincare nesting offsets (0 when patch_size <= 1) */
+    size_t         off_patch_enc_w_in;
+    size_t         off_patch_enc_c_raw;
+    size_t         off_patch_enc_pos;
+    size_t         off_patch_dec_w_out;
+    size_t         off_patch_dec_pos;
 } WuBuModel;
 
 typedef struct {
@@ -100,7 +166,25 @@ typedef struct {
     bool   save_opt_state;
     bool   live_probes;       /* emit live probe completions during eval ticks */
     bool   stoch_loops;       /* sample loop depth uniformly in 1..max_k per step */
+    double ema_decay;         /* EMA shadow weight decay in (0,1), 0 disables (CLI --ema-decay) */
     const char *save_path;
+    int            grad_accum;     /* <=1 means 1, CLI --grad-accum */
+    WuBuLrSchedule lr_schedule;
+    double         warmup_frac;
+    double         decay_frac;
+    double         min_lr_ratio;
+    bool           anneal_only;
+    double         z_loss;
+    WuBuOptType    opt_type;
+    double         muon_lr;
+    double         muon_beta;
+    int            ns_steps;
+    double         ns_a;
+    double         ns_b;
+    double         ns_c;
+    int            hive_rank;
+    int            hive_world;
+    const char    *hive_peers;
 } WuBuTrainConfig;
 
 typedef struct {
@@ -119,6 +203,7 @@ typedef struct {
     double   final_val_ppl;
     double   curvatures[WUBU_MODEL_MAX_LAYERS];
     double   max_ball_norm2;
+    double   last_grad_norm;
 } WuBuTrainStats;
 
 typedef struct {
@@ -134,8 +219,18 @@ typedef struct {
     WuBuConfig cfg;
     float         *h_state;
     float         *conv_state;
+    float         *delta_state;    /* O(1) recurrent DeltaNet-2 state: n_slots * H * R * R */
     float         *scratch;
     size_t         n_state_slots;
+    WuBuBallAttnSlotState *attn_slots; /* [n_state_slots] when attn_window > 0 */
+    size_t         pos;                /* running token position for Geodesic RoPE */
+    /* Byte-to-patch streaming state (allocated when cfg.patch_size > 1) */
+    float         *patch_ctx;     /* D: shifted outer context C[m] */
+    float         *patch_sum;     /* D: running sum of e_dec within current patch */
+    float         *patch_work;    /* 8*D scratch */
+    double        *patch_enc_work;/* 8*D double scratch for the inner encoder */
+    uint8_t       *patch_bytes;   /* P: raw bytes of current patch */
+    uint32_t       patch_len;     /* bytes currently accumulated in the patch */
 } WuBuState;
 
 WuBuConfig wubu_preset(WuBuScalePreset preset);
@@ -143,6 +238,7 @@ size_t         wubu_count_params(const WuBuConfig *cfg);
 int            wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed);
 void           wubu_free(WuBuModel *m);
 double         wubu_layer_curvature(const WuBuModel *m, uint32_t layer);
+double         wubu_layer_attn_curvature(const WuBuModel *m, uint32_t layer);
 
 double wubu_seq_forward_backward(const WuBuModel *m,
                                       const uint8_t *tokens,
@@ -213,5 +309,22 @@ int  wubu_generate(const WuBuModel *m,
 /* Atomic checkpoint save (writes .tmp then rename()) + FNV-1a checksummed load */
 int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state);
 int wubu_load(WuBuModel *m, const char *path);
+/* Warm-start: initialize with override_cfg (or checkpoint metadata), then copy
+ * every matching (name, numel) tensor; newly added tensors stay cleanly initialized. */
+int wubu_load_warm(WuBuModel *m, const char *path,
+                   const WuBuConfig *override_cfg,
+                   size_t *out_loaded, size_t *out_total);
+
+/* Warm-start load: when cfg_override != NULL it replaces the checkpoint's stored config,
+ * initializing any newly enabled MTP/patch tensors and skipping tensors no longer present. */
+int wubu_load_with_config(WuBuModel *m, const char *path, const WuBuConfig *cfg_override);
+/* Shannon entropy (natural log) of a 256-way softmax distribution over logits. */
+double wubu_logits_entropy(const float *logits_256);
+
+/* Load a checkpoint while overriding DeltaNet-2 memory config (warm-start base tensors
+ * from a non-delta checkpoint into a delta-enabled model; delta tensors freshly initialized). */
+int wubu_load_with_delta(WuBuModel *m, const char *path,
+                         uint32_t delta_mem, uint32_t delta_rank,
+                         float delta_beta_init);
 
 #endif /* WUBU_MODEL_H */

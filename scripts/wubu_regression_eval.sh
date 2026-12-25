@@ -1,0 +1,171 @@
+#!/usr/bin/env bash
+# WuBu Automated History-to-Evals Regression Gate
+# Turns every recurring failure mode from real sessions into a fast, zero-flake check.
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT_DIR"
+
+NPROC="$(nproc 2>/dev/null || echo 2)"
+STRICT_TIMELESS="${STRICT_TIMELESS:-0}"
+PASS=0
+FAIL=0
+
+gate_pass() {
+  echo "[PASS] $1"
+  PASS=$((PASS + 1))
+}
+
+gate_fail() {
+  echo "[FAIL] $1" >&2
+  FAIL=$((FAIL + 1))
+}
+
+echo "=== WuBu Regression Eval Gate (jobs=$NPROC, strict_timeless=$STRICT_TIMELESS) ==="
+
+# Gate A1: Zero versioned labels in code/tests/scripts/Makefile
+if grep -rnEi 'v0\.0[2-9]|v0_0[2-9]|v00[2-9]' src/ include/ tests/ scripts/ Makefile \
+     --exclude="wubu_regression_eval.sh" >/tmp/wubu_reg_a1.out 2>&1; then
+  cat /tmp/wubu_reg_a1.out >&2
+  gate_fail "Gate A1: Found forbidden versioned labels"
+else
+  gate_pass "Gate A1: Zero versioned labels in src/, include/, tests/, scripts/, Makefile"
+fi
+rm -f /tmp/wubu_reg_a1.out
+
+# Gate A2: Timeless Naming Rule — ZERO version-coded filenames or C symbols
+# Enforce timeless naming across the entire tree.
+# While on a pre-rename branch, enforce ZERO *new* version-coded filenames or C symbols in git diff / untracked files.
+if [ ! -f src/wubu_"v"001.c ] || [ "$STRICT_TIMELESS" = "1" ]; then
+  VER_FILES="$(find src include tests scripts -maxdepth 2 -type f 2>/dev/null | grep -Ei 'v0*0[0-9]|v0[._]0[0-9]' || true)"
+  VER_SYMS="$(grep -rnEi '\b(wubu_[v]00[0-9]|WuBu[V]00[0-9]|WUBU_[V]00[0-9]|v[0]0[0-9]|v[0]\.[0][0-9])\b' src/ include/ tests/ scripts/ Makefile .github/ AGENTS.md --exclude='wubu_regression_eval.sh' || true)"
+  if [ -n "$VER_FILES" ] || [ -n "$VER_SYMS" ]; then
+    [ -n "$VER_FILES" ] && echo "Version-coded filenames:" >&2 && echo "$VER_FILES" >&2
+    [ -n "$VER_SYMS" ] && echo "Version-coded C symbols:" >&2 && echo "$VER_SYMS" | head -n 30 >&2
+    gate_fail "Gate A2: Found version-coded filenames or C symbols"
+  else
+    gate_pass "Gate A2: Zero version-coded filenames or C symbols across src/, include/, tests/, scripts/, Makefile"
+  fi
+else
+  NEW_VER_FILES="$(git status --porcelain | awk '{print $NF}' | grep -Ei '^(src|include|tests|scripts)/.*(v0*0[0-9]|v0[._]0[0-9])' || true)"
+  # Fallback incremental check
+  NEW_VER_FILES="$(git status --porcelain | awk '$1 ~ /^(\?\?|A)/ {print $NF}' | grep -Ei '^(src|include|tests|scripts)/.*(v0*0[0-9]|v0[._]0[0-9])' || true)"
+  NEW_VER_SYMS="$(git diff HEAD -- src/ include/ tests/ | grep -E '^\+[^+]' | grep -Ei '\b(wubu_[v]00[0-9]|WuBu[V]00[0-9]|WUBU_[V]00[0-9]|v[0]0[0-9])\b' || true)"
+  if [ -n "$NEW_VER_FILES" ] || [ -n "$NEW_VER_SYMS" ]; then
+    [ -n "$NEW_VER_FILES" ] && echo "Newly added version-coded filenames:" >&2 && echo "$NEW_VER_FILES" >&2
+    [ -n "$NEW_VER_SYMS" ] && echo "Newly added version-coded C symbols:" >&2 && echo "$NEW_VER_SYMS" >&2
+    gate_fail "Gate A2: Found newly introduced version-coded filenames or C symbols"
+  else
+    gate_pass "Gate A2: Zero newly introduced version-coded filenames/C symbols (full-tree strict mode auto-enables post-rename or with STRICT_TIMELESS=1)"
+  fi
+fi
+
+# Gate B: Zero hardcoded manifold #define constants
+if grep -rnE '^[[:space:]]*#[[:space:]]*define[[:space:]]+WUBU_(TANGENT_BETA|MODEL_LAMBDA_CONF|LAMBDA_CONF|C_MIN_BASE|C_MIN_RATIO|LOOP_ALPHA)\b' \
+     src/ include/ tests/ >/tmp/wubu_reg_b.out 2>&1; then
+  cat /tmp/wubu_reg_b.out >&2
+  gate_fail "Gate B: Found hardcoded manifold #define constants"
+else
+  gate_pass "Gate B: Zero hardcoded manifold #define constants (all configurable via config + CLI)"
+fi
+rm -f /tmp/wubu_reg_b.out
+
+# Gate C: scripts/stream_parquet.py piped to head -c 4096 exits cleanly (no BrokenPipeError / SIGPIPE crash)
+set +e
+python3 scripts/stream_parquet.py --dataset HuggingFaceFW/fineweb-edu --config sample-10BT \
+  --batch-rows 5 --max-bytes 65536 2>/tmp/wubu_reg_c.err | head -c 4096 >/tmp/wubu_reg_c.out
+PS_ARR=("${PIPESTATUS[@]}")
+set -e
+SP_RC="${PS_ARR[0]}"
+SP_BYTES="$(wc -c < /tmp/wubu_reg_c.out)"
+if grep -qi "BrokenPipeError\|Traceback" /tmp/wubu_reg_c.err; then
+  cat /tmp/wubu_reg_c.err >&2
+  gate_fail "Gate C: stream_parquet.py emitted BrokenPipeError/Traceback on pipe close (rc=$SP_RC)"
+elif [ "$SP_RC" -eq 0 ] && [ "$SP_BYTES" -eq 4096 ]; then
+  gate_pass "Gate C: stream_parquet.py | head -c 4096 exited cleanly (rc=0, 4096 bytes, 0 stderr errors)"
+elif grep -qiE "URLError|Temporary failure|timed out|Name or service" /tmp/wubu_reg_c.err; then
+  python3 -c "import py_compile; py_compile.compile('scripts/stream_parquet.py', doraise=True)"
+  gate_pass "Gate C: stream_parquet.py syntax clean (HF offline in this environment; no BrokenPipeError)"
+else
+  cat /tmp/wubu_reg_c.err >&2
+  gate_fail "Gate C: stream_parquet.py unexpected exit rc=$SP_RC bytes=$SP_BYTES"
+fi
+rm -f /tmp/wubu_reg_c.err /tmp/wubu_reg_c.out
+
+# Gate D: Zero secrets/tokens in tracked files
+SECRET_RE='(ghp_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{20,}|keen_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{20,}|xai-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{30,})'
+if git ls-files -z | xargs -0 grep -nE "$SECRET_RE" >/tmp/wubu_reg_d.out 2>&1; then
+  cat /tmp/wubu_reg_d.out >&2
+  gate_fail "Gate D: Potential secret/token found in tracked files"
+else
+  gate_pass "Gate D: Zero secrets/tokens (ghp_, hf_, keen_, sk-, xai-, AIza) in tracked files"
+fi
+rm -f /tmp/wubu_reg_d.out
+
+# Gate F1 & F2: Build with -Werror, run unit tests (incl. self-describing .wubu warm-start partial load),
+# and run ASan+UBSan.
+if make -j"$NPROC" test >/tmp/wubu_reg_test.out 2>&1; then
+  if grep -q "loaded 27/28 tensors, 1 newly initialized, 1 skipped" /tmp/wubu_reg_test.out; then
+    gate_pass "Gate F1: make test passed under -Werror + verified self-describing .wubu warm-start partial load"
+  else
+    tail -n 20 /tmp/wubu_reg_test.out >&2
+    gate_fail "Gate F1: make test passed but warm-start partial load line missing"
+  fi
+else
+  tail -n 30 /tmp/wubu_reg_test.out >&2
+  gate_fail "Gate F1: make test failed"
+fi
+rm -f /tmp/wubu_reg_test.out
+
+if make -j"$NPROC" san >/tmp/wubu_reg_san.out 2>&1; then
+  gate_pass "Gate F2: make san (ASan + UBSan) passed 100% clean"
+else
+  tail -n 30 /tmp/wubu_reg_san.out >&2
+  gate_fail "Gate F2: make san failed"
+fi
+rm -f /tmp/wubu_reg_san.out
+
+# Gate E: Fast smoke test (interior ball closure max_bn2 < 0.80 + distinct curvatures across shells)
+FAST_BIN="./wubu_fast"
+FAST_TGT="wubu-fast"
+if make -j"$NPROC" "$FAST_TGT" >/tmp/wubu_reg_vfast.out 2>&1; then
+  SMOKE_TXT="/tmp/wubu_reg_smoke_corpus.txt"
+  SMOKE_CKPT="/tmp/wubu_reg_smoke.wubu"
+  python3 -c "
+s = 'WuBu nested Poincare ball hyperbolic geometry recursive self improvement C11 pretraining. ' * 200
+open('$SMOKE_TXT', 'w').write(s)
+"
+  "$FAST_BIN" --train "$SMOKE_TXT" --val "$SMOKE_TXT" --scale tiny --steps 20 --batch 4 --workers 2 \
+    --seed 42 --save "$SMOKE_CKPT" >/tmp/wubu_reg_smoke.out 2>&1
+  if python3 - /tmp/wubu_reg_smoke.out <<'PYEOF'
+import re, sys
+txt = open(sys.argv[1], errors="ignore").read()
+m = list(re.finditer(r"c=\[([0-9.,]+)\]\s*\|\s*bn2=([0-9.]+)", txt))
+if not m:
+    print("No curvature/bn2 line found in smoke output", file=sys.stderr)
+    sys.exit(1)
+last = m[-1]
+cs = [float(x) for x in last.group(1).split(",")]
+bn2 = float(last.group(2))
+if not (bn2 < 0.80):
+    print(f"Interior ball closure violated: bn2={bn2} >= 0.80", file=sys.stderr)
+    sys.exit(1)
+if len(set(round(x, 4) for x in cs)) < len(cs):
+    print(f"Curvatures not distinct across shells: {cs}", file=sys.stderr)
+    sys.exit(1)
+print(f"Smoke OK: bn2={bn2:.4f} < 0.80, distinct curvatures={cs}")
+PYEOF
+  then
+    gate_pass "Gate E: Smoke test verified interior ball closure (bn2 < 0.80) and distinct shell curvatures"
+  else
+    gate_fail "Gate E: Smoke test failed ball closure or curvature check"
+  fi
+  rm -f "$SMOKE_TXT" "$SMOKE_CKPT" /tmp/wubu_reg_smoke.out
+else
+  tail -n 20 /tmp/wubu_reg_vfast.out >&2
+  gate_fail "Gate E: fast binary build failed"
+fi
+rm -f /tmp/wubu_reg_vfast.out
+
+echo "=== Regression Eval Summary: $PASS passed, $FAIL failed ==="
+[ "$FAIL" -eq 0 ]

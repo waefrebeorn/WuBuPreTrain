@@ -15,7 +15,7 @@
 #include <immintrin.h>
 #endif
 
-/* All manifold & loop hyperparameters live in WuBuConfig (zero hardcoded manifold #defines). */
+#define WUBU_DELTA_MAX_R 32u
 
 /* ---------------- Deterministic PRNG (xorshift64*) ---------------- */
 static uint64_t rng_next(uint64_t *s)
@@ -77,6 +77,109 @@ static inline double sigmoid_d(double x)
     }
 }
 
+static inline float sigmoid_f(float x)
+{
+    if (x >= 0.0f) { float e = expf(-x); return 1.0f / (1.0f + e); }
+    float e = expf(x);
+    return e / (1.0f + e);
+}
+
+static inline void fast_exp_map_zero_sc(double sc, const double *v, double *out, size_t d)
+{
+    double n2 = 0.0;
+    for (size_t i = 0; i < d; i++) n2 += v[i] * v[i];
+    if (n2 < 1e-24) {
+        for (size_t i = 0; i < d; i++) out[i] = v[i];
+        return;
+    }
+    double sn = sc * sqrt(n2);
+    double factor = tanh(sn) / sn;
+    for (size_t i = 0; i < d; i++) out[i] = factor * v[i];
+}
+
+static inline void fast_mobius_add(double c, const double *u, const double *v, double *out, size_t d)
+{
+    double uu = 0.0, vv = 0.0, uv = 0.0;
+    for (size_t i = 0; i < d; i++) {
+        uu += u[i] * u[i];
+        vv += v[i] * v[i];
+        uv += u[i] * v[i];
+    }
+    double A = 1.0 + 2.0 * c * uv + c * vv;
+    double B = 1.0 - c * uu;
+    double D = 1.0 + 2.0 * c * uv + c * c * uu * vv;
+    if (fabs(D) < 1e-15) D = 1e-15;
+    double invD = 1.0 / D;
+    double Ad = A * invD;
+    double Bd = B * invD;
+    for (size_t i = 0; i < d; i++) out[i] = Ad * u[i] + Bd * v[i];
+}
+
+static inline void fast_exp_map_zero_bwd_sc(double sc, const double *v, const double *dy,
+                                            double *dv_out, double *dc_out, size_t d)
+{
+    double n2 = 0.0, dot = 0.0;
+    for (size_t i = 0; i < d; i++) {
+        n2  += v[i] * v[i];
+        dot += dy[i] * v[i];
+    }
+    double r = sqrt(n2);
+    if (r < 1e-8) {
+        for (size_t i = 0; i < d; i++) dv_out[i] = dy[i];
+        if (dc_out) *dc_out = 0.0;
+        return;
+    }
+    double u     = sc * r;
+    double th    = tanh(u);
+    double inv_u = 1.0 / u;
+    double g     = th * inv_u;
+    double sech2 = 1.0 - th * th;
+    double gp    = (u * sech2 - th) * (inv_u * inv_u);
+    double coef  = (gp * sc / r) * dot;
+    for (size_t i = 0; i < d; i++) dv_out[i] = g * dy[i] + coef * v[i];
+    if (dc_out) *dc_out = gp * (r / (2.0 * sc)) * dot;
+}
+
+static inline void fast_mobius_add_bwd(double c, const double *u, const double *v, const double *dy,
+                                       double *du_out, double *dv_out, double *dc_out, size_t d)
+{
+    double uu = 0.0, vv = 0.0, uv = 0.0;
+    for (size_t i = 0; i < d; i++) {
+        uu += u[i] * u[i];
+        vv += v[i] * v[i];
+        uv += u[i] * v[i];
+    }
+    double c2 = c * c;
+    double A = 1.0 + 2.0 * c * uv + c * vv;
+    double B = 1.0 - c * uu;
+    double D = 1.0 + 2.0 * c * uv + c2 * uu * vv;
+    if (fabs(D) < 1e-15) D = 1e-15;
+    double invD = 1.0 / D;
+
+    double gu = 0.0, gv = 0.0, gy = 0.0;
+    for (size_t i = 0; i < d; i++) {
+        double gi = dy[i] * invD;
+        double yi = (A * u[i] + B * v[i]) * invD;
+        gu += gi * u[i];
+        gv += gi * v[i];
+        gy += gi * yi;
+    }
+    double dA = gu, dB = gv, dD = -gy;
+    double duu = -c * dB + c2 * vv * dD;
+    double dvv =  c * dA + c2 * uu * dD;
+    double duv = 2.0 * c * dA + 2.0 * c * dD;
+    double two_duu = 2.0 * duu;
+    double two_dvv = 2.0 * dvv;
+    for (size_t i = 0; i < d; i++) {
+        double gi = dy[i] * invD;
+        du_out[i] = A * gi + two_duu * u[i] + duv * v[i];
+        dv_out[i] = B * gi + two_dvv * v[i] + duv * u[i];
+    }
+    if (dc_out) {
+        *dc_out = (2.0 * uv + vv) * dA - uu * dB + (2.0 * uv + 2.0 * c * uu * vv) * dD;
+    }
+}
+
 static inline double effective_c_min_base(const WuBuConfig *cfg)
 {
     return (cfg && cfg->c_min_base > 0.0f) ? (double)cfg->c_min_base : 0.05;
@@ -85,6 +188,15 @@ static inline double effective_c_min_base(const WuBuConfig *cfg)
 static inline double effective_c_min_ratio(const WuBuConfig *cfg)
 {
     return (cfg && cfg->c_min_ratio > 0.0f) ? (double)cfg->c_min_ratio : WUBU_PHI;
+}
+
+/* Per-head Gated DeltaNet-2 state rank R (default D/H, capped at 32). */
+static inline size_t effective_delta_rank(const WuBuConfig *cfg)
+{
+    uint32_t r = cfg ? cfg->delta_rank : 0u;
+    if (r == 0u) r = (cfg && cfg->n_heads > 0u) ? (cfg->d_model / cfg->n_heads) : 0u;
+    if (r > WUBU_DELTA_MAX_R) r = WUBU_DELTA_MAX_R;
+    return (size_t)r;
 }
 
 static inline double layer_curvature_floor(const WuBuConfig *cfg, uint32_t layer)
@@ -222,6 +334,35 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.tangent_beta = 0.55f;
     c.c_min_base = 0.05f;
     c.c_min_ratio = (float)WUBU_PHI;
+    c.mtp_steps = 1u;
+    c.mtp_weight = 0.3f;
+    c.patch_size = 1u;
+    c.patch_entropy_thresh = 0.0f;
+    c.delta_mem = 0u;
+    c.delta_rank = 0u;
+    c.delta_beta_init = 0.15f;
+    c.logit_softcap = 0.0f;
+    c.attn_window = 0u;
+    c.attn_c_init = 0.1f;
+    c.attn_c_min = 1e-3f;
+    c.attn_c_max = 4.0f;
+    c.attn_temp = 1.0f;
+    c.attn_tangent_beta = 0.25f;
+    c.attn_nest_decay = 0.5f;
+    c.z_loss = 0.0f;
+    c.opt_type = (uint32_t)WUBU_OPT_ADAMW;
+    c.muon_lr = 0.02f;
+    c.muon_beta = 0.95f;
+    c.ns_steps = 5u;
+    c.ns_a = 3.4445f;
+    c.ns_b = -4.7750f;
+    c.ns_c = 2.0315f;
+    c.lr_schedule = (uint32_t)WUBU_LR_COSINE;
+    c.warmup_frac = 0.05f;
+    c.decay_frac = 0.10f;
+    c.min_lr_ratio = 0.05f;
+    c.rope_base = 10000.0f;
+    c.ctx_scale = 1.0f;
     switch (preset) {
         case WUBU_SCALE_TINY:
             c.n_layers = 2; c.d_model = 64;  c.n_heads = 8;  c.d_ff = 128; c.ctx_len = 64;
@@ -243,6 +384,7 @@ static void compute_layout(WuBuModel *m)
     const size_t D = m->cfg.d_model;
     const size_t F = m->cfg.d_ff;
     const size_t L = m->cfg.n_layers;
+    const size_t P = m->cfg.patch_size;
 
     size_t lo = 0;
     m->lo_ln1     = lo; lo += D;
@@ -257,6 +399,45 @@ static void compute_layout(WuBuModel *m)
     m->lo_w_gate  = lo; lo += F * D;
     m->lo_w_up    = lo; lo += F * D;
     m->lo_w_down  = lo; lo += D * F;
+    if (m->cfg.attn_window > 0u) {
+        m->lo_ln_attn       = lo; lo += D;
+        m->lo_w_q           = lo; lo += D * D;
+        m->lo_w_k           = lo; lo += D * D;
+        m->lo_w_v           = lo; lo += D * D;
+        m->lo_w_o           = lo; lo += D * D;
+        m->lo_alpha_c_attn  = lo; lo += 1;
+        m->lo_log_beta_attn = lo; lo += m->cfg.n_heads;
+    } else {
+        m->lo_ln_attn       = SIZE_MAX;
+        m->lo_w_q           = SIZE_MAX;
+        m->lo_w_k           = SIZE_MAX;
+        m->lo_w_v           = SIZE_MAX;
+        m->lo_w_o           = SIZE_MAX;
+        m->lo_alpha_c_attn  = SIZE_MAX;
+        m->lo_log_beta_attn = SIZE_MAX;
+    }
+    if (m->cfg.delta_mem != 0u) {
+        const size_t R  = effective_delta_rank(&m->cfg);
+        const size_t H  = m->cfg.n_heads;
+        const size_t DR = H * R;
+        m->lo_delta_wk = lo; lo += DR * D;
+        m->lo_delta_wq = lo; lo += DR * D;
+        m->lo_delta_wv = lo; lo += DR * D;
+        m->lo_delta_wa = lo; lo += H * D;
+        m->lo_delta_ba = lo; lo += H;
+        m->lo_delta_wb = lo; lo += H * D;
+        m->lo_delta_bb = lo; lo += H;
+        m->lo_delta_wo = lo; lo += D * DR;
+    } else {
+        m->lo_delta_wk = lo;
+        m->lo_delta_wq = lo;
+        m->lo_delta_wv = lo;
+        m->lo_delta_wa = lo;
+        m->lo_delta_ba = lo;
+        m->lo_delta_wb = lo;
+        m->lo_delta_bb = lo;
+        m->lo_delta_wo = lo;
+    }
     m->layer_stride = lo;
 
     size_t off = 0;
@@ -265,6 +446,33 @@ static void compute_layout(WuBuModel *m)
     m->off_ln_f   = off; off += D;
     m->off_lm_w   = off; off += V * D;
     m->off_lm_b   = off; off += V;
+
+    m->off_mtp    = 0u;
+    m->mtp_stride = 0u;
+    m->mo_ln = m->mo_w_proj = m->mo_w_head = m->mo_bias = 0u;
+    if (m->cfg.mtp_steps > 1u) {
+        const size_t heads = (size_t)m->cfg.mtp_steps - 1u;
+        m->mo_ln     = 0u;
+        m->mo_w_proj = m->mo_ln + D;
+        m->mo_w_head = m->mo_w_proj + D * 2u * D;
+        m->mo_bias   = m->mo_w_head + V * D;
+        m->mtp_stride = m->mo_bias + V;
+        m->off_mtp    = off;
+        off += heads * m->mtp_stride;
+    }
+
+    m->off_patch_enc_w_in  = 0u;
+    m->off_patch_enc_c_raw = 0u;
+    m->off_patch_enc_pos   = 0u;
+    m->off_patch_dec_w_out = 0u;
+    m->off_patch_dec_pos   = 0u;
+    if (m->cfg.patch_size > 1u) {
+        m->off_patch_enc_w_in  = off; off += D * D;
+        m->off_patch_enc_c_raw = off; off += 1u;
+        m->off_patch_enc_pos   = off; off += P * D;
+        m->off_patch_dec_w_out = off; off += D * D;
+        m->off_patch_dec_pos   = off; off += P * D;
+    }
     m->n_params   = off;
 }
 
@@ -290,6 +498,14 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
     if (m->cfg.c_min_ratio <= 0.0f) m->cfg.c_min_ratio = (float)WUBU_PHI;
     if (m->cfg.lambda_conf <  0.0f) m->cfg.lambda_conf = 0.0f;
     if (m->cfg.tangent_beta < 0.0f) m->cfg.tangent_beta = 0.0f;
+    if (m->cfg.mtp_steps == 0u) m->cfg.mtp_steps = 1u;
+    if (m->cfg.mtp_steps > WUBU_MODEL_MAX_MTP_STEPS) m->cfg.mtp_steps = WUBU_MODEL_MAX_MTP_STEPS;
+    if (m->cfg.mtp_weight < 0.0f) m->cfg.mtp_weight = 0.0f;
+    if (m->cfg.patch_size == 0u) m->cfg.patch_size = 1u;
+    if (m->cfg.patch_size > WUBU_MODEL_MAX_PATCH_SIZE) m->cfg.patch_size = WUBU_MODEL_MAX_PATCH_SIZE;
+    if (m->cfg.patch_entropy_thresh < 0.0f) m->cfg.patch_entropy_thresh = 0.0f;
+    if (m->cfg.delta_beta_init <= 1e-4f || m->cfg.delta_beta_init >= 1.0f - 1e-4f) m->cfg.delta_beta_init = 0.15f;
+    if (m->cfg.ctx_scale <= 0.0f) m->cfg.ctx_scale = 1.0f;
     compute_layout(m);
     m->best_val_bpc = 1e9;
     m->last_train_loss = 0.0;
@@ -348,12 +564,110 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
         for (size_t i = 0; i < D * F; i++) {
             w_down[i] = (float)(rng_normal(&rng) * s_f * 0.5 / sqrt((double)cfg->n_layers));
         }
+
+        if (cfg->delta_mem != 0u) {
+            const size_t H  = (size_t)cfg->n_heads;
+            const size_t R  = effective_delta_rank(&m->cfg);
+            const size_t DR = H * R;
+            float *wk = lp + m->lo_delta_wk;
+            float *wq = lp + m->lo_delta_wq;
+            float *wv = lp + m->lo_delta_wv;
+            float *wa = lp + m->lo_delta_wa;
+            float *ba = lp + m->lo_delta_ba;
+            float *wb = lp + m->lo_delta_wb;
+            float *bb = lp + m->lo_delta_bb;
+            float *wo = lp + m->lo_delta_wo;
+            for (size_t i = 0; i < DR * D; i++) {
+                wk[i] = (float)(rng_normal(&rng) * s_d * 0.5);
+                wq[i] = (float)(rng_normal(&rng) * s_d * 0.5);
+                wv[i] = (float)(rng_normal(&rng) * s_d * 0.5);
+            }
+            for (size_t i = 0; i < H * D; i++) {
+                wa[i] = (float)(rng_normal(&rng) * s_d * 0.25);
+                wb[i] = (float)(rng_normal(&rng) * s_d * 0.25);
+            }
+            double p = (double)m->cfg.delta_beta_init;
+            if (p < 0.01) p = 0.01;
+            if (p > 0.99) p = 0.99;
+            double bb_init = log(p / (1.0 - p));
+            for (size_t h = 0; h < H; h++) {
+                ba[h] = 2.0f;
+                bb[h] = (float)bb_init;
+            }
+            for (size_t i = 0; i < D * DR; i++) {
+                wo[i] = (float)(rng_normal(&rng) * s_res * 0.5);
+            }
+        }
+
+        if (cfg->attn_window > 0u) {
+            float *ln_attn   = lp + m->lo_ln_attn;
+            float *w_q       = lp + m->lo_w_q;
+            float *w_k       = lp + m->lo_w_k;
+            float *w_v       = lp + m->lo_w_v;
+            float *w_o       = lp + m->lo_w_o;
+            float *alpha_att = lp + m->lo_alpha_c_attn;
+            float *log_beta  = lp + m->lo_log_beta_attn;
+
+            for (size_t i = 0; i < D; i++) ln_attn[i] = 1.0f;
+            for (size_t i = 0; i < D * D; i++) {
+                w_q[i] = (float)(rng_normal(&rng) * s_d * 0.7);
+                w_k[i] = (float)(rng_normal(&rng) * s_d * 0.7);
+                w_v[i] = (float)(rng_normal(&rng) * s_d * 0.7);
+                w_o[i] = (float)(rng_normal(&rng) * s_res);
+            }
+            double c_lo = (double)cfg->attn_c_min;
+            double c_hi = (double)cfg->attn_c_max;
+            double c_target = (double)cfg->attn_c_init;
+            if (c_target < c_lo) c_target = c_lo;
+            if (c_target > c_hi) c_target = c_hi;
+            double span = c_hi - c_lo;
+            double sig = (span > 1e-9) ? (c_target - c_lo) / span : 0.5;
+            if (sig < 1e-4) sig = 1e-4;
+            if (sig > 1.0 - 1e-4) sig = 1.0 - 1e-4;
+            alpha_att[0] = (float)log(sig / (1.0 - sig));
+            double t0 = (double)cfg->attn_temp;
+            if (t0 <= 0.0) t0 = 1.0;
+            for (size_t h = 0; h < m->cfg.n_heads; h++) {
+                log_beta[h] = (float)(-log(t0));
+            }
+        }
     }
 
     float *ln_f = m->params + m->off_ln_f;
     float *lm_w = m->params + m->off_lm_w;
     for (size_t i = 0; i < D; i++) ln_f[i] = 1.0f;
     for (size_t i = 0; i < V * D; i++) lm_w[i] = (float)(rng_normal(&rng) * s_d * 0.5);
+
+    /* Multi-Token Prediction auxiliary heads (DeepSeek-V3 style sequential MTP) */
+    if (m->cfg.mtp_steps > 1u) {
+        const double sp2 = 1.0 / sqrt(2.0 * (double)D);
+        for (uint32_t k = 0; k + 1u < m->cfg.mtp_steps; k++) {
+            float *hp = m->params + m->off_mtp + (size_t)k * m->mtp_stride;
+            float *h_ln     = hp + m->mo_ln;
+            float *h_w_proj = hp + m->mo_w_proj;
+            float *h_w_head = hp + m->mo_w_head;
+            float *h_bias   = hp + m->mo_bias;
+            for (size_t i = 0; i < D; i++) h_ln[i] = 1.0f;
+            for (size_t i = 0; i < D * 2u * D; i++) h_w_proj[i] = (float)(rng_normal(&rng) * sp2);
+            for (size_t i = 0; i < V * D; i++)      h_w_head[i] = (float)(rng_normal(&rng) * s_d);
+            for (size_t i = 0; i < V; i++)          h_bias[i]   = 0.0f;
+        }
+    }
+
+    /* Byte-to-Patch Poincare ball nesting weights */
+    if (m->cfg.patch_size > 1u) {
+        const size_t P = (size_t)m->cfg.patch_size;
+        float *enc_w_in  = m->params + m->off_patch_enc_w_in;
+        float *enc_c_raw = m->params + m->off_patch_enc_c_raw;
+        float *enc_pos   = m->params + m->off_patch_enc_pos;
+        float *dec_w_out = m->params + m->off_patch_dec_w_out;
+        float *dec_pos   = m->params + m->off_patch_dec_pos;
+        for (size_t i = 0; i < D * D; i++) enc_w_in[i]  = (float)(rng_normal(&rng) * s_d * 0.7);
+        enc_c_raw[0] = (float)alpha_from_curvature_layer(&m->cfg, 2.0 * effective_c_min_base(&m->cfg), 0u);
+        for (size_t i = 0; i < P * D; i++) enc_pos[i]   = (float)(rng_normal(&rng) * 0.02);
+        for (size_t i = 0; i < D * D; i++) dec_w_out[i] = (float)(rng_normal(&rng) * s_d * 0.5);
+        for (size_t i = 0; i < P * D; i++) dec_pos[i]   = (float)(rng_normal(&rng) * 0.02);
+    }
     return 0;
 }
 
@@ -363,6 +677,8 @@ void wubu_free(WuBuModel *m)
     free(m->params);
     free(m->opt_m);
     free(m->opt_v);
+    free(m->opt_muon);
+    free(m->ema_params);
     memset(m, 0, sizeof(*m));
 }
 
@@ -373,6 +689,29 @@ double wubu_layer_curvature(const WuBuModel *m, uint32_t layer)
     return curvature_from_alpha_layer(&m->cfg, (double)lp[m->lo_alpha_c], layer);
 }
 
+double wubu_layer_attn_curvature(const WuBuModel *m, uint32_t layer)
+{
+    if (!m || !m->params || layer >= m->cfg.n_layers || m->cfg.attn_window == 0u) return 1.0;
+    const float *lp = m->params + m->off_layers + (size_t)layer * m->layer_stride;
+    return wubu_ball_attn_curvature((double)m->cfg.attn_c_min,
+                                    (double)m->cfg.attn_c_max,
+                                    (double)lp[m->lo_alpha_c_attn]);
+}
+
+static void fill_attn_cfg(WuBuBallAttnCfg *ac, const WuBuConfig *cfg)
+{
+    memset(ac, 0, sizeof(*ac));
+    ac->attn_window = cfg->attn_window;
+    ac->n_heads = cfg->n_heads;
+    ac->d_head = cfg->d_model / cfg->n_heads;
+    ac->d_model = cfg->d_model;
+    ac->c_min = (double)cfg->attn_c_min;
+    ac->c_max = (double)cfg->attn_c_max;
+    ac->tangent_beta = (double)cfg->attn_tangent_beta;
+    ac->nest_decay = (double)cfg->attn_nest_decay;
+    ac->euclidean_mode = (int)cfg->euclidean_mode;
+}
+
 static void rmsnorm_fwd(const float *x, const float *w, float *y, float *rrms_out,
                         size_t T, size_t D)
 {
@@ -381,10 +720,31 @@ static void rmsnorm_fwd(const float *x, const float *w, float *y, float *rrms_ou
         const float *xt = x + t * D;
         float *yt = y + t * D;
         double ss = 0.0;
+#if defined(__AVX512F__)
+        __m512 vss = _mm512_setzero_ps();
+        size_t j = 0;
+        for (; j + 15u < D; j += 16u) {
+            __m512 vx = _mm512_loadu_ps(xt + j);
+            vss = _mm512_fmadd_ps(vx, vx, vss);
+        }
+        ss = (double)_mm512_reduce_add_ps(vss);
+        for (; j < D; j++) ss += (double)xt[j] * (double)xt[j];
+        float r = (float)(1.0 / sqrt(ss / (double)D + (double)eps));
+        if (rrms_out) rrms_out[t] = r;
+        __m512 vr = _mm512_set1_ps(r);
+        j = 0;
+        for (; j + 15u < D; j += 16u) {
+            __m512 vx = _mm512_loadu_ps(xt + j);
+            __m512 vw = _mm512_loadu_ps(w + j);
+            _mm512_storeu_ps(yt + j, _mm512_mul_ps(_mm512_mul_ps(vx, vr), vw));
+        }
+        for (; j < D; j++) yt[j] = xt[j] * r * w[j];
+#else
         for (size_t j = 0; j < D; j++) ss += (double)xt[j] * (double)xt[j];
         float r = (float)(1.0 / sqrt(ss / (double)D + (double)eps));
         if (rrms_out) rrms_out[t] = r;
         for (size_t j = 0; j < D; j++) yt[j] = xt[j] * r * w[j];
+#endif
     }
 }
 
@@ -392,27 +752,682 @@ static void rmsnorm_bwd(const float *x, const float *w, const float *rrms,
                         const float *dy, float *dx, double *dw,
                         size_t T, size_t D)
 {
+    const double inv_D = 1.0 / (double)D;
     for (size_t t = 0; t < T; t++) {
         const float *xt  = x + t * D;
         const float *dyt = dy + t * D;
         float *dxt       = dx + t * D;
         double r         = (double)rrms[t];
         double dot       = 0.0;
+#if defined(__AVX512F__)
+        __m512d vr_d = _mm512_set1_pd(r);
+        __m512d vdot = _mm512_setzero_pd();
+        size_t j = 0;
+        for (; j + 7u < D; j += 8u) {
+            __m512d vg  = _mm512_cvtps_pd(_mm256_loadu_ps(dyt + j));
+            __m512d vx  = _mm512_cvtps_pd(_mm256_loadu_ps(xt + j));
+            __m512d vw  = _mm512_cvtps_pd(_mm256_loadu_ps(w + j));
+            __m512d vgx = _mm512_mul_pd(vg, vx);
+            __m512d vdw = _mm512_loadu_pd(dw + j);
+            _mm512_storeu_pd(dw + j, _mm512_fmadd_pd(vgx, vr_d, vdw));
+            vdot = _mm512_fmadd_pd(vgx, vw, vdot);
+        }
+        dot = _mm512_reduce_add_pd(vdot);
+        for (; j < D; j++) {
+            double g = (double)dyt[j];
+            dw[j] += g * (double)xt[j] * r;
+            dot   += g * (double)w[j] * (double)xt[j];
+        }
+        float rf = (float)r;
+        float scf = (float)((r * r * dot) * inv_D);
+        __m512 vrf = _mm512_set1_ps(rf);
+        __m512 vscf = _mm512_set1_ps(scf);
+        j = 0;
+        for (; j + 15u < D; j += 16u) {
+            __m512 vdy = _mm512_loadu_ps(dyt + j);
+            __m512 vw  = _mm512_loadu_ps(w + j);
+            __m512 vx  = _mm512_loadu_ps(xt + j);
+            __m512 vdx = _mm512_loadu_ps(dxt + j);
+            __m512 inner = _mm512_fnmadd_ps(vx, vscf, _mm512_mul_ps(vdy, vw));
+            _mm512_storeu_ps(dxt + j, _mm512_fmadd_ps(vrf, inner, vdx));
+        }
+        for (; j < D; j++) {
+            dxt[j] += (float)(r * ((double)dyt[j] * (double)w[j] - (double)xt[j] * (double)scf));
+        }
+#else
         for (size_t j = 0; j < D; j++) {
             double g = (double)dyt[j];
             dw[j] += g * (double)xt[j] * r;
             dot   += g * (double)w[j] * (double)xt[j];
         }
-        double scale = (r * r * dot) / (double)D;
+        double scale = (r * r * dot) * inv_D;
         for (size_t j = 0; j < D; j++) {
             dxt[j] += (float)(r * ((double)dyt[j] * (double)w[j] - (double)xt[j] * scale));
         }
+#endif
     }
 }
 
 static inline void accum_f32_to_f64(double *dst, const float *src, size_t n)
 {
-    for (size_t i = 0; i < n; i++) dst[i] += (double)src[i];
+    size_t i = 0;
+#if defined(__AVX512F__)
+    for (; i + 7u < n; i += 8u) {
+        __m512d vd = _mm512_loadu_pd(dst + i);
+        __m512d vs = _mm512_cvtps_pd(_mm256_loadu_ps(src + i));
+        _mm512_storeu_pd(dst + i, _mm512_add_pd(vd, vs));
+    }
+#elif defined(__AVX2__)
+    for (; i + 3u < n; i += 4u) {
+        __m256d vd = _mm256_loadu_pd(dst + i);
+        __m256d vs = _mm256_cvtps_pd(_mm_loadu_ps(src + i));
+        _mm256_storeu_pd(dst + i, _mm256_add_pd(vd, vs));
+    }
+#endif
+    for (; i < n; i++) dst[i] += (double)src[i];
+}
+
+/* ---------------- Shannon entropy of 256-way softmax logits ---------------- */
+double wubu_logits_entropy(const float *logits_256)
+{
+    if (!logits_256) return 0.0;
+    double mx = -1e30;
+    for (int i = 0; i < 256; i++) {
+        double v = (double)logits_256[i];
+        if (v > mx) mx = v;
+    }
+    double sum = 0.0;
+    for (int i = 0; i < 256; i++) sum += exp((double)logits_256[i] - mx);
+    if (sum <= 0.0) return 0.0;
+    double h = 0.0;
+    for (int i = 0; i < 256; i++) {
+        double p = exp((double)logits_256[i] - mx) / sum;
+        if (p > 1e-30) h -= p * log(p);
+    }
+    return h;
+}
+
+/* ---------------- Inner Byte Sub-Ball Encoder: Klein-Poincare Einstein midpoint ---------------- */
+/* work must hold >= 8*D doubles; pvec_out receives D floats. */
+static void patch_inner_encode(const WuBuModel *m,
+                               const uint8_t *toks, size_t len,
+                               double *work, float *pvec_out)
+{
+    const size_t D = m->cfg.d_model;
+    const bool euc = (m->cfg.euclidean_mode != 0u);
+    const float *emb  = m->params + m->off_emb;
+    const float *w_in = m->params + m->off_patch_enc_w_in;
+    const float *epos = m->params + m->off_patch_enc_pos;
+
+    double *acc  = work;
+    double *u    = work + D;
+    double *xp   = work + 2 * D;
+    double *ueff = work + 3 * D;
+    double *ein  = work + 4 * D;
+    double *kmid = work + 5 * D;
+    double *xmid = work + 6 * D;
+
+    double c_p = 0.0;
+    const double beta = (double)m->cfg.tangent_beta;
+    if (!euc) {
+        c_p = effective_c_min_base(&m->cfg) +
+              softplus_d((double)m->params[m->off_patch_enc_c_raw]);
+    }
+    for (size_t j = 0; j < D; j++) acc[j] = 0.0;
+    double gsum = 0.0;
+
+    for (size_t p = 0; p < len; p++) {
+        const float *et = emb + (size_t)toks[p] * D;
+        const float *ep = epos + p * D;
+        for (size_t j = 0; j < D; j++) ein[j] = (double)et[j] + (double)ep[j];
+        for (size_t r = 0; r < D; r++) {
+            const float *wr = w_in + r * D;
+            double s = 0.0;
+            for (size_t c = 0; c < D; c++) s += (double)wr[c] * ein[c];
+            u[r] = s;
+        }
+        if (euc) {
+            for (size_t j = 0; j < D; j++) acc[j] += u[j];
+        } else {
+            double u2 = 0.0;
+            for (size_t j = 0; j < D; j++) u2 += u[j] * u[j];
+            double inv_us = 1.0 / sqrt(1.0 + c_p * beta * u2);
+            for (size_t j = 0; j < D; j++) ueff[j] = u[j] * inv_us;
+            wubu_exp_map_zero(c_p, ueff, xp, D);
+            double xp2 = 0.0;
+            for (size_t j = 0; j < D; j++) xp2 += xp[j] * xp[j];
+            double r2 = c_p * xp2;
+            if (r2 > 1.0 - 1e-7) r2 = 1.0 - 1e-7;
+            gsum += (1.0 + r2) / (1.0 - r2);
+            double gsc = 2.0 / (1.0 - r2);
+            for (size_t j = 0; j < D; j++) acc[j] += gsc * xp[j];
+        }
+    }
+    if (euc) {
+        double inv = 1.0 / (double)(len ? len : 1u);
+        for (size_t j = 0; j < D; j++) pvec_out[j] = (float)(acc[j] * inv);
+        return;
+    }
+    double inv_g = 1.0 / gsum;
+    for (size_t j = 0; j < D; j++) kmid[j] = acc[j] * inv_g;
+    double km2 = 0.0;
+    for (size_t j = 0; j < D; j++) km2 += kmid[j] * kmid[j];
+    double q = c_p * km2;
+    if (q > 1.0 - 1e-7) q = 1.0 - 1e-7;
+    double denom = 1.0 + sqrt(1.0 - q);
+    for (size_t j = 0; j < D; j++) xmid[j] = kmid[j] / denom;
+    wubu_log_map_zero(c_p, xmid, xp, D);
+    for (size_t j = 0; j < D; j++) pvec_out[j] = (float)xp[j];
+}
+
+/* Analytical backward through the inner byte sub-ball encoder for one patch. */
+static void patch_inner_backward(const WuBuModel *m,
+                                 const uint8_t *toks, size_t len,
+                                 const double *dp, double *work,
+                                 double *grad_accum)
+{
+    const size_t D = m->cfg.d_model;
+    const bool euc = (m->cfg.euclidean_mode != 0u);
+    const float *emb  = m->params + m->off_emb;
+    const float *w_in = m->params + m->off_patch_enc_w_in;
+    const float *epos = m->params + m->off_patch_enc_pos;
+    const double beta = (double)m->cfg.tangent_beta;
+
+    double *u_p    = work;
+    double *xp_p   = work + (size_t)len * D;
+    double *ueff_p = work + 2 * (size_t)len * D;
+    double *ein_p  = work + 3 * (size_t)len * D;
+    double *tmp    = work + 4 * (size_t)len * D;
+
+    double *acc   = tmp;
+    double *kmid  = tmp + D;
+    double *xmid  = tmp + 2 * D;
+    double *dk    = tmp + 3 * D;
+    double *dxm   = tmp + 4 * D;
+    double *dueff = tmp + 5 * D;
+    double *du    = tmp + 6 * D;
+    double *dein  = tmp + 7 * D;
+
+    for (size_t j = 0; j < D; j++) acc[j] = 0.0;
+    double gsum = 0.0;
+
+    double c_p = 0.0, sig_c = 0.0;
+    if (!euc) {
+        double c_raw = (double)m->params[m->off_patch_enc_c_raw];
+        c_p = effective_c_min_base(&m->cfg) + softplus_d(c_raw);
+        sig_c = sigmoid_d(c_raw);
+    }
+
+    for (size_t p = 0; p < len; p++) {
+        double *u    = u_p + p * D;
+        double *xp   = xp_p + p * D;
+        double *ueff = ueff_p + p * D;
+        double *ein  = ein_p + p * D;
+        const float *et = emb + (size_t)toks[p] * D;
+        const float *ep = epos + p * D;
+        for (size_t j = 0; j < D; j++) ein[j] = (double)et[j] + (double)ep[j];
+        for (size_t r = 0; r < D; r++) {
+            const float *wr = w_in + r * D;
+            double s = 0.0;
+            for (size_t c = 0; c < D; c++) s += (double)wr[c] * ein[c];
+            u[r] = s;
+        }
+        if (euc) {
+            for (size_t j = 0; j < D; j++) acc[j] += u[j];
+        } else {
+            double u2 = 0.0;
+            for (size_t j = 0; j < D; j++) u2 += u[j] * u[j];
+            double inv_us = 1.0 / sqrt(1.0 + c_p * beta * u2);
+            for (size_t j = 0; j < D; j++) ueff[j] = u[j] * inv_us;
+            wubu_exp_map_zero(c_p, ueff, xp, D);
+            double xp2 = 0.0;
+            for (size_t j = 0; j < D; j++) xp2 += xp[j] * xp[j];
+            double r2 = c_p * xp2;
+            if (r2 > 1.0 - 1e-7) r2 = 1.0 - 1e-7;
+            gsum += (1.0 + r2) / (1.0 - r2);
+            double gsc = 2.0 / (1.0 - r2);
+            for (size_t j = 0; j < D; j++) acc[j] += gsc * xp[j];
+        }
+    }
+
+    if (euc) {
+        double inv = 1.0 / (double)(len ? len : 1u);
+        for (size_t p = 0; p < len; p++) {
+            double *ein = ein_p + p * D;
+            for (size_t j = 0; j < D; j++) du[j] = dp[j] * inv;
+            for (size_t r = 0; r < D; r++) {
+                double dur = du[r];
+                double *gwr = grad_accum + m->off_patch_enc_w_in + r * D;
+                for (size_t c = 0; c < D; c++) gwr[c] += dur * ein[c];
+            }
+            for (size_t c = 0; c < D; c++) {
+                double s = 0.0;
+                for (size_t r = 0; r < D; r++) s += (double)w_in[r * D + c] * du[r];
+                dein[c] = s;
+            }
+            double *gep = grad_accum + m->off_patch_enc_pos + (size_t)p * D;
+            double *ge  = grad_accum + m->off_emb + (size_t)toks[p] * D;
+            for (size_t c = 0; c < D; c++) { gep[c] += dein[c]; ge[c] += dein[c]; }
+        }
+        return;
+    }
+
+    double inv_g = 1.0 / gsum;
+    double km2 = 0.0;
+    for (size_t j = 0; j < D; j++) {
+        kmid[j] = acc[j] * inv_g;
+        km2 += kmid[j] * kmid[j];
+    }
+    double q = c_p * km2;
+    if (q > 1.0 - 1e-7) q = 1.0 - 1e-7;
+    double s = sqrt(1.0 - q);
+    double f = 1.0 + s;
+    for (size_t j = 0; j < D; j++) xmid[j] = kmid[j] / f;
+
+    double dc_total = 0.0;
+    wubu_log_map_zero_bwd(c_p, xmid, dp, dxm, &dc_total, D);
+
+    double dot_xm_km = 0.0;
+    for (size_t j = 0; j < D; j++) dot_xm_km += dxm[j] * kmid[j];
+    double kcoef = c_p * dot_xm_km / (s * f * f);
+    for (size_t j = 0; j < D; j++) dk[j] = dxm[j] / f + kcoef * kmid[j];
+    dc_total += dot_xm_km * km2 / (2.0 * s * f * f);
+
+    double dG = 0.0;
+    for (size_t j = 0; j < D; j++) dG -= kmid[j] * dk[j] * inv_g;
+
+    for (size_t p = 0; p < len; p++) {
+        double *u    = u_p + p * D;
+        double *xp   = xp_p + p * D;
+        double *ueff = ueff_p + p * D;
+        double *ein  = ein_p + p * D;
+        double xp2 = 0.0;
+        for (size_t j = 0; j < D; j++) xp2 += xp[j] * xp[j];
+        double r2 = c_p * xp2;
+        if (r2 > 1.0 - 1e-7) r2 = 1.0 - 1e-7;
+        double A = 1.0 - r2;
+        double t = 0.0;
+        for (size_t j = 0; j < D; j++) t += xp[j] * dk[j] * inv_g;
+        double coeff_x = 4.0 * c_p / (A * A) * (2.0 * t + dG);
+        for (size_t j = 0; j < D; j++) dxm[j] = (2.0 / A) * (dk[j] * inv_g) + coeff_x * xp[j];
+        dc_total += (2.0 / (A * A)) * (t + dG) * xp2;
+
+        double dc_exp = 0.0;
+        wubu_exp_map_zero_bwd(c_p, ueff, dxm, dueff, &dc_exp, D);
+        dc_total += dc_exp;
+
+        double u2 = 0.0;
+        for (size_t j = 0; j < D; j++) u2 += u[j] * u[j];
+        double inv_us = 1.0 / sqrt(1.0 + c_p * beta * u2);
+        double inv3 = inv_us * inv_us * inv_us;
+        double dot_ue = 0.0;
+        for (size_t j = 0; j < D; j++) dot_ue += dueff[j] * u[j];
+        dc_total += -0.5 * beta * u2 * inv3 * dot_ue;
+        for (size_t j = 0; j < D; j++)
+            du[j] = inv_us * dueff[j] - c_p * beta * inv3 * dot_ue * u[j];
+
+        for (size_t r = 0; r < D; r++) {
+            double dur = du[r];
+            double *gwr = grad_accum + m->off_patch_enc_w_in + r * D;
+            for (size_t c = 0; c < D; c++) gwr[c] += dur * ein[c];
+        }
+        for (size_t c = 0; c < D; c++) {
+            double accw = 0.0;
+            for (size_t r = 0; r < D; r++) accw += (double)w_in[r * D + c] * du[r];
+            dein[c] = accw;
+        }
+        double *gep = grad_accum + m->off_patch_enc_pos + (size_t)p * D;
+        double *ge  = grad_accum + m->off_emb + (size_t)toks[p] * D;
+        for (size_t c = 0; c < D; c++) {
+            gep[c] += dein[c];
+            ge[c]  += dein[c];
+        }
+    }
+    grad_accum[m->off_patch_enc_c_raw] += dc_total * sig_c;
+}
+
+static void matvec_f32(const float *W, const float *x, float *y, size_t rows, size_t cols);
+
+
+/* ---------------- Gated DeltaNet-2 associative hyperbolic memory ---------------- */
+/* Exact Householder-contracted Gated Delta Rule (double-precision recurrence):
+ *   p_t = S_{t-1} k_t
+ *   e_t = v_t - alpha_t p_t
+ *   S_t = alpha_t S_{t-1} + beta_t e_t k_t^T
+ *       = alpha_t S_{t-1} (I - beta_t k_t k_t^T) + beta_t v_t k_t^T
+ *   o_t = S_t q_t
+ * Single-token, single-head step. If state_prev == state_out the update is in-place safe. */
+static void delta_head_step(const float *wk_h, const float *wq_h, const float *wv_h,
+                            const float *wa_h, double ba_h,
+                            const float *wb_h, double bb_h,
+                            const float *xc, size_t D, size_t R,
+                            const float *state_prev, float *state_out,
+                            float *o_out,
+                            float *kraw_out, float *qraw_out, float *v_out,
+                            float *alpha_out, float *beta_out)
+{
+    const double eps = 1e-6;
+    double kraw[WUBU_DELTA_MAX_R], qraw[WUBU_DELTA_MAX_R], v[WUBU_DELTA_MAX_R];
+    double k[WUBU_DELTA_MAX_R], q[WUBU_DELTA_MAX_R], e[WUBU_DELTA_MAX_R];
+
+    for (size_t r = 0; r < R; r++) {
+        const float *rk = wk_h + r * D;
+        const float *rq = wq_h + r * D;
+        const float *rv = wv_h + r * D;
+        double ak = 0.0, aq = 0.0, av = 0.0;
+        for (size_t j = 0; j < D; j++) {
+            double xj = (double)xc[j];
+            ak += (double)rk[j] * xj;
+            aq += (double)rq[j] * xj;
+            av += (double)rv[j] * xj;
+        }
+        kraw[r] = ak;
+        qraw[r] = aq;
+        v[r]    = av;
+    }
+    double nk = eps, nq = eps;
+    for (size_t r = 0; r < R; r++) {
+        nk += kraw[r] * kraw[r];
+        nq += qraw[r] * qraw[r];
+    }
+    double rk_n = 1.0 / sqrt(nk), rq_n = 1.0 / sqrt(nq);
+    for (size_t r = 0; r < R; r++) {
+        k[r] = kraw[r] * rk_n;
+        q[r] = qraw[r] * rq_n;
+    }
+    double za = ba_h, zb = bb_h;
+    for (size_t j = 0; j < D; j++) {
+        double xj = (double)xc[j];
+        za += (double)wa_h[j] * xj;
+        zb += (double)wb_h[j] * xj;
+    }
+    double alpha = sigmoid_d(za);
+    double beta  = sigmoid_d(zb);
+
+    for (size_t i = 0; i < R; i++) {
+        double pi = 0.0;
+        if (state_prev) {
+            for (size_t j = 0; j < R; j++) pi += (double)state_prev[i * R + j] * k[j];
+        }
+        e[i] = v[i] - alpha * pi;
+    }
+    for (size_t i = 0; i < R; i++) {
+        for (size_t j = 0; j < R; j++) {
+            double prev = state_prev ? (double)state_prev[i * R + j] : 0.0;
+            state_out[i * R + j] = (float)(alpha * prev + beta * e[i] * k[j]);
+        }
+    }
+    for (size_t i = 0; i < R; i++) {
+        double acc = 0.0;
+        for (size_t j = 0; j < R; j++) acc += (double)state_out[i * R + j] * q[j];
+        o_out[i] = (float)acc;
+    }
+    if (kraw_out)  for (size_t r = 0; r < R; r++) kraw_out[r]  = (float)kraw[r];
+    if (qraw_out)  for (size_t r = 0; r < R; r++) qraw_out[r]  = (float)qraw[r];
+    if (v_out)     for (size_t r = 0; r < R; r++) v_out[r]     = (float)v[r];
+    if (alpha_out) *alpha_out = (float)alpha;
+    if (beta_out)  *beta_out  = (float)beta;
+}
+
+static void delta_block_forward(const WuBuModel *m, size_t layer,
+                                const float *xc, size_t T,
+                                float *kraw_all, float *qraw_all, float *v_all,
+                                float *alpha_all, float *beta_all,
+                                float *state_all,
+                                float *o_concat, float *out_l,
+                                const WuBuTileConfig *tcfg)
+{
+    const size_t D  = m->cfg.d_model;
+    const size_t H  = m->cfg.n_heads;
+    const size_t R  = effective_delta_rank(&m->cfg);
+    const size_t DR = H * R;
+
+    const float *lp = m->params + m->off_layers + layer * m->layer_stride;
+    const float *wk = lp + m->lo_delta_wk;
+    const float *wq = lp + m->lo_delta_wq;
+    const float *wv = lp + m->lo_delta_wv;
+    const float *wa = lp + m->lo_delta_wa;
+    const float *ba = lp + m->lo_delta_ba;
+    const float *wb = lp + m->lo_delta_wb;
+    const float *bb = lp + m->lo_delta_bb;
+    const float *wo = lp + m->lo_delta_wo;
+
+    for (size_t t = 0; t < T; t++) {
+        const float *xt = xc + t * D;
+        for (size_t h = 0; h < H; h++) {
+            const float *sp = (t > 0) ? (state_all + ((t - 1) * H + h) * R * R) : NULL;
+            float *so = state_all + (t * H + h) * R * R;
+            delta_head_step(wk + (h * R) * D, wq + (h * R) * D, wv + (h * R) * D,
+                            wa + h * D, (double)ba[h], wb + h * D, (double)bb[h],
+                            xt, D, R, sp, so,
+                            o_concat + t * DR + h * R,
+                            kraw_all + t * DR + h * R,
+                            qraw_all + t * DR + h * R,
+                            v_all + t * DR + h * R,
+                            alpha_all + t * H + h,
+                            beta_all + t * H + h);
+        }
+    }
+    wubu_tiled_gemm(T, D, DR, o_concat, false, wo, true, out_l, false, tcfg, NULL);
+}
+
+static void delta_block_backward(const WuBuModel *m, size_t layer,
+                                 const float *xc, const float *dout, size_t T,
+                                 const float *kraw_all, const float *qraw_all,
+                                 const float *v_all, const float *alpha_all,
+                                 const float *beta_all, const float *state_all,
+                                 float *d_xc, double *glp,
+                                 float *do_concat, const WuBuTileConfig *tcfg)
+{
+    const size_t D  = m->cfg.d_model;
+    const size_t H  = m->cfg.n_heads;
+    const size_t R  = effective_delta_rank(&m->cfg);
+    const size_t DR = H * R;
+    const double eps = 1e-6;
+
+    const float *lp = m->params + m->off_layers + layer * m->layer_stride;
+    const float *wk = lp + m->lo_delta_wk;
+    const float *wq = lp + m->lo_delta_wq;
+    const float *wv = lp + m->lo_delta_wv;
+    const float *wa = lp + m->lo_delta_wa;
+    const float *ba = lp + m->lo_delta_ba;
+    const float *wb = lp + m->lo_delta_wb;
+    const float *bb = lp + m->lo_delta_bb;
+    const float *wo = lp + m->lo_delta_wo;
+
+    /* do_concat = dout * W_o  (T x D times D x DR -> T x DR) */
+    wubu_tiled_gemm(T, DR, D, dout, false, wo, false, do_concat, false, tcfg, NULL);
+
+    for (size_t h = 0; h < H; h++) {
+        const float *wkh = wk + (h * R) * D;
+        const float *wqh = wq + (h * R) * D;
+        const float *wvh = wv + (h * R) * D;
+        const float *wah = wa + h * D;
+        const float *wbh = wb + h * D;
+
+        double G[WUBU_DELTA_MAX_R * WUBU_DELTA_MAX_R];
+        memset(G, 0, sizeof(double) * R * R);
+
+        for (size_t tt = T; tt-- > 0; ) {
+            const size_t t = tt;
+            const float *xt      = xc + t * D;
+            const float *dout_t  = dout + t * D;
+            const float *do_t    = do_concat + t * DR + h * R;
+            const float *kraw_t  = kraw_all + t * DR + h * R;
+            const float *qraw_t  = qraw_all + t * DR + h * R;
+            const float *v_t     = v_all + t * DR + h * R;
+            const float alpha    = (double)alpha_all[t * H + h];
+            const double beta    = (double)beta_all[t * H + h];
+            const float *St      = state_all + (t * H + h) * R * R;
+            const float *Sp      = (t > 0) ? (state_all + ((t - 1) * H + h) * R * R) : NULL;
+
+            double kraw[WUBU_DELTA_MAX_R], qraw[WUBU_DELTA_MAX_R], v[WUBU_DELTA_MAX_R];
+            double k[WUBU_DELTA_MAX_R], q[WUBU_DELTA_MAX_R], p[WUBU_DELTA_MAX_R], e[WUBU_DELTA_MAX_R];
+            double o[WUBU_DELTA_MAX_R], dq[WUBU_DELTA_MAX_R], de[WUBU_DELTA_MAX_R];
+            double dk[WUBU_DELTA_MAX_R], dp[WUBU_DELTA_MAX_R];
+            double hk[WUBU_DELTA_MAX_R];
+
+            for (size_t r = 0; r < R; r++) {
+                kraw[r] = (double)kraw_t[r];
+                qraw[r] = (double)qraw_t[r];
+                v[r]    = (double)v_t[r];
+            }
+            double nk = eps, nq = eps;
+            for (size_t r = 0; r < R; r++) {
+                nk += kraw[r] * kraw[r];
+                nq += qraw[r] * qraw[r];
+            }
+            double rk_n = 1.0 / sqrt(nk), rq_n = 1.0 / sqrt(nq);
+            for (size_t r = 0; r < R; r++) {
+                k[r] = kraw[r] * rk_n;
+                q[r] = qraw[r] * rq_n;
+            }
+
+            /* o_t = S_t q_t; accumulate do_t q_t^T into G; dq_t = S_t^T do_t */
+            for (size_t j = 0; j < R; j++) dq[j] = 0.0;
+            for (size_t i = 0; i < R; i++) {
+                double oi = 0.0;
+                for (size_t j = 0; j < R; j++) oi += (double)St[i * R + j] * q[j];
+                o[i] = oi;
+            }
+            for (size_t i = 0; i < R; i++) {
+                for (size_t j = 0; j < R; j++) G[i * R + j] += (double)do_t[i] * q[j];
+            }
+            for (size_t j = 0; j < R; j++) {
+                double acc = 0.0;
+                for (size_t i = 0; i < R; i++) acc += (double)St[i * R + j] * (double)do_t[i];
+                dq[j] = acc;
+            }
+
+            /* p_t, e_t */
+            for (size_t i = 0; i < R; i++) {
+                double pi = 0.0;
+                if (Sp) for (size_t j = 0; j < R; j++) pi += (double)Sp[i * R + j] * k[j];
+                p[i] = pi;
+                e[i] = v[i] - alpha * pi;
+            }
+
+            /* G_t k_t, dalpha, dbeta, de_t, dk_t */
+            for (size_t i = 0; i < R; i++) {
+                double acc = 0.0;
+                for (size_t j = 0; j < R; j++) acc += G[i * R + j] * k[j];
+                hk[i] = acc;
+            }
+            double dalpha = 0.0;
+            if (Sp) {
+                for (size_t i = 0; i < R; i++)
+                    for (size_t j = 0; j < R; j++) dalpha += G[i * R + j] * (double)Sp[i * R + j];
+            }
+            double dbeta = 0.0;
+            for (size_t i = 0; i < R; i++) dbeta += e[i] * hk[i];
+            for (size_t i = 0; i < R; i++) de[i] = beta * hk[i];
+            for (size_t j = 0; j < R; j++) {
+                double acc = 0.0;
+                for (size_t i = 0; i < R; i++) acc += G[i * R + j] * e[i];
+                dk[j] = beta * acc;
+            }
+            for (size_t i = 0; i < R; i++) dp[i] = -alpha * de[i];
+            for (size_t j = 0; j < R; j++) {
+                double acc = 0.0;
+                if (Sp) for (size_t i = 0; i < R; i++) acc += (double)Sp[i * R + j] * dp[i];
+                dk[j] += acc;
+            }
+            for (size_t i = 0; i < R; i++) dalpha -= de[i] * p[i];
+
+            /* Propagate G to S_{t-1}: G_{t-1} = alpha_t G_t + dp_t k_t^T */
+            for (size_t i = 0; i < R; i++)
+                for (size_t j = 0; j < R; j++) G[i * R + j] = alpha * G[i * R + j] + dp[i] * k[j];
+
+            /* Output projection gradient dW_o[:, h*R + r] += dout_t * o_t[r] */
+            for (size_t r = 0; r < R; r++) {
+                double orr = o[r];
+                double *dwo = glp + m->lo_delta_wo + h * R + r;
+                for (size_t i = 0; i < D; i++) {
+                    dwo[i * DR] += (double)dout_t[i] * orr;
+                }
+            }
+
+            /* Normalization backward */
+            double kdotdk = 0.0, qdotdq = 0.0;
+            for (size_t r = 0; r < R; r++) {
+                kdotdk += kraw[r] * dk[r];
+                qdotdq += qraw[r] * dq[r];
+            }
+            double rk3 = rk_n * rk_n * rk_n;
+            double rq3 = rq_n * rq_n * rq_n;
+            double dkraw[WUBU_DELTA_MAX_R], dqraw[WUBU_DELTA_MAX_R];
+            for (size_t r = 0; r < R; r++) {
+                dkraw[r] = rk_n * dk[r] - rk3 * kdotdk * kraw[r];
+                dqraw[r] = rq_n * dq[r] - rq3 * qdotdq * qraw[r];
+            }
+
+            /* Sigmoid grads for alpha and beta */
+            double za = (double)ba[h], zb = (double)bb[h];
+            for (size_t j = 0; j < D; j++) {
+                double xj = (double)xt[j];
+                za += (double)wah[j] * xj;
+                zb += (double)wbh[j] * xj;
+            }
+            double alpha_s = sigmoid_d(za), beta_s = sigmoid_d(zb);
+            double dz_a = dalpha * alpha_s * (1.0 - alpha_s);
+            double dz_b = dbeta  * beta_s  * (1.0 - beta_s);
+
+            /* Parameter gradients + d_xc accumulation */
+            float *dxc_t = d_xc + t * D;
+            for (size_t r = 0; r < R; r++) {
+                const float *rk_row = wkh + r * D;
+                const float *rq_row = wqh + r * D;
+                const float *rv_row = wvh + r * D;
+                double *gwk = glp + m->lo_delta_wk + (h * R + r) * D;
+                double *gwq = glp + m->lo_delta_wq + (h * R + r) * D;
+                double *gwv = glp + m->lo_delta_wv + (h * R + r) * D;
+                double dkr = dkraw[r], dqr = dqraw[r], dvr = de[r];
+                for (size_t j = 0; j < D; j++) {
+                    double xj = (double)xt[j];
+                    gwk[j] += dkr * xj;
+                    gwq[j] += dqr * xj;
+                    gwv[j] += dvr * xj;
+                    dxc_t[j] += (float)(dkr * (double)rk_row[j]
+                                      + dqr * (double)rq_row[j]
+                                      + dvr * (double)rv_row[j]);
+                }
+            }
+            double *gwa = glp + m->lo_delta_wa + h * D;
+            double *gwb = glp + m->lo_delta_wb + h * D;
+            for (size_t j = 0; j < D; j++) {
+                double xj = (double)xt[j];
+                gwa[j] += dz_a * xj;
+                gwb[j] += dz_b * xj;
+                dxc_t[j] += (float)(dz_a * (double)wah[j] + dz_b * (double)wbh[j]);
+            }
+            glp[m->lo_delta_ba + h] += dz_a;
+            glp[m->lo_delta_bb + h] += dz_b;
+        }
+    }
+}
+
+
+/* ---------------- Long-Context Geodesic RoPE Phase Scaling ---------------- */
+static void rope_rotate_inplace(float *u, size_t T, size_t H, size_t DH,
+                                size_t pos_offset, float rope_base,
+                                float ctx_scale, bool inverse)
+{
+    if (rope_base <= 0.0f || DH < 2u) return;
+    double scale = (ctx_scale > 0.0f) ? (double)ctx_scale : 1.0;
+    for (size_t t = 0; t < T; t++) {
+        double p = (double)(pos_offset + t) / scale;
+        for (size_t j = 0; j < (DH / 2u); j++) {
+            double theta = p * pow((double)rope_base, -2.0 * (double)j / (double)DH);
+            double cs = cos(theta), sn = sin(theta);
+            if (inverse) sn = -sn;
+            for (size_t h = 0; h < H; h++) {
+                size_t idx = t * H * DH + h * DH + 2u * j;
+                double x0 = (double)u[idx], x1 = (double)u[idx + 1u];
+                u[idx]      = (float)(x0 * cs - x1 * sn);
+                u[idx + 1u] = (float)(x0 * sn + x1 * cs);
+            }
+        }
+    }
 }
 
 /* ---------------- Forward + Analytical Backward (1 sequence) ---------------- */
@@ -423,7 +1438,11 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                                         double *grad_accum,
                                         double lambda_conf,
                                         double *out_max_ball_norm2,
-                                        float *out_last_logits)
+                                        float *out_last_logits,
+                                        float **scratch_buf,
+                                        size_t *scratch_cap,
+                                        bool include_z_loss,
+                                        bool include_mtp_loss)
 {
     const uint32_t L32 = m->cfg.n_layers;
     const uint32_t K   = (active_loops < 1u) ? 1u
@@ -436,6 +1455,26 @@ static double seq_forward_backward_impl(const WuBuModel *m,
     const size_t V  = m->cfg.vocab_size;
     const size_t T  = seq_len;
     const bool   euc = (m->cfg.euclidean_mode != 0u);
+    const bool   attn_on = (m->cfg.attn_window > 0u);
+    const bool   delta_on = (m->cfg.delta_mem != 0u);
+    const size_t R  = delta_on ? effective_delta_rank(&m->cfg) : 0u;
+    const size_t DR = H * R;
+
+    const size_t P = (m->cfg.patch_size > 1u) ? (size_t)m->cfg.patch_size : 1u;
+    const bool patch_mode = (P > 1u);
+    const size_t M = patch_mode ? ((T + P - 1u) / P) : 0u;
+    const size_t TB = patch_mode ? ((M > 1u) ? (M - 1u) : 0u) : T;
+
+    const uint32_t Kmtp = m->cfg.mtp_steps;
+    bool mtp_on = include_mtp_loss && (Kmtp > 1u) &&
+                  (m->cfg.mtp_weight > 0.0f) && (m->off_mtp != 0u);
+    uint32_t n_mtp_active = 0u;
+    if (mtp_on) {
+        for (uint32_t k = 0; k + 1u < Kmtp; k++) {
+            if (T > (size_t)(k + 1u)) n_mtp_active++;
+        }
+        if (n_mtp_active == 0u) mtp_on = false;
+    }
 
     uint32_t phys_layer[WUBU_MODEL_MAX_LAYERS * WUBU_MODEL_MAX_LOOPS];
     uint8_t  do_inject[WUBU_MODEL_MAX_LAYERS * WUBU_MODEL_MAX_LOOPS];
@@ -444,73 +1483,141 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                                          &prelude_slot, &mid_step);
     (void)mid_step;
 
+    WuBuBallAttnCache **attn_caches = NULL;
+    if (attn_on && grad_accum) {
+        attn_caches = (WuBuBallAttnCache **)calloc(S, sizeof(*attn_caches));
+        if (!attn_caches) return 0.0;
+    }
+
     size_t inj_idx[WUBU_MODEL_MAX_LAYERS * WUBU_MODEL_MAX_LOOPS];
     size_t n_inj = 0u;
-    for (size_t s = 0; s < S; s++) {
+    for (size_t s = 0; s < S && TB > 0u; s++) {
         inj_idx[s] = SIZE_MAX;
         if (do_inject[s]) inj_idx[s] = n_inj++;
     }
 
     WuBuTileConfig tcfg;
     memset(&tcfg, 0, sizeof(tcfg));
-    tcfg.max_scratch_bytes = 64u * 1024u;
+    tcfg.max_scratch_bytes = 128u * 1024u;
     tcfg.order = WUBU_TILE_Z_ORDER;
     tcfg.use_register_f16 = false;
 
-    const size_t TD = T * D;
-    const size_t TF = T * F;
-    const size_t TV = T * V;
-    const size_t max_w_elems = (F * D > V * D) ? (F * D > D * D ? F * D : D * D)
-                                               : (V * D > D * D ? V * D : D * D);
+    const size_t TDb = TB * D;
+    const size_t TFb = TB * F;
+    const size_t TD  = T * D;
+    const size_t TV  = T * V;
+    size_t max_w_elems = (F * D > V * D) ? F * D : V * D;
+    if (D * D > max_w_elems) max_w_elems = D * D;
+    if (mtp_on && 2u * D * D > max_w_elems) max_w_elems = 2u * D * D;
 
     size_t act_floats =
-        (S + 1) * TD + S * TD + S * T + S * TD + S * TD + S * TD + S * TD + S * TD + S * TD +
-        S * TD + S * T + S * TF + S * TF + S * TF + TD + T + TV +
-        4 * TD + 2 * TF + max_w_elems + n_inj * TD + n_inj * T + TD;
+        (S + 1) * TDb + S * TDb + S * TB + 7 * S * TDb + S * TB + 3 * S * TFb +
+        n_inj * TDb + n_inj * TB + TDb + TDb + 3 * TDb + 2 * TFb +
+        max_w_elems + 7 * TD + D + D + T + TV;
+    if (delta_on) {
+        act_floats += S * TB * DR * 3u + S * TB * H * 2u + S * TB * H * R * R + TB * DR + TDb;
+    }
+    if (act_floats < 16u) act_floats = 16u;
 
-    float *buf = (float *)malloc(act_floats * sizeof(float));
-    if (!buf) return 0.0;
+    float *buf = NULL;
+    bool owns_buf = true;
+    if (scratch_buf && scratch_cap) {
+        if (*scratch_cap < act_floats) {
+            float *nb = (float *)realloc(*scratch_buf, act_floats * sizeof(float));
+            if (!nb) {
+                free(attn_caches);
+                return 0.0;
+            }
+            *scratch_buf = nb;
+            *scratch_cap = act_floats;
+        }
+        buf = *scratch_buf;
+        owns_buf = false;
+    } else {
+        buf = (float *)malloc(act_floats * sizeof(float));
+        if (!buf) {
+            free(attn_caches);
+            return 0.0;
+        }
+    }
 
     size_t pos = 0;
-    float *x_in   = buf + pos; pos += (S + 1) * TD;
-    float *xn1    = buf + pos; pos += S * TD;
-    float *rrms1  = buf + pos; pos += S * T;
-    float *cz_all = buf + pos; pos += S * TD;
-    float *xc_all = buf + pos; pos += S * TD;
-    float *u_all  = buf + pos; pos += S * TD;
-    float *a_all  = buf + pos; pos += S * TD;
-    float *h_all  = buf + pos; pos += S * TD;
-    float *x1_all = buf + pos; pos += S * TD;
-    float *xn2    = buf + pos; pos += S * TD;
-    float *rrms2  = buf + pos; pos += S * T;
-    float *g_all  = buf + pos; pos += S * TF;
-    float *up_all = buf + pos; pos += S * TF;
-    float *m_all  = buf + pos; pos += S * TF;
-    float *xf     = buf + pos; pos += TD;
-    float *rrmsf  = buf + pos; pos += T;
-    float *logits = buf + pos; pos += TV;
-    float *dx     = buf + pos; pos += TD;
-    float *dt1    = buf + pos; pos += TD;
-    float *dt2    = buf + pos; pos += TD;
-    float *dt3    = buf + pos; pos += TD;
-    float *df1    = buf + pos; pos += TF;
-    float *df2    = buf + pos; pos += TF;
-    float *dw_tmp = buf + pos; pos += max_w_elems;
-    float *inj_z   = buf + pos; pos += n_inj * TD;
-    float *inj_rr  = buf + pos; pos += n_inj * T;
-    float *dx_prelude = buf + pos; pos += TD;
+    float *x_bk    = buf + pos; pos += (S + 1) * TDb;
+    float *xn1     = buf + pos; pos += S * TDb;
+    float *rrms1   = buf + pos; pos += S * TB;
+    float *cz_all  = buf + pos; pos += S * TDb;
+    float *xc_all  = buf + pos; pos += S * TDb;
+    float *u_all   = buf + pos; pos += S * TDb;
+    float *a_all   = buf + pos; pos += S * TDb;
+    float *h_all   = buf + pos; pos += S * TDb;
+    float *x1_all  = buf + pos; pos += S * TDb;
+    float *xn2     = buf + pos; pos += S * TDb;
+    float *rrms2   = buf + pos; pos += S * TB;
+    float *g_all   = buf + pos; pos += S * TFb;
+    float *up_all  = buf + pos; pos += S * TFb;
+    float *m_all   = buf + pos; pos += S * TFb;
+    float *inj_z   = buf + pos; pos += n_inj * TDb;
+    float *inj_rr  = buf + pos; pos += n_inj * TB;
+    float *dx_pre  = buf + pos; pos += TDb;
+    float *dx_bk   = buf + pos; pos += TDb;
+    float *dt1_bk  = buf + pos; pos += TDb;
+    float *dt2_bk  = buf + pos; pos += TDb;
+    float *dt3_bk  = buf + pos; pos += TDb;
+    float *df1_bk  = buf + pos; pos += TFb;
+    float *df2_bk  = buf + pos; pos += TFb;
+    float *dw_tmp  = buf + pos; pos += max_w_elems;
+    float *dec_e   = buf + pos; pos += TD;
+    float *dec_v   = buf + pos; pos += TD;
+    float *dec_u   = buf + pos; pos += TD;
+    float *dec_h   = buf + pos; pos += TD;
+    float *dec_sum = buf + pos; pos += D;
+    float *zero_D  = buf + pos; pos += D;
+    float *xf      = buf + pos; pos += TD;
+    float *rrmsf   = buf + pos; pos += T;
+    float *logits  = buf + pos; pos += TV;
+    float *dx_byte = buf + pos; pos += TD;
+    float *dx_hb   = buf + pos; pos += TD;
+    float *d_kraw = NULL, *d_qraw = NULL, *d_v = NULL;
+    float *d_alpha = NULL, *d_beta = NULL, *d_state = NULL;
+    float *d_tmp_o = NULL, *d_tmp_out = NULL;
+    if (delta_on) {
+        d_kraw    = buf + pos; pos += S * TB * DR;
+        d_qraw    = buf + pos; pos += S * TB * DR;
+        d_v       = buf + pos; pos += S * TB * DR;
+        d_alpha   = buf + pos; pos += S * TB * H;
+        d_beta    = buf + pos; pos += S * TB * H;
+        d_state   = buf + pos; pos += S * TB * H * R * R;
+        d_tmp_o   = buf + pos; pos += TB * DR;
+        d_tmp_out = buf + pos; pos += TDb;
+    }
     (void)pos;
 
-    const float *emb = m->params + m->off_emb;
-    for (size_t t = 0; t < T; t++) {
-        memcpy(x_in + t * D, emb + (size_t)tokens[t] * D, D * sizeof(float));
+    for (size_t j = 0; j < D; j++) zero_D[j] = 0.0f;
+
+    /* ---- Inner byte sub-ball encoder (patches 0 .. TB-1) -> backbone inputs ---- */
+    double *enc_work = NULL;
+    if (patch_mode) {
+        enc_work = (double *)malloc((size_t)(4 * P + 12) * D * sizeof(double));
+        if (!enc_work) {
+            free(attn_caches);
+            free(enc_work);
+                if (owns_buf) free(buf);
+            return 0.0;
+        }
+        for (size_t mm = 0; mm < TB; mm++) {
+            patch_inner_encode(m, tokens + mm * P, P, enc_work, x_bk + mm * D);
+        }
+    } else {
+        const float *emb = m->params + m->off_emb;
+        for (size_t t = 0; t < T; t++)
+            memcpy(x_bk + t * D, emb + (size_t)tokens[t] * D, D * sizeof(float));
     }
 
     double max_bn2 = 0.0;
     double conf_reg_loss = 0.0;
     const double w_conf = (!euc && lambda_conf > 0.0) ? (lambda_conf / (double)(S * T * H)) : 0.0;
 
-    for (size_t s = 0; s < S; s++) {
+    for (size_t s = 0; s < S && TB > 0u; s++) {
         const size_t l = (size_t)phys_layer[s];
         const float *lp = m->params + m->off_layers + l * m->layer_stride;
         const float *ln1     = lp + m->lo_ln1;
@@ -527,36 +1634,35 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         const float *w_up    = lp + m->lo_w_up;
         const float *w_down  = lp + m->lo_w_down;
 
-        float *xl      = x_in   + s * TD;
-        float *xn1_l   = xn1    + s * TD;
-        float *rrms1_l = rrms1  + s * T;
-        float *cz_l    = cz_all + s * TD;
-        float *xc_l    = xc_all + s * TD;
-        float *u_l     = u_all  + s * TD;
-        float *a_l     = a_all  + s * TD;
-        float *h_l     = h_all  + s * TD;
-        float *x1_l    = x1_all + s * TD;
-        float *xn2_l   = xn2    + s * TD;
-        float *rrms2_l = rrms2  + s * T;
-        float *g_l     = g_all  + s * TF;
-        float *up_l    = up_all + s * TF;
-        float *m_l     = m_all  + s * TF;
-        float *x_next  = x_in   + (s + 1) * TD;
+        float *xl      = x_bk   + s * TDb;
+        float *xn1_l   = xn1    + s * TDb;
+        float *rrms1_l = rrms1  + s * TB;
+        float *cz_l    = cz_all + s * TDb;
+        float *xc_l    = xc_all + s * TDb;
+        float *u_l     = u_all  + s * TDb;
+        float *a_l     = a_all  + s * TDb;
+        float *h_l     = h_all  + s * TDb;
+        float *x1_l    = x1_all + s * TDb;
+        float *xn2_l   = xn2    + s * TDb;
+        float *rrms2_l = rrms2  + s * TB;
+        float *g_l     = g_all  + s * TFb;
+        float *up_l    = up_all + s * TFb;
+        float *m_l     = m_all  + s * TFb;
+        float *x_next  = x_bk   + (s + 1) * TDb;
 
         if (do_inject[s]) {
-            const float *x_prelude = x_in + prelude_slot * TD;
+            const float *x_prelude = x_bk + prelude_slot * TDb;
             const size_t ii = inj_idx[s];
-            float *z  = inj_z  + ii * TD;
-            float *rr = inj_rr + ii * T;
-            for (size_t i = 0; i < TD; i++) {
+            float *z  = inj_z  + ii * TDb;
+            float *rr = inj_rr + ii * TB;
+            for (size_t i = 0; i < TDb; i++) {
                 z[i] = xl[i] + m->cfg.loop_alpha * x_prelude[i];
             }
-            rmsnorm_unit_fwd(z, xl, rr, T, D);
+            rmsnorm_unit_fwd(z, xl, rr, TB, D);
         }
 
-        rmsnorm_fwd(xl, ln1, xn1_l, rrms1_l, T, D);
-        /* Depthwise causal Conv1d (K=4) + residual SiLU for local byte n-gram mixing */
-        for (size_t t = 0; t < T; t++) {
+        rmsnorm_fwd(xl, ln1, xn1_l, rrms1_l, TB, D);
+        for (size_t t = 0; t < TB; t++) {
             const float *xnt = xn1_l + t * D;
             float *czt = cz_l + t * D;
             float *xct = xc_l + t * D;
@@ -566,20 +1672,32 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 for (size_t k = 0; k < WUBU_MODEL_CONV_K && k <= t; k++) {
                     z += (double)wj[k] * (double)xn1_l[(t - k) * D + j];
                 }
-                czt[j] = (float)z;
-                xct[j] = (float)((double)xnt[j] + z * sigmoid_d(z));
+                float zf = (float)z;
+                czt[j] = zf;
+                xct[j] = xnt[j] + zf * sigmoid_f(zf);
             }
         }
-        wubu_tiled_gemm(T, D, D, xc_l, false, w_in,    true, u_l, false, &tcfg, NULL);
-        wubu_tiled_gemm(T, D, D, xc_l, false, w_decay, true, a_l, false, &tcfg, NULL);
-        for (size_t t = 0; t < T; t++) {
+        if (delta_on) {
+            delta_block_forward(m, l, xc_l, TB,
+                                d_kraw  + s * TB * DR,
+                                d_qraw  + s * TB * DR,
+                                d_v     + s * TB * DR,
+                                d_alpha + s * TB * H,
+                                d_beta  + s * TB * H,
+                                d_state + s * TB * H * R * R,
+                                d_tmp_o, d_tmp_out, &tcfg);
+        }
+        wubu_tiled_gemm(TB, D, D, xc_l, false, w_in,    true, u_l, false, &tcfg, NULL);
+        rope_rotate_inplace(u_l, TB, H, DH, 0u, m->cfg.rope_base, m->cfg.ctx_scale, false);
+        wubu_tiled_gemm(TB, D, D, xc_l, false, w_decay, true, a_l, false, &tcfg, NULL);
+        for (size_t t = 0; t < TB; t++) {
             float *at = a_l + t * D;
             for (size_t j = 0; j < D; j++) {
-                at[j] = (float)sigmoid_d((double)at[j] + (double)b_decay[j]);
+                at[j] = sigmoid_f(at[j] + b_decay[j]);
             }
         }
 
-        for (size_t t = 0; t < T; t++) {
+        for (size_t t = 0; t < TB; t++) {
             const float *prev_t = (t > 0) ? (h_l + (t - 1) * D) : NULL;
             const float *ut     = u_l + t * D;
             const float *at     = a_l + t * D;
@@ -624,8 +1742,8 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                     for (size_t j = 0; j < DH; j++) {
                         w_vec[j] = one_m_r * ((double)ut[base + j] * inv_us);
                     }
-                    wubu_exp_map_zero(c, w_vec, q_vec, DH);
-                    wubu_mobius_add(c, p_vec, q_vec, h_vec, DH);
+                    fast_exp_map_zero_sc(sqrt_c, w_vec, q_vec, DH);
+                    fast_mobius_add(c, p_vec, q_vec, h_vec, DH);
                     double hn2 = 0.0;
                     for (size_t j = 0; j < DH; j++) {
                         ht[base + j] = (float)h_vec[j];
@@ -642,12 +1760,11 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         }
 
         if (euc) {
-            wubu_tiled_gemm(T, D, D, h_l, false, w_out, true, x1_l, false, &tcfg, NULL);
+            wubu_tiled_gemm(TB, D, D, h_l, false, w_out, true, x1_l, false, &tcfg, NULL);
         } else {
-            /* Conformal radial readout: y_t = (1 + c * ||h_t||^2) * h_t (hierarchical depth boost in [1, 2)) */
-            for (size_t t = 0; t < T; t++) {
+            for (size_t t = 0; t < TB; t++) {
                 const float *ht = h_l + t * D;
-                float *yt = dt1 + t * D;
+                float *yt = dt1_bk + t * D;
                 for (size_t h = 0; h < H; h++) {
                     const size_t base = h * DH;
                     double hn2 = 0.0;
@@ -656,65 +1773,151 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                     for (size_t j = 0; j < DH; j++) yt[base + j] = (float)(f * (double)ht[base + j]);
                 }
             }
-            wubu_tiled_gemm(T, D, D, dt1, false, w_out, true, x1_l, false, &tcfg, NULL);
+            wubu_tiled_gemm(TB, D, D, dt1_bk, false, w_out, true, x1_l, false, &tcfg, NULL);
         }
-        for (size_t i = 0; i < TD; i++) x1_l[i] += xl[i];
+        for (size_t i = 0; i < TDb; i++) x1_l[i] += xl[i];
+        if (delta_on) {
+            for (size_t i = 0; i < TDb; i++) x1_l[i] += d_tmp_out[i];
+        }
 
-        rmsnorm_fwd(x1_l, ln2, xn2_l, rrms2_l, T, D);
-        wubu_tiled_gemm(T, F, D, xn2_l, false, w_gate, true, g_l,  false, &tcfg, NULL);
-        wubu_tiled_gemm(T, F, D, xn2_l, false, w_up,   true, up_l, false, &tcfg, NULL);
-        for (size_t i = 0; i < TF; i++) {
-            double gv = (double)g_l[i];
-            double sg = sigmoid_d(gv);
-            m_l[i] = (float)(gv * sg * (double)up_l[i]);
+        if (attn_on) {
+            WuBuBallAttnCfg acfg;
+            fill_attn_cfg(&acfg, &m->cfg);
+            double abn2 = 0.0;
+            WuBuBallAttnCache *ac = NULL;
+            int arc = wubu_ball_attn_forward(&acfg, x1_l,
+                                             lp + m->lo_ln_attn,
+                                             lp + m->lo_w_q, lp + m->lo_w_k,
+                                             lp + m->lo_w_v, lp + m->lo_w_o,
+                                             lp + m->lo_alpha_c_attn,
+                                             lp + m->lo_log_beta_attn,
+                                             TB, dt1_bk, &abn2,
+                                             attn_caches ? &ac : NULL);
+            if (arc != 0) {
+                if (attn_caches) {
+                    for (size_t ss = 0; ss < S; ss++) wubu_ball_attn_cache_free(attn_caches[ss]);
+                    free(attn_caches);
+                }
+                if (owns_buf) free(buf);
+                return 0.0;
+            }
+            if (abn2 > max_bn2) max_bn2 = abn2;
+            if (attn_caches) attn_caches[s] = ac;
+            for (size_t i = 0; i < TDb; i++) x1_l[i] += dt1_bk[i];
         }
-        wubu_tiled_gemm(T, D, F, m_l, false, w_down, true, x_next, false, &tcfg, NULL);
-        for (size_t i = 0; i < TD; i++) x_next[i] += x1_l[i];
+
+        rmsnorm_fwd(x1_l, ln2, xn2_l, rrms2_l, TB, D);
+        wubu_tiled_gemm(TB, F, D, xn2_l, false, w_gate, true, g_l,  false, &tcfg, NULL);
+        wubu_tiled_gemm(TB, F, D, xn2_l, false, w_up,   true, up_l, false, &tcfg, NULL);
+        for (size_t i = 0; i < TFb; i++) {
+            float gv = g_l[i];
+            m_l[i] = gv * sigmoid_f(gv) * up_l[i];
+        }
+        wubu_tiled_gemm(TB, D, F, m_l, false, w_down, true, x_next, false, &tcfg, NULL);
+        for (size_t i = 0; i < TDb; i++) x_next[i] += x1_l[i];
+    }
+
+
+    /* ---- Inner byte unnesting decoder ---- */
+    float *h_byte;
+    if (!patch_mode) {
+        h_byte = x_bk + S * TDb;
+    } else {
+        h_byte = dec_h;
+        const float *dec_w   = m->params + m->off_patch_dec_w_out;
+        const float *dec_pos = m->params + m->off_patch_dec_pos;
+        const float *emb     = m->params + m->off_emb;
+        const float *O       = x_bk + S * TDb;
+        for (size_t t = 0; t < T; t++) {
+            const size_t mm = t / P;
+            const size_t pp = t % P;
+            const float *C  = (mm == 0) ? zero_D : (O + (mm - 1) * D);
+            if (pp == 0) memset(dec_sum, 0, D * sizeof(float));
+            const float *et = emb + (size_t)tokens[t] * D;
+            const float *ep = dec_pos + pp * D;
+            float *ed = dec_e + t * D;
+            const double inv_n = 1.0 / (double)(pp + 1);
+            for (size_t j = 0; j < D; j++) {
+                float ev = (float)((double)et[j] + (double)ep[j]);
+                ed[j] = ev;
+                dec_sum[j] += ev;
+            }
+            float *vt = dec_v + t * D;
+            for (size_t j = 0; j < D; j++) vt[j] = (float)((double)C[j] + (double)dec_sum[j] * inv_n);
+            float *ut = dec_u + t * D;
+            matvec_f32(dec_w, vt, ut, D, D);
+            float *hb = h_byte + t * D;
+            for (size_t j = 0; j < D; j++) {
+                double uv = (double)ut[j];
+                double sil = uv * sigmoid_d(uv);
+                hb[j] = (float)((double)C[j] + (double)ed[j] + sil);
+            }
+        }
     }
 
     const float *ln_f = m->params + m->off_ln_f;
     const float *lm_w = m->params + m->off_lm_w;
     const float *lm_b = m->params + m->off_lm_b;
 
-    rmsnorm_fwd(x_in + S * TD, ln_f, xf, rrmsf, T, D);
+    rmsnorm_fwd(h_byte, ln_f, xf, rrmsf, T, D);
     wubu_tiled_gemm(T, V, D, xf, false, lm_w, true, logits, false, &tcfg, NULL);
+
+    const double softcap = (m->cfg.logit_softcap > 0.0f) ? (double)m->cfg.logit_softcap : 0.0;
 
     if (out_last_logits) {
         const float *lt_last = logits + (T - 1) * V;
         for (size_t v = 0; v < V; v++) {
-            out_last_logits[v] = (float)((double)lt_last[v] + (double)lm_b[v]);
+            double z = (double)lt_last[v] + (double)lm_b[v];
+            if (softcap > 0.0) z = softcap * tanh(z / softcap);
+            out_last_logits[v] = (float)z;
         }
         if (!grad_accum) {
             if (out_max_ball_norm2) *out_max_ball_norm2 = max_bn2;
-            free(buf);
+            if (attn_caches) {
+                for (size_t ss = 0; ss < S; ss++) wubu_ball_attn_cache_free(attn_caches[ss]);
+                free(attn_caches);
+            }
+            free(enc_work);
+            if (owns_buf) free(buf);
             return 0.0;
         }
     }
 
     double total_loss = 0.0;
     const double inv_T = 1.0 / (double)T;
+    double cap_u[WUBU_MODEL_VOCAB];
     for (size_t t = 0; t < T; t++) {
         float *lt = logits + t * V;
         double mx = -1e30;
         for (size_t v = 0; v < V; v++) {
             double val = (double)lt[v] + (double)lm_b[v];
+            if (softcap > 0.0) {
+                double u = tanh(val / softcap);
+                cap_u[v] = u;
+                val = softcap * u;
+            }
             lt[v] = (float)val;
             if (val > mx) mx = val;
         }
         double sum_e = 0.0;
+        float mxf = (float)mx;
         for (size_t v = 0; v < V; v++) {
-            double e = exp((double)lt[v] - mx);
-            lt[v] = (float)e;
-            sum_e += e;
+            float ef = expf(lt[v] - mxf);
+            lt[v] = ef;
+            sum_e += (double)ef;
         }
         uint8_t tgt = tokens[t + 1];
+        double lse = mx + log(sum_e > 1e-30 ? sum_e : 1e-30);
+        double zl = (include_z_loss && m->cfg.z_loss > 0.0f) ? (double)m->cfg.z_loss : 0.0;
+        if (zl > 0.0) total_loss += zl * lse * lse;
         double inv_s = 1.0 / sum_e;
         double pt = (double)lt[tgt] * inv_s;
         total_loss -= log(pt > 1e-30 ? pt : 1e-30);
         if (grad_accum) {
             for (size_t v = 0; v < V; v++) {
                 double p = (double)lt[v] * inv_s;
-                double g = (p - ((v == (size_t)tgt) ? 1.0 : 0.0)) * inv_T;
+                double g = (p - ((v == (size_t)tgt) ? 1.0 : 0.0) + 2.0 * zl * lse * p) * inv_T;
+                if (softcap > 0.0) g *= (1.0 - cap_u[v] * cap_u[v]);
                 lt[v] = (float)g;
                 grad_accum[m->off_lm_b + v] += g;
             }
@@ -722,20 +1925,282 @@ static double seq_forward_backward_impl(const WuBuModel *m,
     }
 
     if (out_max_ball_norm2) *out_max_ball_norm2 = max_bn2;
-    if (!grad_accum) {
-        free(buf);
-        return total_loss * inv_T + conf_reg_loss;
+
+
+    /* ---- Multi-Token Prediction forward loss (when enabled) ---- */
+    double mtp_loss = 0.0;
+    float *mtp_buf = NULL;
+    float *m_hm_all = NULL, *m_hn = NULL, *m_cat = NULL, *m_z = NULL, *m_hm = NULL;
+    float *m_logits = NULL, *m_rrms = NULL, *m_dhm = NULL, *m_dz = NULL;
+    float *m_dcat = NULL, *m_dhn = NULL, *m_dhcarry = NULL, *m_dw = NULL;
+    const double mtp_scale = mtp_on ? ((double)m->cfg.mtp_weight / (double)n_mtp_active) : 0.0;
+
+    if (mtp_on) {
+        const size_t heads = (size_t)Kmtp - 1u;
+        const size_t m_w = (V * D > 2u * D * D) ? (V * D) : (2u * D * D);
+        size_t mfloats = heads * TD + TD + 2u * TD + TD + TD + TV + T +
+                         5u * TD + 2u * TD + m_w + 16u;
+        mtp_buf = (float *)malloc(mfloats * sizeof(float));
+        if (!mtp_buf) {
+            free(enc_work);
+            if (attn_caches) {
+                for (size_t ss = 0; ss < S; ss++) wubu_ball_attn_cache_free(attn_caches[ss]);
+                free(attn_caches);
+            }
+            if (owns_buf) free(buf);
+            return 0.0;
+        }
+        size_t mp = 0;
+        m_hm_all  = mtp_buf + mp; mp += heads * TD;
+        m_hn      = mtp_buf + mp; mp += TD;
+        m_cat     = mtp_buf + mp; mp += 2u * TD;
+        m_z       = mtp_buf + mp; mp += TD;
+        m_hm      = mtp_buf + mp; mp += TD;
+        m_logits  = mtp_buf + mp; mp += TV;
+        m_rrms    = mtp_buf + mp; mp += T;
+        m_dhm     = mtp_buf + mp; mp += TD;
+        m_dz      = mtp_buf + mp; mp += TD;
+        m_dcat    = mtp_buf + mp; mp += 2u * TD;
+        m_dhn     = mtp_buf + mp; mp += TD;
+        m_dhcarry = mtp_buf + mp; mp += TD;
+        m_dw      = mtp_buf + mp; mp += m_w;
+        (void)mp;
+
+        const float *emb = m->params + m->off_emb;
+        for (uint32_t k = 0; k + 1u < Kmtp; k++) {
+            const size_t Tk = T - (size_t)(k + 1u);
+            const float *hp = m->params + m->off_mtp + (size_t)k * m->mtp_stride;
+            const float *h_ln     = hp + m->mo_ln;
+            const float *h_w_proj = hp + m->mo_w_proj;
+            const float *h_w_head = hp + m->mo_w_head;
+            const float *h_bias   = hp + m->mo_bias;
+            const float *h_in = (k == 0) ? xf : (m_hm_all + (size_t)(k - 1u) * TD);
+
+            rmsnorm_fwd(h_in, h_ln, m_hn, m_rrms, Tk, D);
+            for (size_t t = 0; t < Tk; t++) {
+                memcpy(m_cat + t * 2u * D, m_hn + t * D, D * sizeof(float));
+                memcpy(m_cat + t * 2u * D + D,
+                       emb + (size_t)tokens[t + k + 1u] * D, D * sizeof(float));
+            }
+            wubu_tiled_gemm(Tk, D, 2u * D, m_cat, false, h_w_proj, true, m_z, false, &tcfg, NULL);
+            for (size_t i = 0; i < Tk * D; i++) {
+                double zv = (double)m_z[i];
+                m_hm[i] = (float)(zv * sigmoid_d(zv));
+            }
+            memcpy(m_hm_all + (size_t)k * TD, m_hm, Tk * D * sizeof(float));
+            wubu_tiled_gemm(Tk, V, D, m_hm, false, h_w_head, true, m_logits, false, &tcfg, NULL);
+            double lk = 0.0;
+            for (size_t t = 0; t < Tk; t++) {
+                float *lt = m_logits + t * V;
+                double mx = -1e30;
+                for (size_t v = 0; v < V; v++) {
+                    double val = (double)lt[v] + (double)h_bias[v];
+                    lt[v] = (float)val;
+                    if (val > mx) mx = val;
+                }
+                double sum_e = 0.0;
+                for (size_t v = 0; v < V; v++) {
+                    double e = exp((double)lt[v] - mx);
+                    lt[v] = (float)e;
+                    sum_e += e;
+                }
+                uint8_t tgt = tokens[t + k + 2u];
+                double pt = (double)lt[tgt] / sum_e;
+                lk -= log(pt > 1e-30 ? pt : 1e-30);
+            }
+            mtp_loss += lk / (double)Tk;
+        }
+        mtp_loss *= mtp_scale;
     }
 
+    double total_all = total_loss * inv_T + conf_reg_loss + mtp_loss;
+    if (!grad_accum) {
+        free(mtp_buf);
+        free(enc_work);
+        if (attn_caches) {
+            for (size_t ss = 0; ss < S; ss++) wubu_ball_attn_cache_free(attn_caches[ss]);
+            free(attn_caches);
+        }
+        if (owns_buf) free(buf);
+        return total_all;
+    }
+
+    /* ---- Backward: LM head + main CE -> d_xf ---- */
     wubu_tiled_gemm(V, D, T, logits, true, xf, false, dw_tmp, false, &tcfg, NULL);
     accum_f32_to_f64(grad_accum + m->off_lm_w, dw_tmp, V * D);
-    wubu_tiled_gemm(T, D, V, logits, false, lm_w, false, dt1, false, &tcfg, NULL);
-    memset(dx, 0, TD * sizeof(float));
-    rmsnorm_bwd(x_in + S * TD, ln_f, rrmsf, dt1, dx, grad_accum + m->off_ln_f, T, D);
+    /* d_xf lives in `dx_byte` temporarily (T*D) */
+    wubu_tiled_gemm(T, D, V, logits, false, lm_w, false, dx_byte, false, &tcfg, NULL);
 
-    memset(dx_prelude, 0, TD * sizeof(float));
+    /* ---- Backward: MTP heads -> accumulate into d_xf (dx_byte) & grads ---- */
+    if (mtp_on) {
+        const float *emb = m->params + m->off_emb;
+        memset(m_dhcarry, 0, TD * sizeof(float));
+        for (size_t kk = (size_t)n_mtp_active; kk-- > 0; ) {
+            const uint32_t k = (uint32_t)kk;
+            const size_t Tk = T - (size_t)(k + 1u);
+            const float *hp = m->params + m->off_mtp + (size_t)k * m->mtp_stride;
+            double *ghp = grad_accum + m->off_mtp + (size_t)k * m->mtp_stride;
+            const float *h_ln     = hp + m->mo_ln;
+            const float *h_w_proj = hp + m->mo_w_proj;
+            const float *h_w_head = hp + m->mo_w_head;
+            const float *h_bias   = hp + m->mo_bias;
+            const float *h_in = (k == 0) ? xf : (m_hm_all + (size_t)(k - 1u) * TD);
 
-    for (size_t ss = S; ss-- > 0; ) {
+            rmsnorm_fwd(h_in, h_ln, m_hn, m_rrms, Tk, D);
+            for (size_t t = 0; t < Tk; t++) {
+                memcpy(m_cat + t * 2u * D, m_hn + t * D, D * sizeof(float));
+                memcpy(m_cat + t * 2u * D + D,
+                       emb + (size_t)tokens[t + k + 1u] * D, D * sizeof(float));
+            }
+            wubu_tiled_gemm(Tk, D, 2u * D, m_cat, false, h_w_proj, true, m_z, false, &tcfg, NULL);
+            for (size_t i = 0; i < Tk * D; i++) {
+                double zv = (double)m_z[i];
+                m_hm[i] = (float)(zv * sigmoid_d(zv));
+            }
+            wubu_tiled_gemm(Tk, V, D, m_hm, false, h_w_head, true, m_logits, false, &tcfg, NULL);
+
+            const double gscale = mtp_scale / (double)Tk;
+            for (size_t t = 0; t < Tk; t++) {
+                float *lt = m_logits + t * V;
+                double mx = -1e30;
+                for (size_t v = 0; v < V; v++) {
+                    double val = (double)lt[v] + (double)h_bias[v];
+                    lt[v] = (float)val;
+                    if (val > mx) mx = val;
+                }
+                double sum_e = 0.0;
+                for (size_t v = 0; v < V; v++) {
+                    double e = exp((double)lt[v] - mx);
+                    lt[v] = (float)e;
+                    sum_e += e;
+                }
+                uint8_t tgt = tokens[t + k + 2u];
+                double inv_s = 1.0 / sum_e;
+                for (size_t v = 0; v < V; v++) {
+                    double p = (double)lt[v] * inv_s;
+                    double g = (p - ((v == (size_t)tgt) ? 1.0 : 0.0)) * gscale;
+                    lt[v] = (float)g;
+                    ghp[m->mo_bias + v] += g;
+                }
+            }
+            wubu_tiled_gemm(V, D, Tk, m_logits, true, m_hm, false, m_dw, false, &tcfg, NULL);
+            accum_f32_to_f64(ghp + m->mo_w_head, m_dw, V * D);
+            wubu_tiled_gemm(Tk, D, V, m_logits, false, h_w_head, false, m_dhm, false, &tcfg, NULL);
+            if (k + 2u < Kmtp) {
+                const size_t Tnext = T - (size_t)(k + 2u);
+                for (size_t i = 0; i < Tnext * D; i++) m_dhm[i] += m_dhcarry[i];
+            }
+            for (size_t i = 0; i < Tk * D; i++) {
+                double zv = (double)m_z[i];
+                double sg = sigmoid_d(zv);
+                double sil = zv * sg;
+                double dsil = sg + zv * sg * (1.0 - sg);
+                (void)sil;
+                m_dz[i] = m_dhm[i] * (float)dsil;
+            }
+            wubu_tiled_gemm(D, 2u * D, Tk, m_dz, true, m_cat, false, m_dw, false, &tcfg, NULL);
+            accum_f32_to_f64(ghp + m->mo_w_proj, m_dw, D * 2u * D);
+            wubu_tiled_gemm(Tk, 2u * D, D, m_dz, false, h_w_proj, false, m_dcat, false, &tcfg, NULL);
+            for (size_t t = 0; t < Tk; t++) {
+                const float *dc = m_dcat + t * 2u * D;
+                memcpy(m_dhn + t * D, dc, D * sizeof(float));
+                double *ge = grad_accum + m->off_emb + (size_t)tokens[t + k + 1u] * D;
+                for (size_t j = 0; j < D; j++) ge[j] += (double)dc[D + j];
+            }
+            memset(m_dhm, 0, Tk * D * sizeof(float));
+            rmsnorm_bwd(h_in, h_ln, m_rrms, m_dhn, m_dhm, ghp + m->mo_ln, Tk, D);
+            if (k == 0) {
+                for (size_t i = 0; i < Tk * D; i++) dx_byte[i] += m_dhm[i];
+            } else {
+                memcpy(m_dhcarry, m_dhm, Tk * D * sizeof(float));
+            }
+        }
+    }
+
+    /* ---- Backward: ln_f + unnesting decoder / backbone ---- */
+    memset(dx_hb, 0, TD * sizeof(float));
+    rmsnorm_bwd(h_byte, ln_f, rrmsf, dx_byte, dx_hb, grad_accum + m->off_ln_f, T, D);
+    if (!patch_mode) dx_bk = dx_hb;
+
+    if (patch_mode) {
+        /* Decoder backward: dx_byte (d_h_byte) -> dC -> dO (dx_bk) + decoder/emb grads */
+        double *d_e_dec = (double *)calloc(TD, sizeof(double));
+        double *dC = (double *)calloc(M * D, sizeof(double));
+        if (!d_e_dec || !dC) {
+            free(d_e_dec);
+            free(dC);
+            free(mtp_buf);
+            free(enc_work);
+            if (attn_caches) {
+                for (size_t ss = 0; ss < S; ss++) wubu_ball_attn_cache_free(attn_caches[ss]);
+                free(attn_caches);
+            }
+            if (owns_buf) free(buf);
+            return 0.0;
+        }
+        const float *dec_w   = m->params + m->off_patch_dec_w_out;
+        /* u_dec already stored in dec_u; v in dec_v; e_dec in dec_e */
+        for (size_t t = 0; t < T; t++) {
+            const size_t mm = t / P;
+            const size_t pp = t % P;
+            const float *dh = dx_hb + t * D;
+            const float *ut = dec_u + t * D;
+            const float *vt = dec_v + t * D;
+            double *ded = d_e_dec + t * D;
+            double *dCm = dC + mm * D;
+            double du[512];
+            for (size_t j = 0; j < D; j++) {
+                double d = (double)dh[j];
+                ded[j] += d;
+                dCm[j] += d;
+                double uv = (double)ut[j];
+                double sg = sigmoid_d(uv);
+                du[j] = d * (sg + uv * sg * (1.0 - sg));
+            }
+            for (size_t r = 0; r < D; r++) {
+                double dur = du[r];
+                double *gwr = grad_accum + m->off_patch_dec_w_out + r * D;
+                for (size_t c = 0; c < D; c++) gwr[c] += dur * (double)vt[c];
+            }
+            double dv[512];
+            for (size_t c = 0; c < D; c++) {
+                double s = 0.0;
+                for (size_t r = 0; r < D; r++) s += (double)dec_w[r * D + c] * du[r];
+                dv[c] = s;
+                dCm[c] += s;
+            }
+            double inv_n = 1.0 / (double)(pp + 1);
+            for (size_t q = 0; q <= pp; q++) {
+                double *deq = d_e_dec + (mm * P + q) * D;
+                for (size_t c = 0; c < D; c++) deq[c] += dv[c] * inv_n;
+            }
+        }
+        for (size_t t = 0; t < T; t++) {
+            const size_t pp = t % P;
+            double *de = d_e_dec + t * D;
+            double *gpos = grad_accum + m->off_patch_dec_pos + pp * D;
+            double *ge   = grad_accum + m->off_emb + (size_t)tokens[t] * D;
+            for (size_t j = 0; j < D; j++) {
+                gpos[j] += de[j];
+                ge[j]   += de[j];
+            }
+        }
+        /* dO[m] = dC[m+1] */
+        for (size_t mm = 0; mm < TB; mm++) {
+            const double *dCn = dC + (mm + 1) * D;
+            float *dOm = dx_bk + mm * D;
+            for (size_t j = 0; j < D; j++) dOm[j] = (float)dCn[j];
+        }
+        free(d_e_dec);
+        free(dC);
+    }
+
+    /* ---- Backward: outer WuBu backbone ---- */
+    memset(dx_pre, 0, TDb * sizeof(float));
+
+    memset(dx_pre, 0, TDb * sizeof(float));
+
+    for (size_t ss = S; TB > 0u && ss-- > 0; ) {
         const size_t s = ss;
         const size_t l = (size_t)phys_layer[s];
         const float *lp = m->params + m->off_layers + l * m->layer_stride;
@@ -754,53 +2219,72 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         const float *w_up    = lp + m->lo_w_up;
         const float *w_down  = lp + m->lo_w_down;
 
-        const float *xl      = x_in   + s * TD;
-        const float *xn1_l   = xn1    + s * TD;
-        const float *rrms1_l = rrms1  + s * T;
-        const float *cz_l    = cz_all + s * TD;
-        const float *xc_l    = xc_all + s * TD;
-        const float *u_l     = u_all  + s * TD;
-        const float *a_l     = a_all  + s * TD;
-        const float *h_l     = h_all  + s * TD;
-        const float *x1_l    = x1_all + s * TD;
-        const float *xn2_l   = xn2    + s * TD;
-        const float *rrms2_l = rrms2  + s * T;
-        const float *g_l     = g_all  + s * TF;
-        const float *up_l    = up_all + s * TF;
-        const float *m_l     = m_all  + s * TF;
+        const float *xl      = x_bk   + s * TDb;
+        const float *xn1_l   = xn1    + s * TDb;
+        const float *rrms1_l = rrms1  + s * TB;
+        const float *cz_l    = cz_all + s * TDb;
+        const float *xc_l    = xc_all + s * TDb;
+        const float *u_l     = u_all  + s * TDb;
+        const float *a_l     = a_all  + s * TDb;
+        const float *h_l     = h_all  + s * TDb;
+        const float *x1_l    = x1_all + s * TDb;
+        const float *xn2_l   = xn2    + s * TDb;
+        const float *rrms2_l = rrms2  + s * TB;
+        const float *g_l     = g_all  + s * TFb;
+        const float *up_l    = up_all + s * TFb;
+        const float *m_l     = m_all  + s * TFb;
 
-        wubu_tiled_gemm(D, F, T, dx, true, m_l, false, dw_tmp, false, &tcfg, NULL);
+        float *dx = dx_bk;
+        float *dt1 = dt1_bk;
+        float *dt2 = dt2_bk;
+        float *dt3 = dt3_bk;
+
+        wubu_tiled_gemm(D, F, TB, dx, true, m_l, false, dw_tmp, false, &tcfg, NULL);
         accum_f32_to_f64(glp + m->lo_w_down, dw_tmp, D * F);
-        wubu_tiled_gemm(T, F, D, dx, false, w_down, false, df1, false, &tcfg, NULL);
+        wubu_tiled_gemm(TB, F, D, dx, false, w_down, false, df1_bk, false, &tcfg, NULL);
 
-        for (size_t i = 0; i < TF; i++) {
-            double dm  = (double)df1[i];
+        for (size_t i = 0; i < TFb; i++) {
+            double dm  = (double)df1_bk[i];
             double gv  = (double)g_l[i];
             double uv  = (double)up_l[i];
             double sg  = sigmoid_d(gv);
             double sl  = gv * sg;
             double dsl = sg + gv * sg * (1.0 - sg);
-            df2[i] = (float)(dm * sl);
-            df1[i] = (float)(dm * uv * dsl);
+            df2_bk[i] = (float)(dm * sl);
+            df1_bk[i] = (float)(dm * uv * dsl);
         }
 
-        wubu_tiled_gemm(F, D, T, df1, true, xn2_l, false, dw_tmp, false, &tcfg, NULL);
+        wubu_tiled_gemm(F, D, TB, df1_bk, true, xn2_l, false, dw_tmp, false, &tcfg, NULL);
         accum_f32_to_f64(glp + m->lo_w_gate, dw_tmp, F * D);
-        wubu_tiled_gemm(F, D, T, df2, true, xn2_l, false, dw_tmp, false, &tcfg, NULL);
+        wubu_tiled_gemm(F, D, TB, df2_bk, true, xn2_l, false, dw_tmp, false, &tcfg, NULL);
         accum_f32_to_f64(glp + m->lo_w_up, dw_tmp, F * D);
 
-        wubu_tiled_gemm(T, D, F, df1, false, w_gate, false, dt1, false, &tcfg, NULL);
-        wubu_tiled_gemm(T, D, F, df2, false, w_up,   false, dt1, true,  &tcfg, NULL);
-        rmsnorm_bwd(x1_l, ln2, rrms2_l, dt1, dx, glp + m->lo_ln2, T, D);
+        wubu_tiled_gemm(TB, D, F, df1_bk, false, w_gate, false, dt1, false, &tcfg, NULL);
+        wubu_tiled_gemm(TB, D, F, df2_bk, false, w_up,   false, dt1, true,  &tcfg, NULL);
+        rmsnorm_bwd(x1_l, ln2, rrms2_l, dt1, dx, glp + m->lo_ln2, TB, D);
+
+        if (attn_on && attn_caches && attn_caches[s]) {
+            WuBuBallAttnCfg acfg;
+            fill_attn_cfg(&acfg, &m->cfg);
+            memcpy(dt2, dx, TDb * sizeof(float));
+            wubu_ball_attn_backward(&acfg, attn_caches[s], dt2, TB, dx,
+                                    lp + m->lo_w_q, lp + m->lo_w_k,
+                                    lp + m->lo_w_v, lp + m->lo_w_o,
+                                    glp + m->lo_ln_attn,
+                                    glp + m->lo_w_q, glp + m->lo_w_k,
+                                    glp + m->lo_w_v, glp + m->lo_w_o,
+                                    glp + m->lo_alpha_c_attn,
+                                    glp + m->lo_log_beta_attn);
+        }
 
         double d_c = 0.0;
         if (euc) {
-            wubu_tiled_gemm(D, D, T, dx, true, h_l, false, dw_tmp, false, &tcfg, NULL);
+            wubu_tiled_gemm(D, D, TB, dx, true, h_l, false, dw_tmp, false, &tcfg, NULL);
             accum_f32_to_f64(glp + m->lo_w_out, dw_tmp, D * D);
-            wubu_tiled_gemm(T, D, D, dx, false, w_out, false, dt1, false, &tcfg, NULL);
+            wubu_tiled_gemm(TB, D, D, dx, false, w_out, false, dt1, false, &tcfg, NULL);
         } else {
             /* Recompute y_l in dt2 for dW_out = dx^T * y_l, then backprop dy -> dh_out in dt1 */
-            for (size_t t = 0; t < T; t++) {
+            for (size_t t = 0; t < TB; t++) {
                 const float *ht = h_l + t * D;
                 float *yt = dt2 + t * D;
                 for (size_t h = 0; h < H; h++) {
@@ -811,10 +2295,10 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                     for (size_t j = 0; j < DH; j++) yt[base + j] = (float)(f * (double)ht[base + j]);
                 }
             }
-            wubu_tiled_gemm(D, D, T, dx, true, dt2, false, dw_tmp, false, &tcfg, NULL);
+            wubu_tiled_gemm(D, D, TB, dx, true, dt2, false, dw_tmp, false, &tcfg, NULL);
             accum_f32_to_f64(glp + m->lo_w_out, dw_tmp, D * D);
-            wubu_tiled_gemm(T, D, D, dx, false, w_out, false, dt1, false, &tcfg, NULL);
-            for (size_t t = 0; t < T; t++) {
+            wubu_tiled_gemm(TB, D, D, dx, false, w_out, false, dt1, false, &tcfg, NULL);
+            for (size_t t = 0; t < TB; t++) {
                 const float *ht = h_l + t * D;
                 float *dyt = dt1 + t * D;
                 for (size_t h = 0; h < H; h++) {
@@ -844,7 +2328,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         double dh_next[512];
         memset(dh_next, 0, D * sizeof(double));
 
-        for (size_t tt = T; tt-- > 0; ) {
+        for (size_t tt = TB; tt-- > 0; ) {
             const size_t t = tt;
             const float *prev_t = (t > 0) ? (h_l + (t - 1) * D) : NULL;
             const float *ut     = u_l + t * D;
@@ -909,10 +2393,10 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                     for (size_t j = 0; j < DH; j++) {
                         w_vec[j] = one_m_r * ((double)ut[base + j] * inv_us);
                     }
-                    wubu_exp_map_zero(c, w_vec, q_vec, DH);
+                    fast_exp_map_zero_sc(sqrt_c, w_vec, q_vec, DH);
                     double dc_mob = 0.0, dc_exp = 0.0;
-                    wubu_mobius_add_bwd(c, p_vec, q_vec, dht, dp_vec, dq_vec, &dc_mob, DH);
-                    wubu_exp_map_zero_bwd(c, w_vec, dq_vec, dw_vec, &dc_exp, DH);
+                    fast_mobius_add_bwd(c, p_vec, q_vec, dht, dp_vec, dq_vec, &dc_mob, DH);
+                    fast_exp_map_zero_bwd_sc(sqrt_c, w_vec, dq_vec, dw_vec, &dc_exp, DH);
                     d_c += dc_mob + dc_exp;
 
                     /* Backward through Mobius scalar multiplication p = r (*)c prev_t */
@@ -941,7 +2425,6 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                         for (size_t j = 0; j < DH; j++) dh_next[base + j] = 0.0;
                     }
 
-                    /* Backward through w_j = (1 - r) * u_j * inv_us */
                     double du_eff[32];
                     double dot_ue = 0.0;
                     for (size_t j = 0; j < DH; j++) {
@@ -967,17 +2450,29 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         }
         if (!euc) glp[m->lo_alpha_c] += d_c * sigmoid_d(alpha);
 
-        wubu_tiled_gemm(D, D, T, dt2, true, xc_l, false, dw_tmp, false, &tcfg, NULL);
+        rope_rotate_inplace(dt2, TB, H, DH, 0u, m->cfg.rope_base, m->cfg.ctx_scale, true);
+        wubu_tiled_gemm(D, D, TB, dt2, true, xc_l, false, dw_tmp, false, &tcfg, NULL);
         accum_f32_to_f64(glp + m->lo_w_in, dw_tmp, D * D);
-        wubu_tiled_gemm(D, D, T, dt3, true, xc_l, false, dw_tmp, false, &tcfg, NULL);
+        wubu_tiled_gemm(D, D, TB, dt3, true, xc_l, false, dw_tmp, false, &tcfg, NULL);
         accum_f32_to_f64(glp + m->lo_w_decay, dw_tmp, D * D);
 
-        wubu_tiled_gemm(T, D, D, dt2, false, w_in,    false, dt1, false, &tcfg, NULL);
-        wubu_tiled_gemm(T, D, D, dt3, false, w_decay, false, dt1, true,  &tcfg, NULL);
+        wubu_tiled_gemm(TB, D, D, dt2, false, w_in,    false, dt1, false, &tcfg, NULL);
+        wubu_tiled_gemm(TB, D, D, dt3, false, w_decay, false, dt1, true,  &tcfg, NULL);
+
+        if (delta_on) {
+            delta_block_backward(m, l, xc_l, dx, TB,
+                                 d_kraw  + s * TB * DR,
+                                 d_qraw  + s * TB * DR,
+                                 d_v     + s * TB * DR,
+                                 d_alpha + s * TB * H,
+                                 d_beta  + s * TB * H,
+                                 d_state + s * TB * H * R * R,
+                                 dt1, glp, d_tmp_o, &tcfg);
+        }
 
         /* Backward through depthwise causal Conv1d (K=4) + residual SiLU: dt1 (dxc) -> dt2 (dxn1) */
-        memset(dt2, 0, TD * sizeof(float));
-        for (size_t t = 0; t < T; t++) {
+        memset(dt2, 0, TDb * sizeof(float));
+        for (size_t t = 0; t < TB; t++) {
             const float *dxct = dt1 + t * D;
             const float *czt  = cz_l + t * D;
             float *dxn_t      = dt2 + t * D;
@@ -998,32 +2493,49 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 }
             }
         }
-        rmsnorm_bwd(xl, ln1, rrms1_l, dt2, dx, glp + m->lo_ln1, T, D);
+        rmsnorm_bwd(xl, ln1, rrms1_l, dt2, dx, glp + m->lo_ln1, TB, D);
 
         /* Injection backward (through z -> unit RMSNorm) then prelude accumulation. */
         if (s == prelude_slot) {
-            for (size_t i = 0; i < TD; i++) dx[i] += dx_prelude[i];
+            for (size_t i = 0; i < TDb; i++) dx[i] += dx_pre[i];
         }
         if (do_inject[s]) {
             const size_t ii = inj_idx[s];
-            const float *z  = inj_z  + ii * TD;
-            const float *rr = inj_rr + ii * T;
-            rmsnorm_unit_bwd(z, rr, dx, dt1, T, D);
-            for (size_t i = 0; i < TD; i++) {
-                dx_prelude[i] += (float)((double)m->cfg.loop_alpha * (double)dt1[i]);
+            const float *z  = inj_z  + ii * TDb;
+            const float *rr = inj_rr + ii * TB;
+            rmsnorm_unit_bwd(z, rr, dx, dt1, TB, D);
+            for (size_t i = 0; i < TDb; i++) {
+                dx_pre[i] += (float)((double)m->cfg.loop_alpha * (double)dt1[i]);
                 dx[i] = dt1[i];
             }
         }
     }
 
-    for (size_t t = 0; t < T; t++) {
-        double *ge = grad_accum + m->off_emb + (size_t)tokens[t] * D;
-        const float *dxt = dx + t * D;
-        for (size_t j = 0; j < D; j++) ge[j] += (double)dxt[j];
+    if (patch_mode) {
+        double *dp = (double *)malloc(D * sizeof(double));
+        if (dp) {
+            for (size_t mm = 0; mm < TB; mm++) {
+                for (size_t j = 0; j < D; j++) dp[j] = (double)dx_bk[mm * D + j];
+                patch_inner_backward(m, tokens + mm * P, P, dp, enc_work, grad_accum);
+            }
+            free(dp);
+        }
+    } else {
+        for (size_t t = 0; t < TB; t++) {
+            double *ge = grad_accum + m->off_emb + (size_t)tokens[t] * D;
+            const float *dxt = dx_bk + t * D;
+            for (size_t j = 0; j < D; j++) ge[j] += (double)dxt[j];
+        }
     }
 
-    free(buf);
-    return total_loss * inv_T + conf_reg_loss;
+    if (attn_caches) {
+        for (size_t ss = 0; ss < S; ss++) wubu_ball_attn_cache_free(attn_caches[ss]);
+        free(attn_caches);
+    }
+    free(mtp_buf);
+    free(enc_work);
+    if (owns_buf) free(buf);
+    return total_all;
 }
 
 double wubu_seq_forward_backward(const WuBuModel *m,
@@ -1035,7 +2547,7 @@ double wubu_seq_forward_backward(const WuBuModel *m,
     return seq_forward_backward_impl(m, tokens, seq_len,
                                      effective_loops(&m->cfg),
                                      grad_accum, (double)m->cfg.lambda_conf,
-                                     out_max_ball_norm2, NULL);
+                                     out_max_ball_norm2, NULL, NULL, NULL, true, true);
 }
 
 double wubu_seq_forward_backward_loops(const WuBuModel *m,
@@ -1050,7 +2562,7 @@ double wubu_seq_forward_backward_loops(const WuBuModel *m,
                                                            : active_loops);
     return seq_forward_backward_impl(m, tokens, seq_len, k,
                                      grad_accum, (double)m->cfg.lambda_conf,
-                                     out_max_ball_norm2, NULL);
+                                     out_max_ball_norm2, NULL, NULL, NULL, true, true);
 }
 
 int wubu_seq_logits(const WuBuModel *m,
@@ -1064,7 +2576,7 @@ int wubu_seq_logits(const WuBuModel *m,
                      : (active_loops > WUBU_MODEL_MAX_LOOPS ? WUBU_MODEL_MAX_LOOPS
                                                            : active_loops);
     (void)seq_forward_backward_impl(m, tokens, seq_len, k,
-                                    NULL, 0.0, NULL, out_logits_256);
+                                    NULL, 0.0, NULL, out_logits_256, NULL, NULL, false, false);
     return 0;
 }
 
@@ -1087,13 +2599,16 @@ int wubu_eval_bytes(const WuBuModel *m,
     double t0 = now_sec();
     double loss_sum = 0.0;
     double max_bn2 = 0.0;
+    float *eval_scratch = NULL;
+    size_t eval_scratch_cap = 0u;
     for (size_t i = 0; i < n_seqs; i++) {
         size_t off = i * stride;
         if (off + T >= data_len) off = data_len - T - 1u;
         double bn2 = 0.0;
         loss_sum += seq_forward_backward_impl(m, data + off, T,
                                               effective_loops(&m->cfg),
-                                              NULL, 0.0, &bn2, NULL);
+                                              NULL, 0.0, &bn2, NULL,
+                                              &eval_scratch, &eval_scratch_cap, false, false);
         if (bn2 > max_bn2) max_bn2 = bn2;
     }
     double dt = now_sec() - t0;
@@ -1104,6 +2619,7 @@ int wubu_eval_bytes(const WuBuModel *m,
     out->tokens_evaluated = n_seqs * T;
     out->eval_tok_per_sec = (dt > 1e-9) ? ((double)out->tokens_evaluated / dt) : 0.0;
     out->max_ball_norm2   = max_bn2;
+    free(eval_scratch);
     return 0;
 }
 
@@ -1113,9 +2629,12 @@ typedef struct {
     const uint8_t       *train_data;
     size_t               train_len;
     int                  batch_size;
+    int                  batch_offset;
     uint64_t             step_seed;
     uint32_t             active_loops;
     double               max_bn2_per_worker[64];
+    float              **worker_scratch;
+    size_t              *worker_scratch_cap;
 } HiveTrainCtx;
 
 static void hive_model_worker(int worker_rank,
@@ -1136,13 +2655,16 @@ static void hive_model_worker(int worker_rank,
     size_t count = 0;
 
     for (int b = worker_rank; b < ctx->batch_size; b += active_workers) {
-        uint64_t s = ctx->step_seed ^ ((uint64_t)(b + 1) * 0x9E3779B97F4A7C15ULL);
+        uint64_t s = ctx->step_seed ^ ((uint64_t)(ctx->batch_offset + b + 1) * 0x9E3779B97F4A7C15ULL);
         size_t off = (max_off > 0) ? (size_t)(rng_next(&s) % max_off) : 0;
         double bn2 = 0.0;
-        loss_sum += wubu_seq_forward_backward_loops(ctx->model,
-                                                         ctx->train_data + off,
-                                                         T, ctx->active_loops,
-                                                         local_grad, &bn2);
+        float **sbuf = (ctx->worker_scratch && worker_rank >= 0 && worker_rank < 64) ? &ctx->worker_scratch[worker_rank] : NULL;
+        size_t *scap = (ctx->worker_scratch_cap && worker_rank >= 0 && worker_rank < 64) ? &ctx->worker_scratch_cap[worker_rank] : NULL;
+        loss_sum += seq_forward_backward_impl(ctx->model,
+                                              ctx->train_data + off,
+                                              T, ctx->active_loops,
+                                              local_grad, (double)ctx->model->cfg.lambda_conf,
+                                              &bn2, NULL, sbuf, scap, true, true);
         if (bn2 > max_bn2) max_bn2 = bn2;
         count++;
     }
@@ -1152,23 +2674,65 @@ static void hive_model_worker(int worker_rank,
     *local_samples_out = count;
 }
 
-static bool param_has_weight_decay(const WuBuModel *m, size_t idx)
+static const char *const k_muon_matrix_names[6] = {
+    "w_in", "w_decay", "w_out", "w_gate", "w_up", "w_down"
+};
+
+static double compute_step_lr(int step, const WuBuTrainConfig *tcfg, const WuBuConfig *cfg)
 {
-    if (idx < m->off_layers) return false;
-    if (idx >= m->off_ln_f && idx < m->off_lm_w) return false;
-    if (idx >= m->off_lm_b) return false;
-    if (idx >= m->off_layers && idx < m->off_ln_f) {
-        size_t rel = (idx - m->off_layers) % m->layer_stride;
-        if (rel < m->lo_w_in) return false;
-        if (rel >= m->lo_b_decay && rel < m->lo_w_out) return false;
-        if (rel >= m->lo_alpha_c && rel < m->lo_w_gate) return false;
+    (void)cfg;
+    if (tcfg->lr_schedule == WUBU_LR_WSD || tcfg->anneal_only) {
+        return wubu_lr_wsd(step, tcfg->steps, tcfg->warmup_frac, tcfg->decay_frac,
+                           tcfg->lr_max, tcfg->min_lr_ratio, tcfg->anneal_only);
     }
-    return true;
+    return wubu_lr_warmup_cosine(step, tcfg->warmup_steps, tcfg->steps, tcfg->lr_max, tcfg->lr_min);
 }
 
-static void apply_adamw_update(WuBuModel *m, double *grad, WuBuHoloGrad *holo_c,
-                               double lr, double weight_decay, double grad_clip,
-                               double hclip_riem, uint64_t tokens_in_step, double step_loss)
+static size_t muon_matrix_offset(const WuBuModel *m, size_t layer, int which)
+{
+    const size_t base = m->off_layers + layer * m->layer_stride;
+    switch (which) {
+        case 0: return base + m->lo_w_in;
+        case 1: return base + m->lo_w_decay;
+        case 2: return base + m->lo_w_out;
+        case 3: return base + m->lo_w_gate;
+        case 4: return base + m->lo_w_up;
+        default: return base + m->lo_w_down;
+    }
+}
+
+static void muon_matrix_dims(const WuBuModel *m, int which, size_t *rows, size_t *cols)
+{
+    const size_t D = m->cfg.d_model;
+    const size_t F = m->cfg.d_ff;
+    switch (which) {
+        case 0: case 1: case 2: *rows = D; *cols = D; break;
+        case 3: case 4:         *rows = F; *cols = D; break;
+        default:                *rows = D; *cols = F; break;
+    }
+}
+
+static bool is_muon_2d_param(const WuBuModel *m, size_t idx)
+{
+    if (idx < m->off_layers || idx >= m->off_ln_f || m->layer_stride == 0u) return false;
+    size_t l = (idx - m->off_layers) / m->layer_stride;
+    if (l >= m->cfg.n_layers) return false;
+    size_t rel = (idx - m->off_layers) % m->layer_stride;
+    size_t D = m->cfg.d_model;
+    size_t F = m->cfg.d_ff;
+    if (rel >= m->lo_w_in    && rel < m->lo_w_in    + D * D) return true;
+    if (rel >= m->lo_w_decay && rel < m->lo_w_decay + D * D) return true;
+    if (rel >= m->lo_w_out   && rel < m->lo_w_out   + D * D) return true;
+    if (rel >= m->lo_w_gate  && rel < m->lo_w_gate  + F * D) return true;
+    if (rel >= m->lo_w_up    && rel < m->lo_w_up    + F * D) return true;
+    if (rel >= m->lo_w_down  && rel < m->lo_w_down  + D * F) return true;
+    return false;
+}
+
+static double apply_optimizer_update(WuBuModel *m, double *grad, WuBuHoloGrad *holo_c,
+                                     double lr, double weight_decay, double grad_clip,
+                                     double hclip_riem, uint64_t tokens_in_step,
+                                     double step_loss, const WuBuTrainConfig *tcfg)
 {
     const double beta1 = 0.9;
     const double beta2 = 0.95;
@@ -1195,22 +2759,93 @@ static void apply_adamw_update(WuBuModel *m, double *grad, WuBuHoloGrad *holo_c,
     m->tokens_seen += tokens_in_step;
     m->last_train_loss = step_loss;
 
-    double bc1 = 1.0 - pow(beta1, (double)m->step);
-    double bc2 = 1.0 - pow(beta2, (double)m->step);
+    const WuBuOptType opt = tcfg ? tcfg->opt_type : WUBU_OPT_ADAMW;
+    const bool use_muon = (opt == WUBU_OPT_MUON);
+
+    if (use_muon) {
+        double muon_lr = (tcfg && tcfg->muon_lr > 0.0) ? tcfg->muon_lr : (double)m->cfg.muon_lr;
+        double muon_beta = (tcfg && tcfg->muon_beta >= 0.0 && tcfg->muon_beta < 1.0)
+                           ? tcfg->muon_beta : (double)m->cfg.muon_beta;
+        int ns_steps = (tcfg && tcfg->ns_steps > 0) ? tcfg->ns_steps : (int)m->cfg.ns_steps;
+        double ns_a = (tcfg && tcfg->ns_a != 0.0) ? tcfg->ns_a : (double)m->cfg.ns_a;
+        double ns_b = (tcfg && tcfg->ns_b != 0.0) ? tcfg->ns_b : (double)m->cfg.ns_b;
+        double ns_c = (tcfg && tcfg->ns_c != 0.0) ? tcfg->ns_c : (double)m->cfg.ns_c;
+
+        if (!m->opt_muon) m->opt_muon = (float *)calloc(m->n_params, sizeof(float));
+        if (m->opt_muon) {
+            const double step_muon_lr = muon_lr * ((tcfg && tcfg->lr_max > 0.0) ? (lr / tcfg->lr_max) : 1.0);
+            const size_t D = m->cfg.d_model;
+            const size_t F = m->cfg.d_ff;
+            const size_t max_elems = (D * D > F * D) ? (D * D) : (F * D);
+            float *Gscr = (float *)malloc(max_elems * sizeof(float));
+            if (Gscr) {
+                for (size_t l = 0; l < m->cfg.n_layers; l++) {
+                    for (int k = 0; k < 6; k++) {
+                        size_t off = muon_matrix_offset(m, l, k);
+                        size_t rows = 0, cols = 0;
+                        muon_matrix_dims(m, k, &rows, &cols);
+                        size_t n = rows * cols;
+                        for (size_t i = 0; i < n; i++) {
+                            double g   = grad[off + i] * clip_scale;
+                            double buf = muon_beta * (double)m->opt_muon[off + i] + g;
+                            m->opt_muon[off + i] = (float)buf;
+                            Gscr[i] = (float)(g + muon_beta * buf);
+                        }
+                        if (wubu_newton_schulz5(Gscr, rows, cols, ns_steps,
+                                                ns_a, ns_b, ns_c, 1e-7) == 0) {
+                            double rect_scale = sqrt(fmax(1.0, (double)rows / (double)cols));
+                            double scale = step_muon_lr * rect_scale;
+                            for (size_t i = 0; i < n; i++) {
+                                double p = (double)m->params[off + i];
+                                if (weight_decay > 0.0) p *= (1.0 - lr * weight_decay);
+                                p -= scale * (double)Gscr[i];
+                                m->params[off + i] = (float)p;
+                            }
+                        }
+                    }
+                }
+                free(Gscr);
+            }
+        }
+    }
+
+    const double inv_bc1 = 1.0 / (1.0 - pow(beta1, (double)m->step));
+    const double inv_bc2 = 1.0 / (1.0 - pow(beta2, (double)m->step));
+    const double one_m_b1 = 1.0 - beta1;
+    const double one_m_b2 = 1.0 - beta2;
+    const double step_lr  = lr * inv_bc1;
+    const double wd_mul   = (weight_decay > 0.0) ? (1.0 - lr * weight_decay) : 1.0;
+    const bool do_wd      = (weight_decay > 0.0);
+    size_t rel = 0u;
 
     for (size_t i = 0; i < m->n_params; i++) {
+        const bool muon_skip = use_muon && is_muon_2d_param(m, i);
+        double p = (double)m->params[i];
+        if (do_wd) {
+            bool has_wd = false;
+            if (i >= m->off_layers && i < m->off_ln_f) {
+                has_wd = (rel >= m->lo_w_in &&
+                          !(rel >= m->lo_b_decay && rel < m->lo_w_out) &&
+                          !(rel >= m->lo_alpha_c && rel < m->lo_w_gate));
+                if (has_wd && m->cfg.attn_window > 0u) {
+                    if (rel >= m->lo_ln_attn && rel < m->lo_ln_attn + m->cfg.d_model) has_wd = false;
+                    if (rel >= m->lo_alpha_c_attn && rel < m->lo_alpha_c_attn + 1u) has_wd = false;
+                    if (rel >= m->lo_log_beta_attn && rel < m->lo_log_beta_attn + m->cfg.n_heads) has_wd = false;
+                }
+                rel++;
+                if (rel == m->layer_stride) rel = 0u;
+            } else if (i >= m->off_lm_w && i < m->off_lm_b) {
+                has_wd = true;
+            }
+            if (has_wd && !muon_skip) p *= wd_mul;
+        }
+        if (muon_skip) continue;
         double g  = grad[i] * clip_scale;
-        double mv = beta1 * (double)m->opt_m[i] + (1.0 - beta1) * g;
-        double vv = beta2 * (double)m->opt_v[i] + (1.0 - beta2) * g * g;
+        double mv = beta1 * (double)m->opt_m[i] + one_m_b1 * g;
+        double vv = beta2 * (double)m->opt_v[i] + one_m_b2 * g * g;
         m->opt_m[i] = (float)mv;
         m->opt_v[i] = (float)vv;
-        double mhat = mv / bc1;
-        double vhat = vv / bc2;
-        double p    = (double)m->params[i];
-        if (weight_decay > 0.0 && param_has_weight_decay(m, i)) {
-            p *= (1.0 - lr * weight_decay);
-        }
-        p -= lr * mhat / (sqrt(vhat) + eps);
+        p -= step_lr * mv / (sqrt(vv * inv_bc2) + eps);
         m->params[i] = (float)p;
     }
 
@@ -1221,6 +2856,50 @@ static void apply_adamw_update(WuBuModel *m, double *grad, WuBuHoloGrad *holo_c,
             if (m->params[c_idx] >  4.0f) m->params[c_idx] =  4.0f;
         }
     }
+    return gnorm;
+}
+
+
+static void update_ema_weights(WuBuModel *m, double ema_decay)
+{
+    if (!(ema_decay > 0.0 && ema_decay < 1.0)) return;
+    if (!m->ema_params) {
+        m->ema_params = (float *)malloc(m->n_params * sizeof(float));
+        if (m->ema_params) {
+            memcpy(m->ema_params, m->params, m->n_params * sizeof(float));
+            m->ema_steps = 1u;
+        }
+        return;
+    }
+    float d = (float)ema_decay;
+    float om = 1.0f - d;
+    size_t i = 0;
+#if defined(__AVX2__) && defined(__FMA__)
+    __m256 vd = _mm256_set1_ps(d);
+    __m256 vom = _mm256_set1_ps(om);
+    for (; i + 8u <= m->n_params; i += 8u) {
+        __m256 ve = _mm256_loadu_ps(m->ema_params + i);
+        __m256 vp = _mm256_loadu_ps(m->params + i);
+        _mm256_storeu_ps(m->ema_params + i, _mm256_fmadd_ps(vd, ve, _mm256_mul_ps(vom, vp)));
+    }
+#endif
+    for (; i < m->n_params; i++) {
+        m->ema_params[i] = d * m->ema_params[i] + om * m->params[i];
+    }
+    m->ema_steps++;
+}
+
+static int eval_bytes_with_ema(WuBuModel *m, const uint8_t *data, size_t data_len,
+                               int max_seqs, WuBuEvalStats *out)
+{
+    if (m->ema_params && m->ema_steps > 0u) {
+        float *orig = m->params;
+        m->params = m->ema_params;
+        int rc = wubu_eval_bytes(m, data, data_len, max_seqs, out);
+        m->params = orig;
+        return rc;
+    }
+    return wubu_eval_bytes(m, data, data_len, max_seqs, out);
 }
 
 static void print_live_probe(const WuBuModel *m)
@@ -1243,6 +2922,8 @@ int wubu_train(WuBuModel *m,
 {
     if (!m || !train_data || !tcfg || train_len <= (size_t)m->cfg.ctx_len + 1u) return -1;
 
+    if (tcfg->z_loss > 0.0) m->cfg.z_loss = (float)tcfg->z_loss;
+
     if (!m->opt_m) m->opt_m = (float *)calloc(m->n_params, sizeof(float));
     if (!m->opt_v) m->opt_v = (float *)calloc(m->n_params, sizeof(float));
     if (!m->opt_m || !m->opt_v) return -1;
@@ -1250,9 +2931,28 @@ int wubu_train(WuBuModel *m,
     int workers = (tcfg->num_workers > 0) ? tcfg->num_workers : 4;
     if (workers > 64) workers = 64;
     int batch = (tcfg->batch_size > 0) ? tcfg->batch_size : (workers * 2);
+    const int grad_accum = (tcfg->grad_accum > 1) ? tcfg->grad_accum : 1;
 
     WuBuComputeHive hive;
     if (wubu_compute_hive_init(&hive, workers, m->n_params) != 0) return -1;
+
+    double *accum_grad = (double *)calloc(m->n_params, sizeof(double));
+    if (!accum_grad) {
+        wubu_compute_hive_destroy(&hive);
+        return -1;
+    }
+
+    WuBuDistHive dh;
+    bool dh_active = false;
+    if (tcfg->hive_world > 1 && tcfg->hive_peers != NULL) {
+        if (wubu_dist_hive_init(&dh, tcfg->hive_rank, tcfg->hive_world, tcfg->hive_peers) != 0) {
+            free(accum_grad);
+            wubu_compute_hive_destroy(&hive);
+            return -1;
+        }
+        dh_active = true;
+        wubu_dist_hive_bcast_f32(&dh, m->params, m->n_params);
+    }
 
     WuBuHoloGrad holo_c[WUBU_MODEL_MAX_LAYERS];
     wubu_holo_zero(holo_c, WUBU_MODEL_MAX_LAYERS);
@@ -1264,6 +2964,7 @@ int wubu_train(WuBuModel *m,
     double best_val_bpc  = m->best_val_bpc;
     double final_val_loss = 0.0, final_val_bpc = 0.0, final_val_ppl = 0.0;
     double last_train_loss = 0.0;
+    double last_gnorm = 0.0;
     double global_max_bn2 = 0.0;
     uint64_t run_steps = 0;
     uint64_t run_tokens = 0;
@@ -1276,31 +2977,61 @@ int wubu_train(WuBuModel *m,
            workers, batch, (size_t)batch * (size_t)m->cfg.ctx_len);
     fflush(stdout);
 
+    float *worker_scratch[64];
+    size_t worker_scratch_cap[64];
+    memset(worker_scratch, 0, sizeof(worker_scratch));
+    memset(worker_scratch_cap, 0, sizeof(worker_scratch_cap));
+
     for (int s = 0; s < tcfg->steps; s++) {
         if (tcfg->max_seconds > 0.0 && (now_sec() - t0) >= tcfg->max_seconds) break;
 
-        HiveTrainCtx hctx;
-        memset(&hctx, 0, sizeof(hctx));
-        hctx.model      = m;
-        hctx.train_data = train_data;
-        hctx.train_len  = train_len;
-        hctx.batch_size = batch;
-        hctx.step_seed  = rng_next(&rng) ^ (m->step + 1u);
-        hctx.active_loops = sample_active_loops(m, tcfg->stoch_loops, hctx.step_seed);
-
+        const uint64_t step_seed = rng_next(&rng) ^ (m->step + 1u);
+        const uint32_t active_loops = sample_active_loops(m, tcfg->stoch_loops, step_seed);
+        memset(accum_grad, 0, m->n_params * sizeof(double));
         double step_loss = 0.0;
-        if (wubu_compute_hive_step(&hive, hive_model_worker, &hctx, &step_loss) != 0) {
-            wubu_compute_hive_destroy(&hive);
-            return -1;
+
+        for (int ga = 0; ga < grad_accum; ga++) {
+            HiveTrainCtx hctx;
+            memset(&hctx, 0, sizeof(hctx));
+            hctx.model      = m;
+            hctx.train_data = train_data;
+            hctx.train_len  = train_len;
+            hctx.batch_size = batch;
+            hctx.batch_offset = ga * batch;
+            hctx.step_seed  = step_seed;
+            hctx.active_loops = active_loops;
+            hctx.worker_scratch     = worker_scratch;
+            hctx.worker_scratch_cap = worker_scratch_cap;
+
+            double micro_loss = 0.0;
+            if (wubu_compute_hive_step(&hive, hive_model_worker, &hctx, &micro_loss) != 0) {
+                if (dh_active) wubu_dist_hive_destroy(&dh);
+                free(accum_grad);
+                wubu_compute_hive_destroy(&hive);
+                for (int w = 0; w < 64; w++) free(worker_scratch[w]);
+                return -1;
+            }
+            for (int w = 0; w < workers; w++) {
+                if (hctx.max_bn2_per_worker[w] > global_max_bn2) global_max_bn2 = hctx.max_bn2_per_worker[w];
+            }
+            for (size_t i = 0; i < m->n_params; i++) accum_grad[i] += hive.agg_grad[i];
+            step_loss += micro_loss;
         }
-        for (int w = 0; w < workers; w++) {
-            if (hctx.max_bn2_per_worker[w] > global_max_bn2) global_max_bn2 = hctx.max_bn2_per_worker[w];
+        const double inv_ga = 1.0 / (double)grad_accum;
+        for (size_t i = 0; i < m->n_params; i++) accum_grad[i] *= inv_ga;
+        step_loss *= inv_ga;
+
+        if (dh_active) {
+            wubu_dist_hive_allreduce_f64(&dh, accum_grad, m->n_params, true);
+            wubu_dist_hive_allreduce_f64(&dh, &step_loss, 1u, true);
         }
 
-        double lr = wubu_lr_warmup_cosine(s, tcfg->warmup_steps, tcfg->steps, tcfg->lr_max, tcfg->lr_min);
-        uint64_t step_toks = (uint64_t)batch * (uint64_t)m->cfg.ctx_len;
-        apply_adamw_update(m, hive.agg_grad, holo_c, lr, tcfg->weight_decay,
-                           tcfg->grad_clip, tcfg->hclip_riem, step_toks, step_loss);
+        double lr = compute_step_lr(s, tcfg, &m->cfg);
+        uint64_t step_toks = (uint64_t)batch * (uint64_t)grad_accum * (uint64_t)m->cfg.ctx_len;
+        last_gnorm = apply_optimizer_update(m, accum_grad, holo_c, lr, tcfg->weight_decay,
+                                            tcfg->grad_clip, tcfg->hclip_riem, step_toks,
+                                            step_loss, tcfg);
+        update_ema_weights(m, tcfg->ema_decay);
         run_steps++;
         run_tokens += step_toks;
         last_train_loss = step_loss;
@@ -1309,7 +3040,7 @@ int wubu_train(WuBuModel *m,
                        (((s + 1) % tcfg->eval_every == 0) || (s == 0) || (s + 1 == tcfg->steps));
         if (is_eval && val_data && val_len > (size_t)m->cfg.ctx_len + 1u) {
             WuBuEvalStats ev;
-            if (wubu_eval_bytes(m, val_data, val_len, tcfg->eval_batches > 0 ? tcfg->eval_batches : 48, &ev) == 0) {
+            if (eval_bytes_with_ema(m, val_data, val_len, tcfg->eval_batches > 0 ? tcfg->eval_batches : 48, &ev) == 0) {
                 double el = now_sec() - t0;
                 double tps = (el > 1e-6) ? ((double)run_tokens / el) : 0.0;
                 final_val_loss = ev.loss;
@@ -1323,9 +3054,9 @@ int wubu_train(WuBuModel *m,
                         wubu_save(m, tcfg->save_path, tcfg->save_opt_state);
                     }
                 }
-                printf("  step %5llu | tok %8llu | lr %.2e | tr %.4f | val %.4f (%.4f BPC, PPL %.2f) | %.0f tok/s | c=[",
+                printf("  step %5llu | tok %8llu | lr %.2e | tr %.4f | val %.4f (%.4f BPC, PPL %.2f) | gn %.3f | %.0f tok/s | c=[",
                        (unsigned long long)m->step, (unsigned long long)m->tokens_seen,
-                       lr, step_loss, ev.loss, ev.bpc, ev.ppl, tps);
+                       lr, step_loss, ev.loss, ev.bpc, ev.ppl, last_gnorm, tps);
                 for (uint32_t l = 0; l < m->cfg.n_layers; l++) {
                     printf("%s%.3f", l ? "," : "", wubu_layer_curvature(m, l));
                 }
@@ -1338,7 +3069,7 @@ int wubu_train(WuBuModel *m,
 
     if (val_data && val_len > (size_t)m->cfg.ctx_len + 1u) {
         WuBuEvalStats ev;
-        if (wubu_eval_bytes(m, val_data, val_len, tcfg->eval_batches > 0 ? tcfg->eval_batches * 2 : 96, &ev) == 0) {
+        if (eval_bytes_with_ema(m, val_data, val_len, tcfg->eval_batches > 0 ? tcfg->eval_batches * 2 : 96, &ev) == 0) {
             final_val_loss = ev.loss;
             final_val_bpc  = ev.bpc;
             final_val_ppl  = ev.ppl;
@@ -1368,12 +3099,16 @@ int wubu_train(WuBuModel *m,
         out_stats->final_val_bpc    = final_val_bpc;
         out_stats->final_val_ppl    = final_val_ppl;
         out_stats->max_ball_norm2   = global_max_bn2;
+        out_stats->last_grad_norm   = last_gnorm;
         for (uint32_t l = 0; l < m->cfg.n_layers; l++) {
             out_stats->curvatures[l] = wubu_layer_curvature(m, l);
         }
     }
 
+    if (dh_active) wubu_dist_hive_destroy(&dh);
+    free(accum_grad);
     wubu_compute_hive_destroy(&hive);
+    for (int w = 0; w < 64; w++) free(worker_scratch[w]);
     return 0;
 }
 
@@ -1386,6 +3121,7 @@ int wubu_train_stream(WuBuModel *m,
                            WuBuTrainStats *out_stats)
 {
     if (!m || !stream_in || !tcfg) return -1;
+    if (tcfg->z_loss > 0.0) m->cfg.z_loss = (float)tcfg->z_loss;
     const size_t min_ring = (size_t)m->cfg.ctx_len * 4u + 1024u;
     if (ring_bytes < min_ring) ring_bytes = 256u * 1024u;
 
@@ -1407,6 +3143,7 @@ int wubu_train_stream(WuBuModel *m,
     int workers = (tcfg->num_workers > 0) ? tcfg->num_workers : 4;
     if (workers > 64) workers = 64;
     int batch = (tcfg->batch_size > 0) ? tcfg->batch_size : (workers * 2);
+    const int grad_accum = (tcfg->grad_accum > 1) ? tcfg->grad_accum : 1;
 
     size_t fill = fread(ring, 1, ring_bytes, stream_in);
     uint64_t total_stream_bytes = (uint64_t)fill;
@@ -1421,6 +3158,26 @@ int wubu_train_stream(WuBuModel *m,
         return -1;
     }
 
+    double *accum_grad = (double *)calloc(m->n_params, sizeof(double));
+    if (!accum_grad) {
+        wubu_compute_hive_destroy(&hive);
+        free(ring);
+        return -1;
+    }
+
+    WuBuDistHive dh;
+    bool dh_active = false;
+    if (tcfg->hive_world > 1 && tcfg->hive_peers != NULL) {
+        if (wubu_dist_hive_init(&dh, tcfg->hive_rank, tcfg->hive_world, tcfg->hive_peers) != 0) {
+            free(accum_grad);
+            wubu_compute_hive_destroy(&hive);
+            free(ring);
+            return -1;
+        }
+        dh_active = true;
+        wubu_dist_hive_bcast_f32(&dh, m->params, m->n_params);
+    }
+
     WuBuHoloGrad holo_c[WUBU_MODEL_MAX_LAYERS];
     wubu_holo_zero(holo_c, WUBU_MODEL_MAX_LAYERS);
 
@@ -1433,15 +3190,26 @@ int wubu_train_stream(WuBuModel *m,
     double best_val_bpc  = m->best_val_bpc;
     double final_val_loss = 0.0, final_val_bpc = 0.0, final_val_ppl = 0.0;
     double last_train_loss = 0.0;
+    double last_gnorm = 0.0;
     double global_max_bn2 = 0.0;
     uint64_t run_steps = 0;
     uint64_t run_tokens = 0;
 
     printf("[WuBu STREAM] Zero-download bounded ring=%zu KB (budget=%zu/%zu B) | Hive W=%d, B=%d\n",
            ring_bytes / 1024u, rb->used, rb->limit, workers, batch);
+    if (m->cfg.delta_mem != 0u) {
+        const size_t dR = effective_delta_rank(&m->cfg);
+        printf("[WuBu DeltaNet-2] associative memory ON | rank R=%zu/head (DR=%zu) | beta_init=%.3f\n",
+               dR, dR * (size_t)m->cfg.n_heads, (double)m->cfg.delta_beta_init);
+    }
     fflush(stdout);
 
     const size_t pull_per_step = (size_t)batch * (size_t)m->cfg.ctx_len;
+
+    float *worker_scratch[64];
+    size_t worker_scratch_cap[64];
+    memset(worker_scratch, 0, sizeof(worker_scratch));
+    memset(worker_scratch_cap, 0, sizeof(worker_scratch_cap));
 
     for (int s = 0; s < tcfg->steps; s++) {
         if (tcfg->max_seconds > 0.0 && (now_sec() - t0) >= tcfg->max_seconds) break;
@@ -1465,29 +3233,54 @@ int wubu_train_stream(WuBuModel *m,
             }
         }
 
-        HiveTrainCtx hctx;
-        memset(&hctx, 0, sizeof(hctx));
-        hctx.model      = m;
-        hctx.train_data = ring;
-        hctx.train_len  = fill;
-        hctx.batch_size = batch;
-        hctx.step_seed  = rng_next(&rng) ^ (m->step + 1u);
-        hctx.active_loops = sample_active_loops(m, tcfg->stoch_loops, hctx.step_seed);
-
+        const uint64_t step_seed = rng_next(&rng) ^ (m->step + 1u);
+        const uint32_t active_loops = sample_active_loops(m, tcfg->stoch_loops, step_seed);
+        memset(accum_grad, 0, m->n_params * sizeof(double));
         double step_loss = 0.0;
-        if (wubu_compute_hive_step(&hive, hive_model_worker, &hctx, &step_loss) != 0) {
-            wubu_compute_hive_destroy(&hive);
-            free(ring);
-            return -1;
+
+        for (int ga = 0; ga < grad_accum; ga++) {
+            HiveTrainCtx hctx;
+            memset(&hctx, 0, sizeof(hctx));
+            hctx.model      = m;
+            hctx.train_data = ring;
+            hctx.train_len  = fill;
+            hctx.batch_size = batch;
+            hctx.batch_offset = ga * batch;
+            hctx.step_seed  = step_seed;
+            hctx.active_loops = active_loops;
+            hctx.worker_scratch     = worker_scratch;
+            hctx.worker_scratch_cap = worker_scratch_cap;
+
+            double micro_loss = 0.0;
+            if (wubu_compute_hive_step(&hive, hive_model_worker, &hctx, &micro_loss) != 0) {
+                if (dh_active) wubu_dist_hive_destroy(&dh);
+                free(accum_grad);
+                wubu_compute_hive_destroy(&hive);
+                for (int w = 0; w < 64; w++) free(worker_scratch[w]);
+                free(ring);
+                return -1;
+            }
+            for (int w = 0; w < workers; w++) {
+                if (hctx.max_bn2_per_worker[w] > global_max_bn2) global_max_bn2 = hctx.max_bn2_per_worker[w];
+            }
+            for (size_t i = 0; i < m->n_params; i++) accum_grad[i] += hive.agg_grad[i];
+            step_loss += micro_loss;
         }
-        for (int w = 0; w < workers; w++) {
-            if (hctx.max_bn2_per_worker[w] > global_max_bn2) global_max_bn2 = hctx.max_bn2_per_worker[w];
+        const double inv_ga = 1.0 / (double)grad_accum;
+        for (size_t i = 0; i < m->n_params; i++) accum_grad[i] *= inv_ga;
+        step_loss *= inv_ga;
+
+        if (dh_active) {
+            wubu_dist_hive_allreduce_f64(&dh, accum_grad, m->n_params, true);
+            wubu_dist_hive_allreduce_f64(&dh, &step_loss, 1u, true);
         }
 
-        double lr = wubu_lr_warmup_cosine(s, tcfg->warmup_steps, tcfg->steps, tcfg->lr_max, tcfg->lr_min);
-        uint64_t step_toks = (uint64_t)batch * (uint64_t)m->cfg.ctx_len;
-        apply_adamw_update(m, hive.agg_grad, holo_c, lr, tcfg->weight_decay,
-                           tcfg->grad_clip, tcfg->hclip_riem, step_toks, step_loss);
+        double lr = compute_step_lr(s, tcfg, &m->cfg);
+        uint64_t step_toks = (uint64_t)batch * (uint64_t)grad_accum * (uint64_t)m->cfg.ctx_len;
+        last_gnorm = apply_optimizer_update(m, accum_grad, holo_c, lr, tcfg->weight_decay,
+                                            tcfg->grad_clip, tcfg->hclip_riem, step_toks,
+                                            step_loss, tcfg);
+        update_ema_weights(m, tcfg->ema_decay);
         run_steps++;
         run_tokens += step_toks;
         last_train_loss = step_loss;
@@ -1499,7 +3292,7 @@ int wubu_train_stream(WuBuModel *m,
             double tps = (el > 1e-6) ? ((double)run_tokens / el) : 0.0;
             if (val_data && val_len > (size_t)m->cfg.ctx_len + 1u) {
                 WuBuEvalStats ev;
-                if (wubu_eval_bytes(m, val_data, val_len, tcfg->eval_batches > 0 ? tcfg->eval_batches : 48, &ev) == 0) {
+                if (eval_bytes_with_ema(m, val_data, val_len, tcfg->eval_batches > 0 ? tcfg->eval_batches : 48, &ev) == 0) {
                     final_val_loss = ev.loss;
                     final_val_bpc  = ev.bpc;
                     final_val_ppl  = ev.ppl;
@@ -1509,16 +3302,16 @@ int wubu_train_stream(WuBuModel *m,
                         m->best_val_bpc = best_val_bpc;
                         if (tcfg->save_path) wubu_save(m, tcfg->save_path, tcfg->save_opt_state);
                     }
-                    printf("  [stream] step %5llu | tok %8llu | streamed %7.1f KB | lr %.2e | tr %.4f | val %.4f (%.4f BPC) | %.0f tok/s | bn2=%.4f\n",
+                    printf("  [stream] step %5llu | tok %8llu | streamed %7.1f KB | lr %.2e | tr %.4f | val %.4f (%.4f BPC) | gn %.3f | %.0f tok/s | bn2=%.4f\n",
                            (unsigned long long)m->step, (unsigned long long)m->tokens_seen,
-                           (double)total_stream_bytes / 1024.0, lr, step_loss, ev.loss, ev.bpc, tps, global_max_bn2);
+                           (double)total_stream_bytes / 1024.0, lr, step_loss, ev.loss, ev.bpc, last_gnorm, tps, global_max_bn2);
                     fflush(stdout);
                     if (tcfg->live_probes && s > 0) print_live_probe(m);
                 }
             } else {
-                printf("  [stream] step %5llu | tok %8llu | streamed %7.1f KB | lr %.2e | tr %.4f | %.0f tok/s | bn2=%.4f\n",
+                printf("  [stream] step %5llu | tok %8llu | streamed %7.1f KB | lr %.2e | tr %.4f | gn %.3f | %.0f tok/s | bn2=%.4f\n",
                        (unsigned long long)m->step, (unsigned long long)m->tokens_seen,
-                       (double)total_stream_bytes / 1024.0, lr, step_loss, tps, global_max_bn2);
+                       (double)total_stream_bytes / 1024.0, lr, step_loss, last_gnorm, tps, global_max_bn2);
                 fflush(stdout);
                 if (tcfg->live_probes && s > 0) print_live_probe(m);
             }
@@ -1544,13 +3337,17 @@ int wubu_train_stream(WuBuModel *m,
         out_stats->final_val_bpc     = final_val_bpc;
         out_stats->final_val_ppl     = final_val_ppl;
         out_stats->max_ball_norm2    = global_max_bn2;
+        out_stats->last_grad_norm    = last_gnorm;
         for (uint32_t l = 0; l < m->cfg.n_layers; l++) {
             out_stats->curvatures[l] = wubu_layer_curvature(m, l);
         }
     }
 
+    if (dh_active) wubu_dist_hive_destroy(&dh);
+    free(accum_grad);
     wubu_budget_release(rb, ring_bytes);
     wubu_compute_hive_destroy(&hive);
+    for (int w = 0; w < 64; w++) free(worker_scratch[w]);
     free(ring);
     return 0;
 }
@@ -1577,7 +3374,7 @@ int wubu_adapt_online(WuBuModel *m,
     double bn2 = 0.0, max_bn2 = 0.0;
     double loss_before = seq_forward_backward_impl(m, text, T,
                                                    effective_loops(&m->cfg),
-                                                   NULL, 0.0, &bn2, NULL);
+                                                   NULL, 0.0, &bn2, NULL, NULL, NULL, true, true);
     if (bn2 > max_bn2) max_bn2 = bn2;
     if (out_bpc_before) *out_bpc_before = loss_before / log(2.0);
 
@@ -1585,12 +3382,23 @@ int wubu_adapt_online(WuBuModel *m,
         memset(grad, 0, m->n_params * sizeof(double));
         double step_loss = wubu_seq_forward_backward(m, text, T, grad, &bn2);
         if (bn2 > max_bn2) max_bn2 = bn2;
-        apply_adamw_update(m, grad, NULL, lr, 0.0, 1.0, 2.0, (uint64_t)T, step_loss);
+        WuBuTrainConfig tc_adapt;
+        memset(&tc_adapt, 0, sizeof(tc_adapt));
+        tc_adapt.opt_type  = (WuBuOptType)m->cfg.opt_type;
+        tc_adapt.muon_lr   = (double)m->cfg.muon_lr;
+        tc_adapt.muon_beta = (double)m->cfg.muon_beta;
+        tc_adapt.ns_steps  = (int)m->cfg.ns_steps;
+        tc_adapt.ns_a      = (double)m->cfg.ns_a;
+        tc_adapt.ns_b      = (double)m->cfg.ns_b;
+        tc_adapt.ns_c      = (double)m->cfg.ns_c;
+        tc_adapt.lr_max    = lr;
+        (void)apply_optimizer_update(m, grad, NULL, lr, 0.0, 1.0, 2.0, (uint64_t)T,
+                                     step_loss, &tc_adapt);
     }
 
     double loss_after = seq_forward_backward_impl(m, text, T,
                                                   effective_loops(&m->cfg),
-                                                  NULL, 0.0, &bn2, NULL);
+                                                  NULL, 0.0, &bn2, NULL, NULL, NULL, true, true);
     if (bn2 > max_bn2) max_bn2 = bn2;
     if (out_bpc_after) *out_bpc_after = loss_after / log(2.0);
     if (out_max_ball_norm2) *out_max_ball_norm2 = max_bn2;
@@ -1618,10 +3426,47 @@ int wubu_state_init(WuBuState *st, const WuBuConfig *cfg)
     st->n_state_slots = S;
     st->h_state    = (float *)calloc(S * D, sizeof(float));
     st->conv_state = (float *)calloc(S * (WUBU_MODEL_CONV_K - 1u) * D, sizeof(float));
-    st->scratch    = (float *)calloc(7u * D + 2u * F, sizeof(float));
-    if (!st->h_state || !st->conv_state || !st->scratch) {
+    const bool delta_on = (cfg->delta_mem != 0u);
+    const size_t DR = delta_on ? ((size_t)cfg->n_heads * effective_delta_rank(cfg)) : 0u;
+    if (delta_on) {
+        const size_t R = effective_delta_rank(cfg);
+        st->delta_state = (float *)calloc(S * (size_t)cfg->n_heads * R * R, sizeof(float));
+    }
+    st->scratch    = (float *)calloc(7u * D + 2u * F + DR, sizeof(float));
+    if (!st->h_state || !st->conv_state || !st->scratch || (delta_on && !st->delta_state)) {
         wubu_state_free(st);
         return -1;
+    }
+    if (cfg->attn_window > 0u) {
+        WuBuBallAttnCfg acfg;
+        fill_attn_cfg(&acfg, cfg);
+        st->attn_slots = (WuBuBallAttnSlotState *)calloc(S, sizeof(*st->attn_slots));
+        if (!st->attn_slots) {
+            wubu_state_free(st);
+            return -1;
+        }
+        for (size_t i = 0; i < S; i++) {
+            if (wubu_ball_attn_slot_init(&st->attn_slots[i], &acfg) != 0) {
+                for (size_t j = 0; j < i; j++) wubu_ball_attn_slot_free(&st->attn_slots[j]);
+                free(st->attn_slots);
+                st->attn_slots = NULL;
+                wubu_state_free(st);
+                return -1;
+            }
+        }
+    }
+    if (cfg->patch_size > 1u) {
+        const size_t P = (size_t)cfg->patch_size;
+        st->patch_ctx      = (float *)calloc(D, sizeof(float));
+        st->patch_sum      = (float *)calloc(D, sizeof(float));
+        st->patch_work     = (float *)calloc(8u * D, sizeof(float));
+        st->patch_enc_work = (double *)calloc((4u * P + 12u) * D, sizeof(double));
+        st->patch_bytes    = (uint8_t *)calloc(P, sizeof(uint8_t));
+        st->patch_len      = 0u;
+        if (!st->patch_ctx || !st->patch_sum || !st->patch_work || !st->patch_enc_work || !st->patch_bytes) {
+            wubu_state_free(st);
+            return -1;
+        }
     }
     return 0;
 }
@@ -1630,20 +3475,48 @@ void wubu_state_reset(WuBuState *st)
 {
     if (!st) return;
     size_t slots = st->n_state_slots ? st->n_state_slots : (size_t)st->cfg.n_layers;
+    st->pos = 0u;
     if (st->h_state) {
         memset(st->h_state, 0, slots * (size_t)st->cfg.d_model * sizeof(float));
     }
     if (st->conv_state) {
         memset(st->conv_state, 0, slots * (WUBU_MODEL_CONV_K - 1u) * (size_t)st->cfg.d_model * sizeof(float));
     }
+    if (st->delta_state && st->cfg.delta_mem != 0u) {
+        const size_t R = effective_delta_rank(&st->cfg);
+        memset(st->delta_state, 0, slots * (size_t)st->cfg.n_heads * R * R * sizeof(float));
+    }
+    if (st->attn_slots && st->cfg.attn_window > 0u) {
+        WuBuBallAttnCfg acfg;
+        fill_attn_cfg(&acfg, &st->cfg);
+        for (size_t i = 0; i < st->n_state_slots; i++) {
+            wubu_ball_attn_slot_reset(&st->attn_slots[i], &acfg);
+        }
+    }
+    if (st->patch_ctx) memset(st->patch_ctx, 0, (size_t)st->cfg.d_model * sizeof(float));
+    if (st->patch_sum) memset(st->patch_sum, 0, (size_t)st->cfg.d_model * sizeof(float));
+    st->patch_len = 0u;
 }
 
 void wubu_state_free(WuBuState *st)
 {
     if (!st) return;
+    if (st->attn_slots) {
+        for (size_t i = 0; i < st->n_state_slots; i++) {
+            wubu_ball_attn_slot_free(&st->attn_slots[i]);
+        }
+        free(st->attn_slots);
+        st->attn_slots = NULL;
+    }
     free(st->h_state);
     free(st->conv_state);
+    free(st->delta_state);
     free(st->scratch);
+    free(st->patch_ctx);
+    free(st->patch_sum);
+    free(st->patch_work);
+    free(st->patch_enc_work);
+    free(st->patch_bytes);
     memset(st, 0, sizeof(*st));
 }
 
@@ -1708,28 +3581,16 @@ static void matvec_f32(const float *W, const float *x, float *y, size_t rows, si
 #endif
 }
 
-void wubu_step_token(const WuBuModel *m, WuBuState *st,
-                          uint8_t tok, float *out_logits_256)
+static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
+                                      const uint32_t *phys_layer, const uint8_t *do_inject,
+                                      size_t S, size_t prelude_slot, size_t mid_step,
+                                      const float *x_init)
 {
-    const size_t L  = m->cfg.n_layers;
     const size_t D  = m->cfg.d_model;
     const size_t H  = m->cfg.n_heads;
     const size_t DH = D / H;
     const size_t F  = m->cfg.d_ff;
-    const size_t V  = m->cfg.vocab_size;
     const bool   euc = (m->cfg.euclidean_mode != 0u);
-
-    uint32_t phys_layer[WUBU_MODEL_MAX_LAYERS * WUBU_MODEL_MAX_LOOPS];
-    uint8_t  do_inject[WUBU_MODEL_MAX_LAYERS * WUBU_MODEL_MAX_LOOPS];
-    size_t prelude_slot = 0u, mid_step = 0u;
-    uint32_t K = effective_loops(&m->cfg);
-    size_t S = build_loop_schedule((uint32_t)L, K, phys_layer, do_inject,
-                                   &prelude_slot, &mid_step);
-    while (S > st->n_state_slots && K > 1u) {
-        K--;
-        S = build_loop_schedule((uint32_t)L, K, phys_layer, do_inject,
-                                &prelude_slot, &mid_step);
-    }
 
     float *x         = st->scratch;
     float *xn        = x  + D;
@@ -1740,8 +3601,12 @@ void wubu_step_token(const WuBuModel *m, WuBuState *st,
     float *up        = gate + F;
     float *x_prelude = up + F;
     float *x_mid     = x_prelude + D;
+    const bool   delta_on = (m->cfg.delta_mem != 0u && st->delta_state != NULL);
+    const size_t R  = delta_on ? effective_delta_rank(&m->cfg) : 0u;
+    const size_t DR = H * R;
+    float *d_o       = x_mid + D;
 
-    memcpy(x, m->params + m->off_emb + (size_t)tok * D, D * sizeof(float));
+    memcpy(x, x_init, D * sizeof(float));
     if (prelude_slot == 0u) memcpy(x_prelude, x, D * sizeof(float));
 
     for (size_t s = 0; s < S; s++) {
@@ -1783,7 +3648,24 @@ void wubu_step_token(const WuBuModel *m, WuBuState *st,
             cs[1 * D + j] = cs[0 * D + j];
             cs[0 * D + j] = xn[j];
         }
+        if (delta_on) {
+            const float *wk = lp + m->lo_delta_wk;
+            const float *wq = lp + m->lo_delta_wq;
+            const float *wv = lp + m->lo_delta_wv;
+            const float *wa = lp + m->lo_delta_wa;
+            const float *ba = lp + m->lo_delta_ba;
+            const float *wb = lp + m->lo_delta_wb;
+            const float *bb = lp + m->lo_delta_bb;
+            for (size_t h = 0; h < H; h++) {
+                float *Sstate = st->delta_state + (s * H + h) * R * R;
+                delta_head_step(wk + (h * R) * D, wq + (h * R) * D, wv + (h * R) * D,
+                                wa + h * D, (double)ba[h], wb + h * D, (double)bb[h],
+                                xc, D, R, Sstate, Sstate,
+                                d_o + h * R, NULL, NULL, NULL, NULL, NULL);
+            }
+        }
         matvec_f32(w_in,    xc, u, D, D);
+        rope_rotate_inplace(u, 1u, H, DH, st->pos, m->cfg.rope_base, m->cfg.ctx_scale, false);
         matvec_f32(w_decay, xc, a, D, D);
 
         if (euc) {
@@ -1822,8 +3704,8 @@ void wubu_step_token(const WuBuModel *m, WuBuState *st,
                 for (size_t j = 0; j < DH; j++) {
                     w_vec[j] = one_m_r * ((double)u[base + j] * inv_us);
                 }
-                wubu_exp_map_zero(c, w_vec, q_vec, DH);
-                wubu_mobius_add(c, p_vec, q_vec, h_vec, DH);
+                fast_exp_map_zero_sc(sqrt_c, w_vec, q_vec, DH);
+                fast_mobius_add(c, p_vec, q_vec, h_vec, DH);
                 for (size_t j = 0; j < DH; j++) hl[base + j] = (float)h_vec[j];
             }
         }
@@ -1841,6 +3723,26 @@ void wubu_step_token(const WuBuModel *m, WuBuState *st,
             matvec_f32(w_out, a, u, D, D);
         }
         for (size_t j = 0; j < D; j++) x[j] += u[j];
+        if (delta_on) {
+            const float *wo = lp + m->lo_delta_wo;
+            matvec_f32(wo, d_o, u, D, DR);
+            for (size_t j = 0; j < D; j++) x[j] += u[j];
+        }
+
+        if (m->cfg.attn_window > 0u && st->attn_slots) {
+            WuBuBallAttnCfg acfg;
+            fill_attn_cfg(&acfg, &m->cfg);
+            double abn2 = 0.0;
+            if (wubu_ball_attn_step(&acfg, &st->attn_slots[s], x,
+                                    lp + m->lo_ln_attn,
+                                    lp + m->lo_w_q, lp + m->lo_w_k,
+                                    lp + m->lo_w_v, lp + m->lo_w_o,
+                                    lp + m->lo_alpha_c_attn,
+                                    lp + m->lo_log_beta_attn,
+                                    a, &abn2) == 0) {
+                for (size_t j = 0; j < D; j++) x[j] += a[j];
+            }
+        }
 
         rmsnorm_fwd(x, ln2, xn, NULL, 1, D);
         matvec_f32(w_gate, xn, gate, F, D);
@@ -1855,25 +3757,119 @@ void wubu_step_token(const WuBuModel *m, WuBuState *st,
         if (s + 1u == prelude_slot) memcpy(x_prelude, x, D * sizeof(float));
         if (s == mid_step) memcpy(x_mid, x, D * sizeof(float));
     }
+}
+
+void wubu_step_token(const WuBuModel *m, WuBuState *st,
+                          uint8_t tok, float *out_logits_256)
+{
+    const size_t L  = m->cfg.n_layers;
+    const size_t D  = m->cfg.d_model;
+    const size_t V  = m->cfg.vocab_size;
+
+    uint32_t phys_layer[WUBU_MODEL_MAX_LAYERS * WUBU_MODEL_MAX_LOOPS];
+    uint8_t  do_inject[WUBU_MODEL_MAX_LAYERS * WUBU_MODEL_MAX_LOOPS];
+    size_t prelude_slot = 0u, mid_step = 0u;
+    uint32_t K = effective_loops(&m->cfg);
+    size_t S = build_loop_schedule((uint32_t)L, K, phys_layer, do_inject,
+                                   &prelude_slot, &mid_step);
+    while (S > st->n_state_slots && K > 1u) {
+        K--;
+        S = build_loop_schedule((uint32_t)L, K, phys_layer, do_inject,
+                                &prelude_slot, &mid_step);
+    }
 
     const float *ln_f = m->params + m->off_ln_f;
     const float *lm_w = m->params + m->off_lm_w;
     const float *lm_b = m->params + m->off_lm_b;
 
+    if (m->cfg.patch_size > 1u) {
+        const size_t P = (size_t)m->cfg.patch_size;
+        const float *emb     = m->params + m->off_emb;
+        const float *dec_w   = m->params + m->off_patch_dec_w_out;
+        const float *dec_pos = m->params + m->off_patch_dec_pos;
+        float *e_dec = st->patch_work;
+        float *u_dec = e_dec + D;
+        float *vt    = u_dec + D;
+        float *hbyte = vt + D;
+        float *xfb   = hbyte + D;
+        float *pvec  = xfb + D;
+
+        const size_t p = (size_t)st->patch_len;
+        const double inv_n = 1.0 / (double)(p + 1u);
+        for (size_t j = 0; j < D; j++) {
+            float ev = (float)((double)emb[(size_t)tok * D + j] + (double)dec_pos[p * D + j]);
+            e_dec[j] = ev;
+            st->patch_sum[j] += ev;
+            vt[j] = (float)((double)st->patch_ctx[j] + (double)st->patch_sum[j] * inv_n);
+        }
+        matvec_f32(dec_w, vt, u_dec, D, D);
+        for (size_t j = 0; j < D; j++) {
+            double uv = (double)u_dec[j];
+            double sil = uv * sigmoid_d(uv);
+            hbyte[j] = (float)((double)st->patch_ctx[j] + (double)e_dec[j] + sil);
+        }
+        rmsnorm_fwd(hbyte, ln_f, xfb, NULL, 1, D);
+        matvec_f32(lm_w, xfb, out_logits_256, V, D);
+        const double softcap_p = (m->cfg.logit_softcap > 0.0f) ? (double)m->cfg.logit_softcap : 0.0;
+        for (size_t v = 0; v < V; v++) {
+            double z = (double)out_logits_256[v] + (double)lm_b[v];
+            if (softcap_p > 0.0) z = softcap_p * tanh(z / softcap_p);
+            out_logits_256[v] = (float)z;
+        }
+
+        st->patch_bytes[p] = tok;
+        st->patch_len = (uint32_t)(p + 1u);
+
+        bool flush = (st->patch_len >= (uint32_t)P);
+        if (!flush && m->cfg.patch_entropy_thresh > 0.0f) {
+            if (wubu_logits_entropy(out_logits_256) > (double)m->cfg.patch_entropy_thresh)
+                flush = true;
+        }
+        if (flush) {
+            patch_inner_encode(m, st->patch_bytes, (size_t)st->patch_len,
+                               st->patch_enc_work, pvec);
+            outer_layer_stack_forward(m, st, phys_layer, do_inject, S,
+                                      prelude_slot, mid_step, pvec);
+            st->pos++;
+            memcpy(st->patch_ctx, st->scratch, D * sizeof(float));
+            memset(st->patch_sum, 0, D * sizeof(float));
+            st->patch_len = 0u;
+        }
+        return;
+    }
+
+    const float *emb_tok = m->params + m->off_emb + (size_t)tok * D;
+    outer_layer_stack_forward(m, st, phys_layer, do_inject, S,
+                              prelude_slot, mid_step, emb_tok);
+
+    float *x     = st->scratch;
+    float *xn    = x + D;
+    float *x_mid = st->scratch + 6u * D + 2u * m->cfg.d_ff;
+
+    const double softcap = (m->cfg.logit_softcap > 0.0f) ? (double)m->cfg.logit_softcap : 0.0;
     rmsnorm_fwd(x, ln_f, xn, NULL, 1, D);
     matvec_f32(lm_w, xn, out_logits_256, V, D);
-    for (size_t v = 0; v < V; v++) out_logits_256[v] += lm_b[v];
+    for (size_t v = 0; v < V; v++) {
+        double z = (double)out_logits_256[v] + (double)lm_b[v];
+        if (softcap > 0.0) z = softcap * tanh(z / softcap);
+        out_logits_256[v] = (float)z;
+    }
 
     if (K >= 2u && m->cfg.contrastive_gamma > 0.0f) {
         float mid_logits[WUBU_MODEL_VOCAB];
         rmsnorm_fwd(x_mid, ln_f, xn, NULL, 1, D);
         matvec_f32(lm_w, xn, mid_logits, V, D);
-        for (size_t v = 0; v < V; v++) mid_logits[v] += lm_b[v];
+        for (size_t v = 0; v < V; v++) {
+            double z = (double)mid_logits[v] + (double)lm_b[v];
+            if (softcap > 0.0) z = softcap * tanh(z / softcap);
+            mid_logits[v] = (float)z;
+        }
         const float gamma = m->cfg.contrastive_gamma;
         for (size_t v = 0; v < V; v++) {
             out_logits_256[v] = (1.0f + gamma) * out_logits_256[v] - gamma * mid_logits[v];
         }
     }
+    st->pos++;
 }
 
 typedef struct { int idx; double p; } ProbPair;
@@ -2042,11 +4038,20 @@ static int bb_append_kv(WuBuByteBuf *b, const char *key, WuBuKvType type,
     return 0;
 }
 
+static size_t max_model_tensor_refs(const WuBuConfig *cfg)
+{
+    size_t n_w = 4u + 12u * (size_t)cfg->n_layers;
+    if (cfg->mtp_steps > 1u) n_w += 4u * (size_t)(cfg->mtp_steps - 1u);
+    if (cfg->patch_size > 1u) n_w += 5u;
+    return 3u * n_w + 8u;
+}
+
 static size_t collect_model_tensors(WuBuModel *m, bool include_opt,
                                     WuBuTensorRef *out, size_t cap)
 {
     const size_t V = m->cfg.vocab_size;
     const size_t D = m->cfg.d_model;
+    const size_t H = m->cfg.n_heads;
     const size_t F = m->cfg.d_ff;
     const size_t L = m->cfg.n_layers;
     size_t n = 0u;
@@ -2082,6 +4087,45 @@ static size_t collect_model_tensors(WuBuModel *m, bool include_opt,
         snprintf(nm, sizeof(nm), "L%zu.w_gate",  l); ADD_TENSOR(nm, base + m->lo_w_gate,  F * D);
         snprintf(nm, sizeof(nm), "L%zu.w_up",    l); ADD_TENSOR(nm, base + m->lo_w_up,    F * D);
         snprintf(nm, sizeof(nm), "L%zu.w_down",  l); ADD_TENSOR(nm, base + m->lo_w_down,  D * F);
+        if (m->cfg.delta_mem != 0u) {
+            const size_t R  = effective_delta_rank(&m->cfg);
+            const size_t DR = H * R;
+            snprintf(nm, sizeof(nm), "L%zu.delta.w_k", l); ADD_TENSOR(nm, base + m->lo_delta_wk, DR * D);
+            snprintf(nm, sizeof(nm), "L%zu.delta.w_q", l); ADD_TENSOR(nm, base + m->lo_delta_wq, DR * D);
+            snprintf(nm, sizeof(nm), "L%zu.delta.w_v", l); ADD_TENSOR(nm, base + m->lo_delta_wv, DR * D);
+            snprintf(nm, sizeof(nm), "L%zu.delta.w_a", l); ADD_TENSOR(nm, base + m->lo_delta_wa, H * D);
+            snprintf(nm, sizeof(nm), "L%zu.delta.b_a", l); ADD_TENSOR(nm, base + m->lo_delta_ba, H);
+            snprintf(nm, sizeof(nm), "L%zu.delta.w_b", l); ADD_TENSOR(nm, base + m->lo_delta_wb, H * D);
+            snprintf(nm, sizeof(nm), "L%zu.delta.b_b", l); ADD_TENSOR(nm, base + m->lo_delta_bb, H);
+            snprintf(nm, sizeof(nm), "L%zu.delta.w_o", l); ADD_TENSOR(nm, base + m->lo_delta_wo, D * DR);
+        }
+        if (m->cfg.attn_window > 0u) {
+            snprintf(nm, sizeof(nm), "L%zu.attn_ln",     l); ADD_TENSOR(nm, base + m->lo_ln_attn,       D);
+            snprintf(nm, sizeof(nm), "L%zu.attn_w_q",    l); ADD_TENSOR(nm, base + m->lo_w_q,           D * D);
+            snprintf(nm, sizeof(nm), "L%zu.attn_w_k",    l); ADD_TENSOR(nm, base + m->lo_w_k,           D * D);
+            snprintf(nm, sizeof(nm), "L%zu.attn_w_v",    l); ADD_TENSOR(nm, base + m->lo_w_v,           D * D);
+            snprintf(nm, sizeof(nm), "L%zu.attn_w_o",    l); ADD_TENSOR(nm, base + m->lo_w_o,           D * D);
+            snprintf(nm, sizeof(nm), "L%zu.attn_c_raw",  l); ADD_TENSOR(nm, base + m->lo_alpha_c_attn,  1u);
+            snprintf(nm, sizeof(nm), "L%zu.attn_beta",   l); ADD_TENSOR(nm, base + m->lo_log_beta_attn, m->cfg.n_heads);
+        }
+    }
+    if (m->cfg.mtp_steps > 1u) {
+        for (uint32_t k = 0; k + 1u < m->cfg.mtp_steps; k++) {
+            size_t base = m->off_mtp + (size_t)k * m->mtp_stride;
+            char nm[64];
+            snprintf(nm, sizeof(nm), "mtp.%u.ln",     k); ADD_TENSOR(nm, base + m->mo_ln,     D);
+            snprintf(nm, sizeof(nm), "mtp.%u.w_proj", k); ADD_TENSOR(nm, base + m->mo_w_proj, D * 2u * D);
+            snprintf(nm, sizeof(nm), "mtp.%u.w_head", k); ADD_TENSOR(nm, base + m->mo_w_head, V * D);
+            snprintf(nm, sizeof(nm), "mtp.%u.bias",   k); ADD_TENSOR(nm, base + m->mo_bias,   V);
+        }
+    }
+    if (m->cfg.patch_size > 1u) {
+        const size_t P = (size_t)m->cfg.patch_size;
+        ADD_TENSOR("patch_enc.w_in",    m->off_patch_enc_w_in,  D * D);
+        ADD_TENSOR("patch_enc.c_raw",   m->off_patch_enc_c_raw, 1u);
+        ADD_TENSOR("patch_enc.pos_emb", m->off_patch_enc_pos,   P * D);
+        ADD_TENSOR("patch_dec.w_out",   m->off_patch_dec_w_out, D * D);
+        ADD_TENSOR("patch_dec.pos_emb", m->off_patch_dec_pos,   P * D);
     }
     #undef ADD_TENSOR
 
@@ -2104,6 +4148,24 @@ static size_t collect_model_tensors(WuBuModel *m, bool include_opt,
             n++;
         }
     }
+
+    if (include_opt && m->opt_muon) {
+        for (size_t l = 0; l < L; l++) {
+            for (int k = 0; k < 6; k++) {
+                if (n >= cap) break;
+                size_t off = muon_matrix_offset(m, l, k);
+                size_t rows = 0, cols = 0;
+                muon_matrix_dims(m, k, &rows, &cols);
+                snprintf(out[n].name, sizeof(out[n].name), "opt.muon.L%zu.%s",
+                         l, k_muon_matrix_names[k]);
+                out[n].ptr     = m->opt_muon + off;
+                out[n].n_elems = rows * cols;
+                out[n].is_opt  = true;
+                out[n].loaded  = false;
+                n++;
+            }
+        }
+    }
     return n;
 }
 
@@ -2112,17 +4174,19 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     if (!m || !m->params || !path) return -1;
 
     const bool has_opt = include_opt_state && (m->opt_m != NULL) && (m->opt_v != NULL);
-    const size_t max_tensors = 3u * (4u + 12u * (size_t)m->cfg.n_layers);
+    const bool has_muon = include_opt_state && (m->opt_muon != NULL);
+    const size_t max_tensors = max_model_tensor_refs(&m->cfg) + 3u * 15u * (size_t)m->cfg.n_layers;
     WuBuTensorRef *refs = (WuBuTensorRef *)calloc(max_tensors, sizeof(WuBuTensorRef));
     if (!refs) return -1;
 
     /* collect_model_tensors only reads ptrs when saving */
-    size_t n_tensors = collect_model_tensors((WuBuModel *)m, has_opt, refs, max_tensors);
+    size_t n_tensors = collect_model_tensors((WuBuModel *)m, include_opt_state, refs, max_tensors);
 
     WuBuByteBuf payload;
     memset(&payload, 0, sizeof(payload));
     uint32_t n_kv = 0u;
     uint32_t opt_flag = has_opt ? 1u : 0u;
+    uint32_t muon_flag = has_muon ? 1u : 0u;
     const char *fmt_str = "wubu_selfdesc";
 
     int err = 0;
@@ -2141,7 +4205,37 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "tangent_beta",      WUBU_KV_F32, &m->cfg.tangent_beta,    4u, &n_kv);
     err |= bb_append_kv(&payload, "c_min_base",        WUBU_KV_F32, &m->cfg.c_min_base,      4u, &n_kv);
     err |= bb_append_kv(&payload, "c_min_ratio",       WUBU_KV_F32, &m->cfg.c_min_ratio,     4u, &n_kv);
+    err |= bb_append_kv(&payload, "attn_window",       WUBU_KV_U32, &m->cfg.attn_window,     4u, &n_kv);
+    err |= bb_append_kv(&payload, "attn_c_init",       WUBU_KV_F32, &m->cfg.attn_c_init,     4u, &n_kv);
+    err |= bb_append_kv(&payload, "attn_c_min",        WUBU_KV_F32, &m->cfg.attn_c_min,      4u, &n_kv);
+    err |= bb_append_kv(&payload, "attn_c_max",        WUBU_KV_F32, &m->cfg.attn_c_max,      4u, &n_kv);
+    err |= bb_append_kv(&payload, "attn_temp",         WUBU_KV_F32, &m->cfg.attn_temp,       4u, &n_kv);
+    err |= bb_append_kv(&payload, "attn_tangent_beta", WUBU_KV_F32, &m->cfg.attn_tangent_beta, 4u, &n_kv);
+    err |= bb_append_kv(&payload, "attn_nest_decay",   WUBU_KV_F32, &m->cfg.attn_nest_decay, 4u, &n_kv);
+    err |= bb_append_kv(&payload, "z_loss",            WUBU_KV_F32, &m->cfg.z_loss,           4u, &n_kv);
+    err |= bb_append_kv(&payload, "opt_type",          WUBU_KV_U32, &m->cfg.opt_type,         4u, &n_kv);
+    err |= bb_append_kv(&payload, "muon_lr",           WUBU_KV_F32, &m->cfg.muon_lr,          4u, &n_kv);
+    err |= bb_append_kv(&payload, "muon_beta",         WUBU_KV_F32, &m->cfg.muon_beta,        4u, &n_kv);
+    err |= bb_append_kv(&payload, "ns_steps",          WUBU_KV_U32, &m->cfg.ns_steps,         4u, &n_kv);
+    err |= bb_append_kv(&payload, "ns_a",              WUBU_KV_F32, &m->cfg.ns_a,             4u, &n_kv);
+    err |= bb_append_kv(&payload, "ns_b",              WUBU_KV_F32, &m->cfg.ns_b,             4u, &n_kv);
+    err |= bb_append_kv(&payload, "ns_c",              WUBU_KV_F32, &m->cfg.ns_c,             4u, &n_kv);
+    err |= bb_append_kv(&payload, "lr_schedule",       WUBU_KV_U32, &m->cfg.lr_schedule,      4u, &n_kv);
+    err |= bb_append_kv(&payload, "warmup_frac",       WUBU_KV_F32, &m->cfg.warmup_frac,      4u, &n_kv);
+    err |= bb_append_kv(&payload, "decay_frac",        WUBU_KV_F32, &m->cfg.decay_frac,       4u, &n_kv);
+    err |= bb_append_kv(&payload, "min_lr_ratio",      WUBU_KV_F32, &m->cfg.min_lr_ratio,     4u, &n_kv);
+    err |= bb_append_kv(&payload, "rope_base",         WUBU_KV_F32, &m->cfg.rope_base,        4u, &n_kv);
+    err |= bb_append_kv(&payload, "ctx_scale",         WUBU_KV_F32, &m->cfg.ctx_scale,        4u, &n_kv);
+    err |= bb_append_kv(&payload, "mtp_steps",         WUBU_KV_U32, &m->cfg.mtp_steps,         4u, &n_kv);
+    err |= bb_append_kv(&payload, "mtp_weight",        WUBU_KV_F32, &m->cfg.mtp_weight,        4u, &n_kv);
+    err |= bb_append_kv(&payload, "patch_size",        WUBU_KV_U32, &m->cfg.patch_size,        4u, &n_kv);
+    err |= bb_append_kv(&payload, "patch_entropy_thresh", WUBU_KV_F32, &m->cfg.patch_entropy_thresh, 4u, &n_kv);
+    err |= bb_append_kv(&payload, "delta_mem",            WUBU_KV_U32, &m->cfg.delta_mem,            4u, &n_kv);
+    err |= bb_append_kv(&payload, "delta_rank",           WUBU_KV_U32, &m->cfg.delta_rank,           4u, &n_kv);
+    err |= bb_append_kv(&payload, "delta_beta_init",      WUBU_KV_F32, &m->cfg.delta_beta_init,      4u, &n_kv);
+    err |= bb_append_kv(&payload, "logit_softcap",        WUBU_KV_F32, &m->cfg.logit_softcap,        4u, &n_kv);
     err |= bb_append_kv(&payload, "has_opt_state",     WUBU_KV_U32, &opt_flag,               4u, &n_kv);
+    err |= bb_append_kv(&payload, "has_muon_state",    WUBU_KV_U32, &muon_flag,              4u, &n_kv);
 
     for (size_t i = 0; i < n_tensors && err == 0; i++) {
         uint32_t nlen = (uint32_t)strlen(refs[i].name);
@@ -2196,7 +4290,9 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     return ok ? 0 : -1;
 }
 
-int wubu_load(WuBuModel *m, const char *path)
+static int wubu_load_impl(WuBuModel *m, const char *path,
+                          const WuBuConfig *override_cfg,
+                          size_t *out_loaded, size_t *out_total)
 {
     if (!m || !path) return -1;
     FILE *fp = fopen(path, "rb");
@@ -2231,8 +4327,9 @@ int wubu_load(WuBuModel *m, const char *path)
     }
 
     /* Parse KV metadata section (missing KVs keep preset defaults; unknown KVs safely skipped) */
-    WuBuConfig cfg = wubu_preset(WUBU_SCALE_BASE);
+    WuBuConfig cfg = override_cfg ? *override_cfg : wubu_preset(WUBU_SCALE_BASE);
     uint32_t has_opt_state = 0u;
+    uint32_t has_muon_state = 0u;
     size_t pos = 0u;
     for (uint32_t i = 0; i < hdr.n_kv; i++) {
         if (pos + 4u > payload_len) { free(payload); return -1; }
@@ -2252,24 +4349,60 @@ int wubu_load(WuBuModel *m, const char *path)
         if (vtype == WUBU_KV_U32 && vlen == 4u) {
             uint32_t u = 0u;
             memcpy(&u, vptr, 4u);
-            if      (MATCH_KEY("n_layers"))       cfg.n_layers       = u;
-            else if (MATCH_KEY("d_model"))        cfg.d_model        = u;
-            else if (MATCH_KEY("n_heads"))        cfg.n_heads        = u;
-            else if (MATCH_KEY("d_ff"))           cfg.d_ff           = u;
-            else if (MATCH_KEY("vocab_size"))     cfg.vocab_size     = u;
-            else if (MATCH_KEY("ctx_len"))        cfg.ctx_len        = u;
-            else if (MATCH_KEY("euclidean_mode")) cfg.euclidean_mode = u;
-            else if (MATCH_KEY("n_loops"))        cfg.n_loops        = u;
-            else if (MATCH_KEY("has_opt_state"))  has_opt_state      = u;
+            if (MATCH_KEY("has_opt_state")) {
+                has_opt_state = u;
+            } else if (MATCH_KEY("has_muon_state")) {
+                has_muon_state = u;
+            } else if (!override_cfg) {
+                if      (MATCH_KEY("n_layers"))       cfg.n_layers       = u;
+                else if (MATCH_KEY("d_model"))        cfg.d_model        = u;
+                else if (MATCH_KEY("n_heads"))        cfg.n_heads        = u;
+                else if (MATCH_KEY("d_ff"))           cfg.d_ff           = u;
+                else if (MATCH_KEY("vocab_size"))     cfg.vocab_size     = u;
+                else if (MATCH_KEY("ctx_len"))        cfg.ctx_len        = u;
+                else if (MATCH_KEY("euclidean_mode")) cfg.euclidean_mode = u;
+                else if (MATCH_KEY("n_loops"))        cfg.n_loops        = u;
+            else if (MATCH_KEY("mtp_steps"))      cfg.mtp_steps      = u;
+            else if (MATCH_KEY("patch_size"))     cfg.patch_size     = u;
+            else if (MATCH_KEY("delta_mem"))      cfg.delta_mem      = u;
+            else if (MATCH_KEY("delta_rank"))     cfg.delta_rank     = u;
+                else if (MATCH_KEY("attn_window"))    cfg.attn_window    = u;
+                else if (MATCH_KEY("opt_type"))       cfg.opt_type       = u;
+                else if (MATCH_KEY("ns_steps"))       cfg.ns_steps       = u;
+                else if (MATCH_KEY("lr_schedule"))    cfg.lr_schedule    = u;
+            }
         } else if (vtype == WUBU_KV_F32 && vlen == 4u) {
             float f = 0.0f;
             memcpy(&f, vptr, 4u);
-            if      (MATCH_KEY("loop_alpha"))        cfg.loop_alpha        = f;
-            else if (MATCH_KEY("contrastive_gamma")) cfg.contrastive_gamma = f;
-            else if (MATCH_KEY("lambda_conf"))       cfg.lambda_conf       = f;
-            else if (MATCH_KEY("tangent_beta"))      cfg.tangent_beta      = f;
-            else if (MATCH_KEY("c_min_base"))        cfg.c_min_base        = f;
-            else if (MATCH_KEY("c_min_ratio"))       cfg.c_min_ratio       = f;
+            if (!override_cfg) {
+                if      (MATCH_KEY("loop_alpha"))        cfg.loop_alpha        = f;
+                else if (MATCH_KEY("contrastive_gamma")) cfg.contrastive_gamma = f;
+                else if (MATCH_KEY("lambda_conf"))       cfg.lambda_conf       = f;
+                else if (MATCH_KEY("tangent_beta"))      cfg.tangent_beta      = f;
+                else if (MATCH_KEY("c_min_base"))        cfg.c_min_base        = f;
+                else if (MATCH_KEY("c_min_ratio"))       cfg.c_min_ratio       = f;
+            else if (MATCH_KEY("mtp_weight"))           cfg.mtp_weight           = f;
+            else if (MATCH_KEY("patch_entropy_thresh")) cfg.patch_entropy_thresh = f;
+            else if (MATCH_KEY("delta_beta_init"))      cfg.delta_beta_init      = f;
+            else if (MATCH_KEY("logit_softcap"))        cfg.logit_softcap        = f;
+                else if (MATCH_KEY("attn_c_init"))       cfg.attn_c_init       = f;
+                else if (MATCH_KEY("attn_c_min"))        cfg.attn_c_min        = f;
+                else if (MATCH_KEY("attn_c_max"))        cfg.attn_c_max        = f;
+                else if (MATCH_KEY("attn_temp"))         cfg.attn_temp         = f;
+                else if (MATCH_KEY("attn_tangent_beta")) cfg.attn_tangent_beta = f;
+                else if (MATCH_KEY("attn_nest_decay"))   cfg.attn_nest_decay   = f;
+                else if (MATCH_KEY("z_loss"))            cfg.z_loss            = f;
+                else if (MATCH_KEY("muon_lr"))           cfg.muon_lr           = f;
+                else if (MATCH_KEY("muon_beta"))         cfg.muon_beta         = f;
+                else if (MATCH_KEY("ns_a"))              cfg.ns_a              = f;
+                else if (MATCH_KEY("ns_b"))              cfg.ns_b              = f;
+                else if (MATCH_KEY("ns_c"))              cfg.ns_c              = f;
+                else if (MATCH_KEY("warmup_frac"))       cfg.warmup_frac       = f;
+                else if (MATCH_KEY("decay_frac"))        cfg.decay_frac        = f;
+                else if (MATCH_KEY("min_lr_ratio"))      cfg.min_lr_ratio      = f;
+                else if (MATCH_KEY("rope_base"))         cfg.rope_base         = f;
+                else if (MATCH_KEY("ctx_scale"))         cfg.ctx_scale         = f;
+            }
         }
         #undef MATCH_KEY
     }
@@ -2288,15 +4421,24 @@ int wubu_load(WuBuModel *m, const char *path)
             return -1;
         }
     }
+    if (has_muon_state) {
+        m->opt_muon = (float *)calloc(m->n_params, sizeof(float));
+        if (!m->opt_muon) {
+            wubu_free(m);
+            free(payload);
+            return -1;
+        }
+    }
 
-    const size_t max_tensors = 3u * (4u + 12u * (size_t)m->cfg.n_layers);
+    const size_t max_tensors = max_model_tensor_refs(&m->cfg) + 3u * 15u * (size_t)m->cfg.n_layers;
     WuBuTensorRef *refs = (WuBuTensorRef *)calloc(max_tensors, sizeof(WuBuTensorRef));
     if (!refs) {
         wubu_free(m);
         free(payload);
         return -1;
     }
-    size_t n_model_refs = collect_model_tensors(m, has_opt_state != 0u, refs, max_tensors);
+    size_t n_model_refs = collect_model_tensors(m, (has_opt_state != 0u) || (has_muon_state != 0u),
+                                                refs, max_tensors);
     size_t n_weight_refs = 0u;
     for (size_t i = 0; i < n_model_refs; i++) {
         if (!refs[i].is_opt) n_weight_refs++;
@@ -2338,19 +4480,53 @@ int wubu_load(WuBuModel *m, const char *path)
 
     size_t newly_init = (n_weight_refs >= loaded_weights) ? (n_weight_refs - loaded_weights) : 0u;
     if (skipped_extra > 0u) {
-        printf("[wubu_load] %s: loaded %zu/%zu tensors, %zu newly initialized, %zu skipped\n",
+        fprintf(stderr, "[wubu_load] %s: loaded %zu/%zu tensors, %zu newly initialized, %zu skipped\n",
                path, loaded_weights, n_weight_refs, newly_init, skipped_extra);
     } else {
-        printf("[wubu_load] %s: loaded %zu/%zu tensors, %zu newly initialized\n",
+        fprintf(stderr, "[wubu_load] %s: loaded %zu/%zu tensors, %zu newly initialized\n",
                path, loaded_weights, n_weight_refs, newly_init);
     }
 
     free(refs);
     free(payload);
 
+    if (out_loaded) *out_loaded = loaded_weights;
+    if (out_total)  *out_total  = n_weight_refs;
+
     m->step            = hdr.step;
     m->tokens_seen     = hdr.tokens_seen;
     m->best_val_bpc    = hdr.best_val_bpc;
     m->last_train_loss = hdr.last_train_loss;
     return 0;
+}
+
+int wubu_load(WuBuModel *m, const char *path)
+{
+    return wubu_load_impl(m, path, NULL, NULL, NULL);
+}
+
+int wubu_load_warm(WuBuModel *m, const char *path,
+                   const WuBuConfig *override_cfg,
+                   size_t *out_loaded, size_t *out_total)
+{
+    return wubu_load_impl(m, path, override_cfg, out_loaded, out_total);
+}
+
+int wubu_load_with_config(WuBuModel *m, const char *path, const WuBuConfig *cfg_override)
+{
+    return wubu_load_impl(m, path, cfg_override, NULL, NULL);
+}
+
+int wubu_load_with_delta(WuBuModel *m, const char *path,
+                         uint32_t delta_mem, uint32_t delta_rank,
+                         float delta_beta_init)
+{
+    WuBuModel tmp;
+    if (wubu_load(&tmp, path) != 0) return -1;
+    WuBuConfig ov = tmp.cfg;
+    wubu_free(&tmp);
+    ov.delta_mem = delta_mem;
+    if (delta_rank > 0u) ov.delta_rank = delta_rank;
+    if (delta_beta_init > 1e-4f && delta_beta_init < 1.0f - 1e-4f) ov.delta_beta_init = delta_beta_init;
+    return wubu_load_impl(m, path, &ov, NULL, NULL);
 }
