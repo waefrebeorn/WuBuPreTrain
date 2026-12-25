@@ -7,22 +7,42 @@ BEST_MANIFEST="$REPO_DIR/checkpoints/wubu.best.manifest.json"
 EVAL_HIST="$REPO_DIR/checkpoints/eval_history.jsonl"
 
 echo "=== WUBU SITREP ==="
-if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
-  echo "daemon: RUNNING (pid $(cat "$PIDFILE"))"
+DAEMON_PID=""
+if [ -f "$PIDFILE" ]; then
+  DAEMON_PID="$(cat "$PIDFILE" 2>/dev/null || true)"
+fi
+if [ -n "$DAEMON_PID" ] && kill -0 "$DAEMON_PID" 2>/dev/null; then
+  echo "daemon: RUNNING (pid $DAEMON_PID)"
 else
+  DAEMON_PID=""
   echo "daemon: STOPPED"
 fi
 
+# Count zombies that actually belong to the daemon; system-wide zombies from
+# unrelated desktop/sandbox helpers must not be reported as WuBu zombies.
+ALL_ZOMBIES="$(ps -eo pid,ppid,stat,comm | awk '$3 ~ /^Z/' | wc -l)"
+DAEMON_ZOMBIES=0
+if [ -n "$DAEMON_PID" ]; then
+  DAEMON_ZOMBIES="$(ps -eo pid,ppid,stat,comm | awk -v p="$DAEMON_PID" '$2 == p && $3 ~ /^Z/' | wc -l)"
+fi
 echo "active_wubu_procs: $(pgrep -a wubu || echo none)"
-echo "zombies: $(ps -eo pid,ppid,stat,comm | awk '$3 ~ /Z/' | wc -l)"
+echo "zombies: $DAEMON_ZOMBIES"
+echo "system_zombies: $ALL_ZOMBIES"
 
 if [ -f "$SITREP_JSON" ]; then
   python3 - "$SITREP_JSON" "$BEST_MANIFEST" "$EVAL_HIST" << 'PYEOF'
 import json, os, sys
 
 sitrep_path, manifest_path, hist_path = sys.argv[1:4]
-with open(sitrep_path, "r", encoding="utf-8") as f:
-    d = json.load(f)
+try:
+    with open(sitrep_path, "r", encoding="utf-8") as f:
+        d = json.load(f)
+except (OSError, ValueError) as exc:
+    print(f"sitrep: UNREADABLE ({exc})")
+    sys.exit(0)
+if not isinstance(d, dict):
+    print("sitrep: UNREADABLE (JSON root is not an object)")
+    sys.exit(0)
 
 print(
     f"status={d.get('status')} | cycle={d.get('cycle')} | step={d.get('step')} | "

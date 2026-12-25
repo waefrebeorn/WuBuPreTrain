@@ -18,6 +18,7 @@ import ast
 import collections
 import hashlib
 import copy
+import http.client
 import io
 import json
 import zlib
@@ -55,11 +56,17 @@ def compute_backoff_delay(attempt: int, retry_after=None, base: float = 1.0, cap
 
 def fetch_json_with_backoff(url: str, max_retries: int = 6, timeout: int = 25) -> dict:
     last_exc = None
+    if max_retries < 1:
+        max_retries = 1
     for attempt in range(max_retries):
         req = urllib.request.Request(url, headers={"User-Agent": "WuBuPreTrain-WuBu/1.0"})
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+                body = resp.read()
+            payload = json.loads(body.decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError(f"expected JSON object response, got {type(payload).__name__}")
+            return payload
         except urllib.error.HTTPError as exc:
             last_exc = exc
             retry_after = exc.headers.get("Retry-After") if exc.headers else None
@@ -69,7 +76,9 @@ def fetch_json_with_backoff(url: str, max_retries: int = 6, timeout: int = 25) -
                 time.sleep(wait)
                 continue
             raise
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+        except (urllib.error.URLError, TimeoutError, OSError,
+                http.client.HTTPException, json.JSONDecodeError,
+                UnicodeDecodeError, ValueError) as exc:
             last_exc = exc
             if attempt + 1 < max_retries:
                 wait = compute_backoff_delay(attempt)
@@ -696,11 +705,21 @@ class ParquetSource:
                 f_params["where"] = self.where
                 try:
                     payload = fetch_json_with_backoff(f"{HF_FILTER_URL}?{urllib.parse.urlencode(f_params)}")
-                except Exception:
+                except Exception as exc:
+                    sys.stderr.write(
+                        f"[stream_parquet] filter endpoint unavailable for {self.key}: "
+                        f"{exc}; falling back to /rows\n")
                     self.filter_supported = False
             if payload is None:
                 payload = fetch_json_with_backoff(f"{HF_ROWS_URL}?{urllib.parse.urlencode(base_params)}")
+            if not isinstance(payload, dict):
+                raise ValueError(f"malformed rows response for {self.key}: expected object")
             rows = payload.get("rows", [])
+            if not isinstance(rows, list):
+                raise ValueError(f"malformed rows response for {self.key}: 'rows' is not a list")
+            for row_item in rows:
+                if not isinstance(row_item, dict):
+                    raise ValueError(f"malformed row entry for {self.key}: expected object")
             if not rows:
                 self.exhausted = True
                 return None
@@ -779,7 +798,13 @@ def stream_weighted_sources(sources: list, batch_rows: int, max_bytes: int, seed
             sync_offsets(sources, offsets_state)
             save_offsets(offsets_path, offsets_state)
 
+        if not isinstance(item, dict):
+            sys.stderr.write(f"[stream_parquet] discarding malformed row from {src.key}\n")
+            continue
         row = item.get("row", {})
+        if not isinstance(row, dict):
+            sys.stderr.write(f"[stream_parquet] discarding row with non-object payload from {src.key}\n")
+            continue
         text = resolve_text_field(row, src.field)
         if not text:
             continue
@@ -2427,13 +2452,31 @@ def main() -> int:
         if os.path.exists(raw):
             with open(raw, "r", encoding="utf-8") as f:
                 raw = f.read()
-        val_bpc = json.loads(raw)
+        try:
+            val_bpc = json.loads(raw)
+        except (ValueError, json.JSONDecodeError) as exc:
+            sys.stderr.write(f"[stream_parquet] invalid --update-doremi-weights JSON: {exc}\n")
+            return 2
+        if not isinstance(val_bpc, dict):
+            sys.stderr.write("[stream_parquet] --update-doremi-weights must be a JSON object\n")
+            return 2
         cur_w = load_json_map(args.doremi_weights_file) if args.doremi_weights_file else {}
         new_w = doremi_update_weights(cur_w, val_bpc, step_size=args.doremi_step_size)
         if args.doremi_weights_file:
             atomic_write_json(args.doremi_weights_file, new_w)
         print(json.dumps(new_w, sort_keys=True))
         return 0
+
+    val_guard = None
+    if args.val_offset_guard:
+        try:
+            parts = [int(x) for x in args.val_offset_guard.split(":")]
+            if len(parts) != 2:
+                raise ValueError("expected START:END")
+            val_guard = ValidationOffsetGuard(parts[0], parts[1])
+        except ValueError as exc:
+            sys.stderr.write(f"[stream_parquet] invalid --val-offset-guard {args.val_offset_guard!r}: {exc}\n")
+            return 2
 
     try:
         source_specs = build_sources(args)
@@ -2518,7 +2561,7 @@ def main() -> int:
             doc_sentinel=args.doc_sentinel,
             min_row_bytes=args.min_row_bytes,
             max_row_bytes=args.max_row_bytes,
-            val_guard=ValidationOffsetGuard(*[int(x) for x in args.val_offset_guard.split(":")]) if (":" in args.val_offset_guard) else None,
+            val_guard=val_guard,
             emit_basin_headers=args.emit_basin_headers or bool(args.basin_profile or args.basin_config),
             basin_header_fmt=args.basin_header_fmt,
             health_tracker=BasinHealthTracker(fail_limit=args.basin_fail_limit, cooldown_sec=args.basin_cooldown_sec),

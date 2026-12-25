@@ -478,5 +478,97 @@ else
 fi
 rm -rf "$GATE_P_DIR"
 
+# Gate Q: Lexicon honesty, script regression safety, CLI bounds, prune step ordering and zombie scoping
+GATE_Q_DIR="/tmp/wubu_reg_p$$_gate_q"
+rm -rf "$GATE_Q_DIR"
+mkdir -p "$GATE_Q_DIR/repo/checkpoints"
+GATE_Q_OK=1
+
+if ! python3 - "$GATE_Q_DIR" <<'PYEOF' >"$GATE_Q_DIR/lexicon.out" 2>&1
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("eval_scorecard", "scripts/eval_scorecard.py")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+real_ratio, _, real_ppl = mod._lexical_analysis(
+    "The capital of France is Paris and the history of the Roman Empire.")
+gib_ratio, _, gib_ppl = mod._lexical_analysis(
+    "cholesterolic metoring zorblax quimtastic flembric snorfle wuggle")
+assert real_ratio > 0.80, f"real English ratio {real_ratio:.4f} <= 0.80"
+assert gib_ratio < 0.50, f"gibberish ratio {gib_ratio:.4f} >= 0.50"
+assert real_ppl < gib_ppl, f"lexicon ppl real={real_ppl} gib={gib_ppl}"
+assert len(mod._load_english_lexicon()) >= 2000, "lexicon smaller than 2000 words"
+print(f"lexicon real_ratio={real_ratio:.3f} gibberish_ratio={gib_ratio:.3f} real_ppl={real_ppl:.1f} gib_ppl={gib_ppl:.1f}")
+PYEOF
+then
+  GATE_Q_OK=0
+fi
+
+set +e
+printf 'BROKENBUNDLE' > "$GATE_Q_DIR/bad.wubuomni"
+python3 scripts/stream_omni_parquet.py --offline-selftest --limit 4 2>"$GATE_Q_DIR/omni.err" \
+  | head -c 64 >/dev/null
+OMNI_ARR=("${PIPESTATUS[@]}")
+python3 scripts/wubu_ckpt_tool.py omni-inspect "$GATE_Q_DIR/bad.wubuomni" >/dev/null 2>"$GATE_Q_DIR/omni_bad.err"
+OMNI_BAD_RC=$?
+"$FAST_BIN" --load /dev/null --tokens -5 >/dev/null 2>"$GATE_Q_DIR/cli1.err"
+CLI1_RC=$?
+"$FAST_BIN" --train /dev/null --steps 1 --top-p 1.5 >/dev/null 2>"$GATE_Q_DIR/cli2.err"
+CLI2_RC=$?
+"$FAST_BIN" --train /dev/null --steps 1 --ring-kb -5 >/dev/null 2>"$GATE_Q_DIR/cli3.err"
+CLI3_RC=$?
+"$FAST_BIN" --train /dev/null --steps 1 --dist-world 0 >/dev/null 2>"$GATE_Q_DIR/cli4.err"
+CLI4_RC=$?
+set -e
+
+if [ "${OMNI_ARR[0]}" -ne 0 ] || grep -qi "BrokenPipeError\|Traceback" "$GATE_Q_DIR/omni.err"; then
+  GATE_Q_OK=0
+fi
+if [ "$OMNI_BAD_RC" -eq 0 ] || grep -qi "Traceback" "$GATE_Q_DIR/omni_bad.err"; then
+  GATE_Q_OK=0
+fi
+if [ "$CLI1_RC" -ne 2 ] || [ "$CLI2_RC" -ne 2 ] || [ "$CLI3_RC" -ne 2 ] || [ "$CLI4_RC" -ne 2 ]; then
+  GATE_Q_OK=0
+fi
+
+# Prune must keep the checkpoint with the highest step even if its mtime is older.
+python3 -c "open('$GATE_Q_DIR/corpus.txt','w').write('wubu hyperbolic geometry training corpus ' * 200)"
+if ! "$FAST_BIN" --train "$GATE_Q_DIR/corpus.txt" --scale tiny --steps 2 --batch 2 --workers 1 \
+      --save "$GATE_Q_DIR/a.wubu" >/dev/null 2>&1 || \
+   ! "$FAST_BIN" --train "$GATE_Q_DIR/corpus.txt" --scale tiny --steps 5 --batch 2 --workers 1 \
+      --save "$GATE_Q_DIR/b.wubu" >/dev/null 2>&1; then
+  GATE_Q_OK=0
+else
+  touch -d "2000-01-01" "$GATE_Q_DIR/b.wubu"
+  if ! python3 scripts/wubu_ckpt_tool.py prune --dir "$GATE_Q_DIR" --keep 1 --json \
+        >"$GATE_Q_DIR/prune.json" 2>&1 || \
+     ! python3 - "$GATE_Q_DIR/prune.json" "$GATE_Q_DIR/b.wubu" <<'PYEOF'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert len(d["kept"]) == 1 and d["kept"][0].endswith("b.wubu"), d
+assert len(d["removed"]) == 1 and d["removed"][0].endswith("a.wubu"), d
+PYEOF
+  then
+    GATE_Q_OK=0
+  fi
+fi
+
+WUBU_REPO_DIR="$GATE_Q_DIR/repo" ./scripts/sitrep.sh >"$GATE_Q_DIR/sitrep.out" 2>&1 || true
+if ! grep -q '^zombies: 0$' "$GATE_Q_DIR/sitrep.out" || \
+   ! grep -q '^system_zombies: ' "$GATE_Q_DIR/sitrep.out" || \
+   ! grep -q 'reap_children' scripts/wubu_daemon.sh; then
+  GATE_Q_OK=0
+fi
+
+if [ "$GATE_Q_OK" -eq 1 ]; then
+  gate_pass "Gate Q: Lexicon honesty, Omni streamer SIGPIPE, malformed-input safety, CLI bounds, prune step ordering & daemon zombie scoping verified"
+else
+  cat "$GATE_Q_DIR/lexicon.out" "$GATE_Q_DIR/omni.err" "$GATE_Q_DIR/omni_bad.err" \
+      "$GATE_Q_DIR/cli1.err" "$GATE_Q_DIR/cli2.err" "$GATE_Q_DIR/cli3.err" \
+      "$GATE_Q_DIR/cli4.err" "$GATE_Q_DIR/sitrep.out" >&2 2>/dev/null || true
+  gate_fail "Gate Q: Lexicon/script/CLI/zombie regression check failed"
+fi
+rm -rf "$GATE_Q_DIR"
+
+
 echo "=== Regression Eval Summary: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]

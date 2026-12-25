@@ -69,7 +69,13 @@ double wubu_reason_z_loss(const double *logits, size_t n_classes,
         return 0.0;
     }
     double max_logit = logits[0];
+    if (!isfinite(max_logit)) {
+        return 0.0;
+    }
     for (size_t i = 1; i < n_classes; i++) {
+        if (!isfinite(logits[i])) {
+            return 0.0;
+        }
         if (logits[i] > max_logit) {
             max_logit = logits[i];
         }
@@ -79,6 +85,9 @@ double wubu_reason_z_loss(const double *logits, size_t n_classes,
         sum_exp += exp(logits[i] - max_logit);
     }
     double log_z = max_logit + log(sum_exp);
+    if (!isfinite(log_z)) {
+        return 0.0;
+    }
     return cfg->z_loss_weight * log_z * log_z;
 }
 
@@ -1027,12 +1036,20 @@ double wubu_reason_circular_rbar(const double *angles, size_t n)
     }
     double sum_cos = 0.0;
     double sum_sin = 0.0;
+    size_t finite_count = 0;
     for (size_t i = 0; i < n; i++) {
+        if (!isfinite(angles[i])) {
+            continue;
+        }
         sum_cos += cos(angles[i]);
         sum_sin += sin(angles[i]);
+        finite_count++;
     }
-    sum_cos /= (double)n;
-    sum_sin /= (double)n;
+    if (finite_count == 0u) {
+        return 0.0;
+    }
+    sum_cos /= (double)finite_count;
+    sum_sin /= (double)finite_count;
     return sqrt(sum_cos * sum_cos + sum_sin * sum_sin);
 }
 
@@ -1079,15 +1096,21 @@ int wubu_reason_collapse_probe(const uint32_t *codes, size_t n_codes_entries,
 double wubu_reason_conformal_factor(double curvature, const double *x,
                                      size_t dim)
 {
-    if (x == NULL || dim == 0) {
+    if (x == NULL || dim == 0 || !isfinite(curvature) || curvature < 0.0) {
         return 2.0;
     }
     double norm_sq = 0.0;
     for (size_t i = 0; i < dim; i++) {
+        if (!isfinite(x[i])) {
+            return 2.0;
+        }
         norm_sq += x[i] * x[i];
     }
+    if (!isfinite(norm_sq)) {
+        return 2.0;
+    }
     double denom = 1.0 - curvature * norm_sq;
-    if (denom <= 1.0e-12) {
+    if (!(denom > 1.0e-12)) {
         denom = 1.0e-12;
     }
     return 2.0 / denom;
@@ -1097,11 +1120,20 @@ double wubu_reason_conformal_clip_scale(double curvature, const double *x,
                                          size_t dim, double hclip,
                                          double grad_norm)
 {
-    if (hclip <= 0.0 || grad_norm <= 0.0) {
-        return (grad_norm <= 0.0) ? 1.0 : 0.0;
+    if (!isfinite(grad_norm) || grad_norm <= 0.0) {
+        return 1.0;
+    }
+    if (!isfinite(hclip)) {
+        return 1.0;
+    }
+    if (hclip <= 0.0) {
+        return 0.0;
     }
     double lambda = wubu_reason_conformal_factor(curvature, x, dim);
     double riemannian = grad_norm / lambda;
+    if (!isfinite(riemannian)) {
+        return 0.0;
+    }
     if (riemannian <= hclip) {
         return 1.0;
     }
@@ -1347,26 +1379,25 @@ int wubu_reason_zephyr_encode_tile(const double *pcm, size_t n_samples,
         if (r < 0.0) {
             r = 0.0;
         }
-        if (r > 1.0) {
-            r = 1.0;
+        if (r > limit) {
+            r = limit;
         }
         if (g < 0.0) {
             g = 0.0;
         }
-        if (g > 1.0) {
-            g = 1.0;
+        if (g > limit) {
+            g = limit;
         }
         if (b < 0.0) {
             b = 0.0;
         }
-        if (b > 1.0) {
-            b = 1.0;
+        if (b > limit) {
+            b = limit;
         }
         tile_out[col * 3 + 0] = r;
         tile_out[col * 3 + 1] = g;
         tile_out[col * 3 + 2] = b;
     }
-    (void)limit;
     return 0;
 }
 
@@ -1458,7 +1489,11 @@ static int reason_ppm_next_int(const uint8_t *data, size_t len, size_t *pos,
         if (c < '0' || c > '9') {
             break;
         }
-        value = value * 10u + (uint32_t)(c - '0');
+        uint32_t digit = (uint32_t)(c - '0');
+        if (value > (UINT32_MAX - digit) / 10u) {
+            return -1;
+        }
+        value = value * 10u + digit;
         digits++;
         (*pos)++;
     }
@@ -1489,6 +1524,9 @@ int wubu_reason_ppm_decode(const uint8_t *data, size_t len,
         return -1;
     }
     if (w == 0 || h == 0 || maxval == 0 || maxval > 65535u) {
+        return -1;
+    }
+    if ((uint64_t)w * (uint64_t)h > (uint64_t)SIZE_MAX / 3u) {
         return -1;
     }
     size_t n_pixels = (size_t)w * (size_t)h * 3u;
@@ -1556,7 +1594,8 @@ int wubu_reason_bmp_decode(const uint8_t *data, size_t len,
     int32_t height = (int32_t)reason_rd_le32(data + 22);
     uint16_t bpp = reason_rd_le16(data + 28);
     uint32_t compression = reason_rd_le32(data + 30);
-    if (width <= 0 || height == 0 || bpp != 24 || compression != 0) {
+    if (width <= 0 || height == 0 || bpp != 24 || compression != 0 ||
+        height == INT32_MIN) {
         return -1;
     }
     int top_down = height < 0;
@@ -1565,7 +1604,14 @@ int wubu_reason_bmp_decode(const uint8_t *data, size_t len,
     }
     size_t w = (size_t)width;
     size_t h = (size_t)height;
+    if (w > SIZE_MAX / 3u || h > SIZE_MAX / 3u ||
+        w * h > SIZE_MAX / 3u) {
+        return -1;
+    }
     size_t row_size = ((w * 3u + 3u) / 4u) * 4u;
+    if (h > 0u && row_size > (SIZE_MAX - (size_t)pixel_offset) / h) {
+        return -1;
+    }
     if ((size_t)pixel_offset + row_size * h > len) {
         return -1;
     }
@@ -1683,28 +1729,38 @@ int wubu_reason_png_decode(const uint8_t *data, size_t len,
             interlace = cdata[12];
             have_ihdr = 1;
         } else if (memcmp(ctype, "IDAT", 4) == 0) {
-            if (idat_len + clen > idat_cap) {
-                size_t new_cap = idat_cap == 0 ? (size_t)clen + 64u
-                                               : idat_cap * 2u;
-                while (new_cap < idat_len + clen) {
-                    new_cap *= 2u;
-                }
-                uint8_t *grown = (uint8_t *)realloc(idat, new_cap);
-                if (grown == NULL) {
+            if (clen > 0u) {
+                if (clen > 64u * 1024u * 1024u || idat_len > SIZE_MAX - clen) {
                     free(idat);
                     return -1;
                 }
-                idat = grown;
-                idat_cap = new_cap;
+                if (idat_len + clen > idat_cap) {
+                    size_t new_cap = idat_cap == 0 ? (size_t)clen + 64u
+                                                   : idat_cap * 2u;
+                    while (new_cap < idat_len + clen) {
+                        if (new_cap > SIZE_MAX / 2u) {
+                            new_cap = idat_len + clen;
+                            break;
+                        }
+                        new_cap *= 2u;
+                    }
+                    uint8_t *grown = (uint8_t *)realloc(idat, new_cap);
+                    if (grown == NULL) {
+                        free(idat);
+                        return -1;
+                    }
+                    idat = grown;
+                    idat_cap = new_cap;
+                }
+                memcpy(idat + idat_len, cdata, clen);
+                idat_len += clen;
             }
-            memcpy(idat + idat_len, cdata, clen);
-            idat_len += clen;
         } else if (memcmp(ctype, "IEND", 4) == 0) {
             have_iend = 1;
         }
         pos += (size_t)clen + 12u;
     }
-    if (!have_ihdr || !have_iend || idat == NULL ||
+    if (!have_ihdr || !have_iend || idat == NULL || idat_len == 0u ||
         depth != 8 || interlace != 0 ||
         (color != 2 && color != 6) ||
         width == 0 || height == 0 ||
@@ -1930,6 +1986,7 @@ int wubu_reason_temporal_hierarchy(const uint64_t *timestamps_ns,
                                    uint32_t *payload_order)
 {
     if (timestamps_ns == NULL || payload_ids == NULL || n == 0 ||
+        n > (size_t)UINT32_MAX ||
         level_durations_ns == NULL || n_levels == 0 ||
         slices == NULL || n_slices_out == NULL || payload_order == NULL) {
         return -1;
@@ -1994,8 +2051,8 @@ int wubu_reason_temporal_hierarchy(const uint64_t *timestamps_ns,
                 memset(s, 0, sizeof(*s));
                 s->level = l;
                 s->bucket = b;
-                s->start_ns = b * dur;
-                s->end_ns = (b + 1u) * dur;
+                s->start_ns = (b > UINT64_MAX / dur) ? UINT64_MAX : b * dur;
+                s->end_ns = (b >= UINT64_MAX / dur) ? UINT64_MAX : (b + 1u) * dur;
                 s->frame_count = 1;
                 s->payload_begin = (uint32_t)i;
                 s->parent_index = UINT32_MAX;
@@ -2004,8 +2061,8 @@ int wubu_reason_temporal_hierarchy(const uint64_t *timestamps_ns,
                 memset(s, 0, sizeof(*s));
                 s->level = l;
                 s->bucket = b;
-                s->start_ns = b * dur;
-                s->end_ns = (b + 1u) * dur;
+                s->start_ns = (b > UINT64_MAX / dur) ? UINT64_MAX : b * dur;
+                s->end_ns = (b >= UINT64_MAX / dur) ? UINT64_MAX : (b + 1u) * dur;
                 s->payload_begin = (uint32_t)i;
                 s->parent_index = UINT32_MAX;
                 prev_bucket = b;
@@ -2069,7 +2126,8 @@ int wubu_reason_pack_bfd(const WuBuReasonPackItem *items, size_t n_items,
                          size_t slots_cap, WuBuReasonPackResult *result)
 {
     if (items == NULL || result == NULL || budget == 0 ||
-        n_items > slots_cap || (n_items > 0 && slots == NULL)) {
+        n_items > slots_cap || n_items > (size_t)UINT32_MAX ||
+        (n_items > 0 && slots == NULL)) {
         return -1;
     }
     memset(result, 0, sizeof(*result));
@@ -2107,7 +2165,7 @@ int wubu_reason_pack_bfd(const WuBuReasonPackItem *items, size_t n_items,
     }
 
     uint32_t n_seq = 0;
-    uint32_t total_tokens = 0;
+    uint64_t total_tokens = 0;
     for (size_t k = 0; k < n_items; k++) {
         size_t idx = order[k];
         uint32_t tok = items[idx].tokens;
@@ -2131,6 +2189,12 @@ int wubu_reason_pack_bfd(const WuBuReasonPackItem *items, size_t n_items,
         place[k].item_idx = (uint32_t)idx;
         bin_used[best] += tok;
         total_tokens += tok;
+        if (total_tokens > UINT32_MAX) {
+            free(order);
+            free(bin_used);
+            free(place);
+            return -1;
+        }
     }
 
     qsort(place, n_items, sizeof(ReasonPlacement), reason_place_cmp);
@@ -2142,9 +2206,17 @@ int wubu_reason_pack_bfd(const WuBuReasonPackItem *items, size_t n_items,
         slots[k].item_id = it->item_id;
         slots[k].modality = it->modality;
     }
+    uint64_t padded_tokens = (uint64_t)n_seq * (uint64_t)budget;
+    if (padded_tokens < total_tokens ||
+        padded_tokens - total_tokens > UINT32_MAX) {
+        free(order);
+        free(bin_used);
+        free(place);
+        return -1;
+    }
     result->n_sequences = n_seq;
-    result->total_tokens = total_tokens;
-    result->total_padding = n_seq * budget - total_tokens;
+    result->total_tokens = (uint32_t)total_tokens;
+    result->total_padding = (uint32_t)(padded_tokens - total_tokens);
     result->fill_ratio = (n_seq == 0) ? 0.0
                                       : (double)total_tokens /
                                         ((double)n_seq * (double)budget);
@@ -2267,7 +2339,7 @@ uint64_t wubu_reason_acoustic_fingerprint(const double *pcm, size_t n_samples,
 {
     if (pcm == NULL || band_freqs == NULL || sample_rate == 0 ||
         n_samples == 0 || n_bands == 0 || n_frames == 0 ||
-        n_bands * n_frames > 64) {
+        (uint64_t)n_bands * (uint64_t)n_frames > 64u) {
         return 0;
     }
     double energy[64];

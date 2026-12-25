@@ -735,7 +735,11 @@ int wubu_dedup_init(WuBuDedupFilter *f, const WuBuDedupConfig *cfg)
     f->bloom = (uint64_t *)calloc(f->bloom_words, sizeof(uint64_t));
     f->lsh_counts = (uint32_t *)calloc(f->lsh_buckets, sizeof(uint32_t));
     size_t lsh_slots = (size_t)f->lsh_buckets * (size_t)f->lsh_cap;
-    if (f->lsh_cap != 0 && lsh_slots > SIZE_MAX / (size_t)f->lsh_rows) goto fail;
+    if (f->lsh_cap != 0 &&
+        (lsh_slots > SIZE_MAX / (size_t)f->lsh_rows ||
+         lsh_slots * (size_t)f->lsh_rows > SIZE_MAX / sizeof(uint64_t))) {
+        goto fail;
+    }
     f->lsh_sigs = (uint64_t *)calloc(lsh_slots * (size_t)f->lsh_rows,
                                      sizeof(uint64_t));
     f->cm_sketch = (uint16_t *)calloc((size_t)f->cm_depth * f->cm_width,
@@ -903,6 +907,7 @@ static void dedup_lsh_insert(WuBuDedupFilter *f, const uint64_t *sig,
 
 static int dedup_prepare_scratch(WuBuDedupFilter *f, size_t doc_len)
 {
+    if (doc_len == SIZE_MAX) return -1;
     if (f->norm_cap < doc_len + 1u) {
         size_t want = doc_len + 1u;
         uint8_t *nb = (uint8_t *)realloc(f->norm_buf, want);
@@ -913,6 +918,7 @@ static int dedup_prepare_scratch(WuBuDedupFilter *f, size_t doc_len)
     size_t chunk = f->cfg.chunk_bytes ? f->cfg.chunk_bytes : 1u;
     size_t blocks = (doc_len + chunk - 1u) / chunk;
     if (blocks == 0u) blocks = 1u;
+    if (blocks > SIZE_MAX / sizeof(uint64_t)) return -1;
     uint64_t *bh = (uint64_t *)realloc(f->block_hashes,
                                        blocks * sizeof(uint64_t));
     if (!bh) return -1;

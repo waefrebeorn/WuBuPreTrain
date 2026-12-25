@@ -494,8 +494,11 @@ int wubu_omni_fuzz_suite(WuBuOmniFuzzReport *out)
         float pcm_out[512];
         size_t written = 0u;
         total++;
-        (void)wubu_zephyr_decode_rgb(&zcfg, tile, pcm_out, 512u, &written);
-        passed++;
+        if (wubu_zephyr_decode_rgb(NULL, tile, pcm_out, 512u, &written) != 0)
+            passed++;
+        total++;
+        if (wubu_zephyr_decode_rgb(&zcfg, tile, NULL, 512u, &written) != 0)
+            passed++;
         free(tile);
     }
 

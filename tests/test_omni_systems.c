@@ -1374,6 +1374,30 @@ static void test_omni_127_action_chunks(void)
     printf("[metric] OMNI-127 worst_error=%.6f bound=%.6f\n", worst, max_error);
 }
 
+static void test_systems_overflow_regressions(void)
+{
+    uint8_t pixel[3] = {1u, 2u, 3u};
+    WuBuPatchKernelCfg pcfg = {1u, 255.0f};
+    float patch_out[3] = {0.0f, 0.0f, 0.0f};
+    uint32_t n_patches = 0u;
+    CHECK(wubu_sys_kernel_patchify_rgb(pixel, 0xFFFFFFFFu, 0xFFFFFFFFu,
+                                       &pcfg, patch_out, 3u,
+                                       &n_patches) == WUBU_SYS_ERR_BOUNDS,
+          "patchify rejects n_patches uint32 overflow");
+    CHECK(wubu_sys_kernel_pixel_unshuffle_rgb(pixel, 0xFFFFFFFFu,
+                                              0xFFFFFFFFu, 0xFFFFFFFFu,
+                                              pixel) == WUBU_SYS_ERR_BOUNDS,
+          "pixel_unshuffle rejects factor*factor*3 overflow");
+
+    WuBuActionChunkCfg acfg;
+    wubu_sys_action_chunk_default_cfg(&acfg, 1u, 1u, 4u);
+    double nan_actions[1] = {NAN};
+    uint16_t tok[1] = {0u};
+    CHECK(wubu_sys_action_chunk_quantize(&acfg, nan_actions, 1u, tok, 1u) ==
+              WUBU_SYS_ERR_INVALID,
+          "action_chunk_quantize rejects NaN actions");
+}
+
 int main(void)
 {
     test_omni_099_synth_doc();
@@ -1396,6 +1420,7 @@ int main(void)
     test_omni_123_mmi();
     test_omni_124_visual_metrics();
     test_omni_127_action_chunks();
+    test_systems_overflow_regressions();
 
     printf("pass=%d fail=%d total=%d\n", g_pass, g_fail, g_pass + g_fail);
     return g_fail == 0 ? 0 : 1;

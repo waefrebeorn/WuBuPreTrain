@@ -53,24 +53,59 @@ int main(int argc, char **argv)
             if (strcmp(argv[i], "shakespeare") == 0) space_sel = WUBU_SPACE_SHAKESPEARE;
             else if (strcmp(argv[i], "goku") == 0)   space_sel = WUBU_SPACE_GOKU_2D;
             else if (strcmp(argv[i], "joint") == 0)  space_sel = WUBU_SPACE_JOINT;
+            else {
+                fprintf(stderr, "ERROR: --space must be shakespeare, goku, or joint\n");
+                return 2;
+            }
         } else if (strcmp(argv[i], "--tier") == 0 && i + 1 < argc) {
             i++;
             if (strcmp(argv[i], "tiny") == 0)      tier = WUBU_TIER_TINY;
             else if (strcmp(argv[i], "mid") == 0)  tier = WUBU_TIER_MID;
             else if (strcmp(argv[i], "hive") == 0) tier = WUBU_TIER_HIVE;
-        } else if (strcmp(argv[i], "--workers") == 0 && i + 1 < argc) override_workers = atoi(argv[++i]);
-        else if (strcmp(argv[i], "--budget-kb") == 0 && i + 1 < argc) override_budget_kb = (size_t)atol(argv[++i]);
-        else if (strcmp(argv[i], "--steps") == 0 && i + 1 < argc) override_steps = atoi(argv[++i]);
-        else if (strcmp(argv[i], "--order") == 0 && i + 1 < argc) {
+            else {
+                fprintf(stderr, "ERROR: --tier must be tiny, mid, or hive\n");
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--workers") == 0 && i + 1 < argc) {
+            long v = atol(argv[++i]);
+            if (v < 1 || v > 1024) {
+                fprintf(stderr, "ERROR: --workers %ld out of accepted range [1, 1024]\n", v);
+                return 2;
+            }
+            override_workers = (int)v;
+        } else if (strcmp(argv[i], "--budget-kb") == 0 && i + 1 < argc) {
+            long v = atol(argv[++i]);
+            if (v < 1 || v > (long)(SIZE_MAX / 1024u)) {
+                fprintf(stderr, "ERROR: --budget-kb %ld out of accepted range\n", v);
+                return 2;
+            }
+            override_budget_kb = (size_t)v;
+        } else if (strcmp(argv[i], "--steps") == 0 && i + 1 < argc) {
+            long v = atol(argv[++i]);
+            if (v < 1 || v > 100000000L) {
+                fprintf(stderr, "ERROR: --steps %ld out of accepted range [1, 100000000]\n", v);
+                return 2;
+            }
+            override_steps = (int)v;
+        } else if (strcmp(argv[i], "--order") == 0 && i + 1 < argc) {
             i++;
-            override_order = (strcmp(argv[i], "row") == 0) ? WUBU_TILE_ROW_MAJOR : WUBU_TILE_Z_ORDER;
+            if (strcmp(argv[i], "row") == 0) override_order = WUBU_TILE_ROW_MAJOR;
+            else if (strcmp(argv[i], "z") == 0) override_order = WUBU_TILE_Z_ORDER;
+            else {
+                fprintf(stderr, "ERROR: --order must be row or z\n");
+                return 2;
+            }
         } else if (strcmp(argv[i], "--f16") == 0) override_f16 = 1;
+        else {
+            fprintf(stderr, "ERROR: unknown argument %s\n", argv[i]);
+            return 2;
+        }
     }
 
     if (run_bench) return wubu_bench_run_all();
 
     printf("================================================================================\n");
-    printf("  ~ WuBuPreTrain v3 ~  Plato's Key (AVX2+FMA + Persistent Hive + WuBuMath)\n");
+    printf("  ~ WuBuPreTrain ~  Plato's Key (AVX2+FMA + Persistent Hive + WuBuMath)\n");
     printf("================================================================================\n");
 
     if (run_demo) {

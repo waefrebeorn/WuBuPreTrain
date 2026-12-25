@@ -293,7 +293,10 @@ def cmd_verify(args) -> int:
         return 1
     info.pop("_arrays", None)
     kv_fsize = info.get("kv", {}).get("file_size_bytes")
-    file_size_ok = (kv_fsize is None) or (int(kv_fsize) == int(info["file_size"]))
+    try:
+        file_size_ok = (kv_fsize is None) or (int(kv_fsize) == int(info["file_size"]))
+    except (TypeError, ValueError):
+        file_size_ok = False
     healthy_all = bool(info["healthy"] and file_size_ok)
     summary = {
         "path": info["path"],
@@ -419,13 +422,20 @@ def cmd_manifest(args) -> int:
         if not os.path.isfile(args.verify):
             sys.stderr.write(f"[ckpt_tool] manifest missing: {args.verify}\n")
             return 1
-        with open(args.verify, "r", encoding="utf-8") as f:
-            m = json.load(f)
+        try:
+            with open(args.verify, "r", encoding="utf-8") as f:
+                m = json.load(f)
+            if not isinstance(m, dict):
+                raise ValueError("manifest is not a JSON object")
+            manifest_size = int(m.get("file_size", -1))
+        except (OSError, ValueError, TypeError) as exc:
+            sys.stderr.write(f"[ckpt_tool] manifest unreadable: {args.verify}: {exc}\n")
+            return 1
         ok = (
             info["healthy"]
             and m.get("sha256") == info["sha256"]
             and m.get("fnv1a") == info["fnv1a_stored"]
-            and int(m.get("file_size", -1)) == info["file_size"]
+            and manifest_size == info["file_size"]
         )
         if ok:
             print(f"[ckpt_tool] manifest VERIFIED: {args.checkpoint} matches {args.verify}")
@@ -452,6 +462,9 @@ def _extract_ngram_hashes(path: str, ngram: int, stride: int, max_hashes: int) -
 
 
 def cmd_overlap(args) -> int:
+    if args.ngram < 1 or args.stride < 1 or args.max_hashes < 1:
+        sys.stderr.write("[ckpt_tool] --ngram, --stride and --max-hashes must be >= 1\n")
+        return 2
     tr = _extract_ngram_hashes(args.train, args.ngram, args.stride, args.max_hashes)
     va = _extract_ngram_hashes(args.val, args.ngram, args.stride, args.max_hashes)
     inter = tr & va
@@ -500,7 +513,7 @@ def cmd_prune(args) -> int:
         if step < 0:
             try:
                 info = parse_wubu_checkpoint(str(p), load_tensor_data=False)
-                step = int(info["header"]["step"])
+                step = int(info["step"])
             except Exception:
                 step = -1
         entries.append((step, p.stat().st_mtime, p))
@@ -884,7 +897,11 @@ def main(argv=None) -> int:
     if not args.cmd:
         ap.print_help()
         return 2
-    return args.func(args)
+    try:
+        return args.func(args)
+    except (ValueError, OSError, json.JSONDecodeError) as exc:
+        sys.stderr.write(f"[ckpt_tool] error: {exc}\n")
+        return 1
 
 
 if __name__ == "__main__":

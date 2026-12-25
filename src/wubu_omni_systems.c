@@ -1238,8 +1238,13 @@ int wubu_sys_kernel_patchify_rgb(const uint8_t *rgb, uint32_t height,
     }
     uint32_t ph = height / cfg->patch_size;
     uint32_t pw = width / cfg->patch_size;
-    uint32_t n_patches = ph * pw;
-    size_t patch_dim = (size_t)cfg->patch_size * cfg->patch_size * 3u;
+    size_t n_patches = 0u;
+    size_t patch_dim = 0u;
+    if (!checked_mul_size(ph, pw, &n_patches) || n_patches > (size_t)UINT32_MAX ||
+        !checked_mul_size(cfg->patch_size, cfg->patch_size, &patch_dim) ||
+        !checked_mul_size(patch_dim, 3u, &patch_dim)) {
+        return WUBU_SYS_ERR_BOUNDS;
+    }
     size_t needed = 0u;
     if (!checked_mul_size(n_patches, patch_dim, &needed) || needed > patch_cap) {
         return WUBU_SYS_ERR_BOUNDS;
@@ -1259,7 +1264,7 @@ int wubu_sys_kernel_patchify_rgb(const uint8_t *rgb, uint32_t height,
             }
         }
     }
-    *n_patches_out = n_patches;
+    *n_patches_out = (uint32_t)n_patches;
     return WUBU_SYS_OK;
 }
 
@@ -1311,7 +1316,12 @@ int wubu_sys_kernel_pixel_unshuffle_rgb(const uint8_t *in, uint32_t height,
     }
     uint32_t oh = height / factor;
     uint32_t ow = width / factor;
-    uint32_t block_channels = factor * factor * 3u;
+    size_t factor_sq = 0u;
+    size_t block_channels = 0u;
+    if (!checked_mul_size(factor, factor, &factor_sq) ||
+        !checked_mul_size(factor_sq, 3u, &block_channels)) {
+        return WUBU_SYS_ERR_BOUNDS;
+    }
     for (uint32_t oy = 0; oy < oh; oy++) {
         for (uint32_t ox = 0; ox < ow; ox++) {
             size_t dst_base = ((size_t)oy * ow + ox) * block_channels;
@@ -1346,8 +1356,14 @@ int wubu_sys_kernel_depthwise_conv2d(const float *in, uint32_t height,
     if (padded_h < cfg->kernel_size || padded_w < cfg->kernel_size) {
         return WUBU_SYS_ERR_BOUNDS;
     }
-    uint32_t out_h = (uint32_t)((padded_h - cfg->kernel_size) / cfg->stride + 1u);
-    uint32_t out_w = (uint32_t)((padded_w - cfg->kernel_size) / cfg->stride + 1u);
+    uint64_t out_h64 = (padded_h - cfg->kernel_size) / cfg->stride + 1u;
+    uint64_t out_w64 = (padded_w - cfg->kernel_size) / cfg->stride + 1u;
+    if (out_h64 == 0u || out_w64 == 0u ||
+        out_h64 > (uint64_t)UINT32_MAX || out_w64 > (uint64_t)UINT32_MAX) {
+        return WUBU_SYS_ERR_BOUNDS;
+    }
+    uint32_t out_h = (uint32_t)out_h64;
+    uint32_t out_w = (uint32_t)out_w64;
     uint32_t k = cfg->kernel_size;
     for (uint32_t y = 0; y < out_h; y++) {
         for (uint32_t x = 0; x < out_w; x++) {
@@ -3175,6 +3191,9 @@ int wubu_sys_action_chunk_quantize(const WuBuActionChunkCfg *cfg,
     for (size_t i = 0; i < n_actions; i++) {
         uint32_t d = (uint32_t)(i % cfg->action_dim);
         double v = actions[i];
+        if (!isfinite(v)) {
+            return WUBU_SYS_ERR_INVALID;
+        }
         if (v < cfg->min_value[d]) {
             v = cfg->min_value[d];
         }

@@ -1464,6 +1464,96 @@ static void test_modality_names(void)
           "OMNI-099 unknown modality name");
 }
 
+static void r_put_be32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);
+    p[3] = (uint8_t)v;
+}
+
+static void r_put_le32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
+}
+
+static void test_reason_safety_regressions(void)
+{
+    /* Zero-length IDAT must be rejected without calling memcpy(NULL, ...). */
+    uint8_t png[8 + 25 + 12 + 12];
+    memset(png, 0, sizeof(png));
+    static const uint8_t sig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+    memcpy(png, sig, 8);
+    size_t p = 8;
+    r_put_be32(png + p, 13); memcpy(png + p + 4, "IHDR", 4);
+    r_put_be32(png + p + 8, 1); r_put_be32(png + p + 12, 1);
+    png[p + 16] = 8; png[p + 17] = 2; png[p + 20] = 0;
+    p += 25;
+    r_put_be32(png + p, 0); memcpy(png + p + 4, "IDAT", 4);
+    p += 12;
+    r_put_be32(png + p, 0); memcpy(png + p + 4, "IEND", 4);
+    p += 12;
+    WuBuReasonImage img;
+    CHECK(wubu_reason_png_decode(png, p, &img) == -1,
+          "PNG zero-length IDAT rejected without NULL memcpy");
+
+    const char *overflow_ppm = "P6\n4294967295 4294967295 255\n";
+    CHECK(wubu_reason_ppm_decode((const uint8_t *)overflow_ppm,
+                                 strlen(overflow_ppm), &img) == -1,
+          "PPM rejects dimension product overflow");
+    const char *digit_ppm = "P6\n999999999999 1 255\n";
+    CHECK(wubu_reason_ppm_decode((const uint8_t *)digit_ppm,
+                                 strlen(digit_ppm), &img) == -1,
+          "PPM rejects uint32 integer overflow while parsing");
+
+    uint8_t bmp[54];
+    memset(bmp, 0, sizeof(bmp));
+    bmp[0] = 'B'; bmp[1] = 'M';
+    r_put_le32(bmp + 10, 54);
+    r_put_le32(bmp + 18, 1);
+    r_put_le32(bmp + 22, 0x80000000u); /* INT32_MIN height */
+    bmp[28] = 24;
+    CHECK(wubu_reason_bmp_decode(bmp, sizeof(bmp), &img) == -1,
+          "BMP rejects INT32_MIN height without signed negation UB");
+
+    double tiny_pcm[4] = {0.1, 0.2, 0.3, 0.4};
+    double freqs[4] = {100.0, 200.0, 300.0, 400.0};
+    CHECK(wubu_reason_acoustic_fingerprint(tiny_pcm, 4u, 16000u, freqs,
+                                           0xFFFFFFFFu, 0xFFFFFFFFu) == 0u,
+          "acoustic fingerprint rejects overflowing n_bands*n_frames");
+
+    double nan_logits[4] = {0.0, NAN, 1.0, 2.0};
+    WuBuReasonHeadCfg hcfg;
+    wubu_reason_head_default_cfg(&hcfg);
+    CHECK(wubu_reason_z_loss(nan_logits, 4u, &hcfg) == 0.0,
+          "z_loss returns finite zero for NaN logits");
+
+    double nan_angles[2] = {0.1, NAN};
+    CHECK(isfinite(wubu_reason_circular_rbar(nan_angles, 2u)),
+          "circular_rbar stays finite with NaN angle");
+
+    WuBuReasonZephyrCfg zcfg;
+    wubu_reason_zephyr_default_cfg(&zcfg);
+    zcfg.tile_cols = 1u;
+    zcfg.frames_per_col = 2u;
+    zcfg.clip_limit = 0.5;
+    double loud_pcm[2] = {1.0, 1.0};
+    double tile[3] = {0.0, 0.0, 0.0};
+    CHECK(wubu_reason_zephyr_encode_tile(loud_pcm, 2u, &zcfg, tile) == 0 &&
+          tile[0] <= 0.5 && tile[1] <= 0.5 && tile[2] <= 0.5,
+          "zephyr encoder respects clip_limit");
+
+    WuBuReasonPackItem items[2] = {
+        {1u, 0u, 0xFFFFFFFFu}, {2u, 0u, 0xFFFFFFFFu}};
+    WuBuReasonPackSlot slots[2];
+    WuBuReasonPackResult pres;
+    CHECK(wubu_reason_pack_bfd(items, 2u, 0xFFFFFFFFu, slots, 2u, &pres) == -1,
+          "pack_bfd rejects uint32 total token overflow");
+}
+
 int main(void)
 {
     test_omni_079();
@@ -1488,6 +1578,7 @@ int main(void)
     test_omni_098();
     test_reason_accuracy_and_finiteness();
     test_modality_names();
+    test_reason_safety_regressions();
 
     printf("[test_omni_reason] pass=%d fail=%d total=%d\n",
            g_pass, g_fail, g_pass + g_fail);

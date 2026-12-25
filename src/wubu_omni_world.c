@@ -589,7 +589,9 @@ int wubu_world_shell_schedule(const WuBuWorldModalityCfg *mcfg,
                               size_t n_shells, double *curvatures_out)
 {
     if (!mcfg || !curvatures_out || n_shells == 0 ||
-        n_shells > WUBU_WORLD_MAX_SHELLS || mcfg->shell_ratio <= 0.0) {
+        n_shells > WUBU_WORLD_MAX_SHELLS || !(mcfg->shell_ratio > 0.0) ||
+        !isfinite(mcfg->shell_ratio) || !isfinite(mcfg->curvature) ||
+        !isfinite(mcfg->curvature_min)) {
         return -1;
     }
     double c = mcfg->curvature;
@@ -877,6 +879,8 @@ int wubu_world_episodic_init(WuBuWorldEpisodicBank *bank, size_t dim,
                              size_t capacity, double curvature)
 {
     if (!bank || dim == 0 || capacity == 0 || curvature <= 0.0) return -1;
+    if (capacity > SIZE_MAX / dim ||
+        capacity * dim > SIZE_MAX / sizeof(double)) return -1;
     memset(bank, 0, sizeof(*bank));
     bank->dim = dim;
     bank->capacity = capacity;
@@ -1072,7 +1076,8 @@ int wubu_world_prototype_init(WuBuWorldPrototypes *proto, size_t n_prototypes,
                               const double *initial_anchors)
 {
     if (!proto || n_prototypes == 0 || n_prototypes > WUBU_WORLD_MAX_PROTOTYPES ||
-        dim == 0 || curvature <= 0.0) {
+        dim == 0 || curvature <= 0.0 || n_prototypes > SIZE_MAX / dim ||
+        n_prototypes * dim > SIZE_MAX / sizeof(double)) {
         return -1;
     }
     memset(proto, 0, sizeof(*proto));
@@ -1447,7 +1452,8 @@ void wubu_world_gradnorm_init(WuBuWorldGradNorm *st, uint32_t n_modalities,
 int wubu_world_gradnorm_update(WuBuWorldGradNorm *st,
                                const double *grad_norms, double *weights_out)
 {
-    if (!st || !grad_norms || st->n_modalities == 0) return -1;
+    if (!st || !grad_norms || st->n_modalities == 0 ||
+        st->n_modalities > WUBU_WORLD_MAX_MODALITIES) return -1;
     for (uint32_t m = 0; m < st->n_modalities; m++) {
         double g = grad_norms[m] > 0.0 ? grad_norms[m] : WORLD_NUMERIC_FLOOR;
         if (!st->initialized) {
@@ -1492,6 +1498,7 @@ int wubu_world_adaln(const double *x, size_t dim, const double *gain,
                      const double *shift, double eps, double *out)
 {
     if (!x || !out || dim == 0) return -1;
+    if (!isfinite(eps) || eps < 0.0) eps = 0.0;
     double mean_sq = wubu_world_norm_sq(x, dim) / (double)dim;
     double rms = sqrt(mean_sq + eps);
     if (rms < WORLD_NUMERIC_FLOOR) rms = WORLD_NUMERIC_FLOOR;
@@ -1510,6 +1517,7 @@ int wubu_world_adaln_backward(const double *x, const double *grad_out,
                               double *grad_shift)
 {
     if (!x || !grad_out || !grad_x || dim == 0) return -1;
+    if (!isfinite(eps) || eps < 0.0) eps = 0.0;
     double mean_sq = wubu_world_norm_sq(x, dim) / (double)dim;
     double rms = sqrt(mean_sq + eps);
     if (rms < WORLD_NUMERIC_FLOOR) rms = WORLD_NUMERIC_FLOOR;

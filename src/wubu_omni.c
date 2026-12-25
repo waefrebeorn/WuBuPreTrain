@@ -14,6 +14,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/mman.h>
+#include <limits.h>
 #include <sys/stat.h>
 
 #ifndef WUBU_OMNI_PI
@@ -3935,22 +3936,40 @@ void wubu_omni_ckpt_bundle_free(WuBuOmniCkptBundle *b)
     memset(b, 0, sizeof(*b));
 }
 
+static bool omni_shape_numel(const uint32_t *shape, uint32_t ndim,
+                             size_t *out_numel)
+{
+    if (!shape || !out_numel || ndim == 0u || ndim > 4u) return false;
+    size_t numel = 1u;
+    for (uint32_t i = 0u; i < ndim; i++) {
+        if (shape[i] == 0u || numel > SIZE_MAX / (size_t)shape[i]) {
+            return false;
+        }
+        numel *= (size_t)shape[i];
+    }
+    if (numel > SIZE_MAX / sizeof(float)) return false;
+    *out_numel = numel;
+    return true;
+}
+
 int wubu_omni_ckpt_bundle_add(WuBuOmniCkptBundle *b, WuBuModalityId mod,
                               const char *local_name,
                               const uint32_t *shape, uint32_t ndim,
                               const float *data)
 {
     if (!b || !local_name || !shape || ndim == 0u || ndim > 4u || !data) return -1;
+    size_t numel = 0u;
+    if (!omni_shape_numel(shape, ndim, &numel)) return -1;
     if (b->count >= b->cap) {
+        if (b->cap > SIZE_MAX / 2u ||
+            (b->cap == 0u ? 8u : b->cap * 2u) >
+                SIZE_MAX / sizeof(WuBuOmniCkptTensor)) return -1;
         size_t ncap = (b->cap == 0u) ? 8u : b->cap * 2u;
         WuBuOmniCkptTensor *nt = (WuBuOmniCkptTensor *)realloc(b->tensors, ncap * sizeof(WuBuOmniCkptTensor));
         if (!nt) return -1;
         b->tensors = nt;
         b->cap = ncap;
     }
-    size_t numel = 1u;
-    for (uint32_t i = 0u; i < ndim; i++) numel *= (size_t)shape[i];
-    if (numel == 0u) return -1;
 
     WuBuOmniCkptTensor *t = &b->tensors[b->count];
     memset(t, 0, sizeof(*t));
@@ -4037,6 +4056,15 @@ int wubu_omni_ckpt_load(WuBuOmniCkptBundle *b, const char *path, int filter_moda
             return -1;
         }
         name[nlen] = '\0';
+        size_t shape_numel = 0u;
+        if (!omni_shape_numel(shape, ndim, &shape_numel) ||
+            shape_numel != (size_t)numel64 ||
+            numel64 > (uint64_t)(SIZE_MAX / sizeof(float)) ||
+            numel64 > (uint64_t)(LONG_MAX / (long)sizeof(float))) {
+            wubu_omni_ckpt_bundle_free(b);
+            fclose(fp);
+            return -1;
+        }
         if (filter_modality >= 0 && (int)mod != filter_modality) {
             if (fseek(fp, (long)(numel64 * sizeof(float)), SEEK_CUR) != 0) {
                 wubu_omni_ckpt_bundle_free(b);

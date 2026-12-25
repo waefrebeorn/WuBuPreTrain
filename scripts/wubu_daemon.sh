@@ -40,17 +40,29 @@ write_pidfile() {
   printf '%s\n' "$$" > "${PIDFILE}.tmp"
   mv -f "${PIDFILE}.tmp" "$PIDFILE"
 }
-write_pidfile
+
+reap_children() {
+  # Reap every completed background child so no zombie can accumulate.
+  while wait -n 2>/dev/null; do :; done
+  return 0
+}
 
 cleanup() {
+  local child
+  for child in $(pgrep -P "$$" 2>/dev/null || true); do
+    kill -TERM "$child" 2>/dev/null || true
+  done
+  reap_children
   if [ -f "$PIDFILE" ] && [ "$(cat "$PIDFILE" 2>/dev/null)" = "$$" ]; then
     rm -f "$PIDFILE"
   fi
 }
 trap cleanup EXIT INT TERM
+write_pidfile
 
 sweep_stale() {
-  pkill -f "scripts/stream_parquet.py" 2>/dev/null || true
+  pkill -TERM -f "scripts/stream_parquet.py" 2>/dev/null || true
+  reap_children
 }
 
 ensure_fw_val() {
@@ -492,6 +504,7 @@ while true; do
   write_sitrep_and_protect_best "training" "" "" "$cycle" "$offset" "$DS_NAME" "$REPLAY_RATIO" "streaming weighted mix ($DS_NAME) + ${REPLAY_RATIO} replay ($CHUNK_STEPS steps, lr=$EFF_LR, offset=$offset)" "$RB_DELTA"
 
   if python3 "$REPO_DIR/scripts/stream_parquet.py"         --mix-spec "$MIX_SPEC" --offsets-file "$PARQUET_OFFSETS" --seed "$cycle"         --max-bytes "$MAX_BYTES" $STREAM_FLAGS $DOREMI_ARG         --replay-file "$REPLAY_FILE" --replay-ratio "$REPLAY_RATIO" 2>>"$DAEMON_LOG" |       "$REPO_DIR/wubu_fast" --stream-stdin --resume "$CKPT" --save "$CKPT" --save-opt         --steps "$CHUNK_STEPS" --batch "$BATCH" --workers "$WORKERS" --lr "$EFF_LR" $EXTRA_FLAGS >>"$DAEMON_LOG" 2>&1; then
+    reap_children
     next_offset=$(get_offset)
     eval_out=$("$REPO_DIR/wubu_fast" --eval "$CKPT" --val "$VAL_FILE" 2>&1 || true)
     fw_eval_out=""
@@ -513,6 +526,7 @@ while true; do
       python3 "$REPO_DIR/scripts/eval_scorecard.py"         --checkpoint "$CKPT" --bin "$REPO_DIR/wubu_fast"         --n-samples "$SC_SAMPLES" --out "$SCORECARD_JSON"         --update-sitrep "$SITREP_JSON" --history-jsonl "$EVAL_HIST_JSONL"         --coherence-check $VAL_DOMAINS_ARG >>"$DAEMON_LOG" 2>&1 || true
     fi
   else
+    reap_children
     eval_out=$("$REPO_DIR/wubu_fast" --eval "$CKPT" --val "$VAL_FILE" 2>&1 || true)
     fw_eval_out=""
     [ -s "$FW_VAL_FILE" ] && fw_eval_out=$("$REPO_DIR/wubu_fast" --eval "$CKPT" --val "$FW_VAL_FILE" 2>&1 || true)

@@ -1177,6 +1177,18 @@ static void test_engine(void)
     wubu_curriculum_destroy(&d2);
 }
 
+static void test_dedup_init_overflow_guard(void)
+{
+    WuBuDedupFilter f;
+    WuBuDedupConfig dc;
+    wubu_dedup_config_default(&dc);
+    dc.lsh_buckets_log2 = 20u;
+    dc.lsh_bucket_cap = 32768u;
+    dc.minhash_rows = 268435456u;
+    CHECK(wubu_dedup_init(&f, &dc) != 0,
+          "dedup_init rejects lsh_buckets*lsh_cap*rows size_t overflow");
+}
+
 int main(void)
 {
     test_xxhash_and_rng();
@@ -1189,6 +1201,7 @@ int main(void)
     test_cursor();
     test_selfplay();
     test_engine();
+    test_dedup_init_overflow_guard();
 
     printf("\n=== WuBuWave7 Curriculum Test Summary: %d passed, %d failed ===\n",
            g_pass, g_fail);

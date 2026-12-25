@@ -1499,6 +1499,26 @@ static void test_benchmarks(void)
            qops, t_mpsc, (double)qops / (t_mpsc / 1000.0) / 1e6);
 }
 
+static void test_tree_layout_count_without_buffer(void)
+{
+    int parent = 0;
+    uint32_t n_children = 0u;
+    CHECK(wubu_mesh_tree_layout(7u, 2u, 0u, &parent, NULL, 0u,
+                                &n_children) == 0 &&
+              parent == -1 && n_children == 2u,
+          "tree_layout counts root children with NULL out_children (got %u)",
+          n_children);
+    CHECK(wubu_mesh_tree_layout(7u, 2u, 1u, &parent, NULL, 0u,
+                                &n_children) == 0 &&
+              parent == 0 && n_children == 2u,
+          "tree_layout counts node 1 children with NULL out_children (got %u)",
+          n_children);
+    CHECK(wubu_mesh_tree_layout(7u, 2u, 3u, &parent, NULL, 0u,
+                                &n_children) == 0 &&
+              parent == 1 && n_children == 0u,
+          "tree_layout counts leaf children as zero (got %u)", n_children);
+}
+
 int main(void)
 {
     test_config_and_validation();
@@ -1513,6 +1533,7 @@ int main(void)
     test_spec_decode_lossless_mismatch();
     test_queues();
     test_benchmarks();
+    test_tree_layout_count_without_buffer();
 
     printf("\n=== WuBuHive Mesh Test Summary: %d passed, %d failed ===\n",
            g_pass, g_fail);

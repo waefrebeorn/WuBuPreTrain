@@ -216,9 +216,11 @@ int wubu_mesh_tree_layout(uint32_t world_size, uint32_t fanout, uint32_t rank,
     uint32_t n_children = 0u;
     uint64_t first = (uint64_t)rank * (uint64_t)fanout + 1u;
     uint64_t limit = first + (uint64_t)fanout;
-    if (limit > (uint64_t)world_size) limit = (uint64_t)world_size;
+    if (limit < first || limit > (uint64_t)world_size) {
+        limit = (uint64_t)world_size;
+    }
     for (uint64_t c = first; c < limit; c++) {
-        if (n_children >= child_cap) break;
+        if (out_children && n_children >= child_cap) break;
         if (out_children) out_children[n_children] = (uint32_t)c;
         n_children++;
     }

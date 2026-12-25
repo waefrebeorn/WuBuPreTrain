@@ -7,12 +7,17 @@ can ingest interleaved text, RGB images, WAV/PCM audio, and video chunks.
 """
 import argparse
 import base64
+import binascii
+import http.client
 import json
 import math
+import os
 import signal
 import struct
 import sys
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 WBOF_MAGIC = 0x464F4257  # 'W','B','O','F' little-endian
@@ -26,15 +31,17 @@ MOD_VIDEO = 4
 def pack_omni_frame(modality: int, payload: bytes, timestamp_ms: int = 0,
                     flags: int = 0, meta_w: int = 0, meta_h: int = 0,
                     meta_sr: int = 0) -> bytes:
+    if len(payload) > 0xFFFFFFFF:
+        raise ValueError("Omni frame payload exceeds 32-bit length field")
     packed_hs = (meta_h & 0xFFFF) | ((meta_sr & 0xFFFF) << 16)
     hdr = struct.pack(
         "<IIIIQII",
         WBOF_MAGIC,
-        modality,
-        flags,
+        modality & 0xFFFFFFFF,
+        flags & 0xFFFFFFFF,
         len(payload),
-        timestamp_ms,
-        meta_w,
+        timestamp_ms & 0xFFFFFFFFFFFFFFFF,
+        meta_w & 0xFFFFFFFF,
         packed_hs,
     )
     return hdr + payload
@@ -56,6 +63,15 @@ def make_synthetic_wav_pcm16(sr: int = 16000, duration_s: float = 0.25, freq: fl
     return riff + bytes(pcm)
 
 
+def _silence_broken_stdout() -> None:
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, sys.stdout.fileno())
+        os.close(devnull)
+    except (OSError, ValueError):
+        pass
+
+
 def emit_offline_sample(out, count: int) -> None:
     for idx in range(count):
         ts = idx * 250
@@ -68,32 +84,67 @@ def emit_offline_sample(out, count: int) -> None:
     out.flush()
 
 
+def _fetch_rows(dataset: str, config: str, split: str, offset: int, page: int,
+                max_retries: int = 4, timeout: int = 15) -> list:
+    query = urllib.parse.urlencode({
+        "dataset": dataset,
+        "config": config,
+        "split": split,
+        "offset": offset,
+        "length": page,
+    })
+    url = f"https://datasets-server.huggingface.co/rows?{query}"
+    last_exc = None
+    for attempt in range(max(1, max_retries)):
+        req = urllib.request.Request(url, headers={"User-Agent": "WuBuOmniStreamer/1.0"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                body = resp.read()
+            payload = json.loads(body.decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError(f"row response is {type(payload).__name__}, expected object")
+            rows = payload.get("rows", [])
+            if not isinstance(rows, list):
+                raise ValueError("row response 'rows' is not a list")
+            for item in rows:
+                if not isinstance(item, dict):
+                    raise ValueError("row response contains a non-object entry")
+            return rows
+        except (urllib.error.URLError, TimeoutError, ConnectionError,
+                http.client.HTTPException, json.JSONDecodeError,
+                UnicodeDecodeError, ValueError) as exc:
+            last_exc = exc
+            if attempt + 1 < max(1, max_retries):
+                time.sleep(min(8.0, 0.5 * (2 ** attempt)))
+                continue
+            raise RuntimeError(f"failed to fetch rows after {max_retries} attempts: {last_exc}") from exc
+    raise RuntimeError(f"failed to fetch rows: {last_exc}")
+
+
 def stream_hf_rows(dataset: str, config: str, split: str, limit: int, out) -> int:
     emitted = 0
     offset = 0
     page = min(20, max(1, limit))
     while emitted < limit:
-        url = (
-            f"https://datasets-server.huggingface.co/rows?"
-            f"dataset={dataset}&config={config}&split={split}&offset={offset}&length={page}"
-        )
-        req = urllib.request.Request(url, headers={"User-Agent": "WuBuOmniStreamer/1.0"})
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
-        rows = payload.get("rows", [])
+        rows = _fetch_rows(dataset, config, split, offset, page)
         if not rows:
             break
         for r in rows:
             if emitted >= limit:
                 break
             row = r.get("row", {})
+            if not isinstance(row, dict):
+                continue
             ts = emitted * 250
-            for k, v in row.items():
-                if isinstance(v, str) and v:
-                    out.write(pack_omni_frame(MOD_TEXT, v.encode("utf-8"), timestamp_ms=ts))
-                elif isinstance(v, dict) and "bytes" in v and isinstance(v["bytes"], str):
-                    raw = base64.b64decode(v["bytes"])
-                    mod = MOD_RAW_AUDIO if "audio" in k.lower() else MOD_IMAGE
+            for key, value in row.items():
+                if isinstance(value, str) and value:
+                    out.write(pack_omni_frame(MOD_TEXT, value.encode("utf-8"), timestamp_ms=ts))
+                elif isinstance(value, dict) and "bytes" in value and isinstance(value["bytes"], str):
+                    try:
+                        raw = base64.b64decode(value["bytes"], validate=True)
+                    except (ValueError, binascii.Error):
+                        continue
+                    mod = MOD_RAW_AUDIO if "audio" in key.lower() else MOD_IMAGE
                     out.write(pack_omni_frame(mod, raw, timestamp_ms=ts))
             emitted += 1
         offset += len(rows)
@@ -102,7 +153,7 @@ def stream_hf_rows(dataset: str, config: str, split: str, limit: int, out) -> in
 
 
 def main() -> int:
-    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    signal.signal(signal.SIGPIPE, signal.SIG_IGN)
     ap = argparse.ArgumentParser(description="Zero-download multimodal HF Parquet -> WBOF Omni streamer")
     ap.add_argument("--dataset", default="HuggingFaceFW/fineweb-edu")
     ap.add_argument("--config", default="sample-10BT")
@@ -110,6 +161,9 @@ def main() -> int:
     ap.add_argument("--limit", type=int, default=4)
     ap.add_argument("--offline-selftest", action="store_true")
     args = ap.parse_args()
+    if args.limit < 0:
+        sys.stderr.write("[stream_omni] --limit must be >= 0\n")
+        return 2
 
     out = sys.stdout.buffer
     try:
@@ -118,10 +172,16 @@ def main() -> int:
             return 0
         try:
             stream_hf_rows(args.dataset, args.config, args.split, args.limit, out)
-        except (urllib.error.URLError, TimeoutError, OSError):
+        except BrokenPipeError:
+            _silence_broken_stdout()
+            return 0
+        except (urllib.error.URLError, TimeoutError, ConnectionResetError,
+                http.client.HTTPException, ValueError, RuntimeError) as exc:
+            sys.stderr.write(f"[stream_omni] network stream unavailable ({exc}); emitting offline sample\n")
             emit_offline_sample(out, args.limit)
         return 0
     except BrokenPipeError:
+        _silence_broken_stdout()
         return 0
 
 

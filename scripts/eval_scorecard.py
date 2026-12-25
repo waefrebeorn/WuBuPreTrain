@@ -1115,9 +1115,288 @@ COHERENCE_PROMPTS = (
 
 assert len(COHERENCE_PROMPTS) == 50
 
+# Real English lexicon for coherence scoring.  Checking ASCII letters alone
+# scored gibberish like "cholesterolic metoring" as 97.8% English; scoring
+# against an actual high-frequency word list makes that output score near 0.
+# /usr/share/dict/words is folded in lazily when available on the host.
+COMMON_ENGLISH_WORDS = """
+a able about above accept according account across act action active activity actually add address administration admit adult affect after
+again against age agency agent ago agree agreement ahead air all allow almost alone along already also although always among
+amount analysis and animal another answer any anyone anything appear apply approach area argue arm around arrive art article as
+ask assume at attack attention attorney audience author authority available avoid away baby back bad bag ball bank bar base
+be beat beautiful because become bed before begin behavior behind believe benefit best better between beyond big bill billion bit
+black blood blue board body book born both box boy break bring brother budget build building business but buy by
+call camera campaign can cancer candidate capital car card care career carry case catch cause cell center central century certain
+certainly chair challenge chance change character charge check child choice choose church citizen city civil claim class clear clearly close
+coach cold collection college color come commercial common community company compare computer concern condition conference congress consider consumer contain continue
+control cost could country couple course court cover create crime cultural culture cup current customer cut dark data daughter day
+dead deal death debate decade decide decision deep defense degree democratic describe design despite detail determine develop development die difference
+different difficult dinner direction director discover discuss disease do doctor dog door down draw dream drive drop drug during each
+early east easy eat economic economy edge education effect effort eight either election else employee end energy enjoy enough enter
+entire environment environmental especially establish even evening event ever every everybody everyone everything evidence exactly example executive exist expect experience
+expert explain eye face fact factor fail fall family far fast father fear federal feel feeling few field fight figure
+fill film final finally financial find fine finger finish fire firm first fish five floor fly focus follow food foot
+for force foreign forget form former forward four free friend from front full fund future game garden gas general generation
+get girl give glass go goal good government great green ground group grow growth guess gun guy hair half hand
+hang happen happy hard have he head health hear heart heat heavy help her here herself high him himself his
+history hit hold home hope hospital hot hotel hour house how however huge human hundred husband idea identify if image
+imagine impact important improve in include including increase indeed indicate individual industry information inside instead institution interest interesting international interview
+into investment involve issue it item its itself job join just keep key kid kill kind kitchen know knowledge land
+language large last late later laugh law lawyer lay lead leader learn least leave left leg legal less let letter
+level lie life light like likely line list little live local long look lose loss lot love low machine magazine
+main maintain major make man manage management manager many market marriage material matter may maybe me mean measure media medical
+meet meeting member memory mention message method middle might military million mind minute miss mission model modern moment money month
+more morning most mother mouth move movement movie much music must my myself name nation national natural nature near nearly
+necessary need network never new news newspaper next nice night no none nor north not note nothing notice now number
+occur of off offer office officer official often oh oil ok old on once one only onto open operation opportunity
+option or order organization other others our out outside over own owner page pain painting paper parent part participant particular
+particularly partner party pass past patient pattern pay peace people per perform performance perhaps period person personal phone physical pick
+picture piece place plan plant play player point police policy political politics popular population position positive possible power practice prepare
+present president pressure pretty prevent price private probably problem process produce product production professional professor program project property protect prove
+provide public pull purpose push put quality question quickly quite race radio raise range rate rather reach read ready real
+reality realize really reason receive recent recently recognize record red reduce reflect region relate relationship religious remain remember remove report
+represent republican require research resource respond response responsibility rest result return reveal rich right rise risk road rock role room
+rule run safe same save say scene school science scientist score sea season seat second section security see seek seem
+sell send senior sense series serious serve service set seven several sex sexual shake share she shoot short should shoulder
+show side sign significant similar simple simply since sing single sister sit site situation six size skill skin small smile
+so social society soldier some somebody someone something sometimes son song soon sort sound source south southern space speak special
+specific speech spend sport spring staff stage stand standard star start state statement station stay step still stock stop store
+story strategy street strong structure student study stuff style subject success successful such suddenly suffer suggest summer support sure surface
+system table take talk task tax teach teacher team technology television tell ten tend term test than thank that the
+their them themselves then theory there these they thing think third this those though thought thousand threat three through throughout
+throw thus time to today together tonight too top total tough toward town trade traditional training travel treat treatment tree
+trial trip trouble true truth try turn tv two type under understand unit until up upon us use usually value
+various very victim view violence visit voice vote wait walk wall want war watch water way we weapon wear week
+weight well west western what whatever when where whether which while white who whole whom whose why wide wife will
+win wind window wish with within without woman wonder word work worker world worry would write writer wrong yard yeah
+year yes yet you young your yourself ability absolute academic access accident accompany accomplish accurate achieve acquire additional adequate adjust
+advance advantage adventure advertise advice afford afraid afternoon agenda aggressive agriculture aid aim aircraft airline airport alarm album alcohol alive
+alliance allocate alter alternative amazing ambition amend ancient anger angle angry announce annual anxiety apart apartment apology apparent appeal appearance
+apple appoint appreciate appropriate approval approximate architecture archive arise arrange array arrest arrival arrow aspect assembly assess assign assistance associate
+association assure atmosphere attach attempt attend attitude attract attribute auction audit aunt autumn average awake award aware awful background balance
+ban band bare barely barrier battery battle beach bear bearing beauty beer beginning belief belong below bent beside besides bet
+bind biology birth bite bitter blanket blind block blow boat bond bone border bore borrow boss bottom bounce boundary bowl
+brain branch brand brave bread breath breathe breed brief bright brilliant broad broken brown brush bubble bucket bullet bunch burden
+burn burst bury bus busy butter button cabin cabinet cable cake calculate calendar camp campus cancel candle candy cap capable
+capacity capture carbon careful carefully cargo carpet cast castle casual catalog category cattle ceiling celebrate ceremony chain chairman chamber champion
+channel chapter characteristic charity chart chase cheap cheat cheek cheese chest chicken chip chocolate circle circuit circumstance cite classic classroom
+clean clerk click client cliff climate climb clinic clock cloth clothes clothing cloud club clue cluster coal coast coat coffee
+coin collapse colleague collect column combination combine comfort comfortable command comment commission commit committee commodity communicate communication compact companion comparison
+compete competition complain complaint complete completely complex complicated component compose composition compound comprehensive compromise compute concept conception concert conclude conclusion
+concrete conduct confidence confident confirm conflict confuse confusion connect connection conscious consensus consequence conservation conservative considerable consist consistent constant constitute
+constraint construct construction consult consume contact container contemporary content contest context contract contrast contribute contribution controversy convenient convention conversation convert
+convince cook cookie cool cooperate coordination cop cope copy core corner corporate corporation correct correspond corridor cottage cotton council counsel
+count counter county courage cousin cow crack craft crash crazy cream creation creative creature credit crew cricket criminal crisis criteria
+critic critical criticism criticize crop cross crowd crucial cruel crush cry crystal cube cure curious curriculum custom cycle dad daily
+damage dance danger dangerous dare database date dawn daylight deadline deadly deaf dealer dear debt decay deck declare decline decrease
+dedicate deed deeply deer defeat defend defendant defensive define definition delay deliberate delicate delicious deliver delivery democracy democrat demonstrate density
+deny depart department depend dependent deposit depression derive descend description desert deserve designer desire desk desperate destroy destruction detect detective
+developer device devote diabetes diagnose dialogue diamond diary dictionary diet differ difficulty dig digital dimension dining dip direct directly dirty
+disability disagree disappear disappoint disaster discipline disclose discount discourse discovery discrimination dish dismiss disorder display dispute distance distant distinct distinguish
+distribute distribution district disturb dive diverse diversity divide division divorce document documentary dollar domestic dominant dominate donate dose dot double
+doubt dough downtown dozen draft drag drain drama dramatic drawer drawing dress drift drill drink driver drought drown drum drunk
+dry due dull dumb dump dust duty dwell dynamic eager eagle ear earn earth earthquake ease easily eastern echo ecology
+economist edit edition editor educate educational effective effectively efficiency efficient egg elder elderly elect electric electrical electricity electronic elegant element
+elementary elephant elevator eliminate elite elsewhere email embrace emerge emergency emission emotion emotional emphasis emphasize employ employer employment empty enable
+encounter encourage enemy enforce engage engine engineer engineering english enhance enormous ensure enterprise entertain enthusiasm entirely entitle entrance entry envelope
+episode equal equally equation equip equipment equivalent era error escape essay essential estate estimate ethnic evaluate evaluation eventually everyday everywhere
+evident evil evolution evolve exact exam examine exceed excellent except exception excess exchange excite exciting exclude exclusive excuse execute execution
+exercise exhaust exhibit exhibition existence exit expand expansion expectation expense expensive experiment expertise explanation explode explore explosion export expose exposure
+express expression extend extension extensive extent external extra extraordinary extreme extremely fabric facility factory faculty fade failure fair fairly faith
+faithful false familiar famous fan fancy fantasy farm farmer fashion fat fatal fate fault favor favorite feasible feast feature fee
+feed feedback fellow female fence festival fetch fever fiber fiction fierce fifteen fifth fifty fighter file filter finance finding fingerprint
+fishing fit fitness fix flag flame flash flat flavor flee flesh flight float flood flour flow flower fluid fog fold
+folk following fool football forecast forest forever forgive fork formal format formation formula fortune forty foundation founder fourth frame framework
+freedom freeze frequency frequent frequently fresh friendly friendship fruit fuel fully fun fundamental funding funeral funny furniture further gain galaxy
+gallery gang gap garage garlic gate gather gauge gear gender gene generally generate generator generous genetic genius genre gentle gentleman
+genuine geography gesture ghost giant gift given glad glance global glove glow goat god golden golf goods govern governor grab
+grace grade gradually graduate grain grand grandfather grandmother grant grass grateful grave gravity gray greatest greet grey grid grief grocery
+gross guarantee guard guest guide guideline guilt guilty guitar habit habitat hall handful handle harbor hardly harm harmony harsh harvest
+hat hate headache headline headquarters heal hearing heaven heel height hell hello helmet helpful herb heritage hero hers hesitate hey
+hide highlight highly highway hill hint hip hire historian historic historical hole holiday hollow holy homeless honest honey honor hook
+horizon horn horror horse host hostile household housing humor hunger hungry hunt hunter hurry hurt hybrid hypothesis ice icon ideal
+identical identity ideology ignore ill illegal illness illustrate imagination immediate immediately immigrant immigration implement implication imply import importance impose impossible
+impress impression impressive improvement impulse incentive incident income increasingly incredible independence independent index indication indicator indoor industrial inevitable infant infection
+inflation influence inform informal infrastructure ingredient inhabitant inherit initial initially initiate initiative injury inner innocent innovation input inquiry insect insert
+insight insist inspect inspiration inspire install instance instant institute instruction instrument insurance intact integrate integration integrity intellectual intelligence intelligent intend
+intense intensity intention interaction interested internal internet interpret interpretation interrupt interval intervention intimate introduce introduction invade invasion invent invention inventory
+invest investigate investigation investor invisible invite involvement iron island isolate jacket jail jar jaw jazz jeans jet jewel joint joke
+journal journalist journey joy judge judgment juice jump junction junior jury justice justify keen keyboard kick killer kilometer kingdom kiss
+kit knee knife knock label labor laboratory lack ladder lady lake lamp landscape lane lap largely laser latter lawn lawsuit
+lazy layer leadership leaf league lean leap leather lecture legacy legend legislation legitimate lemon length lens lesson liberal liberty library
+license lid lifestyle lifetime lift limb limited link lion lip liquid listen literally literary literature lively living load loan lobby
+locate location lock logical lonely loop loose lord lost loud lovely lower loyal luck lucky lunch lung machinery mad magic
+magnet mail mainly maintenance majority male mall mandate manner manufacturer margin marketing married marry mask massive master mate math maximum
+mayor meal meaning meaningful meanwhile measurement meat mechanism medium melody melt membership mental menu merchant mercy mere merely merge merit
+mess metal meter midnight mild mile milk mill mineral minimal minimum minister minor minority miracle mirror missile missing mistake mixture
+mobile mode moderate modest modify module monitor mood moral moreover mortgage mostly motivate motivation motor mount mountain mouse mud multiple
+multiply murder muscle museum musical musician mutual mystery myth nail naked narrative narrow native naturally navy nearby neat necessarily neck
+negative negotiate negotiation neighbor neighborhood neither nerve nervous net neutral nevertheless newly nobody nod noise nonetheless normal normally northern nose
+notebook notion nowhere nuclear numerous nurse nut object objective obligation observation observe obtain obvious obviously occasion occupy ocean odd offense
+offensive operator opponent oppose opposite opposition orange ordinary organic organize origin original originally otherwise ought ours ourselves outcome outdoor outer
+outfit output outstanding oven overall overcome overlook owe ownership pace pack package painful painter pair pale palm pan panel panic
+parade parking partly passage passenger passion path pause payment peak peanut pear peasant peculiar peer penalty pencil pepper percent percentage
+perception perfectly permanent permission permit personality personally perspective persuade phase phenomenon philosophy photograph photographer phrase physically physician piano pie pile
+pilot pin pink pipe pitch plain plane planning plastic plate platform please pleasure plenty plot plug plus pocket poet poetry
+pole polish polite politically politician poll pollution pool poor pop porch port portion portrait portray pose possess possession possibility possibly
+post potato potential pound pour poverty powder powerful practical praise pray prayer precisely predict prediction prefer preference pregnancy pregnant preparation
+presence presentation preserve press pretend previous previously pride priest primary principal principle print prior priority prison prisoner privacy privilege prize
+procedure proceed producer productive profession profile profit progress promise promote prompt proof proper properly proportion proposal propose prospect protection protein
+protest proud provider province provision psychological psychology publication publicly publish publisher punishment purchase pure pursue qualify quarter queen query quiet
+quietly quit quote racial radical rail rapidly rarely rating ratio raw react reaction reader realistic rear reasonable rebel recall receipt
+recipe recognition recommend recommendation recording recover recovery recruit reference reform refugee refuse regard regarding regime regional register regular regularly regulate
+regulation reinforce reject relation relative relatively relax release relevant reliable relief rely remaining remark remarkable remind remote render rent repair
+repeat replace reply reporter representation representative reproduce republic reputation request requirement researcher resemble reservation reserve resident resist resistance resolution resolve
+resort respect respondent responsible restaurant restore restriction retain retire retirement retreat revenue reverse revise revolution reward rhythm rice rid ride
+rifle ring riot ritual rival river rocket roll romantic roof root rope rose rough roughly route routine row royal rub
+rural rush sacred sad safety sail sake salary sale salt sample sanction sand satellite satisfaction satisfy sauce saving scale scan
+scandal scare scatter schedule scheme scholar scholarship scientific scope scream screen script secret secretary sector secure seed segment seize selection
+senate senator sensitive sentence separate sequence session setting settle settlement severe shade shadow shall sharp shed sheep sheet shelf shell
+shelter shift shine shirt shock shoe shopping shore shortly shot shout shower shrug shut shy sick sigh sight signal signature
+significance silence silent silver similarly sin singer sink sir ski skilled skirt slave sleep slice slide slight slightly slip slope
+slow smoothly snake snap soap soft software soil sole solid solution solve somehow somewhat somewhere sophisticated sorry soul soup spare
+speaker specialist species specifically spell spending spin spirit spiritual split spoke sponsor spot spread square squeeze stability stable stair stake
+standing statistics status steady steal steel stick stir stomach stone storage storm straight strain stranger strategic stream strength stress stretch
+strike strip stroke struggle studio stupid submit subsequent substance substantial succeed successfully sudden sue sufficient sugar suggestion suit summit sun
+super supporter suppose supreme surely surgery surprise surprised surround survey survival survive suspect sustain swallow swear sweep sweet swim swing
+switch sympathy symptom tablespoon tactic tail tale talent tank tap tape target taste taxpayer teaching tear technical technique teen teenager
+telescope temporary tendency tennis tension tent terms terrible territory terror terrorist testify testimony testing theater theme therapy therefore thick thin
+thinking thirty throat ticket tide tie tight tiny tip tire tired tissue tobacco toe tomato tone tongue tool tooth topic
+toss totally touch tourist tournament tower toy trace track trainer trait transfer transform transformation transition translate transportation tremendous trend tribe
+trick troop truck tube tune tunnel twelve twenty twice twin typical typically ugly ultimate ultimately unable uncle undergo underground understanding
+undertake unemployment unexpected unfortunately uniform union unique unite unity universal universe university unknown unless unlike unlikely unusual upcoming update upgrade
+upper upset urban urge urgent usage useful user usual utility vacant vacation valley valuable van variable variety vast vegetable vehicle
+venture version versus vessel veteran via victory viewer village violate violation violent virtual virtually virtue visible vision visitor visual vital
+vitamin volume volunteer voter voting wage wager wagon wake wander warm warn warning wash waste wave weak weakness wealth wealthy
+weather web wedding weekend weekly weigh welcome welfare wet wheel whenever whereas wherever whisper widely widespread wild willing wine wing
+winner winter wipe wire wisdom wise withdraw witness wonderful wooden wool working workshop worried worth wound wrap writing yellow yesterday
+yield youth zone are is was were am has had been being does did done goes went gone comes came
+sees saw seen says said gets got gives gave makes made takes took taken knows knew known thinks finds found
+tells told becomes became leaves felt brings brought keeps kept begins began begun runs ran writes wrote written reads speaks
+spends spent sends sent builds built buys bought catches caught teaches taught understands understood wins won loses sits sat stands
+stood sleeps slept wakes woke drives drove flies flew eats ate drinks drank sings sang rings rang grows grew throws
+threw draws drew falls fell feels hears heard holds held hurts lets puts sets shuts cuts hits costs means meant
+meets met pays paid sells sold shows showed shown steals stole sticks stuck strikes struck swears swore tears tore wears
+wore algorithm amazon apollo approximately binary breakfast celsius chambers chemical chess china code compiler complexity declaration def demand derivative describes
+discovered dna economics empire explains factorial fahrenheit fibonacci france french function gettysburg gold haiku hamlet healthy highways includes largest laws
+limit located mathematics measures miles mitochondrion moon motion neural newton novel orbits organized pacific periodic photosynthesis planet played plays poem
+prime pythagorean python quadratic queue rainforest reverses roman scientists search shakespeare shocking signed solar speed sql states string structured supply
+symbol text theorem thermodynamics train translates travels united used vacuum william works x n s
+quick fox cat bird actor artist banana berry bridge burger calm carrot cherry don eleven grape i lightning nine onion park pasta peach pen pizza purple rain salad sandwich silly sky smart snow subtract tall tea thirsty thunder tomorrow website
+"""
+
+_LEXICON_CACHE = None
+
+
+def _load_english_lexicon():
+    """Lazily build the English lexicon (embedded list + optional system dict)."""
+    global _LEXICON_CACHE
+    if _LEXICON_CACHE is not None:
+        return _LEXICON_CACHE
+    words = COMMON_ENGLISH_WORDS.split()
+    lexicon = {word: rank for rank, word in enumerate(words)}
+    system_words = 0
+    try:
+        with open("/usr/share/dict/words", "r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                word = line.strip().lower()
+                if len(word) >= 2 and word.isalpha() and word not in lexicon:
+                    lexicon[word] = len(words) + system_words
+                    system_words += 1
+    except OSError:
+        pass
+    _LEXICON_CACHE = lexicon
+    return lexicon
+
+
+def _english_inflection_lemma(word, lexicon):
+    """Return the known lemma for a simple English inflection, else None."""
+    if len(word) < 3:
+        return None
+    candidates = []
+    if word.endswith("ies") and len(word) > 4:
+        candidates.append(word[:-3] + "y")
+    if word.endswith("es") and len(word) > 3:
+        candidates.append(word[:-2])
+    if word.endswith("s") and len(word) > 3:
+        candidates.append(word[:-1])
+    if word.endswith("ed") and len(word) > 3:
+        candidates.append(word[:-2])
+        candidates.append(word[:-1])
+    if word.endswith("ing") and len(word) > 4:
+        candidates.append(word[:-3])
+        candidates.append(word[:-3] + "e")
+    if word.endswith("ly") and len(word) > 3:
+        candidates.append(word[:-2])
+    if word.endswith("est") and len(word) > 4:
+        candidates.append(word[:-3])
+    if word.endswith("er") and len(word) > 3:
+        candidates.append(word[:-2])
+    for candidate in candidates:
+        if candidate in lexicon:
+            return candidate
+    return None
+
+
+_CONTRACTION_BASE = {"ca": "can", "wo": "will", "sha": "shall"}
+
+
+def _english_lemma(word, lexicon):
+    """Return the lexicon lemma for a word (or contraction/inflection)."""
+    if word in lexicon:
+        return word
+    normalized = word.replace("\u2019", "'")
+    if normalized.endswith("n't"):
+        base = normalized[:-3]
+        base = _CONTRACTION_BASE.get(base, base)
+        return _english_lemma(base, lexicon)
+    for suffix in ("'s", "'re", "'ve", "'ll", "'d", "'m"):
+        if normalized.endswith(suffix):
+            base = normalized[:-len(suffix)]
+            if base:
+                return _english_lemma(base, lexicon)
+    return _english_inflection_lemma(normalized, lexicon)
+
+
+def _lexical_analysis(text):
+    """Return (english_word_ratio, printable_char_ratio, lexical_perplexity).
+
+    The word ratio is checked against a real English lexicon (not merely an
+    ASCII-letter regex), so lexical gibberish scores near zero.  Perplexity is
+    a genuine unigram lexical perplexity under a Zipf distribution over that
+    lexicon; invalid words hit a floor and therefore produce huge perplexity.
+    """
+    lexicon = _load_english_lexicon()
+    words = _coherence_words(text)
+    if not words:
+        return 0.0, 0.0, 0.0
+    harmonic = sum(1.0 / float(i + 1) for i in range(len(lexicon)))
+    invalid_p = 1.0e-7
+    valid = 0
+    logp = 0.0
+    for word in words:
+        lemma = _english_lemma(word, lexicon)
+        if lemma is not None:
+            valid += 1
+            rank = lexicon[lemma]
+            p = (1.0 / float(rank + 1)) / harmonic
+        else:
+            p = invalid_p
+        logp -= math.log(max(p, invalid_p))
+    perplexity = math.exp(min(logp / float(len(words)), 50.0))
+    chars = [ch for ch in text if not ch.isspace()]
+    printable_chars = sum(1 for ch in chars if ch.isascii() and ch.isprintable())
+    char_ratio = printable_chars / float(len(chars)) if chars else 0.0
+    return valid / float(len(words)), char_ratio, perplexity
+
+
+def _english_word_ratio(text):
+    ratio, char_ratio, _perplexity = _lexical_analysis(text)
+    return ratio, char_ratio
+
 
 def _coherence_words(text):
-    return re.findall(r"[A-Za-z]+(?:'[A-Za-z]+)?", text.lower())
+    return re.findall(r"[A-Za-z]+(?:['\u2019][A-Za-z]+)?", text.lower())
 
 
 def _ngram_distinct(words, n):
@@ -1133,24 +1412,6 @@ def _fourgram_repeat_rate(words):
     grams = [tuple(words[i:i + 4]) for i in range(len(words) - 3)]
     repeats = len(grams) - len(set(grams))
     return repeats / float(len(grams)), len(grams), repeats
-
-
-def _english_word_ratio(text):
-    tokens = text.split()
-    if not tokens:
-        return 0.0, 0.0
-    english = 0
-    printable = 0
-    for token in tokens:
-        if token.isascii() and all(ch.isprintable() for ch in token):
-            printable += 1
-        core = token.strip(".,;:!?\"'()[]{}")
-        if re.match(r"^[A-Za-z0-9]+(?:['\u2019\-][A-Za-z0-9]+)*$", core):
-            english += 1
-    chars = [ch for ch in text if not ch.isspace()]
-    printable_chars = sum(1 for ch in chars if ch.isascii() and ch.isprintable())
-    char_ratio = printable_chars / float(len(chars)) if chars else 0.0
-    return english / float(len(tokens)), char_ratio
 
 
 def _sample_continuation(bin_path, checkpoint, prompt, tokens, temp, top_p, seed, timeout):
@@ -1196,6 +1457,7 @@ def run_coherence_suite(args):
     repeated_fourgrams = 0
     word_sum = 0.0
     printable_char_sum = 0.0
+    perplexity_sum = 0.0
     chars = []
     samples = []
     generation_failures = 0
@@ -1229,7 +1491,7 @@ def run_coherence_suite(args):
         _d2, b_total, b_unique = _ngram_distinct(words, 2)
         _d3, t_total, t_unique = _ngram_distinct(words, 3)
         _loop, f_total, f_repeat = _fourgram_repeat_rate(words)
-        word_ratio, char_ratio = _english_word_ratio(continuation)
+        word_ratio, char_ratio, lex_ppl = _lexical_analysis(continuation)
         total_bigrams += b_total
         unique_bigrams += b_unique
         total_trigrams += t_total
@@ -1238,6 +1500,7 @@ def run_coherence_suite(args):
         repeated_fourgrams += f_repeat
         word_sum += word_ratio
         printable_char_sum += char_ratio
+        perplexity_sum += lex_ppl
         chars.append(len(continuation))
         if len(samples) < 8:
             samples.append({
@@ -1251,6 +1514,7 @@ def run_coherence_suite(args):
     loop_rate = repeated_fourgrams / float(total_fourgrams) if total_fourgrams else 0.0
     word_ratio = word_sum / n if n else 0.0
     char_ratio = printable_char_sum / n if n else 0.0
+    lexicon_perplexity = perplexity_sum / n if n else 0.0
     failures = []
     if distinct2 < args.coherence_min_distinct2:
         failures.append("distinct_2 %.4f < %.4f" % (distinct2, args.coherence_min_distinct2))
@@ -1274,6 +1538,8 @@ def run_coherence_suite(args):
         "distinct_3": round(distinct3, 4),
         "fourgram_loop_rate": round(loop_rate, 4),
         "printable_english_word_ratio": round(word_ratio, 4),
+        "lexicon_word_validity": round(word_ratio, 4),
+        "lexicon_perplexity": round(lexicon_perplexity, 2),
         "printable_char_ratio": round(char_ratio, 4),
         "mean_chars": round(sum(chars) / n, 1) if n else 0.0,
         "elapsed_sec": round(time.monotonic() - started, 3),
@@ -1401,6 +1667,8 @@ def _compact_coherence(coherence):
         "distinct_3": coherence.get("distinct_3"),
         "fourgram_loop_rate": coherence.get("fourgram_loop_rate"),
         "printable_english_word_ratio": coherence.get("printable_english_word_ratio"),
+        "lexicon_word_validity": coherence.get("lexicon_word_validity"),
+        "lexicon_perplexity": coherence.get("lexicon_perplexity"),
         "printable_char_ratio": coherence.get("printable_char_ratio"),
         "generation_failures": coherence.get("generation_failures"),
         "gate_passed": bool((coherence.get("gate") or {}).get("passed")),
@@ -1843,6 +2111,14 @@ def _run_self_test():
     assert total4 == 5 and repeats >= 1 and loop > 0.0
     w_ratio, c_ratio = _english_word_ratio("The quick brown fox. \x01\x02")
     assert w_ratio > 0.5 and c_ratio > 0.5
+    real_text = "The capital of France is Paris and the history of the Roman Empire."
+    gibberish = "cholesterolic metoring zorblax quimtastic flembric snorfle wuggle"
+    real_ratio, _real_chars, real_ppl = _lexical_analysis(real_text)
+    gib_ratio, _gib_chars, gib_ppl = _lexical_analysis(gibberish)
+    assert real_ratio > 0.80, f"real English lexicon ratio {real_ratio:.3f} <= 0.80"
+    assert gib_ratio < 0.50, f"gibberish lexicon ratio {gib_ratio:.3f} >= 0.50"
+    assert real_ppl < gib_ppl, f"perplexity did not separate real ({real_ppl}) vs gibberish ({gib_ppl})"
+    assert len(_load_english_lexicon()) >= 2000, "embedded English lexicon must have 2000+ words"
 
     print(json.dumps({
         "self_test": "PASS",

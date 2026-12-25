@@ -6805,6 +6805,35 @@ static void test_wave6a_omni_expansion(void)
               fabsf(loaded.tensors[0].data[3] - 0.4f) < 1e-7f,
               "OMNI-110 filter load returns image tensor only");
         wubu_omni_ckpt_bundle_free(&loaded);
+        uint32_t bad_shape[2] = { UINT32_MAX, UINT32_MAX };
+        CHECK(wubu_omni_ckpt_bundle_add(&src, WUBU_MOD_TEXT, "overflow",
+                                        bad_shape, 2u, tdata) == -1,
+              "OMNI-110 bundle_add rejects shape product overflow");
+        const char *badp = "/tmp/test_wubu_wave6a_badshape.wubuomni";
+        FILE *bfp = fopen(badp, "wb");
+        CHECK(bfp != NULL, "OMNI-110 malformed bundle file opened");
+        if (bfp) {
+            uint32_t ml = 0u, nt = 1u, nl = 4u, sm = 0u, nd = 2u;
+            uint32_t sh[4] = { 2u, 2u, 0u, 0u };
+            uint64_t ne = 1u;
+            float one = 1.0f;
+            CHECK(fwrite(WUBU_OMNI_CKPT_MAGIC, 1u, 8u, bfp) == 8u &&
+                  fwrite(&ml, sizeof(uint32_t), 1u, bfp) == 1u &&
+                  fwrite(&nt, sizeof(uint32_t), 1u, bfp) == 1u &&
+                  fwrite(&nl, sizeof(uint32_t), 1u, bfp) == 1u &&
+                  fwrite("bad\0", 1u, 4u, bfp) == 4u &&
+                  fwrite(&sm, sizeof(uint32_t), 1u, bfp) == 1u &&
+                  fwrite(&nd, sizeof(uint32_t), 1u, bfp) == 1u &&
+                  fwrite(sh, sizeof(uint32_t), 4u, bfp) == 4u &&
+                  fwrite(&ne, sizeof(uint64_t), 1u, bfp) == 1u &&
+                  fwrite(&one, sizeof(float), 1u, bfp) == 1u,
+                  "OMNI-110 malformed bundle written");
+            fclose(bfp);
+            WuBuOmniCkptBundle badloaded;
+            CHECK(wubu_omni_ckpt_load(&badloaded, badp, -1) == -1,
+                  "OMNI-110 load rejects shape/numel mismatch without over-read");
+            remove(badp);
+        }
         wubu_omni_ckpt_bundle_free(&src);
         wubu_omni_ckpt_bundle_free(&dst);
         /* Files intentionally retained for Python wubu_ckpt_tool.py Omni surgery gate. */

@@ -956,6 +956,49 @@ static void test_world_accuracy_and_closure(void)
  * Entry point
  * ═══════════════════════════════════════════════════════════════════════════ */
 
+/* ═══════════════════════════════════════════════════════════════════════════
+ * Safety regression tests (overflow, out-of-bounds, NaN config)
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+static void test_world_safety_regressions(void)
+{
+    WuBuWorldGradNorm gn;
+    wubu_world_gradnorm_init(&gn, 2u, 0.5, 1.0, 0.9);
+    gn.n_modalities = WUBU_WORLD_MAX_MODALITIES + 1u;
+    double g[WUBU_WORLD_MAX_MODALITIES + 1u];
+    double w[WUBU_WORLD_MAX_MODALITIES + 1u];
+    for (uint32_t i = 0; i < WUBU_WORLD_MAX_MODALITIES + 1u; i++) g[i] = 1.0;
+    CHECK(wubu_world_gradnorm_update(&gn, g, w) == -1,
+          "gradnorm_update rejects n_modalities above MAX_MODALITIES");
+
+    WuBuWorldEpisodicBank bank;
+    CHECK(wubu_world_episodic_init(&bank, SIZE_MAX / 4u + 1u, 8u, 1.0) == -1,
+          "episodic_init rejects dim*capacity overflow");
+    WuBuWorldPrototypes proto;
+    CHECK(wubu_world_prototype_init(&proto, WUBU_WORLD_MAX_PROTOTYPES,
+                                    SIZE_MAX / 4u + 1u, 1.0, NULL) == -1,
+          "prototype_init rejects n_prototypes*dim overflow");
+
+    double x[4] = {1.0, 2.0, 3.0, 4.0};
+    double out[4];
+    CHECK(wubu_world_adaln(x, 4u, NULL, NULL, -1.0, out) == 0 &&
+          isfinite(out[0]),
+          "adaln clamps negative eps and stays finite");
+    double grad_out[4] = {1.0, 1.0, 1.0, 1.0};
+    double grad_x[4];
+    CHECK(wubu_world_adaln_backward(x, grad_out, 4u, NULL, -1.0, grad_x,
+                                    NULL, NULL) == 0 && isfinite(grad_x[0]),
+          "adaln_backward clamps negative eps and stays finite");
+
+    WuBuWorldModalityCfg mcfg;
+    memset(&mcfg, 0, sizeof(mcfg));
+    mcfg.curvature = 1.0;
+    mcfg.shell_ratio = NAN;
+    double shells[2] = {0.0, 0.0};
+    CHECK(wubu_world_shell_schedule(&mcfg, 2u, shells) == -1,
+          "shell_schedule rejects NaN shell_ratio");
+}
+
 int main(void)
 {
     test_core_geometry();
@@ -969,6 +1012,7 @@ int main(void)
     test_omni_075_loops();
     test_omni_076_to_078();
     test_world_accuracy_and_closure();
+    test_world_safety_regressions();
 
     printf("[test_omni_world] pass=%d fail=%d total=%d\n",
            g_pass, g_fail, g_pass + g_fail);

@@ -603,7 +603,7 @@ int main(int argc, char **argv)
     bool   muon_gram_ns       = false;
     uint32_t w4_mobius_proj = 0u, w4_einstein_readout = 0u, w4_product_head_split = 0u;
     uint32_t w4_shell_topk = 0u, w4_attn_kv_groups = 0u, w4_ternary_proj = 0u;
-    uint32_t w4_mup_base_width = 0u, w4_patch_bigram_ent = 0u, w4_patch_ent_learn_bias = 0u;
+    uint32_t w4_patch_bigram_ent = 0u, w4_patch_ent_learn_bias = 0u;
     uint32_t w4_patch_halo = 0u, w4_delta_decoupled_gates = 0u, w4_delta_decay_write_scale = 0u;
     uint32_t w4_attn_mix_gate = 0u, w4_attn_hyp_evict = 0u;
     float  w4_patch_ent_quantile = 0.0f, w4_patch_len_reg = 0.0f, w4_delta_integral_mix = 0.0f;
@@ -652,8 +652,6 @@ int main(int argc, char **argv)
     float    w5_lm_out_scale  = 1.0f;
     float    w5_curv_grad_cap = 0.0f;
     float    w5_curv_prior    = 0.0f;
-    float    w5_patch_ent_thr = 0.0f;
-    bool     has_w5_patch_ent = false;
 
     int    has_attn_window     = 0;
     int    has_attn_c_init     = 0;
@@ -696,7 +694,14 @@ int main(int argc, char **argv)
     for (int i = 1; i < argc; i++) {
         if      (strcmp(argv[i], "--train") == 0 && i + 1 < argc)        train_path   = argv[++i];
         else if (strcmp(argv[i], "--stream-stdin") == 0)                 stream_stdin = true;
-        else if (strcmp(argv[i], "--ring-kb") == 0 && i + 1 < argc)      ring_kb      = (size_t)atoi(argv[++i]);
+        else if (strcmp(argv[i], "--ring-kb") == 0 && i + 1 < argc) {
+            long rk = atol(argv[++i]);
+            if (rk < 1 || rk > 1048576L) {
+                fprintf(stderr, "ERROR: --ring-kb %ld out of accepted range [1, 1048576]\n", rk);
+                return 2;
+            }
+            ring_kb = (size_t)rk;
+        }
         else if (strcmp(argv[i], "--val") == 0 && i + 1 < argc)          val_path     = argv[++i];
         else if (strcmp(argv[i], "--val-domains") == 0 && i + 1 < argc)  val_domains  = argv[++i];
         else if (strcmp(argv[i], "--resume") == 0 && i + 1 < argc)       resume_path  = argv[++i];
@@ -1018,7 +1023,6 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--shell-topk") == 0 && i + 1 < argc)         w4_shell_topk = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--attn-kv-groups") == 0 && i + 1 < argc)     w4_attn_kv_groups = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--ternary-proj") == 0)            w4_ternary_proj = 1u;
-        else if (strcmp(argv[i], "--mup-base-width") == 0 && i + 1 < argc)     w4_mup_base_width = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--patch-bigram-ent") == 0)        w4_patch_bigram_ent = 1u;
         else if (strcmp(argv[i], "--patch-ent-quantile") == 0 && i + 1 < argc) { w4_patch_ent_quantile = (float)atof(argv[++i]); has_w4_patch_ent_q = true; }
         else if (strcmp(argv[i], "--patch-ent-learn-bias") == 0)    w4_patch_ent_learn_bias = 1u;
@@ -1084,10 +1088,6 @@ int main(int argc, char **argv)
                 max_gen_cli = (mg > (long long)WUBU_KVFS_MAX_GEN_LIMIT) ? WUBU_KVFS_MAX_GEN_LIMIT : (uint32_t)mg;
                 gen_tokens = (int)max_gen_cli;
             }
-        }
-        else if (strcmp(argv[i], "--patch-entropy-thresh") == 0 && i + 1 < argc) {
-            w5_patch_ent_thr = (float)atof(argv[++i]);
-            has_w5_patch_ent = true;
         }
         else if (strcmp(argv[i], "--attn-head-dim") == 0 && i + 1 < argc) {
             int hd = atoi(argv[++i]);
@@ -1165,6 +1165,49 @@ int main(int argc, char **argv)
             print_usage(argv[0]);
             return 0;
         }
+    }
+
+    /* Global CLI bounds: reject values that would UB (e.g. negative token
+     * counts cast to size_t) or silently disable sampling/training. */
+    if (gen_tokens < 1 || gen_tokens > 10000000) {
+        fprintf(stderr, "ERROR: --tokens %d out of accepted range [1, 10000000]\n", gen_tokens);
+        return 2;
+    }
+    if (!isfinite(temp) || temp < 0.0) {
+        fprintf(stderr, "ERROR: --temp must be finite and >= 0\n");
+        return 2;
+    }
+    if (!isfinite(top_p) || top_p <= 0.0 || top_p > 1.0) {
+        fprintf(stderr, "ERROR: --top-p %.6g out of accepted range (0, 1]\n", top_p);
+        return 2;
+    }
+    if (!isfinite(lr) || lr <= 0.0) {
+        fprintf(stderr, "ERROR: --lr must be finite and > 0\n");
+        return 2;
+    }
+    if (!isfinite(max_seconds) || max_seconds < 0.0) {
+        fprintf(stderr, "ERROR: --max-seconds must be finite and >= 0\n");
+        return 2;
+    }
+    if (adapt_steps < 1 || adapt_steps > 1000000) {
+        fprintf(stderr, "ERROR: --adapt-steps %d out of accepted range [1, 1000000]\n", adapt_steps);
+        return 2;
+    }
+    if (!isfinite(adapt_lr) || adapt_lr < 0.0) {
+        fprintf(stderr, "ERROR: --adapt-lr must be finite and >= 0\n");
+        return 2;
+    }
+    if (dist_world < 1 || dist_world > 1024) {
+        fprintf(stderr, "ERROR: --dist-world %d out of accepted range [1, 1024]\n", dist_world);
+        return 2;
+    }
+    if (dist_rank < 0 || dist_rank >= dist_world) {
+        fprintf(stderr, "ERROR: --dist-rank %d out of accepted range [0, %d)\n", dist_rank, dist_world);
+        return 2;
+    }
+    if (dist_port < 1 || dist_port > 65535) {
+        fprintf(stderr, "ERROR: --dist-port %d out of accepted range [1, 65535]\n", dist_port);
+        return 2;
     }
 
     WuBuAttnOverrides ao;
@@ -1267,6 +1310,7 @@ int main(int argc, char **argv)
                 }
             }
             apply_pretrain_overrides(&m.cfg, &pretrain_ov);
+            if (mup_base_width) m.cfg.mup_base_width = mup_base_width;
             printf("[WuBu] Resumed %s at step=%llu tokens=%llu best_bpc=%.4f\n",
                    resume_path, (unsigned long long)m.step, (unsigned long long)m.tokens_seen, m.best_val_bpc);
         } else {
@@ -1300,7 +1344,7 @@ int main(int argc, char **argv)
             if (w4_shell_topk)           cfg.shell_topk           = w4_shell_topk;
             if (w4_attn_kv_groups)       cfg.attn_kv_groups       = w4_attn_kv_groups;
             if (w4_ternary_proj)         cfg.ternary_proj         = 1u;
-            if (w4_mup_base_width)       cfg.mup_base_width       = w4_mup_base_width;
+            if (mup_base_width)          cfg.mup_base_width       = mup_base_width;
             if (w4_patch_bigram_ent)     cfg.patch_bigram_ent     = 1u;
             if (has_w4_patch_ent_q)      cfg.patch_ent_quantile   = w4_patch_ent_quantile;
             if (w4_patch_ent_learn_bias) cfg.patch_ent_learn_bias = 1u;
@@ -1320,7 +1364,7 @@ int main(int argc, char **argv)
             if (w5_lm_out_scale > 0.0f && fabsf(w5_lm_out_scale - 1.0f) > 1e-6f) cfg.lm_output_scale = w5_lm_out_scale;
             if (w5_curv_grad_cap > 0.0f) cfg.curv_grad_cap        = w5_curv_grad_cap;
             if (w5_curv_prior > 0.0f)    cfg.curv_prior_lambda    = w5_curv_prior;
-            if (has_w5_patch_ent)        cfg.patch_entropy_thresh = w5_patch_ent_thr;
+            if (has_patch_entropy)       cfg.patch_entropy_thresh = (float)patch_entropy_thresh;
             if (has_doc_reset_byte) cfg.doc_reset_byte = doc_reset_byte;
             if (per_head_curv) cfg.per_head_curv = 1u;
             if (adaptive_tangent_beta) cfg.adaptive_tangent_beta = 1u;
