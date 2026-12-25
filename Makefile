@@ -18,6 +18,7 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_ball_attn.c \
         src/wubu_omni.c \
         src/wubu_kvfs.c \
+        src/wubu_kvfs_pager.c \
         src/wubu_model.c
 
 OBJ_STD  := $(patsubst %.c,obj/std/%.o,$(SRCS))
@@ -28,7 +29,8 @@ OBJ_TSAN := $(patsubst %.c,obj/tsan/%.o,$(SRCS))
 DEPS := $(OBJ_STD:.o=.d) $(OBJ_FAST:.o=.d) $(OBJ_SAN:.o=.d) \
         obj/std/src/main.d obj/fast/src/main.d \
         obj/std/src/wubu_main.d obj/fast/src/wubu_main.d \
-        obj/std/tests/test_wubu_pretrain.d obj/san/tests/test_wubu_pretrain.d
+        obj/std/tests/test_wubu_pretrain.d obj/san/tests/test_wubu_pretrain.d \
+        obj/std/tests/test_kvfs_pager.d obj/san/tests/test_kvfs_pager.d
 
 .PHONY: all fast wubu-model wubu-fast stream test san tsan eval-regress demo bench data corpus clean
 
@@ -76,14 +78,22 @@ stream: wubu_fast
 test_wubu_pretrain: $(OBJ_STD) obj/std/tests/test_wubu_pretrain.o
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
-test: test_wubu_pretrain
+test_kvfs_pager: obj/std/src/wubu_kvfs_pager.o obj/std/tests/test_kvfs_pager.o
+	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
+
+test: test_wubu_pretrain test_kvfs_pager
 	./test_wubu_pretrain
+	./test_kvfs_pager
 
 test_wubu_pretrain_san: $(OBJ_SAN) obj/san/tests/test_wubu_pretrain.o
 	$(CC) $(SANFLG) $^ -o $@ $(LDFLAGS)
 
-san: test_wubu_pretrain_san
+test_kvfs_pager_san: obj/san/src/wubu_kvfs_pager.o obj/san/tests/test_kvfs_pager.o
+	$(CC) $(SANFLG) $^ -o $@ $(LDFLAGS)
+
+san: test_wubu_pretrain_san test_kvfs_pager_san
 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./test_wubu_pretrain_san
+	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./test_kvfs_pager_san
 
 test_wubu_pretrain_tsan: $(OBJ_TSAN) obj/tsan/tests/test_wubu_pretrain.o
 	$(CC) $(TSANFLG) $^ -o $@ $(LDFLAGS)
@@ -108,6 +118,6 @@ bench: wubu_pretrain_fast
 	./wubu_pretrain_fast --bench
 
 clean:
-	rm -rf obj src/*.o tests/*.o wubu_pretrain wubu_pretrain_fast wubu wubu_fast test_wubu_pretrain test_wubu_pretrain_san test_wubu_pretrain_tsan *.ckpt
+	rm -rf obj src/*.o tests/*.o wubu_pretrain wubu_pretrain_fast wubu wubu_fast test_wubu_pretrain test_wubu_pretrain_san test_wubu_pretrain_tsan test_kvfs_pager test_kvfs_pager_san *.ckpt
 
 -include $(DEPS)
