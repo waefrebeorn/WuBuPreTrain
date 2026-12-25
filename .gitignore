@@ -1,6 +1,8 @@
 # Build artifacts
 wubu_pretrain
 wubu_pretrain_fast
+wubu_v001
+wubu_v001_fast
 test_wubu_pretrain
 test_wubu_pretrain_san
 *.o
@@ -8,7 +10,11 @@ test_wubu_pretrain_san
 *.d
 *.bin
 *.ckpt
+*.wubu
 .DS_Store
 
-# Downloaded benchmark datasets (reproducible via 'make data')
+# Downloaded benchmark datasets & corpus (reproducible via 'make data' / 'make corpus')
 data/
+
+# Trained binary model weights (published to Hugging Face WaefreBeorn/WuBu-v0.01)
+checkpoints/

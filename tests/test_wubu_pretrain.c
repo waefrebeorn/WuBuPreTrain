@@ -6,6 +6,7 @@
 #include "wubu_pretrain.h"
 #include "wubu_opt.h"
 #include "wubu_bench.h"
+#include "wubu_v001.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -464,6 +465,132 @@ static void test_v3_optimizers_and_standards(void)
           "TinyShakespeare matched params=%zu val_loss=%.4f", sb.wubu_params, sb.wubu_val_loss);
 }
 
+
+/* ---------------- Test 7: WuBu v0.01 Base Model (FD Grads, Atomic Ckpt, Stream, Live Adapt) ---------------- */
+static void test_v001_base_model(void)
+{
+    printf("[v0.01] WuBu v0.01 base model (Mobius SSM FD grads, atomic .wubu ckpt, streaming, --live adapt)...\n");
+
+    WuBuV001Config cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.n_layers       = 2;
+    cfg.d_model        = 16;
+    cfg.n_heads        = 4;
+    cfg.d_ff           = 32;
+    cfg.vocab_size     = 256;
+    cfg.ctx_len        = 16;
+    cfg.euclidean_mode = 0;
+
+    WuBuV001Model m;
+    CHECK(wubu_v001_init(&m, &cfg, 12345ULL) == 0, "v0.01 init");
+
+    const char *sample = "ROMEO: O true hyperbolic WuBu nesting!\n";
+    size_t slen = 12;
+    double *grad = (double *)calloc(m.n_params, sizeof(double));
+    double max_bn2 = 0.0;
+    double base_loss = wubu_v001_seq_forward_backward(&m, (const uint8_t *)sample, slen, grad, &max_bn2);
+    CHECK(base_loss > 0.0 && isfinite(base_loss), "v0.01 forward loss finite: %.4f", base_loss);
+    CHECK(max_bn2 >= 0.0 && max_bn2 < 1.0, "v0.01 Poincare ball closure bn2=%.6f < 1.0", max_bn2);
+
+    /* Central finite-difference check across diverse parameter groups including curvature alpha_c */
+    size_t probe_idx[8] = {
+        m.off_emb + (size_t)'R' * cfg.d_model + 3u,
+        m.off_layers + m.lo_ln1 + 2u,
+        m.off_layers + m.lo_w_in + 5u,
+        m.off_layers + m.lo_w_decay + 7u,
+        m.off_layers + m.lo_b_decay + 1u,
+        m.off_layers + m.lo_alpha_c,
+        m.off_layers + m.lo_w_gate + 4u,
+        m.off_lm_w + (size_t)'O' * cfg.d_model + 1u
+    };
+    const float eps = 1e-3f;
+    double max_rel_err = 0.0;
+    for (int k = 0; k < 8; k++) {
+        size_t idx = probe_idx[k];
+        float orig = m.params[idx];
+        m.params[idx] = orig + eps;
+        double lp = wubu_v001_seq_forward_backward(&m, (const uint8_t *)sample, slen, NULL, NULL);
+        m.params[idx] = orig - eps;
+        double lm = wubu_v001_seq_forward_backward(&m, (const uint8_t *)sample, slen, NULL, NULL);
+        m.params[idx] = orig;
+        double fd = (lp - lm) / (2.0 * (double)eps);
+        double an = grad[idx];
+        double denom = fabs(fd) + fabs(an) + 1e-4;
+        double rel = fabs(fd - an) / denom;
+        if (rel > max_rel_err) max_rel_err = rel;
+    }
+    CHECK(max_rel_err < 5e-2, "v0.01 analytical vs central FD grad max_rel_err=%.4e", max_rel_err);
+    free(grad);
+
+    /* Atomic checkpoint save/load round-trip + corruption rejection */
+    const char *ck = "test_v001_tmp.wubu";
+    m.step = 7;
+    m.tokens_seen = 1024;
+    m.best_val_bpc = 2.5;
+    m.opt_m = (float *)calloc(m.n_params, sizeof(float));
+    m.opt_v = (float *)calloc(m.n_params, sizeof(float));
+    m.opt_m[0] = 0.125f;
+    m.opt_v[0] = 0.25f;
+    CHECK(wubu_v001_save(&m, ck, true) == 0, "v0.01 atomic save");
+
+    WuBuV001Model m2;
+    CHECK(wubu_v001_load(&m2, ck) == 0, "v0.01 load round-trip");
+    CHECK(m2.step == 7 && m2.tokens_seen == 1024 && m2.n_params == m.n_params &&
+          fabsf(m2.params[0] - m.params[0]) < 1e-7f && fabsf(m2.opt_m[0] - 0.125f) < 1e-7f,
+          "v0.01 checkpoint metadata & opt state exact");
+
+    /* Flip 1 byte to verify FNV-1a corruption rejection */
+    FILE *fp = fopen(ck, "r+b");
+    CHECK(fp != NULL, "open ckpt for corruption test");
+    if (fp) {
+        fseek(fp, 200, SEEK_SET);
+        int b = fgetc(fp);
+        fseek(fp, 200, SEEK_SET);
+        fputc(b ^ 0xFF, fp);
+        fclose(fp);
+    }
+    WuBuV001Model m_bad;
+    CHECK(wubu_v001_load(&m_bad, ck) == -2, "v0.01 corrupted checkpoint rejected");
+    remove(ck);
+
+    /* Deterministic O(1) recurrent generation */
+    char out1[128], out2[128];
+    double tps1 = 0.0;
+    CHECK(wubu_v001_generate(&m2, "ROMEO: ", 32, 0.75, 0.90, 99ULL, out1, sizeof(out1), &tps1) == 0, "v0.01 generate 1");
+    CHECK(wubu_v001_generate(&m2, "ROMEO: ", 32, 0.75, 0.90, 99ULL, out2, sizeof(out2), NULL) == 0, "v0.01 generate 2");
+    CHECK(strcmp(out1, out2) == 0 && tps1 > 0.0, "v0.01 generation deterministic (%.0f tok/s)", tps1);
+
+    /* Live online adaptation (--live): must strictly lower BPC & preserve ball closure */
+    const char *live_txt = "Plato's Key unifies WuBuRegister, WuBuTiling, WuBuSpace, and WuBuHive into one nested manifold.";
+    double bpc0 = 0.0, bpc1 = 0.0, adapt_bn2 = 0.0;
+    CHECK(wubu_v001_adapt_online(&m2, (const uint8_t *)live_txt, strlen(live_txt), 6, 5e-3,
+                                 &bpc0, &bpc1, &adapt_bn2) == 0, "v0.01 live adapt ran");
+    CHECK(bpc1 < bpc0 && adapt_bn2 < 1.0,
+          "v0.01 live adapt lowered BPC (%.4f -> %.4f) & kept ball closure (bn2=%.5f)", bpc0, bpc1, adapt_bn2);
+
+    /* Bounded-RAM streaming trainer from tmpfile() pipe */
+    FILE *tf = tmpfile();
+    CHECK(tf != NULL, "tmpfile for streaming test");
+    if (tf) {
+        for (int i = 0; i < 64; i++) fputs(live_txt, tf);
+        rewind(tf);
+        WuBuV001TrainConfig tc;
+        memset(&tc, 0, sizeof(tc));
+        tc.steps = 4; tc.batch_size = 2; tc.num_workers = 2;
+        tc.lr_max = 3e-3; tc.lr_min = 3e-4; tc.warmup_steps = 1;
+        tc.grad_clip = 1.0; tc.hclip_riem = 2.0; tc.seed = 7ULL;
+        WuBuV001TrainStats st;
+        CHECK(wubu_v001_train_stream(&m2, tf, 4096u, NULL, 0, &tc, &st) == 0, "v0.01 bounded-RAM stream ran");
+        CHECK(st.steps_done == 4 && st.stream_bytes_read > 0 && st.max_ball_norm2 < 1.0,
+              "v0.01 stream steps=%llu bytes=%llu bn2=%.5f",
+              (unsigned long long)st.steps_done, (unsigned long long)st.stream_bytes_read, st.max_ball_norm2);
+        fclose(tf);
+    }
+
+    wubu_v001_free(&m);
+    wubu_v001_free(&m2);
+}
+
 int main(void)
 {
     test_level0_register();
@@ -472,7 +599,8 @@ int main(void)
     test_level3_hive();
     test_end_to_end_v2();
     test_v3_optimizers_and_standards();
+    test_v001_base_model();
 
-    printf("\n=== WuBuPreTrain v3 Test Summary: %d passed, %d failed ===\n", g_pass, g_fail);
+    printf("\n=== WuBuPreTrain + WuBu v0.01 Test Summary: %d passed, %d failed ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

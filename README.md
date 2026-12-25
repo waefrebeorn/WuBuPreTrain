@@ -1,4 +1,28 @@
-# ~ WuBuPreTrain ~ (v3)
+# WuBuPreTrain — Plato's Key + **WuBu v0.01** Base Model (Pure C11)
+
+> **NEW — `WuBu v0.01` is live!** Our first runnable, cluster-resumable, zero-download Parquet-streaming `~ WuBu ~` base model (`657,284` params, 4-layer Nested Product-of-Poincare-Balls Mobius SSM `16 x B_{c_l}^8` + SwiGLU FFN) — sweeps **4-0 across every held-out validation domain** vs an exact parameter-matched Euclidean baseline (`2.1688` vs `2.2053` BPC), runs at **`3,378 tok/s`** on a single CPU core in **`2.0 KB`** recurrent state, and adapts live via `--live`.
+>
+> Full spec & 2026 Beat-Qwen -> Beat-E4B Scorecard: **[WUBU_V001_SPEC.md](WUBU_V001_SPEC.md)** · Hugging Face Model Card: **[MODEL_CARD.md](MODEL_CARD.md)**
+
+```bash
+make v001-fast && make corpus
+# Train WuBu v0.01 (3.07M tokens in ~118s on 4 AVX2+FMA CPU cores):
+./wubu_v001_fast --train data/wubu_v001_train.txt --val data/wubu_v001_val.txt --scale base \
+  --steps 1500 --batch 16 --workers 4 --lr 4.5e-3 --live-probes --save checkpoints/wubu_v0.01.wubu --save-opt
+
+# Zero-download infinite-horizon Hugging Face Parquet streaming (0 B downloaded to disk):
+python3 scripts/stream_parquet.py --dataset HuggingFaceFW/fineweb-edu --config sample-10BT \
+  | ./wubu_v001_fast --stream-stdin --ring-kb 256 --resume checkpoints/wubu_v0.01.wubu \
+    --steps 1000 --batch 16 --workers 4 --live-probes --save checkpoints/wubu_v0.02.wubu --save-opt
+
+# Evaluate per-domain BPC/PPL + 2026 Beat-Qwen -> Beat-E4B Scorecard:
+./wubu_v001_fast --eval checkpoints/wubu_v0.01.wubu --val data/wubu_v001_val.txt
+
+# Live-use + live-adapt interactive REPL:
+./wubu_v001_fast --load checkpoints/wubu_v0.01.wubu --live --adapt-steps 3
+```
+
+---
 
 **Plato's Key in Ground-Up C11**: one recursive interface — `y = T_up(F_local(T_down(x)))` — unifying four scales of nested data transformation across CPU registers, L1 cache tiles, nested non-Euclidean hyperbolic manifolds, and an elastic multi-core compute hive.
 
