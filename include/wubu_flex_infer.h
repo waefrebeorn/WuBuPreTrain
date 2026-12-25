@@ -44,11 +44,11 @@ extern "C" {
 typedef struct {
     uint64_t state;
     uint64_t inc;
-} WuBuRng;
+} WuBuFlexRng;
 
-void     wubu_rng_seed(WuBuRng *rng, uint64_t seed);
-uint32_t wubu_rng_u32(WuBuRng *rng);
-double   wubu_rng_f64(WuBuRng *rng);
+void     wubu_flex_rng_seed(WuBuFlexRng *rng, uint64_t seed);
+uint32_t wubu_flex_rng_u32(WuBuFlexRng *rng);
+double   wubu_flex_rng_f64(WuBuFlexRng *rng);
 
 double wubu_logsumexp(const float *logits, uint32_t n);
 int    wubu_softmax(const float *logits, uint32_t n, float temperature, float *probs);
@@ -57,7 +57,7 @@ double wubu_entropy_bits(const float *probs, uint32_t n);
 double wubu_total_variation(const float *p, const float *q, uint32_t n);
 double wubu_kl_divergence(const float *p, const float *q, uint32_t n);
 int    wubu_argmax(const float *values, uint32_t n, uint32_t *out);
-int    wubu_sample_probs(const float *probs, uint32_t n, WuBuRng *rng, uint32_t *out);
+int    wubu_sample_probs(const float *probs, uint32_t n, WuBuFlexRng *rng, uint32_t *out);
 
 /* ======================================================================== */
 /* 2. Autoregressive sampler suite                                          */
@@ -113,7 +113,7 @@ int wubu_sample_logits(const float *logits, uint32_t vocab,
                        const WuBuSamplerConfig *cfg,
                        const uint32_t *history, uint32_t history_len,
                        WuBuMirostatState *mirostat,
-                       WuBuRng *rng,
+                       WuBuFlexRng *rng,
                        const uint8_t *token_mask,
                        uint32_t *out_token, WuBuSampleInfo *info);
 
@@ -182,7 +182,7 @@ int wubu_speculative_verify(const float *draft_probs,
                             const float *target_probs,
                             uint32_t n_draft,
                             uint32_t vocab,
-                            WuBuRng *rng,
+                            WuBuFlexRng *rng,
                             uint32_t *out_tokens,
                             uint32_t out_cap,
                             uint32_t *out_count,
@@ -217,7 +217,7 @@ typedef void (*WuBuDiffusionLogitsFn)(const uint32_t *grid, uint32_t n_pos,
 int wubu_diffusion_unmask(const WuBuDiffusionConfig *cfg,
                           const uint32_t *initial_grid, uint32_t n_pos,
                           WuBuDiffusionLogitsFn fn, void *ctx,
-                          WuBuRng *rng,
+                          WuBuFlexRng *rng,
                           uint32_t *out_grid, WuBuDiffusionStats *stats);
 
 typedef void (*WuBuFlowVelocityFn)(const float *x, uint32_t n, float t,
@@ -261,7 +261,7 @@ typedef struct {
 
 int wubu_ponder_decode(const WuBuPonderConfig *cfg, uint32_t token, uint32_t vocab,
                        const uint32_t *context, uint32_t n_ctx,
-                       WuBuPonderFn fn, void *ctx, WuBuRng *rng,
+                       WuBuPonderFn fn, void *ctx, WuBuFlexRng *rng,
                        uint32_t *out_token, WuBuPonderStats *stats);
 
 /* ======================================================================== */
@@ -391,14 +391,14 @@ typedef struct {
     int32_t  dx, dy;
 } WuBuCanvasOpDesc;
 
-int      wubu_canvas_init(WuBuCanvas2D *c, uint32_t width, uint32_t height, uint32_t vocab);
-void     wubu_canvas_free(WuBuCanvas2D *c);
-int      wubu_canvas_apply(WuBuCanvas2D *c, const WuBuCanvasOpDesc *op);
-int      wubu_canvas_get_patch(const WuBuCanvas2D *c, uint32_t x, uint32_t y,
+int      wubu_flex_canvas_init(WuBuCanvas2D *c, uint32_t width, uint32_t height, uint32_t vocab);
+void     wubu_flex_canvas_free(WuBuCanvas2D *c);
+int      wubu_flex_canvas_apply(WuBuCanvas2D *c, const WuBuCanvasOpDesc *op);
+int      wubu_flex_canvas_get_patch(const WuBuCanvas2D *c, uint32_t x, uint32_t y,
                                uint32_t w, uint32_t h, uint32_t *out);
-int      wubu_canvas_put_patch(WuBuCanvas2D *c, uint32_t x, uint32_t y,
+int      wubu_flex_canvas_put_patch(WuBuCanvas2D *c, uint32_t x, uint32_t y,
                                uint32_t w, uint32_t h, const uint32_t *patch);
-uint64_t wubu_canvas_hash(const WuBuCanvas2D *c);
+uint64_t wubu_flex_canvas_hash(const WuBuCanvas2D *c);
 
 /* ======================================================================== */
 /* 10. Omni multimodal unified I/O dispatcher                               */
@@ -488,7 +488,7 @@ typedef struct {
 
 int wubu_flex_generate(const WuBuFlexModel *model,
                        const uint32_t *prompt, uint32_t prompt_len,
-                       const WuBuGenConfig *cfg, WuBuRng *rng,
+                       const WuBuGenConfig *cfg, WuBuFlexRng *rng,
                        uint32_t *out_tokens, uint32_t out_cap,
                        uint32_t *out_len, WuBuGenStats *stats);
 
@@ -518,7 +518,7 @@ typedef struct {
 
 int wubu_flex_tool_call(const WuBuFlexModel *model, const char *tool_name,
                         const uint32_t *prompt, uint32_t prompt_len,
-                        const WuBuToolCallConfig *cfg, WuBuRng *rng,
+                        const WuBuToolCallConfig *cfg, WuBuFlexRng *rng,
                         char *json_out, uint32_t json_cap, uint32_t *json_len,
                         WuBuGenStats *stats);
 
@@ -556,7 +556,7 @@ int  wubu_flex_engine_init(WuBuFlexEngine *engine, const WuBuFlexModel *model);
 void wubu_flex_engine_free(WuBuFlexEngine *engine);
 int  wubu_flex_engine_generate(WuBuFlexEngine *engine, WuBuFlexMode mode,
                                const uint32_t *prompt, uint32_t prompt_len,
-                               WuBuRng *rng,
+                               WuBuFlexRng *rng,
                                uint32_t *out_tokens, uint32_t out_cap,
                                uint32_t *out_len, WuBuGenStats *stats);
 

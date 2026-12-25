@@ -309,20 +309,20 @@ static int json_is_valid(const char *s, uint32_t n)
 /* Helpers                                                                  */
 /* ======================================================================== */
 
-static void fill_random_logits(float *logits, uint32_t vocab, WuBuRng *rng)
+static void fill_random_logits(float *logits, uint32_t vocab, WuBuFlexRng *rng)
 {
     for (uint32_t i = 0; i < vocab; i++) {
-        logits[i] = (float)(wubu_rng_f64(rng) * 6.0 - 3.0);
+        logits[i] = (float)(wubu_flex_rng_f64(rng) * 6.0 - 3.0);
     }
 }
 
 static void test_rng_and_math(void)
 {
-    WuBuRng rng;
-    wubu_rng_seed(&rng, 12345u);
+    WuBuFlexRng rng;
+    wubu_flex_rng_seed(&rng, 12345u);
     double sum = 0.0;
     for (int i = 0; i < 1000; i++) {
-        double u = wubu_rng_f64(&rng);
+        double u = wubu_flex_rng_f64(&rng);
         CHECK(u >= 0.0 && u < 1.0, "rng f64 in [0,1)");
         sum += u;
     }
@@ -397,8 +397,8 @@ static void test_rng_and_math(void)
 
 static void test_sampler_suite(void)
 {
-    WuBuRng rng;
-    wubu_rng_seed(&rng, 777u);
+    WuBuFlexRng rng;
+    wubu_flex_rng_seed(&rng, 777u);
     float logits[8] = {3.0f, 2.0f, 1.0f, 0.0f, -1.0f, -2.0f, -3.0f, -4.0f};
     WuBuSamplerConfig cfg;
     WuBuSampleInfo info;
@@ -597,7 +597,7 @@ static void test_sampler_suite(void)
 /* ======================================================================== */
 
 typedef struct {
-    WuBuRng rng;
+    WuBuFlexRng rng;
     uint32_t vocab;
 } RandomModelCtx;
 
@@ -640,7 +640,7 @@ static void test_cfg_and_json_gate(void)
     /* Full engine JSON generation under random logits: 64 trials, require 64 valid. */
     RandomModelCtx mctx;
     mctx.vocab = 256u;
-    wubu_rng_seed(&mctx.rng, 123u);
+    wubu_flex_rng_seed(&mctx.rng, 123u);
 
     WuBuFlexModel model;
     memset(&model, 0, sizeof(model));
@@ -671,9 +671,9 @@ static void test_cfg_and_json_gate(void)
     uint32_t *tokens = (uint32_t *)malloc(4096u * sizeof(uint32_t));
     char *buf = (char *)malloc(4097u);
     for (uint32_t trial = 0; trial < trials; trial++) {
-        wubu_rng_seed(&mctx.rng, 100000u + (uint64_t)trial * 7919u);
-        WuBuRng gen_rng;
-        wubu_rng_seed(&gen_rng, 500000u + (uint64_t)trial * 104729u);
+        wubu_flex_rng_seed(&mctx.rng, 100000u + (uint64_t)trial * 7919u);
+        WuBuFlexRng gen_rng;
+        wubu_flex_rng_seed(&gen_rng, 500000u + (uint64_t)trial * 104729u);
         uint32_t n_out = 0u;
         WuBuGenStats gstats;
         int rc = wubu_flex_engine_generate(&engine, WUBU_FLEX_MODE_STRUCTURED_JSON,
@@ -703,9 +703,9 @@ static void test_cfg_and_json_gate(void)
     free(buf);
 
     /* Tool-call structured generation. */
-    wubu_rng_seed(&mctx.rng, 424242u);
-    WuBuRng tool_rng;
-    wubu_rng_seed(&tool_rng, 777777u);
+    wubu_flex_rng_seed(&mctx.rng, 424242u);
+    WuBuFlexRng tool_rng;
+    wubu_flex_rng_seed(&tool_rng, 777777u);
     WuBuToolCallConfig tcfg;
     tcfg.max_new_tokens = 2048u;
     tcfg.max_depth = 6u;
@@ -751,8 +751,8 @@ static void test_speculative_gate(void)
     /* Total-variation gate over 20,000 draws (n_draft = 1). */
     const uint32_t total_draws = 20000u;
     uint64_t counts[8] = {0};
-    WuBuRng rng;
-    wubu_rng_seed(&rng, 314159u);
+    WuBuFlexRng rng;
+    wubu_flex_rng_seed(&rng, 314159u);
     float target_single[16];
     for (uint32_t i = 0; i < vocab; i++) {
         target_single[i] = p[i];
@@ -883,8 +883,8 @@ static void test_diffusion_gate(void)
     dcfg.temperature = 0.0f;
     dcfg.confidence_mode = 1u;
 
-    WuBuRng rng;
-    wubu_rng_seed(&rng, 2024u);
+    WuBuFlexRng rng;
+    wubu_flex_rng_seed(&rng, 2024u);
     WuBuDiffusionStats dstats;
     CHECK(wubu_diffusion_unmask(&dcfg, grid, n_pos, diffusion_oracle_fn, &oracle,
                                 &rng, grid, &dstats) == 0, "diffusion unmask ok");
@@ -969,8 +969,8 @@ static void test_pondering_gate(void)
     pctx.max_loops = 4u;
     pctx.easy_limit = 96u;
 
-    WuBuRng rng;
-    wubu_rng_seed(&rng, 555u);
+    WuBuFlexRng rng;
+    wubu_flex_rng_seed(&rng, 555u);
     uint32_t total_tokens = 128u;
     uint32_t total_loops = 0u;
     uint32_t hard_ok = 0u;
@@ -1253,8 +1253,8 @@ static void test_streaming_chat_and_completion(void)
     CHECK(wubu_flex_engine_generate(&engine, WUBU_FLEX_MODE_STREAM_CHAT,
                                     prompt, 2u, NULL, out, 16u, &out_len, &stats) < 0,
           "engine requires rng");
-    WuBuRng rng;
-    wubu_rng_seed(&rng, 1u);
+    WuBuFlexRng rng;
+    wubu_flex_rng_seed(&rng, 1u);
     CHECK(wubu_flex_engine_generate(&engine, WUBU_FLEX_MODE_STREAM_CHAT,
                                     prompt, 2u, &rng, out, 16u, &out_len, &stats) == 0,
           "streaming chat generate ok");
@@ -1359,12 +1359,12 @@ static void test_fim_usage(void)
 static void test_canvas_ops(void)
 {
     WuBuCanvas2D canvas;
-    CHECK(wubu_canvas_init(&canvas, 8u, 8u, 64u) == 0, "canvas init");
+    CHECK(wubu_flex_canvas_init(&canvas, 8u, 8u, 64u) == 0, "canvas init");
     uint32_t patch[4] = {1u, 2u, 3u, 4u};
-    CHECK(wubu_canvas_put_patch(&canvas, 1u, 1u, 2u, 2u, patch) == 0, "canvas put patch");
+    CHECK(wubu_flex_canvas_put_patch(&canvas, 1u, 1u, 2u, 2u, patch) == 0, "canvas put patch");
     CHECK(canvas.cursor_x == 1u && canvas.cursor_y == 1u, "put patch moves cursor");
     uint32_t got[4] = {0};
-    CHECK(wubu_canvas_get_patch(&canvas, 1u, 1u, 2u, 2u, got) == 0, "canvas get patch");
+    CHECK(wubu_flex_canvas_get_patch(&canvas, 1u, 1u, 2u, 2u, got) == 0, "canvas get patch");
     CHECK(got[0] == 1u && got[1] == 2u && got[2] == 3u && got[3] == 4u,
           "canvas patch readback matches");
 
@@ -1373,19 +1373,19 @@ static void test_canvas_ops(void)
     op.op = WUBU_CANVAS_OP_MOVE_CURSOR;
     op.dx = 2;
     op.dy = 3;
-    CHECK(wubu_canvas_apply(&canvas, &op) == 0, "move cursor");
+    CHECK(wubu_flex_canvas_apply(&canvas, &op) == 0, "move cursor");
     CHECK(canvas.cursor_x == 3u && canvas.cursor_y == 4u, "cursor moved");
     op.op = WUBU_CANVAS_OP_PUT;
     op.x = 3u;
     op.y = 4u;
     op.token = 9u;
-    CHECK(wubu_canvas_apply(&canvas, &op) == 0, "put at cursor");
+    CHECK(wubu_flex_canvas_apply(&canvas, &op) == 0, "put at cursor");
     op.op = WUBU_CANVAS_OP_FILL_ROW;
     op.x = 0u;
     op.y = 0u;
     op.w = 5u;
     op.token = 2u;
-    CHECK(wubu_canvas_apply(&canvas, &op) == 0, "fill row");
+    CHECK(wubu_flex_canvas_apply(&canvas, &op) == 0, "fill row");
     op.op = WUBU_CANVAS_OP_COPY;
     op.src_x = 1u;
     op.src_y = 1u;
@@ -1393,20 +1393,20 @@ static void test_canvas_ops(void)
     op.y = 5u;
     op.w = 2u;
     op.h = 2u;
-    CHECK(wubu_canvas_apply(&canvas, &op) == 0, "copy region");
+    CHECK(wubu_flex_canvas_apply(&canvas, &op) == 0, "copy region");
     uint32_t cp[4] = {0};
-    CHECK(wubu_canvas_get_patch(&canvas, 5u, 5u, 2u, 2u, cp) == 0, "read copied region");
+    CHECK(wubu_flex_canvas_get_patch(&canvas, 5u, 5u, 2u, 2u, cp) == 0, "read copied region");
     CHECK(cp[0] == 1u && cp[1] == 2u && cp[2] == 3u && cp[3] == 4u,
           "copied region matches source");
-    uint64_t h1 = wubu_canvas_hash(&canvas);
+    uint64_t h1 = wubu_flex_canvas_hash(&canvas);
     op.op = WUBU_CANVAS_OP_ERASE;
     op.x = 5u;
     op.y = 5u;
-    CHECK(wubu_canvas_apply(&canvas, &op) == 0, "erase cell");
-    uint64_t h2 = wubu_canvas_hash(&canvas);
+    CHECK(wubu_flex_canvas_apply(&canvas, &op) == 0, "erase cell");
+    uint64_t h2 = wubu_flex_canvas_hash(&canvas);
     CHECK(h1 != h2, "canvas hash changes after edit");
-    CHECK(h2 == wubu_canvas_hash(&canvas), "canvas hash deterministic");
-    wubu_canvas_free(&canvas);
+    CHECK(h2 == wubu_flex_canvas_hash(&canvas), "canvas hash deterministic");
+    wubu_flex_canvas_free(&canvas);
 }
 
 typedef struct {
@@ -1707,8 +1707,8 @@ static void test_real_model_integration(void)
     wubu_sampler_config_default(&gcfg.sampler);
     gcfg.sampler.kind = WUBU_SAMPLE_GREEDY;
 
-    WuBuRng grng;
-    wubu_rng_seed(&grng, 101u);
+    WuBuFlexRng grng;
+    wubu_flex_rng_seed(&grng, 101u);
     uint32_t gout[16];
     uint32_t glen = 0u;
     WuBuGenStats gstats;
@@ -1722,8 +1722,8 @@ static void test_real_model_integration(void)
     CHECK(memcmp(gout, gref, 6u * sizeof(uint32_t)) == 0,
           "real-model greedy equals independent model argmax rollout");
 
-    WuBuRng grng2;
-    wubu_rng_seed(&grng2, 99991u);
+    WuBuFlexRng grng2;
+    wubu_flex_rng_seed(&grng2, 99991u);
     uint32_t gout2[16];
     uint32_t glen2 = 0u;
     WuBuGenStats gstats2;
@@ -1744,8 +1744,8 @@ static void test_real_model_integration(void)
     mcfg.sampler.mirostat_eta = 0.3f;
     mcfg.sampler.mirostat_max_surprise = 16.0f;
 
-    WuBuRng mrng;
-    wubu_rng_seed(&mrng, 2025u);
+    WuBuFlexRng mrng;
+    wubu_flex_rng_seed(&mrng, 2025u);
     uint32_t mout[32];
     uint32_t mlen = 0u;
     WuBuGenStats mstats;
@@ -1829,8 +1829,8 @@ static void test_real_model_integration(void)
     uint32_t valid = 0u;
     uint32_t total_tokens = 0u;
     for (uint32_t trial = 0; trial < trials; trial++) {
-        WuBuRng jrng;
-        wubu_rng_seed(&jrng, 7000u + (uint64_t)trial * 131u);
+        WuBuFlexRng jrng;
+        wubu_flex_rng_seed(&jrng, 7000u + (uint64_t)trial * 131u);
         uint32_t jlen = 0u;
         WuBuGenStats jstats;
         int jrc = wubu_flex_engine_generate(&engine, WUBU_FLEX_MODE_STRUCTURED_JSON,

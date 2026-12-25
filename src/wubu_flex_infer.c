@@ -25,7 +25,7 @@ static uint64_t wubu_splitmix64(uint64_t *x)
     return z ^ (z >> 31);
 }
 
-void wubu_rng_seed(WuBuRng *rng, uint64_t seed)
+void wubu_flex_rng_seed(WuBuFlexRng *rng, uint64_t seed)
 {
     if (!rng) {
         return;
@@ -35,7 +35,7 @@ void wubu_rng_seed(WuBuRng *rng, uint64_t seed)
     rng->inc = wubu_splitmix64(&x) | 1ULL;
 }
 
-uint32_t wubu_rng_u32(WuBuRng *rng)
+uint32_t wubu_flex_rng_u32(WuBuFlexRng *rng)
 {
     uint64_t old = rng->state;
     rng->state = old * 6364136223846793005ULL + rng->inc;
@@ -44,9 +44,9 @@ uint32_t wubu_rng_u32(WuBuRng *rng)
     return (xorshifted >> rot) | (xorshifted << ((-rot) & 31u));
 }
 
-double wubu_rng_f64(WuBuRng *rng)
+double wubu_flex_rng_f64(WuBuFlexRng *rng)
 {
-    return (double)(wubu_rng_u32(rng) >> 8) * (1.0 / 16777216.0);
+    return (double)(wubu_flex_rng_u32(rng) >> 8) * (1.0 / 16777216.0);
 }
 
 double wubu_logsumexp(const float *logits, uint32_t n)
@@ -180,7 +180,7 @@ int wubu_argmax(const float *values, uint32_t n, uint32_t *out)
     return 0;
 }
 
-int wubu_sample_probs(const float *probs, uint32_t n, WuBuRng *rng, uint32_t *out)
+int wubu_sample_probs(const float *probs, uint32_t n, WuBuFlexRng *rng, uint32_t *out)
 {
     if (!probs || !rng || !out || n == 0u) {
         return -1;
@@ -194,7 +194,7 @@ int wubu_sample_probs(const float *probs, uint32_t n, WuBuRng *rng, uint32_t *ou
     if (!(total > 0.0)) {
         return -1;
     }
-    double u = wubu_rng_f64(rng) * total;
+    double u = wubu_flex_rng_f64(rng) * total;
     double acc = 0.0;
     uint32_t last = UINT32_MAX;
     for (uint32_t i = 0; i < n; i++) {
@@ -375,7 +375,7 @@ int wubu_sample_logits(const float *logits, uint32_t vocab,
                        const WuBuSamplerConfig *cfg,
                        const uint32_t *history, uint32_t history_len,
                        WuBuMirostatState *mirostat,
-                       WuBuRng *rng,
+                       WuBuFlexRng *rng,
                        const uint8_t *token_mask,
                        uint32_t *out_token, WuBuSampleInfo *info)
 {
@@ -490,7 +490,7 @@ int wubu_sample_logits(const float *logits, uint32_t vocab,
             chosen = am;
             candidates = 1u;
         } else {
-            double u = wubu_rng_f64(rng) * kept_sum;
+            double u = wubu_flex_rng_f64(rng) * kept_sum;
             double acc = 0.0;
             int found = 0;
             for (uint32_t i = 0; i < vocab; i++) {
@@ -648,7 +648,7 @@ int wubu_sample_logits(const float *logits, uint32_t vocab,
             }
             candidates = 1u;
         } else {
-            double u = wubu_rng_f64(rng) * fsum;
+            double u = wubu_flex_rng_f64(rng) * fsum;
             double acc = 0.0;
             int found = 0;
             for (uint32_t i = 0; i < vocab; i++) {
@@ -1196,7 +1196,7 @@ int wubu_json_grammar_accept(WuBuJsonGrammar *g, uint32_t token)
 /* ======================================================================== */
 
 static int wubu_sample_residual(const float *p, const float *q, uint32_t vocab,
-                                WuBuRng *rng, uint32_t *out)
+                                WuBuFlexRng *rng, uint32_t *out)
 {
     double total = 0.0;
     for (uint32_t i = 0; i < vocab; i++) {
@@ -1208,7 +1208,7 @@ static int wubu_sample_residual(const float *p, const float *q, uint32_t vocab,
     if (!(total > 0.0)) {
         return wubu_sample_probs(p, vocab, rng, out);
     }
-    double u = wubu_rng_f64(rng) * total;
+    double u = wubu_flex_rng_f64(rng) * total;
     double acc = 0.0;
     uint32_t last = UINT32_MAX;
     for (uint32_t i = 0; i < vocab; i++) {
@@ -1233,7 +1233,7 @@ int wubu_speculative_verify(const float *draft_probs,
                             const float *target_probs,
                             uint32_t n_draft,
                             uint32_t vocab,
-                            WuBuRng *rng,
+                            WuBuFlexRng *rng,
                             uint32_t *out_tokens,
                             uint32_t out_cap,
                             uint32_t *out_count,
@@ -1261,7 +1261,7 @@ int wubu_speculative_verify(const float *draft_probs,
         if (accept_prob < 0.0) {
             accept_prob = 0.0;
         }
-        if (wubu_rng_f64(rng) < accept_prob) {
+        if (wubu_flex_rng_f64(rng) < accept_prob) {
             out_tokens[emitted++] = draft_tok;
             if (stats) {
                 stats->accepted++;
@@ -1336,7 +1336,7 @@ static int wubu_unmask_desc(const void *pa, const void *pb)
 int wubu_diffusion_unmask(const WuBuDiffusionConfig *cfg,
                           const uint32_t *initial_grid, uint32_t n_pos,
                           WuBuDiffusionLogitsFn fn, void *ctx,
-                          WuBuRng *rng,
+                          WuBuFlexRng *rng,
                           uint32_t *out_grid, WuBuDiffusionStats *stats)
 {
     if (!cfg || !initial_grid || !fn || !out_grid || n_pos == 0u || cfg->vocab == 0u ||
@@ -1494,7 +1494,7 @@ int wubu_rectified_flow_integrate(const float *x_init, uint32_t n, uint32_t step
 
 int wubu_ponder_decode(const WuBuPonderConfig *cfg, uint32_t token, uint32_t vocab,
                        const uint32_t *context, uint32_t n_ctx,
-                       WuBuPonderFn fn, void *ctx, WuBuRng *rng,
+                       WuBuPonderFn fn, void *ctx, WuBuFlexRng *rng,
                        uint32_t *out_token, WuBuPonderStats *stats)
 {
     (void)rng;
@@ -2099,8 +2099,8 @@ int wubu_hyperbolic_mcts(const WuBuMctsConfig *cfg,
     nodes[0].point[1] = 0.0f;
     uint32_t n_nodes = 1u;
 
-    WuBuRng rng;
-    wubu_rng_seed(&rng, cfg->seed);
+    WuBuFlexRng rng;
+    wubu_flex_rng_seed(&rng, cfg->seed);
     float global_best = -INFINITY;
     uint32_t global_best_len = 0u;
 
@@ -2154,7 +2154,7 @@ int wubu_hyperbolic_mcts(const WuBuMctsConfig *cfg,
         /* Random rollout to max_depth, keeping the path consistent. */
         uint32_t rollout_len = depth;
         for (uint32_t d = depth; d < cfg->max_depth; d++) {
-            uint32_t action = wubu_rng_u32(&rng) % cfg->n_actions;
+            uint32_t action = wubu_flex_rng_u32(&rng) % cfg->n_actions;
             path[rollout_len++] = action;
         }
         float reward = reward_fn(path, rollout_len, ctx);
@@ -2381,7 +2381,7 @@ int wubu_best_of_n_consensus(const float *candidates, const float *scores,
 /* 8. CanvasGPT 2D spatial page editing                                     */
 /* ======================================================================== */
 
-int wubu_canvas_init(WuBuCanvas2D *c, uint32_t width, uint32_t height, uint32_t vocab)
+int wubu_flex_canvas_init(WuBuCanvas2D *c, uint32_t width, uint32_t height, uint32_t vocab)
 {
     if (!c || width == 0u || height == 0u || vocab == 0u) {
         return -1;
@@ -2403,7 +2403,7 @@ int wubu_canvas_init(WuBuCanvas2D *c, uint32_t width, uint32_t height, uint32_t 
     return 0;
 }
 
-void wubu_canvas_free(WuBuCanvas2D *c)
+void wubu_flex_canvas_free(WuBuCanvas2D *c)
 {
     if (!c) {
         return;
@@ -2415,7 +2415,7 @@ void wubu_canvas_free(WuBuCanvas2D *c)
     c->vocab = 0u;
 }
 
-int wubu_canvas_get_patch(const WuBuCanvas2D *c, uint32_t x, uint32_t y,
+int wubu_flex_canvas_get_patch(const WuBuCanvas2D *c, uint32_t x, uint32_t y,
                           uint32_t w, uint32_t h, uint32_t *out)
 {
     if (!c || !c->cells || !out || w == 0u || h == 0u ||
@@ -2430,7 +2430,7 @@ int wubu_canvas_get_patch(const WuBuCanvas2D *c, uint32_t x, uint32_t y,
     return 0;
 }
 
-int wubu_canvas_put_patch(WuBuCanvas2D *c, uint32_t x, uint32_t y,
+int wubu_flex_canvas_put_patch(WuBuCanvas2D *c, uint32_t x, uint32_t y,
                           uint32_t w, uint32_t h, const uint32_t *patch)
 {
     if (!c || !c->cells || !patch || w == 0u || h == 0u ||
@@ -2451,7 +2451,7 @@ int wubu_canvas_put_patch(WuBuCanvas2D *c, uint32_t x, uint32_t y,
     return 0;
 }
 
-int wubu_canvas_apply(WuBuCanvas2D *c, const WuBuCanvasOpDesc *op)
+int wubu_flex_canvas_apply(WuBuCanvas2D *c, const WuBuCanvasOpDesc *op)
 {
     if (!c || !c->cells || !op) {
         return -1;
@@ -2536,7 +2536,7 @@ int wubu_canvas_apply(WuBuCanvas2D *c, const WuBuCanvasOpDesc *op)
     }
 }
 
-uint64_t wubu_canvas_hash(const WuBuCanvas2D *c)
+uint64_t wubu_flex_canvas_hash(const WuBuCanvas2D *c)
 {
     if (!c || !c->cells) {
         return 0u;
@@ -2758,7 +2758,7 @@ uint32_t wubu_omni_encode_video(const uint8_t *frames, uint32_t n_frames,
 
 int wubu_flex_generate(const WuBuFlexModel *model,
                        const uint32_t *prompt, uint32_t prompt_len,
-                       const WuBuGenConfig *cfg, WuBuRng *rng,
+                       const WuBuGenConfig *cfg, WuBuFlexRng *rng,
                        uint32_t *out_tokens, uint32_t out_cap,
                        uint32_t *out_len, WuBuGenStats *stats)
 {
@@ -2846,7 +2846,7 @@ int wubu_flex_generate(const WuBuFlexModel *model,
 
 static int wubu_generate_constrained_json(const WuBuFlexModel *model,
                                           const uint32_t *prompt, uint32_t prompt_len,
-                                          const WuBuGenConfig *cfg, WuBuRng *rng,
+                                          const WuBuGenConfig *cfg, WuBuFlexRng *rng,
                                           uint32_t max_depth,
                                           uint32_t *out_tokens, uint32_t out_cap,
                                           uint32_t *out_len, WuBuGenStats *stats)
@@ -3089,7 +3089,7 @@ static int wubu_valid_tool_name(const char *name)
 
 int wubu_flex_tool_call(const WuBuFlexModel *model, const char *tool_name,
                         const uint32_t *prompt, uint32_t prompt_len,
-                        const WuBuToolCallConfig *cfg, WuBuRng *rng,
+                        const WuBuToolCallConfig *cfg, WuBuFlexRng *rng,
                         char *json_out, uint32_t json_cap, uint32_t *json_len,
                         WuBuGenStats *stats)
 {
@@ -3242,7 +3242,7 @@ void wubu_flex_engine_free(WuBuFlexEngine *engine)
 
 static int wubu_engine_ponder_generate(WuBuFlexEngine *engine,
                                        const uint32_t *prompt, uint32_t prompt_len,
-                                       WuBuRng *rng,
+                                       WuBuFlexRng *rng,
                                        uint32_t *out_tokens, uint32_t out_cap,
                                        uint32_t *out_len, WuBuGenStats *stats)
 {
@@ -3321,7 +3321,7 @@ static int wubu_engine_ponder_generate(WuBuFlexEngine *engine,
 
 int wubu_flex_engine_generate(WuBuFlexEngine *engine, WuBuFlexMode mode,
                               const uint32_t *prompt, uint32_t prompt_len,
-                              WuBuRng *rng,
+                              WuBuFlexRng *rng,
                               uint32_t *out_tokens, uint32_t out_cap,
                               uint32_t *out_len, WuBuGenStats *stats)
 {
