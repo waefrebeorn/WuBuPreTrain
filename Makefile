@@ -26,6 +26,7 @@ TEST_EXTRA_SRCS := src/wubu_ball_moe.c \
                    src/wubu_ball_ssm.c \
                    src/wubu_ball_ttc.c \
                    src/wubu_byte_patch.c \
+  src/wubu_flex_train.c \
                    src/wubu_curriculum.c \
                    src/wubu_hive_mesh.c \
                    src/wubu_kernels.c \
@@ -59,7 +60,7 @@ DEPS := $(OBJ_STD:.o=.d) $(OBJ_FAST:.o=.d) $(OBJ_SAN:.o=.d) \
 
 .PHONY: all fast wubu-model wubu-fast stream test test-all san san-all tsan eval-regress demo bench data corpus clean check-headers
 
-all: wubu_pretrain wubu test_wubu_pretrain
+all: wubu_pretrain wubu test_wubu_pretrain test_flex_train
 
 obj/std/%.o: %.c
 	@mkdir -p $(dir $@)
@@ -103,18 +104,16 @@ stream: wubu_fast
 test_%: $(OBJ_STD) $(OBJ_TEST_EXTRA) obj/std/tests/test_%.o
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
-test: $(TEST_BINS)
+check-headers:
+	./scripts/check_all_headers.sh
+
+test: check-headers $(TEST_BINS)
 	@set -e; for t in $(TEST_BINS); do \
 	  echo "=== running $$t ==="; \
 	  ./$$t; \
 	done
-check-headers:
-	./scripts/check_all_headers.sh
 
-test: check-headers test_wubu_pretrain test_kvfs_pager test_plato_absorb
-	./test_wubu_pretrain
-	./test_kvfs_pager
-	./test_plato_absorb
+test-all: test
 
 test-all: $(TEST_BINS)
 	@set -e; for t in $(TEST_BINS); do \
@@ -125,10 +124,16 @@ test-all: $(TEST_BINS)
 test_%_san: $(OBJ_SAN) $(OBJ_TEST_EXTRA_SAN) obj/san/tests/test_%.o
 	$(CC) $(SANFLG) $^ -o $@ $(LDFLAGS)
 
-san: test_wubu_pretrain_san test_kvfs_pager_san test_plato_absorb_san
+test_flex_train_san: obj/san/src/wubu_flex_train.o obj/san/tests/test_flex_train.o
+	$(CC) $(SANFLG) $^ -o $@ $(LDFLAGS)
+
+san: test_wubu_pretrain_san test_kvfs_pager_san test_plato_absorb_san test_flex_train_san
 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./test_wubu_pretrain_san
 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./test_kvfs_pager_san
 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./test_plato_absorb_san
+	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./test_flex_train_san
+
+san-all: san
 
 san-all: $(TEST_SAN_BINS)
 	@set -e; for t in $(TEST_SAN_BINS); do \

@@ -9,6 +9,8 @@ test_kvfs_pager
 test_kvfs_pager_san
 test_plato_absorb
 test_plato_absorb_san
+test_flex_train
+test_flex_train_san
 *.o
 *.a
 *.d
