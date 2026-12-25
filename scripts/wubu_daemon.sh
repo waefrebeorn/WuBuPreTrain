@@ -1,25 +1,17 @@
 #!/usr/bin/env bash
-# Zero-token programmatic continuous pretraining & live telemetry daemon for WuBu v0.01.
-# Sweeps stale processes, streams fresh public HF Parquet rows into wubu_v001_fast,
-# runs live --eval, and writes atomic checkpoints/sitrep.json + checkpoints/training_log.md.
+# Hot-modifiable, zero-token continuous recursive pretraining & telemetry daemon for WuBu v0.01.
+# Re-reads checkpoints/loop_config.json every cycle and auto-rebuilds wubu_v001_fast when C11 sources change.
 set -euo pipefail
 
 REPO_DIR="/workspace/WuBuPreTrain"
 CKPT="$REPO_DIR/checkpoints/wubu_v0.01.wubu"
 VAL_FILE="$REPO_DIR/data/wubu_v001_val.txt"
+CFG_JSON="$REPO_DIR/checkpoints/loop_config.json"
 LOCKFILE="$REPO_DIR/checkpoints/wubu_daemon.lock"
 PIDFILE="$REPO_DIR/checkpoints/wubu_daemon.pid"
 SITREP_JSON="$REPO_DIR/checkpoints/sitrep.json"
 LOG_MD="$REPO_DIR/checkpoints/training_log.md"
 DAEMON_LOG="$REPO_DIR/checkpoints/daemon.log"
-
-CHUNK_STEPS="${WUBU_CHUNK_STEPS:-400}"
-BATCH="${WUBU_BATCH:-16}"
-WORKERS="${WUBU_WORKERS:-4}"
-LR="${WUBU_LR:-1.5e-3}"
-SLEEP_BETWEEN="${WUBU_SLEEP_SEC:-15}"
-MAX_BYTES="${WUBU_PARQUET_BYTES:-4194304}"
-ROW_STRIDE="${WUBU_PARQUET_ROW_STRIDE:-500}"
 
 cd "$REPO_DIR"
 mkdir -p checkpoints
@@ -38,6 +30,27 @@ trap cleanup EXIT INT TERM
 
 sweep_stale() {
   pkill -f "scripts/stream_parquet.py" 2>/dev/null || true
+}
+
+read_cfg() {
+  python3 - "$CFG_JSON" "$1" << 'PYEOF'
+import json, sys, os
+cfg_path, cycle = sys.argv[1], int(sys.argv[2])
+cfg = {
+    "chunk_steps": 400, "batch": 16, "workers": 4, "lr": 0.0015,
+    "max_bytes": 4194304, "row_stride": 500, "sleep_sec": 10,
+    "datasets": [{"dataset": "HuggingFaceFW/fineweb-edu", "config": "sample-10BT", "split": "train", "field": "text"}]
+}
+if os.path.exists(cfg_path):
+    try:
+        with open(cfg_path) as f:
+            cfg.update(json.load(f))
+    except Exception:
+        pass
+ds_list = cfg.get("datasets") or [{"dataset": "HuggingFaceFW/fineweb-edu", "config": "sample-10BT", "split": "train", "field": "text"}]
+ds = ds_list[(cycle - 1) % len(ds_list)]
+print(f"{cfg['chunk_steps']}|{cfg['batch']}|{cfg['workers']}|{cfg['lr']}|{cfg['max_bytes']}|{cfg['row_stride']}|{cfg['sleep_sec']}|{ds['dataset']}|{ds['config']}|{ds['split']}|{ds['field']}")
+PYEOF
 }
 
 get_offset() {
@@ -60,11 +73,12 @@ write_sitrep() {
   local eval_out="$2"
   local cycle="$3"
   local offset="$4"
-  local note="$5"
-  python3 - "$SITREP_JSON" "$LOG_MD" "$status" "$cycle" "$offset" "$note" "$$" << 'PYEOF' "$eval_out"
+  local dataset="$5"
+  local note="$6"
+  python3 - "$SITREP_JSON" "$LOG_MD" "$status" "$cycle" "$offset" "$dataset" "$note" "$$" << 'PYEOF' "$eval_out"
 import json, re, sys, os, datetime
 
-sitrep_path, log_md, status, cycle, offset, note, pid, eval_out = sys.argv[1:9]
+sitrep_path, log_md, status, cycle, offset, dataset, note, pid, eval_out = sys.argv[1:10]
 now = datetime.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
 
 def grab(pattern, default=None):
@@ -97,6 +111,7 @@ data = {
     "status": status,
     "daemon_pid": int(pid),
     "cycle": int(cycle),
+    "dataset": dataset,
     "parquet_offset": int(offset),
     "step": int(step) if step else prev.get("step"),
     "tokens_seen": int(tokens) if tokens else prev.get("tokens_seen"),
@@ -114,14 +129,13 @@ with open(tmp, "w") as f:
 os.replace(tmp, sitrep_path)
 
 with open(log_md, "a") as f:
-    f.write(f"- [{now}] cycle={cycle} status={status} step={data['step']} tokens={data['tokens_seen']} val_bpc={data['val_bpc']} best={data['best_val_bpc']} max_bn2={data['max_bn2']} offset={offset} note={note}\n")
+    f.write(f"- [{now}] cycle={cycle} status={status} ds={dataset} step={data['step']} tokens={data['tokens_seen']} val_bpc={data['val_bpc']} best={data['best_val_bpc']} max_bn2={data['max_bn2']} offset={offset} note={note}\n")
 PYEOF
 }
 
-# Initial baseline eval into sitrep.json
 if [ -x "$REPO_DIR/wubu_v001_fast" ] && [ -f "$CKPT" ]; then
   init_eval=$("$REPO_DIR/wubu_v001_fast" --eval "$CKPT" --val "$VAL_FILE" 2>&1 || true)
-  write_sitrep "starting" "$init_eval" "0" "$(get_offset)" "baseline eval recorded"
+  write_sitrep "starting" "$init_eval" "0" "$(get_offset)" "baseline" "baseline eval recorded"
 fi
 
 cycle=0
@@ -129,31 +143,34 @@ while true; do
   cycle=$((cycle + 1))
   sweep_stale
 
-  if [ ! -x "$REPO_DIR/wubu_v001_fast" ]; then
+  # Auto-rebuild wubu_v001_fast if any C11 source/header changed
+  if [ ! -x "$REPO_DIR/wubu_v001_fast" ] || [ -n "$(find "$REPO_DIR/src" "$REPO_DIR/include" -newer "$REPO_DIR/wubu_v001_fast" 2>/dev/null | head -n 1)" ]; then
     make v001-fast >> "$DAEMON_LOG" 2>&1 || true
   fi
   if [ ! -f "$CKPT" ]; then
-    write_sitrep "waiting_for_checkpoint" "" "$cycle" "$(get_offset)" "checkpoint missing"
+    write_sitrep "waiting_for_checkpoint" "" "$cycle" "$(get_offset)" "none" "checkpoint missing"
     sleep 60
     continue
   fi
   if pgrep -x wubu_v001_fast >/dev/null 2>&1; then
-    write_sitrep "yielding_to_manual_run" "" "$cycle" "$(get_offset)" "manual wubu_v001_fast active"
+    write_sitrep "yielding_to_manual_run" "" "$cycle" "$(get_offset)" "none" "manual wubu_v001_fast active"
     sleep 30
     continue
   fi
 
+  IFS='|' read -r CHUNK_STEPS BATCH WORKERS LR MAX_BYTES ROW_STRIDE SLEEP_BETWEEN DS_NAME DS_CFG DS_SPLIT DS_FIELD <<< "$(read_cfg "$cycle")"
   offset=$(get_offset)
-  write_sitrep "training" "" "$cycle" "$offset" "streaming HF Parquet ($CHUNK_STEPS steps, offset=$offset)"
-  if python3 "$REPO_DIR/scripts/stream_parquet.py" --offset "$offset" --max-bytes "$MAX_BYTES" 2>>"$DAEMON_LOG" | \
+  write_sitrep "training" "" "$cycle" "$offset" "$DS_NAME" "streaming $DS_NAME ($CHUNK_STEPS steps, lr=$LR, offset=$offset)"
+
+  if python3 "$REPO_DIR/scripts/stream_parquet.py" --dataset "$DS_NAME" --config "$DS_CFG" --split "$DS_SPLIT" --field "$DS_FIELD" --offset "$offset" --max-bytes "$MAX_BYTES" 2>>"$DAEMON_LOG" | \
      "$REPO_DIR/wubu_v001_fast" --stream-stdin --resume "$CKPT" --save "$CKPT" --save-opt \
        --steps "$CHUNK_STEPS" --batch "$BATCH" --workers "$WORKERS" --lr "$LR" >>"$DAEMON_LOG" 2>&1; then
     next_offset=$((offset + ROW_STRIDE))
     eval_out=$("$REPO_DIR/wubu_v001_fast" --eval "$CKPT" --val "$VAL_FILE" 2>&1 || true)
-    write_sitrep "healthy" "$eval_out" "$cycle" "$next_offset" "parquet chunk complete"
+    write_sitrep "healthy" "$eval_out" "$cycle" "$next_offset" "$DS_NAME" "parquet chunk complete"
   else
     eval_out=$("$REPO_DIR/wubu_v001_fast" --eval "$CKPT" --val "$VAL_FILE" 2>&1 || true)
-    write_sitrep "stream_retry" "$eval_out" "$cycle" "$offset" "parquet stream error, will retry"
+    write_sitrep "stream_retry" "$eval_out" "$cycle" "$offset" "$DS_NAME" "parquet stream error, will retry"
   fi
 
   sleep "$SLEEP_BETWEEN"
