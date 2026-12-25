@@ -1183,6 +1183,10 @@ def _parse_args(argv=None):
                         help="Optional minimum accuracy gate (%) for longbench_code_math")
     parser.add_argument("--self-test", action="store_true",
                         help="Run offline self-test of 2026 NIAH/RULER/Code-Math suites and gates")
+    parser.add_argument("--omni-scorecard", action="store_true",
+                        help="OMNI-121: Evaluate MMMU, MathVista, Video-MME, AudioBench & DocVQA offline probes")
+    parser.add_argument("--omni-self-test", action="store_true",
+                        help="OMNI-121: Run the pure-stdlib Omni Intelligence Scorecard self-test")
     parser.add_argument("--max-contamination", type=float, default=0.05,
                         help="W2500-2467: Max allowed 13-gram overlap ratio before failing")
     return parser.parse_args(argv)
@@ -1273,6 +1277,129 @@ def _evaluate_long_context_gates(metrics, min_niah=None, min_ruler=None, min_cod
     return gate
 
 
+OMNI_BENCHMARKS = ("mmmu", "mathvista", "video_mme", "audiobench", "docvqa")
+OMNI_MODALITY_GROUP = {
+    "mmmu": "vision",
+    "mathvista": "vision",
+    "video_mme": "video",
+    "audiobench": "audio",
+    "docvqa": "document",
+}
+_OMNI_OFFLINE_ROWS = {
+    "mmmu": [
+        ("Diagram: a 4 ohm resistor carries 2 A. What is the voltage?", ["8 V", "2 V", "0.5 V", "4 V"], 0),
+        ("Chart: bars at 10, 20, 30. What is the mean value?", ["20", "10", "30", "60"], 0),
+        ("Figure: right triangle legs 3 and 4. Hypotenuse?", ["5", "6", "7", "4"], 0),
+        ("Table: 3 rows x 4 cols. Number of cells?", ["12", "7", "9", "16"], 0),
+    ],
+    "mathvista": [
+        ("Plot shows y = x^2 at x = 3. What is y?", ["9", "6", "3", "12"], 0),
+        ("Geometry figure: circle radius 2. Area in pi units?", ["4", "2", "8", "16"], 0),
+        ("Bar chart totals 15 and 25. Sum?", ["40", "35", "30", "50"], 0),
+        ("Angle diagram: 90 and 45 degrees. Remaining?", ["45", "60", "90", "30"], 0),
+    ],
+    "video_mme": [
+        ("Video frames show a ball rising then falling. Peak at which frame?", ["frame 4", "frame 1", "frame 8", "frame 2"], 0),
+        ("Clip: person opens door then enters. Action order?", ["open then enter", "enter then open", "run then jump", "sit then eat"], 0),
+        ("Video: red car passes blue car. Faster object?", ["red car", "blue car", "equal", "unknown"], 0),
+        ("Clip: 2 frames of 1 s each. Total duration?", ["2 s", "1 s", "3 s", "4 s"], 0),
+    ],
+    "audiobench": [
+        ("Zephyr tile: steady 440 Hz tone. Dominant pitch?", ["440 Hz", "220 Hz", "880 Hz", "1000 Hz"], 0),
+        ("Spectrogram: rising harmonic. Trend?", ["increasing", "decreasing", "constant", "random"], 0),
+        ("Audio: chord C-E-G. Number of notes?", ["3", "2", "4", "5"], 0),
+        ("Waveform: 0.5 s silence then tone. Onset time?", ["0.5 s", "0.0 s", "1.0 s", "0.25 s"], 0),
+    ],
+    "docvqa": [
+        ("Document header shows invoice #42. What is the number?", ["42", "24", "40", "12"], 0),
+        ("OCR line 'total: 19.99'. Amount?", ["19.99", "19.9", "9.99", "29.99"], 0),
+        ("Chart title 'Quarterly Sales'. Type of chart?", ["bar", "map", "photo", "audio"], 0),
+        ("Table column 'Date' has 2026-01-05. Year?", ["2026", "2025", "2024", "2027"], 0),
+    ],
+}
+
+
+def _offline_omni_items(name):
+    rows = _OMNI_OFFLINE_ROWS[name]
+    items = []
+    for question, choices, gold in rows:
+        items.append(_mc_item(question, choices, gold))
+    return items
+
+
+def _omni_scorecard_summary(metrics):
+    macro = 0.0
+    for name in OMNI_BENCHMARKS:
+        m = metrics[name]
+        acc = float(m["acc_norm"])
+        lo, hi, hw = _wilson_ci95(acc, int(m["n_samples"]))
+        m["ci95_low"] = lo
+        m["ci95_high"] = hi
+        m["ci95_half_width"] = hw
+        m["modality_group"] = OMNI_MODALITY_GROUP[name]
+        macro += acc
+    macro /= len(OMNI_BENCHMARKS)
+    groups = {}
+    for name in OMNI_BENCHMARKS:
+        group = OMNI_MODALITY_GROUP[name]
+        groups.setdefault(group, []).append(metrics[name]["acc_norm"])
+    maturity = {k: sum(v) / len(v) for k, v in groups.items()}
+    return {
+        "omni_scorecard": "wave6a",
+        "benchmarks": metrics,
+        "macro_average": macro,
+        "modality_maturity": maturity,
+    }
+
+
+def _run_omni_scorecard(args):
+    if not os.path.isfile(args.checkpoint):
+        sys.stderr.write("[scorecard] omni checkpoint not found: %s\n" % args.checkpoint)
+        return 2
+    if not os.path.isfile(args.bin):
+        sys.stderr.write("[scorecard] omni evaluator binary not found: %s\n" % args.bin)
+        return 2
+    metrics = {}
+    for name in OMNI_BENCHMARKS:
+        items = _offline_omni_items(name)
+        m = _evaluate_items(args.bin, args.checkpoint, items)
+        m["n_samples"] = len(items)
+        m["source"] = "offline_omni_probe"
+        metrics[name] = m
+    summary = _omni_scorecard_summary(metrics)
+    _atomic_write_json(args.out, summary)
+    print(json.dumps(summary, indent=2, sort_keys=True))
+    return 0
+
+
+def _run_omni_self_test():
+    metrics = {}
+    for index, name in enumerate(OMNI_BENCHMARKS):
+        items = _offline_omni_items(name)
+        assert len(items) == 4, name
+        for item in items:
+            assert len(item["choices"]) == 4
+            assert 0 <= item["gold"] < 4
+            assert item["prompt"]
+        synthetic_acc = 45.0 + 10.0 * index
+        metrics[name] = {"acc_norm": synthetic_acc, "n_samples": len(items)}
+    summary = _omni_scorecard_summary(metrics)
+    for name in OMNI_BENCHMARKS:
+        b = summary["benchmarks"][name]
+        assert b["ci95_low"] <= b["acc_norm"] <= b["ci95_high"]
+        assert b["ci95_half_width"] > 0.0
+        assert b["modality_group"] == OMNI_MODALITY_GROUP[name]
+    assert abs(summary["macro_average"] - 65.0) < 1e-9
+    assert sum(summary["modality_maturity"].values()) / len(summary["modality_maturity"]) > 0.0
+    print(json.dumps({
+        "omni_self_test": "PASS",
+        "benchmarks": list(OMNI_BENCHMARKS),
+        "macro_average": summary["macro_average"],
+        "maturity_groups": sorted(summary["modality_maturity"].keys()),
+    }, sort_keys=True))
+    return 0
+
+
 def _run_self_test():
     n1 = _offline_niah_single_items(probe_bytes=256, depths=(0.1, 0.5, 0.9))
     n2 = _offline_niah_multi_items(probe_bytes=256, n_needles=4)
@@ -1304,9 +1431,13 @@ def main(argv=None):
     args = _parse_args(argv)
     if args.self_test:
         return _run_self_test()
+    if args.omni_self_test:
+        return _run_omni_self_test()
     if not args.checkpoint:
         sys.stderr.write("[scorecard] --checkpoint is required unless --self-test is set\n")
         return 2
+    if args.omni_scorecard:
+        return _run_omni_scorecard(args)
     try:
         benchmark_names = _selected_benchmarks(args.benchmarks)
     except ValueError as exc:

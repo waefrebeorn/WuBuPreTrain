@@ -57,7 +57,7 @@ case "$cmd" in
       cat << 'PREAMBLE'
 You are an Agentastic Swarm worker for ~ WuBu ~ (`WuBuPreTrain`).
 MANDATORY INVARIANTS (read AGENTS.md first):
-1. ZERO version coding (`v001`, `v0.01`, `v0.02`, etc.) anywhere in filenames, binaries, C structs/functions/macros, or code.
+1. ZERO version coding (no numeric version suffixes or tags) anywhere in filenames, binaries, C structs/functions/macros, or code.
 2. ZERO hardcoded manifold constants or hyperparameters — everything must be config/CLI/tensor-driven.
 3. For any live web research, use `/home/box/.cargo/bin/keenable search "..."` and `keenable fetch` (and `/home/box/.local/bin/fxread` for X URLs).
 4. Use `--subagents` internally if helpful to parallelize edits/tests inside Agentastic's free model.
