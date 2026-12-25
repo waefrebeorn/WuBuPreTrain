@@ -247,5 +247,21 @@ else
 fi
 rm -f /tmp/wubu_reg_h.out
 
+# Gate M: Wave 6A Omni modality-bundle surgery (OMNI-110) + Omni Intelligence Scorecard (OMNI-121)
+if python3 scripts/wubu_ckpt_tool.py omni-verify /tmp/test_wubu_wave6a_src.wubuomni --json >/tmp/wubu_reg_m.json 2>&1 &&
+   python3 -c "import json; d=json.load(open('/tmp/wubu_reg_m.json')); assert d['healthy'] and d['n_tensors']==2" &&
+   python3 scripts/wubu_ckpt_tool.py omni-extract /tmp/test_wubu_wave6a_src.wubuomni --modality image --out /tmp/test_wubu_wave6a_extract_gate.wubuomni >/dev/null 2>&1 &&
+   python3 scripts/wubu_ckpt_tool.py omni-graft --dst /tmp/test_wubu_wave6a_dst.wubuomni --src /tmp/test_wubu_wave6a_src.wubuomni --modality image --out /tmp/test_wubu_wave6a_graft_gate.wubuomni >/dev/null 2>&1 &&
+   python3 scripts/wubu_ckpt_tool.py omni-diff /tmp/test_wubu_wave6a_dst.wubuomni /tmp/test_wubu_wave6a_graft_gate.wubuomni --json >/tmp/wubu_reg_m2.json 2>&1 &&
+   python3 -c "import json; d=json.load(open('/tmp/wubu_reg_m2.json')); assert d['added']==['mod.vision_zephyr.stem'] and not d['removed']" &&
+   python3 scripts/eval_scorecard.py --omni-self-test >/tmp/wubu_reg_m3.json 2>&1 &&
+   python3 -c "import json; d=json.load(open('/tmp/wubu_reg_m3.json')); assert d['omni_self_test']=='PASS'"; then
+  gate_pass "Gate M: Wave 6A Omni modality bundle surgery (verify/extract/graft/diff) & Omni Intelligence Scorecard self-test passed"
+else
+  cat /tmp/wubu_reg_m.json /tmp/wubu_reg_m2.json /tmp/wubu_reg_m3.json >&2 2>/dev/null || true
+  gate_fail "Gate M: Wave 6A Omni surgery or Omni Intelligence Scorecard failed"
+fi
+rm -f /tmp/wubu_reg_m.json /tmp/wubu_reg_m2.json /tmp/wubu_reg_m3.json /tmp/test_wubu_wave6a_extract_gate.wubuomni /tmp/test_wubu_wave6a_graft_gate.wubuomni
+
 echo "=== Regression Eval Summary: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]

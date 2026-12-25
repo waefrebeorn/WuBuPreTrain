@@ -1,0 +1,343 @@
+{
+  "wave": "6A",
+  "branch": "feat/wave6-omni-expansion",
+  "focus": "25 queued OMNI gaps across vision, audio/WuBuZephyr, video/temporal, action/embodiment, cross-modal manifold routing, checkpointing and multimodal evals",
+  "count": 25,
+  "implemented_omni_ids": [
+    "OMNI-020",
+    "OMNI-021",
+    "OMNI-024",
+    "OMNI-038",
+    "OMNI-039",
+    "OMNI-040",
+    "OMNI-044",
+    "OMNI-047",
+    "OMNI-050",
+    "OMNI-053",
+    "OMNI-058",
+    "OMNI-060",
+    "OMNI-069",
+    "OMNI-073",
+    "OMNI-080",
+    "OMNI-110",
+    "OMNI-111",
+    "OMNI-112",
+    "OMNI-114",
+    "OMNI-121",
+    "OMNI-122",
+    "OMNI-125",
+    "OMNI-126",
+    "OMNI-128",
+    "OMNI-129"
+  ],
+  "items": [
+    {
+      "id": "OMNI-020",
+      "title": "Continuous Rectified-Flow (Flow Matching) generation head for RGB images & Zephyr tiles",
+      "files": ["include/wubu_omni.h", "src/wubu_omni.c", "tests/test_wubu_pretrain.c"],
+      "functions": [
+        "wubu_omni_flow_default_cfg",
+        "wubu_omni_flow_head_init",
+        "wubu_omni_flow_head_free",
+        "wubu_omni_flow_velocity",
+        "wubu_omni_flow_loss_grad",
+        "wubu_omni_flow_sample"
+      ],
+      "verification": "FD-verified analytical gradients for x0/x1/h (<1e-4) + Euler sampling; test_wave6a_omni_expansion"
+    },
+    {
+      "id": "OMNI-021",
+      "title": "Pure-C11 2D pixel-space patch decoder & PNG emitter",
+      "files": ["include/wubu_omni.h", "src/wubu_omni.c", "tests/test_wubu_pretrain.c"],
+      "functions": [
+        "wubu_omni_patch_decode_rgb",
+        "wubu_omni_png_encode_rgb"
+      ],
+      "verification": "patchify/decode round-trip exactness, PNG signature/IHDR/IEND structure and undersized-buffer rejection; test_wave6a_omni_expansion"
+    },
+    {
+      "id": "OMNI-024",
+      "title": "High-resolution OCR / document / chart sub-crop routing",
+      "files": ["include/wubu_omni.h", "src/wubu_omni.c", "tests/test_wubu_pretrain.c"],
+      "functions": [
+        "wubu_omni_subcrop_default_cfg",
+        "wubu_omni_subcrop_route"
+      ],
+      "verification": "High-detail checkerboard tile selected over flat background and emitted to WuBuOmniStream; test_wave6a_omni_expansion"
+    },
+    {
+      "id": "OMNI-038",
+      "title": "Thinker-Talker dual-stream architecture with Zephyr-tile Talker",
+      "files": ["include/wubu_omni.h", "src/wubu_omni.c", "tests/test_wubu_pretrain.c"],
+      "functions": [
+        "wubu_thinker_talker_default_cfg",
+        "wubu_thinker_talker_init",
+        "wubu_thinker_talker_free",
+        "wubu_thinker_talker_forward",
+        "wubu_thinker_talker_loss_grad"
+      ],
+      "verification": "FD-verified analytical grads for think_in/talk_curr/w_talk/w_cross (<1e-4); test_wave6a_omni_expansion"
+    },
+    {
+      "id": "OMNI-039",
+      "title": "Optional sub-50ms raw-audio Mimi-style RVQ fallback",
+      "files": ["include/wubu_omni.h", "src/wubu_omni.c", "tests/test_wubu_pretrain.c"],
+      "functions": [
+        "wubu_omni_rvq_default_cfg",
+        "wubu_omni_rvq_init",
+        "wubu_omni_rvq_free",
+        "wubu_omni_rvq_encode",
+        "wubu_omni_rvq_decode",
+        "wubu_omni_rvq_loss_grad"
+      ],
+      "verification": "multi-stage encode/decode + STE consistency + FD-verified codebook gradients (<1e-4); test_wave6a_omni_expansion"
+    },
+    {
+      "id": "OMNI-040",
+      "title": "Full-duplex simultaneous listen + speak streams with barge-in",
+      "files": ["include/wubu_omni.h", "src/wubu_omni.c", "tests/test_wubu_pretrain.c"],
+      "functions": [
+        "wubu_duplex_default_cfg",
+        "wubu_duplex_init",
+        "wubu_duplex_step"
+      ],
+      "verification": "state machine transitions idle->listen->speak->barge-in, speaker-turn token emission and simultaneous-frame counter; test_wave6a_omni_expansion"
+    },
+    {
+      "id": "OMNI-044",
+      "title": "Joint ASR + TTS + Music-Caption interleaved Zephyr-tile & text alignment",
+      "files": ["include/wubu_omni.h", "src/wubu_omni.c", "tests/test_wubu_pretrain.c"],
+      "functions": [
+        "wubu_omni_align_default_cfg",
+        "wubu_omni_joint_align"
+      ],
+      "verification": "interleaved Zephyr/text runs aligned into ASR and Music-Caption segments with tile/text spans and derived timestamps; test_wave6a_omni_expansion"
+    },
+    {
+      "id": "OMNI-047",
+      "title": "3D causal spatiotemporal tubelet patching (T x H x W)",
+      "files": ["include/wubu_omni.h", "src/wubu_omni.c", "tests/test_wubu_pretrain.c"],
+      "functions": [
+        "wubu_omni_tubelet_default_cfg",
+        "wubu_omni_tubelet_count",
+        "wubu_omni_tubelet_patchify",
+        "wubu_omni_tubelet_backward"
+      ],
+      "verification": "adjoint identity <patch(v),p> == <v,backward(p)> and FD-verified gradient (<1e-4); test_wave6a_omni_expansion"
+    },
+    {
+      "id": "OMNI-050",
+      "title": "Causal next-frame / latent world-model prediction head",
+      "files": ["include/wubu_omni.h", "src/wubu_omni.c", "tests/test_wubu_pretrain.c"],
+      "functions": [
+        "wubu_omni_world_model_default_cfg",
+        "wubu_omni_world_model_init",
+        "wubu_omni_world_model_free",
+        "wubu_omni_world_model_loss_grad",
+        "wubu_omni_world_model_rollout"
+      ],
+      "verification": "causal gradient isolation of final token + FD-verified grads for h/w_pred/b_pred (<1e-4); test_wave6a_omni_expansion"
+    },
+    {
+      "id": "OMNI-053",
+      "title": "Fast/Slow dual-pathway spatial-temporal video token budgeter",
+      "files": ["include/wubu_omni.h", "src/wubu_omni.c", "tests/test_wubu_pretrain.c"],
+      "functions": [
+        "wubu_omni_budget_default_cfg",
+        "wubu_omni_video_token_budget"
+      ],
+      "verification": "exact budget allocation with min/max clamps, motion weighting and slow/fast split; test_wave6a_omni_expansion"
+    },
+    {
+      "id": "OMNI-058",
+      "title": "Causal-temporal + bidirectional-spatial hybrid video attention mask",
+      "files": ["include/wubu_omni.h", "src/wubu_omni.c", "tests/test_wubu_pretrain.c"],
+      "functions": [
+        "wubu_omni_video_mask_default_cfg",
+        "wubu_omni_video_hybrid_mask"
+      ],
+      "verification": "future frames blocked, same-frame spatial bidirectional, temporal window radius and window_t=0 behavior; test_wave6a_omni_expansion"
+    },
+    {
+      "id": "OMNI-060",
+      "title": "Episodic keyframe retrieval memory for hour-long video QA",
+      "files": ["include/wubu_omni.h", "src/wubu_omni.c", "tests/test_wubu_pretrain.c"],
+      "functions": [
+        "wubu_omni_episodic_init",
+        "wubu_omni_episodic_free",
+        "wubu_omni_episodic_insert",
+        "wubu_omni_episodic_retrieve"
+      ],
+      "verification": "ring eviction at capacity, geodesic nearest-keyframe retrieval and recency weighting; test_wave6a_omni_expansion"
+    },
+    {
+      "id": "OMNI-069",
+      "title": "Modality-invariant shared routing via hyperbolic prototype anchors",
+      "files": ["include/wubu_omni.h", "src/wubu_omni.c", "tests/test_wubu_pretrain.c"],
+      "functions": [
+        "wubu_proto_router_default_cfg",
+        "wubu_proto_router_init",
+        "wubu_proto_router_free",
+        "wubu_proto_router_forward",
+        "wubu_proto_router_loss_grad"
+      ],
+      "verification": "softmax-over-geodesic-proxy routing + FD-verified grads for x and prototypes (<1e-4); test_wave6a_omni_expansion"
+    },
+    {
+      "id": "OMNI-073",
+      "title": "Cross-modal Atomic Ball Attention with modality-pair relative bias",
+      "files": ["include/wubu_omni.h", "src/wubu_omni.c", "tests/test_wubu_pretrain.c"],
+      "functions": [
+        "wubu_omni_cross_modal_attn_fwd",
+        "wubu_omni_cross_modal_attn_bwd"
+      ],
+      "verification": "normalized attention over log_0^c ball tokens with pair bias + FD-verified grads for x_ball and bias (<1e-4); test_wave6a_omni_expansion"
+    },
+    {
+      "id": "OMNI-080",
+      "title": "Transfusion joint AR cross-entropy + Flow-Matching loss balancer",
+      "files": ["include/wubu_omni.h", "src/wubu_omni.c", "tests/test_wubu_pretrain.c"],
+      "functions": [
+        "wubu_transfusion_default_cfg",
+        "wubu_transfusion_init",
+        "wubu_omni_transfusion_loss_balance"
+      ],
+      "verification": "stable CE + flow loss balancing with EMA scale and FD-verified grads for logits/f_x0 (<1e-4); test_wave6a_omni_expansion"
+    },
+    {
+      "id": "OMNI-110",
+      "title": "wubu_ckpt_tool.py Omni surgery: graft, extract, verify & diff modality balls",
+      "files": ["scripts/wubu_ckpt_tool.py", "src/wubu_omni.c", "tests/test_wubu_pretrain.c", "scripts/wubu_regression_eval.sh"],
+      "functions": [
+        "parse_omni_bundle",
+        "write_omni_bundle",
+        "cmd_omni_inspect",
+        "cmd_omni_verify",
+        "cmd_omni_extract",
+        "cmd_omni_graft",
+        "cmd_omni_diff"
+      ],
+      "verification": "C bundle save/load/graft/filter unit test + regression Gate M CLI verify/extract/graft/diff round-trip"
+    },
+    {
+      "id": "OMNI-111",
+      "title": "Mixed-precision f16 / int8 WuBuRegister packing for modality encoders & adapters",
+      "files": ["include/wubu_omni.h", "src/wubu_omni.c", "tests/test_wubu_pretrain.c"],
+      "functions": [
+        "wubu_omni_pack_f16",
+        "wubu_omni_pack_f16_free",
+        "wubu_omni_pack_f16_matvec",
+        "wubu_omni_pack_int8",
+        "wubu_omni_pack_int8_free",
+        "wubu_omni_pack_int8_matvec"
+      ],
+      "verification": "f16 matvec error <5e-3 and per-row symmetric int8 matvec error <5e-2; test_wave6a_omni_expansion"
+    },
+    {
+      "id": "OMNI-112",
+      "title": "Zero-copy mmap streaming media & Zephyr-tile ring buffers",
+      "files": ["include/wubu_omni.h", "src/wubu_omni.c", "tests/test_wubu_pretrain.c"],
+      "functions": [
+        "wubu_omni_mmap_open",
+        "wubu_omni_mmap_close",
+        "wubu_zephyr_ring_init",
+        "wubu_zephyr_ring_free",
+        "wubu_zephyr_ring_begin_write",
+        "wubu_zephyr_ring_commit",
+        "wubu_zephyr_ring_peek"
+      ],
+      "verification": "mmap content read-back + ring wrap-around/zero-copy slot inspection; test_wave6a_omni_expansion"
+    },
+    {
+      "id": "OMNI-114",
+      "title": "Activation checkpointing / rematerialization for long multimodal sequences",
+      "files": ["include/wubu_omni.h", "src/wubu_omni.c", "tests/test_wubu_pretrain.c"],
+      "functions": [
+        "wubu_omni_act_ckpt_default_cfg",
+        "wubu_omni_act_ckpt_init",
+        "wubu_omni_act_ckpt_free",
+        "wubu_omni_act_ckpt_forward_ref",
+        "wubu_omni_act_ckpt_backward_ref",
+        "wubu_omni_act_ckpt_forward_remat",
+        "wubu_omni_act_ckpt_backward_remat",
+        "wubu_omni_act_ckpt_tape_free"
+      ],
+      "verification": "rematerialized forward/backward exactly matches reference (<1e-5) + FD check on w1 (<1e-4); test_wave6a_omni_expansion"
+    },
+    {
+      "id": "OMNI-121",
+      "title": "Pure-stdlib Omni Intelligence Scorecard (MMMU, MathVista, Video-MME, AudioBench, DocVQA)",
+      "files": ["scripts/eval_scorecard.py", "scripts/wubu_regression_eval.sh"],
+      "functions": [
+        "_offline_omni_items",
+        "_omni_scorecard_summary",
+        "_run_omni_scorecard",
+        "_run_omni_self_test"
+      ],
+      "verification": "--omni-self-test gate (Wilson CI95, macro average, modality maturity) + --omni-scorecard against a checkpoint"
+    },
+    {
+      "id": "OMNI-122",
+      "title": "Automated WuBuZephyr EBU SQAM audio fidelity & phase-coherence regression gate",
+      "files": ["include/wubu_omni.h", "src/wubu_omni.c", "tests/test_wubu_pretrain.c"],
+      "functions": [
+        "wubu_audio_quality_default_cfg",
+        "wubu_audio_quality_eval"
+      ],
+      "verification": "identical-audio pass (SNR/coherence/spectral) and incoherent-audio rejection; test_wave6a_omni_expansion"
+    },
+    {
+      "id": "OMNI-125",
+      "title": "Cross-modal hyperbolic retrieval & taxonomy entailment eval (R@1/R@5 + chi2)",
+      "files": ["include/wubu_omni.h", "src/wubu_omni.c", "tests/test_wubu_pretrain.c"],
+      "functions": [
+        "wubu_retrieval_default_cfg",
+        "wubu_omni_hyperbolic_retrieval_eval",
+        "wubu_omni_taxonomy_entailment_eval"
+      ],
+      "verification": "R@1/R@5/MRR=1.0 on crafted geodesic neighbors, chi2 p-value, radial entailment accuracy; test_wave6a_omni_expansion"
+    },
+    {
+      "id": "OMNI-126",
+      "title": "GUI / desktop / DOM screen-understanding & click/type action token stream",
+      "files": ["include/wubu_omni.h", "src/wubu_omni.c", "tests/test_wubu_pretrain.c"],
+      "functions": [
+        "wubu_gui_action_default_cfg",
+        "wubu_gui_action_encode_stream",
+        "wubu_gui_action_decode_stream"
+      ],
+      "verification": "click coordinate bin quantization round-trip, type text round-trip and invalid-kind rejection; test_wave6a_omni_expansion"
+    },
+    {
+      "id": "OMNI-128",
+      "title": "Structured tool-call, code-execution & sensor-telemetry token framing",
+      "files": ["include/wubu_omni.h", "src/wubu_omni.c", "tests/test_wubu_pretrain.c"],
+      "functions": [
+        "wubu_tool_frame_init",
+        "wubu_tool_frame_free",
+        "wubu_tool_frame_encode",
+        "wubu_tool_frame_decode"
+      ],
+      "verification": "sensor frame encode/decode round-trip, truncated-frame and corrupt-magic rejection; test_wave6a_omni_expansion"
+    },
+    {
+      "id": "OMNI-129",
+      "title": "Cross-modal hallucination & visual/audio grounding regression gate (POPE/AVHBench proxy)",
+      "files": ["include/wubu_omni.h", "src/wubu_omni.c", "tests/test_wubu_pretrain.c"],
+      "functions": [
+        "wubu_grounding_default_cfg",
+        "wubu_omni_grounding_eval"
+      ],
+      "verification": "perfect grounding pass (F1=1, hallucination=0) and all-yes hallucination rejection; test_wave6a_omni_expansion"
+    }
+  ],
+  "files_modified_or_added": [
+    "include/wubu_omni.h",
+    "src/wubu_omni.c",
+    "tests/test_wubu_pretrain.c",
+    "scripts/wubu_ckpt_tool.py",
+    "scripts/eval_scorecard.py",
+    "scripts/wubu_regression_eval.sh",
+    "research/swarm_2500/wave6a_omni_implemented.json"
+  ]
+}

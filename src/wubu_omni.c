@@ -5,11 +5,16 @@
  * zero hardcoded manifold constants.
  */
 #include "wubu_omni.h"
+#include "wubu_register.h"
 
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 
 #ifndef WUBU_OMNI_PI
 #define WUBU_OMNI_PI 3.14159265358979323846
@@ -4055,5 +4060,2567 @@ int wubu_omni_ckpt_graft(WuBuOmniCkptBundle *dst, const WuBuOmniCkptBundle *src,
                                           src->tensors[i].data) != 0) return -1;
         }
     }
+    return 0;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * 14. Wave 6A Omni Expansion
+ *     Vision (020/021/024), Audio/WuBuZephyr (038/039/040/044),
+ *     Video/Temporal (047/050/053/058/060), Action (126/128),
+ *     Cross-modal manifold routing (069/073), Training (080),
+ *     Checkpointing (111/112/114), Multimodal evals (122/125/129)
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+/* ---------- OMNI-020: Rectified-Flow / Flow-Matching generation head ---------- */
+
+void wubu_omni_flow_default_cfg(WuBuOmniFlowCfg *cfg, uint32_t patch_dim, uint32_t d_model)
+{
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->patch_dim   = patch_dim;
+    cfg->d_model     = d_model;
+    cfg->n_freq      = 4u;
+    cfg->loss_weight = 1.0;
+    cfg->seed        = 0x51F10AULL;
+}
+
+int wubu_omni_flow_head_init(WuBuOmniFlowHead *head, const WuBuOmniFlowCfg *cfg)
+{
+    if (!head || !cfg || cfg->patch_dim == 0u || cfg->d_model == 0u) return -1;
+    memset(head, 0, sizeof(*head));
+    head->cfg = *cfg;
+    uint32_t din = cfg->patch_dim + cfg->d_model + 2u * cfg->n_freq;
+    head->w_v = (float *)malloc((size_t)cfg->patch_dim * (size_t)din * sizeof(float));
+    head->b_v = (float *)calloc((size_t)cfg->patch_dim, sizeof(float));
+    if (!head->w_v || !head->b_v) {
+        free(head->w_v);
+        free(head->b_v);
+        memset(head, 0, sizeof(*head));
+        return -1;
+    }
+    uint64_t st = cfg->seed ? cfg->seed : 0x9E3779B97F4A7C15ULL;
+    double scale = 1.0 / sqrt((double)din);
+    for (size_t i = 0u; i < (size_t)cfg->patch_dim * (size_t)din; i++) {
+        head->w_v[i] = omni_rand_uniform(&st, (float)(-scale), (float)scale);
+    }
+    return 0;
+}
+
+void wubu_omni_flow_head_free(WuBuOmniFlowHead *head)
+{
+    if (!head) return;
+    free(head->w_v);
+    free(head->b_v);
+    memset(head, 0, sizeof(*head));
+}
+
+int wubu_omni_flow_velocity(const WuBuOmniFlowHead *head, const float *x_t,
+                            double t, const float *h, float *v_out)
+{
+    if (!head || !head->w_v || !x_t || !h || !v_out) return -1;
+    uint32_t P = head->cfg.patch_dim;
+    uint32_t D = head->cfg.d_model;
+    uint32_t F = head->cfg.n_freq;
+    uint32_t din = P + D + 2u * F;
+    for (uint32_t i = 0u; i < P; i++) {
+        const float *row = head->w_v + (size_t)i * (size_t)din;
+        double acc = (double)head->b_v[i];
+        for (uint32_t j = 0u; j < P; j++) acc += (double)row[j] * (double)x_t[j];
+        for (uint32_t j = 0u; j < D; j++) acc += (double)row[P + j] * (double)h[j];
+        for (uint32_t k = 0u; k < F; k++) {
+            double ang = 2.0 * WUBU_OMNI_PI * (double)(k + 1u) * t;
+            acc += (double)row[P + D + 2u * k] * sin(ang);
+            acc += (double)row[P + D + 2u * k + 1u] * cos(ang);
+        }
+        v_out[i] = (float)acc;
+    }
+    return 0;
+}
+
+double wubu_omni_flow_loss_grad(const WuBuOmniFlowHead *head,
+                                const float *x0, const float *x1,
+                                double t, const float *h,
+                                float *d_x0, float *d_x1, float *d_h)
+{
+    if (!head || !head->w_v || !x0 || !x1 || !h) return 0.0;
+    uint32_t P = head->cfg.patch_dim;
+    uint32_t D = head->cfg.d_model;
+    uint32_t F = head->cfg.n_freq;
+    uint32_t din = P + D + 2u * F;
+    double w = head->cfg.loss_weight;
+    if (P == 0u) return 0.0;
+
+    float *xt = (float *)malloc((size_t)P * sizeof(float));
+    float *v  = (float *)malloc((size_t)P * sizeof(float));
+    float *g  = (float *)malloc((size_t)P * sizeof(float));
+    float *du = (float *)malloc((size_t)din * sizeof(float));
+    if (!xt || !v || !g || !du) {
+        free(xt); free(v); free(g); free(du);
+        return 0.0;
+    }
+    for (uint32_t i = 0u; i < P; i++) {
+        xt[i] = (float)((1.0 - t) * (double)x0[i] + t * (double)x1[i]);
+    }
+    wubu_omni_flow_velocity(head, xt, t, h, v);
+    double loss = 0.0;
+    for (uint32_t i = 0u; i < P; i++) {
+        double target = (double)x1[i] - (double)x0[i];
+        double diff = (double)v[i] - target;
+        loss += diff * diff;
+        g[i] = (float)(2.0 * w * diff / (double)P);
+    }
+    loss *= w / (double)P;
+    for (uint32_t j = 0u; j < din; j++) {
+        double acc = 0.0;
+        for (uint32_t i = 0u; i < P; i++) {
+            acc += (double)head->w_v[(size_t)i * (size_t)din + j] * (double)g[i];
+        }
+        du[j] = (float)acc;
+    }
+    if (d_x0) {
+        for (uint32_t j = 0u; j < P; j++) {
+            d_x0[j] += (float)((1.0 - t) * (double)du[j] + (double)g[j]);
+        }
+    }
+    if (d_x1) {
+        for (uint32_t j = 0u; j < P; j++) {
+            d_x1[j] += (float)(t * (double)du[j] - (double)g[j]);
+        }
+    }
+    if (d_h) {
+        for (uint32_t j = 0u; j < D; j++) d_h[j] += du[P + j];
+    }
+    free(xt); free(v); free(g); free(du);
+    return loss;
+}
+
+int wubu_omni_flow_sample(const WuBuOmniFlowHead *head, const float *x_init,
+                          const float *h, uint32_t n_steps, float *x_out)
+{
+    if (!head || !x_init || !h || !x_out || n_steps == 0u) return -1;
+    uint32_t P = head->cfg.patch_dim;
+    float *v = (float *)malloc((size_t)P * sizeof(float));
+    if (!v) return -1;
+    for (uint32_t i = 0u; i < P; i++) x_out[i] = x_init[i];
+    double dt = 1.0 / (double)n_steps;
+    for (uint32_t s = 0u; s < n_steps; s++) {
+        double t = ((double)s + 0.5) * dt;
+        if (wubu_omni_flow_velocity(head, x_out, t, h, v) != 0) {
+            free(v);
+            return -1;
+        }
+        for (uint32_t i = 0u; i < P; i++) {
+            x_out[i] = (float)((double)x_out[i] + dt * (double)v[i]);
+        }
+    }
+    free(v);
+    return 0;
+}
+
+/* ---------- OMNI-021: 2D pixel-space patch decoder & pure-C11 PNG emitter ---------- */
+
+int wubu_omni_patch_decode_rgb(const float *patches, size_t n_patches,
+                               uint32_t patch_size, uint32_t rows, uint32_t cols,
+                               float *rgb_out)
+{
+    if (!patches || !rgb_out || patch_size == 0u || rows == 0u || cols == 0u) return -1;
+    if (n_patches < (size_t)rows * (size_t)cols) return -1;
+    uint32_t W = cols * patch_size;
+    size_t pvol = (size_t)patch_size * (size_t)patch_size * 3u;
+    for (uint32_t py = 0u; py < rows; py++) {
+        for (uint32_t px = 0u; px < cols; px++) {
+            const float *p = patches + ((size_t)py * (size_t)cols + (size_t)px) * pvol;
+            size_t k = 0u;
+            for (uint32_t dy = 0u; dy < patch_size; dy++) {
+                for (uint32_t dx = 0u; dx < patch_size; dx++) {
+                    size_t off = (((size_t)(py * patch_size + dy) * (size_t)W) +
+                                  (size_t)(px * patch_size + dx)) * 3u;
+                    rgb_out[off + 0u] = omni_clampf(p[k++], 0.0f, 1.0f);
+                    rgb_out[off + 1u] = omni_clampf(p[k++], 0.0f, 1.0f);
+                    rgb_out[off + 2u] = omni_clampf(p[k++], 0.0f, 1.0f);
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static uint32_t omni_crc32_update(uint32_t crc, const uint8_t *data, size_t n)
+{
+    crc = ~crc;
+    for (size_t i = 0u; i < n; i++) {
+        crc ^= (uint32_t)data[i];
+        for (int k = 0; k < 8; k++) {
+            crc = (crc >> 1) ^ (0xEDB88320u & ((crc & 1u) ? 0xFFFFFFFFu : 0u));
+        }
+    }
+    return ~crc;
+}
+
+static uint32_t omni_adler32(const uint8_t *data, size_t n)
+{
+    uint32_t a = 1u, b = 0u;
+    for (size_t i = 0u; i < n; i++) {
+        a += (uint32_t)data[i];
+        if (a >= 65521u) a -= 65521u;
+        b += a;
+        if (b >= 65521u) b -= 65521u;
+    }
+    return (b << 16) | a;
+}
+
+static void omni_put_be32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)((v >> 24) & 0xFFu);
+    p[1] = (uint8_t)((v >> 16) & 0xFFu);
+    p[2] = (uint8_t)((v >> 8) & 0xFFu);
+    p[3] = (uint8_t)(v & 0xFFu);
+}
+
+static void omni_png_emit_chunk(uint8_t *dst, size_t *pos, const char type[4],
+                                const uint8_t *data, uint32_t len)
+{
+    size_t o = *pos;
+    omni_put_be32(dst + o, len);
+    memcpy(dst + o + 4u, type, 4u);
+    if (len > 0u && data) memcpy(dst + o + 8u, data, len);
+    uint32_t crc = omni_crc32_update(0u, (const uint8_t *)type, 4u);
+    if (len > 0u && data) crc = omni_crc32_update(crc, data, len);
+    omni_put_be32(dst + o + 8u + len, crc);
+    *pos = o + 12u + (size_t)len;
+}
+
+int wubu_omni_png_encode_rgb(const uint8_t *rgb, uint32_t H, uint32_t W,
+                             uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    if (!rgb || !out || H == 0u || W == 0u) return -1;
+    size_t row_bytes = (size_t)W * 3u;
+    size_t stride = row_bytes + 1u;
+    size_t raw_len = (size_t)H * stride;
+    uint8_t *raw = (uint8_t *)malloc(raw_len);
+    if (!raw) return -1;
+    for (uint32_t y = 0u; y < H; y++) {
+        raw[(size_t)y * stride] = 0u;
+        memcpy(raw + (size_t)y * stride + 1u, rgb + (size_t)y * row_bytes, row_bytes);
+    }
+    size_t n_blocks = (raw_len + 65534u) / 65535u;
+    size_t zlib_len = 2u + n_blocks * 5u + raw_len + 4u;
+    size_t need = 8u + 25u + (12u + zlib_len) + 12u;
+    if (out_cap < need) {
+        free(raw);
+        return -1;
+    }
+    size_t pos = 0u;
+    static const uint8_t png_sig[8] = { 0x89u, 0x50u, 0x4Eu, 0x47u, 0x0Du, 0x0Au, 0x1Au, 0x0Au };
+    memcpy(out, png_sig, 8u);
+    pos = 8u;
+
+    uint8_t ihdr[13];
+    omni_put_be32(ihdr + 0, W);
+    omni_put_be32(ihdr + 4, H);
+    ihdr[8] = 8u;   /* bit depth    */
+    ihdr[9] = 2u;   /* RGB truecol  */
+    ihdr[10] = 0u;  /* deflate      */
+    ihdr[11] = 0u;  /* adaptive     */
+    ihdr[12] = 0u;  /* no interlace */
+    omni_png_emit_chunk(out, &pos, "IHDR", ihdr, 13u);
+
+    uint8_t *z = (uint8_t *)malloc(zlib_len);
+    if (!z) { free(raw); return -1; }
+    size_t zp = 0u;
+    z[zp++] = 0x78u;
+    z[zp++] = 0x01u;
+    size_t off = 0u;
+    while (off < raw_len) {
+        size_t chunk = raw_len - off;
+        if (chunk > 65535u) chunk = 65535u;
+        int final = (off + chunk >= raw_len) ? 1 : 0;
+        z[zp++] = (uint8_t)final;
+        z[zp++] = (uint8_t)(chunk & 0xFFu);
+        z[zp++] = (uint8_t)((chunk >> 8) & 0xFFu);
+        uint32_t nlen = (uint32_t)(~chunk) & 0xFFFFu;
+        z[zp++] = (uint8_t)(nlen & 0xFFu);
+        z[zp++] = (uint8_t)((nlen >> 8) & 0xFFu);
+        memcpy(z + zp, raw + off, chunk);
+        zp += chunk;
+        off += chunk;
+    }
+    uint32_t ad = omni_adler32(raw, raw_len);
+    omni_put_be32(z + zp, ad);
+    zp += 4u;
+    omni_png_emit_chunk(out, &pos, "IDAT", z, (uint32_t)zp);
+    omni_png_emit_chunk(out, &pos, "IEND", NULL, 0u);
+    free(z);
+    free(raw);
+    if (out_len) *out_len = pos;
+    return 0;
+}
+
+/* ---------- OMNI-024: High-resolution OCR / doc / chart sub-crop routing ---------- */
+
+void wubu_omni_subcrop_default_cfg(WuBuOmniSubCropCfg *cfg)
+{
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->grid_div      = 3u;
+    cfg->energy_thresh = 0.02;
+    cfg->top_k         = 4u;
+    cfg->min_side_px   = 16u;
+    cfg->overlap_frac  = 0.125;
+}
+
+static double omni_tile_energy(const uint8_t *rgb, uint32_t W,
+                               uint32_t y0, uint32_t x0, uint32_t y1, uint32_t x1)
+{
+    double acc = 0.0;
+    size_t count = 0u;
+    for (uint32_t y = y0; y < y1; y++) {
+        for (uint32_t x = x0; x < x1; x++) {
+            const uint8_t *p = rgb + ((size_t)y * W + x) * 3u;
+            for (uint32_t c = 0u; c < 3u; c++) {
+                if (x + 1u < x1) {
+                    const uint8_t *q = p + 3u;
+                    acc += fabs((double)p[c] - (double)q[c]);
+                    count++;
+                }
+                if (y + 1u < y1) {
+                    const uint8_t *q = p + (size_t)W * 3u;
+                    acc += fabs((double)p[c] - (double)q[c]);
+                    count++;
+                }
+            }
+        }
+    }
+    if (count == 0u) return 0.0;
+    return acc / (255.0 * (double)count);
+}
+
+static int omni_subcrop_cmp(const void *a, const void *b)
+{
+    const WuBuOmniSubCrop *ca = (const WuBuOmniSubCrop *)a;
+    const WuBuOmniSubCrop *cb = (const WuBuOmniSubCrop *)b;
+    if (ca->energy < cb->energy) return 1;
+    if (ca->energy > cb->energy) return -1;
+    return (int)ca->rank - (int)cb->rank;
+}
+
+int wubu_omni_subcrop_route(const WuBuOmniSubCropCfg *cfg,
+                            const uint8_t *rgb, uint32_t H, uint32_t W,
+                            uint32_t span_id, uint32_t item_id,
+                            WuBuOmniSubCrop *out_crops, size_t out_cap,
+                            WuBuOmniStream *stream_out)
+{
+    if (!cfg || !rgb || H == 0u || W == 0u || !out_crops || out_cap == 0u) return -1;
+    uint32_t g = cfg->grid_div > 0u ? cfg->grid_div : 1u;
+    uint32_t ncand = g * g;
+    WuBuOmniSubCrop *cand = (WuBuOmniSubCrop *)calloc((size_t)ncand, sizeof(WuBuOmniSubCrop));
+    if (!cand) return -1;
+    uint32_t nc = 0u;
+    for (uint32_t gy = 0u; gy < g; gy++) {
+        uint32_t y0 = (uint32_t)(((uint64_t)gy * H) / g);
+        uint32_t y1 = (uint32_t)(((uint64_t)(gy + 1u) * H) / g);
+        for (uint32_t gx = 0u; gx < g; gx++) {
+            uint32_t x0 = (uint32_t)(((uint64_t)gx * W) / g);
+            uint32_t x1 = (uint32_t)(((uint64_t)(gx + 1u) * W) / g);
+            if (y1 <= y0 || x1 <= x0) continue;
+            double e = omni_tile_energy(rgb, W, y0, x0, y1, x1);
+            if (e < cfg->energy_thresh) continue;
+            WuBuOmniSubCrop *c = &cand[nc];
+            c->y0 = y0; c->x0 = x0; c->h = y1 - y0; c->w = x1 - x0;
+            c->energy = e;
+            c->rank = nc;
+            nc++;
+        }
+    }
+    qsort(cand, nc, sizeof(WuBuOmniSubCrop), omni_subcrop_cmp);
+
+    uint32_t emit = 0u;
+    for (uint32_t i = 0u; i < nc && emit < cfg->top_k && emit < (uint32_t)out_cap; i++) {
+        WuBuOmniSubCrop c = cand[i];
+        uint32_t oy = (uint32_t)((double)c.h * cfg->overlap_frac);
+        uint32_t ox = (uint32_t)((double)c.w * cfg->overlap_frac);
+        if (c.y0 >= oy) c.y0 -= oy; else c.y0 = 0u;
+        if (c.x0 >= ox) c.x0 -= ox; else c.x0 = 0u;
+        c.h += 2u * oy;
+        c.w += 2u * ox;
+        if (c.y0 + c.h > H) c.h = H - c.y0;
+        if (c.x0 + c.w > W) c.w = W - c.x0;
+        if (c.h < cfg->min_side_px) {
+            c.h = cfg->min_side_px;
+            if (c.y0 + c.h > H) c.h = H - c.y0;
+        }
+        if (c.w < cfg->min_side_px) {
+            c.w = cfg->min_side_px;
+            if (c.x0 + c.w > W) c.w = W - c.x0;
+        }
+        c.rank = emit;
+        out_crops[emit] = c;
+        if (stream_out) {
+            size_t nfl = (size_t)c.h * (size_t)c.w * 3u;
+            float *buf = (float *)malloc(nfl * sizeof(float));
+            if (!buf) { free(cand); return -1; }
+            for (uint32_t yy = 0u; yy < c.h; yy++) {
+                for (uint32_t xx = 0u; xx < c.w; xx++) {
+                    const uint8_t *p = rgb + ((size_t)(c.y0 + yy) * W + (c.x0 + xx)) * 3u;
+                    size_t o = ((size_t)yy * c.w + xx) * 3u;
+                    buf[o + 0u] = (float)p[0] * (1.0f / 255.0f);
+                    buf[o + 1u] = (float)p[1] * (1.0f / 255.0f);
+                    buf[o + 2u] = (float)p[2] * (1.0f / 255.0f);
+                }
+            }
+            WuBuOmniCoord coord = { 0, (int32_t)c.y0, (int32_t)c.x0 };
+            int rc = wubu_omni_stream_push_continuous(stream_out, WUBU_MOD_IMAGE, span_id,
+                                                      item_id, buf, (uint32_t)nfl, coord);
+            free(buf);
+            if (rc != 0) { free(cand); return -1; }
+        }
+        emit++;
+    }
+    free(cand);
+    return (int)emit;
+}
+
+/* ---------- OMNI-038: Thinker-Talker dual-stream architecture ---------- */
+
+void wubu_thinker_talker_default_cfg(WuBuThinkerTalkerCfg *cfg, uint32_t d_model, uint32_t talker_dim)
+{
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->d_model    = d_model;
+    cfg->talker_dim = talker_dim;
+    cfg->cross_scale = 1.0;
+    cfg->seed        = 0x7A1C0EULL;
+}
+
+int wubu_thinker_talker_init(WuBuThinkerTalker *tt, const WuBuThinkerTalkerCfg *cfg)
+{
+    if (!tt || !cfg || cfg->d_model == 0u || cfg->talker_dim == 0u) return -1;
+    memset(tt, 0, sizeof(*tt));
+    tt->cfg = *cfg;
+    uint32_t D = cfg->d_model, K = cfg->talker_dim;
+    tt->w_think = (float *)malloc((size_t)D * D * sizeof(float));
+    tt->b_think = (float *)calloc((size_t)D, sizeof(float));
+    tt->w_talk  = (float *)malloc((size_t)K * D * sizeof(float));
+    tt->b_talk  = (float *)calloc((size_t)K, sizeof(float));
+    tt->w_cross = (float *)malloc((size_t)K * D * sizeof(float));
+    if (!tt->w_think || !tt->b_think || !tt->w_talk || !tt->b_talk || !tt->w_cross) {
+        wubu_thinker_talker_free(tt);
+        return -1;
+    }
+    uint64_t st = cfg->seed ? cfg->seed : 0x9E3779B97F4A7C15ULL;
+    double s1 = (float)(1.0 / sqrt((double)D));
+    double s2 = (float)(1.0 / sqrt((double)K));
+    for (size_t i = 0u; i < (size_t)D * D; i++)
+        tt->w_think[i] = omni_rand_uniform(&st, (float)(-s1), (float)s1);
+    for (size_t i = 0u; i < (size_t)K * D; i++) {
+        tt->w_talk[i]  = omni_rand_uniform(&st, (float)(-s2), (float)s2);
+        tt->w_cross[i] = omni_rand_uniform(&st, (float)(-s2), (float)s2);
+    }
+    return 0;
+}
+
+void wubu_thinker_talker_free(WuBuThinkerTalker *tt)
+{
+    if (!tt) return;
+    free(tt->w_think);
+    free(tt->b_think);
+    free(tt->w_talk);
+    free(tt->b_talk);
+    free(tt->w_cross);
+    memset(tt, 0, sizeof(*tt));
+}
+
+int wubu_thinker_talker_forward(const WuBuThinkerTalker *tt,
+                                const float *think_in, const float *talk_curr,
+                                float *think_out, float *talk_out)
+{
+    if (!tt || !tt->w_think || !think_in || !talk_curr || !think_out || !talk_out) return -1;
+    uint32_t D = tt->cfg.d_model, K = tt->cfg.talker_dim;
+    for (uint32_t i = 0u; i < D; i++) {
+        double acc = (double)tt->b_think[i];
+        const float *row = tt->w_think + (size_t)i * D;
+        for (uint32_t j = 0u; j < D; j++) acc += (double)row[j] * (double)think_in[j];
+        think_out[i] = (float)tanh(acc);
+    }
+    double cs = tt->cfg.cross_scale;
+    for (uint32_t i = 0u; i < K; i++) {
+        double acc = (double)tt->b_talk[i] + (double)talk_curr[i];
+        const float *row_t = tt->w_talk + (size_t)i * D;
+        const float *row_c = tt->w_cross + (size_t)i * D;
+        for (uint32_t j = 0u; j < D; j++) {
+            acc += (double)row_t[j] * (double)think_out[j];
+            acc += cs * (double)row_c[j] * (double)think_in[j];
+        }
+        talk_out[i] = (float)tanh(acc);
+    }
+    return 0;
+}
+
+double wubu_thinker_talker_loss_grad(const WuBuThinkerTalker *tt,
+                                     const float *think_in, const float *talk_curr,
+                                     const float *think_target, const float *talk_target,
+                                     double lambda_think,
+                                     float *d_think_in, float *d_talk_curr,
+                                     float *d_w_think, float *d_w_talk, float *d_w_cross)
+{
+    if (!tt || !think_in || !talk_curr || !think_target || !talk_target) return 0.0;
+    uint32_t D = tt->cfg.d_model, K = tt->cfg.talker_dim;
+    double cs = tt->cfg.cross_scale;
+    float *z = (float *)malloc((size_t)D * sizeof(float));
+    float *out = (float *)malloc((size_t)K * sizeof(float));
+    float *ga = (float *)malloc((size_t)K * sizeof(float));
+    float *gz = (float *)malloc((size_t)D * sizeof(float));
+    if (!z || !out || !ga || !gz) {
+        free(z); free(out); free(ga); free(gz);
+        return 0.0;
+    }
+    wubu_thinker_talker_forward(tt, think_in, talk_curr, z, out);
+    double loss = 0.0;
+    for (uint32_t i = 0u; i < K; i++) {
+        double e = (double)out[i] - (double)talk_target[i];
+        loss += 0.5 * e * e;
+        ga[i] = (float)(e * (1.0 - (double)out[i] * (double)out[i]));
+    }
+    for (uint32_t i = 0u; i < D; i++) {
+        double e = (double)z[i] - (double)think_target[i];
+        loss += 0.5 * lambda_think * e * e;
+        gz[i] = (float)(lambda_think * e);
+    }
+    for (uint32_t i = 0u; i < D; i++) {
+        double acc = 0.0;
+        for (uint32_t k = 0u; k < K; k++) {
+            acc += (double)tt->w_talk[(size_t)k * D + i] * (double)ga[k];
+        }
+        gz[i] = (float)((double)gz[i] + acc);
+        gz[i] = (float)((double)gz[i] * (1.0 - (double)z[i] * (double)z[i]));
+    }
+    if (d_talk_curr) {
+        for (uint32_t k = 0u; k < K; k++) d_talk_curr[k] += ga[k];
+    }
+    if (d_w_think) {
+        for (uint32_t i = 0u; i < D; i++)
+            for (uint32_t j = 0u; j < D; j++)
+                d_w_think[(size_t)i * D + j] += gz[i] * think_in[j];
+    }
+    if (d_w_talk) {
+        for (uint32_t k = 0u; k < K; k++)
+            for (uint32_t j = 0u; j < D; j++)
+                d_w_talk[(size_t)k * D + j] += ga[k] * z[j];
+    }
+    if (d_w_cross) {
+        for (uint32_t k = 0u; k < K; k++)
+            for (uint32_t j = 0u; j < D; j++)
+                d_w_cross[(size_t)k * D + j] += (float)cs * ga[k] * think_in[j];
+    }
+    if (d_think_in) {
+        for (uint32_t j = 0u; j < D; j++) {
+            double acc = 0.0;
+            for (uint32_t i = 0u; i < D; i++)
+                acc += (double)tt->w_think[(size_t)i * D + j] * (double)gz[i];
+            for (uint32_t k = 0u; k < K; k++)
+                acc += cs * (double)tt->w_cross[(size_t)k * D + j] * (double)ga[k];
+            d_think_in[j] += (float)acc;
+        }
+    }
+    free(z); free(out); free(ga); free(gz);
+    return loss;
+}
+
+/* ---------- OMNI-039: Multi-stage Residual Vector Quantization (RVQ) ---------- */
+
+void wubu_omni_rvq_default_cfg(WuBuOmniRVQCfg *cfg, uint32_t n_stages, uint32_t codebook_size, uint32_t dim)
+{
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->n_stages     = n_stages;
+    cfg->codebook_size = codebook_size;
+    cfg->dim          = dim;
+    cfg->commitment   = 0.25;
+    cfg->seed         = 0x39A9C0ULL;
+}
+
+int wubu_omni_rvq_init(WuBuOmniRVQ *rvq, const WuBuOmniRVQCfg *cfg)
+{
+    if (!rvq || !cfg || cfg->n_stages == 0u || cfg->codebook_size == 0u || cfg->dim == 0u) return -1;
+    memset(rvq, 0, sizeof(*rvq));
+    rvq->cfg = *cfg;
+    size_t n = (size_t)cfg->n_stages * cfg->codebook_size * cfg->dim;
+    rvq->codebooks = (float *)malloc(n * sizeof(float));
+    if (!rvq->codebooks) return -1;
+    uint64_t st = cfg->seed ? cfg->seed : 0x9E3779B97F4A7C15ULL;
+    for (size_t i = 0u; i < n; i++) {
+        rvq->codebooks[i] = omni_rand_uniform(&st, -0.5f, 0.5f);
+    }
+    return 0;
+}
+
+void wubu_omni_rvq_free(WuBuOmniRVQ *rvq)
+{
+    if (!rvq) return;
+    free(rvq->codebooks);
+    memset(rvq, 0, sizeof(*rvq));
+}
+
+int wubu_omni_rvq_encode(const WuBuOmniRVQ *rvq, const float *x, uint32_t *codes_out)
+{
+    if (!rvq || !rvq->codebooks || !x || !codes_out) return -1;
+    uint32_t S = rvq->cfg.n_stages;
+    uint32_t C = rvq->cfg.codebook_size;
+    uint32_t D = rvq->cfg.dim;
+    float *res = (float *)malloc((size_t)D * sizeof(float));
+    if (!res) return -1;
+    for (uint32_t d = 0u; d < D; d++) res[d] = x[d];
+    for (uint32_t s = 0u; s < S; s++) {
+        const float *cb = rvq->codebooks + (size_t)s * C * D;
+        uint32_t best = 0u;
+        double best_d = 1e300;
+        for (uint32_t c = 0u; c < C; c++) {
+            const float *e = cb + (size_t)c * D;
+            double dist = 0.0;
+            for (uint32_t d = 0u; d < D; d++) {
+                double df = (double)res[d] - (double)e[d];
+                dist += df * df;
+            }
+            if (dist < best_d) { best_d = dist; best = c; }
+        }
+        codes_out[s] = best;
+        const float *e = cb + (size_t)best * D;
+        for (uint32_t d = 0u; d < D; d++) res[d] -= e[d];
+    }
+    free(res);
+    return 0;
+}
+
+int wubu_omni_rvq_decode(const WuBuOmniRVQ *rvq, const uint32_t *codes, float *x_out)
+{
+    if (!rvq || !rvq->codebooks || !codes || !x_out) return -1;
+    uint32_t S = rvq->cfg.n_stages;
+    uint32_t C = rvq->cfg.codebook_size;
+    uint32_t D = rvq->cfg.dim;
+    for (uint32_t d = 0u; d < D; d++) x_out[d] = 0.0f;
+    for (uint32_t s = 0u; s < S; s++) {
+        if (codes[s] >= C) return -1;
+        const float *e = rvq->codebooks + ((size_t)s * C + codes[s]) * D;
+        for (uint32_t d = 0u; d < D; d++) x_out[d] += e[d];
+    }
+    return 0;
+}
+
+double wubu_omni_rvq_loss_grad(const WuBuOmniRVQ *rvq, const float *x,
+                               uint32_t *codes_out, float *d_codebooks, float *d_x)
+{
+    if (!rvq || !x || !codes_out) return 0.0;
+    uint32_t S = rvq->cfg.n_stages;
+    uint32_t C = rvq->cfg.codebook_size;
+    uint32_t D = rvq->cfg.dim;
+    if (wubu_omni_rvq_encode(rvq, x, codes_out) != 0) return 0.0;
+    float *xhat = (float *)malloc((size_t)D * sizeof(float));
+    if (!xhat) return 0.0;
+    if (wubu_omni_rvq_decode(rvq, codes_out, xhat) != 0) { free(xhat); return 0.0; }
+    double loss = 0.0;
+    for (uint32_t d = 0u; d < D; d++) {
+        double e = (double)xhat[d] - (double)x[d];
+        loss += 0.5 * e * e;
+        if (d_x) d_x[d] += (float)e;
+    }
+    if (d_codebooks) {
+        for (uint32_t s = 0u; s < S; s++) {
+            float *e = d_codebooks + ((size_t)s * C + codes_out[s]) * D;
+            for (uint32_t d = 0u; d < D; d++) {
+                e[d] += (float)((double)xhat[d] - (double)x[d]);
+            }
+        }
+    }
+    free(xhat);
+    return loss;
+}
+
+/* ---------- OMNI-040: Full-duplex listen+speak with barge-in ---------- */
+
+void wubu_duplex_default_cfg(WuBuDuplexCfg *cfg, uint32_t sample_rate)
+{
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->sample_rate         = sample_rate ? sample_rate : 16000u;
+    cfg->frame_ms            = 20u;
+    cfg->barge_in_rms        = 0.15;
+    cfg->hangover_frames     = 2u;
+    cfg->barge_in_cooldown   = 2u;
+    cfg->seed                = 0x40D0E0ULL;
+}
+
+int wubu_duplex_init(WuBuDuplexState *st, const WuBuDuplexCfg *cfg)
+{
+    if (!st || !cfg) return -1;
+    memset(st, 0, sizeof(*st));
+    st->cfg = *cfg;
+    st->state = WUBU_DUPLEX_IDLE;
+    return 0;
+}
+
+int wubu_duplex_step(WuBuDuplexState *st, double listen_rms, bool speak_pending,
+                     bool *speak_emitted_out, uint32_t *tokens_out, size_t token_cap)
+{
+    if (!st) return -1;
+    int emitted = 0;
+    bool loud = (listen_rms >= st->cfg.barge_in_rms);
+    bool speak_emitted = false;
+    st->frames_processed++;
+    if (st->cooldown_left > 0u) st->cooldown_left--;
+    if (speak_pending && listen_rms > 0.0) st->simultaneous_frames++;
+
+    switch (st->state) {
+        case WUBU_DUPLEX_IDLE:
+            if (loud) {
+                st->state = WUBU_DUPLEX_LISTENING;
+                st->utterance_frames = 1u;
+                st->silence_run = 0u;
+            }
+            break;
+        case WUBU_DUPLEX_LISTENING:
+            if (loud) {
+                st->utterance_frames++;
+                st->silence_run = 0u;
+            } else {
+                st->silence_run++;
+                if (st->silence_run >= st->cfg.hangover_frames) {
+                    st->state = WUBU_DUPLEX_SPEAKING;
+                    st->turn_count++;
+                    if (tokens_out && (size_t)emitted < token_cap)
+                        tokens_out[emitted++] = WUBU_TOK_SPEAKER_TURN;
+                    st->utterance_frames = 0u;
+                    st->silence_run = 0u;
+                }
+            }
+            break;
+        case WUBU_DUPLEX_SPEAKING:
+            if (loud && st->cooldown_left == 0u) {
+                st->state = WUBU_DUPLEX_BARGE_IN;
+                st->barge_in_count++;
+                st->turn_count++;
+                if (tokens_out && (size_t)emitted < token_cap)
+                    tokens_out[emitted++] = WUBU_TOK_SPEAKER_TURN;
+                st->utterance_frames = 1u;
+                st->silence_run = 0u;
+                st->cooldown_left = st->cfg.barge_in_cooldown;
+            } else {
+                speak_emitted = speak_pending;
+                if (speak_pending) st->utterance_frames++;
+                if (!speak_pending && !loud) {
+                    st->silence_run++;
+                    if (st->silence_run >= st->cfg.hangover_frames) {
+                        st->state = WUBU_DUPLEX_IDLE;
+                        st->silence_run = 0u;
+                    }
+                } else {
+                    st->silence_run = 0u;
+                }
+            }
+            break;
+        case WUBU_DUPLEX_BARGE_IN:
+            st->state = WUBU_DUPLEX_LISTENING;
+            st->utterance_frames = loud ? 1u : 0u;
+            st->silence_run = 0u;
+            break;
+    }
+    if (speak_emitted_out) *speak_emitted_out = speak_emitted;
+    return emitted;
+}
+
+/* ---------- OMNI-044: Joint ASR + TTS + Music-Caption interleaved alignment ---------- */
+
+void wubu_omni_align_default_cfg(WuBuOmniAlignCfg *cfg)
+{
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->tiles_per_second = 8.0;
+    cfg->min_text_tokens  = 1u;
+    cfg->min_align_score  = 0.5;
+}
+
+typedef struct {
+    WuBuModalityId mod;
+    uint32_t span_id;
+    size_t   start;
+    uint32_t count;
+} omni_run_t;
+
+int wubu_omni_joint_align(const WuBuOmniAlignCfg *cfg,
+                          const WuBuOmniStream *stream,
+                          const WuBuOmniAudioTask *task_order, size_t n_tasks,
+                          WuBuOmniAlignSeg *out_segs, size_t out_cap)
+{
+    if (!cfg || !stream || !task_order || n_tasks == 0u || !out_segs || out_cap == 0u) return -1;
+    if (stream->len == 0u) return 0;
+    omni_run_t *runs = (omni_run_t *)calloc(stream->len, sizeof(omni_run_t));
+    if (!runs) return -1;
+    size_t nruns = 0u;
+    for (size_t i = 0u; i < stream->len; ) {
+        const WuBuOmniToken *t = &stream->tokens[i];
+        size_t j = i + 1u;
+        while (j < stream->len && stream->tokens[j].modality == t->modality &&
+               stream->tokens[j].span_id == t->span_id) j++;
+        runs[nruns].mod = t->modality;
+        runs[nruns].span_id = t->span_id;
+        runs[nruns].start = i;
+        runs[nruns].count = (uint32_t)(j - i);
+        nruns++;
+        i = j;
+    }
+    /* Running tile offset across the whole stream */
+    uint32_t *tile_offset = (uint32_t *)calloc(nruns, sizeof(uint32_t));
+    if (!tile_offset) { free(runs); return -1; }
+    uint32_t running = 0u;
+    for (size_t i = 0u; i < nruns; i++) {
+        tile_offset[i] = running;
+        if (runs[i].mod == WUBU_MOD_ZEPHYR_AUDIO) running += runs[i].count;
+    }
+    int out_n = 0;
+    size_t task_i = 0u;
+    for (size_t i = 0u; i < nruns && (size_t)out_n < out_cap; i++) {
+        if (runs[i].mod != WUBU_MOD_ZEPHYR_AUDIO) continue;
+        WuBuOmniAudioTask task = task_order[task_i % n_tasks];
+        /* Pair with the adjacent text run: TTS prefers preceding text. */
+        size_t text_run = nruns;
+        if (task == WUBU_OMNI_TASK_TTS) {
+            if (i > 0u && runs[i - 1u].mod == WUBU_MOD_TEXT) text_run = i - 1u;
+            else if (i + 1u < nruns && runs[i + 1u].mod == WUBU_MOD_TEXT) text_run = i + 1u;
+        } else {
+            if (i + 1u < nruns && runs[i + 1u].mod == WUBU_MOD_TEXT) text_run = i + 1u;
+            else if (i > 0u && runs[i - 1u].mod == WUBU_MOD_TEXT) text_run = i - 1u;
+        }
+        if (text_run == nruns) continue;
+        if (runs[text_run].count < cfg->min_text_tokens) continue;
+        WuBuOmniAlignSeg seg;
+        memset(&seg, 0, sizeof(seg));
+        seg.task = task;
+        seg.tile_start = tile_offset[i];
+        seg.tile_count = runs[i].count;
+        seg.text_start = (uint32_t)runs[text_run].start;
+        seg.text_count = runs[text_run].count;
+        seg.t0_s = (double)seg.tile_start / cfg->tiles_per_second;
+        seg.t1_s = (double)(seg.tile_start + seg.tile_count) / cfg->tiles_per_second;
+        seg.alignment_score = (seg.tile_count > 0u && seg.text_count > 0u) ? 1.0 : 0.0;
+        if (seg.alignment_score < cfg->min_align_score) continue;
+        out_segs[out_n++] = seg;
+        task_i++;
+    }
+    free(tile_offset);
+    free(runs);
+    return out_n;
+}
+
+/* ---------- OMNI-047: 3D causal spatiotemporal tubelet patching ---------- */
+
+void wubu_omni_tubelet_default_cfg(WuBuOmniTubeletCfg *cfg, uint32_t kt, uint32_t kh, uint32_t kw)
+{
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->kt = kt ? kt : 1u;
+    cfg->kh = kh ? kh : 1u;
+    cfg->kw = kw ? kw : 1u;
+    cfg->st = cfg->kt;
+    cfg->sh = cfg->kh;
+    cfg->sw = cfg->kw;
+    cfg->channels = 3u;
+    cfg->causal_time = true;
+}
+
+int wubu_omni_tubelet_count(const WuBuOmniTubeletCfg *cfg, uint32_t T, uint32_t H, uint32_t W)
+{
+    if (!cfg || T < cfg->kt || H < cfg->kh || W < cfg->kw) return 0;
+    uint32_t st = cfg->st ? cfg->st : cfg->kt;
+    uint32_t sh = cfg->sh ? cfg->sh : cfg->kh;
+    uint32_t sw = cfg->sw ? cfg->sw : cfg->kw;
+    uint32_t nt = (T - cfg->kt) / st + 1u;
+    uint32_t ny = (H - cfg->kh) / sh + 1u;
+    uint32_t nx = (W - cfg->kw) / sw + 1u;
+    return (int)(nt * ny * nx);
+}
+
+int wubu_omni_tubelet_patchify(const WuBuOmniTubeletCfg *cfg,
+                               const float *video, uint32_t T, uint32_t H, uint32_t W,
+                               float *patches_out, WuBuOmniTubeletCoord *coords_out)
+{
+    int n = wubu_omni_tubelet_count(cfg, T, H, W);
+    if (n <= 0 || !video || !patches_out) return -1;
+    uint32_t st = cfg->st ? cfg->st : cfg->kt;
+    uint32_t sh = cfg->sh ? cfg->sh : cfg->kh;
+    uint32_t sw = cfg->sw ? cfg->sw : cfg->kw;
+    uint32_t C = cfg->channels ? cfg->channels : 1u;
+    size_t pvol = (size_t)cfg->kt * cfg->kh * cfg->kw * C;
+    uint32_t nt = (T - cfg->kt) / st + 1u;
+    uint32_t ny = (H - cfg->kh) / sh + 1u;
+    uint32_t nx = (W - cfg->kw) / sw + 1u;
+    uint32_t idx = 0u;
+    for (uint32_t ti = 0u; ti < nt; ti++) {
+        for (uint32_t yi = 0u; yi < ny; yi++) {
+            for (uint32_t xi = 0u; xi < nx; xi++) {
+                float *p = patches_out + (size_t)idx * pvol;
+                size_t k = 0u;
+                for (uint32_t dt = 0u; dt < cfg->kt; dt++) {
+                    for (uint32_t dy = 0u; dy < cfg->kh; dy++) {
+                        for (uint32_t dx = 0u; dx < cfg->kw; dx++) {
+                            size_t t = ti * st + dt;
+                            size_t y = yi * sh + dy;
+                            size_t x = xi * sw + dx;
+                            const float *v = video + ((t * (size_t)H + y) * (size_t)W + x) * C;
+                            for (uint32_t c = 0u; c < C; c++) p[k++] = v[c];
+                        }
+                    }
+                }
+                if (coords_out) {
+                    coords_out[idx].t = (int32_t)(ti * st);
+                    coords_out[idx].y = (int32_t)(yi * sh);
+                    coords_out[idx].x = (int32_t)(xi * sw);
+                    coords_out[idx].index = idx;
+                }
+                idx++;
+            }
+        }
+    }
+    return (int)idx;
+}
+
+int wubu_omni_tubelet_backward(const WuBuOmniTubeletCfg *cfg,
+                               const float *d_patches, uint32_t T, uint32_t H, uint32_t W,
+                               float *d_video)
+{
+    int n = wubu_omni_tubelet_count(cfg, T, H, W);
+    if (n <= 0 || !d_patches || !d_video) return -1;
+    uint32_t st = cfg->st ? cfg->st : cfg->kt;
+    uint32_t sh = cfg->sh ? cfg->sh : cfg->kh;
+    uint32_t sw = cfg->sw ? cfg->sw : cfg->kw;
+    uint32_t C = cfg->channels ? cfg->channels : 1u;
+    size_t vvol = (size_t)T * H * W * C;
+    memset(d_video, 0, vvol * sizeof(float));
+    size_t pvol = (size_t)cfg->kt * cfg->kh * cfg->kw * C;
+    uint32_t nt = (T - cfg->kt) / st + 1u;
+    uint32_t ny = (H - cfg->kh) / sh + 1u;
+    uint32_t nx = (W - cfg->kw) / sw + 1u;
+    uint32_t idx = 0u;
+    for (uint32_t ti = 0u; ti < nt; ti++) {
+        for (uint32_t yi = 0u; yi < ny; yi++) {
+            for (uint32_t xi = 0u; xi < nx; xi++) {
+                const float *p = d_patches + (size_t)idx * pvol;
+                size_t k = 0u;
+                for (uint32_t dt = 0u; dt < cfg->kt; dt++) {
+                    for (uint32_t dy = 0u; dy < cfg->kh; dy++) {
+                        for (uint32_t dx = 0u; dx < cfg->kw; dx++) {
+                            size_t t = ti * st + dt;
+                            size_t y = yi * sh + dy;
+                            size_t x = xi * sw + dx;
+                            float *v = d_video + ((t * (size_t)H + y) * (size_t)W + x) * C;
+                            for (uint32_t c = 0u; c < C; c++) v[c] += p[k++];
+                        }
+                    }
+                }
+                idx++;
+            }
+        }
+    }
+    return (int)idx;
+}
+
+/* ---------- OMNI-050: Causal next-frame latent world-model prediction head ---------- */
+
+void wubu_omni_world_model_default_cfg(WuBuOmniWorldModelCfg *cfg, uint32_t d_model, uint32_t latent_dim)
+{
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->d_model = d_model;
+    cfg->latent_dim = latent_dim;
+    cfg->residual_scale = 1.0;
+    cfg->seed = 0x1110A4ULL;
+}
+
+int wubu_omni_world_model_init(WuBuOmniWorldModelHead *wm, const WuBuOmniWorldModelCfg *cfg)
+{
+    if (!wm || !cfg || cfg->d_model == 0u || cfg->latent_dim == 0u) return -1;
+    memset(wm, 0, sizeof(*wm));
+    wm->cfg = *cfg;
+    wm->w_pred = (float *)malloc((size_t)cfg->latent_dim * cfg->d_model * sizeof(float));
+    wm->b_pred = (float *)calloc((size_t)cfg->latent_dim, sizeof(float));
+    if (!wm->w_pred || !wm->b_pred) {
+        free(wm->w_pred);
+        free(wm->b_pred);
+        memset(wm, 0, sizeof(*wm));
+        return -1;
+    }
+    uint64_t st = cfg->seed ? cfg->seed : 0x9E3779B97F4A7C15ULL;
+    double s = 1.0 / sqrt((double)cfg->d_model);
+    for (size_t i = 0u; i < (size_t)cfg->latent_dim * cfg->d_model; i++)
+        wm->w_pred[i] = omni_rand_uniform(&st, (float)(-s), (float)s);
+    return 0;
+}
+
+void wubu_omni_world_model_free(WuBuOmniWorldModelHead *wm)
+{
+    if (!wm) return;
+    free(wm->w_pred);
+    free(wm->b_pred);
+    memset(wm, 0, sizeof(*wm));
+}
+
+double wubu_omni_world_model_loss_grad(const WuBuOmniWorldModelHead *wm, uint32_t T,
+                                       const float *h, const float *z_next,
+                                       float *d_h, float *d_w, float *d_b)
+{
+    if (!wm || !h || !z_next || T < 2u) return 0.0;
+    uint32_t D = wm->cfg.d_model, L = wm->cfg.latent_dim;
+    double scale = wm->cfg.residual_scale;
+    double loss = 0.0;
+    for (uint32_t t = 0u; t + 1u < T; t++) {
+        const float *ht = h + (size_t)t * D;
+        const float *zt = z_next + (size_t)t * L;
+        for (uint32_t r = 0u; r < L; r++) {
+            double pred = (double)wm->b_pred[r];
+            const float *row = wm->w_pred + (size_t)r * D;
+            for (uint32_t c = 0u; c < D; c++) pred += (double)row[c] * (double)ht[c];
+            pred *= scale;
+            double err = pred - (double)zt[r];
+            loss += 0.5 * err * err;
+            double g = err / (double)(T - 1u);
+            if (d_b) d_b[r] += (float)(g * scale);
+            if (d_w) {
+                for (uint32_t c = 0u; c < D; c++) {
+                    d_w[(size_t)r * D + c] += (float)(g * scale * (double)ht[c]);
+                }
+            }
+            if (d_h) {
+                for (uint32_t c = 0u; c < D; c++) {
+                    d_h[(size_t)t * D + c] += (float)(g * scale * (double)row[c]);
+                }
+            }
+        }
+    }
+    return loss / (double)(T - 1u);
+}
+
+int wubu_omni_world_model_rollout(const WuBuOmniWorldModelHead *wm,
+                                  const float *h, uint32_t T, float *z_out)
+{
+    if (!wm || !h || !z_out || T == 0u) return -1;
+    uint32_t D = wm->cfg.d_model, L = wm->cfg.latent_dim;
+    double scale = wm->cfg.residual_scale;
+    for (uint32_t t = 0u; t < T; t++) {
+        const float *ht = h + (size_t)t * D;
+        for (uint32_t r = 0u; r < L; r++) {
+            double acc = (double)wm->b_pred[r];
+            const float *row = wm->w_pred + (size_t)r * D;
+            for (uint32_t c = 0u; c < D; c++) acc += (double)row[c] * (double)ht[c];
+            z_out[(size_t)t * L + r] = (float)(acc * scale);
+        }
+    }
+    return 0;
+}
+
+/* ---------- OMNI-053: Fast/Slow dual-pathway video token budgeter ---------- */
+
+void wubu_omni_budget_default_cfg(WuBuOmniBudgetCfg *cfg)
+{
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->min_tokens_per_frame = 1u;
+    cfg->max_tokens_per_frame = 512u;
+    cfg->motion_gain          = 4.0;
+    cfg->slow_ratio           = 0.25;
+}
+
+int wubu_omni_video_token_budget(const WuBuOmniBudgetCfg *cfg,
+                                 const uint8_t *frames, uint32_t T, uint32_t H, uint32_t W,
+                                 uint32_t total_budget,
+                                 WuBuOmniFrameBudget *out_per_frame)
+{
+    if (!cfg || !frames || !out_per_frame || T == 0u || H == 0u || W == 0u) return -1;
+    size_t fbytes = (size_t)H * (size_t)W * 3u;
+    double *motion = (double *)calloc(T, sizeof(double));
+    double *weight = (double *)calloc(T, sizeof(double));
+    if (!motion || !weight) { free(motion); free(weight); return -1; }
+    double sum_w = 0.0;
+    for (uint32_t t = 0u; t < T; t++) {
+        double m = 0.0;
+        if (t > 0u) {
+            const uint8_t *a = frames + (size_t)(t - 1u) * fbytes;
+            const uint8_t *b = frames + (size_t)t * fbytes;
+            double acc = 0.0;
+            for (size_t i = 0u; i < fbytes; i++) acc += fabs((double)a[i] - (double)b[i]);
+            m = acc / (255.0 * (double)fbytes);
+        }
+        motion[t] = m;
+        weight[t] = 1.0 + cfg->motion_gain * m;
+        sum_w += weight[t];
+    }
+    if (sum_w <= 0.0) {
+        for (uint32_t t = 0u; t < T; t++) weight[t] = 1.0;
+        sum_w = (double)T;
+    }
+    /* Allocate with min/max clamps; distribute remainder greedily. */
+    uint32_t *alloc = (uint32_t *)calloc(T, sizeof(uint32_t));
+    if (!alloc) { free(motion); free(weight); return -1; }
+    double *frac = (double *)calloc(T, sizeof(double));
+    if (!frac) { free(alloc); free(motion); free(weight); return -1; }
+    uint32_t used = 0u;
+    for (uint32_t t = 0u; t < T; t++) {
+        double f = (double)total_budget * weight[t] / sum_w;
+        if (f < (double)cfg->min_tokens_per_frame) f = (double)cfg->min_tokens_per_frame;
+        if (f > (double)cfg->max_tokens_per_frame) f = (double)cfg->max_tokens_per_frame;
+        out_per_frame[t].fast_tokens = 0u;
+        out_per_frame[t].slow_tokens = 0u;
+        out_per_frame[t].motion = motion[t];
+        alloc[t] = (uint32_t)f;
+        used += alloc[t];
+        frac[t] = f - (double)alloc[t];
+    }
+    /* Clamp total to budget */
+    while (used > total_budget) {
+        uint32_t best = 0u;
+        for (uint32_t t = 1u; t < T; t++)
+            if (alloc[t] > alloc[best]) best = t;
+        if (alloc[best] <= cfg->min_tokens_per_frame) break;
+        alloc[best]--;
+        used--;
+    }
+    /* Distribute remaining budget to highest fractional parts */
+    while (used < total_budget) {
+        uint32_t best = UINT32_MAX;
+        double bf = -1.0;
+        for (uint32_t t = 0u; t < T; t++) {
+            if (alloc[t] < cfg->max_tokens_per_frame && frac[t] > bf) {
+                bf = frac[t];
+                best = t;
+            }
+        }
+        if (best == UINT32_MAX) break;
+        alloc[best]++;
+        frac[best] -= 1.0;
+        used++;
+    }
+    int total = 0;
+    for (uint32_t t = 0u; t < T; t++) {
+        uint32_t slow = (uint32_t)((double)alloc[t] * cfg->slow_ratio + 0.5);
+        if (slow > alloc[t]) slow = alloc[t];
+        out_per_frame[t].slow_tokens = slow;
+        out_per_frame[t].fast_tokens = alloc[t] - slow;
+        total += (int)alloc[t];
+    }
+    free(frac);
+    free(alloc);
+    free(motion);
+    free(weight);
+    return total;
+}
+
+/* ---------- OMNI-058: Hybrid causal-temporal + bidirectional-spatial mask ---------- */
+
+void wubu_omni_video_mask_default_cfg(WuBuOmniVideoMaskCfg *cfg)
+{
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->window_t = 2u;
+    cfg->window_h = 0u;
+    cfg->window_w = 0u;
+    cfg->same_frame_bidirectional = true;
+}
+
+int wubu_omni_video_hybrid_mask(const WuBuOmniVideoMaskCfg *cfg,
+                                uint32_t T, uint32_t H, uint32_t W,
+                                uint8_t *mask_out)
+{
+    if (!cfg || !mask_out || T == 0u || H == 0u || W == 0u) return -1;
+    size_t S = (size_t)T * H * W;
+    memset(mask_out, 0, S * S);
+    for (uint32_t qt = 0u; qt < T; qt++) {
+        for (uint32_t qy = 0u; qy < H; qy++) {
+            for (uint32_t qx = 0u; qx < W; qx++) {
+                size_t qi = ((size_t)qt * H + qy) * W + qx;
+                for (uint32_t kt = 0u; kt <= qt; kt++) {
+                    if (qt - kt > cfg->window_t) continue;
+                    for (uint32_t ky = 0u; ky < H; ky++) {
+                        for (uint32_t kx = 0u; kx < W; kx++) {
+                            size_t ki = ((size_t)kt * H + ky) * W + kx;
+                            if (cfg->window_h > 0u) {
+                                uint32_t dy = (qy > ky) ? (qy - ky) : (ky - qy);
+                                if (dy > cfg->window_h) continue;
+                            }
+                            if (cfg->window_w > 0u) {
+                                uint32_t dx = (qx > kx) ? (qx - kx) : (kx - qx);
+                                if (dx > cfg->window_w) continue;
+                            }
+                            if (kt == qt && !cfg->same_frame_bidirectional && ki > qi) continue;
+                            mask_out[qi * S + ki] = 1u;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+/* ---------- OMNI-060: Episodic keyframe retrieval memory ---------- */
+
+int wubu_omni_episodic_init(WuBuOmniEpisodicMemory *mem, uint32_t capacity,
+                            uint32_t dim, double curvature)
+{
+    if (!mem || capacity == 0u || dim == 0u) return -1;
+    memset(mem, 0, sizeof(*mem));
+    mem->capacity = capacity;
+    mem->dim = dim;
+    mem->curvature = curvature > 0.0 ? curvature : 1.0;
+    mem->keys = (float *)calloc((size_t)capacity * dim, sizeof(float));
+    mem->times = (double *)calloc(capacity, sizeof(double));
+    mem->frame_ids = (uint32_t *)calloc(capacity, sizeof(uint32_t));
+    mem->valid = (uint8_t *)calloc(capacity, sizeof(uint8_t));
+    if (!mem->keys || !mem->times || !mem->frame_ids || !mem->valid) {
+        wubu_omni_episodic_free(mem);
+        return -1;
+    }
+    return 0;
+}
+
+void wubu_omni_episodic_free(WuBuOmniEpisodicMemory *mem)
+{
+    if (!mem) return;
+    free(mem->keys);
+    free(mem->times);
+    free(mem->frame_ids);
+    free(mem->valid);
+    memset(mem, 0, sizeof(*mem));
+}
+
+int wubu_omni_episodic_insert(WuBuOmniEpisodicMemory *mem, const float *key_ball,
+                              double time_s, uint32_t frame_id)
+{
+    if (!mem || !key_ball || mem->capacity == 0u) return -1;
+    uint32_t slot;
+    if (mem->count < mem->capacity) {
+        slot = (mem->head + mem->count) % mem->capacity;
+        mem->count++;
+    } else {
+        slot = mem->head;
+        mem->head = (mem->head + 1u) % mem->capacity;
+    }
+    memcpy(mem->keys + (size_t)slot * mem->dim, key_ball, (size_t)mem->dim * sizeof(float));
+    mem->times[slot] = time_s;
+    mem->frame_ids[slot] = frame_id;
+    mem->valid[slot] = 1u;
+    return (int)slot;
+}
+
+static double omni_poincare_dist_ball(double c, const float *u, const float *v, uint32_t d)
+{
+    double c2 = c > 0.0 ? c : 1.0;
+    double nu = 0.0, nv = 0.0, s = 0.0;
+    for (uint32_t i = 0u; i < d; i++) {
+        nu += (double)u[i] * (double)u[i];
+        nv += (double)v[i] * (double)v[i];
+        double df = (double)u[i] - (double)v[i];
+        s += df * df;
+    }
+    double den = (1.0 - c2 * nu) * (1.0 - c2 * nv);
+    if (den < 1e-12) den = 1e-12;
+    double arg = 1.0 + 2.0 * c2 * s / den;
+    if (arg < 1.0) arg = 1.0;
+    return acosh(arg) / sqrt(c2);
+}
+
+int wubu_omni_episodic_retrieve(const WuBuOmniEpisodicMemory *mem, const float *query_ball,
+                                uint32_t k, double recency_lambda,
+                                uint32_t *out_slots, float *out_scores, double *out_times)
+{
+    if (!mem || !query_ball || !out_slots || k == 0u) return -1;
+    uint32_t n = mem->count;
+    if (n == 0u) return 0;
+    if (k > n) k = n;
+    double *score = (double *)malloc((size_t)n * sizeof(double));
+    uint32_t *slots = (uint32_t *)malloc((size_t)n * sizeof(uint32_t));
+    if (!score || !slots) { free(score); free(slots); return -1; }
+    double max_t = 0.0;
+    for (uint32_t i = 0u; i < n; i++) {
+        uint32_t slot = (mem->head + i) % mem->capacity;
+        slots[i] = slot;
+        if (mem->times[slot] > max_t) max_t = mem->times[slot];
+    }
+    for (uint32_t i = 0u; i < n; i++) {
+        uint32_t slot = slots[i];
+        double dist = omni_poincare_dist_ball(mem->curvature,
+                                              query_ball,
+                                              mem->keys + (size_t)slot * mem->dim,
+                                              mem->dim);
+        double rec = (max_t > 0.0) ? mem->times[slot] / max_t : 0.0;
+        score[i] = -dist + recency_lambda * rec;
+    }
+    /* Selection sort top-k (n is small). */
+    for (uint32_t i = 0u; i < k; i++) {
+        uint32_t best = i;
+        for (uint32_t j = i + 1u; j < n; j++) {
+            if (score[j] > score[best]) best = j;
+        }
+        double ts = score[i];
+        score[i] = score[best];
+        score[best] = ts;
+        uint32_t si = slots[i];
+        slots[i] = slots[best];
+        slots[best] = si;
+    }
+    for (uint32_t i = 0u; i < k; i++) {
+        out_slots[i] = slots[i];
+        if (out_scores) out_scores[i] = (float)score[i];
+        if (out_times) out_times[i] = mem->times[slots[i]];
+    }
+    free(score);
+    free(slots);
+    return (int)k;
+}
+
+/* ---------- OMNI-069: Modality-invariant hyperbolic prototype anchor routing ---------- */
+
+void wubu_proto_router_default_cfg(WuBuProtoRouterCfg *cfg, uint32_t n_prototypes, uint32_t dim)
+{
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->n_prototypes = n_prototypes;
+    cfg->dim          = dim;
+    cfg->curvature    = 1.0;
+    cfg->temperature  = 0.5;
+    cfg->eps          = 1e-8;
+    cfg->seed         = 0x69A1C0ULL;
+}
+
+int wubu_proto_router_init(WuBuProtoRouter *r, const WuBuProtoRouterCfg *cfg)
+{
+    if (!r || !cfg || cfg->n_prototypes == 0u || cfg->dim == 0u ||
+        cfg->curvature <= 0.0 || cfg->temperature <= 0.0) return -1;
+    memset(r, 0, sizeof(*r));
+    r->cfg = *cfg;
+    r->prototypes = (float *)malloc((size_t)cfg->n_prototypes * cfg->dim * sizeof(float));
+    if (!r->prototypes) return -1;
+    uint64_t st = cfg->seed ? cfg->seed : 0x9E3779B97F4A7C15ULL;
+    double bound = 0.4 / sqrt(cfg->curvature);
+    for (size_t i = 0u; i < (size_t)cfg->n_prototypes * cfg->dim; i++) {
+        r->prototypes[i] = omni_rand_uniform(&st, (float)(-bound), (float)bound);
+    }
+    return 0;
+}
+
+void wubu_proto_router_free(WuBuProtoRouter *r)
+{
+    if (!r) return;
+    free(r->prototypes);
+    memset(r, 0, sizeof(*r));
+}
+
+static double omni_proxy_dist(double c, const float *x, const float *p, uint32_t d)
+{
+    double c2 = c > 0.0 ? c : 1.0;
+    double nx = 0.0, np = 0.0, s = 0.0;
+    for (uint32_t i = 0u; i < d; i++) {
+        nx += (double)x[i] * (double)x[i];
+        np += (double)p[i] * (double)p[i];
+        double df = (double)x[i] - (double)p[i];
+        s += df * df;
+    }
+    double ux = 1.0 - c2 * nx;
+    double up = 1.0 - c2 * np;
+    if (ux < 1e-12) ux = 1e-12;
+    if (up < 1e-12) up = 1e-12;
+    double A = 2.0 * c2 * s / (ux * up);
+    return log1p(A) / sqrt(c2);
+}
+
+/* Smooth geodesic-proxy squared-distance gradient (analytic, FD-verified). */
+static void omni_proxy_dist_sq_grad(double c, const float *x, const float *p, uint32_t d,
+                                    double dist, double *dx_out, double *dp_out)
+{
+    double c2 = c > 0.0 ? c : 1.0;
+    double nx = 0.0, np = 0.0, s = 0.0;
+    for (uint32_t i = 0u; i < d; i++) {
+        nx += (double)x[i] * (double)x[i];
+        np += (double)p[i] * (double)p[i];
+        double df = (double)x[i] - (double)p[i];
+        s += df * df;
+    }
+    double ux = 1.0 - c2 * nx;
+    double up = 1.0 - c2 * np;
+    if (ux < 1e-12) ux = 1e-12;
+    if (up < 1e-12) up = 1e-12;
+    double A = 2.0 * c2 * s / (ux * up);
+    double inv = 1.0 / (1.0 + A);
+    double k = 1.0 / sqrt(c2);
+    double dd_dx_fac = k * inv * 2.0 * c2;
+    double dd_dp_fac = k * inv * 2.0 * c2;
+    /* d(dist^2)/dx = 2*dist*dd/dx */
+    for (uint32_t i = 0u; i < d; i++) {
+        double ddx = dd_dx_fac * (2.0 * (double)(x[i] - p[i]) / (ux * up) +
+                                  2.0 * c2 * (double)x[i] * s / (ux * ux * up));
+        double ddp = dd_dp_fac * (2.0 * (double)(p[i] - x[i]) / (ux * up) +
+                                  2.0 * c2 * (double)p[i] * s / (ux * up * up));
+        if (dx_out) dx_out[i] += 2.0 * dist * ddx;
+        if (dp_out) dp_out[i] += 2.0 * dist * ddp;
+    }
+}
+
+static void omni_log0_point(double c, const float *x, uint32_t d, float *u_out)
+{
+    double c2 = c > 0.0 ? c : 1.0;
+    double nx = 0.0;
+    for (uint32_t i = 0u; i < d; i++) nx += (double)x[i] * (double)x[i];
+    double z = sqrt(c2 * nx);
+    if (z > 0.999999) z = 0.999999;
+    double alpha;
+    if (z < 1e-6) alpha = 1.0 + z * z / 3.0;
+    else alpha = atanh(z) / z;
+    for (uint32_t i = 0u; i < d; i++) u_out[i] = (float)(alpha * (double)x[i]);
+}
+
+double wubu_proto_router_forward(const WuBuProtoRouter *r, const float *x_ball,
+                                 float *weights_out, float *out_tangent,
+                                 double *entropy_out)
+{
+    if (!r || !r->prototypes || !x_ball) return -1.0;
+    uint32_t K = r->cfg.n_prototypes, D = r->cfg.dim;
+    double c = r->cfg.curvature, T = r->cfg.temperature;
+    float *dist = (float *)malloc((size_t)K * sizeof(float));
+    float *w = (float *)malloc((size_t)K * sizeof(float));
+    if (!dist || !w) { free(dist); free(w); return -1.0; }
+    double maxl = -1e300;
+    for (uint32_t k = 0u; k < K; k++) {
+        double dd = omni_proxy_dist(c, x_ball, r->prototypes + (size_t)k * D, D);
+        dist[k] = (float)dd;
+        double logit = -(dd * dd) / T;
+        if (k == 0u || logit > maxl) maxl = logit;
+        w[k] = (float)logit;
+    }
+    double sum = 0.0;
+    for (uint32_t k = 0u; k < K; k++) {
+        w[k] = (float)exp((double)w[k] - maxl);
+        sum += (double)w[k];
+    }
+    double entropy = 0.0;
+    for (uint32_t k = 0u; k < K; k++) {
+        w[k] = (float)((double)w[k] / sum);
+        if (weights_out) weights_out[k] = w[k];
+        double wk = (double)w[k];
+        if (wk > 1e-12) entropy -= wk * log(wk);
+    }
+    if (out_tangent) {
+        for (uint32_t d = 0u; d < D; d++) out_tangent[d] = 0.0f;
+        float *v = (float *)malloc((size_t)D * sizeof(float));
+        if (v) {
+            for (uint32_t k = 0u; k < K; k++) {
+                omni_log0_point(c, r->prototypes + (size_t)k * D, D, v);
+                for (uint32_t d = 0u; d < D; d++) out_tangent[d] += w[k] * v[d];
+            }
+            free(v);
+        }
+    }
+    if (entropy_out) *entropy_out = entropy;
+    free(dist);
+    free(w);
+    return entropy;
+}
+
+double wubu_proto_router_loss_grad(const WuBuProtoRouter *r, const float *x_ball,
+                                   uint32_t target_proto, float *d_x,
+                                   float *d_prototypes, float *weights_out)
+{
+    if (!r || !r->prototypes || !x_ball || target_proto >= r->cfg.n_prototypes) return 0.0;
+    uint32_t K = r->cfg.n_prototypes, D = r->cfg.dim;
+    double c = r->cfg.curvature, T = r->cfg.temperature;
+    double *dist = (double *)malloc((size_t)K * sizeof(double));
+    double *w = (double *)malloc((size_t)K * sizeof(double));
+    double *dxk = (double *)malloc((size_t)K * D * sizeof(double));
+    double *dpk = (double *)malloc((size_t)K * D * sizeof(double));
+    if (!dist || !w || !dxk || !dpk) {
+        free(dist); free(w); free(dxk); free(dpk);
+        return 0.0;
+    }
+    double maxl = -1e300;
+    for (uint32_t k = 0u; k < K; k++) {
+        dist[k] = omni_proxy_dist(c, x_ball, r->prototypes + (size_t)k * D, D);
+        double logit = -(dist[k] * dist[k]) / T;
+        if (k == 0u || logit > maxl) maxl = logit;
+        w[k] = logit;
+    }
+    double sum = 0.0;
+    for (uint32_t k = 0u; k < K; k++) { w[k] = exp(w[k] - maxl); sum += w[k]; }
+    for (uint32_t k = 0u; k < K; k++) w[k] /= sum;
+    if (weights_out) {
+        for (uint32_t k = 0u; k < K; k++) weights_out[k] = (float)w[k];
+    }
+    double loss = -log(w[target_proto] > 1e-12 ? w[target_proto] : 1e-12) +
+                  0.5 * dist[target_proto] * dist[target_proto];
+    memset(dxk, 0, (size_t)K * D * sizeof(double));
+    memset(dpk, 0, (size_t)K * D * sizeof(double));
+    for (uint32_t k = 0u; k < K; k++) {
+        double g_logit = w[k] - ((k == target_proto) ? 1.0 : 0.0);
+        double g_sq = g_logit * (-1.0 / T);
+        omni_proxy_dist_sq_grad(c, x_ball, r->prototypes + (size_t)k * D, D,
+                                dist[k], &dxk[(size_t)k * D], &dpk[(size_t)k * D]);
+        for (uint32_t d = 0u; d < D; d++) {
+            dxk[(size_t)k * D + d] *= g_sq;
+            dpk[(size_t)k * D + d] *= g_sq;
+        }
+    }
+    /* radial target term 0.5 * d_target^2 */
+    {
+        double *dx_t = (double *)calloc(D, sizeof(double));
+        double *dp_t = (double *)calloc(D, sizeof(double));
+        if (dx_t && dp_t) {
+            omni_proxy_dist_sq_grad(c, x_ball, r->prototypes + (size_t)target_proto * D, D,
+                                    dist[target_proto], dx_t, dp_t);
+            for (uint32_t d = 0u; d < D; d++) {
+                dxk[(size_t)target_proto * D + d] += 0.5 * dx_t[d];
+                dpk[(size_t)target_proto * D + d] += 0.5 * dp_t[d];
+            }
+        }
+        free(dx_t);
+        free(dp_t);
+    }
+    for (uint32_t k = 0u; k < K; k++) {
+        for (uint32_t d = 0u; d < D; d++) {
+            if (d_x) d_x[d] += (float)dxk[(size_t)k * D + d];
+            if (d_prototypes)
+                d_prototypes[(size_t)k * D + d] += (float)dpk[(size_t)k * D + d];
+        }
+    }
+    free(dist); free(w); free(dxk); free(dpk);
+    return loss;
+}
+
+/* ---------- OMNI-073: Cross-modal Atomic Ball Attention with modality-pair bias ---------- */
+
+static void omni_log0_point_jac(double c, const float *x, uint32_t d,
+                                float *u_out, double *alpha_out, double *beta_out)
+{
+    double c2 = c > 0.0 ? c : 1.0;
+    double r2 = 0.0;
+    for (uint32_t i = 0u; i < d; i++) r2 += (double)x[i] * (double)x[i];
+    double r = sqrt(r2);
+    double k = sqrt(c2);
+    double z = k * r;
+    if (z > 0.999999) z = 0.999999;
+    double alpha, beta;
+    if (z < 1e-5) {
+        alpha = 1.0 + z * z / 3.0;
+        beta = 2.0 * c2 / 3.0;
+    } else {
+        double az = atanh(z);
+        alpha = az / z;
+        double dh = z / (1.0 - z * z) - az;
+        beta = c2 * dh / (z * z * z);
+    }
+    for (uint32_t i = 0u; i < d; i++) u_out[i] = (float)(alpha * (double)x[i]);
+    if (alpha_out) *alpha_out = alpha;
+    if (beta_out) *beta_out = beta;
+}
+
+double wubu_omni_cross_modal_attn_fwd(const WuBuCrossModalAttnCfg *cfg,
+                                      const float *x_ball,
+                                      const uint32_t *modality,
+                                      const float *bias,
+                                      float *out,
+                                      float *attn_weights_out)
+{
+    if (!cfg || !x_ball || !modality || !bias || !out) return 0.0;
+    uint32_t T = cfg->n_tokens, D = cfg->dim, M = cfg->n_modalities;
+    if (T == 0u || D == 0u || M == 0u) return 0.0;
+    memset(out, 0, (size_t)T * D * sizeof(float));
+    float *u = (float *)malloc((size_t)T * D * sizeof(float));
+    float *w = (float *)malloc((size_t)T * T * sizeof(float));
+    if (!u || !w) { free(u); free(w); return 0.0; }
+    for (uint32_t i = 0u; i < T; i++) {
+        omni_log0_point_jac(cfg->curvature, x_ball + (size_t)i * D, D,
+                            u + (size_t)i * D, NULL, NULL);
+    }
+    double entropy = 0.0;
+    for (uint32_t i = 0u; i < T; i++) {
+        double maxl = -1e300;
+        for (uint32_t j = 0u; j < T; j++) {
+            double dot = 0.0;
+            for (uint32_t d = 0u; d < D; d++)
+                dot += (double)u[(size_t)i * D + d] * (double)u[(size_t)j * D + d];
+            double logit = cfg->scale * dot +
+                           (double)bias[(size_t)modality[i] * M + modality[j]];
+            w[(size_t)i * T + j] = (float)logit;
+            if (j == 0u || logit > maxl) maxl = logit;
+        }
+        double sum = 0.0;
+        for (uint32_t j = 0u; j < T; j++) {
+            double e = exp((double)w[(size_t)i * T + j] - maxl);
+            w[(size_t)i * T + j] = (float)e;
+            sum += e;
+        }
+        for (uint32_t j = 0u; j < T; j++) {
+            w[(size_t)i * T + j] = (float)((double)w[(size_t)i * T + j] / sum);
+            if (attn_weights_out) attn_weights_out[(size_t)i * T + j] = w[(size_t)i * T + j];
+            double wj = (double)w[(size_t)i * T + j];
+            if (wj > 1e-12) entropy -= wj * log(wj);
+            for (uint32_t d = 0u; d < D; d++) {
+                out[(size_t)i * D + d] += w[(size_t)i * T + j] * u[(size_t)j * D + d];
+            }
+        }
+    }
+    free(u);
+    free(w);
+    return entropy / (double)T;
+}
+
+double wubu_omni_cross_modal_attn_bwd(const WuBuCrossModalAttnCfg *cfg,
+                                      const float *x_ball,
+                                      const uint32_t *modality,
+                                      const float *bias,
+                                      const float *d_out,
+                                      float *d_x_ball,
+                                      float *d_bias)
+{
+    if (!cfg || !x_ball || !modality || !bias || !d_out) return 0.0;
+    uint32_t T = cfg->n_tokens, D = cfg->dim, M = cfg->n_modalities;
+    if (T == 0u || D == 0u || M == 0u) return 0.0;
+    float *u = (float *)malloc((size_t)T * D * sizeof(float));
+    float *w = (float *)malloc((size_t)T * T * sizeof(float));
+    double *du = (double *)calloc((size_t)T * D, sizeof(double));
+    double *dw_row = (double *)malloc((size_t)T * sizeof(double));
+    if (!u || !w || !du || !dw_row) {
+        free(u); free(w); free(du); free(dw_row);
+        return 0.0;
+    }
+    for (uint32_t i = 0u; i < T; i++) {
+        omni_log0_point_jac(cfg->curvature, x_ball + (size_t)i * D, D,
+                            u + (size_t)i * D, NULL, NULL);
+    }
+    double entropy = 0.0;
+    for (uint32_t i = 0u; i < T; i++) {
+        double maxl = -1e300;
+        for (uint32_t j = 0u; j < T; j++) {
+            double dot = 0.0;
+            for (uint32_t d = 0u; d < D; d++)
+                dot += (double)u[(size_t)i * D + d] * (double)u[(size_t)j * D + d];
+            double logit = cfg->scale * dot +
+                           (double)bias[(size_t)modality[i] * M + modality[j]];
+            w[(size_t)i * T + j] = (float)logit;
+            if (j == 0u || logit > maxl) maxl = logit;
+        }
+        double sum = 0.0;
+        for (uint32_t j = 0u; j < T; j++) {
+            double e = exp((double)w[(size_t)i * T + j] - maxl);
+            w[(size_t)i * T + j] = (float)e;
+            sum += e;
+        }
+        for (uint32_t j = 0u; j < T; j++) w[(size_t)i * T + j] = (float)((double)w[(size_t)i * T + j] / sum);
+        /* Value path + softmax backward */
+        double s = 0.0;
+        for (uint32_t j = 0u; j < T; j++) {
+            double dw = 0.0;
+            for (uint32_t d = 0u; d < D; d++)
+                dw += (double)d_out[(size_t)i * D + d] * (double)u[(size_t)j * D + d];
+            dw_row[j] = dw;
+            s += (double)w[(size_t)i * T + j] * dw;
+        }
+        for (uint32_t j = 0u; j < T; j++) {
+            double wj = (double)w[(size_t)i * T + j];
+            if (wj > 1e-12) entropy -= wj * log(wj);
+            double dl = wj * (dw_row[j] - s);
+            size_t bidx = (size_t)modality[i] * M + modality[j];
+            if (d_bias) d_bias[bidx] += (float)dl;
+            for (uint32_t d = 0u; d < D; d++) {
+                du[(size_t)i * D + d] += cfg->scale * dl * (double)u[(size_t)j * D + d];
+                du[(size_t)j * D + d] += cfg->scale * dl * (double)u[(size_t)i * D + d];
+                du[(size_t)j * D + d] += wj * (double)d_out[(size_t)i * D + d];
+            }
+        }
+    }
+    if (d_x_ball) {
+        for (uint32_t i = 0u; i < T; i++) {
+            double alpha = 0.0, beta = 0.0;
+            float *utmp = (float *)malloc((size_t)D * sizeof(float));
+            if (!utmp) break;
+            omni_log0_point_jac(cfg->curvature, x_ball + (size_t)i * D, D, utmp, &alpha, &beta);
+            double xdu = 0.0;
+            for (uint32_t d = 0u; d < D; d++)
+                xdu += (double)x_ball[(size_t)i * D + d] * du[(size_t)i * D + d];
+            for (uint32_t d = 0u; d < D; d++) {
+                d_x_ball[(size_t)i * D + d] +=
+                    (float)(alpha * du[(size_t)i * D + d] +
+                            beta * (double)x_ball[(size_t)i * D + d] * xdu);
+            }
+            free(utmp);
+        }
+    }
+    free(u); free(w); free(du); free(dw_row);
+    return entropy / (double)T;
+}
+
+/* ---------- OMNI-080: Transfusion joint AR CE + Flow-Matching loss balancer ---------- */
+
+void wubu_transfusion_default_cfg(WuBuTransfusionCfg *cfg)
+{
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->lambda_ar   = 1.0;
+    cfg->lambda_flow = 1.0;
+    cfg->balance_ema = 0.9;
+    cfg->min_scale   = 0.1;
+    cfg->max_scale   = 10.0;
+}
+
+void wubu_transfusion_init(WuBuTransfusionBalancer *b, const WuBuTransfusionCfg *cfg)
+{
+    if (!b) return;
+    memset(b, 0, sizeof(*b));
+    if (cfg) b->cfg = *cfg;
+}
+
+double wubu_omni_transfusion_loss_balance(WuBuTransfusionBalancer *b,
+                                          const WuBuOmniFlowHead *flow_head,
+                                          uint32_t n_tok, uint32_t vocab,
+                                          const float *logits, const uint32_t *targets,
+                                          const float *f_x0, const float *f_x1,
+                                          double f_t, const float *f_h,
+                                          float *grad_logits,
+                                          float *grad_f_x0, float *grad_f_x1, float *grad_f_h,
+                                          double *ce_out, double *flow_out)
+{
+    if (!b || !flow_head || !logits || !targets || n_tok == 0u || vocab == 0u) return 0.0;
+    double ce = 0.0;
+    for (uint32_t t = 0u; t < n_tok; t++) {
+        const float *lt = logits + (size_t)t * vocab;
+        double mx = (double)lt[0];
+        for (uint32_t v = 1u; v < vocab; v++)
+            if ((double)lt[v] > mx) mx = (double)lt[v];
+        double sum = 0.0;
+        for (uint32_t v = 0u; v < vocab; v++) sum += exp((double)lt[v] - mx);
+        uint32_t tgt = targets[t];
+        if (tgt >= vocab) tgt = vocab - 1u;
+        double logp = ((double)lt[tgt] - mx) - log(sum);
+        ce += -logp;
+        if (grad_logits) {
+            for (uint32_t v = 0u; v < vocab; v++) {
+                double p = exp((double)lt[v] - mx) / sum;
+                grad_logits[(size_t)t * vocab + v] +=
+                    (float)((p - ((v == tgt) ? 1.0 : 0.0)) / (double)n_tok);
+            }
+        }
+    }
+    ce /= (double)n_tok;
+
+    uint32_t P = flow_head->cfg.patch_dim, D = flow_head->cfg.d_model;
+    float *tx0 = (float *)calloc(P, sizeof(float));
+    float *tx1 = (float *)calloc(P, sizeof(float));
+    float *th  = (float *)calloc(D, sizeof(float));
+    double flow = 0.0;
+    if (tx0 && tx1 && th) {
+        flow = wubu_omni_flow_loss_grad(flow_head, f_x0, f_x1, f_t, f_h, tx0, tx1, th);
+    }
+    free(tx0); free(tx1); free(th);
+
+    double cfg_ema = b->cfg.balance_ema;
+    if (b->ce_ema <= 0.0 || b->flow_ema <= 0.0) {
+        b->ce_ema = ce;
+        b->flow_ema = flow;
+    } else if (cfg_ema < 1.0 && cfg_ema >= 0.0) {
+        b->ce_ema = cfg_ema * b->ce_ema + (1.0 - cfg_ema) * ce;
+        b->flow_ema = cfg_ema * b->flow_ema + (1.0 - cfg_ema) * flow;
+    }
+    double ratio = (b->flow_ema > 1e-12) ? (b->ce_ema / b->flow_ema) : 1.0;
+    double wf = b->cfg.lambda_flow * ratio;
+    double lo = b->cfg.min_scale * b->cfg.lambda_flow;
+    double hi = b->cfg.max_scale * b->cfg.lambda_flow;
+    if (wf < lo) wf = lo;
+    if (wf > hi) wf = hi;
+    b->w_ar = b->cfg.lambda_ar;
+    b->w_flow = wf;
+
+    double total = b->w_ar * ce + b->w_flow * flow;
+    if (grad_logits) {
+        for (size_t i = 0u; i < (size_t)n_tok * vocab; i++)
+            grad_logits[i] = (float)((double)grad_logits[i] * b->w_ar);
+    }
+    /* Recompute flow grads so they can be scaled by w_flow */
+    if (grad_f_x0 || grad_f_x1 || grad_f_h) {
+        float *gx0 = (float *)calloc(P, sizeof(float));
+        float *gx1 = (float *)calloc(P, sizeof(float));
+        float *gh  = (float *)calloc(D, sizeof(float));
+        if (gx0 && gx1 && gh) {
+            wubu_omni_flow_loss_grad(flow_head, f_x0, f_x1, f_t, f_h, gx0, gx1, gh);
+            for (uint32_t i = 0u; i < P; i++) {
+                if (grad_f_x0) grad_f_x0[i] += (float)(b->w_flow * (double)gx0[i]);
+                if (grad_f_x1) grad_f_x1[i] += (float)(b->w_flow * (double)gx1[i]);
+            }
+            for (uint32_t i = 0u; i < D; i++) {
+                if (grad_f_h) grad_f_h[i] += (float)(b->w_flow * (double)gh[i]);
+            }
+        }
+        free(gx0); free(gx1); free(gh);
+    }
+    if (ce_out) *ce_out = ce;
+    if (flow_out) *flow_out = flow;
+    return total;
+}
+
+/* ---------- OMNI-111: Mixed-precision f16 / int8 register packing ---------- */
+
+int wubu_omni_pack_f16(WuBuOmniPackF16 *p, const float *w, size_t rows, size_t cols)
+{
+    if (!p || !w || rows == 0u || cols == 0u) return -1;
+    memset(p, 0, sizeof(*p));
+    p->rows = rows;
+    p->cols = cols;
+    size_t n = rows * cols;
+    p->f16 = (uint16_t *)malloc(n * sizeof(uint16_t));
+    p->row_scales = (float *)calloc(rows, sizeof(float));
+    if (!p->f16 || !p->row_scales) {
+        free(p->f16);
+        free(p->row_scales);
+        memset(p, 0, sizeof(*p));
+        return -1;
+    }
+    for (size_t i = 0u; i < n; i++) p->f16[i] = wubu_f32_to_f16(w[i]);
+    return 0;
+}
+
+void wubu_omni_pack_f16_free(WuBuOmniPackF16 *p)
+{
+    if (!p) return;
+    free(p->f16);
+    free(p->row_scales);
+    memset(p, 0, sizeof(*p));
+}
+
+void wubu_omni_pack_f16_matvec(const WuBuOmniPackF16 *p, const float *x, float *y)
+{
+    if (!p || !p->f16 || !x || !y) return;
+    for (size_t r = 0u; r < p->rows; r++) {
+        const uint16_t *row = p->f16 + r * p->cols;
+        double acc = 0.0;
+        for (size_t c = 0u; c < p->cols; c++) {
+            acc += (double)wubu_f16_to_f32(row[c]) * (double)x[c];
+        }
+        y[r] = (float)acc;
+    }
+}
+
+int wubu_omni_pack_int8(WuBuOmniPackInt8 *p, const float *w, size_t rows, size_t cols)
+{
+    if (!p || !w || rows == 0u || cols == 0u) return -1;
+    memset(p, 0, sizeof(*p));
+    p->rows = rows;
+    p->cols = cols;
+    size_t n = rows * cols;
+    p->q = (int8_t *)malloc(n * sizeof(int8_t));
+    p->row_scales = (float *)calloc(rows, sizeof(float));
+    if (!p->q || !p->row_scales) {
+        free(p->q);
+        free(p->row_scales);
+        memset(p, 0, sizeof(*p));
+        return -1;
+    }
+    for (size_t r = 0u; r < rows; r++) {
+        const float *row = w + r * cols;
+        double max_abs = 0.0;
+        for (size_t c = 0u; c < cols; c++) {
+            double a = fabs((double)row[c]);
+            if (a > max_abs) max_abs = a;
+        }
+        double scale = (max_abs > 1e-12) ? (max_abs / 127.0) : 1.0;
+        p->row_scales[r] = (float)scale;
+        for (size_t c = 0u; c < cols; c++) {
+            long v = lrint((double)row[c] / scale);
+            if (v > 127L) v = 127L;
+            if (v < -127L) v = -127L;
+            p->q[r * cols + c] = (int8_t)v;
+        }
+    }
+    return 0;
+}
+
+void wubu_omni_pack_int8_free(WuBuOmniPackInt8 *p)
+{
+    if (!p) return;
+    free(p->q);
+    free(p->row_scales);
+    memset(p, 0, sizeof(*p));
+}
+
+void wubu_omni_pack_int8_matvec(const WuBuOmniPackInt8 *p, const float *x, float *y)
+{
+    if (!p || !p->q || !x || !y) return;
+    for (size_t r = 0u; r < p->rows; r++) {
+        const int8_t *row = p->q + r * p->cols;
+        double acc = 0.0;
+        for (size_t c = 0u; c < p->cols; c++) acc += (double)row[c] * (double)x[c];
+        y[r] = (float)(acc * (double)p->row_scales[r]);
+    }
+}
+
+/* ---------- OMNI-112: Zero-copy mmap media & Zephyr-tile ring buffer ---------- */
+
+int wubu_omni_mmap_open(WuBuOmniMmap *m, const char *path)
+{
+    if (!m || !path) return -1;
+    memset(m, 0, sizeof(*m));
+    m->fd = -1;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+        close(fd);
+        return -1;
+    }
+    size_t sz = (size_t)st.st_size;
+    void *mp = mmap(NULL, sz, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (mp == MAP_FAILED) {
+        close(fd);
+        return -1;
+    }
+    m->fd = fd;
+    m->map = mp;
+    m->size = sz;
+    m->data = (const uint8_t *)mp;
+    return 0;
+}
+
+void wubu_omni_mmap_close(WuBuOmniMmap *m)
+{
+    if (!m) return;
+    if (m->map && m->map != MAP_FAILED && m->size > 0u) munmap(m->map, m->size);
+    if (m->fd >= 0) close(m->fd);
+    memset(m, 0, sizeof(*m));
+    m->fd = -1;
+}
+
+int wubu_zephyr_ring_init(WuBuZephyrRing *ring, uint32_t res, uint32_t capacity)
+{
+    if (!ring || res == 0u || capacity == 0u) return -1;
+    memset(ring, 0, sizeof(*ring));
+    ring->res = res;
+    ring->tile_bytes = res * res * 3u;
+    ring->capacity = capacity;
+    ring->storage = (uint8_t *)calloc((size_t)capacity * ring->tile_bytes, 1u);
+    ring->valid = (uint8_t *)calloc(capacity, 1u);
+    if (!ring->storage || !ring->valid) {
+        wubu_zephyr_ring_free(ring);
+        return -1;
+    }
+    return 0;
+}
+
+void wubu_zephyr_ring_free(WuBuZephyrRing *ring)
+{
+    if (!ring) return;
+    free(ring->storage);
+    free(ring->valid);
+    memset(ring, 0, sizeof(*ring));
+}
+
+uint8_t *wubu_zephyr_ring_begin_write(WuBuZephyrRing *ring)
+{
+    if (!ring || !ring->storage) return NULL;
+    uint32_t slot;
+    if (ring->count == ring->capacity) slot = ring->head; /* overwrite oldest */
+    else slot = (ring->head + ring->count) % ring->capacity;
+    return ring->storage + (size_t)slot * ring->tile_bytes;
+}
+
+void wubu_zephyr_ring_commit(WuBuZephyrRing *ring)
+{
+    if (!ring || !ring->storage) return;
+    uint32_t slot;
+    if (ring->count == ring->capacity) {
+        slot = ring->head;
+        ring->head = (ring->head + 1u) % ring->capacity;
+    } else {
+        slot = (ring->head + ring->count) % ring->capacity;
+        ring->count++;
+    }
+    ring->valid[slot] = 1u;
+}
+
+const uint8_t *wubu_zephyr_ring_peek(const WuBuZephyrRing *ring, uint32_t age)
+{
+    if (!ring || !ring->storage || age >= ring->count) return NULL;
+    uint32_t slot = (ring->head + ring->count - 1u - age) % ring->capacity;
+    return ring->storage + (size_t)slot * ring->tile_bytes;
+}
+
+/* ---------- OMNI-114: Activation checkpointing / rematerialization ---------- */
+
+void wubu_omni_act_ckpt_default_cfg(WuBuOmniActCkptCfg *cfg, uint32_t d_model, uint32_t hidden)
+{
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->d_model = d_model;
+    cfg->hidden  = hidden;
+    cfg->seg_len = 4u;
+    cfg->seed    = 0xAC7C0EULL;
+}
+
+int wubu_omni_act_ckpt_init(WuBuOmniActCkpt *ck, const WuBuOmniActCkptCfg *cfg)
+{
+    if (!ck || !cfg || cfg->d_model == 0u || cfg->hidden == 0u) return -1;
+    memset(ck, 0, sizeof(*ck));
+    ck->cfg = *cfg;
+    ck->w1 = (float *)malloc((size_t)cfg->hidden * cfg->d_model * sizeof(float));
+    ck->b1 = (float *)calloc(cfg->hidden, sizeof(float));
+    ck->w2 = (float *)malloc((size_t)cfg->d_model * cfg->hidden * sizeof(float));
+    ck->b2 = (float *)calloc(cfg->d_model, sizeof(float));
+    if (!ck->w1 || !ck->b1 || !ck->w2 || !ck->b2) {
+        wubu_omni_act_ckpt_free(ck);
+        return -1;
+    }
+    uint64_t st = cfg->seed ? cfg->seed : 0x9E3779B97F4A7C15ULL;
+    double s1 = 1.0 / sqrt((double)cfg->d_model);
+    double s2 = 1.0 / sqrt((double)cfg->hidden);
+    for (size_t i = 0u; i < (size_t)cfg->hidden * cfg->d_model; i++)
+        ck->w1[i] = omni_rand_uniform(&st, (float)(-s1), (float)s1);
+    for (size_t i = 0u; i < (size_t)cfg->d_model * cfg->hidden; i++)
+        ck->w2[i] = omni_rand_uniform(&st, (float)(-s2), (float)s2);
+    return 0;
+}
+
+void wubu_omni_act_ckpt_free(WuBuOmniActCkpt *ck)
+{
+    if (!ck) return;
+    free(ck->w1);
+    free(ck->b1);
+    free(ck->w2);
+    free(ck->b2);
+    memset(ck, 0, sizeof(*ck));
+}
+
+static void omni_act_ckpt_token_fwd(const WuBuOmniActCkpt *ck, const float *x_tok,
+                                    float *h_out, float *y_tok)
+{
+    uint32_t D = ck->cfg.d_model, Hh = ck->cfg.hidden;
+    for (uint32_t i = 0u; i < Hh; i++) {
+        double acc = (double)ck->b1[i];
+        const float *row = ck->w1 + (size_t)i * D;
+        for (uint32_t j = 0u; j < D; j++) acc += (double)row[j] * (double)x_tok[j];
+        h_out[i] = (float)tanh(acc);
+    }
+    for (uint32_t i = 0u; i < D; i++) {
+        double acc = (double)ck->b2[i];
+        const float *row = ck->w2 + (size_t)i * Hh;
+        for (uint32_t j = 0u; j < Hh; j++) acc += (double)row[j] * (double)h_out[j];
+        if (y_tok) y_tok[i] = (float)acc;
+    }
+}
+
+int wubu_omni_act_ckpt_forward_ref(const WuBuOmniActCkpt *ck, uint32_t T,
+                                   const float *x, float *y)
+{
+    if (!ck || !x || !y) return -1;
+    uint32_t D = ck->cfg.d_model, Hh = ck->cfg.hidden;
+    float *h = (float *)malloc((size_t)Hh * sizeof(float));
+    if (!h) return -1;
+    for (uint32_t t = 0u; t < T; t++) {
+        omni_act_ckpt_token_fwd(ck, x + (size_t)t * D, h, y + (size_t)t * D);
+    }
+    free(h);
+    return 0;
+}
+
+static void omni_act_ckpt_token_bwd(const WuBuOmniActCkpt *ck, const float *x_tok,
+                                    const float *h_tok, const float *dy_tok,
+                                    float *dx_tok, float *dw1, float *db1,
+                                    float *dw2, float *db2)
+{
+    uint32_t D = ck->cfg.d_model, Hh = ck->cfg.hidden;
+    double *dh = (double *)calloc(Hh, sizeof(double));
+    if (!dh) return;
+    for (uint32_t i = 0u; i < D; i++) {
+        double g = (double)dy_tok[i];
+        db2[i] += (float)g;
+        const float *row = ck->w2 + (size_t)i * Hh;
+        for (uint32_t j = 0u; j < Hh; j++) {
+            dw2[(size_t)i * Hh + j] += (float)(g * (double)h_tok[j]);
+            dh[j] += g * (double)row[j];
+        }
+    }
+    for (uint32_t i = 0u; i < Hh; i++) {
+        double da = dh[i] * (1.0 - (double)h_tok[i] * (double)h_tok[i]);
+        db1[i] += (float)da;
+        const float *row = ck->w1 + (size_t)i * D;
+        for (uint32_t j = 0u; j < D; j++) {
+            dw1[(size_t)i * D + j] += (float)(da * (double)x_tok[j]);
+            dx_tok[j] += (float)(da * (double)row[j]);
+        }
+    }
+    free(dh);
+}
+
+int wubu_omni_act_ckpt_backward_ref(const WuBuOmniActCkpt *ck, uint32_t T,
+                                    const float *x, const float *dy,
+                                    float *dx, float *dw1, float *db1,
+                                    float *dw2, float *db2)
+{
+    if (!ck || !x || !dy) return -1;
+    uint32_t D = ck->cfg.d_model, Hh = ck->cfg.hidden;
+    float *h = (float *)malloc((size_t)Hh * sizeof(float));
+    if (!h) return -1;
+    if (dx) memset(dx, 0, (size_t)T * D * sizeof(float));
+    for (uint32_t t = 0u; t < T; t++) {
+        omni_act_ckpt_token_fwd(ck, x + (size_t)t * D, h, NULL);
+        omni_act_ckpt_token_bwd(ck, x + (size_t)t * D, h, dy + (size_t)t * D,
+                                dx ? dx + (size_t)t * D : NULL, dw1, db1, dw2, db2);
+    }
+    free(h);
+    return 0;
+}
+
+int wubu_omni_act_ckpt_forward_remat(const WuBuOmniActCkpt *ck, uint32_t T,
+                                     const float *x, float *y,
+                                     WuBuOmniActCkptTape *tape)
+{
+    if (!ck || !x || !y || !tape) return -1;
+    uint32_t D = ck->cfg.d_model, Hh = ck->cfg.hidden;
+    uint32_t seg_len = ck->cfg.seg_len ? ck->cfg.seg_len : T;
+    uint32_t n_seg = (T + seg_len - 1u) / seg_len;
+    memset(tape, 0, sizeof(*tape));
+    tape->seg_len = seg_len;
+    tape->n_seg = n_seg;
+    tape->total_tokens = T;
+    tape->d_model = D;
+    tape->seg_in = (float *)calloc((size_t)n_seg * seg_len * D, sizeof(float));
+    tape->seg_tokens = (uint32_t *)calloc(n_seg, sizeof(uint32_t));
+    if (!tape->seg_in || !tape->seg_tokens) {
+        wubu_omni_act_ckpt_tape_free(tape);
+        return -1;
+    }
+    float *h = (float *)malloc((size_t)Hh * sizeof(float));
+    if (!h) { wubu_omni_act_ckpt_tape_free(tape); return -1; }
+    for (uint32_t s = 0u; s < n_seg; s++) {
+        uint32_t t0 = s * seg_len;
+        uint32_t t1 = t0 + seg_len;
+        if (t1 > T) t1 = T;
+        uint32_t cnt = t1 - t0;
+        tape->seg_tokens[s] = cnt;
+        memcpy(tape->seg_in + (size_t)s * seg_len * D,
+               x + (size_t)t0 * D, (size_t)cnt * D * sizeof(float));
+        for (uint32_t k = 0u; k < cnt; k++) {
+            omni_act_ckpt_token_fwd(ck, x + (size_t)(t0 + k) * D, h,
+                                    y + (size_t)(t0 + k) * D);
+        }
+    }
+    free(h);
+    return 0;
+}
+
+int wubu_omni_act_ckpt_backward_remat(const WuBuOmniActCkpt *ck,
+                                      const WuBuOmniActCkptTape *tape,
+                                      const float *dy,
+                                      float *dx, float *dw1, float *db1,
+                                      float *dw2, float *db2)
+{
+    if (!ck || !tape || !dy || !tape->seg_in || !tape->seg_tokens) return -1;
+    uint32_t D = tape->d_model, Hh = ck->cfg.hidden;
+    if (dx) memset(dx, 0, (size_t)tape->total_tokens * D * sizeof(float));
+    float *h = (float *)malloc((size_t)Hh * sizeof(float));
+    if (!h) return -1;
+    for (uint32_t s = 0u; s < tape->n_seg; s++) {
+        uint32_t cnt = tape->seg_tokens[s];
+        const float *seg_x = tape->seg_in + (size_t)s * tape->seg_len * D;
+        uint32_t t0 = s * tape->seg_len;
+        for (uint32_t k = 0u; k < cnt; k++) {
+            const float *xk = seg_x + (size_t)k * D;
+            omni_act_ckpt_token_fwd(ck, xk, h, NULL);
+            omni_act_ckpt_token_bwd(ck, xk, h, dy + (size_t)(t0 + k) * D,
+                                    dx ? dx + (size_t)(t0 + k) * D : NULL,
+                                    dw1, db1, dw2, db2);
+        }
+    }
+    free(h);
+    return 0;
+}
+
+void wubu_omni_act_ckpt_tape_free(WuBuOmniActCkptTape *tape)
+{
+    if (!tape) return;
+    free(tape->seg_in);
+    free(tape->seg_tokens);
+    memset(tape, 0, sizeof(*tape));
+}
+
+/* ---------- OMNI-122: WuBuZephyr EBU SQAM audio fidelity & phase gate ---------- */
+
+void wubu_audio_quality_default_cfg(WuBuAudioQualityCfg *cfg)
+{
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->min_snr_db          = 15.0;
+    cfg->min_phase_coherence = 0.8;
+    cfg->max_clip_fraction   = 0.01;
+    cfg->min_spectral_corr   = 0.8;
+}
+
+int wubu_audio_quality_eval(const WuBuAudioQualityCfg *cfg,
+                            const float *ref, const float *rec, size_t n,
+                            WuBuAudioQualityReport *out)
+{
+    if (!cfg || !ref || !rec || !out || n == 0u) return -1;
+    memset(out, 0, sizeof(*out));
+    double sig = 0.0, noise = 0.0;
+    size_t clips = 0u;
+    for (size_t i = 0u; i < n; i++) {
+        double r = (double)ref[i], c = (double)rec[i];
+        sig += r * r;
+        double e = r - c;
+        noise += e * e;
+        if (fabs(c) >= 0.999) clips++;
+    }
+    if (noise <= 1e-20) out->snr_db = 120.0;
+    else if (sig <= 1e-20) out->snr_db = -120.0;
+    else out->snr_db = 10.0 * log10(sig / noise);
+    out->clip_fraction = (double)clips / (double)n;
+
+    uint32_t nfft = 1u;
+    while (nfft * 2u <= n && nfft < 1024u) nfft *= 2u;
+    if (nfft < 8u) {
+        out->phase_coherence = 1.0;
+        out->spectral_corr = 1.0;
+    } else {
+        uint32_t n_frames = (uint32_t)(n / nfft);
+        if (n_frames > 64u) n_frames = 64u;
+        float *re_a = (float *)malloc(nfft * sizeof(float));
+        float *im_a = (float *)malloc(nfft * sizeof(float));
+        float *re_b = (float *)malloc(nfft * sizeof(float));
+        float *im_b = (float *)malloc(nfft * sizeof(float));
+        double *win = (double *)malloc(nfft * sizeof(double));
+        if (!re_a || !im_a || !re_b || !im_b || !win) {
+            free(re_a); free(im_a); free(re_b); free(im_b); free(win);
+            return -1;
+        }
+        for (uint32_t i = 0u; i < nfft; i++) {
+            win[i] = 0.5 * (1.0 - cos(2.0 * WUBU_OMNI_PI * (double)i / (double)(nfft - 1u)));
+        }
+        double ph_num = 0.0, ph_den = 0.0;
+        double mag_dot = 0.0, mag_a = 0.0, mag_b = 0.0;
+        for (uint32_t f = 0u; f < n_frames; f++) {
+            size_t off = (size_t)f * nfft;
+            for (uint32_t i = 0u; i < nfft; i++) {
+                re_a[i] = (float)(win[i] * (double)ref[off + i]);
+                im_a[i] = 0.0f;
+                re_b[i] = (float)(win[i] * (double)rec[off + i]);
+                im_b[i] = 0.0f;
+            }
+            wubu_zephyr_fft(re_a, im_a, nfft, 0);
+            wubu_zephyr_fft(re_b, im_b, nfft, 0);
+            for (uint32_t k = 1u; k <= nfft / 2u; k++) {
+                double ma = hypot((double)re_a[k], (double)im_a[k]);
+                double mb = hypot((double)re_b[k], (double)im_b[k]);
+                double pa = atan2((double)im_a[k], (double)re_a[k]);
+                double pb = atan2((double)im_b[k], (double)re_b[k]);
+                ph_num += ma * mb * cos(pa - pb);
+                ph_den += ma * mb;
+                mag_dot += ma * mb;
+                mag_a += ma * ma;
+                mag_b += mb * mb;
+            }
+        }
+        out->phase_coherence = (ph_den > 0.0) ? (ph_num / ph_den) : 1.0;
+        out->spectral_corr = (mag_a > 0.0 && mag_b > 0.0)
+                                 ? (mag_dot / sqrt(mag_a * mag_b)) : 1.0;
+        free(re_a); free(im_a); free(re_b); free(im_b); free(win);
+    }
+    out->passed = (out->snr_db >= cfg->min_snr_db) &&
+                  (out->phase_coherence >= cfg->min_phase_coherence) &&
+                  (out->clip_fraction <= cfg->max_clip_fraction) &&
+                  (out->spectral_corr >= cfg->min_spectral_corr);
+    return 0;
+}
+
+/* ---------- OMNI-125: Cross-modal hyperbolic retrieval & entailment ---------- */
+
+void wubu_retrieval_default_cfg(WuBuRetrievalCfg *cfg)
+{
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->min_r_at_1          = 0.5;
+    cfg->min_entailment_acc  = 0.5;
+    cfg->curvature           = 1.0;
+}
+
+int wubu_omni_hyperbolic_retrieval_eval(const WuBuRetrievalCfg *cfg,
+                                        uint32_t n_queries, uint32_t n_candidates,
+                                        uint32_t dim,
+                                        const float *queries, const float *candidates,
+                                        const uint32_t *gold_idx,
+                                        WuBuRetrievalReport *out)
+{
+    if (!cfg || !queries || !candidates || !gold_idx || !out ||
+        n_queries == 0u || n_candidates == 0u || dim == 0u) return -1;
+    memset(out, 0, sizeof(*out));
+    uint32_t hits1 = 0u, hits5 = 0u;
+    double mrr = 0.0;
+    float *dist = (float *)malloc((size_t)n_candidates * sizeof(float));
+    uint32_t *order = (uint32_t *)malloc((size_t)n_candidates * sizeof(uint32_t));
+    if (!dist || !order) { free(dist); free(order); return -1; }
+    for (uint32_t q = 0u; q < n_queries; q++) {
+        const float *qv = queries + (size_t)q * dim;
+        for (uint32_t c = 0u; c < n_candidates; c++) {
+            dist[c] = (float)omni_poincare_dist_ball(cfg->curvature, qv,
+                                                     candidates + (size_t)c * dim, dim);
+            order[c] = c;
+        }
+        /* Selection sort by ascending distance to find gold rank */
+        uint32_t gold = gold_idx[q];
+        uint32_t gold_rank = n_candidates;
+        for (uint32_t i = 0u; i < n_candidates; i++) {
+            uint32_t best = i;
+            for (uint32_t j = i + 1u; j < n_candidates; j++)
+                if (dist[order[j]] < dist[order[best]]) best = j;
+            uint32_t tmp = order[i]; order[i] = order[best]; order[best] = tmp;
+            if (order[i] == gold) { gold_rank = i + 1u; break; }
+        }
+        if (gold_rank == 1u) hits1++;
+        if (gold_rank <= 5u) hits5++;
+        mrr += 1.0 / (double)gold_rank;
+    }
+    out->r_at_1 = (double)hits1 / (double)n_queries;
+    out->r_at_5 = (double)hits5 / (double)n_queries;
+    out->mrr = mrr / (double)n_queries;
+    out->n_queries = n_queries;
+    out->n_candidates = n_candidates;
+    /* Chi-square goodness-of-fit vs uniform chance retrieval (dof = 1) */
+    double expected = (double)n_queries / (double)n_candidates;
+    double observed = (double)hits1;
+    double chi2 = 0.0;
+    if (expected > 1e-9 && (double)n_queries - expected > 1e-9) {
+        double d1 = observed - expected;
+        chi2 = (d1 * d1) / expected +
+               (((double)n_queries - observed) - ((double)n_queries - expected)) *
+               (((double)n_queries - observed) - ((double)n_queries - expected)) /
+               ((double)n_queries - expected);
+    }
+    out->chi2_stat = chi2;
+    out->chi2_pvalue = erfc(sqrt(chi2 / 2.0));
+    out->entailment_accuracy = 0.0;
+    out->passed = (out->r_at_1 >= cfg->min_r_at_1);
+    free(dist);
+    free(order);
+    return 0;
+}
+
+int wubu_omni_taxonomy_entailment_eval(uint32_t n_pairs, uint32_t dim, double curvature,
+                                       const float *parents, const float *children,
+                                       double *accuracy_out)
+{
+    if (!parents || !children || !accuracy_out || n_pairs == 0u || dim == 0u) return -1;
+    double c2 = curvature > 0.0 ? curvature : 1.0;
+    uint32_t ok = 0u;
+    for (uint32_t i = 0u; i < n_pairs; i++) {
+        double np = 0.0, nc = 0.0;
+        const float *p = parents + (size_t)i * dim;
+        const float *q = children + (size_t)i * dim;
+        for (uint32_t d = 0u; d < dim; d++) {
+            np += (double)p[d] * (double)p[d];
+            nc += (double)q[d] * (double)q[d];
+        }
+        double rho_p = sqrt(c2 * np);
+        double rho_c = sqrt(c2 * nc);
+        if (rho_c > rho_p) ok++;
+    }
+    *accuracy_out = (double)ok / (double)n_pairs;
+    return 0;
+}
+
+/* ---------- OMNI-126: GUI / DOM screen-understanding action token stream ---------- */
+
+void wubu_gui_action_default_cfg(WuBuGuiActionCfg *cfg, uint32_t viewport_w, uint32_t viewport_h)
+{
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->coord_bins  = 64u;
+    cfg->viewport_w  = viewport_w ? viewport_w : 1920u;
+    cfg->viewport_h  = viewport_h ? viewport_h : 1080u;
+    cfg->max_text_len = 64u;
+}
+
+int wubu_gui_action_encode_stream(const WuBuGuiActionCfg *cfg, const WuBuGuiAction *act,
+                                  uint32_t span_id, uint32_t item_id, int32_t t,
+                                  WuBuOmniStream *stream)
+{
+    if (!cfg || !act || !stream) return -1;
+    if (act->kind < WUBU_ACT_CLICK || act->kind > WUBU_ACT_CLOSE) return -1;
+    WuBuOmniCoord coord = { t, 0, 0 };
+    uint32_t kind_tok = WUBU_GUI_ACTION_TOKEN_BASE + (uint32_t)act->kind;
+    if (wubu_omni_stream_push_discrete(stream, WUBU_MOD_ACTION, span_id, item_id,
+                                       kind_tok, coord) != 0) return -1;
+    uint32_t bins = cfg->coord_bins > 1u ? cfg->coord_bins : 2u;
+    double xn = omni_clampd((double)act->x_norm, 0.0, 1.0);
+    double yn = omni_clampd((double)act->y_norm, 0.0, 1.0);
+    double qx = round(xn * (double)(bins - 1u)) / (double)(bins - 1u);
+    double qy = round(yn * (double)(bins - 1u)) / (double)(bins - 1u);
+    uint32_t tlen = 0u;
+    if (act->kind == WUBU_ACT_TYPE) {
+        uint32_t lim = cfg->max_text_len ? cfg->max_text_len : 63u;
+        if (lim > 63u) lim = 63u;
+        while (tlen < lim && act->text[tlen] != '\0') tlen++;
+    }
+    float vec[6];
+    vec[0] = (float)qx;
+    vec[1] = (float)qy;
+    vec[2] = (float)act->dx;
+    vec[3] = (float)act->dy;
+    vec[4] = (float)act->key_code;
+    vec[5] = (float)tlen;
+    if (wubu_omni_stream_push_continuous(stream, WUBU_MOD_ACTION, span_id, item_id,
+                                         vec, 6u, coord) != 0) return -1;
+    for (uint32_t i = 0u; i < tlen; i++) {
+        WuBuOmniCoord tc = { t, 1, (int32_t)i };
+        if (wubu_omni_stream_push_discrete(stream, WUBU_MOD_TEXT, span_id, item_id,
+                                           (uint32_t)(unsigned char)act->text[i], tc) != 0)
+            return -1;
+    }
+    return 0;
+}
+
+int wubu_gui_action_decode_stream(const WuBuOmniStream *stream, uint32_t tok_index,
+                                  WuBuGuiAction *act_out)
+{
+    if (!stream || !act_out || (size_t)tok_index >= stream->len) return -1;
+    const WuBuOmniToken *k = &stream->tokens[tok_index];
+    if (k->modality != WUBU_MOD_ACTION) return -1;
+    if (k->discrete_id <= WUBU_GUI_ACTION_TOKEN_BASE ||
+        k->discrete_id > WUBU_GUI_ACTION_TOKEN_BASE + 5u) return -1;
+    if ((size_t)tok_index + 1u >= stream->len) return -1;
+    const WuBuOmniToken *cv = &stream->tokens[tok_index + 1u];
+    if (!cv->continuous || cv->continuous_dim < 6u) return -1;
+    memset(act_out, 0, sizeof(*act_out));
+    act_out->kind = (WuBuGuiActionKind)(k->discrete_id - WUBU_GUI_ACTION_TOKEN_BASE);
+    act_out->x_norm = cv->continuous[0];
+    act_out->y_norm = cv->continuous[1];
+    act_out->dx = (int32_t)lrintf(cv->continuous[2]);
+    act_out->dy = (int32_t)lrintf(cv->continuous[3]);
+    act_out->key_code = (uint32_t)lrintf(cv->continuous[4]);
+    uint32_t tlen = (uint32_t)lrintf(cv->continuous[5]);
+    if (tlen > 63u) tlen = 63u;
+    for (uint32_t i = 0u; i < tlen; i++) {
+        size_t idx = (size_t)tok_index + 2u + i;
+        if (idx >= stream->len) return -1;
+        act_out->text[i] = (char)(stream->tokens[idx].discrete_id & 0xFFu);
+    }
+    act_out->text[tlen] = '\0';
+    return 0;
+}
+
+/* ---------- OMNI-128: Structured tool-call / code-exec / sensor framing ---------- */
+
+void wubu_tool_frame_init(WuBuToolFrame *f)
+{
+    if (!f) return;
+    memset(f, 0, sizeof(*f));
+}
+
+void wubu_tool_frame_free(WuBuToolFrame *f)
+{
+    if (!f) return;
+    free(f->payload);
+    memset(f, 0, sizeof(*f));
+}
+
+int wubu_tool_frame_encode(const WuBuToolFrame *f, uint8_t *out, size_t out_cap, size_t *written)
+{
+    if (!f || !out) return -1;
+    size_t name_len = 0u;
+    while (name_len < sizeof(f->name) && f->name[name_len] != '\0') name_len++;
+    if (name_len > 63u) name_len = 63u;
+    uint32_t n_sens = f->hdr.n_sensors;
+    if (n_sens > 16u) return -1;
+    uint32_t pay_len = f->hdr.payload_len;
+    size_t need = 32u + name_len + (size_t)n_sens * 4u + pay_len;
+    if (out_cap < need) return -1;
+    put_u32_le(out + 0, WUBU_TOOL_FRAME_MAGIC);
+    put_u32_le(out + 4, f->hdr.kind);
+    put_u32_le(out + 8, f->hdr.seq);
+    put_u32_le(out + 12, (uint32_t)name_len);
+    put_u32_le(out + 16, pay_len);
+    put_u32_le(out + 20, n_sens);
+    memcpy(out + 24, &f->hdr.timestamp_s, sizeof(double));
+    size_t o = 32u;
+    if (name_len > 0u) { memcpy(out + o, f->name, name_len); o += name_len; }
+    for (uint32_t i = 0u; i < n_sens; i++) {
+        float sv = f->sensors[i];
+        memcpy(out + o, &sv, sizeof(float));
+        o += sizeof(float);
+    }
+    if (pay_len > 0u && f->payload) { memcpy(out + o, f->payload, pay_len); o += pay_len; }
+    if (written) *written = o;
+    return 0;
+}
+
+int wubu_tool_frame_decode(const uint8_t *buf, size_t len, WuBuToolFrame *out)
+{
+    if (!buf || !out || len < 32u) return -1;
+    if (get_u32_le(buf + 0) != WUBU_TOOL_FRAME_MAGIC) return -1;
+    uint32_t kind = get_u32_le(buf + 4);
+    uint32_t seq  = get_u32_le(buf + 8);
+    uint32_t name_len = get_u32_le(buf + 12);
+    uint32_t pay_len  = get_u32_le(buf + 16);
+    uint32_t n_sens   = get_u32_le(buf + 20);
+    double ts = 0.0;
+    memcpy(&ts, buf + 24, sizeof(double));
+    if (name_len > 63u || n_sens > 16u) return -1;
+    if (pay_len > 4096u) return -1;
+    size_t need = 32u + name_len + (size_t)n_sens * 4u + pay_len;
+    if (len < need) return -1;
+    wubu_tool_frame_init(out);
+    out->hdr.kind = kind;
+    out->hdr.seq = seq;
+    out->hdr.name_len = name_len;
+    out->hdr.payload_len = pay_len;
+    out->hdr.n_sensors = n_sens;
+    out->hdr.timestamp_s = ts;
+    size_t o = 32u;
+    if (name_len > 0u) { memcpy(out->name, buf + o, name_len); o += name_len; }
+    out->name[name_len] = '\0';
+    for (uint32_t i = 0u; i < n_sens; i++) {
+        float sv = 0.0f;
+        memcpy(&sv, buf + o, sizeof(float));
+        out->sensors[i] = sv;
+        o += sizeof(float);
+    }
+    if (pay_len > 0u) {
+        out->payload = (uint8_t *)malloc(pay_len);
+        if (!out->payload) return -1;
+        memcpy(out->payload, buf + o, pay_len);
+    }
+    return 0;
+}
+
+/* ---------- OMNI-129: Cross-modal hallucination & grounding regression gate ---------- */
+
+void wubu_grounding_default_cfg(WuBuGroundingCfg *cfg)
+{
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->min_f1 = 0.8;
+    cfg->max_hallucination_rate = 0.1;
+}
+
+int wubu_omni_grounding_eval(const WuBuGroundingCfg *cfg,
+                             const uint8_t *pred_yes, const uint8_t *label_yes,
+                             size_t n, WuBuGroundingReport *out)
+{
+    if (!cfg || !pred_yes || !label_yes || !out || n == 0u) return -1;
+    memset(out, 0, sizeof(*out));
+    size_t tp = 0u, fp = 0u, fn = 0u, tn = 0u;
+    for (size_t i = 0u; i < n; i++) {
+        uint8_t p = pred_yes[i] ? 1u : 0u;
+        uint8_t l = label_yes[i] ? 1u : 0u;
+        if (p && l) tp++;
+        else if (p && !l) fp++;
+        else if (!p && l) fn++;
+        else tn++;
+    }
+    out->precision = (tp + fp > 0u) ? (double)tp / (double)(tp + fp) : 1.0;
+    out->recall = (tp + fn > 0u) ? (double)tp / (double)(tp + fn) : 1.0;
+    double denom = out->precision + out->recall;
+    out->f1 = (denom > 0.0) ? (2.0 * out->precision * out->recall / denom) : 0.0;
+    out->hallucination_rate = (fp + tn > 0u) ? (double)fp / (double)(fp + tn) : 0.0;
+    out->yes_rate = (double)(tp + fp) / (double)n;
+    out->passed = (out->f1 >= cfg->min_f1) &&
+                  (out->hallucination_rate <= cfg->max_hallucination_rate);
     return 0;
 }

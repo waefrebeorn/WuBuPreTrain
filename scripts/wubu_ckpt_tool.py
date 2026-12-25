@@ -555,6 +555,252 @@ def run_ckpt_self_test() -> int:
     return 0
 
 
+OMNI_MAGIC = b"WUBUOMNI"
+OMNI_MODALITY_NAMES = {
+    0: "text",
+    1: "image",
+    2: "zephyr_audio",
+    3: "raw_audio",
+    4: "video",
+    5: "action",
+}
+OMNI_MODALITY_NS = {
+    0: "mod.text",
+    1: "mod.vision_zephyr",
+    2: "mod.vision_zephyr",
+    3: "mod.audio_rvq",
+    4: "mod.video",
+    5: "mod.action",
+}
+
+
+def _omni_modality_label(modality: int) -> str:
+    return OMNI_MODALITY_NAMES.get(int(modality), "omni")
+
+
+def _parse_omni_modality(spec) -> int:
+    if isinstance(spec, int):
+        return spec
+    text = str(spec).strip().lower()
+    if text.isdigit():
+        return int(text)
+    for mod, name in OMNI_MODALITY_NAMES.items():
+        if text == name or text == OMNI_MODALITY_NS.get(mod, ""):
+            return mod
+    raise ValueError(f"unknown Omni modality: {spec}")
+
+
+def parse_omni_bundle(path: str) -> dict:
+    """OMNI-110: Parse a modality-tagged WUBUOMNI bundle produced by wubu_omni_ckpt_save."""
+    if not os.path.isfile(path):
+        raise ValueError(f"omni bundle not found: {path}")
+    with open(path, "rb") as f:
+        buf = f.read()
+    if len(buf) < 16 or buf[:8] != OMNI_MAGIC:
+        raise ValueError(f"invalid Omni bundle magic: {path}")
+    meta_len, n_tensors = struct.unpack_from("<II", buf, 8)
+    off = 16
+    if off + meta_len > len(buf):
+        raise ValueError("truncated Omni bundle metadata")
+    meta = buf[off:off + meta_len].decode("utf-8", errors="replace")
+    off += meta_len
+    tensors = []
+    for i in range(n_tensors):
+        if off + 4 > len(buf):
+            raise ValueError(f"truncated tensor {i} name length")
+        name_len, = struct.unpack_from("<I", buf, off)
+        off += 4
+        if off + name_len > len(buf):
+            raise ValueError(f"truncated tensor {i} name")
+        name = buf[off:off + name_len].decode("utf-8", errors="replace")
+        off += name_len
+        if off + 32 > len(buf):
+            raise ValueError(f"truncated tensor {i} header")
+        modality, ndim = struct.unpack_from("<II", buf, off)
+        off += 8
+        shape = list(struct.unpack_from("<4I", buf, off))
+        off += 16
+        numel, = struct.unpack_from("<Q", buf, off)
+        off += 8
+        nbytes = numel * 4
+        if off + nbytes > len(buf):
+            raise ValueError(f"truncated tensor {i} payload")
+        data = array.array("f")
+        data.frombytes(buf[off:off + nbytes])
+        off += nbytes
+        tensors.append({
+            "name": name,
+            "modality": int(modality),
+            "modality_name": _omni_modality_label(modality),
+            "namespace": OMNI_MODALITY_NS.get(int(modality), "mod.omni"),
+            "ndim": int(ndim),
+            "shape": shape[:max(1, min(4, int(ndim)))],
+            "numel": int(numel),
+            "data": data,
+        })
+    return {"meta": meta, "tensors": tensors, "bytes": len(buf)}
+
+
+def write_omni_bundle(path: str, meta: str, tensors: list) -> None:
+    out = bytearray()
+    out += OMNI_MAGIC
+    meta_bytes = meta.encode("utf-8")
+    out += struct.pack("<II", len(meta_bytes), len(tensors))
+    out += meta_bytes
+    for t in tensors:
+        name_bytes = str(t["name"]).encode("utf-8")
+        out += struct.pack("<I", len(name_bytes)) + name_bytes
+        shape = list(t["shape"])
+        while len(shape) < 4:
+            shape.append(0)
+        data = t["data"]
+        if not isinstance(data, array.array):
+            data = array.array("f", list(data))
+        out += struct.pack("<II", int(t["modality"]), int(t.get("ndim", len(shape))))
+        out += struct.pack("<4I", *[int(x) for x in shape[:4]])
+        out += struct.pack("<Q", len(data))
+        out += data.tobytes()
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(out)
+
+
+def _omni_bundle_summary(bundle: dict) -> dict:
+    per_mod = {}
+    for t in bundle["tensors"]:
+        key = t["modality_name"]
+        per_mod[key] = per_mod.get(key, 0) + 1
+    return {
+        "meta": bundle["meta"],
+        "n_tensors": len(bundle["tensors"]),
+        "bytes": bundle["bytes"],
+        "per_modality": per_mod,
+    }
+
+
+def cmd_omni_inspect(args) -> int:
+    bundle = parse_omni_bundle(args.bundle)
+    out = _omni_bundle_summary(bundle)
+    out["tensors"] = [
+        {
+            "name": t["name"],
+            "modality": t["modality_name"],
+            "shape": t["shape"],
+            "numel": t["numel"],
+        }
+        for t in bundle["tensors"]
+    ]
+    if args.json:
+        print(json.dumps(out, indent=2, sort_keys=True))
+    else:
+        print(f"[omni-inspect] meta={bundle['meta']!r} tensors={len(bundle['tensors'])} bytes={bundle['bytes']}")
+        for t in out["tensors"]:
+            print(f"  {t['modality']:12s} {t['name']:40s} shape={t['shape']} numel={t['numel']}")
+    return 0
+
+
+def cmd_omni_verify(args) -> int:
+    bundle = parse_omni_bundle(args.bundle)
+    errors = []
+    for t in bundle["tensors"]:
+        prod = 1
+        for s in t["shape"]:
+            prod *= int(s)
+        if prod != t["numel"]:
+            errors.append(f"{t['name']}: shape product {prod} != numel {t['numel']}")
+        for idx, value in enumerate(t["data"]):
+            if not math.isfinite(value):
+                errors.append(f"{t['name']}[{idx}]: non-finite value {value}")
+                break
+    healthy = len(errors) == 0 and len(bundle["tensors"]) > 0
+    out = {"healthy": healthy, "n_tensors": len(bundle["tensors"]), "errors": errors}
+    if args.json:
+        print(json.dumps(out, indent=2, sort_keys=True))
+    else:
+        print(f"[omni-verify] healthy={healthy} tensors={len(bundle['tensors'])} errors={len(errors)}")
+        for err in errors[:8]:
+            print(f"  ERROR: {err}")
+    return 0 if healthy else 1
+
+
+def cmd_omni_extract(args) -> int:
+    bundle = parse_omni_bundle(args.bundle)
+    tensors = bundle["tensors"]
+    if args.modality is not None:
+        want = _parse_omni_modality(args.modality)
+        tensors = [t for t in tensors if t["modality"] == want]
+    if args.name:
+        tensors = [t for t in tensors if args.name in t["name"]]
+    if not tensors:
+        print("[omni-extract] no tensors matched", file=sys.stderr)
+        return 1
+    write_omni_bundle(args.out, bundle["meta"], tensors)
+    print(f"[omni-extract] wrote {len(tensors)} tensors -> {args.out}")
+    return 0
+
+
+def cmd_omni_graft(args) -> int:
+    dst = parse_omni_bundle(args.dst)
+    src = parse_omni_bundle(args.src)
+    mod = _parse_omni_modality(args.modality)
+    replaced = [t for t in dst["tensors"] if t["modality"] == mod]
+    kept = [t for t in dst["tensors"] if t["modality"] != mod]
+    incoming = [t for t in src["tensors"] if t["modality"] == mod]
+    if not incoming:
+        print(f"[omni-graft] source has no tensors for modality {args.modality}", file=sys.stderr)
+        return 1
+    merged = kept + incoming
+    out_meta = dst["meta"]
+    if args.meta:
+        out_meta = args.meta
+    if out_meta and "grafted=" not in out_meta:
+        out_meta = f"{out_meta};grafted={args.modality}"
+    write_omni_bundle(args.out, out_meta, merged)
+    print(f"[omni-graft] modality={args.modality} replaced={len(replaced)} incoming={len(incoming)} -> {args.out}")
+    return 0
+
+
+def cmd_omni_diff(args) -> int:
+    a = parse_omni_bundle(args.ckpt_a)
+    b = parse_omni_bundle(args.ckpt_b)
+    amap = {t["name"]: t for t in a["tensors"]}
+    bmap = {t["name"]: t for t in b["tensors"]}
+    added = sorted(set(bmap) - set(amap))
+    removed = sorted(set(amap) - set(bmap))
+    changed = []
+    for name in sorted(set(amap) & set(bmap)):
+        ta, tb = amap[name], bmap[name]
+        if ta["shape"] != tb["shape"] or ta["numel"] != tb["numel"]:
+            changed.append({"name": name, "shape_changed": True,
+                            "shape_a": ta["shape"], "shape_b": tb["shape"]})
+            continue
+        max_abs = 0.0
+        l2 = 0.0
+        for va, vb in zip(ta["data"], tb["data"]):
+            d = float(va) - float(vb)
+            if abs(d) > max_abs:
+                max_abs = abs(d)
+            l2 += d * d
+        if max_abs > 0.0:
+            changed.append({
+                "name": name,
+                "max_abs_delta": max_abs,
+                "l2_delta": math.sqrt(l2),
+            })
+    out = {"added": added, "removed": removed, "changed": changed,
+           "meta_a": a["meta"], "meta_b": b["meta"]}
+    if args.json:
+        print(json.dumps(out, indent=2, sort_keys=True))
+    else:
+        print(f"[omni-diff] added={len(added)} removed={len(removed)} changed={len(changed)}")
+        for item in changed:
+            if item.get("shape_changed"):
+                print(f"  CHANGED {item['name']} shape {item['shape_a']} -> {item['shape_b']}")
+            else:
+                print(f"  CHANGED {item['name']} max_abs={item['max_abs_delta']:.6g} l2={item['l2_delta']:.6g}")
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="WuBu .wubu checkpoint inspection, verification, diff, manifest & overlap CLI")
     ap.add_argument("--self-test", action="store_true", help="Run offline checkpoint modularity self-test")
@@ -600,6 +846,37 @@ def main(argv=None) -> int:
     p_pr.add_argument("--dry-run", action="store_true")
     p_pr.add_argument("--json", action="store_true")
     p_pr.set_defaults(func=cmd_prune)
+
+    p_oi = sub.add_parser("omni-inspect", help="OMNI-110: Inspect a modality-tagged WUBUOMNI bundle")
+    p_oi.add_argument("bundle")
+    p_oi.add_argument("--json", action="store_true")
+    p_oi.set_defaults(func=cmd_omni_inspect)
+
+    p_ovf = sub.add_parser("omni-verify", help="OMNI-110: Verify shapes, numels and finite values in an Omni bundle")
+    p_ovf.add_argument("bundle")
+    p_ovf.add_argument("--json", action="store_true")
+    p_ovf.set_defaults(func=cmd_omni_verify)
+
+    p_oex = sub.add_parser("omni-extract", help="OMNI-110: Extract modality tensors from an Omni bundle")
+    p_oex.add_argument("bundle")
+    p_oex.add_argument("--modality", default=None)
+    p_oex.add_argument("--name", default=None)
+    p_oex.add_argument("--out", required=True)
+    p_oex.set_defaults(func=cmd_omni_extract)
+
+    p_ogr = sub.add_parser("omni-graft", help="OMNI-110: Graft one modality ball from src into dst")
+    p_ogr.add_argument("--dst", required=True)
+    p_ogr.add_argument("--src", required=True)
+    p_ogr.add_argument("--modality", required=True)
+    p_ogr.add_argument("--out", required=True)
+    p_ogr.add_argument("--meta", default=None)
+    p_ogr.set_defaults(func=cmd_omni_graft)
+
+    p_odf = sub.add_parser("omni-diff", help="OMNI-110: Diff two Omni modality bundles")
+    p_odf.add_argument("ckpt_a")
+    p_odf.add_argument("ckpt_b")
+    p_odf.add_argument("--json", action="store_true")
+    p_odf.set_defaults(func=cmd_omni_diff)
 
     args = ap.parse_args(argv)
     if args.self_test:

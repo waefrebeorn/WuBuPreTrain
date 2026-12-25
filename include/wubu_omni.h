@@ -948,6 +948,600 @@ int  wubu_omni_ckpt_graft(WuBuOmniCkptBundle *dst, const WuBuOmniCkptBundle *src
                           WuBuModalityId mod);
 const char *wubu_omni_modality_namespace(WuBuModalityId mod);
 
+/* ═══════════════════════════════════════════════════════════════════════════
+ * 14. Wave 6A Omni Expansion
+ *     Vision (020/021/024), Audio/WuBuZephyr (038/039/040/044),
+ *     Video/Temporal (047/050/053/058/060), Action (126/128),
+ *     Cross-modal manifold routing (069/073), Training (080),
+ *     Checkpointing (110/111/112/114), Multimodal evals (121/122/125/129)
+ * ═══════════════════════════════════════════════════════════════════════════ */
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* --- OMNI-020: Continuous Rectified-Flow / Flow-Matching generation head --- */
+typedef struct {
+    uint32_t d_model;
+    uint32_t patch_dim;
+    uint32_t n_freq;       /* sinusoidal time-embedding frequencies */
+    double   loss_weight;
+    uint64_t seed;
+} WuBuOmniFlowCfg;
+
+typedef struct {
+    WuBuOmniFlowCfg cfg;
+    float *w_v;            /* [patch_dim, patch_dim + d_model + 2*n_freq] */
+    float *b_v;            /* [patch_dim]                                 */
+} WuBuOmniFlowHead;
+
+void wubu_omni_flow_default_cfg(WuBuOmniFlowCfg *cfg, uint32_t patch_dim, uint32_t d_model);
+int  wubu_omni_flow_head_init(WuBuOmniFlowHead *head, const WuBuOmniFlowCfg *cfg);
+void wubu_omni_flow_head_free(WuBuOmniFlowHead *head);
+int  wubu_omni_flow_velocity(const WuBuOmniFlowHead *head, const float *x_t,
+                             double t, const float *h, float *v_out);
+double wubu_omni_flow_loss_grad(const WuBuOmniFlowHead *head,
+                                const float *x0, const float *x1,
+                                double t, const float *h,
+                                float *d_x0, float *d_x1, float *d_h);
+int  wubu_omni_flow_sample(const WuBuOmniFlowHead *head, const float *x_init,
+                           const float *h, uint32_t n_steps, float *x_out);
+
+/* --- OMNI-021: Pure-C11 2D patch decoder + stored-deflate PNG emitter --- */
+int wubu_omni_patch_decode_rgb(const float *patches, size_t n_patches,
+                               uint32_t patch_size, uint32_t rows, uint32_t cols,
+                               float *rgb_out);
+int wubu_omni_png_encode_rgb(const uint8_t *rgb, uint32_t H, uint32_t W,
+                             uint8_t *out, size_t out_cap, size_t *out_len);
+
+/* --- OMNI-024: High-resolution OCR / document / chart sub-crop routing --- */
+typedef struct {
+    uint32_t grid_div;
+    double   energy_thresh;
+    uint32_t top_k;
+    uint32_t min_side_px;
+    double   overlap_frac;
+} WuBuOmniSubCropCfg;
+
+typedef struct {
+    uint32_t y0, x0, h, w;
+    double   energy;
+    uint32_t rank;
+} WuBuOmniSubCrop;
+
+void wubu_omni_subcrop_default_cfg(WuBuOmniSubCropCfg *cfg);
+int  wubu_omni_subcrop_route(const WuBuOmniSubCropCfg *cfg,
+                             const uint8_t *rgb, uint32_t H, uint32_t W,
+                             uint32_t span_id, uint32_t item_id,
+                             WuBuOmniSubCrop *out_crops, size_t out_cap,
+                             WuBuOmniStream *stream_out);
+
+/* --- OMNI-038: Thinker-Talker dual-stream architecture --- */
+typedef struct {
+    uint32_t d_model;
+    uint32_t talker_dim;
+    double   cross_scale;
+    uint64_t seed;
+} WuBuThinkerTalkerCfg;
+
+typedef struct {
+    WuBuThinkerTalkerCfg cfg;
+    float *w_think;        /* [d_model, d_model]                */
+    float *b_think;        /* [d_model]                         */
+    float *w_talk;         /* [talker_dim, d_model]             */
+    float *b_talk;         /* [talker_dim]                      */
+    float *w_cross;        /* [talker_dim, d_model]             */
+} WuBuThinkerTalker;
+
+void wubu_thinker_talker_default_cfg(WuBuThinkerTalkerCfg *cfg, uint32_t d_model, uint32_t talker_dim);
+int  wubu_thinker_talker_init(WuBuThinkerTalker *tt, const WuBuThinkerTalkerCfg *cfg);
+void wubu_thinker_talker_free(WuBuThinkerTalker *tt);
+int  wubu_thinker_talker_forward(const WuBuThinkerTalker *tt,
+                                 const float *think_in, const float *talk_curr,
+                                 float *think_out, float *talk_out);
+double wubu_thinker_talker_loss_grad(const WuBuThinkerTalker *tt,
+                                     const float *think_in, const float *talk_curr,
+                                     const float *think_target, const float *talk_target,
+                                     double lambda_think,
+                                     float *d_think_in, float *d_talk_curr,
+                                     float *d_w_think, float *d_w_talk, float *d_w_cross);
+
+/* --- OMNI-039: Multi-stage Residual Vector Quantization (RVQ) fallback --- */
+typedef struct {
+    uint32_t n_stages;
+    uint32_t codebook_size;
+    uint32_t dim;
+    double   commitment;
+    uint64_t seed;
+} WuBuOmniRVQCfg;
+
+typedef struct {
+    WuBuOmniRVQCfg cfg;
+    float *codebooks;      /* [n_stages * codebook_size * dim] */
+} WuBuOmniRVQ;
+
+void wubu_omni_rvq_default_cfg(WuBuOmniRVQCfg *cfg, uint32_t n_stages, uint32_t codebook_size, uint32_t dim);
+int  wubu_omni_rvq_init(WuBuOmniRVQ *rvq, const WuBuOmniRVQCfg *cfg);
+void wubu_omni_rvq_free(WuBuOmniRVQ *rvq);
+int  wubu_omni_rvq_encode(const WuBuOmniRVQ *rvq, const float *x, uint32_t *codes_out);
+int  wubu_omni_rvq_decode(const WuBuOmniRVQ *rvq, const uint32_t *codes, float *x_out);
+double wubu_omni_rvq_loss_grad(const WuBuOmniRVQ *rvq, const float *x,
+                               uint32_t *codes_out, float *d_codebooks, float *d_x);
+
+/* --- OMNI-040: Full-duplex listen+speak with barge-in --- */
+typedef enum {
+    WUBU_DUPLEX_IDLE      = 0,
+    WUBU_DUPLEX_LISTENING = 1,
+    WUBU_DUPLEX_SPEAKING  = 2,
+    WUBU_DUPLEX_BARGE_IN  = 3
+} WuBuDuplexStateId;
+
+typedef struct {
+    uint32_t sample_rate;
+    uint32_t frame_ms;
+    double   barge_in_rms;
+    uint32_t hangover_frames;
+    uint32_t barge_in_cooldown;
+    uint64_t seed;
+} WuBuDuplexCfg;
+
+typedef struct {
+    WuBuDuplexCfg    cfg;
+    WuBuDuplexStateId state;
+    uint32_t silence_run;
+    uint32_t utterance_frames;
+    uint32_t simultaneous_frames;
+    uint32_t barge_in_count;
+    uint32_t turn_count;
+    uint32_t frames_processed;
+    uint32_t cooldown_left;
+} WuBuDuplexState;
+
+void wubu_duplex_default_cfg(WuBuDuplexCfg *cfg, uint32_t sample_rate);
+int  wubu_duplex_init(WuBuDuplexState *st, const WuBuDuplexCfg *cfg);
+int  wubu_duplex_step(WuBuDuplexState *st, double listen_rms, bool speak_pending,
+                      bool *speak_emitted_out, uint32_t *tokens_out, size_t token_cap);
+
+/* --- OMNI-044: Joint ASR + TTS + Music-Caption interleaved alignment --- */
+typedef enum {
+    WUBU_OMNI_TASK_ASR           = 0,
+    WUBU_OMNI_TASK_TTS           = 1,
+    WUBU_OMNI_TASK_MUSIC_CAPTION = 2,
+    WUBU_OMNI_TASK_COUNT         = 3
+} WuBuOmniAudioTask;
+
+typedef struct {
+    WuBuOmniAudioTask task;
+    uint32_t tile_start;
+    uint32_t tile_count;
+    uint32_t text_start;
+    uint32_t text_count;
+    double   t0_s;
+    double   t1_s;
+    double   alignment_score;
+} WuBuOmniAlignSeg;
+
+typedef struct {
+    double   tiles_per_second;
+    uint32_t min_text_tokens;
+    double   min_align_score;
+} WuBuOmniAlignCfg;
+
+void wubu_omni_align_default_cfg(WuBuOmniAlignCfg *cfg);
+int  wubu_omni_joint_align(const WuBuOmniAlignCfg *cfg,
+                           const WuBuOmniStream *stream,
+                           const WuBuOmniAudioTask *task_order, size_t n_tasks,
+                           WuBuOmniAlignSeg *out_segs, size_t out_cap);
+
+/* --- OMNI-047: 3D causal spatiotemporal tubelet patching (T x H x W) --- */
+typedef struct {
+    uint32_t kt, kh, kw;
+    uint32_t st, sh, sw;
+    uint32_t channels;
+    bool     causal_time;
+} WuBuOmniTubeletCfg;
+
+typedef struct {
+    int32_t  t, y, x;
+    uint32_t index;
+} WuBuOmniTubeletCoord;
+
+void wubu_omni_tubelet_default_cfg(WuBuOmniTubeletCfg *cfg, uint32_t kt, uint32_t kh, uint32_t kw);
+int  wubu_omni_tubelet_count(const WuBuOmniTubeletCfg *cfg, uint32_t T, uint32_t H, uint32_t W);
+int  wubu_omni_tubelet_patchify(const WuBuOmniTubeletCfg *cfg,
+                                const float *video, uint32_t T, uint32_t H, uint32_t W,
+                                float *patches_out, WuBuOmniTubeletCoord *coords_out);
+int  wubu_omni_tubelet_backward(const WuBuOmniTubeletCfg *cfg,
+                                const float *d_patches, uint32_t T, uint32_t H, uint32_t W,
+                                float *d_video);
+
+/* --- OMNI-050: Causal next-frame latent world-model prediction head --- */
+typedef struct {
+    uint32_t d_model;
+    uint32_t latent_dim;
+    double   residual_scale;
+    uint64_t seed;
+} WuBuOmniWorldModelCfg;
+
+typedef struct {
+    WuBuOmniWorldModelCfg cfg;
+    float *w_pred;         /* [latent_dim, d_model] */
+    float *b_pred;         /* [latent_dim]          */
+} WuBuOmniWorldModelHead;
+
+void wubu_omni_world_model_default_cfg(WuBuOmniWorldModelCfg *cfg, uint32_t d_model, uint32_t latent_dim);
+int  wubu_omni_world_model_init(WuBuOmniWorldModelHead *wm, const WuBuOmniWorldModelCfg *cfg);
+void wubu_omni_world_model_free(WuBuOmniWorldModelHead *wm);
+double wubu_omni_world_model_loss_grad(const WuBuOmniWorldModelHead *wm, uint32_t T,
+                                       const float *h, const float *z_next,
+                                       float *d_h, float *d_w, float *d_b);
+int  wubu_omni_world_model_rollout(const WuBuOmniWorldModelHead *wm,
+                                   const float *h, uint32_t T, float *z_out);
+
+/* --- OMNI-053: Fast/Slow dual-pathway spatial-temporal token budgeter --- */
+typedef struct {
+    uint32_t min_tokens_per_frame;
+    uint32_t max_tokens_per_frame;
+    double   motion_gain;
+    double   slow_ratio;
+} WuBuOmniBudgetCfg;
+
+typedef struct {
+    uint32_t fast_tokens;
+    uint32_t slow_tokens;
+    double   motion;
+} WuBuOmniFrameBudget;
+
+void wubu_omni_budget_default_cfg(WuBuOmniBudgetCfg *cfg);
+int  wubu_omni_video_token_budget(const WuBuOmniBudgetCfg *cfg,
+                                  const uint8_t *frames, uint32_t T, uint32_t H, uint32_t W,
+                                  uint32_t total_budget,
+                                  WuBuOmniFrameBudget *out_per_frame);
+
+/* --- OMNI-058: Causal-temporal + bidirectional-spatial hybrid video mask --- */
+typedef struct {
+    uint32_t window_t;
+    uint32_t window_h;
+    uint32_t window_w;
+    bool     same_frame_bidirectional;
+} WuBuOmniVideoMaskCfg;
+
+void wubu_omni_video_mask_default_cfg(WuBuOmniVideoMaskCfg *cfg);
+int  wubu_omni_video_hybrid_mask(const WuBuOmniVideoMaskCfg *cfg,
+                                 uint32_t T, uint32_t H, uint32_t W,
+                                 uint8_t *mask_out);
+
+/* --- OMNI-060: Episodic keyframe retrieval memory --- */
+typedef struct {
+    uint32_t capacity;
+    uint32_t dim;
+    double   curvature;
+    float   *keys;         /* [capacity, dim] */
+    double  *times;
+    uint32_t *frame_ids;
+    uint8_t  *valid;
+    uint32_t head;
+    uint32_t count;
+} WuBuOmniEpisodicMemory;
+
+int  wubu_omni_episodic_init(WuBuOmniEpisodicMemory *mem, uint32_t capacity,
+                             uint32_t dim, double curvature);
+void wubu_omni_episodic_free(WuBuOmniEpisodicMemory *mem);
+int  wubu_omni_episodic_insert(WuBuOmniEpisodicMemory *mem, const float *key_ball,
+                               double time_s, uint32_t frame_id);
+int  wubu_omni_episodic_retrieve(const WuBuOmniEpisodicMemory *mem, const float *query_ball,
+                                 uint32_t k, double recency_lambda,
+                                 uint32_t *out_slots, float *out_scores, double *out_times);
+
+/* --- OMNI-069: Modality-invariant hyperbolic prototype anchor routing --- */
+typedef struct {
+    uint32_t n_prototypes;
+    uint32_t dim;
+    double   curvature;
+    double   temperature;
+    double   eps;
+    uint64_t seed;
+} WuBuProtoRouterCfg;
+
+typedef struct {
+    WuBuProtoRouterCfg cfg;
+    float *prototypes;     /* [n_prototypes, dim] on Poincare ball */
+} WuBuProtoRouter;
+
+void wubu_proto_router_default_cfg(WuBuProtoRouterCfg *cfg, uint32_t n_prototypes, uint32_t dim);
+int  wubu_proto_router_init(WuBuProtoRouter *r, const WuBuProtoRouterCfg *cfg);
+void wubu_proto_router_free(WuBuProtoRouter *r);
+double wubu_proto_router_forward(const WuBuProtoRouter *r, const float *x_ball,
+                                 float *weights_out, float *out_tangent,
+                                 double *entropy_out);
+double wubu_proto_router_loss_grad(const WuBuProtoRouter *r, const float *x_ball,
+                                   uint32_t target_proto, float *d_x,
+                                   float *d_prototypes, float *weights_out);
+
+/* --- OMNI-073: Cross-modal Atomic Ball Attention with modality-pair bias --- */
+typedef struct {
+    uint32_t n_tokens;
+    uint32_t dim;
+    uint32_t n_modalities;
+    double   curvature;
+    double   scale;
+    double   eps;
+} WuBuCrossModalAttnCfg;
+
+double wubu_omni_cross_modal_attn_fwd(const WuBuCrossModalAttnCfg *cfg,
+                                      const float *x_ball,
+                                      const uint32_t *modality,
+                                      const float *bias,
+                                      float *out,
+                                      float *attn_weights_out);
+double wubu_omni_cross_modal_attn_bwd(const WuBuCrossModalAttnCfg *cfg,
+                                      const float *x_ball,
+                                      const uint32_t *modality,
+                                      const float *bias,
+                                      const float *d_out,
+                                      float *d_x_ball,
+                                      float *d_bias);
+
+/* --- OMNI-080: Transfusion joint AR CE + Flow-Matching loss balancer --- */
+typedef struct {
+    double lambda_ar;
+    double lambda_flow;
+    double balance_ema;
+    double min_scale;
+    double max_scale;
+} WuBuTransfusionCfg;
+
+typedef struct {
+    WuBuTransfusionCfg cfg;
+    double ce_ema;
+    double flow_ema;
+    double w_ar;
+    double w_flow;
+} WuBuTransfusionBalancer;
+
+void wubu_transfusion_default_cfg(WuBuTransfusionCfg *cfg);
+void wubu_transfusion_init(WuBuTransfusionBalancer *b, const WuBuTransfusionCfg *cfg);
+double wubu_omni_transfusion_loss_balance(WuBuTransfusionBalancer *b,
+                                          const WuBuOmniFlowHead *flow_head,
+                                          uint32_t n_tok, uint32_t vocab,
+                                          const float *logits, const uint32_t *targets,
+                                          const float *f_x0, const float *f_x1,
+                                          double f_t, const float *f_h,
+                                          float *grad_logits,
+                                          float *grad_f_x0, float *grad_f_x1, float *grad_f_h,
+                                          double *ce_out, double *flow_out);
+
+/* --- OMNI-111: Mixed-precision f16 / int8 register packing --- */
+typedef struct {
+    size_t   rows, cols;
+    uint16_t *f16;
+    float    *row_scales;
+} WuBuOmniPackF16;
+
+typedef struct {
+    size_t  rows, cols;
+    int8_t *q;
+    float  *row_scales;
+} WuBuOmniPackInt8;
+
+int  wubu_omni_pack_f16(WuBuOmniPackF16 *p, const float *w, size_t rows, size_t cols);
+void wubu_omni_pack_f16_free(WuBuOmniPackF16 *p);
+void wubu_omni_pack_f16_matvec(const WuBuOmniPackF16 *p, const float *x, float *y);
+int  wubu_omni_pack_int8(WuBuOmniPackInt8 *p, const float *w, size_t rows, size_t cols);
+void wubu_omni_pack_int8_free(WuBuOmniPackInt8 *p);
+void wubu_omni_pack_int8_matvec(const WuBuOmniPackInt8 *p, const float *x, float *y);
+
+/* --- OMNI-112: Zero-copy mmap media & Zephyr-tile ring buffer --- */
+typedef struct {
+    int            fd;
+    void          *map;
+    size_t         size;
+    const uint8_t *data;
+} WuBuOmniMmap;
+
+int  wubu_omni_mmap_open(WuBuOmniMmap *m, const char *path);
+void wubu_omni_mmap_close(WuBuOmniMmap *m);
+
+typedef struct {
+    uint32_t res;
+    uint32_t tile_bytes;
+    uint32_t capacity;
+    uint32_t head;
+    uint32_t count;
+    uint8_t *storage;
+    uint8_t *valid;
+} WuBuZephyrRing;
+
+int  wubu_zephyr_ring_init(WuBuZephyrRing *ring, uint32_t res, uint32_t capacity);
+void wubu_zephyr_ring_free(WuBuZephyrRing *ring);
+uint8_t *wubu_zephyr_ring_begin_write(WuBuZephyrRing *ring);
+void     wubu_zephyr_ring_commit(WuBuZephyrRing *ring);
+const uint8_t *wubu_zephyr_ring_peek(const WuBuZephyrRing *ring, uint32_t age);
+
+/* --- OMNI-114: Activation checkpointing / rematerialization --- */
+typedef struct {
+    uint32_t d_model;
+    uint32_t hidden;
+    uint32_t seg_len;
+    uint64_t seed;
+} WuBuOmniActCkptCfg;
+
+typedef struct {
+    WuBuOmniActCkptCfg cfg;
+    float *w1;   /* [hidden, d_model] */
+    float *b1;   /* [hidden]          */
+    float *w2;   /* [d_model, hidden] */
+    float *b2;   /* [d_model]         */
+} WuBuOmniActCkpt;
+
+typedef struct {
+    uint32_t seg_len;
+    uint32_t n_seg;
+    uint32_t total_tokens;
+    uint32_t d_model;
+    float   *seg_in;       /* [(n_seg + 1) * seg_len * d_model] */
+    uint32_t *seg_tokens;
+} WuBuOmniActCkptTape;
+
+void wubu_omni_act_ckpt_default_cfg(WuBuOmniActCkptCfg *cfg, uint32_t d_model, uint32_t hidden);
+int  wubu_omni_act_ckpt_init(WuBuOmniActCkpt *ck, const WuBuOmniActCkptCfg *cfg);
+void wubu_omni_act_ckpt_free(WuBuOmniActCkpt *ck);
+int  wubu_omni_act_ckpt_forward_ref(const WuBuOmniActCkpt *ck, uint32_t T,
+                                    const float *x, float *y);
+int  wubu_omni_act_ckpt_backward_ref(const WuBuOmniActCkpt *ck, uint32_t T,
+                                     const float *x, const float *dy,
+                                     float *dx, float *dw1, float *db1,
+                                     float *dw2, float *db2);
+int  wubu_omni_act_ckpt_forward_remat(const WuBuOmniActCkpt *ck, uint32_t T,
+                                      const float *x, float *y,
+                                      WuBuOmniActCkptTape *tape);
+int  wubu_omni_act_ckpt_backward_remat(const WuBuOmniActCkpt *ck,
+                                       const WuBuOmniActCkptTape *tape,
+                                       const float *dy,
+                                       float *dx, float *dw1, float *db1,
+                                       float *dw2, float *db2);
+void wubu_omni_act_ckpt_tape_free(WuBuOmniActCkptTape *tape);
+
+/* --- OMNI-122: WuBuZephyr EBU SQAM audio fidelity & phase coherence gate --- */
+typedef struct {
+    double min_snr_db;
+    double min_phase_coherence;
+    double max_clip_fraction;
+    double min_spectral_corr;
+} WuBuAudioQualityCfg;
+
+typedef struct {
+    double snr_db;
+    double phase_coherence;
+    double clip_fraction;
+    double spectral_corr;
+    bool   passed;
+} WuBuAudioQualityReport;
+
+void wubu_audio_quality_default_cfg(WuBuAudioQualityCfg *cfg);
+int  wubu_audio_quality_eval(const WuBuAudioQualityCfg *cfg,
+                             const float *ref, const float *rec, size_t n,
+                             WuBuAudioQualityReport *out);
+
+/* --- OMNI-125: Cross-modal hyperbolic retrieval & taxonomy entailment --- */
+typedef struct {
+    double min_r_at_1;
+    double min_entailment_acc;
+    double curvature;
+} WuBuRetrievalCfg;
+
+typedef struct {
+    double   r_at_1;
+    double   r_at_5;
+    double   mrr;
+    double   entailment_accuracy;
+    double   chi2_stat;
+    double   chi2_pvalue;
+    uint32_t n_queries;
+    uint32_t n_candidates;
+    bool     passed;
+} WuBuRetrievalReport;
+
+void wubu_retrieval_default_cfg(WuBuRetrievalCfg *cfg);
+int  wubu_omni_hyperbolic_retrieval_eval(const WuBuRetrievalCfg *cfg,
+                                         uint32_t n_queries, uint32_t n_candidates,
+                                         uint32_t dim,
+                                         const float *queries, const float *candidates,
+                                         const uint32_t *gold_idx,
+                                         WuBuRetrievalReport *out);
+int  wubu_omni_taxonomy_entailment_eval(uint32_t n_pairs, uint32_t dim, double curvature,
+                                        const float *parents, const float *children,
+                                        double *accuracy_out);
+
+/* --- OMNI-126: GUI / DOM screen-understanding action token stream --- */
+#define WUBU_GUI_ACTION_TOKEN_BASE 288u
+
+typedef enum {
+    WUBU_ACT_NONE   = 0,
+    WUBU_ACT_CLICK  = 1,
+    WUBU_ACT_TYPE   = 2,
+    WUBU_ACT_SCROLL = 3,
+    WUBU_ACT_KEY    = 4,
+    WUBU_ACT_CLOSE  = 5
+} WuBuGuiActionKind;
+
+typedef struct {
+    uint32_t coord_bins;
+    uint32_t viewport_w;
+    uint32_t viewport_h;
+    uint32_t max_text_len;
+} WuBuGuiActionCfg;
+
+typedef struct {
+    WuBuGuiActionKind kind;
+    float    x_norm;
+    float    y_norm;
+    int32_t  dx;
+    int32_t  dy;
+    uint32_t key_code;
+    char     text[64];
+} WuBuGuiAction;
+
+void wubu_gui_action_default_cfg(WuBuGuiActionCfg *cfg, uint32_t viewport_w, uint32_t viewport_h);
+int  wubu_gui_action_encode_stream(const WuBuGuiActionCfg *cfg, const WuBuGuiAction *act,
+                                   uint32_t span_id, uint32_t item_id, int32_t t,
+                                   WuBuOmniStream *stream);
+int  wubu_gui_action_decode_stream(const WuBuOmniStream *stream, uint32_t tok_index,
+                                   WuBuGuiAction *act_out);
+
+/* --- OMNI-128: Structured tool-call / code-execution / sensor framing --- */
+#define WUBU_TOOL_FRAME_MAGIC 0x4C4F4F54u /* 'TOOL' little-endian */
+
+typedef enum {
+    WUBU_TOOL_CALL           = 0,
+    WUBU_TOOL_CODE_EXEC      = 1,
+    WUBU_TOOL_SENSOR_TELEMETRY = 2
+} WuBuToolFrameKind;
+
+typedef struct {
+    uint32_t kind;
+    uint32_t seq;
+    uint32_t name_len;
+    uint32_t payload_len;
+    uint32_t n_sensors;
+    double   timestamp_s;
+} WuBuToolFrameHdr;
+
+typedef struct {
+    WuBuToolFrameHdr hdr;
+    char     name[64];
+    float    sensors[16];
+    uint8_t *payload;
+} WuBuToolFrame;
+
+void wubu_tool_frame_init(WuBuToolFrame *f);
+void wubu_tool_frame_free(WuBuToolFrame *f);
+int  wubu_tool_frame_encode(const WuBuToolFrame *f, uint8_t *out, size_t out_cap, size_t *written);
+int  wubu_tool_frame_decode(const uint8_t *buf, size_t len, WuBuToolFrame *out);
+
+/* --- OMNI-129: Cross-modal hallucination & grounding regression gate --- */
+typedef struct {
+    double min_f1;
+    double max_hallucination_rate;
+} WuBuGroundingCfg;
+
+typedef struct {
+    double precision;
+    double recall;
+    double f1;
+    double hallucination_rate;
+    double yes_rate;
+    bool   passed;
+} WuBuGroundingReport;
+
+void wubu_grounding_default_cfg(WuBuGroundingCfg *cfg);
+int  wubu_omni_grounding_eval(const WuBuGroundingCfg *cfg,
+                              const uint8_t *pred_yes, const uint8_t *label_yes,
+                              size_t n, WuBuGroundingReport *out);
+
+#ifdef __cplusplus
+}
+#endif
+
 #endif /* WUBU_OMNI_H */
 
 
