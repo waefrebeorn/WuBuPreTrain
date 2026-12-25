@@ -21,7 +21,9 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_kvfs.c \
         src/wubu_kvfs_pager.c \
         src/wubu_kernels.c src/wubu_model.c \
-        src/wubu_flex_infer.c
+        src/wubu_flex_infer.c \
+        src/wubu_ball_moe.c \
+        src/wubu_bitball.c
 
 TEST_EXTRA_SRCS := src/wubu_ball_moe.c \
                    src/wubu_ball_ssm.c \
@@ -67,6 +69,9 @@ all: wubu_pretrain wubu test_wubu_pretrain test_flex_train test_standards_gate t
 obj/std/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
+
+obj/std/src/wubu_bitball.o: CFLAGS := $(FASTFLG)
+obj/std/tests/test_bitball.o: CFLAGS := $(FASTFLG)
 
 obj/fast/%.o: %.c
 	@mkdir -p $(dir $@)

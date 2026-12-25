@@ -2,10 +2,14 @@
 #include "wubu_omni.h"
 #include "wubu_plato_key.h"
 #include "wubu_kvfs.h"
+#include "wubu_flex_infer.h"
+#include "wubu_bitball.h"
+#include "wubu_ball_moe.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <time.h>
 
 static uint8_t *read_entire_file(const char *path, size_t *out_len)
 {
@@ -178,6 +182,1200 @@ static int load_model_with_attn(WuBuModel *m, const char *path, const WuBuAttnOv
     return rc;
 }
 
+
+/* ── Flex-Infer live-model adapter (--infer-mode) ── */
+
+typedef struct {
+    const WuBuModel *model;
+    WuBuState        state;
+    uint32_t         vocab;
+    uint32_t        *seen;
+    uint32_t         seen_len;
+    uint32_t         seen_cap;
+    float           *last_logits;
+} WuBuFlexCtx;
+
+static double cli_now_sec(void)
+{
+    struct timespec ts;
+    if (timespec_get(&ts, TIME_UTC) != TIME_UTC) return 0.0;
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static int flex_ctx_init(WuBuFlexCtx *ctx, const WuBuModel *m)
+{
+    if (!ctx || !m || m->cfg.vocab_size == 0u ||
+        m->cfg.vocab_size > WUBU_MODEL_MAX_VOCAB) return -1;
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->model = m;
+    ctx->vocab = m->cfg.vocab_size;
+    if (wubu_state_init(&ctx->state, &m->cfg) != 0) return -1;
+    ctx->last_logits = (float *)calloc(ctx->vocab, sizeof(float));
+    if (!ctx->last_logits) {
+        wubu_state_free(&ctx->state);
+        return -1;
+    }
+    return 0;
+}
+
+static void flex_ctx_free(WuBuFlexCtx *ctx)
+{
+    if (!ctx) return;
+    wubu_state_free(&ctx->state);
+    free(ctx->last_logits);
+    free(ctx->seen);
+    memset(ctx, 0, sizeof(*ctx));
+}
+
+static int flex_ctx_reset(WuBuFlexCtx *ctx)
+{
+    if (!ctx || !ctx->model) return -1;
+    wubu_state_reset(&ctx->state);
+    ctx->seen_len = 0u;
+    return 0;
+}
+
+static int flex_ensure_logits(WuBuFlexCtx *ctx, const uint32_t *tokens,
+                              uint32_t n_tokens, float *logits_out)
+{
+    if (!ctx || !tokens || n_tokens == 0u || !logits_out) return -1;
+    uint32_t common = 0u;
+    while (common < ctx->seen_len && common < n_tokens &&
+           ctx->seen[common] == tokens[common]) {
+        common++;
+    }
+    if (common < ctx->seen_len) {
+        if (flex_ctx_reset(ctx) != 0) return -1;
+    }
+    while (ctx->seen_len < n_tokens) {
+        uint32_t tok = tokens[ctx->seen_len];
+        if (tok >= ctx->vocab) tok = tok % ctx->vocab;
+        if (ctx->seen_len == ctx->seen_cap) {
+            uint32_t ncap = ctx->seen_cap ? ctx->seen_cap * 2u : 64u;
+            uint32_t *ns = (uint32_t *)realloc(ctx->seen, (size_t)ncap * sizeof(uint32_t));
+            if (!ns) return -1;
+            ctx->seen = ns;
+            ctx->seen_cap = ncap;
+        }
+        wubu_step_token(ctx->model, &ctx->state, (uint8_t)tok, ctx->last_logits);
+        ctx->seen[ctx->seen_len++] = tok;
+    }
+    if (ctx->seen_len == 0u) return -1;
+    memcpy(logits_out, ctx->last_logits, (size_t)ctx->vocab * sizeof(float));
+    return 0;
+}
+
+static int flex_next_logits_cb(void *vctx, const uint32_t *tokens, uint32_t n_tokens,
+                               float *logits_out)
+{
+    return flex_ensure_logits((WuBuFlexCtx *)vctx, tokens, n_tokens, logits_out);
+}
+
+static int flex_masked_logits_cb(void *vctx, const uint32_t *tokens, uint32_t n_tokens,
+                                 const uint8_t *masked, float *logits_out)
+{
+    WuBuFlexCtx *ctx = (WuBuFlexCtx *)vctx;
+    if (!ctx || !tokens || n_tokens == 0u || !logits_out) return -1;
+    uint32_t *prefix = (uint32_t *)malloc((size_t)n_tokens * sizeof(uint32_t));
+    if (!prefix) return -1;
+    int rc = 0;
+    for (uint32_t pos = 0; pos < n_tokens && rc == 0; pos++) {
+        for (uint32_t i = 0; i < pos; i++) {
+            prefix[i] = (masked && masked[i]) ? (uint32_t)'?' : tokens[i];
+        }
+        float *row = logits_out + (size_t)pos * (size_t)ctx->vocab;
+        if (pos == 0u) {
+            uint32_t bos = (uint32_t)'\n';
+            rc = flex_ensure_logits(ctx, &bos, 1u, row);
+        } else {
+            rc = flex_ensure_logits(ctx, prefix, pos, row);
+        }
+    }
+    free(prefix);
+    if (rc != 0) {
+        memset(logits_out, 0, (size_t)n_tokens * (size_t)ctx->vocab * sizeof(float));
+        return -1;
+    }
+    return 0;
+}
+
+static void flex_seq_logits_cb(void *vctx, const uint32_t *seq, uint32_t len,
+                               float *logits_out)
+{
+    WuBuFlexCtx *ctx = (WuBuFlexCtx *)vctx;
+    if (!ctx || !logits_out) return;
+    if (len == 0u || flex_ensure_logits(ctx, seq, len, logits_out) != 0) {
+        memset(logits_out, 0, (size_t)ctx->vocab * sizeof(float));
+    }
+}
+
+static void flex_diffusion_logits_cb(const uint32_t *grid, uint32_t n_pos,
+                                     uint32_t step, uint32_t steps, void *vctx,
+                                     float *logits_out)
+{
+    (void)step;
+    (void)steps;
+    WuBuFlexCtx *ctx = (WuBuFlexCtx *)vctx;
+    if (!ctx || !grid || !logits_out) return;
+    uint32_t *prefix = (uint32_t *)malloc((size_t)n_pos * sizeof(uint32_t));
+    if (!prefix) return;
+    uint32_t mask_tok = ctx->vocab - 1u;
+    for (uint32_t pos = 0; pos < n_pos; pos++) {
+        for (uint32_t i = 0; i < pos; i++) {
+            prefix[i] = (grid[i] == mask_tok) ? (uint32_t)'?' : grid[i];
+        }
+        float *row = logits_out + (size_t)pos * (size_t)ctx->vocab;
+        if (pos == 0u) {
+            uint32_t bos = (uint32_t)'\n';
+            if (flex_ensure_logits(ctx, &bos, 1u, row) != 0) {
+                memset(row, 0, (size_t)ctx->vocab * sizeof(float));
+            }
+        } else if (flex_ensure_logits(ctx, prefix, pos, row) != 0) {
+            memset(row, 0, (size_t)ctx->vocab * sizeof(float));
+        }
+    }
+    free(prefix);
+}
+
+static void flex_ponder_cb(const WuBuPonderInput *in, void *vctx,
+                           float *hidden_out, float *logits_out)
+{
+    WuBuFlexCtx *ctx = (WuBuFlexCtx *)vctx;
+    if (!ctx || !in || !logits_out) return;
+    if (in->n_ctx > 0u) {
+        if (flex_ensure_logits(ctx, in->context, in->n_ctx, logits_out) != 0) {
+            memset(logits_out, 0, (size_t)ctx->vocab * sizeof(float));
+        }
+    } else {
+        uint32_t tok = in->token;
+        if (flex_ensure_logits(ctx, &tok, 1u, logits_out) != 0) {
+            memset(logits_out, 0, (size_t)ctx->vocab * sizeof(float));
+        }
+    }
+    if (hidden_out && ctx->state.last_hidden) {
+        memcpy(hidden_out, ctx->state.last_hidden,
+               (size_t)ctx->model->cfg.d_model * sizeof(float));
+    }
+}
+
+static uint32_t *bytes_to_tokens(const char *s, size_t len)
+{
+    uint32_t *toks = (uint32_t *)malloc((len + 1u) * sizeof(uint32_t));
+    if (!toks) return NULL;
+    for (size_t i = 0; i < len; i++) toks[i] = (uint32_t)(uint8_t)s[i];
+    return toks;
+}
+
+static void write_generated_bytes(const uint32_t *tokens, uint32_t n)
+{
+    for (uint32_t i = 0; i < n; i++) {
+        uint8_t b = (tokens[i] <= 255u) ? (uint8_t)tokens[i] : (uint8_t)'?';
+        fputc((int)b, stdout);
+    }
+}
+
+static int run_flex_infer_mode(const WuBuModel *m, const char *mode, const char *prompt,
+                               uint32_t max_tokens, double temp, double top_p,
+                               uint32_t top_k, uint32_t loops, uint64_t seed,
+                               const char *tool_name)
+{
+    if (!m || !mode || !prompt || max_tokens == 0u) return -1;
+    WuBuFlexCtx ctx;
+    if (flex_ctx_init(&ctx, m) != 0) return -1;
+
+    WuBuFlexModel fm;
+    memset(&fm, 0, sizeof(fm));
+    fm.vocab = ctx.vocab;
+    fm.max_ctx = m->cfg.max_ctx ? m->cfg.max_ctx : m->cfg.ctx_len;
+    fm.ctx = &ctx;
+    fm.next_logits = flex_next_logits_cb;
+    fm.masked_logits = flex_masked_logits_cb;
+
+    WuBuFlexRng rng;
+    wubu_flex_rng_seed(&rng, seed);
+    WuBuSamplerConfig sampler;
+    wubu_sampler_config_default(&sampler);
+    sampler.temperature = (float)temp;
+    sampler.top_p = (float)top_p;
+    sampler.top_k = top_k;
+    sampler.kind = (temp <= 0.0) ? WUBU_SAMPLE_GREEDY : WUBU_SAMPLE_STOCHASTIC;
+
+    size_t plen = strlen(prompt);
+    uint32_t *ptoks = bytes_to_tokens(prompt, plen);
+    uint32_t *out = (uint32_t *)calloc((size_t)max_tokens + 1u, sizeof(uint32_t));
+    if (!ptoks || !out) {
+        free(ptoks);
+        free(out);
+        flex_ctx_free(&ctx);
+        return -1;
+    }
+
+    int rc = 0;
+    uint32_t out_len = 0u;
+    double elapsed = 0.0;
+    double entropy_bits = 0.0;
+    double accept_rate = 0.0;
+
+    if (strcmp(mode, "ar") == 0 || strcmp(mode, "chat") == 0) {
+        WuBuGenConfig gc;
+        memset(&gc, 0, sizeof(gc));
+        gc.max_new_tokens = max_tokens;
+        gc.sampler = sampler;
+        WuBuGenStats gs;
+        memset(&gs, 0, sizeof(gs));
+        double t0 = cli_now_sec();
+        rc = wubu_flex_generate(&fm, ptoks, (uint32_t)plen, &gc, &rng,
+                                out, max_tokens, &out_len, &gs);
+        elapsed = cli_now_sec() - t0;
+        entropy_bits = gs.mean_entropy_bits;
+        if (rc == 0) write_generated_bytes(out, out_len);
+    } else if (strcmp(mode, "mtp") == 0) {
+        size_t cap = plen + (size_t)max_tokens + 64u;
+        char *spec = (char *)calloc(cap, 1u);
+        double tps = 0.0;
+        if (!spec) {
+            rc = -1;
+        } else {
+            double t0 = cli_now_sec();
+            rc = wubu_generate_speculative(m, prompt, (int)max_tokens, spec, cap,
+                                           &tps, &accept_rate);
+            elapsed = cli_now_sec() - t0;
+            if (rc == 0) {
+                size_t slen = strlen(spec);
+                const char *gen = (slen > plen) ? (spec + plen) : "";
+                fputs(gen, stdout);
+                out_len = (uint32_t)strlen(gen);
+            }
+            free(spec);
+        }
+    } else if (strcmp(mode, "diffusion") == 0) {
+        uint32_t n_pos = (uint32_t)plen + max_tokens;
+        uint32_t mask_tok = ctx.vocab - 1u;
+        uint32_t *grid = (uint32_t *)malloc((size_t)n_pos * sizeof(uint32_t));
+        uint32_t *filled = (uint32_t *)malloc((size_t)n_pos * sizeof(uint32_t));
+        if (!grid || !filled) {
+            free(grid);
+            free(filled);
+            rc = -1;
+        } else {
+            for (size_t i = 0; i < plen; i++) grid[i] = ptoks[i];
+            for (uint32_t i = 0; i < max_tokens; i++) grid[plen + i] = mask_tok;
+            WuBuDiffusionConfig dc;
+            memset(&dc, 0, sizeof(dc));
+            dc.vocab = ctx.vocab;
+            dc.steps = max_tokens;
+            dc.mask_token = mask_tok;
+            dc.unmask_fraction = 1.0f / (float)max_tokens;
+            dc.min_unmask = 1u;
+            dc.temperature = (temp > 0.0) ? (float)temp : 1.0f;
+            dc.confidence_mode = 0u;
+            WuBuDiffusionStats ds;
+            double t0 = cli_now_sec();
+            rc = wubu_diffusion_unmask(&dc, grid, n_pos, flex_diffusion_logits_cb,
+                                       &ctx, &rng, filled, &ds);
+            elapsed = cli_now_sec() - t0;
+            if (rc == 0) {
+                write_generated_bytes(filled + plen, max_tokens);
+                out_len = max_tokens;
+                entropy_bits = ds.mean_confidence;
+            }
+            free(grid);
+            free(filled);
+        }
+    } else if (strcmp(mode, "ttc") == 0) {
+        WuBuBeamConfig bc;
+        memset(&bc, 0, sizeof(bc));
+        bc.vocab = ctx.vocab;
+        bc.max_len = max_tokens;
+        bc.beam_width = 2u;
+        bc.length_penalty = 1.0f;
+        bc.temperature = (temp > 0.0) ? (float)temp : 1.0f;
+        double score = 0.0;
+        double t0 = cli_now_sec();
+        rc = wubu_beam_search(&bc, ptoks, (uint32_t)plen, flex_seq_logits_cb,
+                              &ctx, out, max_tokens, &out_len, &score);
+        elapsed = cli_now_sec() - t0;
+        if (rc == 0) write_generated_bytes(out, out_len);
+    } else if (strcmp(mode, "loop") == 0) {
+        WuBuFlexEngine eng;
+        wubu_flex_engine_init(&eng, &fm);
+        eng.gen.max_new_tokens = max_tokens;
+        eng.gen.sampler = sampler;
+        eng.ponder.max_loops = loops > 0u ? loops : 1u;
+        eng.ponder.min_loops = 1u;
+        eng.ponder.entropy_tol_bits = 0.0f;
+        eng.ponder.delta_tol = 0.0f;
+        eng.ponder.hidden_dim = m->cfg.d_model;
+        eng.ponder_fn = flex_ponder_cb;
+        eng.ponder_ctx = &ctx;
+        WuBuGenStats gs;
+        memset(&gs, 0, sizeof(gs));
+        double t0 = cli_now_sec();
+        rc = wubu_flex_engine_generate(&eng, WUBU_FLEX_MODE_PONDER, ptoks, (uint32_t)plen,
+                                       &rng, out, max_tokens, &out_len, &gs);
+        elapsed = cli_now_sec() - t0;
+        entropy_bits = gs.mean_entropy_bits;
+        if (rc == 0) write_generated_bytes(out, out_len);
+    } else if (strcmp(mode, "fim") == 0) {
+        const char *sep = strstr(prompt, "|||");
+        size_t pre_len = sep ? (size_t)(sep - prompt) : plen;
+        size_t suf_len = sep ? strlen(sep + 3) : 0u;
+        uint32_t *pre = bytes_to_tokens(prompt, pre_len);
+        uint32_t *suf = bytes_to_tokens(sep ? sep + 3 : "", suf_len);
+        if (!pre || !suf) {
+            free(pre);
+            free(suf);
+            rc = -1;
+        } else {
+            WuBuFimConfig fc;
+            memset(&fc, 0, sizeof(fc));
+            fc.steps = max_tokens;
+            fc.mask_token = 0u;
+            fc.confidence_threshold = 0.0f;
+            WuBuFimStats fs;
+            double t0 = cli_now_sec();
+            rc = wubu_flex_fim(&fm, pre, (uint32_t)pre_len, suf, (uint32_t)suf_len,
+                               max_tokens, &fc, out, &fs);
+            elapsed = cli_now_sec() - t0;
+            if (rc == 0) {
+                fwrite(prompt, 1, pre_len, stdout);
+                write_generated_bytes(out, max_tokens);
+                if (suf_len > 0u) fwrite(sep + 3, 1, suf_len, stdout);
+                out_len = max_tokens;
+            }
+            free(pre);
+            free(suf);
+        }
+    } else if (strcmp(mode, "tool") == 0) {
+        WuBuToolCallConfig tc;
+        memset(&tc, 0, sizeof(tc));
+        tc.max_new_tokens = max_tokens;
+        tc.max_depth = 8u;
+        tc.sampler = sampler;
+        uint32_t cap = max_tokens + 256u;
+        char *json = (char *)calloc(cap, 1u);
+        if (!json) {
+            rc = -1;
+        } else {
+            uint32_t jlen = 0u;
+            WuBuGenStats gs;
+            double t0 = cli_now_sec();
+            rc = wubu_flex_tool_call(&fm, tool_name ? tool_name : "wubu",
+                                     ptoks, (uint32_t)plen, &tc, &rng,
+                                     json, cap, &jlen, &gs);
+            elapsed = cli_now_sec() - t0;
+            if (rc == 0) {
+                fwrite(json, 1, jlen, stdout);
+                out_len = jlen;
+            }
+            free(json);
+        }
+    } else if (strcmp(mode, "embed") == 0) {
+        uint32_t dim = m->cfg.d_model;
+        float *points = (float *)malloc((size_t)plen * (size_t)dim * sizeof(float));
+        float *mean = (float *)calloc(dim, sizeof(float));
+        if (!points || !mean || plen == 0u) {
+            free(points);
+            free(mean);
+            rc = -1;
+        } else {
+            const float *emb = m->params + m->off_emb;
+            for (size_t i = 0; i < plen; i++) {
+                memcpy(points + i * dim, emb + (size_t)(ptoks[i] % ctx.vocab) * dim,
+                       (size_t)dim * sizeof(float));
+            }
+            double curv = wubu_layer_curvature(m, 0u);
+            if (!(curv > 0.0) || !isfinite(curv)) curv = 1.0;
+            if (wubu_poincare_frechet_mean(points, (uint32_t)plen, dim,
+                                           (float)curv, 16u, 0.1f, mean) != 0) {
+                memcpy(mean, points, (size_t)dim * sizeof(float));
+            }
+            uint32_t best = 0u;
+            double best_d = 1e300;
+            for (uint32_t v = 0; v < ctx.vocab; v++) {
+                double d = 0.0;
+                if (wubu_poincare_distance(mean, emb + (size_t)v * dim, dim,
+                                           (float)curv, &d) == 0 && d < best_d) {
+                    best_d = d;
+                    best = v;
+                }
+            }
+            double nrm = wubu_poincare_norm(mean, dim);
+            fprintf(stderr, "[WuBu embed] dim=%u curvature=%.4f mean_norm=%.4f nearest=%u distance=%.6f\n",
+                    dim, curv, nrm, best, best_d);
+            out_len = dim;
+        }
+        free(points);
+        free(mean);
+    } else if (strcmp(mode, "omni") == 0) {
+        uint32_t *otoks = (uint32_t *)malloc(((size_t)plen + 1u) * sizeof(uint32_t));
+        uint8_t *obytes = (uint8_t *)calloc((size_t)max_tokens + 1u, 1u);
+        if (!otoks || !obytes) {
+            free(otoks);
+            free(obytes);
+            rc = -1;
+        } else {
+            uint32_t on = wubu_omni_encode_text((const uint8_t *)prompt, (uint32_t)plen, otoks);
+            WuBuGenConfig gc;
+            memset(&gc, 0, sizeof(gc));
+            gc.max_new_tokens = max_tokens;
+            gc.sampler = sampler;
+            WuBuGenStats gs;
+            double t0 = cli_now_sec();
+            rc = wubu_flex_generate(&fm, otoks, on, &gc, &rng,
+                                    out, max_tokens, &out_len, &gs);
+            elapsed = cli_now_sec() - t0;
+            entropy_bits = gs.mean_entropy_bits;
+            if (rc == 0) {
+                uint32_t bn = wubu_omni_decode_text(out, out_len, obytes);
+                fwrite(obytes, 1, bn, stdout);
+            }
+            free(otoks);
+            free(obytes);
+        }
+    } else {
+        fprintf(stderr, "ERROR: unknown --infer-mode '%s'\n", mode);
+        rc = -1;
+    }
+
+    if (rc == 0) {
+        fputc('\n', stdout);
+        fflush(stdout);
+        double tps = (elapsed > 1e-9) ? ((double)out_len / elapsed) : 0.0;
+        fprintf(stderr, "[WuBu infer] mode=%s tokens=%u loops=%u tok_per_sec=%.2f entropy=%.4f accept=%.4f\n",
+                mode, out_len, loops, tps, entropy_bits, accept_rate);
+    }
+
+    free(ptoks);
+    free(out);
+    flex_ctx_free(&ctx);
+    return rc;
+}
+
+/* ── Aux-Loss-Free Hyperbolic MoE balancing (--moe-experts/--moe-topk) ── */
+
+static int run_moe_balance(const WuBuModel *m, uint32_t n_experts, uint32_t top_k,
+                           uint32_t hidden, uint32_t steps, uint32_t reps,
+                           double bias_rate, uint64_t seed)
+{
+    if (!m || n_experts == 0u) return -1;
+    uint32_t dim = m->cfg.d_model;
+    if (hidden == 0u) hidden = m->cfg.d_ff ? m->cfg.d_ff : dim;
+    if (reps == 0u) reps = 8u;
+
+    WuBuBallMoECfg cfg;
+    wubu_ball_moe_cfg_default(&cfg);
+    cfg.n_experts = n_experts;
+    cfg.n_shared = 0u;
+    cfg.dim = dim;
+    cfg.hidden = hidden;
+    cfg.top_k = (top_k > 0u) ? top_k : cfg.top_k;
+    cfg.routing_mode = (uint32_t)WUBU_BALL_MOE_DROPLESS;
+    double curv = wubu_layer_curvature(m, 0u);
+    if (!(curv > 0.0) || !isfinite(curv)) curv = 1.0;
+    cfg.curvature = curv;
+    if (bias_rate > 0.0) cfg.bias_rate = bias_rate;
+    if (sqrt(cfg.curvature) * cfg.prototype_init_radius >= 0.99) {
+        cfg.prototype_init_radius = 0.5 / sqrt(cfg.curvature);
+    }
+    cfg.seed = seed;
+
+    size_t T = (size_t)m->cfg.vocab_size * (size_t)reps;
+    double *x = (double *)malloc(T * (size_t)dim * sizeof(double));
+    double *y = (double *)malloc(T * (size_t)dim * sizeof(double));
+    if (!x || !y) {
+        free(x);
+        free(y);
+        return -1;
+    }
+    const float *emb = m->params + m->off_emb;
+    for (size_t t = 0; t < T; t++) {
+        uint32_t tok = (uint32_t)(t % m->cfg.vocab_size);
+        for (uint32_t j = 0; j < dim; j++) {
+            x[t * dim + j] = (double)emb[(size_t)tok * dim + j];
+        }
+    }
+
+    WuBuBallMoE moe;
+    if (wubu_ball_moe_init(&moe, &cfg) != 0) {
+        free(x);
+        free(y);
+        return -1;
+    }
+    if (wubu_ball_moe_forward(&moe, x, T, y, NULL) != 0) {
+        wubu_ball_moe_free(&moe);
+        free(x);
+        free(y);
+        return -1;
+    }
+    double cv_before = moe.stats.load_cv;
+    double maxvio_before = moe.stats.maxvio;
+
+    uint32_t iters = (steps > 0u) ? steps : 300u;
+    for (uint32_t it = 0; it < iters; it++) {
+        if (wubu_ball_moe_forward(&moe, x, T, y, NULL) != 0 ||
+            wubu_ball_moe_update_router_bias(&moe) != 0) {
+            wubu_ball_moe_free(&moe);
+            free(x);
+            free(y);
+            return -1;
+        }
+    }
+    if (wubu_ball_moe_forward(&moe, x, T, y, NULL) != 0) {
+        wubu_ball_moe_free(&moe);
+        free(x);
+        free(y);
+        return -1;
+    }
+    double cv_after = moe.stats.load_cv;
+    double maxvio_after = moe.stats.maxvio;
+    double excess = maxvio_after - 1.0;
+    WuBuBallMoEBenchResult bench;
+    memset(&bench, 0, sizeof(bench));
+    if (wubu_ball_moe_benchmark(&moe, x, T, 2u, &bench) != 0) {
+        wubu_ball_moe_free(&moe);
+        free(x);
+        free(y);
+        return -1;
+    }
+    bool balanced = (cv_after < 0.05) && (excess < 0.15);
+    printf("[WuBu MoE] experts=%u topk=%u hidden=%u tokens=%zu steps=%u "
+           "cv %.4f -> %.4f | maxvio %.4f -> %.4f (excess %.4f) | %.1f tok/s | balanced=%s\n",
+           n_experts, moe.top_k, hidden, T, iters, cv_before, cv_after,
+           maxvio_before, maxvio_after, excess, bench.tokens_per_sec,
+           balanced ? "yes" : "no");
+    fflush(stdout);
+    wubu_ball_moe_free(&moe);
+    free(x);
+    free(y);
+    return balanced ? 0 : 2;
+}
+
+/* ── BitBall 1.58-bit checkpoint format & CLI benchmark ── */
+
+#define WUBU_WBB_MAGIC "WUBUBB"
+#define WUBU_WBB_FORMAT_REV 1u
+
+typedef struct {
+    char     name[64];
+    size_t   offset;
+    uint32_t rows;
+    uint32_t cols;
+} WuBuLinearRange;
+
+typedef struct {
+    char     magic[8];
+    uint32_t format_rev;
+    uint32_t n_matrices;
+    uint32_t n_dense;
+    uint32_t encoding;
+    uint32_t group_size;
+    uint32_t act_bits;
+    uint32_t seed;
+    uint32_t has_fp32_eval;
+    uint32_t reserved;
+    uint64_t n_params;
+    uint64_t n_quant_weights;
+    uint64_t n_packed_bytes;
+    uint64_t n_scale_bytes;
+    uint64_t n_dense_elems;
+    uint64_t step;
+    uint64_t tokens_seen;
+    double   best_val_bpc;
+    double   fp32_bpc;
+    double   fp32_ppl;
+    char     source_path[1024];
+    WuBuConfig cfg;
+} WuBuWbbHeader;
+
+typedef struct {
+    char     name[64];
+    uint64_t param_offset;
+    uint32_t rows;
+    uint32_t cols;
+    uint32_t group_size;
+    uint32_t encoding;
+    uint32_t groups;
+    uint32_t packed_row_bytes;
+    uint64_t packed_bytes;
+    uint64_t scale_bytes;
+} WuBuWbbMatrixEntry;
+
+typedef struct {
+    uint64_t param_offset;
+    uint64_t n_elems;
+} WuBuWbbDenseEntry;
+
+static int wbb_write_exact(FILE *fp, const void *p, size_t n)
+{
+    return (n == 0u || fwrite(p, 1, n, fp) == n) ? 0 : -1;
+}
+
+static int wbb_read_exact(FILE *fp, void *p, size_t n)
+{
+    return (n == 0u || fread(p, 1, n, fp) == n) ? 0 : -1;
+}
+
+static size_t wubu_phys_layer_count(const WuBuConfig *cfg)
+{
+    return (cfg->share_every2 != 0u) ? (((size_t)cfg->n_layers + 1u) / 2u)
+                                     : (size_t)cfg->n_layers;
+}
+
+static void add_linear_range(WuBuLinearRange *out, size_t *n, size_t cap,
+                             const char *name, size_t offset, uint32_t rows, uint32_t cols)
+{
+    if (*n >= cap || rows == 0u || cols == 0u) return;
+    memset(&out[*n], 0, sizeof(out[*n]));
+    snprintf(out[*n].name, sizeof(out[*n].name), "%s", name);
+    out[*n].offset = offset;
+    out[*n].rows = rows;
+    out[*n].cols = cols;
+    (*n)++;
+}
+
+static size_t collect_linear_ranges(const WuBuModel *m, WuBuLinearRange *out, size_t cap)
+{
+    size_t n = 0u;
+    const size_t V = m->cfg.vocab_size;
+    const size_t D = m->cfg.d_model;
+    const size_t H = m->cfg.n_heads;
+    const size_t F = m->cfg.d_ff;
+    const size_t L = wubu_phys_layer_count(&m->cfg);
+    char nm[64];
+
+    if (m->cfg.tie_embeddings == 0u) {
+        if (m->cfg.lm_rank > 0u && m->off_lm_up != SIZE_MAX) {
+            add_linear_range(out, &n, cap, "lm_head_up", m->off_lm_up,
+                             m->cfg.lm_rank, (uint32_t)D);
+            add_linear_range(out, &n, cap, "lm_head_dn", m->off_lm_dn,
+                             (uint32_t)V, m->cfg.lm_rank);
+        } else if (m->off_lm_w != SIZE_MAX) {
+            add_linear_range(out, &n, cap, "lm_head", m->off_lm_w, (uint32_t)V, (uint32_t)D);
+        }
+    }
+    for (size_t l = 0; l < L; l++) {
+        size_t base = m->off_layers + l * m->layer_stride;
+        snprintf(nm, sizeof(nm), "L%zu.w_in", l);
+        add_linear_range(out, &n, cap, nm, base + m->lo_w_in, (uint32_t)D, (uint32_t)D);
+        snprintf(nm, sizeof(nm), "L%zu.w_decay", l);
+        add_linear_range(out, &n, cap, nm, base + m->lo_w_decay, (uint32_t)D, (uint32_t)D);
+        snprintf(nm, sizeof(nm), "L%zu.w_out", l);
+        add_linear_range(out, &n, cap, nm, base + m->lo_w_out, (uint32_t)D, (uint32_t)D);
+        snprintf(nm, sizeof(nm), "L%zu.w_gate", l);
+        add_linear_range(out, &n, cap, nm, base + m->lo_w_gate, (uint32_t)F, (uint32_t)D);
+        snprintf(nm, sizeof(nm), "L%zu.w_up", l);
+        add_linear_range(out, &n, cap, nm, base + m->lo_w_up, (uint32_t)F, (uint32_t)D);
+        snprintf(nm, sizeof(nm), "L%zu.w_down", l);
+        add_linear_range(out, &n, cap, nm, base + m->lo_w_down, (uint32_t)D, (uint32_t)F);
+        if (m->cfg.delta_mem != 0u) {
+            size_t R = m->cfg.delta_rank ? m->cfg.delta_rank : (D / H);
+            if (R > 32u) R = 32u;
+            size_t DR = H * R;
+            snprintf(nm, sizeof(nm), "L%zu.delta.w_k", l);
+            add_linear_range(out, &n, cap, nm, base + m->lo_delta_wk, (uint32_t)DR, (uint32_t)D);
+            snprintf(nm, sizeof(nm), "L%zu.delta.w_q", l);
+            add_linear_range(out, &n, cap, nm, base + m->lo_delta_wq, (uint32_t)DR, (uint32_t)D);
+            snprintf(nm, sizeof(nm), "L%zu.delta.w_v", l);
+            add_linear_range(out, &n, cap, nm, base + m->lo_delta_wv, (uint32_t)DR, (uint32_t)D);
+            snprintf(nm, sizeof(nm), "L%zu.delta.w_a", l);
+            add_linear_range(out, &n, cap, nm, base + m->lo_delta_wa, (uint32_t)H, (uint32_t)D);
+            snprintf(nm, sizeof(nm), "L%zu.delta.w_b", l);
+            add_linear_range(out, &n, cap, nm, base + m->lo_delta_wb, (uint32_t)H, (uint32_t)D);
+            snprintf(nm, sizeof(nm), "L%zu.delta.w_o", l);
+            add_linear_range(out, &n, cap, nm, base + m->lo_delta_wo, (uint32_t)D, (uint32_t)DR);
+        }
+        if (m->cfg.attn_window > 0u) {
+            snprintf(nm, sizeof(nm), "L%zu.attn_w_q", l);
+            add_linear_range(out, &n, cap, nm, base + m->lo_w_q, (uint32_t)D, (uint32_t)D);
+            snprintf(nm, sizeof(nm), "L%zu.attn_w_k", l);
+            add_linear_range(out, &n, cap, nm, base + m->lo_w_k, (uint32_t)D, (uint32_t)D);
+            snprintf(nm, sizeof(nm), "L%zu.attn_w_v", l);
+            add_linear_range(out, &n, cap, nm, base + m->lo_w_v, (uint32_t)D, (uint32_t)D);
+            snprintf(nm, sizeof(nm), "L%zu.attn_w_o", l);
+            add_linear_range(out, &n, cap, nm, base + m->lo_w_o, (uint32_t)D, (uint32_t)D);
+        }
+        if (m->cfg.head_gate != 0u) {
+            snprintf(nm, sizeof(nm), "L%zu.w_hgate", l);
+            add_linear_range(out, &n, cap, nm, base + m->lo_w_hgate, (uint32_t)H, (uint32_t)D);
+        }
+    }
+    if (m->cfg.mtp_steps > 1u) {
+        for (uint32_t k = 0; k + 1u < m->cfg.mtp_steps; k++) {
+            size_t base = m->off_mtp + (size_t)k * m->mtp_stride;
+            snprintf(nm, sizeof(nm), "mtp.%u.w_proj", k);
+            add_linear_range(out, &n, cap, nm, base + m->mo_w_proj,
+                             (uint32_t)D, (uint32_t)(2u * D));
+            if (m->cfg.mtp_tie_head == 0u) {
+                snprintf(nm, sizeof(nm), "mtp.%u.w_head", k);
+                add_linear_range(out, &n, cap, nm, base + m->mo_w_head,
+                                 (uint32_t)V, (uint32_t)D);
+            }
+        }
+    }
+    if (m->cfg.patch_size > 1u) {
+        add_linear_range(out, &n, cap, "patch_enc.w_in", m->off_patch_enc_w_in,
+                         (uint32_t)D, (uint32_t)D);
+        add_linear_range(out, &n, cap, "patch_dec.w_out", m->off_patch_dec_w_out,
+                         (uint32_t)D, (uint32_t)D);
+        if (m->cfg.patch_local_rec != 0u) {
+            add_linear_range(out, &n, cap, "patch_dec.w_gate", m->off_patch_dec_w_gate,
+                             (uint32_t)D, (uint32_t)D);
+        }
+    }
+    return n;
+}
+
+static size_t collect_dense_ranges(const WuBuModel *m, const WuBuLinearRange *specs,
+                                   size_t n_specs, WuBuWbbDenseEntry *out, size_t cap)
+{
+    uint8_t *mark = (uint8_t *)calloc(m->n_params, 1u);
+    if (!mark) return 0u;
+    for (size_t s = 0; s < n_specs; s++) {
+        size_t off = specs[s].offset;
+        size_t cnt = (size_t)specs[s].rows * (size_t)specs[s].cols;
+        if (off + cnt > m->n_params) continue;
+        memset(mark + off, 1, cnt);
+    }
+    size_t n = 0u;
+    size_t i = 0u;
+    while (i < m->n_params) {
+        if (mark[i]) {
+            i++;
+            continue;
+        }
+        size_t start = i;
+        while (i < m->n_params && !mark[i]) i++;
+        if (n < cap) {
+            out[n].param_offset = (uint64_t)start;
+            out[n].n_elems = (uint64_t)(i - start);
+            n++;
+        }
+    }
+    free(mark);
+    return n;
+}
+
+static void fill_real_activation_batch(const WuBuModel *m, uint32_t cols,
+                                       uint32_t batch, double *x_batch)
+{
+    const uint32_t V = m->cfg.vocab_size;
+    const uint32_t D = m->cfg.d_model;
+    const float *emb = m->params + m->off_emb;
+    for (uint32_t b = 0; b < batch; b++) {
+        uint32_t tok = (b * 37u + 1u) % V;
+        for (uint32_t j = 0; j < cols; j++) {
+            x_batch[(size_t)b * cols + j] = (double)emb[(size_t)tok * D + (j % D)];
+        }
+    }
+}
+
+static int wubu_bitball_quantize_and_save(const char *in_path, const char *out_path,
+                                          uint32_t group_size, uint32_t encoding,
+                                          double threshold_ratio, uint32_t bench_batch,
+                                          uint32_t bench_repeats, const char *val_path,
+                                          size_t eval_stride, uint32_t loops)
+{
+    WuBuModel m;
+    if (wubu_load(&m, in_path) != 0) {
+        fprintf(stderr, "ERROR: cannot load checkpoint %s\n", in_path);
+        return -1;
+    }
+
+    double fp32_bpc = 0.0, fp32_ppl = 0.0;
+    int has_fp32 = 0;
+    if (val_path) {
+        size_t vlen = 0u;
+        uint8_t *vbuf = read_entire_file(val_path, &vlen);
+        if (vbuf) {
+            WuBuEvalStats ev;
+            if (wubu_eval_bytes_ex(&m, vbuf, vlen, 64, eval_stride, loops, &ev) == 0) {
+                fp32_bpc = ev.bpc;
+                fp32_ppl = ev.ppl;
+                has_fp32 = 1;
+            }
+            free(vbuf);
+        }
+    }
+
+    size_t max_specs = 16u + 20u * (size_t)m.cfg.n_layers +
+                       8u * (size_t)m.cfg.mtp_steps + 12u;
+    WuBuLinearRange *specs = (WuBuLinearRange *)calloc(max_specs, sizeof(WuBuLinearRange));
+    if (!specs) {
+        wubu_free(&m);
+        return -1;
+    }
+    size_t n_specs = collect_linear_ranges(&m, specs, max_specs);
+    if (n_specs == 0u) {
+        fprintf(stderr, "ERROR: checkpoint has no linear matrices to quantize\n");
+        free(specs);
+        wubu_free(&m);
+        return -1;
+    }
+
+    uint32_t batch = bench_batch ? bench_batch : 8u;
+    uint32_t repeats = bench_repeats ? bench_repeats : 16u;
+    WuBuBitBallMatrix *mats = (WuBuBitBallMatrix *)calloc(n_specs, sizeof(WuBuBitBallMatrix));
+    WuBuWbbMatrixEntry *entries = NULL;
+    WuBuWbbDenseEntry *dense = NULL;
+    double *weights = NULL;
+    size_t weights_cap = 0u;
+    double *x_batch = NULL;
+    size_t x_cap = 0u;
+    double total_rel = 0.0, total_snr = 0.0, total_zero = 0.0;
+    double total_fp32_sec = 0.0, total_lut_sec = 0.0, max_parity = 0.0;
+    uint64_t total_weights = 0u, total_packed = 0u, total_scales = 0u;
+    int rc = 0;
+
+    if (!mats) {
+        rc = -1;
+        goto cleanup;
+    }
+    for (size_t s = 0; s < n_specs; s++) {
+        size_t cells = (size_t)specs[s].rows * (size_t)specs[s].cols;
+        if (cells > weights_cap) {
+            double *nw = (double *)realloc(weights, cells * sizeof(double));
+            if (!nw) { rc = -1; goto cleanup; }
+            weights = nw;
+            weights_cap = cells;
+        }
+        const float *w = m.params + specs[s].offset;
+        for (size_t i = 0; i < cells; i++) weights[i] = (double)w[i];
+
+        WuBuBitBallCfg bcfg;
+        wubu_bitball_default_cfg(&bcfg, specs[s].rows, specs[s].cols);
+        bcfg.encoding = (WuBuBitBallEncoding)encoding;
+        if (group_size > 0u) {
+            bcfg.group_size = group_size > specs[s].cols ? specs[s].cols : group_size;
+        } else {
+            bcfg.group_size = specs[s].cols;
+        }
+        if (threshold_ratio >= 0.0) bcfg.threshold_ratio = threshold_ratio;
+        if (bcfg.encoding == WUBU_BITBALL_PACK_TWO_BIT) bcfg.lut_trits = 4u;
+
+        if (wubu_bitball_matrix_init(&mats[s], &bcfg) != 0 ||
+            wubu_bitball_matrix_quantize(&mats[s], weights) != 0) {
+            fprintf(stderr, "ERROR: BitBall quantization failed for %s\n", specs[s].name);
+            rc = -1;
+            goto cleanup;
+        }
+        double rel = wubu_bitball_matrix_relative_error(&mats[s], weights);
+        double snr = wubu_bitball_matrix_snr_db(&mats[s], weights);
+        double zero = wubu_bitball_matrix_zero_ratio(&mats[s]);
+        total_rel += rel;
+        total_snr += snr;
+        total_zero += zero;
+        total_weights += (uint64_t)cells;
+        total_packed += (uint64_t)mats[s].packed_row_bytes * (uint64_t)specs[s].rows;
+        total_scales += (uint64_t)mats[s].groups * (uint64_t)specs[s].rows;
+
+        size_t x_need = (size_t)batch * (size_t)specs[s].cols;
+        if (x_need > x_cap) {
+            double *nx = (double *)realloc(x_batch, x_need * sizeof(double));
+            if (!nx) { rc = -1; goto cleanup; }
+            x_batch = nx;
+            x_cap = x_need;
+        }
+        fill_real_activation_batch(&m, specs[s].cols, batch, x_batch);
+        WuBuBitBallBenchReport rep;
+        memset(&rep, 0, sizeof(rep));
+        if (wubu_bitball_benchmark(&mats[s], x_batch, batch, repeats, &rep) != 0) {
+            fprintf(stderr, "ERROR: BitBall benchmark failed for %s\n", specs[s].name);
+            rc = -1;
+            goto cleanup;
+        }
+        total_fp32_sec += rep.fp32_seconds;
+        total_lut_sec += rep.lut_seconds;
+        if (rep.parity_max_abs > max_parity) max_parity = rep.parity_max_abs;
+    }
+
+    size_t max_dense = m.cfg.n_layers * 8u + 64u;
+    dense = (WuBuWbbDenseEntry *)calloc(max_dense, sizeof(WuBuWbbDenseEntry));
+    if (!dense) { rc = -1; goto cleanup; }
+    size_t n_dense = collect_dense_ranges(&m, specs, n_specs, dense, max_dense);
+    uint64_t dense_elems = 0u;
+    for (size_t i = 0; i < n_dense; i++) dense_elems += dense[i].n_elems;
+
+    entries = (WuBuWbbMatrixEntry *)calloc(n_specs, sizeof(WuBuWbbMatrixEntry));
+    if (!entries) { rc = -1; goto cleanup; }
+    for (size_t s = 0; s < n_specs; s++) {
+        memset(&entries[s], 0, sizeof(entries[s]));
+        snprintf(entries[s].name, sizeof(entries[s].name), "%s", specs[s].name);
+        entries[s].param_offset = (uint64_t)specs[s].offset;
+        entries[s].rows = specs[s].rows;
+        entries[s].cols = specs[s].cols;
+        entries[s].group_size = mats[s].group_size;
+        entries[s].encoding = (uint32_t)mats[s].encoding;
+        entries[s].groups = mats[s].groups;
+        entries[s].packed_row_bytes = mats[s].packed_row_bytes;
+        entries[s].packed_bytes = (uint64_t)mats[s].packed_row_bytes * (uint64_t)specs[s].rows;
+        entries[s].scale_bytes = (uint64_t)mats[s].groups * (uint64_t)specs[s].rows * sizeof(double);
+    }
+
+    WuBuWbbHeader hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    memcpy(hdr.magic, WUBU_WBB_MAGIC, sizeof(WUBU_WBB_MAGIC));
+    hdr.format_rev = WUBU_WBB_FORMAT_REV;
+    hdr.n_matrices = (uint32_t)n_specs;
+    hdr.n_dense = (uint32_t)n_dense;
+    hdr.encoding = encoding;
+    hdr.group_size = group_size;
+    hdr.act_bits = 8u;
+    hdr.seed = (uint32_t)(wubu_config_fingerprint(&m.cfg) & 0xFFFFFFFFu);
+    hdr.has_fp32_eval = has_fp32 ? 1u : 0u;
+    hdr.n_params = (uint64_t)m.n_params;
+    hdr.n_quant_weights = total_weights;
+    hdr.n_packed_bytes = total_packed;
+    hdr.n_scale_bytes = total_scales * sizeof(double);
+    hdr.n_dense_elems = dense_elems;
+    hdr.step = m.step;
+    hdr.tokens_seen = m.tokens_seen;
+    hdr.best_val_bpc = m.best_val_bpc;
+    hdr.fp32_bpc = fp32_bpc;
+    hdr.fp32_ppl = fp32_ppl;
+    snprintf(hdr.source_path, sizeof(hdr.source_path), "%s", in_path);
+    hdr.cfg = m.cfg;
+
+    FILE *fp = fopen(out_path, "wb");
+    if (!fp) {
+        fprintf(stderr, "ERROR: cannot open %s for writing\n", out_path);
+        rc = -1;
+        goto cleanup;
+    }
+    int wrc = 0;
+    wrc |= wbb_write_exact(fp, &hdr, sizeof(hdr));
+    wrc |= wbb_write_exact(fp, entries, n_specs * sizeof(entries[0]));
+    wrc |= wbb_write_exact(fp, dense, n_dense * sizeof(dense[0]));
+    for (size_t s = 0; s < n_specs && wrc == 0; s++) {
+        size_t scale_n = (size_t)entries[s].groups * (size_t)entries[s].rows;
+        wrc |= wbb_write_exact(fp, mats[s].scales, scale_n * sizeof(double));
+        wrc |= wbb_write_exact(fp, mats[s].packed, (size_t)entries[s].packed_bytes);
+    }
+    for (size_t i = 0; i < n_dense && wrc == 0; i++) {
+        wrc |= wbb_write_exact(fp, m.params + dense[i].param_offset,
+                               (size_t)dense[i].n_elems * sizeof(float));
+    }
+    if (fclose(fp) != 0) wrc = -1;
+    if (wrc != 0) {
+        fprintf(stderr, "ERROR: failed writing %s\n", out_path);
+        rc = -1;
+        goto cleanup;
+    }
+
+    double fp32_tps = (total_fp32_sec > 1e-12) ? ((double)batch / total_fp32_sec) : 0.0;
+    double bit_tps = (total_lut_sec > 1e-12) ? ((double)batch / total_lut_sec) : 0.0;
+    double speedup = (total_lut_sec > 1e-12) ? (total_fp32_sec / total_lut_sec) : 0.0;
+    double bits_per_w = (double)(total_packed * 8u) / (double)(total_weights ? total_weights : 1u);
+    double fp32_bytes = (double)total_weights * 4.0;
+    double packed_bytes = (double)total_packed + (double)hdr.n_scale_bytes;
+    double compression = (packed_bytes > 0.0) ? (fp32_bytes / packed_bytes) : 0.0;
+    printf("[WuBu BitBall quantize] in=%s out=%s tensors=%zu weights=%llu bits_per_weight=%.3f "
+           "compression=%.3fx rel_err=%.5f snr_db=%.2f zero_ratio=%.3f\n",
+           in_path, out_path, n_specs, (unsigned long long)total_weights,
+           bits_per_w, compression, total_rel / (double)n_specs,
+           total_snr / (double)n_specs, total_zero / (double)n_specs);
+    printf("[WuBu BitBall quantize] linear tok/s: fp32=%.1f bitball=%.1f speedup=%.3fx parity_max_abs=%.3e\n",
+           fp32_tps, bit_tps, speedup, max_parity);
+    printf("[WuBu BitBall quantize] saved %s (%llu quantized weights, %zu dense spans, %llu params)\n",
+           out_path, (unsigned long long)total_weights, n_dense,
+           (unsigned long long)m.n_params);
+    fflush(stdout);
+
+cleanup:
+    if (mats) {
+        for (size_t s = 0; s < n_specs; s++) wubu_bitball_matrix_free(&mats[s]);
+        free(mats);
+    }
+    free(entries);
+    free(dense);
+    free(weights);
+    free(x_batch);
+    free(specs);
+    wubu_free(&m);
+    return rc;
+}
+
+static int wubu_bitball_eval(const char *wbb_path, const char *val_path,
+                             size_t eval_stride, uint32_t loops,
+                             uint32_t bench_batch, uint32_t bench_repeats)
+{
+    FILE *fp = fopen(wbb_path, "rb");
+    if (!fp) {
+        fprintf(stderr, "ERROR: cannot open %s\n", wbb_path);
+        return -1;
+    }
+    WuBuWbbHeader hdr;
+    if (wbb_read_exact(fp, &hdr, sizeof(hdr)) != 0 ||
+        memcmp(hdr.magic, WUBU_WBB_MAGIC, sizeof(WUBU_WBB_MAGIC)) != 0 ||
+        hdr.format_rev != WUBU_WBB_FORMAT_REV ||
+        hdr.n_matrices == 0u || hdr.n_matrices > 100000u ||
+        hdr.n_dense > 1000000u) {
+        fprintf(stderr, "ERROR: invalid .wbb header in %s\n", wbb_path);
+        fclose(fp);
+        return -1;
+    }
+    WuBuWbbMatrixEntry *entries = (WuBuWbbMatrixEntry *)calloc(
+        hdr.n_matrices, sizeof(WuBuWbbMatrixEntry));
+    WuBuWbbDenseEntry *dense = (WuBuWbbDenseEntry *)calloc(
+        hdr.n_dense ? hdr.n_dense : 1u, sizeof(WuBuWbbDenseEntry));
+    WuBuBitBallMatrix *mats = NULL;
+    WuBuModel m;
+    memset(&m, 0, sizeof(m));
+    int m_inited = 0;
+    int rc = 0;
+    if (!entries || !dense ||
+        wbb_read_exact(fp, entries, hdr.n_matrices * sizeof(entries[0])) != 0 ||
+        wbb_read_exact(fp, dense, hdr.n_dense * sizeof(dense[0])) != 0) {
+        fprintf(stderr, "ERROR: truncated .wbb index in %s\n", wbb_path);
+        rc = -1;
+        goto cleanup;
+    }
+    if (wubu_init(&m, &hdr.cfg, hdr.seed) != 0) {
+        fprintf(stderr, "ERROR: cannot reconstruct model config from %s\n", wbb_path);
+        rc = -1;
+        goto cleanup;
+    }
+    m_inited = 1;
+    mats = (WuBuBitBallMatrix *)calloc(hdr.n_matrices, sizeof(WuBuBitBallMatrix));
+    if (!mats) { rc = -1; goto cleanup; }
+
+    for (uint32_t s = 0; s < hdr.n_matrices; s++) {
+        WuBuWbbMatrixEntry *e = &entries[s];
+        size_t cells = (size_t)e->rows * (size_t)e->cols;
+        if (cells == 0u || e->group_size == 0u ||
+            e->encoding > (uint32_t)WUBU_BITBALL_PACK_BASE3 ||
+            e->param_offset + (uint64_t)cells > (uint64_t)m.n_params) {
+            fprintf(stderr, "ERROR: invalid matrix %u in %s\n", s, wbb_path);
+            rc = -1;
+            goto cleanup;
+        }
+        WuBuBitBallCfg bcfg;
+        wubu_bitball_default_cfg(&bcfg, e->rows, e->cols);
+        bcfg.encoding = (WuBuBitBallEncoding)e->encoding;
+        bcfg.group_size = e->group_size;
+        if (wubu_bitball_matrix_init(&mats[s], &bcfg) != 0) {
+            fprintf(stderr, "ERROR: matrix init failed for %u\n", s);
+            rc = -1;
+            goto cleanup;
+        }
+        size_t scale_n = (size_t)e->groups * (size_t)e->rows;
+        if (wbb_read_exact(fp, mats[s].scales, scale_n * sizeof(double)) != 0 ||
+            wbb_read_exact(fp, mats[s].packed, (size_t)e->packed_bytes) != 0) {
+            fprintf(stderr, "ERROR: truncated matrix data in %s\n", wbb_path);
+            rc = -1;
+            goto cleanup;
+        }
+        double *wb = (double *)malloc(cells * sizeof(double));
+        if (!wb) { rc = -1; goto cleanup; }
+        if (wubu_bitball_matrix_dequantize(&mats[s], wb) != 0) {
+            free(wb);
+            rc = -1;
+            goto cleanup;
+        }
+        for (size_t i = 0; i < cells; i++) {
+            m.params[e->param_offset + i] = (float)wb[i];
+        }
+        free(wb);
+    }
+    for (uint32_t i = 0; i < hdr.n_dense; i++) {
+        uint64_t off = dense[i].param_offset;
+        uint64_t cnt = dense[i].n_elems;
+        if (off + cnt > (uint64_t)m.n_params ||
+            wbb_read_exact(fp, m.params + off, (size_t)cnt * sizeof(float)) != 0) {
+            fprintf(stderr, "ERROR: truncated dense tensor data in %s\n", wbb_path);
+            rc = -1;
+            goto cleanup;
+        }
+    }
+    fclose(fp);
+    fp = NULL;
+
+    uint32_t batch = bench_batch ? bench_batch : 8u;
+    uint32_t repeats = bench_repeats ? bench_repeats : 16u;
+    double total_fp32_sec = 0.0, total_lut_sec = 0.0, max_parity = 0.0;
+    double *x_batch = NULL;
+    size_t x_cap = 0u;
+    for (uint32_t s = 0; s < hdr.n_matrices; s++) {
+        size_t x_need = (size_t)batch * (size_t)entries[s].cols;
+        if (x_need > x_cap) {
+            double *nx = (double *)realloc(x_batch, x_need * sizeof(double));
+            if (!nx) { rc = -1; goto cleanup; }
+            x_batch = nx;
+            x_cap = x_need;
+        }
+        fill_real_activation_batch(&m, entries[s].cols, batch, x_batch);
+        WuBuBitBallBenchReport rep;
+        memset(&rep, 0, sizeof(rep));
+        if (wubu_bitball_benchmark(&mats[s], x_batch, batch, repeats, &rep) != 0) {
+            rc = -1;
+            goto cleanup;
+        }
+        total_fp32_sec += rep.fp32_seconds;
+        total_lut_sec += rep.lut_seconds;
+        if (rep.parity_max_abs > max_parity) max_parity = rep.parity_max_abs;
+    }
+    free(x_batch);
+    x_batch = NULL;
+
+    double bit_bpc = 0.0, bit_ppl = 0.0, bit_eval_tps = 0.0;
+    double fp32_bpc = hdr.fp32_bpc, fp32_ppl = hdr.fp32_ppl;
+    int has_fp32 = (int)hdr.has_fp32_eval;
+    int has_eval = 0;
+    if (val_path) {
+        size_t vlen = 0u;
+        uint8_t *vbuf = read_entire_file(val_path, &vlen);
+        if (vbuf) {
+            WuBuEvalStats ev;
+            if (wubu_eval_bytes_ex(&m, vbuf, vlen, 64, eval_stride, loops, &ev) == 0) {
+                bit_bpc = ev.bpc;
+                bit_ppl = ev.ppl;
+                bit_eval_tps = ev.eval_tok_per_sec;
+                has_eval = 1;
+            }
+            if (!has_fp32 && hdr.source_path[0]) {
+                WuBuModel ref;
+                if (wubu_load(&ref, hdr.source_path) == 0) {
+                    WuBuEvalStats rev;
+                    if (wubu_eval_bytes_ex(&ref, vbuf, vlen, 64, eval_stride, loops, &rev) == 0) {
+                        fp32_bpc = rev.bpc;
+                        fp32_ppl = rev.ppl;
+                        has_fp32 = 1;
+                    }
+                    wubu_free(&ref);
+                }
+            }
+            free(vbuf);
+        }
+    }
+
+    double fp32_tps = (total_fp32_sec > 1e-12) ? ((double)batch / total_fp32_sec) : 0.0;
+    double bit_tps = (total_lut_sec > 1e-12) ? ((double)batch / total_lut_sec) : 0.0;
+    double speedup = (total_lut_sec > 1e-12) ? (total_fp32_sec / total_lut_sec) : 0.0;
+    printf("[WuBu BitBall eval] wbb=%s tensors=%u dense_spans=%u weights=%llu\n",
+           wbb_path, hdr.n_matrices, hdr.n_dense,
+           (unsigned long long)hdr.n_quant_weights);
+    printf("[WuBu BitBall eval] val_bpc=%.4f val_ppl=%.2f fp32_bpc=%.4f fp32_ppl=%.2f "
+           "delta_bpc=%.4f delta_ppl=%.2f eval_tok_per_sec=%.1f has_eval=%d\n",
+           has_eval ? bit_bpc : 0.0, has_eval ? bit_ppl : 0.0,
+           has_fp32 ? fp32_bpc : 0.0, has_fp32 ? fp32_ppl : 0.0,
+           (has_eval && has_fp32) ? (bit_bpc - fp32_bpc) : 0.0,
+           (has_eval && has_fp32) ? (bit_ppl - fp32_ppl) : 0.0,
+           bit_eval_tps, has_eval);
+    printf("[WuBu BitBall eval] linear tok/s: fp32=%.1f bitball=%.1f speedup=%.3fx parity_max_abs=%.3e\n",
+           fp32_tps, bit_tps, speedup, max_parity);
+    fflush(stdout);
+
+cleanup:
+    if (fp) fclose(fp);
+    if (mats) {
+        for (uint32_t s = 0; s < hdr.n_matrices; s++) wubu_bitball_matrix_free(&mats[s]);
+        free(mats);
+    }
+    free(entries);
+    free(dense);
+    if (m_inited) wubu_free(&m);
+    return rc;
+}
 
 /* ── Fast exact byte-level log-probability evaluator (--eval-logprobs) ── */
 
@@ -472,8 +1670,14 @@ static void print_usage(const char *prog)
     printf("  Eval:   %s --eval <ckpt.wubu> [--val <val.txt>] [--val-domains name:path,...] [--loops K]\n"
            "             [--eval-stride N] [--sweep-loops] [--slop-gate] [--scorecard-json <out.json>] [--mmap-load]\n", prog);
     printf("  LogP:   %s --eval-logprobs <ckpt.wubu> [--stdin-jsonl] [--loops K]\n", prog);
-    printf("  Infer:  %s --load <ckpt.wubu> --prompt \"...\" [--tokens N] [--temp T] [--top-p P] [--seed S] [--spec-mtp]\n"
-           "             [--loops K] [--contrastive-loop gamma]\n", prog);
+    printf("  Infer:  %s --load <ckpt.wubu> --prompt \"...\" [--tokens N] [--max-tokens N] [--temp T] [--top-p P]\n"
+           "             [--top-k K] [--seed S] [--spec-mtp] [--infer-mode ar|mtp|diffusion|ttc|loop|chat|fim|tool|embed|omni]\n"
+           "             [--tool-name NAME] [--loops K] [--contrastive-loop gamma]\n", prog);
+    printf("  BitBall:%s --quantize-bitball <in.wubu> <out.wbb> [--val <val.txt>] [--bitball-encoding base3|two-bit]\n"
+           "             [--bitball-group-size G] [--bitball-threshold-ratio R] [--bitball-repeats N] [--bitball-batch N]\n"
+           "             %s --eval-bitball <out.wbb> [--val <val.txt>] [--bitball-repeats N] [--bitball-batch N]\n", prog, prog);
+    printf("  MoE:    %s --load <ckpt.wubu> --moe-experts E [--moe-topk K] [--moe-hidden H] [--moe-steps N]\n"
+           "             [--moe-reps N] [--moe-bias-rate R]\n", prog);
     printf("  Live:   %s --load <ckpt.wubu> --live [--adapt-steps 3] [--adapt-lr 1e-3] [--save <out.wubu>]\n"
            "             [--loops K] [--contrastive-loop gamma]\n", prog);
 }
@@ -694,6 +1898,19 @@ int main(int argc, char **argv)
     double temp        = 0.75;
     double top_p       = 0.90;
     uint64_t seed      = 42ULL;
+    uint32_t top_k     = 0u;
+    const char *infer_mode = NULL;
+    const char *tool_name = "wubu";
+    const char *quantize_bitball_in = NULL;
+    const char *quantize_bitball_out = NULL;
+    const char *eval_bitball_path = NULL;
+    uint32_t moe_experts = 0u, moe_topk = 0u, moe_hidden = 0u;
+    uint32_t moe_steps = 0u, moe_reps = 0u;
+    double moe_bias_rate = 0.0;
+    uint32_t bitball_group_size = 0u;
+    uint32_t bitball_encoding = (uint32_t)WUBU_BITBALL_PACK_BASE3;
+    double bitball_threshold_ratio = -1.0;
+    uint32_t bitball_repeats = 16u, bitball_batch = 8u;
 
     for (int i = 1; i < argc; i++) {
         if      (strcmp(argv[i], "--train") == 0 && i + 1 < argc)        train_path   = argv[++i];
@@ -1170,8 +2387,62 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--adapt-steps") == 0 && i + 1 < argc)  adapt_steps  = atoi(argv[++i]);
         else if (strcmp(argv[i], "--adapt-lr") == 0 && i + 1 < argc)     adapt_lr     = atof(argv[++i]);
         else if (strcmp(argv[i], "--tokens") == 0 && i + 1 < argc)       gen_tokens   = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--max-tokens") == 0 && i + 1 < argc)   gen_tokens   = atoi(argv[++i]);
         else if (strcmp(argv[i], "--temp") == 0 && i + 1 < argc)         temp         = atof(argv[++i]);
         else if (strcmp(argv[i], "--top-p") == 0 && i + 1 < argc)        top_p        = atof(argv[++i]);
+        else if (strcmp(argv[i], "--top-k") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            top_k = (v > 0) ? (uint32_t)v : 0u;
+        }
+        else if (strcmp(argv[i], "--infer-mode") == 0 && i + 1 < argc)   infer_mode   = argv[++i];
+        else if (strcmp(argv[i], "--tool-name") == 0 && i + 1 < argc)    tool_name    = argv[++i];
+        else if (strcmp(argv[i], "--quantize-bitball") == 0 && i + 2 < argc) {
+            quantize_bitball_in  = argv[++i];
+            quantize_bitball_out = argv[++i];
+        }
+        else if (strcmp(argv[i], "--eval-bitball") == 0 && i + 1 < argc) eval_bitball_path = argv[++i];
+        else if (strcmp(argv[i], "--moe-experts") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            moe_experts = (v > 0) ? (uint32_t)v : 0u;
+        }
+        else if (strcmp(argv[i], "--moe-topk") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            moe_topk = (v > 0) ? (uint32_t)v : 0u;
+        }
+        else if (strcmp(argv[i], "--moe-hidden") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            moe_hidden = (v > 0) ? (uint32_t)v : 0u;
+        }
+        else if (strcmp(argv[i], "--moe-steps") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            moe_steps = (v > 0) ? (uint32_t)v : 0u;
+        }
+        else if (strcmp(argv[i], "--moe-reps") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            moe_reps = (v > 0) ? (uint32_t)v : 0u;
+        }
+        else if (strcmp(argv[i], "--moe-bias-rate") == 0 && i + 1 < argc) moe_bias_rate = atof(argv[++i]);
+        else if (strcmp(argv[i], "--bitball-group-size") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            bitball_group_size = (v > 0) ? (uint32_t)v : 0u;
+        }
+        else if (strcmp(argv[i], "--bitball-encoding") == 0 && i + 1 < argc) {
+            const char *be = argv[++i];
+            bitball_encoding = (strcmp(be, "two-bit") == 0 || strcmp(be, "2bit") == 0)
+                             ? (uint32_t)WUBU_BITBALL_PACK_TWO_BIT
+                             : (uint32_t)WUBU_BITBALL_PACK_BASE3;
+        }
+        else if (strcmp(argv[i], "--bitball-threshold-ratio") == 0 && i + 1 < argc) {
+            bitball_threshold_ratio = atof(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--bitball-repeats") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            bitball_repeats = (v > 0) ? (uint32_t)v : 1u;
+        }
+        else if (strcmp(argv[i], "--bitball-batch") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            bitball_batch = (v > 0) ? (uint32_t)v : 1u;
+        }
         else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc)         seed         = (uint64_t)strtoull(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--scale") == 0 && i + 1 < argc) {
             const char *sc = argv[++i];
@@ -1596,6 +2867,23 @@ int main(int argc, char **argv)
         return (rc_e == 0 && rc_h == 0 && rc_d == 0 && hdr.valid && snr > 15.0) ? 0 : 1;
     }
 
+    if (quantize_bitball_in && quantize_bitball_out) {
+        int rc = wubu_bitball_quantize_and_save(
+            quantize_bitball_in, quantize_bitball_out,
+            bitball_group_size, bitball_encoding, bitball_threshold_ratio,
+            bitball_batch, bitball_repeats, val_path, eval_stride,
+            (uint32_t)(loops > 0 ? loops : 0));
+        return rc == 0 ? 0 : 1;
+    }
+
+    if (eval_bitball_path) {
+        int rc = wubu_bitball_eval(
+            eval_bitball_path, val_path, eval_stride,
+            (uint32_t)(loops > 0 ? loops : 0),
+            bitball_batch, bitball_repeats);
+        return rc == 0 ? 0 : 1;
+    }
+
     if (eval_lp_path) {
         WuBuModel m;
         if (wubu_load(&m, eval_lp_path) != 0) {
@@ -1773,6 +3061,22 @@ int main(int argc, char **argv)
         if (has_c_min_base) m.cfg.c_min_base = (float)c_min_base;
         if (has_c_min_ratio) m.cfg.c_min_ratio = (float)c_min_ratio;
         apply_pretrain_overrides(&m.cfg, &pretrain_ov);
+        if (moe_experts > 0u) {
+            int rc = run_moe_balance(&m, moe_experts, moe_topk, moe_hidden,
+                                     moe_steps, moe_reps, moe_bias_rate, seed);
+            wubu_free(&m);
+            return rc;
+        }
+        if (infer_mode) {
+            uint32_t mt = (gen_tokens > 0) ? (uint32_t)gen_tokens : 1u;
+            int rc = run_flex_infer_mode(&m, infer_mode,
+                                         prompt ? prompt : "ROMEO:\n",
+                                         mt, temp, top_p, top_k,
+                                         (uint32_t)(loops > 0 ? loops : (int)1),
+                                         seed, tool_name);
+            wubu_free(&m);
+            return rc == 0 ? 0 : 1;
+        }
         if (live_mode || interactive) {
             printf("WuBu %s REPL (type text + Enter; commands: /save, Ctrl+D to quit)\n",
                    live_mode ? "LIVE-USE + LIVE-ADAPT" : "Interactive");

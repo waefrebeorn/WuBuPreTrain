@@ -1,0 +1,209 @@
+#!/usr/bin/env bash
+# WuBu end-to-end CLI integration test.
+#
+# Exercises the real CLI surface against a freshly trained .wubu checkpoint:
+#   1. --infer-mode chat / ar / mtp / ttc
+#   2. --quantize-bitball -> .wbb -> --eval-bitball roundtrip
+#   3. --moe-experts aux-loss-free balancing (CV < 0.05, excess MaxVio < 0.15)
+#
+# Usage: ./scripts/wubu_cli_integration_test.sh [wubu_binary]
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT_DIR"
+
+BIN="${1:-${WUBU_BIN:-./wubu_fast}}"
+if [ ! -x "$BIN" ]; then
+  echo "ERROR: CLI binary '$BIN' not found; run 'make fast' first" >&2
+  exit 1
+fi
+
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/wubu_cli_it.XXXXXX")"
+trap 'rm -rf "$WORK"' EXIT
+
+PASS=0
+FAIL=0
+pass() { echo "  [PASS] $1"; PASS=$((PASS + 1)); }
+fail() { echo "  [FAIL] $1" >&2; FAIL=$((FAIL + 1)); }
+
+echo "=== WuBu End-to-End CLI Integration Tests (bin=$BIN) ==="
+
+CORPUS="$WORK/corpus.txt"
+python3 - "$CORPUS" <<'PYEOF'
+import sys
+s = "WuBu nested Poincare ball hyperbolic geometry recursive self improvement C11 pretraining. " * 60
+open(sys.argv[1], "w").write(s)
+PYEOF
+
+CKPT="$WORK/model.wubu"
+WBB="$WORK/model.wbb"
+
+if "$BIN" --train "$CORPUS" --val "$CORPUS" --scale tiny --steps 2 --batch 4 \
+     --workers 2 --seed 42 --save "$CKPT" >"$WORK/train.log" 2>&1 && [ -s "$CKPT" ]; then
+  pass "trained real .wubu checkpoint ($(stat -c%s "$CKPT") bytes)"
+else
+  cat "$WORK/train.log" >&2
+  fail "train real .wubu checkpoint"
+fi
+
+# 1. Real .wubu -> --infer-mode chat / ar / mtp / ttc
+for mode in chat ar mtp ttc; do
+  LOG="$WORK/infer_$mode.log"
+  if "$BIN" --load "$CKPT" --prompt "ROMEO:" --tokens 8 --temp 0.0 \
+       --infer-mode "$mode" >"$LOG" 2>&1; then
+    if METRIC="$(python3 - "$LOG" "$mode" <<'PYEOF'
+import math, re, sys
+log = open(sys.argv[1], errors="ignore").read()
+mode = sys.argv[2]
+m = re.search(
+    r"\[WuBu infer\] mode=(\S+) tokens=(\d+) loops=(\d+) "
+    r"tok_per_sec=([0-9.]+) entropy=([0-9.]+) accept=([0-9.]+)", log)
+if not m or m.group(1) != mode:
+    print(f"missing infer metrics for mode={mode}", file=sys.stderr)
+    sys.exit(1)
+tokens = int(m.group(2))
+tps = float(m.group(4))
+if tokens <= 0 or not math.isfinite(tps) or tps <= 0.0:
+    print(f"invalid infer metrics tokens={tokens} tps={tps}", file=sys.stderr)
+    sys.exit(1)
+print(f"tokens={tokens} tok_per_sec={tps:.2f} entropy={float(m.group(5)):.4f}")
+PYEOF
+    )"; then
+      pass "infer-mode $mode -> $METRIC"
+    else
+      cat "$LOG" >&2
+      fail "infer-mode $mode metric parse"
+    fi
+  else
+    cat "$LOG" >&2
+    fail "infer-mode $mode exited non-zero"
+  fi
+done
+
+# 2. BitBall quantize -> .wbb -> eval roundtrip
+QLOG="$WORK/quantize.log"
+ELOG="$WORK/eval_bitball.log"
+if "$BIN" --quantize-bitball "$CKPT" "$WBB" --val "$CORPUS" \
+     --bitball-repeats 4 --bitball-batch 4 >"$QLOG" 2>&1 && [ -s "$WBB" ]; then
+  if QMETRIC="$(python3 - "$QLOG" <<'PYEOF'
+import math, re, sys
+log = open(sys.argv[1], errors="ignore").read()
+m = re.search(
+    r"\[WuBu BitBall quantize\].*tensors=(\d+) weights=(\d+) "
+    r"bits_per_weight=([0-9.]+) compression=([0-9.]+)x rel_err=([0-9.]+) "
+    r"snr_db=([0-9.]+) zero_ratio=([0-9.]+)", log)
+p = re.search(r"\[WuBu BitBall quantize\].*parity_max_abs=([0-9.eE+-]+)", log)
+if not m or not p:
+    print("missing quantize metrics", file=sys.stderr)
+    sys.exit(1)
+bits = float(m.group(3)); comp = float(m.group(4)); parity = float(p.group(1))
+if not (math.isfinite(bits) and 0.0 < bits < 8.0):
+    print(f"invalid bits_per_weight={bits}", file=sys.stderr)
+    sys.exit(1)
+if not (math.isfinite(comp) and comp > 1.0):
+    print(f"insufficient compression={comp}x", file=sys.stderr)
+    sys.exit(1)
+if not (math.isfinite(parity) and parity < 1e-12):
+    print(f"quantize parity not exact: {parity}", file=sys.stderr)
+    sys.exit(1)
+print(f"tensors={m.group(1)} bits_per_weight={bits:.3f} "
+      f"compression={comp:.3f}x parity={parity:.3e}")
+PYEOF
+  )"; then
+    if [ "$(stat -c%s "$WBB")" -lt "$(stat -c%s "$CKPT")" ]; then
+      pass "quantize-bitball -> .wbb ($QMETRIC)"
+    else
+      fail "quantize-bitball .wbb not smaller than .wubu"
+    fi
+  else
+    cat "$QLOG" >&2
+    fail "quantize-bitball metric parse"
+  fi
+else
+  cat "$QLOG" >&2
+  fail "quantize-bitball exited non-zero"
+fi
+
+if "$BIN" --eval-bitball "$WBB" --val "$CORPUS" \
+     --bitball-repeats 4 --bitball-batch 4 >"$ELOG" 2>&1; then
+  if EMETRIC="$(python3 - "$ELOG" <<'PYEOF'
+import math, re, sys
+log = open(sys.argv[1], errors="ignore").read()
+m = re.search(
+    r"\[WuBu BitBall eval\].*val_bpc=([0-9.]+) val_ppl=([0-9.]+) "
+    r"fp32_bpc=([0-9.]+) fp32_ppl=([0-9.]+) delta_bpc=([-0-9.]+) "
+    r"delta_ppl=([-0-9.]+) eval_tok_per_sec=([0-9.]+) has_eval=(\d+)", log)
+p = re.search(r"\[WuBu BitBall eval\].*parity_max_abs=([0-9.eE+-]+)", log)
+if not m or not p:
+    print("missing eval metrics", file=sys.stderr)
+    sys.exit(1)
+has_eval = int(m.group(8))
+tps = float(m.group(7))
+parity = float(p.group(1))
+if has_eval != 1:
+    print("eval-bitball did not evaluate validation data", file=sys.stderr)
+    sys.exit(1)
+if not (math.isfinite(tps) and tps > 0.0):
+    print(f"invalid eval tok/s {tps}", file=sys.stderr)
+    sys.exit(1)
+if not (math.isfinite(parity) and parity < 1e-12):
+    print(f"eval parity not exact: {parity}", file=sys.stderr)
+    sys.exit(1)
+print(f"val_bpc={float(m.group(1)):.4f} fp32_bpc={float(m.group(3)):.4f} "
+      f"delta_bpc={float(m.group(5)):.4f} eval_tok_per_sec={tps:.1f} "
+      f"parity={parity:.3e}")
+PYEOF
+  )"; then
+    pass "eval-bitball roundtrip ($EMETRIC)"
+  else
+    cat "$ELOG" >&2
+    fail "eval-bitball metric parse"
+  fi
+else
+  cat "$ELOG" >&2
+  fail "eval-bitball exited non-zero"
+fi
+
+# 3. Aux-loss-free MoE router balancing (CV < 0.05, excess MaxVio < 0.15)
+MLOG="$WORK/moe.log"
+if "$BIN" --load "$CKPT" --moe-experts 4 --moe-topk 2 --moe-reps 2 \
+     --moe-steps 200 >"$MLOG" 2>&1; then
+  if MMETRIC="$(python3 - "$MLOG" <<'PYEOF'
+import math, re, sys
+log = open(sys.argv[1], errors="ignore").read()
+m = re.search(
+    r"\[WuBu MoE\] experts=(\d+) topk=(\d+) hidden=(\d+) tokens=(\d+) "
+    r"steps=(\d+) cv ([-0-9.]+) -> ([-0-9.]+) \| maxvio ([-0-9.]+) -> "
+    r"([-0-9.]+) \(excess ([-0-9.]+)\) \| ([0-9.]+) tok/s \| balanced=(\w+)",
+    log)
+if not m:
+    print("missing MoE metrics", file=sys.stderr)
+    sys.exit(1)
+cv_before = float(m.group(6)); cv_after = float(m.group(7))
+maxvio_after = float(m.group(9)); excess = float(m.group(10))
+balanced = m.group(12)
+if not (math.isfinite(cv_after) and cv_after < 0.05):
+    print(f"MoE CV after balancing too high: {cv_after:.4f} (need < 0.05)", file=sys.stderr)
+    sys.exit(1)
+if not (math.isfinite(excess) and excess < 0.15):
+    print(f"MoE max violation too high: {excess:.4f} (need < 0.15)", file=sys.stderr)
+    sys.exit(1)
+if balanced != "yes":
+    print("MoE reported balanced=no", file=sys.stderr)
+    sys.exit(1)
+print(f"experts={m.group(1)} topk={m.group(2)} cv={cv_before:.4f}->{cv_after:.4f} "
+      f"maxvio={maxvio_after:.4f} excess={excess:.4f} tok_per_sec={float(m.group(11)):.1f}")
+PYEOF
+  )"; then
+    pass "moe-experts balanced ($MMETRIC)"
+  else
+    cat "$MLOG" >&2
+    fail "moe-experts balance thresholds"
+  fi
+else
+  cat "$MLOG" >&2
+  fail "moe-experts exited non-zero"
+fi
+
+echo "=== WuBu CLI Integration Summary: $PASS passed, $FAIL failed ==="
+[ "$FAIL" -eq 0 ]

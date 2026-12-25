@@ -818,17 +818,62 @@ static void bitball_gemv_tile(const WuBuBitBallMatrix *matrix,
         q[i] = matrix->packed + byte_col * rows;
     }
     size_t row = 0u;
+#if defined(__AVX512F__)
+    for (; row + 8u <= rows; row += 8u) {
+        __m512d vacc = _mm512_loadu_pd(acc + row);
+        for (size_t i = 0; i < len; i++) {
+            uint64_t raw;
+            memcpy(&raw, q[i] + row, sizeof raw);
+            __m128i bytes = _mm_cvtsi64_si128((long long)raw);
+            __m512i idx = _mm512_cvtepu8_epi64(bytes);
+            __m512d vals = _mm512_i64gather_pd(idx, tables[i], 8);
+            vacc = _mm512_add_pd(vacc, vals);
+        }
+        _mm512_storeu_pd(acc + row, vacc);
+    }
+#endif
+    for (; row + 8u <= rows; row += 8u) {
+        double a0 = acc[row];
+        double a1 = acc[row + 1u];
+        double a2 = acc[row + 2u];
+        double a3 = acc[row + 3u];
+        double a4 = acc[row + 4u];
+        double a5 = acc[row + 5u];
+        double a6 = acc[row + 6u];
+        double a7 = acc[row + 7u];
+        for (size_t i = 0; i < len; i++) {
+            const double *table = tables[i];
+            const uint8_t *qi = q[i];
+            a0 += table[qi[row]];
+            a1 += table[qi[row + 1u]];
+            a2 += table[qi[row + 2u]];
+            a3 += table[qi[row + 3u]];
+            a4 += table[qi[row + 4u]];
+            a5 += table[qi[row + 5u]];
+            a6 += table[qi[row + 6u]];
+            a7 += table[qi[row + 7u]];
+        }
+        acc[row] = a0;
+        acc[row + 1u] = a1;
+        acc[row + 2u] = a2;
+        acc[row + 3u] = a3;
+        acc[row + 4u] = a4;
+        acc[row + 5u] = a5;
+        acc[row + 6u] = a6;
+        acc[row + 7u] = a7;
+    }
     for (; row + 4u <= rows; row += 4u) {
         double a0 = acc[row];
         double a1 = acc[row + 1u];
         double a2 = acc[row + 2u];
         double a3 = acc[row + 3u];
-        for (size_t i = 0; i < BITBALL_LUT_TILE_BLOCKS; i++) {
+        for (size_t i = 0; i < len; i++) {
             const double *table = tables[i];
-            a0 += table[q[i][row]];
-            a1 += table[q[i][row + 1u]];
-            a2 += table[q[i][row + 2u]];
-            a3 += table[q[i][row + 3u]];
+            const uint8_t *qi = q[i];
+            a0 += table[qi[row]];
+            a1 += table[qi[row + 1u]];
+            a2 += table[qi[row + 2u]];
+            a3 += table[qi[row + 3u]];
         }
         acc[row] = a0;
         acc[row + 1u] = a1;
@@ -837,7 +882,7 @@ static void bitball_gemv_tile(const WuBuBitBallMatrix *matrix,
     }
     for (; row < rows; row++) {
         double value = acc[row];
-        for (size_t i = 0; i < BITBALL_LUT_TILE_BLOCKS; i++) {
+        for (size_t i = 0; i < len; i++) {
             value += tables[i][q[i][row]];
         }
         acc[row] = value;
