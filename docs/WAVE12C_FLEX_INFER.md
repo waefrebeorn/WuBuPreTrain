@@ -3,10 +3,13 @@
 `include/wubu_flex_infer.h` + `src/wubu_flex_infer.c` provide a unified, self-contained
 C11 inference and decoding engine for WuBu. It is deliberately model-agnostic: every
 runtime consumes a `WuBuFlexModel` callback (`next_logits`, optional `masked_logits`)
-so it can be wired to the full WuBu byte-level model or to any test oracle. All
-curvatures, temperatures, thresholds, and controller gains are supplied via runtime
-configuration structs — no manifold constants or hyperparameters are compiled in, and
-no version suffixes appear in symbols or filenames.
+so it can be wired to the full WuBu byte-level model or to any test oracle. The test
+suite exercises both: most gates are algorithm-mechanics unit tests driven by synthetic
+oracle callbacks, while `test_real_model_integration` wires a real initialized
+`WuBuModel` into the engine (see "Test taxonomy" below). All curvatures, temperatures,
+thresholds, and controller gains are supplied via runtime configuration structs — no
+manifold constants or hyperparameters are compiled in, and no version suffixes appear
+in symbols or filenames.
 
 ## Decoding modes
 
@@ -59,23 +62,62 @@ JSON grammar depth. `wubu_flex_engine_generate` dispatches `STREAM_CHAT`, `COMPL
 modes. The payload-specific modes (FIM, canvas, diffusion, speculative, beam, MCTS,
 Best-of-N, reranking, Omni) expose dedicated entry points in the same header.
 
+## Test taxonomy (honest labeling)
+
+`tests/test_flex_infer.c` deliberately separates two kinds of evidence:
+
+1. **Algorithm-mechanics unit tests (oracle callbacks).**
+   `test_sampler_suite`, `test_cfg_and_json_gate`, `test_speculative_gate`,
+   `test_diffusion_gate`, `test_pondering_gate`, `test_beam_search`,
+   `test_hyperbolic_mcts`, `test_best_of_n_consensus`, `test_geodesic_reranker_mrr`,
+   `test_streaming_chat_and_completion`, `test_fim_usage`, `test_canvas_ops`, and
+   `test_omni_dispatcher` drive the decoders with deterministic synthetic callbacks
+   (`random_logits_cb`, `beam_fn`, `fim_masked_logits_cb`, `ponder_cb`,
+   `diffusion_oracle_fn`, `counting_model_cb`, ...) or hand-written arrays. They prove
+   that each algorithm obeys its own contract (masking, rejection sampling, beam
+   scoring, early exit, ...). They are **not** evidence that a trained WuBu model
+   decodes well, because the target logits are supplied by the test itself.
+
+2. **Real-model integration test (non-oracle).**
+   `test_real_model_integration` initializes a tiny `WuBuModel` with `wubu_init()` and
+   feeds its genuine byte-level logits to `wubu_flex_infer` via a `WuBuFlexModel`
+   callback. Nothing is hand-crafted: greedy is checked against an independent model
+   argmax rollout (6/6 match, RNG-independent), Mirostat runs 16 real-logit steps and
+   reports finite surprise/entropy, beam search is checked for `beam_width=1 == greedy`
+   and for direct re-scoring of its returned beam (score -16.486510, rescore
+   -16.486510), and JSON-constrained decoding produces 4/4 parser-valid documents
+   while the model's unmasked top-1 byte (171) is provably masked out by the JSON
+   grammar.
+
+All gates are wired into the repository Makefile so they always compile and run:
+`make all` (builds `wubu_pretrain`/`wubu`, which now link `wubu_flex_infer.c`),
+`make test`, `make test-all`, `make san`, `make san-all`, and `make clean`.
+
 ## Numeric gates (measured)
 
-Run:
+Run the repository gates:
+
+```sh
+make clean && make -j4 all && make -j4 fast
+make -j4 test
+make -j4 san
+STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh
+```
+
+The standalone (outside-Make) commands still work too:
 
 ```sh
 cc -std=c11 -Wall -Wextra -Werror -Iinclude -D_POSIX_C_SOURCE=200809L -O2 \
-   src/wubu_flex_infer.c tests/test_flex_infer.c -o /tmp/test_flex_infer -lm
+   src/wubu_flex_infer.c src/wubu_model.c \
+   src/wubu_plato_key.c src/wubu_plato_absorb.c src/wubu_register.c \
+   src/wubu_tiling.c src/wubu_space.c src/wubu_hive.c src/wubu_opt.c \
+   src/wubu_pretrain.c src/wubu_bench.c src/wubu_ball_attn.c src/wubu_omni.c \
+   src/wubu_kvfs.c src/wubu_kvfs_pager.c \
+   tests/test_flex_infer.c -o /tmp/test_flex_infer -lm -lpthread
 /tmp/test_flex_infer
-
-cc -std=c11 -Wall -Wextra -Werror -Iinclude -D_POSIX_C_SOURCE=200809L \
-   -fsanitize=address,undefined,leak -g -O1 \
-   src/wubu_flex_infer.c tests/test_flex_infer.c -o /tmp/test_flex_infer_san -lm
-ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 \
-UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 /tmp/test_flex_infer_san
 ```
 
-Measured results (deterministic seeds):
+### Algorithm-mechanics unit gates (synthetic oracle callbacks)
 
 | Gate | Target | Measured |
 | --- | --- | --- |
@@ -92,5 +134,16 @@ Measured results (deterministic seeds):
 | FIM infill | exact middle | 3/3 in 2 steps |
 | Omni Zephyr audio roundtrip | within quantization | max err 0.003922 |
 
-The full suite executes 9,788 assertions with 0 failures, 0 warnings, 0 ASan/UBSan
+### Real-model integration gate (tiny initialized `WuBuModel`, no oracle targets)
+
+| Gate | Target | Measured |
+| --- | --- | --- |
+| Real-logit sanity | non-degenerate entropy in (0, 8] bits | 7.8389 bits |
+| Greedy vs independent argmax rollout | exact 6/6 match, RNG-independent | 6/6 match |
+| Mirostat on real logits | 16 steps, finite surprise/entropy | 16 tokens, surprise 100.7365, mean entropy 7.8294 bits |
+| Beam width 1 == greedy | exact identity | exact match, score matches rescore |
+| Beam width 4 rescoring | score == direct model rescore | -16.486510 == -16.486510 |
+| JSON-constrained decoding | valid JSON on real logits | 4/4 valid, raw top-1 byte (171) masked out |
+
+The full suite executes 9,812 assertions with 0 failures, 0 warnings, 0 ASan/UBSan
 findings, and 0 leaks.

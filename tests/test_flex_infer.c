@@ -4,8 +4,28 @@
  *
  * Pure C11, builds clean under -O2 -Wall -Wextra -Werror and under
  * -fsanitize=address,undefined,leak -g -Wall -Wextra -Werror.
+ *
+ * TEST TAXONOMY (read this before trusting any number printed below):
+ *
+ *   1. Algorithm-mechanics unit tests ("oracle-mechanics").
+ *      These drive the decoder with deterministic synthetic callbacks that
+ *      return hand-crafted logits / probabilities / rewards / hidden states
+ *      (for example `random_logits_cb`, `beam_fn`, `fim_masked_logits_cb`,
+ *      `ponder_cb`, `diffusion_oracle_fn`). They prove that each decoding
+ *      algorithm obeys its own contract (top-k, top-p, grammar masking,
+ *      rejection sampling, beam scoring, ...). They are NOT evidence that a
+ *      trained WuBu model decodes well, because the target distribution is
+ *      supplied by the test rather than produced by a model.
+ *
+ *   2. Real-model integration test (`test_real_model_integration`).
+ *      This is the only non-oracle end-to-end gate: it initializes a tiny
+ *      WuBuModel with `wubu_init()` and drives `wubu_flex_infer` with the
+ *      model's genuine byte-level logits. No token in that gate is hand-picked
+ *      as a target; greedy, Mirostat, beam search, and JSON-constrained
+ *      decoding are all checked against the model's own output.
  */
 #include "wubu_flex_infer.h"
+#include "wubu_model.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -371,6 +391,10 @@ static void test_rng_and_math(void)
     }
 }
 
+/* ======================================================================== */
+/* Algorithm-mechanics unit tests: sampler suite (hand-crafted logits)      */
+/* ======================================================================== */
+
 static void test_sampler_suite(void)
 {
     WuBuRng rng;
@@ -568,7 +592,8 @@ static void test_sampler_suite(void)
 }
 
 /* ======================================================================== */
-/* CFG / JSON grammar constrained decoding gate                             */
+/* Algorithm-mechanics: CFG / JSON grammar constrained decoding gate        */
+/* Oracle callback: `random_logits_cb` fabricates uniform random logits.    */
 /* ======================================================================== */
 
 typedef struct {
@@ -706,7 +731,7 @@ static void test_cfg_and_json_gate(void)
 }
 
 /* ======================================================================== */
-/* Speculative decoding gate                                                */
+/* Algorithm-mechanics: speculative decoding gate (hand-crafted p/q)        */
 /* ======================================================================== */
 
 static void test_speculative_gate(void)
@@ -785,7 +810,9 @@ static void test_speculative_gate(void)
 }
 
 /* ======================================================================== */
-/* Masked diffusion / rectified-flow canvas gate                            */
+/* Algorithm-mechanics: masked diffusion / rectified-flow canvas gate       */
+/* Oracle callbacks: `diffusion_oracle_fn` and `flow_velocity_fn` encode a   */
+/* synthetic target grid / target field; no model is involved.              */
 /* ======================================================================== */
 
 typedef struct {
@@ -899,7 +926,8 @@ static void test_diffusion_gate(void)
 }
 
 /* ======================================================================== */
-/* Adaptive looped-ball pondering gate                                      */
+/* Algorithm-mechanics: adaptive looped-ball pondering gate                 */
+/* Oracle callback: `ponder_cb` peaks on a hand-chosen target token.        */
 /* ======================================================================== */
 
 typedef struct {
@@ -977,7 +1005,9 @@ static void test_pondering_gate(void)
 }
 
 /* ======================================================================== */
-/* Test-time compute: beam search, hyperbolic MCTS, Best-of-N, reranking    */
+/* Algorithm-mechanics: test-time compute gate                              */
+/* Oracle callbacks: `beam_fn` surfaces a hand-picked target sequence and   */
+/* `mcts_reward_fn` returns a hand-picked optimal action path.              */
 /* ======================================================================== */
 
 typedef struct {
@@ -1167,7 +1197,10 @@ static void test_geodesic_reranker_mrr(void)
 }
 
 /* ======================================================================== */
-/* Usage modes: streaming chat, FIM, CanvasGPT, Omni dispatcher             */
+/* Algorithm-mechanics: usage-mode gates                                    */
+/* Oracle callbacks: `counting_model_cb` predicts `n_tokens % 8` and        */
+/* `fim_masked_logits_cb` peeks at the unmasked neighbours to fill in the   */
+/* hand-picked middle tokens. Canvas/Omni codecs use synthetic arrays.      */
 /* ======================================================================== */
 
 typedef struct {
@@ -1509,9 +1542,348 @@ static void test_engine_mode_names(void)
     }
 }
 
+/* ======================================================================== */
+/* REAL-MODEL INTEGRATION GATE (non-oracle)                                 */
+/*                                                                          */
+/* Unlike every gate above, this test never fabricates logits. It builds a  */
+/* real WuBuModel with wubu_init() and lets wubu_flex_infer decode straight */
+/* from that model's byte-level logits. Greedy is checked against an        */
+/* independent model argmax rollout, Mirostat against its own surprise/    */
+/* entropy telemetry, beam search against direct re-scoring of the returned */
+/* beam plus the beam_width=1 == greedy identity, and JSON-constrained      */
+/* decoding against an independent JSON parser.                             */
+/* ======================================================================== */
+
+#define REAL_MODEL_SEQ_CAP 1024u
+
+typedef struct {
+    WuBuModel *model;
+    uint32_t   vocab;
+    uint32_t   active_loops;
+    uint32_t   calls;
+    uint8_t    bytes[REAL_MODEL_SEQ_CAP];
+} RealModelCtx;
+
+static int real_model_next_logits(void *ctx, const uint32_t *tokens, uint32_t n_tokens,
+                                  float *logits_out)
+{
+    RealModelCtx *rc = (RealModelCtx *)ctx;
+    uint32_t n = n_tokens;
+    if (n == 0u) {
+        /* The truncated model cannot score an empty sequence; feed a neutral byte. */
+        rc->bytes[0] = (uint8_t)'\n';
+        n = 1u;
+    } else {
+        if (n > REAL_MODEL_SEQ_CAP) {
+            return -1;
+        }
+        for (uint32_t i = 0; i < n; i++) {
+            rc->bytes[i] = (uint8_t)(tokens[i] & 0xFFu);
+        }
+    }
+    if (wubu_seq_logits(rc->model, rc->bytes, (size_t)n, rc->active_loops, logits_out) != 0) {
+        return -1;
+    }
+    rc->calls++;
+    return 0;
+}
+
+static void real_model_seq_logits(void *ctx, const uint32_t *seq, uint32_t len,
+                                  float *logits_out)
+{
+    RealModelCtx *rc = (RealModelCtx *)ctx;
+    if (real_model_next_logits(rc, seq, len, logits_out) != 0) {
+        for (uint32_t i = 0; i < rc->vocab; i++) {
+            logits_out[i] = 0.0f;
+        }
+    }
+}
+
+/* Compute the same logits through wubu_seq_logits directly (no callback), so
+ * the reference path is independent of the WuBuFlexModel plumbing. */
+static void real_model_direct_logits(const RealModelCtx *rc, const uint32_t *ids, uint32_t n,
+                                     float *logits_out)
+{
+    uint8_t bytes[REAL_MODEL_SEQ_CAP];
+    uint32_t use = n;
+    if (use == 0u) {
+        bytes[0] = (uint8_t)'\n';
+        use = 1u;
+    } else {
+        for (uint32_t i = 0; i < use; i++) {
+            bytes[i] = (uint8_t)(ids[i] & 0xFFu);
+        }
+    }
+    if (wubu_seq_logits(rc->model, bytes, (size_t)use, rc->active_loops, logits_out) != 0) {
+        for (uint32_t i = 0; i < WUBU_MODEL_VOCAB; i++) {
+            logits_out[i] = 0.0f;
+        }
+    }
+}
+
+static void real_model_greedy_rollout(const RealModelCtx *rc, const uint32_t *prompt,
+                                      uint32_t prompt_len, uint32_t steps, uint32_t *out)
+{
+    uint32_t ids[REAL_MODEL_SEQ_CAP];
+    memcpy(ids, prompt, (size_t)prompt_len * sizeof(uint32_t));
+    for (uint32_t step = 0; step < steps; step++) {
+        float lg[WUBU_MODEL_VOCAB];
+        real_model_direct_logits(rc, ids, prompt_len + step, lg);
+        uint32_t am = 0u;
+        if (wubu_argmax(lg, WUBU_MODEL_VOCAB, &am) != 0) {
+            am = 0u;
+        }
+        out[step] = am;
+        ids[prompt_len + step] = am;
+    }
+}
+
+static double real_model_score_seq(const RealModelCtx *rc, const uint32_t *prompt,
+                                   uint32_t prompt_len, const uint32_t *seq, uint32_t len)
+{
+    uint32_t ids[REAL_MODEL_SEQ_CAP];
+    memcpy(ids, prompt, (size_t)prompt_len * sizeof(uint32_t));
+    double total = 0.0;
+    for (uint32_t step = 0; step < len; step++) {
+        float lg[WUBU_MODEL_VOCAB];
+        float pr[WUBU_MODEL_VOCAB];
+        real_model_direct_logits(rc, ids, prompt_len + step, lg);
+        if (wubu_softmax(lg, WUBU_MODEL_VOCAB, 1.0f, pr) != 0 || pr[seq[step]] <= 0.0f) {
+            return -INFINITY;
+        }
+        total += log((double)pr[seq[step]]);
+        ids[prompt_len + step] = seq[step];
+    }
+    return total;
+}
+
+static void test_real_model_integration(void)
+{
+    WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
+    cfg.n_layers = 2u;
+    cfg.d_model  = 16u;
+    cfg.n_heads  = 4u;
+    cfg.d_ff     = 32u;
+    cfg.ctx_len  = 32u;
+    cfg.n_loops  = 1u;
+
+    WuBuModel model;
+    int init_ok = (wubu_init(&model, &cfg, 1234567ULL) == 0);
+    CHECK(init_ok, "real tiny WuBuModel init");
+    if (!init_ok) {
+        return;
+    }
+
+    RealModelCtx rc;
+    memset(&rc, 0, sizeof(rc));
+    rc.model = &model;
+    rc.vocab = WUBU_MODEL_VOCAB;
+    rc.active_loops = 1u;
+
+    WuBuFlexModel flex;
+    memset(&flex, 0, sizeof(flex));
+    flex.vocab = WUBU_MODEL_VOCAB;
+    flex.max_ctx = 0u;
+    flex.ctx = &rc;
+    flex.next_logits = real_model_next_logits;
+
+    const uint32_t prompt[4] = { 'W', 'u', 'B', 'u' };
+
+    /* Real model output must look like a distribution, not an oracle. */
+    float probe_logits[WUBU_MODEL_VOCAB];
+    float probe_probs[WUBU_MODEL_VOCAB];
+    real_model_direct_logits(&rc, prompt, 4u, probe_logits);
+    CHECK(wubu_softmax(probe_logits, WUBU_MODEL_VOCAB, 1.0f, probe_probs) == 0,
+          "real model logits softmax");
+    double probe_entropy = wubu_entropy_bits(probe_probs, WUBU_MODEL_VOCAB);
+    printf("[metric] real_model probe_entropy=%.4f bits\n", probe_entropy);
+    CHECK(probe_entropy > 0.1 && probe_entropy <= 8.0 + 1e-6,
+          "real model logits are non-degenerate over the 256-byte vocab");
+
+    /* 1. Greedy decoding matches an independent model argmax rollout. */
+    WuBuGenConfig gcfg;
+    memset(&gcfg, 0, sizeof(gcfg));
+    gcfg.max_new_tokens = 6u;
+    wubu_sampler_config_default(&gcfg.sampler);
+    gcfg.sampler.kind = WUBU_SAMPLE_GREEDY;
+
+    WuBuRng grng;
+    wubu_rng_seed(&grng, 101u);
+    uint32_t gout[16];
+    uint32_t glen = 0u;
+    WuBuGenStats gstats;
+    CHECK(wubu_flex_generate(&flex, prompt, 4u, &gcfg, &grng,
+                             gout, 16u, &glen, &gstats) == 0,
+          "real-model greedy generate succeeds");
+    CHECK(glen == 6u && gstats.n_generated == 6u, "real-model greedy produced 6 tokens");
+
+    uint32_t gref[6];
+    real_model_greedy_rollout(&rc, prompt, 4u, 6u, gref);
+    CHECK(memcmp(gout, gref, 6u * sizeof(uint32_t)) == 0,
+          "real-model greedy equals independent model argmax rollout");
+
+    WuBuRng grng2;
+    wubu_rng_seed(&grng2, 99991u);
+    uint32_t gout2[16];
+    uint32_t glen2 = 0u;
+    WuBuGenStats gstats2;
+    CHECK(wubu_flex_generate(&flex, prompt, 4u, &gcfg, &grng2,
+                             gout2, 16u, &glen2, &gstats2) == 0,
+          "real-model greedy second run succeeds");
+    CHECK(glen2 == glen && memcmp(gout, gout2, glen * sizeof(uint32_t)) == 0,
+          "real-model greedy is rng-independent");
+
+    /* 2. Mirostat decoding on real model logits. */
+    WuBuGenConfig mcfg;
+    memset(&mcfg, 0, sizeof(mcfg));
+    mcfg.max_new_tokens = 16u;
+    wubu_sampler_config_default(&mcfg.sampler);
+    mcfg.sampler.kind = WUBU_SAMPLE_MIROSTAT;
+    mcfg.sampler.temperature = 1.0f;
+    mcfg.sampler.mirostat_tau = 2.0f;
+    mcfg.sampler.mirostat_eta = 0.3f;
+    mcfg.sampler.mirostat_max_surprise = 16.0f;
+
+    WuBuRng mrng;
+    wubu_rng_seed(&mrng, 2025u);
+    uint32_t mout[32];
+    uint32_t mlen = 0u;
+    WuBuGenStats mstats;
+    CHECK(wubu_flex_generate(&flex, prompt, 4u, &mcfg, &mrng,
+                             mout, 32u, &mlen, &mstats) == 0,
+          "real-model mirostat generate succeeds");
+    CHECK(mlen == 16u && mstats.n_generated == 16u,
+          "real-model mirostat produced 16 tokens");
+    CHECK(isfinite(mstats.total_surprise_bits) && mstats.total_surprise_bits > 0.0,
+          "real-model mirostat surprise is finite and positive");
+    CHECK(isfinite(mstats.mean_entropy_bits) && mstats.mean_entropy_bits > 0.0 &&
+          mstats.mean_entropy_bits <= 8.0 + 1e-6,
+          "real-model mirostat mean entropy in [0, 8] bits");
+    printf("[metric] real_model mirostat surprise_total=%.4f mean_entropy=%.4f bits\n",
+           mstats.total_surprise_bits, mstats.mean_entropy_bits);
+
+    /* 3. Beam search on real model logits. */
+    WuBuBeamConfig bcfg;
+    memset(&bcfg, 0, sizeof(bcfg));
+    bcfg.vocab = WUBU_MODEL_VOCAB;
+    bcfg.max_len = 4u;
+    bcfg.beam_width = 1u;
+    bcfg.length_penalty = 0.0f;
+    bcfg.has_eos = 0u;
+    bcfg.temperature = 1.0f;
+
+    uint32_t b1out[8];
+    uint32_t b1len = 0u;
+    double b1score = 0.0;
+    CHECK(wubu_beam_search(&bcfg, prompt, 4u, real_model_seq_logits, &rc,
+                           b1out, 8u, &b1len, &b1score) == 0,
+          "real-model beam width 1 runs");
+    CHECK(b1len == 4u && memcmp(b1out, gref, 4u * sizeof(uint32_t)) == 0,
+          "real-model beam width 1 equals greedy rollout");
+    CHECK_NEAR(b1score, real_model_score_seq(&rc, prompt, 4u, b1out, b1len), 1e-6,
+               "real-model beam width 1 score matches direct model rescoring");
+
+    WuBuBeamConfig bcfg4 = bcfg;
+    bcfg4.beam_width = 4u;
+    uint32_t b4out[8];
+    uint32_t b4len = 0u;
+    double b4score = 0.0;
+    CHECK(wubu_beam_search(&bcfg4, prompt, 4u, real_model_seq_logits, &rc,
+                           b4out, 8u, &b4len, &b4score) == 0,
+          "real-model beam width 4 runs");
+    CHECK(b4len == 4u, "real-model beam width 4 produced 4 tokens");
+    double b4rescore = real_model_score_seq(&rc, prompt, 4u, b4out, b4len);
+    printf("[metric] real_model beam_width4 score=%.6f rescore=%.6f\n", b4score, b4rescore);
+    CHECK_NEAR(b4score, b4rescore, 1e-6,
+               "real-model beam width 4 score matches direct model rescoring");
+
+    uint32_t n_better = 0u;
+    for (uint32_t v = 0; v < WUBU_MODEL_VOCAB; v++) {
+        if (probe_logits[v] > probe_logits[b4out[0]]) {
+            n_better++;
+        }
+    }
+    CHECK(n_better < 4u, "real-model beam width 4 first token is a top-4 model token");
+
+    /* 4. JSON-constrained decoding on real model logits. */
+    WuBuFlexEngine engine;
+    CHECK(wubu_flex_engine_init(&engine, &flex) == 0, "real-model engine init");
+    engine.grammar_max_depth = 5u;
+    engine.gen.max_new_tokens = 512u;
+    engine.gen.has_stop_token = 0u;
+    wubu_sampler_config_default(&engine.gen.sampler);
+    engine.gen.sampler.kind = WUBU_SAMPLE_STOCHASTIC;
+    engine.gen.sampler.temperature = 1.0f;
+    engine.gen.sampler.top_k = 0u;
+    engine.gen.sampler.top_p = 1.0f;
+    engine.gen.sampler.min_p = 0.0f;
+    engine.gen.sampler.typical_p = 1.0f;
+    engine.gen.sampler.repetition_penalty = 1.0f;
+    engine.gen.sampler.frequency_penalty = 0.0f;
+    engine.gen.sampler.presence_penalty = 0.0f;
+    engine.gen.sampler.dry_multiplier = 0.0f;
+
+    uint32_t jtokens[512];
+    char jbuf[513];
+    const uint32_t trials = 4u;
+    uint32_t valid = 0u;
+    uint32_t total_tokens = 0u;
+    for (uint32_t trial = 0; trial < trials; trial++) {
+        WuBuRng jrng;
+        wubu_rng_seed(&jrng, 7000u + (uint64_t)trial * 131u);
+        uint32_t jlen = 0u;
+        WuBuGenStats jstats;
+        int jrc = wubu_flex_engine_generate(&engine, WUBU_FLEX_MODE_STRUCTURED_JSON,
+                                            prompt, 4u, &jrng,
+                                            jtokens, 512u, &jlen, &jstats);
+        if (jrc != 0 || jlen == 0u || jlen >= 512u) {
+            fprintf(stderr, "real-model JSON trial %u failed (rc=%d len=%u)\n",
+                    trial, jrc, jlen);
+            continue;
+        }
+        total_tokens += jlen;
+        int ok = 1;
+        for (uint32_t i = 0; i < jlen; i++) {
+            if (jtokens[i] > 255u) {
+                ok = 0;
+                break;
+            }
+            jbuf[i] = (char)(uint8_t)jtokens[i];
+        }
+        jbuf[jlen] = '\0';
+        if (ok && json_is_valid(jbuf, jlen)) {
+            valid++;
+        } else {
+            fprintf(stderr, "real-model JSON trial %u invalid (len=%u): %s\n",
+                    trial, jlen, jbuf);
+        }
+    }
+    printf("[metric] real_model json_constrained valid=%u/%u tokens=%u\n",
+           valid, trials, total_tokens);
+    CHECK(valid == trials, "real-model JSON-constrained decoding 4/4 valid");
+
+    /* The JSON grammar must actually constrain real model output: the model's
+       unmasked top-1 byte at the prompt is not a legal JSON value start. */
+    WuBuJsonGrammar jg;
+    uint8_t jmask[WUBU_MODEL_VOCAB];
+    CHECK(wubu_json_grammar_init(&jg, WUBU_MODEL_VOCAB, 5u) == 0, "real-model JSON init");
+    CHECK(wubu_json_grammar_mask(&jg, jmask) > 0, "real-model JSON start mask non-empty");
+    wubu_json_grammar_free(&jg);
+    uint32_t raw_top = 0u;
+    wubu_argmax(probe_logits, WUBU_MODEL_VOCAB, &raw_top);
+    printf("[metric] real_model json_start raw_argmax=%u allowed=%u\n",
+           raw_top, (unsigned)jmask[raw_top]);
+    CHECK(jmask[raw_top] == 0u, "real model top-1 byte is masked out by JSON grammar");
+
+    wubu_flex_engine_free(&engine);
+    wubu_free(&model);
+}
+
 int main(void)
 {
     printf("=== WuBu Flexible Inference & Decoding Gate Suite ===\n");
+    printf("NOTE: oracle-mechanics gates use synthetic callbacks; only "
+           "test_real_model_integration drives a real WuBuModel.\n");
     test_rng_and_math();
     test_sampler_suite();
     test_cfg_and_json_gate();
@@ -1527,6 +1899,7 @@ int main(void)
     test_canvas_ops();
     test_omni_dispatcher();
     test_engine_mode_names();
+    test_real_model_integration();
     printf("=== WuBu Flexible Inference Summary: %d passed, %d failed ===\n",
            g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

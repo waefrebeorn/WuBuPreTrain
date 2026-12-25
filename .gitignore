@@ -9,12 +9,15 @@ test_kvfs_pager
 test_kvfs_pager_san
 test_plato_absorb
 test_plato_absorb_san
+test_flex_infer
+test_flex_infer_san
 *.o
 *.a
 *.d
 *.bin
 *.ckpt
 *.wubu
+*.journal
 .DS_Store
 
 # Downloaded benchmark datasets & corpus (reproducible via 'make data' / 'make corpus')
