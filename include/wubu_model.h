@@ -161,6 +161,12 @@ typedef struct {
     float    emb_dropout;           /* W2500-0280: byte embedding dropout during training (0=off) */
     float    curv_grad_cap;         /* W2500-0005: curvature gradient norm cap in AdamW update (0=off) */
     float    curv_prior_lambda;     /* W2500-0008: curvature prior penalty toward golden target (0=off) */
+    /* Wave 6B tiny-SLM, byte-patch & long-context knobs (all 0/false = exact default parity) */
+    uint32_t fast_silu;             /* W2500-0291: rational SiLU approximation in gated FFN */
+    uint32_t ffn_topk;              /* W2500-0295: top-k sparse FFN activation (0=off) */
+    uint32_t patch_const_guard;     /* W2500-1040: constant-run patch merging guard */
+    uint32_t patch_hash_tiebreak;   /* W2500-1036: deterministic FNV tiebreak for entropy ties */
+    uint32_t kaiming_conv_init;     /* W2500-1095: Kaiming-scaled depthwise conv init */
 } WuBuConfig;
 
 typedef struct {
@@ -636,7 +642,7 @@ int wubu_generate_stream(const WuBuModel *m,
                          double *out_tok_per_sec);
 
 
-/* ============================================================================
+/* =====================================================================
  * Wave 6C: C11 Replay Ring, Tensor Directory & Modularity, Ball Plugin ABI,
  *          Gradient-Free / Sliding-Window / Hive Eval & Safety Probes
  * ============================================================================ */
@@ -795,5 +801,49 @@ int wubu_verify_step_seq_parity(const WuBuModel *m,
                                 double *out_max_norm2_diff);
 
 int wubu_load_strict_config(WuBuModel *m, const char *path, const WuBuConfig *expected_cfg);
+
+/* Wave 6B tiny-SLM pretraining helpers (W2500-0286, 0287, 0291, 0406) */
+void   wubu_embedding_norm_stats(const float *emb, size_t vocab, size_t dim,
+                                 double *out_mean, double *out_max);
+double wubu_emb_cosine_penalty(const float *emb, size_t n_rows, size_t dim,
+                               double *grad_out);
+float  wubu_fast_silu_scalar(float g);
+double wubu_default_beta2_for_steps(int steps);
+size_t wubu_ffn_topk_mask(const float *m, size_t rows, size_t cols, uint32_t k,
+                          uint8_t *mask_out);
+void   wubu_ffn_act_fwd(uint32_t act, const float *g, const float *up, float *out, size_t n);
+void   wubu_ffn_act_bwd(uint32_t act, const float *g, const float *up,
+                        float *df_gate, float *df_up, size_t n);
+void   wubu_rmsnorm_fwd_f32(const float *x, const float *w, float *y, float *rrms_out,
+                            size_t T, size_t D);
+void   wubu_rmsnorm_bwd_f32(const float *x, const float *w, const float *rrms,
+                            const float *dy, float *dx, double *dw, size_t T, size_t D);
+
+/* Wave 6B byte-patch & MTP helpers (W2500-1031, 1036, 1037, 1039, 1045, 1095, 1142) */
+double   wubu_entropy_bits_clamped(const float *probs, size_t n);
+uint32_t wubu_patch_tiebreak_hash(uint32_t pos, uint32_t seed);
+void     wubu_trigram_entropy_build(const uint8_t *data, size_t len,
+                                    float *table, size_t table_size);
+void     wubu_patch_reset_boundary_mask(uint8_t *mask, size_t T);
+void     wubu_build_mtp_targets(const uint8_t *tokens, size_t T, uint32_t mtp_steps,
+                                uint8_t bos, uint8_t *out_targets, uint8_t *out_valid);
+double   wubu_kaiming_conv_init_scale(size_t kernel, size_t channels);
+double   wubu_byte_entropy_floor(const uint8_t *data, size_t len,
+                                 double *out_unigram_bits, double *out_bigram_bits);
+
+/* Wave 6B long-context memory helpers (W2500-1264, 1267, 1268, 1273, 1274, 1275, 1287, 1292) */
+void   wubu_state_topk_write(const float *u, const float *h_prev, float *h_out,
+                             size_t d, size_t k);
+void   wubu_state_boundary_reflect(double c, double *p, size_t d);
+void   wubu_state_velocity_step(double gamma, double *vel, float *h,
+                                const float *h_prev, size_t d);
+double wubu_delta_surprise_score(const float *logits, uint8_t target, size_t V);
+bool   wubu_delta_novelty_gate(double c, const double *u, const double *h,
+                               size_t d, double delta_min);
+double wubu_state_trust_region_scale(double step_norm, double prev_norm, double rho_max);
+void   wubu_state_magnitude_telemetry(const float *state, size_t n,
+                                      double *out_mean_abs, double *out_max_abs);
+void   wubu_delta_per_head_decay(const float *raw_logits, double *out_decay,
+                                 size_t n_heads);
 
 #endif /* WUBU_MODEL_H */

@@ -448,7 +448,7 @@ static void print_usage(const char *prog)
 "             [--per-head-curv] [--adaptive-tangent-beta] [--orth-inject]\n"
 "             [--res-init-scale] [--zero-init-res] [--attn-qk-norm] [--attn-score-softcap F]\n"
 "             [--head-gate] [--value-res] [--res-scale] [--tie-embeddings]\n"
-"             [--ffn-act swiglu|reglu] [--mtp-tie-head] [--patch-local-rec]\n"
+"             [--ffn-act swiglu|reglu|geglu|relu2] [--ff N] [--fast-silu] [--ffn-topk K] [--mtp-tie-head] [--patch-local-rec]\n"
            "             [--attn-window W] [--attn-c-init C] [--attn-c-min C] [--attn-c-max C]\n"
            "             [--attn-temp T] [--attn-tangent-beta B] [--attn-nest-decay R]\n"
            "             [--z-loss F] [--opt adamw|muon] [--muon-lr F] [--muon-mom F]\n"
@@ -576,6 +576,11 @@ int main(int argc, char **argv)
     bool   tie_embeddings = false;
     int    ffn_act = 0;
     bool   has_ffn_act = false;
+    bool   has_ff = false;
+    int    ff_width = 0;
+    bool   fast_silu = false;
+    bool   has_ffn_topk = false;
+    int    ffn_topk = 0;
     bool   mtp_tie_head = false;
     bool   patch_local_rec = false;
     double ema_decay          = 0.0;
@@ -802,8 +807,28 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--tie-embeddings") == 0)        tie_embeddings = true;
         else if (strcmp(argv[i], "--ffn-act") == 0 && i + 1 < argc) {
             const char *fa = argv[++i];
-            ffn_act = (strcmp(fa, "reglu") == 0) ? 1 : 0;
+            ffn_act = (strcmp(fa, "reglu") == 0) ? 1
+                    : (strcmp(fa, "geglu") == 0) ? 2
+                    : (strcmp(fa, "relu2") == 0) ? 3 : 0;
             has_ffn_act = true;
+        }
+        else if (strcmp(argv[i], "--ff") == 0 && i + 1 < argc) {
+            long v = atol(argv[++i]);
+            if (v < 8 || (v & 7L) != 0L) {
+                fprintf(stderr, "ERROR: --ff must be a positive multiple of 8 (got %ld)\n", v);
+                return 1;
+            }
+            ff_width = (int)v;
+            has_ff = true;
+        }
+        else if (strcmp(argv[i], "--fast-silu") == 0) {
+            fast_silu = true;
+        }
+        else if (strcmp(argv[i], "--ffn-topk") == 0 && i + 1 < argc) {
+            long v = atol(argv[++i]);
+            if (v < 0) v = 0;
+            ffn_topk = (int)v;
+            has_ffn_topk = true;
         }
         else if (strcmp(argv[i], "--mtp-tie-head") == 0)          mtp_tie_head = true;
         else if (strcmp(argv[i], "--patch-local-rec") == 0)       patch_local_rec = true;
@@ -1208,7 +1233,7 @@ int main(int argc, char **argv)
             if (has_mtp_steps || has_mtp_weight || has_patch_size || has_patch_entropy || delta_mem || has_delta_rank || has_delta_beta ||
                 per_head_curv || adaptive_tangent_beta || orth_inject || has_res_init_scale || attn_qk_norm || has_attn_score_softcap ||
                 head_gate || value_res || res_scale || tie_embeddings || has_ffn_act || mtp_tie_head || patch_local_rec ||
-                any_wave3_override(&w3)) {
+                has_ff || fast_silu || has_ffn_topk || any_wave3_override(&w3)) {
                 WuBuConfig ov = m.cfg;
                 if (has_mtp_steps) ov.mtp_steps = (uint32_t)mtp_steps;
                 if (has_mtp_weight) ov.mtp_weight = (float)mtp_weight;
@@ -1228,6 +1253,9 @@ int main(int argc, char **argv)
                 if (res_scale) ov.res_scale = 1u;
                 if (tie_embeddings) ov.tie_embeddings = 1u;
                 if (has_ffn_act) ov.ffn_act = (uint32_t)ffn_act;
+                if (has_ff) ov.d_ff = (uint32_t)ff_width;
+                if (fast_silu) ov.fast_silu = 1u;
+                if (has_ffn_topk) ov.ffn_topk = (uint32_t)ffn_topk;
                 if (mtp_tie_head) ov.mtp_tie_head = 1u;
                 if (patch_local_rec) ov.patch_local_rec = 1u;
                 apply_wave3_overrides(&ov, &w3);
@@ -1305,6 +1333,9 @@ int main(int argc, char **argv)
             if (res_scale) cfg.res_scale = 1u;
             if (tie_embeddings) cfg.tie_embeddings = 1u;
             if (has_ffn_act) cfg.ffn_act = (uint32_t)ffn_act;
+            if (has_ff) cfg.d_ff = (uint32_t)ff_width;
+            if (fast_silu) cfg.fast_silu = 1u;
+            if (has_ffn_topk) cfg.ffn_topk = (uint32_t)ffn_topk;
             if (mtp_tie_head) cfg.mtp_tie_head = 1u;
             if (patch_local_rec) cfg.patch_local_rec = 1u;
             apply_wave3_overrides(&cfg, &w3);

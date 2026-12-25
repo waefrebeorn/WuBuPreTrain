@@ -104,7 +104,7 @@ void wubu_mobius_add(double c, const double *u, const double *v, double *out, si
     double A = 1.0 + 2.0 * c * uv + c * vv;
     double B = 1.0 - c * uu;
     double D = 1.0 + 2.0 * c * uv + c * c * uu * vv;
-    if (fabs(D) < 1e-15) D = 1e-15;
+    if (D < 1e-8) D = 1e-8;
 
     double invD = 1.0 / D;
     double aD = A * invD, bD = B * invD;
@@ -142,7 +142,7 @@ double wubu_mobius_add_norm2(double c, const double *u, const double *v, double 
     double A = 1.0 + 2.0 * c * uv + c * vv;
     double B = 1.0 - c * uu;
     double D = 1.0 + 2.0 * c * uv + c * c * uu * vv;
-    if (fabs(D) < 1e-15) D = 1e-15;
+    if (D < 1e-8) D = 1e-8;
     double invD = 1.0 / D;
     double norm2 = 0.0;
     for (size_t i = 0; i < d; i++) {
@@ -273,7 +273,7 @@ void wubu_thomas_gyration(double c, const double *u, const double *v, const doub
     double A  = -c2 * uw * vv + c * vw + 2.0 * c2 * uv * vw;
     double B  = -c2 * vw * uu - c * uw;
     double D  = 1.0 + 2.0 * c * uv + c2 * uu * vv;
-    if (fabs(D) < 1e-15) D = 1e-15;
+    if (D < 1e-8) D = 1e-8;
     double invD = 2.0 / D;
 
     for (size_t i = 0; i < d; i++) {
@@ -284,12 +284,20 @@ void wubu_thomas_gyration(double c, const double *u, const double *v, const doub
 void wubu_exp_map_zero(double c, const double *v, double *out, size_t d)
 {
     double sc = sqrt(c);
-    double n  = sqrt(wubu_vec_norm_sq(v, d));
+    double n2 = wubu_vec_norm_sq(v, d);
+    double n  = sqrt(n2);
     if (n < 1e-12) {
         memcpy(out, v, d * sizeof(double));
         return;
     }
-    double factor = tanh(sc * n) / (sc * n);
+    double factor;
+    /* W2500-0063: small-norm nlerp series avoids cancellation in tanh(sc*n)/(sc*n) */
+    if (n < 1e-3) {
+        double cn2 = c * n2;
+        factor = 1.0 - cn2 / 3.0 + (2.0 * cn2 * cn2) / 15.0;
+    } else {
+        factor = tanh(sc * n) / (sc * n);
+    }
     size_t i = 0;
 #if defined(__AVX512F__)
     __m512d vf = _mm512_set1_pd(factor);
@@ -637,7 +645,7 @@ void wubu_mobius_add_bwd(double c, const double *u, const double *v, const doubl
     double A = 1.0 + 2.0 * c * uv + c * vv;
     double B = 1.0 - c * uu;
     double D = 1.0 + 2.0 * c * uv + c * c * uu * vv;
-    if (fabs(D) < 1e-15) D = 1e-15;
+    if (D < 1e-8) D = 1e-8;
     double invD = 1.0 / D;
 
     double gu = 0.0, gv = 0.0, gy = 0.0;
@@ -960,10 +968,27 @@ void wubu_radam_step(WuBuRAdamState *st, double c, double *x, const double *euc_
     for (size_t i = 0; i < d; i++) {
         st->m[i] = st->beta1 * st->m[i] + (1.0 - st->beta1) * g_riem[i];
     }
-    st->v = st->beta2 * st->v + (1.0 - st->beta2) * g_norm_x_sq;
+    /* W2500-0563: optional scalar-amortized second moment in the metric */
+    double v_target = (st->normalise_v && d > 1u) ? (g_norm_x_sq / (double)d) : g_norm_x_sq;
+    st->v = st->beta2 * st->v + (1.0 - st->beta2) * v_target;
+    /* W2500-0545: AMSGrad max-of-variance envelope (opt-in for default parity) */
+    if (st->v > st->v_max) st->v_max = st->v;
+    double v_hat = st->use_amsgrad ? st->v_max : st->v;
 
-    double denom = sqrt(st->v / bc2) + st->eps;
-    double step_scale = -lr / (bc1 * denom);
+    /* W2500-0562: RAdam variance rectification term r_t (opt-in for default parity) */
+    double r_t = 1.0;
+    if (st->rectify) {
+        double rho_inf = 2.0 / (1.0 - st->beta2) - 1.0;
+        double rho_t = rho_inf - 2.0 * (double)st->t * pow(st->beta2, (double)st->t) / bc2;
+        if (rho_t > 4.0) {
+            double num = (rho_t - 4.0) * (rho_t - 2.0) * rho_inf;
+            double den = (rho_inf - 4.0) * (rho_inf - 2.0) * rho_t;
+            if (den > 0.0 && num > 0.0) r_t = sqrt(num / den);
+        }
+    }
+
+    double denom = sqrt(v_hat / bc2) + st->eps;
+    double step_scale = -lr * r_t / (bc1 * denom);
     for (size_t i = 0; i < d; i++) step_v[i] = step_scale * st->m[i];
 
     /* 3. Exact non-origin exponential map retraction + strict interior ball projection (W2500-0541) */
@@ -1523,4 +1548,322 @@ void wubu_mobius_add_f32_dacc(double c, const float *x, const float *y,
             for (size_t i = 0; i < d; i++) out[i] = (float)((double)out[i] * sc);
         }
     }
+}
+
+/* ============================================================================
+ * Wave 6B hyperbolic geometry & Riemannian optimizer primitives
+ * ========================================================================== */
+
+/* W2500-0006: log-interpolated curvature between adjacent nesting shells */
+double wubu_chain_curvature_interp(const WuBuNestingChain *chain, double t)
+{
+    if (!chain || chain->num_shells == 0u) return 0.0;
+    if (chain->num_shells == 1u) return chain->shells[0].c;
+    if (t <= 0.0) return chain->shells[0].c;
+    if (t >= (double)(chain->num_shells - 1u)) return chain->shells[chain->num_shells - 1u].c;
+    size_t i = (size_t)floor(t);
+    if (i >= chain->num_shells - 1u) i = chain->num_shells - 2u;
+    double f = t - (double)i;
+    double c0 = chain->shells[i].c;
+    double c1 = chain->shells[i + 1u].c;
+    if (c0 <= 0.0 || c1 <= 0.0) return c0 + f * (c1 - c0);
+    return exp(log(c0) + f * (log(c1) - log(c0)));
+}
+
+/* W2500-0022: exact Möbius gyrovector scalar multiplication  alpha ⊗_c u */
+void wubu_mobius_scale(double c, const double *u, double alpha, double *out, size_t d)
+{
+    if (!u || !out || d == 0u) return;
+    double n = sqrt(wubu_vec_norm_sq(u, d));
+    if (n < 1e-15) {
+        memcpy(out, u, d * sizeof(double));
+        return;
+    }
+    double sc = sqrt(c);
+    if (sc < 1e-12) {
+        for (size_t i = 0; i < d; i++) out[i] = alpha * u[i];
+        return;
+    }
+    double arg = sc * n;
+    if (arg >= 1.0 - 1e-15) arg = 1.0 - 1e-15;
+    double n_out = tanh(alpha * atanh(arg)) / sc;
+    double factor = n_out / n;
+    for (size_t i = 0; i < d; i++) out[i] = factor * u[i];
+}
+
+/* W2500-0029: gyroline geodesic interpolation between a and b at parameter t */
+void wubu_gyroline(double c, const double *a, const double *b, double t, double *out, size_t d)
+{
+    if (!a || !b || !out || d == 0u) return;
+    double stack_nx[256], stack_d[256], stack_s[256];
+    double *neg_a = (d <= 256u) ? stack_nx : (double *)malloc(d * sizeof(double));
+    double *diff  = (d <= 256u) ? stack_d  : (double *)malloc(d * sizeof(double));
+    double *scaled = (d <= 256u) ? stack_s : (double *)malloc(d * sizeof(double));
+    if (!neg_a || !diff || !scaled) {
+        if (neg_a != stack_nx) free(neg_a);
+        if (diff != stack_d) free(diff);
+        if (scaled != stack_s) free(scaled);
+        return;
+    }
+    for (size_t i = 0; i < d; i++) neg_a[i] = -a[i];
+    wubu_mobius_add(c, neg_a, b, diff, d);
+    wubu_mobius_scale(c, diff, t, scaled, d);
+    wubu_mobius_add(c, a, scaled, out, d);
+    if (neg_a != stack_nx) free(neg_a);
+    if (diff != stack_d) free(diff);
+    if (scaled != stack_s) free(scaled);
+}
+
+/* W2500-0036: gyrobeam path integration across n nested shell points */
+void wubu_gyrobeam(double c, const double *const *points, size_t n, double *out, size_t d)
+{
+    if (!points || !out || d == 0u) return;
+    memset(out, 0, d * sizeof(double));
+    double *tmp = (double *)malloc(d * sizeof(double));
+    if (!tmp) return;
+    for (size_t k = 0; k < n; k++) {
+        if (!points[k]) continue;
+        wubu_mobius_add(c, out, points[k], tmp, d);
+        memcpy(out, tmp, d * sizeof(double));
+    }
+    free(tmp);
+}
+
+/* W2500-0033: AVX2 gyrovector contraction kernel returning ||u||^2 and u·v */
+void wubu_gyro_contract_avx2(const float *u, const float *v, size_t d,
+                             float *out_un2, float *out_dot)
+{
+    double un2 = 0.0, dot = 0.0;
+    if (!u || !v) {
+        if (out_un2) *out_un2 = 0.0f;
+        if (out_dot) *out_dot = 0.0f;
+        return;
+    }
+    size_t i = 0u;
+#if defined(__AVX2__) && defined(__FMA__)
+    __m256 acc_u = _mm256_setzero_ps();
+    __m256 acc_d = _mm256_setzero_ps();
+    for (; i + 8u <= d; i += 8u) {
+        __m256 xu = _mm256_loadu_ps(u + i);
+        __m256 xv = _mm256_loadu_ps(v + i);
+        acc_u = _mm256_fmadd_ps(xu, xu, acc_u);
+        acc_d = _mm256_fmadd_ps(xu, xv, acc_d);
+    }
+    float tu[8], td[8];
+    _mm256_storeu_ps(tu, acc_u);
+    _mm256_storeu_ps(td, acc_d);
+    for (int k = 0; k < 8; k++) { un2 += (double)tu[k]; dot += (double)td[k]; }
+#endif
+    for (; i < d; i++) {
+        double ui = (double)u[i], vi = (double)v[i];
+        un2 += ui * ui;
+        dot += ui * vi;
+    }
+    if (out_un2) *out_un2 = (float)un2;
+    if (out_dot) *out_dot = (float)dot;
+}
+
+/* W2500-0067: bounded origin exponential map strictly inside the ball */
+void wubu_exp_map_zero_bounded(double c, const double *v, double *out, size_t d)
+{
+    if (!v || !out || d == 0u) return;
+    double sc = sqrt(c);
+    double n = sqrt(wubu_vec_norm_sq(v, d));
+    if (sc < 1e-12) {
+        for (size_t i = 0; i < d; i++) out[i] = tanh(v[i]);
+        return;
+    }
+    if (n < 1e-15) {
+        memset(out, 0, d * sizeof(double));
+        return;
+    }
+    double r_max = (1.0 - 1e-6) / sc;
+    double r = tanh(sc * n) / sc;
+    if (r > r_max) r = r_max;
+    double factor = r / n;
+    for (size_t i = 0; i < d; i++) out[i] = factor * v[i];
+}
+
+/* W2500-0044: fused exp_0^c + scalar Möbius step used by the DH recurrence */
+void wubu_mobius_step(double c, const double *p, const double *u, double r,
+                      double tangent_beta, double *out, size_t d)
+{
+    if (!p || !u || !out || d == 0u) return;
+    double stack_q[256], stack_ps[256];
+    double *q  = (d <= 256u) ? stack_q  : (double *)malloc(d * sizeof(double));
+    double *ps = (d <= 256u) ? stack_ps : (double *)malloc(d * sizeof(double));
+    if (!q || !ps) {
+        if (q != stack_q) free(q);
+        if (ps != stack_ps) free(ps);
+        return;
+    }
+    for (size_t i = 0; i < d; i++) q[i] = tangent_beta * u[i];
+    wubu_exp_map_zero(c, q, ps, d);        /* reuse: exp_0^c(tangent_beta * u) */
+    if (r != 1.0) {
+        double *rq = (double *)malloc(d * sizeof(double));
+        if (rq && fabs(r - 1.0) > 0.0) {
+            wubu_mobius_scale(c, p, r, rq, d);
+            wubu_mobius_add(c, rq, ps, out, d);
+            free(rq);
+        } else {
+            memcpy(out, ps, d * sizeof(double));
+            free(rq);
+        }
+    } else {
+        wubu_mobius_add(c, p, ps, out, d);
+    }
+    if (q != stack_q) free(q);
+    if (ps != stack_ps) free(ps);
+}
+
+/* W2500-0547: explicit boundary-repulsion term added to the Euclidean gradient */
+void wubu_boundary_repulsion(double c, const double *x, size_t d, double beta, double *euc_grad)
+{
+    if (!x || !euc_grad || d == 0u) return;
+    double n2 = wubu_vec_norm_sq(x, d);
+    double denom = 1.0 - c * n2;
+    if (denom < 1e-12) denom = 1e-12;
+    double scale = beta / denom;
+    for (size_t i = 0; i < d; i++) euc_grad[i] += scale * x[i];
+}
+
+/* W2500-0548: Riemannian weight decay toward the origin via exp_0(log_0(x)) */
+void wubu_riemannian_weight_decay(double c, double lr, double wd, double *x, size_t d)
+{
+    if (!x || d == 0u) return;
+    double keep = 1.0 - lr * wd;
+    if (keep < 0.0) keep = 0.0;
+    double *v = (double *)malloc(d * sizeof(double));
+    if (!v) return;
+    wubu_log_map_zero(c, x, v, d);
+    for (size_t i = 0; i < d; i++) v[i] *= keep;
+    wubu_exp_map_zero(c, v, x, d);
+    free(v);
+}
+
+/* W2500-0550: curvature-aware Riemannian gradient norm ||g_R||_x = ||g||_E / lambda(x) */
+double wubu_riemannian_grad_norm(double c, const double *x, const double *g, size_t d)
+{
+    if (!x || !g || d == 0u) return 0.0;
+    double lam = wubu_conformal_factor(c, x, d);
+    double n = sqrt(wubu_vec_norm_sq(g, d));
+    return (lam > 1e-12) ? (n / lam) : n;
+}
+
+/* W2500-0551: curvature floor schedule starting at 2*c_min and decaying by 40% of steps */
+double wubu_curvature_floor_schedule(double c_min_base, double step, double total_steps)
+{
+    if (total_steps <= 0.0 || step <= 0.0) return 2.0 * c_min_base;
+    double warm = 0.4 * total_steps;
+    if (warm <= 0.0) return c_min_base;
+    double t = step / warm;
+    if (t >= 1.0) return c_min_base;
+    return c_min_base * (1.0 + 0.5 * (1.0 + cos(3.14159265358979323846 * t)));
+}
+
+/* W2500-0552: curvature upper clamp c <= c_max_base * ratio^layer */
+double wubu_curvature_upper_clamp(double c, double c_max_base, double ratio, uint32_t layer)
+{
+    double c_max = c_max_base * pow(ratio, (double)layer);
+    if (c_max < c_max_base) c_max = c_max_base;
+    return (c > c_max) ? c_max : c;
+}
+
+/* W2500-0578: symmetric positive-definite inverse square root via Newton iteration */
+int wubu_matrix_inv_sqrt_sym(const double *A, double *out, size_t d, int iters)
+{
+    if (!A || !out || d == 0u) return -1;
+    if (iters <= 0) iters = 12;
+    double *Y = (double *)calloc(d * d, sizeof(double));
+    double *Y2 = (double *)calloc(d * d, sizeof(double));
+    double *AY2 = (double *)calloc(d * d, sizeof(double));
+    double *Yn = (double *)calloc(d * d, sizeof(double));
+    if (!Y || !Y2 || !AY2 || !Yn) {
+        free(Y); free(Y2); free(AY2); free(Yn);
+        return -2;
+    }
+    double scale = 0.0;
+    for (size_t i = 0; i < d; i++) {
+        double rs = 0.0;
+        for (size_t j = 0; j < d; j++) rs += fabs(A[i * d + j]);
+        if (rs > scale) scale = rs;
+    }
+    if (scale <= 1e-30) {
+        free(Y); free(Y2); free(AY2); free(Yn);
+        return -3;
+    }
+    double inv_sqrt = 1.0 / sqrt(scale);
+    for (size_t i = 0; i < d; i++) Y[i * d + i] = inv_sqrt;
+    for (int it = 0; it < iters; it++) {
+        for (size_t i = 0; i < d; i++)
+            for (size_t j = 0; j < d; j++) {
+                double acc = 0.0;
+                for (size_t k = 0; k < d; k++) acc += Y[i * d + k] * Y[k * d + j];
+                Y2[i * d + j] = acc;
+            }
+        /* E = 3I - A Y^2 */
+        for (size_t i = 0; i < d; i++)
+            for (size_t j = 0; j < d; j++) {
+                double acc = 0.0;
+                for (size_t k = 0; k < d; k++) acc += A[i * d + k] * Y2[k * d + j];
+                AY2[i * d + j] = ((i == j) ? 3.0 : 0.0) - acc;
+            }
+        /* Y_new = 0.5 * Y * E */
+        for (size_t i = 0; i < d; i++)
+            for (size_t j = 0; j < d; j++) {
+                double acc = 0.0;
+                for (size_t k = 0; k < d; k++) acc += Y[i * d + k] * AY2[k * d + j];
+                Yn[i * d + j] = 0.5 * acc;
+            }
+        memcpy(Y, Yn, d * d * sizeof(double));
+    }
+    memcpy(out, Y, d * d * sizeof(double));
+    free(Y); free(Y2); free(AY2); free(Yn);
+    return 0;
+}
+
+/* W2500-0581: cyclic Jacobi symmetric eigensolver for SOAP eigenbases */
+int wubu_jacobi_eigh_sym(const double *A, double *V, double *w, size_t d)
+{
+    if (!A || !V || !w || d == 0u) return -1;
+    double *M = (double *)malloc(d * d * sizeof(double));
+    if (!M) return -2;
+    memcpy(M, A, d * d * sizeof(double));
+    for (size_t i = 0; i < d; i++)
+        for (size_t j = 0; j < d; j++) V[i * d + j] = (i == j) ? 1.0 : 0.0;
+    for (int sweep = 0; sweep < 8; sweep++) {
+        double off = 0.0;
+        for (size_t p = 0; p < d; p++) {
+            for (size_t q = p + 1u; q < d; q++) {
+                double apq = M[p * d + q];
+                off += apq * apq;
+                if (fabs(apq) < 1e-14) continue;
+                double app = M[p * d + p];
+                double aqq = M[q * d + q];
+                double tau = (aqq - app) / (2.0 * apq);
+                double t = (tau >= 0.0 ? 1.0 : -1.0) / (fabs(tau) + sqrt(1.0 + tau * tau));
+                double c = 1.0 / sqrt(1.0 + t * t);
+                double s = t * c;
+                for (size_t k = 0; k < d; k++) {
+                    double mkp = M[k * d + p], mkq = M[k * d + q];
+                    M[k * d + p] = c * mkp - s * mkq;
+                    M[k * d + q] = s * mkp + c * mkq;
+                }
+                for (size_t k = 0; k < d; k++) {
+                    double mpk = M[p * d + k], mqk = M[q * d + k];
+                    M[p * d + k] = c * mpk - s * mqk;
+                    M[q * d + k] = s * mpk + c * mqk;
+                }
+                for (size_t k = 0; k < d; k++) {
+                    double vkp = V[k * d + p], vkq = V[k * d + q];
+                    V[k * d + p] = c * vkp - s * vkq;
+                    V[k * d + q] = s * vkp + c * vkq;
+                }
+            }
+        }
+        if (off < 1e-14) break;
+    }
+    for (size_t i = 0; i < d; i++) w[i] = M[i * d + i];
+    free(M);
+    return 0;
 }

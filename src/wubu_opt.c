@@ -668,3 +668,109 @@ double wubu_spectral_norm_power_iter(const float *W, size_t rows, size_t cols, i
     free(v);
     return sigma;
 }
+
+/* ============================================================================
+ * Wave 6B Muon / Newton-Schulz diagnostics & small-matrix kernels
+ * ========================================================================== */
+
+/* W2500-0516: orthogonality residual ||G^T G - I||_F / sqrt(min) (or G G^T) */
+double wubu_ns_orthogonality_residual(const float *G, size_t rows, size_t cols)
+{
+    if (!G || rows == 0u || cols == 0u) return 0.0;
+    size_t m = (rows < cols) ? rows : cols;
+    double *A = (double *)calloc(m * m, sizeof(double));
+    if (!A) return 0.0;
+    if (rows >= cols) {
+        for (size_t i = 0; i < cols; i++) {
+            for (size_t j = 0; j < cols; j++) {
+                double acc = 0.0;
+                for (size_t r = 0; r < rows; r++)
+                    acc += (double)G[r * cols + i] * (double)G[r * cols + j];
+                A[i * cols + j] = acc;
+            }
+        }
+    } else {
+        for (size_t i = 0; i < rows; i++) {
+            for (size_t j = 0; j < rows; j++) {
+                double acc = 0.0;
+                for (size_t c = 0; c < cols; c++)
+                    acc += (double)G[i * cols + c] * (double)G[j * cols + c];
+                A[i * rows + j] = acc;
+            }
+        }
+    }
+    double res = 0.0;
+    for (size_t i = 0; i < m; i++) {
+        for (size_t j = 0; j < m; j++) {
+            double d = A[i * m + j] - ((i == j) ? 1.0 : 0.0);
+            res += d * d;
+        }
+    }
+    free(A);
+    return sqrt(res / (double)m);
+}
+
+/* W2500-0518: Muon effective learning rate accumulator C_T */
+double wubu_muon_effective_lr_accum(double acc, double lr, size_t rows, size_t cols, const float *u)
+{
+    if (!u || rows == 0u || cols == 0u) return acc;
+    double n2 = 0.0;
+    const size_t n = rows * cols;
+    for (size_t i = 0; i < n; i++) n2 += (double)u[i] * (double)u[i];
+    double norm = sqrt(n2);
+    if (norm < 1e-12) return acc;
+    return acc + lr * sqrt((double)rows * (double)cols) / norm;
+}
+
+/* W2500-0523: explicit stack-path Newton-Schulz for small square matrices (n <= 8) */
+int wubu_newton_schulz_small_sym(float *G, size_t n, int steps, double a, double b, double c)
+{
+    if (!G || n == 0u || n > 8u || steps < 0) return -1;
+    if (steps == 0) return 0;
+    double n2 = 0.0;
+    for (size_t i = 0; i < n * n; i++) {
+        double v = (double)G[i];
+        n2 += v * v;
+    }
+    if (!isfinite(n2) || n2 <= 1e-30) return 0;
+    float Xb[64], Xnb[64], A[64], A2[64], Bb[64];
+    float *X = Xb, *Xn = Xnb;
+    double inv = 1.0 / sqrt(n2);
+    for (size_t i = 0; i < n * n; i++) X[i] = (float)((double)G[i] * inv);
+    for (int it = 0; it < steps; it++) {
+        for (size_t i = 0; i < n; i++)
+            for (size_t j = 0; j < n; j++) {
+                double acc = 0.0;
+                for (size_t k = 0; k < n; k++) acc += (double)X[i * n + k] * (double)X[j * n + k];
+                A[i * n + j] = (float)acc;
+            }
+        for (size_t i = 0; i < n; i++)
+            for (size_t j = 0; j < n; j++) {
+                double acc = 0.0;
+                for (size_t k = 0; k < n; k++) acc += (double)A[i * n + k] * (double)A[k * n + j];
+                A2[i * n + j] = (float)acc;
+            }
+        for (size_t i = 0; i < n * n; i++) Bb[i] = (float)(b * (double)A[i] + c * (double)A2[i]);
+        for (size_t i = 0; i < n; i++)
+            for (size_t j = 0; j < n; j++) {
+                double acc = 0.0;
+                for (size_t k = 0; k < n; k++) acc += (double)Bb[i * n + k] * (double)X[k * n + j];
+                Xn[i * n + j] = (float)(a * (double)X[i * n + j] + acc);
+            }
+        float *tmp = X; X = Xn; Xn = tmp;
+    }
+    memcpy(G, X, n * n * sizeof(float));
+    return 0;
+}
+
+/* W2500-0530: post-NS spectral-norm clamp with configurable ceiling */
+double wubu_ns_spectral_clamp(float *G, size_t rows, size_t cols, double spec_cap)
+{
+    if (!G || rows == 0u || cols == 0u) return 0.0;
+    double sv = wubu_spectral_norm_power_iter(G, rows, cols, 8);
+    if (spec_cap > 0.0 && sv > spec_cap) {
+        float scale = (float)(spec_cap / sv);
+        for (size_t i = 0; i < rows * cols; i++) G[i] *= scale;
+    }
+    return sv;
+}

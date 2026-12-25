@@ -112,10 +112,14 @@ typedef struct {
     size_t  dim;
     double *m;       /* First moment in T_x B_c^d */
     double  v;       /* Second moment (Riemannian squared norm scalar) */
+    double  v_max;   /* AMSGrad max-of-variance monotone envelope (W2500-0545) */
     double  beta1;
     double  beta2;
     double  eps;
     int     t;
+    int     normalise_v; /* 1 = amortize second moment over coordinates (W2500-0563) */
+    int     use_amsgrad; /* 1 = monotone max-of-variance envelope (W2500-0545) */
+    int     rectify;     /* 1 = RAdam variance rectification term r_t (W2500-0562) */
 } WuBuRAdamState;
 
 int  wubu_radam_init(WuBuRAdamState *st, size_t dim);
@@ -164,5 +168,25 @@ double wubu_curvature_floor_shell(double c_min_base, double c_min_ratio, uint32_
 double wubu_curvature_floor_dmodel(double c_min_base, uint32_t d_model, uint32_t ref_d);
 void   wubu_mobius_add_f32_dacc(double c, const float *x, const float *y,
                                 float *out, size_t d);
+
+/* Wave 6B hyperbolic architecture primitives (W2500-0006, 0022, 0029, 0033, 0036, 0044, 0067) */
+double wubu_chain_curvature_interp(const WuBuNestingChain *chain, double t);
+void   wubu_mobius_scale(double c, const double *u, double alpha, double *out, size_t d);
+void   wubu_gyroline(double c, const double *a, const double *b, double t, double *out, size_t d);
+void   wubu_gyrobeam(double c, const double *const *points, size_t n, double *out, size_t d);
+void   wubu_gyro_contract_avx2(const float *u, const float *v, size_t d,
+                               float *out_un2, float *out_dot);
+void   wubu_exp_map_zero_bounded(double c, const double *v, double *out, size_t d);
+void   wubu_mobius_step(double c, const double *p, const double *u, double r,
+                        double tangent_beta, double *out, size_t d);
+
+/* Wave 6B Riemannian optimizer primitives (W2500-0547, 0548, 0550, 0551, 0552, 0578, 0581) */
+void   wubu_boundary_repulsion(double c, const double *x, size_t d, double beta, double *euc_grad);
+void   wubu_riemannian_weight_decay(double c, double lr, double wd, double *x, size_t d);
+double wubu_riemannian_grad_norm(double c, const double *x, const double *g, size_t d);
+double wubu_curvature_floor_schedule(double c_min_base, double step, double total_steps);
+double wubu_curvature_upper_clamp(double c, double c_max_base, double ratio, uint32_t layer);
+int    wubu_matrix_inv_sqrt_sym(const double *A, double *out, size_t d, int iters);
+int    wubu_jacobi_eigh_sym(const double *A, double *V, double *w, size_t d);
 
 #endif /* WUBU_SPACE_H */

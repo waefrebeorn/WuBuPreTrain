@@ -122,4 +122,10 @@ void   wubu_muon_pre_ns_decay(float *param, size_t n, double lr, double wd);
 double wubu_contra_muon_project(float *grad, const float *mom, size_t n, double beta_contra);
 double wubu_spectral_norm_power_iter(const float *W, size_t rows, size_t cols, int iters);
 
+/* Wave 6B Muon / Newton-Schulz diagnostics & small-matrix kernels (W2500-0516, 0518, 0523, 0530) */
+double wubu_ns_orthogonality_residual(const float *G, size_t rows, size_t cols);
+double wubu_muon_effective_lr_accum(double acc, double lr, size_t rows, size_t cols, const float *u);
+int    wubu_newton_schulz_small_sym(float *G, size_t n, int steps, double a, double b, double c);
+double wubu_ns_spectral_clamp(float *G, size_t rows, size_t cols, double spec_cap);
+
 #endif /* WUBU_OPT_H */

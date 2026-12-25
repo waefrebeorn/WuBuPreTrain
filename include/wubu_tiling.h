@@ -119,4 +119,27 @@ int   wubu_tiled_gemm_bias(size_t M, size_t N, size_t K,
                            const WuBuTileConfig *cfg,
                            WuBuTileStats *stats_out);
 
+/* Wave 6B CPU SIMD C11 speed kernels (W2500-1515, 1517, 1522, 1523, 1528, 1529, 1538, 1541, 1542, 1543, 1546) */
+void   wubu_gemv_2row_f32(const float *W, const float *x, float *y,
+                          size_t rows, size_t cols, bool accumulate);
+void   wubu_gemv_2x_f32(const float *W, const float *x0, const float *x1,
+                        float *y0, float *y1, size_t rows, size_t cols, bool accumulate);
+float  wubu_conformal_readout_f32(float c, const float *h, float *y, size_t d);
+void   wubu_conformal_readout_bwd_f32(float c, const float *h, const float *dy,
+                                      float *dx, size_t d);
+void   wubu_ssm_tanh_step_f32(float a, const float *prev, const float *u,
+                              float *out, size_t n);
+size_t wubu_argmax_f32(const float *x, size_t n);
+size_t wubu_top_p_count_f32(const float *probs, size_t n, float p, float *scratch);
+void   wubu_emb_gather_f32(const float *emb, size_t dim, const uint8_t *tokens,
+                           size_t T, float *out);
+void   wubu_emb_scatter_acc_f32(const float *dout, size_t dim, const uint8_t *tokens,
+                                size_t T, float *demb, float scale);
+void   wubu_gemv_lm_head_f32(const float *W, const float *x, float *y,
+                             size_t vocab, size_t d);
+void   wubu_row_copy_f32(const float *src, float *dst, size_t n);
+void   wubu_residual_add_f32(float *dst, const float *src, size_t n);
+void   wubu_scale_add_f32(float *dst, const float *src, float alpha, size_t n);
+void   wubu_mobius_scale_f32_simd(float c, const float *u, float alpha, float *out, size_t d);
+
 #endif /* WUBU_TILING_H */

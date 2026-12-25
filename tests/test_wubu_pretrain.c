@@ -6811,6 +6811,708 @@ static void test_wave6a_omni_expansion(void)
     }
 }
 
+static void test_wave6b_core(void)
+{
+    printf("\n--- Wave 6B: 58 W2500 Hyperbolic/SLM/Opt/BytePatch/Memory/SIMD Upgrades ---\n");
+
+    /* ================= Domain 01: hyperbolic architecture ================= */
+    {
+        WuBuConfig defc = wubu_preset(WUBU_SCALE_TINY);
+        CHECK(defc.fast_silu == 0u && defc.ffn_topk == 0u && defc.patch_const_guard == 0u &&
+              defc.patch_hash_tiebreak == 0u && defc.kaiming_conv_init == 0u,
+              "Wave 6B config knobs all default-off (exact default-config parity)");
+
+        /* W2500-0006 per-shell curvature interpolation */
+        WuBuNestingChain ch;
+        size_t dims[3] = { 8u, 8u, 8u };
+        CHECK(wubu_chain_init_golden(&ch, dims, 3u) == 0, "W2500-0006 chain init");
+        double c0 = wubu_chain_curvature_interp(&ch, 0.0);
+        double cm = wubu_chain_curvature_interp(&ch, 0.5);
+        double c1 = wubu_chain_curvature_interp(&ch, 1.0);
+        CHECK(cm > fmin(c0, c1) && cm < fmax(c0, c1),
+              "W2500-0006 per-shell log curvature interpolation c_mid=%.5f", cm);
+
+        /* W2500-0022 Mobius scalar multiplication */
+        double u[6] = { 0.10, -0.20, 0.15, 0.05, -0.10, 0.20 };
+        double ms1[6], ms2[6], madd[6];
+        wubu_mobius_scale(0.5, u, 1.0, ms1, 6u);
+        wubu_mobius_scale(0.5, u, 2.0, ms2, 6u);
+        wubu_mobius_add(0.5, u, u, madd, 6u);
+        double e1 = 0.0, e2 = 0.0;
+        for (size_t i = 0; i < 6u; i++) {
+            double d1 = fabs(ms1[i] - u[i]);
+            double d2 = fabs(ms2[i] - madd[i]);
+            if (d1 > e1) e1 = d1;
+            if (d2 > e2) e2 = d2;
+        }
+        CHECK(e1 < 1e-12 && e2 < 1e-12,
+              "W2500-0022 Mobius scalar mult identity/2x parity (%.2e, %.2e)", e1, e2);
+
+        /* W2500-0025 denominator fmax guard */
+        double bu[4] = { 0.999999, 0.0, 0.0, 0.0 };
+        double bv[4] = { -0.999999, 0.0, 0.0, 0.0 };
+        double bo[4];
+        wubu_mobius_add(1.0, bu, bv, bo, 4u);
+        CHECK(isfinite(bo[0]) && isfinite(bo[1]),
+              "W2500-0025 Mobius denominator fmax guard finite (out0=%.3e)", bo[0]);
+
+        /* W2500-0029 gyroline geodesic interpolation */
+        double ga[4] = { 0.10, -0.05, 0.08, 0.02 };
+        double gb[4] = { -0.08, 0.12, 0.04, -0.06 };
+        double g0[4], g1[4], gh[4];
+        wubu_gyroline(0.5, ga, gb, 0.0, g0, 4u);
+        wubu_gyroline(0.5, ga, gb, 1.0, g1, 4u);
+        wubu_gyroline(0.5, ga, gb, 0.5, gh, 4u);
+        double eg0 = 0.0, eg1 = 0.0;
+        for (size_t i = 0; i < 4u; i++) {
+            double d0 = fabs(g0[i] - ga[i]);
+            double d1 = fabs(g1[i] - gb[i]);
+            if (d0 > eg0) eg0 = d0;
+            if (d1 > eg1) eg1 = d1;
+        }
+        double pda = wubu_poincare_dist(0.5, ga, gh, 4u);
+        double pdb = wubu_poincare_dist(0.5, gb, gh, 4u);
+        CHECK(eg0 < 1e-10 && eg1 < 1e-10 &&
+              fabs(wubu_poincare_dist(0.5, ga, gb, 4u) - (pda + pdb)) < 1e-9,
+              "W2500-0029 gyroline endpoints + geodesic midpoint (pda=%.4f pdb=%.4f)", pda, pdb);
+
+        /* W2500-0033 AVX2 gyrovector contraction parity */
+        float fu[16], fv[16];
+        for (int i = 0; i < 16; i++) {
+            fu[i] = (float)(sin(0.3 * (double)i) * 0.5);
+            fv[i] = (float)(cos(0.2 * (double)i) * 0.4);
+        }
+        float un2f = 0.0f, dotf = 0.0f;
+        wubu_gyro_contract_avx2(fu, fv, 16u, &un2f, &dotf);
+        double un2_ref = 0.0, dot_ref = 0.0;
+        for (int i = 0; i < 16; i++) {
+            un2_ref += (double)fu[i] * (double)fu[i];
+            dot_ref += (double)fu[i] * (double)fv[i];
+        }
+        CHECK(fabs((double)un2f - un2_ref) < 1e-5 && fabs((double)dotf - dot_ref) < 1e-5,
+              "W2500-0033 gyro contract parity (un2_err=%.2e dot_err=%.2e)",
+              fabs((double)un2f - un2_ref), fabs((double)dotf - dot_ref));
+
+        /* W2500-0036 gyrobeam path integration */
+        const double *pts[3] = { ga, gb, ga };
+        double beam[4], manual[4], tmpb[4];
+        memset(manual, 0, sizeof(manual));
+        for (int k = 0; k < 3; k++) {
+            wubu_mobius_add(0.5, manual, pts[k], tmpb, 4u);
+            memcpy(manual, tmpb, sizeof(manual));
+        }
+        wubu_gyrobeam(0.5, pts, 3u, beam, 4u);
+        double ebeam = 0.0;
+        for (int i = 0; i < 4; i++) {
+            double d = fabs(beam[i] - manual[i]);
+            if (d > ebeam) ebeam = d;
+        }
+        CHECK(ebeam < 1e-12, "W2500-0036 gyrobeam equals sequential Mobius add (err=%.2e)", ebeam);
+
+        /* W2500-0038 logmap -> expmap roundtrip identity */
+        double yb[5] = { 0.05, -0.08, 0.03, 0.10, -0.02 };
+        double lg[5], rt[5];
+        wubu_log_map_zero(0.4, yb, lg, 5u);
+        wubu_exp_map_zero(0.4, lg, rt, 5u);
+        double ert = 0.0;
+        for (int i = 0; i < 5; i++) {
+            double d = fabs(rt[i] - yb[i]);
+            if (d > ert) ert = d;
+        }
+        CHECK(ert < 1e-10, "W2500-0038 exp(log(y)) roundtrip err=%.2e", ert);
+
+        /* W2500-0063 small-norm exp_map series */
+        double sv[4] = { 1e-5, -2e-5, 3e-5, -4e-5 };
+        double se[4];
+        wubu_exp_map_zero(0.7, sv, se, 4u);
+        double sv_n2 = 0.0;
+        for (int i = 0; i < 4; i++) sv_n2 += sv[i] * sv[i];
+        double cn2 = 0.7 * sv_n2;
+        double fac = 1.0 - cn2 / 3.0 + (2.0 * cn2 * cn2) / 15.0;
+        double eserie = 0.0;
+        for (int i = 0; i < 4; i++) {
+            double d = fabs(se[i] - fac * sv[i]);
+            if (d > eserie) eserie = d;
+        }
+        CHECK(eserie < 1e-12, "W2500-0063 small-norm nlerp series err=%.2e", eserie);
+
+        /* W2500-0067 bounded origin expmap strictly in ball */
+        double bigv[5] = { 3.0, -2.0, 1.5, 4.0, -1.0 };
+        double bmap[5];
+        wubu_exp_map_zero_bounded(0.8, bigv, bmap, 5u);
+        CHECK(wubu_ball_contains(0.8, bmap, 5u) && 0.8 * wubu_vec_norm_sq(bmap, 5u) < 1.0,
+              "W2500-0067 bounded expmap inside ball (bn2=%.4f)", 0.8 * wubu_vec_norm_sq(bmap, 5u));
+
+        /* W2500-0044 fused Mobius step */
+        double pp[4] = { 0.2, -0.1, 0.05, 0.03 };
+        double uu[4] = { 0.1, 0.05, -0.07, 0.02 };
+        double stepo[4], qq[4], expq[4], psc[4], manualo[4];
+        wubu_mobius_step(0.5, pp, uu, 0.8, 0.4, stepo, 4u);
+        for (int i = 0; i < 4; i++) qq[i] = 0.4 * uu[i];
+        wubu_exp_map_zero(0.5, qq, expq, 4u);
+        wubu_mobius_scale(0.5, pp, 0.8, psc, 4u);
+        wubu_mobius_add(0.5, psc, expq, manualo, 4u);
+        double estep = 0.0;
+        for (int i = 0; i < 4; i++) {
+            double d = fabs(stepo[i] - manualo[i]);
+            if (d > estep) estep = d;
+        }
+        CHECK(estep < 1e-12, "W2500-0044 fused Mobius step parity err=%.2e", estep);
+    }
+
+    /* ================= Domain 02: tiny SLM pretraining ================= */
+    {
+        /* W2500-0286 embedding norm telemetry */
+        float emb[6] = { 1.0f, 0.0f, 0.0f, 2.0f, 3.0f, 4.0f };
+        double emean = 0.0, emax = 0.0;
+        wubu_embedding_norm_stats(emb, 3u, 2u, &emean, &emax);
+        CHECK(fabs(emean - 8.0 / 3.0) < 1e-9 && fabs(emax - 5.0) < 1e-9,
+              "W2500-0286 embedding norm stats (mean=%.4f max=%.4f)", emean, emax);
+
+        /* W2500-0287 embedding cosine collapse regularizer + FD gradient */
+        float ce[6] = { 0.3f, 0.4f, 0.1f, -0.2f, 0.5f, 0.1f };
+        double cg[6];
+        double cpen = wubu_emb_cosine_penalty(ce, 3u, 2u, cg);
+        float cep[6], cem[6];
+        memcpy(cep, ce, sizeof(ce));
+        memcpy(cem, ce, sizeof(ce));
+        const double fd_eps = 1e-3;
+        cep[0] = (float)((double)cep[0] + fd_eps);
+        cem[0] = (float)((double)cem[0] - fd_eps);
+        double ppen = wubu_emb_cosine_penalty(cep, 3u, 2u, NULL);
+        double pmen = wubu_emb_cosine_penalty(cem, 3u, 2u, NULL);
+        double fdcos = (ppen - pmen) / (2.0 * fd_eps);
+        CHECK(isfinite(cpen) && fabs(fdcos - cg[0]) < 2e-3,
+              "W2500-0287 cosine penalty=%.4f grad[0]=%.4f FD=%.4f", cpen, cg[0], fdcos);
+
+        /* W2500-0289/0290/0291 gated activation forward/backward FD (GeGLU, ReLU^2, fast SiLU) */
+        uint32_t acts[3] = { 2u, 3u, 4u };
+        for (int ai = 0; ai < 3; ai++) {
+            uint32_t act = acts[ai];
+            float ag[4] = { 0.7f, -0.4f, 1.1f, -0.9f };
+            float au[4] = { 0.5f, 0.8f, -0.3f, 0.6f };
+            float ao[4], dga[4], dua[4];
+            wubu_ffn_act_fwd(act, ag, au, ao, 4u);
+            for (int i = 0; i < 4; i++) { dga[i] = 1.0f; dua[i] = 0.0f; }
+            wubu_ffn_act_bwd(act, ag, au, dga, dua, 4u);
+            /* FD of sum(out) w.r.t. gate[0] */
+            float agp[4], agm[4], aop[4], aom[4];
+            memcpy(agp, ag, sizeof(ag));
+            memcpy(agm, ag, sizeof(ag));
+            const double aeps = 1e-3;
+            agp[0] = (float)((double)agp[0] + aeps);
+            agm[0] = (float)((double)agm[0] - aeps);
+            wubu_ffn_act_fwd(act, agp, au, aop, 4u);
+            wubu_ffn_act_fwd(act, agm, au, aom, 4u);
+            double sp = 0.0, sm = 0.0;
+            for (int i = 0; i < 4; i++) { sp += aop[i]; sm += aom[i]; }
+            double fdg = (sp - sm) / (2.0 * aeps);
+            /* FD w.r.t. up[0] */
+            float aup[4], aum[4];
+            memcpy(aup, au, sizeof(au));
+            memcpy(aum, au, sizeof(au));
+            aup[0] = (float)((double)aup[0] + aeps);
+            aum[0] = (float)((double)aum[0] - aeps);
+            wubu_ffn_act_fwd(act, ag, aup, aop, 4u);
+            wubu_ffn_act_fwd(act, ag, aum, aom, 4u);
+            sp = 0.0; sm = 0.0;
+            for (int i = 0; i < 4; i++) { sp += aop[i]; sm += aom[i]; }
+            double fdu = (sp - sm) / (2.0 * aeps);
+            CHECK(fabs(fdg - (double)dga[0]) < 2e-3 && fabs(fdu - (double)dua[0]) < 2e-3,
+                  "W2500-0289/0290/0291 FFN act=%u FD grad gate err=%.2e up err=%.2e",
+                  act, fabs(fdg - (double)dga[0]), fabs(fdu - (double)dua[0]));
+        }
+        double fs_err = 0.0;
+        for (int k = -40; k <= 40; k++) {
+            double g = 0.1 * (double)k;
+            double exact = g / (1.0 + exp(-g));
+            double aprox = (double)wubu_fast_silu_scalar((float)g);
+            double d = fabs(exact - aprox);
+            if (d > fs_err) fs_err = d;
+        }
+        CHECK(fs_err < 0.03, "W2500-0291 fast rational SiLU max approx err=%.4f", fs_err);
+
+        /* W2500-0292 configurable FFN width validation (multiple of 8) */
+        WuBuConfig vcfg = wubu_preset(WUBU_SCALE_TINY);
+        char verr[128];
+        vcfg.d_ff = 30u;
+        CHECK(wubu_validate_config(&vcfg, verr, sizeof(verr)) != 0,
+              "W2500-0292 d_ff=30 rejected: %s", verr);
+        vcfg.d_ff = 64u;
+        CHECK(wubu_validate_config(&vcfg, verr, sizeof(verr)) == 0,
+              "W2500-0292 d_ff=64 accepted");
+        WuBuModel badm;
+        vcfg.d_ff = 30u;
+        CHECK(wubu_init(&badm, &vcfg, 1ULL) != 0, "W2500-0292 init rejects non-8-wide d_ff");
+
+        /* W2500-0295 top-k sparse FFN activation mask */
+        float tm[8] = { 0.1f, -0.9f, 0.3f, 0.2f, 0.05f, -0.4f, 0.7f, 0.01f };
+        uint8_t mask[8];
+        size_t kept = wubu_ffn_topk_mask(tm, 1u, 8u, 8u, mask);
+        CHECK(kept == 8u, "W2500-0295 topk>=cols keeps all (%zu)", kept);
+        kept = wubu_ffn_topk_mask(tm, 1u, 8u, 2u, mask);
+        CHECK(kept == 2u && mask[1] == 1u && mask[6] == 1u,
+              "W2500-0295 topk=2 selects |0.9| and |0.7| (kept=%zu)", kept);
+        kept = wubu_ffn_topk_mask(tm, 1u, 8u, 1u, mask);
+        CHECK(kept == 1u && mask[1] == 1u, "W2500-0295 topk=1 selects argmax |m|");
+
+        /* W2500-0406 beta2 heuristic for short runs */
+        CHECK(fabs(wubu_default_beta2_for_steps(150) - 0.95) < 1e-12 &&
+              fabs(wubu_default_beta2_for_steps(10000) - 0.999) < 1e-12,
+              "W2500-0406 AdamW beta2 short/long heuristic");
+    }
+
+    /* ================= Domain 03: optimizers & stability ================= */
+    {
+        /* W2500-0516 orthogonalized update diagnostics */
+        float orth[4] = { 1.0f, 0.0f, 0.0f, 1.0f };
+        float rnd[4] = { 0.5f, 0.2f, -0.1f, 0.7f };
+        double ores = wubu_ns_orthogonality_residual(orth, 2u, 2u);
+        double rres = wubu_ns_orthogonality_residual(rnd, 2u, 2u);
+        CHECK(ores < 1e-5 && rres > 0.1,
+              "W2500-0516 orthogonality residual (orth=%.2e random=%.4f)", ores, rres);
+
+        /* W2500-0518 Muon effective LR accumulator */
+        float mu2[4] = { 3.0f, 4.0f, 0.0f, 0.0f };
+        double acc0 = wubu_muon_effective_lr_accum(0.0, 0.1, 2u, 2u, mu2);
+        double acc1 = wubu_muon_effective_lr_accum(acc0, 0.1, 2u, 2u, mu2);
+        CHECK(fabs(acc0 - 0.04) < 1e-12 && fabs(acc1 - 0.08) < 1e-12,
+              "W2500-0518 Muon effective LR accumulator (acc0=%.6f acc1=%.6f)", acc0, acc1);
+
+        /* W2500-0523 small 3x3 Newton-Schulz matches generic NS */
+        float g1[9], g2[9];
+        for (int i = 0; i < 9; i++) g1[i] = (float)(sin(0.7 * (double)i + 0.1));
+        memcpy(g2, g1, sizeof(g1));
+        CHECK(wubu_newton_schulz5(g1, 3u, 3u, 5, 3.4445, -4.7750, 2.0315, 1e-7) == 0 &&
+              wubu_newton_schulz_small_sym(g2, 3u, 5, 3.4445, -4.7750, 2.0315) == 0,
+              "W2500-0523 small NS kernels run");
+        double ns_err = 0.0;
+        for (int i = 0; i < 9; i++) {
+            double d = fabs((double)g1[i] - (double)g2[i]);
+            if (d > ns_err) ns_err = d;
+        }
+        CHECK(ns_err < 1e-4, "W2500-0523 explicit 3x3 NS parity err=%.2e", ns_err);
+
+        /* W2500-0530 post-NS spectral norm clamp */
+        float spect[4] = { 3.0f, 0.0f, 0.0f, 1.0f };
+        double sv_before = wubu_ns_spectral_clamp(spect, 2u, 2u, 2.0);
+        double sv_after = wubu_spectral_norm_power_iter(spect, 2u, 2u, 8);
+        CHECK(fabs(sv_before - 3.0) < 0.1 && sv_after <= 2.05,
+              "W2500-0530 NS spectral clamp (before=%.3f after=%.3f)", sv_before, sv_after);
+
+        /* W2500-0545/0562/0563 Riemannian Adam AMSGrad envelope + rectification */
+        WuBuRAdamState r2;
+        CHECK(wubu_radam_init(&r2, 4u) == 0, "W2500-0545 radam init");
+        r2.normalise_v = 1;
+        r2.use_amsgrad = 1;
+        r2.rectify = 1;
+        double px[4] = { 0.1, -0.05, 0.02, 0.03 };
+        double tg[4] = { 0.0, 0.0, 0.0, 0.0 };
+        double gx[4] = { 0.2, -0.1, 0.05, 0.08 };
+        double vmax_prev = 0.0;
+        int vmono = 1;
+        for (int step = 0; step < 5; step++) {
+            wubu_radam_step(&r2, 0.5, px, gx, 0.05);
+            if (r2.v_max < vmax_prev - 1e-18) vmono = 0;
+            vmax_prev = r2.v_max;
+            gx[0] *= 0.5; gx[1] *= 0.5; gx[2] *= 0.5; gx[3] *= 0.5;
+            if (!wubu_ball_contains(0.5, px, 4u)) vmono = 0;
+        }
+        (void)tg;
+        CHECK(vmono && r2.v_max >= r2.v - 1e-18 && r2.t == 5,
+              "W2500-0545/0562/0563 AMSGrad envelope + RAdam rectification stable (vmax=%.3e v=%.3e)",
+              r2.v_max, r2.v);
+        wubu_radam_destroy(&r2);
+
+        /* W2500-0547 boundary repulsion */
+        double bx[2] = { 0.2, 0.1 };
+        double bg[2] = { 0.0, 0.0 };
+        wubu_boundary_repulsion(0.5, bx, 2u, 0.1, bg);
+        double bn2 = bx[0] * bx[0] + bx[1] * bx[1];
+        double bscale = 0.1 / (1.0 - 0.5 * bn2);
+        CHECK(fabs(bg[0] - bscale * bx[0]) < 1e-12 && fabs(bg[1] - bscale * bx[1]) < 1e-12,
+              "W2500-0547 boundary repulsion formula");
+
+        /* W2500-0548 Riemannian weight decay toward origin */
+        double wx[3] = { 0.3, -0.2, 0.1 };
+        double wn0 = sqrt(wubu_vec_norm_sq(wx, 3u));
+        wubu_riemannian_weight_decay(0.5, 0.1, 0.5, wx, 3u);
+        double wn1 = sqrt(wubu_vec_norm_sq(wx, 3u));
+        CHECK(wn1 < wn0 && wubu_ball_contains(0.5, wx, 3u),
+              "W2500-0548 Riemannian weight decay pulls toward origin (%.4f -> %.4f)", wn0, wn1);
+
+        /* W2500-0550 curvature-aware gradient norm */
+        double gx0[2] = { 1.0, 0.0 };
+        double rg0 = wubu_riemannian_grad_norm(0.5, bx, gx0, 2u);
+        double lam = wubu_conformal_factor(0.5, bx, 2u);
+        CHECK(fabs(rg0 - 1.0 / lam) < 1e-12, "W2500-0550 Riemannian grad norm=%.4f", rg0);
+
+        /* W2500-0551 curvature floor schedule */
+        CHECK(fabs(wubu_curvature_floor_schedule(0.05, 0.0, 1000.0) - 0.10) < 1e-12 &&
+              fabs(wubu_curvature_floor_schedule(0.05, 400.0, 1000.0) - 0.05) < 1e-12 &&
+              fabs(wubu_curvature_floor_schedule(0.05, 900.0, 1000.0) - 0.05) < 1e-12,
+              "W2500-0551 curvature floor schedule 2*c_min -> c_min by 40%%");
+
+        /* W2500-0552 curvature upper clamp */
+        double cu = wubu_curvature_upper_clamp(10.0, 1.0, 0.5, 2u);
+        CHECK(fabs(cu - 1.0) < 1e-12, "W2500-0552 curvature upper clamp (%.4f)", cu);
+
+        /* W2500-0578 symmetric inverse square root via Newton iteration */
+        double A[4] = { 4.0, 1.0, 1.0, 3.0 };
+        double Y[4] = { 0.0, 0.0, 0.0, 0.0 };
+        int irc = wubu_matrix_inv_sqrt_sym(A, Y, 2u, 12);
+        double Y2[4] = {
+            Y[0] * Y[0] + Y[1] * Y[2], Y[0] * Y[1] + Y[1] * Y[3],
+            Y[2] * Y[0] + Y[3] * Y[2], Y[2] * Y[1] + Y[3] * Y[3]
+        };
+        double P[4] = {
+            A[0] * Y2[0] + A[1] * Y2[2], A[0] * Y2[1] + A[1] * Y2[3],
+            A[2] * Y2[0] + A[3] * Y2[2], A[2] * Y2[1] + A[3] * Y2[3]
+        };
+        double inv_err = fabs(P[0] - 1.0);
+        if (fabs(P[1]) > inv_err) inv_err = fabs(P[1]);
+        if (fabs(P[2]) > inv_err) inv_err = fabs(P[2]);
+        if (fabs(P[3] - 1.0) > inv_err) inv_err = fabs(P[3] - 1.0);
+        CHECK(irc == 0 && inv_err < 1e-6, "W2500-0578 Newton inv-sqrt A*Y^2=I err=%.2e", inv_err);
+
+        /* W2500-0581 cyclic Jacobi symmetric eigensolver */
+        double Asym[9] = { 2.0, 1.0, 0.0, 1.0, 3.0, 1.0, 0.0, 1.0, 4.0 };
+        double V[9], eig[3];
+        int jrc = wubu_jacobi_eigh_sym(Asym, V, eig, 3u);
+        double ortho_err = 0.0;
+        for (int i = 0; i < 3; i++) {
+            for (int j = 0; j < 3; j++) {
+                double dotv = 0.0;
+                for (int k = 0; k < 3; k++) dotv += V[k * 3 + i] * V[k * 3 + j];
+                double target = (i == j) ? 1.0 : 0.0;
+                double d = fabs(dotv - target);
+                if (d > ortho_err) ortho_err = d;
+            }
+        }
+        double trace_e = eig[0] + eig[1] + eig[2];
+        CHECK(jrc == 0 && ortho_err < 1e-8 && fabs(trace_e - 9.0) < 1e-8,
+              "W2500-0581 Jacobi eigh ortho_err=%.2e trace=%.4f", ortho_err, trace_e);
+    }
+
+    /* ================= Domain 05: byte patch & MTP ================= */
+    {
+        /* W2500-1031 numerically safe entropy with epsilon clamp */
+        float p2[2] = { 0.5f, 0.5f };
+        float p1[2] = { 1.0f, 0.0f };
+        float ptiny[2] = { 1e-12f, 1.0f };
+        double h2 = wubu_entropy_bits_clamped(p2, 2u);
+        double h1 = wubu_entropy_bits_clamped(p1, 2u);
+        double ht = wubu_entropy_bits_clamped(ptiny, 2u);
+        CHECK(fabs(h2 - 1.0) < 1e-9 && h1 < 1e-9 && isfinite(ht),
+              "W2500-1031 clamped entropy H2=%.5f H1=%.5f Htiny=%.5f", h2, h1, ht);
+
+        /* W2500-1036 deterministic FNV hash tiebreak */
+        uint32_t hb1 = wubu_patch_tiebreak_hash(17u, 42u);
+        uint32_t hb2 = wubu_patch_tiebreak_hash(17u, 42u);
+        uint32_t hb3 = wubu_patch_tiebreak_hash(18u, 42u);
+        CHECK(hb1 == hb2 && hb1 != hb3, "W2500-1036 deterministic FNV tiebreak hash");
+
+        /* W2500-1037 hashed trigram conditional entropy fallback */
+        uint8_t periodic[64];
+        for (int i = 0; i < 64; i++) periodic[i] = (uint8_t)('a' + (i % 5));
+        float tritab[1024];
+        wubu_trigram_entropy_build(periodic, sizeof(periodic), tritab, 1024u);
+        double tmax = 0.0;
+        for (int i = 0; i < 1024; i++) if ((double)tritab[i] > tmax) tmax = (double)tritab[i];
+        uint8_t noisy[128];
+        uint64_t rs = 12345ULL;
+        for (int i = 0; i < 128; i++) {
+            rs = rs * 6364136223846793005ULL + 1442695040888963407ULL;
+            noisy[i] = (uint8_t)(rs >> 56);
+        }
+        wubu_trigram_entropy_build(noisy, sizeof(noisy), tritab, 1024u);
+        double nmax = 0.0;
+        for (int i = 0; i < 1024; i++) if ((double)tritab[i] > nmax) nmax = (double)tritab[i];
+        CHECK(tmax < 1e-4 && nmax > 0.5,
+              "W2500-1037 trigram entropy table deterministic=%.2e noisy=%.3f", tmax, nmax);
+
+        /* W2500-1039 no-cross-sequence boundary mask reset */
+        uint8_t bmask[4] = { 1u, 1u, 1u, 1u };
+        wubu_patch_reset_boundary_mask(bmask, 4u);
+        CHECK(bmask[0] == 1u && bmask[1] == 0u && bmask[2] == 0u && bmask[3] == 0u,
+              "W2500-1039 boundary mask reset at sequence start");
+
+        /* W2500-1040 constant-run patch merging guard */
+        WuBuConfig pc = wubu_preset(WUBU_SCALE_TINY);
+        pc.patch_size = 4u;
+        pc.patch_max_len = 8u;
+        pc.patch_min_len = 1u;
+        pc.patch_const_guard = 1u;
+        uint8_t constbuf[12];
+        memset(constbuf, 'x', sizeof(constbuf));
+        uint8_t bnd[12];
+        size_t npat = wubu_compute_patch_boundaries(&pc, constbuf, 12u, bnd);
+        CHECK(bnd[0] == 1u && bnd[1] == 0u && bnd[7] == 0u && bnd[8] == 1u && npat >= 1u,
+              "W2500-1040 constant-run guard keeps run together (patches=%zu)", npat);
+
+        /* W2500-1045 byte-shifted MTP target builder */
+        uint8_t toks5[5] = { 'A', 'B', 'C', 'D', 'E' };
+        uint8_t tgt[15], val[15];
+        wubu_build_mtp_targets(toks5, 5u, 3u, (uint8_t)'<', tgt, val);
+        CHECK(tgt[0] == 'B' && tgt[3] == 'E' && tgt[4] == '<' && val[3] == 1u && val[4] == 0u &&
+              tgt[5] == 'C' && tgt[8] == '<' && tgt[10] == 'D' && tgt[13] == '<',
+              "W2500-1045 byte-shifted MTP targets + BOS padding + validity mask");
+
+        /* W2500-1095 Kaiming depthwise conv init scale */
+        double ks = wubu_kaiming_conv_init_scale(4u, 64u);
+        CHECK(fabs(ks - sqrt(2.0 / 256.0)) < 1e-12, "W2500-1095 Kaiming conv scale=%.6f", ks);
+
+        /* W2500-1142 empirical byte entropy floor */
+        uint8_t alt[32];
+        for (int i = 0; i < 32; i++) alt[i] = (i & 1) ? (uint8_t)'b' : (uint8_t)'a';
+        double uni_b = 0.0, bi_b = 0.0;
+        wubu_byte_entropy_floor(alt, sizeof(alt), &uni_b, &bi_b);
+        CHECK(fabs(uni_b - 1.0) < 1e-9 && bi_b < 1e-9,
+              "W2500-1142 entropy floor alternating bytes unigram=%.4f bigram=%.4f", uni_b, bi_b);
+    }
+
+    /* ================= Domain 06: long-context memory ================= */
+    {
+        /* W2500-1264 channel-wise top-k sparse state writing */
+        float su[4] = { 0.9f, -0.1f, 0.8f, 0.05f };
+        float shp[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+        float sho[4];
+        wubu_state_topk_write(su, shp, sho, 4u, 2u);
+        CHECK(fabs(sho[0] - 1.9f) < 1e-6 && fabs(sho[1] - 1.0f) < 1e-6 &&
+              fabs(sho[2] - 1.8f) < 1e-6 && fabs(sho[3] - 1.0f) < 1e-6,
+              "W2500-1264 top-k state write mask");
+
+        /* W2500-1267 boundary reflection projection for state */
+        double sr[2] = { 1.0001, 0.0 };
+        wubu_state_boundary_reflect(1.0, sr, 2u);
+        double srn = sqrt(wubu_vec_norm_sq(sr, 2u));
+        CHECK(srn < 1.0 && fabs(srn - 0.9999) < 1e-6,
+              "W2500-1267 boundary reflection pulls inside ball (norm=%.6f)", srn);
+
+        /* W2500-1268 second-order state velocity recurrence */
+        double vel[2] = { 0.0, 0.0 };
+        float vh[2] = { 1.0f, 1.0f };
+        float vhp[2] = { 0.0f, 0.0f };
+        wubu_state_velocity_step(0.5, vel, vh, vhp, 2u);
+        CHECK(fabs(vel[0] - 0.5) < 1e-12 && fabs(vh[0] - 1.5f) < 1e-6,
+              "W2500-1268 state velocity recurrence (vel=%.4f h=%.4f)", vel[0], (double)vh[0]);
+
+        /* W2500-1273 prediction-error surprise score */
+        float lg_u[256];
+        for (int i = 0; i < 256; i++) lg_u[i] = 0.0f;
+        double sur_u = wubu_delta_surprise_score(lg_u, 7u, 256u);
+        lg_u[7] = 100.0f;
+        double sur_p = wubu_delta_surprise_score(lg_u, 7u, 256u);
+        CHECK(fabs(sur_u - log(256.0)) < 1e-9 && sur_p < 1e-6,
+              "W2500-1273 surprise uniform=%.4f peaked=%.2e", sur_u, sur_p);
+
+        /* W2500-1274 novelty gate from Poincare distance */
+        double nu[3] = { 0.2, 0.1, 0.0 };
+        double nh[3] = { 0.2, 0.1, 0.0 };
+        double nfar[3] = { -0.2, -0.1, 0.0 };
+        CHECK(!wubu_delta_novelty_gate(0.5, nu, nh, 3u, 0.05) &&
+              wubu_delta_novelty_gate(0.5, nu, nfar, 3u, 0.05),
+              "W2500-1274 novelty gate from state distance");
+
+        /* W2500-1275 state trust-region step ratio guard */
+        double ts = wubu_state_trust_region_scale(10.0, 1.0, 0.5);
+        double ts2 = wubu_state_trust_region_scale(0.1, 1.0, 0.5);
+        CHECK(fabs(ts - 0.05) < 1e-12 && fabs(ts2 - 1.0) < 1e-12,
+              "W2500-1275 trust-region scale (%.4f, %.4f)", ts, ts2);
+
+        /* W2500-1287 state magnitude telemetry */
+        float stt[3] = { -2.0f, 4.0f, 0.0f };
+        double smean = 0.0, smax = 0.0;
+        wubu_state_magnitude_telemetry(stt, 3u, &smean, &smax);
+        CHECK(fabs(smean - 2.0) < 1e-9 && fabs(smax - 4.0) < 1e-9,
+              "W2500-1287 state magnitude telemetry mean=%.3f max=%.3f", smean, smax);
+
+        /* W2500-1292 learnable per-head forgetting factor */
+        float raw[3] = { 0.0f, 100.0f, -100.0f };
+        double dec[3];
+        wubu_delta_per_head_decay(raw, dec, 3u);
+        CHECK(fabs(dec[0] - 0.5) < 1e-12 && dec[1] > 0.999 && dec[2] < 0.001,
+              "W2500-1292 per-head decay factors (%.3f %.3f %.3f)", dec[0], dec[1], dec[2]);
+    }
+
+    /* ================= Domain 07: CPU SIMD C11 speed ================= */
+    {
+        /* W2500-1515 2-row AVX2 matvec parity */
+        float W2[5 * 13], xv[13], y2r[5], yref[5];
+        for (int i = 0; i < 5 * 13; i++) W2[i] = (float)sin(0.11 * (double)i + 0.3);
+        for (int i = 0; i < 13; i++) xv[i] = (float)cos(0.17 * (double)i);
+        wubu_gemv_2row_f32(W2, xv, y2r, 5u, 13u, false);
+        for (int r = 0; r < 5; r++) {
+            double acc = 0.0;
+            for (int k = 0; k < 13; k++) acc += (double)W2[r * 13 + k] * (double)xv[k];
+            yref[r] = (float)acc;
+        }
+        double e2r = 0.0;
+        for (int r = 0; r < 5; r++) {
+            double d = fabs((double)y2r[r] - (double)yref[r]);
+            if (d > e2r) e2r = d;
+        }
+        CHECK(e2r < 1e-5, "W2500-1515 gemv 2-row parity err=%.2e", e2r);
+
+        /* W2500-1517 interleaved 2-x matvec parity */
+        float x0[13], x1[13], ya[5], yb[5];
+        for (int i = 0; i < 13; i++) {
+            x0[i] = (float)sin(0.23 * (double)i);
+            x1[i] = (float)cos(0.31 * (double)i);
+        }
+        wubu_gemv_2x_f32(W2, x0, x1, ya, yb, 5u, 13u, false);
+        double e2x = 0.0;
+        for (int r = 0; r < 5; r++) {
+            double a = 0.0, b = 0.0;
+            for (int k = 0; k < 13; k++) {
+                a += (double)W2[r * 13 + k] * (double)x0[k];
+                b += (double)W2[r * 13 + k] * (double)x1[k];
+            }
+            double da = fabs((double)ya[r] - a);
+            double db = fabs((double)yb[r] - b);
+            if (da > e2x) e2x = da;
+            if (db > e2x) e2x = db;
+        }
+        CHECK(e2x < 1e-5, "W2500-1517 gemv 2-x parity err=%.2e", e2x);
+
+        /* W2500-1521 vectorized RMSNorm backward FD */
+        float rn_x[8] = { 0.2f, -0.4f, 0.6f, 0.1f, -0.3f, 0.5f, -0.2f, 0.7f };
+        float rn_w[4] = { 0.8f, 1.1f, 0.6f, 1.3f };
+        float rn_y[8], rn_rr[2], rn_dy[8], rn_dx[8];
+        double rn_dw[4] = { 0.0, 0.0, 0.0, 0.0 };
+        for (int i = 0; i < 8; i++) rn_dy[i] = (float)(0.2 + 0.05 * (double)i);
+        wubu_rmsnorm_fwd_f32(rn_x, rn_w, rn_y, rn_rr, 2u, 4u);
+        wubu_rmsnorm_bwd_f32(rn_x, rn_w, rn_rr, rn_dy, rn_dx, rn_dw, 2u, 4u);
+        /* FD on rn_w[1] */
+        float rn_wp[4], rn_wm[4], rn_yp[8], rn_ym[8];
+        memcpy(rn_wp, rn_w, sizeof(rn_w));
+        memcpy(rn_wm, rn_w, sizeof(rn_w));
+        const double re = 1e-3;
+        rn_wp[1] = (float)((double)rn_wp[1] + re);
+        rn_wm[1] = (float)((double)rn_wm[1] - re);
+        wubu_rmsnorm_fwd_f32(rn_x, rn_wp, rn_yp, NULL, 2u, 4u);
+        wubu_rmsnorm_fwd_f32(rn_x, rn_wm, rn_ym, NULL, 2u, 4u);
+        double lp = 0.0, lm = 0.0;
+        for (int i = 0; i < 8; i++) { lp += (double)rn_dy[i] * (double)rn_yp[i]; lm += (double)rn_dy[i] * (double)rn_ym[i]; }
+        double fd_dw = (lp - lm) / (2.0 * re);
+        CHECK(fabs(fd_dw - rn_dw[1]) < 2e-3 && fabs(rn_dx[0]) > 0.0,
+              "W2500-1521 RMSNorm bwd vectorized FD dw=%.5f vs %.5f", rn_dw[1], fd_dw);
+
+        /* W2500-1522 vectorized conformal radial readout + backward FD */
+        float ch[5] = { 0.2f, -0.1f, 0.05f, 0.3f, -0.2f };
+        float cy[5], cdy[5] = { 1.0f, 0.5f, -0.2f, 0.3f, 0.8f };
+        float cdx[5];
+        float cn2 = wubu_conformal_readout_f32(0.5f, ch, cy, 5u);
+        wubu_conformal_readout_bwd_f32(0.5f, ch, cdy, cdx, 5u);
+        double refn2 = 0.0;
+        for (int i = 0; i < 5; i++) refn2 += (double)ch[i] * (double)ch[i];
+        CHECK(fabs((double)cn2 - refn2) < 1e-5 && fabs((double)cy[0] - (1.0 + 0.5 * refn2) * (double)ch[0]) < 1e-5,
+              "W2500-1522 conformal readout forward");
+        float chp[5], chm[5], cyp[5], cym[5];
+        memcpy(chp, ch, sizeof(ch));
+        memcpy(chm, ch, sizeof(ch));
+        chp[2] = (float)((double)chp[2] + re);
+        chm[2] = (float)((double)chm[2] - re);
+        wubu_conformal_readout_f32(0.5f, chp, cyp, 5u);
+        wubu_conformal_readout_f32(0.5f, chm, cym, 5u);
+        double cp = 0.0, cm = 0.0;
+        for (int i = 0; i < 5; i++) { cp += (double)cdy[i] * (double)cyp[i]; cm += (double)cdy[i] * (double)cym[i]; }
+        double fd_cdx = (cp - cm) / (2.0 * re);
+        CHECK(fabs(fd_cdx - (double)cdx[2]) < 2e-3,
+              "W2500-1522 conformal readout backward FD %.5f vs %.5f", (double)cdx[2], fd_cdx);
+
+        /* W2500-1523 vectorized Euclidean SSM tanh recurrence */
+        float sp[8], su2[8], sout[8];
+        for (int i = 0; i < 8; i++) {
+            sp[i] = (float)(0.1 * (double)(i - 4));
+            su2[i] = (float)(cos(0.4 * (double)i));
+        }
+        wubu_ssm_tanh_step_f32(0.3f, sp, su2, sout, 8u);
+        double etanh = 0.0;
+        for (int i = 0; i < 8; i++) {
+            double ref = tanh(0.3 * (double)sp[i] + 0.7 * (double)su2[i]);
+            double d = fabs(ref - (double)sout[i]);
+            if (d > etanh) etanh = d;
+        }
+        CHECK(etanh < 1e-5, "W2500-1523 SSM tanh step parity err=%.2e", etanh);
+
+        /* W2500-1528 argmax + top-p scan */
+        float pv[3] = { 0.5f, 0.3f, 0.2f };
+        float scratch[3];
+        size_t am = wubu_argmax_f32(pv, 3u);
+        size_t tp = wubu_top_p_count_f32(pv, 3u, 0.6f, scratch);
+        CHECK(am == 0u && tp == 2u,
+              "W2500-1528 argmax=%zu top_p_count=%zu", am, tp);
+
+        /* W2500-1538 4-row lm_head matvec parity */
+        float Wlm[17 * 8], xlm[8], ylm[17], ylm_ref[17];
+        for (int i = 0; i < 17 * 8; i++) Wlm[i] = (float)sin(0.07 * (double)i + 0.1);
+        for (int i = 0; i < 8; i++) xlm[i] = (float)cos(0.2 * (double)i);
+        wubu_gemv_lm_head_f32(Wlm, xlm, ylm, 17u, 8u);
+        for (int r = 0; r < 17; r++) {
+            double acc = 0.0;
+            for (int k = 0; k < 8; k++) acc += (double)Wlm[r * 8 + k] * (double)xlm[k];
+            ylm_ref[r] = (float)acc;
+        }
+        double elm = 0.0;
+        for (int r = 0; r < 17; r++) {
+            double d = fabs((double)ylm[r] - (double)ylm_ref[r]);
+            if (d > elm) elm = d;
+        }
+        CHECK(elm < 1e-5, "W2500-1538 lm_head 4-row matvec parity err=%.2e", elm);
+
+        /* W2500-1541 aligned row copy */
+        float rc_src[9] = { 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+        float rc_dst[9] = { 0 };
+        wubu_row_copy_f32(rc_src, rc_dst, 9u);
+        double erc = 0.0;
+        for (int i = 0; i < 9; i++) {
+            double d = fabs((double)rc_dst[i] - (double)rc_src[i]);
+            if (d > erc) erc = d;
+        }
+        CHECK(erc < 1e-12, "W2500-1541 row copy parity");
+
+        /* W2500-1542 vectorized residual add */
+        float ra_dst[9] = { 1, 1, 1, 1, 1, 1, 1, 1, 1 };
+        float ra_src[9] = { 0, 1, 2, 3, 4, 5, 6, 7, 8 };
+        wubu_residual_add_f32(ra_dst, ra_src, 9u);
+        CHECK(fabs(ra_dst[0] - 1.0f) < 1e-6 && fabs(ra_dst[8] - 9.0f) < 1e-6,
+              "W2500-1542 residual add (%.2f .. %.2f)", (double)ra_dst[0], (double)ra_dst[8]);
+
+        /* W2500-1543 vectorized loop-injection scale-add */
+        float sa_dst[9] = { 1, 1, 1, 1, 1, 1, 1, 1, 1 };
+        float sa_src[9] = { 2, 2, 2, 2, 2, 2, 2, 2, 2 };
+        wubu_scale_add_f32(sa_dst, sa_src, 0.25f, 9u);
+        CHECK(fabs(sa_dst[0] - 1.5f) < 1e-6 && fabs(sa_dst[8] - 1.5f) < 1e-6,
+              "W2500-1543 scale-add (%.3f)", (double)sa_dst[0]);
+
+        /* W2500-1546 vectorized Mobius scalar multiplication parity vs double */
+        float mu[8];
+        for (int i = 0; i < 8; i++) mu[i] = (float)(0.04 * sin(0.5 * (double)i));
+        float mo_f[8];
+        double mu_d[8], mo_d[8];
+        for (int i = 0; i < 8; i++) mu_d[i] = (double)mu[i];
+        wubu_mobius_scale_f32_simd(0.4f, mu, 1.7f, mo_f, 8u);
+        wubu_mobius_scale(0.4, mu_d, 1.7, mo_d, 8u);
+        double ems = 0.0;
+        for (int i = 0; i < 8; i++) {
+            double d = fabs((double)mo_f[i] - mo_d[i]);
+            if (d > ems) ems = d;
+        }
+        CHECK(ems < 1e-5, "W2500-1546 Mobius scale float SIMD parity err=%.2e", ems);
+
+        /* W2500-1539 gemv zero-upper + general gemv parity */
+        float yg[5];
+        wubu_gemv_f32_simd(W2, xv, yg, 5u, 13u, false);
+        double eg = 0.0;
+        for (int r = 0; r < 5; r++) {
+            double d = fabs((double)yg[r] - (double)yref[r]);
+            if (d > eg) eg = d;
+        }
+        CHECK(eg < 1e-5, "W2500-1539 gemv SIMD parity err=%.2e", eg);
+    }
+}
+
 int main(void)
 {
     test_level0_register();
@@ -6842,6 +7544,7 @@ int main(void)
     test_wave5c_infra();
     test_wave6c_infra();
     test_wave6a_omni_expansion();
+    test_wave6b_core();
 
     printf("\n=== WuBuPreTrain + WuBu Test Summary: %d passed, %d failed ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
