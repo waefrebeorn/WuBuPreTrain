@@ -711,11 +711,6 @@ static uint32_t zephyr_idx_to_sr(int idx)
     return (uint32_t)(idx > 0 ? idx * 1000 : 48000);
 }
 
-/* 9 mel-warped harmonic basins matching WuBuZephyr */
-static const float k_zephyr_basin_xover[WUBU_ZEPHYR_N_BASINS] = {
-    100.0f, 300.0f, 1000.0f, 2500.0f, 5000.0f, 8000.0f, 12000.0f, 16000.0f, 0.0f
-};
-
 void wubu_zephyr_default_cfg(WuBuZephyrCfg *cfg)
 {
     if (!cfg) return;
@@ -803,73 +798,96 @@ static void zephyr_hann(float *w, uint32_t n)
         w[i] = 0.5f * (1.0f - cosf((float)(2.0 * WUBU_OMNI_PI * (double)i / (double)n)));
 }
 
-/* Compute mel-warped row span [y0, y1) and bin span [b0, b1) for basin k */
-static void zephyr_basin_span(const WuBuZephyrCfg *cfg, uint32_t zone_h,
-                              uint32_t bins, uint32_t k,
-                              uint32_t *y0, uint32_t *y1,
-                              uint32_t *b0, uint32_t *b1)
+/* -------------------------------------------------------------------------
+ * WuBuZephyr dense spectral tile packing (complex STFT <-> RGB bytes)
+ *
+ * Every active tile byte (everything below the ZS header strip and left of
+ * the peak bar) carries a compact, checksummed complex-STFT stream:
+ *   [28-byte stream header][frames x float32 frame_max][bit-packed data]
+ * Per time frame, each of the n_fft/2+1 frequency bins stores a 1-bit active
+ * flag; active bins carry a linear magnitude (mag_bits) joined with a uniform
+ * phase (phase_bits).  The bit widths are chosen adaptively so the stream
+ * always fits the tile, and the ISTFT uses a Hann analysis/synthesis pair at
+ * 50% overlap with exact per-sample window-energy normalization (COLA).
+ * Every FFT bin is represented directly; nothing is mel-warped or dropped.
+ * ------------------------------------------------------------------------- */
+
+#define ZEPHYR_STREAM_HDR_BYTES 28u
+#define ZEPHYR_STREAM_MAGIC     0x4B50535Au /* "ZSPK" (little-endian bytes) */
+
+typedef struct {
+    uint8_t *data;
+    size_t   cap_bits;
+    size_t   bitpos;
+    int      ok;
+} ZephyrBitWriter;
+
+typedef struct {
+    const uint8_t *data;
+    size_t         cap_bits;
+    size_t         bitpos;
+} ZephyrBitReader;
+
+static void zephyr_stream_put_u32(uint8_t *p, uint32_t v)
 {
-    float sr = (float)cfg->sample_rate;
-    float mel_max = 2595.0f * log10f(1.0f + 0.5f * sr / 700.0f);
-    uint32_t bin_lo = 0u;
-    uint32_t prev_y = 0u;
-    for (uint32_t j = 0u; j <= k; j++) {
-        uint32_t bin_hi;
-        if (j == WUBU_ZEPHYR_N_BASINS - 1u || k_zephyr_basin_xover[j] <= 0.0f) {
-            bin_hi = bins;
-        } else {
-            bin_hi = (uint32_t)floorf(k_zephyr_basin_xover[j] * (float)cfg->n_fft / sr + 0.5f);
-            if (bin_hi > bins) bin_hi = bins;
-            if (bin_hi < bin_lo) bin_hi = bin_lo;
-        }
-        uint32_t yy0 = prev_y;
-        uint32_t yy1;
-        if (j == WUBU_ZEPHYR_N_BASINS - 1u) {
-            yy1 = zone_h;
-        } else {
-            float fhi = (float)bin_hi * sr / (float)cfg->n_fft;
-            yy1 = (uint32_t)floorf((2595.0f * log10f(1.0f + fhi / 700.0f)) / mel_max * (float)zone_h + 0.5f);
-            if (yy1 < yy0 + 2u) yy1 = yy0 + 2u;
-            uint32_t remain = (WUBU_ZEPHYR_N_BASINS - 1u - j) * 2u;
-            if (yy1 + remain > zone_h && zone_h > remain) yy1 = zone_h - remain;
-            if (yy1 > zone_h) yy1 = zone_h;
-        }
-        if (j == k) {
-            *y0 = yy0;
-            *y1 = yy1;
-            *b0 = bin_lo;
-            *b1 = bin_hi;
-        }
-        bin_lo = bin_hi;
-        prev_y = yy1;
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8u) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16u) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24u) & 0xFFu);
+}
+
+static uint32_t zephyr_stream_get_u32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8u) |
+           ((uint32_t)p[2] << 16u) | ((uint32_t)p[3] << 24u);
+}
+
+static void zephyr_bw_put(ZephyrBitWriter *w, uint32_t value, uint32_t bits)
+{
+    for (uint32_t i = 0u; i < bits; i++) {
+        if (w->bitpos >= w->cap_bits) { w->ok = 0; return; }
+        size_t byte = w->bitpos >> 3u;
+        uint32_t shift = (uint32_t)(w->bitpos & 7u);
+        if ((value >> i) & 1u) w->data[byte] |= (uint8_t)(1u << shift);
+        w->bitpos++;
     }
 }
 
-/* Complex bilinear sampling from src[H_s x W_s] at fractional (fy, fx) */
-static void zephyr_sample_complex(const float *re_s, const float *im_s,
-                                  uint32_t H_s, uint32_t W_s,
-                                  float fy, float fx,
-                                  float *out_r, float *out_i)
+static uint32_t zephyr_br_get(ZephyrBitReader *r, uint32_t bits)
 {
-    if (H_s == 0u || W_s == 0u) { *out_r = 0.0f; *out_i = 0.0f; return; }
-    fy = omni_clampf(fy, 0.0f, (float)(H_s - 1u));
-    fx = omni_clampf(fx, 0.0f, (float)(W_s - 1u));
-    uint32_t y0 = (uint32_t)floorf(fy);
-    uint32_t x0 = (uint32_t)floorf(fx);
-    uint32_t y1 = y0 + 1u < H_s ? y0 + 1u : H_s - 1u;
-    uint32_t x1 = x0 + 1u < W_s ? x0 + 1u : W_s - 1u;
-    float wy = fy - (float)y0;
-    float wx = fx - (float)x0;
-    float w00 = (1.0f - wy) * (1.0f - wx);
-    float w01 = (1.0f - wy) * wx;
-    float w10 = wy * (1.0f - wx);
-    float w11 = wy * wx;
-    size_t i00 = (size_t)y0 * W_s + x0;
-    size_t i01 = (size_t)y0 * W_s + x1;
-    size_t i10 = (size_t)y1 * W_s + x0;
-    size_t i11 = (size_t)y1 * W_s + x1;
-    *out_r = w00 * re_s[i00] + w01 * re_s[i01] + w10 * re_s[i10] + w11 * re_s[i11];
-    *out_i = w00 * im_s[i00] + w01 * im_s[i01] + w10 * im_s[i10] + w11 * im_s[i11];
+    uint32_t value = 0u;
+    for (uint32_t i = 0u; i < bits; i++) {
+        if (r->bitpos >= r->cap_bits) return value;
+        size_t byte = r->bitpos >> 3u;
+        uint32_t shift = (uint32_t)(r->bitpos & 7u);
+        if ((r->data[byte] >> shift) & 1u) value |= (1u << i);
+        r->bitpos++;
+    }
+    return value;
+}
+
+static uint32_t zephyr_stream_checksum(const uint8_t *buf, size_t len,
+                                       size_t checksum_off)
+{
+    uint32_t h = 2166136261u;
+    for (size_t i = 0u; i < len; i++) {
+        if (i >= checksum_off && i < checksum_off + 4u) continue;
+        h ^= (uint32_t)buf[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static uint8_t *zephyr_active_byte(uint8_t *rgb, uint32_t res,
+                                   uint32_t zone_y0, uint32_t spec_w,
+                                   size_t active_idx)
+{
+    size_t plane = (size_t)spec_w * 3u;
+    size_t row = active_idx / plane;
+    size_t rem = active_idx % plane;
+    size_t col = rem / 3u;
+    size_t ch = rem % 3u;
+    return rgb + ((size_t)(zone_y0 + (uint32_t)row) * res + col) * 3u + ch;
 }
 
 static uint32_t zephyr_hdr_block_w(uint32_t res)
@@ -995,31 +1013,36 @@ int wubu_zephyr_encode_rgb(const WuBuZephyrCfg *cfg,
     if (cfg->header_h + cfg->chroma_h + 18u > cfg->res) return -1;
     if (cfg->peak_bar_w >= cfg->res) return -1;
 
-    const uint32_t res    = cfg->res;
-    const uint32_t n_fft  = cfg->n_fft;
-    const uint32_t bins   = n_fft / 2u + 1u;
-    const uint32_t zone_y0 = cfg->header_h;
-    const uint32_t zone_h  = res - cfg->header_h - cfg->chroma_h;
-    const uint32_t spec_w  = res - cfg->peak_bar_w;
-    const float    db_span = cfg->db_span > 1.0f ? cfg->db_span : WUBU_ZEPHYR_DB_SPAN;
+    const uint32_t res       = cfg->res;
+    const uint32_t n_fft     = cfg->n_fft;
+    const uint32_t bins      = n_fft / 2u + 1u;
+    const uint32_t zone_y0   = cfg->header_h;
+    const uint32_t zone_h    = res - cfg->header_h - cfg->chroma_h;
+    const uint32_t spec_w    = res - cfg->peak_bar_w;
+    const size_t   tile_bytes = (size_t)res * (size_t)res * 3u;
+    const size_t   active_bytes = (size_t)zone_h * (size_t)spec_w * 3u;
 
     size_t target_len = (size_t)floorf((float)cfg->sample_rate * cfg->duration_secs + 0.5f);
     if (target_len < n_fft) target_len = n_fft;
-    /* Exact 1-frame-per-column time alignment when COLA hop <= n_fft/2 */
-    uint32_t hop = (uint32_t)((target_len + spec_w - 1u) / spec_w);
-    if (hop < 1u) hop = 1u;
-    if (hop > n_fft / 2u) hop = n_fft / 4u;
-    uint32_t frames = (uint32_t)((target_len + hop - 1u) / hop);
-    if (frames < 1u) frames = 1u;
+    const uint32_t hop = n_fft / 2u; /* Hann 50% overlap */
+    uint64_t frames64 = ((uint64_t)target_len + (uint64_t)hop + (uint64_t)hop - 1u) /
+                        (uint64_t)hop;
+    if (frames64 == 0u || frames64 > 0x100000u) return -1;
+    const uint32_t frames = (uint32_t)frames64;
 
-    float *pcm = (float *)calloc(target_len, sizeof(float));
-    float *win = (float *)malloc((size_t)n_fft * sizeof(float));
-    float *re  = (float *)malloc((size_t)n_fft * sizeof(float));
-    float *im  = (float *)malloc((size_t)n_fft * sizeof(float));
-    float *stft_re = (float *)calloc((size_t)bins * frames, sizeof(float));
-    float *stft_im = (float *)calloc((size_t)bins * frames, sizeof(float));
-    if (!pcm || !win || !re || !im || !stft_re || !stft_im) {
-        free(pcm); free(win); free(re); free(im); free(stft_re); free(stft_im);
+    if (active_bytes <= ZEPHYR_STREAM_HDR_BYTES + (size_t)frames * 4u) return -1;
+
+    float *pcm   = (float *)calloc(target_len, sizeof(float));
+    float *win   = (float *)malloc((size_t)n_fft * sizeof(float));
+    float *re    = (float *)malloc((size_t)n_fft * sizeof(float));
+    float *im    = (float *)malloc((size_t)n_fft * sizeof(float));
+    float *mag   = (float *)calloc((size_t)bins * frames, sizeof(float));
+    float *phase = (float *)calloc((size_t)bins * frames, sizeof(float));
+    float *fmax  = (float *)calloc(frames, sizeof(float));
+    uint8_t *buf = (uint8_t *)calloc(active_bytes, 1u);
+    if (!pcm || !win || !re || !im || !mag || !phase || !fmax || !buf) {
+        free(pcm); free(win); free(re); free(im);
+        free(mag); free(phase); free(fmax); free(buf);
         return -1;
     }
 
@@ -1028,77 +1051,118 @@ int wubu_zephyr_encode_rgb(const WuBuZephyrCfg *cfg,
 
     float peak = 0.0f;
     for (size_t i = 0; i < target_len; i++) {
+        if (!isfinite(pcm[i])) pcm[i] = 0.0f;
         float a = fabsf(pcm[i]);
         if (a > peak) peak = a;
     }
+    float stored_peak = peak;
     if (peak < 1e-9f) peak = 1.0f;
     float inv_peak = 1.0f / peak;
     for (size_t i = 0; i < target_len; i++) pcm[i] *= inv_peak;
 
     zephyr_hann(win, n_fft);
-    uint32_t half_fft = n_fft / 2u;
-    int pad = (int)half_fft;
-    float norm_stft = 1.0f / (0.5f * (float)n_fft);
     for (uint32_t f = 0u; f < frames; f++) {
         for (uint32_t i = 0u; i < n_fft; i++) {
-            long idx = (long)f * (long)hop - (long)pad + (long)i;
+            long idx = (long)f * (long)hop - (long)hop + (long)i;
             float s = (idx >= 0 && (size_t)idx < target_len) ? pcm[idx] : 0.0f;
-            /* Zero-phase fftshift so adjacent frequency bins stay in-phase */
-            uint32_t dst_i = (i + half_fft) & (n_fft - 1u);
-            re[dst_i] = s * win[i];
-            im[dst_i] = 0.0f;
+            re[i] = s * win[i];
+            im[i] = 0.0f;
         }
         wubu_zephyr_fft(re, im, n_fft, 0);
+        float fm = 0.0f;
         for (uint32_t b = 0u; b < bins; b++) {
-            size_t o = (size_t)b * frames + f;
-            stft_re[o] = re[b] * norm_stft;
-            stft_im[o] = im[b] * norm_stft;
+            float m = hypotf(re[b], im[b]);
+            size_t o = (size_t)f * bins + b;
+            mag[o] = m;
+            phase[o] = atan2f(im[b], re[b]);
+            if (m > fm) fm = m;
         }
+        fmax[f] = fm;
     }
 
-    memset(rgb_out, 0, (size_t)res * res * 3u);
-
-    /* Pack 9 mel-warped basins into [zone_y0 .. zone_y0 + zone_h) x [0 .. spec_w) */
-    for (uint32_t k = 0u; k < WUBU_ZEPHYR_N_BASINS; k++) {
-        uint32_t y0 = 0u, y1 = 0u, b0 = 0u, b1 = 0u;
-        zephyr_basin_span(cfg, zone_h, bins, k, &y0, &y1, &b0, &b1);
-        if (y1 <= y0 || b1 <= b0) continue;
-        uint32_t bh = b1 - b0;
-        uint32_t rh = y1 - y0;
-        const float *bre = stft_re + (size_t)b0 * frames;
-        const float *bim = stft_im + (size_t)b0 * frames;
-        for (uint32_t ry = 0u; ry < rh; ry++) {
-            float fy = (rh >= bh)
-                           ? (float)((ry * bh) / rh)
-                           : ((rh > 1u && bh > 1u)
-                                  ? ((float)ry * (float)(bh - 1u) / (float)(rh - 1u))
-                                  : 0.0f);
-            uint32_t gy = zone_y0 + y0 + ry;
-            uint32_t x_limit = (frames <= spec_w) ? frames : spec_w;
-            for (uint32_t x = 0u; x < x_limit; x++) {
-                float fx = (frames <= spec_w)
-                               ? (float)x
-                               : ((spec_w > 1u && frames > 1u)
-                                      ? ((float)x * (float)(frames - 1u) / (float)(spec_w - 1u))
-                                      : 0.0f);
-                float cr = 0.0f, ci = 0.0f;
-                zephyr_sample_complex(bre, bim, bh, frames, fy, fx, &cr, &ci);
-                float mag = hypotf(cr, ci);
-                float db  = 20.0f * log10f(mag + 1e-7f);
-                float rn  = omni_clampf((db + db_span) / db_span, 0.0f, 1.0f);
-                float sp  = (mag > 1e-9f) ? (ci / mag) : 0.0f;
-                float cp  = (mag > 1e-9f) ? (cr / mag) : 1.0f;
-                uint8_t *px = rgb_out + ((size_t)gy * res + x) * 3u;
-                px[0] = (uint8_t)(rn * 255.0f + 0.5f);
-                px[1] = (uint8_t)(omni_clampf(0.5f * (sp + 1.0f), 0.0f, 1.0f) * 255.0f + 0.5f);
-                px[2] = (uint8_t)(omni_clampf(0.5f * (cp + 1.0f), 0.0f, 1.0f) * 255.0f + 0.5f);
+    static const uint8_t k_ladder[][2] = {
+        {10u, 8u}, {9u, 8u}, {8u, 8u}, {8u, 7u}, {7u, 7u},
+        {7u, 6u}, {6u, 6u}, {6u, 5u}, {5u, 5u}, {4u, 4u}
+    };
+    uint32_t mag_bits = 4u;
+    uint32_t phase_bits = 4u;
+    uint64_t fixed_bits = ((uint64_t)ZEPHYR_STREAM_HDR_BYTES + (uint64_t)frames * 4u) * 8u;
+    for (size_t c = 0u; c < sizeof(k_ladder) / sizeof(k_ladder[0]); c++) {
+        uint32_t mb = k_ladder[c][0];
+        uint32_t pb = k_ladder[c][1];
+        double lm = (double)((1u << mb) - 1u);
+        uint64_t bits = fixed_bits + (uint64_t)frames * (uint64_t)bins;
+        for (uint32_t f = 0u; f < frames; f++) {
+            double fm = (double)fmax[f];
+            if (!(fm > 1e-20)) continue;
+            for (uint32_t b = 0u; b < bins; b++) {
+                float m = mag[(size_t)f * bins + b];
+                long q = lround((double)m / fm * lm);
+                if (q > 0) bits += (uint64_t)(mb + pb);
             }
         }
+        if (bits <= (uint64_t)active_bytes * 8u) {
+            mag_bits = mb;
+            phase_bits = pb;
+            break;
+        }
     }
 
-    zephyr_write_header_and_peak(cfg, peak, rgb_out);
+    zephyr_stream_put_u32(buf + 0u, ZEPHYR_STREAM_MAGIC);
+    zephyr_stream_put_u32(buf + 4u, (uint32_t)target_len);
+    zephyr_stream_put_u32(buf + 8u, hop);
+    zephyr_stream_put_u32(buf + 12u, frames);
+    memcpy(buf + 16u, &stored_peak, 4u);
+    buf[20] = (uint8_t)mag_bits;
+    buf[21] = (uint8_t)phase_bits;
+    buf[22] = 0u;
+    buf[23] = 0u;
+    for (uint32_t f = 0u; f < frames; f++)
+        memcpy(buf + ZEPHYR_STREAM_HDR_BYTES + (size_t)f * 4u, &fmax[f], 4u);
 
-    free(pcm); free(win); free(re); free(im); free(stft_re); free(stft_im);
+    ZephyrBitWriter bw;
+    bw.data = buf;
+    bw.cap_bits = active_bytes * 8u;
+    bw.bitpos = (ZEPHYR_STREAM_HDR_BYTES + (size_t)frames * 4u) * 8u;
+    bw.ok = 1;
+
+    const double lm = (double)((1u << mag_bits) - 1u);
+    const uint32_t lp = 1u << phase_bits;
+    for (uint32_t f = 0u; f < frames; f++) {
+        double fm = (double)fmax[f];
+        for (uint32_t b = 0u; b < bins; b++) {
+            size_t o = (size_t)f * bins + b;
+            long q = (fm > 1e-20) ? lround((double)mag[o] / fm * lm) : 0L;
+            if (q <= 0L) {
+                zephyr_bw_put(&bw, 0u, 1u);
+                continue;
+            }
+            if ((double)q > lm) q = (long)lm;
+            zephyr_bw_put(&bw, 1u, 1u);
+            zephyr_bw_put(&bw, (uint32_t)q, mag_bits);
+            double pn = ((double)phase[o] + (double)WUBU_OMNI_PI) /
+                        (2.0 * (double)WUBU_OMNI_PI);
+            long pq = (long)floor(pn * (double)lp);
+            if (pq < 0L) pq = 0L;
+            if (pq >= (long)lp) pq = (long)lp - 1L;
+            zephyr_bw_put(&bw, (uint32_t)pq, phase_bits);
+        }
+    }
+    if (!bw.ok) {
+        free(pcm); free(win); free(re); free(im);
+        free(mag); free(phase); free(fmax); free(buf);
+        return -1;
+    }
+    zephyr_stream_put_u32(buf + 24u,
+                          zephyr_stream_checksum(buf, active_bytes, 24u));
+
+    memset(rgb_out, 0, tile_bytes);
+    for (size_t i = 0u; i < active_bytes; i++)
+        *zephyr_active_byte(rgb_out, res, zone_y0, spec_w, i) = buf[i];
+    zephyr_write_header_and_peak(cfg, stored_peak, rgb_out);
+
+    free(pcm); free(win); free(re); free(im);
+    free(mag); free(phase); free(fmax); free(buf);
     return 0;
 }
 
@@ -1107,156 +1171,118 @@ int wubu_zephyr_decode_rgb(const WuBuZephyrCfg *cfg,
                            float *samples_out, size_t n_out,
                            size_t *out_written)
 {
+    if (out_written) *out_written = 0u;
     if (!cfg || !rgb || !samples_out || n_out == 0u) return -1;
+
     WuBuZephyrCfg p = *cfg;
     WuBuZephyrHeader hdr;
-    float peak = 1.0f;
-    if (wubu_zephyr_read_header(rgb, p.res, p.header_h, p.peak_bar_w, &hdr) == 0 && hdr.valid) {
+    if (wubu_zephyr_read_header(rgb, p.res, p.header_h, p.peak_bar_w, &hdr) == 0 &&
+        hdr.valid) {
         if (hdr.sample_rate > 0u) p.sample_rate = hdr.sample_rate;
-        if (hdr.n_fft >= 256u && (hdr.n_fft & (hdr.n_fft - 1u)) == 0u) p.n_fft = hdr.n_fft;
-        if (hdr.duration_ms > 0u) p.duration_secs = (float)hdr.duration_ms * 0.001f;
-        peak = hdr.peak_amp > 0.0f ? hdr.peak_amp : 1.0f;
+        if (hdr.n_fft >= 256u && (hdr.n_fft & (hdr.n_fft - 1u)) == 0u)
+            p.n_fft = hdr.n_fft;
     }
 
-    const uint32_t res    = p.res;
-    const uint32_t n_fft  = p.n_fft;
-    const uint32_t bins   = n_fft / 2u + 1u;
+    const uint32_t res = p.res;
+    const uint32_t n_fft = p.n_fft;
+    const uint32_t bins = n_fft / 2u + 1u;
     const uint32_t zone_y0 = p.header_h;
-    const uint32_t zone_h  = res - p.header_h - p.chroma_h;
-    const uint32_t spec_w  = res - p.peak_bar_w;
-    const float    db_span = p.db_span > 1.0f ? p.db_span : WUBU_ZEPHYR_DB_SPAN;
+    const uint32_t zone_h = res - p.header_h - p.chroma_h;
+    const uint32_t spec_w = res - p.peak_bar_w;
+    const size_t active_bytes = (size_t)zone_h * (size_t)spec_w * 3u;
+    if (active_bytes < ZEPHYR_STREAM_HDR_BYTES) return -1;
 
-    size_t target_len = (size_t)floorf((float)p.sample_rate * p.duration_secs + 0.5f);
-    if (target_len < n_fft) target_len = n_fft;
-    uint32_t hop = (uint32_t)((target_len + spec_w - 1u) / spec_w);
-    if (hop < 1u) hop = 1u;
-    if (hop > n_fft / 2u) hop = n_fft / 4u;
-    uint32_t frames = (uint32_t)((target_len + hop - 1u) / hop);
-    if (frames < 1u) frames = 1u;
+    uint8_t *buf = (uint8_t *)malloc(active_bytes);
+    if (!buf) return -1;
+    for (size_t i = 0u; i < active_bytes; i++)
+        buf[i] = *zephyr_active_byte((uint8_t *)rgb, res, zone_y0, spec_w, i);
 
-    float *tile_re = (float *)calloc((size_t)zone_h * spec_w, sizeof(float));
-    float *tile_im = (float *)calloc((size_t)zone_h * spec_w, sizeof(float));
-    float *stft_re = (float *)calloc((size_t)bins * frames, sizeof(float));
-    float *stft_im = (float *)calloc((size_t)bins * frames, sizeof(float));
-    float *win     = (float *)malloc((size_t)n_fft * sizeof(float));
-    float *re      = (float *)malloc((size_t)n_fft * sizeof(float));
-    float *im      = (float *)malloc((size_t)n_fft * sizeof(float));
-    float *pcm     = (float *)calloc(target_len, sizeof(float));
-    float *env     = (float *)calloc(target_len, sizeof(float));
-    if (!tile_re || !tile_im || !stft_re || !stft_im || !win || !re || !im || !pcm || !env) {
-        free(tile_re); free(tile_im); free(stft_re); free(stft_im);
+    int rc = -1;
+    if (zephyr_stream_get_u32(buf + 0u) != ZEPHYR_STREAM_MAGIC) goto done;
+    uint32_t target_len = zephyr_stream_get_u32(buf + 4u);
+    uint32_t hop = zephyr_stream_get_u32(buf + 8u);
+    uint32_t frames = zephyr_stream_get_u32(buf + 12u);
+    float peak = 0.0f;
+    memcpy(&peak, buf + 16u, 4u);
+    uint32_t mag_bits = buf[20];
+    uint32_t phase_bits = buf[21];
+    uint32_t stored_ck = zephyr_stream_get_u32(buf + 24u);
+
+    if (zephyr_stream_checksum(buf, active_bytes, 24u) != stored_ck) goto done;
+    if (target_len == 0u || target_len > (1u << 28)) goto done;
+    if (hop == 0u || hop > n_fft / 2u) goto done;
+    if (frames == 0u || frames > 0x100000u) goto done;
+    if (mag_bits < 1u || mag_bits > 15u) goto done;
+    if (phase_bits < 1u || phase_bits > 12u) goto done;
+    if (!(peak > 0.0f) || !isfinite(peak)) goto done;
+    size_t fixed = ZEPHYR_STREAM_HDR_BYTES + (size_t)frames * 4u;
+    if (fixed >= active_bytes) goto done;
+
+    size_t target_len_s = (size_t)target_len;
+    float *win = (float *)malloc((size_t)n_fft * sizeof(float));
+    float *re  = (float *)malloc((size_t)n_fft * sizeof(float));
+    float *im  = (float *)malloc((size_t)n_fft * sizeof(float));
+    float *pcm = (float *)calloc(target_len_s, sizeof(float));
+    float *env = (float *)calloc(target_len_s, sizeof(float));
+    if (!win || !re || !im || !pcm || !env) {
         free(win); free(re); free(im); free(pcm); free(env);
-        return -1;
-    }
-
-    float scale_stft = 0.5f * (float)n_fft;
-    for (uint32_t y = 0u; y < zone_h; y++) {
-        for (uint32_t x = 0u; x < spec_w; x++) {
-            const uint8_t *px = rgb + ((size_t)(zone_y0 + y) * res + x) * 3u;
-            float rn = (float)px[0] * (1.0f / 255.0f);
-            float db = rn * db_span - db_span;
-            float mag = (px[0] == 0u) ? 0.0f : (powf(10.0f, db / 20.0f) * scale_stft);
-            float sp = (float)px[1] * (2.0f / 255.0f) - 1.0f;
-            float cp = (float)px[2] * (2.0f / 255.0f) - 1.0f;
-            float pn = hypotf(sp, cp);
-            if (pn > 1e-6f) { sp /= pn; cp /= pn; } else { sp = 0.0f; cp = 1.0f; }
-            size_t o = (size_t)y * spec_w + x;
-            tile_re[o] = mag * cp;
-            tile_im[o] = mag * sp;
-        }
-    }
-
-    for (uint32_t k = 0u; k < WUBU_ZEPHYR_N_BASINS; k++) {
-        uint32_t y0 = 0u, y1 = 0u, b0 = 0u, b1 = 0u;
-        zephyr_basin_span(&p, zone_h, bins, k, &y0, &y1, &b0, &b1);
-        if (y1 <= y0 || b1 <= b0) continue;
-        uint32_t bh = b1 - b0;
-        uint32_t rh = y1 - y0;
-        const float *tre = tile_re + (size_t)y0 * spec_w;
-        const float *tim = tile_im + (size_t)y0 * spec_w;
-        for (uint32_t rb = 0u; rb < bh; rb++) {
-            float fy = (rh >= bh)
-                           ? (float)((rb * rh + rh / 2u) / bh < rh ? (rb * rh + rh / 2u) / bh : rh - 1u)
-                           : ((bh > 1u && rh > 1u)
-                                  ? ((float)rb * (float)(rh - 1u) / (float)(bh - 1u))
-                                  : 0.0f);
-            uint32_t gb = b0 + rb;
-            for (uint32_t f = 0u; f < frames; f++) {
-                float fx = (frames <= spec_w)
-                               ? (float)f
-                               : ((frames > 1u && spec_w > 1u)
-                                      ? ((float)f * (float)(spec_w - 1u) / (float)(frames - 1u))
-                                      : 0.0f);
-                float cr = 0.0f, ci = 0.0f;
-                zephyr_sample_complex(tre, tim, rh, spec_w, fy, fx, &cr, &ci);
-                size_t o = (size_t)gb * frames + f;
-                stft_re[o] = cr;
-                stft_im[o] = ci;
-            }
-        }
+        goto done;
     }
 
     zephyr_hann(win, n_fft);
-    uint32_t half_fft = n_fft / 2u;
-    int pad = (int)half_fft;
+    ZephyrBitReader br;
+    br.data = buf;
+    br.cap_bits = active_bytes * 8u;
+    br.bitpos = fixed * 8u;
+    const double lm = (double)((1u << mag_bits) - 1u);
+    const double lp = (double)(1u << phase_bits);
 
-    /* ISTFT overlap-add (plus optional Griffin-Lim phase consistency polish) */
-    uint32_t n_passes = 1u + p.gl_iters;
-    for (uint32_t pass = 0u; pass < n_passes; pass++) {
-        memset(pcm, 0, target_len * sizeof(float));
-        memset(env, 0, target_len * sizeof(float));
-        for (uint32_t f = 0u; f < frames; f++) {
-            for (uint32_t b = 0u; b < bins; b++) {
-                size_t o = (size_t)b * frames + f;
-                re[b] = stft_re[o];
-                im[b] = stft_im[o];
-            }
-            for (uint32_t b = 1u; b < n_fft / 2u; b++) {
-                re[n_fft - b] = re[b];
-                im[n_fft - b] = -im[b];
-            }
-            wubu_zephyr_fft(re, im, n_fft, 1);
-            for (uint32_t i = 0u; i < n_fft; i++) {
-                long idx = (long)f * (long)hop - (long)pad + (long)i;
-                if (idx < 0 || (size_t)idx >= target_len) continue;
-                uint32_t src_i = (i + half_fft) & (n_fft - 1u);
-                pcm[idx] += re[src_i] * win[i];
-                env[idx] += win[i] * win[i];
-            }
+    for (uint32_t f = 0u; f < frames; f++) {
+        float fm = 0.0f;
+        memcpy(&fm, buf + ZEPHYR_STREAM_HDR_BYTES + (size_t)f * 4u, 4u);
+        if (!(fm > 0.0f) || !isfinite(fm)) fm = 0.0f;
+        memset(re, 0, (size_t)n_fft * sizeof(float));
+        memset(im, 0, (size_t)n_fft * sizeof(float));
+        for (uint32_t b = 0u; b < bins; b++) {
+            uint32_t active = zephyr_br_get(&br, 1u);
+            if (!active) continue;
+            uint32_t mq = zephyr_br_get(&br, mag_bits);
+            uint32_t pq = zephyr_br_get(&br, phase_bits);
+            double m = ((double)mq / lm) * (double)fm;
+            double ph = (((double)pq + 0.5) / lp) * 2.0 * (double)WUBU_OMNI_PI -
+                        (double)WUBU_OMNI_PI;
+            re[b] = (float)(m * cos(ph));
+            im[b] = (float)(m * sin(ph));
         }
-        for (size_t i = 0u; i < target_len; i++) {
-            if (env[i] > 1e-10f) pcm[i] /= env[i];
+        /* Real signal: DC and Nyquist bins are real; mirror conjugate symmetry. */
+        im[0] = 0.0f;
+        im[n_fft / 2u] = 0.0f;
+        for (uint32_t b = 1u; b < n_fft / 2u; b++) {
+            re[n_fft - b] = re[b];
+            im[n_fft - b] = -im[b];
         }
-        if (pass + 1u < n_passes) {
-            for (uint32_t f = 0u; f < frames; f++) {
-                for (uint32_t i = 0u; i < n_fft; i++) {
-                    long idx = (long)f * (long)hop - (long)pad + (long)i;
-                    float s = (idx >= 0 && (size_t)idx < target_len) ? pcm[idx] : 0.0f;
-                    uint32_t dst_i = (i + half_fft) & (n_fft - 1u);
-                    re[dst_i] = s * win[i];
-                    im[dst_i] = 0.0f;
-                }
-                wubu_zephyr_fft(re, im, n_fft, 0);
-                for (uint32_t b = 0u; b < bins; b++) {
-                    size_t o = (size_t)b * frames + f;
-                    float target_mag = hypotf(stft_re[o], stft_im[o]);
-                    float cur_mag = hypotf(re[b], im[b]);
-                    if (cur_mag > 1e-9f) {
-                        stft_re[o] = target_mag * (re[b] / cur_mag);
-                        stft_im[o] = target_mag * (im[b] / cur_mag);
-                    }
-                }
-            }
+        wubu_zephyr_fft(re, im, n_fft, 1);
+        for (uint32_t i = 0u; i < n_fft; i++) {
+            long idx = (long)f * (long)hop - (long)hop + (long)i;
+            if (idx < 0 || (size_t)idx >= target_len_s) continue;
+            pcm[idx] += re[i] * win[i];
+            env[idx] += win[i] * win[i];
         }
     }
 
-    size_t write_n = n_out < target_len ? n_out : target_len;
+    for (size_t i = 0u; i < target_len_s; i++) {
+        if (env[i] > 1e-10f) pcm[i] /= env[i];
+    }
+    size_t write_n = n_out < target_len_s ? n_out : target_len_s;
     for (size_t i = 0u; i < write_n; i++) samples_out[i] = pcm[i] * peak;
     if (out_written) *out_written = write_n;
 
-    free(tile_re); free(tile_im); free(stft_re); free(stft_im);
     free(win); free(re); free(im); free(pcm); free(env);
-    return 0;
+    rc = 0;
+
+done:
+    free(buf);
+    return rc;
 }
 
 double wubu_zephyr_snr_db(const float *ref, const float *rec, size_t n)

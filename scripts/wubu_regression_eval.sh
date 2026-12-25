@@ -263,6 +263,15 @@ else
 fi
 rm -f /tmp/wubu_reg_m.json /tmp/wubu_reg_m2.json /tmp/wubu_reg_m3.json /tmp/test_wubu_wave6a_extract_gate.wubuomni /tmp/test_wubu_wave6a_graft_gate.wubuomni
 
+# Gate N0: All public include/wubu_*.h headers compile together in one C11 TU
+if ./scripts/check_all_headers.sh >/tmp/wubu_reg_gate_n0.out 2>&1; then
+  gate_pass "Gate N0: All include/wubu_*.h headers compile together in one C11 TU (-Wall -Wextra -Werror)"
+else
+  cat /tmp/wubu_reg_gate_n0.out >&2
+  gate_fail "Gate N0: Public headers do not compile together in a single TU"
+fi
+rm -f /tmp/wubu_reg_gate_n0.out
+
 # Gate N: Compile and run ALL C11 test suites under -O2 -Wall -Wextra -Werror with zero warnings
 GATE_N_DIR="/tmp/wubu_reg_gate_n"
 rm -rf "$GATE_N_DIR"

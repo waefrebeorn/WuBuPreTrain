@@ -2438,43 +2438,57 @@ double wubu_sys_ssim_gray(const uint8_t *a, const uint8_t *b,
         height == 0u || !(cfg->ssim_c1 > 0.0) || !(cfg->ssim_c2 > 0.0)) {
         return 0.0;
     }
-    size_t pixels = (size_t)width * height;
-    double mean_a = 0.0;
-    double mean_b = 0.0;
-    for (size_t i = 0; i < pixels; i++) {
-        mean_a += (double)a[i];
-        mean_b += (double)b[i];
+    uint32_t win_w = width < 8u ? width : 8u;
+    uint32_t win_h = height < 8u ? height : 8u;
+    uint32_t stride_x = win_w > 4u ? win_w / 2u : 1u;
+    uint32_t stride_y = win_h > 4u ? win_h / 2u : 1u;
+    double total = 0.0;
+    size_t count = 0u;
+    const double n = (double)win_w * (double)win_h;
+    for (uint32_t wy = 0u; wy + win_h <= height; wy += stride_y) {
+        for (uint32_t wx = 0u; wx + win_w <= width; wx += stride_x) {
+            double mean_a = 0.0;
+            double mean_b = 0.0;
+            for (uint32_t y = 0u; y < win_h; y++) {
+                const uint8_t *ra = a + (size_t)(wy + y) * width + wx;
+                const uint8_t *rb = b + (size_t)(wy + y) * width + wx;
+                for (uint32_t x = 0u; x < win_w; x++) {
+                    mean_a += (double)ra[x];
+                    mean_b += (double)rb[x];
+                }
+            }
+            mean_a /= n;
+            mean_b /= n;
+            double var_a = 0.0;
+            double var_b = 0.0;
+            double cov = 0.0;
+            for (uint32_t y = 0u; y < win_h; y++) {
+                const uint8_t *ra = a + (size_t)(wy + y) * width + wx;
+                const uint8_t *rb = b + (size_t)(wy + y) * width + wx;
+                for (uint32_t x = 0u; x < win_w; x++) {
+                    double da = (double)ra[x] - mean_a;
+                    double db = (double)rb[x] - mean_b;
+                    var_a += da * da;
+                    var_b += db * db;
+                    cov += da * db;
+                }
+            }
+            var_a /= n;
+            var_b /= n;
+            cov /= n;
+            double numerator = (2.0 * mean_a * mean_b + cfg->ssim_c1) *
+                               (2.0 * cov + cfg->ssim_c2);
+            double denominator = (mean_a * mean_a + mean_b * mean_b +
+                                  cfg->ssim_c1) *
+                                 (var_a + var_b + cfg->ssim_c2);
+            double s = denominator > 0.0 ? numerator / denominator : 1.0;
+            if (s > 1.0) s = 1.0;
+            if (s < -1.0) s = -1.0;
+            total += s;
+            count++;
+        }
     }
-    mean_a /= (double)pixels;
-    mean_b /= (double)pixels;
-    double var_a = 0.0;
-    double var_b = 0.0;
-    double cov = 0.0;
-    for (size_t i = 0; i < pixels; i++) {
-        double da = (double)a[i] - mean_a;
-        double db = (double)b[i] - mean_b;
-        var_a += da * da;
-        var_b += db * db;
-        cov += da * db;
-    }
-    var_a /= (double)pixels;
-    var_b /= (double)pixels;
-    cov /= (double)pixels;
-    double numerator = (2.0 * mean_a * mean_b + cfg->ssim_c1) *
-                       (2.0 * cov + cfg->ssim_c2);
-    double denominator = (mean_a * mean_a + mean_b * mean_b + cfg->ssim_c1) *
-                         (var_a + var_b + cfg->ssim_c2);
-    if (denominator == 0.0) {
-        return 1.0;
-    }
-    double s = numerator / denominator;
-    if (s > 1.0) {
-        s = 1.0;
-    }
-    if (s < -1.0) {
-        s = -1.0;
-    }
-    return s;
+    return count > 0u ? total / (double)count : 0.0;
 }
 
 double wubu_sys_chroma_hist_emd(const uint8_t *a, const uint8_t *b,
@@ -2531,18 +2545,6 @@ double wubu_sys_chroma_hist_emd(const uint8_t *a, const uint8_t *b,
 #define WUBU_VISUAL_HEADER_BYTES 36u
 
 static const uint8_t k_visual_magic[4] = {'W', 'V', 'C', 'D'};
-
-static void vc_put_u16le(uint8_t *p, uint16_t v)
-{
-    p[0] = (uint8_t)(v & 0xFFu);
-    p[1] = (uint8_t)((v >> 8u) & 0xFFu);
-}
-
-static int16_t vc_get_i16le(const uint8_t *p)
-{
-    uint16_t u = get_u16le(p);
-    return (int16_t)u;
-}
 
 static uint32_t vc_stream_hash(const uint8_t *buf, size_t len)
 {
@@ -2604,6 +2606,219 @@ static void vc_dct_inverse(const double *coeff, uint32_t n,
     }
 }
 
+/* Compact DCT coefficient coding: zigzag scan -> quantize -> zero-run +
+ * adaptive Rice sign/magnitude into a fixed 31-byte block-channel budget. */
+#define WUBU_VISUAL_BLOCK_BYTES 31u
+#define WUBU_VISUAL_BLOCK_BITS  (WUBU_VISUAL_BLOCK_BYTES * 8u)
+
+typedef struct {
+    uint8_t *buf;
+    uint32_t cap_bits;
+    uint32_t bitpos;
+} VcBitWriter;
+
+typedef struct {
+    const uint8_t *buf;
+    uint32_t cap_bits;
+    uint32_t bitpos;
+} VcBitReader;
+
+static void vc_bw_put(VcBitWriter *w, uint32_t value, uint32_t nbits)
+{
+    for (uint32_t i = 0u; i < nbits; i++) {
+        if (w->bitpos >= w->cap_bits) return;
+        uint32_t byte = w->bitpos >> 3u;
+        uint32_t shift = w->bitpos & 7u;
+        if ((value >> i) & 1u) w->buf[byte] |= (uint8_t)(1u << shift);
+        w->bitpos++;
+    }
+}
+
+static uint32_t vc_br_get(VcBitReader *r, uint32_t nbits)
+{
+    if (r->bitpos + nbits > r->cap_bits) {
+        r->bitpos = r->cap_bits;
+        return 0u;
+    }
+    uint32_t value = 0u;
+    for (uint32_t i = 0u; i < nbits; i++) {
+        uint32_t byte = r->bitpos >> 3u;
+        uint32_t shift = r->bitpos & 7u;
+        if ((r->buf[byte] >> shift) & 1u) value |= (1u << i);
+        r->bitpos++;
+    }
+    return value;
+}
+
+static void vc_zigzag_order(uint32_t n, uint32_t *order)
+{
+    uint32_t out = 0u;
+    for (int diag = 0; diag < (int)(2u * n - 1u); diag++) {
+        if ((diag & 1) == 0) {
+            int y = (diag < (int)n) ? diag : (int)n - 1;
+            int x = diag - y;
+            while (y >= 0 && x < (int)n) {
+                order[out++] = (uint32_t)y * n + (uint32_t)x;
+                y--;
+                x++;
+            }
+        } else {
+            int x = (diag < (int)n) ? diag : (int)n - 1;
+            int y = diag - x;
+            while (x >= 0 && y < (int)n) {
+                order[out++] = (uint32_t)y * n + (uint32_t)x;
+                x--;
+                y++;
+            }
+        }
+    }
+}
+
+static uint32_t vc_run_cost(uint32_t run)
+{
+    return (run < 12u) ? (run + 1u) : 18u;
+}
+
+static uint32_t vc_rice_cost(uint32_t u, uint32_t k)
+{
+    return (u >> k) + 1u + k;
+}
+
+static uint32_t vc_zz_unsigned(int32_t v)
+{
+    return (v > 0) ? (uint32_t)(2 * v - 1) : (uint32_t)(-2 * v);
+}
+
+static int32_t vc_zz_signed(uint32_t u)
+{
+    return (u & 1u) ? (int32_t)((u + 1u) >> 1) : -(int32_t)(u >> 1);
+}
+
+static void vc_encode_block(const int32_t *qz, uint32_t bs,
+                            const uint32_t *order, uint8_t *out_blk,
+                            int32_t *qrec)
+{
+    const uint32_t n = bs * bs;
+    uint16_t runs[256];
+    int32_t vals[256];
+    uint32_t nz = 0u;
+    uint32_t run = 0u;
+
+    int32_t dc = qz[0];
+    if (dc < -1024) dc = -1024;
+    if (dc > 1023) dc = 1023;
+    for (uint32_t i = 1u; i < n; i++) {
+        int32_t v = qz[i];
+        if (v == 0) {
+            run++;
+            continue;
+        }
+        if (nz < 255u) {
+            runs[nz] = (uint16_t)run;
+            vals[nz] = v;
+            nz++;
+        }
+        run = 0u;
+    }
+
+    uint32_t keep = nz;
+    uint32_t k = 0u;
+    for (;;) {
+        if (keep == 0u) {
+            k = 0u;
+            break;
+        }
+        uint32_t best_bits = UINT32_MAX;
+        uint32_t best_k = 0u;
+        for (uint32_t kk = 0u; kk < 4u; kk++) {
+            uint32_t bits = 21u;
+            for (uint32_t i = 0u; i < keep; i++) {
+                bits += vc_run_cost(runs[i]) +
+                        vc_rice_cost(vc_zz_unsigned(vals[i]), kk);
+            }
+            if (bits < best_bits) {
+                best_bits = bits;
+                best_k = kk;
+            }
+        }
+        k = best_k;
+        if (best_bits <= WUBU_VISUAL_BLOCK_BITS) break;
+        keep--;
+    }
+
+    memset(qrec, 0, (size_t)n * sizeof(int32_t));
+    qrec[0] = dc;
+    uint32_t pos = 1u;
+    for (uint32_t i = 0u; i < keep && pos < n; i++) {
+        pos += runs[i];
+        if (pos >= n) break;
+        qrec[pos] = vals[i];
+        pos++;
+    }
+
+    memset(out_blk, 0, WUBU_VISUAL_BLOCK_BYTES);
+    VcBitWriter bw;
+    bw.buf = out_blk;
+    bw.cap_bits = WUBU_VISUAL_BLOCK_BITS;
+    bw.bitpos = 0u;
+    vc_bw_put(&bw, (uint32_t)(dc + 1024), 11u);
+    vc_bw_put(&bw, keep, 8u);
+    vc_bw_put(&bw, k, 2u);
+    for (uint32_t i = 0u; i < keep; i++) {
+        uint32_t r = runs[i];
+        if (r < 12u) {
+            for (uint32_t j = 0u; j < r; j++) vc_bw_put(&bw, 1u, 1u);
+            vc_bw_put(&bw, 0u, 1u);
+        } else {
+            for (uint32_t j = 0u; j < 12u; j++) vc_bw_put(&bw, 1u, 1u);
+            vc_bw_put(&bw, r - 12u, 6u);
+        }
+        uint32_t u = vc_zz_unsigned(vals[i]);
+        uint32_t q = u >> k;
+        for (uint32_t j = 0u; j < q; j++) vc_bw_put(&bw, 0u, 1u);
+        vc_bw_put(&bw, 1u, 1u);
+        if (k > 0u) vc_bw_put(&bw, u & ((1u << k) - 1u), k);
+    }
+    (void)order;
+}
+
+static void vc_decode_block(const uint8_t *in_blk, uint32_t bs,
+                            const uint32_t *order, double qstep,
+                            double *coeff)
+{
+    const uint32_t n = bs * bs;
+    for (uint32_t i = 0u; i < n; i++) coeff[i] = 0.0;
+    VcBitReader br;
+    br.buf = in_blk;
+    br.cap_bits = WUBU_VISUAL_BLOCK_BITS;
+    br.bitpos = 0u;
+    uint32_t dcu = vc_br_get(&br, 11u);
+    int32_t dc = (int32_t)dcu - 1024;
+    uint32_t nz = vc_br_get(&br, 8u);
+    uint32_t k = vc_br_get(&br, 2u);
+    coeff[order[0]] = (double)dc * qstep;
+    uint32_t pos = 1u;
+    for (uint32_t i = 0u; i < nz && pos < n; i++) {
+        uint32_t r = 0u;
+        while (r < 12u) {
+            if (vc_br_get(&br, 1u) == 0u) break;
+            r++;
+        }
+        if (r == 12u) r = 12u + vc_br_get(&br, 6u);
+        pos += r;
+        if (pos >= n) break;
+        uint32_t q = 0u;
+        while (q < 65536u && br.bitpos < br.cap_bits) {
+            if (vc_br_get(&br, 1u) != 0u) break;
+            q++;
+        }
+        uint32_t rem = (k > 0u) ? vc_br_get(&br, k) : 0u;
+        uint32_t u = (q << k) | rem;
+        coeff[order[pos]] = (double)vc_zz_signed(u) * qstep;
+        pos++;
+    }
+}
+
 void wubu_sys_visual_codec_default_cfg(WuBuVisualCodecCfg *cfg)
 {
     if (cfg == NULL) {
@@ -2625,12 +2840,10 @@ size_t wubu_sys_visual_encoded_size(uint32_t width, uint32_t height,
     size_t blocks_x = ((size_t)width + cfg->block_size - 1u) / cfg->block_size;
     size_t blocks_y = ((size_t)height + cfg->block_size - 1u) / cfg->block_size;
     size_t payload = 0u;
-    size_t coefs = (size_t)cfg->block_size * cfg->block_size;
     if (!checked_mul_size(blocks_x, blocks_y, &payload) ||
         !checked_mul_size(payload, n_frames, &payload) ||
         !checked_mul_size(payload, 3u, &payload) ||
-        !checked_mul_size(payload, coefs, &payload) ||
-        !checked_mul_size(payload, 2u, &payload) ||
+        !checked_mul_size(payload, WUBU_VISUAL_BLOCK_BYTES, &payload) ||
         payload > SIZE_MAX - WUBU_VISUAL_HEADER_BYTES) {
         return 0u;
     }
@@ -2670,15 +2883,18 @@ static int vc_encode_frames(const uint8_t *frames, uint32_t n_frames,
     double *tab = (double *)malloc(coefs * sizeof(double));
     double *block = (double *)malloc(coefs * sizeof(double));
     double *coeff = (double *)malloc(coefs * sizeof(double));
+    int32_t *qz = (int32_t *)malloc(coefs * sizeof(int32_t));
+    int32_t *qrec = (int32_t *)malloc(coefs * sizeof(int32_t));
+    uint32_t *order = (uint32_t *)malloc(coefs * sizeof(uint32_t));
     uint8_t *prev = (uint8_t *)malloc(frame_bytes);
-    if (tab == NULL || block == NULL || coeff == NULL || prev == NULL) {
-        free(tab);
-        free(block);
-        free(coeff);
-        free(prev);
+    if (tab == NULL || block == NULL || coeff == NULL || qz == NULL ||
+        qrec == NULL || order == NULL || prev == NULL) {
+        free(tab); free(block); free(coeff); free(qz); free(qrec);
+        free(order); free(prev);
         return WUBU_SYS_ERR_NOMEM;
     }
     vc_dct_matrix(tab, bs);
+    vc_zigzag_order(bs, order);
 
     memset(packed, 0, needed);
     memcpy(packed, k_visual_magic, sizeof(k_visual_magic));
@@ -2718,12 +2934,15 @@ static int vc_encode_frames(const uint8_t *frames, uint32_t n_frames,
                     }
                     vc_dct_forward(block, bs, tab, coeff);
                     for (size_t i = 0; i < coefs; i++) {
-                        long q = lround(coeff[i] / cfg->quant_step);
-                        if (q < -32768L) q = -32768L;
+                        long q = lround(coeff[order[i]] / cfg->quant_step);
+                        if (q < -32767L) q = -32767L;
                         if (q > 32767L) q = 32767L;
-                        vc_put_u16le(packed + pos, (uint16_t)(int16_t)q);
-                        coeff[i] = (double)q * cfg->quant_step;
-                        pos += 2u;
+                        qz[i] = (int32_t)q;
+                    }
+                    vc_encode_block(qz, bs, order, packed + pos, qrec);
+                    pos += WUBU_VISUAL_BLOCK_BYTES;
+                    for (size_t i = 0; i < coefs; i++) {
+                        coeff[order[i]] = (double)qrec[i] * cfg->quant_step;
                     }
                     vc_dct_inverse(coeff, bs, tab, block);
                     for (uint32_t yy = 0; yy < bs; yy++) {
@@ -2750,6 +2969,9 @@ static int vc_encode_frames(const uint8_t *frames, uint32_t n_frames,
     free(tab);
     free(block);
     free(coeff);
+    free(qz);
+    free(qrec);
+    free(order);
     free(prev);
     if (packed_len != NULL) {
         *packed_len = needed;
@@ -2811,13 +3033,16 @@ static int vc_decode_frames(const uint8_t *packed, size_t packed_len,
     double *tab = (double *)malloc(coefs * sizeof(double));
     double *coeff = (double *)malloc(coefs * sizeof(double));
     double *block = (double *)malloc(coefs * sizeof(double));
-    if (tab == NULL || coeff == NULL || block == NULL) {
+    uint32_t *order = (uint32_t *)malloc(coefs * sizeof(uint32_t));
+    if (tab == NULL || coeff == NULL || block == NULL || order == NULL) {
         free(tab);
         free(coeff);
         free(block);
+        free(order);
         return WUBU_SYS_ERR_NOMEM;
     }
     vc_dct_matrix(tab, bs);
+    vc_zigzag_order(bs, order);
 
     size_t pos = WUBU_VISUAL_HEADER_BYTES;
     for (uint32_t f = 0; f < h_frames; f++) {
@@ -2828,11 +3053,8 @@ static int vc_decode_frames(const uint8_t *packed, size_t packed_len,
         for (size_t by = 0; by < blocks_y; by++) {
             for (size_t bx = 0; bx < blocks_x; bx++) {
                 for (uint32_t ch = 0; ch < 3u; ch++) {
-                    for (size_t i = 0; i < coefs; i++) {
-                        int16_t q = vc_get_i16le(packed + pos);
-                        coeff[i] = (double)q * qstep;
-                        pos += 2u;
-                    }
+                    vc_decode_block(packed + pos, bs, order, qstep, coeff);
+                    pos += WUBU_VISUAL_BLOCK_BYTES;
                     vc_dct_inverse(coeff, bs, tab, block);
                     for (uint32_t yy = 0; yy < bs; yy++) {
                         size_t y = by * bs + yy;
@@ -2856,6 +3078,7 @@ static int vc_decode_frames(const uint8_t *packed, size_t packed_len,
     free(tab);
     free(coeff);
     free(block);
+    free(order);
     if (n_frames_out != NULL) {
         *n_frames_out = h_frames;
     }

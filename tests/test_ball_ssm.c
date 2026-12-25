@@ -493,92 +493,122 @@ static void test_long_horizon_scan_parity(void)
     free(a); free(u); free(reference); free(sequence); free(final);
 }
 
-/* Long-range recall: a marker written at token 0 must be recalled verbatim
- * after >= 1024 steps with 100% accuracy on both recurrent and parallel
- * paths. */
+/* Multi-key associative recall across 640 tokens with non-zero distractor
+ * tokens and sub-unit decay.  Keys are one-hot slot dimensions; each slot
+ * stores a distinct value at its key position while the remaining 636 tokens
+ * inject non-zero distractors.  Recall must recover every stored value after
+ * real decay (state strictly smaller than the write), reject distractor-only
+ * slots, and agree across the recurrent and parallel paths. */
 static void test_long_range_recall(void)
 {
-    printf("[Test 37] long-range recall at sequence length 1024\n");
+    printf("[Test 37] multi-key associative recall at 640 tokens (decay < 1)\n");
     const uint32_t dim = 8u;
-    const size_t tokens = 1024u;
+    const size_t tokens = 640u;
+    const uint32_t n_keys = 4u;
+    const size_t key_pos[4] = {40u, 180u, 320u, 460u};
+    const double key_val[4] = {1.0, 0.8, 0.6, 0.4};
+    const double decay = 0.999;
+
     WuBuBallSsmCfg cfg = make_cfg(dim);
     cfg.contraction_min = 1.0;
     cfg.contraction_max = 1.0;
-    cfg.decay_min = 1.0;
-    cfg.decay_max = 1.0;
+    cfg.decay_min = decay;
+    cfg.decay_max = decay;
     cfg.state_clip = 16.0;
 
     WuBuBallSsmParamSet set;
     CHECK(wubu_ball_ssm_params_init(&cfg, &set, 4242u) == 0,
           "recall parameter init succeeds");
     for (uint32_t i = 0; i < dim; i++) {
-        set.gate_w[i] = 0.0;
-        set.gate_b[i] = 60.0;
+        set.contraction_w[i] = 0.0;
+        set.contraction_b[i] = 0.0;
+        set.decay_w[i] = 0.0;
+        set.decay_b[i] = 0.0;
+        set.gate_w[i] = 80.0;
+        set.gate_b[i] = -20.0;
         set.in_w[i] = 1.0;
         set.in_b[i] = 0.0;
     }
     WuBuBallSsmParams params = wubu_ball_ssm_params_view(&set);
-    double *x = (double *)calloc(tokens * (size_t)dim, sizeof(double));
+
+    double *x = (double *)malloc(tokens * (size_t)dim * sizeof(double));
     double *y = (double *)malloc(tokens * (size_t)dim * sizeof(double));
     double *final_parallel = (double *)malloc((size_t)dim * sizeof(double));
-    CHECK(x && y && final_parallel, "recall buffers allocated");
-    if (!x || !y || !final_parallel) {
-        free(x); free(y); free(final_parallel);
+    double *final_recurrent = (double *)malloc((size_t)dim * sizeof(double));
+    CHECK(x && y && final_parallel && final_recurrent,
+          "recall buffers allocated");
+    if (!x || !y || !final_parallel || !final_recurrent) {
+        free(x); free(y); free(final_parallel); free(final_recurrent);
         wubu_ball_ssm_params_free(&set);
         return;
     }
 
-    int hits = 0;
-    int total = 0;
-    int recurrent_ok = 1;
-    int parallel_ok = 1;
-    int state_ok = 1;
-    for (uint32_t probe = 0; probe < dim; probe++) {
-        memset(x, 0, tokens * (size_t)dim * sizeof(double));
-        x[probe] = 1.0; /* marker token at position 0 */
-        WuBuBallSsmState state;
-        if (wubu_ball_ssm_state_init(&state, &cfg) != 0) {
-            recurrent_ok = 0;
-            break;
+    /* Every token carries a non-zero distractor stream. */
+    for (size_t t = 0u; t < tokens; t++) {
+        for (uint32_t j = 0u; j < dim; j++) {
+            x[t * dim + j] = 0.05 * sin(0.37 * (double)(t + 1u) +
+                                        1.13 * (double)(j + 1u)) +
+                             0.02 * cos(0.19 * (double)(t + 3u) -
+                                        0.71 * (double)(j + 1u));
         }
-        if (wubu_ball_ssm_forward_recurrent(&cfg, &params, x, tokens,
-                                            &state, y) != 0) {
-            recurrent_ok = 0;
-        }
-        for (uint32_t i = 0; i < dim; i++) {
-            double want = (i == probe) ? 1.0 : 0.0;
-            if (fabs(state.tangent[i] - want) > 1e-10) state_ok = 0;
-        }
-        uint32_t argmax = 0u;
-        for (uint32_t i = 1; i < dim; i++) {
-            if (y[(tokens - 1u) * dim + i] >
-                y[(tokens - 1u) * dim + argmax]) argmax = i;
-        }
-        total++;
-        if (argmax == probe) hits++;
-
-        if (wubu_ball_ssm_forward_parallel(&cfg, &params, x, tokens, NULL,
-                                           y, final_parallel) != 0) {
-            parallel_ok = 0;
-        }
-        uint32_t pargmax = 0u;
-        for (uint32_t i = 1; i < dim; i++) {
-            if (y[(tokens - 1u) * dim + i] >
-                y[(tokens - 1u) * dim + pargmax]) pargmax = i;
-        }
-        if (pargmax != probe) parallel_ok = 0;
-        wubu_ball_ssm_state_free(&state);
     }
-    double accuracy = (total > 0) ? (double)hits / (double)total : 0.0;
-    CHECK(recurrent_ok, "recurrent long-range path succeeds");
-    CHECK(parallel_ok, "parallel long-range path succeeds");
-    CHECK(state_ok, "marker survives 1024 steps in tangent state");
-    CHECK(accuracy >= 1.0, "long-range recall accuracy %.4f == 1.0", accuracy);
-    printf("METRIC long_range_recall_accuracy=%.6f\n", accuracy);
-    printf("METRIC long_range_recall_tokens=%zu\n", tokens);
+    /* Write each key/value into its own slot at a distinct position. */
+    for (uint32_t k = 0u; k < n_keys; k++) {
+        x[key_pos[k] * dim + k] = key_val[k];
+    }
+
+    WuBuBallSsmState state;
+    CHECK(wubu_ball_ssm_state_init(&state, &cfg) == 0, "recall state init");
+    CHECK(wubu_ball_ssm_forward_recurrent(&cfg, &params, x, tokens,
+                                          &state, y) == 0,
+          "recurrent multi-key pass succeeds");
+    memcpy(final_recurrent, state.tangent, (size_t)dim * sizeof(double));
+    CHECK(wubu_ball_ssm_forward_parallel(&cfg, &params, x, tokens, NULL,
+                                         y, final_parallel) == 0,
+          "parallel multi-key pass succeeds");
+
+    int recalled = 0;
+    int rejected = 0;
+    int decayed = 0;
+    for (uint32_t k = 0u; k < n_keys; k++) {
+        size_t steps_after = tokens - 1u - key_pos[k];
+        double retention = pow(decay, (double)steps_after);
+        double expected = key_val[k] * retention;
+        double got = final_recurrent[k];
+        if (fabs(got - expected) <= 0.02 * expected) recalled++;
+        if (got < key_val[k] * 0.95 && got > 0.15) decayed++;
+    }
+    for (uint32_t k = n_keys; k < dim; k++) {
+        if (fabs(final_recurrent[k]) < 0.01) rejected++;
+    }
+    double max_parity = 0.0;
+    for (uint32_t j = 0u; j < dim; j++) {
+        double d = fabs(final_recurrent[j] - final_parallel[j]);
+        if (d > max_parity) max_parity = d;
+    }
+    CHECK(recalled == (int)n_keys,
+          "all %u stored keys recalled within 2%% (%d/%u)", n_keys,
+          recalled, n_keys);
+    CHECK(decayed == (int)n_keys,
+          "sub-unit decay visibly attenuates every key (%d/%u)", decayed,
+          n_keys);
+    CHECK(rejected == (int)(dim - n_keys),
+          "distractor-only slots stay near zero (%d/%u)", rejected,
+          dim - n_keys);
+    CHECK(max_parity < 1e-9,
+          "recurrent/parallel final-state parity (err=%.3e)", max_parity);
+
+    printf("METRIC multi_key_recall=%d/%u\n", recalled, n_keys);
+    printf("METRIC multi_key_distractor_slots_rejected=%d/%u\n",
+           rejected, dim - n_keys);
+    printf("METRIC multi_key_recall_tokens=%zu\n", tokens);
+    printf("METRIC multi_key_recall_decay=%.6f\n", decay);
+
+    wubu_ball_ssm_state_free(&state);
     free(x);
     free(y);
     free(final_parallel);
+    free(final_recurrent);
     wubu_ball_ssm_params_free(&set);
 }
 

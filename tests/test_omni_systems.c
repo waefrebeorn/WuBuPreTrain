@@ -1116,36 +1116,44 @@ static void omni124_rgb_to_gray(const uint8_t *rgb, size_t n_pixels,
     }
 }
 
-static void omni124_make_structured_frame(uint8_t *rgb, uint32_t w, uint32_t h,
-                                          uint32_t frame_idx)
+static void omni124_make_natural_frame(uint8_t *rgb, uint32_t w, uint32_t h,
+                                       uint32_t frame_idx)
 {
-    for (uint32_t y = 0; y < h; y++) {
-        for (uint32_t x = 0; x < w; x++) {
-            size_t idx = ((size_t)y * w + x) * 3u;
-            int r = 24 + (int)(x * 2u) + (int)(y / 2u);
-            int g = 48 + (int)(y * 2u) + (int)(x / 4u);
-            int b = 96 + (int)(((x + y) * 3u) % 120u);
-            int diff = (int)x - (int)y;
-            if (diff < 0) diff = -diff;
-            if (diff <= 1) {
-                r = 235;
-                g = 70;
-                b = 80;
+    for (uint32_t y = 0u; y < h; y++) {
+        for (uint32_t x = 0u; x < w; x++) {
+            double fx = (double)x / (double)w;
+            double fy = (double)y / (double)h;
+            double wave = 88.0 +
+                48.0 * sin(19.5 * fx + 0.7 * (double)frame_idx) +
+                32.0 * cos(27.0 * fy + 0.4 * (double)frame_idx);
+            double tex = 18.0 * sin(69.0 * fx + 19.0 * fy) +
+                         12.0 * cos(107.0 * fy - 25.0 * fx) +
+                          8.0 * sin(23.0 * fx * fy + 0.3);
+            uint32_t hash = (uint32_t)x * 374761393u +
+                            (uint32_t)y * 668265263u +
+                            (frame_idx + 1u) * 1442695041u;
+            hash = (hash ^ (hash >> 13u)) * 1274126177u;
+            int grain = (int)((hash >> 24u) & 0xFFu) - 128;
+            grain /= 14;
+            int r = (int)(wave + 0.90 * tex) + grain;
+            int g = (int)(wave * 0.86 + 1.10 * tex) + grain + 18;
+            int b = (int)(wave * 0.72 - 0.80 * tex) + grain + 32;
+            if (x > w / 5u && x < w / 2u && y > h / 4u && y < h / 2u) {
+                r += 52; g += 28;
             }
-            if (((x / 8u) + (y / 8u)) % 2u == 1u) {
-                r += 18;
-                g += 12;
-                b += 10;
+            if (x > w / 2u && x < w - w / 8u && y > h / 2u && y < h - h / 8u) {
+                g += 26; b += 58;
             }
-            uint32_t bx = 8u + frame_idx * 9u;
-            if (x >= bx && x < bx + 12u && y >= 20u && y < 32u) {
-                r = 240;
-                g = 205;
-                b = 55;
+            if ((uint32_t)(x + y) == (w + frame_idx * 3u)) {
+                r = 232; g = 206; b = 58;
             }
+            if (r < 0) r = 0;
             if (r > 255) r = 255;
+            if (g < 0) g = 0;
             if (g > 255) g = 255;
+            if (b < 0) b = 0;
             if (b > 255) b = 255;
+            size_t idx = ((size_t)y * w + x) * 3u;
             rgb[idx + 0u] = (uint8_t)r;
             rgb[idx + 1u] = (uint8_t)g;
             rgb[idx + 2u] = (uint8_t)b;
@@ -1169,8 +1177,8 @@ static void omni124_corrupt_rgb(uint8_t *rgb, uint32_t w, uint32_t h)
 
 static void test_omni_124_visual_metrics(void)
 {
-    const uint32_t w = 64u;
-    const uint32_t h = 64u;
+    const uint32_t w = 256u;
+    const uint32_t h = 256u;
     const size_t n_pix = (size_t)w * h;
     const size_t n_bytes = n_pix * 3u;
 
@@ -1197,7 +1205,7 @@ static void test_omni_124_visual_metrics(void)
         return;
     }
 
-    omni124_make_structured_frame(ref, w, h, 0u);
+    omni124_make_natural_frame(ref, w, h, 0u);
     double psnr_same = wubu_sys_psnr(ref, ref, n_bytes, cfg.max_value);
     omni124_rgb_to_gray(ref, n_pix, gray_ref);
     double ssim_same = wubu_sys_ssim_gray(gray_ref, gray_ref, w, h, &cfg);
@@ -1209,18 +1217,20 @@ static void test_omni_124_visual_metrics(void)
     size_t packed_len = 0u;
     CHECK(wubu_sys_visual_encode_rgb(ref, w, h, &ccfg, packed, pack_cap,
                                      &packed_len) == WUBU_SYS_OK,
-          "OMNI-124 structured image encodes");
+          "OMNI-124 natural image encodes");
     CHECK(packed_len == pack_cap, "OMNI-124 image codec reports exact length");
+    CHECK(packed_len * 2u <= n_bytes,
+          "OMNI-124 genuine compression <= 0.50x raw");
     CHECK(wubu_sys_visual_decode_rgb(packed, packed_len, w, h, &ccfg, rec) ==
               WUBU_SYS_OK,
           "OMNI-124 structured image decodes");
     omni124_rgb_to_gray(rec, n_pix, gray_rec);
     double psnr_img = wubu_sys_psnr(ref, rec, n_bytes, cfg.max_value);
     double ssim_img = wubu_sys_ssim_gray(gray_ref, gray_rec, w, h, &cfg);
-    CHECK(isfinite(psnr_img) && psnr_img >= 35.0,
-          "OMNI-124 reconstructed image PSNR >= 35 dB");
-    CHECK(isfinite(ssim_img) && ssim_img >= 0.95,
-          "OMNI-124 reconstructed image SSIM >= 0.95");
+    CHECK(isfinite(psnr_img) && psnr_img >= 32.0,
+          "OMNI-124 reconstructed image PSNR >= 32 dB");
+    CHECK(isfinite(ssim_img) && ssim_img >= 0.92,
+          "OMNI-124 reconstructed image windowed SSIM >= 0.92");
 
     memcpy(corrupt, rec, n_bytes);
     omni124_corrupt_rgb(corrupt, w, h);
@@ -1228,9 +1238,9 @@ static void test_omni_124_visual_metrics(void)
     double psnr_bad = wubu_sys_psnr(ref, corrupt, n_bytes, cfg.max_value);
     double ssim_bad = wubu_sys_ssim_gray(gray_ref, gray_bad, w, h, &cfg);
     double emd_bad = wubu_sys_chroma_hist_emd(ref, corrupt, n_pix, &cfg);
-    CHECK(isfinite(psnr_bad) && psnr_bad < 35.0 && psnr_bad < psnr_img,
+    CHECK(isfinite(psnr_bad) && psnr_bad < 32.0 && psnr_bad < psnr_img,
           "OMNI-124 corrupted image PSNR drops below threshold");
-    CHECK(ssim_bad < 0.95 && ssim_bad < ssim_img,
+    CHECK(ssim_bad < 0.92 && ssim_bad < ssim_img,
           "OMNI-124 corrupted image SSIM drops below threshold");
     CHECK(emd_bad > emd_same, "OMNI-124 corrupted image histogram EMD rises");
 
@@ -1249,8 +1259,7 @@ static void test_omni_124_visual_metrics(void)
           "OMNI-124 video codec buffers allocated");
     if (frames && dec_frames && vpacked && vpack_cap > 0u) {
         for (uint32_t f = 0; f < n_frames; f++) {
-            omni124_make_structured_frame(frames + (size_t)f * n_bytes,
-                                          w, h, f);
+            omni124_make_natural_frame(frames + (size_t)f * n_bytes, w, h, f);
         }
         size_t vpacked_len = 0u;
         CHECK(wubu_sys_video_encode_rgb(frames, n_frames, w, h, &ccfg, vpacked,
@@ -1274,10 +1283,12 @@ static void test_omni_124_visual_metrics(void)
             if (s < vssim_min) vssim_min = s;
         }
         double vpsnr = vpsnr_sum / (double)n_frames;
-        CHECK(isfinite(vpsnr) && vpsnr >= 35.0,
-              "OMNI-124 reconstructed video mean PSNR >= 35 dB");
-        CHECK(isfinite(vssim_min) && vssim_min >= 0.95,
-              "OMNI-124 reconstructed video minimum SSIM >= 0.95");
+        CHECK(vpacked_len * 2u <= (size_t)n_frames * n_bytes,
+              "OMNI-124 video compression <= 0.50x raw");
+        CHECK(isfinite(vpsnr) && vpsnr >= 32.0,
+              "OMNI-124 reconstructed video mean PSNR >= 32 dB");
+        CHECK(isfinite(vssim_min) && vssim_min >= 0.92,
+              "OMNI-124 reconstructed video minimum SSIM >= 0.92");
 
         uint8_t *frame_bad = dec_frames + (size_t)2u * n_bytes;
         omni124_corrupt_rgb(frame_bad, w, h);
@@ -1286,8 +1297,8 @@ static void test_omni_124_visual_metrics(void)
         double p_bad = wubu_sys_psnr(frames + (size_t)2u * n_bytes, frame_bad,
                                      n_bytes, cfg.max_value);
         double s_bad = wubu_sys_ssim_gray(gray_bad, gray_rec, w, h, &cfg);
-        CHECK(p_bad < 35.0, "OMNI-124 corrupted video frame PSNR drops");
-        CHECK(s_bad < 0.95, "OMNI-124 corrupted video frame SSIM drops");
+        CHECK(p_bad < 32.0, "OMNI-124 corrupted video frame PSNR drops");
+        CHECK(s_bad < 0.92, "OMNI-124 corrupted video frame SSIM drops");
         printf("[metric] OMNI-124 video_psnr=%.3f video_ssim=%.6f "
                "corrupt_video_psnr=%.3f corrupt_video_ssim=%.6f\n",
                vpsnr, vssim_min, p_bad, s_bad);

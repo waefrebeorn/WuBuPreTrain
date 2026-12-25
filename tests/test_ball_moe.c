@@ -461,6 +461,41 @@ static void test_dynamic_bias_load_balance(void)
     printf("  bias balancing: cv %.4f -> %.4f, maxvio %.4f -> %.4f\n",
            cv_before, cv_after, maxvio_before, maxvio_after);
 
+    /* Distribution shift: a newly skewed stream must break the old balance,
+     * then dynamic bias updates must rebalance the shifted stream. */
+    double *x_shift = (double *)malloc(T * 6u * sizeof(double));
+    CHECK(x_shift != NULL, "shift buffers allocated");
+    if (x_shift != NULL) {
+        for (size_t t = 0; t < T; t++) {
+            size_t grp = 1u + ((t + 1u) % 3u);
+            double mixf = 0.80 - 0.18 * ((double)t / (double)T);
+            for (size_t j = 0; j < 6u; j++) {
+                double v = mixf * m.p.prototypes[3u * 6u + j] +
+                           (1.0 - mixf) * m.p.prototypes[grp * 6u + j];
+                x_shift[t * 6u + j] = 0.8 * v +
+                    0.001 * cos((double)(t + 3u) * 0.9 + (double)(j + 2u));
+            }
+        }
+        CHECK(wubu_ball_moe_forward(&m, x_shift, T, out, NULL) == 0,
+              "shifted stream forward");
+        double cv_shift = wubu_ball_moe_load_cv(m.p.loads, m.n_experts);
+        CHECK(cv_shift > 0.5,
+              "distribution shift breaks prior balance (cv=%.4f)", cv_shift);
+        for (int iter = 0; iter < 600; iter++) {
+            CHECK(wubu_ball_moe_forward(&m, x_shift, T, out, NULL) == 0,
+                  "shift balance forward");
+            CHECK(wubu_ball_moe_update_router_bias(&m) == 0, "shift bias update");
+        }
+        CHECK(wubu_ball_moe_forward(&m, x_shift, T, out, NULL) == 0,
+              "shift rebalanced forward");
+        double cv_shift_after = wubu_ball_moe_load_cv(m.p.loads, m.n_experts);
+        CHECK(cv_shift_after < 0.05,
+              "shifted stream rebalanced CV < 0.05 (got %.4f)", cv_shift_after);
+        printf("  distribution shift: cv %.4f -> %.4f\n",
+               cv_shift, cv_shift_after);
+        free(x_shift);
+    }
+
     int bias_bound_ok = 1;
     for (uint32_t e = 0; e < m.n_experts; e++) {
         if (fabs(m.p.router_bias[e]) > cfg.bias_clamp + 1e-12) bias_bound_ok = 0;
@@ -523,6 +558,32 @@ static void test_routing_modes_and_capacity(void)
         uint64_t total = 0u;
         for (uint32_t e = 0; e < m.n_experts; e++) total += m.p.loads[e];
         CHECK(total <= (uint64_t)T * cfg.top_k, "token assignments bounded");
+        wubu_ball_moe_free(&m);
+    }
+
+    /* Strict capacity drop: token-choice, no shared experts, cf < 1.0. */
+    {
+        WuBuBallMoECfg cfg = base;
+        cfg.n_shared = 0u;
+        cfg.top_k = 1u;
+        cfg.capacity_factor = 0.5;
+        cfg.routing_mode = (uint32_t)WUBU_BALL_MOE_TOKEN_CHOICE;
+        WuBuBallMoE m;
+        CHECK(wubu_ball_moe_init(&m, &cfg) == 0, "init strict capacity");
+        fill_tokens(x, T, 6u, cfg.curvature, 0.55);
+        CHECK(wubu_ball_moe_forward(&m, x, T, out, NULL) == 0,
+              "strict capacity forward");
+        uint64_t total = 0u;
+        for (uint32_t e = 0; e < m.n_experts; e++) total += m.p.loads[e];
+        CHECK(m.stats.dropped_tokens > 0u,
+              "strict capacity drops overflow tokens (%llu)",
+              (unsigned long long)m.stats.dropped_tokens);
+        CHECK(total < (uint64_t)T * cfg.top_k,
+              "strict capacity reduces routed assignments (%llu < %llu)",
+              (unsigned long long)total,
+              (unsigned long long)((uint64_t)T * cfg.top_k));
+        CHECK(total + m.stats.dropped_tokens == (uint64_t)T * cfg.top_k,
+              "every capacity drop is accounted for");
         wubu_ball_moe_free(&m);
     }
 
