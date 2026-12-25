@@ -49,7 +49,7 @@ All 20 gaps are closed: **20/20**.
 - Before: `include/wubu_omni_world.h`, `src/wubu_omni_world.c`, and
   `tests/test_omni_world.c` did not exist; OMNI-059 .. OMNI-078 had no
   self-contained world module and 0 dedicated assertions.
-- After: 20/20 IDs implemented and covered by **173 assertions**, 173 pass,
+- After: 20/20 IDs implemented and covered by **195 assertions**, 195 pass,
   0 fail, 0 warnings, 0 sanitizer findings, 0 leaks.
 
 ## Measured test metrics
@@ -62,7 +62,7 @@ gcc -std=c11 -O2 -Wall -Wextra -Werror -Iinclude \
 /tmp/test_omni_world
 ```
 
-Result: `pass=173 fail=0 total=173`
+Result: `pass=195 fail=0 total=195`
 
 Representative measured values:
 
@@ -81,7 +81,11 @@ Representative measured values:
 - OMNI-075: loop delta `0.236690`; orthogonal injection residual `2.78e-17`
 - OMNI-076: balanced modality loss `1.000000` (dense 1000-token vs 10-token equal per-token loss)
 - OMNI-077: GradNorm weights `(0.1818, 1.8182)` for gradient norms `(10, 1)`
-- OMNI-078: AdaLN backward finite-difference error `2.37e-10`; conflict `(0.00, 1.00)`
+- OMNI-078: AdaLN backward finite-difference error `2.37e-10` (`< 1e-6` hard
+  gate); conflict `(0.00, 1.00)`; all audited outputs finite (zero NaN/Inf)
+- Synthetic world-model audit: prototype classification accuracy `1.0000`,
+  episodic retrieval accuracy `1.0000`, combined accuracy `1.0000`; maximum
+  interior ball closure `bn2=0.3536` (`< 0.85` hard gate)
 
 Sanitizer command:
 
@@ -94,4 +98,4 @@ UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
   /tmp/test_omni_world_san
 ```
 
-Result: `pass=173 fail=0 total=173`, 0 leaks, 0 UB, 0 ASan errors.
+Result: `pass=195 fail=0 total=195`, 0 leaks, 0 UB, 0 ASan errors.

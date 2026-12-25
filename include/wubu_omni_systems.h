@@ -606,6 +606,35 @@ double wubu_sys_chroma_hist_emd(const uint8_t *a, const uint8_t *b,
                                 size_t n_pixels,
                                 const WuBuVisualMetricCfg *cfg);
 
+/* Block-DCT image / video codec used to verify reconstruction fidelity. */
+typedef struct {
+    uint32_t block_size;
+    double   quant_step;
+} WuBuVisualCodecCfg;
+
+void   wubu_sys_visual_codec_default_cfg(WuBuVisualCodecCfg *cfg);
+size_t wubu_sys_visual_encoded_size(uint32_t width, uint32_t height,
+                                    uint32_t n_frames,
+                                    const WuBuVisualCodecCfg *cfg);
+int    wubu_sys_visual_encode_rgb(const uint8_t *rgb, uint32_t width,
+                                  uint32_t height,
+                                  const WuBuVisualCodecCfg *cfg,
+                                  uint8_t *packed, size_t packed_cap,
+                                  size_t *packed_len);
+int    wubu_sys_visual_decode_rgb(const uint8_t *packed, size_t packed_len,
+                                  uint32_t width, uint32_t height,
+                                  const WuBuVisualCodecCfg *cfg,
+                                  uint8_t *rgb_out);
+int    wubu_sys_video_encode_rgb(const uint8_t *frames, uint32_t n_frames,
+                                 uint32_t width, uint32_t height,
+                                 const WuBuVisualCodecCfg *cfg,
+                                 uint8_t *packed, size_t packed_cap,
+                                 size_t *packed_len);
+int    wubu_sys_video_decode_rgb(const uint8_t *packed, size_t packed_len,
+                                 uint32_t width, uint32_t height,
+                                 const WuBuVisualCodecCfg *cfg,
+                                 uint8_t *frames_out, size_t frames_cap);
+
 /* ═══════════════════════════════════════════════════════════════════════════
  * OMNI-127: continuous motor-action chunk quantizer and decoder
  * ═══════════════════════════════════════════════════════════════════════════ */

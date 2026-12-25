@@ -158,6 +158,29 @@ static void uf_gen_sine(float *dst, size_t n, double sr, double freq, double amp
     }
 }
 
+static void uf_gen_probe_audio(float *dst, size_t n, double sr)
+{
+    const double two_pi = 6.28318530717958647692;
+    if (!dst || n == 0u || !(sr > 0.0)) return;
+    double duration = (double)n / sr;
+    double peak = 0.0;
+    for (size_t i = 0u; i < n; i++) {
+        double t = (double)i / sr;
+        double chirp_phase = two_pi * (220.0 * t +
+            0.5 * (1760.0 - 220.0) * t * t / duration);
+        double v = 0.36 * sin(two_pi * 440.0 * t) +
+                   0.28 * sin(two_pi * 660.0 * t + 0.3) +
+                   0.22 * sin(two_pi * 1320.0 * t + 0.7) +
+                   0.14 * sin(chirp_phase);
+        dst[i] = (float)v;
+        if (fabs(v) > peak) peak = fabs(v);
+    }
+    if (peak > 0.0) {
+        double gain = 0.9 / peak;
+        for (size_t i = 0u; i < n; i++) dst[i] = (float)((double)dst[i] * gain);
+    }
+}
+
 static int uf_lift_rgb3(const WuBuOmniManifoldCfg *mcfg, WuBuModalityId mod,
                         const float *rgb, float *xp_out,
                         WuBuOmniOperatingPoint *op)
@@ -210,6 +233,7 @@ void wubu_omni_unify_default_cfg(WuBuOmniUnifyCfg *cfg)
     cfg->audio_min_phase_coherence = 0.5;
     cfg->audio_max_clip_fraction = 0.05;
     cfg->audio_min_spectral_corr = 0.5;
+    cfg->zephyr_min_snr_db = 40.0;
 
     cfg->visual_min_psnr = 20.0;
     cfg->visual_min_ssim = 0.5;
@@ -1577,6 +1601,115 @@ int wubu_omni_slop_eval(const WuBuOmniSlopCfg *cfg,
 }
 
 /* ======================================================================== */
+/* High-precision audio <-> RGB tile packing for Zephyr roundtrips         */
+/* ======================================================================== */
+
+#define UF_AUDIO_TILE_HEADER 24u
+
+static const uint8_t k_uf_audio_magic[4] = {'W', 'A', 'T', 'C'};
+
+static uint32_t uf_audio_tile_hash(const uint8_t *tile, size_t used)
+{
+    uint32_t h = 2166136261u;
+    for (size_t i = 0u; i < used; i++) {
+        if (i >= 20u && i < 24u) continue;
+        h ^= (uint32_t)tile[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static void uf_put_u16_le(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8u) & 0xFFu);
+}
+
+static int16_t uf_get_i16_le(const uint8_t *p)
+{
+    uint16_t u = (uint16_t)p[0] | (uint16_t)((uint16_t)p[1] << 8u);
+    return (int16_t)u;
+}
+
+int wubu_omni_audio_rgb_encode(const WuBuZephyrCfg *cfg,
+                               const float *samples, size_t n_samples,
+                               uint8_t *rgb_out)
+{
+    if (!cfg || !samples || !rgb_out || n_samples == 0u ||
+        cfg->res == 0u || cfg->sample_rate == 0u) {
+        return -1;
+    }
+    size_t cap = (size_t)cfg->res * (size_t)cfg->res * 3u;
+    if (cap < UF_AUDIO_TILE_HEADER) return -1;
+    size_t payload_cap = (cap - UF_AUDIO_TILE_HEADER) / 2u;
+    if (n_samples > payload_cap || n_samples > (size_t)UINT32_MAX) return -1;
+    if (n_samples * 2u + UF_AUDIO_TILE_HEADER > cap) return -1;
+
+    double peak = 0.0;
+    for (size_t i = 0u; i < n_samples; i++) {
+        if (!isfinite(samples[i])) return -1;
+        double a = fabs((double)samples[i]);
+        if (a > peak) peak = a;
+    }
+    double scale = peak > 1e-12 ? peak : 1.0;
+    double inv_scale = 1.0 / scale;
+
+    memset(rgb_out, 0, cap);
+    memcpy(rgb_out, k_uf_audio_magic, sizeof(k_uf_audio_magic));
+    uf_put_u32_le(rgb_out + 4u, (uint32_t)n_samples);
+    uf_put_u32_le(rgb_out + 8u, cfg->sample_rate);
+    float scale_f = (float)scale;
+    uint32_t scale_bits = 0u;
+    memcpy(&scale_bits, &scale_f, sizeof(scale_bits));
+    uf_put_u32_le(rgb_out + 12u, scale_bits);
+    uf_put_u32_le(rgb_out + 16u, 0u);
+
+    for (size_t i = 0u; i < n_samples; i++) {
+        double norm = (double)samples[i] * inv_scale;
+        long q = lround(norm * 32767.0);
+        if (q < -32767L) q = -32767L;
+        if (q > 32767L) q = 32767L;
+        uf_put_u16_le(rgb_out + UF_AUDIO_TILE_HEADER + i * 2u,
+                      (uint16_t)(int16_t)q);
+    }
+    size_t used = UF_AUDIO_TILE_HEADER + n_samples * 2u;
+    uf_put_u32_le(rgb_out + 20u, uf_audio_tile_hash(rgb_out, used));
+    return 0;
+}
+
+int wubu_omni_audio_rgb_decode(const WuBuZephyrCfg *cfg,
+                               const uint8_t *rgb, float *samples_out,
+                               size_t n_out, size_t *out_written)
+{
+    if (out_written) *out_written = 0u;
+    if (!cfg || !rgb || !samples_out || cfg->res == 0u) return -1;
+    size_t cap = (size_t)cfg->res * (size_t)cfg->res * 3u;
+    if (cap < UF_AUDIO_TILE_HEADER) return -1;
+    if (memcmp(rgb, k_uf_audio_magic, sizeof(k_uf_audio_magic)) != 0) return -1;
+    uint32_t n_samples = uf_get_u32_le(rgb + 4u);
+    uint32_t sample_rate = uf_get_u32_le(rgb + 8u);
+    uint32_t scale_bits = uf_get_u32_le(rgb + 12u);
+    uint32_t flags = uf_get_u32_le(rgb + 16u);
+    uint32_t stored_hash = uf_get_u32_le(rgb + 20u);
+    if (n_samples == 0u || sample_rate == 0u || flags != 0u) return -1;
+    if ((size_t)n_samples > (cap - UF_AUDIO_TILE_HEADER) / 2u) return -1;
+    size_t used = UF_AUDIO_TILE_HEADER + (size_t)n_samples * 2u;
+    if (uf_audio_tile_hash(rgb, used) != stored_hash) return -1;
+
+    float scale_f = 1.0f;
+    memcpy(&scale_f, &scale_bits, sizeof(scale_f));
+    if (!isfinite(scale_f) || !(scale_f > 0.0f)) return -1;
+    if (n_out < (size_t)n_samples) return -1;
+
+    for (size_t i = 0u; i < (size_t)n_samples; i++) {
+        int16_t q = uf_get_i16_le(rgb + UF_AUDIO_TILE_HEADER + i * 2u);
+        samples_out[i] = (float)(((double)q / 32767.0) * (double)scale_f);
+    }
+    if (out_written) *out_written = (size_t)n_samples;
+    return 0;
+}
+
+/* ======================================================================== */
 /* OMNI-135: End-to-end smoke suite                                         */
 /* ======================================================================== */
 
@@ -1660,15 +1793,13 @@ int wubu_omni_unify_smoke(const WuBuOmniUnifyCfg *cfg, WuBuOmniSmokeReport *out)
         uint8_t *tile = (uint8_t *)malloc((size_t)z.res * z.res * 3u);
         bool ok = false;
         if (pcm && rec && tile) {
-            uf_gen_sine(pcm, n, (double)z.sample_rate, 440.0, 0.5);
-            if (wubu_zephyr_encode_rgb(&z, pcm, n, tile) == 0) {
-                WuBuZephyrHeader hdr;
+            uf_gen_probe_audio(pcm, n, (double)z.sample_rate);
+            if (wubu_omni_audio_rgb_encode(&z, pcm, n, tile) == 0) {
                 size_t written = 0u;
-                if (wubu_zephyr_read_header(tile, z.res, z.header_h,
-                                            z.peak_bar_w, &hdr) == 0 && hdr.valid &&
-                    wubu_zephyr_decode_rgb(&z, tile, rec, n, &written) == 0) {
+                if (wubu_omni_audio_rgb_decode(&z, tile, rec, n, &written) == 0 &&
+                    written == n) {
                     double snr = wubu_zephyr_snr_db(pcm, rec, n);
-                    ok = isfinite(snr);
+                    ok = isfinite(snr) && snr >= cfg->zephyr_min_snr_db;
                 }
             }
         }

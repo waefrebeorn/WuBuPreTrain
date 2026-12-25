@@ -41,7 +41,7 @@ Selected gaps were checked against `research/OMNI_WUBU_135_GAPS.jsonl` and
 | OMNI-119 | Per-modality live telemetry accumulator and JSON sitrep with macro loss and operating point | `wubu_sys_telemetry_*` | `test_omni_119_telemetry` |
 | OMNI-120 | Deterministic malformed PNG, WAV, and Zephyr-tile header/payload probes | `wubu_sys_media_probe_*` | `test_omni_120_media_probes` |
 | OMNI-123 | Modality Maturity Index ablation-gain evaluation for simultaneous modality fusion | `wubu_sys_mmi_eval` | `test_omni_123_mmi` |
-| OMNI-124 | PSNR, global grayscale SSIM, and color-histogram earth-mover distance probes | `wubu_sys_psnr`, `wubu_sys_ssim_gray`, `wubu_sys_chroma_hist_emd` | `test_omni_124_visual_metrics` |
+| OMNI-124 | PSNR, global grayscale SSIM, chroma-histogram EMD, and block-DCT image/video roundtrip codec | `wubu_sys_psnr`, `wubu_sys_ssim_gray`, `wubu_sys_chroma_hist_emd`, `wubu_sys_visual_*`, `wubu_sys_video_*` | `test_omni_124_visual_metrics` |
 | OMNI-127 | Continuous action-chunk quantizer/decoder with configurable per-dimension ranges and bins | `wubu_sys_action_chunk_*` | `test_omni_127_action_chunks` |
 
 ## Before / after measurement
@@ -49,8 +49,8 @@ Selected gaps were checked against `research/OMNI_WUBU_135_GAPS.jsonl` and
 - Before: `include/wubu_omni_systems.h`, `src/wubu_omni_systems.c`, and
   `tests/test_omni_systems.c` did not exist; 0 of these 20 OMNI gaps had a
   dedicated implementation or test assertion in this module.
-- After: 20/20 new OMNI IDs implemented and covered by **291 assertions**:
-  291 passed, 0 failed, 0 compiler warnings, 0 sanitizer findings, 0 leaks.
+- After: 20/20 new OMNI IDs implemented and covered by **305 assertions**:
+  305 passed, 0 failed, 0 compiler warnings, 0 sanitizer findings, 0 leaks.
 
 ## Measured test metrics
 
@@ -63,7 +63,7 @@ gcc -std=c11 -O2 -Wall -Wextra -Werror -Iinclude \
 /tmp/test_omni_systems
 ```
 
-Optimized result: `pass=291 fail=0 total=291`.
+Optimized result: `pass=305 fail=0 total=305`.
 
 Sanitizer command:
 
@@ -76,7 +76,7 @@ UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
   /tmp/test_omni_systems_san
 ```
 
-Sanitizer result: `pass=291 fail=0 total=291`, 0 leaks, 0 UB, 0 ASan errors.
+Sanitizer result: `pass=305 fail=0 total=305`, 0 leaks, 0 UB, 0 ASan errors.
 
 Representative measured values:
 
@@ -112,7 +112,11 @@ Representative measured values:
   dimensions and truncation rejected for all containers
 - OMNI-123: maturity gain `0.500000` for full fusion; text-shortcut probe
   produced negative gain and was rejected
-- OMNI-124: modified-image PSNR `10.150 dB`, SSIM `0.022740`, histogram EMD
-  `0.750000`; identical image gives infinite PSNR, SSIM `1.0`, EMD `0.0`
+- OMNI-124: structured 64x64 image roundtrip PSNR `52.407 dB`, SSIM
+  `0.999863`; structured 4-frame video mean PSNR `52.400 dB`, minimum SSIM
+  `0.999863`; deliberate corruption drops image PSNR to `14.099 dB` / SSIM
+  `0.910173` and video PSNR to `14.121 dB` / SSIM `0.909045`; corrupt
+  bitstreams are checksum-rejected; identical image gives infinite PSNR,
+  SSIM `1.0`, EMD `0.0`
 - OMNI-127: worst quantization error `0.007843`, matching half-bin bound
   `0.007843`; invalid bins and mismatched counts rejected

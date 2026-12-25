@@ -50,7 +50,7 @@ All 20 gaps are closed: **20/20**.
   `tests/test_omni_reason.c` did not exist; OMNI-079 .. OMNI-098 had no
   self-contained reasoning/stability/streaming module and 0 dedicated
   assertions.
-- After: 20/20 IDs implemented and covered by **224 assertions**, 224 pass,
+- After: 20/20 IDs implemented and covered by **236 assertions**, 236 pass,
   0 fail, 0 warnings (`-Werror`), 0 sanitizer findings, 0 leaks.
 
 ## Measured test metrics
@@ -63,7 +63,7 @@ gcc -std=c11 -O2 -Wall -Wextra -Werror -Iinclude \
 /tmp/test_omni_reason
 ```
 
-Result: `pass=224 fail=0 total=224`
+Result: `pass=236 fail=0 total=236`
 
 Representative measured values:
 
@@ -96,6 +96,9 @@ Representative measured values:
   truncated containers rejected
 - OMNI-098: DRR dispatched `(400, 8, 20)` items across `(400, 400, 400)`
   equal effective tokens
+- Synthetic reasoning-policy audit: Muon routing accuracy `1.0000`, dedup
+  accuracy `1.0000`, curriculum-stage accuracy `1.0000`, combined accuracy
+  `1.0000` (`>= 0.95` hard gate); audited outputs finite (zero NaN/Inf)
 
 Sanitizer build:
 
@@ -108,4 +111,4 @@ UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
   /tmp/test_omni_reason_san
 ```
 
-Result: `pass=224 fail=0 total=224`, 0 leaks, 0 UB, 0 ASan errors.
+Result: `pass=236 fail=0 total=236`, 0 leaks, 0 UB, 0 ASan errors.

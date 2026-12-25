@@ -35,6 +35,14 @@ static int g_fail = 0;
         }                                                                      \
     } while (0)
 
+static int all_finite(const double *x, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        if (!isfinite(x[i])) return 0;
+    }
+    return 1;
+}
+
 static void put_be16(uint8_t *p, uint32_t v)
 {
     p[0] = (uint8_t)((v >> 8) & 0xFFu);
@@ -81,6 +89,7 @@ static void test_omni_079(void)
     const double logits[4] = {1.0, 2.0, 3.0, 4.0};
     double z_text = wubu_reason_z_loss(logits, 4, &text_cfg);
     double z_vision = wubu_reason_z_loss(logits, 4, &vision_cfg);
+    CHECK(isfinite(z_text) && isfinite(z_vision), "OMNI-079 z-loss finite");
     CHECK(z_text > 0.0, "OMNI-079 text z-loss positive");
     CHECK(z_vision > z_text, "OMNI-079 per-modality z-loss weights differ");
 
@@ -91,7 +100,10 @@ static void test_omni_079(void)
           "OMNI-079 softcap bounds positive logits");
     CHECK(capped[1] < 0.0 && capped[1] > -vision_cfg.logit_softcap,
           "OMNI-079 softcap bounds negative logits");
-    CHECK_NEAR(capped[2], 0.5, 1e-3, "OMNI-079 softcap preserves small logit");
+    CHECK(all_finite(capped, 3), "OMNI-079 softcap outputs finite");
+    CHECK_NEAR(capped[2], vision_cfg.logit_softcap *
+               tanh(0.5 / vision_cfg.logit_softcap), 1e-12,
+               "OMNI-079 softcap exact small-logit transform");
     CHECK(wubu_reason_softcap_scalar(4.0, 8.0) > wubu_reason_softcap_scalar(2.0, 8.0),
           "OMNI-079 softcap monotone");
     CHECK(wubu_reason_softcap_scalar(7.0, 0.0) == 7.0,
@@ -126,11 +138,16 @@ static void test_omni_080(void)
     const double target[2] = {1.0, 2.0};
     const double pred[2] = {1.0, 3.0};
     double flow = wubu_reason_flow_matching_loss(target, pred, 2);
+    CHECK(isfinite(flow), "OMNI-080 flow matching loss finite");
     CHECK_NEAR(flow, 0.5, 1e-12, "OMNI-080 flow matching MSE");
 
     double lambda = wubu_reason_flow_lambda(&cfg, 2.0, 0.5);
-    CHECK_NEAR(lambda, 4.0, 1e-4, "OMNI-080 variance-normalized lambda");
-    CHECK_NEAR(lambda * flow, 2.0, 1e-4,
+    double lambda_expected = cfg.lambda_target *
+        (2.0 + cfg.variance_floor) / (0.5 + cfg.variance_floor);
+    CHECK(isfinite(lambda) && lambda > 0.0, "OMNI-080 lambda finite positive");
+    CHECK_NEAR(lambda, lambda_expected, 1e-12,
+               "OMNI-080 variance-normalized lambda");
+    CHECK_NEAR(lambda * flow, 2.0, 1e-5,
                "OMNI-080 lambda equalizes AR and flow scales");
 
     double ema = wubu_reason_flow_observe(&cfg, 1.0);
@@ -138,7 +155,8 @@ static void test_omni_080(void)
     ema = wubu_reason_flow_observe(&cfg, 0.5);
     CHECK_NEAR(ema, 0.95, 1e-12, "OMNI-080 flow EMA updates");
     double combined = wubu_reason_transfusion_loss(2.0, 0.5, lambda);
-    CHECK_NEAR(combined, 4.0, 1e-4, "OMNI-080 combined loss");
+    CHECK_NEAR(combined, 2.0 + lambda * 0.5, 1e-12,
+               "OMNI-080 combined loss");
 
     printf("[metric] OMNI-080 flow=%.6f lambda=%.6f ema=%.4f\n",
            flow, lambda, ema);
@@ -392,9 +410,10 @@ static void test_omni_085(void)
             gram[a * 2 + b] = acc;
         }
     }
-    CHECK_NEAR(gram[0], 1.0, 1e-4, "OMNI-085 ortho gram diag 0");
-    CHECK_NEAR(gram[3], 1.0, 1e-4, "OMNI-085 ortho gram diag 1");
-    CHECK_NEAR(gram[1], 0.0, 1e-4, "OMNI-085 ortho gram offdiag");
+    CHECK(all_finite(ortho, 8u), "OMNI-085 ortho output finite");
+    CHECK_NEAR(gram[0], 1.0, 1e-6, "OMNI-085 ortho gram diag 0");
+    CHECK_NEAR(gram[3], 1.0, 1e-6, "OMNI-085 ortho gram diag 1");
+    CHECK_NEAR(gram[1], 0.0, 1e-6, "OMNI-085 ortho gram offdiag");
 
     const double ref[2] = {2.0, -2.0};
     const double rep[2] = {1.0, 1.0};
@@ -618,6 +637,8 @@ static void test_omni_090(void)
     const double boundary[2] = {0.9, 0.0};
     double lambda_center = wubu_reason_conformal_factor(1.0, center, 2);
     double lambda_boundary = wubu_reason_conformal_factor(1.0, boundary, 2);
+    CHECK(isfinite(lambda_center) && isfinite(lambda_boundary),
+          "OMNI-090 conformal factors finite");
     CHECK_NEAR(lambda_center, 2.0 / 0.75, 1e-12, "OMNI-090 conformal center");
     CHECK_NEAR(lambda_boundary, 2.0 / 0.19, 1e-12,
                "OMNI-090 conformal near boundary");
@@ -1293,6 +1314,142 @@ static void test_omni_098(void)
  * Modality names + entry point
  * ═══════════════════════════════════════════════════════════════════════════ */
 
+/* ═══════════════════════════════════════════════════════════════════════════
+ * Deterministic synthetic reasoning-policy accuracy audit
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+static void test_reason_accuracy_and_finiteness(void)
+{
+    WuBuReasonMuonCfg mcfg;
+    wubu_reason_muon_default_cfg(&mcfg);
+    uint32_t route_total = 0u;
+    uint32_t route_correct = 0u;
+    int route_finite = 1;
+
+    for (uint32_t i = 0; i < 128u; i++) {
+        WuBuReasonTensorSpec spec;
+        memset(&spec, 0, sizeof(spec));
+        WuBuReasonMuonRoute expected = WUBU_REASON_ROUTE_ADAMW;
+        switch (i % 8u) {
+        case 0u:
+            spec.rank = 1u;
+            spec.dims[0] = 512u;
+            expected = WUBU_REASON_ROUTE_ADAMW;
+            break;
+        case 1u:
+            spec.rank = 2u;
+            spec.dims[0] = 8u;
+            spec.dims[1] = 8u;
+            expected = WUBU_REASON_ROUTE_ADAMW;
+            break;
+        case 2u:
+            spec.rank = 2u;
+            spec.dims[0] = 32u;
+            spec.dims[1] = 16u;
+            expected = WUBU_REASON_ROUTE_MUON_MATRIX;
+            break;
+        case 3u:
+            spec.rank = 2u;
+            spec.dims[0] = 32u;
+            spec.dims[1] = 16u;
+            spec.is_modality_head = true;
+            expected = WUBU_REASON_ROUTE_MUON_HEAD;
+            break;
+        case 4u:
+            spec.rank = 3u;
+            spec.dims[0] = 32u;
+            spec.dims[1] = 16u;
+            spec.dims[2] = 3u;
+            expected = WUBU_REASON_ROUTE_MUON_CONV;
+            break;
+        case 5u:
+            spec.rank = 4u;
+            spec.dims[0] = 32u;
+            spec.dims[1] = 16u;
+            spec.dims[2] = 3u;
+            spec.dims[3] = 3u;
+            expected = WUBU_REASON_ROUTE_MUON_CONV;
+            break;
+        case 6u:
+            spec.rank = 4u;
+            spec.dims[0] = 32u;
+            spec.dims[1] = 16u;
+            spec.dims[2] = 3u;
+            spec.dims[3] = 3u;
+            spec.is_modality_head = true;
+            expected = WUBU_REASON_ROUTE_MUON_HEAD;
+            break;
+        default:
+            spec.rank = 5u;
+            spec.dims[0] = 32u;
+            spec.dims[1] = 16u;
+            spec.dims[2] = 3u;
+            spec.dims[3] = 3u;
+            expected = WUBU_REASON_ROUTE_ADAMW;
+            break;
+        }
+        WuBuReasonMuonRoute got = wubu_reason_muon_route(&spec, &mcfg);
+        if (got < WUBU_REASON_ROUTE_ADAMW ||
+            got > WUBU_REASON_ROUTE_MUON_HEAD) {
+            route_finite = 0;
+        }
+        route_total++;
+        if (got == expected) route_correct++;
+    }
+    CHECK(route_finite, "reason audit routing labels valid");
+    double route_acc = (double)route_correct / (double)route_total;
+    CHECK(route_acc >= 0.95,
+          "reason audit Muon routing accuracy >= 95%");
+
+    WuBuReasonDedupIndex dedup;
+    CHECK(wubu_reason_dedup_init(&dedup, 128u, 2u) == 0,
+          "reason audit dedup index init");
+    uint32_t dedup_total = 0u;
+    uint32_t dedup_correct = 0u;
+    uint64_t rng = 0xDEADBEEF12345678ULL;
+    for (uint32_t i = 0; i < 64u; i++) {
+        uint64_t h = wubu_reason_rng_next(&rng);
+        uint32_t modality = i & 1u;
+        int first = wubu_reason_dedup_text(&dedup, modality, h);
+        int second = wubu_reason_dedup_text(&dedup, modality, h);
+        dedup_total += 2u;
+        if (first == 0) dedup_correct++;
+        if (second == 1) dedup_correct++;
+    }
+    wubu_reason_dedup_free(&dedup);
+    double dedup_acc = (double)dedup_correct / (double)dedup_total;
+    CHECK(dedup_acc >= 0.95,
+          "reason audit duplicate detection accuracy >= 95%");
+
+    WuBuReasonCurriculumCfg ccfg;
+    wubu_reason_curriculum_default_cfg(&ccfg);
+    uint32_t curric_total = 0u;
+    uint32_t curric_correct = 0u;
+    for (uint32_t i = 0; i < 101u; i++) {
+        double progress = (double)i / 101.0;
+        uint32_t expected = 0u;
+        while (expected + 1u < WUBU_REASON_MAX_STAGES &&
+               progress >= ccfg.stage_end[expected]) {
+            expected++;
+        }
+        uint32_t got = wubu_reason_curriculum_stage(progress, &ccfg);
+        curric_total++;
+        if (got == expected) curric_correct++;
+    }
+    double curric_acc = (double)curric_correct / (double)curric_total;
+    CHECK(curric_acc >= 0.95,
+          "reason audit curriculum-stage accuracy >= 95%");
+
+    double total = (double)(route_total + dedup_total + curric_total);
+    double correct = (double)(route_correct + dedup_correct + curric_correct);
+    double accuracy = correct / total;
+    CHECK(isfinite(accuracy) && accuracy >= 0.95,
+          "reason audit combined synthetic accuracy >= 95%");
+    printf("[metric] reason_audit route_acc=%.4f dedup_acc=%.4f "
+           "curric_acc=%.4f accuracy=%.4f\n",
+           route_acc, dedup_acc, curric_acc, accuracy);
+}
+
 static void test_modality_names(void)
 {
     static const char *expected[6] = {"text", "image", "zephyr",
@@ -1329,6 +1486,7 @@ int main(void)
     test_omni_096();
     test_omni_097();
     test_omni_098();
+    test_reason_accuracy_and_finiteness();
     test_modality_names();
 
     printf("[test_omni_reason] pass=%d fail=%d total=%d\n",

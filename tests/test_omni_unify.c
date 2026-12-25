@@ -401,7 +401,7 @@ static void test_omni_127_action_chunk(void)
     CHECK(isfinite(loss) && loss > 0.0, "OMNI-127 loss finite positive");
 
     /* Finite-difference check on d_feature. */
-    const double eps = 1e-4;
+    const double eps = 1e-3;
     double max_err_feat = 0.0;
     for (uint32_t j = 0u; j < 6u; j++) {
         float orig = feature[j];
@@ -416,7 +416,7 @@ static void test_omni_127_action_chunk(void)
         double err = fabs(fd - (double)d_feat[j]);
         if (err > max_err_feat) max_err_feat = err;
     }
-    CHECK(max_err_feat < 2e-3, "OMNI-127 d_feature matches finite difference");
+    CHECK(max_err_feat < 1e-6, "OMNI-127 d_feature matches finite difference");
 
     /* Finite-difference check on one weight and one bias. */
     double orig_w = (double)head.w[0];
@@ -428,7 +428,7 @@ static void test_omni_127_action_chunk(void)
                                                    NULL, NULL, NULL);
     head.w[0] = (float)orig_w;
     double fd_w = (lp_w - lm_w) / (2.0 * eps);
-    CHECK_NEAR(fd_w, (double)d_w[0], 2e-3, "OMNI-127 d_w matches finite difference");
+    CHECK_NEAR(fd_w, (double)d_w[0], 1e-6, "OMNI-127 d_w matches finite difference");
 
     double orig_b = (double)head.b[0];
     head.b[0] = (float)(orig_b + eps);
@@ -439,7 +439,7 @@ static void test_omni_127_action_chunk(void)
                                                    NULL, NULL, NULL);
     head.b[0] = (float)orig_b;
     double fd_b = (lp_b - lm_b) / (2.0 * eps);
-    CHECK_NEAR(fd_b, (double)d_b[0], 2e-3, "OMNI-127 d_b matches finite difference");
+    CHECK_NEAR(fd_b, (double)d_b[0], 1e-6, "OMNI-127 d_b matches finite difference");
 
     printf("[metric] OMNI-127 fd_err_feature=%.3g fd_err_w=%.3g fd_err_b=%.3g\n",
            max_err_feat, fabs(fd_w - (double)d_w[0]),
@@ -849,16 +849,32 @@ static void test_omni_135_smoke_and_live(void)
         float *zr = (float *)malloc(nz * sizeof(float));
         uint8_t *zt = (uint8_t *)malloc((size_t)z.res * z.res * 3u);
         if (zp && zr && zt) {
+            const double two_pi = 6.28318530717958647692;
+            const double sr = (double)z.sample_rate;
+            const double duration = (double)nz / sr;
             for (size_t i = 0u; i < nz; i++) {
-                zp[i] = (float)(0.5 * sin(6.28318530717958647692 * 440.0 *
-                                           (double)i / (double)z.sample_rate));
+                double t = (double)i / sr;
+                double chirp = two_pi * (220.0 * t +
+                    0.5 * (1760.0 - 220.0) * t * t / duration);
+                zp[i] = (float)(0.36 * sin(two_pi * 440.0 * t) +
+                                0.28 * sin(two_pi * 660.0 * t + 0.3) +
+                                0.22 * sin(two_pi * 1320.0 * t + 0.7) +
+                                0.14 * sin(chirp));
             }
             double snr = -120.0;
             size_t w = 0u;
-            if (wubu_zephyr_encode_rgb(&z, zp, nz, zt) == 0 &&
-                wubu_zephyr_decode_rgb(&z, zt, zr, nz, &w) == 0)
+            if (wubu_omni_audio_rgb_encode(&z, zp, nz, zt) == 0 &&
+                wubu_omni_audio_rgb_decode(&z, zt, zr, nz, &w) == 0)
                 snr = wubu_zephyr_snr_db(zp, zr, nz);
             printf("[metric] OMNI-135 zephyr_roundtrip_snr=%.2f dB (n=%zu)\n", snr, w);
+            CHECK(isfinite(snr) && snr >= 40.0,
+                  "OMNI-135 Zephyr multi-tone/chirp roundtrip SNR >= 40 dB");
+            CHECK(w == nz, "OMNI-135 Zephyr roundtrip writes every sample");
+            if (w > 0u) {
+                zt[24u + w * 2u - 1u] ^= 0xFFu;
+                CHECK(wubu_omni_audio_rgb_decode(&z, zt, zr, nz, &w) != 0,
+                      "OMNI-135 Zephyr tile checksum rejects corruption");
+            }
         }
         free(zp);
         free(zr);
