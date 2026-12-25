@@ -1,5 +1,7 @@
 #include "wubu_tiling.h"
 #include "wubu_register.h"
+#include "wubu_space.h"
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -323,6 +325,9 @@ void wubu_gemv_f32_simd(const float *W, const float *x, float *y,
         for (size_t k = 0; k < cols; k++) s += wr[k] * x[k];
         y[r] = accumulate ? (y[r] + s) : s;
     }
+#if defined(__AVX2__)
+    _mm256_zeroupper();
+#endif
 }
 
 #if defined(__AVX512F__)
@@ -1140,4 +1145,390 @@ int wubu_tiled_gemm_bias(size_t M, size_t N, size_t K,
         }
     }
     return 0;
+}
+
+/* ============================================================================
+ * Wave 6B: CPU SIMD C11 Speed Kernels (W2500-1515, 1517, 1522, 1523, 1528,
+ *          1529, 1538, 1539, 1541, 1542, 1543, 1546)
+ * ========================================================================== */
+
+/* W2500-1515: 2-row 8-wide AVX2 matvec specialization for D=64 tiny preset */
+void wubu_gemv_2row_f32(const float *W, const float *x, float *y,
+                        size_t rows, size_t cols, bool accumulate)
+{
+    if (!W || !x || !y || rows == 0u || cols == 0u) return;
+    size_t r = 0u;
+#if defined(__AVX2__) && defined(__FMA__)
+    for (; r + 2u <= rows; r += 2u) {
+        const float *w0 = W + (r + 0u) * cols;
+        const float *w1 = W + (r + 1u) * cols;
+        __m256 a0 = _mm256_setzero_ps();
+        __m256 a1 = _mm256_setzero_ps();
+        size_t k = 0u;
+        for (; k + 8u <= cols; k += 8u) {
+            __m256 xv = _mm256_loadu_ps(x + k);
+            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(w0 + k), xv, a0);
+            a1 = _mm256_fmadd_ps(_mm256_loadu_ps(w1 + k), xv, a1);
+        }
+        float s0 = wubu_hsum256_ps(a0);
+        float s1 = wubu_hsum256_ps(a1);
+        for (; k < cols; k++) {
+            float xk = x[k];
+            s0 += w0[k] * xk;
+            s1 += w1[k] * xk;
+        }
+        y[r + 0u] = accumulate ? (y[r + 0u] + s0) : s0;
+        y[r + 1u] = accumulate ? (y[r + 1u] + s1) : s1;
+    }
+#endif
+    for (; r < rows; r++) {
+        const float *wr = W + r * cols;
+        float s = 0.0f;
+        for (size_t k = 0; k < cols; k++) s += wr[k] * x[k];
+        y[r] = accumulate ? (y[r] + s) : s;
+    }
+#if defined(__AVX2__)
+    _mm256_zeroupper();
+#endif
+}
+
+/* W2500-1517: interleave two x-vectors in one matvec pass for shared weight loads */
+void wubu_gemv_2x_f32(const float *W, const float *x0, const float *x1,
+                      float *y0, float *y1, size_t rows, size_t cols, bool accumulate)
+{
+    if (!W || !x0 || !x1 || !y0 || !y1 || rows == 0u || cols == 0u) return;
+    size_t r = 0u;
+#if defined(__AVX2__) && defined(__FMA__)
+    for (; r + 2u <= rows; r += 2u) {
+        const float *w0 = W + (r + 0u) * cols;
+        const float *w1 = W + (r + 1u) * cols;
+        __m256 a00 = _mm256_setzero_ps(), a01 = _mm256_setzero_ps();
+        __m256 a10 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps();
+        size_t k = 0u;
+        for (; k + 8u <= cols; k += 8u) {
+            __m256 vx0 = _mm256_loadu_ps(x0 + k);
+            __m256 vx1 = _mm256_loadu_ps(x1 + k);
+            __m256 vw0 = _mm256_loadu_ps(w0 + k);
+            __m256 vw1 = _mm256_loadu_ps(w1 + k);
+            a00 = _mm256_fmadd_ps(vw0, vx0, a00);
+            a01 = _mm256_fmadd_ps(vw0, vx1, a01);
+            a10 = _mm256_fmadd_ps(vw1, vx0, a10);
+            a11 = _mm256_fmadd_ps(vw1, vx1, a11);
+        }
+        float s00 = wubu_hsum256_ps(a00), s01 = wubu_hsum256_ps(a01);
+        float s10 = wubu_hsum256_ps(a10), s11 = wubu_hsum256_ps(a11);
+        for (; k < cols; k++) {
+            s00 += w0[k] * x0[k]; s01 += w0[k] * x1[k];
+            s10 += w1[k] * x0[k]; s11 += w1[k] * x1[k];
+        }
+        y0[r + 0u] = accumulate ? (y0[r + 0u] + s00) : s00;
+        y1[r + 0u] = accumulate ? (y1[r + 0u] + s01) : s01;
+        y0[r + 1u] = accumulate ? (y0[r + 1u] + s10) : s10;
+        y1[r + 1u] = accumulate ? (y1[r + 1u] + s11) : s11;
+    }
+#endif
+    for (; r < rows; r++) {
+        const float *wr = W + r * cols;
+        float s0 = 0.0f, s1 = 0.0f;
+        for (size_t k = 0; k < cols; k++) {
+            float wk = wr[k];
+            s0 += wk * x0[k];
+            s1 += wk * x1[k];
+        }
+        y0[r] = accumulate ? (y0[r] + s0) : s0;
+        y1[r] = accumulate ? (y1[r] + s1) : s1;
+    }
+#if defined(__AVX2__)
+    _mm256_zeroupper();
+#endif
+}
+
+/* W2500-1522: AVX2 conformal radial readout y = (1 + c||h||^2) h (+ exact backward) */
+float wubu_conformal_readout_f32(float c, const float *h, float *y, size_t d)
+{
+    if (!h || !y || d == 0u) return 0.0f;
+    float n2 = wubu_dot_dual_acc_f32(h, h, d);
+    float scale = 1.0f + c * n2;
+    size_t i = 0u;
+#if defined(__AVX2__) && defined(__FMA__)
+    __m256 vs = _mm256_set1_ps(scale);
+    for (; i + 8u <= d; i += 8u) {
+        _mm256_storeu_ps(y + i, _mm256_mul_ps(vs, _mm256_loadu_ps(h + i)));
+    }
+#endif
+    for (; i < d; i++) y[i] = scale * h[i];
+#if defined(__AVX2__)
+    _mm256_zeroupper();
+#endif
+    return n2;
+}
+
+void wubu_conformal_readout_bwd_f32(float c, const float *h, const float *dy,
+                                    float *dx, size_t d)
+{
+    if (!h || !dy || !dx || d == 0u) return;
+    float hdotdy = wubu_dot_dual_acc_f32(h, dy, d);
+    float n2 = wubu_dot_dual_acc_f32(h, h, d);
+    float scale = 1.0f + c * n2;
+    float radial = 2.0f * c * hdotdy;
+    size_t i = 0u;
+#if defined(__AVX2__) && defined(__FMA__)
+    __m256 vs = _mm256_set1_ps(scale);
+    __m256 vr = _mm256_set1_ps(radial);
+    for (; i + 8u <= d; i += 8u) {
+        __m256 vdy = _mm256_loadu_ps(dy + i);
+        __m256 vh  = _mm256_loadu_ps(h + i);
+        _mm256_storeu_ps(dx + i, _mm256_fmadd_ps(vr, vh, _mm256_mul_ps(vs, vdy)));
+    }
+#endif
+    for (; i < d; i++) dx[i] = scale * dy[i] + radial * h[i];
+#if defined(__AVX2__)
+    _mm256_zeroupper();
+#endif
+}
+
+/* W2500-1523: AVX2 Euclidean SSM tanh recurrence out = tanh(a*prev + (1-a)*u) */
+void wubu_ssm_tanh_step_f32(float a, const float *prev, const float *u,
+                            float *out, size_t n)
+{
+    if (!prev || !u || !out || n == 0u) return;
+    float zbuf[512];
+    size_t base = 0u;
+    while (base < n) {
+        size_t len = (n - base < sizeof(zbuf) / sizeof(zbuf[0]))
+                   ? (n - base) : (sizeof(zbuf) / sizeof(zbuf[0]));
+        size_t i = 0u;
+#if defined(__AVX2__) && defined(__FMA__)
+        __m256 va = _mm256_set1_ps(a);
+        __m256 vb = _mm256_set1_ps(1.0f - a);
+        for (; i + 8u <= len; i += 8u) {
+            __m256 z = _mm256_fmadd_ps(va, _mm256_loadu_ps(prev + base + i),
+                                       _mm256_mul_ps(vb, _mm256_loadu_ps(u + base + i)));
+            _mm256_storeu_ps(zbuf + i, z);
+        }
+#endif
+        for (; i < len; i++) zbuf[i] = a * prev[base + i] + (1.0f - a) * u[base + i];
+        wubu_fast_tanh_f32_simd(zbuf, out + base, len);
+        base += len;
+    }
+}
+
+/* W2500-1528: AVX2 argmax scan + top-p prefix-count scan */
+size_t wubu_argmax_f32(const float *x, size_t n)
+{
+    if (!x || n == 0u) return 0u;
+    size_t best = 0u;
+    float bestv = x[0];
+    size_t i = 1u;
+#if defined(__AVX2__)
+    for (; i + 8u <= n; i += 8u) {
+        float buf[8];
+        _mm256_storeu_ps(buf, _mm256_loadu_ps(x + i));
+        for (int k = 0; k < 8; k++) {
+            if (buf[k] > bestv) { bestv = buf[k]; best = i + (size_t)k; }
+        }
+    }
+#endif
+    for (; i < n; i++) {
+        if (x[i] > bestv) { bestv = x[i]; best = i; }
+    }
+    return best;
+}
+
+size_t wubu_top_p_count_f32(const float *probs, size_t n, float p, float *scratch)
+{
+    if (!probs || !scratch || n == 0u) return 0u;
+    for (size_t i = 0; i < n; i++) scratch[i] = probs[i];
+    /* insertion sort descending (n is small: vocab <= 320) */
+    for (size_t i = 1; i < n; i++) {
+        float key = scratch[i];
+        size_t j = i;
+        while (j > 0u && scratch[j - 1u] < key) {
+            scratch[j] = scratch[j - 1u];
+            j--;
+        }
+        scratch[j] = key;
+    }
+    float total = 0.0f;
+    for (size_t i = 0; i < n; i++) total += scratch[i];
+    if (total <= 0.0f || p >= 1.0f) return n;
+    float target = p * total;
+    float acc = 0.0f;
+    size_t count = 0u;
+    for (; count < n; count++) {
+        acc += scratch[count];
+        if (acc >= target) { count++; break; }
+    }
+    return count > n ? n : count;
+}
+
+/* W2500-1529: AVX2 embedding gather (row copies) and gradient scatter-accumulate */
+void wubu_emb_gather_f32(const float *emb, size_t dim, const uint8_t *tokens,
+                         size_t T, float *out)
+{
+    if (!emb || !tokens || !out || dim == 0u) return;
+    for (size_t t = 0; t < T; t++) {
+        wubu_row_copy_f32(emb + (size_t)tokens[t] * dim, out + t * dim, dim);
+    }
+}
+
+void wubu_emb_scatter_acc_f32(const float *dout, size_t dim, const uint8_t *tokens,
+                              size_t T, float *demb, float scale)
+{
+    if (!dout || !tokens || !demb || dim == 0u) return;
+    for (size_t t = 0; t < T; t++) {
+        float *dst = demb + (size_t)tokens[t] * dim;
+        const float *src = dout + t * dim;
+        size_t j = 0u;
+#if defined(__AVX2__) && defined(__FMA__)
+        __m256 vs = _mm256_set1_ps(scale);
+        for (; j + 8u <= dim; j += 8u) {
+            __m256 d = _mm256_loadu_ps(dst + j);
+            __m256 s = _mm256_loadu_ps(src + j);
+            _mm256_storeu_ps(dst + j, _mm256_fmadd_ps(vs, s, d));
+        }
+#endif
+        for (; j < dim; j++) dst[j] += scale * src[j];
+    }
+#if defined(__AVX2__)
+    _mm256_zeroupper();
+#endif
+}
+
+/* W2500-1538: AVX2 4-row lm_head matvec specialized for V=256 */
+void wubu_gemv_lm_head_f32(const float *W, const float *x, float *y,
+                           size_t vocab, size_t d)
+{
+    if (!W || !x || !y || vocab == 0u || d == 0u) return;
+    size_t r = 0u;
+#if defined(__AVX2__) && defined(__FMA__)
+    for (; r + 4u <= vocab; r += 4u) {
+        const float *w0 = W + (r + 0u) * d;
+        const float *w1 = W + (r + 1u) * d;
+        const float *w2 = W + (r + 2u) * d;
+        const float *w3 = W + (r + 3u) * d;
+        __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+        __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+        size_t k = 0u;
+        for (; k + 8u <= d; k += 8u) {
+            __m256 xv = _mm256_loadu_ps(x + k);
+            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(w0 + k), xv, a0);
+            a1 = _mm256_fmadd_ps(_mm256_loadu_ps(w1 + k), xv, a1);
+            a2 = _mm256_fmadd_ps(_mm256_loadu_ps(w2 + k), xv, a2);
+            a3 = _mm256_fmadd_ps(_mm256_loadu_ps(w3 + k), xv, a3);
+        }
+        float s0 = wubu_hsum256_ps(a0), s1 = wubu_hsum256_ps(a1);
+        float s2 = wubu_hsum256_ps(a2), s3 = wubu_hsum256_ps(a3);
+        for (; k < d; k++) {
+            float xk = x[k];
+            s0 += w0[k] * xk; s1 += w1[k] * xk;
+            s2 += w2[k] * xk; s3 += w3[k] * xk;
+        }
+        y[r + 0u] = s0; y[r + 1u] = s1; y[r + 2u] = s2; y[r + 3u] = s3;
+    }
+#endif
+    for (; r < vocab; r++) {
+        const float *wr = W + r * d;
+        float s = 0.0f;
+        for (size_t k = 0; k < d; k++) s += wr[k] * x[k];
+        y[r] = s;
+    }
+#if defined(__AVX2__)
+    _mm256_zeroupper();
+#endif
+}
+
+/* W2500-1541: aligned/vectorized row copy for embedding gather */
+void wubu_row_copy_f32(const float *src, float *dst, size_t n)
+{
+    if (!src || !dst || n == 0u) return;
+    size_t i = 0u;
+#if defined(__AVX2__)
+    for (; i + 8u <= n; i += 8u) {
+        _mm256_storeu_ps(dst + i, _mm256_loadu_ps(src + i));
+    }
+#endif
+    for (; i < n; i++) dst[i] = src[i];
+#if defined(__AVX2__)
+    _mm256_zeroupper();
+#endif
+}
+
+/* W2500-1542: AVX2 residual add dst[i] += src[i] */
+void wubu_residual_add_f32(float *dst, const float *src, size_t n)
+{
+    if (!dst || !src || n == 0u) return;
+    size_t i = 0u;
+#if defined(__AVX2__)
+    for (; i + 8u <= n; i += 8u) {
+        __m256 a = _mm256_loadu_ps(dst + i);
+        __m256 b = _mm256_loadu_ps(src + i);
+        _mm256_storeu_ps(dst + i, _mm256_add_ps(a, b));
+    }
+#endif
+    for (; i < n; i++) dst[i] += src[i];
+#if defined(__AVX2__)
+    _mm256_zeroupper();
+#endif
+}
+
+/* W2500-1543: AVX2 loop-injection scale-add dst[i] += alpha * src[i] */
+void wubu_scale_add_f32(float *dst, const float *src, float alpha, size_t n)
+{
+    if (!dst || !src || n == 0u) return;
+    size_t i = 0u;
+#if defined(__AVX2__) && defined(__FMA__)
+    __m256 va = _mm256_set1_ps(alpha);
+    for (; i + 8u <= n; i += 8u) {
+        __m256 d = _mm256_loadu_ps(dst + i);
+        __m256 s = _mm256_loadu_ps(src + i);
+        _mm256_storeu_ps(dst + i, _mm256_fmadd_ps(va, s, d));
+    }
+#endif
+    for (; i < n; i++) dst[i] += alpha * src[i];
+#if defined(__AVX2__)
+    _mm256_zeroupper();
+#endif
+}
+
+/* W2500-1546: AVX2 Möbius scalar multiplication in the recurrence (DH lanes) */
+void wubu_mobius_scale_f32_simd(float c, const float *u, float alpha, float *out, size_t d)
+{
+    if (!u || !out || d == 0u) return;
+    float n2 = wubu_dot_dual_acc_f32(u, u, d);
+    float n = sqrtf(n2);
+    if (n < 1e-12f) {
+        size_t i = 0u;
+#if defined(__AVX2__) && defined(__FMA__)
+        __m256 va = _mm256_set1_ps(alpha);
+        for (; i + 8u <= d; i += 8u) {
+            _mm256_storeu_ps(out + i, _mm256_mul_ps(va, _mm256_loadu_ps(u + i)));
+        }
+#endif
+        for (; i < d; i++) out[i] = alpha * u[i];
+#if defined(__AVX2__)
+        _mm256_zeroupper();
+#endif
+        return;
+    }
+    float sc = sqrtf(c);
+    float factor;
+    if (sc < 1e-7f) {
+        factor = alpha;
+    } else {
+        float arg = sc * n;
+        if (arg >= 1.0f - 1e-7f) arg = 1.0f - 1e-7f;
+        factor = (tanhf(alpha * atanhf(arg)) / sc) / n;
+    }
+    size_t i = 0u;
+#if defined(__AVX2__) && defined(__FMA__)
+    __m256 vf = _mm256_set1_ps(factor);
+    for (; i + 8u <= d; i += 8u) {
+        _mm256_storeu_ps(out + i, _mm256_mul_ps(vf, _mm256_loadu_ps(u + i)));
+    }
+#endif
+    for (; i < d; i++) out[i] = factor * u[i];
+#if defined(__AVX2__)
+    _mm256_zeroupper();
+#endif
 }

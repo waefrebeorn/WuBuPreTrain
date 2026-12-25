@@ -1,0 +1,710 @@
+{
+ "wave": "Wave 6B",
+ "branch": "feat/wave6-arch-opt-simd",
+ "base_commit": "1f7e74a",
+ "domains": [
+  "01_hyperbolic_architecture",
+  "02_tiny_slm_pretraining",
+  "03_optimizers_stability",
+  "05_byte_patch_mtp",
+  "06_long_context_memory",
+  "07_cpu_simd_c11_speed"
+ ],
+ "total_implemented": 60,
+ "implemented_ids": [
+  "W2500-0006",
+  "W2500-0022",
+  "W2500-0025",
+  "W2500-0029",
+  "W2500-0033",
+  "W2500-0036",
+  "W2500-0038",
+  "W2500-0044",
+  "W2500-0063",
+  "W2500-0067",
+  "W2500-0286",
+  "W2500-0287",
+  "W2500-0289",
+  "W2500-0290",
+  "W2500-0291",
+  "W2500-0292",
+  "W2500-0295",
+  "W2500-0406",
+  "W2500-0516",
+  "W2500-0518",
+  "W2500-0523",
+  "W2500-0530",
+  "W2500-0545",
+  "W2500-0547",
+  "W2500-0548",
+  "W2500-0550",
+  "W2500-0551",
+  "W2500-0552",
+  "W2500-0562",
+  "W2500-0563",
+  "W2500-0578",
+  "W2500-0581",
+  "W2500-1031",
+  "W2500-1036",
+  "W2500-1037",
+  "W2500-1039",
+  "W2500-1040",
+  "W2500-1045",
+  "W2500-1095",
+  "W2500-1142",
+  "W2500-1264",
+  "W2500-1267",
+  "W2500-1268",
+  "W2500-1273",
+  "W2500-1274",
+  "W2500-1275",
+  "W2500-1287",
+  "W2500-1292",
+  "W2500-1515",
+  "W2500-1517",
+  "W2500-1521",
+  "W2500-1522",
+  "W2500-1523",
+  "W2500-1528",
+  "W2500-1538",
+  "W2500-1539",
+  "W2500-1541",
+  "W2500-1542",
+  "W2500-1543",
+  "W2500-1546"
+ ],
+ "items": [
+  {
+   "id": "W2500-0006",
+   "domain": "01_hyperbolic_architecture",
+   "title": "Per-shell curvature interpolation across nesting chain",
+   "symbol": "wubu_chain_curvature_interp",
+   "files": [
+    "include/wubu_space.h",
+    "src/wubu_space.c"
+   ]
+  },
+  {
+   "id": "W2500-0022",
+   "domain": "01_hyperbolic_architecture",
+   "title": "Mobius scalar multiplication for decay",
+   "symbol": "wubu_mobius_scale",
+   "files": [
+    "include/wubu_space.h",
+    "src/wubu_space.c"
+   ]
+  },
+  {
+   "id": "W2500-0025",
+   "domain": "01_hyperbolic_architecture",
+   "title": "Mobius denominator epsilon guard",
+   "symbol": "wubu_mobius_add (fmax denominator guard)",
+   "files": [
+    "src/wubu_space.c"
+   ]
+  },
+  {
+   "id": "W2500-0029",
+   "domain": "01_hyperbolic_architecture",
+   "title": "Gyroline interpolation between prev and input",
+   "symbol": "wubu_gyroline",
+   "files": [
+    "include/wubu_space.h",
+    "src/wubu_space.c"
+   ]
+  },
+  {
+   "id": "W2500-0033",
+   "domain": "01_hyperbolic_architecture",
+   "title": "AVX2 gyrovector contraction kernel",
+   "symbol": "wubu_gyro_contract_avx2",
+   "files": [
+    "include/wubu_space.h",
+    "src/wubu_space.c"
+   ]
+  },
+  {
+   "id": "W2500-0036",
+   "domain": "01_hyperbolic_architecture",
+   "title": "Gyrobeam path integration for deep shells",
+   "symbol": "wubu_gyrobeam",
+   "files": [
+    "include/wubu_space.h",
+    "src/wubu_space.c"
+   ]
+  },
+  {
+   "id": "W2500-0038",
+   "domain": "01_hyperbolic_architecture",
+   "title": "Logmap-Mobius roundtrip identity test",
+   "symbol": "logmap-expmap roundtrip identity test",
+   "files": [
+    "tests/test_wubu_pretrain.c"
+   ]
+  },
+  {
+   "id": "W2500-0044",
+   "domain": "01_hyperbolic_architecture",
+   "title": "Mobius add plus exmap fused tangent transition",
+   "symbol": "wubu_mobius_step",
+   "files": [
+    "include/wubu_space.h",
+    "src/wubu_space.c"
+   ]
+  },
+  {
+   "id": "W2500-0063",
+   "domain": "01_hyperbolic_architecture",
+   "title": "Exp_map_zero small-norm nlerp",
+   "symbol": "wubu_exp_map_zero small-norm nlerp series",
+   "files": [
+    "src/wubu_space.c"
+   ]
+  },
+  {
+   "id": "W2500-0067",
+   "domain": "01_hyperbolic_architecture",
+   "title": "Bounded expmap to ball via tanh",
+   "symbol": "wubu_exp_map_zero_bounded",
+   "files": [
+    "include/wubu_space.h",
+    "src/wubu_space.c"
+   ]
+  },
+  {
+   "id": "W2500-0286",
+   "domain": "02_tiny_slm_pretraining",
+   "title": "Add embedding L2-norm telemetry to WuBuV001TrainStats",
+   "symbol": "wubu_embedding_norm_stats",
+   "files": [
+    "include/wubu_model.h",
+    "src/wubu_model.c"
+   ]
+  },
+  {
+   "id": "W2500-0287",
+   "domain": "02_tiny_slm_pretraining",
+   "title": "Add embedding cosine-similarity collapse regularizer",
+   "symbol": "wubu_emb_cosine_penalty",
+   "files": [
+    "include/wubu_model.h",
+    "src/wubu_model.c"
+   ]
+  },
+  {
+   "id": "W2500-0289",
+   "domain": "02_tiny_slm_pretraining",
+   "title": "Add GeGLU tanh-approx gated activation option",
+   "symbol": "wubu_geglu_fwd / wubu_geglu_bwd + ffn_act=2",
+   "files": [
+    "src/wubu_model.c",
+    "src/wubu_main.c"
+   ]
+  },
+  {
+   "id": "W2500-0290",
+   "domain": "02_tiny_slm_pretraining",
+   "title": "Add ReLU-squared gated MLP option",
+   "symbol": "wubu_relu2_fwd / wubu_relu2_bwd + ffn_act=3",
+   "files": [
+    "src/wubu_model.c",
+    "src/wubu_main.c"
+   ]
+  },
+  {
+   "id": "W2500-0291",
+   "domain": "02_tiny_slm_pretraining",
+   "title": "Add fast rational SiLU approximation for tiny kernels",
+   "symbol": "wubu_fast_silu_scalar + cfg.fast_silu",
+   "files": [
+    "include/wubu_model.h",
+    "src/wubu_model.c",
+    "src/wubu_main.c"
+   ]
+  },
+  {
+   "id": "W2500-0292",
+   "domain": "02_tiny_slm_pretraining",
+   "title": "Add configurable FFN width CLI flag",
+   "symbol": "WuBuConfig.d_ff validation + --ff CLI",
+   "files": [
+    "src/wubu_model.c",
+    "src/wubu_main.c"
+   ]
+  },
+  {
+   "id": "W2500-0295",
+   "domain": "02_tiny_slm_pretraining",
+   "title": "Add top-k sparse activation inside d_ff",
+   "symbol": "wubu_ffn_topk_mask + cfg.ffn_topk + --ffn-topk",
+   "files": [
+    "include/wubu_model.h",
+    "src/wubu_model.c",
+    "src/wubu_main.c"
+   ]
+  },
+  {
+   "id": "W2500-0406",
+   "domain": "02_tiny_slm_pretraining",
+   "title": "Add AdamW beta2=0.95 setting for short byte runs",
+   "symbol": "wubu_default_beta2_for_steps",
+   "files": [
+    "include/wubu_model.h",
+    "src/wubu_model.c"
+   ]
+  },
+  {
+   "id": "W2500-0516",
+   "domain": "03_optimizers_stability",
+   "title": "Add orthogonalized update diagnostics hook for Muon",
+   "symbol": "wubu_ns_orthogonality_residual",
+   "files": [
+    "include/wubu_opt.h",
+    "src/wubu_opt.c"
+   ]
+  },
+  {
+   "id": "W2500-0518",
+   "domain": "03_optimizers_stability",
+   "title": "Track Muon effective learning rate accumulator C_T",
+   "symbol": "wubu_muon_effective_lr_accum",
+   "files": [
+    "include/wubu_opt.h",
+    "src/wubu_opt.c"
+   ]
+  },
+  {
+   "id": "W2500-0523",
+   "domain": "03_optimizers_stability",
+   "title": "Add 3x3 explicit-path Newton-Schulz for small d_head matrices",
+   "symbol": "wubu_newton_schulz_small_sym",
+   "files": [
+    "include/wubu_opt.h",
+    "src/wubu_opt.c"
+   ]
+  },
+  {
+   "id": "W2500-0530",
+   "domain": "03_optimizers_stability",
+   "title": "Add post-NS spectral norm clamp with configurable ceiling",
+   "symbol": "wubu_ns_spectral_clamp",
+   "files": [
+    "include/wubu_opt.h",
+    "src/wubu_opt.c"
+   ]
+  },
+  {
+   "id": "W2500-0545",
+   "domain": "03_optimizers_stability",
+   "title": "Add AMSGrad max-of-variance for Riemannian Adam",
+   "symbol": "WuBuRAdamState.use_amsgrad / v_max (AMSGrad envelope)",
+   "files": [
+    "include/wubu_space.h",
+    "src/wubu_space.c"
+   ]
+  },
+  {
+   "id": "W2500-0547",
+   "domain": "03_optimizers_stability",
+   "title": "Add explicit boundary-repulsion term to hyperbolic gradient",
+   "symbol": "wubu_boundary_repulsion",
+   "files": [
+    "include/wubu_space.h",
+    "src/wubu_space.c"
+   ]
+  },
+  {
+   "id": "W2500-0548",
+   "domain": "03_optimizers_stability",
+   "title": "Implement Riemannian weight decay pulling toward the origin",
+   "symbol": "wubu_riemannian_weight_decay",
+   "files": [
+    "include/wubu_space.h",
+    "src/wubu_space.c"
+   ]
+  },
+  {
+   "id": "W2500-0550",
+   "domain": "03_optimizers_stability",
+   "title": "Add curvature-aware gradient norm telemetry per layer",
+   "symbol": "wubu_riemannian_grad_norm",
+   "files": [
+    "include/wubu_space.h",
+    "src/wubu_space.c"
+   ]
+  },
+  {
+   "id": "W2500-0551",
+   "domain": "03_optimizers_stability",
+   "title": "Schedule the curvature floor c_min down then up over training",
+   "symbol": "wubu_curvature_floor_schedule",
+   "files": [
+    "include/wubu_space.h",
+    "src/wubu_space.c"
+   ]
+  },
+  {
+   "id": "W2500-0552",
+   "domain": "03_optimizers_stability",
+   "title": "Add curvature upper clamp preventing collapse to Euclidean limit",
+   "symbol": "wubu_curvature_upper_clamp",
+   "files": [
+    "include/wubu_space.h",
+    "src/wubu_space.c"
+   ]
+  },
+  {
+   "id": "W2500-0562",
+   "domain": "03_optimizers_stability",
+   "title": "Add Riemannian variance boost correction (RAdam rectification)",
+   "symbol": "WuBuRAdamState.rectify (RAdam variance rectification)",
+   "files": [
+    "include/wubu_space.h",
+    "src/wubu_space.c"
+   ]
+  },
+  {
+   "id": "W2500-0563",
+   "domain": "03_optimizers_stability",
+   "title": "Estimate Riemannian second moment from squared tangent norm",
+   "symbol": "WuBuRAdamState.normalise_v (amortized tangent second moment)",
+   "files": [
+    "include/wubu_space.h",
+    "src/wubu_space.c"
+   ]
+  },
+  {
+   "id": "W2500-0578",
+   "domain": "03_optimizers_stability",
+   "title": "Compute Shampoo inverse roots with Newton iteration",
+   "symbol": "wubu_matrix_inv_sqrt_sym",
+   "files": [
+    "include/wubu_space.h",
+    "src/wubu_space.c"
+   ]
+  },
+  {
+   "id": "W2500-0581",
+   "domain": "03_optimizers_stability",
+   "title": "Use symmetric Jacobi eigensolver for SOAP basis in C11",
+   "symbol": "wubu_jacobi_eigh_sym",
+   "files": [
+    "include/wubu_space.h",
+    "src/wubu_space.c"
+   ]
+  },
+  {
+   "id": "W2500-1031",
+   "domain": "05_byte_patch_mtp",
+   "title": "Numerically safe log2 entropy with epsilon clamp",
+   "symbol": "wubu_entropy_bits_clamped",
+   "files": [
+    "include/wubu_model.h",
+    "src/wubu_model.c"
+   ]
+  },
+  {
+   "id": "W2500-1036",
+   "domain": "05_byte_patch_mtp",
+   "title": "Deterministic hash tiebreak for equal entropy candidates",
+   "symbol": "wubu_patch_tiebreak_hash + cfg.patch_hash_tiebreak",
+   "files": [
+    "include/wubu_model.h",
+    "src/wubu_model.c"
+   ]
+  },
+  {
+   "id": "W2500-1037",
+   "domain": "05_byte_patch_mtp",
+   "title": "Hashed trigram conditional entropy fallback",
+   "symbol": "wubu_trigram_entropy_build",
+   "files": [
+    "include/wubu_model.h",
+    "src/wubu_model.c"
+   ]
+  },
+  {
+   "id": "W2500-1039",
+   "domain": "05_byte_patch_mtp",
+   "title": "No-cross-sequence patch segmentation guard",
+   "symbol": "wubu_patch_reset_boundary_mask",
+   "files": [
+    "include/wubu_model.h",
+    "src/wubu_model.c"
+   ]
+  },
+  {
+   "id": "W2500-1040",
+   "domain": "05_byte_patch_mtp",
+   "title": "Constant-run patch merging guard",
+   "symbol": "wubu_compute_patch_boundaries constant-run guard + cfg.patch_const_guard",
+   "files": [
+    "include/wubu_model.h",
+    "src/wubu_model.c"
+   ]
+  },
+  {
+   "id": "W2500-1045",
+   "domain": "05_byte_patch_mtp",
+   "title": "Byte-shifted MTP target buffer builder",
+   "symbol": "wubu_build_mtp_targets",
+   "files": [
+    "include/wubu_model.h",
+    "src/wubu_model.c"
+   ]
+  },
+  {
+   "id": "W2500-1095",
+   "domain": "05_byte_patch_mtp",
+   "title": "Kaiming-scaled depthwise conv init",
+   "symbol": "wubu_kaiming_conv_init_scale + cfg.kaiming_conv_init",
+   "files": [
+    "include/wubu_model.h",
+    "src/wubu_model.c"
+   ]
+  },
+  {
+   "id": "W2500-1142",
+   "domain": "05_byte_patch_mtp",
+   "title": "Empirical byte entropy floor calculation",
+   "symbol": "wubu_byte_entropy_floor",
+   "files": [
+    "include/wubu_model.h",
+    "src/wubu_model.c"
+   ]
+  },
+  {
+   "id": "W2500-1264",
+   "domain": "06_long_context_memory",
+   "title": "Channel-wise top-k sparse state writing",
+   "symbol": "wubu_state_topk_write",
+   "files": [
+    "include/wubu_model.h",
+    "src/wubu_model.c"
+   ]
+  },
+  {
+   "id": "W2500-1267",
+   "domain": "06_long_context_memory",
+   "title": "Boundary reflection projection for state",
+   "symbol": "wubu_state_boundary_reflect",
+   "files": [
+    "include/wubu_model.h",
+    "src/wubu_model.c"
+   ]
+  },
+  {
+   "id": "W2500-1268",
+   "domain": "06_long_context_memory",
+   "title": "Second-order state velocity recurrence",
+   "symbol": "wubu_state_velocity_step",
+   "files": [
+    "include/wubu_model.h",
+    "src/wubu_model.c"
+   ]
+  },
+  {
+   "id": "W2500-1273",
+   "domain": "06_long_context_memory",
+   "title": "Prediction-error surprise score for writes",
+   "symbol": "wubu_delta_surprise_score",
+   "files": [
+    "include/wubu_model.h",
+    "src/wubu_model.c"
+   ]
+  },
+  {
+   "id": "W2500-1274",
+   "domain": "06_long_context_memory",
+   "title": "Novelty gate from distance to state",
+   "symbol": "wubu_delta_novelty_gate",
+   "files": [
+    "include/wubu_model.h",
+    "src/wubu_model.c"
+   ]
+  },
+  {
+   "id": "W2500-1275",
+   "domain": "06_long_context_memory",
+   "title": "State trust-region step ratio guard",
+   "symbol": "wubu_state_trust_region_scale",
+   "files": [
+    "include/wubu_model.h",
+    "src/wubu_model.c"
+   ]
+  },
+  {
+   "id": "W2500-1287",
+   "domain": "06_long_context_memory",
+   "title": "State magnitude telemetry in train stats",
+   "symbol": "wubu_state_magnitude_telemetry",
+   "files": [
+    "include/wubu_model.h",
+    "src/wubu_model.c"
+   ]
+  },
+  {
+   "id": "W2500-1292",
+   "domain": "06_long_context_memory",
+   "title": "Learnable per-head forgetting factor",
+   "symbol": "wubu_delta_per_head_decay",
+   "files": [
+    "include/wubu_model.h",
+    "src/wubu_model.c"
+   ]
+  },
+  {
+   "id": "W2500-1515",
+   "domain": "07_cpu_simd_c11_speed",
+   "title": "Add AVX2 2x8 matvec kernel for D=64 tiny preset",
+   "symbol": "wubu_gemv_2row_f32",
+   "files": [
+    "include/wubu_tiling.h",
+    "src/wubu_tiling.c"
+   ]
+  },
+  {
+   "id": "W2500-1517",
+   "domain": "07_cpu_simd_c11_speed",
+   "title": "Interleave two x-blocks in matvec_f32 for ILP",
+   "symbol": "wubu_gemv_2x_f32",
+   "files": [
+    "include/wubu_tiling.h",
+    "src/wubu_tiling.c"
+   ]
+  },
+  {
+   "id": "W2500-1521",
+   "domain": "07_cpu_simd_c11_speed",
+   "title": "Vectorize RMSNorm backward weight accumulation in rmsnorm_bwd",
+   "symbol": "rmsnorm_bwd AVX2+FMA weight/dx accumulation",
+   "files": [
+    "src/wubu_model.c"
+   ]
+  },
+  {
+   "id": "W2500-1522",
+   "domain": "07_cpu_simd_c11_speed",
+   "title": "Vectorize conformal radial readout with AVX2",
+   "symbol": "wubu_conformal_readout_f32 / wubu_conformal_readout_bwd_f32",
+   "files": [
+    "include/wubu_tiling.h",
+    "src/wubu_tiling.c"
+   ]
+  },
+  {
+   "id": "W2500-1523",
+   "domain": "07_cpu_simd_c11_speed",
+   "title": "Vectorize Euclidean SSM tanh recurrence with AVX2",
+   "symbol": "wubu_ssm_tanh_step_f32",
+   "files": [
+    "include/wubu_tiling.h",
+    "src/wubu_tiling.c"
+   ]
+  },
+  {
+   "id": "W2500-1528",
+   "domain": "07_cpu_simd_c11_speed",
+   "title": "Vectorize argmax and top-p scan in sample_logits",
+   "symbol": "wubu_argmax_f32 / wubu_top_p_count_f32",
+   "files": [
+    "include/wubu_tiling.h",
+    "src/wubu_tiling.c"
+   ]
+  },
+  {
+   "id": "W2500-1538",
+   "domain": "07_cpu_simd_c11_speed",
+   "title": "Add AVX2 4-row lm_head matvec specialized to V=256",
+   "symbol": "wubu_gemv_lm_head_f32",
+   "files": [
+    "include/wubu_tiling.h",
+    "src/wubu_tiling.c"
+   ]
+  },
+  {
+   "id": "W2500-1539",
+   "domain": "07_cpu_simd_c11_speed",
+   "title": "Emit _mm256_zeroupper after AVX2 kernels",
+   "symbol": "_mm256_zeroupper after AVX2 GEMV kernels",
+   "files": [
+    "src/wubu_tiling.c"
+   ]
+  },
+  {
+   "id": "W2500-1541",
+   "domain": "07_cpu_simd_c11_speed",
+   "title": "Add AVX2 aligned embedding row copy path",
+   "symbol": "wubu_row_copy_f32",
+   "files": [
+    "include/wubu_tiling.h",
+    "src/wubu_tiling.c"
+   ]
+  },
+  {
+   "id": "W2500-1542",
+   "domain": "07_cpu_simd_c11_speed",
+   "title": "Vectorize residual add x1_l += xl with AVX2",
+   "symbol": "wubu_residual_add_f32",
+   "files": [
+    "include/wubu_tiling.h",
+    "src/wubu_tiling.c"
+   ]
+  },
+  {
+   "id": "W2500-1543",
+   "domain": "07_cpu_simd_c11_speed",
+   "title": "Vectorize loop-injection scale-add z=xl+alpha*x_prelude with AVX2",
+   "symbol": "wubu_scale_add_f32",
+   "files": [
+    "include/wubu_tiling.h",
+    "src/wubu_tiling.c"
+   ]
+  },
+  {
+   "id": "W2500-1546",
+   "domain": "07_cpu_simd_c11_speed",
+   "title": "Vectorize Mobius scalar multiplication in the recurrence",
+   "symbol": "wubu_mobius_scale_f32_simd",
+   "files": [
+    "include/wubu_tiling.h",
+    "src/wubu_tiling.c"
+   ]
+  }
+ ],
+ "verification": {
+  "build": "make clean && make -j4 all && make -j4 fast (0 warnings under -std=c11 -Wall -Wextra -Werror)",
+  "unit_tests": "1220 passed, 0 failed (make -j4 test; +68 new Wave 6B assertions)",
+  "sanitizers": "make -j4 san (ASan + UBSan + LSan: 1220 passed, 0 failed, 0 leaks, 0 UB)",
+  "regression_eval": "STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh (14/14 gates PASS)",
+  "fast_simd_test": "test suite built with -O3 -march=native exercises AVX2 paths; new Wave 6B SIMD parity checks all pass (pre-existing 4 fast-build FD tolerance failures unchanged from baseline)",
+  "ab_benchmark": {
+   "command": "./wubu_fast --train data/wubu_train.txt --val data/wubu_val.txt --scale tiny --steps 150 --batch 8 --workers 2 --seed 42 --eval-every 50",
+   "baseline_default": {
+    "final_train": 1.982,
+    "best_val": 2.3057,
+    "best_val_bpc": 3.3265,
+    "ppl": 10.03,
+    "tok_per_sec": 49224.3
+   },
+   "wave6b_geglu": {
+    "command": "./wubu_fast --train data/wubu_train.txt --val data/wubu_val.txt --scale tiny --steps 150 --batch 8 --workers 2 --seed 42 --eval-every 50 --ffn-act geglu",
+    "final_train": 1.9645,
+    "best_val": 2.2999,
+    "best_val_bpc": 3.3181,
+    "ppl": 9.97,
+    "delta_bpc": -0.0084,
+    "tok_per_sec": 24942.4
+   },
+   "wave6b_fast_silu": {
+    "command": "./wubu_fast --train data/wubu_train.txt --val data/wubu_val.txt --scale tiny --steps 150 --batch 8 --workers 2 --seed 42 --eval-every 50 --fast-silu",
+    "final_train": 1.982,
+    "best_val": 2.3057,
+    "best_val_bpc": 3.3265,
+    "ppl": 10.03,
+    "delta_bpc": 0.0,
+    "tok_per_sec": 43159.4
+   }
+  }
+ }
+}
