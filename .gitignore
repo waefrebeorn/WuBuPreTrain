@@ -5,6 +5,8 @@ wubu
 wubu_fast
 test_wubu_pretrain
 test_wubu_pretrain_san
+test_plato_absorb
+test_plato_absorb_san
 *.o
 *.a
 *.d
