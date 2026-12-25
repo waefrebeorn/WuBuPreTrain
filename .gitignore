@@ -17,6 +17,7 @@ test_flex_train_san
 *.bin
 *.ckpt
 *.wubu
+*.journal
 .DS_Store
 
 # Downloaded benchmark datasets & corpus (reproducible via 'make data' / 'make corpus')
