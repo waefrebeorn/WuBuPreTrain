@@ -1360,10 +1360,10 @@ double wubu_absorb_infonce_grad(const WuBuAbsorbContrastCfg *cfg,
     if (grad_student) memset(grad_student, 0, n * (size_t)dim * sizeof(double));
 
     double *gp = (double *)malloc((size_t)dim * sizeof(double));
-    double *gn = (double *)malloc((size_t)dim * sizeof(double));
     double *nd = (double *)malloc((n_neg > 0u ? n_neg : 1u) * sizeof(double));
-    if (!gp || !gn || !nd) {
-        free(gp); free(gn); free(nd);
+    double *ngrads = (double *)malloc((n_neg > 0u ? n_neg : 1u) * (size_t)dim * sizeof(double));
+    if (!gp || !nd || !ngrads) {
+        free(gp); free(nd); free(ngrads);
         return -1.0;
     }
 
@@ -1372,13 +1372,14 @@ double wubu_absorb_infonce_grad(const WuBuAbsorbContrastCfg *cfg,
         const double *s = student_ball + i * dim;
         double dpos = dist_grad_raw(s, positive_ball + i * dim, dim,
                                     curvature, eps, gp);
-        if (!(dpos >= 0.0)) { free(gp); free(gn); free(nd); return -1.0; }
+        if (!(dpos >= 0.0)) { free(gp); free(nd); free(ngrads); return -1.0; }
         double lp = -dpos / T;
         double mx = lp;
         for (size_t j = 0u; j < n_neg; j++) {
             const double *neg = negative_ball + (i * n_neg + j) * dim;
+            double *gn = ngrads + j * (size_t)dim;
             double dn = dist_grad_raw(s, neg, dim, curvature, eps, gn);
-            if (!(dn >= 0.0)) { free(gp); free(gn); free(nd); return -1.0; }
+            if (!(dn >= 0.0)) { free(gp); free(nd); free(ngrads); return -1.0; }
             nd[j] = dn;
             double ln = -dn / T;
             if (ln > mx) mx = ln;
@@ -1398,22 +1399,18 @@ double wubu_absorb_infonce_grad(const WuBuAbsorbContrastCfg *cfg,
         }
 
         for (size_t j = 0u; j < n_neg; j++) {
-            const double *neg = negative_ball + (i * n_neg + j) * dim;
-            if (dist_grad_raw(s, neg, dim, curvature, eps, gn) < 0.0) {
-                free(gp); free(gn); free(nd);
-                return -1.0;
-            }
             if (g) {
                 double pneg = exp(-nd[j] / T - mx) / zsum;
                 double gneg = -invN * pneg / T;
+                const double *gn = ngrads + j * (size_t)dim;
                 for (uint32_t k = 0u; k < dim; k++) g[k] += gneg * gn[k];
             }
         }
     }
 
     free(gp);
-    free(gn);
     free(nd);
+    free(ngrads);
     total *= invN;
     if (!isfinite(total)) return -1.0;
     return total;

@@ -5,7 +5,6 @@
 #include <string.h>
 #include <time.h>
 
-#define C_MIN 0.05
 #define VOCAB_SIZE 36
 static const char VOCAB_CHARS[VOCAB_SIZE + 1] = "abcdefghijklmnopqrstuvwxyz .,?:!-';0";
 
@@ -266,8 +265,8 @@ typedef struct {
      *   m_bias   [H1]          (hyperbolic bias in B_{c1}^{H1}, updated via Riemannian Adam!)
      *   W_out    [D_out * H1]  (output tiled projection)
      *   b_out    [D_out]
-     *   alpha_c0 [1]           (learnable curvature raw param -> c0 = softplus(alpha_c0) + C_MIN)
-     *   alpha_c1 [1]           (learnable curvature raw param -> c1 = softplus(alpha_c1) + C_MIN)
+     *   alpha_c0 [1]           (learnable curvature raw param -> c0 = softplus(alpha_c0) + c_min)
+     *   alpha_c1 [1]           (learnable curvature raw param -> c1 = softplus(alpha_c1) + c_min)
      */
     size_t off_W_in, off_b_in, off_P_cayley, off_M_hyp, off_m_bias, off_W_out, off_b_out;
     size_t off_alpha_c0, off_alpha_c1;
@@ -284,6 +283,7 @@ typedef struct {
     /* Cached SO(H1) orthogonal rotation R = (I-A)(I+A)^{-1} */
     double *R_so;
 
+    double  c_min;                 /* configurable manifold curvature floor */
     WuBuRAdamState radam_mbias;
 } WuBuModelV2;
 
@@ -294,13 +294,16 @@ static void model_sync_caches(WuBuModelV2 *m)
     wubu_cayley_so_forward(&m->params[m->off_P_cayley], m->R_so, m->H1);
 }
 
-static int model_init(WuBuModelV2 *m, size_t D_in, size_t H0, size_t H1, size_t D_out, uint32_t seed)
+static int model_init(WuBuModelV2 *m, size_t D_in, size_t H0, size_t H1, size_t D_out,
+                      double c_min, uint32_t seed)
 {
+    if (!m || !(c_min > 0.0)) return -1;
     memset(m, 0, sizeof(*m));
     m->D_in  = D_in;
     m->H0    = H0;
     m->H1    = H1;
     m->D_out = D_out;
+    m->c_min = c_min;
 
     size_t off = 0;
     m->off_W_in     = off; off += H0 * D_in;
@@ -337,8 +340,8 @@ static int model_init(WuBuModelV2 *m, size_t D_in, size_t H0, size_t H1, size_t 
     for (size_t i = 0; i < D_out * H1; i++) m->params[m->off_W_out + i]    = rng_uniform(&rng, -sc_out, sc_out);
 
     /* Golden-ratio initial curvatures: c0 = phi^-1, c1 = 1.0 */
-    m->params[m->off_alpha_c0] = wubu_raw_from_curvature(wubu_golden_curvature(1), C_MIN);
-    m->params[m->off_alpha_c1] = wubu_raw_from_curvature(wubu_golden_curvature(2), C_MIN);
+    m->params[m->off_alpha_c0] = wubu_raw_from_curvature(wubu_golden_curvature(1), m->c_min);
+    m->params[m->off_alpha_c1] = wubu_raw_from_curvature(wubu_golden_curvature(2), m->c_min);
 
     model_sync_caches(m);
     return 0;
@@ -432,8 +435,8 @@ static void worker_eval_or_train(int rank, int active_workers, void *shared_ctx,
     double dR_acc[64 * 64];
     if (sh->compute_grads) memset(dR_acc, 0, m->H1 * m->H1 * sizeof(double));
 
-    double c0 = wubu_curvature_from_raw(m->params[m->off_alpha_c0], C_MIN);
-    double c1 = wubu_curvature_from_raw(m->params[m->off_alpha_c1], C_MIN);
+    double c0 = wubu_curvature_from_raw(m->params[m->off_alpha_c0], m->c_min);
+    double c1 = wubu_curvature_from_raw(m->params[m->off_alpha_c1], m->c_min);
     double s0 = 1.0 / sqrt(c0);
     double s1 = 1.0 / sqrt(c1);
     double ratio = s1 / s0; /* sqrt(c0 / c1) */
@@ -678,8 +681,8 @@ static void sample_shakespeare(const WuBuModelV2 *m, const WuBuTileConfig *tcfg,
     }
     float x[4 * VOCAB_SIZE], z0f[64], u1f[64], yf[VOCAB_SIZE];
     double z0[64], p0[64], p1_rot[64], p1_mv[64], p1[64], u1[64];
-    double c0 = wubu_curvature_from_raw(m->params[m->off_alpha_c0], C_MIN);
-    double c1 = wubu_curvature_from_raw(m->params[m->off_alpha_c1], C_MIN);
+    double c0 = wubu_curvature_from_raw(m->params[m->off_alpha_c0], m->c_min);
+    double c1 = wubu_curvature_from_raw(m->params[m->off_alpha_c1], m->c_min);
     WuBuBallShell sh0 = { m->H0, c0, 1.0 / sqrt(c0) };
     WuBuBallShell sh1 = { m->H1, c1, 1.0 / sqrt(c1) };
 
@@ -714,6 +717,7 @@ WuBuPretrainConfig wubu_pretrain_preset(WuBuSpaceKind space, WuBuComputeTier tie
     memset(&cfg, 0, sizeof(cfg));
     cfg.space      = space;
     cfg.tile_order = WUBU_TILE_Z_ORDER;
+    cfg.c_min      = 0.05;
     cfg.seed       = 20261224u;
 
     if (space == WUBU_SPACE_SHAKESPEARE) {
@@ -764,6 +768,7 @@ static double now_ms(void)
 int wubu_pretrain_run(const WuBuPretrainConfig *cfg, WuBuPretrainResult *res_out)
 {
     if (!cfg || !res_out || cfg->num_workers <= 0 || cfg->steps <= 0) return -1;
+    if (!(cfg->c_min > 0.0) || !isfinite(cfg->c_min)) return -1;
     memset(res_out, 0, sizeof(*res_out));
 
     WuBuDatasetV2 ds;
@@ -772,7 +777,7 @@ int wubu_pretrain_run(const WuBuPretrainConfig *cfg, WuBuPretrainResult *res_out
     size_t H0 = 24;
     size_t H1 = 24;
     WuBuModelV2 model;
-    if (model_init(&model, ds.D_in, H0, H1, ds.D_out, cfg->seed) != 0) {
+    if (model_init(&model, ds.D_in, H0, H1, ds.D_out, cfg->c_min, cfg->seed) != 0) {
         dataset_destroy(&ds);
         return -3;
     }
@@ -796,8 +801,8 @@ int wubu_pretrain_run(const WuBuPretrainConfig *cfg, WuBuPretrainResult *res_out
     WuBuHiveCtx hctx = { &hive, worker_eval_or_train, &sh, 0.0 };
     WuBuNestLevel hive_lvl = wubu_hive_nest_level(&hctx);
 
-    res_out->c0_init = wubu_curvature_from_raw(model.params[model.off_alpha_c0], C_MIN);
-    res_out->c1_init = wubu_curvature_from_raw(model.params[model.off_alpha_c1], C_MIN);
+    res_out->c0_init = wubu_curvature_from_raw(model.params[model.off_alpha_c0], model.c_min);
+    res_out->c1_init = wubu_curvature_from_raw(model.params[model.off_alpha_c1], model.c_min);
 
     double t0 = now_ms();
 
@@ -863,7 +868,7 @@ int wubu_pretrain_run(const WuBuPretrainConfig *cfg, WuBuPretrainResult *res_out
         }
 
         /* True Riemannian Adam (parallel transport + non-origin exp_x) for m_bias in B_{c1}^{H1} */
-        double c1_cur = wubu_curvature_from_raw(model.params[model.off_alpha_c1], C_MIN);
+        double c1_cur = wubu_curvature_from_raw(model.params[model.off_alpha_c1], model.c_min);
         wubu_radam_step(&model.radam_mbias, c1_cur,
                         &model.params[model.off_m_bias],
                         &hive.agg_grad[model.off_m_bias],
@@ -916,8 +921,8 @@ int wubu_pretrain_run(const WuBuPretrainConfig *cfg, WuBuPretrainResult *res_out
     res_out->shell1_r2_min           = s1_n ? s1_min : 0.0;
     res_out->shell1_r2_mean          = s1_n ? (s1_sum / (double)s1_n) : 0.0;
     res_out->shell1_r2_max           = s1_n ? s1_max : 0.0;
-    res_out->c0_final                = wubu_curvature_from_raw(model.params[model.off_alpha_c0], C_MIN);
-    res_out->c1_final                = wubu_curvature_from_raw(model.params[model.off_alpha_c1], C_MIN);
+    res_out->c0_final                = wubu_curvature_from_raw(model.params[model.off_alpha_c0], model.c_min);
+    res_out->c1_final                = wubu_curvature_from_raw(model.params[model.off_alpha_c1], model.c_min);
     res_out->so_orthog_err           = wubu_orthogonality_error(model.R_so, model.H1);
     res_out->elapsed_ms              = t1 - t0;
 

@@ -10,6 +10,11 @@ void wubu_holo_decompose(double g, int64_t *out_q, double *out_r)
     double qf = floor((g + WUBU_PI) / WUBU_2PI);
     int64_t q = (int64_t)qf;
     double r  = g - (double)q * WUBU_2PI;
+    /* Corridor is (-pi, pi]: the floor above lands exactly on -pi for odd multiples. */
+    if (r <= -WUBU_PI) {
+        r += WUBU_2PI;
+        q -= 1;
+    }
     if (out_q) *out_q = q;
     if (out_r) *out_r = r;
 }
@@ -292,7 +297,7 @@ int wubu_newton_schulz_polar_express(float *G, size_t rows, size_t cols, int ste
         double v = (double)G[i];
         norm2 += v * v;
     }
-    if (norm2 <= 1e-30) return 0;
+    if (!isfinite(norm2) || norm2 <= 1e-30) return 0;
 
     /* Polar Express scales initial X by 1 / (1.02 * ||G||_F + eps) for spectral-radius safety */
     const double inv_norm = 1.0 / (1.02 * sqrt(norm2) + (eps > 0.0 ? eps : 1e-7));

@@ -7513,6 +7513,203 @@ static void test_wave6b_core(void)
     }
 }
 
+static int sweep1_all_finite(const double *v, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        if (!isfinite(v[i])) return 0;
+    }
+    return 1;
+}
+
+static double sweep1_max_abs_diff(const double *a, const double *b, size_t n)
+{
+    double m = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        double d = fabs(a[i] - b[i]);
+        if (d > m) m = d;
+    }
+    return m;
+}
+
+static void test_sweep1_boundary_stability(void)
+{
+    printf("\n=== Sweep1: zero-curvature limit, boundary stability, large-dim heap paths ===\n");
+    const size_t d = 6u;
+    const double v[6] = { 0.31, -0.27, 0.42, -0.18, 0.11, 0.05 };
+    const double y[6] = { 0.12, 0.05, -0.09, 0.21, -0.03, 0.08 };
+    const double dy[6] = { 0.7, -0.3, 0.5, 0.2, -0.6, 0.4 };
+    double out[6], ref[6];
+
+    /* 1. Zero-curvature degeneracy must equal the Euclidean limit, never NaN. */
+    wubu_exp_map_zero(0.0, v, out, d);
+    CHECK(sweep1_all_finite(out, d) && sweep1_max_abs_diff(out, v, d) < 1e-15,
+          "zero-curvature exp_map_zero stays finite & equals identity");
+
+    wubu_log_map_zero(0.0, y, out, d);
+    CHECK(sweep1_all_finite(out, d) && sweep1_max_abs_diff(out, y, d) < 1e-15,
+          "zero-curvature log_map_zero stays finite & equals identity");
+
+    for (size_t i = 0; i < d; i++) ref[i] = v[i] + y[i];
+    wubu_exp_map_x(0.0, v, y, out, d);
+    CHECK(sweep1_all_finite(out, d) && sweep1_max_abs_diff(out, ref, d) < 1e-15,
+          "zero-curvature exp_map_x == x + v");
+
+    for (size_t i = 0; i < d; i++) ref[i] = y[i] - v[i];
+    wubu_log_map_x(0.0, v, y, out, d);
+    CHECK(sweep1_all_finite(out, d) && sweep1_max_abs_diff(out, ref, d) < 1e-15,
+          "zero-curvature log_map_x == y - x");
+
+    double ref_norm = 0.0;
+    for (size_t i = 0; i < d; i++) ref_norm += (v[i] - y[i]) * (v[i] - y[i]);
+    ref_norm = sqrt(ref_norm);
+    double edist0 = wubu_poincare_dist(0.0, v, y, d);
+    CHECK(isfinite(edist0) && fabs(edist0 - ref_norm) < 1e-14,
+          "zero-curvature poincare_dist == Euclidean (err=%.2e)", fabs(edist0 - ref_norm));
+
+    double M[36];
+    for (size_t i = 0; i < 36u; i++) M[i] = cos((double)i * 0.37) * 0.4;
+    for (size_t r = 0; r < d; r++) {
+        double s = 0.0;
+        for (size_t c = 0; c < d; c++) s += M[r * d + c] * v[c];
+        ref[r] = s;
+    }
+    wubu_mobius_matvec(0.0, M, v, out, d, d);
+    CHECK(sweep1_all_finite(out, d) && sweep1_max_abs_diff(out, ref, d) < 1e-15,
+          "zero-curvature mobius_matvec == M*x");
+
+    wubu_mobius_scale(0.0, v, 2.5, out, d);
+    for (size_t i = 0; i < d; i++) ref[i] = 2.5 * v[i];
+    CHECK(sweep1_max_abs_diff(out, ref, d) < 1e-15, "zero-curvature mobius_scale == alpha*u");
+
+    double dv_b[6], dc_b = 0.0;
+    wubu_exp_map_zero_bwd(0.0, v, dy, dv_b, &dc_b, d);
+    CHECK(sweep1_max_abs_diff(dv_b, dy, d) < 1e-15 && dc_b == 0.0,
+          "zero-curvature exp_map_zero_bwd == identity");
+    wubu_log_map_zero_bwd(0.0, y, dy, dv_b, &dc_b, d);
+    CHECK(sweep1_max_abs_diff(dv_b, dy, d) < 1e-15 && dc_b == 0.0,
+          "zero-curvature log_map_zero_bwd == identity");
+    double dx_b[6], dv_x[6];
+    wubu_exp_map_x_bwd(0.0, v, y, dy, dx_b, dv_x, &dc_b, d);
+    CHECK(sweep1_max_abs_diff(dx_b, dy, d) < 1e-15 &&
+          sweep1_max_abs_diff(dv_x, dy, d) < 1e-15 && dc_b == 0.0,
+          "zero-curvature exp_map_x_bwd has dx=dv=dy, dc=0");
+    double dM_b[36] = {0}, dx_mvb[6];
+    wubu_mobius_matvec_bwd(0.0, M, v, dy, dM_b, dx_mvb, &dc_b, d, d);
+    for (size_t r = 0; r < d; r++) {
+        ref[r] = 0.0;
+        for (size_t c = 0; c < d; c++) ref[r] += M[c * d + r] * dy[c];
+    }
+    CHECK(sweep1_max_abs_diff(dx_mvb, ref, d) < 1e-15 && dc_b == 0.0,
+          "zero-curvature mobius_matvec_bwd dx == M^T dy");
+
+    /* Negative curvature must never silently turn into NaN either. */
+    wubu_exp_map_zero(-0.5, v, out, d);
+    CHECK(sweep1_all_finite(out, d) && sweep1_max_abs_diff(out, v, d) < 1e-15,
+          "negative curvature exp_map_zero guards against NaN");
+
+    /* 2. Large dimension (d > 256) exercises heap allocations and stays exact. */
+    const size_t D = 300u;
+    double *vb = (double *)malloc(D * sizeof(double));
+    double *eb = (double *)malloc(D * sizeof(double));
+    double *lb = (double *)malloc(D * sizeof(double));
+    double *rb = (double *)malloc(D * sizeof(double));
+    double *mb = (double *)malloc(D * sizeof(double));
+    double *nb = (double *)malloc(D * sizeof(double));
+    if (!vb || !eb || !lb || !rb || !mb || !nb) {
+        free(vb); free(eb); free(lb); free(rb); free(mb); free(nb);
+        CHECK(0, "large-dim sweep1 scratch allocation");
+        return;
+    }
+    for (size_t i = 0; i < D; i++) {
+        vb[i] = 0.05 * sin((double)i * 0.13);
+        mb[i] = 0.05 * cos((double)i * 0.07);
+    }
+    wubu_exp_map_zero(0.1, vb, eb, D);
+    CHECK(sweep1_all_finite(eb, D) && wubu_ball_contains(0.1, eb, D),
+          "large-dim exp_map_zero stays inside ball");
+    wubu_log_map_zero(0.1, eb, lb, D);
+    CHECK(sweep1_max_abs_diff(lb, vb, D) < 1e-11,
+          "large-dim log(exp(v)) roundtrip (err=%.2e)", sweep1_max_abs_diff(lb, vb, D));
+    wubu_exp_map_x(0.1, eb, vb, rb, D);
+    wubu_log_map_x(0.1, eb, rb, lb, D);
+    CHECK(sweep1_max_abs_diff(lb, vb, D) < 1e-10,
+          "large-dim log_x(exp_x(v)) roundtrip (err=%.2e)", sweep1_max_abs_diff(lb, vb, D));
+
+    /* mobius_add heap path vs direct formula */
+    double uu = 0.0, vv = 0.0, uv = 0.0;
+    for (size_t i = 0; i < D; i++) {
+        uu += eb[i] * eb[i];
+        vv += mb[i] * mb[i];
+        uv += eb[i] * mb[i];
+    }
+    double A = 1.0 + 2.0 * 0.1 * uv + 0.1 * vv;
+    double B = 1.0 - 0.1 * uu;
+    double Dn = 1.0 + 2.0 * 0.1 * uv + 0.1 * 0.1 * uu * vv;
+    wubu_mobius_add(0.1, eb, mb, nb, D);
+    double emob = 0.0;
+    for (size_t i = 0; i < D; i++) {
+        double r = (A * eb[i] + B * mb[i]) / Dn;
+        double err = fabs(nb[i] - r);
+        if (err > emob) emob = err;
+    }
+    CHECK(emob < 1e-12, "large-dim mobius_add heap path parity err=%.2e", emob);
+    CHECK(fabs(wubu_poincare_dist(0.1, eb, eb, D)) < 1e-12 &&
+          fabs(wubu_poincare_dist(0.1, eb, mb, D) -
+               wubu_poincare_dist(0.1, mb, eb, D)) < 1e-12,
+          "large-dim poincare_dist zero & symmetric");
+    free(vb); free(eb); free(lb); free(rb); free(mb); free(nb);
+
+    /* 3. Near-boundary points must stay finite (no NaN blowup at ||x|| -> 1/sqrt(c)). */
+    const double c = 1.0;
+    double xbnd[6], tbnd[6];
+    double un = 1.0 / sqrt((double)d);
+    for (size_t i = 0; i < d; i++) xbnd[i] = 0.999999 * un * ((i & 1u) ? -1.0 : 1.0);
+    wubu_log_map_zero(c, xbnd, tbnd, d);
+    wubu_exp_map_zero(c, tbnd, out, d);
+    CHECK(sweep1_all_finite(tbnd, d) && sweep1_all_finite(out, d) &&
+          sweep1_max_abs_diff(out, xbnd, d) < 1e-6,
+          "boundary log/exp roundtrip finite (||t||^2=%.3e, err=%.2e)",
+          wubu_vec_norm_sq(tbnd, d), sweep1_max_abs_diff(out, xbnd, d));
+    double dbnd = wubu_poincare_dist(c, xbnd, v, d);
+    CHECK(isfinite(dbnd) && dbnd > 0.0, "boundary poincare_dist finite (%.4f)", dbnd);
+    wubu_ball_project(c, xbnd, d, 1e-6);
+    CHECK(wubu_ball_contains(c, xbnd, d), "ball_project pulls boundary point inside");
+    double bigv[6] = { 5.0, -4.0, 3.0, -2.0, 1.0, 0.5 };
+    wubu_gyro_norm_clip(c, 0.8, bigv, out, d);
+    CHECK(wubu_ball_contains(c, out, d) && c * wubu_vec_norm_sq(out, d) <= 0.64 + 1e-12,
+          "gyro_norm_clip enforces r_max^2 bound");
+
+    /* 4. Holographic gradient corridor is exactly (-pi, pi] at the boundaries. */
+    int64_t hq = 0;
+    double hr = 0.0;
+    wubu_holo_decompose(WUBU_PI, &hq, &hr);
+    CHECK(hq == 0 && fabs(hr - WUBU_PI) < 1e-15,
+          "holo_decompose(pi) maps to q=0, r=pi");
+    wubu_holo_decompose(-WUBU_PI, &hq, &hr);
+    CHECK(hq == -1 && fabs(hr - WUBU_PI) < 1e-15,
+          "holo_decompose(-pi) maps to q=-1, r=pi");
+    wubu_holo_decompose(3.0 * WUBU_PI, &hq, &hr);
+    CHECK(fabs(((double)hq * WUBU_2PI + hr) - 3.0 * WUBU_PI) < 1e-12 &&
+          hr > -WUBU_PI && hr <= WUBU_PI,
+          "holo_decompose(3pi) conserves sum in (-pi, pi]");
+    WuBuHoloGrad hg;
+    wubu_holo_zero(&hg, 1);
+    double hsum = 0.0;
+    double hvals[6] = { WUBU_PI, -WUBU_PI, WUBU_2PI, -3.0 * WUBU_PI, 0.25, -0.5 };
+    for (int i = 0; i < 6; i++) { wubu_holo_add(&hg, hvals[i]); hsum += hvals[i]; }
+    CHECK(fabs(wubu_holo_reconstruct(&hg) - hsum) < 1e-11 &&
+          hg.r > -WUBU_PI && hg.r <= WUBU_PI,
+          "holo_add boundary sequence conserves sum and stays in (-pi, pi]");
+
+    /* 5. NaN injection must degrade safely instead of propagating. */
+    float badG[9];
+    for (int i = 0; i < 9; i++) badG[i] = NAN;
+    int nsrc = wubu_newton_schulz5(badG, 3u, 3u, 5, 3.4445, -4.7750, 2.0315, 1e-7);
+    CHECK(nsrc == 0, "newton_schulz5 rejects NaN input safely (rc=%d)", nsrc);
+    int nsp = wubu_newton_schulz_polar_express(badG, 3u, 3u, 5, 1e-7);
+    CHECK(nsp == 0, "newton_schulz_polar_express rejects NaN input safely (rc=%d)", nsp);
+}
+
 int main(void)
 {
     test_level0_register();
@@ -7545,6 +7742,7 @@ int main(void)
     test_wave6c_infra();
     test_wave6a_omni_expansion();
     test_wave6b_core();
+    test_sweep1_boundary_stability();
 
     printf("\n=== WuBuPreTrain + WuBu Test Summary: %d passed, %d failed ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

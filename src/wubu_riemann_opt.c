@@ -1410,15 +1410,15 @@ int wubu_riem_line_search(double c, const double *x, const double *dir, size_t d
     if (!isfinite(f0)) return -3;
     double *cand = (double *)malloc(d * sizeof(double));
     if (!cand) return -4;
+    double *pt = (double *)malloc(d * sizeof(double));
+    if (!pt) {
+        free(cand);
+        return -4;
+    }
     double step = init_step;
     int rc = 1;
     for (int it = 0; it < max_iters; it++) {
         for (size_t i = 0; i < d; i++) cand[i] = step * dir[i];
-        double *pt = (double *)malloc(d * sizeof(double));
-        if (!pt) {
-            free(cand);
-            return -4;
-        }
         wubu_riem_exp_map(c, x, cand, pt, d);
         wubu_riem_project(c, pt, d, 1e-12);
         double fnew = f(pt, d, ctx);
@@ -1426,13 +1426,12 @@ int wubu_riem_line_search(double c, const double *x, const double *dir, size_t d
             if (out_x) memcpy(out_x, pt, d * sizeof(double));
             if (out_step) *out_step = step;
             if (out_f) *out_f = fnew;
-            free(pt);
             rc = 0;
             break;
         }
-        free(pt);
         step *= shrink;
     }
+    free(pt);
     free(cand);
     return rc;
 }

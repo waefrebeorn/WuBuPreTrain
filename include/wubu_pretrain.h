@@ -48,6 +48,7 @@ typedef struct {
     bool          elastic_hive_test;     /* If true, drop & rejoin a worker mid-training */
     int           steps;
     double        learning_rate;
+    double        c_min;                 /* Curvature floor added to learnable softplus(params) */
     uint32_t      seed;
 } WuBuPretrainConfig;
 

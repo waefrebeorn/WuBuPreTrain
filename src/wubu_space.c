@@ -86,6 +86,7 @@ double wubu_conformal_factor(double c, const double *x, size_t d)
 
 void wubu_ball_project(double c, double *x, size_t d, double eps)
 {
+    if (!x || d == 0u || !(c > 0.0)) return;
     double nsq = wubu_vec_norm_sq(x, d);
     double max_norm = (1.0 - eps) / sqrt(c);
     double max_nsq  = max_norm * max_norm;
@@ -283,6 +284,11 @@ void wubu_thomas_gyration(double c, const double *u, const double *v, const doub
 
 void wubu_exp_map_zero(double c, const double *v, double *out, size_t d)
 {
+    if (!(c > 0.0)) {
+        if (!v || !out) return;
+        memcpy(out, v, d * sizeof(double));
+        return;
+    }
     double sc = sqrt(c);
     double n2 = wubu_vec_norm_sq(v, d);
     double n  = sqrt(n2);
@@ -315,6 +321,11 @@ void wubu_exp_map_zero(double c, const double *v, double *out, size_t d)
 
 void wubu_log_map_zero(double c, const double *y, double *out, size_t d)
 {
+    if (!(c > 0.0)) {
+        if (!y || !out) return;
+        memcpy(out, y, d * sizeof(double));
+        return;
+    }
     double sc = sqrt(c);
     double n  = sqrt(wubu_vec_norm_sq(y, d));
     if (n < 1e-12) {
@@ -342,6 +353,10 @@ void wubu_log_map_zero(double c, const double *y, double *out, size_t d)
 /* Exact non-origin exp_x^c(v) = x (+)_c ( tanh(sqrt(c) * lambda_x * ||v|| / 2) * v / (sqrt(c) * ||v||) ) */
 void wubu_exp_map_x(double c, const double *x, const double *v, double *out, size_t d)
 {
+    if (!(c > 0.0)) {
+        for (size_t i = 0; i < d; i++) out[i] = x[i] + v[i];
+        return;
+    }
     double sc = sqrt(c);
     double nv = sqrt(wubu_vec_norm_sq(v, d));
     if (nv < 1e-12) {
@@ -362,6 +377,10 @@ void wubu_exp_map_x(double c, const double *x, const double *v, double *out, siz
  * where u = (-x) (+)_c y */
 void wubu_log_map_x(double c, const double *x, const double *y, double *out, size_t d)
 {
+    if (!(c > 0.0)) {
+        for (size_t i = 0; i < d; i++) out[i] = y[i] - x[i];
+        return;
+    }
     double stack_nx[256] = {0}, stack_u[256] = {0};
     double *neg_x = (d <= 256u) ? stack_nx : (double *)malloc(d * sizeof(double));
     double *u     = (d <= 256u) ? stack_u  : (double *)malloc(d * sizeof(double));
@@ -407,13 +426,14 @@ void wubu_parallel_transport(double c, const double *x, const double *y, const d
 
 double wubu_poincare_dist(double c, const double *x, const double *y, size_t d)
 {
-    double xx = wubu_vec_norm_sq(x, d);
-    double yy = wubu_vec_norm_sq(y, d);
     double diff_sq = 0.0;
     for (size_t i = 0; i < d; i++) {
         double di = x[i] - y[i];
         diff_sq += di * di;
     }
+    if (!(c > 0.0)) return sqrt(diff_sq);
+    double xx = wubu_vec_norm_sq(x, d);
+    double yy = wubu_vec_norm_sq(y, d);
     double d1 = 1.0 - c * xx;
     double d2 = 1.0 - c * yy;
     if (d1 < 1e-12) d1 = 1e-12;
@@ -480,6 +500,12 @@ void wubu_mobius_matvec(double c, const double *M, const double *x, double *out,
         z[r] = sum;
     }
 
+    if (!(c > 0.0)) {
+        memcpy(out, z, out_d * sizeof(double));
+        if (z != stack_z) free(z);
+        return;
+    }
+
     double sc = sqrt(c);
     double nx = sqrt(wubu_vec_norm_sq(x, in_d));
     double nz = sqrt(wubu_vec_norm_sq(z, out_d));
@@ -533,6 +559,11 @@ void wubu_shell_transition(const WuBuBallShell *from,
 void wubu_exp_map_zero_bwd(double c, const double *v, const double *dy,
                            double *dv_out, double *dc_out, size_t d)
 {
+    if (!(c > 0.0)) {
+        memcpy(dv_out, dy, d * sizeof(double));
+        if (dc_out) *dc_out = 0.0;
+        return;
+    }
     double sc = sqrt(c);
     double r  = sqrt(wubu_vec_norm_sq(v, d));
     if (r < 1e-8) {
@@ -557,6 +588,11 @@ void wubu_exp_map_zero_bwd(double c, const double *v, const double *dy,
 void wubu_log_map_zero_bwd(double c, const double *y, const double *dv,
                            double *dy_out, double *dc_out, size_t d)
 {
+    if (!(c > 0.0)) {
+        memcpy(dy_out, dv, d * sizeof(double));
+        if (dc_out) *dc_out = 0.0;
+        return;
+    }
     double sc = sqrt(c);
     double r  = sqrt(wubu_vec_norm_sq(y, d));
     if (r < 1e-8) {
@@ -582,6 +618,14 @@ void wubu_log_map_zero_bwd(double c, const double *y, const double *dv,
 void wubu_exp_map_x_bwd(double c, const double *x, const double *v, const double *dy,
                         double *dx_out, double *dv_out, double *dc_out, size_t d)
 {
+    if (!(c > 0.0)) {
+        for (size_t i = 0; i < d; i++) {
+            dx_out[i] = dy[i];
+            dv_out[i] = dy[i];
+        }
+        if (dc_out) *dc_out = 0.0;
+        return;
+    }
     double sc = sqrt(c);
     double nv = sqrt(wubu_vec_norm_sq(v, d));
     if (nv < 1e-12) {
@@ -693,6 +737,20 @@ void wubu_mobius_matvec_bwd(double c, const double *M, const double *x, const do
         const double *row = &M[r * in_d];
         for (size_t j = 0; j < in_d; j++) sum += row[j] * x[j];
         z[r] = sum;
+    }
+
+    if (!(c > 0.0)) {
+        if (dx_out) memset(dx_out, 0, in_d * sizeof(double));
+        for (size_t r = 0; r < out_d; r++) {
+            for (size_t j = 0; j < in_d; j++) {
+                if (dM_acc) dM_acc[r * in_d + j] += dy[r] * x[j];
+                if (dx_out) dx_out[j] += M[r * in_d + j] * dy[r];
+            }
+        }
+        if (dc_out) *dc_out = 0.0;
+        if (z != stack_z) free(z);
+        if (dz != stack_dz) free(dz);
+        return;
     }
 
     double sc = sqrt(c);
@@ -1579,6 +1637,10 @@ void wubu_mobius_scale(double c, const double *u, double alpha, double *out, siz
         memcpy(out, u, d * sizeof(double));
         return;
     }
+    if (!(c > 0.0)) {
+        for (size_t i = 0; i < d; i++) out[i] = alpha * u[i];
+        return;
+    }
     double sc = sqrt(c);
     if (sc < 1e-12) {
         for (size_t i = 0; i < d; i++) out[i] = alpha * u[i];
@@ -1667,6 +1729,10 @@ void wubu_gyro_contract_avx2(const float *u, const float *v, size_t d,
 void wubu_exp_map_zero_bounded(double c, const double *v, double *out, size_t d)
 {
     if (!v || !out || d == 0u) return;
+    if (!(c > 0.0)) {
+        memcpy(out, v, d * sizeof(double));
+        return;
+    }
     double sc = sqrt(c);
     double n = sqrt(wubu_vec_norm_sq(v, d));
     if (sc < 1e-12) {
