@@ -95,6 +95,69 @@ static void apply_attn_overrides(WuBuConfig *cfg, const WuBuAttnOverrides *o)
     if (o->has_nest_decay) cfg->attn_nest_decay   = o->nest_decay;
 }
 
+typedef struct {
+    int has_loop_curv_exp;    float    loop_curv_exp;
+    int has_conf_readout_exp; float    conf_readout_exp;
+    int has_curv_delta_res;
+    int has_gyro_norm_clip;   float    gyro_norm_clip;
+    int has_loop_exp_inject;
+    int has_loop_early_eps;   float    loop_early_eps;
+    int has_share_every2;
+    int has_lm_rank;          uint32_t lm_rank;
+    int has_loop_attn_res;
+    int has_loop_emb_inject;  float    loop_emb_inject;
+    int has_emb_unit_norm;
+    int has_bigram_emb;
+    int has_attn_diff;
+    int has_patch_causal_ent;
+    int has_patch_ent_ema;    float    patch_ent_ema;
+    int has_patch_max_len;    uint32_t patch_max_len;
+    int has_patch_min_len;    uint32_t patch_min_len;
+    int has_patch_utf8_align;
+    int has_patch_ws_bias;    float    patch_ws_bias;
+    int has_patch_attn_pool;
+    int has_mtp_seq;
+    int has_mtp_depth_decay;  float    mtp_depth_decay;
+} WuBuWave3Overrides;
+
+static bool any_wave3_override(const WuBuWave3Overrides *o)
+{
+    return o->has_loop_curv_exp || o->has_conf_readout_exp || o->has_curv_delta_res ||
+           o->has_gyro_norm_clip || o->has_loop_exp_inject || o->has_loop_early_eps ||
+           o->has_share_every2 || o->has_lm_rank || o->has_loop_attn_res ||
+           o->has_loop_emb_inject || o->has_emb_unit_norm || o->has_bigram_emb ||
+           o->has_attn_diff || o->has_patch_causal_ent || o->has_patch_ent_ema ||
+           o->has_patch_max_len || o->has_patch_min_len || o->has_patch_utf8_align ||
+           o->has_patch_ws_bias || o->has_patch_attn_pool || o->has_mtp_seq ||
+           o->has_mtp_depth_decay;
+}
+
+static void apply_wave3_overrides(WuBuConfig *cfg, const WuBuWave3Overrides *o)
+{
+    if (o->has_loop_curv_exp)    cfg->loop_curv_exp    = o->loop_curv_exp;
+    if (o->has_conf_readout_exp) cfg->conf_readout_exp = o->conf_readout_exp;
+    if (o->has_curv_delta_res)   cfg->curv_delta_res   = 1u;
+    if (o->has_gyro_norm_clip)   cfg->gyro_norm_clip   = o->gyro_norm_clip;
+    if (o->has_loop_exp_inject)  cfg->loop_exp_inject  = 1u;
+    if (o->has_loop_early_eps)   cfg->loop_early_eps   = o->loop_early_eps;
+    if (o->has_share_every2)     cfg->share_every2     = 1u;
+    if (o->has_lm_rank)          cfg->lm_rank          = o->lm_rank;
+    if (o->has_loop_attn_res)    cfg->loop_attn_res    = 1u;
+    if (o->has_loop_emb_inject)  cfg->loop_emb_inject  = o->loop_emb_inject;
+    if (o->has_emb_unit_norm)    cfg->emb_unit_norm    = 1u;
+    if (o->has_bigram_emb)       cfg->bigram_emb       = 1u;
+    if (o->has_attn_diff)        cfg->attn_diff        = 1u;
+    if (o->has_patch_causal_ent) cfg->patch_causal_ent = 1u;
+    if (o->has_patch_ent_ema)    cfg->patch_ent_ema    = o->patch_ent_ema;
+    if (o->has_patch_max_len)    cfg->patch_max_len    = o->patch_max_len;
+    if (o->has_patch_min_len)    cfg->patch_min_len    = o->patch_min_len;
+    if (o->has_patch_utf8_align) cfg->patch_utf8_align = 1u;
+    if (o->has_patch_ws_bias)    cfg->patch_ws_bias    = o->patch_ws_bias;
+    if (o->has_patch_attn_pool)  cfg->patch_attn_pool  = 1u;
+    if (o->has_mtp_seq)          cfg->mtp_seq          = 1u;
+    if (o->has_mtp_depth_decay)  cfg->mtp_depth_decay  = o->mtp_depth_decay;
+}
+
 static int load_model_with_attn(WuBuModel *m, const char *path, const WuBuAttnOverrides *ao)
 {
     if (!any_attn_override(ao)) return wubu_load(m, path);
@@ -391,6 +454,12 @@ static void print_usage(const char *prog)
            "             [--grad-accum N] [--schedule cosine|wsd|1sqrt] [--wsd-decay-frac F]\n"
            "             [--rope-base F] [--rope-scale F] [--rope-yarn-scale S] [--rope-yarn-orig-ctx N]\n"
            "             [--delta-state-clip F] [--doc-reset-byte B]\n"
+           "             [--loop-curv-exp F] [--conf-readout-exp F] [--curv-delta-res] [--gyro-norm-clip F]\n"
+           "             [--loop-exp-inject] [--loop-early-eps F] [--share-every2] [--lm-rank R]\n"
+           "             [--loop-attn-res] [--loop-emb-inject F] [--emb-unit-norm] [--bigram-emb] [--attn-diff]\n"
+           "             [--patch-causal-ent] [--patch-ent-ema F] [--patch-max-len N] [--patch-min-len N]\n"
+           "             [--patch-utf8-align] [--patch-ws-bias F] [--patch-attn-pool]\n"
+           "             [--mtp-seq] [--mtp-depth-decay F] [--mtp-warmup N]\n"
            "             [--dist-rank R] [--dist-world W] [--dist-master HOST] [--dist-port P]\n"
            "             [--resume <in.wubu>] [--save <out.wubu>] [--save-opt] [--live-probes]\n", prog);
     printf("  Stream: python3 scripts/stream_parquet.py | %s --stream-stdin [--ring-kb 256]\n"
@@ -398,7 +467,7 @@ static void print_usage(const char *prog)
            "             [--loops K] [--stoch-loops] [--contrastive-loop gamma]\n", prog);
     printf("  Eval:   %s --eval <ckpt.wubu> [--val <val.txt>] [--val-domains name:path,...] [--loops K]\n", prog);
     printf("  LogP:   %s --eval-logprobs <ckpt.wubu> [--stdin-jsonl] [--loops K]\n", prog);
-    printf("  Infer:  %s --load <ckpt.wubu> --prompt \"...\" [--tokens N] [--temp T] [--top-p P] [--seed S]\n"
+    printf("  Infer:  %s --load <ckpt.wubu> --prompt \"...\" [--tokens N] [--temp T] [--top-p P] [--seed S] [--spec-mtp]\n"
            "             [--loops K] [--contrastive-loop gamma]\n", prog);
     printf("  Live:   %s --load <ckpt.wubu> --live [--adapt-steps 3] [--adapt-lr 1e-3] [--save <out.wubu>]\n"
            "             [--loops K] [--contrastive-loop gamma]\n", prog);
@@ -501,6 +570,10 @@ int main(int argc, char **argv)
     bool   muon_rms_match     = false;
     uint32_t mup_base_width   = 0u;
     double curv_lr_scale      = 1.0;
+    WuBuWave3Overrides w3;
+    memset(&w3, 0, sizeof(w3));
+    bool   spec_mtp         = false;
+    int    mtp_warmup_steps = 0;
 
     int    has_attn_window     = 0;
     int    has_attn_c_init     = 0;
@@ -735,6 +808,55 @@ int main(int argc, char **argv)
             curv_lr_scale = atof(argv[++i]);
             if (curv_lr_scale <= 0.0) curv_lr_scale = 1.0;
         }
+        else if (strcmp(argv[i], "--loop-curv-exp") == 0 && i + 1 < argc) {
+            w3.loop_curv_exp = (float)atof(argv[++i]); w3.has_loop_curv_exp = 1;
+        }
+        else if (strcmp(argv[i], "--conf-readout-exp") == 0 && i + 1 < argc) {
+            w3.conf_readout_exp = (float)atof(argv[++i]); w3.has_conf_readout_exp = 1;
+        }
+        else if (strcmp(argv[i], "--curv-delta-res") == 0)        w3.has_curv_delta_res = 1;
+        else if (strcmp(argv[i], "--gyro-norm-clip") == 0 && i + 1 < argc) {
+            w3.gyro_norm_clip = (float)atof(argv[++i]); w3.has_gyro_norm_clip = 1;
+        }
+        else if (strcmp(argv[i], "--loop-exp-inject") == 0)       w3.has_loop_exp_inject = 1;
+        else if (strcmp(argv[i], "--loop-early-eps") == 0 && i + 1 < argc) {
+            w3.loop_early_eps = (float)atof(argv[++i]); w3.has_loop_early_eps = 1;
+        }
+        else if (strcmp(argv[i], "--share-every2") == 0)          w3.has_share_every2 = 1;
+        else if (strcmp(argv[i], "--lm-rank") == 0 && i + 1 < argc) {
+            int r = atoi(argv[++i]); w3.lm_rank = (r > 0) ? (uint32_t)r : 0u; w3.has_lm_rank = 1;
+        }
+        else if (strcmp(argv[i], "--loop-attn-res") == 0)         w3.has_loop_attn_res = 1;
+        else if (strcmp(argv[i], "--loop-emb-inject") == 0 && i + 1 < argc) {
+            w3.loop_emb_inject = (float)atof(argv[++i]); w3.has_loop_emb_inject = 1;
+        }
+        else if (strcmp(argv[i], "--emb-unit-norm") == 0)         w3.has_emb_unit_norm = 1;
+        else if (strcmp(argv[i], "--bigram-emb") == 0)            w3.has_bigram_emb = 1;
+        else if (strcmp(argv[i], "--attn-diff") == 0)             w3.has_attn_diff = 1;
+        else if (strcmp(argv[i], "--patch-causal-ent") == 0)      w3.has_patch_causal_ent = 1;
+        else if (strcmp(argv[i], "--patch-ent-ema") == 0 && i + 1 < argc) {
+            w3.patch_ent_ema = (float)atof(argv[++i]); w3.has_patch_ent_ema = 1;
+        }
+        else if (strcmp(argv[i], "--patch-max-len") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]); w3.patch_max_len = (v > 0) ? (uint32_t)v : 0u; w3.has_patch_max_len = 1;
+        }
+        else if (strcmp(argv[i], "--patch-min-len") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]); w3.patch_min_len = (v > 0) ? (uint32_t)v : 0u; w3.has_patch_min_len = 1;
+        }
+        else if (strcmp(argv[i], "--patch-utf8-align") == 0)      w3.has_patch_utf8_align = 1;
+        else if (strcmp(argv[i], "--patch-ws-bias") == 0 && i + 1 < argc) {
+            w3.patch_ws_bias = (float)atof(argv[++i]); w3.has_patch_ws_bias = 1;
+        }
+        else if (strcmp(argv[i], "--patch-attn-pool") == 0)       w3.has_patch_attn_pool = 1;
+        else if (strcmp(argv[i], "--mtp-seq") == 0)               w3.has_mtp_seq = 1;
+        else if (strcmp(argv[i], "--mtp-depth-decay") == 0 && i + 1 < argc) {
+            w3.mtp_depth_decay = (float)atof(argv[++i]); w3.has_mtp_depth_decay = 1;
+        }
+        else if (strcmp(argv[i], "--mtp-warmup") == 0 && i + 1 < argc) {
+            mtp_warmup_steps = atoi(argv[++i]);
+            if (mtp_warmup_steps < 0) mtp_warmup_steps = 0;
+        }
+        else if (strcmp(argv[i], "--spec-mtp") == 0)              spec_mtp = true;
         else if (strcmp(argv[i], "--rope-yarn-scale") == 0 && i + 1 < argc) {
             rope_yarn_scale = atof(argv[++i]);
             has_yarn_scale = true;
@@ -840,7 +962,8 @@ int main(int argc, char **argv)
             if (has_doc_reset_byte) m.cfg.doc_reset_byte = doc_reset_byte;
             if (has_mtp_steps || has_mtp_weight || has_patch_size || has_patch_entropy || delta_mem || has_delta_rank || has_delta_beta ||
                 per_head_curv || adaptive_tangent_beta || orth_inject || has_res_init_scale || attn_qk_norm || has_attn_score_softcap ||
-                head_gate || value_res || res_scale || tie_embeddings || has_ffn_act || mtp_tie_head || patch_local_rec) {
+                head_gate || value_res || res_scale || tie_embeddings || has_ffn_act || mtp_tie_head || patch_local_rec ||
+                any_wave3_override(&w3)) {
                 WuBuConfig ov = m.cfg;
                 if (has_mtp_steps) ov.mtp_steps = (uint32_t)mtp_steps;
                 if (has_mtp_weight) ov.mtp_weight = (float)mtp_weight;
@@ -862,6 +985,7 @@ int main(int argc, char **argv)
                 if (has_ffn_act) ov.ffn_act = (uint32_t)ffn_act;
                 if (mtp_tie_head) ov.mtp_tie_head = 1u;
                 if (patch_local_rec) ov.patch_local_rec = 1u;
+                apply_wave3_overrides(&ov, &w3);
                 wubu_free(&m);
                 if (wubu_load_with_config(&m, resume_path, &ov) != 0) {
                     fprintf(stderr, "ERROR: failed to warm-start resume from %s\n", resume_path);
@@ -907,6 +1031,7 @@ int main(int argc, char **argv)
             if (has_ffn_act) cfg.ffn_act = (uint32_t)ffn_act;
             if (mtp_tie_head) cfg.mtp_tie_head = 1u;
             if (patch_local_rec) cfg.patch_local_rec = 1u;
+            apply_wave3_overrides(&cfg, &w3);
             apply_pretrain_overrides(&cfg, &pretrain_ov);
             apply_attn_overrides(&cfg, &ao);
             if (wubu_init(&m, &cfg, seed) != 0) {
@@ -942,6 +1067,7 @@ int main(int argc, char **argv)
         tc.muon_rms_match  = muon_rms_match;
         tc.mup_base_width  = mup_base_width;
         tc.curv_lr_scale   = curv_lr_scale;
+        tc.mtp_warmup_steps = mtp_warmup_steps;
         tc.save_path      = save_path;
         tc.grad_accum     = grad_accum;
         tc.lr_schedule    = (WuBuLrSchedule)m.cfg.lr_schedule;
@@ -1029,12 +1155,13 @@ int main(int argc, char **argv)
             fprintf(stderr, "ERROR: cannot load checkpoint %s\n", eval_path);
             return 1;
         }
-        if (has_mtp_steps || has_mtp_weight || has_patch_size || has_patch_entropy) {
+        if (has_mtp_steps || has_mtp_weight || has_patch_size || has_patch_entropy || any_wave3_override(&w3)) {
             WuBuConfig ov = m.cfg;
             if (has_mtp_steps) ov.mtp_steps = (uint32_t)mtp_steps;
             if (has_mtp_weight) ov.mtp_weight = (float)mtp_weight;
             if (has_patch_size) ov.patch_size = (uint32_t)patch_size;
             if (has_patch_entropy) ov.patch_entropy_thresh = (float)patch_entropy_thresh;
+            apply_wave3_overrides(&ov, &w3);
             wubu_free(&m);
             if (wubu_load_with_config(&m, eval_path, &ov) != 0) {
                 fprintf(stderr, "ERROR: cannot warm-start load checkpoint %s\n", eval_path);
@@ -1123,12 +1250,13 @@ int main(int argc, char **argv)
             fprintf(stderr, "ERROR: cannot load checkpoint %s\n", load_path);
             return 1;
         }
-        if (has_mtp_steps || has_mtp_weight || has_patch_size || has_patch_entropy) {
+        if (has_mtp_steps || has_mtp_weight || has_patch_size || has_patch_entropy || any_wave3_override(&w3)) {
             WuBuConfig ov = m.cfg;
             if (has_mtp_steps) ov.mtp_steps = (uint32_t)mtp_steps;
             if (has_mtp_weight) ov.mtp_weight = (float)mtp_weight;
             if (has_patch_size) ov.patch_size = (uint32_t)patch_size;
             if (has_patch_entropy) ov.patch_entropy_thresh = (float)patch_entropy_thresh;
+            apply_wave3_overrides(&ov, &w3);
             wubu_free(&m);
             if (wubu_load_with_config(&m, load_path, &ov) != 0) {
                 fprintf(stderr, "ERROR: cannot warm-start load checkpoint %s\n", load_path);
@@ -1159,8 +1287,14 @@ int main(int argc, char **argv)
                     continue;
                 }
                 double tps = 0.0;
-                wubu_generate(&m, line, gen_tokens, temp, top_p, seed++, out, sizeof(out), &tps);
-                printf("%s\n[%.1f tok/s]", out, tps);
+                if (spec_mtp) {
+                    double acc = 0.0;
+                    wubu_generate_speculative(&m, line, gen_tokens, out, sizeof(out), &tps, &acc);
+                    printf("%s\n[%.1f tok/s | accept=%.1f%%]", out, tps, 100.0 * acc);
+                } else {
+                    wubu_generate(&m, line, gen_tokens, temp, top_p, seed++, out, sizeof(out), &tps);
+                    printf("%s\n[%.1f tok/s]", out, tps);
+                }
                 if (live_mode && l >= 4u) {
                     double bpc0 = 0.0, bpc1 = 0.0, bn2 = 0.0;
                     if (wubu_adapt_online(&m, (const uint8_t *)line, l, adapt_steps, adapt_lr, &bpc0, &bpc1, &bn2) == 0) {
@@ -1181,9 +1315,16 @@ int main(int argc, char **argv)
             char *out = (char *)malloc((size_t)gen_tokens + strlen(p) + 64u);
             if (!out) { wubu_free(&m); return 1; }
             double tps = 0.0;
-            wubu_generate(&m, p, gen_tokens, temp, top_p, seed, out, (size_t)gen_tokens + strlen(p) + 64u, &tps);
-            printf("%s\n", out);
-            fprintf(stderr, "[WuBu inference: %.1f tok/s]\n", tps);
+            if (spec_mtp) {
+                double acc = 0.0;
+                wubu_generate_speculative(&m, p, gen_tokens, out, (size_t)gen_tokens + strlen(p) + 64u, &tps, &acc);
+                printf("%s\n", out);
+                fprintf(stderr, "[WuBu speculative MTP: %.1f tok/s | accept=%.1f%%]\n", tps, 100.0 * acc);
+            } else {
+                wubu_generate(&m, p, gen_tokens, temp, top_p, seed, out, (size_t)gen_tokens + strlen(p) + 64u, &tps);
+                printf("%s\n", out);
+                fprintf(stderr, "[WuBu inference: %.1f tok/s]\n", tps);
+            }
             free(out);
         }
         wubu_free(&m);

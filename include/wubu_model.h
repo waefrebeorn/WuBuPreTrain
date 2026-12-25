@@ -104,6 +104,29 @@ typedef struct {
     uint32_t ffn_act;               /* 0=SwiGLU, 1=ReGLU */
     uint32_t mtp_tie_head;          /* 0=independent MTP heads, 1=tie MTP readout to off_lm_w/off_lm_b */
     uint32_t patch_local_rec;       /* 0=mean-pool inner dec, 1=causal byte-local conv+EMA+gated dec */
+    /* Wave 3A architecture upgrades (all zero by default) */
+    float    loop_curv_exp;         /* loop curvature schedule exponent */
+    float    conf_readout_exp;      /* conformal readout exponent */
+    uint32_t curv_delta_res;        /* cumulative-sum raw curvature parameterization */
+    float    gyro_norm_clip;        /* gyrovector norm clipping radius (0 disables) */
+    uint32_t loop_exp_inject;       /* Poincare non-origin exp loop injection */
+    float    loop_early_eps;        /* early-exit relative hidden delta threshold */
+    uint32_t share_every2;          /* share physical layers across logical pairs */
+    uint32_t lm_rank;               /* low-rank lm_head factorization rank */
+    uint32_t loop_attn_res;         /* softmax-weighted loop output residual */
+    float    loop_emb_inject;       /* token-embedding injection into loop input */
+    uint32_t emb_unit_norm;         /* unit-normalize token embeddings */
+    uint32_t bigram_emb;            /* additive 1024-entry hashed bigram embedding */
+    uint32_t attn_diff;             /* differential paired-head attention */
+    uint32_t patch_causal_ent;      /* causal entropy byte-patch segmentation */
+    float    patch_ent_ema;         /* EMA beta for causal byte entropy */
+    uint32_t patch_max_len;         /* max patch length (0=patch_size) */
+    uint32_t patch_min_len;         /* min patch length (0=1) */
+    uint32_t patch_utf8_align;      /* force/suppress boundaries on UTF-8 boundaries */
+    float    patch_ws_bias;         /* boundary bias for whitespace/punctuation bytes */
+    uint32_t patch_attn_pool;       /* learned attention pooling in patch encoder */
+    uint32_t mtp_seq;               /* sequential MTP depth chaining */
+    float    mtp_depth_decay;       /* per-depth MTP loss decay exponent */
 } WuBuConfig;
 
 typedef struct {
@@ -180,6 +203,13 @@ typedef struct {
     size_t         off_patch_dec_conv_b;
     size_t         off_patch_dec_rec_a;
     size_t         off_patch_dec_w_gate;
+    /* Wave 3A offsets */
+    size_t         off_lm_up;              /* lm_rank * D when factored */
+    size_t         off_lm_dn;              /* V * lm_rank when factored */
+    size_t         off_loop_res_w;         /* n_loops when loop_attn_res */
+    size_t         off_bigram_emb;         /* 1024 * D when bigram_emb */
+    size_t         off_patch_pool_w;       /* D when patch_attn_pool */
+    size_t         lo_diff_lambda_attn;    /* H/2 when attn_diff active (per physical layer) */
 } WuBuModel;
 
 typedef struct {
@@ -224,6 +254,7 @@ typedef struct {
     bool           muon_rms_match;   /* Match Muon update RMS to AdamW (0.2*sqrt(max(rows,cols))) */
     uint32_t       mup_base_width;   /* muP base width d_0 for width-ratio LR scaling (0 disables) */
     double         curv_lr_scale;    /* Decoupled LR multiplier for curvature alpha_c (<=0 means 1.0) */
+    int            mtp_warmup_steps; /* Linearly ramp effective mtp_weight 0->cfg.mtp_weight */
 } WuBuTrainConfig;
 
 typedef struct {
@@ -272,6 +303,10 @@ typedef struct {
     uint32_t       patch_len;     /* bytes currently accumulated in the patch */
     float         *patch_conv_state; /* (CONV_K-1)*D when patch_local_rec != 0 */
     float         *patch_rec_state;  /* D when patch_local_rec != 0 */
+    uint8_t        prev_tok;         /* previous token byte for bigram embedding / patch */
+    float         *loop_out;         /* n_loops * D scratch for loop attention residual */
+    float         *loop_prev;        /* D snapshot for loop early-exit check */
+    float         *last_hidden;      /* D ln_f-normalized trunk output (speculative drafting) */
 } WuBuState;
 
 WuBuConfig wubu_preset(WuBuScalePreset preset);
@@ -361,6 +396,16 @@ int wubu_load_warm(WuBuModel *m, const char *path,
 int wubu_load_with_config(WuBuModel *m, const char *path, const WuBuConfig *cfg_override);
 /* Shannon entropy (natural log) of a 256-way softmax distribution over logits. */
 double wubu_logits_entropy(const float *logits_256);
+
+/* Causal dynamic byte-patch segmentation boundaries (Wave 3A). out_boundaries[t]=1
+ * marks the start of a new patch at position t (strictly causal in tokens[0..t]). */
+size_t wubu_compute_patch_boundaries(const WuBuConfig *cfg, const uint8_t *tokens,
+                                     size_t T, uint8_t *out_boundaries);
+
+/* Self-speculative greedy MTP draft-and-verify decoder (token-identical to greedy generate). */
+int wubu_generate_speculative(const WuBuModel *m, const char *prompt, int max_new_tokens,
+                              char *out_buf, size_t out_buf_cap,
+                              double *out_tok_per_sec, double *out_accept_rate);
 
 /* Load a checkpoint while overriding DeltaNet-2 memory config (warm-start base tensors
  * from a non-delta checkpoint into a delta-enabled model; delta tensors freshly initialized). */

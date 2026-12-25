@@ -47,6 +47,14 @@ double wubu_conformal_factor(double c, const double *x, size_t d);
 void   wubu_ball_project(double c, double *x, size_t d, double eps);
 
 void   wubu_mobius_add(double c, const double *u, const double *v, double *out, size_t d);
+/* Fused Mobius addition + output squared norm ||u (+)_c v||^2 in one pass (W2500-0018). */
+double wubu_mobius_add_norm2(double c, const double *u, const double *v, double *out, size_t d);
+/* Branch-free AVX2 float32 Mobius addition with scalar tail/fallback (W2500-0020). */
+void   wubu_mobius_add_avx2(float c, const float *u, const float *v, float *out, size_t d);
+/* Differentiable gyrovector norm clipping sqrt(c)||u|| <= r_max (W2500-0023). */
+void   wubu_gyro_norm_clip(double c, double r_max, const double *u, double *out, size_t d);
+void   wubu_gyro_norm_clip_bwd(double c, double r_max, const double *u, const double *dy,
+                               double *du_out, double *dc_out, size_t d);
 void   wubu_thomas_gyration(double c, const double *u, const double *v, const double *w, double *out, size_t d);
 
 /* Exact origin & non-origin exp / log / parallel transport / distance */
@@ -80,6 +88,9 @@ void   wubu_exp_map_zero_bwd(double c, const double *v, const double *dy,
                              double *dv_out, double *dc_out, size_t d);
 void   wubu_log_map_zero_bwd(double c, const double *y, const double *dv,
                              double *dy_out, double *dc_out, size_t d);
+/* Exact analytical backward for non-origin exp_x^c(v) w.r.t. x, v, c (W2500-0056). */
+void   wubu_exp_map_x_bwd(double c, const double *x, const double *v, const double *dy,
+                          double *dx_out, double *dv_out, double *dc_out, size_t d);
 void   wubu_mobius_add_bwd(double c, const double *u, const double *v, const double *dy,
                            double *du_out, double *dv_out, double *dc_out, size_t d);
 void   wubu_mobius_matvec_bwd(double c, const double *M, const double *x, const double *dy,

@@ -1,0 +1,430 @@
+{
+  "wave": "Wave 3A",
+  "branch": "feat/wave3-arch-hyperbolic-patch",
+  "base_commit": "32d1489",
+  "domains": [
+    "01_hyperbolic_architecture",
+    "02_tiny_slm_pretraining",
+    "05_byte_patch_mtp"
+  ],
+  "total_implemented": 25,
+  "verification": {
+    "build": "make clean && make -j4 all && make -j4 fast (0 warnings under -std=c11 -Wall -Wextra -Werror)",
+    "unit_tests": "836 passed, 0 failed (+58 new Wave 3A assertions: central FD < 1e-4 on all differentiable knobs, recurrent-vs-sequence logit parity < 1e-4, strict causal non-leakage, speculative MTP exact greedy equivalence, .wubu KV round-trip)",
+    "sanitizers": "make -j4 san (ASan + UBSan + LSan 836 passed, 0 failed, 0 leaks, 0 UB)",
+    "regression_eval": "STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh (11/11 gates PASS)",
+    "ab_benchmark": {
+      "command": "./wubu_fast --train data/wubu_train.txt --val data/wubu_val.txt --scale tiny --steps 150 --batch 8 --workers 2 --seed 42 --eval-every 50",
+      "baseline_main_32d1489": {
+        "val_bpc": 3.6081,
+        "ppl": 12.19,
+        "step150_bpc": 3.7168,
+        "max_bn2": 0.5556,
+        "tok_per_s": 65425
+      },
+      "wave3a_arch_seq_mtp": {
+        "val_bpc": 3.3506,
+        "delta_bpc": -0.2575,
+        "ppl": 10.2,
+        "step150_bpc": 3.4516,
+        "max_bn2": 0.5716,
+        "tok_per_s": 33069
+      },
+      "wave3a_compact_slm": {
+        "val_bpc": 3.5215,
+        "delta_bpc": -0.0866,
+        "ppl": 11.48,
+        "step150_bpc": 3.6146,
+        "max_bn2": 0.4269,
+        "tok_per_s": 64493
+      },
+      "wave3a_looped_diff_attn": {
+        "val_bpc": 3.5253,
+        "delta_bpc": -0.0828,
+        "ppl": 11.51,
+        "step150_bpc": 3.6396,
+        "max_bn2": 0.631,
+        "tok_per_s": 8856
+      }
+    }
+  },
+  "items": [
+    {
+      "id": "W2500-0004",
+      "domain": "01_hyperbolic_architecture",
+      "title": "Loop-index curvature exponent",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--loop-curv-exp"
+      ],
+      "proof": "Central FD exact on alpha_c with loop_curv_exp=0.5, K=2 streaming parity < 1e-4, .wubu KV round-trip"
+    },
+    {
+      "id": "W2500-0012",
+      "domain": "01_hyperbolic_architecture",
+      "title": "Curvature-aware conformal readout exponent",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--conf-readout-exp"
+      ],
+      "proof": "Central FD exact w.r.t. h and c with conf_readout_exp=0.25, streaming parity < 1e-4, .wubu KV round-trip"
+    },
+    {
+      "id": "W2500-0015",
+      "domain": "01_hyperbolic_architecture",
+      "title": "Per-layer curvature delta residual",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--curv-delta-res"
+      ],
+      "proof": "Central FD exact reverse-prefix-sum backward on layer 0 & layer 1 alpha_c, streaming parity < 1e-4, .wubu KV round-trip"
+    },
+    {
+      "id": "W2500-0018",
+      "domain": "01_hyperbolic_architecture",
+      "title": "Fused Mobius add and norm2 kernel",
+      "files": [
+        "include/wubu_space.h",
+        "src/wubu_space.c",
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [],
+      "proof": "wubu_mobius_add_norm2 matches wubu_mobius_add + wubu_vec_norm_sq to < 1e-12 across d=4,8,13,24"
+    },
+    {
+      "id": "W2500-0020",
+      "domain": "01_hyperbolic_architecture",
+      "title": "Branch-free Mobius add for AVX2",
+      "files": [
+        "include/wubu_space.h",
+        "src/wubu_space.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [],
+      "proof": "wubu_mobius_add_avx2 (_mm256_fmadd_ps + scalar tail) matches double reference to < 1e-6 across d=4,8,13,24 under both -O2 and -O3 -march=native"
+    },
+    {
+      "id": "W2500-0023",
+      "domain": "01_hyperbolic_architecture",
+      "title": "Gyrovector norm clipping before Mobius add",
+      "files": [
+        "include/wubu_space.h",
+        "src/wubu_space.c",
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--gyro-norm-clip"
+      ],
+      "proof": "wubu_gyro_norm_clip_bwd double FD < 1e-6 + end-to-end model FD < 1e-4 + streaming parity < 1e-4 + KV round-trip"
+    },
+    {
+      "id": "W2500-0056",
+      "domain": "01_hyperbolic_architecture",
+      "title": "Non-origin exp_map_x for loop injection",
+      "files": [
+        "include/wubu_space.h",
+        "src/wubu_space.c",
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--loop-exp-inject"
+      ],
+      "proof": "wubu_exp_map_x_bwd double FD < 1e-6 (x, v, c) + end-to-end K=2 loop_exp_inject FD < 1e-4 + streaming parity < 1e-4 + KV round-trip"
+    },
+    {
+      "id": "W2500-0187",
+      "domain": "01_hyperbolic_architecture",
+      "title": "Fixed-point convergence early stop for loops",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--loop-early-eps"
+      ],
+      "proof": "Verified tiny-eps full-loop preservation (< 1e-5) and large-eps clean early exit with finite logits"
+    },
+    {
+      "id": "W2500-0253",
+      "domain": "02_tiny_slm_pretraining",
+      "title": "Share weights across alternate layers to cut tiny params",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--share-every2"
+      ],
+      "proof": "Parameter count halved across physical layers, central FD < 1e-4 on shared layer grads, streaming parity < 1e-4, .wubu KV round-trip"
+    },
+    {
+      "id": "W2500-0255",
+      "domain": "02_tiny_slm_pretraining",
+      "title": "Add low-rank lm_head factor path when d_model grows",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--lm-rank"
+      ],
+      "proof": "Central FD exact on lm_head_up and lm_head_dn, streaming parity < 1e-4, .wubu KV round-trip"
+    },
+    {
+      "id": "W2500-0265",
+      "domain": "02_tiny_slm_pretraining",
+      "title": "Add per-layer attention residual to aggregate loop outputs",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--loop-attn-res"
+      ],
+      "proof": "Central FD exact on loop_res_w[0..K-1] and loop trunk, streaming parity < 1e-4, .wubu KV round-trip"
+    },
+    {
+      "id": "W2500-0267",
+      "domain": "02_tiny_slm_pretraining",
+      "title": "Inject token embedding again at every loop boundary",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--loop-emb-inject"
+      ],
+      "proof": "Central FD exact on off_emb with K=2 loop_emb_inject=0.15, streaming parity < 1e-4, .wubu KV round-trip"
+    },
+    {
+      "id": "W2500-0278",
+      "domain": "02_tiny_slm_pretraining",
+      "title": "Normalize token embeddings to unit norm after lookup",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--emb-unit-norm"
+      ],
+      "proof": "Central FD exact Jacobian backward into off_emb, streaming parity < 1e-4, .wubu KV round-trip"
+    },
+    {
+      "id": "W2500-0285",
+      "domain": "02_tiny_slm_pretraining",
+      "title": "Add byte-bigram embedding side channel fused with Conv1d",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--bigram-emb"
+      ],
+      "proof": "Central FD exact on off_bigram_emb, streaming parity < 1e-4 with WuBuState.prev_tok reset, .wubu KV round-trip, -0.2575 BPC in A/B stack"
+    },
+    {
+      "id": "W2500-0334",
+      "domain": "02_tiny_slm_pretraining",
+      "title": "Add differential Transformer dual-attention head subtraction",
+      "files": [
+        "include/wubu_ball_attn.h",
+        "src/wubu_ball_attn.c",
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--attn-diff"
+      ],
+      "proof": "Central FD exact on lo_diff_lambda_attn[H/2] in Poincare Ball Attention, streaming parity < 1e-4, .wubu KV round-trip"
+    },
+    {
+      "id": "W2500-1002",
+      "domain": "05_byte_patch_mtp",
+      "title": "Causal-shift entropy segmentation without target leakage",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--patch-causal-ent"
+      ],
+      "proof": "wubu_compute_patch_boundaries verified 0 diffs on prefix [0..14] when mutating future bytes [15..28]"
+    },
+    {
+      "id": "W2500-1004",
+      "domain": "05_byte_patch_mtp",
+      "title": "Rolling EMA entropy smoother for boundary stability",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--patch-ent-ema"
+      ],
+      "proof": "Verified causal EMA entropy smoothing in wubu_compute_patch_boundaries + .wubu KV serialization"
+    },
+    {
+      "id": "W2500-1006",
+      "domain": "05_byte_patch_mtp",
+      "title": "Max patch length hard clamp",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--patch-max-len"
+      ],
+      "proof": "Verified max patch length enforcement in wubu_compute_patch_boundaries + .wubu KV serialization"
+    },
+    {
+      "id": "W2500-1007",
+      "domain": "05_byte_patch_mtp",
+      "title": "Min patch length floor",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--patch-min-len"
+      ],
+      "proof": "Verified min patch length suppression in wubu_compute_patch_boundaries + .wubu KV serialization"
+    },
+    {
+      "id": "W2500-1008",
+      "domain": "05_byte_patch_mtp",
+      "title": "UTF-8 lead-byte forced patch boundaries",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--patch-utf8-align"
+      ],
+      "proof": "Verified 0 splits inside 2-byte and 4-byte UTF-8 continuation bytes in wubu_compute_patch_boundaries"
+    },
+    {
+      "id": "W2500-1009",
+      "domain": "05_byte_patch_mtp",
+      "title": "Whitespace and punctuation boundary bias",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--patch-ws-bias"
+      ],
+      "proof": "Verified whitespace/punctuation bit-bias in wubu_compute_patch_boundaries + .wubu KV serialization"
+    },
+    {
+      "id": "W2500-1013",
+      "domain": "05_byte_patch_mtp",
+      "title": "Softmax-attention learned patch pooling weights",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--patch-attn-pool"
+      ],
+      "proof": "Central FD exact on off_patch_pool_w & off_emb, streaming parity < 1e-4 across all patch boundaries, .wubu KV round-trip"
+    },
+    {
+      "id": "W2500-1041",
+      "domain": "05_byte_patch_mtp",
+      "title": "Sequential MTP depth-1 shared-trunk head",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--mtp-seq"
+      ],
+      "proof": "Central FD exact reverse-depth BPTT across chained MTP depths, .wubu KV round-trip, -0.2575 BPC in A/B stack"
+    },
+    {
+      "id": "W2500-1043",
+      "domain": "05_byte_patch_mtp",
+      "title": "MTP loss weight lambda schedule",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--mtp-depth-decay",
+        "--mtp-warmup"
+      ],
+      "proof": "Central FD exact with mtp_depth_decay=0.5 + linear mtp_warmup ramp in wubu_train/wubu_train_stream + KV round-trip"
+    },
+    {
+      "id": "W2500-1053",
+      "domain": "05_byte_patch_mtp",
+      "title": "Self-speculative MTP draft-and-verify decoder",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--spec-mtp"
+      ],
+      "proof": "wubu_generate_speculative verified 100% token-for-token identical to greedy wubu_generate with valid acceptance rate telemetry"
+    }
+  ]
+}

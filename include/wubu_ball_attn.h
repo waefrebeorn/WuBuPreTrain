@@ -36,6 +36,9 @@ typedef struct {
     double   score_softcap;    /* 0 = off, >0 = cap * tanh(score / cap) before softmax */
     const float *qk_scale;     /* optional [n_heads] learnable QK-Norm scale (NULL -> 1.0) */
     double  *d_qk_scale;       /* optional [n_heads] gradient accum for qk_scale in backward */
+    int      attn_diff;        /* 0 = off, 1 = Differential Transformer paired-head subtraction (W2500-0334) */
+    const float *diff_lambda;  /* optional [n_heads/2] learnable raw lambda logits (sigmoid) */
+    double  *d_diff_lambda;    /* optional [n_heads/2] gradient accum for diff_lambda in backward */
 } WuBuBallAttnCfg;
 
 /* Per-schedule-slot O(W) recurrent state (ring buffer + nested summary ball). */

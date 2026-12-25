@@ -1,4 +1,7 @@
 #include "wubu_space.h"
+#ifdef __AVX2__
+#include <immintrin.h>
+#endif
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -66,6 +69,132 @@ void wubu_mobius_add(double c, const double *u, const double *v, double *out, si
 
     for (size_t i = 0; i < d; i++) {
         out[i] = (A * u[i] + B * v[i]) / D;
+    }
+}
+
+/* Fused Mobius addition + ||out||^2 in a single pass (W2500-0018). */
+double wubu_mobius_add_norm2(double c, const double *u, const double *v, double *out, size_t d)
+{
+    double uu = 0.0, vv = 0.0, uv = 0.0;
+    for (size_t i = 0; i < d; i++) {
+        double ui = u[i], vi = v[i];
+        uu += ui * ui;
+        vv += vi * vi;
+        uv += ui * vi;
+    }
+    double A = 1.0 + 2.0 * c * uv + c * vv;
+    double B = 1.0 - c * uu;
+    double D = 1.0 + 2.0 * c * uv + c * c * uu * vv;
+    if (fabs(D) < 1e-15) D = 1e-15;
+    double invD = 1.0 / D;
+    double norm2 = 0.0;
+    for (size_t i = 0; i < d; i++) {
+        double oi = (A * u[i] + B * v[i]) * invD;
+        out[i] = oi;
+        norm2 += oi * oi;
+    }
+    return norm2;
+}
+
+/* Branch-free AVX2 float32 Mobius addition with scalar tail/fallback (W2500-0020). */
+void wubu_mobius_add_avx2(float c, const float *u, const float *v, float *out, size_t d)
+{
+    float uu = 0.0f, vv = 0.0f, uv = 0.0f;
+    size_t i = 0u;
+#ifdef __AVX2__
+    __m256 vuu = _mm256_setzero_ps();
+    __m256 vvv = _mm256_setzero_ps();
+    __m256 vuv = _mm256_setzero_ps();
+    for (; i + 8u <= d; i += 8u) {
+        __m256 xu = _mm256_loadu_ps(u + i);
+        __m256 xv = _mm256_loadu_ps(v + i);
+        vuu = _mm256_fmadd_ps(xu, xu, vuu);
+        vvv = _mm256_fmadd_ps(xv, xv, vvv);
+        vuv = _mm256_fmadd_ps(xu, xv, vuv);
+    }
+    float tmp_uu[8], tmp_vv[8], tmp_uv[8];
+    _mm256_storeu_ps(tmp_uu, vuu);
+    _mm256_storeu_ps(tmp_vv, vvv);
+    _mm256_storeu_ps(tmp_uv, vuv);
+    for (int k = 0; k < 8; k++) {
+        uu += tmp_uu[k];
+        vv += tmp_vv[k];
+        uv += tmp_uv[k];
+    }
+#endif
+    for (; i < d; i++) {
+        float ui = u[i], vi = v[i];
+        uu += ui * ui;
+        vv += vi * vi;
+        uv += ui * vi;
+    }
+
+    float A = 1.0f + 2.0f * c * uv + c * vv;
+    float B = 1.0f - c * uu;
+    float D_raw = 1.0f + 2.0f * c * uv + c * c * uu * vv;
+    float D_abs = fabsf(D_raw);
+    float D = (D_abs < 1e-12f) ? 1e-12f : D_raw;
+    float invD = 1.0f / D;
+    float Ainv = A * invD;
+    float Binv = B * invD;
+
+    i = 0u;
+#ifdef __AVX2__
+    __m256 vA = _mm256_set1_ps(Ainv);
+    __m256 vB = _mm256_set1_ps(Binv);
+    for (; i + 8u <= d; i += 8u) {
+        __m256 xu = _mm256_loadu_ps(u + i);
+        __m256 xv = _mm256_loadu_ps(v + i);
+        __m256 xo = _mm256_fmadd_ps(vA, xu, _mm256_mul_ps(vB, xv));
+        _mm256_storeu_ps(out + i, xo);
+    }
+#endif
+    for (; i < d; i++) {
+        out[i] = Ainv * u[i] + Binv * v[i];
+    }
+}
+
+/* Differentiable gyrovector norm clipping sqrt(c)||u|| <= r_max (W2500-0023). */
+void wubu_gyro_norm_clip(double c, double r_max, const double *u, double *out, size_t d)
+{
+    if (r_max <= 0.0 || c <= 0.0) {
+        if (out != u) memcpy(out, u, d * sizeof(double));
+        return;
+    }
+    double nsq = wubu_vec_norm_sq(u, d);
+    double max_norm = r_max / sqrt(c);
+    if (nsq <= max_norm * max_norm || nsq < 1e-24) {
+        if (out != u) memcpy(out, u, d * sizeof(double));
+        return;
+    }
+    double scale = max_norm / sqrt(nsq);
+    for (size_t i = 0; i < d; i++) out[i] = scale * u[i];
+}
+
+void wubu_gyro_norm_clip_bwd(double c, double r_max, const double *u, const double *dy,
+                             double *du_out, double *dc_out, size_t d)
+{
+    if (r_max <= 0.0 || c <= 0.0) {
+        memcpy(du_out, dy, d * sizeof(double));
+        if (dc_out) *dc_out = 0.0;
+        return;
+    }
+    double nsq = wubu_vec_norm_sq(u, d);
+    double max_norm = r_max / sqrt(c);
+    if (nsq <= max_norm * max_norm || nsq < 1e-24) {
+        memcpy(du_out, dy, d * sizeof(double));
+        if (dc_out) *dc_out = 0.0;
+        return;
+    }
+    double n = sqrt(nsq);
+    double s = max_norm / n;
+    double dot = wubu_vec_dot(dy, u, d);
+    double inv_nsq = 1.0 / nsq;
+    for (size_t i = 0; i < d; i++) {
+        du_out[i] = s * (dy[i] - (dot * inv_nsq) * u[i]);
+    }
+    if (dc_out) {
+        *dc_out = -0.5 * (s / c) * dot;
     }
 }
 
@@ -358,6 +487,63 @@ void wubu_log_map_zero_bwd(double c, const double *y, const double *dv,
         dy_out[i] = h * dv[i] + coef * y[i];
     }
     if (dc_out) *dc_out = hp * (r / (2.0 * sc)) * dot;
+}
+
+/* Exact analytical backward for non-origin exp_x^c(v) (W2500-0056). */
+void wubu_exp_map_x_bwd(double c, const double *x, const double *v, const double *dy,
+                        double *dx_out, double *dv_out, double *dc_out, size_t d)
+{
+    double sc = sqrt(c);
+    double nv = sqrt(wubu_vec_norm_sq(v, d));
+    if (nv < 1e-12) {
+        memcpy(dx_out, dy, d * sizeof(double));
+        memcpy(dv_out, dy, d * sizeof(double));
+        if (dc_out) *dc_out = 0.0;
+        return;
+    }
+    double xx = wubu_vec_norm_sq(x, d);
+    double denom = 1.0 - c * xx;
+    if (denom < 1e-12) denom = 1e-12;
+    double lam_x = 2.0 / denom;
+    double u = 0.5 * sc * lam_x * nv;
+    double th = tanh(u);
+    double sech2 = 1.0 - th * th;
+    double coeff = th / (sc * nv);
+
+    double stack_s[256], stack_ds[256], stack_dxm[256];
+    double *s   = (d <= 256u) ? stack_s   : (double *)malloc(d * sizeof(double));
+    double *ds  = (d <= 256u) ? stack_ds  : (double *)malloc(d * sizeof(double));
+    double *dxm = (d <= 256u) ? stack_dxm : (double *)malloc(d * sizeof(double));
+    if (!s || !ds || !dxm) {
+        if (s != stack_s) free(s);
+        if (ds != stack_ds) free(ds);
+        if (dxm != stack_dxm) free(dxm);
+        return;
+    }
+    for (size_t i = 0; i < d; i++) s[i] = coeff * v[i];
+    double dc_m = 0.0;
+    wubu_mobius_add_bwd(c, x, s, dy, dxm, ds, &dc_m, d);
+
+    double d_coeff = wubu_vec_dot(ds, v, d);
+    double d_th = d_coeff / (sc * nv);
+    double d_u = d_th * sech2;
+    double d_lam_x = d_u * (0.5 * sc * nv);
+    double d_nv = d_u * (0.5 * sc * lam_x) - d_coeff * coeff / nv;
+    double d_sc = d_u * (0.5 * lam_x * nv) - d_coeff * coeff / sc;
+
+    double nv_coef = d_nv / nv;
+    double x_coef = d_lam_x * lam_x * lam_x * c;
+    for (size_t i = 0; i < d; i++) {
+        dv_out[i] = coeff * ds[i] + nv_coef * v[i];
+        dx_out[i] = dxm[i] + x_coef * x[i];
+    }
+    if (dc_out) {
+        double dc_lam = d_lam_x * 0.5 * lam_x * lam_x * xx;
+        *dc_out = dc_m + d_sc / (2.0 * sc) + dc_lam;
+    }
+    if (s != stack_s) free(s);
+    if (ds != stack_ds) free(ds);
+    if (dxm != stack_dxm) free(dxm);
 }
 
 void wubu_mobius_add_bwd(double c, const double *u, const double *v, const double *dy,

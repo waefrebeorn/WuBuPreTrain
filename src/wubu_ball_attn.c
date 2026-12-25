@@ -333,6 +333,7 @@ struct WuBuBallAttnCache {
     float  *Uq_raw, *Uk_raw;
     float  *rrms_q, *rrms_k;
     double *th_cap;
+    float  *y_raw;
 };
 
 void wubu_ball_attn_cache_free(WuBuBallAttnCache *c)
@@ -359,6 +360,7 @@ void wubu_ball_attn_cache_free(WuBuBallAttnCache *c)
     free(c->rrms_q);
     free(c->rrms_k);
     free(c->th_cap);
+    free(c->y_raw);
     free(c);
 }
 
@@ -659,7 +661,28 @@ int wubu_ball_attn_forward(const WuBuBallAttnCfg *cfg,
         }
     }
 
-    if (wubu_tiled_gemm(T, D, D, cache->y, false, w_o, true, out, false, &tcfg, NULL) != 0) {
+    /* Differential Transformer paired-head subtraction (W2500-0334) */
+    if (cfg->attn_diff && (H % 2u) == 0u) {
+        cache->y_raw = (float *)malloc(T * D * sizeof(float));
+        if (!cache->y_raw) { rc = -1; goto cleanup; }
+        memcpy(cache->y_raw, cache->y, T * D * sizeof(float));
+        for (size_t g = 0; g < H / 2u; g++) {
+            double raw = cfg->diff_lambda ? (double)cfg->diff_lambda[g] : -1.4;
+            double lam = 1.0 / (1.0 + exp(-raw));
+            for (size_t t = 0; t < T; t++) {
+                size_t b1 = t * D + (2u * g) * DH;
+                size_t b2 = t * D + (2u * g + 1u) * DH;
+                for (size_t j = 0; j < DH; j++) {
+                    double y1 = (double)cache->y_raw[b1 + j];
+                    double y2 = (double)cache->y_raw[b2 + j];
+                    cache->y[b1 + j] = (float)(y1 - lam * y2);
+                    cache->y[b2 + j] = (float)(y2 - lam * y1);
+                }
+            }
+        }
+    }
+
+        if (wubu_tiled_gemm(T, D, D, cache->y, false, w_o, true, out, false, &tcfg, NULL) != 0) {
         rc = -1;
         goto cleanup;
     }
@@ -738,6 +761,31 @@ void wubu_ball_attn_backward(const WuBuBallAttnCfg *cfg,
                         false, dy, false, &tcfg, NULL) != 0) goto cleanup;
     if (wubu_tiled_gemm(D, D, T, d_out, true, cache->y, false, dw_tmp, false, &tcfg, NULL) != 0) goto cleanup;
     for (size_t i = 0; i < D * D; i++) d_w_o[i] += (double)dw_tmp[i];
+
+    /* Differential Transformer paired-head subtraction backward (W2500-0334) */
+    if (cfg->attn_diff && (H % 2u) == 0u && cache->y_raw) {
+        for (size_t g = 0; g < H / 2u; g++) {
+            double raw = cfg->diff_lambda ? (double)cfg->diff_lambda[g] : -1.4;
+            double lam = 1.0 / (1.0 + exp(-raw));
+            double d_lam = 0.0;
+            for (size_t t = 0; t < T; t++) {
+                size_t b1 = t * D + (2u * g) * DH;
+                size_t b2 = t * D + (2u * g + 1u) * DH;
+                for (size_t j = 0; j < DH; j++) {
+                    double dy1 = (double)dy[b1 + j];
+                    double dy2 = (double)dy[b2 + j];
+                    double y1 = (double)cache->y_raw[b1 + j];
+                    double y2 = (double)cache->y_raw[b2 + j];
+                    d_lam += -dy1 * y2 - dy2 * y1;
+                    dy[b1 + j] = (float)(dy1 - lam * dy2);
+                    dy[b2 + j] = (float)(dy2 - lam * dy1);
+                }
+            }
+            if (cfg->d_diff_lambda) {
+                cfg->d_diff_lambda[g] += d_lam * lam * (1.0 - lam);
+            }
+        }
+    }
 
     for (size_t t = 0; t < T; t++) {
         for (size_t h = 0; h < H; h++) {
@@ -1211,7 +1259,23 @@ int wubu_ball_attn_step(const WuBuBallAttnCfg *cfg,
         }
     }
 
-    /* out = W_o * y  (use a temp because wba_matvec does not support aliasing) */
+    /* Differential Transformer paired-head subtraction (W2500-0334) */
+    if (cfg->attn_diff && (H % 2u) == 0u) {
+        for (size_t g = 0; g < H / 2u; g++) {
+            double raw = cfg->diff_lambda ? (double)cfg->diff_lambda[g] : -1.4;
+            double lam = 1.0 / (1.0 + exp(-raw));
+            size_t b1 = (2u * g) * DH;
+            size_t b2 = (2u * g + 1u) * DH;
+            for (size_t j = 0; j < DH; j++) {
+                double y1 = yh[b1 + j];
+                double y2 = yh[b2 + j];
+                yh[b1 + j] = y1 - lam * y2;
+                yh[b2 + j] = y2 - lam * y1;
+            }
+        }
+    }
+
+        /* out = W_o * y  (use a temp because wba_matvec does not support aliasing) */
     {
         float *otmp = (float *)malloc(D * sizeof(float));
         if (!otmp) { rc = -1; goto cleanup; }
