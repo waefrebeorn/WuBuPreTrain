@@ -169,7 +169,15 @@ typedef struct {
     uint64_t            done_epoch;
     bool                shutdown;
     bool                thread_alive;
+    uint64_t            last_heartbeat_ns; /* W2500-1925: monotonic heartbeat timestamp */
 } WuBuWorkerCell;
+
+static uint64_t hive_now_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
 
 static void *persistent_worker_loop(void *arg)
 {
@@ -196,6 +204,7 @@ static void *persistent_worker_loop(void *arg)
         fn(rank, aw, ctx, c->local_grad, c->n_params, &c->local_loss, &c->local_samples);
 
         pthread_mutex_lock(&c->mu);
+        c->last_heartbeat_ns = hive_now_ns();
         c->done_epoch = seen;
         pthread_cond_signal(&c->cv_done);
         pthread_mutex_unlock(&c->mu);
@@ -242,6 +251,7 @@ int wubu_compute_hive_add_worker(WuBuComputeHive *hive)
         wubu_hive_drop(&hive->cell_store, cell);
         return -4;
     }
+    cell->last_heartbeat_ns = hive_now_ns();
     cell->thread_alive = true;
     hive->active_workers = (int)hive->cell_store.total_live;
     return 0;
@@ -360,6 +370,7 @@ int wubu_compute_hive_step(WuBuComputeHive *hive,
         memset(c->local_grad, 0, c->n_params * sizeof(double));
         c->local_loss = 0.0; c->local_samples = 0;
         worker_fn(0, 1, shared_ctx, c->local_grad, c->n_params, &c->local_loss, &c->local_samples);
+        c->last_heartbeat_ns = hive_now_ns();
     } else {
         /* Wake all persistent workers simultaneously (zero pthread_create overhead!) */
         for (int w = 0; w < count; w++) {
@@ -411,7 +422,12 @@ int wubu_compute_hive_step(WuBuComputeHive *hive,
         if (cells[w]->local_samples == 0) continue;
         total_loss    += cells[w]->local_loss;
         total_samples += cells[w]->local_samples;
-        for (size_t i = 0; i < hive->n_params; i++) hive->agg_grad[i] += cells[w]->local_grad[i];
+        if (hive->weight_mode == (int)WUBU_HIVE_WEIGHT_SAMPLE_WEIGHTED) {
+            double wt = (double)cells[w]->local_samples;
+            for (size_t i = 0; i < hive->n_params; i++) hive->agg_grad[i] += cells[w]->local_grad[i] * wt;
+        } else {
+            for (size_t i = 0; i < hive->n_params; i++) hive->agg_grad[i] += cells[w]->local_grad[i];
+        }
     }
 
     if (total_samples > 0) {
@@ -868,5 +884,273 @@ int wubu_dist_hive_bcast_f32(WuBuDistHive *dh, float *buf, size_t n_elems)
         if (hive_recv_all(fd, buf, nbytes) != 0) return -1;
         dh->bytes_recv += (uint64_t)nbytes;
     }
+    return 0;
+}
+
+/* ============================================================================
+ * Wave 6C: Hive Reduction, DiLoCo / Local-SGD, Heartbeat & Framed Codec
+ * ============================================================================ */
+
+void wubu_compute_hive_set_weight_mode(WuBuComputeHive *hive, WuBuHiveWeightMode mode)
+{
+    if (!hive) return;
+    hive->weight_mode = (int)mode;
+}
+
+uint64_t wubu_compute_hive_outer_version(const WuBuComputeHive *hive)
+{
+    return hive ? hive->outer_version : 0ull;
+}
+
+void wubu_compute_hive_bump_outer_version(WuBuComputeHive *hive)
+{
+    if (!hive) return;
+    hive->outer_version++;
+}
+
+int wubu_compute_hive_check_heartbeats(const WuBuComputeHive *hive,
+                                       uint64_t max_age_ns,
+                                       int *out_stale_workers)
+{
+    if (!hive || !out_stale_workers) return -1;
+    uint64_t now = hive_now_ns();
+    int stale = 0;
+    WuBuHiveIter it;
+    for (WuBuWorkerCell *c = (WuBuWorkerCell *)wubu_hive_first(&hive->cell_store, &it);
+         c != NULL; c = (WuBuWorkerCell *)wubu_hive_next(&hive->cell_store, &it)) {
+        uint64_t hb = c->last_heartbeat_ns;
+        if (hb == 0ull || (now > hb && (now - hb) > max_age_ns)) stale++;
+    }
+    *out_stale_workers = stale;
+    return 0;
+}
+
+/* W2500-1909: Chunked parameter all-reduce primitive using cache-sized scratch */
+int wubu_hive_allreduce_params_f32(const float *const *worker_params,
+                                   int num_workers,
+                                   size_t n_params,
+                                   size_t chunk_elems,
+                                   bool average,
+                                   float *out_params)
+{
+    if (!worker_params || !out_params || num_workers <= 0 || n_params == 0u) return -1;
+    for (int w = 0; w < num_workers; w++) {
+        if (!worker_params[w]) return -2;
+    }
+    size_t csz = (chunk_elems > 0u) ? chunk_elems : 4096u;
+    if (csz > n_params) csz = n_params;
+    double *scratch = (double *)calloc(csz, sizeof(double));
+    if (!scratch) return -3;
+
+    double scale = average ? (1.0 / (double)num_workers) : 1.0;
+    for (size_t off = 0u; off < n_params; off += csz) {
+        size_t len = n_params - off;
+        if (len > csz) len = csz;
+        memset(scratch, 0, len * sizeof(double));
+        for (int w = 0; w < num_workers; w++) {
+            const float *src = worker_params[w] + off;
+            for (size_t i = 0u; i < len; i++) {
+                double v = (double)src[i];
+                if (!isfinite(v)) { free(scratch); return -4; }
+                scratch[i] += v;
+            }
+        }
+        for (size_t i = 0u; i < len; i++) {
+            out_params[off + i] = (float)(scratch[i] * scale);
+        }
+    }
+    free(scratch);
+    return 0;
+}
+
+/* W2500-1913, 1914, 1915, 1921, 1922: DiLoCo / Local-SGD */
+int wubu_diloco_init(WuBuDiLoCoState *ds,
+                     const float *init_params,
+                     size_t n_params,
+                     int sync_every_local_steps,
+                     double outer_lr,
+                     double outer_beta,
+                     uint64_t max_staleness)
+{
+    if (!ds || !init_params || n_params == 0u || sync_every_local_steps <= 0 ||
+        !isfinite(outer_lr) || outer_lr <= 0.0 || !isfinite(outer_beta) ||
+        outer_beta < 0.0 || outer_beta >= 1.0) {
+        return -1;
+    }
+    memset(ds, 0, sizeof(*ds));
+    ds->n_params = n_params;
+    ds->sync_every_local_steps = sync_every_local_steps;
+    ds->outer_lr = outer_lr;
+    ds->outer_beta = outer_beta;
+    ds->max_staleness = max_staleness;
+    ds->outer_version = 0ull;
+    ds->outer_params = (float *)calloc(n_params, sizeof(float));
+    ds->outer_m      = (float *)calloc(n_params, sizeof(float));
+    ds->pseudo_grad  = (float *)calloc(n_params, sizeof(float));
+    if (!ds->outer_params || !ds->outer_m || !ds->pseudo_grad) {
+        wubu_diloco_destroy(ds);
+        return -2;
+    }
+    memcpy(ds->outer_params, init_params, n_params * sizeof(float));
+    return 0;
+}
+
+void wubu_diloco_destroy(WuBuDiLoCoState *ds)
+{
+    if (!ds) return;
+    free(ds->outer_params);
+    free(ds->outer_m);
+    free(ds->pseudo_grad);
+    memset(ds, 0, sizeof(*ds));
+}
+
+double wubu_diloco_staleness_weight(const WuBuDiLoCoState *ds, uint64_t worker_param_version)
+{
+    if (!ds) return 0.0;
+    if (worker_param_version > ds->outer_version) return 0.0;
+    uint64_t lag = ds->outer_version - worker_param_version;
+    if (lag > ds->max_staleness) return 0.0;
+    return 1.0 / (1.0 + (double)lag);
+}
+
+bool wubu_diloco_version_fence(const WuBuDiLoCoState *ds, uint64_t worker_param_version)
+{
+    if (!ds) return false;
+    return worker_param_version == ds->outer_version;
+}
+
+int wubu_diloco_compute_pseudo_grad(WuBuDiLoCoState *ds,
+                                    const float *const *worker_local_params,
+                                    const uint64_t *worker_param_versions,
+                                    int num_workers,
+                                    int *out_accepted_workers)
+{
+    if (!ds || !ds->outer_params || !ds->pseudo_grad || !worker_local_params || num_workers <= 0) {
+        return -1;
+    }
+    double *acc = (double *)calloc(ds->n_params, sizeof(double));
+    if (!acc) return -2;
+
+    double total_w = 0.0;
+    int accepted = 0;
+    for (int w = 0; w < num_workers; w++) {
+        if (!worker_local_params[w]) { free(acc); return -3; }
+        double wt = 1.0;
+        if (worker_param_versions) {
+            wt = wubu_diloco_staleness_weight(ds, worker_param_versions[w]);
+            if (wt <= 0.0) continue;
+        }
+        accepted++;
+        total_w += wt;
+        const float *loc = worker_local_params[w];
+        for (size_t i = 0u; i < ds->n_params; i++) {
+            double d = (double)ds->outer_params[i] - (double)loc[i];
+            if (!isfinite(d)) { free(acc); return -4; }
+            acc[i] += wt * d;
+        }
+    }
+    if (out_accepted_workers) *out_accepted_workers = accepted;
+    if (accepted == 0 || total_w <= 0.0) {
+        memset(ds->pseudo_grad, 0, ds->n_params * sizeof(float));
+        free(acc);
+        return -5;
+    }
+    double inv_w = 1.0 / total_w;
+    for (size_t i = 0u; i < ds->n_params; i++) {
+        ds->pseudo_grad[i] = (float)(acc[i] * inv_w);
+    }
+    free(acc);
+    return 0;
+}
+
+int wubu_diloco_outer_nesterov_step(WuBuDiLoCoState *ds, float *out_broadcast_params)
+{
+    if (!ds || !ds->outer_params || !ds->outer_m || !ds->pseudo_grad) return -1;
+    double beta = ds->outer_beta;
+    double lr   = ds->outer_lr;
+    for (size_t i = 0u; i < ds->n_params; i++) {
+        double g = (double)ds->pseudo_grad[i];
+        if (!isfinite(g)) return -2;
+        double m_new = beta * (double)ds->outer_m[i] + g;
+        double nesterov_g = g + beta * m_new;
+        ds->outer_m[i] = (float)m_new;
+        ds->outer_params[i] = (float)((double)ds->outer_params[i] - lr * nesterov_g);
+    }
+    ds->outer_version++;
+    if (out_broadcast_params) {
+        memcpy(out_broadcast_params, ds->outer_params, ds->n_params * sizeof(float));
+    }
+    return 0;
+}
+
+/* W2500-1930: Framed TCP hive message codec (canonical little-endian) */
+static void hive_put_u32_le(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)((v >> 8) & 0xffu);
+    p[2] = (uint8_t)((v >> 16) & 0xffu);
+    p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static void hive_put_u64_le(uint8_t *p, uint64_t v)
+{
+    for (int i = 0; i < 8; i++) p[i] = (uint8_t)((v >> (8 * i)) & 0xffu);
+}
+
+static uint32_t hive_get_u32_le(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t hive_get_u64_le(const uint8_t *p)
+{
+    uint64_t v = 0ull;
+    for (int i = 0; i < 8; i++) v |= ((uint64_t)p[i] << (8 * i));
+    return v;
+}
+
+int wubu_hive_frame_encode(uint32_t msg_type,
+                           uint64_t version,
+                           const void *payload,
+                           uint32_t payload_len,
+                           uint32_t max_frame_bytes,
+                           uint8_t *out_buf,
+                           size_t out_cap,
+                           size_t *out_written)
+{
+    if (!out_buf || !out_written) return -1;
+    if (payload_len > 0u && !payload) return -2;
+    size_t total = (size_t)WUBU_HIVE_FRAME_HEADER_BYTES + (size_t)payload_len;
+    if (max_frame_bytes > 0u && total > (size_t)max_frame_bytes) return -3;
+    if (total > out_cap) return -4;
+    hive_put_u32_le(out_buf + 0,  WUBU_HIVE_FRAME_MAGIC);
+    hive_put_u32_le(out_buf + 4,  payload_len);
+    hive_put_u32_le(out_buf + 8,  msg_type);
+    hive_put_u64_le(out_buf + 12, version);
+    if (payload_len > 0u) memcpy(out_buf + WUBU_HIVE_FRAME_HEADER_BYTES, payload, payload_len);
+    *out_written = total;
+    return 0;
+}
+
+int wubu_hive_frame_decode(const uint8_t *in_buf,
+                           size_t in_len,
+                           uint32_t max_frame_bytes,
+                           WuBuHiveFrameHeader *out_hdr,
+                           const uint8_t **out_payload)
+{
+    if (!in_buf || !out_hdr || in_len < WUBU_HIVE_FRAME_HEADER_BYTES) return -1;
+    uint32_t magic = hive_get_u32_le(in_buf + 0);
+    if (magic != WUBU_HIVE_FRAME_MAGIC) return -2;
+    uint32_t plen = hive_get_u32_le(in_buf + 4);
+    uint32_t mtype = hive_get_u32_le(in_buf + 8);
+    uint64_t ver = hive_get_u64_le(in_buf + 12);
+    size_t total = (size_t)WUBU_HIVE_FRAME_HEADER_BYTES + (size_t)plen;
+    if (max_frame_bytes > 0u && total > (size_t)max_frame_bytes) return -3;
+    if (in_len < total) return -4;
+    out_hdr->magic = magic;
+    out_hdr->payload_len = plen;
+    out_hdr->msg_type = mtype;
+    out_hdr->version = ver;
+    if (out_payload) *out_payload = in_buf + WUBU_HIVE_FRAME_HEADER_BYTES;
     return 0;
 }

@@ -72,6 +72,8 @@ typedef struct {
     uint64_t       zero_sample_skips;  /* W2500-1808: workers skipped due to zero samples */
     double         last_step_ms;       /* wall-clock milliseconds for last hive step */
     double         last_grad_norm;     /* W2500-1807: group-level preflight L2 gradient norm */
+    int            weight_mode;        /* W2500-1908: 0=sum/total_samples, 1=sample-weighted */
+    uint64_t       outer_version;      /* W2500-1922: monotonic outer parameter version fence */
 } WuBuComputeHive;
 
 typedef struct {
@@ -143,5 +145,90 @@ int  wubu_dist_hive_init(WuBuDistHive *dh, int rank, int world_size, const char 
 void wubu_dist_hive_destroy(WuBuDistHive *dh);
 int  wubu_dist_hive_allreduce_f64(WuBuDistHive *dh, double *buf, size_t n_elems, bool average);
 int  wubu_dist_hive_bcast_f32(WuBuDistHive *dh, float *buf, size_t n_elems);
+
+
+/* ============================================================================
+ * Wave 6C: Hive Reduction, DiLoCo / Local-SGD, Heartbeat & Framed Codec
+ * (W2500-1908, 1909, 1913, 1914, 1915, 1921, 1922, 1925, 1930)
+ * ============================================================================ */
+
+/* W2500-1908: Sample-count weighted hive reduction mode */
+typedef enum {
+    WUBU_HIVE_WEIGHT_SUM_AVG = 0,        /* default: sum local_grad / total_samples */
+    WUBU_HIVE_WEIGHT_SAMPLE_WEIGHTED = 1 /* multiply each cell's local_grad by local_samples / total_samples */
+} WuBuHiveWeightMode;
+
+void     wubu_compute_hive_set_weight_mode(WuBuComputeHive *hive, WuBuHiveWeightMode mode);
+uint64_t wubu_compute_hive_outer_version(const WuBuComputeHive *hive);
+void     wubu_compute_hive_bump_outer_version(WuBuComputeHive *hive);
+
+/* W2500-1925: Worker heartbeat liveness register check */
+int wubu_compute_hive_check_heartbeats(const WuBuComputeHive *hive,
+                                       uint64_t max_age_ns,
+                                       int *out_stale_workers);
+
+/* W2500-1909: Chunked parameter all-reduce primitive across worker float arrays */
+int wubu_hive_allreduce_params_f32(const float *const *worker_params,
+                                   int num_workers,
+                                   size_t n_params,
+                                   size_t chunk_elems,
+                                   bool average,
+                                   float *out_params);
+
+/* W2500-1913, 1914, 1915, 1921, 1922: DiLoCo / Local-SGD + Outer Nesterov Momentum */
+typedef struct {
+    size_t   n_params;
+    int      sync_every_local_steps;  /* W2500-1913: configurable local SGD stride K */
+    double   outer_lr;                /* configurable outer step size */
+    double   outer_beta;              /* W2500-1915: configurable outer Nesterov beta */
+    uint64_t max_staleness;           /* W2500-1921: max tolerated version lag */
+    uint64_t outer_version;           /* W2500-1922: monotonic outer parameter version fence */
+    float   *outer_params;            /* outer reference theta_outer [n_params] */
+    float   *outer_m;                 /* outer Nesterov momentum buffer [n_params] */
+    float   *pseudo_grad;             /* averaged pseudo-gradient [n_params] */
+} WuBuDiLoCoState;
+
+int    wubu_diloco_init(WuBuDiLoCoState *ds,
+                        const float *init_params,
+                        size_t n_params,
+                        int sync_every_local_steps,
+                        double outer_lr,
+                        double outer_beta,
+                        uint64_t max_staleness);
+void   wubu_diloco_destroy(WuBuDiLoCoState *ds);
+double wubu_diloco_staleness_weight(const WuBuDiLoCoState *ds, uint64_t worker_param_version);
+bool   wubu_diloco_version_fence(const WuBuDiLoCoState *ds, uint64_t worker_param_version);
+int    wubu_diloco_compute_pseudo_grad(WuBuDiLoCoState *ds,
+                                       const float *const *worker_local_params,
+                                       const uint64_t *worker_param_versions,
+                                       int num_workers,
+                                       int *out_accepted_workers);
+int    wubu_diloco_outer_nesterov_step(WuBuDiLoCoState *ds, float *out_broadcast_params);
+
+/* W2500-1930: Framed TCP hive message codec ([magic, len, type, version] + payload) */
+#define WUBU_HIVE_FRAME_MAGIC 0x57424846u /* 'WBHF' */
+#define WUBU_HIVE_FRAME_HEADER_BYTES 20u
+
+typedef struct {
+    uint32_t magic;
+    uint32_t payload_len;
+    uint32_t msg_type;
+    uint64_t version;
+} WuBuHiveFrameHeader;
+
+int wubu_hive_frame_encode(uint32_t msg_type,
+                           uint64_t version,
+                           const void *payload,
+                           uint32_t payload_len,
+                           uint32_t max_frame_bytes,
+                           uint8_t *out_buf,
+                           size_t out_cap,
+                           size_t *out_written);
+
+int wubu_hive_frame_decode(const uint8_t *in_buf,
+                           size_t in_len,
+                           uint32_t max_frame_bytes,
+                           WuBuHiveFrameHeader *out_hdr,
+                           const uint8_t **out_payload);
 
 #endif /* WUBU_HIVE_H */

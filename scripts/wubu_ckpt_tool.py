@@ -521,9 +521,44 @@ def cmd_prune(args) -> int:
     return 0
 
 
+
+# Wave 6C Modularity Helpers (W2500-2003, 2004, 2031, 2032, 2039)
+VALID_TENSOR_PREFIXES = ("tok.", "layer.", "head.", "mod.", "opt.", "plato.", "omni.", "emb.", "ln_f.")
+DTYPE_TAGS = {0: "f32", 1: "f16", 2: "bf16", 3: "int8", 4: "f64"}
+
+
+def align_up_64(offset: int) -> int:
+    return (int(offset) + 63) & ~63
+
+
+def is_valid_tensor_prefix(name: str) -> bool:
+    return any(name.startswith(p) and len(name) > len(p) for p in VALID_TENSOR_PREFIXES)
+
+
+def is_canonical_tensor_order(names: list[str]) -> bool:
+    return all(names[i - 1] < names[i] for i in range(1, len(names)))
+
+
+def format_tensor_shape_kv(name: str, shape: list[int]) -> str:
+    return f"tensor.{name}.shape=[{','.join(str(int(x)) for x in shape)}]"
+
+
+def run_ckpt_self_test() -> int:
+    assert align_up_64(0) == 0 and align_up_64(1) == 64 and align_up_64(64) == 64 and align_up_64(65) == 128
+    assert is_valid_tensor_prefix("layer.0.w_in") and is_valid_tensor_prefix("mod.vision_zephyr.stem")
+    assert not is_valid_tensor_prefix("bad_weight")
+    assert is_canonical_tensor_order(["head.lm_w", "layer.0.w_in", "tok.emb"])
+    assert not is_canonical_tensor_order(["tok.emb", "head.lm_w"])
+    assert format_tensor_shape_kv("layer.0.w_in", [64, 64]) == "tensor.layer.0.w_in.shape=[64,64]"
+    assert DTYPE_TAGS[0] == "f32" and DTYPE_TAGS[1] == "f16"
+    print(json.dumps({"self_test": "PASS", "wave6c_ckpt_modularity": True}, sort_keys=True))
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="WuBu .wubu checkpoint inspection, verification, diff, manifest & overlap CLI")
-    sub = ap.add_subparsers(dest="cmd", required=True)
+    ap.add_argument("--self-test", action="store_true", help="Run offline checkpoint modularity self-test")
+    sub = ap.add_subparsers(dest="cmd", required=False)
 
     p_ins = sub.add_parser("inspect", help="Inspect WUBUWUBU header, KV config, and tensor stats")
     p_ins.add_argument("checkpoint")
@@ -567,6 +602,11 @@ def main(argv=None) -> int:
     p_pr.set_defaults(func=cmd_prune)
 
     args = ap.parse_args(argv)
+    if args.self_test:
+        return run_ckpt_self_test()
+    if not args.cmd:
+        ap.print_help()
+        return 2
     return args.func(args)
 
 

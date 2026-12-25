@@ -1,0 +1,536 @@
+{
+  "wave": "Wave 6C",
+  "branch": "feat/wave6-data-hive-eval",
+  "domains": [
+    "04_data_curriculum_replay",
+    "08_training_loop_hive",
+    "09_checkpoints_modularity",
+    "10_evals_hygiene_safety"
+  ],
+  "count": 50,
+  "deliverables": [
+    "C11 Power-of-Two Replay Ring + 11 Python Replay Stratification/Coverage/Schedule Upgrades + Transactional Stream Safety (scripts/stream_parquet.py, src/wubu_model.c)",
+    "Hive Sample-Weighted Reduction, Chunked All-Reduce, DiLoCo Pseudo-Gradient & Outer Nesterov Momentum, Staleness/Version Fence, Heartbeats & Framed TCP Codec (include/wubu_hive.h, src/wubu_hive.c)",
+    "Canonical Tensor Directory, Shape/Dtype/Prefix/Alias/64B-Align Modularity, Borrowed Params Mode, Ball Plugin ABI & Tangent-Space LoRA Plugin (include/wubu_model.h, src/wubu_model.c, scripts/wubu_ckpt_tool.py)",
+    "Gradient-Free, Sliding-Window (p50/p95), and Hive-Batched Eval, Logits/Step Parity & Ball Containment Probes, Strict Config Load, Scorecard Safety & scripts/safety_check.sh"
+  ],
+  "implemented": [
+    {
+      "id": "W2500-0781",
+      "domain": "04_data_curriculum_replay",
+      "title": "C11 power-of-two replay ring in stream path",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "WuBuReplayRing power-of-two ring push/sample verified in test_wave6c_infra"
+    },
+    {
+      "id": "W2500-0779",
+      "domain": "04_data_curriculum_replay",
+      "title": "Loss-stratified replay storage",
+      "files": [
+        "scripts/stream_parquet.py"
+      ],
+      "verification": "LossStratifiedReplay priority slab tested in --self-test"
+    },
+    {
+      "id": "W2500-0780",
+      "domain": "04_data_curriculum_replay",
+      "title": "N-gram coverage replay sampling",
+      "files": [
+        "scripts/stream_parquet.py"
+      ],
+      "verification": "NgramCoverageReplay 4-gram bucket uniform sampler tested in --self-test"
+    },
+    {
+      "id": "W2500-0782",
+      "domain": "04_data_curriculum_replay",
+      "title": "Adaptive replay ratio cap on val improvement",
+      "files": [
+        "scripts/stream_parquet.py"
+      ],
+      "verification": "AdaptiveReplayController val-improvement cap & regression bump tested in --self-test"
+    },
+    {
+      "id": "W2500-0783",
+      "domain": "04_data_curriculum_replay",
+      "title": "Best-checkpoint anchored replay samples",
+      "files": [
+        "scripts/stream_parquet.py"
+      ],
+      "verification": "AnchoredReplayBuffer best-checkpoint anchor slice tested in --self-test"
+    },
+    {
+      "id": "W2500-0785",
+      "domain": "04_data_curriculum_replay",
+      "title": "Document-aligned replay chunking",
+      "files": [
+        "scripts/stream_parquet.py"
+      ],
+      "verification": "doc_aligned_replay_chunk whole-doc boundary sampling tested in --self-test"
+    },
+    {
+      "id": "W2500-0786",
+      "domain": "04_data_curriculum_replay",
+      "title": "Replay buffer hash compaction",
+      "files": [
+        "scripts/stream_parquet.py"
+      ],
+      "verification": "compact_replay_blocks 64-bit hash dedup compaction tested in --self-test"
+    },
+    {
+      "id": "W2500-0787",
+      "domain": "04_data_curriculum_replay",
+      "title": "Rare-byte coverage replay quota",
+      "files": [
+        "scripts/stream_parquet.py"
+      ],
+      "verification": "RareByteQuotaTracker byte histogram rare-byte quota tested in --self-test"
+    },
+    {
+      "id": "W2500-0789",
+      "domain": "04_data_curriculum_replay",
+      "title": "Per-epoch without-replacement replay sampling",
+      "files": [
+        "scripts/stream_parquet.py"
+      ],
+      "verification": "EpochWithoutReplacementSampler shuffled per-epoch queue tested in --self-test"
+    },
+    {
+      "id": "W2500-0791",
+      "domain": "04_data_curriculum_replay",
+      "title": "Replay temperature tuning via beta parameter",
+      "files": [
+        "scripts/stream_parquet.py"
+      ],
+      "verification": "temperature_weighted_sample + --replay-temp CLI flag tested in --self-test"
+    },
+    {
+      "id": "W2500-0793",
+      "domain": "04_data_curriculum_replay",
+      "title": "KL-divergence-scaled replay size",
+      "files": [
+        "scripts/stream_parquet.py"
+      ],
+      "verification": "kl_scaled_replay_share KL/(1+KL) histogram scaling tested in --self-test"
+    },
+    {
+      "id": "W2500-0797",
+      "domain": "04_data_curriculum_replay",
+      "title": "Cosine-annealed replay ratio over cycles",
+      "files": [
+        "scripts/stream_parquet.py"
+      ],
+      "verification": "cosine_anneal_replay_ratio cosine cycle schedule tested in --self-test"
+    },
+    {
+      "id": "W2500-1908",
+      "domain": "08_training_loop_hive",
+      "title": "Sample-count weighted hive reduction mode",
+      "files": [
+        "include/wubu_hive.h",
+        "src/wubu_hive.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "WuBuHiveWeightMode sample-count weighted reduction verified in test_wave6c_infra"
+    },
+    {
+      "id": "W2500-1909",
+      "domain": "08_training_loop_hive",
+      "title": "Chunked parameter all-reduce primitive",
+      "files": [
+        "include/wubu_hive.h",
+        "src/wubu_hive.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "wubu_hive_allreduce_params_f32 chunked all-reduce verified in test_wave6c_infra"
+    },
+    {
+      "id": "W2500-1913",
+      "domain": "08_training_loop_hive",
+      "title": "Synchronous Local-SGD synchronization stride",
+      "files": [
+        "include/wubu_hive.h",
+        "src/wubu_hive.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "WuBuDiLoCoState configurable sync_every_local_steps verified in test_wave6c_infra"
+    },
+    {
+      "id": "W2500-1914",
+      "domain": "08_training_loop_hive",
+      "title": "DiLoCo pseudo-gradient delta computation",
+      "files": [
+        "include/wubu_hive.h",
+        "src/wubu_hive.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "wubu_diloco_compute_pseudo_grad averaged delta_w verified in test_wave6c_infra"
+    },
+    {
+      "id": "W2500-1915",
+      "domain": "08_training_loop_hive",
+      "title": "Outer Nesterov momentum state",
+      "files": [
+        "include/wubu_hive.h",
+        "src/wubu_hive.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "wubu_diloco_outer_nesterov_step outer momentum verified in test_wave6c_infra"
+    },
+    {
+      "id": "W2500-1921",
+      "domain": "08_training_loop_hive",
+      "title": "Staleness-bounded asynchronous Local-SGD",
+      "files": [
+        "include/wubu_hive.h",
+        "src/wubu_hive.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "wubu_diloco_staleness_weight lag downweight & cutoff verified in test_wave6c_infra"
+    },
+    {
+      "id": "W2500-1922",
+      "domain": "08_training_loop_hive",
+      "title": "Async worker version fence",
+      "files": [
+        "include/wubu_hive.h",
+        "src/wubu_hive.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "wubu_compute_hive_outer_version & wubu_diloco_version_fence verified in test_wave6c_infra"
+    },
+    {
+      "id": "W2500-1925",
+      "domain": "08_training_loop_hive",
+      "title": "Worker heartbeat liveness register",
+      "files": [
+        "include/wubu_hive.h",
+        "src/wubu_hive.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "WuBuWorkerCell.last_heartbeat_ns & wubu_compute_hive_check_heartbeats verified in test_wave6c_infra"
+    },
+    {
+      "id": "W2500-1930",
+      "domain": "08_training_loop_hive",
+      "title": "Framed TCP hive message codec",
+      "files": [
+        "include/wubu_hive.h",
+        "src/wubu_hive.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "wubu_hive_frame_encode/decode [magic,len,type,version] codec verified in test_wave6c_infra"
+    },
+    {
+      "id": "W2500-1879",
+      "domain": "08_training_loop_hive",
+      "title": "Cursor commit only after successful flush",
+      "files": [
+        "scripts/stream_parquet.py"
+      ],
+      "verification": "TransactionalCursor flush+rc==0 gated commit tested in --self-test"
+    },
+    {
+      "id": "W2500-1880",
+      "domain": "08_training_loop_hive",
+      "title": "UTF-8-safe row truncation at byte budget",
+      "files": [
+        "scripts/stream_parquet.py"
+      ],
+      "verification": "utf8_safe_truncate_bytes multi-byte UTF-8 boundary guard tested in --self-test"
+    },
+    {
+      "id": "W2500-1896",
+      "domain": "08_training_loop_hive",
+      "title": "Partial pipe write retry loop",
+      "files": [
+        "scripts/stream_parquet.py"
+      ],
+      "verification": "write_all_retry short-write & InterruptedError retry loop tested in --self-test"
+    },
+    {
+      "id": "W2500-2003",
+      "domain": "09_checkpoints_modularity",
+      "title": "Per-tensor shape KV emission",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "scripts/wubu_ckpt_tool.py",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "wubu_tensor_format_shape_kv & format_tensor_shape_kv verified in C11 & Python tests"
+    },
+    {
+      "id": "W2500-2004",
+      "domain": "09_checkpoints_modularity",
+      "title": "Per-tensor dtype tag field",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "scripts/wubu_ckpt_tool.py",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "WuBuTensorDtype enum & DTYPE_TAGS verified in C11 & Python tests"
+    },
+    {
+      "id": "W2500-2005",
+      "domain": "09_checkpoints_modularity",
+      "title": "Tensor directory offset table",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "WuBuTensorDir & binary search wubu_tensor_dir_find verified in test_wave6c_infra"
+    },
+    {
+      "id": "W2500-2031",
+      "domain": "09_checkpoints_modularity",
+      "title": "Canonical tensor ordering",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "scripts/wubu_ckpt_tool.py",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "wubu_tensor_dir_sort_canonical & is_canonical verified in C11 & Python tests"
+    },
+    {
+      "id": "W2500-2032",
+      "domain": "09_checkpoints_modularity",
+      "title": "Tensor name prefix validation",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "scripts/wubu_ckpt_tool.py",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "wubu_tensor_name_valid_prefix & is_valid_tensor_prefix verified in C11 & Python tests"
+    },
+    {
+      "id": "W2500-2035",
+      "domain": "09_checkpoints_modularity",
+      "title": "Frozen tensor bit flag",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "WUBU_TENSOR_FLAG_FROZEN & wubu_tensor_is_frozen verified in test_wave6c_infra"
+    },
+    {
+      "id": "W2500-2037",
+      "domain": "09_checkpoints_modularity",
+      "title": "Tensor alias table",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "WuBuTensorAlias & wubu_tensor_resolve_alias verified in test_wave6c_infra"
+    },
+    {
+      "id": "W2500-2039",
+      "domain": "09_checkpoints_modularity",
+      "title": "64-byte tensor payload padding",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "scripts/wubu_ckpt_tool.py",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "wubu_align_up_64 & align_up_64 verified in C11 & Python tests"
+    },
+    {
+      "id": "W2500-2065",
+      "domain": "09_checkpoints_modularity",
+      "title": "Borrowed params pointer mode",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "WuBuModel.borrowed_params & wubu_model_attach_borrowed_params verified under ASan/LSan"
+    },
+    {
+      "id": "W2500-2183",
+      "domain": "09_checkpoints_modularity",
+      "title": "Ball plugin ops interface header",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "WuBuBallPluginOps interface struct verified in test_wave6c_infra"
+    },
+    {
+      "id": "W2500-2189",
+      "domain": "09_checkpoints_modularity",
+      "title": "Plugin ABI version field",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "WUBU_PLUGIN_ABI & wubu_ball_plugin_validate_abi verified in test_wave6c_infra"
+    },
+    {
+      "id": "W2500-2207",
+      "domain": "09_checkpoints_modularity",
+      "title": "Low-rank adapter ball plugin",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "WuBuLoRABallPlugin tangent-space forward/backward/save/load verified in test_wave6c_infra"
+    },
+    {
+      "id": "W2500-2253",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Sliding-window eval with context warmup",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "wubu_eval_sliding_window context warmup evaluation verified in test_wave6c_infra"
+    },
+    {
+      "id": "W2500-2261",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Gradient-free eval forward path",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "wubu_eval_bytes_nograd gradient-free forward eval verified in test_wave6c_infra"
+    },
+    {
+      "id": "W2500-2265",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Track exact scored byte count per window",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "WuBuSlidingEvalStats.scored_bytes exact tracking verified in test_wave6c_infra"
+    },
+    {
+      "id": "W2500-2269",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Eval latency percentiles p50 and p95 per window",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "WuBuSlidingEvalStats p50_ms/p95_ms latency percentiles verified in test_wave6c_infra"
+    },
+    {
+      "id": "W2500-2270",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Batched eval windows through the hive worker pool",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "wubu_eval_bytes_hive parallel hive window eval matches single-thread nograd"
+    },
+    {
+      "id": "W2500-2274",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Cross-check seq_logits final row against forward-backward loss",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "wubu_verify_logits_loss_parity CE parity < 1e-4 verified in test_wave6c_infra"
+    },
+    {
+      "id": "W2500-2326",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Per-layer ball containment fraction probe",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "wubu_probe_ball_containment norm2 & containment fraction verified in test_wave6c_infra"
+    },
+    {
+      "id": "W2500-2338",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Step-token versus seq-logits norm parity check",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "wubu_verify_step_seq_parity step_token vs seq_logits verified in test_wave6c_infra"
+    },
+    {
+      "id": "W2500-2431",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Refuse loading a checkpoint whose config mismatches",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "wubu_load_strict_config returns WUBU_LOAD_ERR_CONFIG_MISMATCH (-7) on mismatch"
+    },
+    {
+      "id": "W2500-2282",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Scorecard regression exit code convention",
+      "files": [
+        "scripts/eval_scorecard.py"
+      ],
+      "verification": "evaluate_regression_exit_code structured exit codes (0,2,3,4,5) tested in --self-test"
+    },
+    {
+      "id": "W2500-2286",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Scorecard PPL to BPC consistency check",
+      "files": [
+        "scripts/eval_scorecard.py"
+      ],
+      "verification": "verify_ppl_bpc_consistency PPL==2**BPC check tested in --self-test"
+    },
+    {
+      "id": "W2500-2296",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Scorecard NaN and Inf metric rejection",
+      "files": [
+        "scripts/eval_scorecard.py"
+      ],
+      "verification": "validate_finite_metrics NaN/Inf rejection rc=5 tested in --self-test"
+    },
+    {
+      "id": "W2500-2294",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Scorecard emits markdown block for training_log",
+      "files": [
+        "scripts/eval_scorecard.py"
+      ],
+      "verification": "format_scorecard_markdown + --scorecard-md flag tested in --self-test"
+    },
+    {
+      "id": "W2500-2500",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Safety checklist self-check script",
+      "files": [
+        "scripts/safety_check.sh"
+      ],
+      "verification": "scripts/safety_check.sh full checklist gate runner verified"
+    }
+  ]
+}

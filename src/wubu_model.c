@@ -1766,7 +1766,7 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
 void wubu_free(WuBuModel *m)
 {
     if (!m) return;
-    free(m->params);
+    if (!m->borrowed_params) free(m->params);
     free(m->opt_m);
     free(m->opt_v);
     free(m->opt_muon);
@@ -9853,4 +9853,678 @@ int wubu_load_quarantine(WuBuModel *m, const char *path)
         return -4;
     }
     return rc;
+}
+
+/* ============================================================================
+ * Wave 6C: C11 Replay Ring, Tensor Directory & Modularity, Ball Plugin ABI,
+ *          Gradient-Free / Sliding-Window / Hive Eval & Safety Probes
+ * ============================================================================ */
+
+/* W2500-0781: C11 power-of-two replay ring in stream path */
+int wubu_replay_ring_init(WuBuReplayRing *r, size_t min_cap_bytes)
+{
+    if (!r || min_cap_bytes == 0u) return -1;
+    size_t cap = 64u;
+    while (cap < min_cap_bytes && cap <= (SIZE_MAX >> 1)) cap <<= 1;
+    if (cap < min_cap_bytes) return -2;
+    memset(r, 0, sizeof(*r));
+    r->buf = (uint8_t *)calloc(cap, 1u);
+    if (!r->buf) return -3;
+    r->cap = cap;
+    r->mask = cap - 1u;
+    return 0;
+}
+
+void wubu_replay_ring_free(WuBuReplayRing *r)
+{
+    if (!r) return;
+    free(r->buf);
+    memset(r, 0, sizeof(*r));
+}
+
+void wubu_replay_ring_push(WuBuReplayRing *r, const uint8_t *data, size_t len)
+{
+    if (!r || !r->buf || !data || len == 0u) return;
+    for (size_t i = 0u; i < len; i++) {
+        r->buf[r->write_pos & r->mask] = data[i];
+        r->write_pos++;
+        if (r->filled < r->cap) r->filled++;
+    }
+}
+
+int wubu_replay_ring_sample_window(const WuBuReplayRing *r, uint64_t rng,
+                                   uint8_t *out_buf, size_t win_len)
+{
+    if (!r || !r->buf || !out_buf || win_len == 0u || r->filled < win_len) return -1;
+    size_t base_start = (r->filled < r->cap) ? 0u : (r->write_pos & r->mask);
+    size_t max_off = r->filled - win_len + 1u;
+    size_t off = (r->filled == r->cap)
+                     ? ((size_t)(rng & (uint64_t)r->mask))
+                     : ((size_t)(rng % (uint64_t)max_off));
+    for (size_t i = 0u; i < win_len; i++) {
+        out_buf[i] = r->buf[(base_start + off + i) & r->mask];
+    }
+    return 0;
+}
+
+/* W2500-2003, 2004, 2005, 2031, 2032, 2035, 2037, 2039 */
+uint64_t wubu_align_up_64(uint64_t offset)
+{
+    return (offset + 63ull) & ~63ull;
+}
+
+bool wubu_tensor_name_valid_prefix(const char *name)
+{
+    if (!name || name[0] == '\0') return false;
+    static const char *const k_prefixes[] = {
+        "tok.", "layer.", "head.", "mod.", "opt.", "plato.", "omni.", "emb.", "ln_f."
+    };
+    for (size_t i = 0u; i < sizeof(k_prefixes) / sizeof(k_prefixes[0]); i++) {
+        size_t plen = strlen(k_prefixes[i]);
+        if (strncmp(name, k_prefixes[i], plen) == 0 && name[plen] != '\0') return true;
+    }
+    return false;
+}
+
+int wubu_tensor_dir_init(WuBuTensorDir *dir, size_t init_cap)
+{
+    if (!dir) return -1;
+    memset(dir, 0, sizeof(*dir));
+    size_t cap = (init_cap > 0u) ? init_cap : 16u;
+    dir->entries = (WuBuTensorDirEntry *)calloc(cap, sizeof(WuBuTensorDirEntry));
+    if (!dir->entries) return -2;
+    dir->cap = cap;
+    return 0;
+}
+
+void wubu_tensor_dir_free(WuBuTensorDir *dir)
+{
+    if (!dir) return;
+    free(dir->entries);
+    memset(dir, 0, sizeof(*dir));
+}
+
+int wubu_tensor_dir_add(WuBuTensorDir *dir, const WuBuTensorDirEntry *entry)
+{
+    if (!dir || !entry || entry->name[0] == '\0') return -1;
+    if (dir->count == dir->cap) {
+        size_t ncap = (dir->cap > 0u) ? dir->cap * 2u : 16u;
+        WuBuTensorDirEntry *ne = (WuBuTensorDirEntry *)realloc(dir->entries, ncap * sizeof(WuBuTensorDirEntry));
+        if (!ne) return -2;
+        dir->entries = ne;
+        dir->cap = ncap;
+    }
+    dir->entries[dir->count++] = *entry;
+    return 0;
+}
+
+static int cmp_tensor_dir_entry(const void *a, const void *b)
+{
+    const WuBuTensorDirEntry *ea = (const WuBuTensorDirEntry *)a;
+    const WuBuTensorDirEntry *eb = (const WuBuTensorDirEntry *)b;
+    return strcmp(ea->name, eb->name);
+}
+
+void wubu_tensor_dir_sort_canonical(WuBuTensorDir *dir)
+{
+    if (!dir || !dir->entries || dir->count < 2u) return;
+    qsort(dir->entries, dir->count, sizeof(WuBuTensorDirEntry), cmp_tensor_dir_entry);
+}
+
+bool wubu_tensor_dir_is_canonical(const WuBuTensorDir *dir)
+{
+    if (!dir || dir->count < 2u) return true;
+    for (size_t i = 1u; i < dir->count; i++) {
+        if (strcmp(dir->entries[i - 1u].name, dir->entries[i].name) >= 0) return false;
+    }
+    return true;
+}
+
+const WuBuTensorDirEntry *wubu_tensor_dir_find(const WuBuTensorDir *dir, const char *name)
+{
+    if (!dir || !dir->entries || !name || dir->count == 0u) return NULL;
+    size_t lo = 0u, hi = dir->count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2u;
+        int c = strcmp(dir->entries[mid].name, name);
+        if (c == 0) return &dir->entries[mid];
+        if (c < 0) lo = mid + 1u;
+        else hi = mid;
+    }
+    return NULL;
+}
+
+bool wubu_tensor_is_frozen(const WuBuTensorDirEntry *entry)
+{
+    return entry && ((entry->flags & WUBU_TENSOR_FLAG_FROZEN) != 0u);
+}
+
+int wubu_tensor_format_shape_kv(const WuBuTensorDirEntry *entry, char *out_buf, size_t out_cap)
+{
+    if (!entry || !out_buf || out_cap < 16u) return -1;
+    uint32_t r = (entry->rank <= 4u) ? entry->rank : 4u;
+    int n = snprintf(out_buf, out_cap, "tensor.%s.shape=[", entry->name);
+    if (n < 0 || (size_t)n >= out_cap) return -2;
+    size_t pos = (size_t)n;
+    for (uint32_t i = 0u; i < r; i++) {
+        int m = snprintf(out_buf + pos, out_cap - pos, "%s%llu",
+                         (i > 0u) ? "," : "", (unsigned long long)entry->shape[i]);
+        if (m < 0 || pos + (size_t)m >= out_cap) return -2;
+        pos += (size_t)m;
+    }
+    if (pos + 2u > out_cap) return -2;
+    out_buf[pos++] = ']';
+    out_buf[pos] = '\0';
+    return 0;
+}
+
+const char *wubu_tensor_resolve_alias(const char *name, const WuBuTensorAlias *aliases, size_t n_aliases)
+{
+    if (!name) return NULL;
+    for (size_t i = 0u; i < n_aliases; i++) {
+        if (aliases[i].old_name && aliases[i].new_name && strcmp(name, aliases[i].old_name) == 0) {
+            return aliases[i].new_name;
+        }
+    }
+    return name;
+}
+
+/* W2500-2065: Borrowed params pointer mode */
+int wubu_model_attach_borrowed_params(WuBuModel *m, const WuBuConfig *cfg,
+                                      float *ext_params, size_t ext_n_params)
+{
+    if (!m || !cfg || !ext_params) return -1;
+    WuBuModel tmp;
+    if (wubu_init(&tmp, cfg, 1ull) != 0) return -2;
+    if (ext_n_params != tmp.n_params) {
+        wubu_free(&tmp);
+        return -3;
+    }
+    free(tmp.params);
+    tmp.params = ext_params;
+    tmp.borrowed_params = true;
+    *m = tmp;
+    return 0;
+}
+
+/* W2500-2183, 2189, 2207: Ball Plugin Ops & Tangent-Space LoRA Plugin */
+bool wubu_ball_plugin_validate_abi(const WuBuBallPluginOps *ops)
+{
+    return ops && ops->name && ops->abi_version == WUBU_PLUGIN_ABI &&
+           ops->forward && ops->backward && ops->state_size && ops->save && ops->load;
+}
+
+int wubu_lora_ball_plugin_init(WuBuLoRABallPlugin *p, size_t dim, size_t rank, double alpha, uint64_t seed)
+{
+    if (!p || dim == 0u || rank == 0u || !isfinite(alpha) || alpha <= 0.0) return -1;
+    memset(p, 0, sizeof(*p));
+    p->dim = dim;
+    p->rank = rank;
+    p->alpha = alpha;
+    p->A = (float *)calloc(rank * dim, sizeof(float));
+    p->B = (float *)calloc(dim * rank, sizeof(float));
+    if (!p->A || !p->B) {
+        wubu_lora_ball_plugin_free(p);
+        return -2;
+    }
+    uint64_t st = seed ? seed : 0x9e3779b97f4a7c15ull;
+    double scale = 1.0 / sqrt((double)dim);
+    for (size_t i = 0u; i < rank * dim; i++) {
+        st ^= st >> 12; st ^= st << 25; st ^= st >> 27;
+        uint64_t z = st * 2685821657736338717ull;
+        double u = ((double)(z >> 11) * (1.0 / 9007199254740992.0)) * 2.0 - 1.0;
+        p->A[i] = (float)(u * scale);
+    }
+    /* B initialized to zero so initial LoRA delta is exact identity */
+    return 0;
+}
+
+void wubu_lora_ball_plugin_free(WuBuLoRABallPlugin *p)
+{
+    if (!p) return;
+    free(p->A);
+    free(p->B);
+    memset(p, 0, sizeof(*p));
+}
+
+static int lora_plugin_forward(void *state, const float *in_t, float *out_t, size_t dim)
+{
+    WuBuLoRABallPlugin *p = (WuBuLoRABallPlugin *)state;
+    if (!p || !in_t || !out_t || dim != p->dim) return -1;
+    double sc = p->alpha / (double)p->rank;
+    float *h = (float *)calloc(p->rank, sizeof(float));
+    if (!h) return -2;
+    for (size_t r = 0u; r < p->rank; r++) {
+        double acc = 0.0;
+        const float *ar = p->A + r * dim;
+        for (size_t j = 0u; j < dim; j++) acc += (double)ar[j] * (double)in_t[j];
+        h[r] = (float)acc;
+    }
+    for (size_t i = 0u; i < dim; i++) {
+        double acc = (double)in_t[i];
+        const float *bi = p->B + i * p->rank;
+        for (size_t r = 0u; r < p->rank; r++) acc += sc * (double)bi[r] * (double)h[r];
+        out_t[i] = (float)acc;
+    }
+    free(h);
+    return 0;
+}
+
+static int lora_plugin_backward(void *state, const float *in_t, const float *dout_t,
+                                float *din_t, size_t dim, double lr)
+{
+    WuBuLoRABallPlugin *p = (WuBuLoRABallPlugin *)state;
+    if (!p || !in_t || !dout_t || !din_t || dim != p->dim) return -1;
+    double sc = p->alpha / (double)p->rank;
+    float *h  = (float *)calloc(p->rank, sizeof(float));
+    float *dh = (float *)calloc(p->rank, sizeof(float));
+    if (!h || !dh) { free(h); free(dh); return -2; }
+    for (size_t r = 0u; r < p->rank; r++) {
+        double acc = 0.0;
+        const float *ar = p->A + r * dim;
+        for (size_t j = 0u; j < dim; j++) acc += (double)ar[j] * (double)in_t[j];
+        h[r] = (float)acc;
+    }
+    for (size_t r = 0u; r < p->rank; r++) {
+        double acc = 0.0;
+        for (size_t i = 0u; i < dim; i++) acc += sc * (double)p->B[i * p->rank + r] * (double)dout_t[i];
+        dh[r] = (float)acc;
+    }
+    for (size_t j = 0u; j < dim; j++) {
+        double acc = (double)dout_t[j];
+        for (size_t r = 0u; r < p->rank; r++) acc += (double)p->A[r * dim + j] * (double)dh[r];
+        din_t[j] = (float)acc;
+    }
+    if (lr > 0.0) {
+        for (size_t i = 0u; i < dim; i++) {
+            float *bi = p->B + i * p->rank;
+            for (size_t r = 0u; r < p->rank; r++) {
+                bi[r] -= (float)(lr * sc * (double)dout_t[i] * (double)h[r]);
+            }
+        }
+        for (size_t r = 0u; r < p->rank; r++) {
+            float *ar = p->A + r * dim;
+            for (size_t j = 0u; j < dim; j++) {
+                ar[j] -= (float)(lr * (double)dh[r] * (double)in_t[j]);
+            }
+        }
+    }
+    free(h);
+    free(dh);
+    return 0;
+}
+
+static size_t lora_plugin_state_size(const void *state)
+{
+    const WuBuLoRABallPlugin *p = (const WuBuLoRABallPlugin *)state;
+    if (!p) return 0u;
+    return (2u * p->rank * p->dim) * sizeof(float);
+}
+
+static int lora_plugin_save(const void *state, uint8_t *buf, size_t cap, size_t *out_written)
+{
+    const WuBuLoRABallPlugin *p = (const WuBuLoRABallPlugin *)state;
+    if (!p || !buf || !out_written) return -1;
+    size_t ab_bytes = p->rank * p->dim * sizeof(float);
+    size_t need = 2u * ab_bytes;
+    if (cap < need) return -2;
+    memcpy(buf, p->A, ab_bytes);
+    memcpy(buf + ab_bytes, p->B, ab_bytes);
+    *out_written = need;
+    return 0;
+}
+
+static int lora_plugin_load(void *state, const uint8_t *buf, size_t len)
+{
+    WuBuLoRABallPlugin *p = (WuBuLoRABallPlugin *)state;
+    if (!p || !buf) return -1;
+    size_t ab_bytes = p->rank * p->dim * sizeof(float);
+    if (len != 2u * ab_bytes) return -2;
+    memcpy(p->A, buf, ab_bytes);
+    memcpy(p->B, buf + ab_bytes, ab_bytes);
+    return 0;
+}
+
+const WuBuBallPluginOps *wubu_lora_ball_plugin_ops(void)
+{
+    static const WuBuBallPluginOps k_ops = {
+        "wubu_lora_tangent",
+        WUBU_PLUGIN_ABI,
+        lora_plugin_forward,
+        lora_plugin_backward,
+        lora_plugin_state_size,
+        lora_plugin_save,
+        lora_plugin_load
+    };
+    return &k_ops;
+}
+
+
+static double state_max_ball_norm2(const WuBuModel *m, const WuBuState *st)
+{
+    if (!m || !st || !st->h_state) return 0.0;
+    size_t D = (size_t)m->cfg.d_model;
+    double mx = 0.0;
+    for (size_t s = 0u; s < st->n_state_slots; s++) {
+        uint32_t layer = (uint32_t)(s % (size_t)(m->cfg.n_layers ? m->cfg.n_layers : 1u));
+        double c = wubu_layer_curvature(m, layer);
+        const float *h = st->h_state + s * D;
+        double n2 = 0.0;
+        for (size_t j = 0u; j < D; j++) n2 += (double)h[j] * (double)h[j];
+        double bn2 = c * n2;
+        if (bn2 > mx) mx = bn2;
+    }
+    return mx;
+}
+
+/* Helper: NLL of target byte given 256 logits */
+static double logits256_nll(const float *logits, uint8_t target)
+{
+    double mx = (double)logits[0];
+    for (int i = 1; i < 256; i++) if ((double)logits[i] > mx) mx = (double)logits[i];
+    double s = 0.0;
+    for (int i = 0; i < 256; i++) s += exp((double)logits[i] - mx);
+    return (mx + log(s)) - (double)logits[target];
+}
+
+/* W2500-2261: Gradient-free eval forward path (uses wubu_step_token, zero backward/dW) */
+int wubu_eval_bytes_nograd(const WuBuModel *m,
+                           const uint8_t *data,
+                           size_t data_len,
+                           int max_seqs,
+                           WuBuEvalStats *out)
+{
+    if (!m || !data || !out || max_seqs <= 0) return -1;
+    memset(out, 0, sizeof(*out));
+    if (data_len < 2u) {
+        out->loss = NAN; out->bpc = NAN; out->ppl = NAN;
+        return WUBU_EVAL_ERR_TOO_SHORT;
+    }
+    size_t T = (size_t)m->cfg.ctx_len;
+    if (T >= data_len) T = data_len - 1u;
+    size_t avail = data_len - T;
+    int n_win = (int)(avail / T);
+    if (n_win < 1) n_win = 1;
+    if (n_win > max_seqs) n_win = max_seqs;
+
+    WuBuState st;
+    if (wubu_state_init(&st, &m->cfg) != 0) return -3;
+    float logits[256];
+    double total_nll = 0.0;
+    size_t total_tok = 0u;
+    double max_bn2 = 0.0;
+    for (int w = 0; w < n_win; w++) {
+        size_t off = (n_win == 1) ? 0u : ((size_t)w * (avail - 1u)) / (size_t)(n_win - 1);
+        wubu_state_reset(&st);
+        for (size_t t = 0u; t < T; t++) {
+            wubu_step_token(m, &st, data[off + t], logits);
+            total_nll += logits256_nll(logits, data[off + t + 1u]);
+            total_tok++;
+            if (state_max_ball_norm2(m, &st) > max_bn2) max_bn2 = state_max_ball_norm2(m, &st);
+        }
+    }
+    wubu_state_free(&st);
+    double loss = total_nll / (double)total_tok;
+    out->loss = loss;
+    out->bpc  = loss / log(2.0);
+    out->ppl  = exp(loss);
+    out->tokens_evaluated = total_tok;
+    out->max_ball_norm2   = max_bn2;
+    return 0;
+}
+
+/* W2500-2253, 2265, 2269: Sliding-window eval with context warmup + exact scored bytes + p50/p95 latency */
+int wubu_eval_sliding_window(const WuBuModel *m,
+                             const uint8_t *data,
+                             size_t data_len,
+                             size_t warmup_len,
+                             size_t score_stride,
+                             int max_windows,
+                             WuBuSlidingEvalStats *out)
+{
+    if (!m || !data || !out || score_stride == 0u || max_windows <= 0) return -1;
+    memset(out, 0, sizeof(*out));
+    if (data_len < 2u) return WUBU_EVAL_ERR_TOO_SHORT;
+
+    WuBuState st;
+    if (wubu_state_init(&st, &m->cfg) != 0) return -3;
+    double *lat_ms = (double *)calloc((size_t)max_windows, sizeof(double));
+    if (!lat_ms) { wubu_state_free(&st); return -4; }
+
+    float logits[256];
+    double total_nll = 0.0;
+    size_t scored = 0u;
+    size_t n_win = 0u;
+    size_t pos = 0u;
+
+    while (pos + 1u < data_len && (int)n_win < max_windows) {
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+
+        size_t w_start = (pos > warmup_len) ? (pos - warmup_len) : 0u;
+        size_t s_end   = pos + score_stride;
+        if (s_end + 1u > data_len) s_end = data_len - 1u;
+        if (s_end <= pos) break;
+
+        wubu_state_reset(&st);
+        for (size_t i = w_start; i < s_end; i++) {
+            wubu_step_token(m, &st, data[i], logits);
+            if (i >= pos) {
+                total_nll += logits256_nll(logits, data[i + 1u]);
+                scored++;
+            }
+        }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        double dt = (double)(t1.tv_sec - t0.tv_sec) * 1000.0 +
+                    (double)(t1.tv_nsec - t0.tv_nsec) * 1e-6;
+        lat_ms[n_win++] = dt;
+        pos = s_end;
+    }
+
+    wubu_state_free(&st);
+    if (scored == 0u || n_win == 0u) {
+        free(lat_ms);
+        return WUBU_EVAL_ERR_TOO_SHORT;
+    }
+    qsort(lat_ms, n_win, sizeof(double), cmp_double_asc);
+    size_t i50 = (n_win - 1u) / 2u;
+    size_t i95 = ((n_win - 1u) * 95u) / 100u;
+
+    double loss = total_nll / (double)scored;
+    out->loss = loss;
+    out->bpc  = loss / log(2.0);
+    out->ppl  = exp(loss);
+    out->scored_bytes = scored;
+    out->n_windows    = n_win;
+    out->p50_ms       = lat_ms[i50];
+    out->p95_ms       = lat_ms[i95];
+    free(lat_ms);
+    return 0;
+}
+
+/* W2500-2270: Batched eval windows through the WuBuComputeHive worker pool */
+typedef struct {
+    const WuBuModel *m;
+    const uint8_t   *data;
+    size_t           data_len;
+    size_t           T;
+    size_t           avail;
+    int              n_win;
+} HiveEvalCtx;
+
+static void hive_eval_worker(int worker_rank, int active_workers, void *shared_ctx,
+                             double *local_grad, size_t n_params,
+                             double *local_loss_out, size_t *local_samples_out)
+{
+    HiveEvalCtx *ctx = (HiveEvalCtx *)shared_ctx;
+    (void)local_grad;
+    (void)n_params;
+    WuBuState st;
+    if (wubu_state_init(&st, &ctx->m->cfg) != 0) return;
+    float logits[256];
+    double sum_nll = 0.0;
+    size_t sum_tok = 0u;
+    for (int w = worker_rank; w < ctx->n_win; w += active_workers) {
+        size_t off = (ctx->n_win == 1)
+                         ? 0u
+                         : ((size_t)w * (ctx->avail - 1u)) / (size_t)(ctx->n_win - 1);
+        wubu_state_reset(&st);
+        for (size_t t = 0u; t < ctx->T; t++) {
+            wubu_step_token(ctx->m, &st, ctx->data[off + t], logits);
+            sum_nll += logits256_nll(logits, ctx->data[off + t + 1u]);
+            sum_tok++;
+        }
+    }
+    wubu_state_free(&st);
+    *local_loss_out = sum_nll;
+    *local_samples_out = sum_tok;
+}
+
+int wubu_eval_bytes_hive(const WuBuModel *m,
+                         const uint8_t *data,
+                         size_t data_len,
+                         int max_seqs,
+                         int num_workers,
+                         WuBuEvalStats *out)
+{
+    if (!m || !data || !out || max_seqs <= 0) return -1;
+    memset(out, 0, sizeof(*out));
+    if (data_len < 2u) return WUBU_EVAL_ERR_TOO_SHORT;
+    int nw = (num_workers > 0) ? num_workers : 1;
+    size_t T = (size_t)m->cfg.ctx_len;
+    if (T >= data_len) T = data_len - 1u;
+    size_t avail = data_len - T;
+    int n_win = (int)(avail / T);
+    if (n_win < 1) n_win = 1;
+    if (n_win > max_seqs) n_win = max_seqs;
+    if (nw > n_win) nw = n_win;
+
+    WuBuComputeHive hive;
+    if (wubu_compute_hive_init(&hive, nw, 1u) != 0) return -3;
+    HiveEvalCtx ctx = { m, data, data_len, T, avail, n_win };
+    double avg_loss = 0.0;
+    int rc = wubu_compute_hive_step(&hive, hive_eval_worker, &ctx, &avg_loss);
+    size_t tok = hive.last_samples;
+    wubu_compute_hive_destroy(&hive);
+    if (rc != 0 || tok == 0u) return -4;
+
+    out->loss = avg_loss;
+    out->bpc  = avg_loss / log(2.0);
+    out->ppl  = exp(avg_loss);
+    out->tokens_evaluated = tok;
+    return 0;
+}
+
+/* W2500-2274: Cross-check seq_logits final row against forward-backward loss */
+int wubu_verify_logits_loss_parity(const WuBuModel *m,
+                                   const uint8_t *tokens,
+                                   size_t seq_len,
+                                   double *out_logits_loss,
+                                   double *out_fb_loss,
+                                   double *out_abs_diff)
+{
+    if (!m || !tokens || seq_len < 2u) return -1;
+    double sum_nll = 0.0;
+    float logits[256];
+    for (size_t t = 1u; t < seq_len; t++) {
+        if (wubu_seq_logits(m, tokens, t, (m->cfg.n_loops > 0u ? m->cfg.n_loops : 1u), logits) != 0) return -2;
+        sum_nll += logits256_nll(logits, tokens[t]);
+    }
+    double logits_loss = sum_nll / (double)(seq_len - 1u);
+    double max_bn2 = 0.0;
+    double fb_loss = seq_forward_backward_impl(m, tokens, seq_len - 1u, effective_loops(&m->cfg), NULL, 0.0, &max_bn2, NULL, NULL, NULL, false, true, 0.0);
+    double diff = fabs(logits_loss - fb_loss);
+    if (out_logits_loss) *out_logits_loss = logits_loss;
+    if (out_fb_loss)     *out_fb_loss = fb_loss;
+    if (out_abs_diff)    *out_abs_diff = diff;
+    return isfinite(diff) ? 0 : -3;
+}
+
+/* W2500-2326: Per-layer / sequence ball containment fraction probe */
+int wubu_probe_ball_containment(const WuBuModel *m,
+                                const uint8_t *tokens,
+                                size_t seq_len,
+                                double boundary_eps,
+                                WuBuBallContainmentReport *out)
+{
+    if (!m || !tokens || seq_len == 0u || !out || boundary_eps < 0.0 || boundary_eps >= 1.0) return -1;
+    memset(out, 0, sizeof(*out));
+    WuBuState st;
+    if (wubu_state_init(&st, &m->cfg) != 0) return -2;
+    float logits[256];
+    double sum_n2 = 0.0;
+    double mn = 1e9, mx = 0.0;
+    size_t contained = 0u;
+    double thresh = 1.0 - boundary_eps;
+    for (size_t t = 0u; t < seq_len; t++) {
+        wubu_step_token(m, &st, tokens[t], logits);
+        double n2 = state_max_ball_norm2(m, &st);
+        sum_n2 += n2;
+        if (n2 < mn) mn = n2;
+        if (n2 > mx) mx = n2;
+        if (n2 < thresh) contained++;
+    }
+    wubu_state_free(&st);
+    out->mean_norm2 = sum_n2 / (double)seq_len;
+    out->min_norm2  = mn;
+    out->max_norm2  = mx;
+    out->contained_fraction = (double)contained / (double)seq_len;
+    out->positions_checked  = seq_len;
+    return 0;
+}
+
+/* W2500-2338: Step-token versus seq-logits norm & logit parity check */
+int wubu_verify_step_seq_parity(const WuBuModel *m,
+                                const uint8_t *tokens,
+                                size_t seq_len,
+                                double *out_max_logit_diff,
+                                double *out_max_norm2_diff)
+{
+    if (!m || !tokens || seq_len == 0u) return -1;
+    WuBuState st;
+    if (wubu_state_init(&st, &m->cfg) != 0) return -2;
+    float step_logits[256];
+    float seq_logits[256];
+    double step_max_bn2 = 0.0;
+    for (size_t t = 0u; t < seq_len; t++) {
+        wubu_step_token(m, &st, tokens[t], step_logits);
+        if (state_max_ball_norm2(m, &st) > step_max_bn2) step_max_bn2 = state_max_ball_norm2(m, &st);
+    }
+    wubu_state_free(&st);
+    if (wubu_seq_logits(m, tokens, seq_len, (m->cfg.n_loops > 0u ? m->cfg.n_loops : 1u), seq_logits) != 0) return -3;
+    double max_ldiff = 0.0;
+    for (int i = 0; i < 256; i++) {
+        double d = fabs((double)step_logits[i] - (double)seq_logits[i]);
+        if (d > max_ldiff) max_ldiff = d;
+    }
+    double fb_bn2 = 0.0;
+    if (seq_len >= 2u) {
+        (void)wubu_seq_forward_backward(m, tokens, seq_len - 1u, NULL, &fb_bn2);
+    } else {
+        fb_bn2 = step_max_bn2;
+    }
+    if (out_max_logit_diff) *out_max_logit_diff = max_ldiff;
+    if (out_max_norm2_diff) *out_max_norm2_diff = fabs(step_max_bn2 - fb_bn2);
+    return 0;
+}
+
+/* W2500-2431: Refuse loading a checkpoint whose config mismatches expected_cfg */
+int wubu_load_strict_config(WuBuModel *m, const char *path, const WuBuConfig *expected_cfg)
+{
+    if (!m || !path || !expected_cfg) return -1;
+    WuBuModel tmp;
+    int rc = wubu_load(&tmp, path);
+    if (rc != 0) return rc;
+    uint64_t exp_fp = wubu_config_fingerprint(expected_cfg);
+    uint64_t got_fp = wubu_config_fingerprint(&tmp.cfg);
+    if (exp_fp != got_fp ||
+        tmp.cfg.d_model  != expected_cfg->d_model ||
+        tmp.cfg.n_layers != expected_cfg->n_layers ||
+        tmp.cfg.d_ff     != expected_cfg->d_ff ||
+        tmp.cfg.ctx_len  != expected_cfg->ctx_len) {
+        wubu_free(&tmp);
+        return WUBU_LOAD_ERR_CONFIG_MISMATCH;
+    }
+    *m = tmp;
+    return 0;
 }
