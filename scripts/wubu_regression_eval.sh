@@ -160,12 +160,44 @@ PYEOF
   else
     gate_fail "Gate E: Smoke test failed ball closure or curvature check"
   fi
+  # Gate G: Checkpoint inspector/verifier/manifest + train/val overlap check (W2500-2048, W2500-2057, W2500-2378, W2500-2397)
+  SMOKE_MAN="/tmp/wubu_reg_smoke.manifest.json"
+  SMOKE_VAL2="/tmp/wubu_reg_smoke_disjoint.txt"
+  python3 -c "open('$SMOKE_VAL2','w').write('Completely separate held out validation strings alpha beta gamma delta. '*80)"
+  if python3 scripts/wubu_ckpt_tool.py verify "$SMOKE_CKPT" >/tmp/wubu_reg_g.out 2>&1 &&      python3 scripts/wubu_ckpt_tool.py manifest "$SMOKE_CKPT" --write "$SMOKE_MAN" >>/tmp/wubu_reg_g.out 2>&1 &&      python3 scripts/wubu_ckpt_tool.py manifest "$SMOKE_CKPT" --verify "$SMOKE_MAN" >>/tmp/wubu_reg_g.out 2>&1 &&      python3 scripts/wubu_ckpt_tool.py overlap --train "$SMOKE_TXT" --val "$SMOKE_VAL2" >>/tmp/wubu_reg_g.out 2>&1; then
+    gate_pass "Gate G: wubu_ckpt_tool.py verify + SHA-256 manifest seal/verify + overlap check passed"
+  else
+    cat /tmp/wubu_reg_g.out >&2
+    gate_fail "Gate G: wubu_ckpt_tool.py failed"
+  fi
+  rm -f "$SMOKE_MAN" "$SMOKE_VAL2" /tmp/wubu_reg_g.out
+
+  # Gate I: Live 2026 Scorecard offline smoke check (Wilson CI95 + domain BPC + delta)
+  SMOKE_SC="/tmp/wubu_reg_scorecard.json"
+  SMOKE_HIST="/tmp/wubu_reg_history.jsonl"
+  if python3 scripts/eval_scorecard.py --checkpoint "$SMOKE_CKPT" --bin "$FAST_BIN"        --offline --n-samples 4 --val-domains smoke="$SMOKE_TXT"        --out "$SMOKE_SC" --history-jsonl "$SMOKE_HIST" >/tmp/wubu_reg_i.out 2>&1 &&      python3 -c "import json; d=json.load(open('$SMOKE_SC')); assert 'ci95_half_width' in d['benchmarks']['arc_easy'] and 'smoke' in d['domain_bpc']"; then
+    gate_pass "Gate I: eval_scorecard.py --offline verified Wilson 95% CI, domain BPC & history JSONL"
+  else
+    cat /tmp/wubu_reg_i.out >&2
+    gate_fail "Gate I: eval_scorecard.py --offline failed"
+  fi
+  rm -f "$SMOKE_SC" "$SMOKE_HIST" /tmp/wubu_reg_i.out
+
   rm -f "$SMOKE_TXT" "$SMOKE_CKPT" /tmp/wubu_reg_smoke.out
 else
   tail -n 20 /tmp/wubu_reg_vfast.out >&2
   gate_fail "Gate E: fast binary build failed"
 fi
 rm -f /tmp/wubu_reg_vfast.out
+
+# Gate H: stream_parquet.py Domain 04 offline self-test (quality filter, MinHash dedup, DoReMi, anneal, DRR)
+if python3 scripts/stream_parquet.py --self-test >/tmp/wubu_reg_h.out 2>&1; then
+  gate_pass "Gate H: stream_parquet.py --self-test passed (QualityFilter, MinHash LSH dedup, DoReMi, Anneal, DRR)"
+else
+  cat /tmp/wubu_reg_h.out >&2
+  gate_fail "Gate H: stream_parquet.py --self-test failed"
+fi
+rm -f /tmp/wubu_reg_h.out
 
 echo "=== Regression Eval Summary: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]

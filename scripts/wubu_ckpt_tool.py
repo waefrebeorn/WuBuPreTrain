@@ -1,0 +1,490 @@
+#!/usr/bin/env python3
+"""
+wubu_ckpt_tool.py -- Self-Describing .wubu Checkpoint Inspector, Verifier, Diff,
+SHA-256 Manifest Protector & Train/Val Overlap Detector.
+
+Pure Python stdlib (zero third-party dependencies).
+Implements Wave 2C improvements:
+  - W2500-2048: Strict tensor payload length guard
+  - W2500-2057: Empty checkpoint rejection (n_tensors == 0)
+  - W2500-2378: Best checkpoint protection via atomic SHA-256 manifest
+  - W2500-2397: Train/val n-gram hash intersection overlap detector
+"""
+
+import argparse
+import array
+import hashlib
+import json
+import math
+import os
+import struct
+import sys
+import tempfile
+import time
+
+WUBU_MAGIC = b"WUBUWUBU"
+HEADER_FMT = "<8sIIQQddQ"
+HEADER_SIZE = struct.calcsize(HEADER_FMT)  # 56 bytes
+
+KV_U32 = 1
+KV_F32 = 2
+KV_F64 = 3
+KV_STR = 4
+
+FNV_OFFSET = 14695981039346656037
+FNV_PRIME = 1099511628211
+MASK64 = (1 << 64) - 1
+
+
+def fnv1a_64_update(h: int, data: bytes) -> int:
+    for b in data:
+        h = ((h ^ b) * FNV_PRIME) & MASK64
+    return h
+
+
+def sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def atomic_write_json(path: str, payload: dict) -> None:
+    parent = os.path.dirname(os.path.abspath(path)) or "."
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".wubu_manifest_", suffix=".tmp", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2, sort_keys=True)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def parse_wubu_checkpoint(path: str, load_tensor_data: bool = False) -> dict:
+    if not os.path.isfile(path):
+        raise ValueError(f"checkpoint not found: {path}")
+    file_size = os.path.getsize(path)
+    if file_size < HEADER_SIZE:
+        raise ValueError(f"file too small ({file_size} < {HEADER_SIZE} bytes)")
+
+    with open(path, "rb") as f:
+        raw = f.read()
+
+    magic, n_kv, n_tensors, step, tokens_seen, best_val_bpc, last_train_loss, stored_cksum = struct.unpack_from(
+        HEADER_FMT, raw, 0
+    )
+    if magic != WUBU_MAGIC:
+        raise ValueError(f"invalid magic {magic!r} (expected {WUBU_MAGIC!r})")
+    if n_tensors == 0:
+        raise ValueError("empty checkpoint rejected (n_tensors == 0)")
+
+    hdr_zero = struct.pack(
+        HEADER_FMT, magic, n_kv, n_tensors, step, tokens_seen, best_val_bpc, last_train_loss, 0
+    )
+    payload = memoryview(raw)[HEADER_SIZE:]
+    payload_len = len(payload)
+
+    # Verify FNV-1a checksum
+    calc_cksum = fnv1a_64_update(FNV_OFFSET, hdr_zero)
+    calc_cksum = fnv1a_64_update(calc_cksum, raw[HEADER_SIZE:])
+    checksum_ok = (calc_cksum == stored_cksum)
+
+    pos = 0
+    kv = {}
+    for i in range(n_kv):
+        if pos + 4 > payload_len:
+            raise ValueError(f"truncated KV header at entry {i}")
+        (klen,) = struct.unpack_from("<I", payload, pos)
+        pos += 4
+        if pos + klen + 8 > payload_len:
+            raise ValueError(f"truncated KV key/meta at entry {i}")
+        key = bytes(payload[pos:pos + klen]).decode("utf-8", errors="replace")
+        pos += klen
+        vtype, vlen = struct.unpack_from("<II", payload, pos)
+        pos += 8
+        if pos + vlen > payload_len:
+            raise ValueError(f"truncated KV value for '{key}'")
+        vbytes = bytes(payload[pos:pos + vlen])
+        pos += vlen
+        if vtype == KV_U32 and vlen == 4:
+            kv[key] = struct.unpack("<I", vbytes)[0]
+        elif vtype == KV_F32 and vlen == 4:
+            kv[key] = round(struct.unpack("<f", vbytes)[0], 7)
+        elif vtype == KV_F64 and vlen == 8:
+            kv[key] = struct.unpack("<d", vbytes)[0]
+        elif vtype == KV_STR:
+            kv[key] = vbytes.decode("utf-8", errors="replace")
+        else:
+            kv[key] = f"<type={vtype},len={vlen}>"
+
+    tensors = []
+    tensor_arrays = {} if load_tensor_data else None
+    total_elems = 0
+    total_nans = 0
+    total_infs = 0
+
+    for i in range(n_tensors):
+        if pos + 4 > payload_len:
+            raise ValueError(f"truncated tensor name length at index {i}")
+        (nlen,) = struct.unpack_from("<I", payload, pos)
+        pos += 4
+        if pos + nlen + 8 > payload_len:
+            raise ValueError(f"truncated tensor header at index {i}")
+        tname = bytes(payload[pos:pos + nlen]).decode("utf-8", errors="replace")
+        pos += nlen
+        (nel,) = struct.unpack_from("<Q", payload, pos)
+        pos += 8
+        nbytes = nel * 4
+        if nbytes > payload_len - pos:
+            raise ValueError(f"tensor payload length guard triggered for '{tname}': need {nbytes}, have {payload_len - pos}")
+        arr = array.array("f")
+        arr.frombytes(payload[pos:pos + nbytes])
+        if sys.byteorder != "little":
+            arr.byteswap()
+        pos += nbytes
+
+        t_nan = 0
+        t_inf = 0
+        t_min = float("inf")
+        t_max = float("-inf")
+        t_sum = 0.0
+        t_sq = 0.0
+        for v in arr:
+            if math.isnan(v):
+                t_nan += 1
+            elif math.isinf(v):
+                t_inf += 1
+            else:
+                if v < t_min:
+                    t_min = v
+                if v > t_max:
+                    t_max = v
+                t_sum += v
+                t_sq += v * v
+        finite_n = nel - t_nan - t_inf
+        t_mean = (t_sum / finite_n) if finite_n > 0 else 0.0
+        t_l2 = math.sqrt(t_sq)
+        if finite_n == 0:
+            t_min = 0.0
+            t_max = 0.0
+
+        total_elems += nel
+        total_nans += t_nan
+        total_infs += t_inf
+        tensors.append({
+            "name": tname,
+            "n_elems": nel,
+            "min": round(t_min, 6),
+            "max": round(t_max, 6),
+            "mean": round(t_mean, 6),
+            "l2_norm": round(t_l2, 6),
+            "nan_count": t_nan,
+            "inf_count": t_inf,
+        })
+        if load_tensor_data:
+            tensor_arrays[tname] = arr
+
+    trailing_bytes = payload_len - pos
+    return {
+        "path": path,
+        "file_size": file_size,
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "magic": magic.decode("ascii"),
+        "n_kv": n_kv,
+        "n_tensors": n_tensors,
+        "step": step,
+        "tokens_seen": tokens_seen,
+        "best_val_bpc": best_val_bpc,
+        "last_train_loss": last_train_loss,
+        "fnv1a_stored": f"0x{stored_cksum:016x}",
+        "fnv1a_computed": f"0x{calc_cksum:016x}",
+        "checksum_ok": checksum_ok,
+        "trailing_bytes": trailing_bytes,
+        "total_elems": total_elems,
+        "total_nans": total_nans,
+        "total_infs": total_infs,
+        "healthy": bool(checksum_ok and trailing_bytes == 0 and total_nans == 0 and total_infs == 0 and n_tensors > 0),
+        "kv": kv,
+        "tensors": tensors,
+        "_arrays": tensor_arrays,
+    }
+
+
+def cmd_inspect(args) -> int:
+    info = parse_wubu_checkpoint(args.checkpoint, load_tensor_data=False)
+    info.pop("_arrays", None)
+    if args.json:
+        if not args.tensors:
+            info["tensors_count"] = len(info.pop("tensors"))
+        print(json.dumps(info, indent=2))
+        return 0 if info["healthy"] else 1
+
+    print(f"=== WuBu Checkpoint: {info['path']} ===")
+    print(f"size={info['file_size']} bytes | sha256={info['sha256'][:16]}... | healthy={info['healthy']}")
+    print(
+        f"step={info['step']} | tokens={info['tokens_seen']} | "
+        f"best_val_bpc={info['best_val_bpc']:.4f} | last_train_loss={info['last_train_loss']:.4f}"
+    )
+    print(
+        f"fnv1a={info['fnv1a_stored']} (ok={info['checksum_ok']}) | "
+        f"kv={info['n_kv']} | tensors={info['n_tensors']} ({info['total_elems']} floats) | "
+        f"nans={info['total_nans']} infs={info['total_infs']} trailing={info['trailing_bytes']}"
+    )
+    print("KV metadata:", json.dumps(info["kv"], sort_keys=True))
+    if args.tensors:
+        print(f"{'Tensor':<36} {'Elems':>10} {'L2':>10} {'Min':>10} {'Max':>10} {'NaN':>4} {'Inf':>4}")
+        for t in info["tensors"]:
+            print(
+                f"{t['name']:<36} {t['n_elems']:>10} {t['l2_norm']:>10.4f} "
+                f"{t['min']:>10.4f} {t['max']:>10.4f} {t['nan_count']:>4} {t['inf_count']:>4}"
+            )
+    return 0 if info["healthy"] else 1
+
+
+def cmd_verify(args) -> int:
+    try:
+        info = parse_wubu_checkpoint(args.checkpoint, load_tensor_data=False)
+    except Exception as exc:
+        if args.json:
+            print(json.dumps({"healthy": False, "error": str(exc)}))
+        else:
+            sys.stderr.write(f"[ckpt_tool] FAIL {args.checkpoint}: {exc}\n")
+        return 1
+    info.pop("_arrays", None)
+    summary = {
+        "path": info["path"],
+        "healthy": info["healthy"],
+        "checksum_ok": info["checksum_ok"],
+        "n_tensors": info["n_tensors"],
+        "total_elems": info["total_elems"],
+        "total_nans": info["total_nans"],
+        "total_infs": info["total_infs"],
+        "trailing_bytes": info["trailing_bytes"],
+        "step": info["step"],
+        "best_val_bpc": info["best_val_bpc"],
+        "sha256": info["sha256"],
+    }
+    if args.json:
+        print(json.dumps(summary, indent=2))
+    else:
+        status = "OK" if info["healthy"] else "FAIL"
+        print(
+            f"[ckpt_tool] {status} {info['path']} | step={info['step']} "
+            f"tensors={info['n_tensors']} elems={info['total_elems']} "
+            f"fnv1a_ok={info['checksum_ok']} nans={info['total_nans']} infs={info['total_infs']}"
+        )
+    return 0 if info["healthy"] else 1
+
+
+def cmd_diff(args) -> int:
+    a = parse_wubu_checkpoint(args.ckpt_a, load_tensor_data=True)
+    b = parse_wubu_checkpoint(args.ckpt_b, load_tensor_data=True)
+    kv_diffs = {}
+    all_keys = sorted(set(a["kv"].keys()) | set(b["kv"].keys()))
+    for k in all_keys:
+        va = a["kv"].get(k)
+        vb = b["kv"].get(k)
+        if va != vb:
+            kv_diffs[k] = {"a": va, "b": vb}
+
+    arr_a = a["_arrays"]
+    arr_b = b["_arrays"]
+    only_a = sorted(set(arr_a.keys()) - set(arr_b.keys()))
+    only_b = sorted(set(arr_b.keys()) - set(arr_a.keys()))
+    common = sorted(set(arr_a.keys()) & set(arr_b.keys()))
+
+    tensor_deltas = []
+    total_l2_sq = 0.0
+    for name in common:
+        xa, xb = arr_a[name], arr_b[name]
+        if len(xa) != len(xb):
+            tensor_deltas.append({"name": name, "shape_mismatch": [len(xa), len(xb)]})
+            continue
+        sq = 0.0
+        mx = 0.0
+        for u, v in zip(xa, xb):
+            d = abs(v - u)
+            if d > mx:
+                mx = d
+            sq += d * d
+        total_l2_sq += sq
+        tensor_deltas.append({
+            "name": name,
+            "n_elems": len(xa),
+            "l2_delta": round(math.sqrt(sq), 6),
+            "max_abs_delta": round(mx, 6),
+        })
+
+    result = {
+        "ckpt_a": args.ckpt_a,
+        "ckpt_b": args.ckpt_b,
+        "step_delta": int(b["step"]) - int(a["step"]),
+        "tokens_delta": int(b["tokens_seen"]) - int(a["tokens_seen"]),
+        "best_val_bpc_delta": round(b["best_val_bpc"] - a["best_val_bpc"], 6),
+        "kv_diffs": kv_diffs,
+        "only_in_a": only_a,
+        "only_in_b": only_b,
+        "total_l2_delta": round(math.sqrt(total_l2_sq), 6),
+        "top_changed_tensors": sorted(
+            [t for t in tensor_deltas if "l2_delta" in t],
+            key=lambda x: x["l2_delta"],
+            reverse=True,
+        )[:10],
+    }
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(f"=== WuBu Checkpoint Diff ===")
+        print(f"A: {args.ckpt_a} (step={a['step']}, bpc={a['best_val_bpc']:.4f})")
+        print(f"B: {args.ckpt_b} (step={b['step']}, bpc={b['best_val_bpc']:.4f})")
+        print(f"step_delta={result['step_delta']:+d} | bpc_delta={result['best_val_bpc_delta']:+.4f} | total_l2_delta={result['total_l2_delta']:.6f}")
+        if kv_diffs:
+            print("KV diffs:", json.dumps(kv_diffs, sort_keys=True))
+        if only_a or only_b:
+            print(f"only_in_a={only_a} | only_in_b={only_b}")
+        for t in result["top_changed_tensors"][:5]:
+            print(f"  {t['name']:<32} l2_delta={t['l2_delta']:.6f} max_abs={t['max_abs_delta']:.6f}")
+    return 0
+
+
+def cmd_manifest(args) -> int:
+    info = parse_wubu_checkpoint(args.checkpoint, load_tensor_data=False)
+    if args.write:
+        if not info["healthy"]:
+            sys.stderr.write(f"[ckpt_tool] refusing to seal unhealthy checkpoint: {args.checkpoint}\n")
+            return 1
+        manifest = {
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "checkpoint": os.path.basename(args.checkpoint),
+            "file_size": info["file_size"],
+            "sha256": info["sha256"],
+            "fnv1a": info["fnv1a_stored"],
+            "step": info["step"],
+            "tokens_seen": info["tokens_seen"],
+            "best_val_bpc": info["best_val_bpc"],
+            "n_tensors": info["n_tensors"],
+            "total_elems": info["total_elems"],
+            "healthy": True,
+        }
+        atomic_write_json(args.write, manifest)
+        print(f"[ckpt_tool] sealed manifest {args.write} (sha256={info['sha256'][:16]}..., step={info['step']})")
+        return 0
+    if args.verify:
+        if not os.path.isfile(args.verify):
+            sys.stderr.write(f"[ckpt_tool] manifest missing: {args.verify}\n")
+            return 1
+        with open(args.verify, "r", encoding="utf-8") as f:
+            m = json.load(f)
+        ok = (
+            info["healthy"]
+            and m.get("sha256") == info["sha256"]
+            and m.get("fnv1a") == info["fnv1a_stored"]
+            and int(m.get("file_size", -1)) == info["file_size"]
+        )
+        if ok:
+            print(f"[ckpt_tool] manifest VERIFIED: {args.checkpoint} matches {args.verify}")
+            return 0
+        sys.stderr.write(f"[ckpt_tool] manifest MISMATCH for {args.checkpoint} vs {args.verify}\n")
+        return 1
+    sys.stderr.write("[ckpt_tool] specify --write or --verify for manifest\n")
+    return 2
+
+
+def _extract_ngram_hashes(path: str, ngram: int, stride: int, max_hashes: int) -> set:
+    with open(path, "rb") as f:
+        data = f.read()
+    n = len(data)
+    if n < ngram:
+        return set()
+    hashes = set()
+    for i in range(0, n - ngram + 1, stride):
+        h = hashlib.blake2b(data[i:i + ngram], digest_size=8).digest()
+        hashes.add(h)
+        if len(hashes) >= max_hashes:
+            break
+    return hashes
+
+
+def cmd_overlap(args) -> int:
+    tr = _extract_ngram_hashes(args.train, args.ngram, args.stride, args.max_hashes)
+    va = _extract_ngram_hashes(args.val, args.ngram, args.stride, args.max_hashes)
+    inter = tr & va
+    ratio = (len(inter) / len(va)) if va else 0.0
+    passed = ratio <= args.max_overlap_ratio
+    res = {
+        "train": args.train,
+        "val": args.val,
+        "ngram_bytes": args.ngram,
+        "train_ngrams": len(tr),
+        "val_ngrams": len(va),
+        "overlap_count": len(inter),
+        "val_overlap_ratio": round(ratio, 6),
+        "max_overlap_ratio": args.max_overlap_ratio,
+        "passed": passed,
+    }
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        status = "PASS" if passed else "FAIL"
+        print(
+            f"[ckpt_tool] overlap {status}: {len(inter)}/{len(va)} val {args.ngram}-byte n-grams "
+            f"found in train ({ratio * 100.0:.2f}%, limit {args.max_overlap_ratio * 100.0:.2f}%)"
+        )
+    return 0 if passed else 1
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="WuBu .wubu checkpoint inspection, verification, diff, manifest & overlap CLI")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_ins = sub.add_parser("inspect", help="Inspect WUBUWUBU header, KV config, and tensor stats")
+    p_ins.add_argument("checkpoint")
+    p_ins.add_argument("--tensors", action="store_true", help="Print per-tensor stats table")
+    p_ins.add_argument("--json", action="store_true")
+    p_ins.set_defaults(func=cmd_inspect)
+
+    p_ver = sub.add_parser("verify", help="Verify checksum, payload guards, and zero NaN/Inf tensors")
+    p_ver.add_argument("checkpoint")
+    p_ver.add_argument("--json", action="store_true")
+    p_ver.set_defaults(func=cmd_verify)
+
+    p_dif = sub.add_parser("diff", help="Diff KV metadata and tensor L2 deltas across two checkpoints")
+    p_dif.add_argument("ckpt_a")
+    p_dif.add_argument("ckpt_b")
+    p_dif.add_argument("--json", action="store_true")
+    p_dif.set_defaults(func=cmd_diff)
+
+    p_man = sub.add_parser("manifest", help="Write or verify atomic SHA-256 checkpoint manifest")
+    p_man.add_argument("checkpoint")
+    p_man.add_argument("--write", default=None)
+    p_man.add_argument("--verify", default=None)
+    p_man.set_defaults(func=cmd_manifest)
+
+    p_ov = sub.add_parser("overlap", help="Detect train/val data overlap via n-gram hash intersection")
+    p_ov.add_argument("--train", required=True)
+    p_ov.add_argument("--val", required=True)
+    p_ov.add_argument("--ngram", type=int, default=32)
+    p_ov.add_argument("--stride", type=int, default=8)
+    p_ov.add_argument("--max-hashes", type=int, default=200000)
+    p_ov.add_argument("--max-overlap-ratio", type=float, default=0.05)
+    p_ov.add_argument("--json", action="store_true")
+    p_ov.set_defaults(func=cmd_overlap)
+
+    args = ap.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

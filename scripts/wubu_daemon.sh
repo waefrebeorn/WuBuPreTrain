@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 # Hot-modifiable, zero-token continuous recursive pretraining & telemetry daemon for WuBu.
-# Re-reads checkpoints/loop_config.json every cycle, auto-rebuilds wubu_fast when C11 sources change,
-# mixes live HF Parquet streaming with local 4-domain replay, and protects checkpoints/wubu.best.wubu.
+# Re-reads checkpoints/loop_config.json every cycle (with W2500-1790 range validation),
+# auto-rebuilds wubu_fast when C11 sources change, streams filtered+deduped HF Parquet
+# with local 4-domain replay, guards against NaN/BPC spikes via auto-rollback (W2500-1786),
+# seals checkpoints/wubu.best.wubu with a SHA-256 manifest (W2500-2378), and runs
+# eval_scorecard.py periodically (W2500-2376).
 set -euo pipefail
 
-REPO_DIR="/workspace/WuBuPreTrain"
+REPO_DIR="${WUBU_REPO_DIR:-/workspace/WuBuPreTrain}"
 CKPT="$REPO_DIR/checkpoints/wubu.wubu"
 BEST_CKPT="$REPO_DIR/checkpoints/wubu.best.wubu"
+BEST_MANIFEST="$REPO_DIR/checkpoints/wubu.best.manifest.json"
 VAL_FILE="$REPO_DIR/data/wubu_val.txt"
 FW_VAL_FILE="$REPO_DIR/data/val_fineweb_edu.txt"
 REPLAY_FILE="$REPO_DIR/data/wubu_train.txt"
@@ -14,6 +18,9 @@ CFG_JSON="$REPO_DIR/checkpoints/loop_config.json"
 LOCKFILE="$REPO_DIR/checkpoints/wubu_daemon.lock"
 PIDFILE="$REPO_DIR/checkpoints/wubu_daemon.pid"
 SITREP_JSON="$REPO_DIR/checkpoints/sitrep.json"
+SCORECARD_JSON="$REPO_DIR/checkpoints/scorecard.json"
+EVAL_HIST_JSONL="$REPO_DIR/checkpoints/eval_history.jsonl"
+DOREMI_WEIGHTS="$REPO_DIR/checkpoints/doremi_weights.json"
 PARQUET_OFFSETS="$REPO_DIR/checkpoints/parquet_offsets.json"
 LOG_MD="$REPO_DIR/checkpoints/training_log.md"
 DAEMON_LOG="$REPO_DIR/checkpoints/daemon.log"
@@ -52,6 +59,13 @@ cfg = {
     "chunk_steps": 400, "batch": 16, "workers": 4, "lr": 0.0008,
     "max_bytes": 4194304, "row_stride": 500, "sleep_sec": 10,
     "replay_ratio": 0.50,
+    "rollback_bpc_delta": 0.75,
+    "scorecard_every_cycles": 10,
+    "scorecard_samples": 20,
+    "scheduler": "drr",
+    "quality_filter": True,
+    "dedup": True,
+    "curriculum_stage": "stable",
     "datasets": [{"dataset": "HuggingFaceFW/fineweb-edu", "config": "sample-10BT", "split": "train", "field": "text"}]
 }
 if os.path.exists(cfg_path):
@@ -60,6 +74,47 @@ if os.path.exists(cfg_path):
             cfg.update(json.load(f))
     except Exception:
         pass
+
+# W2500-1790: Clamp and validate config ranges before C invocation
+def clamp_int(v, lo, hi, default):
+    try:
+        return max(lo, min(hi, int(v)))
+    except (TypeError, ValueError):
+        return default
+
+def clamp_float(v, lo, hi, default):
+    try:
+        fv = float(v)
+        if fv != fv:
+            return default
+        return max(lo, min(hi, fv))
+    except (TypeError, ValueError):
+        return default
+
+chunk_steps = clamp_int(cfg.get("chunk_steps"), 1, 100000, 400)
+batch       = clamp_int(cfg.get("batch"), 1, 512, 16)
+workers     = clamp_int(cfg.get("workers"), 1, 64, 4)
+lr          = clamp_float(cfg.get("lr"), 1e-6, 0.1, 0.0008)
+max_bytes   = clamp_int(cfg.get("max_bytes"), 65536, 1073741824, 4194304)
+row_stride  = clamp_int(cfg.get("row_stride"), 1, 100000, 500)
+sleep_sec   = clamp_int(cfg.get("sleep_sec"), 1, 3600, 10)
+replay_rat  = clamp_float(cfg.get("replay_ratio"), 0.0, 0.90, 0.50)
+rb_delta    = clamp_float(cfg.get("rollback_bpc_delta"), 0.05, 10.0, 0.75)
+sc_every    = clamp_int(cfg.get("scorecard_every_cycles"), 0, 1000, 10)
+sc_samples  = clamp_int(cfg.get("scorecard_samples"), 4, 200, 20)
+scheduler   = str(cfg.get("scheduler", "drr")).lower()
+if scheduler not in ("weighted", "drr"):
+    scheduler = "weighted"
+stage       = str(cfg.get("curriculum_stage", "stable")).lower()
+if stage not in ("stable", "anneal"):
+    stage = "stable"
+
+stream_flags = [f"--scheduler {scheduler}", f"--curriculum-stage {stage}"]
+if cfg.get("quality_filter", True):
+    stream_flags.append("--quality-filter")
+if cfg.get("dedup", True):
+    stream_flags.append("--dedup")
+
 raw_ds = cfg.get("datasets") or [{"dataset": "HuggingFaceFW/fineweb-edu", "config": "sample-10BT", "split": "train", "field": "text"}]
 if isinstance(raw_ds, dict):
     raw_ds = [raw_ds]
@@ -72,17 +127,22 @@ for entry in raw_ds:
         "config": entry.get("config", "sample-10BT"),
         "split": entry.get("split", "train"),
         "field": entry.get("field", "text"),
-        "weight": float(entry.get("weight", 1.0)),
+        "weight": clamp_float(entry.get("weight", 1.0), 0.01, 100.0, 1.0),
     }
     if entry.get("offset") is not None:
-        item["offset"] = int(entry["offset"])
+        item["offset"] = max(0, int(entry["offset"]))
     mix.append(item)
 if not mix:
     mix = [{"dataset": "HuggingFaceFW/fineweb-edu", "config": "sample-10BT", "split": "train", "field": "text", "weight": 1.0}]
 primary = mix[0]
 mix_label = "+".join(str(e["dataset"]) for e in mix) if len(mix) > 1 else str(primary["dataset"])
+
 extra = []
-for k, flag in [("loops", "--loops"), ("loop_alpha", "--loop-alpha"), ("lambda_conf", "--lambda-conf"), ("tangent_beta", "--tangent-beta"), ("c_min_base", "--c-min-base"), ("c_min_ratio", "--c-min-ratio")]:
+for k, flag in [
+    ("loops", "--loops"), ("loop_alpha", "--loop-alpha"), ("lambda_conf", "--lambda-conf"),
+    ("tangent_beta", "--tangent-beta"), ("c_min_base", "--c-min-base"), ("c_min_ratio", "--c-min-ratio"),
+    ("logit_softcap", "--logit-softcap"), ("ema_decay", "--ema-decay"),
+]:
     if k in cfg and cfg[k] is not None:
         extra.append(f"{flag} {cfg[k]}")
 for k, flag, allowed in [
@@ -102,7 +162,8 @@ for k, flag, allowed in [
         extra.append(f"{flag} {val}")
 extra_flags = " ".join(extra)
 mix_json = json.dumps(mix, separators=(",", ":"))
-print(f"{cfg['chunk_steps']}|{cfg['batch']}|{cfg['workers']}|{cfg['lr']}|{cfg['max_bytes']}|{cfg['row_stride']}|{cfg['sleep_sec']}|{cfg.get('replay_ratio', 0.50)}|{mix_label}|{primary['config']}|{primary['split']}|{primary['field']}|{extra_flags}|{mix_json}")
+stream_flags_str = " ".join(stream_flags)
+print(f"{chunk_steps}|{batch}|{workers}|{lr}|{max_bytes}|{row_stride}|{sleep_sec}|{replay_rat}|{mix_label}|{primary['config']}|{primary['split']}|{primary['field']}|{extra_flags}|{mix_json}|{rb_delta}|{sc_every}|{sc_samples}|{stream_flags_str}")
 PYEOF
 }
 
@@ -145,12 +206,14 @@ write_sitrep_and_protect_best() {
   local dataset="$6"
   local replay_ratio="$7"
   local note="$8"
-  python3 - "$SITREP_JSON" "$LOG_MD" "$CKPT" "$BEST_CKPT" "$status" "$cycle" "$offset" "$dataset" "$replay_ratio" "$note" "$$" << 'PYEOF' "$eval_out" "$fw_eval_out"
-import json, re, sys, os, shutil, datetime
+  local rb_delta="${9:-0.75}"
+  python3 - "$SITREP_JSON" "$LOG_MD" "$EVAL_HIST_JSONL" "$CKPT" "$BEST_CKPT" "$BEST_MANIFEST" "$REPO_DIR/scripts/wubu_ckpt_tool.py" "$status" "$cycle" "$offset" "$dataset" "$replay_ratio" "$note" "$$" "$rb_delta" << 'PYEOF' "$eval_out" "$fw_eval_out"
+import json, math, re, sys, os, shutil, subprocess, datetime
 
-(sitrep_path, log_md, ckpt_path, best_ckpt_path, status, cycle, offset,
- dataset, replay_ratio, note, pid, eval_out, fw_eval_out) = sys.argv[1:14]
+(sitrep_path, log_md, eval_hist_path, ckpt_path, best_ckpt_path, best_manifest_path, ckpt_tool,
+ status, cycle, offset, dataset, replay_ratio, note, pid, rb_delta, eval_out, fw_eval_out) = sys.argv[1:18]
 now = datetime.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+rb_delta_f = float(rb_delta)
 
 def grab(text, pattern, default=None):
     m = re.search(pattern, text)
@@ -173,9 +236,37 @@ if os.path.exists(sitrep_path):
         prev = {}
 
 best_bpc = prev.get("best_val_bpc")
+rollback_count = int(prev.get("rollback_count") or 0)
+rolled_back = False
 best_updated = False
-if val_bpc is not None:
-    vb = float(val_bpc)
+ckpt_healthy = True
+
+# Verify checkpoint health (NaN/Inf & FNV-1a) when a chunk completes
+if status == "healthy" and os.path.exists(ckpt_path) and os.path.exists(ckpt_tool):
+    chk = subprocess.run([sys.executable, ckpt_tool, "verify", ckpt_path], capture_output=True, text=True)
+    ckpt_healthy = (chk.returncode == 0)
+
+# W2500-1786: Auto-rollback on NaN/unhealthy checkpoint or sharp BPC spike
+vb = float(val_bpc) if val_bpc is not None else None
+spike = (
+    status == "healthy"
+    and best_bpc is not None
+    and (
+        not ckpt_healthy
+        or vb is None
+        or not math.isfinite(vb)
+        or (vb > float(best_bpc) + rb_delta_f)
+    )
+)
+if spike and os.path.exists(best_ckpt_path):
+    tmp_restore = ckpt_path + ".rollback.tmp"
+    shutil.copy2(best_ckpt_path, tmp_restore)
+    os.replace(tmp_restore, ckpt_path)
+    rollback_count += 1
+    rolled_back = True
+    status = "auto_rollback"
+    note = f"{note} [AUTO-ROLLBACK to best_bpc={float(best_bpc):.4f} after spike/unhealthy val_bpc={vb}]"
+elif vb is not None and math.isfinite(vb) and ckpt_healthy:
     if best_bpc is None or vb < float(best_bpc) or not os.path.exists(best_ckpt_path):
         if best_bpc is None or vb < float(best_bpc):
             best_bpc = vb
@@ -184,6 +275,13 @@ if val_bpc is not None:
             shutil.copy2(ckpt_path, tmp_best)
             os.replace(tmp_best, best_ckpt_path)
             best_updated = True
+            # W2500-2378: Seal best checkpoint with atomic SHA-256 manifest
+            if os.path.exists(ckpt_tool):
+                subprocess.run(
+                    [sys.executable, ckpt_tool, "manifest", best_ckpt_path, "--write", best_manifest_path],
+                    capture_output=True,
+                    text=True,
+                )
 
 best_fw_bpc = prev.get("best_fineweb_val_bpc")
 if fw_bpc is not None:
@@ -217,15 +315,18 @@ data = {
     "parquet_offsets": parquet_offsets,
     "step": int(step) if step else prev.get("step"),
     "tokens_seen": int(tokens) if tokens else prev.get("tokens_seen"),
-    "val_bpc": float(val_bpc) if val_bpc else prev.get("val_bpc"),
+    "val_bpc": vb if (vb is not None and not rolled_back) else prev.get("val_bpc"),
     "best_val_bpc": best_bpc,
     "fineweb_val_bpc": float(fw_bpc) if fw_bpc else prev.get("fineweb_val_bpc"),
     "best_fineweb_val_bpc": best_fw_bpc,
     "best_ckpt_protected": os.path.exists(best_ckpt_path),
+    "best_manifest_sealed": os.path.exists(best_manifest_path),
+    "rollback_count": rollback_count,
     "max_bn2": float(max_bn2) if max_bn2 else prev.get("max_bn2"),
     "curvatures": curv if curv else prev.get("curvatures"),
     "throughput_tok_s": float(tok_s) if tok_s else prev.get("throughput_tok_s"),
-    "note": note + (" [NEW BEST SAVED]" if best_updated else ""),
+    "scorecard": prev.get("scorecard"),
+    "note": note + (" [NEW BEST SAVED+SEALED]" if best_updated else ""),
 }
 
 tmp = sitrep_path + ".tmp"
@@ -233,8 +334,25 @@ with open(tmp, "w") as f:
     json.dump(data, f, indent=2)
 os.replace(tmp, sitrep_path)
 
+# W2500-2376: Append machine-readable eval history record
+if eval_out:
+    hist_rec = {
+        "timestamp": now,
+        "cycle": int(cycle),
+        "status": status,
+        "step": data["step"],
+        "tokens_seen": data["tokens_seen"],
+        "val_bpc": vb,
+        "best_val_bpc": best_bpc,
+        "fineweb_val_bpc": float(fw_bpc) if fw_bpc else None,
+        "max_bn2": data["max_bn2"],
+        "rolled_back": rolled_back,
+    }
+    with open(eval_hist_path, "a") as hf:
+        hf.write(json.dumps(hist_rec, sort_keys=True) + "\n")
+
 with open(log_md, "a") as f:
-    f.write(f"- [{now}] cycle={cycle} status={status} ds={dataset} replay={replay_ratio} step={data['step']} tokens={data['tokens_seen']} val_bpc={data['val_bpc']} best={data['best_val_bpc']} fw_bpc={data['fineweb_val_bpc']} max_bn2={data['max_bn2']} offset={offset} note={data['note']}\n")
+    f.write(f"- [{now}] cycle={cycle} status={status} ds={dataset} replay={replay_ratio} step={data['step']} tokens={data['tokens_seen']} val_bpc={data['val_bpc']} best={data['best_val_bpc']} fw_bpc={data['fineweb_val_bpc']} max_bn2={data['max_bn2']} rollbacks={rollback_count} offset={offset} note={data['note']}\n")
 PYEOF
 }
 
@@ -244,10 +362,11 @@ if [ -x "$REPO_DIR/wubu_fast" ] && [ -f "$CKPT" ]; then
   init_eval=$("$REPO_DIR/wubu_fast" --eval "$CKPT" --val "$VAL_FILE" 2>&1 || true)
   init_fw_eval=""
   [ -s "$FW_VAL_FILE" ] && init_fw_eval=$("$REPO_DIR/wubu_fast" --eval "$CKPT" --val "$FW_VAL_FILE" 2>&1 || true)
-  write_sitrep_and_protect_best "starting" "$init_eval" "$init_fw_eval" "0" "$(get_offset)" "baseline" "0.50" "baseline eval recorded"
+  write_sitrep_and_protect_best "starting" "$init_eval" "$init_fw_eval" "0" "$(get_offset)" "baseline" "0.50" "baseline eval recorded" "0.75"
 fi
 
 cycle=0
+lr_damp_factor="1.0"
 while true; do
   cycle=$((cycle + 1))
   sweep_stale
@@ -258,36 +377,45 @@ while true; do
     make wubu-fast >> "$DAEMON_LOG" 2>&1 || true
   fi
   if [ ! -f "$CKPT" ]; then
-    write_sitrep_and_protect_best "waiting_for_checkpoint" "" "" "$cycle" "$(get_offset)" "none" "0.50" "checkpoint missing"
+    write_sitrep_and_protect_best "waiting_for_checkpoint" "" "" "$cycle" "$(get_offset)" "none" "0.50" "checkpoint missing" "0.75"
     sleep 60
     continue
   fi
   if pgrep -x wubu_fast >/dev/null 2>&1; then
-    write_sitrep_and_protect_best "yielding_to_manual_run" "" "" "$cycle" "$(get_offset)" "none" "0.50" "manual wubu_fast active"
+    write_sitrep_and_protect_best "yielding_to_manual_run" "" "" "$cycle" "$(get_offset)" "none" "0.50" "manual wubu_fast active" "0.75"
     sleep 30
     continue
   fi
 
-  IFS='|' read -r CHUNK_STEPS BATCH WORKERS LR MAX_BYTES ROW_STRIDE SLEEP_BETWEEN REPLAY_RATIO DS_NAME DS_CFG DS_SPLIT DS_FIELD EXTRA_FLAGS MIX_SPEC <<< "$(read_cfg "$cycle")"
+  IFS='|' read -r CHUNK_STEPS BATCH WORKERS LR MAX_BYTES ROW_STRIDE SLEEP_BETWEEN REPLAY_RATIO DS_NAME DS_CFG DS_SPLIT DS_FIELD EXTRA_FLAGS MIX_SPEC RB_DELTA SC_EVERY SC_SAMPLES STREAM_FLAGS <<< "$(read_cfg "$cycle")"
+  EFF_LR=$(python3 -c "print(f'{max(1e-6, float($LR) * float($lr_damp_factor)):.8g}')")
   offset=$(get_offset)
-  write_sitrep_and_protect_best "training" "" "" "$cycle" "$offset" "$DS_NAME" "$REPLAY_RATIO" "streaming weighted mix ($DS_NAME) + ${REPLAY_RATIO} replay ($CHUNK_STEPS steps, lr=$LR, offset=$offset)"
+  DOREMI_ARG=""
+  [ -f "$DOREMI_WEIGHTS" ] && DOREMI_ARG="--doremi-weights-file $DOREMI_WEIGHTS"
 
-  if python3 "$REPO_DIR/scripts/stream_parquet.py" \
-        --mix-spec "$MIX_SPEC" --offsets-file "$PARQUET_OFFSETS" --seed "$cycle" \
-        --max-bytes "$MAX_BYTES" \
-        --replay-file "$REPLAY_FILE" --replay-ratio "$REPLAY_RATIO" 2>>"$DAEMON_LOG" | \
-      "$REPO_DIR/wubu_fast" --stream-stdin --resume "$CKPT" --save "$CKPT" --save-opt \
-        --steps "$CHUNK_STEPS" --batch "$BATCH" --workers "$WORKERS" --lr "$LR" $EXTRA_FLAGS >>"$DAEMON_LOG" 2>&1; then
+  write_sitrep_and_protect_best "training" "" "" "$cycle" "$offset" "$DS_NAME" "$REPLAY_RATIO" "streaming weighted mix ($DS_NAME) + ${REPLAY_RATIO} replay ($CHUNK_STEPS steps, lr=$EFF_LR, offset=$offset)" "$RB_DELTA"
+
+  if python3 "$REPO_DIR/scripts/stream_parquet.py"         --mix-spec "$MIX_SPEC" --offsets-file "$PARQUET_OFFSETS" --seed "$cycle"         --max-bytes "$MAX_BYTES" $STREAM_FLAGS $DOREMI_ARG         --replay-file "$REPLAY_FILE" --replay-ratio "$REPLAY_RATIO" 2>>"$DAEMON_LOG" |       "$REPO_DIR/wubu_fast" --stream-stdin --resume "$CKPT" --save "$CKPT" --save-opt         --steps "$CHUNK_STEPS" --batch "$BATCH" --workers "$WORKERS" --lr "$EFF_LR" $EXTRA_FLAGS >>"$DAEMON_LOG" 2>&1; then
     next_offset=$(get_offset)
     eval_out=$("$REPO_DIR/wubu_fast" --eval "$CKPT" --val "$VAL_FILE" 2>&1 || true)
     fw_eval_out=""
     [ -s "$FW_VAL_FILE" ] && fw_eval_out=$("$REPO_DIR/wubu_fast" --eval "$CKPT" --val "$FW_VAL_FILE" 2>&1 || true)
-    write_sitrep_and_protect_best "healthy" "$eval_out" "$fw_eval_out" "$cycle" "$next_offset" "$DS_NAME" "$REPLAY_RATIO" "replay-mixed parquet chunk complete"
+    write_sitrep_and_protect_best "healthy" "$eval_out" "$fw_eval_out" "$cycle" "$next_offset" "$DS_NAME" "$REPLAY_RATIO" "replay-mixed parquet chunk complete" "$RB_DELTA"
+
+    # If auto-rollback triggered, damp LR by 0.7x for safety
+    if grep -q '"status": "auto_rollback"' "$SITREP_JSON" 2>/dev/null; then
+      lr_damp_factor=$(python3 -c "print(f'{max(0.1, float($lr_damp_factor) * 0.7):.4f}')")
+    fi
+
+    # Periodic live 2026 scorecard eval (W2500-2376)
+    if [ "$SC_EVERY" -gt 0 ] && [ $((cycle % SC_EVERY)) -eq 0 ] && [ -f "$REPO_DIR/scripts/eval_scorecard.py" ]; then
+      python3 "$REPO_DIR/scripts/eval_scorecard.py"         --checkpoint "$CKPT" --bin "$REPO_DIR/wubu_fast"         --n-samples "$SC_SAMPLES" --out "$SCORECARD_JSON"         --update-sitrep "$SITREP_JSON" --history-jsonl "$EVAL_HIST_JSONL" >>"$DAEMON_LOG" 2>&1 || true
+    fi
   else
     eval_out=$("$REPO_DIR/wubu_fast" --eval "$CKPT" --val "$VAL_FILE" 2>&1 || true)
     fw_eval_out=""
     [ -s "$FW_VAL_FILE" ] && fw_eval_out=$("$REPO_DIR/wubu_fast" --eval "$CKPT" --val "$FW_VAL_FILE" 2>&1 || true)
-    write_sitrep_and_protect_best "stream_retry" "$eval_out" "$fw_eval_out" "$cycle" "$offset" "$DS_NAME" "$REPLAY_RATIO" "parquet stream error, will retry"
+    write_sitrep_and_protect_best "stream_retry" "$eval_out" "$fw_eval_out" "$cycle" "$offset" "$DS_NAME" "$REPLAY_RATIO" "parquet stream error, will retry" "$RB_DELTA"
   fi
 
   sleep "$SLEEP_BETWEEN"

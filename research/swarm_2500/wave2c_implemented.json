@@ -1,0 +1,258 @@
+{
+  "wave": "Wave 2C",
+  "branch": "feat/wave2-data-eval-hive",
+  "domains": [
+    "04_data_curriculum_replay",
+    "08_training_loop_hive",
+    "09_checkpoints_modularity",
+    "10_evals_hygiene_safety"
+  ],
+  "count": 18,
+  "implemented": [
+    {
+      "id": "W2500-0852",
+      "domain": "04_data_curriculum_replay",
+      "title": "Gopher-style heuristic rules",
+      "files": [
+        "scripts/stream_parquet.py"
+      ],
+      "cli_flags": [
+        "--quality-filter",
+        "--min-doc-bytes",
+        "--max-doc-bytes",
+        "--min-alpha-ratio",
+        "--max-rep-ratio",
+        "--min-entropy",
+        "--max-entropy"
+      ],
+      "verification": "scripts/stream_parquet.py --self-test & Gate H in scripts/wubu_regression_eval.sh"
+    },
+    {
+      "id": "W2500-0826",
+      "domain": "04_data_curriculum_replay",
+      "title": "MinHash LSH paragraph dedup in streamer",
+      "files": [
+        "scripts/stream_parquet.py"
+      ],
+      "cli_flags": [
+        "--dedup",
+        "--dedup-cap",
+        "--dedup-shingle"
+      ],
+      "verification": "scripts/stream_parquet.py --self-test (exact SHA-256 + banded MinHash LSH near-dup) & Gate H"
+    },
+    {
+      "id": "W2500-0801",
+      "domain": "04_data_curriculum_replay",
+      "title": "DoReMi group-DRO domain weight update",
+      "files": [
+        "scripts/stream_parquet.py",
+        "scripts/wubu_daemon.sh"
+      ],
+      "cli_flags": [
+        "--doremi-weights-file",
+        "--update-doremi-weights",
+        "--doremi-step-size"
+      ],
+      "verification": "scripts/stream_parquet.py --self-test & --update-doremi-weights CLI smoke test"
+    },
+    {
+      "id": "W2500-0901",
+      "domain": "04_data_curriculum_replay",
+      "title": "Two-phase stable-then-anneal schedule",
+      "files": [
+        "scripts/stream_parquet.py",
+        "scripts/wubu_daemon.sh"
+      ],
+      "cli_flags": [
+        "--curriculum-stage",
+        "--anneal-boost-domains",
+        "--anneal-boost-factor"
+      ],
+      "verification": "scripts/stream_parquet.py --self-test (anneal upweight renormalization) & Gate H"
+    },
+    {
+      "id": "W2500-0752",
+      "domain": "04_data_curriculum_replay",
+      "title": "Weighted deficit round-robin byte scheduler",
+      "files": [
+        "scripts/stream_parquet.py",
+        "scripts/wubu_daemon.sh"
+      ],
+      "cli_flags": [
+        "--scheduler drr"
+      ],
+      "verification": "scripts/stream_parquet.py --self-test (DeficitRoundRobinScheduler) & Gate H"
+    },
+    {
+      "id": "W2500-1810",
+      "domain": "08_training_loop_hive",
+      "title": "Non-finite gradient group abort",
+      "files": [
+        "include/wubu_hive.h",
+        "src/wubu_hive.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [],
+      "verification": "test_wave2c_hive_and_ckpt_guards (rc=-5, nonfinite_aborts=1, agg_grad zeroed) + ASan/UBSan"
+    },
+    {
+      "id": "W2500-1808",
+      "domain": "08_training_loop_hive",
+      "title": "Zero-sample accumulation skip",
+      "files": [
+        "include/wubu_hive.h",
+        "src/wubu_hive.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [],
+      "verification": "test_wave2c_hive_and_ckpt_guards (zero_sample_skips=1, excluded from avg_loss/agg_grad) + ASan/UBSan"
+    },
+    {
+      "id": "W2500-1763",
+      "domain": "08_training_loop_hive",
+      "title": "Payload fsync before atomic rename",
+      "files": [
+        "src/wubu_model.c",
+        "src/wubu_hive.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [],
+      "verification": "wubu_save + wubu_hive_checkpoint_save fsync(fileno(fp)) before rename + test_wave2c_hive_and_ckpt_guards"
+    },
+    {
+      "id": "W2500-1786",
+      "domain": "08_training_loop_hive",
+      "title": "Best-checkpoint ratchet initialization",
+      "files": [
+        "scripts/wubu_daemon.sh",
+        "scripts/sitrep.sh"
+      ],
+      "cli_flags": [
+        "loop_config.json: rollback_bpc_delta"
+      ],
+      "verification": "Auto-rollback on NaN/unhealthy ckpt or BPC spike + LR damping + bash -n syntax check"
+    },
+    {
+      "id": "W2500-1790",
+      "domain": "08_training_loop_hive",
+      "title": "Config range validation before C invocation",
+      "files": [
+        "scripts/wubu_daemon.sh"
+      ],
+      "cli_flags": [
+        "loop_config.json range clamps"
+      ],
+      "verification": "clamp_int/clamp_float guards for steps/batch/workers/lr/replay_ratio/scheduler/stage + bash -n"
+    },
+    {
+      "id": "W2500-2048",
+      "domain": "09_checkpoints_modularity",
+      "title": "Tensor payload length guard",
+      "files": [
+        "scripts/wubu_ckpt_tool.py",
+        "src/wubu_model.c"
+      ],
+      "cli_flags": [
+        "wubu_ckpt_tool.py inspect",
+        "wubu_ckpt_tool.py verify"
+      ],
+      "verification": "Gate G in scripts/wubu_regression_eval.sh & real .wubu verify/inspect smoke test"
+    },
+    {
+      "id": "W2500-2057",
+      "domain": "09_checkpoints_modularity",
+      "title": "Empty checkpoint rejection",
+      "files": [
+        "src/wubu_model.c",
+        "scripts/wubu_ckpt_tool.py",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "wubu_ckpt_tool.py verify"
+      ],
+      "verification": "test_wave2c_hive_and_ckpt_guards (0-tensor checkpoint rejected with rc=-3) + ASan/UBSan"
+    },
+    {
+      "id": "W2500-2378",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Best checkpoint protection via manifest",
+      "files": [
+        "scripts/wubu_ckpt_tool.py",
+        "scripts/wubu_daemon.sh",
+        "scripts/sitrep.sh"
+      ],
+      "cli_flags": [
+        "wubu_ckpt_tool.py manifest --write",
+        "wubu_ckpt_tool.py manifest --verify"
+      ],
+      "verification": "Gate G atomic SHA-256 + FNV-1a manifest seal/verify round-trip"
+    },
+    {
+      "id": "W2500-2255",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Paired BPC delta across two checkpoints",
+      "files": [
+        "scripts/eval_scorecard.py",
+        "scripts/wubu_ckpt_tool.py"
+      ],
+      "cli_flags": [
+        "--prev-scorecard",
+        "wubu_ckpt_tool.py diff"
+      ],
+      "verification": "eval_scorecard.py --offline delta_vs_prev + wubu_ckpt_tool.py diff smoke test"
+    },
+    {
+      "id": "W2500-2256",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Per-domain BPC table from --val-domains",
+      "files": [
+        "scripts/eval_scorecard.py"
+      ],
+      "cli_flags": [
+        "--val-domains"
+      ],
+      "verification": "Gate I in scripts/wubu_regression_eval.sh & multi-domain --offline smoke test"
+    },
+    {
+      "id": "W2500-2376",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Eval history JSONL append with step and BPC",
+      "files": [
+        "scripts/eval_scorecard.py",
+        "scripts/wubu_daemon.sh",
+        "scripts/sitrep.sh"
+      ],
+      "cli_flags": [
+        "--history-jsonl"
+      ],
+      "verification": "Gate I & eval_scorecard.py --history-jsonl smoke test"
+    },
+    {
+      "id": "W2500-2397",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Detect train and val data overlap via hash intersection",
+      "files": [
+        "scripts/wubu_ckpt_tool.py",
+        "scripts/wubu_regression_eval.sh"
+      ],
+      "cli_flags": [
+        "wubu_ckpt_tool.py overlap --train --val"
+      ],
+      "verification": "Gate G in scripts/wubu_regression_eval.sh"
+    },
+    {
+      "id": "W2500-2377",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Regression gate against best BPC with tolerance tau",
+      "files": [
+        "scripts/eval_scorecard.py",
+        "scripts/wubu_regression_eval.sh"
+      ],
+      "cli_flags": [
+        "--regression-tol"
+      ],
+      "verification": "eval_scorecard.py delta_vs_prev.regressed + STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh"
+    }
+  ]
+}

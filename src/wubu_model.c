@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 #include "wubu_model.h"
 #include "wubu_plato_key.h"
 #include "wubu_tiling.h"
@@ -10,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #if defined(__AVX2__) && defined(__FMA__)
 #include <immintrin.h>
@@ -4277,7 +4279,11 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
 
     bool ok = (fwrite(&hdr, sizeof(hdr), 1, fp) == 1) &&
               (fwrite(payload.data, 1, payload.len, fp) == payload.len);
-    if (fflush(fp) != 0) ok = false;
+    if (ok && fflush(fp) != 0) ok = false;
+    if (ok) {
+        int fd = fileno(fp);
+        if (fd >= 0 && fsync(fd) != 0) ok = false;
+    }
     if (fclose(fp) != 0) ok = false;
     free(payload.data);
 
@@ -4305,6 +4311,8 @@ static int wubu_load_impl(WuBuModel *m, const char *path,
     WuBuSelfDescHeader hdr;
     if (fread(&hdr, sizeof(hdr), 1, fp) != 1) { fclose(fp); return -1; }
     if (memcmp(hdr.magic, WUBU_MAGIC, 8) != 0) { fclose(fp); return -1; }
+    /* W2500-2057: Reject empty checkpoints with zero tensors */
+    if (hdr.n_tensors == 0u) { fclose(fp); return -3; }
 
     size_t payload_len = (size_t)fsz - sizeof(hdr);
     uint8_t *payload = (uint8_t *)malloc(payload_len > 0u ? payload_len : 1u);

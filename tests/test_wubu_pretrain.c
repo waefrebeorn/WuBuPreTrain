@@ -2143,6 +2143,90 @@ static void test_wubu_softcap_and_ema(void)
 }
 
 
+
+/* ---------------- Wave 2C Tests: Hive Safety Guards & Checkpoint Integrity ---------------- */
+static void wave2c_nan_worker(int rank, int active_workers, void *ctx,
+                              double *local_grad, size_t n_params,
+                              double *local_loss_out, size_t *local_samples_out)
+{
+    (void)active_workers;
+    int mode = *(const int *)ctx;
+    if (mode == 0 && rank == 1) {
+        *local_samples_out = 4u;
+        *local_loss_out = 1.0;
+        local_grad[0] = NAN;
+        return;
+    }
+    if (mode == 1 && rank == 1) {
+        *local_samples_out = 0u;
+        *local_loss_out = 999.0;
+        for (size_t i = 0; i < n_params; i++) local_grad[i] = 999.0;
+        return;
+    }
+    *local_samples_out = 2u;
+    *local_loss_out = 4.0;
+    for (size_t i = 0; i < n_params; i++) local_grad[i] = 2.0;
+}
+
+static void test_wave2c_hive_and_ckpt_guards(void)
+{
+    printf("[Wave2C] Testing Hive non-finite abort, zero-sample skip, fsync ckpt & empty-ckpt rejection...\n");
+    WuBuComputeHive hive;
+    CHECK(wubu_compute_hive_init(&hive, 2, 8u) == 0, "Wave2C hive init (2 workers)");
+
+    /* W2500-1810: non-finite gradient abort */
+    int mode = 0;
+    double avg_loss = -1.0;
+    int rc = wubu_compute_hive_step(&hive, wave2c_nan_worker, &mode, &avg_loss);
+    CHECK(rc == -5, "Wave2C non-finite worker grad aborts with rc=-5 (got %d)", rc);
+    WuBuHiveStats st;
+    wubu_compute_hive_stats(&hive, &st);
+    CHECK(st.nonfinite_aborts == 1u, "Wave2C nonfinite_aborts incremented (%llu)",
+          (unsigned long long)st.nonfinite_aborts);
+    bool agg_zero = true;
+    for (size_t i = 0; i < 8u; i++) if (hive.agg_grad[i] != 0.0) agg_zero = false;
+    CHECK(agg_zero, "Wave2C agg_grad zeroed safely on non-finite abort");
+
+    /* W2500-1808: zero-sample worker skip */
+    mode = 1;
+    rc = wubu_compute_hive_step(&hive, wave2c_nan_worker, &mode, &avg_loss);
+    CHECK(rc == 0, "Wave2C zero-sample worker step succeeds");
+    wubu_compute_hive_stats(&hive, &st);
+    CHECK(st.zero_sample_skips == 1u, "Wave2C zero_sample_skips incremented (%llu)",
+          (unsigned long long)st.zero_sample_skips);
+    CHECK(fabs(avg_loss - 2.0) < 1e-9 && fabs(hive.agg_grad[0] - 1.0) < 1e-9,
+          "Wave2C zero-sample worker excluded from loss/grad (loss=%.4f, g0=%.4f)",
+          avg_loss, hive.agg_grad[0]);
+    CHECK(st.last_step_ms >= 0.0 && isfinite(st.last_step_ms), "Wave2C step timing finite");
+    wubu_compute_hive_destroy(&hive);
+
+    /* W2500-1763: fsync + atomic rename hive checkpoint round-trip */
+    double hp_in[4] = {1.25, -2.5, 3.75, 0.5};
+    double hp_out[4] = {0};
+    uint32_t sid = 0; uint64_t step = 0;
+    const char *hckpt = "/tmp/test_wave2c_hive.ckpt";
+    CHECK(wubu_hive_checkpoint_save(hckpt, 7u, 42u, hp_in, 4u) == 0, "Wave2C hive fsync ckpt save");
+    CHECK(wubu_hive_checkpoint_load(hckpt, &sid, &step, hp_out, 4u) == 0 && sid == 7u && step == 42u,
+          "Wave2C hive fsync ckpt load");
+    remove(hckpt);
+
+    /* W2500-2057 & W2500-2048: empty (0-tensor) and truncated checkpoint rejection */
+    const char *empty_ckpt = "/tmp/test_wave2c_empty.wubu";
+    FILE *efp = fopen(empty_ckpt, "wb");
+    CHECK(efp != NULL, "Wave2C open empty ckpt fixture");
+    if (efp) {
+        unsigned char raw[56];
+        memset(raw, 0, sizeof(raw));
+        memcpy(raw, "WUBUWUBU", 8);
+        fwrite(raw, 1, sizeof(raw), efp);
+        fclose(efp);
+    }
+    WuBuModel bad_m;
+    memset(&bad_m, 0, sizeof(bad_m));
+    CHECK(wubu_load(&bad_m, empty_ckpt) == -3, "Wave2C empty 0-tensor checkpoint rejected with -3");
+    remove(empty_ckpt);
+}
+
 int main(void)
 {
     test_level0_register();
@@ -2160,6 +2244,7 @@ int main(void)
     test_wubu_feature_warm_start();
     test_wubu_deltanet_and_eval_logprobs();
     test_wubu_softcap_and_ema();
+    test_wave2c_hive_and_ckpt_guards();
 
     printf("\n=== WuBuPreTrain + WuBu Test Summary: %d passed, %d failed ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
