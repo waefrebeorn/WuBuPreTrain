@@ -2524,6 +2524,390 @@ double wubu_sys_chroma_hist_emd(const uint8_t *a, const uint8_t *b,
     return emd / 3.0;
 }
 
+/* ═══════════════════════════════════════════════════════════════════════════
+ * OMNI-124: block-DCT image and video roundtrip codec
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+#define WUBU_VISUAL_HEADER_BYTES 36u
+
+static const uint8_t k_visual_magic[4] = {'W', 'V', 'C', 'D'};
+
+static void vc_put_u16le(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8u) & 0xFFu);
+}
+
+static int16_t vc_get_i16le(const uint8_t *p)
+{
+    uint16_t u = get_u16le(p);
+    return (int16_t)u;
+}
+
+static uint32_t vc_stream_hash(const uint8_t *buf, size_t len)
+{
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < len; i++) {
+        if (i >= 32u && i < 36u) {
+            continue;
+        }
+        h ^= (uint32_t)buf[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static void vc_dct_matrix(double *tab, uint32_t n)
+{
+    for (uint32_t k = 0; k < n; k++) {
+        double scale = (k == 0u) ? sqrt(1.0 / (double)n)
+                                 : sqrt(2.0 / (double)n);
+        for (uint32_t x = 0; x < n; x++) {
+            tab[k * n + x] =
+                scale * cos(kWuBuPi * ((double)x + 0.5) * (double)k /
+                            (double)n);
+        }
+    }
+}
+
+static void vc_dct_forward(const double *block, uint32_t n,
+                           const double *tab, double *coeff)
+{
+    for (uint32_t v = 0; v < n; v++) {
+        for (uint32_t u = 0; u < n; u++) {
+            double sum = 0.0;
+            for (uint32_t y = 0; y < n; y++) {
+                double cy = tab[v * n + y];
+                for (uint32_t x = 0; x < n; x++) {
+                    sum += block[y * n + x] * cy * tab[u * n + x];
+                }
+            }
+            coeff[v * n + u] = sum;
+        }
+    }
+}
+
+static void vc_dct_inverse(const double *coeff, uint32_t n,
+                           const double *tab, double *block)
+{
+    for (uint32_t y = 0; y < n; y++) {
+        for (uint32_t x = 0; x < n; x++) {
+            double sum = 0.0;
+            for (uint32_t v = 0; v < n; v++) {
+                double cy = tab[v * n + y];
+                for (uint32_t u = 0; u < n; u++) {
+                    sum += coeff[v * n + u] * cy * tab[u * n + x];
+                }
+            }
+            block[y * n + x] = sum;
+        }
+    }
+}
+
+void wubu_sys_visual_codec_default_cfg(WuBuVisualCodecCfg *cfg)
+{
+    if (cfg == NULL) {
+        return;
+    }
+    cfg->block_size = 8u;
+    cfg->quant_step = 3.0;
+}
+
+size_t wubu_sys_visual_encoded_size(uint32_t width, uint32_t height,
+                                    uint32_t n_frames,
+                                    const WuBuVisualCodecCfg *cfg)
+{
+    if (cfg == NULL || width == 0u || height == 0u || n_frames == 0u ||
+        cfg->block_size < 2u || cfg->block_size > 16u ||
+        !(cfg->quant_step > 0.0) || !isfinite(cfg->quant_step)) {
+        return 0u;
+    }
+    size_t blocks_x = ((size_t)width + cfg->block_size - 1u) / cfg->block_size;
+    size_t blocks_y = ((size_t)height + cfg->block_size - 1u) / cfg->block_size;
+    size_t payload = 0u;
+    size_t coefs = (size_t)cfg->block_size * cfg->block_size;
+    if (!checked_mul_size(blocks_x, blocks_y, &payload) ||
+        !checked_mul_size(payload, n_frames, &payload) ||
+        !checked_mul_size(payload, 3u, &payload) ||
+        !checked_mul_size(payload, coefs, &payload) ||
+        !checked_mul_size(payload, 2u, &payload) ||
+        payload > SIZE_MAX - WUBU_VISUAL_HEADER_BYTES) {
+        return 0u;
+    }
+    return payload + WUBU_VISUAL_HEADER_BYTES;
+}
+
+static int vc_encode_frames(const uint8_t *frames, uint32_t n_frames,
+                            uint32_t width, uint32_t height,
+                            const WuBuVisualCodecCfg *cfg,
+                            uint8_t *packed, size_t packed_cap,
+                            size_t *packed_len)
+{
+    if (packed_len != NULL) {
+        *packed_len = 0u;
+    }
+    if (frames == NULL || packed == NULL || cfg == NULL || width == 0u ||
+        height == 0u || n_frames == 0u) {
+        return WUBU_SYS_ERR_INVALID;
+    }
+    size_t needed = wubu_sys_visual_encoded_size(width, height, n_frames, cfg);
+    if (needed == 0u) {
+        return WUBU_SYS_ERR_INVALID;
+    }
+    if (packed_cap < needed) {
+        return WUBU_SYS_ERR_BOUNDS;
+    }
+
+    const uint32_t bs = cfg->block_size;
+    size_t frame_bytes = 0u;
+    if (!checked_mul_size((size_t)width, (size_t)height, &frame_bytes) ||
+        !checked_mul_size(frame_bytes, 3u, &frame_bytes)) {
+        return WUBU_SYS_ERR_BOUNDS;
+    }
+    const size_t coefs = (size_t)bs * bs;
+    const size_t blocks_x = ((size_t)width + bs - 1u) / bs;
+    const size_t blocks_y = ((size_t)height + bs - 1u) / bs;
+    double *tab = (double *)malloc(coefs * sizeof(double));
+    double *block = (double *)malloc(coefs * sizeof(double));
+    double *coeff = (double *)malloc(coefs * sizeof(double));
+    uint8_t *prev = (uint8_t *)malloc(frame_bytes);
+    if (tab == NULL || block == NULL || coeff == NULL || prev == NULL) {
+        free(tab);
+        free(block);
+        free(coeff);
+        free(prev);
+        return WUBU_SYS_ERR_NOMEM;
+    }
+    vc_dct_matrix(tab, bs);
+
+    memset(packed, 0, needed);
+    memcpy(packed, k_visual_magic, sizeof(k_visual_magic));
+    put_u32le(packed + 4u, width);
+    put_u32le(packed + 8u, height);
+    put_u32le(packed + 12u, 3u);
+    put_u32le(packed + 16u, bs);
+    uint32_t qbits = 0u;
+    float qf = (float)cfg->quant_step;
+    memcpy(&qbits, &qf, sizeof(qbits));
+    put_u32le(packed + 20u, qbits);
+    put_u32le(packed + 24u, n_frames);
+    put_u32le(packed + 28u, 0u);
+
+    size_t pos = WUBU_VISUAL_HEADER_BYTES;
+    for (uint32_t f = 0; f < n_frames; f++) {
+        const uint8_t *src = frames + (size_t)f * frame_bytes;
+        int inter = (f > 0u);
+        for (size_t by = 0; by < blocks_y; by++) {
+            for (size_t bx = 0; bx < blocks_x; bx++) {
+                for (uint32_t ch = 0; ch < 3u; ch++) {
+                    for (uint32_t yy = 0; yy < bs; yy++) {
+                        size_t y = by * bs + yy;
+                        if (y >= height) y = height - 1u;
+                        for (uint32_t xx = 0; xx < bs; xx++) {
+                            size_t x = bx * bs + xx;
+                            if (x >= width) x = width - 1u;
+                            size_t idx = (y * (size_t)width + x) * 3u + ch;
+                            double v = (double)src[idx];
+                            if (inter) {
+                                v -= (double)prev[idx];
+                            } else {
+                                v -= 128.0;
+                            }
+                            block[(size_t)yy * bs + xx] = v;
+                        }
+                    }
+                    vc_dct_forward(block, bs, tab, coeff);
+                    for (size_t i = 0; i < coefs; i++) {
+                        long q = lround(coeff[i] / cfg->quant_step);
+                        if (q < -32768L) q = -32768L;
+                        if (q > 32767L) q = 32767L;
+                        vc_put_u16le(packed + pos, (uint16_t)(int16_t)q);
+                        coeff[i] = (double)q * cfg->quant_step;
+                        pos += 2u;
+                    }
+                    vc_dct_inverse(coeff, bs, tab, block);
+                    for (uint32_t yy = 0; yy < bs; yy++) {
+                        size_t y = by * bs + yy;
+                        if (y >= height) continue;
+                        for (uint32_t xx = 0; xx < bs; xx++) {
+                            size_t x = bx * bs + xx;
+                            if (x >= width) continue;
+                            double rec = block[(size_t)yy * bs + xx];
+                            rec += inter ? (double)prev[(y * (size_t)width + x) * 3u + ch]
+                                         : 128.0;
+                            long px = lround(rec);
+                            if (px < 0L) px = 0L;
+                            if (px > 255L) px = 255L;
+                            prev[(y * (size_t)width + x) * 3u + ch] =
+                                (uint8_t)px;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    put_u32le(packed + 32u, vc_stream_hash(packed, needed));
+    free(tab);
+    free(block);
+    free(coeff);
+    free(prev);
+    if (packed_len != NULL) {
+        *packed_len = needed;
+    }
+    return WUBU_SYS_OK;
+}
+
+static int vc_decode_frames(const uint8_t *packed, size_t packed_len,
+                            uint32_t width, uint32_t height,
+                            const WuBuVisualCodecCfg *cfg,
+                            uint8_t *frames_out, size_t frames_cap,
+                            uint32_t *n_frames_out)
+{
+    if (packed == NULL || frames_out == NULL || cfg == NULL ||
+        width == 0u || height == 0u || packed_len < WUBU_VISUAL_HEADER_BYTES) {
+        return WUBU_SYS_ERR_INVALID;
+    }
+    if (memcmp(packed, k_visual_magic, sizeof(k_visual_magic)) != 0) {
+        return WUBU_SYS_ERR_CORRUPT;
+    }
+    uint32_t h_w = get_u32le(packed + 4u);
+    uint32_t h_h = get_u32le(packed + 8u);
+    uint32_t h_c = get_u32le(packed + 12u);
+    uint32_t h_bs = get_u32le(packed + 16u);
+    uint32_t qbits = get_u32le(packed + 20u);
+    uint32_t h_frames = get_u32le(packed + 24u);
+    uint32_t flags = get_u32le(packed + 28u);
+    uint32_t stored_hash = get_u32le(packed + 32u);
+    float qf = 0.0f;
+    memcpy(&qf, &qbits, sizeof(qf));
+    if (h_w != width || h_h != height || h_c != 3u || flags != 0u ||
+        h_bs != cfg->block_size || h_frames == 0u ||
+        !(qf > 0.0f) || !isfinite(qf) ||
+        fabs((double)qf - cfg->quant_step) > 1e-5) {
+        return WUBU_SYS_ERR_CORRUPT;
+    }
+    size_t needed = wubu_sys_visual_encoded_size(width, height, h_frames, cfg);
+    if (needed == 0u || packed_len < needed) {
+        return WUBU_SYS_ERR_CORRUPT;
+    }
+    if (vc_stream_hash(packed, needed) != stored_hash) {
+        return WUBU_SYS_ERR_CORRUPT;
+    }
+    size_t frame_bytes = 0u;
+    if (!checked_mul_size((size_t)width, (size_t)height, &frame_bytes) ||
+        !checked_mul_size(frame_bytes, 3u, &frame_bytes) ||
+        !checked_mul_size(frame_bytes, h_frames, &frame_bytes)) {
+        return WUBU_SYS_ERR_BOUNDS;
+    }
+    if (frames_cap < frame_bytes) {
+        return WUBU_SYS_ERR_BOUNDS;
+    }
+    frame_bytes = (size_t)width * (size_t)height * 3u;
+
+    const uint32_t bs = cfg->block_size;
+    const size_t coefs = (size_t)bs * bs;
+    const size_t blocks_x = ((size_t)width + bs - 1u) / bs;
+    const size_t blocks_y = ((size_t)height + bs - 1u) / bs;
+    double *tab = (double *)malloc(coefs * sizeof(double));
+    double *coeff = (double *)malloc(coefs * sizeof(double));
+    double *block = (double *)malloc(coefs * sizeof(double));
+    if (tab == NULL || coeff == NULL || block == NULL) {
+        free(tab);
+        free(coeff);
+        free(block);
+        return WUBU_SYS_ERR_NOMEM;
+    }
+    vc_dct_matrix(tab, bs);
+
+    size_t pos = WUBU_VISUAL_HEADER_BYTES;
+    for (uint32_t f = 0; f < h_frames; f++) {
+        uint8_t *dst = frames_out + (size_t)f * frame_bytes;
+        uint8_t *prev = (f > 0u) ? frames_out + (size_t)(f - 1u) * frame_bytes
+                                 : NULL;
+        const double qstep = (double)qf;
+        for (size_t by = 0; by < blocks_y; by++) {
+            for (size_t bx = 0; bx < blocks_x; bx++) {
+                for (uint32_t ch = 0; ch < 3u; ch++) {
+                    for (size_t i = 0; i < coefs; i++) {
+                        int16_t q = vc_get_i16le(packed + pos);
+                        coeff[i] = (double)q * qstep;
+                        pos += 2u;
+                    }
+                    vc_dct_inverse(coeff, bs, tab, block);
+                    for (uint32_t yy = 0; yy < bs; yy++) {
+                        size_t y = by * bs + yy;
+                        if (y >= height) continue;
+                        for (uint32_t xx = 0; xx < bs; xx++) {
+                            size_t x = bx * bs + xx;
+                            if (x >= width) continue;
+                            double rec = block[(size_t)yy * bs + xx];
+                            size_t idx = (y * (size_t)width + x) * 3u + ch;
+                            rec += (f > 0u) ? (double)prev[idx] : 128.0;
+                            long px = lround(rec);
+                            if (px < 0L) px = 0L;
+                            if (px > 255L) px = 255L;
+                            dst[idx] = (uint8_t)px;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    free(tab);
+    free(coeff);
+    free(block);
+    if (n_frames_out != NULL) {
+        *n_frames_out = h_frames;
+    }
+    return WUBU_SYS_OK;
+}
+
+int wubu_sys_visual_encode_rgb(const uint8_t *rgb, uint32_t width,
+                               uint32_t height,
+                               const WuBuVisualCodecCfg *cfg,
+                               uint8_t *packed, size_t packed_cap,
+                               size_t *packed_len)
+{
+    return vc_encode_frames(rgb, 1u, width, height, cfg, packed, packed_cap,
+                            packed_len);
+}
+
+int wubu_sys_visual_decode_rgb(const uint8_t *packed, size_t packed_len,
+                               uint32_t width, uint32_t height,
+                               const WuBuVisualCodecCfg *cfg,
+                               uint8_t *rgb_out)
+{
+    uint32_t n_frames = 0u;
+    size_t frame_bytes = 0u;
+    if (!checked_mul_size((size_t)width, (size_t)height, &frame_bytes) ||
+        !checked_mul_size(frame_bytes, 3u, &frame_bytes)) {
+        return WUBU_SYS_ERR_BOUNDS;
+    }
+    int rc = vc_decode_frames(packed, packed_len, width, height, cfg, rgb_out,
+                              frame_bytes, &n_frames);
+    return (rc == WUBU_SYS_OK && n_frames != 1u) ? WUBU_SYS_ERR_CORRUPT : rc;
+}
+
+int wubu_sys_video_encode_rgb(const uint8_t *frames, uint32_t n_frames,
+                              uint32_t width, uint32_t height,
+                              const WuBuVisualCodecCfg *cfg,
+                              uint8_t *packed, size_t packed_cap,
+                              size_t *packed_len)
+{
+    return vc_encode_frames(frames, n_frames, width, height, cfg, packed,
+                            packed_cap, packed_len);
+}
+
+int wubu_sys_video_decode_rgb(const uint8_t *packed, size_t packed_len,
+                              uint32_t width, uint32_t height,
+                              const WuBuVisualCodecCfg *cfg,
+                              uint8_t *frames_out, size_t frames_cap)
+{
+    uint32_t n_frames = 0u;
+    return vc_decode_frames(packed, packed_len, width, height, cfg, frames_out,
+                            frames_cap, &n_frames);
+}
+
 void wubu_sys_action_chunk_default_cfg(WuBuActionChunkCfg *cfg,
                                        uint32_t horizon,
                                        uint32_t action_dim,

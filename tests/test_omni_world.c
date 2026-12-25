@@ -45,6 +45,19 @@ static double vec_norm(const double *x, size_t dim)
     return sqrt(wubu_world_norm_sq(x, dim));
 }
 
+static double ball_bn2(double c, const double *x, size_t dim)
+{
+    return c * wubu_world_norm_sq(x, dim);
+}
+
+static int all_finite(const double *x, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        if (!isfinite(x[i])) return 0;
+    }
+    return 1;
+}
+
 /* ═══════════════════════════════════════════════════════════════════════════
  * Core geometry consistency
  * ═══════════════════════════════════════════════════════════════════════════ */
@@ -59,32 +72,40 @@ static void test_core_geometry(void)
     double e[3], l[3], back[3], tmp[3];
 
     wubu_world_exp_zero(c, v, e, dim);
+    CHECK(all_finite(e, dim), "exp_zero finite");
     wubu_world_log_zero(c, e, l, dim);
+    CHECK(all_finite(l, dim), "log_zero finite");
     for (size_t i = 0; i < dim; i++) CHECK_NEAR(l[i], v[i], 1e-10, "exp/log roundtrip");
 
     wubu_world_log_at(c, x, y, tmp, dim);
     wubu_world_exp_at(c, x, tmp, back, dim);
+    CHECK(all_finite(back, dim), "exp_at finite");
     for (size_t i = 0; i < dim; i++) CHECK_NEAR(back[i], y[i], 1e-10, "exp_at/log_at roundtrip");
 
     double zero[3] = {0.0, 0.0, 0.0};
     wubu_world_mobius_add(c, x, zero, tmp, dim);
+    CHECK(all_finite(tmp, dim), "mobius_add finite");
     for (size_t i = 0; i < dim; i++) CHECK_NEAR(tmp[i], x[i], 1e-12, "mobius identity");
 
     double u[3] = {0.20, -0.10, 0.05};
     double w[3] = {0.30, 0.20, -0.15};
     double gyr[3];
     wubu_world_gyration(c, u, v, w, gyr, dim);
+    CHECK(all_finite(gyr, dim), "gyration finite");
     CHECK_NEAR(vec_norm(gyr, dim), vec_norm(w, dim), 1e-9, "gyration orthogonality");
 
     double pt[3];
     wubu_world_parallel_transport(c, x, y, v, pt, dim);
+    CHECK(all_finite(pt, dim), "parallel transport finite");
     double lx = wubu_world_conformal(c, x, dim);
     double ly = wubu_world_conformal(c, y, dim);
     CHECK_NEAR(ly * vec_norm(pt, dim), lx * vec_norm(v, dim), 1e-8,
                "parallel transport isometry");
 
-    CHECK_NEAR(wubu_world_distance(c, x, y, dim),
-               wubu_world_distance(c, y, x, dim), 1e-12, "distance symmetry");
+    double dist_xy = wubu_world_distance(c, x, y, dim);
+    double dist_yx = wubu_world_distance(c, y, x, dim);
+    CHECK(isfinite(dist_xy) && dist_xy >= 0.0, "distance finite non-negative");
+    CHECK_NEAR(dist_xy, dist_yx, 1e-12, "distance symmetry");
     CHECK_NEAR(wubu_world_distance(c, x, x, dim), 0.0, 1e-12, "distance self zero");
 
     const double *pts[2] = {x, x};
@@ -126,6 +147,7 @@ static void test_omni_059_temporal(void)
     double ctx[3 * 2];
     CHECK(wubu_world_temporal_context(frames, 3, 2, c, 1, 0.5, ctx) == 0,
           "OMNI-059 temporal context runs");
+    CHECK(all_finite(ctx, 6), "OMNI-059 temporal context finite");
     CHECK_NEAR(ctx[0], frames[0], 1e-12, "OMNI-059 first frame anchored");
     CHECK(vec_norm(ctx + 2, 2) < vec_norm(frames + 2, 2),
           "OMNI-059 context smooths spike");
@@ -136,6 +158,7 @@ static void test_omni_059_temporal(void)
     double out[3 * 2];
     CHECK(wubu_world_causal_transport(frames, 3, 2, c, 0.5, out) == 0,
           "OMNI-059 causal transport runs");
+    CHECK(all_finite(out, 6), "OMNI-059 causal transport finite");
     CHECK_NEAR(out[0], frames[0], 1e-12, "OMNI-059 causal anchor frame");
     double x1 = out[2];
     CHECK(x1 > 0.10 && x1 < 0.50, "OMNI-059 gated transport remains between frames");
@@ -179,6 +202,7 @@ static void test_omni_060_episodic(void)
     double fused[2];
     CHECK(wubu_world_episodic_recall_fuse(&bank, query, 2, fused, NULL) == 0,
           "OMNI-060 recall fusion");
+    CHECK(all_finite(fused, 2), "OMNI-060 fused centroid finite");
     CHECK(vec_inside(1.0, fused, 2), "OMNI-060 recalled ball inside parent");
     CHECK(fused[0] > 0.20 && fused[0] < 0.50, "OMNI-060 fused centroid between recalled keys");
 
@@ -207,6 +231,7 @@ static void test_omni_061_to_063_tree(void)
     double lifted[3];
     CHECK(wubu_world_tree_lift(&tree, WUBU_WORLD_MOD_IMAGE, x, lifted) == 0,
           "OMNI-061 lift image ball");
+    CHECK(all_finite(lifted, 3), "OMNI-061 lifted point finite");
     for (size_t i = 0; i < 3; i++) {
         CHECK_NEAR(lifted[i], x[i], 1e-9, "OMNI-061 equal curvature lift identity");
     }
@@ -333,6 +358,7 @@ static void test_omni_064_to_066(void)
     double pooled[3 * 2];
     CHECK(wubu_world_multiscale_pool(c, tokens, levels, 4, 3, 2, pooled) == 0,
           "OMNI-066 multi-scale pool");
+    CHECK(all_finite(pooled, 6), "OMNI-066 pooled levels finite");
     CHECK(vec_norm(pooled, 2) > vec_norm(pooled + 2 * 2, 2),
           "OMNI-066 sensory shell outside concept shell");
 
@@ -773,14 +799,17 @@ static void test_omni_076_to_078(void)
         double err = fabs(numeric - grad_x[i]);
         if (err > max_err) max_err = err;
     }
-    CHECK(max_err < 1e-4, "OMNI-078 adaln backward matches finite differences");
+    CHECK(max_err < 1e-6, "OMNI-078 adaln backward matches finite differences");
+    CHECK(all_finite(y, dim) && all_finite(grad_x, dim) &&
+              all_finite(grad_gain, dim) && all_finite(grad_shift, dim),
+          "OMNI-078 adaln outputs finite");
 
     /* RMS normalization property with unit affine. */
     double xrms[4] = {1.0, 1.0, 1.0, 1.0};
     double out_rms[4];
     wubu_world_adaln(xrms, 4, NULL, NULL, 1e-6, out_rms);
     double ms = wubu_world_norm_sq(out_rms, 4) / 4.0;
-    CHECK_NEAR(ms, 1.0, 1e-4, "OMNI-078 RMSNorm unit RMS");
+    CHECK_NEAR(ms, 1.0 / (1.0 + 1e-6), 1e-12, "OMNI-078 RMSNorm unit RMS");
 
     /* Position-resolved understanding/generation gradient conflict telemetry. */
     double gu[2 * 2] = {1.0, 0.0, 1.0, 0.0};
@@ -812,6 +841,118 @@ static void test_omni_076_to_078(void)
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
+ * Deterministic synthetic world-model tasks, finite outputs, and closure
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+static void test_world_accuracy_and_closure(void)
+{
+    const size_t dim = 4u;
+    const uint32_t n_protos = 4u;
+    const uint32_t per_class = 24u;
+    const uint32_t n_tokens = n_protos * per_class;
+    const double c = 1.0;
+    double max_bn2 = 0.0;
+
+    WuBuWorldPrototypes proto;
+    double anchors[4u * 4u];
+    memset(anchors, 0, sizeof(anchors));
+    for (uint32_t p = 0; p < n_protos; p++) {
+        for (size_t d = 0; d < dim; d++) {
+            anchors[p * dim + d] = (d == p) ? 0.50 : 0.02 * (double)(p + 1u);
+        }
+        double lit = ball_bn2(c, anchors + p * dim, dim);
+        if (lit > max_bn2) max_bn2 = lit;
+    }
+    CHECK(wubu_world_prototype_init(&proto, n_protos, dim, c, anchors) == 0,
+          "world audit prototype init");
+
+    uint64_t rng = 0x123456789ABCDEF0ULL;
+    uint32_t proto_correct = 0u;
+    double *tokens = (double *)malloc((size_t)n_tokens * dim * sizeof(double));
+    CHECK(tokens != NULL, "world audit token buffer allocated");
+    if (tokens != NULL) {
+        int finite_ok = 1;
+        for (uint32_t t = 0; t < n_tokens; t++) {
+            uint32_t label = t / per_class;
+            double *tok = tokens + (size_t)t * dim;
+            for (size_t d = 0; d < dim; d++) {
+                double u = ((double)(wubu_world_rng_next(&rng) >> 11) /
+                            (double)(1ULL << 53)) * 2.0 - 1.0;
+                tok[d] = anchors[label * dim + d] + 0.08 * u;
+            }
+            wubu_world_project(c, 0.05, tok, dim);
+            double lit = ball_bn2(c, tok, dim);
+            if (lit > max_bn2) max_bn2 = lit;
+            if (!all_finite(tok, dim)) finite_ok = 0;
+            double logits[4u];
+            uint32_t best = UINT32_MAX;
+            if (wubu_world_prototype_assign(&proto, tok, 0.1, logits, &best) == 0 &&
+                best == label) {
+                proto_correct++;
+            }
+        }
+        CHECK(finite_ok, "world audit prototype tokens finite");
+        double proto_acc = (double)proto_correct / (double)n_tokens;
+        CHECK(proto_acc >= 0.95,
+              "world audit prototype classification accuracy >= 95%");
+
+        const size_t cap = 64u;
+        const uint32_t n_keys = 64u;
+        WuBuWorldEpisodicBank bank;
+        CHECK(wubu_world_episodic_init(&bank, dim, cap, c) == 0,
+              "world audit episodic init");
+        const double levels[4] = {-0.30, -0.10, 0.10, 0.30};
+        uint32_t retr_correct = 0u;
+        int retr_finite = 1;
+        for (uint32_t i = 0; i < n_keys; i++) {
+            double key[4];
+            key[0] = levels[i & 3u];
+            key[1] = levels[(i >> 2u) & 3u];
+            key[2] = levels[(i >> 4u) & 3u];
+            key[3] = 0.0;
+            double lit = ball_bn2(c, key, dim);
+            if (lit > max_bn2) max_bn2 = lit;
+            if (!all_finite(key, dim)) retr_finite = 0;
+            (void)wubu_world_episodic_push(&bank, key, (double)i);
+        }
+        for (uint32_t i = 0; i < n_keys; i++) {
+            double query[4];
+            query[0] = levels[i & 3u];
+            query[1] = levels[(i >> 2u) & 3u];
+            query[2] = levels[(i >> 4u) & 3u];
+            query[3] = 0.0;
+            for (size_t d = 0; d < dim; d++) {
+                double u = ((double)(wubu_world_rng_next(&rng) >> 11) /
+                            (double)(1ULL << 53)) * 2.0 - 1.0;
+                query[d] += 0.015 * u;
+            }
+            double lit = ball_bn2(c, query, dim);
+            if (lit > max_bn2) max_bn2 = lit;
+            if (!all_finite(query, dim)) retr_finite = 0;
+            size_t idx = SIZE_MAX;
+            size_t found = wubu_world_episodic_retrieve(&bank, query, 1u, &idx);
+            if (found == 1u && idx == (size_t)i) retr_correct++;
+        }
+        CHECK(retr_finite, "world audit episodic tensors finite");
+        double retr_acc = (double)retr_correct / (double)n_keys;
+        CHECK(retr_acc >= 0.95,
+              "world audit episodic retrieval accuracy >= 95%");
+        double combined_acc = (double)(proto_correct + retr_correct) /
+                              (double)(n_tokens + n_keys);
+        CHECK(combined_acc >= 0.95,
+              "world audit combined synthetic accuracy >= 95%");
+        CHECK(max_bn2 < 0.85,
+              "world audit interior ball closure bn2 < 0.85");
+        printf("[metric] world_audit proto_acc=%.4f retr_acc=%.4f "
+               "accuracy=%.4f max_bn2=%.4f\n",
+               proto_acc, retr_acc, combined_acc, max_bn2);
+        wubu_world_episodic_free(&bank);
+    }
+    free(tokens);
+    wubu_world_prototype_free(&proto);
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
  * Entry point
  * ═══════════════════════════════════════════════════════════════════════════ */
 
@@ -827,6 +968,7 @@ int main(void)
     test_omni_073_attention();
     test_omni_075_loops();
     test_omni_076_to_078();
+    test_world_accuracy_and_closure();
 
     printf("[test_omni_world] pass=%d fail=%d total=%d\n",
            g_pass, g_fail, g_pass + g_fail);

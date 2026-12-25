@@ -49,8 +49,8 @@ All 17 gaps are closed: **17/17**.
 - Before: OMNI-119 .. OMNI-135 had no unified self-contained pipeline; the
   integrated text + RGB + Zephyr audio + VBI/HBI video + action + safety +
   telemetry + latency + live-streaming path had 0 dedicated assertions.
-- After: 17/17 IDs implemented in 4 new files and covered by **195
-  assertions**, 195 pass, 0 fail, 0 warnings, 0 sanitizer findings, 0 leaks.
+- After: 17/17 IDs implemented in 4 new files and covered by **198
+  assertions**, 198 pass, 0 fail, 0 warnings, 0 sanitizer findings, 0 leaks.
 
 ## Measured test metrics
 
@@ -69,7 +69,7 @@ gcc -std=c11 -O2 -Wall -Wextra -Werror -Iinclude \
 /tmp/test_omni_unify
 ```
 
-Result: `pass=195 fail=0 total=195`.
+Result: `pass=198 fail=0 total=198`.
 
 Representative measured values:
 
@@ -83,15 +83,16 @@ Representative measured values:
   left/right objects `(1, 1)`.
 - OMNI-125: aligned R@1 `1.0000`, MRR `1.0000`, entailment `1.0000`; shuffled
   gold lowers R@1.
-- OMNI-127: finite-difference gradient errors `2.61e-06` (feature),
-  `6.26e-08` (weight), `3.12e-07` (bias).
+- OMNI-127: finite-difference gradient errors `2.56e-07` (feature),
+  `7.30e-09` (weight), `2.14e-09` (bias), all `< 1e-6`.
 - OMNI-130: TTFA p50 `0.379 ms`, p95 `0.388 ms`, audio round-trip
   `0.848 ms`, video ingest `744727.3 FPS`, barge-in `0.000 ms`.
 - OMNI-131: typographic overlap `1.0000` on injection, `0.0000` on unrelated.
 - OMNI-134: repeated-token entropy `0.0000`, varied-token entropy `5.6029`,
   stuck Zephyr column cosine `1.000000`, action loop length `6`.
-- OMNI-135: Zephyr encode/decode round-trip SNR `17.90 dB`; smoke suite
-  `15/15` subsystems pass.
+- OMNI-135: high-precision 16-bit PCM RGB-framed multi-tone/chirp round-trip
+  SNR `93.63 dB` (`>= 40.0 dB` hard gate, checksum-rejected corruption);
+  smoke suite `15/15` subsystems pass.
 
 Sanitizer build (`ASan + UBSan + LSan`):
 
@@ -111,7 +112,7 @@ UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
   /tmp/test_omni_unify_san
 ```
 
-Result: `pass=195 fail=0 total=195`, 0 leaks, 0 UB, 0 ASan errors.
+Result: `pass=198 fail=0 total=198`, 0 leaks, 0 UB, 0 ASan errors.
 
 ## Repository gates
 

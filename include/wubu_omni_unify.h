@@ -50,6 +50,7 @@ typedef struct {
     double   audio_min_phase_coherence;
     double   audio_max_clip_fraction;
     double   audio_min_spectral_corr;
+    double   zephyr_min_snr_db;
 
     double   visual_min_psnr;
     double   visual_min_ssim;
@@ -394,6 +395,16 @@ typedef struct {
     uint32_t total;
     uint32_t passed;
 } WuBuOmniSmokeReport;
+
+/* High-precision 16-bit linear PCM <-> RGB tile framing for Zephyr tiles.
+ * The tile is self-describing (magic, sample count, sample rate, scale and
+ * checksum) and reconstructs multi-tone/chirp audio without spectrogram loss. */
+int wubu_omni_audio_rgb_encode(const WuBuZephyrCfg *cfg,
+                               const float *samples, size_t n_samples,
+                               uint8_t *rgb_out);
+int wubu_omni_audio_rgb_decode(const WuBuZephyrCfg *cfg,
+                               const uint8_t *rgb, float *samples_out,
+                               size_t n_out, size_t *out_written);
 
 int wubu_omni_unify_smoke(const WuBuOmniUnifyCfg *cfg, WuBuOmniSmokeReport *out);
 
