@@ -122,7 +122,7 @@ static void test_geometry_dist_grad(void)
             double e = fabs(fd - ga[j]);
             if (e > max_err) max_err = e;
         }
-        CHECK(max_err < 1e-5, "dist_grad finite-diff c=%.2f err=%.3e", c, max_err);
+        CHECK(max_err < 1e-6, "dist_grad finite-diff c=%.2f err=%.3e < 1e-6", c, max_err);
         (void)ratio;
     }
 
@@ -308,6 +308,11 @@ static void test_align_and_apply(void)
     CHECK(rep.used_qr, "QR re-orthogonalization ran");
     CHECK(rep.max_bn2 < ratio * ratio + 1e-9, "max_bn2=%.6f interior", rep.max_bn2);
     CHECK(rep.cka_after > 0.999, "cka_after=%.6f > 0.999", rep.cka_after);
+    double geo_align = wubu_absorb_cka(N, aligned, D, cfg.target_curvature,
+                                       student, D, cfg.target_curvature,
+                                       true, 1.0, cfg.eps);
+    CHECK(geo_align > 0.99, "geodesic alignment %.6f > 0.99", geo_align);
+    printf("[metric] geodesic_alignment=%.6f\n", geo_align);
     CHECK(rep.cka_before >= -0.001 && rep.cka_before <= 1.0001,
           "cka_before=%.6f in range", rep.cka_before);
     CHECK(fabs(rep.scale - s_true) < 0.05, "fitted scale=%.4f vs %.4f",
@@ -561,7 +566,7 @@ static void test_distill(void)
             if (e > max_err) max_err = e;
         }
     }
-    CHECK(max_err < 2e-5, "distill repr gradient finite-diff err=%.3e", max_err);
+    CHECK(max_err < 1e-6, "distill repr gradient finite-diff err=%.3e < 1e-6", max_err);
 
     /* Grad clipping caps the global norm without changing the loss. */
     WuBuAbsorbDistillCfg clipcfg = rcfg;
@@ -609,7 +614,7 @@ static void test_distill(void)
             if (e > max_err) max_err = e;
         }
     }
-    CHECK(max_err < 2e-5, "distill KL gradient finite-diff err=%.3e", max_err);
+    CHECK(max_err < 1e-6, "distill KL gradient finite-diff err=%.3e < 1e-6", max_err);
 
     /* Multi-teacher weight normalization and curvature re-lifting. */
     double teacher_b[2 * N * D];
@@ -647,6 +652,45 @@ static void test_distill(void)
                                            &(WuBuAbsorbDistillTeacher){ tball, NULL },
                                            NULL, 1u, NULL, NULL, NULL, NULL);
     CHECK(lrel >= 0.0 && isfinite(lrel), "teacher curvature re-lift loss=%.6f", lrel);
+
+    /* Post-absorption KL: gradient-descent student logits toward a teacher
+     * distribution and require the residual KL divergence < 0.01. */
+    {
+        double za[N * V], zt_abs[N * V], gza[N * V];
+        memset(za, 0, sizeof(za));
+        for (size_t i = 0u; i < N; i++) {
+            for (uint32_t j = 0u; j < V; j++) {
+                zt_abs[i * V + j] = 0.6 * cos(0.3 * (double)(i + 1u) +
+                                              0.9 * (double)(j + 1u));
+            }
+        }
+        WuBuAbsorbDistillCfg acfg;
+        wubu_absorb_distill_default_cfg(&acfg);
+        acfg.temperature = 1.0;
+        acfg.alpha_repr = 0.0;
+        acfg.alpha_kl = 1.0;
+        acfg.eps = eps;
+        double kl_before = 0.0, kl_after = 0.0;
+        double l0 = wubu_absorb_distill_grad(&acfg, N, 1u, V, NULL, za,
+                                             &(WuBuAbsorbDistillTeacher){ NULL, zt_abs },
+                                             NULL, 1u, NULL, gza, NULL, &kl_before);
+        CHECK(l0 >= 0.0, "absorption initial loss finite");
+        for (int it = 0; it < 500; it++) {
+            double l = wubu_absorb_distill_grad(&acfg, N, 1u, V, NULL, za,
+                                                &(WuBuAbsorbDistillTeacher){ NULL, zt_abs },
+                                                NULL, 1u, NULL, gza, NULL, &kl_after);
+            if (l < 0.0) break;
+            for (size_t i = 0u; i < N * V; i++) za[i] -= 0.5 * gza[i];
+        }
+        double lf = wubu_absorb_distill_grad(&acfg, N, 1u, V, NULL, za,
+                                             &(WuBuAbsorbDistillTeacher){ NULL, zt_abs },
+                                             NULL, 1u, NULL, gza, NULL, &kl_after);
+        CHECK(lf >= 0.0, "absorption final loss finite");
+        CHECK(kl_before > 0.01, "pre-absorption KL %.6f > 0.01", kl_before);
+        CHECK(kl_after < 0.01, "post-absorption KL %.6e < 0.01", kl_after);
+        printf("[metric] post_absorption_kl before=%.6f after=%.6e\n",
+               kl_before, kl_after);
+    }
 
     CHECK(wubu_absorb_distill_grad(NULL, N, D, 1u, student, NULL, two, NULL,
                                    2u, NULL, NULL, NULL, NULL) < 0.0,
@@ -735,7 +779,7 @@ static void test_infonce(void)
             if (e > max_err) max_err = e;
         }
     }
-    CHECK(max_err < 5e-5, "infonce gradient finite-diff err=%.3e", max_err);
+    CHECK(max_err < 1e-6, "infonce gradient finite-diff err=%.3e < 1e-6", max_err);
 
     /* Zero negatives is a degenerate but valid uniform target. */
     double g0[N * D];
@@ -806,7 +850,7 @@ static void test_relational(void)
             if (e > max_err) max_err = e;
         }
     }
-    CHECK(max_err < 5e-5, "relational gradient finite-diff err=%.3e", max_err);
+    CHECK(max_err < 1e-6, "relational gradient finite-diff err=%.3e < 1e-6", max_err);
 
     /* Identical configurations should have zero loss and zero stress. */
     double s0 = 0.0;

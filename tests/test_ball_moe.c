@@ -415,14 +415,23 @@ static void test_dynamic_bias_load_balance(void)
     WuBuBallMoE m;
     CHECK(wubu_ball_moe_init(&m, &cfg) == 0, "init balance model");
 
-    const size_t T = 24u;
-    double x[24 * 6];
-    /* Tokens blend prototype 0 with their preferred secondary prototype.
-     * Initial routing collapses onto expert 0; bias updates peel tokens off
-     * to their secondary experts until the load balances. */
+    const size_t T = 256u;
+    double *x = (double *)malloc(T * 6u * sizeof(double));
+    double *out = (double *)malloc(T * 6u * sizeof(double));
+    CHECK(x != NULL && out != NULL, "balance buffers allocated");
+    if (x == NULL || out == NULL) {
+        free(x);
+        free(out);
+        wubu_ball_moe_free(&m);
+        return;
+    }
+    /* Skewed routing: every token blends expert 0's prototype with its
+     * preferred secondary prototype, so initial routing collapses onto
+     * expert 0. Bias updates peel tokens off to their secondary experts
+     * until the load is balanced to within one token. */
     for (size_t t = 0; t < T; t++) {
         size_t grp = 1u + (t % 3u);
-        double mixf = 0.72 - 0.02 * (double)(t / 3u);
+        double mixf = 0.78 - 0.20 * ((double)t / (double)T);
         for (size_t j = 0; j < 6u; j++) {
             double v = mixf * m.p.prototypes[j] +
                        (1.0 - mixf) * m.p.prototypes[grp * 6u + j];
@@ -430,12 +439,11 @@ static void test_dynamic_bias_load_balance(void)
                             0.001 * sin((double)(t + 1u) * 0.7 + (double)(j + 1u));
         }
     }
-    double out[24 * 6];
     CHECK(wubu_ball_moe_forward(&m, x, T, out, NULL) == 0, "initial balanced forward");
     double cv_before = wubu_ball_moe_load_cv(m.p.loads, m.n_experts);
+    double maxvio_before = wubu_ball_moe_maxvio(m.p.loads, m.n_experts);
     CHECK(cv_before > 0.5, "initial load is imbalanced cv=%.4f", cv_before);
-    CHECK(wubu_ball_moe_maxvio(m.p.loads, m.n_experts) > 1.0,
-          "initial maxvio > 1");
+    CHECK(maxvio_before > 1.0, "initial maxvio > 1");
     CHECK(m.stats.dead_expert_frac > 0.0, "initial dead experts exist");
 
     for (int iter = 0; iter < 600; iter++) {
@@ -444,9 +452,14 @@ static void test_dynamic_bias_load_balance(void)
     }
     CHECK(wubu_ball_moe_forward(&m, x, T, out, NULL) == 0, "balanced forward");
     double cv_after = wubu_ball_moe_load_cv(m.p.loads, m.n_experts);
+    double maxvio_after = wubu_ball_moe_maxvio(m.p.loads, m.n_experts);
     CHECK(cv_after < cv_before, "CV improved from %.4f to %.4f", cv_before, cv_after);
-    CHECK(cv_after < 0.3, "balanced CV < 0.3 (got %.4f)", cv_after);
-    printf("  bias balancing: cv %.4f -> %.4f\n", cv_before, cv_after);
+    CHECK(cv_after < 0.05, "balanced CV < 0.05 (got %.4f)", cv_after);
+    CHECK(maxvio_after < 1.15,
+          "balanced max/mean %.4f -> excess %.4f < 0.15",
+          maxvio_after, maxvio_after - 1.0);
+    printf("  bias balancing: cv %.4f -> %.4f, maxvio %.4f -> %.4f\n",
+           cv_before, cv_after, maxvio_before, maxvio_after);
 
     int bias_bound_ok = 1;
     for (uint32_t e = 0; e < m.n_experts; e++) {
@@ -464,6 +477,8 @@ static void test_dynamic_bias_load_balance(void)
     CHECK(m.p.router_bias[0] < before0, "overloaded expert bias decreases");
     CHECK(m.p.router_bias[1] > before1, "underloaded expert bias increases");
 
+    free(x);
+    free(out);
     wubu_ball_moe_free(&m);
 }
 
@@ -644,7 +659,7 @@ static void fd_array_check(WuBuBallMoE *m, double *param, const double *grad,
     }
     CHECK(worst_rel < tol, "FD %s max_rel_err=%.3e idx=%zu (tol=%.1e)",
           label, worst_rel, worst_i, tol);
-    CHECK(worst_abs < 1e-5, "FD %s max_abs_err=%.3e", label, worst_abs);
+    CHECK(worst_abs < 1e-6, "FD %s max_abs_err=%.3e", label, worst_abs);
     printf("  FD %-18s n=%-4zu max_rel=%.3e max_abs=%.3e\n",
            label, n, worst_rel, worst_abs);
 }
@@ -692,7 +707,7 @@ static void test_finite_difference_gradients(void)
     wubu_ball_moe_forward_cache_free(cache);
 
     const double h = 1e-6;
-    const double tol = 5e-5;
+    const double tol = 1e-6;
     size_t ne = m.n_experts;
     size_t ns = m.n_shared;
     size_t dd = m.dim;
@@ -739,7 +754,7 @@ static void test_finite_difference_gradients(void)
             double e = rel_err(dx[i], num);
             if (e > worst) worst = e;
         }
-        CHECK(worst < 1e-4, "FD dx max_rel_err=%.3e", worst);
+        CHECK(worst < 1e-6, "FD dx max_rel_err=%.3e", worst);
         printf("  FD %-18s max_rel=%.3e\n", "dx", worst);
     }
 
@@ -872,10 +887,18 @@ static void test_live_expert_lifecycle(void)
     CHECK(wubu_ball_moe_forward(&mm, x, T, out_after, NULL) == 0, "merge pre-forward");
     double *w1_before = malloc(hh * dd * sizeof(double));
     memcpy(w1_before, mm.p.w1 + 0u * hh * dd, hh * dd * sizeof(double));
+    double out_pre_merge[10 * 5];
+    memcpy(out_pre_merge, out_after, sizeof(out_pre_merge));
     CHECK(wubu_ball_moe_merge_experts(&mm, 0u, (uint32_t)mi) == 0, "merge identical");
     CHECK(mm.n_experts == cfg.n_experts, "merge restored expert count");
     CHECK(max_abs_diff(w1_before, mm.p.w1 + 0u * hh * dd, hh * dd) < 1e-12,
           "merged identical expert preserves parameters");
+    double out_post_merge[10 * 5];
+    CHECK(wubu_ball_moe_forward(&mm, x, T, out_post_merge, NULL) == 0,
+          "merge post-forward");
+    double merge_err = max_abs_diff(out_pre_merge, out_post_merge, T * 5u);
+    CHECK(merge_err < 1e-5, "merge preserves function err=%.3e < 1e-5", merge_err);
+    printf("  merge function-preservation err=%.3e\n", merge_err);
     CHECK(wubu_ball_moe_merge_experts(&mm, 0u, 0u) == -1, "merge same expert rejected");
     CHECK(wubu_ball_moe_merge_experts(&mm, 99u, 0u) == -1, "merge OOB rejected");
 
@@ -912,12 +935,27 @@ static void test_benchmark_and_boundary(void)
     double *x = malloc(T * cfg.dim * sizeof(double));
     double *out = malloc(T * cfg.dim * sizeof(double));
     fill_tokens(x, T, cfg.dim, cfg.curvature, 0.5);
+    CHECK(wubu_ball_moe_forward(&m, x, T, out, NULL) == 0, "bench initial forward");
+    printf("  benchmark initial: cv=%.4f maxvio=%.4f\n",
+           wubu_ball_moe_load_cv(m.p.loads, m.n_experts),
+           wubu_ball_moe_maxvio(m.p.loads, m.n_experts));
+    /* Converge the aux-loss-free dynamic bias on the skewed routing
+     * distribution, then benchmark the balanced steady state. */
+    for (int iter = 0; iter < 600; iter++) {
+        CHECK(wubu_ball_moe_forward(&m, x, T, out, NULL) == 0, "bench balance forward");
+        CHECK(wubu_ball_moe_update_router_bias(&m) == 0, "bench balance update");
+    }
+    CHECK(wubu_ball_moe_forward(&m, x, T, out, NULL) == 0, "bench balanced forward");
     WuBuBallMoEBenchResult bench;
     CHECK(wubu_ball_moe_benchmark(&m, x, T, 5u, &bench) == 0, "benchmark runs");
     CHECK(bench.tokens_per_sec > 0.0 && isfinite(bench.tokens_per_sec),
           "positive throughput %.1f tok/s", bench.tokens_per_sec);
     CHECK(bench.load_cv >= 0.0, "benchmark load_cv %.4f", bench.load_cv);
     CHECK(bench.maxvio >= 1.0, "benchmark maxvio %.4f", bench.maxvio);
+    CHECK(bench.load_cv < 0.05, "benchmark load_cv %.4f < 0.05", bench.load_cv);
+    CHECK(bench.maxvio < 1.15,
+          "benchmark max/mean %.4f -> excess %.4f < 0.15",
+          bench.maxvio, bench.maxvio - 1.0);
     printf("  benchmark: %.1f tok/s (T=%zu repeats=%zu, cv=%.4f, maxvio=%.4f)\n",
            bench.tokens_per_sec, bench.tokens, bench.repeats, bench.load_cv, bench.maxvio);
 

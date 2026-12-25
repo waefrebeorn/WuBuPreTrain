@@ -72,6 +72,7 @@ typedef struct {
     double   z_loss_weight;        /* router z-loss weight (0 disables) */
     double   z_loss_clip;          /* >0 clips the z-loss target (0 = no clip) */
     double   bias_rate;            /* dynamic bias step per update */
+    double   bias_momentum;        /* momentum on normalized load error in [0,1) */
     double   bias_clamp;           /* symmetric clamp for dynamic bias */
     double   bias_headroom;        /* dormant headroom for freshly split experts */
     double   capacity_factor;      /* capacity = ceil(factor * T * top_k / n_experts) */
@@ -106,6 +107,7 @@ typedef struct {
     double   *router_w;            /* [n_experts * dim] tangent router residual */
     double   *router_b;            /* [n_experts] */
     double   *router_bias;         /* [n_experts] selection-only dynamic bias */
+    double   *router_bias_vel;     /* [n_experts] momentum-smoothed bias velocity */
 
     double   *w1;                  /* [n_experts * hidden * dim] */
     double   *b1;                  /* [n_experts * hidden] */

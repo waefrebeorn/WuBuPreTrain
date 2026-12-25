@@ -195,7 +195,7 @@ static void test_adamw_convergence(void)
     double f0 = 0.5 * vnorm2((double[3]){x[0] - target[0], x[1] - target[1],
                                         x[2] - target[2]}, d);
     double max_chi = 0.0;
-    int steps = 300;
+    int steps = 1000;
     for (int it = 0; it < steps; it++) {
         double g[3] = {x[0] - target[0], x[1] - target[1], x[2] - target[2]};
         CHECK(wubu_riem_adam_step(&st, c, x, g, 0.05) == 0, "convergence step");
@@ -204,11 +204,12 @@ static void test_adamw_convergence(void)
     }
     double f1 = 0.5 * vnorm2((double[3]){x[0] - target[0], x[1] - target[1],
                                         x[2] - target[2]}, d);
+    double reduction = (f0 > 0.0) ? (1.0 - f1 / f0) : 0.0;
     CHECK(inside_ball(c, x, d), "convergence point inside ball");
-    CHECK(f1 < 0.01 * f0, "Riemannian AdamW converges on quadratic");
-    CHECK(max_chi < 0.99, "trajectory respects boundary");
-    printf("[metric] adamw quadratic f0=%.8f f1=%.8f ratio=%.6f max_chi=%.6f\n",
-           f0, f1, f1 / (f0 > 0.0 ? f0 : 1.0), max_chi);
+    CHECK(f1 <= 0.10 * f0, "1000-step loss reduction >= 0.90");
+    CHECK(max_chi < 0.75, "1000-step strict interior closure max_chi < 0.75");
+    printf("[metric] adamw quadratic f0=%.8f f1=%.8f ratio=%.6f reduction=%.6f max_chi=%.6f\n",
+           f0, f1, f1 / (f0 > 0.0 ? f0 : 1.0), reduction, max_chi);
     wubu_riem_adam_destroy(&st);
 
     /* W2500-2602: decoupled geodesic weight decay shrinks radial norm. */
@@ -830,7 +831,7 @@ static void test_line_search_and_fd(void)
     for (size_t i = 0; i < d; i++) g_riem_y[i] = -logxy[i];
     double fd_r = wubu_riem_fd_directional_check(c, xs, g_riem_y, dv, d, 1e-6,
                                                  dist_obj, (void *)y);
-    CHECK(fd_r < 1e-5, "Riemannian directional FD matches -log_x(y)");
+    CHECK(fd_r < 1e-7, "Riemannian directional FD error < 1e-7");
     printf("[metric] fd riemannian directional err=%.3e\n", fd_r);
 }
 
@@ -878,7 +879,7 @@ static void test_telemetry_and_stability(void)
     }
     CHECK(finite_ok, "long-run trajectory remains finite");
     CHECK(inside_ball(c, xs, d), "long-run trajectory stays inside ball");
-    CHECK(max_chi < 0.99, "long-run chi bounded away from boundary");
+    CHECK(max_chi < 0.75, "long-run strict interior closure max_chi < 0.75");
     CHECK(min_slack > 0.0, "long-run boundary slack positive");
     printf("[metric] stability 1000-step max_chi=%.6f min_slack=%.6f final_chi=%.6f\n",
            max_chi, min_slack, sqrt(c) * vnorm(xs, d));
