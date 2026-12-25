@@ -421,6 +421,7 @@ static void paramset_free(WuBuBallMoEParams *p)
     free(p->router_w);
     free(p->router_b);
     free(p->router_bias);
+    free(p->router_bias_vel);
     free(p->w1);
     free(p->b1);
     free(p->w2);
@@ -464,6 +465,7 @@ static int paramset_alloc(WuBuBallMoEParams *p, uint32_t n_exp, uint32_t n_share
     p->router_w = alloc_doubles(ne * dd);
     p->router_b = alloc_doubles(ne);
     p->router_bias = alloc_doubles(ne);
+    p->router_bias_vel = alloc_doubles(ne);
     p->w1 = alloc_doubles(ne * hh * dd);
     p->b1 = alloc_doubles(ne * hh);
     p->w2 = alloc_doubles(ne * dd * hh);
@@ -488,7 +490,8 @@ static int paramset_alloc(WuBuBallMoEParams *p, uint32_t n_exp, uint32_t n_share
     p->expert_tokens = (uint64_t *)calloc(ne ? ne : 1u, sizeof(uint64_t));
 
     if (p->prototypes == NULL || p->router_w == NULL || p->router_b == NULL ||
-        p->router_bias == NULL || p->w1 == NULL || p->b1 == NULL ||
+        p->router_bias == NULL || p->router_bias_vel == NULL ||
+        p->w1 == NULL || p->b1 == NULL ||
         p->w2 == NULL || p->b2 == NULL || p->shared_w1 == NULL ||
         p->shared_b1 == NULL || p->shared_w2 == NULL || p->shared_b2 == NULL ||
         p->d_prototypes == NULL || p->d_router_w == NULL || p->d_router_b == NULL ||
@@ -523,6 +526,7 @@ void wubu_ball_moe_cfg_default(WuBuBallMoECfg *cfg)
     cfg->z_loss_weight = 0.01;
     cfg->z_loss_clip = 0.0;
     cfg->bias_rate = 0.01;
+    cfg->bias_momentum = 0.5;
     cfg->bias_clamp = 10.0;
     cfg->bias_headroom = 0.0;
     cfg->capacity_factor = 1.25;
@@ -561,6 +565,7 @@ static int cfg_validate(const WuBuBallMoECfg *cfg)
         return -1;
     }
     if (cfg->bias_rate < 0.0 || cfg->bias_clamp < 0.0 ||
+        cfg->bias_momentum < 0.0 || cfg->bias_momentum >= 1.0 ||
         cfg->z_loss_weight < 0.0 || cfg->shared_weight < 0.0) {
         return -1;
     }
@@ -597,6 +602,7 @@ static void init_params(WuBuBallMoE *m)
         }
         m->p.router_b[e] = 0.0;
         m->p.router_bias[e] = 0.0;
+        m->p.router_bias_vel[e] = 0.0;
         double *w1 = m->p.w1 + e * hh * dd;
         for (size_t i = 0; i < hh * dd; i++) {
             w1[i] = cfg->expert_init_scale * rng_gauss(&state) / sqrt((double)dd);
@@ -1639,18 +1645,35 @@ int wubu_ball_moe_update_router_bias(WuBuBallMoE *m)
     if (m == NULL || m->n_experts == 0u) {
         return -1;
     }
-    uint64_t total = m->stats.total_assignments;
-    double target = (double)total / (double)m->n_experts;
     if (!(m->cfg.bias_rate > 0.0)) {
         return 0;
     }
+    uint64_t total = m->stats.total_assignments;
+    double target = (double)total / (double)m->n_experts;
+    double denom = (target > 0.0) ? target : 1.0;
+    double momentum = m->cfg.bias_momentum;
     for (uint32_t e = 0; e < m->n_experts; e++) {
-        double diff = target - (double)m->p.loads[e];
-        if (diff > 0.0) {
-            m->p.router_bias[e] += m->cfg.bias_rate;
-        } else if (diff < 0.0) {
-            m->p.router_bias[e] -= m->cfg.bias_rate;
+        /* Proportional step: full-rate correction when an expert is empty or
+         * carries twice its share, shrinking smoothly to zero as load
+         * approaches the mean, so it no longer limit-cycles around a fixed
+         * step. The velocity accumulator adds a momentum/integral term that
+         * carries the bias through transient load excursions and damps
+         * chatter once the allocation steadies. */
+        double rel = (target - (double)m->p.loads[e]) / denom;
+        if (rel > 1.0) {
+            rel = 1.0;
+        } else if (rel < -1.0) {
+            rel = -1.0;
         }
+        double vel = momentum * m->p.router_bias_vel[e] +
+                     (1.0 - momentum) * rel;
+        if (vel > 1.0) {
+            vel = 1.0;
+        } else if (vel < -1.0) {
+            vel = -1.0;
+        }
+        m->p.router_bias_vel[e] = vel;
+        m->p.router_bias[e] += m->cfg.bias_rate * vel;
         if (m->p.router_bias[e] > m->cfg.bias_clamp) {
             m->p.router_bias[e] = m->cfg.bias_clamp;
         }
@@ -1685,6 +1708,7 @@ static void copy_routed_expert(const WuBuBallMoEParams *src, size_t src_idx,
            dd * sizeof(double));
     dst->router_b[dst_idx] = src->router_b[src_idx];
     dst->router_bias[dst_idx] = src->router_bias[src_idx];
+    dst->router_bias_vel[dst_idx] = src->router_bias_vel[src_idx];
     memcpy(dst->w1 + dst_idx * hh * dd, src->w1 + src_idx * hh * dd,
            hh * dd * sizeof(double));
     memcpy(dst->b1 + dst_idx * hh, src->b1 + src_idx * hh,
@@ -1792,6 +1816,7 @@ int wubu_ball_moe_merge_experts(WuBuBallMoE *m, uint32_t keep, uint32_t absorb)
                          m->p.router_w + (size_t)absorb * dd, dd, wa, wb);
     m->p.router_b[keep] = wa * m->p.router_b[keep] + wb * m->p.router_b[absorb];
     m->p.router_bias[keep] = wa * m->p.router_bias[keep] + wb * m->p.router_bias[absorb];
+    m->p.router_bias_vel[keep] = 0.0;
     /* Merge Poincare prototypes via exact Einstein midpoint. */
     {
         double points[2 * 1024];
@@ -1876,6 +1901,7 @@ int wubu_ball_moe_graft_expert(WuBuBallMoE *m, uint32_t dst,
     memcpy(m->p.prototypes + (size_t)dst * dd, prototype, dd * sizeof(double));
     m->p.loads[dst] = 0u;
     m->p.expert_tokens[dst] = 0u;
+    m->p.router_bias_vel[dst] = 0.0;
     return 0;
 }
 
