@@ -113,6 +113,86 @@ double wubu_lr_wsd(int step, int total_steps,
     return lr_max;
 }
 
+double wubu_lr_one_minus_sqrt(int step, int total_steps,
+                              double warmup_frac, double decay_frac,
+                              double lr_max, double min_lr_ratio,
+                              bool anneal_only)
+{
+    if (min_lr_ratio < 0.0) min_lr_ratio = 0.0;
+    if (min_lr_ratio > 1.0) min_lr_ratio = 1.0;
+    double lr_min = lr_max * min_lr_ratio;
+
+    if (total_steps <= 0) return lr_max;
+    if (step < 0) step = 0;
+
+    if (anneal_only) {
+        double progress = (total_steps > 1) ? ((double)step / (double)(total_steps - 1)) : 1.0;
+        if (progress < 0.0) progress = 0.0;
+        if (progress > 1.0) progress = 1.0;
+        double factor = 1.0 - sqrt(progress);
+        return lr_min + (lr_max - lr_min) * factor;
+    }
+
+    if (warmup_frac < 0.0) warmup_frac = 0.0;
+    if (warmup_frac > 1.0) warmup_frac = 1.0;
+    if (decay_frac  < 0.0) decay_frac  = 0.0;
+    if (decay_frac  > 1.0) decay_frac  = 1.0;
+
+    int w_steps = (warmup_frac > 0.0) ? (int)floor(warmup_frac * (double)total_steps + 0.5) : 0;
+    if (w_steps > total_steps) w_steps = total_steps;
+
+    int d_steps = (decay_frac > 0.0) ? (int)floor(decay_frac * (double)total_steps + 0.5) : 0;
+    if (d_steps > total_steps - w_steps) d_steps = total_steps - w_steps;
+
+    if (w_steps > 0 && step < w_steps) {
+        return lr_max * (double)(step + 1) / (double)w_steps;
+    }
+
+    int decay_start = total_steps - d_steps;
+    if (d_steps > 0 && step >= decay_start) {
+        double progress = (d_steps > 1) ? ((double)(step - decay_start) / (double)(d_steps - 1)) : 1.0;
+        if (progress < 0.0) progress = 0.0;
+        if (progress > 1.0) progress = 1.0;
+        double factor = 1.0 - sqrt(progress);
+        return lr_min + (lr_max - lr_min) * factor;
+    }
+
+    return lr_max;
+}
+
+void wubu_zclip_init(WuBuZClipState *st, double z_thresh, double alpha)
+{
+    if (!st) return;
+    memset(st, 0, sizeof(*st));
+    st->z_thresh = z_thresh;
+    st->alpha    = (alpha > 0.0 && alpha < 1.0) ? alpha : 0.97;
+}
+
+double wubu_zclip_scale(WuBuZClipState *st, double gnorm)
+{
+    if (!st || st->z_thresh <= 0.0 || !(gnorm > 0.0) || !isfinite(gnorm)) return 1.0;
+    if (st->steps == 0u) {
+        st->ema_mean = gnorm;
+        st->ema_var  = 0.0;
+        st->steps    = 1u;
+        return 1.0;
+    }
+    double scale = 1.0;
+    double std   = sqrt(st->ema_var > 1e-12 ? st->ema_var : 1e-12);
+    double cap   = st->ema_mean + st->z_thresh * std;
+    if (st->steps >= 5u && gnorm > cap && cap > 1e-9) {
+        scale = cap / gnorm;
+        st->clipped_steps++;
+    }
+    double eff = gnorm * scale;
+    double a   = st->alpha;
+    double diff = eff - st->ema_mean;
+    st->ema_mean = a * st->ema_mean + (1.0 - a) * eff;
+    st->ema_var  = a * st->ema_var  + (1.0 - a) * diff * diff;
+    st->steps++;
+    return scale;
+}
+
 int wubu_newton_schulz5(float *G, size_t rows, size_t cols,
                         int steps, double a, double b, double c, double eps)
 {

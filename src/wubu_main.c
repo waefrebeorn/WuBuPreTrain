@@ -382,8 +382,11 @@ static void print_usage(const char *prog)
            "             [--attn-window W] [--attn-c-init C] [--attn-c-min C] [--attn-c-max C]\n"
            "             [--attn-temp T] [--attn-tangent-beta B] [--attn-nest-decay R]\n"
            "             [--z-loss F] [--opt adamw|muon] [--muon-lr F] [--muon-mom F]\n"
-           "             [--muon-ns-steps N] [--grad-accum N] [--schedule cosine|wsd] [--wsd-decay-frac F]\n"
-           "             [--rope-base F] [--rope-scale F]\n"
+           "             [--muon-ns-steps N] [--muon-mom-warmup N] [--muon-rms-match] [--mup-base-width D]\n"
+           "             [--zclip-z Z] [--zclip-ema A] [--curv-lr-scale F]\n"
+           "             [--grad-accum N] [--schedule cosine|wsd|1sqrt] [--wsd-decay-frac F]\n"
+           "             [--rope-base F] [--rope-scale F] [--rope-yarn-scale S] [--rope-yarn-orig-ctx N]\n"
+           "             [--delta-state-clip F] [--doc-reset-byte B]\n"
            "             [--dist-rank R] [--dist-world W] [--dist-master HOST] [--dist-port P]\n"
            "             [--resume <in.wubu>] [--save <out.wubu>] [--save-opt] [--live-probes]\n", prog);
     printf("  Stream: python3 scripts/stream_parquet.py | %s --stream-stdin [--ring-kb 256]\n"
@@ -464,6 +467,20 @@ int main(int argc, char **argv)
     bool   has_logit_softcap  = false;
     double logit_softcap      = 0.0;
     double ema_decay          = 0.0;
+    bool   has_yarn_scale     = false;
+    double rope_yarn_scale    = 1.0;
+    bool   has_yarn_orig_ctx  = false;
+    uint32_t rope_yarn_orig_ctx = 0u;
+    bool   has_delta_state_clip = false;
+    double delta_state_clip   = 0.0;
+    bool   has_doc_reset_byte = false;
+    uint32_t doc_reset_byte   = 0u;
+    double zclip_z            = 0.0;
+    double zclip_ema          = 0.97;
+    int    muon_mom_warmup    = 0;
+    bool   muon_rms_match     = false;
+    uint32_t mup_base_width   = 0u;
+    double curv_lr_scale      = 1.0;
 
     int    has_attn_window     = 0;
     int    has_attn_c_init     = 0;
@@ -649,8 +666,51 @@ int main(int argc, char **argv)
         }
         else if (strcmp(argv[i], "--schedule") == 0 && i + 1 < argc) {
             const char *v = argv[++i];
-            pretrain_ov.schedule = (strcmp(v, "wsd") == 0) ? WUBU_LR_WSD : WUBU_LR_COSINE;
+            if (strcmp(v, "1sqrt") == 0 || strcmp(v, "1-sqrt") == 0) pretrain_ov.schedule = WUBU_LR_ONE_MINUS_SQRT;
+            else if (strcmp(v, "wsd") == 0) pretrain_ov.schedule = WUBU_LR_WSD;
+            else pretrain_ov.schedule = WUBU_LR_COSINE;
             pretrain_ov.has_schedule = true;
+        }
+        else if (strcmp(argv[i], "--zclip-z") == 0 && i + 1 < argc) {
+            zclip_z = atof(argv[++i]);
+            if (zclip_z < 0.0) zclip_z = 0.0;
+        }
+        else if (strcmp(argv[i], "--zclip-ema") == 0 && i + 1 < argc) {
+            zclip_ema = atof(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--muon-mom-warmup") == 0 && i + 1 < argc) {
+            muon_mom_warmup = atoi(argv[++i]);
+            if (muon_mom_warmup < 0) muon_mom_warmup = 0;
+        }
+        else if (strcmp(argv[i], "--muon-rms-match") == 0) {
+            muon_rms_match = true;
+        }
+        else if (strcmp(argv[i], "--mup-base-width") == 0 && i + 1 < argc) {
+            int bw = atoi(argv[++i]);
+            mup_base_width = (bw > 0) ? (uint32_t)bw : 0u;
+        }
+        else if (strcmp(argv[i], "--curv-lr-scale") == 0 && i + 1 < argc) {
+            curv_lr_scale = atof(argv[++i]);
+            if (curv_lr_scale <= 0.0) curv_lr_scale = 1.0;
+        }
+        else if (strcmp(argv[i], "--rope-yarn-scale") == 0 && i + 1 < argc) {
+            rope_yarn_scale = atof(argv[++i]);
+            has_yarn_scale = true;
+        }
+        else if (strcmp(argv[i], "--rope-yarn-orig-ctx") == 0 && i + 1 < argc) {
+            int oc = atoi(argv[++i]);
+            rope_yarn_orig_ctx = (oc > 0) ? (uint32_t)oc : 0u;
+            has_yarn_orig_ctx = true;
+        }
+        else if (strcmp(argv[i], "--delta-state-clip") == 0 && i + 1 < argc) {
+            delta_state_clip = atof(argv[++i]);
+            if (delta_state_clip < 0.0) delta_state_clip = 0.0;
+            has_delta_state_clip = true;
+        }
+        else if (strcmp(argv[i], "--doc-reset-byte") == 0 && i + 1 < argc) {
+            int rb = atoi(argv[++i]);
+            doc_reset_byte = (rb > 0 && rb < 256) ? (uint32_t)rb : 0u;
+            has_doc_reset_byte = true;
         }
         else if (strcmp(argv[i], "--wsd-decay-frac") == 0 && i + 1 < argc) {
             pretrain_ov.wsd_decay_frac = atof(argv[++i]);
@@ -731,6 +791,10 @@ int main(int argc, char **argv)
             if (has_c_min_base) m.cfg.c_min_base = (float)c_min_base;
             if (has_c_min_ratio) m.cfg.c_min_ratio = (float)c_min_ratio;
             if (has_logit_softcap) m.cfg.logit_softcap = (float)logit_softcap;
+            if (has_yarn_scale) m.cfg.rope_yarn_scale = (float)rope_yarn_scale;
+            if (has_yarn_orig_ctx) m.cfg.rope_yarn_orig_ctx = rope_yarn_orig_ctx;
+            if (has_delta_state_clip) m.cfg.delta_state_clip = (float)delta_state_clip;
+            if (has_doc_reset_byte) m.cfg.doc_reset_byte = doc_reset_byte;
             if (has_mtp_steps || has_mtp_weight || has_patch_size || has_patch_entropy || delta_mem || has_delta_rank || has_delta_beta) {
                 WuBuConfig ov = m.cfg;
                 if (has_mtp_steps) ov.mtp_steps = (uint32_t)mtp_steps;
@@ -768,6 +832,10 @@ int main(int argc, char **argv)
             if (has_delta_rank) cfg.delta_rank = (uint32_t)delta_rank;
             if (has_delta_beta) cfg.delta_beta_init = (float)delta_beta_init;
             if (has_logit_softcap) cfg.logit_softcap = (float)logit_softcap;
+            if (has_yarn_scale) cfg.rope_yarn_scale = (float)rope_yarn_scale;
+            if (has_yarn_orig_ctx) cfg.rope_yarn_orig_ctx = rope_yarn_orig_ctx;
+            if (has_delta_state_clip) cfg.delta_state_clip = (float)delta_state_clip;
+            if (has_doc_reset_byte) cfg.doc_reset_byte = doc_reset_byte;
             apply_pretrain_overrides(&cfg, &pretrain_ov);
             apply_attn_overrides(&cfg, &ao);
             if (wubu_init(&m, &cfg, seed) != 0) {
@@ -796,7 +864,13 @@ int main(int argc, char **argv)
         tc.save_opt_state = save_opt;
         tc.live_probes    = live_probes;
         tc.stoch_loops    = stoch_loops;
-        tc.ema_decay      = ema_decay;
+        tc.ema_decay       = ema_decay;
+        tc.zclip_z         = zclip_z;
+        tc.zclip_ema       = zclip_ema;
+        tc.muon_mom_warmup = muon_mom_warmup;
+        tc.muon_rms_match  = muon_rms_match;
+        tc.mup_base_width  = mup_base_width;
+        tc.curv_lr_scale   = curv_lr_scale;
         tc.save_path      = save_path;
         tc.grad_accum     = grad_accum;
         tc.lr_schedule    = (WuBuLrSchedule)m.cfg.lr_schedule;
