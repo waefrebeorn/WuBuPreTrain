@@ -169,7 +169,14 @@ typedef struct {
     uint32_t       saved_num_workers;   /* W2500-1775: saved worker topology metadata */
     bool           opt_cold_start;      /* W2500-1758: cold optimizer recovery after state-less load */
     double         best_val_bpc;
+    uint64_t       best_val_step;       /* W2500-2267: step stamp for best_val_bpc */
     double         last_train_loss;
+    uint64_t       shuffle_seed;        /* W2500-1757: persisted data-order permutation seed */
+    uint64_t       data_fp;             /* W2500-2011: dataset fingerprint provenance */
+    uint64_t       hive_sync_rounds;    /* W2500-1776: Hive membership sync rounds */
+    float          last_lr_max;         /* W2500-2010: echoed training hyperparameters */
+    float          last_weight_decay;
+    float          last_grad_clip;
     /* Parameter offsets inside params[] */
     size_t         off_emb;
     size_t         off_layers;
@@ -304,6 +311,7 @@ typedef struct {
     int            mtp_warmup_steps; /* Linearly ramp effective mtp_weight 0->cfg.mtp_weight */
     int            accum_steps;      /* W2500-1802: explicit micro-step count (overrides grad_accum if >1) */
     const char    *eval_history_path;/* W2500-2273: optional JSONL path for per-tick eval history */
+    uint64_t       shuffle_seed;     /* W2500-1757: data-order permutation seed */
 } WuBuTrainConfig;
 
 typedef struct {
@@ -327,6 +335,11 @@ typedef struct {
     bool     stopped_by_signal;      /* W2500-1769: true if SIGTERM/SIGINT drained loop cleanly */
 } WuBuTrainStats;
 
+#define WUBU_EVAL_ERR_TOO_SHORT (-2)
+#define WUBU_CKPT_FORMAT_REV    1u
+#define WUBU_CKPT_ENDIAN_MAGIC  0x01020304u
+#define WUBU_CKPT_TENSOR_ALIGN  64u
+
 typedef struct {
     double   loss;
     double   bpc;
@@ -334,7 +347,22 @@ typedef struct {
     size_t   tokens_evaluated;
     double   eval_tok_per_sec;
     double   max_ball_norm2;
+    double   bpc_var;           /* W2500-2266: per-window BPC variance */
+    double   worst_window_bpc;  /* W2500-2266: worst-window BPC */
+    double   bpc_ci95_lo;       /* W2500-2254: bootstrap 95% CI lower bound */
+    double   bpc_ci95_hi;       /* W2500-2254: bootstrap 95% CI upper bound */
+    int      err_code;          /* W2500-2260: 0=ok, WUBU_EVAL_ERR_TOO_SHORT=-2 */
 } WuBuEvalStats;
+
+/* W2500-2251 & W2500-2257: Per-byte predictive entropy / MI & byte-class BPC breakdown */
+typedef struct {
+    double   mean_ce_bits;      /* cross-entropy in bits/byte */
+    double   mean_pred_ent_bits;/* predictive entropy H(p_t) in bits/byte */
+    double   calibration_gap;   /* CE - H(p_t) (expected KL divergence) */
+    double   class_bpc[4];      /* [0]=letters, [1]=digits, [2]=punct, [3]=whitespace/other */
+    size_t   class_counts[4];
+    size_t   total_scored;
+} WuBuEvalDiagnostics;
 
 typedef struct {
     WuBuConfig cfg;
@@ -547,6 +575,18 @@ int wubu_load_with_delta(WuBuModel *m, const char *path,
 int      wubu_validate_config(const WuBuConfig *cfg, char *err_buf, size_t err_cap);
 int      wubu_grow_width(WuBuModel *m, uint32_t target_d);
 int      wubu_grow_depth(WuBuModel *m, uint32_t add_layers);
+
+/* Wave 5C: Domain 08/09/10 checkpoint integrity, provenance, SIGUSR1, and eval diagnostics */
+uint32_t wubu_crc32c(const void *data, size_t len);
+uint64_t wubu_dataset_fingerprint(const uint8_t *data, size_t len);
+uint64_t wubu_splitmix64(uint64_t x);
+int      wubu_write_sidecar_json(const WuBuModel *m, const char *ckpt_path);
+int      wubu_load_quarantine(WuBuModel *m, const char *path);
+void     wubu_install_sigusr1_handler(void);
+bool     wubu_sigusr1_consume(void);
+bool     wubu_update_best_val(WuBuModel *m, double val_bpc, uint64_t step);
+int      wubu_eval_diagnostics(const WuBuModel *m, const uint8_t *data, size_t data_len,
+                               size_t max_bytes, WuBuEvalDiagnostics *out);
 uint64_t wubu_fnv1a_file(const char *path, size_t *out_len);
 
 #endif /* WUBU_MODEL_H */

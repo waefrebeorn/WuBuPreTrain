@@ -10,6 +10,7 @@
 #include "wubu_omni.h"
 
 #include <math.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -4605,6 +4606,174 @@ static void test_wave4c_infra(void)
     }
 }
 
+static void test_wave5c_infra(void)
+{
+    printf("\n=== Wave 5C: Domain 08/09/10 Checkpoints, Provenance, SIGUSR1 & Eval Diagnostics ===\n");
+
+    /* W2500-1757: SplitMix64 deterministic permutation */
+    uint64_t sm1 = wubu_splitmix64(42ULL);
+    uint64_t sm2 = wubu_splitmix64(42ULL);
+    uint64_t sm3 = wubu_splitmix64(43ULL);
+    CHECK(sm1 == sm2 && sm1 != sm3, "W2500-1757 splitmix64 deterministic & distinct");
+
+    /* W2500-2007: Castagnoli CRC32C standard test vector */
+    uint32_t crc_vec = wubu_crc32c("123456789", 9u);
+    CHECK(crc_vec == 0xE3069283u, "W2500-2007 CRC32C matches standard Castagnoli vector (got 0x%08x)", crc_vec);
+
+    /* W2500-2011: Dataset fingerprint provenance */
+    const uint8_t d_a[] = "Hyperbolic Poincare manifold streaming data A";
+    const uint8_t d_b[] = "Hyperbolic Poincare manifold streaming data B";
+    uint64_t fp_a1 = wubu_dataset_fingerprint(d_a, sizeof(d_a) - 1u);
+    uint64_t fp_a2 = wubu_dataset_fingerprint(d_a, sizeof(d_a) - 1u);
+    uint64_t fp_b  = wubu_dataset_fingerprint(d_b, sizeof(d_b) - 1u);
+    CHECK(fp_a1 == fp_a2 && fp_a1 != fp_b, "W2500-2011 dataset fingerprint deterministic & sensitive");
+
+    /* W2500-1770: SIGUSR1 cooperative checkpoint request */
+    wubu_install_sigusr1_handler();
+    (void)wubu_sigusr1_consume();
+    CHECK(!wubu_sigusr1_consume(), "W2500-1770 sigusr1 initially clear");
+    raise(SIGUSR1);
+    CHECK(wubu_sigusr1_consume(), "W2500-1770 sigusr1 flag set on signal and consumed");
+    CHECK(!wubu_sigusr1_consume(), "W2500-1770 sigusr1 cleared after consume");
+
+    /* Build tiny model for checkpoint + eval tests */
+    WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
+    cfg.n_layers = 2u; cfg.d_model = 16u; cfg.n_heads = 4u; cfg.d_ff = 32u; cfg.ctx_len = 8u;
+    WuBuModel m;
+    CHECK(wubu_init(&m, &cfg, 12345ULL) == 0, "Wave 5C tiny model init");
+    m.opt_m = (float *)calloc(m.n_params, sizeof(float));
+    m.opt_v = (float *)calloc(m.n_params, sizeof(float));
+    CHECK(m.opt_m != NULL && m.opt_v != NULL, "Wave 5C opt buffers allocated");
+    for (size_t i = 0; i < m.n_params; i++) {
+        m.opt_m[i] = 0.001f * (float)(i % 17u);
+        m.opt_v[i] = 0.0001f * (float)((i % 13u) + 1u);
+    }
+
+    /* W2500-2267: Best-val comparison with 1e-6 epsilon tie-break & step stamp */
+    m.best_val_bpc = 0.0;
+    CHECK(wubu_update_best_val(&m, 2.500000, 10ULL), "W2500-2267 initial best_val accepted");
+    CHECK(m.best_val_step == 10ULL, "W2500-2267 best_val_step stamped=10");
+    CHECK(!wubu_update_best_val(&m, 2.4999995, 11ULL), "W2500-2267 tie within 1e-6 epsilon ignored");
+    CHECK(m.best_val_step == 10ULL, "W2500-2267 step unchanged on tie");
+    CHECK(wubu_update_best_val(&m, 2.490000, 12ULL) && m.best_val_step == 12ULL,
+          "W2500-2267 strict improvement updates best_val_bpc and step");
+
+    /* Set provenance fields & save with optimizer state */
+    m.step              = 42ULL;
+    m.tokens_seen       = 8192ULL;
+    m.shuffle_seed      = 0xCAFEBABE12345678ULL;
+    m.data_fp           = fp_a1;
+    m.hive_sync_rounds  = 7ULL;
+    m.last_lr_max       = 3e-4f;
+    m.last_weight_decay = 0.01f;
+    m.last_grad_clip    = 1.0f;
+
+    const char *ck_path = "/tmp/test_wubu_wave5c_ckpt.wubu";
+    remove(ck_path);
+    CHECK(wubu_save(&m, ck_path, true) == 0, "Wave 5C wubu_save with opt + provenance + CRC32C + dir fsync");
+
+    /* W2500-1766: Atomic sidecar JSON manifest */
+    CHECK(wubu_write_sidecar_json(&m, ck_path) == 0, "W2500-1766 wubu_write_sidecar_json succeeds");
+    {
+        FILE *sf = fopen("/tmp/test_wubu_wave5c_ckpt.wubu.meta.json", "rb");
+        CHECK(sf != NULL, "W2500-1766 sidecar .meta.json exists");
+        if (sf) {
+            char buf[512];
+            size_t nr = fread(buf, 1, sizeof(buf) - 1u, sf);
+            buf[nr] = '\0';
+            fclose(sf);
+            CHECK(strstr(buf, "\"step\": 42") != NULL && strstr(buf, "\"hive_sync_rounds\": 7") != NULL,
+                  "W2500-1766 sidecar contains step and hive_sync_rounds");
+        }
+    }
+
+    /* Full round-trip load verifying all Domain 08/09 KVs and opt checksums */
+    WuBuModel m2;
+    CHECK(wubu_load(&m2, ck_path) == 0, "Wave 5C wubu_load verifies format_rev/endian/header_abi/crc32c/opt_fnv1a");
+    CHECK(m2.shuffle_seed == m.shuffle_seed, "W2500-1757 shuffle_seed round-trip");
+    CHECK(m2.data_fp == m.data_fp, "W2500-2011 data_fp round-trip");
+    CHECK(m2.hive_sync_rounds == 7ULL, "W2500-1776 hive_sync_rounds round-trip");
+    CHECK(m2.best_val_step == 12ULL, "W2500-2267 best_val_step round-trip");
+    CHECK(fabsf(m2.last_lr_max - 3e-4f) < 1e-7f && fabsf(m2.last_weight_decay - 0.01f) < 1e-7f,
+          "W2500-2010 training hyperparameter echo round-trip");
+
+    /* W2500-1768: Corrupt-load quarantine suffix */
+    {
+        FILE *cf = fopen(ck_path, "r+b");
+        if (cf) {
+            fseek(cf, -16L, SEEK_END);
+            uint8_t b = 0;
+            if (fread(&b, 1, 1, cf) == 1) {
+                b ^= 0xFFu;
+                fseek(cf, -16L, SEEK_END);
+                fwrite(&b, 1, 1, cf);
+            }
+            fclose(cf);
+        }
+        WuBuModel m_bad;
+        int qrc = wubu_load_quarantine(&m_bad, ck_path);
+        CHECK(qrc == -4, "W2500-1768 wubu_load_quarantine returns -4 on corrupt checksum (got %d)", qrc);
+        FILE *qf = fopen("/tmp/test_wubu_wave5c_ckpt.wubu.corrupt.42", "rb");
+        CHECK(qf != NULL, "W2500-1768 corrupt file quarantined to .corrupt.42");
+        if (qf) fclose(qf);
+        remove("/tmp/test_wubu_wave5c_ckpt.wubu.corrupt.42");
+        remove("/tmp/test_wubu_wave5c_ckpt.wubu.meta.json");
+        remove("/tmp/test_wubu_wave5c_ckpt.wubu.journal");
+    }
+
+    /* W2500-2260: Eval input shorter than one prediction returns -1 with NAN & err_code */
+    {
+        const uint8_t tiny[2] = {'a', 'b'};
+        WuBuEvalStats es_bad;
+        int erc = wubu_eval_bytes(&m2, tiny, 2u, 4, &es_bad);
+        CHECK(erc != 0 && isnan(es_bad.bpc) && es_bad.err_code == WUBU_EVAL_ERR_TOO_SHORT,
+              "W2500-2260 short eval input sets NAN bpc and WUBU_EVAL_ERR_TOO_SHORT");
+    }
+
+    /* W2500-2259: Short eval split <= ctx_len+1 clamps T=data_len-1 */
+    {
+        const uint8_t short_buf[6] = {'H', 'e', 'l', 'l', 'o', '!'};
+        WuBuEvalStats es_short;
+        int erc = wubu_eval_bytes(&m2, short_buf, 6u, 4, &es_short);
+        CHECK(erc == 0 && es_short.tokens_evaluated == 5u && isfinite(es_short.bpc),
+              "W2500-2259 short eval split clamped cleanly (tokens=%zu)", es_short.tokens_evaluated);
+    }
+
+    /* W2500-2254, 2262, 2263, 2264, 2266: Multi-window evenly spaced eval + variance + worst + bootstrap 95% CI */
+    {
+        uint8_t corpus[256];
+        for (size_t i = 0; i < sizeof(corpus); i++) corpus[i] = (uint8_t)(32u + (i * 13u + 7u) % 95u);
+        WuBuEvalStats es_mw;
+        int erc = wubu_eval_bytes(&m2, corpus, sizeof(corpus), 8, &es_mw);
+        CHECK(erc == 0 && es_mw.bpc_var >= 0.0 && es_mw.worst_window_bpc >= es_mw.bpc - 1e-9,
+              "W2500-2266 per-window BPC variance (%.4f) and worst window (%.4f >= %.4f)",
+              es_mw.bpc_var, es_mw.worst_window_bpc, es_mw.bpc);
+        CHECK(es_mw.bpc_ci95_lo <= es_mw.bpc + 1e-6 && es_mw.bpc_ci95_hi >= es_mw.bpc - 1e-6 &&
+              es_mw.bpc_ci95_lo <= es_mw.bpc_ci95_hi,
+              "W2500-2254 bootstrap 95%% CI brackets mean ([%.4f, %.4f] around %.4f)",
+              es_mw.bpc_ci95_lo, es_mw.bpc_ci95_hi, es_mw.bpc);
+    }
+
+    /* W2500-2251 & W2500-2257: Per-byte predictive entropy / MI & 4-class byte BPC breakdown */
+    {
+        const uint8_t mixed[] = "WuBu AGI 2026: Hyperbolic Poincare Balls! x=123, y=456. ";
+        WuBuEvalDiagnostics diag;
+        int drc = wubu_eval_diagnostics(&m2, mixed, sizeof(mixed) - 1u, 48u, &diag);
+        CHECK(drc == 0 && diag.total_scored == 48u &&
+              diag.mean_ce_bits > 0.0 && diag.mean_pred_ent_bits > 0.0 && isfinite(diag.calibration_gap),
+              "W2500-2251 eval diagnostics CE=%.4f H=%.4f gap=%.4f",
+              diag.mean_ce_bits, diag.mean_pred_ent_bits, diag.calibration_gap);
+        CHECK(diag.class_counts[0] > 0u && diag.class_counts[1] > 0u &&
+              diag.class_counts[2] > 0u && diag.class_counts[3] > 0u &&
+              diag.class_bpc[0] > 0.0 && diag.class_bpc[1] > 0.0,
+              "W2500-2257 4-class byte BPC breakdown populated (L=%zu D=%zu P=%zu W=%zu)",
+              diag.class_counts[0], diag.class_counts[1], diag.class_counts[2], diag.class_counts[3]);
+    }
+
+    wubu_free(&m2);
+    wubu_free(&m);
+}
+
 int main(void)
 {
     test_level0_register();
@@ -4631,6 +4800,7 @@ int main(void)
     test_wave4a_omni_zephyr_foundation();
     test_wave4b_core();
     test_wave4c_infra();
+    test_wave5c_infra();
 
     printf("\n=== WuBuPreTrain + WuBu Test Summary: %d passed, %d failed ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

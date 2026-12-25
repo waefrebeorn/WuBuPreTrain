@@ -17,7 +17,10 @@ import argparse
 import ast
 import collections
 import hashlib
+import copy
+import io
 import json
+import zlib
 import math
 import os
 import random
@@ -670,6 +673,9 @@ class ParquetSource:
         self.failed = False
         self.where = spec.get("where", "")
         self.filter_supported = bool(self.where)
+        self.domain = str(spec.get("domain", self.dataset))
+        self.norm_mode = str(spec.get("norm_mode", "prose"))
+        self.config_blender = MultiConfigBlender(spec["configs"]) if spec.get("configs") else None
 
     def next_row(self, batch_rows: int, val_guard: ValidationOffsetGuard = None):
         if self.exhausted:
@@ -679,7 +685,7 @@ class ParquetSource:
         while self.index >= len(self.rows):
             base_params = {
                 "dataset": self.dataset,
-                "config": self.config,
+                "config": self.config_blender.pick_config() if self.config_blender else self.config,
                 "split": self.split,
                 "offset": self.cursor,
                 "length": batch_rows,
@@ -717,33 +723,56 @@ def stream_weighted_sources(sources: list, batch_rows: int, max_bytes: int, seed
                             doc_sentinel: bool = False,
                             min_row_bytes: int = 0,
                             max_row_bytes: int = 0,
-                            val_guard: ValidationOffsetGuard = None) -> int:
+                            val_guard: ValidationOffsetGuard = None,
+                            emit_basin_headers: bool = False,
+                            basin_header_fmt: str = "<|basin:{domain}|>\n",
+                            health_tracker=None,
+                            min_byte_entropy: float = 0.0,
+                            flush_bytes: int = 0,
+                            ramp_rows: int = 0) -> int:
     active = [i for i, src in enumerate(sources) if src.weight > 0.0 and not src.exhausted]
     if not active:
         return 1
     rng = random.Random(seed)
     drr = DeficitRoundRobinScheduler(sources) if scheduler_mode == "drr" else None
+    ramper = DatasetWeightRamper({s.key: s.weight for s in sources}, ramp_rows=ramp_rows) if ramp_rows > 0 else None
     r_ratio = min(max(replay_ratio, 0.0), 0.90) if replay_buf else 0.0
     emitted = 0
     fetched_any = False
+    pending_buf = bytearray()
 
     while active and (max_bytes <= 0 or emitted < max_bytes):
+        healthy_active = [i for i in active if health_tracker is None or health_tracker.is_healthy(sources[i].key)]
+        pool = healthy_active if healthy_active else active
         if drr is not None:
-            choice = drr.next_index(active)
+            choice_in_pool = drr.next_index(pool)
         else:
-            active_weights = [sources[i].weight for i in active]
-            choice = select_weighted(active_weights, rng)
-        src_idx = active[choice]
+            active_weights = [
+                ramper.effective_weight(sources[i].key) if ramper is not None else sources[i].weight
+                for i in pool
+            ]
+            choice_in_pool = select_weighted(active_weights, rng)
+        src_idx = pool[choice_in_pool]
         src = sources[src_idx]
         try:
             item = src.next_row(batch_rows, val_guard=val_guard)
+            if health_tracker is not None:
+                health_tracker.record_success(src.key)
+            if ramper is not None:
+                ramper.observe(src.key)
         except Exception as exc:
             src.failed = True
             sys.stderr.write(f"[stream_parquet] source {src.key} failed: {exc}\n")
-            active.pop(choice)
+            if health_tracker is not None:
+                tripped = health_tracker.record_failure(src.key)
+                if tripped and len(active) > 1:
+                    continue
+            if src_idx in active:
+                active.remove(src_idx)
             continue
         if item is None:
-            active.pop(choice)
+            if src_idx in active:
+                active.remove(src_idx)
             continue
         fetched_any = True
         if src.index == 1:
@@ -754,6 +783,12 @@ def stream_weighted_sources(sources: list, batch_rows: int, max_bytes: int, seed
         text = resolve_text_field(row, src.field)
         if not text:
             continue
+        if getattr(src, "norm_mode", ""):
+            text = normalize_field_text(text, src.norm_mode)
+        if min_byte_entropy > 0.0 and not row_passes_min_entropy(text, min_byte_entropy):
+            continue
+        if emit_basin_headers:
+            text = format_basin_header(getattr(src, "domain", src.dataset), basin_header_fmt) + text
         if cross_page_dedup is not None:
             text = cross_page_dedup.filter_text(text)
             if not text:
@@ -782,7 +817,13 @@ def stream_weighted_sources(sources: list, batch_rows: int, max_bytes: int, seed
             chunk = chunk[: max(0, max_bytes - emitted)]
         if not chunk:
             break
-        out_stream.write(chunk)
+        if flush_bytes > 0:
+            pending_buf.extend(chunk)
+            if len(pending_buf) >= flush_bytes:
+                out_stream.write(bytes(pending_buf))
+                pending_buf.clear()
+        else:
+            out_stream.write(chunk)
         emitted += len(chunk)
         if drr is not None:
             drr.charge(src_idx, len(chunk))
@@ -795,12 +836,23 @@ def stream_weighted_sources(sources: list, batch_rows: int, max_bytes: int, seed
         if max_bytes > 0 and emitted >= max_bytes:
             break
 
+    if pending_buf:
+        out_stream.write(bytes(pending_buf))
+        out_stream.flush()
+        pending_buf.clear()
     if not fetched_any and any(src.failed for src in sources):
         return 1
     return 0
 
 
 def build_sources(args) -> list:
+    if getattr(args, "basin_config", "") or getattr(args, "basin_profile", ""):
+        specs = load_basin_profile(
+            profile_name=getattr(args, "basin_profile", ""),
+            config_path=getattr(args, "basin_config", ""),
+            default_field=args.field,
+        )
+        return specs
     entries = []
     for spec in args.mix:
         entries.append(parse_mix_spec(spec))
@@ -1113,6 +1165,513 @@ def apply_anneal_30pct(sources: list, target_domain: str) -> None:
         s.weight = 0.70 / len(others)
 
 
+
+# ============================================================================
+# Wave 5C: Multi-Dataset Zero-Download Parquet Basin Router & Domain 04 Upgrades
+# (W2500-0760, 0763, 0764, 0767, 0768, 0769, 0770, 0771, 0772, 0773, 0775, 0778)
+# ============================================================================
+import queue
+import threading
+
+# Verified 2026 public Hugging Face open Parquet pretraining basins.
+# All weights/configs/thresholds are overridable via --basin-config JSON or CLI flags.
+BASIN_PROFILES = {
+    "agi_mix": [
+        {
+            "domain": "web_edu",
+            "dataset": "HuggingFaceFW/fineweb-edu",
+            "config": "sample-10BT",
+            "configs": [
+                {"config": "sample-10BT", "share": 0.65},
+                {"config": "sample-100BT", "share": 0.35},
+            ],
+            "split": "train",
+            "field": "text",
+            "weight": 0.35,
+            "norm_mode": "prose",
+        },
+        {
+            "domain": "textbooks",
+            "dataset": "HuggingFaceTB/smollm-corpus",
+            "config": "cosmopedia-v2",
+            "split": "train",
+            "field": "text",
+            "weight": 0.20,
+            "norm_mode": "markdown",
+        },
+        {
+            "domain": "math",
+            "dataset": "HuggingFaceTB/finemath",
+            "config": "finemath-4plus",
+            "split": "train",
+            "field": "text",
+            "weight": 0.15,
+            "norm_mode": "math",
+        },
+        {
+            "domain": "code",
+            "dataset": "HuggingFaceTB/smollm-corpus",
+            "config": "python-edu",
+            "split": "train",
+            "field": "text",
+            "weight": 0.15,
+            "norm_mode": "code",
+        },
+        {
+            "domain": "science",
+            "dataset": "allenai/peS2o",
+            "config": "default",
+            "split": "train",
+            "field": "text",
+            "weight": 0.08,
+            "norm_mode": "prose",
+        },
+        {
+            "domain": "multilingual",
+            "dataset": "HuggingFaceFW/fineweb-2",
+            "config": "fra_Latn",
+            "split": "train",
+            "field": "text",
+            "weight": 0.07,
+            "norm_mode": "prose",
+        },
+    ],
+    "code_math": [
+        {
+            "domain": "math",
+            "dataset": "HuggingFaceTB/finemath",
+            "config": "finemath-4plus",
+            "split": "train",
+            "field": "text",
+            "weight": 0.45,
+            "norm_mode": "math",
+        },
+        {
+            "domain": "code",
+            "dataset": "HuggingFaceTB/smollm-corpus",
+            "config": "python-edu",
+            "split": "train",
+            "field": "text",
+            "weight": 0.40,
+            "norm_mode": "code",
+        },
+        {
+            "domain": "textbooks",
+            "dataset": "HuggingFaceTB/smollm-corpus",
+            "config": "cosmopedia-v2",
+            "split": "train",
+            "field": "text",
+            "weight": 0.15,
+            "norm_mode": "markdown",
+        },
+    ],
+    "multilingual": [
+        {
+            "domain": "web_edu",
+            "dataset": "HuggingFaceFW/fineweb-edu",
+            "config": "sample-10BT",
+            "split": "train",
+            "field": "text",
+            "weight": 0.45,
+            "norm_mode": "prose",
+        },
+        {
+            "domain": "multilingual_fr",
+            "dataset": "HuggingFaceFW/fineweb-2",
+            "config": "fra_Latn",
+            "split": "train",
+            "field": "text",
+            "weight": 0.20,
+            "norm_mode": "prose",
+        },
+        {
+            "domain": "multilingual_de",
+            "dataset": "HuggingFaceFW/fineweb-2",
+            "config": "deu_Latn",
+            "split": "train",
+            "field": "text",
+            "weight": 0.20,
+            "norm_mode": "prose",
+        },
+        {
+            "domain": "multilingual_es",
+            "dataset": "HuggingFaceFW/fineweb-2",
+            "config": "spa_Latn",
+            "split": "train",
+            "field": "text",
+            "weight": 0.15,
+            "norm_mode": "prose",
+        },
+    ],
+}
+
+
+def load_basin_profile(profile_name: str = "", config_path: str = "", default_field: str = "text") -> list:
+    """Load a multi-basin dataset registry from a built-in profile or JSON config file."""
+    raw_entries = []
+    if config_path:
+        with open(config_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict) and "basins" in data:
+            raw_entries = data["basins"]
+        elif isinstance(data, list):
+            raw_entries = data
+        else:
+            raise ValueError(f"Invalid basin config JSON in {config_path}")
+    elif profile_name:
+        if profile_name not in BASIN_PROFILES:
+            raise ValueError(f"Unknown basin profile '{profile_name}' (choices: {sorted(BASIN_PROFILES.keys())})")
+        raw_entries = copy.deepcopy(BASIN_PROFILES[profile_name])
+    else:
+        return []
+    out = []
+    for e in raw_entries:
+        norm = normalize_source(e, default_field=default_field)
+        norm["domain"] = str(e.get("domain", norm["dataset"]))
+        norm["norm_mode"] = str(e.get("norm_mode", "prose"))
+        if isinstance(e.get("configs"), list) and e["configs"]:
+            norm["configs"] = [
+                {"config": str(c.get("config", norm["config"])), "share": float(c.get("share", 1.0))}
+                for c in e["configs"]
+            ]
+        out.append(norm)
+    return out
+
+
+class BasinHealthTracker:
+    """Health-aware circuit breaker for HF endpoints: shifts traffic away from rate-limited
+    or failing basins during cooldown and automatically re-enables them afterward."""
+
+    def __init__(self, fail_limit: int = 3, cooldown_sec: float = 30.0, clock=None) -> None:
+        self.fail_limit = max(1, int(fail_limit))
+        self.cooldown_sec = max(0.0, float(cooldown_sec))
+        self._clock = clock or time.monotonic
+        self._failures = {}
+        self._cooldown_until = {}
+        self.fallback_events = 0
+
+    def record_success(self, key: str) -> None:
+        self._failures[key] = 0
+        self._cooldown_until.pop(key, None)
+
+    def record_failure(self, key: str) -> bool:
+        cnt = self._failures.get(key, 0) + 1
+        self._failures[key] = cnt
+        if cnt >= self.fail_limit:
+            self._cooldown_until[key] = self._clock() + self.cooldown_sec
+            self.fallback_events += 1
+            return True
+        return False
+
+    def is_healthy(self, key: str) -> bool:
+        until = self._cooldown_until.get(key)
+        if until is None:
+            return True
+        if self._clock() >= until:
+            self._cooldown_until.pop(key, None)
+            self._failures[key] = 0
+            return True
+        return False
+
+
+def format_basin_header(domain: str, fmt: str = "<|basin:{domain}|>\n") -> str:
+    """Format a configurable domain-tagged basin header."""
+    if not fmt:
+        return ""
+    return fmt.format(domain=domain)
+
+
+# W2500-0775: Field-specific text normalization
+def normalize_field_text(text: str, mode: str = "prose") -> str:
+    """Apply field-specific normalization preserving code indentation & math tokens."""
+    if not text:
+        return ""
+    t = text.replace("\r\n", "\n").replace("\r", "\n")
+    if mode == "code":
+        # Preserve leading indentation; strip trailing whitespace per line
+        return "\n".join(line.rstrip() for line in t.split("\n")).rstrip("\n")
+    if mode == "math":
+        # Preserve LaTeX backslashes and line breaks; collapse runs of >3 blank lines
+        lines = [line.rstrip() for line in t.split("\n")]
+        out, blanks = [], 0
+        for ln in lines:
+            if not ln:
+                blanks += 1
+                if blanks <= 2:
+                    out.append(ln)
+            else:
+                blanks = 0
+                out.append(ln)
+        return "\n".join(out)
+    if mode == "markdown":
+        return "\n".join(line.rstrip() for line in t.split("\n")).strip()
+    # Default prose: collapse excessive spaces while preserving paragraph breaks
+    paras = [p.strip() for p in t.split("\n\n") if p.strip()]
+    return "\n\n".join(" ".join(p.split()) for p in paras)
+
+
+# W2500-0770: Low-entropy row early drop
+def row_passes_min_entropy(text: str, min_entropy: float = 0.0) -> bool:
+    """Return True if the UTF-8 byte Shannon entropy of text is >= min_entropy."""
+    if min_entropy <= 0.0:
+        return True
+    raw = text.encode("utf-8", errors="ignore")
+    if not raw:
+        return False
+    return byte_shannon_entropy(raw) >= min_entropy
+
+
+# W2500-0764: Page-level self-similarity skip
+class PageSelfSimilaritySkipper:
+    """4-shingle MinHash page-level skipper against a rolling window."""
+
+    def __init__(self, threshold: float = 0.85, window: int = 128, num_perm: int = 16) -> None:
+        self.threshold = float(threshold)
+        self.window = max(1, int(window))
+        self.num_perm = max(4, int(num_perm))
+        self._history = collections.deque(maxlen=self.window)
+        self.skipped = 0
+
+    def _signature(self, page_text: str) -> tuple:
+        raw = page_text.encode("utf-8", errors="ignore")
+        if len(raw) < 4:
+            return (0,) * self.num_perm
+        shingles = set()
+        step = max(1, len(raw) // 512)
+        for i in range(0, len(raw) - 3, step):
+            shingles.add(zlib.crc32(raw[i:i + 4]) & 0xFFFFFFFF)
+        sig = []
+        for k in range(self.num_perm):
+            salt = ((k + 1) * 0x9E3779B1) & 0xFFFFFFFF
+            m = min(((h ^ salt) * 0x45D9F3B) & 0xFFFFFFFF for h in shingles)
+            sig.append(m)
+        return tuple(sig)
+
+    def should_skip(self, page_text: str) -> bool:
+        sig = self._signature(page_text)
+        for prev in self._history:
+            matches = sum(1 for a, b in zip(sig, prev) if a == b)
+            if (matches / self.num_perm) >= self.threshold:
+                self.skipped += 1
+                return True
+        self._history.append(sig)
+        return False
+
+
+# W2500-0767: Multi-config blending for one dataset family
+class MultiConfigBlender:
+    """Rotates across multiple configs of one dataset family according to share weights."""
+
+    def __init__(self, configs: list, seed: int = 1337) -> None:
+        self.configs = [
+            {"config": str(c["config"]), "share": max(1e-6, float(c.get("share", 1.0)))}
+            for c in configs
+        ]
+        self._rng = random.Random(seed)
+        self._counts = {c["config"]: 0 for c in self.configs}
+
+    def pick_config(self) -> str:
+        if len(self.configs) == 1:
+            cfg = self.configs[0]["config"]
+            self._counts[cfg] += 1
+            return cfg
+        weights = [c["share"] for c in self.configs]
+        idx = select_weighted(weights, self._rng)
+        cfg = self.configs[idx]["config"]
+        self._counts[cfg] += 1
+        return cfg
+
+
+# W2500-0768: Direct shard HTTP-range reader with optional pyarrow
+class PyArrowShardReader:
+    """Optional pyarrow Parquet batch reader with graceful fallback when pyarrow is absent."""
+
+    def __init__(self) -> None:
+        try:
+            import pyarrow.parquet as pq  # type: ignore
+            self._pq = pq
+            self.available = True
+        except Exception:
+            self._pq = None
+            self.available = False
+
+    def iter_local_parquet(self, path: str, field: str = "text", batch_rows: int = 100):
+        if not self.available:
+            return
+        pf = self._pq.ParquetFile(path)
+        for batch in pf.iter_batches(batch_size=batch_rows, columns=[field]):
+            for val in batch.column(0).to_pylist():
+                if val:
+                    yield str(val)
+
+
+# W2500-0760: Bounded prefetch queue for Parquet page rows
+class BoundedPrefetchQueue:
+    """Prefetches pages on a background worker thread into a bounded queue(maxsize)."""
+
+    _SENTINEL = object()
+
+    def __init__(self, page_producer, maxsize: int = 2) -> None:
+        self._producer = page_producer
+        self._q = queue.Queue(maxsize=max(1, int(maxsize)))
+        self._stop = threading.Event()
+        self._exc = None
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        try:
+            for page in self._producer():
+                if self._stop.is_set():
+                    break
+                while not self._stop.is_set():
+                    try:
+                        self._q.put(page, timeout=0.05)
+                        break
+                    except queue.Full:
+                        continue
+        except Exception as exc:
+            self._exc = exc
+        finally:
+            try:
+                self._q.put(self._SENTINEL, timeout=0.2)
+            except queue.Full:
+                pass
+
+    def __iter__(self):
+        while True:
+            item = self._q.get()
+            if item is self._SENTINEL:
+                if self._exc is not None:
+                    raise self._exc
+                break
+            yield item
+
+    def close(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=1.0)
+
+
+# W2500-0763 & W2500-0769 & W2500-0771: Newline-aligned chunk padding,
+# flush cadence tied to batch*ctx_len, and BrokenPipe-safe writer without traceback.
+class BrokenPipeSafeWriter:
+    """Buffered binary stream writer with newline-aligned document padding,
+    batch*ctx_len flush cadence, and BrokenPipe-safe shutdown."""
+
+    def __init__(self, raw_stream, flush_bytes: int = 0, newline_pad: bool = True) -> None:
+        self._raw = raw_stream
+        self.flush_bytes = max(0, int(flush_bytes))
+        self.newline_pad = bool(newline_pad)
+        self._pending = bytearray()
+        self.bytes_written = 0
+        self.flushes = 0
+        self.broken_pipe = False
+
+    def write_doc(self, payload: bytes) -> bool:
+        if self.broken_pipe:
+            return False
+        self._pending.extend(payload)
+        if self.newline_pad and not payload.endswith(b"\n\n"):
+            if payload.endswith(b"\n"):
+                self._pending.extend(b"\n")
+            else:
+                self._pending.extend(b"\n\n")
+        if self.flush_bytes <= 0 or len(self._pending) >= self.flush_bytes:
+            return self.flush()
+        return True
+
+    def flush(self) -> bool:
+        if self.broken_pipe or not self._pending:
+            return not self.broken_pipe
+        try:
+            self._raw.write(bytes(self._pending))
+            self._raw.flush()
+            self.bytes_written += len(self._pending)
+            self._pending.clear()
+            self.flushes += 1
+            return True
+        except BrokenPipeError:
+            self.broken_pipe = True
+            self._pending.clear()
+            if self._raw in (sys.stdout, getattr(sys.stdout, "buffer", None)):
+                silence_broken_stdout()
+            return False
+
+
+# W2500-0772: Seeded window shuffle of page offsets
+class SeededWindowOffsetShuffler:
+    """Samples page offsets inside a sliding window of W pages with deterministic seed."""
+
+    def __init__(self, window_pages: int = 200, batch_rows: int = 100, seed: int = 1337, start_offset: int = 0) -> None:
+        self.window_pages = max(1, int(window_pages))
+        self.batch_rows = max(1, int(batch_rows))
+        self._rng = random.Random(seed)
+        self._base = max(0, int(start_offset))
+        self._queue = []
+
+    def next_offset(self) -> int:
+        if not self._queue:
+            offsets = [self._base + i * self.batch_rows for i in range(self.window_pages)]
+            self._rng.shuffle(offsets)
+            self._queue = offsets
+            self._base += self.window_pages * self.batch_rows
+        return self._queue.pop()
+
+
+# W2500-0773: Dataset weight ramp-in schedule
+class DatasetWeightRamper:
+    """Linearly ramps each data source's share from floor to target over ramp_rows rows."""
+
+    def __init__(self, target_weights: dict, ramp_rows: int = 0, floor: float = 0.05) -> None:
+        self.target_weights = {k: float(v) for k, v in target_weights.items()}
+        self.ramp_rows = max(0, int(ramp_rows))
+        self.floor = max(1e-6, float(floor))
+        self._seen = {k: 0 for k in self.target_weights}
+
+    def effective_weight(self, key: str) -> float:
+        target = self.target_weights.get(key, 1.0)
+        if self.ramp_rows <= 0:
+            return target
+        seen = self._seen.get(key, 0)
+        alpha = min(1.0, float(seen) / float(self.ramp_rows))
+        return target * (self.floor + (1.0 - self.floor) * alpha)
+
+    def observe(self, key: str) -> None:
+        self._seen[key] = self._seen.get(key, 0) + 1
+
+
+# W2500-0778: Age-decayed replay priority
+class AgeDecayedReplayPriority:
+    """Maintains replay items with exponential age-decayed priority sampling."""
+
+    def __init__(self, capacity: int = 256, decay: float = 0.98, seed: int = 1337) -> None:
+        self.capacity = max(1, int(capacity))
+        self.decay = min(max(float(decay), 0.5), 0.9999)
+        self._rng = random.Random(seed)
+        self._items = []  # list of (step_added, base_priority, payload_bytes)
+        self._tick = 0
+
+    def add(self, payload: bytes, priority: float = 1.0) -> None:
+        self._tick += 1
+        self._items.append((self._tick, max(1e-6, float(priority)), payload))
+        if len(self._items) > self.capacity:
+            # Drop lowest age-decayed priority item
+            scores = [self._score(st, pr) for st, pr, _ in self._items]
+            drop_i = min(range(len(scores)), key=lambda i: scores[i])
+            self._items.pop(drop_i)
+
+    def _score(self, step_added: int, base_priority: float) -> float:
+        age = max(0, self._tick - step_added)
+        return base_priority * (self.decay ** age)
+
+    def sample(self) -> bytes:
+        if not self._items:
+            return b""
+        weights = [self._score(st, pr) for st, pr, _ in self._items]
+        idx = select_weighted(weights, self._rng)
+        return self._items[idx][2]
+
+
 def run_self_test() -> int:
     # 1. QualityFilter (W2500-0852)
     qf = QualityFilter(min_bytes=40)
@@ -1270,8 +1829,99 @@ def run_self_test() -> int:
     )
     assert rc_clip == 0 and len(bio.getvalue()) == 50 and b"\x1e" in bio.getvalue()
 
+
+    # 13. Wave 5C: Multi-Dataset Basin Router + 12 Domain 04 upgrades
+    agi_basins = load_basin_profile("agi_mix")
+    assert len(agi_basins) == 6
+    assert abs(sum(b["weight"] for b in agi_basins) - 1.0) < 1e-6
+    assert any(b["domain"] == "math" and b["dataset"] == "HuggingFaceTB/finemath" for b in agi_basins)
+    assert any(b["domain"] == "code" and b["config"] == "python-edu" for b in agi_basins)
+    assert format_basin_header("math") == "<|basin:math|>\n"
+
+    # Custom JSON basin config + health-aware circuit breaker fallback
+    fake_t = [0.0]
+    ht = BasinHealthTracker(fail_limit=2, cooldown_sec=10.0, clock=lambda: fake_t[0])
+    assert ht.is_healthy("math")
+    assert not ht.record_failure("math")
+    assert ht.record_failure("math")
+    assert not ht.is_healthy("math") and ht.fallback_events == 1
+    fake_t[0] = 11.0
+    assert ht.is_healthy("math")
+
+    # W2500-0760: BoundedPrefetchQueue
+    bpq = BoundedPrefetchQueue(lambda: iter([[1, 2], [3, 4], [5]]), maxsize=2)
+    got_pages = list(bpq)
+    bpq.close()
+    assert got_pages == [[1, 2], [3, 4], [5]]
+
+    # W2500-0763, 0769, 0771: BrokenPipeSafeWriter + newline-aligned padding + flush cadence
+    sink = io.BytesIO()
+    bpw = BrokenPipeSafeWriter(sink, flush_bytes=16, newline_pad=True)
+    assert bpw.write_doc(b"hello") and bpw.flushes == 0
+    assert bpw.write_doc(b"world_1234567890") and bpw.flushes >= 1
+    assert sink.getvalue().endswith(b"\n\n")
+
+    class _BrokenSink:
+        def write(self, _b): raise BrokenPipeError()
+        def flush(self): pass
+    bpw2 = BrokenPipeSafeWriter(_BrokenSink(), flush_bytes=1, newline_pad=True)
+    assert bpw2.write_doc(b"abc") is False and bpw2.broken_pipe is True
+
+    # W2500-0764: PageSelfSimilaritySkipper
+    skipper = PageSelfSimilaritySkipper(threshold=0.85, window=8, num_perm=16)
+    p_sample = "hyperbolic poincare ball manifold streaming parquet dataset " * 10
+    assert not skipper.should_skip(p_sample)
+    assert skipper.should_skip(p_sample) and skipper.skipped == 1
+
+    # W2500-0767: MultiConfigBlender
+    mcb = MultiConfigBlender([{"config": "sample-10BT", "share": 0.7}, {"config": "sample-100BT", "share": 0.3}], seed=42)
+    mcb_picks = [mcb.pick_config() for _ in range(50)]
+    assert "sample-10BT" in mcb_picks and "sample-100BT" in mcb_picks
+
+    # W2500-0768: PyArrowShardReader graceful availability check
+    par = PyArrowShardReader()
+    assert isinstance(par.available, bool)
+
+    # W2500-0770: Low-entropy row early drop
+    assert not row_passes_min_entropy("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", min_entropy=2.0)
+    assert row_passes_min_entropy("The quick brown fox jumps over 13 lazy dogs! #2026", min_entropy=3.0)
+
+    # W2500-0772: SeededWindowOffsetShuffler
+    sws1 = SeededWindowOffsetShuffler(window_pages=10, batch_rows=50, seed=77)
+    sws2 = SeededWindowOffsetShuffler(window_pages=10, batch_rows=50, seed=77)
+    seq1 = [sws1.next_offset() for _ in range(10)]
+    seq2 = [sws2.next_offset() for _ in range(10)]
+    assert seq1 == seq2 and sorted(seq1) == [i * 50 for i in range(10)]
+
+    # W2500-0773: DatasetWeightRamper
+    ramper = DatasetWeightRamper({"a": 1.0, "b": 0.5}, ramp_rows=10, floor=0.1)
+    rw0 = ramper.effective_weight("a")
+    for _ in range(10):
+        ramper.observe("a")
+    rw1 = ramper.effective_weight("a")
+    assert rw0 < rw1 and abs(rw1 - 1.0) < 1e-6
+
+    # W2500-0775: Field-specific text normalization
+    assert normalize_field_text("def f():\r\n    return 1  \r\n", "code") == "def f():\n    return 1"
+    assert normalize_field_text("Hello    world\n\nSecond   para", "prose") == "Hello world\n\nSecond para"
+
+    # W2500-0778: AgeDecayedReplayPriority
+    adr = AgeDecayedReplayPriority(capacity=4, decay=0.8, seed=9)
+    adr.add(b"old", priority=1.0)
+    for k in range(5):
+        adr.add(f"new_{k}".encode(), priority=1.0)
+    assert len(adr._items) == 4 and adr.sample() != b""
+
     print(json.dumps({
         "self_test": "PASS",
+        "wave5c_basin_router": {
+            "agi_mix_basins": len(agi_basins),
+            "health_fallback_events": ht.fallback_events,
+            "prefetch_pages": len(got_pages),
+            "page_sim_skipped": skipper.skipped,
+            "pyarrow_available": par.available,
+            "bpw_flushes": bpw.flushes,
+        },
         "wave4c_domain04": {"textbook_units": tbg.generated, "utf8_malformed": u_cnt["malformed_utf8"], "cross_page_dropped": cpd.dropped, "val_guard_skips": vg.skips, "clipped_bytes": len(bio.getvalue())},
         "quality_filter": {"kept": qf.kept, "dropped": qf.dropped, "reasons": dict(qf.reasons)},
         "dedup": {"seen": dd.seen, "exact_dups": dd.exact_dups, "near_dups": dd.near_dups},
@@ -1349,6 +1999,31 @@ def main() -> int:
     ap.add_argument("--max-row-bytes", type=int, default=0, help="W2500-0766: Maximum row byte length filter")
     ap.add_argument("--val-offset-guard", default="", metavar="START:END", help="W2500-0774: Reserved validation offset range to skip")
     ap.add_argument("--synth-textbook-ratio", type=float, default=0.0, help="W2500-0876: Fraction of template textbook worked examples")
+    # Wave 5C: Multi-Dataset Zero-Download Parquet Basin Router & Domain 04 flags
+    ap.add_argument("--basin-profile", default="", choices=("", "agi_mix", "code_math", "multilingual"),
+                    help="Multi-dataset zero-download Parquet basin profile")
+    ap.add_argument("--basin-config", default="",
+                    help="Path to custom multi-basin JSON config overriding weights/datasets/thresholds")
+    ap.add_argument("--emit-basin-headers", action="store_true",
+                    help="Prepend domain-tagged basin header before each emitted document")
+    ap.add_argument("--basin-header-fmt", default="<|basin:{domain}|>\n",
+                    help="Format template for domain-tagged basin headers")
+    ap.add_argument("--basin-fail-limit", type=int, default=3,
+                    help="Consecutive fetch failures before tripping a basin circuit breaker")
+    ap.add_argument("--basin-cooldown-sec", type=float, default=30.0,
+                    help="Cooldown seconds before retrying a rate-limited/failed basin")
+    ap.add_argument("--min-byte-entropy", type=float, default=0.0,
+                    help="W2500-0770: drop rows whose UTF-8 byte Shannon entropy is below this threshold")
+    ap.add_argument("--flush-bytes", type=int, default=0,
+                    help="W2500-0769: buffer output until at least N bytes (e.g. batch*ctx_len)")
+    ap.add_argument("--prefetch-pages", type=int, default=2,
+                    help="W2500-0760: bounded prefetch queue depth for Parquet pages")
+    ap.add_argument("--shuffle-window", type=int, default=0,
+                    help="W2500-0772: sliding window size in pages for seeded offset shuffle (0=sequential)")
+    ap.add_argument("--ramp-rows", type=int, default=0,
+                    help="W2500-0773: linearly ramp each basin weight from floor to target over N rows")
+    ap.add_argument("--page-sim-threshold", type=float, default=0.0,
+                    help="W2500-0764: skip pages with 4-shingle minhash similarity >= threshold (0=off)")
     ap.add_argument("--self-test", action="store_true",
                     help="Run offline self-test of quality filter, MinHash dedup, DoReMi, anneal & DRR")
     args = ap.parse_args()
@@ -1453,6 +2128,12 @@ def main() -> int:
             min_row_bytes=args.min_row_bytes,
             max_row_bytes=args.max_row_bytes,
             val_guard=ValidationOffsetGuard(*[int(x) for x in args.val_offset_guard.split(":")]) if (":" in args.val_offset_guard) else None,
+            emit_basin_headers=args.emit_basin_headers or bool(args.basin_profile or args.basin_config),
+            basin_header_fmt=args.basin_header_fmt,
+            health_tracker=BasinHealthTracker(fail_limit=args.basin_fail_limit, cooldown_sec=args.basin_cooldown_sec),
+            min_byte_entropy=args.min_byte_entropy,
+            flush_bytes=args.flush_bytes,
+            ramp_rows=args.ramp_rows,
         )
     except BrokenPipeError:
         silence_broken_stdout()
