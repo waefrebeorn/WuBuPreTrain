@@ -151,9 +151,10 @@ typedef struct {
 
 typedef struct {
     uint32_t haystack_tokens;
-    uint32_t needle_pos;           /* 0 = deterministic midpoint */
+    uint32_t needle_pos;           /* 0 = deterministic midpoint (single needle) */
     uint32_t needle_tokens;        /* 0 = half a page */
     uint32_t n_queries;
+    uint32_t n_needles;            /* 0 or 1 = single needle; >1 = distinct needles */
     uint64_t seed;
     double   noise_amplitude;
     double   needle_amplitude;
@@ -166,8 +167,12 @@ typedef struct {
     uint32_t needle_pos;
     uint32_t quant_mode;
     uint32_t n_queries;
+    uint32_t n_needles;
     uint32_t top1_hits;
     uint32_t topk_hits;
+    uint32_t needle_top1_hits;
+    uint32_t needle_topk_hits;
+    uint32_t needles_payload_verified;
     double   top1_rate;
     double   topk_rate;
     bool     needle_found;

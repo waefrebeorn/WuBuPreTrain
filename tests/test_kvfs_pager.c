@@ -266,8 +266,9 @@ static void test_quant_roundtrip_and_persistence(void)
 
             double step = fabs((double)info.kscale * (double)info.curvature_scale);
             double tol = (mode == WUBU_KVFS_PAGER_QUANT_FP16) ? 1e-2 : (0.5 * step + 2e-3);
-            if (mode == WUBU_KVFS_PAGER_QUANT_INT8) tol = 0.5 * step + 1e-3;
+            if (mode == WUBU_KVFS_PAGER_QUANT_INT8) tol = 0.5 * step + 1e-5;
             double max_err_k = 0.0, max_err_v = 0.0;
+            double err2 = 0.0, sig2 = 0.0;
             for (uint32_t t = 0; t < count; t++) {
                 for (uint32_t j = 0; j < d; j++) {
                     size_t src = (size_t)(page * page_tokens + t) * d + j;
@@ -276,11 +277,21 @@ static void test_quant_roundtrip_and_persistence(void)
                     double ev = fabs((double)rv[dst] - (double)vall[src]);
                     if (ek > max_err_k) max_err_k = ek;
                     if (ev > max_err_v) max_err_v = ev;
+                    if (mode == WUBU_KVFS_PAGER_QUANT_INT8) {
+                        err2 += ek * ek + ev * ev;
+                        sig2 += (double)kall[src] * (double)kall[src] +
+                                (double)vall[src] * (double)vall[src];
+                    }
                 }
             }
             CHECK(max_err_k <= tol && max_err_v <= tol,
                   "%s page %u quant err k=%g v=%g tol=%g", tags[mi], page,
                   max_err_k, max_err_v, tol);
+            if (mode == WUBU_KVFS_PAGER_QUANT_INT8) {
+                double rel_rms = sqrt(err2 / (sig2 > 0.0 ? sig2 : 1.0));
+                CHECK(rel_rms < 0.003,
+                      "%s page %u INT8 dequant rel RMS=%.6f", tags[mi], page, rel_rms);
+            }
         }
 
         WuBuKVFSPagerPageInfo oob;
@@ -773,6 +784,64 @@ static void test_needle_benchmark(void)
     CHECK(rep4.needle_found && rep4.needle_payload_verified,
           "int4 needle found=%d verified=%d", (int)rep4.needle_found,
           (int)rep4.needle_payload_verified);
+
+    /* Full 1,048,576-token window with 16 distinct needles. */
+    WuBuKVFSPagerConfig big = base;
+    big.quant_mode = WUBU_KVFS_PAGER_QUANT_INT8;
+    big.page_tokens = 2048u;
+    big.max_ctx = WUBU_KVFS_PAGER_MAX_CTX;
+    big.max_gen = 64u;
+    big.ram_page_budget = 3u;
+    big.output_ring_slots = 16u;
+    big.prefetch_depth = 2u;
+    big.top_k = 2u;
+    big.search_beam = 2u;
+    big.index_fanout = 4u;
+    big.journal_enabled = true;
+    big.sync_on_write = false;
+    big.recover_on_open = true;
+    WuBuKVFSPagerNeedleConfig bcfg = ncfg;
+    bcfg.haystack_tokens = WUBU_KVFS_PAGER_MAX_CTX;
+    bcfg.needle_pos = 0u;
+    bcfg.needle_tokens = 64u;
+    bcfg.n_needles = 16u;
+    bcfg.n_queries = 16u;
+    bcfg.seed = 4242u;
+    bcfg.noise_amplitude = 0.05;
+    bcfg.needle_amplitude = 1.0;
+    WuBuKVFSPagerNeedleReport bigrep;
+    CHECK(wubu_kvfs_pager_bench_needle(&big, &bcfg, &bigrep) == 0,
+          "1M 16-needle bench rc");
+    CHECK(bigrep.haystack_tokens == 1048576u, "1M haystack tokens=%u",
+          bigrep.haystack_tokens);
+    CHECK(bigrep.pages == 512u, "1M pages=%u", bigrep.pages);
+    CHECK(bigrep.n_needles == 16u && bigrep.n_queries == 16u,
+          "1M needle count=%u queries=%u", bigrep.n_needles, bigrep.n_queries);
+    CHECK(bigrep.top1_hits == 16u && bigrep.needle_top1_hits == 16u,
+          "1M 16/16 top-1 recall (hits=%u distinct=%u)",
+          bigrep.top1_hits, bigrep.needle_top1_hits);
+    CHECK(bigrep.top1_rate >= 1.0 - 1e-12, "1M top-1 rate=%.6f", bigrep.top1_rate);
+    CHECK(bigrep.needle_topk_hits == 16u, "1M distinct top-k hits=%u",
+          bigrep.needle_topk_hits);
+    CHECK(bigrep.leaf_evals * 20u <= bigrep.linear_evals,
+          "1M hierarchical page evals=%llu <= 5%% of linear=%llu",
+          (unsigned long long)bigrep.leaf_evals,
+          (unsigned long long)bigrep.linear_evals);
+    CHECK(bigrep.resident_ram_bytes > 0u &&
+          bigrep.resident_ram_bytes <= 1024u * 1024u,
+          "1M resident RAM <= 1MB (%zu)", bigrep.resident_ram_bytes);
+    CHECK(bigrep.needles_payload_verified == 16u && bigrep.needle_payload_verified,
+          "1M needles payload verified=%u/%u",
+          bigrep.needles_payload_verified, bigrep.n_needles);
+    CHECK(bigrep.elapsed_sec > 0.0 && bigrep.tok_per_sec > 0.0,
+          "1M timing elapsed=%g tok/s=%g", bigrep.elapsed_sec, bigrep.tok_per_sec);
+    CHECK(bigrep.index_levels >= 2u, "1M index levels=%u", bigrep.index_levels);
+    printf("  1M needles: top1=%u/%u leaf_evals=%llu/%llu (%.2f%%) resident=%zu bytes\n",
+           bigrep.needle_top1_hits, bigrep.n_needles,
+           (unsigned long long)bigrep.leaf_evals,
+           (unsigned long long)bigrep.linear_evals,
+           100.0 * (double)bigrep.leaf_evals / (double)bigrep.linear_evals,
+           bigrep.resident_ram_bytes);
 
     (void)rm_rf(dir);
 }

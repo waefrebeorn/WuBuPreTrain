@@ -670,6 +670,123 @@ static void test_compression(void)
           dec[3] == -0.25 && dec[4] == 0.0, "decompress places sparse values");
 }
 
+/* ---------------- Test 7b: DiLoCo periodic-sync convergence ---------------- */
+static double diloco_loss_drop(uint32_t n_workers, uint32_t dim,
+                               uint32_t local_steps, uint32_t rounds,
+                               bool tree_sync)
+{
+    WuBuMeshConfig cfg = make_cfg();
+    cfg.world_size = n_workers;
+    cfg.dim = dim;
+    const double local_lr = 0.6;
+    const double outer_lr = 0.8;
+    const double beta = 0.5;
+
+    double *star = (double *)calloc(dim, sizeof(double));
+    double *w = (double *)calloc(dim, sizeof(double));
+    double *targets = (double *)calloc((size_t)n_workers * dim, sizeof(double));
+    double *work = (double *)calloc((size_t)n_workers * dim, sizeof(double));
+    double *mat = (double *)calloc((size_t)n_workers * dim, sizeof(double));
+    double *g = (double *)calloc(dim, sizeof(double));
+    double *vel = (double *)calloc(dim, sizeof(double));
+    double *tmp = (double *)calloc(dim, sizeof(double));
+    double *tmp2 = (double *)calloc(dim, sizeof(double));
+    if (!star || !w || !targets || !work || !mat || !g || !vel || !tmp || !tmp2) {
+        free(star); free(w); free(targets); free(work); free(mat);
+        free(g); free(vel); free(tmp); free(tmp2);
+        return 0.0;
+    }
+
+    fill_wave(star, dim, 0.37, 0.25, 0.3);
+    for (uint32_t j = 0u; j < dim; j++) w[j] = star[j] * 2.2;
+    (void)wubu_mesh_ball_clip(w, dim, &cfg);
+    for (uint32_t i = 0u; i < n_workers; i++) {
+        for (uint32_t j = 0u; j < dim; j++) {
+            double noise = ((i % 2u) == 0u ? 1.0 : -1.0) * 0.01 *
+                           sin((double)(i + 1u) * 0.7 + (double)(j + 1u) * 0.3);
+            targets[(size_t)i * dim + j] = star[j] + noise;
+        }
+        (void)wubu_mesh_ball_clip(targets + (size_t)i * dim, dim, &cfg);
+    }
+
+    double init_loss = 0.0;
+    for (uint32_t i = 0u; i < n_workers; i++) {
+        if (wubu_mesh_log_map(w, targets + (size_t)i * dim, dim, &cfg, tmp) != 0) {
+            init_loss = 1.0;
+            break;
+        }
+        for (uint32_t j = 0u; j < dim; j++) {
+            init_loss += tmp[j] * tmp[j] / (double)n_workers;
+        }
+    }
+
+    for (uint32_t r = 0u; r < rounds && init_loss > 0.0; r++) {
+        for (uint32_t i = 0u; i < n_workers; i++) {
+            double *wi = work + (size_t)i * dim;
+            const double *ti = targets + (size_t)i * dim;
+            memcpy(wi, w, (size_t)dim * sizeof(double));
+            for (uint32_t k = 0u; k < local_steps; k++) {
+                if (wubu_mesh_log_map(wi, ti, dim, &cfg, tmp) != 0 ||
+                    wubu_mesh_exp_map(wi, tmp, dim, &cfg, tmp2) != 0) {
+                    break;
+                }
+                memcpy(wi, tmp2, (size_t)dim * sizeof(double));
+            }
+            if (wubu_mesh_log_map(w, wi, dim, &cfg, mat + (size_t)i * dim) != 0) {
+                init_loss = 0.0;
+                break;
+            }
+            for (uint32_t j = 0u; j < dim; j++) {
+                mat[(size_t)i * dim + j] /= (double)local_steps * local_lr;
+            }
+        }
+        if (init_loss <= 0.0) break;
+        int rc = tree_sync
+            ? wubu_mesh_tree_allreduce_tangent(mat, NULL, n_workers, dim, &cfg, r, g, NULL)
+            : wubu_mesh_ring_allreduce_tangent(mat, NULL, n_workers, dim, &cfg, r, g, NULL);
+        if (rc != 0) { init_loss = 0.0; break; }
+        for (uint32_t j = 0u; j < dim; j++) {
+            vel[j] = beta * vel[j] + g[j];
+            tmp[j] = outer_lr * (g[j] + beta * vel[j]);
+        }
+        if (wubu_mesh_exp_map(w, tmp, dim, &cfg, tmp2) != 0) {
+            init_loss = 0.0;
+            break;
+        }
+        memcpy(w, tmp2, (size_t)dim * sizeof(double));
+        (void)wubu_mesh_ball_clip(w, dim, &cfg);
+    }
+
+    double final_loss = 0.0;
+    if (init_loss > 0.0) {
+        for (uint32_t i = 0u; i < n_workers; i++) {
+            if (wubu_mesh_log_map(w, targets + (size_t)i * dim, dim, &cfg, tmp) != 0) {
+                final_loss = init_loss;
+                break;
+            }
+            for (uint32_t j = 0u; j < dim; j++) {
+                final_loss += tmp[j] * tmp[j] / (double)n_workers;
+            }
+        }
+    }
+    double drop = (init_loss > 0.0) ? (1.0 - final_loss / init_loss) : 0.0;
+    printf("  DiLoCo %s sync loss drop=%.4f (%.6g -> %.6g)\n",
+           tree_sync ? "tree" : "ring", drop, init_loss, final_loss);
+
+    free(star); free(w); free(targets); free(work); free(mat);
+    free(g); free(vel); free(tmp); free(tmp2);
+    return drop;
+}
+
+static void test_diloco_sync_convergence(void)
+{
+    printf("[Test 7b] DiLoCo periodic sync convergence >= 80%% loss drop\n");
+    double ring_drop = diloco_loss_drop(8u, 16u, 4u, 80u, false);
+    double tree_drop = diloco_loss_drop(8u, 16u, 4u, 80u, true);
+    CHECK(ring_drop >= 0.80, "DiLoCo ring sync loss drop %.4f >= 0.80", ring_drop);
+    CHECK(tree_drop >= 0.80, "DiLoCo tree sync loss drop %.4f >= 0.80", tree_drop);
+}
+
 /* ---------------- Test 8: speculative draft-verify tree ---------------- */
 static void test_speculative(void)
 {
@@ -813,6 +930,118 @@ static void test_speculative(void)
           "NULL tree rejected");
 }
 
+/* ---------------- Test 8b: exact lossless decode under mismatch ---------------- */
+static void test_spec_decode_lossless_mismatch(void)
+{
+    printf("[Test 8b] lossless speculative distribution under mismatched draft/target\n");
+    WuBuMeshSpecTree tree;
+    CHECK(wubu_mesh_spec_tree_init(&tree, 16u, 3u, 2u) == 0, "mismatch tree init");
+    CHECK(wubu_mesh_spec_tree_add_node(&tree, UINT32_MAX, 0u, 0.0, 0.0) == 0,
+          "mismatch root");
+
+    const double p1[3] = {0.5, 0.3, 0.2};
+    const double q1[3] = {0.2, 0.5, 0.3};
+    const double p2[3] = {0.0, 0.7, 0.3};
+    const double q2[3] = {0.5, 0.5, 0.0};
+    uint32_t child1[3];
+    for (uint32_t t = 0u; t < 3u; t++) {
+        int c = wubu_mesh_spec_tree_add_node(&tree, 0u, t, q1[t], p1[t]);
+        CHECK(c >= 0, "mismatch level1 node %u", t);
+        child1[t] = (c >= 0) ? (uint32_t)c : 0u;
+    }
+    for (uint32_t t1 = 0u; t1 < 3u; t1++) {
+        for (uint32_t t2 = 0u; t2 < 3u; t2++) {
+            int c = wubu_mesh_spec_tree_add_node(&tree, child1[t1], t2, q2[t2], p2[t2]);
+            CHECK(c >= 0, "mismatch level2 node %u/%u", t1, t2);
+        }
+    }
+
+    enum { MAX_ROUNDS = 300000 };
+    WuBuMeshRng rng;
+    wubu_mesh_rng_seed(&rng, 987654321u);
+    WuBuMeshSpecStats stats;
+    memset(&stats, 0, sizeof(stats));
+    uint32_t len_counts[3] = {0u, 0u, 0u};
+    uint32_t len1_freq[3] = {0u, 0u, 0u};
+    uint32_t first_freq[3] = {0u, 0u, 0u};
+    uint32_t len2_freq[3][3];
+    memset(len2_freq, 0, sizeof(len2_freq));
+
+    bool valid = true;
+    uint32_t toks[4];
+    uint32_t len = 0u;
+    for (uint32_t r = 0u; r < MAX_ROUNDS; r++) {
+        if (wubu_mesh_spec_verify_tree(&tree, 0u, &rng, 1e-12, NULL, 0u,
+                                       toks, 4u, &len, &stats) != 0) {
+            valid = false;
+            break;
+        }
+        if (len < 1u || len > 2u || toks[0] >= 3u) { valid = false; break; }
+        first_freq[toks[0]]++;
+        if (len == 1u) {
+            len_counts[1]++;
+            len1_freq[toks[0]]++;
+        } else {
+            len_counts[2]++;
+            if (toks[1] >= 3u) { valid = false; break; }
+            len2_freq[toks[0]][toks[1]]++;
+        }
+    }
+    CHECK(valid, "mismatch verifier emitted valid 1-2 token sequences");
+
+    double N = (double)MAX_ROUNDS;
+    double s1 = 0.0;
+    double r1[3] = {0.0, 0.0, 0.0};
+    double a1[3] = {0.0, 0.0, 0.0};
+    for (uint32_t t = 0u; t < 3u; t++) {
+        double mn = (p1[t] < q1[t]) ? p1[t] : q1[t];
+        a1[t] = mn;
+        s1 += mn;
+        r1[t] = (p1[t] > q1[t]) ? (p1[t] - q1[t]) : 0.0;
+    }
+    double expected_len1[3] = {r1[0], r1[1], r1[2]};
+    double expected_len2[3][3];
+    for (uint32_t t1 = 0u; t1 < 3u; t1++) {
+        for (uint32_t t2 = 0u; t2 < 3u; t2++) {
+            expected_len2[t1][t2] = a1[t1] * p2[t2];
+        }
+    }
+
+    double tvd_joint = 0.0;
+    double max_cell_err = 0.0;
+    for (uint32_t t = 0u; t < 3u; t++) {
+        double emp = (double)len1_freq[t] / N;
+        double ex = expected_len1[t];
+        double err = fabs(emp - ex);
+        if (err > max_cell_err) max_cell_err = err;
+        tvd_joint += 0.5 * err;
+    }
+    for (uint32_t t1 = 0u; t1 < 3u; t1++) {
+        for (uint32_t t2 = 0u; t2 < 3u; t2++) {
+            double emp = (double)len2_freq[t1][t2] / N;
+            double ex = expected_len2[t1][t2];
+            double err = fabs(emp - ex);
+            if (err > max_cell_err) max_cell_err = err;
+            tvd_joint += 0.5 * err;
+        }
+    }
+    double emp_len2 = (double)len_counts[2] / N;
+    CHECK(fabs(emp_len2 - s1) < 0.01,
+          "mismatch accept mass %.5f vs exact %.5f", emp_len2, s1);
+    CHECK(fabs((double)stats.expected_tokens_per_round - (1.0 + s1)) < 0.01,
+          "mismatch expected tokens/round %.5f vs %.5f",
+          stats.expected_tokens_per_round, 1.0 + s1);
+    printf("  mismatch joint TVD=%.5f max_cell_err=%.5f (N=%d)\n",
+           tvd_joint, max_cell_err, MAX_ROUNDS);
+    CHECK(tvd_joint < 0.01, "mismatch joint TVD %.5f < 0.01", tvd_joint);
+    CHECK(max_cell_err < 0.006, "mismatch max cell error %.5f < 0.006", max_cell_err);
+    CHECK(len2_freq[0][0] == 0u && len2_freq[1][0] == 0u && len2_freq[2][0] == 0u,
+          "mismatch support preservation: zero-target token never emitted");
+    CHECK(first_freq[0] > 0u && first_freq[1] > 0u && first_freq[2] > 0u,
+          "mismatch target support reached");
+    wubu_mesh_spec_tree_destroy(&tree);
+}
+
 /* ---------------- Test 9: lock-free queues and work stealing ---------------- */
 typedef struct {
     WuBuMeshMpscQueue *queue;
@@ -843,23 +1072,31 @@ typedef struct {
     uint8_t *seen;
     _Atomic uint32_t *produced;
     uint32_t total;
+    uint32_t bad_order;
 } ConsumerArgs;
 
 static void *mpsc_consumer(void *arg)
 {
     ConsumerArgs *a = (ConsumerArgs *)arg;
     uint32_t consumed = 0u;
+    uint32_t next_seq[MPSC_PRODUCERS] = {0u, 0u, 0u, 0u};
+    uint32_t bad = 0u;
     while (consumed < a->total) {
         WuBuMeshBatch b;
         if (wubu_mesh_mpsc_pop(a->queue, &b)) {
             if (b.worker < MPSC_PRODUCERS && b.seq < MPSC_ITEMS) {
+                if (b.seq != (uint64_t)next_seq[b.worker]) bad++;
+                next_seq[b.worker]++;
                 a->seen[b.worker * MPSC_ITEMS + b.seq]++;
+            } else {
+                bad++;
             }
             consumed++;
         } else {
             sched_yield();
         }
     }
+    a->bad_order = bad;
     return NULL;
 }
 
@@ -897,6 +1134,54 @@ static void *ws_worker(void *arg)
     return NULL;
 }
 
+typedef struct {
+    WuBuMeshSpscRing *ring;
+    uint32_t items;
+} SpscProducerArgs;
+
+typedef struct {
+    WuBuMeshSpscRing *ring;
+    uint32_t items;
+    uint32_t bad;
+} SpscConsumerArgs;
+
+static void *spsc_producer(void *arg)
+{
+    SpscProducerArgs *a = (SpscProducerArgs *)arg;
+    for (uint32_t i = 0u; i < a->items; i++) {
+        WuBuMeshBatch b;
+        memset(&b, 0, sizeof(b));
+        b.seq = i;
+        b.worker = 7u;
+        b.n_tokens = 1u;
+        b.tokens[0] = i;
+        while (!wubu_mesh_spsc_push(a->ring, &b)) sched_yield();
+    }
+    return NULL;
+}
+
+static void *spsc_consumer(void *arg)
+{
+    SpscConsumerArgs *a = (SpscConsumerArgs *)arg;
+    uint32_t got = 0u;
+    uint32_t bad = 0u;
+    while (got < a->items) {
+        WuBuMeshBatch b;
+        if (wubu_mesh_spsc_pop(a->ring, &b)) {
+            if (b.seq != (uint64_t)got || b.worker != 7u || b.tokens[0] != got) {
+                bad++;
+            }
+            got++;
+        } else {
+            sched_yield();
+        }
+    }
+    a->bad = bad;
+    return NULL;
+}
+
+#define SPSC_STRESS_ITEMS 200000u
+
 static void test_queues(void)
 {
     printf("[Test 9] lock-free SPSC/MPSC rings and work-stealing deque pool\n");
@@ -920,6 +1205,25 @@ static void test_queues(void)
     CHECK(!wubu_mesh_spsc_pop(&spsc, &out), "SPSC empty rejects pop");
     CHECK(wubu_mesh_spsc_count(&spsc) == 0u, "SPSC empty count");
     wubu_mesh_spsc_destroy(&spsc);
+
+    /* Multi-threaded zero-loss SPSC FIFO stress. */
+    WuBuMeshSpscRing spsc_mt;
+    CHECK(wubu_mesh_spsc_init(&spsc_mt, 1024u) == 0, "SPSC stress init");
+    SpscProducerArgs spa;
+    spa.ring = &spsc_mt;
+    spa.items = SPSC_STRESS_ITEMS;
+    SpscConsumerArgs sca;
+    sca.ring = &spsc_mt;
+    sca.items = SPSC_STRESS_ITEMS;
+    sca.bad = 0u;
+    pthread_t spsc_prod, spsc_cons;
+    pthread_create(&spsc_prod, NULL, spsc_producer, &spa);
+    pthread_create(&spsc_cons, NULL, spsc_consumer, &sca);
+    pthread_join(spsc_prod, NULL);
+    pthread_join(spsc_cons, NULL);
+    CHECK(sca.bad == 0u, "SPSC stress zero loss/order violations (%u)", sca.bad);
+    CHECK(wubu_mesh_spsc_count(&spsc_mt) == 0u, "SPSC stress drained");
+    wubu_mesh_spsc_destroy(&spsc_mt);
 
     WuBuMeshMpscQueue mpsc;
     CHECK(wubu_mesh_mpsc_init(&mpsc, 16u) == 0, "MPSC init");
@@ -954,6 +1258,7 @@ static void test_queues(void)
     cargs.seen = seen;
     cargs.produced = &produced;
     cargs.total = MPSC_PRODUCERS * MPSC_ITEMS;
+    cargs.bad_order = 0u;
     pthread_t consumer;
     pthread_create(&consumer, NULL, mpsc_consumer, &cargs);
     for (uint32_t i = 0u; i < MPSC_PRODUCERS; i++) pthread_join(prod_threads[i], NULL);
@@ -963,6 +1268,9 @@ static void test_queues(void)
         if (seen[i] != 1u) { all_seen = false; break; }
     }
     CHECK(all_seen, "MPSC multi-thread delivers every item exactly once");
+    CHECK(cargs.bad_order == 0u,
+          "MPSC per-producer FIFO order preserved (%u violations)", cargs.bad_order);
+    CHECK(wubu_mesh_mpsc_count(&mtq) == 0u, "MPSC stress drained");
     free(seen);
     wubu_mesh_mpsc_destroy(&mtq);
 
@@ -1200,7 +1508,9 @@ int main(void)
     test_byzantine();
     test_elastic();
     test_compression();
+    test_diloco_sync_convergence();
     test_speculative();
+    test_spec_decode_lossless_mismatch();
     test_queues();
     test_benchmarks();
 

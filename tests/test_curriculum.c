@@ -1,9 +1,12 @@
+#define _POSIX_C_SOURCE 200809L
+
 #include "wubu_curriculum.h"
 
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 static int g_pass = 0;
@@ -16,6 +19,13 @@ static int g_fail = 0;
         fprintf(stderr, "FAIL [%s:%d]: " fmt "\n", __FILE__, __LINE__, ##__VA_ARGS__); \
     } \
 } while (0)
+
+static double now_seconds(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
 
 static size_t make_doc(char *out, size_t cap, uint64_t seed, size_t target)
 {
@@ -93,6 +103,33 @@ static void test_xxhash_and_rng(void)
     }
     CHECK(wubu_xxh64(buf, sizeof(buf), 43) != one,
           "xxh64 seed changes digest");
+
+    /* xxHash64 throughput: hard >= 1.0 GB/s gate under -O2. */
+    {
+        const size_t bench_bytes = 1u << 20;
+        unsigned char *bb = (unsigned char *)calloc(bench_bytes, 1u);
+        CHECK(bb != NULL, "xxh64 benchmark buffer alloc");
+        if (bb) {
+            for (size_t i = 0; i < bench_bytes; i++) bb[i] = (unsigned char)(i * 37u + 11u);
+            volatile uint64_t sink = 0u;
+            double best = 1e30;
+            for (int trial = 0; trial < 3; trial++) {
+                double t0 = now_seconds();
+                for (int rep = 0; rep < 64; rep++) {
+                    sink += wubu_xxh64(bb, bench_bytes, (uint64_t)rep);
+                }
+                double dt = now_seconds() - t0;
+                if (dt < best) best = dt;
+            }
+            double gbps = ((double)bench_bytes * 64.0 / 1e9) / (best > 0.0 ? best : 1.0);
+            (void)sink;
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_UNDEFINED__)
+            CHECK(gbps >= 1.0, "xxHash64 throughput %.2f GB/s >= 1.0 GB/s", gbps);
+#endif
+            printf("  xxHash64 throughput: %.2f GB/s\n", gbps);
+            free(bb);
+        }
+    }
 
     WuBuRng r1, r2;
     wubu_rng_seed(&r1, 1234);
@@ -362,6 +399,35 @@ static void test_bandit(void)
     CHECK(br.probs[0] < 0.5, "ramp dampens early lock-in (%.4f)", br.probs[0]);
     wubu_bandit_destroy(&br);
 
+    /* High-standard EXP3 convergence: >=80% sampling weight on best basin. */
+    WuBuBanditConfig ccfg = cfg;
+    ccfg.target_entropy_frac = 0.10;
+    ccfg.temp_max = 5.0;
+    ccfg.ucb_scale = 0.05;
+    ccfg.worst_boost = 0.0;
+    ccfg.epoch_penalty = 0.0;
+    WuBuBasinBandit bc;
+    CHECK(wubu_bandit_init(&bc, &ccfg, 3) == 0, "convergence bandit init");
+    uint32_t conv_counts[3] = {0u, 0u, 0u};
+    for (int i = 0; i < 10000; i++) {
+        uint32_t arm = 0u;
+        double tmp = 0.0;
+        CHECK(wubu_bandit_select(&bc, &arm, &tmp) == 0, "convergence select");
+        conv_counts[arm]++;
+        double loss = (arm == 0u) ? 0.1 : 5.0;
+        CHECK(wubu_bandit_update(&bc, arm, loss, 16) == 0, "convergence update");
+    }
+    double wsum = bc.weights[0] + bc.weights[1] + bc.weights[2];
+    double wfrac = (wsum > 0.0) ? bc.weights[0] / wsum : 0.0;
+    CHECK(bc.probs[0] >= 0.80,
+          "EXP3 best-basin probability %.4f >= 0.80", bc.probs[0]);
+    CHECK(wfrac >= 0.80,
+          "EXP3 best-basin weight share %.4f >= 0.80", wfrac);
+    CHECK(conv_counts[0] >= 8000u,
+          "EXP3 best basin selected %.4f >= 0.80",
+          (double)conv_counts[0] / 10000.0);
+    wubu_bandit_destroy(&bc);
+
     wubu_bandit_destroy(&b);
     wubu_bandit_destroy(&b2);
     wubu_bandit_destroy(&b4);
@@ -510,6 +576,84 @@ static void test_dedup(void)
     wubu_dedup_destroy(&fresh2);
     wubu_dedup_destroy(&f2);
     wubu_dedup_destroy(&fb);
+    wubu_dedup_destroy(&f);
+}
+
+static void test_minhash_lsh_recall_and_fpr(void)
+{
+    printf("[Test 4b] MinHash LSH recall >= 95%% and false-positive rate <= 2%%\n");
+    WuBuDedupConfig cfg;
+    wubu_dedup_config_default(&cfg);
+    cfg.chunk_bytes = 2048u;         /* keep Bloom block prefilter out of the way */
+    cfg.max_dup_fraction = 1.0;
+    cfg.countmin_max_count = 64u;
+    cfg.lsh_buckets_log2 = 12u;
+    cfg.lsh_bucket_cap = 8u;
+
+    WuBuDedupFilter f;
+    CHECK(wubu_dedup_init(&f, &cfg) == 0, "LSH recall filter init");
+    enum { N_BASE = 100, N_UNRELATED = 200 };
+    const size_t doclen = 1024u;
+    char *base = (char *)calloc(doclen + 2u, 1u);
+    char *var = (char *)calloc(doclen + 2u, 1u);
+    char *unrel = (char *)calloc(doclen + 2u, 1u);
+    CHECK(base && var && unrel, "LSH recall buffers alloc");
+    if (!base || !var || !unrel) {
+        free(base); free(var); free(unrel);
+        wubu_dedup_destroy(&f);
+        return;
+    }
+
+    WuBuRng rng;
+    uint32_t base_ok = 0u;
+    uint32_t near_total = 0u;
+    uint32_t near_rejected = 0u;
+    uint32_t fp = 0u;
+    for (int i = 0; i < N_BASE; i++) {
+        wubu_rng_seed(&rng, 1000u + (uint64_t)i);
+        for (size_t j = 0; j < doclen; j++) {
+            base[j] = (char)('a' + wubu_rng_bounded(&rng, 26u));
+            if ((j % 16u) == 15u) base[j] = ' ';
+        }
+        base[doclen] = '\0';
+        if (wubu_dedup_check(&f, (const uint8_t *)base, doclen) == WUBU_DEDUP_ACCEPT) {
+            base_ok++;
+        }
+        memcpy(var, base, doclen + 1u);
+        for (int k = 0; k < 5; k++) {
+            uint32_t pos = wubu_rng_bounded(&rng, (uint32_t)doclen);
+            var[pos] = (char)('a' + wubu_rng_bounded(&rng, 26u));
+        }
+        near_total++;
+        uint32_t d = wubu_dedup_check(&f, (const uint8_t *)var, doclen);
+        if (d == WUBU_DEDUP_REJECT_MINHASH) near_rejected++;
+    }
+    for (int i = 0; i < N_UNRELATED; i++) {
+        wubu_rng_seed(&rng, 50000u + (uint64_t)i);
+        for (size_t j = 0; j < doclen; j++) {
+            unrel[j] = (char)('a' + wubu_rng_bounded(&rng, 26u));
+            if ((j % 16u) == 15u) unrel[j] = ' ';
+        }
+        unrel[doclen] = '\0';
+        if (wubu_dedup_check(&f, (const uint8_t *)unrel, doclen) != WUBU_DEDUP_ACCEPT) {
+            fp++;
+        }
+    }
+
+    double recall = (double)near_rejected / (double)(near_total > 0u ? near_total : 1u);
+    double fpr = (double)fp / (double)N_UNRELATED;
+    printf("  LSH recall=%.4f (%u/%u) fpr=%.4f (%u/%d)\n",
+           recall, near_rejected, near_total, fpr, fp, N_UNRELATED);
+    CHECK(base_ok == N_BASE, "all %u base docs accepted (%u)", (unsigned)N_BASE, base_ok);
+    CHECK(recall >= 0.95, "MinHash LSH recall %.4f >= 0.95", recall);
+    CHECK(fpr <= 0.02, "MinHash LSH false-positive rate %.4f <= 0.02", fpr);
+    CHECK(f.reject_minhash >= near_rejected && near_rejected > 0u,
+          "MinHash rejection telemetry exercised (%llu)",
+          (unsigned long long)f.reject_minhash);
+
+    free(base);
+    free(var);
+    free(unrel);
     wubu_dedup_destroy(&f);
 }
 
@@ -1039,6 +1183,7 @@ int main(void)
     test_text_quality();
     test_bandit();
     test_dedup();
+    test_minhash_lsh_recall_and_fpr();
     test_difficulty();
     test_quarantine();
     test_cursor();
