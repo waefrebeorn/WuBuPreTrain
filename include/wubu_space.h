@@ -155,4 +155,14 @@ void wubu_nesting_init_golden_curvatures(WuBuNestingChain *chain, double c0, dou
 /* AVX-512F / AVX2+FMA fast Pade-(7/6) tanhf for Euclidean SSM and softcap paths (W2500-1710). */
 void wubu_fast_tanh_f32_simd(const float *in, float *out, size_t n);
 
+
+/* Wave 5B hyperbolic architecture primitives (W2500-0002, 0003, 0013, 0016, 0019) */
+double wubu_safe_softplus(double x);
+double wubu_curvature_cosine_anneal(double alpha_init, double alpha_target,
+                                    double progress, double c_min);
+double wubu_curvature_floor_shell(double c_min_base, double c_min_ratio, uint32_t layer_idx);
+double wubu_curvature_floor_dmodel(double c_min_base, uint32_t d_model, uint32_t ref_d);
+void   wubu_mobius_add_f32_dacc(double c, const float *x, const float *y,
+                                float *out, size_t d);
+
 #endif /* WUBU_SPACE_H */

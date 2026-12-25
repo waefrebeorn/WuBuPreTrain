@@ -151,6 +151,16 @@ typedef struct {
     uint32_t delta_decay_write_scale; /* 1 = scale DeltaNet-2 write by (1-alpha) (W2500-1260) */
     uint32_t attn_mix_gate;         /* 1 = learned gate mixing window & global output (W2500-1355) */
     uint32_t attn_hyp_evict;        /* 1 = hyperbolic-distance KV eviction score (W2500-1452) */
+    /* Wave 5B: 1M context, 512K output, & Domain 01/02/05 knobs (all default 0/1.0 = exact parity) */
+    uint32_t max_ctx;               /* dynamic YaRN/NTK RoPE & KVFS context cap up to 1048576 (0=ctx_len) */
+    uint32_t max_gen;               /* streaming generation cap up to 524288 (0=default) */
+    uint32_t attn_head_dim;         /* W2500-0252: first-class attention head_dim knob (0=d_model/n_heads) */
+    float    lm_output_scale;       /* W2500-0271: shared scalar output scale on logits (<=0 or 1.0 = off) */
+    float    emb_weight_decay;      /* W2500-0276: separate positive embedding weight decay (0=off) */
+    uint32_t emb_rms_scale;         /* W2500-0277: token embedding RMS scaling by sqrt(d_model) (0=off) */
+    float    emb_dropout;           /* W2500-0280: byte embedding dropout during training (0=off) */
+    float    curv_grad_cap;         /* W2500-0005: curvature gradient norm cap in AdamW update (0=off) */
+    float    curv_prior_lambda;     /* W2500-0008: curvature prior penalty toward golden target (0=off) */
 } WuBuConfig;
 
 typedef struct {
@@ -548,5 +558,40 @@ int      wubu_validate_config(const WuBuConfig *cfg, char *err_buf, size_t err_c
 int      wubu_grow_width(WuBuModel *m, uint32_t target_d);
 int      wubu_grow_depth(WuBuModel *m, uint32_t add_layers);
 uint64_t wubu_fnv1a_file(const char *path, size_t *out_len);
+
+
+/* Wave 5B: SwiGLU 8/3 fan-out helper (W2500-0258), Patch Pooling & Telemetry (W2500-1001, 1012, 1014, 1020, 1028),
+ * & Streaming 512K-token Generation */
+typedef struct {
+    size_t   n_patches;
+    size_t   total_bytes;
+    double   mean_len;
+    uint32_t min_len;
+    uint32_t max_len;
+    double   compression_ratio;
+    uint32_t len_hist[WUBU_MODEL_MAX_PATCH_SIZE + 1u];
+} WuBuPatchStats;
+
+uint32_t wubu_swiglu_fanout(uint32_t d_model, uint32_t align);
+size_t   wubu_detect_entropy_patch_boundaries(const uint8_t *tokens, size_t T,
+                                              double ent_thresh, uint32_t min_len, uint32_t max_len,
+                                              uint8_t *out_boundaries);
+void     wubu_patch_pool_mean(const float *byte_embs, size_t patch_len, size_t d_model, float *out);
+void     wubu_patch_pool_max(const float *byte_embs, size_t patch_len, size_t d_model, float *out);
+void     wubu_patch_compute_stats(const uint8_t *boundaries, size_t T, WuBuPatchStats *out);
+int      wubu_patch_format_hist(const WuBuPatchStats *st, char *buf, size_t cap);
+
+/* Streaming O(1)-output-RAM generation supporting up to 524,288 tokens (--max-gen) */
+typedef void (*WuBuTokenEmitFn)(uint8_t tok, void *user_ctx);
+int wubu_generate_stream(const WuBuModel *m,
+                         const char *prompt,
+                         uint32_t max_new_tokens,
+                         double temperature,
+                         double top_p,
+                         uint64_t seed,
+                         WuBuTokenEmitFn emit_fn,
+                         void *user_ctx,
+                         uint32_t *out_generated,
+                         double *out_tok_per_sec);
 
 #endif /* WUBU_MODEL_H */

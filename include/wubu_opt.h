@@ -110,4 +110,16 @@ void wubu_muon_io_scale(float *update, size_t rows, size_t cols, double max_row_
 int wubu_newton_schulz_gram(float *G, size_t rows, size_t cols,
                             int steps, double a, double b, double c, double eps);
 
+
+/* Wave 5B optimizer & Newton-Schulz stability primitives (W2500-0501, 0504, 0506, 0510, 0513, 0517, 0522) */
+int    wubu_ns_steps_for_aspect(size_t rows, size_t cols);
+int    wubu_ns_gram_f64_accum(const float *A, size_t rows, size_t cols,
+                              bool gram_right, float *out_gram);
+int    wubu_ns_orient_gram_f64(const float *A, size_t rows, size_t cols,
+                               bool *out_gram_right, float *out_gram);
+int    wubu_newton_schulz_quintic_auto(float *G, size_t rows, size_t cols, double eps);
+void   wubu_muon_pre_ns_decay(float *param, size_t n, double lr, double wd);
+double wubu_contra_muon_project(float *grad, const float *mom, size_t n, double beta_contra);
+double wubu_spectral_norm_power_iter(const float *W, size_t rows, size_t cols, int iters);
+
 #endif /* WUBU_OPT_H */

@@ -517,3 +517,154 @@ void wubu_muon_io_scale(float *update, size_t rows, size_t cols, double max_row_
         }
     }
 }
+
+/* ============================================================================
+ * Wave 5B: Optimizer & Newton-Schulz Stability (W2500-0501..0522)
+ * ========================================================================== */
+
+/* W2500-0506: Choose Newton-Schulz step count from matrix aspect ratio */
+int wubu_ns_steps_for_aspect(size_t rows, size_t cols)
+{
+    if (rows == 0u || cols == 0u) return 5;
+    size_t hi = (rows > cols) ? rows : cols;
+    size_t lo = (rows < cols) ? rows : cols;
+    double ratio = (double)hi / (double)lo;
+    if (ratio <= 1.25) return 4;
+    if (ratio <= 3.0)  return 5;
+    return 6;
+}
+
+/* W2500-0522: Accumulate Newton-Schulz Gram product in float64 then cast to float */
+int wubu_ns_gram_f64_accum(const float *A, size_t rows, size_t cols,
+                           bool gram_right, float *out_gram)
+{
+    if (!A || !out_gram || rows == 0u || cols == 0u) return -1;
+    if (gram_right) {
+        /* G = A^T A  [cols x cols] */
+        for (size_t i = 0; i < cols; i++) {
+            for (size_t j = i; j < cols; j++) {
+                double acc = 0.0;
+                for (size_t r = 0; r < rows; r++) {
+                    acc += (double)A[r * cols + i] * (double)A[r * cols + j];
+                }
+                float val = (float)acc;
+                out_gram[i * cols + j] = val;
+                out_gram[j * cols + i] = val;
+            }
+        }
+    } else {
+        /* G = A A^T  [rows x rows] */
+        for (size_t i = 0; i < rows; i++) {
+            const float *ri = A + i * cols;
+            for (size_t j = i; j < rows; j++) {
+                const float *rj = A + j * cols;
+                double acc = 0.0;
+                for (size_t k = 0; k < cols; k++) {
+                    acc += (double)ri[k] * (double)rj[k];
+                }
+                float val = (float)acc;
+                out_gram[i * rows + j] = val;
+                out_gram[j * rows + i] = val;
+            }
+        }
+    }
+    return 0;
+}
+
+/* W2500-0504: Transpose-aware orientation picking smaller min(rows, cols)^2 Gram */
+int wubu_ns_orient_gram_f64(const float *A, size_t rows, size_t cols,
+                            bool *out_gram_right, float *out_gram)
+{
+    if (!A || !out_gram || rows == 0u || cols == 0u) return -1;
+    bool right = (cols < rows);
+    if (out_gram_right) *out_gram_right = right;
+    return wubu_ns_gram_f64_accum(A, rows, cols, right, out_gram);
+}
+
+/* W2500-0501: Quintic 5-step (aspect-aware) Newton-Schulz polar iteration helper */
+int wubu_newton_schulz_quintic_auto(float *G, size_t rows, size_t cols, double eps)
+{
+    if (!G || rows == 0u || cols == 0u) return -1;
+    int steps = wubu_ns_steps_for_aspect(rows, cols);
+    return wubu_newton_schulz_gram(G, rows, cols, steps, 3.4445, -4.7750, 2.0315, eps);
+}
+
+/* W2500-0510: Decoupled weight decay applied to Muon parameters before NS step */
+void wubu_muon_pre_ns_decay(float *param, size_t n, double lr, double wd)
+{
+    if (!param || n == 0u || lr <= 0.0 || wd <= 0.0) return;
+    double factor = 1.0 - lr * wd;
+    if (factor < 0.0) factor = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        param[i] = (float)((double)param[i] * factor);
+    }
+}
+
+/* W2500-0513: Contra-Muon subtraction of component parallel to momentum (leaves orthogonal) */
+double wubu_contra_muon_project(float *grad, const float *mom, size_t n, double beta_contra)
+{
+    if (!grad || !mom || n == 0u) return 0.0;
+    double b = (beta_contra < 0.0) ? 0.0 : (beta_contra > 1.0 ? 1.0 : beta_contra);
+    double dot = 0.0, m2 = 0.0, g2 = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        double g = (double)grad[i], m = (double)mom[i];
+        dot += g * m;
+        m2  += m * m;
+        g2  += g * g;
+    }
+    if (m2 < 1e-18 || g2 < 1e-18) return 0.0;
+    double coef = b * (dot / m2);
+    for (size_t i = 0; i < n; i++) {
+        grad[i] = (float)((double)grad[i] - coef * (double)mom[i]);
+    }
+    return dot / sqrt(m2 * g2);
+}
+
+/* W2500-0517: Power-iteration estimate of per-matrix spectral norm for Muon LR scaling */
+double wubu_spectral_norm_power_iter(const float *W, size_t rows, size_t cols, int iters)
+{
+    if (!W || rows == 0u || cols == 0u) return 0.0;
+    int n_it = (iters > 0) ? iters : 6;
+    double *u = (double *)malloc(rows * sizeof(double));
+    double *v = (double *)malloc(cols * sizeof(double));
+    if (!u || !v) { free(u); free(v); return 0.0; }
+
+    /* Deterministic non-degenerate init */
+    double vn = 0.0;
+    for (size_t j = 0; j < cols; j++) {
+        v[j] = 1.0 / (double)(j + 1u);
+        vn += v[j] * v[j];
+    }
+    vn = sqrt(vn);
+    if (vn > 0.0) for (size_t j = 0; j < cols; j++) v[j] /= vn;
+
+    double sigma = 0.0;
+    for (int it = 0; it < n_it; it++) {
+        double un = 0.0;
+        for (size_t r = 0; r < rows; r++) {
+            double acc = 0.0;
+            const float *wr = W + r * cols;
+            for (size_t c = 0; c < cols; c++) acc += (double)wr[c] * v[c];
+            u[r] = acc;
+            un += acc * acc;
+        }
+        sigma = sqrt(un);
+        if (sigma < 1e-18) break;
+        for (size_t r = 0; r < rows; r++) u[r] /= sigma;
+
+        double vnorm = 0.0;
+        for (size_t c = 0; c < cols; c++) {
+            double acc = 0.0;
+            for (size_t r = 0; r < rows; r++) acc += (double)W[r * cols + c] * u[r];
+            v[c] = acc;
+            vnorm += acc * acc;
+        }
+        vnorm = sqrt(vnorm);
+        if (vnorm < 1e-18) break;
+        for (size_t c = 0; c < cols; c++) v[c] /= vnorm;
+        sigma = vnorm;
+    }
+    free(u);
+    free(v);
+    return sigma;
+}

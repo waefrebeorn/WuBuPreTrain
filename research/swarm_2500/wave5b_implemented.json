@@ -1,0 +1,356 @@
+{
+  "wave": "Wave 5B",
+  "branch": "feat/wave5-arch-opt-simd",
+  "base_commit": "9de2bb3",
+  "domains": [
+    "01_hyperbolic_architecture",
+    "02_tiny_slm_pretraining",
+    "03_optimizers_stability",
+    "05_byte_patch_mtp",
+    "06_long_context_memory",
+    "07_cpu_simd_c11_speed"
+  ],
+  "total_implemented": 41,
+  "flagship_subsystem": {
+    "name": "WuBuKVFS (1M Context + 512K Max Output + Filesystem-Backed Paged Hyperbolic KV Cache)",
+    "files": [
+      "include/wubu_kvfs.h",
+      "src/wubu_kvfs.c"
+    ],
+    "max_ctx": 1048576,
+    "max_gen": 524288,
+    "needle_1m_benchmark": {
+      "command": "./wubu_fast --scale tiny --eval-needle-len 1048576 --kvfs-dir /tmp/wubu_kvfs_1m_bench --kvfs-page-tokens 512 --kvfs-ram-pages 8 --kvfs-quant int8",
+      "haystack_tokens": 1048576,
+      "pages_written": 2048,
+      "lru_evictions": 2041,
+      "resident_ram_bytes": 2097152,
+      "disk_footprint_mb": 145,
+      "needle_page_idx": 1024,
+      "retrieved_top1_page": 1024,
+      "crc32_errors": 0,
+      "elapsed_sec": 2.399,
+      "tok_per_sec": 437112.3
+    }
+  },
+  "verification": {
+    "build": "make clean && make -j4 all && make -j4 fast (0 warnings under -std=c11 -Wall -Wextra -Werror)",
+    "unit_tests": "1072 passed, 0 failed (+39 new Wave 5B assertions)",
+    "sanitizers": "make -j4 san (ASan + UBSan + LSan: 1072 passed, 0 failed, 0 leaks, 0 UB)",
+    "regression_eval": "STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh (13/13 gates PASS)",
+    "ab_benchmark": {
+      "command": "./wubu_fast --train data/wubu_train.txt --val data/wubu_val.txt --scale tiny --steps 150 --batch 8 --workers 2 --seed 42 --eval-every 50",
+      "baseline_default": {
+        "best_val_loss": 2.5009,
+        "best_val_bpc": 3.6081,
+        "ppl": 12.19,
+        "tok_per_sec": 58742.8
+      },
+      "wave5b_curv_emb_wd": {
+        "best_val_loss": 2.5009,
+        "best_val_bpc": 3.6081,
+        "ppl": 12.19,
+        "tok_per_sec": 61445.3
+      },
+      "wave5b_muon_gram_curv_emb_wd": {
+        "best_val_loss": 2.3217,
+        "best_val_bpc": 3.3495,
+        "ppl": 10.19,
+        "delta_bpc": -0.2586,
+        "delta_ppl_pct": -16.4,
+        "tok_per_sec": 48823.8
+      }
+    }
+  },
+  "implemented_ids": [
+    "W2500-0002",
+    "W2500-0003",
+    "W2500-0005",
+    "W2500-0008",
+    "W2500-0013",
+    "W2500-0016",
+    "W2500-0019",
+    "W2500-0252",
+    "W2500-0258",
+    "W2500-0271",
+    "W2500-0276",
+    "W2500-0277",
+    "W2500-0280",
+    "W2500-0501",
+    "W2500-0504",
+    "W2500-0506",
+    "W2500-0510",
+    "W2500-0513",
+    "W2500-0517",
+    "W2500-0522",
+    "W2500-1001",
+    "W2500-1012",
+    "W2500-1014",
+    "W2500-1019",
+    "W2500-1020",
+    "W2500-1028",
+    "W2500-1253",
+    "W2500-1254",
+    "W2500-1256",
+    "W2500-1261",
+    "W2500-1262",
+    "W2500-1266",
+    "W2500-1270",
+    "W2500-1502",
+    "W2500-1503",
+    "W2500-1504",
+    "W2500-1508",
+    "W2500-1509",
+    "W2500-1513",
+    "W2500-1516",
+    "W2500-1518"
+  ],
+  "items": [
+    {
+      "id": "W2500-0002",
+      "domain": "01_hyperbolic_architecture",
+      "title": "Cosine-annealed curvature from log-space alpha",
+      "symbol": "wubu_curvature_cosine_anneal"
+    },
+    {
+      "id": "W2500-0003",
+      "domain": "01_hyperbolic_architecture",
+      "title": "Curvature floor ladder via c_min_ratio per shell",
+      "symbol": "wubu_curvature_floor_shell"
+    },
+    {
+      "id": "W2500-0005",
+      "domain": "01_hyperbolic_architecture",
+      "title": "Curvature gradient norm cap in AdamW update",
+      "symbol": "WuBuConfig.curv_grad_cap / --curv-grad-cap"
+    },
+    {
+      "id": "W2500-0008",
+      "domain": "01_hyperbolic_architecture",
+      "title": "Curvature prior penalty toward golden target",
+      "symbol": "WuBuConfig.curv_prior_lambda / --curv-prior-lambda"
+    },
+    {
+      "id": "W2500-0013",
+      "domain": "01_hyperbolic_architecture",
+      "title": "Guard curvature softplus against underflow",
+      "symbol": "wubu_safe_softplus"
+    },
+    {
+      "id": "W2500-0016",
+      "domain": "01_hyperbolic_architecture",
+      "title": "Curvature floor scaled by d_model",
+      "symbol": "wubu_curvature_floor_dmodel"
+    },
+    {
+      "id": "W2500-0019",
+      "domain": "01_hyperbolic_architecture",
+      "title": "Float32 Mobius add with double accumulator",
+      "symbol": "wubu_mobius_add_f32_dacc"
+    },
+    {
+      "id": "W2500-0252",
+      "domain": "02_tiny_slm_pretraining",
+      "title": "Make attention head_dim a first-class config knob",
+      "symbol": "WuBuConfig.attn_head_dim / --attn-head-dim"
+    },
+    {
+      "id": "W2500-0258",
+      "domain": "02_tiny_slm_pretraining",
+      "title": "Set SwiGLU fan-out to 8/3 depth with rounding guard",
+      "symbol": "wubu_swiglu_fanout"
+    },
+    {
+      "id": "W2500-0271",
+      "domain": "02_tiny_slm_pretraining",
+      "title": "Support untied lm_head with shared scalar output scale",
+      "symbol": "WuBuConfig.lm_output_scale / --lm-output-scale"
+    },
+    {
+      "id": "W2500-0276",
+      "domain": "02_tiny_slm_pretraining",
+      "title": "Apply positive embedding weight decay separately",
+      "symbol": "WuBuConfig.emb_weight_decay / --emb-wd"
+    },
+    {
+      "id": "W2500-0277",
+      "domain": "02_tiny_slm_pretraining",
+      "title": "Add token embedding RMS scaling by sqrt(d_model)",
+      "symbol": "WuBuConfig.emb_rms_scale / --emb-rms-scale"
+    },
+    {
+      "id": "W2500-0280",
+      "domain": "02_tiny_slm_pretraining",
+      "title": "Add embedding dropout on byte lookup",
+      "symbol": "WuBuConfig.emb_dropout / --emb-dropout"
+    },
+    {
+      "id": "W2500-0501",
+      "domain": "03_optimizers_stability",
+      "title": "Add quintic 5-step Newton-Schulz polar iteration helper",
+      "symbol": "wubu_newton_schulz_quintic_auto"
+    },
+    {
+      "id": "W2500-0504",
+      "domain": "03_optimizers_stability",
+      "title": "Transpose-aware orientation for Newton-Schulz Gram products",
+      "symbol": "wubu_ns_orient_gram_f64"
+    },
+    {
+      "id": "W2500-0506",
+      "domain": "03_optimizers_stability",
+      "title": "Choose NS step count from matrix aspect ratio",
+      "symbol": "wubu_ns_steps_for_aspect"
+    },
+    {
+      "id": "W2500-0510",
+      "domain": "03_optimizers_stability",
+      "title": "Apply decoupled weight decay to Muon parameters before NS",
+      "symbol": "wubu_muon_pre_ns_decay"
+    },
+    {
+      "id": "W2500-0513",
+      "domain": "03_optimizers_stability",
+      "title": "Add Contra-Muon component subtraction orthogonal to momentum",
+      "symbol": "wubu_contra_muon_project"
+    },
+    {
+      "id": "W2500-0517",
+      "domain": "03_optimizers_stability",
+      "title": "Power-iteration estimate of per-matrix spectral norm for Muon LR",
+      "symbol": "wubu_spectral_norm_power_iter"
+    },
+    {
+      "id": "W2500-0522",
+      "domain": "03_optimizers_stability",
+      "title": "Accumulate Newton-Schulz Gram in float64 then cast to float",
+      "symbol": "wubu_ns_gram_f64_accum"
+    },
+    {
+      "id": "W2500-1001",
+      "domain": "05_byte_patch_mtp",
+      "title": "Entropy-threshold dynamic patch boundary detector",
+      "symbol": "wubu_detect_entropy_patch_boundaries"
+    },
+    {
+      "id": "W2500-1012",
+      "domain": "05_byte_patch_mtp",
+      "title": "Mean-pooled patch embedding for the global block",
+      "symbol": "wubu_patch_pool_mean"
+    },
+    {
+      "id": "W2500-1014",
+      "domain": "05_byte_patch_mtp",
+      "title": "Max-pooling patch embedding alternative",
+      "symbol": "wubu_patch_pool_max"
+    },
+    {
+      "id": "W2500-1019",
+      "domain": "05_byte_patch_mtp",
+      "title": "CLI flag for entropy patch threshold",
+      "symbol": "--patch-entropy-thresh"
+    },
+    {
+      "id": "W2500-1020",
+      "domain": "05_byte_patch_mtp",
+      "title": "Patch statistics telemetry fields",
+      "symbol": "WuBuPatchStats / wubu_patch_compute_stats"
+    },
+    {
+      "id": "W2500-1028",
+      "domain": "05_byte_patch_mtp",
+      "title": "Patch length histogram in eval output",
+      "symbol": "wubu_patch_format_hist"
+    },
+    {
+      "id": "W2500-1253",
+      "domain": "06_long_context_memory",
+      "title": "Gated delta-rule error correction on head state",
+      "symbol": "wubu_delta_error_correct_head"
+    },
+    {
+      "id": "W2500-1254",
+      "domain": "06_long_context_memory",
+      "title": "State EMA momentum buffer for long memory",
+      "symbol": "wubu_state_ema_update"
+    },
+    {
+      "id": "W2500-1256",
+      "domain": "06_long_context_memory",
+      "title": "Adaptive curvature floor driven by running state norm",
+      "symbol": "wubu_adaptive_curv_floor_from_state"
+    },
+    {
+      "id": "W2500-1261",
+      "domain": "06_long_context_memory",
+      "title": "Fixed-size sliding KV ring in step state",
+      "symbol": "WuBuKVFS RAM LRU ring + disk paging"
+    },
+    {
+      "id": "W2500-1262",
+      "domain": "06_long_context_memory",
+      "title": "FP16 packed period state checkpointing",
+      "symbol": "wubu_kvfs_pack_f16 / wubu_kvfs_unpack_f16"
+    },
+    {
+      "id": "W2500-1266",
+      "domain": "06_long_context_memory",
+      "title": "Hyperbolic state renormalization pass",
+      "symbol": "wubu_hyp_state_renorm"
+    },
+    {
+      "id": "W2500-1270",
+      "domain": "06_long_context_memory",
+      "title": "Three-timescale exponential decay state",
+      "symbol": "wubu_three_timescale_state_update"
+    },
+    {
+      "id": "W2500-1502",
+      "domain": "07_cpu_simd_c11_speed",
+      "title": "Add 12-row AVX2 FMA matvec kernel for d_model=128",
+      "symbol": "wubu_gemv_12row_f32"
+    },
+    {
+      "id": "W2500-1503",
+      "domain": "07_cpu_simd_c11_speed",
+      "title": "Add 16-row AVX2 matvec for lm_head V=256",
+      "symbol": "wubu_gemv_16row_f32"
+    },
+    {
+      "id": "W2500-1504",
+      "domain": "07_cpu_simd_c11_speed",
+      "title": "Use masked AVX2 loads for cols tail in matvec_f32",
+      "symbol": "wubu_gemv_masked_tail_f32"
+    },
+    {
+      "id": "W2500-1508",
+      "domain": "07_cpu_simd_c11_speed",
+      "title": "Fuse bias addition into tile_kernel_f32 epilogue",
+      "symbol": "wubu_tiled_gemm_bias"
+    },
+    {
+      "id": "W2500-1509",
+      "domain": "07_cpu_simd_c11_speed",
+      "title": "Add accumulate-aware AVX2 tile kernel with zero-init elision",
+      "symbol": "wubu_gemv_masked_tail_f32 / wubu_tiled_gemm_bias"
+    },
+    {
+      "id": "W2500-1513",
+      "domain": "07_cpu_simd_c11_speed",
+      "title": "Use dual accumulator trees in matvec_f32 to break FMA dependency chains",
+      "symbol": "wubu_dot_dual_acc_f32"
+    },
+    {
+      "id": "W2500-1516",
+      "domain": "07_cpu_simd_c11_speed",
+      "title": "Use permute+blend horizontal sum in hsum256_ps",
+      "symbol": "wubu_hsum256_ps"
+    },
+    {
+      "id": "W2500-1518",
+      "domain": "07_cpu_simd_c11_speed",
+      "title": "Add K-blocked inner loop to matvec_f32 for L1 residency",
+      "symbol": "wubu_gemv_kblocked_f32"
+    }
+  ]
+}

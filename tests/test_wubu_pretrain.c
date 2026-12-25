@@ -8,6 +8,7 @@
 #include "wubu_bench.h"
 #include "wubu_model.h"
 #include "wubu_omni.h"
+#include "wubu_kvfs.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -4605,6 +4606,339 @@ static void test_wave4c_infra(void)
     }
 }
 
+
+/* ============================================================================
+ * Wave 5B Tests: WuBuKVFS (65,536+ paged tokens, CRC32, mmap/pread, FP16/INT8,
+ * hyperbolic landmark retrieval, 1M-ctx / 512K-gen) + 41 W2500-xxxx Upgrades
+ * ========================================================================== */
+static void test_stream_emit_cb(uint8_t tok, void *ctx)
+{
+    struct { uint8_t buf[64]; size_t len; } *cap = ctx;
+    if (cap->len < sizeof(cap->buf)) cap->buf[cap->len++] = tok;
+}
+
+static void test_wave5b_core_and_kvfs(void)
+{
+    printf("\n--- Wave 5B: WuBuKVFS (1M ctx / 512K gen) + 41 W2500 Core/Opt/SIMD Tests ---\n");
+
+    /* 1. WuBuKVFS: 65,536 paged tokens with bounded RAM (ram_page_budget=4), INT8/FP16/F32,
+     *    exact disk persist/evict/reload, CRC32 integrity, and hyperbolic landmark top-1 retrieval */
+    {
+        const char *kdir = "/tmp/wubu_test_kvfs_65k";
+        WuBuKVFSConfig kcfg;
+        wubu_kvfs_default_config(&kcfg, 1u, 16u);
+        snprintf(kcfg.dir_path, sizeof(kcfg.dir_path), "%s", kdir);
+        kcfg.max_ctx         = WUBU_KVFS_MAX_CTX_LIMIT;
+        kcfg.max_gen         = WUBU_KVFS_MAX_GEN_LIMIT;
+        kcfg.page_tokens     = 256u;
+        kcfg.ram_page_budget = 4u;
+        kcfg.quant_mode      = WUBU_KVFS_QUANT_FP16;
+        kcfg.curvature       = 0.12;
+        kcfg.use_mmap        = true;
+
+        WuBuKVFS fs;
+        CHECK(wubu_kvfs_open(&fs, &kcfg) == 0, "WuBuKVFS open 1M-ctx directory ok");
+
+        float k_vec[16], v_vec[16], q_needle[16];
+        const uint32_t total_toks = 65536u;
+        const uint32_t needle_page = 128u; /* pos 32768..33023 */
+        for (int j = 0; j < 16; j++) q_needle[j] = (j == 0) ? 0.65f : ((j == 5) ? -0.55f : 0.02f);
+
+        int app_ok = 1;
+        for (uint32_t t = 0; t < total_toks; t++) {
+            uint32_t p = t / 256u;
+            if (p == needle_page) {
+                memcpy(k_vec, q_needle, sizeof(k_vec));
+                for (int j = 0; j < 16; j++) v_vec[j] = 0.25f * (float)(j + 1);
+            } else {
+                for (int j = 0; j < 16; j++) {
+                    k_vec[j] = 0.04f * sinf((float)(t + (uint32_t)j * 7u));
+                    v_vec[j] = 0.03f * cosf((float)(t + (uint32_t)j * 3u));
+                }
+            }
+            if (wubu_kvfs_append_token(&fs, 0u, k_vec, v_vec, NULL) != 0) { app_ok = 0; break; }
+        }
+        CHECK(app_ok == 1, "WuBuKVFS appended 65,536 tokens across 256 binary page files");
+        CHECK(wubu_kvfs_flush(&fs) == 0, "WuBuKVFS flush ok");
+
+        WuBuKVFSStats st;
+        wubu_kvfs_stats(&fs, &st);
+        CHECK(st.total_tokens_appended == 65536u && st.pages_written >= 256u && st.evictions >= 250u,
+              "WuBuKVFS bounded RAM LRU evicted pages cleanly (pages=%llu evict=%llu ram=%zu B)",
+              (unsigned long long)st.pages_written, (unsigned long long)st.evictions, st.resident_ram_bytes);
+        CHECK(st.resident_ram_bytes <= 4u * 2u * 256u * 16u * sizeof(float),
+              "WuBuKVFS resident RAM strictly bounded by ram_page_budget=4 (%zu B)", st.resident_ram_bytes);
+
+        /* Hyperbolic Poincare landmark top-k retrieval */
+        uint32_t top_p[4] = {0};
+        float top_d[4] = {0};
+        int got = wubu_kvfs_retrieve_topk_pages(&fs, 0u, q_needle, 4u, top_p, top_d);
+        CHECK(got == 4 && top_p[0] == needle_page && top_d[0] < top_d[1],
+              "WuBuKVFS Poincare landmark retrieval found exact needle page %u as top-1 (got=%u, d0=%.4f < d1=%.4f)",
+              needle_page, top_p[0], top_d[0], top_d[1]);
+
+        /* Reload evicted needle page from disk via mmap + verify CRC32 + FP16 round-trip accuracy */
+        float *rk = (float *)calloc(256u * 16u, sizeof(float));
+        float *rv = (float *)calloc(256u * 16u, sizeof(float));
+        uint32_t rcnt = 0u;
+        CHECK(wubu_kvfs_read_page(&fs, 0u, needle_page, rk, rv, &rcnt) == 0 && rcnt == 256u,
+              "WuBuKVFS mmap reload of evicted needle page ok (count=%u)", rcnt);
+        float max_err = 0.0f;
+        for (int j = 0; j < 16; j++) {
+            float e = fabsf(rk[j] - q_needle[j]);
+            if (e > max_err) max_err = e;
+        }
+        CHECK(max_err < 1e-2f, "WuBuKVFS FP16 reload accuracy < 1e-2 (max_err=%.5f)", max_err);
+        wubu_kvfs_stats(&fs, &st);
+        CHECK(st.crc_errors == 0u && st.disk_reads >= 1u, "WuBuKVFS CRC32 integrity 100%% clean");
+        free(rk);
+        free(rv);
+        wubu_kvfs_close(&fs);
+
+        /* Clean up temp page files */
+        for (uint32_t p = 0; p < 256u; p++) {
+            char fp[576];
+            snprintf(fp, sizeof(fp), "%s/kvpage_L%03u_P%08u.wkv", kdir, 0u, p);
+            remove(fp);
+        }
+        remove(kdir);
+    }
+
+    /* 2. WuBuKVFS 1M-config validation, dynamic YaRN/NTK RoPE, & streaming 512K-cap generation */
+    {
+        WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
+        cfg.max_ctx = WUBU_KVFS_MAX_CTX_LIMIT;
+        cfg.max_gen = WUBU_KVFS_MAX_GEN_LIMIT;
+        cfg.attn_head_dim = 8u; /* W2500-0252 */
+        char err[128] = {0};
+        CHECK(wubu_validate_config(&cfg, err, sizeof(err)) == 0,
+              "WuBuConfig validates 1M max_ctx + 512K max_gen + attn_head_dim (%s)", err);
+
+        WuBuModel m;
+        CHECK(wubu_init(&m, &cfg, 42ULL) == 0, "WuBuModel init with 1M max_ctx config ok");
+
+        /* Streaming generation parity vs wubu_generate */
+        char gen_buf[64] = {0};
+        double tps1 = 0.0, tps2 = 0.0;
+        CHECK(wubu_generate(&m, "Hi", 12, 0.0, 1.0, 7ULL, gen_buf, sizeof(gen_buf), &tps1) == 0,
+              "wubu_generate greedy baseline ok");
+        struct { uint8_t buf[64]; size_t len; } cap;
+        memset(&cap, 0, sizeof(cap));
+        uint32_t n_gen = 0u;
+        CHECK(wubu_generate_stream(&m, "Hi", 12u, 0.0, 1.0, 7ULL, test_stream_emit_cb, &cap, &n_gen, &tps2) == 0
+              && n_gen == 12u && memcmp(cap.buf, gen_buf + 2, 12u) == 0,
+              "wubu_generate_stream exact token-for-token parity with wubu_generate");
+
+        /* Streaming needle harness (16,384 tokens in unit test for sub-second san speed) */
+        WuBuKVFSNeedleReport rep;
+        const char *ndir = "/tmp/wubu_test_kvfs_needle";
+        CHECK(wubu_kvfs_eval_needle(&m, ndir, "WuBu-Key: 948271", 16384u, 256u, 4u,
+                                    WUBU_KVFS_QUANT_INT8, &rep) == 0
+              && rep.needle_page_hit_topk && rep.crc_all_valid,
+              "wubu_kvfs_eval_needle 16K streaming INT8 hit=%d crc=%d top1=%u (exp=%u)",
+              rep.needle_page_hit_topk ? 1 : 0, rep.crc_all_valid ? 1 : 0,
+              rep.retrieved_top1_page, rep.needle_page_idx);
+        for (uint32_t p = 0; p < 64u; p++) {
+            char fp[576];
+            snprintf(fp, sizeof(fp), "%s/kvpage_L%03u_P%08u.wkv", ndir, 0u, p);
+            remove(fp);
+        }
+        remove(ndir);
+        wubu_free(&m);
+    }
+
+    /* 3. Domain 01 Hyperbolic Architecture (W2500-0002, 0003, 0005, 0008, 0013, 0016, 0019) */
+    {
+        CHECK(wubu_safe_softplus(-100.0) > 0.0 && isfinite(wubu_safe_softplus(100.0)),
+              "W2500-0013 safe softplus underflow/overflow guard ok");
+        double c0 = wubu_curvature_cosine_anneal(0.0, -2.0, 0.0, 0.05);
+        double c1 = wubu_curvature_cosine_anneal(0.0, -2.0, 1.0, 0.05);
+        CHECK(c0 > c1 && c1 > 0.05, "W2500-0002 cosine-annealed curvature monotonic (%.4f -> %.4f)", c0, c1);
+        double sh0 = wubu_curvature_floor_shell(0.05, 1.6180339887, 0u);
+        double sh2 = wubu_curvature_floor_shell(0.05, 1.6180339887, 2u);
+        CHECK(sh2 > sh0 * 2.5, "W2500-0003 per-shell curvature floor ladder ok (%.4f -> %.4f)", sh0, sh2);
+        double cd1 = wubu_curvature_floor_dmodel(0.05, 64u, 64u);
+        double cd2 = wubu_curvature_floor_dmodel(0.05, 256u, 64u);
+        CHECK(fabs(cd2 - 0.5 * cd1) < 1e-9, "W2500-0016 d_model-scaled curvature floor ok");
+
+        float mx[4] = {0.2f, -0.1f, 0.05f, 0.15f};
+        float my[4] = {-0.1f, 0.25f, 0.1f, -0.05f};
+        float mo[4] = {0};
+        double dx[4] = {0.2, -0.1, 0.05, 0.15}, dy[4] = {-0.1, 0.25, 0.1, -0.05}, dout[4] = {0};
+        wubu_mobius_add_f32_dacc(0.5, mx, my, mo, 4u);
+        wubu_mobius_add(0.5, dx, dy, dout, 4u);
+        double m_err = 0.0;
+        for (int i = 0; i < 4; i++) {
+            double e = fabs((double)mo[i] - dout[i]);
+            if (e > m_err) m_err = e;
+        }
+        CHECK(m_err < 1e-6, "W2500-0019 float32 Mobius add with double accum parity (err=%.2e)", m_err);
+    }
+
+    /* 4. Domain 02 Tiny-SLM (W2500-0252, 0258, 0271, 0276, 0277, 0280) */
+    {
+        uint32_t ff = wubu_swiglu_fanout(128u, 32u);
+        CHECK(ff == 352u && (ff % 32u) == 0u, "W2500-0258 SwiGLU 8/3 fan-out rounding guard (128->%u)", ff);
+        WuBuConfig c2 = wubu_preset(WUBU_SCALE_TINY);
+        c2.emb_rms_scale = 1u;
+        c2.emb_dropout = 0.1f;
+        c2.emb_weight_decay = 0.01f;
+        c2.lm_output_scale = 0.9f;
+        c2.curv_grad_cap = 0.5f;
+        c2.curv_prior_lambda = 0.01f;
+        WuBuModel m2;
+        CHECK(wubu_init(&m2, &c2, 123ULL) == 0, "Domain 01/02 Wave 5B knobs init ok");
+        uint8_t sample_txt[128];
+        for (int i = 0; i < 128; i++) sample_txt[i] = (uint8_t)('a' + (i % 26));
+        WuBuTrainConfig tcfg;
+        memset(&tcfg, 0, sizeof(tcfg));
+        tcfg.steps = 3; tcfg.batch_size = 2; tcfg.num_workers = 1;
+        tcfg.lr_max = 1e-3; tcfg.grad_clip = 1.0; tcfg.seed = 42ULL;
+        CHECK(wubu_train(&m2, sample_txt, sizeof(sample_txt), NULL, 0, &tcfg, NULL) == 0
+              && isfinite(m2.last_train_loss),
+              "Domain 01/02 Wave 5B train step finite (loss=%.4f)", m2.last_train_loss);
+        wubu_free(&m2);
+    }
+
+    /* 5. Domain 03 Optimizers & Newton-Schulz (W2500-0501, 0504, 0506, 0510, 0513, 0517, 0522) */
+    {
+        CHECK(wubu_ns_steps_for_aspect(64u, 64u) == 4 && wubu_ns_steps_for_aspect(256u, 32u) == 6,
+              "W2500-0506 NS step count from aspect ratio ok");
+        float A[8 * 4];
+        for (int r = 0; r < 8; r++) for (int c = 0; c < 4; c++) A[r * 4 + c] = (r == c ? 1.2f : 0.0f) + 0.15f * sinf((float)(r * 7 + c * 13 + 1));
+        bool gram_right = false;
+        float G4[4 * 4];
+        CHECK(wubu_ns_orient_gram_f64(A, 8u, 4u, &gram_right, G4) == 0 && gram_right == true,
+              "W2500-0504/0522 transpose-aware float64 Gram orientation ok");
+        float A_copy[32];
+        memcpy(A_copy, A, sizeof(A));
+        CHECK(wubu_newton_schulz_quintic_auto(A_copy, 8u, 4u, 1e-7) == 0,
+              "W2500-0501 quintic NS auto polar iteration ok");
+        float G_orth[16];
+        wubu_ns_gram_f64_accum(A_copy, 8u, 4u, true, G_orth);
+        double orth_err = 0.0;
+        for (int i = 0; i < 4; i++) {
+            for (int j = 0; j < 4; j++) {
+                double e = fabs((double)G_orth[i * 4 + j] - (i == j ? 1.0 : 0.0));
+                if (e > orth_err) orth_err = e;
+            }
+        }
+        CHECK(orth_err < 0.30, "W2500-0501 polar orthogonality ||Q^T Q - I||=%.4f", orth_err);
+
+        float p_wd[4] = {1.0f, -2.0f, 3.0f, 4.0f};
+        wubu_muon_pre_ns_decay(p_wd, 4u, 0.1, 0.5);
+        CHECK(fabsf(p_wd[0] - 0.95f) < 1e-6f, "W2500-0510 pre-NS decoupled weight decay ok");
+
+        float g_cm[4] = {1.0f, 1.0f, 0.0f, 0.0f};
+        float m_cm[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+        double cos_gm = wubu_contra_muon_project(g_cm, m_cm, 4u, 1.0);
+        CHECK(fabsf(g_cm[0]) < 1e-5f && fabsf(g_cm[1] - 1.0f) < 1e-5f && cos_gm > 0.7,
+              "W2500-0513 Contra-Muon orthogonal projection ok (cos=%.3f)", cos_gm);
+
+        float W_diag[16] = {0};
+        W_diag[0] = 3.5f; W_diag[5] = 1.2f; W_diag[10] = 0.5f; W_diag[15] = 2.0f;
+        double s_est = wubu_spectral_norm_power_iter(W_diag, 4u, 4u, 12);
+        CHECK(fabs(s_est - 3.5) < 1e-3, "W2500-0517 power-iteration spectral norm ok (%.4f)", s_est);
+    }
+
+    /* 6. Domain 05 Byte-Patch Telemetry & Pooling (W2500-1001, 1012, 1014, 1019, 1020, 1028) */
+    {
+        const char *txt = "WuBu nested Poincare manifolds unify text audio image video!";
+        size_t T = strlen(txt);
+        uint8_t bnd[128] = {0};
+        size_t np = wubu_detect_entropy_patch_boundaries((const uint8_t *)txt, T, 4.5, 2u, 8u, bnd);
+        WuBuPatchStats pst;
+        wubu_patch_compute_stats(bnd, T, &pst);
+        char hbuf[128] = {0};
+        wubu_patch_format_hist(&pst, hbuf, sizeof(hbuf));
+        CHECK(np > 0u && pst.n_patches == np && pst.min_len >= 1u && pst.max_len <= 8u && strlen(hbuf) > 10u,
+              "W2500-1001/1020/1028 entropy patches + histogram ok (%s)", hbuf);
+
+        float pe[3 * 4] = {1,2,3,4, 5,0,1,2, 3,4,5,0};
+        float pmean[4] = {0}, pmax[4] = {0};
+        wubu_patch_pool_mean(pe, 3u, 4u, pmean);
+        wubu_patch_pool_max(pe, 3u, 4u, pmax);
+        CHECK(fabsf(pmean[0] - 3.0f) < 1e-6f && fabsf(pmax[0] - 5.0f) < 1e-6f && fabsf(pmax[2] - 5.0f) < 1e-6f,
+              "W2500-1012/1014 patch mean & max pooling ok");
+    }
+
+    /* 7. Domain 06 Long-Context Memory Primitives (W2500-1253, 1254, 1256, 1262, 1266, 1270) */
+    {
+        float S[4 * 4] = {0}, k[4] = {1,0,0,0}, v[4] = {2,3,4,5};
+        wubu_delta_error_correct_head(S, k, v, 4u, 4u, 0.9, 0.5);
+        CHECK(fabsf(S[0] - 1.0f) < 1e-5f && fabsf(S[3] - 2.5f) < 1e-5f,
+              "W2500-1253 gated delta-rule error correction ok");
+        float ema[4] = {0}, cur[4] = {2, 4, 6, 8};
+        wubu_state_ema_update(ema, cur, 4u, 0.5);
+        CHECK(fabsf(ema[0] - 1.0f) < 1e-6f && fabsf(ema[3] - 4.0f) < 1e-6f,
+              "W2500-1254 state EMA momentum buffer ok");
+        double cf = wubu_adaptive_curv_floor_from_state(0.05, 0.9, 0.5, 2.0);
+        CHECK(cf > 0.08, "W2500-1256 adaptive curvature floor from state norm ok (%.4f)", cf);
+
+        float st_big[4] = {3.0f, 3.0f, 3.0f, 3.0f};
+        double bn2 = wubu_hyp_state_renorm(st_big, 4u, 0.5, 0.9);
+        CHECK(bn2 <= 0.9001, "W2500-1266 hyperbolic state renorm interior guard ok (bn2=%.4f)", bn2);
+
+        float sf[2] = {0}, sm[2] = {0}, ss[2] = {0}, inp[2] = {1.0f, 2.0f};
+        wubu_three_timescale_state_update(sf, sm, ss, inp, 2u, 0.5, 0.9, 0.99);
+        CHECK(sf[0] > sm[0] && sm[0] > ss[0], "W2500-1270 three-timescale decay hierarchy ok");
+    }
+
+    /* 8. Domain 07 CPU SIMD C11 Kernels (W2500-1502, 1503, 1504, 1508, 1509, 1513, 1516, 1518) */
+    {
+        const size_t R = 256u, C = 131u; /* non-multiple-of-8 cols tests masked tail too */
+        float *W = (float *)malloc(R * C * sizeof(float));
+        float *x = (float *)malloc(C * sizeof(float));
+        float *y_ref = (float *)calloc(R, sizeof(float));
+        float *y_12  = (float *)calloc(R, sizeof(float));
+        float *y_16  = (float *)calloc(R, sizeof(float));
+        float *y_msk = (float *)calloc(R, sizeof(float));
+        float *y_kb  = (float *)calloc(R, sizeof(float));
+        for (size_t i = 0; i < R * C; i++) W[i] = 0.05f * sinf((float)(i % 97u));
+        for (size_t j = 0; j < C; j++) x[j] = 0.1f * cosf((float)j);
+        for (size_t r = 0; r < R; r++) {
+            double acc = 0.0;
+            for (size_t c = 0; c < C; c++) acc += (double)W[r * C + c] * (double)x[c];
+            y_ref[r] = (float)acc;
+        }
+        wubu_gemv_12row_f32(W, x, y_12, R, C, false);
+        wubu_gemv_16row_f32(W, x, y_16, R, C, false);
+        wubu_gemv_masked_tail_f32(W, x, y_msk, R, C, false);
+        wubu_gemv_kblocked_f32(W, x, y_kb, R, C, 64u, false);
+
+        float e12 = 0.0f, e16 = 0.0f, emsk = 0.0f, ekb = 0.0f;
+        for (size_t r = 0; r < R; r++) {
+            float d1 = fabsf(y_12[r]  - y_ref[r]); if (d1 > e12)  e12  = d1;
+            float d2 = fabsf(y_16[r]  - y_ref[r]); if (d2 > e16)  e16  = d2;
+            float d3 = fabsf(y_msk[r] - y_ref[r]); if (d3 > emsk) emsk = d3;
+            float d4 = fabsf(y_kb[r]  - y_ref[r]); if (d4 > ekb)  ekb  = d4;
+        }
+        CHECK(e12 < 1e-4f && e16 < 1e-4f && emsk < 1e-4f && ekb < 1e-4f,
+              "W2500-1502/1503/1504/1513/1516/1518 SIMD GEMV parity (e12=%.1e e16=%.1e emsk=%.1e ekb=%.1e)",
+              e12, e16, emsk, ekb);
+
+        /* W2500-1508/1509 fused bias epilogue in tiled GEMM */
+        float A2[4 * 8], B2[8 * 6], bias[6] = {1,2,3,4,5,6}, C2[4 * 6] = {0}, Cref[4 * 6] = {0};
+        for (int i = 0; i < 32; i++) A2[i] = 0.1f * (float)(i + 1);
+        for (int i = 0; i < 48; i++) B2[i] = 0.05f * (float)(i - 10);
+        WuBuTileConfig tcfg;
+        memset(&tcfg, 0, sizeof(tcfg));
+        tcfg.max_scratch_bytes = 65536u;
+        wubu_ref_gemm(4u, 6u, 8u, A2, false, B2, false, Cref, false);
+        for (int i = 0; i < 4; i++) for (int j = 0; j < 6; j++) Cref[i * 6 + j] += bias[j];
+        CHECK(wubu_tiled_gemm_bias(4u, 6u, 8u, A2, false, B2, false, bias, C2, false, &tcfg, NULL) == 0,
+              "W2500-1508/1509 tiled GEMM with fused bias ok");
+        float eb = 0.0f;
+        for (int i = 0; i < 24; i++) {
+            float d = fabsf(C2[i] - Cref[i]);
+            if (d > eb) eb = d;
+        }
+        CHECK(eb < 1e-4f, "W2500-1508/1509 fused bias GEMM parity (max_err=%.1e)", eb);
+
+        free(W); free(x); free(y_ref); free(y_12); free(y_16); free(y_msk); free(y_kb);
+    }
+}
+
 int main(void)
 {
     test_level0_register();
@@ -4631,6 +4965,7 @@ int main(void)
     test_wave4a_omni_zephyr_foundation();
     test_wave4b_core();
     test_wave4c_infra();
+    test_wave5b_core_and_kvfs();
 
     printf("\n=== WuBuPreTrain + WuBu Test Summary: %d passed, %d failed ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

@@ -1113,6 +1113,15 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.delta_decay_write_scale = 0u;
     c.attn_mix_gate = 0u;
     c.attn_hyp_evict = 0u;
+    c.max_ctx = 0u;
+    c.max_gen = 0u;
+    c.attn_head_dim = 0u;
+    c.lm_output_scale = 1.0f;
+    c.emb_weight_decay = 0.0f;
+    c.emb_rms_scale = 0u;
+    c.emb_dropout = 0.0f;
+    c.curv_grad_cap = 0.0f;
+    c.curv_prior_lambda = 0.0f;
     c.attn_window = 0u;
     c.attn_c_init = 0.1f;
     c.attn_c_min = 1e-3f;
@@ -3087,21 +3096,33 @@ static void rope_rotate_inplace(float *u, size_t T, size_t H, size_t DH,
                                 size_t pos_offset, float rope_base,
                                 float ctx_scale, float yarn_scale,
                                 uint32_t yarn_orig_ctx, uint32_t fallback_ctx,
-                                bool inverse)
+                                uint32_t max_ctx, bool inverse)
 {
     if (rope_base <= 0.0f || DH < 2u) return;
     double scale = (ctx_scale > 0.0f) ? (double)ctx_scale : 1.0;
-    const bool use_yarn = (yarn_scale > 1.0f);
-    const double ys = use_yarn ? (double)yarn_scale : 1.0;
     const double orig_ctx = (yarn_orig_ctx > 0u) ? (double)yarn_orig_ctx
                                                  : (double)(fallback_ctx > 0u ? fallback_ctx : 128u);
+    double dyn_s = (yarn_scale > 1.0f) ? (double)yarn_scale : 1.0;
+    /* Config-driven YaRN/NTK extension up to max_ctx (1,048,576) with exact seq/step parity */
+    if (max_ctx > 0u && (double)max_ctx > orig_ctx && orig_ctx > 0.0) {
+        double needed = (double)max_ctx / orig_ctx;
+        if (needed > dyn_s) dyn_s = needed;
+    }
+    const bool use_yarn = (dyn_s > 1.0);
+    const double ys = use_yarn ? dyn_s : 1.0;
     const double mscale = use_yarn ? (0.1 * log(ys) + 1.0) : 1.0;
     const double amp    = mscale;
     const double beta_fast = 32.0;
     const double beta_slow = 1.0;
+    /* NTK-aware base boost for ultra-long contexts (>4x orig_ctx, up to 1M) */
+    double eff_base = (double)rope_base;
+    if (use_yarn && ys > 4.0 && DH > 2u) {
+        double ntk_exp = (double)DH / (double)(DH - 2u);
+        eff_base = eff_base * pow(ys * 0.5, ntk_exp * 0.25);
+    }
 
     for (size_t j = 0; j < (DH / 2u); j++) {
-        double base_freq = pow((double)rope_base, -2.0 * (double)j / (double)DH);
+        double base_freq = pow(eff_base, -2.0 * (double)j / (double)DH);
         double freq = base_freq / scale;
         if (use_yarn) {
             double wavelength = WUBU_2PI / base_freq;
@@ -3373,6 +3394,18 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 double ss = 0.0;
                 for (size_t j = 0; j < D; j++) ss += (double)e[j] * (double)e[j];
                 invn = 1.0 / sqrt(ss + 1e-8);
+            } else if (m->cfg.emb_rms_scale != 0u) {
+                double ss = 0.0;
+                for (size_t j = 0; j < D; j++) ss += (double)e[j] * (double)e[j];
+                double rms = sqrt(ss / (double)D + 1e-8);
+                invn = sqrt((double)D) / rms;
+            }
+            if (grad_accum && m->cfg.emb_dropout > 0.0f && m->cfg.emb_dropout < 0.9f) {
+                uint64_t dh = ((uint64_t)m->step * 6364136223846793005ULL) ^ ((uint64_t)t * 1442695040888963407ULL) ^ (uint64_t)tokens[t];
+                dh ^= dh >> 33; dh *= 0xff51afd7ed558ccdULL; dh ^= dh >> 33;
+                double u01 = (double)(dh & 0xFFFFFFu) / (double)0x1000000u;
+                if (u01 < (double)m->cfg.emb_dropout) invn = 0.0;
+                else invn /= (1.0 - (double)m->cfg.emb_dropout);
             }
             if (bigr) {
                 uint32_t prev = (t > 0u) ? (uint32_t)tokens[t - 1u] : 0u;
@@ -3539,7 +3572,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             wubu_tiled_gemm(TB, D, D, xc_l, false, w_in, true, u_l, false, &tcfg, NULL);
         }
         rope_rotate_inplace(u_l, TB, H, DH, 0u, m->cfg.rope_base, m->cfg.ctx_scale,
-                            m->cfg.rope_yarn_scale, m->cfg.rope_yarn_orig_ctx, m->cfg.ctx_len, false);
+                            m->cfg.rope_yarn_scale, m->cfg.rope_yarn_orig_ctx, m->cfg.ctx_len, m->cfg.max_ctx, false);
         wubu_tiled_gemm(TB, D, D, xc_l, false, w_decay, true, a_l, false, &tcfg, NULL);
         for (size_t t = 0; t < TB; t++) {
             float *at = a_l + t * D;
@@ -4935,7 +4968,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         }
 
         rope_rotate_inplace(dt2, TB, H, DH, 0u, m->cfg.rope_base, m->cfg.ctx_scale,
-                            m->cfg.rope_yarn_scale, m->cfg.rope_yarn_orig_ctx, m->cfg.ctx_len, true);
+                            m->cfg.rope_yarn_scale, m->cfg.rope_yarn_orig_ctx, m->cfg.ctx_len, m->cfg.max_ctx, true);
         wubu_tiled_gemm(D, D, TB, dt2, true, xc_l, false, dw_tmp, false, &tcfg, NULL);
         accum_f32_to_f64(glp + m->lo_w_in, dw_tmp, D * D);
         wubu_tiled_gemm(D, D, TB, dt3, true, xc_l, false, dw_tmp, false, &tcfg, NULL);
@@ -5512,21 +5545,44 @@ static double apply_optimizer_update(WuBuModel *m, double *grad, WuBuHoloGrad *h
     double gnorm2 = wubu_grad_norm2_f64_simd(grad, m->n_params);
     double gnorm  = sqrt(gnorm2);
     if (!isfinite(step_loss) || !isfinite(gnorm)) {
-        return gnorm;
+            /* W2500-0276: Separate positive embedding weight decay */
+    if (m->cfg.emb_weight_decay > 0.0f && lr > 0.0) {
+        size_t emb_n = (size_t)m->cfg.vocab_size * (size_t)m->cfg.d_model;
+        double decay = 1.0 - lr * (double)m->cfg.emb_weight_decay;
+        if (decay < 0.0) decay = 0.0;
+        float *emb_p = m->params + m->off_emb;
+        for (size_t i = 0; i < emb_n; i++) {
+            emb_p[i] = (float)((double)emb_p[i] * decay);
+        }
+    }
+    return gnorm;
     }
 
     if (!m->cfg.euclidean_mode) {
         for (size_t l = 0; l < L_phys; l++) {
             size_t c_idx = m->off_layers + l * m->layer_stride + m->lo_alpha_c;
             if (holo_c) wubu_holo_add(&holo_c[l], grad[c_idx]);
+            /* W2500-0008: Golden curvature prior penalty toward c_golden_l */
+            if (m->cfg.curv_prior_lambda > 0.0f) {
+                double c_val = wubu_layer_curvature(m, (uint32_t)l);
+                double c_tgt = wubu_curvature_floor_shell((double)m->cfg.c_min_base * 2.0,
+                                                          (double)m->cfg.c_min_ratio, (uint32_t)l);
+                grad[c_idx] += (double)m->cfg.curv_prior_lambda * (c_val - c_tgt);
+            }
+            /* W2500-0005: Curvature gradient norm cap in AdamW update */
+            if (m->cfg.curv_grad_cap > 0.0f) {
+                double cap = (double)m->cfg.curv_grad_cap;
+                if (grad[c_idx] > cap) grad[c_idx] = cap;
+                else if (grad[c_idx] < -cap) grad[c_idx] = -cap;
+            }
             if (hclip_riem > 0.0) {
                 double c_val = wubu_layer_curvature(m, (uint32_t)l);
                 double origin_pt[1] = { 0.0 };
                 wubu_hclip_tangent(c_val, origin_pt, &grad[c_idx], 1, hclip_riem);
             }
         }
-        /* Recompute gnorm only if hclip modified curvature gradients */
-        if (hclip_riem > 0.0) {
+        /* Recompute gnorm if hclip / curvature prior / grad cap modified curvature gradients */
+        if (hclip_riem > 0.0 || m->cfg.curv_prior_lambda > 0.0f || m->cfg.curv_grad_cap > 0.0f) {
             gnorm2 = wubu_grad_norm2_f64_simd(grad, m->n_params);
             gnorm  = sqrt(gnorm2);
         }
@@ -7157,7 +7213,7 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
         }
         matvec_f32(w_in,    xc, u, D, D);
         rope_rotate_inplace(u, 1u, H, DH, st->pos, m->cfg.rope_base, m->cfg.ctx_scale,
-                            m->cfg.rope_yarn_scale, m->cfg.rope_yarn_orig_ctx, m->cfg.ctx_len, false);
+                            m->cfg.rope_yarn_scale, m->cfg.rope_yarn_orig_ctx, m->cfg.ctx_len, m->cfg.max_ctx, false);
         matvec_f32(w_decay, xc, a, D, D);
 
         if (euc) {
@@ -8947,6 +9003,18 @@ int wubu_validate_config(const WuBuConfig *cfg, char *err_buf, size_t err_cap)
         if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "d_ff must be >= 1");
         return -6;
     }
+    if (cfg->max_ctx > 1048576u) {
+        if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "max_ctx=%u exceeds 1048576", cfg->max_ctx);
+        return -7;
+    }
+    if (cfg->max_gen > 524288u) {
+        if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "max_gen=%u exceeds 524288", cfg->max_gen);
+        return -8;
+    }
+    if (cfg->attn_head_dim > 0u && (cfg->attn_head_dim < 2u || (cfg->attn_head_dim & 1u) != 0u)) {
+        if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "attn_head_dim=%u must be even >= 2", cfg->attn_head_dim);
+        return -9;
+    }
     if (err_buf && err_cap > 0) err_buf[0] = '\0';
     return 0;
 }
@@ -9139,5 +9207,194 @@ int wubu_grow_depth(WuBuModel *m, uint32_t add_layers)
 
     wubu_free(m);
     *m = grown;
+    return 0;
+}
+
+/* ============================================================================
+ * Wave 5B: SwiGLU Fan-Out (W2500-0258), Patch Pooling/Telemetry (W2500-1001..1028),
+ * & 512K-Token Streaming Generation (wubu_generate_stream)
+ * ========================================================================== */
+
+/* W2500-0258: SwiGLU 8/3 depth fan-out with alignment rounding guard */
+uint32_t wubu_swiglu_fanout(uint32_t d_model, uint32_t align)
+{
+    uint32_t a = (align > 0u) ? align : 32u;
+    uint32_t raw = (uint32_t)((8ULL * (uint64_t)d_model + 2ULL) / 3ULL);
+    if (raw < a) raw = a;
+    uint32_t rounded = ((raw + a - 1u) / a) * a;
+    return rounded;
+}
+
+/* W2500-1001: Strictly causal entropy-threshold dynamic patch boundary detector */
+size_t wubu_detect_entropy_patch_boundaries(const uint8_t *tokens, size_t T,
+                                            double ent_thresh, uint32_t min_len, uint32_t max_len,
+                                            uint8_t *out_boundaries)
+{
+    if (!tokens || !out_boundaries || T == 0u) return 0u;
+    uint32_t ml = (max_len > 0u) ? max_len : 8u;
+    uint32_t mn = (min_len > 0u) ? min_len : 1u;
+    if (mn > ml) mn = ml;
+    uint32_t counts[256];
+    memset(counts, 0, sizeof(counts));
+    size_t patches = 0u;
+    size_t last_start = 0u;
+
+    for (size_t t = 0; t < T; t++) {
+        uint8_t b = tokens[t];
+        /* Causal Shannon surprisal -log2(P(b | prefix)) */
+        double total = (double)t + 256.0;
+        double prob  = ((double)counts[b] + 1.0) / total;
+        double surprisal = -log(prob) / log(2.0);
+        counts[b]++;
+
+        uint8_t is_bound = 0u;
+        if (t == 0u) {
+            is_bound = 1u;
+        } else {
+            size_t run = t - last_start;
+            if (run >= (size_t)ml) {
+                is_bound = 1u;
+            } else if (run >= (size_t)mn && surprisal >= ent_thresh) {
+                is_bound = 1u;
+            }
+        }
+        out_boundaries[t] = is_bound;
+        if (is_bound) {
+            last_start = t;
+            patches++;
+        }
+    }
+    return patches;
+}
+
+/* W2500-1012: Mean-pooled patch embedding for the global block */
+void wubu_patch_pool_mean(const float *byte_embs, size_t patch_len, size_t d_model, float *out)
+{
+    if (!byte_embs || !out || patch_len == 0u || d_model == 0u) return;
+    double inv = 1.0 / (double)patch_len;
+    for (size_t j = 0; j < d_model; j++) {
+        double acc = 0.0;
+        for (size_t t = 0; t < patch_len; t++) acc += (double)byte_embs[t * d_model + j];
+        out[j] = (float)(acc * inv);
+    }
+}
+
+/* W2500-1014: Max-pooling patch embedding alternative */
+void wubu_patch_pool_max(const float *byte_embs, size_t patch_len, size_t d_model, float *out)
+{
+    if (!byte_embs || !out || patch_len == 0u || d_model == 0u) return;
+    for (size_t j = 0; j < d_model; j++) {
+        float mx = byte_embs[j];
+        for (size_t t = 1u; t < patch_len; t++) {
+            float v = byte_embs[t * d_model + j];
+            if (v > mx) mx = v;
+        }
+        out[j] = mx;
+    }
+}
+
+/* W2500-1020: Patch statistics telemetry fields */
+void wubu_patch_compute_stats(const uint8_t *boundaries, size_t T, WuBuPatchStats *out)
+{
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!boundaries || T == 0u) return;
+    out->total_bytes = T;
+    out->min_len = UINT32_MAX;
+
+    size_t start = 0u;
+    for (size_t t = 1u; t <= T; t++) {
+        if (t == T || boundaries[t] != 0u) {
+            uint32_t len = (uint32_t)(t - start);
+            out->n_patches++;
+            if (len < out->min_len) out->min_len = len;
+            if (len > out->max_len) out->max_len = len;
+            uint32_t bin = (len <= WUBU_MODEL_MAX_PATCH_SIZE) ? len : WUBU_MODEL_MAX_PATCH_SIZE;
+            out->len_hist[bin]++;
+            start = t;
+        }
+    }
+    if (out->n_patches > 0u) {
+        out->mean_len = (double)T / (double)out->n_patches;
+        out->compression_ratio = out->mean_len;
+    } else {
+        out->min_len = 0u;
+    }
+}
+
+/* W2500-1028: Patch length histogram formatter for eval output */
+int wubu_patch_format_hist(const WuBuPatchStats *st, char *buf, size_t cap)
+{
+    if (!st || !buf || cap == 0u) return -1;
+    size_t pos = 0u;
+    int n = snprintf(buf, cap, "patches=%zu mean=%.2f min=%u max=%u hist=[",
+                     st->n_patches, st->mean_len, st->min_len, st->max_len);
+    if (n < 0) return -1;
+    pos = ((size_t)n < cap) ? (size_t)n : (cap - 1u);
+    bool first = true;
+    for (uint32_t i = 1u; i <= WUBU_MODEL_MAX_PATCH_SIZE && pos + 2u < cap; i++) {
+        if (st->len_hist[i] == 0u) continue;
+        n = snprintf(buf + pos, cap - pos, "%s%u:%u", first ? "" : ",", i, st->len_hist[i]);
+        first = false;
+        if (n > 0) pos += ((size_t)n < cap - pos) ? (size_t)n : (cap - pos - 1u);
+    }
+    if (pos + 1u < cap) {
+        buf[pos++] = ']';
+        buf[pos] = '\0';
+    }
+    return 0;
+}
+
+/* Streaming O(1)-output-RAM generation supporting up to 524,288 output tokens (--max-gen) */
+int wubu_generate_stream(const WuBuModel *m,
+                         const char *prompt,
+                         uint32_t max_new_tokens,
+                         double temperature,
+                         double top_p,
+                         uint64_t seed,
+                         WuBuTokenEmitFn emit_fn,
+                         void *user_ctx,
+                         uint32_t *out_generated,
+                         double *out_tok_per_sec)
+{
+    if (!m || !prompt) return -1;
+    if (max_new_tokens > 524288u) max_new_tokens = 524288u;
+
+    WuBuState st;
+    if (wubu_state_init(&st, &m->cfg) != 0) return -1;
+
+    float logits[256];
+    size_t plen = strlen(prompt);
+    uint64_t rng = seed ? seed : 42ULL;
+    double lm_scale = (m->cfg.lm_output_scale > 0.0f && fabsf(m->cfg.lm_output_scale - 1.0f) > 1e-6f)
+                      ? (double)m->cfg.lm_output_scale : 1.0;
+
+    double t0 = now_sec();
+    size_t total_steps = 0u;
+    if (plen == 0u) {
+        wubu_step_token(m, &st, (uint8_t)'\n', logits);
+        total_steps++;
+    } else {
+        for (size_t i = 0; i < plen; i++) {
+            wubu_step_token(m, &st, (uint8_t)prompt[i], logits);
+            total_steps++;
+        }
+    }
+
+    uint32_t gen = 0u;
+    for (uint32_t i = 0; i < max_new_tokens; i++) {
+        if (lm_scale != 1.0) {
+            for (int v = 0; v < 256; v++) logits[v] = (float)((double)logits[v] * lm_scale);
+        }
+        uint8_t next_tok = sample_logits(logits, temperature, top_p, &rng);
+        if (emit_fn) emit_fn(next_tok, user_ctx);
+        gen++;
+        wubu_step_token(m, &st, next_tok, logits);
+        total_steps++;
+    }
+    double dt = now_sec() - t0;
+    if (out_generated) *out_generated = gen;
+    if (out_tok_per_sec) *out_tok_per_sec = (dt > 1e-9) ? ((double)total_steps / dt) : 0.0;
+    wubu_state_free(&st);
     return 0;
 }

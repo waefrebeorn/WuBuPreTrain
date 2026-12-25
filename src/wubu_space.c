@@ -1450,3 +1450,77 @@ WuBuNestLevel wubu_space_nest_level(WuBuSpaceCtx *ctx)
     lvl.unpack = space_unpack_fn;
     return lvl;
 }
+
+/* ============================================================================
+ * Wave 5B: Hyperbolic Architecture Primitives (W2500-0002, 0003, 0013, 0016, 0019)
+ * ========================================================================== */
+
+/* W2500-0013: Underflow/overflow-safe softplus for curvature reparameterization */
+double wubu_safe_softplus(double x)
+{
+    if (x > 40.0) return x;
+    if (x < -40.0) return exp(-40.0);
+    return (x > 0.0) ? (x + log1p(exp(-x))) : log1p(exp(x));
+}
+
+/* W2500-0002: Cosine-annealed curvature from log-space alpha */
+double wubu_curvature_cosine_anneal(double alpha_init, double alpha_target,
+                                    double progress, double c_min)
+{
+    double p = (progress < 0.0) ? 0.0 : (progress > 1.0 ? 1.0 : progress);
+    double w = 0.5 * (1.0 + cos(3.14159265358979323846 * p));
+    double alpha = alpha_target + (alpha_init - alpha_target) * w;
+    double floor_c = (c_min > 1e-8) ? c_min : 1e-8;
+    return floor_c + wubu_safe_softplus(alpha);
+}
+
+/* W2500-0003: Per-shell curvature floor ladder via c_min_ratio */
+double wubu_curvature_floor_shell(double c_min_base, double c_min_ratio, uint32_t layer_idx)
+{
+    double base  = (c_min_base > 1e-8) ? c_min_base : 1e-8;
+    double ratio = (c_min_ratio > 0.0) ? c_min_ratio : 1.0;
+    return base * pow(ratio, (double)layer_idx);
+}
+
+/* W2500-0016: Curvature floor scaled by d_model */
+double wubu_curvature_floor_dmodel(double c_min_base, uint32_t d_model, uint32_t ref_d)
+{
+    double base = (c_min_base > 1e-8) ? c_min_base : 1e-8;
+    double rd   = (ref_d > 0u) ? (double)ref_d : 64.0;
+    double dm   = (d_model > 0u) ? (double)d_model : rd;
+    return base * sqrt(rd / dm);
+}
+
+/* W2500-0019: Float32 Mobius addition with float64 accumulator & interior guard */
+void wubu_mobius_add_f32_dacc(double c, const float *x, const float *y,
+                              float *out, size_t d)
+{
+    if (!x || !y || !out || d == 0u) return;
+    double c_eff = (c > 1e-12) ? c : 0.0;
+    double x2 = 0.0, y2 = 0.0, xy = 0.0;
+    for (size_t i = 0; i < d; i++) {
+        double xi = (double)x[i];
+        double yi = (double)y[i];
+        x2 += xi * xi;
+        y2 += yi * yi;
+        xy += xi * yi;
+    }
+    double num_x = 1.0 + 2.0 * c_eff * xy + c_eff * y2;
+    double num_y = 1.0 - c_eff * x2;
+    double denom = 1.0 + 2.0 * c_eff * xy + c_eff * c_eff * x2 * y2;
+    if (denom < 1e-12) denom = 1e-12;
+    double inv_d = 1.0 / denom;
+    double sq_out = 0.0;
+    for (size_t i = 0; i < d; i++) {
+        double v = (num_x * (double)x[i] + num_y * (double)y[i]) * inv_d;
+        out[i] = (float)v;
+        sq_out += v * v;
+    }
+    if (c_eff > 0.0) {
+        double bn2 = c_eff * sq_out;
+        if (bn2 > 0.999) {
+            double sc = sqrt(0.999 / bn2);
+            for (size_t i = 0; i < d; i++) out[i] = (float)((double)out[i] * sc);
+        }
+    }
+}
