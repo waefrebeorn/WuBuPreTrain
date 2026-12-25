@@ -35,7 +35,7 @@ TEST_EXTRA_SRCS := src/wubu_ball_moe.c \
 
 TEST_SUITES := ball_moe ball_ssm curriculum hive_mesh kernels kvfs_pager \
                omni_reason omni_systems omni_unify omni_world plato_absorb \
-               riemann_opt wubu_pretrain
+               riemann_opt standards_gate wubu_pretrain
 TEST_BINS     := $(addprefix test_,$(TEST_SUITES))
 TEST_SAN_BINS := $(addsuffix _san,$(TEST_BINS))
 TEST_OBJS     := $(addprefix obj/std/tests/test_,$(addsuffix .o,$(TEST_SUITES)))
@@ -101,10 +101,11 @@ stream: wubu_fast
 test_%: $(OBJ_STD) $(OBJ_TEST_EXTRA) obj/std/tests/test_%.o
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
-test: test_wubu_pretrain test_kvfs_pager test_plato_absorb
+test: test_wubu_pretrain test_kvfs_pager test_plato_absorb test_standards_gate
 	./test_wubu_pretrain
 	./test_kvfs_pager
 	./test_plato_absorb
+	./test_standards_gate
 
 test-all: $(TEST_BINS)
 	@set -e; for t in $(TEST_BINS); do \
@@ -115,10 +116,11 @@ test-all: $(TEST_BINS)
 test_%_san: $(OBJ_SAN) $(OBJ_TEST_EXTRA_SAN) obj/san/tests/test_%.o
 	$(CC) $(SANFLG) $^ -o $@ $(LDFLAGS)
 
-san: test_wubu_pretrain_san test_kvfs_pager_san test_plato_absorb_san
+san: test_wubu_pretrain_san test_kvfs_pager_san test_plato_absorb_san test_standards_gate_san
 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./test_wubu_pretrain_san
 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./test_kvfs_pager_san
 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./test_plato_absorb_san
+	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./test_standards_gate_san
 
 san-all: $(TEST_SAN_BINS)
 	@set -e; for t in $(TEST_SAN_BINS); do \
