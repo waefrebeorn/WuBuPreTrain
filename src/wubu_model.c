@@ -8734,6 +8734,26 @@ uint64_t wubu_config_fingerprint(const WuBuConfig *cfg)
     return h;
 }
 
+uint64_t wubu_config_fingerprint_legacy(const WuBuConfig *cfg)
+{
+    if (!cfg) return 0ULL;
+    uint64_t h = 14695981039346656037ULL;
+    h = fnv1a_update(h, &cfg->n_layers,       sizeof(cfg->n_layers));
+    h = fnv1a_update(h, &cfg->d_model,        sizeof(cfg->d_model));
+    h = fnv1a_update(h, &cfg->n_heads,        sizeof(cfg->n_heads));
+    h = fnv1a_update(h, &cfg->d_ff,           sizeof(cfg->d_ff));
+    h = fnv1a_update(h, &cfg->vocab_size,     sizeof(cfg->vocab_size));
+    h = fnv1a_update(h, &cfg->ctx_len,        sizeof(cfg->ctx_len));
+    h = fnv1a_update(h, &cfg->n_loops,        sizeof(cfg->n_loops));
+    h = fnv1a_update(h, &cfg->euclidean_mode, sizeof(cfg->euclidean_mode));
+    h = fnv1a_update(h, &cfg->attn_window,    sizeof(cfg->attn_window));
+    h = fnv1a_update(h, &cfg->delta_mem,      sizeof(cfg->delta_mem));
+    h = fnv1a_update(h, &cfg->delta_rank,     sizeof(cfg->delta_rank));
+    h = fnv1a_update(h, &cfg->mtp_steps,      sizeof(cfg->mtp_steps));
+    h = fnv1a_update(h, &cfg->patch_size,     sizeof(cfg->patch_size));
+    return h;
+}
+
 int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
 {
     if (!m || !m->params || !path) return -1;
@@ -9102,6 +9122,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
     bool     has_decl_mask  = false;
     uint64_t stored_cfg_hash     = 0ULL;
     bool     has_cfg_hash        = false;
+    bool     has_ngram_buckets   = false;
     uint64_t stored_file_bytes   = 0ULL;
     bool     has_file_bytes      = false;
     uint64_t stored_sampler_rng  = 0ULL;
@@ -9230,7 +9251,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 else if (!override_cfg && MATCH_KEY("loop_attn_res"))         cfg.loop_attn_res         = u;
                 else if (!override_cfg && MATCH_KEY("emb_unit_norm"))         cfg.emb_unit_norm         = u;
                 else if (!override_cfg && MATCH_KEY("bigram_emb"))            cfg.bigram_emb            = u;
-                else if (!override_cfg && MATCH_KEY("ngram_buckets"))         cfg.ngram_buckets         = u;
+                else if (!override_cfg && MATCH_KEY("ngram_buckets"))         { cfg.ngram_buckets         = u; has_ngram_buckets = true; }
                 else if (!override_cfg && MATCH_KEY("attn_diff"))             cfg.attn_diff             = u;
                 else if (!override_cfg && MATCH_KEY("patch_causal_ent"))      cfg.patch_causal_ent      = u;
                 else if (!override_cfg && MATCH_KEY("patch_max_len"))         cfg.patch_max_len         = u;
@@ -9326,7 +9347,12 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
     if (has_cfg_hash) {
         uint64_t actual_hash = wubu_config_fingerprint(&cfg);
         if (actual_hash != stored_cfg_hash) {
-            if (!override_cfg) {
+            uint64_t legacy_hash = wubu_config_fingerprint_legacy(&cfg);
+            if (legacy_hash == stored_cfg_hash) {
+                /* Checkpoint predates the mtp_tie_head/mtp_seq/ngram_buckets fields
+                 * joining the fingerprint. Accept it and keep the old tensor layout. */
+                if (!override_cfg && !has_ngram_buckets) cfg.ngram_buckets = 0u;
+            } else if (!override_cfg) {
                 fprintf(stderr, "[wubu_load] %s: config fingerprint mismatch (stored=%016llx actual=%016llx)\n",
                         path_label, (unsigned long long)stored_cfg_hash, (unsigned long long)actual_hash);
                 return -6;

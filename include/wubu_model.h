@@ -556,6 +556,10 @@ typedef struct {
 
 /* W2500-1753 & W2500-2030: 64-bit FNV-1a config fingerprint */
 uint64_t wubu_config_fingerprint(const WuBuConfig *cfg);
+/* Legacy fingerprint (pre mtp_tie_head/mtp_seq/ngram_buckets fields) for resuming
+ * checkpoints written before those fields joined the fingerprint. New saves use
+ * wubu_config_fingerprint(); genuine architecture mismatches still fail both. */
+uint64_t wubu_config_fingerprint_legacy(const WuBuConfig *cfg);
 
 /* Atomic journaled checkpoint save + FNV-1a checksummed load & mmap zero-copy load */
 int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state);

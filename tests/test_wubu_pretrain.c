@@ -7867,6 +7867,201 @@ static void test_sweep1_boundary_stability(void)
     CHECK(nsp == 0, "newton_schulz_polar_express rejects NaN input safely (rc=%d)", nsp);
 }
 
+/* Rewrite a saved checkpoint's cfg_hash KV to a chosen value, optionally dropping the
+ * ngram_buckets KV (to mimic checkpoints written before those fields existed), and
+ * re-sign the header checksum. Used to exercise the legacy-fingerprint resume path. */
+static int test_rewrite_cfg_hash(const char *src_path, const char *dst_path,
+                                 uint64_t new_cfg_hash, bool drop_ngram_buckets)
+{
+    FILE *fin = fopen(src_path, "rb");
+    if (!fin) return -1;
+    fseek(fin, 0, SEEK_END);
+    long fsz = ftell(fin);
+    rewind(fin);
+    if (fsz < 64) { fclose(fin); return -1; }
+    uint8_t *raw = (uint8_t *)malloc((size_t)fsz);
+    if (!raw) { fclose(fin); return -1; }
+    if (fread(raw, 1, (size_t)fsz, fin) != (size_t)fsz) {
+        free(raw); fclose(fin); return -1;
+    }
+    fclose(fin);
+
+    typedef struct {
+        char     magic[8];
+        uint32_t n_kv;
+        uint32_t n_tensors;
+        uint64_t step;
+        uint64_t tokens_seen;
+        double   best_val_bpc;
+        double   last_train_loss;
+        uint64_t fnv1a_checksum;
+    } TestCkptHdr;
+
+    TestCkptHdr hdr;
+    memcpy(&hdr, raw, sizeof(hdr));
+    const uint8_t *payload = raw + sizeof(hdr);
+    size_t payload_len = (size_t)fsz - sizeof(hdr);
+
+    uint8_t *out = (uint8_t *)malloc(payload_len + 64u);
+    if (!out) { free(raw); return -1; }
+    size_t out_len = 0u;
+    size_t pos = 0u;
+    uint32_t kept_kv = 0u;
+    for (uint32_t i = 0; i < hdr.n_kv; i++) {
+        if (pos + 12u > payload_len) { free(out); free(raw); return -1; }
+        size_t start = pos;
+        uint32_t klen = 0u, vtype = 0u, vlen = 0u;
+        memcpy(&klen, payload + pos, 4u); pos += 4u;
+        if (pos + (size_t)klen + 8u > payload_len) { free(out); free(raw); return -1; }
+        const char *key = (const char *)(payload + pos);
+        pos += (size_t)klen;
+        memcpy(&vtype, payload + pos, 4u); pos += 4u;
+        memcpy(&vlen,  payload + pos, 4u); pos += 4u;
+        if (pos + (size_t)vlen > payload_len) { free(out); free(raw); return -1; }
+        size_t rec_end = pos + (size_t)vlen;
+
+        bool is_cfg_hash = (klen == 8u && memcmp(key, "cfg_hash", 8u) == 0);
+        bool is_ngram    = (klen == 13u && memcmp(key, "ngram_buckets", 13u) == 0);
+        if (is_ngram && drop_ngram_buckets) {
+            pos = rec_end;
+            continue;
+        }
+        size_t rec_len = rec_end - start;
+        memcpy(out + out_len, payload + start, rec_len);
+        if (is_cfg_hash) {
+            if (vlen != 8u) { free(out); free(raw); return -1; }
+            memcpy(out + out_len + rec_len - 8u, &new_cfg_hash, 8u);
+        }
+        out_len += rec_len;
+        kept_kv++;
+        pos = rec_end;
+    }
+    if (pos > payload_len) { free(out); free(raw); return -1; }
+    size_t tail_len = payload_len - pos;
+    memcpy(out + out_len, payload + pos, tail_len);
+    out_len += tail_len;
+
+    hdr.n_kv = kept_kv;
+    hdr.fnv1a_checksum = 0ULL;
+    uint64_t h = 14695981039346656037ULL;
+    h = test_fnv1a_update(h, &hdr, sizeof(hdr));
+    h = test_fnv1a_update(h, out, out_len);
+    hdr.fnv1a_checksum = h;
+
+    FILE *fout = fopen(dst_path, "wb");
+    int rc = -1;
+    if (fout) {
+        if (fwrite(&hdr, sizeof(hdr), 1, fout) == 1 &&
+            fwrite(out, 1, out_len, fout) == out_len) {
+            rc = 0;
+        }
+        fclose(fout);
+    }
+    free(out);
+    free(raw);
+    return rc;
+}
+
+static void test_config_fingerprint_legacy_resume(void)
+{
+    printf("\n--- Checkpoint Config Fingerprint: Legacy Resume & Mismatch Guard ---\n");
+
+    WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
+    cfg.n_layers = 2u;
+    cfg.d_model  = 16u;
+    cfg.n_heads  = 2u;
+    cfg.d_ff     = 32u;
+    cfg.ctx_len  = 16u;
+    cfg.n_loops  = 2u;
+    cfg.ngram_buckets = 0u;
+    WuBuModel m;
+    CHECK(wubu_init(&m, &cfg, 987ULL) == 0, "legacy-fingerprint fixture model init");
+    m.step = 77ULL;
+    m.tokens_seen = 7700ULL;
+
+    const char *saved_ck = "/tmp/test_wubu_fp_saved.wubu";
+    const char *legacy_ck = "/tmp/test_wubu_fp_legacy.wubu";
+    const char *mismatch_ck = "/tmp/test_wubu_fp_mismatch.wubu";
+    remove(saved_ck);
+    remove(legacy_ck);
+    remove(mismatch_ck);
+    CHECK(wubu_save(&m, saved_ck, false) == 0, "legacy-fingerprint fixture save");
+
+    /* (a) Fixture with the pre-mtp/ngram field order fingerprint and no ngram_buckets KV. */
+    uint64_t legacy_fp = wubu_config_fingerprint_legacy(&m.cfg);
+    CHECK(legacy_fp != wubu_config_fingerprint(&m.cfg),
+          "legacy config fingerprint differs from current fingerprint");
+    CHECK(test_rewrite_cfg_hash(saved_ck, legacy_ck, legacy_fp, true) == 0,
+          "wrote legacy-hash checkpoint fixture");
+
+    WuBuModel m_legacy;
+    int rc_legacy = wubu_load(&m_legacy, legacy_ck);
+    CHECK(rc_legacy == 0, "legacy config fingerprint checkpoint accepted (rc=%d)", rc_legacy);
+    if (rc_legacy == 0) {
+        CHECK(m_legacy.cfg.ngram_buckets == 0u,
+              "legacy checkpoint without ngram_buckets keeps ngram_buckets=0");
+        CHECK(m_legacy.step == 77ULL &&
+              m_legacy.n_params == m.n_params &&
+              memcmp(m_legacy.params, m.params, m.n_params * sizeof(float)) == 0,
+              "legacy checkpoint weights load bit-exact");
+        wubu_free(&m_legacy);
+    }
+
+    /* (b) A genuine architecture mismatch (different d_model) must still be rejected. */
+    WuBuConfig wrong_cfg = m.cfg;
+    wrong_cfg.d_model = 24u;
+    uint64_t wrong_legacy_fp = wubu_config_fingerprint_legacy(&wrong_cfg);
+    CHECK(test_rewrite_cfg_hash(saved_ck, mismatch_ck, wrong_legacy_fp, true) == 0,
+          "wrote mismatched-config checkpoint fixture");
+    WuBuModel m_bad;
+    int rc_bad = wubu_load(&m_bad, mismatch_ck);
+    CHECK(rc_bad == -6, "genuine config mismatch still rejected (-6, got %d)", rc_bad);
+
+    /* (c) New-code checkpoints still match the current fingerprint. */
+    WuBuModel m_rt;
+    CHECK(wubu_load(&m_rt, saved_ck) == 0, "current-fingerprint checkpoint loads");
+    if (m_rt.n_params > 0u) wubu_free(&m_rt);
+
+    /* (d) Live checkpoint (copied first; never written in place) loads via the fallback. */
+    if (access("checkpoints/wubu.wubu", R_OK) == 0) {
+        const char *live_copy = "/tmp/test_wubu_fp_live_copy.wubu";
+        const char *live_src = "checkpoints/wubu.wubu";
+        remove(live_copy);
+        FILE *in = fopen(live_src, "rb");
+        FILE *cp = in ? fopen(live_copy, "wb") : NULL;
+        bool copied = false;
+        if (in && cp) {
+            uint8_t buf[65536];
+            size_t n = 0u;
+            while ((n = fread(buf, 1, sizeof(buf), in)) > 0u) {
+                if (fwrite(buf, 1, n, cp) != n) break;
+            }
+            copied = (n == 0u);
+        }
+        if (in) fclose(in);
+        if (cp) fclose(cp);
+        CHECK(copied, "copied live checkpoint to /tmp for read-only load check");
+        if (copied) {
+            WuBuModel m_live;
+            int rc_live = wubu_load(&m_live, live_copy);
+            CHECK(rc_live == 0, "live checkpoints/wubu.wubu loads after legacy fallback (rc=%d)", rc_live);
+            if (rc_live == 0) {
+                CHECK(m_live.cfg.ngram_buckets == 0u &&
+                      m_live.step > 0ULL,
+                      "live checkpoint loads with ngram_buckets=0 and step=%llu",
+                      (unsigned long long)m_live.step);
+                wubu_free(&m_live);
+            }
+        }
+        remove(live_copy);
+    }
+
+    remove(saved_ck);
+    remove(legacy_ck);
+    remove(mismatch_ck);
+    wubu_free(&m);
+}
+
 int main(void)
 {
     test_level0_register();
@@ -7901,6 +8096,7 @@ int main(void)
     test_wave6a_omni_expansion();
     test_wave6b_core();
     test_sweep1_boundary_stability();
+    test_config_fingerprint_legacy_resume();
 
     printf("\n=== WuBuPreTrain + WuBu Test Summary: %d passed, %d failed ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
