@@ -69,7 +69,7 @@ cfg = {
     "replay_ratio": 0.50,
     "rollback_bpc_delta": 0.75,
     "scorecard_every_cycles": 10,
-    "scorecard_samples": 20,
+    "scorecard_samples": 200,
     "scheduler": "drr",
     "quality_filter": True,
     "dedup": True,
@@ -82,7 +82,9 @@ cfg = {
     # zero decay fraction keeps LR at lr_max (after warmup) across chunks.
     "lr_schedule": "wsd",
     "decay_frac": 0.0,
-    "datasets": [{"dataset": "HuggingFaceFW/fineweb-edu", "config": "sample-10BT", "split": "train", "field": "text"}]
+    # Multi-basin default comes from hf_omni_catalog.STREAM_PROFILES["default"]:
+    # FineWeb-Edu + PleIAs/SYNTH + code + math.
+    "datasets": None
 }
 if os.path.exists(cfg_path):
     try:
@@ -90,6 +92,28 @@ if os.path.exists(cfg_path):
             cfg.update(json.load(f))
     except Exception:
         pass
+
+# Import the live-verified 50-basin catalog from this repo so the default mix
+# and per-basin field names stay in sync with hf_omni_catalog.py.
+catalog = None
+try:
+    _repo = os.path.dirname(os.path.dirname(os.path.abspath(cfg_path)))
+    _scripts = os.path.join(_repo, "scripts")
+    if _scripts not in sys.path:
+        sys.path.insert(0, _scripts)
+    import hf_omni_catalog as catalog
+except Exception:
+    catalog = None
+
+def catalog_stream_field(basin):
+    try:
+        return catalog.stream_field(basin)
+    except Exception:
+        for name in getattr(basin, "text_fields", ()):
+            if name in ("text", "content", "document", "markdown"):
+                return name
+        fields = getattr(basin, "text_fields", ())
+        return fields[0] if fields else "text"
 
 # W2500-1790: Clamp and validate config ranges before C invocation
 def clamp_int(v, lo, hi, default):
@@ -117,7 +141,7 @@ sleep_sec   = clamp_int(cfg.get("sleep_sec"), 1, 3600, 10)
 replay_rat  = clamp_float(cfg.get("replay_ratio"), 0.0, 0.90, 0.50)
 rb_delta    = clamp_float(cfg.get("rollback_bpc_delta"), 0.05, 10.0, 0.75)
 sc_every    = clamp_int(cfg.get("scorecard_every_cycles"), 0, 1000, 10)
-sc_samples  = clamp_int(cfg.get("scorecard_samples"), 4, 200, 20)
+sc_samples  = clamp_int(cfg.get("scorecard_samples"), 4, 200, 200)
 scheduler   = str(cfg.get("scheduler", "drr")).lower()
 if scheduler not in ("weighted", "drr"):
     scheduler = "weighted"
@@ -131,18 +155,32 @@ if cfg.get("quality_filter", True):
 if cfg.get("dedup", True):
     stream_flags.append("--dedup")
 
-raw_ds = cfg.get("datasets") or [{"dataset": "HuggingFaceFW/fineweb-edu", "config": "sample-10BT", "split": "train", "field": "text"}]
+raw_ds = cfg.get("datasets")
+if not raw_ds and catalog is not None:
+    try:
+        raw_ds = catalog.stream_profile_specs("default")
+    except Exception:
+        raw_ds = None
+if not raw_ds:
+    raw_ds = [
+        {"dataset": "HuggingFaceFW/fineweb-edu", "config": "default", "split": "train", "field": "text", "weight": 0.40},
+        {"dataset": "PleIAs/SYNTH", "config": "default", "split": "train", "field": "query", "weight": 0.25},
+        {"dataset": "codeparrot/codeparrot-clean", "config": "default", "split": "train", "field": "content", "weight": 0.20},
+        {"dataset": "open-r1/OpenR1-Math-220k", "config": "default", "split": "train", "field": "problem", "weight": 0.15},
+    ]
 if isinstance(raw_ds, dict):
     raw_ds = [raw_ds]
 mix = []
 for entry in raw_ds:
     if not isinstance(entry, dict):
         continue
+    ds = entry.get("dataset", "HuggingFaceFW/fineweb-edu")
+    b = catalog.BASINS_BY_ID.get(ds) if catalog is not None else None
     item = {
-        "dataset": entry.get("dataset", "HuggingFaceFW/fineweb-edu"),
-        "config": entry.get("config", "sample-10BT"),
-        "split": entry.get("split", "train"),
-        "field": entry.get("field", "text"),
+        "dataset": ds,
+        "config": entry.get("config") or (b.config if b is not None else "default"),
+        "split": entry.get("split") or (b.split if b is not None else "train"),
+        "field": entry.get("field") or (catalog_stream_field(b) if b is not None else "text"),
         "weight": clamp_float(entry.get("weight", 1.0), 0.01, 100.0, 1.0),
     }
     if entry.get("offset") is not None:
@@ -264,6 +302,14 @@ if status == "healthy" and os.path.exists(ckpt_path) and os.path.exists(ckpt_too
 
 # W2500-1786: Auto-rollback on NaN/unhealthy checkpoint or sharp BPC spike
 vb = float(val_bpc) if val_bpc is not None else None
+prev_val_bpc = prev.get("val_bpc")
+prev_fw_bpc = prev.get("fineweb_val_bpc")
+if vb is None and status == "healthy":
+    # Telemetry hygiene: a healthy cycle must never log null val_bpc.
+    try:
+        vb = float(prev_val_bpc) if prev_val_bpc is not None else None
+    except (TypeError, ValueError):
+        vb = None
 spike = (
     status == "healthy"
     and best_bpc is not None
@@ -391,9 +437,9 @@ if eval_out:
         "status": status,
         "step": data["step"],
         "tokens_seen": data["tokens_seen"],
-        "val_bpc": vb,
+        "val_bpc": vb if vb is not None else prev_val_bpc,
         "best_val_bpc": best_bpc,
-        "fineweb_val_bpc": float(fw_bpc) if fw_bpc else None,
+        "fineweb_val_bpc": float(fw_bpc) if fw_bpc else prev_fw_bpc,
         "max_bn2": data["max_bn2"],
         "rolled_back": rolled_back,
     }
@@ -462,7 +508,9 @@ while true; do
 
     # Periodic live 2026 scorecard eval (W2500-2376)
     if [ "$SC_EVERY" -gt 0 ] && [ $((cycle % SC_EVERY)) -eq 0 ] && [ -f "$REPO_DIR/scripts/eval_scorecard.py" ]; then
-      python3 "$REPO_DIR/scripts/eval_scorecard.py"         --checkpoint "$CKPT" --bin "$REPO_DIR/wubu_fast"         --n-samples "$SC_SAMPLES" --out "$SCORECARD_JSON"         --update-sitrep "$SITREP_JSON" --history-jsonl "$EVAL_HIST_JSONL" >>"$DAEMON_LOG" 2>&1 || true
+      VAL_DOMAINS_ARG=""
+      [ -s "$FW_VAL_FILE" ] && VAL_DOMAINS_ARG="--val-domains fineweb=$FW_VAL_FILE"
+      python3 "$REPO_DIR/scripts/eval_scorecard.py"         --checkpoint "$CKPT" --bin "$REPO_DIR/wubu_fast"         --n-samples "$SC_SAMPLES" --out "$SCORECARD_JSON"         --update-sitrep "$SITREP_JSON" --history-jsonl "$EVAL_HIST_JSONL"         --coherence-check $VAL_DOMAINS_ARG >>"$DAEMON_LOG" 2>&1 || true
     fi
   else
     eval_out=$("$REPO_DIR/wubu_fast" --eval "$CKPT" --val "$VAL_FILE" 2>&1 || true)

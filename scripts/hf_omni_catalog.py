@@ -229,6 +229,46 @@ BASINS: list[Basin] = [
 BASINS_BY_ID = {b.dataset: b for b in BASINS}
 REQUIRED_BASIN = "PleIAs/SYNTH"
 
+# Weighted multi-basin streaming profiles consumed by wubu_daemon.sh.
+# Every dataset here is a live-verified member of BASINS above.
+STREAM_PROFILES: dict[str, tuple[tuple[str, float], ...]] = {
+    "default": (
+        ("HuggingFaceFW/fineweb-edu", 0.40),
+        ("PleIAs/SYNTH", 0.25),
+        ("codeparrot/codeparrot-clean", 0.20),
+        ("open-r1/OpenR1-Math-220k", 0.15),
+    ),
+}
+
+
+def stream_field(basin: Basin) -> str:
+    """Pick the first text field that stream_parquet.py can resolve."""
+    for name in basin.text_fields:
+        if name in ("text", "content", "document", "markdown"):
+            return name
+    if basin.text_fields:
+        return basin.text_fields[0]
+    return "text"
+
+
+def stream_profile_specs(profile: str = "default") -> list[dict]:
+    """Return --mix-spec compatible source dicts for a catalog profile."""
+    entries = STREAM_PROFILES.get(profile)
+    if not entries:
+        raise KeyError(f"unknown stream profile: {profile}")
+    specs = []
+    for dataset, weight in entries:
+        basin = BASINS_BY_ID[dataset]
+        specs.append({
+            "dataset": basin.dataset,
+            "config": basin.config,
+            "split": basin.split,
+            "field": stream_field(basin),
+            "weight": weight,
+            "domain": basin.domain,
+        })
+    return specs
+
 
 # ---------------------------------------------------------------------------
 # HTTP helpers (stdlib, retry with backoff, Range-capable)
@@ -578,8 +618,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--timeout", type=float, default=30.0, help="per-request timeout in seconds")
     ap.add_argument("--json", default="", help="write the verification report as JSON to this path")
     ap.add_argument("--domain", default="", help="restrict --verify-basins to one domain")
+    ap.add_argument("--mix-profile", default="",
+                    help="emit the catalog-weighted mix as JSON for stream_parquet --mix-spec")
     args = ap.parse_args(argv)
 
+    if args.mix_profile:
+        try:
+            print(json.dumps(stream_profile_specs(args.mix_profile)))
+        except KeyError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        return 0
     if args.list:
         return cmd_list()
     if args.basin:

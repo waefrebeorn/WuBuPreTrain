@@ -24,6 +24,8 @@ SRCS := src/wubu_plato_key.c \
 
 TEST_EXTRA_SRCS := src/wubu_ball_moe.c \
                    src/wubu_ball_ssm.c \
+                   src/wubu_ball_ttc.c \
+                   src/wubu_byte_patch.c \
                    src/wubu_curriculum.c \
                    src/wubu_hive_mesh.c \
                    src/wubu_kernels.c \
@@ -33,9 +35,9 @@ TEST_EXTRA_SRCS := src/wubu_ball_moe.c \
                    src/wubu_omni_world.c \
                    src/wubu_riemann_opt.c
 
-TEST_SUITES := ball_moe ball_ssm curriculum hive_mesh kernels kvfs_pager \
-               omni_reason omni_systems omni_unify omni_world plato_absorb \
-               riemann_opt wubu_pretrain
+TEST_SUITES := ball_moe ball_ssm ball_ttc byte_patch curriculum hive_mesh \
+               kernels kvfs_pager omni_reason omni_systems omni_unify \
+               omni_world plato_absorb riemann_opt wubu_pretrain
 TEST_BINS     := $(addprefix test_,$(TEST_SUITES))
 TEST_SAN_BINS := $(addsuffix _san,$(TEST_BINS))
 TEST_OBJS     := $(addprefix obj/std/tests/test_,$(addsuffix .o,$(TEST_SUITES)))
@@ -101,10 +103,11 @@ stream: wubu_fast
 test_%: $(OBJ_STD) $(OBJ_TEST_EXTRA) obj/std/tests/test_%.o
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
-test: test_wubu_pretrain test_kvfs_pager test_plato_absorb
-	./test_wubu_pretrain
-	./test_kvfs_pager
-	./test_plato_absorb
+test: $(TEST_BINS)
+	@set -e; for t in $(TEST_BINS); do \
+	  echo "=== running $$t ==="; \
+	  ./$$t; \
+	done
 
 test-all: $(TEST_BINS)
 	@set -e; for t in $(TEST_BINS); do \

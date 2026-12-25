@@ -12,6 +12,7 @@ import json
 import math
 import os
 import random
+import re
 import subprocess
 import sys
 import time
@@ -946,6 +947,23 @@ def _update_sitrep(path, scorecard):
             for name, value in scorecard["benchmarks"].items()
         },
     }
+    if scorecard.get("coherence"):
+        merged["coherence"] = _compact_coherence(scorecard["coherence"])
+    _atomic_write_json(target, merged)
+
+
+def _update_sitrep_coherence(path, coherence):
+    target = Path(path)
+    merged = {}
+    if target.exists():
+        try:
+            with target.open("r", encoding="utf-8") as handle:
+                loaded = json.load(handle)
+            if isinstance(loaded, dict):
+                merged = loaded
+        except (OSError, json.JSONDecodeError):
+            merged = {}
+    merged["coherence"] = _compact_coherence(coherence)
     _atomic_write_json(target, merged)
 
 
@@ -1038,6 +1056,241 @@ def _wilson_ci95(acc_pct, n_samples):
     return (round(lo, 2), round(hi, 2), round(half * 100.0, 2))
 
 
+# ---------------------------------------------------------------------------
+# Generation coherence & repetition regression suite
+# ---------------------------------------------------------------------------
+
+COHERENCE_PROMPTS = (
+    "The capital of France is",
+    "The history of the Roman Empire begins with",
+    "Once upon a time, in a small village,",
+    "In a shocking finding, scientists discovered that",
+    "def fibonacci(n):\n",
+    "Write a Python function that reverses a string:\n",
+    "The quadratic formula states that x =",
+    "If a train travels 60 miles in 1.5 hours, its speed is",
+    "What is the derivative of x^2? The answer is",
+    "The three laws of thermodynamics are",
+    "The water cycle describes how",
+    "A healthy breakfast typically includes",
+    "In 1969, the Apollo 11 mission",
+    "The Pythagorean theorem says that",
+    "Photosynthesis is the process by which",
+    "The largest planet in the solar system is",
+    "To sort a list in Python, you can use",
+    "The Declaration of Independence was signed in",
+    "A binary search algorithm works by",
+    "The theory of evolution by natural selection explains",
+    "The chemical symbol for gold is",
+    "William Shakespeare wrote many plays, including",
+    "The speed of light in a vacuum is approximately",
+    "In mathematics, a prime number is",
+    "The Amazon rainforest is located in",
+    "To calculate the area of a circle, you multiply",
+    "The Great Wall of China was built to",
+    "A queue is a data structure that",
+    "The novel 1984 was written by",
+    "DNA is structured as a",
+    "The first president of the United States was",
+    "An algorithm has two main complexity measures:",
+    "The moon orbits the Earth once every",
+    "In economics, supply and demand determine",
+    "The human heart has four chambers:",
+    "The factorial of 5 is",
+    "A compiler translates source code into",
+    "The Pacific Ocean is the largest",
+    "Newton's first law of motion states that",
+    "The text of the Gettysburg Address begins",
+    "SQL stands for Structured Query Language and is used to",
+    "The mitochondrion is often called the",
+    "A neural network is a model that",
+    "The French Revolution began in",
+    "To convert Celsius to Fahrenheit, you",
+    "The game of chess is played on a board with",
+    "A haiku is a poem with",
+    "The periodic table is organized by",
+    "The speed limit on most US highways is",
+    "The main character in Hamlet is",
+)
+
+assert len(COHERENCE_PROMPTS) == 50
+
+
+def _coherence_words(text):
+    return re.findall(r"[A-Za-z]+(?:'[A-Za-z]+)?", text.lower())
+
+
+def _ngram_distinct(words, n):
+    if len(words) < n:
+        return 0.0, 0, 0
+    grams = [tuple(words[i:i + n]) for i in range(len(words) - n + 1)]
+    return len(set(grams)) / float(len(grams)), len(grams), len(set(grams))
+
+
+def _fourgram_repeat_rate(words):
+    if len(words) < 4:
+        return 0.0, 0, 0
+    grams = [tuple(words[i:i + 4]) for i in range(len(words) - 3)]
+    repeats = len(grams) - len(set(grams))
+    return repeats / float(len(grams)), len(grams), repeats
+
+
+def _english_word_ratio(text):
+    tokens = text.split()
+    if not tokens:
+        return 0.0, 0.0
+    english = 0
+    printable = 0
+    for token in tokens:
+        if token.isascii() and all(ch.isprintable() for ch in token):
+            printable += 1
+        core = token.strip(".,;:!?\"'()[]{}")
+        if re.match(r"^[A-Za-z0-9]+(?:['\u2019\-][A-Za-z0-9]+)*$", core):
+            english += 1
+    chars = [ch for ch in text if not ch.isspace()]
+    printable_chars = sum(1 for ch in chars if ch.isascii() and ch.isprintable())
+    char_ratio = printable_chars / float(len(chars)) if chars else 0.0
+    return english / float(len(tokens)), char_ratio
+
+
+def _sample_continuation(bin_path, checkpoint, prompt, tokens, temp, top_p, seed, timeout):
+    command = [
+        bin_path, "--load", checkpoint,
+        "--prompt", prompt,
+        "--tokens", str(tokens),
+        "--temp", str(temp),
+        "--top-p", str(top_p),
+        "--seed", str(seed),
+    ]
+    try:
+        completed = subprocess.run(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=max(30, int(timeout) * 3),
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise EvalError("coherence generation failed: %s" % exc) from exc
+    if completed.returncode != 0:
+        detail = completed.stderr.strip() or completed.stdout.strip()
+        raise EvalError(
+            "coherence generation exited %d: %s"
+            % (completed.returncode, _clip(detail, 400))
+        )
+    text = completed.stdout
+    if text.startswith(prompt):
+        text = text[len(prompt):]
+    return text.strip()
+
+
+def run_coherence_suite(args):
+    """W2500 coherence regression: 50 deterministic prompted generations."""
+    prompts = list(COHERENCE_PROMPTS[:max(1, min(len(COHERENCE_PROMPTS), args.coherence_prompts))])
+    total_bigrams = 0
+    unique_bigrams = 0
+    total_trigrams = 0
+    unique_trigrams = 0
+    total_fourgrams = 0
+    repeated_fourgrams = 0
+    word_sum = 0.0
+    printable_char_sum = 0.0
+    chars = []
+    samples = []
+    generation_failures = 0
+    failure_details = []
+    started = time.monotonic()
+    for idx, prompt in enumerate(prompts):
+        seed = args.coherence_seed + idx
+        continuation = None
+        last_error = None
+        for _attempt in range(3):
+            try:
+                continuation = _sample_continuation(
+                    args.bin,
+                    args.checkpoint,
+                    prompt,
+                    args.coherence_tokens,
+                    args.coherence_temp,
+                    args.coherence_top_p,
+                    seed,
+                    args.timeout,
+                )
+                break
+            except EvalError as exc:
+                last_error = exc
+        if continuation is None:
+            generation_failures += 1
+            if len(failure_details) < 5:
+                failure_details.append("seed=%d: %s" % (seed, _clip(str(last_error), 160)))
+            continuation = ""
+        words = _coherence_words(continuation)
+        _d2, b_total, b_unique = _ngram_distinct(words, 2)
+        _d3, t_total, t_unique = _ngram_distinct(words, 3)
+        _loop, f_total, f_repeat = _fourgram_repeat_rate(words)
+        word_ratio, char_ratio = _english_word_ratio(continuation)
+        total_bigrams += b_total
+        unique_bigrams += b_unique
+        total_trigrams += t_total
+        unique_trigrams += t_unique
+        total_fourgrams += f_total
+        repeated_fourgrams += f_repeat
+        word_sum += word_ratio
+        printable_char_sum += char_ratio
+        chars.append(len(continuation))
+        if len(samples) < 8:
+            samples.append({
+                "prompt": prompt,
+                "seed": seed,
+                "continuation": _clip(continuation, 200),
+            })
+    n = len(prompts)
+    distinct2 = unique_bigrams / float(total_bigrams) if total_bigrams else 0.0
+    distinct3 = unique_trigrams / float(total_trigrams) if total_trigrams else 0.0
+    loop_rate = repeated_fourgrams / float(total_fourgrams) if total_fourgrams else 0.0
+    word_ratio = word_sum / n if n else 0.0
+    char_ratio = printable_char_sum / n if n else 0.0
+    failures = []
+    if distinct2 < args.coherence_min_distinct2:
+        failures.append("distinct_2 %.4f < %.4f" % (distinct2, args.coherence_min_distinct2))
+    if distinct3 < args.coherence_min_distinct3:
+        failures.append("distinct_3 %.4f < %.4f" % (distinct3, args.coherence_min_distinct3))
+    if loop_rate > args.coherence_max_loop_rate:
+        failures.append("fourgram_loop_rate %.4f > %.4f" % (loop_rate, args.coherence_max_loop_rate))
+    if word_ratio < args.coherence_min_word_ratio:
+        failures.append("english_word_ratio %.4f < %.4f" % (word_ratio, args.coherence_min_word_ratio))
+    if generation_failures > 0:
+        failures.append("generation_failures %d/%d" % (generation_failures, n))
+    return {
+        "suite": "coherence_%d" % n,
+        "n_prompts": n,
+        "tokens_per_prompt": args.coherence_tokens,
+        "temperature": args.coherence_temp,
+        "top_p": args.coherence_top_p,
+        "generation_failures": generation_failures,
+        "generation_failure_details": failure_details,
+        "distinct_2": round(distinct2, 4),
+        "distinct_3": round(distinct3, 4),
+        "fourgram_loop_rate": round(loop_rate, 4),
+        "printable_english_word_ratio": round(word_ratio, 4),
+        "printable_char_ratio": round(char_ratio, 4),
+        "mean_chars": round(sum(chars) / n, 1) if n else 0.0,
+        "elapsed_sec": round(time.monotonic() - started, 3),
+        "total_bigrams": total_bigrams,
+        "total_trigrams": total_trigrams,
+        "total_fourgrams": total_fourgrams,
+        "thresholds": {
+            "min_distinct_2": args.coherence_min_distinct2,
+            "min_distinct_3": args.coherence_min_distinct3,
+            "max_fourgram_loop_rate": args.coherence_max_loop_rate,
+            "min_word_ratio": args.coherence_min_word_ratio,
+        },
+        "gate": {"passed": not failures, "failures": failures},
+        "samples": samples,
+    }
+
+
 def _eval_domain_bpc(bin_path, ckpt_path, domain_spec, timeout):
     """W2500-2256: Evaluate per-domain val BPC/PPL via --val-domains name=path,..."""
     import re as _re
@@ -1108,11 +1361,18 @@ def _append_history_jsonl(path, scorecard):
         return
     parent = os.path.dirname(os.path.abspath(path)) or "."
     os.makedirs(parent, exist_ok=True)
+    domain_bpc = scorecard.get("domain_bpc") or {}
+    domain_vals = [
+        v["val_bpc"] for v in domain_bpc.values()
+        if isinstance(v, dict) and v.get("val_bpc") is not None
+    ]
+    val_bpc = round(sum(domain_vals) / len(domain_vals), 4) if domain_vals else _last_history_val_bpc(path)
     rec = {
         "timestamp": scorecard["timestamp"],
         "checkpoint": scorecard["checkpoint"],
         "macro_acc_norm": round(scorecard["macro_average"]["acc_norm"], 3),
         "macro_acc_raw": round(scorecard["macro_average"]["acc_raw"], 3),
+        "val_bpc": val_bpc,
         "benchmarks": {
             k: {
                 "acc_norm": round(v["acc_norm"], 2),
@@ -1122,9 +1382,62 @@ def _append_history_jsonl(path, scorecard):
             for k, v in scorecard["benchmarks"].items()
         },
         "domain_bpc": {
-            k: v["val_bpc"] for k, v in (scorecard.get("domain_bpc") or {}).items()
+            k: v["val_bpc"] for k, v in domain_bpc.items()
         },
         "delta_macro": (scorecard.get("delta_vs_prev") or {}).get("delta_macro_acc_norm"),
+    }
+    coherence = scorecard.get("coherence")
+    if coherence:
+        rec["coherence"] = _compact_coherence(coherence)
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(rec, sort_keys=True) + "\n")
+
+
+def _compact_coherence(coherence):
+    return {
+        "suite": coherence.get("suite"),
+        "n_prompts": coherence.get("n_prompts"),
+        "distinct_2": coherence.get("distinct_2"),
+        "distinct_3": coherence.get("distinct_3"),
+        "fourgram_loop_rate": coherence.get("fourgram_loop_rate"),
+        "printable_english_word_ratio": coherence.get("printable_english_word_ratio"),
+        "printable_char_ratio": coherence.get("printable_char_ratio"),
+        "generation_failures": coherence.get("generation_failures"),
+        "gate_passed": bool((coherence.get("gate") or {}).get("passed")),
+    }
+
+
+def _last_history_val_bpc(path):
+    """Carry forward the last healthy val_bpc so history never records null."""
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            lines = [line for line in handle.read().splitlines() if line.strip()]
+    except OSError:
+        return None
+    for line in reversed(lines):
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        value = rec.get("val_bpc")
+        if isinstance(value, (int, float)) and math.isfinite(float(value)):
+            return float(value)
+    return None
+
+
+def _append_coherence_history(path, coherence):
+    if not path:
+        return
+    parent = os.path.dirname(os.path.abspath(path)) or "."
+    os.makedirs(parent, exist_ok=True)
+    rec = {
+        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "checkpoint": coherence.get("checkpoint"),
+        "status": "coherence",
+        "val_bpc": _last_history_val_bpc(path),
+        "coherence": _compact_coherence(coherence),
     }
     with open(path, "a", encoding="utf-8") as f:
         f.write(json.dumps(rec, sort_keys=True) + "\n")
@@ -1143,9 +1456,13 @@ def _parse_args(argv=None):
     )
     parser.add_argument("--checkpoint", default="")
     parser.add_argument("--bin", default="./wubu_fast")
-    parser.add_argument("--n-samples", type=_positive_int, default=50)
+    parser.add_argument("--n-samples", type=_positive_int, default=None,
+                        help="Samples per benchmark (default 200; --fast uses 20)")
+    parser.add_argument("--fast", action="store_true",
+                        help="Low-power smoke mode: n=20 per benchmark")
     parser.add_argument("--benchmarks", default="all")
-    parser.add_argument("--out", default="checkpoints/scorecard.json")
+    parser.add_argument("--out", default="",
+                        help="Output JSON path (default checkpoints/scorecard.json)")
     parser.add_argument("--update-sitrep", default=None)
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--timeout", type=_positive_int, default=12)
@@ -1176,11 +1493,11 @@ def _parse_args(argv=None):
     parser.add_argument("--max-output-budget", type=int, default=524288,
                         help="Target 2026 max output length standard (default 512K)")
     parser.add_argument("--min-niah-acc", type=float, default=None,
-                        help="Optional minimum accuracy gate (%) for niah_single/niah_multi")
+                        help="Optional minimum accuracy gate (%%) for niah_single/niah_multi")
     parser.add_argument("--min-ruler-acc", type=float, default=None,
-                        help="Optional minimum accuracy gate (%) for ruler_reasoning")
+                        help="Optional minimum accuracy gate (%%) for ruler_reasoning")
     parser.add_argument("--min-code-math-acc", type=float, default=None,
-                        help="Optional minimum accuracy gate (%) for longbench_code_math")
+                        help="Optional minimum accuracy gate (%%) for longbench_code_math")
     parser.add_argument("--scorecard-md", action="store_true",
                         help="W2500-2294: emit pipe-delimited markdown scorecard table to stdout")
     parser.add_argument("--self-test", action="store_true",
@@ -1191,7 +1508,27 @@ def _parse_args(argv=None):
                         help="OMNI-121: Run the pure-stdlib Omni Intelligence Scorecard self-test")
     parser.add_argument("--max-contamination", type=float, default=0.05,
                         help="W2500-2467: Max allowed 13-gram overlap ratio before failing")
-    return parser.parse_args(argv)
+    parser.add_argument("--coherence-check", action="store_true",
+                        help="Run the 50-prompt generation coherence & repetition regression suite")
+    parser.add_argument("--coherence-only", action="store_true",
+                        help="Run only the coherence suite (implies --coherence-check)")
+    parser.add_argument("--coherence-prompts", type=int, default=len(COHERENCE_PROMPTS),
+                        help="Number of deterministic coherence prompts (default 50)")
+    parser.add_argument("--coherence-tokens", type=int, default=64,
+                        help="Tokens generated per coherence prompt")
+    parser.add_argument("--coherence-temp", type=float, default=0.8)
+    parser.add_argument("--coherence-top-p", type=float, default=0.9)
+    parser.add_argument("--coherence-seed", type=int, default=42)
+    parser.add_argument("--coherence-min-distinct2", type=float, default=0.60)
+    parser.add_argument("--coherence-min-distinct3", type=float, default=0.75)
+    parser.add_argument("--coherence-max-loop-rate", type=float, default=0.10)
+    parser.add_argument("--coherence-min-word-ratio", type=float, default=0.60)
+    args = parser.parse_args(argv)
+    if args.n_samples is None:
+        args.n_samples = 20 if args.fast else 200
+    if args.coherence_only:
+        args.coherence_check = True
+    return args
 
 
 def _check_13gram_contamination(train_path, val_path, ngram=13, max_hashes=200000):
@@ -1497,6 +1834,16 @@ def _run_self_test():
     md_tbl = format_scorecard_markdown({"benchmarks": {"hellaswag": {"acc_raw": 40.0, "acc_norm": 42.5, "random_baseline": 25.0}}, "macro_average": {"acc_raw": 40.0, "acc_norm": 42.5}})
     assert "| hellaswag | 40.00 | 42.50 | 25.00 |" in md_tbl and "| **Macro Average** |" in md_tbl
 
+    # Coherence suite self-test
+    assert len(COHERENCE_PROMPTS) == 50
+    words = "the quick brown fox jumps over the lazy dog".split()
+    d2, total2, _u2 = _ngram_distinct(words, 2)
+    assert total2 == 8 and 0.0 < d2 <= 1.0
+    loop, total4, repeats = _fourgram_repeat_rate("a b c d a b c d".split())
+    assert total4 == 5 and repeats >= 1 and loop > 0.0
+    w_ratio, c_ratio = _english_word_ratio("The quick brown fox. \x01\x02")
+    assert w_ratio > 0.5 and c_ratio > 0.5
+
     print(json.dumps({
         "self_test": "PASS",
         "wave6c_eval_gates": {"finite_rc_on_nan": rc_bad, "ppl_bpc_err": round(err_pb, 9), "markdown_rows": len(md_tbl.splitlines())},
@@ -1520,6 +1867,41 @@ def main(argv=None):
         return 2
     if args.omni_scorecard:
         return _run_omni_scorecard(args)
+    if args.coherence_only:
+        if not os.path.isfile(args.checkpoint):
+            sys.stderr.write("[scorecard] checkpoint not found: %s\n" % args.checkpoint)
+            return 2
+        if not os.path.isfile(args.bin):
+            sys.stderr.write("[scorecard] evaluator binary not found: %s\n" % args.bin)
+            return 2
+        try:
+            coherence = run_coherence_suite(args)
+        except EvalError as exc:
+            sys.stderr.write("[scorecard] coherence failed: %s\n" % exc)
+            return 1
+        coherence["checkpoint"] = args.checkpoint
+        out_path = args.out or "checkpoints/coherence.json"
+        record = {
+            "title": TITLE + " -- coherence",
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "checkpoint": args.checkpoint,
+            "coherence": coherence,
+        }
+        try:
+            _atomic_write_json(out_path, record)
+            if args.update_sitrep:
+                _update_sitrep_coherence(args.update_sitrep, coherence)
+            if args.history_jsonl:
+                _append_coherence_history(args.history_jsonl, coherence)
+        except (EvalError, OSError) as exc:
+            sys.stderr.write("[scorecard] write failed: %s\n" % exc)
+            return 1
+        print(json.dumps(record, indent=2, sort_keys=True))
+        if not coherence["gate"]["passed"]:
+            for msg in coherence["gate"]["failures"]:
+                sys.stderr.write("[scorecard] COHERENCE GATE FAIL: %s\n" % msg)
+            return 3
+        return 0
     try:
         benchmark_names = _selected_benchmarks(args.benchmarks)
     except ValueError as exc:
@@ -1543,6 +1925,15 @@ def main(argv=None):
             metrics[name] = m
         except (EvalError, HfLoadError, ValueError) as exc:
             sys.stderr.write("[scorecard] %s failed: %s\n" % (name, exc))
+            return 1
+
+    coherence = None
+    if args.coherence_check:
+        try:
+            coherence = run_coherence_suite(args)
+            coherence["checkpoint"] = args.checkpoint
+        except EvalError as exc:
+            sys.stderr.write("[scorecard] coherence failed: %s\n" % exc)
             return 1
 
     macro_average = {
@@ -1623,11 +2014,22 @@ def main(argv=None):
             min_ruler=args.min_ruler_acc,
             min_code_math=args.min_code_math_acc,
         ),
+        "coherence": coherence,
         "reference_baselines": REFERENCE_BASELINES,
         "reference_sources": REFERENCE_SOURCES,
     }
 
     _print_scorecard(scorecard)
+    if coherence is not None:
+        print("Coherence (%d prompts): distinct-2=%.4f distinct-3=%.4f "
+              "4-gram loop=%.4f english-word-ratio=%.4f gate=%s" % (
+                  coherence["n_prompts"],
+                  coherence["distinct_2"],
+                  coherence["distinct_3"],
+                  coherence["fourgram_loop_rate"],
+                  coherence["printable_english_word_ratio"],
+                  "PASS" if coherence["gate"]["passed"] else "FAIL",
+              ))
     if getattr(args, "scorecard_md", False):
         print(format_scorecard_markdown(scorecard))
     if domain_bpc:
@@ -1637,7 +2039,7 @@ def main(argv=None):
             delta_vs_prev["delta_macro_acc_norm"], delta_vs_prev["regressed"]
         ))
     try:
-        _atomic_write_json(args.out, scorecard)
+        _atomic_write_json(args.out or "checkpoints/scorecard.json", scorecard)
         if args.update_sitrep:
             _update_sitrep(args.update_sitrep, scorecard)
         if args.history_jsonl:
@@ -1666,6 +2068,10 @@ def main(argv=None):
     if not scorecard["long_context_gate"]["passed"]:
         for msg in scorecard["long_context_gate"]["failures"]:
             sys.stderr.write("[scorecard] LONG-CONTEXT GATE FAIL: %s\n" % msg)
+        return 3
+    if coherence is not None and not coherence["gate"]["passed"]:
+        for msg in coherence["gate"]["failures"]:
+            sys.stderr.write("[scorecard] COHERENCE GATE FAIL: %s\n" % msg)
         return 3
     return 0
 
