@@ -1,0 +1,3013 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "wubu_curriculum.h"
+
+#include <ctype.h>
+#include <float.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+/* ========================================================================== */
+/* Small shared helpers                                                       */
+/* ========================================================================== */
+
+static double clampd(double x, double lo, double hi)
+{
+    if (!isfinite(x)) return lo;
+    if (x < lo) return lo;
+    if (x > hi) return hi;
+    return x;
+}
+
+static uint64_t mix64(uint64_t x)
+{
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+static int next_pow2_log2(uint32_t log2v, uint32_t *out_cap)
+{
+    if (log2v > 30u) return -1;
+    uint32_t cap = 1u << log2v;
+    if (cap == 0u) return -1;
+    *out_cap = cap;
+    return 0;
+}
+
+/* Open-addressing uint64 set with evict-on-full policy (W2500-0838). */
+static int oa_alloc(uint64_t **keys, uint8_t **used, uint32_t cap)
+{
+    *keys = (uint64_t *)calloc(cap, sizeof(uint64_t));
+    *used = (uint8_t *)calloc(cap, sizeof(uint8_t));
+    if (!*keys || !*used) {
+        free(*keys);
+        free(*used);
+        *keys = NULL;
+        *used = NULL;
+        return -1;
+    }
+    return 0;
+}
+
+static bool oa_contains(const uint64_t *keys, const uint8_t *used,
+                        uint32_t cap, uint64_t key)
+{
+    uint32_t mask = cap - 1u;
+    uint32_t idx = (uint32_t)(key & mask);
+    for (uint32_t probe = 0; probe < cap; probe++) {
+        uint32_t at = (idx + probe) & mask;
+        if (!used[at]) return false;
+        if (keys[at] == key) return true;
+    }
+    return false;
+}
+
+static bool oa_insert(uint64_t *keys, uint8_t *used, uint32_t cap,
+                      uint32_t *count, uint64_t key)
+{
+    uint32_t mask = cap - 1u;
+    if (*count >= cap - (cap / 4u)) {
+        memset(used, 0, cap);
+        *count = 0;
+    }
+    uint32_t idx = (uint32_t)(key & mask);
+    for (uint32_t probe = 0; probe < cap; probe++) {
+        uint32_t at = (idx + probe) & mask;
+        if (!used[at]) {
+            used[at] = 1u;
+            keys[at] = key;
+            (*count)++;
+            return true;
+        }
+        if (keys[at] == key) return false;
+    }
+    return false;
+}
+
+static char *read_text_file(const char *path, size_t *out_len)
+{
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return NULL;
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return NULL; }
+    long sz = ftell(fp);
+    if (sz < 0) { fclose(fp); return NULL; }
+    if (fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); return NULL; }
+    size_t n = (size_t)sz;
+    char *buf = (char *)malloc(n + 1u);
+    if (!buf) { fclose(fp); return NULL; }
+    size_t got = fread(buf, 1u, n, fp);
+    fclose(fp);
+    if (got != n) { free(buf); return NULL; }
+    buf[n] = '\0';
+    if (out_len) *out_len = n;
+    return buf;
+}
+
+static int write_bytes_atomic(const char *path, const void *data, size_t len)
+{
+    size_t plen = strlen(path);
+    if (plen == 0 || plen + 8u > 1024u) return -1;
+    char tmp[1024];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    FILE *fp = fopen(tmp, "wb");
+    if (!fp) return -2;
+    if (len > 0 && fwrite(data, 1u, len, fp) != len) {
+        fclose(fp);
+        remove(tmp);
+        return -3;
+    }
+    if (fclose(fp) != 0) {
+        remove(tmp);
+        return -4;
+    }
+    if (rename(tmp, path) != 0) {
+        remove(tmp);
+        return -5;
+    }
+    return 0;
+}
+
+/* ========================================================================== */
+/* 1. Streaming xxHash64                                                      */
+/* ========================================================================== */
+
+#define WUBU_XXH_PRIME64_1 11400714785074694791ULL
+#define WUBU_XXH_PRIME64_2 14029467366897019727ULL
+#define WUBU_XXH_PRIME64_3  1609587929392839161ULL
+#define WUBU_XXH_PRIME64_4  9650029242287828579ULL
+#define WUBU_XXH_PRIME64_5  2870177450012600261ULL
+
+static uint64_t xxh_round(uint64_t acc, uint64_t input)
+{
+    acc += input * WUBU_XXH_PRIME64_2;
+    acc = (acc << 31) | (acc >> 33);
+    acc *= WUBU_XXH_PRIME64_1;
+    return acc;
+}
+
+static uint64_t xxh_merge(uint64_t acc, uint64_t val)
+{
+    acc ^= xxh_round(0, val);
+    acc = acc * WUBU_XXH_PRIME64_1 + WUBU_XXH_PRIME64_4;
+    return acc;
+}
+
+static uint64_t xxh_read64(const unsigned char *p)
+{
+    uint64_t v = 0;
+    for (int i = 7; i >= 0; i--) v = (v << 8) | (uint64_t)p[i];
+    return v;
+}
+
+static uint32_t xxh_read32(const unsigned char *p)
+{
+    uint32_t v = 0;
+    for (int i = 3; i >= 0; i--) v = (v << 8) | (uint32_t)p[i];
+    return v;
+}
+
+void wubu_xxh64_init(WuBuXxHash64 *st, uint64_t seed)
+{
+    if (!st) return;
+    memset(st, 0, sizeof(*st));
+    st->seed = seed;
+    st->v1 = seed + WUBU_XXH_PRIME64_1 + WUBU_XXH_PRIME64_2;
+    st->v2 = seed + WUBU_XXH_PRIME64_2;
+    st->v3 = seed;
+    st->v4 = seed - WUBU_XXH_PRIME64_1;
+}
+
+void wubu_xxh64_update(WuBuXxHash64 *st, const void *data, size_t len)
+{
+    if (!st || (!data && len > 0)) return;
+    const unsigned char *p = (const unsigned char *)data;
+    st->total_len += (uint64_t)len;
+
+    if (st->memsize + len < 32u) {
+        if (len > 0) {
+            memcpy(st->mem + st->memsize, p, len);
+            st->memsize += len;
+        }
+        return;
+    }
+
+    size_t off = 0;
+    if (st->memsize > 0) {
+        size_t fill = 32u - st->memsize;
+        memcpy(st->mem + st->memsize, p, fill);
+        st->v1 = xxh_round(st->v1, xxh_read64(st->mem + 0));
+        st->v2 = xxh_round(st->v2, xxh_read64(st->mem + 8));
+        st->v3 = xxh_round(st->v3, xxh_read64(st->mem + 16));
+        st->v4 = xxh_round(st->v4, xxh_read64(st->mem + 24));
+        off += fill;
+        st->memsize = 0;
+    }
+
+    while (off + 32u <= len) {
+        st->v1 = xxh_round(st->v1, xxh_read64(p + off + 0));
+        st->v2 = xxh_round(st->v2, xxh_read64(p + off + 8));
+        st->v3 = xxh_round(st->v3, xxh_read64(p + off + 16));
+        st->v4 = xxh_round(st->v4, xxh_read64(p + off + 24));
+        off += 32u;
+    }
+
+    size_t rem = len - off;
+    if (rem > 0) {
+        memcpy(st->mem, p + off, rem);
+        st->memsize = rem;
+    }
+}
+
+uint64_t wubu_xxh64_digest(const WuBuXxHash64 *st)
+{
+    if (!st) return 0;
+    uint64_t h64;
+    if (st->total_len >= 32u) {
+        h64 = (st->v1 << 1) | (st->v1 >> 63);
+        h64 += (st->v2 << 7) | (st->v2 >> 57);
+        h64 += (st->v3 << 12) | (st->v3 >> 52);
+        h64 += (st->v4 << 18) | (st->v4 >> 46);
+        h64 = xxh_merge(h64, st->v1);
+        h64 = xxh_merge(h64, st->v2);
+        h64 = xxh_merge(h64, st->v3);
+        h64 = xxh_merge(h64, st->v4);
+    } else {
+        h64 = st->seed + WUBU_XXH_PRIME64_5;
+    }
+    h64 += st->total_len;
+
+    const unsigned char *p = st->mem;
+    size_t rem = st->memsize;
+    while (rem >= 8u) {
+        h64 ^= xxh_round(0, xxh_read64(p));
+        h64 = ((h64 << 27) | (h64 >> 37)) * WUBU_XXH_PRIME64_1 + WUBU_XXH_PRIME64_4;
+        p += 8u;
+        rem -= 8u;
+    }
+    if (rem >= 4u) {
+        h64 ^= (uint64_t)xxh_read32(p) * WUBU_XXH_PRIME64_1;
+        h64 = ((h64 << 23) | (h64 >> 41)) * WUBU_XXH_PRIME64_2 + WUBU_XXH_PRIME64_3;
+        p += 4u;
+        rem -= 4u;
+    }
+    while (rem > 0) {
+        h64 ^= (uint64_t)(*p) * WUBU_XXH_PRIME64_5;
+        h64 = ((h64 << 11) | (h64 >> 53)) * WUBU_XXH_PRIME64_1;
+        p++;
+        rem--;
+    }
+
+    h64 ^= h64 >> 33;
+    h64 *= WUBU_XXH_PRIME64_2;
+    h64 ^= h64 >> 29;
+    h64 *= WUBU_XXH_PRIME64_3;
+    h64 ^= h64 >> 32;
+    return h64;
+}
+
+uint64_t wubu_xxh64(const void *data, size_t len, uint64_t seed)
+{
+    WuBuXxHash64 st;
+    wubu_xxh64_init(&st, seed);
+    wubu_xxh64_update(&st, data, len);
+    return wubu_xxh64_digest(&st);
+}
+
+/* ========================================================================== */
+/* 2. Deterministic RNG                                                       */
+/* ========================================================================== */
+
+void wubu_rng_seed(WuBuRng *rng, uint64_t seed)
+{
+    if (!rng) return;
+    rng->state = seed;
+}
+
+uint64_t wubu_rng_next(WuBuRng *rng)
+{
+    if (!rng) return 0;
+    rng->state += 0x9e3779b97f4a7c15ULL;
+    uint64_t z = rng->state;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}
+
+double wubu_rng_uniform(WuBuRng *rng)
+{
+    return (double)(wubu_rng_next(rng) >> 11) * (1.0 / 9007199254740992.0);
+}
+
+uint32_t wubu_rng_bounded(WuBuRng *rng, uint32_t bound)
+{
+    if (bound == 0u) return 0u;
+    return (uint32_t)(wubu_rng_next(rng) % (uint64_t)bound);
+}
+
+void wubu_rng_shuffle_u32(WuBuRng *rng, uint32_t *arr, uint32_t n)
+{
+    if (!rng || !arr || n < 2u) return;
+    for (uint32_t i = n - 1u; i > 0u; i--) {
+        uint32_t j = wubu_rng_bounded(rng, i + 1u);
+        uint32_t tmp = arr[i];
+        arr[i] = arr[j];
+        arr[j] = tmp;
+    }
+}
+
+/* ========================================================================== */
+/* 3. Text statistics, byte-bigram model and quality gates                    */
+/* ========================================================================== */
+
+double wubu_byte_entropy_bits(const uint8_t *data, size_t len)
+{
+    if (!data || len == 0) return 0.0;
+    uint64_t hist[256];
+    memset(hist, 0, sizeof(hist));
+    for (size_t i = 0; i < len; i++) hist[data[i]]++;
+    double h = 0.0;
+    double inv = 1.0 / (double)len;
+    for (uint32_t b = 0; b < 256u; b++) {
+        if (hist[b] == 0) continue;
+        double p = (double)hist[b] * inv;
+        h -= p * (log(p) / log(2.0));
+    }
+    return h;
+}
+
+size_t wubu_text_normalize_whitespace(const char *in, size_t len,
+                                      char *out, size_t out_cap)
+{
+    if (!in || !out || out_cap == 0) return 0;
+    size_t w = 0;
+    bool pending_space = false;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)in[i];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
+            c == '\v' || c == '\f') {
+            if (w > 0) pending_space = true;
+            continue;
+        }
+        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
+        if (pending_space) {
+            if (w + 1u >= out_cap) break;
+            out[w++] = ' ';
+            pending_space = false;
+        }
+        if (w + 1u >= out_cap) break;
+        out[w++] = (char)c;
+    }
+    out[w] = '\0';
+    return w;
+}
+
+double wubu_line_repeat_ratio(const uint8_t *data, size_t len,
+                              uint32_t *line_hashes, uint32_t max_hashes)
+{
+    if (!data || len == 0 || !line_hashes || max_hashes == 0u) return 0.0;
+    uint32_t cap = 1u;
+    while (cap < max_hashes && cap < (1u << 30)) cap <<= 1;
+    memset(line_hashes, 0, (size_t)cap * sizeof(uint32_t));
+    uint32_t mask = cap - 1u;
+    uint64_t nonempty = 0;
+    uint64_t dup = 0;
+    size_t start = 0;
+    for (size_t i = 0; i <= len; i++) {
+        if (i != len && data[i] != '\n') continue;
+        size_t s = start;
+        size_t e = i;
+        while (s < e && (data[s] == ' ' || data[s] == '\t' || data[s] == '\r')) s++;
+        while (e > s && (data[e - 1u] == ' ' || data[e - 1u] == '\t' || data[e - 1u] == '\r')) e--;
+        if (e > s) {
+            nonempty++;
+            uint32_t h = (uint32_t)wubu_xxh64(data + s, e - s, 0);
+            if (h == 0u) h = 1u;
+            uint32_t at = h & mask;
+            bool found = false;
+            for (uint32_t probe = 0; probe < cap; probe++) {
+                uint32_t slot = (at + probe) & mask;
+                if (line_hashes[slot] == 0u) {
+                    line_hashes[slot] = h;
+                    break;
+                }
+                if (line_hashes[slot] == h) {
+                    found = true;
+                    break;
+                }
+            }
+            if (found) dup++;
+        }
+        start = i + 1u;
+    }
+    return (nonempty > 0) ? (double)dup / (double)nonempty : 0.0;
+}
+
+void wubu_bigram_init(WuBuByteBigramModel *m)
+{
+    if (!m) return;
+    memset(m, 0, sizeof(*m));
+    for (uint32_t i = 0; i < 256u; i++) {
+        m->unigram[i] = 256u;
+        for (uint32_t j = 0; j < 256u; j++) {
+            m->bigram[i][j] = 1u;
+        }
+    }
+    m->total = 65536u;
+}
+
+void wubu_bigram_train(WuBuByteBigramModel *m, const uint8_t *data, size_t len)
+{
+    if (!m || !data || len == 0) return;
+    for (size_t i = 0; i < len; i++) {
+        m->unigram[data[i]]++;
+        if (i > 0) m->bigram[data[i - 1u]][data[i]]++;
+    }
+    m->total += (uint64_t)len;
+}
+
+double wubu_bigram_cross_entropy(const WuBuByteBigramModel *m,
+                                 const uint8_t *data, size_t len,
+                                 double smoothing)
+{
+    if (!m || !data || len < 2u) return log(256.0) / log(2.0);
+    double sm = (smoothing > 0.0) ? smoothing : 1e-9;
+    double ce = 0.0;
+    for (size_t i = 1; i < len; i++) {
+        uint32_t prev = data[i - 1u];
+        uint32_t cur = data[i];
+        double num = (double)m->bigram[prev][cur] + sm;
+        double den = (double)m->unigram[prev] + sm * 256.0;
+        double p = num / den;
+        if (p < 1e-300) p = 1e-300;
+        if (p > 1.0) p = 1.0;
+        ce += -(log(p) / log(2.0));
+    }
+    return ce / (double)(len - 1u);
+}
+
+void wubu_quality_config_default(WuBuQualityConfig *cfg)
+{
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->min_doc_bytes = 64u;
+    cfg->max_doc_bytes = 1048576u;
+    cfg->min_unique_bytes = 8u;
+    cfg->min_unique_tokens = 8u;
+    cfg->min_token_len = 2u;
+    cfg->token_table_log2 = 10u;
+    cfg->line_table_log2 = 10u;
+    cfg->min_entropy_bits = 1.0;
+    cfg->max_entropy_bits = 7.95;
+    cfg->max_line_repeat_ratio = 0.5;
+    cfg->min_bigram_perplexity = 1.0;
+    cfg->max_bigram_perplexity = 1.0e6;
+    cfg->bigram_smoothing = 0.1;
+    cfg->anneal_strictness = 1.2;
+    cfg->min_bigram_train_bytes = 256u;
+}
+
+static uint32_t count_unique_tokens(const uint8_t *data, size_t len,
+                                    uint32_t min_token_len,
+                                    uint32_t table_log2)
+{
+    if (!data || len == 0) return 0u;
+    uint32_t log2v = table_log2;
+    if (log2v < 4u) log2v = 4u;
+    if (log2v > 16u) log2v = 16u;
+    uint32_t cap = 1u << log2v;
+    uint64_t *keys = (uint64_t *)calloc(cap, sizeof(uint64_t));
+    uint8_t *used = (uint8_t *)calloc(cap, sizeof(uint8_t));
+    if (!keys || !used) {
+        free(keys);
+        free(used);
+        return 0u;
+    }
+    uint32_t count = 0;
+    uint32_t out = 0;
+    size_t start = 0;
+    for (size_t i = 0; i <= len; i++) {
+        if (i != len && !isspace(data[i])) continue;
+        size_t tl = i - start;
+        if (tl >= (size_t)min_token_len) {
+            uint64_t h = wubu_xxh64(data + start, tl, 0x51ed270bULL);
+            oa_insert(keys, used, cap, &count, h);
+        }
+        start = i + 1u;
+    }
+    out = count;
+    free(keys);
+    free(used);
+    return out;
+}
+
+void wubu_quality_evaluate(const WuBuByteBigramModel *bigram,
+                           const WuBuQualityConfig *cfg,
+                           bool anneal_mode,
+                           const uint8_t *data, size_t len,
+                           WuBuQualityReport *out)
+{
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!cfg || !data || len == 0) {
+        out->accepted = false;
+        out->reason = WUBU_QUALITY_ARG;
+        return;
+    }
+
+    double strict = 1.0;
+    if (anneal_mode && cfg->anneal_strictness > 1.0) strict = cfg->anneal_strictness;
+
+    out->entropy_bits = wubu_byte_entropy_bits(data, len);
+
+    uint8_t seen[256];
+    memset(seen, 0, sizeof(seen));
+    for (size_t i = 0; i < len; i++) seen[data[i]] = 1u;
+    uint32_t unique_bytes = 0;
+    for (uint32_t b = 0; b < 256u; b++) {
+        if (seen[b]) unique_bytes++;
+    }
+    out->unique_bytes = unique_bytes;
+
+    uint32_t line_log2 = cfg->line_table_log2;
+    if (line_log2 < 4u) line_log2 = 4u;
+    if (line_log2 > 16u) line_log2 = 16u;
+    uint32_t line_cap = 1u << line_log2;
+    uint64_t *line_keys = (uint64_t *)calloc(line_cap, sizeof(uint64_t));
+    uint8_t *line_used = (uint8_t *)calloc(line_cap, sizeof(uint8_t));
+    if (line_keys && line_used) {
+        uint32_t count = 0;
+        uint64_t nonempty = 0;
+        uint64_t dup = 0;
+        size_t start = 0;
+        for (size_t i = 0; i <= len; i++) {
+            if (i != len && data[i] != '\n') continue;
+            size_t s = start;
+            size_t e = i;
+            while (s < e && (data[s] == ' ' || data[s] == '\t' || data[s] == '\r')) s++;
+            while (e > s && (data[e - 1u] == ' ' || data[e - 1u] == '\t' || data[e - 1u] == '\r')) e--;
+            if (e > s) {
+                nonempty++;
+                uint64_t h = wubu_xxh64(data + s, e - s, 0);
+                if (!oa_insert(line_keys, line_used, line_cap, &count, h)) dup++;
+            }
+            start = i + 1u;
+        }
+        out->line_repeat_ratio = (nonempty > 0)
+                                 ? (double)dup / (double)nonempty : 0.0;
+    }
+    free(line_keys);
+    free(line_used);
+
+    if (len > 0) {
+        out->unique_tokens = count_unique_tokens(data, len, cfg->min_token_len,
+                                                 cfg->token_table_log2);
+    }
+
+    out->bigram_perplexity = 0.0;
+    if (bigram && bigram->total >= cfg->min_bigram_train_bytes && len >= 2u) {
+        double ce = wubu_bigram_cross_entropy(bigram, data, len,
+                                              cfg->bigram_smoothing);
+        ce = clampd(ce, 0.0, 64.0);
+        out->bigram_perplexity = exp2(ce);
+    }
+
+    uint32_t min_bytes = cfg->min_doc_bytes;
+    uint32_t max_bytes = cfg->max_doc_bytes;
+    uint32_t min_unique_bytes = cfg->min_unique_bytes;
+    uint32_t min_unique_tokens = cfg->min_unique_tokens;
+    double min_entropy = cfg->min_entropy_bits;
+    double max_entropy = cfg->max_entropy_bits;
+    double max_repeat = cfg->max_line_repeat_ratio;
+    double min_ppl = cfg->min_bigram_perplexity;
+    double max_ppl = cfg->max_bigram_perplexity;
+
+    if (strict > 1.0) {
+        min_unique_bytes = (uint32_t)((double)min_unique_bytes * strict);
+        min_unique_tokens = (uint32_t)((double)min_unique_tokens * strict);
+        min_entropy *= strict;
+        max_entropy /= strict;
+        max_repeat /= strict;
+        max_ppl /= strict;
+        max_bytes = (uint32_t)((double)max_bytes / strict);
+        if (max_bytes < min_bytes) max_bytes = min_bytes;
+    }
+
+    if (len < (size_t)min_bytes) {
+        out->accepted = false;
+        out->reason = WUBU_QUALITY_TOO_SHORT;
+        return;
+    }
+    if (len > (size_t)max_bytes) {
+        out->accepted = false;
+        out->reason = WUBU_QUALITY_TOO_LONG;
+        return;
+    }
+    if (unique_bytes < min_unique_bytes) {
+        out->accepted = false;
+        out->reason = WUBU_QUALITY_LOW_DIVERSITY;
+        return;
+    }
+    if (out->unique_tokens < min_unique_tokens) {
+        out->accepted = false;
+        out->reason = WUBU_QUALITY_TOKEN_DIVERSITY;
+        return;
+    }
+    if (out->entropy_bits < min_entropy) {
+        out->accepted = false;
+        out->reason = WUBU_QUALITY_LOW_ENTROPY;
+        return;
+    }
+    if (out->entropy_bits > max_entropy) {
+        out->accepted = false;
+        out->reason = WUBU_QUALITY_HIGH_ENTROPY;
+        return;
+    }
+    if (out->line_repeat_ratio > max_repeat) {
+        out->accepted = false;
+        out->reason = WUBU_QUALITY_REPETITIVE_LINES;
+        return;
+    }
+    if (out->bigram_perplexity > 0.0) {
+        if (out->bigram_perplexity < min_ppl) {
+            out->accepted = false;
+            out->reason = WUBU_QUALITY_PERPLEXITY_LOW;
+            return;
+        }
+        if (out->bigram_perplexity > max_ppl) {
+            out->accepted = false;
+            out->reason = WUBU_QUALITY_PERPLEXITY_HIGH;
+            return;
+        }
+    }
+
+    out->accepted = true;
+    out->reason = WUBU_QUALITY_OK;
+}
+
+const char *wubu_quality_reason_name(uint32_t reason)
+{
+    switch (reason) {
+    case WUBU_QUALITY_OK: return "ok";
+    case WUBU_QUALITY_TOO_SHORT: return "too_short";
+    case WUBU_QUALITY_TOO_LONG: return "too_long";
+    case WUBU_QUALITY_LOW_DIVERSITY: return "low_diversity";
+    case WUBU_QUALITY_LOW_ENTROPY: return "low_entropy";
+    case WUBU_QUALITY_HIGH_ENTROPY: return "high_entropy";
+    case WUBU_QUALITY_REPETITIVE_LINES: return "repetitive_lines";
+    case WUBU_QUALITY_PERPLEXITY_LOW: return "perplexity_low";
+    case WUBU_QUALITY_PERPLEXITY_HIGH: return "perplexity_high";
+    case WUBU_QUALITY_TOKEN_DIVERSITY: return "token_diversity";
+    default: return "arg";
+    }
+}
+
+/* ========================================================================== */
+/* 4. Streaming near-duplicate filter                                         */
+/* ========================================================================== */
+
+void wubu_dedup_config_default(WuBuDedupConfig *cfg)
+{
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->seed = 0x9e3779b97f4a7c15ULL;
+    cfg->shingle_bytes = 5u;
+    cfg->minhash_rows = 32u;
+    cfg->minhash_bands = 4u;
+    cfg->jaccard_threshold = 0.8;
+    cfg->bloom_bits_log2 = 22u;
+    cfg->bloom_hashes = 3u;
+    cfg->exact_window_log2 = 12u;
+    cfg->lsh_buckets_log2 = 11u;
+    cfg->lsh_bucket_cap = 4u;
+    cfg->open_table_log2 = 14u;
+    cfg->countmin_depth = 4u;
+    cfg->countmin_width_log2 = 16u;
+    cfg->chunk_bytes = 64u;
+    cfg->max_dup_fraction = 0.5;
+    cfg->countmin_max_count = 4u;
+}
+
+int wubu_dedup_init(WuBuDedupFilter *f, const WuBuDedupConfig *cfg)
+{
+    if (!f || !cfg) return -1;
+    if (cfg->minhash_rows == 0u || cfg->minhash_bands == 0u ||
+        cfg->minhash_rows % cfg->minhash_bands != 0u) return -2;
+    if (cfg->shingle_bytes == 0u || cfg->chunk_bytes == 0u) return -3;
+    if (cfg->bloom_bits_log2 == 0u || cfg->bloom_bits_log2 > 30u) return -4;
+    if (cfg->bloom_hashes == 0u || cfg->bloom_hashes > 16u) return -5;
+    if (cfg->exact_window_log2 == 0u || cfg->exact_window_log2 > 24u) return -6;
+    if (cfg->lsh_buckets_log2 == 0u || cfg->lsh_buckets_log2 > 20u) return -7;
+    if (cfg->lsh_bucket_cap == 0u || cfg->open_table_log2 == 0u ||
+        cfg->open_table_log2 > 24u) return -8;
+    if (cfg->countmin_depth == 0u || cfg->countmin_width_log2 == 0u ||
+        cfg->countmin_width_log2 > 20u) return -9;
+    if (cfg->jaccard_threshold < 0.0 || cfg->jaccard_threshold > 1.0) return -10;
+    if (cfg->max_dup_fraction < 0.0 || cfg->max_dup_fraction > 1.0) return -11;
+
+    memset(f, 0, sizeof(*f));
+    f->cfg = *cfg;
+
+    if (next_pow2_log2(cfg->exact_window_log2, &f->exact_cap) != 0) return -12;
+    if (next_pow2_log2(cfg->open_table_log2, &f->open_cap) != 0) return -13;
+    if (next_pow2_log2(cfg->lsh_buckets_log2, &f->lsh_buckets) != 0) return -14;
+    if (next_pow2_log2(cfg->countmin_width_log2, &f->cm_width) != 0) return -15;
+    f->lsh_cap = cfg->lsh_bucket_cap;
+    f->lsh_rows = cfg->minhash_rows;
+    f->lsh_bands = cfg->minhash_bands;
+    f->lsh_rows_per_band = cfg->minhash_rows / cfg->minhash_bands;
+    f->cm_depth = cfg->countmin_depth;
+    uint64_t bloom_bits = 1ULL << cfg->bloom_bits_log2;
+    f->bloom_words = (size_t)((bloom_bits + 63ULL) / 64ULL);
+
+    if (oa_alloc(&f->exact_keys, &f->exact_used, f->exact_cap) != 0) goto fail;
+    if (oa_alloc(&f->open_keys, &f->open_used, f->open_cap) != 0) goto fail;
+    f->bloom = (uint64_t *)calloc(f->bloom_words, sizeof(uint64_t));
+    f->lsh_counts = (uint32_t *)calloc(f->lsh_buckets, sizeof(uint32_t));
+    size_t lsh_slots = (size_t)f->lsh_buckets * (size_t)f->lsh_cap;
+    if (f->lsh_cap != 0 && lsh_slots > SIZE_MAX / (size_t)f->lsh_rows) goto fail;
+    f->lsh_sigs = (uint64_t *)calloc(lsh_slots * (size_t)f->lsh_rows,
+                                     sizeof(uint64_t));
+    f->cm_sketch = (uint16_t *)calloc((size_t)f->cm_depth * f->cm_width,
+                                      sizeof(uint16_t));
+    f->scratch_sig = (uint64_t *)calloc(f->lsh_rows, sizeof(uint64_t));
+    if (!f->bloom || !f->lsh_counts || !f->lsh_sigs || !f->cm_sketch ||
+        !f->scratch_sig) goto fail;
+    return 0;
+
+fail:
+    wubu_dedup_destroy(f);
+    return -16;
+}
+
+void wubu_dedup_destroy(WuBuDedupFilter *f)
+{
+    if (!f) return;
+    free(f->exact_keys);
+    free(f->exact_used);
+    free(f->bloom);
+    free(f->lsh_sigs);
+    free(f->lsh_counts);
+    free(f->open_keys);
+    free(f->open_used);
+    free(f->cm_sketch);
+    free(f->scratch_sig);
+    free(f->norm_buf);
+    free(f->block_hashes);
+    memset(f, 0, sizeof(*f));
+}
+
+static bool bloom_test_bit(const WuBuDedupFilter *f, uint64_t h)
+{
+    uint64_t bits = 1ULL << f->cfg.bloom_bits_log2;
+    uint64_t mask = bits - 1ULL;
+    uint64_t h1 = mix64(h);
+    uint64_t h2 = mix64(h ^ 0x9e3779b97f4a7c15ULL) | 1ULL;
+    for (uint32_t i = 0; i < f->cfg.bloom_hashes; i++) {
+        uint64_t bit = (h1 + (uint64_t)i * h2) & mask;
+        if ((f->bloom[bit >> 6] & (1ULL << (bit & 63ULL))) == 0ULL) return false;
+    }
+    return true;
+}
+
+static void bloom_set_bit(WuBuDedupFilter *f, uint64_t h)
+{
+    uint64_t bits = 1ULL << f->cfg.bloom_bits_log2;
+    uint64_t mask = bits - 1ULL;
+    uint64_t h1 = mix64(h);
+    uint64_t h2 = mix64(h ^ 0x9e3779b97f4a7c15ULL) | 1ULL;
+    for (uint32_t i = 0; i < f->cfg.bloom_hashes; i++) {
+        uint64_t bit = (h1 + (uint64_t)i * h2) & mask;
+        f->bloom[bit >> 6] |= (1ULL << (bit & 63ULL));
+    }
+}
+
+static uint16_t countmin_estimate(const WuBuDedupFilter *f, uint64_t h)
+{
+    uint32_t mask = f->cm_width - 1u;
+    uint16_t best = UINT16_MAX;
+    for (uint32_t d = 0; d < f->cm_depth; d++) {
+        uint32_t col = (uint32_t)(mix64(h + ((uint64_t)d + 1ULL) *
+                           0x9e3779b97f4a7c15ULL) & mask);
+        uint16_t v = f->cm_sketch[(size_t)d * f->cm_width + col];
+        if (v < best) best = v;
+    }
+    return best;
+}
+
+static void countmin_increment(WuBuDedupFilter *f, uint64_t h)
+{
+    uint32_t mask = f->cm_width - 1u;
+    for (uint32_t d = 0; d < f->cm_depth; d++) {
+        uint32_t col = (uint32_t)(mix64(h + ((uint64_t)d + 1ULL) *
+                           0x9e3779b97f4a7c15ULL) & mask);
+        uint16_t *cell = &f->cm_sketch[(size_t)d * f->cm_width + col];
+        if (*cell < UINT16_MAX) (*cell)++;
+    }
+}
+
+void wubu_dedup_minhash(const WuBuDedupConfig *cfg, const uint8_t *doc, size_t len,
+                        uint64_t *sig)
+{
+    if (!cfg || !sig || cfg->minhash_rows == 0u) return;
+    uint32_t rows = cfg->minhash_rows;
+    for (uint32_t r = 0; r < rows; r++) sig[r] = UINT64_MAX;
+    if (!doc || len == 0) {
+        for (uint32_t r = 0; r < rows; r++) sig[r] = 0;
+        return;
+    }
+    uint32_t sh = cfg->shingle_bytes ? cfg->shingle_bytes : 1u;
+    if (len < (size_t)sh) {
+        uint64_t h = wubu_xxh64(doc, len, cfg->seed);
+        for (uint32_t r = 0; r < rows; r++) {
+            sig[r] = mix64(h ^ ((uint64_t)r * 0x9e3779b97f4a7c15ULL + cfg->seed));
+        }
+        return;
+    }
+    for (size_t off = 0; off + (size_t)sh <= len; off++) {
+        uint64_t h = wubu_xxh64(doc + off, sh, cfg->seed);
+        for (uint32_t r = 0; r < rows; r++) {
+            uint64_t v = mix64(h ^ ((uint64_t)r * 0x9e3779b97f4a7c15ULL + cfg->seed));
+            if (v < sig[r]) sig[r] = v;
+        }
+    }
+}
+
+double wubu_dedup_jaccard(const uint64_t *sig_a, const uint64_t *sig_b,
+                          uint32_t rows)
+{
+    if (!sig_a || !sig_b || rows == 0u) return 0.0;
+    uint32_t eq = 0;
+    for (uint32_t r = 0; r < rows; r++) {
+        if (sig_a[r] == sig_b[r]) eq++;
+    }
+    return (double)eq / (double)rows;
+}
+
+static uint64_t dedup_band_hash(const WuBuDedupConfig *cfg, const uint64_t *sig,
+                                uint32_t band, uint32_t rows_per_band)
+{
+    return wubu_xxh64(sig + (size_t)band * rows_per_band,
+                      (size_t)rows_per_band * sizeof(uint64_t),
+                      cfg->seed ^ ((uint64_t)band + 1ULL) *
+                      0x9e3779b97f4a7c15ULL);
+}
+
+static uint32_t dedup_lsh_find(WuBuDedupFilter *f, const uint64_t *sig)
+{
+    uint32_t bucket_mask = f->lsh_buckets - 1u;
+    for (uint32_t band = 0; band < f->lsh_bands; band++) {
+        uint64_t bh = dedup_band_hash(&f->cfg, sig, band, f->lsh_rows_per_band);
+        uint32_t bucket = (uint32_t)(bh & bucket_mask);
+        uint32_t count = f->lsh_counts[bucket];
+        if (count > f->lsh_cap) count = f->lsh_cap;
+        for (uint32_t j = 0; j < count; j++) {
+            const uint64_t *stored = f->lsh_sigs +
+                ((size_t)bucket * f->lsh_cap + j) * f->lsh_rows;
+            if (wubu_dedup_jaccard(sig, stored, f->lsh_rows) >=
+                f->cfg.jaccard_threshold) {
+                return 1u;
+            }
+        }
+    }
+    return 0u;
+}
+
+static void dedup_lsh_insert(WuBuDedupFilter *f, const uint64_t *sig,
+                             uint64_t doc_hash)
+{
+    uint32_t bucket_mask = f->lsh_buckets - 1u;
+    for (uint32_t band = 0; band < f->lsh_bands; band++) {
+        uint64_t bh = dedup_band_hash(&f->cfg, sig, band, f->lsh_rows_per_band);
+        uint32_t bucket = (uint32_t)(bh & bucket_mask);
+        uint32_t at = f->lsh_counts[bucket];
+        if (at >= f->lsh_cap) {
+            at = (uint32_t)(mix64(doc_hash ^ (uint64_t)band) % f->lsh_cap);
+        } else {
+            f->lsh_counts[bucket] = at + 1u;
+        }
+        memcpy(f->lsh_sigs + ((size_t)bucket * f->lsh_cap + at) * f->lsh_rows,
+               sig, (size_t)f->lsh_rows * sizeof(uint64_t));
+    }
+}
+
+static int dedup_prepare_scratch(WuBuDedupFilter *f, size_t doc_len)
+{
+    if (f->norm_cap < doc_len + 1u) {
+        size_t want = doc_len + 1u;
+        uint8_t *nb = (uint8_t *)realloc(f->norm_buf, want);
+        if (!nb) return -1;
+        f->norm_buf = nb;
+        f->norm_cap = want;
+    }
+    size_t chunk = f->cfg.chunk_bytes ? f->cfg.chunk_bytes : 1u;
+    size_t blocks = (doc_len + chunk - 1u) / chunk;
+    if (blocks == 0u) blocks = 1u;
+    uint64_t *bh = (uint64_t *)realloc(f->block_hashes,
+                                       blocks * sizeof(uint64_t));
+    if (!bh) return -1;
+    f->block_hashes = bh;
+    return 0;
+}
+
+uint32_t wubu_dedup_check(WuBuDedupFilter *f, const uint8_t *doc, size_t len)
+{
+    if (!f || !doc || len == 0) return WUBU_DEDUP_REJECT_ARG;
+    f->docs_seen++;
+    f->bytes_seen += (uint64_t)len;
+
+    if (dedup_prepare_scratch(f, len) != 0) return WUBU_DEDUP_REJECT_ARG;
+    size_t nlen = wubu_text_normalize_whitespace((const char *)doc, len,
+                                                 (char *)f->norm_buf,
+                                                 f->norm_cap);
+    if (nlen == 0) {
+        f->docs_rejected++;
+        f->reject_exact++;
+        return WUBU_DEDUP_REJECT_EXACT;
+    }
+
+    uint64_t doc_hash = wubu_xxh64(f->norm_buf, nlen, f->cfg.seed);
+
+    /* W2500-0827: bounded exact-hash LRU set. */
+    if (oa_contains(f->exact_keys, f->exact_used, f->exact_cap, doc_hash)) {
+        f->docs_rejected++;
+        f->reject_exact++;
+        return WUBU_DEDUP_REJECT_EXACT;
+    }
+
+    /* W2500-0829 / W2500-0838 / W2500-0849: block-level Bloom, open table, CM. */
+    size_t chunk = f->cfg.chunk_bytes ? f->cfg.chunk_bytes : 1u;
+    size_t nblocks = (nlen + chunk - 1u) / chunk;
+    uint64_t bloom_hits = 0;
+    uint64_t open_hits = 0;
+    for (size_t b = 0; b < nblocks; b++) {
+        size_t off = b * chunk;
+        size_t blen = (nlen - off < chunk) ? (nlen - off) : chunk;
+        uint64_t bh = wubu_xxh64(f->norm_buf + off, blen, f->cfg.seed ^ 1ULL);
+        f->block_hashes[b] = bh;
+        f->bloom_probes++;
+        if (bloom_test_bit(f, bh)) {
+            bloom_hits++;
+            f->bloom_hits++;
+        }
+        if (countmin_estimate(f, bh) >= f->cfg.countmin_max_count) {
+            f->docs_rejected++;
+            f->reject_countmin++;
+            return WUBU_DEDUP_REJECT_COUNTMIN;
+        }
+        if (oa_contains(f->open_keys, f->open_used, f->open_cap, bh)) {
+            open_hits++;
+        }
+    }
+    double bloom_frac = (nblocks > 0)
+                        ? (double)bloom_hits / (double)nblocks : 0.0;
+    double open_frac = (nblocks > 0)
+                       ? (double)open_hits / (double)nblocks : 0.0;
+    if (bloom_frac >= f->cfg.max_dup_fraction) {
+        f->docs_rejected++;
+        f->reject_bloom++;
+        return WUBU_DEDUP_REJECT_BLOOM;
+    }
+    if (open_frac >= f->cfg.max_dup_fraction) {
+        f->docs_rejected++;
+        f->reject_fraction++;
+        return WUBU_DEDUP_REJECT_FRACTION;
+    }
+
+    /* W2500-0826: MinHash banded LSH near-duplicate verification. */
+    wubu_dedup_minhash(&f->cfg, f->norm_buf, nlen, f->scratch_sig);
+    if (dedup_lsh_find(f, f->scratch_sig) != 0u) {
+        f->docs_rejected++;
+        f->reject_minhash++;
+        return WUBU_DEDUP_REJECT_MINHASH;
+    }
+
+    /* Accepted: commit to all bounded structures. */
+    oa_insert(f->exact_keys, f->exact_used, f->exact_cap,
+              &f->exact_count, doc_hash);
+    for (size_t b = 0; b < nblocks; b++) {
+        uint64_t bh = f->block_hashes[b];
+        bloom_set_bit(f, bh);
+        countmin_increment(f, bh);
+        oa_insert(f->open_keys, f->open_used, f->open_cap,
+                  &f->open_count, bh);
+    }
+    dedup_lsh_insert(f, f->scratch_sig, doc_hash);
+
+    f->docs_accepted++;
+    f->bytes_accepted += (uint64_t)len;
+    return WUBU_DEDUP_ACCEPT;
+}
+
+uint32_t wubu_dedup_check_page(WuBuDedupFilter *f, const uint8_t *page, size_t len,
+                               double page_threshold)
+{
+    if (!f || !page || len == 0) return WUBU_DEDUP_REJECT_ARG;
+    if (page_threshold <= 0.0) page_threshold = f->cfg.max_dup_fraction;
+    if (dedup_prepare_scratch(f, len) != 0) return WUBU_DEDUP_REJECT_ARG;
+    size_t nlen = wubu_text_normalize_whitespace((const char *)page, len,
+                                                 (char *)f->norm_buf,
+                                                 f->norm_cap);
+    if (nlen == 0) return WUBU_DEDUP_REJECT_ARG;
+    size_t chunk = f->cfg.chunk_bytes ? f->cfg.chunk_bytes : 1u;
+    size_t nblocks = (nlen + chunk - 1u) / chunk;
+    if (nblocks == 0u) nblocks = 1u;
+    uint64_t hits = 0;
+    for (size_t b = 0; b < nblocks; b++) {
+        size_t off = b * chunk;
+        size_t blen = (nlen - off < chunk) ? (nlen - off) : chunk;
+        uint64_t bh = wubu_xxh64(f->norm_buf + off, blen, f->cfg.seed ^ 1ULL);
+        if (bloom_test_bit(f, bh)) hits++;
+    }
+    double frac = (double)hits / (double)nblocks;
+    if (frac >= page_threshold) {
+        f->page_skips++;
+        return WUBU_DEDUP_REJECT_PAGE;
+    }
+    return WUBU_DEDUP_ACCEPT;
+}
+
+const char *wubu_dedup_decision_name(uint32_t decision)
+{
+    switch (decision) {
+    case WUBU_DEDUP_ACCEPT: return "accept";
+    case WUBU_DEDUP_REJECT_EXACT: return "exact_duplicate";
+    case WUBU_DEDUP_REJECT_BLOOM: return "bloom_duplicate";
+    case WUBU_DEDUP_REJECT_MINHASH: return "minhash_near_duplicate";
+    case WUBU_DEDUP_REJECT_COUNTMIN: return "countmin_duplicate";
+    case WUBU_DEDUP_REJECT_FRACTION: return "block_duplicate";
+    case WUBU_DEDUP_REJECT_PAGE: return "page_skipped";
+    default: return "arg";
+    }
+}
+
+static void hash_u64(WuBuXxHash64 *st, uint64_t v)
+{
+    wubu_xxh64_update(st, &v, sizeof(v));
+}
+
+static void hash_double(WuBuXxHash64 *st, double v)
+{
+    uint64_t bits = 0;
+    memcpy(&bits, &v, sizeof(bits));
+    wubu_xxh64_update(st, &bits, sizeof(bits));
+}
+
+uint64_t wubu_dedup_state_hash(const WuBuDedupFilter *f)
+{
+    if (!f) return 0;
+    WuBuXxHash64 st;
+    wubu_xxh64_init(&st, 0x9e3779b97f4a7c15ULL);
+    hash_u64(&st, f->cfg.seed);
+    hash_u64(&st, f->cfg.shingle_bytes);
+    hash_u64(&st, f->cfg.minhash_rows);
+    hash_u64(&st, f->cfg.minhash_bands);
+    hash_double(&st, f->cfg.jaccard_threshold);
+    hash_u64(&st, f->cfg.bloom_bits_log2);
+    hash_u64(&st, f->cfg.bloom_hashes);
+    hash_u64(&st, f->cfg.exact_window_log2);
+    hash_u64(&st, f->cfg.lsh_buckets_log2);
+    hash_u64(&st, f->cfg.lsh_bucket_cap);
+    hash_u64(&st, f->cfg.open_table_log2);
+    hash_u64(&st, f->cfg.countmin_depth);
+    hash_u64(&st, f->cfg.countmin_width_log2);
+    hash_u64(&st, f->cfg.chunk_bytes);
+    hash_double(&st, f->cfg.max_dup_fraction);
+    hash_u64(&st, f->cfg.countmin_max_count);
+    hash_u64(&st, f->docs_seen);
+    hash_u64(&st, f->docs_accepted);
+    hash_u64(&st, f->docs_rejected);
+    hash_u64(&st, f->reject_exact);
+    hash_u64(&st, f->reject_bloom);
+    hash_u64(&st, f->reject_minhash);
+    hash_u64(&st, f->reject_countmin);
+    hash_u64(&st, f->reject_fraction);
+    hash_u64(&st, f->page_skips);
+    hash_u64(&st, f->bytes_seen);
+    hash_u64(&st, f->bytes_accepted);
+    hash_u64(&st, f->exact_count);
+    hash_u64(&st, f->open_count);
+    wubu_xxh64_update(&st, f->exact_used, f->exact_cap);
+    wubu_xxh64_update(&st, f->exact_keys, (size_t)f->exact_cap * sizeof(uint64_t));
+    wubu_xxh64_update(&st, f->bloom, f->bloom_words * sizeof(uint64_t));
+    wubu_xxh64_update(&st, f->lsh_counts, (size_t)f->lsh_buckets * sizeof(uint32_t));
+    wubu_xxh64_update(&st, f->lsh_sigs,
+                      (size_t)f->lsh_buckets * f->lsh_cap * f->lsh_rows *
+                      sizeof(uint64_t));
+    wubu_xxh64_update(&st, f->open_used, f->open_cap);
+    wubu_xxh64_update(&st, f->open_keys, (size_t)f->open_cap * sizeof(uint64_t));
+    wubu_xxh64_update(&st, f->cm_sketch,
+                      (size_t)f->cm_depth * f->cm_width * sizeof(uint16_t));
+    return wubu_xxh64_digest(&st);
+}
+
+typedef struct {
+    uint64_t magic;
+    uint64_t state_hash;
+    uint32_t exact_cap;
+    uint32_t exact_count;
+    uint32_t bloom_words;
+    uint32_t lsh_buckets;
+    uint32_t lsh_cap;
+    uint32_t lsh_rows;
+    uint32_t lsh_bands;
+    uint32_t open_cap;
+    uint32_t open_count;
+    uint32_t cm_depth;
+    uint32_t cm_width;
+    uint32_t reserved;
+    uint64_t docs_seen;
+    uint64_t docs_accepted;
+    uint64_t docs_rejected;
+    uint64_t reject_exact;
+    uint64_t reject_bloom;
+    uint64_t reject_minhash;
+    uint64_t reject_countmin;
+    uint64_t reject_fraction;
+    uint64_t page_skips;
+    uint64_t bytes_seen;
+    uint64_t bytes_accepted;
+    uint64_t bloom_probes;
+    uint64_t bloom_hits;
+} WuBuDedupHeader;
+
+#define WUBU_DEDUP_FILE_MAGIC 0x5755425544440055ULL
+
+int wubu_dedup_save(const WuBuDedupFilter *f, const char *path)
+{
+    if (!f || !path) return -1;
+    WuBuDedupHeader h;
+    memset(&h, 0, sizeof(h));
+    h.magic = WUBU_DEDUP_FILE_MAGIC;
+    h.state_hash = wubu_dedup_state_hash(f);
+    h.exact_cap = f->exact_cap;
+    h.exact_count = f->exact_count;
+    h.bloom_words = (uint32_t)f->bloom_words;
+    h.lsh_buckets = f->lsh_buckets;
+    h.lsh_cap = f->lsh_cap;
+    h.lsh_rows = f->lsh_rows;
+    h.lsh_bands = f->lsh_bands;
+    h.open_cap = f->open_cap;
+    h.open_count = f->open_count;
+    h.cm_depth = f->cm_depth;
+    h.cm_width = f->cm_width;
+    h.docs_seen = f->docs_seen;
+    h.docs_accepted = f->docs_accepted;
+    h.docs_rejected = f->docs_rejected;
+    h.reject_exact = f->reject_exact;
+    h.reject_bloom = f->reject_bloom;
+    h.reject_minhash = f->reject_minhash;
+    h.reject_countmin = f->reject_countmin;
+    h.reject_fraction = f->reject_fraction;
+    h.page_skips = f->page_skips;
+    h.bytes_seen = f->bytes_seen;
+    h.bytes_accepted = f->bytes_accepted;
+    h.bloom_probes = f->bloom_probes;
+    h.bloom_hits = f->bloom_hits;
+
+    size_t sizes[10];
+    const void *ptrs[10];
+    sizes[0] = (size_t)f->exact_cap * sizeof(uint64_t);
+    ptrs[0] = f->exact_keys;
+    sizes[1] = f->exact_cap;
+    ptrs[1] = f->exact_used;
+    sizes[2] = f->bloom_words * sizeof(uint64_t);
+    ptrs[2] = f->bloom;
+    sizes[3] = (size_t)f->lsh_buckets * sizeof(uint32_t);
+    ptrs[3] = f->lsh_counts;
+    sizes[4] = (size_t)f->lsh_buckets * f->lsh_cap * f->lsh_rows *
+               sizeof(uint64_t);
+    ptrs[4] = f->lsh_sigs;
+    sizes[5] = (size_t)f->open_cap * sizeof(uint64_t);
+    ptrs[5] = f->open_keys;
+    sizes[6] = f->open_cap;
+    ptrs[6] = f->open_used;
+    sizes[7] = (size_t)f->cm_depth * f->cm_width * sizeof(uint16_t);
+    ptrs[7] = f->cm_sketch;
+    sizes[8] = 0;
+    ptrs[8] = NULL;
+    sizes[9] = 0;
+    ptrs[9] = NULL;
+
+    size_t total = sizeof(h);
+    for (int i = 0; i < 8; i++) total += sizes[i];
+    unsigned char *buf = (unsigned char *)malloc(total);
+    if (!buf) return -2;
+    size_t off = 0;
+    memcpy(buf + off, &h, sizeof(h));
+    off += sizeof(h);
+    for (int i = 0; i < 8; i++) {
+        if (sizes[i] > 0) memcpy(buf + off, ptrs[i], sizes[i]);
+        off += sizes[i];
+    }
+    int rc = write_bytes_atomic(path, buf, total);
+    free(buf);
+    return rc;
+}
+
+int wubu_dedup_load(WuBuDedupFilter *f, const char *path)
+{
+    if (!f || !path) return -1;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return -2;
+    WuBuDedupHeader h;
+    if (fread(&h, 1u, sizeof(h), fp) != sizeof(h)) {
+        fclose(fp);
+        return -3;
+    }
+    if (h.magic != WUBU_DEDUP_FILE_MAGIC) {
+        fclose(fp);
+        return -4;
+    }
+    if (h.exact_cap != f->exact_cap || h.bloom_words != (uint32_t)f->bloom_words ||
+        h.lsh_buckets != f->lsh_buckets || h.lsh_cap != f->lsh_cap ||
+        h.lsh_rows != f->lsh_rows || h.lsh_bands != f->lsh_bands ||
+        h.open_cap != f->open_cap || h.cm_depth != f->cm_depth ||
+        h.cm_width != f->cm_width) {
+        fclose(fp);
+        return -5;
+    }
+    size_t sizes[8];
+    void *ptrs[8];
+    sizes[0] = (size_t)f->exact_cap * sizeof(uint64_t);
+    ptrs[0] = f->exact_keys;
+    sizes[1] = f->exact_cap;
+    ptrs[1] = f->exact_used;
+    sizes[2] = f->bloom_words * sizeof(uint64_t);
+    ptrs[2] = f->bloom;
+    sizes[3] = (size_t)f->lsh_buckets * sizeof(uint32_t);
+    ptrs[3] = f->lsh_counts;
+    sizes[4] = (size_t)f->lsh_buckets * f->lsh_cap * f->lsh_rows *
+               sizeof(uint64_t);
+    ptrs[4] = f->lsh_sigs;
+    sizes[5] = (size_t)f->open_cap * sizeof(uint64_t);
+    ptrs[5] = f->open_keys;
+    sizes[6] = f->open_cap;
+    ptrs[6] = f->open_used;
+    sizes[7] = (size_t)f->cm_depth * f->cm_width * sizeof(uint16_t);
+    ptrs[7] = f->cm_sketch;
+    for (int i = 0; i < 8; i++) {
+        if (sizes[i] > 0 && fread(ptrs[i], 1u, sizes[i], fp) != sizes[i]) {
+            fclose(fp);
+            return -6;
+        }
+    }
+    fclose(fp);
+    f->exact_count = h.exact_count;
+    f->open_count = h.open_count;
+    f->docs_seen = h.docs_seen;
+    f->docs_accepted = h.docs_accepted;
+    f->docs_rejected = h.docs_rejected;
+    f->reject_exact = h.reject_exact;
+    f->reject_bloom = h.reject_bloom;
+    f->reject_minhash = h.reject_minhash;
+    f->reject_countmin = h.reject_countmin;
+    f->reject_fraction = h.reject_fraction;
+    f->page_skips = h.page_skips;
+    f->bytes_seen = h.bytes_seen;
+    f->bytes_accepted = h.bytes_accepted;
+    f->bloom_probes = h.bloom_probes;
+    f->bloom_hits = h.bloom_hits;
+    uint64_t actual = wubu_dedup_state_hash(f);
+    if (actual != h.state_hash) return -7;
+    return 0;
+}
+
+/* ========================================================================== */
+/* 5. EXP3 basin bandit + dynamic basin temperature scheduler                 */
+/* ========================================================================== */
+
+void wubu_bandit_config_default(WuBuBanditConfig *cfg)
+{
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->seed = 0x9e3779b97f4a7c15ULL;
+    cfg->eta = 0.15;
+    cfg->gamma_init = 0.10;
+    cfg->gamma_min = 0.01;
+    cfg->gamma_decay = 0.999;
+    cfg->temp_init = 1.0;
+    cfg->temp_min = 0.25;
+    cfg->temp_max = 4.0;
+    cfg->temp_lr = 0.02;
+    cfg->target_entropy_frac = 0.80;
+    cfg->min_prob = 0.01;
+    cfg->weight_min = 1e-6;
+    cfg->weight_max = 1e6;
+    cfg->reward_clip_lo = 0.0;
+    cfg->reward_clip_hi = 4.0;
+    cfg->loss_clip_lo = 0.0;
+    cfg->loss_clip_hi = 64.0;
+    cfg->ema_alpha = 0.1;
+    cfg->ucb_scale = 0.05;
+    cfg->ramp_steps = 0.0;
+    cfg->worst_loss_gap = 1e9;
+    cfg->worst_boost = 0.0;
+    cfg->epoch_penalty = 0.0;
+    cfg->reward_mode = WUBU_REWARD_INVERSE;
+    cfg->frozen = false;
+}
+
+static int bandit_recompute(WuBuBasinBandit *b, bool adapt_temp)
+{
+    if (!b || b->n_basins == 0u || b->n_basins > WUBU_CURRICULUM_MAX_BASINS) {
+        return -1;
+    }
+    uint32_t K = b->n_basins;
+    double logK = log((double)K);
+
+    if (b->cfg.frozen) {
+        double p = 1.0 / (double)K;
+        for (uint32_t i = 0; i < K; i++) b->probs[i] = p;
+        b->entropy = logK;
+        for (uint32_t i = 0; i < K; i++) {
+            b->basin_temp[i] = b->cfg.temp_min +
+                (b->cfg.temp_max - b->cfg.temp_min) * (1.0 - p);
+        }
+        return 0;
+    }
+
+    double T = clampd(b->temperature, b->cfg.temp_min, b->cfg.temp_max);
+    if (T <= 0.0) T = 1.0;
+    double avg_pulls = (b->total_pulls > 0)
+                       ? (double)b->total_pulls / (double)K : 0.0;
+    double max_score = -DBL_MAX;
+    uint32_t active = 0;
+    for (uint32_t i = 0; i < K; i++) {
+        if (b->blocked[i]) {
+            b->probs[i] = 0.0;
+            continue;
+        }
+        active++;
+        double w = b->weights[i];
+        if (!isfinite(w) || w < b->cfg.weight_min) w = b->cfg.weight_min;
+        double score = log(w);
+        if (b->cfg.epoch_penalty > 0.0 && avg_pulls > 0.0) {
+            double epochs = (double)b->pulls[i] / avg_pulls;
+            if (epochs > 1.0) score -= b->cfg.epoch_penalty * (epochs - 1.0);
+        }
+        if (b->cfg.ucb_scale > 0.0) {
+            score += b->cfg.ucb_scale *
+                     sqrt(log((double)b->t + 2.0) / ((double)b->pulls[i] + 1.0));
+        }
+        b->probs[i] = score;
+        if (score > max_score) max_score = score;
+    }
+
+    if (active == 0u) {
+        double p = 1.0 / (double)K;
+        for (uint32_t i = 0; i < K; i++) {
+            b->probs[i] = p;
+            b->basin_temp[i] = b->cfg.temp_min;
+        }
+        b->entropy = logK;
+        return 0;
+    }
+
+    double sum = 0.0;
+    for (uint32_t i = 0; i < K; i++) {
+        if (b->blocked[i]) continue;
+        double e = exp((b->probs[i] - max_score) / T);
+        if (!isfinite(e)) e = 0.0;
+        b->probs[i] = e;
+        sum += e;
+    }
+    if (!(sum > 0.0) || !isfinite(sum)) {
+        for (uint32_t i = 0; i < K; i++) b->probs[i] = b->blocked[i] ? 0.0 : 1.0;
+        sum = (double)active;
+    }
+    for (uint32_t i = 0; i < K; i++) {
+        if (b->blocked[i]) continue;
+        b->probs[i] /= sum;
+    }
+
+    double gamma = clampd(b->gamma, 0.0, 1.0);
+    double p_floor = clampd(b->cfg.min_prob, 0.0, 1.0 / (double)K);
+    sum = 0.0;
+    for (uint32_t i = 0; i < K; i++) {
+        if (b->blocked[i]) continue;
+        double p = (1.0 - gamma) * b->probs[i] + gamma / (double)K;
+        if (p < p_floor) p = p_floor;
+        b->probs[i] = p;
+        sum += p;
+    }
+    if (!(sum > 0.0) || !isfinite(sum)) {
+        for (uint32_t i = 0; i < K; i++) {
+            b->probs[i] = b->blocked[i] ? 0.0 : 1.0 / (double)active;
+        }
+    } else {
+        for (uint32_t i = 0; i < K; i++) {
+            if (!b->blocked[i]) b->probs[i] /= sum;
+        }
+    }
+
+    /* W2500-0813: interpolate from uniform manual shares to bandit shares. */
+    if (b->cfg.ramp_steps > 0.0) {
+        double r = clampd((double)b->t / b->cfg.ramp_steps, 0.0, 1.0);
+        sum = 0.0;
+        for (uint32_t i = 0; i < K; i++) {
+            if (b->blocked[i]) continue;
+            b->probs[i] = (1.0 - r) / (double)K + r * b->probs[i];
+            sum += b->probs[i];
+        }
+        if (sum > 0.0) {
+            for (uint32_t i = 0; i < K; i++) {
+                if (!b->blocked[i]) b->probs[i] /= sum;
+            }
+        }
+    }
+
+    double H = 0.0;
+    for (uint32_t i = 0; i < K; i++) {
+        if (b->probs[i] > 0.0) H -= b->probs[i] * log(b->probs[i]);
+    }
+    if (H < 0.0) H = 0.0;
+    b->entropy = H;
+
+    if (adapt_temp && b->t > 0 && b->cfg.temp_lr > 0.0) {
+        double target = clampd(b->cfg.target_entropy_frac, 0.0, 1.0) * logK;
+        if (H < target) {
+            b->temperature *= (1.0 + b->cfg.temp_lr);
+        } else if (H > target) {
+            b->temperature *= (1.0 - b->cfg.temp_lr);
+        }
+        b->temperature = clampd(b->temperature, b->cfg.temp_min, b->cfg.temp_max);
+    }
+
+    for (uint32_t i = 0; i < K; i++) {
+        double t = b->cfg.temp_min +
+                   (b->cfg.temp_max - b->cfg.temp_min) * (1.0 - b->probs[i]);
+        b->basin_temp[i] = clampd(t, b->cfg.temp_min, b->cfg.temp_max);
+    }
+    return 0;
+}
+
+int wubu_bandit_init(WuBuBasinBandit *b, const WuBuBanditConfig *cfg,
+                     uint32_t n_basins)
+{
+    if (!b || !cfg || n_basins == 0u || n_basins > WUBU_CURRICULUM_MAX_BASINS) {
+        return -1;
+    }
+    memset(b, 0, sizeof(*b));
+    b->cfg = *cfg;
+    b->n_basins = n_basins;
+    b->weights = (double *)calloc(n_basins, sizeof(double));
+    b->probs = (double *)calloc(n_basins, sizeof(double));
+    b->ema_loss = (double *)calloc(n_basins, sizeof(double));
+    b->basin_temp = (double *)calloc(n_basins, sizeof(double));
+    b->prev_regret = (double *)calloc(n_basins, sizeof(double));
+    b->pulls = (uint64_t *)calloc(n_basins, sizeof(uint64_t));
+    b->blocked = (uint8_t *)calloc(n_basins, sizeof(uint8_t));
+    if (!b->weights || !b->probs || !b->ema_loss || !b->basin_temp ||
+        !b->prev_regret || !b->pulls || !b->blocked) {
+        wubu_bandit_destroy(b);
+        return -2;
+    }
+    for (uint32_t i = 0; i < n_basins; i++) {
+        b->weights[i] = 1.0;
+        b->ema_loss[i] = -1.0;
+        b->basin_temp[i] = cfg->temp_init;
+    }
+    b->gamma = cfg->gamma_init;
+    b->temperature = cfg->temp_init;
+    b->t = 0;
+    b->total_pulls = 0;
+    b->lagrange_boosts = 0;
+    wubu_rng_seed(&b->rng, cfg->seed);
+    return bandit_recompute(b, false);
+}
+
+void wubu_bandit_destroy(WuBuBasinBandit *b)
+{
+    if (!b) return;
+    free(b->weights);
+    free(b->probs);
+    free(b->ema_loss);
+    free(b->basin_temp);
+    free(b->prev_regret);
+    free(b->pulls);
+    free(b->blocked);
+    memset(b, 0, sizeof(*b));
+}
+
+int wubu_bandit_refresh(WuBuBasinBandit *b)
+{
+    return bandit_recompute(b, true);
+}
+
+int wubu_bandit_select(WuBuBasinBandit *b, uint32_t *out_basin,
+                       double *out_temp)
+{
+    if (!b || !out_basin || b->n_basins == 0u) return -1;
+    double u = wubu_rng_uniform(&b->rng);
+    double acc = 0.0;
+    uint32_t chosen = b->n_basins;
+    for (uint32_t i = 0; i < b->n_basins; i++) {
+        acc += b->probs[i];
+        if (u < acc) {
+            chosen = i;
+            break;
+        }
+    }
+    if (chosen == b->n_basins) {
+        for (uint32_t i = b->n_basins; i > 0u; i--) {
+            if (b->probs[i - 1u] > 0.0 && !b->blocked[i - 1u]) {
+                chosen = i - 1u;
+                break;
+            }
+        }
+    }
+    if (chosen == b->n_basins) chosen = 0;
+    *out_basin = chosen;
+    if (out_temp) *out_temp = b->basin_temp[chosen];
+    return 0;
+}
+
+int wubu_bandit_update(WuBuBasinBandit *b, uint32_t basin,
+                       double loss, uint64_t samples)
+{
+    if (!b || basin >= b->n_basins) return -1;
+    (void)samples;
+    if (!isfinite(loss)) loss = b->cfg.loss_clip_hi;
+    double cl = clampd(loss, b->cfg.loss_clip_lo, b->cfg.loss_clip_hi);
+
+    double prev = b->ema_loss[basin];
+    double reward;
+    if (prev < 0.0) {
+        b->ema_loss[basin] = cl;
+        reward = 1.0 / (1.0 + fmax(cl, 0.0));
+    } else {
+        b->ema_loss[basin] = (1.0 - b->cfg.ema_alpha) * prev +
+                             b->cfg.ema_alpha * cl;
+        if (b->cfg.reward_mode == WUBU_REWARD_IMPROVEMENT) {
+            reward = clampd(prev - cl + 0.5, 0.0, 1.0);
+        } else if (b->cfg.reward_mode == WUBU_REWARD_ZSCORE) {
+            double mean = 0.0;
+            double var = 0.0;
+            uint32_t obs = 0;
+            for (uint32_t i = 0; i < b->n_basins; i++) {
+                if (b->ema_loss[i] < 0.0) continue;
+                mean += b->ema_loss[i];
+                obs++;
+            }
+            if (obs > 0u) mean /= (double)obs;
+            for (uint32_t i = 0; i < b->n_basins; i++) {
+                if (b->ema_loss[i] < 0.0) continue;
+                double d = b->ema_loss[i] - mean;
+                var += d * d;
+            }
+            double sd = (obs > 0u) ? sqrt(var / (double)obs + 1e-9) : 1.0;
+            double z = (b->ema_loss[basin] - mean) / sd;
+            reward = 1.0 / (1.0 + exp(clampd(z, -30.0, 30.0)));
+        } else {
+            reward = 1.0 / (1.0 + fmax(b->ema_loss[basin], 0.0));
+        }
+    }
+    reward = clampd(reward, b->cfg.reward_clip_lo, b->cfg.reward_clip_hi);
+
+    if (!b->cfg.frozen) {
+        double p = fmax(b->probs[basin], b->cfg.min_prob);
+        if (p < 1e-12) p = 1e-12;
+        double gain = reward / p;
+        double lw = log(fmax(b->weights[basin], 1e-300)) +
+                    b->cfg.eta * gain;
+        b->weights[basin] = clampd(exp(clampd(lw, -700.0, 700.0)),
+                                   b->cfg.weight_min, b->cfg.weight_max);
+        double wmax = b->cfg.weight_min;
+        for (uint32_t i = 0; i < b->n_basins; i++) {
+            if (b->weights[i] > wmax) wmax = b->weights[i];
+        }
+        if (wmax > 0.0) {
+            for (uint32_t i = 0; i < b->n_basins; i++) {
+                b->weights[i] = clampd(b->weights[i] / wmax,
+                                       b->cfg.weight_min, b->cfg.weight_max);
+            }
+        }
+        b->gamma = clampd(b->gamma * b->cfg.gamma_decay,
+                          b->cfg.gamma_min, b->cfg.gamma_init);
+    }
+
+    b->pulls[basin]++;
+    b->total_pulls++;
+    b->t++;
+
+    /* W2500-0818: Lagrangian worst-domain constraint. */
+    if (!b->cfg.frozen && b->cfg.worst_loss_gap > 0.0 &&
+        b->cfg.worst_boost > 0.0) {
+        double mean = 0.0;
+        double worst = -1.0;
+        uint32_t worst_i = 0;
+        uint32_t obs = 0;
+        for (uint32_t i = 0; i < b->n_basins; i++) {
+            if (b->ema_loss[i] < 0.0) continue;
+            mean += b->ema_loss[i];
+            obs++;
+            if (b->ema_loss[i] > worst) {
+                worst = b->ema_loss[i];
+                worst_i = i;
+            }
+        }
+        if (obs > 1u) {
+            mean /= (double)obs;
+            if (worst - mean > b->cfg.worst_loss_gap) {
+                b->weights[worst_i] = clampd(
+                    b->weights[worst_i] * (1.0 + b->cfg.worst_boost),
+                    b->cfg.weight_min, b->cfg.weight_max);
+                b->lagrange_boosts++;
+            }
+        }
+    }
+
+    return bandit_recompute(b, true);
+}
+
+int wubu_bandit_mask(WuBuBasinBandit *b, uint32_t basin, bool blocked)
+{
+    if (!b || basin >= b->n_basins) return -1;
+    b->blocked[basin] = blocked ? 1u : 0u;
+    return bandit_recompute(b, false);
+}
+
+double wubu_bandit_entropy(const WuBuBasinBandit *b)
+{
+    return b ? b->entropy : 0.0;
+}
+
+uint64_t wubu_bandit_state_hash(const WuBuBasinBandit *b)
+{
+    if (!b) return 0;
+    WuBuXxHash64 st;
+    wubu_xxh64_init(&st, 0x9e3779b97f4a7c15ULL);
+    hash_u64(&st, b->n_basins);
+    hash_u64(&st, b->t);
+    hash_u64(&st, b->total_pulls);
+    hash_u64(&st, b->lagrange_boosts);
+    hash_double(&st, b->gamma);
+    hash_double(&st, b->temperature);
+    hash_double(&st, b->entropy);
+    hash_u64(&st, b->rng.state);
+    hash_u64(&st, b->cfg.frozen ? 1u : 0u);
+    for (uint32_t i = 0; i < b->n_basins; i++) {
+        hash_double(&st, b->weights[i]);
+        hash_double(&st, b->probs[i]);
+        hash_double(&st, b->ema_loss[i]);
+        hash_double(&st, b->basin_temp[i]);
+        hash_u64(&st, b->pulls[i]);
+        hash_u64(&st, b->blocked[i]);
+    }
+    return wubu_xxh64_digest(&st);
+}
+
+int wubu_bandit_serialize(const WuBuBasinBandit *b, char *buf, size_t cap)
+{
+    if (!b || !buf || cap == 0u) return -1;
+    int off = snprintf(buf, cap,
+                       "wubu-bandit\n"
+                       "n=%u\n"
+                       "t=%llu\n"
+                       "gamma=%.17g\n"
+                       "temperature=%.17g\n"
+                       "entropy=%.17g\n"
+                       "total_pulls=%llu\n"
+                       "lagrange=%llu\n"
+                       "rng=%016llx\n",
+                       b->n_basins,
+                       (unsigned long long)b->t,
+                       b->gamma,
+                       b->temperature,
+                       b->entropy,
+                       (unsigned long long)b->total_pulls,
+                       (unsigned long long)b->lagrange_boosts,
+                       (unsigned long long)b->rng.state);
+    if (off < 0 || (size_t)off >= cap) return -1;
+    for (uint32_t i = 0; i < b->n_basins; i++) {
+        int n = snprintf(buf + off, cap - (size_t)off,
+                         "basin %u %.17g %.17g %llu %u\n",
+                         i, b->weights[i], b->ema_loss[i],
+                         (unsigned long long)b->pulls[i],
+                         (unsigned)b->blocked[i]);
+        if (n < 0 || (size_t)n >= cap - (size_t)off) return -1;
+        off += n;
+    }
+    uint64_t cks = wubu_xxh64(buf, (size_t)off, 0);
+    int n = snprintf(buf + off, cap - (size_t)off,
+                     "checksum=%016llx\n", (unsigned long long)cks);
+    if (n < 0 || (size_t)n >= cap - (size_t)off) return -1;
+    off += n;
+    return off;
+}
+
+int wubu_bandit_deserialize(WuBuBasinBandit *b, const char *text)
+{
+    if (!b || !text) return -1;
+    const char *ck = strstr(text, "checksum=");
+    if (!ck) return -2;
+    unsigned long long stored = 0;
+    if (sscanf(ck, "checksum=%llx", &stored) != 1) return -3;
+    uint64_t actual = wubu_xxh64(text, (size_t)(ck - text), 0);
+    if (actual != (uint64_t)stored) return -4;
+
+    uint32_t n = 0;
+    unsigned long long t = 0, total_pulls = 0, lagrange = 0, rng_state = 0;
+    double gamma = 0.0, temp = 0.0, entropy = 0.0;
+    uint32_t seen_basins = 0;
+    const char *p = text;
+    while (p < ck) {
+        const char *nl = strchr(p, '\n');
+        if (!nl) break;
+        if (strncmp(p, "n=", 2) == 0) {
+            if (sscanf(p, "n=%u", &n) != 1) return -5;
+        } else if (strncmp(p, "t=", 2) == 0) {
+            if (sscanf(p, "t=%llu", &t) != 1) return -5;
+        } else if (strncmp(p, "gamma=", 6) == 0) {
+            if (sscanf(p, "gamma=%lf", &gamma) != 1) return -5;
+        } else if (strncmp(p, "temperature=", 12) == 0) {
+            if (sscanf(p, "temperature=%lf", &temp) != 1) return -5;
+        } else if (strncmp(p, "entropy=", 8) == 0) {
+            if (sscanf(p, "entropy=%lf", &entropy) != 1) return -5;
+        } else if (strncmp(p, "total_pulls=", 12) == 0) {
+            if (sscanf(p, "total_pulls=%llu", &total_pulls) != 1) return -5;
+        } else if (strncmp(p, "lagrange=", 9) == 0) {
+            if (sscanf(p, "lagrange=%llu", &lagrange) != 1) return -5;
+        } else if (strncmp(p, "rng=", 4) == 0) {
+            if (sscanf(p, "rng=%llx", &rng_state) != 1) return -5;
+        } else if (strncmp(p, "basin ", 6) == 0) {
+            unsigned idx = 0, blk = 0;
+            double w = 0.0, ema = 0.0;
+            unsigned long long pulls = 0;
+            if (sscanf(p, "basin %u %lf %lf %llu %u",
+                       &idx, &w, &ema, &pulls, &blk) != 5) return -5;
+            if (idx >= b->n_basins) return -6;
+            b->weights[idx] = w;
+            b->ema_loss[idx] = ema;
+            b->pulls[idx] = (uint64_t)pulls;
+            b->blocked[idx] = (blk != 0u) ? 1u : 0u;
+            seen_basins++;
+        }
+        p = nl + 1;
+    }
+    if (n != b->n_basins || seen_basins != b->n_basins) return -7;
+    b->t = (uint64_t)t;
+    b->total_pulls = (uint64_t)total_pulls;
+    b->lagrange_boosts = (uint64_t)lagrange;
+    b->gamma = gamma;
+    b->temperature = temp;
+    b->entropy = entropy;
+    b->rng.state = (uint64_t)rng_state;
+    if (bandit_recompute(b, false) != 0) return -8;
+    b->temperature = clampd(temp, b->cfg.temp_min, b->cfg.temp_max);
+    b->entropy = entropy;
+    return 0;
+}
+
+int wubu_bandit_save(const WuBuBasinBandit *b, const char *path)
+{
+    if (!b || !path) return -1;
+    size_t cap = 256u + (size_t)b->n_basins * 128u;
+    char *buf = (char *)malloc(cap);
+    if (!buf) return -2;
+    int n = wubu_bandit_serialize(b, buf, cap);
+    if (n < 0) {
+        free(buf);
+        return -3;
+    }
+    int rc = write_bytes_atomic(path, buf, (size_t)n);
+    free(buf);
+    return rc;
+}
+
+int wubu_bandit_load(WuBuBasinBandit *b, const char *path)
+{
+    if (!b || !path) return -1;
+    char *text = read_text_file(path, NULL);
+    if (!text) return -2;
+    int rc = wubu_bandit_deserialize(b, text);
+    free(text);
+    return rc;
+}
+
+/* ========================================================================== */
+/* 6. Difficulty-aware loss-gradient curriculum weighting                     */
+/* ========================================================================== */
+
+void wubu_difficulty_config_default(WuBuDifficultyConfig *cfg)
+{
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->ema_alpha = 0.1;
+    cfg->var_eps = 1e-6;
+    cfg->loss_clip_lo = 0.0;
+    cfg->loss_clip_hi = 64.0;
+    cfg->grad_clip = 100.0;
+    cfg->loss_weight = 1.0;
+    cfg->grad_weight = 0.5;
+    cfg->entropy_weight = 0.25;
+    cfg->entropy_ref_bits = 8.0;
+    cfg->easy_bias = 0.5;
+    cfg->hard_bias = 1.5;
+    cfg->anneal_bias_scale = 1.25;
+    cfg->weight_floor = 0.1;
+    cfg->weight_ceiling = 10.0;
+    cfg->band_low_z = 2.5;
+    cfg->band_high_z = 2.5;
+    cfg->plateau_eps = 1e-4;
+    cfg->plateau_patience = 16u;
+    cfg->n_buckets = 4u;
+    cfg->bucket_length_mix = 0.25;
+}
+
+int wubu_difficulty_init(WuBuDifficultyCurriculum *c,
+                         const WuBuDifficultyConfig *cfg)
+{
+    if (!c || !cfg) return -1;
+    if (cfg->n_buckets < 2u || cfg->n_buckets > 16u) return -2;
+    memset(c, 0, sizeof(*c));
+    c->cfg = *cfg;
+    if (c->cfg.var_eps <= 0.0) c->cfg.var_eps = 1e-9;
+    if (c->cfg.weight_floor <= 0.0) c->cfg.weight_floor = 1e-6;
+    if (c->cfg.weight_ceiling < c->cfg.weight_floor) {
+        c->cfg.weight_ceiling = c->cfg.weight_floor;
+    }
+    c->ema_loss = -1.0;
+    c->best_loss = DBL_MAX;
+    c->progress = 0.0;
+    return 0;
+}
+
+void wubu_difficulty_destroy(WuBuDifficultyCurriculum *c)
+{
+    if (c) memset(c, 0, sizeof(*c));
+}
+
+void wubu_difficulty_set_progress(WuBuDifficultyCurriculum *c, double progress)
+{
+    if (c) c->progress = clampd(progress, 0.0, 1.0);
+}
+
+void wubu_difficulty_set_anneal(WuBuDifficultyCurriculum *c, bool anneal_mode)
+{
+    if (c) c->anneal_mode = anneal_mode;
+}
+
+int wubu_difficulty_weigh(WuBuDifficultyCurriculum *c,
+                          double loss, double grad_norm, double entropy_bits,
+                          double *out_weight, double *out_difficulty)
+{
+    if (!c || !out_weight || !out_difficulty) return -1;
+    double cl = clampd(loss, c->cfg.loss_clip_lo, c->cfg.loss_clip_hi);
+    double cg = clampd(fmax(grad_norm, 0.0), 0.0, c->cfg.grad_clip);
+    double ce = clampd(entropy_bits, 0.0,
+                       c->cfg.entropy_ref_bits > 0.0 ? c->cfg.entropy_ref_bits : 1.0);
+
+    c->steps++;
+    double n = (double)c->steps;
+    double delta_l = cl - c->mean_loss;
+    c->mean_loss += delta_l / n;
+    c->var_loss += delta_l * (cl - c->mean_loss);
+
+    double delta_g = cg - c->mean_grad;
+    c->mean_grad += delta_g / n;
+    c->var_grad += delta_g * (cg - c->mean_grad);
+
+    double sd_l = sqrt(fmax(c->var_loss / n, 0.0) + c->cfg.var_eps);
+    double sd_g = sqrt(fmax(c->var_grad / n, 0.0) + c->cfg.var_eps);
+    double z_l = (cl - c->mean_loss) / sd_l;
+    double z_g = (cg - c->mean_grad) / sd_g;
+    double e_norm = (c->cfg.entropy_ref_bits > 0.0)
+                    ? ce / c->cfg.entropy_ref_bits : 0.0;
+
+    double score = c->cfg.loss_weight * z_l +
+                   c->cfg.grad_weight * z_g +
+                   c->cfg.entropy_weight * (e_norm - 0.5);
+    double difficulty = 1.0 / (1.0 + exp(-clampd(score, -50.0, 50.0)));
+    double bias_scale = c->anneal_mode ? c->cfg.anneal_bias_scale : 1.0;
+
+    double p = clampd(c->progress, 0.0, 1.0);
+    double early = -(c->cfg.easy_bias * bias_scale) * difficulty;
+    double late = (c->cfg.hard_bias * bias_scale) * difficulty;
+    double logw = (1.0 - p) * early + p * late;
+    double weight = exp(clampd(logw, -50.0, 50.0));
+    weight = clampd(weight, c->cfg.weight_floor, c->cfg.weight_ceiling);
+
+    if (c->ema_loss < 0.0) {
+        c->ema_loss = cl;
+        c->best_loss = cl;
+        c->plateau_steps = 0;
+    } else {
+        c->ema_loss = (1.0 - c->cfg.ema_alpha) * c->ema_loss +
+                      c->cfg.ema_alpha * cl;
+        if (cl < c->best_loss - c->cfg.plateau_eps) {
+            c->best_loss = cl;
+            c->plateau_steps = 0;
+        } else {
+            c->plateau_steps++;
+        }
+    }
+
+    c->last_difficulty = difficulty;
+    c->last_weight = weight;
+    *out_weight = weight;
+    *out_difficulty = difficulty;
+    return 0;
+}
+
+bool wubu_difficulty_accept_loss(WuBuDifficultyCurriculum *c, double loss)
+{
+    if (!c) return true;
+    if (!isfinite(loss)) {
+        c->rejected_high++;
+        return false;
+    }
+    if (c->steps < 2u) {
+        c->accepted++;
+        return true;
+    }
+    double n = (double)c->steps;
+    double sd = sqrt(fmax(c->var_loss / n, 0.0) + c->cfg.var_eps);
+    double high = c->mean_loss + c->cfg.band_high_z * sd;
+    double low = c->mean_loss - c->cfg.band_low_z * sd;
+    if (c->cfg.band_high_z > 0.0 && loss > high) {
+        c->rejected_high++;
+        return false;
+    }
+    if (c->cfg.band_low_z > 0.0 && c->progress > 0.5 && loss < low) {
+        c->rejected_low++;
+        return false;
+    }
+    c->accepted++;
+    return true;
+}
+
+bool wubu_difficulty_is_plateau(const WuBuDifficultyCurriculum *c)
+{
+    if (!c || c->cfg.plateau_patience == 0u) return false;
+    return c->plateau_steps >= c->cfg.plateau_patience;
+}
+
+uint32_t wubu_difficulty_bucket(const WuBuDifficultyCurriculum *c,
+                                double difficulty, double length_norm)
+{
+    if (!c) return 0;
+    uint32_t n = c->cfg.n_buckets ? c->cfg.n_buckets : 2u;
+    double mix = clampd(c->cfg.bucket_length_mix, 0.0, 1.0);
+    double d = clampd(difficulty, 0.0, 1.0);
+    double l = clampd(length_norm, 0.0, 1.0);
+    double total = (1.0 - mix) * d + mix * l;
+    uint32_t b = (uint32_t)(total * (double)n);
+    if (b >= n) b = n - 1u;
+    return b;
+}
+
+double wubu_difficulty_bucket_weight(const WuBuDifficultyCurriculum *c,
+                                     uint32_t bucket)
+{
+    if (!c) return 1.0;
+    uint32_t n = c->cfg.n_buckets ? c->cfg.n_buckets : 2u;
+    if (bucket >= n) bucket = n - 1u;
+    double target = clampd(c->progress, 0.0, 1.0) * (double)(n - 1u);
+    double dist = (double)bucket - target;
+    double sigma = (double)n;
+    double w = exp(-0.5 * (dist / sigma) * (dist / sigma));
+    if (w < c->cfg.weight_floor) w = c->cfg.weight_floor;
+    if (w > 1.0) w = 1.0;
+    return w;
+}
+
+void wubu_difficulty_set_bucket_order(const WuBuDifficultyCurriculum *c,
+                                      uint32_t *order)
+{
+    if (!c || !order) return;
+    uint32_t n = c->cfg.n_buckets ? c->cfg.n_buckets : 2u;
+    double target = clampd(c->progress, 0.0, 1.0) * (double)(n - 1u);
+    for (uint32_t i = 0; i < n; i++) order[i] = i;
+    /* Stable insertion sort by distance to the active curriculum tier. */
+    for (uint32_t i = 1; i < n; i++) {
+        uint32_t v = order[i];
+        double dv = fabs((double)v - target);
+        uint32_t j = i;
+        while (j > 0u) {
+            double dj = fabs((double)order[j - 1u] - target);
+            if (dj < dv || (dj == dv && order[j - 1u] <= v)) break;
+            order[j] = order[j - 1u];
+            j--;
+        }
+        order[j] = v;
+    }
+}
+
+/* ========================================================================== */
+/* 7. Perplexity / entropy anomaly quarantine                                 */
+/* ========================================================================== */
+
+void wubu_quarantine_config_default(WuBuQuarantineConfig *cfg)
+{
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->z_threshold = 4.0;
+    cfg->hysteresis = 0.5;
+    cfg->min_perplexity = 1.0;
+    cfg->max_perplexity = 1.0e6;
+    cfg->min_entropy_bits = 0.5;
+    cfg->max_entropy_bits = 7.95;
+    cfg->ema_alpha = 0.1;
+    cfg->var_eps = 1e-6;
+    cfg->warmup_samples = 32u;
+    cfg->capacity_log2 = 6u;
+    cfg->release_after = 8u;
+    cfg->max_loss = 100.0;
+}
+
+int wubu_quarantine_init(WuBuQuarantine *q, const WuBuQuarantineConfig *cfg,
+                         uint32_t n_basins)
+{
+    if (!q || !cfg || n_basins == 0u || n_basins > WUBU_CURRICULUM_MAX_BASINS) {
+        return -1;
+    }
+    if (cfg->capacity_log2 < 1u || cfg->capacity_log2 > 16u) return -2;
+    if (cfg->z_threshold <= 0.0 || cfg->hysteresis < 0.0 ||
+        cfg->hysteresis > 1.0) return -3;
+    memset(q, 0, sizeof(*q));
+    q->cfg = *cfg;
+    if (q->cfg.var_eps <= 0.0) q->cfg.var_eps = 1e-9;
+    q->n_basins = n_basins;
+    if (next_pow2_log2(cfg->capacity_log2, &q->cap) != 0) return -4;
+    q->ring = (WuBuQuarantineEntry *)calloc(q->cap, sizeof(*q->ring));
+    q->basin_blocked = (uint8_t *)calloc(n_basins, sizeof(uint8_t));
+    q->basin_healthy = (uint32_t *)calloc(n_basins, sizeof(uint32_t));
+    if (!q->ring || !q->basin_blocked || !q->basin_healthy) {
+        wubu_quarantine_destroy(q);
+        return -5;
+    }
+    q->ema_loss = -1.0;
+    q->ema_ppl = -1.0;
+    q->ema_entropy = -1.0;
+    wubu_rng_seed(&q->rng, 0x9e3779b97f4a7c15ULL);
+    return 0;
+}
+
+void wubu_quarantine_destroy(WuBuQuarantine *q)
+{
+    if (!q) return;
+    free(q->ring);
+    free(q->basin_blocked);
+    free(q->basin_healthy);
+    memset(q, 0, sizeof(*q));
+}
+
+static void welford_add(double *mean, double *var, uint64_t n, double x)
+{
+    double d = x - *mean;
+    *mean += d / (double)n;
+    *var += d * (x - *mean);
+}
+
+static double welford_z(const double *mean, const double *var, uint64_t n,
+                        double eps, double x)
+{
+    if (n < 2u) return 0.0;
+    double sd = sqrt(fmax(*var / (double)n, 0.0) + eps);
+    if (sd <= 0.0) return 0.0;
+    return fabs(x - *mean) / sd;
+}
+
+static void quarantine_record(WuBuQuarantine *q, uint32_t basin, uint64_t step,
+                              double loss, double ppl, double entropy,
+                              uint32_t reason)
+{
+    WuBuQuarantineEntry e;
+    memset(&e, 0, sizeof(e));
+    e.id = q->next_id++;
+    e.basin = basin;
+    e.step = step;
+    e.loss = loss;
+    e.perplexity = ppl;
+    e.entropy_bits = entropy;
+    e.reason = reason;
+    e.healthy_steps = 0;
+    q->ring[q->head] = e;
+    q->head = (q->head + 1u) % q->cap;
+    if (q->count < q->cap) q->count++;
+}
+
+uint32_t wubu_quarantine_check(WuBuQuarantine *q, uint32_t basin,
+                               double loss, double entropy_bits, uint64_t step)
+{
+    if (!q || basin >= q->n_basins) return WUBU_QUARANTINE_HEALTHY;
+
+    bool finite_input = isfinite(loss) && isfinite(entropy_bits) &&
+                        loss >= 0.0 && loss <= q->cfg.max_loss;
+    double ppl = DBL_MAX;
+    if (finite_input) {
+        double l = clampd(loss, 0.0, log(DBL_MAX));
+        ppl = exp(l);
+        if (!isfinite(ppl)) {
+            finite_input = false;
+            ppl = DBL_MAX;
+        }
+    }
+    double ent = isfinite(entropy_bits) ? entropy_bits : 0.0;
+
+    uint32_t reason = WUBU_QUARANTINE_HEALTHY;
+    if (!finite_input) {
+        reason = WUBU_QUARANTINE_NONFINITE;
+    } else if (ppl > q->cfg.max_perplexity) {
+        reason = WUBU_QUARANTINE_HIGH_PERPLEXITY;
+    } else if (ppl < q->cfg.min_perplexity) {
+        reason = WUBU_QUARANTINE_LOW_PERPLEXITY;
+    } else if (ent > q->cfg.max_entropy_bits) {
+        reason = WUBU_QUARANTINE_HIGH_ENTROPY;
+    } else if (ent < q->cfg.min_entropy_bits) {
+        reason = WUBU_QUARANTINE_LOW_ENTROPY;
+    }
+
+    double z_ppl = 0.0;
+    double z_ent = 0.0;
+    if (reason == WUBU_QUARANTINE_HEALTHY &&
+        q->samples >= q->cfg.warmup_samples) {
+        z_ppl = welford_z(&q->mean_ppl, &q->var_ppl, q->samples,
+                          q->cfg.var_eps, ppl);
+        z_ent = welford_z(&q->mean_entropy, &q->var_entropy, q->samples,
+                          q->cfg.var_eps, ent);
+        double z_limit = q->cfg.z_threshold;
+        if (q->basin_blocked[basin]) z_limit *= q->cfg.hysteresis;
+        if (z_ppl > z_limit || z_ent > z_limit) {
+            reason = WUBU_QUARANTINE_ZSCORE;
+        }
+    }
+
+    if (q->basin_blocked[basin]) {
+        if (reason == WUBU_QUARANTINE_HEALTHY) {
+            q->basin_healthy[basin]++;
+            if (q->basin_healthy[basin] >= q->cfg.release_after) {
+                q->basin_blocked[basin] = 0u;
+                q->basin_healthy[basin] = 0u;
+                q->released++;
+            }
+        } else {
+            q->basin_healthy[basin] = 0u;
+        }
+    } else if (reason != WUBU_QUARANTINE_HEALTHY) {
+        q->basin_blocked[basin] = 1u;
+        q->basin_healthy[basin] = 0u;
+        q->quarantined++;
+        quarantine_record(q, basin, step, loss, ppl, ent, reason);
+    } else {
+        q->healthy++;
+    }
+
+    if (reason == WUBU_QUARANTINE_HEALTHY) {
+        q->samples++;
+        welford_add(&q->mean_loss, &q->var_loss, q->samples, loss);
+        welford_add(&q->mean_ppl, &q->var_ppl, q->samples, ppl);
+        welford_add(&q->mean_entropy, &q->var_entropy, q->samples, ent);
+        if (q->ema_loss < 0.0) {
+            q->ema_loss = loss;
+            q->ema_ppl = ppl;
+            q->ema_entropy = ent;
+        } else {
+            double a = q->cfg.ema_alpha;
+            q->ema_loss = (1.0 - a) * q->ema_loss + a * loss;
+            q->ema_ppl = (1.0 - a) * q->ema_ppl + a * ppl;
+            q->ema_entropy = (1.0 - a) * q->ema_entropy + a * ent;
+        }
+    }
+    return reason;
+}
+
+bool wubu_quarantine_is_blocked(const WuBuQuarantine *q, uint32_t basin)
+{
+    if (!q || basin >= q->n_basins) return false;
+    return q->basin_blocked[basin] != 0u;
+}
+
+void wubu_quarantine_release(WuBuQuarantine *q, uint32_t basin)
+{
+    if (!q || basin >= q->n_basins) return;
+    if (q->basin_blocked[basin]) {
+        q->basin_blocked[basin] = 0u;
+        q->basin_healthy[basin] = 0u;
+        q->released++;
+    }
+}
+
+const WuBuQuarantineEntry *wubu_quarantine_last(const WuBuQuarantine *q)
+{
+    if (!q || q->count == 0u) return NULL;
+    uint32_t idx = (q->head + q->cap - 1u) % q->cap;
+    return &q->ring[idx];
+}
+
+const char *wubu_quarantine_reason_name(uint32_t reason)
+{
+    switch (reason) {
+    case WUBU_QUARANTINE_HEALTHY: return "healthy";
+    case WUBU_QUARANTINE_HIGH_PERPLEXITY: return "high_perplexity";
+    case WUBU_QUARANTINE_LOW_PERPLEXITY: return "low_perplexity";
+    case WUBU_QUARANTINE_HIGH_ENTROPY: return "high_entropy";
+    case WUBU_QUARANTINE_LOW_ENTROPY: return "low_entropy";
+    case WUBU_QUARANTINE_ZSCORE: return "zscore_anomaly";
+    case WUBU_QUARANTINE_NONFINITE: return "nonfinite";
+    default: return "unknown";
+    }
+}
+
+/* ========================================================================== */
+/* 8. Deterministic resumable stream cursor                                   */
+/* ========================================================================== */
+
+void wubu_cursor_init(WuBuStreamCursor *c)
+{
+    if (!c) return;
+    memset(c, 0, sizeof(*c));
+    c->checksum = wubu_cursor_checksum(c);
+}
+
+uint64_t wubu_cursor_checksum(const WuBuStreamCursor *c)
+{
+    if (!c) return 0;
+    uint64_t fields[10];
+    fields[0] = c->step;
+    fields[1] = c->basin;
+    fields[2] = c->shard;
+    fields[3] = c->page;
+    fields[4] = c->row_offset;
+    fields[5] = c->byte_offset;
+    fields[6] = c->tokens_seen;
+    fields[7] = c->rng_state;
+    fields[8] = c->bandit_hash;
+    fields[9] = c->dedup_hash;
+    return wubu_xxh64(fields, sizeof(fields), 0x5755425543555253ULL);
+}
+
+int wubu_cursor_serialize(const WuBuStreamCursor *c, char *buf, size_t cap)
+{
+    if (!c || !buf || cap == 0u) return -1;
+    uint64_t cks = wubu_cursor_checksum(c);
+    int n = snprintf(buf, cap,
+                     "wubu-cursor\n"
+                     "step=%016llx\n"
+                     "basin=%016llx\n"
+                     "shard=%016llx\n"
+                     "page=%016llx\n"
+                     "row=%016llx\n"
+                     "byte=%016llx\n"
+                     "tokens=%016llx\n"
+                     "rng=%016llx\n"
+                     "bandit=%016llx\n"
+                     "dedup=%016llx\n"
+                     "checksum=%016llx\n",
+                     (unsigned long long)c->step,
+                     (unsigned long long)c->basin,
+                     (unsigned long long)c->shard,
+                     (unsigned long long)c->page,
+                     (unsigned long long)c->row_offset,
+                     (unsigned long long)c->byte_offset,
+                     (unsigned long long)c->tokens_seen,
+                     (unsigned long long)c->rng_state,
+                     (unsigned long long)c->bandit_hash,
+                     (unsigned long long)c->dedup_hash,
+                     (unsigned long long)cks);
+    if (n < 0 || (size_t)n >= cap) return -1;
+    return n;
+}
+
+static bool parse_hex_field(const char *line, const char *key, uint64_t *out)
+{
+    size_t klen = strlen(key);
+    if (strncmp(line, key, klen) != 0) return false;
+    unsigned long long v = 0;
+    if (sscanf(line + klen, "%llx", &v) != 1) return false;
+    *out = (uint64_t)v;
+    return true;
+}
+
+int wubu_cursor_deserialize(WuBuStreamCursor *c, const char *text)
+{
+    if (!c || !text) return -1;
+    if (strncmp(text, "wubu-cursor\n", 12) != 0) return -2;
+    WuBuStreamCursor tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    unsigned seen = 0;
+    uint64_t stored_cks = 0;
+    bool got_cks = false;
+    const char *p = strchr(text, '\n');
+    if (!p) return -3;
+    p++;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        char line[128];
+        if (len >= sizeof(line)) return -4;
+        memcpy(line, p, len);
+        line[len] = '\0';
+
+        if (parse_hex_field(line, "step=", &tmp.step)) seen |= 1u;
+        else if (parse_hex_field(line, "basin=", &tmp.basin)) seen |= 2u;
+        else if (parse_hex_field(line, "shard=", &tmp.shard)) seen |= 4u;
+        else if (parse_hex_field(line, "page=", &tmp.page)) seen |= 8u;
+        else if (parse_hex_field(line, "row=", &tmp.row_offset)) seen |= 16u;
+        else if (parse_hex_field(line, "byte=", &tmp.byte_offset)) seen |= 32u;
+        else if (parse_hex_field(line, "tokens=", &tmp.tokens_seen)) seen |= 64u;
+        else if (parse_hex_field(line, "rng=", &tmp.rng_state)) seen |= 128u;
+        else if (parse_hex_field(line, "bandit=", &tmp.bandit_hash)) seen |= 256u;
+        else if (parse_hex_field(line, "dedup=", &tmp.dedup_hash)) seen |= 512u;
+        else if (parse_hex_field(line, "checksum=", &stored_cks)) got_cks = true;
+
+        if (!nl) break;
+        p = nl + 1;
+    }
+    if (seen != 1023u || !got_cks) return -5;
+    if (wubu_cursor_checksum(&tmp) != stored_cks) return -6;
+    tmp.checksum = stored_cks;
+    *c = tmp;
+    return 0;
+}
+
+int wubu_cursor_save(const WuBuStreamCursor *c, const char *path)
+{
+    if (!c || !path) return -1;
+    char buf[WUBU_CURSOR_TEXT_MAX];
+    int n = wubu_cursor_serialize(c, buf, sizeof(buf));
+    if (n < 0) return -2;
+    return write_bytes_atomic(path, buf, (size_t)n);
+}
+
+int wubu_cursor_load(WuBuStreamCursor *c, const char *path)
+{
+    if (!c || !path) return -1;
+    char *text = read_text_file(path, NULL);
+    if (!text) return -2;
+    int rc = wubu_cursor_deserialize(c, text);
+    free(text);
+    return rc;
+}
+
+/* ========================================================================== */
+/* 9. Synthetic self-play verification buffer                                 */
+/* ========================================================================== */
+
+void wubu_selfplay_config_default(WuBuSelfPlayConfig *cfg)
+{
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->capacity = 64u;
+    cfg->max_bytes = 2048u;
+    cfg->min_bytes = 64u;
+    cfg->min_entropy_bits = 2.0;
+    cfg->max_entropy_bits = 7.9;
+    cfg->min_bigram_perplexity = 1.0;
+    cfg->max_bigram_perplexity = 1.0e6;
+    cfg->bigram_smoothing = 0.1;
+    cfg->max_ngram_overlap = 0.9;
+    cfg->shingle_bytes = 5u;
+    cfg->min_quality = 0.0;
+    cfg->self_play_share = 0.1;
+    cfg->seed = 0x9e3779b97f4a7c15ULL;
+    cfg->seen_table_log2 = 12u;
+}
+
+int wubu_selfplay_init(WuBuSelfPlayBuffer *b, const WuBuSelfPlayConfig *cfg)
+{
+    if (!b || !cfg || cfg->capacity == 0u) return -1;
+    if (cfg->max_bytes < cfg->min_bytes || cfg->min_bytes == 0u) return -2;
+    if (cfg->shingle_bytes == 0u || cfg->self_play_share < 0.0 ||
+        cfg->self_play_share > 1.0) return -3;
+    if (cfg->seen_table_log2 < 4u || cfg->seen_table_log2 > 22u) return -4;
+
+    memset(b, 0, sizeof(*b));
+    b->cfg = *cfg;
+    b->capacity = cfg->capacity;
+    b->slots = (uint8_t **)calloc(b->capacity, sizeof(uint8_t *));
+    b->lens = (uint32_t *)calloc(b->capacity, sizeof(uint32_t));
+    b->quality = (double *)calloc(b->capacity, sizeof(double));
+    b->entropy = (double *)calloc(b->capacity, sizeof(double));
+    b->perplexity = (double *)calloc(b->capacity, sizeof(double));
+    b->order = (uint32_t *)calloc(b->capacity, sizeof(uint32_t));
+    b->model = (WuBuByteBigramModel *)calloc(1, sizeof(*b->model));
+    if (!b->slots || !b->lens || !b->quality || !b->entropy ||
+        !b->perplexity || !b->order || !b->model) {
+        wubu_selfplay_destroy(b);
+        return -5;
+    }
+    if (next_pow2_log2(cfg->seen_table_log2, &b->seen_cap) != 0) {
+        wubu_selfplay_destroy(b);
+        return -6;
+    }
+    if (oa_alloc(&b->seen_keys, &b->seen_used, b->seen_cap) != 0) {
+        wubu_selfplay_destroy(b);
+        return -7;
+    }
+    wubu_bigram_init(b->model);
+    wubu_rng_seed(&b->rng, cfg->seed);
+    return 0;
+}
+
+void wubu_selfplay_destroy(WuBuSelfPlayBuffer *b)
+{
+    if (!b) return;
+    if (b->slots) {
+        for (uint32_t i = 0; i < b->capacity; i++) free(b->slots[i]);
+    }
+    free(b->slots);
+    free(b->lens);
+    free(b->quality);
+    free(b->entropy);
+    free(b->perplexity);
+    free(b->order);
+    free(b->model);
+    free(b->seen_keys);
+    free(b->seen_used);
+    memset(b, 0, sizeof(*b));
+}
+
+static double shingle_overlap(const uint8_t *a, size_t alen,
+                              const uint8_t *b, size_t blen,
+                              uint32_t sh, uint32_t table_log2)
+{
+    if (!a || !b || alen < sh || blen < sh) return 0.0;
+    uint32_t cap = 1u << (table_log2 < 4u ? 4u :
+                         (table_log2 > 16u ? 16u : table_log2));
+    uint64_t *ka = (uint64_t *)calloc(cap, sizeof(uint64_t));
+    uint8_t *ua = (uint8_t *)calloc(cap, sizeof(uint8_t));
+    uint64_t *kb = (uint64_t *)calloc(cap, sizeof(uint64_t));
+    uint8_t *ub = (uint8_t *)calloc(cap, sizeof(uint8_t));
+    if (!ka || !ua || !kb || !ub) {
+        free(ka); free(ua); free(kb); free(ub);
+        return 1.0;
+    }
+    uint32_t ca = 0, cb = 0;
+    for (size_t i = 0; i + sh <= alen; i++) {
+        uint64_t h = wubu_xxh64(a + i, sh, 0x51ed270bULL);
+        oa_insert(ka, ua, cap, &ca, h);
+    }
+    uint64_t matches = 0;
+    for (size_t i = 0; i + sh <= blen; i++) {
+        uint64_t h = wubu_xxh64(b + i, sh, 0x51ed270bULL);
+        if (!oa_contains(ka, ua, cap, h)) continue;
+        bool fresh = oa_insert(kb, ub, cap, &cb, h);
+        if (fresh) matches++;
+    }
+    free(ka); free(ua); free(kb); free(ub);
+    uint64_t denom = (uint64_t)ca + (uint64_t)cb - matches;
+    if (denom == 0u) return 0.0;
+    return (double)matches / (double)denom;
+}
+
+int wubu_selfplay_add(WuBuSelfPlayBuffer *b, const uint8_t *text, size_t len,
+                      double quality)
+{
+    if (!b || !text || len == 0) return -1;
+    if (len < (size_t)b->cfg.min_bytes || len > (size_t)b->cfg.max_bytes) {
+        b->rejected_short++;
+        return -2;
+    }
+    double ent = wubu_byte_entropy_bits(text, len);
+    if (ent < b->cfg.min_entropy_bits || ent > b->cfg.max_entropy_bits) {
+        b->rejected_entropy++;
+        return -3;
+    }
+    double ce = wubu_bigram_cross_entropy(b->model, text, len,
+                                          b->cfg.bigram_smoothing);
+    ce = clampd(ce, 0.0, 64.0);
+    double ppl = exp2(ce);
+    if (ppl < b->cfg.min_bigram_perplexity ||
+        ppl > b->cfg.max_bigram_perplexity) {
+        b->rejected_perplexity++;
+        return -4;
+    }
+    uint64_t h = wubu_xxh64(text, len, b->cfg.seed);
+    if (oa_contains(b->seen_keys, b->seen_used, b->seen_cap, h)) {
+        b->rejected_dup++;
+        return -5;
+    }
+    for (uint32_t i = 0; i < b->count; i++) {
+        if (!b->slots[i]) continue;
+        double ov = shingle_overlap(b->slots[i], b->lens[i], text, len,
+                                    b->cfg.shingle_bytes,
+                                    b->cfg.seen_table_log2);
+        if (ov >= b->cfg.max_ngram_overlap) {
+            b->rejected_overlap++;
+            return -7;
+        }
+    }
+    if (quality < b->cfg.min_quality) {
+        b->rejected_quality++;
+        return -6;
+    }
+
+    uint32_t idx;
+    if (b->count < b->capacity) {
+        idx = b->count++;
+    } else {
+        idx = b->cursor;
+        b->cursor = (b->cursor + 1u) % b->capacity;
+        free(b->slots[idx]);
+        b->slots[idx] = NULL;
+    }
+    uint8_t *copy = (uint8_t *)malloc(len);
+    if (!copy) return -8;
+    memcpy(copy, text, len);
+    b->slots[idx] = copy;
+    b->lens[idx] = (uint32_t)len;
+    b->quality[idx] = quality;
+    b->entropy[idx] = ent;
+    b->perplexity[idx] = ppl;
+    oa_insert(b->seen_keys, b->seen_used, b->seen_cap, &b->seen_count, h);
+    wubu_bigram_train(b->model, text, len);
+    b->order_pos = b->count;
+    b->accepted++;
+    return 0;
+}
+
+int wubu_selfplay_sample(WuBuSelfPlayBuffer *b, uint32_t *out_index)
+{
+    if (!b || !out_index) return -1;
+    if (b->count == 0u) return -2;
+    if (b->order_pos >= b->count || b->order[b->order_pos] >= b->count) {
+        for (uint32_t i = 0; i < b->count; i++) b->order[i] = i;
+        wubu_rng_shuffle_u32(&b->rng, b->order, b->count);
+        b->order_pos = 0;
+    }
+    uint32_t idx = b->order[b->order_pos++];
+    if (b->order_pos >= b->count) b->order_pos = b->count;
+    *out_index = idx;
+    return 0;
+}
+
+bool wubu_selfplay_should_use(WuBuSelfPlayBuffer *b)
+{
+    if (!b) return false;
+    return wubu_rng_uniform(&b->rng) < b->cfg.self_play_share;
+}
+
+uint32_t wubu_selfplay_compact(WuBuSelfPlayBuffer *b)
+{
+    if (!b) return 0;
+    memset(b->seen_used, 0, b->seen_cap);
+    b->seen_count = 0;
+    uint32_t dst = 0;
+    uint32_t removed = 0;
+    for (uint32_t i = 0; i < b->count; i++) {
+        if (!b->slots[i]) continue;
+        uint64_t h = wubu_xxh64(b->slots[i], b->lens[i], b->cfg.seed);
+        if (oa_insert(b->seen_keys, b->seen_used, b->seen_cap,
+                      &b->seen_count, h)) {
+            if (dst != i) {
+                b->slots[dst] = b->slots[i];
+                b->lens[dst] = b->lens[i];
+                b->quality[dst] = b->quality[i];
+                b->entropy[dst] = b->entropy[i];
+                b->perplexity[dst] = b->perplexity[i];
+                b->slots[i] = NULL;
+                b->lens[i] = 0u;
+            }
+            dst++;
+        } else {
+            free(b->slots[i]);
+            b->slots[i] = NULL;
+            b->lens[i] = 0u;
+            removed++;
+        }
+    }
+    for (uint32_t i = dst; i < b->count; i++) {
+        free(b->slots[i]);
+        b->slots[i] = NULL;
+        b->lens[i] = 0u;
+    }
+    b->count = dst;
+    b->cursor = 0u;
+    b->order_pos = b->count;
+    b->compacted += removed;
+    return removed;
+}
+
+const uint8_t *wubu_selfplay_item(const WuBuSelfPlayBuffer *b, uint32_t idx,
+                                  uint32_t *out_len)
+{
+    if (!b || idx >= b->count || !b->slots[idx]) return NULL;
+    if (out_len) *out_len = b->lens[idx];
+    return b->slots[idx];
+}
+
+/* ========================================================================== */
+/* 10. Unified curriculum engine                                              */
+/* ========================================================================== */
+
+void wubu_curriculum_config_default(WuBuCurriculumConfig *cfg)
+{
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->seed = 0x9e3779b97f4a7c15ULL;
+    cfg->n_basins = 4u;
+    wubu_bandit_config_default(&cfg->bandit);
+    wubu_dedup_config_default(&cfg->dedup);
+    wubu_quality_config_default(&cfg->quality);
+    wubu_difficulty_config_default(&cfg->difficulty);
+    wubu_quarantine_config_default(&cfg->quarantine);
+    wubu_selfplay_config_default(&cfg->selfplay);
+    cfg->bandit.seed = cfg->seed;
+    cfg->dedup.seed = cfg->seed;
+    cfg->selfplay.seed = cfg->seed;
+}
+
+int wubu_curriculum_init(WuBuCurriculumEngine *e,
+                         const WuBuCurriculumConfig *cfg)
+{
+    if (!e || !cfg || cfg->n_basins == 0u ||
+        cfg->n_basins > WUBU_CURRICULUM_MAX_BASINS) {
+        return -1;
+    }
+    memset(e, 0, sizeof(*e));
+    e->cfg = *cfg;
+    e->n_basins = cfg->n_basins;
+    e->doc_bigram = (WuBuByteBigramModel *)calloc(1, sizeof(*e->doc_bigram));
+    if (!e->doc_bigram) return -2;
+    wubu_bigram_init(e->doc_bigram);
+
+    if (wubu_bandit_init(&e->bandit, &cfg->bandit, cfg->n_basins) != 0) goto fail;
+    if (wubu_dedup_init(&e->dedup, &cfg->dedup) != 0) goto fail;
+    if (wubu_difficulty_init(&e->difficulty, &cfg->difficulty) != 0) goto fail;
+    if (wubu_quarantine_init(&e->quarantine, &cfg->quarantine, cfg->n_basins) != 0) goto fail;
+    if (wubu_selfplay_init(&e->selfplay, &cfg->selfplay) != 0) goto fail;
+    wubu_cursor_init(&e->cursor);
+    wubu_rng_seed(&e->rng, cfg->seed);
+    e->anneal_mode = false;
+    return 0;
+
+fail:
+    wubu_curriculum_destroy(e);
+    return -3;
+}
+
+void wubu_curriculum_destroy(WuBuCurriculumEngine *e)
+{
+    if (!e) return;
+    wubu_bandit_destroy(&e->bandit);
+    wubu_dedup_destroy(&e->dedup);
+    wubu_difficulty_destroy(&e->difficulty);
+    wubu_quarantine_destroy(&e->quarantine);
+    wubu_selfplay_destroy(&e->selfplay);
+    free(e->doc_bigram);
+    memset(e, 0, sizeof(*e));
+}
+
+int wubu_curriculum_select_basin(WuBuCurriculumEngine *e,
+                                 uint32_t *out_basin, double *out_temp)
+{
+    if (!e || !out_basin) return -1;
+    if (wubu_bandit_select(&e->bandit, out_basin, out_temp) != 0) return -2;
+    e->cursor.basin = *out_basin;
+    return 0;
+}
+
+int wubu_curriculum_admit(WuBuCurriculumEngine *e, uint32_t basin,
+                          const uint8_t *data, size_t len,
+                          double loss, double grad_norm,
+                          WuBuCurriculumDecision *out)
+{
+    if (!e || !data || len == 0 || !out || basin >= e->n_basins) return -1;
+    memset(out, 0, sizeof(*out));
+    out->basin = basin;
+    out->weight = 1.0;
+    out->temperature = e->bandit.temperature;
+    e->docs_seen++;
+    e->cursor.step = e->step;
+
+    WuBuQualityReport qrep;
+    wubu_quality_evaluate(e->doc_bigram, &e->cfg.quality, e->anneal_mode,
+                          data, len, &qrep);
+    out->entropy_bits = qrep.entropy_bits;
+    if (!qrep.accepted) {
+        out->accepted = false;
+        out->quality_reason = qrep.reason;
+        e->docs_rejected++;
+        return 0;
+    }
+
+    uint32_t dd = wubu_dedup_check(&e->dedup, data, len);
+    out->dedup_decision = dd;
+    if (dd != WUBU_DEDUP_ACCEPT) {
+        out->accepted = false;
+        e->docs_rejected++;
+        return 0;
+    }
+
+    double ppl = DBL_MAX;
+    if (isfinite(loss) && loss >= 0.0) {
+        ppl = exp(clampd(loss, 0.0, log(DBL_MAX)));
+    }
+    out->perplexity = ppl;
+
+    uint32_t qr = wubu_quarantine_check(&e->quarantine, basin, loss,
+                                        qrep.entropy_bits, e->step);
+    out->quarantine_reason = qr;
+    if (qr != WUBU_QUARANTINE_HEALTHY) {
+        out->quarantined_now = true;
+        wubu_bandit_mask(&e->bandit, basin, true);
+    }
+    if (wubu_quarantine_is_blocked(&e->quarantine, basin)) {
+        out->accepted = false;
+        e->docs_rejected++;
+        return 0;
+    }
+    if (e->bandit.blocked[basin]) {
+        wubu_bandit_mask(&e->bandit, basin, false);
+    }
+
+    double weight = 1.0;
+    double difficulty = 0.5;
+    wubu_difficulty_weigh(&e->difficulty, loss, grad_norm, qrep.entropy_bits,
+                          &weight, &difficulty);
+    out->weight = weight;
+    out->difficulty = difficulty;
+    out->accepted = true;
+    e->docs_admitted++;
+    e->tokens_seen += (uint64_t)len;
+    e->cursor.tokens_seen = e->tokens_seen;
+    wubu_bigram_train(e->doc_bigram, data, len);
+    return 0;
+}
+
+int wubu_curriculum_observe(WuBuCurriculumEngine *e, uint32_t basin,
+                            double loss, double grad_norm, uint64_t samples)
+{
+    if (!e || basin >= e->n_basins) return -1;
+    if (wubu_bandit_update(&e->bandit, basin, loss, samples) != 0) return -2;
+    double weight = 1.0;
+    double difficulty = 0.5;
+    wubu_difficulty_weigh(&e->difficulty, loss, grad_norm, 0.0,
+                          &weight, &difficulty);
+    bool blocked = wubu_quarantine_is_blocked(&e->quarantine, basin);
+    if (blocked != (e->bandit.blocked[basin] != 0u)) {
+        wubu_bandit_mask(&e->bandit, basin, blocked);
+    }
+    e->step++;
+    e->cursor.step = e->step;
+    return 0;
+}
+
+void wubu_curriculum_set_progress(WuBuCurriculumEngine *e, double progress)
+{
+    if (!e) return;
+    wubu_difficulty_set_progress(&e->difficulty, progress);
+}
+
+void wubu_curriculum_set_anneal(WuBuCurriculumEngine *e, bool anneal_mode)
+{
+    if (!e) return;
+    e->anneal_mode = anneal_mode;
+    wubu_difficulty_set_anneal(&e->difficulty, anneal_mode);
+}
+
+static int cursor_sidecar(const char *path, const char *suffix,
+                          char *out, size_t cap)
+{
+    int n = snprintf(out, cap, "%s%s", path, suffix);
+    if (n < 0 || (size_t)n >= cap) return -1;
+    return 0;
+}
+
+typedef struct {
+    uint64_t magic;
+    uint64_t checksum;
+    uint64_t step;
+    uint64_t tokens_seen;
+    uint64_t docs_seen;
+    uint64_t docs_admitted;
+    uint64_t docs_rejected;
+    uint64_t selfplay_admitted;
+    uint64_t diff_steps;
+    uint64_t diff_plateau_steps;
+    uint64_t diff_accepted;
+    uint64_t diff_rejected_low;
+    uint64_t diff_rejected_high;
+    uint64_t q_samples;
+    uint64_t q_healthy;
+    uint64_t q_quarantined;
+    uint64_t q_released;
+    uint64_t q_next_id;
+    uint32_t anneal_mode;
+    uint32_t diff_anneal;
+    double diff_progress;
+    double diff_mean_loss;
+    double diff_var_loss;
+    double diff_mean_grad;
+    double diff_var_grad;
+    double diff_ema_loss;
+    double diff_best_loss;
+    double diff_last_difficulty;
+    double diff_last_weight;
+    double q_ema_loss;
+    double q_ema_ppl;
+    double q_ema_entropy;
+    double q_mean_loss;
+    double q_var_loss;
+    double q_mean_ppl;
+    double q_var_ppl;
+    double q_mean_entropy;
+    double q_var_entropy;
+    uint8_t basin_blocked[WUBU_CURRICULUM_MAX_BASINS];
+    uint32_t basin_healthy[WUBU_CURRICULUM_MAX_BASINS];
+} WuBuEngineMeta;
+
+#define WUBU_ENGINE_META_MAGIC 0x5755425554454d41ULL
+
+static int engine_meta_save(const WuBuCurriculumEngine *e, const char *path)
+{
+    WuBuEngineMeta m;
+    memset(&m, 0, sizeof(m));
+    m.magic = WUBU_ENGINE_META_MAGIC;
+    m.step = e->step;
+    m.tokens_seen = e->tokens_seen;
+    m.docs_seen = e->docs_seen;
+    m.docs_admitted = e->docs_admitted;
+    m.docs_rejected = e->docs_rejected;
+    m.selfplay_admitted = e->selfplay_admitted;
+    m.diff_steps = e->difficulty.steps;
+    m.diff_plateau_steps = e->difficulty.plateau_steps;
+    m.diff_accepted = e->difficulty.accepted;
+    m.diff_rejected_low = e->difficulty.rejected_low;
+    m.diff_rejected_high = e->difficulty.rejected_high;
+    m.q_samples = e->quarantine.samples;
+    m.q_healthy = e->quarantine.healthy;
+    m.q_quarantined = e->quarantine.quarantined;
+    m.q_released = e->quarantine.released;
+    m.q_next_id = e->quarantine.next_id;
+    m.anneal_mode = e->anneal_mode ? 1u : 0u;
+    m.diff_anneal = e->difficulty.anneal_mode ? 1u : 0u;
+    m.diff_progress = e->difficulty.progress;
+    m.diff_mean_loss = e->difficulty.mean_loss;
+    m.diff_var_loss = e->difficulty.var_loss;
+    m.diff_mean_grad = e->difficulty.mean_grad;
+    m.diff_var_grad = e->difficulty.var_grad;
+    m.diff_ema_loss = e->difficulty.ema_loss;
+    m.diff_best_loss = e->difficulty.best_loss;
+    m.diff_last_difficulty = e->difficulty.last_difficulty;
+    m.diff_last_weight = e->difficulty.last_weight;
+    m.q_ema_loss = e->quarantine.ema_loss;
+    m.q_ema_ppl = e->quarantine.ema_ppl;
+    m.q_ema_entropy = e->quarantine.ema_entropy;
+    m.q_mean_loss = e->quarantine.mean_loss;
+    m.q_var_loss = e->quarantine.var_loss;
+    m.q_mean_ppl = e->quarantine.mean_ppl;
+    m.q_var_ppl = e->quarantine.var_ppl;
+    m.q_mean_entropy = e->quarantine.mean_entropy;
+    m.q_var_entropy = e->quarantine.var_entropy;
+    for (uint32_t i = 0; i < e->quarantine.n_basins &&
+                         i < WUBU_CURRICULUM_MAX_BASINS; i++) {
+        m.basin_blocked[i] = e->quarantine.basin_blocked[i];
+        m.basin_healthy[i] = e->quarantine.basin_healthy[i];
+    }
+    m.checksum = wubu_xxh64(&m, sizeof(m), 0x5755425554454d41ULL);
+    return write_bytes_atomic(path, &m, sizeof(m));
+}
+
+static int engine_meta_load(WuBuCurriculumEngine *e, const char *path)
+{
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return -1;
+    WuBuEngineMeta m;
+    size_t got = fread(&m, 1u, sizeof(m), fp);
+    fclose(fp);
+    if (got != sizeof(m)) return -2;
+    if (m.magic != WUBU_ENGINE_META_MAGIC) return -3;
+    uint64_t stored = m.checksum;
+    m.checksum = 0;
+    if (wubu_xxh64(&m, sizeof(m), 0x5755425554454d41ULL) != stored) return -4;
+    e->step = m.step;
+    e->tokens_seen = m.tokens_seen;
+    e->docs_seen = m.docs_seen;
+    e->docs_admitted = m.docs_admitted;
+    e->docs_rejected = m.docs_rejected;
+    e->selfplay_admitted = m.selfplay_admitted;
+    e->difficulty.steps = m.diff_steps;
+    e->difficulty.plateau_steps = m.diff_plateau_steps;
+    e->difficulty.accepted = m.diff_accepted;
+    e->difficulty.rejected_low = m.diff_rejected_low;
+    e->difficulty.rejected_high = m.diff_rejected_high;
+    e->quarantine.samples = m.q_samples;
+    e->quarantine.healthy = m.q_healthy;
+    e->quarantine.quarantined = m.q_quarantined;
+    e->quarantine.released = m.q_released;
+    e->quarantine.next_id = m.q_next_id;
+    e->anneal_mode = m.anneal_mode != 0u;
+    e->difficulty.anneal_mode = m.diff_anneal != 0u;
+    e->difficulty.progress = m.diff_progress;
+    e->difficulty.mean_loss = m.diff_mean_loss;
+    e->difficulty.var_loss = m.diff_var_loss;
+    e->difficulty.mean_grad = m.diff_mean_grad;
+    e->difficulty.var_grad = m.diff_var_grad;
+    e->difficulty.ema_loss = m.diff_ema_loss;
+    e->difficulty.best_loss = m.diff_best_loss;
+    e->difficulty.last_difficulty = m.diff_last_difficulty;
+    e->difficulty.last_weight = m.diff_last_weight;
+    e->quarantine.ema_loss = m.q_ema_loss;
+    e->quarantine.ema_ppl = m.q_ema_ppl;
+    e->quarantine.ema_entropy = m.q_ema_entropy;
+    e->quarantine.mean_loss = m.q_mean_loss;
+    e->quarantine.var_loss = m.q_var_loss;
+    e->quarantine.mean_ppl = m.q_mean_ppl;
+    e->quarantine.var_ppl = m.q_var_ppl;
+    e->quarantine.mean_entropy = m.q_mean_entropy;
+    e->quarantine.var_entropy = m.q_var_entropy;
+    for (uint32_t i = 0; i < e->quarantine.n_basins &&
+                         i < WUBU_CURRICULUM_MAX_BASINS; i++) {
+        e->quarantine.basin_blocked[i] = m.basin_blocked[i];
+        e->quarantine.basin_healthy[i] = m.basin_healthy[i];
+    }
+    return 0;
+}
+
+int wubu_curriculum_save_cursor(WuBuCurriculumEngine *e, const char *path)
+{
+    if (!e || !path) return -1;
+    e->cursor.step = e->step;
+    e->cursor.tokens_seen = e->tokens_seen;
+    e->cursor.rng_state = e->bandit.rng.state;
+    e->cursor.bandit_hash = wubu_bandit_state_hash(&e->bandit);
+    e->cursor.dedup_hash = wubu_dedup_state_hash(&e->dedup);
+    e->cursor.checksum = wubu_cursor_checksum(&e->cursor);
+
+    if (wubu_cursor_save(&e->cursor, path) != 0) return -2;
+    char bpath[1024];
+    char dpath[1024];
+    char mpath[1024];
+    if (cursor_sidecar(path, ".bandit", bpath, sizeof(bpath)) != 0) return -3;
+    if (cursor_sidecar(path, ".dedup", dpath, sizeof(dpath)) != 0) return -3;
+    if (cursor_sidecar(path, ".meta", mpath, sizeof(mpath)) != 0) return -3;
+    if (wubu_bandit_save(&e->bandit, bpath) != 0) return -4;
+    if (wubu_dedup_save(&e->dedup, dpath) != 0) return -5;
+    if (engine_meta_save(e, mpath) != 0) return -6;
+    return 0;
+}
+
+int wubu_curriculum_load_cursor(WuBuCurriculumEngine *e, const char *path)
+{
+    if (!e || !path) return -1;
+    WuBuStreamCursor c;
+    if (wubu_cursor_load(&c, path) != 0) return -2;
+    e->cursor = c;
+    e->step = c.step;
+    e->tokens_seen = c.tokens_seen;
+    wubu_rng_seed(&e->rng, c.rng_state);
+
+    char bpath[1024];
+    char dpath[1024];
+    char mpath[1024];
+    bool got_b = false;
+    bool got_d = false;
+    bool got_m = false;
+    if (cursor_sidecar(path, ".bandit", bpath, sizeof(bpath)) == 0 &&
+        wubu_bandit_load(&e->bandit, bpath) == 0) {
+        got_b = true;
+    }
+    if (cursor_sidecar(path, ".dedup", dpath, sizeof(dpath)) == 0 &&
+        wubu_dedup_load(&e->dedup, dpath) == 0) {
+        got_d = true;
+    }
+    if (cursor_sidecar(path, ".meta", mpath, sizeof(mpath)) == 0 &&
+        engine_meta_load(e, mpath) == 0) {
+        got_m = true;
+    }
+    if (!got_b && !got_d && !got_m) return 1;
+    bool match = true;
+    if (got_b && wubu_bandit_state_hash(&e->bandit) != c.bandit_hash) match = false;
+    if (got_d && wubu_dedup_state_hash(&e->dedup) != c.dedup_hash) match = false;
+    return match ? 0 : 2;
+}
+
+uint64_t wubu_curriculum_state_hash(const WuBuCurriculumEngine *e)
+{
+    if (!e) return 0;
+    WuBuXxHash64 st;
+    wubu_xxh64_init(&st, 0x9e3779b97f4a7c15ULL);
+    hash_u64(&st, e->n_basins);
+    hash_u64(&st, e->step);
+    hash_u64(&st, e->tokens_seen);
+    hash_u64(&st, e->docs_seen);
+    hash_u64(&st, e->docs_admitted);
+    hash_u64(&st, e->docs_rejected);
+    hash_u64(&st, e->selfplay_admitted);
+    hash_u64(&st, e->anneal_mode ? 1u : 0u);
+    hash_u64(&st, wubu_bandit_state_hash(&e->bandit));
+    hash_u64(&st, wubu_dedup_state_hash(&e->dedup));
+    hash_u64(&st, e->difficulty.steps);
+    hash_double(&st, e->difficulty.progress);
+    hash_double(&st, e->difficulty.mean_loss);
+    hash_double(&st, e->difficulty.ema_loss);
+    hash_u64(&st, e->quarantine.samples);
+    hash_u64(&st, e->quarantine.quarantined);
+    hash_u64(&st, e->quarantine.released);
+    hash_u64(&st, e->cursor.step);
+    hash_u64(&st, e->cursor.basin);
+    hash_u64(&st, e->cursor.tokens_seen);
+    return wubu_xxh64_digest(&st);
+}
+
+
+
+
