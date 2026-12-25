@@ -1,0 +1,164 @@
+# Wave 10B Dynamic Byte-Latent Patching (BLT-on-Ball)
+
+Self-contained C11 byte-latent patching engine for WuBu. The delivery adds only
+new files and leaves the shared build graph, existing sources, and API surface
+untouched:
+
+- `include/wubu_byte_patch.h` -- public C11 configuration, entropy, boundary,
+  patch-plan, embedding, pooling, attention, controller, roundtrip, and
+  benchmark APIs
+- `src/wubu_byte_patch.c` -- implementation using libc and libm only
+- `tests/test_byte_patch.c` -- deterministic 35-upgrade regression suite
+  (572 assertions)
+- `docs/WAVE10B_BYTE_PATCH.md` -- this measurement and upgrade record
+
+Every tunable value -- embedding dimension, n-gram order, hash buckets/salt,
+patch min/target/max, curvature, interior radius bound, entropy smoothing and
+jump thresholds, classification ratios, attention/pooling temperatures,
+attention window, controller rate, class flags, binary alignment, RGB channel
+count, init scale, and seed -- is supplied by `WuBuBytePatchCfg` or
+caller-owned tensors. No versioned filenames or symbols and no global manifold
+constants or hyperparameters are introduced.
+
+## Exact 35 W2500 upgrades
+
+| W2500 ID | Upgrade | Public API | Regression test |
+|---|---|---|---|
+| W2500-2701 | Configurable byte-patch policy with defaults | `wubu_byte_patch_default_cfg` | `test_cfg_defaults` |
+| W2500-2702 | Finite/range configuration validation | `wubu_byte_patch_cfg_validate` | `test_cfg_validation` |
+| W2500-2703 | Streaming entropy model lifecycle | `wubu_byte_patch_entropy_init`, `wubu_byte_patch_entropy_reset` | `test_entropy_init_reset` |
+| W2500-2704 | Streaming surprise and smoothed entropy | `wubu_byte_patch_entropy_observe`, `wubu_byte_patch_entropy_ema` | `test_entropy_observe` |
+| W2500-2705 | Per-byte entropy and surprise series | `wubu_byte_patch_entropy_series` | `test_entropy_series` |
+| W2500-2706 | Global entropy-jump boundary detection | `wubu_byte_patch_entropy_global_boundaries` | `test_global_boundaries` |
+| W2500-2707 | Monotonic boundary filtering and spacing | `wubu_byte_patch_entropy_monotonic_boundaries` | `test_monotonic_boundaries` |
+| W2500-2708 | UTF-8/code/binary/Pixel-RGB region classification | `wubu_byte_patch_classify` | `test_classify` |
+| W2500-2709 | UTF-8 codepoint boundary preservation | `wubu_byte_patch_utf8_boundary` | `test_utf8_boundary` |
+| W2500-2710 | Source-code token boundary preservation | `wubu_byte_patch_code_boundary` | `test_code_boundary` |
+| W2500-2711 | Binary alignment boundary preservation | `wubu_byte_patch_binary_boundary` | `test_binary_boundary` |
+| W2500-2712 | Pixel-RGB channel boundary preservation | `wubu_byte_patch_rgb_boundary` | `test_rgb_boundary` |
+| W2500-2713 | Unified class boundary policy dispatch | `wubu_byte_patch_boundary_allowed` | `test_boundary_allowed` |
+| W2500-2714 | Boundary snapping to nearest legal position | `wubu_byte_patch_snap_boundary` | `test_snap_boundary` |
+| W2500-2715 | Patch plan allocation and lifecycle | `wubu_byte_patch_plan_init`, `wubu_byte_patch_plan_free` | `test_plan_lifecycle` |
+| W2500-2716 | Adaptive patch planning with boundary preservation | `wubu_byte_patch_plan_build` | `test_plan_build` |
+| W2500-2717 | Patch plan structural validation | `wubu_byte_patch_plan_validate` | `test_plan_validate` |
+| W2500-2718 | Patch plan monotonic ordering guarantee | `wubu_byte_patch_plan_is_monotonic` | `test_plan_monotonic` |
+| W2500-2719 | Patch plan class/length statistics | `wubu_byte_patch_plan_stats` | `test_plan_stats` |
+| W2500-2720 | Seeded n-gram hash indexing | `wubu_byte_patch_hash_index` | `test_hash_index` |
+| W2500-2721 | Deterministic hash embedder allocation | `wubu_byte_patch_embedder_init`, `wubu_byte_patch_embedder_free` | `test_embedder_lifecycle` |
+| W2500-2722 | N-gram hash byte embeddings on the ball | `wubu_byte_patch_hash_embedding` | `test_hash_embedding` |
+| W2500-2723 | Curvature-safe Poincare ball projection | `wubu_byte_patch_embed_to_ball` | `test_embed_to_ball` |
+| W2500-2724 | Alias-safe Mobius gyro-addition | `wubu_byte_patch_mobius_add` | `test_mobius_add` |
+| W2500-2725 | Variable-length Einstein midpoint pooling | `wubu_byte_patch_einstein_midpoint` | `test_einstein_midpoint` |
+| W2500-2726 | Per-patch variable-length pooling | `wubu_byte_patch_pool_patches` | `test_pool_patches` |
+| W2500-2727 | Byte-to-patch cross-attention encoder | `wubu_byte_patch_cross_attention_bytes_to_patches` | `test_attention_encoder` |
+| W2500-2728 | Patch-to-byte cross-attention decoder | `wubu_byte_patch_cross_attention_patches_to_bytes` | `test_attention_decoder` |
+| W2500-2729 | Adaptive patch-size controller lifecycle | `wubu_byte_patch_controller_init`, `wubu_byte_patch_controller_reset` | `test_controller_init` |
+| W2500-2730 | Entropy/jump-driven patch-size adaptation | `wubu_byte_patch_controller_observe` | `test_controller_update` |
+| W2500-2731 | Controller min/max bound clamping | `wubu_byte_patch_controller_size` | `test_controller_bounds` |
+| W2500-2732 | Lossless patch reconstruction | `wubu_byte_patch_reconstruct` | `test_reconstruct` |
+| W2500-2733 | Lossless roundtrip verification report | `wubu_byte_patch_roundtrip_verify` | `test_roundtrip_verify` |
+| W2500-2734 | Planner/pooling throughput benchmark | `wubu_byte_patch_benchmark` | `test_benchmark` |
+| W2500-2735 | Null/NaN/infinity/alias safety across the API | All entry points | `test_invalid_inputs` |
+
+All 35 upgrades are implemented and covered: **35/35**.
+
+## Algorithmic structure
+
+The streaming entropy model maintains a 256-symbol count distribution. For each
+byte it reports the negative log-likelihood surprise, the current Shannon
+entropy, an exponentially smoothed entropy, and the last entropy jump. Global
+boundary detection computes the per-byte entropy series, derives the jump mean
+and standard deviation, and selects positions whose jump exceeds the configured
+sigma/threshold floor. The monotonic filter sorts, deduplicates, enforces the
+configured minimum spacing, and guarantees increasing boundary positions.
+
+Patch planning classifies the buffer, combines global entropy-jump candidates
+with the adaptive target size, snaps each candidate to a class-legal boundary
+(UTF-8, code, binary alignment, or RGB channel), and updates the controller
+after every patch. The controller shrinks the target under high relative
+entropy or jump density and grows it under low entropy, always clamped to the
+configured minimum and maximum.
+
+N-gram trigram-or-configured-order hashes select seeded embedding rows that are
+projected from tangent space into the Poincare ball with
+`exp_0(v) = tanh(sqrt(c) ||v|| / 2) * v / (sqrt(c) ||v||)`, bounded by
+`max_norm_ratio`. Patch pooling is the weighted Einstein midpoint
+
+```text
+gamma_i = 1 / sqrt(1 - c ||x_i||^2)
+EinMid  = (sum gamma_i^T w_i x_i) / (sum gamma_i^T w_i)
+```
+
+Byte-to-patch cross-attention lets each patch query attend over the bytes of
+that patch; patch-to-byte cross-attention lets each byte query attend over its
+containing patch neighborhood, sized by `attention_window` (zero means all
+patches). Softmax uses a split max-subtraction pass with the configured
+temperature.
+
+Partitioning is lossless by construction: reconstruction copies every patch
+range in monotonic order and the roundtrip verifier compares byte mismatches
+and FNV-1a hashes of the source and rebuilt buffers.
+
+## Measured throughput
+
+Benchmark configuration: `dim=8`, `hash_buckets=64`, `min_patch_bytes=8`,
+`target_patch_bytes=32`, `max_patch_bytes=64`, `ngram_order=3`, 512-byte
+pseudo-random binary input, 8 repeats (plan build plus pooling per repeat).
+
+Representative optimized run:
+
+```text
+METRIC benchmark_bytes=4096 benchmark_patches=120 elapsed_s=0.007351000 bytes_per_sec=557203.102 patches_per_sec=16324.310
+```
+
+Three consecutive runs measured `517K`-`557K bytes/s` and `15.1K`-`16.3K
+patches/s on this container.
+
+## Build, test, and sanitizer results
+
+Optimized command:
+
+```bash
+gcc -std=c11 -O2 -Wall -Wextra -Werror -Iinclude \
+  src/wubu_byte_patch.c tests/test_byte_patch.c -lm -o /tmp/test_byte_patch
+/tmp/test_byte_patch
+```
+
+Result: `RESULT pass=572 fail=0 total=572`, zero warnings.
+
+Sanitizer command:
+
+```bash
+gcc -std=c11 -O1 -g -fsanitize=address,undefined,leak \
+  -fno-omit-frame-pointer -Wall -Wextra -Werror -Iinclude \
+  src/wubu_byte_patch.c tests/test_byte_patch.c -lm \
+  -o /tmp/test_byte_patch_san
+ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 \
+UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+  /tmp/test_byte_patch_san
+```
+
+Result: `RESULT pass=572 fail=0 total=572`, 0 ASan findings, 0 UBSan findings,
+0 leaks.
+
+Repository-wide gates:
+
+```text
+make clean && make -j4 all && make -j4 fast   PASS (0 warnings under -Werror)
+make -j4 test                                 PASS (1389 + 281 + 246 assertions)
+make -j4 san                                  PASS (ASan + UBSan clean)
+STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh
+                                               PASS (15/15 gates)
+```
+
+## Before / after
+
+- Before: the byte-latent patching module, its dedicated tests, and its
+  documentation did not exist; there were 0 dedicated assertions for streaming
+  byte entropy, global/monotonic entropy-jump boundaries, class-preserving
+  boundaries, n-gram hash embeddings on the Poincare ball, Einstein midpoint
+  pooling, byte<->patch cross-attention, adaptive patch-size control, lossless
+  roundtrip verification, or planner/pooling throughput.
+- After: all 35 upgrades are implemented in new self-contained files and
+  covered by 572 passing assertions in both optimized and sanitizer builds,
+  with all 15 strict timeless regression gates passing.
