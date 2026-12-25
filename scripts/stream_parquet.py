@@ -594,6 +594,290 @@ def silence_broken_stdout() -> None:
         pass
 
 
+
+# ---------------- Wave 3C Domain-04 Additions (Pure Stdlib) ----------------
+
+class ByteBigramBandFilter:
+    """W2500-0851: 256x256 byte bigram log-prob band filter [low_pct, high_pct]."""
+
+    def __init__(self, warmup_docs: int = 32, low_pct: float = 0.10, high_pct: float = 0.90) -> None:
+        self.warmup_docs = max(4, int(warmup_docs))
+        self.low_pct = max(0.0, min(0.49, float(low_pct)))
+        self.high_pct = max(0.51, min(1.0, float(high_pct)))
+        self.counts = [[1] * 256 for _ in range(256)]
+        self.row_totals = [256] * 256
+        self.warm_scores = []
+        self.ready = False
+        self.lo_thresh = -1e9
+        self.hi_thresh = 1e9
+        self.kept = 0
+        self.dropped = 0
+
+    def _update_table(self, raw: bytes) -> None:
+        if len(raw) < 2:
+            return
+        prev = raw[0]
+        counts = self.counts
+        totals = self.row_totals
+        for b in raw[1:]:
+            counts[prev][b] += 1
+            totals[prev] += 1
+            prev = b
+
+    def score_bytes(self, raw: bytes) -> float:
+        if len(raw) < 2:
+            return -8.0
+        prev = raw[0]
+        s = 0.0
+        counts = self.counts
+        totals = self.row_totals
+        for b in raw[1:]:
+            s += math.log(counts[prev][b] / totals[prev])
+            prev = b
+        return s / float(len(raw) - 1)
+
+    def accept(self, text: str) -> bool:
+        raw = text.encode("utf-8", errors="ignore")
+        if len(raw) < 2:
+            self.dropped += 1
+            return False
+        if not self.ready:
+            self._update_table(raw)
+            self.warm_scores.append(self.score_bytes(raw))
+            if len(self.warm_scores) >= self.warmup_docs:
+                ss = sorted(self.warm_scores)
+                n = len(ss)
+                self.lo_thresh = ss[min(n - 1, max(0, int(n * self.low_pct)))]
+                self.hi_thresh = ss[min(n - 1, max(0, int(n * self.high_pct)))]
+                self.ready = True
+            self.kept += 1
+            return True
+        sc = self.score_bytes(raw)
+        if self.lo_thresh <= sc <= self.hi_thresh:
+            self.kept += 1
+            return True
+        self.dropped += 1
+        return False
+
+
+class ByteReservoirReplayBuffer:
+    """W2500-0776 & W2500-0777: Byte-capped reservoir replay buffer with per-domain slabs."""
+
+    def __init__(self, capacity_bytes: int = 1048576, per_domain: bool = True, seed: int = 42) -> None:
+        self.capacity_bytes = max(1024, int(capacity_bytes))
+        self.per_domain = bool(per_domain)
+        self.rng = random.Random(seed)
+        self.slabs = {}        # domain -> list[bytes]
+        self.slab_bytes = {}   # domain -> int
+        self.slab_seen = {}    # domain -> int
+
+    def _key(self, domain: str) -> str:
+        return domain if self.per_domain else "_global"
+
+    def _slab_cap(self) -> int:
+        if not self.per_domain or not self.slabs:
+            return self.capacity_bytes
+        return max(512, self.capacity_bytes // max(1, len(self.slabs)))
+
+    def add(self, text: str, domain: str = "default") -> None:
+        raw = text.encode("utf-8", errors="ignore")
+        if not raw:
+            return
+        k = self._key(domain)
+        if k not in self.slabs:
+            self.slabs[k] = []
+            self.slab_bytes[k] = 0
+            self.slab_seen[k] = 0
+        self.slab_seen[k] += 1
+        seen = self.slab_seen[k]
+        cap = self._slab_cap()
+        if self.slab_bytes[k] + len(raw) <= cap:
+            self.slabs[k].append(raw)
+            self.slab_bytes[k] += len(raw)
+        elif self.slabs[k]:
+            # Reservoir replacement with probability len(slab) / seen
+            j = self.rng.randrange(seen)
+            if j < len(self.slabs[k]):
+                old = self.slabs[k][j]
+                self.slab_bytes[k] += len(raw) - len(old)
+                self.slabs[k][j] = raw
+
+    def sample(self, domain: str = "default") -> bytes:
+        k = self._key(domain)
+        buf = self.slabs.get(k)
+        if not buf:
+            # Fallback to any populated slab
+            for v in self.slabs.values():
+                if v:
+                    buf = v
+                    break
+        if not buf:
+            return b""
+        return self.rng.choice(buf)
+
+    def total_bytes(self) -> int:
+        return sum(self.slab_bytes.values())
+
+
+class ProgrammaticMathGenerator:
+    """W2500-0877: Deterministic integer add/sub/percentage word-problem generator with verified answers."""
+
+    def __init__(self, seed: int = 1337) -> None:
+        self.rng = random.Random(seed)
+        self.generated = 0
+
+    def next_problem(self) -> str:
+        kind = self.rng.randrange(3)
+        self.generated += 1
+        if kind == 0:
+            a = self.rng.randint(12, 480)
+            b = self.rng.randint(7, 320)
+            ans = a + b
+            assert ans == a + b
+            return (
+                f"[SYNTH:MATH] Problem: A warehouse holds {a} crates and receives {b} more crates. "
+                f"How many crates are there in total?\n"
+                f"Solution: {a} + {b} = {ans}.\nAnswer: {ans}"
+            )
+        if kind == 1:
+            a = self.rng.randint(80, 600)
+            b = self.rng.randint(10, a - 5)
+            ans = a - b
+            assert ans == a - b
+            return (
+                f"[SYNTH:MATH] Problem: A library starts with {a} books and lends out {b} books. "
+                f"How many books remain?\n"
+                f"Solution: {a} - {b} = {ans}.\nAnswer: {ans}"
+            )
+        pct = self.rng.choice([10, 20, 25, 50])
+        base = self.rng.randint(2, 40) * 20
+        ans = (base * pct) // 100
+        assert ans * 100 == base * pct
+        return (
+            f"[SYNTH:MATH] Problem: What is {pct}% of {base}?\n"
+            f"Solution: ({pct} / 100) * {base} = {ans}.\nAnswer: {ans}"
+        )
+
+
+class LengthStager:
+    """W2500-0927: Bucket streamed docs into 4 length buckets and emit ascending."""
+
+    def __init__(self, window_docs: int = 16) -> None:
+        self.window_docs = max(4, int(window_docs))
+        self.buf = []
+
+    def push(self, item: tuple) -> list:
+        # item is (text, domain_tag)
+        self.buf.append(item)
+        if len(self.buf) >= self.window_docs:
+            return self.flush()
+        return []
+
+    def flush(self) -> list:
+        if not self.buf:
+            return []
+        buckets = [[], [], [], []]
+        for text, tag in self.buf:
+            n = len(text.encode("utf-8", errors="ignore"))
+            if n < 256:
+                buckets[0].append((text, tag))
+            elif n < 1024:
+                buckets[1].append((text, tag))
+            elif n < 4096:
+                buckets[2].append((text, tag))
+            else:
+                buckets[3].append((text, tag))
+        self.buf.clear()
+        out = []
+        for b in buckets:
+            out.extend(b)
+        return out
+
+
+class MultiShardPageCursor:
+    """W2500-0751 & W2500-0759: Round-robin Parquet page cursor with resumable JSON offsets."""
+
+    def __init__(self, datasets: list, offsets_file: str = "", batch_rows: int = 100) -> None:
+        self.datasets = list(datasets)
+        self.offsets_file = offsets_file
+        self.batch_rows = max(1, min(100, int(batch_rows)))
+        self.offset_by_dataset = {d: 0 for d in self.datasets}
+        if offsets_file and os.path.isfile(offsets_file):
+            saved = load_offsets(offsets_file)
+            for d in self.datasets:
+                if d in saved:
+                    self.offset_by_dataset[d] = int(saved[d])
+        self._idx = 0
+
+    def next_page_spec(self) -> tuple:
+        if not self.datasets:
+            raise ValueError("no datasets configured")
+        ds = self.datasets[self._idx % len(self.datasets)]
+        off = self.offset_by_dataset[ds]
+        self.offset_by_dataset[ds] = off + self.batch_rows
+        self._idx = (self._idx + 1) % len(self.datasets)
+        if self.offsets_file:
+            save_offsets(self.offsets_file, self.offset_by_dataset)
+        return ds, off, self.batch_rows
+
+
+def loss_feedback_interleave_weights(sources: list, sitrep_path: str, eta: float = 0.15) -> dict:
+    """W2500-0756: Read per-domain BPC from sitrep.json and nudge shares by eta*(mean_bpc - domain_bpc)."""
+    if not sources or not sitrep_path or not os.path.isfile(sitrep_path):
+        return {}
+    try:
+        with open(sitrep_path, "r", encoding="utf-8") as f:
+            sr = json.load(f)
+    except Exception:
+        return {}
+    dom_bpc = {}
+    sc = sr.get("scorecard") or {}
+    raw_dom = sc.get("domain_bpc") or sr.get("domain_bpc") or {}
+    if isinstance(raw_dom, dict):
+        for k, v in raw_dom.items():
+            if isinstance(v, dict) and v.get("val_bpc") is not None:
+                dom_bpc[k.lower()] = float(v["val_bpc"])
+            elif isinstance(v, (int, float)):
+                dom_bpc[k.lower()] = float(v)
+    if not dom_bpc:
+        return {}
+    mean_bpc = sum(dom_bpc.values()) / len(dom_bpc)
+    updated = {}
+    for src in sources:
+        name = src.dataset.lower()
+        bpc = None
+        for dk, dv in dom_bpc.items():
+            if dk in name:
+                bpc = dv
+                break
+        if bpc is not None:
+            new_w = src.weight + eta * (bpc - mean_bpc)
+            src.weight = max(0.02, min(0.60, new_w))
+            updated[src.dataset] = round(src.weight, 4)
+    tot = sum(src.weight for src in sources)
+    if tot > 0.0:
+        for src in sources:
+            src.weight /= tot
+            if src.dataset in updated:
+                updated[src.dataset] = round(src.weight, 4)
+    return updated
+
+
+def apply_anneal_30pct(sources: list, target_domain: str) -> None:
+    """W2500-0902: Anneal upweight of candidate domain to 30%, remainder uniform."""
+    if not sources or not target_domain:
+        return
+    tlow = target_domain.lower()
+    matched = [s for s in sources if tlow in s.dataset.lower()]
+    others = [s for s in sources if tlow not in s.dataset.lower()]
+    if not matched or not others:
+        return
+    for s in matched:
+        s.weight = 0.30 / len(matched)
+    for s in others:
+        s.weight = 0.70 / len(others)
+
+
 def run_self_test() -> int:
     # 1. QualityFilter (W2500-0852)
     qf = QualityFilter(min_bytes=40)
@@ -637,6 +921,62 @@ def run_self_test() -> int:
         drr.charge(active[pos], 1000)
     assert picks[0] > 0 and picks[1] > 0, f"DRR must serve all active domains: {picks}"
 
+    # 6. ByteBigramBandFilter (W2500-0851)
+    bbf = ByteBigramBandFilter(warmup_docs=8, low_pct=0.10, high_pct=0.90)
+    for idx in range(8):
+        assert bbf.accept(f"Clean English prose sentence number {idx} about geometry and calculus.")
+    assert bbf.ready
+    bbf_ok = bbf.accept("Another clean English prose sentence about hyperbolic manifolds.")
+    bbf_junk = bbf.accept("\x01\x02\xff\xfe" * 20)
+    assert bbf_ok and not bbf_junk, "Bigram band filter should accept prose and reject binary noise"
+
+    # 7. ByteReservoirReplayBuffer per-domain (W2500-0776, W2500-0777)
+    rrb = ByteReservoirReplayBuffer(capacity_bytes=2048, per_domain=True, seed=7)
+    for idx in range(30):
+        rrb.add(f"code sample {idx} def f(x): return x * 2", domain="code")
+        rrb.add(f"math sample {idx} integral of x dx", domain="math")
+    assert rrb.total_bytes() <= 2048 + 256, f"Reservoir buffer exceeded cap: {rrb.total_bytes()}"
+    assert b"code sample" in rrb.sample("code")
+    assert b"math sample" in rrb.sample("math")
+
+    # 8. ProgrammaticMathGenerator (W2500-0877)
+    mg = ProgrammaticMathGenerator(seed=99)
+    probs = [mg.next_problem() for _ in range(6)]
+    assert all("[SYNTH:MATH]" in pr and "Answer:" in pr for pr in probs)
+
+    # 9. LengthStager ascending buckets (W2500-0927)
+    ls = LengthStager(window_docs=4)
+    ls.push(("x" * 2000, "long"))
+    ls.push(("x" * 100, "short"))
+    ls.push(("x" * 500, "med"))
+    staged = ls.push(("x" * 5000, "xlong"))
+    assert [t for _, t in staged] == ["short", "med", "long", "xlong"], f"Bad staging order: {staged}"
+
+    # 10. MultiShardPageCursor round-robin + offset persistence (W2500-0751, W2500-0759)
+    tmp_off = "/tmp/wubu_wave3c_cursor_test.json"
+    if os.path.exists(tmp_off):
+        os.remove(tmp_off)
+    cur = MultiShardPageCursor(["dsA", "dsB"], offsets_file=tmp_off, batch_rows=50)
+    p1 = cur.next_page_spec()
+    p2 = cur.next_page_spec()
+    p3 = cur.next_page_spec()
+    assert p1 == ("dsA", 0, 50) and p2 == ("dsB", 0, 50) and p3 == ("dsA", 50, 50)
+    cur2 = MultiShardPageCursor(["dsA", "dsB"], offsets_file=tmp_off, batch_rows=50)
+    assert cur2.offset_by_dataset["dsA"] == 100 and cur2.offset_by_dataset["dsB"] == 50
+    os.remove(tmp_off)
+
+    # 11. Anneal 30% target domain (W2500-0902) + loss-feedback interleave (W2500-0756)
+    s_a = ParquetSource(normalize_source({"dataset": "web", "config": "c", "split": "train", "weight": 0.5}))
+    s_b = ParquetSource(normalize_source({"dataset": "code", "config": "c", "split": "train", "weight": 0.25}))
+    s_c = ParquetSource(normalize_source({"dataset": "math", "config": "c", "split": "train", "weight": 0.25}))
+    apply_anneal_30pct([s_a, s_b, s_c], "math")
+    assert abs(s_c.weight - 0.30) < 1e-6 and abs(s_a.weight - 0.35) < 1e-6
+    tmp_sr = "/tmp/wubu_wave3c_sitrep_test.json"
+    atomic_write_json(tmp_sr, {"domain_bpc": {"web": 2.0, "code": 3.0, "math": 2.5}})
+    lf_w = loss_feedback_interleave_weights([s_a, s_b, s_c], tmp_sr, eta=0.2)
+    assert s_b.weight > s_a.weight, f"Loss-feedback should upweight harder domain: {lf_w}"
+    os.remove(tmp_sr)
+
     print(json.dumps({
         "self_test": "PASS",
         "quality_filter": {"kept": qf.kept, "dropped": qf.dropped, "reasons": dict(qf.reasons)},
@@ -644,6 +984,10 @@ def run_self_test() -> int:
         "doremi": w1,
         "anneal_weights": {"web": round(s1.weight, 4), "textbooks-math": round(s2.weight, 4)},
         "drr_picks": picks,
+        "bigram_band": {"kept": bbf.kept, "dropped": bbf.dropped},
+        "reservoir_bytes": rrb.total_bytes(),
+        "synth_math_generated": mg.generated,
+        "loss_feedback": lf_w,
     }, sort_keys=True))
     return 0
 
@@ -694,6 +1038,14 @@ def main() -> int:
     ap.add_argument("--anneal-boost-domains", default="code,math,textbook,cosmopedia,fineweb-edu",
                     help="Comma-separated domain substrings upweighted in anneal stage")
     ap.add_argument("--anneal-boost-factor", type=float, default=2.0)
+    ap.add_argument("--bigram-band", action="store_true", help="W2500-0851: Enable byte bigram perplexity band filter")
+    ap.add_argument("--replay-cap-bytes", type=int, default=0, help="W2500-0776: Byte-capped reservoir replay buffer size")
+    ap.add_argument("--replay-per-domain", action="store_true", help="W2500-0777: Partition reservoir replay by domain")
+    ap.add_argument("--synth-math-ratio", type=float, default=0.0, help="W2500-0877: Fraction of synthetic verified math word problems")
+    ap.add_argument("--length-stage", action="store_true", help="W2500-0927: 4-bucket ascending byte-length staging")
+    ap.add_argument("--anneal-target", default="", help="W2500-0902: Anneal target domain share to 0.30")
+    ap.add_argument("--loss-feedback-sitrep", default="", help="W2500-0756: Path to sitrep.json for loss-feedback interleave")
+    ap.add_argument("--loss-feedback-eta", type=float, default=0.15, help="W2500-0756: Step size eta for loss-feedback nudges")
     ap.add_argument("--self-test", action="store_true",
                     help="Run offline self-test of quality filter, MinHash dedup, DoReMi, anneal & DRR")
     args = ap.parse_args()
@@ -729,12 +1081,17 @@ def main() -> int:
                     src.weight = max(0.01, float(doremi_w[src.key]))
                 elif src.dataset in doremi_w:
                     src.weight = max(0.01, float(doremi_w[src.dataset]))
-        apply_curriculum_stage(
-            src_list,
-            args.curriculum_stage,
-            args.anneal_boost_domains.split(","),
-            args.anneal_boost_factor,
-        )
+        if args.loss_feedback_sitrep:
+            loss_feedback_interleave_weights(src_list, args.loss_feedback_sitrep, eta=args.loss_feedback_eta)
+        if args.anneal_target:
+            apply_anneal_30pct(src_list, args.anneal_target)
+        else:
+            apply_curriculum_stage(
+                src_list,
+                args.curriculum_stage,
+                args.anneal_boost_domains.split(","),
+                args.anneal_boost_factor,
+            )
 
     if args.dry_run_mix is not None:
         dry_sources = [ParquetSource(spec) for spec in source_specs]

@@ -1,0 +1,530 @@
+{
+  "wave": "Wave 3C",
+  "branch": "feat/wave3-data-hive-eval",
+  "domains": [
+    "04_data_curriculum_replay",
+    "08_training_loop_hive",
+    "09_checkpoints_modularity",
+    "10_evals_hygiene_safety"
+  ],
+  "count": 40,
+  "implemented": [
+    {
+      "id": "W2500-0751",
+      "domain": "04_data_curriculum_replay",
+      "title": "Multi-shard round-robin Parquet page cursor",
+      "files": [
+        "scripts/stream_parquet.py"
+      ],
+      "cli_flags": [
+        "--offsets-file",
+        "--batch-rows"
+      ],
+      "verification": "MultiShardPageCursor round-robin page rotation verified in stream_parquet.py --self-test"
+    },
+    {
+      "id": "W2500-0756",
+      "domain": "04_data_curriculum_replay",
+      "title": "Loss-feedback adaptive interleave ratio",
+      "files": [
+        "scripts/stream_parquet.py"
+      ],
+      "cli_flags": [
+        "--loss-feedback-sitrep",
+        "--loss-feedback-eta"
+      ],
+      "verification": "loss_feedback_interleave_weights nudges harder domains upward within [0.02, 0.60] in --self-test"
+    },
+    {
+      "id": "W2500-0759",
+      "domain": "04_data_curriculum_replay",
+      "title": "Resumable per-dataset offset checkpoint file",
+      "files": [
+        "scripts/stream_parquet.py"
+      ],
+      "cli_flags": [
+        "--offsets-file"
+      ],
+      "verification": "MultiShardPageCursor atomic JSON offset persistence & reload verified in --self-test"
+    },
+    {
+      "id": "W2500-0776",
+      "domain": "04_data_curriculum_replay",
+      "title": "Byte-capped reservoir sampling replay buffer",
+      "files": [
+        "scripts/stream_parquet.py"
+      ],
+      "cli_flags": [
+        "--replay-cap-bytes"
+      ],
+      "verification": "ByteReservoirReplayBuffer enforces byte cap with reservoir replacement in --self-test"
+    },
+    {
+      "id": "W2500-0777",
+      "domain": "04_data_curriculum_replay",
+      "title": "Per-domain replay slot partition",
+      "files": [
+        "scripts/stream_parquet.py"
+      ],
+      "cli_flags": [
+        "--replay-per-domain"
+      ],
+      "verification": "ByteReservoirReplayBuffer per-domain slabs ('code', 'math') verified in --self-test"
+    },
+    {
+      "id": "W2500-0851",
+      "domain": "04_data_curriculum_replay",
+      "title": "Byte-level n-gram perplexity band filter",
+      "files": [
+        "scripts/stream_parquet.py"
+      ],
+      "cli_flags": [
+        "--bigram-band"
+      ],
+      "verification": "ByteBigramBandFilter 256x256 bigram [p10, p90] band passes prose and rejects binary noise in --self-test"
+    },
+    {
+      "id": "W2500-0877",
+      "domain": "04_data_curriculum_replay",
+      "title": "Programmatic math word-problem generator",
+      "files": [
+        "scripts/stream_parquet.py"
+      ],
+      "cli_flags": [
+        "--synth-math-ratio"
+      ],
+      "verification": "ProgrammaticMathGenerator deterministic verified integer add/sub/pct word problems in --self-test"
+    },
+    {
+      "id": "W2500-0902",
+      "domain": "04_data_curriculum_replay",
+      "title": "Anneal upweight of candidate domain to 30%",
+      "files": [
+        "scripts/stream_parquet.py"
+      ],
+      "cli_flags": [
+        "--anneal-target"
+      ],
+      "verification": "apply_anneal_30pct sets target domain share to 0.30 and remaining uniform in --self-test"
+    },
+    {
+      "id": "W2500-0927",
+      "domain": "04_data_curriculum_replay",
+      "title": "Length-sorted short-to-long staging",
+      "files": [
+        "scripts/stream_parquet.py"
+      ],
+      "cli_flags": [
+        "--length-stage"
+      ],
+      "verification": "LengthStager 4-bucket ascending byte-length emission verified in --self-test"
+    },
+    {
+      "id": "W2500-1751",
+      "domain": "08_training_loop_hive",
+      "title": "Journaled pre-rename checkpoint transaction",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "scripts/wubu_ckpt_tool.py",
+        "scripts/sitrep.sh",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--save"
+      ],
+      "verification": "WuBuJournalRecord written/fsynced pre-rename and marked committed post-rename; verified in unit tests & Gate J"
+    },
+    {
+      "id": "W2500-1752",
+      "domain": "08_training_loop_hive",
+      "title": "Dual-generation checkpoint slot rotation",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "scripts/sitrep.sh",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--dual-slot"
+      ],
+      "verification": "wubu_save_dual_slot / wubu_load_dual_slot alternating .a.wubu/.b.wubu with automatic corruption fallback verified in unit tests"
+    },
+    {
+      "id": "W2500-1753",
+      "domain": "08_training_loop_hive",
+      "title": "Config-fingerprint admission guard on load",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--resume",
+        "--eval"
+      ],
+      "verification": "wubu_config_fingerprint admission guard verifies stored cfg_hash on wubu_load"
+    },
+    {
+      "id": "W2500-1756",
+      "domain": "08_training_loop_hive",
+      "title": "Stream byte and Parquet row cursor ledger",
+      "files": [
+        "scripts/wubu_daemon.sh"
+      ],
+      "cli_flags": [],
+      "verification": "Atomic checkpoints/loop_state.json ledger writes cycle, step, tokens_seen, and parquet_offsets"
+    },
+    {
+      "id": "W2500-1769",
+      "domain": "08_training_loop_hive",
+      "title": "SIGTERM train-loop drain and save",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--train",
+        "--stream-stdin"
+      ],
+      "verification": "SIGTERM/SIGINT sig_atomic_t drain handler installed in wubu_main.c and checked after hive step in wubu_train/wubu_train_stream"
+    },
+    {
+      "id": "W2500-1771",
+      "domain": "08_training_loop_hive",
+      "title": "Time-budget exit checkpoint ordering",
+      "files": [
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--max-seconds"
+      ],
+      "verification": "Final eval + checkpoint save executes before wubu_compute_hive_destroy on time-budget exit; verified in unit tests"
+    },
+    {
+      "id": "W2500-1807",
+      "domain": "08_training_loop_hive",
+      "title": "Group-level gradient norm preflight",
+      "files": [
+        "include/wubu_hive.h",
+        "src/wubu_hive.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [],
+      "verification": "wubu_compute_hive_grad_norm computes exact group-level L2 preflight norm (3.0) in WuBuHiveStats"
+    },
+    {
+      "id": "W2500-2008",
+      "domain": "09_checkpoints_modularity",
+      "title": "Learned curvature array KV",
+      "files": [
+        "src/wubu_model.c",
+        "scripts/wubu_ckpt_tool.py"
+      ],
+      "cli_flags": [
+        "--save"
+      ],
+      "verification": "curvatures f32 array KV written on save and parsed by wubu_ckpt_tool.py inspect (Gate J)"
+    },
+    {
+      "id": "W2500-2009",
+      "domain": "09_checkpoints_modularity",
+      "title": "Tokenizer vocabulary kind KV",
+      "files": [
+        "src/wubu_model.c",
+        "scripts/wubu_ckpt_tool.py"
+      ],
+      "cli_flags": [
+        "--save",
+        "--eval"
+      ],
+      "verification": "vocab_kind='byte256' string KV written on save and verified on load (Gate J)"
+    },
+    {
+      "id": "W2500-2020",
+      "domain": "09_checkpoints_modularity",
+      "title": "Required-KV presence bitmask",
+      "files": [
+        "src/wubu_model.c",
+        "scripts/wubu_ckpt_tool.py"
+      ],
+      "cli_flags": [
+        "--save",
+        "--eval"
+      ],
+      "verification": "core_mask u32 required-KV bitmask (0xFF) written on save and validated on load"
+    },
+    {
+      "id": "W2500-2030",
+      "domain": "09_checkpoints_modularity",
+      "title": "Config fingerprint KV",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "scripts/wubu_ckpt_tool.py",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--save",
+        "--resume"
+      ],
+      "verification": "cfg_hash u64 KV emitted on save, warns on CLI override mismatch, displayed in wubu_ckpt_tool.py"
+    },
+    {
+      "id": "W2500-2059",
+      "domain": "09_checkpoints_modularity",
+      "title": "Named-tensor round-trip test",
+      "files": [
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [],
+      "verification": "Named-tensor round-trip unit test asserts bit-exact float equality across all model params"
+    },
+    {
+      "id": "W2500-2060",
+      "domain": "09_checkpoints_modularity",
+      "title": "mmap zero-copy loader path",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--mmap-load"
+      ],
+      "verification": "wubu_load_mmap zero-copy MAP_PRIVATE loader verified in unit tests, ASan/LSan, and Gate J"
+    },
+    {
+      "id": "W2500-2091",
+      "domain": "09_checkpoints_modularity",
+      "title": "fread vs mmap equivalence test",
+      "files": [
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [],
+      "verification": "fread vs mmap equivalence unit test asserts bit-identical params and metadata"
+    },
+    {
+      "id": "W2500-2114",
+      "domain": "09_checkpoints_modularity",
+      "title": "Shape-tolerant warm-start matching",
+      "files": [
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--resume"
+      ],
+      "verification": "Shape-tolerant warm-start copies leading min(src, dst) elements on width growth; verified in unit tests"
+    },
+    {
+      "id": "W2500-2160",
+      "domain": "09_checkpoints_modularity",
+      "title": "Curvature array restore path",
+      "files": [
+        "src/wubu_model.c"
+      ],
+      "cli_flags": [
+        "--resume",
+        "--eval"
+      ],
+      "verification": "curvatures KV array fallback restores lo_alpha_c via alpha_from_curvature_layer when L*.c_raw tensor is absent"
+    },
+    {
+      "id": "W2500-2252",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Strided non-overlapping eval window knob",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--eval-stride"
+      ],
+      "verification": "wubu_eval_bytes_ex strided non-overlapping eval window verified in unit tests & Gate J"
+    },
+    {
+      "id": "W2500-2271",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Eval determinism self-check on repeated identical windows",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [],
+      "verification": "wubu_eval_determinism_check asserts repeated identical window loss diff <= 1e-9"
+    },
+    {
+      "id": "W2500-2275",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Loop-depth sweep table K=1..MAX with BPC",
+      "files": [
+        "src/wubu_main.c",
+        "scripts/wubu_regression_eval.sh"
+      ],
+      "cli_flags": [
+        "--sweep-loops"
+      ],
+      "verification": "--sweep-loops prints K=1..MAX BPC/PPL/tok_s table; verified in Gate J"
+    },
+    {
+      "id": "W2500-2276",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Scorecard machine-readable JSON export",
+      "files": [
+        "src/wubu_main.c",
+        "scripts/wubu_regression_eval.sh"
+      ],
+      "cli_flags": [
+        "--scorecard-json"
+      ],
+      "verification": "write_scorecard_json exports machine-readable scorecard JSON; verified in Gate J"
+    },
+    {
+      "id": "W2500-2280",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Scorecard asserts footprint and BPC against budget gates",
+      "files": [
+        "scripts/eval_scorecard.py"
+      ],
+      "cli_flags": [
+        "--budget-mb",
+        "--target-bpc"
+      ],
+      "verification": "Budget gate checks WUBU_BUDGET_MB / WUBU_TARGET_BPC, passes when under budget and exits rc=3 on violation"
+    },
+    {
+      "id": "W2500-2301",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Curvature probe dumps per-layer c_l array",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [],
+      "verification": "wubu_curvature_probe dumps per-layer c_l array; verified in unit tests"
+    },
+    {
+      "id": "W2500-2304",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Curvature collapse detector across layers",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "scripts/sitrep.sh",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--eval"
+      ],
+      "verification": "wubu_curvature_collapse_check flags max-min < 1e-5*mean across layers"
+    },
+    {
+      "id": "W2500-2348",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Escaped-ball alarm when max_bn2 exceeds one",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c"
+      ],
+      "cli_flags": [
+        "--train",
+        "--stream-stdin"
+      ],
+      "verification": "Escaped-ball ALARM logged to stderr and counted in WuBuTrainStats.escaped_ball_alarms when max_bn2 > 1.0"
+    },
+    {
+      "id": "W2500-2351",
+      "domain": "10_evals_hygiene_safety",
+      "title": "8-gram repetition ratio detector for generated text",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [],
+      "verification": "wubu_detect_8gram_rep 64K open-addressed uint64 hash table separates repetitive slop from clean prose"
+    },
+    {
+      "id": "W2500-2375",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Aggregate slop verdict with confidence counter",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--slop-gate"
+      ],
+      "verification": "wubu_slop_verdict combines 8-gram rep, entropy, unigram KL, and self-BPC into slop_score 0..4 (rc=2 on fail)"
+    },
+    {
+      "id": "W2500-2399",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Gate on generation entropy floor before promotion",
+      "files": [
+        "scripts/wubu_daemon.sh"
+      ],
+      "cli_flags": [
+        "--slop-gate"
+      ],
+      "verification": "wubu_daemon.sh gates best_manifest.json promotion on wubu_fast --eval --slop-gate"
+    },
+    {
+      "id": "W2500-2401",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Enable leak detection on the existing ASan target",
+      "files": [
+        "Makefile"
+      ],
+      "cli_flags": [
+        "make san"
+      ],
+      "verification": "Makefile san target runs with ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1"
+    },
+    {
+      "id": "W2500-2403",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Add ThreadSanitizer build target for worker pool",
+      "files": [
+        "Makefile"
+      ],
+      "cli_flags": [
+        "make tsan"
+      ],
+      "verification": "Makefile tsan target compiles worker pool & tests with -fsanitize=thread"
+    },
+    {
+      "id": "W2500-2404",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Truncated checkpoint loader fuzz regression",
+      "files": [
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [],
+      "verification": "Truncated checkpoint loader fuzz test verifies clean rejection on both fread and mmap paths"
+    },
+    {
+      "id": "W2500-2406",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Generate output buffer bounds fuzz test",
+      "files": [
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [],
+      "verification": "wubu_generate buffer bounds fuzz test across cap=0..128 verifies zero overflow and NUL termination"
+    }
+  ]
+}

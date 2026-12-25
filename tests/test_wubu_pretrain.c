@@ -2683,6 +2683,245 @@ static void test_wubu_wave2a_upgrades(void)
     wubu_free(&mp);
 }
 
+
+static void w3c_grad_worker(int worker_rank, int active_workers, void *shared_ctx,
+                            double *local_grad, size_t n_params,
+                            double *local_loss_out, size_t *local_samples_out)
+{
+    (void)active_workers;
+    (void)shared_ctx;
+    for (size_t i = 0; i < n_params; i++) local_grad[i] = (double)(worker_rank + 1);
+    *local_loss_out = 1.5;
+    *local_samples_out = 1u;
+}
+
+static void test_wave3c_data_hive_ckpt_eval(void)
+{
+    printf("\n[Wave 3C: Hive Preflight, Journal/DualSlot/mmap/WarmStart Ckpt, Probes, Slop & Fuzz]\n");
+
+    /* 1. W2500-1807: Group-level gradient norm preflight in WuBuComputeHive */
+    WuBuComputeHive hv;
+    CHECK(wubu_compute_hive_init(&hv, 2, 4u) == 0, "Wave3C hive init ok");
+    double avg_loss = 0.0;
+    CHECK(wubu_compute_hive_step(&hv, w3c_grad_worker, NULL, &avg_loss) == 0, "Wave3C hive step ok");
+    /* agg_grad[i] = (1 + 2)/2 = 1.5, L2 norm = sqrt(4 * 2.25) = 3.0 */
+    double gn = wubu_compute_hive_grad_norm(&hv);
+    WuBuHiveStats hst;
+    wubu_compute_hive_stats(&hv, &hst);
+    CHECK(fabs(gn - 3.0) < 1e-9 && fabs(hst.last_grad_norm - 3.0) < 1e-9,
+          "W2500-1807 hive group-level grad norm preflight exact (gn=%.6f)", gn);
+    wubu_compute_hive_destroy(&hv);
+
+    /* 2. Build a small model for checkpoint, eval, probe, and fuzz tests */
+    WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
+    cfg.n_layers = 2u;
+    cfg.d_model  = 16u;
+    cfg.n_heads  = 2u;
+    cfg.d_ff     = 32u;
+    cfg.ctx_len  = 16u;
+    cfg.n_loops  = 2u;
+    WuBuModel m;
+    CHECK(wubu_init(&m, &cfg, 777ULL) == 0, "Wave3C tiny model init ok");
+    m.step = 42u;
+    m.tokens_seen = 4200u;
+    m.best_val_bpc = 2.75;
+
+    /* 3. W2500-1753 & W2500-2030: Config fingerprint determinism & sensitivity */
+    uint64_t fp1 = wubu_config_fingerprint(&cfg);
+    uint64_t fp2 = wubu_config_fingerprint(&cfg);
+    WuBuConfig cfg_alt = cfg;
+    cfg_alt.d_model = 24u;
+    uint64_t fp3 = wubu_config_fingerprint(&cfg_alt);
+    CHECK(fp1 != 0ULL && fp1 == fp2 && fp1 != fp3,
+          "W2500-1753/2030 config fingerprint deterministic & config-sensitive");
+
+    /* 4. W2500-1751, W2500-2008/2009/2020/2059: Save with journal + named-tensor exact round-trip */
+    const char *ck_path = "/tmp/test_wubu_wave3c.wubu";
+    const char *jrn_path = "/tmp/test_wubu_wave3c.wubu.journal";
+    remove(ck_path);
+    remove(jrn_path);
+    CHECK(wubu_save(&m, ck_path, false) == 0, "W2500-1751 journaled save ok");
+
+    FILE *jfp = fopen(jrn_path, "rb");
+    CHECK(jfp != NULL, "W2500-1751 journal file created");
+    WuBuJournalRecord jrec;
+    memset(&jrec, 0, sizeof(jrec));
+    if (jfp) {
+        CHECK(fread(&jrec, sizeof(jrec), 1, jfp) == 1, "W2500-1751 journal record readable");
+        fclose(jfp);
+    }
+    CHECK(jrec.committed == 1u && jrec.step == 42u && jrec.tokens_seen == 4200u && jrec.param_crc != 0ULL,
+          "W2500-1751 journal committed with matching step/tokens/param_crc");
+
+    WuBuModel m_rt;
+    CHECK(wubu_load(&m_rt, ck_path) == 0, "W2500-2059 named-tensor round-trip load ok");
+    CHECK(m_rt.n_params == m.n_params && memcmp(m_rt.params, m.params, m.n_params * sizeof(float)) == 0,
+          "W2500-2059 named-tensor round-trip exact float equality");
+
+    /* 5. W2500-2060 & W2500-2091: mmap zero-copy load vs fread bit-identical equivalence */
+    WuBuModel m_mm;
+    CHECK(wubu_load_mmap(&m_mm, ck_path) == 0, "W2500-2060 mmap zero-copy load ok");
+    CHECK(m_mm.n_params == m_rt.n_params &&
+          m_mm.step == m_rt.step &&
+          m_mm.tokens_seen == m_rt.tokens_seen &&
+          memcmp(m_mm.params, m_rt.params, m_mm.n_params * sizeof(float)) == 0,
+          "W2500-2091 fread vs mmap bit-identical equivalence");
+    wubu_free(&m_mm);
+    wubu_free(&m_rt);
+
+    /* 6. W2500-2114: Shape-tolerant warm-start matching (wider d_model copies leading block) */
+    WuBuConfig cfg_wide = cfg;
+    cfg_wide.d_model = 24u;
+    cfg_wide.d_ff    = 48u;
+    WuBuModel m_wide;
+    size_t loaded_w = 0u, total_w = 0u;
+    CHECK(wubu_load_warm(&m_wide, ck_path, &cfg_wide, &loaded_w, &total_w) == 0,
+          "W2500-2114 shape-tolerant warm-start load ok");
+    CHECK(loaded_w == total_w && loaded_w > 0u,
+          "W2500-2114 shape-tolerant warm-start matched all weight tensors (%zu/%zu)", loaded_w, total_w);
+    CHECK(m_wide.params[0] == m.params[0] && m_wide.params[15] == m.params[15],
+          "W2500-2114 leading elements copied into wider model");
+    wubu_free(&m_wide);
+
+    /* 7. W2500-1752: Dual-generation checkpoint slot rotation + fallback on corrupted newest slot */
+    const char *ds_base = "/tmp/test_wubu_wave3c_dual.wubu";
+    const char *ds_a = "/tmp/test_wubu_wave3c_dual.a.wubu";
+    const char *ds_b = "/tmp/test_wubu_wave3c_dual.b.wubu";
+    remove(ds_a); remove(ds_b);
+    remove("/tmp/test_wubu_wave3c_dual.a.wubu.journal");
+    remove("/tmp/test_wubu_wave3c_dual.b.wubu.journal");
+
+    m.step = 10u;
+    CHECK(wubu_save_dual_slot(&m, ds_base, false) == 0, "W2500-1752 dual-slot save #1 (slot A) ok");
+    m.step = 20u;
+    CHECK(wubu_save_dual_slot(&m, ds_base, false) == 0, "W2500-1752 dual-slot save #2 (slot B) ok");
+    WuBuModel m_ds;
+    CHECK(wubu_load_dual_slot(&m_ds, ds_base) == 0 && m_ds.step == 20u,
+          "W2500-1752 dual-slot loads newest generation (step=%llu)", (unsigned long long)m_ds.step);
+    wubu_free(&m_ds);
+
+    /* Corrupt slot B and verify automatic fallback to slot A (step 10) */
+    FILE *cfp = fopen(ds_b, "r+b");
+    if (cfp) {
+        fseek(cfp, 40, SEEK_SET);
+        uint8_t flip = 0xAAu;
+        fwrite(&flip, 1, 1, cfp);
+        fclose(cfp);
+    }
+    CHECK(wubu_load_dual_slot(&m_ds, ds_base) == 0 && m_ds.step == 10u,
+          "W2500-1752 dual-slot falls back to healthy prior slot on corruption (step=%llu)",
+          (unsigned long long)m_ds.step);
+    wubu_free(&m_ds);
+    remove(ds_a); remove(ds_b);
+    remove("/tmp/test_wubu_wave3c_dual.a.wubu.journal");
+    remove("/tmp/test_wubu_wave3c_dual.b.wubu.journal");
+
+    /* 8. W2500-2252, W2500-2271, W2500-2301, W2500-2304: Strided eval, determinism, curvature probes */
+    const uint8_t sample_txt[] =
+        "Hyperbolic Poincare ball geometry embeds hierarchical trees with low distortion and bounded curvature. "
+        "WuBu learns per-layer curvatures across nested manifold blocks cleanly in pure C11.";
+    WuBuEvalStats ev_s;
+    CHECK(wubu_eval_bytes_ex(&m, sample_txt, sizeof(sample_txt) - 1u, 4, 8u, 2u, &ev_s) == 0 &&
+          isfinite(ev_s.bpc) && ev_s.bpc > 0.0,
+          "W2500-2252 strided eval_bytes_ex ok (bpc=%.4f)", ev_s.bpc);
+
+    double det_diff = 1.0;
+    CHECK(wubu_eval_determinism_check(&m, sample_txt, sizeof(sample_txt) - 1u, &det_diff) == 0 &&
+          det_diff <= 1e-9,
+          "W2500-2271 eval determinism self-check exact (diff=%.2e)", det_diff);
+
+    double c_arr[WUBU_MODEL_MAX_LAYERS];
+    CHECK(wubu_curvature_probe(&m, c_arr) == 2 && c_arr[0] > 0.0 && c_arr[1] > 0.0,
+          "W2500-2301 curvature probe returns all layer curvatures");
+    double cmin = 0.0, cmax = 0.0, cmean = 0.0;
+    bool collapsed = wubu_curvature_collapse_check(&m, &cmin, &cmax, &cmean);
+    CHECK(cmin > 0.0 && cmax >= cmin && cmean > 0.0,
+          "W2500-2304 curvature collapse check stats valid (collapsed=%d)", (int)collapsed);
+
+    /* 9. W2500-2351 & W2500-2375: 8-gram repetition & aggregate slop verdict */
+    const char *slop_str = "aaaaaaaaaaaaaaaabbbbbbbb" "aaaaaaaaaaaaaaaabbbbbbbb" "aaaaaaaaaaaaaaaabbbbbbbb";
+    double rep_bad = wubu_detect_8gram_rep((const uint8_t *)slop_str, strlen(slop_str), NULL, NULL);
+    double rep_ok  = wubu_detect_8gram_rep(sample_txt, sizeof(sample_txt) - 1u, NULL, NULL);
+    CHECK(rep_bad > 0.5 && rep_ok < 0.05,
+          "W2500-2351 8-gram repetition detector separates slop (%.3f) from prose (%.3f)", rep_bad, rep_ok);
+    WuBuSlopReport sr_bad, sr_ok;
+    int rc_bad = wubu_slop_verdict(&m, (const uint8_t *)slop_str, strlen(slop_str), &sr_bad);
+    int rc_ok  = wubu_slop_verdict(&m, sample_txt, sizeof(sample_txt) - 1u, &sr_ok);
+    CHECK(rc_bad != 0 && sr_bad.slop_score >= 2,
+          "W2500-2375 slop verdict flags repetitive low-entropy text (score=%d)", sr_bad.slop_score);
+    CHECK(rc_ok == 0 && sr_ok.slop_score < 2,
+          "W2500-2375 slop verdict passes clean prose (score=%d)", sr_ok.slop_score);
+
+    /* 10. W2500-1769 & W2500-1771: SIGTERM stop-flag drain + durable save before hive destroy */
+    const char *sig_ck = "/tmp/test_wubu_wave3c_sig.wubu";
+    remove(sig_ck);
+    remove("/tmp/test_wubu_wave3c_sig.wubu.journal");
+    WuBuTrainConfig tc_sig;
+    memset(&tc_sig, 0, sizeof(tc_sig));
+    tc_sig.steps = 5;
+    tc_sig.batch_size = 2;
+    tc_sig.num_workers = 1;
+    tc_sig.lr_max = 1e-3;
+    tc_sig.max_seconds = 0.0001; /* immediate time-budget exit */
+    tc_sig.save_path = sig_ck;
+    WuBuTrainStats st_sig;
+    CHECK(wubu_train(&m, sample_txt, sizeof(sample_txt) - 1u, sample_txt, sizeof(sample_txt) - 1u, &tc_sig, &st_sig) == 0,
+          "W2500-1771 time-budget exit train ok");
+    WuBuModel m_sig;
+    CHECK(wubu_load(&m_sig, sig_ck) == 0, "W2500-1771 time-budget exit saved durable checkpoint");
+    wubu_free(&m_sig);
+    remove(sig_ck);
+    remove("/tmp/test_wubu_wave3c_sig.wubu.journal");
+
+    /* 11. W2500-2404: Truncated checkpoint loader fuzz regression */
+    FILE *ffp = fopen(ck_path, "rb");
+    CHECK(ffp != NULL, "W2500-2404 open valid ckpt for truncation fuzz");
+    if (ffp) {
+        fseek(ffp, 0, SEEK_END);
+        long full_sz = ftell(ffp);
+        rewind(ffp);
+        uint8_t *full_buf = (uint8_t *)malloc((size_t)full_sz);
+        if (full_buf && fread(full_buf, 1, (size_t)full_sz, ffp) == (size_t)full_sz) {
+            const char *trunc_p = "/tmp/test_wubu_wave3c_trunc.wubu";
+            int trunc_fails = 0;
+            /* Test every small length 1..96 plus strided lengths across full_sz-1 */
+            for (long len = 1; len < full_sz; len += (len < 96 ? 1 : (full_sz / 32 + 1))) {
+                FILE *tf = fopen(trunc_p, "wb");
+                if (tf) { fwrite(full_buf, 1, (size_t)len, tf); fclose(tf); }
+                WuBuModel mt;
+                if (wubu_load(&mt, trunc_p) == 0) { wubu_free(&mt); trunc_fails++; }
+                if (wubu_load_mmap(&mt, trunc_p) == 0) { wubu_free(&mt); trunc_fails++; }
+            }
+            remove(trunc_p);
+            CHECK(trunc_fails == 0, "W2500-2404 truncated ckpt fuzz rejected all truncated files cleanly");
+        }
+        free(full_buf);
+        fclose(ffp);
+    }
+    remove(ck_path);
+    remove(jrn_path);
+
+    /* 12. W2500-2406: Generate output buffer bounds fuzz test (caps 0..128, max_new 0..32) */
+    int gen_bounds_ok = 1;
+    uint8_t guarded[160];
+    for (size_t cap = 0; cap <= 128u; cap += (cap < 16u ? 1u : 16u)) {
+        for (int mnt = 0; mnt <= 24; mnt += 8) {
+            memset(guarded, 0x5Au, sizeof(guarded));
+            int grc = wubu_generate(&m, "Hi", mnt, 0.8, 0.9, 123ULL, (char *)guarded, cap, NULL);
+            if (cap == 0u) {
+                if (grc == 0 || guarded[0] != 0x5Au) gen_bounds_ok = 0;
+            } else {
+                if (grc != 0) gen_bounds_ok = 0;
+                if (memchr(guarded, '\0', cap) == NULL) gen_bounds_ok = 0;
+                if (guarded[cap] != 0x5Au || guarded[cap + 1u] != 0x5Au) gen_bounds_ok = 0;
+            }
+        }
+    }
+    CHECK(gen_bounds_ok == 1, "W2500-2406 wubu_generate buffer bounds fuzz (cap 0..128, zero overflow, NUL-terminated)");
+
+    wubu_free(&m);
+}
+
 int main(void)
 {
     test_level0_register();
@@ -2703,6 +2942,7 @@ int main(void)
     test_wave2c_hive_and_ckpt_guards();
     test_wubu_wave2b_opt_simd_mem();
     test_wubu_wave2a_upgrades();
+    test_wave3c_data_hive_ckpt_eval();
 
     printf("\n=== WuBuPreTrain + WuBu Test Summary: %d passed, %d failed ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

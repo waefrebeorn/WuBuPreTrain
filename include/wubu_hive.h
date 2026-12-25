@@ -69,6 +69,7 @@ typedef struct {
     uint64_t       nonfinite_aborts;   /* W2500-1810: worker non-finite grad/loss aborts */
     uint64_t       zero_sample_skips;  /* W2500-1808: workers skipped due to zero samples */
     double         last_step_ms;       /* wall-clock milliseconds for last hive step */
+    double         last_grad_norm;     /* W2500-1807: group-level preflight L2 gradient norm */
 } WuBuComputeHive;
 
 typedef struct {
@@ -78,9 +79,11 @@ typedef struct {
     uint64_t zero_sample_skips;
     double   last_loss;
     double   last_step_ms;
+    double   last_grad_norm;
 } WuBuHiveStats;
 
-void wubu_compute_hive_stats(const WuBuComputeHive *hive, WuBuHiveStats *out);
+void   wubu_compute_hive_stats(const WuBuComputeHive *hive, WuBuHiveStats *out);
+double wubu_compute_hive_grad_norm(const WuBuComputeHive *hive);
 
 int  wubu_compute_hive_init(WuBuComputeHive *hive, int num_workers, size_t n_params);
 void wubu_compute_hive_destroy(WuBuComputeHive *hive);

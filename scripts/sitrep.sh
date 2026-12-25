@@ -30,7 +30,30 @@ print(
     f"fw_bpc={d.get('fineweb_val_bpc')} | max_bn2={d.get('max_bn2')} | rollbacks={d.get('rollback_count', 0)}"
 )
 if d.get("curvatures"):
-    print(f"curvatures={d.get('curvatures')} | tok/s={d.get('throughput_tok_s')} | updated={d.get('updated_at')}")
+    curvs = d.get("curvatures") or []
+    collapse_flag = ""
+    if isinstance(curvs, list) and len(curvs) >= 2:
+        cmin, cmax = min(curvs), max(curvs)
+        cmean = sum(curvs) / len(curvs)
+        if abs(cmax - cmin) < 1e-5 * abs(cmean):
+            collapse_flag = " [CURVATURE_COLLAPSE!]"
+    print(f"curvatures={curvs}{collapse_flag} | tok/s={d.get('throughput_tok_s')} | updated={d.get('updated_at')}")
+ckpt_dir = os.path.dirname(sitrep_path) or "."
+slot_status = []
+for slot in ("wubu.a.wubu", "wubu.b.wubu"):
+    sp = os.path.join(ckpt_dir, slot)
+    if os.path.isfile(sp):
+        slot_status.append(f"{slot}({os.path.getsize(sp)}B)")
+if slot_status:
+    print("dual_slots: " + ", ".join(slot_status))
+jrn = os.path.join(ckpt_dir, "wubu.wubu.journal")
+if os.path.isfile(jrn):
+    import struct
+    with open(jrn, "rb") as jf:
+        jraw = jf.read(40)
+    if len(jraw) == 40:
+        j_step, j_tok, _, _, j_comm, _ = struct.unpack("<QQQQII", jraw)
+        print(f"journal: step={j_step} tokens={j_tok} committed={bool(j_comm)}")
 sc = d.get("scorecard")
 if isinstance(sc, dict) and sc.get("macro_average"):
     ma = sc["macro_average"]

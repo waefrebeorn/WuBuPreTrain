@@ -10,8 +10,34 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+
+/* W2500-1769: SIGTERM/SIGINT graceful train-loop drain */
+static volatile sig_atomic_t g_wubu_stop_requested = 0;
+
+static void wubu_signal_handler(int sig)
+{
+    (void)sig;
+    g_wubu_stop_requested = 1;
+}
+
+void wubu_install_signal_handlers(void)
+{
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = wubu_signal_handler;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT,  &sa, NULL);
+}
+
+void wubu_request_stop(void) { g_wubu_stop_requested = 1; }
+bool wubu_stop_requested(void) { return g_wubu_stop_requested != 0; }
 
 #if defined(__AVX2__) && defined(__FMA__)
 #include <immintrin.h>
@@ -3906,20 +3932,33 @@ int wubu_seq_logits(const WuBuModel *m,
 }
 
 /* ---------------- Evaluation ---------------- */
-int wubu_eval_bytes(const WuBuModel *m,
-                         const uint8_t *data,
-                         size_t data_len,
-                         int max_seqs,
-                         WuBuEvalStats *out)
+int wubu_eval_bytes_ex(const WuBuModel *m,
+                       const uint8_t *data,
+                       size_t data_len,
+                       int max_seqs,
+                       size_t eval_stride,
+                       uint32_t active_loops,
+                       WuBuEvalStats *out)
 {
     if (!m || !data || !out || data_len < 3u) return -1;
     size_t T = m->cfg.ctx_len;
     if (data_len <= T + 1u) T = data_len - 1u;
-    size_t n_avail = (data_len - 1u) / T;
-    if (n_avail == 0) n_avail = 1;
-    size_t n_seqs = (max_seqs > 0 && (size_t)max_seqs < n_avail) ? (size_t)max_seqs : n_avail;
-    size_t stride = (n_seqs < n_avail && data_len > T + 1u) ? ((data_len - 1u - T) / n_seqs) : T;
-    if (stride < 1) stride = 1;
+    uint32_t loops = (active_loops > 0u) ? active_loops : effective_loops(&m->cfg);
+    if (loops > WUBU_MODEL_MAX_LOOPS) loops = WUBU_MODEL_MAX_LOOPS;
+
+    size_t stride = eval_stride;
+    size_t n_seqs = 1u;
+    if (stride > 0u) {
+        size_t span = (data_len > T + 1u) ? (data_len - 1u - T) : 0u;
+        size_t n_avail = span / stride + 1u;
+        n_seqs = (max_seqs > 0 && (size_t)max_seqs < n_avail) ? (size_t)max_seqs : n_avail;
+    } else {
+        size_t n_avail = (data_len - 1u) / T;
+        if (n_avail == 0u) n_avail = 1u;
+        n_seqs = (max_seqs > 0 && (size_t)max_seqs < n_avail) ? (size_t)max_seqs : n_avail;
+        stride = (n_seqs < n_avail && data_len > T + 1u) ? ((data_len - 1u - T) / n_seqs) : T;
+        if (stride < 1u) stride = 1u;
+    }
 
     double t0 = now_sec();
     double loss_sum = 0.0;
@@ -3931,7 +3970,7 @@ int wubu_eval_bytes(const WuBuModel *m,
         if (off + T >= data_len) off = data_len - T - 1u;
         double bn2 = 0.0;
         loss_sum += seq_forward_backward_impl(m, data + off, T,
-                                              effective_loops(&m->cfg),
+                                              loops,
                                               NULL, 0.0, &bn2, NULL,
                                               &eval_scratch, &eval_scratch_cap, false, false);
         if (bn2 > max_bn2) max_bn2 = bn2;
@@ -3946,6 +3985,151 @@ int wubu_eval_bytes(const WuBuModel *m,
     out->max_ball_norm2   = max_bn2;
     free(eval_scratch);
     return 0;
+}
+
+int wubu_eval_bytes(const WuBuModel *m,
+                    const uint8_t *data,
+                    size_t data_len,
+                    int max_seqs,
+                    WuBuEvalStats *out)
+{
+    return wubu_eval_bytes_ex(m, data, data_len, max_seqs, 0u, 0u, out);
+}
+
+/* W2500-2271: Eval determinism self-check on repeated identical windows */
+int wubu_eval_determinism_check(const WuBuModel *m,
+                                const uint8_t *data,
+                                size_t data_len,
+                                double *out_diff)
+{
+    if (!m || !data || data_len < 3u) return -1;
+    WuBuEvalStats e1, e2;
+    if (wubu_eval_bytes_ex(m, data, data_len, 1, 0u, 0u, &e1) != 0) return -1;
+    if (wubu_eval_bytes_ex(m, data, data_len, 1, 0u, 0u, &e2) != 0) return -1;
+    double diff = fabs(e1.loss - e2.loss);
+    if (out_diff) *out_diff = diff;
+    return (diff <= 1e-9) ? 0 : -1;
+}
+
+/* W2500-2301 & W2500-2304: Per-layer curvature probe & collapse detector */
+int wubu_curvature_probe(const WuBuModel *m, double out_c[WUBU_MODEL_MAX_LAYERS])
+{
+    if (!m || !out_c) return -1;
+    uint32_t nl = m->cfg.n_layers;
+    if (nl > WUBU_MODEL_MAX_LAYERS) nl = WUBU_MODEL_MAX_LAYERS;
+    for (uint32_t l = 0; l < nl; l++) out_c[l] = wubu_layer_curvature(m, l);
+    return (int)nl;
+}
+
+bool wubu_curvature_collapse_check(const WuBuModel *m,
+                                   double *out_min,
+                                   double *out_max,
+                                   double *out_mean)
+{
+    double c[WUBU_MODEL_MAX_LAYERS];
+    int nl = wubu_curvature_probe(m, c);
+    if (nl <= 0) return false;
+    double mn = c[0], mx = c[0], sum = 0.0;
+    for (int l = 0; l < nl; l++) {
+        if (c[l] < mn) mn = c[l];
+        if (c[l] > mx) mx = c[l];
+        sum += c[l];
+    }
+    double mean = sum / (double)nl;
+    if (out_min)  *out_min  = mn;
+    if (out_max)  *out_max  = mx;
+    if (out_mean) *out_mean = mean;
+    if (nl < 2) return false;
+    return (mx - mn) < 1e-5 * fabs(mean);
+}
+
+/* W2500-2351: 8-gram repetition ratio detector (64K open-addressed uint64 hash table) */
+double wubu_detect_8gram_rep(const uint8_t *buf, size_t len,
+                             size_t *out_repeated, size_t *out_total)
+{
+    if (out_repeated) *out_repeated = 0u;
+    if (out_total)    *out_total    = 0u;
+    if (!buf || len < 8u) return 0.0;
+
+    enum { HT_CAP = 65536u, HT_MASK = HT_CAP - 1u };
+    uint64_t *keys = (uint64_t *)calloc(HT_CAP, sizeof(uint64_t));
+    uint8_t  *used = (uint8_t  *)calloc(HT_CAP, sizeof(uint8_t));
+    if (!keys || !used) { free(keys); free(used); return 0.0; }
+
+    size_t total = len - 7u;
+    size_t repeated = 0u;
+    size_t filled = 0u;
+    for (size_t i = 0; i < total; i++) {
+        uint64_t k = 0ULL;
+        memcpy(&k, buf + i, 8u);
+        uint64_t h = (k ^ (k >> 33)) * 0xff51afd7ed558ccdULL;
+        size_t slot = (size_t)(h & HT_MASK);
+        bool found = false;
+        for (size_t probe = 0; probe < HT_CAP; probe++) {
+            size_t idx = (slot + probe) & HT_MASK;
+            if (!used[idx]) {
+                if (filled * 2u < HT_CAP) {
+                    used[idx] = 1u;
+                    keys[idx] = k;
+                    filled++;
+                }
+                break;
+            }
+            if (keys[idx] == k) {
+                found = true;
+                break;
+            }
+        }
+        if (found) repeated++;
+    }
+    free(keys);
+    free(used);
+    if (out_repeated) *out_repeated = repeated;
+    if (out_total)    *out_total    = total;
+    return (total > 0u) ? ((double)repeated / (double)total) : 0.0;
+}
+
+/* W2500-2375: Aggregate slop verdict combining 8-gram rep, entropy, unigram KL, self-BPC */
+int wubu_slop_verdict(const WuBuModel *m, const uint8_t *buf, size_t len,
+                      WuBuSlopReport *out)
+{
+    if (!buf || len == 0u || !out) return -1;
+    memset(out, 0, sizeof(*out));
+    out->rep_8gram_ratio = wubu_detect_8gram_rep(buf, len, NULL, NULL);
+
+    size_t counts[256];
+    memset(counts, 0, sizeof(counts));
+    for (size_t i = 0; i < len; i++) counts[buf[i]]++;
+
+    double H = 0.0;
+    double kl = 0.0;
+    const double inv_n = 1.0 / (double)len;
+    const double q_printable = 0.96 / 95.0;
+    const double q_other     = 0.04 / 161.0;
+    for (int b = 0; b < 256; b++) {
+        if (counts[b] == 0u) continue;
+        double p = (double)counts[b] * inv_n;
+        H -= p * log2(p);
+        double q = (b >= 32 && b <= 126) ? q_printable : q_other;
+        kl += p * log(p / q);
+    }
+    out->shannon_entropy = H;
+    out->unigram_kl      = kl;
+
+    if (m && len >= 4u) {
+        WuBuEvalStats ev;
+        if (wubu_eval_bytes_ex(m, buf, len, 4, 0u, 0u, &ev) == 0) {
+            out->self_bpc = ev.bpc;
+        }
+    }
+
+    int score = 0;
+    if (out->rep_8gram_ratio > 0.35) score++;
+    if (out->shannon_entropy < 2.2)  score++;
+    if (out->unigram_kl > 3.5)       score++;
+    if (m && out->self_bpc > 0.0 && (out->self_bpc < 0.25 || out->self_bpc > 9.0)) score++;
+    out->slop_score = score;
+    return (score >= 2) ? 1 : 0;
 }
 
 /* ---------------- Shared WuBuHive Optimizer Step ---------------- */
@@ -4356,16 +4540,16 @@ static void update_ema_weights(WuBuModel *m, double ema_decay)
 }
 
 static int eval_bytes_with_ema(WuBuModel *m, const uint8_t *data, size_t data_len,
-                               int max_seqs, WuBuEvalStats *out)
+                               int max_seqs, size_t eval_stride, WuBuEvalStats *out)
 {
     if (m->ema_params && m->ema_steps > 0u) {
         float *orig = m->params;
         m->params = m->ema_params;
-        int rc = wubu_eval_bytes(m, data, data_len, max_seqs, out);
+        int rc = wubu_eval_bytes_ex(m, data, data_len, max_seqs, eval_stride, 0u, out);
         m->params = orig;
         return rc;
     }
-    return wubu_eval_bytes(m, data, data_len, max_seqs, out);
+    return wubu_eval_bytes_ex(m, data, data_len, max_seqs, eval_stride, 0u, out);
 }
 
 static void print_live_probe(const WuBuModel *m)
@@ -4450,7 +4634,12 @@ int wubu_train(WuBuModel *m,
     memset(worker_scratch, 0, sizeof(worker_scratch));
     memset(worker_scratch_cap, 0, sizeof(worker_scratch_cap));
 
+    uint64_t escaped_alarms = 0ULL;
+    bool stopped_by_sig = false;
+    g_wubu_stop_requested = 0;
+
     for (int s = 0; s < tcfg->steps; s++) {
+        if (g_wubu_stop_requested) { stopped_by_sig = true; break; }
         if (tcfg->max_seconds > 0.0 && (now_sec() - t0) >= tcfg->max_seconds) break;
 
         const uint64_t step_seed = rng_next(&rng) ^ (m->step + 1u);
@@ -4481,6 +4670,11 @@ int wubu_train(WuBuModel *m,
             }
             for (int w = 0; w < workers; w++) {
                 if (hctx.max_bn2_per_worker[w] > global_max_bn2) global_max_bn2 = hctx.max_bn2_per_worker[w];
+                if (hctx.max_bn2_per_worker[w] > 1.0) {
+                    escaped_alarms++;
+                    fprintf(stderr, "ALARM[escaped-ball]: step=%llu worker=%d max_bn2=%.6f > 1.0\n",
+                            (unsigned long long)(m->step + 1u), w, hctx.max_bn2_per_worker[w]);
+                }
             }
             for (size_t i = 0; i < m->n_params; i++) accum_grad[i] += hive.agg_grad[i];
             step_loss += micro_loss;
@@ -4508,18 +4702,24 @@ int wubu_train(WuBuModel *m,
                        (((s + 1) % tcfg->eval_every == 0) || (s == 0) || (s + 1 == tcfg->steps));
         if (is_eval && val_data && val_len > (size_t)m->cfg.ctx_len + 1u) {
             WuBuEvalStats ev;
-            if (eval_bytes_with_ema(m, val_data, val_len, tcfg->eval_batches > 0 ? tcfg->eval_batches : 48, &ev) == 0) {
+            if (eval_bytes_with_ema(m, val_data, val_len, tcfg->eval_batches > 0 ? tcfg->eval_batches : 48, tcfg->eval_stride, &ev) == 0) {
                 double el = now_sec() - t0;
                 double tps = (el > 1e-6) ? ((double)run_tokens / el) : 0.0;
                 final_val_loss = ev.loss;
                 final_val_bpc  = ev.bpc;
                 final_val_ppl  = ev.ppl;
+                if (ev.max_ball_norm2 > 1.0) {
+                    escaped_alarms++;
+                    fprintf(stderr, "ALARM[escaped-ball]: eval step=%llu max_bn2=%.6f > 1.0\n",
+                            (unsigned long long)m->step, ev.max_ball_norm2);
+                }
                 if (ev.bpc < best_val_bpc) {
                     best_val_bpc  = ev.bpc;
                     best_val_loss = ev.loss;
                     m->best_val_bpc = best_val_bpc;
                     if (tcfg->save_path) {
-                        wubu_save(m, tcfg->save_path, tcfg->save_opt_state);
+                        if (tcfg->dual_slot_save) wubu_save_dual_slot(m, tcfg->save_path, tcfg->save_opt_state);
+                        else wubu_save(m, tcfg->save_path, tcfg->save_opt_state);
                     }
                 }
                 printf("  step %5llu | tok %8llu | lr %.2e | tr %.4f | val %.4f (%.4f BPC, PPL %.2f) | gn %.3f | %.0f tok/s | c=[",
@@ -4537,7 +4737,7 @@ int wubu_train(WuBuModel *m,
 
     if (val_data && val_len > (size_t)m->cfg.ctx_len + 1u) {
         WuBuEvalStats ev;
-        if (eval_bytes_with_ema(m, val_data, val_len, tcfg->eval_batches > 0 ? tcfg->eval_batches * 2 : 96, &ev) == 0) {
+        if (eval_bytes_with_ema(m, val_data, val_len, tcfg->eval_batches > 0 ? tcfg->eval_batches * 2 : 96, tcfg->eval_stride, &ev) == 0) {
             final_val_loss = ev.loss;
             final_val_bpc  = ev.bpc;
             final_val_ppl  = ev.ppl;
@@ -4548,8 +4748,10 @@ int wubu_train(WuBuModel *m,
             }
         }
     }
+    /* W2500-1771: Perform final save BEFORE tearing down WuBuComputeHive */
     if (tcfg->save_path) {
-        wubu_save(m, tcfg->save_path, tcfg->save_opt_state);
+        if (tcfg->dual_slot_save) wubu_save_dual_slot(m, tcfg->save_path, tcfg->save_opt_state);
+        else wubu_save(m, tcfg->save_path, tcfg->save_opt_state);
     }
 
     double elapsed = now_sec() - t0;
@@ -4566,8 +4768,10 @@ int wubu_train(WuBuModel *m,
         out_stats->final_val_loss   = final_val_loss;
         out_stats->final_val_bpc    = final_val_bpc;
         out_stats->final_val_ppl    = final_val_ppl;
-        out_stats->max_ball_norm2   = global_max_bn2;
-        out_stats->last_grad_norm   = last_gnorm;
+        out_stats->max_ball_norm2      = global_max_bn2;
+        out_stats->last_grad_norm      = last_gnorm;
+        out_stats->escaped_ball_alarms = escaped_alarms;
+        out_stats->stopped_by_signal   = stopped_by_sig;
         for (uint32_t l = 0; l < m->cfg.n_layers; l++) {
             out_stats->curvatures[l] = wubu_layer_curvature(m, l);
         }
@@ -4681,7 +4885,12 @@ int wubu_train_stream(WuBuModel *m,
     memset(worker_scratch, 0, sizeof(worker_scratch));
     memset(worker_scratch_cap, 0, sizeof(worker_scratch_cap));
 
+    uint64_t escaped_alarms = 0ULL;
+    bool stopped_by_sig = false;
+    g_wubu_stop_requested = 0;
+
     for (int s = 0; s < tcfg->steps; s++) {
+        if (g_wubu_stop_requested) { stopped_by_sig = true; break; }
         if (tcfg->max_seconds > 0.0 && (now_sec() - t0) >= tcfg->max_seconds) break;
 
         if (s > 0 && !eof_hit) {
@@ -4732,6 +4941,11 @@ int wubu_train_stream(WuBuModel *m,
             }
             for (int w = 0; w < workers; w++) {
                 if (hctx.max_bn2_per_worker[w] > global_max_bn2) global_max_bn2 = hctx.max_bn2_per_worker[w];
+                if (hctx.max_bn2_per_worker[w] > 1.0) {
+                    escaped_alarms++;
+                    fprintf(stderr, "ALARM[escaped-ball]: stream step=%llu worker=%d max_bn2=%.6f > 1.0\n",
+                            (unsigned long long)(m->step + 1u), w, hctx.max_bn2_per_worker[w]);
+                }
             }
             for (size_t i = 0; i < m->n_params; i++) accum_grad[i] += hive.agg_grad[i];
             step_loss += micro_loss;
@@ -4762,15 +4976,23 @@ int wubu_train_stream(WuBuModel *m,
             double tps = (el > 1e-6) ? ((double)run_tokens / el) : 0.0;
             if (val_data && val_len > (size_t)m->cfg.ctx_len + 1u) {
                 WuBuEvalStats ev;
-                if (eval_bytes_with_ema(m, val_data, val_len, tcfg->eval_batches > 0 ? tcfg->eval_batches : 48, &ev) == 0) {
+                if (eval_bytes_with_ema(m, val_data, val_len, tcfg->eval_batches > 0 ? tcfg->eval_batches : 48, tcfg->eval_stride, &ev) == 0) {
                     final_val_loss = ev.loss;
                     final_val_bpc  = ev.bpc;
                     final_val_ppl  = ev.ppl;
+                    if (ev.max_ball_norm2 > 1.0) {
+                        escaped_alarms++;
+                        fprintf(stderr, "ALARM[escaped-ball]: stream eval step=%llu max_bn2=%.6f > 1.0\n",
+                                (unsigned long long)m->step, ev.max_ball_norm2);
+                    }
                     if (ev.bpc < best_val_bpc) {
                         best_val_bpc  = ev.bpc;
                         best_val_loss = ev.loss;
                         m->best_val_bpc = best_val_bpc;
-                        if (tcfg->save_path) wubu_save(m, tcfg->save_path, tcfg->save_opt_state);
+                        if (tcfg->save_path) {
+                            if (tcfg->dual_slot_save) wubu_save_dual_slot(m, tcfg->save_path, tcfg->save_opt_state);
+                            else wubu_save(m, tcfg->save_path, tcfg->save_opt_state);
+                        }
                     }
                     printf("  [stream] step %5llu | tok %8llu | streamed %7.1f KB | lr %.2e | tr %.4f | val %.4f (%.4f BPC) | gn %.3f | %.0f tok/s | bn2=%.4f\n",
                            (unsigned long long)m->step, (unsigned long long)m->tokens_seen,
@@ -4788,7 +5010,24 @@ int wubu_train_stream(WuBuModel *m,
         }
     }
 
-    if (tcfg->save_path) wubu_save(m, tcfg->save_path, tcfg->save_opt_state);
+    /* W2500-1771: Time-budget/signal exit runs final eval + save BEFORE freeing hive */
+    if (val_data && val_len > (size_t)m->cfg.ctx_len + 1u) {
+        WuBuEvalStats ev;
+        if (eval_bytes_with_ema(m, val_data, val_len, tcfg->eval_batches > 0 ? tcfg->eval_batches : 48, tcfg->eval_stride, &ev) == 0) {
+            final_val_loss = ev.loss;
+            final_val_bpc  = ev.bpc;
+            final_val_ppl  = ev.ppl;
+            if (ev.bpc < best_val_bpc) {
+                best_val_bpc  = ev.bpc;
+                best_val_loss = ev.loss;
+                m->best_val_bpc = best_val_bpc;
+            }
+        }
+    }
+    if (tcfg->save_path) {
+        if (tcfg->dual_slot_save) wubu_save_dual_slot(m, tcfg->save_path, tcfg->save_opt_state);
+        else wubu_save(m, tcfg->save_path, tcfg->save_opt_state);
+    }
 
     double elapsed = now_sec() - t0;
     if (out_stats) {
@@ -4806,8 +5045,10 @@ int wubu_train_stream(WuBuModel *m,
         out_stats->final_val_loss    = final_val_loss;
         out_stats->final_val_bpc     = final_val_bpc;
         out_stats->final_val_ppl     = final_val_ppl;
-        out_stats->max_ball_norm2    = global_max_bn2;
-        out_stats->last_grad_norm    = last_gnorm;
+        out_stats->max_ball_norm2      = global_max_bn2;
+        out_stats->last_grad_norm      = last_gnorm;
+        out_stats->escaped_ball_alarms = escaped_alarms;
+        out_stats->stopped_by_signal   = stopped_by_sig;
         for (uint32_t l = 0; l < m->cfg.n_layers; l++) {
             out_stats->curvatures[l] = wubu_layer_curvature(m, l);
         }
@@ -5606,11 +5847,26 @@ int wubu_generate(const WuBuModel *m,
 /* ---------------- Atomic .wubu Binary Checkpoint Format (WUBU + FNV-1a) ---------------- */
 /* ---------------- Self-Describing .wubu Format (KV Metadata + Named Tensors + Warm-Start) ---------------- */
 typedef enum {
-    WUBU_KV_U32 = 1u,
-    WUBU_KV_F32 = 2u,
-    WUBU_KV_F64 = 3u,
-    WUBU_KV_STR = 4u
+    WUBU_KV_U32     = 1u,
+    WUBU_KV_F32     = 2u,
+    WUBU_KV_F64     = 3u,
+    WUBU_KV_STR     = 4u,
+    WUBU_KV_U64     = 5u,
+    WUBU_KV_F32_ARR = 6u
 } WuBuKvType;
+
+/* W2500-2020: Core required-KV presence bitmask */
+enum {
+    WUBU_CORE_KV_N_LAYERS      = (1u << 0),
+    WUBU_CORE_KV_D_MODEL       = (1u << 1),
+    WUBU_CORE_KV_D_FF          = (1u << 2),
+    WUBU_CORE_KV_VOCAB_SIZE    = (1u << 3),
+    WUBU_CORE_KV_CTX_LEN       = (1u << 4),
+    WUBU_CORE_KV_EUCLIDEAN     = (1u << 5),
+    WUBU_CORE_KV_N_LOOPS       = (1u << 6),
+    WUBU_CORE_KV_HAS_OPT_STATE = (1u << 7),
+    WUBU_CORE_KV_ALL           = 0xFFu
+};
 
 typedef struct {
     char     magic[8];        /* "WUBU   " */
@@ -5828,6 +6084,27 @@ static size_t collect_model_tensors(WuBuModel *m, bool include_opt,
     return n;
 }
 
+/* W2500-1753 & W2500-2030: 64-bit FNV-1a config fingerprint */
+uint64_t wubu_config_fingerprint(const WuBuConfig *cfg)
+{
+    if (!cfg) return 0ULL;
+    uint64_t h = 14695981039346656037ULL;
+    h = fnv1a_update(h, &cfg->n_layers,       sizeof(cfg->n_layers));
+    h = fnv1a_update(h, &cfg->d_model,        sizeof(cfg->d_model));
+    h = fnv1a_update(h, &cfg->n_heads,        sizeof(cfg->n_heads));
+    h = fnv1a_update(h, &cfg->d_ff,           sizeof(cfg->d_ff));
+    h = fnv1a_update(h, &cfg->vocab_size,     sizeof(cfg->vocab_size));
+    h = fnv1a_update(h, &cfg->ctx_len,        sizeof(cfg->ctx_len));
+    h = fnv1a_update(h, &cfg->n_loops,        sizeof(cfg->n_loops));
+    h = fnv1a_update(h, &cfg->euclidean_mode, sizeof(cfg->euclidean_mode));
+    h = fnv1a_update(h, &cfg->attn_window,    sizeof(cfg->attn_window));
+    h = fnv1a_update(h, &cfg->delta_mem,      sizeof(cfg->delta_mem));
+    h = fnv1a_update(h, &cfg->delta_rank,     sizeof(cfg->delta_rank));
+    h = fnv1a_update(h, &cfg->mtp_steps,      sizeof(cfg->mtp_steps));
+    h = fnv1a_update(h, &cfg->patch_size,     sizeof(cfg->patch_size));
+    return h;
+}
+
 int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
 {
     if (!m || !m->params || !path) return -1;
@@ -5912,6 +6189,19 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "patch_local_rec",       WUBU_KV_U32, &m->cfg.patch_local_rec,       4u, &n_kv);
     err |= bb_append_kv(&payload, "has_opt_state",     WUBU_KV_U32, &opt_flag,               4u, &n_kv);
     err |= bb_append_kv(&payload, "has_muon_state",    WUBU_KV_U32, &muon_flag,              4u, &n_kv);
+    const char *vocab_kind = "byte256";
+    err |= bb_append_kv(&payload, "vocab_kind",        WUBU_KV_STR, vocab_kind,              (uint32_t)strlen(vocab_kind), &n_kv);
+    uint32_t core_mask = WUBU_CORE_KV_ALL;
+    err |= bb_append_kv(&payload, "core_mask",         WUBU_KV_U32, &core_mask,              4u, &n_kv);
+    uint64_t cfg_hash = wubu_config_fingerprint(&m->cfg);
+    err |= bb_append_kv(&payload, "cfg_hash",          WUBU_KV_U64, &cfg_hash,               8u, &n_kv);
+    {
+        uint32_t nl = m->cfg.n_layers;
+        if (nl > WUBU_MODEL_MAX_LAYERS) nl = WUBU_MODEL_MAX_LAYERS;
+        float curv_arr[WUBU_MODEL_MAX_LAYERS];
+        for (uint32_t l = 0; l < nl; l++) curv_arr[l] = (float)wubu_layer_curvature(m, l);
+        err |= bb_append_kv(&payload, "curvatures",    WUBU_KV_F32_ARR, curv_arr,            nl * (uint32_t)sizeof(float), &n_kv);
+    }
 
     for (size_t i = 0; i < n_tensors && err == 0; i++) {
         uint32_t nlen = (uint32_t)strlen(refs[i].name);
@@ -5943,22 +6233,48 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     h = fnv1a_update(h, payload.data, payload.len);
     hdr.fnv1a_checksum = h;
 
+    /* W2500-1751: Journaled pre-rename checkpoint transaction */
+    WuBuJournalRecord jrec;
+    memset(&jrec, 0, sizeof(jrec));
+    jrec.step        = m->step;
+    jrec.tokens_seen = m->tokens_seen;
+    jrec.param_crc   = fnv1a_update(14695981039346656037ULL, m->params, m->n_params * sizeof(float));
+    jrec.opt_crc     = (has_opt && m->opt_m) ? fnv1a_update(14695981039346656037ULL, m->opt_m, m->n_params * sizeof(float)) : 0ULL;
+    jrec.committed   = 0u;
+
     size_t plen = strlen(path);
     char *tmp_path = (char *)malloc(plen + 8u);
-    if (!tmp_path) { free(payload.data); return -1; }
-    snprintf(tmp_path, plen + 8u, "%s.tmp", path);
+    char *jrn_path = (char *)malloc(plen + 16u);
+    if (!tmp_path || !jrn_path) { free(tmp_path); free(jrn_path); free(payload.data); return -1; }
+    snprintf(tmp_path, plen + 8u,  "%s.tmp", path);
+    snprintf(jrn_path, plen + 16u, "%s.journal", path);
 
-    FILE *fp = fopen(tmp_path, "wb");
-    if (!fp) { free(tmp_path); free(payload.data); return -1; }
-
-    bool ok = (fwrite(&hdr, sizeof(hdr), 1, fp) == 1) &&
-              (fwrite(payload.data, 1, payload.len, fp) == payload.len);
-    if (ok && fflush(fp) != 0) ok = false;
-    if (ok) {
-        int fd = fileno(fp);
-        if (fd >= 0 && fsync(fd) != 0) ok = false;
+    bool ok = true;
+    {
+        FILE *jfp = fopen(jrn_path, "wb");
+        if (!jfp) ok = false;
+        else {
+            if (fwrite(&jrec, sizeof(jrec), 1, jfp) != 1) ok = false;
+            if (ok && fflush(jfp) != 0) ok = false;
+            if (ok) { int jfd = fileno(jfp); if (jfd >= 0 && fsync(jfd) != 0) ok = false; }
+            if (fclose(jfp) != 0) ok = false;
+        }
     }
-    if (fclose(fp) != 0) ok = false;
+
+    if (ok) {
+        FILE *fp = fopen(tmp_path, "wb");
+        if (!fp) ok = false;
+        else {
+            ok = (fwrite(&hdr, sizeof(hdr), 1, fp) == 1) &&
+                 (fwrite(payload.data, 1, payload.len, fp) == payload.len);
+            if (ok && fflush(fp) != 0) ok = false;
+            if (ok) {
+                int fd = fileno(fp);
+                if (fd >= 0 && fsync(fd) != 0) ok = false;
+            }
+            if (fclose(fp) != 0) ok = false;
+        }
+    }
     free(payload.data);
 
     if (ok) {
@@ -5966,106 +6282,121 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     } else {
         remove(tmp_path);
     }
+    if (ok) {
+        jrec.committed = 1u;
+        FILE *jfp = fopen(jrn_path, "wb");
+        if (jfp) {
+            (void)fwrite(&jrec, sizeof(jrec), 1, jfp);
+            (void)fflush(jfp);
+            int jfd = fileno(jfp);
+            if (jfd >= 0) (void)fsync(jfd);
+            (void)fclose(jfp);
+        }
+    }
     free(tmp_path);
+    free(jrn_path);
     return ok ? 0 : -1;
 }
 
-static int wubu_load_impl(WuBuModel *m, const char *path,
-                          const WuBuConfig *override_cfg,
-                          size_t *out_loaded, size_t *out_total)
+static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
+                                 const uint8_t *file_buf, size_t file_len,
+                                 const WuBuConfig *override_cfg,
+                                 size_t *out_loaded, size_t *out_total)
 {
-    if (!m || !path) return -1;
-    FILE *fp = fopen(path, "rb");
-    if (!fp) return -1;
-    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return -1; }
-    long fsz = ftell(fp);
-    if (fsz < (long)sizeof(WuBuSelfDescHeader)) { fclose(fp); return -1; }
-    rewind(fp);
-
+    if (!m || !file_buf || file_len < sizeof(WuBuSelfDescHeader)) return -1;
     WuBuSelfDescHeader hdr;
-    if (fread(&hdr, sizeof(hdr), 1, fp) != 1) { fclose(fp); return -1; }
-    if (memcmp(hdr.magic, WUBU_MAGIC, 8) != 0) { fclose(fp); return -1; }
-    /* W2500-2057: Reject empty checkpoints with zero tensors */
-    if (hdr.n_tensors == 0u) { fclose(fp); return -3; }
+    memcpy(&hdr, file_buf, sizeof(hdr));
+    if (memcmp(hdr.magic, WUBU_MAGIC, 8) != 0) return -1;
+    if (hdr.n_tensors == 0u) return -3;
 
-    size_t payload_len = (size_t)fsz - sizeof(hdr);
-    uint8_t *payload = (uint8_t *)malloc(payload_len > 0u ? payload_len : 1u);
-    if (!payload) { fclose(fp); return -1; }
-    if (payload_len > 0u && fread(payload, 1, payload_len, fp) != payload_len) {
-        free(payload);
-        fclose(fp);
-        return -1;
-    }
-    fclose(fp);
+    const uint8_t *payload = file_buf + sizeof(hdr);
+    size_t payload_len = file_len - sizeof(hdr);
 
     WuBuSelfDescHeader hdr_zero = hdr;
     hdr_zero.fnv1a_checksum = 0ULL;
     uint64_t expected = 14695981039346656037ULL;
     expected = fnv1a_update(expected, &hdr_zero, sizeof(hdr_zero));
     expected = fnv1a_update(expected, payload, payload_len);
-    if (expected != hdr.fnv1a_checksum) {
-        free(payload);
-        return -2;
-    }
+    if (expected != hdr.fnv1a_checksum) return -2;
 
-    /* Parse KV metadata section (missing KVs keep preset defaults; unknown KVs safely skipped) */
     WuBuConfig cfg = override_cfg ? *override_cfg : wubu_preset(WUBU_SCALE_BASE);
-    uint32_t has_opt_state = 0u;
+    uint32_t has_opt_state  = 0u;
     uint32_t has_muon_state = 0u;
+    uint32_t seen_core_mask = 0u;
+    uint32_t decl_core_mask = 0u;
+    bool     has_decl_mask  = false;
+    uint64_t stored_cfg_hash = 0ULL;
+    bool     has_cfg_hash    = false;
+    float    stored_curvs[WUBU_MODEL_MAX_LAYERS];
+    uint32_t n_stored_curvs  = 0u;
     size_t pos = 0u;
     for (uint32_t i = 0; i < hdr.n_kv; i++) {
-        if (pos + 4u > payload_len) { free(payload); return -1; }
+        if (pos + 4u > payload_len) return -1;
         uint32_t klen = 0u;
         memcpy(&klen, payload + pos, 4u); pos += 4u;
-        if (pos + (size_t)klen + 8u > payload_len) { free(payload); return -1; }
+        if (pos + (size_t)klen + 8u > payload_len) return -1;
         const char *key = (const char *)(payload + pos);
         pos += (size_t)klen;
         uint32_t vtype = 0u, vlen = 0u;
         memcpy(&vtype, payload + pos, 4u); pos += 4u;
         memcpy(&vlen,  payload + pos, 4u); pos += 4u;
-        if (pos + (size_t)vlen > payload_len) { free(payload); return -1; }
+        if (pos + (size_t)vlen > payload_len) return -1;
         const uint8_t *vptr = payload + pos;
         pos += (size_t)vlen;
 
         #define MATCH_KEY(s) (klen == (uint32_t)strlen(s) && memcmp(key, (s), klen) == 0)
-        if (vtype == WUBU_KV_U32 && vlen == 4u) {
+        if (vtype == WUBU_KV_STR && MATCH_KEY("vocab_kind")) {
+            if (vlen != 7u || memcmp(vptr, "byte256", 7u) != 0) return -4;
+        } else if (vtype == WUBU_KV_U64 && vlen == 8u && MATCH_KEY("cfg_hash")) {
+            memcpy(&stored_cfg_hash, vptr, 8u);
+            has_cfg_hash = true;
+        } else if (vtype == WUBU_KV_F32_ARR && MATCH_KEY("curvatures")) {
+            uint32_t nc = vlen / (uint32_t)sizeof(float);
+            if (nc > WUBU_MODEL_MAX_LAYERS) nc = WUBU_MODEL_MAX_LAYERS;
+            memcpy(stored_curvs, vptr, (size_t)nc * sizeof(float));
+            n_stored_curvs = nc;
+        } else if (vtype == WUBU_KV_U32 && vlen == 4u) {
             uint32_t u = 0u;
             memcpy(&u, vptr, 4u);
             if (MATCH_KEY("has_opt_state")) {
                 has_opt_state = u;
+                seen_core_mask |= WUBU_CORE_KV_HAS_OPT_STATE;
             } else if (MATCH_KEY("has_muon_state")) {
                 has_muon_state = u;
-            } else if (!override_cfg) {
-                if      (MATCH_KEY("n_layers"))       cfg.n_layers       = u;
-                else if (MATCH_KEY("d_model"))        cfg.d_model        = u;
-                else if (MATCH_KEY("n_heads"))        cfg.n_heads        = u;
-                else if (MATCH_KEY("d_ff"))           cfg.d_ff           = u;
-                else if (MATCH_KEY("vocab_size"))     cfg.vocab_size     = u;
-                else if (MATCH_KEY("ctx_len"))        cfg.ctx_len        = u;
-                else if (MATCH_KEY("euclidean_mode")) cfg.euclidean_mode = u;
-                else if (MATCH_KEY("n_loops"))        cfg.n_loops        = u;
-            else if (MATCH_KEY("mtp_steps"))      cfg.mtp_steps      = u;
-            else if (MATCH_KEY("patch_size"))            cfg.patch_size            = u;
-            else if (MATCH_KEY("per_head_curv"))         cfg.per_head_curv         = u;
-            else if (MATCH_KEY("adaptive_tangent_beta")) cfg.adaptive_tangent_beta = u;
-            else if (MATCH_KEY("orth_inject"))           cfg.orth_inject           = u;
-            else if (MATCH_KEY("res_init_scale"))        cfg.res_init_scale        = u;
-            else if (MATCH_KEY("attn_qk_norm"))          cfg.attn_qk_norm          = u;
-            else if (MATCH_KEY("head_gate"))             cfg.head_gate             = u;
-            else if (MATCH_KEY("value_res"))             cfg.value_res             = u;
-            else if (MATCH_KEY("res_scale"))             cfg.res_scale             = u;
-            else if (MATCH_KEY("tie_embeddings"))        cfg.tie_embeddings        = u;
-            else if (MATCH_KEY("ffn_act"))               cfg.ffn_act               = u;
-            else if (MATCH_KEY("mtp_tie_head"))          cfg.mtp_tie_head          = u;
-            else if (MATCH_KEY("patch_local_rec"))       cfg.patch_local_rec       = u;
-            else if (MATCH_KEY("delta_mem"))      cfg.delta_mem      = u;
-            else if (MATCH_KEY("delta_rank"))     cfg.delta_rank     = u;
-                else if (MATCH_KEY("attn_window"))    cfg.attn_window    = u;
-                else if (MATCH_KEY("opt_type"))       cfg.opt_type       = u;
-                else if (MATCH_KEY("ns_steps"))       cfg.ns_steps       = u;
-                else if (MATCH_KEY("lr_schedule"))        cfg.lr_schedule        = u;
-                else if (MATCH_KEY("rope_yarn_orig_ctx")) cfg.rope_yarn_orig_ctx = u;
-                else if (MATCH_KEY("doc_reset_byte"))     cfg.doc_reset_byte     = u;
+            } else if (MATCH_KEY("core_mask")) {
+                decl_core_mask = u;
+                has_decl_mask = true;
+            } else {
+                if      (MATCH_KEY("n_layers"))       { seen_core_mask |= WUBU_CORE_KV_N_LAYERS;   if (!override_cfg) cfg.n_layers       = u; }
+                else if (MATCH_KEY("d_model"))        { seen_core_mask |= WUBU_CORE_KV_D_MODEL;    if (!override_cfg) cfg.d_model        = u; }
+                else if (MATCH_KEY("n_heads"))        {                                             if (!override_cfg) cfg.n_heads        = u; }
+                else if (MATCH_KEY("d_ff"))           { seen_core_mask |= WUBU_CORE_KV_D_FF;       if (!override_cfg) cfg.d_ff           = u; }
+                else if (MATCH_KEY("vocab_size"))     { seen_core_mask |= WUBU_CORE_KV_VOCAB_SIZE; if (!override_cfg) cfg.vocab_size     = u; }
+                else if (MATCH_KEY("ctx_len"))        { seen_core_mask |= WUBU_CORE_KV_CTX_LEN;    if (!override_cfg) cfg.ctx_len        = u; }
+                else if (MATCH_KEY("euclidean_mode")) { seen_core_mask |= WUBU_CORE_KV_EUCLIDEAN;  if (!override_cfg) cfg.euclidean_mode = u; }
+                else if (MATCH_KEY("n_loops"))        { seen_core_mask |= WUBU_CORE_KV_N_LOOPS;    if (!override_cfg) cfg.n_loops        = u; }
+            else if (!override_cfg && MATCH_KEY("mtp_steps"))      cfg.mtp_steps      = u;
+            else if (!override_cfg && MATCH_KEY("patch_size"))            cfg.patch_size            = u;
+            else if (!override_cfg && MATCH_KEY("per_head_curv"))         cfg.per_head_curv         = u;
+            else if (!override_cfg && MATCH_KEY("adaptive_tangent_beta")) cfg.adaptive_tangent_beta = u;
+            else if (!override_cfg && MATCH_KEY("orth_inject"))           cfg.orth_inject           = u;
+            else if (!override_cfg && MATCH_KEY("res_init_scale"))        cfg.res_init_scale        = u;
+            else if (!override_cfg && MATCH_KEY("attn_qk_norm"))          cfg.attn_qk_norm          = u;
+            else if (!override_cfg && MATCH_KEY("head_gate"))             cfg.head_gate             = u;
+            else if (!override_cfg && MATCH_KEY("value_res"))             cfg.value_res             = u;
+            else if (!override_cfg && MATCH_KEY("res_scale"))             cfg.res_scale             = u;
+            else if (!override_cfg && MATCH_KEY("tie_embeddings"))        cfg.tie_embeddings        = u;
+            else if (!override_cfg && MATCH_KEY("ffn_act"))               cfg.ffn_act               = u;
+            else if (!override_cfg && MATCH_KEY("mtp_tie_head"))          cfg.mtp_tie_head          = u;
+            else if (!override_cfg && MATCH_KEY("patch_local_rec"))       cfg.patch_local_rec       = u;
+            else if (!override_cfg && MATCH_KEY("delta_mem"))      cfg.delta_mem      = u;
+            else if (!override_cfg && MATCH_KEY("delta_rank"))     cfg.delta_rank     = u;
+                else if (!override_cfg && MATCH_KEY("attn_window"))    cfg.attn_window    = u;
+                else if (!override_cfg && MATCH_KEY("opt_type"))       cfg.opt_type       = u;
+                else if (!override_cfg && MATCH_KEY("ns_steps"))       cfg.ns_steps       = u;
+                else if (!override_cfg && MATCH_KEY("lr_schedule"))        cfg.lr_schedule        = u;
+                else if (!override_cfg && MATCH_KEY("rope_yarn_orig_ctx")) cfg.rope_yarn_orig_ctx = u;
+                else if (!override_cfg && MATCH_KEY("doc_reset_byte"))     cfg.doc_reset_byte     = u;
             }
         } else if (vtype == WUBU_KV_F32 && vlen == 4u) {
             float f = 0.0f;
@@ -6106,36 +6437,39 @@ static int wubu_load_impl(WuBuModel *m, const char *path,
         #undef MATCH_KEY
     }
 
-    if (wubu_init(m, &cfg, 1ULL) != 0) {
-        free(payload);
-        return -1;
+    if (has_decl_mask && (seen_core_mask & decl_core_mask) != decl_core_mask) {
+        return -5;
     }
+
+    if (has_cfg_hash) {
+        uint64_t actual_hash = wubu_config_fingerprint(&cfg);
+        if (actual_hash != stored_cfg_hash) {
+            if (!override_cfg) {
+                fprintf(stderr, "[wubu_load] %s: config fingerprint mismatch (stored=%016llx actual=%016llx)\n",
+                        path_label, (unsigned long long)stored_cfg_hash, (unsigned long long)actual_hash);
+                return -6;
+            } else {
+                fprintf(stderr, "[wubu_load] %s: warning: CLI override config hash %016llx differs from checkpoint %016llx\n",
+                        path_label, (unsigned long long)actual_hash, (unsigned long long)stored_cfg_hash);
+            }
+        }
+    }
+
+    if (wubu_init(m, &cfg, 1ULL) != 0) return -1;
 
     if (has_opt_state) {
         m->opt_m = (float *)calloc(m->n_params, sizeof(float));
         m->opt_v = (float *)calloc(m->n_params, sizeof(float));
-        if (!m->opt_m || !m->opt_v) {
-            wubu_free(m);
-            free(payload);
-            return -1;
-        }
+        if (!m->opt_m || !m->opt_v) { wubu_free(m); return -1; }
     }
     if (has_muon_state) {
         m->opt_muon = (float *)calloc(m->n_params, sizeof(float));
-        if (!m->opt_muon) {
-            wubu_free(m);
-            free(payload);
-            return -1;
-        }
+        if (!m->opt_muon) { wubu_free(m); return -1; }
     }
 
     const size_t max_tensors = max_model_tensor_refs(&m->cfg) + 3u * 15u * (size_t)m->cfg.n_layers;
     WuBuTensorRef *refs = (WuBuTensorRef *)calloc(max_tensors, sizeof(WuBuTensorRef));
-    if (!refs) {
-        wubu_free(m);
-        free(payload);
-        return -1;
-    }
+    if (!refs) { wubu_free(m); return -1; }
     size_t n_model_refs = collect_model_tensors(m, (has_opt_state != 0u) || (has_muon_state != 0u),
                                                 refs, max_tensors);
     size_t n_weight_refs = 0u;
@@ -6143,21 +6477,23 @@ static int wubu_load_impl(WuBuModel *m, const char *path,
         if (!refs[i].is_opt) n_weight_refs++;
     }
 
-    /* Warm-start partial loading: match by name & element count, skip unknowns, keep new tensors cleanly initialized */
     size_t loaded_weights = 0u;
     size_t skipped_extra  = 0u;
+    bool   alpha_c_loaded[WUBU_MODEL_MAX_LAYERS];
+    memset(alpha_c_loaded, 0, sizeof(alpha_c_loaded));
+
     for (uint32_t i = 0; i < hdr.n_tensors; i++) {
-        if (pos + 4u > payload_len) { free(refs); wubu_free(m); free(payload); return -1; }
+        if (pos + 4u > payload_len) { free(refs); wubu_free(m); return -1; }
         uint32_t nlen = 0u;
         memcpy(&nlen, payload + pos, 4u); pos += 4u;
-        if (pos + (size_t)nlen + 8u > payload_len) { free(refs); wubu_free(m); free(payload); return -1; }
+        if (pos + (size_t)nlen + 8u > payload_len) { free(refs); wubu_free(m); return -1; }
         const char *tname = (const char *)(payload + pos);
         pos += (size_t)nlen;
         uint64_t nel = 0ULL;
         memcpy(&nel, payload + pos, 8u); pos += 8u;
         size_t nbytes = (size_t)nel * sizeof(float);
         if (nel > (uint64_t)(payload_len - pos) / sizeof(float)) {
-            free(refs); wubu_free(m); free(payload); return -1;
+            free(refs); wubu_free(m); return -1;
         }
         const float *tdata = (const float *)(payload + pos);
         pos += nbytes;
@@ -6165,29 +6501,54 @@ static int wubu_load_impl(WuBuModel *m, const char *path,
         bool matched = false;
         for (size_t r = 0; r < n_model_refs; r++) {
             if (strlen(refs[r].name) == (size_t)nlen &&
-                memcmp(refs[r].name, tname, (size_t)nlen) == 0 &&
-                refs[r].n_elems == (size_t)nel) {
-                memcpy(refs[r].ptr, tdata, nbytes);
-                if (!refs[r].loaded && !refs[r].is_opt) loaded_weights++;
-                refs[r].loaded = true;
-                matched = true;
-                break;
+                memcmp(refs[r].name, tname, (size_t)nlen) == 0) {
+                if (refs[r].n_elems == (size_t)nel) {
+                    memcpy(refs[r].ptr, tdata, nbytes);
+                    if (!refs[r].loaded && !refs[r].is_opt) loaded_weights++;
+                    refs[r].loaded = true;
+                    matched = true;
+                    if (strstr(refs[r].name, ".c_raw") != NULL && strstr(refs[r].name, "attn") == NULL) {
+                        const char *p = refs[r].name;
+                        while (*p && (*p < '0' || *p > '9')) p++;
+                        if (*p) {
+                            uint32_t li = (uint32_t)atoi(p);
+                            if (li < WUBU_MODEL_MAX_LAYERS) alpha_c_loaded[li] = true;
+                        }
+                    }
+                    break;
+                } else if (override_cfg != NULL && !refs[r].is_opt) {
+                    size_t copy_n = (refs[r].n_elems < (size_t)nel) ? refs[r].n_elems : (size_t)nel;
+                    memcpy(refs[r].ptr, tdata, copy_n * sizeof(float));
+                    if (!refs[r].loaded) loaded_weights++;
+                    refs[r].loaded = true;
+                    matched = true;
+                    break;
+                }
             }
         }
         if (!matched) skipped_extra++;
     }
 
+    if (n_stored_curvs > 0u) {
+        uint32_t lim = (n_stored_curvs < m->cfg.n_layers) ? n_stored_curvs : m->cfg.n_layers;
+        for (uint32_t l = 0; l < lim; l++) {
+            if (!alpha_c_loaded[l] && isfinite(stored_curvs[l]) && stored_curvs[l] > 0.0f) {
+                float *lp = m->params + m->off_layers + (size_t)l * m->layer_stride;
+                lp[m->lo_alpha_c] = (float)alpha_from_curvature_layer(&m->cfg, (double)stored_curvs[l], l);
+            }
+        }
+    }
+
     size_t newly_init = (n_weight_refs >= loaded_weights) ? (n_weight_refs - loaded_weights) : 0u;
     if (skipped_extra > 0u) {
         fprintf(stderr, "[wubu_load] %s: loaded %zu/%zu tensors, %zu newly initialized, %zu skipped\n",
-               path, loaded_weights, n_weight_refs, newly_init, skipped_extra);
+               path_label, loaded_weights, n_weight_refs, newly_init, skipped_extra);
     } else {
         fprintf(stderr, "[wubu_load] %s: loaded %zu/%zu tensors, %zu newly initialized\n",
-               path, loaded_weights, n_weight_refs, newly_init);
+               path_label, loaded_weights, n_weight_refs, newly_init);
     }
 
     free(refs);
-    free(payload);
 
     if (out_loaded) *out_loaded = loaded_weights;
     if (out_total)  *out_total  = n_weight_refs;
@@ -6197,6 +6558,117 @@ static int wubu_load_impl(WuBuModel *m, const char *path,
     m->best_val_bpc    = hdr.best_val_bpc;
     m->last_train_loss = hdr.last_train_loss;
     return 0;
+}
+
+static int wubu_load_impl(WuBuModel *m, const char *path,
+                          const WuBuConfig *override_cfg,
+                          size_t *out_loaded, size_t *out_total)
+{
+    if (!m || !path) return -1;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return -1;
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return -1; }
+    long fsz = ftell(fp);
+    if (fsz < (long)sizeof(WuBuSelfDescHeader)) { fclose(fp); return -1; }
+    rewind(fp);
+
+    uint8_t *buf = (uint8_t *)malloc((size_t)fsz);
+    if (!buf) { fclose(fp); return -1; }
+    if (fread(buf, 1, (size_t)fsz, fp) != (size_t)fsz) {
+        free(buf);
+        fclose(fp);
+        return -1;
+    }
+    fclose(fp);
+
+    int rc = wubu_load_from_buffer(m, path, buf, (size_t)fsz, override_cfg, out_loaded, out_total);
+    free(buf);
+    return rc;
+}
+
+int wubu_load_mmap(WuBuModel *m, const char *path)
+{
+    if (!m || !path) return -1;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(WuBuSelfDescHeader)) {
+        close(fd);
+        return -1;
+    }
+    size_t fsz = (size_t)st.st_size;
+    void *mapped = mmap(NULL, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (mapped == MAP_FAILED) return -1;
+
+    int rc = wubu_load_from_buffer(m, path, (const uint8_t *)mapped, fsz, NULL, NULL, NULL);
+    munmap(mapped, fsz);
+    return rc;
+}
+
+static void dual_slot_paths(const char *base_path, char *slot_a, size_t cap_a, char *slot_b, size_t cap_b)
+{
+    size_t len = strlen(base_path);
+    const char *ext = (len >= 5u && strcmp(base_path + len - 5u, ".wubu") == 0) ? (base_path + len - 5u) : (base_path + len);
+    size_t stem_len = (size_t)(ext - base_path);
+    snprintf(slot_a, cap_a, "%.*s.a.wubu", (int)stem_len, base_path);
+    snprintf(slot_b, cap_b, "%.*s.b.wubu", (int)stem_len, base_path);
+}
+
+static int probe_slot_step(const char *path, uint64_t *out_step)
+{
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return -1;
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return -1; }
+    long fsz = ftell(fp);
+    if (fsz < (long)sizeof(WuBuSelfDescHeader)) { fclose(fp); return -1; }
+    rewind(fp);
+    uint8_t *buf = (uint8_t *)malloc((size_t)fsz);
+    if (!buf) { fclose(fp); return -1; }
+    if (fread(buf, 1, (size_t)fsz, fp) != (size_t)fsz) { free(buf); fclose(fp); return -1; }
+    fclose(fp);
+    WuBuSelfDescHeader hdr;
+    memcpy(&hdr, buf, sizeof(hdr));
+    if (memcmp(hdr.magic, WUBU_MAGIC, 8) != 0 || hdr.n_tensors == 0u) { free(buf); return -1; }
+    WuBuSelfDescHeader hz = hdr;
+    hz.fnv1a_checksum = 0ULL;
+    uint64_t h = fnv1a_update(14695981039346656037ULL, &hz, sizeof(hz));
+    h = fnv1a_update(h, buf + sizeof(hdr), (size_t)fsz - sizeof(hdr));
+    free(buf);
+    if (h != hdr.fnv1a_checksum) return -2;
+    if (out_step) *out_step = hdr.step;
+    return 0;
+}
+
+int wubu_save_dual_slot(const WuBuModel *m, const char *base_path, bool include_opt_state)
+{
+    if (!m || !base_path) return -1;
+    char slot_a[512], slot_b[512];
+    dual_slot_paths(base_path, slot_a, sizeof(slot_a), slot_b, sizeof(slot_b));
+    uint64_t step_a = 0ULL, step_b = 0ULL;
+    bool ok_a = (probe_slot_step(slot_a, &step_a) == 0);
+    bool ok_b = (probe_slot_step(slot_b, &step_b) == 0);
+    const char *target = (!ok_a || (ok_b && step_a <= step_b)) ? slot_a : slot_b;
+    return wubu_save(m, target, include_opt_state);
+}
+
+int wubu_load_dual_slot(WuBuModel *m, const char *base_path)
+{
+    if (!m || !base_path) return -1;
+    char slot_a[512], slot_b[512];
+    dual_slot_paths(base_path, slot_a, sizeof(slot_a), slot_b, sizeof(slot_b));
+    uint64_t step_a = 0ULL, step_b = 0ULL;
+    bool ok_a = (probe_slot_step(slot_a, &step_a) == 0);
+    bool ok_b = (probe_slot_step(slot_b, &step_b) == 0);
+    if (ok_a && ok_b) {
+        const char *first  = (step_a >= step_b) ? slot_a : slot_b;
+        const char *second = (step_a >= step_b) ? slot_b : slot_a;
+        if (wubu_load(m, first) == 0) return 0;
+        return wubu_load(m, second);
+    }
+    if (ok_a) return wubu_load(m, slot_a);
+    if (ok_b) return wubu_load(m, slot_b);
+    return wubu_load(m, base_path);
 }
 
 int wubu_load(WuBuModel *m, const char *path)

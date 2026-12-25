@@ -1021,6 +1021,10 @@ def _parse_args(argv=None):
                         help="Macro acc_norm drop threshold (percentage points) to flag regression")
     parser.add_argument("--history-jsonl", default=None,
                         help="Append compact eval record to JSONL history file")
+    parser.add_argument("--budget-mb", type=float, default=None,
+                        help="W2500-2280: Max checkpoint footprint in MB (defaults to env WUBU_BUDGET_MB)")
+    parser.add_argument("--target-bpc", type=float, default=None,
+                        help="W2500-2280: Max allowed BPC gate (defaults to env WUBU_TARGET_BPC)")
     return parser.parse_args(argv)
 
 
@@ -1073,6 +1077,41 @@ def main(argv=None):
     delta_vs_prev = _compute_prev_delta(prev_path, metrics, macro_average, args.regression_tol)
     domain_bpc = _eval_domain_bpc(args.bin, args.checkpoint, args.val_domains, args.timeout)
 
+    # W2500-2280: Footprint and BPC budget gate check
+    budget_mb = args.budget_mb
+    if budget_mb is None and os.environ.get("WUBU_BUDGET_MB"):
+        try:
+            budget_mb = float(os.environ["WUBU_BUDGET_MB"])
+        except ValueError:
+            budget_mb = None
+    target_bpc = args.target_bpc
+    if target_bpc is None and os.environ.get("WUBU_TARGET_BPC"):
+        try:
+            target_bpc = float(os.environ["WUBU_TARGET_BPC"])
+        except ValueError:
+            target_bpc = None
+
+    weight_mb = round(os.path.getsize(args.checkpoint) / (1024.0 * 1024.0), 4)
+    overall_bpc = None
+    if domain_bpc:
+        vals = [v["val_bpc"] for v in domain_bpc.values() if isinstance(v, dict) and v.get("val_bpc") is not None]
+        if vals:
+            overall_bpc = round(sum(vals) / len(vals), 4)
+    budget_gate = {
+        "weight_mb": weight_mb,
+        "budget_mb": budget_mb,
+        "overall_bpc": overall_bpc,
+        "target_bpc": target_bpc,
+        "passed": True,
+        "failures": [],
+    }
+    if budget_mb is not None and weight_mb > budget_mb:
+        budget_gate["passed"] = False
+        budget_gate["failures"].append("weight_mb %.4f > budget_mb %.4f" % (weight_mb, budget_mb))
+    if target_bpc is not None and overall_bpc is not None and overall_bpc > target_bpc:
+        budget_gate["passed"] = False
+        budget_gate["failures"].append("overall_bpc %.4f > target_bpc %.4f" % (overall_bpc, target_bpc))
+
     scorecard = {
         "title": TITLE,
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -1082,6 +1121,7 @@ def main(argv=None):
         "macro_average": macro_average,
         "domain_bpc": domain_bpc,
         "delta_vs_prev": delta_vs_prev,
+        "budget_gate": budget_gate,
         "reference_baselines": REFERENCE_BASELINES,
         "reference_sources": REFERENCE_SOURCES,
     }
@@ -1102,6 +1142,15 @@ def main(argv=None):
     except (EvalError, OSError) as exc:
         sys.stderr.write("[scorecard] write failed: %s\n" % exc)
         return 1
+    if budget_mb is not None or target_bpc is not None:
+        status = "PASS" if budget_gate["passed"] else "FAIL"
+        print("Budget gate: %s (weight_mb=%.4f, overall_bpc=%s)" % (
+            status, weight_mb, str(overall_bpc)
+        ))
+        if not budget_gate["passed"]:
+            for msg in budget_gate["failures"]:
+                sys.stderr.write("[scorecard] BUDGET GATE FAIL: %s\n" % msg)
+            return 3
     return 0
 
 

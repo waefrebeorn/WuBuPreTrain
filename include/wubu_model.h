@@ -224,6 +224,8 @@ typedef struct {
     bool           muon_rms_match;   /* Match Muon update RMS to AdamW (0.2*sqrt(max(rows,cols))) */
     uint32_t       mup_base_width;   /* muP base width d_0 for width-ratio LR scaling (0 disables) */
     double         curv_lr_scale;    /* Decoupled LR multiplier for curvature alpha_c (<=0 means 1.0) */
+    size_t         eval_stride;      /* W2500-2252: eval window stride in bytes (0 => default ctx_len) */
+    bool           dual_slot_save;   /* W2500-1752: alternate <base>.a.wubu / <base>.b.wubu on save */
 } WuBuTrainConfig;
 
 typedef struct {
@@ -243,6 +245,8 @@ typedef struct {
     double   curvatures[WUBU_MODEL_MAX_LAYERS];
     double   max_ball_norm2;
     double   last_grad_norm;
+    uint64_t escaped_ball_alarms;    /* W2500-2348: count of max_bn2 > 1.0 alarms */
+    bool     stopped_by_signal;      /* W2500-1769: true if SIGTERM/SIGINT drained loop cleanly */
 } WuBuTrainStats;
 
 typedef struct {
@@ -307,6 +311,47 @@ int wubu_eval_bytes(const WuBuModel *m,
                          int max_seqs,
                          WuBuEvalStats *out);
 
+/* W2500-2252 & W2500-2275: strided / loop-depth-configurable evaluation */
+int wubu_eval_bytes_ex(const WuBuModel *m,
+                       const uint8_t *data,
+                       size_t data_len,
+                       int max_seqs,
+                       size_t eval_stride,
+                       uint32_t active_loops,
+                       WuBuEvalStats *out);
+
+/* W2500-2271: deterministic eval self-check (returns -1 if repeated window diff > 1e-9) */
+int wubu_eval_determinism_check(const WuBuModel *m,
+                                const uint8_t *data,
+                                size_t data_len,
+                                double *out_diff);
+
+/* W2500-2301 & W2500-2304: per-layer curvature probe & collapse detector */
+int  wubu_curvature_probe(const WuBuModel *m, double out_c[WUBU_MODEL_MAX_LAYERS]);
+bool wubu_curvature_collapse_check(const WuBuModel *m,
+                                   double *out_min,
+                                   double *out_max,
+                                   double *out_mean);
+
+/* W2500-2351 & W2500-2375: 8-gram repetition detector & aggregate slop verdict */
+typedef struct {
+    double rep_8gram_ratio;
+    double shannon_entropy;
+    double unigram_kl;
+    double self_bpc;
+    int    slop_score; /* 0..4; >= 2 flags slop */
+} WuBuSlopReport;
+
+double wubu_detect_8gram_rep(const uint8_t *buf, size_t len,
+                             size_t *out_repeated, size_t *out_total);
+int    wubu_slop_verdict(const WuBuModel *m, const uint8_t *buf, size_t len,
+                         WuBuSlopReport *out);
+
+/* W2500-1769: SIGTERM/SIGINT graceful train-loop drain */
+void wubu_install_signal_handlers(void);
+void wubu_request_stop(void);
+bool wubu_stop_requested(void);
+
 int wubu_train(WuBuModel *m,
                     const uint8_t *train_data, size_t train_len,
                     const uint8_t *val_data,   size_t val_len,
@@ -347,9 +392,27 @@ int  wubu_generate(const WuBuModel *m,
                         size_t out_buf_cap,
                         double *out_tok_per_sec);
 
-/* Atomic checkpoint save (writes .tmp then rename()) + FNV-1a checksummed load */
+/* W2500-1751: Journaled pre-rename checkpoint transaction record */
+typedef struct {
+    uint64_t step;
+    uint64_t tokens_seen;
+    uint64_t param_crc;
+    uint64_t opt_crc;
+    uint32_t committed;
+    uint32_t reserved;
+} WuBuJournalRecord;
+
+/* W2500-1753 & W2500-2030: 64-bit FNV-1a config fingerprint */
+uint64_t wubu_config_fingerprint(const WuBuConfig *cfg);
+
+/* Atomic journaled checkpoint save + FNV-1a checksummed load & mmap zero-copy load */
 int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state);
 int wubu_load(WuBuModel *m, const char *path);
+int wubu_load_mmap(WuBuModel *m, const char *path);
+
+/* W2500-1752: Dual-generation checkpoint slot rotation (<base>.a.wubu / <base>.b.wubu) */
+int wubu_save_dual_slot(const WuBuModel *m, const char *base_path, bool include_opt_state);
+int wubu_load_dual_slot(WuBuModel *m, const char *base_path);
 /* Warm-start: initialize with override_cfg (or checkpoint metadata), then copy
  * every matching (name, numel) tensor; newly added tensors stay cleanly initialized. */
 int wubu_load_warm(WuBuModel *m, const char *path,

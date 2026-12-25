@@ -30,6 +30,8 @@ KV_U32 = 1
 KV_F32 = 2
 KV_F64 = 3
 KV_STR = 4
+KV_U64 = 5
+KV_F32_ARR = 6
 
 FNV_OFFSET = 14695981039346656037
 FNV_PRIME = 1099511628211
@@ -126,6 +128,13 @@ def parse_wubu_checkpoint(path: str, load_tensor_data: bool = False) -> dict:
             kv[key] = struct.unpack("<d", vbytes)[0]
         elif vtype == KV_STR:
             kv[key] = vbytes.decode("utf-8", errors="replace")
+        elif vtype == KV_U64 and vlen == 8:
+            u64 = struct.unpack("<Q", vbytes)[0]
+            kv[key] = f"0x{u64:016x}" if key.endswith("_hash") else u64
+        elif vtype == KV_F32_ARR and vlen % 4 == 0:
+            n_f = vlen // 4
+            vals = struct.unpack(f"<{n_f}f", vbytes)
+            kv[key] = [round(v, 5) for v in vals]
         else:
             kv[key] = f"<type={vtype},len={vlen}>"
 
@@ -197,6 +206,24 @@ def parse_wubu_checkpoint(path: str, load_tensor_data: bool = False) -> dict:
             tensor_arrays[tname] = arr
 
     trailing_bytes = payload_len - pos
+    journal_info = None
+    jpath = path + ".journal"
+    if os.path.isfile(jpath):
+        try:
+            with open(jpath, "rb") as jf:
+                jraw = jf.read(40)
+            if len(jraw) == 40:
+                j_step, j_tok, j_pcrc, j_ocrc, j_comm, _ = struct.unpack("<QQQQII", jraw)
+                journal_info = {
+                    "path": jpath,
+                    "step": j_step,
+                    "tokens_seen": j_tok,
+                    "param_crc": f"0x{j_pcrc:016x}",
+                    "opt_crc": f"0x{j_ocrc:016x}",
+                    "committed": bool(j_comm),
+                }
+        except OSError:
+            journal_info = {"path": jpath, "error": "unreadable"}
     return {
         "path": path,
         "file_size": file_size,
@@ -216,6 +243,7 @@ def parse_wubu_checkpoint(path: str, load_tensor_data: bool = False) -> dict:
         "total_nans": total_nans,
         "total_infs": total_infs,
         "healthy": bool(checksum_ok and trailing_bytes == 0 and total_nans == 0 and total_infs == 0 and n_tensors > 0),
+        "journal": journal_info,
         "kv": kv,
         "tensors": tensors,
         "_arrays": tensor_arrays,
