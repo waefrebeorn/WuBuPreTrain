@@ -263,5 +263,149 @@ else
 fi
 rm -f /tmp/wubu_reg_m.json /tmp/wubu_reg_m2.json /tmp/wubu_reg_m3.json /tmp/test_wubu_wave6a_extract_gate.wubuomni /tmp/test_wubu_wave6a_graft_gate.wubuomni
 
+# Gate N: Compile and run ALL C11 test suites under -O2 -Wall -Wextra -Werror with zero warnings
+GATE_N_DIR="/tmp/wubu_reg_gate_n"
+rm -rf "$GATE_N_DIR"
+mkdir -p "$GATE_N_DIR/mod"
+GATE_N_OK=1
+GATE_N_COUNT=0
+GATE_N_EXPECTED="$(find tests -maxdepth 1 -name 'test_*.c' | wc -l | tr -d ' ')"
+for src in src/*.c; do
+  base="$(basename "$src" .c)"
+  case "$base" in main|wubu_main) continue ;; esac
+  if ! gcc -std=c11 -O2 -Wall -Wextra -Werror -Iinclude -D_POSIX_C_SOURCE=200809L \
+       -c "$src" -o "$GATE_N_DIR/mod/$base.o" >"$GATE_N_DIR/compile.log" 2>&1; then
+    echo "Gate N: module compile failed: $src" >&2
+    cat "$GATE_N_DIR/compile.log" >&2
+    GATE_N_OK=0
+    break
+  fi
+  if grep -qi 'warning:' "$GATE_N_DIR/compile.log"; then
+    echo "Gate N: compiler warning in $src" >&2
+    cat "$GATE_N_DIR/compile.log" >&2
+    GATE_N_OK=0
+    break
+  fi
+done
+if [ "$GATE_N_OK" -eq 1 ]; then
+  for tsrc in tests/test_*.c; do
+    tname="$(basename "$tsrc" .c)"
+    tbin="$GATE_N_DIR/$tname"
+    if ! gcc -std=c11 -O2 -Wall -Wextra -Werror -Iinclude -D_POSIX_C_SOURCE=200809L \
+         "$tsrc" "$GATE_N_DIR"/mod/*.o -o "$tbin" -lm -lpthread \
+         >"$GATE_N_DIR/compile.log" 2>&1; then
+      echo "Gate N: test compile failed: $tsrc" >&2
+      cat "$GATE_N_DIR/compile.log" >&2
+      GATE_N_OK=0
+      break
+    fi
+    if grep -qi 'warning:' "$GATE_N_DIR/compile.log"; then
+      echo "Gate N: compiler warning in $tsrc" >&2
+      cat "$GATE_N_DIR/compile.log" >&2
+      GATE_N_OK=0
+      break
+    fi
+    if ! "$tbin" >"$GATE_N_DIR/$tname.log" 2>&1; then
+      echo "Gate N: test FAILED: $tname" >&2
+      tail -n 20 "$GATE_N_DIR/$tname.log" >&2
+      GATE_N_OK=0
+      break
+    fi
+    GATE_N_COUNT=$((GATE_N_COUNT + 1))
+  done
+fi
+if [ "$GATE_N_OK" -eq 1 ] && [ "$GATE_N_EXPECTED" -ge 13 ] && [ "$GATE_N_COUNT" -eq "$GATE_N_EXPECTED" ]; then
+  gate_pass "Gate N: All $GATE_N_COUNT C11 test suites compiled (-O2 -Wall -Wextra -Werror, 0 warnings) and passed"
+else
+  gate_fail "Gate N: Test suite gate failed ($GATE_N_COUNT/$GATE_N_EXPECTED suites passed)"
+fi
+rm -rf "$GATE_N_DIR"
+
+# Gate O: End-to-end wubu_fast training quality gate (200 deterministic steps)
+GATE_O_DIR="/tmp/wubu_reg_gate_o"
+rm -rf "$GATE_O_DIR"
+mkdir -p "$GATE_O_DIR"
+python3 - "$GATE_O_DIR" <<'PYEOF'
+import random, sys
+out = sys.argv[1]
+rng = random.Random(42)
+vocab = ["wubu", "ball", "norm", "curv", "tangent", "layer", "token", "train"]
+lines = [" ".join(rng.choice(vocab) for _ in range(12)) for _ in range(400)]
+with open(out + "/train.txt", "w") as f:
+    f.write("\n".join(lines[:300]))
+with open(out + "/val.txt", "w") as f:
+    f.write("\n".join(lines[300:]))
+PYEOF
+if make -j"$NPROC" wubu-fast >"$GATE_O_DIR/build.log" 2>&1 && \
+   "$FAST_BIN" --train "$GATE_O_DIR/train.txt" --val "$GATE_O_DIR/val.txt" --scale tiny \
+     --steps 200 --batch 4 --workers 2 --seed 42 --save "$GATE_O_DIR/model.wubu" \
+     >"$GATE_O_DIR/train.log" 2>&1 && \
+   "$FAST_BIN" --eval "$GATE_O_DIR/model.wubu" --val "$GATE_O_DIR/val.txt" \
+     >"$GATE_O_DIR/eval.log" 2>&1; then
+  if GATE_O_SUMMARY="$(python3 - "$GATE_O_DIR/train.log" "$GATE_O_DIR/eval.log" <<'PYEOF'
+import math, re, sys
+
+train_txt = open(sys.argv[1], errors="ignore").read()
+eval_txt = open(sys.argv[2], errors="ignore").read()
+
+if re.search(r"(?<![A-Za-z])(?:nan|inf)(?![A-Za-z])", train_txt + "\n" + eval_txt, re.I):
+    print("ERROR: NaN/Inf detected in training transcript", file=sys.stderr)
+    sys.exit(1)
+
+bpcs = [float(m.group(1)) for m in re.finditer(r"\bval\s+[0-9.]+\s*\(\s*([0-9.]+)\s*BPC", train_txt)]
+m_eval = re.search(r"OVERALL val[^\n]*BPC=([0-9.]+)", eval_txt)
+if not bpcs or not m_eval:
+    print("ERROR: could not parse BPC figures", file=sys.stderr)
+    sys.exit(1)
+first_bpc = bpcs[0]
+final_bpc = float(m_eval.group(1))
+drop = first_bpc - final_bpc
+if drop < 0.15:
+    print(f"ERROR: BPC drop {drop:.4f} < 0.15 (first={first_bpc:.4f}, final={final_bpc:.4f})", file=sys.stderr)
+    sys.exit(1)
+
+bn2 = [float(x) for x in re.findall(r"\bbn2=([0-9.]+)", train_txt)]
+bn2 += [float(x) for x in re.findall(r"\bmax_bn2=([0-9.]+)", eval_txt)]
+if not bn2:
+    print("ERROR: could not parse bn2 values", file=sys.stderr)
+    sys.exit(1)
+max_bn2 = max(bn2)
+if max_bn2 >= 0.80:
+    print(f"ERROR: interior ball closure violated: max_bn2={max_bn2:.4f} >= 0.80", file=sys.stderr)
+    sys.exit(1)
+if "escaped-ball" in train_txt or "escaped-ball" in eval_txt:
+    print("ERROR: escaped-ball alarm raised", file=sys.stderr)
+    sys.exit(1)
+
+m_tps = re.search(r"\[WuBu\] Done![^\n]*\(([0-9.]+)\s*tok/s\)", train_txt)
+if not m_tps:
+    m_tps = re.search(r"([0-9.]+)\s*tok/s", train_txt)
+if not m_tps:
+    print("ERROR: no throughput measurement found", file=sys.stderr)
+    sys.exit(1)
+throughput = float(m_tps.group(1))
+if not math.isfinite(throughput) or throughput <= 0.0:
+    print(f"ERROR: invalid throughput {throughput}", file=sys.stderr)
+    sys.exit(1)
+
+if "steps=200" not in train_txt:
+    print("ERROR: training did not complete 200 steps", file=sys.stderr)
+    sys.exit(1)
+
+print(f"200-step training: BPC {first_bpc:.4f} -> {final_bpc:.4f} (drop {drop:.4f} >= 0.15), "
+      f"max_bn2={max_bn2:.4f} < 0.80, throughput={throughput:.1f} tok/s")
+PYEOF
+  )"; then
+    echo "  $GATE_O_SUMMARY"
+    gate_pass "Gate O: $GATE_O_SUMMARY"
+  else
+    gate_fail "Gate O: 200-step training quality validation failed"
+  fi
+else
+  [ -f "$GATE_O_DIR/train.log" ] && tail -n 10 "$GATE_O_DIR/train.log" >&2 || true
+  gate_fail "Gate O: wubu_fast 200-step training/eval run failed"
+fi
+rm -rf "$GATE_O_DIR"
+
 echo "=== Regression Eval Summary: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]

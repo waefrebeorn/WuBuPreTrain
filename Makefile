@@ -22,19 +22,40 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_kvfs_pager.c \
         src/wubu_model.c
 
+TEST_EXTRA_SRCS := src/wubu_ball_moe.c \
+                   src/wubu_ball_ssm.c \
+                   src/wubu_curriculum.c \
+                   src/wubu_hive_mesh.c \
+                   src/wubu_kernels.c \
+                   src/wubu_omni_reason.c \
+                   src/wubu_omni_systems.c \
+                   src/wubu_omni_unify.c \
+                   src/wubu_omni_world.c \
+                   src/wubu_riemann_opt.c
+
+TEST_SUITES := ball_moe ball_ssm curriculum hive_mesh kernels kvfs_pager \
+               omni_reason omni_systems omni_unify omni_world plato_absorb \
+               riemann_opt wubu_pretrain
+TEST_BINS     := $(addprefix test_,$(TEST_SUITES))
+TEST_SAN_BINS := $(addsuffix _san,$(TEST_BINS))
+TEST_OBJS     := $(addprefix obj/std/tests/test_,$(addsuffix .o,$(TEST_SUITES)))
+TEST_SAN_OBJS := $(addprefix obj/san/tests/test_,$(addsuffix .o,$(TEST_SUITES)))
+
 OBJ_STD  := $(patsubst %.c,obj/std/%.o,$(SRCS))
 OBJ_FAST := $(patsubst %.c,obj/fast/%.o,$(SRCS))
 OBJ_SAN  := $(patsubst %.c,obj/san/%.o,$(SRCS))
 OBJ_TSAN := $(patsubst %.c,obj/tsan/%.o,$(SRCS))
+OBJ_TEST_EXTRA     := $(patsubst %.c,obj/std/%.o,$(TEST_EXTRA_SRCS))
+OBJ_TEST_EXTRA_SAN := $(patsubst %.c,obj/san/%.o,$(TEST_EXTRA_SRCS))
 
 DEPS := $(OBJ_STD:.o=.d) $(OBJ_FAST:.o=.d) $(OBJ_SAN:.o=.d) \
+        $(OBJ_TEST_EXTRA:.o=.d) $(OBJ_TEST_EXTRA_SAN:.o=.d) \
         obj/std/src/main.d obj/fast/src/main.d \
         obj/std/src/wubu_main.d obj/fast/src/wubu_main.d \
-        obj/std/tests/test_wubu_pretrain.d obj/san/tests/test_wubu_pretrain.d \
-        obj/std/tests/test_kvfs_pager.d obj/san/tests/test_kvfs_pager.d \
-        obj/std/tests/test_plato_absorb.d obj/san/tests/test_plato_absorb.d
+        $(TEST_OBJS:.o=.d) $(TEST_SAN_OBJS:.o=.d) \
+        obj/tsan/tests/test_wubu_pretrain.d
 
-.PHONY: all fast wubu-model wubu-fast stream test san tsan eval-regress demo bench data corpus clean
+.PHONY: all fast wubu-model wubu-fast stream test test-all san san-all tsan eval-regress demo bench data corpus clean
 
 all: wubu_pretrain wubu test_wubu_pretrain
 
@@ -77,13 +98,7 @@ stream: wubu_fast
 	  | ./wubu_fast --stream-stdin --ring-kb 256 --scale base --steps 500 --batch 16 --workers 4 \
 	    --val data/wubu_val.txt --live-probes --save checkpoints/wubu.wubu --save-opt
 
-test_wubu_pretrain: $(OBJ_STD) obj/std/tests/test_wubu_pretrain.o
-	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
-
-test_kvfs_pager: obj/std/src/wubu_kvfs_pager.o obj/std/tests/test_kvfs_pager.o
-	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
-
-test_plato_absorb: $(OBJ_STD) obj/std/tests/test_plato_absorb.o
+test_%: $(OBJ_STD) $(OBJ_TEST_EXTRA) obj/std/tests/test_%.o
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
 test: test_wubu_pretrain test_kvfs_pager test_plato_absorb
@@ -91,19 +106,25 @@ test: test_wubu_pretrain test_kvfs_pager test_plato_absorb
 	./test_kvfs_pager
 	./test_plato_absorb
 
-test_wubu_pretrain_san: $(OBJ_SAN) obj/san/tests/test_wubu_pretrain.o
-	$(CC) $(SANFLG) $^ -o $@ $(LDFLAGS)
+test-all: $(TEST_BINS)
+	@set -e; for t in $(TEST_BINS); do \
+	  echo "=== running $$t ==="; \
+	  ./$$t; \
+	done
 
-test_kvfs_pager_san: obj/san/src/wubu_kvfs_pager.o obj/san/tests/test_kvfs_pager.o
-	$(CC) $(SANFLG) $^ -o $@ $(LDFLAGS)
-
-test_plato_absorb_san: $(OBJ_SAN) obj/san/tests/test_plato_absorb.o
+test_%_san: $(OBJ_SAN) $(OBJ_TEST_EXTRA_SAN) obj/san/tests/test_%.o
 	$(CC) $(SANFLG) $^ -o $@ $(LDFLAGS)
 
 san: test_wubu_pretrain_san test_kvfs_pager_san test_plato_absorb_san
 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./test_wubu_pretrain_san
 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./test_kvfs_pager_san
 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./test_plato_absorb_san
+
+san-all: $(TEST_SAN_BINS)
+	@set -e; for t in $(TEST_SAN_BINS); do \
+	  echo "=== running $$t ==="; \
+	  ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./$$t; \
+	done
 
 test_wubu_pretrain_tsan: $(OBJ_TSAN) obj/tsan/tests/test_wubu_pretrain.o
 	$(CC) $(TSANFLG) $^ -o $@ $(LDFLAGS)
@@ -128,6 +149,7 @@ bench: wubu_pretrain_fast
 	./wubu_pretrain_fast --bench
 
 clean:
-	rm -rf obj src/*.o tests/*.o wubu_pretrain wubu_pretrain_fast wubu wubu_fast test_wubu_pretrain test_wubu_pretrain_san test_wubu_pretrain_tsan test_kvfs_pager test_kvfs_pager_san test_plato_absorb test_plato_absorb_san *.ckpt
+	rm -rf obj src/*.o tests/*.o wubu_pretrain wubu_pretrain_fast wubu wubu_fast \
+	       $(TEST_BINS) $(TEST_SAN_BINS) test_wubu_pretrain_tsan *.ckpt
 
 -include $(DEPS)
