@@ -7,6 +7,73 @@
 #include <immintrin.h>
 #endif
 
+
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+#include <cpuid.h>
+#endif
+
+WuBuSimdCaps wubu_simd_detect(void)
+{
+    WuBuSimdCaps caps;
+    memset(&caps, 0, sizeof(caps));
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    if (__get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
+        bool osxsave = (ecx & (1u << 27)) != 0u;
+        bool has_fma_hw  = (ecx & (1u << 12)) != 0u;
+        bool has_f16c_hw = (ecx & (1u << 29)) != 0u;
+        if (osxsave) {
+            uint32_t xcr0_lo = 0, xcr0_hi = 0;
+            __asm__ volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
+            (void)xcr0_hi;
+            caps.xcr0_avx    = (xcr0_lo & 0x06u) == 0x06u;
+            caps.xcr0_avx512 = (xcr0_lo & 0xE6u) == 0xE6u;
+        }
+        unsigned int max_leaf = __get_cpuid_max(0, NULL);
+        if (max_leaf >= 7u) {
+            unsigned int eax7 = 0, ebx7 = 0, ecx7 = 0, edx7 = 0;
+            __cpuid_count(7, 0, eax7, ebx7, ecx7, edx7);
+            if (caps.xcr0_avx) {
+                caps.has_avx2 = (ebx7 & (1u << 5)) != 0u;
+                caps.has_fma  = has_fma_hw;
+                caps.has_f16c = has_f16c_hw;
+            }
+            if (caps.xcr0_avx512) {
+                caps.has_avx512f     = (ebx7 & (1u << 16)) != 0u;
+                caps.has_avx512_vnni = (ecx7 & (1u << 11)) != 0u;
+            }
+        }
+    }
+#endif
+    return caps;
+}
+
+const char *wubu_simd_active_kernel(void)
+{
+#if defined(__AVX512F__)
+    return "avx512f_12x32_fma";
+#elif defined(__AVX2__) && defined(__FMA__)
+    return "avx2_4x16_fma";
+#else
+    return "scalar_c11";
+#endif
+}
+
+void *wubu_aligned_alloc(size_t alignment, size_t size)
+{
+    if (alignment < sizeof(void *)) alignment = sizeof(void *);
+    if ((alignment & (alignment - 1u)) != 0u) alignment = 64u;
+    if (size == 0u) size = alignment;
+    void *ptr = NULL;
+    if (posix_memalign(&ptr, alignment, size) != 0) return NULL;
+    return ptr;
+}
+
+void wubu_aligned_free(void *ptr)
+{
+    free(ptr);
+}
+
 static size_t tile_bytes_for(size_t mt, size_t nt, size_t kt, bool use_reg_f16)
 {
     size_t a_bytes = mt * kt * sizeof(float);
@@ -133,25 +200,156 @@ static void transpose_block_f32(const float *src, size_t ld_src,
     }
 }
 
-/* Register-blocked strided GEMM microkernel:
+/* Register-blocked strided GEMM microkernel (W2500-1559, W2500-1505, W2500-1510, W2500-1512, W2500-1553):
  * C[bm x bn] (stride ldc) += A[bm x bk] (stride lda) * B[bk x bn] (stride ldb).
- * Uses AVX-512F 8x32 (16 ZMM accumulators) when available, else AVX2+FMA 4x8, else portable C11. */
+ * Uses AVX-512F 12x32 (24 ZMM accumulators, 4x k-unrolled, B-panel prefetch),
+ * AVX2+FMA 4x16 (8 YMM accumulators, 4x k-unrolled, B-panel prefetch), else portable C11. */
 static void tile_kernel_f32_strided(size_t bm, size_t bn, size_t bk,
-                                    const float *A, size_t lda,
-                                    const float *B, size_t ldb,
-                                    float *C, size_t ldc)
+                                    const float *restrict A, size_t lda,
+                                    const float *restrict B, size_t ldb,
+                                    float *restrict C, size_t ldc)
 {
 #if defined(__AVX512F__)
     size_t i = 0;
-    for (; i + 7u < bm; i += 8u) {
-        const float *a0 = A + (i + 0u) * lda;
-        const float *a1 = A + (i + 1u) * lda;
-        const float *a2 = A + (i + 2u) * lda;
-        const float *a3 = A + (i + 3u) * lda;
-        const float *a4 = A + (i + 4u) * lda;
-        const float *a5 = A + (i + 5u) * lda;
-        const float *a6 = A + (i + 6u) * lda;
-        const float *a7 = A + (i + 7u) * lda;
+    /* 12x32 AVX-512F microkernel: 24 ZMM accumulators + 2 B vectors + broadcasts = 32 ZMMs */
+    for (; i + 11u < bm; i += 12u) {
+        const float *restrict a0  = A + (i +  0u) * lda;
+        const float *restrict a1  = A + (i +  1u) * lda;
+        const float *restrict a2  = A + (i +  2u) * lda;
+        const float *restrict a3  = A + (i +  3u) * lda;
+        const float *restrict a4  = A + (i +  4u) * lda;
+        const float *restrict a5  = A + (i +  5u) * lda;
+        const float *restrict a6  = A + (i +  6u) * lda;
+        const float *restrict a7  = A + (i +  7u) * lda;
+        const float *restrict a8  = A + (i +  8u) * lda;
+        const float *restrict a9  = A + (i +  9u) * lda;
+        const float *restrict a10 = A + (i + 10u) * lda;
+        const float *restrict a11 = A + (i + 11u) * lda;
+        size_t j = 0;
+        for (; j + 31u < bn; j += 32u) {
+            __m512 c00  = _mm512_loadu_ps(&C[(i +  0u) * ldc + j]);
+            __m512 c01  = _mm512_loadu_ps(&C[(i +  0u) * ldc + j + 16u]);
+            __m512 c10  = _mm512_loadu_ps(&C[(i +  1u) * ldc + j]);
+            __m512 c11  = _mm512_loadu_ps(&C[(i +  1u) * ldc + j + 16u]);
+            __m512 c20  = _mm512_loadu_ps(&C[(i +  2u) * ldc + j]);
+            __m512 c21  = _mm512_loadu_ps(&C[(i +  2u) * ldc + j + 16u]);
+            __m512 c30  = _mm512_loadu_ps(&C[(i +  3u) * ldc + j]);
+            __m512 c31  = _mm512_loadu_ps(&C[(i +  3u) * ldc + j + 16u]);
+            __m512 c40  = _mm512_loadu_ps(&C[(i +  4u) * ldc + j]);
+            __m512 c41  = _mm512_loadu_ps(&C[(i +  4u) * ldc + j + 16u]);
+            __m512 c50  = _mm512_loadu_ps(&C[(i +  5u) * ldc + j]);
+            __m512 c51  = _mm512_loadu_ps(&C[(i +  5u) * ldc + j + 16u]);
+            __m512 c60  = _mm512_loadu_ps(&C[(i +  6u) * ldc + j]);
+            __m512 c61  = _mm512_loadu_ps(&C[(i +  6u) * ldc + j + 16u]);
+            __m512 c70  = _mm512_loadu_ps(&C[(i +  7u) * ldc + j]);
+            __m512 c71  = _mm512_loadu_ps(&C[(i +  7u) * ldc + j + 16u]);
+            __m512 c80  = _mm512_loadu_ps(&C[(i +  8u) * ldc + j]);
+            __m512 c81  = _mm512_loadu_ps(&C[(i +  8u) * ldc + j + 16u]);
+            __m512 c90  = _mm512_loadu_ps(&C[(i +  9u) * ldc + j]);
+            __m512 c91  = _mm512_loadu_ps(&C[(i +  9u) * ldc + j + 16u]);
+            __m512 c100 = _mm512_loadu_ps(&C[(i + 10u) * ldc + j]);
+            __m512 c101 = _mm512_loadu_ps(&C[(i + 10u) * ldc + j + 16u]);
+            __m512 c110 = _mm512_loadu_ps(&C[(i + 11u) * ldc + j]);
+            __m512 c111 = _mm512_loadu_ps(&C[(i + 11u) * ldc + j + 16u]);
+
+            #define WUBU_ZMM_12X32_STEP(KK) do { \
+                const float *brow_ = B + (KK) * ldb + j; \
+                __m512 bv0_ = _mm512_loadu_ps(brow_); \
+                __m512 bv1_ = _mm512_loadu_ps(brow_ + 16u); \
+                __m512 av_; \
+                av_ = _mm512_set1_ps(a0[(KK)]);  c00  = _mm512_fmadd_ps(av_, bv0_, c00);  c01  = _mm512_fmadd_ps(av_, bv1_, c01); \
+                av_ = _mm512_set1_ps(a1[(KK)]);  c10  = _mm512_fmadd_ps(av_, bv0_, c10);  c11  = _mm512_fmadd_ps(av_, bv1_, c11); \
+                av_ = _mm512_set1_ps(a2[(KK)]);  c20  = _mm512_fmadd_ps(av_, bv0_, c20);  c21  = _mm512_fmadd_ps(av_, bv1_, c21); \
+                av_ = _mm512_set1_ps(a3[(KK)]);  c30  = _mm512_fmadd_ps(av_, bv0_, c30);  c31  = _mm512_fmadd_ps(av_, bv1_, c31); \
+                av_ = _mm512_set1_ps(a4[(KK)]);  c40  = _mm512_fmadd_ps(av_, bv0_, c40);  c41  = _mm512_fmadd_ps(av_, bv1_, c41); \
+                av_ = _mm512_set1_ps(a5[(KK)]);  c50  = _mm512_fmadd_ps(av_, bv0_, c50);  c51  = _mm512_fmadd_ps(av_, bv1_, c51); \
+                av_ = _mm512_set1_ps(a6[(KK)]);  c60  = _mm512_fmadd_ps(av_, bv0_, c60);  c61  = _mm512_fmadd_ps(av_, bv1_, c61); \
+                av_ = _mm512_set1_ps(a7[(KK)]);  c70  = _mm512_fmadd_ps(av_, bv0_, c70);  c71  = _mm512_fmadd_ps(av_, bv1_, c71); \
+                av_ = _mm512_set1_ps(a8[(KK)]);  c80  = _mm512_fmadd_ps(av_, bv0_, c80);  c81  = _mm512_fmadd_ps(av_, bv1_, c81); \
+                av_ = _mm512_set1_ps(a9[(KK)]);  c90  = _mm512_fmadd_ps(av_, bv0_, c90);  c91  = _mm512_fmadd_ps(av_, bv1_, c91); \
+                av_ = _mm512_set1_ps(a10[(KK)]); c100 = _mm512_fmadd_ps(av_, bv0_, c100); c101 = _mm512_fmadd_ps(av_, bv1_, c101); \
+                av_ = _mm512_set1_ps(a11[(KK)]); c110 = _mm512_fmadd_ps(av_, bv0_, c110); c111 = _mm512_fmadd_ps(av_, bv1_, c111); \
+            } while (0)
+
+            size_t k = 0;
+            for (; k + 3u < bk; k += 4u) {
+                if (k + 8u < bk) {
+                    _mm_prefetch((const char *)(B + (k + 8u) * ldb + j), _MM_HINT_T0);
+                    _mm_prefetch((const char *)(B + (k + 8u) * ldb + j + 16u), _MM_HINT_T0);
+                }
+                WUBU_ZMM_12X32_STEP(k);
+                WUBU_ZMM_12X32_STEP(k + 1u);
+                WUBU_ZMM_12X32_STEP(k + 2u);
+                WUBU_ZMM_12X32_STEP(k + 3u);
+            }
+            for (; k < bk; k++) {
+                WUBU_ZMM_12X32_STEP(k);
+            }
+            #undef WUBU_ZMM_12X32_STEP
+
+            _mm512_storeu_ps(&C[(i +  0u) * ldc + j], c00);  _mm512_storeu_ps(&C[(i +  0u) * ldc + j + 16u], c01);
+            _mm512_storeu_ps(&C[(i +  1u) * ldc + j], c10);  _mm512_storeu_ps(&C[(i +  1u) * ldc + j + 16u], c11);
+            _mm512_storeu_ps(&C[(i +  2u) * ldc + j], c20);  _mm512_storeu_ps(&C[(i +  2u) * ldc + j + 16u], c21);
+            _mm512_storeu_ps(&C[(i +  3u) * ldc + j], c30);  _mm512_storeu_ps(&C[(i +  3u) * ldc + j + 16u], c31);
+            _mm512_storeu_ps(&C[(i +  4u) * ldc + j], c40);  _mm512_storeu_ps(&C[(i +  4u) * ldc + j + 16u], c41);
+            _mm512_storeu_ps(&C[(i +  5u) * ldc + j], c50);  _mm512_storeu_ps(&C[(i +  5u) * ldc + j + 16u], c51);
+            _mm512_storeu_ps(&C[(i +  6u) * ldc + j], c60);  _mm512_storeu_ps(&C[(i +  6u) * ldc + j + 16u], c61);
+            _mm512_storeu_ps(&C[(i +  7u) * ldc + j], c70);  _mm512_storeu_ps(&C[(i +  7u) * ldc + j + 16u], c71);
+            _mm512_storeu_ps(&C[(i +  8u) * ldc + j], c80);  _mm512_storeu_ps(&C[(i +  8u) * ldc + j + 16u], c81);
+            _mm512_storeu_ps(&C[(i +  9u) * ldc + j], c90);  _mm512_storeu_ps(&C[(i +  9u) * ldc + j + 16u], c91);
+            _mm512_storeu_ps(&C[(i + 10u) * ldc + j], c100); _mm512_storeu_ps(&C[(i + 10u) * ldc + j + 16u], c101);
+            _mm512_storeu_ps(&C[(i + 11u) * ldc + j], c110); _mm512_storeu_ps(&C[(i + 11u) * ldc + j + 16u], c111);
+        }
+        for (; j < bn; j += 16u) {
+            size_t rem = bn - j;
+            __mmask16 mask = (rem >= 16u) ? (__mmask16)0xFFFFu : (__mmask16)((1u << rem) - 1u);
+            __m512 c0  = _mm512_maskz_loadu_ps(mask, &C[(i +  0u) * ldc + j]);
+            __m512 c1  = _mm512_maskz_loadu_ps(mask, &C[(i +  1u) * ldc + j]);
+            __m512 c2  = _mm512_maskz_loadu_ps(mask, &C[(i +  2u) * ldc + j]);
+            __m512 c3  = _mm512_maskz_loadu_ps(mask, &C[(i +  3u) * ldc + j]);
+            __m512 c4  = _mm512_maskz_loadu_ps(mask, &C[(i +  4u) * ldc + j]);
+            __m512 c5  = _mm512_maskz_loadu_ps(mask, &C[(i +  5u) * ldc + j]);
+            __m512 c6  = _mm512_maskz_loadu_ps(mask, &C[(i +  6u) * ldc + j]);
+            __m512 c7  = _mm512_maskz_loadu_ps(mask, &C[(i +  7u) * ldc + j]);
+            __m512 c8  = _mm512_maskz_loadu_ps(mask, &C[(i +  8u) * ldc + j]);
+            __m512 c9  = _mm512_maskz_loadu_ps(mask, &C[(i +  9u) * ldc + j]);
+            __m512 c10 = _mm512_maskz_loadu_ps(mask, &C[(i + 10u) * ldc + j]);
+            __m512 c11 = _mm512_maskz_loadu_ps(mask, &C[(i + 11u) * ldc + j]);
+            for (size_t k = 0; k < bk; k++) {
+                __m512 bv = _mm512_maskz_loadu_ps(mask, B + k * ldb + j);
+                c0  = _mm512_fmadd_ps(_mm512_set1_ps(a0[k]),  bv, c0);
+                c1  = _mm512_fmadd_ps(_mm512_set1_ps(a1[k]),  bv, c1);
+                c2  = _mm512_fmadd_ps(_mm512_set1_ps(a2[k]),  bv, c2);
+                c3  = _mm512_fmadd_ps(_mm512_set1_ps(a3[k]),  bv, c3);
+                c4  = _mm512_fmadd_ps(_mm512_set1_ps(a4[k]),  bv, c4);
+                c5  = _mm512_fmadd_ps(_mm512_set1_ps(a5[k]),  bv, c5);
+                c6  = _mm512_fmadd_ps(_mm512_set1_ps(a6[k]),  bv, c6);
+                c7  = _mm512_fmadd_ps(_mm512_set1_ps(a7[k]),  bv, c7);
+                c8  = _mm512_fmadd_ps(_mm512_set1_ps(a8[k]),  bv, c8);
+                c9  = _mm512_fmadd_ps(_mm512_set1_ps(a9[k]),  bv, c9);
+                c10 = _mm512_fmadd_ps(_mm512_set1_ps(a10[k]), bv, c10);
+                c11 = _mm512_fmadd_ps(_mm512_set1_ps(a11[k]), bv, c11);
+            }
+            _mm512_mask_storeu_ps(&C[(i +  0u) * ldc + j], mask, c0);
+            _mm512_mask_storeu_ps(&C[(i +  1u) * ldc + j], mask, c1);
+            _mm512_mask_storeu_ps(&C[(i +  2u) * ldc + j], mask, c2);
+            _mm512_mask_storeu_ps(&C[(i +  3u) * ldc + j], mask, c3);
+            _mm512_mask_storeu_ps(&C[(i +  4u) * ldc + j], mask, c4);
+            _mm512_mask_storeu_ps(&C[(i +  5u) * ldc + j], mask, c5);
+            _mm512_mask_storeu_ps(&C[(i +  6u) * ldc + j], mask, c6);
+            _mm512_mask_storeu_ps(&C[(i +  7u) * ldc + j], mask, c7);
+            _mm512_mask_storeu_ps(&C[(i +  8u) * ldc + j], mask, c8);
+            _mm512_mask_storeu_ps(&C[(i +  9u) * ldc + j], mask, c9);
+            _mm512_mask_storeu_ps(&C[(i + 10u) * ldc + j], mask, c10);
+            _mm512_mask_storeu_ps(&C[(i + 11u) * ldc + j], mask, c11);
+        }
+    }
+    /* Remaining rows in 4-row AVX-512F strips */
+    for (; i + 3u < bm; i += 4u) {
+        const float *restrict a0 = A + (i + 0u) * lda;
+        const float *restrict a1 = A + (i + 1u) * lda;
+        const float *restrict a2 = A + (i + 2u) * lda;
+        const float *restrict a3 = A + (i + 3u) * lda;
         size_t j = 0;
         for (; j + 31u < bn; j += 32u) {
             __m512 c00 = _mm512_loadu_ps(&C[(i + 0u) * ldc + j]);
@@ -162,14 +360,6 @@ static void tile_kernel_f32_strided(size_t bm, size_t bn, size_t bk,
             __m512 c21 = _mm512_loadu_ps(&C[(i + 2u) * ldc + j + 16u]);
             __m512 c30 = _mm512_loadu_ps(&C[(i + 3u) * ldc + j]);
             __m512 c31 = _mm512_loadu_ps(&C[(i + 3u) * ldc + j + 16u]);
-            __m512 c40 = _mm512_loadu_ps(&C[(i + 4u) * ldc + j]);
-            __m512 c41 = _mm512_loadu_ps(&C[(i + 4u) * ldc + j + 16u]);
-            __m512 c50 = _mm512_loadu_ps(&C[(i + 5u) * ldc + j]);
-            __m512 c51 = _mm512_loadu_ps(&C[(i + 5u) * ldc + j + 16u]);
-            __m512 c60 = _mm512_loadu_ps(&C[(i + 6u) * ldc + j]);
-            __m512 c61 = _mm512_loadu_ps(&C[(i + 6u) * ldc + j + 16u]);
-            __m512 c70 = _mm512_loadu_ps(&C[(i + 7u) * ldc + j]);
-            __m512 c71 = _mm512_loadu_ps(&C[(i + 7u) * ldc + j + 16u]);
             for (size_t k = 0; k < bk; k++) {
                 const float *brow = B + k * ldb + j;
                 __m512 bv0 = _mm512_loadu_ps(brow);
@@ -179,82 +369,34 @@ static void tile_kernel_f32_strided(size_t bm, size_t bn, size_t bk,
                 av = _mm512_set1_ps(a1[k]); c10 = _mm512_fmadd_ps(av, bv0, c10); c11 = _mm512_fmadd_ps(av, bv1, c11);
                 av = _mm512_set1_ps(a2[k]); c20 = _mm512_fmadd_ps(av, bv0, c20); c21 = _mm512_fmadd_ps(av, bv1, c21);
                 av = _mm512_set1_ps(a3[k]); c30 = _mm512_fmadd_ps(av, bv0, c30); c31 = _mm512_fmadd_ps(av, bv1, c31);
-                av = _mm512_set1_ps(a4[k]); c40 = _mm512_fmadd_ps(av, bv0, c40); c41 = _mm512_fmadd_ps(av, bv1, c41);
-                av = _mm512_set1_ps(a5[k]); c50 = _mm512_fmadd_ps(av, bv0, c50); c51 = _mm512_fmadd_ps(av, bv1, c51);
-                av = _mm512_set1_ps(a6[k]); c60 = _mm512_fmadd_ps(av, bv0, c60); c61 = _mm512_fmadd_ps(av, bv1, c61);
-                av = _mm512_set1_ps(a7[k]); c70 = _mm512_fmadd_ps(av, bv0, c70); c71 = _mm512_fmadd_ps(av, bv1, c71);
             }
             _mm512_storeu_ps(&C[(i + 0u) * ldc + j], c00); _mm512_storeu_ps(&C[(i + 0u) * ldc + j + 16u], c01);
             _mm512_storeu_ps(&C[(i + 1u) * ldc + j], c10); _mm512_storeu_ps(&C[(i + 1u) * ldc + j + 16u], c11);
             _mm512_storeu_ps(&C[(i + 2u) * ldc + j], c20); _mm512_storeu_ps(&C[(i + 2u) * ldc + j + 16u], c21);
             _mm512_storeu_ps(&C[(i + 3u) * ldc + j], c30); _mm512_storeu_ps(&C[(i + 3u) * ldc + j + 16u], c31);
-            _mm512_storeu_ps(&C[(i + 4u) * ldc + j], c40); _mm512_storeu_ps(&C[(i + 4u) * ldc + j + 16u], c41);
-            _mm512_storeu_ps(&C[(i + 5u) * ldc + j], c50); _mm512_storeu_ps(&C[(i + 5u) * ldc + j + 16u], c51);
-            _mm512_storeu_ps(&C[(i + 6u) * ldc + j], c60); _mm512_storeu_ps(&C[(i + 6u) * ldc + j + 16u], c61);
-            _mm512_storeu_ps(&C[(i + 7u) * ldc + j], c70); _mm512_storeu_ps(&C[(i + 7u) * ldc + j + 16u], c71);
         }
-        for (; j + 15u < bn; j += 16u) {
-            __m512 c0 = _mm512_loadu_ps(&C[(i + 0u) * ldc + j]);
-            __m512 c1 = _mm512_loadu_ps(&C[(i + 1u) * ldc + j]);
-            __m512 c2 = _mm512_loadu_ps(&C[(i + 2u) * ldc + j]);
-            __m512 c3 = _mm512_loadu_ps(&C[(i + 3u) * ldc + j]);
-            __m512 c4 = _mm512_loadu_ps(&C[(i + 4u) * ldc + j]);
-            __m512 c5 = _mm512_loadu_ps(&C[(i + 5u) * ldc + j]);
-            __m512 c6 = _mm512_loadu_ps(&C[(i + 6u) * ldc + j]);
-            __m512 c7 = _mm512_loadu_ps(&C[(i + 7u) * ldc + j]);
-            for (size_t k = 0; k < bk; k++) {
-                __m512 bv = _mm512_loadu_ps(B + k * ldb + j);
-                c0 = _mm512_fmadd_ps(_mm512_set1_ps(a0[k]), bv, c0);
-                c1 = _mm512_fmadd_ps(_mm512_set1_ps(a1[k]), bv, c1);
-                c2 = _mm512_fmadd_ps(_mm512_set1_ps(a2[k]), bv, c2);
-                c3 = _mm512_fmadd_ps(_mm512_set1_ps(a3[k]), bv, c3);
-                c4 = _mm512_fmadd_ps(_mm512_set1_ps(a4[k]), bv, c4);
-                c5 = _mm512_fmadd_ps(_mm512_set1_ps(a5[k]), bv, c5);
-                c6 = _mm512_fmadd_ps(_mm512_set1_ps(a6[k]), bv, c6);
-                c7 = _mm512_fmadd_ps(_mm512_set1_ps(a7[k]), bv, c7);
-            }
-            _mm512_storeu_ps(&C[(i + 0u) * ldc + j], c0);
-            _mm512_storeu_ps(&C[(i + 1u) * ldc + j], c1);
-            _mm512_storeu_ps(&C[(i + 2u) * ldc + j], c2);
-            _mm512_storeu_ps(&C[(i + 3u) * ldc + j], c3);
-            _mm512_storeu_ps(&C[(i + 4u) * ldc + j], c4);
-            _mm512_storeu_ps(&C[(i + 5u) * ldc + j], c5);
-            _mm512_storeu_ps(&C[(i + 6u) * ldc + j], c6);
-            _mm512_storeu_ps(&C[(i + 7u) * ldc + j], c7);
-        }
-        if (j < bn) {
-            __mmask16 mask = (__mmask16)((1u << (bn - j)) - 1u);
+        for (; j < bn; j += 16u) {
+            size_t rem = bn - j;
+            __mmask16 mask = (rem >= 16u) ? (__mmask16)0xFFFFu : (__mmask16)((1u << rem) - 1u);
             __m512 c0 = _mm512_maskz_loadu_ps(mask, &C[(i + 0u) * ldc + j]);
             __m512 c1 = _mm512_maskz_loadu_ps(mask, &C[(i + 1u) * ldc + j]);
             __m512 c2 = _mm512_maskz_loadu_ps(mask, &C[(i + 2u) * ldc + j]);
             __m512 c3 = _mm512_maskz_loadu_ps(mask, &C[(i + 3u) * ldc + j]);
-            __m512 c4 = _mm512_maskz_loadu_ps(mask, &C[(i + 4u) * ldc + j]);
-            __m512 c5 = _mm512_maskz_loadu_ps(mask, &C[(i + 5u) * ldc + j]);
-            __m512 c6 = _mm512_maskz_loadu_ps(mask, &C[(i + 6u) * ldc + j]);
-            __m512 c7 = _mm512_maskz_loadu_ps(mask, &C[(i + 7u) * ldc + j]);
             for (size_t k = 0; k < bk; k++) {
                 __m512 bv = _mm512_maskz_loadu_ps(mask, B + k * ldb + j);
                 c0 = _mm512_fmadd_ps(_mm512_set1_ps(a0[k]), bv, c0);
                 c1 = _mm512_fmadd_ps(_mm512_set1_ps(a1[k]), bv, c1);
                 c2 = _mm512_fmadd_ps(_mm512_set1_ps(a2[k]), bv, c2);
                 c3 = _mm512_fmadd_ps(_mm512_set1_ps(a3[k]), bv, c3);
-                c4 = _mm512_fmadd_ps(_mm512_set1_ps(a4[k]), bv, c4);
-                c5 = _mm512_fmadd_ps(_mm512_set1_ps(a5[k]), bv, c5);
-                c6 = _mm512_fmadd_ps(_mm512_set1_ps(a6[k]), bv, c6);
-                c7 = _mm512_fmadd_ps(_mm512_set1_ps(a7[k]), bv, c7);
             }
             _mm512_mask_storeu_ps(&C[(i + 0u) * ldc + j], mask, c0);
             _mm512_mask_storeu_ps(&C[(i + 1u) * ldc + j], mask, c1);
             _mm512_mask_storeu_ps(&C[(i + 2u) * ldc + j], mask, c2);
             _mm512_mask_storeu_ps(&C[(i + 3u) * ldc + j], mask, c3);
-            _mm512_mask_storeu_ps(&C[(i + 4u) * ldc + j], mask, c4);
-            _mm512_mask_storeu_ps(&C[(i + 5u) * ldc + j], mask, c5);
-            _mm512_mask_storeu_ps(&C[(i + 6u) * ldc + j], mask, c6);
-            _mm512_mask_storeu_ps(&C[(i + 7u) * ldc + j], mask, c7);
         }
     }
     for (; i < bm; i++) {
-        const float *ai = A + i * lda;
+        const float *restrict ai = A + i * lda;
         size_t j = 0;
         for (; j + 15u < bn; j += 16u) {
             __m512 c0 = _mm512_loadu_ps(&C[i * ldc + j]);
@@ -275,7 +417,46 @@ static void tile_kernel_f32_strided(size_t bm, size_t bn, size_t bk,
 #elif defined(__AVX2__) && defined(__FMA__)
     size_t i = 0;
     for (; i + 3u < bm; i += 4u) {
+        const float *restrict a0 = A + (i + 0u) * lda;
+        const float *restrict a1 = A + (i + 1u) * lda;
+        const float *restrict a2 = A + (i + 2u) * lda;
+        const float *restrict a3 = A + (i + 3u) * lda;
         size_t j = 0;
+        /* 4x16 AVX2+FMA microkernel (8 YMM accumulators, 4x k-unrolled, B-panel prefetch) */
+        for (; j + 15u < bn; j += 16u) {
+            __m256 c00 = _mm256_loadu_ps(&C[(i + 0u) * ldc + j]);
+            __m256 c01 = _mm256_loadu_ps(&C[(i + 0u) * ldc + j + 8u]);
+            __m256 c10 = _mm256_loadu_ps(&C[(i + 1u) * ldc + j]);
+            __m256 c11 = _mm256_loadu_ps(&C[(i + 1u) * ldc + j + 8u]);
+            __m256 c20 = _mm256_loadu_ps(&C[(i + 2u) * ldc + j]);
+            __m256 c21 = _mm256_loadu_ps(&C[(i + 2u) * ldc + j + 8u]);
+            __m256 c30 = _mm256_loadu_ps(&C[(i + 3u) * ldc + j]);
+            __m256 c31 = _mm256_loadu_ps(&C[(i + 3u) * ldc + j + 8u]);
+            #define WUBU_YMM_4X16_STEP(KK) do { \
+                const float *brow_ = B + (KK) * ldb + j; \
+                __m256 bv0_ = _mm256_loadu_ps(brow_); \
+                __m256 bv1_ = _mm256_loadu_ps(brow_ + 8u); \
+                __m256 av_; \
+                av_ = _mm256_broadcast_ss(&a0[(KK)]); c00 = _mm256_fmadd_ps(av_, bv0_, c00); c01 = _mm256_fmadd_ps(av_, bv1_, c01); \
+                av_ = _mm256_broadcast_ss(&a1[(KK)]); c10 = _mm256_fmadd_ps(av_, bv0_, c10); c11 = _mm256_fmadd_ps(av_, bv1_, c11); \
+                av_ = _mm256_broadcast_ss(&a2[(KK)]); c20 = _mm256_fmadd_ps(av_, bv0_, c20); c21 = _mm256_fmadd_ps(av_, bv1_, c21); \
+                av_ = _mm256_broadcast_ss(&a3[(KK)]); c30 = _mm256_fmadd_ps(av_, bv0_, c30); c31 = _mm256_fmadd_ps(av_, bv1_, c31); \
+            } while (0)
+            size_t k = 0;
+            for (; k + 3u < bk; k += 4u) {
+                if (k + 8u < bk) _mm_prefetch((const char *)(B + (k + 8u) * ldb + j), _MM_HINT_T0);
+                WUBU_YMM_4X16_STEP(k);
+                WUBU_YMM_4X16_STEP(k + 1u);
+                WUBU_YMM_4X16_STEP(k + 2u);
+                WUBU_YMM_4X16_STEP(k + 3u);
+            }
+            for (; k < bk; k++) { WUBU_YMM_4X16_STEP(k); }
+            #undef WUBU_YMM_4X16_STEP
+            _mm256_storeu_ps(&C[(i + 0u) * ldc + j], c00); _mm256_storeu_ps(&C[(i + 0u) * ldc + j + 8u], c01);
+            _mm256_storeu_ps(&C[(i + 1u) * ldc + j], c10); _mm256_storeu_ps(&C[(i + 1u) * ldc + j + 8u], c11);
+            _mm256_storeu_ps(&C[(i + 2u) * ldc + j], c20); _mm256_storeu_ps(&C[(i + 2u) * ldc + j + 8u], c21);
+            _mm256_storeu_ps(&C[(i + 3u) * ldc + j], c30); _mm256_storeu_ps(&C[(i + 3u) * ldc + j + 8u], c31);
+        }
         for (; j + 7u < bn; j += 8u) {
             __m256 c0 = _mm256_loadu_ps(&C[(i + 0u) * ldc + j]);
             __m256 c1 = _mm256_loadu_ps(&C[(i + 1u) * ldc + j]);
@@ -283,10 +464,10 @@ static void tile_kernel_f32_strided(size_t bm, size_t bn, size_t bk,
             __m256 c3 = _mm256_loadu_ps(&C[(i + 3u) * ldc + j]);
             for (size_t k = 0; k < bk; k++) {
                 __m256 bv = _mm256_loadu_ps(&B[k * ldb + j]);
-                c0 = _mm256_fmadd_ps(_mm256_broadcast_ss(&A[(i + 0u) * lda + k]), bv, c0);
-                c1 = _mm256_fmadd_ps(_mm256_broadcast_ss(&A[(i + 1u) * lda + k]), bv, c1);
-                c2 = _mm256_fmadd_ps(_mm256_broadcast_ss(&A[(i + 2u) * lda + k]), bv, c2);
-                c3 = _mm256_fmadd_ps(_mm256_broadcast_ss(&A[(i + 3u) * lda + k]), bv, c3);
+                c0 = _mm256_fmadd_ps(_mm256_broadcast_ss(&a0[k]), bv, c0);
+                c1 = _mm256_fmadd_ps(_mm256_broadcast_ss(&a1[k]), bv, c1);
+                c2 = _mm256_fmadd_ps(_mm256_broadcast_ss(&a2[k]), bv, c2);
+                c3 = _mm256_fmadd_ps(_mm256_broadcast_ss(&a3[k]), bv, c3);
             }
             _mm256_storeu_ps(&C[(i + 0u) * ldc + j], c0);
             _mm256_storeu_ps(&C[(i + 1u) * ldc + j], c1);
@@ -298,10 +479,8 @@ static void tile_kernel_f32_strided(size_t bm, size_t bn, size_t bk,
             float s2 = C[(i + 2u) * ldc + j], s3 = C[(i + 3u) * ldc + j];
             for (size_t k = 0; k < bk; k++) {
                 float bkj = B[k * ldb + j];
-                s0 += A[(i + 0u) * lda + k] * bkj;
-                s1 += A[(i + 1u) * lda + k] * bkj;
-                s2 += A[(i + 2u) * lda + k] * bkj;
-                s3 += A[(i + 3u) * lda + k] * bkj;
+                s0 += a0[k] * bkj; s1 += a1[k] * bkj;
+                s2 += a2[k] * bkj; s3 += a3[k] * bkj;
             }
             C[(i + 0u) * ldc + j] = s0; C[(i + 1u) * ldc + j] = s1;
             C[(i + 2u) * ldc + j] = s2; C[(i + 3u) * ldc + j] = s3;
@@ -324,11 +503,11 @@ static void tile_kernel_f32_strided(size_t bm, size_t bn, size_t bk,
     }
 #else
     for (size_t i = 0; i < bm; i++) {
-        const float *arow = &A[i * lda];
-        float *crow = &C[i * ldc];
+        const float *restrict arow = &A[i * lda];
+        float *restrict crow = &C[i * ldc];
         for (size_t k = 0; k < bk; k++) {
             float aik = arow[k];
-            const float *brow = &B[k * ldb];
+            const float *restrict brow = &B[k * ldb];
             size_t j = 0;
             for (; j + 3u < bn; j += 4u) {
                 crow[j + 0u] += aik * brow[j + 0u];
@@ -341,7 +520,6 @@ static void tile_kernel_f32_strided(size_t bm, size_t bn, size_t bk,
     }
 #endif
 }
-
 typedef struct {
     size_t M, N, K;
     size_t mt, nt, kt;

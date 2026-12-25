@@ -2,6 +2,9 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__F16C__) || defined(__AVX2__) || defined(__AVX512F__) || defined(__AVX512VNNI__)
+#include <immintrin.h>
+#endif
 
 uint32_t wubu_f32_bits_from_f16(uint16_t h)
 {
@@ -65,17 +68,25 @@ uint16_t wubu_f16_from_f32_bits(uint32_t f)
 
 float wubu_f16_to_f32(uint16_t h)
 {
+#if defined(__F16C__)
+    return _cvtsh_ss(h);
+#else
     uint32_t bits = wubu_f32_bits_from_f16(h);
     float out;
     memcpy(&out, &bits, sizeof(out));
     return out;
+#endif
 }
 
 uint16_t wubu_f32_to_f16(float x)
 {
+#if defined(__F16C__)
+    return _cvtss_sh(x, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+#else
     uint32_t bits;
     memcpy(&bits, &x, sizeof(bits));
     return wubu_f16_from_f32_bits(bits);
+#endif
 }
 
 uint64_t wubu_reg_pack4_f16(const float in[4])
@@ -167,6 +178,18 @@ void wubu_reg_unpack8_i8(uint64_t reg, float scale, float out[8])
 
 float wubu_reg_dot8_i8(uint64_t a_reg, float a_scale, uint64_t b_reg, float b_scale)
 {
+#if defined(__AVX2__)
+    __m128i va = _mm_cvtsi64_si128((long long)a_reg);
+    __m128i vb = _mm_cvtsi64_si128((long long)b_reg);
+    __m128i va16 = _mm_cvtepi8_epi16(va);
+    __m128i vb16 = _mm_cvtepi8_epi16(vb);
+    __m128i prod = _mm_madd_epi16(va16, vb16);
+    __m128i hi   = _mm_unpackhi_epi64(prod, prod);
+    __m128i sum2 = _mm_add_epi32(prod, hi);
+    __m128i sum1 = _mm_add_epi32(sum2, _mm_shuffle_epi32(sum2, 1));
+    int32_t idot = _mm_cvtsi128_si32(sum1);
+    return (float)idot * (a_scale * b_scale);
+#else
     int32_t idot = 0;
     for (int i = 0; i < 8; i++) {
         int8_t qa = (int8_t)(uint8_t)((a_reg >> (i * 8)) & 0xFFu);
@@ -174,6 +197,7 @@ float wubu_reg_dot8_i8(uint64_t a_reg, float a_scale, uint64_t b_reg, float b_sc
         idot += (int32_t)qa * (int32_t)qb;
     }
     return (float)idot * (a_scale * b_scale);
+#endif
 }
 
 uint64_t wubu_reg_pack8_u8_asym(const float in[8], float *out_scale, float *out_min)
@@ -234,6 +258,38 @@ void wubu_packed_f16_destroy(WuBuPackedMatrixF16 *pm)
 void wubu_packed_f16_matvec(const WuBuPackedMatrixF16 *pm, const float *x, float *y)
 {
     if (!pm || !pm->regs || !x || !y) return;
+#if defined(__F16C__) && defined(__AVX2__) && defined(__FMA__)
+    const size_t cols = pm->cols;
+    for (size_t r = 0; r < pm->rows; r++) {
+        const uint16_t *w16 = (const uint16_t *)&pm->regs[r * pm->regs_per_row];
+        __m256 acc0 = _mm256_setzero_ps();
+        __m256 acc1 = _mm256_setzero_ps();
+        size_t c = 0;
+        for (; c + 15u < cols; c += 16u) {
+            __m128i h0 = _mm_loadu_si128((const __m128i *)(w16 + c));
+            __m128i h1 = _mm_loadu_si128((const __m128i *)(w16 + c + 8u));
+            __m256  f0 = _mm256_cvtph_ps(h0);
+            __m256  f1 = _mm256_cvtph_ps(h1);
+            acc0 = _mm256_fmadd_ps(f0, _mm256_loadu_ps(x + c), acc0);
+            acc1 = _mm256_fmadd_ps(f1, _mm256_loadu_ps(x + c + 8u), acc1);
+        }
+        for (; c + 7u < cols; c += 8u) {
+            __m128i h0 = _mm_loadu_si128((const __m128i *)(w16 + c));
+            acc0 = _mm256_fmadd_ps(_mm256_cvtph_ps(h0), _mm256_loadu_ps(x + c), acc0);
+        }
+        acc0 = _mm256_add_ps(acc0, acc1);
+        __m128 lo = _mm256_castps256_ps128(acc0);
+        __m128 hi = _mm256_extractf128_ps(acc0, 1);
+        __m128 s4 = _mm_add_ps(lo, hi);
+        __m128 s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+        __m128 s1 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1));
+        float sum = _mm_cvtss_f32(s1);
+        for (; c < cols; c++) {
+            sum += _cvtsh_ss(w16[c]) * x[c];
+        }
+        y[r] = sum;
+    }
+#else
     uint64_t stack_x[128];
     uint64_t *x_regs = (pm->regs_per_row <= 128u)
         ? stack_x
@@ -244,6 +300,74 @@ void wubu_packed_f16_matvec(const WuBuPackedMatrixF16 *pm, const float *x, float
         y[r] = wubu_reg_dot_f16(&pm->regs[r * pm->regs_per_row], x_regs, pm->cols);
     }
     if (x_regs != stack_x) free(x_regs);
+#endif
+}
+
+void wubu_int8_matvec_simd(const int8_t *W, const float *w_scales,
+                           const int8_t *x, float x_scale,
+                           float *y, size_t rows, size_t cols)
+{
+    if (!W || !x || !y || rows == 0u || cols == 0u) return;
+#if defined(__AVX512VNNI__) && defined(__AVX512F__) && defined(__AVX512BW__)
+    /* Pre-shift x to unsigned u = x + 128 so vpdpbusd(u, w) = sum((x+128)*w) = sum(x*w) + 128*sum(w). */
+    const __m512i v128  = _mm512_set1_epi8((char)128);
+    const __m512i vones = _mm512_set1_epi8(1);
+    for (size_t r = 0; r < rows; r++) {
+        const int8_t *wrow = W + r * cols;
+        __m512i acc_dot  = _mm512_setzero_si512();
+        __m512i acc_wsum = _mm512_setzero_si512();
+        size_t k = 0;
+        for (; k + 63u < cols; k += 64u) {
+            __m512i vx = _mm512_loadu_si512((const void *)(x + k));
+            __m512i vw = _mm512_loadu_si512((const void *)(wrow + k));
+            __m512i ux = _mm512_xor_si512(vx, v128); /* x + 128 mod 256 -> uint8 in [0,255] */
+            acc_dot  = _mm512_dpbusd_epi32(acc_dot, ux, vw);
+            acc_wsum = _mm512_dpbusd_epi32(acc_wsum, vones, vw);
+        }
+        int32_t idot = _mm512_reduce_add_epi32(acc_dot) - 128 * _mm512_reduce_add_epi32(acc_wsum);
+        for (; k < cols; k++) {
+            idot += (int32_t)wrow[k] * (int32_t)x[k];
+        }
+        float ws = w_scales ? w_scales[r] : 1.0f;
+        y[r] = (float)idot * (ws * x_scale);
+    }
+#elif defined(__AVX2__)
+    const __m256i vones = _mm256_set1_epi16(1);
+    for (size_t r = 0; r < rows; r++) {
+        const int8_t *wrow = W + r * cols;
+        __m256i acc = _mm256_setzero_si256();
+        size_t k = 0;
+        for (; k + 31u < cols; k += 32u) {
+            __m256i vx  = _mm256_loadu_si256((const __m256i *)(x + k));
+            __m256i vw  = _mm256_loadu_si256((const __m256i *)(wrow + k));
+            __m256i ax  = _mm256_sign_epi8(vx, vx); /* |x| as uint8 (note -128 saturates if present; safe for [-127,127]) */
+            __m256i sw  = _mm256_sign_epi8(vw, vx);
+            __m256i p16 = _mm256_maddubs_epi16(ax, sw);
+            acc = _mm256_add_epi32(acc, _mm256_madd_epi16(p16, vones));
+        }
+        __m128i lo = _mm256_castsi256_si128(acc);
+        __m128i hi = _mm256_extracti128_si256(acc, 1);
+        __m128i s4 = _mm_add_epi32(lo, hi);
+        __m128i s2 = _mm_add_epi32(s4, _mm_unpackhi_epi64(s4, s4));
+        __m128i s1 = _mm_add_epi32(s2, _mm_shuffle_epi32(s2, 1));
+        int32_t idot = _mm_cvtsi128_si32(s1);
+        for (; k < cols; k++) {
+            idot += (int32_t)wrow[k] * (int32_t)x[k];
+        }
+        float ws = w_scales ? w_scales[r] : 1.0f;
+        y[r] = (float)idot * (ws * x_scale);
+    }
+#else
+    for (size_t r = 0; r < rows; r++) {
+        const int8_t *wrow = W + r * cols;
+        int32_t idot = 0;
+        for (size_t k = 0; k < cols; k++) {
+            idot += (int32_t)wrow[k] * (int32_t)x[k];
+        }
+        float ws = w_scales ? w_scales[r] : 1.0f;
+        y[r] = (float)idot * (ws * x_scale);
+    }
+#endif
 }
 
 WuBuRegisterStacking wubu_register_stacking_cost(size_t n_elems)

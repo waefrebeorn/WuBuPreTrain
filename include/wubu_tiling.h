@@ -73,4 +73,23 @@ typedef struct {
 
 WuBuNestLevel wubu_tiling_nest_level(WuBuTilingCtx *ctx);
 
+
+/* Runtime CPUID + xgetbv OS-state SIMD capability detection (W2500-1575, W2500-1581). */
+typedef struct {
+    bool has_avx2;
+    bool has_fma;
+    bool has_f16c;
+    bool has_avx512f;
+    bool has_avx512_vnni;
+    bool xcr0_avx;
+    bool xcr0_avx512;
+} WuBuSimdCaps;
+
+WuBuSimdCaps wubu_simd_detect(void);
+const char  *wubu_simd_active_kernel(void);
+
+/* 64B-aligned allocator helpers for SIMD-friendly buffers (W2500-1622). */
+void *wubu_aligned_alloc(size_t alignment, size_t size);
+void  wubu_aligned_free(void *ptr);
+
 #endif /* WUBU_TILING_H */

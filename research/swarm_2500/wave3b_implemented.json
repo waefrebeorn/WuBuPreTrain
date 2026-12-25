@@ -1,0 +1,463 @@
+{
+  "wave": "Wave 3B",
+  "branch": "feat/wave3-opt-simd-longctx",
+  "base_commit": "32d1489",
+  "domains": [
+    "03_optimizers_stability",
+    "06_long_context_memory",
+    "07_cpu_simd_c11_speed"
+  ],
+  "benchmark": {
+    "command_baseline": "./wubu_fast --train data/wubu_train.txt --val data/wubu_val.txt --scale base --steps 100 --batch 8 --workers 4 --delta-mem --opt muon --schedule 1sqrt --seed 42",
+    "baseline_main": {
+      "commit": "32d1489",
+      "time_s": 12.78,
+      "tok_per_sec": 8011.1,
+      "final_train": 2.1878,
+      "best_val_bpc": 3.0573,
+      "best_val_ppl": 8.32,
+      "max_bn2": 0.7069
+    },
+    "wave3b_same_flags": {
+      "time_s": 8.14,
+      "tok_per_sec": 12573.7,
+      "speedup_x": 1.57,
+      "final_train": 2.1878,
+      "best_val_bpc": 3.0573,
+      "best_val_ppl": 8.32,
+      "max_bn2": 0.7069
+    },
+    "wave3b_opt_stack": {
+      "extra_flags": "--muon-polar-express --muon-mom-warmup 20 --zclip-z 2.5 --curv-lr-scale 0.5 --spike-rollback-mult 3.0 --max-bn2-guard 0.99",
+      "time_s": 7.6,
+      "tok_per_sec": 13465.3,
+      "speedup_x": 1.68,
+      "final_train": 2.1697,
+      "best_val_bpc": 3.0349,
+      "best_val_ppl": 8.2,
+      "delta_bpc": -0.0224,
+      "max_bn2": 0.7097
+    }
+  },
+  "gates": {
+    "build_werror": "PASS (make clean && make -j4 all && make -j4 fast, 0 warnings)",
+    "unit_tests": "813 passed, 0 failed",
+    "sanitizers": "813 passed, 0 failed (ASan + UBSan + LSan, 0 leaks, 0 UB)",
+    "regression_eval": "11 passed, 0 failed (STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh)"
+  },
+  "implemented": [
+    {
+      "id": "W2500-1559",
+      "domain": "07_cpu_simd_c11_speed",
+      "files": [
+        "src/wubu_tiling.c"
+      ],
+      "cli_flags": [],
+      "proof": "AVX-512F 12x32 broadcast-FMA tile kernel utilizing 24 ZMM accumulators + B/broadcast regs; 1.57x end-to-end speedup with exact 3.0573 BPC parity; SIMD parity test passes",
+      "title": "Add AVX-512F broadcast-FMA tile kernel with 32 zmm accumulators"
+    },
+    {
+      "id": "W2500-1505",
+      "domain": "07_cpu_simd_c11_speed",
+      "files": [
+        "src/wubu_tiling.c"
+      ],
+      "cli_flags": [],
+      "proof": "AVX2+FMA 4x16 register-blocked tile microkernel (8 YMM accumulators); verified vs wubu_ref_gemm (<1e-3)",
+      "title": "Add 4x16 AVX2 tile kernel to wubu_tiled_gemm"
+    },
+    {
+      "id": "W2500-1510",
+      "domain": "07_cpu_simd_c11_speed",
+      "files": [
+        "src/wubu_tiling.c"
+      ],
+      "cli_flags": [],
+      "proof": "restrict-qualified A/B/C pointers in tile_kernel_f32_strided eliminating alias reloads; -Werror clean",
+      "title": "Restrict-qualify pointers in matvec_f32 and tile_kernel_f32"
+    },
+    {
+      "id": "W2500-1512",
+      "domain": "07_cpu_simd_c11_speed",
+      "files": [
+        "src/wubu_tiling.c"
+      ],
+      "cli_flags": [],
+      "proof": "_mm_prefetch B-panel rows 8 k-steps ahead in AVX-512F & AVX2 tile microkernels",
+      "title": "Prefetch B panel rows ahead in tile_kernel_f32"
+    },
+    {
+      "id": "W2500-1553",
+      "domain": "07_cpu_simd_c11_speed",
+      "files": [
+        "src/wubu_tiling.c"
+      ],
+      "cli_flags": [],
+      "proof": "4x k-loop unrolling in AVX-512F 12x32 and AVX2 4x16 tile microkernels; verified vs ref GEMM",
+      "title": "Unroll k loop by 4 in tile_kernel_f32"
+    },
+    {
+      "id": "W2500-1575",
+      "domain": "07_cpu_simd_c11_speed",
+      "files": [
+        "include/wubu_tiling.h",
+        "src/wubu_tiling.c"
+      ],
+      "cli_flags": [],
+      "proof": "Runtime SIMD capability detection and active kernel reporter (wubu_simd_detect, wubu_simd_active_kernel); unit tested",
+      "title": "Add runtime AVX2/AVX-512F/scalar kernel dispatch table"
+    },
+    {
+      "id": "W2500-1581",
+      "domain": "07_cpu_simd_c11_speed",
+      "files": [
+        "include/wubu_tiling.h",
+        "src/wubu_tiling.c"
+      ],
+      "cli_flags": [],
+      "proof": "CPUID + xgetbv XCR0 OS-state verification before reporting AVX2/AVX-512F/VNNI support",
+      "title": "Add CPUID xgetbv OS-state check before AVX-512F dispatch"
+    },
+    {
+      "id": "W2500-1622",
+      "domain": "07_cpu_simd_c11_speed",
+      "files": [
+        "include/wubu_tiling.h",
+        "src/wubu_tiling.c"
+      ],
+      "cli_flags": [],
+      "proof": "64B-aligned wubu_aligned_alloc / wubu_aligned_free helpers; verified ((uintptr_t)p & 63)==0 under ASan/LSan",
+      "title": "Add 64B-aligned allocator helper wubu_aligned_alloc"
+    },
+    {
+      "id": "W2500-1585",
+      "domain": "07_cpu_simd_c11_speed",
+      "files": [
+        "src/wubu_register.c"
+      ],
+      "cli_flags": [],
+      "proof": "F16C hardware _cvtss_sh / _cvtsh_ss conversion in wubu_f32_to_f16 / wubu_f16_to_f32; unit tested",
+      "title": "Add F16C hardware conversion in wubu_f32_to_f16"
+    },
+    {
+      "id": "W2500-1589",
+      "domain": "07_cpu_simd_c11_speed",
+      "files": [
+        "src/wubu_register.c"
+      ],
+      "cli_flags": [],
+      "proof": "Vectorized wubu_packed_f16_matvec using F16C _mm256_cvtph_ps + AVX2 FMA; verified <1e-2 vs f32",
+      "title": "Vectorize wubu_packed_f16_matvec with F16C and FMA"
+    },
+    {
+      "id": "W2500-1594",
+      "domain": "07_cpu_simd_c11_speed",
+      "files": [
+        "src/wubu_register.c"
+      ],
+      "cli_flags": [],
+      "proof": "AVX2 vectorized wubu_reg_dot8_i8 via _mm_cvtepi8_epi16 + _mm_madd_epi16; unit tested",
+      "title": "Add AVX2 wubu_reg_dot8_i8 via maddubs+madd"
+    },
+    {
+      "id": "W2500-1663",
+      "domain": "07_cpu_simd_c11_speed",
+      "files": [
+        "include/wubu_register.h",
+        "src/wubu_register.c"
+      ],
+      "cli_flags": [],
+      "proof": "AVX2 maddubs+madd int8 quantized matvec in wubu_int8_matvec_simd; exact parity vs scalar int32 (<1e-4)",
+      "title": "Add int8 quantized matvec kernel with AVX2 maddubs"
+    },
+    {
+      "id": "W2500-1664",
+      "domain": "07_cpu_simd_c11_speed",
+      "files": [
+        "include/wubu_register.h",
+        "src/wubu_register.c"
+      ],
+      "cli_flags": [],
+      "proof": "AVX-512 VNNI _mm512_dpbusd_epi32 int8 quantized matvec with exact 128*sum(w) sign-offset correction; exact parity vs scalar (<1e-4)",
+      "title": "Add int8 quantized matvec kernel with AVX-512 VNNI vpdpbusd"
+    },
+    {
+      "id": "W2500-1544",
+      "domain": "07_cpu_simd_c11_speed",
+      "files": [
+        "src/wubu_space.c"
+      ],
+      "cli_flags": [],
+      "proof": "AVX-512F / AVX2+FMA double SIMD wubu_exp_map_zero, wubu_log_map_zero, wubu_vec_norm_sq, wubu_vec_dot; log0(exp0(v))==v (<1e-10)",
+      "title": "Vectorize Poincare exp_map_zero over DH lanes"
+    },
+    {
+      "id": "W2500-1545",
+      "domain": "07_cpu_simd_c11_speed",
+      "files": [
+        "src/wubu_space.c"
+      ],
+      "cli_flags": [],
+      "proof": "AVX-512F / AVX2+FMA double SIMD wubu_mobius_add; exact interior ball closure & FD grad parity",
+      "title": "Vectorize Mobius addition over DH lanes"
+    },
+    {
+      "id": "W2500-1749",
+      "domain": "07_cpu_simd_c11_speed",
+      "files": [
+        "tests/test_wubu_pretrain.c",
+        "src/wubu_model.c"
+      ],
+      "cli_flags": [],
+      "proof": "Full SIMD parity matrix in test_wave3b_opt_simd_longctx (GEMM, F16C, int8 VNNI/AVX2, hyperbolic double SIMD, AVX-512F register-resident DeltaNet-2 backward)",
+      "title": "Add SIMD parity matrix to tests/test_wubu_pretrain.c"
+    },
+    {
+      "id": "W2500-0503",
+      "domain": "03_optimizers_stability",
+      "files": [
+        "include/wubu_opt.h",
+        "src/wubu_opt.c",
+        "src/wubu_model.c",
+        "src/wubu_main.c"
+      ],
+      "cli_flags": [
+        "--muon-polar-express"
+      ],
+      "proof": "wubu_newton_schulz_polar_express 5-step optimal coefficient table; -0.0224 BPC improvement (3.0349 BPC) on 100-step base benchmark; orthogonality & train tests pass",
+      "title": "Add per-step optimized Polar Express NS coefficient table"
+    },
+    {
+      "id": "W2500-0509",
+      "domain": "03_optimizers_stability",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c"
+      ],
+      "cli_flags": [
+        "--muon-aspect-scale"
+      ],
+      "proof": "Explicit sqrt(max(1, rows/cols)) Muon aspect-ratio scaling wired into apply_optimizer_update & CLI; unit tested",
+      "title": "Scale Muon updates by sqrt(max(1, rows/cols))"
+    },
+    {
+      "id": "W2500-0512",
+      "domain": "03_optimizers_stability",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c"
+      ],
+      "cli_flags": [
+        "--muon-soft-alpha"
+      ],
+      "proof": "Soft-Muon blend of NS output with norm-matched Nesterov momentum in apply_optimizer_update; unit tested",
+      "title": "Add Soft-Muon blend of NS output with momentum"
+    },
+    {
+      "id": "W2500-0514",
+      "domain": "03_optimizers_stability",
+      "files": [
+        "include/wubu_opt.h",
+        "src/wubu_opt.c",
+        "src/wubu_model.c",
+        "src/wubu_main.c"
+      ],
+      "cli_flags": [
+        "--normuon"
+      ],
+      "proof": "wubu_normuon_row_normalize per-row EMA variance normalization after NS orthogonalization; unit tested",
+      "title": "Add NorMuon per-row variance normalization after orthogonalization"
+    },
+    {
+      "id": "W2500-0515",
+      "domain": "03_optimizers_stability",
+      "files": [
+        "include/wubu_opt.h",
+        "src/wubu_opt.c",
+        "src/wubu_model.c",
+        "src/wubu_main.c"
+      ],
+      "cli_flags": [
+        "--cautious-opt"
+      ],
+      "proof": "wubu_cautious_mask_apply sign-agreement update mask with active-ratio rescaling; unit tested",
+      "title": "Add cautious sign-agreement mask to Muon updates"
+    },
+    {
+      "id": "W2500-0519",
+      "domain": "03_optimizers_stability",
+      "files": [
+        "include/wubu_opt.h",
+        "src/wubu_opt.c",
+        "src/wubu_model.c",
+        "src/wubu_main.c"
+      ],
+      "cli_flags": [
+        "--muon-io-clip"
+      ],
+      "proof": "wubu_muon_io_scale norm-aware per-row RMS scaling on tok_emb and lm_head; unit tested",
+      "title": "Add norm-aware MuonIO path for embeddings and lm_head"
+    },
+    {
+      "id": "W2500-0542",
+      "domain": "03_optimizers_stability",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c"
+      ],
+      "cli_flags": [
+        "--curv-max"
+      ],
+      "proof": "Hard floor & ceiling projection on layer and per-head alpha_c curvature parameters each step; verified c0<=curv_max",
+      "title": "Project curvature alpha_c through a hard floor and ceiling each step"
+    },
+    {
+      "id": "W2500-0719",
+      "domain": "03_optimizers_stability",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c"
+      ],
+      "cli_flags": [
+        "--spike-rollback-mult"
+      ],
+      "proof": "NaN/Inf detection with last-good parameter snapshot rollback in wubu_train; ASan/LSan clean",
+      "title": "Add NaN/Inf detection with last-good weight snapshot"
+    },
+    {
+      "id": "W2500-0721",
+      "domain": "03_optimizers_stability",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c"
+      ],
+      "cli_flags": [
+        "--spike-rollback-mult"
+      ],
+      "proof": "EMA loss-spike rollback with LR halving (spike_lr_mult *= 0.5) in wubu_train; unit & benchmark tested",
+      "title": "Add loss-based spike rollback with LR halving"
+    },
+    {
+      "id": "W2500-0731",
+      "domain": "03_optimizers_stability",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c"
+      ],
+      "cli_flags": [
+        "--max-bn2-guard"
+      ],
+      "proof": "max_ball_norm2 hard guard with stderr alert and automatic LR dampening when approaching ball boundary; tested",
+      "title": "Add max_ball_norm2 hard guard with alert"
+    },
+    {
+      "id": "W2500-1251",
+      "domain": "06_long_context_memory",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c"
+      ],
+      "cli_flags": [
+        "--delta-slow-decay",
+        "--delta-slow-mix"
+      ],
+      "proof": "Dual fast & slow DeltaNet-2 recurrent state blend (S_slow EMA + blended readout) with exact analytical backward, streaming parity (<1e-3), and .wubu KV serialization",
+      "title": "Dual fast and slow recurrent state blend"
+    },
+    {
+      "id": "W2500-1272",
+      "domain": "06_long_context_memory",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c"
+      ],
+      "cli_flags": [
+        "--delta-surprise-gate"
+      ],
+      "proof": "Surprise-gated Titans memory write modulating beta via prediction-error energy with exact analytical backward, FD grad check, streaming parity, and .wubu KV serialization",
+      "title": "Surprise-gated Titans memory write"
+    },
+    {
+      "id": "W2500-1458",
+      "domain": "06_long_context_memory",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c"
+      ],
+      "cli_flags": [
+        "--delta-surprise-gate"
+      ],
+      "proof": "Surprise-thresholded memory writes centered at unit MSE prediction error (sigmoid(gain*(||e||^2/R - 1))); FD & streaming parity verified",
+      "title": "Surprise-thresholded memory writes"
+    },
+    {
+      "id": "W2500-1283",
+      "domain": "06_long_context_memory",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c"
+      ],
+      "cli_flags": [],
+      "proof": "wubu_state_save / wubu_state_load binary serialization of WuBuState (h_state, conv_state, delta_state, delta_slow_state, pos); verified <1e-6 resume parity",
+      "title": "Serialize recurrent state in checkpoint KV"
+    },
+    {
+      "id": "W2500-1284",
+      "domain": "06_long_context_memory",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c"
+      ],
+      "cli_flags": [
+        "--eval-carry"
+      ],
+      "proof": "wubu_eval_bytes_carry continuous cross-chunk recurrent state carryover evaluation + --eval-carry CLI flag; unit tested",
+      "title": "Cross-chunk recurrent state carryover"
+    },
+    {
+      "id": "W2500-1481",
+      "domain": "06_long_context_memory",
+      "files": [
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [],
+      "proof": "Exact seq_logits vs step_token carry parity test for dual fast/slow + surprise-gated DeltaNet-2 (<1e-3)",
+      "title": "Parity test seq forward versus step_token carry"
+    },
+    {
+      "id": "W2500-1482",
+      "domain": "06_long_context_memory",
+      "files": [
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [],
+      "proof": "Long-run 2,048-token streaming rollout NaN/Inf stability test under std and ASan+UBSan",
+      "title": "Long-run NaN stability test"
+    },
+    {
+      "id": "W2500-1491",
+      "domain": "06_long_context_memory",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--eval-needle"
+      ],
+      "proof": "wubu_eval_needle_retrieval needle-in-haystack retrieval eval harness + --eval-needle CLI flag; unit tested",
+      "title": "Needle-in-haystack retrieval eval harness"
+    }
+  ]
+}

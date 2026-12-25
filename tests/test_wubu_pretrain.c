@@ -2920,6 +2920,291 @@ static void test_wave3c_data_hive_ckpt_eval(void)
     CHECK(gen_bounds_ok == 1, "W2500-2406 wubu_generate buffer bounds fuzz (cap 0..128, zero overflow, NUL-terminated)");
 
     wubu_free(&m);
+/* ============================================================================
+ * Wave 3B: SIMD Parity Matrix, Optimizer Refinements, & Long-Context Memory
+ * ============================================================================ */
+static void test_wave3b_opt_simd_longctx(void)
+{
+    printf("\n=== Wave 3B: SIMD Parity Matrix, Optimizers & Long-Context Memory ===\n");
+
+    /* 1. Runtime CPUID + xgetbv SIMD detection & active kernel (W2500-1575, W2500-1581) */
+    WuBuSimdCaps caps = wubu_simd_detect();
+    const char *kname = wubu_simd_active_kernel();
+    CHECK(kname != NULL && strlen(kname) > 0u, "SIMD active kernel reported (%s)", kname ? kname : "null");
+    (void)caps;
+
+    /* 2. 64B-aligned allocator (W2500-1622) */
+    void *aptr = wubu_aligned_alloc(64u, 4096u);
+    CHECK(aptr != NULL && (((uintptr_t)aptr & 63u) == 0u), "wubu_aligned_alloc returns 64B-aligned memory");
+    wubu_aligned_free(aptr);
+
+    /* 3. SIMD GEMM parity across odd & wide shapes (W2500-1559, W2500-1505, W2500-1510, W2500-1512, W2500-1553, W2500-1749) */
+    {
+        const size_t shapes[2][3] = { {25u, 51u, 37u}, {36u, 64u, 48u} };
+        for (int s = 0; s < 2; s++) {
+            size_t M = shapes[s][0], N = shapes[s][1], K = shapes[s][2];
+            float *A = (float *)wubu_aligned_alloc(64u, M * K * sizeof(float));
+            float *B = (float *)wubu_aligned_alloc(64u, K * N * sizeof(float));
+            float *C1 = (float *)calloc(M * N, sizeof(float));
+            float *C2 = (float *)calloc(M * N, sizeof(float));
+            for (size_t i = 0; i < M * K; i++) A[i] = sinf((float)(i + 1u) * 0.13f);
+            for (size_t i = 0; i < K * N; i++) B[i] = cosf((float)(i + 3u) * 0.07f);
+            WuBuTileConfig cfg;
+            memset(&cfg, 0, sizeof(cfg));
+            cfg.max_scratch_bytes = 48u * 1024u;
+            cfg.order = WUBU_TILE_Z_ORDER;
+            CHECK(wubu_tiled_gemm(M, N, K, A, false, B, false, C1, false, &cfg, NULL) == 0,
+                  "SIMD tiled GEMM shape %d ok", s);
+            wubu_ref_gemm(M, N, K, A, false, B, false, C2, false);
+            float max_d = 0.0f;
+            for (size_t i = 0; i < M * N; i++) {
+                float d = fabsf(C1[i] - C2[i]);
+                if (d > max_d) max_d = d;
+            }
+            CHECK(max_d < 1e-3f, "SIMD tiled GEMM vs ref parity shape %d (max_diff=%.6f)", s, max_d);
+            wubu_aligned_free(A); wubu_aligned_free(B); free(C1); free(C2);
+        }
+    }
+
+    /* 4. F16C conversion + F16C+FMA packed matvec parity (W2500-1585, W2500-1589) */
+    {
+        const size_t R = 19u, C = 35u;
+        float W[19u * 35u], x[35u], y_f16[19u], y_ref[19u];
+        for (size_t i = 0; i < R * C; i++) W[i] = 0.25f * sinf((float)i * 0.19f);
+        for (size_t j = 0; j < C; j++) x[j] = 0.5f * cosf((float)j * 0.23f);
+        WuBuPackedMatrixF16 pm;
+        CHECK(wubu_packed_f16_init(&pm, W, R, C) == 0, "F16C packed matrix init ok");
+        wubu_packed_f16_matvec(&pm, x, y_f16);
+        float max_d = 0.0f;
+        for (size_t r = 0; r < R; r++) {
+            float acc = 0.0f;
+            for (size_t c = 0; c < C; c++) acc += W[r * C + c] * x[c];
+            y_ref[r] = acc;
+            float d = fabsf(y_f16[r] - y_ref[r]);
+            if (d > max_d) max_d = d;
+        }
+        CHECK(max_d < 1e-2f, "F16C packed matvec parity vs f32 (max_diff=%.5f)", max_d);
+        wubu_packed_f16_destroy(&pm);
+    }
+
+    /* 5. Int8 dot8 + AVX-512 VNNI / AVX2 int8 matvec parity (W2500-1594, W2500-1663, W2500-1664) */
+    {
+        const size_t R = 17u, C = 131u;
+        int8_t W[17u * 131u], x[131u];
+        float ws[17u], y_simd[17u];
+        for (size_t i = 0; i < R * C; i++) W[i] = (int8_t)(((int)(i * 37u) % 251) - 125);
+        for (size_t j = 0; j < C; j++) x[j] = (int8_t)(((int)(j * 19u) % 251) - 125);
+        for (size_t r = 0; r < R; r++) ws[r] = 0.01f * (float)(r + 1u);
+        wubu_int8_matvec_simd(W, ws, x, 0.02f, y_simd, R, C);
+        float max_d = 0.0f;
+        for (size_t r = 0; r < R; r++) {
+            int32_t idot = 0;
+            for (size_t k = 0; k < C; k++) idot += (int32_t)W[r * C + k] * (int32_t)x[k];
+            float y_ref = (float)idot * ws[r] * 0.02f;
+            float d = fabsf(y_simd[r] - y_ref);
+            if (d > max_d) max_d = d;
+        }
+        CHECK(max_d < 1e-4f, "Int8 SIMD matvec exact parity vs scalar (max_diff=%.6f)", max_d);
+    }
+
+    /* 6. Hyperbolic double SIMD parity (W2500-1544, W2500-1545) */
+    {
+        const size_t D = 19u;
+        double v[19u], u[19u], ex[19u], lg[19u], mob[19u];
+        for (size_t i = 0; i < D; i++) {
+            v[i] = 0.08 * sin((double)i * 0.4 + 0.2);
+            u[i] = 0.05 * cos((double)i * 0.3 - 0.1);
+        }
+        wubu_exp_map_zero(0.35, v, ex, D);
+        wubu_log_map_zero(0.35, ex, lg, D);
+        wubu_mobius_add(0.35, u, ex, mob, D);
+        double max_d = 0.0;
+        for (size_t i = 0; i < D; i++) {
+            double d = fabs(lg[i] - v[i]);
+            if (d > max_d) max_d = d;
+        }
+        CHECK(max_d < 1e-10, "Hyperbolic SIMD log0(exp0(v)) == v (max_diff=%.2e)", max_d);
+        CHECK(wubu_ball_contains(0.35, mob, D), "Hyperbolic SIMD mobius_add stays inside Poincare ball");
+    }
+
+    /* 7. Optimizer primitives: Polar Express NS, Cautious mask, NorMuon, MuonIO (W2500-0503/0514/0515/0519) */
+    {
+        float G[8u * 12u];
+        double gr[8u * 12u];
+        for (size_t r = 0; r < 8u; r++) {
+            for (size_t c2 = 0; c2 < 12u; c2++) {
+                size_t i = r * 12u + c2;
+                G[i] = ((r == c2) ? 1.5f : 0.0f) + 0.25f * sinf((float)(r * 7u + c2 * 13u + 1u));
+                gr[i] = (double)cosf((float)(i + 2u) * 0.27f);
+            }
+        }
+        CHECK(wubu_newton_schulz_polar_express(G, 8u, 12u, 5, 1e-7) == 0, "Polar Express NS ok");
+        /* Check G * G^T ~ I_8 */
+        double err_orth = 0.0;
+        for (size_t r = 0; r < 8u; r++) {
+            for (size_t c2 = 0; c2 < 8u; c2++) {
+                double dot = 0.0;
+                for (size_t k = 0; k < 12u; k++) dot += (double)G[r * 12u + k] * (double)G[c2 * 12u + k];
+                double tgt = (r == c2) ? 1.0 : 0.0;
+                err_orth += (dot - tgt) * (dot - tgt);
+            }
+        }
+        CHECK(sqrt(err_orth) < 0.8, "Polar Express NS near-orthogonal (frob_err=%.4f)", sqrt(err_orth));
+
+        float row_var[8u] = {0};
+        wubu_normuon_row_normalize(G, row_var, 8u, 12u, 0.95, 1e-8);
+        CHECK(isfinite(row_var[0]) && row_var[0] > 0.0f, "NorMuon row variance updated");
+
+        double frac = wubu_cautious_mask_apply(G, gr, 96u);
+        CHECK(frac > 0.0 && frac <= 1.0, "Cautious mask surviving fraction in (0,1] (%.3f)", frac);
+
+        float io[4u * 8u];
+        for (size_t i = 0; i < 32u; i++) io[i] = 2.5f;
+        wubu_muon_io_scale(io, 4u, 8u, 0.5);
+        double row_rms = 0.0;
+        for (size_t k = 0; k < 8u; k++) row_rms += (double)io[k] * (double)io[k];
+        row_rms = sqrt(row_rms / 8.0);
+        CHECK(row_rms <= 0.501, "MuonIO row RMS capped <= 0.5 (%.4f)", row_rms);
+    }
+
+    /* 8. Full Wave 3B optimizer stack training + curvature ceiling + rollback + bn2 guard */
+    {
+        WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
+        cfg.d_model = 32u; cfg.n_heads = 4u; cfg.d_ff = 64u; cfg.ctx_len = 16u;
+        cfg.delta_mem = 1u;
+        cfg.delta_slow_decay = 0.95f;
+        cfg.delta_slow_mix   = 0.25f;
+        cfg.delta_surprise_gate = 1.2f;
+        WuBuModel m;
+        CHECK(wubu_init(&m, &cfg, 1337ULL) == 0, "Wave 3B model init ok");
+
+        /* Finite-difference gradient check on dual slow state + surprise-gated DeltaNet-2 */
+        const uint8_t seq[17] = "WuBu3B-DeltaSlow!";
+        double *ga = (double *)calloc(m.n_params, sizeof(double));
+        double bn2 = 0.0;
+        double base_loss = wubu_seq_forward_backward(&m, seq, 16u, ga, &bn2);
+        CHECK(isfinite(base_loss) && bn2 < 1.0, "Dual slow + surprise fwd/bwd finite (loss=%.4f, bn2=%.4f)", base_loss, bn2);
+
+        const size_t base_l = m.off_layers;
+        const size_t check_idxs[4] = {
+            base_l + m.lo_delta_wk + 3u,
+            base_l + m.lo_delta_wa + 2u,
+            base_l + m.lo_delta_wb + 1u,
+            base_l + m.lo_delta_wo + 5u
+        };
+        const double eps_fd = 1e-3;
+        double max_rel = 0.0;
+        for (int ci = 0; ci < 4; ci++) {
+            size_t idx = check_idxs[ci];
+            float orig = m.params[idx];
+            m.params[idx] = (float)((double)orig + eps_fd);
+            double lp = wubu_seq_forward_backward(&m, seq, 16u, NULL, NULL);
+            m.params[idx] = (float)((double)orig - eps_fd);
+            double lm = wubu_seq_forward_backward(&m, seq, 16u, NULL, NULL);
+            m.params[idx] = orig;
+            double fd = (lp - lm) / (2.0 * eps_fd);
+            double an = ga[idx];
+            double denom = fabs(fd) + fabs(an) + 5e-4;
+            double rel = fabs(fd - an) / denom;
+            if (rel > max_rel) max_rel = rel;
+        }
+        CHECK(max_rel < 5e-2, "Dual slow + surprise DeltaNet-2 FD grad check (max_rel=%.5f)", max_rel);
+        free(ga);
+
+        /* Exact seq_logits vs step_token parity (W2500-1481) */
+        float seq_log[WUBU_MODEL_VOCAB], step_log[WUBU_MODEL_VOCAB];
+        CHECK(wubu_seq_logits(&m, seq, 16u, 1u, seq_log) == 0, "seq_logits ok");
+        WuBuState st;
+        CHECK(wubu_state_init(&st, &m.cfg) == 0, "state_init ok");
+        for (size_t t = 0; t < 16u; t++) wubu_step_token(&m, &st, seq[t], step_log);
+        float max_p = 0.0f;
+        for (size_t v = 0; v < WUBU_MODEL_VOCAB; v++) {
+            float d = fabsf(seq_log[v] - step_log[v]);
+            if (d > max_p) max_p = d;
+        }
+        CHECK(max_p < 1e-3f, "Dual slow + surprise seq_logits vs step_token parity (max_diff=%.6f)", max_p);
+
+        /* State serialization round-trip parity (W2500-1283) */
+        const char *st_path = "/tmp/test_wubu_wave3b.state";
+        CHECK(wubu_state_save(&st, st_path) == 0, "wubu_state_save ok");
+        WuBuState st2;
+        CHECK(wubu_state_init(&st2, &m.cfg) == 0, "state_init 2 ok");
+        CHECK(wubu_state_load(&st2, st_path) == 0, "wubu_state_load ok");
+        float l1[WUBU_MODEL_VOCAB], l2[WUBU_MODEL_VOCAB];
+        wubu_step_token(&m, &st, (uint8_t)'X', l1);
+        wubu_step_token(&m, &st2, (uint8_t)'X', l2);
+        float max_sd = 0.0f;
+        for (size_t v = 0; v < WUBU_MODEL_VOCAB; v++) {
+            float d = fabsf(l1[v] - l2[v]);
+            if (d > max_sd) max_sd = d;
+        }
+        CHECK(max_sd < 1e-6f, "wubu_state_save/load exact resume parity (max_diff=%.7f)", max_sd);
+        remove(st_path);
+        wubu_state_free(&st2);
+
+        /* Long-run 2048-token streaming NaN stability test (W2500-1482) */
+        wubu_state_reset(&st);
+        bool all_finite = true;
+        for (size_t t = 0; t < 2048u; t++) {
+            wubu_step_token(&m, &st, (uint8_t)('A' + (t % 26u)), l1);
+            if (!isfinite(l1[0]) || !isfinite(l1[127]) || !isfinite(l1[255])) {
+                all_finite = false;
+                break;
+            }
+        }
+        CHECK(all_finite, "Long-run 2048-token streaming rollout has 0 NaNs/Infs");
+        wubu_state_free(&st);
+
+        /* KV checkpoint round-trip for delta_slow_decay, delta_slow_mix, delta_surprise_gate */
+        const char *ck_path = "/tmp/test_wubu_wave3b_cfg.wubu";
+        CHECK(wubu_save(&m, ck_path, false) == 0, "Wave 3B cfg save ok");
+        WuBuModel m2;
+        CHECK(wubu_load(&m2, ck_path) == 0, "Wave 3B cfg load ok");
+        CHECK(fabsf(m2.cfg.delta_slow_decay - 0.95f) < 1e-6f &&
+              fabsf(m2.cfg.delta_slow_mix   - 0.25f) < 1e-6f &&
+              fabsf(m2.cfg.delta_surprise_gate - 1.2f) < 1e-6f,
+              "Wave 3B long-context KV fields round-trip ok");
+        remove(ck_path);
+        wubu_free(&m2);
+
+        /* Train 10 steps with full Wave 3B optimizer stack + eval_carry + eval_needle */
+        uint8_t corpus[512];
+        for (size_t i = 0; i < sizeof(corpus); i++) corpus[i] = (uint8_t)('a' + (i % 13u));
+        WuBuTrainConfig tc;
+        memset(&tc, 0, sizeof(tc));
+        tc.steps = 10; tc.batch_size = 4; tc.num_workers = 2;
+        tc.lr_max = 3e-3; tc.lr_min = 3e-4; tc.warmup_steps = 2;
+        tc.grad_clip = 1.0; tc.hclip_riem = 5.0; tc.seed = 42ULL;
+        tc.opt_type = WUBU_OPT_MUON;
+        tc.lr_schedule = WUBU_LR_ONE_MINUS_SQRT;
+        tc.warmup_frac = 0.2; tc.decay_frac = 0.3; tc.min_lr_ratio = 0.1;
+        tc.muon_polar_express = true;
+        tc.cautious_opt = true;
+        tc.normuon = true;
+        tc.muon_soft_alpha = 0.15;
+        tc.muon_aspect_scale = true;
+        tc.muon_io_clip = 0.8;
+        tc.curv_max = 1.5;
+        tc.spike_rollback_mult = 3.0;
+        tc.max_bn2_guard = 0.99;
+        WuBuTrainStats ts;
+        CHECK(wubu_train(&m, corpus, sizeof(corpus), corpus, sizeof(corpus), &tc, &ts) == 0,
+              "Wave 3B full optimizer stack train ok");
+        CHECK(isfinite(ts.final_train_loss) && ts.final_train_loss < base_loss,
+              "Wave 3B train loss decreased (%.4f -> %.4f)", base_loss, ts.final_train_loss);
+        CHECK(wubu_layer_curvature(&m, 0u) <= 1.501, "Curvature ceiling guard held (c0=%.4f)", wubu_layer_curvature(&m, 0u));
+
+        /* Cross-chunk carryover eval (W2500-1284) & Needle-in-haystack eval (W2500-1491) */
+        WuBuEvalStats cev;
+        CHECK(wubu_eval_bytes_carry(&m, corpus, sizeof(corpus), 128u, &cev) == 0 && isfinite(cev.bpc),
+              "wubu_eval_bytes_carry finite (bpc=%.4f)", cev.bpc);
+        double nbpc = 0.0, cbpc = 0.0;
+        CHECK(wubu_eval_needle_retrieval(&m, "WuBu-Needle-42", 64u, &nbpc, &cbpc) == 0 &&
+              isfinite(nbpc) && isfinite(cbpc),
+              "wubu_eval_needle_retrieval finite (needle=%.4f, cold=%.4f)", nbpc, cbpc);
+
+        wubu_free(&m);
+    }
 }
 
 int main(void)
@@ -2943,6 +3228,7 @@ int main(void)
     test_wubu_wave2b_opt_simd_mem();
     test_wubu_wave2a_upgrades();
     test_wave3c_data_hive_ckpt_eval();
+    test_wave3b_opt_simd_longctx();
 
     printf("\n=== WuBuPreTrain + WuBu Test Summary: %d passed, %d failed ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

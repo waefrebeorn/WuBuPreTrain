@@ -2,6 +2,9 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__AVX512F__) || (defined(__AVX2__) && defined(__FMA__))
+#include <immintrin.h>
+#endif
 
 int wubu_chain_init_golden(WuBuNestingChain *chain, const size_t *dims, size_t num_shells)
 {
@@ -19,14 +22,50 @@ int wubu_chain_init_golden(WuBuNestingChain *chain, const size_t *dims, size_t n
 double wubu_vec_norm_sq(const double *x, size_t d)
 {
     double s = 0.0;
-    for (size_t i = 0; i < d; i++) s += x[i] * x[i];
+    size_t i = 0;
+#if defined(__AVX512F__)
+    __m512d acc = _mm512_setzero_pd();
+    for (; i + 7u < d; i += 8u) {
+        __m512d vx = _mm512_loadu_pd(x + i);
+        acc = _mm512_fmadd_pd(vx, vx, acc);
+    }
+    s = _mm512_reduce_add_pd(acc);
+#elif defined(__AVX2__) && defined(__FMA__)
+    __m256d acc = _mm256_setzero_pd();
+    for (; i + 3u < d; i += 4u) {
+        __m256d vx = _mm256_loadu_pd(x + i);
+        acc = _mm256_fmadd_pd(vx, vx, acc);
+    }
+    __m128d lo = _mm256_castpd256_pd128(acc);
+    __m128d hi = _mm256_extractf128_pd(acc, 1);
+    __m128d s2 = _mm_add_pd(lo, hi);
+    s = _mm_cvtsd_f64(_mm_add_sd(s2, _mm_unpackhi_pd(s2, s2)));
+#endif
+    for (; i < d; i++) s += x[i] * x[i];
     return s;
 }
 
 double wubu_vec_dot(const double *x, const double *y, size_t d)
 {
     double s = 0.0;
-    for (size_t i = 0; i < d; i++) s += x[i] * y[i];
+    size_t i = 0;
+#if defined(__AVX512F__)
+    __m512d acc = _mm512_setzero_pd();
+    for (; i + 7u < d; i += 8u) {
+        acc = _mm512_fmadd_pd(_mm512_loadu_pd(x + i), _mm512_loadu_pd(y + i), acc);
+    }
+    s = _mm512_reduce_add_pd(acc);
+#elif defined(__AVX2__) && defined(__FMA__)
+    __m256d acc = _mm256_setzero_pd();
+    for (; i + 3u < d; i += 4u) {
+        acc = _mm256_fmadd_pd(_mm256_loadu_pd(x + i), _mm256_loadu_pd(y + i), acc);
+    }
+    __m128d lo = _mm256_castpd256_pd128(acc);
+    __m128d hi = _mm256_extractf128_pd(acc, 1);
+    __m128d s2 = _mm_add_pd(lo, hi);
+    s = _mm_cvtsd_f64(_mm_add_sd(s2, _mm_unpackhi_pd(s2, s2)));
+#endif
+    for (; i < d; i++) s += x[i] * y[i];
     return s;
 }
 
@@ -64,8 +103,26 @@ void wubu_mobius_add(double c, const double *u, const double *v, double *out, si
     double D = 1.0 + 2.0 * c * uv + c * c * uu * vv;
     if (fabs(D) < 1e-15) D = 1e-15;
 
-    for (size_t i = 0; i < d; i++) {
-        out[i] = (A * u[i] + B * v[i]) / D;
+    double invD = 1.0 / D;
+    double aD = A * invD, bD = B * invD;
+    size_t i = 0;
+#if defined(__AVX512F__)
+    __m512d va = _mm512_set1_pd(aD);
+    __m512d vb = _mm512_set1_pd(bD);
+    for (; i + 7u < d; i += 8u) {
+        __m512d r = _mm512_fmadd_pd(va, _mm512_loadu_pd(u + i), _mm512_mul_pd(vb, _mm512_loadu_pd(v + i)));
+        _mm512_storeu_pd(out + i, r);
+    }
+#elif defined(__AVX2__) && defined(__FMA__)
+    __m256d va = _mm256_set1_pd(aD);
+    __m256d vb = _mm256_set1_pd(bD);
+    for (; i + 3u < d; i += 4u) {
+        __m256d r = _mm256_fmadd_pd(va, _mm256_loadu_pd(u + i), _mm256_mul_pd(vb, _mm256_loadu_pd(v + i)));
+        _mm256_storeu_pd(out + i, r);
+    }
+#endif
+    for (; i < d; i++) {
+        out[i] = aD * u[i] + bD * v[i];
     }
 }
 
@@ -104,7 +161,19 @@ void wubu_exp_map_zero(double c, const double *v, double *out, size_t d)
         return;
     }
     double factor = tanh(sc * n) / (sc * n);
-    for (size_t i = 0; i < d; i++) out[i] = factor * v[i];
+    size_t i = 0;
+#if defined(__AVX512F__)
+    __m512d vf = _mm512_set1_pd(factor);
+    for (; i + 7u < d; i += 8u) {
+        _mm512_storeu_pd(out + i, _mm512_mul_pd(vf, _mm512_loadu_pd(v + i)));
+    }
+#elif defined(__AVX2__) && defined(__FMA__)
+    __m256d vf = _mm256_set1_pd(factor);
+    for (; i + 3u < d; i += 4u) {
+        _mm256_storeu_pd(out + i, _mm256_mul_pd(vf, _mm256_loadu_pd(v + i)));
+    }
+#endif
+    for (; i < d; i++) out[i] = factor * v[i];
 }
 
 void wubu_log_map_zero(double c, const double *y, double *out, size_t d)
@@ -118,7 +187,19 @@ void wubu_log_map_zero(double c, const double *y, double *out, size_t d)
     double arg = sc * n;
     if (arg >= 1.0 - 1e-12) arg = 1.0 - 1e-12;
     double factor = atanh(arg) / (sc * n);
-    for (size_t i = 0; i < d; i++) out[i] = factor * y[i];
+    size_t i = 0;
+#if defined(__AVX512F__)
+    __m512d vf = _mm512_set1_pd(factor);
+    for (; i + 7u < d; i += 8u) {
+        _mm512_storeu_pd(out + i, _mm512_mul_pd(vf, _mm512_loadu_pd(y + i)));
+    }
+#elif defined(__AVX2__) && defined(__FMA__)
+    __m256d vf = _mm256_set1_pd(factor);
+    for (; i + 3u < d; i += 4u) {
+        _mm256_storeu_pd(out + i, _mm256_mul_pd(vf, _mm256_loadu_pd(y + i)));
+    }
+#endif
+    for (; i < d; i++) out[i] = factor * y[i];
 }
 
 /* Exact non-origin exp_x^c(v) = x (+)_c ( tanh(sqrt(c) * lambda_x * ||v|| / 2) * v / (sqrt(c) * ||v||) ) */
@@ -132,7 +213,7 @@ void wubu_exp_map_x(double c, const double *x, const double *v, double *out, siz
     }
     double lam_x = wubu_conformal_factor(c, x, d);
     double coeff = tanh(0.5 * sc * lam_x * nv) / (sc * nv);
-    double stack_tmp[256];
+    double stack_tmp[256] = {0};
     double *second = (d <= 256u) ? stack_tmp : (double *)malloc(d * sizeof(double));
     if (!second) return;
     for (size_t i = 0; i < d; i++) second[i] = coeff * v[i];
@@ -144,7 +225,7 @@ void wubu_exp_map_x(double c, const double *x, const double *v, double *out, siz
  * where u = (-x) (+)_c y */
 void wubu_log_map_x(double c, const double *x, const double *y, double *out, size_t d)
 {
-    double stack_nx[256], stack_u[256];
+    double stack_nx[256] = {0}, stack_u[256] = {0};
     double *neg_x = (d <= 256u) ? stack_nx : (double *)malloc(d * sizeof(double));
     double *u     = (d <= 256u) ? stack_u  : (double *)malloc(d * sizeof(double));
     if (!neg_x || !u) {
