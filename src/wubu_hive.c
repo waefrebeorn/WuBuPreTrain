@@ -309,6 +309,18 @@ void wubu_compute_hive_stats(const WuBuComputeHive *hive, WuBuHiveStats *out)
     out->zero_sample_skips = hive->zero_sample_skips;
     out->last_loss         = hive->last_loss;
     out->last_step_ms      = hive->last_step_ms;
+    out->last_grad_norm    = hive->last_grad_norm;
+}
+
+double wubu_compute_hive_grad_norm(const WuBuComputeHive *hive)
+{
+    if (!hive || !hive->agg_grad || hive->n_params == 0) return 0.0;
+    double s2 = 0.0;
+    for (size_t i = 0; i < hive->n_params; i++) {
+        double g = hive->agg_grad[i];
+        s2 += g * g;
+    }
+    return sqrt(s2);
 }
 
 int wubu_compute_hive_step(WuBuComputeHive *hive,
@@ -403,9 +415,10 @@ int wubu_compute_hive_step(WuBuComputeHive *hive,
         hive->last_loss = total_loss * inv_s;
     } else hive->last_loss = 0.0;
 
-    hive->last_samples = total_samples;
+    hive->last_samples   = total_samples;
+    hive->last_grad_norm = wubu_compute_hive_grad_norm(hive);
     hive->sync_rounds++;
-    hive->last_step_ms = hive_now_ms() - t0_ms;
+    hive->last_step_ms   = hive_now_ms() - t0_ms;
     if (out_avg_loss) *out_avg_loss = hive->last_loss;
     if (cells != stack_cells) free(cells);
     return 0;

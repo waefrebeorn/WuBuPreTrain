@@ -392,16 +392,36 @@ static void print_usage(const char *prog)
            "             [--rope-base F] [--rope-scale F] [--rope-yarn-scale S] [--rope-yarn-orig-ctx N]\n"
            "             [--delta-state-clip F] [--doc-reset-byte B]\n"
            "             [--dist-rank R] [--dist-world W] [--dist-master HOST] [--dist-port P]\n"
+           "             [--eval-stride N] [--dual-slot] [--mmap-load]\n"
            "             [--resume <in.wubu>] [--save <out.wubu>] [--save-opt] [--live-probes]\n", prog);
     printf("  Stream: python3 scripts/stream_parquet.py | %s --stream-stdin [--ring-kb 256]\n"
            "             [--val <val.txt>] [--steps N] [--max-seconds S] [--resume <in.wubu>] [--save <out.wubu>]\n"
            "             [--loops K] [--stoch-loops] [--contrastive-loop gamma]\n", prog);
-    printf("  Eval:   %s --eval <ckpt.wubu> [--val <val.txt>] [--val-domains name:path,...] [--loops K]\n", prog);
+    printf("  Eval:   %s --eval <ckpt.wubu> [--val <val.txt>] [--val-domains name:path,...] [--loops K]\n"
+           "             [--eval-stride N] [--sweep-loops] [--slop-gate] [--scorecard-json <out.json>] [--mmap-load]\n", prog);
     printf("  LogP:   %s --eval-logprobs <ckpt.wubu> [--stdin-jsonl] [--loops K]\n", prog);
     printf("  Infer:  %s --load <ckpt.wubu> --prompt \"...\" [--tokens N] [--temp T] [--top-p P] [--seed S]\n"
            "             [--loops K] [--contrastive-loop gamma]\n", prog);
     printf("  Live:   %s --load <ckpt.wubu> --live [--adapt-steps 3] [--adapt-lr 1e-3] [--save <out.wubu>]\n"
            "             [--loops K] [--contrastive-loop gamma]\n", prog);
+}
+
+static void write_scorecard_json(const char *path, const WuBuModel *m,
+                                 double overall_bpc, double overall_ppl,
+                                 double infer_tps)
+{
+    if (!path || !m) return;
+    double weight_mb = (double)(m->n_params * sizeof(float)) / (1024.0 * 1024.0);
+    double state_kb  = (double)(m->cfg.n_layers * m->cfg.d_model * sizeof(float)) / 1024.0;
+    FILE *fp = fopen(path, "w");
+    if (!fp) return;
+    fprintf(fp,
+            "{\"model\":\"WuBu\",\"params\":%zu,\"weight_mb\":%.4f,"
+            "\"bpc\":%.6f,\"ppl\":%.4f,\"tok_per_sec\":%.2f,\"state_kb\":%.2f,"
+            "\"step\":%llu,\"tokens_seen\":%llu}\n",
+            m->n_params, weight_mb, overall_bpc, overall_ppl, infer_tps, state_kb,
+            (unsigned long long)m->step, (unsigned long long)m->tokens_seen);
+    fclose(fp);
 }
 
 static void print_2026_scorecard(const WuBuModel *m, double overall_bpc, double overall_ppl,
@@ -501,6 +521,12 @@ int main(int argc, char **argv)
     bool   muon_rms_match     = false;
     uint32_t mup_base_width   = 0u;
     double curv_lr_scale      = 1.0;
+    size_t eval_stride        = 0u;
+    bool   dual_slot          = false;
+    bool   mmap_load          = false;
+    bool   sweep_loops        = false;
+    bool   slop_gate          = false;
+    const char *scorecard_json_path = NULL;
 
     int    has_attn_window     = 0;
     int    has_attn_c_init     = 0;
@@ -734,6 +760,19 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--curv-lr-scale") == 0 && i + 1 < argc) {
             curv_lr_scale = atof(argv[++i]);
             if (curv_lr_scale <= 0.0) curv_lr_scale = 1.0;
+        } else if (strcmp(argv[i], "--eval-stride") == 0 && i + 1 < argc) {
+            long es = atol(argv[++i]);
+            if (es > 0) eval_stride = (size_t)es;
+        } else if (strcmp(argv[i], "--dual-slot") == 0) {
+            dual_slot = true;
+        } else if (strcmp(argv[i], "--mmap-load") == 0) {
+            mmap_load = true;
+        } else if (strcmp(argv[i], "--sweep-loops") == 0) {
+            sweep_loops = true;
+        } else if (strcmp(argv[i], "--slop-gate") == 0) {
+            slop_gate = true;
+        } else if (strcmp(argv[i], "--scorecard-json") == 0 && i + 1 < argc) {
+            scorecard_json_path = argv[++i];
         }
         else if (strcmp(argv[i], "--rope-yarn-scale") == 0 && i + 1 < argc) {
             rope_yarn_scale = atof(argv[++i]);
@@ -942,6 +981,9 @@ int main(int argc, char **argv)
         tc.muon_rms_match  = muon_rms_match;
         tc.mup_base_width  = mup_base_width;
         tc.curv_lr_scale   = curv_lr_scale;
+        tc.eval_stride     = eval_stride;
+        tc.dual_slot_save  = dual_slot;
+        wubu_install_signal_handlers();
         tc.save_path      = save_path;
         tc.grad_accum     = grad_accum;
         tc.lr_schedule    = (WuBuLrSchedule)m.cfg.lr_schedule;
@@ -1025,7 +1067,7 @@ int main(int argc, char **argv)
 
     if (eval_path) {
         WuBuModel m;
-        if (load_model_with_attn(&m, eval_path, &ao) != 0) {
+        if ((mmap_load ? wubu_load_mmap(&m, eval_path) : (dual_slot ? wubu_load_dual_slot(&m, eval_path) : load_model_with_attn(&m, eval_path, &ao))) != 0) {
             fprintf(stderr, "ERROR: cannot load checkpoint %s\n", eval_path);
             return 1;
         }
@@ -1072,11 +1114,21 @@ int main(int argc, char **argv)
             uint8_t *vbuf = read_entire_file(val_path, &vlen);
             if (vbuf) {
                 WuBuEvalStats ev;
-                if (wubu_eval_bytes(&m, vbuf, vlen, 256, &ev) == 0) {
+                if (wubu_eval_bytes_ex(&m, vbuf, vlen, 256, eval_stride, 0u, &ev) == 0) {
                     overall_bpc = ev.bpc;
                     overall_ppl = ev.ppl;
                     printf("  OVERALL val (%zu tok): loss=%.4f  BPC=%.4f  PPL=%.2f  max_bn2=%.5f\n",
                            ev.tokens_evaluated, ev.loss, ev.bpc, ev.ppl, ev.max_ball_norm2);
+                }
+                if (sweep_loops) {
+                    printf("  Loop-depth sweep (K=1..%u):\n", WUBU_MODEL_MAX_LOOPS);
+                    for (uint32_t k = 1u; k <= WUBU_MODEL_MAX_LOOPS; k++) {
+                        WuBuEvalStats sev;
+                        if (wubu_eval_bytes_ex(&m, vbuf, vlen, 32, eval_stride, k, &sev) == 0) {
+                            printf("    K=%u | BPC=%.4f | PPL=%.2f | %.0f tok/s\n",
+                                   k, sev.bpc, sev.ppl, sev.eval_tok_per_sec);
+                        }
+                    }
                 }
                 free(vbuf);
             }
@@ -1109,10 +1161,30 @@ int main(int argc, char **argv)
             }
         }
 
+        {
+            double cmin = 0.0, cmax = 0.0, cmean = 0.0;
+            bool collapsed = wubu_curvature_collapse_check(&m, &cmin, &cmax, &cmean);
+            printf("  Curvature probe: min=%.4f max=%.4f mean=%.4f collapse=%s\n",
+                   cmin, cmax, cmean, collapsed ? "YES" : "no");
+        }
         char bench_out[512];
         double infer_tps = 0.0;
         wubu_generate(&m, "ROMEO:\n", 256, 0.75, 0.90, 42ULL, bench_out, sizeof(bench_out), &infer_tps);
         print_2026_scorecard(&m, overall_bpc, overall_ppl, infer_tps);
+        if (scorecard_json_path) {
+            write_scorecard_json(scorecard_json_path, &m, overall_bpc, overall_ppl, infer_tps);
+        }
+        if (slop_gate) {
+            WuBuSlopReport sr;
+            int slop_rc = wubu_slop_verdict(&m, (const uint8_t *)bench_out, strlen(bench_out), &sr);
+            printf("  Slop verdict: score=%d/4 (8gram_rep=%.3f H=%.3f KL=%.3f self_bpc=%.3f) => %s\n",
+                   sr.slop_score, sr.rep_8gram_ratio, sr.shannon_entropy, sr.unigram_kl, sr.self_bpc,
+                   slop_rc ? "FAIL" : "PASS");
+            if (slop_rc != 0) {
+                wubu_free(&m);
+                return 2;
+            }
+        }
         wubu_free(&m);
         return 0;
     }

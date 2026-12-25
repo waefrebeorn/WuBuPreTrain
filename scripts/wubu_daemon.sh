@@ -271,17 +271,26 @@ elif vb is not None and math.isfinite(vb) and ckpt_healthy:
         if best_bpc is None or vb < float(best_bpc):
             best_bpc = vb
         if os.path.exists(ckpt_path):
-            tmp_best = best_ckpt_path + ".tmp"
-            shutil.copy2(ckpt_path, tmp_best)
-            os.replace(tmp_best, best_ckpt_path)
-            best_updated = True
-            # W2500-2378: Seal best checkpoint with atomic SHA-256 manifest
-            if os.path.exists(ckpt_tool):
-                subprocess.run(
-                    [sys.executable, ckpt_tool, "manifest", best_ckpt_path, "--write", best_manifest_path],
-                    capture_output=True,
-                    text=True,
-                )
+            # W2500-2399: Gate promotion on generation entropy/slop floor when wubu_fast is available
+            slop_ok = True
+            wubu_bin = os.path.join(os.path.dirname(os.path.dirname(ckpt_path)) or ".", "wubu_fast")
+            if os.path.isfile(wubu_bin) and os.access(wubu_bin, os.X_OK):
+                sr = subprocess.run([wubu_bin, "--eval", ckpt_path, "--slop-gate"], capture_output=True, text=True, timeout=30)
+                if sr.returncode == 2:
+                    slop_ok = False
+                    note = f"{note} [PROMOTION HELD: slop_gate failed]"
+            if slop_ok:
+                tmp_best = best_ckpt_path + ".tmp"
+                shutil.copy2(ckpt_path, tmp_best)
+                os.replace(tmp_best, best_ckpt_path)
+                best_updated = True
+                # W2500-2378: Seal best checkpoint with atomic SHA-256 manifest
+                if os.path.exists(ckpt_tool):
+                    subprocess.run(
+                        [sys.executable, ckpt_tool, "manifest", best_ckpt_path, "--write", best_manifest_path],
+                        capture_output=True,
+                        text=True,
+                    )
 
 best_fw_bpc = prev.get("best_fineweb_val_bpc")
 if fw_bpc is not None:
@@ -333,6 +342,21 @@ tmp = sitrep_path + ".tmp"
 with open(tmp, "w") as f:
     json.dump(data, f, indent=2)
 os.replace(tmp, sitrep_path)
+
+# W2500-1756: Persist stream byte and Parquet row cursor ledger to loop_state.json
+loop_state_path = os.path.join(os.path.dirname(sitrep_path) or ".", "loop_state.json")
+loop_state = {
+    "updated_at": now,
+    "cycle": int(cycle),
+    "step": data.get("step"),
+    "tokens_seen": data.get("tokens_seen"),
+    "parquet_offset": int(offset),
+    "parquet_offsets": parquet_offsets,
+}
+tmp_ls = loop_state_path + ".tmp"
+with open(tmp_ls, "w") as f:
+    json.dump(loop_state, f, indent=2)
+os.replace(tmp_ls, loop_state_path)
 
 # W2500-2376: Append machine-readable eval history record
 if eval_out:

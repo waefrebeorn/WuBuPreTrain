@@ -183,6 +183,17 @@ PYEOF
   fi
   rm -f "$SMOKE_SC" "$SMOKE_HIST" /tmp/wubu_reg_i.out
 
+  # Gate J: Wave 3C mmap load, loop sweep, scorecard JSON + budget gate, and journal/KV inspection
+  SMOKE_SCJ="/tmp/wubu_reg_scj.json"
+  if "$FAST_BIN" --eval "$SMOKE_CKPT" --val "$SMOKE_TXT" --mmap-load --eval-stride 16 --sweep-loops --scorecard-json "$SMOKE_SCJ" >/tmp/wubu_reg_j.out 2>&1 &&
+     python3 scripts/wubu_ckpt_tool.py inspect "$SMOKE_CKPT" --json >/tmp/wubu_reg_j2.json &&
+     python3 -c "import json; d=json.load(open('/tmp/wubu_reg_j2.json')); assert d['journal']['committed'] is True; assert d['kv']['vocab_kind']=='byte256'; assert 'cfg_hash' in d['kv'] and 'curvatures' in d['kv']; sc=json.load(open('$SMOKE_SCJ')); assert sc['model']=='WuBu' and sc['params']>0"; then
+    gate_pass "Gate J: Wave 3C mmap load, strided loop-sweep, scorecard JSON, journal & KV metadata verified"
+  else
+    cat /tmp/wubu_reg_j.out >&2 || true
+    gate_fail "Gate J: Wave 3C smoke check failed"
+  fi
+  rm -f "$SMOKE_SCJ" /tmp/wubu_reg_j.out /tmp/wubu_reg_j2.json "$SMOKE_CKPT.journal"
   rm -f "$SMOKE_TXT" "$SMOKE_CKPT" /tmp/wubu_reg_smoke.out
 else
   tail -n 20 /tmp/wubu_reg_vfast.out >&2

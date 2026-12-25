@@ -4,6 +4,7 @@ DEPFLG  := -MMD -MP
 CFLAGS  := $(COMMON) -O2 $(DEPFLG)
 FASTFLG := $(COMMON) -O3 -march=native $(DEPFLG)
 SANFLG  := $(COMMON) -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer $(DEPFLG)
+TSANFLG := $(COMMON) -O1 -g -fsanitize=thread -fno-omit-frame-pointer $(DEPFLG)
 LDFLAGS := -lm -lpthread
 
 SRCS := src/wubu_plato_key.c \
@@ -20,13 +21,14 @@ SRCS := src/wubu_plato_key.c \
 OBJ_STD  := $(patsubst %.c,obj/std/%.o,$(SRCS))
 OBJ_FAST := $(patsubst %.c,obj/fast/%.o,$(SRCS))
 OBJ_SAN  := $(patsubst %.c,obj/san/%.o,$(SRCS))
+OBJ_TSAN := $(patsubst %.c,obj/tsan/%.o,$(SRCS))
 
 DEPS := $(OBJ_STD:.o=.d) $(OBJ_FAST:.o=.d) $(OBJ_SAN:.o=.d) \
         obj/std/src/main.d obj/fast/src/main.d \
         obj/std/src/wubu_main.d obj/fast/src/wubu_main.d \
         obj/std/tests/test_wubu_pretrain.d obj/san/tests/test_wubu_pretrain.d
 
-.PHONY: all fast wubu-model wubu-fast stream test san eval-regress demo bench data corpus clean
+.PHONY: all fast wubu-model wubu-fast stream test san tsan eval-regress demo bench data corpus clean
 
 all: wubu_pretrain wubu test_wubu_pretrain
 
@@ -41,6 +43,10 @@ obj/fast/%.o: %.c
 obj/san/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(SANFLG) -c $< -o $@
+
+obj/tsan/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(TSANFLG) -c $< -o $@
 
 wubu_pretrain: $(OBJ_STD) obj/std/src/main.o
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
@@ -75,7 +81,13 @@ test_wubu_pretrain_san: $(OBJ_SAN) obj/san/tests/test_wubu_pretrain.o
 	$(CC) $(SANFLG) $^ -o $@ $(LDFLAGS)
 
 san: test_wubu_pretrain_san
-	./test_wubu_pretrain_san
+	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./test_wubu_pretrain_san
+
+test_wubu_pretrain_tsan: $(OBJ_TSAN) obj/tsan/tests/test_wubu_pretrain.o
+	$(CC) $(TSANFLG) $^ -o $@ $(LDFLAGS)
+
+tsan: test_wubu_pretrain_tsan
+	TSAN_OPTIONS=halt_on_error=1 ./test_wubu_pretrain_tsan
 
 eval-regress:
 	./scripts/wubu_regression_eval.sh
@@ -94,6 +106,6 @@ bench: wubu_pretrain_fast
 	./wubu_pretrain_fast --bench
 
 clean:
-	rm -rf obj src/*.o tests/*.o wubu_pretrain wubu_pretrain_fast wubu wubu_fast test_wubu_pretrain test_wubu_pretrain_san *.ckpt
+	rm -rf obj src/*.o tests/*.o wubu_pretrain wubu_pretrain_fast wubu wubu_fast test_wubu_pretrain test_wubu_pretrain_san test_wubu_pretrain_tsan *.ckpt
 
 -include $(DEPS)
