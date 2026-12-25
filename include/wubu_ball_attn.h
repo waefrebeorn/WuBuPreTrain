@@ -31,7 +31,11 @@ typedef struct {
     double   c_max;
     double   tangent_beta;
     double   nest_decay;
-    int      euclidean_mode; /* 0 = Poincare, 1 = Euclidean baseline */
+    int      euclidean_mode;   /* 0 = Poincare ball attention, 1 = matched Euclidean */
+    int      qk_norm;          /* 0 = off, 1 = per-head RMS QK-Norm before lift/score */
+    double   score_softcap;    /* 0 = off, >0 = cap * tanh(score / cap) before softmax */
+    const float *qk_scale;     /* optional [n_heads] learnable QK-Norm scale (NULL -> 1.0) */
+    double  *d_qk_scale;       /* optional [n_heads] gradient accum for qk_scale in backward */
 } WuBuBallAttnCfg;
 
 /* Per-schedule-slot O(W) recurrent state (ring buffer + nested summary ball). */

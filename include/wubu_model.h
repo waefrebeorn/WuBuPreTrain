@@ -36,7 +36,8 @@
 typedef enum {
     WUBU_SCALE_TINY    = 0,  /* 2L, d=64,  H=8,  ff=128, ctx=64  (~107K params) */
     WUBU_SCALE_BASE    = 1,  /* 4L, d=128, H=16, ff=256, ctx=128 (~657K params, WuBu default) */
-    WUBU_SCALE_CLUSTER = 2   /* 8L, d=256, H=32, ff=512, ctx=256 (~4.33M params, WuBu cluster) */
+    WUBU_SCALE_CLUSTER = 2,  /* 8L, d=256, H=32, ff=512, ctx=256 (~4.33M params, WuBu cluster) */
+    WUBU_SCALE_THIN16  = 3   /* 16L, d=96, H=6,  ff=256, ctx=64  (deep-thin 16-layer tiny) */
 } WuBuScalePreset;
 
 typedef struct {
@@ -89,6 +90,20 @@ typedef struct {
     uint32_t rope_yarn_orig_ctx;/* YaRN original context length (0=ctx_len, CLI --rope-yarn-orig-ctx) */
     float    delta_state_clip;  /* Per-head DeltaNet-2 Frobenius norm cap (<=0 disables, CLI --delta-state-clip) */
     uint32_t doc_reset_byte;    /* Document boundary reset byte 1..255 (0 disables, CLI --doc-reset-byte) */
+    /* Wave 2A architecture, tiny-SLM, and byte-patch/MTP upgrades */
+    uint32_t per_head_curv;         /* 0=shared layer c, 1=per-head learnable Poincare curvature */
+    uint32_t adaptive_tangent_beta; /* 0=global tangent_beta, 1=learnable per-layer tangent_beta */
+    uint32_t orth_inject;           /* 0=additive loop x0 inject, 1=Gram-Schmidt orthogonal inject */
+    uint32_t res_init_scale;        /* 0=default, 1=1/sqrt(2*L) depth scale, 2=zero-init residual out */
+    uint32_t attn_qk_norm;          /* 0=off, 1=per-head RMS QK-Norm with learnable qk_scale[H] */
+    float    attn_score_softcap;    /* 0=off, >0=tanh score softcap in Atomic Ball Attention */
+    uint32_t head_gate;             /* 0=off, 1=data-dependent sigmoid per-head hyperbolic readout gate */
+    uint32_t value_res;             /* 0=off, 1=ResFormer value residual from layer 0 readout */
+    uint32_t res_scale;             /* 0=off, 1=learnable per-layer residual branch scale (LayerScale) */
+    uint32_t tie_embeddings;        /* 0=untied, 1=tie off_lm_w to off_emb (no WD on tied emb) */
+    uint32_t ffn_act;               /* 0=SwiGLU, 1=ReGLU */
+    uint32_t mtp_tie_head;          /* 0=independent MTP heads, 1=tie MTP readout to off_lm_w/off_lm_b */
+    uint32_t patch_local_rec;       /* 0=mean-pool inner dec, 1=causal byte-local conv+EMA+gated dec */
 } WuBuConfig;
 
 typedef struct {
@@ -145,12 +160,26 @@ typedef struct {
     size_t         off_mtp;
     size_t         mtp_stride;     /* D (ln) + D*2*D (w_proj) + V*D (w_head) + V (bias) */
     size_t         mo_ln, mo_w_proj, mo_w_head, mo_bias;
+    /* Wave 2A per-layer offsets (SIZE_MAX when disabled) */
+    size_t         lo_alpha_c_heads;    /* H when per_head_curv != 0 */
+    size_t         lo_tangent_beta_raw; /* 1 when adaptive_tangent_beta != 0 */
+    size_t         lo_qk_scale_attn;    /* H when attn_window > 0 && attn_qk_norm != 0 */
+    size_t         lo_w_hgate;          /* H * D when head_gate != 0 */
+    size_t         lo_b_hgate;          /* H when head_gate != 0 */
+    size_t         lo_vres_alpha;       /* 1 when value_res != 0 */
+    size_t         lo_res_ssm;          /* D when res_scale != 0 */
+    size_t         lo_res_ffn;          /* D when res_scale != 0 */
     /* Byte-to-Patch Poincare nesting offsets (0 when patch_size <= 1) */
     size_t         off_patch_enc_w_in;
     size_t         off_patch_enc_c_raw;
     size_t         off_patch_enc_pos;
     size_t         off_patch_dec_w_out;
     size_t         off_patch_dec_pos;
+    /* Wave 2A causal byte-local inner decoder offsets (0 when patch_size <= 1 || !patch_local_rec) */
+    size_t         off_patch_dec_conv_w;
+    size_t         off_patch_dec_conv_b;
+    size_t         off_patch_dec_rec_a;
+    size_t         off_patch_dec_w_gate;
 } WuBuModel;
 
 typedef struct {
@@ -241,6 +270,8 @@ typedef struct {
     double        *patch_enc_work;/* 8*D double scratch for the inner encoder */
     uint8_t       *patch_bytes;   /* P: raw bytes of current patch */
     uint32_t       patch_len;     /* bytes currently accumulated in the patch */
+    float         *patch_conv_state; /* (CONV_K-1)*D when patch_local_rec != 0 */
+    float         *patch_rec_state;  /* D when patch_local_rec != 0 */
 } WuBuState;
 
 WuBuConfig wubu_preset(WuBuScalePreset preset);

@@ -330,6 +330,9 @@ struct WuBuBallAttnCache {
     float  *y;
     double *knest, *vnest;
     double *p;
+    float  *Uq_raw, *Uk_raw;
+    float  *rrms_q, *rrms_k;
+    double *th_cap;
 };
 
 void wubu_ball_attn_cache_free(WuBuBallAttnCache *c)
@@ -351,6 +354,11 @@ void wubu_ball_attn_cache_free(WuBuBallAttnCache *c)
     free(c->knest);
     free(c->vnest);
     free(c->p);
+    free(c->Uq_raw);
+    free(c->Uk_raw);
+    free(c->rrms_q);
+    free(c->rrms_k);
+    free(c->th_cap);
     free(c);
 }
 
@@ -446,6 +454,15 @@ int wubu_ball_attn_forward(const WuBuBallAttnCfg *cfg,
     cache->knest = cache->nnest ? (double *)malloc(cache->nnest * D * sizeof(double)) : NULL;
     cache->vnest = cache->nnest ? (double *)malloc(cache->nnest * D * sizeof(double)) : NULL;
     cache->p     = (double *)malloc(T * H * cache->max_slots * sizeof(double));
+    if (cfg->qk_norm) {
+        cache->Uq_raw = (float *)malloc(TD * sizeof(float));
+        cache->Uk_raw = (float *)malloc(TD * sizeof(float));
+        cache->rrms_q = (float *)malloc(T * H * sizeof(float));
+        cache->rrms_k = (float *)malloc(T * H * sizeof(float));
+    }
+    if (cfg->score_softcap > 0.0) {
+        cache->th_cap = (double *)calloc(T * H * cache->max_slots, sizeof(double));
+    }
 
     const double **kp = (const double **)malloc(cache->max_slots * sizeof(*kp));
     const double **vp = (const double **)malloc(cache->max_slots * sizeof(*vp));
@@ -456,6 +473,8 @@ int wubu_ball_attn_forward(const WuBuBallAttnCfg *cfg,
     if (!cache->beta || !cache->x || !cache->ln_w || !cache->xn || !cache->rrms ||
         !cache->Uq || !cache->Uk || !cache->Uv || !cache->q || !cache->k ||
         !cache->v || !cache->mP || !cache->y || !cache->p ||
+        (cfg->qk_norm && (!cache->Uq_raw || !cache->Uk_raw || !cache->rrms_q || !cache->rrms_k)) ||
+        (cfg->score_softcap > 0.0 && !cache->th_cap) ||
         (cache->nnest && (!cache->knest || !cache->vnest)) ||
         !kp || !vp || !scores || !pw) {
         rc = -1;
@@ -474,6 +493,31 @@ int wubu_ball_attn_forward(const WuBuBallAttnCfg *cfg,
         wubu_tiled_gemm(T, D, D, cache->xn, false, w_v, true, cache->Uv, false, &tcfg, NULL) != 0) {
         rc = -1;
         goto cleanup;
+    }
+    if (cfg->qk_norm) {
+        memcpy(cache->Uq_raw, cache->Uq, TD * sizeof(float));
+        memcpy(cache->Uk_raw, cache->Uk, TD * sizeof(float));
+        for (size_t t = 0; t < T; t++) {
+            for (size_t h = 0; h < H; h++) {
+                size_t base = t * D + h * DH;
+                double s_h = cfg->qk_scale ? (double)cfg->qk_scale[h] : 1.0;
+                double ssq = 0.0, ssk = 0.0;
+                for (size_t j = 0; j < DH; j++) {
+                    double qv = (double)cache->Uq_raw[base + j];
+                    double kv = (double)cache->Uk_raw[base + j];
+                    ssq += qv * qv;
+                    ssk += kv * kv;
+                }
+                double rq = 1.0 / sqrt(ssq / (double)DH + 1e-5);
+                double rk = 1.0 / sqrt(ssk / (double)DH + 1e-5);
+                cache->rrms_q[t * H + h] = (float)rq;
+                cache->rrms_k[t * H + h] = (float)rk;
+                for (size_t j = 0; j < DH; j++) {
+                    cache->Uq[base + j] = (float)((double)cache->Uq_raw[base + j] * rq * s_h);
+                    cache->Uk[base + j] = (float)((double)cache->Uk_raw[base + j] * rk * s_h);
+                }
+            }
+        }
     }
 
     double max_bn2 = 0.0;
@@ -566,7 +610,13 @@ int wubu_ball_attn_forward(const WuBuBallAttnCfg *cfg,
                 for (int i = 0; i < nslots; i++) {
                     double dot = 0.0;
                     for (size_t j = 0; j < DH; j++) dot += qt[j] * kp[i][j];
-                    scores[i] = cache->beta[h] * dot * inv_sqD;
+                    double sc = cache->beta[h] * dot * inv_sqD;
+                    if (cfg->score_softcap > 0.0) {
+                        double th = tanh(sc / cfg->score_softcap);
+                        cache->th_cap[(t * H + h) * cache->max_slots + (size_t)i] = th;
+                        sc = cfg->score_softcap * th;
+                    }
+                    scores[i] = sc;
                 }
                 double mx = -1e30;
                 for (int i = 0; i < nslots; i++) if (scores[i] > mx) mx = scores[i];
@@ -580,7 +630,13 @@ int wubu_ball_attn_forward(const WuBuBallAttnCfg *cfg,
                 }
             } else {
                 for (int i = 0; i < nslots; i++) {
-                    scores[i] = wba_geo_score_fwd(c, cache->beta[h], qt, kp[i], DH);
+                    double sc = wba_geo_score_fwd(c, cache->beta[h], qt, kp[i], DH);
+                    if (cfg->score_softcap > 0.0) {
+                        double th = tanh(sc / cfg->score_softcap);
+                        cache->th_cap[(t * H + h) * cache->max_slots + (size_t)i] = th;
+                        sc = cfg->score_softcap * th;
+                    }
+                    scores[i] = sc;
                 }
                 double mx = -1e30;
                 for (int i = 0; i < nslots; i++) if (scores[i] > mx) mx = scores[i];
@@ -732,6 +788,10 @@ void wubu_ball_attn_backward(const WuBuBallAttnCfg *cfg,
                 for (int i = 0; i < nslots; i++) sum_pdp += pw[i] * dp[i];
                 for (int i = 0; i < nslots; i++) {
                     double ds = pw[i] * (dp[i] - sum_pdp);
+                    if (cfg->score_softcap > 0.0) {
+                        double th = cache->th_cap[(t * H + h) * max_slots + (size_t)i];
+                        ds *= (1.0 - th * th);
+                    }
                     double qk = 0.0;
                     for (size_t j = 0; j < DH; j++) qk += qt[j] * kp[i][j];
                     dbeta[h] += ds * qk * inv_sqD;
@@ -754,6 +814,10 @@ void wubu_ball_attn_backward(const WuBuBallAttnCfg *cfg,
                 for (int i = 0; i < nslots; i++) sum_pdp += pw[i] * dp[i];
                 for (int i = 0; i < nslots; i++) {
                     double ds = pw[i] * (dp[i] - sum_pdp);
+                    if (cfg->score_softcap > 0.0) {
+                        double th = cache->th_cap[(t * H + h) * max_slots + (size_t)i];
+                        ds *= (1.0 - th * th);
+                    }
                     double dbeta_h = 0.0;
                     wba_geo_score_bwd(c, cache->beta[h], qt, kp[i], DH, ds,
                                       dqt, dkp[i], &d_c, &dbeta_h);
@@ -822,6 +886,39 @@ void wubu_ball_attn_backward(const WuBuBallAttnCfg *cfg,
                 for (size_t j = 0; j < DH; j++) u[j] = (double)cache->Uv[base + j];
                 wba_lift_bwd(c, tau, u, dv + base, du, &d_c, DH);
                 for (size_t j = 0; j < DH; j++) dUvF[base + j] = (float)du[j];
+            }
+        }
+    }
+
+    /* QK-Norm backward */
+    if (cfg->qk_norm) {
+        for (size_t t = 0; t < T; t++) {
+            for (size_t h = 0; h < H; h++) {
+                size_t base = t * D + h * DH;
+                double s_h = cfg->qk_scale ? (double)cfg->qk_scale[h] : 1.0;
+                double rq = (double)cache->rrms_q[t * H + h];
+                double rk = (double)cache->rrms_k[t * H + h];
+                double dot_q = 0.0, dot_k = 0.0, ds_h = 0.0;
+                for (size_t j = 0; j < DH; j++) {
+                    double gq = (double)dUqF[base + j];
+                    double gk = (double)dUkF[base + j];
+                    double uq_r = (double)cache->Uq_raw[base + j];
+                    double uk_r = (double)cache->Uk_raw[base + j];
+                    ds_h += gq * uq_r * rq + gk * uk_r * rk;
+                    dot_q += gq * s_h * uq_r;
+                    dot_k += gk * s_h * uk_r;
+                }
+                if (cfg->d_qk_scale) cfg->d_qk_scale[h] += ds_h;
+                double scale_q = (rq * rq * dot_q) / (double)DH;
+                double scale_k = (rk * rk * dot_k) / (double)DH;
+                for (size_t j = 0; j < DH; j++) {
+                    double gq = (double)dUqF[base + j];
+                    double gk = (double)dUkF[base + j];
+                    double uq_r = (double)cache->Uq_raw[base + j];
+                    double uk_r = (double)cache->Uk_raw[base + j];
+                    dUqF[base + j] = (float)(rq * (gq * s_h - uq_r * scale_q));
+                    dUkF[base + j] = (float)(rk * (gk * s_h - uk_r * scale_k));
+                }
             }
         }
     }
@@ -933,6 +1030,25 @@ int wubu_ball_attn_step(const WuBuBallAttnCfg *cfg,
     wba_matvec(w_q, xn, uq, D, D);
     wba_matvec(w_k, xn, uk, D, D);
     wba_matvec(w_v, xn, uv, D, D);
+    if (cfg->qk_norm) {
+        for (size_t h = 0; h < H; h++) {
+            size_t base = h * DH;
+            double s_h = cfg->qk_scale ? (double)cfg->qk_scale[h] : 1.0;
+            double ssq = 0.0, ssk = 0.0;
+            for (size_t j = 0; j < DH; j++) {
+                double qv = (double)uq[base + j];
+                double kv = (double)uk[base + j];
+                ssq += qv * qv;
+                ssk += kv * kv;
+            }
+            double rq = 1.0 / sqrt(ssq / (double)DH + 1e-5);
+            double rk = 1.0 / sqrt(ssk / (double)DH + 1e-5);
+            for (size_t j = 0; j < DH; j++) {
+                uq[base + j] = (float)((double)uq[base + j] * rq * s_h);
+                uk[base + j] = (float)((double)uk[base + j] * rk * s_h);
+            }
+        }
+    }
 
     double max_bn2 = 0.0;
     double uvec[WBA_STACK_D];
@@ -1058,7 +1174,9 @@ int wubu_ball_attn_step(const WuBuBallAttnCfg *cfg,
             for (int i = 0; i < nslots; i++) {
                 double dot = 0.0;
                 for (size_t j = 0; j < DH; j++) dot += qt[j] * kp[i][j];
-                scores[i] = beta_h * dot * inv_sqD;
+                double sc = beta_h * dot * inv_sqD;
+                if (cfg->score_softcap > 0.0) sc = cfg->score_softcap * tanh(sc / cfg->score_softcap);
+                scores[i] = sc;
             }
             double mx = -1e30;
             for (int i = 0; i < nslots; i++) if (scores[i] > mx) mx = scores[i];
@@ -1072,7 +1190,9 @@ int wubu_ball_attn_step(const WuBuBallAttnCfg *cfg,
             }
         } else {
             for (int i = 0; i < nslots; i++) {
-                scores[i] = wba_geo_score_fwd(c, beta_h, qt, kp[i], DH);
+                double sc = wba_geo_score_fwd(c, beta_h, qt, kp[i], DH);
+                if (cfg->score_softcap > 0.0) sc = cfg->score_softcap * tanh(sc / cfg->score_softcap);
+                scores[i] = sc;
             }
             double mx = -1e30;
             for (int i = 0; i < nslots; i++) if (scores[i] > mx) mx = scores[i];

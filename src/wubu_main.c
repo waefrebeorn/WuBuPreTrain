@@ -372,13 +372,17 @@ static void print_usage(const char *prog)
 {
     printf("WuBu -- Live-Use, Live-Testing C11 Nested Hyperbolic Base Model\n");
     printf("Usage:\n");
-    printf("  Train:  %s --train <train.txt> [--val <val.txt>] [--scale tiny|base|cluster] [--euclid]\n"
+    printf("  Train:  %s --train <train.txt> [--val <val.txt>] [--scale tiny|base|cluster|thin16] [--euclid]\n"
            "             [--steps N] [--max-seconds S] [--batch B] [--workers W] [--lr LR]\n"
            "             [--loops K] [--loop-alpha A] [--stoch-loops] [--contrastive-loop gamma]\n"
            "             [--lambda-conf F] [--tangent-beta F] [--c-min-base F] [--c-min-ratio F]\n"
 "             [--mtp-steps K] [--mtp-weight F] [--patch-size P] [--patch-entropy-thresh F]\n"
 "             [--delta-mem] [--delta-rank R] [--delta-beta-init F]\n"
 "             [--logit-softcap F] [--ema-decay F]\n"
+"             [--per-head-curv] [--adaptive-tangent-beta] [--orth-inject]\n"
+"             [--res-init-scale] [--zero-init-res] [--attn-qk-norm] [--attn-score-softcap F]\n"
+"             [--head-gate] [--value-res] [--res-scale] [--tie-embeddings]\n"
+"             [--ffn-act swiglu|reglu] [--mtp-tie-head] [--patch-local-rec]\n"
            "             [--attn-window W] [--attn-c-init C] [--attn-c-min C] [--attn-c-max C]\n"
            "             [--attn-temp T] [--attn-tangent-beta B] [--attn-nest-decay R]\n"
            "             [--z-loss F] [--opt adamw|muon] [--muon-lr F] [--muon-mom F]\n"
@@ -466,6 +470,22 @@ int main(int argc, char **argv)
     double delta_beta_init    = 0.15;
     bool   has_logit_softcap  = false;
     double logit_softcap      = 0.0;
+    bool   per_head_curv = false;
+    bool   adaptive_tangent_beta = false;
+    bool   orth_inject = false;
+    int    res_init_scale = 0;
+    bool   has_res_init_scale = false;
+    bool   attn_qk_norm = false;
+    double attn_score_softcap = 0.0;
+    bool   has_attn_score_softcap = false;
+    bool   head_gate = false;
+    bool   value_res = false;
+    bool   res_scale = false;
+    bool   tie_embeddings = false;
+    int    ffn_act = 0;
+    bool   has_ffn_act = false;
+    bool   mtp_tie_head = false;
+    bool   patch_local_rec = false;
     double ema_decay          = 0.0;
     bool   has_yarn_scale     = false;
     double rope_yarn_scale    = 1.0;
@@ -612,6 +632,28 @@ int main(int argc, char **argv)
             if (ema_decay < 0.0) ema_decay = 0.0;
             if (ema_decay >= 1.0) ema_decay = 0.9999;
         }
+        else if (strcmp(argv[i], "--per-head-curv") == 0)         per_head_curv = true;
+        else if (strcmp(argv[i], "--adaptive-tangent-beta") == 0) adaptive_tangent_beta = true;
+        else if (strcmp(argv[i], "--orth-inject") == 0)           orth_inject = true;
+        else if (strcmp(argv[i], "--res-init-scale") == 0)        { res_init_scale = 1; has_res_init_scale = true; }
+        else if (strcmp(argv[i], "--zero-init-res") == 0)         { res_init_scale = 2; has_res_init_scale = true; }
+        else if (strcmp(argv[i], "--attn-qk-norm") == 0)          attn_qk_norm = true;
+        else if (strcmp(argv[i], "--attn-score-softcap") == 0 && i + 1 < argc) {
+            attn_score_softcap = atof(argv[++i]);
+            if (attn_score_softcap < 0.0) attn_score_softcap = 0.0;
+            has_attn_score_softcap = true;
+        }
+        else if (strcmp(argv[i], "--head-gate") == 0)             head_gate = true;
+        else if (strcmp(argv[i], "--value-res") == 0)             value_res = true;
+        else if (strcmp(argv[i], "--res-scale") == 0)             res_scale = true;
+        else if (strcmp(argv[i], "--tie-embeddings") == 0)        tie_embeddings = true;
+        else if (strcmp(argv[i], "--ffn-act") == 0 && i + 1 < argc) {
+            const char *fa = argv[++i];
+            ffn_act = (strcmp(fa, "reglu") == 0) ? 1 : 0;
+            has_ffn_act = true;
+        }
+        else if (strcmp(argv[i], "--mtp-tie-head") == 0)          mtp_tie_head = true;
+        else if (strcmp(argv[i], "--patch-local-rec") == 0)       patch_local_rec = true;
         else if (strcmp(argv[i], "--attn-window") == 0 && i + 1 < argc) {
             long v = atol(argv[++i]);
             attn_window_cli = (v > 0) ? (uint32_t)v : 0u;
@@ -748,6 +790,7 @@ int main(int argc, char **argv)
             const char *sc = argv[++i];
             if      (strcmp(sc, "tiny") == 0)    scale = WUBU_SCALE_TINY;
             else if (strcmp(sc, "cluster") == 0) scale = WUBU_SCALE_CLUSTER;
+            else if (strcmp(sc, "thin16") == 0)  scale = WUBU_SCALE_THIN16;
             else                                 scale = WUBU_SCALE_BASE;
         } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             print_usage(argv[0]);
@@ -795,7 +838,9 @@ int main(int argc, char **argv)
             if (has_yarn_orig_ctx) m.cfg.rope_yarn_orig_ctx = rope_yarn_orig_ctx;
             if (has_delta_state_clip) m.cfg.delta_state_clip = (float)delta_state_clip;
             if (has_doc_reset_byte) m.cfg.doc_reset_byte = doc_reset_byte;
-            if (has_mtp_steps || has_mtp_weight || has_patch_size || has_patch_entropy || delta_mem || has_delta_rank || has_delta_beta) {
+            if (has_mtp_steps || has_mtp_weight || has_patch_size || has_patch_entropy || delta_mem || has_delta_rank || has_delta_beta ||
+                per_head_curv || adaptive_tangent_beta || orth_inject || has_res_init_scale || attn_qk_norm || has_attn_score_softcap ||
+                head_gate || value_res || res_scale || tie_embeddings || has_ffn_act || mtp_tie_head || patch_local_rec) {
                 WuBuConfig ov = m.cfg;
                 if (has_mtp_steps) ov.mtp_steps = (uint32_t)mtp_steps;
                 if (has_mtp_weight) ov.mtp_weight = (float)mtp_weight;
@@ -804,6 +849,19 @@ int main(int argc, char **argv)
                 if (delta_mem || has_delta_rank || has_delta_beta) ov.delta_mem = 1u;
                 if (has_delta_rank) ov.delta_rank = (uint32_t)delta_rank;
                 if (has_delta_beta) ov.delta_beta_init = (float)delta_beta_init;
+                if (per_head_curv) ov.per_head_curv = 1u;
+                if (adaptive_tangent_beta) ov.adaptive_tangent_beta = 1u;
+                if (orth_inject) ov.orth_inject = 1u;
+                if (has_res_init_scale) ov.res_init_scale = (uint32_t)res_init_scale;
+                if (attn_qk_norm) ov.attn_qk_norm = 1u;
+                if (has_attn_score_softcap) ov.attn_score_softcap = (float)attn_score_softcap;
+                if (head_gate) ov.head_gate = 1u;
+                if (value_res) ov.value_res = 1u;
+                if (res_scale) ov.res_scale = 1u;
+                if (tie_embeddings) ov.tie_embeddings = 1u;
+                if (has_ffn_act) ov.ffn_act = (uint32_t)ffn_act;
+                if (mtp_tie_head) ov.mtp_tie_head = 1u;
+                if (patch_local_rec) ov.patch_local_rec = 1u;
                 wubu_free(&m);
                 if (wubu_load_with_config(&m, resume_path, &ov) != 0) {
                     fprintf(stderr, "ERROR: failed to warm-start resume from %s\n", resume_path);
@@ -836,6 +894,19 @@ int main(int argc, char **argv)
             if (has_yarn_orig_ctx) cfg.rope_yarn_orig_ctx = rope_yarn_orig_ctx;
             if (has_delta_state_clip) cfg.delta_state_clip = (float)delta_state_clip;
             if (has_doc_reset_byte) cfg.doc_reset_byte = doc_reset_byte;
+            if (per_head_curv) cfg.per_head_curv = 1u;
+            if (adaptive_tangent_beta) cfg.adaptive_tangent_beta = 1u;
+            if (orth_inject) cfg.orth_inject = 1u;
+            if (has_res_init_scale) cfg.res_init_scale = (uint32_t)res_init_scale;
+            if (attn_qk_norm) cfg.attn_qk_norm = 1u;
+            if (has_attn_score_softcap) cfg.attn_score_softcap = (float)attn_score_softcap;
+            if (head_gate) cfg.head_gate = 1u;
+            if (value_res) cfg.value_res = 1u;
+            if (res_scale) cfg.res_scale = 1u;
+            if (tie_embeddings) cfg.tie_embeddings = 1u;
+            if (has_ffn_act) cfg.ffn_act = (uint32_t)ffn_act;
+            if (mtp_tie_head) cfg.mtp_tie_head = 1u;
+            if (patch_local_rec) cfg.patch_local_rec = 1u;
             apply_pretrain_overrides(&cfg, &pretrain_ov);
             apply_attn_overrides(&cfg, &ao);
             if (wubu_init(&m, &cfg, seed) != 0) {
