@@ -89,4 +89,21 @@ double wubu_zclip_scale(WuBuZClipState *st, double gnorm);
 int wubu_newton_schulz5(float *G, size_t rows, size_t cols,
                         int steps, double a, double b, double c, double eps);
 
+
+/* Per-step Polar Express optimal quintic Newton-Schulz orthogonalization (W2500-0503). */
+int wubu_newton_schulz_polar_express(float *G, size_t rows, size_t cols, int steps, double eps);
+
+/* Cautious Optimizer sign-agreement mask (W2500-0515):
+ * Zeroes coordinates where update[i] and grad[i] disagree in sign, rescaling by n / max(1, active).
+ * Returns fraction of surviving coordinates in [0, 1]. */
+double wubu_cautious_mask_apply(float *update, const double *grad, size_t n);
+
+/* NorMuon per-row variance normalization after orthogonalization (W2500-0514).
+ * row_var has length 'rows' (initialized to 0 on first call). */
+void wubu_normuon_row_normalize(float *G, float *row_var, size_t rows, size_t cols,
+                                double beta2, double eps);
+
+/* Norm-aware MuonIO per-row RMS scaling for embeddings and lm_head (W2500-0519). */
+void wubu_muon_io_scale(float *update, size_t rows, size_t cols, double max_row_rms);
+
 #endif /* WUBU_OPT_H */

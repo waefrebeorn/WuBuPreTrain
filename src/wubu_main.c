@@ -493,6 +493,23 @@ int main(int argc, char **argv)
     uint32_t rope_yarn_orig_ctx = 0u;
     bool   has_delta_state_clip = false;
     double delta_state_clip   = 0.0;
+    bool   has_delta_slow_decay = false;
+    double delta_slow_decay   = 0.0;
+    bool   has_delta_slow_mix = false;
+    double delta_slow_mix     = 0.0;
+    bool   has_delta_surprise_gate = false;
+    double delta_surprise_gate = 0.0;
+    bool   muon_polar_express = false;
+    bool   cautious_opt       = false;
+    bool   normuon            = false;
+    double muon_soft_alpha    = 0.0;
+    bool   muon_aspect_scale  = false;
+    double muon_io_clip       = 0.0;
+    double curv_max           = 0.0;
+    double spike_rollback_mult = 0.0;
+    double max_bn2_guard      = 0.0;
+    bool   eval_carry         = false;
+    int    eval_needle        = 0;
     bool   has_doc_reset_byte = false;
     uint32_t doc_reset_byte   = 0u;
     double zclip_z            = 0.0;
@@ -749,6 +766,51 @@ int main(int argc, char **argv)
             if (delta_state_clip < 0.0) delta_state_clip = 0.0;
             has_delta_state_clip = true;
         }
+        else if (strcmp(argv[i], "--delta-slow-decay") == 0 && i + 1 < argc) {
+            delta_slow_decay = atof(argv[++i]);
+            has_delta_slow_decay = true;
+        }
+        else if (strcmp(argv[i], "--delta-slow-mix") == 0 && i + 1 < argc) {
+            delta_slow_mix = atof(argv[++i]);
+            has_delta_slow_mix = true;
+        }
+        else if (strcmp(argv[i], "--delta-surprise-gate") == 0 && i + 1 < argc) {
+            delta_surprise_gate = atof(argv[++i]);
+            has_delta_surprise_gate = true;
+        }
+        else if (strcmp(argv[i], "--muon-polar-express") == 0) {
+            muon_polar_express = true;
+        }
+        else if (strcmp(argv[i], "--cautious-opt") == 0) {
+            cautious_opt = true;
+        }
+        else if (strcmp(argv[i], "--normuon") == 0) {
+            normuon = true;
+        }
+        else if (strcmp(argv[i], "--muon-soft-alpha") == 0 && i + 1 < argc) {
+            muon_soft_alpha = atof(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--muon-aspect-scale") == 0) {
+            muon_aspect_scale = true;
+        }
+        else if (strcmp(argv[i], "--muon-io-clip") == 0 && i + 1 < argc) {
+            muon_io_clip = atof(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--curv-max") == 0 && i + 1 < argc) {
+            curv_max = atof(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--spike-rollback-mult") == 0 && i + 1 < argc) {
+            spike_rollback_mult = atof(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--max-bn2-guard") == 0 && i + 1 < argc) {
+            max_bn2_guard = atof(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--eval-carry") == 0) {
+            eval_carry = true;
+        }
+        else if (strcmp(argv[i], "--eval-needle") == 0 && i + 1 < argc) {
+            eval_needle = atoi(argv[++i]);
+        }
         else if (strcmp(argv[i], "--doc-reset-byte") == 0 && i + 1 < argc) {
             int rb = atoi(argv[++i]);
             doc_reset_byte = (rb > 0 && rb < 256) ? (uint32_t)rb : 0u;
@@ -893,6 +955,9 @@ int main(int argc, char **argv)
             if (has_yarn_scale) cfg.rope_yarn_scale = (float)rope_yarn_scale;
             if (has_yarn_orig_ctx) cfg.rope_yarn_orig_ctx = rope_yarn_orig_ctx;
             if (has_delta_state_clip) cfg.delta_state_clip = (float)delta_state_clip;
+            if (has_delta_slow_decay) cfg.delta_slow_decay = (float)delta_slow_decay;
+            if (has_delta_slow_mix)   cfg.delta_slow_mix   = (float)delta_slow_mix;
+            if (has_delta_surprise_gate) cfg.delta_surprise_gate = (float)delta_surprise_gate;
             if (has_doc_reset_byte) cfg.doc_reset_byte = doc_reset_byte;
             if (per_head_curv) cfg.per_head_curv = 1u;
             if (adaptive_tangent_beta) cfg.adaptive_tangent_beta = 1u;
@@ -941,7 +1006,16 @@ int main(int argc, char **argv)
         tc.muon_mom_warmup = muon_mom_warmup;
         tc.muon_rms_match  = muon_rms_match;
         tc.mup_base_width  = mup_base_width;
-        tc.curv_lr_scale   = curv_lr_scale;
+        tc.curv_lr_scale       = curv_lr_scale;
+        tc.muon_polar_express  = muon_polar_express;
+        tc.cautious_opt        = cautious_opt;
+        tc.normuon             = normuon;
+        tc.muon_soft_alpha     = muon_soft_alpha;
+        tc.muon_aspect_scale   = muon_aspect_scale;
+        tc.muon_io_clip        = muon_io_clip;
+        tc.curv_max            = curv_max;
+        tc.spike_rollback_mult = spike_rollback_mult;
+        tc.max_bn2_guard       = max_bn2_guard;
         tc.save_path      = save_path;
         tc.grad_accum     = grad_accum;
         tc.lr_schedule    = (WuBuLrSchedule)m.cfg.lr_schedule;
@@ -1186,7 +1260,26 @@ int main(int argc, char **argv)
             fprintf(stderr, "[WuBu inference: %.1f tok/s]\n", tps);
             free(out);
         }
-        wubu_free(&m);
+        if (eval_carry && val_path) {
+        size_t ev_len = 0;
+        uint8_t *ev_data = read_entire_file(val_path, &ev_len);
+        if (ev_data && ev_len > 2u) {
+            WuBuEvalStats cev;
+            if (wubu_eval_bytes_carry(&m, ev_data, ev_len, 2048u, &cev) == 0) {
+                printf("[WuBu CARRY-EVAL] tokens=%zu loss=%.4f (%.4f BPC, PPL %.2f) | %.1f tok/s\n",
+                       cev.tokens_evaluated, cev.loss, cev.bpc, cev.ppl, cev.eval_tok_per_sec);
+            }
+        }
+        free(ev_data);
+    }
+    if (eval_needle > 0) {
+        double nbpc = 0.0, cbpc = 0.0;
+        if (wubu_eval_needle_retrieval(&m, "WuBu-Key: 948271-Hyperbolic", (size_t)eval_needle, &nbpc, &cbpc) == 0) {
+            printf("[WuBu NEEDLE-EVAL] haystack=%d needle_bpc=%.4f cold_bpc=%.4f delta=%.4f\n",
+                   eval_needle, nbpc, cbpc, nbpc - cbpc);
+        }
+    }
+    wubu_free(&m);
         return 0;
     }
 

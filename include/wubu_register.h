@@ -52,6 +52,13 @@ int  wubu_packed_f16_init(WuBuPackedMatrixF16 *pm, const float *src, size_t rows
 void wubu_packed_f16_destroy(WuBuPackedMatrixF16 *pm);
 void wubu_packed_f16_matvec(const WuBuPackedMatrixF16 *pm, const float *x, float *y);
 
+/* Quantized int8 matrix-vector product (W2500-1663, W2500-1664):
+ * y[r] = (sum_k W[r*cols+k] * x[k]) * w_scales[r] * x_scale.
+ * Uses AVX-512 VNNI vpdpbusd / AVX2 maddubs+madd with exact sign-offset correction. */
+void wubu_int8_matvec_simd(const int8_t *W, const float *w_scales,
+                           const int8_t *x, float x_scale,
+                           float *y, size_t rows, size_t cols);
+
 typedef struct {
     size_t n_elems;
     size_t f32_bytes;

@@ -271,3 +271,165 @@ int wubu_newton_schulz5(float *G, size_t rows, size_t cols,
     free(buf);
     return 0;
 }
+
+/* Polar Express 5-step per-iteration optimal quintic NS coefficients (W2500-0503). */
+static const double k_polar_express_abc[5][3] = {
+    { 8.28721201814563,  -23.595886519098837, 17.300387312530933 },
+    { 4.107059111542203,  -2.9478499167379106, 0.5448431082926601 },
+    { 3.9486908534822946, -2.908902115962949,  0.5518191394370137 },
+    { 3.3184196573706015, -2.488488024314874,  0.51004894012372   },
+    { 2.300652019954817,  -1.6689039845747493, 0.4188073119525673 }
+};
+
+int wubu_newton_schulz_polar_express(float *G, size_t rows, size_t cols, int steps, double eps)
+{
+    if (!G || rows == 0u || cols == 0u || steps < 0) return -1;
+    if (steps == 0) return 0;
+
+    const size_t total = rows * cols;
+    double norm2 = 0.0;
+    for (size_t i = 0; i < total; i++) {
+        double v = (double)G[i];
+        norm2 += v * v;
+    }
+    if (norm2 <= 1e-30) return 0;
+
+    /* Polar Express scales initial X by 1 / (1.02 * ||G||_F + eps) for spectral-radius safety */
+    const double inv_norm = 1.0 / (1.02 * sqrt(norm2) + (eps > 0.0 ? eps : 1e-7));
+    const bool transposed = (rows > cols);
+    const size_t m = transposed ? cols : rows;
+    const size_t n = transposed ? rows : cols;
+    const size_t mn = m * n;
+    const size_t mm = m * m;
+
+    float *buf = (float *)wubu_aligned_alloc(64u, (2u * mn + 3u * mm) * sizeof(float));
+    if (!buf) return -1;
+
+    float *X     = buf;
+    float *X_new = X + mn;
+    float *A     = X_new + mn;
+    float *A2    = A + mm;
+    float *B     = A2 + mm;
+
+    if (transposed) {
+        for (size_t r = 0; r < rows; r++) {
+            for (size_t k = 0; k < cols; k++) {
+                X[k * rows + r] = (float)((double)G[r * cols + k] * inv_norm);
+            }
+        }
+    } else {
+        for (size_t i = 0; i < total; i++) {
+            X[i] = (float)((double)G[i] * inv_norm);
+        }
+    }
+
+    WuBuTileConfig tcfg;
+    memset(&tcfg, 0, sizeof(tcfg));
+    tcfg.max_scratch_bytes = 64u * 1024u;
+    tcfg.order = WUBU_TILE_Z_ORDER;
+
+    for (int it = 0; it < steps; it++) {
+        int tbl_idx = (it < 5) ? it : 4;
+        const float af = (float)k_polar_express_abc[tbl_idx][0];
+        const float bf = (float)k_polar_express_abc[tbl_idx][1];
+        const float cf = (float)k_polar_express_abc[tbl_idx][2];
+
+        wubu_tiled_gemm(m, m, n, X, false, X, true, A, false, &tcfg, NULL);
+        wubu_tiled_gemm(m, m, m, A, false, A, false, A2, false, &tcfg, NULL);
+        for (size_t i = 0; i < mm; i++) {
+            B[i] = bf * A[i] + cf * A2[i];
+        }
+        wubu_tiled_gemm(m, n, m, B, false, X, false, X_new, false, &tcfg, NULL);
+        for (size_t i = 0; i < mn; i++) {
+            X_new[i] = af * X[i] + X_new[i];
+        }
+        float *tmp = X;
+        X = X_new;
+        X_new = tmp;
+    }
+
+    if (transposed) {
+        for (size_t r = 0; r < rows; r++) {
+            for (size_t k = 0; k < cols; k++) {
+                G[r * cols + k] = X[k * rows + r];
+            }
+        }
+    } else {
+        memcpy(G, X, total * sizeof(float));
+    }
+
+    wubu_aligned_free(buf);
+    return 0;
+}
+
+double wubu_cautious_mask_apply(float *update, const double *grad, size_t n)
+{
+    if (!update || !grad || n == 0u) return 1.0;
+    size_t active = 0u;
+    for (size_t i = 0; i < n; i++) {
+        if ((double)update[i] * grad[i] > 0.0) {
+            active++;
+        } else {
+            update[i] = 0.0f;
+        }
+    }
+    if (active == 0u) return 0.0;
+    float scale = (float)((double)n / (double)active);
+    /* Cap scale at 4.0f to prevent amplifying tiny active subsets */
+    if (scale > 4.0f) scale = 4.0f;
+    for (size_t i = 0; i < n; i++) {
+        update[i] *= scale;
+    }
+    return (double)active / (double)n;
+}
+
+void wubu_normuon_row_normalize(float *G, float *row_var, size_t rows, size_t cols,
+                                double beta2, double eps)
+{
+    if (!G || !row_var || rows == 0u || cols == 0u) return;
+    if (beta2 < 0.0 || beta2 >= 1.0) beta2 = 0.95;
+    if (eps <= 0.0) eps = 1e-8;
+
+    double sum_var = 0.0;
+    for (size_t r = 0; r < rows; r++) {
+        const float *row = G + r * cols;
+        double ms = 0.0;
+        for (size_t c = 0; c < cols; c++) {
+            double v = (double)row[c];
+            ms += v * v;
+        }
+        ms /= (double)cols;
+        double v_new = (row_var[r] > 0.0f)
+            ? (beta2 * (double)row_var[r] + (1.0 - beta2) * ms)
+            : ms;
+        row_var[r] = (float)v_new;
+        sum_var += v_new;
+    }
+    double global_rms = sqrt(sum_var / (double)rows + eps);
+    for (size_t r = 0; r < rows; r++) {
+        double r_rms = sqrt((double)row_var[r] + eps);
+        float scale = (float)(global_rms / r_rms);
+        float *row = G + r * cols;
+        for (size_t c = 0; c < cols; c++) {
+            row[c] *= scale;
+        }
+    }
+}
+
+void wubu_muon_io_scale(float *update, size_t rows, size_t cols, double max_row_rms)
+{
+    if (!update || rows == 0u || cols == 0u || max_row_rms <= 0.0) return;
+    for (size_t r = 0; r < rows; r++) {
+        float *row = update + r * cols;
+        double ms = 0.0;
+        for (size_t c = 0; c < cols; c++) {
+            double v = (double)row[c];
+            ms += v * v;
+        }
+        double rms = sqrt(ms / (double)cols + 1e-12);
+        if (rms > max_row_rms) {
+            float sc = (float)(max_row_rms / rms);
+            for (size_t c = 0; c < cols; c++) row[c] *= sc;
+        }
+    }
+}

@@ -90,6 +90,10 @@ typedef struct {
     uint32_t rope_yarn_orig_ctx;/* YaRN original context length (0=ctx_len, CLI --rope-yarn-orig-ctx) */
     float    delta_state_clip;  /* Per-head DeltaNet-2 Frobenius norm cap (<=0 disables, CLI --delta-state-clip) */
     uint32_t doc_reset_byte;    /* Document boundary reset byte 1..255 (0 disables, CLI --doc-reset-byte) */
+    /* Wave 3B long-context memory knobs (defaults 0.0f = disabled) */
+    float    delta_slow_decay;  /* Dual fast/slow recurrent state EMA decay gamma in (0,1) (W2500-1251) */
+    float    delta_slow_mix;    /* Blend weight for slow state readout in [0,1] (0 disables, W2500-1251) */
+    float    delta_surprise_gate; /* Titans surprise-gated write gain (>0 enables, W2500-1272, W2500-1458) */
     /* Wave 2A architecture, tiny-SLM, and byte-patch/MTP upgrades */
     uint32_t per_head_curv;         /* 0=shared layer c, 1=per-head learnable Poincare curvature */
     uint32_t adaptive_tangent_beta; /* 0=global tangent_beta, 1=learnable per-layer tangent_beta */
@@ -224,6 +228,16 @@ typedef struct {
     bool           muon_rms_match;   /* Match Muon update RMS to AdamW (0.2*sqrt(max(rows,cols))) */
     uint32_t       mup_base_width;   /* muP base width d_0 for width-ratio LR scaling (0 disables) */
     double         curv_lr_scale;    /* Decoupled LR multiplier for curvature alpha_c (<=0 means 1.0) */
+    /* Wave 3B optimizer & stability knobs */
+    bool           muon_polar_express;  /* Per-step Polar Express NS coefficients (W2500-0503) */
+    bool           cautious_opt;        /* Cautious sign-agreement mask on updates (W2500-0515) */
+    bool           normuon;             /* NorMuon per-row variance normalization (W2500-0514) */
+    double         muon_soft_alpha;     /* Soft-Muon blend with raw momentum in [0,1] (W2500-0512) */
+    bool           muon_aspect_scale;   /* Scale Muon updates by sqrt(max(1, rows/cols)) (W2500-0509) */
+    double         muon_io_clip;        /* Norm-aware MuonIO row RMS cap for emb/lm_head (W2500-0519) */
+    double         curv_max;            /* Hard curvature ceiling projection (<=0 disables, W2500-0541/0542) */
+    double         spike_rollback_mult; /* Loss spike rollback threshold + LR halving (<=0 disables, W2500-0719/0721) */
+    double         max_bn2_guard;       /* Hard max_ball_norm2 guard threshold in (0,1) (<=0 disables, W2500-0731) */
 } WuBuTrainConfig;
 
 typedef struct {
@@ -258,7 +272,8 @@ typedef struct {
     WuBuConfig cfg;
     float         *h_state;
     float         *conv_state;
-    float         *delta_state;    /* O(1) recurrent DeltaNet-2 state: n_slots * H * R * R */
+    float         *delta_state;      /* O(1) recurrent DeltaNet-2 fast state: n_slots * H * R * R */
+    float         *delta_slow_state; /* Dual slow recurrent state slab when delta_slow_mix > 0 (W2500-1251) */
     float         *scratch;
     size_t         n_state_slots;
     WuBuBallAttnSlotState *attn_slots; /* [n_state_slots] when attn_window > 0 */
@@ -334,6 +349,25 @@ int wubu_adapt_online(WuBuModel *m,
 int  wubu_state_init(WuBuState *st, const WuBuConfig *cfg);
 void wubu_state_reset(WuBuState *st);
 void wubu_state_free(WuBuState *st);
+/* Serialize / deserialize recurrent WuBuState for long-context resume (W2500-1283). */
+int  wubu_state_save(const WuBuState *st, const char *path);
+int  wubu_state_load(WuBuState *st, const char *path);
+
+/* Cross-chunk recurrent state carryover byte evaluation (W2500-1284). */
+int  wubu_eval_bytes_carry(const WuBuModel *m,
+                           const uint8_t *data,
+                           size_t data_len,
+                           size_t max_tokens,
+                           WuBuEvalStats *out);
+
+/* Needle-in-haystack retrieval eval harness (W2500-1491):
+ * Compares needle BPC after haystack context vs cold-start needle BPC. */
+int  wubu_eval_needle_retrieval(const WuBuModel *m,
+                                const char *needle,
+                                size_t haystack_len,
+                                double *out_needle_bpc,
+                                double *out_cold_bpc);
+
 void wubu_step_token(const WuBuModel *m, WuBuState *st,
                           uint8_t tok, float *out_logits_256);
 
