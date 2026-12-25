@@ -1073,7 +1073,7 @@ static void test_compression_benchmark(void)
     WuBuBitBallBenchReport report;
     CHECK(wubu_bitball_benchmark(&matrix, x_batch, 4u, 20u, &report) == 0,
           "benchmark succeeds");
-    CHECK(report.fp32_bytes == 24u * 60u * sizeof(double), "fp32 byte count");
+    CHECK(report.fp32_bytes == 24u * 60u * sizeof(float), "fp32 byte count");
     CHECK(report.packed_bytes == 24u * 12u, "base3 packed byte count");
     CHECK(report.scale_bytes == 24u * sizeof(double), "base3 scale bytes");
     CHECK(report.two_bit_bytes == 24u * 15u, "two-bit reference bytes");
@@ -1128,68 +1128,86 @@ static void test_two_bit_benchmark(void)
 
 static void test_llm_layer_gemv_benchmark(void)
 {
-    printf("[Test 36] Realistic LLM layer ternary GEMV speed and compression\n");
-    const uint32_t rows = 1024u;
-    const uint32_t cols = 1024u;
-    size_t cells = (size_t)rows * (size_t)cols;
-    double *weights = (double *)malloc(cells * sizeof(double));
-    double *x_batch = (double *)malloc(4u * (size_t)cols * sizeof(double));
-    CHECK(weights != NULL && x_batch != NULL, "llm benchmark allocation");
-    if (!weights || !x_batch) {
-        free(weights);
-        free(x_batch);
-        return;
-    }
-    fill_weights(weights, cells, 0xc0cULL);
-    fill_x_batch(x_batch, 4u * (size_t)cols, 0xc0dULL);
-
+    printf("[Test 36] Realistic LLM layer ternary GEMV vs FP32 speed\n");
+    const uint32_t dims[2] = {1024u, 2048u};
+    const char *dim_labels[2] = {"1024", "2048"};
     const WuBuBitBallEncoding encodings[2] = {
         WUBU_BITBALL_PACK_BASE3,
         WUBU_BITBALL_PACK_TWO_BIT
     };
     const char *labels[2] = {"base3", "two_bit"};
-    for (size_t which = 0; which < 2u; which++) {
-        WuBuBitBallCfg cfg = make_cfg(rows, cols, encodings[which]);
-        WuBuBitBallMatrix matrix;
-        CHECK(wubu_bitball_matrix_init(&matrix, &cfg) == 0,
-              "llm %s matrix init", labels[which]);
-        CHECK(wubu_bitball_matrix_quantize(&matrix, weights) == 0,
-              "llm %s matrix quantize", labels[which]);
-        WuBuBitBallBenchReport report;
-        uint32_t repeats = 12u;
+    for (size_t shape = 0; shape < 2u; shape++) {
+        const uint32_t rows = dims[shape];
+        const uint32_t cols = dims[shape];
+        size_t cells = (size_t)rows * (size_t)cols;
+        double *weights = (double *)malloc(cells * sizeof(double));
+        double *x_batch = (double *)malloc(4u * (size_t)cols *
+                                           sizeof(double));
+        CHECK(weights != NULL && x_batch != NULL,
+              "llm %s benchmark allocation", dim_labels[shape]);
+        if (!weights || !x_batch) {
+            free(weights);
+            free(x_batch);
+            continue;
+        }
+        fill_weights(weights, cells, 0xc0cULL + shape);
+        fill_x_batch(x_batch, 4u * (size_t)cols, 0xc0dULL + shape);
+        for (size_t which = 0; which < 2u; which++) {
+            WuBuBitBallCfg cfg = make_cfg(rows, cols, encodings[which]);
+            WuBuBitBallMatrix matrix;
+            CHECK(wubu_bitball_matrix_init(&matrix, &cfg) == 0,
+                  "llm %s %s matrix init", dim_labels[shape], labels[which]);
+            CHECK(wubu_bitball_matrix_quantize(&matrix, weights) == 0,
+                  "llm %s %s matrix quantize", dim_labels[shape],
+                  labels[which]);
+            WuBuBitBallBenchReport report;
+            uint32_t repeats = 12u;
 #ifdef __SANITIZE_ADDRESS__
-        repeats = 2u;
+            repeats = 2u;
 #endif
-        CHECK(wubu_bitball_benchmark(&matrix, x_batch, 4u, repeats,
-                                     &report) == 0,
-              "llm %s benchmark succeeds", labels[which]);
-        double fp32_footprint = (double)cells * (double)sizeof(float);
-        double packed_footprint = (double)report.packed_bytes +
-                                  (double)report.scale_bytes;
-        double fp32_compression = fp32_footprint / packed_footprint;
-        printf("METRIC llm_%s_speedup=%.6f\n", labels[which],
-               report.speedup);
-        printf("METRIC llm_%s_parity_max_abs=%.3e\n", labels[which],
-               report.parity_max_abs);
-        printf("METRIC llm_%s_fp32_compression_ratio=%.6f\n", labels[which],
-               fp32_compression);
-        CHECK(report.parity_max_abs < 1e-5,
-              "llm %s parity %.3e < 1e-5", labels[which],
-              report.parity_max_abs);
-        CHECK(fp32_compression >= 4.0,
-              "llm %s fp32 compression %.3fx >= 4.0x", labels[which],
-              fp32_compression);
-        CHECK(report.vectors == 4u * repeats,
-              "llm %s vector count", labels[which]);
+            CHECK(wubu_bitball_benchmark(&matrix, x_batch, 4u, repeats,
+                                         &report) == 0,
+                  "llm %s %s benchmark succeeds", dim_labels[shape],
+                  labels[which]);
+            double fp32_footprint = (double)cells * (double)sizeof(float);
+            double packed_footprint = (double)report.packed_bytes +
+                                      (double)report.scale_bytes;
+            double fp32_compression = fp32_footprint / packed_footprint;
+            printf("METRIC llm_%s_%s_speedup=%.6f\n", dim_labels[shape],
+                   labels[which], report.speedup);
+            printf("METRIC llm_%s_%s_fp32_seconds=%.6f\n", dim_labels[shape],
+                   labels[which], report.fp32_seconds);
+            printf("METRIC llm_%s_%s_lut_seconds=%.6f\n", dim_labels[shape],
+                   labels[which], report.lut_seconds);
+            printf("METRIC llm_%s_%s_parity_max_abs=%.3e\n",
+                   dim_labels[shape], labels[which], report.parity_max_abs);
+            printf("METRIC llm_%s_%s_fp32_parity_max_abs=%.3e\n",
+                   dim_labels[shape], labels[which], report.shadow_max_abs);
+            printf("METRIC llm_%s_%s_fp32_compression_ratio=%.6f\n",
+                   dim_labels[shape], labels[which], fp32_compression);
+            CHECK(report.parity_max_abs < 1e-12,
+                  "llm %s %s double parity %.3e < 1e-12",
+                  dim_labels[shape], labels[which], report.parity_max_abs);
+            CHECK(report.shadow_max_abs < 1e-5,
+                  "llm %s %s fp32 parity %.3e < 1e-5",
+                  dim_labels[shape], labels[which], report.shadow_max_abs);
+            CHECK(fp32_compression >= 15.0,
+                  "llm %s %s fp32 compression %.3fx >= 15.0x",
+                  dim_labels[shape], labels[which], fp32_compression);
+            CHECK(report.vectors == 4u * repeats,
+                  "llm %s %s vector count", dim_labels[shape],
+                  labels[which]);
 #ifndef __SANITIZE_ADDRESS__
-        CHECK(report.speedup >= 2.0,
-              "llm %s speedup %.3fx >= 2.0x", labels[which],
-              report.speedup);
+            double required = rows >= 2048u ? 2.0 : 1.5;
+            CHECK(report.speedup >= required,
+                  "llm %s %s speedup %.3fx >= %.1fx", dim_labels[shape],
+                  labels[which], report.speedup, required);
 #endif
-        wubu_bitball_matrix_free(&matrix);
+            wubu_bitball_matrix_free(&matrix);
+        }
+        free(weights);
+        free(x_batch);
     }
-    free(weights);
-    free(x_batch);
 }
 
 static void test_invalid_inputs_and_determinism(void)

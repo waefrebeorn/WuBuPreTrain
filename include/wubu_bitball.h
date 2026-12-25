@@ -56,7 +56,8 @@ typedef struct {
     uint32_t groups;
     WuBuBitBallEncoding encoding;
     uint32_t packed_row_bytes;
-    uint8_t *packed;              /* [rows * packed_row_bytes] */
+    uint8_t *packed;              /* [packed_row_bytes * rows], byte-column
+                                   * major: packed[byte_col * rows + row] */
     double *scales;               /* [rows * groups] */
     double *shadow;               /* [rows * cols] */
 } WuBuBitBallMatrix;

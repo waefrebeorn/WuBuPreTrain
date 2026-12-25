@@ -33,7 +33,7 @@ DEPS := $(OBJ_STD:.o=.d) $(OBJ_FAST:.o=.d) $(OBJ_SAN:.o=.d) \
         obj/std/tests/test_wubu_pretrain.d obj/san/tests/test_wubu_pretrain.d \
         obj/std/tests/test_kvfs_pager.d obj/san/tests/test_kvfs_pager.d \
         obj/std/tests/test_plato_absorb.d obj/san/tests/test_plato_absorb.d \
-        obj/std/tests/test_bitball.d obj/san/tests/test_bitball.d
+        obj/fast/tests/test_bitball.d obj/san/tests/test_bitball.d
 
 .PHONY: all fast wubu-model wubu-fast stream test san tsan eval-regress demo bench data corpus clean
 
@@ -87,8 +87,8 @@ test_kvfs_pager: obj/std/src/wubu_kvfs_pager.o obj/std/tests/test_kvfs_pager.o
 test_plato_absorb: $(OBJ_STD) obj/std/tests/test_plato_absorb.o
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
-test_bitball: obj/std/src/wubu_bitball.o obj/std/tests/test_bitball.o
-	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
+test_bitball: obj/fast/src/wubu_bitball.o obj/fast/tests/test_bitball.o
+	$(CC) $(FASTFLG) $^ -o $@ $(LDFLAGS)
 
 test: test_wubu_pretrain test_kvfs_pager test_plato_absorb test_bitball
 	./test_wubu_pretrain
