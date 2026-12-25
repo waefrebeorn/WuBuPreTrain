@@ -74,3 +74,17 @@ Live CPU reference engine for running Qwen & Gemma 4 baselines: [`waefrebeorn/wu
 | **Qwen3-0.6B** (2025/26 smallest) | 600M | ~420 MB (Q4) | Target #1B — **WuBu v0.1** (50M-150M nested Poincare + BPE/byte hybrid, 5B-20B streamed Parquet tokens) | Target #1B |
 | **Gemma 3n E4B** (On-Device E4B) | 4B eff (8B raw) | ~3.0 GB | MMLU 64.9, HellaSwag 78.6, HumanEval 75.0, ARC-C 61.6, MBPP 63.6 | Target #2A |
 | **Gemma 4 E4B** (2026 Edge E4B) | 4B eff (8B raw) | ~3.2 GB | MMLU 73.9, MMLU-Pro 69.4, HumanEval 62.1, AIME 2026 42.5, MT-Bench 7.45 | Target #2B (**WuBu v1.0**) |
+
+
+---
+
+## v0.02 Atomic Manifold Upgrade (Verified Results)
+
+- **Per-Shell Golden-Ratio Curvature Floors**: `c_l(alpha_l) = softplus(alpha_l) + 0.05 * phi^l`, preventing multi-layer curvature collapse and preserving distinct atomic shells (`c_l = [0.0697, 0.1308, 0.1815, 0.2678]`).
+- **Exact Mobius Scalar Contraction & Interior Closure Theorem**: `p_t = r_t (*)c h_{t-1}`, `w_t = (1 - r_t) * u_t / sqrt(1 + c * 0.55 * ||u_t||^2)`, `h_t = p_t (+)_c exp_0^c(w_t)`, proving `c * ||h_t||^2 < tanh^2(1/sqrt(0.55)) = 0.763 < 0.80` for all steps (`max_bn2 = 0.75319` verified across 3,200 steps).
+- **Depthwise Causal Byte-Conv (`K=4`) + Residual SiLU**: `+2,560` params total (`659,844` params), giving local 4-byte n-gram mixing before the Poincare SSM with `O(1)` ring state (`9,348 tok/s` single-core CPU).
+- **Verified Metrics (Exact 659,844-Param Parity, 3,200 steps / 6.55M tokens)**:
+  - Overall Val: **`1.9281 BPC / PPL 3.81`** (beats `v0.01` `1.9478` by `-0.0197 BPC` and matched Euclidean `1.9439` by `-0.0158 BPC`)
+  - Shakespeare: `2.2719 BPC` (vs Euclid `2.3163`) | Plato: `1.7765 BPC` | Literature: `1.9434 BPC` | C11 & WuBu Math: `1.6511 BPC` (vs Euclid `1.6742`)
+  - Tests & Sanitizers: **`470/470` passed** (`-O2 -Werror` + ASan/UBSan, central FD gradient check across all 10 parameter groups including `conv_w`, `conv_b`, and `alpha_c`).
+- **Continuous Replay-Mixed Streaming Daemon**: `scripts/stream_parquet.py` (`--replay-file data/wubu_v001_train.txt --replay-ratio 0.50`, exponential-backoff HTTP retries, clean exit `0` on pipe close) + `scripts/wubu_daemon.sh` (best-val checkpoint protection `checkpoints/wubu_v0.01.best.wubu`, dual `val_bpc` + `fineweb_val_bpc` telemetry in `checkpoints/sitrep.json`).

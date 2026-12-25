@@ -23,7 +23,8 @@
 #include <stdio.h>
 
 #define WUBU_V001_MAGIC      "WUBU0001"
-#define WUBU_V001_VERSION    1u
+#define WUBU_V001_VERSION    2u
+#define WUBU_V001_CONV_K     4u
 #define WUBU_V001_VOCAB      256u
 #define WUBU_V001_MAX_LAYERS 16u
 
@@ -62,6 +63,8 @@ typedef struct {
     size_t         off_lm_b;
     /* Offsets within each layer */
     size_t         lo_ln1;
+    size_t         lo_conv_w;
+    size_t         lo_conv_b;
     size_t         lo_w_in;
     size_t         lo_w_decay;
     size_t         lo_b_decay;
@@ -122,6 +125,7 @@ typedef struct {
 typedef struct {
     WuBuV001Config cfg;
     float         *h_state;
+    float         *conv_state;
     float         *scratch;
 } WuBuV001State;
 

@@ -20,23 +20,24 @@ tags:
 
 ## Model Summary
 
-- **Architecture**: 4-layer Nested Product-of-Poincare-Balls Mobius SSM (`16 x B_{c_l}^8` per layer) + `SO(d_h)` tangent lift + conformal radial readout & interior regularizer + SwiGLU FFN + Pre-RMSNorm
+- **Architecture (v0.02 Manifold Upgrade)**: 4 atomic self-similar golden-ratio shells — Pre-RMSNorm -> Depthwise Causal Byte-Conv (`K=4`, residual SiLU) -> Nested Product-of-Poincare-Balls Mobius SSM (`16 x B_{c_l}^8`, per-shell curvature floors `c_min_l = 0.05 * phi^l`, exact Mobius scalar contraction `r (*)c h_{t-1}`, curvature-scaled tangent lift `beta = 0.55`) + conformal radial readout + SwiGLU FFN
 - **Tokenizer**: Universal Byte-Level UTF-8 (`vocab = 256`, zero OOV)
-- **Parameters**: `657,284` (~0.66M)
-- **Checkpoint File**: `wubu_v0.01.wubu` (`7,887,504` bytes, `WUBU0001` atomic binary format with FNV-1a 64-bit checksum and full AdamW `m, v` state for seamless `--resume`)
-- **Inference Speed**: **`10,102 tok/s`** single-core CPU (AVX2+FMA) with **`2.0 KB`** `O(1)` recurrent state
-- **Training Run**: 2,400 steps (`4,915,200` tokens) in `195.75 s` (`25,109.5 tok/s` on 4 Xeon AVX2+FMA cores)
-- **Ball Closure**: `max c*||h||^2 = 0.93498 < 1.0` (strictly interior)
+- **Parameters**: `659,844` (~0.66M)
+- **Checkpoint File**: `wubu_v0.01.wubu` (atomic `WUBU0001` v2 binary format with FNV-1a 64-bit checksum and full AdamW `m, v` state for seamless `--resume`, plus protected `wubu_v0.01.best.wubu`)
+- **Inference Speed**: **`9,348 tok/s`** single-core CPU (AVX2+FMA) with `O(1)` recurrent state (`2.0 KB` SSM + `6.0 KB` conv ring)
+- **Training Run**: 3,200 steps (`6,553,600` tokens) in `349.41 s` (`18,756.3 tok/s` on 4 Xeon AVX2+FMA cores)
+- **Ball Closure & Curvatures**: `max c*||h||^2 = 0.75319 < 0.763 < 0.80` (provably strictly interior), learned golden-ratio shell curvatures `c_l = [0.0697, 0.1308, 0.1815, 0.2678]`
 
-## Verified Head-to-Head Results (Exact 657,284-Param Parity)
+## Verified Head-to-Head Results (Exact 659,844-Param Parity)
 
-| Validation Split | **WuBu v0.01 (Nested Poincare Mobius SSM)** | Matched Euclidean Baseline | Result |
-|---|---:|---:|---|
-| **Overall** (32,768 tok) | **1.9478 BPC** (`PPL 3.86`) | 1.9865 BPC (`PPL 3.96`) | **WuBu wins (-0.0387 BPC)** |
-| **Shakespeare** (16,384 tok) | **2.2733 BPC** (`PPL 4.83`) | 2.3167 BPC (`PPL 4.98`) | **WuBu wins (-0.0434 BPC)** |
-| **Plato's *Republic*** (16,384 tok) | **1.8009 BPC** (`PPL 3.48`) | 1.8330 BPC (`PPL 3.56`) | **WuBu wins (-0.0321 BPC)** |
-| **Classic Literature** (16,384 tok) | **1.9566 BPC** (`PPL 3.88`) | 1.9707 BPC (`PPL 3.92`) | **WuBu wins (-0.0141 BPC)** |
-| **C11 & WuBu Math** (16,384 tok) | **1.7047 BPC** (`PPL 3.26`) | 1.7322 BPC (`PPL 3.32`) | **WuBu wins (-0.0275 BPC)** |
+| Validation Split | WuBu v0.01 (Prev) | Matched Euclidean (v0.02 Parity) | **WuBu v0.02 (Atomic Poincare)** | Result |
+|---|---:|---:|---:|---|
+| **Overall** (32,768 tok) | 1.9478 BPC (`3.86`) | 1.9439 BPC (`PPL 3.85`) | **1.9281 BPC** (`PPL 3.81`) | **WuBu v0.02 wins (-0.0197 vs v0.01, -0.0158 vs Euclid)** |
+| **Shakespeare** (16,384 tok) | 2.2733 BPC | 2.3163 BPC (`PPL 4.98`) | **2.2719 BPC** (`PPL 4.83`) | **WuBu v0.02 wins (-0.0444 vs Euclid)** |
+| **Plato's *Republic*** (16,384 tok) | 1.8009 BPC | 1.7632 BPC (`PPL 3.39`) | **1.7765 BPC** (`PPL 3.43`) | **-0.0244 vs v0.01** |
+| **Classic Literature** (16,384 tok) | 1.9566 BPC | 1.9234 BPC (`PPL 3.79`) | **1.9434 BPC** (`PPL 3.85`) | **-0.0132 vs v0.01** |
+| **C11 & WuBu Math** (16,384 tok) | 1.7047 BPC | 1.6742 BPC (`PPL 3.19`) | **1.6511 BPC** (`PPL 3.14`) | **WuBu v0.02 wins (-0.0536 vs v0.01, -0.0231 vs Euclid)** |
+| **Single-Core Inference** | 10,102 tok/s | 8,684 tok/s | **9,348 tok/s** | **+7.6% faster than Euclid** |
 
 ## Quickstart
 

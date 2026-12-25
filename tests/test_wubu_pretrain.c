@@ -490,12 +490,17 @@ static void test_v001_base_model(void)
     double max_bn2 = 0.0;
     double base_loss = wubu_v001_seq_forward_backward(&m, (const uint8_t *)sample, slen, grad, &max_bn2);
     CHECK(base_loss > 0.0 && isfinite(base_loss), "v0.01 forward loss finite: %.4f", base_loss);
-    CHECK(max_bn2 >= 0.0 && max_bn2 < 1.0, "v0.01 Poincare ball closure bn2=%.6f < 1.0", max_bn2);
+    CHECK(max_bn2 >= 0.0 && max_bn2 < 0.80, "v0.02 Poincare ball interior closure bn2=%.6f < 0.80", max_bn2);
+    CHECK(wubu_v001_layer_curvature(&m, 1) > wubu_v001_layer_curvature(&m, 0) * 1.5,
+          "v0.02 golden-ratio per-shell curvature floors (c0=%.4f < c1=%.4f)",
+          wubu_v001_layer_curvature(&m, 0), wubu_v001_layer_curvature(&m, 1));
 
-    /* Central finite-difference check across diverse parameter groups including curvature alpha_c */
-    size_t probe_idx[8] = {
+    /* Central finite-difference check across diverse parameter groups including conv_w, conv_b, and curvature alpha_c */
+    size_t probe_idx[10] = {
         m.off_emb + (size_t)'R' * cfg.d_model + 3u,
         m.off_layers + m.lo_ln1 + 2u,
+        m.off_layers + m.lo_conv_w + 6u,
+        m.off_layers + m.lo_conv_b + 2u,
         m.off_layers + m.lo_w_in + 5u,
         m.off_layers + m.lo_w_decay + 7u,
         m.off_layers + m.lo_b_decay + 1u,
@@ -503,9 +508,9 @@ static void test_v001_base_model(void)
         m.off_layers + m.lo_w_gate + 4u,
         m.off_lm_w + (size_t)'O' * cfg.d_model + 1u
     };
-    const float eps = 1e-3f;
+    const float eps = 2e-3f;
     double max_rel_err = 0.0;
-    for (int k = 0; k < 8; k++) {
+    for (int k = 0; k < 10; k++) {
         size_t idx = probe_idx[k];
         float orig = m.params[idx];
         m.params[idx] = orig + eps;

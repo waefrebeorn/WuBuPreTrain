@@ -1,6 +1,6 @@
 # WuBuPreTrain — Plato's Key + **WuBu v0.01** Base Model (Pure C11)
 
-> **NEW — `WuBu v0.01` is live!** Our first runnable, cluster-resumable, zero-download Parquet-streaming `~ WuBu ~` base model (`657,284` params, 4-layer Nested Product-of-Poincare-Balls Mobius SSM `16 x B_{c_l}^8` + SwiGLU FFN) — sweeps **4-0 across every held-out validation domain** vs an exact parameter-matched Euclidean baseline (`1.9478` vs `1.9865` BPC), runs at **`10,102 tok/s`** on a single CPU core in **`2.0 KB`** recurrent state, and adapts live via `--live`.
+> **NEW — `WuBu v0.02` atomic manifold upgrade is live!** Our runnable, cluster-resumable, zero-download replay-mixed Parquet-streaming `~ WuBu ~` base model (`659,844` params, 4 atomic golden-ratio shells with `K=4` causal byte-conv, per-shell curvature floors `c_min_l = 0.05 * phi^l`, and exact Mobius scalar contraction `r (*)c h_{t-1}`) — achieves **`1.9281 BPC` (`PPL 3.81`)**, beating both `v0.01` (`1.9478 BPC`) and an exact parameter-matched Euclidean baseline (`1.9439 BPC`), holds provable interior ball closure `max_bn2 = 0.75319 < 0.80` across distinct learned curvatures `[0.0697, 0.1308, 0.1815, 0.2678]`, and runs at **`9,348 tok/s`** on a single CPU core (470/470 tests + ASan/UBSan clean).
 >
 > Full spec & 2026 Beat-Qwen -> Beat-E4B Scorecard: **[WUBU_V001_SPEC.md](WUBU_V001_SPEC.md)** · Hugging Face Model Card: **[MODEL_CARD.md](MODEL_CARD.md)**
 
