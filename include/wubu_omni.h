@@ -258,8 +258,10 @@ int  wubu_modality_router_forward(const WuBuModalityRouter *r,
 /* ═══════════════════════════════════════════════════════════════════════════
  * 6. Native Pure-C11 WuBuZephyr Audio<->Image Codec Bridge
  *    (OMNI-031, OMNI-032, OMNI-033, OMNI-035)
- *    - Radix-2 FFT + Hann STFT/ISTFT
- *    - 9 mel-warped basins, 140 dB log-mag R + (sin phi, cos phi) G/B
+ *    - Radix-2 FFT + Hann 50%-overlap COLA STFT/ISTFT
+ *    - Packed complex-STFT stream in the RGB active area: per-frame linear
+ *      magnitude + uniform phase with adaptive bit depth, zero-loss bin layout
+ *      (no mel warping) and a stream checksum
  *    - 16px self-describing 'Z','S' header strip + right exact peak bar
  *    - Short-window streaming micro-tiles (160-500 ms)
  *    - Circular unit-circle phase loss + analytical gradient

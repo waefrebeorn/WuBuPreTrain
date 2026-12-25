@@ -55,7 +55,7 @@ DEPS := $(OBJ_STD:.o=.d) $(OBJ_FAST:.o=.d) $(OBJ_SAN:.o=.d) \
         $(TEST_OBJS:.o=.d) $(TEST_SAN_OBJS:.o=.d) \
         obj/tsan/tests/test_wubu_pretrain.d
 
-.PHONY: all fast wubu-model wubu-fast stream test test-all san san-all tsan eval-regress demo bench data corpus clean
+.PHONY: all fast wubu-model wubu-fast stream test test-all san san-all tsan eval-regress demo bench data corpus clean check-headers
 
 all: wubu_pretrain wubu test_wubu_pretrain
 
@@ -101,7 +101,10 @@ stream: wubu_fast
 test_%: $(OBJ_STD) $(OBJ_TEST_EXTRA) obj/std/tests/test_%.o
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
-test: test_wubu_pretrain test_kvfs_pager test_plato_absorb
+check-headers:
+	./scripts/check_all_headers.sh
+
+test: check-headers test_wubu_pretrain test_kvfs_pager test_plato_absorb
 	./test_wubu_pretrain
 	./test_kvfs_pager
 	./test_plato_absorb

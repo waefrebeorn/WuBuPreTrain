@@ -396,9 +396,9 @@ typedef struct {
     uint32_t passed;
 } WuBuOmniSmokeReport;
 
-/* High-precision 16-bit linear PCM <-> RGB tile framing for Zephyr tiles.
- * The tile is self-describing (magic, sample count, sample rate, scale and
- * checksum) and reconstructs multi-tone/chirp audio without spectrogram loss. */
+/* WuBuZephyr audio <-> RGB tile codec (real spectral STFT round-trip).
+ * Both functions route through wubu_zephyr_encode_rgb()/decode_rgb() using
+ * the packed complex-STFT tile representation. */
 int wubu_omni_audio_rgb_encode(const WuBuZephyrCfg *cfg,
                                const float *samples, size_t n_samples,
                                uint8_t *rgb_out);

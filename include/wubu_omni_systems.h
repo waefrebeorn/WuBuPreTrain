@@ -35,6 +35,10 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+/* Share the canonical WuBu media-kind enumerators with wubu_omni.h so that
+ * both headers compose cleanly in a single translation unit. */
+#include "wubu_omni.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -535,11 +539,7 @@ int  wubu_sys_telemetry_json(const WuBuTelemetry *telemetry,
  * OMNI-120: deterministic malformed-media probes
  * ═══════════════════════════════════════════════════════════════════════════ */
 
-typedef enum {
-    WUBU_MEDIA_PNG         = 0,
-    WUBU_MEDIA_WAV         = 1,
-    WUBU_MEDIA_ZEPHYR_TILE = 2
-} WuBuMediaKind;
+typedef WuBuOmniMediaKind WuBuMediaKind;
 
 typedef struct {
     WuBuMediaKind kind;

@@ -96,6 +96,7 @@ typedef struct {
     double   dead_expert_frac;     /* fraction of experts with zero load */
     double   mean_geodesic_distance; /* mean ||log0(x) - route path|| proxy */
     uint64_t overflow_tokens;      /* tokens that overflowed capacity */
+    uint64_t dropped_tokens;       /* routed assignments dropped by capacity */
     uint64_t fallback_tokens;      /* tokens with no routed expert */
     uint64_t tokens;               /* tokens in the last forward */
     uint64_t total_assignments;    /* routed assignments in the last forward */

@@ -1108,25 +1108,28 @@ int wubu_ball_moe_forward(WuBuBallMoE *m, const double *x, size_t T,
                 }
             }
             int overflow = 0;
+            uint32_t dropped = 0u;
             for (uint32_t s = 0; s < tk; s++) {
                 uint32_t e = top_idx[s];
                 if (cache->routing_mode == (uint32_t)WUBU_BALL_MOE_TOKEN_CHOICE &&
                     loads[e] >= (uint64_t)cap) {
                     overflow = 1;
+                    dropped++;
                     continue;
                 }
                 chosen_ptr[selected_n++] = e;
             }
             if (overflow) {
                 m->stats.overflow_tokens++;
+                m->stats.dropped_tokens += dropped;
             }
-            if (selected_n == 0u) {
-                if (ns == 0u) {
-                    chosen_ptr[selected_n++] = top_idx[0];
-                    m->stats.fallback_tokens++;
-                } else {
-                    m->stats.overflow_tokens++;
-                }
+            if (selected_n == 0u && ns == 0u &&
+                cache->routing_mode == (uint32_t)WUBU_BALL_MOE_TOKEN_CHOICE) {
+                /* Strict capacity enforcement: a token whose selected experts
+                 * are all full is genuinely dropped (no routed expert). */
+            } else if (selected_n == 0u && ns == 0u) {
+                chosen_ptr[selected_n++] = top_idx[0];
+                m->stats.fallback_tokens++;
             }
             /* Gates: softmax over the raw logits of accepted experts. */
             double mx = -INFINITY;
