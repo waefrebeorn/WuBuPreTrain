@@ -3,7 +3,7 @@
     "id": "2612.30829",
     "mechanism": "Uses Malliavin calculus to learn Riemannian diffusion score targets when manifold transition densities lack closed form.",
     "wubu_tier": "A",
-    "wubu_hook": "Informs curvature-aware score/noise handling for Poincaré ball SSM geometry in src/wubu_v001.c."
+    "wubu_hook": "Informs curvature-aware score/noise handling for Poincaré ball SSM geometry in src/wubu_model.c."
   },
   {
     "id": "2611.31511",

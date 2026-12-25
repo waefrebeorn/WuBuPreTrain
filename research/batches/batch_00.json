@@ -63,7 +63,7 @@
     "id": "2611.36424",
     "mechanism": "Describes cuDNN's optimized fused GPU kernels for five linear attention variants, enabling linear prefill and constant decode time in hybrid models.",
     "wubu_tier": "B",
-    "wubu_hook": "Reference only for FLA variants; prioritize CPU AVX2 fused kernels for Poincare SSM updates in wubu_v001.c."
+    "wubu_hook": "Reference only for FLA variants; prioritize CPU AVX2 fused kernels for Poincare SSM updates in wubu_model.c."
   },
   {
     "id": "2610.26834",

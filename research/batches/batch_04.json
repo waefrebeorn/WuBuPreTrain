@@ -63,7 +63,7 @@
     "id": "2610.31818",
     "mechanism": "Nestor introduces nested sparsity in attention for improved conditional computation over standard MoE transformers across pretraining, long-context, and continual learning.",
     "wubu_tier": "A",
-    "wubu_hook": "Nested conditional sparsity could extend WuBuBlock/MoE routing inside src/wubu_v001.c without extra dependencies."
+    "wubu_hook": "Nested conditional sparsity could extend WuBuBlock/MoE routing inside src/wubu_model.c without extra dependencies."
   },
   {
     "id": "2610.12459",
@@ -93,7 +93,7 @@
     "id": "2610.10114",
     "mechanism": "Hybrid long-context models combining full and sliding-window or linear attention show positional biases creating a continual-pretraining versus extrapolation trade-off.",
     "wubu_tier": "A",
-    "wubu_hook": "Positional-bias findings guide Conv1d byte stem and Poincare SSM long-context extrapolation in wubu_v001.c."
+    "wubu_hook": "Positional-bias findings guide Conv1d byte stem and Poincare SSM long-context extrapolation in wubu_model.c."
   },
   {
     "id": "2611.02208",

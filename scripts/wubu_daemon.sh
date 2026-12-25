@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# Hot-modifiable, zero-token continuous recursive pretraining & telemetry daemon for WuBu v0.01.
-# Re-reads checkpoints/loop_config.json every cycle, auto-rebuilds wubu_v001_fast when C11 sources change,
-# mixes live HF Parquet streaming with local 4-domain replay, and protects checkpoints/wubu_v0.01.best.wubu.
+# Hot-modifiable, zero-token continuous recursive pretraining & telemetry daemon for WuBu.
+# Re-reads checkpoints/loop_config.json every cycle, auto-rebuilds wubu_fast when C11 sources change,
+# mixes live HF Parquet streaming with local 4-domain replay, and protects checkpoints/wubu.best.wubu.
 set -euo pipefail
 
 REPO_DIR="/workspace/WuBuPreTrain"
-CKPT="$REPO_DIR/checkpoints/wubu_v0.01.wubu"
-BEST_CKPT="$REPO_DIR/checkpoints/wubu_v0.01.best.wubu"
-VAL_FILE="$REPO_DIR/data/wubu_v001_val.txt"
+CKPT="$REPO_DIR/checkpoints/wubu.wubu"
+BEST_CKPT="$REPO_DIR/checkpoints/wubu.best.wubu"
+VAL_FILE="$REPO_DIR/data/wubu_val.txt"
 FW_VAL_FILE="$REPO_DIR/data/val_fineweb_edu.txt"
-REPLAY_FILE="$REPO_DIR/data/wubu_v001_train.txt"
+REPLAY_FILE="$REPO_DIR/data/wubu_train.txt"
 CFG_JSON="$REPO_DIR/checkpoints/loop_config.json"
 LOCKFILE="$REPO_DIR/checkpoints/wubu_daemon.lock"
 PIDFILE="$REPO_DIR/checkpoints/wubu_daemon.pid"
@@ -173,10 +173,10 @@ PYEOF
 
 ensure_fw_val
 
-if [ -x "$REPO_DIR/wubu_v001_fast" ] && [ -f "$CKPT" ]; then
-  init_eval=$("$REPO_DIR/wubu_v001_fast" --eval "$CKPT" --val "$VAL_FILE" 2>&1 || true)
+if [ -x "$REPO_DIR/wubu_fast" ] && [ -f "$CKPT" ]; then
+  init_eval=$("$REPO_DIR/wubu_fast" --eval "$CKPT" --val "$VAL_FILE" 2>&1 || true)
   init_fw_eval=""
-  [ -s "$FW_VAL_FILE" ] && init_fw_eval=$("$REPO_DIR/wubu_v001_fast" --eval "$CKPT" --val "$FW_VAL_FILE" 2>&1 || true)
+  [ -s "$FW_VAL_FILE" ] && init_fw_eval=$("$REPO_DIR/wubu_fast" --eval "$CKPT" --val "$FW_VAL_FILE" 2>&1 || true)
   write_sitrep_and_protect_best "starting" "$init_eval" "$init_fw_eval" "0" "$(get_offset)" "baseline" "0.50" "baseline eval recorded"
 fi
 
@@ -186,17 +186,17 @@ while true; do
   sweep_stale
   ensure_fw_val
 
-  # Auto-rebuild wubu_v001_fast if any C11 source/header changed
-  if [ ! -x "$REPO_DIR/wubu_v001_fast" ] || [ -n "$(find "$REPO_DIR/src" "$REPO_DIR/include" -newer "$REPO_DIR/wubu_v001_fast" 2>/dev/null | head -n 1)" ]; then
-    make v001-fast >> "$DAEMON_LOG" 2>&1 || true
+  # Auto-rebuild wubu_fast if any C11 source/header changed
+  if [ ! -x "$REPO_DIR/wubu_fast" ] || [ -n "$(find "$REPO_DIR/src" "$REPO_DIR/include" -newer "$REPO_DIR/wubu_fast" 2>/dev/null | head -n 1)" ]; then
+    make wubu-fast >> "$DAEMON_LOG" 2>&1 || true
   fi
   if [ ! -f "$CKPT" ]; then
     write_sitrep_and_protect_best "waiting_for_checkpoint" "" "" "$cycle" "$(get_offset)" "none" "0.50" "checkpoint missing"
     sleep 60
     continue
   fi
-  if pgrep -x wubu_v001_fast >/dev/null 2>&1; then
-    write_sitrep_and_protect_best "yielding_to_manual_run" "" "" "$cycle" "$(get_offset)" "none" "0.50" "manual wubu_v001_fast active"
+  if pgrep -x wubu_fast >/dev/null 2>&1; then
+    write_sitrep_and_protect_best "yielding_to_manual_run" "" "" "$cycle" "$(get_offset)" "none" "0.50" "manual wubu_fast active"
     sleep 30
     continue
   fi
@@ -205,16 +205,16 @@ while true; do
   offset=$(get_offset)
   write_sitrep_and_protect_best "training" "" "" "$cycle" "$offset" "$DS_NAME" "$REPLAY_RATIO" "streaming $DS_NAME + ${REPLAY_RATIO} replay ($CHUNK_STEPS steps, lr=$LR, offset=$offset)"
 
-  if python3 "$REPO_DIR/scripts/stream_parquet.py"        --dataset "$DS_NAME" --config "$DS_CFG" --split "$DS_SPLIT" --field "$DS_FIELD"        --offset "$offset" --max-bytes "$MAX_BYTES"        --replay-file "$REPLAY_FILE" --replay-ratio "$REPLAY_RATIO" 2>>"$DAEMON_LOG" |      "$REPO_DIR/wubu_v001_fast" --stream-stdin --resume "$CKPT" --save "$CKPT" --save-opt        --steps "$CHUNK_STEPS" --batch "$BATCH" --workers "$WORKERS" --lr "$LR" $EXTRA_FLAGS >>"$DAEMON_LOG" 2>&1; then
+  if python3 "$REPO_DIR/scripts/stream_parquet.py"        --dataset "$DS_NAME" --config "$DS_CFG" --split "$DS_SPLIT" --field "$DS_FIELD"        --offset "$offset" --max-bytes "$MAX_BYTES"        --replay-file "$REPLAY_FILE" --replay-ratio "$REPLAY_RATIO" 2>>"$DAEMON_LOG" |      "$REPO_DIR/wubu_fast" --stream-stdin --resume "$CKPT" --save "$CKPT" --save-opt        --steps "$CHUNK_STEPS" --batch "$BATCH" --workers "$WORKERS" --lr "$LR" $EXTRA_FLAGS >>"$DAEMON_LOG" 2>&1; then
     next_offset=$((offset + ROW_STRIDE))
-    eval_out=$("$REPO_DIR/wubu_v001_fast" --eval "$CKPT" --val "$VAL_FILE" 2>&1 || true)
+    eval_out=$("$REPO_DIR/wubu_fast" --eval "$CKPT" --val "$VAL_FILE" 2>&1 || true)
     fw_eval_out=""
-    [ -s "$FW_VAL_FILE" ] && fw_eval_out=$("$REPO_DIR/wubu_v001_fast" --eval "$CKPT" --val "$FW_VAL_FILE" 2>&1 || true)
+    [ -s "$FW_VAL_FILE" ] && fw_eval_out=$("$REPO_DIR/wubu_fast" --eval "$CKPT" --val "$FW_VAL_FILE" 2>&1 || true)
     write_sitrep_and_protect_best "healthy" "$eval_out" "$fw_eval_out" "$cycle" "$next_offset" "$DS_NAME" "$REPLAY_RATIO" "replay-mixed parquet chunk complete"
   else
-    eval_out=$("$REPO_DIR/wubu_v001_fast" --eval "$CKPT" --val "$VAL_FILE" 2>&1 || true)
+    eval_out=$("$REPO_DIR/wubu_fast" --eval "$CKPT" --val "$VAL_FILE" 2>&1 || true)
     fw_eval_out=""
-    [ -s "$FW_VAL_FILE" ] && fw_eval_out=$("$REPO_DIR/wubu_v001_fast" --eval "$CKPT" --val "$FW_VAL_FILE" 2>&1 || true)
+    [ -s "$FW_VAL_FILE" ] && fw_eval_out=$("$REPO_DIR/wubu_fast" --eval "$CKPT" --val "$FW_VAL_FILE" 2>&1 || true)
     write_sitrep_and_protect_best "stream_retry" "$eval_out" "$fw_eval_out" "$cycle" "$offset" "$DS_NAME" "$REPLAY_RATIO" "parquet stream error, will retry"
   fi
 

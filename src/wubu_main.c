@@ -1,4 +1,4 @@
-#include "wubu_v001.h"
+#include "wubu_model.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,7 +26,7 @@ static uint8_t *read_entire_file(const char *path, size_t *out_len)
 
 static void print_usage(const char *prog)
 {
-    printf("WuBu v0.01 -- Live-Use, Live-Testing C11 Nested Hyperbolic Base Model\n");
+    printf("WuBu -- Live-Use, Live-Testing C11 Nested Hyperbolic Base Model\n");
     printf("Usage:\n");
     printf("  Train:  %s --train <train.txt> [--val <val.txt>] [--scale tiny|base|cluster] [--euclid]\n"
            "             [--steps N] [--max-seconds S] [--batch B] [--workers W] [--lr LR]\n"
@@ -43,7 +43,7 @@ static void print_usage(const char *prog)
            "             [--loops K] [--contrastive-loop gamma]\n", prog);
 }
 
-static void print_2026_scorecard(const WuBuV001Model *m, double overall_bpc, double overall_ppl,
+static void print_2026_scorecard(const WuBuModel *m, double overall_bpc, double overall_ppl,
                                  double infer_tps)
 {
     double weight_mb = (double)(m->n_params * sizeof(float)) / (1024.0 * 1024.0);
@@ -51,10 +51,10 @@ static void print_2026_scorecard(const WuBuV001Model *m, double overall_bpc, dou
     printf("\n=== WuBu 2026 Intelligence Standard Scorecard (Beat Qwen-Smallest -> Beat E4B) ===\n");
     printf("Model / Target             | Params     | Footprint  | Val BPC / PPL       | 2026 Intelligence Target\n");
     printf("---------------------------+------------+------------+---------------------+-----------------------------------------------\n");
-    printf("WuBu v0.01 (THIS CKPT)     | %7.2f M  | %5.2f MB   | %.4f BPC / %6.2f | %.0f tok/s CPU (%.1f KB O(1) state)\n",
+    printf("WuBu (THIS CKPT)     | %7.2f M  | %5.2f MB   | %.4f BPC / %6.2f | %.0f tok/s CPU (%.1f KB O(1) state)\n",
            (double)m->n_params / 1e6, weight_mb, overall_bpc, overall_ppl, infer_tps, state_kb);
     printf("Qwen2.5-0.5B (Base/Inst)   |  494.00 M  | ~350 MB Q4 | BPE 151k baseline   | MMLU-redux 45.1 / ARC-C 35.6 / GSM8K 49.6 / HE 35.4\n");
-    printf("Qwen3-0.6B   (2025/26)     |  600.00 M  | ~420 MB Q4 | First milestone     | Beat Qwen-smallest via WuBu v0.1\n");
+    printf("Qwen3-0.6B   (2025/26)     |  600.00 M  | ~420 MB Q4 | First milestone     | Beat Qwen-smallest via WuBu\n");
     printf("Gemma 3n E4B (On-Device)   | 4000.00 M* | ~3000 MB   | E4B milestone #1    | MMLU 64.9 / HellaSwag 78.6 / HE 75.0 / ARC-C 61.6\n");
     printf("Gemma 4  E4B (2026 Edge)   | 4000.00 M* | ~3200 MB   | E4B milestone #2    | MMLU 73.9 / MMLU-Pro 69.4 / HE 62.1 / AIME26 42.5\n");
     printf("* Effective active parameters (8B raw). Live Qwen/Gemma4 CPU reference engine: waefrebeorn/wubuwizard.\n");
@@ -66,7 +66,7 @@ int main(int argc, char **argv)
     const char *val_path     = NULL;
     const char *val_domains  = NULL;
     const char *resume_path  = NULL;
-    const char *save_path    = "checkpoints/wubu_v0.01.wubu";
+    const char *save_path    = "checkpoints/wubu.wubu";
     const char *load_path    = NULL;
     const char *eval_path    = NULL;
     const char *prompt       = NULL;
@@ -130,7 +130,7 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--loops") == 0 && i + 1 < argc) {
             loops = atoi(argv[++i]);
             if (loops < 1) loops = 1;
-            if (loops > (int)WUBU_V001_MAX_LOOPS) loops = (int)WUBU_V001_MAX_LOOPS;
+            if (loops > (int)WUBU_MODEL_MAX_LOOPS) loops = (int)WUBU_MODEL_MAX_LOOPS;
         }
         else if (strcmp(argv[i], "--contrastive-loop") == 0 && i + 1 < argc) {
             contrastive_gamma = atof(argv[++i]);
@@ -181,9 +181,9 @@ int main(int argc, char **argv)
         size_t val_len = 0;
         uint8_t *val_buf = val_path ? read_entire_file(val_path, &val_len) : NULL;
 
-        WuBuV001Model m;
+        WuBuModel m;
         if (resume_path) {
-            if (wubu_v001_load(&m, resume_path) != 0) {
+            if (wubu_load(&m, resume_path) != 0) {
                 fprintf(stderr, "ERROR: failed to resume from %s\n", resume_path);
                 free(val_buf);
                 return 1;
@@ -195,10 +195,10 @@ int main(int argc, char **argv)
             if (has_tangent_beta) m.cfg.tangent_beta = (float)tangent_beta;
             if (has_c_min_base) m.cfg.c_min_base = (float)c_min_base;
             if (has_c_min_ratio) m.cfg.c_min_ratio = (float)c_min_ratio;
-            printf("[WuBu v0.01] Resumed %s at step=%llu tokens=%llu best_bpc=%.4f\n",
+            printf("[WuBu] Resumed %s at step=%llu tokens=%llu best_bpc=%.4f\n",
                    resume_path, (unsigned long long)m.step, (unsigned long long)m.tokens_seen, m.best_val_bpc);
         } else {
-            WuBuV001Config cfg = wubu_v001_preset(scale);
+            WuBuConfig cfg = wubu_preset(scale);
             cfg.euclidean_mode = euclid_mode ? 1u : 0u;
             if (loops > 0) cfg.n_loops = (uint32_t)loops;
             if (has_loop_alpha) cfg.loop_alpha = (float)loop_alpha;
@@ -207,14 +207,14 @@ int main(int argc, char **argv)
             if (has_tangent_beta) cfg.tangent_beta = (float)tangent_beta;
             if (has_c_min_base) cfg.c_min_base = (float)c_min_base;
             if (has_c_min_ratio) cfg.c_min_ratio = (float)c_min_ratio;
-            if (wubu_v001_init(&m, &cfg, seed) != 0) {
+            if (wubu_init(&m, &cfg, seed) != 0) {
                 fprintf(stderr, "ERROR: model init failed\n");
                 free(val_buf);
                 return 1;
             }
         }
 
-        WuBuV001TrainConfig tc;
+        WuBuTrainConfig tc;
         memset(&tc, 0, sizeof(tc));
         tc.steps          = steps;
         tc.max_seconds    = max_seconds;
@@ -235,25 +235,25 @@ int main(int argc, char **argv)
         tc.stoch_loops    = stoch_loops;
         tc.save_path      = save_path;
 
-        WuBuV001TrainStats st;
+        WuBuTrainStats st;
         int rc = 0;
         if (stream_stdin) {
-            rc = wubu_v001_train_stream(&m, stdin, ring_kb * 1024u, val_buf, val_len, &tc, &st);
+            rc = wubu_train_stream(&m, stdin, ring_kb * 1024u, val_buf, val_len, &tc, &st);
         } else {
             size_t train_len = 0;
             uint8_t *train_buf = read_entire_file(train_path, &train_len);
             if (!train_buf) {
                 fprintf(stderr, "ERROR: cannot read %s\n", train_path);
-                wubu_v001_free(&m);
+                wubu_free(&m);
                 free(val_buf);
                 return 1;
             }
-            rc = wubu_v001_train(&m, train_buf, train_len, val_buf, val_len, &tc, &st);
+            rc = wubu_train(&m, train_buf, train_len, val_buf, val_len, &tc, &st);
             free(train_buf);
         }
 
         if (rc == 0) {
-            printf("\n[WuBu v0.01] Done! steps=%llu tokens=%llu time=%.2fs (%.1f tok/s)\n",
+            printf("\n[WuBu] Done! steps=%llu tokens=%llu time=%.2fs (%.1f tok/s)\n",
                    (unsigned long long)st.steps_done, (unsigned long long)st.total_tokens,
                    st.elapsed_sec, st.tok_per_sec);
             if (stream_stdin) {
@@ -267,14 +267,14 @@ int main(int argc, char **argv)
                    st.final_val_loss, st.final_val_bpc, st.final_val_ppl);
             printf("  saved checkpoint (atomic): %s\n", save_path);
         }
-        wubu_v001_free(&m);
+        wubu_free(&m);
         free(val_buf);
         return rc;
     }
 
     if (eval_path) {
-        WuBuV001Model m;
-        if (wubu_v001_load(&m, eval_path) != 0) {
+        WuBuModel m;
+        if (wubu_load(&m, eval_path) != 0) {
             fprintf(stderr, "ERROR: cannot load checkpoint %s\n", eval_path);
             return 1;
         }
@@ -285,13 +285,13 @@ int main(int argc, char **argv)
         if (has_tangent_beta) m.cfg.tangent_beta = (float)tangent_beta;
         if (has_c_min_base) m.cfg.c_min_base = (float)c_min_base;
         if (has_c_min_ratio) m.cfg.c_min_ratio = (float)c_min_ratio;
-        printf("[WuBu v0.01 Eval] %s | mode=%s | params=%zu (%uL, d=%u, H=%u, ff=%u, ctx=%u) | step=%llu tokens=%llu\n",
+        printf("[WuBu Eval] %s | mode=%s | params=%zu (%uL, d=%u, H=%u, ff=%u, ctx=%u) | step=%llu tokens=%llu\n",
                eval_path, m.cfg.euclidean_mode ? "EUCLID" : "POINCARE",
                m.n_params, m.cfg.n_layers, m.cfg.d_model, m.cfg.n_heads,
                m.cfg.d_ff, m.cfg.ctx_len, (unsigned long long)m.step, (unsigned long long)m.tokens_seen);
         printf("  Learned curvatures c_l: [");
         for (uint32_t l = 0; l < m.cfg.n_layers; l++) {
-            printf("%s%.4f", l ? ", " : "", wubu_v001_layer_curvature(&m, l));
+            printf("%s%.4f", l ? ", " : "", wubu_layer_curvature(&m, l));
         }
         printf("]\n");
 
@@ -300,8 +300,8 @@ int main(int argc, char **argv)
             size_t vlen = 0;
             uint8_t *vbuf = read_entire_file(val_path, &vlen);
             if (vbuf) {
-                WuBuV001EvalStats ev;
-                if (wubu_v001_eval_bytes(&m, vbuf, vlen, 256, &ev) == 0) {
+                WuBuEvalStats ev;
+                if (wubu_eval_bytes(&m, vbuf, vlen, 256, &ev) == 0) {
                     overall_bpc = ev.bpc;
                     overall_ppl = ev.ppl;
                     printf("  OVERALL val (%zu tok): loss=%.4f  BPC=%.4f  PPL=%.2f  max_bn2=%.5f\n",
@@ -324,8 +324,8 @@ int main(int argc, char **argv)
                         size_t dlen = 0;
                         uint8_t *dbuf = read_entire_file(dpath, &dlen);
                         if (dbuf) {
-                            WuBuV001EvalStats dev;
-                            if (wubu_v001_eval_bytes(&m, dbuf, dlen, 128, &dev) == 0) {
+                            WuBuEvalStats dev;
+                            if (wubu_eval_bytes(&m, dbuf, dlen, 128, &dev) == 0) {
                                 printf("  domain %-16s (%zu tok): loss=%.4f  BPC=%.4f  PPL=%.2f\n",
                                        dname, dev.tokens_evaluated, dev.loss, dev.bpc, dev.ppl);
                             }
@@ -340,15 +340,15 @@ int main(int argc, char **argv)
 
         char bench_out[512];
         double infer_tps = 0.0;
-        wubu_v001_generate(&m, "ROMEO:\n", 256, 0.75, 0.90, 42ULL, bench_out, sizeof(bench_out), &infer_tps);
+        wubu_generate(&m, "ROMEO:\n", 256, 0.75, 0.90, 42ULL, bench_out, sizeof(bench_out), &infer_tps);
         print_2026_scorecard(&m, overall_bpc, overall_ppl, infer_tps);
-        wubu_v001_free(&m);
+        wubu_free(&m);
         return 0;
     }
 
     if (load_path) {
-        WuBuV001Model m;
-        if (wubu_v001_load(&m, load_path) != 0) {
+        WuBuModel m;
+        if (wubu_load(&m, load_path) != 0) {
             fprintf(stderr, "ERROR: cannot load checkpoint %s\n", load_path);
             return 1;
         }
@@ -360,7 +360,7 @@ int main(int argc, char **argv)
         if (has_c_min_base) m.cfg.c_min_base = (float)c_min_base;
         if (has_c_min_ratio) m.cfg.c_min_ratio = (float)c_min_ratio;
         if (live_mode || interactive) {
-            printf("WuBu v0.01 %s REPL (type text + Enter; commands: /save, Ctrl+D to quit)\n",
+            printf("WuBu %s REPL (type text + Enter; commands: /save, Ctrl+D to quit)\n",
                    live_mode ? "LIVE-USE + LIVE-ADAPT" : "Interactive");
             char line[1024];
             char out[4096];
@@ -370,16 +370,16 @@ int main(int argc, char **argv)
                 if (l > 0 && line[l - 1] == '\n') line[--l] = '\0';
                 if (l == 0) continue;
                 if (strcmp(line, "/save") == 0) {
-                    const char *dst = (strcmp(save_path, "checkpoints/wubu_v0.01.wubu") == 0 && load_path) ? load_path : save_path;
-                    if (wubu_v001_save(&m, dst, save_opt) == 0) printf("[saved atomically to %s]\n", dst);
+                    const char *dst = (strcmp(save_path, "checkpoints/wubu.wubu") == 0 && load_path) ? load_path : save_path;
+                    if (wubu_save(&m, dst, save_opt) == 0) printf("[saved atomically to %s]\n", dst);
                     continue;
                 }
                 double tps = 0.0;
-                wubu_v001_generate(&m, line, gen_tokens, temp, top_p, seed++, out, sizeof(out), &tps);
+                wubu_generate(&m, line, gen_tokens, temp, top_p, seed++, out, sizeof(out), &tps);
                 printf("%s\n[%.1f tok/s]", out, tps);
                 if (live_mode && l >= 4u) {
                     double bpc0 = 0.0, bpc1 = 0.0, bn2 = 0.0;
-                    if (wubu_v001_adapt_online(&m, (const uint8_t *)line, l, adapt_steps, adapt_lr, &bpc0, &bpc1, &bn2) == 0) {
+                    if (wubu_adapt_online(&m, (const uint8_t *)line, l, adapt_steps, adapt_lr, &bpc0, &bpc1, &bn2) == 0) {
                         printf(" [live-adapt %d steps: BPC %.4f -> %.4f | bn2=%.4f | step=%llu]",
                                adapt_steps, bpc0, bpc1, bn2, (unsigned long long)m.step);
                         adapted_any = true;
@@ -388,21 +388,21 @@ int main(int argc, char **argv)
                 printf("\n");
             }
             if (live_mode && adapted_any && save_path) {
-                wubu_v001_save(&m, save_path, save_opt);
-                printf("\n[WuBu v0.01 --live] Saved adapted checkpoint atomically to %s (step=%llu)\n",
+                wubu_save(&m, save_path, save_opt);
+                printf("\n[WuBu --live] Saved adapted checkpoint atomically to %s (step=%llu)\n",
                        save_path, (unsigned long long)m.step);
             }
         } else {
             const char *p = prompt ? prompt : "ROMEO:\n";
             char *out = (char *)malloc((size_t)gen_tokens + strlen(p) + 64u);
-            if (!out) { wubu_v001_free(&m); return 1; }
+            if (!out) { wubu_free(&m); return 1; }
             double tps = 0.0;
-            wubu_v001_generate(&m, p, gen_tokens, temp, top_p, seed, out, (size_t)gen_tokens + strlen(p) + 64u, &tps);
+            wubu_generate(&m, p, gen_tokens, temp, top_p, seed, out, (size_t)gen_tokens + strlen(p) + 64u, &tps);
             printf("%s\n", out);
-            fprintf(stderr, "[WuBu v0.01 inference: %.1f tok/s]\n", tps);
+            fprintf(stderr, "[WuBu inference: %.1f tok/s]\n", tps);
             free(out);
         }
-        wubu_v001_free(&m);
+        wubu_free(&m);
         return 0;
     }
 

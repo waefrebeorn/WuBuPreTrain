@@ -76,9 +76,9 @@ if [ -d /workspace/wubu-proof/WuBuMath ]; then
     done
 fi
 
-: > data/wubu_v001_corpus.txt
-: > data/wubu_v001_train.txt
-: > data/wubu_v001_val.txt
+: > data/wubu_corpus.txt
+: > data/wubu_train.txt
+: > data/wubu_val.txt
 : > data/corpus_manifest.txt
 
 split_domain() {
@@ -92,13 +92,13 @@ split_domain() {
     total=$(wc -c < "$src")
     local train_bytes=$(( total * 95 / 100 ))
     local val_bytes=$(( total - train_bytes ))
-    head -c "$train_bytes" "$src" >> data/wubu_v001_train.txt
-    printf "\n\n" >> data/wubu_v001_train.txt
+    head -c "$train_bytes" "$src" >> data/wubu_train.txt
+    printf "\n\n" >> data/wubu_train.txt
     tail -c "$val_bytes" "$src" > "$val_out"
-    cat "$val_out" >> data/wubu_v001_val.txt
-    printf "\n\n" >> data/wubu_v001_val.txt
-    cat "$src" >> data/wubu_v001_corpus.txt
-    printf "\n\n" >> data/wubu_v001_corpus.txt
+    cat "$val_out" >> data/wubu_val.txt
+    printf "\n\n" >> data/wubu_val.txt
+    cat "$src" >> data/wubu_corpus.txt
+    printf "\n\n" >> data/wubu_corpus.txt
     local sha
     sha=$(sha256sum "$src" | awk '{print $1}')
     printf "%-18s total=%8d  train=%8d  val=%7d  sha256=%s\n" "$name" "$total" "$train_bytes" "$val_bytes" "$sha" >> data/corpus_manifest.txt
@@ -109,10 +109,10 @@ split_domain "plato_republic" data/plato_republic.txt  data/val_plato.txt
 split_domain "literature"     data/literature.txt      data/val_literature.txt
 split_domain "wubu_code_math" data/wubu_code_math.txt  data/val_code.txt
 
-TOTAL_BYTES=$(wc -c < data/wubu_v001_corpus.txt)
-TRAIN_BYTES=$(wc -c < data/wubu_v001_train.txt)
-VAL_BYTES=$(wc -c < data/wubu_v001_val.txt)
-CORPUS_SHA=$(sha256sum data/wubu_v001_corpus.txt | awk '{print $1}')
+TOTAL_BYTES=$(wc -c < data/wubu_corpus.txt)
+TRAIN_BYTES=$(wc -c < data/wubu_train.txt)
+VAL_BYTES=$(wc -c < data/wubu_val.txt)
+CORPUS_SHA=$(sha256sum data/wubu_corpus.txt | awk '{print $1}')
 printf "TOTAL              total=%8d  train=%8d  val=%7d  sha256=%s\n" "$TOTAL_BYTES" "$TRAIN_BYTES" "$VAL_BYTES" "$CORPUS_SHA" >> data/corpus_manifest.txt
 
 cat data/corpus_manifest.txt

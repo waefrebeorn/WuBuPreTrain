@@ -11,13 +11,13 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_opt.c \
         src/wubu_pretrain.c \
         src/wubu_bench.c \
-        src/wubu_v001.c
+        src/wubu_model.c
 
 OBJS := $(SRCS:.c=.o)
 
-.PHONY: all fast v001 v001-fast stream-v001 test san demo bench data corpus clean
+.PHONY: all fast wubu-model wubu-fast stream test san demo bench data corpus clean
 
-all: wubu_pretrain wubu_v001 test_wubu_pretrain
+all: wubu_pretrain wubu test_wubu_pretrain
 
 %.o: %.c
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -30,20 +30,20 @@ wubu_pretrain_fast: $(SRCS) src/main.c
 
 fast: wubu_pretrain_fast
 
-wubu_v001: $(OBJS) src/wubu_v001_main.o
-	$(CC) $(CFLAGS) $(OBJS) src/wubu_v001_main.o -o $@ $(LDFLAGS)
+wubu: $(OBJS) src/wubu_main.o
+	$(CC) $(CFLAGS) $(OBJS) src/wubu_main.o -o $@ $(LDFLAGS)
 
-wubu_v001_fast: $(SRCS) src/wubu_v001_main.c
-	$(CC) $(FASTFLG) $(SRCS) src/wubu_v001_main.c -o $@ $(LDFLAGS)
+wubu_fast: $(SRCS) src/wubu_main.c
+	$(CC) $(FASTFLG) $(SRCS) src/wubu_main.c -o $@ $(LDFLAGS)
 
-v001: wubu_v001
-v001-fast: wubu_v001_fast
+wubu-model: wubu
+wubu-fast: wubu_fast
 
-stream-v001: wubu_v001_fast
+stream: wubu_fast
 	mkdir -p checkpoints
 	python3 scripts/stream_parquet.py --dataset HuggingFaceFW/fineweb-edu --config sample-10BT \
-	  | ./wubu_v001_fast --stream-stdin --ring-kb 256 --scale base --steps 500 --batch 16 --workers 4 \
-	    --val data/wubu_v001_val.txt --live-probes --save checkpoints/wubu_v0.01.wubu --save-opt
+	  | ./wubu_fast --stream-stdin --ring-kb 256 --scale base --steps 500 --batch 16 --workers 4 \
+	    --val data/wubu_val.txt --live-probes --save checkpoints/wubu.wubu --save-opt
 
 test_wubu_pretrain: $(OBJS) tests/test_wubu_pretrain.o
 	$(CC) $(CFLAGS) $(OBJS) tests/test_wubu_pretrain.o -o $@ $(LDFLAGS)
@@ -69,4 +69,4 @@ bench: wubu_pretrain_fast
 	./wubu_pretrain_fast --bench
 
 clean:
-	rm -f $(OBJS) src/main.o src/wubu_v001_main.o tests/test_wubu_pretrain.o wubu_pretrain wubu_pretrain_fast wubu_v001 wubu_v001_fast test_wubu_pretrain test_wubu_pretrain_san *.ckpt
+	rm -f $(OBJS) src/main.o src/wubu_main.o tests/test_wubu_pretrain.o wubu_pretrain wubu_pretrain_fast wubu wubu_fast test_wubu_pretrain test_wubu_pretrain_san *.ckpt

@@ -3,7 +3,7 @@
 stream_parquet.py -- Zero-Download Hugging Face Parquet Streamer with Replay Mixing & Backoff.
 
 Streams UTF-8 text rows directly from any Hugging Face Parquet dataset into
-./wubu_v001_fast --stream-stdin with ZERO corpus downloaded to disk, optional
+./wubu_fast --stream-stdin with ZERO corpus downloaded to disk, optional
 interleaved replay from a local corpus (--replay-file + --replay-ratio) to
 prevent catastrophic forgetting, and exponential-backoff HTTP retry on HF API
 hiccups. Pure Python stdlib (zero third-party dependencies required).
@@ -23,7 +23,7 @@ import urllib.request
 def fetch_json_with_backoff(url: str, max_retries: int = 6, timeout: int = 25) -> dict:
     last_exc = None
     for attempt in range(max_retries):
-        req = urllib.request.Request(url, headers={"User-Agent": "WuBuPreTrain-v0.01/1.0"})
+        req = urllib.request.Request(url, headers={"User-Agent": "WuBuPreTrain/1.0"})
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))

@@ -1,25 +1,25 @@
-# WuBuPreTrain — Plato's Key + **WuBu v0.01** Base Model (Pure C11)
+# WuBuPreTrain — Plato's Key + **WuBu** Base Model (Pure C11)
 
-> **NEW — `WuBu v0.01` atomic manifold + looped recurrence + self-describing `.wubu` format is live!** Our runnable, cluster-resumable, zero-download replay-mixed Parquet-streaming `~ WuBu ~` base model (`659,844` params, 4 atomic golden-ratio shells with `K=4` causal byte-conv, configurable per-shell curvature floors `c_min_l = c_min_base * c_min_ratio^l`, exact Mobius scalar contraction `r (*)c h_{t-1}`, weight-tied looped recurrence `--loops K`, and self-describing KV + named-tensor `.wubu` checkpoints with warm-start partial loading) — achieves **`1.9281 BPC` (`PPL 3.81`)**, beating both the prior `v0.01` baseline (`1.9478 BPC`) and an exact parameter-matched Euclidean baseline (`1.9439 BPC`), holds provable interior ball closure `max_bn2 = 0.75319 < 0.80` across distinct learned curvatures `[0.0697, 0.1308, 0.1815, 0.2678]`, and runs at **`9,348 tok/s`** on a single CPU core.
+> **NEW — `WuBu` atomic manifold + looped recurrence + self-describing `.wubu` format is live!** Our runnable, cluster-resumable, zero-download replay-mixed Parquet-streaming `~ WuBu ~` base model (`659,844` params, 4 atomic golden-ratio shells with `K=4` causal byte-conv, configurable per-shell curvature floors `c_min_l = c_min_base * c_min_ratio^l`, exact Mobius scalar contraction `r (*)c h_{t-1}`, weight-tied looped recurrence `--loops K`, and self-describing KV + named-tensor `.wubu` checkpoints with warm-start partial loading) — achieves **`1.9281 BPC` (`PPL 3.81`)**, beating both the prior `WuBu` baseline (`1.9478 BPC`) and an exact parameter-matched Euclidean baseline (`1.9439 BPC`), holds provable interior ball closure `max_bn2 = 0.75319 < 0.80` across distinct learned curvatures `[0.0697, 0.1308, 0.1815, 0.2678]`, and runs at **`9,348 tok/s`** on a single CPU core.
 >
-> Full spec & 2026 Beat-Qwen -> Beat-E4B Scorecard: **[WUBU_V001_SPEC.md](WUBU_V001_SPEC.md)** · Hugging Face Model Card: **[MODEL_CARD.md](MODEL_CARD.md)**
+> Full spec & 2026 Beat-Qwen -> Beat-E4B Scorecard: **[WUBU_SPEC.md](WUBU_SPEC.md)** · Hugging Face Model Card: **[MODEL_CARD.md](MODEL_CARD.md)**
 
 ```bash
-make v001-fast && make corpus
-# Train WuBu v0.01 (4.92M tokens in ~196s on 4 AVX2+FMA CPU cores):
-./wubu_v001_fast --train data/wubu_v001_train.txt --val data/wubu_v001_val.txt --scale base \
-  --steps 2400 --batch 16 --workers 4 --lr 5.0e-3 --live-probes --save checkpoints/wubu_v0.01.wubu --save-opt
+make wubu-fast && make corpus
+# Train WuBu (4.92M tokens in ~196s on 4 AVX2+FMA CPU cores):
+./wubu_fast --train data/wubu_train.txt --val data/wubu_val.txt --scale base \
+  --steps 2400 --batch 16 --workers 4 --lr 5.0e-3 --live-probes --save checkpoints/wubu.wubu --save-opt
 
 # Zero-download infinite-horizon Hugging Face Parquet streaming (0 B downloaded to disk):
 python3 scripts/stream_parquet.py --dataset HuggingFaceFW/fineweb-edu --config sample-10BT \
-  | ./wubu_v001_fast --stream-stdin --ring-kb 256 --resume checkpoints/wubu_v0.01.wubu \
-    --steps 1000 --batch 16 --workers 4 --live-probes --save checkpoints/wubu_v0.01.wubu --save-opt
+  | ./wubu_fast --stream-stdin --ring-kb 256 --resume checkpoints/wubu.wubu \
+    --steps 1000 --batch 16 --workers 4 --live-probes --save checkpoints/wubu.wubu --save-opt
 
 # Evaluate per-domain BPC/PPL + 2026 Beat-Qwen -> Beat-E4B Scorecard:
-./wubu_v001_fast --eval checkpoints/wubu_v0.01.wubu --val data/wubu_v001_val.txt
+./wubu_fast --eval checkpoints/wubu.wubu --val data/wubu_val.txt
 
 # Live-use + live-adapt interactive REPL:
-./wubu_v001_fast --load checkpoints/wubu_v0.01.wubu --live --adapt-steps 3
+./wubu_fast --load checkpoints/wubu.wubu --live --adapt-steps 3
 ```
 
 ---

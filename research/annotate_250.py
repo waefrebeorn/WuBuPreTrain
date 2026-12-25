@@ -70,7 +70,7 @@ def run_batch(batch_idx, items):
         '- "id": exact arXiv ID from input\n'
         '- "mechanism": ONE concise factual sentence (max 28 words) summarizing the paper\'s actual method/finding strictly from its provided title and abstract. Do NOT invent metrics not in the abstract.\n'
         '- "wubu_tier": "S" (direct high-leverage drop-in for WuBu C11), "A" (strong architectural/training transfer), or "B" (useful reference/medium-term transfer).\n'
-        '- "wubu_hook": ONE concrete 1-line note (max 24 words) naming how it maps to WuBuPreTrain C11 (e.g., src/wubu_v001.c WuBuBlock, Poincare ball SSM, --loops K, Conv1d byte stem, wubu_opt.c, wubu_daemon.sh, AVX2 SIMD).\n\n'
+        '- "wubu_hook": ONE concrete 1-line note (max 24 words) naming how it maps to WuBuPreTrain C11 (e.g., src/wubu_model.c WuBuBlock, Poincare ball SSM, --loops K, Conv1d byte stem, wubu_opt.c, wubu_daemon.sh, AVX2 SIMD).\n\n'
         "Do NOT run any shell commands or edit any files. Output ONLY a valid JSON array with all "
         f"{len(compact)} objects, nothing else.\n\n"
         "INPUT PAPERS:\n" + json.dumps(compact, ensure_ascii=False)

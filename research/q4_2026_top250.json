@@ -129,7 +129,7 @@
     "upvotes_or_signal": "Keenable timeline drop",
     "mechanism": "Describes cuDNN's optimized fused GPU kernels for five linear attention variants, enabling linear prefill and constant decode time in hybrid models.",
     "wubu_tier": "B",
-    "wubu_hook": "Reference only for FLA variants; prioritize CPU AVX2 fused kernels for Poincare SSM updates in wubu_v001.c."
+    "wubu_hook": "Reference only for FLA variants; prioritize CPU AVX2 fused kernels for Poincare SSM updates in wubu_model.c."
   },
   {
     "rank": 12,
@@ -909,7 +909,7 @@
     "upvotes_or_signal": "Keenable timeline drop",
     "mechanism": "Uses Malliavin calculus to learn Riemannian diffusion score targets when manifold transition densities lack closed form.",
     "wubu_tier": "A",
-    "wubu_hook": "Informs curvature-aware score/noise handling for Poincaré ball SSM geometry in src/wubu_v001.c."
+    "wubu_hook": "Informs curvature-aware score/noise handling for Poincaré ball SSM geometry in src/wubu_model.c."
   },
   {
     "rank": 77,
@@ -1329,7 +1329,7 @@
     "upvotes_or_signal": "10 HF upvotes | 19 GH stars",
     "mechanism": "Nestor introduces nested sparsity in attention for improved conditional computation over standard MoE transformers across pretraining, long-context, and continual learning.",
     "wubu_tier": "A",
-    "wubu_hook": "Nested conditional sparsity could extend WuBuBlock/MoE routing inside src/wubu_v001.c without extra dependencies."
+    "wubu_hook": "Nested conditional sparsity could extend WuBuBlock/MoE routing inside src/wubu_model.c without extra dependencies."
   },
   {
     "rank": 112,
@@ -1389,7 +1389,7 @@
     "upvotes_or_signal": "17 HF upvotes | 9 GH stars",
     "mechanism": "Hybrid long-context models combining full and sliding-window or linear attention show positional biases creating a continual-pretraining versus extrapolation trade-off.",
     "wubu_tier": "A",
-    "wubu_hook": "Positional-bias findings guide Conv1d byte stem and Poincare SSM long-context extrapolation in wubu_v001.c."
+    "wubu_hook": "Positional-bias findings guide Conv1d byte stem and Poincare SSM long-context extrapolation in wubu_model.c."
   },
   {
     "rank": 117,
@@ -1809,7 +1809,7 @@
     "upvotes_or_signal": "Keenable timeline drop",
     "mechanism": "Horospherical self-attention selects an ideal-boundary direction per query and scores keys by Busemann depth, exposing hyperbolic tree hierarchy.",
     "wubu_tier": "A",
-    "wubu_hook": "Adapt Busemann-depth attention kernels to Poincare-ball SSM routing in src/wubu_v001.c."
+    "wubu_hook": "Adapt Busemann-depth attention kernels to Poincare-ball SSM routing in src/wubu_model.c."
   },
   {
     "rank": 152,
@@ -1917,7 +1917,7 @@
     "upvotes_or_signal": "53 HF upvotes | 532 GH stars",
     "mechanism": "A dynamic looped mixture-of-experts diffusion transformer reuses shared parameters and varies compute across noise levels, improving image generation under matched budgets.",
     "wubu_tier": "A",
-    "wubu_hook": "Suggests phase-conditioned budget schedules for --loops K in src/wubu_v001.c."
+    "wubu_hook": "Suggests phase-conditioned budget schedules for --loops K in src/wubu_model.c."
   },
   {
     "rank": 161,
@@ -1989,7 +1989,7 @@
     "upvotes_or_signal": "13 HF upvotes | 24 GH stars",
     "mechanism": "DepthGraft improves deep language model training by hierarchically sharing key-value representations across layers, reducing memory use while boosting accuracy.",
     "wubu_tier": "A",
-    "wubu_hook": "Could add hierarchical cross-layer key-value reconstruction as regularization across stacked WuBuBlock shells in src/wubu_v001.c."
+    "wubu_hook": "Could add hierarchical cross-layer key-value reconstruction as regularization across stacked WuBuBlock shells in src/wubu_model.c."
   },
   {
     "rank": 167,
@@ -2085,7 +2085,7 @@
     "upvotes_or_signal": "16 HF upvotes | 3 GH stars",
     "mechanism": "PACE is a post-hoc four-bit quantizer for linear-attention recurrent states that rounds less frequently and uses column-wise scales to reduce error, enabling lower memory usage without fine-tuning.",
     "wubu_tier": "S",
-    "wubu_hook": "Apply periodic column-wise four-bit quantization to the 2KB Poincare-ball recurrent state in wubu_v001.c."
+    "wubu_hook": "Apply periodic column-wise four-bit quantization to the 2KB Poincare-ball recurrent state in wubu_model.c."
   },
   {
     "rank": 175,
@@ -2613,7 +2613,7 @@
     "upvotes_or_signal": "75 HF upvotes | 68 GH stars",
     "mechanism": "BaseRSI internalizes harness improvements into base model weights through training-free, block-wise activation-guided edits for recursive self-improvement.",
     "wubu_tier": "A",
-    "wubu_hook": "Block-wise activation editing could guide --loops K adaptation or post-training in src/wubu_v001.c."
+    "wubu_hook": "Block-wise activation editing could guide --loops K adaptation or post-training in src/wubu_model.c."
   },
   {
     "rank": 219,
@@ -2685,7 +2685,7 @@
     "upvotes_or_signal": "32 HF upvotes | 23 GH stars",
     "mechanism": "Systematic study identifies SimpleHC, which removes residual mixing and uses shared memory access to match mHC performance with low overhead and better stability.",
     "wubu_tier": "A",
-    "wubu_hook": "SimpleHC residual simplification could inform WuBuBlock shell wiring and stability in src/wubu_v001.c."
+    "wubu_hook": "SimpleHC residual simplification could inform WuBuBlock shell wiring and stability in src/wubu_model.c."
   },
   {
     "rank": 225,
@@ -2709,7 +2709,7 @@
     "upvotes_or_signal": "Keenable timeline drop",
     "mechanism": "Proposes a vector-bundle and mean-curvature-flow geometric framework for attention and transformers in smooth and discrete settings.",
     "wubu_tier": "A",
-    "wubu_hook": "Informs manifold geometry for Poincare-ball SSM and Mobius contraction in src/wubu_v001.c."
+    "wubu_hook": "Informs manifold geometry for Poincare-ball SSM and Mobius contraction in src/wubu_model.c."
   },
   {
     "rank": 227,
@@ -2781,7 +2781,7 @@
     "upvotes_or_signal": "7 HF upvotes",
     "mechanism": "Near-zero input embeddings in untied gated models cause gradient amplification and instability; GroupClip and GateFloor remedy this.",
     "wubu_tier": "A",
-    "wubu_hook": "Adds GateFloor/GroupClip defenses around SwiGLU FFN and embedding updates in src/wubu_v001.c."
+    "wubu_hook": "Adds GateFloor/GroupClip defenses around SwiGLU FFN and embedding updates in src/wubu_model.c."
   },
   {
     "rank": 233,
@@ -2949,7 +2949,7 @@
     "upvotes_or_signal": "Keenable timeline drop",
     "mechanism": "HySPE implements hyperbolic positional attention using damped dual shears, conformally symplectic contraction, and per-channel spectral decay.",
     "wubu_tier": "A",
-    "wubu_hook": "Informs contraction and per-channel decay schedules for Poincare-ball SSM and Mobius updates in wubu_v001.c."
+    "wubu_hook": "Informs contraction and per-channel decay schedules for Poincare-ball SSM and Mobius updates in wubu_model.c."
   },
   {
     "rank": 247,

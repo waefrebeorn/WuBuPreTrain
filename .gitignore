@@ -1,8 +1,8 @@
 # Build artifacts
 wubu_pretrain
 wubu_pretrain_fast
-wubu_v001
-wubu_v001_fast
+wubu
+wubu_fast
 test_wubu_pretrain
 test_wubu_pretrain_san
 *.o
@@ -16,7 +16,7 @@ test_wubu_pretrain_san
 # Downloaded benchmark datasets & corpus (reproducible via 'make data' / 'make corpus')
 data/
 
-# Trained binary model weights (published to Hugging Face WaefreBeorn/WuBu-v0.01)
+# Trained binary model weights (published to Hugging Face WaefreBeorn/WuBu)
 checkpoints/
 
 # Python bytecode

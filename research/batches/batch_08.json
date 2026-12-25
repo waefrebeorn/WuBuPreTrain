@@ -105,7 +105,7 @@
     "id": "2611.24578",
     "mechanism": "BaseRSI internalizes harness improvements into base model weights through training-free, block-wise activation-guided edits for recursive self-improvement.",
     "wubu_tier": "A",
-    "wubu_hook": "Block-wise activation editing could guide --loops K adaptation or post-training in src/wubu_v001.c."
+    "wubu_hook": "Block-wise activation editing could guide --loops K adaptation or post-training in src/wubu_model.c."
   },
   {
     "id": "2612.17172",
@@ -141,7 +141,7 @@
     "id": "2611.05984",
     "mechanism": "Systematic study identifies SimpleHC, which removes residual mixing and uses shared memory access to match mHC performance with low overhead and better stability.",
     "wubu_tier": "A",
-    "wubu_hook": "SimpleHC residual simplification could inform WuBuBlock shell wiring and stability in src/wubu_v001.c."
+    "wubu_hook": "SimpleHC residual simplification could inform WuBuBlock shell wiring and stability in src/wubu_model.c."
   },
   {
     "id": "2610.39302",

@@ -3,7 +3,7 @@
     "id": "2612.21874",
     "mechanism": "Proposes a vector-bundle and mean-curvature-flow geometric framework for attention and transformers in smooth and discrete settings.",
     "wubu_tier": "A",
-    "wubu_hook": "Informs manifold geometry for Poincare-ball SSM and Mobius contraction in src/wubu_v001.c."
+    "wubu_hook": "Informs manifold geometry for Poincare-ball SSM and Mobius contraction in src/wubu_model.c."
   },
   {
     "id": "2612.03368",
@@ -39,7 +39,7 @@
     "id": "2611.04449",
     "mechanism": "Near-zero input embeddings in untied gated models cause gradient amplification and instability; GroupClip and GateFloor remedy this.",
     "wubu_tier": "A",
-    "wubu_hook": "Adds GateFloor/GroupClip defenses around SwiGLU FFN and embedding updates in src/wubu_v001.c."
+    "wubu_hook": "Adds GateFloor/GroupClip defenses around SwiGLU FFN and embedding updates in src/wubu_model.c."
   },
   {
     "id": "2610.37903",
@@ -123,7 +123,7 @@
     "id": "2610.10154",
     "mechanism": "HySPE implements hyperbolic positional attention using damped dual shears, conformally symplectic contraction, and per-channel spectral decay.",
     "wubu_tier": "A",
-    "wubu_hook": "Informs contraction and per-channel decay schedules for Poincare-ball SSM and Mobius updates in wubu_v001.c."
+    "wubu_hook": "Informs contraction and per-channel decay schedules for Poincare-ball SSM and Mobius updates in wubu_model.c."
   },
   {
     "id": "2610.12307",

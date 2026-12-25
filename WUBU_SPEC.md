@@ -1,12 +1,12 @@
-# WuBu v0.01 — Base Model Specification & 2026 Pretraining Goal
+# WuBu — Base Model Specification & 2026 Pretraining Goal
 
-**WuBu v0.01** is the first real, runnable, cluster-resumable **~ WuBu ~** foundation base model — built from scratch in pure C11 (`-std=c11 -Wall -Wextra -Werror`, zero third-party dependencies) as a **live-use, live-testing continuous pretraining environment**.
+**WuBu** is the first real, runnable, cluster-resumable **~ WuBu ~** foundation base model — built from scratch in pure C11 (`-std=c11 -Wall -Wextra -Werror`, zero third-party dependencies) as a **live-use, live-testing continuous pretraining environment**.
 
 It proves that the entire ~ WuBu ~ philosophy (**Plato's Key**: nested and analogous data transformation across `WuBuRegister`, `WuBuTiling`, `WuBuSpace`, and `WuBuHive`) trains a multi-layer non-Euclidean base model on standard CPU hardware, **beats an exact parameter-matched Euclidean baseline across every held-out validation domain (4-0 sweep)**, streams infinite Hugging Face Parquet data with **zero disk downloads**, runs at **>10,000 tok/s** on a single CPU core, and adapts live while you use it.
 
 ---
 
-## 1. Architecture (`WuBu v0.01` — `--scale base`)
+## 1. Architecture (`WuBu` — `--scale base`)
 
 | Component | Specification |
 |---|---|
@@ -20,7 +20,7 @@ It proves that the entire ~ WuBu ~ philosophy (**Plato's Key**: nested and analo
 | **FFN & SIMD Kernels** | Pre-RMSNorm SwiGLU via zero-malloc `_Thread_local` AVX2+FMA 4x8 Z-order `WuBuTiling` GEMM; AVX2+FMA 4x8 `matvec_f32` inference |
 | **Total Parameters** | **`657,284` (~0.66M)** |
 | **Recurrent State (`O(1)`/tok)** | **`2.0 KB`** (`4 x 128 x float32`, independent of context length) |
-| **Checkpoint Format** | Atomic `WUBU0001` binary (`.tmp` -> `rename()`) + FNV-1a 64-bit checksum (`7,887,504` bytes with AdamW `m, v`) |
+| **Checkpoint Format** | Atomic `WUBU` binary (`.tmp` -> `rename()`) + FNV-1a 64-bit checksum (`7,887,504` bytes with AdamW `m, v`) |
 | **Scale Presets** | `--scale tiny` (`2L, d=64`, ~107K), `--scale base` (`4L, d=128`, `657,284`), `--scale cluster` (`8L, d=256`, ~4.33M) |
 
 ---
@@ -44,10 +44,10 @@ It proves that the entire ~ WuBu ~ philosophy (**Plato's Key**: nested and analo
 | Public C11 & WuBu Math (`WuBuPreTrain` + clean `WuBuMath` C11) | 1,063,787 | 26.9% | 1,010,597 | 53,190 |
 | **TOTAL** | **3,951,681** | **100%** | **3,754,095** | **197,594** |
 
-### Head-to-Head Win Gate: `WuBu v0.01` vs Exact Parameter-Matched Euclidean Baseline
+### Head-to-Head Win Gate: `WuBu` vs Exact Parameter-Matched Euclidean Baseline
 Both models trained for **2,400 steps = 4,915,200 tokens** (`batch=16, ctx=128, W=4, lr=5.0e-3` warmup+cosine, `seed=42`, exact **657,284 parameters**):
 
-| Metric | **WuBu v0.01 (Nested Poincare Mobius SSM)** | Matched Euclidean Baseline (`tanh` SSM) | Delta |
+| Metric | **WuBu (Nested Poincare Mobius SSM)** | Matched Euclidean Baseline (`tanh` SSM) | Delta |
 |---|---:|---:|---:|
 | Parameters | **657,284** | 657,284 | Exact parity |
 | Training Time / Throughput | 195.75 s (**25,109.5 tok/s**) | 180.44 s (27,239.7 tok/s) | ~parity |
@@ -68,23 +68,23 @@ Live CPU reference engine for running Qwen & Gemma 4 baselines: [`waefrebeorn/wu
 
 | Milestone / Reference | Params | Memory Footprint | Observed / Published 2026 Benchmarks | Status |
 |---|---:|---:|---|---|
-| **WuBu v0.01** (this checkpoint) | **0.66M** | **2.51 MB** (`2.0 KB` state) | **1.9478 BPC / 3.86 PPL** (4-0 over matched Euclid), **10,102 tok/s CPU**, 0-download Parquet stream | **SHIPPED** |
-| **WuBu v0.01** (`--scale cluster`) | 4.3M-15M | 17-60 MB | Stream 50M-200M tokens from `FineWeb-Edu` + `The Stack` Parquet via `WuBuHive` (`--resume`) | Next |
+| **WuBu** (this checkpoint) | **0.66M** | **2.51 MB** (`2.0 KB` state) | **1.9478 BPC / 3.86 PPL** (4-0 over matched Euclid), **10,102 tok/s CPU**, 0-download Parquet stream | **SHIPPED** |
+| **WuBu** (`--scale cluster`) | 4.3M-15M | 17-60 MB | Stream 50M-200M tokens from `FineWeb-Edu` + `The Stack` Parquet via `WuBuHive` (`--resume`) | Next |
 | **Qwen2.5-0.5B** (Base / Instruct) | 494M | ~350 MB (Q4) | Base: MMLU-redux 45.1, ARC-C 35.6, BBH 20.3; Inst: GSM8K 49.6, HumanEval 35.4 | Target #1 |
-| **Qwen3-0.6B** (2025/26 smallest) | 600M | ~420 MB (Q4) | Target #1B — **WuBu v0.1** (50M-150M nested Poincare + BPE/byte hybrid, 5B-20B streamed Parquet tokens) | Target #1B |
+| **Qwen3-0.6B** (2025/26 smallest) | 600M | ~420 MB (Q4) | Target #1B — **WuBu** (50M-150M nested Poincare + BPE/byte hybrid, 5B-20B streamed Parquet tokens) | Target #1B |
 | **Gemma 3n E4B** (On-Device E4B) | 4B eff (8B raw) | ~3.0 GB | MMLU 64.9, HellaSwag 78.6, HumanEval 75.0, ARC-C 61.6, MBPP 63.6 | Target #2A |
 | **Gemma 4 E4B** (2026 Edge E4B) | 4B eff (8B raw) | ~3.2 GB | MMLU 73.9, MMLU-Pro 69.4, HumanEval 62.1, AIME 2026 42.5, MT-Bench 7.45 | Target #2B (**WuBu v1.0**) |
 
 
 ---
 
-## WuBu v0.01 Atomic Manifold & Looped Recurrence (Verified Results)
+## WuBu Atomic Manifold & Looped Recurrence (Verified Results)
 
 - **Per-Shell Golden-Ratio Curvature Floors**: `c_l(alpha_l) = softplus(alpha_l) + 0.05 * phi^l`, preventing multi-layer curvature collapse and preserving distinct atomic shells (`c_l = [0.0697, 0.1308, 0.1815, 0.2678]`).
 - **Exact Mobius Scalar Contraction & Interior Closure Theorem**: `p_t = r_t (*)c h_{t-1}`, `w_t = (1 - r_t) * u_t / sqrt(1 + c * 0.55 * ||u_t||^2)`, `h_t = p_t (+)_c exp_0^c(w_t)`, proving `c * ||h_t||^2 < tanh^2(1/sqrt(0.55)) = 0.763 < 0.80` for all steps (`max_bn2 = 0.75319` verified across 3,200 steps).
 - **Depthwise Causal Byte-Conv (`K=4`) + Residual SiLU**: `+2,560` params total (`659,844` params), giving local 4-byte n-gram mixing before the Poincare SSM with `O(1)` ring state (`9,348 tok/s` single-core CPU).
 - **Verified Metrics (Exact 659,844-Param Parity, 3,200 steps / 6.55M tokens)**:
-  - Overall Val: **`1.9281 BPC / PPL 3.81`** (beats `v0.01` `1.9478` by `-0.0197 BPC` and matched Euclidean `1.9439` by `-0.0158 BPC`)
+  - Overall Val: **`1.9281 BPC / PPL 3.81`** (beats the previous baseline `1.9478` by `-0.0197 BPC` and matched Euclidean `1.9439` by `-0.0158 BPC`)
   - Shakespeare: `2.2719 BPC` (vs Euclid `2.3163`) | Plato: `1.7765 BPC` | Literature: `1.9434 BPC` | C11 & WuBu Math: `1.6511 BPC` (vs Euclid `1.6742`)
   - Tests & Sanitizers: **`470/470` passed** (`-O2 -Werror` + ASan/UBSan, central FD gradient check across all 10 parameter groups including `conv_w`, `conv_b`, and `alpha_c`).
-- **Continuous Replay-Mixed Streaming Daemon**: `scripts/stream_parquet.py` (`--replay-file data/wubu_v001_train.txt --replay-ratio 0.50`, exponential-backoff HTTP retries, clean exit `0` on pipe close) + `scripts/wubu_daemon.sh` (best-val checkpoint protection `checkpoints/wubu_v0.01.best.wubu`, dual `val_bpc` + `fineweb_val_bpc` telemetry in `checkpoints/sitrep.json`).
+- **Continuous Replay-Mixed Streaming Daemon**: `scripts/stream_parquet.py` (`--replay-file data/wubu_train.txt --replay-ratio 0.50`, exponential-backoff HTTP retries, clean exit `0` on pipe close) + `scripts/wubu_daemon.sh` (best-val checkpoint protection `checkpoints/wubu.best.wubu`, dual `val_bpc` + `fineweb_val_bpc` telemetry in `checkpoints/sitrep.json`).

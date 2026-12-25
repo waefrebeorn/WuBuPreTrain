@@ -3,7 +3,7 @@
     "id": "2611.27167",
     "mechanism": "Horospherical self-attention selects an ideal-boundary direction per query and scores keys by Busemann depth, exposing hyperbolic tree hierarchy.",
     "wubu_tier": "A",
-    "wubu_hook": "Adapt Busemann-depth attention kernels to Poincare-ball SSM routing in src/wubu_v001.c."
+    "wubu_hook": "Adapt Busemann-depth attention kernels to Poincare-ball SSM routing in src/wubu_model.c."
   },
   {
     "id": "2610.31931",
@@ -57,7 +57,7 @@
     "id": "2611.30844",
     "mechanism": "A dynamic looped mixture-of-experts diffusion transformer reuses shared parameters and varies compute across noise levels, improving image generation under matched budgets.",
     "wubu_tier": "A",
-    "wubu_hook": "Suggests phase-conditioned budget schedules for --loops K in src/wubu_v001.c."
+    "wubu_hook": "Suggests phase-conditioned budget schedules for --loops K in src/wubu_model.c."
   },
   {
     "id": "2611.05304",
@@ -93,7 +93,7 @@
     "id": "2611.03142",
     "mechanism": "DepthGraft improves deep language model training by hierarchically sharing key-value representations across layers, reducing memory use while boosting accuracy.",
     "wubu_tier": "A",
-    "wubu_hook": "Could add hierarchical cross-layer key-value reconstruction as regularization across stacked WuBuBlock shells in src/wubu_v001.c."
+    "wubu_hook": "Could add hierarchical cross-layer key-value reconstruction as regularization across stacked WuBuBlock shells in src/wubu_model.c."
   },
   {
     "id": "2610.05076",
@@ -141,7 +141,7 @@
     "id": "2610.29545",
     "mechanism": "PACE is a post-hoc four-bit quantizer for linear-attention recurrent states that rounds less frequently and uses column-wise scales to reduce error, enabling lower memory usage without fine-tuning.",
     "wubu_tier": "S",
-    "wubu_hook": "Apply periodic column-wise four-bit quantization to the 2KB Poincare-ball recurrent state in wubu_v001.c."
+    "wubu_hook": "Apply periodic column-wise four-bit quantization to the 2KB Poincare-ball recurrent state in wubu_model.c."
   },
   {
     "id": "2610.32046",
