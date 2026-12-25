@@ -1,4 +1,5 @@
 #include "wubu_model.h"
+#include "wubu_omni.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -356,7 +357,7 @@ static int run_eval_logprobs_stdin(const WuBuModel *m)
 
     char *line = NULL;
     size_t cap = 0u, llen = 0u;
-    float logits[WUBU_MODEL_VOCAB];
+    float logits[WUBU_MODEL_MAX_VOCAB];
     int rc = 0;
 
     while (1) {
@@ -616,6 +617,8 @@ int main(int argc, char **argv)
     WuBuWave3Overrides w3;
     memset(&w3, 0, sizeof(w3));
     bool   spec_mtp         = false;
+    bool   omni_vocab       = false;
+    bool   zephyr_selftest  = false;
     int    mtp_warmup_steps = 0;
 
     int    has_attn_window     = 0;
@@ -728,6 +731,8 @@ int main(int argc, char **argv)
             has_patch_entropy = true;
         }
         else if (strcmp(argv[i], "--delta-mem") == 0)                    delta_mem    = true;
+        else if (strcmp(argv[i], "--omni-vocab") == 0)                   omni_vocab   = true;
+        else if (strcmp(argv[i], "--zephyr-selftest") == 0)              zephyr_selftest = true;
         else if (strcmp(argv[i], "--delta-rank") == 0 && i + 1 < argc) {
             delta_rank = atoi(argv[++i]);
             if (delta_rank < 0) delta_rank = 0;
@@ -1100,6 +1105,7 @@ int main(int argc, char **argv)
         } else {
             WuBuConfig cfg = wubu_preset(scale);
             cfg.euclidean_mode = euclid_mode ? 1u : 0u;
+        if (omni_vocab) cfg.vocab_size = WUBU_OMNI_VOCAB_SIZE;
             if (loops > 0) cfg.n_loops = (uint32_t)loops;
             if (has_loop_alpha) cfg.loop_alpha = (float)loop_alpha;
             if (has_contrastive) cfg.contrastive_gamma = (float)contrastive_gamma;
@@ -1248,6 +1254,32 @@ int main(int argc, char **argv)
         wubu_free(&m);
         free(val_buf);
         return rc;
+    }
+
+    if (zephyr_selftest) {
+        WuBuZephyrCfg zc;
+        wubu_zephyr_default_cfg(&zc);
+        size_t n_samp = (size_t)((float)zc.sample_rate * zc.duration_secs + 0.5f);
+        float *ref = (float *)calloc(n_samp, sizeof(float));
+        float *rec = (float *)calloc(n_samp, sizeof(float));
+        uint8_t *tile = (uint8_t *)calloc((size_t)zc.res * zc.res * 3u, 1u);
+        if (!ref || !rec || !tile) { free(ref); free(rec); free(tile); return 1; }
+        for (size_t i = 0; i < n_samp; i++) {
+            double t = (double)i / (double)zc.sample_rate;
+            ref[i] = (float)(0.45 * sin(2.0 * 3.141592653589793 * 440.0 * t) +
+                             0.25 * sin(2.0 * 3.141592653589793 * 880.0 * t) +
+                             0.15 * sin(2.0 * 3.141592653589793 * 1760.0 * t));
+        }
+        size_t nw = 0u;
+        WuBuZephyrHeader hdr;
+        int rc_e = wubu_zephyr_encode_rgb(&zc, ref, n_samp, tile);
+        int rc_h = wubu_zephyr_read_header(tile, zc.res, zc.header_h, zc.peak_bar_w, &hdr);
+        int rc_d = wubu_zephyr_decode_rgb(&zc, tile, rec, n_samp, &nw);
+        double snr = wubu_zephyr_snr_db(ref, rec, nw);
+        printf("[WuBuZephyr] res=%u sr=%u n_fft=%u hdr_valid=%d peak=%.4f snr_db=%.2f\n",
+               zc.res, hdr.sample_rate, hdr.n_fft, (int)hdr.valid, hdr.peak_amp, snr);
+        free(ref); free(rec); free(tile);
+        return (rc_e == 0 && rc_h == 0 && rc_d == 0 && hdr.valid && snr > 15.0) ? 0 : 1;
     }
 
     if (eval_lp_path) {

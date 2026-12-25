@@ -7,6 +7,7 @@
 #include "wubu_opt.h"
 #include "wubu_bench.h"
 #include "wubu_model.h"
+#include "wubu_omni.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -3593,6 +3594,457 @@ static void test_wubu_wave3a_upgrades(void)
     }
 }
 
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * Wave 4A: Omni ~ WuBu ~ + WuBuZephyr + Pixel RGB + Movie-Ball Foundation
+ * ═══════════════════════════════════════════════════════════════════════════ */
+static void test_wave4a_omni_zephyr_foundation(void)
+{
+    printf("\n[Wave 4A] Omni ~ WuBu ~ + WuBuZephyr + Pixel RGB + Temporal Movie Ball...\n");
+
+    /* 1. OMNI-001: Reserved Omni control tokens (256..319) + omni320 checkpoint round-trip */
+    {
+        CHECK(wubu_omni_is_ctrl_token(WUBU_TOK_MOD_TEXT) &&
+              wubu_omni_is_ctrl_token(WUBU_TOK_MOD_ZEPHYR) &&
+              wubu_omni_is_ctrl_token(319u) &&
+              !wubu_omni_is_ctrl_token(255u) &&
+              !wubu_omni_is_ctrl_token(320u),
+              "OMNI-001 control token band 256..319 valid");
+        CHECK(strcmp(wubu_omni_ctrl_token_name(WUBU_TOK_MOD_ZEPHYR), "<|mod:zephyr|>") == 0,
+              "OMNI-001 control token names mapped");
+
+        WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
+        cfg.vocab_size = WUBU_OMNI_VOCAB_SIZE;
+        WuBuModel om;
+        CHECK(wubu_init(&om, &cfg, 1234ULL) == 0 && om.cfg.vocab_size == 320u,
+              "OMNI-001 WuBuModel init with vocab_size=320 ok");
+        const char *op = "/tmp/test_wubu_omni320.wubu";
+        CHECK(wubu_save(&om, op, false) == 0, "OMNI-001 omni320 save ok");
+        WuBuModel om_rt;
+        CHECK(wubu_load(&om_rt, op) == 0 && om_rt.cfg.vocab_size == 320u,
+              "OMNI-001 omni320 load round-trip ok");
+        remove(op);
+        wubu_free(&om_rt);
+        wubu_free(&om);
+    }
+
+    /* 2. OMNI-002 / OMNI-007 / OMNI-022 / OMNI-034: Stream, NaViT packing, Span Mask + Ball Attn */
+    {
+        WuBuOmniStream s1, s2, packed;
+        CHECK(wubu_omni_stream_init(&s1, 16u, 64u) == 0 &&
+              wubu_omni_stream_init(&s2, 16u, 64u) == 0 &&
+              wubu_omni_stream_init(&packed, 32u, 128u) == 0,
+              "OMNI-002 stream init ok");
+        float dummy_v[4] = {0.1f, 0.2f, 0.3f, 0.4f};
+        /* Item 0: text(0), image(1,2 bidir), zephyr(3:(y=0,x=0), 4:(y=1,x=0), 5:(y=0,x=1)) */
+        CHECK(wubu_omni_stream_push_discrete(&s1, WUBU_MOD_TEXT, 0u, 0u, 'A', (WuBuOmniCoord){0,0,0}) == 0, "push text");
+        CHECK(wubu_omni_stream_push_continuous(&s1, WUBU_MOD_IMAGE, 1u, 0u, dummy_v, 4u, (WuBuOmniCoord){0,0,0}) == 0, "push img0");
+        CHECK(wubu_omni_stream_push_continuous(&s1, WUBU_MOD_IMAGE, 1u, 0u, dummy_v, 4u, (WuBuOmniCoord){0,0,1}) == 0, "push img1");
+        CHECK(wubu_omni_stream_push_continuous(&s1, WUBU_MOD_ZEPHYR_AUDIO, 2u, 0u, dummy_v, 4u, (WuBuOmniCoord){0,0,0}) == 0, "push z00");
+        CHECK(wubu_omni_stream_push_continuous(&s1, WUBU_MOD_ZEPHYR_AUDIO, 2u, 0u, dummy_v, 4u, (WuBuOmniCoord){0,1,0}) == 0, "push z10");
+        CHECK(wubu_omni_stream_push_continuous(&s1, WUBU_MOD_ZEPHYR_AUDIO, 2u, 0u, dummy_v, 4u, (WuBuOmniCoord){0,0,1}) == 0, "push z01");
+        /* Item 1: text(6), text(7) */
+        CHECK(wubu_omni_stream_push_discrete(&s2, WUBU_MOD_TEXT, 0u, 0u, 'B', (WuBuOmniCoord){0,0,0}) == 0, "push s2 0");
+        CHECK(wubu_omni_stream_push_discrete(&s2, WUBU_MOD_TEXT, 0u, 0u, 'C', (WuBuOmniCoord){0,0,1}) == 0, "push s2 1");
+
+        WuBuOmniStream arr[2] = { s1, s2 };
+        int np = wubu_omni_pack_streams(arr, 2u, 16u, &packed);
+        CHECK(np == 2 && packed.len == 8u, "OMNI-007 NaViT pack_streams packed 2 items (len=8)");
+
+        uint8_t mask[64];
+        CHECK(wubu_omni_build_attn_mask(packed.tokens, packed.len, mask) == 0, "OMNI-022/034 build_attn_mask ok");
+        /* Bidirectional within image span (1 <-> 2) */
+        CHECK(mask[1 * 8 + 2] == 1u && mask[2 * 8 + 1] == 1u, "OMNI-022 intra-image bidirectional");
+        /* Zephyr column-causal, frequency-bidirectional: z00(3) sees z10(4) at x=0, NOT z01(5) at x=1 */
+        CHECK(mask[3 * 8 + 4] == 1u && mask[4 * 8 + 3] == 1u && mask[3 * 8 + 5] == 0u && mask[5 * 8 + 3] == 1u,
+              "OMNI-034 Zephyr time-column causal & frequency-bidirectional");
+        /* Cross-item NaViT isolation: item 1 (6,7) cannot see item 0 (0..5) */
+        CHECK(mask[6 * 8 + 0] == 0u && mask[7 * 8 + 5] == 0u && mask[0 * 8 + 6] == 0u,
+              "OMNI-007 NaViT cross-item isolation enforced");
+
+        /* Plug mask directly into wubu_ball_attn_forward_masked */
+        WuBuBallAttnCfg acfg;
+        memset(&acfg, 0, sizeof(acfg));
+        acfg.d_model = 8u; acfg.n_heads = 2u; acfg.d_head = 4u; acfg.attn_window = 8u;
+        acfg.c_min = 0.05; acfg.c_max = 4.0; acfg.tangent_beta = 0.1;
+        float x[8 * 8], x_mod[8 * 8], ln_w[8], wq[64], wk[64], wv[64], wo[64];
+        float alpha_c = 0.0f, log_beta[2] = {0.0f, 0.0f};
+        for (int i = 0; i < 64; i++) {
+            x[i] = 0.1f * sinf((float)i * 0.7f);
+            wq[i] = 0.15f * cosf((float)i * 0.3f);
+            wk[i] = 0.15f * sinf((float)i * 0.4f);
+            wv[i] = 0.15f * cosf((float)i * 0.5f);
+            wo[i] = 0.15f * sinf((float)i * 0.6f);
+        }
+        for (int i = 0; i < 8; i++) ln_w[i] = 1.0f;
+        memcpy(x_mod, x, sizeof(x));
+        /* Perturb item 1 token 6 and Zephyr future column token 5 */
+        for (int d = 0; d < 8; d++) { x_mod[6 * 8 + d] += 0.9f; x_mod[5 * 8 + d] += 0.9f; }
+        float o1[64], o2[64];
+        double bn2_1 = 0.0, bn2_2 = 0.0;
+        CHECK(wubu_ball_attn_forward_masked(&acfg, x, ln_w, wq, wk, wv, wo, &alpha_c, log_beta, mask, 8u, o1, &bn2_1) == 0 &&
+              wubu_ball_attn_forward_masked(&acfg, x_mod, ln_w, wq, wk, wv, wo, &alpha_c, log_beta, mask, 8u, o2, &bn2_2) == 0,
+              "wubu_ball_attn_forward_masked ok");
+        CHECK(bn2_1 < 1.0 && bn2_2 < 1.0, "masked ball attention stays inside Poincare ball (bn2=%.4f)", bn2_1);
+        /* Token 3 (Zephyr x=0) must be 100% invariant to token 5 (Zephyr x=1) and token 6 (item 1) */
+        double max_diff_tok3 = 0.0;
+        for (int d = 0; d < 8; d++) {
+            double df = fabs((double)o1[3 * 8 + d] - (double)o2[3 * 8 + d]);
+            if (df > max_diff_tok3) max_diff_tok3 = df;
+        }
+        CHECK(max_diff_tok3 < 1e-6, "OMNI-034/007 masked Poincare attn causal+item invariance (diff=%.2e)", max_diff_tok3);
+
+        wubu_omni_stream_free(&s1);
+        wubu_omni_stream_free(&s2);
+        wubu_omni_stream_free(&packed);
+    }
+
+    /* 3. OMNI-016 / OMNI-046: 3D Geodesic TMRoPE norm preservation + FD gradient check */
+    {
+        WuBuOmniTMRoPECfg rcfg;
+        wubu_omni_tmrope_default_cfg(&rcfg);
+        WuBuOmniCoord coord = { 3, 7, 11 };
+        float vin[12], vout[12], dout[12], din[12];
+        double n_in = 0.0, n_out = 0.0;
+        for (int i = 0; i < 12; i++) {
+            vin[i]  = 0.25f * sinf((float)i * 1.1f + 0.3f);
+            dout[i] = 0.30f * cosf((float)i * 0.9f - 0.2f);
+            n_in += (double)vin[i] * (double)vin[i];
+        }
+        wubu_omni_tmrope_apply(&rcfg, &coord, 12u, vin, vout);
+        for (int i = 0; i < 12; i++) n_out += (double)vout[i] * (double)vout[i];
+        CHECK(fabs(n_in - n_out) < 1e-5, "OMNI-016/046 TMRoPE preserves tangent L2 norm");
+        wubu_omni_tmrope_backward(&rcfg, &coord, 12u, dout, din);
+        double max_fd_err = 0.0;
+        const double eps = 1e-4;
+        for (int i = 0; i < 12; i++) {
+            float vp[12], vm[12], op[12], om[12];
+            memcpy(vp, vin, sizeof(vin)); memcpy(vm, vin, sizeof(vin));
+            vp[i] += (float)eps; vm[i] -= (float)eps;
+            wubu_omni_tmrope_apply(&rcfg, &coord, 12u, vp, op);
+            wubu_omni_tmrope_apply(&rcfg, &coord, 12u, vm, om);
+            double lp = 0.0, lm = 0.0;
+            for (int j = 0; j < 12; j++) { lp += (double)op[j] * dout[j]; lm += (double)om[j] * dout[j]; }
+            double fd = (lp - lm) / (2.0 * eps);
+            double err = fabs(fd - (double)din[i]);
+            if (err > max_fd_err) max_fd_err = err;
+        }
+        CHECK(max_fd_err < 1e-4, "OMNI-016/046 TMRoPE FD grad check < 1e-4 (err=%.2e)", max_fd_err);
+    }
+
+    /* 4. OMNI-017 / OMNI-018 / OMNI-006: 16px Patchifier + Shared Vision+Zephyr Stem FD + Router */
+    {
+        uint32_t ah = 0u, aw = 0u;
+        wubu_omni_align_dims(25u, 37u, 16u, &ah, &aw);
+        CHECK(ah == 32u && aw == 32u, "OMNI-017 16px dynamic resolution alignment (25x37 -> 32x32)");
+
+        uint8_t img[32 * 32 * 3];
+        for (size_t i = 0; i < sizeof(img); i++) img[i] = (uint8_t)((i * 37u) & 0xFFu);
+        WuBuOmniPatchCfg pcfg;
+        wubu_omni_patch_default_cfg(&pcfg);
+        pcfg.patch_size = 8u; pcfg.align_multiple = 8u;
+        WuBuOmniStream ps;
+        CHECK(wubu_omni_stream_init(&ps, 32u, 4096u) == 0, "patch stream init");
+        int np_img = wubu_omni_patchify_rgb(&pcfg, img, 32u, 32u, WUBU_MOD_IMAGE, 0u, 0u, 0, &ps);
+        CHECK(np_img == 16 && ps.len == 16u, "OMNI-017 patchify_rgb emitted 16 patches");
+
+        WuBuVisionZephyrStem stem;
+        CHECK(wubu_vision_zephyr_stem_init(&stem, 8u, 2u, 16u, 77ULL) == 0, "OMNI-018 stem init");
+        const float *patch = ps.tokens[0].continuous;
+        float out[16], dout[16], dpatch[8 * 8 * 3];
+        double dw[16 * 12], db[16];
+        memset(dw, 0, sizeof(dw)); memset(db, 0, sizeof(db));
+        for (int d = 0; d < 16; d++) dout[d] = 0.2f * sinf((float)d + 0.5f);
+        wubu_vision_zephyr_stem_forward(&stem, patch, out);
+        wubu_vision_zephyr_stem_backward(&stem, patch, dout, dpatch, dw, db);
+
+        double max_fd_err = 0.0;
+        const double eps = 1e-4;
+        float ptmp[8 * 8 * 3], op[16], om[16];
+        for (int k = 0; k < 24; k++) {
+            memcpy(ptmp, patch, sizeof(ptmp));
+            ptmp[k] += (float)eps; wubu_vision_zephyr_stem_forward(&stem, ptmp, op);
+            ptmp[k] -= (float)(2.0 * eps); wubu_vision_zephyr_stem_forward(&stem, ptmp, om);
+            double lp = 0.0, lm = 0.0;
+            for (int d = 0; d < 16; d++) { lp += (double)op[d] * dout[d]; lm += (double)om[d] * dout[d]; }
+            double err = fabs((lp - lm) / (2.0 * eps) - (double)dpatch[k]);
+            if (err > max_fd_err) max_fd_err = err;
+        }
+        CHECK(max_fd_err < 1e-4, "OMNI-018 Vision+Zephyr stem FD grad check < 1e-4 (err=%.2e)", max_fd_err);
+
+        WuBuModalityRouter router;
+        CHECK(wubu_modality_router_init(&router, WUBU_OMNI_VOCAB_SIZE, 16u, 8u, 2u, 4u, 8u, 99ULL) == 0,
+              "OMNI-006 router init");
+        CHECK(wubu_omni_stream_push_discrete(&ps, WUBU_MOD_TEXT, 1u, 0u, WUBU_TOK_MOD_ZEPHYR, (WuBuOmniCoord){0,0,0}) == 0,
+              "router push ctrl");
+        CHECK(wubu_omni_stream_push_continuous(&ps, WUBU_MOD_ZEPHYR_AUDIO, 2u, 0u, patch, 8u*8u*3u, (WuBuOmniCoord){0,0,0}) == 0,
+              "router push zephyr");
+        float *rout = (float *)calloc(ps.len * 16u, sizeof(float));
+        CHECK(rout && wubu_modality_router_forward(&router, ps.tokens, ps.len, rout) == 0,
+              "OMNI-006 WuBuModalityRouter forward across IMAGE + TEXT + ZEPHYR ok");
+        free(rout);
+        wubu_modality_router_free(&router);
+        wubu_vision_zephyr_stem_free(&stem);
+        wubu_omni_stream_free(&ps);
+    }
+
+    /* 5. OMNI-031 / OMNI-032 / OMNI-033 / OMNI-035: WuBuZephyr Codec SNR, Phase Loss FD, Header Protection */
+    {
+        WuBuZephyrCfg zc;
+        wubu_zephyr_default_cfg(&zc);
+        size_t ns = (size_t)((float)zc.sample_rate * zc.duration_secs + 0.5f);
+        float *ref = (float *)calloc(ns, sizeof(float));
+        float *rec = (float *)calloc(ns, sizeof(float));
+        uint8_t *tile = (uint8_t *)calloc((size_t)zc.res * zc.res * 3u, 1u);
+        uint8_t *pmask = (uint8_t *)calloc((size_t)zc.res * zc.res, 1u);
+        for (size_t i = 0; i < ns; i++) {
+            double t = (double)i / (double)zc.sample_rate;
+            ref[i] = (float)(0.45 * sin(2.0 * 3.141592653589793 * 440.0 * t) +
+                             0.25 * sin(2.0 * 3.141592653589793 * 880.0 * t) +
+                             0.15 * sin(2.0 * 3.141592653589793 * 1760.0 * t));
+        }
+        WuBuZephyrHeader hdr;
+        size_t nw = 0u;
+        CHECK(wubu_zephyr_encode_rgb(&zc, ref, ns, tile) == 0, "OMNI-031 Zephyr encode ok");
+        CHECK(wubu_zephyr_read_header(tile, zc.res, zc.header_h, zc.peak_bar_w, &hdr) == 0 &&
+              hdr.valid && hdr.res == zc.res && hdr.sample_rate == zc.sample_rate &&
+              hdr.n_fft == zc.n_fft && hdr.n_basins == WUBU_ZEPHYR_N_BASINS,
+              "OMNI-031 Zephyr ZS 16px self-describing header valid");
+        CHECK(wubu_zephyr_decode_rgb(&zc, tile, rec, ns, &nw) == 0 && nw == ns,
+              "OMNI-031 Zephyr decode ok");
+        double snr = wubu_zephyr_snr_db(ref, rec, nw);
+        CHECK(snr > 25.0, "OMNI-031 Zephyr audio<->image round-trip SNR > 25 dB (got %.2f dB)", snr);
+
+        /* OMNI-033: Header & peak-bar protection mask + deterministic re-stamp */
+        CHECK(wubu_zephyr_build_protection_mask(&zc, pmask) == 0, "OMNI-033 protection mask built");
+        CHECK(pmask[0] == 0u && pmask[(size_t)(zc.header_h - 1u) * zc.res] == 0u &&
+              pmask[(size_t)zc.header_h * zc.res + (zc.res - 1u)] == 0u &&
+              pmask[(size_t)zc.header_h * zc.res + 0u] == 1u,
+              "OMNI-033 header strip & peak bar masked out (0), spectrogram active (1)");
+        /* Corrupt header and verify enforce_header_peak restores it */
+        memset(tile, 0xAA, (size_t)zc.header_h * zc.res * 3u);
+        CHECK(wubu_zephyr_enforce_header_peak(&zc, hdr.peak_amp, tile) == 0, "OMNI-033 enforce_header_peak ok");
+        WuBuZephyrHeader hdr2;
+        CHECK(wubu_zephyr_read_header(tile, zc.res, zc.header_h, zc.peak_bar_w, &hdr2) == 0 &&
+              hdr2.valid && fabsf(hdr2.peak_amp - hdr.peak_amp) < 1e-3f,
+              "OMNI-033 header re-stamped cleanly");
+
+        /* OMNI-035: Streaming micro-tile (200 ms) */
+        WuBuZephyrCfg mc;
+        wubu_zephyr_microtile_cfg(&mc, 16000u, 200u, 128u);
+        uint8_t *mtile = (uint8_t *)calloc((size_t)mc.res * mc.res * 3u, 1u);
+        float *mrec = (float *)calloc(3200u, sizeof(float));
+        size_t mnw = 0u;
+        CHECK(wubu_zephyr_encode_rgb(&mc, ref, 3200u, mtile) == 0 &&
+              wubu_zephyr_decode_rgb(&mc, mtile, mrec, 3200u, &mnw) == 0 &&
+              wubu_zephyr_snr_db(ref, mrec, mnw) > 20.0,
+              "OMNI-035 streaming 200ms micro-tile round-trip SNR > 20 dB (%.2f dB)",
+              wubu_zephyr_snr_db(ref, mrec, mnw));
+        free(mtile); free(mrec);
+        free(ref); free(rec); free(tile); free(pmask);
+
+        /* OMNI-032: Circular (sin phi, cos phi) phase-consistent loss FD check */
+        WuBuZephyrPhaseLossCfg plc;
+        wubu_zephyr_phase_loss_default_cfg(&plc);
+        float pred[6 * 3], tgt[6 * 3], dp[6 * 3];
+        uint8_t mask6[6] = { 0u, 1u, 1u, 1u, 1u, 0u };
+        for (int i = 0; i < 18; i++) {
+            pred[i] = 0.25f + 0.5f * (0.5f + 0.5f * sinf((float)i * 1.3f));
+            tgt[i]  = 0.20f + 0.6f * (0.5f + 0.5f * cosf((float)i * 0.9f));
+        }
+        double l0 = wubu_zephyr_phase_loss_grad(&plc, pred, tgt, mask6, 6u, dp);
+        CHECK(l0 >= 0.0 && dp[0] == 0.0f && dp[15] == 0.0f, "OMNI-032 protected pixels have zero grad");
+        double max_fd_err = 0.0;
+        const double eps = 1e-3;
+        for (int i = 0; i < 18; i++) {
+            float pp[18], pm[18];
+            memcpy(pp, pred, sizeof(pred)); memcpy(pm, pred, sizeof(pred));
+            pp[i] += (float)eps; pm[i] -= (float)eps;
+            double h2 = (double)pp[i] - (double)pm[i];
+            double fd = (wubu_zephyr_phase_loss_grad(&plc, pp, tgt, mask6, 6u, NULL) -
+                         wubu_zephyr_phase_loss_grad(&plc, pm, tgt, mask6, 6u, NULL)) / h2;
+            double err = fabs(fd - (double)dp[i]);
+            if (err > max_fd_err) max_fd_err = err;
+        }
+        CHECK(max_fd_err < 1e-4, "OMNI-032 circular phase loss FD grad check < 1e-4 (err=%.2e)", max_fd_err);
+    }
+
+    /* 6. OMNI-061 / OMNI-064: WuBuOmniManifoldTree Mobius Transport FD + Operating-Point Guard */
+    {
+        WuBuOmniManifoldCfg mcfg;
+        wubu_omni_manifold_default_cfg(&mcfg);
+        float v[8], xsub[8], xpar[8], xsub_rt[8], dxp[8], dv[8];
+        for (int i = 0; i < 8; i++) {
+            v[i]   = 0.35f * sinf((float)i * 0.8f + 0.2f);
+            dxp[i] = 0.25f * cosf((float)i * 1.1f);
+        }
+        wubu_omni_manifold_lift_to_parent(&mcfg, WUBU_MOD_ZEPHYR_AUDIO, 8u, v, xsub, xpar);
+        wubu_omni_manifold_parent_to_sub(&mcfg, WUBU_MOD_ZEPHYR_AUDIO, 8u, xpar, xsub_rt);
+        double inv_err = 0.0;
+        for (int i = 0; i < 8; i++) inv_err += fabs((double)xsub[i] - (double)xsub_rt[i]);
+        CHECK(inv_err < 1e-5, "OMNI-061 parent_to_sub exact inverse (err=%.2e)", inv_err);
+
+        wubu_omni_manifold_lift_backward(&mcfg, WUBU_MOD_ZEPHYR_AUDIO, 8u, v, dxp, dv);
+        double max_fd_err = 0.0;
+        const double eps = 1e-4;
+        for (int i = 0; i < 8; i++) {
+            float vp[8], vm[8], xp[8], xm[8];
+            memcpy(vp, v, sizeof(v)); memcpy(vm, v, sizeof(v));
+            vp[i] += (float)eps; vm[i] -= (float)eps;
+            wubu_omni_manifold_lift_to_parent(&mcfg, WUBU_MOD_ZEPHYR_AUDIO, 8u, vp, NULL, xp);
+            wubu_omni_manifold_lift_to_parent(&mcfg, WUBU_MOD_ZEPHYR_AUDIO, 8u, vm, NULL, xm);
+            double lp = 0.0, lm = 0.0;
+            for (int j = 0; j < 8; j++) { lp += (double)xp[j] * dxp[j]; lm += (double)xm[j] * dxp[j]; }
+            double err = fabs((lp - lm) / (2.0 * eps) - (double)dv[i]);
+            if (err > max_fd_err) max_fd_err = err;
+        }
+        CHECK(max_fd_err < 1e-4, "OMNI-061 cross-curvature Mobius lift FD grad check < 1e-4 (err=%.2e)", max_fd_err);
+
+        WuBuOmniOperatingPoint op;
+        wubu_omni_operating_point_reset(&op);
+        float near_bnd[8] = {0.98f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        wubu_omni_operating_point_probe(&mcfg, WUBU_MOD_TEXT, 8u, near_bnd, near_bnd, true, &op);
+        CHECK(op.n_warn == 1u && op.n_crit == 1u && near_bnd[0] < 0.98f,
+              "OMNI-064 operating-point guard detected & pulled back boundary point (%.4f)", near_bnd[0]);
+    }
+
+    /* 7. OMNI-076 / OMNI-077: Per-Modality Loss Weighting & EMA GradNorm */
+    {
+        WuBuOmniLossBalancer lb;
+        wubu_omni_loss_balancer_init(&lb);
+        double lsum[WUBU_MOD_COUNT] = { 10.0, 200.0, 150.0, 0.0, 0.0, 0.0 };
+        size_t tcnt[WUBU_MOD_COUNT] = { 5u, 100u, 100u, 0u, 0u, 0u };
+        double ent[WUBU_MOD_COUNT]  = { 2.0, 4.0, 3.0, 0.0, 0.0, 0.0 };
+        double emult[WUBU_MOD_COUNT];
+        double tot = wubu_omni_loss_balance(&lb, lsum, tcnt, ent, emult);
+        CHECK(tot > 0.0 && emult[WUBU_MOD_TEXT] > emult[WUBU_MOD_IMAGE],
+              "OMNI-076 sparse text gets higher per-token multiplier than dense image patches");
+        double gnorm[WUBU_MOD_COUNT] = { 0.2, 4.0, 1.0, 0.0, 0.0, 0.0 };
+        double mloss[WUBU_MOD_COUNT] = { 2.0, 2.0, 1.5, 0.0, 0.0, 0.0 };
+        for (int step = 0; step < 5; step++)
+            wubu_omni_gradnorm_step(&lb, gnorm, mloss, tcnt);
+        CHECK(lb.weights[WUBU_MOD_TEXT] > lb.weights[WUBU_MOD_IMAGE],
+              "OMNI-077 GradNorm boosted under-gradient TEXT weight (%.3f > %.3f)",
+              lb.weights[WUBU_MOD_TEXT], lb.weights[WUBU_MOD_IMAGE]);
+    }
+
+    /* 8. Text-as-RGB Pixel Triplet Codec + Conditional RGB Factorization Head P(R)*P(G|R)*P(B|R,G) */
+    {
+        /* Include ASCII, multi-byte UTF-8, embedded NUL, trailing NUL, and partial final triplet (len % 3 == 2) */
+        const uint8_t sample[] = { 'W', 'u', 'B', 'u', 0x00, 0xCE, 0xA9, '!', 0x00, 'X', 0x00 };
+        const size_t slen = sizeof(sample); /* 11 bytes -> 4 pixels, last slot = -100 */
+        WuBuOmniPixelText pt;
+        CHECK(wubu_omni_bytes_to_rgb(sample, slen, &pt) == 0 &&
+              pt.byte_length == slen && pt.n_pixels == 4u &&
+              pt.targets[10] == 0 && pt.targets[11] == WUBU_OMNI_IGNORE_TARGET,
+              "Pixel Text-as-RGB encode preserves trailing NUL & marks pad with -100");
+        uint8_t dec[16];
+        int nd = wubu_omni_rgb_to_bytes(pt.rgb, pt.n_pixels, pt.byte_length, dec, sizeof(dec));
+        CHECK(nd == (int)slen && memcmp(sample, dec, slen) == 0,
+              "Pixel Text-as-RGB 100%% lossless UTF-8 + NUL round-trip");
+
+        WuBuOmniRGBHead rhead;
+        CHECK(wubu_omni_rgb_head_init(&rhead, 8u, 321ULL) == 0, "Conditional RGB head init ok");
+        float h_seq[4 * 8], dh[4 * 8];
+        for (int i = 0; i < 32; i++) h_seq[i] = 0.2f * sinf((float)i * 0.6f);
+
+        /* Verify exact log-prob sum parity: log P(R,G,B|h) == log P(R|h) + log P(G|h,R) + log P(B|h,R,G) */
+        double lpr = 0.0, lpg = 0.0, lpb = 0.0;
+        double lp_tot = wubu_omni_rgb_head_logprob(&rhead, h_seq, pt.targets[0], pt.targets[1], pt.targets[2],
+                                                   &lpr, &lpg, &lpb);
+        CHECK(lpr < 0.0 && lpg < 0.0 && lpb < 0.0 && fabs(lp_tot - (lpr + lpg + lpb)) < 1e-12,
+              "Conditional RGB head exact log P(R)+log P(G|R)+log P(B|R,G) sum parity");
+
+        /* Verify exact FD gradient check on wubu_omni_rgb_head_loss_grad (with -100 ignore mask) */
+        double nll0 = wubu_omni_rgb_head_loss_grad(&rhead, h_seq, pt.targets, pt.n_pixels, dh);
+        CHECK(nll0 > 0.0, "Conditional RGB head NLL > 0 (%.4f)", nll0);
+        double max_fd_err = 0.0;
+        const double eps = 1e-4;
+        for (int i = 0; i < 32; i++) {
+            float hp[32], hm[32];
+            memcpy(hp, h_seq, sizeof(h_seq)); memcpy(hm, h_seq, sizeof(h_seq));
+            hp[i] += (float)eps; hm[i] -= (float)eps;
+            double fd = (wubu_omni_rgb_head_loss_grad(&rhead, hp, pt.targets, pt.n_pixels, NULL) -
+                         wubu_omni_rgb_head_loss_grad(&rhead, hm, pt.targets, pt.n_pixels, NULL)) / (2.0 * eps);
+            double err = fabs(fd - (double)dh[i]);
+            if (err > max_fd_err) max_fd_err = err;
+        }
+        CHECK(max_fd_err < 1e-4, "Conditional RGB head FD grad check < 1e-4 (err=%.2e)", max_fd_err);
+
+        /* Unified RGB-on-Poincare universal encoder lifting Pixel-text RGB straight to Poincare ball */
+        WuBuVisionZephyrStem ustem;
+        WuBuOmniManifoldCfg umcfg;
+        WuBuOmniOperatingPoint uop;
+        wubu_omni_manifold_default_cfg(&umcfg);
+        wubu_omni_operating_point_reset(&uop);
+        CHECK(wubu_vision_zephyr_stem_init(&ustem, 4u, 2u, 8u, 555ULL) == 0, "universal RGB stem init");
+        float xpar_txt[4 * 8];
+        CHECK(wubu_omni_rgb_to_poincare(&ustem, &umcfg, WUBU_MOD_TEXT, pt.rgb, pt.n_pixels, 3u,
+                                        NULL, xpar_txt, &uop) == 0 && uop.op_parent_max < 1.0,
+              "Universal RGB-to-Poincare lifted Pixel-text RGB onto B_c (op_max=%.4f)", uop.op_parent_max);
+        wubu_vision_zephyr_stem_free(&ustem);
+        wubu_omni_rgb_head_free(&rhead);
+        wubu_omni_pixel_text_free(&pt);
+    }
+
+    /* 9. Time-is-a-WuBu-Ball Layer: Movie-In / Movie-Out (PIXEL -> CANVAS -> TEMPORAL -> ROOT) */
+    {
+        WuBuOmniCanvasLayout lay = { 8u, 8u, 2u, 1u }; /* VBI=2 rows, HBI=1 col, Visible=6x7 */
+        CHECK(wubu_omni_canvas_region(&lay, 0u, 3u) == WUBU_CANVAS_REGION_VBI &&
+              wubu_omni_canvas_region(&lay, 4u, 7u) == WUBU_CANVAS_REGION_HBI &&
+              wubu_omni_canvas_region(&lay, 4u, 3u) == WUBU_CANVAS_REGION_VISIBLE,
+              "WuBuCanvas VBI + HBI + Visible regions classified accurately");
+
+        WuBuOmniMovieState mv1, mv2;
+        CHECK(wubu_omni_movie_init(&mv1, NULL, &lay, 16u, 0.5, 2026ULL) == 0 &&
+              wubu_omni_movie_init(&mv2, NULL, &lay, 16u, 0.5, 2026ULL) == 0,
+              "Temporal Movie Ball init ok");
+
+        const size_t F = (size_t)lay.width * lay.height * 3u;
+        float f0[8 * 8 * 3], f1a[8 * 8 * 3], f1b[8 * 8 * 3], f2[8 * 8 * 3];
+        for (size_t i = 0; i < F; i++) {
+            f0[i]  = 0.5f + 0.4f * sinf((float)i * 0.2f);
+            f1a[i] = 0.5f + 0.4f * cosf((float)i * 0.3f);
+            f1b[i] = 0.5f - 0.4f * sinf((float)i * 0.5f); /* different future frame */
+            f2[i]  = 0.5f + 0.3f * sinf((float)i * 0.7f);
+        }
+        float xt0_1[16], xr0_1[16], xt0_2[16], xr0_2[16], xt1[16], xt2[16];
+        double bn2_0 = 0.0, bn2_1 = 0.0, bn2_2 = 0.0;
+        CHECK(wubu_omni_movie_push_frame(&mv1, f0, 8u, 8u, 0, xt0_1, xr0_1, &bn2_0) == 0 &&
+              wubu_omni_movie_push_frame(&mv2, f0, 8u, 8u, 0, xt0_2, xr0_2, NULL) == 0,
+              "Movie-In frame 0 push ok");
+        CHECK(wubu_omni_movie_push_frame(&mv1, f1a, 8u, 8u, 1, xt1, NULL, &bn2_1) == 0 &&
+              wubu_omni_movie_push_frame(&mv2, f1b, 8u, 8u, 1, NULL, NULL, NULL) == 0 &&
+              wubu_omni_movie_push_frame(&mv1, f2,  8u, 8u, 2, xt2, NULL, &bn2_2) == 0,
+              "Movie-In multi-frame push ok");
+        CHECK(bn2_0 < 1.0 && bn2_1 < 1.0 && bn2_2 < 1.0,
+              "Movie-In stays strictly inside Poincare balls (max_bn2=%.4f)", bn2_2);
+
+        /* Causal invariance: frame 0 state identical regardless of future frame 1a vs 1b */
+        double causal_diff = 0.0;
+        for (int d = 0; d < 16; d++) causal_diff += fabs((double)xt0_1[d] - (double)xt0_2[d]);
+        CHECK(causal_diff < 1e-7, "Temporal Movie Ball causal invariance (frame 0 independent of frame 1)");
+
+        /* Movie-Out decode produces valid [0,1]^3 RGB canvases */
+        float dec0[8 * 8 * 3], dec2[8 * 8 * 3];
+        CHECK(wubu_omni_movie_decode_frame(&mv1, xt0_1, 0, dec0, 8u, 8u) == 0 &&
+              wubu_omni_movie_decode_frame(&mv1, xt2,   2, dec2, 8u, 8u) == 0,
+              "Movie-Out multi-frame decode ok");
+        bool all_valid = true;
+        double diff_frames = 0.0;
+        for (size_t i = 0; i < F; i++) {
+            if (!isfinite(dec0[i]) || dec0[i] < 0.0f || dec0[i] > 1.0f ||
+                !isfinite(dec2[i]) || dec2[i] < 0.0f || dec2[i] > 1.0f) all_valid = false;
+            diff_frames += fabs((double)dec0[i] - (double)dec2[i]);
+        }
+        CHECK(all_valid && diff_frames > 1e-2,
+              "Movie-Out decoded distinct valid [0,1]^3 RGB canvases across time (diff=%.3f)", diff_frames);
+
+        wubu_omni_movie_free(&mv1);
+        wubu_omni_movie_free(&mv2);
+    }
+}
+
 int main(void)
 {
     test_level0_register();
@@ -3616,6 +4068,7 @@ int main(void)
     test_wave3c_data_hive_ckpt_eval();
     test_wave3b_opt_simd_longctx();
     test_wubu_wave3a_upgrades();
+    test_wave4a_omni_zephyr_foundation();
 
     printf("\n=== WuBuPreTrain + WuBu Test Summary: %d passed, %d failed ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

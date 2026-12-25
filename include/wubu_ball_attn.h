@@ -89,4 +89,15 @@ int  wubu_ball_attn_step(const WuBuBallAttnCfg *cfg,
                          const float *alpha_c, const float *log_beta,
                          float *out, double *out_max_bn2);
 
+/* Span-aware masked Poincare Ball Attention forward (OMNI-022 / OMNI-034 / OMNI-007).
+ * attn_mask is an optional [T * T] binary matrix (1 = query q may attend to key k,
+ * 0 = blocked). When attn_mask is NULL, falls back to full causal masking (k <= q). */
+int  wubu_ball_attn_forward_masked(const WuBuBallAttnCfg *cfg,
+                                   const float *x, const float *ln_w,
+                                   const float *w_q, const float *w_k,
+                                   const float *w_v, const float *w_o,
+                                   const float *alpha_c, const float *log_beta,
+                                   const uint8_t *attn_mask,
+                                   size_t T, float *out, double *out_max_bn2);
+
 #endif /* WUBU_BALL_ATTN_H */

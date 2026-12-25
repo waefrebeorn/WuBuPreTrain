@@ -497,7 +497,7 @@ static double wubu_softmax_ce_row_simd(float *lt, const float *lm_b, size_t V,
                                        uint8_t tgt, double softcap, double zl,
                                        double inv_T, double *g_lm_b)
 {
-    double cap_u[WUBU_MODEL_VOCAB];
+    double cap_u[WUBU_MODEL_MAX_VOCAB];
     float mxf = -1e30f;
 
     if (softcap > 0.0) {
@@ -1301,7 +1301,7 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
 {
     if (!m || !cfg || cfg->n_layers == 0 || cfg->n_layers > WUBU_MODEL_MAX_LAYERS ||
         cfg->d_model == 0 || cfg->n_heads == 0 || (cfg->d_model % cfg->n_heads) != 0 ||
-        cfg->vocab_size != WUBU_MODEL_VOCAB) {
+        (cfg->vocab_size != WUBU_MODEL_VOCAB && cfg->vocab_size != WUBU_MODEL_MAX_VOCAB)) {
         return -1;
     }
     memset(m, 0, sizeof(*m));
@@ -6523,7 +6523,7 @@ int wubu_eval_bytes_carry(const WuBuModel *m,
 
     const double t0 = now_sec();
     double loss_sum = 0.0;
-    float logits[WUBU_MODEL_VOCAB];
+    float logits[WUBU_MODEL_MAX_VOCAB];
     for (size_t i = 0; i < n_tok; i++) {
         wubu_step_token(m, &st, data[i], logits);
         float mx = logits[0];
@@ -6564,7 +6564,7 @@ int wubu_eval_needle_retrieval(const WuBuModel *m,
 
     WuBuState st;
     if (wubu_state_init(&st, &m->cfg) != 0) return -1;
-    float logits[WUBU_MODEL_VOCAB];
+    float logits[WUBU_MODEL_MAX_VOCAB];
 
     double cold_loss = 0.0;
     for (size_t i = 0; i + 1u < nlen; i++) {
@@ -7229,7 +7229,7 @@ void wubu_step_token(const WuBuModel *m, WuBuState *st,
     }
 
     if (K >= 2u && m->cfg.contrastive_gamma > 0.0f) {
-        float mid_logits[WUBU_MODEL_VOCAB];
+        float mid_logits[WUBU_MODEL_MAX_VOCAB];
         rmsnorm_fwd(x_mid, ln_f, xn, NULL, 1, D);
         if (lm_factor) {
             const size_t rlm = (size_t)m->cfg.lm_rank;
@@ -7946,7 +7946,7 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "mtp_depth_decay",      WUBU_KV_F32, &m->cfg.mtp_depth_decay,     4u, &n_kv);
     err |= bb_append_kv(&payload, "has_opt_state",     WUBU_KV_U32, &opt_flag,               4u, &n_kv);
     err |= bb_append_kv(&payload, "has_muon_state",    WUBU_KV_U32, &muon_flag,              4u, &n_kv);
-    const char *vocab_kind = "byte256";
+    const char *vocab_kind = (m->cfg.vocab_size == WUBU_MODEL_MAX_VOCAB) ? "omni320" : "byte256";
     err |= bb_append_kv(&payload, "vocab_kind",        WUBU_KV_STR, vocab_kind,              (uint32_t)strlen(vocab_kind), &n_kv);
     uint32_t core_mask = WUBU_CORE_KV_ALL;
     err |= bb_append_kv(&payload, "core_mask",         WUBU_KV_U32, &core_mask,              4u, &n_kv);
@@ -8103,7 +8103,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
 
         #define MATCH_KEY(s) (klen == (uint32_t)strlen(s) && memcmp(key, (s), klen) == 0)
         if (vtype == WUBU_KV_STR && MATCH_KEY("vocab_kind")) {
-            if (vlen != 7u || memcmp(vptr, "byte256", 7u) != 0) return -4;
+            if (!((vlen == 7u && memcmp(vptr, "byte256", 7u) == 0) || (vlen == 7u && memcmp(vptr, "omni320", 7u) == 0))) return -4;
         } else if (vtype == WUBU_KV_U64 && vlen == 8u && MATCH_KEY("cfg_hash")) {
             memcpy(&stored_cfg_hash, vptr, 8u);
             has_cfg_hash = true;

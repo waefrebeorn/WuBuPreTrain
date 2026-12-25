@@ -1304,3 +1304,187 @@ cleanup:
     free(pw);
     return rc;
 }
+
+/* ── Span-aware masked Poincare Ball Attention forward (OMNI-022 / OMNI-034) ── */
+int wubu_ball_attn_forward_masked(const WuBuBallAttnCfg *cfg,
+                                  const float *x, const float *ln_w,
+                                  const float *w_q, const float *w_k,
+                                  const float *w_v, const float *w_o,
+                                  const float *alpha_c, const float *log_beta,
+                                  const uint8_t *attn_mask,
+                                  size_t T, float *out, double *out_max_bn2)
+{
+    if (!cfg || !x || !ln_w || !w_q || !w_k || !w_v || !w_o ||
+        !alpha_c || !log_beta || !out || T == 0u) {
+        return -1;
+    }
+    const size_t D  = cfg->d_model;
+    const size_t H  = cfg->n_heads;
+    const size_t DH = cfg->d_head;
+    if (D == 0u || H == 0u || DH == 0u || DH > WBA_STACK_D ||
+        H > WUBU_BALL_ATTN_MAX_HEADS) {
+        return -1;
+    }
+    const bool euc   = (cfg->euclidean_mode != 0);
+    const double c   = wubu_ball_attn_curvature(cfg->c_min, cfg->c_max, (double)*alpha_c);
+    const double tau = cfg->tangent_beta;
+    const double inv_sqD = 1.0 / sqrt((double)DH);
+
+    size_t TD = T * D;
+    float  *xn   = (float *)malloc(TD * sizeof(float));
+    float  *Uq   = (float *)malloc(TD * sizeof(float));
+    float  *Uk   = (float *)malloc(TD * sizeof(float));
+    float  *Uv   = (float *)malloc(TD * sizeof(float));
+    double *q    = (double *)malloc(TD * sizeof(double));
+    double *k    = (double *)malloc(TD * sizeof(double));
+    double *v    = (double *)malloc(TD * sizeof(double));
+    float  *y    = (float *)malloc(TD * sizeof(float));
+    double *scores = (double *)malloc(T * sizeof(double));
+    double *pw     = (double *)malloc(T * sizeof(double));
+    const double **vp = (const double **)malloc(T * sizeof(const double *));
+    if (!xn || !Uq || !Uk || !Uv || !q || !k || !v || !y || !scores || !pw || !vp) {
+        free(xn); free(Uq); free(Uk); free(Uv); free(q); free(k); free(v);
+        free(y); free(scores); free(pw); free(vp);
+        return -1;
+    }
+
+    double beta[WUBU_BALL_ATTN_MAX_HEADS];
+    for (size_t h = 0; h < H; h++) {
+        double lb = (double)log_beta[h];
+        if (lb > 4.0) lb = 4.0;
+        if (lb < -4.0) lb = -4.0;
+        beta[h] = exp(lb);
+    }
+
+    for (size_t t = 0; t < T; t++) {
+        const float *xt = x + t * D;
+        float *xnt = xn + t * D;
+        double ss = 0.0;
+        for (size_t d = 0; d < D; d++) ss += (double)xt[d] * (double)xt[d];
+        float rrms = (float)(1.0 / sqrt(ss / (double)D + 1e-6));
+        for (size_t d = 0; d < D; d++) xnt[d] = xt[d] * rrms * ln_w[d];
+    }
+
+    for (size_t t = 0; t < T; t++) {
+        const float *xnt = xn + t * D;
+        for (size_t o = 0; o < D; o++) {
+            double sq = 0.0, sk = 0.0, sv = 0.0;
+            const float *wq_r = w_q + o * D;
+            const float *wk_r = w_k + o * D;
+            const float *wv_r = w_v + o * D;
+            for (size_t d = 0; d < D; d++) {
+                double xv = (double)xnt[d];
+                sq += (double)wq_r[d] * xv;
+                sk += (double)wk_r[d] * xv;
+                sv += (double)wv_r[d] * xv;
+            }
+            Uq[t * D + o] = (float)sq;
+            Uk[t * D + o] = (float)sk;
+            Uv[t * D + o] = (float)sv;
+        }
+    }
+
+    double max_bn2 = 0.0;
+    double uq_b[WBA_STACK_D], uk_b[WBA_STACK_D], uv_b[WBA_STACK_D];
+    for (size_t t = 0; t < T; t++) {
+        for (size_t h = 0; h < H; h++) {
+            size_t base = t * D + h * DH;
+            if (euc) {
+                for (size_t j = 0; j < DH; j++) {
+                    q[base + j] = (double)Uq[base + j];
+                    k[base + j] = (double)Uk[base + j];
+                    v[base + j] = (double)Uv[base + j];
+                }
+            } else {
+                for (size_t j = 0; j < DH; j++) {
+                    uq_b[j] = (double)Uq[base + j];
+                    uk_b[j] = (double)Uk[base + j];
+                    uv_b[j] = (double)Uv[base + j];
+                }
+                wba_lift_fwd(c, tau, uq_b, q + base, DH);
+                wba_lift_fwd(c, tau, uk_b, k + base, DH);
+                wba_lift_fwd(c, tau, uv_b, v + base, DH);
+                double qn2 = 0.0, kn2 = 0.0, vn2 = 0.0;
+                for (size_t j = 0; j < DH; j++) {
+                    qn2 += q[base + j] * q[base + j];
+                    kn2 += k[base + j] * k[base + j];
+                    vn2 += v[base + j] * v[base + j];
+                }
+                if (c * qn2 > max_bn2) max_bn2 = c * qn2;
+                if (c * kn2 > max_bn2) max_bn2 = c * kn2;
+                if (c * vn2 > max_bn2) max_bn2 = c * vn2;
+            }
+        }
+    }
+
+    for (size_t t = 0; t < T; t++) {
+        const uint8_t *mrow = attn_mask ? (attn_mask + t * T) : NULL;
+        for (size_t h = 0; h < H; h++) {
+            const double *qt = q + t * D + h * DH;
+            size_t n_allowed = 0u;
+            double mx = -1e30;
+            for (size_t s = 0; s < T; s++) {
+                bool allow = mrow ? (mrow[s] != 0u) : (s <= t);
+                if (!allow) continue;
+                const double *ks = k + s * D + h * DH;
+                const double *vs = v + s * D + h * DH;
+                double sc;
+                if (euc) {
+                    double dot = 0.0;
+                    for (size_t j = 0; j < DH; j++) dot += qt[j] * ks[j];
+                    sc = beta[h] * dot * inv_sqD;
+                } else {
+                    sc = wba_geo_score_fwd(c, beta[h], qt, ks, DH);
+                }
+                if (cfg->score_softcap > 0.0)
+                    sc = cfg->score_softcap * tanh(sc / cfg->score_softcap);
+                scores[n_allowed] = sc;
+                vp[n_allowed] = vs;
+                if (sc > mx) mx = sc;
+                n_allowed++;
+            }
+            float *yt = y + t * D + h * DH;
+            if (n_allowed == 0u) {
+                for (size_t j = 0; j < DH; j++) yt[j] = 0.0f;
+                continue;
+            }
+            double sum = 0.0;
+            for (size_t i = 0; i < n_allowed; i++) {
+                pw[i] = exp(scores[i] - mx);
+                sum += pw[i];
+            }
+            for (size_t i = 0; i < n_allowed; i++) pw[i] /= sum;
+
+            if (euc) {
+                for (size_t j = 0; j < DH; j++) yt[j] = 0.0f;
+                for (size_t i = 0; i < n_allowed; i++)
+                    for (size_t j = 0; j < DH; j++)
+                        yt[j] += (float)(pw[i] * vp[i][j]);
+            } else {
+                double mP_t[WBA_STACK_D], yh[WBA_STACK_D];
+                wba_midpoint_fwd(c, vp, pw, (int)n_allowed, mP_t, DH);
+                double mn2 = 0.0;
+                for (size_t j = 0; j < DH; j++) mn2 += mP_t[j] * mP_t[j];
+                if (c * mn2 > max_bn2) max_bn2 = c * mn2;
+                wubu_log_map_zero(c, mP_t, yh, DH);
+                for (size_t j = 0; j < DH; j++) yt[j] = (float)yh[j];
+            }
+        }
+    }
+
+    for (size_t t = 0; t < T; t++) {
+        const float *yt = y + t * D;
+        float *ot = out + t * D;
+        for (size_t o = 0; o < D; o++) {
+            double acc = 0.0;
+            const float *wo_r = w_o + o * D;
+            for (size_t d = 0; d < D; d++) acc += (double)wo_r[d] * (double)yt[d];
+            ot[o] = (float)acc;
+        }
+    }
+
+    if (out_max_bn2) *out_max_bn2 = max_bn2;
+    free(xn); free(Uq); free(Uk); free(Uv); free(q); free(k); free(v);
+    free(y); free(scores); free(pw); free(vp);
+    return 0;
+}
