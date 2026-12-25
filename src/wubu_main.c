@@ -591,6 +591,15 @@ int main(int argc, char **argv)
     bool   muon_polar_express = false;
     bool   cautious_opt       = false;
     bool   normuon            = false;
+    bool   riem_adam          = false;
+    bool   muon_gram_ns       = false;
+    uint32_t w4_mobius_proj = 0u, w4_einstein_readout = 0u, w4_product_head_split = 0u;
+    uint32_t w4_shell_topk = 0u, w4_attn_kv_groups = 0u, w4_ternary_proj = 0u;
+    uint32_t w4_mup_base_width = 0u, w4_patch_bigram_ent = 0u, w4_patch_ent_learn_bias = 0u;
+    uint32_t w4_patch_halo = 0u, w4_delta_decoupled_gates = 0u, w4_delta_decay_write_scale = 0u;
+    uint32_t w4_attn_mix_gate = 0u, w4_attn_hyp_evict = 0u;
+    float  w4_patch_ent_quantile = 0.0f, w4_patch_len_reg = 0.0f, w4_delta_integral_mix = 0.0f;
+    bool   has_w4_patch_ent_q = false, has_w4_patch_len_reg = false, has_w4_delta_int = false;
     double muon_soft_alpha    = 0.0;
     bool   muon_aspect_scale  = false;
     double muon_io_clip       = 0.0;
@@ -948,6 +957,25 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--normuon") == 0) {
             normuon = true;
         }
+        else if (strcmp(argv[i], "--riem-adam") == 0)               riem_adam = true;
+        else if (strcmp(argv[i], "--muon-gram-ns") == 0)            muon_gram_ns = true;
+        else if (strcmp(argv[i], "--mobius-proj") == 0)             w4_mobius_proj = 1u;
+        else if (strcmp(argv[i], "--einstein-readout") == 0)        w4_einstein_readout = 1u;
+        else if (strcmp(argv[i], "--product-head-split") == 0 && i + 1 < argc) w4_product_head_split = (uint32_t)atoi(argv[++i]);
+        else if (strcmp(argv[i], "--shell-topk") == 0 && i + 1 < argc)         w4_shell_topk = (uint32_t)atoi(argv[++i]);
+        else if (strcmp(argv[i], "--attn-kv-groups") == 0 && i + 1 < argc)     w4_attn_kv_groups = (uint32_t)atoi(argv[++i]);
+        else if (strcmp(argv[i], "--ternary-proj") == 0)            w4_ternary_proj = 1u;
+        else if (strcmp(argv[i], "--mup-base-width") == 0 && i + 1 < argc)     w4_mup_base_width = (uint32_t)atoi(argv[++i]);
+        else if (strcmp(argv[i], "--patch-bigram-ent") == 0)        w4_patch_bigram_ent = 1u;
+        else if (strcmp(argv[i], "--patch-ent-quantile") == 0 && i + 1 < argc) { w4_patch_ent_quantile = (float)atof(argv[++i]); has_w4_patch_ent_q = true; }
+        else if (strcmp(argv[i], "--patch-ent-learn-bias") == 0)    w4_patch_ent_learn_bias = 1u;
+        else if (strcmp(argv[i], "--patch-len-reg") == 0 && i + 1 < argc)      { w4_patch_len_reg = (float)atof(argv[++i]); has_w4_patch_len_reg = true; }
+        else if (strcmp(argv[i], "--patch-halo") == 0)              w4_patch_halo = 1u;
+        else if (strcmp(argv[i], "--delta-integral-mix") == 0 && i + 1 < argc) { w4_delta_integral_mix = (float)atof(argv[++i]); has_w4_delta_int = true; }
+        else if (strcmp(argv[i], "--delta-decoupled-gates") == 0)   w4_delta_decoupled_gates = 1u;
+        else if (strcmp(argv[i], "--delta-decay-write-scale") == 0) w4_delta_decay_write_scale = 1u;
+        else if (strcmp(argv[i], "--attn-mix-gate") == 0)           w4_attn_mix_gate = 1u;
+        else if (strcmp(argv[i], "--attn-hyp-evict") == 0)          w4_attn_hyp_evict = 1u;
         else if (strcmp(argv[i], "--muon-soft-alpha") == 0 && i + 1 < argc) {
             muon_soft_alpha = atof(argv[++i]);
         }
@@ -1121,6 +1149,23 @@ int main(int argc, char **argv)
             if (has_delta_slow_decay) cfg.delta_slow_decay = (float)delta_slow_decay;
             if (has_delta_slow_mix)   cfg.delta_slow_mix   = (float)delta_slow_mix;
             if (has_delta_surprise_gate) cfg.delta_surprise_gate = (float)delta_surprise_gate;
+            if (w4_mobius_proj)          cfg.mobius_proj          = 1u;
+            if (w4_einstein_readout)     cfg.einstein_readout     = 1u;
+            if (w4_product_head_split)   cfg.product_head_split   = w4_product_head_split;
+            if (w4_shell_topk)           cfg.shell_topk           = w4_shell_topk;
+            if (w4_attn_kv_groups)       cfg.attn_kv_groups       = w4_attn_kv_groups;
+            if (w4_ternary_proj)         cfg.ternary_proj         = 1u;
+            if (w4_mup_base_width)       cfg.mup_base_width       = w4_mup_base_width;
+            if (w4_patch_bigram_ent)     cfg.patch_bigram_ent     = 1u;
+            if (has_w4_patch_ent_q)      cfg.patch_ent_quantile   = w4_patch_ent_quantile;
+            if (w4_patch_ent_learn_bias) cfg.patch_ent_learn_bias = 1u;
+            if (has_w4_patch_len_reg)    cfg.patch_len_reg        = w4_patch_len_reg;
+            if (w4_patch_halo)           cfg.patch_halo           = 1u;
+            if (has_w4_delta_int)        cfg.delta_integral_mix   = w4_delta_integral_mix;
+            if (w4_delta_decoupled_gates) cfg.delta_decoupled_gates = 1u;
+            if (w4_delta_decay_write_scale) cfg.delta_decay_write_scale = 1u;
+            if (w4_attn_mix_gate)        cfg.attn_mix_gate        = 1u;
+            if (w4_attn_hyp_evict)       cfg.attn_hyp_evict       = 1u;
             if (has_doc_reset_byte) cfg.doc_reset_byte = doc_reset_byte;
             if (per_head_curv) cfg.per_head_curv = 1u;
             if (adaptive_tangent_beta) cfg.adaptive_tangent_beta = 1u;
@@ -1177,6 +1222,8 @@ int main(int argc, char **argv)
         tc.muon_polar_express  = muon_polar_express;
         tc.cautious_opt        = cautious_opt;
         tc.normuon             = normuon;
+        tc.riem_adam           = riem_adam;
+        tc.muon_gram_ns        = muon_gram_ns;
         tc.muon_soft_alpha     = muon_soft_alpha;
         tc.muon_aspect_scale   = muon_aspect_scale;
         tc.muon_io_clip        = muon_io_clip;

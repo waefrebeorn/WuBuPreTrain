@@ -3593,6 +3593,375 @@ static void test_wubu_wave3a_upgrades(void)
     }
 }
 
+static void test_wave4b_core(void)
+{
+    printf("\n=== Wave 4B: Hyperbolic, Tiny-SLM, Optimizers, Byte-Patch, Long-Context & SIMD ===\n");
+
+    /* 1. W2500-0026: Mobius matvec_f32 exact analytical backward FD check (< 1e-5) */
+    {
+        const double c = 0.25;
+        const size_t R = 4u, C = 4u;
+        float M[16] = {
+            0.3f, -0.2f, 0.1f, 0.4f,
+           -0.1f,  0.5f, 0.2f, -0.3f,
+            0.2f,  0.1f, -0.4f, 0.2f,
+           -0.3f,  0.2f, 0.3f,  0.1f
+        };
+        double x[4] = { 0.2, -0.15, 0.1, 0.25 };
+        double d_out[4] = { 0.7, -0.4, 0.3, 0.5 };
+        double out[4], dM[16] = {0}, dx[4] = {0};
+        wubu_mobius_matvec_f32(c, M, x, R, C, out);
+        wubu_mobius_matvec_f32_bwd(c, M, x, d_out, R, C, dM, dx);
+        double max_err_x = 0.0, max_err_m = 0.0;
+        const double eps = 1e-6;
+        for (size_t k = 0; k < C; k++) {
+            double xp[4], xm[4], op[4], om[4];
+            memcpy(xp, x, sizeof(x)); memcpy(xm, x, sizeof(x));
+            xp[k] += eps; xm[k] -= eps;
+            wubu_mobius_matvec_f32(c, M, xp, R, C, op);
+            wubu_mobius_matvec_f32(c, M, xm, R, C, om);
+            double lp = 0.0, lm = 0.0;
+            for (size_t r = 0; r < R; r++) { lp += op[r] * d_out[r]; lm += om[r] * d_out[r]; }
+            double fd = (lp - lm) / (2.0 * eps);
+            double err = fabs(fd - dx[k]);
+            if (err > max_err_x) max_err_x = err;
+        }
+        for (size_t idx = 0; idx < 16u; idx++) {
+            float Mp[16], Mm[16];
+            double op[4], om[4];
+            memcpy(Mp, M, sizeof(M)); memcpy(Mm, M, sizeof(M));
+            Mp[idx] += 1e-4f; Mm[idx] -= 1e-4f;
+            wubu_mobius_matvec_f32(c, Mp, x, R, C, op);
+            wubu_mobius_matvec_f32(c, Mm, x, R, C, om);
+            double lp = 0.0, lm = 0.0;
+            for (size_t r = 0; r < R; r++) { lp += op[r] * d_out[r]; lm += om[r] * d_out[r]; }
+            double fd = (lp - lm) / (2.0e-4);
+            double err = fabs(fd - dM[idx]);
+            if (err > max_err_m) max_err_m = err;
+        }
+        CHECK(max_err_x < 1e-5 && max_err_m < 1e-4,
+              "W2500-0026 Mobius matvec_f32 FD exact (err_x=%.2e err_M=%.2e)", max_err_x, max_err_m);
+    }
+
+    /* 2. W2500-0052: SIMD exp_map_zero_f32 / log_map_zero_f32 parity vs double (< 1e-5) */
+    {
+        const size_t dims[3] = { 8u, 16u, 32u };
+        float max_e = 0.0f, max_l = 0.0f;
+        for (int di = 0; di < 3; di++) {
+            size_t d = dims[di];
+            float vf[32], ef[32], lf[32];
+            double vd[32], ed[32], ld[32];
+            for (size_t i = 0; i < d; i++) {
+                vf[i] = 0.05f * (float)((int)i - (int)(d / 2u));
+                vd[i] = (double)vf[i];
+            }
+            wubu_exp_map_zero_f32_simd(0.3f, vf, ef, d);
+            wubu_exp_map_zero(0.3, vd, ed, d);
+            wubu_log_map_zero_f32_simd(0.3f, ef, lf, d);
+            wubu_log_map_zero(0.3, ed, ld, d);
+            for (size_t i = 0; i < d; i++) {
+                float ee = fabsf(ef[i] - (float)ed[i]);
+                float le = fabsf(lf[i] - (float)ld[i]);
+                if (ee > max_e) max_e = ee;
+                if (le > max_l) max_l = le;
+            }
+        }
+        CHECK(max_e < 1e-5f && max_l < 1e-5f,
+              "W2500-0052 SIMD exp/log_map_zero_f32 parity (exp=%.2e log=%.2e)", max_e, max_l);
+    }
+
+    /* 3. W2500-0076: Einstein midpoint across heads exact FD backward (< 1e-5) */
+    {
+        const double c = 0.4;
+        const size_t H = 4u, DH = 4u;
+        double heads[16] = {
+            0.1, -0.2, 0.15, 0.05,
+           -0.2,  0.1, 0.05, -0.15,
+            0.25, 0.05, -0.1, 0.2,
+           -0.1, -0.15, 0.2, 0.1
+        };
+        double w[4] = { 0.2, 0.3, 0.15, 0.35 };
+        double d_out[4] = { 0.5, -0.3, 0.8, -0.2 };
+        double out[4], dh[16] = {0}, dw[4] = {0};
+        wubu_einstein_midpoint_heads(c, heads, w, H, DH, out);
+        wubu_einstein_midpoint_heads_bwd(c, heads, w, d_out, H, DH, dh, dw);
+        double max_eh = 0.0, max_ew = 0.0;
+        const double eps = 1e-6;
+        for (size_t i = 0; i < 16u; i++) {
+            double hp[16], hm[16], op[4], om[4];
+            memcpy(hp, heads, sizeof(heads)); memcpy(hm, heads, sizeof(heads));
+            hp[i] += eps; hm[i] -= eps;
+            wubu_einstein_midpoint_heads(c, hp, w, H, DH, op);
+            wubu_einstein_midpoint_heads(c, hm, w, H, DH, om);
+            double lp = 0.0, lm = 0.0;
+            for (size_t j = 0; j < DH; j++) { lp += op[j] * d_out[j]; lm += om[j] * d_out[j]; }
+            double err = fabs((lp - lm) / (2.0 * eps) - dh[i]);
+            if (err > max_eh) max_eh = err;
+        }
+        for (size_t h = 0; h < H; h++) {
+            double wp[4], wm[4], op[4], om[4];
+            memcpy(wp, w, sizeof(w)); memcpy(wm, w, sizeof(w));
+            wp[h] += eps; wm[h] -= eps;
+            wubu_einstein_midpoint_heads(c, heads, wp, H, DH, op);
+            wubu_einstein_midpoint_heads(c, heads, wm, H, DH, om);
+            double lp = 0.0, lm = 0.0;
+            for (size_t j = 0; j < DH; j++) { lp += op[j] * d_out[j]; lm += om[j] * d_out[j]; }
+            double err = fabs((lp - lm) / (2.0 * eps) - dw[h]);
+            if (err > max_ew) max_ew = err;
+        }
+        CHECK(max_eh < 1e-5 && max_ew < 1e-5,
+              "W2500-0076 Einstein midpoint FD exact (err_h=%.2e err_w=%.2e)", max_eh, max_ew);
+    }
+
+    /* 4. W2500-0099: Golden-ratio shell curvature init in WuBuNestingChain */
+    {
+        WuBuNestingChain ch;
+        memset(&ch, 0, sizeof(ch));
+        ch.num_shells = 4u;
+        wubu_nesting_init_golden_curvatures(&ch, 0.1, 1.6180339887498948482);
+        CHECK(fabs(ch.shells[0].c - 0.1) < 1e-12 &&
+              fabs(ch.shells[1].c / ch.shells[0].c - 1.6180339887498948482) < 1e-10 &&
+              fabs(ch.shells[3].c / ch.shells[2].c - 1.6180339887498948482) < 1e-10,
+              "W2500-0099 golden-ratio shell curvature init exact");
+    }
+
+    /* 5. W2500-1710: AVX2/AVX-512F fast tanhf accuracy (< 1e-4 vs tanhf) */
+    {
+        float in[128], out[128];
+        for (int i = 0; i < 128; i++) in[i] = -6.0f + 12.0f * (float)i / 127.0f;
+        wubu_fast_tanh_f32_simd(in, out, 128u);
+        float max_err = 0.0f;
+        for (int i = 0; i < 128; i++) {
+            float e = fabsf(out[i] - tanhf(in[i]));
+            if (e > max_err) max_err = e;
+        }
+        CHECK(max_err < 1e-4f, "W2500-1710 fast_tanh_f32_simd accuracy (max_err=%.2e)", max_err);
+    }
+
+    /* 6. W2500-0303 / W2500-0312 / W2500-1666 / W2500-1670: Ternary, u8xi8, and Q4_0 SIMD parity */
+    {
+        const size_t R = 12u, C = 64u;
+        float W[12 * 64], x[64], y_t[12], y_t_ref[12];
+        int8_t trits[64], Wi8[12 * 64];
+        uint8_t packed[12 * 16], xu8[64];
+        float tscales[12], wscales[12], yu8[12], yu8_ref[12];
+        WuBuQ4_0Block q4[12 * 2];
+        float yq4[12], yq4_ref[12];
+
+        for (size_t c = 0; c < C; c++) {
+            x[c] = 0.1f * sinf((float)c * 0.37f);
+            xu8[c] = (uint8_t)(20u + (c * 3u) % 200u);
+        }
+        for (size_t r = 0; r < R; r++) {
+            for (size_t c = 0; c < C; c++) {
+                W[r * C + c] = 0.5f * cosf((float)(r * 17u + c * 5u));
+                Wi8[r * C + c] = (int8_t)(((int)(r * 11u + c * 7u) % 127) - 63);
+            }
+            tscales[r] = wubu_ternary_quantize_row(W + r * C, C, trits);
+            wubu_ternary_pack_2bit(trits, C, packed + r * (C / 4u));
+            float s = 0.0f;
+            for (size_t c = 0; c < C; c++) s += (float)trits[c] * x[c];
+            y_t_ref[r] = s * tscales[r];
+
+            wscales[r] = 0.02f * (float)(r + 1u);
+            int64_t ref_i = 0;
+            for (size_t c = 0; c < C; c++) ref_i += (int64_t)Wi8[r * C + c] * ((int64_t)xu8[c] - 110);
+            yu8_ref[r] = (float)((double)ref_i * (double)wscales[r] * 0.01);
+
+            wubu_q4_0_quantize_row(W + r * C, C, q4 + r * 2u);
+            float qr = 0.0f;
+            for (size_t b = 0; b < 2u; b++) {
+                float bs = 0.0f;
+                for (size_t i = 0; i < 16u; i++) {
+                    uint8_t qb = q4[r * 2u + b].qs[i];
+                    bs += (float)((int)(qb & 0x0Fu) - 8) * x[b * 32u + 2u * i];
+                    bs += (float)((int)(qb >> 4) - 8) * x[b * 32u + 2u * i + 1u];
+                }
+                qr += bs * q4[r * 2u + b].scale;
+            }
+            yq4_ref[r] = qr;
+        }
+        wubu_ternary_matvec_avx2(packed, tscales, x, y_t, R, C);
+        wubu_u8_i8_matvec_simd(Wi8, wscales, xu8, 0.01f, 110, yu8, R, C);
+        wubu_q4_0_matvec_simd(q4, x, yq4, R, C);
+        float et = 0.0f, eu = 0.0f, eq = 0.0f;
+        for (size_t r = 0; r < R; r++) {
+            if (fabsf(y_t[r] - y_t_ref[r]) > et) et = fabsf(y_t[r] - y_t_ref[r]);
+            if (fabsf(yu8[r] - yu8_ref[r]) > eu) eu = fabsf(yu8[r] - yu8_ref[r]);
+            if (fabsf(yq4[r] - yq4_ref[r]) > eq) eq = fabsf(yq4[r] - yq4_ref[r]);
+        }
+        CHECK(et < 1e-5f, "W2500-0303/0312 ternary 2-bit AVX2 matvec parity (err=%.2e)", et);
+        CHECK(eu < 1e-5f, "W2500-1666 uint8 x int8 zero-point SIMD matvec parity (err=%.2e)", eu);
+        CHECK(eq < 1e-5f, "W2500-1670 Q4_0 block-32 nibble-unpack SIMD matvec parity (err=%.2e)", eq);
+    }
+
+    /* 7. W2500-1501/0463/1556/1574/1609/1610: 8-row GEMV, 8x16 AVX-512 GEMM, 48 KiB L1d kt & runtime dispatch */
+    {
+        const size_t R = 17u, C = 35u;
+        float W[17 * 35], x[35], y[17], yref[17];
+        for (size_t i = 0; i < R * C; i++) W[i] = 0.1f * sinf((float)i * 0.23f);
+        for (size_t i = 0; i < C; i++) x[i] = 0.2f * cosf((float)i * 0.41f);
+        for (size_t r = 0; r < R; r++) {
+            float s = 0.0f;
+            for (size_t c = 0; c < C; c++) s += W[r * C + c] * x[c];
+            yref[r] = s;
+        }
+        wubu_gemv_f32_simd(W, x, y, R, C, false);
+        float eg = 0.0f;
+        for (size_t r = 0; r < R; r++) if (fabsf(y[r] - yref[r]) > eg) eg = fabsf(y[r] - yref[r]);
+        CHECK(eg < 1e-5f, "W2500-1501/0463 8-row unrolled GEMV parity (err=%.2e)", eg);
+
+        float A[8 * 24], B[24 * 32], C1[8 * 32], C2[8 * 32];
+        for (size_t i = 0; i < 8u * 24u; i++) A[i] = 0.1f * sinf((float)i * 0.19f);
+        for (size_t i = 0; i < 24u * 32u; i++) B[i] = 0.1f * cosf((float)i * 0.31f);
+        WuBuTileConfig tc; memset(&tc, 0, sizeof(tc));
+        size_t mt = 0, nt = 0, kt = 0, sb = 0;
+        wubu_tile_choose_shape(64, 64, 256, &tc, &mt, &nt, &kt, &sb);
+        CHECK(sb <= 48u * 1024u && kt > 0u && kt <= 256u,
+              "W2500-1609/1610 48 KiB L1d kt derivation (mt=%zu nt=%zu kt=%zu sb=%zu)", mt, nt, kt, sb);
+        wubu_tiled_gemm(8, 32, 24, A, false, B, false, C1, false, &tc, NULL);
+        wubu_ref_gemm(8, 32, 24, A, false, B, false, C2, false);
+        float em = 0.0f;
+        for (size_t i = 0; i < 8u * 32u; i++) if (fabsf(C1[i] - C2[i]) > em) em = fabsf(C1[i] - C2[i]);
+        CHECK(em < 1e-4f, "W2500-1556 AVX-512F 8x16 tile GEMM parity (err=%.2e)", em);
+
+        WuBuSimdCaps caps = wubu_simd_detect();
+        bool rt512 = wubu_simd_runtime_avx512f();
+        CHECK(rt512 == caps.has_avx512f, "W2500-1574 runtime AVX-512F dispatch matches CPUID (%d)", (int)rt512);
+    }
+
+    /* 8. W2500-0502 / W2500-0505: Gram Newton-Schulz orthogonality + NaN/zero guard */
+    {
+        float G[8 * 24];
+        uint64_t rns = 0x123456789ABCDEFULL;
+        for (size_t i = 0; i < 8u * 24u; i++) {
+            rns = rns * 6364136223846793005ULL + 1442695040888963407ULL;
+            G[i] = ((float)((int32_t)(rns >> 33) % 1000) / 1000.0f) - 0.5f;
+        }
+        CHECK(wubu_newton_schulz_gram(G, 8u, 24u, 5, 3.4445, -4.7750, 2.0315, 1e-7) == 0,
+              "W2500-0502 Gram NS rectangular 8x24 ok");
+        double orth_err = 0.0;
+        for (size_t r = 0; r < 8u; r++) {
+            for (size_t c = 0; c < 8u; c++) {
+                double d = 0.0;
+                for (size_t k = 0; k < 24u; k++) d += (double)G[r * 24u + k] * (double)G[c * 24u + k];
+                double tgt = (r == c) ? 1.0 : 0.0;
+                orth_err += (d - tgt) * (d - tgt);
+            }
+        }
+        CHECK(sqrt(orth_err) < 0.8, "W2500-0502 Gram NS near-orthogonal (||GG^T-I||_F=%.4f)", sqrt(orth_err));
+        float Gz[16]; memset(Gz, 0, sizeof(Gz));
+        CHECK(wubu_newton_schulz_gram(Gz, 4u, 4u, 5, 3.4445, -4.7750, 2.0315, 1e-7) == 0,
+              "W2500-0505 Gram NS zero-matrix guard ok");
+    }
+
+    /* 9. W2500-0256 / W2500-1452 / W2500-1355: GQA + Hyperbolic KV Eviction + Attn Mix Gate FD & recurrent parity */
+    {
+        WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
+        cfg.n_layers = 2u; cfg.d_model = 16u; cfg.n_heads = 4u; cfg.d_ff = 32u; cfg.ctx_len = 16u;
+        cfg.attn_window = 4u;
+        cfg.attn_kv_groups = 2u;
+        cfg.attn_hyp_evict = 1u;
+        cfg.attn_mix_gate = 1u;
+        cfg.shell_topk = 2u;
+        cfg.einstein_readout = 0u;
+        cfg.product_head_split = 1u;
+        WuBuModel m;
+        CHECK(wubu_init(&m, &cfg, 404ULL) == 0, "Wave 4B attn+arch model init ok");
+        const uint8_t toks[12] = "WuBuOmni4B!";
+        size_t idxs[4] = {
+            m.off_layers + m.lo_attn_mix_logit,
+            m.off_layers + m.lo_w_q + 3u,
+            m.off_layers + m.lo_w_k + 5u,
+            m.off_layers + m.lo_alpha_c_attn
+        };
+        double ma = 0.0, mr = 0.0;
+        int bad = w2a_fd_check(&m, toks, 10u, 1u, idxs, 4u, &ma, &mr);
+        CHECK(bad == 0, "W2500-0256/1452/1355/0108 GQA+HypEvict+MixGate FD exact (bad=%d rel=%.5f abs=%.6f)",
+              bad, mr, ma);
+
+        float seq_logits[WUBU_MODEL_VOCAB], step_l[WUBU_MODEL_VOCAB];
+        CHECK(wubu_seq_logits(&m, toks, 10u, 1u, seq_logits) == 0, "Wave 4B seq_logits ok");
+        WuBuState st;
+        CHECK(wubu_state_init(&st, &m.cfg) == 0, "Wave 4B state_init ok");
+        for (size_t t = 0; t < 10u; t++) wubu_step_token(&m, &st, toks[t], step_l);
+        float max_diff = 0.0f;
+        for (size_t v = 0; v < WUBU_MODEL_VOCAB; v++) {
+            float d = fabsf(step_l[v] - seq_logits[v]);
+            if (d > max_diff) max_diff = d;
+        }
+        CHECK(max_diff < 1e-3f, "Wave 4B GQA+HypEvict+MixGate+ShellTopK+Einstein seq-vs-step parity (max=%.2e)", max_diff);
+        wubu_state_free(&st);
+
+        const char *p4 = "/tmp/test_wubu_wave4b_rt.wubu";
+        CHECK(wubu_save(&m, p4, false) == 0, "Wave 4B save ok");
+        WuBuModel m_rt;
+        CHECK(wubu_load(&m_rt, p4) == 0 &&
+              m_rt.cfg.attn_kv_groups == 2u &&
+              m_rt.cfg.attn_hyp_evict == 1u &&
+              m_rt.cfg.attn_mix_gate == 1u &&
+              m_rt.cfg.shell_topk == 2u &&
+              m_rt.cfg.einstein_readout == 0u &&
+              m_rt.cfg.product_head_split == 1u,
+              "Wave 4B .wubu KV round-trip preserved all fields");
+        remove(p4);
+        wubu_free(&m_rt);
+        wubu_free(&m);
+    }
+
+    /* 10. W2500-1003/1005/1010/1011/1026: Byte-patch bigram/quantile boundaries, halo & ent_bias FD */
+    {
+        WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
+        cfg.n_layers = 1u; cfg.d_model = 16u; cfg.n_heads = 2u; cfg.d_ff = 32u; cfg.ctx_len = 16u;
+        cfg.patch_size = 2u;
+        cfg.patch_bigram_ent = 1u;
+        cfg.patch_ent_quantile = 0.7f;
+        cfg.patch_ent_learn_bias = 1u;
+        cfg.patch_len_reg = 0.05f;
+        cfg.patch_halo = 1u;
+        const uint8_t sample[24] = "Hello WuBu omni patch!!";
+        uint8_t bounds[24];
+        size_t np = wubu_compute_patch_boundaries(&cfg, sample, 23u, bounds);
+        CHECK(np >= 2u && bounds[0] == 1u, "W2500-1003/1005 bigram+quantile patch boundaries (np=%zu)", np);
+
+        WuBuModel mp;
+        CHECK(wubu_init(&mp, &cfg, 505ULL) == 0, "Wave 4B patch model init ok");
+        size_t pidxs[2] = { mp.off_patch_ent_bias, mp.off_emb + (size_t)sample[1] * 16u + 3u };
+        double ma = 0.0, mr = 0.0;
+        int bad = w2a_fd_check(&mp, sample, 8u, 1u, pidxs, 2u, &ma, &mr);
+        CHECK(bad == 0, "W2500-1010/1011/1026 patch ent_bias + len_reg + halo FD exact (bad=%d rel=%.5f)", bad, mr);
+        wubu_free(&mp);
+    }
+
+    /* 11. W2500-1252/1258/1259/1260 + W2500-0303/0306 + W2500-0538..0541 + W2500-0668/0669 */
+    {
+        WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
+        cfg.n_layers = 2u; cfg.d_model = 16u; cfg.n_heads = 2u; cfg.d_ff = 32u; cfg.ctx_len = 16u;
+        cfg.delta_mem = 1u;
+        cfg.delta_integral_mix = 0.2f;
+        cfg.delta_decoupled_gates = 1u;
+        cfg.delta_decay_write_scale = 1u;
+        cfg.ternary_proj = 1u;
+        cfg.mup_base_width = 16u;
+        WuBuModel md;
+        CHECK(wubu_init(&md, &cfg, 606ULL) == 0, "Wave 4B DeltaNet-2+ternary+muP init ok");
+        const uint8_t corpus[96] =
+            "WuBu nested hyperbolic omni pretraining with decoupled delta gates and ternary STE. ";
+        WuBuTrainConfig tc;
+        memset(&tc, 0, sizeof(tc));
+        tc.steps = 8; tc.batch_size = 2; tc.num_workers = 1; tc.lr_max = 3e-3; tc.lr_min = 3e-4;
+        tc.warmup_steps = 2; tc.weight_decay = 0.01; tc.grad_clip = 1.0; tc.seed = 42ULL;
+        tc.riem_adam = true;
+        tc.muon_gram_ns = true;
+        WuBuTrainStats st;
+        int trc = wubu_train(&md, corpus, 84u, corpus, 84u, &tc, &st);
+        CHECK(trc == 0 && isfinite(st.final_val_bpc) && st.max_ball_norm2 < 0.90,
+              "W2500-1252/1258/1259/1260/0303/0306/0538..0541/0668..0669 train ok (bpc=%.4f bn2=%.4f)",
+              st.final_val_bpc, st.max_ball_norm2);
+        wubu_free(&md);
+    }
+}
+
 int main(void)
 {
     test_level0_register();
@@ -3616,6 +3985,7 @@ int main(void)
     test_wave3c_data_hive_ckpt_eval();
     test_wave3b_opt_simd_longctx();
     test_wubu_wave3a_upgrades();
+    test_wave4b_core();
 
     printf("\n=== WuBuPreTrain + WuBu Test Summary: %d passed, %d failed ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

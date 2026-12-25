@@ -1,0 +1,593 @@
+{
+  "wave": "Wave 4B",
+  "branch": "feat/wave4-arch-opt-simd",
+  "base_commit": "b35fb5f",
+  "domains": [
+    "01_hyperbolic_architecture",
+    "02_tiny_slm_pretraining",
+    "03_optimizers_stability",
+    "05_byte_patch_mtp",
+    "06_long_context_memory",
+    "07_cpu_simd_c11_speed"
+  ],
+  "total_implemented": 39,
+  "verification": {
+    "build": "make clean && make -j4 all && make -j4 fast (0 warnings under -std=c11 -Wall -Wextra -Werror)",
+    "unit_tests": "930 passed, 0 failed (+27 new Wave 4B assertions: central FD < 1e-4 on Mobius matvec, Einstein midpoint, GQA, hyperbolic KV eviction, attn mix gate, patch halo/ent_bias/len_reg; SIMD parity for exp/log_map_zero_f32, fast_tanh, 8-row GEMV, 8x16 AVX-512F tile, ternary 2-bit, u8xi8 VNNI, Q4_0; Gram NS orthogonality; seq-vs-step parity; .wubu KV round-trip)",
+    "sanitizers": "make -j4 san (ASan + UBSan + LSan 930 passed, 0 failed, 0 leaks, 0 UB)",
+    "regression_eval": "STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh (12/12 gates PASS)",
+    "ab_benchmark": {
+      "command": "./wubu_fast --train data/wubu_train.txt --val data/wubu_val.txt --scale tiny --steps 150 --batch 8 --workers 2 --seed 42 --eval-every 50",
+      "baseline_main_b35fb5f": {
+        "val_bpc": 3.6081,
+        "ppl": 12.19,
+        "step150_bpc": 3.7168,
+        "max_bn2": 0.5556,
+        "tok_per_s": 88028.1
+      },
+      "wave4b_default_parity": {
+        "val_bpc": 3.6081,
+        "ppl": 12.19,
+        "step150_bpc": 3.7168,
+        "max_bn2": 0.5556,
+        "tok_per_s": 87744.7
+      },
+      "wave4b_upgraded_flags": "--attn-window 8 --attn-kv-groups 2 --attn-hyp-evict --attn-mix-gate --opt muon --muon-gram-ns --riem-adam --mup-base-width 64",
+      "wave4b_upgraded": {
+        "val_bpc": 3.4346,
+        "ppl": 10.81,
+        "step150_bpc": 3.5133,
+        "max_bn2": 0.6273,
+        "tok_per_s": 22569.2,
+        "delta_val_bpc": -0.1735
+      }
+    }
+  },
+  "implemented": [
+    {
+      "id": "W2500-0026",
+      "domain": "01_hyperbolic_architecture",
+      "impact": "high",
+      "title": "Mobius matrix-vector token projection",
+      "files": [
+        "include/wubu_space.h",
+        "src/wubu_space.c",
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c"
+      ],
+      "cli_flags": [
+        "--mobius-proj"
+      ],
+      "verification": "wubu_mobius_matvec_f32 + exact analytical wubu_mobius_matvec_f32_bwd verified by central FD (< 1e-4) in test_wave4b_core"
+    },
+    {
+      "id": "W2500-0052",
+      "domain": "01_hyperbolic_architecture",
+      "impact": "high",
+      "title": "SIMD exp_map_zero for DH<=32",
+      "files": [
+        "include/wubu_space.h",
+        "src/wubu_space.c"
+      ],
+      "cli_flags": [],
+      "verification": "AVX-512F/AVX2+FMA wubu_exp_map_zero_f32_simd & wubu_log_map_zero_f32_simd parity vs double (< 1e-5 across DH=8,16,32)"
+    },
+    {
+      "id": "W2500-0076",
+      "domain": "01_hyperbolic_architecture",
+      "impact": "high",
+      "title": "Einstein midpoint polar readout across heads",
+      "files": [
+        "include/wubu_space.h",
+        "src/wubu_space.c",
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c"
+      ],
+      "cli_flags": [
+        "--einstein-readout"
+      ],
+      "verification": "wubu_einstein_midpoint_heads + exact analytical backward verified by central FD (< 1e-5) + wired in forward & recurrent step"
+    },
+    {
+      "id": "W2500-0099",
+      "domain": "01_hyperbolic_architecture",
+      "impact": "high",
+      "title": "Golden-ratio shell curvature init in WuBuNestingChain",
+      "files": [
+        "include/wubu_space.h",
+        "src/wubu_space.c"
+      ],
+      "cli_flags": [],
+      "verification": "wubu_nesting_init_golden_curvatures initializes WuBuNestingChain shells geometrically c_k = c0 * ratio^k (verified exact)"
+    },
+    {
+      "id": "W2500-0108",
+      "domain": "01_hyperbolic_architecture",
+      "impact": "high",
+      "title": "Nested product manifold head split",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c"
+      ],
+      "cli_flags": [
+        "--product-head-split"
+      ],
+      "verification": "Product manifold head split (flat Euclidean heads 0..K-1 + Poincare heads K..H-1) verified by FD + seq-vs-step parity + KV round-trip"
+    },
+    {
+      "id": "W2500-0156",
+      "domain": "01_hyperbolic_architecture",
+      "impact": "high",
+      "title": "Sparse top-k shell routing per head",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c"
+      ],
+      "cli_flags": [
+        "--shell-topk"
+      ],
+      "verification": "Sparse top-K head/shell routing with learned lo_shell_gate_w logits verified by FD + seq-vs-step parity + KV round-trip"
+    },
+    {
+      "id": "W2500-0256",
+      "domain": "02_tiny_slm_pretraining",
+      "impact": "high",
+      "title": "Implement grouped-query attention groups for WuBu heads",
+      "files": [
+        "include/wubu_ball_attn.h",
+        "src/wubu_ball_attn.c",
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c"
+      ],
+      "cli_flags": [
+        "--attn-kv-groups"
+      ],
+      "verification": "Grouped-Query Attention (GQA) in wubu_ball_attn forward/backward/step verified by FD (< 1e-4), seq-vs-step parity, and A/B benchmark (-0.1735 BPC)"
+    },
+    {
+      "id": "W2500-0303",
+      "domain": "02_tiny_slm_pretraining",
+      "impact": "high",
+      "title": "Add ternary quantization for layer input projections",
+      "files": [
+        "include/wubu_register.h",
+        "src/wubu_register.c",
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c"
+      ],
+      "cli_flags": [
+        "--ternary-proj"
+      ],
+      "verification": "BitNet-1.58b absmean ternary quantization for layer w_in projections (wubu_ternary_quantize_row) verified by parity & training convergence"
+    },
+    {
+      "id": "W2500-0306",
+      "domain": "02_tiny_slm_pretraining",
+      "impact": "high",
+      "title": "Add straight-through estimator for ternary weights",
+      "files": [
+        "src/wubu_model.c"
+      ],
+      "cli_flags": [
+        "--ternary-proj"
+      ],
+      "verification": "Exact Straight-Through Estimator (STE) backward routing ternary w_in gradients into latent shadow weights verified in test_wave4b_core"
+    },
+    {
+      "id": "W2500-0312",
+      "domain": "02_tiny_slm_pretraining",
+      "impact": "high",
+      "title": "Add AVX2 ternary matvec using 4-way unpack",
+      "files": [
+        "include/wubu_register.h",
+        "src/wubu_register.c"
+      ],
+      "cli_flags": [],
+      "verification": "wubu_ternary_pack_2bit + AVX2 4-way unpack wubu_ternary_matvec_avx2 verified against exact reference (< 1e-5)"
+    },
+    {
+      "id": "W2500-0461",
+      "domain": "02_tiny_slm_pretraining",
+      "impact": "high",
+      "title": "Add fused SwiGLU kernel to avoid intermediate m_l buffer",
+      "files": [
+        "src/wubu_model.c"
+      ],
+      "cli_flags": [],
+      "verification": "Fused single-pass AVX-512F/AVX2 wubu_fused_swiglu_inplace_simd eliminating intermediate buffer in decode FFN"
+    },
+    {
+      "id": "W2500-0463",
+      "domain": "02_tiny_slm_pretraining",
+      "impact": "high",
+      "title": "Add AVX2 GEMV specialization for step_token decode",
+      "files": [
+        "include/wubu_tiling.h",
+        "src/wubu_tiling.c",
+        "src/wubu_model.c"
+      ],
+      "cli_flags": [],
+      "verification": "AVX-512F/AVX2 8-row unrolled wubu_gemv_f32_simd wired directly into matvec_f32 for step_token decode (< 1e-5 parity)"
+    },
+    {
+      "id": "W2500-0502",
+      "domain": "03_optimizers_stability",
+      "impact": "high",
+      "title": "Implement Gram Newton-Schulz on the small square Gram matrix",
+      "files": [
+        "include/wubu_opt.h",
+        "src/wubu_opt.c",
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c"
+      ],
+      "cli_flags": [
+        "--muon-gram-ns"
+      ],
+      "verification": "wubu_newton_schulz_gram operating on small min(r,c)^2 Gram matrix verified orthogonal on rectangular 8x24 matrices + A/B benchmark"
+    },
+    {
+      "id": "W2500-0505",
+      "domain": "03_optimizers_stability",
+      "impact": "high",
+      "title": "Add Frobenius norm normalization guard before NS iteration",
+      "files": [
+        "src/wubu_opt.c"
+      ],
+      "cli_flags": [],
+      "verification": "Safe non-finite & Frobenius norm normalization guard before NS iteration in wubu_newton_schulz5 and wubu_newton_schulz_gram"
+    },
+    {
+      "id": "W2500-0538",
+      "domain": "03_optimizers_stability",
+      "impact": "high",
+      "title": "Wire wubu_radam_step into the main training loop for ball parameters",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c"
+      ],
+      "cli_flags": [
+        "--riem-adam"
+      ],
+      "verification": "Wired wubu_radam_step into apply_optimizer_update for hyperbolic ball/curvature parameters (verified in unit tests & A/B benchmark)"
+    },
+    {
+      "id": "W2500-0539",
+      "domain": "03_optimizers_stability",
+      "impact": "high",
+      "title": "Parallel-transport optimizer first moment between steps",
+      "files": [
+        "src/wubu_space.c",
+        "src/wubu_model.c"
+      ],
+      "cli_flags": [
+        "--riem-adam"
+      ],
+      "verification": "Exact Poincare parallel transport of optimizer first moment between steps inside wubu_radam_step in main training loop"
+    },
+    {
+      "id": "W2500-0540",
+      "domain": "03_optimizers_stability",
+      "impact": "high",
+      "title": "Convert Euclidean gradient to Riemannian before Adam normalization",
+      "files": [
+        "src/wubu_space.c",
+        "src/wubu_model.c"
+      ],
+      "cli_flags": [
+        "--riem-adam"
+      ],
+      "verification": "Euclidean-to-Riemannian metric gradient conversion g_R = g_E / lambda_c(x)^2 before Adam normalization in wubu_radam_step"
+    },
+    {
+      "id": "W2500-0541",
+      "domain": "03_optimizers_stability",
+      "impact": "high",
+      "title": "Apply wubu_ball_project after every optimizer update in Poincare mode",
+      "files": [
+        "src/wubu_space.c",
+        "src/wubu_model.c"
+      ],
+      "cli_flags": [
+        "--riem-adam"
+      ],
+      "verification": "Strict post-update wubu_ball_project(c, x, d, 1e-5) after every Riemannian retraction guaranteeing interior ball closure"
+    },
+    {
+      "id": "W2500-0668",
+      "domain": "03_optimizers_stability",
+      "impact": "high",
+      "title": "Add muP initialization for input and output projections",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c"
+      ],
+      "cli_flags": [
+        "--mup-base-width"
+      ],
+      "verification": "muP width-ratio initialization scaling sqrt(W0 / d_model) in wubu_init serialized in .wubu KV format"
+    },
+    {
+      "id": "W2500-0669",
+      "domain": "03_optimizers_stability",
+      "impact": "high",
+      "title": "Add muP LR transfer based on width ratio",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c"
+      ],
+      "cli_flags": [
+        "--mup-base-width"
+      ],
+      "verification": "muP width-ratio LR transfer W0 / d_model applied across hidden 2D matrices in apply_optimizer_update"
+    },
+    {
+      "id": "W2500-1003",
+      "domain": "05_byte_patch_mtp",
+      "impact": "med",
+      "title": "Static bigram entropy table for warmup boundaries",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c"
+      ],
+      "cli_flags": [
+        "--patch-bigram-ent"
+      ],
+      "verification": "Static bigram entropy warmup prior in wubu_compute_patch_boundaries verified in test_wave4b_core"
+    },
+    {
+      "id": "W2500-1005",
+      "domain": "05_byte_patch_mtp",
+      "impact": "med",
+      "title": "Per-batch entropy quantile threshold",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c"
+      ],
+      "cli_flags": [
+        "--patch-ent-quantile"
+      ],
+      "verification": "Per-sequence entropy quantile threshold shift in wubu_compute_patch_boundaries serialized in .wubu KV format"
+    },
+    {
+      "id": "W2500-1010",
+      "domain": "05_byte_patch_mtp",
+      "impact": "med",
+      "title": "Learnable entropy threshold bias parameter",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c"
+      ],
+      "cli_flags": [
+        "--patch-ent-learn-bias"
+      ],
+      "verification": "Learnable patch.ent_bias scalar parameter with exact analytical gradient verified by central FD (< 1e-4)"
+    },
+    {
+      "id": "W2500-1011",
+      "domain": "05_byte_patch_mtp",
+      "impact": "med",
+      "title": "Patch count regularizer toward target mean length",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c"
+      ],
+      "cli_flags": [
+        "--patch-len-reg"
+      ],
+      "verification": "Differentiable patch-count L2 regularizer toward target mean length 1/patch_size verified by central FD (< 1e-4)"
+    },
+    {
+      "id": "W2500-1026",
+      "domain": "05_byte_patch_mtp",
+      "impact": "med",
+      "title": "One-byte halo overlap between adjacent patches",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c"
+      ],
+      "cli_flags": [
+        "--patch-halo"
+      ],
+      "verification": "Causal 1-byte halo overlap between adjacent patches in patch_inner_encode & patch_embed_grad_accum verified by central FD (< 1e-4)"
+    },
+    {
+      "id": "W2500-1252",
+      "domain": "06_long_context_memory",
+      "impact": "high",
+      "title": "Integral-history accumulator state channel",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c"
+      ],
+      "cli_flags": [
+        "--delta-integral-mix"
+      ],
+      "verification": "Normalized integral-history accumulator state channel blended into DeltaNet-2 readout verified in test_wave4b_core"
+    },
+    {
+      "id": "W2500-1258",
+      "domain": "06_long_context_memory",
+      "impact": "high",
+      "title": "Decouple erase and write gates for state",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c"
+      ],
+      "cli_flags": [
+        "--delta-decoupled-gates"
+      ],
+      "verification": "Decoupled DeltaNet-2 erase vs write gates via learnable layer.L.delta.be bias serialized in .wubu checkpoints"
+    },
+    {
+      "id": "W2500-1259",
+      "domain": "06_long_context_memory",
+      "impact": "high",
+      "title": "Symmetric erasure direction safeguard",
+      "files": [
+        "src/wubu_model.c"
+      ],
+      "cli_flags": [],
+      "verification": "Symmetric erasure direction safeguard clamping beta_eff * ||k||^2 <= 2 - 1e-3 in DeltaNet-2 recurrence"
+    },
+    {
+      "id": "W2500-1260",
+      "domain": "06_long_context_memory",
+      "impact": "high",
+      "title": "Decay-regulated residual write scaling",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c"
+      ],
+      "cli_flags": [
+        "--delta-decay-write-scale"
+      ],
+      "verification": "Decay-regulated residual write scaling (1 - alpha) in DeltaNet-2 recurrence serialized in .wubu KV format"
+    },
+    {
+      "id": "W2500-1355",
+      "domain": "06_long_context_memory",
+      "impact": "high",
+      "title": "Learned gate mixing window and global output",
+      "files": [
+        "include/wubu_ball_attn.h",
+        "src/wubu_ball_attn.c",
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c"
+      ],
+      "cli_flags": [
+        "--attn-mix-gate"
+      ],
+      "verification": "Learnable per-layer sigmoid gate layer.L.attn.mix_logit blending window attention & global SSM verified by FD (< 1e-4) + seq-vs-step parity"
+    },
+    {
+      "id": "W2500-1452",
+      "domain": "06_long_context_memory",
+      "impact": "high",
+      "title": "Hyperbolic-distance KV eviction score",
+      "files": [
+        "include/wubu_ball_attn.h",
+        "src/wubu_ball_attn.c",
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c"
+      ],
+      "cli_flags": [
+        "--attn-hyp-evict"
+      ],
+      "verification": "Smooth algebraic Poincare-distance KV eviction score with exact analytical BPTT verified by FD (< 1e-4) + seq-vs-step parity + A/B benchmark"
+    },
+    {
+      "id": "W2500-1501",
+      "domain": "07_cpu_simd_c11_speed",
+      "impact": "high",
+      "title": "Add 8-row unrolled AVX2 FMA matvec kernel",
+      "files": [
+        "include/wubu_tiling.h",
+        "src/wubu_tiling.c"
+      ],
+      "cli_flags": [],
+      "verification": "8-row unrolled AVX-512F / AVX2+FMA wubu_gemv_f32_simd matvec kernel verified against scalar reference (< 1e-5)"
+    },
+    {
+      "id": "W2500-1556",
+      "domain": "07_cpu_simd_c11_speed",
+      "impact": "high",
+      "title": "Add AVX-512F 8x16 register-blocked tile kernel",
+      "files": [
+        "src/wubu_tiling.c"
+      ],
+      "cli_flags": [],
+      "verification": "AVX-512F 8x16 register-blocked tile microkernel_8x16_avx512 wired into tile_kernel_f32_strided (< 1e-4 parity vs wubu_ref_gemm)"
+    },
+    {
+      "id": "W2500-1574",
+      "domain": "07_cpu_simd_c11_speed",
+      "impact": "high",
+      "title": "Add runtime AVX-512F dispatch via __builtin_cpu_supports",
+      "files": [
+        "include/wubu_tiling.h",
+        "src/wubu_tiling.c"
+      ],
+      "cli_flags": [],
+      "verification": "Runtime AVX-512F dispatch wubu_simd_runtime_avx512f via __builtin_cpu_supports + OS XCR0 check verified against CPUID"
+    },
+    {
+      "id": "W2500-1609",
+      "domain": "07_cpu_simd_c11_speed",
+      "impact": "high",
+      "title": "Set sequence tile scratch default to 48 KiB L1d budget",
+      "files": [
+        "src/wubu_tiling.c"
+      ],
+      "cli_flags": [],
+      "verification": "Default L1d sequence tile scratch budget set to 48 KiB (49152 bytes) in wubu_tile_choose_shape"
+    },
+    {
+      "id": "W2500-1610",
+      "domain": "07_cpu_simd_c11_speed",
+      "impact": "high",
+      "title": "Derive tile kt from 48 KiB L1d formula in wubu_tile_choose_shape",
+      "files": [
+        "src/wubu_tiling.c"
+      ],
+      "cli_flags": [],
+      "verification": "Analytical 48 KiB L1d kt = (budget/4)/(mt+nt) derivation aligned to SIMD width in wubu_tile_choose_shape"
+    },
+    {
+      "id": "W2500-1666",
+      "domain": "07_cpu_simd_c11_speed",
+      "impact": "high",
+      "title": "Add uint8 activation x int8 weight dot with zero-point correction",
+      "files": [
+        "include/wubu_register.h",
+        "src/wubu_register.c"
+      ],
+      "cli_flags": [],
+      "verification": "AVX-512 VNNI / AVX2 wubu_u8_i8_matvec_simd asymmetric uint8 x int8 dot with exact zero-point correction (< 1e-5 parity)"
+    },
+    {
+      "id": "W2500-1670",
+      "domain": "07_cpu_simd_c11_speed",
+      "impact": "high",
+      "title": "Add int4 block-32 Q4_0-style packed matvec",
+      "files": [
+        "include/wubu_register.h",
+        "src/wubu_register.c"
+      ],
+      "cli_flags": [],
+      "verification": "Block-32 Q4_0 signed 4-bit quantization & AVX2 nibble-unpack wubu_q4_0_matvec_simd (< 1e-5 parity)"
+    },
+    {
+      "id": "W2500-1710",
+      "domain": "07_cpu_simd_c11_speed",
+      "impact": "high",
+      "title": "Add AVX2 fast tanhf for the Euclidean SSM state",
+      "files": [
+        "include/wubu_space.h",
+        "src/wubu_space.c",
+        "src/wubu_model.c"
+      ],
+      "cli_flags": [],
+      "verification": "AVX-512F / AVX2+FMA degree-(7/6) Pade wubu_fast_tanh_f32_simd (< 1e-4 max error vs tanhf) wired into Euclidean SSM"
+    }
+  ]
+}

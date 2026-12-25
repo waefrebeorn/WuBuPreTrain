@@ -76,4 +76,33 @@ typedef struct {
 
 WuBuNestLevel wubu_register_nest_level(WuBuRegisterCtx *ctx);
 
+/* Wave 4B Quantized SIMD Kernels (W2500-0303, W2500-0312, W2500-1666, W2500-1670) */
+
+/* BitNet-1.58b absmean ternary quantization: returns scale gamma = mean(|w|),
+ * writes ternary trits {-1, 0, +1} into out_trits (W2500-0303). */
+float wubu_ternary_quantize_row(const float *w, size_t cols, int8_t *out_trits);
+
+/* Pack ternary trits {-1, 0, +1} 4-per-byte (00=0, 01=+1, 11=-1) (W2500-0312). */
+void  wubu_ternary_pack_2bit(const int8_t *trits, size_t cols, uint8_t *out_packed);
+
+/* AVX2 4-way unpack ternary matvec: y[r] = scales[r] * sum_k trit(r,k) * x[k] (W2500-0312). */
+void  wubu_ternary_matvec_avx2(const uint8_t *packed_W, const float *row_scales,
+                               const float *x, float *y, size_t rows, size_t cols);
+
+/* Asymmetric uint8 activation x symmetric int8 weight matvec with exact zero-point correction:
+ * y[r] = w_scales[r] * x_scale * sum_k W[r,k] * (x_u8[k] - x_zp) (W2500-1666). */
+void  wubu_u8_i8_matvec_simd(const int8_t *W, const float *w_scales,
+                             const uint8_t *x_u8, float x_scale, int32_t x_zp,
+                             float *y, size_t rows, size_t cols);
+
+/* Block-32 signed 4-bit Q4_0 block (16 packed nibble bytes + 1 float scale) (W2500-1670). */
+typedef struct {
+    float   scale;
+    uint8_t qs[16]; /* low nibble = even idx [-8..7]+8, high nibble = odd idx [-8..7]+8 */
+} WuBuQ4_0Block;
+
+void  wubu_q4_0_quantize_row(const float *w, size_t cols, WuBuQ4_0Block *out_blocks);
+void  wubu_q4_0_matvec_simd(const WuBuQ4_0Block *W_blocks, const float *x,
+                            float *y, size_t rows, size_t cols);
+
 #endif /* WUBU_REGISTER_H */

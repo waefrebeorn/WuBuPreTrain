@@ -92,4 +92,12 @@ const char  *wubu_simd_active_kernel(void);
 void *wubu_aligned_alloc(size_t alignment, size_t size);
 void  wubu_aligned_free(void *ptr);
 
+/* Wave 4B 8-row unrolled AVX2/AVX-512F FMA GEMV for decode/matvec (W2500-1501, W2500-0463):
+ * y[r] = (accumulate ? y[r] : 0) + sum_k W[r*cols + k] * x[k]. */
+void wubu_gemv_f32_simd(const float *W, const float *x, float *y,
+                        size_t rows, size_t cols, bool accumulate);
+
+/* Runtime __builtin_cpu_supports AVX-512F check combined with OS XCR0 (W2500-1574). */
+bool wubu_simd_runtime_avx512f(void);
+
 #endif /* WUBU_TILING_H */

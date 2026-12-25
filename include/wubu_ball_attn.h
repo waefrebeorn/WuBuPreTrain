@@ -39,6 +39,10 @@ typedef struct {
     int      attn_diff;        /* 0 = off, 1 = Differential Transformer paired-head subtraction (W2500-0334) */
     const float *diff_lambda;  /* optional [n_heads/2] learnable raw lambda logits (sigmoid) */
     double  *d_diff_lambda;    /* optional [n_heads/2] gradient accum for diff_lambda in backward */
+    uint32_t kv_groups;        /* 0 or n_heads = MHA; 1..n_heads-1 (dividing n_heads) = GQA (W2500-0256) */
+    int      hyp_evict;        /* 0 = fixed rho; 1 = hyperbolic-distance KV eviction score (W2500-1452) */
+    double   mix_scale;        /* <=0 means 1.0; >0 scales attn output (W2500-1355) */
+    double  *d_mix_scale;      /* optional scalar gradient accum for mix_scale in backward */
 } WuBuBallAttnCfg;
 
 /* Per-schedule-slot O(W) recurrent state (ring buffer + nested summary ball). */

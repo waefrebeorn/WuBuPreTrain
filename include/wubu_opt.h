@@ -106,4 +106,8 @@ void wubu_normuon_row_normalize(float *G, float *row_var, size_t rows, size_t co
 /* Norm-aware MuonIO per-row RMS scaling for embeddings and lm_head (W2500-0519). */
 void wubu_muon_io_scale(float *update, size_t rows, size_t cols, double max_row_rms);
 
+/* Wave 4B: Gram Newton-Schulz on small min(r,c)^2 Gram matrix + safe Frobenius guard (W2500-0502, W2500-0505). */
+int wubu_newton_schulz_gram(float *G, size_t rows, size_t cols,
+                            int steps, double a, double b, double c, double eps);
+
 #endif /* WUBU_OPT_H */
