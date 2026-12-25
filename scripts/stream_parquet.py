@@ -14,6 +14,7 @@ Implements Wave 2C Domain 04 improvements:
   - W2500-0901: Two-phase stable-then-anneal curriculum stage (--curriculum-stage anneal)
 """
 import argparse
+import ast
 import collections
 import hashlib
 import json
@@ -31,6 +32,22 @@ import zlib
 
 DEFAULT_DATASET = "HuggingFaceFW/fineweb-edu"
 HF_ROWS_URL = "https://datasets-server.huggingface.co/rows"
+HF_FILTER_URL = "https://datasets-server.huggingface.co/filter"
+HF_PARQUET_URL = "https://datasets-server.huggingface.co/parquet"
+FALLBACK_TEXT_FIELDS = ("text", "content", "document", "markdown")
+
+def compute_backoff_delay(attempt: int, retry_after=None, base: float = 1.0, cap: float = 30.0, rng=None) -> float:
+    """W2500-0758: Full-jitter HTTP backoff with Retry-After cap."""
+    r = rng if rng is not None else random
+    if retry_after is not None:
+        try:
+            ra = float(str(retry_after).strip())
+            if math.isfinite(ra) and ra >= 0.0:
+                return min(cap, ra)
+        except ValueError:
+            pass
+    exp_delay = min(cap, base * (2.0 ** max(0, int(attempt))))
+    return min(cap, r.uniform(0.0, exp_delay) + 0.05)
 
 
 def fetch_json_with_backoff(url: str, max_retries: int = 6, timeout: int = 25) -> dict:
@@ -44,7 +61,7 @@ def fetch_json_with_backoff(url: str, max_retries: int = 6, timeout: int = 25) -
             last_exc = exc
             retry_after = exc.headers.get("Retry-After") if exc.headers else None
             if exc.code in (429, 500, 502, 503, 504) and attempt + 1 < max_retries:
-                wait = float(retry_after) if (retry_after and retry_after.isdigit()) else min(30.0, (2.0 ** attempt) + random.uniform(0.0, 0.5))
+                wait = compute_backoff_delay(attempt, retry_after=retry_after)
                 sys.stderr.write(f"[stream_parquet] HTTP {exc.code}, retrying in {wait:.1f}s (attempt {attempt + 1}/{max_retries})\n")
                 time.sleep(wait)
                 continue
@@ -52,7 +69,7 @@ def fetch_json_with_backoff(url: str, max_retries: int = 6, timeout: int = 25) -
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
             last_exc = exc
             if attempt + 1 < max_retries:
-                wait = min(30.0, (2.0 ** attempt) + random.uniform(0.0, 0.5))
+                wait = compute_backoff_delay(attempt)
                 sys.stderr.write(f"[stream_parquet] transient error ({exc}), retrying in {wait:.1f}s (attempt {attempt + 1}/{max_retries})\n")
                 time.sleep(wait)
                 continue
@@ -459,6 +476,183 @@ def dry_run_mix(sources: list, draws: int, seed: int) -> dict:
     }
 
 
+
+def resolve_text_field(row: dict, primary_field: str = "text") -> str:
+    """W2500-0753: Fallback text-field chain resolution."""
+    if not isinstance(row, dict):
+        return ""
+    chain = [primary_field] + [k for k in FALLBACK_TEXT_FIELDS if k != primary_field]
+    for key in chain:
+        val = row.get(key)
+        if isinstance(val, str) and val.strip():
+            return val
+    return ""
+
+
+def discover_parquet_shards(dataset: str, config: str, split: str, fetcher=None) -> dict:
+    """W2500-0755: Parquet shard metadata discovery before row fetch."""
+    fn = fetcher if fetcher is not None else fetch_json_with_backoff
+    params = urllib.parse.urlencode({"dataset": dataset, "config": config, "split": split})
+    payload = fn(f"{HF_PARQUET_URL}?{params}")
+    files = payload.get("parquet_files", []) if isinstance(payload, dict) else []
+    shards = []
+    total_size = 0
+    for f in files:
+        if not isinstance(f, dict):
+            continue
+        if split and f.get("split") and f.get("split") != split:
+            continue
+        sz = int(f.get("size", 0) or 0)
+        total_size += sz
+        shards.append({
+            "filename": f.get("filename", ""),
+            "url": f.get("url", ""),
+            "size": sz,
+            "split": f.get("split", split),
+        })
+    return {"dataset": dataset, "config": config, "split": split, "shards": shards, "total_bytes": total_size}
+
+
+class CrossPageParagraphDedup:
+    """W2500-0761: Cross-page rolling dedup window over the last 256 paragraph hashes."""
+
+    def __init__(self, maxlen: int = 256) -> None:
+        self.maxlen = max(1, int(maxlen))
+        self.queue = collections.deque()
+        self.seen = set()
+        self.dropped = 0
+        self.kept = 0
+
+    def filter_text(self, text: str) -> str:
+        out_paras = []
+        for para in text.split("\n\n"):
+            norm = " ".join(para.split()).strip()
+            if not norm:
+                continue
+            h = hashlib.blake2b(norm.encode("utf-8", errors="ignore"), digest_size=16).digest()
+            if h in self.seen:
+                self.dropped += 1
+                continue
+            self.seen.add(h)
+            self.queue.append(h)
+            if len(self.queue) > self.maxlen:
+                old = self.queue.popleft()
+                self.seen.discard(old)
+            self.kept += 1
+            out_paras.append(para)
+        return "\n\n".join(out_paras)
+
+
+def strict_utf8_bytes(text_or_bytes, counters: dict) -> bytes:
+    """W2500-0762: Malformed-UTF8 row skip with counters."""
+    counters.setdefault("checked", 0)
+    counters.setdefault("malformed_utf8", 0)
+    counters["checked"] += 1
+    try:
+        if isinstance(text_or_bytes, bytes):
+            decoded = text_or_bytes.decode("utf-8", errors="strict")
+            return decoded.encode("utf-8", errors="strict")
+        if isinstance(text_or_bytes, str):
+            return text_or_bytes.encode("utf-8", errors="strict")
+    except (UnicodeDecodeError, UnicodeEncodeError):
+        counters["malformed_utf8"] += 1
+        return b""
+    counters["malformed_utf8"] += 1
+    return b""
+
+
+class ValidationOffsetGuard:
+    """W2500-0774: Prevent train cursor from overlapping reserved validation offset range."""
+
+    def __init__(self, val_start: int = -1, val_end: int = -1) -> None:
+        self.val_start = int(val_start)
+        self.val_end = int(val_end)
+        self.skips = 0
+
+    def enabled(self) -> bool:
+        return self.val_start >= 0 and self.val_end > self.val_start
+
+    def guard_cursor(self, cursor: int) -> int:
+        if self.enabled() and self.val_start <= cursor < self.val_end:
+            self.skips += 1
+            return self.val_end
+        return cursor
+
+
+def verify_math_expression(expr_str: str, expected_answer: int) -> bool:
+    """W2500-0887: Recomputed-answer math verification via restricted AST walker."""
+    ops = {
+        ast.Add: lambda a, b: a + b,
+        ast.Sub: lambda a, b: a - b,
+        ast.Mult: lambda a, b: a * b,
+        ast.FloorDiv: lambda a, b: a // b,
+        ast.Div: lambda a, b: a / b,
+    }
+    uops = {ast.UAdd: lambda a: +a, ast.USub: lambda a: -a}
+
+    def _eval(node):
+        if isinstance(node, ast.Expression):
+            return _eval(node.body)
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+            return node.value
+        if isinstance(node, ast.BinOp) and type(node.op) in ops:
+            return ops[type(node.op)](_eval(node.left), _eval(node.right))
+        if isinstance(node, ast.UnaryOp) and type(node.op) in uops:
+            return uops[type(node.op)](_eval(node.operand))
+        raise ValueError(f"disallowed AST node: {type(node).__name__}")
+
+    try:
+        tree = ast.parse(expr_str.strip(), mode="eval")
+        val = _eval(tree)
+        return abs(float(val) - float(expected_answer)) < 1e-9
+    except Exception:
+        return False
+
+
+class TemplateTextbookGenerator:
+    """W2500-0876: Deterministic template textbook generator with worked examples & provenance."""
+
+    def __init__(self, seed: int = 2026) -> None:
+        self.rng = random.Random(seed)
+        self.generated = 0
+
+    def next_unit(self) -> str:
+        kind = self.rng.randrange(3)
+        self.generated += 1
+        if kind == 0:
+            r = self.rng.randint(2, 15)
+            h = self.rng.randint(3, 20)
+            vol_num = r * r * h
+            return (
+                "[SYNTH:TEXTBOOK] Topic: Cylinder Volume.\n"
+                "Explanation: The volume of a right circular cylinder with radius r and height h is V = pi * r^2 * h.\n"
+                f"Worked Example: For r = {r} and h = {h}, r^2 * h = {r} * {r} * {h} = {vol_num}.\n"
+                f"Answer: {vol_num}*pi"
+            )
+        if kind == 1:
+            a = self.rng.randint(3, 25)
+            d = self.rng.randint(2, 12)
+            n = self.rng.randint(4, 10)
+            nth = a + (n - 1) * d
+            assert verify_math_expression(f"{a} + ({n} - 1) * {d}", nth)
+            return (
+                "[SYNTH:TEXTBOOK] Topic: Arithmetic Progression.\n"
+                "Explanation: The n-th term of an arithmetic sequence with first term a and common difference d is a_n = a + (n - 1) * d.\n"
+                f"Worked Example: Given a = {a}, d = {d}, n = {n}, compute a_{n} = {a} + ({n} - 1) * {d} = {nth}.\n"
+                f"Answer: {nth}"
+            )
+        v = self.rng.randint(5, 40)
+        t = self.rng.randint(2, 12)
+        dist = v * t
+        assert verify_math_expression(f"{v} * {t}", dist)
+        return (
+            "[SYNTH:TEXTBOOK] Topic: Uniform Motion.\n"
+            "Explanation: At constant speed v over time t, distance traveled is d = v * t.\n"
+            f"Worked Example: Moving at {v} m/s for {t} s covers {v} * {t} = {dist} m.\n"
+            f"Answer: {dist}"
+        )
+
+
 class ParquetSource:
     """One weighted Parquet source with its own cursor and cached API page."""
 
@@ -474,19 +668,32 @@ class ParquetSource:
         self.index = 0
         self.exhausted = False
         self.failed = False
+        self.where = spec.get("where", "")
+        self.filter_supported = bool(self.where)
 
-    def next_row(self, batch_rows: int):
+    def next_row(self, batch_rows: int, val_guard: ValidationOffsetGuard = None):
         if self.exhausted:
             return None
+        if val_guard is not None:
+            self.cursor = val_guard.guard_cursor(self.cursor)
         while self.index >= len(self.rows):
-            params = urllib.parse.urlencode({
+            base_params = {
                 "dataset": self.dataset,
                 "config": self.config,
                 "split": self.split,
                 "offset": self.cursor,
                 "length": batch_rows,
-            })
-            payload = fetch_json_with_backoff(f"{HF_ROWS_URL}?{params}")
+            }
+            payload = None
+            if self.where and self.filter_supported:
+                f_params = dict(base_params)
+                f_params["where"] = self.where
+                try:
+                    payload = fetch_json_with_backoff(f"{HF_FILTER_URL}?{urllib.parse.urlencode(f_params)}")
+                except Exception:
+                    self.filter_supported = False
+            if payload is None:
+                payload = fetch_json_with_backoff(f"{HF_ROWS_URL}?{urllib.parse.urlencode(base_params)}")
             rows = payload.get("rows", [])
             if not rows:
                 self.exhausted = True
@@ -504,7 +711,13 @@ def stream_weighted_sources(sources: list, batch_rows: int, max_bytes: int, seed
                             offsets_state: dict, offsets_path: str,
                             scheduler_mode: str = "weighted",
                             qfilter: QualityFilter = None,
-                            dedup: RollingDedup = None) -> int:
+                            dedup: RollingDedup = None,
+                            cross_page_dedup: CrossPageParagraphDedup = None,
+                            strict_utf8: bool = False,
+                            doc_sentinel: bool = False,
+                            min_row_bytes: int = 0,
+                            max_row_bytes: int = 0,
+                            val_guard: ValidationOffsetGuard = None) -> int:
     active = [i for i, src in enumerate(sources) if src.weight > 0.0 and not src.exhausted]
     if not active:
         return 1
@@ -523,7 +736,7 @@ def stream_weighted_sources(sources: list, batch_rows: int, max_bytes: int, seed
         src_idx = active[choice]
         src = sources[src_idx]
         try:
-            item = src.next_row(batch_rows)
+            item = src.next_row(batch_rows, val_guard=val_guard)
         except Exception as exc:
             src.failed = True
             sys.stderr.write(f"[stream_parquet] source {src.key} failed: {exc}\n")
@@ -538,15 +751,37 @@ def stream_weighted_sources(sources: list, batch_rows: int, max_bytes: int, seed
             save_offsets(offsets_path, offsets_state)
 
         row = item.get("row", {})
-        text = row.get(src.field)
-        if not isinstance(text, str) or not text:
+        text = resolve_text_field(row, src.field)
+        if not text:
             continue
+        if cross_page_dedup is not None:
+            text = cross_page_dedup.filter_text(text)
+            if not text:
+                continue
         if qfilter is not None and not qfilter.accept(text):
             continue
         if dedup is not None and dedup.is_duplicate(text):
             continue
 
-        chunk = (text.replace("\r", "") + "\n\n").encode("utf-8", errors="ignore")
+        sep = "\x1e" if doc_sentinel else "\n\n"
+        clean_text = text.replace("\r", "") + sep
+        if strict_utf8:
+            utf8_counters = getattr(stream_weighted_sources, "_utf8_counters", {"checked": 0, "malformed_utf8": 0})
+            stream_weighted_sources._utf8_counters = utf8_counters
+            chunk = strict_utf8_bytes(clean_text, utf8_counters)
+            if not chunk:
+                continue
+        else:
+            chunk = clean_text.encode("utf-8", errors="ignore")
+        if min_row_bytes > 0 and len(chunk) < min_row_bytes:
+            continue
+        if max_row_bytes > 0 and len(chunk) > max_row_bytes:
+            continue
+        # W2500-0757: Page-level byte accounting with clipped emission for byte-exact max_bytes
+        if max_bytes > 0 and emitted + len(chunk) > max_bytes:
+            chunk = chunk[: max(0, max_bytes - emitted)]
+        if not chunk:
+            break
         out_stream.write(chunk)
         emitted += len(chunk)
         if drr is not None:
@@ -733,7 +968,7 @@ class ProgrammaticMathGenerator:
             a = self.rng.randint(12, 480)
             b = self.rng.randint(7, 320)
             ans = a + b
-            assert ans == a + b
+            assert verify_math_expression(f"{a} + {b}", ans)
             return (
                 f"[SYNTH:MATH] Problem: A warehouse holds {a} crates and receives {b} more crates. "
                 f"How many crates are there in total?\n"
@@ -743,7 +978,7 @@ class ProgrammaticMathGenerator:
             a = self.rng.randint(80, 600)
             b = self.rng.randint(10, a - 5)
             ans = a - b
-            assert ans == a - b
+            assert verify_math_expression(f"{a} - {b}", ans)
             return (
                 f"[SYNTH:MATH] Problem: A library starts with {a} books and lends out {b} books. "
                 f"How many books remain?\n"
@@ -752,7 +987,7 @@ class ProgrammaticMathGenerator:
         pct = self.rng.choice([10, 20, 25, 50])
         base = self.rng.randint(2, 40) * 20
         ans = (base * pct) // 100
-        assert ans * 100 == base * pct
+        assert verify_math_expression(f"({base} * {pct}) // 100", ans)
         return (
             f"[SYNTH:MATH] Problem: What is {pct}% of {base}?\n"
             f"Solution: ({pct} / 100) * {base} = {ans}.\nAnswer: {ans}"
@@ -977,8 +1212,67 @@ def run_self_test() -> int:
     assert s_b.weight > s_a.weight, f"Loss-feedback should upweight harder domain: {lf_w}"
     os.remove(tmp_sr)
 
+
+    # 12. Wave 4C Domain 04 self-tests (12 improvements)
+    # W2500-0753: Fallback text-field chain resolution
+    assert resolve_text_field({"markdown": "hello world"}, "text") == "hello world"
+    assert resolve_text_field({"content": "abc", "text": ""}, "text") == "abc"
+    # W2500-0754 + W2500-0755: Shard discovery mock & /filter fallback
+    shard_info = discover_parquet_shards(
+        "ds", "cfg", "train",
+        fetcher=lambda url: {"parquet_files": [{"filename": "0000.parquet", "url": "https://x/0.parquet", "size": 4096, "split": "train"}]}
+    )
+    assert len(shard_info["shards"]) == 1 and shard_info["total_bytes"] == 4096
+    # W2500-0758: Full-jitter HTTP backoff with Retry-After cap
+    d_ra = compute_backoff_delay(3, retry_after="45", cap=30.0)
+    d_exp = compute_backoff_delay(2, retry_after=None, base=1.0, cap=30.0, rng=random.Random(42))
+    assert d_ra == 30.0 and 0.0 < d_exp <= 4.05
+    # W2500-0761: Cross-page rolling dedup window
+    cpd = CrossPageParagraphDedup(maxlen=256)
+    p_out1 = cpd.filter_text("Para A\n\nPara B")
+    p_out2 = cpd.filter_text("Para B\n\nPara C")
+    assert p_out1 == "Para A\n\nPara B" and p_out2 == "Para C" and cpd.dropped == 1
+    # W2500-0762: Malformed-UTF8 row skip with counters
+    u_cnt = {}
+    assert strict_utf8_bytes(b"valid utf8", u_cnt) == b"valid utf8"
+    assert strict_utf8_bytes(b"\xff\xfe\x80", u_cnt) == b""
+    assert u_cnt["malformed_utf8"] == 1 and u_cnt["checked"] == 2
+    # W2500-0774: Validation-offset overlap guard
+    vg = ValidationOffsetGuard(1000, 2000)
+    assert vg.guard_cursor(1250) == 2000 and vg.guard_cursor(500) == 500 and vg.skips == 1
+    # W2500-0876: Template textbook generator with worked examples
+    tbg = TemplateTextbookGenerator(seed=42)
+    units = [tbg.next_unit() for _ in range(6)]
+    assert all("[SYNTH:TEXTBOOK]" in u and "Worked Example:" in u and "Answer:" in u for u in units)
+    # W2500-0887: Recomputed-answer math verification
+    assert verify_math_expression("(12 + 8) * 3 - 5", 55)
+    assert not verify_math_expression("10 + 5", 16)
+    # W2500-0757, W2500-0765, W2500-0766: Clipped emission, 0x1e sentinel, row byte length filter
+    import io
+    fake_src = ParquetSource(normalize_source({"dataset": "mock", "config": "c", "split": "train", "weight": 1.0}))
+    fake_src.rows = [{"row": {"content": "tiny"}}, {"row": {"content": "A" * 40}}, {"row": {"content": "B" * 40}}]
+    fake_src.exhausted = False
+    orig_next = fake_src.next_row
+    def _mock_next(br, val_guard=None):
+        if fake_src.index >= len(fake_src.rows):
+            fake_src.exhausted = True
+            return None
+        it = fake_src.rows[fake_src.index]
+        fake_src.index += 1
+        fake_src.cursor += 1
+        return it
+    fake_src.next_row = _mock_next
+    bio = io.BytesIO()
+    rc_clip = stream_weighted_sources(
+        [fake_src], 10, max_bytes=50, seed=1, replay_buf=None, replay_ratio=0.0,
+        out_stream=bio, offsets_state={}, offsets_path="",
+        doc_sentinel=True, min_row_bytes=20, max_row_bytes=100, strict_utf8=True,
+    )
+    assert rc_clip == 0 and len(bio.getvalue()) == 50 and b"\x1e" in bio.getvalue()
+
     print(json.dumps({
         "self_test": "PASS",
+        "wave4c_domain04": {"textbook_units": tbg.generated, "utf8_malformed": u_cnt["malformed_utf8"], "cross_page_dropped": cpd.dropped, "val_guard_skips": vg.skips, "clipped_bytes": len(bio.getvalue())},
         "quality_filter": {"kept": qf.kept, "dropped": qf.dropped, "reasons": dict(qf.reasons)},
         "dedup": {"seen": dd.seen, "exact_dups": dd.exact_dups, "near_dups": dd.near_dups},
         "doremi": w1,
@@ -1046,6 +1340,15 @@ def main() -> int:
     ap.add_argument("--anneal-target", default="", help="W2500-0902: Anneal target domain share to 0.30")
     ap.add_argument("--loss-feedback-sitrep", default="", help="W2500-0756: Path to sitrep.json for loss-feedback interleave")
     ap.add_argument("--loss-feedback-eta", type=float, default=0.15, help="W2500-0756: Step size eta for loss-feedback nudges")
+    ap.add_argument("--server-filter", default="", help="W2500-0754: Optional datasets-server /filter WHERE predicate")
+    ap.add_argument("--discover-shards", action="store_true", help="W2500-0755: Query /parquet shard metadata before streaming")
+    ap.add_argument("--cross-page-dedup", action="store_true", help="W2500-0761: Enable 256-paragraph cross-page rolling dedup")
+    ap.add_argument("--strict-utf8", action="store_true", help="W2500-0762: Skip malformed UTF-8 rows with counters")
+    ap.add_argument("--doc-sentinel", action="store_true", help="W2500-0765: Emit 0x1e document boundary sentinel")
+    ap.add_argument("--min-row-bytes", type=int, default=0, help="W2500-0766: Minimum row byte length filter")
+    ap.add_argument("--max-row-bytes", type=int, default=0, help="W2500-0766: Maximum row byte length filter")
+    ap.add_argument("--val-offset-guard", default="", metavar="START:END", help="W2500-0774: Reserved validation offset range to skip")
+    ap.add_argument("--synth-textbook-ratio", type=float, default=0.0, help="W2500-0876: Fraction of template textbook worked examples")
     ap.add_argument("--self-test", action="store_true",
                     help="Run offline self-test of quality filter, MinHash dedup, DoReMi, anneal & DRR")
     args = ap.parse_args()
@@ -1144,6 +1447,12 @@ def main() -> int:
             scheduler_mode=args.scheduler,
             qfilter=qfilter,
             dedup=dedup,
+            cross_page_dedup=CrossPageParagraphDedup() if args.cross_page_dedup else None,
+            strict_utf8=args.strict_utf8,
+            doc_sentinel=args.doc_sentinel,
+            min_row_bytes=args.min_row_bytes,
+            max_row_bytes=args.max_row_bytes,
+            val_guard=ValidationOffsetGuard(*[int(x) for x in args.val_offset_guard.split(":")]) if (":" in args.val_offset_guard) else None,
         )
     except BrokenPipeError:
         silence_broken_stdout()

@@ -266,6 +266,11 @@ int wubu_compute_hive_drop_worker(WuBuComputeHive *hive)
 int wubu_compute_hive_init(WuBuComputeHive *hive, int num_workers, size_t n_params)
 {
     if (!hive || num_workers <= 0 || n_params == 0) return -1;
+    if (num_workers > WUBU_HIVE_MAX_WORKERS) {
+        fprintf(stderr, "[WuBuHive] WARNING: num_workers=%d exceeds bound %d; falling back to 1 worker\n",
+                num_workers, WUBU_HIVE_MAX_WORKERS);
+        num_workers = 1;
+    }
     memset(hive, 0, sizeof(*hive));
     hive->n_params = n_params;
     size_t bcap = (num_workers < 8) ? 8u : (size_t)num_workers;
@@ -458,7 +463,11 @@ int wubu_hive_checkpoint_save(const char *path, uint32_t space_id, uint64_t step
     if (ok && fflush(fp) != 0) ok = false;
     if (ok) {
         int fd = fileno(fp);
+#if defined(__linux__)
+        if (fd >= 0 && fdatasync(fd) != 0) ok = false;
+#else
         if (fd >= 0 && fsync(fd) != 0) ok = false;
+#endif
     }
     if (fclose(fp) != 0) ok = false;
     if (ok) {

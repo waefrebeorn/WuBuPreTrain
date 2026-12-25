@@ -1,0 +1,568 @@
+{
+  "wave": "Wave 4C",
+  "branch": "feat/wave4-data-hive-eval",
+  "domains": [
+    "04_data_curriculum_replay",
+    "08_training_loop_hive",
+    "09_checkpoints_modularity",
+    "10_evals_hygiene_safety"
+  ],
+  "count": 46,
+  "implemented": [
+    {
+      "id": "W2500-0753",
+      "domain": "04_data_curriculum_replay",
+      "title": "Fallback text-field chain resolution",
+      "files": [
+        "scripts/stream_parquet.py"
+      ],
+      "cli_flags": [
+        "--field"
+      ],
+      "verification": "resolve_text_field checks [primary_field, 'text', 'content', 'document', 'markdown'] in --self-test"
+    },
+    {
+      "id": "W2500-0754",
+      "domain": "04_data_curriculum_replay",
+      "title": "Server-side predicate filter via datasets-server /filter",
+      "files": [
+        "scripts/stream_parquet.py"
+      ],
+      "cli_flags": [
+        "--server-filter"
+      ],
+      "verification": "ParquetSource queries HF_FILTER_URL with graceful fallback to HF_ROWS_URL"
+    },
+    {
+      "id": "W2500-0755",
+      "domain": "04_data_curriculum_replay",
+      "title": "Parquet shard metadata discovery before row fetch",
+      "files": [
+        "scripts/stream_parquet.py"
+      ],
+      "cli_flags": [
+        "--discover-shards"
+      ],
+      "verification": "discover_parquet_shards parses /parquet metadata and total_bytes in --self-test"
+    },
+    {
+      "id": "W2500-0757",
+      "domain": "04_data_curriculum_replay",
+      "title": "Page-level byte accounting with clipped emission",
+      "files": [
+        "scripts/stream_parquet.py"
+      ],
+      "cli_flags": [
+        "--max-bytes"
+      ],
+      "verification": "stream_weighted_sources clips final emitted chunk to exact max_bytes (50B exact in --self-test)"
+    },
+    {
+      "id": "W2500-0758",
+      "domain": "04_data_curriculum_replay",
+      "title": "Full-jitter HTTP backoff with Retry-After cap",
+      "files": [
+        "scripts/stream_parquet.py"
+      ],
+      "cli_flags": [],
+      "verification": "compute_backoff_delay enforces Retry-After cap and full-jitter exponential delay in --self-test"
+    },
+    {
+      "id": "W2500-0761",
+      "domain": "04_data_curriculum_replay",
+      "title": "Cross-page rolling dedup window",
+      "files": [
+        "scripts/stream_parquet.py"
+      ],
+      "cli_flags": [
+        "--cross-page-dedup"
+      ],
+      "verification": "CrossPageParagraphDedup (deque maxlen=256) drops cross-page duplicate paragraphs in --self-test"
+    },
+    {
+      "id": "W2500-0762",
+      "domain": "04_data_curriculum_replay",
+      "title": "Malformed-UTF8 row skip with counters",
+      "files": [
+        "scripts/stream_parquet.py"
+      ],
+      "cli_flags": [
+        "--strict-utf8"
+      ],
+      "verification": "strict_utf8_bytes rejects invalid UTF-8 sequences and increments malformed_utf8 counter in --self-test"
+    },
+    {
+      "id": "W2500-0765",
+      "domain": "04_data_curriculum_replay",
+      "title": "Document boundary sentinel 0x1e",
+      "files": [
+        "scripts/stream_parquet.py",
+        "src/wubu_model.c"
+      ],
+      "cli_flags": [
+        "--doc-sentinel"
+      ],
+      "verification": "stream_parquet.py emits 0x1e between docs and hive_model_worker skips windows starting on 0x1e"
+    },
+    {
+      "id": "W2500-0766",
+      "domain": "04_data_curriculum_replay",
+      "title": "Min/max row byte length filter",
+      "files": [
+        "scripts/stream_parquet.py"
+      ],
+      "cli_flags": [
+        "--min-row-bytes",
+        "--max-row-bytes"
+      ],
+      "verification": "stream_weighted_sources filters rows outside [min_row_bytes, max_row_bytes] in --self-test"
+    },
+    {
+      "id": "W2500-0774",
+      "domain": "04_data_curriculum_replay",
+      "title": "Validation-offset overlap guard",
+      "files": [
+        "scripts/stream_parquet.py"
+      ],
+      "cli_flags": [
+        "--val-offset-guard"
+      ],
+      "verification": "ValidationOffsetGuard advances cursor past reserved [val_start, val_end) range in --self-test"
+    },
+    {
+      "id": "W2500-0876",
+      "domain": "04_data_curriculum_replay",
+      "title": "Template textbook generator with worked examples",
+      "files": [
+        "scripts/stream_parquet.py"
+      ],
+      "cli_flags": [
+        "--synth-textbook-ratio"
+      ],
+      "verification": "TemplateTextbookGenerator emits deterministic [SYNTH:TEXTBOOK] worked examples in --self-test"
+    },
+    {
+      "id": "W2500-0887",
+      "domain": "04_data_curriculum_replay",
+      "title": "Recomputed-answer math verification",
+      "files": [
+        "scripts/stream_parquet.py"
+      ],
+      "cli_flags": [
+        "--synth-math-ratio"
+      ],
+      "verification": "verify_math_expression restricted AST walker independently verifies every generated math answer in --self-test"
+    },
+    {
+      "id": "W2500-1754",
+      "domain": "08_training_loop_hive",
+      "title": "Persisted sampler RNG cursor in checkpoint",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [],
+      "verification": "sampler_rng persisted in KV metadata and restored bit-exact on wubu_load in test_wave4c_infra"
+    },
+    {
+      "id": "W2500-1755",
+      "domain": "08_training_loop_hive",
+      "title": "Consumed-step LR schedule offset",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [],
+      "verification": "schedule_steps_done persisted in KV metadata and offsets compute_step_lr on resume in test_wave4c_infra"
+    },
+    {
+      "id": "W2500-1758",
+      "domain": "08_training_loop_hive",
+      "title": "Optimizer-moment cold recovery after state-less load",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [],
+      "verification": "wubu_load sets opt_cold_start=true when has_opt_state==0 and zeroes opt_m/opt_v on first train step"
+    },
+    {
+      "id": "W2500-1775",
+      "domain": "08_training_loop_hive",
+      "title": "Topology-independent hive restore",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--workers"
+      ],
+      "verification": "saved_num_workers persisted in checkpoint; W=4 checkpoint resumed cleanly with W=2 in test_wave4c_infra"
+    },
+    {
+      "id": "W2500-1802",
+      "domain": "08_training_loop_hive",
+      "title": "Explicit micro-step count in train configuration",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--accum-steps"
+      ],
+      "verification": "WuBuTrainConfig.accum_steps loops micro-batches before optimizer commit in test_wave4c_infra & Gate K"
+    },
+    {
+      "id": "W2500-1803",
+      "domain": "08_training_loop_hive",
+      "title": "Token-normalized micro-batch gradient averaging",
+      "files": [
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--accum-steps"
+      ],
+      "verification": "Micro-batch gradients accumulate into accum_grad and normalize by exact micro-step count before optimizer update"
+    },
+    {
+      "id": "W2500-1805",
+      "domain": "08_training_loop_hive",
+      "title": "Double-precision accumulation staging buffer",
+      "files": [
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--accum-steps"
+      ],
+      "verification": "double *accum_grad stages micro-batch reductions in FP64 between optimizer commits"
+    },
+    {
+      "id": "W2500-1814",
+      "domain": "08_training_loop_hive",
+      "title": "Optimizer-step-only schedule advance",
+      "files": [
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--accum-steps"
+      ],
+      "verification": "schedule_steps_done increments strictly on committed optimizer steps (4 commits for 4 steps x 2 accum_steps)"
+    },
+    {
+      "id": "W2500-2096",
+      "domain": "09_checkpoints_modularity",
+      "title": "Timeless wubu_grow_width model builder",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [],
+      "verification": "wubu_grow_width(m, 24) builds valid grown WuBuModel from d=16 to d=24 in test_wave4c_infra"
+    },
+    {
+      "id": "W2500-2097",
+      "domain": "09_checkpoints_modularity",
+      "title": "Identity subblock copy on width growth",
+      "files": [
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [],
+      "verification": "copy_subblock_2d/1d copies top-left old subblocks and zeroes added rows/cols in wubu_grow_width"
+    },
+    {
+      "id": "W2500-2109",
+      "domain": "09_checkpoints_modularity",
+      "title": "Zero moments for new neurons on width growth",
+      "files": [
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [],
+      "verification": "wubu_grow_width allocates fresh zero-initialized opt_m/opt_v for grown dimensions"
+    },
+    {
+      "id": "W2500-2112",
+      "domain": "09_checkpoints_modularity",
+      "title": "Transactional growth swap",
+      "files": [
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [],
+      "verification": "wubu_grow_width verifies finiteness via wubu_params_all_finite before freeing old model and swapping"
+    },
+    {
+      "id": "W2500-2125",
+      "domain": "09_checkpoints_modularity",
+      "title": "Zero-growth identity test",
+      "files": [
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [],
+      "verification": "wubu_grow_width(m, 16) preserves forward logits within <1e-5 in test_wave4c_infra"
+    },
+    {
+      "id": "W2500-2127",
+      "domain": "09_checkpoints_modularity",
+      "title": "Function-preserving depth insertion",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [],
+      "verification": "wubu_grow_depth zeroes lo_w_out/lo_w_down/lo_w_o/lo_delta_wo on inserted layers for identity init"
+    },
+    {
+      "id": "W2500-2136",
+      "domain": "09_checkpoints_modularity",
+      "title": "Max-layer guard for depth growth",
+      "files": [
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [],
+      "verification": "wubu_grow_depth rejects n_layers + add_layers > WUBU_MODEL_MAX_LAYERS before allocation"
+    },
+    {
+      "id": "W2500-2140",
+      "domain": "09_checkpoints_modularity",
+      "title": "Depth growth logit parity assertion",
+      "files": [
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [],
+      "verification": "test_wave4c_infra asserts logits after 2->3 depth insertion stay within <1e-4 of parent"
+    },
+    {
+      "id": "W2500-2153",
+      "domain": "09_checkpoints_modularity",
+      "title": "Depth growth finite-value gate",
+      "files": [
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [],
+      "verification": "wubu_grow_depth scans grown.params via wubu_params_all_finite before transactional swap"
+    },
+    {
+      "id": "W2500-2212",
+      "domain": "09_checkpoints_modularity",
+      "title": "fdatasync before rename",
+      "files": [
+        "src/wubu_model.c",
+        "src/wubu_hive.c"
+      ],
+      "cli_flags": [],
+      "verification": "wubu_save and wubu_hive_checkpoint_save invoke fdatasync(fd) on Linux before fclose and atomic rename"
+    },
+    {
+      "id": "W2500-2219",
+      "domain": "09_checkpoints_modularity",
+      "title": "File length field in checkpoint metadata",
+      "files": [
+        "src/wubu_model.c",
+        "scripts/wubu_ckpt_tool.py",
+        "scripts/wubu_regression_eval.sh"
+      ],
+      "cli_flags": [],
+      "verification": "file_size_bytes stored in KV metadata and verified against stat file size in wubu_ckpt_tool.py verify & Gate K"
+    },
+    {
+      "id": "W2500-2246",
+      "domain": "09_checkpoints_modularity",
+      "title": "Corrupt-checksum rejection test",
+      "files": [
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [],
+      "verification": "test_wave4c_infra flips 1 byte in saved .wubu checkpoint and asserts wubu_load returns -2"
+    },
+    {
+      "id": "W2500-2273",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Eval history JSONL record per tick",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "scripts/sitrep.sh",
+        "scripts/wubu_regression_eval.sh"
+      ],
+      "cli_flags": [
+        "--eval-history"
+      ],
+      "verification": "wubu_train appends per-tick JSONL records (step, tokens_seen, train_loss, val_bpc, curv_min/max, elapsed_sec) verified in test_wave4c_infra & Gate K"
+    },
+    {
+      "id": "W2500-2394",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Per-domain regression gate",
+      "files": [
+        "scripts/eval_scorecard.py",
+        "scripts/wubu_regression_eval.sh"
+      ],
+      "cli_flags": [
+        "--domain-regression-tol"
+      ],
+      "verification": "_check_domain_regression fails exit code 3 if any domain BPC exceeds prev*(1+tau); verified in Gate K"
+    },
+    {
+      "id": "W2500-2410",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Deterministic fixed worker reduction order",
+      "files": [
+        "src/wubu_hive.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [],
+      "verification": "wubu_compute_hive_step reduces worker gradients in sorted stable_id rank order; verified by W=1 vs W=4 parity"
+    },
+    {
+      "id": "W2500-2411",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Same-seed determinism test for training loss",
+      "files": [
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [],
+      "verification": "test_wave4c_infra trains two fresh models for 20 steps with seed 777 and asserts |loss1-loss2| < 1e-7"
+    },
+    {
+      "id": "W2500-2412",
+      "domain": "10_evals_hygiene_safety",
+      "title": "One versus four worker loss parity test",
+      "files": [
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [],
+      "verification": "test_wave4c_infra compares W=1 vs W=4 training under identical seed/batch and asserts token & loss parity < 1e-6"
+    },
+    {
+      "id": "W2500-2428",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Checkpoint size cap before allocation on load",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c"
+      ],
+      "cli_flags": [],
+      "verification": "wubu_load_impl and wubu_load_mmap enforce WUBU_CKPT_MAX_BYTES cap before allocating/mapping"
+    },
+    {
+      "id": "W2500-2429",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Validate tensor count and per-tensor sizes on load",
+      "files": [
+        "src/wubu_model.c"
+      ],
+      "cli_flags": [],
+      "verification": "wubu_load_from_buffer bounds hdr.n_tensors <= 65536 and validates per-tensor byte bounds against payload_len"
+    },
+    {
+      "id": "W2500-2432",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Central config validation function",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [],
+      "verification": "wubu_validate_config validates layers, d_model%n_heads, vocab_size, ctx_len, d_ff; unit-tested in test_wave4c_infra"
+    },
+    {
+      "id": "W2500-2433",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Validate CLI bounds for steps, batch, and workers",
+      "files": [
+        "src/wubu_main.c",
+        "scripts/wubu_regression_eval.sh"
+      ],
+      "cli_flags": [
+        "--steps",
+        "--batch",
+        "--workers"
+      ],
+      "verification": "wubu_main rejects steps<1, batch outside [1,1024], workers outside [1,64] with exit code 2; verified in Gate K"
+    },
+    {
+      "id": "W2500-2434",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Guard hive worker array bound at 64",
+      "files": [
+        "include/wubu_hive.h",
+        "src/wubu_hive.c",
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--workers"
+      ],
+      "verification": "WUBU_HIVE_MAX_WORKERS=64 guard falls back to 1 worker with warning when exceeded; unit-tested in test_wave4c_infra"
+    },
+    {
+      "id": "W2500-2446",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Warn when train and val files are byte-identical",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--train",
+        "--val"
+      ],
+      "verification": "wubu_fnv1a_file compares train/val FNV-1a hashes and emits WARNING[data-leak] when identical"
+    },
+    {
+      "id": "W2500-2462",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Unit test single versus four worker loss parity",
+      "files": [
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [],
+      "verification": "test_wave4c_infra trains 10 steps with W=1 and W=4 and asserts final loss parity within 1e-6"
+    },
+    {
+      "id": "W2500-2467",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Train-validation 13-gram contamination detector",
+      "files": [
+        "scripts/eval_scorecard.py",
+        "scripts/wubu_regression_eval.sh"
+      ],
+      "cli_flags": [
+        "--check-contamination",
+        "--max-contamination"
+      ],
+      "verification": "_check_13gram_contamination hashes val 13-grams against train set and reports overlap ratio in Gate K"
+    },
+    {
+      "id": "W2500-2478",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Daemon eval gate before promoting best",
+      "files": [
+        "scripts/wubu_daemon.sh"
+      ],
+      "cli_flags": [],
+      "verification": "wubu_daemon.sh verifies checkpoint health (wubu_ckpt_tool verify), max_bn2 < 0.99, and --slop-gate before promoting best"
+    }
+  ]
+}

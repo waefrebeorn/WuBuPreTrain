@@ -636,6 +636,8 @@ int main(int argc, char **argv)
     WuBuCliTrainOverrides pretrain_ov;
     memset(&pretrain_ov, 0, sizeof(pretrain_ov));
     int        grad_accum      = 1;
+    int         accum_steps = 0;
+    const char *eval_history_path = NULL;
     int        dist_rank       = 0;
     int        dist_world      = 1;
     int        dist_port       = 29500;
@@ -994,6 +996,13 @@ int main(int argc, char **argv)
             grad_accum = atoi(argv[++i]);
             if (grad_accum < 1) grad_accum = 1;
         }
+        else if (strcmp(argv[i], "--accum-steps") == 0 && i + 1 < argc) {
+            accum_steps = atoi(argv[++i]);
+            if (accum_steps < 1) accum_steps = 1;
+        }
+        else if (strcmp(argv[i], "--eval-history") == 0 && i + 1 < argc) {
+            eval_history_path = argv[++i];
+        }
         else if (strcmp(argv[i], "--dist-rank") == 0 && i + 1 < argc)  dist_rank  = atoi(argv[++i]);
         else if (strcmp(argv[i], "--dist-world") == 0 && i + 1 < argc) dist_world = atoi(argv[++i]);
         else if (strcmp(argv[i], "--dist-master") == 0 && i + 1 < argc) dist_master = argv[++i];
@@ -1039,6 +1048,29 @@ int main(int argc, char **argv)
     ao.nest_decay     = (float)attn_nest_decay_cli;
 
     if (train_path || stream_stdin) {
+        /* W2500-2433: Validate CLI bounds for steps, batch, and workers */
+        if (steps < 1) {
+            fprintf(stderr, "ERROR: --steps %d out of accepted range [1, +inf)\n", steps);
+            return 2;
+        }
+        if (batch_size < 1 || batch_size > 1024) {
+            fprintf(stderr, "ERROR: --batch %d out of accepted range [1, 1024]\n", batch_size);
+            return 2;
+        }
+        if (workers < 1 || workers > 64) {
+            fprintf(stderr, "ERROR: --workers %d out of accepted range [1, 64]\n", workers);
+            return 2;
+        }
+        /* W2500-2446: Warn when train and val files are byte-identical */
+        if (train_path && val_path) {
+            size_t tlen_chk = 0u, vlen_chk = 0u;
+            uint64_t th = wubu_fnv1a_file(train_path, &tlen_chk);
+            uint64_t vh = wubu_fnv1a_file(val_path, &vlen_chk);
+            if (tlen_chk > 0u && tlen_chk == vlen_chk && th == vh) {
+                fprintf(stderr, "WARNING[data-leak]: train (%s) and val (%s) are byte-identical (FNV-1a=%016llx, %zu bytes)!\n",
+                        train_path, val_path, (unsigned long long)th, tlen_chk);
+            }
+        }
         size_t val_len = 0;
         uint8_t *val_buf = val_path ? read_entire_file(val_path, &val_len) : NULL;
 
@@ -1186,6 +1218,17 @@ int main(int argc, char **argv)
         tc.mtp_warmup_steps = mtp_warmup_steps;
         tc.save_path      = save_path;
         tc.grad_accum     = grad_accum;
+        tc.accum_steps    = accum_steps;
+        tc.eval_history_path = eval_history_path;
+        {
+            char cfg_err[256];
+            if (wubu_validate_config(&m.cfg, cfg_err, sizeof(cfg_err)) != 0) {
+                fprintf(stderr, "ERROR: invalid model config: %s\n", cfg_err);
+                wubu_free(&m);
+                free(val_buf);
+                return 2;
+            }
+        }
         tc.lr_schedule    = (WuBuLrSchedule)m.cfg.lr_schedule;
         tc.warmup_frac    = (double)m.cfg.warmup_frac;
         tc.decay_frac     = (double)m.cfg.decay_frac;

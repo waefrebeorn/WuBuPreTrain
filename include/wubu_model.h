@@ -32,6 +32,7 @@
 #define WUBU_MODEL_MAX_LOOPS  8u
 #define WUBU_MODEL_MAX_MTP_STEPS  8u
 #define WUBU_MODEL_MAX_PATCH_SIZE 16u
+#define WUBU_CKPT_MAX_BYTES (2ULL * 1024ULL * 1024ULL * 1024ULL)
 
 typedef enum {
     WUBU_SCALE_TINY    = 0,  /* 2L, d=64,  H=8,  ff=128, ctx=64  (~107K params) */
@@ -144,6 +145,10 @@ typedef struct {
     float         *opt_muon;    /* lazily allocated momentum buffer for Muon 2D hidden matrices */
     uint64_t       step;
     uint64_t       tokens_seen;
+    uint64_t       sampler_rng;         /* W2500-1754: persisted sampler RNG cursor */
+    uint64_t       schedule_steps_done; /* W2500-1755: consumed-step LR schedule offset */
+    uint32_t       saved_num_workers;   /* W2500-1775: saved worker topology metadata */
+    bool           opt_cold_start;      /* W2500-1758: cold optimizer recovery after state-less load */
     double         best_val_bpc;
     double         last_train_loss;
     /* Parameter offsets inside params[] */
@@ -271,6 +276,8 @@ typedef struct {
     double         spike_rollback_mult; /* Loss spike rollback threshold + LR halving (<=0 disables, W2500-0719/0721) */
     double         max_bn2_guard;       /* Hard max_ball_norm2 guard threshold in (0,1) (<=0 disables, W2500-0731) */
     int            mtp_warmup_steps; /* Linearly ramp effective mtp_weight 0->cfg.mtp_weight */
+    int            accum_steps;      /* W2500-1802: explicit micro-step count (overrides grad_accum if >1) */
+    const char    *eval_history_path;/* W2500-2273: optional JSONL path for per-tick eval history */
 } WuBuTrainConfig;
 
 typedef struct {
@@ -509,5 +516,11 @@ int wubu_generate_speculative(const WuBuModel *m, const char *prompt, int max_ne
 int wubu_load_with_delta(WuBuModel *m, const char *path,
                          uint32_t delta_mem, uint32_t delta_rank,
                          float delta_beta_init);
+
+/* Wave 4C: Central config validation, function-preserving growth, and FNV-1a file hash */
+int      wubu_validate_config(const WuBuConfig *cfg, char *err_buf, size_t err_cap);
+int      wubu_grow_width(WuBuModel *m, uint32_t target_d);
+int      wubu_grow_depth(WuBuModel *m, uint32_t add_layers);
+uint64_t wubu_fnv1a_file(const char *path, size_t *out_len);
 
 #endif /* WUBU_MODEL_H */

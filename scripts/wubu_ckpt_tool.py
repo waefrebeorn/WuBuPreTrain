@@ -291,10 +291,15 @@ def cmd_verify(args) -> int:
             sys.stderr.write(f"[ckpt_tool] FAIL {args.checkpoint}: {exc}\n")
         return 1
     info.pop("_arrays", None)
+    kv_fsize = info.get("kv", {}).get("file_size_bytes")
+    file_size_ok = (kv_fsize is None) or (int(kv_fsize) == int(info["file_size"]))
+    healthy_all = bool(info["healthy"] and file_size_ok)
     summary = {
         "path": info["path"],
-        "healthy": info["healthy"],
+        "healthy": healthy_all,
         "checksum_ok": info["checksum_ok"],
+        "file_size_ok": file_size_ok,
+        "file_size": info["file_size"],
         "n_tensors": info["n_tensors"],
         "total_elems": info["total_elems"],
         "total_nans": info["total_nans"],
@@ -307,13 +312,13 @@ def cmd_verify(args) -> int:
     if args.json:
         print(json.dumps(summary, indent=2))
     else:
-        status = "OK" if info["healthy"] else "FAIL"
+        status = "OK" if healthy_all else "FAIL"
         print(
             f"[ckpt_tool] {status} {info['path']} | step={info['step']} "
             f"tensors={info['n_tensors']} elems={info['total_elems']} "
-            f"fnv1a_ok={info['checksum_ok']} nans={info['total_nans']} infs={info['total_infs']}"
+            f"fnv1a_ok={info['checksum_ok']} size_ok={file_size_ok} nans={info['total_nans']} infs={info['total_infs']}"
         )
-    return 0 if info["healthy"] else 1
+    return 0 if healthy_all else 1
 
 
 def cmd_diff(args) -> int:

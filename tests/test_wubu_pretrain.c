@@ -3593,6 +3593,197 @@ static void test_wubu_wave3a_upgrades(void)
     }
 }
 
+static void test_wave4c_infra(void)
+{
+    printf("\n[Wave 4C: Hive Resume, Accum, Growth Surgery, Validation, Determinism & Safety]\n");
+
+    /* 1. W2500-2432: Central config validation */
+    {
+        WuBuConfig bad = wubu_preset(WUBU_SCALE_TINY);
+        char err[128];
+        CHECK(wubu_validate_config(&bad, err, sizeof(err)) == 0, "W2500-2432 valid preset passes");
+        bad.n_layers = WUBU_MODEL_MAX_LAYERS + 1u;
+        CHECK(wubu_validate_config(&bad, err, sizeof(err)) != 0, "W2500-2432 rejects n_layers > MAX_LAYERS");
+        bad = wubu_preset(WUBU_SCALE_TINY);
+        bad.n_heads = 5u; /* 64 % 5 != 0 */
+        CHECK(wubu_validate_config(&bad, err, sizeof(err)) != 0, "W2500-2432 rejects d_model %% n_heads != 0");
+        bad = wubu_preset(WUBU_SCALE_TINY);
+        bad.vocab_size = 128u;
+        CHECK(wubu_validate_config(&bad, err, sizeof(err)) != 0, "W2500-2432 rejects vocab_size != 256");
+    }
+
+    /* 2. W2500-2434: Hive worker array bound guard at 64 */
+    {
+        WuBuComputeHive h;
+        CHECK(wubu_compute_hive_init(&h, 99, 16u) == 0 && h.active_workers == 1,
+              "W2500-2434 hive worker > 64 safely falls back to 1 worker");
+        wubu_compute_hive_destroy(&h);
+    }
+
+    /* Tiny corpus buffer for determinism, parity, accum & resume tests */
+    uint8_t corpus[1024];
+    for (size_t i = 0; i < sizeof(corpus); i++) {
+        corpus[i] = (uint8_t)('a' + (i * 7u + (i / 13u)) % 26u);
+    }
+    corpus[64] = 0x1eu; /* W2500-0765 document boundary sentinel */
+
+    WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
+    cfg.n_layers = 2u; cfg.d_model = 16u; cfg.n_heads = 4u; cfg.d_ff = 32u; cfg.ctx_len = 8u;
+
+    /* 3. W2500-2411: Same-seed determinism test for 20 steps */
+    {
+        WuBuModel m1, m2;
+        CHECK(wubu_init(&m1, &cfg, 777ULL) == 0 && wubu_init(&m2, &cfg, 777ULL) == 0, "W2500-2411 init ok");
+        WuBuTrainConfig tc;
+        memset(&tc, 0, sizeof(tc));
+        tc.steps = 20; tc.batch_size = 4; tc.num_workers = 1;
+        tc.lr_max = 2e-3; tc.lr_min = 2e-4; tc.warmup_steps = 4;
+        tc.grad_clip = 1.0; tc.eval_every = 20; tc.eval_batches = 4;
+        tc.seed = 777ULL;
+        WuBuTrainStats s1, s2;
+        CHECK(wubu_train(&m1, corpus, sizeof(corpus), corpus, sizeof(corpus), &tc, &s1) == 0, "W2500-2411 train 1 ok");
+        CHECK(wubu_train(&m2, corpus, sizeof(corpus), corpus, sizeof(corpus), &tc, &s2) == 0, "W2500-2411 train 2 ok");
+        CHECK(fabs(s1.final_train_loss - s2.final_train_loss) < 1e-7,
+              "W2500-2411 same-seed 20-step loss exact (diff=%.3e)", fabs(s1.final_train_loss - s2.final_train_loss));
+        wubu_free(&m1);
+        wubu_free(&m2);
+    }
+
+    /* 4. W2500-2410, W2500-2412, W2500-2462: Single vs 4-worker deterministic loss parity */
+    {
+        WuBuModel m1, m4;
+        CHECK(wubu_init(&m1, &cfg, 4242ULL) == 0 && wubu_init(&m4, &cfg, 4242ULL) == 0, "W2500-2412 init ok");
+        WuBuTrainConfig tc;
+        memset(&tc, 0, sizeof(tc));
+        tc.steps = 10; tc.batch_size = 4; tc.num_workers = 1;
+        tc.lr_max = 2e-3; tc.lr_min = 2e-4; tc.warmup_steps = 2;
+        tc.grad_clip = 1.0; tc.eval_every = 10; tc.eval_batches = 4;
+        tc.seed = 4242ULL;
+        WuBuTrainStats s1, s4;
+        CHECK(wubu_train(&m1, corpus, sizeof(corpus), corpus, sizeof(corpus), &tc, &s1) == 0, "W2500-2412 W=1 ok");
+        tc.num_workers = 4;
+        CHECK(wubu_train(&m4, corpus, sizeof(corpus), corpus, sizeof(corpus), &tc, &s4) == 0, "W2500-2412 W=4 ok");
+        CHECK(s1.total_tokens == s4.total_tokens, "W2500-2412 W=1 vs W=4 token count exact");
+        CHECK(fabs(s1.final_train_loss - s4.final_train_loss) < 1e-6,
+              "W2500-2410/2412/2462 W=1 vs W=4 loss parity (diff=%.3e)", fabs(s1.final_train_loss - s4.final_train_loss));
+        wubu_free(&m1);
+        wubu_free(&m4);
+    }
+
+    /* 5. W2500-1754, 1755, 1758, 1775, 1802, 1803, 1805, 1814, 2212, 2219, 2246, 2273 */
+    {
+        const char *ckpt_p = "/tmp/test_wubu_wave4c_ckpt.wubu";
+        const char *hist_p = "/tmp/test_wubu_wave4c_eval_hist.jsonl";
+        remove(ckpt_p); remove(hist_p);
+
+        WuBuModel m;
+        CHECK(wubu_init(&m, &cfg, 9001ULL) == 0, "W2500-1802 init ok");
+        WuBuTrainConfig tc;
+        memset(&tc, 0, sizeof(tc));
+        tc.steps = 4; tc.batch_size = 4; tc.num_workers = 4;
+        tc.accum_steps = 2; /* W2500-1802 explicit micro-step count */
+        tc.lr_max = 2e-3; tc.lr_min = 2e-4; tc.warmup_steps = 2;
+        tc.grad_clip = 1.0; tc.eval_every = 2; tc.eval_batches = 4;
+        tc.seed = 9001ULL; tc.save_opt_state = false;
+        tc.eval_history_path = hist_p;
+        WuBuTrainStats st;
+        CHECK(wubu_train(&m, corpus, sizeof(corpus), corpus, sizeof(corpus), &tc, &st) == 0, "W2500-1802 accum train ok");
+        CHECK(m.schedule_steps_done == 4ULL, "W2500-1814 schedule_steps_done advances only on optimizer commits");
+        CHECK(m.sampler_rng != 0ULL, "W2500-1754 sampler_rng persisted");
+        CHECK(m.saved_num_workers == 4u, "W2500-1775 saved_num_workers recorded");
+
+        /* W2500-2273: verify eval_history.jsonl was emitted */
+        size_t hlen = 0u;
+        uint64_t hhash = wubu_fnv1a_file(hist_p, &hlen);
+        CHECK(hlen > 40u && hhash != 0ULL, "W2500-2273 eval_history JSONL emitted (%zu bytes)", hlen);
+
+        /* Save state-less checkpoint (W2500-2212 fdatasync, W2500-2219 file_size_bytes) */
+        CHECK(wubu_save(&m, ckpt_p, false) == 0, "W2500-2212/2219 save ok");
+
+        /* Load back and verify persisted cursor, schedule offset, cold opt flag, topology restore */
+        WuBuModel m_res;
+        CHECK(wubu_load(&m_res, ckpt_p) == 0, "W2500-1754/1755/1758/1775 load ok");
+        CHECK(m_res.sampler_rng == m.sampler_rng, "W2500-1754 sampler_rng round-trip exact");
+        CHECK(m_res.schedule_steps_done == 4ULL, "W2500-1755 schedule_steps_done round-trip exact");
+        CHECK(m_res.opt_cold_start == true, "W2500-1758 opt_cold_start set after state-less load");
+        CHECK(m_res.saved_num_workers == 4u, "W2500-1775 saved_num_workers round-trip exact");
+
+        /* Resume with different worker topology (W=2 instead of W=4) */
+        tc.num_workers = 2; tc.steps = 2; tc.eval_history_path = NULL;
+        CHECK(wubu_train(&m_res, corpus, sizeof(corpus), corpus, sizeof(corpus), &tc, &st) == 0,
+              "W2500-1775 topology-independent hive restore (W=4 -> W=2) ok");
+        CHECK(m_res.schedule_steps_done == 6ULL && m_res.opt_cold_start == false,
+              "W2500-1755/1758 resumed schedule offset=6 & cold-start cleared");
+
+        /* W2500-2246: Corrupt-checksum rejection test (flip 1 byte) */
+        FILE *cfp = fopen(ckpt_p, "r+b");
+        CHECK(cfp != NULL, "W2500-2246 open ckpt for flip ok");
+        if (cfp) {
+            fseek(cfp, -16, SEEK_END);
+            int b = fgetc(cfp);
+            fseek(cfp, -16, SEEK_END);
+            fputc(b ^ 0xFF, cfp);
+            fclose(cfp);
+        }
+        WuBuModel m_bad;
+        CHECK(wubu_load(&m_bad, ckpt_p) == -2, "W2500-2246 corrupt-checksum rejected with -2");
+
+        /* W2500-2446: Byte-identical file FNV-1a check */
+        CHECK(wubu_fnv1a_file(hist_p, NULL) == hhash, "W2500-2446 wubu_fnv1a_file deterministic");
+
+        remove(ckpt_p);
+        remove(hist_p);
+        wubu_free(&m_res);
+        wubu_free(&m);
+    }
+
+    /* 6. W2500-2096..2153: Function-preserving Width & Depth Growth */
+    {
+        WuBuModel mg;
+        CHECK(wubu_init(&mg, &cfg, 555ULL) == 0, "W2500-2096 growth base init ok");
+        mg.opt_m = (float *)calloc(mg.n_params, sizeof(float));
+        mg.opt_v = (float *)calloc(mg.n_params, sizeof(float));
+
+        const uint8_t probe_seq[8] = {'W','u','B','u','O','m','n','i'};
+        float logits_before[256], logits_after[256];
+        WuBuState st;
+        wubu_state_init(&st, &mg.cfg);
+        for (size_t i = 0; i < 8u; i++) wubu_step_token(&mg, &st, probe_seq[i], logits_before);
+        wubu_state_free(&st);
+
+        /* W2500-2125: Zero-growth identity test */
+        CHECK(wubu_grow_width(&mg, 16u) == 0, "W2500-2125 zero-growth width=16 ok");
+        wubu_state_init(&st, &mg.cfg);
+        for (size_t i = 0; i < 8u; i++) wubu_step_token(&mg, &st, probe_seq[i], logits_after);
+        wubu_state_free(&st);
+        float max_diff_0 = 0.0f;
+        for (size_t v = 0; v < 256u; v++) {
+            float d = fabsf(logits_before[v] - logits_after[v]);
+            if (d > max_diff_0) max_diff_0 = d;
+        }
+        CHECK(max_diff_0 < 1e-5f, "W2500-2125 zero-growth logit identity exact (max_diff=%.3e)", max_diff_0);
+
+        /* W2500-2136: Max-layer guard for depth growth */
+        CHECK(wubu_grow_depth(&mg, WUBU_MODEL_MAX_LAYERS) != 0, "W2500-2136 max-layer depth growth rejected");
+
+        /* W2500-2127, 2140, 2153: Function-preserving depth insertion + logit parity */
+        CHECK(wubu_grow_depth(&mg, 1u) == 0 && mg.cfg.n_layers == 3u, "W2500-2127 depth growth 2->3 ok");
+        wubu_state_init(&st, &mg.cfg);
+        for (size_t i = 0; i < 8u; i++) wubu_step_token(&mg, &st, probe_seq[i], logits_after);
+        wubu_state_free(&st);
+        float max_diff_d = 0.0f;
+        for (size_t v = 0; v < 256u; v++) {
+            float d = fabsf(logits_before[v] - logits_after[v]);
+            if (d > max_diff_d) max_diff_d = d;
+        }
+        CHECK(max_diff_d < 1e-4f, "W2500-2140/2153 depth growth logit parity preserved (max_diff=%.3e)", max_diff_d);
+
+        /* W2500-2096, 2097, 2109, 2112: Width growth 16 -> 24 with subblock copy & zeroed new moments */
+        CHECK(wubu_grow_width(&mg, 24u) == 0 && mg.cfg.d_model == 24u, "W2500-2096/2097/2109/2112 width growth 16->24 ok");
+        wubu_free(&mg);
+    }
+}
+
 int main(void)
 {
     test_level0_register();
@@ -3616,6 +3807,7 @@ int main(void)
     test_wave3c_data_hive_ckpt_eval();
     test_wave3b_opt_simd_longctx();
     test_wubu_wave3a_upgrades();
+    test_wave4c_infra();
 
     printf("\n=== WuBuPreTrain + WuBu Test Summary: %d passed, %d failed ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

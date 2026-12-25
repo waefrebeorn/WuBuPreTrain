@@ -194,6 +194,24 @@ PYEOF
     gate_fail "Gate J: Wave 3C smoke check failed"
   fi
   rm -f "$SMOKE_SCJ" /tmp/wubu_reg_j.out /tmp/wubu_reg_j2.json "$SMOKE_CKPT.journal"
+
+  # Gate K: Wave 4C file_size_bytes verify, 13-gram contamination, domain regression gate, CLI bounds & eval-history JSONL
+  SMOKE_W4_HIST="/tmp/wubu_reg_w4_hist.jsonl"
+  SMOKE_W4_SC="/tmp/wubu_reg_w4_sc.json"
+  SMOKE_W4_VAL="/tmp/wubu_reg_w4_disjoint.txt"
+  rm -f "$SMOKE_W4_HIST" "$SMOKE_W4_SC" "$SMOKE_W4_VAL"
+  python3 -c "open('$SMOKE_W4_VAL','w').write('Unrelated held-out geometry validation paragraphs 1234567890. '*80)"
+  if ! "$FAST_BIN" --train "$SMOKE_TXT" --steps 1 --workers 99 --save /tmp/wubu_reg_never.wubu >/dev/null 2>&1 &&
+     "$FAST_BIN" --train "$SMOKE_TXT" --val "$SMOKE_W4_VAL" --scale tiny --steps 2 --accum-steps 2 --batch 4 --workers 2 --eval-history "$SMOKE_W4_HIST" --save "$SMOKE_CKPT" >/tmp/wubu_reg_k.out 2>&1 &&
+     python3 scripts/wubu_ckpt_tool.py verify "$SMOKE_CKPT" --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['healthy'] and d['file_size_ok']" &&
+     python3 scripts/eval_scorecard.py --checkpoint "$SMOKE_CKPT" --bin "$FAST_BIN" --offline --n-samples 4 --val-domains smoke="$SMOKE_W4_VAL" --check-contamination "$SMOKE_TXT:$SMOKE_W4_VAL" --domain-regression-tol 0.10 --out "$SMOKE_W4_SC" >>/tmp/wubu_reg_k.out 2>&1 &&
+     python3 -c "import json; d=json.load(open('$SMOKE_W4_SC')); assert d['contamination']['passed'] and d['domain_regression_gate']['passed']; lines=[json.loads(l) for l in open('$SMOKE_W4_HIST') if l.strip()]; assert len(lines)>=1 and 'val_bpc' in lines[0]"; then
+    gate_pass "Gate K: Wave 4C CLI bounds, accum-steps, eval-history JSONL, file_size_ok, 13-gram contamination & domain regression gate verified"
+  else
+    cat /tmp/wubu_reg_k.out >&2 || true
+    gate_fail "Gate K: Wave 4C verification failed"
+  fi
+  rm -f "$SMOKE_W4_HIST" "$SMOKE_W4_SC" "$SMOKE_W4_VAL" /tmp/wubu_reg_k.out /tmp/wubu_reg_never.wubu
   rm -f "$SMOKE_TXT" "$SMOKE_CKPT" /tmp/wubu_reg_smoke.out
 else
   tail -n 20 /tmp/wubu_reg_vfast.out >&2
