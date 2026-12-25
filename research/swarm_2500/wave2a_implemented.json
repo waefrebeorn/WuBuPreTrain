@@ -1,0 +1,290 @@
+{
+  "wave": "Wave 2A",
+  "branch": "feat/wave2-arch-slm-patch",
+  "domains": [
+    "01_hyperbolic_architecture",
+    "02_tiny_slm_pretraining",
+    "05_byte_patch_mtp"
+  ],
+  "total_implemented": 18,
+  "verification": {
+    "build": "make clean && make -j4 all && make -j4 fast (0 warnings under -std=c11 -Wall -Wextra -Werror)",
+    "unit_tests": "729 passed, 0 failed (central FD exact on all new parameters, recurrent-vs-sequence logit parity, causal non-leakage, .wubu KV round-trip, warm-start partial load)",
+    "sanitizers": "make -j4 san (ASan + UBSan + LSan 100% clean, 0 leaks, 0 UB)",
+    "regression_eval": "STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh (8/8 gates PASS)"
+  },
+  "items": [
+    {
+      "id": "W2500-0001",
+      "domain": "01_hyperbolic_architecture",
+      "title": "Per-head learnable Poincare curvature table",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--per-head-curv"
+      ],
+      "proof": "Central FD exact on lo_alpha_c_heads[h], streaming parity < 1e-5, KV round-trip, 150-step TINY val 3.7140 BPC (-0.0028 BPC, bn2 0.5273 vs 0.5556)"
+    },
+    {
+      "id": "W2500-0060",
+      "domain": "01_hyperbolic_architecture",
+      "title": "Adaptive per-layer tangent lift beta",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--adaptive-tangent-beta"
+      ],
+      "proof": "Central FD exact on lo_tangent_beta_raw, streaming parity < 1e-5, KV round-trip"
+    },
+    {
+      "id": "W2500-0188",
+      "domain": "01_hyperbolic_architecture",
+      "title": "Gram-Schmidt orthogonal x_0 injection in recurrent WuBuBlock loops",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--orth-inject"
+      ],
+      "proof": "Central FD exact with K=2 loops and loop_alpha=0.3, streaming parity < 1e-5, KV round-trip"
+    },
+    {
+      "id": "W2500-0251",
+      "domain": "02_tiny_slm_pretraining",
+      "title": "Deep-thin 16-layer tiny preset (WUBU_SCALE_THIN16: 16L, d=96, H=6, ff=256, ctx=64)",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--scale thin16"
+      ],
+      "proof": "Unit test dims verified + 150-step benchmark hit 3.3883 BPC (PPL 10.47, bn2=0.7577) across 16 nested curvature shells c=[0.106..72.203]"
+    },
+    {
+      "id": "W2500-0254",
+      "domain": "02_tiny_slm_pretraining",
+      "title": "Zero-initialized residual output projections (w_out, w_down)",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--zero-init-res"
+      ],
+      "proof": "Unit test verified w_out and w_down L1 norm == 0.0 at init when res_init_scale=2"
+    },
+    {
+      "id": "W2500-0259",
+      "domain": "02_tiny_slm_pretraining",
+      "title": "Depth-scaled residual projection initialization (1/sqrt(2*n_layers))",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--res-init-scale"
+      ],
+      "proof": "Verified in Wave 2A stack init, KV round-trip, and 16-layer THIN16 stable training"
+    },
+    {
+      "id": "W2500-0260",
+      "domain": "02_tiny_slm_pretraining",
+      "title": "Per-head RMS QK-Norm in Atomic Poincare Ball Attention",
+      "files": [
+        "include/wubu_ball_attn.h",
+        "src/wubu_ball_attn.c",
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--attn-qk-norm"
+      ],
+      "proof": "Central FD exact (verified O(eps^2) convergence), streaming parity < 1e-5, KV round-trip"
+    },
+    {
+      "id": "W2500-0261",
+      "domain": "02_tiny_slm_pretraining",
+      "title": "Attention logit tanh soft-capping in Atomic Poincare Ball Attention",
+      "files": [
+        "include/wubu_ball_attn.h",
+        "src/wubu_ball_attn.c",
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--attn-score-softcap <f>"
+      ],
+      "proof": "Central FD exact in forward/backward/step, streaming parity < 1e-5, KV round-trip"
+    },
+    {
+      "id": "W2500-0262",
+      "domain": "02_tiny_slm_pretraining",
+      "title": "Learnable per-head QK-Norm scale parameters (lo_qk_scale_attn)",
+      "files": [
+        "include/wubu_ball_attn.h",
+        "src/wubu_ball_attn.c",
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--attn-qk-norm"
+      ],
+      "proof": "Central FD exact on lo_qk_scale_attn[h], serialized in .wubu named tensors with warm-start"
+    },
+    {
+      "id": "W2500-0263",
+      "domain": "02_tiny_slm_pretraining",
+      "title": "Data-dependent sigmoid per-head output gate on hyperbolic readout",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--head-gate"
+      ],
+      "proof": "Central FD exact on lo_w_hgate and lo_b_hgate, streaming parity < 1e-5, 150-step TINY val 3.7000 BPC (-0.0168 BPC vs 3.7168 baseline)"
+    },
+    {
+      "id": "W2500-0264",
+      "domain": "02_tiny_slm_pretraining",
+      "title": "Value Residual (ResFormer-style skip from layer 0 readout into deeper layers)",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--value-res"
+      ],
+      "proof": "Central FD exact on lo_vres_alpha across multi-layer & looped execution, streaming parity < 1e-5"
+    },
+    {
+      "id": "W2500-0266",
+      "domain": "02_tiny_slm_pretraining",
+      "title": "Learnable per-layer residual branch scaling (LayerScale on SSM & FFN)",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--res-scale"
+      ],
+      "proof": "Central FD exact on lo_res_ssm and lo_res_ffn, streaming parity < 1e-5, KV round-trip"
+    },
+    {
+      "id": "W2500-0270",
+      "domain": "02_tiny_slm_pretraining",
+      "title": "Optional tied input/output byte embeddings (off_lm_w == off_emb)",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--tie-embeddings"
+      ],
+      "proof": "Unit test verified off_lm_w == off_emb, central FD exact on tied embedding gradient accumulation, KV round-trip"
+    },
+    {
+      "id": "W2500-0275",
+      "domain": "02_tiny_slm_pretraining",
+      "title": "Weight-decay exclusion on tied embedding parameter slot",
+      "files": [
+        "src/wubu_model.c"
+      ],
+      "cli_flags": [
+        "--tie-embeddings"
+      ],
+      "proof": "Verified in AdamW/Muon optimizer update loop and full test/sanitizer suite"
+    },
+    {
+      "id": "W2500-0288",
+      "domain": "02_tiny_slm_pretraining",
+      "title": "ReGLU gated FFN activation option alongside SwiGLU",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--ffn-act swiglu|reglu"
+      ],
+      "proof": "Dedicated ReGLU central FD exact, KV round-trip, +26.5% training throughput (42,851 vs 33,866 tok/s on TINY)"
+    },
+    {
+      "id": "W2500-1015",
+      "domain": "05_byte_patch_mtp",
+      "title": "Gated residual inner byte-to-patch decoder (patch context + local byte recurrence)",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--patch-local-rec"
+      ],
+      "proof": "Central FD exact on off_patch_dec_w_gate/off_patch_dec_w_out, streaming parity < 1e-5, strict 0.0 causal non-leakage"
+    },
+    {
+      "id": "W2500-1021",
+      "domain": "05_byte_patch_mtp",
+      "title": "Causal byte-local depthwise Conv1d (K=4) + diagonal EMA recurrence in patch decoder",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--patch-local-rec"
+      ],
+      "proof": "Central FD exact on conv_w/conv_b/rec_a, streaming parity across all patch boundaries, strict 0.0 causal non-leakage, 150-step --patch-size 2 val improved 4.4748 -> 4.4486 BPC (4.4286 BPC with Wave 2A stack)"
+    },
+    {
+      "id": "W2500-1044",
+      "domain": "05_byte_patch_mtp",
+      "title": "Tied MTP auxiliary head output projection to shared lm_head",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--mtp-tie-head"
+      ],
+      "proof": "Central FD exact on MTP proj/ln and shared lm_w/lm_b, eliminates redundant V*D per MTP horizon"
+    }
+  ]
+}
