@@ -2028,6 +2028,89 @@ int wubu_kgemm_bias_f32(size_t M, size_t N, size_t K,
 /* W2500-2531: fused RMSNorm + SwiGLU / GeGLU                                 */
 /* ========================================================================= */
 
+WUBU_NO_VEC static double k_sumsq_scalar_f64(const float *x, size_t n)
+{
+    double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+    size_t i = 0;
+    for (; i + 3u < n; i += 4u) {
+        double a0 = (double)x[i + 0u];
+        double a1 = (double)x[i + 1u];
+        double a2 = (double)x[i + 2u];
+        double a3 = (double)x[i + 3u];
+        s0 += a0 * a0;
+        s1 += a1 * a1;
+        s2 += a2 * a2;
+        s3 += a3 * a3;
+    }
+    double s = (s0 + s1) + (s2 + s3);
+    for (; i < n; i++) {
+        double v = (double)x[i];
+        s += v * v;
+    }
+    return s;
+}
+
+#if WUBU_KERNELS_X86
+WUBU_TARGET_AVX2 static double k_hsum256d(__m256d v)
+{
+    __m128d lo = _mm256_castpd256_pd128(v);
+    __m128d hi = _mm256_extractf128_pd(v, 1);
+    __m128d s = _mm_add_pd(lo, hi);
+    s = _mm_hadd_pd(s, s);
+    return _mm_cvtsd_f64(s);
+}
+
+WUBU_TARGET_AVX2 static double k_sumsq_avx2_f64(const float *x, size_t n)
+{
+    __m256d acc0 = _mm256_setzero_pd();
+    __m256d acc1 = _mm256_setzero_pd();
+    size_t i = 0;
+    for (; i + 7u < n; i += 8u) {
+        __m256d a = _mm256_cvtps_pd(_mm_loadu_ps(x + i));
+        __m256d b = _mm256_cvtps_pd(_mm_loadu_ps(x + i + 4u));
+        acc0 = _mm256_fmadd_pd(a, a, acc0);
+        acc1 = _mm256_fmadd_pd(b, b, acc1);
+    }
+    double s = k_hsum256d(_mm256_add_pd(acc0, acc1));
+    for (; i < n; i++) {
+        double v = (double)x[i];
+        s += v * v;
+    }
+    return s;
+}
+
+WUBU_TARGET_AVX512 static double k_sumsq_avx512_f64(const float *x, size_t n)
+{
+    __m512d acc0 = _mm512_setzero_pd();
+    __m512d acc1 = _mm512_setzero_pd();
+    size_t i = 0;
+    for (; i + 15u < n; i += 16u) {
+        __m512d a = _mm512_cvtps_pd(_mm256_loadu_ps(x + i));
+        __m512d b = _mm512_cvtps_pd(_mm256_loadu_ps(x + i + 8u));
+        acc0 = _mm512_fmadd_pd(a, a, acc0);
+        acc1 = _mm512_fmadd_pd(b, b, acc1);
+    }
+    double s = _mm512_reduce_add_pd(_mm512_add_pd(acc0, acc1));
+    for (; i < n; i++) {
+        double v = (double)x[i];
+        s += v * v;
+    }
+    return s;
+}
+#endif
+
+static double k_sumsq_f64(const float *x, size_t n)
+{
+#if WUBU_KERNELS_X86
+    switch (wubu_kernel_active_isa()) {
+    case WUBU_KERNEL_ISA_AVX512F: return k_sumsq_avx512_f64(x, n);
+    case WUBU_KERNEL_ISA_AVX2:    return k_sumsq_avx2_f64(x, n);
+    default: break;
+    }
+#endif
+    return k_sumsq_scalar_f64(x, n);
+}
+
 WUBU_NO_VEC static void k_mul_scaled_scalar(float alpha, const float *x, const float *w,
                                 float *out, size_t n)
 {
@@ -2066,7 +2149,8 @@ void wubu_krmsnorm_f32(const float *x, const float *weight, float *out,
                        size_t n, float eps)
 {
     if (!x || !weight || !out || n == 0u) return;
-    float inv_rms = 1.0f / sqrtf(wubu_knorm2_f32(x, n) / (float)n + eps);
+    float inv_rms = (float)(1.0 / sqrt(k_sumsq_f64(x, n) / (double)n +
+                                  (double)eps));
 #if WUBU_KERNELS_X86
     switch (wubu_kernel_active_isa()) {
     case WUBU_KERNEL_ISA_AVX512F: k_mul_scaled_avx512(inv_rms, x, weight, out, n); return;
@@ -2568,7 +2652,8 @@ void wubu_kfused_rmsnorm_swiglu_f32(const float *x, const float *weight,
                                     float *out, size_t n, float eps)
 {
     if (!x || !weight || !gate || !up || !out || n == 0u) return;
-    float inv_rms = 1.0f / sqrtf(wubu_knorm2_f32(x, n) / (float)n + eps);
+    float inv_rms = (float)(1.0 / sqrt(k_sumsq_f64(x, n) / (double)n +
+                                  (double)eps));
 #if WUBU_KERNELS_X86
     switch (wubu_kernel_active_isa()) {
     case WUBU_KERNEL_ISA_AVX512F:
@@ -2593,7 +2678,8 @@ void wubu_kfused_rmsnorm_geglu_f32(const float *x, const float *weight,
                                    float *out, size_t n, float eps)
 {
     if (!x || !weight || !gate || !up || !out || n == 0u) return;
-    float inv_rms = 1.0f / sqrtf(wubu_knorm2_f32(x, n) / (float)n + eps);
+    float inv_rms = (float)(1.0 / sqrt(k_sumsq_f64(x, n) / (double)n +
+                                  (double)eps));
 #if WUBU_KERNELS_X86
     switch (wubu_kernel_active_isa()) {
     case WUBU_KERNEL_ISA_AVX512F:

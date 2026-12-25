@@ -159,15 +159,21 @@ static uint64_t xxh_merge(uint64_t acc, uint64_t val)
 
 static uint64_t xxh_read64(const unsigned char *p)
 {
-    uint64_t v = 0;
-    for (int i = 7; i >= 0; i--) v = (v << 8) | (uint64_t)p[i];
+    uint64_t v;
+    memcpy(&v, p, sizeof(v));
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+    v = __builtin_bswap64(v);
+#endif
     return v;
 }
 
 static uint32_t xxh_read32(const unsigned char *p)
 {
-    uint32_t v = 0;
-    for (int i = 3; i >= 0; i--) v = (v << 8) | (uint32_t)p[i];
+    uint32_t v;
+    memcpy(&v, p, sizeof(v));
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+    v = __builtin_bswap32(v);
+#endif
     return v;
 }
 
@@ -677,7 +683,7 @@ void wubu_dedup_config_default(WuBuDedupConfig *cfg)
     cfg->seed = 0x9e3779b97f4a7c15ULL;
     cfg->shingle_bytes = 5u;
     cfg->minhash_rows = 32u;
-    cfg->minhash_bands = 4u;
+    cfg->minhash_bands = 8u;
     cfg->jaccard_threshold = 0.8;
     cfg->bloom_bits_log2 = 22u;
     cfg->bloom_hashes = 3u;

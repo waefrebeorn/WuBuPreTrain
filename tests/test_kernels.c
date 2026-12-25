@@ -244,7 +244,7 @@ static void test_hyperbolic_forward(void)
     if (caps.avx2 && caps.fma) targets[n_targets++] = WUBU_KERNEL_ISA_AVX2;
     if (caps.avx512f) targets[n_targets++] = WUBU_KERNEL_ISA_AVX512F;
 
-    const size_t dims[] = {1u, 3u, 8u, 16u, 31u, 64u, 257u, 512u};
+    const size_t dims[] = {1u, 3u, 8u, 16u, 31u, 64u, 257u, 512u, 4096u};
     const float c = 0.6f;
     Rng rng = {0xabcdef123456789ULL};
 
@@ -261,11 +261,15 @@ static void test_hyperbolic_forward(void)
         float *out1 = (float *)calloc(d, sizeof(float));
         float *out2 = (float *)calloc(d, sizeof(float));
         float *tmp = (float *)calloc(d, sizeof(float));
-        CHECK(u && v && w && x && y && p && ref1 && ref2 && out1 && out2 && tmp,
-              "alloc hyperbolic d=%zu", d);
-        if (!u || !v || !w || !x || !y || !p || !ref1 || !ref2 || !out1 || !out2 || !tmp) {
+        float *exp_ref = (float *)calloc(d, sizeof(float));
+        float *log_ref = (float *)calloc(d, sizeof(float));
+        CHECK(u && v && w && x && y && p && ref1 && ref2 && out1 && out2 && tmp &&
+              exp_ref && log_ref, "alloc hyperbolic d=%zu", d);
+        if (!u || !v || !w || !x || !y || !p || !ref1 || !ref2 || !out1 || !out2 ||
+            !tmp || !exp_ref || !log_ref) {
             free(u); free(v); free(w); free(x); free(y); free(p);
             free(ref1); free(ref2); free(out1); free(out2); free(tmp);
+            free(exp_ref); free(log_ref);
             continue;
         }
 
@@ -279,6 +283,8 @@ static void test_hyperbolic_forward(void)
         wubu_kernel_set_forced_isa(WUBU_KERNEL_ISA_SCALAR);
         wubu_kmobius_add_f32(c, u, v, ref1, d);
         float ref_n2 = wubu_knorm2_f32(ref1, d);
+        wubu_kexp_map_zero_f32(c, v, exp_ref, d);
+        wubu_klog_map_zero_f32(c, v, log_ref, d);
 
         for (int ti = 0; ti < n_targets; ti++) {
             const char *name = wubu_kernel_isa_name(targets[ti]);
@@ -296,6 +302,14 @@ static void test_hyperbolic_forward(void)
                   "fused mobius_add_norm2 %s d=%zu fused=%g ref=%g", name, d,
                   (double)n2_fused, (double)ref_n2);
 
+            wubu_kexp_map_zero_f32(c, v, out1, d);
+            CHECK(max_abs_diff(out1, exp_ref, d) < 1e-5f,
+                  "exp_map_zero SIMD-scalar parity %s d=%zu err=%g", name, d,
+                  (double)max_abs_diff(out1, exp_ref, d));
+            wubu_klog_map_zero_f32(c, v, out1, d);
+            CHECK(max_abs_diff(out1, log_ref, d) < 1e-5f,
+                  "log_map_zero SIMD-scalar parity %s d=%zu err=%g", name, d,
+                  (double)max_abs_diff(out1, log_ref, d));
             wubu_kexp_map_zero_f32(c, v, out1, d);
             wubu_klog_map_zero_f32(c, out1, out2, d);
             float roundtrip = max_abs_diff(out2, v, d);
@@ -339,6 +353,7 @@ static void test_hyperbolic_forward(void)
 
         free(u); free(v); free(w); free(x); free(y); free(p);
         free(ref1); free(ref2); free(out1); free(out2); free(tmp);
+        free(exp_ref); free(log_ref);
     }
 
     wubu_kernel_set_forced_isa(orig);
@@ -833,6 +848,9 @@ static void test_gemm(void)
 {
     printf("\n=== 7. Cache-blocked tiled GEMM + bias (W2500-2530) ===\n");
     WuBuKernelIsa orig = wubu_kernel_forced_isa();
+    WuBuKernelIsa targets[3];
+    int n_targets = 0;
+    collect_targets(targets, &n_targets);
 
     const size_t shapes[][3] = {
         {17u, 19u, 23u},
@@ -850,9 +868,12 @@ static void test_gemm(void)
         float *C_ref = (float *)calloc(M * N, sizeof(float));
         float *C_in = (float *)calloc(M * N, sizeof(float));
         float *bias = (float *)calloc(N, sizeof(float));
-        CHECK(A && B && C && C_ref && C_in && bias, "alloc gemm M=%zu N=%zu K=%zu", M, N, K);
-        if (!A || !B || !C || !C_ref || !C_in || !bias) {
+        float *C_scalar = (float *)calloc(M * N, sizeof(float));
+        CHECK(A && B && C && C_ref && C_in && bias && C_scalar,
+              "alloc gemm M=%zu N=%zu K=%zu", M, N, K);
+        if (!A || !B || !C || !C_ref || !C_in || !bias || !C_scalar) {
             free(A); free(B); free(C); free(C_ref); free(C_in); free(bias);
+            free(C_scalar);
             continue;
         }
         fill_random(&rng, A, M * K, -1.0f, 1.0f);
@@ -900,6 +921,23 @@ static void test_gemm(void)
                 err = max_abs_diff(C, C_ref, M * N);
                 CHECK(err <= 3e-3f * (1.0f + fabsf(C_ref[0])),
                       "gemm bias parity err=%g", (double)err);
+
+                wubu_kernel_set_forced_isa(WUBU_KERNEL_ISA_SCALAR);
+                CHECK(wubu_kcached_gemm_f32(M, N, K, A, trans_a, B, trans_b,
+                                            C_scalar, false, &cfg) == 0,
+                      "gemm scalar baseline");
+                for (int ti = 0; ti < n_targets; ti++) {
+                    wubu_kernel_set_forced_isa(targets[ti]);
+                    CHECK(wubu_kcached_gemm_f32(M, N, K, A, trans_a, B, trans_b,
+                                                C, false, &cfg) == 0,
+                          "gemm parity target %s",
+                          wubu_kernel_isa_name(targets[ti]));
+                    float perr = max_abs_diff(C, C_scalar, M * N);
+                    CHECK(perr < 1e-5f,
+                          "gemm SIMD-scalar parity %s M=%zu N=%zu K=%zu ta=%d tb=%d err=%g",
+                          wubu_kernel_isa_name(targets[ti]), M, N, K, ta, tb,
+                          (double)perr);
+                }
             }
         }
 
@@ -912,6 +950,7 @@ static void test_gemm(void)
               "gemm unpacked parity");
 
         free(A); free(B); free(C); free(C_ref); free(C_in); free(bias);
+        free(C_scalar);
     }
 
     CHECK(wubu_kcached_gemm_f32(4u, 4u, 4u, NULL, false, NULL, false, NULL, false, NULL) == -1,
@@ -1007,6 +1046,35 @@ static void test_activations(void)
 
     free(x); free(w); free(gate); free(up); free(out);
     free(ref_rms); free(ref_swi); free(ref_geg); free(ref_fs); free(ref_fg); free(sep);
+
+    /* Large-dimension fused RMSNorm+SwiGLU parity vs forced-scalar baseline. */
+    {
+        const size_t bn = 65536u;
+        float *bx = (float *)calloc(bn, sizeof(float));
+        float *bw = (float *)calloc(bn, sizeof(float));
+        float *bg = (float *)calloc(bn, sizeof(float));
+        float *bu = (float *)calloc(bn, sizeof(float));
+        float *bo = (float *)calloc(bn, sizeof(float));
+        float *bs = (float *)calloc(bn, sizeof(float));
+        CHECK(bx && bw && bg && bu && bo && bs, "alloc large activation parity");
+        if (bx && bw && bg && bu && bo && bs) {
+            fill_random(&rng, bx, bn, -1.0f, 1.0f);
+            fill_random(&rng, bw, bn, 0.5f, 1.5f);
+            fill_random(&rng, bg, bn, -4.0f, 4.0f);
+            fill_random(&rng, bu, bn, -1.0f, 1.0f);
+            wubu_kernel_set_forced_isa(WUBU_KERNEL_ISA_SCALAR);
+            wubu_kfused_rmsnorm_swiglu_f32(bx, bw, bg, bu, bs, bn, eps);
+            for (int ti = 0; ti < n_targets; ti++) {
+                wubu_kernel_set_forced_isa(targets[ti]);
+                wubu_kfused_rmsnorm_swiglu_f32(bx, bw, bg, bu, bo, bn, eps);
+                float perr = max_abs_diff(bo, bs, bn);
+                CHECK(perr < 1e-5f,
+                      "rmsnorm_swiglu SIMD-scalar parity %s n=%zu err=%g",
+                      wubu_kernel_isa_name(targets[ti]), bn, (double)perr);
+            }
+        }
+        free(bx); free(bw); free(bg); free(bu); free(bo); free(bs);
+    }
     wubu_kernel_set_forced_isa(orig);
 }
 
@@ -1281,6 +1349,19 @@ static void test_benchmarks(void)
         }
         printf("\n");
     }
+
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_UNDEFINED__)
+    for (int ti = 1; ti < n_targets; ti++) {
+        const char *name = wubu_kernel_isa_name(targets[ti]);
+        double gemm_x = (t[BK_GEMM][ti] > 0.0) ? t[BK_GEMM][0] / t[BK_GEMM][ti] : 0.0;
+        double act_x = (t[BK_RMSSWIGLU][ti] > 0.0)
+                           ? t[BK_RMSSWIGLU][0] / t[BK_RMSSWIGLU][ti] : 0.0;
+        double exp_x = (t[BK_EXP][ti] > 0.0) ? t[BK_EXP][0] / t[BK_EXP][ti] : 0.0;
+        CHECK(gemm_x >= 10.0, "gemm %s speedup %.2fx >= 10x", name, gemm_x);
+        CHECK(act_x >= 10.0, "rmsnorm_swiglu %s speedup %.2fx >= 10x", name, act_x);
+        CHECK(exp_x >= 10.0, "exp_map_zero %s speedup %.2fx >= 10x", name, exp_x);
+    }
+#endif
 
     free(a); free(b); free(c); free(u); free(v); free(o); free(xq8); free(xq4);
     free(xfp); free(q8); free(q4); free(fp); free(A); free(B); free(C);

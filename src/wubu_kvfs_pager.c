@@ -2233,64 +2233,137 @@ int wubu_kvfs_pager_bench_needle(const WuBuKVFSPagerConfig *base_cfg,
     if (pager_mkdir_p(run_dir) != 0) return -1;
     snprintf(cfg.dir_path, sizeof(cfg.dir_path), "%s", run_dir);
 
-    uint32_t needle_pos = ncfg->needle_pos;
-    if (needle_pos == 0u) needle_pos = H / 2u;
-    if (needle_pos >= H) needle_pos = H - 1u;
-    needle_pos = (needle_pos / cfg.page_tokens) * cfg.page_tokens;
-    uint32_t needle_tokens = ncfg->needle_tokens;
-    if (needle_tokens == 0u) needle_tokens = cfg.page_tokens / 2u;
-    if (needle_tokens == 0u) needle_tokens = 1u;
-    uint32_t local = needle_pos % cfg.page_tokens;
-    if (needle_tokens > cfg.page_tokens - local) {
-        needle_tokens = cfg.page_tokens - local;
-    }
-
-    uint32_t d = cfg.d_model;
-    float *dir = (float *)calloc(d, sizeof(float));
-    float *kbuf = (float *)calloc((size_t)cfg.page_tokens * d, sizeof(float));
-    float *vbuf = (float *)calloc((size_t)cfg.page_tokens * d, sizeof(float));
-    float *query = (float *)calloc(d, sizeof(float));
-    if (!dir || !kbuf || !vbuf || !query) {
-        free(dir); free(kbuf); free(vbuf); free(query);
+    uint32_t total_pages = (H + cfg.page_tokens - 1u) / cfg.page_tokens;
+    uint32_t n_needles = (ncfg->n_needles > 0u) ? ncfg->n_needles : 1u;
+    if (n_needles > total_pages) {
         (void)pager_rm_rf(run_dir);
         return -1;
     }
-    double dnorm = 0.0;
-    for (uint32_t j = 0; j < d; j++) {
-        double v = sin(0.7 * (double)(j + 1u)) + 0.5 * cos(0.31 * (double)(j + 1u));
-        dir[j] = (float)v;
-        dnorm += v * v;
+
+    uint32_t d = cfg.d_model;
+    uint32_t default_len = ncfg->needle_tokens;
+    if (default_len == 0u) default_len = cfg.page_tokens / 2u;
+    if (default_len == 0u) default_len = 1u;
+    if (default_len > cfg.page_tokens) default_len = cfg.page_tokens;
+
+    uint32_t *needle_pos = (uint32_t *)calloc(n_needles, sizeof(uint32_t));
+    uint32_t *needle_page = (uint32_t *)calloc(n_needles, sizeof(uint32_t));
+    uint32_t *needle_len = (uint32_t *)calloc(n_needles, sizeof(uint32_t));
+    float *needle_dirs = (float *)calloc((size_t)n_needles * d, sizeof(float));
+    float *tmpdir = (float *)calloc(d, sizeof(float));
+    float *kbuf = (float *)calloc((size_t)cfg.page_tokens * d, sizeof(float));
+    float *vbuf = (float *)calloc((size_t)cfg.page_tokens * d, sizeof(float));
+    float *query = (float *)calloc(d, sizeof(float));
+    int32_t *page_needle = (int32_t *)calloc(total_pages, sizeof(int32_t));
+    if (!needle_pos || !needle_page || !needle_len || !needle_dirs || !tmpdir ||
+        !kbuf || !vbuf || !query || !page_needle) {
+        free(needle_pos); free(needle_page); free(needle_len); free(needle_dirs);
+        free(tmpdir); free(kbuf); free(vbuf); free(query); free(page_needle);
+        (void)pager_rm_rf(run_dir);
+        return -1;
     }
-    if (dnorm > 0.0) {
-        double inv = 1.0 / sqrt(dnorm);
-        for (uint32_t j = 0; j < d; j++) dir[j] = (float)((double)dir[j] * inv);
+    for (uint32_t p = 0; p < total_pages; p++) page_needle[p] = -1;
+
+    for (uint32_t k = 0; k < n_needles; k++) {
+        uint32_t pos;
+        if (n_needles == 1u) {
+            pos = ncfg->needle_pos;
+            if (pos == 0u) pos = H / 2u;
+            if (pos >= H) pos = H - 1u;
+            pos = (pos / cfg.page_tokens) * cfg.page_tokens;
+        } else {
+            uint64_t raw = ((uint64_t)k * (uint64_t)H) / (uint64_t)n_needles;
+            pos = (uint32_t)((raw / (uint64_t)cfg.page_tokens) *
+                             (uint64_t)cfg.page_tokens);
+            if (pos >= H) pos = ((H - 1u) / cfg.page_tokens) * cfg.page_tokens;
+        }
+        uint32_t local = pos % cfg.page_tokens;
+        uint32_t len = default_len;
+        if (len > cfg.page_tokens - local) len = cfg.page_tokens - local;
+        if (len == 0u) len = 1u;
+        needle_pos[k] = pos;
+        needle_page[k] = pos / cfg.page_tokens;
+        needle_len[k] = len;
+        page_needle[needle_page[k]] = (int32_t)k;
+
+        float *dst = needle_dirs + (size_t)k * d;
+        uint64_t st = ncfg->seed ^ (0x9E3779B97F4A7C15ull * (uint64_t)(k + 1u));
+        if (n_needles > 1u && d >= n_needles) {
+            for (uint32_t j = 0; j < d; j++) tmpdir[j] = pager_rng_sym(&st);
+            for (uint32_t prev = 0; prev < k; prev++) {
+                const float *pd = needle_dirs + (size_t)prev * d;
+                double dot = 0.0;
+                for (uint32_t j = 0; j < d; j++) {
+                    dot += (double)tmpdir[j] * (double)pd[j];
+                }
+                for (uint32_t j = 0; j < d; j++) {
+                    tmpdir[j] = (float)((double)tmpdir[j] - dot * (double)pd[j]);
+                }
+            }
+            double norm = 0.0;
+            for (uint32_t j = 0; j < d; j++) norm += (double)tmpdir[j] * (double)tmpdir[j];
+            norm = sqrt(norm);
+            if (norm < 1e-12) {
+                for (uint32_t j = 0; j < d; j++) {
+                    tmpdir[j] = (float)(sin(0.7 * (double)(j + 1u) * (double)(k + 1u)) +
+                                        0.5 * cos(0.31 * (double)(j + 1u) +
+                                                  0.91 * (double)k));
+                }
+                norm = 0.0;
+                for (uint32_t j = 0; j < d; j++) norm += (double)tmpdir[j] * (double)tmpdir[j];
+                norm = sqrt(norm);
+            }
+            double inv = (norm > 1e-12) ? (1.0 / norm) : 1.0;
+            for (uint32_t j = 0; j < d; j++) dst[j] = (float)((double)tmpdir[j] * inv);
+        } else {
+            for (uint32_t j = 0; j < d; j++) {
+                tmpdir[j] = (float)(sin(0.7 * (double)(j + 1u) * (double)(k + 1u)) +
+                                    0.5 * cos(0.31 * (double)(j + 1u) +
+                                              0.91 * (double)k));
+            }
+            double norm = 0.0;
+            for (uint32_t j = 0; j < d; j++) norm += (double)tmpdir[j] * (double)tmpdir[j];
+            double inv = (norm > 1e-12) ? (1.0 / sqrt(norm)) : 1.0;
+            for (uint32_t j = 0; j < d; j++) dst[j] = (float)((double)tmpdir[j] * inv);
+        }
     }
 
     WuBuKVFSPager p;
     if (wubu_kvfs_pager_open(&p, &cfg) != 0) {
-        free(dir); free(kbuf); free(vbuf); free(query);
+        free(needle_pos); free(needle_page); free(needle_len); free(needle_dirs);
+        free(tmpdir); free(kbuf); free(vbuf); free(query); free(page_needle);
         (void)pager_rm_rf(run_dir);
         return -1;
     }
 
     double noise_amp = (ncfg->noise_amplitude > 0.0) ? ncfg->noise_amplitude : 0.05;
     double needle_amp = (ncfg->needle_amplitude > 0.0) ? ncfg->needle_amplitude : 1.0;
-    uint32_t needle_page = needle_pos / cfg.page_tokens;
     double t0 = pager_now_sec();
 
     uint32_t pos = 0u;
     while (pos < H) {
         uint32_t batch = H - pos;
         if (batch > cfg.page_tokens) batch = cfg.page_tokens;
+        uint32_t page_idx = pos / cfg.page_tokens;
+        int32_t nid = (page_idx < total_pages) ? page_needle[page_idx] : -1;
+        uint32_t local_start = 0u;
+        uint32_t local_end = 0u;
+        if (nid >= 0) {
+            local_start = needle_pos[nid] - pos;
+            local_end = local_start + needle_len[nid];
+        }
         for (uint32_t i = 0; i < batch; i++) {
             uint32_t t = pos + i;
-            bool in_needle = (t >= needle_pos && t < needle_pos + needle_tokens);
+            bool in_needle = (nid >= 0 && i >= local_start && i < local_end);
             uint64_t st = ncfg->seed ^ ((uint64_t)t * 0x9E3779B97F4A7C15ull);
             for (uint32_t j = 0; j < d; j++) {
                 float nz = pager_rng_sym(&st) * (float)noise_amp;
                 if (in_needle) {
-                    kbuf[(size_t)i * d + j] = (float)(needle_amp * (double)dir[j]) + nz;
-                    vbuf[(size_t)i * d + j] = (j & 1u) ? -(float)needle_amp : (float)needle_amp;
+                    const float *nd = needle_dirs + (size_t)nid * d;
+                    kbuf[(size_t)i * d + j] =
+                        (float)(needle_amp * (double)nd[j]) + nz;
+                    vbuf[(size_t)i * d + j] =
+                        (j & 1u) ? -(float)needle_amp : (float)needle_amp;
                 } else {
                     kbuf[(size_t)i * d + j] = nz;
                     vbuf[(size_t)i * d + j] = nz * 0.5f;
@@ -2299,7 +2372,8 @@ int wubu_kvfs_pager_bench_needle(const WuBuKVFSPagerConfig *base_cfg,
         }
         if (wubu_kvfs_pager_append_tokens(&p, 0u, kbuf, vbuf, batch, NULL) != 0) {
             wubu_kvfs_pager_close(&p);
-            free(dir); free(kbuf); free(vbuf); free(query);
+            free(needle_pos); free(needle_page); free(needle_len); free(needle_dirs);
+            free(tmpdir); free(kbuf); free(vbuf); free(query); free(page_needle);
             (void)pager_rm_rf(run_dir);
             return -1;
         }
@@ -2312,10 +2386,13 @@ int wubu_kvfs_pager_bench_needle(const WuBuKVFSPagerConfig *base_cfg,
     if (top_k == 0u) top_k = 1u;
     uint32_t *pages = (uint32_t *)calloc(top_k, sizeof(uint32_t));
     float *dists = (float *)calloc(top_k, sizeof(float));
-    if (!pages || !dists) {
-        free(pages); free(dists);
+    uint8_t *needle_top1_hit = (uint8_t *)calloc(n_needles, sizeof(uint8_t));
+    uint8_t *needle_topk_hit = (uint8_t *)calloc(n_needles, sizeof(uint8_t));
+    if (!pages || !dists || !needle_top1_hit || !needle_topk_hit) {
+        free(pages); free(dists); free(needle_top1_hit); free(needle_topk_hit);
         wubu_kvfs_pager_close(&p);
-        free(dir); free(kbuf); free(vbuf); free(query);
+        free(needle_pos); free(needle_page); free(needle_len); free(needle_dirs);
+        free(tmpdir); free(kbuf); free(vbuf); free(query); free(page_needle);
         (void)pager_rm_rf(run_dir);
         return -1;
     }
@@ -2327,10 +2404,12 @@ int wubu_kvfs_pager_bench_needle(const WuBuKVFSPagerConfig *base_cfg,
     uint32_t index_levels = 0u;
     double query_time = 0.0;
     for (uint32_t q = 0; q < n_q; q++) {
+        uint32_t target_k = (n_needles > 1u) ? (q % n_needles) : 0u;
+        const float *nd = needle_dirs + (size_t)target_k * d;
         uint64_t qs = ncfg->seed ^ (0xA5A5A5A5ull + (uint64_t)q * 0x100000001B3ull);
         for (uint32_t j = 0; j < d; j++) {
             double nz = (double)pager_rng_sym(&qs) * noise_amp * 0.1;
-            query[j] = (float)(needle_amp * (double)dir[j] + nz);
+            query[j] = (float)(needle_amp * (double)nd[j] + nz);
         }
         (void)pager_project_ball(query, d, cfg.curvature, cfg.max_norm2_ratio);
         WuBuKVFSPagerRetrieveResult meta;
@@ -2342,33 +2421,48 @@ int wubu_kvfs_pager_bench_needle(const WuBuKVFSPagerConfig *base_cfg,
         leaf_evals += meta.leaf_evals;
         index_levels = meta.index_levels;
         if (meta.returned > 0u) {
-            if (pages[0] == needle_page) top1_hits++;
+            if (pages[0] == needle_page[target_k]) {
+                top1_hits++;
+                needle_top1_hit[target_k] = 1u;
+            }
             for (uint32_t i = 0; i < meta.returned; i++) {
-                if (pages[i] == needle_page) {
+                if (pages[i] == needle_page[target_k]) {
                     topk_hits++;
+                    needle_topk_hit[target_k] = 1u;
                     break;
                 }
             }
         }
     }
 
-    bool verified = false;
+    uint32_t verified_count = 0u;
     {
         float *rk = (float *)calloc((size_t)cfg.page_tokens * d, sizeof(float));
         float *rv = (float *)calloc((size_t)cfg.page_tokens * d, sizeof(float));
-        uint32_t count = 0u;
-        if (rk && rv &&
-            wubu_kvfs_pager_read_page(&p, 0u, needle_page, rk, rv, &count) == 0 &&
-            count == cfg.page_tokens) {
-            uint32_t lidx = needle_pos % cfg.page_tokens;
-            float expect = (float)needle_amp;
-            float got = rv[(size_t)lidx * d];
-            double tol = 0.35 * needle_amp + 0.1;
-            if (fabs((double)got - (double)expect) <= tol) verified = true;
+        if (rk && rv) {
+            for (uint32_t k = 0; k < n_needles; k++) {
+                uint32_t count = 0u;
+                if (wubu_kvfs_pager_read_page(&p, 0u, needle_page[k], rk, rv,
+                                              &count) == 0 &&
+                    count == cfg.page_tokens) {
+                    uint32_t lidx = needle_pos[k] % cfg.page_tokens;
+                    float expect = (float)needle_amp;
+                    float got = rv[(size_t)lidx * d];
+                    double tol = 0.35 * needle_amp + 0.1;
+                    if (fabs((double)got - (double)expect) <= tol) verified_count++;
+                }
+            }
         }
         free(rk);
         free(rv);
     }
+    uint32_t needle_top1_hits = 0u;
+    uint32_t needle_topk_hits = 0u;
+    for (uint32_t k = 0; k < n_needles; k++) {
+        if (needle_top1_hit[k]) needle_top1_hits++;
+        if (needle_topk_hit[k]) needle_topk_hits++;
+    }
+    bool verified = (n_needles > 0u && verified_count == n_needles);
 
     double elapsed = pager_now_sec() - t0;
     WuBuKVFSPagerStats stats;
@@ -2376,12 +2470,16 @@ int wubu_kvfs_pager_bench_needle(const WuBuKVFSPagerConfig *base_cfg,
 
     out->haystack_tokens = H;
     out->pages = p.layers ? p.layers[0].l.n_pages : 0u;
-    out->needle_page = needle_page;
-    out->needle_pos = needle_pos;
+    out->needle_page = needle_page[0];
+    out->needle_pos = needle_pos[0];
     out->quant_mode = cfg.quant_mode;
     out->n_queries = n_q;
+    out->n_needles = n_needles;
     out->top1_hits = top1_hits;
     out->topk_hits = topk_hits;
+    out->needle_top1_hits = needle_top1_hits;
+    out->needle_topk_hits = needle_topk_hits;
+    out->needles_payload_verified = verified_count;
     out->top1_rate = (double)top1_hits / (double)n_q;
     out->topk_rate = (double)topk_hits / (double)n_q;
     out->needle_found = (topk_hits > 0u);
@@ -2402,11 +2500,18 @@ int wubu_kvfs_pager_bench_needle(const WuBuKVFSPagerConfig *base_cfg,
 
     free(pages);
     free(dists);
+    free(needle_top1_hit);
+    free(needle_topk_hit);
     wubu_kvfs_pager_close(&p);
-    free(dir);
+    free(needle_pos);
+    free(needle_page);
+    free(needle_len);
+    free(needle_dirs);
+    free(tmpdir);
     free(kbuf);
     free(vbuf);
     free(query);
+    free(page_needle);
     (void)pager_rm_rf(run_dir);
     return 0;
 }
