@@ -1,5 +1,7 @@
 #include "wubu_model.h"
 #include "wubu_omni.h"
+#include "wubu_plato_key.h"
+#include "wubu_kvfs.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -628,7 +630,25 @@ int main(int argc, char **argv)
     bool   spec_mtp         = false;
     bool   omni_vocab       = false;
     bool   zephyr_selftest  = false;
+    bool   plato_key_selftest = false;
     int    mtp_warmup_steps = 0;
+    /* Wave 5B: KVFS + 1M context + 512K max-gen + Domain 01/02/05 CLI flags */
+    const char *kvfs_dir = NULL;
+    uint32_t kvfs_page_tokens = 256u;
+    uint32_t kvfs_ram_pages   = 16u;
+    uint32_t kvfs_quant_mode  = WUBU_KVFS_QUANT_INT8;
+    uint32_t max_ctx_cli      = 0u;
+    uint32_t max_gen_cli      = 0u;
+    size_t   eval_needle_len  = 0u;
+    uint32_t w5_attn_head_dim = 0u;
+    uint32_t w5_emb_rms_scale = 0u;
+    float    w5_emb_dropout   = 0.0f;
+    float    w5_emb_wd        = 0.0f;
+    float    w5_lm_out_scale  = 1.0f;
+    float    w5_curv_grad_cap = 0.0f;
+    float    w5_curv_prior    = 0.0f;
+    float    w5_patch_ent_thr = 0.0f;
+    bool     has_w5_patch_ent = false;
 
     int    has_attn_window     = 0;
     int    has_attn_c_init     = 0;
@@ -744,6 +764,7 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--delta-mem") == 0)                    delta_mem    = true;
         else if (strcmp(argv[i], "--omni-vocab") == 0)                   omni_vocab   = true;
         else if (strcmp(argv[i], "--zephyr-selftest") == 0)              zephyr_selftest = true;
+        else if (strcmp(argv[i], "--plato-key-selftest") == 0)           plato_key_selftest = true;
         else if (strcmp(argv[i], "--delta-rank") == 0 && i + 1 < argc) {
             delta_rank = atoi(argv[++i]);
             if (delta_rank < 0) delta_rank = 0;
@@ -1007,6 +1028,64 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--eval-needle") == 0 && i + 1 < argc) {
             eval_needle = atoi(argv[++i]);
         }
+        else if (strcmp(argv[i], "--eval-needle-len") == 0 && i + 1 < argc) {
+            long long v = atoll(argv[++i]);
+            if (v > 0) eval_needle_len = (size_t)v;
+        }
+        else if (strcmp(argv[i], "--kvfs-dir") == 0 && i + 1 < argc) {
+            kvfs_dir = argv[++i];
+        }
+        else if (strcmp(argv[i], "--kvfs-page-tokens") == 0 && i + 1 < argc) {
+            int pt = atoi(argv[++i]);
+            if (pt > 0) kvfs_page_tokens = (uint32_t)pt;
+        }
+        else if (strcmp(argv[i], "--kvfs-ram-pages") == 0 && i + 1 < argc) {
+            int rp = atoi(argv[++i]);
+            if (rp > 0) kvfs_ram_pages = (uint32_t)rp;
+        }
+        else if (strcmp(argv[i], "--kvfs-quant") == 0 && i + 1 < argc) {
+            const char *qm = argv[++i];
+            if (strcmp(qm, "f32") == 0) kvfs_quant_mode = WUBU_KVFS_QUANT_F32;
+            else if (strcmp(qm, "fp16") == 0) kvfs_quant_mode = WUBU_KVFS_QUANT_FP16;
+            else kvfs_quant_mode = WUBU_KVFS_QUANT_INT8;
+        }
+        else if (strcmp(argv[i], "--max-ctx") == 0 && i + 1 < argc) {
+            long long mc = atoll(argv[++i]);
+            if (mc > 0) max_ctx_cli = (mc > (long long)WUBU_KVFS_MAX_CTX_LIMIT) ? WUBU_KVFS_MAX_CTX_LIMIT : (uint32_t)mc;
+        }
+        else if (strcmp(argv[i], "--max-gen") == 0 && i + 1 < argc) {
+            long long mg = atoll(argv[++i]);
+            if (mg > 0) {
+                max_gen_cli = (mg > (long long)WUBU_KVFS_MAX_GEN_LIMIT) ? WUBU_KVFS_MAX_GEN_LIMIT : (uint32_t)mg;
+                gen_tokens = (int)max_gen_cli;
+            }
+        }
+        else if (strcmp(argv[i], "--patch-entropy-thresh") == 0 && i + 1 < argc) {
+            w5_patch_ent_thr = (float)atof(argv[++i]);
+            has_w5_patch_ent = true;
+        }
+        else if (strcmp(argv[i], "--attn-head-dim") == 0 && i + 1 < argc) {
+            int hd = atoi(argv[++i]);
+            if (hd >= 2) w5_attn_head_dim = (uint32_t)hd;
+        }
+        else if (strcmp(argv[i], "--emb-rms-scale") == 0) {
+            w5_emb_rms_scale = 1u;
+        }
+        else if (strcmp(argv[i], "--emb-dropout") == 0 && i + 1 < argc) {
+            w5_emb_dropout = (float)atof(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--emb-wd") == 0 && i + 1 < argc) {
+            w5_emb_wd = (float)atof(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--lm-output-scale") == 0 && i + 1 < argc) {
+            w5_lm_out_scale = (float)atof(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--curv-grad-cap") == 0 && i + 1 < argc) {
+            w5_curv_grad_cap = (float)atof(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--curv-prior-lambda") == 0 && i + 1 < argc) {
+            w5_curv_prior = (float)atof(argv[++i]);
+        }
         else if (strcmp(argv[i], "--doc-reset-byte") == 0 && i + 1 < argc) {
             int rb = atoi(argv[++i]);
             doc_reset_byte = (rb > 0 && rb < 256) ? (uint32_t)rb : 0u;
@@ -1204,6 +1283,16 @@ int main(int argc, char **argv)
             if (w4_delta_decay_write_scale) cfg.delta_decay_write_scale = 1u;
             if (w4_attn_mix_gate)        cfg.attn_mix_gate        = 1u;
             if (w4_attn_hyp_evict)       cfg.attn_hyp_evict       = 1u;
+            if (max_ctx_cli > 0u)        cfg.max_ctx              = max_ctx_cli;
+            if (max_gen_cli > 0u)        cfg.max_gen              = max_gen_cli;
+            if (w5_attn_head_dim > 0u)   cfg.attn_head_dim        = w5_attn_head_dim;
+            if (w5_emb_rms_scale)        cfg.emb_rms_scale        = 1u;
+            if (w5_emb_dropout > 0.0f)   cfg.emb_dropout          = w5_emb_dropout;
+            if (w5_emb_wd > 0.0f)        cfg.emb_weight_decay     = w5_emb_wd;
+            if (w5_lm_out_scale > 0.0f && fabsf(w5_lm_out_scale - 1.0f) > 1e-6f) cfg.lm_output_scale = w5_lm_out_scale;
+            if (w5_curv_grad_cap > 0.0f) cfg.curv_grad_cap        = w5_curv_grad_cap;
+            if (w5_curv_prior > 0.0f)    cfg.curv_prior_lambda    = w5_curv_prior;
+            if (has_w5_patch_ent)        cfg.patch_entropy_thresh = w5_patch_ent_thr;
             if (has_doc_reset_byte) cfg.doc_reset_byte = doc_reset_byte;
             if (per_head_curv) cfg.per_head_curv = 1u;
             if (adaptive_tangent_beta) cfg.adaptive_tangent_beta = 1u;
@@ -1344,6 +1433,38 @@ int main(int argc, char **argv)
         wubu_free(&m);
         free(val_buf);
         return rc;
+    }
+
+    if (plato_key_selftest) {
+        return wubu_plato_key_selftest();
+    }
+
+    if (eval_needle_len > 0u && !train_path && !eval_path && !load_path) {
+        WuBuConfig ncfg = wubu_preset(scale);
+        if (max_ctx_cli > 0u) ncfg.max_ctx = max_ctx_cli;
+        WuBuModel nm;
+        if (wubu_init(&nm, &ncfg, seed) != 0) {
+            fprintf(stderr, "ERROR: failed to initialize model for --eval-needle-len\n");
+            return 1;
+        }
+        WuBuKVFSNeedleReport rep;
+        const char *kdir = kvfs_dir ? kvfs_dir : "/tmp/wubu_kvfs_needle";
+        if (wubu_kvfs_eval_needle(&nm, kdir, "WuBu-Key: 948271-Hyperbolic",
+                                  eval_needle_len, kvfs_page_tokens, kvfs_ram_pages,
+                                  kvfs_quant_mode, &rep) != 0) {
+            fprintf(stderr, "ERROR: wubu_kvfs_eval_needle failed\n");
+            wubu_free(&nm);
+            return 1;
+        }
+        printf("[WuBu KVFS-NEEDLE] haystack=%zu needle_pos=%zu page=%u top1=%u hit_topk=%d crc_ok=%d "
+               "needle_bpc=%.4f cold_bpc=%.4f delta=%.4f | ram=%zu B pages=%llu evict=%llu | %.1f tok/s (%.3fs)\n",
+               rep.haystack_len, rep.needle_pos, rep.needle_page_idx, rep.retrieved_top1_page,
+               rep.needle_page_hit_topk ? 1 : 0, rep.crc_all_valid ? 1 : 0,
+               rep.needle_bpc, rep.cold_bpc, rep.bpc_delta,
+               rep.peak_ram_bytes, (unsigned long long)rep.pages_written,
+               (unsigned long long)rep.evictions, rep.tok_per_sec, rep.elapsed_sec);
+        wubu_free(&nm);
+        return (rep.needle_page_hit_topk && rep.crc_all_valid) ? 0 : 1;
     }
 
     if (zephyr_selftest) {

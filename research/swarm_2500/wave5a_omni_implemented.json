@@ -1,0 +1,42 @@
+{
+  "wave": "5A",
+  "branch": "feat/wave5-omni-loop-platos-key",
+  "base_commit": "9de2bb3",
+  "core_deliverables": [
+    "Looped Omni Ball-Spin Attention (shared hyperbolic attention + DeltaNet-2 spinning across PIXEL->CANVAS->TEMPORAL->ROOT with learned per-spin curvature, geodesic TMRoPE, OMNI-075 orthogonal x_0 injection, fixed-point early-stop, exact FD-verified forward+backward)",
+    "Plato's Key Manifold Absorption & Multi-Teacher Distillation (one-sided Jacobi SVD hyperbolic Procrustes alignment, tangent-space & geodesic-RBF CKA, multi-teacher hyperbolic geodesic + temp-scaled KL logit distillation with FD-verified analytical backward, CLI --plato-key-selftest)"
+  ],
+  "implemented_omni_ids": [
+    "OMNI-003",
+    "OMNI-010",
+    "OMNI-014",
+    "OMNI-019",
+    "OMNI-023",
+    "OMNI-028",
+    "OMNI-036",
+    "OMNI-048",
+    "OMNI-051",
+    "OMNI-062",
+    "OMNI-063",
+    "OMNI-065",
+    "OMNI-067",
+    "OMNI-068",
+    "OMNI-071",
+    "OMNI-075",
+    "OMNI-081",
+    "OMNI-091",
+    "OMNI-092",
+    "OMNI-109"
+  ],
+  "count": 20,
+  "files_modified_or_added": [
+    "include/wubu_plato_key.h",
+    "src/wubu_plato_key.c",
+    "include/wubu_omni.h",
+    "src/wubu_omni.c",
+    "src/wubu_main.c",
+    "scripts/stream_omni_parquet.py",
+    "tests/test_wubu_pretrain.c",
+    "research/swarm_2500/wave5a_omni_implemented.json"
+  ]
+}

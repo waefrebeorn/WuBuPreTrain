@@ -17,6 +17,7 @@ import hashlib
 import json
 import math
 import os
+from pathlib import Path
 import struct
 import sys
 import tempfile
@@ -478,6 +479,48 @@ def cmd_overlap(args) -> int:
     return 0 if passed else 1
 
 
+def cmd_prune(args) -> int:
+    """W2500-1774: Rolling checkpoint retention window keeping newest K checkpoints by step."""
+    ckpt_dir = Path(args.dir)
+    if not ckpt_dir.is_dir():
+        sys.stderr.write(f"[wubu_ckpt_tool] directory not found: {ckpt_dir}\n")
+        return 2
+    keep = max(1, int(args.keep))
+    entries = []
+    for p in sorted(ckpt_dir.glob(args.glob)):
+        if not p.is_file():
+            continue
+        step = -1
+        meta = Path(str(p) + ".meta.json")
+        if meta.is_file():
+            try:
+                step = int(json.loads(meta.read_text(encoding="utf-8")).get("step", -1))
+            except Exception:
+                step = -1
+        if step < 0:
+            try:
+                info = parse_wubu_checkpoint(str(p), load_tensor_data=False)
+                step = int(info["header"]["step"])
+            except Exception:
+                step = -1
+        entries.append((step, p.stat().st_mtime, p))
+    entries.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    kept = [str(x[2]) for x in entries[:keep]]
+    removed = []
+    for _, _, p in entries[keep:]:
+        if not args.dry_run:
+            p.unlink(missing_ok=True)
+            for suf in (".meta.json", ".journal"):
+                Path(str(p) + suf).unlink(missing_ok=True)
+        removed.append(str(p))
+    out = {"dir": str(ckpt_dir), "keep": keep, "kept": kept, "removed": removed, "dry_run": bool(args.dry_run)}
+    if args.json:
+        print(json.dumps(out, indent=2, sort_keys=True))
+    else:
+        print(f"[prune] kept={len(kept)} removed={len(removed)} (keep={keep}, dry_run={args.dry_run})")
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="WuBu .wubu checkpoint inspection, verification, diff, manifest & overlap CLI")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -514,6 +557,14 @@ def main(argv=None) -> int:
     p_ov.add_argument("--max-overlap-ratio", type=float, default=0.05)
     p_ov.add_argument("--json", action="store_true")
     p_ov.set_defaults(func=cmd_overlap)
+
+    p_pr = sub.add_parser("prune", help="W2500-1774: Keep newest K checkpoints by step and prune older ones")
+    p_pr.add_argument("--dir", required=True)
+    p_pr.add_argument("--keep", type=int, default=3)
+    p_pr.add_argument("--glob", default="*.wubu")
+    p_pr.add_argument("--dry-run", action="store_true")
+    p_pr.add_argument("--json", action="store_true")
+    p_pr.set_defaults(func=cmd_prune)
 
     args = ap.parse_args(argv)
     return args.func(args)

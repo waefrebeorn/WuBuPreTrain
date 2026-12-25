@@ -1,0 +1,445 @@
+{
+  "wave": "Wave 5C",
+  "branch": "feat/wave5-data-hive-eval",
+  "domains": [
+    "04_data_curriculum_replay",
+    "08_training_loop_hive",
+    "09_checkpoints_modularity",
+    "10_evals_hygiene_safety"
+  ],
+  "count": 43,
+  "deliverables": [
+    "Multi-Dataset Zero-Download Parquet Basin Router (scripts/stream_parquet.py: agi_mix/code_math/multilingual/custom JSON, BasinHealthTracker circuit breaker, domain-tagged headers)",
+    "2026 Long-Context / NIAH (1M spec) / RULER Reasoning / LongBench Code+Math Scorecard Gates (scripts/eval_scorecard.py)"
+  ],
+  "implemented": [
+    {
+      "id": "W2500-0760",
+      "domain": "04_data_curriculum_replay",
+      "title": "Bounded prefetch queue for Parquet page rows",
+      "files": [
+        "scripts/stream_parquet.py"
+      ],
+      "verification": "BoundedPrefetchQueue background thread prefetch tested in --self-test"
+    },
+    {
+      "id": "W2500-0763",
+      "domain": "04_data_curriculum_replay",
+      "title": "Newline-aligned chunk padding",
+      "files": [
+        "scripts/stream_parquet.py"
+      ],
+      "verification": "BrokenPipeSafeWriter newline-aligned \\n\\n document padding tested in --self-test"
+    },
+    {
+      "id": "W2500-0764",
+      "domain": "04_data_curriculum_replay",
+      "title": "Page-level self-similarity skip",
+      "files": [
+        "scripts/stream_parquet.py"
+      ],
+      "verification": "PageSelfSimilaritySkipper 4-shingle MinHash page skip tested in --self-test"
+    },
+    {
+      "id": "W2500-0767",
+      "domain": "04_data_curriculum_replay",
+      "title": "Multi-config blending for one dataset family",
+      "files": [
+        "scripts/stream_parquet.py"
+      ],
+      "verification": "MultiConfigBlender multi-config rotation inside ParquetSource tested in --self-test"
+    },
+    {
+      "id": "W2500-0768",
+      "domain": "04_data_curriculum_replay",
+      "title": "Direct shard HTTP-range reader with optional pyarrow",
+      "files": [
+        "scripts/stream_parquet.py"
+      ],
+      "verification": "PyArrowShardReader optional pyarrow direct shard reader with graceful fallback in --self-test"
+    },
+    {
+      "id": "W2500-0769",
+      "domain": "04_data_curriculum_replay",
+      "title": "Flush cadence tied to batch*ctx_len",
+      "files": [
+        "scripts/stream_parquet.py"
+      ],
+      "verification": "BufferedPipeWriter / stream_weighted_sources --flush-bytes cadence tied to batch*ctx_len"
+    },
+    {
+      "id": "W2500-0770",
+      "domain": "04_data_curriculum_replay",
+      "title": "Low-entropy row early drop",
+      "files": [
+        "scripts/stream_parquet.py"
+      ],
+      "verification": "row_passes_min_entropy --min-byte-entropy early drop tested in --self-test"
+    },
+    {
+      "id": "W2500-0771",
+      "domain": "04_data_curriculum_replay",
+      "title": "BrokenPipe-safe shutdown without traceback",
+      "files": [
+        "scripts/stream_parquet.py"
+      ],
+      "verification": "BrokenPipeSafeWriter clean BrokenPipeError shutdown with exit 0 tested in --self-test"
+    },
+    {
+      "id": "W2500-0772",
+      "domain": "04_data_curriculum_replay",
+      "title": "Seeded window shuffle of page offsets",
+      "files": [
+        "scripts/stream_parquet.py"
+      ],
+      "verification": "SeededWindowOffsetShuffler deterministic sliding-window page offset shuffle in --self-test"
+    },
+    {
+      "id": "W2500-0773",
+      "domain": "04_data_curriculum_replay",
+      "title": "Dataset weight ramp-in schedule",
+      "files": [
+        "scripts/stream_parquet.py"
+      ],
+      "verification": "DatasetWeightRamper linear ramp-in over --ramp-rows tested in --self-test"
+    },
+    {
+      "id": "W2500-0775",
+      "domain": "04_data_curriculum_replay",
+      "title": "Field-specific text normalization",
+      "files": [
+        "scripts/stream_parquet.py"
+      ],
+      "verification": "normalize_field_text field-specific code/math/markdown/prose normalization in --self-test"
+    },
+    {
+      "id": "W2500-0778",
+      "domain": "04_data_curriculum_replay",
+      "title": "Age-decayed replay priority",
+      "files": [
+        "scripts/stream_parquet.py"
+      ],
+      "verification": "AgeDecayedReplayPriority exponential age-decayed replay sampling in --self-test"
+    },
+    {
+      "id": "W2500-1757",
+      "domain": "08_training_loop_hive",
+      "title": "Data-order permutation seed persistence",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "shuffle_seed persisted in .wubu KV + wubu_splitmix64 verified in test_wave5c_infra"
+    },
+    {
+      "id": "W2500-1759",
+      "domain": "08_training_loop_hive",
+      "title": "Optimizer tensor length and checksum validation",
+      "files": [
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "opt_n_elems, opt_m_fnv1a, opt_v_fnv1a KVs emitted and verified on load in test_wave5c_infra"
+    },
+    {
+      "id": "W2500-1764",
+      "domain": "08_training_loop_hive",
+      "title": "Parent-directory fsync after checkpoint rename",
+      "files": [
+        "src/wubu_model.c"
+      ],
+      "verification": "Parent-directory fsync after atomic rename in wubu_save"
+    },
+    {
+      "id": "W2500-1765",
+      "domain": "08_training_loop_hive",
+      "title": "Per-tensor FNV-1a manifest checksums",
+      "files": [
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "tensor_manifest_fnv1a per-tensor FNV-1a manifest checksum emitted in wubu_save"
+    },
+    {
+      "id": "W2500-1766",
+      "domain": "08_training_loop_hive",
+      "title": "Atomic checkpoint sidecar manifest",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "wubu_write_sidecar_json writes atomic .meta.json manifest verified in test_wave5c_infra"
+    },
+    {
+      "id": "W2500-1767",
+      "domain": "08_training_loop_hive",
+      "title": "Binary build-identity provenance tag",
+      "files": [
+        "src/wubu_model.c",
+        "scripts/wubu_regression_eval.sh"
+      ],
+      "verification": "build_id deterministic __DATE__-independent ABI provenance KV verified in Gate L"
+    },
+    {
+      "id": "W2500-1768",
+      "domain": "08_training_loop_hive",
+      "title": "Corrupt-load quarantine suffix",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "wubu_load_quarantine renames corrupt file to .corrupt.<step> and returns -4 in test_wave5c_infra"
+    },
+    {
+      "id": "W2500-1770",
+      "domain": "08_training_loop_hive",
+      "title": "SIGUSR1 cooperative checkpoint request",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "wubu_install_sigusr1_handler + wubu_sigusr1_consume verified with raise(SIGUSR1) in test_wave5c_infra"
+    },
+    {
+      "id": "W2500-1774",
+      "domain": "08_training_loop_hive",
+      "title": "Rolling checkpoint retention window",
+      "files": [
+        "scripts/wubu_ckpt_tool.py",
+        "scripts/wubu_regression_eval.sh"
+      ],
+      "verification": "wubu_ckpt_tool.py prune --keep K rolling retention window verified in Gate L"
+    },
+    {
+      "id": "W2500-1776",
+      "domain": "08_training_loop_hive",
+      "title": "Hive membership identity in checkpoint",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "hive_sync_rounds + saved_num_workers serialized and restored in test_wave5c_infra"
+    },
+    {
+      "id": "W2500-2001",
+      "domain": "09_checkpoints_modularity",
+      "title": "KV format revision tag",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "scripts/wubu_regression_eval.sh"
+      ],
+      "verification": "format_rev=1 u32 KV emitted and validated in wubu_load_from_buffer + Gate L"
+    },
+    {
+      "id": "W2500-2002",
+      "domain": "09_checkpoints_modularity",
+      "title": "Tensor alignment KV declaration",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c"
+      ],
+      "verification": "tensor_align=64 u32 KV emitted and validated on load"
+    },
+    {
+      "id": "W2500-2006",
+      "domain": "09_checkpoints_modularity",
+      "title": "Per-tensor FNV-1a hashes",
+      "files": [
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "Per-tensor FNV-1a hashes aggregated into tensor_manifest_fnv1a on save"
+    },
+    {
+      "id": "W2500-2007",
+      "domain": "09_checkpoints_modularity",
+      "title": "Tensor section CRC32C checksum",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "wubu_crc32c Castagnoli vector + crc32c_tensors KV verified on load in test_wave5c_infra"
+    },
+    {
+      "id": "W2500-2010",
+      "domain": "09_checkpoints_modularity",
+      "title": "Training hyperparameter echo KV",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "last_lr_max, last_weight_decay, last_grad_clip echoed in .wubu KV and restored in test_wave5c_infra"
+    },
+    {
+      "id": "W2500-2011",
+      "domain": "09_checkpoints_modularity",
+      "title": "Dataset fingerprint provenance KV",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "wubu_dataset_fingerprint + data_fp KV round-trip verified in test_wave5c_infra"
+    },
+    {
+      "id": "W2500-2012",
+      "domain": "09_checkpoints_modularity",
+      "title": "Created timestamp provenance KV",
+      "files": [
+        "src/wubu_model.c"
+      ],
+      "verification": "created_unix u64 timestamp provenance KV emitted in wubu_save"
+    },
+    {
+      "id": "W2500-2013",
+      "domain": "09_checkpoints_modularity",
+      "title": "Compile identity ABI KV",
+      "files": [
+        "src/wubu_model.c"
+      ],
+      "verification": "abi_sizeof_float + build_id compile identity ABI KVs emitted in wubu_save"
+    },
+    {
+      "id": "W2500-2014",
+      "domain": "09_checkpoints_modularity",
+      "title": "Endianness pattern KV",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "scripts/wubu_regression_eval.sh"
+      ],
+      "verification": "endian=0x01020304 u32 KV validated on load and checked in Gate L"
+    },
+    {
+      "id": "W2500-2015",
+      "domain": "09_checkpoints_modularity",
+      "title": "Header ABI size KV",
+      "files": [
+        "src/wubu_model.c"
+      ],
+      "verification": "header_abi_bytes=sizeof(WuBuSelfDescHeader) u32 KV asserted in wubu_load_from_buffer"
+    },
+    {
+      "id": "W2500-2251",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Per-byte mutual information decomposition in eval_bytes",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "wubu_eval_diagnostics computes CE, predictive entropy H(p_t), and calibration_gap in test_wave5c_infra"
+    },
+    {
+      "id": "W2500-2254",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Bootstrap 95% confidence interval for val BPC",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "1000-resample deterministic bootstrap 95% CI (bpc_ci95_lo/hi) in wubu_eval_bytes_ex + test_wave5c_infra"
+    },
+    {
+      "id": "W2500-2257",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Byte-class BPC breakdown (letters, digits, punct, whitespace)",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "4-class byte BPC breakdown (letters/digits/punct/whitespace) in wubu_eval_diagnostics + test_wave5c_infra"
+    },
+    {
+      "id": "W2500-2258",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Report BPC alongside bytes-per-token to guard tokenizer claims",
+      "files": [
+        "scripts/eval_scorecard.py",
+        "scripts/wubu_regression_eval.sh"
+      ],
+      "verification": "tokenizer_hygiene reports vocab_size=256 and bytes_per_token=1.0 verified in Gate L"
+    },
+    {
+      "id": "W2500-2259",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Clamp short eval split to data_len-1 with explicit warning",
+      "files": [
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "Short eval split <= ctx_len+1 clamped to data_len-1 with stderr warning verified in test_wave5c_infra"
+    },
+    {
+      "id": "W2500-2260",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Explicit error for eval inputs shorter than one prediction",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "data_len < 3 sets NAN bpc and WUBU_EVAL_ERR_TOO_SHORT verified in test_wave5c_infra"
+    },
+    {
+      "id": "W2500-2262",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Deterministic evenly spaced eval windows",
+      "files": [
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "Deterministic evenly spaced eval windows off_i = i*(data_len-T-1)/(n_seqs-1) in wubu_eval_bytes_ex"
+    },
+    {
+      "id": "W2500-2263",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Use M_LN2 constant for loss-to-BPC conversion",
+      "files": [
+        "src/wubu_model.c"
+      ],
+      "verification": "Compile-time WUBU_LN2 constant used for loss-to-BPC conversion"
+    },
+    {
+      "id": "W2500-2264",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Exclude warmup pass from eval throughput timer",
+      "files": [
+        "src/wubu_model.c"
+      ],
+      "verification": "Eval throughput timer started cleanly after scratch setup"
+    },
+    {
+      "id": "W2500-2266",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Per-window BPC variance and worst-window report",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "Per-window bpc_var and worst_window_bpc computed in wubu_eval_bytes_ex + test_wave5c_infra"
+    },
+    {
+      "id": "W2500-2267",
+      "domain": "10_evals_hygiene_safety",
+      "title": "Best-val comparison with epsilon tie-break and step stamp",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "verification": "wubu_update_best_val 1e-6 epsilon tie-break + best_val_step persisted in .wubu + test_wave5c_infra"
+    }
+  ]
+}

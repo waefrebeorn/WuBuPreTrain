@@ -932,3 +932,212 @@ WuBuNestLevel wubu_tiling_nest_level(WuBuTilingCtx *ctx)
     lvl.ctx = ctx; lvl.pack = tile_pack_fn; lvl.step = tile_step_fn; lvl.unpack = tile_unpack_fn;
     return lvl;
 }
+
+/* ============================================================================
+ * Wave 5B: CPU SIMD C11 Speed Kernels (W2500-1502..1518)
+ * ========================================================================== */
+
+#if defined(__AVX2__)
+/* W2500-1516: Fast permute + shuffle horizontal sum for __m256 */
+static inline float wubu_hsum256_ps(__m256 v)
+{
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 s  = _mm_add_ps(lo, hi);
+    __m128 sh = _mm_movehdup_ps(s);
+    s = _mm_add_ps(s, sh);
+    sh = _mm_movehl_ps(sh, s);
+    s = _mm_add_ss(s, sh);
+    return _mm_cvtss_f32(s);
+}
+#endif
+
+/* W2500-1513: Dual accumulator trees to break FMA dependency chains */
+float wubu_dot_dual_acc_f32(const float *a, const float *b, size_t n)
+{
+    if (!a || !b || n == 0u) return 0.0f;
+#if defined(__AVX2__) && defined(__FMA__)
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    size_t k = 0u;
+    for (; k + 16u <= n; k += 16u) {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + k),      _mm256_loadu_ps(b + k),      acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + k + 8u), _mm256_loadu_ps(b + k + 8u), acc1);
+    }
+    for (; k + 8u <= n; k += 8u) {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + k), _mm256_loadu_ps(b + k), acc0);
+    }
+    float sum = wubu_hsum256_ps(_mm256_add_ps(acc0, acc1));
+    for (; k < n; k++) sum += a[k] * b[k];
+    return sum;
+#else
+    float s0 = 0.0f, s1 = 0.0f;
+    size_t k = 0u;
+    for (; k + 2u <= n; k += 2u) {
+        s0 += a[k] * b[k];
+        s1 += a[k + 1u] * b[k + 1u];
+    }
+    float sum = s0 + s1;
+    if (k < n) sum += a[k] * b[k];
+    return sum;
+#endif
+}
+
+/* W2500-1504: Masked AVX2 loads for cols tail in matvec_f32 (with zero-init elision W2500-1509) */
+void wubu_gemv_masked_tail_f32(const float *W, const float *x, float *y,
+                                size_t rows, size_t cols, bool accumulate)
+{
+    if (!W || !x || !y || rows == 0u || cols == 0u) return;
+#if defined(__AVX2__) && defined(__FMA__)
+    size_t tail = cols & 7u;
+    int32_t m_arr[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (size_t i = 0; i < tail; i++) m_arr[i] = -1;
+    __m256i mask = _mm256_loadu_si256((const __m256i *)m_arr);
+    size_t full = cols - tail;
+
+    for (size_t r = 0; r < rows; r++) {
+        const float *wr = W + r * cols;
+        __m256 acc0 = _mm256_setzero_ps();
+        __m256 acc1 = _mm256_setzero_ps();
+        size_t k = 0u;
+        for (; k + 16u <= full; k += 16u) {
+            acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(wr + k),      _mm256_loadu_ps(x + k),      acc0);
+            acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(wr + k + 8u), _mm256_loadu_ps(x + k + 8u), acc1);
+        }
+        for (; k < full; k += 8u) {
+            acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(wr + k), _mm256_loadu_ps(x + k), acc0);
+        }
+        if (tail > 0u) {
+            __m256 wv = _mm256_maskload_ps(wr + full, mask);
+            __m256 xv = _mm256_maskload_ps(x  + full, mask);
+            acc0 = _mm256_fmadd_ps(wv, xv, acc0);
+        }
+        float val = wubu_hsum256_ps(_mm256_add_ps(acc0, acc1));
+        y[r] = accumulate ? (y[r] + val) : val;
+    }
+#else
+    for (size_t r = 0; r < rows; r++) {
+        float val = wubu_dot_dual_acc_f32(W + r * cols, x, cols);
+        y[r] = accumulate ? (y[r] + val) : val;
+    }
+#endif
+}
+
+/* W2500-1502: 12-row AVX2 FMA matvec kernel for d_model=128 */
+void wubu_gemv_12row_f32(const float *W, const float *x, float *y,
+                         size_t rows, size_t cols, bool accumulate)
+{
+    if (!W || !x || !y || rows == 0u || cols == 0u) return;
+    size_t r = 0u;
+#if defined(__AVX2__) && defined(__FMA__)
+    for (; r + 12u <= rows; r += 12u) {
+        __m256 a[12];
+        for (int i = 0; i < 12; i++) a[i] = _mm256_setzero_ps();
+        size_t k = 0u;
+        for (; k + 8u <= cols; k += 8u) {
+            __m256 xv = _mm256_loadu_ps(x + k);
+            for (int i = 0; i < 12; i++) {
+                a[i] = _mm256_fmadd_ps(_mm256_loadu_ps(W + (r + (size_t)i) * cols + k), xv, a[i]);
+            }
+        }
+        for (int i = 0; i < 12; i++) {
+            float sum = wubu_hsum256_ps(a[i]);
+            const float *wr = W + (r + (size_t)i) * cols;
+            for (size_t tk = k; tk < cols; tk++) sum += wr[tk] * x[tk];
+            y[r + (size_t)i] = accumulate ? (y[r + (size_t)i] + sum) : sum;
+        }
+    }
+#endif
+    if (r < rows) {
+        wubu_gemv_masked_tail_f32(W + r * cols, x, y + r, rows - r, cols, accumulate);
+    }
+}
+
+/* W2500-1503: 16-row AVX2 matvec kernel for lm_head V=256 */
+void wubu_gemv_16row_f32(const float *W, const float *x, float *y,
+                         size_t rows, size_t cols, bool accumulate)
+{
+    if (!W || !x || !y || rows == 0u || cols == 0u) return;
+    size_t r = 0u;
+#if defined(__AVX2__) && defined(__FMA__)
+    for (; r + 16u <= rows; r += 16u) {
+        /* Two 8-row passes over L1-resident x block keep all 16 YMM regs busy without spilling */
+        for (size_t half = 0u; half < 16u; half += 8u) {
+            __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+            __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+            __m256 a4 = _mm256_setzero_ps(), a5 = _mm256_setzero_ps();
+            __m256 a6 = _mm256_setzero_ps(), a7 = _mm256_setzero_ps();
+            const float *w0 = W + (r + half + 0u) * cols;
+            const float *w1 = W + (r + half + 1u) * cols;
+            const float *w2 = W + (r + half + 2u) * cols;
+            const float *w3 = W + (r + half + 3u) * cols;
+            const float *w4 = W + (r + half + 4u) * cols;
+            const float *w5 = W + (r + half + 5u) * cols;
+            const float *w6 = W + (r + half + 6u) * cols;
+            const float *w7 = W + (r + half + 7u) * cols;
+            size_t k = 0u;
+            for (; k + 8u <= cols; k += 8u) {
+                __m256 xv = _mm256_loadu_ps(x + k);
+                a0 = _mm256_fmadd_ps(_mm256_loadu_ps(w0 + k), xv, a0);
+                a1 = _mm256_fmadd_ps(_mm256_loadu_ps(w1 + k), xv, a1);
+                a2 = _mm256_fmadd_ps(_mm256_loadu_ps(w2 + k), xv, a2);
+                a3 = _mm256_fmadd_ps(_mm256_loadu_ps(w3 + k), xv, a3);
+                a4 = _mm256_fmadd_ps(_mm256_loadu_ps(w4 + k), xv, a4);
+                a5 = _mm256_fmadd_ps(_mm256_loadu_ps(w5 + k), xv, a5);
+                a6 = _mm256_fmadd_ps(_mm256_loadu_ps(w6 + k), xv, a6);
+                a7 = _mm256_fmadd_ps(_mm256_loadu_ps(w7 + k), xv, a7);
+            }
+            float sums[8] = {
+                wubu_hsum256_ps(a0), wubu_hsum256_ps(a1),
+                wubu_hsum256_ps(a2), wubu_hsum256_ps(a3),
+                wubu_hsum256_ps(a4), wubu_hsum256_ps(a5),
+                wubu_hsum256_ps(a6), wubu_hsum256_ps(a7)
+            };
+            const float *ws[8] = { w0, w1, w2, w3, w4, w5, w6, w7 };
+            for (int i = 0; i < 8; i++) {
+                for (size_t tk = k; tk < cols; tk++) sums[i] += ws[i][tk] * x[tk];
+                size_t ri = r + half + (size_t)i;
+                y[ri] = accumulate ? (y[ri] + sums[i]) : sums[i];
+            }
+        }
+    }
+#endif
+    if (r < rows) {
+        wubu_gemv_masked_tail_f32(W + r * cols, x, y + r, rows - r, cols, accumulate);
+    }
+}
+
+/* W2500-1518: K-blocked inner loop in matvec_f32 for L1 residency */
+void wubu_gemv_kblocked_f32(const float *W, const float *x, float *y,
+                            size_t rows, size_t cols, size_t k_block, bool accumulate)
+{
+    if (!W || !x || !y || rows == 0u || cols == 0u) return;
+    size_t kb = (k_block >= 16u) ? k_block : 128u;
+    if (!accumulate) memset(y, 0, rows * sizeof(float));
+    for (size_t k0 = 0u; k0 < cols; k0 += kb) {
+        size_t klen = (k0 + kb <= cols) ? kb : (cols - k0);
+        for (size_t r = 0u; r < rows; r++) {
+            y[r] += wubu_dot_dual_acc_f32(W + r * cols + k0, x + k0, klen);
+        }
+    }
+}
+
+/* W2500-1508 & W2500-1509: Fused bias epilogue + accumulate-aware zero-init elision */
+int wubu_tiled_gemm_bias(size_t M, size_t N, size_t K,
+                         const float *A, bool trans_a,
+                         const float *B, bool trans_b,
+                         const float *bias,
+                         float *C, bool accumulate,
+                         const WuBuTileConfig *cfg,
+                         WuBuTileStats *stats_out)
+{
+    int rc = wubu_tiled_gemm(M, N, K, A, trans_a, B, trans_b, C, accumulate, cfg, stats_out);
+    if (rc != 0) return rc;
+    if (bias) {
+        for (size_t i = 0; i < M; i++) {
+            float *ci = C + i * N;
+            for (size_t j = 0; j < N; j++) ci[j] += bias[j];
+        }
+    }
+    return 0;
+}

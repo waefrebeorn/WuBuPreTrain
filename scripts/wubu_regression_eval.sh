@@ -212,6 +212,25 @@ PYEOF
     gate_fail "Gate K: Wave 4C verification failed"
   fi
   rm -f "$SMOKE_W4_HIST" "$SMOKE_W4_SC" "$SMOKE_W4_VAL" /tmp/wubu_reg_k.out /tmp/wubu_reg_never.wubu
+  # Gate L: Wave 5C Multi-Basin Parquet Router, 2026 NIAH/RULER/Code-Math Scorecard, and Checkpoint Prune/Provenance
+  SMOKE_W5_SC="/tmp/wubu_reg_w5_sc.json"
+  SMOKE_W5_DIR="/tmp/wubu_reg_w5_prune"
+  rm -rf "$SMOKE_W5_SC" "$SMOKE_W5_DIR"
+  mkdir -p "$SMOKE_W5_DIR"
+  cp "$SMOKE_CKPT" "$SMOKE_W5_DIR/c1.wubu" && cp "$SMOKE_CKPT" "$SMOKE_W5_DIR/c2.wubu" && cp "$SMOKE_CKPT" "$SMOKE_W5_DIR/c3.wubu"
+  if python3 scripts/stream_parquet.py --basin-profile agi_mix --dry-run-mix 500 --seed 42 >/tmp/wubu_reg_l1.json 2>&1 &&
+     python3 -c "import json; d=json.load(open('/tmp/wubu_reg_l1.json')); assert len(d['counts'])==6 and sum(d['counts'].values())==500" &&
+     python3 scripts/eval_scorecard.py --self-test >/tmp/wubu_reg_l2.json 2>&1 &&
+     python3 scripts/eval_scorecard.py --checkpoint "$SMOKE_CKPT" --bin "$FAST_BIN" --offline --benchmarks long_context --n-samples 3 --niah-probe-bytes 256 --out "$SMOKE_W5_SC" >/tmp/wubu_reg_l3.out 2>&1 &&
+     python3 -c "import json; d=json.load(open('$SMOKE_W5_SC')); assert set(d['benchmarks'].keys())=={'niah_single','niah_multi','ruler_reasoning','longbench_code_math'} and d['tokenizer_hygiene']['bytes_per_token']==1.0" &&
+     python3 scripts/wubu_ckpt_tool.py inspect "$SMOKE_CKPT" --json | python3 -c "import json,sys; kv=json.load(sys.stdin)['kv']; assert kv['format_rev']==1 and kv['endian']==16909060 and 'crc32c_tensors' in kv and 'build_id' in kv" &&
+     python3 scripts/wubu_ckpt_tool.py prune --dir "$SMOKE_W5_DIR" --keep 2 --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert len(d['kept'])==2 and len(d['removed'])==1"; then
+    gate_pass "Gate L: Wave 5C Multi-Basin Router, 2026 NIAH/RULER/Code-Math Scorecard, Provenance KVs & Prune verified"
+  else
+    cat /tmp/wubu_reg_l1.json /tmp/wubu_reg_l2.json /tmp/wubu_reg_l3.out >&2 2>/dev/null || true
+    gate_fail "Gate L: Wave 5C verification failed"
+  fi
+  rm -rf "$SMOKE_W5_SC" "$SMOKE_W5_DIR" /tmp/wubu_reg_l1.json /tmp/wubu_reg_l2.json /tmp/wubu_reg_l3.out
   rm -f "$SMOKE_TXT" "$SMOKE_CKPT" /tmp/wubu_reg_smoke.out
 else
   tail -n 20 /tmp/wubu_reg_vfast.out >&2

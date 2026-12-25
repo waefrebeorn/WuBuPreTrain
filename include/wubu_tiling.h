@@ -100,4 +100,23 @@ void wubu_gemv_f32_simd(const float *W, const float *x, float *y,
 /* Runtime __builtin_cpu_supports AVX-512F check combined with OS XCR0 (W2500-1574). */
 bool wubu_simd_runtime_avx512f(void);
 
+
+/* Wave 5B CPU SIMD C11 speed kernels (W2500-1502, 1503, 1504, 1508, 1509, 1513, 1516, 1518) */
+float wubu_dot_dual_acc_f32(const float *a, const float *b, size_t n);
+void  wubu_gemv_12row_f32(const float *W, const float *x, float *y,
+                          size_t rows, size_t cols, bool accumulate);
+void  wubu_gemv_16row_f32(const float *W, const float *x, float *y,
+                          size_t rows, size_t cols, bool accumulate);
+void  wubu_gemv_masked_tail_f32(const float *W, const float *x, float *y,
+                                size_t rows, size_t cols, bool accumulate);
+void  wubu_gemv_kblocked_f32(const float *W, const float *x, float *y,
+                             size_t rows, size_t cols, size_t k_block, bool accumulate);
+int   wubu_tiled_gemm_bias(size_t M, size_t N, size_t K,
+                           const float *A, bool trans_a,
+                           const float *B, bool trans_b,
+                           const float *bias,
+                           float *C, bool accumulate,
+                           const WuBuTileConfig *cfg,
+                           WuBuTileStats *stats_out);
+
 #endif /* WUBU_TILING_H */

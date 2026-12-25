@@ -33,6 +33,13 @@ DEFAULT_BENCHMARKS = (
     "gsm8k",
     "humaneval",
 )
+LONG_CONTEXT_BENCHMARKS = (
+    "niah_single",
+    "niah_multi",
+    "ruler_reasoning",
+    "longbench_code_math",
+)
+ALL_BENCHMARKS = DEFAULT_BENCHMARKS + LONG_CONTEXT_BENCHMARKS
 REFERENCE_MODELS = (
     "Qwen2.5-0.5B",
     "Qwen3-0.6B",
@@ -480,6 +487,14 @@ def _load_live_items(name, n_samples, timeout):
             timeout,
             _convert_humaneval_row,
         )
+    if name == "niah_single":
+        return _offline_niah_single_items()
+    if name == "niah_multi":
+        return _offline_niah_multi_items()
+    if name == "ruler_reasoning":
+        return _offline_ruler_reasoning_items()
+    if name == "longbench_code_math":
+        return _offline_longbench_code_math_items()
     raise ValueError("unknown benchmark %s" % name)
 
 
@@ -564,6 +579,119 @@ def _offline_humaneval_rows():
     ]
 
 
+
+def _make_haystack_text(target_bytes, seed):
+    rng = random.Random(seed)
+    sentences = [
+        "Hyperbolic manifolds embed hierarchical trees with exponentially lower distortion.",
+        "Streaming Parquet basins deliver continuous multilingual and scientific text.",
+        "Curvature-aware attention routes signals across nested Poincare balls.",
+        "Deterministic evaluation windows keep regression gates reproducible across runs.",
+        "Modular checkpoints preserve tensor shapes, hashes, and optimizer provenance.",
+    ]
+    parts = []
+    size = 0
+    while size < target_bytes:
+        s = sentences[rng.randrange(len(sentences))]
+        parts.append(s)
+        size += len(s) + 1
+    return " ".join(parts)[:target_bytes]
+
+
+def _offline_niah_single_items(probe_bytes=512, depths=(0.1, 0.5, 0.9)):
+    needles = [
+        ("ALPHA-7391", "BETA-2048", "GAMMA-5519", "DELTA-9920"),
+        ("ORION-4102", "LYRA-8831", "DRACO-1190", "VEGA-6642"),
+        ("KESTREL-308", "FALCON-912", "OSPREY-445", "MERLIN-771"),
+    ]
+    items = []
+    for idx, (gold_code, d1, d2, d3) in enumerate(needles):
+        depth = depths[idx % len(depths)]
+        hay = _make_haystack_text(max(128, int(probe_bytes)), 1000 + idx)
+        pos = max(0, min(len(hay), int(len(hay) * depth)))
+        needle = " [PASSKEY: The secret launch code for sector %d is %s.] " % (idx + 1, gold_code)
+        doc = hay[:pos] + needle + hay[pos:]
+        prompt = doc + "\nQuestion: What is the secret launch code for sector %d?\nAnswer:" % (idx + 1)
+        items.append(_mc_item(prompt, [gold_code, d1, d2, d3], 0))
+    return items
+
+
+def _offline_niah_multi_items(probe_bytes=512, n_needles=4):
+    k = max(2, min(8, int(n_needles)))
+    items = []
+    for trial in range(3):
+        rng = random.Random(2000 + trial)
+        hay = _make_haystack_text(max(160, int(probe_bytes)), 2100 + trial)
+        vals = [rng.randint(10, 49) for _ in range(k)]
+        total = sum(vals)
+        chunks = []
+        seg = max(1, len(hay) // (k + 1))
+        for i, v in enumerate(vals):
+            chunks.append(hay[i * seg:(i + 1) * seg])
+            chunks.append(" [NEEDLE %d: key_%d = %d] " % (i + 1, i + 1, v))
+        chunks.append(hay[k * seg:])
+        doc = "".join(chunks)
+        prompt = doc + "\nQuestion: What is the sum of all %d needle key values?\nAnswer:" % k
+        choices, gold_idx = _numeric_distractor_choices(total, trial)
+        items.append(_mc_item(prompt, choices, gold_idx))
+    return items
+
+
+def _offline_ruler_reasoning_items(probe_bytes=512):
+    # RULER-style multi-hop variable tracking & aggregation over distractor context
+    cases = [
+        ([("x0", 14), ("x1", "x0 + 9"), ("x2", "x1 * 2")], 46),
+        ([("a0", 25), ("a1", "a0 - 7"), ("a2", "a1 + 12")], 30),
+        ([("v0", 8), ("v1", "v0 * 3"), ("v2", "v1 - 5")], 19),
+        ([("m0", 11), ("m1", "m0 + 13"), ("m2", "m1 // 2")], 12),
+    ]
+    items = []
+    for idx, (hops, ans) in enumerate(cases):
+        hay = _make_haystack_text(max(128, int(probe_bytes)), 3000 + idx)
+        seg = max(1, len(hay) // (len(hops) + 1))
+        parts = []
+        for i, (var, expr) in enumerate(hops):
+            parts.append(hay[i * seg:(i + 1) * seg])
+            parts.append(" SET %s = %s; " % (var, expr))
+        parts.append(hay[len(hops) * seg:])
+        prompt = "".join(parts) + "\nQuestion: After evaluating all assignments, what is the final value of %s?\nAnswer:" % hops[-1][0]
+        choices, gold_idx = _numeric_distractor_choices(ans, idx + 10)
+        items.append(_mc_item(prompt, choices, gold_idx))
+    return items
+
+
+def _offline_longbench_code_math_items(probe_bytes=512):
+    # Long-context code comprehension + multi-step math synthesis
+    cases = [
+        (
+            "def ball_norm2(xs):\n    return sum(x * x for x in xs)\n# Evaluate ball_norm2([0.5, 0.5, 0.5])",
+            ["0.75", "1.50", "0.25", "1.00"],
+            0,
+        ),
+        (
+            "def basin_steps(tokens, batch, ctx):\n    return tokens // (batch * ctx)\n# Evaluate basin_steps(4096, 8, 64)",
+            ["8", "16", "4", "32"],
+            0,
+        ),
+        (
+            "A model processes 3 basins: 40% web, 35% code, 25% math over 2000 steps. How many math steps?",
+            ["500", "700", "800", "250"],
+            0,
+        ),
+        (
+            "def fnv_mix(a, b):\n    return (a ^ b) + 1\n# Evaluate fnv_mix(6, 3)",
+            ["6", "5", "9", "4"],
+            0,
+        ),
+    ]
+    items = []
+    for idx, (snippet, choices, gold) in enumerate(cases):
+        hay = _make_haystack_text(max(128, int(probe_bytes)), 4000 + idx)
+        prompt = hay[:len(hay) // 2] + "\n" + snippet + "\n" + hay[len(hay) // 2:] + "\nAnswer:"
+        items.append(_mc_item(prompt, choices, gold))
+    return items
+
+
 def _offline_items(name):
     if name in _offline_mc_rows():
         rows = _offline_mc_rows()[name]
@@ -590,7 +718,15 @@ def _offline_items(name):
     raise ValueError("unknown benchmark %s" % name)
 
 
-def _load_items(name, n_samples, timeout, offline):
+def _load_items(name, n_samples, timeout, offline, niah_probe_bytes=512, niah_depths=(0.1, 0.5, 0.9), niah_needles=4):
+    if name == "niah_single":
+        return _offline_niah_single_items(probe_bytes=niah_probe_bytes, depths=niah_depths)[:n_samples], "synthetic_2026"
+    if name == "niah_multi":
+        return _offline_niah_multi_items(probe_bytes=niah_probe_bytes, n_needles=niah_needles)[:n_samples], "synthetic_2026"
+    if name == "ruler_reasoning":
+        return _offline_ruler_reasoning_items(probe_bytes=niah_probe_bytes)[:n_samples], "synthetic_2026"
+    if name == "longbench_code_math":
+        return _offline_longbench_code_math_items(probe_bytes=niah_probe_bytes)[:n_samples], "synthetic_2026"
     if offline:
         return _offline_items(name)[:n_samples], "offline_probe"
     try:
@@ -1005,7 +1141,7 @@ def _parse_args(argv=None):
     parser = argparse.ArgumentParser(
         description="Score a WuBu checkpoint on live and offline probes."
     )
-    parser.add_argument("--checkpoint", required=True)
+    parser.add_argument("--checkpoint", default="")
     parser.add_argument("--bin", default="./wubu_fast")
     parser.add_argument("--n-samples", type=_positive_int, default=50)
     parser.add_argument("--benchmarks", default="all")
@@ -1029,6 +1165,24 @@ def _parse_args(argv=None):
                         help="W2500-2394: Max allowed relative BPC increase per domain vs prev scorecard (0 disables)")
     parser.add_argument("--check-contamination", default=None, metavar="TRAIN:VAL",
                         help="W2500-2467: Check 13-gram train/val contamination overlap fraction")
+    parser.add_argument("--niah-ctx-bytes", type=int, default=1048576,
+                        help="Target 2026 long-context standard in bytes (default 1M)")
+    parser.add_argument("--niah-probe-bytes", type=int, default=512,
+                        help="Active haystack bytes per probe item for fast eval/CI")
+    parser.add_argument("--niah-depths", default="0.1,0.5,0.9",
+                        help="Comma-separated needle placement depths (0..1)")
+    parser.add_argument("--niah-needles", type=int, default=4,
+                        help="Number of needles for niah_multi suite (2..8)")
+    parser.add_argument("--max-output-budget", type=int, default=524288,
+                        help="Target 2026 max output length standard (default 512K)")
+    parser.add_argument("--min-niah-acc", type=float, default=None,
+                        help="Optional minimum accuracy gate (%) for niah_single/niah_multi")
+    parser.add_argument("--min-ruler-acc", type=float, default=None,
+                        help="Optional minimum accuracy gate (%) for ruler_reasoning")
+    parser.add_argument("--min-code-math-acc", type=float, default=None,
+                        help="Optional minimum accuracy gate (%) for longbench_code_math")
+    parser.add_argument("--self-test", action="store_true",
+                        help="Run offline self-test of 2026 NIAH/RULER/Code-Math suites and gates")
     parser.add_argument("--max-contamination", type=float, default=0.05,
                         help="W2500-2467: Max allowed 13-gram overlap ratio before failing")
     return parser.parse_args(argv)
@@ -1086,15 +1240,73 @@ def _selected_benchmarks(value):
     requested = [part.strip() for part in value.split(",") if part.strip()]
     if not requested or "all" in requested:
         return list(DEFAULT_BENCHMARKS)
-    unknown = [name for name in requested if name not in DEFAULT_BENCHMARKS]
+    if "all_2026" in requested:
+        return list(ALL_BENCHMARKS)
+    expanded = []
+    for part in requested:
+        if part == "long_context":
+            expanded.extend(LONG_CONTEXT_BENCHMARKS)
+        else:
+            expanded.append(part)
+    unknown = [name for name in expanded if name not in ALL_BENCHMARKS]
     if unknown:
         raise ValueError("unknown benchmark(s): %s" % ", ".join(unknown))
-    requested_set = set(requested)
-    return [name for name in DEFAULT_BENCHMARKS if name in requested_set]
+    requested_set = set(expanded)
+    return [name for name in ALL_BENCHMARKS if name in requested_set]
+
+
+def _evaluate_long_context_gates(metrics, min_niah=None, min_ruler=None, min_code_math=None):
+    gate = {"passed": True, "failures": []}
+    if min_niah is not None:
+        for k in ("niah_single", "niah_multi"):
+            if k in metrics and metrics[k]["acc_norm"] < min_niah:
+                gate["passed"] = False
+                gate["failures"].append("%s %.2f%% < %.2f%%" % (k, metrics[k]["acc_norm"], min_niah))
+    if min_ruler is not None and "ruler_reasoning" in metrics:
+        if metrics["ruler_reasoning"]["acc_norm"] < min_ruler:
+            gate["passed"] = False
+            gate["failures"].append("ruler_reasoning %.2f%% < %.2f%%" % (metrics["ruler_reasoning"]["acc_norm"], min_ruler))
+    if min_code_math is not None and "longbench_code_math" in metrics:
+        if metrics["longbench_code_math"]["acc_norm"] < min_code_math:
+            gate["passed"] = False
+            gate["failures"].append("longbench_code_math %.2f%% < %.2f%%" % (metrics["longbench_code_math"]["acc_norm"], min_code_math))
+    return gate
+
+
+def _run_self_test():
+    n1 = _offline_niah_single_items(probe_bytes=256, depths=(0.1, 0.5, 0.9))
+    n2 = _offline_niah_multi_items(probe_bytes=256, n_needles=4)
+    rr = _offline_ruler_reasoning_items(probe_bytes=256)
+    cm = _offline_longbench_code_math_items(probe_bytes=256)
+    assert len(n1) == 3 and all("PASSKEY" in x["prompt"] for x in n1)
+    assert len(n2) == 3 and all("NEEDLE 4:" in x["prompt"] for x in n2)
+    assert len(rr) == 4 and all("SET " in x["prompt"] for x in rr)
+    assert len(cm) == 4 and all(len(x["choices"]) == 4 for x in cm)
+    assert _selected_benchmarks("long_context") == list(LONG_CONTEXT_BENCHMARKS)
+    assert len(_selected_benchmarks("all_2026")) == 11
+    lo, hi, hw = _wilson_ci95(75.0, 20)
+    assert 0.0 <= lo < 75.0 < hi <= 100.0 and hw > 0.0
+    g_pass = _evaluate_long_context_gates({"niah_single": {"acc_norm": 80.0}}, min_niah=70.0)
+    g_fail = _evaluate_long_context_gates({"niah_single": {"acc_norm": 50.0}}, min_niah=70.0)
+    assert g_pass["passed"] and not g_fail["passed"]
+    print(json.dumps({
+        "self_test": "PASS",
+        "niah_single_items": len(n1),
+        "niah_multi_items": len(n2),
+        "ruler_reasoning_items": len(rr),
+        "longbench_code_math_items": len(cm),
+        "tokenizer_hygiene": {"vocab_size": 256, "bytes_per_token": 1.0},
+    }, sort_keys=True))
+    return 0
 
 
 def main(argv=None):
     args = _parse_args(argv)
+    if args.self_test:
+        return _run_self_test()
+    if not args.checkpoint:
+        sys.stderr.write("[scorecard] --checkpoint is required unless --self-test is set\n")
+        return 2
     try:
         benchmark_names = _selected_benchmarks(args.benchmarks)
     except ValueError as exc:
@@ -1186,6 +1398,18 @@ def main(argv=None):
         "budget_gate": budget_gate,
         "domain_regression_gate": domain_reg_gate,
         "contamination": contamination,
+        "tokenizer_hygiene": {
+            "vocab_size": 256,
+            "bytes_per_token": 1.0,
+            "target_ctx_bytes": args.niah_ctx_bytes,
+            "max_output_budget": args.max_output_budget,
+        },
+        "long_context_gate": _evaluate_long_context_gates(
+            metrics,
+            min_niah=args.min_niah_acc,
+            min_ruler=args.min_ruler_acc,
+            min_code_math=args.min_code_math_acc,
+        ),
         "reference_baselines": REFERENCE_BASELINES,
         "reference_sources": REFERENCE_SOURCES,
     }
@@ -1223,6 +1447,10 @@ def main(argv=None):
         sys.stderr.write("[scorecard] CONTAMINATION FAIL: 13-gram overlap %.4f > %.4f\n" % (
             contamination["overlap_ratio"], args.max_contamination
         ))
+        return 3
+    if not scorecard["long_context_gate"]["passed"]:
+        for msg in scorecard["long_context_gate"]["failures"]:
+            sys.stderr.write("[scorecard] LONG-CONTEXT GATE FAIL: %s\n" % msg)
         return 3
     return 0
 

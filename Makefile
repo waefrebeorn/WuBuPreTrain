@@ -17,6 +17,7 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_bench.c \
         src/wubu_ball_attn.c \
         src/wubu_omni.c \
+        src/wubu_kvfs.c \
         src/wubu_model.c
 
 OBJ_STD  := $(patsubst %.c,obj/std/%.o,$(SRCS))

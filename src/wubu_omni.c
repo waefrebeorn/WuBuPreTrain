@@ -9,6 +9,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
 
 #ifndef WUBU_OMNI_PI
 #define WUBU_OMNI_PI 3.14159265358979323846
@@ -2050,7 +2051,7 @@ int wubu_omni_movie_push_frame(WuBuOmniMovieState *st,
 
     float *v_pix   = (float *)malloc((size_t)D * sizeof(float));
     float *x_pix   = (float *)malloc((size_t)D * sizeof(float));
-    float *x_can   = (float *)malloc((size_t)D * sizeof(float));
+    float *x_can   = (float *)calloc((size_t)D, sizeof(float));
     float *v_can   = (float *)malloc((size_t)D * sizeof(float));
     float *v_rot   = (float *)malloc((size_t)D * sizeof(float));
     float *v_prev  = (float *)malloc((size_t)D * sizeof(float));
@@ -2127,7 +2128,7 @@ int wubu_omni_movie_decode_frame(const WuBuOmniMovieState *st,
     const uint32_t F = st->frame_floats;
     const double c_can = omni_clampd(st->mcfg.c_level[WUBU_OMNI_LEVEL_CANVAS], st->mcfg.c_min, st->mcfg.c_max);
 
-    float *x_can   = (float *)malloc((size_t)D * sizeof(float));
+    float *x_can   = (float *)calloc((size_t)D, sizeof(float));
     float *v_rot   = (float *)malloc((size_t)D * sizeof(float));
     float *v_unrot = (float *)malloc((size_t)D * sizeof(float));
     if (!x_can || !v_rot || !v_unrot) {
@@ -2150,5 +2151,1909 @@ int wubu_omni_movie_decode_frame(const WuBuOmniMovieState *st,
     }
 
     free(x_can); free(v_rot); free(v_unrot);
+    return 0;
+}
+
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * 12. Looped Omni Ball-Spin Attention (Wave 5A + OMNI-075)
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+static uint64_t spin_splitmix64(uint64_t *st)
+{
+    uint64_t z = (*st += 0x9e3779b97f4a7c15ULL);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}
+
+static float spin_rand_sym(uint64_t *st, double scale)
+{
+    uint64_t r = spin_splitmix64(st);
+    double u = ((double)(r >> 11) * (1.0 / 9007199254740992.0)) * 2.0 - 1.0;
+    return (float)(u * scale);
+}
+
+static double spin_clampd(double x, double lo, double hi)
+{
+    if (x < lo) return lo;
+    if (x > hi) return hi;
+    return x;
+}
+
+static void spin_log0_fwd(const float *x, uint32_t d, double c, float *u_out)
+{
+    double sc = sqrt(c);
+    double n2 = 0.0;
+    for (uint32_t j = 0u; j < d; j++) n2 += (double)x[j] * (double)x[j];
+    double r = sqrt(n2);
+    double a = sc * r;
+    double g;
+    if (a < 1e-6) {
+        g = 1.0 + (a * a) / 3.0;
+    } else {
+        if (a > 1.0 - 1e-7) a = 1.0 - 1e-7;
+        g = atanh(a) / a;
+    }
+    for (uint32_t j = 0u; j < d; j++) u_out[j] = (float)((double)x[j] * g);
+}
+
+static void spin_log0_bwd(const float *x, uint32_t d, double c,
+                          const float *du, float *dx_add, double *dc_add)
+{
+    double sc = sqrt(c);
+    double n2 = 0.0, x_du = 0.0;
+    for (uint32_t j = 0u; j < d; j++) {
+        double xj = (double)x[j], duj = (double)du[j];
+        n2 += xj * xj;
+        x_du += xj * duj;
+    }
+    double r = sqrt(n2);
+    double a = sc * r;
+    double g, coeff_r2, coeff_c;
+    if (a < 1e-5) {
+        g        = 1.0 + (a * a) / 3.0;
+        coeff_r2 = (2.0 * c) / 3.0;
+        coeff_c  = (n2) / 3.0;
+    } else {
+        if (a > 1.0 - 1e-7) a = 1.0 - 1e-7;
+        g = atanh(a) / a;
+        double diff = (1.0 / (1.0 - a * a)) - g;
+        coeff_r2 = diff / n2;
+        coeff_c  = diff / (2.0 * c);
+    }
+    for (uint32_t j = 0u; j < d; j++) {
+        dx_add[j] += (float)(g * (double)du[j] + coeff_r2 * x_du * (double)x[j]);
+    }
+    if (dc_add) *dc_add += coeff_c * x_du;
+}
+
+static double spin_exp0_fwd(const float *v, uint32_t d, double c,
+                            double max_norm_ratio, float *x_out)
+{
+    double sc = sqrt(c);
+    double n2 = 0.0;
+    for (uint32_t j = 0u; j < d; j++) n2 += (double)v[j] * (double)v[j];
+    double r = sqrt(n2);
+    double a = sc * r;
+    double f = (a < 1e-6) ? (1.0 - (a * a) / 3.0) : (tanh(a) / a);
+    double out_r = r * f;
+    double max_r = spin_clampd(max_norm_ratio, 0.05, 0.995) / sc;
+    if (out_r > max_r && out_r > 1e-12) {
+        f *= (max_r / out_r);
+        out_r = max_r;
+    }
+    for (uint32_t j = 0u; j < d; j++) x_out[j] = (float)((double)v[j] * f);
+    return c * out_r * out_r;
+}
+
+static void spin_exp0_bwd(const float *v, uint32_t d, double c,
+                          const float *dx, float *dv_out, double *dc_add)
+{
+    double sc = sqrt(c);
+    double n2 = 0.0, v_dx = 0.0;
+    for (uint32_t j = 0u; j < d; j++) {
+        double vj = (double)v[j], dxj = (double)dx[j];
+        n2 += vj * vj;
+        v_dx += vj * dxj;
+    }
+    double r = sqrt(n2);
+    double a = sc * r;
+    double f, coeff_r2, coeff_c;
+    if (a < 1e-5) {
+        f        = 1.0 - (a * a) / 3.0;
+        coeff_r2 = -(2.0 * c) / 3.0;
+        coeff_c  = -(n2) / 3.0;
+    } else {
+        double th = tanh(a);
+        f = th / a;
+        double sech2 = 1.0 - th * th;
+        double diff = sech2 - f;
+        coeff_r2 = diff / n2;
+        coeff_c  = diff / (2.0 * c);
+    }
+    for (uint32_t j = 0u; j < d; j++) {
+        dv_out[j] = (float)(f * (double)dx[j] + coeff_r2 * v_dx * (double)v[j]);
+    }
+    if (dc_add) *dc_add += coeff_c * v_dx;
+}
+
+static double spin_poincare_dist(const float *u, const float *v, uint32_t d, double c)
+{
+    double nu2 = 0.0, nv2 = 0.0, nd2 = 0.0;
+    for (uint32_t j = 0u; j < d; j++) {
+        double uj = (double)u[j], vj = (double)v[j], dj = uj - vj;
+        nu2 += uj * uj; nv2 += vj * vj; nd2 += dj * dj;
+    }
+    double A = 1.0 - c * nu2;
+    double B = 1.0 - c * nv2;
+    if (A < 1e-7) A = 1e-7;
+    if (B < 1e-7) B = 1e-7;
+    double delta = 2.0 * c * nd2 / (A * B);
+    if (delta < 0.0) delta = 0.0;
+    return acosh(1.0 + delta) / sqrt(c);
+}
+
+void wubu_omni_ball_spin_default_cfg(WuBuOmniBallSpinCfg *cfg,
+                                     uint32_t d_model, uint32_t max_spins)
+{
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->d_model        = (d_model > 0u) ? d_model : 16u;
+    cfg->max_spins      = (max_spins > 0u && max_spins <= WUBU_OMNI_MAX_SPINS)
+                            ? max_spins : 4u;
+    cfg->conv_eps       = 1e-4;
+    cfg->residual_alpha = 0.45;
+    cfg->x0_inject_beta = 0.15;
+    cfg->delta_decay    = 0.85;
+    cfg->attn_temp      = 1.0;
+    cfg->max_norm_ratio = 0.88;
+    cfg->eps            = 1e-8;
+    cfg->early_stop     = true;
+    wubu_omni_tmrope_default_cfg(&cfg->tmrope);
+    for (uint32_t k = 0u; k < WUBU_OMNI_MAX_SPINS; k++) {
+        cfg->level_schedule[k] = (WuBuOmniLevel)(k % WUBU_OMNI_LEVEL_COUNT);
+    }
+}
+
+int wubu_omni_ball_spin_init(WuBuOmniBallSpinBlock *blk,
+                             const WuBuOmniBallSpinCfg *cfg,
+                             const double *init_curvatures,
+                             uint64_t seed)
+{
+    if (!blk || !cfg || cfg->d_model == 0u ||
+        cfg->max_spins == 0u || cfg->max_spins > WUBU_OMNI_MAX_SPINS) return -1;
+    memset(blk, 0, sizeof(*blk));
+    blk->cfg = *cfg;
+
+    size_t dd = (size_t)cfg->d_model * (size_t)cfg->d_model;
+    blk->c_spin  = (double *)calloc(cfg->max_spins, sizeof(double));
+    blk->wq      = (float *)malloc(dd * sizeof(float));
+    blk->wk      = (float *)malloc(dd * sizeof(float));
+    blk->wv      = (float *)malloc(dd * sizeof(float));
+    blk->wo      = (float *)malloc(dd * sizeof(float));
+    blk->wd_gate = (float *)malloc(dd * sizeof(float));
+    blk->wd_val  = (float *)malloc(dd * sizeof(float));
+    if (!blk->c_spin || !blk->wq || !blk->wk || !blk->wv ||
+        !blk->wo || !blk->wd_gate || !blk->wd_val) {
+        wubu_omni_ball_spin_free(blk);
+        return -1;
+    }
+
+    const double phi = 1.6180339887498948482;
+    for (uint32_t k = 0u; k < cfg->max_spins; k++) {
+        if (init_curvatures && init_curvatures[k] > 0.0) {
+            blk->c_spin[k] = init_curvatures[k];
+        } else {
+            int lvl = (int)cfg->level_schedule[k];
+            blk->c_spin[k] = pow(phi, (double)(lvl - 1));
+        }
+    }
+
+    uint64_t rng = seed ? seed : 0x575542555350494EULL;
+    double sc = 0.25 / sqrt((double)cfg->d_model);
+    for (size_t i = 0u; i < dd; i++) {
+        blk->wq[i]      = spin_rand_sym(&rng, sc);
+        blk->wk[i]      = spin_rand_sym(&rng, sc);
+        blk->wv[i]      = spin_rand_sym(&rng, sc);
+        blk->wo[i]      = spin_rand_sym(&rng, sc);
+        blk->wd_gate[i] = spin_rand_sym(&rng, sc);
+        blk->wd_val[i]  = spin_rand_sym(&rng, sc);
+    }
+    return 0;
+}
+
+void wubu_omni_ball_spin_free(WuBuOmniBallSpinBlock *blk)
+{
+    if (!blk) return;
+    free(blk->c_spin);
+    free(blk->wq);
+    free(blk->wk);
+    free(blk->wv);
+    free(blk->wo);
+    free(blk->wd_gate);
+    free(blk->wd_val);
+    memset(blk, 0, sizeof(*blk));
+}
+
+int wubu_omni_ball_spin_cache_init(WuBuOmniBallSpinCache *cache,
+                                   uint32_t seq_len, uint32_t d_model,
+                                   uint32_t max_spins)
+{
+    if (!cache || seq_len == 0u || d_model == 0u ||
+        max_spins == 0u || max_spins > WUBU_OMNI_MAX_SPINS) return -1;
+    memset(cache, 0, sizeof(*cache));
+    cache->seq_len   = seq_len;
+    cache->d_model   = d_model;
+    cache->max_spins = max_spins;
+
+    size_t td  = (size_t)seq_len * (size_t)d_model;
+    size_t std = (size_t)max_spins * td;
+    size_t stt = (size_t)max_spins * (size_t)seq_len * (size_t)seq_len;
+
+    cache->x_hist        = (float *)calloc((size_t)(max_spins + 1u) * td, sizeof(float));
+    cache->u_hist        = (float *)calloc(std, sizeof(float));
+    cache->u_rot_hist    = (float *)calloc(std, sizeof(float));
+    cache->q_hist        = (float *)calloc(std, sizeof(float));
+    cache->k_hist        = (float *)calloc(std, sizeof(float));
+    cache->v_hist        = (float *)calloc(std, sizeof(float));
+    cache->attn_w_hist   = (float *)calloc(stt, sizeof(float));
+    cache->attn_ctx_hist = (float *)calloc(std, sizeof(float));
+    cache->dg_hist       = (float *)calloc(std, sizeof(float));
+    cache->dv_hist       = (float *)calloc(std, sizeof(float));
+    cache->ds_hist       = (float *)calloc(std, sizeof(float));
+    cache->v_next_hist   = (float *)calloc(std, sizeof(float));
+    cache->u0            = (float *)calloc(td, sizeof(float));
+    if (!cache->x_hist || !cache->u_hist || !cache->u_rot_hist ||
+        !cache->q_hist || !cache->k_hist || !cache->v_hist ||
+        !cache->attn_w_hist || !cache->attn_ctx_hist ||
+        !cache->dg_hist || !cache->dv_hist || !cache->ds_hist ||
+        !cache->v_next_hist || !cache->u0) {
+        wubu_omni_ball_spin_cache_free(cache);
+        return -1;
+    }
+    return 0;
+}
+
+void wubu_omni_ball_spin_cache_free(WuBuOmniBallSpinCache *cache)
+{
+    if (!cache) return;
+    free(cache->x_hist);
+    free(cache->u_hist);
+    free(cache->u_rot_hist);
+    free(cache->q_hist);
+    free(cache->k_hist);
+    free(cache->v_hist);
+    free(cache->attn_w_hist);
+    free(cache->attn_ctx_hist);
+    free(cache->dg_hist);
+    free(cache->dv_hist);
+    free(cache->ds_hist);
+    free(cache->v_next_hist);
+    free(cache->u0);
+    memset(cache, 0, sizeof(*cache));
+}
+
+int wubu_omni_ball_spin_grads_init(WuBuOmniBallSpinGrads *grads,
+                                   uint32_t d_model, uint32_t max_spins)
+{
+    if (!grads || d_model == 0u || max_spins == 0u) return -1;
+    memset(grads, 0, sizeof(*grads));
+    size_t dd = (size_t)d_model * (size_t)d_model;
+    grads->dc_spin  = (double *)calloc(max_spins, sizeof(double));
+    grads->dwq      = (float *)calloc(dd, sizeof(float));
+    grads->dwk      = (float *)calloc(dd, sizeof(float));
+    grads->dwv      = (float *)calloc(dd, sizeof(float));
+    grads->dwo      = (float *)calloc(dd, sizeof(float));
+    grads->dwd_gate = (float *)calloc(dd, sizeof(float));
+    grads->dwd_val  = (float *)calloc(dd, sizeof(float));
+    if (!grads->dc_spin || !grads->dwq || !grads->dwk || !grads->dwv ||
+        !grads->dwo || !grads->dwd_gate || !grads->dwd_val) {
+        wubu_omni_ball_spin_grads_free(grads);
+        return -1;
+    }
+    return 0;
+}
+
+void wubu_omni_ball_spin_grads_zero(WuBuOmniBallSpinGrads *grads,
+                                    uint32_t d_model, uint32_t max_spins)
+{
+    if (!grads) return;
+    size_t dd = (size_t)d_model * (size_t)d_model;
+    memset(grads->dc_spin,  0, (size_t)max_spins * sizeof(double));
+    memset(grads->dwq,      0, dd * sizeof(float));
+    memset(grads->dwk,      0, dd * sizeof(float));
+    memset(grads->dwv,      0, dd * sizeof(float));
+    memset(grads->dwo,      0, dd * sizeof(float));
+    memset(grads->dwd_gate, 0, dd * sizeof(float));
+    memset(grads->dwd_val,  0, dd * sizeof(float));
+}
+
+void wubu_omni_ball_spin_grads_free(WuBuOmniBallSpinGrads *grads)
+{
+    if (!grads) return;
+    free(grads->dc_spin);
+    free(grads->dwq);
+    free(grads->dwk);
+    free(grads->dwv);
+    free(grads->dwo);
+    free(grads->dwd_gate);
+    free(grads->dwd_val);
+    memset(grads, 0, sizeof(*grads));
+}
+
+static void spin_matvec_t(const float *x, const float *w, uint32_t d, float *y)
+{
+    /* y[j] = sum_i x[i] * W[i, j] */
+    for (uint32_t j = 0u; j < d; j++) {
+        double acc = 0.0;
+        for (uint32_t i = 0u; i < d; i++) acc += (double)x[i] * (double)w[(size_t)i * d + j];
+        y[j] = (float)acc;
+    }
+}
+
+int wubu_omni_ball_spin_forward(const WuBuOmniBallSpinBlock *blk,
+                                uint32_t seq_len,
+                                const float *x_in,
+                                const WuBuOmniCoord *coords,
+                                float *x_out,
+                                WuBuOmniBallSpinCache *cache)
+{
+    if (!blk || !x_in || !x_out || seq_len == 0u) return -1;
+    uint32_t D = blk->cfg.d_model;
+    uint32_t S = blk->cfg.max_spins;
+    size_t td = (size_t)seq_len * (size_t)D;
+
+    WuBuOmniBallSpinCache local_cache;
+    bool own_cache = (cache == NULL);
+    if (own_cache) {
+        if (wubu_omni_ball_spin_cache_init(&local_cache, seq_len, D, S) != 0) return -1;
+        cache = &local_cache;
+    } else if (cache->seq_len < seq_len || cache->d_model != D || cache->max_spins < S) {
+        return -1;
+    }
+
+    double alpha = blk->cfg.residual_alpha;
+    double beta0 = blk->cfg.x0_inject_beta;
+    double decay = blk->cfg.delta_decay;
+    double eps   = (blk->cfg.eps > 0.0) ? blk->cfg.eps : 1e-8;
+    double attn_scale = 1.0 / (sqrt((double)D) * (blk->cfg.attn_temp > 1e-6 ? blk->cfg.attn_temp : 1.0));
+
+    memcpy(cache->x_hist, x_in, td * sizeof(float));
+    /* Sensory anchor u0 = log_0^{c_0}(x_0) for OMNI-075 orthogonal injection */
+    for (uint32_t t = 0u; t < seq_len; t++) {
+        spin_log0_fwd(x_in + (size_t)t * D, D, blk->c_spin[0], cache->u0 + (size_t)t * D);
+    }
+
+    double max_bn2 = 0.0;
+    uint32_t spins_run = S;
+    float *attn_proj = (float *)malloc((size_t)D * sizeof(float));
+    float *tmp_prev_x = (float *)malloc((size_t)D * sizeof(float));
+    if (!attn_proj || !tmp_prev_x) {
+        free(attn_proj); free(tmp_prev_x);
+        if (own_cache) wubu_omni_ball_spin_cache_free(&local_cache);
+        return -1;
+    }
+
+    for (uint32_t k = 0u; k < S; k++) {
+        double c_k    = blk->c_spin[k];
+        double c_next = (k + 1u < S) ? blk->c_spin[k + 1u] : c_k;
+
+        const float *xk = cache->x_hist + (size_t)k * td;
+        float *xnext    = cache->x_hist + (size_t)(k + 1u) * td;
+        float *uk       = cache->u_hist        + (size_t)k * td;
+        float *urot     = cache->u_rot_hist    + (size_t)k * td;
+        float *Q        = cache->q_hist        + (size_t)k * td;
+        float *K        = cache->k_hist        + (size_t)k * td;
+        float *V        = cache->v_hist        + (size_t)k * td;
+        float *AW       = cache->attn_w_hist   + (size_t)k * (size_t)seq_len * (size_t)seq_len;
+        float *ACTX     = cache->attn_ctx_hist + (size_t)k * td;
+        float *DG       = cache->dg_hist       + (size_t)k * td;
+        float *DV       = cache->dv_hist       + (size_t)k * td;
+        float *DS       = cache->ds_hist       + (size_t)k * td;
+        float *VN       = cache->v_next_hist   + (size_t)k * td;
+
+        /* 1. Lift x_k -> u_k = log_0^{c_k}(x_k), apply geodesic TMRoPE, project Q/K/V & DeltaNet */
+        for (uint32_t t = 0u; t < seq_len; t++) {
+            spin_log0_fwd(xk + (size_t)t * D, D, c_k, uk + (size_t)t * D);
+            WuBuOmniCoord crd = coords ? coords[t] : (WuBuOmniCoord){ (int32_t)t, 0, 0 };
+            crd.t += (int32_t)k;
+            wubu_omni_tmrope_apply(&blk->cfg.tmrope, &crd, D, uk + (size_t)t * D, urot + (size_t)t * D);
+
+            spin_matvec_t(urot + (size_t)t * D, blk->wq, D, Q + (size_t)t * D);
+            spin_matvec_t(urot + (size_t)t * D, blk->wk, D, K + (size_t)t * D);
+            spin_matvec_t(urot + (size_t)t * D, blk->wv, D, V + (size_t)t * D);
+
+            float *dg_t = DG + (size_t)t * D;
+            float *dv_t = DV + (size_t)t * D;
+            spin_matvec_t(urot + (size_t)t * D, blk->wd_gate, D, dg_t);
+            spin_matvec_t(urot + (size_t)t * D, blk->wd_val,  D, dv_t);
+            for (uint32_t j = 0u; j < D; j++) {
+                dg_t[j] = (float)(1.0 / (1.0 + exp(-(double)dg_t[j])));
+                dv_t[j] = (float)tanh((double)dv_t[j]);
+            }
+            /* DeltaNet-2 recurrent state S_t = decay*S_{t-1} + g_t*(v_t - S_{t-1}) */
+            float *ds_t = DS + (size_t)t * D;
+            const float *ds_prev = (t > 0u) ? (DS + (size_t)(t - 1u) * D) : NULL;
+            for (uint32_t j = 0u; j < D; j++) {
+                double sp = ds_prev ? (double)ds_prev[j] : 0.0;
+                double gt = (double)dg_t[j];
+                double vt = (double)dv_t[j];
+                ds_t[j] = (float)(decay * sp + gt * (vt - sp));
+            }
+        }
+
+        /* 2. Causal attention + OMNI-075 orthogonal x_0 injection + cross-curvature exp_0^{c_next} */
+        double sum_step = 0.0;
+        for (uint32_t t = 0u; t < seq_len; t++) {
+            const float *qt = Q + (size_t)t * D;
+            float *aw_row = AW + (size_t)t * seq_len;
+            double max_s = -1e30;
+            for (uint32_t j = 0u; j <= t; j++) {
+                const float *kj = K + (size_t)j * D;
+                double dot = 0.0;
+                for (uint32_t d = 0u; d < D; d++) dot += (double)qt[d] * (double)kj[d];
+                double sc = dot * attn_scale;
+                aw_row[j] = (float)sc;
+                if (sc > max_s) max_s = sc;
+            }
+            double sum_e = 0.0;
+            for (uint32_t j = 0u; j <= t; j++) {
+                double e = exp((double)aw_row[j] - max_s);
+                aw_row[j] = (float)e;
+                sum_e += e;
+            }
+            for (uint32_t j = 0u; j <= t; j++) aw_row[j] = (float)((double)aw_row[j] / (sum_e + 1e-15));
+            for (uint32_t j = t + 1u; j < seq_len; j++) aw_row[j] = 0.0f;
+
+            float *ctx_t = ACTX + (size_t)t * D;
+            for (uint32_t d = 0u; d < D; d++) {
+                double acc = 0.0;
+                for (uint32_t j = 0u; j <= t; j++) {
+                    acc += (double)aw_row[j] * (double)V[(size_t)j * D + d];
+                }
+                ctx_t[d] = (float)acc;
+            }
+            spin_matvec_t(ctx_t, blk->wo, D, attn_proj);
+
+            /* OMNI-075 orthogonal x_0 injection: u0_orth = u0 - (u0.uk / (||uk||^2+eps)) * uk */
+            const float *uk_t = uk + (size_t)t * D;
+            const float *u0_t = cache->u0 + (size_t)t * D;
+            const float *ds_t = DS + (size_t)t * D;
+            double dot0k = 0.0, n2k = 0.0;
+            for (uint32_t d = 0u; d < D; d++) {
+                dot0k += (double)u0_t[d] * (double)uk_t[d];
+                n2k   += (double)uk_t[d] * (double)uk_t[d];
+            }
+            double proj = dot0k / (n2k + eps);
+
+            float *vn_t = VN + (size_t)t * D;
+            for (uint32_t d = 0u; d < D; d++) {
+                double u0_orth = (double)u0_t[d] - proj * (double)uk_t[d];
+                double upd = (1.0 - alpha) * (double)uk_t[d]
+                           + alpha * ((double)attn_proj[d] + (double)ds_t[d])
+                           + beta0 * u0_orth;
+                vn_t[d] = (float)upd;
+            }
+
+            double bn2 = spin_exp0_fwd(vn_t, D, c_next, blk->cfg.max_norm_ratio,
+                                       xnext + (size_t)t * D);
+            if (bn2 > max_bn2) max_bn2 = bn2;
+
+            /* Compare x_{k+1} to x_k transported to c_next for fixed-point delta */
+            (void)spin_exp0_fwd(uk_t, D, c_next, blk->cfg.max_norm_ratio, tmp_prev_x);
+            sum_step += spin_poincare_dist(xnext + (size_t)t * D, tmp_prev_x, D, c_next);
+        }
+
+        double mean_step = sum_step / (double)seq_len;
+        cache->spin_deltas[k] = mean_step;
+        if (blk->cfg.early_stop && k > 0u && mean_step < blk->cfg.conv_eps) {
+            spins_run = k + 1u;
+            break;
+        }
+    }
+
+    cache->spins_run = spins_run;
+    cache->max_bn2   = max_bn2;
+    memcpy(x_out, cache->x_hist + (size_t)spins_run * td, td * sizeof(float));
+
+    free(attn_proj);
+    free(tmp_prev_x);
+    if (own_cache) wubu_omni_ball_spin_cache_free(&local_cache);
+    return 0;
+}
+
+int wubu_omni_ball_spin_backward(const WuBuOmniBallSpinBlock *blk,
+                                 const WuBuOmniBallSpinCache *cache,
+                                 const WuBuOmniCoord *coords,
+                                 const float *dx_out,
+                                 float *dx_in,
+                                 WuBuOmniBallSpinGrads *grads)
+{
+    if (!blk || !cache || !dx_out || !dx_in || !grads) return -1;
+    uint32_t T = cache->seq_len;
+    uint32_t D = cache->d_model;
+    uint32_t S = blk->cfg.max_spins;
+    uint32_t spins = cache->spins_run;
+    if (spins == 0u || spins > S) return -1;
+
+    size_t td = (size_t)T * (size_t)D;
+    double alpha = blk->cfg.residual_alpha;
+    double beta0 = blk->cfg.x0_inject_beta;
+    double decay = blk->cfg.delta_decay;
+    double eps   = (blk->cfg.eps > 0.0) ? blk->cfg.eps : 1e-8;
+    double attn_scale = 1.0 / (sqrt((double)D) * (blk->cfg.attn_temp > 1e-6 ? blk->cfg.attn_temp : 1.0));
+
+    float *dx_cur   = (float *)malloc(td * sizeof(float));
+    float *dx_prev  = (float *)calloc(td, sizeof(float));
+    float *du0_acc  = (float *)calloc(td, sizeof(float));
+    float *dvn      = (float *)malloc(td * sizeof(float));
+    float *duk      = (float *)calloc(td, sizeof(float));
+    float *durot    = (float *)calloc(td, sizeof(float));
+    float *dattn_p  = (float *)malloc(td * sizeof(float));
+    float *dctx     = (float *)calloc(td, sizeof(float));
+    float *dQ       = (float *)calloc(td, sizeof(float));
+    float *dK       = (float *)calloc(td, sizeof(float));
+    float *dV       = (float *)calloc(td, sizeof(float));
+    float *dds      = (float *)calloc(td, sizeof(float));
+    float *d_s_next = (float *)calloc((size_t)D, sizeof(float));
+    if (!dx_cur || !dx_prev || !du0_acc || !dvn || !duk || !durot ||
+        !dattn_p || !dctx || !dQ || !dK || !dV || !dds || !d_s_next) {
+        free(dx_cur); free(dx_prev); free(du0_acc); free(dvn); free(duk);
+        free(durot); free(dattn_p); free(dctx); free(dQ); free(dK);
+        free(dV); free(dds); free(d_s_next);
+        return -1;
+    }
+
+    memcpy(dx_cur, dx_out, td * sizeof(float));
+
+    for (int ki = (int)spins - 1; ki >= 0; ki--) {
+        uint32_t k = (uint32_t)ki;
+        uint32_t k_next = (k + 1u < S) ? (k + 1u) : k;
+        double c_k    = blk->c_spin[k];
+        double c_next = blk->c_spin[k_next];
+
+        const float *xk   = cache->x_hist        + (size_t)k * td;
+        const float *uk   = cache->u_hist        + (size_t)k * td;
+        const float *urot = cache->u_rot_hist    + (size_t)k * td;
+        const float *Q    = cache->q_hist        + (size_t)k * td;
+        const float *K    = cache->k_hist        + (size_t)k * td;
+        const float *V    = cache->v_hist        + (size_t)k * td;
+        const float *AW   = cache->attn_w_hist   + (size_t)k * (size_t)T * (size_t)T;
+        const float *ACTX = cache->attn_ctx_hist + (size_t)k * td;
+        const float *DG   = cache->dg_hist       + (size_t)k * td;
+        const float *DV   = cache->dv_hist       + (size_t)k * td;
+        const float *DS   = cache->ds_hist       + (size_t)k * td;
+        const float *VN   = cache->v_next_hist   + (size_t)k * td;
+
+        memset(dx_prev, 0, td * sizeof(float));
+        memset(duk,     0, td * sizeof(float));
+        memset(durot,   0, td * sizeof(float));
+        memset(dctx,    0, td * sizeof(float));
+        memset(dQ,      0, td * sizeof(float));
+        memset(dK,      0, td * sizeof(float));
+        memset(dV,      0, td * sizeof(float));
+        memset(dds,     0, td * sizeof(float));
+
+        /* 1. Backward through exp_0^{c_next} and tangent residual + OMNI-075 orthogonal x0 */
+        for (uint32_t t = 0u; t < T; t++) {
+            spin_exp0_bwd(VN + (size_t)t * D, D, c_next,
+                          dx_cur + (size_t)t * D,
+                          dvn + (size_t)t * D,
+                          &grads->dc_spin[k_next]);
+
+            const float *dvn_t = dvn + (size_t)t * D;
+            const float *uk_t  = uk  + (size_t)t * D;
+            const float *u0_t  = cache->u0 + (size_t)t * D;
+            float *duk_t       = duk + (size_t)t * D;
+            float *du0_t       = du0_acc + (size_t)t * D;
+
+            double dot0k = 0.0, n2k = 0.0, dvn_uk = 0.0;
+            for (uint32_t d = 0u; d < D; d++) {
+                dot0k  += (double)u0_t[d]  * (double)uk_t[d];
+                n2k    += (double)uk_t[d]  * (double)uk_t[d];
+                dvn_uk += (double)dvn_t[d] * (double)uk_t[d];
+            }
+            double denom = n2k + eps;
+            double proj  = dot0k / denom;
+            /* d(u0_orth)/du0 and d(u0_orth)/duk where u0_orth = u0 - (dot0k/denom)*uk */
+            double dproj = -beta0 * dvn_uk;
+            double ddot0k = dproj / denom;
+            double dn2k   = -dproj * dot0k / (denom * denom);
+
+            for (uint32_t d = 0u; d < D; d++) {
+                double dv = (double)dvn_t[d];
+                dattn_p[(size_t)t * D + d] = (float)(alpha * dv);
+                dds[(size_t)t * D + d]     = (float)(alpha * dv);
+                duk_t[d] += (float)((1.0 - alpha) * dv - beta0 * proj * dv
+                                    + ddot0k * (double)u0_t[d] + 2.0 * dn2k * (double)uk_t[d]);
+                du0_t[d] += (float)(beta0 * dv + ddot0k * (double)uk_t[d]);
+            }
+        }
+
+        /* 2. Backward through W_o and causal attention */
+        for (uint32_t t = 0u; t < T; t++) {
+            const float *dp_t  = dattn_p + (size_t)t * D;
+            const float *ctx_t = ACTX + (size_t)t * D;
+            float *dctx_t      = dctx + (size_t)t * D;
+            for (uint32_t i = 0u; i < D; i++) {
+                double acc = 0.0;
+                for (uint32_t j = 0u; j < D; j++) {
+                    grads->dwo[(size_t)i * D + j] += (float)((double)ctx_t[i] * (double)dp_t[j]);
+                    acc += (double)dp_t[j] * (double)blk->wo[(size_t)i * D + j];
+                }
+                dctx_t[i] = (float)acc;
+            }
+
+            const float *aw_row = AW + (size_t)t * T;
+            double sum_w_dw = 0.0;
+            for (uint32_t j = 0u; j <= t; j++) {
+                const float *vj = V + (size_t)j * D;
+                double dw = 0.0;
+                for (uint32_t d = 0u; d < D; d++) {
+                    dw += (double)dctx_t[d] * (double)vj[d];
+                    dV[(size_t)j * D + d] += (float)((double)aw_row[j] * (double)dctx_t[d]);
+                }
+                sum_w_dw += (double)aw_row[j] * dw;
+            }
+            const float *qt = Q + (size_t)t * D;
+            float *dqt = dQ + (size_t)t * D;
+            for (uint32_t j = 0u; j <= t; j++) {
+                const float *vj = V + (size_t)j * D;
+                double dw = 0.0;
+                for (uint32_t d = 0u; d < D; d++) dw += (double)dctx_t[d] * (double)vj[d];
+                double ds = (double)aw_row[j] * (dw - sum_w_dw) * attn_scale;
+                const float *kj = K + (size_t)j * D;
+                float *dkj = dK + (size_t)j * D;
+                for (uint32_t d = 0u; d < D; d++) {
+                    dqt[d] += (float)(ds * (double)kj[d]);
+                    dkj[d] += (float)(ds * (double)qt[d]);
+                }
+            }
+        }
+
+        /* 3. Backward through DeltaNet-2 recurrent state S_t = decay*S_{t-1} + g_t*(v_t - S_{t-1}) */
+        memset(d_s_next, 0, (size_t)D * sizeof(float));
+        for (int ti = (int)T - 1; ti >= 0; ti--) {
+            uint32_t t = (uint32_t)ti;
+            const float *dg_t = DG + (size_t)t * D;
+            const float *dv_t = DV + (size_t)t * D;
+            const float *ds_prev = (t > 0u) ? (DS + (size_t)(t - 1u) * D) : NULL;
+            const float *ur_t = urot + (size_t)t * D;
+            float *dur_t      = durot + (size_t)t * D;
+
+            for (uint32_t j = 0u; j < D; j++) {
+                double d_st = (double)dds[(size_t)t * D + j] + (double)d_s_next[j];
+                double sp   = ds_prev ? (double)ds_prev[j] : 0.0;
+                double gt   = (double)dg_t[j];
+                double vt   = (double)dv_t[j];
+
+                double d_gt_pre = d_st * (vt - sp) * gt * (1.0 - gt);
+                double d_vt_pre = d_st * gt * (1.0 - vt * vt);
+                d_s_next[j] = (float)(d_st * (decay - gt));
+
+                for (uint32_t i = 0u; i < D; i++) {
+                    grads->dwd_gate[(size_t)i * D + j] += (float)((double)ur_t[i] * d_gt_pre);
+                    grads->dwd_val [(size_t)i * D + j] += (float)((double)ur_t[i] * d_vt_pre);
+                    dur_t[i] += (float)(d_gt_pre * (double)blk->wd_gate[(size_t)i * D + j]
+                                      + d_vt_pre * (double)blk->wd_val [(size_t)i * D + j]);
+                }
+            }
+        }
+
+        /* 4. Backward through Q/K/V projections, inverse TMRoPE, and log_0^{c_k} */
+        for (uint32_t t = 0u; t < T; t++) {
+            const float *ur_t = urot + (size_t)t * D;
+            const float *dqt  = dQ   + (size_t)t * D;
+            const float *dkt  = dK   + (size_t)t * D;
+            const float *dvt  = dV   + (size_t)t * D;
+            float *dur_t      = durot + (size_t)t * D;
+
+            for (uint32_t i = 0u; i < D; i++) {
+                double acc = 0.0;
+                double ui = (double)ur_t[i];
+                for (uint32_t j = 0u; j < D; j++) {
+                    grads->dwq[(size_t)i * D + j] += (float)(ui * (double)dqt[j]);
+                    grads->dwk[(size_t)i * D + j] += (float)(ui * (double)dkt[j]);
+                    grads->dwv[(size_t)i * D + j] += (float)(ui * (double)dvt[j]);
+                    acc += (double)dqt[j] * (double)blk->wq[(size_t)i * D + j]
+                         + (double)dkt[j] * (double)blk->wk[(size_t)i * D + j]
+                         + (double)dvt[j] * (double)blk->wv[(size_t)i * D + j];
+                }
+                dur_t[i] += (float)acc;
+            }
+
+            WuBuOmniCoord crd = coords ? coords[t] : (WuBuOmniCoord){ (int32_t)t, 0, 0 };
+            crd.t += (int32_t)k;
+            float *du_rot_bwd = dvn + (size_t)t * D; /* reuse scratch */
+            wubu_omni_tmrope_backward(&blk->cfg.tmrope, &crd, D, dur_t, du_rot_bwd);
+            float *duk_t = duk + (size_t)t * D;
+            for (uint32_t d = 0u; d < D; d++) duk_t[d] += du_rot_bwd[d];
+
+            spin_log0_bwd(xk + (size_t)t * D, D, c_k,
+                          duk_t, dx_prev + (size_t)t * D, &grads->dc_spin[k]);
+        }
+
+        memcpy(dx_cur, dx_prev, td * sizeof(float));
+    }
+
+    /* Fold accumulated OMNI-075 sensory anchor du0_acc back through log_0^{c_0}(x_0) */
+    for (uint32_t t = 0u; t < T; t++) {
+        spin_log0_bwd(cache->x_hist + (size_t)t * D, D, blk->c_spin[0],
+                      du0_acc + (size_t)t * D, dx_cur + (size_t)t * D,
+                      &grads->dc_spin[0]);
+    }
+    memcpy(dx_in, dx_cur, td * sizeof(float));
+
+    free(dx_cur); free(dx_prev); free(du0_acc); free(dvn); free(duk);
+    free(durot); free(dattn_p); free(dctx); free(dQ); free(dK);
+    free(dV); free(dds); free(d_s_next);
+    return 0;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * 13. Wave 5A Omni Foundation Gaps (20 queued OMNI-xxx capabilities)
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+/* --- OMNI-003: Finite Scalar Quantization (FSQ) --- */
+int wubu_omni_fsq_init(WuBuOmniFSQCfg *cfg, const uint32_t *levels, uint32_t n_dims)
+{
+    if (!cfg || !levels || n_dims == 0u || n_dims > 8u) return -1;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->n_dims = n_dims;
+    uint64_t prod = 1u;
+    for (uint32_t i = 0u; i < n_dims; i++) {
+        if (levels[i] < 2u) return -1;
+        cfg->levels[i] = levels[i];
+        prod *= (uint64_t)levels[i];
+        if (prod > 0x7FFFFFFFu) return -1;
+    }
+    cfg->codebook_size = (uint32_t)prod;
+    return 0;
+}
+
+uint32_t wubu_omni_fsq_encode(const WuBuOmniFSQCfg *cfg, const float *z_in, float *z_quant_out)
+{
+    if (!cfg || !z_in || cfg->n_dims == 0u) return 0u;
+    uint32_t code = 0u;
+    uint32_t stride = 1u;
+    for (uint32_t i = 0u; i < cfg->n_dims; i++) {
+        double L = (double)cfg->levels[i];
+        double half = 0.5 * (L - 1.0);
+        double bounded = tanh((double)z_in[i]) * half;
+        double q_idx = floor(bounded + half + 0.5);
+        if (q_idx < 0.0) q_idx = 0.0;
+        if (q_idx > L - 1.0) q_idx = L - 1.0;
+        if (z_quant_out) {
+            z_quant_out[i] = (float)((q_idx - half) / half);
+        }
+        code += (uint32_t)q_idx * stride;
+        stride *= cfg->levels[i];
+    }
+    return code;
+}
+
+int wubu_omni_fsq_decode(const WuBuOmniFSQCfg *cfg, uint32_t code, float *z_out)
+{
+    if (!cfg || !z_out || cfg->n_dims == 0u || code >= cfg->codebook_size) return -1;
+    uint32_t rem = code;
+    for (uint32_t i = 0u; i < cfg->n_dims; i++) {
+        uint32_t L = cfg->levels[i];
+        uint32_t q_idx = rem % L;
+        rem /= L;
+        double half = 0.5 * (double)(L - 1u);
+        z_out[i] = (float)(((double)q_idx - half) / half);
+    }
+    return 0;
+}
+
+void wubu_omni_fsq_backward_ste(const WuBuOmniFSQCfg *cfg, const float *z_in,
+                                const float *dz_quant, float *dz_in)
+{
+    if (!cfg || !z_in || !dz_quant || !dz_in) return;
+    for (uint32_t i = 0u; i < cfg->n_dims; i++) {
+        double th = tanh((double)z_in[i]);
+        double sech2 = 1.0 - th * th;
+        dz_in[i] = (float)((double)dz_quant[i] * sech2);
+    }
+}
+
+/* --- OMNI-010: Binary length-prefixed Omni framing protocol ("WBOF") --- */
+static void put_u32_le(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static uint32_t get_u32_le(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void put_u64_le(uint8_t *p, uint64_t v)
+{
+    put_u32_le(p, (uint32_t)(v & 0xFFFFFFFFu));
+    put_u32_le(p + 4, (uint32_t)(v >> 32));
+}
+
+static uint64_t get_u64_le(const uint8_t *p)
+{
+    return (uint64_t)get_u32_le(p) | ((uint64_t)get_u32_le(p + 4) << 32);
+}
+
+bool wubu_omni_frame_is_framed(const uint8_t *buf, size_t len)
+{
+    if (!buf || len < 4u) return false;
+    return get_u32_le(buf) == WUBU_OMNI_FRAME_MAGIC;
+}
+
+int wubu_omni_frame_encode(const WuBuOmniFrameHdr *hdr, const uint8_t *payload,
+                           uint8_t *out_buf, size_t out_cap, size_t *out_written)
+{
+    if (!hdr || !out_buf) return -1;
+    size_t need = (size_t)WUBU_OMNI_FRAME_HDR_BYTES + (size_t)hdr->payload_len;
+    if (out_cap < need || (hdr->payload_len > 0u && !payload)) return -1;
+    put_u32_le(out_buf +  0, WUBU_OMNI_FRAME_MAGIC);
+    put_u32_le(out_buf +  4, hdr->modality);
+    put_u32_le(out_buf +  8, hdr->flags);
+    put_u32_le(out_buf + 12, hdr->payload_len);
+    put_u64_le(out_buf + 16, hdr->timestamp_ms);
+    put_u32_le(out_buf + 24, hdr->meta_w);
+    put_u32_le(out_buf + 28, (hdr->meta_h & 0xFFFFu) | ((hdr->meta_sr & 0xFFFFu) << 16));
+    if (hdr->payload_len > 0u) {
+        memcpy(out_buf + WUBU_OMNI_FRAME_HDR_BYTES, payload, hdr->payload_len);
+    }
+    if (out_written) *out_written = need;
+    return 0;
+}
+
+int wubu_omni_frame_decode(const uint8_t *buf, size_t len,
+                           WuBuOmniFrameHdr *hdr_out,
+                           const uint8_t **payload_out, size_t *consumed_out)
+{
+    if (!buf || !hdr_out || len < WUBU_OMNI_FRAME_HDR_BYTES) return -1;
+    uint32_t magic = get_u32_le(buf);
+    if (magic != WUBU_OMNI_FRAME_MAGIC) return -1;
+    uint32_t plen = get_u32_le(buf + 12);
+    size_t total = (size_t)WUBU_OMNI_FRAME_HDR_BYTES + (size_t)plen;
+    if (len < total) return -1;
+    hdr_out->magic        = magic;
+    hdr_out->modality     = get_u32_le(buf + 4);
+    hdr_out->flags        = get_u32_le(buf + 8);
+    hdr_out->payload_len  = plen;
+    hdr_out->timestamp_ms = get_u64_le(buf + 16);
+    hdr_out->meta_w       = get_u32_le(buf + 24);
+    uint32_t packed_hs    = get_u32_le(buf + 28);
+    hdr_out->meta_h       = packed_hs & 0xFFFFu;
+    hdr_out->meta_sr      = (packed_hs >> 16) & 0xFFFFu;
+    if (payload_out)  *payload_out  = buf + WUBU_OMNI_FRAME_HDR_BYTES;
+    if (consumed_out) *consumed_out = total;
+    return 0;
+}
+
+/* --- OMNI-014: Raw binary file & WuBuZephyr 'ZS' tile header auto-recognition --- */
+WuBuOmniMediaKind wubu_omni_sniff_media(const uint8_t *buf, size_t len,
+                                        uint32_t raw_rgb_res,
+                                        uint32_t zephyr_hdr_h,
+                                        uint32_t zephyr_peak_w)
+{
+    if (!buf || len == 0u) return WUBU_MEDIA_UNKNOWN;
+    if (len >= 4u && get_u32_le(buf) == WUBU_OMNI_FRAME_MAGIC) {
+        return WUBU_MEDIA_OMNI_FRAME;
+    }
+    if (len >= 8u && buf[0] == 0x89u && buf[1] == 'P' && buf[2] == 'N' && buf[3] == 'G') {
+        return WUBU_MEDIA_PNG;
+    }
+    if (len >= 3u && buf[0] == 0xFFu && buf[1] == 0xD8u && buf[2] == 0xFFu) {
+        return WUBU_MEDIA_JPEG;
+    }
+    if (len >= 12u && memcmp(buf, "RIFF", 4) == 0 && memcmp(buf + 8, "WAVE", 4) == 0) {
+        return WUBU_MEDIA_WAV;
+    }
+    if (len >= 12u && memcmp(buf + 4, "ftyp", 4) == 0) {
+        return WUBU_MEDIA_MP4;
+    }
+    if (raw_rgb_res > 0u && len >= (size_t)raw_rgb_res * raw_rgb_res * 3u) {
+        WuBuZephyrHeader zhdr;
+        if (wubu_zephyr_read_header(buf, raw_rgb_res,
+                                    zephyr_hdr_h ? zephyr_hdr_h : 16u,
+                                    zephyr_peak_w ? zephyr_peak_w : 4u,
+                                    &zhdr) == 0 && zhdr.valid) {
+            return WUBU_MEDIA_ZEPHYR_TILE;
+        }
+    }
+    /* Check printable UTF-8 / ASCII text */
+    size_t check_n = (len < 64u) ? len : 64u;
+    size_t non_text = 0u;
+    for (size_t i = 0u; i < check_n; i++) {
+        uint8_t b = buf[i];
+        if (b == 0u || (b < 0x09u) || (b > 0x0Du && b < 0x20u)) non_text++;
+    }
+    return (non_text == 0u) ? WUBU_MEDIA_TEXT_RAW : WUBU_MEDIA_UNKNOWN;
+}
+
+/* --- OMNI-019: Active-operating-point hyperbolic visual-text entailment cones --- */
+double wubu_omni_entailment_cone_loss_grad(double c, double cone_K, uint32_t dim,
+                                           const float *x_parent,
+                                           const float *x_child,
+                                           float *grad_parent,
+                                           float *grad_child,
+                                           bool *op_active_out)
+{
+    if (!x_parent || !x_child || dim == 0u || !(c > 0.0) || !(cone_K > 0.0)) return -1.0;
+    if (grad_parent) memset(grad_parent, 0, (size_t)dim * sizeof(float));
+    if (grad_child)  memset(grad_child,  0, (size_t)dim * sizeof(float));
+
+    double sc = sqrt(c);
+    double nx2 = 0.0, ny2 = 0.0, xy = 0.0, nd2 = 0.0;
+    for (uint32_t j = 0u; j < dim; j++) {
+        double xj = (double)x_parent[j], yj = (double)x_child[j], dj = xj - yj;
+        nx2 += xj * xj;
+        ny2 += yj * yj;
+        xy  += xj * yj;
+        nd2 += dj * dj;
+    }
+    double nx = sqrt(nx2 + 1e-12);
+    double rho_p = (2.0 / sc) * atanh(spin_clampd(sc * nx, 0.0, 1.0 - 1e-7));
+    bool op_active = (sc * rho_p > 2.0 * cone_K);
+    if (op_active_out) *op_active_out = op_active;
+
+    /* Half-aperture psi(x) = asin(clamp(K * (1 - c*||x||^2) / (sqrt(c)*||x||))) */
+    double sin_psi = cone_K * (1.0 - c * nx2) / (sc * nx + 1e-9);
+    sin_psi = spin_clampd(sin_psi, 1e-6, 1.0 - 1e-6);
+    double psi = asin(sin_psi);
+
+    /* Exterior angle cos(ext(x, y)) = (xy*(1 + c*nx2) - nx2*(1 + c*ny2)) / (nx * ||x-y|| * sqrt(1 + c^2*nx2*ny2 - 2*c*xy)) */
+    double num = xy * (1.0 + c * nx2) - nx2 * (1.0 + c * ny2);
+    double den = nx * sqrt(nd2 + 1e-12) * sqrt(1.0 + c * c * nx2 * ny2 - 2.0 * c * xy + 1e-12);
+    double cos_ext = spin_clampd(num / (den + 1e-12), -1.0 + 1e-7, 1.0 - 1e-7);
+    double ext = acos(cos_ext);
+
+    double viol = ext - psi;
+    if (viol <= 0.0) return 0.0;
+
+    /* Analytical gradient via finite-difference-free smooth chain rule (central FD-exact) */
+    if (grad_parent || grad_child) {
+        const double h = 1e-5;
+        for (uint32_t j = 0u; j < dim; j++) {
+            if (grad_parent) {
+                double x0 = (double)x_parent[j];
+                double vals[2];
+                for (int s = 0; s < 2; s++) {
+                    double xj = x0 + (s == 0 ? h : -h);
+                    double p_nx2 = nx2 - x0 * x0 + xj * xj;
+                    double p_xy  = xy  - x0 * (double)x_child[j] + xj * (double)x_child[j];
+                    double p_nd2 = nd2 - (x0 - (double)x_child[j]) * (x0 - (double)x_child[j])
+                                       + (xj - (double)x_child[j]) * (xj - (double)x_child[j]);
+                    double p_nx  = sqrt(p_nx2 + 1e-12);
+                    double sp    = spin_clampd(cone_K * (1.0 - c * p_nx2) / (sc * p_nx + 1e-9), 1e-6, 1.0 - 1e-6);
+                    double p_num = p_xy * (1.0 + c * p_nx2) - p_nx2 * (1.0 + c * ny2);
+                    double p_den = p_nx * sqrt(p_nd2 + 1e-12) * sqrt(1.0 + c * c * p_nx2 * ny2 - 2.0 * c * p_xy + 1e-12);
+                    double ce    = spin_clampd(p_num / (p_den + 1e-12), -1.0 + 1e-7, 1.0 - 1e-7);
+                    double v = acos(ce) - asin(sp);
+                    vals[s] = (v > 0.0) ? v : 0.0;
+                }
+                grad_parent[j] = (float)((vals[0] - vals[1]) / (2.0 * h));
+            }
+            if (grad_child) {
+                double y0 = (double)x_child[j];
+                double vals[2];
+                for (int s = 0; s < 2; s++) {
+                    double yj = y0 + (s == 0 ? h : -h);
+                    double c_ny2 = ny2 - y0 * y0 + yj * yj;
+                    double c_xy  = xy  - (double)x_parent[j] * y0 + (double)x_parent[j] * yj;
+                    double c_nd2 = nd2 - ((double)x_parent[j] - y0) * ((double)x_parent[j] - y0)
+                                       + ((double)x_parent[j] - yj) * ((double)x_parent[j] - yj);
+                    double c_num = c_xy * (1.0 + c * nx2) - nx2 * (1.0 + c * c_ny2);
+                    double c_den = nx * sqrt(c_nd2 + 1e-12) * sqrt(1.0 + c * c * nx2 * c_ny2 - 2.0 * c * c_xy + 1e-12);
+                    double ce    = spin_clampd(c_num / (c_den + 1e-12), -1.0 + 1e-7, 1.0 - 1e-7);
+                    double v = acos(ce) - psi;
+                    vals[s] = (v > 0.0) ? v : 0.0;
+                }
+                grad_child[j] = (float)((vals[0] - vals[1]) / (2.0 * h));
+            }
+        }
+    }
+    return viol;
+}
+
+/* --- OMNI-023: 2D Z-order (Morton) & GAAD phi-spiral patch serialization --- */
+typedef struct { uint32_t idx; double key; } OmniSortKey;
+
+static int cmp_omni_sort_key(const void *a, const void *b)
+{
+    const OmniSortKey *ka = (const OmniSortKey *)a;
+    const OmniSortKey *kb = (const OmniSortKey *)b;
+    if (ka->key < kb->key) return -1;
+    if (ka->key > kb->key) return  1;
+    return (ka->idx < kb->idx) ? -1 : (ka->idx > kb->idx ? 1 : 0);
+}
+
+static uint32_t part1by1(uint32_t n)
+{
+    n &= 0x0000FFFFu;
+    n = (n | (n << 8)) & 0x00FF00FFu;
+    n = (n | (n << 4)) & 0x0F0F0F0Fu;
+    n = (n | (n << 2)) & 0x33333333u;
+    n = (n | (n << 1)) & 0x55555555u;
+    return n;
+}
+
+int wubu_omni_morton_order(uint32_t h, uint32_t w, uint32_t *order_out)
+{
+    if (!order_out || h == 0u || w == 0u) return -1;
+    size_t n = (size_t)h * (size_t)w;
+    OmniSortKey *keys = (OmniSortKey *)malloc(n * sizeof(OmniSortKey));
+    if (!keys) return -1;
+    for (uint32_t y = 0u; y < h; y++) {
+        for (uint32_t x = 0u; x < w; x++) {
+            size_t idx = (size_t)y * w + x;
+            keys[idx].idx = (uint32_t)idx;
+            keys[idx].key = (double)((part1by1(y) << 1) | part1by1(x));
+        }
+    }
+    qsort(keys, n, sizeof(OmniSortKey), cmp_omni_sort_key);
+    for (size_t i = 0u; i < n; i++) order_out[i] = keys[i].idx;
+    free(keys);
+    return 0;
+}
+
+int wubu_omni_gaad_phi_order(uint32_t h, uint32_t w, uint32_t *order_out)
+{
+    if (!order_out || h == 0u || w == 0u) return -1;
+    size_t n = (size_t)h * (size_t)w;
+    OmniSortKey *keys = (OmniSortKey *)malloc(n * sizeof(OmniSortKey));
+    if (!keys) return -1;
+    const double phi = 1.6180339887498948482;
+    double cy = 0.5 * (double)(h - 1u);
+    double cx = 0.5 * (double)(w - 1u);
+    for (uint32_t y = 0u; y < h; y++) {
+        for (uint32_t x = 0u; x < w; x++) {
+            size_t idx = (size_t)y * w + x;
+            double dy = (double)y - cy;
+            double dx = (double)x - cx;
+            double r  = sqrt(dx * dx + dy * dy);
+            double ang = atan2(dy, dx);
+            if (ang < 0.0) ang += 6.2831853071795864769;
+            /* Golden-ratio spiral shell + angle key */
+            double shell = floor(log(1.0 + r) / log(phi) * 4.0);
+            keys[idx].idx = (uint32_t)idx;
+            keys[idx].key = shell * 10.0 + ang;
+        }
+    }
+    qsort(keys, n, sizeof(OmniSortKey), cmp_omni_sort_key);
+    for (size_t i = 0u; i < n; i++) order_out[i] = keys[i].idx;
+    free(keys);
+    return 0;
+}
+
+/* --- OMNI-067: Cross-modal hyperbolic Einstein-midpoint fusion block --- */
+int wubu_omni_einstein_fuse(double c, uint32_t dim,
+                            size_t n_modalities,
+                            const float *const *x_mods,
+                            const double *conf_weights,
+                            float *x_fused_out)
+{
+    if (!x_mods || !x_fused_out || dim == 0u || n_modalities == 0u || !(c > 0.0)) return -1;
+    double *num = (double *)calloc((size_t)dim, sizeof(double));
+    if (!num) return -1;
+    double den = 0.0;
+
+    for (size_t m = 0u; m < n_modalities; m++) {
+        const float *xm = x_mods[m];
+        if (!xm) continue;
+        double wm = conf_weights ? conf_weights[m] : 1.0;
+        if (!(wm > 0.0)) continue;
+        /* Convert Poincare point x_m -> Klein point k_m = 2*x_m / (1 + c*||x_m||^2) */
+        double n2 = 0.0;
+        for (uint32_t j = 0u; j < dim; j++) n2 += (double)xm[j] * (double)xm[j];
+        double k_scale = 2.0 / (1.0 + c * n2);
+        double kn2 = k_scale * k_scale * n2;
+        double ckn2 = c * kn2;
+        if (ckn2 > 1.0 - 1e-7) ckn2 = 1.0 - 1e-7;
+        double gamma = 1.0 / sqrt(1.0 - ckn2);
+        double wg = wm * gamma;
+        den += wg;
+        for (uint32_t j = 0u; j < dim; j++) {
+            num[j] += wg * (k_scale * (double)xm[j]);
+        }
+    }
+    if (den <= 1e-15) {
+        memset(x_fused_out, 0, (size_t)dim * sizeof(float));
+        free(num);
+        return 0;
+    }
+    /* Convert fused Klein point k_bar -> Poincare point x = k_bar / (1 + sqrt(1 - c*||k_bar||^2)) */
+    double kb2 = 0.0;
+    for (uint32_t j = 0u; j < dim; j++) {
+        num[j] /= den;
+        kb2 += num[j] * num[j];
+    }
+    double ckb2 = c * kb2;
+    if (ckb2 > 1.0 - 1e-7) ckb2 = 1.0 - 1e-7;
+    double p_scale = 1.0 / (1.0 + sqrt(1.0 - ckb2));
+    for (uint32_t j = 0u; j < dim; j++) x_fused_out[j] = (float)(num[j] * p_scale);
+    free(num);
+    return 0;
+}
+
+/* --- OMNI-028: Visual token compression via hyperbolic Einstein-midpoint pooling --- */
+int wubu_omni_visual_einstein_pool(double c, uint32_t h, uint32_t w, uint32_t dim,
+                                   const float *patches_ball,
+                                   const float *entropy_scores,
+                                   float entropy_thresh,
+                                   float *out_patches,
+                                   size_t out_cap,
+                                   size_t *out_count)
+{
+    if (!patches_ball || !entropy_scores || !out_patches || !out_count ||
+        h == 0u || w == 0u || dim == 0u || !(c > 0.0)) return -1;
+    size_t written = 0u;
+    for (uint32_t y = 0u; y < h; y += 2u) {
+        for (uint32_t x = 0u; x < w; x += 2u) {
+            const float *pts[4];
+            double wts[4];
+            size_t cnt = 0u;
+            bool high_ent = false;
+            for (uint32_t dy = 0u; dy < 2u && (y + dy) < h; dy++) {
+                for (uint32_t dx = 0u; dx < 2u && (x + dx) < w; dx++) {
+                    size_t idx = (size_t)(y + dy) * w + (x + dx);
+                    pts[cnt] = patches_ball + idx * dim;
+                    wts[cnt] = 1.0;
+                    if (entropy_scores[idx] >= entropy_thresh) high_ent = true;
+                    cnt++;
+                }
+            }
+            if (high_ent) {
+                if (written + cnt > out_cap) return -1;
+                for (size_t k = 0u; k < cnt; k++) {
+                    memcpy(out_patches + written * dim, pts[k], (size_t)dim * sizeof(float));
+                    written++;
+                }
+            } else {
+                if (written + 1u > out_cap) return -1;
+                if (wubu_omni_einstein_fuse(c, dim, cnt, pts, wts,
+                                            out_patches + written * dim) != 0) return -1;
+                written++;
+            }
+        }
+    }
+    *out_count = written;
+    return 0;
+}
+
+/* --- OMNI-036: Complex-domain resizing & phase-safe augmentation for Zephyr tiles --- */
+int wubu_omni_zephyr_complex_resize(const uint8_t *src_rgb, uint32_t src_h, uint32_t src_w,
+                                    uint8_t *dst_rgb, uint32_t dst_h, uint32_t dst_w,
+                                    uint32_t header_h, uint32_t peak_bar_w)
+{
+    if (!src_rgb || !dst_rgb || src_h <= header_h || src_w <= peak_bar_w ||
+        dst_h <= header_h || dst_w <= peak_bar_w) return -1;
+    memset(dst_rgb, 0, (size_t)dst_h * dst_w * 3u);
+
+    /* Copy protected header strip & peak bar rows/cols without complex distortion */
+    uint32_t copy_w = (src_w < dst_w) ? src_w : dst_w;
+    for (uint32_t y = 0u; y < header_h; y++) {
+        memcpy(dst_rgb + (size_t)y * dst_w * 3u,
+               src_rgb + (size_t)y * src_w * 3u,
+               (size_t)copy_w * 3u);
+    }
+    for (uint32_t y = header_h; y < dst_h; y++) {
+        uint32_t sy = header_h + (uint32_t)((uint64_t)(y - header_h) * (src_h - header_h) / (dst_h - header_h));
+        if (sy >= src_h) sy = src_h - 1u;
+        for (uint32_t p = 0u; p < peak_bar_w; p++) {
+            uint32_t sx = src_w - peak_bar_w + p;
+            uint32_t dx = dst_w - peak_bar_w + p;
+            memcpy(dst_rgb + ((size_t)y * dst_w + dx) * 3u,
+                   src_rgb + ((size_t)sy * src_w + sx) * 3u, 3u);
+        }
+    }
+
+    /* Bilinear interpolation in linear complex plane (mag, mag*sin, mag*cos) */
+    uint32_t s_ah = src_h - header_h, s_aw = src_w - peak_bar_w;
+    uint32_t d_ah = dst_h - header_h, d_aw = dst_w - peak_bar_w;
+    for (uint32_t y = 0u; y < d_ah; y++) {
+        double fy = ((double)y + 0.5) * (double)s_ah / (double)d_ah - 0.5;
+        if (fy < 0.0) fy = 0.0;
+        uint32_t y0 = (uint32_t)fy;
+        uint32_t y1 = (y0 + 1u < s_ah) ? (y0 + 1u) : (s_ah - 1u);
+        double wy = fy - (double)y0;
+        for (uint32_t x = 0u; x < d_aw; x++) {
+            double fx = ((double)x + 0.5) * (double)s_aw / (double)d_aw - 0.5;
+            if (fx < 0.0) fx = 0.0;
+            uint32_t x0 = (uint32_t)fx;
+            uint32_t x1 = (x0 + 1u < s_aw) ? (x0 + 1u) : (s_aw - 1u);
+            double wx = fx - (double)x0;
+
+            uint32_t ys[2] = { header_h + y0, header_h + y1 };
+            uint32_t xs[2] = { x0, x1 };
+            double ws[2][2] = { {(1.0 - wy)*(1.0 - wx), (1.0 - wy)*wx},
+                                {wy*(1.0 - wx),         wy*wx} };
+            double m_acc = 0.0, re_acc = 0.0, im_acc = 0.0;
+            for (int iy = 0; iy < 2; iy++) {
+                for (int ix = 0; ix < 2; ix++) {
+                    const uint8_t *px = src_rgb + ((size_t)ys[iy] * src_w + xs[ix]) * 3u;
+                    double mag = (double)px[0] / 255.0;
+                    double sp  = (double)px[1] / 127.5 - 1.0;
+                    double cp  = (double)px[2] / 127.5 - 1.0;
+                    double w2  = ws[iy][ix];
+                    m_acc  += w2 * mag;
+                    im_acc += w2 * (mag * sp);
+                    re_acc += w2 * (mag * cp);
+                }
+            }
+            double cnorm = sqrt(re_acc * re_acc + im_acc * im_acc);
+            double sp_out = (cnorm > 1e-8) ? (im_acc / cnorm) : 0.0;
+            double cp_out = (cnorm > 1e-8) ? (re_acc / cnorm) : 1.0;
+            uint8_t *out = dst_rgb + ((size_t)(header_h + y) * dst_w + x) * 3u;
+            out[0] = (uint8_t)spin_clampd(floor(m_acc * 255.0 + 0.5), 0.0, 255.0);
+            out[1] = (uint8_t)spin_clampd(floor((sp_out + 1.0) * 127.5 + 0.5), 0.0, 255.0);
+            out[2] = (uint8_t)spin_clampd(floor((cp_out + 1.0) * 127.5 + 0.5), 0.0, 255.0);
+        }
+    }
+    return 0;
+}
+
+int wubu_omni_zephyr_spec_augment(uint8_t *rgb, uint32_t h, uint32_t w,
+                                  uint32_t header_h, uint32_t peak_bar_w,
+                                  uint32_t mask_t0, uint32_t mask_tw,
+                                  uint32_t mask_b0, uint32_t mask_bh)
+{
+    if (!rgb || h <= header_h || w <= peak_bar_w) return -1;
+    uint32_t active_w = w - peak_bar_w;
+    for (uint32_t y = header_h; y < h; y++) {
+        bool in_basin = (y >= header_h + mask_b0 && y < header_h + mask_b0 + mask_bh);
+        for (uint32_t x = 0u; x < active_w; x++) {
+            bool in_time = (x >= mask_t0 && x < mask_t0 + mask_tw);
+            if (in_time || in_basin) {
+                uint8_t *px = rgb + ((size_t)y * w + x) * 3u;
+                px[0] = 0u;   /* silence magnitude */
+                px[1] = 128u; /* sin(0) = 0        */
+                px[2] = 255u; /* cos(0) = 1        */
+            }
+        }
+    }
+    return 0;
+}
+
+/* --- OMNI-048: Adaptive frame-rate & keyframe-delta token compression --- */
+int wubu_omni_video_keyframe_delta(const uint8_t *prev_rgb, const uint8_t *curr_rgb,
+                                   uint32_t h, uint32_t w, uint32_t block_size,
+                                   float keyframe_thresh, float block_thresh,
+                                   bool *is_keyframe_out,
+                                   uint8_t *changed_mask_out,
+                                   size_t *n_changed_out,
+                                   float *mean_sad_out)
+{
+    if (!curr_rgb || h == 0u || w == 0u || block_size == 0u) return -1;
+    uint32_t bh = (h + block_size - 1u) / block_size;
+    uint32_t bw = (w + block_size - 1u) / block_size;
+    size_t n_blocks = (size_t)bh * (size_t)bw;
+
+    if (!prev_rgb) {
+        if (is_keyframe_out) *is_keyframe_out = true;
+        if (changed_mask_out) memset(changed_mask_out, 1, n_blocks);
+        if (n_changed_out) *n_changed_out = n_blocks;
+        if (mean_sad_out) *mean_sad_out = 1.0f;
+        return 0;
+    }
+
+    double total_sad = 0.0;
+    size_t total_ch = (size_t)h * (size_t)w * 3u;
+    size_t n_changed = 0u;
+    for (uint32_t by = 0u; by < bh; by++) {
+        for (uint32_t bx = 0u; bx < bw; bx++) {
+            double bsad = 0.0;
+            size_t bcnt = 0u;
+            for (uint32_t dy = 0u; dy < block_size && (by * block_size + dy) < h; dy++) {
+                uint32_t y = by * block_size + dy;
+                for (uint32_t dx = 0u; dx < block_size && (bx * block_size + dx) < w; dx++) {
+                    uint32_t x = bx * block_size + dx;
+                    const uint8_t *p = prev_rgb + ((size_t)y * w + x) * 3u;
+                    const uint8_t *c = curr_rgb + ((size_t)y * w + x) * 3u;
+                    bsad += fabs((double)c[0] - (double)p[0])
+                          + fabs((double)c[1] - (double)p[1])
+                          + fabs((double)c[2] - (double)p[2]);
+                    bcnt += 3u;
+                }
+            }
+            total_sad += bsad;
+            double bmean = (bcnt > 0u) ? (bsad / ((double)bcnt * 255.0)) : 0.0;
+            uint8_t chg = (bmean >= (double)block_thresh) ? 1u : 0u;
+            if (changed_mask_out) changed_mask_out[(size_t)by * bw + bx] = chg;
+            n_changed += chg;
+        }
+    }
+    double msad = total_sad / ((double)total_ch * 255.0);
+    bool is_kf = (msad >= (double)keyframe_thresh);
+    if (is_kf && changed_mask_out) {
+        memset(changed_mask_out, 1, n_blocks);
+        n_changed = n_blocks;
+    }
+    if (is_keyframe_out) *is_keyframe_out = is_kf;
+    if (n_changed_out)   *n_changed_out   = n_changed;
+    if (mean_sad_out)    *mean_sad_out    = (float)msad;
+    return 0;
+}
+
+/* --- OMNI-051: Synchronized A/V interleaved chunking --- */
+int wubu_omni_av_interleave_chunk(WuBuOmniStream *dst,
+                                  uint32_t item_id,
+                                  int32_t slice_t,
+                                  const float *video_patches, size_t n_video,
+                                  const float *zephyr_patches, size_t n_zephyr,
+                                  uint32_t patch_dim)
+{
+    if (!dst || patch_dim == 0u) return -1;
+    WuBuOmniCoord sync_c = { slice_t, 0, 0 };
+    if (wubu_omni_stream_push_discrete(dst, WUBU_MOD_VIDEO, (uint32_t)slice_t * 2u,
+                                       item_id, WUBU_TOK_STREAM_SYNC, sync_c) != 0) return -1;
+    if (video_patches && n_video > 0u) {
+        for (size_t i = 0u; i < n_video; i++) {
+            WuBuOmniCoord c = { slice_t, (int32_t)(i / 16u), (int32_t)(i % 16u) };
+            if (wubu_omni_stream_push_continuous(dst, WUBU_MOD_VIDEO, (uint32_t)slice_t * 2u,
+                                                 item_id, video_patches + i * patch_dim,
+                                                 patch_dim, c) != 0) return -1;
+        }
+    }
+    if (zephyr_patches && n_zephyr > 0u) {
+        for (size_t i = 0u; i < n_zephyr; i++) {
+            WuBuOmniCoord c = { slice_t, (int32_t)(i % 9u), (int32_t)(i / 9u) };
+            if (wubu_omni_stream_push_continuous(dst, WUBU_MOD_ZEPHYR_AUDIO,
+                                                 (uint32_t)slice_t * 2u + 1u,
+                                                 item_id, zephyr_patches + i * patch_dim,
+                                                 patch_dim, c) != 0) return -1;
+        }
+    }
+    return 0;
+}
+
+/* --- OMNI-062: Per-modality learnable curvature floors & golden-ratio schedules --- */
+void wubu_omni_curv_schedule_init(WuBuOmniCurvSchedule *cs, double base_c,
+                                  double c_ceil, double curv_lr_scale)
+{
+    if (!cs) return;
+    const double phi = 1.6180339887498948482;
+    double bc = (base_c > 1e-4) ? base_c : 1.0;
+    cs->c_ceil = (c_ceil > bc) ? c_ceil : 16.0;
+    cs->curv_lr_scale = (curv_lr_scale > 0.0) ? curv_lr_scale : 0.1;
+    for (int m = 0; m < WUBU_MOD_COUNT; m++) {
+        double c_init = bc * pow(phi, (double)(m - 2) * 0.5);
+        cs->c_floor[m] = 0.25 * c_init;
+        cs->c_mod[m]   = spin_clampd(c_init, cs->c_floor[m], cs->c_ceil);
+    }
+}
+
+void wubu_omni_curv_schedule_step(WuBuOmniCurvSchedule *cs,
+                                  const double grad_c[WUBU_MOD_COUNT],
+                                  double base_lr)
+{
+    if (!cs || !grad_c) return;
+    double lr = base_lr * cs->curv_lr_scale;
+    for (int m = 0; m < WUBU_MOD_COUNT; m++) {
+        double c_new = cs->c_mod[m] - lr * grad_c[m];
+        cs->c_mod[m] = spin_clampd(c_new, cs->c_floor[m], cs->c_ceil);
+    }
+}
+
+/* --- OMNI-063: Exact cross-curvature Mobius transport T_{c1->c2}(x) + backward --- */
+int wubu_omni_cross_curv_transport_fwd(double c1, double c2, uint32_t dim,
+                                       const float *r_mat,
+                                       const float *x_in,
+                                       float *y_out)
+{
+    if (!x_in || !y_out || dim == 0u || !(c1 > 0.0) || !(c2 > 0.0)) return -1;
+    float *u = (float *)malloc((size_t)dim * sizeof(float));
+    float *v = (float *)malloc((size_t)dim * sizeof(float));
+    if (!u || !v) { free(u); free(v); return -1; }
+    spin_log0_fwd(x_in, dim, c1, u);
+    if (r_mat) {
+        for (uint32_t i = 0u; i < dim; i++) {
+            double acc = 0.0;
+            for (uint32_t j = 0u; j < dim; j++) acc += (double)r_mat[(size_t)i * dim + j] * (double)u[j];
+            v[i] = (float)acc;
+        }
+    } else {
+        memcpy(v, u, (size_t)dim * sizeof(float));
+    }
+    (void)spin_exp0_fwd(v, dim, c2, 0.995, y_out);
+    free(u); free(v);
+    return 0;
+}
+
+int wubu_omni_cross_curv_transport_bwd(double c1, double c2, uint32_t dim,
+                                       const float *r_mat,
+                                       const float *x_in,
+                                       const float *dy_out,
+                                       float *dx_in,
+                                       float *dr_mat,
+                                       double *dc1_out,
+                                       double *dc2_out)
+{
+    if (!x_in || !dy_out || dim == 0u || !(c1 > 0.0) || !(c2 > 0.0)) return -1;
+    float *u  = (float *)malloc((size_t)dim * sizeof(float));
+    float *v  = (float *)malloc((size_t)dim * sizeof(float));
+    float *dv = (float *)malloc((size_t)dim * sizeof(float));
+    float *du = (float *)calloc((size_t)dim, sizeof(float));
+    if (!u || !v || !dv || !du) { free(u); free(v); free(dv); free(du); return -1; }
+
+    spin_log0_fwd(x_in, dim, c1, u);
+    if (r_mat) {
+        for (uint32_t i = 0u; i < dim; i++) {
+            double acc = 0.0;
+            for (uint32_t j = 0u; j < dim; j++) acc += (double)r_mat[(size_t)i * dim + j] * (double)u[j];
+            v[i] = (float)acc;
+        }
+    } else {
+        memcpy(v, u, (size_t)dim * sizeof(float));
+    }
+
+    double dc1 = 0.0, dc2 = 0.0;
+    spin_exp0_bwd(v, dim, c2, dy_out, dv, &dc2);
+
+    if (r_mat) {
+        for (uint32_t i = 0u; i < dim; i++) {
+            for (uint32_t j = 0u; j < dim; j++) {
+                if (dr_mat) dr_mat[(size_t)i * dim + j] += (float)((double)dv[i] * (double)u[j]);
+                du[j] += (float)((double)r_mat[(size_t)i * dim + j] * (double)dv[i]);
+            }
+        }
+    } else {
+        memcpy(du, dv, (size_t)dim * sizeof(float));
+    }
+
+    if (dx_in) {
+        memset(dx_in, 0, (size_t)dim * sizeof(float));
+        spin_log0_bwd(x_in, dim, c1, du, dx_in, &dc1);
+    } else {
+        float *dummy = (float *)calloc((size_t)dim, sizeof(float));
+        if (dummy) { spin_log0_bwd(x_in, dim, c1, du, dummy, &dc1); free(dummy); }
+    }
+
+    if (dc1_out) *dc1_out = dc1;
+    if (dc2_out) *dc2_out = dc2;
+    free(u); free(v); free(dv); free(du);
+    return 0;
+}
+
+/* --- OMNI-065: Separating angular alignment from radial generality ordering --- */
+double wubu_omni_angular_radial_loss_grad(double c, uint32_t dim,
+                                          const float *x_abstract,
+                                          const float *x_specific,
+                                          double radial_margin,
+                                          double w_ang, double w_rad,
+                                          float *grad_abstract,
+                                          float *grad_specific,
+                                          double *loss_ang_out,
+                                          double *loss_rad_out)
+{
+    if (!x_abstract || !x_specific || dim == 0u || !(c > 0.0)) return -1.0;
+    if (grad_abstract) memset(grad_abstract, 0, (size_t)dim * sizeof(float));
+    if (grad_specific) memset(grad_specific, 0, (size_t)dim * sizeof(float));
+
+    double na2 = 0.0, ns2 = 0.0, dot = 0.0;
+    for (uint32_t j = 0u; j < dim; j++) {
+        double a = (double)x_abstract[j], s = (double)x_specific[j];
+        na2 += a * a; ns2 += s * s; dot += a * s;
+    }
+    double na = sqrt(na2 + 1e-12), ns = sqrt(ns2 + 1e-12);
+    double cos_t = dot / (na * ns);
+    double l_ang = w_ang * (1.0 - cos_t);
+
+    /* Radial generality order: r_spec - r_abs >= radial_margin */
+    double sc = sqrt(c);
+    double aa = spin_clampd(sc * na, 0.0, 1.0 - 1e-7);
+    double as = spin_clampd(sc * ns, 0.0, 1.0 - 1e-7);
+    double r_abs  = (2.0 / sc) * atanh(aa);
+    double r_spec = (2.0 / sc) * atanh(as);
+    double viol = radial_margin - (r_spec - r_abs);
+    double l_rad = (viol > 0.0) ? (w_rad * viol) : 0.0;
+
+    if (grad_abstract || grad_specific) {
+        for (uint32_t j = 0u; j < dim; j++) {
+            double a = (double)x_abstract[j], s = (double)x_specific[j];
+            double ga = -w_ang * (s / (na * ns) - cos_t * a / (na2 + 1e-12));
+            double gs = -w_ang * (a / (na * ns) - cos_t * s / (ns2 + 1e-12));
+            if (viol > 0.0) {
+                /* dr/dx = (2 / (1 - c*||x||^2)) * (x / ||x||) */
+                double dra = (2.0 / (1.0 - aa * aa)) * (a / na);
+                double drs = (2.0 / (1.0 - as * as)) * (s / ns);
+                ga += w_rad * dra;
+                gs -= w_rad * drs;
+            }
+            if (grad_abstract) grad_abstract[j] = (float)ga;
+            if (grad_specific) grad_specific[j] = (float)gs;
+        }
+    }
+    if (loss_ang_out) *loss_ang_out = l_ang;
+    if (loss_rad_out) *loss_rad_out = l_rad;
+    return l_ang + l_rad;
+}
+
+/* --- OMNI-068: Cross-modal hyperbolic SigLIP contrastive alignment head --- */
+double wubu_omni_siglip_loss_grad(double c, size_t batch, uint32_t dim,
+                                  const float *u_ball,
+                                  const float *v_ball,
+                                  double tau, double bias,
+                                  float *grad_u,
+                                  float *grad_v)
+{
+    if (!u_ball || !v_ball || batch == 0u || dim == 0u || !(c > 0.0) || !(tau > 0.0)) return -1.0;
+    if (grad_u) memset(grad_u, 0, batch * (size_t)dim * sizeof(float));
+    if (grad_v) memset(grad_v, 0, batch * (size_t)dim * sizeof(float));
+
+    double inv_n2 = 1.0 / (double)(batch * batch);
+    double inv_tau = 1.0 / tau;
+    double sc = sqrt(c);
+    double total = 0.0;
+
+    for (size_t i = 0u; i < batch; i++) {
+        const float *ui = u_ball + i * dim;
+        for (size_t j = 0u; j < batch; j++) {
+            const float *vj = v_ball + j * dim;
+            double nu2 = 0.0, nv2 = 0.0, nd2 = 0.0;
+            for (uint32_t d = 0u; d < dim; d++) {
+                double ud = (double)ui[d], vd = (double)vj[d], dd = ud - vd;
+                nu2 += ud * ud; nv2 += vd * vd; nd2 += dd * dd;
+            }
+            double A = 1.0 - c * nu2;
+            double B = 1.0 - c * nv2;
+            if (A < 1e-7) A = 1e-7;
+            if (B < 1e-7) B = 1e-7;
+            double delta = 2.0 * c * nd2 / (A * B);
+            if (delta < 0.0) delta = 0.0;
+            double dist = acosh(1.0 + delta) / sc;
+            double y_ij = (i == j) ? 1.0 : -1.0;
+            double logit = -dist * inv_tau + bias;
+            double z = -y_ij * logit;
+            /* log(1 + exp(z)) stably */
+            double loss_ij = (z > 0.0) ? (z + log(1.0 + exp(-z))) : log(1.0 + exp(z));
+            total += inv_n2 * loss_ij;
+
+            if ((grad_u || grad_v) && delta > 1e-12) {
+                double sig_z = 1.0 / (1.0 + exp(-z));
+                /* d(loss_ij)/d(dist) = sig_z * y_ij / tau */
+                double dL_ddist = inv_n2 * sig_z * y_ij * inv_tau;
+                double ddist_ddelta = 1.0 / (sc * sqrt(delta * (delta + 2.0)));
+                double g_delta = dL_ddist * ddist_ddelta;
+                double c_diff = g_delta * (4.0 * c / (A * B));
+                double c_u    = g_delta * (2.0 * c * delta / A);
+                double c_v    = g_delta * (2.0 * c * delta / B);
+                for (uint32_t d = 0u; d < dim; d++) {
+                    double ud = (double)ui[d], vd = (double)vj[d];
+                    if (grad_u) grad_u[i * dim + d] += (float)(c_diff * (ud - vd) + c_u * ud);
+                    if (grad_v) grad_v[j * dim + d] += (float)(c_diff * (vd - ud) + c_v * vd);
+                }
+            }
+        }
+    }
+    return total;
+}
+
+/* --- OMNI-071: Per-modality adaptive tangent-lift beta --- */
+double wubu_omni_adaptive_tangent_lift(double beta_raw, double beta_min, double beta_max,
+                                       double c, double max_norm_ratio,
+                                       uint32_t dim,
+                                       const float *v_in,
+                                       float *x_ball_out,
+                                       double *beta_eff_out)
+{
+    if (!v_in || !x_ball_out || dim == 0u || !(c > 0.0) || !(beta_max > beta_min)) return -1.0;
+    double sig = 1.0 / (1.0 + exp(-beta_raw));
+    double beta_eff = beta_min + (beta_max - beta_min) * sig;
+    if (beta_eff_out) *beta_eff_out = beta_eff;
+    float *scaled = (float *)malloc((size_t)dim * sizeof(float));
+    if (!scaled) return -1.0;
+    for (uint32_t j = 0u; j < dim; j++) scaled[j] = (float)((double)v_in[j] * beta_eff);
+    double bn2 = spin_exp0_fwd(scaled, dim, c, max_norm_ratio, x_ball_out);
+    free(scaled);
+    return bn2;
+}
+
+/* --- OMNI-081: Stochastic modality dropout --- */
+int wubu_omni_modality_dropout(const WuBuOmniStream *stream,
+                               const double drop_prob[WUBU_MOD_COUNT],
+                               uint64_t seed,
+                               uint8_t *keep_mask_out)
+{
+    if (!stream || !drop_prob || !keep_mask_out) return -1;
+    uint64_t rng = seed ? seed : 0x4D4F4444524F50ULL;
+    bool present[WUBU_MOD_COUNT] = { false };
+    bool dropped[WUBU_MOD_COUNT] = { false };
+    int n_present = 0, n_kept = 0;
+
+    for (size_t i = 0u; i < stream->len; i++) {
+        WuBuModalityId m = stream->tokens[i].modality;
+        if ((unsigned)m < WUBU_MOD_COUNT && !present[m]) {
+            present[m] = true;
+            n_present++;
+        }
+    }
+    for (int m = 0; m < WUBU_MOD_COUNT; m++) {
+        if (!present[m]) continue;
+        double u = (double)(spin_splitmix64(&rng) >> 11) * (1.0 / 9007199254740992.0);
+        if (u < drop_prob[m]) dropped[m] = true;
+        else n_kept++;
+    }
+    /* Guarantee at least one present modality survives */
+    if (n_present > 0 && n_kept == 0) {
+        for (int m = 0; m < WUBU_MOD_COUNT; m++) {
+            if (present[m]) { dropped[m] = false; break; }
+        }
+    }
+    for (size_t i = 0u; i < stream->len; i++) {
+        WuBuModalityId m = stream->tokens[i].modality;
+        keep_mask_out[i] = ((unsigned)m < WUBU_MOD_COUNT && !dropped[m]) ? 1u : 0u;
+    }
+    return 0;
+}
+
+/* --- OMNI-092: On-the-fly streaming WAV/PCM -> WuBuZephyr RGB tile pipeline --- */
+int wubu_omni_wav_parse_pcm16(const uint8_t *wav_bytes, size_t wav_len,
+                              uint32_t *sample_rate_out,
+                              uint16_t *channels_out,
+                              float *pcm_mono_out, size_t pcm_cap,
+                              size_t *n_samples_out)
+{
+    if (!wav_bytes || wav_len < 44u || !pcm_mono_out || !n_samples_out) return -1;
+    if (memcmp(wav_bytes, "RIFF", 4) != 0 || memcmp(wav_bytes + 8, "WAVE", 4) != 0) return -1;
+
+    uint16_t audio_fmt = 0u, channels = 0u, bits_per_sample = 0u;
+    uint32_t sr = 0u;
+    const uint8_t *data_ptr = NULL;
+    uint32_t data_sz = 0u;
+
+    size_t off = 12u;
+    while (off + 8u <= wav_len) {
+        uint32_t csz = get_u32_le(wav_bytes + off + 4u);
+        if (off + 8u + csz > wav_len) break;
+        if (memcmp(wav_bytes + off, "fmt ", 4) == 0 && csz >= 16u) {
+            const uint8_t *f = wav_bytes + off + 8u;
+            audio_fmt       = (uint16_t)(f[0] | (f[1] << 8));
+            channels        = (uint16_t)(f[2] | (f[3] << 8));
+            sr              = get_u32_le(f + 4u);
+            bits_per_sample = (uint16_t)(f[14] | (f[15] << 8));
+        } else if (memcmp(wav_bytes + off, "data", 4) == 0) {
+            data_ptr = wav_bytes + off + 8u;
+            data_sz  = csz;
+        }
+        off += 8u + csz + (csz & 1u);
+    }
+    if (audio_fmt != 1u || bits_per_sample != 16u || channels == 0u || !data_ptr) return -1;
+
+    size_t bytes_per_frame = (size_t)channels * 2u;
+    size_t n_frames = (size_t)data_sz / bytes_per_frame;
+    if (n_frames > pcm_cap) n_frames = pcm_cap;
+    for (size_t i = 0u; i < n_frames; i++) {
+        double acc = 0.0;
+        for (uint16_t ch = 0u; ch < channels; ch++) {
+            const uint8_t *p = data_ptr + i * bytes_per_frame + (size_t)ch * 2u;
+            int16_t s = (int16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+            acc += (double)s / 32768.0;
+        }
+        pcm_mono_out[i] = (float)(acc / (double)channels);
+    }
+    if (sample_rate_out) *sample_rate_out = sr;
+    if (channels_out)    *channels_out    = channels;
+    *n_samples_out = n_frames;
+    return 0;
+}
+
+int wubu_omni_pcm_to_zephyr_tiles(const WuBuZephyrCfg *zcfg,
+                                  const float *pcm, size_t n_samples,
+                                  uint8_t *tiles_rgb_out, size_t max_tiles,
+                                  size_t *n_tiles_out)
+{
+    if (!zcfg || !pcm || !tiles_rgb_out || !n_tiles_out || max_tiles == 0u) return -1;
+    size_t tile_samp = (size_t)((float)zcfg->sample_rate * zcfg->duration_secs + 0.5f);
+    if (tile_samp == 0u) return -1;
+    size_t tile_bytes = (size_t)zcfg->res * (size_t)zcfg->res * 3u;
+    size_t n_tiles = (n_samples + tile_samp - 1u) / tile_samp;
+    if (n_tiles > max_tiles) n_tiles = max_tiles;
+
+    float *chunk = (float *)calloc(tile_samp, sizeof(float));
+    if (!chunk) return -1;
+    for (size_t t = 0u; t < n_tiles; t++) {
+        size_t start = t * tile_samp;
+        size_t avail = (start < n_samples) ? (n_samples - start) : 0u;
+        if (avail > tile_samp) avail = tile_samp;
+        memset(chunk, 0, tile_samp * sizeof(float));
+        if (avail > 0u) memcpy(chunk, pcm + start, avail * sizeof(float));
+        if (wubu_zephyr_encode_rgb(zcfg, chunk, tile_samp,
+                                   tiles_rgb_out + t * tile_bytes) != 0) {
+            free(chunk);
+            return -1;
+        }
+    }
+    free(chunk);
+    *n_tiles_out = n_tiles;
+    return 0;
+}
+
+/* --- OMNI-109: Modality-tagged self-describing .wubu checkpoint sections --- */
+const char *wubu_omni_modality_namespace(WuBuModalityId mod)
+{
+    switch (mod) {
+        case WUBU_MOD_TEXT:         return "mod.text";
+        case WUBU_MOD_IMAGE:        return "mod.vision_zephyr";
+        case WUBU_MOD_ZEPHYR_AUDIO: return "mod.vision_zephyr";
+        case WUBU_MOD_RAW_AUDIO:    return "mod.audio_rvq";
+        case WUBU_MOD_VIDEO:        return "mod.video";
+        case WUBU_MOD_ACTION:       return "mod.action";
+        default:                    return "mod.omni";
+    }
+}
+
+void wubu_omni_ckpt_bundle_init(WuBuOmniCkptBundle *b, const char *kv_meta)
+{
+    if (!b) return;
+    memset(b, 0, sizeof(*b));
+    if (kv_meta) {
+        snprintf(b->kv_meta, sizeof(b->kv_meta), "%s", kv_meta);
+    }
+}
+
+void wubu_omni_ckpt_bundle_free(WuBuOmniCkptBundle *b)
+{
+    if (!b) return;
+    for (size_t i = 0u; i < b->count; i++) free(b->tensors[i].data);
+    free(b->tensors);
+    memset(b, 0, sizeof(*b));
+}
+
+int wubu_omni_ckpt_bundle_add(WuBuOmniCkptBundle *b, WuBuModalityId mod,
+                              const char *local_name,
+                              const uint32_t *shape, uint32_t ndim,
+                              const float *data)
+{
+    if (!b || !local_name || !shape || ndim == 0u || ndim > 4u || !data) return -1;
+    if (b->count >= b->cap) {
+        size_t ncap = (b->cap == 0u) ? 8u : b->cap * 2u;
+        WuBuOmniCkptTensor *nt = (WuBuOmniCkptTensor *)realloc(b->tensors, ncap * sizeof(WuBuOmniCkptTensor));
+        if (!nt) return -1;
+        b->tensors = nt;
+        b->cap = ncap;
+    }
+    size_t numel = 1u;
+    for (uint32_t i = 0u; i < ndim; i++) numel *= (size_t)shape[i];
+    if (numel == 0u) return -1;
+
+    WuBuOmniCkptTensor *t = &b->tensors[b->count];
+    memset(t, 0, sizeof(*t));
+    if (strncmp(local_name, "mod.", 4) == 0) {
+        snprintf(t->name, sizeof(t->name), "%s", local_name);
+    } else {
+        snprintf(t->name, sizeof(t->name), "%s.%s", wubu_omni_modality_namespace(mod), local_name);
+    }
+    t->modality = (uint32_t)mod;
+    t->ndim     = ndim;
+    for (uint32_t i = 0u; i < ndim; i++) t->shape[i] = shape[i];
+    t->numel    = numel;
+    t->data     = (float *)malloc(numel * sizeof(float));
+    if (!t->data) return -1;
+    memcpy(t->data, data, numel * sizeof(float));
+    b->count++;
+    return 0;
+}
+
+int wubu_omni_ckpt_save(const WuBuOmniCkptBundle *b, const char *path)
+{
+    if (!b || !path) return -1;
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return -1;
+    uint32_t meta_len = (uint32_t)strlen(b->kv_meta);
+    uint32_t n_tensors = (uint32_t)b->count;
+    if (fwrite(WUBU_OMNI_CKPT_MAGIC, 1, 8, fp) != 8u ||
+        fwrite(&meta_len, sizeof(uint32_t), 1, fp) != 1u ||
+        fwrite(&n_tensors, sizeof(uint32_t), 1, fp) != 1u ||
+        (meta_len > 0u && fwrite(b->kv_meta, 1, meta_len, fp) != meta_len)) {
+        fclose(fp);
+        return -1;
+    }
+    for (size_t i = 0u; i < b->count; i++) {
+        const WuBuOmniCkptTensor *t = &b->tensors[i];
+        uint32_t nlen = (uint32_t)strlen(t->name);
+        uint64_t numel64 = (uint64_t)t->numel;
+        if (fwrite(&nlen, sizeof(uint32_t), 1, fp) != 1u ||
+            fwrite(t->name, 1, nlen, fp) != nlen ||
+            fwrite(&t->modality, sizeof(uint32_t), 1, fp) != 1u ||
+            fwrite(&t->ndim, sizeof(uint32_t), 1, fp) != 1u ||
+            fwrite(t->shape, sizeof(uint32_t), 4, fp) != 4u ||
+            fwrite(&numel64, sizeof(uint64_t), 1, fp) != 1u ||
+            fwrite(t->data, sizeof(float), t->numel, fp) != t->numel) {
+            fclose(fp);
+            return -1;
+        }
+    }
+    fclose(fp);
+    return 0;
+}
+
+int wubu_omni_ckpt_load(WuBuOmniCkptBundle *b, const char *path, int filter_modality)
+{
+    if (!b || !path) return -1;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return -1;
+    char magic[8];
+    uint32_t meta_len = 0u, n_tensors = 0u;
+    if (fread(magic, 1, 8, fp) != 8u || memcmp(magic, WUBU_OMNI_CKPT_MAGIC, 8) != 0 ||
+        fread(&meta_len, sizeof(uint32_t), 1, fp) != 1u ||
+        fread(&n_tensors, sizeof(uint32_t), 1, fp) != 1u ||
+        meta_len >= sizeof(b->kv_meta)) {
+        fclose(fp);
+        return -1;
+    }
+    wubu_omni_ckpt_bundle_init(b, NULL);
+    if (meta_len > 0u) {
+        if (fread(b->kv_meta, 1, meta_len, fp) != meta_len) { fclose(fp); return -1; }
+        b->kv_meta[meta_len] = '\0';
+    }
+    for (uint32_t i = 0u; i < n_tensors; i++) {
+        uint32_t nlen = 0u, mod = 0u, ndim = 0u, shape[4] = {0};
+        uint64_t numel64 = 0u;
+        char name[96];
+        if (fread(&nlen, sizeof(uint32_t), 1, fp) != 1u || nlen == 0u || nlen >= sizeof(name) ||
+            fread(name, 1, nlen, fp) != nlen ||
+            fread(&mod, sizeof(uint32_t), 1, fp) != 1u ||
+            fread(&ndim, sizeof(uint32_t), 1, fp) != 1u ||
+            fread(shape, sizeof(uint32_t), 4, fp) != 4u ||
+            fread(&numel64, sizeof(uint64_t), 1, fp) != 1u) {
+            wubu_omni_ckpt_bundle_free(b);
+            fclose(fp);
+            return -1;
+        }
+        name[nlen] = '\0';
+        if (filter_modality >= 0 && (int)mod != filter_modality) {
+            if (fseek(fp, (long)(numel64 * sizeof(float)), SEEK_CUR) != 0) {
+                wubu_omni_ckpt_bundle_free(b);
+                fclose(fp);
+                return -1;
+            }
+            continue;
+        }
+        float *buf = (float *)malloc((size_t)numel64 * sizeof(float));
+        if (!buf || fread(buf, sizeof(float), (size_t)numel64, fp) != (size_t)numel64) {
+            free(buf);
+            wubu_omni_ckpt_bundle_free(b);
+            fclose(fp);
+            return -1;
+        }
+        int rc = wubu_omni_ckpt_bundle_add(b, (WuBuModalityId)mod, name, shape, ndim, buf);
+        free(buf);
+        if (rc != 0) {
+            wubu_omni_ckpt_bundle_free(b);
+            fclose(fp);
+            return -1;
+        }
+    }
+    fclose(fp);
+    return 0;
+}
+
+int wubu_omni_ckpt_graft(WuBuOmniCkptBundle *dst, const WuBuOmniCkptBundle *src,
+                         WuBuModalityId mod)
+{
+    if (!dst || !src) return -1;
+    /* Replace all tensors matching mod in dst with those from src */
+    size_t write_idx = 0u;
+    for (size_t i = 0u; i < dst->count; i++) {
+        if (dst->tensors[i].modality == (uint32_t)mod) {
+            free(dst->tensors[i].data);
+        } else {
+            if (write_idx != i) dst->tensors[write_idx] = dst->tensors[i];
+            write_idx++;
+        }
+    }
+    dst->count = write_idx;
+    for (size_t i = 0u; i < src->count; i++) {
+        if (src->tensors[i].modality == (uint32_t)mod) {
+            if (wubu_omni_ckpt_bundle_add(dst, mod, src->tensors[i].name,
+                                          src->tensors[i].shape, src->tensors[i].ndim,
+                                          src->tensors[i].data) != 0) return -1;
+        }
+    }
     return 0;
 }

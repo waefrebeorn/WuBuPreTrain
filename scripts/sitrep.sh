@@ -17,16 +17,7 @@ echo "active_wubu_procs: $(pgrep -a wubu || echo none)"
 echo "zombies: $(ps -eo pid,ppid,stat,comm | awk '$3 ~ /Z/' | wc -l)"
 
 if [ -f "$SITREP_JSON" ]; then
-  python3 - "$SITREP_JSON" "$BEST_MANIFEST" "$EVAL_HIST" << 'hist_path = os.path.join(os.path.dirname(sys.argv[1]) or ".", "eval_history.jsonl")
-if os.path.isfile(hist_path):
-    try:
-        with open(hist_path) as hf:
-            hlines = [ln.strip() for ln in hf if ln.strip()]
-        if hlines:
-            print(f"eval_history  : {len(hlines)} ticks logged ({hist_path})")
-    except Exception:
-        pass
-PYEOF'
+  python3 - "$SITREP_JSON" "$BEST_MANIFEST" "$EVAL_HIST" << 'PYEOF'
 import json, os, sys
 
 sitrep_path, manifest_path, hist_path = sys.argv[1:4]
