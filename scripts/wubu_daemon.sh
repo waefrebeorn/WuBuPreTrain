@@ -20,6 +20,10 @@ PIDFILE="$REPO_DIR/checkpoints/wubu_daemon.pid"
 SITREP_JSON="$REPO_DIR/checkpoints/sitrep.json"
 SCORECARD_JSON="$REPO_DIR/checkpoints/scorecard.json"
 EVAL_HIST_JSONL="$REPO_DIR/checkpoints/eval_history.jsonl"
+QWEN_EVAL_JSON="$REPO_DIR/checkpoints/qwen_standard_eval.json"
+QWEN_SNAP="$REPO_DIR/checkpoints/qwen_eval_snapshot.wubu"
+QWEN_EVAL_LOCK="$REPO_DIR/checkpoints/qwen_eval.lock"
+SAMPLE_LOG="$REPO_DIR/checkpoints/english_samples.log"
 DOREMI_WEIGHTS="$REPO_DIR/checkpoints/doremi_weights.json"
 PARQUET_OFFSETS="$REPO_DIR/checkpoints/parquet_offsets.json"
 LOG_MD="$REPO_DIR/checkpoints/training_log.md"
@@ -71,6 +75,42 @@ ensure_fw_val() {
   fi
 }
 
+run_periodic_qwen_eval() {
+  local cycle="$1"
+  [ -f "$REPO_DIR/scripts/wubu_qwen_eval.py" ] || return 0
+  [ -x "$REPO_DIR/wubu_fast" ] && [ -f "$CKPT" ] || return 0
+  # Snapshot the checkpoint so the background eval never races the next training
+  # chunk. flock makes this single-flight; the subshell is detached and disowned
+  # so the training loop never blocks and leaves no zombies behind.
+  (
+    exec 8>"$QWEN_EVAL_LOCK"
+    flock -n 8 || exit 0
+    cp "$CKPT" "$QWEN_SNAP.tmp" 2>/dev/null || exit 0
+    mv -f "$QWEN_SNAP.tmp" "$QWEN_SNAP"
+    python3 "$REPO_DIR/scripts/wubu_qwen_eval.py" \
+      --checkpoint "$QWEN_SNAP" --bin "$REPO_DIR/wubu_fast" \
+      --fast --out "$QWEN_EVAL_JSON" \
+      --train-data "$REPLAY_FILE" >> "$DAEMON_LOG" 2>&1
+  ) >> "$DAEMON_LOG" 2>&1 &
+  disown 2>/dev/null || true
+}
+
+log_english_sample() {
+  local cycle="$1"
+  [ -f "$CKPT" ] || return 0
+  [ -x "$REPO_DIR/wubu_fast" ] || return 0
+  local prompt="${WUBU_SAMPLE_PROMPT:-The future of artificial intelligence is}"
+  local text
+  text=$("$REPO_DIR/wubu_fast" --load "$CKPT" \
+      --prompt "$prompt" --tokens "${WUBU_SAMPLE_TOKENS:-32}" \
+      --temp "${WUBU_SAMPLE_TEMP:-0.8}" --top-p 0.9 \
+      --seed "$((1000 + cycle))" 2>/dev/null | LC_ALL=C tr -cd '\40-\176' | head -c 240 || true)
+  if [ -n "$text" ]; then
+    printf -- '[%s] cycle=%s prompt="%s" sample="%s"\n' \
+      "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$cycle" "$prompt" "$text" >> "$SAMPLE_LOG"
+  fi
+}
+
 read_cfg() {
   python3 - "$CFG_JSON" "$1" << 'PYEOF'
 import json, sys, os
@@ -82,6 +122,8 @@ cfg = {
     "rollback_bpc_delta": 0.75,
     "scorecard_every_cycles": 10,
     "scorecard_samples": 200,
+    "qwen_eval_every_cycles": 20,
+    "sample_every_cycles": 5,
     "scheduler": "drr",
     "quality_filter": True,
     "dedup": True,
@@ -154,6 +196,8 @@ replay_rat  = clamp_float(cfg.get("replay_ratio"), 0.0, 0.90, 0.50)
 rb_delta    = clamp_float(cfg.get("rollback_bpc_delta"), 0.05, 10.0, 0.75)
 sc_every    = clamp_int(cfg.get("scorecard_every_cycles"), 0, 1000, 10)
 sc_samples  = clamp_int(cfg.get("scorecard_samples"), 4, 200, 200)
+qwen_every  = clamp_int(cfg.get("qwen_eval_every_cycles"), 0, 10000, 20)
+sample_every = clamp_int(cfg.get("sample_every_cycles"), 0, 10000, 5)
 scheduler   = str(cfg.get("scheduler", "drr")).lower()
 if scheduler not in ("weighted", "drr"):
     scheduler = "weighted"
@@ -229,7 +273,7 @@ for k, flag, allowed in [
 extra_flags = " ".join(extra)
 mix_json = json.dumps(mix, separators=(",", ":"))
 stream_flags_str = " ".join(stream_flags)
-print(f"{chunk_steps}|{batch}|{workers}|{lr}|{max_bytes}|{row_stride}|{sleep_sec}|{replay_rat}|{mix_label}|{primary['config']}|{primary['split']}|{primary['field']}|{extra_flags}|{mix_json}|{rb_delta}|{sc_every}|{sc_samples}|{stream_flags_str}")
+print(f"{chunk_steps}|{batch}|{workers}|{lr}|{max_bytes}|{row_stride}|{sleep_sec}|{replay_rat}|{mix_label}|{primary['config']}|{primary['split']}|{primary['field']}|{extra_flags}|{mix_json}|{rb_delta}|{sc_every}|{sc_samples}|{qwen_every}|{sample_every}|{stream_flags_str}")
 PYEOF
 }
 
@@ -495,7 +539,7 @@ while true; do
     continue
   fi
 
-  IFS='|' read -r CHUNK_STEPS BATCH WORKERS LR MAX_BYTES ROW_STRIDE SLEEP_BETWEEN REPLAY_RATIO DS_NAME DS_CFG DS_SPLIT DS_FIELD EXTRA_FLAGS MIX_SPEC RB_DELTA SC_EVERY SC_SAMPLES STREAM_FLAGS <<< "$(read_cfg "$cycle")"
+  IFS='|' read -r CHUNK_STEPS BATCH WORKERS LR MAX_BYTES ROW_STRIDE SLEEP_BETWEEN REPLAY_RATIO DS_NAME DS_CFG DS_SPLIT DS_FIELD EXTRA_FLAGS MIX_SPEC RB_DELTA SC_EVERY SC_SAMPLES QWEN_EVERY SAMPLE_EVERY STREAM_FLAGS <<< "$(read_cfg "$cycle")"
   EFF_LR=$(python3 -c "print(f'{max(1e-6, float($LR) * float($lr_damp_factor)):.8g}')")
   offset=$(get_offset)
   DOREMI_ARG=""
@@ -524,6 +568,16 @@ while true; do
       VAL_DOMAINS_ARG=""
       [ -s "$FW_VAL_FILE" ] && VAL_DOMAINS_ARG="--val-domains fineweb=$FW_VAL_FILE"
       python3 "$REPO_DIR/scripts/eval_scorecard.py"         --checkpoint "$CKPT" --bin "$REPO_DIR/wubu_fast"         --n-samples "$SC_SAMPLES" --out "$SCORECARD_JSON"         --update-sitrep "$SITREP_JSON" --history-jsonl "$EVAL_HIST_JSONL"         --coherence-check $VAL_DOMAINS_ARG >>"$DAEMON_LOG" 2>&1 || true
+    fi
+
+    # Periodic real English sample logging (non-blocking smoke of live quality)
+    if [ "$SAMPLE_EVERY" -gt 0 ] && [ $((cycle % SAMPLE_EVERY)) -eq 0 ]; then
+      log_english_sample "$cycle" || true
+    fi
+
+    # Periodic lightweight Qwen3-standards eval on a snapshot (single-flight)
+    if [ "$QWEN_EVERY" -gt 0 ] && [ $((cycle % QWEN_EVERY)) -eq 0 ]; then
+      run_periodic_qwen_eval "$cycle" || true
     fi
   else
     reap_children

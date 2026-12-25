@@ -1637,6 +1637,7 @@ static void print_usage(const char *prog)
     printf("WuBu -- Live-Use, Live-Testing C11 Nested Hyperbolic Base Model\n");
     printf("Usage:\n");
     printf("  Train:  %s --train <train.txt> [--val <val.txt>] [--scale tiny|base|cluster|thin16] [--euclid]\n"
+           "             [--d-model D] [--n-layers L] [--n-heads H] [--ctx-len C] [--ff N]\n"
            "             [--steps N] [--max-seconds S] [--batch B] [--workers W] [--lr LR]\n"
            "             [--loops K] [--loop-alpha A] [--stoch-loops] [--contrastive-loop gamma]\n"
            "             [--lambda-conf F] [--tangent-beta F] [--c-min-base F] [--c-min-ratio F]\n"
@@ -1737,6 +1738,10 @@ int main(int argc, char **argv)
     bool        euclid_mode  = false;
     bool        stoch_loops  = false;
     WuBuScalePreset scale    = WUBU_SCALE_BASE;
+    int    d_model_cli        = 0;
+    int    n_layers_cli       = 0;
+    int    n_heads_cli        = 0;
+    int    ctx_len_cli        = 0;
 
     int    loops              = 0;
     bool   has_loop_alpha     = false;
@@ -2060,6 +2065,38 @@ int main(int argc, char **argv)
             }
             ff_width = (int)v;
             has_ff = true;
+        }
+        else if (strcmp(argv[i], "--d-model") == 0 && i + 1 < argc) {
+            long v = atol(argv[++i]);
+            if (v < 8) {
+                fprintf(stderr, "ERROR: --d-model must be >= 8 (got %ld)\n", v);
+                return 1;
+            }
+            d_model_cli = (int)v;
+        }
+        else if (strcmp(argv[i], "--n-layers") == 0 && i + 1 < argc) {
+            long v = atol(argv[++i]);
+            if (v < 1) {
+                fprintf(stderr, "ERROR: --n-layers must be >= 1 (got %ld)\n", v);
+                return 1;
+            }
+            n_layers_cli = (int)v;
+        }
+        else if (strcmp(argv[i], "--n-heads") == 0 && i + 1 < argc) {
+            long v = atol(argv[++i]);
+            if (v < 1) {
+                fprintf(stderr, "ERROR: --n-heads must be >= 1 (got %ld)\n", v);
+                return 1;
+            }
+            n_heads_cli = (int)v;
+        }
+        else if (strcmp(argv[i], "--ctx-len") == 0 && i + 1 < argc) {
+            long v = atol(argv[++i]);
+            if (v < 2) {
+                fprintf(stderr, "ERROR: --ctx-len must be >= 2 (got %ld)\n", v);
+                return 1;
+            }
+            ctx_len_cli = (int)v;
         }
         else if (strcmp(argv[i], "--fast-silu") == 0) {
             fast_silu = true;
@@ -2609,6 +2646,16 @@ int main(int argc, char **argv)
                    resume_path, (unsigned long long)m.step, (unsigned long long)m.tokens_seen, m.best_val_bpc);
         } else {
             WuBuConfig cfg = wubu_preset(scale);
+            if (d_model_cli > 0)  cfg.d_model  = (uint32_t)d_model_cli;
+            if (n_layers_cli > 0) cfg.n_layers = (uint32_t)n_layers_cli;
+            if (n_heads_cli > 0)  cfg.n_heads  = (uint32_t)n_heads_cli;
+            if (ctx_len_cli > 0)  cfg.ctx_len  = (uint32_t)ctx_len_cli;
+            if (cfg.n_heads == 0u || (cfg.d_model % cfg.n_heads) != 0u) {
+                fprintf(stderr, "ERROR: d_model (%u) must be divisible by n_heads (%u)\n",
+                        cfg.d_model, cfg.n_heads);
+                free(val_buf);
+                return 1;
+            }
             cfg.euclidean_mode = euclid_mode ? 1u : 0u;
         if (omni_vocab) cfg.vocab_size = WUBU_OMNI_VOCAB_SIZE;
             if (loops > 0) cfg.n_loops = (uint32_t)loops;

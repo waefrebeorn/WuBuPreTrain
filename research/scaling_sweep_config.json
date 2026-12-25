@@ -1,0 +1,54 @@
+{
+  "description": "Compute-optimal WuBu architecture sweep for the CPU pretraining loop. All four shapes share the live training recipe (GeGLU FFN, hyperbolic ball attention window, delta memory, WSD schedule) and run for identical wall-clock seconds on identical held-out data.",
+  "max_seconds": 30,
+  "batch": 16,
+  "workers": 4,
+  "lr": 0.0008,
+  "seed": 42,
+  "common_flags": [
+    "--ffn-act", "geglu",
+    "--attn-window", "16",
+    "--delta-mem",
+    "--logit-softcap", "30",
+    "--schedule", "wsd",
+    "--wsd-decay-frac", "0.0"
+  ],
+  "configs": [
+    {
+      "name": "A_current",
+      "label": "current d=128 4L ctx=128",
+      "d_model": 128,
+      "n_layers": 4,
+      "n_heads": 16,
+      "ctx_len": 128,
+      "ff": 256
+    },
+    {
+      "name": "B_wide",
+      "label": "3.5M d=192 6L ctx=256",
+      "d_model": 192,
+      "n_layers": 6,
+      "n_heads": 12,
+      "ctx_len": 256,
+      "ff": 256
+    },
+    {
+      "name": "C_wide",
+      "label": "6.5M d=256 6L ctx=256",
+      "d_model": 256,
+      "n_layers": 6,
+      "n_heads": 16,
+      "ctx_len": 256,
+      "ff": 448
+    },
+    {
+      "name": "D_deep_narrow",
+      "label": "deeper narrow 8L d=160 ctx=256",
+      "d_model": 160,
+      "n_layers": 8,
+      "n_heads": 10,
+      "ctx_len": 256,
+      "ff": 288
+    }
+  ]
+}

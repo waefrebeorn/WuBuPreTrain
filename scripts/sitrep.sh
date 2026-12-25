@@ -97,6 +97,34 @@ if os.path.isfile(hist_path):
                 print("  " + line)
     except Exception:
         pass
+qwen_path = os.path.join(ckpt_dir, "qwen_standard_eval.json")
+if os.path.isfile(qwen_path):
+    try:
+        with open(qwen_path, "r", encoding="utf-8") as qf:
+            q = json.load(qf)
+        bms = q.get("benchmarks") or {}
+        scores = []
+        for b in bms.values():
+            if isinstance(b, dict):
+                s = b.get("accuracy", b.get("pass_at_1"))
+                if s is not None:
+                    scores.append(float(s))
+        macro = sum(scores) / len(scores) if scores else 0.0
+        mmlu = bms.get("mmlu") or {}
+        gap = (mmlu.get("gap_pp") or {}).get("Qwen3-0.6B-Base")
+        gap_str = f"{gap:+.2f} pp" if gap is not None else "n/a"
+        print(f"qwen_standard_eval: mode={q.get('mode')} benchmarks={len(bms)} macro_acc={macro:.2f}% mmlu_gap_vs_qwen3={gap_str} @ {q.get('generated_at')}")
+    except Exception:
+        print("qwen_standard_eval: UNREADABLE")
+sample_path = os.path.join(ckpt_dir, "english_samples.log")
+if os.path.isfile(sample_path):
+    try:
+        with open(sample_path, "r", encoding="utf-8") as sf:
+            last = [line.strip() for line in sf if line.strip()][-1:]
+        if last:
+            print("latest_english_sample: " + last[0][:240])
+    except Exception:
+        pass
 print(json.dumps(d, indent=2))
 PYEOF
 else
