@@ -32,6 +32,7 @@
 #define WUBU_MODEL_MAX_LAYERS 16u
 #define WUBU_MODEL_MAX_LOOPS  8u
 #define WUBU_MODEL_MAX_MTP_STEPS  8u
+#define WUBU_MODEL_MAX_NGRAM_BUCKETS 65536u
 #define WUBU_MODEL_MAX_PATCH_SIZE 16u
 #define WUBU_CKPT_MAX_BYTES (2ULL * 1024ULL * 1024ULL * 1024ULL)
 
@@ -123,6 +124,7 @@ typedef struct {
     float    loop_emb_inject;       /* token-embedding injection into loop input */
     uint32_t emb_unit_norm;         /* unit-normalize token embeddings */
     uint32_t bigram_emb;            /* additive 1024-entry hashed bigram embedding */
+    uint32_t ngram_buckets;         /* >0 enables hashed 2/3/4-gram byte embeddings (CLI --ngram-buckets) */
     uint32_t attn_diff;             /* differential paired-head attention */
     uint32_t patch_causal_ent;      /* causal entropy byte-patch segmentation */
     float    patch_ent_ema;         /* EMA beta for causal byte entropy */
@@ -259,6 +261,7 @@ typedef struct {
     size_t         off_lm_dn;              /* V * lm_rank when factored */
     size_t         off_loop_res_w;         /* n_loops when loop_attn_res */
     size_t         off_bigram_emb;         /* 1024 * D when bigram_emb */
+    size_t         off_ngram_emb;          /* 3 * ngram_buckets * D when ngram_buckets > 0 */
     size_t         off_patch_pool_w;       /* D when patch_attn_pool */
     size_t         lo_diff_lambda_attn;    /* H/2 when attn_diff active (per physical layer) */
     /* Wave 4B optional per-layer & global parameter offsets (SIZE_MAX if disabled) */
@@ -401,6 +404,8 @@ typedef struct {
     float         *patch_conv_state; /* (CONV_K-1)*D when patch_local_rec != 0 */
     float         *patch_rec_state;  /* D when patch_local_rec != 0 */
     uint8_t        prev_tok;         /* previous token byte for bigram embedding / patch */
+    uint8_t        ngram_hist[4];    /* last <=3 bytes for hashed 2/3/4-gram embeddings */
+    uint32_t       ngram_hist_len;   /* number of valid bytes in ngram_hist (0..3) */
     float         *loop_out;         /* n_loops * D scratch for loop attention residual */
     float         *loop_prev;        /* D snapshot for loop early-exit check */
     float         *last_hidden;      /* D ln_f-normalized trunk output (speculative drafting) */

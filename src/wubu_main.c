@@ -442,7 +442,7 @@ static void print_usage(const char *prog)
            "             [--steps N] [--max-seconds S] [--batch B] [--workers W] [--lr LR]\n"
            "             [--loops K] [--loop-alpha A] [--stoch-loops] [--contrastive-loop gamma]\n"
            "             [--lambda-conf F] [--tangent-beta F] [--c-min-base F] [--c-min-ratio F]\n"
-"             [--mtp-steps K] [--mtp-weight F] [--patch-size P] [--patch-entropy-thresh F]\n"
+"             [--mtp-steps K] [--mtp-depth K] [--mtp-weight F] [--ngram-buckets N] [--patch-size P] [--patch-entropy-thresh F]\n"
 "             [--delta-mem] [--delta-rank R] [--delta-beta-init F]\n"
 "             [--logit-softcap F] [--ema-decay F]\n"
 "             [--per-head-curv] [--adaptive-tangent-beta] [--orth-inject]\n"
@@ -549,6 +549,10 @@ int main(int argc, char **argv)
     double c_min_ratio        = 1.6180339887498948482;
     bool   has_mtp_steps      = false;
     int    mtp_steps          = 1;
+    bool   has_mtp_depth      = false;
+    int    mtp_depth          = 0;
+    bool   has_ngram_buckets  = false;
+    uint32_t ngram_buckets    = 0u;
     bool   has_mtp_weight     = false;
     double mtp_weight         = 0.3;
     bool   has_patch_size     = false;
@@ -754,6 +758,20 @@ int main(int argc, char **argv)
             if (mtp_steps < 1) mtp_steps = 1;
             if (mtp_steps > (int)WUBU_MODEL_MAX_MTP_STEPS) mtp_steps = (int)WUBU_MODEL_MAX_MTP_STEPS;
             has_mtp_steps = true;
+        }
+        else if (strcmp(argv[i], "--mtp-depth") == 0 && i + 1 < argc) {
+            mtp_depth = atoi(argv[++i]);
+            if (mtp_depth < 0) mtp_depth = 0;
+            if (mtp_depth > 4) mtp_depth = 4;
+            has_mtp_depth = true;
+            if (mtp_depth > 0) spec_mtp = true;
+        }
+        else if (strcmp(argv[i], "--ngram-buckets") == 0 && i + 1 < argc) {
+            long v = atol(argv[++i]);
+            if (v < 0) v = 0;
+            if ((unsigned long)v > WUBU_MODEL_MAX_NGRAM_BUCKETS) v = (long)WUBU_MODEL_MAX_NGRAM_BUCKETS;
+            ngram_buckets = (uint32_t)v;
+            has_ngram_buckets = true;
         }
         else if (strcmp(argv[i], "--mtp-weight") == 0 && i + 1 < argc) {
             mtp_weight = atof(argv[++i]);
@@ -1273,12 +1291,17 @@ int main(int argc, char **argv)
             if (has_yarn_orig_ctx) m.cfg.rope_yarn_orig_ctx = rope_yarn_orig_ctx;
             if (has_delta_state_clip) m.cfg.delta_state_clip = (float)delta_state_clip;
             if (has_doc_reset_byte) m.cfg.doc_reset_byte = doc_reset_byte;
-            if (has_mtp_steps || has_mtp_weight || has_patch_size || has_patch_entropy || delta_mem || has_delta_rank || has_delta_beta ||
+            if (has_mtp_steps || has_mtp_depth || has_ngram_buckets || has_mtp_weight || has_patch_size || has_patch_entropy || delta_mem || has_delta_rank || has_delta_beta ||
                 per_head_curv || adaptive_tangent_beta || orth_inject || has_res_init_scale || attn_qk_norm || has_attn_score_softcap ||
                 head_gate || value_res || res_scale || tie_embeddings || has_ffn_act || mtp_tie_head || patch_local_rec ||
                 has_ff || fast_silu || has_ffn_topk || any_wave3_override(&w3)) {
                 WuBuConfig ov = m.cfg;
                 if (has_mtp_steps) ov.mtp_steps = (uint32_t)mtp_steps;
+                if (has_mtp_depth) {
+                    if (mtp_depth <= 0) ov.mtp_steps = 1u;
+                    else { ov.mtp_steps = (uint32_t)mtp_depth + 1u; ov.mtp_tie_head = 1u; ov.mtp_seq = 1u; }
+                }
+                if (has_ngram_buckets) ov.ngram_buckets = ngram_buckets;
                 if (has_mtp_weight) ov.mtp_weight = (float)mtp_weight;
                 if (has_patch_size) ov.patch_size = (uint32_t)patch_size;
                 if (has_patch_entropy) ov.patch_entropy_thresh = (float)patch_entropy_thresh;
@@ -1325,6 +1348,11 @@ int main(int argc, char **argv)
             if (has_c_min_base) cfg.c_min_base = (float)c_min_base;
             if (has_c_min_ratio) cfg.c_min_ratio = (float)c_min_ratio;
             if (has_mtp_steps) cfg.mtp_steps = (uint32_t)mtp_steps;
+            if (has_mtp_depth) {
+                if (mtp_depth <= 0) cfg.mtp_steps = 1u;
+                else { cfg.mtp_steps = (uint32_t)mtp_depth + 1u; cfg.mtp_tie_head = 1u; cfg.mtp_seq = 1u; }
+            }
+            if (has_ngram_buckets) cfg.ngram_buckets = ngram_buckets;
             if (has_mtp_weight) cfg.mtp_weight = (float)mtp_weight;
             if (has_patch_size) cfg.patch_size = (uint32_t)patch_size;
             if (has_patch_entropy) cfg.patch_entropy_thresh = (float)patch_entropy_thresh;
@@ -1589,9 +1617,14 @@ int main(int argc, char **argv)
             fprintf(stderr, "ERROR: cannot load checkpoint %s\n", eval_path);
             return 1;
         }
-        if (has_mtp_steps || has_mtp_weight || has_patch_size || has_patch_entropy || any_wave3_override(&w3)) {
+        if (has_mtp_steps || has_mtp_depth || has_ngram_buckets || has_mtp_weight || has_patch_size || has_patch_entropy || any_wave3_override(&w3)) {
             WuBuConfig ov = m.cfg;
             if (has_mtp_steps) ov.mtp_steps = (uint32_t)mtp_steps;
+            if (has_mtp_depth) {
+                if (mtp_depth <= 0) ov.mtp_steps = 1u;
+                else { ov.mtp_steps = (uint32_t)mtp_depth + 1u; ov.mtp_tie_head = 1u; ov.mtp_seq = 1u; }
+            }
+            if (has_ngram_buckets) ov.ngram_buckets = ngram_buckets;
             if (has_mtp_weight) ov.mtp_weight = (float)mtp_weight;
             if (has_patch_size) ov.patch_size = (uint32_t)patch_size;
             if (has_patch_entropy) ov.patch_entropy_thresh = (float)patch_entropy_thresh;
@@ -1714,9 +1747,14 @@ int main(int argc, char **argv)
             fprintf(stderr, "ERROR: cannot load checkpoint %s\n", load_path);
             return 1;
         }
-        if (has_mtp_steps || has_mtp_weight || has_patch_size || has_patch_entropy || any_wave3_override(&w3)) {
+        if (has_mtp_steps || has_mtp_depth || has_ngram_buckets || has_mtp_weight || has_patch_size || has_patch_entropy || any_wave3_override(&w3)) {
             WuBuConfig ov = m.cfg;
             if (has_mtp_steps) ov.mtp_steps = (uint32_t)mtp_steps;
+            if (has_mtp_depth) {
+                if (mtp_depth <= 0) ov.mtp_steps = 1u;
+                else { ov.mtp_steps = (uint32_t)mtp_depth + 1u; ov.mtp_tie_head = 1u; ov.mtp_seq = 1u; }
+            }
+            if (has_ngram_buckets) ov.ngram_buckets = ngram_buckets;
             if (has_mtp_weight) ov.mtp_weight = (float)mtp_weight;
             if (has_patch_size) ov.patch_size = (uint32_t)patch_size;
             if (has_patch_entropy) ov.patch_entropy_thresh = (float)patch_entropy_thresh;

@@ -1747,6 +1747,104 @@ static void test_wubu_mtp_and_patch_nesting(void)
     wubu_free(&m_patch);
 }
 
+/* ---------------- Test 10B: --mtp-depth (tied sequential) & --ngram-buckets FD grads ---------------- */
+static void test_wubu_mtp_depth_and_ngram_grads(void)
+{
+    printf("[Test 10B] WuBu MTP depth (tied sequential) + hashed n-gram byte embeddings (FD grads < 1e-5)\n");
+    const uint8_t toks[24] = "ROMEO: O true hyperbola!";
+    const size_t T = 12;
+    const uint32_t D = 8u;
+
+    /* (a) DeepSeek-style MTP: sequential heads sharing token embeddings + lm_head */
+    {
+        WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
+        cfg.n_layers = 1; cfg.d_model = D; cfg.n_heads = 2; cfg.d_ff = 16; cfg.ctx_len = 16;
+        cfg.mtp_steps = 3; cfg.mtp_weight = 1.0f;
+        cfg.mtp_tie_head = 1u; cfg.mtp_seq = 1u; cfg.patch_size = 1;
+        WuBuModel m;
+        CHECK(wubu_init(&m, &cfg, 31337ULL) == 0, "WuBu tied-seq MTP init");
+        CHECK(m.off_mtp != 0u && m.mo_w_head == SIZE_MAX &&
+              m.mtp_stride == (size_t)D + (size_t)D * 2u * (size_t)D,
+              "WuBu tied MTP layout shares unembed (stride=%zu)", m.mtp_stride);
+        for (size_t i = 0; i < m.n_params; i++) m.params[i] *= 0.25f;
+
+        size_t idx[32]; size_t n = 0;
+        for (uint32_t k = 0; k + 1u < cfg.mtp_steps; k++) {
+            size_t base = m.off_mtp + (size_t)k * m.mtp_stride;
+            idx[n++] = base + m.mo_ln + 1u;
+            idx[n++] = base + m.mo_w_proj + 5u;
+            idx[n++] = base + m.mo_w_proj + 2u * D * D - 5u;
+        }
+        idx[n++] = m.off_lm_w + (size_t)'O' * D + 2u;
+        idx[n++] = m.off_lm_b + (size_t)'O';
+        idx[n++] = m.off_emb + (size_t)'O' * D + 1u;
+        idx[n++] = m.off_layers + m.lo_w_in + 5u;
+
+        double *g = (double *)calloc(m.n_params, sizeof(double));
+        CHECK(g != NULL, "WuBu MTP FD grad alloc");
+        bool idx_ok = true;
+        for (size_t k = 0; k < n; k++) if (idx[k] >= m.n_params) idx_ok = false;
+        CHECK(idx_ok, "WuBu MTP FD indices in-bounds");
+        wubu_seq_forward_backward(&m, toks, T, g, NULL);
+        double gmag = 0.0;
+        for (size_t k = 0; k < n; k++) gmag += fabs(g[idx[k]]);
+        free(g);
+        CHECK(gmag > 1e-6, "WuBu tied MTP active grads non-zero (sum=%.3e)", gmag);
+
+        double rel = fd_directional_rel_err(&m, toks, 8u, 1u, idx, n, 1.2e-4);
+        CHECK(rel < 1e-5, "WuBu tied/sequential MTP FD grad max_rel=%.3e < 1e-5", rel);
+        wubu_free(&m);
+    }
+
+    /* (b) Hashed 2/3/4-gram byte embeddings summed into the input representation */
+    {
+        WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
+        cfg.n_layers = 1; cfg.d_model = D; cfg.n_heads = 2; cfg.d_ff = 16; cfg.ctx_len = 16;
+        cfg.mtp_steps = 1; cfg.mtp_weight = 0.0f; cfg.patch_size = 1;
+        cfg.ngram_buckets = 16u;
+        WuBuModel m;
+        CHECK(wubu_init(&m, &cfg, 271828ULL) == 0, "WuBu n-gram embedding init");
+        CHECK(m.off_ngram_emb != SIZE_MAX && m.off_ngram_emb + 3u * 16u * D == m.n_params,
+              "WuBu n-gram table appended after legacy params (warm-start offsets stable)");
+        for (size_t i = 0; i < m.n_params; i++) m.params[i] *= 0.25f;
+
+        double *g = (double *)calloc(m.n_params, sizeof(double));
+        CHECK(g != NULL, "WuBu n-gram FD grad alloc");
+        wubu_seq_forward_backward(&m, toks, T, g, NULL);
+
+        const size_t ng_base = m.off_ngram_emb;
+        const size_t ng_total = 3u * (size_t)cfg.ngram_buckets * D;
+        size_t idx[16]; size_t n = 0;
+        for (size_t i = 0; i < ng_total; i++) {
+            double ga = fabs(g[ng_base + i]);
+            if (ga < 1e-7) continue;
+            if (n < 6u) {
+                idx[n++] = ng_base + i;
+            } else {
+                size_t minpos = 0;
+                double ming = fabs(g[idx[0]]);
+                for (size_t k = 1u; k < 6u; k++) {
+                    double gk = fabs(g[idx[k]]);
+                    if (gk < ming) { ming = gk; minpos = k; }
+                }
+                if (ga > ming) idx[minpos] = ng_base + i;
+            }
+        }
+        CHECK(n >= 3u, "WuBu n-gram active bucket gradients present (%zu sampled)", n);
+        if (n >= 1u) {
+            idx[n++] = m.off_emb + (size_t)'O' * D + 1u;
+            idx[n++] = m.off_layers + m.lo_w_in + 5u;
+            double gmag = 0.0;
+            for (size_t k = 0; k < n; k++) gmag += fabs(g[idx[k]]);
+            CHECK(gmag > 1e-6, "WuBu n-gram combined grads non-zero (sum=%.3e)", gmag);
+            double rel = fd_directional_rel_err(&m, toks, T, 1u, idx, n, 2e-5);
+            CHECK(rel < 1e-5, "WuBu n-gram hash embedding FD grad max_rel=%.3e < 1e-5", rel);
+        }
+        free(g);
+        wubu_free(&m);
+    }
+}
+
 /* ---------------- Test 11: Warm-Start .wubu toggling mtp_steps and patch_size ---------------- */
 static void test_wubu_feature_warm_start(void)
 {
@@ -1820,7 +1918,37 @@ static void test_wubu_feature_warm_start(void)
     CHECK(memcmp(bp.params, base.params, base.n_params * sizeof(float)) == 0,
           "WuBu warm-start patch=2->patch=1 base tensors bit-exact");
 
-    remove(path0); remove(path3); remove(pathp);
+    /* base (ngram=0) -> ngram_buckets=16 */
+    WuBuConfig cfg_ng = cfg;
+    cfg_ng.ngram_buckets = 16u;
+    WuBuModel mng;
+    CHECK(wubu_load_with_config(&mng, path0, &cfg_ng) == 0, "WuBu warm-start base->ngram=16");
+    CHECK(mng.cfg.ngram_buckets == 16u && mng.off_ngram_emb != SIZE_MAX &&
+          mng.n_params == base.n_params + 3u * 16u * cfg.d_model,
+          "WuBu warm-start ngram layout appended after legacy tensors");
+    CHECK(memcmp(mng.params, base.params, base.n_params * sizeof(float)) == 0,
+          "WuBu warm-start base tensors bit-exact into ngram=16");
+    bool ng_fin = true;
+    for (size_t i = base.n_params; i < mng.n_params; i++) {
+        if (!isfinite(mng.params[i])) ng_fin = false;
+    }
+    CHECK(ng_fin && mng.params[mng.off_ngram_emb + 5u] != 0.0f,
+          "WuBu warm-start newly enabled n-gram tensors initialized");
+
+    /* ngram=16 -> ngram=0 (extra tensor skipped) */
+    const char *pathng = "/tmp/test_wubu_feat_ngram.wubu";
+    CHECK(wubu_save(&mng, pathng, false) == 0, "WuBu warm-start ngram=16 save");
+    WuBuConfig cfg0ng = cfg;
+    WuBuModel bng;
+    CHECK(wubu_load_with_config(&bng, pathng, &cfg0ng) == 0, "WuBu warm-start ngram=16->0");
+    CHECK(bng.cfg.ngram_buckets == 0u && bng.n_params == base.n_params,
+          "WuBu warm-start ngram=0 layout restored");
+    CHECK(memcmp(bng.params, base.params, base.n_params * sizeof(float)) == 0,
+          "WuBu warm-start ngram=16->0 base tensors bit-exact");
+
+    remove(path0); remove(path3); remove(pathp); remove(pathng);
+    wubu_free(&bng);
+    wubu_free(&mng);
     wubu_free(&bp);
     wubu_free(&mp);
     wubu_free(&back);
@@ -7753,6 +7881,7 @@ int main(void)
     test_wubu_atomic_ball_attention();
     test_pretrain_core_upgrades();
     test_wubu_mtp_and_patch_nesting();
+    test_wubu_mtp_depth_and_ngram_grads();
     test_wubu_feature_warm_start();
     test_wubu_deltanet_and_eval_logprobs();
     test_wubu_softcap_and_ema();
