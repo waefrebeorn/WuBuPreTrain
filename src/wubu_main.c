@@ -1,5 +1,6 @@
 #include "wubu_model.h"
 #include "wubu_omni.h"
+#include "wubu_plato_key.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -628,6 +629,7 @@ int main(int argc, char **argv)
     bool   spec_mtp         = false;
     bool   omni_vocab       = false;
     bool   zephyr_selftest  = false;
+    bool   plato_key_selftest = false;
     int    mtp_warmup_steps = 0;
 
     int    has_attn_window     = 0;
@@ -744,6 +746,7 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--delta-mem") == 0)                    delta_mem    = true;
         else if (strcmp(argv[i], "--omni-vocab") == 0)                   omni_vocab   = true;
         else if (strcmp(argv[i], "--zephyr-selftest") == 0)              zephyr_selftest = true;
+        else if (strcmp(argv[i], "--plato-key-selftest") == 0)           plato_key_selftest = true;
         else if (strcmp(argv[i], "--delta-rank") == 0 && i + 1 < argc) {
             delta_rank = atoi(argv[++i]);
             if (delta_rank < 0) delta_rank = 0;
@@ -1344,6 +1347,10 @@ int main(int argc, char **argv)
         wubu_free(&m);
         free(val_buf);
         return rc;
+    }
+
+    if (plato_key_selftest) {
+        return wubu_plato_key_selftest();
     }
 
     if (zephyr_selftest) {

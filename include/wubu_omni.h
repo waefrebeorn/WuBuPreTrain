@@ -633,6 +633,321 @@ int  wubu_omni_movie_decode_frame(const WuBuOmniMovieState *st,
 }
 #endif
 
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * 12. Looped Omni Ball-Spin Attention (Wave 5A + OMNI-075)
+ *     One shared atomic hyperbolic attention + DeltaNet-2 block spinning in
+ *     a loop across nested Poincare balls (PIXEL -> CANVAS -> TEMPORAL -> ROOT)
+ *     with learned per-spin curvature c_spin, geodesic TMRoPE rotation,
+ *     cross-modal orthogonal x_0 injection (OMNI-075), and fixed-point
+ *     convergence early-stop ||x_{k+1} - x_k||_hyp < conv_eps.
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+#define WUBU_OMNI_MAX_SPINS 16u
+
+typedef struct {
+    uint32_t          d_model;
+    uint32_t          max_spins;
+    double            conv_eps;          /* early-stop threshold ||dx||_hyp  */
+    double            residual_alpha;    /* loop update damping in (0, 1]    */
+    double            x0_inject_beta;    /* OMNI-075 orthogonal x_0 weight   */
+    double            delta_decay;       /* DeltaNet-2 recurrent decay (0,1) */
+    double            attn_temp;         /* attention softmax temperature    */
+    double            max_norm_ratio;    /* ball interior clamp in (0, 1)    */
+    double            eps;
+    bool              early_stop;        /* stop when step_hyp < conv_eps    */
+    WuBuOmniTMRoPECfg tmrope;
+    WuBuOmniLevel     level_schedule[WUBU_OMNI_MAX_SPINS];
+} WuBuOmniBallSpinCfg;
+
+typedef struct {
+    WuBuOmniBallSpinCfg cfg;
+    double             *c_spin;          /* [max_spins] learned curvatures   */
+    float              *wq;              /* [d_model, d_model]               */
+    float              *wk;              /* [d_model, d_model]               */
+    float              *wv;              /* [d_model, d_model]               */
+    float              *wo;              /* [d_model, d_model]               */
+    float              *wd_gate;         /* [d_model, d_model] DeltaNet gate */
+    float              *wd_val;          /* [d_model, d_model] DeltaNet val  */
+} WuBuOmniBallSpinBlock;
+
+typedef struct {
+    uint32_t seq_len;
+    uint32_t d_model;
+    uint32_t max_spins;
+    uint32_t spins_run;
+    double   max_bn2;
+    double   spin_deltas[WUBU_OMNI_MAX_SPINS];
+    /* Per-spin saved activations for exact analytical backward */
+    float   *x_hist;        /* [(max_spins + 1) * T * D] ball states         */
+    float   *u_hist;        /* [max_spins * T * D] log_0^{c_k}(x_k)          */
+    float   *u_rot_hist;    /* [max_spins * T * D] TMRoPE(u_k)               */
+    float   *q_hist;        /* [max_spins * T * D]                           */
+    float   *k_hist;        /* [max_spins * T * D]                           */
+    float   *v_hist;        /* [max_spins * T * D]                           */
+    float   *attn_w_hist;   /* [max_spins * T * T] causal softmax weights    */
+    float   *attn_ctx_hist; /* [max_spins * T * D] attn_w * V                */
+    float   *dg_hist;       /* [max_spins * T * D] DeltaNet sigmoid gate     */
+    float   *dv_hist;       /* [max_spins * T * D] DeltaNet tanh value       */
+    float   *ds_hist;       /* [max_spins * T * D] DeltaNet recurrent state  */
+    float   *v_next_hist;   /* [max_spins * T * D] pre-exp_0 tangent output  */
+    float   *u0;            /* [T * D] initial sensory anchor tangent vector */
+} WuBuOmniBallSpinCache;
+
+typedef struct {
+    double *dc_spin;        /* [max_spins]                                   */
+    float  *dwq;            /* [d_model, d_model]                            */
+    float  *dwk;            /* [d_model, d_model]                            */
+    float  *dwv;            /* [d_model, d_model]                            */
+    float  *dwo;            /* [d_model, d_model]                            */
+    float  *dwd_gate;       /* [d_model, d_model]                            */
+    float  *dwd_val;        /* [d_model, d_model]                            */
+} WuBuOmniBallSpinGrads;
+
+void wubu_omni_ball_spin_default_cfg(WuBuOmniBallSpinCfg *cfg, uint32_t d_model, uint32_t max_spins);
+int  wubu_omni_ball_spin_init(WuBuOmniBallSpinBlock *blk, const WuBuOmniBallSpinCfg *cfg,
+                              const double *init_curvatures, uint64_t seed);
+void wubu_omni_ball_spin_free(WuBuOmniBallSpinBlock *blk);
+int  wubu_omni_ball_spin_cache_init(WuBuOmniBallSpinCache *cache, uint32_t seq_len,
+                                    uint32_t d_model, uint32_t max_spins);
+void wubu_omni_ball_spin_cache_free(WuBuOmniBallSpinCache *cache);
+int  wubu_omni_ball_spin_grads_init(WuBuOmniBallSpinGrads *grads, uint32_t d_model, uint32_t max_spins);
+void wubu_omni_ball_spin_grads_zero(WuBuOmniBallSpinGrads *grads, uint32_t d_model, uint32_t max_spins);
+void wubu_omni_ball_spin_grads_free(WuBuOmniBallSpinGrads *grads);
+
+int wubu_omni_ball_spin_forward(const WuBuOmniBallSpinBlock *blk,
+                                uint32_t seq_len,
+                                const float *x_in,
+                                const WuBuOmniCoord *coords,
+                                float *x_out,
+                                WuBuOmniBallSpinCache *cache);
+
+int wubu_omni_ball_spin_backward(const WuBuOmniBallSpinBlock *blk,
+                                 const WuBuOmniBallSpinCache *cache,
+                                 const WuBuOmniCoord *coords,
+                                 const float *dx_out,
+                                 float *dx_in,
+                                 WuBuOmniBallSpinGrads *grads);
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * 13. Wave 5A Omni Foundation Gaps (20 queued OMNI-xxx capabilities)
+ *     OMNI-003, OMNI-010, OMNI-014, OMNI-019, OMNI-023, OMNI-028, OMNI-036,
+ *     OMNI-048, OMNI-051, OMNI-062, OMNI-063, OMNI-065, OMNI-067, OMNI-068,
+ *     OMNI-071, OMNI-075, OMNI-081, OMNI-091, OMNI-092, OMNI-109
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+/* OMNI-003: Finite Scalar Quantization (FSQ) discrete codec */
+typedef struct {
+    uint32_t n_dims;          /* latent channels (<= 8)                      */
+    uint32_t levels[8];       /* quantization levels per dim (e.g. 5,5,5,5)  */
+    uint32_t codebook_size;   /* product of levels[0..n_dims-1]              */
+} WuBuOmniFSQCfg;
+
+int      wubu_omni_fsq_init(WuBuOmniFSQCfg *cfg, const uint32_t *levels, uint32_t n_dims);
+uint32_t wubu_omni_fsq_encode(const WuBuOmniFSQCfg *cfg, const float *z_in, float *z_quant_out);
+int      wubu_omni_fsq_decode(const WuBuOmniFSQCfg *cfg, uint32_t code, float *z_out);
+void     wubu_omni_fsq_backward_ste(const WuBuOmniFSQCfg *cfg, const float *z_in,
+                                    const float *dz_quant, float *dz_in);
+
+/* OMNI-010: Binary length-prefixed Omni framing protocol ("WBOF") */
+#define WUBU_OMNI_FRAME_MAGIC 0x464F4257u /* 'W','B','O','F' little-endian */
+#define WUBU_OMNI_FRAME_HDR_BYTES 32u
+
+typedef struct {
+    uint32_t magic;
+    uint32_t modality;
+    uint32_t flags;
+    uint32_t payload_len;
+    uint64_t timestamp_ms;
+    uint32_t meta_w;
+    uint32_t meta_h;
+    uint32_t meta_sr;
+} WuBuOmniFrameHdr;
+
+bool wubu_omni_frame_is_framed(const uint8_t *buf, size_t len);
+int  wubu_omni_frame_encode(const WuBuOmniFrameHdr *hdr, const uint8_t *payload,
+                            uint8_t *out_buf, size_t out_cap, size_t *out_written);
+int  wubu_omni_frame_decode(const uint8_t *buf, size_t len,
+                            WuBuOmniFrameHdr *hdr_out,
+                            const uint8_t **payload_out, size_t *consumed_out);
+
+/* OMNI-014: Raw binary file & WuBuZephyr 'ZS' tile header auto-recognition */
+typedef enum {
+    WUBU_MEDIA_UNKNOWN      = 0,
+    WUBU_MEDIA_TEXT_RAW     = 1,
+    WUBU_MEDIA_PNG          = 2,
+    WUBU_MEDIA_JPEG         = 3,
+    WUBU_MEDIA_WAV          = 4,
+    WUBU_MEDIA_MP4          = 5,
+    WUBU_MEDIA_ZEPHYR_TILE  = 6,
+    WUBU_MEDIA_OMNI_FRAME   = 7
+} WuBuOmniMediaKind;
+
+WuBuOmniMediaKind wubu_omni_sniff_media(const uint8_t *buf, size_t len,
+                                        uint32_t raw_rgb_res,
+                                        uint32_t zephyr_hdr_h,
+                                        uint32_t zephyr_peak_w);
+
+/* OMNI-019: Active-operating-point hyperbolic visual-text entailment cones */
+double wubu_omni_entailment_cone_loss_grad(double c, double cone_K, uint32_t dim,
+                                           const float *x_parent,
+                                           const float *x_child,
+                                           float *grad_parent,
+                                           float *grad_child,
+                                           bool *op_active_out);
+
+/* OMNI-023: 2D spatial-to-1D Z-order (Morton) & GAAD phi-spiral serialization */
+int wubu_omni_morton_order(uint32_t h, uint32_t w, uint32_t *order_out);
+int wubu_omni_gaad_phi_order(uint32_t h, uint32_t w, uint32_t *order_out);
+
+/* OMNI-028: Visual token compression via hyperbolic Einstein-midpoint pooling */
+int wubu_omni_visual_einstein_pool(double c, uint32_t h, uint32_t w, uint32_t dim,
+                                   const float *patches_ball,
+                                   const float *entropy_scores,
+                                   float entropy_thresh,
+                                   float *out_patches,
+                                   size_t out_cap,
+                                   size_t *out_count);
+
+/* OMNI-036: Complex-domain resizing & phase-safe augmentation for Zephyr tiles */
+int wubu_omni_zephyr_complex_resize(const uint8_t *src_rgb, uint32_t src_h, uint32_t src_w,
+                                    uint8_t *dst_rgb, uint32_t dst_h, uint32_t dst_w,
+                                    uint32_t header_h, uint32_t peak_bar_w);
+int wubu_omni_zephyr_spec_augment(uint8_t *rgb, uint32_t h, uint32_t w,
+                                  uint32_t header_h, uint32_t peak_bar_w,
+                                  uint32_t mask_t0, uint32_t mask_tw,
+                                  uint32_t mask_b0, uint32_t mask_bh);
+
+/* OMNI-048: Adaptive frame-rate & keyframe-delta token compression */
+int wubu_omni_video_keyframe_delta(const uint8_t *prev_rgb, const uint8_t *curr_rgb,
+                                   uint32_t h, uint32_t w, uint32_t block_size,
+                                   float keyframe_thresh, float block_thresh,
+                                   bool *is_keyframe_out,
+                                   uint8_t *changed_mask_out,
+                                   size_t *n_changed_out,
+                                   float *mean_sad_out);
+
+/* OMNI-051: Synchronized A/V interleaved chunking (video + WuBuZephyr strips) */
+int wubu_omni_av_interleave_chunk(WuBuOmniStream *dst,
+                                  uint32_t item_id,
+                                  int32_t slice_t,
+                                  const float *video_patches, size_t n_video,
+                                  const float *zephyr_patches, size_t n_zephyr,
+                                  uint32_t patch_dim);
+
+/* OMNI-062: Per-modality learnable curvature floors & golden-ratio schedules */
+typedef struct {
+    double c_mod[WUBU_MOD_COUNT];
+    double c_floor[WUBU_MOD_COUNT];
+    double c_ceil;
+    double curv_lr_scale;
+} WuBuOmniCurvSchedule;
+
+void wubu_omni_curv_schedule_init(WuBuOmniCurvSchedule *cs, double base_c,
+                                  double c_ceil, double curv_lr_scale);
+void wubu_omni_curv_schedule_step(WuBuOmniCurvSchedule *cs,
+                                  const double grad_c[WUBU_MOD_COUNT],
+                                  double base_lr);
+
+/* OMNI-063: Exact cross-curvature Mobius transport T_{c1->c2}(x) + backward */
+int wubu_omni_cross_curv_transport_fwd(double c1, double c2, uint32_t dim,
+                                       const float *r_mat,
+                                       const float *x_in,
+                                       float *y_out);
+int wubu_omni_cross_curv_transport_bwd(double c1, double c2, uint32_t dim,
+                                       const float *r_mat,
+                                       const float *x_in,
+                                       const float *dy_out,
+                                       float *dx_in,
+                                       float *dr_mat,
+                                       double *dc1_out,
+                                       double *dc2_out);
+
+/* OMNI-065: Separating angular alignment from radial generality ordering */
+double wubu_omni_angular_radial_loss_grad(double c, uint32_t dim,
+                                          const float *x_abstract,
+                                          const float *x_specific,
+                                          double radial_margin,
+                                          double w_ang, double w_rad,
+                                          float *grad_abstract,
+                                          float *grad_specific,
+                                          double *loss_ang_out,
+                                          double *loss_rad_out);
+
+/* OMNI-067: Cross-modal hyperbolic Einstein-midpoint fusion block */
+int wubu_omni_einstein_fuse(double c, uint32_t dim,
+                            size_t n_modalities,
+                            const float *const *x_mods,
+                            const double *conf_weights,
+                            float *x_fused_out);
+
+/* OMNI-068: Cross-modal hyperbolic SigLIP contrastive alignment head */
+double wubu_omni_siglip_loss_grad(double c, size_t batch, uint32_t dim,
+                                  const float *u_ball,
+                                  const float *v_ball,
+                                  double tau, double bias,
+                                  float *grad_u,
+                                  float *grad_v);
+
+/* OMNI-071: Per-modality adaptive tangent-lift beta */
+double wubu_omni_adaptive_tangent_lift(double beta_raw, double beta_min, double beta_max,
+                                       double c, double max_norm_ratio,
+                                       uint32_t dim,
+                                       const float *v_in,
+                                       float *x_ball_out,
+                                       double *beta_eff_out);
+
+/* OMNI-081: Stochastic modality dropout & missing-modality robustness */
+int wubu_omni_modality_dropout(const WuBuOmniStream *stream,
+                               const double drop_prob[WUBU_MOD_COUNT],
+                               uint64_t seed,
+                               uint8_t *keep_mask_out);
+
+/* OMNI-092: On-the-fly streaming WAV/PCM -> WuBuZephyr RGB tile pipeline */
+int wubu_omni_wav_parse_pcm16(const uint8_t *wav_bytes, size_t wav_len,
+                              uint32_t *sample_rate_out,
+                              uint16_t *channels_out,
+                              float *pcm_mono_out, size_t pcm_cap,
+                              size_t *n_samples_out);
+int wubu_omni_pcm_to_zephyr_tiles(const WuBuZephyrCfg *zcfg,
+                                  const float *pcm, size_t n_samples,
+                                  uint8_t *tiles_rgb_out, size_t max_tiles,
+                                  size_t *n_tiles_out);
+
+/* OMNI-109: Modality-tagged self-describing .wubu checkpoint sections
+ * Namespaces: mod.text.*, mod.vision_zephyr.*, mod.audio_rvq.*,
+ *             mod.video.*, mod.action.* (hot-swap / graft any modality ball) */
+#define WUBU_OMNI_CKPT_MAGIC "WUBUOMNI"
+
+typedef struct {
+    char     name[96];       /* e.g. "mod.vision_zephyr.stem_w"              */
+    uint32_t modality;       /* WuBuModalityId                               */
+    uint32_t ndim;
+    uint32_t shape[4];
+    size_t   numel;
+    float   *data;           /* owned float payload                          */
+} WuBuOmniCkptTensor;
+
+typedef struct {
+    WuBuOmniCkptTensor *tensors;
+    size_t              count;
+    size_t              cap;
+    char                kv_meta[512]; /* self-describing key=value metadata  */
+} WuBuOmniCkptBundle;
+
+void wubu_omni_ckpt_bundle_init(WuBuOmniCkptBundle *b, const char *kv_meta);
+void wubu_omni_ckpt_bundle_free(WuBuOmniCkptBundle *b);
+int  wubu_omni_ckpt_bundle_add(WuBuOmniCkptBundle *b, WuBuModalityId mod,
+                               const char *local_name,
+                               const uint32_t *shape, uint32_t ndim,
+                               const float *data);
+int  wubu_omni_ckpt_save(const WuBuOmniCkptBundle *b, const char *path);
+int  wubu_omni_ckpt_load(WuBuOmniCkptBundle *b, const char *path,
+                         int filter_modality /* < 0 for all modalities */);
+int  wubu_omni_ckpt_graft(WuBuOmniCkptBundle *dst, const WuBuOmniCkptBundle *src,
+                          WuBuModalityId mod);
+const char *wubu_omni_modality_namespace(WuBuModalityId mod);
+
 #endif /* WUBU_OMNI_H */
 
 
