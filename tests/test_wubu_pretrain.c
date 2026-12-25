@@ -2921,10 +2921,14 @@ static void test_wave3c_data_hive_ckpt_eval(void)
 
     wubu_free(&m);
 /* ============================================================================
+}
+
  * Wave 3B: SIMD Parity Matrix, Optimizer Refinements, & Long-Context Memory
  * ============================================================================ */
 static void test_wave3b_opt_simd_longctx(void)
 {
+}
+
     printf("\n=== Wave 3B: SIMD Parity Matrix, Optimizers & Long-Context Memory ===\n");
 
     /* 1. Runtime CPUID + xgetbv SIMD detection & active kernel (W2500-1575, W2500-1581) */
@@ -3207,6 +3211,390 @@ static void test_wave3b_opt_simd_longctx(void)
     }
 }
 
+static void test_wubu_wave3a_upgrades(void)
+{
+    printf("\n=== Wave 3A: Hyperbolic Ops, Tiny-SLM Efficiency, Dynamic Patch & Sequential/Speculative MTP ===\n");
+    const uint8_t toks[9] = { 'W', 'u', 'B', 'u', '3', 'A', '!', '\n', 'Z' };
+
+    /* 1. W2500-0018 (fused mobius_add_norm2) & W2500-0020 (AVX2 branch-free mobius_add) */
+    {
+        const size_t dims[4] = { 4u, 8u, 13u, 24u };
+        for (size_t di = 0; di < 4u; di++) {
+            size_t d = dims[di];
+            double u[24], v[24], o_ref[24], o_fused[24];
+            float uf[24], vf[24], of[24];
+            for (size_t i = 0; i < d; i++) {
+                u[i] = 0.08 * sin((double)(i + 1) * 0.7);
+                v[i] = -0.07 * cos((double)(i + 2) * 0.9);
+                uf[i] = (float)u[i];
+                vf[i] = (float)v[i];
+            }
+            double c = 0.45;
+            wubu_mobius_add(c, u, v, o_ref, d);
+            double n2_ref = wubu_vec_norm_sq(o_ref, d);
+            double n2_fused = wubu_mobius_add_norm2(c, u, v, o_fused, d);
+            double max_d = fabs(n2_ref - n2_fused);
+            for (size_t i = 0; i < d; i++) {
+                double e = fabs(o_ref[i] - o_fused[i]);
+                if (e > max_d) max_d = e;
+            }
+            CHECK(max_d < 1e-12, "W2500-0018 wubu_mobius_add_norm2 exact d=%zu (err=%.2e)", d, max_d);
+
+            wubu_mobius_add_avx2((float)c, uf, vf, of, d);
+            double max_f = 0.0;
+            for (size_t i = 0; i < d; i++) {
+                double e = fabs((double)of[i] - o_ref[i]);
+                if (e > max_f) max_f = e;
+            }
+            CHECK(max_f < 1e-6, "W2500-0020 wubu_mobius_add_avx2 parity d=%zu (err=%.2e)", d, max_f);
+        }
+    }
+
+    /* 2. W2500-0023 (wubu_gyro_norm_clip_bwd) & W2500-0056 (wubu_exp_map_x_bwd) exact double FD */
+    {
+        double u[6] = { 0.45, -0.52, 0.38, -0.41, 0.33, 0.29 };
+        double dy[6] = { 0.3, -0.2, 0.5, 0.1, -0.4, 0.25 };
+        double du[6], dc = 0.0;
+        double c = 0.85, r_max = 0.70, eps = 1e-6;
+        wubu_gyro_norm_clip_bwd(c, r_max, u, dy, du, &dc, 6u);
+        double max_err = 0.0;
+        for (size_t i = 0; i < 6u; i++) {
+            double up[6], um[6], op[6], om[6];
+            memcpy(up, u, sizeof(u)); memcpy(um, u, sizeof(u));
+            up[i] += eps; um[i] -= eps;
+            wubu_gyro_norm_clip(c, r_max, up, op, 6u);
+            wubu_gyro_norm_clip(c, r_max, um, om, 6u);
+            double lp = wubu_vec_dot(op, dy, 6u), lm = wubu_vec_dot(om, dy, 6u);
+            double fd = (lp - lm) / (2.0 * eps);
+            double e = fabs(fd - du[i]);
+            if (e > max_err) max_err = e;
+        }
+        {
+            double op[6], om[6];
+            wubu_gyro_norm_clip(c + eps, r_max, u, op, 6u);
+            wubu_gyro_norm_clip(c - eps, r_max, u, om, 6u);
+            double fd_c = (wubu_vec_dot(op, dy, 6u) - wubu_vec_dot(om, dy, 6u)) / (2.0 * eps);
+            double e = fabs(fd_c - dc);
+            if (e > max_err) max_err = e;
+        }
+        CHECK(max_err < 1e-6, "W2500-0023 wubu_gyro_norm_clip_bwd exact FD (err=%.2e)", max_err);
+
+        /* wubu_exp_map_x_bwd FD w.r.t. x, v, c */
+        double x[6] = { 0.12, -0.15, 0.09, -0.07, 0.11, -0.08 };
+        double v[6] = { -0.09, 0.14, -0.11, 0.13, -0.06, 0.10 };
+        double dx[6], dv[6], dc_ex = 0.0;
+        wubu_exp_map_x_bwd(c, x, v, dy, dx, dv, &dc_ex, 6u);
+        double max_ex = 0.0;
+        for (size_t i = 0; i < 6u; i++) {
+            double xp[6], xm[6], vp[6], vm[6], op[6], om[6];
+            memcpy(xp, x, sizeof(x)); memcpy(xm, x, sizeof(x));
+            xp[i] += eps; xm[i] -= eps;
+            wubu_exp_map_x(c, xp, v, op, 6u);
+            wubu_exp_map_x(c, xm, v, om, 6u);
+            double e1 = fabs((wubu_vec_dot(op, dy, 6u) - wubu_vec_dot(om, dy, 6u)) / (2.0 * eps) - dx[i]);
+            if (e1 > max_ex) max_ex = e1;
+            memcpy(vp, v, sizeof(v)); memcpy(vm, v, sizeof(v));
+            vp[i] += eps; vm[i] -= eps;
+            wubu_exp_map_x(c, x, vp, op, 6u);
+            wubu_exp_map_x(c, x, vm, om, 6u);
+            double e2 = fabs((wubu_vec_dot(op, dy, 6u) - wubu_vec_dot(om, dy, 6u)) / (2.0 * eps) - dv[i]);
+            if (e2 > max_ex) max_ex = e2;
+        }
+        {
+            double op[6], om[6];
+            wubu_exp_map_x(c + eps, x, v, op, 6u);
+            wubu_exp_map_x(c - eps, x, v, om, 6u);
+            double e3 = fabs((wubu_vec_dot(op, dy, 6u) - wubu_vec_dot(om, dy, 6u)) / (2.0 * eps) - dc_ex);
+            if (e3 > max_ex) max_ex = e3;
+        }
+        CHECK(max_ex < 1e-6, "W2500-0056 wubu_exp_map_x_bwd exact FD (x, v, c err=%.2e)", max_ex);
+    }
+
+    /* 3. Hyperbolic + Looped + Differential Attention + Bigram + Unit-Norm + Low-Rank LM Head stack */
+    {
+        WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
+        cfg.n_layers = 2u; cfg.d_model = 16u; cfg.n_heads = 4u; cfg.d_ff = 32u; cfg.ctx_len = 8u;
+        cfg.n_loops = 2u;
+        cfg.loop_alpha = 0.25f;
+        cfg.loop_curv_exp = 0.5f;      /* W2500-0004 */
+        cfg.conf_readout_exp = 0.25f;  /* W2500-0012 */
+        cfg.curv_delta_res = 1u;       /* W2500-0015 */
+        cfg.gyro_norm_clip = 0.55f;    /* W2500-0023 */
+        cfg.loop_exp_inject = 1u;      /* W2500-0056 */
+        cfg.loop_attn_res = 1u;        /* W2500-0265 */
+        cfg.loop_emb_inject = 0.15f;   /* W2500-0267 */
+        cfg.emb_unit_norm = 1u;        /* W2500-0278 */
+        cfg.bigram_emb = 1u;           /* W2500-0285 */
+        cfg.lm_rank = 8u;              /* W2500-0255 */
+        cfg.attn_window = 4u;
+        cfg.attn_diff = 1u;            /* W2500-0334 */
+
+        WuBuModel m;
+        CHECK(wubu_init(&m, &cfg, 707ULL) == 0, "Wave 3A hyperbolic+loop+diff+bigram+lm_rank init ok");
+        size_t l0 = m.off_layers;
+        size_t l1 = m.off_layers + m.layer_stride;
+        uint32_t bh = (((uint32_t)'W' * 131u) ^ (uint32_t)'u') & 1023u;
+        size_t idxs[] = {
+            l0 + m.lo_alpha_c,
+            l1 + m.lo_alpha_c,
+            l0 + m.lo_diff_lambda_attn + 0u,
+            l1 + m.lo_diff_lambda_attn + 1u,
+            m.off_loop_res_w + 0u,
+            m.off_loop_res_w + 1u,
+            m.off_emb + (size_t)'u' * 16u + 3u,
+            m.off_bigram_emb + (size_t)bh * 16u + 5u,
+            m.off_lm_up + 2u * 16u + 7u,
+            m.off_lm_dn + (size_t)'B' * 8u + 3u,
+            l0 + m.lo_w_in + 9u
+        };
+        double max_abs = 0.0, max_rel = 0.0;
+        int bad = w2a_fd_check(&m, toks, 8u, 2u, idxs, sizeof(idxs) / sizeof(idxs[0]), &max_abs, &max_rel);
+        CHECK(bad == 0, "Wave 3A hyperbolic+loop+diff+bigram+lm_rank FD exact (bad=%d rel=%.5f abs=%.6f)",
+              bad, max_rel, max_abs);
+
+        /* Recurrent-vs-sequence streaming parity */
+        float seq_log[WUBU_MODEL_VOCAB], step_log[WUBU_MODEL_VOCAB];
+        CHECK(wubu_seq_logits(&m, toks, 8u, 2u, seq_log) == 0, "Wave 3A stack seq_logits ok");
+        WuBuState st;
+        CHECK(wubu_state_init(&st, &m.cfg) == 0, "Wave 3A stack state_init ok");
+        for (size_t t = 0; t < 8u; t++) wubu_step_token(&m, &st, toks[t], step_log);
+        float max_diff = 0.0f;
+        for (size_t v = 0; v < WUBU_MODEL_VOCAB; v++) {
+            float d = fabsf(seq_log[v] - step_log[v]);
+            if (d > max_diff) max_diff = d;
+        }
+        CHECK(max_diff < 1e-4f, "Wave 3A stack train/infer parity exact (max_diff=%.6f)", max_diff);
+        wubu_state_free(&st);
+
+        /* W2500-0187: loop_early_eps convergence check */
+        WuBuConfig ecfg = cfg;
+        ecfg.loop_early_eps = 1e-7f; /* should not exit early on random weights -> matches seq_log */
+        m.cfg.loop_early_eps = ecfg.loop_early_eps;
+        float e_log[WUBU_MODEL_VOCAB];
+        CHECK(wubu_seq_logits(&m, toks, 8u, 2u, e_log) == 0, "W2500-0187 tiny-eps seq_logits ok");
+        float ediff = 0.0f;
+        for (size_t v = 0; v < WUBU_MODEL_VOCAB; v++) {
+            float d = fabsf(seq_log[v] - e_log[v]);
+            if (d > ediff) ediff = d;
+        }
+        CHECK(ediff < 1e-5f, "W2500-0187 tiny loop_early_eps preserves full-loop logits (diff=%.6f)", ediff);
+        m.cfg.loop_early_eps = 10.0f; /* huge eps triggers early exit cleanly with finite logits */
+        CHECK(wubu_seq_logits(&m, toks, 8u, 2u, e_log) == 0, "W2500-0187 large-eps early-stop ok");
+        CHECK(isfinite(e_log[0]) && isfinite(e_log[65]), "W2500-0187 early-stop logits finite");
+        m.cfg.loop_early_eps = 0.0f;
+
+        /* .wubu KV round-trip + warm-start partial load from baseline */
+        const char *w3a_path = "/tmp/test_wubu_wave3a_rt.wubu";
+        CHECK(wubu_save(&m, w3a_path, false) == 0, "Wave 3A KV save ok");
+        WuBuModel m_rt;
+        CHECK(wubu_load(&m_rt, w3a_path) == 0, "Wave 3A KV load ok");
+        CHECK(fabsf(m_rt.cfg.loop_curv_exp - 0.5f) < 1e-6f &&
+              fabsf(m_rt.cfg.conf_readout_exp - 0.25f) < 1e-6f &&
+              m_rt.cfg.curv_delta_res == 1u &&
+              fabsf(m_rt.cfg.gyro_norm_clip - 0.55f) < 1e-6f &&
+              m_rt.cfg.loop_exp_inject == 1u &&
+              m_rt.cfg.loop_attn_res == 1u &&
+              fabsf(m_rt.cfg.loop_emb_inject - 0.15f) < 1e-6f &&
+              m_rt.cfg.emb_unit_norm == 1u &&
+              m_rt.cfg.bigram_emb == 1u &&
+              m_rt.cfg.lm_rank == 8u &&
+              m_rt.cfg.attn_diff == 1u,
+              "Wave 3A KV metadata round-trip preserves all 11 flags");
+        float rt_log[WUBU_MODEL_VOCAB];
+        CHECK(wubu_seq_logits(&m_rt, toks, 8u, 2u, rt_log) == 0, "Wave 3A reloaded seq_logits ok");
+        float rt_diff = 0.0f;
+        for (size_t v = 0; v < WUBU_MODEL_VOCAB; v++) {
+            float d = fabsf(seq_log[v] - rt_log[v]);
+            if (d > rt_diff) rt_diff = d;
+        }
+        CHECK(rt_diff < 1e-6f, "Wave 3A reloaded logits bit-identical (diff=%.7f)", rt_diff);
+        remove(w3a_path);
+        wubu_free(&m_rt);
+        wubu_free(&m);
+    }
+
+    /* 4. W2500-0253 (share_every2): parameter halving + exact FD + streaming parity + KV round-trip */
+    {
+        WuBuConfig scfg = wubu_preset(WUBU_SCALE_TINY);
+        scfg.n_layers = 4u; scfg.d_model = 16u; scfg.n_heads = 4u; scfg.d_ff = 32u; scfg.ctx_len = 8u;
+        size_t p_full = wubu_count_params(&scfg);
+        scfg.share_every2 = 1u;
+        size_t p_shared = wubu_count_params(&scfg);
+        CHECK(p_shared < p_full, "W2500-0253 share_every2 reduces params (%zu < %zu)", p_shared, p_full);
+        WuBuModel ms;
+        CHECK(wubu_init(&ms, &scfg, 808ULL) == 0, "W2500-0253 share_every2 init ok");
+        size_t idxs_s[] = {
+            ms.off_layers + ms.lo_w_in + 5u,
+            ms.off_layers + ms.lo_alpha_c,
+            ms.off_layers + ms.layer_stride + ms.lo_w_gate + 7u,
+            ms.off_layers + ms.layer_stride + ms.lo_alpha_c
+        };
+        double ma = 0.0, mr = 0.0;
+        int bad_s = w2a_fd_check(&ms, toks, 8u, 1u, idxs_s, 4u, &ma, &mr);
+        CHECK(bad_s == 0, "W2500-0253 share_every2 FD exact (bad=%d rel=%.5f abs=%.6f)", bad_s, mr, ma);
+
+        float sl[WUBU_MODEL_VOCAB], rl[WUBU_MODEL_VOCAB];
+        CHECK(wubu_seq_logits(&ms, toks, 8u, 1u, sl) == 0, "share_every2 seq_logits ok");
+        WuBuState sst;
+        CHECK(wubu_state_init(&sst, &ms.cfg) == 0, "share_every2 state_init ok");
+        for (size_t t = 0; t < 8u; t++) wubu_step_token(&ms, &sst, toks[t], rl);
+        float sd = 0.0f;
+        for (size_t v = 0; v < WUBU_MODEL_VOCAB; v++) {
+            float d = fabsf(sl[v] - rl[v]);
+            if (d > sd) sd = d;
+        }
+        CHECK(sd < 1e-4f, "W2500-0253 share_every2 streaming parity exact (diff=%.6f)", sd);
+        wubu_state_free(&sst);
+
+        const char *sp = "/tmp/test_wubu_share2.wubu";
+        CHECK(wubu_save(&ms, sp, false) == 0, "share_every2 save ok");
+        WuBuModel ms_rt;
+        CHECK(wubu_load(&ms_rt, sp) == 0 && ms_rt.cfg.share_every2 == 1u, "share_every2 KV round-trip ok");
+        remove(sp);
+        wubu_free(&ms_rt);
+        wubu_free(&ms);
+    }
+
+    /* 5. W2500-1002/1004/1006/1007/1008/1009: Causal dynamic byte-patch segmentation */
+    {
+        WuBuConfig bcfg = wubu_preset(WUBU_SCALE_TINY);
+        bcfg.patch_size = 4u;
+        bcfg.patch_causal_ent = 1u;
+        bcfg.patch_entropy_thresh = 1.5f;
+        bcfg.patch_ent_ema = 0.7f;
+        bcfg.patch_min_len = 2u;
+        bcfg.patch_max_len = 6u;
+        bcfg.patch_utf8_align = 1u;
+        bcfg.patch_ws_bias = 0.5f;
+
+        /* "hello caf\xc3\xa9 world! \xf0\x9f\x8c\x8d test" (contains 2-byte and 4-byte UTF-8) */
+        const uint8_t s1[29] = {
+            'h','e','l','l','o',' ','c','a','f',0xC3,0xA9,' ',
+            'w','o','r','l','d','!',' ',0xF0,0x9F,0x8C,0x8D,' ','t','e','s','t','.'
+        };
+        uint8_t b1[29], b2[29];
+        size_t np = wubu_compute_patch_boundaries(&bcfg, s1, 29u, b1);
+        CHECK(np >= 4u && np <= 16u, "Causal patch segmentation produces valid patch count (%zu)", np);
+        CHECK(b1[0] == 1u, "Patch boundary starts at t=0");
+
+        /* Check UTF-8 continuation bytes NEVER start a boundary */
+        int utf8_split = 0;
+        for (size_t t = 1; t < 29u; t++) {
+            if ((s1[t] & 0xC0u) == 0x80u && b1[t] != 0u) utf8_split++;
+        }
+        CHECK(utf8_split == 0, "W2500-1008 UTF-8 continuation bytes never split (%d splits)", utf8_split);
+
+        /* Check strict causal non-leakage: flipping future bytes s2[15..28] must leave b[0..14] identical */
+        uint8_t s2[29];
+        memcpy(s2, s1, 29u);
+        for (size_t t = 15; t < 29u; t++) s2[t] = (uint8_t)('A' + (t % 7u));
+        wubu_compute_patch_boundaries(&bcfg, s2, 29u, b2);
+        int causal_diff = 0;
+        for (size_t t = 0; t < 15u; t++) {
+            if (b1[t] != b2[t]) causal_diff++;
+        }
+        CHECK(causal_diff == 0, "W2500-1002 causal patch segmentation zero future leakage (%d diffs)", causal_diff);
+
+        /* Check max_len clamp (allow +3 for UTF-8 rune completion if needed) */
+        size_t cur_len = 0, max_seen = 0;
+        for (size_t t = 0; t < 29u; t++) {
+            if (b1[t]) {
+                if (cur_len > max_seen) max_seen = cur_len;
+                cur_len = 1u;
+            } else {
+                cur_len++;
+            }
+        }
+        if (cur_len > max_seen) max_seen = cur_len;
+        CHECK(max_seen <= bcfg.patch_max_len + 3u, "W2500-1006 patch_max_len clamp respected (max_seen=%zu)", max_seen);
+    }
+
+    /* 6. W2500-1013: Softmax-attention learned patch pooling weights (FD + parity + KV round-trip) */
+    {
+        WuBuConfig pcfg = wubu_preset(WUBU_SCALE_TINY);
+        pcfg.n_layers = 2u; pcfg.d_model = 16u; pcfg.n_heads = 4u; pcfg.d_ff = 32u; pcfg.ctx_len = 8u;
+        pcfg.patch_size = 2u;
+        pcfg.patch_attn_pool = 1u;
+        WuBuModel mp;
+        CHECK(wubu_init(&mp, &pcfg, 909ULL) == 0, "W2500-1013 patch_attn_pool init ok");
+        /* Perturb patch_pool_w slightly off 0 so softmax weights are non-uniform for FD */
+        for (size_t i = 0; i < 16u; i++) mp.params[mp.off_patch_pool_w + i] = 0.15f * sinf((float)(i + 1));
+        size_t idxs_p[] = {
+            mp.off_patch_pool_w + 2u,
+            mp.off_patch_pool_w + 9u,
+            mp.off_patch_enc_w_in + 5u,
+            mp.off_emb + (size_t)'u' * 16u + 4u
+        };
+        double ma = 0.0, mr = 0.0;
+        int bad_p = w2a_fd_check(&mp, toks, 8u, 1u, idxs_p, 4u, &ma, &mr);
+        CHECK(bad_p == 0, "W2500-1013 patch_attn_pool FD exact (bad=%d rel=%.5f abs=%.6f)", bad_p, mr, ma);
+
+        WuBuState pst;
+        CHECK(wubu_state_init(&pst, &mp.cfg) == 0, "patch_attn_pool state_init ok");
+        float p_diff = 0.0f, sl[WUBU_MODEL_VOCAB], rl[WUBU_MODEL_VOCAB];
+        for (size_t t = 0; t < 8u; t++) {
+            wubu_step_token(&mp, &pst, toks[t], rl);
+            CHECK(wubu_seq_logits(&mp, toks, t + 1u, 1u, sl) == 0, "patch_attn_pool seq_logits t=%zu ok", t);
+            for (size_t v = 0; v < WUBU_MODEL_VOCAB; v++) {
+                float d = fabsf(sl[v] - rl[v]);
+                if (d > p_diff) p_diff = d;
+            }
+        }
+        CHECK(p_diff < 1e-4f, "W2500-1013 patch_attn_pool streaming parity exact (diff=%.6f)", p_diff);
+        wubu_state_free(&pst);
+
+        const char *pp = "/tmp/test_wubu_patch_pool.wubu";
+        CHECK(wubu_save(&mp, pp, false) == 0, "patch_attn_pool save ok");
+        WuBuModel mp_rt;
+        CHECK(wubu_load(&mp_rt, pp) == 0 && mp_rt.cfg.patch_attn_pool == 1u, "patch_attn_pool KV round-trip ok");
+        remove(pp);
+        wubu_free(&mp_rt);
+        wubu_free(&mp);
+    }
+
+    /* 7. W2500-1041 (mtp_seq), W2500-1043 (mtp_depth_decay + warmup), W2500-1053 (speculative MTP decode) */
+    {
+        WuBuConfig mcfg = wubu_preset(WUBU_SCALE_TINY);
+        mcfg.n_layers = 2u; mcfg.d_model = 16u; mcfg.n_heads = 4u; mcfg.d_ff = 32u; mcfg.ctx_len = 8u;
+        mcfg.mtp_steps = 3u;
+        mcfg.mtp_weight = 0.4f;
+        mcfg.mtp_seq = 1u;
+        mcfg.mtp_depth_decay = 0.5f;
+        WuBuModel mm;
+        CHECK(wubu_init(&mm, &mcfg, 1010ULL) == 0, "W2500-1041/1043 sequential MTP init ok");
+        size_t idxs_m[] = {
+            mm.off_mtp + mm.mo_w_proj + 3u,
+            mm.off_mtp + mm.mtp_stride + mm.mo_w_proj + 7u,
+            mm.off_mtp + mm.mtp_stride + mm.mo_ln + 2u,
+            mm.off_emb + (size_t)'B' * 16u + 5u
+        };
+        double ma = 0.0, mr = 0.0;
+        int bad_m = w2a_fd_check(&mm, toks, 8u, 1u, idxs_m, 4u, &ma, &mr);
+        CHECK(bad_m == 0, "W2500-1041/1043 sequential MTP + depth_decay FD exact (bad=%d rel=%.5f abs=%.6f)",
+              bad_m, mr, ma);
+
+        /* W2500-1053: Self-speculative MTP greedy draft-and-verify exact equivalence vs greedy wubu_generate */
+        char g_base[64], g_spec[64];
+        double tps_b = 0.0, tps_s = 0.0, acc_rate = -1.0;
+        int nb = wubu_generate(&mm, "WuBu", 16, 0.0, 1.0, 42ULL, g_base, sizeof(g_base), &tps_b);
+        int ns = wubu_generate_speculative(&mm, "WuBu", 16, g_spec, sizeof(g_spec), &tps_s, &acc_rate);
+        CHECK(nb == 0 && ns == 0, "W2500-1053 speculative decode ok (%d vs %d)", ns, nb);
+        CHECK(memcmp(g_base, g_spec, 20u) == 0, "W2500-1053 speculative decode token-for-token identical to greedy");
+        CHECK(acc_rate >= 0.0 && acc_rate <= 1.0, "W2500-1053 speculative accept_rate valid (%.3f)", acc_rate);
+
+        /* KV round-trip for mtp_seq + mtp_depth_decay */
+        const char *mp = "/tmp/test_wubu_mtp_seq.wubu";
+        CHECK(wubu_save(&mm, mp, false) == 0, "mtp_seq save ok");
+        WuBuModel mm_rt;
+        CHECK(wubu_load(&mm_rt, mp) == 0 && mm_rt.cfg.mtp_seq == 1u &&
+              fabsf(mm_rt.cfg.mtp_depth_decay - 0.5f) < 1e-6f,
+              "mtp_seq + mtp_depth_decay KV round-trip ok");
+        remove(mp);
+        wubu_free(&mm_rt);
+        wubu_free(&mm);
+    }
+}
+
 int main(void)
 {
     test_level0_register();
@@ -3229,6 +3617,7 @@ int main(void)
     test_wubu_wave2a_upgrades();
     test_wave3c_data_hive_ckpt_eval();
     test_wave3b_opt_simd_longctx();
+    test_wubu_wave3a_upgrades();
 
     printf("\n=== WuBuPreTrain + WuBu Test Summary: %d passed, %d failed ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
