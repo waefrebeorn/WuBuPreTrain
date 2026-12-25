@@ -34,10 +34,18 @@ if ! flock -n 9; then
   echo "[wubu_daemon] already running, exiting." >> "$DAEMON_LOG"
   exit 0
 fi
-echo $$ > "$PIDFILE"
+
+write_pidfile() {
+  mkdir -p "$(dirname "$PIDFILE")"
+  printf '%s\n' "$$" > "${PIDFILE}.tmp"
+  mv -f "${PIDFILE}.tmp" "$PIDFILE"
+}
+write_pidfile
 
 cleanup() {
-  rm -f "$PIDFILE"
+  if [ -f "$PIDFILE" ] && [ "$(cat "$PIDFILE" 2>/dev/null)" = "$$" ]; then
+    rm -f "$PIDFILE"
+  fi
 }
 trap cleanup EXIT INT TERM
 
@@ -66,6 +74,14 @@ cfg = {
     "quality_filter": True,
     "dedup": True,
     "curriculum_stage": "stable",
+    # Verified BPC win: GeGLU gated FFN activation.
+    "ffn_act": "geglu",
+    # Chunked resume runs a fixed --steps budget per invocation while the
+    # checkpoint's schedule_steps_done keeps growing; plain cosine/horizon
+    # schedules therefore pin LR to lr_min after the first chunk. WSD with a
+    # zero decay fraction keeps LR at lr_max (after warmup) across chunks.
+    "lr_schedule": "wsd",
+    "decay_frac": 0.0,
     "datasets": [{"dataset": "HuggingFaceFW/fineweb-edu", "config": "sample-10BT", "split": "train", "field": "text"}]
 }
 if os.path.exists(cfg_path):
@@ -147,13 +163,13 @@ for k, flag in [
         extra.append(f"{flag} {cfg[k]}")
 for k, flag, allowed in [
     ("opt", "--opt", ("adamw", "muon")),
-    ("lr_schedule", "--lr-schedule", ("wsd", "cosine")),
+    ("lr_schedule", "--schedule", ("wsd", "cosine", "1sqrt")),
     ("muon_lr", "--muon-lr", None),
     ("z_loss", "--z-loss", None),
     ("grad_accum", "--grad-accum", None),
-    ("decay_frac", "--decay-frac", None),
+    ("decay_frac", "--wsd-decay-frac", None),
     ("rope_base", "--rope-base", None),
-    ("ctx_scale", "--ctx-scale", None),
+    ("ffn_act", "--ffn-act", ("swiglu", "reglu", "geglu", "relu2")),
 ]:
     if k in cfg and cfg[k] is not None:
         val = cfg[k]
@@ -402,6 +418,7 @@ cycle=0
 lr_damp_factor="1.0"
 while true; do
   cycle=$((cycle + 1))
+  write_pidfile
   sweep_stale
   ensure_fw_val
 
@@ -435,9 +452,12 @@ while true; do
     [ -s "$FW_VAL_FILE" ] && fw_eval_out=$("$REPO_DIR/wubu_fast" --eval "$CKPT" --val "$FW_VAL_FILE" 2>&1 || true)
     write_sitrep_and_protect_best "healthy" "$eval_out" "$fw_eval_out" "$cycle" "$next_offset" "$DS_NAME" "$REPLAY_RATIO" "replay-mixed parquet chunk complete" "$RB_DELTA"
 
-    # If auto-rollback triggered, damp LR by 0.7x for safety
+    # If auto-rollback triggered, damp LR by 0.7x for safety. A healthy chunk
+    # slowly restores the damping so a transient rollback never freezes training.
     if grep -q '"status": "auto_rollback"' "$SITREP_JSON" 2>/dev/null; then
       lr_damp_factor=$(python3 -c "print(f'{max(0.1, float($lr_damp_factor) * 0.7):.4f}')")
+    else
+      lr_damp_factor=$(python3 -c "print(f'{min(1.0, float($lr_damp_factor) * 1.25):.4f}')")
     fi
 
     # Periodic live 2026 scorecard eval (W2500-2376)
