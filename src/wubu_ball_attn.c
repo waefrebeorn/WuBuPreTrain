@@ -1,5 +1,12 @@
 #include "wubu_ball_attn.h"
+#include "wubu_kernels.h"
 #include "wubu_space.h"
+
+#if defined(__AVX512F__) || (defined(__AVX2__) && defined(__FMA__))
+#define WUBU_BALL_ATTN_USE_KERNELS 1
+#else
+#define WUBU_BALL_ATTN_USE_KERNELS 0
+#endif
 #include "wubu_tiling.h"
 
 #include <math.h>
@@ -76,6 +83,12 @@ static void wba_rmsnorm_fwd(const float *x, const float *w, float *y,
                             float *rrms_out, size_t T, size_t D)
 {
     const float eps = 1e-5f;
+#if WUBU_BALL_ATTN_USE_KERNELS
+    for (size_t t = 0; t < T; t++) {
+        float r = wubu_krmsnorm_f32_rrms(x + t * D, w, y + t * D, D, eps);
+        if (rrms_out) rrms_out[t] = r;
+    }
+#else
     for (size_t t = 0; t < T; t++) {
         const float *xt = x + t * D;
         float *yt = y + t * D;
@@ -85,6 +98,7 @@ static void wba_rmsnorm_fwd(const float *x, const float *w, float *y,
         if (rrms_out) rrms_out[t] = r;
         for (size_t j = 0; j < D; j++) yt[j] = xt[j] * r * w[j];
     }
+#endif
 }
 
 static void wba_rmsnorm_bwd(const float *x, const float *w, const float *rrms,
@@ -374,6 +388,22 @@ static WuBuTileConfig wba_tile_cfg(void)
     return tcfg;
 }
 
+/* Ball-attention matmuls routed through the dispatched wubu_kernels SIMD GEMM. */
+static int wba_gemm(size_t M, size_t N, size_t K,
+                    const float *A, bool trans_a,
+                    const float *B, bool trans_b,
+                    float *C, bool accumulate,
+                    const WuBuTileConfig *cfg, WuBuTileStats *stats)
+{
+#if WUBU_BALL_ATTN_USE_KERNELS
+    (void)cfg;
+    (void)stats;
+    return wubu_kmatmul_f32(M, N, K, A, trans_a, B, trans_b, C, accumulate);
+#else
+    return wubu_tiled_gemm(M, N, K, A, trans_a, B, trans_b, C, accumulate, cfg, stats);
+#endif
+}
+
 /* Build slot pointers for token t, head h. rho_pos indicates nesting active. */
 static int wba_slot_map(size_t t, size_t W, int rho_pos, size_t h, size_t D, size_t DH,
                         const double *k, const double *v,
@@ -551,9 +581,9 @@ int wubu_ball_attn_forward(const WuBuBallAttnCfg *cfg,
     wba_rmsnorm_fwd(x, ln_w, cache->xn, cache->rrms, T, D);
 
     WuBuTileConfig tcfg = wba_tile_cfg();
-    if (wubu_tiled_gemm(T, D, D, cache->xn, false, w_q, true, cache->Uq, false, &tcfg, NULL) != 0 ||
-        wubu_tiled_gemm(T, D, D, cache->xn, false, w_k, true, cache->Uk, false, &tcfg, NULL) != 0 ||
-        wubu_tiled_gemm(T, D, D, cache->xn, false, w_v, true, cache->Uv, false, &tcfg, NULL) != 0) {
+    if (wba_gemm(T, D, D, cache->xn, false, w_q, true, cache->Uq, false, &tcfg, NULL) != 0 ||
+        wba_gemm(T, D, D, cache->xn, false, w_k, true, cache->Uk, false, &tcfg, NULL) != 0 ||
+        wba_gemm(T, D, D, cache->xn, false, w_v, true, cache->Uv, false, &tcfg, NULL) != 0) {
         rc = -1;
         goto cleanup;
     }
@@ -745,7 +775,7 @@ int wubu_ball_attn_forward(const WuBuBallAttnCfg *cfg,
         }
     }
 
-        if (wubu_tiled_gemm(T, D, D, cache->y, false, w_o, true, out, false, &tcfg, NULL) != 0) {
+        if (wba_gemm(T, D, D, cache->y, false, w_o, true, out, false, &tcfg, NULL) != 0) {
         rc = -1;
         goto cleanup;
     }
@@ -830,7 +860,7 @@ void wubu_ball_attn_backward(const WuBuBallAttnCfg *cfg,
         d_out_eff_buf = (float *)malloc(TD * sizeof(float));
         if (d_out_eff_buf) {
             if (cfg->d_mix_scale) {
-                if (wubu_tiled_gemm(T, D, D, cache->y, false, w_o, true, d_out_eff_buf, false, &tcfg, NULL) == 0) {
+                if (wba_gemm(T, D, D, cache->y, false, w_o, true, d_out_eff_buf, false, &tcfg, NULL) == 0) {
                     double dm = 0.0;
                     for (size_t i = 0; i < TD; i++) dm += (double)d_out[i] * (double)d_out_eff_buf[i];
                     *cfg->d_mix_scale += dm;
@@ -841,9 +871,9 @@ void wubu_ball_attn_backward(const WuBuBallAttnCfg *cfg,
             d_out_use = d_out_eff_buf;
         }
     }
-    if (wubu_tiled_gemm(T, D, D, d_out_use, false, w_o,
+    if (wba_gemm(T, D, D, d_out_use, false, w_o,
                         false, dy, false, &tcfg, NULL) != 0) { free(d_out_eff_buf); goto cleanup; }
-    if (wubu_tiled_gemm(D, D, T, d_out_use, true, cache->y, false, dw_tmp, false, &tcfg, NULL) != 0) { free(d_out_eff_buf); goto cleanup; }
+    if (wba_gemm(D, D, T, d_out_use, true, cache->y, false, dw_tmp, false, &tcfg, NULL) != 0) { free(d_out_eff_buf); goto cleanup; }
     free(d_out_eff_buf);
     for (size_t i = 0; i < D * D; i++) d_w_o[i] += (double)dw_tmp[i];
 
@@ -1063,16 +1093,16 @@ void wubu_ball_attn_backward(const WuBuBallAttnCfg *cfg,
     }
 
     /* Projection backward */
-    if (wubu_tiled_gemm(D, D, T, dUqF, true, cache->xn, false, dw_tmp, false, &tcfg, NULL) != 0) goto cleanup;
+    if (wba_gemm(D, D, T, dUqF, true, cache->xn, false, dw_tmp, false, &tcfg, NULL) != 0) goto cleanup;
     for (size_t i = 0; i < D * D; i++) d_w_q[i] += (double)dw_tmp[i];
-    if (wubu_tiled_gemm(D, D, T, dUkF, true, cache->xn, false, dw_tmp, false, &tcfg, NULL) != 0) goto cleanup;
+    if (wba_gemm(D, D, T, dUkF, true, cache->xn, false, dw_tmp, false, &tcfg, NULL) != 0) goto cleanup;
     for (size_t i = 0; i < D * D; i++) d_w_k[i] += (double)dw_tmp[i];
-    if (wubu_tiled_gemm(D, D, T, dUvF, true, cache->xn, false, dw_tmp, false, &tcfg, NULL) != 0) goto cleanup;
+    if (wba_gemm(D, D, T, dUvF, true, cache->xn, false, dw_tmp, false, &tcfg, NULL) != 0) goto cleanup;
     for (size_t i = 0; i < D * D; i++) d_w_v[i] += (double)dw_tmp[i];
 
-    if (wubu_tiled_gemm(T, D, D, dUqF, false, w_q, false, dxn, false, &tcfg, NULL) != 0) goto cleanup;
-    if (wubu_tiled_gemm(T, D, D, dUkF, false, w_k, false, dxn, true, &tcfg, NULL) != 0) goto cleanup;
-    if (wubu_tiled_gemm(T, D, D, dUvF, false, w_v, false, dxn, true, &tcfg, NULL) != 0) goto cleanup;
+    if (wba_gemm(T, D, D, dUqF, false, w_q, false, dxn, false, &tcfg, NULL) != 0) goto cleanup;
+    if (wba_gemm(T, D, D, dUkF, false, w_k, false, dxn, true, &tcfg, NULL) != 0) goto cleanup;
+    if (wba_gemm(T, D, D, dUvF, false, w_v, false, dxn, true, &tcfg, NULL) != 0) goto cleanup;
 
     /* ln_attn rmsnorm backward (accumulates into dx_acc) */
     wba_rmsnorm_bwd(cache->x, cache->ln_w, cache->rrms, dxn, dx_acc, d_ln_w, T, D);
@@ -1111,12 +1141,16 @@ cleanup:
 /* ---------------- Recurrent single-token step ---------------- */
 static void wba_matvec(const float *W, const float *x, float *y, size_t rows, size_t cols)
 {
+#if WUBU_BALL_ATTN_USE_KERNELS
+    wubu_kmatmul_f32(1u, rows, cols, x, false, W, true, y, false);
+#else
     for (size_t r = 0; r < rows; r++) {
         const float *wr = W + r * cols;
         double acc = 0.0;
         for (size_t c = 0; c < cols; c++) acc += (double)wr[c] * (double)x[c];
         y[r] = (float)acc;
     }
+#endif
 }
 
 int wubu_ball_attn_step(const WuBuBallAttnCfg *cfg,

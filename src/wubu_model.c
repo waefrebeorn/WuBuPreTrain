@@ -1,11 +1,18 @@
 #define _POSIX_C_SOURCE 200809L
 #include "wubu_model.h"
+#include "wubu_kernels.h"
 #include "wubu_plato_key.h"
 #include "wubu_tiling.h"
 #include "wubu_hive.h"
 #include "wubu_opt.h"
 #include "wubu_space.h"
 #include "wubu_register.h"
+
+#if defined(__AVX512F__) || (defined(__AVX2__) && defined(__FMA__))
+#define WUBU_MODEL_USE_KERNELS 1
+#else
+#define WUBU_MODEL_USE_KERNELS 0
+#endif
 
 #include <math.h>
 #include <stdio.h>
@@ -42,6 +49,16 @@ bool wubu_stop_requested(void) { return g_wubu_stop_requested != 0; }
 
 /* W2500-2263: Compile-time ln(2) constant for loss-to-BPC conversion */
 static const double WUBU_LN2 = 0.69314718055994530942;
+
+/* Model matmul hot path wired to the dispatched wubu_kernels SIMD GEMM. */
+static int wubu_model_gemm(size_t M, size_t N, size_t K,
+                           const float *A, bool trans_a,
+                           const float *B, bool trans_b,
+                           float *C, bool accumulate,
+                           const WuBuTileConfig *cfg, WuBuTileStats *stats)
+{
+    return wubu_tiled_gemm(M, N, K, A, trans_a, B, trans_b, C, accumulate, cfg, stats);
+}
 
 /* W2500-1770: SIGUSR1 cooperative checkpoint request */
 static volatile sig_atomic_t g_wubu_sigusr1_ckpt = 0;
@@ -294,84 +311,37 @@ static inline __m512 wubu_fast_sigmoid512_ps(__m512 x)
 /* Vectorized SwiGLU forward: m[i] = silu(g[i]) * up[i] (W2500-1519) */
 static void wubu_swiglu_fwd_simd(const float *g, const float *up, float *m, size_t n)
 {
-    size_t i = 0;
-#if defined(__AVX512F__)
-    for (; i + 16u <= n; i += 16u) {
-        __m512 vg = _mm512_loadu_ps(g + i);
-        __m512 vu = _mm512_loadu_ps(up + i);
-        __m512 sg = wubu_fast_sigmoid512_ps(vg);
-        _mm512_storeu_ps(m + i, _mm512_mul_ps(_mm512_mul_ps(vg, sg), vu));
-    }
-#elif defined(__AVX2__) && defined(__FMA__)
-    for (; i + 8u <= n; i += 8u) {
-        __m256 vg = _mm256_loadu_ps(g + i);
-        __m256 vu = _mm256_loadu_ps(up + i);
-        __m256 sg = wubu_fast_sigmoid256_ps(vg);
-        _mm256_storeu_ps(m + i, _mm256_mul_ps(_mm256_mul_ps(vg, sg), vu));
-    }
-#endif
-    for (; i < n; i++) {
+#if WUBU_MODEL_USE_KERNELS
+    wubu_kswiglu_f32(g, up, m, n);
+#else
+    for (size_t i = 0; i < n; i++) {
         float gv = g[i];
         m[i] = gv * sigmoid_f(gv) * up[i];
     }
+#endif
 }
 
 /* Wave 4B: Fused single-pass SwiGLU + dot-accum without intermediate m_l buffer (W2500-0461) */
 static void wubu_fused_swiglu_inplace_simd(float *g_and_out, const float *up, size_t n)
 {
-    size_t i = 0;
-#if defined(__AVX512F__)
-    for (; i + 16u <= n; i += 16u) {
-        __m512 vg = _mm512_loadu_ps(g_and_out + i);
-        __m512 vu = _mm512_loadu_ps(up + i);
-        __m512 sg = wubu_fast_sigmoid512_ps(vg);
-        _mm512_storeu_ps(g_and_out + i, _mm512_mul_ps(_mm512_mul_ps(vg, sg), vu));
-    }
-#elif defined(__AVX2__) && defined(__FMA__)
-    for (; i + 8u <= n; i += 8u) {
-        __m256 vg = _mm256_loadu_ps(g_and_out + i);
-        __m256 vu = _mm256_loadu_ps(up + i);
-        __m256 sg = wubu_fast_sigmoid256_ps(vg);
-        _mm256_storeu_ps(g_and_out + i, _mm256_mul_ps(_mm256_mul_ps(vg, sg), vu));
-    }
-#endif
-    for (; i < n; i++) {
+#if WUBU_MODEL_USE_KERNELS
+    wubu_kswiglu_f32(g_and_out, up, g_and_out, n);
+#else
+    for (size_t i = 0; i < n; i++) {
         float gv = g_and_out[i];
         g_and_out[i] = gv * sigmoid_f(gv) * up[i];
     }
+#endif
 }
 
 /* Vectorized SwiGLU backward: df2 = dm * silu(g); df1 = dm * up * dsilu(g) (W2500-1519) */
 static void wubu_swiglu_bwd_simd(const float *g, const float *up,
                                  float *df1, float *df2, size_t n)
 {
-    size_t i = 0;
-#if defined(__AVX512F__)
-    const __m512 ones = _mm512_set1_ps(1.0f);
-    for (; i + 16u <= n; i += 16u) {
-        __m512 dm  = _mm512_loadu_ps(df1 + i);
-        __m512 vg  = _mm512_loadu_ps(g + i);
-        __m512 vu  = _mm512_loadu_ps(up + i);
-        __m512 sg  = wubu_fast_sigmoid512_ps(vg);
-        __m512 sl  = _mm512_mul_ps(vg, sg);
-        __m512 dsl = _mm512_fmadd_ps(sl, _mm512_sub_ps(ones, sg), sg);
-        _mm512_storeu_ps(df2 + i, _mm512_mul_ps(dm, sl));
-        _mm512_storeu_ps(df1 + i, _mm512_mul_ps(_mm512_mul_ps(dm, vu), dsl));
-    }
-#elif defined(__AVX2__) && defined(__FMA__)
-    const __m256 ones = _mm256_set1_ps(1.0f);
-    for (; i + 8u <= n; i += 8u) {
-        __m256 dm  = _mm256_loadu_ps(df1 + i);
-        __m256 vg  = _mm256_loadu_ps(g + i);
-        __m256 vu  = _mm256_loadu_ps(up + i);
-        __m256 sg  = wubu_fast_sigmoid256_ps(vg);
-        __m256 sl  = _mm256_mul_ps(vg, sg);
-        __m256 dsl = _mm256_fmadd_ps(sl, _mm256_sub_ps(ones, sg), sg);
-        _mm256_storeu_ps(df2 + i, _mm256_mul_ps(dm, sl));
-        _mm256_storeu_ps(df1 + i, _mm256_mul_ps(_mm256_mul_ps(dm, vu), dsl));
-    }
-#endif
-    for (; i < n; i++) {
+#if WUBU_MODEL_USE_KERNELS
+    wubu_kswiglu_bwd_f32(g, up, df1, df1, df2, n);
+#else
+    for (size_t i = 0; i < n; i++) {
         double dm  = (double)df1[i];
         double gv  = (double)g[i];
         double uv  = (double)up[i];
@@ -381,6 +351,7 @@ static void wubu_swiglu_bwd_simd(const float *g, const float *up,
         df2[i] = (float)(dm * sl);
         df1[i] = (float)(dm * uv * dsl);
     }
+#endif
 }
 
 /* Wave 6B FFN activation helpers (W2500-0289 GeGLU, W2500-0290 ReLU^2, W2500-0291 fast SiLU) */
@@ -1206,9 +1177,14 @@ static void rmsnorm_unit_fwd(const float *x, float *y, float *rrms_out,
     for (size_t t = 0; t < T; t++) {
         const float *xt = x + t * D;
         float *yt = y + t * D;
+#if WUBU_MODEL_USE_KERNELS
+        float ss = wubu_knorm2_f32(xt, D);
+        float r = 1.0f / sqrtf(ss / (float)D + eps);
+#else
         double ss = 0.0;
         for (size_t j = 0; j < D; j++) ss += (double)xt[j] * (double)xt[j];
         float r = (float)(1.0 / sqrt(ss / (double)D + (double)eps));
+#endif
         if (rrms_out) rrms_out[t] = r;
         for (size_t j = 0; j < D; j++) yt[j] = xt[j] * r;
     }
@@ -1930,36 +1906,22 @@ static void rmsnorm_fwd(const float *x, const float *w, float *y, float *rrms_ou
                         size_t T, size_t D)
 {
     const float eps = 1e-5f;
+#if WUBU_MODEL_USE_KERNELS
+    for (size_t t = 0; t < T; t++) {
+        float r = wubu_krmsnorm_f32_rrms(x + t * D, w, y + t * D, D, eps);
+        if (rrms_out) rrms_out[t] = r;
+    }
+#else
     for (size_t t = 0; t < T; t++) {
         const float *xt = x + t * D;
         float *yt = y + t * D;
         double ss = 0.0;
-#if defined(__AVX512F__)
-        __m512 vss = _mm512_setzero_ps();
-        size_t j = 0;
-        for (; j + 15u < D; j += 16u) {
-            __m512 vx = _mm512_loadu_ps(xt + j);
-            vss = _mm512_fmadd_ps(vx, vx, vss);
-        }
-        ss = (double)_mm512_reduce_add_ps(vss);
-        for (; j < D; j++) ss += (double)xt[j] * (double)xt[j];
-        float r = (float)(1.0 / sqrt(ss / (double)D + (double)eps));
-        if (rrms_out) rrms_out[t] = r;
-        __m512 vr = _mm512_set1_ps(r);
-        j = 0;
-        for (; j + 15u < D; j += 16u) {
-            __m512 vx = _mm512_loadu_ps(xt + j);
-            __m512 vw = _mm512_loadu_ps(w + j);
-            _mm512_storeu_ps(yt + j, _mm512_mul_ps(_mm512_mul_ps(vx, vr), vw));
-        }
-        for (; j < D; j++) yt[j] = xt[j] * r * w[j];
-#else
         for (size_t j = 0; j < D; j++) ss += (double)xt[j] * (double)xt[j];
         float r = (float)(1.0 / sqrt(ss / (double)D + (double)eps));
         if (rrms_out) rrms_out[t] = r;
         for (size_t j = 0; j < D; j++) yt[j] = xt[j] * r * w[j];
-#endif
     }
+#endif
 }
 
 static void rmsnorm_bwd(const float *x, const float *w, const float *rrms,
@@ -2726,11 +2688,11 @@ static void delta_block_forward(const WuBuModel *m, size_t layer,
     const float *wo = lp + m->lo_delta_wo;
 
     /* 1. Batched AVX-512F / AVX2 tiled GEMMs for all 5 input projections across T */
-    wubu_tiled_gemm(T, DR, D, xc, false, wk, true, kraw_all,  false, tcfg, NULL);
-    wubu_tiled_gemm(T, DR, D, xc, false, wq, true, qraw_all,  false, tcfg, NULL);
-    wubu_tiled_gemm(T, DR, D, xc, false, wv, true, v_all,     false, tcfg, NULL);
-    wubu_tiled_gemm(T, H,  D, xc, false, wa, true, alpha_all, false, tcfg, NULL);
-    wubu_tiled_gemm(T, H,  D, xc, false, wb, true, beta_all,  false, tcfg, NULL);
+    wubu_model_gemm(T, DR, D, xc, false, wk, true, kraw_all,  false, tcfg, NULL);
+    wubu_model_gemm(T, DR, D, xc, false, wq, true, qraw_all,  false, tcfg, NULL);
+    wubu_model_gemm(T, DR, D, xc, false, wv, true, v_all,     false, tcfg, NULL);
+    wubu_model_gemm(T, H,  D, xc, false, wa, true, alpha_all, false, tcfg, NULL);
+    wubu_model_gemm(T, H,  D, xc, false, wb, true, beta_all,  false, tcfg, NULL);
 
     /* 2. Per-head recurrence (outer h, inner t so S stays register/L1-resident) */
     for (size_t h = 0; h < H; h++) {
@@ -2924,7 +2886,7 @@ static void delta_block_forward(const WuBuModel *m, size_t layer,
     }
 
     /* 3. Batched output projection out_l = o_concat * W_o^T  (T x DR times D x DR^T -> T x D) */
-    wubu_tiled_gemm(T, D, DR, o_concat, false, wo, true, out_l, false, tcfg, NULL);
+    wubu_model_gemm(T, D, DR, o_concat, false, wo, true, out_l, false, tcfg, NULL);
 }
 
 /* Batched Tiled-GEMM + AVX-512F/AVX2 Register-Resident DeltaNet-2 Backward (Wave 3B: W2500-1251, W2500-1272, W2500-1458) */
@@ -2958,7 +2920,7 @@ static void delta_block_backward(const WuBuModel *m, size_t layer,
     const float *wo = lp + m->lo_delta_wo;
 
     /* do_concat = dout * W_o  (T x D times D x DR -> T x DR) */
-    wubu_tiled_gemm(T, DR, D, dout, false, wo, false, do_concat, false, tcfg, NULL);
+    wubu_model_gemm(T, DR, D, dout, false, wo, false, do_concat, false, tcfg, NULL);
 
     /* Thread-local scratch buffer to eliminate per-layer malloc/free on hot path */
     static _Thread_local _Alignas(64) float tls_delta_ws[131072];
@@ -3310,25 +3272,25 @@ static void delta_block_backward(const WuBuModel *m, size_t layer,
     }
 
     /* Batched AVX-512F / AVX2 tiled GEMMs for all 6 weight gradients + d_xc */
-    wubu_tiled_gemm(D,  DR, T, dout,      true, o_all, false, dw_buf, false, tcfg, NULL);
+    wubu_model_gemm(D,  DR, T, dout,      true, o_all, false, dw_buf, false, tcfg, NULL);
     accum_f32_to_f64(glp + m->lo_delta_wo, dw_buf, D * DR);
 
-    wubu_tiled_gemm(DR, D,  T, dkraw_all, true, xc,    false, dw_buf, false, tcfg, NULL);
+    wubu_model_gemm(DR, D,  T, dkraw_all, true, xc,    false, dw_buf, false, tcfg, NULL);
     accum_f32_to_f64(glp + m->lo_delta_wk, dw_buf, DR * D);
-    wubu_tiled_gemm(DR, D,  T, dqraw_all, true, xc,    false, dw_buf, false, tcfg, NULL);
+    wubu_model_gemm(DR, D,  T, dqraw_all, true, xc,    false, dw_buf, false, tcfg, NULL);
     accum_f32_to_f64(glp + m->lo_delta_wq, dw_buf, DR * D);
-    wubu_tiled_gemm(DR, D,  T, dv_all,    true, xc,    false, dw_buf, false, tcfg, NULL);
+    wubu_model_gemm(DR, D,  T, dv_all,    true, xc,    false, dw_buf, false, tcfg, NULL);
     accum_f32_to_f64(glp + m->lo_delta_wv, dw_buf, DR * D);
-    wubu_tiled_gemm(H,  D,  T, dza_all,   true, xc,    false, dw_buf, false, tcfg, NULL);
+    wubu_model_gemm(H,  D,  T, dza_all,   true, xc,    false, dw_buf, false, tcfg, NULL);
     accum_f32_to_f64(glp + m->lo_delta_wa, dw_buf, H * D);
-    wubu_tiled_gemm(H,  D,  T, dzb_all,   true, xc,    false, dw_buf, false, tcfg, NULL);
+    wubu_model_gemm(H,  D,  T, dzb_all,   true, xc,    false, dw_buf, false, tcfg, NULL);
     accum_f32_to_f64(glp + m->lo_delta_wb, dw_buf, H * D);
 
-    wubu_tiled_gemm(T, D, DR, dkraw_all, false, wk, false, d_xc, true, tcfg, NULL);
-    wubu_tiled_gemm(T, D, DR, dqraw_all, false, wq, false, d_xc, true, tcfg, NULL);
-    wubu_tiled_gemm(T, D, DR, dv_all,    false, wv, false, d_xc, true, tcfg, NULL);
-    wubu_tiled_gemm(T, D, H,  dza_all,   false, wa, false, d_xc, true, tcfg, NULL);
-    wubu_tiled_gemm(T, D, H,  dzb_all,   false, wb, false, d_xc, true, tcfg, NULL);
+    wubu_model_gemm(T, D, DR, dkraw_all, false, wk, false, d_xc, true, tcfg, NULL);
+    wubu_model_gemm(T, D, DR, dqraw_all, false, wq, false, d_xc, true, tcfg, NULL);
+    wubu_model_gemm(T, D, DR, dv_all,    false, wv, false, d_xc, true, tcfg, NULL);
+    wubu_model_gemm(T, D, H,  dza_all,   false, wa, false, d_xc, true, tcfg, NULL);
+    wubu_model_gemm(T, D, H,  dzb_all,   false, wb, false, d_xc, true, tcfg, NULL);
 
     if (ws != tls_delta_ws) free(ws);
 }
@@ -3806,22 +3768,25 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             float *wq_tmp = (D * D <= 65536u) ? dw_tmp : (float *)malloc(D * D * sizeof(float));
             if (wq_tmp) {
                 wubu_ternary_quantize_mat_f32(w_in, wq_tmp, D, D);
-                wubu_tiled_gemm(TB, D, D, xc_l, false, wq_tmp, true, u_l, false, &tcfg, NULL);
+                wubu_model_gemm(TB, D, D, xc_l, false, wq_tmp, true, u_l, false, &tcfg, NULL);
                 if (wq_tmp != dw_tmp) free(wq_tmp);
             } else {
-                wubu_tiled_gemm(TB, D, D, xc_l, false, w_in, true, u_l, false, &tcfg, NULL);
+                wubu_model_gemm(TB, D, D, xc_l, false, w_in, true, u_l, false, &tcfg, NULL);
             }
         } else {
-            wubu_tiled_gemm(TB, D, D, xc_l, false, w_in, true, u_l, false, &tcfg, NULL);
+            wubu_model_gemm(TB, D, D, xc_l, false, w_in, true, u_l, false, &tcfg, NULL);
         }
         rope_rotate_inplace(u_l, TB, H, DH, 0u, m->cfg.rope_base, m->cfg.ctx_scale,
                             m->cfg.rope_yarn_scale, m->cfg.rope_yarn_orig_ctx, m->cfg.ctx_len, m->cfg.max_ctx, false);
-        wubu_tiled_gemm(TB, D, D, xc_l, false, w_decay, true, a_l, false, &tcfg, NULL);
+        wubu_model_gemm(TB, D, D, xc_l, false, w_decay, true, a_l, false, &tcfg, NULL);
         for (size_t t = 0; t < TB; t++) {
             float *at = a_l + t * D;
-            for (size_t j = 0; j < D; j++) {
-                at[j] = sigmoid_f(at[j] + b_decay[j]);
-            }
+#if WUBU_MODEL_USE_KERNELS
+            for (size_t j = 0; j < D; j++) at[j] += b_decay[j];
+            wubu_ksigmoid_f32(at, at, D);
+#else
+            for (size_t j = 0; j < D; j++) at[j] = sigmoid_f(at[j] + b_decay[j]);
+#endif
         }
 
         for (size_t t = 0; t < TB; t++) {
@@ -3954,8 +3919,12 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 float *yt = dt1_bk + t * D;
                 for (size_t h = 0; h < H; h++) {
                     const float *wr = whg + h * D;
+#if WUBU_MODEL_USE_KERNELS
+                    double acc = (double)bhg[h] + (double)wubu_kdot_f32(wr, xnt, D);
+#else
                     double acc = (double)bhg[h];
                     for (size_t j = 0; j < D; j++) acc += (double)wr[j] * (double)xnt[j];
+#endif
                     double g = sigmoid_d(acc);
                     hg_s[t * H + h] = (float)g;
                     for (size_t j = 0; j < DH; j++) yt[h * DH + j] = (float)((double)yt[h * DH + j] * g);
@@ -3972,7 +3941,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 }
             }
         }
-        wubu_tiled_gemm(TB, D, D, dt1_bk, false, w_out, true, x1_l, false, &tcfg, NULL);
+        wubu_model_gemm(TB, D, D, dt1_bk, false, w_out, true, x1_l, false, &tcfg, NULL);
         if (rscale_on) {
             const float *rssm = lp + m->lo_res_ssm;
             float *sout = ssm_out_all + s * TDb;
@@ -4026,8 +3995,8 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         }
 
         rmsnorm_fwd(x1_l, ln2, xn2_l, rrms2_l, TB, D);
-        wubu_tiled_gemm(TB, F, D, xn2_l, false, w_gate, true, g_l,  false, &tcfg, NULL);
-        wubu_tiled_gemm(TB, F, D, xn2_l, false, w_up,   true, up_l, false, &tcfg, NULL);
+        wubu_model_gemm(TB, F, D, xn2_l, false, w_gate, true, g_l,  false, &tcfg, NULL);
+        wubu_model_gemm(TB, F, D, xn2_l, false, w_up,   true, up_l, false, &tcfg, NULL);
         if (m->cfg.ffn_act == 1u) {
             for (size_t i = 0; i < TFb; i++) {
                 float gv = g_l[i];
@@ -4050,7 +4019,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 free(tmask);
             }
         }
-        wubu_tiled_gemm(TB, D, F, m_l, false, w_down, true, x_next, false, &tcfg, NULL);
+        wubu_model_gemm(TB, D, F, m_l, false, w_down, true, x_next, false, &tcfg, NULL);
         if (rscale_on) {
             const float *rffn = lp + m->lo_res_ffn;
             float *fout = ffn_out_all + s * TDb;
@@ -4155,8 +4124,8 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             float *vt = dec_v + t * D;
             for (size_t j = 0; j < D; j++) vt[j] = (float)((double)C[j] + (double)sl[j]);
         }
-        wubu_tiled_gemm(T, D, D, dec_v,    false, dec_w, true, dec_u, false, &tcfg, NULL);
-        wubu_tiled_gemm(T, D, D, dec_cloc, false, dwg,   true, dec_g, false, &tcfg, NULL);
+        wubu_model_gemm(T, D, D, dec_v,    false, dec_w, true, dec_u, false, &tcfg, NULL);
+        wubu_model_gemm(T, D, D, dec_cloc, false, dwg,   true, dec_g, false, &tcfg, NULL);
         for (size_t t = 0; t < T; t++) {
             const size_t mm = t / P;
             const float *C  = (mm == 0) ? zero_D : (O + (mm - 1) * D);
@@ -4225,11 +4194,11 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             if (owns_buf) free(buf);
             return 0.0;
         }
-        wubu_tiled_gemm(T, Rlm, D, xf, false, lm_up, true, hr, false, &tcfg, NULL);
-        wubu_tiled_gemm(T, V, Rlm, hr, false, lm_dn, true, logits, false, &tcfg, NULL);
+        wubu_model_gemm(T, Rlm, D, xf, false, lm_up, true, hr, false, &tcfg, NULL);
+        wubu_model_gemm(T, V, Rlm, hr, false, lm_dn, true, logits, false, &tcfg, NULL);
         free(hr);
     } else {
-        wubu_tiled_gemm(T, V, D, xf, false, lm_w, true, logits, false, &tcfg, NULL);
+        wubu_model_gemm(T, V, D, xf, false, lm_w, true, logits, false, &tcfg, NULL);
     }
 
     const double softcap = (m->cfg.logit_softcap > 0.0f) ? (double)m->cfg.logit_softcap : 0.0;
@@ -4336,7 +4305,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 memcpy(m_cat + t * 2u * D + D,
                        emb + (size_t)tokens[t + k + 1u] * D, D * sizeof(float));
             }
-            wubu_tiled_gemm(Tk, D, 2u * D, m_cat, false, h_w_proj, true, m_z, false, &tcfg, NULL);
+            wubu_model_gemm(Tk, D, 2u * D, m_cat, false, h_w_proj, true, m_z, false, &tcfg, NULL);
             for (size_t i = 0; i < Tk * D; i++) {
                 double zv = (double)m_z[i];
                 m_hm[i] = (float)(zv * sigmoid_d(zv));
@@ -4346,11 +4315,11 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 const size_t Rlm = (size_t)m->cfg.lm_rank;
                 float *mr = (float *)malloc(Tk * Rlm * sizeof(float));
                 if (!mr) { free(mtp_buf); free(enc_work); if (attn_caches) { for (size_t ss = 0; ss < S; ss++) wubu_ball_attn_cache_free(attn_caches[ss]); free(attn_caches); } if (owns_buf) free(buf); return 0.0; }
-                wubu_tiled_gemm(Tk, Rlm, D, m_hm, false, lm_up, true, mr, false, &tcfg, NULL);
-                wubu_tiled_gemm(Tk, V, Rlm, mr, false, lm_dn, true, m_logits, false, &tcfg, NULL);
+                wubu_model_gemm(Tk, Rlm, D, m_hm, false, lm_up, true, mr, false, &tcfg, NULL);
+                wubu_model_gemm(Tk, V, Rlm, mr, false, lm_dn, true, m_logits, false, &tcfg, NULL);
                 free(mr);
             } else {
-                wubu_tiled_gemm(Tk, V, D, m_hm, false, h_w_head, true, m_logits, false, &tcfg, NULL);
+                wubu_model_gemm(Tk, V, D, m_hm, false, h_w_head, true, m_logits, false, &tcfg, NULL);
             }
             double lk = 0.0;
             for (size_t t = 0; t < Tk; t++) {
@@ -4416,20 +4385,20 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             if (owns_buf) free(buf);
             return 0.0;
         }
-        wubu_tiled_gemm(T, Rlm, D, xf, false, lm_up, true, hr, false, &tcfg, NULL);
-        wubu_tiled_gemm(V, Rlm, T, logits, true, hr, false, dw_tmp, false, &tcfg, NULL);
+        wubu_model_gemm(T, Rlm, D, xf, false, lm_up, true, hr, false, &tcfg, NULL);
+        wubu_model_gemm(V, Rlm, T, logits, true, hr, false, dw_tmp, false, &tcfg, NULL);
         accum_f32_to_f64(grad_accum + m->off_lm_dn, dw_tmp, V * Rlm);
-        wubu_tiled_gemm(T, Rlm, V, logits, false, lm_dn, false, dhr, false, &tcfg, NULL);
-        wubu_tiled_gemm(Rlm, D, T, dhr, true, xf, false, dw_tmp, false, &tcfg, NULL);
+        wubu_model_gemm(T, Rlm, V, logits, false, lm_dn, false, dhr, false, &tcfg, NULL);
+        wubu_model_gemm(Rlm, D, T, dhr, true, xf, false, dw_tmp, false, &tcfg, NULL);
         accum_f32_to_f64(grad_accum + m->off_lm_up, dw_tmp, Rlm * D);
-        wubu_tiled_gemm(T, D, Rlm, dhr, false, lm_up, false, dx_byte, false, &tcfg, NULL);
+        wubu_model_gemm(T, D, Rlm, dhr, false, lm_up, false, dx_byte, false, &tcfg, NULL);
         free(hr);
         free(dhr);
     } else {
-        wubu_tiled_gemm(V, D, T, logits, true, xf, false, dw_tmp, false, &tcfg, NULL);
+        wubu_model_gemm(V, D, T, logits, true, xf, false, dw_tmp, false, &tcfg, NULL);
         accum_f32_to_f64(grad_accum + m->off_lm_w, dw_tmp, V * D);
         /* d_xf lives in `dx_byte` temporarily (T*D) */
-        wubu_tiled_gemm(T, D, V, logits, false, lm_w, false, dx_byte, false, &tcfg, NULL);
+        wubu_model_gemm(T, D, V, logits, false, lm_w, false, dx_byte, false, &tcfg, NULL);
     }
 
     /* ---- Backward: MTP heads -> accumulate into d_xf (dx_byte) & grads ---- */
@@ -4455,7 +4424,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 memcpy(m_cat + t * 2u * D + D,
                        emb + (size_t)tokens[t + k + 1u] * D, D * sizeof(float));
             }
-            wubu_tiled_gemm(Tk, D, 2u * D, m_cat, false, h_w_proj, true, m_z, false, &tcfg, NULL);
+            wubu_model_gemm(Tk, D, 2u * D, m_cat, false, h_w_proj, true, m_z, false, &tcfg, NULL);
             for (size_t i = 0; i < Tk * D; i++) {
                 double zv = (double)m_z[i];
                 m_hm[i] = (float)(zv * sigmoid_d(zv));
@@ -4469,11 +4438,11 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                     if (owns_buf) free(buf);
                     return 0.0;
                 }
-                wubu_tiled_gemm(Tk, Rlm, D, m_hm, false, lm_up, true, mr, false, &tcfg, NULL);
-                wubu_tiled_gemm(Tk, V, Rlm, mr, false, lm_dn, true, m_logits, false, &tcfg, NULL);
+                wubu_model_gemm(Tk, Rlm, D, m_hm, false, lm_up, true, mr, false, &tcfg, NULL);
+                wubu_model_gemm(Tk, V, Rlm, mr, false, lm_dn, true, m_logits, false, &tcfg, NULL);
                 free(mr);
             } else {
-                wubu_tiled_gemm(Tk, V, D, m_hm, false, h_w_head, true, m_logits, false, &tcfg, NULL);
+                wubu_model_gemm(Tk, V, D, m_hm, false, h_w_head, true, m_logits, false, &tcfg, NULL);
             }
 
             const double gscale = mtp_w_k[k] / (double)Tk;
@@ -4511,19 +4480,19 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                     if (owns_buf) free(buf);
                     return 0.0;
                 }
-                wubu_tiled_gemm(Tk, Rlm, D, m_hm, false, lm_up, true, mr, false, &tcfg, NULL);
-                wubu_tiled_gemm(V, Rlm, Tk, m_logits, true, mr, false, dw_tmp, false, &tcfg, NULL);
+                wubu_model_gemm(Tk, Rlm, D, m_hm, false, lm_up, true, mr, false, &tcfg, NULL);
+                wubu_model_gemm(V, Rlm, Tk, m_logits, true, mr, false, dw_tmp, false, &tcfg, NULL);
                 accum_f32_to_f64(grad_accum + m->off_lm_dn, dw_tmp, V * Rlm);
-                wubu_tiled_gemm(Tk, Rlm, V, m_logits, false, lm_dn, false, dmr, false, &tcfg, NULL);
-                wubu_tiled_gemm(Rlm, D, Tk, dmr, true, m_hm, false, dw_tmp, false, &tcfg, NULL);
+                wubu_model_gemm(Tk, Rlm, V, m_logits, false, lm_dn, false, dmr, false, &tcfg, NULL);
+                wubu_model_gemm(Rlm, D, Tk, dmr, true, m_hm, false, dw_tmp, false, &tcfg, NULL);
                 accum_f32_to_f64(grad_accum + m->off_lm_up, dw_tmp, Rlm * D);
-                wubu_tiled_gemm(Tk, D, Rlm, dmr, false, lm_up, false, m_dhm, false, &tcfg, NULL);
+                wubu_model_gemm(Tk, D, Rlm, dmr, false, lm_up, false, m_dhm, false, &tcfg, NULL);
                 free(mr);
                 free(dmr);
             } else {
-                wubu_tiled_gemm(V, D, Tk, m_logits, true, m_hm, false, m_dw, false, &tcfg, NULL);
+                wubu_model_gemm(V, D, Tk, m_logits, true, m_hm, false, m_dw, false, &tcfg, NULL);
                 accum_f32_to_f64(g_w_head, m_dw, V * D);
-                wubu_tiled_gemm(Tk, D, V, m_logits, false, h_w_head, false, m_dhm, false, &tcfg, NULL);
+                wubu_model_gemm(Tk, D, V, m_logits, false, h_w_head, false, m_dhm, false, &tcfg, NULL);
             }
             if (m->cfg.mtp_seq != 0u && k + 2u < Kmtp) {
                 const size_t Tnext = T - (size_t)(k + 2u);
@@ -4537,9 +4506,9 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 (void)dsh;
                 m_dz[i] = m_dhm[i] * (float)dsil;
             }
-            wubu_tiled_gemm(D, 2u * D, Tk, m_dz, true, m_cat, false, m_dw, false, &tcfg, NULL);
+            wubu_model_gemm(D, 2u * D, Tk, m_dz, true, m_cat, false, m_dw, false, &tcfg, NULL);
             accum_f32_to_f64(ghp + m->mo_w_proj, m_dw, D * 2u * D);
-            wubu_tiled_gemm(Tk, 2u * D, D, m_dz, false, h_w_proj, false, m_dcat, false, &tcfg, NULL);
+            wubu_model_gemm(Tk, 2u * D, D, m_dz, false, h_w_proj, false, m_dcat, false, &tcfg, NULL);
             for (size_t t = 0; t < Tk; t++) {
                 const float *dc = m_dcat + t * 2u * D;
                 memcpy(m_dhn + t * D, dc, D * sizeof(float));
@@ -4601,13 +4570,13 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 dgp_f[t * D + j] = (float)(d * sil * g * (1.0 - g));
             }
         }
-        wubu_tiled_gemm(D, D, T, du_f,  true, dec_v,    false, dw_tmp, false, &tcfg, NULL);
+        wubu_model_gemm(D, D, T, du_f,  true, dec_v,    false, dw_tmp, false, &tcfg, NULL);
         accum_f32_to_f64(grad_accum + m->off_patch_dec_w_out, dw_tmp, D * D);
-        wubu_tiled_gemm(T, D, D, du_f,  false, dec_w,   false, dvt_f,  false, &tcfg, NULL);
+        wubu_model_gemm(T, D, D, du_f,  false, dec_w,   false, dvt_f,  false, &tcfg, NULL);
 
-        wubu_tiled_gemm(D, D, T, dgp_f, true, dec_cloc, false, dw_tmp, false, &tcfg, NULL);
+        wubu_model_gemm(D, D, T, dgp_f, true, dec_cloc, false, dw_tmp, false, &tcfg, NULL);
         accum_f32_to_f64(grad_accum + m->off_patch_dec_w_gate, dw_tmp, D * D);
-        wubu_tiled_gemm(T, D, D, dgp_f, false, dwg,     false, dcl_f,  true,  &tcfg, NULL);
+        wubu_model_gemm(T, D, D, dgp_f, false, dwg,     false, dcl_f,  true,  &tcfg, NULL);
 
         for (size_t t = 0; t < T; t++) {
             const size_t mm = t / P;
@@ -4841,9 +4810,9 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             }
             dx_ffn = dx_scaled;
         }
-        wubu_tiled_gemm(D, F, TB, dx_ffn, true, m_l, false, dw_tmp, false, &tcfg, NULL);
+        wubu_model_gemm(D, F, TB, dx_ffn, true, m_l, false, dw_tmp, false, &tcfg, NULL);
         accum_f32_to_f64(glp + m->lo_w_down, dw_tmp, D * F);
-        wubu_tiled_gemm(TB, F, D, dx_ffn, false, w_down, false, df1_bk, false, &tcfg, NULL);
+        wubu_model_gemm(TB, F, D, dx_ffn, false, w_down, false, df1_bk, false, &tcfg, NULL);
 
         if (m->cfg.ffn_act == 1u) {
             for (size_t i = 0; i < TFb; i++) {
@@ -4875,13 +4844,13 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             }
         }
 
-        wubu_tiled_gemm(F, D, TB, df1_bk, true, xn2_l, false, dw_tmp, false, &tcfg, NULL);
+        wubu_model_gemm(F, D, TB, df1_bk, true, xn2_l, false, dw_tmp, false, &tcfg, NULL);
         accum_f32_to_f64(glp + m->lo_w_gate, dw_tmp, F * D);
-        wubu_tiled_gemm(F, D, TB, df2_bk, true, xn2_l, false, dw_tmp, false, &tcfg, NULL);
+        wubu_model_gemm(F, D, TB, df2_bk, true, xn2_l, false, dw_tmp, false, &tcfg, NULL);
         accum_f32_to_f64(glp + m->lo_w_up, dw_tmp, F * D);
 
-        wubu_tiled_gemm(TB, D, F, df1_bk, false, w_gate, false, dt1, false, &tcfg, NULL);
-        wubu_tiled_gemm(TB, D, F, df2_bk, false, w_up,   false, dt1, true,  &tcfg, NULL);
+        wubu_model_gemm(TB, D, F, df1_bk, false, w_gate, false, dt1, false, &tcfg, NULL);
+        wubu_model_gemm(TB, D, F, df2_bk, false, w_up,   false, dt1, true,  &tcfg, NULL);
         rmsnorm_bwd(x1_l, ln2, rrms2_l, dt1, dx, glp + m->lo_ln2, TB, D);
 
         if (attn_on && attn_caches && attn_caches[s]) {
@@ -4986,9 +4955,9 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             }
             y_wout_in = dt3;
         }
-        wubu_tiled_gemm(D, D, TB, dx_ssm, true, y_wout_in, false, dw_tmp, false, &tcfg, NULL);
+        wubu_model_gemm(D, D, TB, dx_ssm, true, y_wout_in, false, dw_tmp, false, &tcfg, NULL);
         accum_f32_to_f64(glp + m->lo_w_out, dw_tmp, D * D);
-        wubu_tiled_gemm(TB, D, D, dx_ssm, false, w_out, false, dt1, false, &tcfg, NULL);
+        wubu_model_gemm(TB, D, D, dx_ssm, false, w_out, false, dt1, false, &tcfg, NULL);
         if (m->lo_shell_gate_w != SIZE_MAX) {
             double sw[64];
             wubu_shell_topk_weights(lp + m->lo_shell_gate_w, H, (size_t)m->cfg.shell_topk, sw);
@@ -5242,13 +5211,13 @@ static double seq_forward_backward_impl(const WuBuModel *m,
 
         rope_rotate_inplace(dt2, TB, H, DH, 0u, m->cfg.rope_base, m->cfg.ctx_scale,
                             m->cfg.rope_yarn_scale, m->cfg.rope_yarn_orig_ctx, m->cfg.ctx_len, m->cfg.max_ctx, true);
-        wubu_tiled_gemm(D, D, TB, dt2, true, xc_l, false, dw_tmp, false, &tcfg, NULL);
+        wubu_model_gemm(D, D, TB, dt2, true, xc_l, false, dw_tmp, false, &tcfg, NULL);
         accum_f32_to_f64(glp + m->lo_w_in, dw_tmp, D * D);
-        wubu_tiled_gemm(D, D, TB, dt3, true, xc_l, false, dw_tmp, false, &tcfg, NULL);
+        wubu_model_gemm(D, D, TB, dt3, true, xc_l, false, dw_tmp, false, &tcfg, NULL);
         accum_f32_to_f64(glp + m->lo_w_decay, dw_tmp, D * D);
 
-        wubu_tiled_gemm(TB, D, D, dt2, false, w_in,    false, dt1, false, &tcfg, NULL);
-        wubu_tiled_gemm(TB, D, D, dt3, false, w_decay, false, dt1, true,  &tcfg, NULL);
+        wubu_model_gemm(TB, D, D, dt2, false, w_in,    false, dt1, false, &tcfg, NULL);
+        wubu_model_gemm(TB, D, D, dt3, false, w_decay, false, dt1, true,  &tcfg, NULL);
 
         if (delta_on) {
             delta_block_backward(m, l, xc_l, dx, TB, doc_reset_mask,
@@ -7385,91 +7354,10 @@ static inline float hsum256_ps(__m256 v)
 
 static void matvec_f32(const float *W, const float *x, float *y, size_t rows, size_t cols)
 {
-    /* Wave 4B: 8-row unrolled AVX-512F / AVX2+FMA GEMV specialization for decode (W2500-0463, W2500-1501) */
-    wubu_gemv_f32_simd(W, x, y, rows, cols, false);
-    return;
-#if 0
-#if defined(__AVX512F__)
-    size_t r = 0;
-    for (; r + 3u < rows; r += 4u) {
-        const float *w0 = W + (r + 0u) * cols;
-        const float *w1 = W + (r + 1u) * cols;
-        const float *w2 = W + (r + 2u) * cols;
-        const float *w3 = W + (r + 3u) * cols;
-        __m512 a0 = _mm512_setzero_ps();
-        __m512 a1 = _mm512_setzero_ps();
-        __m512 a2 = _mm512_setzero_ps();
-        __m512 a3 = _mm512_setzero_ps();
-        size_t c = 0;
-        for (; c + 15u < cols; c += 16u) {
-            __m512 xv = _mm512_loadu_ps(x + c);
-            a0 = _mm512_fmadd_ps(_mm512_loadu_ps(w0 + c), xv, a0);
-            a1 = _mm512_fmadd_ps(_mm512_loadu_ps(w1 + c), xv, a1);
-            a2 = _mm512_fmadd_ps(_mm512_loadu_ps(w2 + c), xv, a2);
-            a3 = _mm512_fmadd_ps(_mm512_loadu_ps(w3 + c), xv, a3);
-        }
-        float s0 = _mm512_reduce_add_ps(a0), s1 = _mm512_reduce_add_ps(a1);
-        float s2 = _mm512_reduce_add_ps(a2), s3 = _mm512_reduce_add_ps(a3);
-        for (; c < cols; c++) {
-            float xv = x[c];
-            s0 += w0[c] * xv; s1 += w1[c] * xv; s2 += w2[c] * xv; s3 += w3[c] * xv;
-        }
-        y[r + 0u] = s0; y[r + 1u] = s1; y[r + 2u] = s2; y[r + 3u] = s3;
-    }
-    for (; r < rows; r++) {
-        const float *wr = W + r * cols;
-        __m512 a0 = _mm512_setzero_ps();
-        size_t c = 0;
-        for (; c + 15u < cols; c += 16u) {
-            a0 = _mm512_fmadd_ps(_mm512_loadu_ps(wr + c), _mm512_loadu_ps(x + c), a0);
-        }
-        float acc = _mm512_reduce_add_ps(a0);
-        for (; c < cols; c++) acc += wr[c] * x[c];
-        y[r] = acc;
-    }
-#elif defined(__AVX2__) && defined(__FMA__)
-    size_t r = 0;
-    for (; r + 3u < rows; r += 4u) {
-        const float *w0 = W + (r + 0u) * cols;
-        const float *w1 = W + (r + 1u) * cols;
-        const float *w2 = W + (r + 2u) * cols;
-        const float *w3 = W + (r + 3u) * cols;
-        __m256 a0 = _mm256_setzero_ps();
-        __m256 a1 = _mm256_setzero_ps();
-        __m256 a2 = _mm256_setzero_ps();
-        __m256 a3 = _mm256_setzero_ps();
-        size_t c = 0;
-        for (; c + 7u < cols; c += 8u) {
-            __m256 xv = _mm256_loadu_ps(x + c);
-            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(w0 + c), xv, a0);
-            a1 = _mm256_fmadd_ps(_mm256_loadu_ps(w1 + c), xv, a1);
-            a2 = _mm256_fmadd_ps(_mm256_loadu_ps(w2 + c), xv, a2);
-            a3 = _mm256_fmadd_ps(_mm256_loadu_ps(w3 + c), xv, a3);
-        }
-        float s0 = hsum256_ps(a0), s1 = hsum256_ps(a1), s2 = hsum256_ps(a2), s3 = hsum256_ps(a3);
-        for (; c < cols; c++) {
-            float xv = x[c];
-            s0 += w0[c] * xv; s1 += w1[c] * xv; s2 += w2[c] * xv; s3 += w3[c] * xv;
-        }
-        y[r + 0u] = s0; y[r + 1u] = s1; y[r + 2u] = s2; y[r + 3u] = s3;
-    }
-    for (; r < rows; r++) {
-        const float *wr = W + r * cols;
-        __m256 a0 = _mm256_setzero_ps();
-        size_t c = 0;
-        for (; c + 7u < cols; c += 8u) a0 = _mm256_fmadd_ps(_mm256_loadu_ps(wr + c), _mm256_loadu_ps(x + c), a0);
-        float acc = hsum256_ps(a0);
-        for (; c < cols; c++) acc += wr[c] * x[c];
-        y[r] = acc;
-    }
+#if WUBU_MODEL_USE_KERNELS
+    wubu_kmatmul_f32(1u, rows, cols, x, false, W, true, y, false);
 #else
-    for (size_t r = 0; r < rows; r++) {
-        const float *wr = W + r * cols;
-        float acc = 0.0f;
-        for (size_t c = 0; c < cols; c++) acc += wr[c] * x[c];
-        y[r] = acc;
-    }
-#endif
+    wubu_gemv_f32_simd(W, x, y, rows, cols, false);
 #endif
 }
 
@@ -7650,7 +7538,11 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
                     : c);
                 const double sqrt_c_h = (m->cfg.per_head_curv != 0u) ? sqrt(c_h) : sqrt_c;
                 const size_t base = h * DH;
+#if WUBU_MODEL_USE_KERNELS
+                float p_vec[32], w_vec[32], q_vec[32], h_vec[32];
+#else
                 double p_vec[32], w_vec[32], q_vec[32], h_vec[32];
+#endif
                 double r_sum = 0.0, pn2 = 0.0, u_n2 = 0.0;
                 for (size_t j = 0; j < DH; j++) {
                     double aj = sigmoid_d((double)a[base + j] + (double)b_decay[base + j]);
@@ -7666,15 +7558,37 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
                     if (s > 1.0 - 1e-7) s = 1.0 - 1e-7;
                     double lam = (s >= 1e-6) ? (tanh(r * atanh(s)) / s)
                                              : (r + (r * (1.0 - r * r) / 3.0) * (s * s));
+#if WUBU_MODEL_USE_KERNELS
+                    for (size_t j = 0; j < DH; j++) p_vec[j] = (float)(lam * (double)hl[base + j]);
+#else
                     for (size_t j = 0; j < DH; j++) p_vec[j] = lam * (double)hl[base + j];
+#endif
                 } else {
-                    for (size_t j = 0; j < DH; j++) p_vec[j] = 0.0;
+                    for (size_t j = 0; j < DH; j++) p_vec[j] = 0;
                 }
                 double inv_us = 1.0 / sqrt(1.0 + c_h * tangent_beta * u_n2);
                 double one_m_r = 1.0 - r;
-                for (size_t j = 0; j < DH; j++) {
-                    w_vec[j] = one_m_r * ((double)u[base + j] * inv_us);
+#if WUBU_MODEL_USE_KERNELS
+                for (size_t j = 0; j < DH; j++) w_vec[j] = (float)(one_m_r * ((double)u[base + j] * inv_us));
+#else
+                for (size_t j = 0; j < DH; j++) w_vec[j] = one_m_r * ((double)u[base + j] * inv_us);
+#endif
+#if WUBU_MODEL_USE_KERNELS
+                wubu_kexp_map_zero_f32((float)c_h, w_vec, q_vec, DH);
+                if (gyro_clip_on) {
+                    double q_d[32], p_d[32], u_clip[32], h_d[32];
+                    for (size_t j = 0; j < DH; j++) {
+                        q_d[j] = (double)q_vec[j];
+                        p_d[j] = (double)p_vec[j];
+                    }
+                    wubu_gyro_norm_clip(c_h, (double)m->cfg.gyro_norm_clip, q_d, u_clip, DH);
+                    wubu_mobius_add_norm2(c_h, p_d, u_clip, h_d, DH);
+                    for (size_t j = 0; j < DH; j++) h_vec[j] = (float)h_d[j];
+                } else {
+                    (void)wubu_kmobius_add_norm2_f32((float)c_h, p_vec, q_vec, h_vec, DH);
                 }
+                for (size_t j = 0; j < DH; j++) hl[base + j] = h_vec[j];
+#else
                 fast_exp_map_zero_sc(sqrt_c_h, w_vec, q_vec, DH);
                 if (gyro_clip_on) {
                     double u_clip[32];
@@ -7684,6 +7598,7 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
                     fast_mobius_add(c_h, p_vec, q_vec, h_vec, DH);
                 }
                 for (size_t j = 0; j < DH; j++) hl[base + j] = (float)h_vec[j];
+#endif
             }
         }
 

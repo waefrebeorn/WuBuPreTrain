@@ -238,6 +238,14 @@ int  wubu_kcached_gemm_f32(size_t M, size_t N, size_t K,
                            float *C, bool accumulate,
                            const WuBuKGemmCfg *cfg);                        /* W2500-2530 */
 
+/* C = (accumulate ? C : 0) + op(A) * op(B) for float32 matrices.
+ * A is M x K unless trans_a (K x M); B is K x N unless trans_b (N x K).
+ * Returns 0 on success, -1 on invalid shape/pointer. */
+int  wubu_kmatmul_f32(size_t M, size_t N, size_t K,
+                      const float *A, bool trans_a,
+                      const float *B, bool trans_b,
+                      float *C, bool accumulate);
+
 /* Same tiled GEMM with fused bias addition (applied once after accumulation). */
 int  wubu_kgemm_bias_f32(size_t M, size_t N, size_t K,
                          const float *A, bool trans_a,
@@ -252,7 +260,16 @@ int  wubu_kgemm_bias_f32(size_t M, size_t N, size_t K,
 
 void wubu_krmsnorm_f32(const float *x, const float *weight, float *out,
                        size_t n, float eps);
+
+/* RMSNorm that also returns 1/sqrt(mean(x^2)+eps) for backward reuse. */
+float wubu_krmsnorm_f32_rrms(const float *x, const float *weight, float *out,
+                             size_t n, float eps);
+
+/* Dispatched sigmoid: out = 1 / (1 + exp(-x)). */
+void wubu_ksigmoid_f32(const float *x, float *out, size_t n);
 void wubu_kswiglu_f32(const float *gate, const float *up, float *out, size_t n);
+void wubu_kswiglu_bwd_f32(const float *gate, const float *up, const float *dm,
+                          float *dgate, float *dup, size_t n);
 void wubu_kgeglu_f32(const float *gate, const float *up, float *out, size_t n);
 void wubu_kfused_rmsnorm_swiglu_f32(const float *x, const float *weight,
                                     const float *gate, const float *up,

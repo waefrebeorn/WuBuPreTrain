@@ -20,7 +20,7 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_omni.c \
         src/wubu_kvfs.c \
         src/wubu_kvfs_pager.c \
-        src/wubu_model.c \
+        src/wubu_kernels.c src/wubu_model.c \
         src/wubu_flex_infer.c
 
 TEST_EXTRA_SRCS := src/wubu_ball_moe.c \
