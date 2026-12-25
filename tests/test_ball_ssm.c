@@ -1,0 +1,1075 @@
+/*
+ * test_ball_ssm.c -- Numerical and behavioral regression suite for the
+ * hyperbolic state-space and hybrid recurrent-attention module.
+ */
+#include "wubu_ball_ssm.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int g_pass = 0;
+static int g_fail = 0;
+
+#define CHECK(condition, fmt, ...) do { \
+    if (condition) { \
+        g_pass++; \
+    } else { \
+        g_fail++; \
+        fprintf(stderr, "FAIL [%s:%d]: " fmt "\n", \
+                __FILE__, __LINE__, ##__VA_ARGS__); \
+    } \
+} while (0)
+
+#define CHECK_CLOSE(actual, expected, tolerance, label) do { \
+    double check_actual = (actual); \
+    double check_expected = (expected); \
+    double check_error = fabs(check_actual - check_expected); \
+    CHECK(check_error <= (tolerance), \
+          "%s actual=%.12g expected=%.12g err=%.3e tol=%.3e", \
+          (label), check_actual, check_expected, check_error, \
+          (double)(tolerance)); \
+} while (0)
+
+static double vector_norm(const double *values, uint32_t dim)
+{
+    double sum = 0.0;
+    for (uint32_t index = 0; index < dim; index++) {
+        sum += values[index] * values[index];
+    }
+    return sqrt(sum);
+}
+
+static double vector_max_abs_difference(const double *left,
+                                        const double *right, size_t count)
+{
+    double maximum = 0.0;
+    for (size_t index = 0; index < count; index++) {
+        double difference = fabs(left[index] - right[index]);
+        if (difference > maximum) maximum = difference;
+    }
+    return maximum;
+}
+
+static double all_finite(const double *values, size_t count)
+{
+    for (size_t index = 0; index < count; index++) {
+        if (!isfinite(values[index])) return 0.0;
+    }
+    return 1.0;
+}
+
+static WuBuBallSsmCfg make_cfg(uint32_t dim)
+{
+    WuBuBallSsmCfg cfg;
+    wubu_ball_ssm_default_cfg(&cfg, dim);
+    cfg.chunk_size = 3u;
+    cfg.curvature = 0.75;
+    cfg.curvature_min = 0.35;
+    cfg.curvature_max = 1.4;
+    cfg.max_norm_ratio = 0.82;
+    cfg.eps = 1e-12;
+    cfg.contraction_min = 0.45;
+    cfg.contraction_max = 0.96;
+    cfg.decay_min = 0.55;
+    cfg.decay_max = 0.97;
+    cfg.state_clip = 4.0;
+    cfg.output_gain = 0.9;
+    cfg.tangent_scale = 0.65;
+    cfg.param_init_scale = 0.08;
+    cfg.param_init_bias = 0.03;
+    cfg.attention_window = 4u;
+    cfg.attention_mix = 0.25;
+    cfg.attention_temperature = 0.8;
+    cfg.attention_sink = 0.2;
+    cfg.rope_base = 10000.0;
+    cfg.ntk_scale = 1.0;
+    cfg.yarn_extrapolation = 1.0;
+    cfg.yarn_beta_fast = 8.0;
+    cfg.yarn_beta_slow = 1.0;
+    cfg.train_context = 4096.0;
+    cfg.max_context = 1000000.0;
+    return cfg;
+}
+
+static void fill_input(double *x, size_t tokens, uint32_t dim, double phase)
+{
+    for (size_t token = 0; token < tokens; token++) {
+        for (uint32_t index = 0; index < dim; index++) {
+            x[token * dim + index] =
+                0.31 * sin(0.37 * (double)(token + 1u) +
+                           0.23 * (double)(index + 1u) + phase) +
+                0.11 * cos(0.19 * (double)(token + 2u) -
+                           0.41 * (double)(index + 1u));
+        }
+    }
+}
+
+static void test_geometry_exp0(void)
+{
+    printf("[Test 1] Poincare exp0 bounded mapping\n");
+    WuBuBallSsmCfg cfg = make_cfg(4u);
+    double tangent[4] = {0.12, -0.23, 0.31, 0.07};
+    double ball[4] = {0.0};
+    CHECK(wubu_ball_ssm_exp0(&cfg, tangent, ball) == 0, "exp0 succeeds");
+    double radius = sqrt(cfg.curvature) * vector_norm(ball, cfg.dim);
+    CHECK(radius <= cfg.max_norm_ratio + 1e-12,
+          "exp0 stays interior radius=%.9f", radius);
+    double zero_tangent[4] = {0.0};
+    double zero_ball[4] = {1.0, 1.0, 1.0, 1.0};
+    CHECK(wubu_ball_ssm_exp0(&cfg, zero_tangent, zero_ball) == 0,
+          "exp0 zero succeeds");
+    CHECK(vector_norm(zero_ball, cfg.dim) < 1e-15,
+          "exp0 zero maps to origin");
+}
+
+static void test_geometry_log0(void)
+{
+    printf("[Test 2] Poincare log0 inverse mapping\n");
+    WuBuBallSsmCfg cfg = make_cfg(5u);
+    double tangent[5] = {0.17, -0.29, 0.11, 0.35, -0.08};
+    double ball[5], recovered[5];
+    CHECK(wubu_ball_ssm_exp0(&cfg, tangent, ball) == 0, "exp0 succeeds");
+    CHECK(wubu_ball_ssm_log0(&cfg, ball, recovered) == 0, "log0 succeeds");
+    double error = vector_max_abs_difference(tangent, recovered, cfg.dim);
+    CHECK(error < 1e-10, "exp0/log0 roundtrip error=%.3e", error);
+}
+
+static void test_geometry_clamp(void)
+{
+    printf("[Test 3] interior ball clamping\n");
+    WuBuBallSsmCfg cfg = make_cfg(3u);
+    double ball[3] = {5.0, -7.0, 9.0};
+    double original[3] = {5.0, -7.0, 9.0};
+    CHECK(wubu_ball_ssm_clamp(&cfg, ball) == 0, "clamp succeeds");
+    double radius = sqrt(cfg.curvature) * vector_norm(ball, cfg.dim);
+    CHECK_CLOSE(radius, cfg.max_norm_ratio, 1e-10, "clamped radius");
+    double dot = 0.0;
+    for (uint32_t index = 0; index < cfg.dim; index++) {
+        dot += ball[index] * original[index];
+    }
+    CHECK_CLOSE(dot, vector_norm(ball, cfg.dim) *
+                vector_norm(original, cfg.dim), 1e-9,
+                "clamp preserves direction");
+}
+
+static void test_geometry_distance(void)
+{
+    printf("[Test 4] geodesic distance symmetry\n");
+    WuBuBallSsmCfg cfg = make_cfg(4u);
+    double left[4] = {0.06, -0.09, 0.05, 0.02};
+    double right[4] = {-0.04, 0.08, 0.03, -0.06};
+    double forward = wubu_ball_ssm_distance(&cfg, left, right);
+    double reverse = wubu_ball_ssm_distance(&cfg, right, left);
+    double self = wubu_ball_ssm_distance(&cfg, left, left);
+    CHECK(forward > 0.0, "distance positive");
+    CHECK_CLOSE(forward, reverse, 1e-12, "distance symmetry");
+    CHECK(fabs(self) < 1e-12, "distance self zero err=%.3e", self);
+}
+
+static void test_geometry_mobius(void)
+{
+    printf("[Test 5] Mobius addition inverse and aliasing\n");
+    WuBuBallSsmCfg cfg = make_cfg(4u);
+    double point[4] = {0.07, -0.05, 0.04, 0.03};
+    double inverse[4] = {-0.07, 0.05, -0.04, -0.03};
+    double result[4];
+    CHECK(wubu_ball_ssm_mobius_add(&cfg, point, inverse, result) == 0,
+          "mobius addition succeeds");
+    CHECK(vector_norm(result, cfg.dim) < 1e-10,
+          "x (+) (-x) = 0 norm=%.3e", vector_norm(result, cfg.dim));
+    double alias[4];
+    memcpy(alias, point, sizeof(alias));
+    CHECK(wubu_ball_ssm_mobius_add(&cfg, alias, inverse, alias) == 0,
+          "mobius addition aliases safely");
+    CHECK(vector_max_abs_difference(alias, result, cfg.dim) < 1e-12,
+          "aliased mobius matches");
+}
+
+static void test_curvature_schedule(void)
+{
+    printf("[Test 6] curvature annealing schedule\n");
+    WuBuBallSsmCfg cfg = make_cfg(3u);
+    double start = wubu_ball_ssm_curvature_phase(&cfg, 0.0);
+    double middle = wubu_ball_ssm_curvature_phase(&cfg, 0.5);
+    double finish = wubu_ball_ssm_curvature_phase(&cfg, 1.0);
+    CHECK_CLOSE(start, cfg.curvature_min, 1e-12, "curvature phase zero");
+    CHECK_CLOSE(finish, cfg.curvature_max, 1e-12, "curvature phase one");
+    CHECK(middle > start && middle < finish,
+          "curvature schedule monotone %.9f", middle);
+}
+
+static void test_selective_contraction(void)
+{
+    printf("[Test 7] input-dependent contraction\n");
+    WuBuBallSsmCfg cfg = make_cfg(3u);
+    WuBuBallSsmParamSet set;
+    CHECK(wubu_ball_ssm_params_init(&cfg, &set, 11u) == 0,
+          "parameter init succeeds");
+    WuBuBallSsmParams params = wubu_ball_ssm_params_view(&set);
+    double left_input[3] = {-1.5, 0.2, 1.7};
+    double right_input[3] = {1.9, -1.1, -0.8};
+    double a[3], u[3], contraction_left[3], contraction_right[3];
+    double decay[3], gate[3];
+    CHECK(wubu_ball_ssm_affine_coefficients(
+              &cfg, &params, left_input, a, u,
+              contraction_left, decay, gate) == 0,
+          "left coefficients succeed");
+    CHECK(wubu_ball_ssm_affine_coefficients(
+              &cfg, &params, right_input, a, u,
+              contraction_right, decay, gate) == 0,
+          "right coefficients succeed");
+    CHECK(contraction_left[0] >= cfg.contraction_min &&
+          contraction_left[0] <= cfg.contraction_max,
+          "contraction remains configured");
+    CHECK(fabs(contraction_left[0] - contraction_right[0]) > 1e-5,
+          "contraction is input dependent");
+    wubu_ball_ssm_params_free(&set);
+}
+
+static void test_selective_decay(void)
+{
+    printf("[Test 8] input-dependent decay\n");
+    WuBuBallSsmCfg cfg = make_cfg(3u);
+    WuBuBallSsmParamSet set;
+    CHECK(wubu_ball_ssm_params_init(&cfg, &set, 12u) == 0,
+          "parameter init succeeds");
+    WuBuBallSsmParams params = wubu_ball_ssm_params_view(&set);
+    double left_input[3] = {-1.3, 0.6, 1.1};
+    double right_input[3] = {1.4, -0.9, -0.4};
+    double a[3], u[3], contraction[3], decay_left[3], decay_right[3], gate[3];
+    CHECK(wubu_ball_ssm_affine_coefficients(
+              &cfg, &params, left_input, a, u,
+              contraction, decay_left, gate) == 0,
+          "left coefficients succeed");
+    CHECK(wubu_ball_ssm_affine_coefficients(
+              &cfg, &params, right_input, a, u,
+              contraction, decay_right, gate) == 0,
+          "right coefficients succeed");
+    CHECK(decay_left[0] >= cfg.decay_min &&
+          decay_left[0] <= cfg.decay_max,
+          "decay remains configured");
+    CHECK(fabs(decay_left[0] - decay_right[0]) > 1e-5,
+          "decay is input dependent");
+    wubu_ball_ssm_params_free(&set);
+}
+
+static void test_selective_gate(void)
+{
+    printf("[Test 9] input-dependent recurrent gate\n");
+    WuBuBallSsmCfg cfg = make_cfg(3u);
+    WuBuBallSsmParamSet set;
+    CHECK(wubu_ball_ssm_params_init(&cfg, &set, 13u) == 0,
+          "parameter init succeeds");
+    WuBuBallSsmParams params = wubu_ball_ssm_params_view(&set);
+    double x[3] = {0.8, -0.4, 1.2};
+    double a[3], u[3], contraction[3], decay[3], gate[3];
+    CHECK(wubu_ball_ssm_affine_coefficients(
+              &cfg, &params, x, a, u, contraction, decay, gate) == 0,
+          "coefficients succeed");
+    for (uint32_t index = 0; index < cfg.dim; index++) {
+        CHECK(gate[index] > 0.0 && gate[index] < 1.0,
+              "gate bounded index=%u value=%.6f", index, gate[index]);
+        CHECK(a[index] >= 0.0 && a[index] <= 1.0,
+              "affine contraction bounded index=%u value=%.6f", index, a[index]);
+    }
+    wubu_ball_ssm_params_free(&set);
+}
+
+static void test_selective_recurrence(void)
+{
+    printf("[Test 10] selective tangent recurrence\n");
+    WuBuBallSsmCfg cfg = make_cfg(3u);
+    WuBuBallSsmParamSet set;
+    WuBuBallSsmState state;
+    CHECK(wubu_ball_ssm_params_init(&cfg, &set, 14u) == 0,
+          "parameter init succeeds");
+    WuBuBallSsmParams params = wubu_ball_ssm_params_view(&set);
+    CHECK(wubu_ball_ssm_state_init(&state, &cfg) == 0, "state init succeeds");
+    double x[3] = {0.4, -0.7, 0.2};
+    double a[3], u[3], out[3];
+    CHECK(wubu_ball_ssm_affine_coefficients(
+              &cfg, &params, x, a, u, NULL, NULL, NULL) == 0,
+          "coefficients succeed");
+    CHECK(wubu_ball_ssm_step(&cfg, &params, &state, x, out) == 0,
+          "step succeeds");
+    double error = vector_max_abs_difference(state.tangent, u, cfg.dim);
+    CHECK(error < 1e-14, "first tangent update matches u error=%.3e", error);
+    CHECK(state.steps == 1u && state.position == 1u,
+          "step counters advance");
+    wubu_ball_ssm_state_free(&state);
+    wubu_ball_ssm_params_free(&set);
+}
+
+static void test_ball_output_projection(void)
+{
+    printf("[Test 11] bounded Poincare-ball output projection\n");
+    WuBuBallSsmCfg cfg = make_cfg(3u);
+    WuBuBallSsmParamSet set;
+    WuBuBallSsmState state;
+    CHECK(wubu_ball_ssm_params_init(&cfg, &set, 15u) == 0,
+          "parameter init succeeds");
+    WuBuBallSsmParams params = wubu_ball_ssm_params_view(&set);
+    CHECK(wubu_ball_ssm_state_init(&state, &cfg) == 0, "state init succeeds");
+    state.tangent[0] = 80.0;
+    state.tangent[1] = -55.0;
+    state.tangent[2] = 35.0;
+    double x[3] = {0.0, 0.0, 0.0};
+    double out[3];
+    CHECK(wubu_ball_ssm_step(&cfg, &params, &state, x, out) == 0,
+          "huge state step succeeds");
+    double radius = sqrt(cfg.curvature) * vector_norm(out, cfg.dim);
+    CHECK(radius <= cfg.max_norm_ratio + 1e-12,
+          "projected output interior radius=%.9f", radius);
+    CHECK(state.norm > cfg.max_norm_ratio,
+          "tangent state retains its chart value");
+    wubu_ball_ssm_state_free(&state);
+    wubu_ball_ssm_params_free(&set);
+}
+
+static void test_parallel_scan(void)
+{
+    printf("[Test 12] parallel associative scan\n");
+    WuBuBallSsmCfg cfg = make_cfg(3u);
+    const size_t tokens = 7u;
+    double a[21], u[21], sequence[21], final[3];
+    double initial[3] = {0.2, -0.1, 0.05};
+    for (size_t token = 0; token < tokens; token++) {
+        for (uint32_t index = 0; index < cfg.dim; index++) {
+            a[token * cfg.dim + index] =
+                0.60 + 0.03 * (double)token +
+                0.02 * (double)index;
+            u[token * cfg.dim + index] =
+                0.15 * sin(0.4 * (double)(token + 1u) +
+                           0.3 * (double)(index + 1u));
+        }
+    }
+    CHECK(wubu_ball_ssm_parallel_scan(
+              &cfg, a, u, tokens, initial, sequence, final) == 0,
+          "parallel scan succeeds");
+    double reference[3] = {initial[0], initial[1], initial[2]};
+    double maximum = 0.0;
+    for (size_t token = 0; token < tokens; token++) {
+        for (uint32_t index = 0; index < cfg.dim; index++) {
+            reference[index] = a[token * cfg.dim + index] * reference[index] +
+                               u[token * cfg.dim + index];
+            double error = fabs(reference[index] -
+                                sequence[token * cfg.dim + index]);
+            if (error > maximum) maximum = error;
+        }
+    }
+    CHECK(maximum < 1e-12, "parallel scan matches recurrence err=%.3e",
+          maximum);
+    CHECK(vector_max_abs_difference(reference, final, cfg.dim) < 1e-12,
+          "parallel scan final state matches");
+}
+
+static void test_chunk_prefix_carry(void)
+{
+    printf("[Test 13] chunkwise prefix carry\n");
+    WuBuBallSsmCfg cfg = make_cfg(3u);
+    const size_t tokens = 8u;
+    double x[24], initial[3] = {0.1, 0.0, -0.05};
+    double out[24], final_parallel[3], a[24], u[24], sequence[24];
+    double final_scan[3];
+    fill_input(x, tokens, cfg.dim, 0.2);
+    WuBuBallSsmParamSet set;
+    CHECK(wubu_ball_ssm_params_init(&cfg, &set, 16u) == 0,
+          "parameter init succeeds");
+    WuBuBallSsmParams params = wubu_ball_ssm_params_view(&set);
+    CHECK(wubu_ball_ssm_forward_parallel(
+              &cfg, &params, x, tokens, initial, out, final_parallel) == 0,
+          "chunked forward succeeds");
+    for (size_t token = 0; token < tokens; token++) {
+        CHECK(wubu_ball_ssm_affine_coefficients(
+                  &cfg, &params, x + token * cfg.dim,
+                  a + token * cfg.dim, u + token * cfg.dim,
+                  NULL, NULL, NULL) == 0,
+              "coefficient token=%zu", token);
+    }
+    CHECK(wubu_ball_ssm_parallel_scan(
+              &cfg, a, u, tokens, initial, sequence, final_scan) == 0,
+          "full scan succeeds");
+    CHECK(vector_max_abs_difference(final_parallel, final_scan,
+                                    cfg.dim) < 1e-12,
+          "chunk carry matches full scan");
+    CHECK(all_finite(out, tokens * cfg.dim) > 0.5, "chunk output finite");
+    wubu_ball_ssm_params_free(&set);
+}
+
+static void test_recurrent_parallel_parity(void)
+{
+    printf("[Test 14] recurrent versus chunkwise parallel parity\n");
+    WuBuBallSsmCfg cfg = make_cfg(4u);
+    cfg.chunk_size = 2u;
+    const size_t tokens = 11u;
+    double x[44], recurrent[44], parallel[44];
+    fill_input(x, tokens, cfg.dim, 0.45);
+    WuBuBallSsmParamSet set;
+    WuBuBallSsmState state;
+    CHECK(wubu_ball_ssm_params_init(&cfg, &set, 17u) == 0,
+          "parameter init succeeds");
+    WuBuBallSsmParams params = wubu_ball_ssm_params_view(&set);
+    CHECK(wubu_ball_ssm_state_init(&state, &cfg) == 0, "state init succeeds");
+    CHECK(wubu_ball_ssm_forward_recurrent(
+              &cfg, &params, x, tokens, &state, recurrent) == 0,
+          "recurrent forward succeeds");
+    CHECK(wubu_ball_ssm_forward_parallel(
+              &cfg, &params, x, tokens, NULL, parallel, NULL) == 0,
+          "parallel forward succeeds");
+    double error = vector_max_abs_difference(recurrent, parallel,
+                                             tokens * cfg.dim);
+    CHECK(error < 1e-5, "chunk/recurrent parity err=%.3e", error);
+    printf("METRIC recurrent_chunk_parity_max_abs=%.12g\n", error);
+    wubu_ball_ssm_state_free(&state);
+    wubu_ball_ssm_params_free(&set);
+}
+
+static void test_analytic_backward(void)
+{
+    printf("[Test 15] reverse-mode analytic backward\n");
+    WuBuBallSsmCfg cfg = make_cfg(3u);
+    const size_t tokens = 5u;
+    double x[15], target[15], grad_x[15], grad_initial[3];
+    fill_input(x, tokens, cfg.dim, 0.1);
+    fill_input(target, tokens, cfg.dim, 0.9);
+    for (size_t index = 0; index < tokens * cfg.dim; index++) {
+        target[index] *= 0.3;
+    }
+    double initial[3] = {0.05, -0.02, 0.01};
+    WuBuBallSsmParamSet set;
+    CHECK(wubu_ball_ssm_params_init(&cfg, &set, 18u) == 0,
+          "parameter init succeeds");
+    WuBuBallSsmParams params = wubu_ball_ssm_params_view(&set);
+    double loss = -1.0;
+    CHECK(wubu_ball_ssm_backward(
+              &cfg, &params, x, tokens, initial, target,
+              grad_x, grad_initial, &loss) == 0,
+          "backward succeeds");
+    CHECK(loss >= 0.0 && isfinite(loss), "loss finite=%.9g", loss);
+    CHECK(all_finite(grad_x, tokens * cfg.dim) > 0.5,
+          "input gradients finite");
+    CHECK(all_finite(grad_initial, cfg.dim) > 0.5,
+          "initial-state gradients finite");
+    double norm = vector_norm(grad_x, (uint32_t)(tokens * cfg.dim));
+    CHECK(norm > 1e-8, "input gradient is nontrivial norm=%.9g", norm);
+    wubu_ball_ssm_params_free(&set);
+}
+
+static void test_central_fd_gradient(void)
+{
+    printf("[Test 16] analytic versus central finite-difference gradient\n");
+    WuBuBallSsmCfg cfg = make_cfg(3u);
+    const size_t tokens = 4u;
+    double x[12], target[12], analytic[12], finite_difference[12];
+    fill_input(x, tokens, cfg.dim, 0.25);
+    fill_input(target, tokens, cfg.dim, 0.85);
+    for (size_t index = 0; index < tokens * cfg.dim; index++) {
+        target[index] *= 0.25;
+    }
+    double initial[3] = {0.04, -0.01, 0.02};
+    WuBuBallSsmParamSet set;
+    CHECK(wubu_ball_ssm_params_init(&cfg, &set, 19u) == 0,
+          "parameter init succeeds");
+    WuBuBallSsmParams params = wubu_ball_ssm_params_view(&set);
+    double analytic_loss = 0.0;
+    double finite_difference_loss = 0.0;
+    CHECK(wubu_ball_ssm_backward(
+              &cfg, &params, x, tokens, initial, target,
+              analytic, NULL, &analytic_loss) == 0,
+          "analytic backward succeeds");
+    CHECK(wubu_ball_ssm_central_fd_grad(
+              &cfg, &params, x, tokens, initial, target, 1e-6,
+              finite_difference, &finite_difference_loss) == 0,
+          "central finite-difference succeeds");
+    CHECK_CLOSE(analytic_loss, finite_difference_loss, 1e-12,
+                "analytic and FD loss");
+    double error = vector_max_abs_difference(
+        analytic, finite_difference, tokens * cfg.dim);
+    CHECK(error < 1e-6, "analytic/FD gradient err=%.3e", error);
+    printf("METRIC central_fd_max_abs=%.12g\n", error);
+    wubu_ball_ssm_params_free(&set);
+}
+
+static void test_tangent_clipping(void)
+{
+    printf("[Test 17] tangent state norm clipping\n");
+    WuBuBallSsmCfg cfg = make_cfg(3u);
+    cfg.state_clip = 2.0;
+    double tangent[3] = {3.0, 4.0, 0.0};
+    double clipped = wubu_ball_ssm_clip_tangent(&cfg, tangent);
+    CHECK_CLOSE(clipped, cfg.state_clip, 1e-12, "clip returns ceiling");
+    CHECK_CLOSE(vector_norm(tangent, cfg.dim), cfg.state_clip, 1e-12,
+                "clipped norm");
+}
+
+static void test_streaming_memory(void)
+{
+    printf("[Test 18] O(1)-memory streaming state\n");
+    WuBuBallSsmCfg cfg = make_cfg(4u);
+    WuBuBallSsmParamSet set;
+    WuBuBallSsmState state;
+    CHECK(wubu_ball_ssm_params_init(&cfg, &set, 20u) == 0,
+          "parameter init succeeds");
+    WuBuBallSsmParams params = wubu_ball_ssm_params_view(&set);
+    CHECK(wubu_ball_ssm_state_init(&state, &cfg) == 0, "state init succeeds");
+    size_t expected = sizeof(WuBuBallSsmState) +
+                      (size_t)cfg.dim * sizeof(double);
+    CHECK(wubu_ball_ssm_state_bytes(&cfg) == expected,
+          "state bytes are dimension bounded");
+    int stream_status = 0;
+    for (size_t token = 0; token < 4096u; token++) {
+        double input[4];
+        for (uint32_t index = 0; index < cfg.dim; index++) {
+            input[index] = 0.05 * sin(0.01 * (double)(token + 1u) +
+                                      0.2 * (double)(index + 1u));
+        }
+        if (wubu_ball_ssm_step(&cfg, &params, &state, input, NULL) != 0) {
+            stream_status = -1;
+            break;
+        }
+    }
+    CHECK(stream_status == 0, "4096 streaming steps succeed");
+    CHECK(state.steps == 4096u, "all streaming tokens processed");
+    wubu_ball_ssm_state_free(&state);
+    wubu_ball_ssm_params_free(&set);
+}
+
+static void test_streaming_equivalence(void)
+{
+    printf("[Test 19] streaming recurrence equivalence\n");
+    WuBuBallSsmCfg cfg = make_cfg(3u);
+    const size_t tokens = 9u;
+    double x[27], recurrent[27], streamed[27];
+    fill_input(x, tokens, cfg.dim, 0.6);
+    WuBuBallSsmParamSet set;
+    CHECK(wubu_ball_ssm_params_init(&cfg, &set, 21u) == 0,
+          "parameter init succeeds");
+    WuBuBallSsmParams params = wubu_ball_ssm_params_view(&set);
+    WuBuBallSsmState state;
+    CHECK(wubu_ball_ssm_state_init(&state, &cfg) == 0, "state init succeeds");
+    CHECK(wubu_ball_ssm_forward_recurrent(
+              &cfg, &params, x, tokens, &state, recurrent) == 0,
+          "recurrent forward succeeds");
+    wubu_ball_ssm_state_reset(&state, &cfg);
+    for (size_t token = 0; token < tokens; token++) {
+        CHECK(wubu_ball_ssm_step(&cfg, &params, &state,
+                                 x + token * cfg.dim,
+                                 streamed + token * cfg.dim) == 0,
+              "stream token=%zu", token);
+    }
+    double error = vector_max_abs_difference(recurrent, streamed,
+                                             tokens * cfg.dim);
+    CHECK(error < 1e-12, "stream/recurrent err=%.3e", error);
+    printf("METRIC streaming_equivalence_max_abs=%.12g\n", error);
+    wubu_ball_ssm_state_free(&state);
+    wubu_ball_ssm_params_free(&set);
+}
+
+static void test_deltanet_tangent(void)
+{
+    printf("[Test 20] gated DeltaNet update in tangent space\n");
+    WuBuBallSsmCfg cfg = make_cfg(4u);
+    double state_tangent[4] = {0.08, -0.04, 0.03, 0.02};
+    double target_tangent[4] = {0.20, 0.05, -0.11, 0.09};
+    double ball_state[4], ball_target[4], expected_ball[4];
+    CHECK(wubu_ball_ssm_exp0(&cfg, state_tangent, ball_state) == 0,
+          "state lift succeeds");
+    CHECK(wubu_ball_ssm_exp0(&cfg, target_tangent, ball_target) == 0,
+          "target lift succeeds");
+    CHECK(wubu_ball_ssm_deltanet_step(
+              &cfg, ball_state, ball_target, 1.0) == 0,
+          "delta step succeeds");
+    double error = vector_max_abs_difference(
+        ball_state, ball_target, cfg.dim);
+    CHECK(error < 1e-10, "beta=1 reaches target err=%.3e", error);
+
+    double half_state[4], half_target[4], midpoint[4], expected[4];
+    memcpy(half_state, state_tangent, sizeof(half_state));
+    memcpy(half_target, target_tangent, sizeof(half_target));
+    for (uint32_t index = 0; index < cfg.dim; index++) {
+        midpoint[index] = 0.5 * (half_state[index] + half_target[index]);
+    }
+    CHECK(wubu_ball_ssm_exp0(&cfg, state_tangent, ball_state) == 0,
+          "state re-lift succeeds");
+    CHECK(wubu_ball_ssm_exp0(&cfg, target_tangent, ball_target) == 0,
+          "target re-lift succeeds");
+    CHECK(wubu_ball_ssm_exp0(&cfg, midpoint, expected_ball) == 0,
+          "midpoint lift succeeds");
+    CHECK(wubu_ball_ssm_deltanet_step(
+              &cfg, ball_state, ball_target, 0.5) == 0,
+          "half delta step succeeds");
+    error = vector_max_abs_difference(ball_state, expected_ball, cfg.dim);
+    CHECK(error < 1e-10, "beta=0.5 tangent midpoint err=%.3e", error);
+    (void)expected;
+}
+
+static void test_householder_reflection(void)
+{
+    printf("[Test 21] Householder tangent reflection\n");
+    WuBuBallSsmCfg cfg = make_cfg(4u);
+    double normal[4] = {0.5, -0.5, 0.5, -0.5};
+    double input[4] = {0.12, 0.07, -0.04, 0.09};
+    double reflected[4], twice[4];
+    double original_norm = vector_norm(input, cfg.dim);
+    CHECK(wubu_ball_ssm_householder_reflect(
+              &cfg, normal, input, 2.0, reflected) == 0,
+          "reflection succeeds");
+    CHECK_CLOSE(vector_norm(reflected, cfg.dim), original_norm, 1e-12,
+                "Householder isometry");
+    CHECK(wubu_ball_ssm_householder_reflect(
+              &cfg, normal, reflected, 2.0, twice) == 0,
+          "second reflection succeeds");
+    CHECK(vector_max_abs_difference(twice, input, cfg.dim) < 1e-12,
+          "Householder involution");
+    double partial[4];
+    CHECK(wubu_ball_ssm_householder_reflect(
+              &cfg, normal, input, 0.5, partial) == 0,
+          "gated reflection succeeds");
+    CHECK(vector_max_abs_difference(partial, reflected, cfg.dim) > 1e-3,
+          "gated reflection differs");
+}
+
+static void test_householder_state(void)
+{
+    printf("[Test 22] gated Householder matrix-state update\n");
+    WuBuBallSsmCfg cfg = make_cfg(3u);
+    double normal[3] = {0.3, -0.4, 0.5};
+    double state[6] = {
+        0.10, -0.20,
+        0.05,  0.15,
+       -0.07,  0.03
+    };
+    double original[6];
+    memcpy(original, state, sizeof(state));
+    double column_norms[2] = {0.0, 0.0};
+    for (size_t col = 0; col < 2u; col++) {
+        double sum = 0.0;
+        for (uint32_t row = 0; row < cfg.dim; row++) {
+            sum += state[row * 2u + col] * state[row * 2u + col];
+        }
+        column_norms[col] = sqrt(sum);
+    }
+    CHECK(wubu_ball_ssm_householder_state(
+              &cfg, state, cfg.dim, 2u, normal, 2.0) == 0,
+          "matrix state update succeeds");
+    for (size_t col = 0; col < 2u; col++) {
+        double sum = 0.0;
+        for (uint32_t row = 0; row < cfg.dim; row++) {
+            sum += state[row * 2u + col] * state[row * 2u + col];
+        }
+        CHECK_CLOSE(sqrt(sum), column_norms[col], 1e-12,
+                    "matrix column isometry");
+    }
+    CHECK(wubu_ball_ssm_householder_state(
+              &cfg, state, cfg.dim, 2u, normal, 2.0) == 0,
+          "second matrix update succeeds");
+    CHECK(vector_max_abs_difference(state, original, 6u) < 1e-12,
+          "matrix Householder involution");
+}
+
+static void test_hyperbolic_isometry(void)
+{
+    printf("[Test 23] Mobius and GyroRoPE distance isometry\n");
+    WuBuBallSsmCfg cfg = make_cfg(4u);
+    double point_a[4] = {0.06, 0.02, -0.03, 0.01};
+    double point_b[4] = {-0.02, 0.07, 0.01, -0.04};
+    double shift[4] = {0.03, -0.02, 0.015, 0.01};
+    double shifted_a[4], shifted_b[4];
+    CHECK(wubu_ball_ssm_mobius_add(&cfg, shift, point_a,
+                                   shifted_a) == 0,
+          "shift a succeeds");
+    CHECK(wubu_ball_ssm_mobius_add(&cfg, shift, point_b,
+                                   shifted_b) == 0,
+          "shift b succeeds");
+    double before = wubu_ball_ssm_distance(&cfg, point_a, point_b);
+    double after = wubu_ball_ssm_distance(&cfg, shifted_a, shifted_b);
+    CHECK_CLOSE(after, before, 1e-10, "Mobius distance isometry");
+    CHECK(wubu_ball_ssm_gyrorope_ball(&cfg, point_a, 17u, shifted_a) == 0,
+          "rotate a succeeds");
+    CHECK(wubu_ball_ssm_gyrorope_ball(&cfg, point_b, 17u, shifted_b) == 0,
+          "rotate b succeeds");
+    after = wubu_ball_ssm_distance(&cfg, shifted_a, shifted_b);
+    CHECK_CLOSE(after, before, 1e-10, "GyroRoPE distance isometry");
+}
+
+static void test_gyrorope_tangent(void)
+{
+    printf("[Test 24] GyroRoPE tangent rotation\n");
+    WuBuBallSsmCfg cfg = make_cfg(4u);
+    double input[4] = {0.11, -0.08, 0.04, 0.09};
+    double rotated[4], identity[4];
+    CHECK(wubu_ball_ssm_gyrorope_tangent(
+              &cfg, input, 0u, identity) == 0,
+          "position zero rotation succeeds");
+    CHECK(vector_max_abs_difference(input, identity, cfg.dim) < 1e-12,
+          "position zero is identity");
+    CHECK(wubu_ball_ssm_gyrorope_tangent(
+              &cfg, input, 13u, rotated) == 0,
+          "position rotation succeeds");
+    CHECK_CLOSE(vector_norm(rotated, cfg.dim),
+                vector_norm(input, cfg.dim), 1e-12,
+                "GyroRoPE tangent energy");
+    CHECK(vector_max_abs_difference(input, rotated, cfg.dim) > 1e-4,
+          "rotation changes tangent");
+}
+
+static void test_gyrorope_ball(void)
+{
+    printf("[Test 25] GyroRoPE Poincare-ball rotation\n");
+    WuBuBallSsmCfg cfg = make_cfg(4u);
+    double tangent[4] = {0.09, -0.05, 0.03, 0.07};
+    double ball[4], rotated[4];
+    CHECK(wubu_ball_ssm_exp0(&cfg, tangent, ball) == 0, "lift succeeds");
+    CHECK(wubu_ball_ssm_gyrorope_ball(&cfg, ball, 21u, rotated) == 0,
+          "ball rotation succeeds");
+    double radius = sqrt(cfg.curvature) * vector_norm(rotated, cfg.dim);
+    CHECK(radius <= cfg.max_norm_ratio + 1e-12,
+          "rotated ball remains interior radius=%.9f", radius);
+    double origin[4] = {0.0};
+    double before = wubu_ball_ssm_distance(&cfg, origin, ball);
+    double after = wubu_ball_ssm_distance(&cfg, origin, rotated);
+    CHECK_CLOSE(after, before, 1e-10, "ball rotation preserves radius");
+}
+
+static void test_ntk_scaling(void)
+{
+    printf("[Test 26] NTK-aware frequency scaling\n");
+    WuBuBallSsmCfg base = make_cfg(8u);
+    base.yarn_extrapolation = 0.0;
+    WuBuBallSsmCfg scaled = base;
+    scaled.ntk_scale = 16.0;
+    double base_low = wubu_ball_ssm_rope_frequency(&base, 0u, 4u);
+    double scaled_low = wubu_ball_ssm_rope_frequency(&scaled, 0u, 4u);
+    double base_high = wubu_ball_ssm_rope_frequency(&base, 3u, 4u);
+    double scaled_high = wubu_ball_ssm_rope_frequency(&scaled, 3u, 4u);
+    CHECK_CLOSE(scaled_low, base_low, 1e-15, "NTK preserves lowest pair");
+    CHECK(scaled_high < base_high,
+          "NTK compresses highest pair %.9g < %.9g",
+          scaled_high, base_high);
+}
+
+static void test_yarn_ramp(void)
+{
+    printf("[Test 27] YaRN wavelength ramp\n");
+    WuBuBallSsmCfg no_yarn = make_cfg(8u);
+    no_yarn.yarn_extrapolation = 0.0;
+    WuBuBallSsmCfg yarn = no_yarn;
+    yarn.yarn_extrapolation = 1.0;
+    double without = wubu_ball_ssm_rope_frequency(&no_yarn, 0u, 4u);
+    double with_ramp = wubu_ball_ssm_rope_frequency(&yarn, 0u, 4u);
+    CHECK(with_ramp < without,
+          "YaRN lowers long-wavelength frequency %.9g < %.9g",
+          with_ramp, without);
+    yarn.yarn_extrapolation = 0.5;
+    double halfway = wubu_ball_ssm_rope_frequency(&yarn, 0u, 4u);
+    CHECK(halfway > with_ramp && halfway < without,
+          "YaRN blend is monotone");
+}
+
+static void test_long_context_extension(void)
+{
+    printf("[Test 28] one-million-token context extension\n");
+    WuBuBallSsmCfg cfg = make_cfg(8u);
+    cfg.train_context = 4096.0;
+    cfg.max_context = 1000000.0;
+    double ratio = cfg.max_context / cfg.train_context;
+    cfg.ntk_scale = pow(ratio, (double)cfg.dim / (double)(cfg.dim - 2u));
+    cfg.yarn_extrapolation = 1.0;
+    double tangent[8] = {0.05, -0.04, 0.03, 0.02,
+                         -0.01, 0.06, -0.02, 0.04};
+    double ball[8], rotated[8];
+    CHECK(wubu_ball_ssm_exp0(&cfg, tangent, ball) == 0, "lift succeeds");
+    uint64_t position = (uint64_t)(cfg.max_context - 1.0);
+    CHECK(wubu_ball_ssm_gyrorope_ball(
+              &cfg, ball, position, rotated) == 0,
+          "million-token position succeeds");
+    CHECK(all_finite(rotated, cfg.dim) > 0.5,
+          "million-token rotation remains finite");
+    double origin[8] = {0.0};
+    double before = wubu_ball_ssm_distance(&cfg, origin, ball);
+    double after = wubu_ball_ssm_distance(&cfg, origin, rotated);
+    CHECK_CLOSE(after, before, 1e-9, "long-context radius preservation");
+}
+
+static void test_rotary_group_closure(void)
+{
+    printf("[Test 29] rotary position group closure\n");
+    WuBuBallSsmCfg cfg = make_cfg(6u);
+    double input[6] = {0.08, -0.03, 0.05, 0.02, -0.04, 0.06};
+    double first[6], second[6], combined[6];
+    CHECK(wubu_ball_ssm_gyrorope_tangent(
+              &cfg, input, 5u, first) == 0,
+          "first rotation succeeds");
+    CHECK(wubu_ball_ssm_gyrorope_tangent(
+              &cfg, first, 7u, second) == 0,
+          "second rotation succeeds");
+    CHECK(wubu_ball_ssm_gyrorope_tangent(
+              &cfg, input, 12u, combined) == 0,
+          "combined rotation succeeds");
+    CHECK(vector_max_abs_difference(second, combined, cfg.dim) < 1e-11,
+          "rotary composition is additive");
+    CHECK_CLOSE(vector_norm(second, cfg.dim),
+                vector_norm(input, cfg.dim), 1e-12,
+                "rotary composition preserves norm");
+}
+
+static void test_causal_attention(void)
+{
+    printf("[Test 30] causal sliding-window attention\n");
+    WuBuBallSsmCfg cfg = make_cfg(3u);
+    cfg.attention_window = 4u;
+    const size_t tokens = 6u;
+    double baseline[18], perturbed[18], out_base[18], out_perturbed[18];
+    fill_input(baseline, tokens, cfg.dim, 0.15);
+    memcpy(perturbed, baseline, sizeof(perturbed));
+    for (uint32_t index = 0; index < cfg.dim; index++) {
+        perturbed[(tokens - 1u) * cfg.dim + index] += 2.5;
+    }
+    CHECK(wubu_ball_ssm_local_attention(
+              &cfg, baseline, tokens, out_base) == 0,
+          "baseline attention succeeds");
+    CHECK(wubu_ball_ssm_local_attention(
+              &cfg, perturbed, tokens, out_perturbed) == 0,
+          "perturbed attention succeeds");
+    double prefix_error = vector_max_abs_difference(
+        out_base, out_perturbed, (tokens - 1u) * cfg.dim);
+    CHECK(prefix_error < 1e-14,
+          "future token cannot affect causal prefix err=%.3e", prefix_error);
+    CHECK(all_finite(out_base, tokens * cfg.dim) > 0.5,
+          "attention output finite");
+}
+
+static void test_hybrid_fusion(void)
+{
+    printf("[Test 31] hybrid recurrent-attention fusion\n");
+    WuBuBallSsmCfg cfg = make_cfg(3u);
+    const size_t tokens = 7u;
+    double x[21], recurrent[21], attention[21], hybrid[21], expected[21];
+    fill_input(x, tokens, cfg.dim, 0.35);
+    WuBuBallSsmParamSet set;
+    CHECK(wubu_ball_ssm_params_init(&cfg, &set, 22u) == 0,
+          "parameter init succeeds");
+    WuBuBallSsmParams params = wubu_ball_ssm_params_view(&set);
+    WuBuBallSsmState state;
+    CHECK(wubu_ball_ssm_state_init(&state, &cfg) == 0, "state init succeeds");
+    cfg.attention_mix = 0.0;
+    CHECK(wubu_ball_ssm_forward_recurrent(
+              &cfg, &params, x, tokens, &state, recurrent) == 0,
+          "recurrent branch succeeds");
+    wubu_ball_ssm_state_reset(&state, &cfg);
+    CHECK(wubu_ball_ssm_hybrid_forward(
+              &cfg, &params, x, tokens, &state, hybrid) == 0,
+          "hybrid mix zero succeeds");
+    CHECK(vector_max_abs_difference(recurrent, hybrid,
+                                    tokens * cfg.dim) < 1e-12,
+          "mix zero matches recurrence");
+    CHECK(wubu_ball_ssm_local_attention(
+              &cfg, x, tokens, attention) == 0,
+          "attention branch succeeds");
+    cfg.attention_mix = 1.0;
+    wubu_ball_ssm_state_reset(&state, &cfg);
+    CHECK(wubu_ball_ssm_hybrid_forward(
+              &cfg, &params, x, tokens, &state, hybrid) == 0,
+          "hybrid mix one succeeds");
+    CHECK(vector_max_abs_difference(attention, hybrid,
+                                    tokens * cfg.dim) < 1e-12,
+          "mix one matches local attention");
+    cfg.attention_mix = 0.35;
+    for (size_t index = 0; index < tokens * cfg.dim; index++) {
+        expected[index] = 0.65 * recurrent[index] + 0.35 * attention[index];
+    }
+    wubu_ball_ssm_state_reset(&state, &cfg);
+    CHECK(wubu_ball_ssm_hybrid_forward(
+              &cfg, &params, x, tokens, &state, hybrid) == 0,
+          "hybrid fractional mix succeeds");
+    CHECK(vector_max_abs_difference(expected, hybrid,
+                                    tokens * cfg.dim) < 1e-12,
+          "fractional mix exact");
+    wubu_ball_ssm_state_free(&state);
+    wubu_ball_ssm_params_free(&set);
+}
+
+static void test_attention_sink(void)
+{
+    printf("[Test 32] attention sink weighting\n");
+    WuBuBallSsmCfg cfg = make_cfg(3u);
+    const size_t tokens = 5u;
+    double x[15], no_sink[15], strong_sink[15];
+    fill_input(x, tokens, cfg.dim, 0.55);
+    cfg.attention_sink = 0.0;
+    CHECK(wubu_ball_ssm_local_attention(&cfg, x, tokens, no_sink) == 0,
+          "no-sink attention succeeds");
+    cfg.attention_sink = 40.0;
+    CHECK(wubu_ball_ssm_local_attention(&cfg, x, tokens, strong_sink) == 0,
+          "strong-sink attention succeeds");
+    double left_norm = vector_norm(no_sink + (tokens - 1u) * cfg.dim,
+                                   cfg.dim);
+    double right_norm = vector_norm(strong_sink + (tokens - 1u) * cfg.dim,
+                                    cfg.dim);
+    CHECK(right_norm < left_norm,
+          "sink attenuates output %.9g < %.9g", right_norm, left_norm);
+}
+
+static void test_attention_window(void)
+{
+    printf("[Test 33] sliding attention horizon control\n");
+    WuBuBallSsmCfg narrow = make_cfg(3u);
+    WuBuBallSsmCfg wide = narrow;
+    narrow.attention_window = 1u;
+    wide.attention_window = 5u;
+    const size_t tokens = 6u;
+    double x[18], narrow_out[18], wide_out[18];
+    fill_input(x, tokens, narrow.dim, 0.75);
+    CHECK(wubu_ball_ssm_local_attention(
+              &narrow, x, tokens, narrow_out) == 0,
+          "narrow-window attention succeeds");
+    CHECK(wubu_ball_ssm_local_attention(
+              &wide, x, tokens, wide_out) == 0,
+          "wide-window attention succeeds");
+    CHECK_CLOSE(narrow_out[0], wide_out[0], 1e-15,
+                "first token identical across windows");
+    double later_difference = vector_max_abs_difference(
+        narrow_out + 3u * narrow.dim, wide_out + 3u * narrow.dim,
+        narrow.dim);
+    CHECK(later_difference > 1e-4,
+          "window horizon changes later token err=%.3e", later_difference);
+}
+
+static void test_invalid_inputs(void)
+{
+    printf("[Test 34] invalid input and configuration rejection\n");
+    WuBuBallSsmCfg cfg = make_cfg(3u);
+    WuBuBallSsmCfg invalid = cfg;
+    invalid.curvature = 0.0;
+    CHECK(wubu_ball_ssm_cfg_validate(&invalid) == -1,
+          "zero curvature config rejected");
+    invalid = cfg;
+    invalid.max_norm_ratio = 1.0;
+    CHECK(wubu_ball_ssm_cfg_validate(&invalid) == -1,
+          "non-interior radius config rejected");
+    invalid = cfg;
+    invalid.attention_mix = 1.5;
+    CHECK(wubu_ball_ssm_cfg_validate(&invalid) == -1,
+          "invalid attention mix rejected");
+    double tangent[3] = {0.1, 0.2, 0.3};
+    double ball[3];
+    tangent[1] = NAN;
+    CHECK(wubu_ball_ssm_exp0(&cfg, tangent, ball) == -1,
+          "NaN tangent rejected");
+    double outside[3] = {2.0, 0.0, 0.0};
+    CHECK(wubu_ball_ssm_log0(&cfg, outside, ball) == -1,
+          "outside-ball log0 rejected");
+    WuBuBallSsmParamSet set;
+    WuBuBallSsmState state;
+    CHECK(wubu_ball_ssm_params_init(&cfg, &set, 23u) == 0,
+          "parameter init succeeds");
+    WuBuBallSsmParams params = wubu_ball_ssm_params_view(&set);
+    CHECK(wubu_ball_ssm_state_init(&state, &cfg) == 0, "state init succeeds");
+    double x[3] = {0.1, NAN, 0.2};
+    CHECK(wubu_ball_ssm_step(&cfg, &params, &state, x, ball) == -1,
+          "NaN step input rejected");
+    CHECK(wubu_ball_ssm_householder_reflect(
+              &cfg, x, x, 2.0, ball) == -1,
+          "NaN Householder input rejected");
+    CHECK(wubu_ball_ssm_rope_frequency(&cfg, 3u, 3u) == -1.0,
+          "out-of-range rotary pair rejected");
+    wubu_ball_ssm_state_free(&state);
+    wubu_ball_ssm_params_free(&set);
+}
+
+static void test_seeded_params_and_benchmark(void)
+{
+    printf("[Test 35] deterministic seeding and streaming throughput\n");
+    WuBuBallSsmCfg cfg = make_cfg(8u);
+    WuBuBallSsmParamSet first, second, other;
+    CHECK(wubu_ball_ssm_params_init(&cfg, &first, 999u) == 0,
+          "first parameter init succeeds");
+    CHECK(wubu_ball_ssm_params_init(&cfg, &second, 999u) == 0,
+          "second parameter init succeeds");
+    CHECK(wubu_ball_ssm_params_init(&cfg, &other, 1000u) == 0,
+          "other parameter init succeeds");
+    CHECK(memcmp(first.contraction_w, second.contraction_w,
+                 (size_t)cfg.dim * sizeof(double)) == 0,
+          "same seed reproduces contraction weights");
+    CHECK(memcmp(first.in_w, second.in_w,
+                 (size_t)cfg.dim * sizeof(double)) == 0,
+          "same seed reproduces input weights");
+    CHECK(memcmp(first.contraction_w, other.contraction_w,
+                 (size_t)cfg.dim * sizeof(double)) != 0,
+          "different seeds produce different parameters");
+
+    const size_t tokens = 256u;
+    const size_t repeats = 16u;
+    double *x = (double *)malloc(tokens * cfg.dim * sizeof(double));
+    CHECK(x != NULL, "benchmark input allocation succeeds");
+    if (x) {
+        fill_input(x, tokens, cfg.dim, 0.4);
+        WuBuBallSsmParams params = wubu_ball_ssm_params_view(&first);
+        WuBuBallSsmBenchReport report;
+        memset(&report, 0, sizeof(report));
+        CHECK(wubu_ball_ssm_stream_benchmark(
+                  &cfg, &params, x, tokens, repeats, &report) == 0,
+              "streaming benchmark succeeds");
+        CHECK(report.tokens == tokens * repeats,
+              "benchmark token count=%zu", report.tokens);
+        CHECK(report.elapsed_seconds > 0.0,
+              "benchmark elapsed positive");
+        CHECK(report.tokens_per_second > 0.0 &&
+              isfinite(report.tokens_per_second),
+              "benchmark throughput positive %.3f",
+              report.tokens_per_second);
+        CHECK(report.state_bytes == wubu_ball_ssm_state_bytes(&cfg),
+              "benchmark reports bounded state bytes");
+        printf("METRIC streaming_state_bytes=%zu\n", report.state_bytes);
+        printf("METRIC streaming_throughput_tokens_per_sec=%.3f\n",
+               report.tokens_per_second);
+    }
+    free(x);
+    wubu_ball_ssm_params_free(&first);
+    wubu_ball_ssm_params_free(&second);
+    wubu_ball_ssm_params_free(&other);
+}
+
+int main(void)
+{
+    test_geometry_exp0();
+    test_geometry_log0();
+    test_geometry_clamp();
+    test_geometry_distance();
+    test_geometry_mobius();
+    test_curvature_schedule();
+    test_selective_contraction();
+    test_selective_decay();
+    test_selective_gate();
+    test_selective_recurrence();
+    test_ball_output_projection();
+    test_parallel_scan();
+    test_chunk_prefix_carry();
+    test_recurrent_parallel_parity();
+    test_analytic_backward();
+    test_central_fd_gradient();
+    test_tangent_clipping();
+    test_streaming_memory();
+    test_streaming_equivalence();
+    test_deltanet_tangent();
+    test_householder_reflection();
+    test_householder_state();
+    test_hyperbolic_isometry();
+    test_gyrorope_tangent();
+    test_gyrorope_ball();
+    test_ntk_scaling();
+    test_yarn_ramp();
+    test_long_context_extension();
+    test_rotary_group_closure();
+    test_causal_attention();
+    test_hybrid_fusion();
+    test_attention_sink();
+    test_attention_window();
+    test_invalid_inputs();
+    test_seeded_params_and_benchmark();
+    printf("RESULT pass=%d fail=%d total=%d\n",
+           g_pass, g_fail, g_pass + g_fail);
+    return g_fail == 0 ? 0 : 1;
+}
