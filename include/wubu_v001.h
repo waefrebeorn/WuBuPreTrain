@@ -26,6 +26,7 @@
 #define WUBU_V001_VERSION    1u
 #define WUBU_V001_VOCAB      256u
 #define WUBU_V001_MAX_LAYERS 16u
+#define WUBU_V001_MAX_LOOPS  8u
 
 typedef enum {
     WUBU_SCALE_TINY    = 0,  /* 2L, d=64,  H=8,  ff=128, ctx=64  (~107K params) */
@@ -41,6 +42,9 @@ typedef struct {
     uint32_t vocab_size;
     uint32_t ctx_len;
     uint32_t euclidean_mode; /* 0 = WuBu Nested Poincare (default), 1 = matched Euclidean baseline */
+    uint32_t n_loops;        /* 0 or 1 means a single loop pass */
+    float    loop_alpha;     /* scaled x_0 input injection weight (default 0.25, CLI --loop-alpha) */
+    float    contrastive_gamma; /* mid-loop contrastive decoding strength (0 disables) */
 } WuBuV001Config;
 
 typedef struct {
@@ -89,6 +93,7 @@ typedef struct {
     uint64_t seed;
     bool   save_opt_state;
     bool   live_probes;       /* emit live probe completions during eval ticks */
+    bool   stoch_loops;       /* sample loop depth uniformly in 1..max_k per step */
     const char *save_path;
 } WuBuV001TrainConfig;
 
@@ -123,6 +128,7 @@ typedef struct {
     WuBuV001Config cfg;
     float         *h_state;
     float         *scratch;
+    size_t         n_state_slots;
 } WuBuV001State;
 
 WuBuV001Config wubu_v001_preset(WuBuScalePreset preset);
@@ -136,6 +142,20 @@ double wubu_v001_seq_forward_backward(const WuBuV001Model *m,
                                       size_t seq_len,
                                       double *grad_accum,
                                       double *out_max_ball_norm2);
+
+double wubu_v001_seq_forward_backward_loops(const WuBuV001Model *m,
+                                            const uint8_t *tokens,
+                                            size_t seq_len,
+                                            uint32_t active_loops,
+                                            double *grad_accum,
+                                            double *out_max_ball_norm2);
+
+/* Analytic final-position logits for a sequence (used for parity checks). */
+int wubu_v001_seq_logits(const WuBuV001Model *m,
+                         const uint8_t *tokens,
+                         size_t seq_len,
+                         uint32_t active_loops,
+                         float *out_logits_256);
 
 int wubu_v001_eval_bytes(const WuBuV001Model *m,
                          const uint8_t *data,
