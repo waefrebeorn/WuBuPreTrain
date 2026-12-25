@@ -1,0 +1,152 @@
+[
+  {
+    "id": "2611.30965",
+    "mechanism": "TT-RSI repeatedly re-solves questions with prior solutions and distills refinements into model weights, outperforming self-consistency under equal test-time budgets.",
+    "wubu_tier": "A",
+    "wubu_hook": "Test-time refinement loop maps to --loops K iteration plus wubu_opt.c weight updates after best-val selection."
+  },
+  {
+    "id": "2610.02858",
+    "mechanism": "Harness-Aware Distillation uses action preferences and validity checks to focus on teacher abilities beyond the harness without needing task rewards.",
+    "wubu_tier": "B",
+    "wubu_hook": "Informs small-model agent efficiency and validity-check replay filtering in wubu_daemon.sh best-val protection."
+  },
+  {
+    "id": "2610.25998",
+    "mechanism": "Constructs constant-bit-size looped transformers that internalize chain-of-thought into latent iterations without emitting dummy tokens.",
+    "wubu_tier": "S",
+    "wubu_hook": "Directly guides --loops K weight-tied latent iteration over atomic WuBuBlock shells using x_0 injection, no dummy tokens."
+  },
+  {
+    "id": "2611.37814",
+    "mechanism": "Analyzes latent dynamics showing overly large first-loop updates and unstable iterations cause overthinking, then rectifies loop updates to improve test-time scaling.",
+    "wubu_tier": "S",
+    "wubu_hook": "Per-loop curvature modulation, Mobius contraction, and update clamps in WuBuBlock to curb overthinking under --loops K."
+  },
+  {
+    "id": "2612.02307",
+    "mechanism": "Calibrates a shared value basis across layers and requests, paired with an adaptive low-rank residual reduced by spectral truncation or plane rotation.",
+    "wubu_tier": "A",
+    "wubu_hook": "Shared low-rank state basis maps to compressing 16 x Poincare ball SSM states toward its 2KB recurrent budget."
+  },
+  {
+    "id": "2610.31728",
+    "mechanism": "Shows isotropic noise gives Muon no acceleration beyond learning-rate rescaling, while structured mini-batch gradient noise creates real preconditioning benefits.",
+    "wubu_tier": "A",
+    "wubu_hook": "Informs Muon-style optimizer in wubu_opt.c; track structured mini-batch gradient noise geometry during training."
+  },
+  {
+    "id": "2611.24644",
+    "mechanism": "Measures held-out gradients to show Muon's uniform polar-factor steps misallocate across singular directions and neuron leverage scores relative to curvature.",
+    "wubu_tier": "A",
+    "wubu_hook": "Motivates per-direction curvature tuning in wubu_opt.c Muon-style updates for WubuBlock weight matrices."
+  },
+  {
+    "id": "2610.23928",
+    "mechanism": "MiniTE aligns cross-engine numerical execution and accelerates native 4-bit computation to enable stable low-bit reinforcement learning for large language models.",
+    "wubu_tier": "B",
+    "wubu_hook": "Low-bit numerical alignment reference for AVX2+FMA quantized kernels and wubu_opt.c execution paths."
+  },
+  {
+    "id": "2610.03858",
+    "mechanism": "Kernelized attention layers with functional gradient rules establish a retrieval-centric deep learning paradigm improving learning efficiency and linking to advanced optimizers.",
+    "wubu_tier": "B",
+    "wubu_hook": "Functional-gradient retrieval rules offer alternative update design for wubu_opt.c and long-context memory handling."
+  },
+  {
+    "id": "2610.25519",
+    "mechanism": "ATEST adaptively allocates test-time sampling using expected sample value and current GPU energy cost, responding to query difficulty and contention.",
+    "wubu_tier": "B",
+    "wubu_hook": "Adaptive budget concept maps to variable --loops K allocation and cost-aware batching in wubu_daemon.sh."
+  },
+  {
+    "id": "2610.31818",
+    "mechanism": "Nestor introduces nested sparsity in attention for improved conditional computation over standard MoE transformers across pretraining, long-context, and continual learning.",
+    "wubu_tier": "A",
+    "wubu_hook": "Nested conditional sparsity could extend WuBuBlock/MoE routing inside src/wubu_v001.c without extra dependencies."
+  },
+  {
+    "id": "2610.12459",
+    "mechanism": "WorldGuide couples planning and execution in a closed-loop visual framework using hierarchical memory to generate adaptive procedural videos.",
+    "wubu_tier": "B",
+    "wubu_hook": "Hierarchical memory and closed-loop feedback reference for wubu_daemon.sh replay curriculum and streaming state."
+  },
+  {
+    "id": "2612.21769",
+    "mechanism": "Pull-Push Vector Quantization replaces auxiliary codebook and commitment losses by passing gradients to all codes through a Gaussian kernel.",
+    "wubu_tier": "B",
+    "wubu_hook": "Code-gradient routing reference for stabilizing byte-tokenizer embedding updates in the Conv1d byte stem."
+  },
+  {
+    "id": "2610.42149",
+    "mechanism": "LARC enables continuous latent reasoning for unified multimodal models, improving image generation quality and test-time scaling without discrete token bottlenecks.",
+    "wubu_tier": "A",
+    "wubu_hook": "Continuous latent reasoning parallels --loops K hidden-state iteration in WuBuBlock, avoiding discrete token bottlenecks."
+  },
+  {
+    "id": "2612.18985",
+    "mechanism": "Adapts an action-conditioned video world model into a robotic data platform generating audited clips with commanded actions and provenance for pretraining.",
+    "wubu_tier": "B",
+    "wubu_hook": "Provenance-tagged synthetic clips inspire replay mixing metadata and curriculum tracking in wubu_daemon.sh."
+  },
+  {
+    "id": "2610.10114",
+    "mechanism": "Hybrid long-context models combining full and sliding-window or linear attention show positional biases creating a continual-pretraining versus extrapolation trade-off.",
+    "wubu_tier": "A",
+    "wubu_hook": "Positional-bias findings guide Conv1d byte stem and Poincare SSM long-context extrapolation in wubu_v001.c."
+  },
+  {
+    "id": "2611.02208",
+    "mechanism": "Studies open-ended test-time scaling at small scale with semantic cluster voting, a judge-free aggregator returning the largest meaning-cluster representative.",
+    "wubu_tier": "A",
+    "wubu_hook": "Judge-free semantic voting supports small-model best-val selection and replay ranking in wubu_daemon.sh; supports Beat-Qwen efficiency."
+  },
+  {
+    "id": "2611.34923",
+    "mechanism": "Mixture-of-Loops Transformer reuses key-value memory across loops and depths, with a U-shaped variant improving pretraining efficiency and inference latency.",
+    "wubu_tier": "S",
+    "wubu_hook": "Shared KV across loops maps to --loops K weight-tied WuBu shells reusing one 2KB recurrent state."
+  },
+  {
+    "id": "2610.29357",
+    "mechanism": "Memory-Centric Continual Learning reframes agent memory as a driver of behavioral improvement via taxonomy, two-loop lifecycle, and scaling frameworks.",
+    "wubu_tier": "B",
+    "wubu_hook": "Two-loop lifecycle informs wubu_daemon.sh replay mixing, continual pretraining, and best-val protection policies."
+  },
+  {
+    "id": "2612.11568",
+    "mechanism": "Finds LLMs struggle to anticipate a user's immediate focus within replies, while front-loading predicted focus reduces dialogue turns and improves task completion.",
+    "wubu_tier": "B",
+    "wubu_hook": "Focus-prediction signal could guide x_0 injection and early-step emphasis in --loops K recurrence."
+  },
+  {
+    "id": "2611.39694",
+    "mechanism": "Learns memory-sharing policies so looped transformers reuse early KV representations across recursion depth, breaking the linear KV-cache bottleneck.",
+    "wubu_tier": "S",
+    "wubu_hook": "Memory-sharing policy across recursion directly informs --loops K state sharing for WuBuBlock's 2KB recurrent state."
+  },
+  {
+    "id": "2610.36729",
+    "mechanism": "Hy-Nomas uses causal attention and structured conditioning to generate interactive multi-turn video segments with text and camera control.",
+    "wubu_tier": "B",
+    "wubu_hook": "Structured multi-turn conditioning reference for streaming state and replay sequencing in wubu_daemon.sh."
+  },
+  {
+    "id": "2610.12468",
+    "mechanism": "DreamTrue improves action-faithful multi-view robot video prediction through geometric calibration, counterfactual post-training, and a learned video reward model.",
+    "wubu_tier": "B",
+    "wubu_hook": "Counterfactual post-training and learned reward model parallel best-val protection and replay evaluation in wubu_daemon.sh."
+  },
+  {
+    "id": "2610.30949",
+    "mechanism": "IQuest-Q1 is a sparse Mixture-of-Experts foundation model trained via multi-stage pretraining, mid-training, and post-training for agentic coding capabilities.",
+    "wubu_tier": "B",
+    "wubu_hook": "Multi-stage training curriculum informs wubu_daemon.sh streaming stages and small-model efficiency comparisons against Qwen-E4B."
+  },
+  {
+    "id": "2610.14448",
+    "mechanism": "KV4-RL accelerates reinforcement learning with verifiable rewards using INT4 KV cache quantization with selective INT8 protection and minimal accuracy loss.",
+    "wubu_tier": "B",
+    "wubu_hook": "Low-bit cache quantization reference for AVX2+FMA memory pressure in Poincare SSM recurrent states and wubu_opt.c."
+  }
+]

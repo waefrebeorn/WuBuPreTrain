@@ -18,3 +18,7 @@ data/
 
 # Trained binary model weights (published to Hugging Face WaefreBeorn/WuBu-v0.01)
 checkpoints/
+
+# Python bytecode
+__pycache__/
+*.pyc

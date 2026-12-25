@@ -1,0 +1,152 @@
+[
+  {
+    "id": "2612.09708",
+    "mechanism": "A fully open 27B model post-trained via benchmark-driven task construction and recursive environment self-improvement, showing strong benchmarks plus reasoning-length and tool-use trade-offs.",
+    "wubu_tier": "B",
+    "wubu_hook": "Guides wubu_daemon.sh replay mixing and best-val protection against benchmark overfitting."
+  },
+  {
+    "id": "2612.11533",
+    "mechanism": "Speculative decoding for looped Transformers reuses pretrained weights and final-loop prefix KV cache to draft at shallow depth and verify across recurrent depths.",
+    "wubu_tier": "S",
+    "wubu_hook": "Maps to --loops K WuBuBlock recurrence: early-loop drafts verified over deeper loops."
+  },
+  {
+    "id": "2610.04226",
+    "mechanism": "Adaptive gradient scaling based on effective rank improves continual learning with LoRA by balancing stability and plasticity across long task sequences.",
+    "wubu_tier": "B",
+    "wubu_hook": "Informs per-loop curvature modulation and adaptive learning rates in wubu_opt.c."
+  },
+  {
+    "id": "2610.41104",
+    "mechanism": "Muon-RT reuses EMA teacher-student displacement as momentum for hidden weight matrices, cutting persistent memory and improving self-distillation over AdamW and momentum Muon.",
+    "wubu_tier": "A",
+    "wubu_hook": "Drop into wubu_opt.c Muon-style optimizer, reusing wubu_daemon.sh teacher checkpoints for momentum-free updates."
+  },
+  {
+    "id": "2610.41994",
+    "mechanism": "Dual-Axis Memory Initialization configures decay and sensitivity parameters before training to improve long-context retrieval in gated linear recurrent models.",
+    "wubu_tier": "A",
+    "wubu_hook": "Maps to Poincare ball SSM initialization: tune per-ball curvature floors and decay before training."
+  },
+  {
+    "id": "2611.23388",
+    "mechanism": "An LLM agent refines post-training quantization recipes over iterative build-and-evaluate rounds, improving recipes with more rounds across models and precisions.",
+    "wubu_tier": "B",
+    "wubu_hook": "Reference for automated tuning of WuBu quantization and precision configs, not core C11 kernels."
+  },
+  {
+    "id": "2611.02501",
+    "mechanism": "SpecPilot autonomously discovers deployment-specific algorithms and system optimizations to maximize speculative decoding speedups across models, drafters, and serving regimes without quality loss.",
+    "wubu_tier": "B",
+    "wubu_hook": "Could guide --loops K draft/verify auto-tuning in wubu_daemon.sh."
+  },
+  {
+    "id": "2611.24636",
+    "mechanism": "Clover adapts Gated Delta Networks to block diffusion, combining recurrent historical memory with bidirectional in-block attention and 35B MoE parameters.",
+    "wubu_tier": "B",
+    "wubu_hook": "Reference for combining WuBu recurrent state with block-parallel bidirectional attention."
+  },
+  {
+    "id": "2612.36899",
+    "mechanism": "WorkX combines on-device and cloud inference, selecting models per turn with shared context and device optimizations to cut cloud use and speed decoding.",
+    "wubu_tier": "B",
+    "wubu_hook": "Analogous to wubu_daemon.sh model/loop routing under CPU memory budgets."
+  },
+  {
+    "id": "2612.26601",
+    "mechanism": "Implicit Neural Tokenizers act as trainable neural surrogates replacing subword tokenizers, end-to-end trainable with existing LLMs via reinforcement learning from language-model feedback.",
+    "wubu_tier": "A",
+    "wubu_hook": "Contrasts with vocab=256 byte stream; informs learned Conv1d byte-stem tokenization alternatives."
+  },
+  {
+    "id": "2611.03344",
+    "mechanism": "FLAMIA accelerates Blackwell Transformer attention with MXFP8 mixed-precision kernels that reduce quantization overhead, prevent causal leakage, and support variable-length packed documents.",
+    "wubu_tier": "B",
+    "wubu_hook": "Causal safety and precision ideas may inform AVX2 SIMD kernels, but GPU-specific."
+  },
+  {
+    "id": "2610.08077",
+    "mechanism": "Self-Retrospection Distillation uses hindsight experience to train foresight predictions, improving reinforcement learning when outcome rewards are uniform.",
+    "wubu_tier": "B",
+    "wubu_hook": "Reference for wubu_daemon.sh replay mixing and hindsight-based curriculum feedback."
+  },
+  {
+    "id": "2610.33956",
+    "mechanism": "A new benchmark evaluates whether LLM agents improve through repeated professional tasks with feedback, finding limited sustained learning in frontier models.",
+    "wubu_tier": "B",
+    "wubu_hook": "Evaluation reference for measuring --loops K experiential gains across long wubu_daemon.sh runs."
+  },
+  {
+    "id": "2612.17346",
+    "mechanism": "A training-free framework uses language-model programs to edit pixels at an intermediate diffusion step for precise generation and drift-free multi-turn editing.",
+    "wubu_tier": "B",
+    "wubu_hook": "Not core architecture; reference for programmatic test-time control."
+  },
+  {
+    "id": "2612.07395",
+    "mechanism": "MSA2 co-designs sparse attention with GPU hardware constraints—matrix-unit intensity, special-function throughput, and compute-communication-memory orchestration—for efficient long-context modeling.",
+    "wubu_tier": "B",
+    "wubu_hook": "Hardware-efficiency lessons for AVX2 long-context kernels, though GPU-focused."
+  },
+  {
+    "id": "2612.22951",
+    "mechanism": "JiT-World links coding agents to a streaming video model via 2D boxes for on-demand, persistent, interactive worlds without costly 3D annotations.",
+    "wubu_tier": "B",
+    "wubu_hook": "Reference for memory and world-state orchestration, outside WuBu LM core."
+  },
+  {
+    "id": "2611.20254",
+    "mechanism": "VoxMel is a tokenizer-free autoregressive TTS framework using an invertible two-axis Haar transform to split mel spectrograms into coarse and residual tiers.",
+    "wubu_tier": "B",
+    "wubu_hook": "Multi-scale residual decomposition is analogous to byte Conv1d stem plus WuBu shells."
+  },
+  {
+    "id": "2610.13021",
+    "mechanism": "EmbodiedCLBench evaluates continual learning in embodied agents through compositional skill reuse across basic and complex tasks, showing stable but non-scaling experience benefits.",
+    "wubu_tier": "B",
+    "wubu_hook": "Benchmark reference for measuring compositional memory retention across WuBu loops."
+  },
+  {
+    "id": "2611.41224",
+    "mechanism": "LiT directly updates a random subset of model weights, improving continual and reinforcement learning over low-rank adaptation while preserving prior knowledge and safety.",
+    "wubu_tier": "A",
+    "wubu_hook": "Sparse direct updates could be tested in wubu_opt.c alongside AdamW and Muon-style optimizers."
+  },
+  {
+    "id": "2610.19439",
+    "mechanism": "Progress-Aware Distillation detects and penalizes stagnation in distilled small language model agents to improve reasoning efficiency and success rates.",
+    "wubu_tier": "B",
+    "wubu_hook": "Informs stagnation penalties for --loops K recurrence and wubu_daemon.sh validation."
+  },
+  {
+    "id": "2612.25365",
+    "mechanism": "Explores CPU hardware support for ternary LLM weights in {-1,0,1} (~1.58 bits), targeting reduced memory capacity and bandwidth demands.",
+    "wubu_tier": "A",
+    "wubu_hook": "Relevant to AVX2 SIMD inference and ternary quantization of WuBu weight matrices."
+  },
+  {
+    "id": "2612.15631",
+    "mechanism": "Qwen-SVG uses executable code as a shared representation for unified vision-language-audio generation, aligning multimodal signals with language semantics.",
+    "wubu_tier": "B",
+    "wubu_hook": "Reference for multi-modal byte/code serialization; outside C11 LM core."
+  },
+  {
+    "id": "2610.04596",
+    "mechanism": "DiffGate combines outcome-level reinforcement learning with selective teacher guidance to improve reasoning coverage in small language models.",
+    "wubu_tier": "B",
+    "wubu_hook": "Could gate teacher signals in wubu_daemon.sh distillation replay."
+  },
+  {
+    "id": "2610.26828",
+    "mechanism": "WildAWM synthesizes controllable computer-use environments and tasks to train general agents via interaction across web, CLI, and GUI benchmarks.",
+    "wubu_tier": "B",
+    "wubu_hook": "Environment synthesis reference for wubu_daemon.sh data replay generation."
+  },
+  {
+    "id": "2610.28302",
+    "mechanism": "The paper trains conditional normal-coordinate charts to approximate Riemannian exponential and logarithmic maps, reducing their repeated evaluation cost in geometric algorithms.",
+    "wubu_tier": "S",
+    "wubu_hook": "Directly informs Poincare ball SSM Mobius/log-map approximations and curvature floors in WuBuBlock."
+  }
+]

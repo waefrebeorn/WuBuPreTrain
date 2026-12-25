@@ -69,7 +69,7 @@ Live CPU reference engine for running Qwen & Gemma 4 baselines: [`waefrebeorn/wu
 | Milestone / Reference | Params | Memory Footprint | Observed / Published 2026 Benchmarks | Status |
 |---|---:|---:|---|---|
 | **WuBu v0.01** (this checkpoint) | **0.66M** | **2.51 MB** (`2.0 KB` state) | **1.9478 BPC / 3.86 PPL** (4-0 over matched Euclid), **10,102 tok/s CPU**, 0-download Parquet stream | **SHIPPED** |
-| **WuBu v0.02** (`--scale cluster`) | 4.3M-15M | 17-60 MB | Stream 50M-200M tokens from `FineWeb-Edu` + `The Stack` Parquet via `WuBuHive` (`--resume`) | Next |
+| **WuBu v0.01** (`--scale cluster`) | 4.3M-15M | 17-60 MB | Stream 50M-200M tokens from `FineWeb-Edu` + `The Stack` Parquet via `WuBuHive` (`--resume`) | Next |
 | **Qwen2.5-0.5B** (Base / Instruct) | 494M | ~350 MB (Q4) | Base: MMLU-redux 45.1, ARC-C 35.6, BBH 20.3; Inst: GSM8K 49.6, HumanEval 35.4 | Target #1 |
 | **Qwen3-0.6B** (2025/26 smallest) | 600M | ~420 MB (Q4) | Target #1B — **WuBu v0.1** (50M-150M nested Poincare + BPE/byte hybrid, 5B-20B streamed Parquet tokens) | Target #1B |
 | **Gemma 3n E4B** (On-Device E4B) | 4B eff (8B raw) | ~3.0 GB | MMLU 64.9, HellaSwag 78.6, HumanEval 75.0, ARC-C 61.6, MBPP 63.6 | Target #2A |
@@ -78,7 +78,7 @@ Live CPU reference engine for running Qwen & Gemma 4 baselines: [`waefrebeorn/wu
 
 ---
 
-## v0.02 Atomic Manifold Upgrade (Verified Results)
+## WuBu v0.01 Atomic Manifold & Looped Recurrence (Verified Results)
 
 - **Per-Shell Golden-Ratio Curvature Floors**: `c_l(alpha_l) = softplus(alpha_l) + 0.05 * phi^l`, preventing multi-layer curvature collapse and preserving distinct atomic shells (`c_l = [0.0697, 0.1308, 0.1815, 0.2678]`).
 - **Exact Mobius Scalar Contraction & Interior Closure Theorem**: `p_t = r_t (*)c h_{t-1}`, `w_t = (1 - r_t) * u_t / sqrt(1 + c * 0.55 * ||u_t||^2)`, `h_t = p_t (+)_c exp_0^c(w_t)`, proving `c * ||h_t||^2 < tanh^2(1/sqrt(0.55)) = 0.763 < 0.80` for all steps (`max_bn2 = 0.75319` verified across 3,200 steps).

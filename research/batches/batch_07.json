@@ -1,0 +1,152 @@
+[
+  {
+    "id": "2612.12838",
+    "mechanism": "Benchmark evaluates whether LLM agents can improve working methods so gains generalize to hidden inputs, finding current systems still fall short.",
+    "wubu_tier": "B",
+    "wubu_hook": "Held-out generalization check for recursive self-improvement; test WuBu --loops K gains against hidden byte streams."
+  },
+  {
+    "id": "2610.27598",
+    "mechanism": "Shared meta-experts across MoE layers reduce redundancy and improve storage and retrieval efficiency versus layer-specific local experts.",
+    "wubu_tier": "B",
+    "wubu_hook": "Suggests sharing expert weights across stacked WuBuBlock shells to cut C11 memory footprint."
+  },
+  {
+    "id": "2611.16517",
+    "mechanism": "UniSpark-9B unifies visual understanding and generation, pairing full attention with GatedDeltaNet linear attention in a Mixture-of-Transformer-Experts backbone.",
+    "wubu_tier": "A",
+    "wubu_hook": "Hybrid full-plus-linear attention validates mixing WuBu Poincare ball SSM with selective full-attention layers."
+  },
+  {
+    "id": "2610.11287",
+    "mechanism": "REMORY compacts long-horizon agent context by appending learnable soft tokens to textual summaries, improving decision accuracy at minimal context cost.",
+    "wubu_tier": "B",
+    "wubu_hook": "Learnable memory tokens pair with WuBu 2KB recurrent state during wubu_daemon.sh replay compaction."
+  },
+  {
+    "id": "2611.30634",
+    "mechanism": "Loom attention rewires Transformer circuits per token by interweaving vertical attention over earlier head outputs with horizontal token attention using gated linear attention.",
+    "wubu_tier": "A",
+    "wubu_hook": "Vertical matrix memory mirrors WuBu nested Poincare ball SSM residual mixing across stacked WuBuBlock shells."
+  },
+  {
+    "id": "2612.18082",
+    "mechanism": "CAMEL is a modular multi-agent framework scaling agents, environments, and evolution to study agent scaling laws, validated on over 30 benchmarks.",
+    "wubu_tier": "B",
+    "wubu_hook": "Agent-scaling reference only; no direct leverage on WuBu C11 kernels or optimizers."
+  },
+  {
+    "id": "2611.10771",
+    "mechanism": "WorldFoundry provides open-source infrastructure for reproducible inference and evaluation of generative world models across video, 3D/4D, embodied, and interactive systems.",
+    "wubu_tier": "B",
+    "wubu_hook": "Evaluation infrastructure reference; minimal transfer to WuBu byte-level SSM or wubu_opt.c."
+  },
+  {
+    "id": "2610.13630",
+    "mechanism": "Multi-Stream Attention Residuals extend depth-wise attention to multi-head retrieval with adaptive mixing, improving efficiency and performance in large-scale pre-training.",
+    "wubu_tier": "A",
+    "wubu_hook": "Adaptive multi-stream mixing maps to WuBu x_0 injection and per-loop curvature modulation in --loops K."
+  },
+  {
+    "id": "2610.42148",
+    "mechanism": "Flide decouples logical request trees from physical execution, using ForkAttention to preserve exact branch evaluations for decision-model LLM agents.",
+    "wubu_tier": "B",
+    "wubu_hook": "Exact state forking informs branching WuBu recurrent state snapshots in daemon replay paths."
+  },
+  {
+    "id": "2611.03178",
+    "mechanism": "CoworkOS separates strategy from execution in a long-horizon agent harness supporting shared artifacts and sustained automated post-training.",
+    "wubu_tier": "B",
+    "wubu_hook": "Orchestration harness pattern for wubu_daemon.sh; limited architectural transfer to San WuBuBlock."
+  },
+  {
+    "id": "2612.20844",
+    "mechanism": "Delta-Softmax Attention uses thresholded cosine erasure and page-aligned positional mechanisms for constant-memory long-context recall and frozen-model adaptation.",
+    "wubu_tier": "A",
+    "wubu_hook": "Key-selective erasure maps to WuBu Mobius contraction floors evicting stale 2KB recurrent state."
+  },
+  {
+    "id": "2611.10486",
+    "mechanism": "Two-stage frequency-aware remasking formulates diffusion LM test-time scaling as adaptive allocation of inference compute and decoding strategies.",
+    "wubu_tier": "B",
+    "wubu_hook": "Frequency-aware scheduling suggests adaptive --loops K compute budgets for WuBu decoding."
+  },
+  {
+    "id": "2610.22951",
+    "mechanism": "MambaAct replaces the transformer action expert in flow-matching VLA policies with a compact Mamba-based expert and context compressor cutting inference latency.",
+    "wubu_tier": "A",
+    "wubu_hook": "Supports WuBu Nested Product-of-Poincare-Balls SSM as compact low-latency expert in place of attention."
+  },
+  {
+    "id": "2611.27193",
+    "mechanism": "Constraining residual stream mixing within the Birkhoff polytope via geometric contraction improves stability and scalability of hyper-connections in dense and MoE pretraining.",
+    "wubu_tier": "S",
+    "wubu_hook": "Birkhoff-polytoope contraction stabilizes WuBu Poincare Mobius mixing across stacked shells and --loops K iterations."
+  },
+  {
+    "id": "2612.39608",
+    "mechanism": "Polyphase looped LMs compute multiple neighboring latent states per forward pass to estimate a latent distribution, improving loss, accuracy, and speed over Parcae.",
+    "wubu_tier": "S",
+    "wubu_hook": "Direct upgrade to WuBu --loops K weight-tied recurrence, estimating neighboring states alongside x_0 injection."
+  },
+  {
+    "id": "2612.11484",
+    "mechanism": "MiniMax-M4 is an open-weight 2.74T-parameter native multimodal MoE with 66B active parameters and 1M-token context via hardware-aware co-design.",
+    "wubu_tier": "B",
+    "wubu_hook": "Scale-efficiency reference for Beat-Qwen targets; power-wall framing guides WuBu AVX2 kernel budgets."
+  },
+  {
+    "id": "2610.28887",
+    "mechanism": "Teams of AI researcher agents with orthogonal expertise propose, modify code, and run experiments to discover linear attention architectures.",
+    "wubu_tier": "B",
+    "wubu_hook": "Meta-method for exploring WuBu SSM variants; no direct architecture or optimizer mechanism."
+  },
+  {
+    "id": "2610.08621",
+    "mechanism": "Recursive Game Creator improves agentic game development through recursive design, building, programmatic playtesting, and review of player enjoyment.",
+    "wubu_tier": "B",
+    "wubu_hook": "Application-domain reference only; negligible transfer to WuBu C11 architecture or training."
+  },
+  {
+    "id": "2610.20951",
+    "mechanism": "LEV is a looped decision model iterating its layers without generating tokens to deepen reasoning, with a stopper enabling adaptive computation.",
+    "wubu_tier": "S",
+    "wubu_hook": "Directly informs WuBu --loops K with a learned stopper for adaptive per-token loop depth."
+  },
+  {
+    "id": "2611.17610",
+    "mechanism": "Synthesizes 516 multi-agent configurations over six resource dimensions to untangle coordination, ensembling, and test-time compute against single-pass baselines.",
+    "wubu_tier": "B",
+    "wubu_hook": "Methodological check: isolate WuBu --loops K compute gains from sampling and replay mixing confounds."
+  },
+  {
+    "id": "2610.20256",
+    "mechanism": "Async single-rollout training combining Muon optimization, token-averaged loss, truncated importance sampling, and auxiliary penalties improves long-horizon agent success.",
+    "wubu_tier": "S",
+    "wubu_hook": "Direct evidence for Muon-style implementation in wubu_opt.c plus token-averaged loss in the daemon."
+  },
+  {
+    "id": "2610.04933",
+    "mechanism": "DiVeR reweights verifier learning toward decision-critical states identified by action dispersion, boosting robot success without extra annotations or interaction.",
+    "wubu_tier": "B",
+    "wubu_hook": "Decision-dispersion weighting maps to WuBu daemon best-val protection and replay sample prioritization."
+  },
+  {
+    "id": "2610.05303",
+    "mechanism": "Online test-time training self-distills verified trajectories into persistent LoRA weights, improving long-horizon agent success without external teachers or retrieval.",
+    "wubu_tier": "B",
+    "wubu_hook": "Persistent test-time adaptation motivates wubu_daemon.sh online self-distillation during streaming runs."
+  },
+  {
+    "id": "2610.37918",
+    "mechanism": "Venus-DefakerOne2 is a unified anti-forgery foundation model covering diverse forgery forms and media via alternating LoRA and full-parameter tuning.",
+    "wubu_tier": "B",
+    "wubu_hook": "Alternating LoRA/full tuning schedule informs WuBu replay curricula; limited model-level relevance."
+  },
+  {
+    "id": "2611.32884",
+    "mechanism": "RL rewards agents for delaying commitment until their posterior over answers is narrow enough, improving evidence-based answering on vision-language benchmarks.",
+    "wubu_tier": "B",
+    "wubu_hook": "Posterior-narrowness gating informs WuBu --loops K stopper and best-val early-exit logic in wubu_daemon.sh."
+  }
+]

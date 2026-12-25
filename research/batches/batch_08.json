@@ -1,0 +1,152 @@
+[
+  {
+    "id": "2610.13912",
+    "mechanism": "Uses predictive world models to guide action selection and adaptive learning for recursive self-improvement across coding, interface, laboratory, and scientific tasks.",
+    "wubu_tier": "B",
+    "wubu_hook": "World-model-driven adaptive curriculum may inspire wubu_daemon.sh replay selection; no direct WuBuBlock or SSM change."
+  },
+  {
+    "id": "2611.40824",
+    "mechanism": "Introduces Klein-model hyperbolic networks exploiting Euclidean line-segment geodesics and closed-form Einstein midpoints to represent hierarchical and tree-structured data.",
+    "wubu_tier": "A",
+    "wubu_hook": "Klein-model geodesics and Einstein midpoint could offer an alternative geometric kernel alongside Poincare-ball SSM."
+  },
+  {
+    "id": "2611.10866",
+    "mechanism": "Deletion Tuning learns binary masks over transformer gate projections, zeroing under 0.05% of weights and matching full fine-tuning across three post-training regimes.",
+    "wubu_tier": "A",
+    "wubu_hook": "Gate-projection deletion masks could be evaluated in wubu_opt.c or SwiGLU gates for efficient post-training."
+  },
+  {
+    "id": "2612.21487",
+    "mechanism": "Studies test-time search from failed attempts, comparing independent and sequential rollout sampling to improve trajectory generation.",
+    "wubu_tier": "B",
+    "wubu_hook": "Failed-attempt search traces could inform rejection-sampling data selection in wubu_daemon.sh."
+  },
+  {
+    "id": "2610.01762",
+    "mechanism": "OneStreamer uses proactive generation to build reusable video memory and respond promptly in streaming video interaction.",
+    "wubu_tier": "B",
+    "wubu_hook": "Bounded reusable streaming memory loosely parallels SSM recurrent state; low direct byte-level transfer."
+  },
+  {
+    "id": "2612.31363",
+    "mechanism": "Delta3R combines frame-wise delta attention with anchored sliding-window attention for streaming 3D reconstruction under bounded memory.",
+    "wubu_tier": "A",
+    "wubu_hook": "Delta-memory and anchored-window ideas could tighten O(1) Poincare-ball SSM state compression."
+  },
+  {
+    "id": "2612.39322",
+    "mechanism": "Intervenes on attention in a hyperbolic PDE transformer, finding bounded, scenario-dependent characteristic-line backtracking that does not beat a parameter-matched convolution.",
+    "wubu_tier": "B",
+    "wubu_hook": "Warns against hyperbolic attention gains; supports retaining Conv1d byte stem and SSM backbone."
+  },
+  {
+    "id": "2612.04334",
+    "mechanism": "Trains a native autoregressive video model without bidirectional pretraining, using multi-step autoregressive video pretraining.",
+    "wubu_tier": "B",
+    "wubu_hook": "Causal multi-step pretraining schedule could inform --loops K curriculum, though diffusion-specific."
+  },
+  {
+    "id": "2610.09835",
+    "mechanism": "Finds catastrophic forgetting concentrates in output embeddings of tokens rarely seen in new corpus, while a sqrt(v-hat) band of the body remains stable.",
+    "wubu_tier": "A",
+    "wubu_hook": "Suggests protecting rare-byte output embeddings or masking rare tokens in wubu_opt.c."
+  },
+  {
+    "id": "2610.28892",
+    "mechanism": "Proposes knowledge recasting for continual domain adaptation, differing from drift-constraining, output-preserving, replay, and regularization approaches.",
+    "wubu_tier": "B",
+    "wubu_hook": "Knowledge-recasting and replay ideas could refine wubu_daemon.sh mixing under best-val protection."
+  },
+  {
+    "id": "2612.21572",
+    "mechanism": "Proposes task-aware self-replay to mitigate catastrophic forgetting when fine-tuning LLMs from non-reasoning to reasoning capabilities.",
+    "wubu_tier": "A",
+    "wubu_hook": "Task-aware self-replay could guide wubu_daemon.sh replay mixing and best-val protection."
+  },
+  {
+    "id": "2612.39528",
+    "mechanism": "Provides formal guarantees for mitigating catastrophic forgetting in continual reinforcement learning while training one shared policy without old-task data.",
+    "wubu_tier": "B",
+    "wubu_hook": "Formal frozen-policy guarantees may inform regularization for replay-free --loops K training."
+  },
+  {
+    "id": "2611.34675",
+    "mechanism": "Co-evolves a coding-agent harness and vision-language-action policy, using failures to discover reusable skills and preference distillation to improve motor control.",
+    "wubu_tier": "B",
+    "wubu_hook": "Failure-driven curriculum and preference distillation could guide wubu_daemon.sh sampling, not WuBuBlock."
+  },
+  {
+    "id": "2612.18943",
+    "mechanism": "Presents Qwen-Image-2.1, an open image generation foundation model unifying text-to-image generation and related tasks.",
+    "wubu_tier": "B",
+    "wubu_hook": "Multimodal foundation-model training reference only; no direct C11 byte-level SSM transfer."
+  },
+  {
+    "id": "2610.16784",
+    "mechanism": "InfoVis is a unified 9B model for slide generation and editing, trained on millions of native records and evaluated on a new benchmark.",
+    "wubu_tier": "B",
+    "wubu_hook": "No direct C11 WuBuPreTrain transfer; contextual reference for multimodal generation benchmarks."
+  },
+  {
+    "id": "2610.19687",
+    "mechanism": "Combines temporal consolidation with privileged adaptation in function space, reducing memory use while improving reasoning and tool-use accuracy.",
+    "wubu_tier": "B",
+    "wubu_hook": "Temporal self-distillation could inspire --loops K training targets or online replay objectives."
+  },
+  {
+    "id": "2610.35962",
+    "mechanism": "A simple agentic loop with efficient Lean feedback achieves state-of-the-art formal theorem proving, showing execution interfaces matter more than complex orchestration.",
+    "wubu_tier": "B",
+    "wubu_hook": "Supports simple iterative agentic loops for --loops K experiments; not a model-level change."
+  },
+  {
+    "id": "2611.24578",
+    "mechanism": "BaseRSI internalizes harness improvements into base model weights through training-free, block-wise activation-guided edits for recursive self-improvement.",
+    "wubu_tier": "A",
+    "wubu_hook": "Block-wise activation editing could guide --loops K adaptation or post-training in src/wubu_v001.c."
+  },
+  {
+    "id": "2612.17172",
+    "mechanism": "Uses executable code as an action representation for a real-time open-world robot-use agent, capturing spatial, temporal, and compositional logic.",
+    "wubu_tier": "B",
+    "wubu_hook": "Code-action data reference only; no direct WuBu block, SSM, or optimizer transfer."
+  },
+  {
+    "id": "2610.28698",
+    "mechanism": "Continued pre-training across data scale, diversity, and model size improves embodied learning in virtual worlds but reveals limits in distant-world generalization.",
+    "wubu_tier": "B",
+    "wubu_hook": "Motivates diverse replay corpora and scale-aware curricula in wubu_daemon.sh for small-model pretraining."
+  },
+  {
+    "id": "2611.05255",
+    "mechanism": "DeepMem is a causal multiscale byte-level architecture using invertible subband transforms and fast-weight memory, preserving exact byte identity via lossless carriers.",
+    "wubu_tier": "S",
+    "wubu_hook": "Invertible byte subband transforms and fast-weight memory could enhance byte Conv1d stem and O(1) SSM."
+  },
+  {
+    "id": "2610.36077",
+    "mechanism": "The Trinity framework recursively improves multimodal agents using a capability tree, simulated training worlds, and specialized harness routing.",
+    "wubu_tier": "B",
+    "wubu_hook": "Capability-tree routing could inspire wubu_daemon.sh curriculum selection; no direct C11 kernel impact."
+  },
+  {
+    "id": "2611.30662",
+    "mechanism": "WeMM-Ecom is a multimodal LLM family, spanning dense and mixture-of-experts sizes, trained with continued pre-training and hybrid-thinking post-training.",
+    "wubu_tier": "B",
+    "wubu_hook": "Continual-pretraining recipe reference only; limited direct applicability to byte-level WuBuPreTrain."
+  },
+  {
+    "id": "2611.05984",
+    "mechanism": "Systematic study identifies SimpleHC, which removes residual mixing and uses shared memory access to match mHC performance with low overhead and better stability.",
+    "wubu_tier": "A",
+    "wubu_hook": "SimpleHC residual simplification could inform WuBuBlock shell wiring and stability in src/wubu_v001.c."
+  },
+  {
+    "id": "2610.39302",
+    "mechanism": "Joint-embedding predictive architectures trained on aligned multimodal observations converge to shared representations efficiently, showing positive view design drives cross-modal alignment.",
+    "wubu_tier": "B",
+    "wubu_hook": "Positive-view design and representation alignment may inform replay mixing, not SSM internals."
+  }
+]

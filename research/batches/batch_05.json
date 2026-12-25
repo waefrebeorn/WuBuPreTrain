@@ -1,0 +1,152 @@
+[
+  {
+    "id": "2610.05978",
+    "mechanism": "Studies whether tokenizer-free byte-level Transformers can use added computation and learn tokenization-like abstractions, examining scaling and information allocation.",
+    "wubu_tier": "A",
+    "wubu_hook": "Informs byte-level scaling and patching for WuBu's UTF-8 byte stem and Conv1d tokenizer-free design."
+  },
+  {
+    "id": "2610.11790",
+    "mechanism": "Shows entropy-based patch boundaries miss positions whose type is predictable but value requires computation, proposing boundary dependence to find computed outputs.",
+    "wubu_tier": "B",
+    "wubu_hook": "Informs patch-boundary selection alternative to entropy; relevant to WuBu Conv1d byte stem."
+  },
+  {
+    "id": "2610.22529",
+    "mechanism": "Presents Pearl-Chat, an 8.5M-parameter Luganda causal decoder-only Transformer in JAX and Flax NNX addressing high multilingual tokenizer fertility.",
+    "wubu_tier": "B",
+    "wubu_hook": "Motivates UTF-8 byte-level WuBu over multilingual tokenizers for low-resource languages."
+  },
+  {
+    "id": "2610.02705",
+    "mechanism": "Extends principled Muon updates to embedding and LM-head layers, replacing AdamW with a single norm-aware Muon-style rule.",
+    "wubu_tier": "S",
+    "wubu_hook": "MuonIO norm-aware updates map to wubu_opt.c embedding and output-head optimizer paths."
+  },
+  {
+    "id": "2610.37647",
+    "mechanism": "Analyzes norm control in Muon via accumulated effective learning rate C_T, proposing relaxed weight-norm control for LLM pretraining.",
+    "wubu_tier": "A",
+    "wubu_hook": "Informs WuBu wubu_opt.c Muon effective-LR and weight-norm control during pretraining."
+  },
+  {
+    "id": "2612.04347",
+    "mechanism": "Presents a local-to-global test-time scene-memory framework for long-horizon multi-camera urban reconstruction, avoiding quadratic global attention.",
+    "wubu_tier": "B",
+    "wubu_hook": "Reference for O(1) temporal memory; compare with WuBu Poincare-ball recurrent state."
+  },
+  {
+    "id": "2611.08977",
+    "mechanism": "Guides looped latent reasoning with a learned energy gradient for state refinement and stopping, plus exploration-based training.",
+    "wubu_tier": "S",
+    "wubu_hook": "Informs --loops K stopping and per-loop energy or curvature refinement in WuBu shells."
+  },
+  {
+    "id": "2610.37914",
+    "mechanism": "Finds Muon increases early-layer mixture-of-experts routing imbalance, which centering router inputs or reducing learning rate mitigates.",
+    "wubu_tier": "B",
+    "wubu_hook": "Caution for future WuBu MoE routing; tune wubu_opt.c Muon LR and router centering."
+  },
+  {
+    "id": "2610.17201",
+    "mechanism": "Introduces hierarchical group-level communication and dynamic grouping to scale multi-player world models while reducing interference and preserving consistency.",
+    "wubu_tier": "B",
+    "wubu_hook": "Reference for hierarchical group routing and future WuBu block-level sharing."
+  },
+  {
+    "id": "2612.12933",
+    "mechanism": "Initializes RoPE query-key biases via the Poisson kernel's frequency hierarchy, preventing shallow MoE experts from shrinking or stopping updates.",
+    "wubu_tier": "B",
+    "wubu_hook": "Multi-scale frequency initialization could inform WuBu Conv1d and SSM kernel initialization."
+  },
+  {
+    "id": "2612.04814",
+    "mechanism": "Lossless speculative decoding using a diffusion in-model adapter plus acceptance-aligned training, with no separate draft KV cache.",
+    "wubu_tier": "B",
+    "wubu_hook": "Borrow acceptance-aligned speculative decoding for WuBu small-model generation without draft cache."
+  },
+  {
+    "id": "2611.39489",
+    "mechanism": "Transfers hidden states across tokenizers from quantized teachers via centered top-64 PCA INT4 and StepAlign on a UTF-8 byte clock.",
+    "wubu_tier": "A",
+    "wubu_hook": "Maps to UTF-8 byte-aligned distillation into WuBu's 256-byte tokenizer with offline low-VRAM pipeline."
+  },
+  {
+    "id": "2612.17132",
+    "mechanism": "Forecasts future observations with a horizon-conditioned world model to align asynchronous VLA inference and robot execution in real time.",
+    "wubu_tier": "B",
+    "wubu_hook": "World-model foresight reference for WuBu memory and state forecasting; limited C11 transfer."
+  },
+  {
+    "id": "2610.31198",
+    "mechanism": "Dynamically allocates diffusion-LM activation precision across denoising steps based on predicted task- and time-dependent sensitivity.",
+    "wubu_tier": "B",
+    "wubu_hook": "Reference for step-aware quantization; potentially guide WuBu AVX2 low-precision kernels."
+  },
+  {
+    "id": "2611.17287",
+    "mechanism": "Formalizes one-sided verifiability where only failures are reliably verified, and proposes negative-only policy optimization for RLVR.",
+    "wubu_tier": "B",
+    "wubu_hook": "Informs WuBu daemon best-val rejection when only negative verification signals exist."
+  },
+  {
+    "id": "2612.09279",
+    "mechanism": "Generalizes Euclidean model-merging rules to Riemannian manifolds, using Fisher weighting for merging Orthogonal Finetuning adapters on SO(n).",
+    "wubu_tier": "B",
+    "wubu_hook": "Informs geodesic and Fisher-weighted merging of WuBu Poincare-ball shells and curvature."
+  },
+  {
+    "id": "2611.38800",
+    "mechanism": "Introduces AAAWorld, a human-grounded benchmark of 1,001 generated games across 15 primary and 42 secondary genres.",
+    "wubu_tier": "B",
+    "wubu_hook": "Evaluation reference only; not directly transferable to WuBu C11 training architecture."
+  },
+  {
+    "id": "2610.09684",
+    "mechanism": "Improves personalized test-time scaling by amortizing prior search experience into controllers meeting user accuracy, latency, and cost targets.",
+    "wubu_tier": "B",
+    "wubu_hook": "Informs WuBu test-time loop-budget control balancing accuracy against AVX2 latency."
+  },
+  {
+    "id": "2610.14224",
+    "mechanism": "Recursively refines agent tasks and continually learns the execution harness without ground-truth verifiers.",
+    "wubu_tier": "B",
+    "wubu_hook": "Reference for self-improving harness loops; no direct WuBu C11 core transfer."
+  },
+  {
+    "id": "2610.02185",
+    "mechanism": "Improves looped Transformer decoding by contrasting final and intermediate recurrent predictions without extra training, reducing loops and compute.",
+    "wubu_tier": "S",
+    "wubu_hook": "Apply contrastive final-versus-intermediate loop predictions to WuBu --loops K decoding."
+  },
+  {
+    "id": "2611.30785",
+    "mechanism": "Constructs hyperbolic Transformer primitives for transformation, similarity, and aggregation using proper velocity for stable representation learning.",
+    "wubu_tier": "A",
+    "wubu_hook": "Guides geometrically consistent attention and SSM primitives in WuBu's Poincare-ball WuBuBlock."
+  },
+  {
+    "id": "2612.32580",
+    "mechanism": "Tests scale-dependent text geometry, finding optimal structure shifts from edit metrics through spherical to hyperbolic at macro-document scales.",
+    "wubu_tier": "A",
+    "wubu_hook": "Supports WuBu multi-scale Poincare-ball SSM across byte, word, and document granularity."
+  },
+  {
+    "id": "2612.35132",
+    "mechanism": "Introduces MobiusPDN, an end-to-end sequence model evolving hyperbolic Poisson-kernel densities on multi-sphere factorization without Euclidean residuals.",
+    "wubu_tier": "A",
+    "wubu_hook": "Informs Mobius density state evolution and multi-sphere factorization for WuBu Poincare-ball SSM."
+  },
+  {
+    "id": "2610.29811",
+    "mechanism": "Formalizes geodesically decomposable embeddings in tangent space at the Frechet mean for compositional zero-shot vision-language generalization.",
+    "wubu_tier": "B",
+    "wubu_hook": "Informs tangent-space decomposition for WuBu Poincare-ball primitive and composition learning."
+  },
+  {
+    "id": "2611.11001",
+    "mechanism": "Proposes elastic hyperbolic representations for varying resource constraints, motivated by Matryoshka retraining costs and lack of post hoc expansion.",
+    "wubu_tier": "B",
+    "wubu_hook": "Informs variable-curvature Poincare-ball shells and elastic embedding dimensions in WuBu."
+  }
+]

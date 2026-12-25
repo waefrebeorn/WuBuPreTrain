@@ -1,0 +1,152 @@
+[
+  {
+    "id": "2610.11472",
+    "mechanism": "LLoCoT replaces serial chain-of-thought token generation with iterative refinement of a compact latent workspace, enabling parallel latent-token sampling and faster autoregressive answer decoding while matching explicit-CoT accuracy.",
+    "wubu_tier": "S",
+    "wubu_hook": "Latent iterative refinement maps directly to --loops K weight-tied recurrence with x_0 injection in WuBuBlock."
+  },
+  {
+    "id": "2611.31790",
+    "mechanism": "Matched 350M-parameter comparison shows byte-level 8k BPE outperforms MEGABYTE-style byte patches by roughly 5-9% bits per byte under identical data.",
+    "wubu_tier": "A",
+    "wubu_hook": "Quantifies BPE baseline gap; sets benchmark target for WuBu vocab=256 Conv1d byte stem."
+  },
+  {
+    "id": "2611.33257",
+    "mechanism": "SWGDN adds sliding-window attention to Delta-Rule linear attention, improving key-value learning-pair construction and outperforming baselines across benchmarks.",
+    "wubu_tier": "A",
+    "wubu_hook": "Sliding-window key-value pair construction can strengthen WuBuBlock SSM recurrence within the 2KB state."
+  },
+  {
+    "id": "2612.13362",
+    "mechanism": "Proposes a modular hyperbolic embedding layer that learns token representations in curved hyperbolic space to capture hierarchy and semantic similarity.",
+    "wubu_tier": "S",
+    "wubu_hook": "Modular hyperbolic embedding layer pairs natively with Poincare ball Mobius SSM geometry in WuBuBlock."
+  },
+  {
+    "id": "2610.03000",
+    "mechanism": "Represents MLP training dynamics in the Poincare model of hyperbolic geometry to capture geometric evolution of weighted topology and self-organization over time.",
+    "wubu_tier": "B",
+    "wubu_hook": "Poincare trajectory metrics could monitor curvature and weight drift logged by wubu_daemon.sh checkpoints."
+  },
+  {
+    "id": "2611.26637",
+    "mechanism": "State-Dependent Gating computes chunk-boundary gates from the recurrent memory itself, unlike state-independent gates, improving gated linear attention.",
+    "wubu_tier": "S",
+    "wubu_hook": "Gate reading recurrent memory maps to WuBuBlock per-layer gating over the 2KB Poincare state."
+  },
+  {
+    "id": "2612.37744",
+    "mechanism": "Nested-MoE is a two-stage framework adapting one pretrained MoE into a family serving multiple memory budgets without retraining separate checkpoints.",
+    "wubu_tier": "B",
+    "wubu_hook": "Budget-nested adaptation parallels wubu_daemon.sh best-val protection across model sizes."
+  },
+  {
+    "id": "2611.29897",
+    "mechanism": "Motion Mamba 2.0 presents a Mamba-based root-body diffusion architecture for long-horizon autoregressive humanoid motion generation with lower inference overhead.",
+    "wubu_tier": "B",
+    "wubu_hook": "Mamba-based autoregressive rollout informs --loops K recurrence timing over the WuBuBlock SSM state."
+  },
+  {
+    "id": "2610.22906",
+    "mechanism": "FederatedBytes introduces tokenizer-free byte-level small language models to reduce computation and communication overhead in multimodal federated learning.",
+    "wubu_tier": "A",
+    "wubu_hook": "Tokenizer-free byte-level design validates WuBu vocab=256 plus Conv1d byte stem for edge deployment."
+  },
+  {
+    "id": "2611.04885",
+    "mechanism": "DLER debiases rehearsal-based online continual learning by decomposing logits into dual components, reducing prediction bias toward current data.",
+    "wubu_tier": "S",
+    "wubu_hook": "Dual-logit bias correction maps to replay mixing in wubu_daemon.sh with best-val protection."
+  },
+  {
+    "id": "2611.36480",
+    "mechanism": "Ternix-9B jointly learns ternary connections and shared group/source scales via online distillation for efficient CPU-centric LLM deployment.",
+    "wubu_tier": "A",
+    "wubu_hook": "Shared-scale ternary weights target wubu_opt.c and AVX2+FMA CPU kernels for low-precision WuBu inference."
+  },
+  {
+    "id": "2610.07043",
+    "mechanism": "TRIAGE stabilizes low-precision reinforcement learning via direction-aware rebalancing of policy-gradient updates, enabling native 4-bit training performance.",
+    "wubu_tier": "B",
+    "wubu_hook": "Direction-aware gradient rebalancing could inform low-precision update paths in wubu_opt.c AdamW."
+  },
+  {
+    "id": "2610.28671",
+    "mechanism": "SubTernary removes CPU speculative-decoding bottlenecks via unified graph caching and transactional KV-cache isolation in one memory arena.",
+    "wubu_tier": "B",
+    "wubu_hook": "Arena and thread-pool design ideas apply to CPU streaming inference in wubu_daemon.sh."
+  },
+  {
+    "id": "2610.26844",
+    "mechanism": "AnyGoal evaluates whether world models generalize learned dynamics to unseen combinations of familiar states and actions for planning.",
+    "wubu_tier": "B",
+    "wubu_hook": "Compositional generalization protocol could probe --loops K WuBuBlock depth generalization."
+  },
+  {
+    "id": "2612.00568",
+    "mechanism": "Rotated Fourier Surrogate replaces the straight-through estimator with a structured Fourier surrogate gradient to improve quantized model quality.",
+    "wubu_tier": "A",
+    "wubu_hook": "Surrogate gradient design aids low-precision training kernels in wubu_opt.c for quantized WuBu variants."
+  },
+  {
+    "id": "2611.08376",
+    "mechanism": "Muir linear attention allocates gate capacity by sensitivity with matched-filter readout and stable parallel updates, improving recall and training speed.",
+    "wubu_tier": "S",
+    "wubu_hook": "Sensitivity-allocated gating and matched-filter readout plug into WuBuBlock Poincare SSM recurrence."
+  },
+  {
+    "id": "2611.13607",
+    "mechanism": "Converts a 27B hybrid-attention subword model into pure byte-level via vocabulary shrinking and continued training, preserving many abilities but reducing Chinese competence.",
+    "wubu_tier": "A",
+    "wubu_hook": "Byte-ification evidence informs vocab=256 retrofitting and Conv1d byte stem throughput tradeoffs."
+  },
+  {
+    "id": "2610.02391",
+    "mechanism": "Entropy-trained hyperbolic probes show reasoning branching embeds in hyperbolic space with lower distortion, enabling sparse activation steering at high-entropy tokens.",
+    "wubu_tier": "B",
+    "wubu_hook": "Hyperbolic entropy probes could steer WuBuBlock --loops K latent refinement at high-entropy branches."
+  },
+  {
+    "id": "2611.34298",
+    "mechanism": "RAP introduces a radial-angular random projection giving Johnson-Lindenstrauss-style oblivious dimensionality reduction for hyperbolic representations.",
+    "wubu_tier": "A",
+    "wubu_hook": "Hyperbolic random projection can compress 16 x B_c^8 Poincare states inside WuBu 2KB recurrent state."
+  },
+  {
+    "id": "2610.00423",
+    "mechanism": "Weight decay regulates massive activation growth and peaks, balancing AdamW-preconditioned growth, with peak magnitude scaling inversely with decay coefficient.",
+    "wubu_tier": "A",
+    "wubu_hook": "Decay-vs-activation scaling guides RMSNorm and wubu_opt.c AdamW weight-decay tuning."
+  },
+  {
+    "id": "2610.07591",
+    "mechanism": "Recurrent Looped Transformer uses a feedback recurrent decoder growing computation depth per token, generalizing on parity, permutation tracking, and modular arithmetic tasks.",
+    "wubu_tier": "S",
+    "wubu_hook": "Feedback-depth recurrence maps directly to --loops K weight-tied WuBuBlock shells with x_0 injection."
+  },
+  {
+    "id": "2611.16905",
+    "mechanism": "FOAM is a lightweight SOAP variant using input-only preconditioning and factored Adam-moment estimation, matching second-order and Muon baselines at half state.",
+    "wubu_tier": "A",
+    "wubu_hook": "Input-only factored preconditioning halves state for pure C11 wubu_opt.c Muon-style optimizer."
+  },
+  {
+    "id": "2610.07121",
+    "mechanism": "SoloQ enables calibration-free 4-bit quantization for diffusion language models using normalized rotations and commit-time KV-cache compression.",
+    "wubu_tier": "B",
+    "wubu_hook": "Normalized rotations inform low-precision quantization paths for WuBu CPU inference kernels."
+  },
+  {
+    "id": "2612.05086",
+    "mechanism": "Seoul World Model 2 introduces agentic simulation of a real city that autonomously selects observation viewpoints and heights for hypothetical scenarios.",
+    "wubu_tier": "B",
+    "wubu_hook": "Viewpoint-selection autonomy loosely echoes adaptive --loops K depth selection in WuBuBlock."
+  },
+  {
+    "id": "2610.22428",
+    "mechanism": "Replacing learned embedding tables with a frozen binary code table reduces parameters and enables faster CPU inference with a ternary body.",
+    "wubu_tier": "S",
+    "wubu_hook": "Frozen binary code table shrinks WuBu vocab=256 embeddings and accelerates AVX2 CPU inference."
+  }
+]

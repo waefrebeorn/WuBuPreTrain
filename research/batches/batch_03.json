@@ -1,0 +1,152 @@
+[
+  {
+    "id": "2612.30829",
+    "mechanism": "Uses Malliavin calculus to learn Riemannian diffusion score targets when manifold transition densities lack closed form.",
+    "wubu_tier": "A",
+    "wubu_hook": "Informs curvature-aware score/noise handling for Poincaré ball SSM geometry in src/wubu_v001.c."
+  },
+  {
+    "id": "2611.31511",
+    "mechanism": "Shows experience-replay continual learning of Pi0 VLA achieves near-zero in-domain forgetting yet degrades under out-of-distribution domain shift.",
+    "wubu_tier": "A",
+    "wubu_hook": "Motivates OOD eval beyond val loss for --loops replay mixing in scripts/wubu_daemon.sh."
+  },
+  {
+    "id": "2611.15131",
+    "mechanism": "Reciprocal world model jointly models intent and realization via autoregressive reasoning, synchronized attention, and dual rollout distillation for full-duplex interaction.",
+    "wubu_tier": "B",
+    "wubu_hook": "Reference for dual-stream synchronized attention if WuBuBlock later gains paired encoder paths."
+  },
+  {
+    "id": "2610.06833",
+    "mechanism": "Looped LMs use learned depth priors and orthogonal input injection to stabilize recurrent states near fixed points, cutting memory and speeding training/RL.",
+    "wubu_tier": "S",
+    "wubu_hook": "Directly guides --loops K x_0 injection: orthogonal injection plus learned depth priors in WuBuBlock."
+  },
+  {
+    "id": "2611.18397",
+    "mechanism": "Generalist vision-language-action agent integrating perception, memory, and multi-step reasoning, trained via continued pretraining, sparse-thinking tuning, and multi-turn RL.",
+    "wubu_tier": "B",
+    "wubu_hook": "Reference memory/reasoning pipeline; sparse-thinking tuning echoes WuBu small-model inference efficiency goals."
+  },
+  {
+    "id": "2611.02857",
+    "mechanism": "Looped transformer iteratively refines multi-view geometry from its current state, supporting offline, incremental, relocalization, and streaming reconstruction without task-specific modules.",
+    "wubu_tier": "A",
+    "wubu_hook": "Evidence weight-tied iterative refinement works unsupervised; analogy for --loops K latent refinement."
+  },
+  {
+    "id": "2610.01257",
+    "mechanism": "Closed-loop LLM-agent simulation framework models evolving academic ecosystems to study research dynamics, peer-review burden, and funding inequality.",
+    "wubu_tier": "B",
+    "wubu_hook": "Off-catalog reference only; closed-loop agent simulation offers no direct WuBuBlock or C11 kernel transfer."
+  },
+  {
+    "id": "2611.04870",
+    "mechanism": "Action-conditioned multiview world model using progressive training, unified action representations, view-aware attention, and hierarchical memory for long-horizon robot simulation.",
+    "wubu_tier": "B",
+    "wubu_hook": "Hierarchical memory and progressive training hint at curriculum staging for wubu_daemon.sh replay mixing."
+  },
+  {
+    "id": "2612.08728",
+    "mechanism": "Channel-grouped decay gates raise linear-attention gate resolution per key channel while keeping chunkwise delta-rule attention matrices efficiently computable.",
+    "wubu_tier": "S",
+    "wubu_hook": "Per-channel decay gates map onto per-depth precision decay inside the Poincaré ball SSM state."
+  },
+  {
+    "id": "2611.07226",
+    "mechanism": "Looped transformer separately controls input strength, total update weight, and per-update allocation, beating standard and looped residual baselines with fewer parameters.",
+    "wubu_tier": "S",
+    "wubu_hook": "Motivates decoupled --loops K controls: x_0 strength, total update weight, per-loop allocation in WuBuBlock."
+  },
+  {
+    "id": "2612.05233",
+    "mechanism": "Stores task-specific bequests of retrieved images, generated questions, and model answers so a new base model retains skills without original data.",
+    "wubu_tier": "A",
+    "wubu_hook": "Suggests synthetic bequest replay records for wubu_daemon.sh so checkpoints retain skills without raw corpus."
+  },
+  {
+    "id": "2610.26825",
+    "mechanism": "Memory-native architecture embeds continuous memory directly into foundation model computation, improving long-context efficiency and agentic task performance.",
+    "wubu_tier": "A",
+    "wubu_hook": "Compare with the 2KB recurrent Poincaré ball state as continuous memory inside WuBuBlock."
+  },
+  {
+    "id": "2611.31977",
+    "mechanism": "Pretrained diffusion transformer distilled into weight-shared looped student supporting variable loop counts with depth-wise ODE solvers and loop guidance.",
+    "wubu_tier": "S",
+    "wubu_hook": "Supports variable --loops K inference and warm-start distillation from a larger WuBu run into a looped student."
+  },
+  {
+    "id": "2611.24576",
+    "mechanism": "New tokens skip initial loop passes and enter directly into final K<T passes, reducing decoding latency versus early exit in looped LMs.",
+    "wubu_tier": "S",
+    "wubu_hook": "Motivates per-token late-entry schedule on --loops K to cut C11 decode latency."
+  },
+  {
+    "id": "2610.19975",
+    "mechanism": "Looped MoE compresses first loop visit, reallocates saved compute to larger hidden dimensions, and separates attention parameters for lower loss.",
+    "wubu_tier": "A",
+    "wubu_hook": "Asymmetric compute per --loops K iteration could shrink loop-0 projection width in WuBuBlock to widen SwiGLU."
+  },
+  {
+    "id": "2611.13410",
+    "mechanism": "Low-bit quantized LLM agents recover much task success via closed-loop full-precision teacher guidance, then unassisted student training on corrected turns.",
+    "wubu_tier": "B",
+    "wubu_hook": "Closed-loop teacher steering could adapt quantized AVX2 test variants of WuBu kernels after weight rounding."
+  },
+  {
+    "id": "2612.02442",
+    "mechanism": "General-purpose agent harness giving models shell, memory, and meters while minimizing preset decisions outperforms other harnesses as models strengthen.",
+    "wubu_tier": "B",
+    "wubu_hook": "Philosophical alignment with minimal tool-driven harness design; no direct WuBuBlock or daemon transfer."
+  },
+  {
+    "id": "2611.12886",
+    "mechanism": "Two-stage post-training aligns visual agents' observation states via evidence-aware RL and observation-gated on-policy distillation, improving tool use.",
+    "wubu_tier": "B",
+    "wubu_hook": "Observation-gated distillation is distant; relevant only if WuBu adds tool-use or multimodal heads."
+  },
+  {
+    "id": "2610.29617",
+    "mechanism": "Co-designs a compact ternary-weight segmentation network with simplified hardware to achieve high accuracy and fast inference for edge medical imaging.",
+    "wubu_tier": "A",
+    "wubu_hook": "Ternary weight packing suggests bit-packed AVX2 SIMD WuBu weight kernels for CPU efficiency gains."
+  },
+  {
+    "id": "2611.05029",
+    "mechanism": "DRAP improves replay-free continual learning by adaptively reducing plasticity of critical components based on trajectory-amplification risk, retaining past behaviors.",
+    "wubu_tier": "A",
+    "wubu_hook": "Trajectory-risk plasticity gating could modulate per-layer curvature floors or --loops K updates during replay."
+  },
+  {
+    "id": "2610.25950",
+    "mechanism": "Benchmarks whether LLM agents actively discover hidden environmental rules and adapt to unannounced changes, showing models struggle to seek evidence.",
+    "wubu_tier": "B",
+    "wubu_hook": "Benchmark-only; useful for evaluating agentic exploration, not directly transferable to WuBu C11 kernels."
+  },
+  {
+    "id": "2611.09501",
+    "mechanism": "Introduces exponential moving average K-means with mini-batch updates and scaling laws linking decay rate and batch size to final clustering performance.",
+    "wubu_tier": "A",
+    "wubu_hook": "EMA mini-batch mean updates suggest cheaper running statistics for RMSNorm calibration or tokenizer data curation."
+  },
+  {
+    "id": "2610.12582",
+    "mechanism": "Elastic Latent Recurrence trains looped LMs matching non-recurrent accuracy at one loop and improving with extra loops via gated updates and mixed-depth training.",
+    "wubu_tier": "S",
+    "wubu_hook": "Mixed-depth training and gated updates directly inform --loops K curriculum and per-loop gating in WuBuBlock."
+  },
+  {
+    "id": "2612.20507",
+    "mechanism": "LoopServe schedules looped-LM serving at loop-step granularity, preserving exact per-step semantics across LoopLMs, depth modes, and step-indexed KV policies.",
+    "wubu_tier": "A",
+    "wubu_hook": "Step-granular scheduling informs batched --loops K serving and recurrent-state policy in wubu_daemon.sh."
+  },
+  {
+    "id": "2611.32067",
+    "mechanism": "LoopDVR converts pretrained dense visual recognition transformers into parameter-efficient looped networks by selectively reusing blocks with adapters.",
+    "wubu_tier": "A",
+    "wubu_hook": "Selective block reuse with lightweight adapters maps to weight-tied WuBuBlock shells with per-loop curvature modulation."
+  }
+]

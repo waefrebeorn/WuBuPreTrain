@@ -1,0 +1,152 @@
+[
+  {
+    "id": "2612.21874",
+    "mechanism": "Proposes a vector-bundle and mean-curvature-flow geometric framework for attention and transformers in smooth and discrete settings.",
+    "wubu_tier": "A",
+    "wubu_hook": "Informs manifold geometry for Poincare-ball SSM and Mobius contraction in src/wubu_v001.c."
+  },
+  {
+    "id": "2612.03368",
+    "mechanism": "A byte-level BPE tokenizer optimized for Devanagari reduces token counts but does not improve language-model quality; tokenizer training-data matching matters instead.",
+    "wubu_tier": "B",
+    "wubu_hook": "Supports keeping fixed UTF-8 byte vocabulary and Conv1d byte stem rather than script-specific BPE."
+  },
+  {
+    "id": "2610.22071",
+    "mechanism": "Shows UTF-8 boundary predictors have limited next-codepoint view, while UTF-16 exposes more bits for multilingual byte-boundary prediction.",
+    "wubu_tier": "B",
+    "wubu_hook": "Informs byte-boundary modeling around the Conv1d byte stem and UTF-8 byte tokenizer."
+  },
+  {
+    "id": "2611.31903",
+    "mechanism": "Under limited replay, old-instruction responses lack direct supervision; cross-instruction anchoring addresses a structured forgetting failure.",
+    "wubu_tier": "B",
+    "wubu_hook": "Suggests anchoring replay samples in wubu_daemon.sh to retain old-instruction responses under limited mixing."
+  },
+  {
+    "id": "2611.27077",
+    "mechanism": "AIMuon refines Muon's tentative spectral step using gradient-momentum residuals while retaining Muon's original momentum recursion.",
+    "wubu_tier": "S",
+    "wubu_hook": "Directly informs wubu_opt.c Muon-style optimizer with residual-corrected spectral updates."
+  },
+  {
+    "id": "2612.10927",
+    "mechanism": "Stale Muon momentum after data-mixture switches decays slowly and changes updates long after its input share shrinks.",
+    "wubu_tier": "S",
+    "wubu_hook": "Motivates momentum reset or decay in wubu_opt.c at wubu_daemon.sh replay-mixture boundaries."
+  },
+  {
+    "id": "2611.04449",
+    "mechanism": "Near-zero input embeddings in untied gated models cause gradient amplification and instability; GroupClip and GateFloor remedy this.",
+    "wubu_tier": "A",
+    "wubu_hook": "Adds GateFloor/GroupClip defenses around SwiGLU FFN and embedding updates in src/wubu_v001.c."
+  },
+  {
+    "id": "2610.37903",
+    "mechanism": "Metis-1.6 trains small efficient mixture-of-experts language models with limited data, achieving competitive math performance and Pareto-optimal efficiency.",
+    "wubu_tier": "B",
+    "wubu_hook": "Reference for data-limited small-model efficiency; MoE itself does not map directly to WuBuBlock."
+  },
+  {
+    "id": "2611.34575",
+    "mechanism": "Scaling medical multimodal LLM size mainly improves text capability, not multimodal perception, and reasoning does not close the visual gap.",
+    "wubu_tier": "B",
+    "wubu_hook": "Cautionary scaling reference for WuBu efficiency claims; prioritize byte-stem and SSM design over raw size."
+  },
+  {
+    "id": "2610.17953",
+    "mechanism": "Agent-Reflex trains interactive agents to reflect and recover from noisy tool feedback and corrections via skill discovery, SFT, and on-policy optimization.",
+    "wubu_tier": "B",
+    "wubu_hook": "Reference for noisy streaming curation and recovery behavior in wubu_daemon.sh, not core C11 architecture."
+  },
+  {
+    "id": "2610.10975",
+    "mechanism": "Introduces chained linear minimization oracles that unify composed matrix-normalization Muon variants and analyze when chains diverge.",
+    "wubu_tier": "A",
+    "wubu_hook": "Guides safer composition of matrix normalizations in wubu_opt.c Muon-style optimizer variants."
+  },
+  {
+    "id": "2611.22115",
+    "mechanism": "Presents Xing 4, extending TeleChat with coordinated architecture, Ascend training infrastructure, sparse activation, attention design, and speculative decoding.",
+    "wubu_tier": "B",
+    "wubu_hook": "Reference for depth-width and systems scaling trade-offs when tuning --loops K and WuBuBlock size."
+  },
+  {
+    "id": "2610.39301",
+    "mechanism": "Youtu-Parsing-Omni parses documents, images, audio, and video into structured records using shared weights, cross-modal fusion, and on-policy distillation.",
+    "wubu_tier": "B",
+    "wubu_hook": "Peripheral reference; no direct mapping to byte Conv1d stem or Poincare-ball SSM."
+  },
+  {
+    "id": "2610.19789",
+    "mechanism": "Benchmarks ten self-distillation methods against GRPO across agent tasks and sizes, finding limited gains, instability, and no reliable cost benefit.",
+    "wubu_tier": "B",
+    "wubu_hook": "Suggests validating any self-distillation or replay mixing gains empirically in wubu_daemon.sh."
+  },
+  {
+    "id": "2610.24960",
+    "mechanism": "CoworkEnv synthesizes executable coworker training environments using workflow-guided construction and programmatic validation for SFT and RL.",
+    "wubu_tier": "B",
+    "wubu_hook": "Reference for synthetic environment validation, not applicable to WuBuPreTrain's streaming linguistic daemon."
+  },
+  {
+    "id": "2611.39140",
+    "mechanism": "SpikeToken uses spiking-network dynamics to learn subword vocabularies and segment incoming bytes into tokens.",
+    "wubu_tier": "B",
+    "wubu_hook": "Alternative byte-to-token segmentation approach; WuBu retains universal byte vocabulary and Conv1d stem."
+  },
+  {
+    "id": "2610.30006",
+    "mechanism": "A sparse-autoencoder pipeline extracts interpretable linguistic features from neural AI-text detectors, improving accuracy and explainability.",
+    "wubu_tier": "B",
+    "wubu_hook": "Reference for auditing WuBu outputs; no direct C11 architecture or optimizer transfer."
+  },
+  {
+    "id": "2610.20603",
+    "mechanism": "CommerceGen-Studio generates commercial product images via iterative metadata distillation, layout optimization, and a specialized diffusion model.",
+    "wubu_tier": "B",
+    "wubu_hook": "Out of scope; no direct mapping to byte-level language modeling or WuBu C11 components."
+  },
+  {
+    "id": "2612.01125",
+    "mechanism": "Anchor4D animates meshes from monocular video with geodesic-aware attention, preserving topology and vertex correspondence without a skeleton.",
+    "wubu_tier": "B",
+    "wubu_hook": "Reference for geodesic attention; peripheral to Poincare-ball SSM and byte-level WuBuBlock."
+  },
+  {
+    "id": "2610.31623",
+    "mechanism": "F2G-Pose predicts category-level pose, metric size, and shape from RGB-D using dense features, DGCNN tokenization, and an MoE transformer.",
+    "wubu_tier": "B",
+    "wubu_hook": "Reference for MoE and tokenization only; no direct WuBuPreTrain C11 component mapping."
+  },
+  {
+    "id": "2610.10154",
+    "mechanism": "HySPE implements hyperbolic positional attention using damped dual shears, conformally symplectic contraction, and per-channel spectral decay.",
+    "wubu_tier": "A",
+    "wubu_hook": "Informs contraction and per-channel decay schedules for Poincare-ball SSM and Mobius updates in wubu_v001.c."
+  },
+  {
+    "id": "2610.12307",
+    "mechanism": "BudgetPix adaptively allocates tokenization compute based on visual complexity, enabling diffusion across variable token counts.",
+    "wubu_tier": "B",
+    "wubu_hook": "Adaptive-compute idea could inspire dynamic byte-stem resolution, but diffusion-specific mapping is weak."
+  },
+  {
+    "id": "2610.02201",
+    "mechanism": "SILSA uses sliding-window slice latents and slice-level topology supervision to reduce tokens and computation in 3D generation.",
+    "wubu_tier": "B",
+    "wubu_hook": "Sliding-window latents offer a loose analogy to Conv1d stem context, not a direct WuBu transfer."
+  },
+  {
+    "id": "2610.21143",
+    "mechanism": "CoSTA decouples generation and synthesis token spaces to accelerate spoken dialogue models while preserving quality and compatibility.",
+    "wubu_tier": "B",
+    "wubu_hook": "Reference for decoupled token spaces; WuBu uses a single universal byte vocabulary."
+  },
+  {
+    "id": "2610.08448",
+    "mechanism": "Strict token alignment in cross-tokenizer on-policy distillation outperforms broader supervision by avoiding weak or conflicting gradient signals.",
+    "wubu_tier": "B",
+    "wubu_hook": "Supports strict per-byte supervision if WuBu distills from subword-tokenized teacher models."
+  }
+]

@@ -23,15 +23,15 @@
 #include <stdio.h>
 
 #define WUBU_V001_MAGIC      "WUBU0001"
-#define WUBU_V001_VERSION    2u
 #define WUBU_V001_CONV_K     4u
 #define WUBU_V001_VOCAB      256u
 #define WUBU_V001_MAX_LAYERS 16u
+#define WUBU_V001_MAX_LOOPS  8u
 
 typedef enum {
     WUBU_SCALE_TINY    = 0,  /* 2L, d=64,  H=8,  ff=128, ctx=64  (~107K params) */
     WUBU_SCALE_BASE    = 1,  /* 4L, d=128, H=16, ff=256, ctx=128 (~657K params, v0.01 default) */
-    WUBU_SCALE_CLUSTER = 2   /* 8L, d=256, H=32, ff=512, ctx=256 (~4.33M params, v0.02 cluster) */
+    WUBU_SCALE_CLUSTER = 2   /* 8L, d=256, H=32, ff=512, ctx=256 (~4.33M params, v0.01 cluster) */
 } WuBuScalePreset;
 
 typedef struct {
@@ -42,6 +42,13 @@ typedef struct {
     uint32_t vocab_size;
     uint32_t ctx_len;
     uint32_t euclidean_mode; /* 0 = WuBu Nested Poincare (default), 1 = matched Euclidean baseline */
+    uint32_t n_loops;           /* 0 or 1 means a single loop pass (CLI --loops) */
+    float    loop_alpha;        /* scaled x_0 input injection weight (default 0.25, CLI --loop-alpha) */
+    float    contrastive_gamma; /* mid-loop contrastive decoding strength (0 disables, CLI --contrastive-loop) */
+    float    lambda_conf;       /* conformal-volume interior regularizer (default 0.005, CLI --lambda-conf) */
+    float    tangent_beta;      /* curvature-scaled tangent lift beta (default 0.55, CLI --tangent-beta) */
+    float    c_min_base;        /* base curvature floor c_min_0 (default 0.05, CLI --c-min-base) */
+    float    c_min_ratio;       /* per-shell curvature floor ratio (default phi, CLI --c-min-ratio) */
 } WuBuV001Config;
 
 typedef struct {
@@ -92,6 +99,7 @@ typedef struct {
     uint64_t seed;
     bool   save_opt_state;
     bool   live_probes;       /* emit live probe completions during eval ticks */
+    bool   stoch_loops;       /* sample loop depth uniformly in 1..max_k per step */
     const char *save_path;
 } WuBuV001TrainConfig;
 
@@ -127,6 +135,7 @@ typedef struct {
     float         *h_state;
     float         *conv_state;
     float         *scratch;
+    size_t         n_state_slots;
 } WuBuV001State;
 
 WuBuV001Config wubu_v001_preset(WuBuScalePreset preset);
@@ -140,6 +149,20 @@ double wubu_v001_seq_forward_backward(const WuBuV001Model *m,
                                       size_t seq_len,
                                       double *grad_accum,
                                       double *out_max_ball_norm2);
+
+double wubu_v001_seq_forward_backward_loops(const WuBuV001Model *m,
+                                            const uint8_t *tokens,
+                                            size_t seq_len,
+                                            uint32_t active_loops,
+                                            double *grad_accum,
+                                            double *out_max_ball_norm2);
+
+/* Analytic final-position logits for a sequence (used for parity checks). */
+int wubu_v001_seq_logits(const WuBuV001Model *m,
+                         const uint8_t *tokens,
+                         size_t seq_len,
+                         uint32_t active_loops,
+                         float *out_logits_256);
 
 int wubu_v001_eval_bytes(const WuBuV001Model *m,
                          const uint8_t *data,

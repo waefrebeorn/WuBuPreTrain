@@ -23,7 +23,7 @@ import urllib.request
 def fetch_json_with_backoff(url: str, max_retries: int = 6, timeout: int = 25) -> dict:
     last_exc = None
     for attempt in range(max_retries):
-        req = urllib.request.Request(url, headers={"User-Agent": "WuBuPreTrain-v0.02/1.0"})
+        req = urllib.request.Request(url, headers={"User-Agent": "WuBuPreTrain-v0.01/1.0"})
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))

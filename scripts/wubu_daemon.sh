@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Hot-modifiable, zero-token continuous recursive pretraining & telemetry daemon for WuBu v0.02.
+# Hot-modifiable, zero-token continuous recursive pretraining & telemetry daemon for WuBu v0.01.
 # Re-reads checkpoints/loop_config.json every cycle, auto-rebuilds wubu_v001_fast when C11 sources change,
 # mixes live HF Parquet streaming with local 4-domain replay, and protects checkpoints/wubu_v0.01.best.wubu.
 set -euo pipefail
@@ -61,7 +61,12 @@ if os.path.exists(cfg_path):
         pass
 ds_list = cfg.get("datasets") or [{"dataset": "HuggingFaceFW/fineweb-edu", "config": "sample-10BT", "split": "train", "field": "text"}]
 ds = ds_list[(cycle - 1) % len(ds_list)]
-print(f"{cfg['chunk_steps']}|{cfg['batch']}|{cfg['workers']}|{cfg['lr']}|{cfg['max_bytes']}|{cfg['row_stride']}|{cfg['sleep_sec']}|{cfg.get('replay_ratio', 0.50)}|{ds['dataset']}|{ds['config']}|{ds['split']}|{ds['field']}")
+extra = []
+for k, flag in [("loops", "--loops"), ("loop_alpha", "--loop-alpha"), ("lambda_conf", "--lambda-conf"), ("tangent_beta", "--tangent-beta"), ("c_min_base", "--c-min-base"), ("c_min_ratio", "--c-min-ratio")]:
+    if k in cfg and cfg[k] is not None:
+        extra.append(f"{flag} {cfg[k]}")
+extra_flags = " ".join(extra)
+print(f"{cfg['chunk_steps']}|{cfg['batch']}|{cfg['workers']}|{cfg['lr']}|{cfg['max_bytes']}|{cfg['row_stride']}|{cfg['sleep_sec']}|{cfg.get('replay_ratio', 0.50)}|{ds['dataset']}|{ds['config']}|{ds['split']}|{ds['field']}|{extra_flags}")
 PYEOF
 }
 
@@ -196,11 +201,11 @@ while true; do
     continue
   fi
 
-  IFS='|' read -r CHUNK_STEPS BATCH WORKERS LR MAX_BYTES ROW_STRIDE SLEEP_BETWEEN REPLAY_RATIO DS_NAME DS_CFG DS_SPLIT DS_FIELD <<< "$(read_cfg "$cycle")"
+  IFS='|' read -r CHUNK_STEPS BATCH WORKERS LR MAX_BYTES ROW_STRIDE SLEEP_BETWEEN REPLAY_RATIO DS_NAME DS_CFG DS_SPLIT DS_FIELD EXTRA_FLAGS <<< "$(read_cfg "$cycle")"
   offset=$(get_offset)
   write_sitrep_and_protect_best "training" "" "" "$cycle" "$offset" "$DS_NAME" "$REPLAY_RATIO" "streaming $DS_NAME + ${REPLAY_RATIO} replay ($CHUNK_STEPS steps, lr=$LR, offset=$offset)"
 
-  if python3 "$REPO_DIR/scripts/stream_parquet.py"        --dataset "$DS_NAME" --config "$DS_CFG" --split "$DS_SPLIT" --field "$DS_FIELD"        --offset "$offset" --max-bytes "$MAX_BYTES"        --replay-file "$REPLAY_FILE" --replay-ratio "$REPLAY_RATIO" 2>>"$DAEMON_LOG" |      "$REPO_DIR/wubu_v001_fast" --stream-stdin --resume "$CKPT" --save "$CKPT" --save-opt        --steps "$CHUNK_STEPS" --batch "$BATCH" --workers "$WORKERS" --lr "$LR" >>"$DAEMON_LOG" 2>&1; then
+  if python3 "$REPO_DIR/scripts/stream_parquet.py"        --dataset "$DS_NAME" --config "$DS_CFG" --split "$DS_SPLIT" --field "$DS_FIELD"        --offset "$offset" --max-bytes "$MAX_BYTES"        --replay-file "$REPLAY_FILE" --replay-ratio "$REPLAY_RATIO" 2>>"$DAEMON_LOG" |      "$REPO_DIR/wubu_v001_fast" --stream-stdin --resume "$CKPT" --save "$CKPT" --save-opt        --steps "$CHUNK_STEPS" --batch "$BATCH" --workers "$WORKERS" --lr "$LR" $EXTRA_FLAGS >>"$DAEMON_LOG" 2>&1; then
     next_offset=$((offset + ROW_STRIDE))
     eval_out=$("$REPO_DIR/wubu_v001_fast" --eval "$CKPT" --val "$VAL_FILE" 2>&1 || true)
     fw_eval_out=""

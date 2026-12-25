@@ -490,9 +490,9 @@ static void test_v001_base_model(void)
     double max_bn2 = 0.0;
     double base_loss = wubu_v001_seq_forward_backward(&m, (const uint8_t *)sample, slen, grad, &max_bn2);
     CHECK(base_loss > 0.0 && isfinite(base_loss), "v0.01 forward loss finite: %.4f", base_loss);
-    CHECK(max_bn2 >= 0.0 && max_bn2 < 0.80, "v0.02 Poincare ball interior closure bn2=%.6f < 0.80", max_bn2);
+    CHECK(max_bn2 >= 0.0 && max_bn2 < 0.80, "v0.01 Poincare ball interior closure bn2=%.6f < 0.80", max_bn2);
     CHECK(wubu_v001_layer_curvature(&m, 1) > wubu_v001_layer_curvature(&m, 0) * 1.5,
-          "v0.02 golden-ratio per-shell curvature floors (c0=%.4f < c1=%.4f)",
+          "v0.01 golden-ratio per-shell curvature floors (c0=%.4f < c1=%.4f)",
           wubu_v001_layer_curvature(&m, 0), wubu_v001_layer_curvature(&m, 1));
 
     /* Central finite-difference check across diverse parameter groups including conv_w, conv_b, and curvature alpha_c */
@@ -596,6 +596,503 @@ static void test_v001_base_model(void)
     wubu_v001_free(&m2);
 }
 
+static double fd_directional_rel_err(WuBuV001Model *m,
+                                     const uint8_t *toks,
+                                     size_t T,
+                                     uint32_t K,
+                                     const size_t *indices,
+                                     size_t n_idx,
+                                     double eps)
+{
+    double *grad = (double *)calloc(m->n_params, sizeof(double));
+    double bn2 = 0.0;
+    wubu_v001_seq_forward_backward_loops(m, toks, T, K, grad, &bn2);
+
+    double *dir  = (double *)malloc(n_idx * sizeof(double));
+    float  *orig = (float  *)malloc(n_idx * sizeof(float));
+    double an = 0.0;
+    for (size_t k = 0; k < n_idx; k++) {
+        size_t idx = indices[k];
+        orig[k] = m->params[idx];
+        double d = (grad[idx] >= 0.0) ? 1.0 : -1.0;
+        float p_plus  = (float)((double)orig[k] + eps * d);
+        float p_minus = (float)((double)orig[k] - eps * d);
+        dir[k] = d;
+        an += grad[idx] * (((double)p_plus - (double)p_minus) / (2.0 * eps));
+    }
+
+    for (size_t k = 0; k < n_idx; k++) {
+        m->params[indices[k]] = (float)((double)orig[k] + eps * dir[k]);
+    }
+    double lp = wubu_v001_seq_forward_backward_loops(m, toks, T, K, NULL, NULL);
+
+    for (size_t k = 0; k < n_idx; k++) {
+        m->params[indices[k]] = (float)((double)orig[k] - eps * dir[k]);
+    }
+    double lm = wubu_v001_seq_forward_backward_loops(m, toks, T, K, NULL, NULL);
+
+    for (size_t k = 0; k < n_idx; k++) m->params[indices[k]] = orig[k];
+    free(orig);
+    free(dir);
+    free(grad);
+
+    double fd = (lp - lm) / (2.0 * eps);
+    return fabs(fd - an) / (fabs(fd) + fabs(an) + 1e-12);
+}
+
+static void test_wubu_v001_looped_atomic(void)
+{
+    printf("\n=== WuBu v0.01: Looped Atomic WuBu (BPTT FD + Parity + Ckpt + Stoch + LoopCD) ===\n");
+
+    const char *sample = "ROMEO: O true hyperbolic WuBu nesting! Plato's Key loops atomic shells.";
+    const uint8_t *toks = (const uint8_t *)sample;
+
+    /* (a) Central finite-difference gradient check on 4-layer model (prelude + looped core + coda) for K=2 and K=3 */
+    WuBuV001Config cfg4;
+    memset(&cfg4, 0, sizeof(cfg4));
+    cfg4.n_layers   = 4u;
+    cfg4.d_model    = 16u;
+    cfg4.n_heads    = 4u;
+    cfg4.d_ff       = 32u;
+    cfg4.vocab_size = 256u;
+    cfg4.ctx_len    = 8u;
+    cfg4.n_loops    = 2u;
+    cfg4.loop_alpha = 0.25f;
+
+    WuBuV001Model m4;
+    CHECK(wubu_v001_init(&m4, &cfg4, 12345ULL) == 0, "v0.01 looped 4L model init");
+
+    /* Verify exact same parameter count regardless of n_loops */
+    WuBuV001Config cfg4_k1 = cfg4; cfg4_k1.n_loops = 1u;
+    WuBuV001Config cfg4_k3 = cfg4; cfg4_k3.n_loops = 3u;
+    CHECK(wubu_v001_count_params(&cfg4_k1) == wubu_v001_count_params(&cfg4) &&
+          wubu_v001_count_params(&cfg4_k1) == wubu_v001_count_params(&cfg4_k3),
+          "v0.01 looped zero extra weight params across loops=1/2/3 (%zu)", m4.n_params);
+
+    /* Collect all indices covering emb, prelude (L0), core (L1, L2 including alpha_c/w_in/w_decay/w_out/w_gate/ln1), coda (L3), ln_f, lm_w */
+    size_t *all_idx = (size_t *)malloc(m4.n_params * sizeof(size_t));
+    for (size_t i = 0; i < m4.n_params; i++) all_idx[i] = i;
+
+    double rel_k2 = fd_directional_rel_err(&m4, toks, 4u, 2u, all_idx, m4.n_params, 2e-5);
+    double rel_k3 = fd_directional_rel_err(&m4, toks, 4u, 3u, all_idx, m4.n_params, 2e-5);
+    CHECK(rel_k2 < 1e-4, "v0.01 looped 4L --loops 2 full-model FD grad check rel_err=%.2e (< 1e-4)", rel_k2);
+    CHECK(rel_k3 < 1e-4, "v0.01 looped 4L --loops 3 full-model FD grad check rel_err=%.2e (< 1e-4)", rel_k3);
+
+    /* Also check looped core layers (L1 & L2) + alpha_c specifically */
+    size_t core_start = m4.off_layers + 1u * m4.layer_stride;
+    size_t core_count = 2u * m4.layer_stride;
+    double rel_core_k2 = fd_directional_rel_err(&m4, toks, 4u, 2u, all_idx + core_start, core_count, 2e-5);
+    double rel_core_k3 = fd_directional_rel_err(&m4, toks, 4u, 3u, all_idx + core_start, core_count, 2e-5);
+    CHECK(rel_core_k2 < 1e-4, "v0.01 looped 4L --loops 2 core (L1+L2) FD grad rel_err=%.2e (< 1e-4)", rel_core_k2);
+    CHECK(rel_core_k3 < 1e-4, "v0.01 looped 4L --loops 3 core (L1+L2) FD grad rel_err=%.2e (< 1e-4)", rel_core_k3);
+
+    /* Check prelude (L0) specifically to verify x_prelude injection backward pass */
+    size_t pre_start = m4.off_layers;
+    double rel_pre_k2 = fd_directional_rel_err(&m4, toks, 4u, 2u, all_idx + pre_start, m4.layer_stride, 2e-5);
+    double rel_pre_k3 = fd_directional_rel_err(&m4, toks, 4u, 3u, all_idx + pre_start, m4.layer_stride, 2e-5);
+    CHECK(rel_pre_k2 < 1e-4, "v0.01 looped 4L --loops 2 prelude (L0 + x_inj) FD grad rel_err=%.2e (< 1e-4)", rel_pre_k2);
+    CHECK(rel_pre_k3 < 1e-4, "v0.01 looped 4L --loops 3 prelude (L0 + x_inj) FD grad rel_err=%.2e (< 1e-4)", rel_pre_k3);
+    /* Verify configurable non-default loop_alpha (0.40f) exact FD grad */
+    m4.cfg.loop_alpha = 0.40f;
+    double rel_alpha_custom = fd_directional_rel_err(&m4, toks, 4u, 2u, all_idx, m4.n_params, 2e-5);
+    CHECK(rel_alpha_custom < 1e-4, "v0.01 looped 4L custom loop_alpha=0.40 FD grad rel_err=%.2e (< 1e-4)", rel_alpha_custom);
+    m4.cfg.loop_alpha = 0.25f;
+    free(all_idx);
+
+    /* 2-layer model (L <= 2 path: all layers loop, x_prelude = emb) */
+    WuBuV001Config cfg2 = cfg4;
+    cfg2.n_layers = 2u;
+    WuBuV001Model m2;
+    CHECK(wubu_v001_init(&m2, &cfg2, 54321ULL) == 0, "v0.01 looped 2L model init");
+    size_t *idx2 = (size_t *)malloc(m2.n_params * sizeof(size_t));
+    for (size_t i = 0; i < m2.n_params; i++) idx2[i] = i;
+    double rel_2l_k2 = fd_directional_rel_err(&m2, toks, 4u, 2u, idx2, m2.n_params, 2e-5);
+    CHECK(rel_2l_k2 < 1e-4, "v0.01 looped 2L --loops 2 full-model FD grad rel_err=%.2e (< 1e-4)", rel_2l_k2);
+    free(idx2);
+
+    /* (b) Recurrent step_token vs sequence forward logit parity (< 1e-5) for K=1, 2, 3 */
+    const size_t T_par = 8u;
+    for (uint32_t K = 1u; K <= 3u; K++) {
+        m4.cfg.n_loops = K;
+        m4.cfg.contrastive_gamma = 0.0f;
+        float seq_logits[256], step_logits[256];
+        CHECK(wubu_v001_seq_logits(&m4, toks, T_par, K, seq_logits) == 0, "v0.01 looped 4L seq_logits K=%u", K);
+
+        WuBuV001State st;
+        CHECK(wubu_v001_state_init(&st, &m4.cfg) == 0, "v0.01 looped 4L state_init K=%u", K);
+        for (size_t t = 0; t < T_par; t++) {
+            wubu_v001_step_token(&m4, &st, toks[t], step_logits);
+        }
+        double max_diff = 0.0;
+        for (int v = 0; v < 256; v++) {
+            double d = fabs((double)seq_logits[v] - (double)step_logits[v]);
+            if (d > max_diff) max_diff = d;
+        }
+        CHECK(max_diff < 1e-5, "v0.01 looped 4L K=%u recurrent vs seq logit max_diff=%.2e (< 1e-5)", K, max_diff);
+        wubu_v001_state_free(&st);
+    }
+
+    /* Also check 2L parity at K=2 */
+    {
+        m2.cfg.n_loops = 2u;
+        m2.cfg.contrastive_gamma = 0.0f;
+        float seq_logits[256], step_logits[256];
+        CHECK(wubu_v001_seq_logits(&m2, toks, T_par, 2u, seq_logits) == 0, "v0.01 looped 2L seq_logits K=2");
+        WuBuV001State st;
+        CHECK(wubu_v001_state_init(&st, &m2.cfg) == 0, "v0.01 looped 2L state_init K=2");
+        for (size_t t = 0; t < T_par; t++) wubu_v001_step_token(&m2, &st, toks[t], step_logits);
+        double max_diff = 0.0;
+        for (int v = 0; v < 256; v++) {
+            double d = fabs((double)seq_logits[v] - (double)step_logits[v]);
+            if (d > max_diff) max_diff = d;
+        }
+        CHECK(max_diff < 1e-5, "v0.01 looped 2L K=2 recurrent vs seq logit max_diff=%.2e (< 1e-5)", max_diff);
+        wubu_v001_state_free(&st);
+    }
+
+    /* (c) 100% Checkpoint compatibility: save with K=1, load, run with K=2 and K=3 */
+    const char *ckpt_path = "/tmp/test_wubu_v001_looped_ckpt.wubu";
+    m4.cfg.n_loops = 1u;
+    CHECK(wubu_v001_save(&m4, ckpt_path, false) == 0, "v0.01 looped save K=1 checkpoint");
+    WuBuV001Model m4_loaded;
+    CHECK(wubu_v001_load(&m4_loaded, ckpt_path) == 0, "v0.01 looped load checkpoint");
+    CHECK(m4_loaded.n_params == m4.n_params && m4_loaded.cfg.n_loops == 1u,
+          "v0.01 looped loaded checkpoint params=%zu n_loops=%u", m4_loaded.n_params, m4_loaded.cfg.n_loops);
+    m4_loaded.cfg.n_loops = 2u;
+    WuBuV001EvalStats ev2, ev3;
+    CHECK(wubu_v001_eval_bytes(&m4_loaded, toks, strlen(sample), 4, &ev2) == 0 &&
+          isfinite(ev2.bpc) && ev2.max_ball_norm2 < 1.0,
+          "v0.01 looped loaded ckpt eval at K=2: bpc=%.4f bn2=%.5f", ev2.bpc, ev2.max_ball_norm2);
+    m4_loaded.cfg.n_loops = 3u;
+    CHECK(wubu_v001_eval_bytes(&m4_loaded, toks, strlen(sample), 4, &ev3) == 0 &&
+          isfinite(ev3.bpc) && ev3.max_ball_norm2 < 1.0,
+          "v0.01 looped loaded ckpt eval at K=3: bpc=%.4f bn2=%.5f", ev3.bpc, ev3.max_ball_norm2);
+    remove(ckpt_path);
+
+    /* (d) Stochastic loop-depth training (--stoch-loops) + Contrastive Mid-Loop Decoding (gamma=0.3) */
+    uint8_t corpus[1024];
+    size_t slen = strlen(sample);
+    for (size_t i = 0; i < sizeof(corpus); i++) corpus[i] = (uint8_t)sample[i % slen];
+
+    m4_loaded.cfg.n_loops = 3u;
+    m4_loaded.cfg.contrastive_gamma = 0.0f;
+    WuBuV001TrainConfig tc;
+    memset(&tc, 0, sizeof(tc));
+    tc.steps = 6; tc.batch_size = 2; tc.num_workers = 2;
+    tc.lr_max = 3e-3; tc.lr_min = 3e-4; tc.warmup_steps = 1;
+    tc.grad_clip = 1.0; tc.hclip_riem = 2.0; tc.seed = 99ULL;
+    tc.stoch_loops = true;
+    WuBuV001TrainStats tr_st;
+    CHECK(wubu_v001_train(&m4_loaded, corpus, sizeof(corpus), corpus, 256u, &tc, &tr_st) == 0 &&
+          tr_st.steps_done == 6 && isfinite(tr_st.final_val_bpc) && tr_st.max_ball_norm2 < 1.0,
+          "v0.01 looped stoch-loops training ran cleanly (val_bpc=%.4f bn2=%.5f)",
+          tr_st.final_val_bpc, tr_st.max_ball_norm2);
+
+    /* Contrastive mid-loop decoding: logits must be finite and distinct from gamma=0 */
+    float logits_base[256], logits_cd[256];
+    WuBuV001State st_base, st_cd;
+    m4_loaded.cfg.n_loops = 2u;
+    m4_loaded.cfg.contrastive_gamma = 0.0f;
+    CHECK(wubu_v001_state_init(&st_base, &m4_loaded.cfg) == 0, "v0.01 looped state_init base");
+    for (size_t t = 0; t < 6u; t++) wubu_v001_step_token(&m4_loaded, &st_base, toks[t], logits_base);
+
+    m4_loaded.cfg.contrastive_gamma = 0.3f;
+    CHECK(wubu_v001_state_init(&st_cd, &m4_loaded.cfg) == 0, "v0.01 looped state_init cd");
+    for (size_t t = 0; t < 6u; t++) wubu_v001_step_token(&m4_loaded, &st_cd, toks[t], logits_cd);
+
+    bool all_fin = true;
+    double cd_diff = 0.0;
+    for (int v = 0; v < 256; v++) {
+        if (!isfinite(logits_cd[v])) all_fin = false;
+        double d = fabs((double)logits_cd[v] - (double)logits_base[v]);
+        if (d > cd_diff) cd_diff = d;
+    }
+    CHECK(all_fin && cd_diff > 1e-4, "v0.01 looped contrastive mid-loop decoding finite & distinct (max_diff=%.4f)", cd_diff);
+
+    char gen_buf[128];
+    double tps = 0.0;
+    CHECK(wubu_v001_generate(&m4_loaded, "ROMEO:", 24, 0.7, 0.9, 42ULL, gen_buf, sizeof(gen_buf), &tps) == 0 &&
+          strlen(gen_buf) > 6u && tps > 0.0,
+          "v0.01 looped generate with --loops 2 --contrastive-loop 0.3 (%.1f tok/s)", tps);
+
+    wubu_v001_state_free(&st_base);
+    wubu_v001_state_free(&st_cd);
+    wubu_v001_free(&m4_loaded);
+    wubu_v001_free(&m2);
+    wubu_v001_free(&m4);
+}
+
+
+static uint64_t test_fnv1a_update(uint64_t h, const void *data, size_t len)
+{
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static void test_v001_configurable_and_selfdesc_ckpt(void)
+{
+    printf("[Test 9] WuBu v0.01 Configurable Manifold Constants & Self-Describing .wubu Warm-Start\n");
+
+    const uint8_t toks[20] = "ROMEO: O speak again";
+
+    /* (a) Configurable manifold constants: c_min_base, c_min_ratio, tangent_beta, lambda_conf */
+    WuBuV001Config cfg = wubu_v001_preset(WUBU_SCALE_TINY);
+    cfg.n_layers          = 2;
+    cfg.d_model           = 32;
+    cfg.n_heads           = 4;
+    cfg.d_ff              = 64;
+    cfg.ctx_len           = 32;
+    cfg.n_loops           = 2u;
+    cfg.loop_alpha        = 0.35f;
+    cfg.contrastive_gamma = 0.15f;
+    cfg.lambda_conf       = 0.012f;
+    cfg.tangent_beta      = 0.42f;
+    cfg.c_min_base        = 0.03f;
+    cfg.c_min_ratio       = 1.5f;
+
+    WuBuV001Model m;
+    CHECK(wubu_v001_init(&m, &cfg, 777ULL) == 0, "v0.01 configurable init");
+    double c0 = wubu_v001_layer_curvature(&m, 0);
+    double c1 = wubu_v001_layer_curvature(&m, 1);
+    CHECK(c0 > 0.03 && c1 > 0.045 && c1 > c0,
+          "v0.01 configurable curvature floors applied (c0=%.4f, c1=%.4f)", c0, c1);
+
+    /* Changing tangent_beta changes logits */
+    float logits_a[256], logits_b[256];
+    CHECK(wubu_v001_seq_logits(&m, toks, 16u, 1u, logits_a) == 0, "v0.01 seq_logits beta=0.42");
+    m.cfg.tangent_beta = 0.90f;
+    CHECK(wubu_v001_seq_logits(&m, toks, 16u, 1u, logits_b) == 0, "v0.01 seq_logits beta=0.90");
+    double beta_diff = 0.0;
+    for (int v = 0; v < 256; v++) {
+        double d = fabs((double)logits_a[v] - (double)logits_b[v]);
+        if (d > beta_diff) beta_diff = d;
+    }
+    CHECK(beta_diff > 1e-5, "v0.01 configurable tangent_beta affects forward logits (diff=%.6f)", beta_diff);
+    m.cfg.tangent_beta = 0.42f;
+
+    /* Changing lambda_conf changes conformal loss */
+    double bn2_0 = 0.0, bn2_1 = 0.0;
+    m.cfg.lambda_conf = 0.0f;
+    double loss_l0 = wubu_v001_seq_forward_backward(&m, toks, 16u, NULL, &bn2_0);
+    m.cfg.lambda_conf = 0.05f;
+    double loss_l1 = wubu_v001_seq_forward_backward(&m, toks, 16u, NULL, &bn2_1);
+    CHECK(loss_l1 > loss_l0 + 1e-6, "v0.01 configurable lambda_conf increases conformal loss (%.6f -> %.6f)", loss_l0, loss_l1);
+    m.cfg.lambda_conf = 0.012f;
+
+    /* Central FD gradient check with non-default manifold & loop config */
+    double *grad = (double *)calloc(m.n_params, sizeof(double));
+    CHECK(grad != NULL, "v0.01 configurable grad alloc");
+    double loss_c = wubu_v001_seq_forward_backward(&m, toks, 12u, grad, &bn2_0);
+    CHECK(isfinite(loss_c) && loss_c > 0.0, "v0.01 configurable forward/backward finite (%.4f)", loss_c);
+
+    size_t probe[5] = {
+        m.off_layers + m.lo_conv_w + 1u,
+        m.off_layers + m.lo_w_in + 3u,
+        m.off_layers + m.lo_alpha_c,
+        m.off_layers + m.layer_stride + m.lo_w_out + 2u,
+        m.off_lm_w + (size_t)'R' * cfg.d_model + 1u
+    };
+    double max_rel = 0.0;
+    const float eps = 2e-3f;
+    for (int k = 0; k < 5; k++) {
+        size_t idx = probe[k];
+        float orig = m.params[idx];
+        m.params[idx] = orig + eps;
+        double lp = wubu_v001_seq_forward_backward(&m, toks, 12u, NULL, NULL);
+        m.params[idx] = orig - eps;
+        double lm = wubu_v001_seq_forward_backward(&m, toks, 12u, NULL, NULL);
+        m.params[idx] = orig;
+        double fd = (lp - lm) / (2.0 * (double)eps);
+        double an = grad[idx];
+        double denom = fabs(fd) + fabs(an) + 1e-6;
+        double rel = fabs(fd - an) / denom;
+        if (rel > max_rel) max_rel = rel;
+    }
+    CHECK(max_rel < 2e-2, "v0.01 configurable manifold+loop FD grad check (max_rel=%.6f)", max_rel);
+    free(grad);
+
+    /* (b) Full self-describing .wubu round-trip with optimizer state */
+    m.opt_m = (float *)calloc(m.n_params, sizeof(float));
+    m.opt_v = (float *)calloc(m.n_params, sizeof(float));
+    for (size_t i = 0; i < m.n_params; i++) {
+        m.opt_m[i] = (float)((double)(i % 17u) * 1e-4);
+        m.opt_v[i] = (float)((double)(i % 13u) * 1e-5 + 1e-6);
+    }
+    m.step = 123ULL;
+    m.tokens_seen = 45678ULL;
+    m.best_val_bpc = 1.8765;
+    m.last_train_loss = 1.2345;
+
+    const char *full_path = "/tmp/test_wubu_selfdesc.wubu";
+    CHECK(wubu_v001_save(&m, full_path, true) == 0, "v0.01 self-describing save with opt state");
+
+    WuBuV001Model m_rt;
+    CHECK(wubu_v001_load(&m_rt, full_path) == 0, "v0.01 self-describing full round-trip load");
+    CHECK(m_rt.cfg.n_loops == 2u &&
+          fabsf(m_rt.cfg.loop_alpha - 0.35f) < 1e-7f &&
+          fabsf(m_rt.cfg.contrastive_gamma - 0.15f) < 1e-7f &&
+          fabsf(m_rt.cfg.lambda_conf - 0.012f) < 1e-7f &&
+          fabsf(m_rt.cfg.tangent_beta - 0.42f) < 1e-7f &&
+          fabsf(m_rt.cfg.c_min_base - 0.03f) < 1e-7f &&
+          fabsf(m_rt.cfg.c_min_ratio - 1.5f) < 1e-7f,
+          "v0.01 self-describing KV metadata round-trip exact");
+    CHECK(m_rt.step == 123ULL && m_rt.tokens_seen == 45678ULL &&
+          fabs(m_rt.best_val_bpc - 1.8765) < 1e-9,
+          "v0.01 self-describing header stats round-trip exact");
+
+    bool weights_exact = (memcmp(m.params, m_rt.params, m.n_params * sizeof(float)) == 0);
+    bool opt_exact = (m_rt.opt_m != NULL && m_rt.opt_v != NULL &&
+                      memcmp(m.opt_m, m_rt.opt_m, m.n_params * sizeof(float)) == 0 &&
+                      memcmp(m.opt_v, m_rt.opt_v, m.n_params * sizeof(float)) == 0);
+    CHECK(weights_exact && opt_exact, "v0.01 self-describing named tensors & opt state bit-exact");
+
+    /* (c) Warm-start partial load: inject unknown KVs, drop L0.conv_w, add unknown extra tensor */
+    FILE *fin = fopen(full_path, "rb");
+    CHECK(fin != NULL, "v0.01 open saved .wubu for partial-load mutation");
+    fseek(fin, 0, SEEK_END);
+    long fsz = ftell(fin);
+    rewind(fin);
+    uint8_t *raw = (uint8_t *)malloc((size_t)fsz);
+    CHECK(raw != NULL && fread(raw, 1, (size_t)fsz, fin) == (size_t)fsz, "v0.01 read saved .wubu");
+    fclose(fin);
+
+    typedef struct {
+        char     magic[8];
+        uint32_t n_kv;
+        uint32_t n_tensors;
+        uint64_t step;
+        uint64_t tokens_seen;
+        double   best_val_bpc;
+        double   last_train_loss;
+        uint64_t fnv1a_checksum;
+    } TestCkptHdr;
+
+    TestCkptHdr hdr;
+    memcpy(&hdr, raw, sizeof(hdr));
+    const uint8_t *in_p = raw + sizeof(hdr);
+    size_t in_len = (size_t)fsz - sizeof(hdr);
+
+    /* Build mutated payload: original KVs + 2 unknown KVs + original tensors minus L0.conv_w + 1 unknown tensor */
+    size_t out_cap = in_len + 4096u;
+    uint8_t *out_p = (uint8_t *)malloc(out_cap);
+    size_t out_len = 0u;
+    size_t pos = 0u;
+
+    /* Copy existing KVs */
+    for (uint32_t i = 0; i < hdr.n_kv; i++) {
+        size_t start = pos;
+        uint32_t klen = 0u, vtype = 0u, vlen = 0u;
+        memcpy(&klen,  in_p + pos, 4u); pos += 4u + klen;
+        memcpy(&vtype, in_p + pos, 4u); pos += 4u;
+        memcpy(&vlen,  in_p + pos, 4u); pos += 4u + vlen;
+        memcpy(out_p + out_len, in_p + start, pos - start);
+        out_len += pos - start;
+    }
+    /* Append 2 unknown KVs (u32 + str) */
+    {
+        const char *k1 = "future_ball_dim"; uint32_t kl1 = (uint32_t)strlen(k1), t1 = 1u, vl1 = 4u, v1 = 16u;
+        memcpy(out_p + out_len, &kl1, 4u); out_len += 4u;
+        memcpy(out_p + out_len, k1, kl1);  out_len += kl1;
+        memcpy(out_p + out_len, &t1, 4u);  out_len += 4u;
+        memcpy(out_p + out_len, &vl1, 4u); out_len += 4u;
+        memcpy(out_p + out_len, &v1, 4u);  out_len += 4u;
+
+        const char *k2 = "future_note"; const char *v2 = "atomic_poincare_v1";
+        uint32_t kl2 = (uint32_t)strlen(k2), t2 = 4u, vl2 = (uint32_t)strlen(v2);
+        memcpy(out_p + out_len, &kl2, 4u); out_len += 4u;
+        memcpy(out_p + out_len, k2, kl2);  out_len += kl2;
+        memcpy(out_p + out_len, &t2, 4u);  out_len += 4u;
+        memcpy(out_p + out_len, &vl2, 4u); out_len += 4u;
+        memcpy(out_p + out_len, v2, vl2);  out_len += vl2;
+        hdr.n_kv += 2u;
+    }
+    /* Copy tensors except L0.conv_w */
+    uint32_t new_n_tensors = 0u;
+    for (uint32_t i = 0; i < hdr.n_tensors; i++) {
+        size_t start = pos;
+        uint32_t nlen = 0u;
+        uint64_t nel  = 0ULL;
+        memcpy(&nlen, in_p + pos, 4u); pos += 4u;
+        const char *tname = (const char *)(in_p + pos);
+        pos += nlen;
+        memcpy(&nel, in_p + pos, 8u); pos += 8u;
+        pos += (size_t)nel * sizeof(float);
+        if (nlen == 9u && memcmp(tname, "L0.conv_w", 9u) == 0) {
+            continue; /* drop L0.conv_w to test warm-start initialization */
+        }
+        memcpy(out_p + out_len, in_p + start, pos - start);
+        out_len += pos - start;
+        new_n_tensors++;
+    }
+    /* Append 1 unknown extra tensor */
+    {
+        const char *tn = "L0.future_attn_q";
+        uint32_t nlen = (uint32_t)strlen(tn);
+        uint64_t nel = 32ULL;
+        float dummy[32];
+        for (int j = 0; j < 32; j++) dummy[j] = (float)j * 0.1f;
+        memcpy(out_p + out_len, &nlen, 4u); out_len += 4u;
+        memcpy(out_p + out_len, tn, nlen);  out_len += nlen;
+        memcpy(out_p + out_len, &nel, 8u);  out_len += 8u;
+        memcpy(out_p + out_len, dummy, sizeof(dummy)); out_len += sizeof(dummy);
+        new_n_tensors++;
+    }
+    hdr.n_tensors = new_n_tensors;
+    hdr.fnv1a_checksum = 0ULL;
+    uint64_t h = 14695981039346656037ULL;
+    h = test_fnv1a_update(h, &hdr, sizeof(hdr));
+    h = test_fnv1a_update(h, out_p, out_len);
+    hdr.fnv1a_checksum = h;
+
+    const char *part_path = "/tmp/test_wubu_partial.wubu";
+    FILE *fout = fopen(part_path, "wb");
+    CHECK(fout != NULL &&
+          fwrite(&hdr, sizeof(hdr), 1, fout) == 1 &&
+          fwrite(out_p, 1, out_len, fout) == out_len,
+          "v0.01 write mutated partial .wubu");
+    if (fout) fclose(fout);
+    free(out_p);
+    free(raw);
+
+    WuBuV001Model m_part;
+    CHECK(wubu_v001_load(&m_part, part_path) == 0, "v0.01 warm-start partial load succeeds");
+
+    /* Verify non-dropped tensors match bit-exactly (tok_emb, L0.w_in, L1.w_in, lm_head) */
+    bool emb_ok = (memcmp(m.params + m.off_emb, m_part.params + m_part.off_emb,
+                          m.cfg.vocab_size * m.cfg.d_model * sizeof(float)) == 0);
+    bool l0_win_ok = (memcmp(m.params + m.off_layers + m.lo_w_in,
+                             m_part.params + m_part.off_layers + m_part.lo_w_in,
+                             m.cfg.d_model * m.cfg.d_model * sizeof(float)) == 0);
+    bool l1_ok = (memcmp(m.params + m.off_layers + m.layer_stride,
+                         m_part.params + m_part.off_layers + m_part.layer_stride,
+                         m.layer_stride * sizeof(float)) == 0);
+    CHECK(emb_ok && l0_win_ok && l1_ok, "v0.01 warm-start preserves all matching tensors bit-exactly");
+
+    /* Verify dropped L0.conv_w was freshly initialized (finite and distinct from m's seed=777 weights) */
+    bool conv_fin = true;
+    bool conv_diff = false;
+    size_t conv_len = (size_t)m.cfg.d_model * WUBU_V001_CONV_K;
+    for (size_t i = 0; i < conv_len; i++) {
+        float v = m_part.params[m_part.off_layers + m_part.lo_conv_w + i];
+        if (!isfinite(v)) conv_fin = false;
+        if (fabsf(v - m.params[m.off_layers + m.lo_conv_w + i]) > 1e-6f) conv_diff = true;
+    }
+    CHECK(conv_fin && conv_diff, "v0.01 warm-start freshly initializes missing L0.conv_w tensor");
+
+    double loss_part = wubu_v001_seq_forward_backward(&m_part, toks, 16u, NULL, NULL);
+    CHECK(isfinite(loss_part) && loss_part > 0.0, "v0.01 warm-start model runs forward cleanly (loss=%.4f)", loss_part);
+
+    remove(full_path);
+    remove(part_path);
+    wubu_v001_free(&m_part);
+    wubu_v001_free(&m_rt);
+    wubu_v001_free(&m);
+}
+
 int main(void)
 {
     test_level0_register();
@@ -605,6 +1102,8 @@ int main(void)
     test_end_to_end_v2();
     test_v3_optimizers_and_standards();
     test_v001_base_model();
+    test_wubu_v001_looped_atomic();
+    test_v001_configurable_and_selfdesc_ckpt();
 
     printf("\n=== WuBuPreTrain + WuBu v0.01 Test Summary: %d passed, %d failed ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

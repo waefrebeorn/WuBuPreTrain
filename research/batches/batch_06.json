@@ -1,0 +1,152 @@
+[
+  {
+    "id": "2611.27167",
+    "mechanism": "Horospherical self-attention selects an ideal-boundary direction per query and scores keys by Busemann depth, exposing hyperbolic tree hierarchy.",
+    "wubu_tier": "A",
+    "wubu_hook": "Adapt Busemann-depth attention kernels to Poincare-ball SSM routing in src/wubu_v001.c."
+  },
+  {
+    "id": "2610.31931",
+    "mechanism": "TWIG encodes neural weights as shared discrete decision paths, unifying compression and enabling optimized fixed-weight circuits.",
+    "wubu_tier": "B",
+    "wubu_hook": "Could inspire shared discrete weight-path tables for compact AVX2 fixed-point kernels in wubu_opt.c."
+  },
+  {
+    "id": "2611.09825",
+    "mechanism": "BitDecoding-FP4 co-designs FP4 quantization and system optimizations to enable accurate, high-throughput long-context KV decoding for LLMs.",
+    "wubu_tier": "B",
+    "wubu_hook": "Reference for quantized cache decoding; WuBu's 2KB recurrent state has no separate KV cache."
+  },
+  {
+    "id": "2610.31309",
+    "mechanism": "OPTIC compresses per-layer embeddings using token-shared indexed codes and layer-specific affine decoders fitted to the output path, preserving performance at up to 1000x compression.",
+    "wubu_tier": "B",
+    "wubu_hook": "Limited value for the 256-vocab byte stem; relevant to future large output-embedding tables."
+  },
+  {
+    "id": "2610.17309",
+    "mechanism": "StartLux-Decision introduces efficient adaptive decision models using single-pass prediction and confidence-guided reasoning, trained via a three-stage pipeline with RLCD² reinforcement learning.",
+    "wubu_tier": "B",
+    "wubu_hook": "Could inform confidence-guided early exits for --loops K and small-model decision routing."
+  },
+  {
+    "id": "2610.41366",
+    "mechanism": "Comparing replacement operators for pruned MoE experts shows gate scaling and calibration domain strongly affect performance, with a tilted novice operator improving some settings.",
+    "wubu_tier": "B",
+    "wubu_hook": "Reference for future MoE WuBuBlock variants; current pure-C11 WuBu model has no expert pruning."
+  },
+  {
+    "id": "2610.26030",
+    "mechanism": "Looped transformers trained with full backpropagation through time outperform truncated alternatives under matched compute, with scaling laws identifying two loops as optimal when model size is adjustable.",
+    "wubu_tier": "A",
+    "wubu_hook": "Informs full versus truncated BPTT across --loops K and favors K=2 as a baseline in WuBu training."
+  },
+  {
+    "id": "2610.12570",
+    "mechanism": "DCOCO restores intra-block token dependencies in diffusion-based speculative decoding by scoring multiple draft candidates in parallel, improving throughput across decoding settings.",
+    "wubu_tier": "B",
+    "wubu_hook": "Reference for parallel draft verification; low relevance to pure-C11 WuBu decoding."
+  },
+  {
+    "id": "2612.32044",
+    "mechanism": "A gradient-projection method for LoRA-based multimodal continual instruction tuning reduces catastrophic forgetting by attenuating update components aligned with dominant recent gradient directions.",
+    "wubu_tier": "A",
+    "wubu_hook": "Could add dominant-gradient projection to continual replay updates in wubu_opt.c and wubu_daemon.sh."
+  },
+  {
+    "id": "2611.30844",
+    "mechanism": "A dynamic looped mixture-of-experts diffusion transformer reuses shared parameters and varies compute across noise levels, improving image generation under matched budgets.",
+    "wubu_tier": "A",
+    "wubu_hook": "Suggests phase-conditioned budget schedules for --loops K in src/wubu_v001.c."
+  },
+  {
+    "id": "2611.05304",
+    "mechanism": "LoopVQ jointly encodes multiple loop steps with sub-1-bit vector quantization, easing looped-transformers' KV-cache bottleneck while preserving language-modeling accuracy.",
+    "wubu_tier": "A",
+    "wubu_hook": "Maps joint loop-step vector quantization to compact recurrent-state caches for --loops K WuBu shells."
+  },
+  {
+    "id": "2610.06116",
+    "mechanism": "ORCA applies orthogonal regularization and spectral conditioning during LLM training to balance concentrated spectra against task-specific adaptation.",
+    "wubu_tier": "S",
+    "wubu_hook": "Implement ORCA-style spectral conditioning and orthogonal regularization in wubu_opt.c for AVX2 AdamW/Muon updates."
+  },
+  {
+    "id": "2610.34724",
+    "mechanism": "HaMo combines rapid retrieval of procedural experience cards with gradual model adaptation to improve long-horizon web agents' retention and cross-task execution.",
+    "wubu_tier": "B",
+    "wubu_hook": "Reference for retrieval cards and gradual adaptation in wubu_daemon.sh; not a direct WuBu kernel change."
+  },
+  {
+    "id": "2612.38306",
+    "mechanism": "WorldRUA lets a language-model agent operate a robot by growing a persistent, foveated world model that rehearses actions and certifies safe steps.",
+    "wubu_tier": "B",
+    "wubu_hook": "Reference for persistent external memory; distant from the WuBuBlock core but relevant to agentic evaluation."
+  },
+  {
+    "id": "2610.12299",
+    "mechanism": "ME-World synchronizes first-person video generation for multiple interacting agents by jointly denoising shared token sequences with cross-view action conditioning and shared environment memory.",
+    "wubu_tier": "B",
+    "wubu_hook": "Reference for shared-memory multimodal world models; no direct fit to the C11 byte-level WuBu core."
+  },
+  {
+    "id": "2611.03142",
+    "mechanism": "DepthGraft improves deep language model training by hierarchically sharing key-value representations across layers, reducing memory use while boosting accuracy.",
+    "wubu_tier": "A",
+    "wubu_hook": "Could add hierarchical cross-layer key-value reconstruction as regularization across stacked WuBuBlock shells in src/wubu_v001.c."
+  },
+  {
+    "id": "2610.05076",
+    "mechanism": "Test-time training on self-generated text degrades predictions on independent human text; evaluating updates on real evidence before committing preserves adaptation benefits.",
+    "wubu_tier": "A",
+    "wubu_hook": "Gate replay updates with real-evidence validation and best-val protection in wubu_daemon.sh."
+  },
+  {
+    "id": "2611.14848",
+    "mechanism": "TIDEWAY enables efficient inference of large Mixture-of-Experts models on memory-constrained consumer devices by treating host RAM and GPU VRAM as a unified memory pool with phase-aware layouts and optimized CUDA Graph execution under expert paging.",
+    "wubu_tier": "B",
+    "wubu_hook": "Reference for memory tiering; WuBu's 2KB recurrent state and daemon need no GPU expert paging."
+  },
+  {
+    "id": "2612.31529",
+    "mechanism": "StateFlow predicts plausible out-of-sight state evolution in videos using spatio-temporal memory and a two-stage training curriculum.",
+    "wubu_tier": "B",
+    "wubu_hook": "Reference for spatio-temporal latent memory; limited transfer to byte-level Poincare SSM recurrence."
+  },
+  {
+    "id": "2610.23036",
+    "mechanism": "Isolating recurrence design axes reveals that a prelude-recurrent block-coda sandwich architecture improves reasoning and context extraction, with advantages transferring to parameter-efficient Mixture-of-Experts models.",
+    "wubu_tier": "S",
+    "wubu_hook": "Directly informs prelude-recurrent-coda topology and x_0 injection across --loops K WuBu shells."
+  },
+  {
+    "id": "2611.24809",
+    "mechanism": "FlashMorph2 performs on-policy layer selection and weight adaptation for hybrid attention Transformers, improving long-context benchmark scores across model scales.",
+    "wubu_tier": "B",
+    "wubu_hook": "Reference for adaptive layer specialization; distant from fixed AVX2 Poincare SSM and --loops K."
+  },
+  {
+    "id": "2610.35518",
+    "mechanism": "S3AC introduces stabilized actor-critic training with difficulty-aware prompt sampling to improve long reasoning without relying on grouped rollouts.",
+    "wubu_tier": "B",
+    "wubu_hook": "Reference for critic-based reasoning training; external to WuBu's pure C11 pretraining objective."
+  },
+  {
+    "id": "2611.13348",
+    "mechanism": "ProTEUS combines sequence, evolutionary, and structural representations with fast all-atom prediction and closed-loop feedback to guide protein evolution.",
+    "wubu_tier": "B",
+    "wubu_hook": "Reference for closed-loop world-model feedback; no direct mapping to byte-level WuBuBlock SSM."
+  },
+  {
+    "id": "2610.29545",
+    "mechanism": "PACE is a post-hoc four-bit quantizer for linear-attention recurrent states that rounds less frequently and uses column-wise scales to reduce error, enabling lower memory usage without fine-tuning.",
+    "wubu_tier": "S",
+    "wubu_hook": "Apply periodic column-wise four-bit quantization to the 2KB Poincare-ball recurrent state in wubu_v001.c."
+  },
+  {
+    "id": "2610.32046",
+    "mechanism": "Test-Time Memory Evolution updates external memory without changing model weights to guide scientific discovery more efficiently than test-time training.",
+    "wubu_tier": "B",
+    "wubu_hook": "Could guide external replay-memory evolution in wubu_daemon.sh without modifying WuBu model weights."
+  }
+]

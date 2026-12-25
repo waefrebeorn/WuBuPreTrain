@@ -1,0 +1,152 @@
+[
+  {
+    "id": "2612.03907",
+    "mechanism": "Introduces vertical depth loops and horizontal cross-token loops to reuse shared weights across both autoregressive dimensions, improving efficiency at fixed parameter count.",
+    "wubu_tier": "S",
+    "wubu_hook": "Maps directly to --loops K vertical recurrence with x_0 injection; evaluate horizontal residual-token loop variant."
+  },
+  {
+    "id": "2612.13385",
+    "mechanism": "Adds a second pass over a 22-layer self-decoder block in a 700B MoE model, comparing looping, fine-tuning, and efficiency against the unlooped baseline.",
+    "wubu_tier": "A",
+    "wubu_hook": "Informs --loops K regularization and weight-tied shell design; test repeated-pass fine-tuning and compute-efficiency tradeoffs."
+  },
+  {
+    "id": "2612.21644",
+    "mechanism": "Examines how architecture and training shape what looped transformers learn, clarifying when extra inference-time passes improve solving harder problems.",
+    "wubu_tier": "A",
+    "wubu_hook": "Guides --loops K inference-time scaling and curvature modulation; test whether extra loops improve harder byte-level tasks."
+  },
+  {
+    "id": "2612.21667",
+    "mechanism": "Finds single-channel cross-domain dominance in five of six looped checkpoints, showing feedforward units amplify and suppress residual channels across passes.",
+    "wubu_tier": "A",
+    "wubu_hook": "Motivates per-loop RMSNorm and x_0 residual gating in WuBuBlock to prevent dominant channel collapse across --loops K."
+  },
+  {
+    "id": "2611.34051",
+    "mechanism": "Traces long-context training failures to asymmetric read and modification erasure directions producing non-normal updates, and proposes stabilization.",
+    "wubu_tier": "S",
+    "wubu_hook": "Directly informs Poincare ball SSM recurrent state stability; mirror erasure-write asymmetry safeguards and norm checks in WuBuBlock."
+  },
+  {
+    "id": "2611.36639",
+    "mechanism": "Surveys hyperbolic neural networks, dynamics, and evidence, noting tree embeddings may help only depending on what operations networks perform on them.",
+    "wubu_tier": "A",
+    "wubu_hook": "Reference for Poincare ball SSM composition and Mobius contraction; verify midpoint averaging stays geodesically bounded in WuBuBlock."
+  },
+  {
+    "id": "2611.36027",
+    "mechanism": "Proposes attention scoring queries and keys as probability distributions by exact Fisher-Rao geodesic distance, yielding spherical, hyperbolic, and Euclidean kernel families.",
+    "wubu_tier": "A",
+    "wubu_hook": "Suggests Fisher-Rao hyperbolic kernel attention as an alternative or auxiliary routing module for Poincare ball SSM states."
+  },
+  {
+    "id": "2611.32063",
+    "mechanism": "Augments delta-rule linear attention with dual recurrent states combining fast delta updates and integral history for better long-context modeling and retrieval.",
+    "wubu_tier": "A",
+    "wubu_hook": "Transfer dual-state design into Poincare ball SSM: one fast Mobius state plus slow integral history for long byte contexts."
+  },
+  {
+    "id": "2612.08072",
+    "mechanism": "Asks which loss and update properties keep hyperbolic iterates bounded at fixed step size, addressing Poincare ball boundary blow-up and vanishing updates.",
+    "wubu_tier": "A",
+    "wubu_hook": "Informs hyperbolic optimizer step control and Poincare ball curvature floors; add boundary-projection safeguards in wubu_opt.c."
+  },
+  {
+    "id": "2610.38578",
+    "mechanism": "Reorganizes linear-attention state by value-side memory, explicitly accounting for how related value features are distributed across state to reduce interference.",
+    "wubu_tier": "A",
+    "wubu_hook": "Inspires value-side memory reorganization inside Poincare ball SSM state and Mobius updates for reduced byte-history interference."
+  },
+  {
+    "id": "2611.36424",
+    "mechanism": "Describes cuDNN's optimized fused GPU kernels for five linear attention variants, enabling linear prefill and constant decode time in hybrid models.",
+    "wubu_tier": "B",
+    "wubu_hook": "Reference only for FLA variants; prioritize CPU AVX2 fused kernels for Poincare SSM updates in wubu_v001.c."
+  },
+  {
+    "id": "2610.26834",
+    "mechanism": "Introduces a Kronecker Delta Rule for stable associative memory updates in linear attention, improving long-context modeling without extra normalization.",
+    "wubu_tier": "A",
+    "wubu_hook": "Candidate drop-in stabilization for Poincare ball SSM memory updates; replace or augment Mobius contraction without extra norm layers."
+  },
+  {
+    "id": "2612.30355",
+    "mechanism": "Organizes sparse recurrent memory into hardware-aligned 4 KiB matrices for linear-time long-context recall without scattered row-wise accesses.",
+    "wubu_tier": "A",
+    "wubu_hook": "Suggests 4 KiB-aligned paged state blocks for WuBu's 2KB recurrent state and SIMD-friendly sparse SSM extensions."
+  },
+  {
+    "id": "2611.27997",
+    "mechanism": "Presents a C++20 quantized GGUF CPU runtime treating memory residency as first-class, using mmap, bounded caching, paged KV, and quantized execution.",
+    "wubu_tier": "A",
+    "wubu_hook": "Informs zero-download daemon memory budgeting and mmap streaming; adapt bounded tensor caching to C11 Parquet byte batches."
+  },
+  {
+    "id": "2611.10649",
+    "mechanism": "Presents MXFP4 W4A4 post-training quantization using per-layer online activation transforms and Hessian-aware refinement for language and diffusion models.",
+    "wubu_tier": "B",
+    "wubu_hook": "Reference for low-precision weight-activation calibration if WuBu adds AVX2 quantized kernels; target wubu_opt.c inference paths."
+  },
+  {
+    "id": "2610.05739",
+    "mechanism": "Combines geometry-guided retrieval with recurrent linear attention to improve long-range scene consistency in video world models without extra training.",
+    "wubu_tier": "B",
+    "wubu_hook": "Suggests retrieval-augmented Poincare SSM state for long byte contexts; map geometry-guided retrieval onto WuBu daemon replay buffers."
+  },
+  {
+    "id": "2611.13384",
+    "mechanism": "Investigates how hyperbolic vision-language models use the exponential map, showing curvature may not be strongly leveraged across four named models.",
+    "wubu_tier": "A",
+    "wubu_hook": "Diagnostic check for WuBu's exponential and Mobius Poincare ball ops; ensure curvature floors actually shape representations and gradients."
+  },
+  {
+    "id": "2611.34821",
+    "mechanism": "Finds parameter revisit in looped MoE gives little intrinsic benefit; gains come mainly from network shape, residual scaling, optimizer effects, and added compute.",
+    "wubu_tier": "A",
+    "wubu_hook": "Motivates ablating --loops K against residual scaling and optimizer choices in WuBu; add LoopTitan-style baseline controls."
+  },
+  {
+    "id": "2612.13730",
+    "mechanism": "Presents a heterogeneous GPU-CPU co-compute fine-tuning system with layout-aware memory and schedule optimization for trillion-parameter MoE models.",
+    "wubu_tier": "B",
+    "wubu_hook": "Reference for CPU co-compute scheduling; consider layout-aware memory access in WuBu daemon and optimizer training loops."
+  },
+  {
+    "id": "2610.15715",
+    "mechanism": "Augments linear attention with a sparse episodic memory storing selected text and replaying it through native computation, improving long-context retrieval without extra training.",
+    "wubu_tier": "A",
+    "wubu_hook": "Maps to wubu_daemon.sh replay mixing: gather selected byte passages as episodic memory and replay through WuBuBlock."
+  },
+  {
+    "id": "2610.07767",
+    "mechanism": "Presents an FP4 quantization framework for reinforcement learning training of MoE language models, aligning training and rollout quantization to reduce discrepancy.",
+    "wubu_tier": "B",
+    "wubu_hook": "Reference for low-precision training-rollout alignment if WuBu adds quantized paths; keep wubu_opt.c update precision consistent."
+  },
+  {
+    "id": "2610.12668",
+    "mechanism": "Improves agentic continual learning by revising past harness states using backward feedback from interaction trajectories under online streaming conditions.",
+    "wubu_tier": "A",
+    "wubu_hook": "Informs online replay-buffer revision in wubu_daemon.sh; use trajectory feedback to prioritize and rewrite streaming byte samples."
+  },
+  {
+    "id": "2610.05842",
+    "mechanism": "Improves long-context modeling through query-dependent routing over chunk-level affine states in Gated DeltaNet, boosting extended-context performance.",
+    "wubu_tier": "A",
+    "wubu_hook": "Suggests chunk-wise dynamic routing over Poincare ball SSM states; add query-conditioned mixing in WuBuBlock recurrent kernel."
+  },
+  {
+    "id": "2610.37056",
+    "mechanism": "Deploys a pretrained SAR-optical masked-autoencoder on commodity x86 nodes, reporting latency, energy, and linear-probe results across FP32, FP16, and INT8.",
+    "wubu_tier": "B",
+    "wubu_hook": "Benchmarking reference for AVX2 and VNNI CPU deployment; compare WuBu byte-stem kernels across precision and power profiles."
+  },
+  {
+    "id": "2611.26172",
+    "mechanism": "Shows fixed rollout caps in verifiable-reward RL cause models to internalize the training budget, limiting test-time scaling and trading low-budget gains.",
+    "wubu_tier": "B",
+    "wubu_hook": "Caution for --loops K scheduling: vary loop budget during training to avoid fixed-depth overfitting and preserve inference scaling."
+  }
+]

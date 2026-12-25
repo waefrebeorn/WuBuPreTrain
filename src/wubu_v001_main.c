@@ -30,12 +30,17 @@ static void print_usage(const char *prog)
     printf("Usage:\n");
     printf("  Train:  %s --train <train.txt> [--val <val.txt>] [--scale tiny|base|cluster] [--euclid]\n"
            "             [--steps N] [--max-seconds S] [--batch B] [--workers W] [--lr LR]\n"
+           "             [--loops K] [--loop-alpha A] [--stoch-loops] [--contrastive-loop gamma]\n"
+           "             [--lambda-conf F] [--tangent-beta F] [--c-min-base F] [--c-min-ratio F]\n"
            "             [--resume <in.wubu>] [--save <out.wubu>] [--save-opt] [--live-probes]\n", prog);
     printf("  Stream: python3 scripts/stream_parquet.py | %s --stream-stdin [--ring-kb 256]\n"
-           "             [--val <val.txt>] [--steps N] [--max-seconds S] [--resume <in.wubu>] [--save <out.wubu>]\n", prog);
-    printf("  Eval:   %s --eval <ckpt.wubu> [--val <val.txt>] [--val-domains name:path,...]\n", prog);
-    printf("  Infer:  %s --load <ckpt.wubu> --prompt \"...\" [--tokens N] [--temp T] [--top-p P] [--seed S]\n", prog);
-    printf("  Live:   %s --load <ckpt.wubu> --live [--adapt-steps 3] [--adapt-lr 1e-3] [--save <out.wubu>]\n", prog);
+           "             [--val <val.txt>] [--steps N] [--max-seconds S] [--resume <in.wubu>] [--save <out.wubu>]\n"
+           "             [--loops K] [--stoch-loops] [--contrastive-loop gamma]\n", prog);
+    printf("  Eval:   %s --eval <ckpt.wubu> [--val <val.txt>] [--val-domains name:path,...] [--loops K]\n", prog);
+    printf("  Infer:  %s --load <ckpt.wubu> --prompt \"...\" [--tokens N] [--temp T] [--top-p P] [--seed S]\n"
+           "             [--loops K] [--contrastive-loop gamma]\n", prog);
+    printf("  Live:   %s --load <ckpt.wubu> --live [--adapt-steps 3] [--adapt-lr 1e-3] [--save <out.wubu>]\n"
+           "             [--loops K] [--contrastive-loop gamma]\n", prog);
 }
 
 static void print_2026_scorecard(const WuBuV001Model *m, double overall_bpc, double overall_ppl,
@@ -71,7 +76,22 @@ int main(int argc, char **argv)
     bool        live_probes  = false;
     bool        save_opt     = false;
     bool        euclid_mode  = false;
+    bool        stoch_loops  = false;
     WuBuScalePreset scale    = WUBU_SCALE_BASE;
+
+    int    loops              = 0;
+    bool   has_loop_alpha     = false;
+    double loop_alpha         = 0.25;
+    bool   has_contrastive    = false;
+    double contrastive_gamma  = 0.0;
+    bool   has_lambda_conf    = false;
+    double lambda_conf        = 0.005;
+    bool   has_tangent_beta   = false;
+    double tangent_beta       = 0.55;
+    bool   has_c_min_base     = false;
+    double c_min_base         = 0.05;
+    bool   has_c_min_ratio    = false;
+    double c_min_ratio        = 1.6180339887498948482;
 
     int    steps       = 600;
     double max_seconds = 0.0;
@@ -102,6 +122,39 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--live-probes") == 0)                  live_probes  = true;
         else if (strcmp(argv[i], "--save-opt") == 0)                     save_opt     = true;
         else if (strcmp(argv[i], "--euclid") == 0)                       euclid_mode  = true;
+        else if (strcmp(argv[i], "--stoch-loops") == 0)                  stoch_loops  = true;
+        else if (strcmp(argv[i], "--loop-alpha") == 0 && i + 1 < argc) {
+            loop_alpha = atof(argv[++i]);
+            has_loop_alpha = true;
+        }
+        else if (strcmp(argv[i], "--loops") == 0 && i + 1 < argc) {
+            loops = atoi(argv[++i]);
+            if (loops < 1) loops = 1;
+            if (loops > (int)WUBU_V001_MAX_LOOPS) loops = (int)WUBU_V001_MAX_LOOPS;
+        }
+        else if (strcmp(argv[i], "--contrastive-loop") == 0 && i + 1 < argc) {
+            contrastive_gamma = atof(argv[++i]);
+            if (contrastive_gamma < 0.0) contrastive_gamma = 0.0;
+            has_contrastive = true;
+        }
+        else if (strcmp(argv[i], "--lambda-conf") == 0 && i + 1 < argc) {
+            lambda_conf = atof(argv[++i]);
+            if (lambda_conf < 0.0) lambda_conf = 0.0;
+            has_lambda_conf = true;
+        }
+        else if (strcmp(argv[i], "--tangent-beta") == 0 && i + 1 < argc) {
+            tangent_beta = atof(argv[++i]);
+            if (tangent_beta < 0.0) tangent_beta = 0.0;
+            has_tangent_beta = true;
+        }
+        else if (strcmp(argv[i], "--c-min-base") == 0 && i + 1 < argc) {
+            c_min_base = atof(argv[++i]);
+            has_c_min_base = true;
+        }
+        else if (strcmp(argv[i], "--c-min-ratio") == 0 && i + 1 < argc) {
+            c_min_ratio = atof(argv[++i]);
+            has_c_min_ratio = true;
+        }
         else if (strcmp(argv[i], "--steps") == 0 && i + 1 < argc)        steps        = atoi(argv[++i]);
         else if (strcmp(argv[i], "--max-seconds") == 0 && i + 1 < argc)  max_seconds  = atof(argv[++i]);
         else if (strcmp(argv[i], "--batch") == 0 && i + 1 < argc)        batch_size   = atoi(argv[++i]);
@@ -135,11 +188,25 @@ int main(int argc, char **argv)
                 free(val_buf);
                 return 1;
             }
+            if (loops > 0) m.cfg.n_loops = (uint32_t)loops;
+            if (has_loop_alpha) m.cfg.loop_alpha = (float)loop_alpha;
+            if (has_contrastive) m.cfg.contrastive_gamma = (float)contrastive_gamma;
+            if (has_lambda_conf) m.cfg.lambda_conf = (float)lambda_conf;
+            if (has_tangent_beta) m.cfg.tangent_beta = (float)tangent_beta;
+            if (has_c_min_base) m.cfg.c_min_base = (float)c_min_base;
+            if (has_c_min_ratio) m.cfg.c_min_ratio = (float)c_min_ratio;
             printf("[WuBu v0.01] Resumed %s at step=%llu tokens=%llu best_bpc=%.4f\n",
                    resume_path, (unsigned long long)m.step, (unsigned long long)m.tokens_seen, m.best_val_bpc);
         } else {
             WuBuV001Config cfg = wubu_v001_preset(scale);
             cfg.euclidean_mode = euclid_mode ? 1u : 0u;
+            if (loops > 0) cfg.n_loops = (uint32_t)loops;
+            if (has_loop_alpha) cfg.loop_alpha = (float)loop_alpha;
+            if (has_contrastive) cfg.contrastive_gamma = (float)contrastive_gamma;
+            if (has_lambda_conf) cfg.lambda_conf = (float)lambda_conf;
+            if (has_tangent_beta) cfg.tangent_beta = (float)tangent_beta;
+            if (has_c_min_base) cfg.c_min_base = (float)c_min_base;
+            if (has_c_min_ratio) cfg.c_min_ratio = (float)c_min_ratio;
             if (wubu_v001_init(&m, &cfg, seed) != 0) {
                 fprintf(stderr, "ERROR: model init failed\n");
                 free(val_buf);
@@ -165,6 +232,7 @@ int main(int argc, char **argv)
         tc.seed           = seed;
         tc.save_opt_state = save_opt;
         tc.live_probes    = live_probes;
+        tc.stoch_loops    = stoch_loops;
         tc.save_path      = save_path;
 
         WuBuV001TrainStats st;
@@ -210,6 +278,13 @@ int main(int argc, char **argv)
             fprintf(stderr, "ERROR: cannot load checkpoint %s\n", eval_path);
             return 1;
         }
+        if (loops > 0) m.cfg.n_loops = (uint32_t)loops;
+        if (has_loop_alpha) m.cfg.loop_alpha = (float)loop_alpha;
+        if (has_contrastive) m.cfg.contrastive_gamma = (float)contrastive_gamma;
+        if (has_lambda_conf) m.cfg.lambda_conf = (float)lambda_conf;
+        if (has_tangent_beta) m.cfg.tangent_beta = (float)tangent_beta;
+        if (has_c_min_base) m.cfg.c_min_base = (float)c_min_base;
+        if (has_c_min_ratio) m.cfg.c_min_ratio = (float)c_min_ratio;
         printf("[WuBu v0.01 Eval] %s | mode=%s | params=%zu (%uL, d=%u, H=%u, ff=%u, ctx=%u) | step=%llu tokens=%llu\n",
                eval_path, m.cfg.euclidean_mode ? "EUCLID" : "POINCARE",
                m.n_params, m.cfg.n_layers, m.cfg.d_model, m.cfg.n_heads,
@@ -277,6 +352,13 @@ int main(int argc, char **argv)
             fprintf(stderr, "ERROR: cannot load checkpoint %s\n", load_path);
             return 1;
         }
+        if (loops > 0) m.cfg.n_loops = (uint32_t)loops;
+        if (has_loop_alpha) m.cfg.loop_alpha = (float)loop_alpha;
+        if (has_contrastive) m.cfg.contrastive_gamma = (float)contrastive_gamma;
+        if (has_lambda_conf) m.cfg.lambda_conf = (float)lambda_conf;
+        if (has_tangent_beta) m.cfg.tangent_beta = (float)tangent_beta;
+        if (has_c_min_base) m.cfg.c_min_base = (float)c_min_base;
+        if (has_c_min_ratio) m.cfg.c_min_ratio = (float)c_min_ratio;
         if (live_mode || interactive) {
             printf("WuBu v0.01 %s REPL (type text + Enter; commands: /save, Ctrl+D to quit)\n",
                    live_mode ? "LIVE-USE + LIVE-ADAPT" : "Interactive");
