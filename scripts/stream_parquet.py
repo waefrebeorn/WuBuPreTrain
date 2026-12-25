@@ -1672,6 +1672,319 @@ class AgeDecayedReplayPriority:
         return self._items[idx][2]
 
 
+
+# =============================================================================
+# Wave 6C: Replay Stratification, Coverage, Adaptive Schedules & Stream Safety
+# (W2500-0779, 0780, 0782, 0783, 0785, 0786, 0787, 0789, 0791, 0793, 0797,
+#  W2500-1879, 1880, 1896)
+# =============================================================================
+
+class LossStratifiedReplay:
+    """W2500-0779: Store high-loss chunks in a priority slab and sample at configurable share."""
+    def __init__(self, high_loss_threshold: float = 3.0, priority_share: float = 0.5,
+                 max_items: int = 2048, seed: int = 0):
+        self.high_loss_threshold = float(high_loss_threshold)
+        self.priority_share = max(0.0, min(1.0, float(priority_share)))
+        self.max_items = max(1, int(max_items))
+        self.priority_slab: list[tuple[bytes, float]] = []
+        self.regular_slab: list[tuple[bytes, float]] = []
+        self._rng = random.Random(seed)
+
+    def add(self, chunk: bytes, loss: float) -> None:
+        slab = self.priority_slab if float(loss) >= self.high_loss_threshold else self.regular_slab
+        slab.append((chunk, float(loss)))
+        if len(slab) > self.max_items:
+            slab.pop(0)
+
+    def sample(self) -> bytes:
+        use_pri = bool(self.priority_slab) and (
+            not self.regular_slab or self._rng.random() < self.priority_share
+        )
+        slab = self.priority_slab if use_pri else self.regular_slab
+        if not slab:
+            return b""
+        return self._rng.choice(slab)[0]
+
+
+class NgramCoverageReplay:
+    """W2500-0780: Bucket replay chunks by hashed 4-gram signature and sample uniformly across buckets."""
+    def __init__(self, num_buckets: int = 64, max_per_bucket: int = 64, seed: int = 0):
+        self.num_buckets = max(1, int(num_buckets))
+        self.max_per_bucket = max(1, int(max_per_bucket))
+        self.buckets: dict[int, list[bytes]] = {}
+        self._rng = random.Random(seed)
+
+    def _bucket_id(self, chunk: bytes) -> int:
+        if len(chunk) < 4:
+            return int.from_bytes(hashlib.blake2b(chunk, digest_size=8).digest(), "little") % self.num_buckets
+        h = 0
+        for i in range(0, min(len(chunk) - 3, 64), 4):
+            h ^= int.from_bytes(hashlib.blake2b(chunk[i:i+4], digest_size=8).digest(), "little")
+        return h % self.num_buckets
+
+    def add(self, chunk: bytes) -> int:
+        b = self._bucket_id(chunk)
+        arr = self.buckets.setdefault(b, [])
+        arr.append(chunk)
+        if len(arr) > self.max_per_bucket:
+            arr.pop(0)
+        return b
+
+    def sample(self) -> bytes:
+        if not self.buckets:
+            return b""
+        b = self._rng.choice(list(self.buckets.keys()))
+        return self._rng.choice(self.buckets[b])
+
+
+class AdaptiveReplayController:
+    """W2500-0782: Lower replay ratio after consecutive val BPC improvements; raise on regression."""
+    def __init__(self, ratio: float = 0.25, step: float = 0.05, floor: float = 0.10,
+                 ceiling: float = 0.60, improve_streak_req: int = 2):
+        self.ratio = float(ratio)
+        self.step = float(step)
+        self.floor = float(floor)
+        self.ceiling = float(ceiling)
+        self.improve_streak_req = max(1, int(improve_streak_req))
+        self._last_bpc: float | None = None
+        self._improve_streak = 0
+
+    def update(self, val_bpc: float) -> float:
+        bpc = float(val_bpc)
+        if self._last_bpc is not None:
+            if bpc < self._last_bpc:
+                self._improve_streak += 1
+                if self._improve_streak >= self.improve_streak_req:
+                    self.ratio = max(self.floor, round(self.ratio - self.step, 6))
+                    self._improve_streak = 0
+            elif bpc > self._last_bpc:
+                self._improve_streak = 0
+                self.ratio = min(self.ceiling, round(self.ratio + self.step, 6))
+        self._last_bpc = bpc
+        return self.ratio
+
+
+class AnchoredReplayBuffer:
+    """W2500-0783: Pin a best-checkpoint anchor slice with configurable anchor sampling share."""
+    def __init__(self, anchor_share: float = 0.10, max_anchor_bytes: int = 512 * 1024, seed: int = 0):
+        self.anchor_share = max(0.0, min(1.0, float(anchor_share)))
+        self.max_anchor_bytes = max(1, int(max_anchor_bytes))
+        self.anchor_slice: bytes = b""
+        self.rolling_chunks: list[bytes] = []
+        self._rng = random.Random(seed)
+
+    def pin_best_anchor(self, stream_slice: bytes) -> None:
+        self.anchor_slice = bytes(stream_slice[:self.max_anchor_bytes])
+
+    def add_rolling(self, chunk: bytes) -> None:
+        self.rolling_chunks.append(chunk)
+
+    def sample(self, win_bytes: int = 128) -> bytes:
+        use_anchor = bool(self.anchor_slice) and (
+            not self.rolling_chunks or self._rng.random() < self.anchor_share
+        )
+        if use_anchor:
+            if len(self.anchor_slice) <= win_bytes:
+                return self.anchor_slice
+            off = self._rng.randint(0, len(self.anchor_slice) - win_bytes)
+            return self.anchor_slice[off:off + win_bytes]
+        if not self.rolling_chunks:
+            return b""
+        return self._rng.choice(self.rolling_chunks)
+
+
+def doc_aligned_replay_chunk(buf: bytes, ctx_len: int, seed: int = 0) -> bytes:
+    """W2500-0785: Split replay buffer on 0x1e / double-newline and return whole documents up to ctx_len."""
+    if not buf or ctx_len <= 0:
+        return b""
+    sep = b"\x1e" if b"\x1e" in buf else b"\n\n"
+    docs = [d.strip() for d in buf.split(sep) if d.strip()]
+    if not docs:
+        return buf[:ctx_len]
+    rng = random.Random(seed)
+    idx = rng.randrange(len(docs))
+    out = bytearray()
+    for k in range(len(docs)):
+        cand = docs[(idx + k) % len(docs)]
+        add = (sep if out else b"") + cand
+        if len(out) + len(add) > ctx_len:
+            if not out:
+                return cand[:ctx_len]
+            break
+        out.extend(add)
+    return bytes(out)
+
+
+def compact_replay_blocks(buf: bytes, block_size: int = 256, dup_threshold: float = 0.05) -> tuple[bytes, int]:
+    """W2500-0786: Deduplicate replay buffer by 64-bit hashes of fixed blocks when duplicates exceed threshold."""
+    if not buf or block_size <= 0:
+        return buf, 0
+    blocks = [buf[i:i + block_size] for i in range(0, len(buf), block_size)]
+    seen: set[bytes] = set()
+    unique: list[bytes] = []
+    dups = 0
+    for blk in blocks:
+        h = hashlib.blake2b(blk, digest_size=8).digest()
+        if h in seen:
+            dups += 1
+        else:
+            seen.add(h)
+            unique.append(blk)
+    dup_ratio = dups / max(1, len(blocks))
+    if dup_ratio > dup_threshold:
+        return b"".join(unique), dups
+    return buf, 0
+
+
+class RareByteQuotaTracker:
+    """W2500-0787: Track stream byte histogram and reserve configurable quota for rare-byte chunks."""
+    def __init__(self, rare_threshold: int = 5, quota: float = 0.02, seed: int = 0):
+        self.rare_threshold = max(1, int(rare_threshold))
+        self.quota = max(0.0, min(1.0, float(quota)))
+        self.hist = [0] * 256
+        self.rare_chunks: list[bytes] = []
+        self._rng = random.Random(seed)
+
+    def observe(self, chunk: bytes) -> bool:
+        has_rare = any(self.hist[b] < self.rare_threshold for b in chunk)
+        for b in chunk:
+            self.hist[b] += 1
+        if has_rare:
+            self.rare_chunks.append(chunk)
+        return has_rare
+
+    def sample_rare(self) -> bytes:
+        return self._rng.choice(self.rare_chunks) if self.rare_chunks else b""
+
+
+class EpochWithoutReplacementSampler:
+    """W2500-0789: Shuffle block indices per epoch and pop without replacement until exhausted."""
+    def __init__(self, n_blocks: int, seed: int = 0):
+        self.n_blocks = max(1, int(n_blocks))
+        self._rng = random.Random(seed)
+        self._queue: list[int] = []
+        self.epoch = 0
+
+    def next_index(self) -> int:
+        if not self._queue:
+            self._queue = list(range(self.n_blocks))
+            self._rng.shuffle(self._queue)
+            self.epoch += 1
+        return self._queue.pop()
+
+
+def temperature_weighted_sample(items: list[tuple[bytes, float]], replay_temp: float = 1.0,
+                                seed: int = 0) -> bytes:
+    """W2500-0791: Softmax priority sampling controlled by configurable replay_temp."""
+    if not items:
+        return b""
+    temp = max(1e-6, float(replay_temp))
+    mx = max(s for _, s in items)
+    weights = [math.exp((float(s) - mx) / temp) for _, s in items]
+    total = sum(weights)
+    rng = random.Random(seed)
+    r = rng.random() * total
+    acc = 0.0
+    for (chunk, _), w in zip(items, weights):
+        acc += w
+        if r <= acc:
+            return chunk
+    return items[-1][0]
+
+
+def kl_scaled_replay_share(fresh_bytes: bytes, replay_bytes: bytes, eps: float = 1e-6) -> tuple[float, float]:
+    """W2500-0793: Estimate byte-histogram KL(fresh || replay) and return (kl, KL/(1+KL))."""
+    if not fresh_bytes or not replay_bytes:
+        return 0.0, 0.0
+    fh = [eps] * 256
+    rh = [eps] * 256
+    for b in fresh_bytes:
+        fh[b] += 1.0
+    for b in replay_bytes:
+        rh[b] += 1.0
+    ft = sum(fh)
+    rt = sum(rh)
+    kl = 0.0
+    for i in range(256):
+        p = fh[i] / ft
+        q = rh[i] / rt
+        kl += p * math.log(p / q)
+    kl = max(0.0, kl)
+    return kl, kl / (1.0 + kl)
+
+
+def cosine_anneal_replay_ratio(cycle: int, total_cycles: int, r_start: float = 0.5,
+                               r_end: float = 0.2) -> float:
+    """W2500-0797: Cosine-annealed replay ratio schedule over planned cycles."""
+    if total_cycles <= 1:
+        return float(r_end)
+    t = max(0.0, min(1.0, float(cycle) / float(total_cycles - 1)))
+    return float(r_end) + 0.5 * (float(r_start) - float(r_end)) * (1.0 + math.cos(math.pi * t))
+
+
+class TransactionalCursor:
+    """W2500-1879: Commit sidecar cursor only after successful stream flush & trainer rc == 0."""
+    def __init__(self, path: str):
+        self.path = path
+        self.pending: dict[str, int] = {}
+
+    def stage(self, offsets: dict[str, int]) -> None:
+        self.pending = dict(offsets)
+
+    def commit(self, flush_ok: bool, trainer_rc: int) -> bool:
+        if not flush_ok or int(trainer_rc) != 0:
+            return False
+        save_offsets(self.path, self.pending)
+        return True
+
+
+def utf8_safe_truncate_bytes(data: bytes, max_bytes: int, append_newline: bool = True) -> bytes:
+    """W2500-1880: Truncate bytes at a valid UTF-8 character boundary within max_bytes."""
+    if max_bytes <= 0:
+        return b""
+    budget = max_bytes - 1 if (append_newline and max_bytes >= 1) else max_bytes
+    if len(data) <= budget:
+        out = data
+    else:
+        end = budget
+        while end > 0 and (data[end] & 0xC0) == 0x80:
+            end -= 1
+        # Verify the leading byte at end-1..budget doesn't start an incomplete multibyte sequence
+        while end > 0:
+            try:
+                data[:end].decode("utf-8")
+                break
+            except UnicodeDecodeError:
+                end -= 1
+        out = data[:end]
+    if append_newline and (not out or not out.endswith(b"\n")):
+        out = out + b"\n"
+    return out
+
+
+def write_all_retry(stream, data: bytes, max_retries: int = 8) -> int:
+    """W2500-1896: Retry loop handling short writes and InterruptedError on pipes."""
+    view = memoryview(data)
+    total = 0
+    retries = 0
+    while total < len(view):
+        try:
+            n = stream.write(view[total:])
+            if n is None:
+                n = len(view) - total
+            if n <= 0:
+                retries += 1
+                if retries > max_retries:
+                    raise OSError("short write stalled after retries")
+                continue
+            total += n
+            retries = 0
+        except InterruptedError:
+            retries += 1
+            if retries > max_retries:
+                raise
+    return total
+
 def run_self_test() -> int:
     # 1. QualityFilter (W2500-0852)
     qf = QualityFilter(min_bytes=40)
@@ -1912,8 +2225,84 @@ def run_self_test() -> int:
         adr.add(f"new_{k}".encode(), priority=1.0)
     assert len(adr._items) == 4 and adr.sample() != b""
 
+
+    # Wave 6C self-tests (14 improvements: W2500-0779..0797, 1879, 1880, 1896)
+    lsr = LossStratifiedReplay(high_loss_threshold=3.0, priority_share=0.5, seed=1)
+    lsr.add(b"easy", 1.2)
+    lsr.add(b"hard", 4.8)
+    assert lsr.sample() in (b"easy", b"hard") and len(lsr.priority_slab) == 1
+
+    ncr = NgramCoverageReplay(num_buckets=16, seed=2)
+    ncr.add(b"hyperbolic manifold alpha")
+    ncr.add(b"poincare geodesic beta")
+    assert ncr.sample() != b""
+
+    arc = AdaptiveReplayController(ratio=0.30, step=0.05, floor=0.10, ceiling=0.60, improve_streak_req=2)
+    arc.update(2.50)
+    arc.update(2.40)
+    r_down = arc.update(2.30)
+    assert abs(r_down - 0.25) < 1e-6
+    r_up = arc.update(2.45)
+    assert abs(r_up - 0.30) < 1e-6
+
+    arb = AnchoredReplayBuffer(anchor_share=1.0, max_anchor_bytes=64, seed=3)
+    arb.pin_best_anchor(b"ANCHOR_GOLDEN_BEST_CKPT_SLICE_2026")
+    assert b"ANCHOR" in arb.sample(win_bytes=32)
+
+    doc_ch = doc_aligned_replay_chunk(b"doc one\n\ndoc two\n\ndoc three", ctx_len=16, seed=4)
+    assert len(doc_ch) <= 16 and len(doc_ch) > 0
+
+    comp, dups = compact_replay_blocks(b"A" * 64 + b"A" * 64 + b"B" * 64, block_size=64, dup_threshold=0.05)
+    assert dups == 1 and len(comp) == 128
+
+    rqt = RareByteQuotaTracker(rare_threshold=2, quota=0.02, seed=5)
+    assert rqt.observe(b"\xff\xfe rare") and rqt.sample_rare() != b""
+
+    ewr = EpochWithoutReplacementSampler(n_blocks=5, seed=6)
+    seen_ep1 = [ewr.next_index() for _ in range(5)]
+    assert sorted(seen_ep1) == [0, 1, 2, 3, 4] and ewr.epoch == 1
+
+    tws = temperature_weighted_sample([(b"lo", 0.1), (b"hi", 10.0)], replay_temp=0.1, seed=7)
+    assert tws == b"hi"
+
+    kl_val, kl_share = kl_scaled_replay_share(b"aaaaabbbbb", b"zzzzzyyyyy")
+    assert kl_val > 0.0 and 0.0 < kl_share < 1.0
+
+    r0 = cosine_anneal_replay_ratio(0, 10, 0.5, 0.2)
+    r9 = cosine_anneal_replay_ratio(9, 10, 0.5, 0.2)
+    assert abs(r0 - 0.5) < 1e-6 and abs(r9 - 0.2) < 1e-6
+
+    tmp_tc = "/tmp/wubu_wave6c_tc.json"
+    if os.path.exists(tmp_tc):
+        os.remove(tmp_tc)
+    tc = TransactionalCursor(tmp_tc)
+    tc.stage({"ds": 42})
+    assert tc.commit(flush_ok=True, trainer_rc=1) is False and not os.path.exists(tmp_tc)
+    assert tc.commit(flush_ok=True, trainer_rc=0) is True and os.path.exists(tmp_tc)
+    os.remove(tmp_tc)
+
+    # Multi-byte UTF-8 safe truncation (rocket emoji is 4 bytes)
+    u_trunc = utf8_safe_truncate_bytes("hello🚀world".encode("utf-8"), max_bytes=8, append_newline=True)
+    assert u_trunc.decode("utf-8").endswith("\n") and len(u_trunc) <= 8
+
+    class _ShortPipe:
+        def __init__(self):
+            self.buf = bytearray()
+            self.calls = 0
+        def write(self, b):
+            self.calls += 1
+            if self.calls == 1:
+                raise InterruptedError()
+            chunk = bytes(b[:3])
+            self.buf.extend(chunk)
+            return len(chunk)
+    spipe = _ShortPipe()
+    nw = write_all_retry(spipe, b"abcdefghi")
+    assert nw == 9 and bytes(spipe.buf) == b"abcdefghi"
+
     print(json.dumps({
         "self_test": "PASS",
+        "wave6c_replay_stream": {"compacted_dups": dups, "kl_share": round(kl_share, 4), "short_pipe_bytes": nw},
         "wave5c_basin_router": {
             "agi_mix_basins": len(agi_basins),
             "health_fallback_events": ht.fallback_events,
@@ -1946,6 +2335,8 @@ def main() -> int:
     ap.add_argument("--batch-rows", type=int, default=100, help="Rows per Parquet API page (<=100)")
     ap.add_argument("--max-bytes", type=int, default=0, help="Max UTF-8 bytes to stream (0 = infinite)")
     ap.add_argument("--replay-file", default="", help="Optional local replay corpus path to interleave")
+    ap.add_argument("--replay-temp", type=float, default=1.0,
+                    help="W2500-0791: softmax temperature for priority replay sampling")
     ap.add_argument("--replay-ratio", type=float, default=0.0, help="Fraction of streamed bytes from replay-file (0..0.9)")
     ap.add_argument("--seed", type=int, default=0, help="Weighted-mix and replay PRNG seed (0 = time-based for replay)")
     ap.add_argument("--out-file", default="", help="Optional output file path instead of stdout")

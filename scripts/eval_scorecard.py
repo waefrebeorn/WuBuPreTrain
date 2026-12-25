@@ -1181,6 +1181,8 @@ def _parse_args(argv=None):
                         help="Optional minimum accuracy gate (%) for ruler_reasoning")
     parser.add_argument("--min-code-math-acc", type=float, default=None,
                         help="Optional minimum accuracy gate (%) for longbench_code_math")
+    parser.add_argument("--scorecard-md", action="store_true",
+                        help="W2500-2294: emit pipe-delimited markdown scorecard table to stdout")
     parser.add_argument("--self-test", action="store_true",
                         help="Run offline self-test of 2026 NIAH/RULER/Code-Math suites and gates")
     parser.add_argument("--max-contamination", type=float, default=0.05,
@@ -1273,6 +1275,67 @@ def _evaluate_long_context_gates(metrics, min_niah=None, min_ruler=None, min_cod
     return gate
 
 
+
+# =============================================================================
+# Wave 6C: Eval Scorecard Safety & Formatting (W2500-2282, 2286, 2294, 2296)
+# =============================================================================
+
+def validate_finite_metrics(metrics_dict):
+    """W2500-2296: Reject NaN or Inf metrics; returns (ok, bad_keys, exit_code=0 or 5)."""
+    bad = []
+    for k, v in sorted(metrics_dict.items()):
+        if isinstance(v, (int, float)) and not math.isfinite(float(v)):
+            bad.append(k)
+    return (len(bad) == 0), bad, (0 if not bad else 5)
+
+
+def verify_ppl_bpc_consistency(bpc, ppl, rel_tol=1e-3):
+    """W2500-2286: Verify PPL == 2**BPC within configurable relative tolerance."""
+    if not (math.isfinite(float(bpc)) and math.isfinite(float(ppl))):
+        return False, float("inf")
+    expected = 2.0 ** float(bpc)
+    rel_err = abs(float(ppl) - expected) / max(1.0, expected)
+    return (rel_err <= float(rel_tol)), rel_err
+
+
+def evaluate_regression_exit_code(bpc=None, max_bpc=None, tps=None, min_tps=None,
+                                  weight_mb=None, max_mb=None):
+    """W2500-2282: Structured scorecard exit codes (0=PASS, 2=BPC, 3=TPS, 4=MB, 5=non-finite)."""
+    check_vals = {}
+    for k, v in (("bpc", bpc), ("tps", tps), ("weight_mb", weight_mb)):
+        if v is not None:
+            check_vals[k] = v
+    ok_fin, _, fin_rc = validate_finite_metrics(check_vals)
+    if not ok_fin:
+        return fin_rc
+    if bpc is not None and max_bpc is not None and float(bpc) > float(max_bpc):
+        return 2
+    if tps is not None and min_tps is not None and float(tps) < float(min_tps):
+        return 3
+    if weight_mb is not None and max_mb is not None and float(weight_mb) > float(max_mb):
+        return 4
+    return 0
+
+
+def format_scorecard_markdown(scorecard):
+    """W2500-2294: Emit a pipe-delimited markdown table block for checkpoints/training_log.md."""
+    lines = [
+        "| Benchmark | Raw Acc (%) | Norm Acc (%) | Random (%) |",
+        "| --- | ---: | ---: | ---: |",
+    ]
+    bms = scorecard.get("benchmarks") or {}
+    for name, m in sorted(bms.items()):
+        raw = float(m.get("acc_raw", 0.0))
+        nrm = float(m.get("acc_norm", 0.0))
+        rnd = float(m.get("random_baseline", 0.0))
+        lines.append("| %s | %.2f | %.2f | %.2f |" % (name, raw, nrm, rnd))
+    macro = scorecard.get("macro_average") or {}
+    if "acc_norm" in macro:
+        lines.append("| **Macro Average** | %.2f | %.2f | - |" % (
+            float(macro.get("acc_raw", 0.0)), float(macro.get("acc_norm", 0.0))
+        ))
+    return "\n".join(lines)
+
 def _run_self_test():
     n1 = _offline_niah_single_items(probe_bytes=256, depths=(0.1, 0.5, 0.9))
     n2 = _offline_niah_multi_items(probe_bytes=256, n_needles=4)
@@ -1289,8 +1352,27 @@ def _run_self_test():
     g_pass = _evaluate_long_context_gates({"niah_single": {"acc_norm": 80.0}}, min_niah=70.0)
     g_fail = _evaluate_long_context_gates({"niah_single": {"acc_norm": 50.0}}, min_niah=70.0)
     assert g_pass["passed"] and not g_fail["passed"]
+
+    # Wave 6C self-tests (W2500-2282, 2286, 2294, 2296)
+    ok_f, bad_f, rc_f = validate_finite_metrics({"bpc": 1.9, "tps": 25000.0})
+    assert ok_f and not bad_f and rc_f == 0
+    ok_bad, bad_keys, rc_bad = validate_finite_metrics({"bpc": float("nan"), "tps": float("inf")})
+    assert (not ok_bad) and len(bad_keys) == 2 and rc_bad == 5
+    ok_pb, err_pb = verify_ppl_bpc_consistency(2.0, 4.0)
+    assert ok_pb and err_pb < 1e-9
+    ok_pb_bad, _ = verify_ppl_bpc_consistency(2.0, 9.5)
+    assert not ok_pb_bad
+    assert evaluate_regression_exit_code(bpc=1.8, max_bpc=2.0, tps=20000, min_tps=10000, weight_mb=10, max_mb=50) == 0
+    assert evaluate_regression_exit_code(bpc=2.5, max_bpc=2.0) == 2
+    assert evaluate_regression_exit_code(tps=500, min_tps=1000) == 3
+    assert evaluate_regression_exit_code(weight_mb=100, max_mb=50) == 4
+    assert evaluate_regression_exit_code(bpc=float("nan"), max_bpc=2.0) == 5
+    md_tbl = format_scorecard_markdown({"benchmarks": {"hellaswag": {"acc_raw": 40.0, "acc_norm": 42.5, "random_baseline": 25.0}}, "macro_average": {"acc_raw": 40.0, "acc_norm": 42.5}})
+    assert "| hellaswag | 40.00 | 42.50 | 25.00 |" in md_tbl and "| **Macro Average** |" in md_tbl
+
     print(json.dumps({
         "self_test": "PASS",
+        "wave6c_eval_gates": {"finite_rc_on_nan": rc_bad, "ppl_bpc_err": round(err_pb, 9), "markdown_rows": len(md_tbl.splitlines())},
         "niah_single_items": len(n1),
         "niah_multi_items": len(n2),
         "ruler_reasoning_items": len(rr),
@@ -1415,6 +1497,8 @@ def main(argv=None):
     }
 
     _print_scorecard(scorecard)
+    if getattr(args, "scorecard_md", False):
+        print(format_scorecard_markdown(scorecard))
     if domain_bpc:
         print("Per-domain Val BPC:", ", ".join("%s=%.4f" % (k, v["val_bpc"]) for k, v in sorted(domain_bpc.items())))
     if delta_vs_prev and delta_vs_prev.get("delta_macro_acc_norm") is not None:

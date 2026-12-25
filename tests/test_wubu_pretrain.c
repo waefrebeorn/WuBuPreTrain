@@ -5584,6 +5584,288 @@ static void test_wave5c_infra(void)
     wubu_free(&m);
 }
 
+
+/* ============================================================================
+ * Wave 6C Infrastructure Upgrades Test Suite (Domains 04, 08, 09, 10)
+ * ============================================================================ */
+static void wave6c_sample_weight_worker(int worker_rank, int active_workers, void *shared_ctx,
+                                        double *local_grad, size_t n_params,
+                                        double *local_loss_out, size_t *local_samples_out)
+{
+    (void)active_workers;
+    (void)shared_ctx;
+    size_t s = (worker_rank == 0) ? 1u : 3u;
+    double val = (worker_rank == 0) ? 1.0 : 5.0;
+    for (size_t i = 0u; i < n_params; i++) local_grad[i] = val;
+    *local_loss_out = val * (double)s;
+    *local_samples_out = s;
+}
+
+static void test_wave6c_infra(void)
+{
+    printf("\n--- Wave 6C: Data Replay Ring, Hive DiLoCo, Modularity & Eval Safety ---\n");
+
+    /* W2500-0781: C11 power-of-two replay ring in stream path */
+    {
+        WuBuReplayRing rr;
+        CHECK(wubu_replay_ring_init(&rr, 100u) == 0 && rr.cap == 128u && rr.mask == 127u,
+              "W2500-0781 replay ring power-of-two cap=%zu mask=%zu", rr.cap, rr.mask);
+        uint8_t stream[200];
+        for (size_t i = 0u; i < sizeof(stream); i++) stream[i] = (uint8_t)(i & 0xffu);
+        wubu_replay_ring_push(&rr, stream, sizeof(stream));
+        CHECK(rr.filled == 128u, "W2500-0781 replay ring filled capped at %zu", rr.filled);
+        uint8_t win[32];
+        CHECK(wubu_replay_ring_sample_window(&rr, 42ull, win, sizeof(win)) == 0,
+              "W2500-0781 replay ring window sample succeeded");
+        /* Verify sampled bytes are contiguous modulo 256 from stream tail */
+        bool contig = true;
+        for (size_t i = 1u; i < sizeof(win); i++) {
+            uint8_t expected = (uint8_t)((win[i - 1u] + 1u) & 0xffu);
+            if (win[i] != expected && win[i] != (uint8_t)(200u - 128u)) { contig = false; break; }
+        }
+        CHECK(contig, "W2500-0781 replay ring window bytes coherent");
+        wubu_replay_ring_free(&rr);
+    }
+
+    /* W2500-1908, 1922, 1925: Sample-count weighted hive reduction + outer version + heartbeats */
+    {
+        WuBuComputeHive hive;
+        CHECK(wubu_compute_hive_init(&hive, 2, 8u) == 0, "W2500-1908 hive init");
+        wubu_compute_hive_set_weight_mode(&hive, WUBU_HIVE_WEIGHT_SAMPLE_WEIGHTED);
+        double avg_loss = 0.0;
+        CHECK(wubu_compute_hive_step(&hive, wave6c_sample_weight_worker, NULL, &avg_loss) == 0,
+              "W2500-1908 weighted hive step");
+        /* (1*1 + 3*5) / 4 = 4.0 */
+        CHECK(fabs(hive.agg_grad[0] - 4.0) < 1e-9 && fabs(avg_loss - 4.0) < 1e-9,
+              "W2500-1908 sample-weighted reduction exact (grad=%.4f loss=%.4f)",
+              hive.agg_grad[0], avg_loss);
+        CHECK(wubu_compute_hive_outer_version(&hive) == 0ull, "W2500-1922 initial outer version 0");
+        wubu_compute_hive_bump_outer_version(&hive);
+        CHECK(wubu_compute_hive_outer_version(&hive) == 1ull, "W2500-1922 outer version bumped to 1");
+        int stale = -1;
+        CHECK(wubu_compute_hive_check_heartbeats(&hive, 60000000000ull, &stale) == 0 && stale == 0,
+              "W2500-1925 worker heartbeats live (stale=%d)", stale);
+        wubu_compute_hive_destroy(&hive);
+    }
+
+    /* W2500-1909: Chunked parameter all-reduce primitive */
+    {
+        float w0[64], w1[64], w2[64], out[64];
+        for (int i = 0; i < 64; i++) { w0[i] = (float)i; w1[i] = (float)(2 * i); w2[i] = (float)(3 * i); }
+        const float *ptrs[3] = { w0, w1, w2 };
+        CHECK(wubu_hive_allreduce_params_f32(ptrs, 3, 64u, 16u, true, out) == 0,
+              "W2500-1909 chunked allreduce succeeded");
+        bool ok = true;
+        for (int i = 0; i < 64; i++) if (fabsf(out[i] - (float)(2 * i)) > 1e-5f) ok = false;
+        CHECK(ok, "W2500-1909 chunked allreduce mean exact across 4 chunks");
+    }
+
+    /* W2500-1913, 1914, 1915, 1921, 1922: DiLoCo pseudo-gradient + outer Nesterov + staleness + version fence */
+    {
+        float init_p[4] = { 10.0f, 20.0f, 30.0f, 40.0f };
+        WuBuDiLoCoState ds;
+        CHECK(wubu_diloco_init(&ds, init_p, 4u, 8, 0.5, 0.9, 2ull) == 0 &&
+              ds.sync_every_local_steps == 8,
+              "W2500-1913 DiLoCo init with K=8, lr=0.5, beta=0.9, max_staleness=2");
+        float loc0[4] = { 9.0f, 19.0f, 29.0f, 39.0f };   /* delta = +1 */
+        float loc1[4] = { 7.0f, 17.0f, 27.0f, 37.0f };   /* delta = +3 */
+        const float *locs[2] = { loc0, loc1 };
+        uint64_t vers[2] = { 0ull, 0ull };
+        int accepted = 0;
+        CHECK(wubu_diloco_version_fence(&ds, 0ull) && !wubu_diloco_version_fence(&ds, 1ull),
+              "W2500-1922 DiLoCo version fence exact");
+        CHECK(wubu_diloco_compute_pseudo_grad(&ds, locs, vers, 2, &accepted) == 0 && accepted == 2,
+              "W2500-1914 DiLoCo pseudo-grad accepted=%d", accepted);
+        CHECK(fabsf(ds.pseudo_grad[0] - 2.0f) < 1e-5f,
+              "W2500-1914 DiLoCo averaged pseudo-grad=%.4f (expected 2.0)", ds.pseudo_grad[0]);
+        float bcast[4];
+        CHECK(wubu_diloco_outer_nesterov_step(&ds, bcast) == 0 && ds.outer_version == 1ull,
+              "W2500-1915 DiLoCo outer Nesterov step incremented version=%llu",
+              (unsigned long long)ds.outer_version);
+        /* m_new = 2.0, nesterov_g = 2.0 + 0.9*2.0 = 3.8, new_p = 10 - 0.5*3.8 = 8.1 */
+        CHECK(fabsf(bcast[0] - 8.1f) < 1e-4f,
+              "W2500-1915 DiLoCo outer Nesterov update exact (%.4f vs 8.1)", bcast[0]);
+        /* Staleness weight: outer_version=1, worker_ver=0 -> lag=1 -> weight=0.5 */
+        CHECK(fabs(wubu_diloco_staleness_weight(&ds, 0ull) - 0.5) < 1e-9,
+              "W2500-1921 staleness lag=1 downweighted to 0.5");
+        ds.outer_version = 5ull;
+        CHECK(wubu_diloco_staleness_weight(&ds, 0ull) == 0.0,
+              "W2500-1921 staleness lag=5 > max_staleness=2 rejected (0.0)");
+        wubu_diloco_destroy(&ds);
+    }
+
+    /* W2500-1930: Framed TCP hive message codec */
+    {
+        const char msg[] = "wubu-hive-sync";
+        uint8_t wire[128];
+        size_t written = 0u;
+        CHECK(wubu_hive_frame_encode(7u, 12345ull, msg, (uint32_t)strlen(msg), 64u,
+                                     wire, sizeof(wire), &written) == 0 &&
+              written == WUBU_HIVE_FRAME_HEADER_BYTES + strlen(msg),
+              "W2500-1930 framed TCP encode wrote %zu bytes", written);
+        WuBuHiveFrameHeader hdr;
+        const uint8_t *payload = NULL;
+        CHECK(wubu_hive_frame_decode(wire, written, 64u, &hdr, &payload) == 0 &&
+              hdr.magic == WUBU_HIVE_FRAME_MAGIC && hdr.msg_type == 7u &&
+              hdr.version == 12345ull && hdr.payload_len == strlen(msg) &&
+              memcmp(payload, msg, strlen(msg)) == 0,
+              "W2500-1930 framed TCP decode round-trip exact");
+        CHECK(wubu_hive_frame_decode(wire, written, 16u, &hdr, &payload) == -3,
+              "W2500-1930 framed TCP rejects oversized frame");
+    }
+
+    /* W2500-2003, 2004, 2005, 2031, 2032, 2035, 2037, 2039: Tensor Directory & Modularity */
+    {
+        CHECK(wubu_align_up_64(0ull) == 0ull && wubu_align_up_64(1ull) == 64ull &&
+              wubu_align_up_64(64ull) == 64ull && wubu_align_up_64(65ull) == 128ull,
+              "W2500-2039 64-byte alignment helper exact");
+        CHECK(wubu_tensor_name_valid_prefix("layer.0.w_in") &&
+              wubu_tensor_name_valid_prefix("mod.vision_zephyr.stem") &&
+              !wubu_tensor_name_valid_prefix("rogue_weight"),
+              "W2500-2032 tensor name prefix validation");
+        WuBuTensorDir dir;
+        CHECK(wubu_tensor_dir_init(&dir, 4u) == 0, "W2500-2005 tensor dir init");
+        WuBuTensorDirEntry e1 = { "layer.1.w_out", 128ull, 256ull, 64ull, 2u, {8,8,0,0}, WUBU_DTYPE_F32, 0u };
+        WuBuTensorDirEntry e2 = { "layer.0.w_in",  64ull,  256ull, 64ull, 2u, {8,8,0,0}, WUBU_DTYPE_F16, WUBU_TENSOR_FLAG_FROZEN };
+        wubu_tensor_dir_add(&dir, &e1);
+        wubu_tensor_dir_add(&dir, &e2);
+        CHECK(!wubu_tensor_dir_is_canonical(&dir), "W2500-2031 unsorted dir detected");
+        wubu_tensor_dir_sort_canonical(&dir);
+        CHECK(wubu_tensor_dir_is_canonical(&dir), "W2500-2031 canonical sort verified");
+        const WuBuTensorDirEntry *found = wubu_tensor_dir_find(&dir, "layer.0.w_in");
+        CHECK(found && found->dtype == WUBU_DTYPE_F16 && wubu_tensor_is_frozen(found),
+              "W2500-2004/2005/2035 binary search lookup, dtype tag, and frozen flag");
+        char skv[128];
+        CHECK(wubu_tensor_format_shape_kv(found, skv, sizeof(skv)) == 0 &&
+              strcmp(skv, "tensor.layer.0.w_in.shape=[8,8]") == 0,
+              "W2500-2003 per-tensor shape KV emission (%s)", skv);
+        WuBuTensorAlias aliases[1] = { { "legacy.w", "layer.0.w_in" } };
+        CHECK(strcmp(wubu_tensor_resolve_alias("legacy.w", aliases, 1u), "layer.0.w_in") == 0 &&
+              strcmp(wubu_tensor_resolve_alias("head.lm_w", aliases, 1u), "head.lm_w") == 0,
+              "W2500-2037 tensor alias resolution");
+        wubu_tensor_dir_free(&dir);
+    }
+
+    /* W2500-2183, 2189, 2207: Ball plugin ops ABI + tangent-space LoRA ball plugin */
+    {
+        const WuBuBallPluginOps *ops = wubu_lora_ball_plugin_ops();
+        CHECK(wubu_ball_plugin_validate_abi(ops), "W2500-2183/2189 LoRA plugin ABI valid");
+        WuBuBallPluginOps bad = *ops;
+        bad.abi_version = WUBU_PLUGIN_ABI + 99u;
+        CHECK(!wubu_ball_plugin_validate_abi(&bad), "W2500-2189 mismatched plugin ABI rejected");
+
+        WuBuLoRABallPlugin lora;
+        CHECK(wubu_lora_ball_plugin_init(&lora, 16u, 4u, 8.0, 1337ull) == 0, "W2500-2207 LoRA plugin init");
+        float x[16], y[16], dout[16], din[16];
+        for (int i = 0; i < 16; i++) { x[i] = 0.1f * (float)(i + 1); dout[i] = 0.05f; }
+        CHECK(ops->forward(&lora, x, y, 16u) == 0, "W2500-2207 LoRA forward");
+        /* Since B=0 initially, forward is exact identity y == x */
+        double id_err = 0.0;
+        for (int i = 0; i < 16; i++) id_err += fabs((double)y[i] - (double)x[i]);
+        CHECK(id_err < 1e-6, "W2500-2207 LoRA zero-init B gives exact identity (err=%.2e)", id_err);
+        CHECK(ops->backward(&lora, x, dout, din, 16u, 0.1) == 0, "W2500-2207 LoRA backward step");
+        CHECK(ops->forward(&lora, x, y, 16u) == 0, "W2500-2207 LoRA forward after update");
+        double delta = 0.0;
+        for (int i = 0; i < 16; i++) delta += fabs((double)y[i] - (double)x[i]);
+        CHECK(delta > 1e-5, "W2500-2207 LoRA update modifies tangent output (delta=%.4e)", delta);
+
+        size_t sz = ops->state_size(&lora);
+        uint8_t *blob = (uint8_t *)malloc(sz);
+        size_t written = 0u;
+        CHECK(blob && ops->save(&lora, blob, sz, &written) == 0 && written == sz,
+              "W2500-2207 LoRA plugin save (%zu bytes)", written);
+        WuBuLoRABallPlugin lora2;
+        CHECK(wubu_lora_ball_plugin_init(&lora2, 16u, 4u, 8.0, 99ull) == 0 &&
+              ops->load(&lora2, blob, written) == 0,
+              "W2500-2207 LoRA plugin load round-trip");
+        float y2[16];
+        ops->forward(&lora2, x, y2, 16u);
+        double rt_err = 0.0;
+        for (int i = 0; i < 16; i++) rt_err += fabs((double)y[i] - (double)y2[i]);
+        CHECK(rt_err < 1e-6, "W2500-2207 LoRA save/load forward parity (err=%.2e)", rt_err);
+        free(blob);
+        wubu_lora_ball_plugin_free(&lora2);
+        wubu_lora_ball_plugin_free(&lora);
+    }
+
+    /* W2500-2065, 2253, 2261, 2265, 2269, 2270, 2274, 2326, 2338, 2431: Model Eval & Safety */
+    {
+        WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
+        cfg.d_model = 16; cfg.d_ff = 32; cfg.n_layers = 2; cfg.ctx_len = 16; cfg.n_heads = 2;
+        WuBuModel m;
+        CHECK(wubu_init(&m, &cfg, 777ull) == 0, "Wave 6C tiny model init");
+
+        /* W2500-2065: Borrowed params pointer mode */
+        WuBuModel borrowed;
+        CHECK(wubu_model_attach_borrowed_params(&borrowed, &cfg, m.params, m.n_params) == 0 &&
+              borrowed.borrowed_params && borrowed.params == m.params,
+              "W2500-2065 borrowed params pointer attached without copy");
+        wubu_free(&borrowed); /* Must NOT free m.params! (Verified by ASan/LSan) */
+
+        uint8_t corpus[192];
+        for (size_t i = 0u; i < sizeof(corpus); i++) corpus[i] = (uint8_t)(32u + (i * 17u + 5u) % 95u);
+
+        /* W2500-2261: Gradient-free eval forward path */
+        WuBuEvalStats es_ng;
+        CHECK(wubu_eval_bytes_nograd(&m, corpus, sizeof(corpus), 4, &es_ng) == 0 &&
+              isfinite(es_ng.bpc) && es_ng.tokens_evaluated > 0u,
+              "W2500-2261 gradient-free eval BPC=%.4f tokens=%zu", es_ng.bpc, es_ng.tokens_evaluated);
+
+        /* W2500-2253, 2265, 2269: Sliding-window eval with context warmup + scored bytes + p50/p95 */
+        WuBuSlidingEvalStats sw;
+        CHECK(wubu_eval_sliding_window(&m, corpus, sizeof(corpus), 8u, 16u, 6, &sw) == 0 &&
+              sw.n_windows == 6u && sw.scored_bytes == 96u &&
+              isfinite(sw.bpc) && sw.p95_ms >= sw.p50_ms && sw.p50_ms >= 0.0,
+              "W2500-2253/2265/2269 sliding-window eval BPC=%.4f scored=%zu p50=%.3fms p95=%.3fms",
+              sw.bpc, sw.scored_bytes, sw.p50_ms, sw.p95_ms);
+
+        /* W2500-2270: Batched eval windows through hive worker pool (must match single-thread nograd) */
+        WuBuEvalStats es_hive;
+        CHECK(wubu_eval_bytes_hive(&m, corpus, sizeof(corpus), 4, 2, &es_hive) == 0 &&
+              es_hive.tokens_evaluated == es_ng.tokens_evaluated &&
+              fabs(es_hive.bpc - es_ng.bpc) < 1e-6,
+              "W2500-2270 hive batched eval matches nograd (hive=%.6f vs ng=%.6f)",
+              es_hive.bpc, es_ng.bpc);
+
+        /* W2500-2274: Cross-check seq_logits final row against forward-backward loss */
+        double l_loss = 0.0, fb_loss = 0.0, l_diff = 0.0;
+        CHECK(wubu_verify_logits_loss_parity(&m, corpus, 12u, &l_loss, &fb_loss, &l_diff) == 0 &&
+              l_diff < 1e-4,
+              "W2500-2274 seq_logits vs forward_backward loss parity (diff=%.2e)", l_diff);
+
+        /* W2500-2326: Per-layer ball containment fraction probe */
+        WuBuBallContainmentReport bcr;
+        CHECK(wubu_probe_ball_containment(&m, corpus, 24u, 1e-4, &bcr) == 0 &&
+              bcr.positions_checked == 24u && bcr.contained_fraction >= 0.99 &&
+              bcr.max_norm2 < 1.0,
+              "W2500-2326 ball containment fraction=%.3f max_norm2=%.5f",
+              bcr.contained_fraction, bcr.max_norm2);
+
+        /* W2500-2338: Step-token versus seq-logits norm & logit parity check */
+        double max_ld = 0.0, max_nd = 0.0;
+        CHECK(wubu_verify_step_seq_parity(&m, corpus, 12u, &max_ld, &max_nd) == 0 &&
+              max_ld < 1e-3 && isfinite(max_nd),
+              "W2500-2338 step_token vs seq_logits parity (max_logit_diff=%.2e, norm2_diff=%.2e)",
+              max_ld, max_nd);
+
+        /* W2500-2431: Refuse loading a checkpoint whose config mismatches */
+        const char *tmp_ckpt = "/tmp/wubu_wave6c_strict_cfg.wubu";
+        CHECK(wubu_save(&m, tmp_ckpt, false) == 0, "W2500-2431 save temp ckpt");
+        WuBuModel m_ok;
+        CHECK(wubu_load_strict_config(&m_ok, tmp_ckpt, &cfg) == 0,
+              "W2500-2431 strict config load accepts matching config");
+        wubu_free(&m_ok);
+        WuBuConfig wrong_cfg = cfg;
+        wrong_cfg.d_model = 32;
+        WuBuModel m_bad;
+        CHECK(wubu_load_strict_config(&m_bad, tmp_ckpt, &wrong_cfg) == WUBU_LOAD_ERR_CONFIG_MISMATCH,
+              "W2500-2431 strict config load refuses mismatched config (-7)");
+        remove(tmp_ckpt);
+
+        wubu_free(&m);
+    }
+}
+
 int main(void)
 {
     test_level0_register();
@@ -5613,6 +5895,7 @@ int main(void)
     test_wave5a_omni_loop_and_plato_key();
     test_wave5b_core_and_kvfs();
     test_wave5c_infra();
+    test_wave6c_infra();
 
     printf("\n=== WuBuPreTrain + WuBu Test Summary: %d passed, %d failed ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

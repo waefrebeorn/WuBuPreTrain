@@ -260,6 +260,7 @@ typedef struct {
     size_t         lo_shell_gate_w;      /* optional [H] per-head shell routing logits (W2500-0156) */
     size_t         lo_delta_be;          /* optional [H] decoupled DeltaNet-2 erase bias (W2500-1258) */
     size_t         off_patch_ent_bias;   /* optional [1] learnable patch entropy bias (W2500-1010) */
+    bool           borrowed_params;      /* W2500-2065: true when params points to externally owned/mapped buffer */
 } WuBuModel;
 
 typedef struct {
@@ -633,5 +634,166 @@ int wubu_generate_stream(const WuBuModel *m,
                          void *user_ctx,
                          uint32_t *out_generated,
                          double *out_tok_per_sec);
+
+
+/* ============================================================================
+ * Wave 6C: C11 Replay Ring, Tensor Directory & Modularity, Ball Plugin ABI,
+ *          Gradient-Free / Sliding-Window / Hive Eval & Safety Probes
+ * ============================================================================ */
+
+/* W2500-0781: C11 power-of-two replay ring in stream path */
+typedef struct {
+    uint8_t *buf;
+    size_t   cap;        /* strict power of two */
+    size_t   mask;       /* cap - 1 */
+    size_t   write_pos;
+    size_t   filled;
+} WuBuReplayRing;
+
+int  wubu_replay_ring_init(WuBuReplayRing *r, size_t min_cap_bytes);
+void wubu_replay_ring_free(WuBuReplayRing *r);
+void wubu_replay_ring_push(WuBuReplayRing *r, const uint8_t *data, size_t len);
+int  wubu_replay_ring_sample_window(const WuBuReplayRing *r, uint64_t rng,
+                                    uint8_t *out_buf, size_t win_len);
+
+/* W2500-2003, 2004, 2005, 2031, 2032, 2035, 2037, 2039: Tensor Directory & Modularity */
+typedef enum {
+    WUBU_DTYPE_F32  = 0,
+    WUBU_DTYPE_F16  = 1,
+    WUBU_DTYPE_BF16 = 2,
+    WUBU_DTYPE_INT8 = 3,
+    WUBU_DTYPE_F64  = 4
+} WuBuTensorDtype;
+
+#define WUBU_TENSOR_FLAG_FROZEN (1u << 0)
+
+typedef struct {
+    char            name[96];
+    uint64_t        offset;
+    uint64_t        byte_len;
+    uint64_t        numel;
+    uint32_t        rank;
+    uint64_t        shape[4];
+    WuBuTensorDtype dtype;
+    uint32_t        flags;
+} WuBuTensorDirEntry;
+
+typedef struct {
+    WuBuTensorDirEntry *entries;
+    size_t              count;
+    size_t              cap;
+} WuBuTensorDir;
+
+typedef struct {
+    const char *old_name;
+    const char *new_name;
+} WuBuTensorAlias;
+
+uint64_t wubu_align_up_64(uint64_t offset);
+bool     wubu_tensor_name_valid_prefix(const char *name);
+int      wubu_tensor_dir_init(WuBuTensorDir *dir, size_t init_cap);
+void     wubu_tensor_dir_free(WuBuTensorDir *dir);
+int      wubu_tensor_dir_add(WuBuTensorDir *dir, const WuBuTensorDirEntry *entry);
+void     wubu_tensor_dir_sort_canonical(WuBuTensorDir *dir);
+bool     wubu_tensor_dir_is_canonical(const WuBuTensorDir *dir);
+const WuBuTensorDirEntry *wubu_tensor_dir_find(const WuBuTensorDir *dir, const char *name);
+bool     wubu_tensor_is_frozen(const WuBuTensorDirEntry *entry);
+int      wubu_tensor_format_shape_kv(const WuBuTensorDirEntry *entry, char *out_buf, size_t out_cap);
+const char *wubu_tensor_resolve_alias(const char *name, const WuBuTensorAlias *aliases, size_t n_aliases);
+
+/* W2500-2065: Borrowed params pointer mode */
+int wubu_model_attach_borrowed_params(WuBuModel *m, const WuBuConfig *cfg,
+                                      float *ext_params, size_t ext_n_params);
+
+/* W2500-2183, 2189, 2207: Ball Plugin Ops Interface, ABI Version & Tangent-Space LoRA Plugin */
+#define WUBU_PLUGIN_ABI 1u
+
+typedef struct WuBuBallPluginOps {
+    const char *name;
+    uint32_t    abi_version;
+    int  (*forward)(void *plugin_state, const float *in_tangent, float *out_tangent, size_t dim);
+    int  (*backward)(void *plugin_state, const float *in_tangent, const float *dout_tangent,
+                     float *din_tangent, size_t dim, double lr);
+    size_t (*state_size)(const void *plugin_state);
+    int  (*save)(const void *plugin_state, uint8_t *buf, size_t cap, size_t *out_written);
+    int  (*load)(void *plugin_state, const uint8_t *buf, size_t len);
+} WuBuBallPluginOps;
+
+bool wubu_ball_plugin_validate_abi(const WuBuBallPluginOps *ops);
+
+typedef struct {
+    size_t  dim;
+    size_t  rank;
+    double  alpha;
+    float  *A; /* [rank x dim] */
+    float  *B; /* [dim x rank] */
+} WuBuLoRABallPlugin;
+
+int  wubu_lora_ball_plugin_init(WuBuLoRABallPlugin *p, size_t dim, size_t rank, double alpha, uint64_t seed);
+void wubu_lora_ball_plugin_free(WuBuLoRABallPlugin *p);
+const WuBuBallPluginOps *wubu_lora_ball_plugin_ops(void);
+
+/* W2500-2253, 2261, 2265, 2269, 2270, 2274, 2326, 2338, 2431: Eval & Safety Probes */
+#define WUBU_LOAD_ERR_CONFIG_MISMATCH (-7)
+
+typedef struct {
+    double loss;
+    double bpc;
+    double ppl;
+    size_t scored_bytes;
+    size_t n_windows;
+    double p50_ms;
+    double p95_ms;
+} WuBuSlidingEvalStats;
+
+typedef struct {
+    double mean_norm2;
+    double min_norm2;
+    double max_norm2;
+    double contained_fraction; /* fraction of positions strictly < 1.0 - eps */
+    size_t positions_checked;
+} WuBuBallContainmentReport;
+
+int wubu_eval_bytes_nograd(const WuBuModel *m,
+                           const uint8_t *data,
+                           size_t data_len,
+                           int max_seqs,
+                           WuBuEvalStats *out);
+
+int wubu_eval_sliding_window(const WuBuModel *m,
+                             const uint8_t *data,
+                             size_t data_len,
+                             size_t warmup_len,
+                             size_t score_stride,
+                             int max_windows,
+                             WuBuSlidingEvalStats *out);
+
+int wubu_eval_bytes_hive(const WuBuModel *m,
+                         const uint8_t *data,
+                         size_t data_len,
+                         int max_seqs,
+                         int num_workers,
+                         WuBuEvalStats *out);
+
+int wubu_verify_logits_loss_parity(const WuBuModel *m,
+                                   const uint8_t *tokens,
+                                   size_t seq_len,
+                                   double *out_logits_loss,
+                                   double *out_fb_loss,
+                                   double *out_abs_diff);
+
+int wubu_probe_ball_containment(const WuBuModel *m,
+                                const uint8_t *tokens,
+                                size_t seq_len,
+                                double boundary_eps,
+                                WuBuBallContainmentReport *out);
+
+int wubu_verify_step_seq_parity(const WuBuModel *m,
+                                const uint8_t *tokens,
+                                size_t seq_len,
+                                double *out_max_logit_diff,
+                                double *out_max_norm2_diff);
+
+int wubu_load_strict_config(WuBuModel *m, const char *path, const WuBuConfig *expected_cfg);
 
 #endif /* WUBU_MODEL_H */
