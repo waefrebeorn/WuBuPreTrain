@@ -797,6 +797,8 @@ def _update_sitrep(path, scorecard):
         "timestamp": scorecard["timestamp"],
         "checkpoint": scorecard["checkpoint"],
         "macro_average": scorecard["macro_average"],
+        "domain_bpc": scorecard.get("domain_bpc", {}),
+        "delta_vs_prev": scorecard.get("delta_vs_prev"),
         "benchmarks": {
             name: {
                 "acc_norm": value["acc_norm"],
@@ -883,6 +885,115 @@ def _print_scorecard(scorecard):
         )
 
 
+
+def _wilson_ci95(acc_pct, n_samples):
+    """Return (low_pct, high_pct, half_width_pct) 95% Wilson score CI."""
+    if not n_samples or n_samples <= 0:
+        return (0.0, 0.0, 0.0)
+    z = 1.959963984540054
+    p = max(0.0, min(1.0, float(acc_pct) / 100.0))
+    n = float(n_samples)
+    z2 = z * z
+    denom = 1.0 + z2 / n
+    center = (p + z2 / (2.0 * n)) / denom
+    half = (z * math.sqrt((p * (1.0 - p) + z2 / (4.0 * n)) / n)) / denom
+    lo = max(0.0, (center - half) * 100.0)
+    hi = min(100.0, (center + half) * 100.0)
+    return (round(lo, 2), round(hi, 2), round(half * 100.0, 2))
+
+
+def _eval_domain_bpc(bin_path, ckpt_path, domain_spec, timeout):
+    """W2500-2256: Evaluate per-domain val BPC/PPL via --val-domains name=path,..."""
+    import re as _re
+    out = {}
+    if not domain_spec:
+        return out
+    for part in str(domain_spec).split(","):
+        part = part.strip()
+        if not part or "=" not in part:
+            continue
+        dname, dpath = part.split("=", 1)
+        dname, dpath = dname.strip(), dpath.strip()
+        if not dname or not os.path.isfile(dpath):
+            continue
+        proc = subprocess.run(
+            [bin_path, "--eval", ckpt_path, "--val", dpath],
+            capture_output=True,
+            text=True,
+            timeout=max(30, int(timeout) * 3),
+            check=False,
+        )
+        txt = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        mb = _re.search(r"BPC=([0-9]+\.[0-9]+)", txt)
+        mp = _re.search(r"PPL=([0-9]+\.[0-9]+)", txt)
+        if mb:
+            out[dname] = {
+                "val_bpc": round(float(mb.group(1)), 4),
+                "ppl": round(float(mp.group(1)), 4) if mp else None,
+                "path": dpath,
+            }
+    return out
+
+
+def _compute_prev_delta(prev_path, metrics, macro_average, regression_tol):
+    """W2500-2255 & W2500-2377: Compare current scorecard vs previous scorecard."""
+    if not prev_path or not os.path.isfile(prev_path):
+        return None
+    try:
+        with open(prev_path, "r", encoding="utf-8") as f:
+            prev = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return None
+    prev_b = prev.get("benchmarks") or {}
+    prev_macro = (prev.get("macro_average") or {}).get("acc_norm")
+    per_bench = {}
+    for name, cur in metrics.items():
+        if name in prev_b and prev_b[name].get("acc_norm") is not None:
+            per_bench[name] = round(cur["acc_norm"] - float(prev_b[name]["acc_norm"]), 2)
+    delta_macro = (
+        round(macro_average["acc_norm"] - float(prev_macro), 2)
+        if prev_macro is not None
+        else None
+    )
+    regressed = bool(delta_macro is not None and delta_macro < -abs(float(regression_tol)))
+    return {
+        "prev_checkpoint": prev.get("checkpoint"),
+        "prev_timestamp": prev.get("timestamp"),
+        "delta_macro_acc_norm": delta_macro,
+        "per_benchmark_delta": per_bench,
+        "regression_tol": float(regression_tol),
+        "regressed": regressed,
+    }
+
+
+def _append_history_jsonl(path, scorecard):
+    """W2500-2376: Append machine-readable eval history record."""
+    if not path:
+        return
+    parent = os.path.dirname(os.path.abspath(path)) or "."
+    os.makedirs(parent, exist_ok=True)
+    rec = {
+        "timestamp": scorecard["timestamp"],
+        "checkpoint": scorecard["checkpoint"],
+        "macro_acc_norm": round(scorecard["macro_average"]["acc_norm"], 3),
+        "macro_acc_raw": round(scorecard["macro_average"]["acc_raw"], 3),
+        "benchmarks": {
+            k: {
+                "acc_norm": round(v["acc_norm"], 2),
+                "ci95_hw": v.get("ci95_half_width"),
+                "n": v["n_samples"],
+            }
+            for k, v in scorecard["benchmarks"].items()
+        },
+        "domain_bpc": {
+            k: v["val_bpc"] for k, v in (scorecard.get("domain_bpc") or {}).items()
+        },
+        "delta_macro": (scorecard.get("delta_vs_prev") or {}).get("delta_macro_acc_norm"),
+    }
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(rec, sort_keys=True) + "\n")
+
+
 def _positive_int(value):
     parsed = int(value)
     if parsed <= 0:
@@ -902,6 +1013,14 @@ def _parse_args(argv=None):
     parser.add_argument("--update-sitrep", default=None)
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--timeout", type=_positive_int, default=12)
+    parser.add_argument("--val-domains", default=None,
+                        help="Comma-separated name=path validation files for per-domain BPC breakdown")
+    parser.add_argument("--prev-scorecard", default=None,
+                        help="Optional previous scorecard.json for regression delta (defaults to existing --out)")
+    parser.add_argument("--regression-tol", type=float, default=2.0,
+                        help="Macro acc_norm drop threshold (percentage points) to flag regression")
+    parser.add_argument("--history-jsonl", default=None,
+                        help="Append compact eval record to JSONL history file")
     return parser.parse_args(argv)
 
 
@@ -933,7 +1052,12 @@ def main(argv=None):
     metrics = {}
     for name in benchmark_names:
         try:
-            metrics[name] = _evaluate_benchmark(name, args)
+            m = _evaluate_benchmark(name, args)
+            lo, hi, hw = _wilson_ci95(m["acc_norm"], m["n_samples"])
+            m["ci95_low"] = lo
+            m["ci95_high"] = hi
+            m["ci95_half_width"] = hw
+            metrics[name] = m
         except (EvalError, HfLoadError, ValueError) as exc:
             sys.stderr.write("[scorecard] %s failed: %s\n" % (name, exc))
             return 1
@@ -945,6 +1069,10 @@ def main(argv=None):
             sum(m["random_baseline"] for m in metrics.values()) / len(metrics)
         ),
     }
+    prev_path = args.prev_scorecard if args.prev_scorecard else (args.out if os.path.isfile(args.out) else None)
+    delta_vs_prev = _compute_prev_delta(prev_path, metrics, macro_average, args.regression_tol)
+    domain_bpc = _eval_domain_bpc(args.bin, args.checkpoint, args.val_domains, args.timeout)
+
     scorecard = {
         "title": TITLE,
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -952,15 +1080,25 @@ def main(argv=None):
         "evaluator_bin": args.bin,
         "benchmarks": metrics,
         "macro_average": macro_average,
+        "domain_bpc": domain_bpc,
+        "delta_vs_prev": delta_vs_prev,
         "reference_baselines": REFERENCE_BASELINES,
         "reference_sources": REFERENCE_SOURCES,
     }
 
     _print_scorecard(scorecard)
+    if domain_bpc:
+        print("Per-domain Val BPC:", ", ".join("%s=%.4f" % (k, v["val_bpc"]) for k, v in sorted(domain_bpc.items())))
+    if delta_vs_prev and delta_vs_prev.get("delta_macro_acc_norm") is not None:
+        print("Delta vs previous scorecard: %+.2f pp (regressed=%s)" % (
+            delta_vs_prev["delta_macro_acc_norm"], delta_vs_prev["regressed"]
+        ))
     try:
         _atomic_write_json(args.out, scorecard)
         if args.update_sitrep:
             _update_sitrep(args.update_sitrep, scorecard)
+        if args.history_jsonl:
+            _append_history_jsonl(args.history_jsonl, scorecard)
     except (EvalError, OSError) as exc:
         sys.stderr.write("[scorecard] write failed: %s\n" % exc)
         return 1

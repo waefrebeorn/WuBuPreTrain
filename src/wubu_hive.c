@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <math.h>
 #include <time.h>
 #include <unistd.h>
 #include <sys/types.h>
@@ -290,12 +291,33 @@ void wubu_compute_hive_destroy(WuBuComputeHive *hive)
     hive->agg_grad = NULL;
 }
 
+static double hive_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
+}
+
+void wubu_compute_hive_stats(const WuBuComputeHive *hive, WuBuHiveStats *out)
+{
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!hive) return;
+    out->active_workers    = hive->active_workers;
+    out->sync_rounds       = hive->sync_rounds;
+    out->nonfinite_aborts  = hive->nonfinite_aborts;
+    out->zero_sample_skips = hive->zero_sample_skips;
+    out->last_loss         = hive->last_loss;
+    out->last_step_ms      = hive->last_step_ms;
+}
+
 int wubu_compute_hive_step(WuBuComputeHive *hive,
                            wubu_hive_worker_fn worker_fn,
                            void *shared_ctx,
                            double *out_avg_loss)
 {
     if (!hive || !worker_fn || hive->active_workers <= 0) return -1;
+    double t0_ms = hive_now_ms();
     int W = hive->active_workers;
 
     WuBuWorkerCell *stack_cells[32];
@@ -341,10 +363,35 @@ int wubu_compute_hive_step(WuBuComputeHive *hive,
         }
     }
 
+    /* W2500-1810 & W2500-1808: Preflight non-finite guard + zero-sample worker skip */
+    for (int w = 0; w < count; w++) {
+        if (cells[w]->local_samples == 0) {
+            hive->zero_sample_skips++;
+            continue;
+        }
+        bool bad = !isfinite(cells[w]->local_loss);
+        if (!bad) {
+            for (size_t i = 0; i < hive->n_params; i++) {
+                if (!isfinite(cells[w]->local_grad[i])) {
+                    bad = true;
+                    break;
+                }
+            }
+        }
+        if (bad) {
+            hive->nonfinite_aborts++;
+            memset(hive->agg_grad, 0, hive->n_params * sizeof(double));
+            hive->last_step_ms = hive_now_ms() - t0_ms;
+            if (cells != stack_cells) free(cells);
+            return -5;
+        }
+    }
+
     memset(hive->agg_grad, 0, hive->n_params * sizeof(double));
     double total_loss = 0.0;
     size_t total_samples = 0;
     for (int w = 0; w < count; w++) {
+        if (cells[w]->local_samples == 0) continue;
         total_loss    += cells[w]->local_loss;
         total_samples += cells[w]->local_samples;
         for (size_t i = 0; i < hive->n_params; i++) hive->agg_grad[i] += cells[w]->local_grad[i];
@@ -358,6 +405,7 @@ int wubu_compute_hive_step(WuBuComputeHive *hive,
 
     hive->last_samples = total_samples;
     hive->sync_rounds++;
+    hive->last_step_ms = hive_now_ms() - t0_ms;
     if (out_avg_loss) *out_avg_loss = hive->last_loss;
     if (cells != stack_cells) free(cells);
     return 0;
@@ -385,12 +433,28 @@ typedef struct {
 int wubu_hive_checkpoint_save(const char *path, uint32_t space_id, uint64_t step, const double *params, size_t n_params)
 {
     if (!path || !params || n_params == 0) return -1;
-    FILE *fp = fopen(path, "wb");
-    if (!fp) return -2;
+    size_t plen = strlen(path);
+    char *tmp_path = (char *)malloc(plen + 8u);
+    if (!tmp_path) return -2;
+    snprintf(tmp_path, plen + 8u, "%s.tmp", path);
+    FILE *fp = fopen(tmp_path, "wb");
+    if (!fp) { free(tmp_path); return -2; }
     WuBuCkptHeader hdr = { {'W','U','B','2'}, 2u, space_id, 0u, step, (uint64_t)n_params, fnv1a_64(params, n_params * sizeof(double)) };
     size_t w1 = fwrite(&hdr, sizeof(hdr), 1, fp), w2 = fwrite(params, sizeof(double), n_params, fp);
-    fclose(fp);
-    return (w1 == 1 && w2 == n_params) ? 0 : -3;
+    bool ok = (w1 == 1 && w2 == n_params);
+    if (ok && fflush(fp) != 0) ok = false;
+    if (ok) {
+        int fd = fileno(fp);
+        if (fd >= 0 && fsync(fd) != 0) ok = false;
+    }
+    if (fclose(fp) != 0) ok = false;
+    if (ok) {
+        if (rename(tmp_path, path) != 0) ok = false;
+    } else {
+        remove(tmp_path);
+    }
+    free(tmp_path);
+    return ok ? 0 : -3;
 }
 
 int wubu_hive_checkpoint_load(const char *path, uint32_t *out_space_id, uint64_t *out_step, double *params, size_t n_params)
