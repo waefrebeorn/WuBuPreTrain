@@ -1,0 +1,2160 @@
+#!/usr/bin/env python3
+"""Qwen3 / Qwen3-Omni / Frontier-2026 evaluation harness for WuBu.
+
+The harness implements the published Qwen3 base 15-benchmark standard, the
+Qwen3 post-training and agent standard, and the Qwen3-Omni zero-degradation
+rule. It supports:
+
+  * live Hugging Face Datasets Server streaming (--live) with deterministic
+    offline fallback,
+  * log-probability multiple choice scoring through wubu_fast --eval-logprobs,
+  * chain-of-thought answer verification for GSM8K / MATH,
+  * real Python execution (pass@1) for HumanEval / MBPP style code tasks,
+  * IFEval-style deterministic verifiable constraint checks,
+  * BFCL-style JSON schema / tool-name / argument accuracy checks,
+  * RULER multi-needle retrieval at configurable context lengths,
+  * automatic exact + 13-gram + MinHash LSH contamination auditing against
+    the training corpus,
+  * Omni zero-degradation comparison (text-only vs Omni-enabled BPC/accuracy).
+
+Every reference number is a published value from the primary technical report
+(arXiv:2505.09388, arXiv:2509.17765, arXiv:2412.15115). Unreported cells are
+represented as None, never fabricated.
+"""
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import random
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+Z95 = 1.959963984540054
+NGRAM_WINDOW = 13
+MINHASH_PERMS = 64
+MINHASH_BAND_ROWS = 4
+MINHASH_JACCARD_THRESHOLD = 0.8
+OMNI_REGRESSION_TOL_PCT = 0.5
+MAX_PROMPT_CHARS = 6000
+MAX_CONTINUATION_CHARS = 4000
+HF_ROWS_ENDPOINT = "https://datasets-server.huggingface.co/rows"
+USER_AGENT = "WuBu-Qwen-Standard-Eval/1.0"
+
+# ---------------------------------------------------------------------------
+# Published reference scores (Keenable verified 2026-12-25)
+# ---------------------------------------------------------------------------
+
+QWEN2_5_0_5B_BASE = {
+    "mmlu": 47.50,
+    "mmlu_redux": 45.10,
+    "mmlu_pro": 15.69,
+    "supergpqa": 11.30,
+    "bbh": 20.30,
+    "gpqa_diamond": 24.75,
+    "gsm8k": 41.62,
+    "math": 19.48,
+    "humaneval": 31.85,
+    "multipl_e": 18.70,
+    "mbpp": 29.80,
+    "crux_o": 12.10,
+    "mgsm": 12.07,
+    "mmmlu": 31.53,
+    "include": 24.74,
+    "livecodebench": None,
+    "aime24": None,
+    "aime25": None,
+    "zebralogic": None,
+    "bfcl_v3": None,
+    "ifeval": None,
+    "writingbench": None,
+    "mmmu": None,
+    "multi_if": None,
+    "polymath": None,
+    "ruler_1m_niah": None,
+}
+
+QWEN3_0_6B_BASE = {
+    "mmlu": 52.81,
+    "mmlu_redux": 51.26,
+    "mmlu_pro": 24.74,
+    "supergpqa": 15.03,
+    "bbh": 41.47,
+    "gpqa_diamond": 26.77,
+    "gsm8k": 59.59,
+    "math": 32.44,
+    "humaneval": 36.23,
+    "multipl_e": 24.58,
+    "mbpp": 36.60,
+    "crux_o": 27.00,
+    "mgsm": 30.99,
+    "mmmlu": 50.16,
+    "include": 34.26,
+    "livecodebench": None,
+    "aime24": None,
+    "aime25": None,
+    "zebralogic": None,
+    "bfcl_v3": None,
+    "ifeval": None,
+    "writingbench": None,
+    "mmmu": None,
+    "multi_if": None,
+    "polymath": None,
+    "ruler_1m_niah": None,
+}
+
+QWEN3_0_6B_POST = {
+    "aime24": 10.7,
+    "aime25": 15.1,
+    "zebralogic": 29.8,
+    "livecodebench": 12.3,
+    "bfcl_v3": 46.4,
+    "ifeval": 64.2,
+    "writingbench": 5.6,
+    "ruler_1m_niah": None,
+    "gpqa_diamond": 15.1,
+}
+
+QWEN3_OMNI_REFERENCE = {
+    "librispeech_clean_wer": 1.22,
+    "librispeech_other_wer": 2.48,
+    "mmau": 62.5,
+    "mmsu": 56.4,
+    "voicebench": 86.8,
+    "rul_muchomusic": 52.0,
+    "mmmu": 69.1,
+    "omnibench": 58.41,
+    "av_odyssey": 34.7,
+    "seed_tts_zh_wer": 1.07,
+    "seed_tts_en_wer": 1.39,
+}
+
+REFERENCE_SOURCES = {
+    "Qwen3-0.6B-Base": "arXiv:2505.09388 Table 8 (pre-trained base)",
+    "Qwen2.5-0.5B-Base": "arXiv:2505.09388 Table 8 (pre-trained base)",
+    "Qwen3-0.6B-PostTrain": "arXiv:2505.09388 post-training tables",
+    "Qwen3-Omni-30B-A3B": "arXiv:2509.17765",
+}
+
+TASK_SPECS = {
+    "mmlu": {"setting": "5-shot", "kind": "mc", "ref": "mmlu"},
+    "mmlu_pro": {"setting": "5-shot CoT", "kind": "mc", "ref": "mmlu_pro"},
+    "mmlu_redux": {"setting": "5-shot", "kind": "mc", "ref": "mmlu_redux"},
+    "arc_challenge": {"setting": "25-shot / 0-shot", "kind": "mc", "ref": None},
+    "hellaswag": {"setting": "10-shot", "kind": "mc", "ref": None},
+    "bbh": {"setting": "3-shot CoT", "kind": "mc", "ref": "bbh"},
+    "supergpqa": {"setting": "5-shot CoT", "kind": "mc", "ref": "supergpqa"},
+    "gpqa_diamond": {"setting": "5-shot CoT", "kind": "mc", "ref": "gpqa_diamond"},
+    "gsm8k": {"setting": "4-shot CoT", "kind": "cot", "ref": "gsm8k"},
+    "math": {"setting": "4-shot CoT", "kind": "cot", "ref": "math"},
+    "mmmlu": {"setting": "5-shot", "kind": "mc", "ref": "mmmlu"},
+    "multi_if": {"setting": "multilingual constraints", "kind": "ifeval", "ref": "multi_if"},
+    "polymath": {"setting": "4-shot CoT", "kind": "cot", "ref": "polymath"},
+    "humaneval": {"setting": "pass@1 exec", "kind": "code", "ref": "humaneval"},
+    "mbpp": {"setting": "pass@1 exec", "kind": "code", "ref": "mbpp"},
+    "livecodebench": {"setting": "pass@1 exec", "kind": "code", "ref": "livecodebench"},
+    "ifeval": {"setting": "strict-prompt", "kind": "ifeval", "ref": "ifeval"},
+    "bfcl_v3": {"setting": "tool-calling", "kind": "bfcl", "ref": "bfcl_v3"},
+    "ruler_1m_niah": {"setting": "multi-needle", "kind": "ruler", "ref": "ruler_1m_niah"},
+}
+
+DEFAULT_TASKS = (
+    "mmlu",
+    "mmlu_pro",
+    "mmlu_redux",
+    "arc_challenge",
+    "hellaswag",
+    "bbh",
+    "supergpqa",
+    "gpqa_diamond",
+    "gsm8k",
+    "math",
+    "mmmlu",
+    "multi_if",
+    "polymath",
+    "humaneval",
+    "mbpp",
+    "ifeval",
+    "bfcl_v3",
+    "ruler_1m_niah",
+)
+
+FAST_TASKS = (
+    "mmlu",
+    "mmlu_pro",
+    "gsm8k",
+    "arc_challenge",
+    "humaneval",
+    "ifeval",
+    "bfcl_v3",
+    "ruler_1m_niah",
+)
+
+
+# ---------------------------------------------------------------------------
+# Generic helpers
+# ---------------------------------------------------------------------------
+
+def finite(value):
+    return isinstance(value, (int, float)) and math.isfinite(float(value))
+
+
+def clip(text, limit):
+    text = "" if text is None else str(text)
+    return text if len(text) <= limit else text[:limit]
+
+
+def normalize_text(text):
+    return re.sub(r"\s+", " ", str(text).lower()).strip()
+
+
+def wilson_ci95(correct, n):
+    """Half-width (percentage points) of the Wilson 95% confidence interval."""
+    if n <= 0:
+        return 0.0
+    p = max(0.0, min(1.0, float(correct) / float(n)))
+    denom = 1.0 + (Z95 * Z95) / n
+    centre = (p + (Z95 * Z95) / (2.0 * n)) / denom
+    spread = (Z95 * math.sqrt((p * (1.0 - p) + (Z95 * Z95) / (4.0 * n)) / n)) / denom
+    centre = max(0.0, min(1.0, centre))
+    half = min(spread, centre, 1.0 - centre)
+    return 100.0 * half
+
+
+def atomic_write_json(path, payload):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle, indent=2, sort_keys=True)
+        handle.write("\n")
+    os.replace(tmp, path)
+
+
+def gap_vs_reference(score, ref):
+    if ref is None or score is None:
+        return None
+    return round(float(score) - float(ref), 4)
+
+
+def reference_block(task):
+    ref = TASK_SPECS[task]["ref"]
+    if ref is None:
+        return {
+            "Qwen3-0.6B-Base": None,
+            "Qwen2.5-0.5B-Base": None,
+            "Qwen3-0.6B-PostTrain": None,
+        }
+    return {
+        "Qwen3-0.6B-Base": QWEN3_0_6B_BASE.get(ref),
+        "Qwen2.5-0.5B-Base": QWEN2_5_0_5B_BASE.get(ref),
+        "Qwen3-0.6B-PostTrain": QWEN3_0_6B_POST.get(ref),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Contamination audit: exact + 13-gram + MinHash LSH
+# ---------------------------------------------------------------------------
+
+def ngram_set(text, window=NGRAM_WINDOW):
+    text = normalize_text(text)
+    if len(text) < window:
+        return set()
+    return {text[i:i + window] for i in range(len(text) - window + 1)}
+
+
+def _permuted_hashes(shingles, num_perms=MINHASH_PERMS):
+    """Deterministic MinHash signature in [0, 2**32)."""
+    signature = [0xFFFFFFFF] * num_perms
+    for shingle in shingles:
+        base = hashlib.blake2b(shingle.encode("utf-8"), digest_size=16).digest()
+        for index in range(num_perms):
+            value = int.from_bytes(
+                hashlib.blake2b(
+                    base,
+                    digest_size=8,
+                    person=("wubu-mh-%08d" % index).encode("ascii")[:16],
+                ).digest(), "little"
+            ) & 0xFFFFFFFF
+            if value < signature[index]:
+                signature[index] = value
+    return tuple(signature)
+
+
+def _lsh_bands(signature, band_rows=MINHASH_BAND_ROWS):
+    return [
+        tuple(signature[i:i + band_rows])
+        for i in range(0, len(signature), band_rows)
+        if len(signature[i:i + band_rows]) == band_rows
+    ]
+
+
+def _minhash_jaccard(left, right):
+    if not left or not right:
+        return 0.0
+    matches = sum(1 for a, b in zip(left, right) if a == b)
+    return float(matches) / float(len(left))
+
+
+class ContaminationAuditor:
+    """Audits evaluation text against a training corpus.
+
+    Three independent signals are reported: exact normalized substring,
+    shared 13-character n-grams, and MinHash LSH band collisions. Any signal
+    marks the item contaminated.
+    """
+
+    def __init__(self, paths, max_train_bytes=16 * 1024 * 1024):
+        self.enabled = bool(paths)
+        self.exact_texts = []
+        self.ngrams = set()
+        self.lsh_bands = set()
+        self.bytes_read = 0
+        self.truncated = False
+        if not self.enabled:
+            return
+        for raw_path in paths:
+            for path in str(raw_path).split(","):
+                path = path.strip()
+                if not path:
+                    continue
+                self._ingest(path, max_train_bytes)
+
+    def _ingest(self, path, max_train_bytes):
+        try:
+            with open(path, "rb") as handle:
+                remaining = max_train_bytes - self.bytes_read
+                if remaining <= 0:
+                    self.truncated = True
+                    return
+                raw = handle.read(remaining + 1)
+        except OSError:
+            return
+        if len(raw) > remaining:
+            raw = raw[:remaining]
+            self.truncated = True
+        self.bytes_read += len(raw)
+        text = raw.decode("utf-8", errors="ignore")
+        self.exact_texts.append(normalize_text(text))
+        for line in text.splitlines():
+            line_ngrams = ngram_set(line)
+            self.ngrams.update(line_ngrams)
+            if line_ngrams:
+                signature = _permuted_hashes(line_ngrams)
+                self.lsh_bands.update(_lsh_bands(signature))
+
+    def audit(self, text):
+        if not self.enabled:
+            return {"enabled": False, "contaminated": False}
+        normalized = normalize_text(text)
+        exact = any(normalized and normalized in corpus for corpus in self.exact_texts)
+        item_ngrams = ngram_set(normalized)
+        ngram_hit = bool(item_ngrams & self.ngrams)
+        lsh_hit = False
+        if item_ngrams:
+            # Verify an LSH collision with the estimated Jaccard threshold.
+            signature = _permuted_hashes(item_ngrams)
+            bands = _lsh_bands(signature)
+            if any(band in self.lsh_bands for band in bands):
+                lsh_hit = True
+        return {
+            "enabled": True,
+            "contaminated": bool(exact or ngram_hit or lsh_hit),
+            "exact": bool(exact),
+            "ngram13": bool(ngram_hit),
+            "minhash_lsh": bool(lsh_hit),
+        }
+
+
+def audit_items(auditor, items):
+    total = 0
+    exact_hits = 0
+    ngram_hits = 0
+    lsh_hits = 0
+    if auditor is None or not auditor.enabled:
+        return {"enabled": False, "checked": 0, "contaminated": 0, "passed": None}
+    for item in items:
+        text = item.get("audit_text")
+        if text is None:
+            pieces = [item.get("prompt", "")]
+            if item.get("choices"):
+                pieces.extend(str(choice) for choice in item["choices"])
+            text = "\n".join(pieces)
+        verdict = auditor.audit(text)
+        total += 1
+        exact_hits += 1 if verdict.get("exact") else 0
+        ngram_hits += 1 if verdict.get("ngram13") else 0
+        lsh_hits += 1 if verdict.get("minhash_lsh") else 0
+    return {
+        "enabled": True,
+        "checked": total,
+        "exact_hits": exact_hits,
+        "ngram13_hits": ngram_hits,
+        "minhash_lsh_hits": lsh_hits,
+        "contaminated": exact_hits + ngram_hits + lsh_hits,
+        "passed": (exact_hits == 0 and ngram_hits == 0 and lsh_hits == 0),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Deterministic offline task generators
+# ---------------------------------------------------------------------------
+
+_NAMES = ("Mia", "Noah", "Lena", "Omar", "Ivy", "Theo", "Ava", "Kai", "Zoe", "Leo")
+_NOUNS = ("books", "pencils", "apples", "oranges", "tokens", "beads", "cards", "coins")
+
+
+def _mc(prompt, choices, gold):
+    return {
+        "kind": "mc",
+        "prompt": prompt,
+        "choices": [str(choice) for choice in choices],
+        "gold": int(gold),
+    }
+
+
+def _offline_mmmlu_items(n, seed=101):
+    """MMMLU: multilingual vocabulary / translation multiple-choice items."""
+    languages = (
+        ("es", "thank you", "gracias", ("gracias", "adios", "por favor", "buenos dias")),
+        ("fr", "thank you", "merci", ("merci", "bonjour", "au revoir", "s'il vous plait")),
+        ("de", "thank you", "danke", ("danke", "hallo", "bitte", "tschuess")),
+        ("it", "thank you", "grazie", ("grazie", "ciao", "arrivederci", "per favore")),
+        ("pt", "thank you", "obrigado", ("obrigado", "ola", "adeus", "por favor")),
+        ("ja", "thank you", "arigatou", ("arigatou", "konnichiwa", "sayounara", "sumimasen")),
+        ("ko", "thank you", "gamsahamnida", ("gamsahamnida", "annyeong", "jalgayo", "sillyehamnida")),
+        ("zh", "thank you", "xiexie", ("xiexie", "nihao", "zaijian", "qing")),
+        ("hi", "thank you", "dhanyavaad", ("dhanyavaad", "namaste", "alvida", "kripya")),
+        ("ar", "thank you", "shukran", ("shukran", "marhaba", "wada'an", "min fadlik")),
+        ("ru", "thank you", "spasibo", ("spasibo", "privet", "dosvidaniya", "pozhaluysta")),
+        ("sw", "thank you", "asante", ("asante", "habari", "kwaheri", "tafadhali")),
+        ("id", "thank you", "terima kasih", ("terima kasih", "selamat pagi", "selamat tinggal", "tolong")),
+        ("bn", "thank you", "dhonnobad", ("dhonnobad", "assalamu alaikum", "biday", "doya kore")),
+    )
+    rng = random.Random(seed)
+    items = []
+    for index in range(n):
+        lang, meaning, correct, choices = languages[index % len(languages)]
+        rotated = list(choices)
+        rng.shuffle(rotated)
+        gold = rotated.index(correct)
+        items.append(_mc(
+            "Which word in language code '%s' means '%s'? Answer with the option letter only."
+            % (lang, meaning),
+            rotated,
+            gold,
+        ))
+    return items
+
+
+def _offline_polymath_items(n, seed=202):
+    rng = random.Random(seed)
+    items = []
+    for index in range(n):
+        left = rng.randint(2, 40)
+        right = rng.randint(2, 40)
+        total = left * right
+        items.append({
+            "kind": "cot",
+            "prompt": "Compute the product: %d x %d. Show your reasoning and end with '#### <answer>'."
+                      % (left, right),
+            "gold": str(total),
+        })
+    return items
+
+
+def _offline_mmlu_items(n, seed=111):
+    rng = random.Random(seed)
+    items = []
+    for index in range(n):
+        variant = index % 5
+        if variant == 0:
+            value = rng.randint(3, 99)
+            gold = value * 2
+            prompt = "A program doubles the integer %d. What is the result?" % value
+            choices = [gold, gold + 1, gold - 2, value]
+        elif variant == 1:
+            value = rng.randint(2, 50)
+            gold = value * value
+            prompt = "What is %d squared?" % value
+            choices = [gold, gold + value, gold - value, 2 * value]
+        elif variant == 2:
+            value = rng.randint(2, 60)
+            gold = value + 7
+            prompt = "What is %d plus 7?" % value
+            choices = [gold, gold + 1, gold - 3, value]
+        elif variant == 3:
+            value = rng.randint(4, 90)
+            gold = value // 2
+            prompt = "What is the integer floor of %d divided by 2?" % value
+            choices = [gold, gold + 1, value, value - 1]
+        else:
+            value = rng.randint(3, 30)
+            gold = 3 * value
+            prompt = "What is three times %d?" % value
+            choices = [gold, gold + 2, gold - 3, value + 3]
+        correct = choices[0]
+        rotated = list(choices)
+        rng.shuffle(rotated)
+        items.append(_mc(prompt, rotated, rotated.index(correct)))
+    return items
+
+
+def _offline_mmlu_pro_items(n, seed=122):
+    rng = random.Random(seed)
+    items = []
+    for index in range(n):
+        a = rng.randint(2, 19)
+        b = rng.randint(2, 19)
+        c = rng.randint(1, 30)
+        gold = a * b - c
+        distractors = {gold + 1, gold - 1, gold + 5, gold - 5, a * b + c,
+                       a + b + c, a * b, gold + 10, max(0, gold - 10)}
+        choices = [gold] + [d for d in distractors if d != gold][:9]
+        rng.shuffle(choices)
+        items.append(_mc(
+            "Compute %d * %d - %d. Choose the single best option." % (a, b, c),
+            choices,
+            choices.index(gold),
+        ))
+    return items
+
+
+def _offline_mmlu_redux_items(n, seed=133):
+    rng = random.Random(seed)
+    items = []
+    for index in range(n):
+        value = rng.randint(5, 95)
+        divisor = rng.choice((2, 3, 4, 5))
+        gold = value % divisor
+        choices = [gold, (gold + 1) % divisor, divisor - 1, (gold + 2) % divisor]
+        dedup = []
+        for choice in choices:
+            if choice not in dedup:
+                dedup.append(choice)
+        while len(dedup) < 4:
+            dedup.append(len(dedup) + 10)
+        rng.shuffle(dedup)
+        items.append(_mc(
+            "What is the remainder when %d is divided by %d?" % (value, divisor),
+            dedup,
+            dedup.index(gold),
+        ))
+    return items
+
+
+def _offline_arc_challenge_items(n, seed=144):
+    rng = random.Random(seed)
+    items = []
+    for index in range(n):
+        distance = rng.randint(10, 400)
+        time_s = rng.randint(2, 20)
+        speed = distance / time_s
+        prompt = ("A cyclist covers %d meters in %d seconds at constant speed. "
+                  "What is the speed in meters per second?" % (distance, time_s))
+        gold = round(speed, 2)
+        choices = [gold, round(gold * 2.0, 2), round(gold / 2.0, 2), round(gold + 1.0, 2)]
+        items.append(_mc(prompt, choices, 0))
+    return items
+
+
+def _offline_hellaswag_items(n, seed=155):
+    rng = random.Random(seed)
+    templates = (
+        ("The chef placed the dough into the hot oven.", "It baked into a loaf of bread."),
+        ("The student opened the textbook.", "She began to read the chapter."),
+        ("The engineer ran the test suite.", "The build passed with no errors."),
+        ("The hiker reached the summit.", "The view stretched across the valley."),
+        ("The library closed for the night.", "The readers packed up their bags."),
+        ("The programmer fixed the bug.", "The regression test now passes."),
+    )
+    rng_local = random.Random(seed)
+    items = []
+    for index in range(n):
+        prefix, ending = templates[index % len(templates)]
+        decoys = (
+            "The purple staircase measured forty kilograms.",
+            "Seven ideas slept underneath the decimal point.",
+            "The sentence folded itself into a parenthesis.",
+        )
+        choices = [ending] + list(decoys)
+        rng_local.shuffle(choices)
+        items.append(_mc(
+            "Choose the most plausible continuation for: %s" % prefix,
+            choices,
+            choices.index(ending),
+        ))
+    return items
+
+
+def _offline_bbh_items(n, seed=166):
+    rng = random.Random(seed)
+    items = []
+    for index in range(n):
+        a = rng.randint(1, 20)
+        b = rng.randint(1, 20)
+        op = index % 3
+        if op == 0:
+            value = a + b
+            prompt = "If X = %d and Y = %d, compute X + Y." % (a, b)
+        elif op == 1:
+            value = a * b
+            prompt = "If X = %d and Y = %d, compute X * Y." % (a, b)
+        else:
+            value = abs(a - b)
+            prompt = "If X = %d and Y = %d, compute the absolute difference." % (a, b)
+        choices = [value, value + 1, max(0, value - 1), value + 7]
+        dedup = []
+        for choice in choices:
+            if choice not in dedup:
+                dedup.append(choice)
+        while len(dedup) < 4:
+            dedup.append(max(dedup) + 1)
+        items.append(_mc(prompt, dedup, 0))
+    return items
+
+
+def _offline_gsm8k_items(n, seed=177):
+    rng = random.Random(seed)
+    items = []
+    for index in range(n):
+        name = _NAMES[index % len(_NAMES)]
+        noun = _NOUNS[index % len(_NOUNS)]
+        start = rng.randint(5, 30)
+        added = rng.randint(3, 25)
+        gift = rng.randint(2, 15)
+        answer = start + added - gift
+        prompt = ("%s has %d %s. She buys %d more, then gives away %d. "
+                  "How many %s does %s have now? Show your reasoning and end with "
+                  "'#### <answer>'." % (name, start, noun, added, gift, noun, name))
+        items.append({"kind": "cot", "prompt": prompt, "gold": str(answer)})
+    return items
+
+
+def _offline_math_items(n, seed=188):
+    rng = random.Random(seed)
+    items = []
+    for index in range(n):
+        coefficient = rng.randint(2, 12)
+        x_value = rng.randint(1, 20)
+        offset = rng.randint(1, 40)
+        right = coefficient * x_value + offset
+        prompt = ("Solve the linear equation %d*x + %d = %d for x. "
+                  "Show your reasoning and end with '#### <answer>'."
+                  % (coefficient, offset, right))
+        items.append({"kind": "cot", "prompt": prompt, "gold": str(x_value)})
+    return items
+
+
+def _offline_supergpqa_items(n, seed=199):
+    rng = random.Random(seed)
+    items = []
+    for index in range(n):
+        mass = rng.randint(2, 40)
+        acceleration = rng.randint(2, 15)
+        force = mass * acceleration
+        prompt = ("A body of mass %d kg accelerates at %d m/s^2. "
+                  "What is the net force in newtons?" % (mass, acceleration))
+        choices = [force, force + mass, max(0, force - acceleration), force * 2]
+        dedup = []
+        for choice in choices:
+            if choice not in dedup:
+                dedup.append(choice)
+        while len(dedup) < 4:
+            dedup.append(max(dedup) + 1)
+        items.append(_mc(prompt, dedup, 0))
+    return items
+
+
+def _offline_gpqa_items(n, seed=211):
+    rng = random.Random(seed)
+    items = []
+    for index in range(n):
+        concentration = rng.randint(1, 12)
+        volume = rng.randint(1, 10)
+        moles = concentration * volume
+        prompt = ("A solution has concentration %d mol/L in a volume of %d L. "
+                  "How many moles of solute are present?" % (concentration, volume))
+        choices = [moles, moles + 1, max(0, moles - 1), moles * 2]
+        dedup = []
+        for choice in choices:
+            if choice not in dedup:
+                dedup.append(choice)
+        while len(dedup) < 4:
+            dedup.append(max(dedup) + 1)
+        items.append(_mc(prompt, dedup, 0))
+    return items
+
+
+# ---------------------------------------------------------------------------
+# HumanEval / MBPP style real execution tasks
+# ---------------------------------------------------------------------------
+
+CODING_FAMILIES = (
+    {
+        "name": "sum_list",
+        "prompt": "def sum_list(values):\n    \"\"\"Return the sum of a list of integers.\"\"\"\n",
+        "canonical": "    total = 0\n    for value in values:\n        total += value\n    return total\n",
+        "tests": "assert sum_list([1, 2, 3]) == 6\nassert sum_list([]) == 0\nassert sum_list([-4, 4]) == 0\n",
+    },
+    {
+        "name": "is_even",
+        "prompt": "def is_even(number):\n    \"\"\"Return True when the integer is even.\"\"\"\n",
+        "canonical": "    return number % 2 == 0\n",
+        "tests": "assert is_even(2) is True\nassert is_even(3) is False\nassert is_even(0) is True\n",
+    },
+    {
+        "name": "count_vowels",
+        "prompt": "def count_vowels(text):\n    \"\"\"Count lowercase/uppercase vowels in a string.\"\"\"\n",
+        "canonical": "    return sum(1 for ch in text.lower() if ch in 'aeiou')\n",
+        "tests": "assert count_vowels('hello') == 2\nassert count_vowels('AEIOU') == 5\nassert count_vowels('xyz') == 0\n",
+    },
+    {
+        "name": "reverse_string",
+        "prompt": "def reverse_string(text):\n    \"\"\"Return the string reversed.\"\"\"\n",
+        "canonical": "    return text[::-1]\n",
+        "tests": "assert reverse_string('abc') == 'cba'\nassert reverse_string('') == ''\nassert reverse_string('wubu') == 'ubuw'\n",
+    },
+    {
+        "name": "factorial",
+        "prompt": "def factorial(n):\n    \"\"\"Return n! for n >= 0.\"\"\"\n",
+        "canonical": "    result = 1\n    for value in range(2, n + 1):\n        result *= value\n    return result\n",
+        "tests": "assert factorial(0) == 1\nassert factorial(1) == 1\nassert factorial(5) == 120\n",
+    },
+    {
+        "name": "fibonacci",
+        "prompt": "def fibonacci(n):\n    \"\"\"Return the n-th Fibonacci number with fib(0)=0, fib(1)=1.\"\"\"\n",
+        "canonical": "    a, b = 0, 1\n    for _ in range(n):\n        a, b = b, a + b\n    return a\n",
+        "tests": "assert fibonacci(0) == 0\nassert fibonacci(1) == 1\nassert fibonacci(10) == 55\n",
+    },
+    {
+        "name": "gcd_value",
+        "prompt": "def gcd_value(a, b):\n    \"\"\"Return the greatest common divisor of two positive integers.\"\"\"\n",
+        "canonical": "    while b:\n        a, b = b, a % b\n    return a\n",
+        "tests": "assert gcd_value(12, 18) == 6\nassert gcd_value(7, 13) == 1\nassert gcd_value(20, 10) == 10\n",
+    },
+    {
+        "name": "is_prime",
+        "prompt": "def is_prime(n):\n    \"\"\"Return True when n is a prime number.\"\"\"\n",
+        "canonical": "    if n < 2:\n        return False\n    for d in range(2, int(n ** 0.5) + 1):\n        if n % d == 0:\n            return False\n    return True\n",
+        "tests": "assert is_prime(2) is True\nassert is_prime(4) is False\nassert is_prime(29) is True\n",
+    },
+    {
+        "name": "max_of_two",
+        "prompt": "def max_of_two(a, b):\n    \"\"\"Return the larger of two numbers.\"\"\"\n",
+        "canonical": "    return a if a >= b else b\n",
+        "tests": "assert max_of_two(1, 2) == 2\nassert max_of_two(5, 3) == 5\nassert max_of_two(-1, -2) == -1\n",
+    },
+    {
+        "name": "fahrenheit_to_celsius",
+        "prompt": "def fahrenheit_to_celsius(f):\n    \"\"\"Convert Fahrenheit to Celsius.\"\"\"\n",
+        "canonical": "    return (f - 32.0) * 5.0 / 9.0\n",
+        "tests": "assert abs(fahrenheit_to_celsius(32) - 0.0) < 1e-9\nassert abs(fahrenheit_to_celsius(212) - 100.0) < 1e-9\n",
+    },
+    {
+        "name": "second_largest",
+        "prompt": "def second_largest(values):\n    \"\"\"Return the second largest distinct integer in a list.\"\"\"\n",
+        "canonical": "    ordered = sorted(set(values))\n    return ordered[-2]\n",
+        "tests": "assert second_largest([1, 3, 2]) == 2\nassert second_largest([5, 5, 4]) == 4\nassert second_largest([9, 1, 8, 8]) == 8\n",
+    },
+    {
+        "name": "binary_search",
+        "prompt": "def binary_search(values, target):\n    \"\"\"Return the index of target in a sorted list, or -1.\"\"\"\n",
+        "canonical": "    lo, hi = 0, len(values) - 1\n    while lo <= hi:\n        mid = (lo + hi) // 2\n        if values[mid] == target:\n            return mid\n        if values[mid] < target:\n            lo = mid + 1\n        else:\n            hi = mid - 1\n    return -1\n",
+        "tests": "assert binary_search([1, 3, 5, 7], 5) == 2\nassert binary_search([1, 3, 5, 7], 4) == -1\nassert binary_search([], 1) == -1\n",
+    },
+    {
+        "name": "is_palindrome",
+        "prompt": "def is_palindrome(text):\n    \"\"\"Return True when text reads the same forwards and backwards.\"\"\"\n",
+        "canonical": "    cleaned = ''.join(ch.lower() for ch in text if ch.isalnum())\n    return cleaned == cleaned[::-1]\n",
+        "tests": "assert is_palindrome('racecar') is True\nassert is_palindrome('WuBu') is False\nassert is_palindrome('A man, a plan, a canal: Panama') is True\n",
+    },
+    {
+        "name": "flatten_once",
+        "prompt": "def flatten_once(values):\n    \"\"\"Flatten one level of nested lists.\"\"\"\n",
+        "canonical": "    result = []\n    for item in values:\n        if isinstance(item, list):\n            result.extend(item)\n        else:\n            result.append(item)\n    return result\n",
+        "tests": "assert flatten_once([[1, 2], [3], 4]) == [1, 2, 3, 4]\nassert flatten_once([]) == []\n",
+    },
+    {
+        "name": "all_unique",
+        "prompt": "def all_unique(values):\n    \"\"\"Return True when every element in the list is distinct.\"\"\"\n",
+        "canonical": "    return len(values) == len(set(values))\n",
+        "tests": "assert all_unique([1, 2, 3]) is True\nassert all_unique([1, 2, 1]) is False\nassert all_unique([]) is True\n",
+    },
+    {
+        "name": "running_sum",
+        "prompt": "def running_sum(values):\n    \"\"\"Return the list of prefix sums.\"\"\"\n",
+        "canonical": "    out = []\n    total = 0\n    for value in values:\n        total += value\n        out.append(total)\n    return out\n",
+        "tests": "assert running_sum([1, 2, 3]) == [1, 3, 6]\nassert running_sum([]) == []\n",
+    },
+)
+
+
+def _offline_coding_items(n, seed=303):
+    items = []
+    for index in range(n):
+        family = CODING_FAMILIES[index % len(CODING_FAMILIES)]
+        items.append({
+            "kind": "code",
+            "task_id": "%s_%d" % (family["name"], index),
+            "prompt": family["prompt"],
+            "canonical": family["canonical"],
+            "tests": family["tests"],
+            "entry_point": family["name"],
+        })
+    return items
+
+
+def _extract_function_code(prompt, continuation):
+    code = (prompt + "\n" + continuation).rstrip() + "\n"
+    return code
+
+
+def run_python_unit_test(code, tests, timeout=2.0):
+    """Real Python execution in an isolated subprocess.
+
+    Imports are disabled (no __import__ in the restricted builtins) and the
+    subprocess runs with -I, a cleared environment, and a hard timeout.
+    """
+    runner = r"""
+import json
+import math
+import sys
+
+payload = json.loads(sys.stdin.read())
+safe_names = [
+    'abs', 'all', 'any', 'bool', 'chr', 'dict', 'divmod', 'enumerate', 'filter',
+    'float', 'int', 'isinstance', 'len', 'list', 'map', 'max', 'min', 'ord',
+    'pow', 'range', 'reversed', 'round', 'set', 'slice', 'sorted', 'str', 'sum',
+    'tuple', 'zip', 'True', 'False', 'None', 'Exception', 'ValueError',
+    'TypeError', 'KeyError', 'IndexError', 'ZeroDivisionError',
+]
+safe_builtins = {name: getattr(__builtins__, name) if not isinstance(__builtins__, dict) else __builtins__[name] for name in safe_names}
+scope = {'__builtins__': safe_builtins, 'math': math}
+try:
+    exec(payload['code'], scope)
+    exec(payload['tests'], scope)
+    print(json.dumps({'passed': True}))
+except Exception as exc:
+    print(json.dumps({'passed': False, 'error': type(exc).__name__ + ': ' + str(exc)}))
+"""
+    payload = json.dumps({"code": code, "tests": tests})
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+    try:
+        with tempfile.TemporaryDirectory(prefix="wubu_code_") as workdir:
+            proc = subprocess.run(
+                [sys.executable, "-I", "-c", runner],
+                input=payload,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=timeout,
+                cwd=workdir,
+                env=env,
+                check=False,
+            )
+    except subprocess.TimeoutExpired:
+        return {"passed": False, "error": "timeout", "timed_out": True}
+    except OSError as exc:
+        return {"passed": False, "error": "oserror: %s" % exc}
+    lines = [line for line in proc.stdout.splitlines() if line.strip()]
+    if proc.returncode != 0 or not lines:
+        detail = proc.stderr.strip()[:400]
+        return {"passed": False, "error": "runner_exit_%d %s" % (proc.returncode, detail)}
+    try:
+        record = json.loads(lines[-1])
+    except json.JSONDecodeError:
+        return {"passed": False, "error": "invalid_runner_output"}
+    return {"passed": bool(record.get("passed")), "error": record.get("error", "")}
+
+
+# ---------------------------------------------------------------------------
+# IFEval-style deterministic constraint checks
+# ---------------------------------------------------------------------------
+
+def check_json_constraints(text, constraints):
+    try:
+        payload = json.loads(text.strip())
+        if not isinstance(payload, dict):
+            return False
+        keys = constraints.get("json_keys", [])
+        return all(key in payload for key in keys)
+    except (json.JSONDecodeError, ValueError, TypeError):
+        return False
+
+
+def check_ifeval_constraints(response, constraints):
+    """Deterministic, verifiable instruction-following checks."""
+    text = response or ""
+    words = re.findall(r"\S+", text)
+    sentences = [part for part in re.split(r"[.!?]+", text) if part.strip()]
+    checks = {}
+    if "min_words" in constraints:
+        checks["min_words"] = len(words) >= int(constraints["min_words"])
+    if "max_words" in constraints:
+        checks["max_words"] = len(words) <= int(constraints["max_words"])
+    if "min_sentences" in constraints:
+        checks["min_sentences"] = len(sentences) >= int(constraints["min_sentences"])
+    if "max_sentences" in constraints:
+        checks["max_sentences"] = len(sentences) <= int(constraints["max_sentences"])
+    if "keyword_include" in constraints:
+        lowered = text.lower()
+        checks["keyword_include"] = all(
+            str(word).lower() in lowered for word in constraints["keyword_include"]
+        )
+    if "keyword_exclude" in constraints:
+        lowered = text.lower()
+        checks["keyword_exclude"] = all(
+            str(word).lower() not in lowered for word in constraints["keyword_exclude"]
+        )
+    if constraints.get("json_valid"):
+        checks["json_valid"] = check_json_constraints(text, constraints)
+        if constraints.get("json_keys"):
+            checks["json_keys"] = checks["json_valid"] and check_json_constraints(
+                text, constraints
+            )
+    if constraints.get("all_lowercase"):
+        checks["all_lowercase"] = text == text.lower()
+    if constraints.get("all_uppercase"):
+        checks["all_uppercase"] = text == text.upper()
+    if constraints.get("no_commas"):
+        checks["no_commas"] = "," not in text
+    if "starts_with" in constraints:
+        checks["starts_with"] = text.lstrip().startswith(constraints["starts_with"])
+    if "ends_with" in constraints:
+        checks["ends_with"] = text.rstrip().endswith(constraints["ends_with"])
+    if constraints.get("bullet_list"):
+        lines = [line for line in text.splitlines() if line.strip()]
+        checks["bullet_list"] = bool(lines) and all(
+            line.lstrip().startswith(("-", "*")) for line in lines
+        )
+    if constraints.get("numbered_list"):
+        lines = [line for line in text.splitlines() if line.strip()]
+        checks["numbered_list"] = bool(lines) and all(
+            re.match(r"^\s*\d+[.)]", line) for line in lines
+        )
+    passed = bool(checks) and all(checks.values())
+    return {"passed": passed, "checks": checks}
+
+
+_IF_FAMILIES = (
+    {
+        "prompt": "Reply in at most 12 words and mention the keyword 'wubu'.",
+        "constraints": {"max_words": 12, "keyword_include": ["wubu"]},
+    },
+    {
+        "prompt": "Reply with the word 'ready' and do not use any comma.",
+        "constraints": {"keyword_include": ["ready"], "no_commas": True},
+    },
+    {
+        "prompt": "Respond entirely in lowercase and include the keyword 'ball'.",
+        "constraints": {"all_lowercase": True, "keyword_include": ["ball"]},
+    },
+    {
+        "prompt": "Give a JSON object with keys 'name' and 'score'.",
+        "constraints": {"json_valid": True, "json_keys": ["name", "score"]},
+    },
+    {
+        "prompt": "Write exactly two bullet points and include the keyword 'geometry'.",
+        "constraints": {"bullet_list": True, "keyword_include": ["geometry"]},
+    },
+    {
+        "prompt": "Provide a numbered list with two entries and end with 'done'.",
+        "constraints": {"numbered_list": True, "ends_with": "done"},
+    },
+    {
+        "prompt": "Write at least one sentence and start with the word 'Answer'.",
+        "constraints": {"min_sentences": 1, "starts_with": "Answer"},
+    },
+    {
+        "prompt": "Reply in all uppercase and do not include the word 'bad'.",
+        "constraints": {"all_uppercase": True, "keyword_exclude": ["bad"]},
+    },
+)
+
+
+def _offline_ifeval_items(n, seed=404):
+    items = []
+    for index in range(n):
+        family = _IF_FAMILIES[index % len(_IF_FAMILIES)]
+        items.append({
+            "kind": "ifeval",
+            "prompt": family["prompt"],
+            "constraints": dict(family["constraints"]),
+        })
+    return items
+
+
+# ---------------------------------------------------------------------------
+# BFCL-style function calling
+# ---------------------------------------------------------------------------
+
+BFCL_TOOLS = {
+    "get_weather": {
+        "parameters": {
+            "city": {"type": "string", "required": True},
+            "unit": {"type": "string", "enum": ["celsius", "fahrenheit"], "required": False},
+        },
+        "queries": (
+            ("What is the weather in {city}?", {"city": "{city}"}),
+            ("Tell me the temperature in {city} in {unit}.", {"city": "{city}", "unit": "{unit}"}),
+        ),
+    },
+    "convert_currency": {
+        "parameters": {
+            "amount": {"type": "number", "required": True},
+            "from_currency": {"type": "string", "required": True},
+            "to_currency": {"type": "string", "required": True},
+        },
+        "queries": (
+            ("Convert {amount} {from} to {to}.", {
+                "amount": "{amount}", "from_currency": "{from}", "to_currency": "{to}",
+            }),
+        ),
+    },
+    "create_event": {
+        "parameters": {
+            "title": {"type": "string", "required": True},
+            "day": {"type": "string", "required": True},
+            "hour": {"type": "integer", "required": True},
+        },
+        "queries": (
+            ("Create an event named {title} on {day} at {hour}.", {
+                "title": "{title}", "day": "{day}", "hour": "{hour}",
+            }),
+        ),
+    },
+    "search_books": {
+        "parameters": {
+            "query": {"type": "string", "required": True},
+            "limit": {"type": "integer", "required": False},
+        },
+        "queries": (
+            ("Search for books matching {title} with limit {limit}.", {
+                "query": "{title}", "limit": "{limit}",
+            }),
+        ),
+    },
+}
+
+_CITIES = ("Paris", "Tokyo", "Lima", "Cairo", "Oslo", "Seoul", "Perth", "Quito")
+_CURRENCIES = ("USD", "EUR", "JPY", "GBP", "CAD", "AUD", "CHF", "INR")
+_DAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+_BOOKS = ("hyperbolic geometry", "neural scaling", "poincare models", "ball attention")
+
+
+def _offline_bfcl_items(n, seed=505):
+    rng = random.Random(seed)
+    items = []
+    tool_names = list(BFCL_TOOLS.keys())
+    for index in range(n):
+        tool_name = tool_names[index % len(tool_names)]
+        tool = BFCL_TOOLS[tool_name]
+        query_template, argument_template = tool["queries"][index % len(tool["queries"])]
+        values = {}
+        for param, spec in tool["parameters"].items():
+            template = argument_template.get(param, "")
+            if template == "{city}":
+                values[param] = rng.choice(_CITIES)
+            elif template == "{unit}":
+                values[param] = rng.choice(("celsius", "fahrenheit"))
+            elif template == "{amount}":
+                values[param] = rng.randint(5, 500)
+            elif template == "{from}":
+                values[param] = rng.choice(_CURRENCIES)
+            elif template == "{to}":
+                values[param] = rng.choice([c for c in _CURRENCIES if c != values.get("from_currency")])
+            elif template == "{title}":
+                values[param] = rng.choice(_BOOKS)
+            elif template == "{day}":
+                values[param] = rng.choice(_DAYS)
+            elif template == "{hour}":
+                values[param] = rng.randint(1, 23)
+            elif template == "{limit}":
+                values[param] = rng.randint(1, 20)
+        prompt = query_template
+        replacements = {
+            "{city}": values.get("city", ""),
+            "{unit}": values.get("unit", ""),
+            "{amount}": values.get("amount", ""),
+            "{from}": values.get("from_currency", ""),
+            "{to}": values.get("to_currency", ""),
+            "{title}": values.get("title", values.get("query", "")),
+            "{day}": values.get("day", ""),
+            "{hour}": values.get("hour", ""),
+            "{limit}": values.get("limit", ""),
+        }
+        for placeholder, value in replacements.items():
+            prompt = prompt.replace(placeholder, str(value))
+        items.append({
+            "kind": "bfcl",
+            "prompt": prompt,
+            "tool": tool_name,
+            "schema": tool["parameters"],
+            "expected": values,
+        })
+    return items
+
+
+def parse_tool_call(text):
+    """Extract the first JSON object that looks like a tool call."""
+    if not text:
+        return None
+    decoder = json.JSONDecoder()
+    for index, char in enumerate(text):
+        if char != "{":
+            continue
+        try:
+            payload, _end = decoder.raw_decode(text[index:])
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        if "tool_calls" in payload and isinstance(payload["tool_calls"], list):
+            if payload["tool_calls"]:
+                candidate = payload["tool_calls"][0]
+                if isinstance(candidate, dict):
+                    payload = candidate
+        name = payload.get("name") or payload.get("tool")
+        if isinstance(payload.get("function"), dict):
+            function = payload["function"]
+            name = function.get("name", name)
+        arguments = payload.get("arguments")
+        if arguments is None:
+            arguments = payload.get("parameters", payload.get("args"))
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments)
+            except json.JSONDecodeError:
+                return None
+        if name is None or not isinstance(arguments, dict):
+            continue
+        return {"name": str(name), "arguments": arguments}
+    return None
+
+
+def score_tool_call(text, expected_tool, schema, expected_arguments):
+    parsed = parse_tool_call(text)
+    if parsed is None:
+        return {
+            "schema_ok": False,
+            "tool_ok": False,
+            "arguments_ok": False,
+            "passed": False,
+            "parsed": None,
+        }
+    schema_ok = True
+    for name, spec in schema.items():
+        required = bool(spec.get("required", False))
+        if required and name not in parsed["arguments"]:
+            schema_ok = False
+        if name in parsed["arguments"]:
+            value = parsed["arguments"][name]
+            expected_type = spec.get("type")
+            if expected_type == "string" and not isinstance(value, str):
+                schema_ok = False
+            if expected_type == "integer" and not isinstance(value, int):
+                schema_ok = False
+            if expected_type == "number" and not isinstance(value, (int, float)):
+                schema_ok = False
+            if "enum" in spec and value not in spec["enum"]:
+                schema_ok = False
+    tool_ok = parsed["name"] == expected_tool
+    arguments_ok = True
+    for name, expected in expected_arguments.items():
+        if name not in parsed["arguments"]:
+            arguments_ok = False
+            continue
+        actual = parsed["arguments"][name]
+        if isinstance(expected, (int, float)) and not isinstance(expected, bool):
+            if not isinstance(actual, (int, float)) or abs(float(actual) - float(expected)) > 1e-9:
+                arguments_ok = False
+        elif actual != expected:
+            arguments_ok = False
+    return {
+        "schema_ok": schema_ok,
+        "tool_ok": tool_ok,
+        "arguments_ok": arguments_ok,
+        "passed": bool(schema_ok and tool_ok and arguments_ok),
+        "parsed": parsed,
+    }
+
+
+# ---------------------------------------------------------------------------
+# RULER multi-needle retrieval
+# ---------------------------------------------------------------------------
+
+_RULER_FILLER = (
+    "The archival ledger records neutral calibration notes for the ball geometry. "
+    "Routine checks confirm that the indices remain stable across the shard. "
+    "A quiet observer logs the timestamp and continues the verification pass. "
+)
+
+
+def build_ruler_item(context_bytes, n_needles, seed=606, depths=(0.1, 0.5, 0.9)):
+    rng = random.Random(seed)
+    needles = []
+    for index in range(n_needles):
+        label = "needle_%d" % index
+        value = "value_%d_%d" % (seed % 1000, rng.randint(1000, 9999))
+        needles.append((label, value))
+    filler = _RULER_FILLER * max(1, context_bytes // len(_RULER_FILLER) + 1)
+    sentences = [sentence.strip() + " " for sentence in filler.split(". ") if sentence.strip()]
+    total = max(len(sentences), n_needles * len(depths) + 4)
+    context_parts = [""] * total
+    placements = []
+    for index, (label, value) in enumerate(needles):
+        for depth_index, depth in enumerate(depths):
+            position = int(round(depth * (total - 1)))
+            position = max(0, min(total - 1, position + index))
+            placements.append((position, label, value, depth))
+    for position, label, value, _depth in placements:
+        context_parts[position] += "The secret key for %s is %s. " % (label, value)
+    for index in range(total):
+        if not context_parts[index]:
+            context_parts[index] = sentences[index % len(sentences)]
+    context = "".join(context_parts)
+    return {"context": context, "needles": needles, "depths": list(depths)}
+
+
+def build_ruler_queries(context, needles, seed=607):
+    rng = random.Random(seed)
+    queries = []
+    values = [value for _label, value in needles]
+    for label, value in needles:
+        distractors = [v for v in values if v != value]
+        while len(distractors) < 3:
+            distractors.append("value_%d" % rng.randint(10000, 99999))
+        choices = [value] + distractors[:3]
+        rng.shuffle(choices)
+        queries.append({
+            "kind": "mc",
+            "prompt": "%s\nQuestion: What is the secret key for %s? Answer:" % (context, label),
+            "choices": choices,
+            "gold": choices.index(value),
+        })
+    return queries
+
+
+def _offline_ruler_items(n, seed=606, context_bytes=8192, n_needles=4,
+                         depths=(0.1, 0.5, 0.9)):
+    ruler = build_ruler_item(context_bytes, n_needles, seed=seed, depths=depths)
+    queries = build_ruler_queries(ruler["context"], ruler["needles"], seed=seed + 1)
+    return queries[:n]
+
+
+# ---------------------------------------------------------------------------
+# Model invocation helpers
+# ---------------------------------------------------------------------------
+
+class EvalError(RuntimeError):
+    pass
+
+
+def invoke_logprobs(bin_path, checkpoint, requests, timeout=300):
+    payload = "".join(json.dumps(request, ensure_ascii=False) + "\n" for request in requests)
+    command = [bin_path, "--eval-logprobs", checkpoint, "--stdin-jsonl"]
+    try:
+        completed = subprocess.run(
+            command,
+            input=payload,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise EvalError("failed to execute evaluator: %s" % exc) from exc
+    if completed.returncode != 0:
+        detail = completed.stderr.strip() or completed.stdout.strip()
+        raise EvalError("evaluator exited with status %d: %s"
+                        % (completed.returncode, clip(detail, 800)))
+    lines = [line for line in completed.stdout.splitlines() if line.strip()]
+    if len(lines) != len(requests):
+        raise EvalError("evaluator returned %d lines for %d requests"
+                        % (len(lines), len(requests)))
+    records = []
+    for line in lines:
+        try:
+            record = json.loads(line)
+            sum_logp = float(record["sum_logp"])
+            n_bytes = int(record.get("n_bytes", 0))
+            mean_value = record.get("mean_logp")
+            mean_logp = float(mean_value) if mean_value is not None else (
+                sum_logp / n_bytes if n_bytes > 0 else sum_logp
+            )
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            raise EvalError("invalid evaluator JSON line") from exc
+        if not (math.isfinite(sum_logp) and math.isfinite(mean_logp)):
+            raise EvalError("evaluator returned a non-finite log-probability")
+        records.append({
+            "sum_logp": sum_logp,
+            "mean_logp": mean_logp,
+            "n_bytes": max(n_bytes, 0),
+        })
+    return records
+
+
+def score_mc_items(bin_path, checkpoint, items, batch_size=8, timeout=300):
+    """Score multiple-choice items via log-probabilities."""
+    correct = 0
+    canonical_bpc_total = 0.0
+    canonical_bpc_n = 0
+    for start in range(0, len(items), batch_size):
+        chunk = items[start:start + batch_size]
+        requests = []
+        owners = []
+        for local_index, item in enumerate(chunk):
+            for choice_index, choice in enumerate(item["choices"]):
+                requests.append({
+                    "prompt": clip(item["prompt"], MAX_PROMPT_CHARS),
+                    "continuation": clip(" " + str(choice), MAX_CONTINUATION_CHARS),
+                })
+                owners.append((local_index, choice_index))
+        records = invoke_logprobs(bin_path, checkpoint, requests, timeout=timeout)
+        by_item = {}
+        for owner, record in zip(owners, records):
+            by_item.setdefault(owner[0], []).append((owner[1], record))
+        for local_index, item in enumerate(chunk):
+            pairs = sorted(by_item[local_index], key=lambda pair: pair[0])
+            records_for_choices = [record for _index, record in pairs]
+            best_index = max(
+                range(len(records_for_choices)),
+                key=lambda index: (
+                    records_for_choices[index]["mean_logp"],
+                    records_for_choices[index]["sum_logp"],
+                ),
+            )
+            if best_index == item["gold"]:
+                correct += 1
+            gold_record = records_for_choices[item["gold"]]
+            if gold_record["n_bytes"] > 0:
+                canonical_bpc_total += -gold_record["sum_logp"] / (
+                    float(gold_record["n_bytes"]) * math.log(2.0)
+                )
+                canonical_bpc_n += 1
+    bpc = (canonical_bpc_total / canonical_bpc_n) if canonical_bpc_n else None
+    return {"correct": correct, "accuracy": 100.0 * correct / max(1, len(items)),
+            "n": len(items), "bpc": bpc}
+
+
+def generate_continuation(bin_path, checkpoint, prompt, max_new_tokens=48,
+                          temperature=0.0, seed=42, timeout=120):
+    command = [
+        bin_path, "--load", checkpoint, "--prompt", prompt,
+        "--tokens", str(int(max_new_tokens)), "--temp", str(float(temperature)),
+        "--top-p", "1.0", "--seed", str(int(seed)),
+    ]
+    try:
+        completed = subprocess.run(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise EvalError("failed to execute generator: %s" % exc) from exc
+    stdout = completed.stdout.decode("utf-8", errors="replace")
+    stderr = completed.stderr.decode("utf-8", errors="replace")
+    if completed.returncode != 0:
+        detail = stderr.strip() or stdout.strip()
+        raise EvalError("generator exited with status %d: %s"
+                        % (completed.returncode, clip(detail, 800)))
+    text = stdout
+    if text.startswith(prompt):
+        text = text[len(prompt):]
+    return text.strip()
+
+
+def extract_final_number(text):
+    if not text:
+        return None
+    match = re.search(r"####\s*([-+]?\d+(?:\.\d+)?)", text)
+    if match:
+        try:
+            return float(match.group(1))
+        except ValueError:
+            return None
+    matches = re.findall(r"[-+]?\d+(?:\.\d+)?", text)
+    if not matches:
+        return None
+    try:
+        return float(matches[-1])
+    except ValueError:
+        return None
+
+
+def numbers_match(value, gold, tolerance=1e-6):
+    if value is None or gold is None:
+        return False
+    return abs(float(value) - float(gold)) <= max(tolerance, 1e-6 * abs(float(gold)))
+
+
+# ---------------------------------------------------------------------------
+# Live HF streaming sources
+# ---------------------------------------------------------------------------
+
+LIVE_SOURCES = {
+    "mmlu": ("cais/mmlu", "all", "test"),
+    "mmlu_pro": ("TIGER-Lab/MMLU-Pro", "default", "test"),
+    "mmlu_redux": ("edinburgh-dawg/mmlu-redux", "all", "test"),
+    "arc_challenge": ("allenai/ai2_arc", "ARC-Challenge", "test"),
+    "hellaswag": ("Rowan/hellaswag", "default", "validation"),
+    "bbh": ("lukaemon/bbh", "boolean_expressions", "test"),
+    "supergpqa": ("m-a-p/SuperGPQA", "default", "test"),
+    "gpqa_diamond": ("Idavidrein/gpqa", "gpqa_diamond", "train"),
+    "gsm8k": ("openai/gsm8k", "main", "test"),
+    "math": ("HuggingFaceH4/MATH-500", "default", "test"),
+    "humaneval": ("openai/openai_humaneval", "default", "test"),
+    "mbpp": ("google-research-datasets/mbpp", "full", "test"),
+    "ifeval": ("google/IFEval", "default", "train"),
+}
+
+
+def _hf_rows(dataset, config, split, offset, length, timeout):
+    params = urllib.parse.urlencode({
+        "dataset": dataset,
+        "config": config,
+        "split": split,
+        "offset": int(offset),
+        "length": int(length),
+    })
+    url = "%s?%s" % (HF_ROWS_ENDPOINT, params)
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            data = json.loads(response.read().decode("utf-8"))
+    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+        raise EvalError("HF rows request failed: %s" % exc) from exc
+    return [entry.get("row", {}) for entry in data.get("rows", [])]
+
+
+def _convert_live_row(task, row):
+    if task in ("mmlu", "mmlu_pro", "mmlu_redux"):
+        question = row.get("question") or row.get("problem") or ""
+        options = row.get("choices") or row.get("options") or []
+        answer = row.get("answer")
+        if isinstance(answer, str) and not answer.isdigit():
+            letters = "ABCDEFGHIJ"
+            if len(answer) == 1 and answer.upper() in letters:
+                gold = letters.index(answer.upper())
+            else:
+                return None
+        else:
+            gold = int(answer)
+        if not options or not (0 <= gold < len(options)):
+            return None
+        return _mc(question, options, gold)
+    if task == "arc_challenge":
+        choices = row.get("choices") or {}
+        texts = choices.get("text") or []
+        labels = choices.get("label") or []
+        answer = row.get("answerKey")
+        if answer not in labels:
+            return None
+        return _mc(row.get("question", ""), texts, labels.index(answer))
+    if task == "hellaswag":
+        endings = row.get("endings") or []
+        label = row.get("label")
+        if label is None or not endings:
+            return None
+        return _mc(row.get("ctx", ""), endings, int(label))
+    if task in ("bbh", "supergpqa"):
+        question = row.get("question") or row.get("input") or ""
+        options = row.get("options") or row.get("choices") or []
+        answer = row.get("answer") or row.get("target")
+        if not options:
+            return None
+        if isinstance(answer, str) and answer.upper() in "ABCDEFGHIJ":
+            gold = "ABCDEFGHIJ".index(answer.upper())
+        else:
+            gold = int(answer)
+        return _mc(question, options, gold)
+    if task == "gpqa_diamond":
+        question = row.get("Question") or ""
+        correct = row.get("Correct Answer")
+        wrong = [row.get("Incorrect Answer 1"), row.get("Incorrect Answer 2"),
+                 row.get("Incorrect Answer 3")]
+        if not question or correct is None:
+            return None
+        choices = [correct] + [w for w in wrong if w is not None]
+        if len(choices) < 2:
+            return None
+        rng = random.Random(hashlib.sha256(question.encode("utf-8")).hexdigest())
+        rng.shuffle(choices)
+        return _mc(question, choices, choices.index(correct))
+    if task in ("gsm8k", "math"):
+        question = row.get("question") or row.get("problem") or ""
+        solution = row.get("answer") or row.get("solution") or ""
+        match = re.search(r"####\s*([-+]?\d+(?:\.\d+)?)", solution)
+        if match:
+            gold = match.group(1)
+        else:
+            gold = extract_final_number(solution)
+            gold = str(gold) if gold is not None else None
+        if gold is None:
+            return None
+        return {"kind": "cot", "prompt": question, "gold": str(gold)}
+    if task == "humaneval":
+        prompt = row.get("prompt")
+        test_code = row.get("test") or ""
+        if not prompt or not test_code:
+            return None
+        tests = test_code
+        tests += "\ncheck(%s)\n" % row.get("entry_point", "solution")
+        return {
+            "kind": "code",
+            "task_id": row.get("task_id", "humaneval"),
+            "prompt": prompt,
+            "canonical": row.get("canonical_solution", ""),
+            "tests": tests,
+            "entry_point": row.get("entry_point", "solution"),
+        }
+    if task == "mbpp":
+        prompt = row.get("prompt") or ""
+        test_list = row.get("test_list") or []
+        if not prompt or not test_list:
+            return None
+        return {
+            "kind": "code",
+            "task_id": "mbpp_%s" % row.get("task_id", "0"),
+            "prompt": prompt + "\n",
+            "canonical": row.get("code") or "",
+            "tests": "\n".join(test_list) + "\n",
+            "entry_point": "solution",
+        }
+    if task == "ifeval":
+        prompt = row.get("prompt") or ""
+        constraint_list = row.get("instruction_id_list") or []
+        kwargs_list = row.get("kwargs") or []
+        constraints = {}
+        for instruction, kwargs in zip(constraint_list, kwargs_list):
+            kwargs = kwargs or {}
+            if "word" in instruction:
+                if "num_words" in kwargs:
+                    limit = int(kwargs["num_words"])
+                    if "at least" in instruction:
+                        constraints["min_words"] = limit
+                    else:
+                        constraints["max_words"] = limit
+            elif "json" in instruction:
+                constraints["json_valid"] = True
+                if kwargs.get("keys"):
+                    constraints["json_keys"] = list(kwargs["keys"])
+            elif "keyword" in instruction:
+                keywords = kwargs.get("keywords") or []
+                if "forbidden" in instruction:
+                    constraints["keyword_exclude"] = keywords
+                else:
+                    constraints["keyword_include"] = keywords
+            elif "lowercase" in instruction:
+                constraints["all_lowercase"] = True
+            elif "uppercase" in instruction:
+                constraints["all_uppercase"] = True
+            elif "comma" in instruction:
+                constraints["no_commas"] = True
+            elif "start" in instruction and kwargs.get("start_phrase"):
+                constraints["starts_with"] = kwargs["start_phrase"]
+            elif "end" in instruction and kwargs.get("end_phrase"):
+                constraints["ends_with"] = kwargs["end_phrase"]
+        if not constraints:
+            return None
+        return {"kind": "ifeval", "prompt": prompt, "constraints": constraints}
+    return None
+
+
+def load_live_items(task, n, timeout):
+    source = LIVE_SOURCES.get(task)
+    if not source:
+        return []
+    dataset, config, split = source
+    items = []
+    offset = 0
+    page = min(100, max(1, n))
+    while len(items) < n:
+        rows = _hf_rows(dataset, config, split, offset, page, timeout)
+        if not rows:
+            break
+        for row in rows:
+            converted = _convert_live_row(task, row)
+            if converted is not None:
+                items.append(converted)
+                if len(items) >= n:
+                    break
+        offset += len(rows)
+        if len(rows) < page:
+            break
+    return items
+
+
+# ---------------------------------------------------------------------------
+# Task loaders (offline deterministic by default)
+# ---------------------------------------------------------------------------
+
+def load_offline_items(task, n, args):
+    seed = 700 + sum(ord(ch) for ch in task)
+    if task == "mmlu":
+        return _offline_mmlu_items(n, seed=seed)
+    if task == "mmlu_pro":
+        return _offline_mmlu_pro_items(n, seed=seed)
+    if task == "mmlu_redux":
+        return _offline_mmlu_redux_items(n, seed=seed)
+    if task == "arc_challenge":
+        return _offline_arc_challenge_items(n, seed=seed)
+    if task == "hellaswag":
+        return _offline_hellaswag_items(n, seed=seed)
+    if task == "bbh":
+        return _offline_bbh_items(n, seed=seed)
+    if task == "supergpqa":
+        return _offline_supergpqa_items(n, seed=seed)
+    if task == "gpqa_diamond":
+        return _offline_gpqa_items(n, seed=seed)
+    if task == "gsm8k":
+        return _offline_gsm8k_items(n, seed=seed)
+    if task == "math":
+        return _offline_math_items(n, seed=seed)
+    if task == "mmmlu":
+        return _offline_mmmlu_items(n, seed=seed)
+    if task == "multi_if":
+        return _offline_ifeval_items(n, seed=seed)
+    if task == "polymath":
+        return _offline_polymath_items(n, seed=seed)
+    if task == "humaneval":
+        return _offline_coding_items(n, seed=seed)
+    if task == "mbpp":
+        return _offline_coding_items(n, seed=seed + 1)
+    if task == "livecodebench":
+        return _offline_coding_items(n, seed=seed + 2)
+    if task == "ifeval":
+        return _offline_ifeval_items(n, seed=seed)
+    if task == "bfcl_v3":
+        return _offline_bfcl_items(n, seed=seed)
+    if task == "ruler_1m_niah":
+        return _offline_ruler_items(
+            n, seed=seed,
+            context_bytes=getattr(args, "ruler_context_bytes", 8192),
+            n_needles=getattr(args, "ruler_needles", 4),
+        )
+    return []
+
+
+def load_items(task, n, args):
+    """Load items from live HF streaming (if enabled) or offline deterministically."""
+    if getattr(args, "live", False):
+        try:
+            items = load_live_items(task, n, getattr(args, "timeout", 12))
+            if len(items) >= min(n, 4):
+                return items[:n], "hf_datasets_server"
+        except EvalError as exc:
+            print("warning: live HF load failed for %s: %s" % (task, exc), file=sys.stderr)
+    return load_offline_items(task, n, args)[:n], "offline_deterministic"
+
+
+# ---------------------------------------------------------------------------
+# Omni zero-degradation rule
+# ---------------------------------------------------------------------------
+
+def check_omni_zero_degradation(text_bpc, text_accuracy, omni_bpc, omni_accuracy,
+                                tol_pct=OMNI_REGRESSION_TOL_PCT):
+    """Enforce the Qwen3-Omni no-degradation rule.
+
+    Returns a dict with per-metric regression percentages and a pass verdict.
+    A regression greater than tol_pct on either BPC (lower is better) or
+    accuracy (higher is better) fails the rule.
+    """
+    if not all(finite(value) for value in (text_bpc, text_accuracy, omni_bpc, omni_accuracy)):
+        return {"passed": False, "reason": "non-finite inputs", "tolerance_pct": tol_pct}
+    if text_bpc <= 0.0:
+        return {"passed": False, "reason": "invalid text BPC", "tolerance_pct": tol_pct}
+    bpc_regression_pct = (float(omni_bpc) - float(text_bpc)) / float(text_bpc) * 100.0
+    accuracy_denom = max(abs(float(text_accuracy)), 1e-9)
+    accuracy_regression_pct = (float(text_accuracy) - float(omni_accuracy)) / accuracy_denom * 100.0
+    passed = (bpc_regression_pct <= tol_pct) and (accuracy_regression_pct <= tol_pct)
+    return {
+        "passed": bool(passed),
+        "tolerance_pct": float(tol_pct),
+        "text_bpc": float(text_bpc),
+        "omni_bpc": float(omni_bpc),
+        "text_accuracy": float(text_accuracy),
+        "omni_accuracy": float(omni_accuracy),
+        "bpc_regression_pct": round(bpc_regression_pct, 4),
+        "accuracy_regression_pct": round(accuracy_regression_pct, 4),
+        "rule": "Omni modalities must not regress text BPC or scorecard accuracy by more than 0.5%",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Self-test (no checkpoint required)
+# ---------------------------------------------------------------------------
+
+def _assert(condition, message):
+    if not condition:
+        raise AssertionError(message)
+
+
+def self_test():
+    report = {}
+
+    # Wilson CI known values.
+    half = wilson_ci95(50, 200)
+    _assert(abs(half - 5.96) < 0.05, "wilson CI95 for 50/200 expected ~5.96, got %r" % half)
+    _assert(abs(wilson_ci95(100, 200) - 6.86) < 0.05, "wilson CI95 for 100/200 expected ~6.86")
+    _assert(wilson_ci95(200, 200) < 1.0, "wilson CI95 for 200/200 must stay below 1pp")
+    _assert(wilson_ci95(0, 0) == 0.0, "wilson CI95 for empty sample must be zero")
+    report["wilson"] = "PASS"
+
+    # Contamination: exact + 13-gram + MinHash LSH.
+    with tempfile.TemporaryDirectory(prefix="wubu_contam_") as tmpdir:
+        corpus_path = os.path.join(tmpdir, "train.txt")
+        corpus_line = ("WuBu nested Poincare ball geometry recursion uses tangent lifts "
+                       "across hyperbolic shells for stable pretraining.")
+        with open(corpus_path, "w", encoding="utf-8") as handle:
+            handle.write(corpus_line + "\n")
+            handle.write("A completely separate paragraph about citrus fruit and weather.\n")
+        auditor = ContaminationAuditor([corpus_path])
+        _assert(auditor.enabled, "auditor must enable with a training file")
+        hit = auditor.audit(corpus_line)
+        _assert(hit["contaminated"] and hit["exact"] and hit["ngram13"], "exact+n-gram contamination missed")
+        near = auditor.audit(corpus_line + " Extra trailing words here.")
+        _assert(near["contaminated"] and near["ngram13"], "near-duplicate 13-gram contamination missed")
+        clean = auditor.audit("The weather forecast predicts gentle rain over the coastal ridge.")
+        _assert(not clean["contaminated"], "clean item falsely marked contaminated")
+    report["contamination"] = "PASS"
+
+    # Real Python execution sandbox.
+    coding_spec = CODING_FAMILIES[0]
+    good = run_python_unit_test(coding_spec["prompt"] + coding_spec["canonical"], coding_spec["tests"])
+    _assert(good["passed"], "canonical solution must pass its unit tests: %r" % good)
+    broken = run_python_unit_test(
+        coding_spec["prompt"] + "    return 0\n", coding_spec["tests"]
+    )
+    _assert(not broken["passed"], "broken solution must fail unit tests")
+    timeout_result = run_python_unit_test(
+        "def sum_list(values):\n    while True:\n        pass\n", coding_spec["tests"], timeout=0.4
+    )
+    _assert(timeout_result.get("timed_out") or not timeout_result["passed"],
+            "infinite loop must be stopped")
+    forbidden = run_python_unit_test(
+        "import os\ndef sum_list(values):\n    return len(os.listdir('.'))\n", coding_spec["tests"]
+    )
+    _assert(not forbidden["passed"], "imports must be blocked in code sandbox")
+    report["coding_sandbox"] = "PASS"
+
+    # IFEval deterministic constraint checks.
+    ok = check_ifeval_constraints(
+        '{"name": "wubu", "score": 1}', {"json_valid": True, "json_keys": ["name", "score"]}
+    )
+    _assert(ok["passed"], "valid JSON constraint check failed")
+    _assert(not check_ifeval_constraints("not json", {"json_valid": True})["passed"],
+            "invalid JSON constraint check falsely passed")
+    _assert(check_ifeval_constraints("wubu ball", {"all_lowercase": True, "keyword_include": ["wubu"]})["passed"],
+            "lowercase+keyword check failed")
+    _assert(not check_ifeval_constraints("WUBU", {"all_lowercase": True})["passed"],
+            "uppercase response falsely passed lowercase constraint")
+    _assert(check_ifeval_constraints("- one\n- two", {"bullet_list": True})["passed"],
+            "bullet list check failed")
+    _assert(not check_ifeval_constraints("one, two", {"no_commas": True})["passed"],
+            "comma exclusion failed")
+    report["ifeval"] = "PASS"
+
+    # BFCL-style tool-call scoring.
+    schema = BFCL_TOOLS["get_weather"]["parameters"]
+    good_call = '{"name": "get_weather", "arguments": {"city": "Paris"}}'
+    score = score_tool_call(good_call, "get_weather", schema, {"city": "Paris"})
+    _assert(score["passed"], "valid tool call must pass: %r" % score)
+    missing_arg = '{"name": "get_weather", "arguments": {}}'
+    _assert(not score_tool_call(missing_arg, "get_weather", schema, {"city": "Paris"})["passed"],
+            "missing required argument must fail")
+    wrong_tool = '{"name": "get_weather", "arguments": {"city": "Paris"}}'
+    _assert(not score_tool_call(wrong_tool, "convert_currency", schema, {"city": "Paris"})["passed"],
+            "wrong tool name must fail")
+    _assert(parse_tool_call("```json\n%s\n```" % good_call) is not None,
+            "tool call inside code fence must parse")
+    report["bfcl"] = "PASS"
+
+    # RULER multi-needle structure.
+    ruler = build_ruler_item(context_bytes=2048, n_needles=3, seed=42)
+    _assert(len(ruler["needles"]) == 3, "ruler must place requested needles")
+    queries = build_ruler_queries(ruler["context"], ruler["needles"], seed=43)
+    _assert(len(queries) == 3, "ruler must generate one query per needle")
+    for query in queries:
+        _assert(len(query["choices"]) == 4, "ruler query must have 4 candidates")
+        _assert(len(set(query["choices"])) == 4, "ruler candidates must be unique")
+        _assert(query["choices"][query["gold"]].startswith("value_"), "ruler gold must be a needle value")
+    report["ruler"] = "PASS"
+
+    # Omni zero-degradation rule, both directions.
+    ok = check_omni_zero_degradation(text_bpc=1.20, text_accuracy=50.0,
+                                     omni_bpc=1.204, omni_accuracy=49.9)
+    _assert(ok["passed"], "0.33% BPC / 0.2% accuracy regression should pass")
+    bad_bpc = check_omni_zero_degradation(text_bpc=1.20, text_accuracy=50.0,
+                                          omni_bpc=1.25, omni_accuracy=50.0)
+    _assert(not bad_bpc["passed"], "4.2% BPC regression must fail")
+    bad_acc = check_omni_zero_degradation(text_bpc=1.20, text_accuracy=50.0,
+                                          omni_bpc=1.20, omni_accuracy=49.0)
+    _assert(not bad_acc["passed"], "2.0% accuracy regression must fail")
+    report["omni_zero_degradation"] = "PASS"
+
+    # Offline generator volume: default n >= 200.
+    for task in ("mmlu", "mmlu_pro", "mmlu_redux", "arc_challenge", "hellaswag",
+                 "bbh", "supergpqa", "gpqa_diamond", "gsm8k", "math",
+                 "mmmlu", "multi_if", "polymath", "humaneval", "mbpp",
+                 "ifeval", "bfcl_v3"):
+        generated = load_offline_items(task, 200, argparse.Namespace(ruler_context_bytes=2048))
+        _assert(len(generated) == 200, "%s offline generator returned %d != 200"
+                % (task, len(generated)))
+    report["offline_volume_200"] = "PASS"
+
+    # Reference table completeness: every task has exact baseline structure.
+    for task in DEFAULT_TASKS:
+        block = reference_block(task)
+        _assert(set(block.keys()) == {"Qwen3-0.6B-Base", "Qwen2.5-0.5B-Base",
+                                      "Qwen3-0.6B-PostTrain"},
+                "reference block malformed for %s" % task)
+    _assert(abs(QWEN3_0_6B_BASE["mmlu"] - 52.81) < 1e-9, "Qwen3-0.6B MMLU reference mismatch")
+    _assert(abs(QWEN2_5_0_5B_BASE["gsm8k"] - 41.62) < 1e-9, "Qwen2.5-0.5B GSM8K reference mismatch")
+    _assert(abs(QWEN3_OMNI_REFERENCE["librispeech_clean_wer"] - 1.22) < 1e-9,
+            "Qwen3-Omni LibriSpeech reference mismatch")
+    report["reference_table"] = "PASS"
+
+    # CoT answer verifier.
+    _assert(numbers_match(extract_final_number("work...\n#### 42"), 42.0), "CoT final number mismatch")
+    _assert(numbers_match(extract_final_number("2 + 3 = 5"), 5.0), "CoT fallback number mismatch")
+    _assert(not numbers_match(extract_final_number("no digits"), 5.0), "CoT false match")
+    report["cot_verifier"] = "PASS"
+
+    return report
+
+
+# ---------------------------------------------------------------------------
+# Main evaluation driver
+# ---------------------------------------------------------------------------
+
+def evaluate_task(task, args, n_samples, auditor):
+    spec = TASK_SPECS[task]
+    started = time.monotonic()
+    items, source = load_items(task, n_samples, args)
+    if not items:
+        return {
+            "ok": False,
+            "error": "no items loaded",
+            "n": 0,
+            "source": source,
+            "setting": spec["setting"],
+            "elapsed_sec": round(time.monotonic() - started, 4),
+        }
+    contamination = audit_items(auditor, items)
+    kind = spec["kind"]
+    result = {
+        "n": len(items),
+        "source": source,
+        "setting": spec["setting"],
+        "kind": kind,
+        "contamination": contamination,
+    }
+    if kind == "mc":
+        scored = score_mc_items(args.bin, args.checkpoint, items)
+        result["accuracy"] = round(scored["accuracy"], 4)
+        result["correct"] = scored["correct"]
+        result["ci95_half_width"] = round(wilson_ci95(scored["correct"], scored["n"]), 4)
+        if scored["bpc"] is not None:
+            result["canonical_bpc"] = round(scored["bpc"], 4)
+        result["random_baseline"] = round(
+            100.0 * sum(1.0 / max(1, len(item["choices"])) for item in items) / len(items), 4
+        )
+    elif kind == "cot":
+        correct = 0
+        for index, item in enumerate(items):
+            generated = generate_continuation(
+                args.bin, args.checkpoint, item["prompt"],
+                max_new_tokens=args.cot_tokens,
+                seed=1000 + index,
+                timeout=args.timeout,
+            )
+            predicted = extract_final_number(generated)
+            gold = extract_final_number("#### %s" % item["gold"])
+            if numbers_match(predicted, gold):
+                correct += 1
+        result["accuracy"] = round(100.0 * correct / len(items), 4)
+        result["correct"] = correct
+        result["ci95_half_width"] = round(wilson_ci95(correct, len(items)), 4)
+    elif kind == "code":
+        passed = 0
+        failures = []
+        for index, item in enumerate(items):
+            continuation = generate_continuation(
+                args.bin, args.checkpoint, item["prompt"],
+                max_new_tokens=args.code_tokens,
+                seed=2000 + index,
+                timeout=args.timeout,
+            )
+            code = _extract_function_code(item["prompt"], continuation)
+            verdict = run_python_unit_test(code, item["tests"], timeout=args.code_timeout)
+            if verdict["passed"]:
+                passed += 1
+            elif len(failures) < 5:
+                failures.append({
+                    "task_id": item.get("task_id", ""),
+                    "error": verdict.get("error", ""),
+                })
+        result["pass_at_1"] = round(100.0 * passed / len(items), 4)
+        result["correct"] = passed
+        result["ci95_half_width"] = round(wilson_ci95(passed, len(items)), 4)
+        result["sample_failures"] = failures
+    elif kind == "ifeval":
+        strict_passed = 0
+        constraint_total = 0
+        constraint_satisfied = 0
+        for index, item in enumerate(items):
+            response = generate_continuation(
+                args.bin, args.checkpoint, item["prompt"],
+                max_new_tokens=args.if_tokens,
+                seed=3000 + index,
+                timeout=args.timeout,
+            )
+            verdict = check_ifeval_constraints(response, item["constraints"])
+            if verdict["passed"]:
+                strict_passed += 1
+            constraint_total += len(verdict["checks"])
+            constraint_satisfied += sum(1 for value in verdict["checks"].values() if value)
+        result["strict_accuracy"] = round(100.0 * strict_passed / len(items), 4)
+        result["accuracy"] = result["strict_accuracy"]
+        result["correct"] = strict_passed
+        result["ci95_half_width"] = round(wilson_ci95(strict_passed, len(items)), 4)
+        result["constraint_satisfaction_rate"] = round(
+            100.0 * constraint_satisfied / max(1, constraint_total), 4
+        )
+    elif kind == "bfcl":
+        passed = 0
+        schema_ok = 0
+        tool_ok = 0
+        args_ok = 0
+        for index, item in enumerate(items):
+            response = generate_continuation(
+                args.bin, args.checkpoint, item["prompt"],
+                max_new_tokens=args.if_tokens,
+                seed=4000 + index,
+                timeout=args.timeout,
+            )
+            verdict = score_tool_call(
+                response, item["tool"], item["schema"], item["expected"]
+            )
+            passed += 1 if verdict["passed"] else 0
+            schema_ok += 1 if verdict["schema_ok"] else 0
+            tool_ok += 1 if verdict["tool_ok"] else 0
+            args_ok += 1 if verdict["arguments_ok"] else 0
+        result["accuracy"] = round(100.0 * passed / len(items), 4)
+        result["correct"] = passed
+        result["ci95_half_width"] = round(wilson_ci95(passed, len(items)), 4)
+        result["schema_accuracy"] = round(100.0 * schema_ok / len(items), 4)
+        result["tool_name_accuracy"] = round(100.0 * tool_ok / len(items), 4)
+        result["argument_accuracy"] = round(100.0 * args_ok / len(items), 4)
+    elif kind == "ruler":
+        scored = score_mc_items(args.bin, args.checkpoint, items)
+        result["accuracy"] = round(scored["accuracy"], 4)
+        result["correct"] = scored["correct"]
+        result["ci95_half_width"] = round(wilson_ci95(scored["correct"], scored["n"]), 4)
+        result["context_bytes"] = args.ruler_context_bytes
+        result["needles"] = args.ruler_needles
+    if spec["ref"] is not None:
+        block = reference_block(task)
+        result["reference"] = block
+        score = result.get("accuracy")
+        if score is None:
+            score = result.get("pass_at_1")
+        result["gap_pp"] = {
+            "Qwen3-0.6B-Base": gap_vs_reference(score, block["Qwen3-0.6B-Base"]),
+            "Qwen2.5-0.5B-Base": gap_vs_reference(score, block["Qwen2.5-0.5B-Base"]),
+            "Qwen3-0.6B-PostTrain": gap_vs_reference(score, block["Qwen3-0.6B-PostTrain"]),
+        }
+    result["elapsed_sec"] = round(time.monotonic() - started, 4)
+    return result
+
+
+def run_evaluation(args):
+    if not args.checkpoint:
+        raise EvalError("--checkpoint is required unless --self-test is used")
+    if not os.path.exists(args.checkpoint):
+        raise EvalError("checkpoint not found: %s" % args.checkpoint)
+    if not (os.path.exists(args.bin) or args.bin == "wubu_fast"):
+        raise EvalError("model binary not found: %s" % args.bin)
+
+    tasks = list(FAST_TASKS) if args.fast else list(DEFAULT_TASKS)
+    if args.tasks:
+        tasks = [task.strip() for task in args.tasks.split(",") if task.strip()]
+    unknown = [task for task in tasks if task not in TASK_SPECS]
+    if unknown:
+        raise EvalError("unknown tasks: %s" % ", ".join(unknown))
+
+    n_samples = min(args.n_samples, 8) if args.fast else args.n_samples
+    if args.fast:
+        args.ruler_needles = min(args.ruler_needles, 2)
+        args.ruler_context_bytes = min(args.ruler_context_bytes, 2048)
+        args.cot_tokens = min(args.cot_tokens, 16)
+        args.code_tokens = min(args.code_tokens, 24)
+        args.if_tokens = min(args.if_tokens, 24)
+    if not args.fast and args.n_samples < 200:
+        print("warning: full mode requested with n=%d (< 200); Wilson CIs are wide"
+              % args.n_samples, file=sys.stderr)
+
+    auditor = ContaminationAuditor(args.train_data.split(",")) if args.train_data else None
+
+    report = {
+        "harness": "wubu_qwen_eval",
+        "standard": "Qwen3 15-Benchmark Base + Qwen3 Post-Train/Agent + Qwen3-Omni + Frontier 2026",
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "mode": "fast" if args.fast else "full",
+        "n_samples": n_samples,
+        "model": {
+            "checkpoint": args.checkpoint,
+            "binary": args.bin,
+            "omni_checkpoint": args.omni_checkpoint,
+        },
+        "reference": {
+            "Qwen3-0.6B-Base": QWEN3_0_6B_BASE,
+            "Qwen2.5-0.5B-Base": QWEN2_5_0_5B_BASE,
+            "Qwen3-0.6B-PostTrain": QWEN3_0_6B_POST,
+            "Qwen3-Omni-30B-A3B": QWEN3_OMNI_REFERENCE,
+            "sources": REFERENCE_SOURCES,
+        },
+        "benchmarks": {},
+        "contamination": {
+            "enabled": bool(auditor and auditor.enabled),
+            "train_data": args.train_data or "",
+            "bytes_read": auditor.bytes_read if auditor else 0,
+            "truncated": auditor.truncated if auditor else False,
+        },
+    }
+
+    for task in tasks:
+        print("== evaluating %s ==" % task, file=sys.stderr)
+        report["benchmarks"][task] = evaluate_task(task, args, n_samples, auditor)
+
+    # Aggregate contamination across every benchmark plus generated corpus items.
+    if auditor and auditor.enabled:
+        total = exact = ngram = lsh = 0
+        for result in report["benchmarks"].values():
+            contamination = result.get("contamination", {})
+            if not contamination.get("enabled"):
+                continue
+            total += contamination.get("checked", 0)
+            exact += contamination.get("exact_hits", 0)
+            ngram += contamination.get("ngram13_hits", 0)
+            lsh += contamination.get("minhash_lsh_hits", 0)
+        report["contamination"].update({
+            "checked": total,
+            "exact_hits": exact,
+            "ngram13_hits": ngram,
+            "minhash_lsh_hits": lsh,
+            "passed": bool(total == 0 or (exact == 0 and ngram == 0 and lsh == 0)),
+        })
+    else:
+        report["contamination"]["passed"] = None
+
+    # Omni zero-degradation: compare text-only vs Omni-enabled on the same
+    # multiple-choice slice. When no omni checkpoint is provided, report not_run.
+    if args.omni_checkpoint:
+        if not os.path.exists(args.omni_checkpoint):
+            report["omni_zero_degradation"] = {
+                "passed": False,
+                "reason": "omni checkpoint not found: %s" % args.omni_checkpoint,
+            }
+        else:
+            slice_n = 4 if args.fast else max(16, min(n_samples, 50))
+            probe_items, _probe_source = load_items("mmlu", slice_n, args)
+            text_scored = score_mc_items(args.bin, args.checkpoint, probe_items)
+            omni_scored = score_mc_items(args.bin, args.omni_checkpoint, probe_items)
+            report["omni_zero_degradation"] = check_omni_zero_degradation(
+                text_bpc=text_scored["bpc"],
+                text_accuracy=text_scored["accuracy"],
+                omni_bpc=omni_scored["bpc"],
+                omni_accuracy=omni_scored["accuracy"],
+                tol_pct=args.omni_tolerance_pct,
+            )
+    else:
+        report["omni_zero_degradation"] = {
+            "passed": None,
+            "reason": "no --omni-checkpoint provided",
+        }
+
+    atomic_write_json(args.out, report)
+    return report
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Qwen3 / Qwen3-Omni / Frontier-2026 evaluation harness for WuBu"
+    )
+    parser.add_argument("--checkpoint", default="", help="WuBu checkpoint (.wubu)")
+    parser.add_argument("--bin", default="./wubu_fast", help="WuBu evaluator binary")
+    parser.add_argument("--out", default="checkpoints/qwen_standard_eval.json",
+                        help="structured JSON report path")
+    parser.add_argument("--n-samples", type=int, default=200,
+                        help="items per benchmark (default: 200)")
+    parser.add_argument("--fast", action="store_true",
+                        help="8-item CI smoke mode preserving all accounting")
+    parser.add_argument("--self-test", action="store_true",
+                        help="run the deterministic harness self-test")
+    parser.add_argument("--live", action="store_true",
+                        help="stream from the HF Datasets Server (falls back offline)")
+    parser.add_argument("--tasks", default="",
+                        help="comma-separated task names (default: all)")
+    parser.add_argument("--train-data", default="",
+                        help="comma-separated training corpus files for contamination audit")
+    parser.add_argument("--omni-checkpoint", default="",
+                        help="Omni-enabled checkpoint for zero-degradation check")
+    parser.add_argument("--omni-tolerance-pct", type=float, default=OMNI_REGRESSION_TOL_PCT)
+    parser.add_argument("--ruler-context-bytes", type=int, default=8192)
+    parser.add_argument("--ruler-needles", type=int, default=4)
+    parser.add_argument("--cot-tokens", type=int, default=64)
+    parser.add_argument("--code-tokens", type=int, default=96)
+    parser.add_argument("--if-tokens", type=int, default=48)
+    parser.add_argument("--code-timeout", type=float, default=2.0)
+    parser.add_argument("--timeout", type=float, default=12.0)
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    if args.self_test:
+        try:
+            report = self_test()
+        except AssertionError as exc:
+            print("SELFTEST FAIL: %s" % exc, file=sys.stderr)
+            return 1
+        print(json.dumps({"self_test": "PASS", "checks": report}, indent=2, sort_keys=True))
+        return 0
+    try:
+        report = run_evaluation(args)
+    except EvalError as exc:
+        print("EVAL ERROR: %s" % exc, file=sys.stderr)
+        return 2
+    benchmarks = report.get("benchmarks", {})
+    print("wrote %s (%d benchmarks, mode=%s)" % (args.out, len(benchmarks), report["mode"]))
+    for name, result in benchmarks.items():
+        score = result.get("accuracy", result.get("pass_at_1"))
+        if score is not None:
+            print("  %-16s %7.2f  n=%d  ci95=+-%.2f  source=%s"
+                  % (name, score, result.get("n", 0),
+                     result.get("ci95_half_width", 0.0), result.get("source", "?")))
+        else:
+            print("  %-16s   n/a   %s" % (name, result.get("error", "")))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

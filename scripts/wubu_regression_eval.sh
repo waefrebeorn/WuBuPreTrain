@@ -8,6 +8,8 @@ cd "$ROOT_DIR"
 
 NPROC="$(nproc 2>/dev/null || echo 2)"
 STRICT_TIMELESS="${STRICT_TIMELESS:-0}"
+REG_TMP="$(mktemp -d "${TMPDIR:-/tmp}/wubu_reg.XXXXXX")"
+trap 'rm -rf "$REG_TMP"' EXIT
 PASS=0
 FAIL=0
 
@@ -415,6 +417,64 @@ else
   gate_fail "Gate O: wubu_fast 200-step training/eval run failed"
 fi
 rm -rf "$GATE_O_DIR"
+
+# Gate P: Strict numeric engineering standards + Qwen-standard evaluation harness
+GATE_P_DIR="${REG_TMP}/wubu_reg_gate_p"
+rm -rf "$GATE_P_DIR"
+mkdir -p "$GATE_P_DIR"
+python3 - "$GATE_P_DIR" <<'PYEOF'
+import random, sys
+out = sys.argv[1]
+rng = random.Random(2026)
+vocab = ["wubu", "ball", "norm", "curv", "tangent", "layer", "token", "train", "eval", "math"]
+lines = [" ".join(rng.choice(vocab) for _ in range(16)) for _ in range(250)]
+with open(out + "/train.txt", "w") as handle:
+    handle.write("\n".join(lines[:200]))
+with open(out + "/val.txt", "w") as handle:
+    handle.write("\n".join(lines[200:]))
+PYEOF
+GATE_P_OK=1
+if ! make -j"$NPROC" test_standards_gate >"$GATE_P_DIR/build.log" 2>&1; then
+  GATE_P_OK=0
+elif ! ./test_standards_gate >"$GATE_P_DIR/standards.log" 2>&1; then
+  GATE_P_OK=0
+elif ! python3 scripts/wubu_qwen_eval.py --self-test >"$GATE_P_DIR/qwen_selftest.json" 2>&1; then
+  GATE_P_OK=0
+elif ! "$FAST_BIN" --train "$GATE_P_DIR/train.txt" --val "$GATE_P_DIR/val.txt" --scale tiny \
+     --steps 2 --batch 4 --workers 2 --seed 42 --save "$GATE_P_DIR/model.wubu" \
+     >"$GATE_P_DIR/train.log" 2>&1; then
+  GATE_P_OK=0
+elif ! python3 scripts/wubu_qwen_eval.py --checkpoint "$GATE_P_DIR/model.wubu" --bin "$FAST_BIN" \
+     --fast --tasks mmlu,gsm8k,humaneval,ifeval,bfcl_v3,ruler_1m_niah \
+     --train-data "$GATE_P_DIR/train.txt" --omni-checkpoint "$GATE_P_DIR/model.wubu" \
+     --out "$GATE_P_DIR/qwen_eval.json" >"$GATE_P_DIR/qwen_eval.log" 2>&1; then
+  GATE_P_OK=0
+elif ! python3 - "$GATE_P_DIR/qwen_eval.json" <<'PYEOF'
+import json, sys
+report = json.load(open(sys.argv[1]))
+benchmarks = report["benchmarks"]
+for task in ("mmlu", "gsm8k", "humaneval", "ifeval", "bfcl_v3", "ruler_1m_niah"):
+    assert task in benchmarks and benchmarks[task]["n"] > 0, "missing benchmark: " + task
+assert "ci95_half_width" in benchmarks["mmlu"], "Wilson CI missing"
+assert report["contamination"]["enabled"] is True, "contamination audit not enabled"
+assert report["contamination"]["passed"] is True, "contamination audit failed"
+assert report["omni_zero_degradation"]["passed"] is True, "omni zero-degradation failed"
+gap = benchmarks["mmlu"]["gap_pp"]["Qwen3-0.6B-Base"]
+assert gap is not None, "Qwen3-0.6B gap missing"
+print("Gate P JSON checks OK")
+PYEOF
+then
+  GATE_P_OK=0
+fi
+if [ "$GATE_P_OK" -eq 1 ]; then
+  gate_pass "Gate P: numeric standards gate (38 checks) + wubu_qwen_eval.py --self-test + offline fast report (Wilson CI, 13-gram audit, Omni zero-degradation, Qwen3-0.6B gap) verified"
+else
+  for log in build.log standards.log qwen_selftest.json train.log qwen_eval.log; do
+    [ -f "$GATE_P_DIR/$log" ] && tail -n 15 "$GATE_P_DIR/$log" >&2
+  done
+  gate_fail "Gate P: numeric standards or Qwen evaluation harness verification failed"
+fi
+rm -rf "$GATE_P_DIR"
 
 echo "=== Regression Eval Summary: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]
