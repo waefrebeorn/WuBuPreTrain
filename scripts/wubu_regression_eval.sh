@@ -284,7 +284,8 @@ GATE_N_EXPECTED="$(find tests -maxdepth 1 -name 'test_*.c' | wc -l | tr -d ' ')"
 for src in src/*.c; do
   base="$(basename "$src" .c)"
   case "$base" in main|wubu_main) continue ;; esac
-  if ! gcc -std=c11 -O2 -Wall -Wextra -Werror -Iinclude -D_POSIX_C_SOURCE=200809L \
+    OPT_F="-O2"; case "$src" in *bitball*) OPT_F="-O3 -march=native" ;; esac
+  if ! gcc -std=c11 $OPT_F -Wall -Wextra -Werror -Iinclude -D_POSIX_C_SOURCE=200809L \
        -c "$src" -o "$GATE_N_DIR/mod/$base.o" >"$GATE_N_DIR/compile.log" 2>&1; then
     echo "Gate N: module compile failed: $src" >&2
     cat "$GATE_N_DIR/compile.log" >&2
@@ -302,7 +303,8 @@ if [ "$GATE_N_OK" -eq 1 ]; then
   for tsrc in tests/test_*.c; do
     tname="$(basename "$tsrc" .c)"
     tbin="$GATE_N_DIR/$tname"
-    if ! gcc -std=c11 -O2 -Wall -Wextra -Werror -Iinclude -D_POSIX_C_SOURCE=200809L \
+    OPT_F="-O2"; case "$tsrc" in *bitball*) OPT_F="-O3 -march=native" ;; esac
+    if ! gcc -std=c11 $OPT_F -Wall -Wextra -Werror -Iinclude -D_POSIX_C_SOURCE=200809L \
          "$tsrc" "$GATE_N_DIR"/mod/*.o -o "$tbin" -lm -lpthread \
          >"$GATE_N_DIR/compile.log" 2>&1; then
       echo "Gate N: test compile failed: $tsrc" >&2
