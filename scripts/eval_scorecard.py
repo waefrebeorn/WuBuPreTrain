@@ -1025,7 +1025,61 @@ def _parse_args(argv=None):
                         help="W2500-2280: Max checkpoint footprint in MB (defaults to env WUBU_BUDGET_MB)")
     parser.add_argument("--target-bpc", type=float, default=None,
                         help="W2500-2280: Max allowed BPC gate (defaults to env WUBU_TARGET_BPC)")
+    parser.add_argument("--domain-regression-tol", type=float, default=0.0,
+                        help="W2500-2394: Max allowed relative BPC increase per domain vs prev scorecard (0 disables)")
+    parser.add_argument("--check-contamination", default=None, metavar="TRAIN:VAL",
+                        help="W2500-2467: Check 13-gram train/val contamination overlap fraction")
+    parser.add_argument("--max-contamination", type=float, default=0.05,
+                        help="W2500-2467: Max allowed 13-gram overlap ratio before failing")
     return parser.parse_args(argv)
+
+
+def _check_13gram_contamination(train_path, val_path, ngram=13, max_hashes=200000):
+    """W2500-2467: Hash every 13-gram of val and check membership in train rolling-hash set."""
+    import hashlib
+    with open(train_path, "rb") as f:
+        tr_bytes = f.read()
+    with open(val_path, "rb") as f:
+        va_bytes = f.read()
+    tr_set = set()
+    for i in range(0, max(0, len(tr_bytes) - ngram + 1)):
+        tr_set.add(hashlib.blake2b(tr_bytes[i:i + ngram], digest_size=8).digest())
+        if len(tr_set) >= max_hashes:
+            break
+    va_total = 0
+    va_hits = 0
+    for i in range(0, max(0, len(va_bytes) - ngram + 1)):
+        h = hashlib.blake2b(va_bytes[i:i + ngram], digest_size=8).digest()
+        va_total += 1
+        if h in tr_set:
+            va_hits += 1
+        if va_total >= max_hashes:
+            break
+    ratio = (va_hits / va_total) if va_total > 0 else 0.0
+    return {"train": train_path, "val": val_path, "ngram": ngram, "val_ngrams": va_total, "overlap_hits": va_hits, "overlap_ratio": round(ratio, 6)}
+
+
+def _check_domain_regression(prev_path, domain_bpc, tau):
+    """W2500-2394: Per-domain regression gate against previous scorecard domain_bpc."""
+    res = {"enabled": bool(tau and tau > 0.0), "tau": tau, "passed": True, "failures": []}
+    if not res["enabled"] or not prev_path or not os.path.isfile(prev_path) or not domain_bpc:
+        return res
+    try:
+        with open(prev_path, "r", encoding="utf-8") as f:
+            prev = json.load(f)
+    except Exception:
+        return res
+    prev_dom = prev.get("domain_bpc") or {}
+    for dom, cur_info in sorted(domain_bpc.items()):
+        p_info = prev_dom.get(dom)
+        if not isinstance(p_info, dict) or "val_bpc" not in p_info:
+            continue
+        best_d = float(p_info["val_bpc"])
+        cur_d = float(cur_info["val_bpc"])
+        if cur_d > best_d * (1.0 + tau):
+            res["passed"] = False
+            res["failures"].append("%s: %.4f > %.4f*(1+%.3f)" % (dom, cur_d, best_d, tau))
+    return res
 
 
 def _selected_benchmarks(value):
@@ -1112,6 +1166,14 @@ def main(argv=None):
         budget_gate["passed"] = False
         budget_gate["failures"].append("overall_bpc %.4f > target_bpc %.4f" % (overall_bpc, target_bpc))
 
+    domain_reg_gate = _check_domain_regression(prev_path, domain_bpc, args.domain_regression_tol)
+    contamination = None
+    if args.check_contamination and ":" in args.check_contamination:
+        tr_p, va_p = args.check_contamination.split(":", 1)
+        if os.path.isfile(tr_p) and os.path.isfile(va_p):
+            contamination = _check_13gram_contamination(tr_p, va_p)
+            contamination["passed"] = contamination["overlap_ratio"] <= args.max_contamination
+
     scorecard = {
         "title": TITLE,
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -1122,6 +1184,8 @@ def main(argv=None):
         "domain_bpc": domain_bpc,
         "delta_vs_prev": delta_vs_prev,
         "budget_gate": budget_gate,
+        "domain_regression_gate": domain_reg_gate,
+        "contamination": contamination,
         "reference_baselines": REFERENCE_BASELINES,
         "reference_sources": REFERENCE_SOURCES,
     }
@@ -1151,6 +1215,15 @@ def main(argv=None):
             for msg in budget_gate["failures"]:
                 sys.stderr.write("[scorecard] BUDGET GATE FAIL: %s\n" % msg)
             return 3
+    if not domain_reg_gate["passed"]:
+        for msg in domain_reg_gate["failures"]:
+            sys.stderr.write("[scorecard] DOMAIN REGRESSION FAIL: %s\n" % msg)
+        return 3
+    if contamination is not None and not contamination["passed"]:
+        sys.stderr.write("[scorecard] CONTAMINATION FAIL: 13-gram overlap %.4f > %.4f\n" % (
+            contamination["overlap_ratio"], args.max_contamination
+        ))
+        return 3
     return 0
 
 

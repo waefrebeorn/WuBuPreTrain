@@ -966,8 +966,9 @@ void wubu_radam_step(WuBuRAdamState *st, double c, double *x, const double *euc_
     double step_scale = -lr / (bc1 * denom);
     for (size_t i = 0; i < d; i++) step_v[i] = step_scale * st->m[i];
 
-    /* 3. Exact non-origin exponential map retraction: x_new = exp_x^c(step_v) */
+    /* 3. Exact non-origin exponential map retraction + strict interior ball projection (W2500-0541) */
     wubu_exp_map_x(c, x_old, step_v, x, d);
+    wubu_ball_project(c, x, d, 1e-5);
 
     /* 4. Parallel transport first moment from T_{x_old} to T_{x_new} */
     wubu_parallel_transport(c, x_old, x, st->m, m_new, d);
@@ -977,6 +978,423 @@ void wubu_radam_step(WuBuRAdamState *st, double c, double *x, const double *euc_
     if (g_riem != stack_gr) free(g_riem);
     if (step_v != stack_step) free(step_v);
     if (m_new != stack_mt) free(m_new);
+}
+
+/* ---------------- Wave 4B Hyperbolic & SIMD Primitives ---------------- */
+
+void wubu_mobius_matvec_f32(double c, const float *M, const double *x,
+                        size_t rows, size_t cols, double *out)
+{
+    if (!M || !x || !out || rows == 0u || cols == 0u) return;
+    if (c <= 0.0) {
+        for (size_t r = 0; r < rows; r++) {
+            double s = 0.0;
+            const float *mr = M + r * cols;
+            for (size_t k = 0; k < cols; k++) s += (double)mr[k] * x[k];
+            out[r] = s;
+        }
+        return;
+    }
+    double stack_v[128], stack_u[128];
+    double *v = (cols <= 128u) ? stack_v : (double *)malloc(cols * sizeof(double));
+    double *u = (rows <= 128u) ? stack_u : (double *)malloc(rows * sizeof(double));
+    if (!v || !u) {
+        if (v != stack_v) free(v);
+        if (u != stack_u) free(u);
+        return;
+    }
+    wubu_log_map_zero(c, x, v, cols);
+    for (size_t r = 0; r < rows; r++) {
+        double s = 0.0;
+        const float *mr = M + r * cols;
+        for (size_t k = 0; k < cols; k++) s += (double)mr[k] * v[k];
+        u[r] = s;
+    }
+    wubu_exp_map_zero(c, u, out, rows);
+    if (v != stack_v) free(v);
+    if (u != stack_u) free(u);
+}
+
+void wubu_mobius_matvec_f32_bwd(double c, const float *M, const double *x,
+                            const double *d_out, size_t rows, size_t cols,
+                            double *dM_acc, double *dx_out)
+{
+    if (!M || !x || !d_out || rows == 0u || cols == 0u) return;
+    if (c <= 0.0) {
+        if (dx_out) memset(dx_out, 0, cols * sizeof(double));
+        for (size_t r = 0; r < rows; r++) {
+            const float *mr = M + r * cols;
+            double dr = d_out[r];
+            for (size_t k = 0; k < cols; k++) {
+                if (dM_acc) dM_acc[r * cols + k] += dr * x[k];
+                if (dx_out) dx_out[k] += (double)mr[k] * dr;
+            }
+        }
+        return;
+    }
+    double stack_v[128], stack_u[128], stack_du[128], stack_dv[128];
+    double *v  = (cols <= 128u) ? stack_v  : (double *)malloc(cols * sizeof(double));
+    double *u  = (rows <= 128u) ? stack_u  : (double *)malloc(rows * sizeof(double));
+    double *du = (rows <= 128u) ? stack_du : (double *)malloc(rows * sizeof(double));
+    double *dv = (cols <= 128u) ? stack_dv : (double *)malloc(cols * sizeof(double));
+    if (!v || !u || !du || !dv) {
+        if (v  != stack_v)  free(v);
+        if (u  != stack_u)  free(u);
+        if (du != stack_du) free(du);
+        if (dv != stack_dv) free(dv);
+        return;
+    }
+
+    const double sc = sqrt(c);
+    wubu_log_map_zero(c, x, v, cols);
+    for (size_t r = 0; r < rows; r++) {
+        double s = 0.0;
+        const float *mr = M + r * cols;
+        for (size_t k = 0; k < cols; k++) s += (double)mr[k] * v[k];
+        u[r] = s;
+    }
+
+    /* 1. Exact backward of exp_0^c(u) = (tanh(sc*n)/(sc*n)) * u */
+    double u_nsq = wubu_vec_norm_sq(u, rows);
+    double u_n   = sqrt(u_nsq);
+    if (u_n < 1e-12) {
+        memcpy(du, d_out, rows * sizeof(double));
+    } else {
+        double t     = tanh(sc * u_n);
+        double s     = t / (sc * u_n);
+        double sech2 = 1.0 - t * t;
+        double dot   = wubu_vec_dot(d_out, u, rows);
+        double coeff = (sech2 - s) / u_nsq;
+        for (size_t r = 0; r < rows; r++) {
+            du[r] = s * d_out[r] + coeff * dot * u[r];
+        }
+    }
+
+    /* 2. Linear backward u = M * v */
+    memset(dv, 0, cols * sizeof(double));
+    for (size_t r = 0; r < rows; r++) {
+        const float *mr = M + r * cols;
+        double dr = du[r];
+        for (size_t k = 0; k < cols; k++) {
+            if (dM_acc) dM_acc[r * cols + k] += dr * v[k];
+            dv[k] += (double)mr[k] * dr;
+        }
+    }
+
+    /* 3. Exact backward of log_0^c(x) = (atanh(sc*r)/(sc*r)) * x */
+    if (dx_out) {
+        double x_nsq = wubu_vec_norm_sq(x, cols);
+        double x_n   = sqrt(x_nsq);
+        if (x_n < 1e-12) {
+            memcpy(dx_out, dv, cols * sizeof(double));
+        } else {
+            double arg = sc * x_n;
+            if (arg > 1.0 - 1e-7) arg = 1.0 - 1e-7;
+            double a     = atanh(arg) / arg;
+            double d_inv = 1.0 / (1.0 - arg * arg);
+            double dot   = wubu_vec_dot(dv, x, cols);
+            double coeff = (d_inv - a) / x_nsq;
+            for (size_t k = 0; k < cols; k++) {
+                dx_out[k] = a * dv[k] + coeff * dot * x[k];
+            }
+        }
+    }
+
+    if (v  != stack_v)  free(v);
+    if (u  != stack_u)  free(u);
+    if (du != stack_du) free(du);
+    if (dv != stack_dv) free(dv);
+}
+
+void wubu_exp_map_zero_f32_simd(float c, const float *v, float *out, size_t d)
+{
+    if (!v || !out || d == 0u) return;
+    if (c <= 0.0f) {
+        memcpy(out, v, d * sizeof(float));
+        return;
+    }
+    float nsq = 0.0f;
+    size_t i = 0;
+#if defined(__AVX512F__)
+    __m512 acc = _mm512_setzero_ps();
+    for (; i + 15u < d; i += 16u) {
+        __m512 vx = _mm512_loadu_ps(v + i);
+        acc = _mm512_fmadd_ps(vx, vx, acc);
+    }
+    nsq += _mm512_reduce_add_ps(acc);
+#elif defined(__AVX2__) && defined(__FMA__)
+    __m256 acc = _mm256_setzero_ps();
+    for (; i + 7u < d; i += 8u) {
+        __m256 vx = _mm256_loadu_ps(v + i);
+        acc = _mm256_fmadd_ps(vx, vx, acc);
+    }
+    __m128 lo = _mm256_castps256_ps128(acc);
+    __m128 hi = _mm256_extractf128_ps(acc, 1);
+    __m128 s4 = _mm_add_ps(lo, hi);
+    __m128 s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+    __m128 s1 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1));
+    nsq += _mm_cvtss_f32(s1);
+#endif
+    for (; i < d; i++) nsq += v[i] * v[i];
+
+    float n = sqrtf(nsq);
+    if (n < 1e-7f) {
+        memcpy(out, v, d * sizeof(float));
+        return;
+    }
+    float sc = sqrtf(c);
+    float arg = sc * n;
+    float factor = tanhf(arg) / arg;
+    i = 0;
+#if defined(__AVX512F__)
+    __m512 vf = _mm512_set1_ps(factor);
+    for (; i + 15u < d; i += 16u) {
+        _mm512_storeu_ps(out + i, _mm512_mul_ps(vf, _mm512_loadu_ps(v + i)));
+    }
+#elif defined(__AVX2__) && defined(__FMA__)
+    __m256 vf = _mm256_set1_ps(factor);
+    for (; i + 7u < d; i += 8u) {
+        _mm256_storeu_ps(out + i, _mm256_mul_ps(vf, _mm256_loadu_ps(v + i)));
+    }
+#endif
+    for (; i < d; i++) out[i] = factor * v[i];
+}
+
+void wubu_log_map_zero_f32_simd(float c, const float *x, float *out, size_t d)
+{
+    if (!x || !out || d == 0u) return;
+    if (c <= 0.0f) {
+        memcpy(out, x, d * sizeof(float));
+        return;
+    }
+    float nsq = 0.0f;
+    size_t i = 0;
+#if defined(__AVX512F__)
+    __m512 acc = _mm512_setzero_ps();
+    for (; i + 15u < d; i += 16u) {
+        __m512 vx = _mm512_loadu_ps(x + i);
+        acc = _mm512_fmadd_ps(vx, vx, acc);
+    }
+    nsq += _mm512_reduce_add_ps(acc);
+#elif defined(__AVX2__) && defined(__FMA__)
+    __m256 acc = _mm256_setzero_ps();
+    for (; i + 7u < d; i += 8u) {
+        __m256 vx = _mm256_loadu_ps(x + i);
+        acc = _mm256_fmadd_ps(vx, vx, acc);
+    }
+    __m128 lo = _mm256_castps256_ps128(acc);
+    __m128 hi = _mm256_extractf128_ps(acc, 1);
+    __m128 s4 = _mm_add_ps(lo, hi);
+    __m128 s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+    __m128 s1 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1));
+    nsq += _mm_cvtss_f32(s1);
+#endif
+    for (; i < d; i++) nsq += x[i] * x[i];
+
+    float n = sqrtf(nsq);
+    if (n < 1e-7f) {
+        memcpy(out, x, d * sizeof(float));
+        return;
+    }
+    float sc = sqrtf(c);
+    float arg = sc * n;
+    if (arg > 1.0f - 1e-6f) arg = 1.0f - 1e-6f;
+    float factor = atanhf(arg) / arg;
+    i = 0;
+#if defined(__AVX512F__)
+    __m512 vf = _mm512_set1_ps(factor);
+    for (; i + 15u < d; i += 16u) {
+        _mm512_storeu_ps(out + i, _mm512_mul_ps(vf, _mm512_loadu_ps(x + i)));
+    }
+#elif defined(__AVX2__) && defined(__FMA__)
+    __m256 vf = _mm256_set1_ps(factor);
+    for (; i + 7u < d; i += 8u) {
+        _mm256_storeu_ps(out + i, _mm256_mul_ps(vf, _mm256_loadu_ps(x + i)));
+    }
+#endif
+    for (; i < d; i++) out[i] = factor * x[i];
+}
+
+void wubu_einstein_midpoint_heads(double c, const double *heads, const double *weights,
+                                  size_t n_heads, size_t d_head, double *out)
+{
+    if (!heads || !out || n_heads == 0u || d_head == 0u) return;
+    double stack_num[128];
+    double *num = (d_head <= 128u) ? stack_num : (double *)calloc(d_head, sizeof(double));
+    if (!num) return;
+    if (d_head <= 128u) memset(num, 0, d_head * sizeof(double));
+
+    double denom = 0.0;
+    for (size_t h = 0; h < n_heads; h++) {
+        const double *bh = heads + h * d_head;
+        double w = weights ? weights[h] : (1.0 / (double)n_heads);
+        double nsq = wubu_vec_norm_sq(bh, d_head);
+        double om = 1.0 - c * nsq;
+        if (om < 1e-7) om = 1e-7;
+        double gamma = (1.0 + c * nsq) / om;
+        double coeff = w * (2.0 / om);
+        denom += w * gamma;
+        for (size_t j = 0; j < d_head; j++) num[j] += coeff * bh[j];
+    }
+    if (fabs(denom) < 1e-12) denom = 1e-12;
+    double inv_den = 1.0 / denom;
+
+    double mk_nsq = 0.0;
+    for (size_t j = 0; j < d_head; j++) {
+        num[j] *= inv_den;
+        mk_nsq += num[j] * num[j];
+    }
+    double under = 1.0 - c * mk_nsq;
+    if (under < 1e-9) under = 1e-9;
+    double inv_p = 1.0 / (1.0 + sqrt(under));
+    for (size_t j = 0; j < d_head; j++) out[j] = num[j] * inv_p;
+
+    if (num != stack_num) free(num);
+}
+
+void wubu_einstein_midpoint_heads_bwd(double c, const double *heads, const double *weights,
+                                      const double *d_out, size_t n_heads, size_t d_head,
+                                      double *d_heads_out, double *d_weights_out)
+{
+    if (!heads || !d_out || n_heads == 0u || d_head == 0u) return;
+    double stack_num[128], stack_mk[128], stack_dmk[128];
+    double *num = (d_head <= 128u) ? stack_num : (double *)calloc(d_head, sizeof(double));
+    double *mk  = (d_head <= 128u) ? stack_mk  : (double *)calloc(d_head, sizeof(double));
+    double *dmk = (d_head <= 128u) ? stack_dmk : (double *)calloc(d_head, sizeof(double));
+    if (!num || !mk || !dmk) {
+        if (num != stack_num) free(num);
+        if (mk  != stack_mk)  free(mk);
+        if (dmk != stack_dmk) free(dmk);
+        return;
+    }
+    if (d_head <= 128u) memset(num, 0, d_head * sizeof(double));
+
+    double denom = 0.0;
+    for (size_t h = 0; h < n_heads; h++) {
+        const double *bh = heads + h * d_head;
+        double w = weights ? weights[h] : (1.0 / (double)n_heads);
+        double nsq = wubu_vec_norm_sq(bh, d_head);
+        double om = 1.0 - c * nsq;
+        if (om < 1e-7) om = 1e-7;
+        double gamma = (1.0 + c * nsq) / om;
+        double coeff = w * (2.0 / om);
+        denom += w * gamma;
+        for (size_t j = 0; j < d_head; j++) num[j] += coeff * bh[j];
+    }
+    if (fabs(denom) < 1e-12) denom = 1e-12;
+    double inv_den = 1.0 / denom;
+
+    double mk_nsq = 0.0;
+    for (size_t j = 0; j < d_head; j++) {
+        mk[j] = num[j] * inv_den;
+        mk_nsq += mk[j] * mk[j];
+    }
+    double under = 1.0 - c * mk_nsq;
+    if (under < 1e-9) under = 1e-9;
+    double s = sqrt(under);
+    double p = 1.0 + s;
+    double inv_p = 1.0 / p;
+    double dot_do_mk = wubu_vec_dot(d_out, mk, d_head);
+    double factor = (c / (p * p * s)) * dot_do_mk;
+    for (size_t j = 0; j < d_head; j++) {
+        dmk[j] = d_out[j] * inv_p + factor * mk[j];
+    }
+
+    /* mk = num / denom => d_num = dmk / denom, d_denom = -<dmk, mk> / denom */
+    double d_denom = -wubu_vec_dot(dmk, mk, d_head) * inv_den;
+    for (size_t h = 0; h < n_heads; h++) {
+        const double *bh = heads + h * d_head;
+        double w = weights ? weights[h] : (1.0 / (double)n_heads);
+        double nsq = wubu_vec_norm_sq(bh, d_head);
+        double om = 1.0 - c * nsq;
+        if (om < 1e-7) om = 1e-7;
+        double gamma = (1.0 + c * nsq) / om;
+        double inv_om = 1.0 / om;
+        double inv_om2 = inv_om * inv_om;
+        double dot_dnum_b = 0.0;
+        for (size_t j = 0; j < d_head; j++) dot_dnum_b += (dmk[j] * inv_den) * bh[j];
+
+        if (d_weights_out) {
+            d_weights_out[h] = (2.0 * inv_om) * dot_dnum_b + gamma * d_denom;
+        }
+        if (d_heads_out) {
+            /* d(2*w*b/om)/db_j = 2*w/om * delta_ij + 4*w*c/om^2 * b_i * b_j
+             * d(w*gamma)/db_j = w * 4*c / om^2 * b_j */
+            double scalar_b = 4.0 * w * c * inv_om2 * (dot_dnum_b + d_denom);
+            double *dbh = d_heads_out + h * d_head;
+            for (size_t j = 0; j < d_head; j++) {
+                dbh[j] = (2.0 * w * inv_om) * (dmk[j] * inv_den) + scalar_b * bh[j];
+            }
+        }
+    }
+
+    if (num != stack_num) free(num);
+    if (mk  != stack_mk)  free(mk);
+    if (dmk != stack_dmk) free(dmk);
+}
+
+void wubu_nesting_init_golden_curvatures(WuBuNestingChain *chain, double c0, double ratio)
+{
+    if (!chain || chain->num_shells == 0u) return;
+    if (c0 <= 0.0) c0 = 0.1;
+    if (ratio <= 0.0) ratio = 1.6180339887498948482;
+    double cur = c0;
+    for (size_t i = 0; i < chain->num_shells; i++) {
+        chain->shells[i].c = cur;
+        cur *= ratio;
+    }
+}
+
+void wubu_fast_tanh_f32_simd(const float *in, float *out, size_t n)
+{
+    if (!in || !out || n == 0u) return;
+    size_t i = 0;
+#if defined(__AVX512F__)
+    const __m512 vlim = _mm512_set1_ps(4.97f);
+    const __m512 vnlim = _mm512_set1_ps(-4.97f);
+    const __m512 vc0 = _mm512_set1_ps(135135.0f);
+    const __m512 vn1 = _mm512_set1_ps(17325.0f);
+    const __m512 vn2 = _mm512_set1_ps(378.0f);
+    const __m512 vd1 = _mm512_set1_ps(62370.0f);
+    const __m512 vd2 = _mm512_set1_ps(3150.0f);
+    const __m512 vd3 = _mm512_set1_ps(28.0f);
+    for (; i + 15u < n; i += 16u) {
+        __m512 x = _mm512_loadu_ps(in + i);
+        x = _mm512_min_ps(_mm512_max_ps(x, vnlim), vlim);
+        __m512 x2 = _mm512_mul_ps(x, x);
+        __m512 num = _mm512_fmadd_ps(x2, _mm512_fmadd_ps(x2, _mm512_add_ps(vn2, x2), vn1), vc0);
+        num = _mm512_mul_ps(x, num);
+        __m512 den = _mm512_fmadd_ps(x2, _mm512_fmadd_ps(x2, _mm512_fmadd_ps(x2, vd3, vd2), vd1), vc0);
+        _mm512_storeu_ps(out + i, _mm512_div_ps(num, den));
+    }
+#elif defined(__AVX2__) && defined(__FMA__)
+    const __m256 vlim = _mm256_set1_ps(4.97f);
+    const __m256 vnlim = _mm256_set1_ps(-4.97f);
+    const __m256 vc0 = _mm256_set1_ps(135135.0f);
+    const __m256 vn1 = _mm256_set1_ps(17325.0f);
+    const __m256 vn2 = _mm256_set1_ps(378.0f);
+    const __m256 vd1 = _mm256_set1_ps(62370.0f);
+    const __m256 vd2 = _mm256_set1_ps(3150.0f);
+    const __m256 vd3 = _mm256_set1_ps(28.0f);
+    for (; i + 7u < n; i += 8u) {
+        __m256 x = _mm256_loadu_ps(in + i);
+        x = _mm256_min_ps(_mm256_max_ps(x, vnlim), vlim);
+        __m256 x2 = _mm256_mul_ps(x, x);
+        __m256 num = _mm256_fmadd_ps(x2, _mm256_fmadd_ps(x2, _mm256_add_ps(vn2, x2), vn1), vc0);
+        num = _mm256_mul_ps(x, num);
+        __m256 den = _mm256_fmadd_ps(x2, _mm256_fmadd_ps(x2, _mm256_fmadd_ps(x2, vd3, vd2), vd1), vc0);
+        _mm256_storeu_ps(out + i, _mm256_div_ps(num, den));
+    }
+#endif
+    for (; i < n; i++) {
+        float x = in[i];
+        if (x > 4.97f) x = 4.97f;
+        else if (x < -4.97f) x = -4.97f;
+        float x2 = x * x;
+        float num = x * (135135.0f + x2 * (17325.0f + x2 * (378.0f + x2)));
+        float den = 135135.0f + x2 * (62370.0f + x2 * (3150.0f + x2 * 28.0f));
+        out[i] = num / den;
+    }
 }
 
 /* ---------------- Plato's Key Level-2 Adapter ---------------- */

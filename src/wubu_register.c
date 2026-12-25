@@ -370,6 +370,207 @@ void wubu_int8_matvec_simd(const int8_t *W, const float *w_scales,
 #endif
 }
 
+/* ---------------- Wave 4B Ternary, u8xi8, and Q4_0 SIMD Kernels ---------------- */
+
+float wubu_ternary_quantize_row(const float *w, size_t cols, int8_t *out_trits)
+{
+    if (!w || !out_trits || cols == 0u) return 0.0f;
+    double abs_sum = 0.0;
+    for (size_t c = 0; c < cols; c++) abs_sum += fabs((double)w[c]);
+    float gamma = (float)(abs_sum / (double)cols);
+    if (gamma < 1e-8f) {
+        memset(out_trits, 0, cols * sizeof(int8_t));
+        return 0.0f;
+    }
+    float inv_g = 1.0f / gamma;
+    for (size_t c = 0; c < cols; c++) {
+        float q = w[c] * inv_g;
+        if (q > 0.5f) out_trits[c] = 1;
+        else if (q < -0.5f) out_trits[c] = -1;
+        else out_trits[c] = 0;
+    }
+    return gamma;
+}
+
+void wubu_ternary_pack_2bit(const int8_t *trits, size_t cols, uint8_t *out_packed)
+{
+    if (!trits || !out_packed || cols == 0u) return;
+    size_t n_bytes = (cols + 3u) / 4u;
+    for (size_t b = 0; b < n_bytes; b++) {
+        uint8_t byte = 0u;
+        for (size_t lane = 0; lane < 4u; lane++) {
+            size_t idx = b * 4u + lane;
+            int8_t t = (idx < cols) ? trits[idx] : 0;
+            uint8_t code = (t > 0) ? 1u : ((t < 0) ? 3u : 0u);
+            byte |= (uint8_t)(code << (2u * lane));
+        }
+        out_packed[b] = byte;
+    }
+}
+
+void wubu_ternary_matvec_avx2(const uint8_t *packed_W, const float *row_scales,
+                              const float *x, float *y, size_t rows, size_t cols)
+{
+    if (!packed_W || !row_scales || !x || !y || rows == 0u || cols == 0u) return;
+    const size_t row_bytes = (cols + 3u) / 4u;
+    for (size_t r = 0; r < rows; r++) {
+        const uint8_t *pr = packed_W + r * row_bytes;
+        float acc = 0.0f;
+        size_t c = 0;
+#if defined(__AVX2__) && defined(__FMA__)
+        __m256 vsum = _mm256_setzero_ps();
+        for (; c + 7u < cols; c += 8u) {
+            uint8_t b0 = pr[c >> 2];
+            uint8_t b1 = pr[(c >> 2) + 1u];
+            float w8[8];
+            for (int k = 0; k < 4; k++) {
+                uint8_t c0 = (uint8_t)((b0 >> (2 * k)) & 3u);
+                uint8_t c1 = (uint8_t)((b1 >> (2 * k)) & 3u);
+                w8[k]     = (c0 == 1u) ? 1.0f : ((c0 == 3u) ? -1.0f : 0.0f);
+                w8[k + 4] = (c1 == 1u) ? 1.0f : ((c1 == 3u) ? -1.0f : 0.0f);
+            }
+            vsum = _mm256_fmadd_ps(_mm256_loadu_ps(w8), _mm256_loadu_ps(x + c), vsum);
+        }
+        __m128 lo = _mm256_castps256_ps128(vsum);
+        __m128 hi = _mm256_extractf128_ps(vsum, 1);
+        __m128 s4 = _mm_add_ps(lo, hi);
+        __m128 s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+        __m128 s1 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1));
+        acc += _mm_cvtss_f32(s1);
+#endif
+        for (; c < cols; c++) {
+            uint8_t code = (uint8_t)((pr[c >> 2] >> (2u * (c & 3u))) & 3u);
+            if (code == 1u) acc += x[c];
+            else if (code == 3u) acc -= x[c];
+        }
+        y[r] = acc * row_scales[r];
+    }
+}
+
+void wubu_u8_i8_matvec_simd(const int8_t *W, const float *w_scales,
+                            const uint8_t *x_u8, float x_scale, int32_t x_zp,
+                            float *y, size_t rows, size_t cols)
+{
+    if (!W || !w_scales || !x_u8 || !y || rows == 0u || cols == 0u) return;
+    for (size_t r = 0; r < rows; r++) {
+        const int8_t *wr = W + r * cols;
+        int64_t dot = 0;
+        int64_t wsum = 0;
+        size_t c = 0;
+#if defined(__AVX512VNNI__) && defined(__AVX512F__)
+        __m512i vdot = _mm512_setzero_si512();
+        __m512i vones = _mm512_set1_epi8(1);
+        __m512i vwsum = _mm512_setzero_si512();
+        for (; c + 63u < cols; c += 64u) {
+            __m512i vx = _mm512_loadu_si512((const void *)(x_u8 + c));
+            __m512i vw = _mm512_loadu_si512((const void *)(wr + c));
+            vdot  = _mm512_dpbusd_epi32(vdot, vx, vw);
+            vwsum = _mm512_dpbusd_epi32(vwsum, vones, vw);
+        }
+        dot  += (int64_t)_mm512_reduce_add_epi32(vdot);
+        wsum += (int64_t)_mm512_reduce_add_epi32(vwsum);
+#elif defined(__AVX2__)
+        __m256i vdot  = _mm256_setzero_si256();
+        __m256i vwsum = _mm256_setzero_si256();
+        __m256i v1_16 = _mm256_set1_epi16(1);
+        __m256i v1_8  = _mm256_set1_epi8(1);
+        for (; c + 31u < cols; c += 32u) {
+            __m256i vx = _mm256_loadu_si256((const __m256i *)(x_u8 + c));
+            __m256i vw = _mm256_loadu_si256((const __m256i *)(wr + c));
+            __m256i p16 = _mm256_maddubs_epi16(vx, vw);
+            __m256i w16 = _mm256_maddubs_epi16(v1_8, vw);
+            vdot  = _mm256_add_epi32(vdot,  _mm256_madd_epi16(p16, v1_16));
+            vwsum = _mm256_add_epi32(vwsum, _mm256_madd_epi16(w16, v1_16));
+        }
+        int32_t d_tmp[8], w_tmp[8];
+        _mm256_storeu_si256((__m256i *)d_tmp, vdot);
+        _mm256_storeu_si256((__m256i *)w_tmp, vwsum);
+        for (int k = 0; k < 8; k++) { dot += d_tmp[k]; wsum += w_tmp[k]; }
+#endif
+        for (; c < cols; c++) {
+            dot  += (int64_t)x_u8[c] * (int64_t)wr[c];
+            wsum += (int64_t)wr[c];
+        }
+        int64_t corrected = dot - (int64_t)x_zp * wsum;
+        y[r] = (float)((double)corrected * (double)w_scales[r] * (double)x_scale);
+    }
+}
+
+void wubu_q4_0_quantize_row(const float *w, size_t cols, WuBuQ4_0Block *out_blocks)
+{
+    if (!w || !out_blocks || cols == 0u) return;
+    size_t n_blocks = (cols + 31u) / 32u;
+    for (size_t b = 0; b < n_blocks; b++) {
+        size_t base = b * 32u;
+        size_t len = (base + 32u <= cols) ? 32u : (cols - base);
+        float amax = 0.0f;
+        for (size_t i = 0; i < len; i++) {
+            float a = fabsf(w[base + i]);
+            if (a > amax) amax = a;
+        }
+        float scale = amax / 7.0f;
+        float inv_s = (scale > 1e-12f) ? (1.0f / scale) : 0.0f;
+        out_blocks[b].scale = scale;
+        for (size_t i = 0; i < 16u; i++) {
+            size_t i0 = 2u * i;
+            size_t i1 = 2u * i + 1u;
+            int q0 = (i0 < len) ? (int)lrintf(w[base + i0] * inv_s) : 0;
+            int q1 = (i1 < len) ? (int)lrintf(w[base + i1] * inv_s) : 0;
+            if (q0 < -8) q0 = -8; else if (q0 > 7) q0 = 7;
+            if (q1 < -8) q1 = -8; else if (q1 > 7) q1 = 7;
+            out_blocks[b].qs[i] = (uint8_t)(((q0 + 8) & 0x0F) | (((q1 + 8) & 0x0F) << 4));
+        }
+    }
+}
+
+void wubu_q4_0_matvec_simd(const WuBuQ4_0Block *W_blocks, const float *x,
+                           float *y, size_t rows, size_t cols)
+{
+    if (!W_blocks || !x || !y || rows == 0u || cols == 0u) return;
+    const size_t n_blocks = (cols + 31u) / 32u;
+    for (size_t r = 0; r < rows; r++) {
+        const WuBuQ4_0Block *rb = W_blocks + r * n_blocks;
+        float row_sum = 0.0f;
+        for (size_t b = 0; b < n_blocks; b++) {
+            size_t base = b * 32u;
+            size_t len = (base + 32u <= cols) ? 32u : (cols - base);
+            float blk_acc = 0.0f;
+#if defined(__AVX2__) && defined(__FMA__)
+            if (len == 32u) {
+                float w32[32];
+                for (size_t i = 0; i < 16u; i++) {
+                    uint8_t q = rb[b].qs[i];
+                    w32[2u * i]      = (float)((int)(q & 0x0Fu) - 8);
+                    w32[2u * i + 1u] = (float)((int)(q >> 4) - 8);
+                }
+                __m256 s0 = _mm256_mul_ps(_mm256_loadu_ps(w32 + 0),  _mm256_loadu_ps(x + base + 0));
+                __m256 s1 = _mm256_mul_ps(_mm256_loadu_ps(w32 + 8),  _mm256_loadu_ps(x + base + 8));
+                s0 = _mm256_fmadd_ps(_mm256_loadu_ps(w32 + 16), _mm256_loadu_ps(x + base + 16), s0);
+                s1 = _mm256_fmadd_ps(_mm256_loadu_ps(w32 + 24), _mm256_loadu_ps(x + base + 24), s1);
+                s0 = _mm256_add_ps(s0, s1);
+                __m128 lo = _mm256_castps256_ps128(s0);
+                __m128 hi = _mm256_extractf128_ps(s0, 1);
+                __m128 t4 = _mm_add_ps(lo, hi);
+                __m128 t2 = _mm_add_ps(t4, _mm_movehl_ps(t4, t4));
+                __m128 t1 = _mm_add_ss(t2, _mm_shuffle_ps(t2, t2, 1));
+                blk_acc = _mm_cvtss_f32(t1);
+            } else
+#endif
+            {
+                for (size_t i = 0; i < 16u; i++) {
+                    size_t i0 = 2u * i;
+                    size_t i1 = 2u * i + 1u;
+                    uint8_t q = rb[b].qs[i];
+                    if (i0 < len) blk_acc += (float)((int)(q & 0x0Fu) - 8) * x[base + i0];
+                    if (i1 < len) blk_acc += (float)((int)(q >> 4) - 8) * x[base + i1];
+                }
+            }
+            row_sum += blk_acc * rb[b].scale;
+        }
+        y[r] = row_sum;
+    }
+}
+
 WuBuRegisterStacking wubu_register_stacking_cost(size_t n_elems)
 {
     WuBuRegisterStacking s;

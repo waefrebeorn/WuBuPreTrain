@@ -17,6 +17,8 @@
 #include <stdbool.h>
 #include "wubu_plato_key.h"
 
+#define WUBU_HIVE_MAX_WORKERS 64
+
 typedef struct WuBuHiveBlock {
     unsigned char        *elems;
     uint8_t              *skip;

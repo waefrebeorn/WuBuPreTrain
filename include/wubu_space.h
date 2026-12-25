@@ -129,4 +129,30 @@ typedef struct {
 
 WuBuNestLevel wubu_space_nest_level(WuBuSpaceCtx *ctx);
 
+/* Wave 4B hyperbolic primitives (W2500-0026, W2500-0052, W2500-0076, W2500-0099, W2500-1710) */
+
+/* Mobius matrix-vector projection: out = exp_0^c(M * log_0^c(x)) (W2500-0026). */
+void wubu_mobius_matvec_f32(double c, const float *M, const double *x,
+                            size_t rows, size_t cols, double *out);
+void wubu_mobius_matvec_f32_bwd(double c, const float *M, const double *x,
+                                const double *d_out, size_t rows, size_t cols,
+                                double *dM_acc, double *dx_out);
+
+/* SIMD float32 exp_0^c and log_0^c for DH<=32 (and arbitrary d) (W2500-0052). */
+void wubu_exp_map_zero_f32_simd(float c, const float *v, float *out, size_t d);
+void wubu_log_map_zero_f32_simd(float c, const float *x, float *out, size_t d);
+
+/* Klein-Poincare Einstein midpoint readout across n_heads balls of dim d_head (W2500-0076). */
+void wubu_einstein_midpoint_heads(double c, const double *heads, const double *weights,
+                                  size_t n_heads, size_t d_head, double *out);
+void wubu_einstein_midpoint_heads_bwd(double c, const double *heads, const double *weights,
+                                      const double *d_out, size_t n_heads, size_t d_head,
+                                      double *d_heads_out, double *d_weights_out);
+
+/* Initialize WuBuNestingChain shell curvatures geometrically c_k = c0 * ratio^k (W2500-0099). */
+void wubu_nesting_init_golden_curvatures(WuBuNestingChain *chain, double c0, double ratio);
+
+/* AVX-512F / AVX2+FMA fast Pade-(7/6) tanhf for Euclidean SSM and softcap paths (W2500-1710). */
+void wubu_fast_tanh_f32_simd(const float *in, float *out, size_t n);
+
 #endif /* WUBU_SPACE_H */

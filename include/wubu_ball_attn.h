@@ -39,6 +39,10 @@ typedef struct {
     int      attn_diff;        /* 0 = off, 1 = Differential Transformer paired-head subtraction (W2500-0334) */
     const float *diff_lambda;  /* optional [n_heads/2] learnable raw lambda logits (sigmoid) */
     double  *d_diff_lambda;    /* optional [n_heads/2] gradient accum for diff_lambda in backward */
+    uint32_t kv_groups;        /* 0 or n_heads = MHA; 1..n_heads-1 (dividing n_heads) = GQA (W2500-0256) */
+    int      hyp_evict;        /* 0 = fixed rho; 1 = hyperbolic-distance KV eviction score (W2500-1452) */
+    double   mix_scale;        /* <=0 means 1.0; >0 scales attn output (W2500-1355) */
+    double  *d_mix_scale;      /* optional scalar gradient accum for mix_scale in backward */
 } WuBuBallAttnCfg;
 
 /* Per-schedule-slot O(W) recurrent state (ring buffer + nested summary ball). */
@@ -88,5 +92,16 @@ int  wubu_ball_attn_step(const WuBuBallAttnCfg *cfg,
                          const float *w_v, const float *w_o,
                          const float *alpha_c, const float *log_beta,
                          float *out, double *out_max_bn2);
+
+/* Span-aware masked Poincare Ball Attention forward (OMNI-022 / OMNI-034 / OMNI-007).
+ * attn_mask is an optional [T * T] binary matrix (1 = query q may attend to key k,
+ * 0 = blocked). When attn_mask is NULL, falls back to full causal masking (k <= q). */
+int  wubu_ball_attn_forward_masked(const WuBuBallAttnCfg *cfg,
+                                   const float *x, const float *ln_w,
+                                   const float *w_q, const float *w_k,
+                                   const float *w_v, const float *w_o,
+                                   const float *alpha_c, const float *log_beta,
+                                   const uint8_t *attn_mask,
+                                   size_t T, float *out, double *out_max_bn2);
 
 #endif /* WUBU_BALL_ATTN_H */

@@ -28,10 +28,12 @@
 #define WUBU_MAGIC      "WUBUWUBU"
 #define WUBU_MODEL_CONV_K     4u
 #define WUBU_MODEL_VOCAB      256u
+#define WUBU_MODEL_MAX_VOCAB  320u
 #define WUBU_MODEL_MAX_LAYERS 16u
 #define WUBU_MODEL_MAX_LOOPS  8u
 #define WUBU_MODEL_MAX_MTP_STEPS  8u
 #define WUBU_MODEL_MAX_PATCH_SIZE 16u
+#define WUBU_CKPT_MAX_BYTES (2ULL * 1024ULL * 1024ULL * 1024ULL)
 
 typedef enum {
     WUBU_SCALE_TINY    = 0,  /* 2L, d=64,  H=8,  ff=128, ctx=64  (~107K params) */
@@ -131,6 +133,24 @@ typedef struct {
     uint32_t patch_attn_pool;       /* learned attention pooling in patch encoder */
     uint32_t mtp_seq;               /* sequential MTP depth chaining */
     float    mtp_depth_decay;       /* per-depth MTP loss decay exponent */
+    /* Wave 4B core architecture, optimizer, byte-patch, and long-context upgrades (all 0 by default) */
+    uint32_t mobius_proj;           /* 1 = Mobius matvec projection on head readout (W2500-0026) */
+    uint32_t einstein_readout;      /* 1 = Einstein midpoint polar readout across heads (W2500-0076) */
+    uint32_t product_head_split;    /* K > 0: heads 0..K-1 flat Euclidean, K..H-1 Poincare (W2500-0108) */
+    uint32_t shell_topk;            /* K > 0: sparse top-K head/shell routing per token (W2500-0156) */
+    uint32_t attn_kv_groups;        /* G > 0: GQA KV groups in Atomic Ball Attention (W2500-0256) */
+    uint32_t ternary_proj;          /* 1 = BitNet-1.58b ternary w_in + STE backward (W2500-0303, W2500-0306) */
+    uint32_t mup_base_width;        /* W0 > 0: muP init & width-ratio LR transfer (W2500-0668, W2500-0669) */
+    uint32_t patch_bigram_ent;      /* 1 = static bigram entropy table warmup (W2500-1003) */
+    float    patch_ent_quantile;    /* Q in (0,1): per-batch entropy quantile threshold (W2500-1005) */
+    uint32_t patch_ent_learn_bias;  /* 1 = learnable entropy threshold bias parameter (W2500-1010) */
+    float    patch_len_reg;         /* >0: patch count regularizer toward target length (W2500-1011) */
+    uint32_t patch_halo;            /* 1 = causal 1-byte halo overlap between patches (W2500-1026) */
+    float    delta_integral_mix;    /* >0: integral-history accumulator channel mix (W2500-1252) */
+    uint32_t delta_decoupled_gates; /* 1 = decouple DeltaNet-2 erase and write gates (W2500-1258) */
+    uint32_t delta_decay_write_scale; /* 1 = scale DeltaNet-2 write by (1-alpha) (W2500-1260) */
+    uint32_t attn_mix_gate;         /* 1 = learned gate mixing window & global output (W2500-1355) */
+    uint32_t attn_hyp_evict;        /* 1 = hyperbolic-distance KV eviction score (W2500-1452) */
 } WuBuConfig;
 
 typedef struct {
@@ -144,6 +164,10 @@ typedef struct {
     float         *opt_muon;    /* lazily allocated momentum buffer for Muon 2D hidden matrices */
     uint64_t       step;
     uint64_t       tokens_seen;
+    uint64_t       sampler_rng;         /* W2500-1754: persisted sampler RNG cursor */
+    uint64_t       schedule_steps_done; /* W2500-1755: consumed-step LR schedule offset */
+    uint32_t       saved_num_workers;   /* W2500-1775: saved worker topology metadata */
+    bool           opt_cold_start;      /* W2500-1758: cold optimizer recovery after state-less load */
     double         best_val_bpc;
     double         last_train_loss;
     /* Parameter offsets inside params[] */
@@ -214,6 +238,11 @@ typedef struct {
     size_t         off_bigram_emb;         /* 1024 * D when bigram_emb */
     size_t         off_patch_pool_w;       /* D when patch_attn_pool */
     size_t         lo_diff_lambda_attn;    /* H/2 when attn_diff active (per physical layer) */
+    /* Wave 4B optional per-layer & global parameter offsets (SIZE_MAX if disabled) */
+    size_t         lo_attn_mix_logit;    /* optional [1] attn/SSM mix gate logit (W2500-1355) */
+    size_t         lo_shell_gate_w;      /* optional [H] per-head shell routing logits (W2500-0156) */
+    size_t         lo_delta_be;          /* optional [H] decoupled DeltaNet-2 erase bias (W2500-1258) */
+    size_t         off_patch_ent_bias;   /* optional [1] learnable patch entropy bias (W2500-1010) */
 } WuBuModel;
 
 typedef struct {
@@ -263,6 +292,8 @@ typedef struct {
     /* Wave 3B optimizer & stability knobs */
     bool           muon_polar_express;  /* Per-step Polar Express NS coefficients (W2500-0503) */
     bool           cautious_opt;        /* Cautious sign-agreement mask on updates (W2500-0515) */
+    bool     riem_adam;         /* Wire wubu_radam_step for hyperbolic ball params (W2500-0538..0541) */
+    bool     muon_gram_ns;      /* Gram Newton-Schulz on small square Gram matrix (W2500-0502) */
     bool           normuon;             /* NorMuon per-row variance normalization (W2500-0514) */
     double         muon_soft_alpha;     /* Soft-Muon blend with raw momentum in [0,1] (W2500-0512) */
     bool           muon_aspect_scale;   /* Scale Muon updates by sqrt(max(1, rows/cols)) (W2500-0509) */
@@ -271,6 +302,8 @@ typedef struct {
     double         spike_rollback_mult; /* Loss spike rollback threshold + LR halving (<=0 disables, W2500-0719/0721) */
     double         max_bn2_guard;       /* Hard max_ball_norm2 guard threshold in (0,1) (<=0 disables, W2500-0731) */
     int            mtp_warmup_steps; /* Linearly ramp effective mtp_weight 0->cfg.mtp_weight */
+    int            accum_steps;      /* W2500-1802: explicit micro-step count (overrides grad_accum if >1) */
+    const char    *eval_history_path;/* W2500-2273: optional JSONL path for per-tick eval history */
 } WuBuTrainConfig;
 
 typedef struct {
@@ -509,5 +542,11 @@ int wubu_generate_speculative(const WuBuModel *m, const char *prompt, int max_ne
 int wubu_load_with_delta(WuBuModel *m, const char *path,
                          uint32_t delta_mem, uint32_t delta_rank,
                          float delta_beta_init);
+
+/* Wave 4C: Central config validation, function-preserving growth, and FNV-1a file hash */
+int      wubu_validate_config(const WuBuConfig *cfg, char *err_buf, size_t err_cap);
+int      wubu_grow_width(WuBuModel *m, uint32_t target_d);
+int      wubu_grow_depth(WuBuModel *m, uint32_t add_layers);
+uint64_t wubu_fnv1a_file(const char *path, size_t *out_len);
 
 #endif /* WUBU_MODEL_H */

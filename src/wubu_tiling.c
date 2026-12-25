@@ -105,6 +105,16 @@ void wubu_tile_choose_shape(size_t M, size_t N, size_t K,
     if (nt == 0) nt = 1;
     if (kt == 0) kt = 1;
 
+    /* Derive kt analytically from 48 KiB L1d budget when not forced (W2500-1609, W2500-1610). */
+    if (!cfg || cfg->force_kt == 0) {
+        size_t denom = mt + nt;
+        if (denom > 0u) {
+            size_t kt_l1 = (budget / sizeof(float)) / denom;
+            if (kt_l1 >= 16u) kt_l1 &= ~(size_t)7u;
+            if (kt_l1 > 0u && kt_l1 < kt) kt = kt_l1;
+        }
+    }
+
     while (tile_bytes_for(mt, nt, kt, use_reg) > budget && (mt > 1 || nt > 1 || kt > 1)) {
         if (kt >= mt && kt >= nt && kt > 1)      kt = (kt + 1u) / 2u;
         else if (mt >= nt && mt > 1)             mt = (mt + 1u) / 2u;
@@ -204,6 +214,154 @@ static void transpose_block_f32(const float *src, size_t ld_src,
  * C[bm x bn] (stride ldc) += A[bm x bk] (stride lda) * B[bk x bn] (stride ldb).
  * Uses AVX-512F 12x32 (24 ZMM accumulators, 4x k-unrolled, B-panel prefetch),
  * AVX2+FMA 4x16 (8 YMM accumulators, 4x k-unrolled, B-panel prefetch), else portable C11. */
+bool wubu_simd_runtime_avx512f(void)
+{
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(_M_X64))
+    WuBuSimdCaps caps = wubu_simd_detect();
+    return __builtin_cpu_supports("avx512f") && caps.xcr0_avx512;
+#else
+    return false;
+#endif
+}
+
+/* Wave 4B: 8-row unrolled AVX-512F / AVX2+FMA GEMV (W2500-1501, W2500-0463). */
+void wubu_gemv_f32_simd(const float *W, const float *x, float *y,
+                        size_t rows, size_t cols, bool accumulate)
+{
+    if (!W || !x || !y || rows == 0u || cols == 0u) return;
+    size_t r = 0;
+#if defined(__AVX512F__)
+    for (; r + 7u < rows; r += 8u) {
+        const float *w0 = W + (r + 0u) * cols;
+        const float *w1 = W + (r + 1u) * cols;
+        const float *w2 = W + (r + 2u) * cols;
+        const float *w3 = W + (r + 3u) * cols;
+        const float *w4 = W + (r + 4u) * cols;
+        const float *w5 = W + (r + 5u) * cols;
+        const float *w6 = W + (r + 6u) * cols;
+        const float *w7 = W + (r + 7u) * cols;
+        __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+        __m512 a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+        __m512 a4 = _mm512_setzero_ps(), a5 = _mm512_setzero_ps();
+        __m512 a6 = _mm512_setzero_ps(), a7 = _mm512_setzero_ps();
+        size_t k = 0;
+        for (; k + 15u < cols; k += 16u) {
+            __m512 vx = _mm512_loadu_ps(x + k);
+            a0 = _mm512_fmadd_ps(_mm512_loadu_ps(w0 + k), vx, a0);
+            a1 = _mm512_fmadd_ps(_mm512_loadu_ps(w1 + k), vx, a1);
+            a2 = _mm512_fmadd_ps(_mm512_loadu_ps(w2 + k), vx, a2);
+            a3 = _mm512_fmadd_ps(_mm512_loadu_ps(w3 + k), vx, a3);
+            a4 = _mm512_fmadd_ps(_mm512_loadu_ps(w4 + k), vx, a4);
+            a5 = _mm512_fmadd_ps(_mm512_loadu_ps(w5 + k), vx, a5);
+            a6 = _mm512_fmadd_ps(_mm512_loadu_ps(w6 + k), vx, a6);
+            a7 = _mm512_fmadd_ps(_mm512_loadu_ps(w7 + k), vx, a7);
+        }
+        float s[8] = {
+            _mm512_reduce_add_ps(a0), _mm512_reduce_add_ps(a1),
+            _mm512_reduce_add_ps(a2), _mm512_reduce_add_ps(a3),
+            _mm512_reduce_add_ps(a4), _mm512_reduce_add_ps(a5),
+            _mm512_reduce_add_ps(a6), _mm512_reduce_add_ps(a7)
+        };
+        for (; k < cols; k++) {
+            float xk = x[k];
+            s[0] += w0[k] * xk; s[1] += w1[k] * xk;
+            s[2] += w2[k] * xk; s[3] += w3[k] * xk;
+            s[4] += w4[k] * xk; s[5] += w5[k] * xk;
+            s[6] += w6[k] * xk; s[7] += w7[k] * xk;
+        }
+        for (size_t u = 0; u < 8u; u++) y[r + u] = accumulate ? (y[r + u] + s[u]) : s[u];
+    }
+#elif defined(__AVX2__) && defined(__FMA__)
+    for (; r + 7u < rows; r += 8u) {
+        const float *w0 = W + (r + 0u) * cols;
+        const float *w1 = W + (r + 1u) * cols;
+        const float *w2 = W + (r + 2u) * cols;
+        const float *w3 = W + (r + 3u) * cols;
+        const float *w4 = W + (r + 4u) * cols;
+        const float *w5 = W + (r + 5u) * cols;
+        const float *w6 = W + (r + 6u) * cols;
+        const float *w7 = W + (r + 7u) * cols;
+        __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+        __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+        __m256 a4 = _mm256_setzero_ps(), a5 = _mm256_setzero_ps();
+        __m256 a6 = _mm256_setzero_ps(), a7 = _mm256_setzero_ps();
+        size_t k = 0;
+        for (; k + 7u < cols; k += 8u) {
+            __m256 vx = _mm256_loadu_ps(x + k);
+            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(w0 + k), vx, a0);
+            a1 = _mm256_fmadd_ps(_mm256_loadu_ps(w1 + k), vx, a1);
+            a2 = _mm256_fmadd_ps(_mm256_loadu_ps(w2 + k), vx, a2);
+            a3 = _mm256_fmadd_ps(_mm256_loadu_ps(w3 + k), vx, a3);
+            a4 = _mm256_fmadd_ps(_mm256_loadu_ps(w4 + k), vx, a4);
+            a5 = _mm256_fmadd_ps(_mm256_loadu_ps(w5 + k), vx, a5);
+            a6 = _mm256_fmadd_ps(_mm256_loadu_ps(w6 + k), vx, a6);
+            a7 = _mm256_fmadd_ps(_mm256_loadu_ps(w7 + k), vx, a7);
+        }
+        __m256 accs[8] = { a0, a1, a2, a3, a4, a5, a6, a7 };
+        float s[8];
+        for (int u = 0; u < 8; u++) {
+            __m128 lo = _mm256_castps256_ps128(accs[u]);
+            __m128 hi = _mm256_extractf128_ps(accs[u], 1);
+            __m128 t4 = _mm_add_ps(lo, hi);
+            __m128 t2 = _mm_add_ps(t4, _mm_movehl_ps(t4, t4));
+            __m128 t1 = _mm_add_ss(t2, _mm_shuffle_ps(t2, t2, 1));
+            s[u] = _mm_cvtss_f32(t1);
+        }
+        for (; k < cols; k++) {
+            float xk = x[k];
+            s[0] += w0[k] * xk; s[1] += w1[k] * xk;
+            s[2] += w2[k] * xk; s[3] += w3[k] * xk;
+            s[4] += w4[k] * xk; s[5] += w5[k] * xk;
+            s[6] += w6[k] * xk; s[7] += w7[k] * xk;
+        }
+        for (size_t u = 0; u < 8u; u++) y[r + u] = accumulate ? (y[r + u] + s[u]) : s[u];
+    }
+#endif
+    for (; r < rows; r++) {
+        const float *wr = W + r * cols;
+        float s = 0.0f;
+        for (size_t k = 0; k < cols; k++) s += wr[k] * x[k];
+        y[r] = accumulate ? (y[r] + s) : s;
+    }
+}
+
+#if defined(__AVX512F__)
+/* Wave 4B: AVX-512F 8x16 register-blocked microkernel for medium-M tiles (W2500-1556). */
+static inline void microkernel_8x16_avx512(size_t bk,
+                                           const float *A, size_t lda,
+                                           const float *B, size_t ldb,
+                                           float *C, size_t ldc)
+{
+    __m512 c0 = _mm512_loadu_ps(&C[0u * ldc]);
+    __m512 c1 = _mm512_loadu_ps(&C[1u * ldc]);
+    __m512 c2 = _mm512_loadu_ps(&C[2u * ldc]);
+    __m512 c3 = _mm512_loadu_ps(&C[3u * ldc]);
+    __m512 c4 = _mm512_loadu_ps(&C[4u * ldc]);
+    __m512 c5 = _mm512_loadu_ps(&C[5u * ldc]);
+    __m512 c6 = _mm512_loadu_ps(&C[6u * ldc]);
+    __m512 c7 = _mm512_loadu_ps(&C[7u * ldc]);
+    for (size_t k = 0; k < bk; k++) {
+        __m512 b0 = _mm512_loadu_ps(&B[k * ldb]);
+        c0 = _mm512_fmadd_ps(_mm512_set1_ps(A[0u * lda + k]), b0, c0);
+        c1 = _mm512_fmadd_ps(_mm512_set1_ps(A[1u * lda + k]), b0, c1);
+        c2 = _mm512_fmadd_ps(_mm512_set1_ps(A[2u * lda + k]), b0, c2);
+        c3 = _mm512_fmadd_ps(_mm512_set1_ps(A[3u * lda + k]), b0, c3);
+        c4 = _mm512_fmadd_ps(_mm512_set1_ps(A[4u * lda + k]), b0, c4);
+        c5 = _mm512_fmadd_ps(_mm512_set1_ps(A[5u * lda + k]), b0, c5);
+        c6 = _mm512_fmadd_ps(_mm512_set1_ps(A[6u * lda + k]), b0, c6);
+        c7 = _mm512_fmadd_ps(_mm512_set1_ps(A[7u * lda + k]), b0, c7);
+    }
+    _mm512_storeu_ps(&C[0u * ldc], c0);
+    _mm512_storeu_ps(&C[1u * ldc], c1);
+    _mm512_storeu_ps(&C[2u * ldc], c2);
+    _mm512_storeu_ps(&C[3u * ldc], c3);
+    _mm512_storeu_ps(&C[4u * ldc], c4);
+    _mm512_storeu_ps(&C[5u * ldc], c5);
+    _mm512_storeu_ps(&C[6u * ldc], c6);
+    _mm512_storeu_ps(&C[7u * ldc], c7);
+}
+#endif
+
 static void tile_kernel_f32_strided(size_t bm, size_t bn, size_t bk,
                                     const float *restrict A, size_t lda,
                                     const float *restrict B, size_t ldb,
@@ -345,6 +503,21 @@ static void tile_kernel_f32_strided(size_t bm, size_t bn, size_t bk,
         }
     }
     /* Remaining rows in 4-row AVX-512F strips */
+#if defined(__AVX512F__)
+    for (; i + 7u < bm; i += 8u) {
+        size_t j = 0;
+        for (; j + 15u < bn; j += 16u) {
+            microkernel_8x16_avx512(bk, &A[i * lda], lda, &B[j], ldb, &C[i * ldc + j], ldc);
+        }
+        for (; j < bn; j++) {
+            for (size_t u = 0; u < 8u; u++) {
+                float s = C[(i + u) * ldc + j];
+                for (size_t k = 0; k < bk; k++) s += A[(i + u) * lda + k] * B[k * ldb + j];
+                C[(i + u) * ldc + j] = s;
+            }
+        }
+    }
+#endif
     for (; i + 3u < bm; i += 4u) {
         const float *restrict a0 = A + (i + 0u) * lda;
         const float *restrict a1 = A + (i + 1u) * lda;

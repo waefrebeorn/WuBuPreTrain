@@ -1,4 +1,5 @@
 #include "wubu_model.h"
+#include "wubu_omni.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -356,7 +357,7 @@ static int run_eval_logprobs_stdin(const WuBuModel *m)
 
     char *line = NULL;
     size_t cap = 0u, llen = 0u;
-    float logits[WUBU_MODEL_VOCAB];
+    float logits[WUBU_MODEL_MAX_VOCAB];
     int rc = 0;
 
     while (1) {
@@ -591,6 +592,15 @@ int main(int argc, char **argv)
     bool   muon_polar_express = false;
     bool   cautious_opt       = false;
     bool   normuon            = false;
+    bool   riem_adam          = false;
+    bool   muon_gram_ns       = false;
+    uint32_t w4_mobius_proj = 0u, w4_einstein_readout = 0u, w4_product_head_split = 0u;
+    uint32_t w4_shell_topk = 0u, w4_attn_kv_groups = 0u, w4_ternary_proj = 0u;
+    uint32_t w4_mup_base_width = 0u, w4_patch_bigram_ent = 0u, w4_patch_ent_learn_bias = 0u;
+    uint32_t w4_patch_halo = 0u, w4_delta_decoupled_gates = 0u, w4_delta_decay_write_scale = 0u;
+    uint32_t w4_attn_mix_gate = 0u, w4_attn_hyp_evict = 0u;
+    float  w4_patch_ent_quantile = 0.0f, w4_patch_len_reg = 0.0f, w4_delta_integral_mix = 0.0f;
+    bool   has_w4_patch_ent_q = false, has_w4_patch_len_reg = false, has_w4_delta_int = false;
     double muon_soft_alpha    = 0.0;
     bool   muon_aspect_scale  = false;
     double muon_io_clip       = 0.0;
@@ -616,6 +626,8 @@ int main(int argc, char **argv)
     WuBuWave3Overrides w3;
     memset(&w3, 0, sizeof(w3));
     bool   spec_mtp         = false;
+    bool   omni_vocab       = false;
+    bool   zephyr_selftest  = false;
     int    mtp_warmup_steps = 0;
 
     int    has_attn_window     = 0;
@@ -636,6 +648,8 @@ int main(int argc, char **argv)
     WuBuCliTrainOverrides pretrain_ov;
     memset(&pretrain_ov, 0, sizeof(pretrain_ov));
     int        grad_accum      = 1;
+    int         accum_steps = 0;
+    const char *eval_history_path = NULL;
     int        dist_rank       = 0;
     int        dist_world      = 1;
     int        dist_port       = 29500;
@@ -728,6 +742,8 @@ int main(int argc, char **argv)
             has_patch_entropy = true;
         }
         else if (strcmp(argv[i], "--delta-mem") == 0)                    delta_mem    = true;
+        else if (strcmp(argv[i], "--omni-vocab") == 0)                   omni_vocab   = true;
+        else if (strcmp(argv[i], "--zephyr-selftest") == 0)              zephyr_selftest = true;
         else if (strcmp(argv[i], "--delta-rank") == 0 && i + 1 < argc) {
             delta_rank = atoi(argv[++i]);
             if (delta_rank < 0) delta_rank = 0;
@@ -948,6 +964,25 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--normuon") == 0) {
             normuon = true;
         }
+        else if (strcmp(argv[i], "--riem-adam") == 0)               riem_adam = true;
+        else if (strcmp(argv[i], "--muon-gram-ns") == 0)            muon_gram_ns = true;
+        else if (strcmp(argv[i], "--mobius-proj") == 0)             w4_mobius_proj = 1u;
+        else if (strcmp(argv[i], "--einstein-readout") == 0)        w4_einstein_readout = 1u;
+        else if (strcmp(argv[i], "--product-head-split") == 0 && i + 1 < argc) w4_product_head_split = (uint32_t)atoi(argv[++i]);
+        else if (strcmp(argv[i], "--shell-topk") == 0 && i + 1 < argc)         w4_shell_topk = (uint32_t)atoi(argv[++i]);
+        else if (strcmp(argv[i], "--attn-kv-groups") == 0 && i + 1 < argc)     w4_attn_kv_groups = (uint32_t)atoi(argv[++i]);
+        else if (strcmp(argv[i], "--ternary-proj") == 0)            w4_ternary_proj = 1u;
+        else if (strcmp(argv[i], "--mup-base-width") == 0 && i + 1 < argc)     w4_mup_base_width = (uint32_t)atoi(argv[++i]);
+        else if (strcmp(argv[i], "--patch-bigram-ent") == 0)        w4_patch_bigram_ent = 1u;
+        else if (strcmp(argv[i], "--patch-ent-quantile") == 0 && i + 1 < argc) { w4_patch_ent_quantile = (float)atof(argv[++i]); has_w4_patch_ent_q = true; }
+        else if (strcmp(argv[i], "--patch-ent-learn-bias") == 0)    w4_patch_ent_learn_bias = 1u;
+        else if (strcmp(argv[i], "--patch-len-reg") == 0 && i + 1 < argc)      { w4_patch_len_reg = (float)atof(argv[++i]); has_w4_patch_len_reg = true; }
+        else if (strcmp(argv[i], "--patch-halo") == 0)              w4_patch_halo = 1u;
+        else if (strcmp(argv[i], "--delta-integral-mix") == 0 && i + 1 < argc) { w4_delta_integral_mix = (float)atof(argv[++i]); has_w4_delta_int = true; }
+        else if (strcmp(argv[i], "--delta-decoupled-gates") == 0)   w4_delta_decoupled_gates = 1u;
+        else if (strcmp(argv[i], "--delta-decay-write-scale") == 0) w4_delta_decay_write_scale = 1u;
+        else if (strcmp(argv[i], "--attn-mix-gate") == 0)           w4_attn_mix_gate = 1u;
+        else if (strcmp(argv[i], "--attn-hyp-evict") == 0)          w4_attn_hyp_evict = 1u;
         else if (strcmp(argv[i], "--muon-soft-alpha") == 0 && i + 1 < argc) {
             muon_soft_alpha = atof(argv[++i]);
         }
@@ -994,6 +1029,13 @@ int main(int argc, char **argv)
             grad_accum = atoi(argv[++i]);
             if (grad_accum < 1) grad_accum = 1;
         }
+        else if (strcmp(argv[i], "--accum-steps") == 0 && i + 1 < argc) {
+            accum_steps = atoi(argv[++i]);
+            if (accum_steps < 1) accum_steps = 1;
+        }
+        else if (strcmp(argv[i], "--eval-history") == 0 && i + 1 < argc) {
+            eval_history_path = argv[++i];
+        }
         else if (strcmp(argv[i], "--dist-rank") == 0 && i + 1 < argc)  dist_rank  = atoi(argv[++i]);
         else if (strcmp(argv[i], "--dist-world") == 0 && i + 1 < argc) dist_world = atoi(argv[++i]);
         else if (strcmp(argv[i], "--dist-master") == 0 && i + 1 < argc) dist_master = argv[++i];
@@ -1039,6 +1081,29 @@ int main(int argc, char **argv)
     ao.nest_decay     = (float)attn_nest_decay_cli;
 
     if (train_path || stream_stdin) {
+        /* W2500-2433: Validate CLI bounds for steps, batch, and workers */
+        if (steps < 1) {
+            fprintf(stderr, "ERROR: --steps %d out of accepted range [1, +inf)\n", steps);
+            return 2;
+        }
+        if (batch_size < 1 || batch_size > 1024) {
+            fprintf(stderr, "ERROR: --batch %d out of accepted range [1, 1024]\n", batch_size);
+            return 2;
+        }
+        if (workers < 1 || workers > 64) {
+            fprintf(stderr, "ERROR: --workers %d out of accepted range [1, 64]\n", workers);
+            return 2;
+        }
+        /* W2500-2446: Warn when train and val files are byte-identical */
+        if (train_path && val_path) {
+            size_t tlen_chk = 0u, vlen_chk = 0u;
+            uint64_t th = wubu_fnv1a_file(train_path, &tlen_chk);
+            uint64_t vh = wubu_fnv1a_file(val_path, &vlen_chk);
+            if (tlen_chk > 0u && tlen_chk == vlen_chk && th == vh) {
+                fprintf(stderr, "WARNING[data-leak]: train (%s) and val (%s) are byte-identical (FNV-1a=%016llx, %zu bytes)!\n",
+                        train_path, val_path, (unsigned long long)th, tlen_chk);
+            }
+        }
         size_t val_len = 0;
         uint8_t *val_buf = val_path ? read_entire_file(val_path, &val_len) : NULL;
 
@@ -1100,6 +1165,7 @@ int main(int argc, char **argv)
         } else {
             WuBuConfig cfg = wubu_preset(scale);
             cfg.euclidean_mode = euclid_mode ? 1u : 0u;
+        if (omni_vocab) cfg.vocab_size = WUBU_OMNI_VOCAB_SIZE;
             if (loops > 0) cfg.n_loops = (uint32_t)loops;
             if (has_loop_alpha) cfg.loop_alpha = (float)loop_alpha;
             if (has_contrastive) cfg.contrastive_gamma = (float)contrastive_gamma;
@@ -1121,6 +1187,23 @@ int main(int argc, char **argv)
             if (has_delta_slow_decay) cfg.delta_slow_decay = (float)delta_slow_decay;
             if (has_delta_slow_mix)   cfg.delta_slow_mix   = (float)delta_slow_mix;
             if (has_delta_surprise_gate) cfg.delta_surprise_gate = (float)delta_surprise_gate;
+            if (w4_mobius_proj)          cfg.mobius_proj          = 1u;
+            if (w4_einstein_readout)     cfg.einstein_readout     = 1u;
+            if (w4_product_head_split)   cfg.product_head_split   = w4_product_head_split;
+            if (w4_shell_topk)           cfg.shell_topk           = w4_shell_topk;
+            if (w4_attn_kv_groups)       cfg.attn_kv_groups       = w4_attn_kv_groups;
+            if (w4_ternary_proj)         cfg.ternary_proj         = 1u;
+            if (w4_mup_base_width)       cfg.mup_base_width       = w4_mup_base_width;
+            if (w4_patch_bigram_ent)     cfg.patch_bigram_ent     = 1u;
+            if (has_w4_patch_ent_q)      cfg.patch_ent_quantile   = w4_patch_ent_quantile;
+            if (w4_patch_ent_learn_bias) cfg.patch_ent_learn_bias = 1u;
+            if (has_w4_patch_len_reg)    cfg.patch_len_reg        = w4_patch_len_reg;
+            if (w4_patch_halo)           cfg.patch_halo           = 1u;
+            if (has_w4_delta_int)        cfg.delta_integral_mix   = w4_delta_integral_mix;
+            if (w4_delta_decoupled_gates) cfg.delta_decoupled_gates = 1u;
+            if (w4_delta_decay_write_scale) cfg.delta_decay_write_scale = 1u;
+            if (w4_attn_mix_gate)        cfg.attn_mix_gate        = 1u;
+            if (w4_attn_hyp_evict)       cfg.attn_hyp_evict       = 1u;
             if (has_doc_reset_byte) cfg.doc_reset_byte = doc_reset_byte;
             if (per_head_curv) cfg.per_head_curv = 1u;
             if (adaptive_tangent_beta) cfg.adaptive_tangent_beta = 1u;
@@ -1177,6 +1260,8 @@ int main(int argc, char **argv)
         tc.muon_polar_express  = muon_polar_express;
         tc.cautious_opt        = cautious_opt;
         tc.normuon             = normuon;
+        tc.riem_adam           = riem_adam;
+        tc.muon_gram_ns        = muon_gram_ns;
         tc.muon_soft_alpha     = muon_soft_alpha;
         tc.muon_aspect_scale   = muon_aspect_scale;
         tc.muon_io_clip        = muon_io_clip;
@@ -1186,6 +1271,17 @@ int main(int argc, char **argv)
         tc.mtp_warmup_steps = mtp_warmup_steps;
         tc.save_path      = save_path;
         tc.grad_accum     = grad_accum;
+        tc.accum_steps    = accum_steps;
+        tc.eval_history_path = eval_history_path;
+        {
+            char cfg_err[256];
+            if (wubu_validate_config(&m.cfg, cfg_err, sizeof(cfg_err)) != 0) {
+                fprintf(stderr, "ERROR: invalid model config: %s\n", cfg_err);
+                wubu_free(&m);
+                free(val_buf);
+                return 2;
+            }
+        }
         tc.lr_schedule    = (WuBuLrSchedule)m.cfg.lr_schedule;
         tc.warmup_frac    = (double)m.cfg.warmup_frac;
         tc.decay_frac     = (double)m.cfg.decay_frac;
@@ -1248,6 +1344,32 @@ int main(int argc, char **argv)
         wubu_free(&m);
         free(val_buf);
         return rc;
+    }
+
+    if (zephyr_selftest) {
+        WuBuZephyrCfg zc;
+        wubu_zephyr_default_cfg(&zc);
+        size_t n_samp = (size_t)((float)zc.sample_rate * zc.duration_secs + 0.5f);
+        float *ref = (float *)calloc(n_samp, sizeof(float));
+        float *rec = (float *)calloc(n_samp, sizeof(float));
+        uint8_t *tile = (uint8_t *)calloc((size_t)zc.res * zc.res * 3u, 1u);
+        if (!ref || !rec || !tile) { free(ref); free(rec); free(tile); return 1; }
+        for (size_t i = 0; i < n_samp; i++) {
+            double t = (double)i / (double)zc.sample_rate;
+            ref[i] = (float)(0.45 * sin(2.0 * 3.141592653589793 * 440.0 * t) +
+                             0.25 * sin(2.0 * 3.141592653589793 * 880.0 * t) +
+                             0.15 * sin(2.0 * 3.141592653589793 * 1760.0 * t));
+        }
+        size_t nw = 0u;
+        WuBuZephyrHeader hdr;
+        int rc_e = wubu_zephyr_encode_rgb(&zc, ref, n_samp, tile);
+        int rc_h = wubu_zephyr_read_header(tile, zc.res, zc.header_h, zc.peak_bar_w, &hdr);
+        int rc_d = wubu_zephyr_decode_rgb(&zc, tile, rec, n_samp, &nw);
+        double snr = wubu_zephyr_snr_db(ref, rec, nw);
+        printf("[WuBuZephyr] res=%u sr=%u n_fft=%u hdr_valid=%d peak=%.4f snr_db=%.2f\n",
+               zc.res, hdr.sample_rate, hdr.n_fft, (int)hdr.valid, hdr.peak_amp, snr);
+        free(ref); free(rec); free(tile);
+        return (rc_e == 0 && rc_h == 0 && rc_d == 0 && hdr.valid && snr > 15.0) ? 0 : 1;
     }
 
     if (eval_lp_path) {

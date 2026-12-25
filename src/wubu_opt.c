@@ -205,7 +205,7 @@ int wubu_newton_schulz5(float *G, size_t rows, size_t cols,
         double v = (double)G[i];
         norm2 += v * v;
     }
-    if (norm2 <= 1e-30) return 0;
+    if (!isfinite(norm2) || norm2 <= 1e-30) return 0;
 
     const double inv_norm = 1.0 / (sqrt(norm2) + (eps > 0.0 ? eps : 1e-7));
     const bool transposed = (rows > cols);
@@ -414,6 +414,90 @@ void wubu_normuon_row_normalize(float *G, float *row_var, size_t rows, size_t co
             row[c] *= scale;
         }
     }
+}
+
+/* Gram Newton-Schulz on the small square Gram matrix G_small = X X^T (W2500-0502, W2500-0505).
+ * Avoids O(max^2) work on rectangular matrices by iterating the polynomial directly on the
+ * m x m Gram matrix (m = min(rows, cols)) and applying the resulting inverse-sqrt factor once. */
+int wubu_newton_schulz_gram(float *G, size_t rows, size_t cols,
+                            int steps, double a, double b, double c, double eps)
+{
+    if (!G || rows == 0u || cols == 0u || steps < 0) return -1;
+    if (steps == 0) return 0;
+
+    const size_t total = rows * cols;
+    double norm2 = 0.0;
+    for (size_t i = 0; i < total; i++) {
+        double v = (double)G[i];
+        if (!isfinite(v)) return -1;
+        norm2 += v * v;
+    }
+    if (!isfinite(norm2) || norm2 <= 1e-30) return 0;
+
+    const double inv_norm = 1.0 / (sqrt(norm2) + (eps > 0.0 ? eps : 1e-7));
+    const bool transposed = (rows > cols);
+    const size_t m = transposed ? cols : rows;
+    const size_t n = transposed ? rows : cols;
+    const size_t mn = m * n;
+    const size_t mm = m * m;
+
+    /* Workspace: X (mn), Gram (mm), P (mm), A2 (mm), T (mm), Out (mn) */
+    float *buf = (float *)malloc((2u * mn + 4u * mm) * sizeof(float));
+    if (!buf) return -1;
+    float *X    = buf;
+    float *Out  = X + mn;
+    float *Gram = Out + mn;
+    float *P    = Gram + mm;
+    float *A2   = P + mm;
+    float *T    = A2 + mm;
+
+    if (transposed) {
+        for (size_t r = 0; r < rows; r++)
+            for (size_t k = 0; k < cols; k++)
+                X[k * rows + r] = (float)((double)G[r * cols + k] * inv_norm);
+    } else {
+        for (size_t i = 0; i < total; i++) X[i] = (float)((double)G[i] * inv_norm);
+    }
+
+    WuBuTileConfig tcfg;
+    memset(&tcfg, 0, sizeof(tcfg));
+    tcfg.max_scratch_bytes = 48u * 1024u;
+    tcfg.order = WUBU_TILE_Z_ORDER;
+
+    /* Gram = X X^T (m x m), P = I_m */
+    wubu_tiled_gemm(m, m, n, X, false, X, true, Gram, false, &tcfg, NULL);
+    memset(P, 0, mm * sizeof(float));
+    for (size_t i = 0; i < m; i++) P[i * m + i] = 1.0f;
+
+    /* Quintic Gram iteration:
+     *   S = a I + b Gram + c Gram^2
+     *   P <- S * P
+     *   Gram <- S * Gram * S   (stays m x m!) */
+    for (int it = 0; it < steps; it++) {
+        wubu_tiled_gemm(m, m, m, Gram, false, Gram, false, A2, false, &tcfg, NULL);
+        for (size_t i = 0; i < mm; i++) {
+            T[i] = (float)(b * (double)Gram[i] + c * (double)A2[i]);
+        }
+        for (size_t i = 0; i < m; i++) T[i * m + i] += (float)a;
+        /* A2 = T * P; P = A2 */
+        wubu_tiled_gemm(m, m, m, T, false, P, false, A2, false, &tcfg, NULL);
+        memcpy(P, A2, mm * sizeof(float));
+        /* A2 = T * Gram; Gram = A2 * T */
+        wubu_tiled_gemm(m, m, m, T, false, Gram, false, A2, false, &tcfg, NULL);
+        wubu_tiled_gemm(m, m, m, A2, false, T, false, Gram, false, &tcfg, NULL);
+    }
+
+    /* Final single rectangular multiply: Out = P * X (m x n) */
+    wubu_tiled_gemm(m, n, m, P, false, X, false, Out, false, &tcfg, NULL);
+    if (transposed) {
+        for (size_t r = 0; r < rows; r++)
+            for (size_t k = 0; k < cols; k++)
+                G[r * cols + k] = Out[k * rows + r];
+    } else {
+        memcpy(G, Out, total * sizeof(float));
+    }
+    free(buf);
+    return 0;
 }
 
 void wubu_muon_io_scale(float *update, size_t rows, size_t cols, double max_row_rms)

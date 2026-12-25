@@ -271,10 +271,19 @@ elif vb is not None and math.isfinite(vb) and ckpt_healthy:
         if best_bpc is None or vb < float(best_bpc):
             best_bpc = vb
         if os.path.exists(ckpt_path):
-            # W2500-2399: Gate promotion on generation entropy/slop floor when wubu_fast is available
-            slop_ok = True
+            # W2500-2399 & W2500-2478: Gate promotion on eval gate + checkpoint verify + slop floor
+            eval_gate_ok = True
+            if os.path.exists(ckpt_tool):
+                vr = subprocess.run([sys.executable, ckpt_tool, "verify", ckpt_path], capture_output=True, text=True, timeout=30)
+                if vr.returncode != 0:
+                    eval_gate_ok = False
+                    note = f"{note} [PROMOTION HELD: ckpt verify failed]"
+            if eval_gate_ok and max_bn2 is not None and float(max_bn2) >= 0.99:
+                eval_gate_ok = False
+                note = f"{note} [PROMOTION HELD: max_bn2={max_bn2} >= 0.99]"
+            slop_ok = eval_gate_ok
             wubu_bin = os.path.join(os.path.dirname(os.path.dirname(ckpt_path)) or ".", "wubu_fast")
-            if os.path.isfile(wubu_bin) and os.access(wubu_bin, os.X_OK):
+            if slop_ok and os.path.isfile(wubu_bin) and os.access(wubu_bin, os.X_OK):
                 sr = subprocess.run([wubu_bin, "--eval", ckpt_path, "--slop-gate"], capture_output=True, text=True, timeout=30)
                 if sr.returncode == 2:
                     slop_ok = False

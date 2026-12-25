@@ -1,0 +1,314 @@
+{
+  "wave": "4A",
+  "branch": "feat/wave4-omni-zephyr-foundation",
+  "focus": "Omni ~ WuBu ~ + WuBuZephyr + Pixel RGB + Temporal Movie Ball Pure-C11 Foundation",
+  "total_implemented": 20,
+  "credits": [
+    "WuBuZephyr pure-C11 audio-as-image bridge (https://github.com/waefrebeorn/WuBuZephyr)",
+    "Text-as-RGB Pixel triplet codec & conditional RGB head: @summerAI_O (https://github.com/Summer110622/Pixel; permanent mirror: https://github.com/waefrebeorn/pixel-ref)",
+    "Unified VBI + HBI + Visible RGB-on-Poincare canvas: WuBuMath/include/wubu_canvas.h"
+  ],
+  "items": [
+    {
+      "id": "OMNI-001",
+      "title": "Modality framing control tokens beyond 256 raw bytes",
+      "files": [
+        "include/wubu_omni.h",
+        "src/wubu_omni.c",
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c"
+      ],
+      "apis": [
+        "WUBU_OMNI_VOCAB_SIZE=320",
+        "WuBuOmniCtrlToken (256..319)",
+        "wubu_omni_ctrl_token_name",
+        "wubu_omni_is_ctrl_token",
+        "--omni-vocab"
+      ],
+      "verification": "Unit test + ASan/UBSan/LSan: omni320 WuBuModel init, save & load round-trip (vocab_kind=omni320) while preserving default byte256 checkpoints."
+    },
+    {
+      "id": "OMNI-002",
+      "title": "Unified typed token-stream envelope (WuBuOmniToken)",
+      "files": [
+        "include/wubu_omni.h",
+        "src/wubu_omni.c"
+      ],
+      "apis": [
+        "WuBuModalityId",
+        "WuBuOmniCoord",
+        "WuBuOmniToken",
+        "WuBuOmniStream",
+        "wubu_omni_stream_init",
+        "wubu_omni_stream_push_discrete",
+        "wubu_omni_stream_push_continuous"
+      ],
+      "verification": "Unit test + ASan/UBSan/LSan: discrete + continuous multi-modality stream push, arena growth, reset & zero-leak free."
+    },
+    {
+      "id": "OMNI-006",
+      "title": "Modality-routed input projection & output head dispatch (sharing Vision+Zephyr stem)",
+      "files": [
+        "include/wubu_omni.h",
+        "src/wubu_omni.c"
+      ],
+      "apis": [
+        "WuBuModalityRouter",
+        "wubu_modality_router_init",
+        "wubu_modality_router_forward",
+        "wubu_modality_router_free"
+      ],
+      "verification": "Unit test + ASan/UBSan/LSan: shared Vision+Zephyr stem across IMAGE and ZEPHYR_AUDIO + discrete TEXT/ctrl + ACTION/RAW_AUDIO dispatch."
+    },
+    {
+      "id": "OMNI-007",
+      "title": "NaViT-style sequence packing with per-item attention masks",
+      "files": [
+        "include/wubu_omni.h",
+        "src/wubu_omni.c",
+        "src/wubu_ball_attn.c"
+      ],
+      "apis": [
+        "wubu_omni_pack_streams",
+        "wubu_omni_build_attn_mask",
+        "wubu_ball_attn_forward_masked"
+      ],
+      "verification": "Unit test: packed 2 variable-length streams and verified 0.0 cross-item leakage (<1e-6) through Poincare Ball Attention."
+    },
+    {
+      "id": "OMNI-016",
+      "title": "2D Axial / Geodesic MRoPE for spatial images and Zephyr time-frequency tiles",
+      "files": [
+        "include/wubu_omni.h",
+        "src/wubu_omni.c"
+      ],
+      "apis": [
+        "WuBuOmniTMRoPECfg",
+        "wubu_omni_tmrope_apply",
+        "wubu_omni_tmrope_backward"
+      ],
+      "verification": "Unit test: tangent L2 norm preservation (<1e-5) + central finite-difference gradient check (<1e-4)."
+    },
+    {
+      "id": "OMNI-017",
+      "title": "Pure-C11 Native Dynamic Resolution (NaViT/AnyRes) patchifier aligned to 16px multiples",
+      "files": [
+        "include/wubu_omni.h",
+        "src/wubu_omni.c"
+      ],
+      "apis": [
+        "WuBuOmniPatchCfg",
+        "wubu_omni_align_dims",
+        "wubu_omni_patchify_rgb"
+      ],
+      "verification": "Unit test: 16px alignment (25x37 -> 32x32) and RGB patchification with (t, y, x) coordinates."
+    },
+    {
+      "id": "OMNI-018",
+      "title": "Pure-C11 lightweight shared 2x2 pixel-unshuffle Vision+Zephyr stem",
+      "files": [
+        "include/wubu_omni.h",
+        "src/wubu_omni.c"
+      ],
+      "apis": [
+        "WuBuVisionZephyrStem",
+        "wubu_vision_zephyr_stem_init",
+        "wubu_vision_zephyr_stem_forward",
+        "wubu_vision_zephyr_stem_backward"
+      ],
+      "verification": "Unit test: analytical backward verified against central finite differences (<1e-4)."
+    },
+    {
+      "id": "OMNI-022",
+      "title": "Bidirectional intra-image attention mask inside causal backbone",
+      "files": [
+        "include/wubu_omni.h",
+        "src/wubu_omni.c",
+        "include/wubu_ball_attn.h",
+        "src/wubu_ball_attn.c"
+      ],
+      "apis": [
+        "wubu_omni_build_attn_mask",
+        "wubu_ball_attn_forward_masked"
+      ],
+      "verification": "Unit test: bidirectional within IMAGE spans and causal across spans in Poincare Ball Attention."
+    },
+    {
+      "id": "OMNI-031",
+      "title": "Native WuBuZephyr C11 audio-as-image bridge inside WuBuPreTrain",
+      "files": [
+        "include/wubu_omni.h",
+        "src/wubu_omni.c",
+        "src/wubu_main.c"
+      ],
+      "apis": [
+        "WuBuZephyrCfg",
+        "WuBuZephyrHeader",
+        "wubu_zephyr_fft",
+        "wubu_zephyr_encode_rgb",
+        "wubu_zephyr_decode_rgb",
+        "wubu_zephyr_read_header",
+        "wubu_zephyr_snr_db",
+        "--zephyr-selftest"
+      ],
+      "verification": "Round-trip harmonic synth audio<->RGB tile verified at 34.81 dB waveform SNR (res=256, 9 mel-warped basins, 140 dB R + sin/cos phase G/B, 16px ZS header + right peak bar)."
+    },
+    {
+      "id": "OMNI-032",
+      "title": "Circular unit-circle (sin phi, cos phi) phase-consistent loss on Zephyr G/B channels",
+      "files": [
+        "include/wubu_omni.h",
+        "src/wubu_omni.c"
+      ],
+      "apis": [
+        "WuBuZephyrPhaseLossCfg",
+        "wubu_zephyr_phase_loss_grad"
+      ],
+      "verification": "Unit test: protected pixels receive zero gradient; analytical gradient verified against central FD (<1e-4)."
+    },
+    {
+      "id": "OMNI-033",
+      "title": "Header-strip & peak-bar protection for generated WuBuZephyr tiles",
+      "files": [
+        "include/wubu_omni.h",
+        "src/wubu_omni.c"
+      ],
+      "apis": [
+        "wubu_zephyr_build_protection_mask",
+        "wubu_zephyr_enforce_header_peak"
+      ],
+      "verification": "Unit test: masks top 16px ZS header + right peak sidebar (0) vs active spectrogram (1), and deterministically re-stamps corrupted headers."
+    },
+    {
+      "id": "OMNI-034",
+      "title": "Time-column causal attention masking over 2D-patchified WuBuZephyr tiles",
+      "files": [
+        "include/wubu_omni.h",
+        "src/wubu_omni.c",
+        "src/wubu_ball_attn.c"
+      ],
+      "apis": [
+        "wubu_omni_build_attn_mask",
+        "wubu_ball_attn_forward_masked"
+      ],
+      "verification": "Unit test: frequency-bidirectional within same column x and strictly causal across columns (diff < 1e-6 when future column perturbed)."
+    },
+    {
+      "id": "OMNI-035",
+      "title": "Short-window streaming causal WuBuZephyr micro-tiles (160-500 ms)",
+      "files": [
+        "include/wubu_omni.h",
+        "src/wubu_omni.c"
+      ],
+      "apis": [
+        "wubu_zephyr_microtile_cfg"
+      ],
+      "verification": "Unit test: 200ms 16kHz micro-tile round-trip verified > 20 dB SNR."
+    },
+    {
+      "id": "OMNI-046",
+      "title": "3D Time-Aligned Geodesic TMRoPE (time, height, width)",
+      "files": [
+        "include/wubu_omni.h",
+        "src/wubu_omni.c"
+      ],
+      "apis": [
+        "wubu_omni_tmrope_apply",
+        "wubu_omni_tmrope_backward"
+      ],
+      "verification": "Unit test: 3D (t,y,x) rotary subspace split preserves norm and passes FD grad check (<1e-4)."
+    },
+    {
+      "id": "OMNI-061",
+      "title": "Modality-specific Poincare sub-balls nested inside an Omni parent ball",
+      "files": [
+        "include/wubu_omni.h",
+        "src/wubu_omni.c"
+      ],
+      "apis": [
+        "WuBuOmniManifoldCfg",
+        "WuBuOmniLevel",
+        "wubu_omni_manifold_lift_to_parent",
+        "wubu_omni_manifold_lift_backward",
+        "wubu_omni_manifold_parent_to_sub",
+        "wubu_omni_level_transport"
+      ],
+      "verification": "Unit test: exact inverse transport (<1e-5) + cross-curvature Mobius lift FD grad check (<1e-4)."
+    },
+    {
+      "id": "OMNI-064",
+      "title": "Active dimensionless operating-point guard (sqrt(c)*rho telemetry)",
+      "files": [
+        "include/wubu_omni.h",
+        "src/wubu_omni.c"
+      ],
+      "apis": [
+        "WuBuOmniOperatingPoint",
+        "wubu_omni_operating_point_reset",
+        "wubu_omni_operating_point_probe"
+      ],
+      "verification": "Unit test: detects warn/crit boundary saturation and applies soft radial pullback inside B_c."
+    },
+    {
+      "id": "OMNI-076",
+      "title": "Per-modality token-count & entropy-normalized loss weighting",
+      "files": [
+        "include/wubu_omni.h",
+        "src/wubu_omni.c"
+      ],
+      "apis": [
+        "WuBuOmniLossBalancer",
+        "wubu_omni_loss_balancer_init",
+        "wubu_omni_loss_balance"
+      ],
+      "verification": "Unit test: sparse text tokens receive higher per-token multiplier than dense image/Zephyr patches."
+    },
+    {
+      "id": "OMNI-077",
+      "title": "Per-modality gradient-norm balancing & GradNorm controller",
+      "files": [
+        "include/wubu_omni.h",
+        "src/wubu_omni.c"
+      ],
+      "apis": [
+        "wubu_omni_gradnorm_step"
+      ],
+      "verification": "Unit test: EMA GradNorm controller boosts under-gradient modality weights and keeps active mean weight normalized."
+    },
+    {
+      "id": "OMNI-PIXEL-RGB",
+      "title": "Text-as-RGB Pixel Triplet Codec & Exact Conditional RGB Channel Factorization Head P(R)*P(G|R)*P(B|R,G)",
+      "files": [
+        "include/wubu_omni.h",
+        "src/wubu_omni.c"
+      ],
+      "apis": [
+        "WuBuOmniPixelText",
+        "wubu_omni_bytes_to_rgb",
+        "wubu_omni_rgb_to_bytes",
+        "WuBuOmniRGBHead",
+        "wubu_omni_rgb_head_logprob",
+        "wubu_omni_rgb_head_loss_grad"
+      ],
+      "verification": "Unit test: 100% lossless UTF-8 + embedded/trailing NUL + partial triplet (-100 mask) round-trip, exact log P(R)+log P(G|R)+log P(B|R,G) sum parity (<1e-12), and FD grad check (<1e-4)."
+    },
+    {
+      "id": "OMNI-MOVIE-BALL",
+      "title": "Unified RGB-on-Poincare Canvas (VBI+HBI+Visible) & Time-is-a-WuBu-Ball Movie-In/Movie-Out (PIXEL -> CANVAS -> TEMPORAL -> ROOT)",
+      "files": [
+        "include/wubu_omni.h",
+        "src/wubu_omni.c"
+      ],
+      "apis": [
+        "WuBuOmniCanvasLayout",
+        "wubu_omni_canvas_region",
+        "wubu_omni_rgb_to_poincare",
+        "WuBuOmniMovieState",
+        "wubu_omni_movie_push_frame",
+        "wubu_omni_movie_decode_frame"
+      ],
+      "verification": "Unit test: universal RGB-to-Poincare lifting, VBI/HBI/Visible region classification, multi-frame movie-in/out round-trip, strict causal invariance (diff < 1e-7), and max_bn2 < 1.0."
+    }
+  ]
+}
