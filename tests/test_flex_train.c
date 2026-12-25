@@ -31,8 +31,63 @@ static void fill_gaussian(double *x, size_t n, double std, uint64_t seed) {
  * Gate 1: MLA on Poincare ball
  * ========================================================================== */
 
+/* Genuine SVD compression gate: a full-rank random matrix must show real
+ * rank-k truncation error, while a true rank-k matrix reconstructs exactly. */
+static void test_mla_svd_lowrank(void) {
+    printf("\n--- MLA genuine low-rank SVD compression check ---\n");
+    const size_t m = 16, n = 8;
+    double *mat = (double *)calloc(m * n, sizeof(double));
+    double *approx = (double *)calloc(m * n, sizeof(double));
+    double svals[8];
+    if (!mat || !approx) {
+        printf("  [FAIL] allocation\n");
+        g_failed++;
+        free(mat); free(approx);
+        return;
+    }
+    fill_gaussian(mat, m * n, 1.0, 20261225u);
+    double rel1 = 0.0, rel2 = 0.0, rel8 = 0.0;
+    check(wubu_flex_svd_rank_k(mat, m, n, 1, approx, &rel1, svals) == 0,
+          "SVD rank-1 on full-rank random matrix");
+    check(wubu_flex_svd_rank_k(mat, m, n, 2, approx, &rel2, NULL) == 0,
+          "SVD rank-2 on full-rank random matrix");
+    check(wubu_flex_svd_rank_k(mat, m, n, 8, approx, &rel8, NULL) == 0,
+          "SVD rank-8 on full-rank random matrix");
+    printf("  random full-rank %zux%zu: sigma=[%.3f, %.3f, ..., %.3f], "
+           "rank-1 err=%.4f, rank-2 err=%.4f, rank-8 err=%.2e\n",
+           m, n, svals[0], svals[1], svals[7], rel1, rel2, rel8);
+    check(svals[0] > 0.0 && svals[n - 1] > 0.0,
+          "random matrix has full rank (all 8 singular values > 0)");
+    check(rel1 > 0.20 && rel1 < 0.999,
+          "rank-1 leaves real approximation error (>20%) on full-rank matrix");
+    check(rel2 < rel1 && rel2 > 0.10,
+          "rank-2 reduces error while retaining genuine residual (>10%)");
+    check(rel8 < 1e-10, "rank-8 SVD reconstruction is exact (<1e-10)");
+
+    /* A true rank-2 matrix reconstructs exactly at k=2 but not at k=1. */
+    double u[16 * 2], v[2 * 8];
+    fill_gaussian(u, 16 * 2, 1.0, 101u);
+    fill_gaussian(v, 2 * 8, 1.0, 202u);
+    for (size_t r = 0; r < m; ++r) {
+        for (size_t l = 0; l < n; ++l) {
+            mat[r * n + l] = u[r * 2 + 0] * v[0 * 8 + l]
+                           + u[r * 2 + 1] * v[1 * 8 + l];
+        }
+    }
+    double low1 = 0.0, low2 = 0.0;
+    wubu_flex_svd_rank_k(mat, m, n, 2, approx, &low2, NULL);
+    wubu_flex_svd_rank_k(mat, m, n, 1, approx, &low1, NULL);
+    printf("  true rank-2 matrix: rank-2 err=%.2e, rank-1 err=%.4f\n", low2, low1);
+    check(low2 < 1e-10, "rank-2 SVD recovers a true rank-2 matrix exactly");
+    check(low1 > 0.05, "rank-1 of a rank-2 matrix has real residual error");
+
+    free(mat);
+    free(approx);
+}
+
 static void test_mla(void) {
     printf("\n=== MLA: low-rank KV compression + decoupled GyroRoPE ===\n");
+    test_mla_svd_lowrank();
     WuBuMlaCfg cfg;
     wubu_mla_default_cfg(&cfg);
     cfg.d_model = 32;
@@ -62,8 +117,10 @@ static void test_mla(void) {
     fill_gaussian(h, T * cfg.d_model, 0.7, 9876u);
 
     double rec_err = wubu_mla_reconstruction_error(&mla, h, T);
-    printf("  low-rank KV reconstruction relative error: %.3e\n", rec_err);
-    check(rec_err >= 0.0 && rec_err < 1e-4, "MLA reconstruction error < 1e-4");
+    printf("  MLA absorption parity relative error (W_uk*W_dkv identity): %.3e\n",
+           rec_err);
+    check(rec_err >= 0.0 && rec_err < 1e-12,
+          "MLA absorption parity (W_up*W_down arithmetic identity) < 1e-12");
 
     double max_bn2 = 0.0;
     check(wubu_mla_forward(&mla, h, T, out, &max_bn2) == 0, "MLA forward");
@@ -122,29 +179,50 @@ static double mtp_eval(WuBuMtp *m, const uint32_t *tokens, size_t T) {
     return loss;
 }
 
+/* Deterministic order-2 structured stream: token[t] = token[t-2] + 1 (mod V)
+ * with rare stochastic jumps. The next token therefore depends on the token
+ * two positions back; the stochastic jumps break any spurious fixed phase
+ * offset so the model must rely on causal context rather than memorization. */
+static void gen_lag2_stream(uint32_t *tokens, size_t T, uint32_t seed0,
+                            uint32_t seed1, uint32_t vocab, uint64_t noise_seed) {
+    if (T == 0) return;
+    tokens[0] = seed0 % vocab;
+    if (T == 1) return;
+    tokens[1] = seed1 % vocab;
+    uint64_t rng = noise_seed ? noise_seed : 1u;
+    for (size_t i = 2; i < T; ++i) {
+        uint32_t step = 1u;
+        uint64_t r = wubu_flex_splitmix64(&rng);
+        if ((r & 31u) == 0u) {
+            step = 1u + (uint32_t)((r >> 8) % (vocab - 1u));
+        }
+        tokens[i] = (tokens[i - 2] + step) % vocab;
+    }
+}
+
 static void test_mtp(void) {
-    printf("\n=== MTP: joint next-1..D prediction ===\n");
+    printf("\n=== MTP: causal multi-token context + held-out generalization ===\n");
     WuBuMtpCfg cfg;
     wubu_mtp_default_cfg(&cfg);
     cfg.vocab_size = 16;
     cfg.d_model = 16;
     cfg.n_heads = 3;
+    cfg.context_window = 2;
     cfg.loss_weight = 1.0;
     cfg.init_std = 0.05;
 
     WuBuMtp mtp;
-    check(wubu_mtp_init(&mtp, &cfg, 777u) == 0, "MTP init");
+    check(wubu_mtp_init(&mtp, &cfg, 777u) == 0,
+          "MTP init with causal context window");
 
-    size_t T = 384;
+    size_t T = 512;
     uint32_t *tokens = (uint32_t *)calloc(T, sizeof(uint32_t));
     if (!tokens) {
         printf("  [FAIL] allocation\n");
         g_failed++;
         return;
     }
-    for (size_t t = 0; t < T; ++t) {
-        tokens[t] = (uint32_t)((t * 5u + 3u) % cfg.vocab_size);
-    }
+    gen_lag2_stream(tokens, T, 0u, 8u, (uint32_t)cfg.vocab_size, 0x51u);
 
     double per_head[8];
     double loss_initial = 0.0;
@@ -153,7 +231,8 @@ static void test_mtp(void) {
     printf("  initial joint loss: %.6f  per-head: [%.4f, %.4f, %.4f]\n",
            loss_initial, per_head[0], per_head[1], per_head[2]);
 
-    /* Central finite-difference gradient verification. */
+    /* Central finite-difference gradient verification across embed, causal
+     * context kernel, prediction heads, and biases. */
     double analytic_loss = 0.0;
     check(wubu_mtp_loss_and_grad(&mtp, tokens, T, &analytic_loss, NULL) == 0,
           "MTP loss and analytic gradient");
@@ -167,6 +246,22 @@ static void test_mtp(void) {
     for (size_t i = 0; i < 4; ++i) {
         double *p = &mtp.embed[embed_idx[i]];
         double analytic = mtp.g_embed[embed_idx[i]];
+        double orig = *p;
+        *p = orig + h_step;
+        double lp = mtp_eval(&mtp, tokens, T);
+        *p = orig - h_step;
+        double lm = mtp_eval(&mtp, tokens, T);
+        *p = orig;
+        double fd = (lp - lm) / (2.0 * h_step);
+        double err = fabs(fd - analytic);
+        if (err > max_fd_err) max_fd_err = err;
+        n_fd++;
+    }
+    size_t ctx_tot = cfg.context_window * cfg.d_model;
+    size_t ctx_idx[4] = {0u, 5u, ctx_tot / 2u + 3u, ctx_tot - 1u};
+    for (size_t i = 0; i < 4; ++i) {
+        double *p = &mtp.ctx_w[ctx_idx[i]];
+        double analytic = mtp.g_ctx_w[ctx_idx[i]];
         double orig = *p;
         *p = orig + h_step;
         double lp = mtp_eval(&mtp, tokens, T);
@@ -216,9 +311,9 @@ static void test_mtp(void) {
            n_fd, max_fd_err);
     check(max_fd_err < 1e-6, "MTP central FD gradient error < 1e-6");
 
-    /* Train the joint MTP objective on the periodic synthetic sequence. */
-    size_t steps = 600;
-    double lr = 0.08;
+    /* Train the joint MTP objective on the structured stream. */
+    size_t steps = 1200;
+    double lr = 0.05;
     double loss = loss_initial;
     for (size_t step = 0; step < steps; ++step) {
         if (wubu_mtp_loss_and_grad(&mtp, tokens, T, &loss, NULL) != 0) break;
@@ -233,7 +328,53 @@ static void test_mtp(void) {
            loss_final, 100.0 * drop, per_head[0], per_head[1], per_head[2]);
     check(isfinite(loss_final) && drop >= 0.85, "MTP training loss drop >= 85%");
 
+    /* Held-out unseen validation sequence from the same structured rule but a
+     * different initial state (different phase / offset). */
+    size_t Tv = 256;
+    uint32_t *heldout = (uint32_t *)calloc(Tv, sizeof(uint32_t));
+    if (!heldout) {
+        printf("  [FAIL] allocation\n");
+        g_failed++;
+        free(tokens);
+        wubu_mtp_destroy(&mtp);
+        return;
+    }
+    gen_lag2_stream(heldout, Tv, 13u, 3u, (uint32_t)cfg.vocab_size, 0xA3u);
+    size_t overlap = 0;
+    for (size_t i = 0; i < Tv && i < T; ++i) {
+        if (heldout[i] == tokens[i]) overlap++;
+    }
+    double heldout_loss = 0.0;
+    check(wubu_mtp_forward(&mtp, heldout, Tv, &heldout_loss, per_head) == 0,
+          "MTP forward on held-out unseen sequence");
+    double uniform = log((double)cfg.vocab_size);
+    double heldout_gain = 1.0 - heldout_loss / uniform;
+    printf("  held-out unseen sequence loss: %.6f  uniform=%.6f  gain=%.2f%% "
+           "(positional overlap %zu/%zu)\n",
+           heldout_loss, uniform, 100.0 * heldout_gain, overlap, Tv);
+    check(heldout_loss <= 0.70 * uniform,
+          "MTP held-out loss beats uniform baseline by >= 30%");
+
+    /* Context ablation: zero the causal kernel and confirm the held-out loss
+     * degrades, proving the multi-token context carries real signal. */
+    size_t ctx_n = cfg.context_window * cfg.d_model;
+    double *ctx_save = (double *)calloc(ctx_n, sizeof(double));
+    if (ctx_save) {
+        memcpy(ctx_save, mtp.ctx_w, ctx_n * sizeof(double));
+        memset(mtp.ctx_w, 0, ctx_n * sizeof(double));
+    }
+    double ablated_loss = 0.0;
+    wubu_mtp_forward(&mtp, heldout, Tv, &ablated_loss, per_head);
+    if (ctx_save) {
+        memcpy(mtp.ctx_w, ctx_save, ctx_n * sizeof(double));
+        free(ctx_save);
+    }
+    printf("  context ablation (ctx_w=0) held-out loss: %.6f\n", ablated_loss);
+    check(ablated_loss > heldout_loss * 1.5,
+          "zeroing causal context degrades held-out loss");
+
     free(tokens);
+    free(heldout);
     wubu_mtp_destroy(&mtp);
 }
 
@@ -448,7 +589,126 @@ static void test_grpo(void) {
 }
 
 /* ==========================================================================
- * Gate 4: CanvasGPT pages nested inside Poincare balls
+ * Gate 4: GRPO unseen-prompt generalization via shared feature encoder
+ * ========================================================================== */
+
+static void test_grpo_unseen_prompts(void) {
+    printf("\n=== GRPO: unseen-prompt generalization (shared feature encoder) ===\n");
+    const size_t n_values = 8;
+    WuBuRewardCfg rcfg;
+    wubu_reward_default_cfg(&rcfg);
+    rcfg.n_values = n_values;
+    rcfg.w_arithmetic = 0.7;
+    rcfg.w_format = 0.2;
+    rcfg.w_logic = 0.1;
+
+    const size_t n_train = 20;
+    const size_t n_eval = 8;
+    WuBuRlPrompt train[20];
+    WuBuRlPrompt heldout[8];
+    size_t n_tr = 0, n_he = 0, pool = 0;
+    for (uint32_t l = 0; l < 6u; ++l) {
+        for (uint32_t r = 0; r < 6u; ++r) {
+            if (l + r >= (uint32_t)n_values) continue;
+            WuBuRlPrompt pr;
+            pr.left = l;
+            pr.right = r;
+            pr.op = WUBU_REWARD_OP_ADD;
+            pr.target = wubu_reward_reference_value(&pr, n_values);
+            if (pool % 4u == 0u) {
+                if (n_he < n_eval) heldout[n_he++] = pr;
+            } else {
+                if (n_tr < n_train) train[n_tr++] = pr;
+            }
+            pool++;
+        }
+    }
+    printf("  valid ADD prompt pool: %zu; train=%zu held-out=%zu\n",
+           pool, n_tr, n_he);
+    check(n_tr == n_train && n_he == n_eval,
+          "built 20 train + 8 held-out unseen ADD prompts");
+
+    size_t n_diff = 0;
+    for (size_t i = 0; i < n_he; ++i) {
+        int seen = 0;
+        for (size_t j = 0; j < n_tr; ++j) {
+            if (train[j].left == heldout[i].left &&
+                train[j].right == heldout[i].right &&
+                train[j].op == heldout[i].op) {
+                seen = 1;
+                break;
+            }
+        }
+        if (!seen) n_diff++;
+    }
+    check(n_diff == n_eval, "all held-out prompts are unseen");
+
+    WuBuGrpoPolicyCfg pcfg;
+    wubu_grpo_policy_default_cfg(&pcfg);
+    pcfg.n_prompts = n_train;
+    pcfg.n_values = n_values;
+    pcfg.d_state = 16;
+    pcfg.c = 0.25;
+    pcfg.ball_radius_sq = 0.72;
+    pcfg.logit_scale = 8.0;
+    pcfg.init_std = 0.1;
+    pcfg.n_features = wubu_grpo_prompt_feature_count(n_values);
+
+    WuBuGrpoPolicy policy;
+    check(wubu_grpo_policy_init(&policy, &pcfg, 31337u) == 0,
+          "GRPO shared feature-encoder policy init");
+    double r_init = wubu_grpo_expected_reward(&policy, train, n_train, &rcfg);
+    printf("  initial train expected reward: %.4f\n", r_init);
+    check(r_init >= 0.0 && r_init <= 0.35,
+          "initial shared-encoder policy is near chance");
+
+    /* Supervised warm start on the 20 training prompts. */
+    uint32_t *targets = (uint32_t *)calloc(n_train, sizeof(uint32_t));
+    if (targets) {
+        for (size_t q = 0; q < n_train; ++q) {
+            targets[q] = (uint32_t)(n_values + train[q].target);
+        }
+        int cs = wubu_grpo_cold_start(&policy, train, targets, n_train,
+                                      1.0, 15000, 0.72);
+        check(cs == 0, "feature-encoder cold start on training prompts");
+        free(targets);
+    }
+
+    /* GRPO refinement stage on the same 20 training prompts. */
+    WuBuGrpoStageCfg base;
+    wubu_grpo_stage_default_cfg(&base);
+    WuBuGrpoStage st;
+    memset(&st, 0, sizeof(st));
+    st.iterations = 10;
+    st.stage = base;
+    st.stage.group_size = 16;
+    st.stage.ppo_epochs = 2;
+    st.stage.clip_eps = 0.20;
+    st.stage.kl_coef = 0.0;
+    st.stage.lr = 0.1;
+    st.stage.grad_clip = 5.0;
+    st.stage.max_norm_sq = 0.72;
+    WuBuGrpoStats stats;
+    memset(&stats, 0, sizeof(stats));
+    int rc = wubu_grpo_run_stage(&policy, train, n_train, &rcfg, &st,
+                                 NULL, NULL, &stats);
+    check(rc == 0 && stats.finite, "GRPO stage on feature-encoder policy finite");
+
+    double r_train = wubu_grpo_expected_reward(&policy, train, n_train, &rcfg);
+    double r_unseen = wubu_grpo_expected_reward(&policy, heldout, n_eval, &rcfg);
+    double bn2 = wubu_grpo_policy_max_bn2(&policy);
+    printf("  train expected reward: %.4f | unseen-prompt expected reward: %.4f "
+           "| max_bn2: %.6f\n", r_train, r_unseen, bn2);
+    check(r_unseen >= 0.80,
+          "unseen-prompt expected reward >= 0.80");
+    check(isfinite(bn2) && bn2 < 0.80,
+          "feature-encoder ball closure bn2 < 0.80");
+
+    wubu_grpo_policy_destroy(&policy);
+}
+
+/* ==========================================================================
+ * Gate 5: CanvasGPT pages nested inside Poincare balls
  * ========================================================================== */
 
 typedef struct {
@@ -741,6 +1001,7 @@ int main(void) {
     test_mla();
     test_mtp();
     test_grpo();
+    test_grpo_unseen_prompts();
     test_canvas();
     printf("\n=== test_flex_train summary: %d checks, %d failed ===\n",
            g_checks, g_failed);

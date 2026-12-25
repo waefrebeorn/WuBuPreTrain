@@ -130,6 +130,129 @@ int wubu_flex_argmax(const double *x, size_t n, size_t *out_idx) {
     return 0;
 }
 
+/* Cyclic Jacobi eigen-decomposition of a symmetric n x n matrix (row-major).
+ * On return eigenvectors are stored columnwise in v (v[row*n + col]). */
+static int jacobi_sym(double *a, size_t n, double *evals, double *v) {
+    if (!a || !evals || !v || n == 0) return -1;
+    memset(v, 0, n * n * sizeof(double));
+    for (size_t i = 0; i < n; ++i) v[i * n + i] = 1.0;
+    for (size_t sweep = 0; sweep < 100; ++sweep) {
+        double off = 0.0;
+        for (size_t p = 0; p < n; ++p) {
+            for (size_t q = p + 1; q < n; ++q) {
+                off += a[p * n + q] * a[p * n + q];
+            }
+        }
+        if (off < 1e-30) break;
+        for (size_t p = 0; p < n; ++p) {
+            for (size_t q = p + 1; q < n; ++q) {
+                double apq = a[p * n + q];
+                if (fabs(apq) < 1e-300) continue;
+                double app = a[p * n + p];
+                double aqq = a[q * n + q];
+                double theta = (aqq - app) / (2.0 * apq);
+                double t;
+                if (theta >= 0.0) {
+                    t = 1.0 / (theta + sqrt(theta * theta + 1.0));
+                } else {
+                    t = -1.0 / (-theta + sqrt(theta * theta + 1.0));
+                }
+                double cs = 1.0 / sqrt(t * t + 1.0);
+                double sn = t * cs;
+                for (size_t r = 0; r < n; ++r) {
+                    double arp = a[r * n + p];
+                    double arq = a[r * n + q];
+                    a[r * n + p] = cs * arp - sn * arq;
+                    a[r * n + q] = sn * arp + cs * arq;
+                }
+                for (size_t c = 0; c < n; ++c) {
+                    double apc = a[p * n + c];
+                    double aqc = a[q * n + c];
+                    a[p * n + c] = cs * apc - sn * aqc;
+                    a[q * n + c] = sn * apc + cs * aqc;
+                }
+                for (size_t r = 0; r < n; ++r) {
+                    double vrp = v[r * n + p];
+                    double vrq = v[r * n + q];
+                    v[r * n + p] = cs * vrp - sn * vrq;
+                    v[r * n + q] = sn * vrp + cs * vrq;
+                }
+            }
+        }
+    }
+    for (size_t i = 0; i < n; ++i) evals[i] = a[i * n + i];
+    return 0;
+}
+
+int wubu_flex_svd_rank_k(const double *a, size_t m, size_t n, size_t k,
+                         double *out_approx, double *out_rel_err,
+                         double *out_singular_values) {
+    if (!a || m == 0 || n == 0 || k > n) return -1;
+    if (k > m) k = m;
+    double *gram = (double *)calloc(n * n, sizeof(double));
+    double *vecs = (double *)calloc(n * n, sizeof(double));
+    double *evals = (double *)calloc(n, sizeof(double));
+    size_t *order = (size_t *)calloc(n, sizeof(size_t));
+    double *proj = (double *)calloc(k > 0 ? k : 1, sizeof(double));
+    if (!gram || !vecs || !evals || !order || !proj) {
+        free(gram); free(vecs); free(evals); free(order); free(proj);
+        return -1;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        for (size_t j = 0; j < n; ++j) {
+            double acc = 0.0;
+            for (size_t r = 0; r < m; ++r) acc += a[r * n + i] * a[r * n + j];
+            gram[i * n + j] = acc;
+        }
+    }
+    if (jacobi_sym(gram, n, evals, vecs) != 0) {
+        free(gram); free(vecs); free(evals); free(order); free(proj);
+        return -1;
+    }
+    for (size_t i = 0; i < n; ++i) order[i] = i;
+    for (size_t i = 1; i < n; ++i) {
+        size_t key = order[i];
+        size_t j = i;
+        while (j > 0 && evals[order[j - 1]] < evals[key]) {
+            order[j] = order[j - 1];
+            --j;
+        }
+        order[j] = key;
+    }
+    if (out_singular_values) {
+        for (size_t i = 0; i < n; ++i) {
+            double lam = evals[order[i]];
+            out_singular_values[i] = sqrt(lam > 0.0 ? lam : 0.0);
+        }
+    }
+    double norm_a2 = 0.0;
+    double diff2 = 0.0;
+    for (size_t r = 0; r < m; ++r) {
+        const double *row = a + r * n;
+        for (size_t l = 0; l < n; ++l) norm_a2 += row[l] * row[l];
+        for (size_t c = 0; c < k; ++c) {
+            size_t col = order[c];
+            double acc = 0.0;
+            for (size_t l = 0; l < n; ++l) acc += row[l] * vecs[l * n + col];
+            proj[c] = acc;
+        }
+        for (size_t l = 0; l < n; ++l) {
+            double approx = 0.0;
+            for (size_t c = 0; c < k; ++c) {
+                approx += proj[c] * vecs[l * n + order[c]];
+            }
+            if (out_approx) out_approx[r * n + l] = approx;
+            double d = row[l] - approx;
+            diff2 += d * d;
+        }
+    }
+    if (out_rel_err) {
+        *out_rel_err = (norm_a2 > 0.0) ? sqrt(diff2 / norm_a2) : 0.0;
+    }
+    free(gram); free(vecs); free(evals); free(order); free(proj);
+    return 0;
+}
+
 /* ==========================================================================
  * Poincare ball primitives
  * ========================================================================== */
@@ -588,6 +711,7 @@ void wubu_mtp_default_cfg(WuBuMtpCfg *cfg) {
     cfg->vocab_size = 16;
     cfg->d_model = 16;
     cfg->n_heads = 3;
+    cfg->context_window = 4;
     cfg->loss_weight = 1.0;
     cfg->init_std = 0.05;
 }
@@ -606,25 +730,30 @@ int wubu_mtp_init(WuBuMtp *m, const WuBuMtpCfg *cfg, uint64_t seed) {
     size_t V = cfg->vocab_size;
     size_t d = cfg->d_model;
     size_t H = cfg->n_heads;
+    size_t W = cfg->context_window;
     size_t n_embed = V * d;
+    size_t n_ctx = W * d;
     size_t n_w = H * V * d;
     size_t n_b = H * V;
-    size_t total = n_embed + n_w + n_b;
+    size_t total = n_embed + n_ctx + n_w + n_b;
     m->embed  = (double *)calloc(n_embed, sizeof(double));
+    m->ctx_w  = (double *)calloc(n_ctx > 0 ? n_ctx : 1, sizeof(double));
     m->w_head = (double *)calloc(n_w, sizeof(double));
     m->b_head = (double *)calloc(n_b, sizeof(double));
     m->g_embed  = (double *)calloc(n_embed, sizeof(double));
+    m->g_ctx_w  = (double *)calloc(n_ctx > 0 ? n_ctx : 1, sizeof(double));
     m->g_w_head = (double *)calloc(n_w, sizeof(double));
     m->g_b_head = (double *)calloc(n_b, sizeof(double));
     m->adam_m = (double *)calloc(total, sizeof(double));
     m->adam_v = (double *)calloc(total, sizeof(double));
-    if (!m->embed || !m->w_head || !m->b_head || !m->g_embed ||
-        !m->g_w_head || !m->g_b_head || !m->adam_m || !m->adam_v) {
+    if (!m->embed || !m->ctx_w || !m->w_head || !m->b_head || !m->g_embed ||
+        !m->g_ctx_w || !m->g_w_head || !m->g_b_head || !m->adam_m || !m->adam_v) {
         wubu_mtp_destroy(m);
         return -1;
     }
     uint64_t rng = seed ? seed : 0x9E3779B97F4A7C15ULL;
     for (size_t i = 0; i < n_embed; ++i) m->embed[i] = cfg->init_std * wubu_flex_gaussian(&rng);
+    for (size_t i = 0; i < n_ctx; ++i) m->ctx_w[i] = cfg->init_std * wubu_flex_gaussian(&rng);
     for (size_t i = 0; i < n_w; ++i) m->w_head[i] = cfg->init_std * wubu_flex_gaussian(&rng);
     m->adam_t = 0;
     return 0;
@@ -633,9 +762,11 @@ int wubu_mtp_init(WuBuMtp *m, const WuBuMtpCfg *cfg, uint64_t seed) {
 void wubu_mtp_destroy(WuBuMtp *m) {
     if (!m) return;
     free(m->embed);
+    free(m->ctx_w);
     free(m->w_head);
     free(m->b_head);
     free(m->g_embed);
+    free(m->g_ctx_w);
     free(m->g_w_head);
     free(m->g_b_head);
     free(m->adam_m);
@@ -648,7 +779,9 @@ int wubu_mtp_zero_grad(WuBuMtp *m) {
     size_t V = m->cfg.vocab_size;
     size_t d = m->cfg.d_model;
     size_t H = m->cfg.n_heads;
+    size_t W = m->cfg.context_window;
     memset(m->g_embed, 0, V * d * sizeof(double));
+    memset(m->g_ctx_w, 0, W * d * sizeof(double));
     memset(m->g_w_head, 0, H * V * d * sizeof(double));
     memset(m->g_b_head, 0, H * V * sizeof(double));
     return 0;
@@ -661,15 +794,33 @@ static int mtp_compute(WuBuMtp *m, const uint32_t *tokens, size_t T,
     size_t V = cfg->vocab_size;
     size_t d = cfg->d_model;
     size_t H = cfg->n_heads;
+    size_t W = cfg->context_window;
     for (size_t t = 0; t < T; ++t) {
         if (tokens[t] >= V) return -1;
     }
+    double *hidden = (double *)calloc(T * d, sizeof(double));
+    double *g_hidden = need_grad ? (double *)calloc(T * d, sizeof(double)) : NULL;
     double *logits = (double *)calloc(V, sizeof(double));
     double *probs = (double *)calloc(V, sizeof(double));
-    if (!logits || !probs) {
-        free(logits); free(probs);
+    if (!hidden || !logits || !probs || (need_grad && !g_hidden)) {
+        free(hidden); free(g_hidden); free(logits); free(probs);
         return -1;
     }
+
+    /* Causal multi-token context: hidden state at t mixes the current token
+     * embedding with a learned depthwise kernel over the preceding W tokens. */
+    for (size_t t = 0; t < T; ++t) {
+        const double *e_cur = m->embed + (size_t)tokens[t] * d;
+        double *h_t = hidden + t * d;
+        for (size_t j = 0; j < d; ++j) h_t[j] = e_cur[j];
+        size_t wmax = (W < t) ? W : t;
+        for (size_t w = 1; w <= wmax; ++w) {
+            const double *e_prev = m->embed + (size_t)tokens[t - w] * d;
+            const double *cw = m->ctx_w + (w - 1) * d;
+            for (size_t j = 0; j < d; ++j) h_t[j] += cw[j] * e_prev[j];
+        }
+    }
+
     double total = 0.0;
     int any_head = 0;
     for (size_t h = 0; h < H; ++h) {
@@ -683,14 +834,14 @@ static int mtp_compute(WuBuMtp *m, const uint32_t *tokens, size_t T,
         double head_loss = 0.0;
         double scale = cfg->loss_weight / (double)H / (double)N;
         for (size_t t = 0; t < N; ++t) {
-            const double *hidden = m->embed + (size_t)tokens[t] * d;
+            const double *hidden_t = hidden + t * d;
             for (size_t v = 0; v < V; ++v) {
                 const double *row = m->w_head + (h * V + v) * d;
-                double z = m->b_head[h * V + v] + wubu_flex_dot(row, hidden, d);
+                double z = m->b_head[h * V + v] + wubu_flex_dot(row, hidden_t, d);
                 logits[v] = z;
             }
             if (softmax_stable(logits, V, probs) != 0) {
-                free(logits); free(probs);
+                free(hidden); free(g_hidden); free(logits); free(probs);
                 return -1;
             }
             uint32_t target = tokens[t + k];
@@ -698,8 +849,7 @@ static int mtp_compute(WuBuMtp *m, const uint32_t *tokens, size_t T,
             if (pt < 1e-300) pt = 1e-300;
             head_loss += -log(pt);
             if (need_grad) {
-                const double *hidden_t = m->embed + (size_t)tokens[t] * d;
-                double *g_hidden = m->g_embed + (size_t)tokens[t] * d;
+                double *gh = g_hidden + t * d;
                 for (size_t v = 0; v < V; ++v) {
                     double dl = (probs[v] - (v == (size_t)target ? 1.0 : 0.0)) * scale;
                     m->g_b_head[h * V + v] += dl;
@@ -707,7 +857,7 @@ static int mtp_compute(WuBuMtp *m, const uint32_t *tokens, size_t T,
                     const double *wrow = m->w_head + (h * V + v) * d;
                     for (size_t j = 0; j < d; ++j) {
                         grow[j] += dl * hidden_t[j];
-                        g_hidden[j] += dl * wrow[j];
+                        gh[j] += dl * wrow[j];
                     }
                 }
             }
@@ -716,6 +866,29 @@ static int mtp_compute(WuBuMtp *m, const uint32_t *tokens, size_t T,
         if (out_per_head) out_per_head[h] = head_loss;
         total += (cfg->loss_weight / (double)H) * head_loss;
     }
+
+    /* Backpropagate the causal context mixing into embeddings and kernel. */
+    if (need_grad) {
+        for (size_t t = 0; t < T; ++t) {
+            const double *gh = g_hidden + t * d;
+            double *ge_cur = m->g_embed + (size_t)tokens[t] * d;
+            for (size_t j = 0; j < d; ++j) ge_cur[j] += gh[j];
+            size_t wmax = (W < t) ? W : t;
+            for (size_t w = 1; w <= wmax; ++w) {
+                const double *e_prev = m->embed + (size_t)tokens[t - w] * d;
+                const double *cw = m->ctx_w + (w - 1) * d;
+                double *gcw = m->g_ctx_w + (w - 1) * d;
+                double *ge_prev = m->g_embed + (size_t)tokens[t - w] * d;
+                for (size_t j = 0; j < d; ++j) {
+                    gcw[j] += gh[j] * e_prev[j];
+                    ge_prev[j] += gh[j] * cw[j];
+                }
+            }
+        }
+    }
+
+    free(hidden);
+    free(g_hidden);
     free(logits);
     free(probs);
     if (!any_head) return -1;
@@ -756,7 +929,9 @@ int wubu_mtp_adam_step(WuBuMtp *m, double lr, double beta1, double beta2,
     size_t V = m->cfg.vocab_size;
     size_t d = m->cfg.d_model;
     size_t H = m->cfg.n_heads;
+    size_t W = m->cfg.context_window;
     size_t n_embed = V * d;
+    size_t n_ctx = W * d;
     size_t n_w = H * V * d;
     size_t n_b = H * V;
     m->adam_t += 1;
@@ -767,6 +942,9 @@ int wubu_mtp_adam_step(WuBuMtp *m, double lr, double beta1, double beta2,
     adam_update_array(m->embed, m->g_embed, mm, vv, n_embed,
                       lr, beta1, beta2, eps, weight_decay, bc1, bc2);
     mm += n_embed; vv += n_embed;
+    adam_update_array(m->ctx_w, m->g_ctx_w, mm, vv, n_ctx,
+                      lr, beta1, beta2, eps, weight_decay, bc1, bc2);
+    mm += n_ctx; vv += n_ctx;
     adam_update_array(m->w_head, m->g_w_head, mm, vv, n_w,
                       lr, beta1, beta2, eps, weight_decay, bc1, bc2);
     mm += n_w; vv += n_w;
@@ -827,6 +1005,27 @@ int wubu_reward_oracle(const WuBuRewardCfg *cfg, const WuBuRlPrompt *prompt,
  * GRPO RL: policy, grouping, PPO clip, KL, multi-stage updates
  * ========================================================================== */
 
+size_t wubu_grpo_prompt_feature_count(size_t n_values) {
+    (void)n_values;
+    return 6;
+}
+
+int wubu_grpo_prompt_features(const WuBuRlPrompt *prompt, size_t n_values,
+                              double *out) {
+    if (!prompt || !out || n_values == 0) return -1;
+    memset(out, 0, 6 * sizeof(double));
+    double denom = (n_values > 1) ? (double)(n_values - 1) : 1.0;
+    size_t l = (size_t)prompt->left % n_values;
+    size_t r = (size_t)prompt->right % n_values;
+    out[0] = (double)l / denom;
+    out[1] = (double)r / denom;
+    size_t op = (size_t)prompt->op;
+    if (op > 2) op = 2;
+    out[2 + op] = 1.0;
+    out[5] = 1.0;
+    return 0;
+}
+
 void wubu_grpo_policy_default_cfg(WuBuGrpoPolicyCfg *cfg) {
     if (!cfg) return;
     memset(cfg, 0, sizeof(*cfg));
@@ -837,6 +1036,7 @@ void wubu_grpo_policy_default_cfg(WuBuGrpoPolicyCfg *cfg) {
     cfg->ball_radius_sq = 0.72;
     cfg->logit_scale = 4.0;
     cfg->init_std = 0.05;
+    cfg->n_features = 0;
 }
 
 int wubu_grpo_policy_init(WuBuGrpoPolicy *p, const WuBuGrpoPolicyCfg *cfg,
@@ -850,7 +1050,11 @@ int wubu_grpo_policy_init(WuBuGrpoPolicy *p, const WuBuGrpoPolicyCfg *cfg,
     p->n_actions = 2 * cfg->n_values;
     p->state = (double *)calloc(cfg->n_prompts * cfg->d_state, sizeof(double));
     p->action = (double *)calloc(p->n_actions * cfg->d_state, sizeof(double));
-    if (!p->state || !p->action) {
+    if (cfg->n_features > 0) {
+        p->feature_w = (double *)calloc(p->n_actions * cfg->n_features,
+                                        sizeof(double));
+    }
+    if (!p->state || !p->action || (cfg->n_features > 0 && !p->feature_w)) {
         wubu_grpo_policy_destroy(p);
         return -1;
     }
@@ -860,6 +1064,12 @@ int wubu_grpo_policy_init(WuBuGrpoPolicy *p, const WuBuGrpoPolicyCfg *cfg,
     }
     for (size_t i = 0; i < p->n_actions * cfg->d_state; ++i) {
         p->action[i] = cfg->init_std * wubu_flex_gaussian(&p->rng);
+    }
+    if (p->feature_w) {
+        size_t nf = p->n_actions * cfg->n_features;
+        for (size_t i = 0; i < nf; ++i) {
+            p->feature_w[i] = cfg->init_std * wubu_flex_gaussian(&p->rng);
+        }
     }
     for (size_t q = 0; q < cfg->n_prompts; ++q) {
         wubu_flex_ball_project(cfg->c, p->state + q * cfg->d_state,
@@ -876,18 +1086,48 @@ void wubu_grpo_policy_destroy(WuBuGrpoPolicy *p) {
     if (!p) return;
     free(p->state);
     free(p->action);
+    free(p->feature_w);
     memset(p, 0, sizeof(*p));
 }
 
-static int grpo_logits_probs(const WuBuGrpoPolicy *p, size_t prompt,
-                             double *logits, double *probs) {
+static int grpo_feature_probs(const WuBuGrpoPolicy *p, const double *f,
+                              double *logits, double *probs) {
+    size_t A = p->n_actions;
+    size_t F = p->cfg.n_features;
+    if (!p->feature_w || F == 0) return -1;
+    for (size_t a = 0; a < A; ++a) {
+        logits[a] = p->cfg.logit_scale
+                  * wubu_flex_dot(p->feature_w + a * F, f, F);
+    }
+    return softmax_stable(logits, A, probs);
+}
+
+static int grpo_state_probs(const WuBuGrpoPolicy *p, const double *s,
+                            double *logits, double *probs) {
     size_t A = p->n_actions;
     size_t d = p->cfg.d_state;
-    const double *s = p->state + prompt * d;
     for (size_t a = 0; a < A; ++a) {
         logits[a] = p->cfg.logit_scale * wubu_flex_dot(s, p->action + a * d, d);
     }
     return softmax_stable(logits, A, probs);
+}
+
+static int grpo_logits_probs(const WuBuGrpoPolicy *p, size_t prompt,
+                             double *logits, double *probs) {
+    size_t d = p->cfg.d_state;
+    return grpo_state_probs(p, p->state + prompt * d, logits, probs);
+}
+
+static int grpo_prompt_probs(const WuBuGrpoPolicy *p, const WuBuRlPrompt *prompts,
+                             size_t q, double *feat_buf, double *logits,
+                             double *probs) {
+    if (p->cfg.n_features > 0) {
+        if (wubu_grpo_prompt_features(&prompts[q], p->cfg.n_values, feat_buf) != 0) {
+            return -1;
+        }
+        return grpo_feature_probs(p, feat_buf, logits, probs);
+    }
+    return grpo_logits_probs(p, q, logits, probs);
 }
 
 int wubu_grpo_policy_logits(const WuBuGrpoPolicy *p, size_t prompt, double *logits) {
@@ -913,21 +1153,38 @@ int wubu_grpo_policy_probs(const WuBuGrpoPolicy *p, size_t prompt, double *probs
 double wubu_grpo_expected_reward(const WuBuGrpoPolicy *p,
                                  const WuBuRlPrompt *prompts, size_t n_prompts,
                                  const WuBuRewardCfg *reward_cfg) {
-    if (!p || !prompts || !reward_cfg || n_prompts == 0 ||
-        n_prompts != p->cfg.n_prompts) return -1.0;
+    if (!p || !prompts || !reward_cfg || n_prompts == 0) return -1.0;
+    if (reward_cfg->n_values != p->cfg.n_values) return -1.0;
+    if (p->cfg.n_features == 0 && n_prompts != p->cfg.n_prompts) return -1.0;
+    size_t F = p->cfg.n_features;
     double *probs = (double *)calloc(p->n_actions, sizeof(double));
-    if (!probs) return -1.0;
+    double *logits = (double *)calloc(p->n_actions, sizeof(double));
+    double *feat = (F > 0) ? (double *)calloc(F, sizeof(double)) : NULL;
+    if (!probs || !logits || (F > 0 && !feat)) {
+        free(probs); free(logits); free(feat);
+        return -1.0;
+    }
     double sum = 0.0;
     for (size_t q = 0; q < n_prompts; ++q) {
-        if (wubu_grpo_policy_probs(p, q, probs) != 0) {
-            free(probs);
+        int prc;
+        if (F > 0) {
+            if (wubu_grpo_prompt_features(&prompts[q], p->cfg.n_values, feat) != 0) {
+                free(probs); free(logits); free(feat);
+                return -1.0;
+            }
+            prc = grpo_feature_probs(p, feat, logits, probs);
+        } else {
+            prc = wubu_grpo_policy_probs(p, q, probs);
+        }
+        if (prc != 0) {
+            free(probs); free(logits); free(feat);
             return -1.0;
         }
         double er = 0.0;
         for (size_t a = 0; a < p->n_actions; ++a) {
             WuBuRewardBreakdown bd;
             if (wubu_reward_oracle(reward_cfg, &prompts[q], a, &bd) != 0) {
-                free(probs);
+                free(probs); free(logits); free(feat);
                 return -1.0;
             }
             er += probs[a] * bd.total;
@@ -935,6 +1192,8 @@ double wubu_grpo_expected_reward(const WuBuGrpoPolicy *p,
         sum += er;
     }
     free(probs);
+    free(logits);
+    free(feat);
     return sum / (double)n_prompts;
 }
 
@@ -947,8 +1206,13 @@ double wubu_grpo_policy_max_bn2(const WuBuGrpoPolicy *p) {
 
 int wubu_grpo_policy_all_finite(const WuBuGrpoPolicy *p) {
     if (!p || !p->state || !p->action) return 0;
-    return wubu_flex_all_finite(p->state, p->cfg.n_prompts * p->cfg.d_state) &&
-           wubu_flex_all_finite(p->action, p->n_actions * p->cfg.d_state);
+    int ok = wubu_flex_all_finite(p->state, p->cfg.n_prompts * p->cfg.d_state) &&
+             wubu_flex_all_finite(p->action, p->n_actions * p->cfg.d_state);
+    if (ok && p->feature_w && p->cfg.n_features > 0) {
+        ok = wubu_flex_all_finite(p->feature_w,
+                                  p->n_actions * p->cfg.n_features);
+    }
+    return ok;
 }
 
 double wubu_ppo_clipped_surrogate(double ratio, double advantage, double clip_eps) {
@@ -1017,6 +1281,13 @@ static void grpo_project_policy(WuBuGrpoPolicy *p, double max_norm_sq) {
         wubu_flex_ball_project(p->cfg.c, p->action + a * p->cfg.d_state,
                                p->cfg.d_state, max_norm_sq);
     }
+    if (p->feature_w && p->cfg.n_features > 0) {
+        size_t nf = p->n_actions * p->cfg.n_features;
+        double ns = wubu_flex_norm_sq(p->feature_w, nf);
+        if (!isfinite(ns) || ns > 1e12) {
+            for (size_t i = 0; i < nf; ++i) p->feature_w[i] = 0.0;
+        }
+    }
 }
 
 /* Sample one action from a categorical distribution using the policy RNG. */
@@ -1044,6 +1315,7 @@ int wubu_grpo_update(WuBuGrpoPolicy *policy,
     size_t P = n_prompts;
     size_t A = policy->n_actions;
     size_t d = policy->cfg.d_state;
+    size_t F = policy->cfg.n_features;
     size_t epochs = stage_cfg->ppo_epochs > 0 ? stage_cfg->ppo_epochs : 1;
     int use_ref = ref_state && ref_action;
     if ((ref_state == NULL) != (ref_action == NULL)) return -1;
@@ -1051,6 +1323,7 @@ int wubu_grpo_update(WuBuGrpoPolicy *policy,
     int rc = -1;
     double *probs = NULL, *logits = NULL, *logp = NULL;
     double *dlogits = NULL, *dstate = NULL, *daction = NULL;
+    double *dfeature = NULL, *feat_buf = NULL;
     double *logp_ref = NULL;
     size_t *sampled = NULL;
     double *rewards = NULL, *adv = NULL, *old_logp = NULL;
@@ -1061,12 +1334,17 @@ int wubu_grpo_update(WuBuGrpoPolicy *policy,
     dlogits  = (double *)calloc(A, sizeof(double));
     dstate   = (double *)calloc(P * d, sizeof(double));
     daction  = (double *)calloc(A * d, sizeof(double));
+    if (F > 0) {
+        dfeature = (double *)calloc(A * F, sizeof(double));
+        feat_buf = (double *)calloc(F, sizeof(double));
+    }
     sampled  = (size_t *)calloc(P * G, sizeof(size_t));
     rewards  = (double *)calloc(P * G, sizeof(double));
     adv      = (double *)calloc(P * G, sizeof(double));
     old_logp = (double *)calloc(P * G, sizeof(double));
     if (use_ref) logp_ref = (double *)calloc(P * A, sizeof(double));
     if (!probs || !logits || !logp || !dlogits || !dstate || !daction ||
+        (F > 0 && (!dfeature || !feat_buf)) ||
         !sampled || !rewards || !adv || !old_logp ||
         (use_ref && !logp_ref)) {
         goto cleanup;
@@ -1090,7 +1368,9 @@ int wubu_grpo_update(WuBuGrpoPolicy *policy,
     /* Sampling phase: group rollouts + group-relative advantages. */
     double reward_sum = 0.0;
     for (size_t q = 0; q < P; ++q) {
-        if (grpo_logits_probs(policy, q, logits, probs) != 0) goto cleanup;
+        if (grpo_prompt_probs(policy, prompts, q, feat_buf, logits, probs) != 0) {
+            goto cleanup;
+        }
         for (size_t a = 0; a < A; ++a) {
             logp[a] = log(probs[a] > 1e-300 ? probs[a] : 1e-300);
         }
@@ -1118,12 +1398,15 @@ int wubu_grpo_update(WuBuGrpoPolicy *policy,
     for (size_t ep = 0; ep < epochs; ++ep) {
         memset(dstate, 0, P * d * sizeof(double));
         memset(daction, 0, A * d * sizeof(double));
+        if (dfeature) memset(dfeature, 0, A * F * sizeof(double));
         double ep_loss = 0.0;
         double ep_kl = 0.0;
         size_t clip_count = 0;
 
         for (size_t q = 0; q < P; ++q) {
-            if (grpo_logits_probs(policy, q, logits, probs) != 0) goto cleanup;
+            if (grpo_prompt_probs(policy, prompts, q, feat_buf, logits, probs) != 0) {
+                goto cleanup;
+            }
             for (size_t a = 0; a < A; ++a) {
                 logp[a] = log(probs[a] > 1e-300 ? probs[a] : 1e-300);
             }
@@ -1165,16 +1448,25 @@ int wubu_grpo_update(WuBuGrpoPolicy *policy,
             }
             ep_loss += prompt_surr + stage_cfg->kl_coef * kl_q;
 
-            const double *s = policy->state + q * d;
-            double *ds = dstate + q * d;
-            for (size_t m = 0; m < A; ++m) {
-                double dz = dlogits[m];
-                if (dz == 0.0) continue;
-                const double *e = policy->action + m * d;
-                double *de = daction + m * d;
-                for (size_t j = 0; j < d; ++j) {
-                    ds[j] += policy->cfg.logit_scale * dz * e[j];
-                    de[j] += policy->cfg.logit_scale * dz * s[j];
+            if (F > 0) {
+                for (size_t m = 0; m < A; ++m) {
+                    double dz = policy->cfg.logit_scale * dlogits[m];
+                    if (dz == 0.0) continue;
+                    double *dw = dfeature + m * F;
+                    for (size_t k = 0; k < F; ++k) dw[k] += dz * feat_buf[k];
+                }
+            } else {
+                const double *s = policy->state + q * d;
+                double *ds = dstate + q * d;
+                for (size_t m = 0; m < A; ++m) {
+                    double dz = dlogits[m];
+                    if (dz == 0.0) continue;
+                    const double *e = policy->action + m * d;
+                    double *de = daction + m * d;
+                    for (size_t j = 0; j < d; ++j) {
+                        ds[j] += policy->cfg.logit_scale * dz * e[j];
+                        de[j] += policy->cfg.logit_scale * dz * s[j];
+                    }
                 }
             }
         }
@@ -1183,16 +1475,28 @@ int wubu_grpo_update(WuBuGrpoPolicy *policy,
         double ep_clip = (P * G > 0)
                        ? (double)clip_count / (double)(P * G) : 0.0;
 
-        double gnorm_sq = wubu_flex_norm_sq(dstate, P * d)
-                        + wubu_flex_norm_sq(daction, A * d);
+        double gnorm_sq;
+        if (F > 0) {
+            gnorm_sq = wubu_flex_norm_sq(dfeature, A * F)
+                     + wubu_flex_norm_sq(daction, A * d);
+        } else {
+            gnorm_sq = wubu_flex_norm_sq(dstate, P * d)
+                     + wubu_flex_norm_sq(daction, A * d);
+        }
         double gnorm = sqrt(gnorm_sq);
         double gscale = 1.0;
         if (stage_cfg->grad_clip > 0.0 && gnorm > stage_cfg->grad_clip) {
             gscale = stage_cfg->grad_clip / gnorm;
         }
         double step = stage_cfg->lr * gscale;
-        for (size_t i = 0; i < P * d; ++i) policy->state[i] -= step * dstate[i];
-        for (size_t i = 0; i < A * d; ++i) policy->action[i] -= step * daction[i];
+        if (F > 0) {
+            for (size_t i = 0; i < A * F; ++i) {
+                policy->feature_w[i] -= step * dfeature[i];
+            }
+        } else {
+            for (size_t i = 0; i < P * d; ++i) policy->state[i] -= step * dstate[i];
+            for (size_t i = 0; i < A * d; ++i) policy->action[i] -= step * daction[i];
+        }
         grpo_project_policy(policy, stage_cfg->max_norm_sq);
 
         stat_loss += ep_loss;
@@ -1218,7 +1522,7 @@ int wubu_grpo_update(WuBuGrpoPolicy *policy,
 
 cleanup:
     free(probs); free(logits); free(logp); free(dlogits);
-    free(dstate); free(daction); free(logp_ref);
+    free(dstate); free(daction); free(dfeature); free(feat_buf); free(logp_ref);
     free(sampled); free(rewards); free(adv); free(old_logp);
     if (rc == 0 && stats && !stats->finite) rc = -1;
     return rc;
@@ -1265,46 +1569,73 @@ int wubu_grpo_cold_start(WuBuGrpoPolicy *policy,
                          const WuBuRlPrompt *prompts, const uint32_t *targets,
                          size_t n_prompts, double lr, size_t steps,
                          double max_norm_sq) {
-    (void)prompts;
-    if (!policy || !targets || n_prompts != policy->cfg.n_prompts || steps == 0) return -1;
+    if (!policy || !targets || !prompts || n_prompts != policy->cfg.n_prompts ||
+        steps == 0) return -1;
     size_t P = n_prompts;
     size_t A = policy->n_actions;
     size_t d = policy->cfg.d_state;
+    size_t F = policy->cfg.n_features;
     double *probs = (double *)calloc(A, sizeof(double));
     double *logits = (double *)calloc(A, sizeof(double));
     double *dstate = (double *)calloc(P * d, sizeof(double));
     double *daction = (double *)calloc(A * d, sizeof(double));
-    if (!probs || !logits || !dstate || !daction) {
+    double *dfeature = (F > 0) ? (double *)calloc(A * F, sizeof(double)) : NULL;
+    double *feat_buf = (F > 0) ? (double *)calloc(F, sizeof(double)) : NULL;
+    if (!probs || !logits || !dstate || !daction ||
+        (F > 0 && (!dfeature || !feat_buf))) {
         free(probs); free(logits); free(dstate); free(daction);
+        free(dfeature); free(feat_buf);
         return -1;
     }
     int rc = 0;
     for (size_t step = 0; step < steps; ++step) {
+        if (F > 0) memset(dfeature, 0, A * F * sizeof(double));
         memset(dstate, 0, P * d * sizeof(double));
         memset(daction, 0, A * d * sizeof(double));
         for (size_t q = 0; q < P; ++q) {
             if (targets[q] >= A) { rc = -1; break; }
-            if (grpo_logits_probs(policy, q, logits, probs) != 0) { rc = -1; break; }
-            double *ds = dstate + q * d;
-            const double *s = policy->state + q * d;
+            if (grpo_prompt_probs(policy, prompts, q, feat_buf, logits, probs) != 0) {
+                rc = -1;
+                break;
+            }
             double invP = 1.0 / (double)P;
-            for (size_t m = 0; m < A; ++m) {
-                double dz = (probs[m] - (m == (size_t)targets[q] ? 1.0 : 0.0)) * invP;
-                const double *e = policy->action + m * d;
-                double *de = daction + m * d;
-                for (size_t j = 0; j < d; ++j) {
-                    ds[j] += policy->cfg.logit_scale * dz * e[j];
-                    de[j] += policy->cfg.logit_scale * dz * s[j];
+            if (F > 0) {
+                for (size_t m = 0; m < A; ++m) {
+                    double dz = policy->cfg.logit_scale
+                              * (probs[m] - (m == (size_t)targets[q] ? 1.0 : 0.0))
+                              * invP;
+                    if (dz == 0.0) continue;
+                    double *dw = dfeature + m * F;
+                    for (size_t k = 0; k < F; ++k) dw[k] += dz * feat_buf[k];
+                }
+            } else {
+                double *ds = dstate + q * d;
+                const double *s = policy->state + q * d;
+                for (size_t m = 0; m < A; ++m) {
+                    double dz = (probs[m] - (m == (size_t)targets[q] ? 1.0 : 0.0)) * invP;
+                    const double *e = policy->action + m * d;
+                    double *de = daction + m * d;
+                    for (size_t j = 0; j < d; ++j) {
+                        ds[j] += policy->cfg.logit_scale * dz * e[j];
+                        de[j] += policy->cfg.logit_scale * dz * s[j];
+                    }
                 }
             }
         }
         if (rc != 0) break;
-        for (size_t i = 0; i < P * d; ++i) policy->state[i] -= lr * dstate[i];
-        for (size_t i = 0; i < A * d; ++i) policy->action[i] -= lr * daction[i];
+        if (F > 0) {
+            for (size_t i = 0; i < A * F; ++i) {
+                policy->feature_w[i] -= lr * dfeature[i];
+            }
+        } else {
+            for (size_t i = 0; i < P * d; ++i) policy->state[i] -= lr * dstate[i];
+            for (size_t i = 0; i < A * d; ++i) policy->action[i] -= lr * daction[i];
+        }
         grpo_project_policy(policy, max_norm_sq);
         if (!wubu_grpo_policy_all_finite(policy)) { rc = -1; break; }
     }
     free(probs); free(logits); free(dstate); free(daction);
+    free(dfeature); free(feat_buf);
     return rc;
 }
 

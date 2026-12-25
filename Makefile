@@ -32,11 +32,13 @@ DEPS := $(OBJ_STD:.o=.d) $(OBJ_FAST:.o=.d) $(OBJ_SAN:.o=.d) \
         obj/std/src/wubu_main.d obj/fast/src/wubu_main.d \
         obj/std/tests/test_wubu_pretrain.d obj/san/tests/test_wubu_pretrain.d \
         obj/std/tests/test_kvfs_pager.d obj/san/tests/test_kvfs_pager.d \
-        obj/std/tests/test_plato_absorb.d obj/san/tests/test_plato_absorb.d
+        obj/std/tests/test_plato_absorb.d obj/san/tests/test_plato_absorb.d \
+        obj/std/src/wubu_flex_train.d obj/san/src/wubu_flex_train.d \
+        obj/std/tests/test_flex_train.d obj/san/tests/test_flex_train.d
 
-.PHONY: all fast wubu-model wubu-fast stream test san tsan eval-regress demo bench data corpus clean
+.PHONY: all fast wubu-model wubu-fast stream test test-all san san-all tsan eval-regress demo bench data corpus clean
 
-all: wubu_pretrain wubu test_wubu_pretrain
+all: wubu_pretrain wubu test_wubu_pretrain test_flex_train
 
 obj/std/%.o: %.c
 	@mkdir -p $(dir $@)
@@ -86,10 +88,16 @@ test_kvfs_pager: obj/std/src/wubu_kvfs_pager.o obj/std/tests/test_kvfs_pager.o
 test_plato_absorb: $(OBJ_STD) obj/std/tests/test_plato_absorb.o
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
-test: test_wubu_pretrain test_kvfs_pager test_plato_absorb
+test_flex_train: obj/std/src/wubu_flex_train.o obj/std/tests/test_flex_train.o
+	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
+
+test: test_wubu_pretrain test_kvfs_pager test_plato_absorb test_flex_train
 	./test_wubu_pretrain
 	./test_kvfs_pager
 	./test_plato_absorb
+	./test_flex_train
+
+test-all: test
 
 test_wubu_pretrain_san: $(OBJ_SAN) obj/san/tests/test_wubu_pretrain.o
 	$(CC) $(SANFLG) $^ -o $@ $(LDFLAGS)
@@ -100,10 +108,16 @@ test_kvfs_pager_san: obj/san/src/wubu_kvfs_pager.o obj/san/tests/test_kvfs_pager
 test_plato_absorb_san: $(OBJ_SAN) obj/san/tests/test_plato_absorb.o
 	$(CC) $(SANFLG) $^ -o $@ $(LDFLAGS)
 
-san: test_wubu_pretrain_san test_kvfs_pager_san test_plato_absorb_san
+test_flex_train_san: obj/san/src/wubu_flex_train.o obj/san/tests/test_flex_train.o
+	$(CC) $(SANFLG) $^ -o $@ $(LDFLAGS)
+
+san: test_wubu_pretrain_san test_kvfs_pager_san test_plato_absorb_san test_flex_train_san
 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./test_wubu_pretrain_san
 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./test_kvfs_pager_san
 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./test_plato_absorb_san
+	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./test_flex_train_san
+
+san-all: san
 
 test_wubu_pretrain_tsan: $(OBJ_TSAN) obj/tsan/tests/test_wubu_pretrain.o
 	$(CC) $(TSANFLG) $^ -o $@ $(LDFLAGS)
@@ -128,6 +142,6 @@ bench: wubu_pretrain_fast
 	./wubu_pretrain_fast --bench
 
 clean:
-	rm -rf obj src/*.o tests/*.o wubu_pretrain wubu_pretrain_fast wubu wubu_fast test_wubu_pretrain test_wubu_pretrain_san test_wubu_pretrain_tsan test_kvfs_pager test_kvfs_pager_san test_plato_absorb test_plato_absorb_san *.ckpt
+	rm -rf obj src/*.o tests/*.o wubu_pretrain wubu_pretrain_fast wubu wubu_fast test_wubu_pretrain test_wubu_pretrain_san test_wubu_pretrain_tsan test_kvfs_pager test_kvfs_pager_san test_plato_absorb test_plato_absorb_san test_flex_train test_flex_train_san *.ckpt
 
 -include $(DEPS)

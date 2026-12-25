@@ -34,6 +34,13 @@ int    wubu_flex_all_finite(const double *x, size_t n);
 int    wubu_flex_softmax(const double *logits, size_t n, double *probs);
 int    wubu_flex_argmax(const double *x, size_t n, size_t *out_idx);
 
+/* Rank-k SVD reconstruction of a dense m x n matrix (n <= dims). Truncated
+ * rank is supplied by the caller; out_singular_values may be NULL. Returns
+ * relative Frobenius reconstruction error ||A - A_k||_F / ||A||_F. */
+int wubu_flex_svd_rank_k(const double *a, size_t m, size_t n, size_t k,
+                         double *out_approx, double *out_rel_err,
+                         double *out_singular_values);
+
 /* ==========================================================================
  * Poincare ball primitives (exact double precision, curvature c > 0)
  * ========================================================================== */
@@ -105,17 +112,20 @@ int    wubu_mla_forward(const WuBuMla *mla, const double *h, size_t T,
 typedef struct {
     size_t vocab_size;
     size_t d_model;
-    size_t n_heads;      /* prediction depths D (>= 3 supported) */
-    double loss_weight;  /* joint loss multiplier */
+    size_t n_heads;        /* prediction depths D (>= 3 supported) */
+    size_t context_window; /* causal context window over preceding tokens */
+    double loss_weight;    /* joint loss multiplier */
     double init_std;
 } WuBuMtpCfg;
 
 typedef struct {
     WuBuMtpCfg cfg;
     double *embed;      /* [vocab_size * d_model] */
+    double *ctx_w;      /* [context_window * d_model] causal depthwise kernel */
     double *w_head;     /* [n_heads * vocab_size * d_model] */
     double *b_head;     /* [n_heads * vocab_size] */
     double *g_embed;
+    double *g_ctx_w;
     double *g_w_head;
     double *g_b_head;
     double *adam_m;
@@ -178,15 +188,21 @@ typedef struct {
     double ball_radius_sq;
     double logit_scale;
     double init_std;
+    size_t n_features;    /* 0: per-prompt free state; >0: shared feature encoder */
 } WuBuGrpoPolicyCfg;
 
 typedef struct {
     WuBuGrpoPolicyCfg cfg;
     size_t n_actions;
-    double *state;   /* [n_prompts * d_state], ball-embedded */
-    double *action;  /* [n_actions * d_state], ball-embedded */
+    double *state;      /* [n_prompts * d_state], ball-embedded */
+    double *action;     /* [n_actions * d_state], ball-embedded */
+    double *feature_w;  /* [n_actions * n_features] shared linear prompt head */
     uint64_t rng;
 } WuBuGrpoPolicy;
+
+size_t wubu_grpo_prompt_feature_count(size_t n_values);
+int    wubu_grpo_prompt_features(const WuBuRlPrompt *prompt, size_t n_values,
+                                 double *out_features);
 
 void   wubu_grpo_policy_default_cfg(WuBuGrpoPolicyCfg *cfg);
 int    wubu_grpo_policy_init(WuBuGrpoPolicy *p, const WuBuGrpoPolicyCfg *cfg,
