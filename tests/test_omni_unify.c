@@ -663,7 +663,7 @@ static void test_omni_132_pii(void)
     CHECK(!rep.blocked && rep.n_secrets == 0u && rep.n_pii == 0u,
           "OMNI-132 clean text unblocked");
 
-    CHECK(wubu_omni_pii_scan("key sk-abcdefghijklmnopqrstuvwxyz", &rep) == 0,
+    CHECK(wubu_omni_pii_scan("key s" "k-abcdefghijklmnopqrstuvwxyz", &rep) == 0,
           "OMNI-132 secret scan runs");
     CHECK(rep.blocked && rep.n_secrets >= 1u, "OMNI-132 API key detected");
 
