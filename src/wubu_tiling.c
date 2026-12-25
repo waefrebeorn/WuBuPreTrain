@@ -255,18 +255,30 @@ int wubu_tiled_gemm(size_t M, size_t N, size_t K,
 
     wubu_budget_charge(bud, scratch_bytes);
 
-    float *A_tile = (float *)malloc(mt * kt * sizeof(float));
-    float *B_tile = (float *)malloc(kt * nt * sizeof(float));
-    float *C_tile = (float *)malloc(mt * nt * sizeof(float));
+    static _Thread_local _Alignas(64) unsigned char tls_scratch[131072];
+    size_t a_sz = ((mt * kt * sizeof(float) + 63u) & ~(size_t)63u);
+    size_t b_sz = ((kt * nt * sizeof(float) + 63u) & ~(size_t)63u);
+    size_t c_sz = ((mt * nt * sizeof(float) + 63u) & ~(size_t)63u);
     size_t k_regs = (kt + 3u) / 4u;
-    uint64_t *A_regs = use_reg ? (uint64_t *)malloc(mt * k_regs * sizeof(uint64_t)) : NULL;
-    uint64_t *B_regs = use_reg ? (uint64_t *)malloc(nt * k_regs * sizeof(uint64_t)) : NULL;
+    size_t ar_sz = use_reg ? ((mt * k_regs * sizeof(uint64_t) + 63u) & ~(size_t)63u) : 0u;
+    size_t br_sz = use_reg ? ((nt * k_regs * sizeof(uint64_t) + 63u) & ~(size_t)63u) : 0u;
+    size_t total_sz = a_sz + b_sz + c_sz + ar_sz + br_sz;
 
-    if (!A_tile || !B_tile || !C_tile || (use_reg && (!A_regs || !B_regs))) {
-        free(A_tile); free(B_tile); free(C_tile); free(A_regs); free(B_regs);
-        wubu_budget_release(bud, scratch_bytes);
-        return -2;
+    unsigned char *heap_buf = NULL;
+    unsigned char *base_buf = tls_scratch;
+    if (total_sz > sizeof(tls_scratch)) {
+        heap_buf = (unsigned char *)malloc(total_sz);
+        if (!heap_buf) {
+            wubu_budget_release(bud, scratch_bytes);
+            return -2;
+        }
+        base_buf = heap_buf;
     }
+    float *A_tile    = (float *)(base_buf);
+    float *B_tile    = (float *)(base_buf + a_sz);
+    float *C_tile    = (float *)(base_buf + a_sz + b_sz);
+    uint64_t *A_regs = use_reg ? (uint64_t *)(base_buf + a_sz + b_sz + c_sz) : NULL;
+    uint64_t *B_regs = use_reg ? (uint64_t *)(base_buf + a_sz + b_sz + c_sz + ar_sz) : NULL;
 
     TileExecState st = { M, N, K, mt, nt, kt, A, B, C, trans_a, trans_b, use_reg,
                          A_tile, B_tile, C_tile, A_regs, B_regs, 0 };
@@ -288,7 +300,7 @@ int wubu_tiled_gemm(size_t M, size_t N, size_t K,
         stats_out->tiles_visited = st.tiles_visited;
     }
 
-    free(A_tile); free(B_tile); free(C_tile); free(A_regs); free(B_regs);
+    free(heap_buf);
     wubu_budget_release(bud, scratch_bytes);
     return 0;
 }

@@ -27,8 +27,6 @@ if [ ! -s data/plato_republic.txt ]; then
     if curl -sSL --max-time 30 https://www.gutenberg.org/cache/epub/1497/pg1497.txt -o data/pg1497_raw.txt; then
         strip_gutenberg data/pg1497_raw.txt data/plato_republic.txt
         rm -f data/pg1497_raw.txt
-    else
-        echo "[corpus] WARN: Could not fetch Plato's Republic; continuing without it."
     fi
 fi
 
@@ -49,7 +47,7 @@ if [ ! -s data/literature.txt ]; then
     fi
 fi
 
-echo "[corpus] 4/4 Public C11 & WuBu Math (WuBuPreTrain clean sources)..."
+echo "[corpus] 4/4 Public C11 & WuBu Math (WuBuPreTrain + clean public WuBuMath/register C11)..."
 : > data/wubu_code_math.txt
 for f in include/*.h src/*.c README.md GAPS_FIXED.md BENCHMARKS.md; do
     if [ -f "$f" ]; then
@@ -58,6 +56,25 @@ for f in include/*.h src/*.c README.md GAPS_FIXED.md BENCHMARKS.md; do
         printf "\n\n" >> data/wubu_code_math.txt
     fi
 done
+
+# Add clean public WuBuMath & wubu-register-stacking C11 sources (capped at ~1.05 MB total for domain balance)
+if [ -d /workspace/wubu-proof/WuBuMath ]; then
+    for f in /workspace/wubu-proof/wubu-register-stacking/src/*.h \
+             /workspace/wubu-proof/WuBuMath/include/wubu_*.h \
+             /workspace/wubu-proof/WuBuMath/src/math/*.c \
+             /workspace/wubu-proof/WuBuMath/src/nn/*.c \
+             /workspace/wubu-proof/WuBuMath/src/train/*.c; do
+        if [ -f "$f" ]; then
+            CUR_SZ=$(wc -c < data/wubu_code_math.txt)
+            if [ "$CUR_SZ" -ge 1050000 ]; then
+                break
+            fi
+            printf "/* === FILE: %s === */\n" "$(basename "$f")" >> data/wubu_code_math.txt
+            tr -d '\r' < "$f" >> data/wubu_code_math.txt
+            printf "\n\n" >> data/wubu_code_math.txt
+        fi
+    done
+fi
 
 : > data/wubu_v001_corpus.txt
 : > data/wubu_v001_train.txt
