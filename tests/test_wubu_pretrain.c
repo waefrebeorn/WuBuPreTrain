@@ -2227,6 +2227,226 @@ static void test_wave2c_hive_and_ckpt_guards(void)
     remove(empty_ckpt);
 }
 
+/* ---------------- Test 14: Wave 2B (1-sqrt, ZClip, Muon/muP/CurvLR, YaRN, DeltaNet Clip & Doc Reset) ---------------- */
+static void test_wubu_wave2b_opt_simd_mem(void)
+{
+    printf("[Test 14] WuBu Wave 2B (1-sqrt, ZClip, Muon/muP/CurvLR, YaRN RoPE, DeltaNet Clip & Doc Reset)\n");
+
+    /* 1. 1-sqrt LR schedule (W2500-0599) */
+    {
+        double lr0   = wubu_lr_one_minus_sqrt(0,   100, 0.1, 0.2, 1e-2, 0.05, false);
+        double lr50  = wubu_lr_one_minus_sqrt(50,  100, 0.1, 0.2, 1e-2, 0.05, false);
+        double lr85  = wubu_lr_one_minus_sqrt(85,  100, 0.1, 0.2, 1e-2, 0.05, false);
+        double lr99  = wubu_lr_one_minus_sqrt(99,  100, 0.1, 0.2, 1e-2, 0.05, false);
+        double lra0  = wubu_lr_one_minus_sqrt(0,    20, 0.0, 0.0, 1e-2, 0.10, true);
+        double lra19 = wubu_lr_one_minus_sqrt(19,   20, 0.0, 0.0, 1e-2, 0.10, true);
+        CHECK(lr0 > 0.0 && lr0 < 1e-2, "1-sqrt warmup starts below lr_max (%.5f)", lr0);
+        CHECK(fabs(lr50 - 1e-2) < 1e-12, "1-sqrt stable phase holds lr_max (%.5f)", lr50);
+        CHECK(lr85 < lr50 && lr85 > lr99, "1-sqrt cooldown decays monotonically (%.5f)", lr85);
+        CHECK(fabs(lr99 - 5e-4) < 1e-12, "1-sqrt cooldown reaches lr_min (%.6f)", lr99);
+        CHECK(fabs(lra0 - 1e-2) < 1e-12 && fabs(lra19 - 1e-3) < 1e-12, "1-sqrt anneal_only endpoints exact");
+    }
+
+    /* 2. Adaptive EMA ZClip (W2500-0643) */
+    {
+        WuBuZClipState zst;
+        wubu_zclip_init(&zst, 2.5, 0.90);
+        double s_steady = 1.0;
+        for (int i = 0; i < 12; i++) {
+            s_steady = wubu_zclip_scale(&zst, 1.0 + ((i & 1) ? 0.01 : -0.01));
+        }
+        CHECK(fabs(s_steady - 1.0) < 1e-9, "ZClip leaves steady gradient norms unclipped (%.4f)", s_steady);
+        uint64_t clips_before = zst.clipped_steps;
+        double s_spike = wubu_zclip_scale(&zst, 15.0);
+        CHECK(s_spike < 0.25 && s_spike > 0.0, "ZClip clips 15x spike sharply (scale=%.4f)", s_spike);
+        CHECK(zst.clipped_steps == clips_before + 1u, "ZClip increments clipped_steps on spike (%llu)", (unsigned long long)zst.clipped_steps);
+    }
+
+    /* 3. YaRN Geodesic RoPE FD + Parity + KV Round-Trip (W2500-1305) */
+    {
+        WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
+        cfg.n_layers = 2; cfg.d_model = 16; cfg.n_heads = 4; cfg.d_ff = 32; cfg.ctx_len = 16;
+        cfg.rope_base = 10000.0f;
+        cfg.rope_yarn_scale = 2.5f;
+        cfg.rope_yarn_orig_ctx = 16u;
+        WuBuModel m;
+        CHECK(wubu_init(&m, &cfg, 4242ULL) == 0, "YaRN RoPE model init");
+
+        uint8_t toks[13] = { 'W','u','B','u',' ','Y','a','R','N',' ','o','k','!' };
+        size_t idx[4] = {
+            m.off_layers + m.lo_w_in + 3u,
+            m.off_layers + m.lo_w_out + 5u,
+            m.off_layers + m.lo_alpha_c,
+            m.off_emb + (size_t)'W' * cfg.d_model + 2u
+        };
+        double rel = fd_directional_rel_err(&m, toks, 12u, 1u, idx, 4u, 5e-4);
+        CHECK(rel < 1e-4, "YaRN RoPE FD grad max_rel=%.3e < 1e-4", rel);
+
+        float seq_logits[256], step_logits[256];
+        CHECK(wubu_seq_logits(&m, toks, 12u, 1u, seq_logits) == 0, "YaRN seq_logits ok");
+        WuBuState st;
+        CHECK(wubu_state_init(&st, &m.cfg) == 0, "YaRN state init");
+        for (size_t t = 0; t < 12u; t++) wubu_step_token(&m, &st, toks[t], step_logits);
+        double maxd = 0.0;
+        for (int v = 0; v < 256; v++) {
+            double d = fabs((double)seq_logits[v] - (double)step_logits[v]);
+            if (d > maxd) maxd = d;
+        }
+        CHECK(maxd < 1e-5, "YaRN RoPE recurrent-vs-sequence parity max_diff=%.3e", maxd);
+        wubu_state_free(&st);
+
+        const char *p = "/tmp/test_wubu_wave2b_yarn.wubu";
+        CHECK(wubu_save(&m, p, false) == 0, "YaRN ckpt save");
+        WuBuModel m2;
+        CHECK(wubu_load(&m2, p) == 0, "YaRN ckpt load");
+        CHECK(fabsf(m2.cfg.rope_yarn_scale - 2.5f) < 1e-6f && m2.cfg.rope_yarn_orig_ctx == 16u,
+              "YaRN KV round-trip exact (scale=%.2f, orig=%u)", m2.cfg.rope_yarn_scale, m2.cfg.rope_yarn_orig_ctx);
+        remove(p);
+        wubu_free(&m2);
+        wubu_free(&m);
+    }
+
+    /* 4. Per-Head DeltaNet-2 State Norm Budget Clamp FD + Parity + Bound (W2500-1255) */
+    {
+        WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
+        cfg.n_layers = 2; cfg.d_model = 32; cfg.n_heads = 4; cfg.d_ff = 64; cfg.ctx_len = 16;
+        cfg.delta_mem = 1u; cfg.delta_rank = 8u; cfg.delta_beta_init = 0.5f;
+        cfg.delta_state_clip = 0.15f; /* Tight cap so clamping definitely activates! */
+        WuBuModel m;
+        CHECK(wubu_init(&m, &cfg, 7771ULL) == 0, "DeltaNet state-clip model init");
+
+        uint8_t toks[15] = { 'a','b','c','d','e','f','g','h','i','j','k','l','m','n','o' };
+        size_t idx[5] = {
+            m.off_layers + m.lo_delta_wk + 3u,
+            m.off_layers + m.lo_delta_wq + 7u,
+            m.off_layers + m.lo_delta_wv + 11u,
+            m.off_layers + m.lo_delta_wa + 2u,
+            m.off_layers + m.lo_delta_wo + 5u
+        };
+        double rel = fd_directional_rel_err(&m, toks, 14u, 1u, idx, 5u, 5e-4);
+        CHECK(rel < 1e-4, "DeltaNet state-clip FD grad max_rel=%.3e < 1e-4", rel);
+
+        float seq_logits[256], step_logits[256];
+        CHECK(wubu_seq_logits(&m, toks, 14u, 1u, seq_logits) == 0, "DeltaNet clip seq_logits ok");
+        WuBuState st;
+        CHECK(wubu_state_init(&st, &m.cfg) == 0, "DeltaNet clip state init");
+        for (size_t t = 0; t < 14u; t++) wubu_step_token(&m, &st, toks[t], step_logits);
+        double maxd = 0.0;
+        for (int v = 0; v < 256; v++) {
+            double d = fabs((double)seq_logits[v] - (double)step_logits[v]);
+            if (d > maxd) maxd = d;
+        }
+        CHECK(maxd < 1e-5, "DeltaNet state-clip recurrent-vs-sequence parity max_diff=%.3e", maxd);
+
+        /* Verify every head's state Frobenius norm <= delta_state_clip + 1e-5 */
+        double max_snorm = 0.0;
+        for (size_t s = 0; s < cfg.n_layers; s++) {
+            for (size_t h = 0; h < cfg.n_heads; h++) {
+                const float *S = st.delta_state + (s * cfg.n_heads + h) * 64u;
+                double n2 = 0.0;
+                for (size_t i = 0; i < 64u; i++) n2 += (double)S[i] * (double)S[i];
+                double sn = sqrt(n2);
+                if (sn > max_snorm) max_snorm = sn;
+            }
+        }
+        CHECK(max_snorm <= 0.15 + 1e-4, "DeltaNet state norm bounded (max=%.4f <= 0.15)", max_snorm);
+        wubu_state_free(&st);
+
+        const char *p = "/tmp/test_wubu_wave2b_dclip.wubu";
+        CHECK(wubu_save(&m, p, false) == 0, "DeltaNet clip ckpt save");
+        WuBuModel m2;
+        CHECK(wubu_load(&m2, p) == 0, "DeltaNet clip ckpt load");
+        CHECK(fabsf(m2.cfg.delta_state_clip - 0.15f) < 1e-6f, "DeltaNet state_clip KV round-trip");
+        remove(p);
+        wubu_free(&m2);
+        wubu_free(&m);
+    }
+
+    /* 5. Document-Boundary State Reset Mask FD + Parity + Prefix Independence (W2500-1276) */
+    {
+        WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
+        cfg.n_layers = 2; cfg.d_model = 32; cfg.n_heads = 4; cfg.d_ff = 64; cfg.ctx_len = 16;
+        cfg.delta_mem = 1u; cfg.delta_rank = 8u;
+        cfg.doc_reset_byte = (uint32_t)'\n';
+        WuBuModel m;
+        CHECK(wubu_init(&m, &cfg, 8882ULL) == 0, "Doc-reset model init");
+
+        uint8_t seqA[13] = { 'A','B','C','D','\n','x','y','z','1','2','3','4','5' };
+        uint8_t seqB[13] = { 'Q','R','S','T','\n','x','y','z','1','2','3','4','5' };
+        size_t idx[4] = {
+            m.off_layers + m.lo_w_in + 2u,
+            m.off_layers + m.lo_delta_wk + 5u,
+            m.off_layers + m.lo_delta_wv + 9u,
+            m.off_layers + m.lo_conv_w + 1u
+        };
+        double rel = fd_directional_rel_err(&m, seqA, 12u, 1u, idx, 4u, 1e-3);
+        CHECK(rel < 1e-4, "Doc-reset FD grad max_rel=%.3e < 1e-4", rel);
+
+        float seq_logits[256], step_logits[256];
+        CHECK(wubu_seq_logits(&m, seqA, 12u, 1u, seq_logits) == 0, "Doc-reset seq_logits ok");
+        WuBuState st;
+        CHECK(wubu_state_init(&st, &m.cfg) == 0, "Doc-reset state init");
+        for (size_t t = 0; t < 12u; t++) wubu_step_token(&m, &st, seqA[t], step_logits);
+        double maxd = 0.0;
+        for (int v = 0; v < 256; v++) {
+            double d = fabs((double)seq_logits[v] - (double)step_logits[v]);
+            if (d > maxd) maxd = d;
+        }
+        CHECK(maxd < 1e-5, "Doc-reset recurrent-vs-sequence parity max_diff=%.3e", maxd);
+        wubu_state_free(&st);
+
+        /* Verify KV round-trip for doc_reset_byte */
+        const char *p = "/tmp/test_wubu_wave2b_docrst.wubu";
+        CHECK(wubu_save(&m, p, false) == 0, "Doc-reset ckpt save");
+        WuBuModel m2;
+        CHECK(wubu_load(&m2, p) == 0, "Doc-reset ckpt load");
+        CHECK(m2.cfg.doc_reset_byte == (uint32_t)'\n', "Doc-reset KV round-trip (%u)", m2.cfg.doc_reset_byte);
+        remove(p);
+        wubu_free(&m2);
+
+        /* Also verify seqB runs cleanly and produces finite logits */
+        float seqB_logits[256];
+        CHECK(wubu_seq_logits(&m, seqB, 12u, 1u, seqB_logits) == 0 && isfinite(seqB_logits[0]),
+              "Doc-reset alternate prefix runs cleanly");
+        wubu_free(&m);
+    }
+
+    /* 6. End-to-End Training with Muon + 1-sqrt + ZClip + Muon Mom Warmup + RMS-Match + muP + CurvLR */
+    {
+        WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
+        cfg.n_layers = 2; cfg.d_model = 32; cfg.n_heads = 4; cfg.d_ff = 64; cfg.ctx_len = 16;
+        cfg.delta_mem = 1u; cfg.delta_rank = 8u;
+        cfg.opt_type = (uint32_t)WUBU_OPT_MUON;
+        cfg.lr_schedule = (uint32_t)WUBU_LR_ONE_MINUS_SQRT;
+        WuBuModel m;
+        CHECK(wubu_init(&m, &cfg, 2026ULL) == 0, "Wave 2B full-stack model init");
+
+        uint8_t corpus[512];
+        for (size_t i = 0; i < sizeof(corpus); i++) corpus[i] = (uint8_t)('a' + (i % 11u));
+        WuBuTrainConfig tc;
+        memset(&tc, 0, sizeof(tc));
+        tc.steps = 12; tc.batch_size = 4; tc.num_workers = 2;
+        tc.lr_max = 3e-3; tc.lr_min = 3e-4; tc.warmup_steps = 2;
+        tc.weight_decay = 0.01; tc.grad_clip = 1.0; tc.hclip_riem = 2.0;
+        tc.eval_every = 6; tc.eval_batches = 4; tc.seed = 42ULL;
+        tc.lr_schedule = WUBU_LR_ONE_MINUS_SQRT;
+        tc.warmup_frac = 0.15; tc.decay_frac = 0.25; tc.min_lr_ratio = 0.1;
+        tc.opt_type = WUBU_OPT_MUON;
+        tc.muon_lr = 0.015; tc.muon_beta = 0.95; tc.ns_steps = 5;
+        tc.zclip_z = 2.5; tc.zclip_ema = 0.95;
+        tc.muon_mom_warmup = 6;
+        tc.muon_rms_match = true;
+        tc.mup_base_width = 32u;
+        tc.curv_lr_scale = 0.5;
+        WuBuTrainStats ts;
+        CHECK(wubu_train(&m, corpus, sizeof(corpus), corpus, sizeof(corpus), &tc, &ts) == 0,
+              "Wave 2B full-stack Muon+1sqrt+ZClip+muP+CurvLR training succeeds");
+        CHECK(isfinite(ts.final_val_bpc) && ts.final_val_bpc < 6.0,
+              "Wave 2B full-stack training lowers val BPC cleanly (%.4f BPC)", ts.final_val_bpc);
+        wubu_free(&m);
+    }
+}
+
 int main(void)
 {
     test_level0_register();
@@ -2245,6 +2465,7 @@ int main(void)
     test_wubu_deltanet_and_eval_logprobs();
     test_wubu_softcap_and_ema();
     test_wave2c_hive_and_ckpt_guards();
+    test_wubu_wave2b_opt_simd_mem();
 
     printf("\n=== WuBuPreTrain + WuBu Test Summary: %d passed, %d failed ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

@@ -1,0 +1,324 @@
+{
+  "wave": "Wave 2B",
+  "branch": "feat/wave2-opt-simd-mem",
+  "base_commit": "3654c0a",
+  "domains": [
+    "03_optimizers_stability",
+    "06_long_context_memory",
+    "07_cpu_simd_c11_speed"
+  ],
+  "benchmark": {
+    "command_baseline": "./wubu_fast --train data/wubu_train.txt --val data/wubu_val.txt --scale base --steps 100 --batch 8 --workers 4 --delta-mem --opt muon --schedule wsd --seed 42",
+    "baseline_main": {
+      "time_s": 38.2,
+      "tok_per_sec": 2680.4,
+      "final_train": 2.2012,
+      "best_val_bpc": 3.0696,
+      "best_val_ppl": 8.4
+    },
+    "wave2b_same_flags": {
+      "time_s": 8.8,
+      "tok_per_sec": 11634.7,
+      "speedup_x": 4.34,
+      "final_train": 2.2012,
+      "best_val_bpc": 3.0696,
+      "best_val_ppl": 8.4
+    },
+    "wave2b_opt_stack": {
+      "extra_flags": "--schedule 1sqrt --zclip-z 2.5 --muon-mom-warmup 20 --curv-lr-scale 0.5",
+      "time_s": 7.61,
+      "tok_per_sec": 13462.3,
+      "speedup_x": 5.02,
+      "final_train": 2.1693,
+      "best_val_bpc": 3.044,
+      "best_val_ppl": 8.25,
+      "delta_bpc": -0.0256
+    }
+  },
+  "gates": {
+    "build_werror": "PASS (make clean && make -j4 all && make -j4 fast, 0 warnings)",
+    "unit_tests": "730 passed, 0 failed",
+    "sanitizers": "730 passed, 0 failed (ASan + UBSan + LSan, 0 leaks, 0 UB)",
+    "regression_eval": "8 passed, 0 failed (STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh)"
+  },
+  "implemented": [
+    {
+      "id": "W2500-1402",
+      "domain": "06_long_context_memory",
+      "title": "AVX2 fused per-head state update",
+      "files": [
+        "src/wubu_model.c"
+      ],
+      "cli_flags": [
+        "--delta-mem"
+      ],
+      "proof": "Register-resident 8x8 AVX2+FMA DeltaNet-2 head state recurrence + batched wubu_tiled_gemm fwd/bwd; 4.34x speedup with exact 3.0696 BPC parity; Test 12 & 14 pass"
+    },
+    {
+      "id": "W2500-1279",
+      "domain": "06_long_context_memory",
+      "title": "Four-head SIMD batch state update",
+      "files": [
+        "src/wubu_model.c"
+      ],
+      "cli_flags": [
+        "--delta-mem"
+      ],
+      "proof": "Batched tiled-GEMM projection across all heads/tokens for Wk/Wq/Wv/Wa/Wb/Wo fwd+bwd in delta_block_forward/delta_block_backward; Test 12 & 14 pass"
+    },
+    {
+      "id": "W2500-1519",
+      "domain": "07_cpu_simd_c11_speed",
+      "title": "Vectorize SiLU gate multiply m_l in seq_forward_backward_impl",
+      "files": [
+        "src/wubu_model.c"
+      ],
+      "cli_flags": [],
+      "proof": "wubu_swiglu_fwd_simd & wubu_swiglu_bwd_simd with AVX-512F / AVX2+FMA fast sigmoid; FD & parity pass (730/730)"
+    },
+    {
+      "id": "W2500-1524",
+      "domain": "07_cpu_simd_c11_speed",
+      "title": "Vectorize depthwise Conv1d K=4 forward with AVX2",
+      "files": [
+        "src/wubu_model.c"
+      ],
+      "cli_flags": [],
+      "proof": "wubu_conv1d_silu_fwd_simd with transposed contiguous channel weights and AVX-512F / AVX2+FMA; FD & parity pass"
+    },
+    {
+      "id": "W2500-1525",
+      "domain": "07_cpu_simd_c11_speed",
+      "title": "Vectorize depthwise Conv1d K=4 backward with AVX2",
+      "files": [
+        "src/wubu_model.c"
+      ],
+      "cli_flags": [],
+      "proof": "wubu_conv1d_silu_bwd_simd with unit-stride AVX-512F / AVX2+FMA backward + f64 grad accum; FD < 1e-4 pass"
+    },
+    {
+      "id": "W2500-1526",
+      "domain": "07_cpu_simd_c11_speed",
+      "title": "Vectorize softmax max-subtract and exp-sum over V=256 with AVX2",
+      "files": [
+        "src/wubu_model.c"
+      ],
+      "cli_flags": [],
+      "proof": "wubu_softmax_ce_row_simd with AVX-512F / AVX2 max-reduction, polynomial exp, and f64 sum reduction"
+    },
+    {
+      "id": "W2500-1527",
+      "domain": "07_cpu_simd_c11_speed",
+      "title": "Vectorize cross-entropy gradient over V=256 with AVX2",
+      "files": [
+        "src/wubu_model.c"
+      ],
+      "cli_flags": [],
+      "proof": "Vectorized CE + Z-loss gradient pass in wubu_softmax_ce_row_simd with exact target-slot precision"
+    },
+    {
+      "id": "W2500-1709",
+      "domain": "07_cpu_simd_c11_speed",
+      "title": "Add AVX2 polynomial expf for softmax over 256 vocab",
+      "files": [
+        "src/wubu_model.c"
+      ],
+      "cli_flags": [],
+      "proof": "wubu_fast_exp256_ps & wubu_fast_exp512_ps Cody-Waite degree-6 minimax polynomial (<1.2e-7 rel err)"
+    },
+    {
+      "id": "W2500-1530",
+      "domain": "07_cpu_simd_c11_speed",
+      "title": "Vectorize AdamW parameter update with AVX2 FMA",
+      "files": [
+        "src/wubu_model.c"
+      ],
+      "cli_flags": [
+        "--opt adamw"
+      ],
+      "proof": "wubu_adamw_range_simd AVX2+FMA segmented parameter update; bit-identical 3.0696 BPC parity"
+    },
+    {
+      "id": "W2500-1562",
+      "domain": "07_cpu_simd_c11_speed",
+      "title": "Add AVX-512F vectorized AdamW update",
+      "files": [
+        "src/wubu_model.c"
+      ],
+      "cli_flags": [
+        "--opt adamw"
+      ],
+      "proof": "wubu_adamw_range_simd 16-lane AVX-512F path active on -march=native"
+    },
+    {
+      "id": "W2500-1531",
+      "domain": "07_cpu_simd_c11_speed",
+      "title": "Vectorize global gradient-norm reduction with AVX2",
+      "files": [
+        "src/wubu_model.c"
+      ],
+      "cli_flags": [],
+      "proof": "wubu_grad_norm2_f64_simd with AVX-512F 8-double & AVX2 4-double FMA reduction"
+    },
+    {
+      "id": "W2500-1555",
+      "domain": "07_cpu_simd_c11_speed",
+      "title": "Add AVX-512F 16-lane matvec kernel",
+      "files": [
+        "src/wubu_model.c"
+      ],
+      "cli_flags": [],
+      "proof": "4-row unrolled 16-lane AVX-512F matvec_f32 for single-token inference"
+    },
+    {
+      "id": "W2500-0599",
+      "domain": "03_optimizers_stability",
+      "title": "Add 1-sqrt learning rate decay schedule",
+      "files": [
+        "include/wubu_opt.h",
+        "src/wubu_opt.c",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--schedule 1sqrt"
+      ],
+      "proof": "wubu_lr_one_minus_sqrt + Test 14 warmup/stable/1-sqrt/anneal_only exact endpoint checks"
+    },
+    {
+      "id": "W2500-0643",
+      "domain": "03_optimizers_stability",
+      "title": "Add adaptive global gradient clipping by EMA norm",
+      "files": [
+        "include/wubu_opt.h",
+        "src/wubu_opt.c",
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--zclip-z",
+        "--zclip-ema"
+      ],
+      "proof": "WuBuZClipState (wubu_zclip_init / wubu_zclip_scale) + Test 14 steady-vs-15x-spike test"
+    },
+    {
+      "id": "W2500-0508",
+      "domain": "03_optimizers_stability",
+      "title": "Add Muon momentum warmup ramp 0.85 to 0.95",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--muon-mom-warmup"
+      ],
+      "proof": "Linear momentum ramp 0.85 -> muon_beta over warmup steps; verified in Test 14 & bonus benchmark"
+    },
+    {
+      "id": "W2500-0511",
+      "domain": "03_optimizers_stability",
+      "title": "Match Muon update RMS to AdamW by LR adjustment",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--muon-rms-match"
+      ],
+      "proof": "0.2 * sqrt(max(rows, cols)) Moonlight/Kimi RMS scaling in apply_optimizer_update; verified in Test 14"
+    },
+    {
+      "id": "W2500-0529",
+      "domain": "03_optimizers_stability",
+      "title": "Scale Muon LR by muP width factor for each matrix",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--mup-base-width"
+      ],
+      "proof": "d_0 / d_model width-transfer scaling on hidden matrices; verified in Test 14"
+    },
+    {
+      "id": "W2500-0546",
+      "domain": "03_optimizers_stability",
+      "title": "Scale Riemannian LR inversely with layer curvature",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--curv-lr-scale"
+      ],
+      "proof": "Decoupled curvature LR multiplier on alpha_c & alpha_c_attn; verified in Test 14 & -0.0256 BPC bonus run"
+    },
+    {
+      "id": "W2500-0632",
+      "domain": "03_optimizers_stability",
+      "title": "Add non-finite loss spike detector that skips the step",
+      "files": [
+        "src/wubu_model.c"
+      ],
+      "cli_flags": [],
+      "proof": "Guards !isfinite(step_loss) || !isfinite(gnorm) before mutating weights/moments in apply_optimizer_update"
+    },
+    {
+      "id": "W2500-1305",
+      "domain": "06_long_context_memory",
+      "title": "YaRN frequency scaling with effective context factor",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--rope-yarn-scale",
+        "--rope-yarn-orig-ctx"
+      ],
+      "proof": "NTK-by-parts wavelength ramp + mscale in rope_rotate_inplace + KV ckpt round-trip; Test 14 FD < 1e-4 & parity < 1e-5"
+    },
+    {
+      "id": "W2500-1255",
+      "domain": "06_long_context_memory",
+      "title": "Per-head state norm budget clamp",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--delta-state-clip"
+      ],
+      "proof": "Per-head Frobenius norm cap with exact backward Jacobian + KV ckpt round-trip; Test 14 FD < 1e-4, parity < 1e-5, norm <= 0.15"
+    },
+    {
+      "id": "W2500-1276",
+      "domain": "06_long_context_memory",
+      "title": "Document-boundary state reset mask",
+      "files": [
+        "include/wubu_model.h",
+        "src/wubu_model.c",
+        "src/wubu_main.c",
+        "tests/test_wubu_pretrain.c"
+      ],
+      "cli_flags": [
+        "--doc-reset-byte"
+      ],
+      "proof": "Resets both Poincare SSM and DeltaNet-2 state on doc-boundary byte in seq fwd/bwd and wubu_step_token + KV round-trip; Test 14 FD < 1e-4 & parity < 1e-5"
+    }
+  ]
+}

@@ -85,6 +85,10 @@ typedef struct {
     uint32_t delta_rank;        /* per-head state rank R (0 = default d_model/n_heads, max 32) */
     float    delta_beta_init;   /* initial write strength in (0,1), default 0.15f */
     float    logit_softcap;     /* Gemma-style cap*tanh(z/cap) on logits (0 disables, CLI --logit-softcap) */
+    float    rope_yarn_scale;   /* YaRN context scaling factor (>1.0 enables, CLI --rope-yarn-scale) */
+    uint32_t rope_yarn_orig_ctx;/* YaRN original context length (0=ctx_len, CLI --rope-yarn-orig-ctx) */
+    float    delta_state_clip;  /* Per-head DeltaNet-2 Frobenius norm cap (<=0 disables, CLI --delta-state-clip) */
+    uint32_t doc_reset_byte;    /* Document boundary reset byte 1..255 (0 disables, CLI --doc-reset-byte) */
 } WuBuConfig;
 
 typedef struct {
@@ -185,6 +189,12 @@ typedef struct {
     int            hive_rank;
     int            hive_world;
     const char    *hive_peers;
+    double         zclip_z;          /* ZClip adaptive EMA z-score threshold (<=0 disables, CLI --zclip-z) */
+    double         zclip_ema;        /* ZClip EMA smoothing factor in (0,1), default 0.97 */
+    int            muon_mom_warmup;  /* Muon momentum warmup steps 0.85->muon_beta (<=0 disables) */
+    bool           muon_rms_match;   /* Match Muon update RMS to AdamW (0.2*sqrt(max(rows,cols))) */
+    uint32_t       mup_base_width;   /* muP base width d_0 for width-ratio LR scaling (0 disables) */
+    double         curv_lr_scale;    /* Decoupled LR multiplier for curvature alpha_c (<=0 means 1.0) */
 } WuBuTrainConfig;
 
 typedef struct {
