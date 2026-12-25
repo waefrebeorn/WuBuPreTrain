@@ -8,22 +8,22 @@
 - **Total Improvements**: **2500**
 - **By Impact**: high = **294**, med = **1052**, low = **1154**
 - **By Risk**: low = **1890**, med = **554**, high = **56**
-- **By Status**: implemented = **65**, verified = **0**, queued = **2435**
+- **By Status**: implemented = **164**, verified = **0**, queued = **2336**
 
 ## Breakdown by Domain
 
 | Domain | Total | High Impact | Low Risk | Implemented |
 |---|---:|---:|---:|---:|
-| `01_hyperbolic_architecture` | 250 | 13 | 166 | 3 |
-| `02_tiny_slm_pretraining` | 250 | 17 | 163 | 12 |
-| `03_optimizers_stability` | 250 | 31 | 183 | 13 |
-| `04_data_curriculum_replay` | 250 | 19 | 190 | 5 |
-| `05_byte_patch_mtp` | 250 | 8 | 179 | 3 |
-| `06_long_context_memory` | 250 | 29 | 179 | 5 |
-| `07_cpu_simd_c11_speed` | 250 | 39 | 216 | 11 |
-| `08_training_loop_hive` | 250 | 65 | 175 | 5 |
-| `09_checkpoints_modularity` | 250 | 31 | 203 | 2 |
-| `10_evals_hygiene_safety` | 250 | 42 | 236 | 6 |
+| `01_hyperbolic_architecture` | 250 | 13 | 166 | 11 |
+| `02_tiny_slm_pretraining` | 250 | 17 | 163 | 19 |
+| `03_optimizers_stability` | 250 | 31 | 183 | 23 |
+| `04_data_curriculum_replay` | 250 | 19 | 190 | 14 |
+| `05_byte_patch_mtp` | 250 | 8 | 179 | 13 |
+| `06_long_context_memory` | 250 | 29 | 179 | 13 |
+| `07_cpu_simd_c11_speed` | 250 | 39 | 216 | 27 |
+| `08_training_loop_hive` | 250 | 65 | 175 | 12 |
+| `09_checkpoints_modularity` | 250 | 31 | 203 | 11 |
+| `10_evals_hygiene_safety` | 250 | 42 | 236 | 21 |
 
 ## Shipped Improvements (Wave 1+)
 

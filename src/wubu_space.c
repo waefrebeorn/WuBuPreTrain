@@ -591,7 +591,7 @@ void wubu_exp_map_x_bwd(double c, const double *x, const double *v, const double
     double sech2 = 1.0 - th * th;
     double coeff = th / (sc * nv);
 
-    double stack_s[256], stack_ds[256], stack_dxm[256];
+    double stack_s[256] = {0}, stack_ds[256] = {0}, stack_dxm[256] = {0};
     double *s   = (d <= 256u) ? stack_s   : (double *)malloc(d * sizeof(double));
     double *ds  = (d <= 256u) ? stack_ds  : (double *)malloc(d * sizeof(double));
     double *dxm = (d <= 256u) ? stack_dxm : (double *)malloc(d * sizeof(double));

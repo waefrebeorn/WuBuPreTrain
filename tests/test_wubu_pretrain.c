@@ -2920,15 +2920,13 @@ static void test_wave3c_data_hive_ckpt_eval(void)
     CHECK(gen_bounds_ok == 1, "W2500-2406 wubu_generate buffer bounds fuzz (cap 0..128, zero overflow, NUL-terminated)");
 
     wubu_free(&m);
-/* ============================================================================
 }
 
+/* ============================================================================
  * Wave 3B: SIMD Parity Matrix, Optimizer Refinements, & Long-Context Memory
  * ============================================================================ */
 static void test_wave3b_opt_simd_longctx(void)
 {
-}
-
     printf("\n=== Wave 3B: SIMD Parity Matrix, Optimizers & Long-Context Memory ===\n");
 
     /* 1. Runtime CPUID + xgetbv SIMD detection & active kernel (W2500-1575, W2500-1581) */
