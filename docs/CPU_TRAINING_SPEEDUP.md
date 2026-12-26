@@ -1,0 +1,116 @@
+# CPU Training Speedup
+
+Date: 2026-12-26
+Branch: `feat/code2-fast-cpu-gemm-training`
+
+## Hardware / build
+
+- 4 logical cores, Intel Xeon (Sapphire Rapids class), AVX-512F + AVX2 + FMA.
+- L1d 192 KiB total, L2 8 MiB total, L3 320 MiB.
+- Fast build: `gcc -std=c11 -O3 -march=native -Wall -Wextra -Werror`.
+- Benchmarks were run with the 4-core box shared by other concurrent jobs, so
+  absolute tok/s is conservative; before/after runs used the same process
+  affinity and workload.
+
+## Before / after
+
+Corpus: `tinyshakespeare.txt` (the same byte-level corpus used by the harness).
+
+### Model A: d=128, 4 layers, 4 heads, ctx=128, 40 steps, batch=16, workers=4
+
+```
+./wubu_fast --train <corpus> --d-model 128 --n-layers 4 --n-heads 4 \
+  --ctx-len 128 --steps 40 --batch 16 --workers 4
+```
+
+| Metric | Before | After | Delta |
+|---|---:|---:|---:|
+| wall time | 1.42 s | 1.31 s | -7.7% |
+| throughput | 57,703 tok/s | 62,514 tok/s | **1.08x** |
+| final_train | 2.4030 | 2.4030 | 0.0000 |
+
+### Model B: d=160, 8 layers, 4 heads, ctx=256, 20 steps, batch=16, workers=4
+
+```
+./wubu_fast --train <corpus> --d-model 160 --n-layers 8 --n-heads 4 \
+  --ctx-len 256 --steps 20 --batch 16 --workers 4
+```
+
+| Metric | Before | After | Delta |
+|---|---:|---:|---:|
+| wall time | 3.22 s | 2.79 s | -13.4% |
+| throughput | 25,464 tok/s | 29,375 tok/s | **1.15x** |
+| final_train | 3.4166* | 2.6529 | see note |
+
+\* The pre-change tree contained a latent stack buffer overflow: the per-head
+hyperbolic path used fixed `double[32]` scratch while this config has
+`d_head = d_model / n_heads = 40`. The old 3.4166 loss curve is therefore
+undefined behaviour and cannot be used as a numerical parity reference. The
+per-head scratch is now sized from the configuration (`DH`), and the corrected
+scalar reference and the SIMD path both produce `2.6529` (checkpoints differ
+by at most 1 ULP in one parameter, with the deterministic seed). Model A
+(d_head = 32) is unchanged and matches exactly.
+
+## Kernel micro-benchmark (single core, AVX-512F)
+
+`wubu_kfast_gemm_f32` versus the previous generic `wubu_tiled_gemm`:
+
+| Shape (M,N,K, transA, transB) | tiled | packed fast | speedup |
+|---|---:|---:|---:|
+| 256,160,160, 0, 1 | 141 GF/s | 175 GF/s | 1.24x |
+| 160,160,256, 1, 0 | 141 GF/s | 168 GF/s | 1.19x |
+| 256,256,160, 0, 1 | 146 GF/s | 176 GF/s | 1.20x |
+| 256,160,160, 0, 0 | 156 GF/s | 179 GF/s | 1.15x |
+| 256,256,256, 0, 1 | 151 GF/s | 173 GF/s | 1.14x |
+| 256,160,256, 1, 0 | 132 GF/s | 164 GF/s | 1.24x |
+
+All parity checks are bit-exact (`maxdiff = 0`) against the reference for the
+same k-order.
+
+## Profile (3.48M model, gprof, 20 steps)
+
+- Packed GEMM forward/backward micro-kernels: ~61% of CPU samples
+- Residual/hyperbolic per-head forward+backward: ~21%
+- Conv1d+SiLU forward/backward: ~6%
+- SwiGLU forward/backward: ~3%
+- Hive gradient reduction/sync: ~2%
+- Geodesic RoPE: ~2%
+- RMSNorm forward/backward: <1%
+- Attention / DeltaNet: disabled in the default preset, 0%
+- Thread creation/join per step: 0 (the compute hive's workers are created
+  once per run and persist across steps). Per-step wake is a condvar signal;
+  the gradient reduction and finite checks are fused into one pass.
+
+The remaining CPU cost is dominated by the GEMM micro-kernels, which now run
+at roughly 170-180 GF/s per core on the 4-core AVX-512 box (~85% of the
+single-core FMA peak). Further large gains would require changing the math
+(e.g. BF16/INT8) rather than more tiling.
+
+## What changed
+
+- `src/wubu_kernels.c`: added `wubu_kfast_gemm_f32` with packed B micro-panels,
+  8x8 AVX2 transpose packing, full-M row blocks, and AVX-512F 12x32 /
+  AVX2+FMA 6x16 register-blocked micro-kernels (`C += A*B^T`, `C += A*B`,
+  transposed-A and transposed-B forms). Scratch is a bounded static TLS buffer
+  (no per-call `malloc`).
+- `src/wubu_model.c`: routes hot model GEMMs through the packed kernel on
+  AVX-512/AVX2 builds (generic tiler retained for portable/FD builds);
+  per-head hyperbolic forward/backward and readout are AVX-512 double
+  vectorized; per-head scratch is sized from the configured head dimension;
+  RoPE cos/sin tables are cached per thread across layers; sigmoid is batched
+  over the whole token block; Conv1d backward parameter gradients are
+  vectorized.
+- `src/wubu_hive.c`: per-step gradient validation, weighted accumulation,
+  normalization and gradient norm are fused into one parameter pass.
+- `include/wubu_kernels.h`: public `wubu_kfast_gemm_f32` entry point.
+- `tests/test_kernels.c`: `test_fast_gemm` parity/accumulate/ISA coverage plus
+  a benchmark row for the packed GEMM.
+
+## Verification gates
+
+All gates pass in this worktree:
+
+- `make clean && make -j4 all && make -j4 fast`
+- `make -j4 test` — 1450/1450 checks across all suites
+- `make -j4 san` — ASan + UBSan + LSan clean
+- `STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh` — 21/21 gates

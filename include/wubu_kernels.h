@@ -254,6 +254,14 @@ int  wubu_kgemm_bias_f32(size_t M, size_t N, size_t K,
                          float *C, bool accumulate,
                          const WuBuKGemmCfg *cfg);                          /* W2500-2530 */
 
+/* Register-blocked packed GEMM: packs B into NR-wide micro-panels in a
+ * bounded thread-local buffer, then runs a full-M register-blocked
+ * AVX-512F (12x32) / AVX2+FMA (6x16) micro-kernel. */
+int  wubu_kfast_gemm_f32(size_t M, size_t N, size_t K,
+                         const float *A, bool trans_a,
+                         const float *B, bool trans_b,
+                         float *C, bool accumulate);
+
 /* ------------------------------------------------------------------------- */
 /* W2500-2531: fused RMSNorm + SwiGLU / GeGLU                                */
 /* ------------------------------------------------------------------------- */

@@ -130,6 +130,7 @@ static void test_q4_k(void);
 static void test_fp16(void);
 static void test_gemm(void);
 static void test_model_matmul(void);
+static void test_fast_gemm(void);
 static void test_activations(void);
 static void test_fast_math(void);
 static void test_benchmarks(void);
@@ -962,8 +963,7 @@ static void test_gemm(void)
 
 static void test_model_matmul(void)
 {
-    printf("\n=== 7b. Dispatched model GEMM (wubu_kmatmul_f32) ===\n");
-    WuBuKernelIsa orig = wubu_kernel_forced_isa();
+    printf("\n=== 7b. Dispatched model GEMM (wubu_kmatmul_f32) ===\n");    WuBuKernelIsa orig = wubu_kernel_forced_isa();
     WuBuKernelIsa targets[3];
     int n_targets = 0;
     collect_targets(targets, &n_targets);
@@ -1030,6 +1030,81 @@ static void test_model_matmul(void)
     }
     CHECK(wubu_kmatmul_f32(4u, 4u, 4u, NULL, false, NULL, false, NULL, false) == -1,
           "kmatmul rejects null pointers");
+    wubu_kernel_set_forced_isa(orig);
+}
+
+static void test_fast_gemm(void)
+{
+    printf("\n=== 7c. Packed register-blocked GEMM (wubu_kfast_gemm_f32) ===\n");
+    WuBuKernelIsa orig = wubu_kernel_forced_isa();
+    WuBuKernelIsa targets[3];
+    int n_targets = 0;
+    collect_targets(targets, &n_targets);
+
+    const size_t shapes[][3] = {
+        {1u, 64u, 64u},
+        {7u, 37u, 19u},
+        {12u, 32u, 32u},
+        {64u, 64u, 64u},
+        {128u, 160u, 160u},
+        {256u, 160u, 256u}
+    };
+    Rng rng = {0xfedcba9876543210ULL};
+    for (size_t si = 0; si < sizeof(shapes) / sizeof(shapes[0]); si++) {
+        size_t M = shapes[si][0], N = shapes[si][1], K = shapes[si][2];
+        size_t asz = M * K, bsz = K * N;
+        float *A = (float *)calloc(asz, sizeof(float));
+        float *B = (float *)calloc(bsz, sizeof(float));
+        float *C = (float *)calloc(M * N, sizeof(float));
+        float *C_ref = (float *)calloc(M * N, sizeof(float));
+        float *C_scalar = (float *)calloc(M * N, sizeof(float));
+        CHECK(A && B && C && C_ref && C_scalar, "alloc fast gemm %zu %zu %zu", M, N, K);
+        if (!A || !B || !C || !C_ref || !C_scalar) {
+            free(A); free(B); free(C); free(C_ref); free(C_scalar);
+            continue;
+        }
+        fill_random(&rng, A, asz, -1.0f, 1.0f);
+        fill_random(&rng, B, bsz, -1.0f, 1.0f);
+        for (int ta = 0; ta < 2; ta++) {
+            for (int tb = 0; tb < 2; tb++) {
+                bool trans_a = (ta != 0);
+                bool trans_b = (tb != 0);
+                gemm_ref(M, N, K, A, trans_a, B, trans_b, NULL, C_ref, NULL, false);
+                CHECK(wubu_kfast_gemm_f32(M, N, K, A, trans_a, B, trans_b, C, false) == 0,
+                      "fast gemm M=%zu N=%zu K=%zu ta=%d tb=%d", M, N, K, ta, tb);
+                float err = max_abs_diff(C, C_ref, M * N);
+                CHECK(err <= 1e-4f * (1.0f + fabsf(C_ref[0])),
+                      "fast gemm parity M=%zu N=%zu K=%zu ta=%d tb=%d err=%g",
+                      M, N, K, ta, tb, (double)err);
+
+                for (size_t i = 0; i < M * N; i++) {
+                    C_ref[i] = 0.25f;
+                    C_scalar[i] = 0.25f;
+                }
+                gemm_ref(M, N, K, A, trans_a, B, trans_b, C_ref, C, NULL, true);
+                wubu_kfast_gemm_f32(M, N, K, A, trans_a, B, trans_b, C_scalar, true);
+                err = max_abs_diff(C, C_scalar, M * N);
+                CHECK(err <= 1e-4f * (1.0f + fabsf(C[0])),
+                      "fast gemm accumulate M=%zu N=%zu K=%zu ta=%d tb=%d err=%g",
+                      M, N, K, ta, tb, (double)err);
+
+                wubu_kernel_set_forced_isa(WUBU_KERNEL_ISA_SCALAR);
+                wubu_kfast_gemm_f32(M, N, K, A, trans_a, B, trans_b, C_scalar, false);
+                for (int ti = 0; ti < n_targets; ti++) {
+                    wubu_kernel_set_forced_isa(targets[ti]);
+                    wubu_kfast_gemm_f32(M, N, K, A, trans_a, B, trans_b, C, false);
+                    float perr = max_abs_diff(C, C_scalar, M * N);
+                    CHECK(perr < 1e-5f,
+                          "fast gemm SIMD-scalar parity %s M=%zu N=%zu K=%zu ta=%d tb=%d err=%g",
+                          wubu_kernel_isa_name(targets[ti]), M, N, K, ta, tb,
+                          (double)perr);
+                }
+            }
+        }
+        free(A); free(B); free(C); free(C_ref); free(C_scalar);
+    }
+    CHECK(wubu_kfast_gemm_f32(4u, 4u, 4u, NULL, false, NULL, false, NULL, false) == -1,
+          "fast gemm rejects null pointers");
     wubu_kernel_set_forced_isa(orig);
 }
 
@@ -1378,11 +1453,12 @@ static void test_benchmarks(void)
     const int reps_act = 40 / scale > 0 ? 40 / scale : 1;
 
     enum { BK_DOT, BK_DOT_L1, BK_AXPY, BK_NORM, BK_MOB, BK_TRANS, BK_Q8, BK_Q4,
-           BK_FP16, BK_GEMM, BK_RMSSWIGLU, BK_FASTTANH, BK_EXP, BK_COUNT };
+           BK_FP16, BK_GEMM, BK_FAST_GEMM, BK_RMSSWIGLU, BK_FASTTANH, BK_EXP,
+           BK_COUNT };
     static const char *knames[BK_COUNT] = {
         "dot_f32", "dot_f32_l1", "axpy_f32", "norm2_f32", "mobius_add",
         "parallel_transport", "q8_0_dot", "q4_k_dot", "fp16_dot", "gemm_128",
-        "rmsnorm_swiglu", "fast_tanh_vec", "exp_map_zero"
+        "fast_gemm_128", "rmsnorm_swiglu", "fast_tanh_vec", "exp_map_zero"
     };
     double t[BK_COUNT][3];
     for (int k = 0; k < BK_COUNT; k++) {
@@ -1402,6 +1478,9 @@ static void test_benchmarks(void)
     BENCH_KERNEL(BK_GEMM, reps_gemm,
                  g_bench_sink += wubu_kcached_gemm_f32(M, N, K, A, false, B, false,
                                                        C, false, &gcfg));
+    BENCH_KERNEL(BK_FAST_GEMM, reps_gemm,
+                 g_bench_sink += wubu_kfast_gemm_f32(M, N, K, A, false, B, false,
+                                                     C, false));
     BENCH_KERNEL(BK_RMSSWIGLU, reps_act,
                  wubu_kfused_rmsnorm_swiglu_f32(a, wgt, gat, upp, act_out, nact, 1e-5f));
     BENCH_KERNEL(BK_FASTTANH, reps_act,
@@ -1464,6 +1543,7 @@ int main(void)
     test_fp16();
     test_gemm();
     test_model_matmul();
+    test_fast_gemm();
     test_activations();
     test_fast_math();
     test_benchmarks();
