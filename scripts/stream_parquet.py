@@ -16,6 +16,7 @@ Implements Wave 2C Domain 04 improvements:
 import argparse
 import ast
 import collections
+import concurrent.futures
 import hashlib
 import copy
 import http.client
@@ -2180,6 +2181,63 @@ class ParquetSource:
         return item
 
 
+def record_shard_loss(shard_stats: dict, key: str, loss: float) -> int:
+    """Accumulate a per-shard training loss sample into a shard_stats ledger."""
+    if not isinstance(shard_stats, dict):
+        return ERR_INVALID_TYPE
+    loss_val = finite_float(loss)
+    if loss_val is None:
+        return ERR_NON_FINITE
+    if loss_val < 0.0:
+        return ERR_OUT_OF_RANGE
+    name = str(key)
+    losses = shard_stats.setdefault("loss", {})
+    if not isinstance(losses, dict):
+        return ERR_INVALID_TYPE
+    losses[name] = round(float(losses.get(name, 0.0)) + loss_val, 9)
+    events = shard_stats.setdefault("loss_events", {})
+    if not isinstance(events, dict):
+        return ERR_INVALID_TYPE
+    events[name] = int(events.get(name, 0)) + 1
+    return ERR_OK
+
+
+def finalize_shard_stats(shard_stats: dict) -> dict:
+    """Recompute per-shard yield = emitted rows / fetched rows (deterministic)."""
+    if not isinstance(shard_stats, dict):
+        return {}
+    fetched = shard_stats.get("fetched") if isinstance(shard_stats.get("fetched"), dict) else {}
+    rows = shard_stats.get("rows") if isinstance(shard_stats.get("rows"), dict) else {}
+    yields = {}
+    for key in sorted(set(fetched) | set(rows)):
+        seen = int(fetched.get(key, 0) or 0)
+        kept = int(rows.get(key, 0) or 0)
+        yields[key] = round(kept / float(seen), 9) if seen > 0 else 0.0
+    shard_stats["yield"] = yields
+    return shard_stats
+
+
+def write_shard_sitrep(path: str, shard_stats: dict) -> int:
+    """Atomically persist per-shard yield/loss counters as a JSON sitrep."""
+    if not isinstance(shard_stats, dict):
+        return ERR_INVALID_TYPE
+    if not str(path or "").strip():
+        return ERR_EMPTY_INPUT
+    payload = {
+        "rows": shard_stats.get("rows", {}),
+        "bytes": shard_stats.get("bytes", {}),
+        "fetched": shard_stats.get("fetched", {}),
+        "yield": shard_stats.get("yield", {}),
+        "loss": shard_stats.get("loss", {}),
+        "loss_events": shard_stats.get("loss_events", {}),
+    }
+    try:
+        atomic_write_json(path, payload)
+    except OSError:
+        return ERR_IO
+    return ERR_OK
+
+
 def stream_weighted_sources(sources: list, batch_rows: int, max_bytes: int, seed: int,
                             replay_buf, replay_ratio: float, out_stream,
                             offsets_state: dict, offsets_path: str,
@@ -2221,6 +2279,9 @@ def stream_weighted_sources(sources: list, batch_rows: int, max_bytes: int, seed
     stats.setdefault("rows", {s.key: 0 for s in sources})
     stats.setdefault("bytes", {s.key: 0 for s in sources})
     stats.setdefault("errors", {s.key: 0 for s in sources})
+    stats.setdefault("fetched", {s.key: 0 for s in sources})
+    stats.setdefault("loss", {s.key: 0.0 for s in sources})
+    stats.setdefault("loss_events", {s.key: 0 for s in sources})
     filtered = collections.Counter()
     stats["filtered"] = filtered
     stats["utf8"] = stats.get("utf8", {})
@@ -2271,6 +2332,7 @@ def stream_weighted_sources(sources: list, batch_rows: int, max_bytes: int, seed
                 active.remove(src_idx)
             continue
         fetched_any = True
+        stats["fetched"][src.key] = stats["fetched"].get(src.key, 0) + 1
         if src.index == 1:
             sync_code = sync_offsets(sources, offsets_state, offsets_path=offsets_path)
             if sync_code != ERR_OK:
@@ -2375,6 +2437,7 @@ def stream_weighted_sources(sources: list, batch_rows: int, max_bytes: int, seed
         out_stream.flush()
         pending_buf.clear()
     stats["emitted_bytes"] = emitted
+    finalize_shard_stats(stats)
     if not fetched_any and any(src.failed for src in sources):
         return 1
     return 0
@@ -2615,6 +2678,9 @@ class ByteReservoirReplayBuffer:
 
     def sample_bytes(self, length: int, domain: str = "default") -> bytes:
         out = self.sample(domain)
+        if isinstance(length, bool) or not isinstance(length, int):
+            self.last_error = ERR_INVALID_TYPE
+            return b""
         if length <= 0 or not out:
             return b""
         return out[:int(length)]
@@ -3612,6 +3678,101 @@ class BoundedPrefetchQueue:
         self._thread.join(timeout=1.0)
 
 
+class ReusableByteBuffer:
+    """Bounded reusable byte buffer that avoids per-row reallocation."""
+
+    def __init__(self, limit_bytes: int = 65536) -> None:
+        self.limit_bytes = max(1, int(limit_bytes))
+        self._buf = bytearray()
+        self.appends = 0
+        self.bytes_written = 0
+        self.peak_bytes = 0
+
+    def reset(self) -> None:
+        self._buf.clear()
+
+    def append(self, chunk) -> int:
+        """Append bytes while keeping resident memory bounded by ``limit_bytes``."""
+        if not isinstance(chunk, (bytes, bytearray, memoryview)):
+            return len(self._buf)
+        raw = bytes(chunk)
+        if len(raw) > self.limit_bytes:
+            raw = raw[-self.limit_bytes:]
+        if len(self._buf) + len(raw) > self.limit_bytes:
+            self._buf.clear()
+        self._buf.extend(raw)
+        self.appends += 1
+        self.bytes_written += len(raw)
+        self.peak_bytes = max(self.peak_bytes, len(self._buf))
+        return len(self._buf)
+
+    def contents(self) -> bytes:
+        return bytes(self._buf)
+
+    def __len__(self) -> int:
+        return len(self._buf)
+
+
+class BatchedRowDecoder:
+    """Bounded batch/parallel row decoder with deterministic merge order.
+
+    ``decode_batch`` preserves input order regardless of worker count, so the
+    parallel path is byte-identical to the sequential path. Per-row UTF-8
+    counters are merged in input order after the parallel map completes.
+    """
+
+    def __init__(self, workers: int = 1, buffer_bytes: int = 65536) -> None:
+        self.workers = max(1, int(workers))
+        self.buffer = ReusableByteBuffer(buffer_bytes)
+        self.decoded_rows = 0
+        self.empty_rows = 0
+        self.malformed_rows = 0
+        self.utf8_counters = {
+            "checked": 0, "accepted_utf8": 0, "malformed_utf8": 0,
+            "empty_utf8": 0, "rejected_non_utf8": 0,
+        }
+
+    @staticmethod
+    def _decode_one(row, field: str, norm_mode: str):
+        if not isinstance(row, dict):
+            return ("", b"", ERR_INVALID_TYPE, {})
+        text = resolve_text_field(row, field)
+        if not text:
+            return ("", b"", ERR_EMPTY_INPUT, {})
+        if norm_mode:
+            text = normalize_field_text(text, norm_mode)
+        counters = {}
+        chunk = strict_utf8_bytes(text, counters)
+        if not chunk:
+            return ("", b"", ERR_MALFORMED_UTF8, counters)
+        return (text, chunk, ERR_OK, counters)
+
+    def decode_batch(self, rows, field: str = "text", norm_mode: str = "") -> list:
+        """Decode rows into ``(text, utf8_bytes, error_code)`` in input order."""
+        rows = list(rows or [])
+        if not rows:
+            return []
+        if self.workers <= 1 or len(rows) < 2:
+            decoded = [self._decode_one(row, field, norm_mode) for row in rows]
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=self.workers) as pool:
+                decoded = list(pool.map(
+                    lambda row: self._decode_one(row, field, norm_mode), rows))
+        merged = []
+        for text, chunk, code, counters in decoded:
+            for key, val in counters.items():
+                self.utf8_counters[key] = self.utf8_counters.get(key, 0) + int(val)
+            if code == ERR_OK:
+                self.decoded_rows += 1
+                self.buffer.append(chunk)
+            elif code == ERR_EMPTY_INPUT:
+                self.empty_rows += 1
+            else:
+                self.malformed_rows += 1
+            merged.append((text, chunk, code))
+        return merged
+
+
 # W2500-0763 & W2500-0769 & W2500-0771: Newline-aligned chunk padding,
 # flush cadence tied to batch*ctx_len, and BrokenPipe-safe writer without traceback.
 class BrokenPipeSafeWriter:
@@ -3907,6 +4068,9 @@ class LossStratifiedReplay:
 
     def sample_bytes(self, length: int) -> bytes:
         out = self.sample()
+        if isinstance(length, bool) or not isinstance(length, int):
+            self.last_error = ERR_INVALID_TYPE
+            return b""
         if length <= 0 or not out:
             return b""
         return out[:int(length)]
@@ -4070,6 +4234,9 @@ class AnchoredReplayBuffer:
 
     def sample(self, win_bytes: int = 128) -> bytes:
         self.last_error = ERR_OK
+        if isinstance(win_bytes, bool) or not isinstance(win_bytes, int):
+            self.last_error = ERR_INVALID_TYPE
+            return b""
         win = int(max(0, win_bytes))
         use_anchor = bool(self.anchor_slice) and (
             not self.rolling_chunks or self._rng.random() < self.anchor_share
@@ -4216,6 +4383,9 @@ class UnifiedReplayScheduler:
                protected_only: bool = False) -> bytes:
         """Sample from registered buffers deterministically under decay and gating."""
         self.last_error = ERR_OK
+        if isinstance(length, bool) or not isinstance(length, int):
+            self.last_error = ERR_INVALID_TYPE
+            return b""
         if length <= 0:
             self.last_error = ERR_OUT_OF_RANGE
             return b""
@@ -4458,7 +4628,12 @@ class TransactionalCursor:
 
     def commit(self, flush_ok: bool, trainer_rc: int) -> bool:
         self.last_error = ERR_OK
-        if not flush_ok or int(trainer_rc) != 0:
+        try:
+            rc_value = int(trainer_rc)
+        except (TypeError, ValueError):
+            self.last_error = ERR_INVALID_TYPE
+            return False
+        if not flush_ok or rc_value != 0:
             self.aborts += 1
             return False
         if not self.path:
@@ -4697,6 +4872,752 @@ def run_boundary_fuzz_audit() -> dict:
         "dedup_malformed": malformed_counts,
         "synthetic_verified": synth_checked,
     }
+
+
+def _weighted_pick_reference(weights: list, rng: random.Random) -> int:
+    """Brute-force weighted pick used as an independent oracle."""
+    total = 0.0
+    for weight in weights:
+        total += weight
+    if total <= 0.0:
+        return 0
+    threshold = rng.random() * total
+    running = 0.0
+    for idx, weight in enumerate(weights):
+        running += weight
+        if threshold < running:
+            return idx
+    return len(weights) - 1
+
+
+def _make_mock_source(dataset: str, rows: list, weight: float = 1.0,
+                      cursor: int = 0) -> ParquetSource:
+    """Build an offline ParquetSource with deterministic in-memory rows."""
+    src = ParquetSource(normalize_source(
+        {"dataset": dataset, "config": "c", "split": "train", "weight": weight}))
+    src.cursor = int(cursor)
+    src.rows = list(rows)[max(0, int(cursor)):]
+    src.index = 0
+
+    def _next(batch_rows, val_guard=None):
+        if src.index >= len(src.rows):
+            src.exhausted = True
+            return None
+        item = src.rows[src.index]
+        src.index += 1
+        src.cursor += 1
+        return item
+
+    src.next_row = _next
+    return src
+
+
+def run_replay_stream_oracle_audit() -> dict:
+    """Independent brute-force oracles for replay, streaming, cursors and synth paths."""
+    import io
+
+    checks = {"replay": 0, "reservoir": 0, "loss": 0, "anchor": 0, "scheduler": 0,
+              "drr": 0, "blend": 0, "shuffle": 0, "stream": 0, "manifest": 0,
+              "cursor": 0, "tx": 0, "sync": 0, "math_expr": 0, "synth": 0}
+    max_rel_err = 0.0
+
+    # --- ReplayBuffer: exact byte-for-byte reference over seeds/lengths ---
+    for seed in range(6):
+        payload = bytes(((i * 37) + seed * 11) % 251 for i in range(263))
+        path = f"/tmp/wubu_oracle_replay_{seed}.bin"
+        with open(path, "wb") as handle:
+            handle.write(payload)
+        try:
+            buf = ReplayBuffer(path, seed=seed)
+            ref_rng = random.Random(seed)
+            for length in (1, 5, 64, 263, 600):
+                start = ref_rng.randrange(0, len(payload))
+                expected = bytearray(payload[start:])
+                while len(expected) < length:
+                    expected.extend(payload[: min(length - len(expected), len(payload))])
+                assert buf.sample_bytes(length) == bytes(expected[:length]), (seed, length)
+                checks["replay"] += 1
+        finally:
+            if os.path.exists(path):
+                os.remove(path)
+
+    # --- ByteReservoirReplayBuffer: brute-force reservoir reference ---
+    for seed in range(5):
+        cap = 128
+        buf = ByteReservoirReplayBuffer(capacity_bytes=cap, per_domain=True, seed=seed)
+        ref_rng = random.Random(seed)
+        ref_slabs, ref_bytes, ref_seen = {}, {}, {}
+        for step in range(90):
+            domain = "ab"[step % 2]
+            raw = ("res%02d-" % step).encode() + bytes([65 + (step % 26)]) * (step % 13)
+            assert buf.add(raw, domain) == ERR_OK
+            if domain not in ref_slabs:
+                ref_slabs[domain] = []
+                ref_bytes[domain] = 0
+                ref_seen[domain] = 0
+            ref_seen[domain] += 1
+            slab_cap = max(1, cap // max(1, len(ref_slabs)))
+            if ref_bytes[domain] + len(raw) <= slab_cap:
+                ref_slabs[domain].append(raw)
+                ref_bytes[domain] += len(raw)
+            elif ref_slabs[domain]:
+                pick = ref_rng.randrange(ref_seen[domain])
+                if pick < len(ref_slabs[domain]):
+                    old = ref_slabs[domain][pick]
+                    ref_bytes[domain] += len(raw) - len(old)
+                    ref_slabs[domain][pick] = raw
+            assert buf.slab_bytes[domain] == ref_bytes[domain]
+            assert buf.slabs[domain] == ref_slabs[domain]
+            checks["reservoir"] += 1
+        for domain in ("a", "b"):
+            for _ in range(8):
+                assert buf.sample(domain) == ref_rng.choice(ref_slabs[domain])
+                checks["reservoir"] += 1
+
+    # --- LossStratifiedReplay: slab/sampling reference + capacity accounting ---
+    for seed in range(4):
+        buf = LossStratifiedReplay(high_loss_threshold=3.0, priority_share=0.4,
+                                   max_items=8, max_bytes=160, seed=seed)
+        ref_rng = random.Random(seed)
+        priority, regular = [], []
+        total = 0
+        for step in range(50):
+            chunk = ("lc%02d-" % step).encode() + b"z" * (step % 9)
+            loss = float(step % 7)
+            assert buf.add(chunk, loss) == ERR_OK
+            slab = priority if loss >= 3.0 else regular
+            slab.append((chunk, loss))
+            total += len(chunk)
+            while slab and (len(slab) > 8 or total > 160):
+                victim, _ = slab.pop(0)
+                total -= len(victim)
+            assert buf.total_bytes == total
+            checks["loss"] += 1
+        for _ in range(60):
+            use_priority = bool(priority) and (not regular or ref_rng.random() < 0.4)
+            slab = priority if use_priority else regular
+            assert buf.sample() == ref_rng.choice(slab)[0]
+            checks["loss"] += 1
+
+    # --- AnchoredReplayBuffer: anchor/rolling reference ---
+    for seed in range(4):
+        buf = AnchoredReplayBuffer(anchor_share=0.35, max_anchor_bytes=48,
+                                   max_rolling_bytes=64, seed=seed)
+        ref_rng = random.Random(seed)
+        anchor_raw = (("ANCHOR-%d-" % seed) + "golden" * 10).encode()
+        assert buf.pin_best_anchor(anchor_raw) == ERR_OK
+        ref_anchor = anchor_raw[:48]
+        rolling = []
+        for step in range(12):
+            raw = ("rolling-%02d-" % step + "q" * (step % 7)).encode()
+            assert buf.add_rolling(raw) == ERR_OK
+            rolling.append(raw[:64])
+            rolling_bytes = sum(len(c) for c in rolling)
+            while rolling and rolling_bytes > 64:
+                rolling_bytes -= len(rolling.pop(0))
+            assert buf.rolling_chunks == rolling
+        for _ in range(80):
+            win = 16
+            use_anchor = bool(ref_anchor) and (not rolling or ref_rng.random() < 0.35)
+            if use_anchor:
+                if len(ref_anchor) <= win:
+                    expected = ref_anchor
+                else:
+                    off = ref_rng.randint(0, len(ref_anchor) - win)
+                    expected = ref_anchor[off:off + win]
+            else:
+                expected = ref_rng.choice(rolling)[:win]
+            assert buf.sample(win) == expected
+            checks["anchor"] += 1
+
+    # --- UnifiedReplayScheduler: protected share + decay reference ---
+    for seed in range(4):
+        protected_buf = ByteReservoirReplayBuffer(capacity_bytes=512, per_domain=True, seed=seed + 1)
+        regular_buf = ByteReservoirReplayBuffer(capacity_bytes=512, per_domain=True, seed=seed + 2)
+        for i in range(10):
+            protected_buf.add(f"P{seed}-{i:02d}-payload", "protected")
+            regular_buf.add(f"R{seed}-{i:02d}-payload", "regular")
+        sched = UnifiedReplayScheduler(capacity_bytes=4096, decay=0.9, stale_after=4,
+                                       protected_share=0.8, seed=seed + 5)
+        sched.register("protected", protected_buf, domain="protected", protected=True, weight=1.5)
+        sched.register("regular", regular_buf, domain="regular", protected=False, weight=1.0)
+        ref_rng = random.Random(seed + 5)
+        ref_state = {
+            "protected": {"last": 0, "protected": True, "weight": 1.5},
+            "regular": {"last": 0, "protected": False, "weight": 1.0},
+        }
+        for tick in range(1, 61):
+            pool = [name for name in ref_state]
+            protected = [name for name in pool if ref_state[name]["protected"]]
+            if protected and ref_rng.random() < 0.8:
+                pool = protected
+            fresh = [name for name in pool if tick - ref_state[name]["last"] <= 4]
+            if fresh:
+                pool = fresh
+            weights = [ref_state[name]["weight"] * (0.9 ** (tick - ref_state[name]["last"]))
+                       for name in pool]
+            chosen = pool[_weighted_pick_reference(weights, ref_rng)]
+            expected_prefix = b"P" if chosen == "protected" else b"R"
+            got = sched.sample(16)
+            assert got.startswith(expected_prefix), (seed, tick, chosen, got)
+            ref_state[chosen]["last"] = tick
+            checks["scheduler"] += 1
+
+    # --- DeficitRoundRobinScheduler: brute-force fairness reference ---
+    for seed in range(5):
+        rng_w = random.Random(1000 + seed)
+        weights = [round(rng_w.uniform(0.1, 3.0), 4) for _ in range(4)]
+        sources = [ParquetSource(normalize_source(
+            {"dataset": f"drr{i}", "config": "c", "split": "train", "weight": w}))
+            for i, w in enumerate(weights)]
+        quantum = 500.0
+        drr = DeficitRoundRobinScheduler(sources, quantum=quantum)
+        deficits = [0.0] * 4
+        rr_pos = 0
+        active = [0, 1, 2, 3]
+        total_w = sum(weights)
+        for step in range(80):
+            for i in active:
+                deficits[i] = min(deficits[i] + quantum * (weights[i] / total_w), quantum * 1e6)
+            best_pos = 0
+            best_val = -1e30
+            for offset in range(len(active)):
+                pos = (rr_pos + offset) % len(active)
+                idx = active[pos]
+                if deficits[idx] > best_val:
+                    best_val = deficits[idx]
+                    best_pos = pos
+            rr_pos = (best_pos + 1) % len(active)
+            idx = active[best_pos]
+            assert drr.next_index(active) == best_pos, (seed, step)
+            charge_bytes = 17 + (step % 23)
+            assert drr.charge(idx, charge_bytes) == ERR_OK
+            deficits[idx] -= charge_bytes
+            checks["drr"] += 1
+
+    # --- MultiConfigBlender: weighted draw reference ---
+    for seed in range(5):
+        names = ["cfg0", "cfg1", "cfg2"]
+        shares = [0.15, 0.25, 0.60]
+        blender = MultiConfigBlender(
+            [{"config": name, "share": share} for name, share in zip(names, shares)], seed=seed + 3)
+        ref_rng = random.Random(seed + 3)
+        for _ in range(60):
+            expected = names[_weighted_pick_reference(shares, ref_rng)]
+            assert blender.pick_config() == expected
+            checks["blend"] += 1
+
+    # --- SeededWindowOffsetShuffler: exact permutation reference ---
+    for seed in range(5):
+        window_pages = 6 + (seed % 3)
+        batch_rows = 7 + (seed % 5)
+        start_offset = 3 + seed
+        shuffler = SeededWindowOffsetShuffler(window_pages=window_pages, batch_rows=batch_rows,
+                                              seed=seed + 9, start_offset=start_offset)
+        ref_rng = random.Random(seed + 9)
+        for window in range(3):
+            base = start_offset + window * window_pages * batch_rows
+            expected = [base + i * batch_rows for i in range(window_pages)]
+            ref_rng.shuffle(expected)
+            expected_order = list(reversed(expected))
+            got = [shuffler.next_offset() for _ in range(window_pages)]
+            assert got == expected_order, (seed, window)
+            assert sorted(got) == [base + i * batch_rows for i in range(window_pages)]
+            checks["shuffle"] += window_pages
+
+    # --- stream_weighted_sources: differential weighted + DRR stream reference ---
+    for seed in range(4):
+        rng_s = random.Random(seed + 50)
+        specs = []
+        for si in range(3):
+            specs.append({
+                "dataset": f"src{si}",
+                "weight": round(rng_s.uniform(0.2, 2.0), 4),
+                "texts": [f"s{si}-row{j:02d}-{'v' * (3 + (j % 5))}" for j in range(7)],
+            })
+
+        ref_rng = random.Random(seed)
+        active = [0, 1, 2]
+        cursors = [0, 0, 0]
+        ref_out = bytearray()
+        while active:
+            weights = [specs[i]["weight"] for i in active]
+            choice = _weighted_pick_reference(weights, ref_rng)
+            idx = active[max(0, min(choice, len(active) - 1))]
+            if cursors[idx] >= len(specs[idx]["texts"]):
+                active.remove(idx)
+                continue
+            ref_out.extend((specs[idx]["texts"][cursors[idx]] + "\n\n").encode("utf-8"))
+            cursors[idx] += 1
+
+        real_sources = [
+            _make_mock_source(
+                f"src{i}",
+                [{"row": {"text": text}, "row_idx": j}
+                 for j, text in enumerate(specs[i]["texts"])],
+                weight=specs[i]["weight"])
+            for i in range(3)
+        ]
+        out_buf = io.BytesIO()
+        shard_stats = {}
+        rc = stream_weighted_sources(
+            real_sources, 10, 0, seed, None, 0.0, out_buf, {}, "",
+            shard_stats=shard_stats)
+        assert rc == 0
+        assert out_buf.getvalue() == bytes(ref_out), f"weighted stream drift seed={seed}"
+        assert all(abs(v - 1.0) <= 1e-9 for v in shard_stats["yield"].values())
+        assert sum(shard_stats["loss"].values()) == 0.0
+        checks["stream"] += 1
+
+        deficits = [0.0, 0.0, 0.0]
+        rr_pos = 0
+        active = [0, 1, 2]
+        cursors = [0, 0, 0]
+        ref_drr = bytearray()
+        quantum = 4096.0
+        while active:
+            total_w = sum(specs[i]["weight"] for i in active)
+            if total_w <= 0.0:
+                choice = 0
+            else:
+                for i in active:
+                    deficits[i] = min(deficits[i] + quantum * (specs[i]["weight"] / total_w),
+                                      quantum * 1e6)
+                best_pos = 0
+                best_val = -1e30
+                for offset in range(len(active)):
+                    pos = (rr_pos + offset) % len(active)
+                    idx = active[pos]
+                    if deficits[idx] > best_val:
+                        best_val = deficits[idx]
+                        best_pos = pos
+                rr_pos = (best_pos + 1) % len(active)
+                choice = best_pos
+            idx = active[max(0, min(choice, len(active) - 1))]
+            if cursors[idx] >= len(specs[idx]["texts"]):
+                active.remove(idx)
+                continue
+            chunk = (specs[idx]["texts"][cursors[idx]] + "\n\n").encode("utf-8")
+            cursors[idx] += 1
+            ref_drr.extend(chunk)
+            deficits[idx] -= len(chunk)
+
+        drr_sources = [
+            _make_mock_source(
+                f"src{i}",
+                [{"row": {"text": text}, "row_idx": j}
+                 for j, text in enumerate(specs[i]["texts"])],
+                weight=specs[i]["weight"])
+            for i in range(3)
+        ]
+        drr_buf = io.BytesIO()
+        rc = stream_weighted_sources(
+            drr_sources, 10, 0, seed, None, 0.0, drr_buf, {}, "",
+            scheduler_mode="drr", shard_stats={})
+        assert rc == 0 and drr_buf.getvalue() == bytes(ref_drr), f"DRR stream drift seed={seed}"
+        checks["stream"] += 1
+
+    # --- discover_parquet_shards: independent content-address reference ---
+    for seed in range(5):
+        rng_m = random.Random(seed + 700)
+        files = []
+        for j in range(12):
+            files.append({
+                "filename": f"part-{j % 8}.parquet",
+                "url": f"https://example.invalid/part-{j % 8}.parquet",
+                "size": rng_m.choice([0, 1, 512, 2048, -3, "bad"]),
+                "split": rng_m.choice(["train", "train", "test"]),
+            })
+        files.append("garbage")
+        files.append({"filename": "", "url": ""})
+        manifest = discover_parquet_shards(
+            "ds", "cfg", "train", fetcher=lambda url: {"parquet_files": files})
+        assert manifest["error"] == ERR_OK
+        expected_sizes = {}
+        for f in files:
+            if not isinstance(f, dict):
+                continue
+            if f.get("split") and f.get("split") != "train":
+                continue
+            url = str(f.get("url", "") or "").strip()
+            filename = str(f.get("filename", "") or "").strip()
+            if not url and not filename:
+                continue
+            try:
+                size_val = float(f.get("size", 0))
+                if not math.isfinite(size_val) or size_val < 0.0:
+                    size_val = 0.0
+            except (TypeError, ValueError):
+                size_val = 0.0
+            dedup_key = url or filename
+            if dedup_key not in expected_sizes or expected_sizes[dedup_key] < int(size_val):
+                expected_sizes[dedup_key] = int(size_val)
+        expected_recs = []
+        for key, size_val in sorted(expected_sizes.items()):
+            rec = {"filename": key.rsplit("/", 1)[-1], "url": key,
+                   "size": size_val, "split": "train"}
+            canonical = json.dumps(rec, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+            rec["content_id"] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+            expected_recs.append(rec)
+        expected_recs.sort(key=lambda r: (r["content_id"], r["url"], r["filename"]))
+        expected_manifest = hashlib.sha256(json.dumps(
+            expected_recs, sort_keys=True, separators=(",", ":"),
+            ensure_ascii=True).encode("utf-8")).hexdigest()
+        assert manifest["total_bytes"] == sum(expected_sizes.values())
+        assert manifest["manifest_id"] == expected_manifest
+        assert [s["content_id"] for s in manifest["shards"]] == \
+            [r["content_id"] for r in expected_recs]
+        reversed_manifest = discover_parquet_shards(
+            "ds", "cfg", "train",
+            fetcher=lambda url: {"parquet_files": list(reversed(files))})
+        assert reversed_manifest["manifest_id"] == manifest["manifest_id"]
+        checks["manifest"] += 1
+
+    # --- MultiShardPageCursor: brute-force page sequence + partial read model ---
+    for seed in range(6):
+        rng_c = random.Random(seed + 800)
+        datasets = [f"ds{i}" for i in range(1 + (seed % 3))]
+        batch = (1, 3, 7, 16)[seed % 4]
+        path = f"/tmp/wubu_oracle_cursor_{seed}.json"
+        for stale in (path, path + ".journal", path + ".lock"):
+            if os.path.exists(stale):
+                os.remove(stale)
+        cursor = MultiShardPageCursor(datasets, offsets_file=path, batch_rows=batch)
+        ref_off = {d: 0 for d in datasets}
+        ref_idx = 0
+        for _ in range(12):
+            ds, off, width = cursor.next_page_spec()
+            assert ds == datasets[ref_idx % len(datasets)]
+            assert off == ref_off[ds] and width == batch
+            used = rng_c.randint(0, batch)
+            assert cursor.commit_page(used) == ERR_OK
+            ref_off[ds] = off + used
+            ref_idx = (ref_idx + 1) % len(datasets)
+            assert cursor.offset_by_dataset[ds] == ref_off[ds] == load_offsets(path)[ds]
+            checks["cursor"] += 1
+        for stale in (path, path + ".journal", path + ".lock"):
+            if os.path.exists(stale):
+                os.remove(stale)
+
+    # --- TransactionalCursor: staged merge reference ---
+    for seed in range(4):
+        rng_t = random.Random(seed + 300)
+        path = f"/tmp/wubu_oracle_tx_{seed}.json"
+        for stale in (path, path + ".lock"):
+            if os.path.exists(stale):
+                os.remove(stale)
+        tx = TransactionalCursor(path, lock_timeout=1.0)
+        ref_state = {}
+        for _ in range(8):
+            staged = {f"k{j}": rng_t.randint(0, 500) for j in range(3)}
+            assert tx.stage(staged) == ERR_OK
+            flush_ok = bool(rng_t.randint(0, 1))
+            trainer_rc = rng_t.choice([0, 0, 1])
+            committed = tx.commit(flush_ok, trainer_rc)
+            if flush_ok and trainer_rc == 0:
+                ref_state.update(staged)
+                assert committed is True
+            else:
+                assert committed is False
+            assert load_offsets(path) == ref_state
+            checks["tx"] += 1
+        for stale in (path, path + ".lock"):
+            if os.path.exists(stale):
+                os.remove(stale)
+
+    # --- sync_offsets: state mirror reference ---
+    for seed in range(4):
+        rng_sy = random.Random(seed + 400)
+        path = f"/tmp/wubu_oracle_sync_{seed}.json"
+        for stale in (path, path + ".lock"):
+            if os.path.exists(stale):
+                os.remove(stale)
+        state = {}
+        ref_state = {}
+        for _ in range(6):
+            src = ParquetSource(normalize_source(
+                {"dataset": f"s{seed}", "config": "c", "split": "train", "weight": 1.0}))
+            src.cursor = rng_sy.randint(0, 10 ** 4)
+            assert sync_offsets([src], state, offsets_path=path) == ERR_OK
+            ref_state[src.key] = src.cursor
+            assert state == ref_state and load_offsets(path) == ref_state
+            checks["sync"] += 1
+        for stale in (path, path + ".lock"):
+            if os.path.exists(stale):
+                os.remove(stale)
+
+    # --- verify_math_expression: independent arithmetic oracle ---
+    rng_math = random.Random(909)
+    for _ in range(300):
+        a = rng_math.randint(1, 500)
+        b = rng_math.randint(1, 200)
+        op = rng_math.choice(["+", "-", "*", "//", "/"])
+        if op == "+":
+            expected = a + b
+        elif op == "-":
+            expected = a - b
+        elif op == "*":
+            expected = a * b
+        elif op == "//":
+            expected = a // b
+        else:
+            expected = a / b
+        expr = f"{a} {op} {b}"
+        assert verify_math_expression(expr, expected) is True, (expr, expected)
+        wrong = expected + max(1.0, abs(expected)) * 0.01
+        assert verify_math_expression(expr, wrong) is False, (expr, expected, wrong)
+        checks["math_expr"] += 1
+    assert verify_math_expression("100 / 4", 25.0000001) is True
+    assert verify_math_expression("100 / 4", 25.0001) is False
+    for bad_expr in ("", None, b"\xff\xfe", "1 / 0", "__import__('os')", "2 ** 10", "9" * 600):
+        assert verify_math_expression(bad_expr, 1) is False
+
+    # --- Synthetic generators: independent regex recomputation + decontam ---
+    synth_max_rel = 0.0
+    for seed in range(4):
+        for tier_idx, difficulty in enumerate(MATH_DIFFICULTIES):
+            math_gen = ProgrammaticMathGenerator(seed=seed * 10 + tier_idx + 1234)
+            text_gen = TemplateTextbookGenerator(seed=seed * 10 + tier_idx + 4321)
+            for _ in range(8):
+                problem = math_gen.next_problem(difficulty=difficulty)
+                assert problem
+                answer = float(re.search(r"Answer:\s*(-?\d+(?:\.\d+)?)", problem).group(1))
+                add_m = re.search(r"holds (\d+) crates and receives (\d+) more", problem)
+                sub_m = re.search(r"starts with (\d+) books and lends out (\d+)", problem)
+                pct_m = re.search(r"What is (\d+)% of (\d+)\?", problem)
+                if add_m:
+                    expected = int(add_m.group(1)) + int(add_m.group(2))
+                elif sub_m:
+                    expected = int(sub_m.group(1)) - int(sub_m.group(2))
+                elif pct_m:
+                    expected = (int(pct_m.group(2)) * int(pct_m.group(1))) // 100
+                else:
+                    raise AssertionError(f"unparseable math problem: {problem}")
+                rel = abs(answer - expected) / max(1.0, abs(expected))
+                synth_max_rel = max(synth_max_rel, rel)
+                assert rel <= 1e-4, (problem, answer, expected)
+                checks["synth"] += 1
+
+                unit = text_gen.next_unit(difficulty=difficulty)
+                assert unit
+                answer_u = float(re.search(r"Answer:\s*(-?\d+(?:\.\d+)?)", unit).group(1))
+                cyl_m = re.search(r"For r = (\d+) and h = (\d+),", unit)
+                ap_m = re.search(r"Given a = (\d+), d = (\d+), n = (\d+),", unit)
+                mot_m = re.search(r"Moving at (\d+) m/s for (\d+) s", unit)
+                if cyl_m:
+                    expected_u = int(cyl_m.group(1)) ** 2 * int(cyl_m.group(2))
+                elif ap_m:
+                    expected_u = int(ap_m.group(1)) + (int(ap_m.group(3)) - 1) * int(ap_m.group(2))
+                elif mot_m:
+                    expected_u = int(mot_m.group(1)) * int(mot_m.group(2))
+                else:
+                    raise AssertionError(f"unparseable textbook unit: {unit}")
+                rel = abs(answer_u - expected_u) / max(1.0, abs(expected_u))
+                synth_max_rel = max(synth_max_rel, rel)
+                assert rel <= 1e-4, (unit, answer_u, expected_u)
+                checks["synth"] += 1
+    max_rel_err = max(max_rel_err, synth_max_rel)
+
+    eval_probes = [
+        "The capital of France is Paris and the Rhine flows through Germany into the North Sea.",
+        "Evaluate the definite integral of sine squared over the interval from zero to pi.",
+        "Photosynthesis converts light energy into chemical energy stored in glucose molecules.",
+        "The Portuguese explorer Ferdinand Magellan led the first expedition to circumnavigate the globe.",
+    ]
+    probe_filter = BenchmarkDecontaminationFilter.from_texts(eval_probes, bloom_bits=1 << 16)
+    math_dc = ProgrammaticMathGenerator(seed=99, decontam=probe_filter)
+    text_dc = TemplateTextbookGenerator(seed=98, decontam=probe_filter)
+    decontam_overlaps = 0
+    for _ in range(120):
+        for text in (math_dc.next_problem(), text_dc.next_unit()):
+            if text and probe_filter.is_contaminated(text):
+                decontam_overlaps += 1
+    assert decontam_overlaps == 0, f"decontam leakage: {decontam_overlaps}"
+
+    # --- Batched parallel decode: deterministic order + byte-identical output ---
+    batch_rows = []
+    for i in range(600):
+        if i % 17 == 0:
+            batch_rows.append({"text": "café 漢字 🚀 row %d " % i + "x" * (i % 40)})
+        elif i % 23 == 0:
+            batch_rows.append({"row": {"text": "fallback field row %d" % i}})
+        elif i % 29 == 0:
+            batch_rows.append({"text": None})
+        elif i % 31 == 0:
+            batch_rows.append("not-a-row")
+        else:
+            batch_rows.append({"text": "clean prose row %d about manifolds" % i})
+    seq_decoder = BatchedRowDecoder(workers=1, buffer_bytes=512)
+    seq_decoder_again = BatchedRowDecoder(workers=1, buffer_bytes=512)
+    par_decoder = BatchedRowDecoder(workers=4, buffer_bytes=512)
+    start = time.monotonic()
+    seq_out = seq_decoder.decode_batch(batch_rows)
+    seq_elapsed = time.monotonic() - start
+    start = time.monotonic()
+    par_out = par_decoder.decode_batch(batch_rows)
+    par_elapsed = time.monotonic() - start
+    seq_out_again = seq_decoder_again.decode_batch(batch_rows)
+    assert seq_out == seq_out_again == par_out, "parallel decode order drift"
+    assert seq_decoder.utf8_counters == seq_decoder_again.utf8_counters == par_decoder.utf8_counters
+    assert seq_decoder.decoded_rows == par_decoder.decoded_rows > 0
+    assert seq_decoder.malformed_rows == par_decoder.malformed_rows > 0
+    assert seq_decoder.empty_rows == par_decoder.empty_rows > 0
+    assert par_decoder.buffer.peak_bytes <= 512
+    assert par_decoder.buffer.appends == par_decoder.decoded_rows
+    par_decoder.buffer.append(b"z" * 4096)
+    assert par_decoder.buffer.peak_bytes <= 512
+    checks["decode"] = len(batch_rows)
+    checks["decode_seq_ms"] = round(seq_elapsed * 1000.0, 3)
+    checks["decode_parallel_ms"] = round(par_elapsed * 1000.0, 3)
+
+    checks["max_relative_error"] = round(max_rel_err, 12)
+    checks["decontam_overlaps"] = decontam_overlaps
+    return checks
+
+
+def run_replay_stream_fuzz_audit() -> dict:
+    """Deterministic malformed-input fuzz corpus for replay, streaming, cursors, synth."""
+    import io
+
+    rng = random.Random(20260304)
+    bad_lengths = [None, True, False, -5, 0, 3.5, "abc", b"x", [], {}]
+    malformed_payloads = [
+        None, True, 17, 3.5, b"", bytearray(), memoryview(b""),
+        b"\xff", b"\xff\xfe\x80", bytearray(b"\xc3\x28"), memoryview(b"\xf0\x28\x8c\x28"),
+        "\ud800", "ok text", b"ok text",
+    ]
+    counts = {"replay_inputs": 0, "stream_inputs": 0, "cursor_inputs": 0, "synth_inputs": 0}
+
+    for i in range(120):
+        payload = bytes(rng.randrange(0, 256) for _ in range(i % 48))
+        if i % 2:
+            payload = b"\xff\xfe" + payload
+        malformed_payloads.append(payload)
+
+    reservoir = ByteReservoirReplayBuffer(capacity_bytes=192, per_domain=True, seed=7)
+    loss_buf = LossStratifiedReplay(max_items=6, max_bytes=128, seed=8)
+    anchor_buf = AnchoredReplayBuffer(anchor_share=0.3, max_anchor_bytes=64,
+                                      max_rolling_bytes=64, seed=9)
+    unified = UnifiedReplayScheduler(capacity_bytes=512, seed=10)
+    unified.register("reservoir", reservoir, domain="fuzz", weight=1.0)
+    unified.register("loss", loss_buf, domain="loss", weight=1.0)
+    unified.register("anchor", anchor_buf, domain="anchor", weight=1.0)
+    for payload in malformed_payloads:
+        for code in (reservoir.add(payload, "fuzz"),
+                     loss_buf.add(payload, 1.5),
+                     anchor_buf.add_rolling(payload),
+                     anchor_buf.pin_best_anchor(payload)):
+            assert code in ERROR_CODE_NAMES, code
+        for loss_value in (0.0, 2.0, float("nan"), float("inf"), -1.0, "bad", None):
+            assert loss_buf.add(payload, loss_value) in ERROR_CODE_NAMES
+        counts["replay_inputs"] += 1
+    for bad in bad_lengths:
+        assert isinstance(reservoir.sample_bytes(bad), bytes)
+        assert isinstance(loss_buf.sample_bytes(bad), bytes)
+        assert isinstance(anchor_buf.sample(bad), bytes)
+        assert isinstance(unified.sample(bad), bytes)
+        assert isinstance(unified.sample(8, domain="missing"), bytes)
+        counts["replay_inputs"] += 1
+    assert reservoir.total_bytes() <= reservoir.capacity_bytes
+    assert loss_buf.total_bytes <= max(1, loss_buf.max_bytes)
+    assert anchor_buf.total_bytes() <= anchor_buf.max_anchor_bytes + anchor_buf.max_rolling_bytes
+    assert unified.over_capacity() <= max(0, unified.total_bytes() - unified.capacity_bytes)
+    unified.register("junk", object(), domain="junk")
+    assert unified.sample(8, domain="junk") == b""
+
+    # Streaming scheduler fuzz: malformed active lists, charges, configs, snapshots.
+    drr_sources = [ParquetSource(normalize_source(
+        {"dataset": f"d{i}", "config": "c", "split": "train", "weight": 1.0 + i}))
+        for i in range(3)]
+    drr = DeficitRoundRobinScheduler(drr_sources, quantum=float("nan"))
+    for active in ([], [99, -1], [0, None, "x", True], [1, 1, 2]):
+        assert isinstance(drr.next_index(active), int)
+    for bad_source, bad_bytes in ((99, 1), (-1, 1), (0, -5), (0, "bad"), ("x", 1)):
+        assert drr.charge(bad_source, bad_bytes) in ERROR_CODE_NAMES
+    blender = MultiConfigBlender([None, {}, {"config": ""}, {"config": "ok", "share": float("nan")},
+                                  {"config": "two", "share": float("inf")}], seed=3)
+    for _ in range(10):
+        assert isinstance(blender.pick_config(), str)
+    assert MultiConfigBlender([]).pick_config() == ""
+    shuffler = SeededWindowOffsetShuffler(window_pages=4, batch_rows=8, seed=5)
+    for bad_state in (None, [], {"queue": "bad"}, {"rng_state": [1, [2, 3], None]}):
+        assert shuffler.restore(bad_state) in ERROR_CODE_NAMES
+    malformed_rows = [
+        0, "row", 17, [], {}, {"row": None}, {"row": {}}, {"row": {"text": None}},
+        {"row": {"text": b"\xff"}}, {"row": {"text": "clean fuzz row"}},
+    ]
+    fuzz_src = _make_mock_source("fuzzstream", malformed_rows, weight=1.0)
+    fuzz_out = io.BytesIO()
+    fuzz_stats = {}
+    assert stream_weighted_sources([fuzz_src], 10, 0, 3, None, 0.0, fuzz_out, {}, "",
+                                   shard_stats=fuzz_stats) in (0, 1)
+    assert fuzz_stats["errors"][fuzz_src.key] >= 1
+    assert fuzz_stats["fetched"][fuzz_src.key] == len(malformed_rows)
+    empty_src = _make_mock_source("emptystream", [], weight=1.0)
+    assert stream_weighted_sources([empty_src], 10, 0, 3, None, 0.0, io.BytesIO(), {}, "") == 0
+    assert stream_weighted_sources([], 10, 0, 3, None, 0.0, io.BytesIO(), {}, "") == 1
+    counts["stream_inputs"] += len(malformed_rows) + 3
+
+    # Cursor/manifest fuzz: malformed manifests, journals, offsets and payloads.
+    for bad_fetcher in (lambda u: None, lambda u: "str", lambda u: [], lambda u: 17,
+                        lambda u: {"parquet_files": None}, lambda u: {"parquet_files": "x"},
+                        lambda u: {"parquet_files": [None, 3, "x", {"filename": ""}]},
+                        lambda u: {"parquet_files": [{"url": "u", "size": float("nan")}]}):
+        result = discover_parquet_shards("ds", "cfg", "train", fetcher=bad_fetcher)
+        assert result["error"] in ERROR_CODE_NAMES
+        assert isinstance(result["shards"], list)
+    bad_manifest_path = "/tmp/wubu_fuzz_manifest.json"
+    for raw in ("not json at all", "[1, 2, 3]", '{"shards": "bad"}', '{"shards": []}'):
+        with open(bad_manifest_path, "w", encoding="utf-8") as handle:
+            handle.write(raw)
+        assert load_shard_manifest(bad_manifest_path)["error"] in ERROR_CODE_NAMES
+        counts["cursor_inputs"] += 1
+    if os.path.exists(bad_manifest_path):
+        os.remove(bad_manifest_path)
+    corrupt_offsets = "/tmp/wubu_fuzz_offsets.json"
+    for raw in ("not json", "[]", '{"a": "bad", "b": -4}'):
+        with open(corrupt_offsets, "w", encoding="utf-8") as handle:
+            handle.write(raw)
+        cursor = MultiShardPageCursor(["a", "b"], offsets_file=corrupt_offsets, batch_rows=4)
+        spec = cursor.next_page_spec()
+        assert len(spec) == 3 and spec[1] >= 0
+        for bad_used in ("bad", -1, 10 ** 6, float("nan")):
+            assert cursor.commit_page(bad_used) == ERR_OUT_OF_RANGE
+        counts["cursor_inputs"] += 1
+    tx = TransactionalCursor("/tmp/wubu_fuzz_tx.json")
+    for bad_offsets in (None, [], {"a": -1}, {"a": float("nan")}, {"a": "bad"}, {"a": True}):
+        assert tx.stage(bad_offsets) in ERROR_CODE_NAMES
+    for bad_rc in ("bad", None, 2, -1):
+        assert tx.commit(True, bad_rc) is False
+    assert cas_offsets("", {}, {}) == ERR_EMPTY_INPUT
+    assert cas_offsets("/tmp/wubu_fuzz_cas.json", None, {}) == ERR_INVALID_TYPE
+    assert cas_offsets("/tmp/wubu_fuzz_cas.json", {"a": float("nan")}, {"a": 1}) == ERR_OUT_OF_RANGE
+    assert sync_offsets([], None) == ERR_INVALID_TYPE
+    counts["cursor_inputs"] += 12
+
+    # Synthetic generator fuzz: malformed difficulties, ranges and expressions.
+    weird_ranges = [None, "bad", {"easy": "bad"}, {"easy": {"add": (5,)}},
+                    {"easy": {"add": "xy"}}, {"hard": {"add": (9, 2)}}]
+    for ranges in weird_ranges:
+        gen = ProgrammaticMathGenerator(seed=5, difficulty_ranges=ranges)
+        tbg = TemplateTextbookGenerator(seed=6, difficulty_ranges=ranges)
+        for difficulty in (None, "", "ultra", 17, "easy"):
+            assert isinstance(gen.next_problem(difficulty=difficulty, max_attempts="bad"), str)
+            assert isinstance(tbg.next_unit(difficulty=difficulty, max_attempts=-3), str)
+            counts["synth_inputs"] += 1
+    for _ in range(120):
+        alphabet = "".join(chr(c) for c in range(32, 127) if chr(c) != "\\")
+        junk = "".join(rng.choice(alphabet) for _ in range(rng.randrange(0, 96)))
+        assert verify_math_expression(junk, rng.uniform(-100.0, 100.0)) in (True, False)
+        assert verify_math_problem(junk) in (True, False)
+        counts["synth_inputs"] += 1
+    for bad_expr in (None, 3.5, b"\xff", {}, "1 +", "1 / 0", "10 ** 500",
+                     "(" * 400 + "1" + ")" * 400):
+        assert verify_math_expression(bad_expr, 1) is False
+        counts["synth_inputs"] += 1
+
+    counts["total"] = sum(counts.values())
+    return counts
 
 
 def run_gap_lane_selftest() -> dict:
@@ -5845,6 +6766,12 @@ def run_self_test() -> int:
     gap_started = time.monotonic()
     gap_lane = run_gap_lane_selftest()
     gap_seconds = time.monotonic() - gap_started
+    oracle_started = time.monotonic()
+    replay_oracles = run_replay_stream_oracle_audit()
+    oracle_seconds = time.monotonic() - oracle_started
+    replay_fuzz_started = time.monotonic()
+    replay_fuzz = run_replay_stream_fuzz_audit()
+    replay_fuzz_seconds = time.monotonic() - replay_fuzz_started
     fuzz_started = time.monotonic()
     boundary_fuzz = run_boundary_fuzz_audit()
     fuzz_seconds = time.monotonic() - fuzz_started
@@ -5853,6 +6780,10 @@ def run_self_test() -> int:
         "self_test": "PASS",
         "gap_lane": gap_lane,
         "gap_lane_seconds": round(gap_seconds, 3),
+        "replay_oracles": replay_oracles,
+        "replay_oracles_seconds": round(oracle_seconds, 3),
+        "replay_fuzz": replay_fuzz,
+        "replay_fuzz_seconds": round(replay_fuzz_seconds, 3),
         "boundary_fuzz": boundary_fuzz,
         "boundary_fuzz_seconds": round(fuzz_seconds, 3),
         "mega_catalog": {
@@ -5905,6 +6836,8 @@ def main() -> int:
                     help="JSON list (inline string or path) of {dataset,config,split,field,weight,offset} objects")
     ap.add_argument("--offsets-file", default="", metavar="PATH",
                     help="JSON map 'dataset|config|split' -> int row offset, loaded at start and updated atomically")
+    ap.add_argument("--shard-stats-file", default="", metavar="PATH",
+                    help="Write per-shard yield/loss counters JSON on exit")
     ap.add_argument("--dry-run-mix", type=int, default=None, metavar="N",
                     help="Print deterministic weighted sampling counts for N draws to stdout and exit")
     # Wave 2C Domain 04 flags
@@ -6094,6 +7027,7 @@ def main() -> int:
 
     out_fp = None
     rc = 0
+    shard_stats = {}
     try:
         out_stream = open(args.out_file, "wb") if args.out_file else sys.stdout.buffer
         if args.out_file:
@@ -6124,6 +7058,7 @@ def main() -> int:
             flush_bytes=args.flush_bytes,
             ramp_rows=args.ramp_rows,
             decontam=decontam,
+            shard_stats=shard_stats,
         )
     except BrokenPipeError:
         silence_broken_stdout()
@@ -6143,6 +7078,8 @@ def main() -> int:
                 out_fp.close()
             except BrokenPipeError:
                 pass
+        if args.shard_stats_file:
+            write_shard_sitrep(args.shard_stats_file, shard_stats)
     return rc
 
 
