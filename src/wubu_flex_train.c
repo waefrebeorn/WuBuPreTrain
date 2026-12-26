@@ -6,6 +6,7 @@
 
 #include <float.h>
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -21,7 +22,9 @@ enum {
     kFlexErrArgs = -1,
     kFlexErrNonFinite = -2,
     kFlexErrAlloc = -3,
-    kFlexErrNumeric = -4
+    kFlexErrNumeric = -4,
+    kFlexErrTimeout = -5,
+    kFlexErrCap = -6
 };
 
 static double flex_clamp(double v, double lo, double hi) {
@@ -1598,11 +1601,25 @@ uint32_t wubu_reward_reference_value(const WuBuRlPrompt *prompt, size_t n_values
 
 int wubu_reward_oracle(const WuBuRewardCfg *cfg, const WuBuRlPrompt *prompt,
                        size_t action, WuBuRewardBreakdown *out) {
-    if (!cfg || !prompt || !out || cfg->n_values == 0) return -1;
+    if (!cfg || !prompt || !out || cfg->n_values == 0) return kFlexErrArgs;
+    if (cfg->n_values > SIZE_MAX / 2) return kFlexErrArgs;
     size_t A = 2 * cfg->n_values;
-    if (action >= A) return -1;
-    double wsum = cfg->w_arithmetic + cfg->w_format + cfg->w_logic;
-    if (!(wsum > 0.0)) return -1;
+    if (action >= A) return kFlexErrArgs;
+    /* Boundary: empty action space / degenerate weights fall back to zeros. */
+    double wa = isfinite(cfg->w_arithmetic) ? cfg->w_arithmetic : 0.0;
+    double wf = isfinite(cfg->w_format) ? cfg->w_format : 0.0;
+    double wl = isfinite(cfg->w_logic) ? cfg->w_logic : 0.0;
+    if (wa < 0.0) wa = 0.0;
+    if (wf < 0.0) wf = 0.0;
+    if (wl < 0.0) wl = 0.0;
+    double wsum = wa + wf + wl;
+    if (!isfinite(wsum) || !(wsum > 0.0)) {
+        out->arithmetic = 0.0;
+        out->format = 0.0;
+        out->logic = 0.0;
+        out->total = 0.0;
+        return kFlexErrArgs;
+    }
     size_t value = action % cfg->n_values;
     int formatted = action >= cfg->n_values;
     uint32_t ref = wubu_reward_reference_value(prompt, cfg->n_values);
@@ -1612,10 +1629,718 @@ int wubu_reward_oracle(const WuBuRewardCfg *cfg, const WuBuRlPrompt *prompt,
     out->arithmetic = arithmetic;
     out->format = format;
     out->logic = logic;
-    out->total = (cfg->w_arithmetic * arithmetic +
-                  cfg->w_format * format +
-                  cfg->w_logic * logic) / wsum;
-    return 0;
+    double total = (wa * arithmetic + wf * format + wl * logic) / wsum;
+    out->total = flex_clamp(isfinite(total) ? total : 0.0, 0.0, 1.0);
+    return kFlexOk;
+}
+
+/* ==========================================================================
+ * GRPO RL: pluggable verifier registry with deterministic timeout isolation
+ *
+ * Verifiers are pure functions: given a prompt plus an action they produce a
+ * score in [0, 1]. Determinism is enforced by charging a bounded work counter
+ * instead of using a wall clock, so identical inputs always produce identical
+ * scores and timeout outcomes. Every verifier handles empty, singleton,
+ * unaligned and capacity-limit shapes with explicit return codes.
+ * ========================================================================== */
+
+typedef enum {
+    WUBU_VERIFIER_MATH = 0,        /* exact / tolerance match on arithmetic */
+    WUBU_VERIFIER_CODE_TEST = 1,   /* deterministic micro unit-test suite */
+    WUBU_VERIFIER_LABEL_MATCH = 2, /* exact / fuzzy string label match */
+    WUBU_VERIFIER_JSON_SCHEMA = 3  /* JSON-schema validation */
+} WuBuVerifierKind;
+
+#define WUBU_VERIFIER_REGISTRY_CAP 8
+#define WUBU_VERIFIER_NAME_MAX 32
+#define WUBU_VERIFIER_REF_MAX 192
+#define WUBU_VERIFIER_DEFAULT_WORK 4096
+
+typedef struct {
+    WuBuVerifierKind kind;
+    char name[WUBU_VERIFIER_NAME_MAX];
+    char reference[WUBU_VERIFIER_REF_MAX];
+    double tolerance;
+    size_t timeout_work;
+    int enabled;
+} WuBuVerifierEntry;
+
+typedef struct {
+    WuBuVerifierEntry entries[WUBU_VERIFIER_REGISTRY_CAP];
+    size_t n_entries;
+} WuBuVerifierRegistry;
+
+typedef struct {
+    double score;
+    int passed;
+    int timed_out;
+    size_t work_used;
+} WuBuVerifierResult;
+
+static void flex_copy_str(char *dst, size_t cap, const char *src) {
+    size_t i = 0;
+    if (!dst || cap == 0) return;
+    if (src) {
+        while (i + 1 < cap && src[i] != '\0') {
+            dst[i] = src[i];
+            ++i;
+        }
+    }
+    dst[i] = '\0';
+}
+
+static int flex_verifier_charge(size_t *used, size_t budget, size_t amount) {
+    if (!used) return 0;
+    if (budget == 0) budget = WUBU_VERIFIER_DEFAULT_WORK;
+    if (amount > budget - (*used > budget ? budget : *used)) {
+        *used = budget;
+        return 1;
+    }
+    *used += amount;
+    return *used > budget;
+}
+
+void wubu_verifier_registry_init(WuBuVerifierRegistry *reg) {
+    if (!reg) return;
+    memset(reg, 0, sizeof(*reg));
+}
+
+int wubu_verifier_registry_add(WuBuVerifierRegistry *reg, WuBuVerifierKind kind,
+                               const char *name, const char *reference,
+                               double tolerance, size_t timeout_work) {
+    if (!reg) return kFlexErrArgs;
+    if (reg->n_entries >= WUBU_VERIFIER_REGISTRY_CAP) return kFlexErrCap;
+    if ((int)kind < (int)WUBU_VERIFIER_MATH ||
+        (int)kind > (int)WUBU_VERIFIER_JSON_SCHEMA) {
+        return kFlexErrArgs;
+    }
+    if (!isfinite(tolerance)) tolerance = 0.0;
+    WuBuVerifierEntry *e = &reg->entries[reg->n_entries++];
+    memset(e, 0, sizeof(*e));
+    e->kind = kind;
+    flex_copy_str(e->name, sizeof(e->name), name ? name : "verifier");
+    flex_copy_str(e->reference, sizeof(e->reference), reference ? reference : "");
+    e->tolerance = tolerance;
+    e->timeout_work = timeout_work ? timeout_work : WUBU_VERIFIER_DEFAULT_WORK;
+    e->enabled = 1;
+    return kFlexOk;
+}
+
+/* ---- Math verifier ---------------------------------------------------- */
+
+static int verifier_math_eval(const WuBuVerifierEntry *e,
+                              const WuBuRlPrompt *prompt, size_t action,
+                              size_t n_values, WuBuVerifierResult *out) {
+    if (n_values == 0 || action >= 2 * n_values) return kFlexErrArgs;
+    uint32_t ref = wubu_reward_reference_value(prompt, n_values);
+    size_t value = action % n_values;
+    double tol = e->tolerance > 0.0 ? e->tolerance : 0.0;
+    double diff = fabs((double)value - (double)ref);
+    if (flex_verifier_charge(&out->work_used, e->timeout_work, 1)) {
+        out->timed_out = 1;
+        return kFlexErrTimeout;
+    }
+    if (diff == 0.0) {
+        out->score = 1.0;
+        out->passed = 1;
+    } else if (tol > 0.0 && diff <= tol) {
+        out->score = flex_clamp(1.0 - diff / (tol + 1.0), 0.0, 1.0);
+        out->passed = 1;
+    } else if (tol > 0.0) {
+        out->score = flex_clamp(1.0 - diff / (8.0 * tol + 1.0), 0.0, 1.0);
+        out->passed = 0;
+    } else {
+        out->score = 0.0;
+        out->passed = 0;
+    }
+    return kFlexOk;
+}
+
+/* ---- Code-test verifier ----------------------------------------------- */
+
+/* Deterministic micro unit-test suite: the candidate implements
+ * f(x) = (value + x) mod n_values; each test compares it to the reference
+ * arithmetic evaluator on a fixed pseudo-random input vector. */
+static int verifier_code_test_eval(const WuBuVerifierEntry *e,
+                                   const WuBuRlPrompt *prompt, size_t action,
+                                   size_t n_values, WuBuVerifierResult *out) {
+    if (n_values == 0 || action >= 2 * n_values) return kFlexErrArgs;
+    size_t value = action % n_values;
+    uint32_t ref = wubu_reward_reference_value(prompt, n_values);
+    const size_t n_tests = 4;
+    size_t pass = 0;
+    for (size_t i = 0; i < n_tests; ++i) {
+        if (flex_verifier_charge(&out->work_used, e->timeout_work, 2)) {
+            out->timed_out = 1;
+            return kFlexErrTimeout;
+        }
+        uint64_t x = (uint64_t)i * 3u + 1u;
+        uint64_t got = ((uint64_t)value + x) % (uint64_t)n_values;
+        uint64_t want = ((uint64_t)ref + x) % (uint64_t)n_values;
+        if (got == want) pass++;
+    }
+    out->score = (double)pass / (double)n_tests;
+    out->passed = pass == n_tests;
+    return kFlexOk;
+}
+
+/* ---- Label matching verifier ------------------------------------------ */
+
+/* Bounded Levenshtein distance with deterministic work accounting. */
+static size_t verifier_edit_distance(const char *a, const char *b,
+                                     size_t *work, size_t budget,
+                                     int *timed_out) {
+    size_t la = strlen(a);
+    size_t lb = strlen(b);
+    if (la == 0) return lb;
+    if (lb == 0) return la;
+    /* Bound the DP table to keep stack usage bounded for capacity limits. */
+    const size_t max_len = 64;
+    if (la > max_len) la = max_len;
+    if (lb > max_len) lb = max_len;
+    size_t prev[65], cur[65];
+    for (size_t j = 0; j <= lb; ++j) prev[j] = j;
+    for (size_t i = 1; i <= la; ++i) {
+        cur[0] = i;
+        for (size_t j = 1; j <= lb; ++j) {
+            if (flex_verifier_charge(work, budget, 1)) {
+                *timed_out = 1;
+                return la > lb ? la : lb;
+            }
+            size_t cost = (a[i - 1] == b[j - 1]) ? 0u : 1u;
+            size_t del = prev[j] + 1u;
+            size_t ins = cur[j - 1] + 1u;
+            size_t sub = prev[j - 1] + cost;
+            size_t m = del < ins ? del : ins;
+            if (sub < m) m = sub;
+            cur[j] = m;
+        }
+        for (size_t j = 0; j <= lb; ++j) prev[j] = cur[j];
+    }
+    return prev[lb];
+}
+
+static int verifier_label_eval(const WuBuVerifierEntry *e,
+                               const WuBuRlPrompt *prompt, size_t action,
+                               size_t n_values, WuBuVerifierResult *out) {
+    (void)prompt;
+    if (n_values == 0 || action >= 2 * n_values) return kFlexErrArgs;
+    char cand[32];
+    size_t value = action % n_values;
+    snprintf(cand, sizeof(cand), "%zu", value);
+    const char *ref = e->reference[0] ? e->reference : cand;
+    size_t tol_len = strlen(ref);
+    int timed_out = 0;
+    size_t dist = verifier_edit_distance(cand, ref, &out->work_used,
+                                         e->timeout_work, &timed_out);
+    if (timed_out) {
+        out->timed_out = 1;
+        return kFlexErrTimeout;
+    }
+    size_t max_len = strlen(cand) > tol_len ? strlen(cand) : tol_len;
+    if (dist == 0) {
+        out->score = 1.0;
+        out->passed = 1;
+        return kFlexOk;
+    }
+    double score = max_len ? 1.0 - (double)dist / (double)max_len : 1.0;
+    if (score < 0.0) score = 0.0;
+    out->score = score;
+    double threshold = e->tolerance > 0.0 ? e->tolerance : 1.0;
+    out->passed = score >= threshold ? 1 : 0;
+    return kFlexOk;
+}
+
+/* ---- JSON schema validation verifier ---------------------------------- */
+
+typedef enum {
+    kJvNull = 0,
+    kJvBool = 1,
+    kJvNum = 2,
+    kJvStr = 3,
+    kJvArr = 4,
+    kJvObj = 5
+} JValueKind;
+
+#define JSV_MAX_NODES 96
+#define JSV_STR_MAX 64
+
+typedef struct {
+    JValueKind kind;
+    double num;
+    int boolean;
+    char str[JSV_STR_MAX];
+    int first_child;
+    int next_sibling;
+    int n_children;
+    char key[JSV_STR_MAX];
+} JNode;
+
+typedef struct {
+    const char *s;
+    size_t len;
+    size_t pos;
+    size_t work;
+    size_t budget;
+    int timed_out;
+    int error;
+    JNode nodes[JSV_MAX_NODES];
+    int n_nodes;
+} JParser;
+
+static void jp_skip_ws(JParser *p) {
+    while (p->pos < p->len) {
+        char c = p->s[p->pos];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+            p->pos++;
+            if (flex_verifier_charge(&p->work, p->budget, 1)) {
+                p->timed_out = 1;
+                return;
+            }
+        } else {
+            break;
+        }
+    }
+}
+
+static int jp_new_node(JParser *p) {
+    if (p->n_nodes >= JSV_MAX_NODES) {
+        p->error = kFlexErrCap;
+        return -1;
+    }
+    int idx = p->n_nodes++;
+    memset(&p->nodes[idx], 0, sizeof(JNode));
+    p->nodes[idx].first_child = -1;
+    p->nodes[idx].next_sibling = -1;
+    return idx;
+}
+
+static int jp_parse_string_raw(JParser *p, char *out, size_t cap) {
+    if (p->pos >= p->len || p->s[p->pos] != '"') {
+        p->error = kFlexErrArgs;
+        return -1;
+    }
+    p->pos++;
+    size_t n = 0;
+    while (p->pos < p->len) {
+        if (flex_verifier_charge(&p->work, p->budget, 1)) {
+            p->timed_out = 1;
+            return -1;
+        }
+        char c = p->s[p->pos++];
+        if (c == '"') {
+            if (out) out[n < cap ? n : cap - 1] = '\0';
+            return 0;
+        }
+        if (c == '\\' && p->pos < p->len) {
+            char esc = p->s[p->pos++];
+            switch (esc) {
+                case 'n': c = '\n'; break;
+                case 't': c = '\t'; break;
+                case 'r': c = '\r'; break;
+                default: c = esc; break;
+            }
+        }
+        if (out && n + 1 < cap) out[n] = c;
+        if (n + 1 < cap) n++;
+    }
+    p->error = kFlexErrArgs;
+    return -1;
+}
+
+static int jp_parse_number(JParser *p, double *out) {
+    size_t start = p->pos;
+    int have_digits = 0;
+    if (p->pos < p->len && (p->s[p->pos] == '-' || p->s[p->pos] == '+')) {
+        p->pos++;
+    }
+    while (p->pos < p->len && p->s[p->pos] >= '0' && p->s[p->pos] <= '9') {
+        p->pos++;
+        have_digits = 1;
+        if (flex_verifier_charge(&p->work, p->budget, 1)) {
+            p->timed_out = 1;
+            return -1;
+        }
+    }
+    if (p->pos < p->len && p->s[p->pos] == '.') {
+        p->pos++;
+        while (p->pos < p->len && p->s[p->pos] >= '0' && p->s[p->pos] <= '9') {
+            p->pos++;
+            have_digits = 1;
+            if (flex_verifier_charge(&p->work, p->budget, 1)) {
+                p->timed_out = 1;
+                return -1;
+            }
+        }
+    }
+    if (!have_digits) {
+        p->error = kFlexErrArgs;
+        return -1;
+    }
+    if (p->pos < p->len && (p->s[p->pos] == 'e' || p->s[p->pos] == 'E')) {
+        p->pos++;
+        if (p->pos < p->len && (p->s[p->pos] == '-' || p->s[p->pos] == '+')) {
+            p->pos++;
+        }
+        while (p->pos < p->len && p->s[p->pos] >= '0' && p->s[p->pos] <= '9') {
+            p->pos++;
+            if (flex_verifier_charge(&p->work, p->budget, 1)) {
+                p->timed_out = 1;
+                return -1;
+            }
+        }
+    }
+    char buf[64];
+    size_t n = p->pos - start;
+    if (n == 0 || n >= sizeof(buf)) {
+        p->error = kFlexErrCap;
+        return -1;
+    }
+    memcpy(buf, p->s + start, n);
+    buf[n] = '\0';
+    *out = strtod(buf, NULL);
+    return isfinite(*out) ? 0 : -1;
+}
+
+static int jp_parse_value(JParser *p, int depth);
+
+static int jp_parse_array(JParser *p, int node, int depth) {
+    p->pos++;
+    p->nodes[node].kind = kJvArr;
+    int prev = -1;
+    jp_skip_ws(p);
+    if (p->timed_out) return -1;
+    if (p->pos < p->len && p->s[p->pos] == ']') {
+        p->pos++;
+        return node;
+    }
+    while (p->pos < p->len) {
+        int child = jp_parse_value(p, depth + 1);
+        if (child < 0) return -1;
+        if (prev < 0) p->nodes[node].first_child = child;
+        else p->nodes[prev].next_sibling = child;
+        prev = child;
+        p->nodes[node].n_children++;
+        jp_skip_ws(p);
+        if (p->pos < p->len && p->s[p->pos] == ',') {
+            p->pos++;
+            continue;
+        }
+        if (p->pos < p->len && p->s[p->pos] == ']') {
+            p->pos++;
+            return node;
+        }
+        p->error = kFlexErrArgs;
+        return -1;
+    }
+    p->error = kFlexErrArgs;
+    return -1;
+}
+
+static int jp_parse_object(JParser *p, int node, int depth) {
+    p->pos++;
+    p->nodes[node].kind = kJvObj;
+    int prev = -1;
+    jp_skip_ws(p);
+    if (p->timed_out) return -1;
+    if (p->pos < p->len && p->s[p->pos] == '}') {
+        p->pos++;
+        return node;
+    }
+    while (p->pos < p->len) {
+        char key[JSV_STR_MAX];
+        key[0] = '\0';
+        if (jp_parse_string_raw(p, key, sizeof(key)) != 0) return -1;
+        jp_skip_ws(p);
+        if (p->pos >= p->len || p->s[p->pos] != ':') {
+            p->error = kFlexErrArgs;
+            return -1;
+        }
+        p->pos++;
+        int child = jp_parse_value(p, depth + 1);
+        if (child < 0) return -1;
+        flex_copy_str(p->nodes[child].key, sizeof(p->nodes[child].key), key);
+        if (prev < 0) p->nodes[node].first_child = child;
+        else p->nodes[prev].next_sibling = child;
+        prev = child;
+        p->nodes[node].n_children++;
+        jp_skip_ws(p);
+        if (p->pos < p->len && p->s[p->pos] == ',') {
+            p->pos++;
+            continue;
+        }
+        if (p->pos < p->len && p->s[p->pos] == '}') {
+            p->pos++;
+            return node;
+        }
+        p->error = kFlexErrArgs;
+        return -1;
+    }
+    p->error = kFlexErrArgs;
+    return -1;
+}
+
+static int jp_parse_value(JParser *p, int depth) {
+    if (depth > 16) {
+        p->error = kFlexErrCap;
+        return -1;
+    }
+    jp_skip_ws(p);
+    if (p->timed_out) return -1;
+    if (p->pos >= p->len) {
+        p->error = kFlexErrArgs;
+        return -1;
+    }
+    char c = p->s[p->pos];
+    int node = jp_new_node(p);
+    if (node < 0) return -1;
+    if (c == '{') return jp_parse_object(p, node, depth);
+    if (c == '[') return jp_parse_array(p, node, depth);
+    if (c == '"') {
+        p->nodes[node].kind = kJvStr;
+        if (jp_parse_string_raw(p, p->nodes[node].str,
+                                sizeof(p->nodes[node].str)) != 0) {
+            return -1;
+        }
+        return node;
+    }
+    if (c == 't' && p->pos + 4 <= p->len &&
+        memcmp(p->s + p->pos, "true", 4) == 0) {
+        p->nodes[node].kind = kJvBool;
+        p->nodes[node].boolean = 1;
+        p->pos += 4;
+        return node;
+    }
+    if (c == 'f' && p->pos + 5 <= p->len &&
+        memcmp(p->s + p->pos, "false", 5) == 0) {
+        p->nodes[node].kind = kJvBool;
+        p->nodes[node].boolean = 0;
+        p->pos += 5;
+        return node;
+    }
+    if (c == 'n' && p->pos + 4 <= p->len &&
+        memcmp(p->s + p->pos, "null", 4) == 0) {
+        p->nodes[node].kind = kJvNull;
+        p->pos += 4;
+        return node;
+    }
+    p->nodes[node].kind = kJvNum;
+    if (jp_parse_number(p, &p->nodes[node].num) != 0) return -1;
+    return node;
+}
+
+static int jsv_parse(JParser *p, const char *text, size_t len,
+                     size_t budget) {
+    memset(p, 0, sizeof(*p));
+    p->s = text;
+    p->len = len;
+    p->budget = budget ? budget : WUBU_VERIFIER_DEFAULT_WORK;
+    int root = jp_parse_value(p, 0);
+    if (root < 0) return p->timed_out ? kFlexErrTimeout
+                                      : (p->error ? p->error : kFlexErrArgs);
+    jp_skip_ws(p);
+    if (p->timed_out) return kFlexErrTimeout;
+    if (p->pos != p->len) return kFlexErrArgs;
+    return root;
+}
+
+static int jnode_child(const JParser *p, int node, const char *key) {
+    if (node < 0 || node >= p->n_nodes) return -1;
+    int c = p->nodes[node].first_child;
+    while (c >= 0 && c < p->n_nodes) {
+        if (strcmp(p->nodes[c].key, key) == 0) return c;
+        c = p->nodes[c].next_sibling;
+    }
+    return -1;
+}
+
+static int jsv_validate_node(const JParser *doc, int dnode,
+                             const JParser *sch, int snode,
+                             size_t *work, size_t budget,
+                             int *passed, int *failed, int *timed_out) {
+    if (flex_verifier_charge(work, budget, 1)) {
+        *timed_out = 1;
+        return kFlexErrTimeout;
+    }
+    if (dnode < 0 || dnode >= doc->n_nodes ||
+        snode < 0 || snode >= sch->n_nodes) {
+        (*failed)++;
+        return kFlexOk;
+    }
+    const JNode *dn = &doc->nodes[dnode];
+    const JNode *sn = &sch->nodes[snode];
+    if (sn->kind != kJvObj) {
+        (*failed)++;
+        return kFlexOk;
+    }
+    int ok = 1;
+    int type_idx = jnode_child(sch, snode, "type");
+    if (type_idx >= 0 && sch->nodes[type_idx].kind == kJvStr) {
+        const char *want = sch->nodes[type_idx].str;
+        int match = 0;
+        if (strcmp(want, "object") == 0) match = (dn->kind == kJvObj);
+        else if (strcmp(want, "array") == 0) match = (dn->kind == kJvArr);
+        else if (strcmp(want, "string") == 0) match = (dn->kind == kJvStr);
+        else if (strcmp(want, "number") == 0) match = (dn->kind == kJvNum);
+        else if (strcmp(want, "boolean") == 0) match = (dn->kind == kJvBool);
+        else if (strcmp(want, "null") == 0) match = (dn->kind == kJvNull);
+        if (!match) ok = 0;
+    }
+    int min_idx = jnode_child(sch, snode, "min");
+    if (min_idx >= 0 && dn->kind == kJvNum &&
+        dn->num < sch->nodes[min_idx].num) {
+        ok = 0;
+    }
+    int max_idx = jnode_child(sch, snode, "max");
+    if (max_idx >= 0 && dn->kind == kJvNum &&
+        dn->num > sch->nodes[max_idx].num) {
+        ok = 0;
+    }
+    int minl_idx = jnode_child(sch, snode, "minLength");
+    int maxl_idx = jnode_child(sch, snode, "maxLength");
+    if (dn->kind == kJvStr) {
+        size_t sl = strlen(dn->str);
+        if (minl_idx >= 0 && (double)sl < sch->nodes[minl_idx].num) ok = 0;
+        if (maxl_idx >= 0 && (double)sl > sch->nodes[maxl_idx].num) ok = 0;
+    }
+    int req_idx = jnode_child(sch, snode, "required");
+    if (req_idx >= 0 && sch->nodes[req_idx].kind == kJvArr &&
+        dn->kind == kJvObj) {
+        int r = sch->nodes[req_idx].first_child;
+        while (r >= 0 && r < sch->n_nodes) {
+            if (sch->nodes[r].kind == kJvStr) {
+                if (jnode_child(doc, dnode, sch->nodes[r].str) < 0) ok = 0;
+            }
+            r = sch->nodes[r].next_sibling;
+        }
+    }
+    int props_idx = jnode_child(sch, snode, "properties");
+    if (props_idx >= 0 && dn->kind == kJvObj) {
+        int prop = sch->nodes[props_idx].first_child;
+        while (prop >= 0 && prop < sch->n_nodes) {
+            int dc = jnode_child(doc, dnode, sch->nodes[prop].key);
+            if (dc >= 0) {
+                int rc = jsv_validate_node(doc, dc, sch, prop, work, budget,
+                                           passed, failed, timed_out);
+                if (rc != kFlexOk) return rc;
+            }
+            prop = sch->nodes[prop].next_sibling;
+        }
+    }
+    int items_idx = jnode_child(sch, snode, "items");
+    if (items_idx >= 0 && dn->kind == kJvArr) {
+        int dc = dn->first_child;
+        while (dc >= 0 && dc < doc->n_nodes) {
+            int rc = jsv_validate_node(doc, dc, sch, items_idx, work, budget,
+                                       passed, failed, timed_out);
+            if (rc != kFlexOk) return rc;
+            dc = doc->nodes[dc].next_sibling;
+        }
+    }
+    if (ok) (*passed)++;
+    else (*failed)++;
+    return kFlexOk;
+}
+
+static int verifier_json_schema_eval(const WuBuVerifierEntry *e,
+                                     const WuBuRlPrompt *prompt, size_t action,
+                                     size_t n_values, WuBuVerifierResult *out) {
+    (void)prompt;
+    if (n_values == 0 || action >= 2 * n_values) return kFlexErrArgs;
+    size_t value = action % n_values;
+    int formatted = action >= n_values ? 1 : 0;
+    uint32_t ref = prompt ? prompt->target : 0;
+    int correct = (value == (size_t)ref) ? 1 : 0;
+    char cand[128];
+    int cn = snprintf(cand, sizeof(cand),
+                      "{\"value\":%zu,\"formatted\":%s,\"correct\":%s}",
+                      value, formatted ? "true" : "false",
+                      correct ? "true" : "false");
+    if (cn <= 0 || (size_t)cn >= sizeof(cand)) return kFlexErrCap;
+    const char *schema = e->reference[0]
+        ? e->reference
+        : "{\"type\":\"object\",\"required\":[\"value\",\"correct\"],"
+          "\"properties\":{\"value\":{\"type\":\"number\",\"min\":0}}}";
+    JParser doc, sch;
+    size_t budget = e->timeout_work ? e->timeout_work
+                                    : WUBU_VERIFIER_DEFAULT_WORK;
+    int dnode = jsv_parse(&doc, cand, (size_t)cn, budget);
+    if (dnode == kFlexErrTimeout) {
+        out->timed_out = 1;
+        return kFlexErrTimeout;
+    }
+    if (dnode < 0) return kFlexErrArgs;
+    int snode = jsv_parse(&sch, schema, strlen(schema), budget);
+    if (snode == kFlexErrTimeout) {
+        out->timed_out = 1;
+        return kFlexErrTimeout;
+    }
+    if (snode < 0) return kFlexErrArgs;
+    int passed = 0, failed = 0, timed_out = 0;
+    size_t work = doc.work + sch.work;
+    int rc = jsv_validate_node(&doc, dnode, &sch, snode, &work, budget,
+                               &passed, &failed, &timed_out);
+    out->work_used = work;
+    if (rc != kFlexOk || timed_out) {
+        out->timed_out = 1;
+        return kFlexErrTimeout;
+    }
+    size_t total = (size_t)(passed + failed);
+    out->score = total ? (double)passed / (double)total : 0.0;
+    out->passed = failed == 0 ? 1 : 0;
+    return kFlexOk;
+}
+
+int wubu_verifier_eval(const WuBuVerifierEntry *entry,
+                       const WuBuRlPrompt *prompt, size_t action,
+                       size_t n_values, WuBuVerifierResult *out) {
+    if (!entry || !prompt || !out) return kFlexErrArgs;
+    memset(out, 0, sizeof(*out));
+    if (n_values == 0) return kFlexErrArgs;
+    switch (entry->kind) {
+        case WUBU_VERIFIER_MATH:
+            return verifier_math_eval(entry, prompt, action, n_values, out);
+        case WUBU_VERIFIER_CODE_TEST:
+            return verifier_code_test_eval(entry, prompt, action, n_values, out);
+        case WUBU_VERIFIER_LABEL_MATCH:
+            return verifier_label_eval(entry, prompt, action, n_values, out);
+        case WUBU_VERIFIER_JSON_SCHEMA:
+            return verifier_json_schema_eval(entry, prompt, action, n_values,
+                                             out);
+        default:
+            return kFlexErrArgs;
+    }
+}
+
+int wubu_verifier_registry_eval(const WuBuVerifierRegistry *reg,
+                                const WuBuRlPrompt *prompt, size_t action,
+                                size_t n_values, WuBuVerifierResult *out) {
+    if (!reg || !prompt || !out || n_values == 0) return kFlexErrArgs;
+    memset(out, 0, sizeof(*out));
+    if (reg->n_entries == 0) return kFlexErrArgs;
+    double best = -1.0;
+    int ran = 0;
+    for (size_t i = 0; i < reg->n_entries; ++i) {
+        const WuBuVerifierEntry *e = &reg->entries[i];
+        if (!e->enabled) continue;
+        WuBuVerifierResult r;
+        int rc = wubu_verifier_eval(e, prompt, action, n_values, &r);
+        if (rc == kFlexErrTimeout) {
+            out->timed_out = 1;
+            continue;
+        }
+        if (rc != kFlexOk) continue;
+        ran = 1;
+        out->work_used += r.work_used;
+        if (r.score > best) {
+            best = r.score;
+            out->score = r.score;
+            out->passed = r.passed;
+        }
+    }
+    if (out->timed_out && !ran) return kFlexErrTimeout;
+    if (!ran) return kFlexErrNumeric;
+    return kFlexOk;
 }
 
 /* ==========================================================================
@@ -2465,6 +3190,499 @@ int wubu_grpo_cold_start(WuBuGrpoPolicy *policy,
 }
 
 /* ==========================================================================
+ * Post-training: packed masked SFT and DPO/IPO/KTO preference objectives
+ *
+ * All shapes (empty, singleton, unaligned, non-multiple-width, capacity-limit)
+ * return deterministic error codes and finite scalar fallbacks. Preference
+ * losses clamp log-prob deltas and losses so non-finite values can never leak
+ * into the optimizer, and reference log-probs are cached in a bounded table.
+ * ========================================================================== */
+
+typedef struct {
+    size_t pack_len;      /* tokens per packed row; 0 = no packing */
+    size_t max_tokens;    /* capacity limit; 0 = unbounded */
+    uint32_t pad_token;
+    double ignore_index;  /* threshold below which loss_mask is zeroed */
+} WuBuSftPackCfg;
+
+typedef struct {
+    uint32_t *tokens;
+    uint8_t *loss_mask;
+    size_t n_tokens;
+    size_t n_rows;
+    size_t *row_offsets;  /* [n_rows + 1] */
+} WuBuSftPackedBatch;
+
+void wubu_sft_packed_destroy(WuBuSftPackedBatch *batch) {
+    if (!batch) return;
+    free(batch->tokens);
+    free(batch->loss_mask);
+    free(batch->row_offsets);
+    memset(batch, 0, sizeof(*batch));
+}
+
+/* Pack a flat token stream into fixed-width rows. Instruction tokens carry a
+ * zero loss mask and are preserved verbatim; padding uses pad_token with a
+ * zero mask so it contributes nothing to the loss. */
+int wubu_sft_pack_batch(const WuBuSftPackCfg *cfg, const uint32_t *tokens,
+                        const uint8_t *loss_mask, size_t n_tokens,
+                        WuBuSftPackedBatch *out) {
+    if (!cfg || !out) return kFlexErrArgs;
+    memset(out, 0, sizeof(*out));
+    if (n_tokens > 0 && !tokens) return kFlexErrArgs;
+    size_t row_width = cfg->pack_len ? cfg->pack_len : n_tokens;
+    size_t n_rows = 0;
+    if (n_tokens > 0) {
+        if (row_width == 0) row_width = 1;
+        if (n_tokens > SIZE_MAX - (row_width - 1)) return kFlexErrArgs;
+        n_rows = (n_tokens + row_width - 1) / row_width;
+    }
+    size_t total = n_rows * row_width;
+    if (n_rows > 0 && total / n_rows != row_width) return kFlexErrArgs;
+    if (cfg->max_tokens > 0 && total > cfg->max_tokens) return kFlexErrCap;
+    out->row_offsets = (size_t *)calloc(n_rows + 1, sizeof(size_t));
+    if (!out->row_offsets) return kFlexErrAlloc;
+    out->n_rows = n_rows;
+    out->n_tokens = total;
+    for (size_t r = 0; r < n_rows; ++r) {
+        out->row_offsets[r] = r * row_width;
+    }
+    out->row_offsets[n_rows] = total;
+    if (total == 0) return kFlexOk;
+    out->tokens = (uint32_t *)calloc(total, sizeof(uint32_t));
+    out->loss_mask = (uint8_t *)calloc(total, sizeof(uint8_t));
+    if (!out->tokens || !out->loss_mask) {
+        wubu_sft_packed_destroy(out);
+        return kFlexErrAlloc;
+    }
+    for (size_t i = 0; i < total; ++i) out->tokens[i] = cfg->pad_token;
+    for (size_t i = 0; i < n_tokens; ++i) {
+        out->tokens[i] = tokens[i];
+        out->loss_mask[i] = loss_mask ? (loss_mask[i] ? 1u : 0u) : 1u;
+    }
+    return kFlexOk;
+}
+
+/* Masked token cross-entropy. Returns kFlexOk with zero loss when no token is
+ * supervised (empty / fully-masked batch fallback). */
+int wubu_sft_masked_loss(size_t vocab_size, const double *logits,
+                         const uint32_t *targets, const uint8_t *loss_mask,
+                         size_t T, double label_smoothing, double *out_loss,
+                         double *out_accuracy, size_t *out_supervised) {
+    if (!out_loss) return kFlexErrArgs;
+    *out_loss = 0.0;
+    if (out_accuracy) *out_accuracy = 0.0;
+    if (out_supervised) *out_supervised = 0;
+    if (T == 0) return kFlexOk;
+    if (vocab_size == 0 || !logits || !targets) return kFlexErrArgs;
+    if (!isfinite(label_smoothing)) return kFlexErrNonFinite;
+    label_smoothing = flex_clamp(label_smoothing, 0.0, 0.99);
+    double total = 0.0;
+    size_t supervised = 0;
+    size_t correct = 0;
+    for (size_t t = 0; t < T; ++t) {
+        if (loss_mask && !loss_mask[t]) continue;
+        if ((size_t)targets[t] >= vocab_size) continue;
+        const double *row = logits + t * vocab_size;
+        double mx = row[0];
+        size_t arg = 0;
+        for (size_t v = 1; v < vocab_size; ++v) {
+            if (!isfinite(row[v])) return kFlexErrNonFinite;
+            if (row[v] > mx) {
+                mx = row[v];
+                arg = v;
+            }
+        }
+        if (!isfinite(mx)) return kFlexErrNonFinite;
+        double sum = 0.0;
+        for (size_t v = 0; v < vocab_size; ++v) {
+            double e = exp(row[v] - mx);
+            if (!isfinite(e)) return kFlexErrNumeric;
+            sum += e;
+        }
+        if (!(sum > 0.0) || !isfinite(sum)) return kFlexErrNumeric;
+        double lse = mx + log(sum);
+        double tgt_logp = row[targets[t]] - lse;
+        double mean_logp = 0.0;
+        for (size_t v = 0; v < vocab_size; ++v) mean_logp += row[v] - lse;
+        mean_logp /= (double)vocab_size;
+        double loss_t = -((1.0 - label_smoothing) * tgt_logp +
+                          label_smoothing * mean_logp);
+        if (!isfinite(loss_t)) return kFlexErrNumeric;
+        if (loss_t > 1e6) loss_t = 1e6;
+        if (loss_t < 0.0) loss_t = 0.0;
+        total += loss_t;
+        supervised++;
+        if (arg == (size_t)targets[t]) correct++;
+    }
+    if (supervised == 0) return kFlexOk;
+    double mean = total / (double)supervised;
+    *out_loss = isfinite(mean) ? flex_clamp(mean, 0.0, 1e6) : 1e6;
+    if (out_accuracy) *out_accuracy = (double)correct / (double)supervised;
+    if (out_supervised) *out_supervised = supervised;
+    return kFlexOk;
+}
+
+typedef struct {
+    size_t vocab_size;
+    size_t d_model;
+    double lr;
+    double grad_clip;
+    double label_smoothing;
+    double loss_ceil;
+    double init_std;
+} WuBuSftCfg;
+
+typedef struct {
+    WuBuSftCfg cfg;
+    double *w;   /* [vocab_size * d_model] */
+    double *b;   /* [vocab_size] */
+    double *gw;
+    double *gb;
+    uint64_t rng;
+} WuBuSftModel;
+
+void wubu_sft_default_cfg(WuBuSftCfg *cfg) {
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->vocab_size = 8;
+    cfg->d_model = 8;
+    cfg->lr = 0.2;
+    cfg->grad_clip = 5.0;
+    cfg->label_smoothing = 0.0;
+    cfg->loss_ceil = 1e6;
+    cfg->init_std = 0.05;
+}
+
+void wubu_sft_model_destroy(WuBuSftModel *m);
+
+int wubu_sft_model_init(WuBuSftModel *m, const WuBuSftCfg *cfg, uint64_t seed) {
+    if (!m || !cfg || cfg->vocab_size == 0 || cfg->d_model == 0) {
+        return kFlexErrArgs;
+    }
+    if (!isfinite(cfg->lr) || !isfinite(cfg->grad_clip) ||
+        !isfinite(cfg->label_smoothing) || !isfinite(cfg->init_std) ||
+        !isfinite(cfg->loss_ceil) || !(cfg->loss_ceil > 0.0)) {
+        return kFlexErrNonFinite;
+    }
+    if (cfg->vocab_size > SIZE_MAX / cfg->d_model) return kFlexErrArgs;
+    memset(m, 0, sizeof(*m));
+    m->cfg = *cfg;
+    size_t nw = cfg->vocab_size * cfg->d_model;
+    m->w = (double *)calloc(nw, sizeof(double));
+    m->b = (double *)calloc(cfg->vocab_size, sizeof(double));
+    m->gw = (double *)calloc(nw, sizeof(double));
+    m->gb = (double *)calloc(cfg->vocab_size, sizeof(double));
+    if (!m->w || !m->b || !m->gw || !m->gb) {
+        wubu_sft_model_destroy(m);
+        return kFlexErrAlloc;
+    }
+    m->rng = seed ? seed : 0x9E3779B97F4A7C15ULL;
+    for (size_t i = 0; i < nw; ++i) {
+        m->w[i] = cfg->init_std * wubu_flex_gaussian(&m->rng);
+    }
+    return kFlexOk;
+}
+
+void wubu_sft_model_destroy(WuBuSftModel *m) {
+    if (!m) return;
+    free(m->w);
+    free(m->b);
+    free(m->gw);
+    free(m->gb);
+    memset(m, 0, sizeof(*m));
+}
+
+static int sft_linear_step(WuBuSftModel *m, const double *hidden, size_t T,
+                           const uint32_t *targets, const uint8_t *loss_mask,
+                           double lr_override, int apply, double *out_loss) {
+    if (!m || !m->w || !m->b || !hidden || !targets) return kFlexErrArgs;
+    if (T == 0) {
+        if (out_loss) *out_loss = 0.0;
+        return kFlexOk;
+    }
+    const size_t V = m->cfg.vocab_size;
+    const size_t d = m->cfg.d_model;
+    if (V == 0 || d == 0) return kFlexErrArgs;
+    double *logits = (double *)calloc(V, sizeof(double));
+    double *probs = (double *)calloc(V, sizeof(double));
+    if (!logits || !probs) {
+        free(logits); free(probs);
+        return kFlexErrAlloc;
+    }
+    if (m->gw) memset(m->gw, 0, V * d * sizeof(double));
+    if (m->gb) memset(m->gb, 0, V * sizeof(double));
+    double total = 0.0;
+    size_t supervised = 0;
+    double ls = flex_clamp(m->cfg.label_smoothing, 0.0, 0.99);
+    for (size_t t = 0; t < T; ++t) {
+        if (loss_mask && !loss_mask[t]) continue;
+        if ((size_t)targets[t] >= V) continue;
+        const double *h = hidden + t * d;
+        for (size_t v = 0; v < V; ++v) {
+            double z = m->b[v] + wubu_flex_dot(m->w + v * d, h, d);
+            if (!isfinite(z)) { free(logits); free(probs); return kFlexErrNonFinite; }
+            logits[v] = z;
+        }
+        if (softmax_stable(logits, V, probs) != 0) {
+            free(logits); free(probs);
+            return kFlexErrNumeric;
+        }
+        double tgt = probs[targets[t]] > 1e-300 ? probs[targets[t]] : 1e-300;
+        double ce = -log(tgt);
+        double dip = 0.0;
+        for (size_t v = 0; v < V; ++v) {
+            dip += probs[v] * log(probs[v] > 1e-300 ? probs[v] : 1e-300);
+        }
+        ce = (1.0 - ls) * ce + ls * (-dip);
+        if (isfinite(ce)) total += ce;
+        supervised++;
+        if (apply && m->gw && m->gb) {
+            for (size_t v = 0; v < V; ++v) {
+                double q = (v == (size_t)targets[t] ? 1.0 : 0.0);
+                double dlog = probs[v] - ((1.0 - ls) * q + ls / (double)V);
+                if (!isfinite(dlog)) dlog = 0.0;
+                m->gb[v] += dlog;
+                double *gw = m->gw + v * d;
+                for (size_t j = 0; j < d; ++j) gw[j] += dlog * h[j];
+            }
+        }
+    }
+    free(logits);
+    free(probs);
+    if (supervised == 0) {
+        if (out_loss) *out_loss = 0.0;
+        return kFlexOk;
+    }
+    double loss = total / (double)supervised;
+    if (!isfinite(loss)) loss = m->cfg.loss_ceil;
+    if (loss < 0.0) loss = 0.0;
+    if (loss > m->cfg.loss_ceil) loss = m->cfg.loss_ceil;
+    if (out_loss) *out_loss = loss;
+    if (!apply || !m->gw || !m->gb) return kFlexOk;
+    double gn2 = flex_safe_norm_sq(m->gw, V * d) + flex_safe_norm_sq(m->gb, V);
+    double gn = isfinite(gn2) ? sqrt(gn2) : 0.0;
+    double scale = 1.0;
+    if (m->cfg.grad_clip > 0.0 && gn > m->cfg.grad_clip) {
+        scale = m->cfg.grad_clip / gn;
+    }
+    double lr = isfinite(lr_override) ? lr_override : m->cfg.lr;
+    double step = lr * scale / (double)supervised;
+    if (!isfinite(step)) step = 0.0;
+    flex_apply_update(m->w, m->gw, V * d, step);
+    flex_apply_update(m->b, m->gb, V, step);
+    if (!wubu_flex_all_finite(m->w, V * d) ||
+        !wubu_flex_all_finite(m->b, V)) {
+        return kFlexErrNumeric;
+    }
+    return kFlexOk;
+}
+
+int wubu_sft_model_loss(const WuBuSftModel *m, const double *hidden, size_t T,
+                        const uint32_t *targets, const uint8_t *loss_mask,
+                        double *out_loss) {
+    if (!m || !m->w || !m->b || !hidden || !targets || !out_loss) {
+        return kFlexErrArgs;
+    }
+    WuBuSftModel *mut = (WuBuSftModel *)m;
+    return sft_linear_step(mut, hidden, T, targets, loss_mask, 0.0, 0,
+                           out_loss);
+}
+
+int wubu_sft_model_step(WuBuSftModel *m, const double *hidden, size_t T,
+                        const uint32_t *targets, const uint8_t *loss_mask,
+                        double *out_loss) {
+    if (!m) return kFlexErrArgs;
+    return sft_linear_step(m, hidden, T, targets, loss_mask, m->cfg.lr, 1,
+                           out_loss);
+}
+
+/* ---- Preference objectives (DPO / IPO / KTO) -------------------------- */
+
+typedef enum {
+    WUBU_PREF_DPO = 0,
+    WUBU_PREF_IPO = 1,
+    WUBU_PREF_KTO = 2
+} WuBuPreferenceObjective;
+
+typedef struct {
+    WuBuPreferenceObjective objective;
+    double beta;
+    double label_smoothing;
+    double logp_clamp;
+    double loss_ceil;
+    size_t capacity;
+} WuBuPreferenceCfg;
+
+typedef struct {
+    double *logp;
+    size_t capacity;
+    size_t used;
+} WuBuRefLogProbCache;
+
+void wubu_preference_default_cfg(WuBuPreferenceCfg *cfg) {
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->objective = WUBU_PREF_DPO;
+    cfg->beta = 0.1;
+    cfg->label_smoothing = 0.0;
+    cfg->logp_clamp = 64.0;
+    cfg->loss_ceil = 1e6;
+    cfg->capacity = 1024;
+}
+
+int wubu_ref_logprob_cache_init(WuBuRefLogProbCache *cache, size_t capacity) {
+    if (!cache) return kFlexErrArgs;
+    memset(cache, 0, sizeof(*cache));
+    if (capacity == 0) return kFlexOk;
+    cache->logp = (double *)calloc(capacity, sizeof(double));
+    if (!cache->logp) return kFlexErrAlloc;
+    cache->capacity = capacity;
+    cache->used = 0;
+    return kFlexOk;
+}
+
+void wubu_ref_logprob_cache_destroy(WuBuRefLogProbCache *cache) {
+    if (!cache) return;
+    free(cache->logp);
+    memset(cache, 0, sizeof(*cache));
+}
+
+/* Mean target log-probability of a token sequence under a logits table. */
+int wubu_sequence_logprob(const double *logits, size_t T, size_t vocab,
+                          const uint32_t *tokens, double *out_logp) {
+    if (!out_logp) return kFlexErrArgs;
+    *out_logp = 0.0;
+    if (T == 0) return kFlexOk; /* singleton/empty scalar fallback */
+    if (!logits || !tokens || vocab == 0) return kFlexErrArgs;
+    double *probs = (double *)calloc(vocab, sizeof(double));
+    if (!probs) return kFlexErrAlloc;
+    double acc = 0.0;
+    for (size_t t = 0; t < T; ++t) {
+        if ((size_t)tokens[t] >= vocab) {
+            free(probs);
+            return kFlexErrArgs;
+        }
+        if (!wubu_flex_all_finite(logits + t * vocab, vocab)) {
+            free(probs);
+            return kFlexErrNonFinite;
+        }
+        if (softmax_stable(logits + t * vocab, vocab, probs) != 0) {
+            free(probs);
+            return kFlexErrNumeric;
+        }
+        double p = probs[tokens[t]] > 1e-300 ? probs[tokens[t]] : 1e-300;
+        acc += log(p);
+    }
+    free(probs);
+    double mean = acc / (double)T;
+    if (!isfinite(mean)) mean = -1e6;
+    *out_logp = flex_clamp(mean, -1e6, 0.0);
+    return kFlexOk;
+}
+
+int wubu_ref_logprob_cache_put(WuBuRefLogProbCache *cache,
+                               const double *logits, size_t T, size_t vocab,
+                               const uint32_t *tokens, double *out_logp) {
+    if (!cache) return kFlexErrArgs;
+    if (cache->used >= cache->capacity) return kFlexErrCap;
+    double lp = 0.0;
+    int rc = wubu_sequence_logprob(logits, T, vocab, tokens, &lp);
+    if (rc != kFlexOk) return rc;
+    cache->logp[cache->used++] = lp;
+    if (out_logp) *out_logp = lp;
+    return kFlexOk;
+}
+
+int wubu_ref_logprob_cache_get(const WuBuRefLogProbCache *cache, size_t index,
+                               double *out_logp) {
+    if (!cache || !out_logp) return kFlexErrArgs;
+    if (index >= cache->used) return kFlexErrArgs;
+    *out_logp = cache->logp[index];
+    return kFlexOk;
+}
+
+static double pref_log_sigmoid(double z) {
+    if (!isfinite(z)) return z > 0.0 ? 0.0 : z;
+    if (z >= 0.0) {
+        double e = exp(-z);
+        return -log1p(e);
+    }
+    return z - log1p(exp(z));
+}
+
+/* Pairwise preference loss given policy and reference sequence log-probs. */
+int wubu_preference_pair_loss(const WuBuPreferenceCfg *cfg,
+                              double policy_chosen_logp,
+                              double policy_rejected_logp,
+                              double ref_chosen_logp,
+                              double ref_rejected_logp,
+                              double *out_loss, double *out_margin) {
+    if (!cfg || !out_loss || !out_margin) return kFlexErrArgs;
+    if (!isfinite(policy_chosen_logp) || !isfinite(policy_rejected_logp) ||
+        !isfinite(ref_chosen_logp) || !isfinite(ref_rejected_logp)) {
+        return kFlexErrNonFinite;
+    }
+    if (!isfinite(cfg->beta) || !(cfg->beta > 0.0)) return kFlexErrArgs;
+    double clamp_abs = (isfinite(cfg->logp_clamp) && cfg->logp_clamp > 0.0)
+                     ? cfg->logp_clamp : 64.0;
+    double p_c = flex_clamp(policy_chosen_logp, -clamp_abs, 0.0);
+    double p_r = flex_clamp(policy_rejected_logp, -clamp_abs, 0.0);
+    double r_c = flex_clamp(ref_chosen_logp, -clamp_abs, 0.0);
+    double r_r = flex_clamp(ref_rejected_logp, -clamp_abs, 0.0);
+    double delta = (p_c - p_r) - (r_c - r_r);
+    if (!isfinite(delta)) delta = 0.0;
+    double z = flex_clamp(cfg->beta * delta, -80.0, 80.0);
+    double ls = flex_clamp(cfg->label_smoothing, 0.0, 0.5);
+    double loss = 0.0;
+    switch (cfg->objective) {
+        case WUBU_PREF_DPO: {
+            double pos = pref_log_sigmoid(z);
+            double neg = pref_log_sigmoid(-z);
+            loss = -((1.0 - ls) * pos + ls * neg);
+            break;
+        }
+        case WUBU_PREF_IPO: {
+            double target = 1.0 / (2.0 * cfg->beta);
+            double diff = delta - target;
+            if (!isfinite(diff)) diff = 0.0;
+            loss = diff * diff;
+            break;
+        }
+        case WUBU_PREF_KTO: {
+            double zc = flex_clamp(cfg->beta * (p_c - r_c), -80.0, 80.0);
+            double zr = flex_clamp(cfg->beta * (r_r - p_r), -80.0, 80.0);
+            double lc = pref_log_sigmoid(zc);
+            double lr = pref_log_sigmoid(zr);
+            loss = -(0.5 * lc + 0.5 * lr);
+            break;
+        }
+        default:
+            return kFlexErrArgs;
+    }
+    if (!isfinite(loss)) loss = cfg->loss_ceil;
+    double cap = (isfinite(cfg->loss_ceil) && cfg->loss_ceil > 0.0)
+               ? cfg->loss_ceil : 1e6;
+    *out_loss = flex_clamp(loss, 0.0, cap);
+    *out_margin = delta;
+    return kFlexOk;
+}
+
+int wubu_preference_accuracy(const double *margins, size_t n,
+                             double *out_accuracy) {
+    if (!out_accuracy) return kFlexErrArgs;
+    *out_accuracy = 0.0;
+    if (n == 0) return kFlexOk; /* empty fallback */
+    if (!margins) return kFlexErrArgs;
+    size_t wins = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (isfinite(margins[i]) && margins[i] > 0.0) wins++;
+    }
+    *out_accuracy = (double)wins / (double)n;
+    return kFlexOk;
+}
+
+/* ==========================================================================
  * CanvasGPT: pages nested inside Poincare balls
  * ========================================================================== */
 
@@ -2896,4 +4114,370 @@ double wubu_canvas_max_coord_bn2(const WuBuCanvas *cv, size_t page_id) {
     size_t n_cells = cv->cfg.grid_w * cv->cfg.grid_h;
     return wubu_flex_max_norm_sq(cv->pages[page_id].coords, n_cells,
                                  cv->cfg.coord_dim);
+}
+
+/* ==========================================================================
+ * Independent differential oracles and deterministic malformed-input fuzz
+ *
+ * These helpers provide brute-force / high-precision reference paths for the
+ * Poincare, projection and truncated-SVD primitives, plus deterministic fuzz
+ * sweeps for the MLA and MTP paths. They never allocate unbounded memory and
+ * return deterministic error codes for malformed shapes.
+ * ========================================================================== */
+
+/* High-precision (long double) reference Poincare distance. Returns
+ * kFlexErrNumeric (with *out_dist = DBL_MAX) when a point lies outside the
+ * open ball, and kFlexErrArgs for empty/degenerate inputs. */
+int wubu_flex_poincare_dist_reference(double c, const double *u,
+                                      const double *v, size_t d,
+                                      double *out_dist) {
+    if (!out_dist) return kFlexErrArgs;
+    *out_dist = 0.0;
+    if (!u || !v || d == 0) return kFlexErrArgs;
+    for (size_t i = 0; i < d; ++i) {
+        if (!isfinite(u[i]) || !isfinite(v[i])) return kFlexErrNonFinite;
+    }
+    if (!isfinite(c) || !(c > 0.0)) return kFlexErrArgs;
+    long double cc = (long double)c;
+    long double uu = 0.0L, vv = 0.0L, diff2 = 0.0L;
+    for (size_t i = 0; i < d; ++i) {
+        long double a = (long double)u[i];
+        long double b = (long double)v[i];
+        uu += a * a;
+        vv += b * b;
+        long double t = a - b;
+        diff2 += t * t;
+    }
+    long double du = 1.0L - cc * uu;
+    long double dv = 1.0L - cc * vv;
+    if (!(du > 0.0L) || !(dv > 0.0L)) {
+        *out_dist = DBL_MAX;
+        return kFlexErrNumeric;
+    }
+    long double alpha = 1.0L + 2.0L * cc * diff2 / (du * dv);
+    if (!(alpha >= 1.0L)) alpha = 1.0L;
+    long double dist = acoshl(alpha) / sqrtl(cc);
+    double out = (double)dist;
+    if (!isfinite(out) || out < 0.0) {
+        *out_dist = DBL_MAX;
+        return kFlexErrNumeric;
+    }
+    *out_dist = out;
+    return kFlexOk;
+}
+
+/* Long-double reference projection onto ||x||^2 <= max_norm_sq within the
+ * open curvature ball. Sanitises non-finite components deterministically. */
+int wubu_flex_ball_project_reference(double c, double *x, size_t d,
+                                     double max_norm_sq) {
+    if (!x) return kFlexErrArgs;
+    if (d == 0) return kFlexOk;
+    int recovered = 0;
+    for (size_t i = 0; i < d; ++i) {
+        if (!isfinite(x[i])) {
+            x[i] = 0.0;
+            recovered = 1;
+        }
+    }
+    long double cc = (isfinite(c) && c > 0.0) ? (long double)c : 0.0L;
+    if (cc == 0.0L) recovered = 1;
+    long double limit = 1.0L;
+    if (isfinite(max_norm_sq) && max_norm_sq >= 0.0) {
+        limit = (long double)max_norm_sq;
+    } else {
+        recovered = 1;
+    }
+    if (cc > 0.0L) {
+        long double interior = 1.0L / cc;
+        if (limit >= interior) {
+            limit = nextafterl(interior, 0.0L);
+            recovered = 1;
+        }
+    }
+    if (!(limit > 0.0L)) {
+        for (size_t i = 0; i < d; ++i) x[i] = 0.0;
+        return recovered ? kFlexErrNonFinite : kFlexOk;
+    }
+    long double ns = 0.0L;
+    for (size_t i = 0; i < d; ++i) {
+        long double v = (long double)x[i];
+        ns += v * v;
+    }
+    if (ns > limit) {
+        long double scale = sqrtl(limit / ns);
+        for (size_t i = 0; i < d; ++i) x[i] = (double)((long double)x[i] * scale);
+    }
+    return recovered ? kFlexErrNonFinite : kFlexOk;
+}
+
+/* Independent rank-k reconstruction by orthogonal (power) iteration with
+ * deflation — intentionally a different algorithm from the Jacobi-based
+ * wubu_flex_svd_rank_k so the two can be compared as differential oracles. */
+int wubu_flex_svd_rank_k_reference(const double *a, size_t m, size_t n,
+                                   size_t k, double *out_approx,
+                                   double *out_rel_err) {
+    if (!a || m == 0 || n == 0) return kFlexErrArgs;
+    if (m > SIZE_MAX / n) return kFlexErrArgs;
+    size_t total = m * n;
+    if (!wubu_flex_all_finite(a, total)) return kFlexErrNonFinite;
+    size_t rank_cap = m < n ? m : n;
+    if (k > rank_cap) k = rank_cap;
+    double *res = (double *)calloc(total, sizeof(double));
+    double *acc = (double *)calloc(total, sizeof(double));
+    double *u = (double *)calloc(m, sizeof(double));
+    double *v = (double *)calloc(n, sizeof(double));
+    double *tmp = (double *)calloc(m > n ? m : n, sizeof(double));
+    if (!res || !acc || !u || !v || !tmp) {
+        free(res); free(acc); free(u); free(v); free(tmp);
+        return kFlexErrAlloc;
+    }
+    memcpy(res, a, total * sizeof(double));
+    for (size_t j = 0; j < n; ++j) v[j] = 1.0 + 0.01 * (double)(j + 1);
+    for (size_t comp = 0; comp < k; ++comp) {
+        double vn = 0.0;
+        for (size_t j = 0; j < n; ++j) vn += v[j] * v[j];
+        if (!(vn > 0.0) || !isfinite(vn)) break;
+        double inv_vn = 1.0 / sqrt(vn);
+        for (size_t j = 0; j < n; ++j) v[j] *= inv_vn;
+        double sigma = 0.0;
+        for (size_t it = 0; it < 64; ++it) {
+            for (size_t r = 0; r < m; ++r) {
+                double sum = 0.0;
+                const double *row = res + r * n;
+                for (size_t j = 0; j < n; ++j) sum += row[j] * v[j];
+                tmp[r] = sum;
+            }
+            double un = 0.0;
+            for (size_t r = 0; r < m; ++r) un += tmp[r] * tmp[r];
+            if (!(un > 0.0) || !isfinite(un)) { sigma = 0.0; break; }
+            double inv_un = 1.0 / sqrt(un);
+            for (size_t r = 0; r < m; ++r) u[r] = tmp[r] * inv_un;
+            for (size_t j = 0; j < n; ++j) {
+                double sum = 0.0;
+                for (size_t r = 0; r < m; ++r) sum += res[r * n + j] * u[r];
+                v[j] = sum;
+            }
+            double nv = 0.0;
+            for (size_t j = 0; j < n; ++j) nv += v[j] * v[j];
+            if (!(nv > 0.0) || !isfinite(nv)) { sigma = 0.0; break; }
+            double inv_nv = 1.0 / sqrt(nv);
+            for (size_t j = 0; j < n; ++j) v[j] *= inv_nv;
+            sigma = sqrt(nv);
+        }
+        if (!(sigma > 1e-15)) break;
+        for (size_t r = 0; r < m; ++r) {
+            for (size_t j = 0; j < n; ++j) {
+                double term = sigma * u[r] * v[j];
+                if (!isfinite(term)) term = 0.0;
+                res[r * n + j] -= term;
+                acc[r * n + j] += term;
+            }
+        }
+    }
+    long double orig2 = 0.0L, diff2 = 0.0L;
+    for (size_t i = 0; i < total; ++i) {
+        long double o = (long double)a[i];
+        long double d = (long double)a[i] - (long double)acc[i];
+        orig2 += o * o;
+        diff2 += d * d;
+    }
+    if (out_approx) memcpy(out_approx, acc, total * sizeof(double));
+    if (out_rel_err) {
+        double rel = 0.0;
+        if (orig2 > 0.0L) {
+            rel = (double)sqrtl(diff2 / orig2);
+        }
+        if (!isfinite(rel) || rel < 0.0) rel = DBL_MAX;
+        *out_rel_err = rel;
+    }
+    free(res); free(acc); free(u); free(v); free(tmp);
+    return kFlexOk;
+}
+
+/* Deterministic fuzz sweep for the numeric primitives: exercises empty,
+ * singleton, malformed non-finite, extreme-scale and capacity-limit shapes
+ * and verifies zero memory faults / finite outputs. */
+int wubu_flex_numeric_fuzz_smoke(uint64_t seed, size_t trials,
+                                 size_t *out_failures) {
+    if (out_failures) *out_failures = 0;
+    size_t failures = 0;
+    /* Deterministic boundary cases. */
+    double empty[1] = {0.0};
+    if (wubu_flex_poincare_dist(0.25, empty, empty, 0) != 0.0) failures++;
+    wubu_flex_ball_project(0.25, empty, 0, 0.5);
+    double proj_one[1] = {10.0};
+    wubu_flex_ball_project(0.25, proj_one, 1, 0.5);
+    if (!isfinite(proj_one[0]) || proj_one[0] * proj_one[0] > 0.5 + 1e-9) {
+        failures++;
+    }
+    double svd_one[1] = {3.0};
+    double svd_out[1] = {0.0};
+    double svd_err = 0.0;
+    if (wubu_flex_svd_rank_k(svd_one, 1, 1, 0, svd_out, &svd_err, NULL) != 0 ||
+        !isfinite(svd_err)) {
+        failures++;
+    }
+    uint64_t rng = seed ? seed : 0x123456789ABCDEFULL;
+    size_t max_d = 17;
+    double *u = (double *)calloc(max_d, sizeof(double));
+    double *v = (double *)calloc(max_d, sizeof(double));
+    double *proj = (double *)calloc(max_d, sizeof(double));
+    double *mat = (double *)calloc(6 * 6, sizeof(double));
+    double *approx = (double *)calloc(6 * 6, sizeof(double));
+    if (!u || !v || !proj || !mat || !approx) {
+        free(u); free(v); free(proj); free(mat); free(approx);
+        return kFlexErrAlloc;
+    }
+    for (size_t t = 0; t < trials; ++t) {
+        size_t d = 1 + (size_t)(wubu_flex_splitmix64(&rng) % max_d);
+        double c = (t % 5 == 0) ? 1e-9 : ((t % 7 == 0) ? 1e3 : 0.25);
+        double lim = (t % 4 == 0) ? 0.5 : 0.9;
+        for (size_t i = 0; i < d; ++i) {
+            u[i] = wubu_flex_gaussian(&rng);
+            v[i] = wubu_flex_gaussian(&rng);
+            if (t % 11 == 0 && i == 0) u[i] = NAN;
+            if (t % 13 == 0 && i == 0) v[i] = INFINITY;
+            if (t % 17 == 0 && i == 0) u[i] = DBL_MAX;
+            proj[i] = (t % 19 == 0 && i == 0) ? -INFINITY : u[i] * 10.0;
+        }
+        double dist = wubu_flex_poincare_dist(c, u, v, d);
+        if (!isfinite(dist) || dist < 0.0) failures++;
+        wubu_flex_ball_project(c, proj, d, lim);
+        if (!wubu_flex_all_finite(proj, d)) failures++;
+        size_t m = 1 + (size_t)(wubu_flex_splitmix64(&rng) % 6);
+        size_t n = 1 + (size_t)(wubu_flex_splitmix64(&rng) % 6);
+        size_t k = (size_t)(wubu_flex_splitmix64(&rng) % (m < n ? m : n));
+        for (size_t i = 0; i < m * n; ++i) {
+            mat[i] = wubu_flex_gaussian(&rng);
+            if (t % 23 == 0 && i == 0) mat[i] = NAN;
+        }
+        double rel = 0.0;
+        int rc = wubu_flex_svd_rank_k(mat, m, n, k, approx, &rel, NULL);
+        if (rc == 0) {
+            if (!wubu_flex_all_finite(approx, m * n) || !isfinite(rel)) {
+                failures++;
+            }
+        } else if (rc != kFlexErrNonFinite) {
+            failures++;
+        }
+    }
+    free(u); free(v); free(proj); free(mat); free(approx);
+    if (out_failures) *out_failures = failures;
+    return failures == 0 ? kFlexOk : kFlexErrNumeric;
+}
+
+/* Deterministic malformed-input fuzz for MLA compress/expand/forward. */
+int wubu_mla_fuzz_smoke(uint64_t seed, size_t trials, size_t *out_failures) {
+    if (out_failures) *out_failures = 0;
+    WuBuMlaCfg cfg;
+    wubu_mla_default_cfg(&cfg);
+    cfg.d_model = 8;
+    cfg.n_heads = 2;
+    cfg.d_head = 4;
+    cfg.d_latent = 2;
+    cfg.d_rope = 2;
+    cfg.c = 0.5;
+    cfg.ball_radius_sq = 0.72;
+    cfg.init_std = 0.1;
+    cfg.causal = 1;
+    WuBuMla mla;
+    if (wubu_mla_init(&mla, &cfg, seed ? seed : 7u) != 0) {
+        return kFlexErrAlloc;
+    }
+    size_t failures = 0;
+    size_t max_t = 8;
+    size_t nd = cfg.n_heads * cfg.d_head;
+    double *h = (double *)calloc(max_t * cfg.d_model, sizeof(double));
+    double *out = (double *)calloc(max_t * cfg.d_model, sizeof(double));
+    double *latent = (double *)calloc(cfg.d_latent, sizeof(double));
+    double *k = (double *)calloc(nd, sizeof(double));
+    double *v = (double *)calloc(nd, sizeof(double));
+    if (!h || !out || !latent || !k || !v) {
+        free(h); free(out); free(latent); free(k); free(v);
+        wubu_mla_destroy(&mla);
+        return kFlexErrAlloc;
+    }
+    if (wubu_mla_kv_compression_ratio(&cfg) < 4.0) failures++;
+    if (wubu_mla_forward(&mla, h, 0, out, NULL) == 0) failures++;
+    uint64_t rng = seed ? seed : 0xABCDEF0123456789ULL;
+    for (size_t t = 0; t < trials; ++t) {
+        size_t T = 1 + (size_t)(wubu_flex_splitmix64(&rng) % max_t);
+        int malformed = (t % 9 == 0);
+        for (size_t i = 0; i < T * cfg.d_model; ++i) {
+            h[i] = wubu_flex_gaussian(&rng);
+        }
+        if (malformed) h[(t % T) * cfg.d_model] = (t % 2 == 0) ? NAN : INFINITY;
+        double max_bn2 = 0.0;
+        int rc = wubu_mla_forward(&mla, h, T, out, &max_bn2);
+        if (malformed) {
+            if (rc == 0) failures++;
+            continue;
+        }
+        if (rc != 0) { failures++; continue; }
+        if (!wubu_flex_all_finite(out, T * cfg.d_model)) failures++;
+        if (!isfinite(max_bn2) || max_bn2 > cfg.ball_radius_sq * 1.01 + 1e-9) {
+            failures++;
+        }
+        if (wubu_mla_compress(&mla, h, latent) != 0) failures++;
+        if (wubu_mla_expand_kv(&mla, latent, k, v) != 0) failures++;
+        if (!wubu_flex_all_finite(latent, cfg.d_latent) ||
+            !wubu_flex_all_finite(k, nd) || !wubu_flex_all_finite(v, nd)) {
+            failures++;
+        }
+    }
+    free(h); free(out); free(latent); free(k); free(v);
+    wubu_mla_destroy(&mla);
+    if (out_failures) *out_failures = failures;
+    return failures == 0 ? kFlexOk : kFlexErrNumeric;
+}
+
+/* Deterministic malformed-input fuzz for MTP forward/loss/adam. */
+int wubu_mtp_fuzz_smoke(uint64_t seed, size_t trials, size_t *out_failures) {
+    if (out_failures) *out_failures = 0;
+    WuBuMtpCfg cfg;
+    wubu_mtp_default_cfg(&cfg);
+    cfg.vocab_size = 8;
+    cfg.d_model = 4;
+    cfg.n_heads = 3;
+    cfg.context_window = 3;
+    cfg.loss_weight = 1.0;
+    cfg.init_std = 0.1;
+    WuBuMtp mtp;
+    if (wubu_mtp_init(&mtp, &cfg, seed ? seed : 11u) != 0) {
+        return kFlexErrAlloc;
+    }
+    size_t failures = 0;
+    uint32_t tokens[12];
+    if (wubu_mtp_forward(&mtp, tokens, 0, NULL, NULL) == 0) failures++;
+    uint64_t rng = seed ? seed : 0x13579BDF2468ACE0ULL;
+    for (size_t t = 0; t < trials; ++t) {
+        size_t T = 1 + (size_t)(wubu_flex_splitmix64(&rng) % 12);
+        int malformed = (t % 7 == 0);
+        for (size_t i = 0; i < T; ++i) {
+            tokens[i] = (uint32_t)(wubu_flex_splitmix64(&rng) %
+                                   (uint64_t)cfg.vocab_size);
+        }
+        if (malformed) tokens[T - 1] = (uint32_t)cfg.vocab_size + 3u;
+        double loss = 0.0;
+        int rc = wubu_mtp_loss_and_grad(&mtp, tokens, T, &loss, NULL);
+        if (malformed) {
+            if (rc == 0) failures++;
+            continue;
+        }
+        if (rc != 0 || !isfinite(loss) || loss < 0.0) {
+            failures++;
+            continue;
+        }
+        if (wubu_mtp_adam_step(&mtp, 1e-2, 0.9, 0.999, 1e-8, 0.0) != 0) {
+            failures++;
+        }
+        if (!wubu_flex_all_finite(mtp.embed, cfg.vocab_size * cfg.d_model) ||
+            !wubu_flex_all_finite(mtp.w_head,
+                                  cfg.n_heads * cfg.vocab_size * cfg.d_model)) {
+            failures++;
+        }
+    }
+    wubu_mtp_destroy(&mtp);
+    if (out_failures) *out_failures = failures;
+    return failures == 0 ? kFlexOk : kFlexErrNumeric;
 }
