@@ -83,8 +83,25 @@ case "$cmd" in
       exit 1
     fi
 
+    mkdir -p "$STATE_ROOT"
+    exec 9>"$STATE_ROOT/.launch.lock"
+    flock -w 30 9 || { echo "ERROR: Could not acquire launch lock" >&2; exit 1; }
+
     run_dir="$STATE_ROOT/$wave_id"
     mkdir -p "$run_dir"
+
+    # Guard against overlapping ticks launching a duplicate worker for the same wave_id or worktree
+    if [[ -f "$run_dir/worker.pid" ]]; then
+      existing_pid="$(cat "$run_dir/worker.pid" 2>/dev/null || true)"
+      if [[ "$existing_pid" =~ ^[0-9]+$ ]] && kill -0 "$existing_pid" 2>/dev/null; then
+        echo "SKIP: wave_id=$wave_id already running (pid=$existing_pid)" >&2
+        exit 0
+      fi
+    fi
+    if pgrep -f "agentastic exec -C ${wt_dir} " >/dev/null 2>&1; then
+      echo "SKIP: worktree $wt_dir already has an active agentastic worker" >&2
+      exit 0
+    fi
 
     # Reuse existing worktree/branch if already created, otherwise create off main
     if [[ ! -d "$wt_dir/.git" && ! -f "$wt_dir/.git" ]]; then

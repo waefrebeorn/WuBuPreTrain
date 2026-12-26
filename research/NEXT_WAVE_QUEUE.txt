@@ -1,0 +1,12 @@
+# Ordered priority queue for WuBu Kickstand Swarm Heartbeat (consumed before Waves 12-20)
+# Format: wave_id | branch | worktree | prompt_file
+phase2_l1 | feat/phase2-l1-catalog-d32-d34 | /workspace/WuBuPreTrain-phase2-l1 | research/swarm_wave_prompts/phase2_lane_1_catalog_d32_d34.md
+phase2_l2 | feat/phase2-l2-gemm-simd-d16-d18 | /workspace/WuBuPreTrain-phase2-l2 | research/swarm_wave_prompts/phase2_lane_2_gemm_simd_d16_d18.md
+phase2_l3 | feat/phase2-l3-physics-d19 | /workspace/WuBuPreTrain-phase2-l3 | research/swarm_wave_prompts/phase2_lane_3_physics_d19.md
+phase2_l4 | feat/phase2-l4-mla-fd-d22 | /workspace/WuBuPreTrain-phase2-l4 | research/swarm_wave_prompts/phase2_lane_4_mla_fd_d22.md
+phase2_l5 | feat/phase2-l5-canvas-d24 | /workspace/WuBuPreTrain-phase2-l5 | research/swarm_wave_prompts/phase2_lane_5_canvas_d24.md
+phase3_l1 | feat/phase3-l1-elr-moe-wiring | /workspace/WuBuPreTrain-phase3-l1 | research/swarm_wave_prompts/phase3_lane_1_elr_moe_wiring.md
+phase3_l2 | feat/phase3-l2-gpu-makefile-wiring | /workspace/WuBuPreTrain-phase3-l2 | research/swarm_wave_prompts/phase3_lane_2_gpu_makefile_wiring.md
+phase3_l3 | feat/phase3-l3-runtime-core-wiring | /workspace/WuBuPreTrain-phase3-l3 | research/swarm_wave_prompts/phase3_lane_3_runtime_core_wiring.md
+phase3_l4 | feat/phase3-l4-runtime-systems-wiring | /workspace/WuBuPreTrain-phase3-l4 | research/swarm_wave_prompts/phase3_lane_4_runtime_systems_wiring.md
+phase3_l5 | feat/phase3-l5-ssm-timing-stability | /workspace/WuBuPreTrain-phase3-l5 | research/swarm_wave_prompts/phase3_lane_5_ssm_timing_stability.md
