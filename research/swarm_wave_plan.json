@@ -1,0 +1,4843 @@
+{
+  "catalog": "NEXT_1000_CODE_GAPS",
+  "generated_date": "2026-12-26",
+  "source_repo": "WuBuPreTrain",
+  "summary": {
+    "total_gaps": 1000,
+    "closed": 0,
+    "open": 1000,
+    "open_by_priority": {
+      "P0": 400,
+      "P1": 400,
+      "P2": 200
+    },
+    "max_workers": 5,
+    "gaps_per_lane": 10,
+    "total_waves": 20
+  },
+  "policy": {
+    "max_workers": 5,
+    "gaps_per_lane": 10,
+    "hot_files": [
+      "Makefile",
+      "src/wubu_main.c",
+      "include/wubu_model.h",
+      "scripts/wubu_regression_eval.sh"
+    ],
+    "conflict_free": true,
+    "prompt_dir": "research/swarm_wave_prompts"
+  },
+  "docket": {
+    "present": true,
+    "n_charges": 14,
+    "verdict_counts": {
+      "CONFIRMED_WEAKNESS": 5,
+      "NEEDS_STRONGER_GATE": 5,
+      "REBUTTED_WITH_PROOF": 4
+    },
+    "unresolved_count": 10
+  },
+  "closed_gaps": [],
+  "waves": [
+    {
+      "wave_id": "wave_01",
+      "status": "queued",
+      "gap_ids": [
+        "GAP-0291",
+        "GAP-0292",
+        "GAP-0701",
+        "GAP-0702",
+        "GAP-0711",
+        "GAP-0712",
+        "GAP-0721",
+        "GAP-0722",
+        "GAP-0731",
+        "GAP-0732",
+        "GAP-0301",
+        "GAP-0302",
+        "GAP-0311",
+        "GAP-0312",
+        "GAP-0321",
+        "GAP-0322",
+        "GAP-0331",
+        "GAP-0332",
+        "GAP-0341",
+        "GAP-0342",
+        "GAP-0801",
+        "GAP-0802",
+        "GAP-0811",
+        "GAP-0812",
+        "GAP-0821",
+        "GAP-0822",
+        "GAP-0831",
+        "GAP-0832",
+        "GAP-0841",
+        "GAP-0842",
+        "GAP-0191",
+        "GAP-0192",
+        "GAP-0221",
+        "GAP-0222",
+        "GAP-0231",
+        "GAP-0232",
+        "GAP-0401",
+        "GAP-0402",
+        "GAP-0411",
+        "GAP-0412",
+        "GAP-0621",
+        "GAP-0622",
+        "GAP-0631",
+        "GAP-0632",
+        "GAP-0641",
+        "GAP-0642",
+        "GAP-0651",
+        "GAP-0652",
+        "GAP-0661",
+        "GAP-0662"
+      ],
+      "gap_count": 50,
+      "priority_mix": {
+        "P0": 50,
+        "P1": 0,
+        "P2": 0
+      },
+      "file_locks": [
+        "scripts/stream_parquet.py",
+        "scripts/wubu_ckpt_tool.py",
+        "src/wubu_bitball.c",
+        "src/wubu_flex_train.c",
+        "src/wubu_kvfs_pager.c",
+        "src/wubu_omni.c",
+        "src/wubu_omni_unify.c"
+      ],
+      "lanes": [
+        {
+          "worker_id": "wave_01_lane_1",
+          "lane": 1,
+          "gap_ids": [
+            "GAP-0291",
+            "GAP-0292",
+            "GAP-0701",
+            "GAP-0702",
+            "GAP-0711",
+            "GAP-0712",
+            "GAP-0721",
+            "GAP-0722",
+            "GAP-0731",
+            "GAP-0732"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 10,
+            "P1": 0,
+            "P2": 0
+          },
+          "file_locks": [
+            "src/wubu_omni.c",
+            "src/wubu_omni_unify.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_01_lane_1.md",
+          "branch": "feat/swarm-wave-01-lane-1",
+          "worktree": "/workspace/WuBuPreTrain-wave01-lane1",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_01_lane_2",
+          "lane": 2,
+          "gap_ids": [
+            "GAP-0301",
+            "GAP-0302",
+            "GAP-0311",
+            "GAP-0312",
+            "GAP-0321",
+            "GAP-0322",
+            "GAP-0331",
+            "GAP-0332",
+            "GAP-0341",
+            "GAP-0342"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 10,
+            "P1": 0,
+            "P2": 0
+          },
+          "file_locks": [
+            "scripts/stream_parquet.py"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_01_lane_2.md",
+          "branch": "feat/swarm-wave-01-lane-2",
+          "worktree": "/workspace/WuBuPreTrain-wave01-lane2",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_01_lane_3",
+          "lane": 3,
+          "gap_ids": [
+            "GAP-0801",
+            "GAP-0802",
+            "GAP-0811",
+            "GAP-0812",
+            "GAP-0821",
+            "GAP-0822",
+            "GAP-0831",
+            "GAP-0832",
+            "GAP-0841",
+            "GAP-0842"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 10,
+            "P1": 0,
+            "P2": 0
+          },
+          "file_locks": [
+            "scripts/wubu_ckpt_tool.py",
+            "src/wubu_bitball.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_01_lane_3.md",
+          "branch": "feat/swarm-wave-01-lane-3",
+          "worktree": "/workspace/WuBuPreTrain-wave01-lane3",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_01_lane_4",
+          "lane": 4,
+          "gap_ids": [
+            "GAP-0191",
+            "GAP-0192",
+            "GAP-0221",
+            "GAP-0222",
+            "GAP-0231",
+            "GAP-0232",
+            "GAP-0401",
+            "GAP-0402",
+            "GAP-0411",
+            "GAP-0412"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 10,
+            "P1": 0,
+            "P2": 0
+          },
+          "file_locks": [
+            "src/wubu_flex_train.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_01_lane_4.md",
+          "branch": "feat/swarm-wave-01-lane-4",
+          "worktree": "/workspace/WuBuPreTrain-wave01-lane4",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_01_lane_5",
+          "lane": 5,
+          "gap_ids": [
+            "GAP-0621",
+            "GAP-0622",
+            "GAP-0631",
+            "GAP-0632",
+            "GAP-0641",
+            "GAP-0642",
+            "GAP-0651",
+            "GAP-0652",
+            "GAP-0661",
+            "GAP-0662"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 10,
+            "P1": 0,
+            "P2": 0
+          },
+          "file_locks": [
+            "src/wubu_kvfs_pager.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_01_lane_5.md",
+          "branch": "feat/swarm-wave-01-lane-5",
+          "worktree": "/workspace/WuBuPreTrain-wave01-lane5",
+          "status": "queued"
+        }
+      ]
+    },
+    {
+      "wave_id": "wave_02",
+      "status": "queued",
+      "gap_ids": [
+        "GAP-0741",
+        "GAP-0742",
+        "GAP-0751",
+        "GAP-0752",
+        "GAP-0761",
+        "GAP-0762",
+        "GAP-0293",
+        "GAP-0294",
+        "GAP-0703",
+        "GAP-0704",
+        "GAP-0351",
+        "GAP-0352",
+        "GAP-0361",
+        "GAP-0362",
+        "GAP-0303",
+        "GAP-0304",
+        "GAP-0313",
+        "GAP-0314",
+        "GAP-0323",
+        "GAP-0324",
+        "GAP-0891",
+        "GAP-0892",
+        "GAP-0941",
+        "GAP-0942",
+        "GAP-0803",
+        "GAP-0804",
+        "GAP-0813",
+        "GAP-0814",
+        "GAP-0823",
+        "GAP-0824",
+        "GAP-0501",
+        "GAP-0502",
+        "GAP-0511",
+        "GAP-0512",
+        "GAP-0521",
+        "GAP-0522",
+        "GAP-0531",
+        "GAP-0532",
+        "GAP-0541",
+        "GAP-0542",
+        "GAP-0421",
+        "GAP-0422",
+        "GAP-0431",
+        "GAP-0432",
+        "GAP-0193",
+        "GAP-0194",
+        "GAP-0223",
+        "GAP-0224",
+        "GAP-0233",
+        "GAP-0234"
+      ],
+      "gap_count": 50,
+      "priority_mix": {
+        "P0": 50,
+        "P1": 0,
+        "P2": 0
+      },
+      "file_locks": [
+        "scripts/stream_parquet.py",
+        "scripts/wubu_ckpt_tool.py",
+        "src/wubu_bitball.c",
+        "src/wubu_flex_infer.c",
+        "src/wubu_flex_train.c",
+        "src/wubu_omni.c",
+        "src/wubu_omni_unify.c"
+      ],
+      "lanes": [
+        {
+          "worker_id": "wave_02_lane_1",
+          "lane": 1,
+          "gap_ids": [
+            "GAP-0741",
+            "GAP-0742",
+            "GAP-0751",
+            "GAP-0752",
+            "GAP-0761",
+            "GAP-0762",
+            "GAP-0293",
+            "GAP-0294",
+            "GAP-0703",
+            "GAP-0704"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 10,
+            "P1": 0,
+            "P2": 0
+          },
+          "file_locks": [
+            "src/wubu_omni.c",
+            "src/wubu_omni_unify.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_02_lane_1.md",
+          "branch": "feat/swarm-wave-02-lane-1",
+          "worktree": "/workspace/WuBuPreTrain-wave02-lane1",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_02_lane_2",
+          "lane": 2,
+          "gap_ids": [
+            "GAP-0351",
+            "GAP-0352",
+            "GAP-0361",
+            "GAP-0362",
+            "GAP-0303",
+            "GAP-0304",
+            "GAP-0313",
+            "GAP-0314",
+            "GAP-0323",
+            "GAP-0324"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 10,
+            "P1": 0,
+            "P2": 0
+          },
+          "file_locks": [
+            "scripts/stream_parquet.py"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_02_lane_2.md",
+          "branch": "feat/swarm-wave-02-lane-2",
+          "worktree": "/workspace/WuBuPreTrain-wave02-lane2",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_02_lane_3",
+          "lane": 3,
+          "gap_ids": [
+            "GAP-0891",
+            "GAP-0892",
+            "GAP-0941",
+            "GAP-0942",
+            "GAP-0803",
+            "GAP-0804",
+            "GAP-0813",
+            "GAP-0814",
+            "GAP-0823",
+            "GAP-0824"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 10,
+            "P1": 0,
+            "P2": 0
+          },
+          "file_locks": [
+            "scripts/wubu_ckpt_tool.py",
+            "src/wubu_bitball.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_02_lane_3.md",
+          "branch": "feat/swarm-wave-02-lane-3",
+          "worktree": "/workspace/WuBuPreTrain-wave02-lane3",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_02_lane_4",
+          "lane": 4,
+          "gap_ids": [
+            "GAP-0501",
+            "GAP-0502",
+            "GAP-0511",
+            "GAP-0512",
+            "GAP-0521",
+            "GAP-0522",
+            "GAP-0531",
+            "GAP-0532",
+            "GAP-0541",
+            "GAP-0542"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 10,
+            "P1": 0,
+            "P2": 0
+          },
+          "file_locks": [
+            "src/wubu_flex_infer.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_02_lane_4.md",
+          "branch": "feat/swarm-wave-02-lane-4",
+          "worktree": "/workspace/WuBuPreTrain-wave02-lane4",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_02_lane_5",
+          "lane": 5,
+          "gap_ids": [
+            "GAP-0421",
+            "GAP-0422",
+            "GAP-0431",
+            "GAP-0432",
+            "GAP-0193",
+            "GAP-0194",
+            "GAP-0223",
+            "GAP-0224",
+            "GAP-0233",
+            "GAP-0234"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 10,
+            "P1": 0,
+            "P2": 0
+          },
+          "file_locks": [
+            "src/wubu_flex_train.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_02_lane_5.md",
+          "branch": "feat/swarm-wave-02-lane-5",
+          "worktree": "/workspace/WuBuPreTrain-wave02-lane5",
+          "status": "queued"
+        }
+      ]
+    },
+    {
+      "wave_id": "wave_03",
+      "status": "queued",
+      "gap_ids": [
+        "GAP-0001",
+        "GAP-0002",
+        "GAP-0011",
+        "GAP-0012",
+        "GAP-0021",
+        "GAP-0022",
+        "GAP-0031",
+        "GAP-0032",
+        "GAP-0041",
+        "GAP-0042",
+        "GAP-0691",
+        "GAP-0692",
+        "GAP-0881",
+        "GAP-0882",
+        "GAP-0623",
+        "GAP-0624",
+        "GAP-0633",
+        "GAP-0634",
+        "GAP-0643",
+        "GAP-0644",
+        "GAP-0713",
+        "GAP-0714",
+        "GAP-0723",
+        "GAP-0724",
+        "GAP-0733",
+        "GAP-0734",
+        "GAP-0743",
+        "GAP-0744",
+        "GAP-0753",
+        "GAP-0754",
+        "GAP-0333",
+        "GAP-0334",
+        "GAP-0343",
+        "GAP-0344",
+        "GAP-0353",
+        "GAP-0354",
+        "GAP-0363",
+        "GAP-0364",
+        "GAP-0305",
+        "GAP-0306",
+        "GAP-0833",
+        "GAP-0834",
+        "GAP-0843",
+        "GAP-0844",
+        "GAP-0893",
+        "GAP-0894",
+        "GAP-0943",
+        "GAP-0944",
+        "GAP-0805",
+        "GAP-0806"
+      ],
+      "gap_count": 50,
+      "priority_mix": {
+        "P0": 46,
+        "P1": 4,
+        "P2": 0
+      },
+      "file_locks": [
+        "scripts/stream_parquet.py",
+        "scripts/wubu_ckpt_tool.py",
+        "src/wubu_bitball.c",
+        "src/wubu_kernels.c",
+        "src/wubu_kvfs_pager.c",
+        "src/wubu_omni.c",
+        "src/wubu_omni_unify.c"
+      ],
+      "lanes": [
+        {
+          "worker_id": "wave_03_lane_1",
+          "lane": 1,
+          "gap_ids": [
+            "GAP-0001",
+            "GAP-0002",
+            "GAP-0011",
+            "GAP-0012",
+            "GAP-0021",
+            "GAP-0022",
+            "GAP-0031",
+            "GAP-0032",
+            "GAP-0041",
+            "GAP-0042"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 10,
+            "P1": 0,
+            "P2": 0
+          },
+          "file_locks": [
+            "src/wubu_kernels.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_03_lane_1.md",
+          "branch": "feat/swarm-wave-03-lane-1",
+          "worktree": "/workspace/WuBuPreTrain-wave03-lane1",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_03_lane_2",
+          "lane": 2,
+          "gap_ids": [
+            "GAP-0691",
+            "GAP-0692",
+            "GAP-0881",
+            "GAP-0882",
+            "GAP-0623",
+            "GAP-0624",
+            "GAP-0633",
+            "GAP-0634",
+            "GAP-0643",
+            "GAP-0644"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 10,
+            "P1": 0,
+            "P2": 0
+          },
+          "file_locks": [
+            "src/wubu_kvfs_pager.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_03_lane_2.md",
+          "branch": "feat/swarm-wave-03-lane-2",
+          "worktree": "/workspace/WuBuPreTrain-wave03-lane2",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_03_lane_3",
+          "lane": 3,
+          "gap_ids": [
+            "GAP-0713",
+            "GAP-0714",
+            "GAP-0723",
+            "GAP-0724",
+            "GAP-0733",
+            "GAP-0734",
+            "GAP-0743",
+            "GAP-0744",
+            "GAP-0753",
+            "GAP-0754"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 10,
+            "P1": 0,
+            "P2": 0
+          },
+          "file_locks": [
+            "src/wubu_omni.c",
+            "src/wubu_omni_unify.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_03_lane_3.md",
+          "branch": "feat/swarm-wave-03-lane-3",
+          "worktree": "/workspace/WuBuPreTrain-wave03-lane3",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_03_lane_4",
+          "lane": 4,
+          "gap_ids": [
+            "GAP-0333",
+            "GAP-0334",
+            "GAP-0343",
+            "GAP-0344",
+            "GAP-0353",
+            "GAP-0354",
+            "GAP-0363",
+            "GAP-0364",
+            "GAP-0305",
+            "GAP-0306"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 8,
+            "P1": 2,
+            "P2": 0
+          },
+          "file_locks": [
+            "scripts/stream_parquet.py"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_03_lane_4.md",
+          "branch": "feat/swarm-wave-03-lane-4",
+          "worktree": "/workspace/WuBuPreTrain-wave03-lane4",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_03_lane_5",
+          "lane": 5,
+          "gap_ids": [
+            "GAP-0833",
+            "GAP-0834",
+            "GAP-0843",
+            "GAP-0844",
+            "GAP-0893",
+            "GAP-0894",
+            "GAP-0943",
+            "GAP-0944",
+            "GAP-0805",
+            "GAP-0806"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 8,
+            "P1": 2,
+            "P2": 0
+          },
+          "file_locks": [
+            "scripts/wubu_ckpt_tool.py",
+            "src/wubu_bitball.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_03_lane_5.md",
+          "branch": "feat/swarm-wave-03-lane-5",
+          "worktree": "/workspace/WuBuPreTrain-wave03-lane5",
+          "status": "queued"
+        }
+      ]
+    },
+    {
+      "wave_id": "wave_04",
+      "status": "queued",
+      "gap_ids": [
+        "GAP-0551",
+        "GAP-0552",
+        "GAP-0503",
+        "GAP-0504",
+        "GAP-0513",
+        "GAP-0514",
+        "GAP-0523",
+        "GAP-0524",
+        "GAP-0533",
+        "GAP-0534",
+        "GAP-0403",
+        "GAP-0404",
+        "GAP-0413",
+        "GAP-0414",
+        "GAP-0423",
+        "GAP-0424",
+        "GAP-0433",
+        "GAP-0434",
+        "GAP-0195",
+        "GAP-0196",
+        "GAP-0851",
+        "GAP-0852",
+        "GAP-0003",
+        "GAP-0004",
+        "GAP-0013",
+        "GAP-0014",
+        "GAP-0023",
+        "GAP-0024",
+        "GAP-0033",
+        "GAP-0034",
+        "GAP-0653",
+        "GAP-0654",
+        "GAP-0663",
+        "GAP-0664",
+        "GAP-0693",
+        "GAP-0694",
+        "GAP-0883",
+        "GAP-0884",
+        "GAP-0625",
+        "GAP-0626",
+        "GAP-0763",
+        "GAP-0764",
+        "GAP-0295",
+        "GAP-0296",
+        "GAP-0705",
+        "GAP-0706",
+        "GAP-0715",
+        "GAP-0716",
+        "GAP-0725",
+        "GAP-0726"
+      ],
+      "gap_count": 50,
+      "priority_mix": {
+        "P0": 38,
+        "P1": 12,
+        "P2": 0
+      },
+      "file_locks": [
+        "src/wubu_flex_infer.c",
+        "src/wubu_flex_train.c",
+        "src/wubu_kernels.c",
+        "src/wubu_kvfs_pager.c",
+        "src/wubu_omni.c",
+        "src/wubu_omni_unify.c"
+      ],
+      "lanes": [
+        {
+          "worker_id": "wave_04_lane_1",
+          "lane": 1,
+          "gap_ids": [
+            "GAP-0551",
+            "GAP-0552",
+            "GAP-0503",
+            "GAP-0504",
+            "GAP-0513",
+            "GAP-0514",
+            "GAP-0523",
+            "GAP-0524",
+            "GAP-0533",
+            "GAP-0534"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 10,
+            "P1": 0,
+            "P2": 0
+          },
+          "file_locks": [
+            "src/wubu_flex_infer.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_04_lane_1.md",
+          "branch": "feat/swarm-wave-04-lane-1",
+          "worktree": "/workspace/WuBuPreTrain-wave04-lane1",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_04_lane_2",
+          "lane": 2,
+          "gap_ids": [
+            "GAP-0403",
+            "GAP-0404",
+            "GAP-0413",
+            "GAP-0414",
+            "GAP-0423",
+            "GAP-0424",
+            "GAP-0433",
+            "GAP-0434",
+            "GAP-0195",
+            "GAP-0196"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 8,
+            "P1": 2,
+            "P2": 0
+          },
+          "file_locks": [
+            "src/wubu_flex_train.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_04_lane_2.md",
+          "branch": "feat/swarm-wave-04-lane-2",
+          "worktree": "/workspace/WuBuPreTrain-wave04-lane2",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_04_lane_3",
+          "lane": 3,
+          "gap_ids": [
+            "GAP-0851",
+            "GAP-0852",
+            "GAP-0003",
+            "GAP-0004",
+            "GAP-0013",
+            "GAP-0014",
+            "GAP-0023",
+            "GAP-0024",
+            "GAP-0033",
+            "GAP-0034"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 10,
+            "P1": 0,
+            "P2": 0
+          },
+          "file_locks": [
+            "src/wubu_kernels.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_04_lane_3.md",
+          "branch": "feat/swarm-wave-04-lane-3",
+          "worktree": "/workspace/WuBuPreTrain-wave04-lane3",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_04_lane_4",
+          "lane": 4,
+          "gap_ids": [
+            "GAP-0653",
+            "GAP-0654",
+            "GAP-0663",
+            "GAP-0664",
+            "GAP-0693",
+            "GAP-0694",
+            "GAP-0883",
+            "GAP-0884",
+            "GAP-0625",
+            "GAP-0626"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 8,
+            "P1": 2,
+            "P2": 0
+          },
+          "file_locks": [
+            "src/wubu_kvfs_pager.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_04_lane_4.md",
+          "branch": "feat/swarm-wave-04-lane-4",
+          "worktree": "/workspace/WuBuPreTrain-wave04-lane4",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_04_lane_5",
+          "lane": 5,
+          "gap_ids": [
+            "GAP-0763",
+            "GAP-0764",
+            "GAP-0295",
+            "GAP-0296",
+            "GAP-0705",
+            "GAP-0706",
+            "GAP-0715",
+            "GAP-0716",
+            "GAP-0725",
+            "GAP-0726"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 2,
+            "P1": 8,
+            "P2": 0
+          },
+          "file_locks": [
+            "src/wubu_omni.c",
+            "src/wubu_omni_unify.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_04_lane_5.md",
+          "branch": "feat/swarm-wave-04-lane-5",
+          "worktree": "/workspace/WuBuPreTrain-wave04-lane5",
+          "status": "queued"
+        }
+      ]
+    },
+    {
+      "wave_id": "wave_05",
+      "status": "queued",
+      "gap_ids": [
+        "GAP-0441",
+        "GAP-0442",
+        "GAP-0451",
+        "GAP-0452",
+        "GAP-0561",
+        "GAP-0562",
+        "GAP-0571",
+        "GAP-0572",
+        "GAP-0443",
+        "GAP-0444",
+        "GAP-0543",
+        "GAP-0544",
+        "GAP-0553",
+        "GAP-0554",
+        "GAP-0505",
+        "GAP-0506",
+        "GAP-0515",
+        "GAP-0516",
+        "GAP-0525",
+        "GAP-0526",
+        "GAP-0043",
+        "GAP-0044",
+        "GAP-0853",
+        "GAP-0854",
+        "GAP-0005",
+        "GAP-0006",
+        "GAP-0015",
+        "GAP-0016",
+        "GAP-0025",
+        "GAP-0026",
+        "GAP-0091",
+        "GAP-0092",
+        "GAP-0181",
+        "GAP-0182",
+        "GAP-0581",
+        "GAP-0582",
+        "GAP-0871",
+        "GAP-0872",
+        "GAP-0093",
+        "GAP-0094",
+        "GAP-0101",
+        "GAP-0102",
+        "GAP-0111",
+        "GAP-0112",
+        "GAP-0121",
+        "GAP-0122",
+        "GAP-0131",
+        "GAP-0132",
+        "GAP-0103",
+        "GAP-0104"
+      ],
+      "gap_count": 50,
+      "priority_mix": {
+        "P0": 38,
+        "P1": 12,
+        "P2": 0
+      },
+      "file_locks": [
+        "src/wubu_ball_ttc.c",
+        "src/wubu_flex_infer.c",
+        "src/wubu_kernels.c",
+        "src/wubu_model.c",
+        "src/wubu_opt.c"
+      ],
+      "lanes": [
+        {
+          "worker_id": "wave_05_lane_1",
+          "lane": 1,
+          "gap_ids": [
+            "GAP-0441",
+            "GAP-0442",
+            "GAP-0451",
+            "GAP-0452",
+            "GAP-0561",
+            "GAP-0562",
+            "GAP-0571",
+            "GAP-0572",
+            "GAP-0443",
+            "GAP-0444"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 10,
+            "P1": 0,
+            "P2": 0
+          },
+          "file_locks": [
+            "src/wubu_ball_ttc.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_05_lane_1.md",
+          "branch": "feat/swarm-wave-05-lane-1",
+          "worktree": "/workspace/WuBuPreTrain-wave05-lane1",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_05_lane_2",
+          "lane": 2,
+          "gap_ids": [
+            "GAP-0543",
+            "GAP-0544",
+            "GAP-0553",
+            "GAP-0554",
+            "GAP-0505",
+            "GAP-0506",
+            "GAP-0515",
+            "GAP-0516",
+            "GAP-0525",
+            "GAP-0526"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 4,
+            "P1": 6,
+            "P2": 0
+          },
+          "file_locks": [
+            "src/wubu_flex_infer.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_05_lane_2.md",
+          "branch": "feat/swarm-wave-05-lane-2",
+          "worktree": "/workspace/WuBuPreTrain-wave05-lane2",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_05_lane_3",
+          "lane": 3,
+          "gap_ids": [
+            "GAP-0043",
+            "GAP-0044",
+            "GAP-0853",
+            "GAP-0854",
+            "GAP-0005",
+            "GAP-0006",
+            "GAP-0015",
+            "GAP-0016",
+            "GAP-0025",
+            "GAP-0026"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 4,
+            "P1": 6,
+            "P2": 0
+          },
+          "file_locks": [
+            "src/wubu_kernels.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_05_lane_3.md",
+          "branch": "feat/swarm-wave-05-lane-3",
+          "worktree": "/workspace/WuBuPreTrain-wave05-lane3",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_05_lane_4",
+          "lane": 4,
+          "gap_ids": [
+            "GAP-0091",
+            "GAP-0092",
+            "GAP-0181",
+            "GAP-0182",
+            "GAP-0581",
+            "GAP-0582",
+            "GAP-0871",
+            "GAP-0872",
+            "GAP-0093",
+            "GAP-0094"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 10,
+            "P1": 0,
+            "P2": 0
+          },
+          "file_locks": [
+            "src/wubu_model.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_05_lane_4.md",
+          "branch": "feat/swarm-wave-05-lane-4",
+          "worktree": "/workspace/WuBuPreTrain-wave05-lane4",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_05_lane_5",
+          "lane": 5,
+          "gap_ids": [
+            "GAP-0101",
+            "GAP-0102",
+            "GAP-0111",
+            "GAP-0112",
+            "GAP-0121",
+            "GAP-0122",
+            "GAP-0131",
+            "GAP-0132",
+            "GAP-0103",
+            "GAP-0104"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 10,
+            "P1": 0,
+            "P2": 0
+          },
+          "file_locks": [
+            "src/wubu_opt.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_05_lane_5.md",
+          "branch": "feat/swarm-wave-05-lane-5",
+          "worktree": "/workspace/WuBuPreTrain-wave05-lane5",
+          "status": "queued"
+        }
+      ]
+    },
+    {
+      "wave_id": "wave_06",
+      "status": "queued",
+      "gap_ids": [
+        "GAP-0241",
+        "GAP-0242",
+        "GAP-0251",
+        "GAP-0252",
+        "GAP-0671",
+        "GAP-0672",
+        "GAP-0243",
+        "GAP-0244",
+        "GAP-0253",
+        "GAP-0254",
+        "GAP-0453",
+        "GAP-0454",
+        "GAP-0563",
+        "GAP-0564",
+        "GAP-0573",
+        "GAP-0574",
+        "GAP-0445",
+        "GAP-0446",
+        "GAP-0455",
+        "GAP-0456",
+        "GAP-0601",
+        "GAP-0602",
+        "GAP-0611",
+        "GAP-0612",
+        "GAP-0681",
+        "GAP-0682",
+        "GAP-0603",
+        "GAP-0604",
+        "GAP-0613",
+        "GAP-0614",
+        "GAP-0183",
+        "GAP-0184",
+        "GAP-0583",
+        "GAP-0584",
+        "GAP-0873",
+        "GAP-0874",
+        "GAP-0095",
+        "GAP-0096",
+        "GAP-0185",
+        "GAP-0186",
+        "GAP-0113",
+        "GAP-0114",
+        "GAP-0123",
+        "GAP-0124",
+        "GAP-0133",
+        "GAP-0134",
+        "GAP-0105",
+        "GAP-0106",
+        "GAP-0115",
+        "GAP-0116"
+      ],
+      "gap_count": 50,
+      "priority_mix": {
+        "P0": 38,
+        "P1": 12,
+        "P2": 0
+      },
+      "file_locks": [
+        "src/wubu_ball_ssm.c",
+        "src/wubu_ball_ttc.c",
+        "src/wubu_kvfs.c",
+        "src/wubu_model.c",
+        "src/wubu_opt.c"
+      ],
+      "lanes": [
+        {
+          "worker_id": "wave_06_lane_1",
+          "lane": 1,
+          "gap_ids": [
+            "GAP-0241",
+            "GAP-0242",
+            "GAP-0251",
+            "GAP-0252",
+            "GAP-0671",
+            "GAP-0672",
+            "GAP-0243",
+            "GAP-0244",
+            "GAP-0253",
+            "GAP-0254"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 10,
+            "P1": 0,
+            "P2": 0
+          },
+          "file_locks": [
+            "src/wubu_ball_ssm.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_06_lane_1.md",
+          "branch": "feat/swarm-wave-06-lane-1",
+          "worktree": "/workspace/WuBuPreTrain-wave06-lane1",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_06_lane_2",
+          "lane": 2,
+          "gap_ids": [
+            "GAP-0453",
+            "GAP-0454",
+            "GAP-0563",
+            "GAP-0564",
+            "GAP-0573",
+            "GAP-0574",
+            "GAP-0445",
+            "GAP-0446",
+            "GAP-0455",
+            "GAP-0456"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 6,
+            "P1": 4,
+            "P2": 0
+          },
+          "file_locks": [
+            "src/wubu_ball_ttc.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_06_lane_2.md",
+          "branch": "feat/swarm-wave-06-lane-2",
+          "worktree": "/workspace/WuBuPreTrain-wave06-lane2",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_06_lane_3",
+          "lane": 3,
+          "gap_ids": [
+            "GAP-0601",
+            "GAP-0602",
+            "GAP-0611",
+            "GAP-0612",
+            "GAP-0681",
+            "GAP-0682",
+            "GAP-0603",
+            "GAP-0604",
+            "GAP-0613",
+            "GAP-0614"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 10,
+            "P1": 0,
+            "P2": 0
+          },
+          "file_locks": [
+            "src/wubu_kvfs.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_06_lane_3.md",
+          "branch": "feat/swarm-wave-06-lane-3",
+          "worktree": "/workspace/WuBuPreTrain-wave06-lane3",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_06_lane_4",
+          "lane": 4,
+          "gap_ids": [
+            "GAP-0183",
+            "GAP-0184",
+            "GAP-0583",
+            "GAP-0584",
+            "GAP-0873",
+            "GAP-0874",
+            "GAP-0095",
+            "GAP-0096",
+            "GAP-0185",
+            "GAP-0186"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 6,
+            "P1": 4,
+            "P2": 0
+          },
+          "file_locks": [
+            "src/wubu_model.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_06_lane_4.md",
+          "branch": "feat/swarm-wave-06-lane-4",
+          "worktree": "/workspace/WuBuPreTrain-wave06-lane4",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_06_lane_5",
+          "lane": 5,
+          "gap_ids": [
+            "GAP-0113",
+            "GAP-0114",
+            "GAP-0123",
+            "GAP-0124",
+            "GAP-0133",
+            "GAP-0134",
+            "GAP-0105",
+            "GAP-0106",
+            "GAP-0115",
+            "GAP-0116"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 6,
+            "P1": 4,
+            "P2": 0
+          },
+          "file_locks": [
+            "src/wubu_opt.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_06_lane_5.md",
+          "branch": "feat/swarm-wave-06-lane-5",
+          "worktree": "/workspace/WuBuPreTrain-wave06-lane5",
+          "status": "queued"
+        }
+      ]
+    },
+    {
+      "wave_id": "wave_07",
+      "status": "queued",
+      "gap_ids": [
+        "GAP-0141",
+        "GAP-0142",
+        "GAP-0151",
+        "GAP-0152",
+        "GAP-0161",
+        "GAP-0162",
+        "GAP-0143",
+        "GAP-0144",
+        "GAP-0153",
+        "GAP-0154",
+        "GAP-0201",
+        "GAP-0202",
+        "GAP-0211",
+        "GAP-0212",
+        "GAP-0203",
+        "GAP-0204",
+        "GAP-0213",
+        "GAP-0214",
+        "GAP-0205",
+        "GAP-0206",
+        "GAP-0261",
+        "GAP-0262",
+        "GAP-0271",
+        "GAP-0272",
+        "GAP-0263",
+        "GAP-0264",
+        "GAP-0273",
+        "GAP-0274",
+        "GAP-0265",
+        "GAP-0266",
+        "GAP-0673",
+        "GAP-0674",
+        "GAP-0245",
+        "GAP-0246",
+        "GAP-0255",
+        "GAP-0256",
+        "GAP-0675",
+        "GAP-0676",
+        "GAP-0247",
+        "GAP-0248",
+        "GAP-0081",
+        "GAP-0082",
+        "GAP-0281",
+        "GAP-0282",
+        "GAP-0083",
+        "GAP-0084",
+        "GAP-0283",
+        "GAP-0284",
+        "GAP-0085",
+        "GAP-0086"
+      ],
+      "gap_count": 50,
+      "priority_mix": {
+        "P0": 36,
+        "P1": 14,
+        "P2": 0
+      },
+      "file_locks": [
+        "src/wubu_ball_attn.c",
+        "src/wubu_ball_moe.c",
+        "src/wubu_ball_ssm.c",
+        "src/wubu_byte_patch.c",
+        "src/wubu_riemann_opt.c"
+      ],
+      "lanes": [
+        {
+          "worker_id": "wave_07_lane_1",
+          "lane": 1,
+          "gap_ids": [
+            "GAP-0141",
+            "GAP-0142",
+            "GAP-0151",
+            "GAP-0152",
+            "GAP-0161",
+            "GAP-0162",
+            "GAP-0143",
+            "GAP-0144",
+            "GAP-0153",
+            "GAP-0154"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 10,
+            "P1": 0,
+            "P2": 0
+          },
+          "file_locks": [
+            "src/wubu_riemann_opt.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_07_lane_1.md",
+          "branch": "feat/swarm-wave-07-lane-1",
+          "worktree": "/workspace/WuBuPreTrain-wave07-lane1",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_07_lane_2",
+          "lane": 2,
+          "gap_ids": [
+            "GAP-0201",
+            "GAP-0202",
+            "GAP-0211",
+            "GAP-0212",
+            "GAP-0203",
+            "GAP-0204",
+            "GAP-0213",
+            "GAP-0214",
+            "GAP-0205",
+            "GAP-0206"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 8,
+            "P1": 2,
+            "P2": 0
+          },
+          "file_locks": [
+            "src/wubu_ball_attn.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_07_lane_2.md",
+          "branch": "feat/swarm-wave-07-lane-2",
+          "worktree": "/workspace/WuBuPreTrain-wave07-lane2",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_07_lane_3",
+          "lane": 3,
+          "gap_ids": [
+            "GAP-0261",
+            "GAP-0262",
+            "GAP-0271",
+            "GAP-0272",
+            "GAP-0263",
+            "GAP-0264",
+            "GAP-0273",
+            "GAP-0274",
+            "GAP-0265",
+            "GAP-0266"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 8,
+            "P1": 2,
+            "P2": 0
+          },
+          "file_locks": [
+            "src/wubu_ball_moe.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_07_lane_3.md",
+          "branch": "feat/swarm-wave-07-lane-3",
+          "worktree": "/workspace/WuBuPreTrain-wave07-lane3",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_07_lane_4",
+          "lane": 4,
+          "gap_ids": [
+            "GAP-0673",
+            "GAP-0674",
+            "GAP-0245",
+            "GAP-0246",
+            "GAP-0255",
+            "GAP-0256",
+            "GAP-0675",
+            "GAP-0676",
+            "GAP-0247",
+            "GAP-0248"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 2,
+            "P1": 8,
+            "P2": 0
+          },
+          "file_locks": [
+            "src/wubu_ball_ssm.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_07_lane_4.md",
+          "branch": "feat/swarm-wave-07-lane-4",
+          "worktree": "/workspace/WuBuPreTrain-wave07-lane4",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_07_lane_5",
+          "lane": 5,
+          "gap_ids": [
+            "GAP-0081",
+            "GAP-0082",
+            "GAP-0281",
+            "GAP-0282",
+            "GAP-0083",
+            "GAP-0084",
+            "GAP-0283",
+            "GAP-0284",
+            "GAP-0085",
+            "GAP-0086"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 8,
+            "P1": 2,
+            "P2": 0
+          },
+          "file_locks": [
+            "src/wubu_byte_patch.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_07_lane_5.md",
+          "branch": "feat/swarm-wave-07-lane-5",
+          "worktree": "/workspace/WuBuPreTrain-wave07-lane5",
+          "status": "queued"
+        }
+      ]
+    },
+    {
+      "wave_id": "wave_08",
+      "status": "queued",
+      "gap_ids": [
+        "GAP-0371",
+        "GAP-0372",
+        "GAP-0381",
+        "GAP-0382",
+        "GAP-0373",
+        "GAP-0374",
+        "GAP-0383",
+        "GAP-0384",
+        "GAP-0375",
+        "GAP-0376",
+        "GAP-0491",
+        "GAP-0492",
+        "GAP-0591",
+        "GAP-0592",
+        "GAP-0493",
+        "GAP-0494",
+        "GAP-0593",
+        "GAP-0594",
+        "GAP-0495",
+        "GAP-0496",
+        "GAP-0683",
+        "GAP-0684",
+        "GAP-0605",
+        "GAP-0606",
+        "GAP-0615",
+        "GAP-0616",
+        "GAP-0685",
+        "GAP-0686",
+        "GAP-0607",
+        "GAP-0608",
+        "GAP-0481",
+        "GAP-0482",
+        "GAP-0781",
+        "GAP-0782",
+        "GAP-0483",
+        "GAP-0484",
+        "GAP-0783",
+        "GAP-0784",
+        "GAP-0485",
+        "GAP-0486",
+        "GAP-0461",
+        "GAP-0462",
+        "GAP-0471",
+        "GAP-0472",
+        "GAP-0463",
+        "GAP-0464",
+        "GAP-0473",
+        "GAP-0474",
+        "GAP-0465",
+        "GAP-0466"
+      ],
+      "gap_count": 50,
+      "priority_mix": {
+        "P0": 34,
+        "P1": 16,
+        "P2": 0
+      },
+      "file_locks": [
+        "src/wubu_curriculum.c",
+        "src/wubu_hive_mesh.c",
+        "src/wubu_kvfs.c",
+        "src/wubu_omni_reason.c",
+        "src/wubu_plato_absorb.c"
+      ],
+      "lanes": [
+        {
+          "worker_id": "wave_08_lane_1",
+          "lane": 1,
+          "gap_ids": [
+            "GAP-0371",
+            "GAP-0372",
+            "GAP-0381",
+            "GAP-0382",
+            "GAP-0373",
+            "GAP-0374",
+            "GAP-0383",
+            "GAP-0384",
+            "GAP-0375",
+            "GAP-0376"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 8,
+            "P1": 2,
+            "P2": 0
+          },
+          "file_locks": [
+            "src/wubu_curriculum.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_08_lane_1.md",
+          "branch": "feat/swarm-wave-08-lane-1",
+          "worktree": "/workspace/WuBuPreTrain-wave08-lane1",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_08_lane_2",
+          "lane": 2,
+          "gap_ids": [
+            "GAP-0491",
+            "GAP-0492",
+            "GAP-0591",
+            "GAP-0592",
+            "GAP-0493",
+            "GAP-0494",
+            "GAP-0593",
+            "GAP-0594",
+            "GAP-0495",
+            "GAP-0496"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 8,
+            "P1": 2,
+            "P2": 0
+          },
+          "file_locks": [
+            "src/wubu_hive_mesh.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_08_lane_2.md",
+          "branch": "feat/swarm-wave-08-lane-2",
+          "worktree": "/workspace/WuBuPreTrain-wave08-lane2",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_08_lane_3",
+          "lane": 3,
+          "gap_ids": [
+            "GAP-0683",
+            "GAP-0684",
+            "GAP-0605",
+            "GAP-0606",
+            "GAP-0615",
+            "GAP-0616",
+            "GAP-0685",
+            "GAP-0686",
+            "GAP-0607",
+            "GAP-0608"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 2,
+            "P1": 8,
+            "P2": 0
+          },
+          "file_locks": [
+            "src/wubu_kvfs.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_08_lane_3.md",
+          "branch": "feat/swarm-wave-08-lane-3",
+          "worktree": "/workspace/WuBuPreTrain-wave08-lane3",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_08_lane_4",
+          "lane": 4,
+          "gap_ids": [
+            "GAP-0481",
+            "GAP-0482",
+            "GAP-0781",
+            "GAP-0782",
+            "GAP-0483",
+            "GAP-0484",
+            "GAP-0783",
+            "GAP-0784",
+            "GAP-0485",
+            "GAP-0486"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 8,
+            "P1": 2,
+            "P2": 0
+          },
+          "file_locks": [
+            "src/wubu_omni_reason.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_08_lane_4.md",
+          "branch": "feat/swarm-wave-08-lane-4",
+          "worktree": "/workspace/WuBuPreTrain-wave08-lane4",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_08_lane_5",
+          "lane": 5,
+          "gap_ids": [
+            "GAP-0461",
+            "GAP-0462",
+            "GAP-0471",
+            "GAP-0472",
+            "GAP-0463",
+            "GAP-0464",
+            "GAP-0473",
+            "GAP-0474",
+            "GAP-0465",
+            "GAP-0466"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 8,
+            "P1": 2,
+            "P2": 0
+          },
+          "file_locks": [
+            "src/wubu_plato_absorb.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_08_lane_5.md",
+          "branch": "feat/swarm-wave-08-lane-5",
+          "worktree": "/workspace/WuBuPreTrain-wave08-lane5",
+          "status": "queued"
+        }
+      ]
+    },
+    {
+      "wave_id": "wave_09",
+      "status": "queued",
+      "gap_ids": [
+        "GAP-0071",
+        "GAP-0072",
+        "GAP-0861",
+        "GAP-0862",
+        "GAP-0073",
+        "GAP-0074",
+        "GAP-0863",
+        "GAP-0864",
+        "GAP-0075",
+        "GAP-0076",
+        "GAP-0163",
+        "GAP-0164",
+        "GAP-0145",
+        "GAP-0146",
+        "GAP-0155",
+        "GAP-0156",
+        "GAP-0165",
+        "GAP-0166",
+        "GAP-0147",
+        "GAP-0148",
+        "GAP-0051",
+        "GAP-0052",
+        "GAP-0061",
+        "GAP-0062",
+        "GAP-0053",
+        "GAP-0054",
+        "GAP-0063",
+        "GAP-0064",
+        "GAP-0055",
+        "GAP-0056",
+        "GAP-0961",
+        "GAP-0962",
+        "GAP-0963",
+        "GAP-0964",
+        "GAP-0965",
+        "GAP-0966",
+        "GAP-0967",
+        "GAP-0968",
+        "GAP-0969",
+        "GAP-0970",
+        "GAP-0951",
+        "GAP-0952",
+        "GAP-0953",
+        "GAP-0954",
+        "GAP-0955",
+        "GAP-0956",
+        "GAP-0957",
+        "GAP-0958",
+        "GAP-0959",
+        "GAP-0960"
+      ],
+      "gap_count": 50,
+      "priority_mix": {
+        "P0": 26,
+        "P1": 20,
+        "P2": 4
+      },
+      "file_locks": [
+        ".github/workflows/ci.yml",
+        "Makefile",
+        "src/wubu_register.c",
+        "src/wubu_riemann_opt.c",
+        "src/wubu_tiling.c"
+      ],
+      "lanes": [
+        {
+          "worker_id": "wave_09_lane_1",
+          "lane": 1,
+          "gap_ids": [
+            "GAP-0071",
+            "GAP-0072",
+            "GAP-0861",
+            "GAP-0862",
+            "GAP-0073",
+            "GAP-0074",
+            "GAP-0863",
+            "GAP-0864",
+            "GAP-0075",
+            "GAP-0076"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 8,
+            "P1": 2,
+            "P2": 0
+          },
+          "file_locks": [
+            "src/wubu_register.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_09_lane_1.md",
+          "branch": "feat/swarm-wave-09-lane-1",
+          "worktree": "/workspace/WuBuPreTrain-wave09-lane1",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_09_lane_2",
+          "lane": 2,
+          "gap_ids": [
+            "GAP-0163",
+            "GAP-0164",
+            "GAP-0145",
+            "GAP-0146",
+            "GAP-0155",
+            "GAP-0156",
+            "GAP-0165",
+            "GAP-0166",
+            "GAP-0147",
+            "GAP-0148"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 2,
+            "P1": 8,
+            "P2": 0
+          },
+          "file_locks": [
+            "src/wubu_riemann_opt.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_09_lane_2.md",
+          "branch": "feat/swarm-wave-09-lane-2",
+          "worktree": "/workspace/WuBuPreTrain-wave09-lane2",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_09_lane_3",
+          "lane": 3,
+          "gap_ids": [
+            "GAP-0051",
+            "GAP-0052",
+            "GAP-0061",
+            "GAP-0062",
+            "GAP-0053",
+            "GAP-0054",
+            "GAP-0063",
+            "GAP-0064",
+            "GAP-0055",
+            "GAP-0056"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 8,
+            "P1": 2,
+            "P2": 0
+          },
+          "file_locks": [
+            "src/wubu_tiling.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_09_lane_3.md",
+          "branch": "feat/swarm-wave-09-lane-3",
+          "worktree": "/workspace/WuBuPreTrain-wave09-lane3",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_09_lane_4",
+          "lane": 4,
+          "gap_ids": [
+            "GAP-0961",
+            "GAP-0962",
+            "GAP-0963",
+            "GAP-0964",
+            "GAP-0965",
+            "GAP-0966",
+            "GAP-0967",
+            "GAP-0968",
+            "GAP-0969",
+            "GAP-0970"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 4,
+            "P1": 4,
+            "P2": 2
+          },
+          "file_locks": [
+            ".github/workflows/ci.yml"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_09_lane_4.md",
+          "branch": "feat/swarm-wave-09-lane-4",
+          "worktree": "/workspace/WuBuPreTrain-wave09-lane4",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_09_lane_5",
+          "lane": 5,
+          "gap_ids": [
+            "GAP-0951",
+            "GAP-0952",
+            "GAP-0953",
+            "GAP-0954",
+            "GAP-0955",
+            "GAP-0956",
+            "GAP-0957",
+            "GAP-0958",
+            "GAP-0959",
+            "GAP-0960"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 4,
+            "P1": 4,
+            "P2": 2
+          },
+          "file_locks": [
+            "Makefile"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_09_lane_5.md",
+          "branch": "feat/swarm-wave-09-lane-5",
+          "worktree": "/workspace/WuBuPreTrain-wave09-lane5",
+          "status": "queued"
+        }
+      ]
+    },
+    {
+      "wave_id": "wave_10",
+      "status": "queued",
+      "gap_ids": [
+        "GAP-0981",
+        "GAP-0982",
+        "GAP-0983",
+        "GAP-0984",
+        "GAP-0985",
+        "GAP-0986",
+        "GAP-0987",
+        "GAP-0988",
+        "GAP-0989",
+        "GAP-0990",
+        "GAP-0971",
+        "GAP-0972",
+        "GAP-0973",
+        "GAP-0974",
+        "GAP-0975",
+        "GAP-0976",
+        "GAP-0977",
+        "GAP-0978",
+        "GAP-0979",
+        "GAP-0980",
+        "GAP-0921",
+        "GAP-0922",
+        "GAP-0923",
+        "GAP-0924",
+        "GAP-0925",
+        "GAP-0926",
+        "GAP-0927",
+        "GAP-0928",
+        "GAP-0929",
+        "GAP-0930",
+        "GAP-0391",
+        "GAP-0392",
+        "GAP-0393",
+        "GAP-0394",
+        "GAP-0395",
+        "GAP-0396",
+        "GAP-0397",
+        "GAP-0398",
+        "GAP-0399",
+        "GAP-0400",
+        "GAP-0931",
+        "GAP-0932",
+        "GAP-0933",
+        "GAP-0934",
+        "GAP-0935",
+        "GAP-0936",
+        "GAP-0937",
+        "GAP-0938",
+        "GAP-0939",
+        "GAP-0940"
+      ],
+      "gap_count": 50,
+      "priority_mix": {
+        "P0": 20,
+        "P1": 20,
+        "P2": 10
+      },
+      "file_locks": [
+        "docs/LIVE_QWEN_BASELINE.md",
+        "docs/QWEN_AND_FRONTIER_STANDARDS.md",
+        "scripts/check_all_headers.sh",
+        "scripts/eval_scorecard.py",
+        "scripts/fetch_corpus.sh",
+        "scripts/hf_omni_catalog.py",
+        "scripts/safety_check.sh",
+        "scripts/stream_omni_parquet.py",
+        "scripts/wubu_qwen_eval.py"
+      ],
+      "lanes": [
+        {
+          "worker_id": "wave_10_lane_1",
+          "lane": 1,
+          "gap_ids": [
+            "GAP-0981",
+            "GAP-0982",
+            "GAP-0983",
+            "GAP-0984",
+            "GAP-0985",
+            "GAP-0986",
+            "GAP-0987",
+            "GAP-0988",
+            "GAP-0989",
+            "GAP-0990"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 4,
+            "P1": 4,
+            "P2": 2
+          },
+          "file_locks": [
+            "docs/LIVE_QWEN_BASELINE.md",
+            "docs/QWEN_AND_FRONTIER_STANDARDS.md"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_10_lane_1.md",
+          "branch": "feat/swarm-wave-10-lane-1",
+          "worktree": "/workspace/WuBuPreTrain-wave10-lane1",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_10_lane_2",
+          "lane": 2,
+          "gap_ids": [
+            "GAP-0971",
+            "GAP-0972",
+            "GAP-0973",
+            "GAP-0974",
+            "GAP-0975",
+            "GAP-0976",
+            "GAP-0977",
+            "GAP-0978",
+            "GAP-0979",
+            "GAP-0980"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 4,
+            "P1": 4,
+            "P2": 2
+          },
+          "file_locks": [
+            "scripts/check_all_headers.sh",
+            "scripts/safety_check.sh"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_10_lane_2.md",
+          "branch": "feat/swarm-wave-10-lane-2",
+          "worktree": "/workspace/WuBuPreTrain-wave10-lane2",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_10_lane_3",
+          "lane": 3,
+          "gap_ids": [
+            "GAP-0921",
+            "GAP-0922",
+            "GAP-0923",
+            "GAP-0924",
+            "GAP-0925",
+            "GAP-0926",
+            "GAP-0927",
+            "GAP-0928",
+            "GAP-0929",
+            "GAP-0930"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 4,
+            "P1": 4,
+            "P2": 2
+          },
+          "file_locks": [
+            "scripts/eval_scorecard.py"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_10_lane_3.md",
+          "branch": "feat/swarm-wave-10-lane-3",
+          "worktree": "/workspace/WuBuPreTrain-wave10-lane3",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_10_lane_4",
+          "lane": 4,
+          "gap_ids": [
+            "GAP-0391",
+            "GAP-0392",
+            "GAP-0393",
+            "GAP-0394",
+            "GAP-0395",
+            "GAP-0396",
+            "GAP-0397",
+            "GAP-0398",
+            "GAP-0399",
+            "GAP-0400"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 4,
+            "P1": 4,
+            "P2": 2
+          },
+          "file_locks": [
+            "scripts/fetch_corpus.sh",
+            "scripts/hf_omni_catalog.py",
+            "scripts/stream_omni_parquet.py"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_10_lane_4.md",
+          "branch": "feat/swarm-wave-10-lane-4",
+          "worktree": "/workspace/WuBuPreTrain-wave10-lane4",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_10_lane_5",
+          "lane": 5,
+          "gap_ids": [
+            "GAP-0931",
+            "GAP-0932",
+            "GAP-0933",
+            "GAP-0934",
+            "GAP-0935",
+            "GAP-0936",
+            "GAP-0937",
+            "GAP-0938",
+            "GAP-0939",
+            "GAP-0940"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 4,
+            "P1": 4,
+            "P2": 2
+          },
+          "file_locks": [
+            "scripts/wubu_qwen_eval.py"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_10_lane_5.md",
+          "branch": "feat/swarm-wave-10-lane-5",
+          "worktree": "/workspace/WuBuPreTrain-wave10-lane5",
+          "status": "queued"
+        }
+      ]
+    },
+    {
+      "wave_id": "wave_11",
+      "status": "queued",
+      "gap_ids": [
+        "GAP-0901",
+        "GAP-0902",
+        "GAP-0903",
+        "GAP-0904",
+        "GAP-0905",
+        "GAP-0906",
+        "GAP-0907",
+        "GAP-0908",
+        "GAP-0909",
+        "GAP-0910",
+        "GAP-0991",
+        "GAP-0992",
+        "GAP-0993",
+        "GAP-0994",
+        "GAP-0995",
+        "GAP-0996",
+        "GAP-0997",
+        "GAP-0998",
+        "GAP-0999",
+        "GAP-1000",
+        "GAP-0771",
+        "GAP-0772",
+        "GAP-0773",
+        "GAP-0774",
+        "GAP-0775",
+        "GAP-0776",
+        "GAP-0777",
+        "GAP-0778",
+        "GAP-0779",
+        "GAP-0780",
+        "GAP-0791",
+        "GAP-0792",
+        "GAP-0793",
+        "GAP-0794",
+        "GAP-0795",
+        "GAP-0796",
+        "GAP-0797",
+        "GAP-0798",
+        "GAP-0799",
+        "GAP-0800",
+        "GAP-0171",
+        "GAP-0172",
+        "GAP-0173",
+        "GAP-0174",
+        "GAP-0175",
+        "GAP-0176",
+        "GAP-0177",
+        "GAP-0178",
+        "GAP-0179",
+        "GAP-0180"
+      ],
+      "gap_count": 50,
+      "priority_mix": {
+        "P0": 20,
+        "P1": 20,
+        "P2": 10
+      },
+      "file_locks": [
+        "scripts/wubu_regression_eval.sh",
+        "src/wubu_bench.c",
+        "src/wubu_omni_systems.c",
+        "src/wubu_omni_world.c",
+        "src/wubu_space.c"
+      ],
+      "lanes": [
+        {
+          "worker_id": "wave_11_lane_1",
+          "lane": 1,
+          "gap_ids": [
+            "GAP-0901",
+            "GAP-0902",
+            "GAP-0903",
+            "GAP-0904",
+            "GAP-0905",
+            "GAP-0906",
+            "GAP-0907",
+            "GAP-0908",
+            "GAP-0909",
+            "GAP-0910"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 4,
+            "P1": 4,
+            "P2": 2
+          },
+          "file_locks": [
+            "scripts/wubu_regression_eval.sh"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_11_lane_1.md",
+          "branch": "feat/swarm-wave-11-lane-1",
+          "worktree": "/workspace/WuBuPreTrain-wave11-lane1",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_11_lane_2",
+          "lane": 2,
+          "gap_ids": [
+            "GAP-0991",
+            "GAP-0992",
+            "GAP-0993",
+            "GAP-0994",
+            "GAP-0995",
+            "GAP-0996",
+            "GAP-0997",
+            "GAP-0998",
+            "GAP-0999",
+            "GAP-1000"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 4,
+            "P1": 4,
+            "P2": 2
+          },
+          "file_locks": [
+            "src/wubu_bench.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_11_lane_2.md",
+          "branch": "feat/swarm-wave-11-lane-2",
+          "worktree": "/workspace/WuBuPreTrain-wave11-lane2",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_11_lane_3",
+          "lane": 3,
+          "gap_ids": [
+            "GAP-0771",
+            "GAP-0772",
+            "GAP-0773",
+            "GAP-0774",
+            "GAP-0775",
+            "GAP-0776",
+            "GAP-0777",
+            "GAP-0778",
+            "GAP-0779",
+            "GAP-0780"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 4,
+            "P1": 4,
+            "P2": 2
+          },
+          "file_locks": [
+            "src/wubu_omni_systems.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_11_lane_3.md",
+          "branch": "feat/swarm-wave-11-lane-3",
+          "worktree": "/workspace/WuBuPreTrain-wave11-lane3",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_11_lane_4",
+          "lane": 4,
+          "gap_ids": [
+            "GAP-0791",
+            "GAP-0792",
+            "GAP-0793",
+            "GAP-0794",
+            "GAP-0795",
+            "GAP-0796",
+            "GAP-0797",
+            "GAP-0798",
+            "GAP-0799",
+            "GAP-0800"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 4,
+            "P1": 4,
+            "P2": 2
+          },
+          "file_locks": [
+            "src/wubu_omni_world.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_11_lane_4.md",
+          "branch": "feat/swarm-wave-11-lane-4",
+          "worktree": "/workspace/WuBuPreTrain-wave11-lane4",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_11_lane_5",
+          "lane": 5,
+          "gap_ids": [
+            "GAP-0171",
+            "GAP-0172",
+            "GAP-0173",
+            "GAP-0174",
+            "GAP-0175",
+            "GAP-0176",
+            "GAP-0177",
+            "GAP-0178",
+            "GAP-0179",
+            "GAP-0180"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 4,
+            "P1": 4,
+            "P2": 2
+          },
+          "file_locks": [
+            "src/wubu_space.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_11_lane_5.md",
+          "branch": "feat/swarm-wave-11-lane-5",
+          "worktree": "/workspace/WuBuPreTrain-wave11-lane5",
+          "status": "queued"
+        }
+      ]
+    },
+    {
+      "wave_id": "wave_12",
+      "status": "queued",
+      "gap_ids": [
+        "GAP-0911",
+        "GAP-0912",
+        "GAP-0913",
+        "GAP-0914",
+        "GAP-0915",
+        "GAP-0916",
+        "GAP-0917",
+        "GAP-0918",
+        "GAP-0919",
+        "GAP-0920",
+        "GAP-0315",
+        "GAP-0316",
+        "GAP-0325",
+        "GAP-0326",
+        "GAP-0335",
+        "GAP-0336",
+        "GAP-0345",
+        "GAP-0346",
+        "GAP-0355",
+        "GAP-0356",
+        "GAP-0815",
+        "GAP-0816",
+        "GAP-0825",
+        "GAP-0826",
+        "GAP-0835",
+        "GAP-0836",
+        "GAP-0845",
+        "GAP-0846",
+        "GAP-0895",
+        "GAP-0896",
+        "GAP-0225",
+        "GAP-0226",
+        "GAP-0235",
+        "GAP-0236",
+        "GAP-0405",
+        "GAP-0406",
+        "GAP-0415",
+        "GAP-0416",
+        "GAP-0425",
+        "GAP-0426",
+        "GAP-0635",
+        "GAP-0636",
+        "GAP-0645",
+        "GAP-0646",
+        "GAP-0655",
+        "GAP-0656",
+        "GAP-0665",
+        "GAP-0666",
+        "GAP-0695",
+        "GAP-0696"
+      ],
+      "gap_count": 50,
+      "priority_mix": {
+        "P0": 4,
+        "P1": 44,
+        "P2": 2
+      },
+      "file_locks": [
+        "scripts/stream_parquet.py",
+        "scripts/wubu_ckpt_tool.py",
+        "src/wubu_bitball.c",
+        "src/wubu_flex_train.c",
+        "src/wubu_kvfs_pager.c",
+        "tests/test_standards_gate.c"
+      ],
+      "lanes": [
+        {
+          "worker_id": "wave_12_lane_1",
+          "lane": 1,
+          "gap_ids": [
+            "GAP-0911",
+            "GAP-0912",
+            "GAP-0913",
+            "GAP-0914",
+            "GAP-0915",
+            "GAP-0916",
+            "GAP-0917",
+            "GAP-0918",
+            "GAP-0919",
+            "GAP-0920"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 4,
+            "P1": 4,
+            "P2": 2
+          },
+          "file_locks": [
+            "tests/test_standards_gate.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_12_lane_1.md",
+          "branch": "feat/swarm-wave-12-lane-1",
+          "worktree": "/workspace/WuBuPreTrain-wave12-lane1",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_12_lane_2",
+          "lane": 2,
+          "gap_ids": [
+            "GAP-0315",
+            "GAP-0316",
+            "GAP-0325",
+            "GAP-0326",
+            "GAP-0335",
+            "GAP-0336",
+            "GAP-0345",
+            "GAP-0346",
+            "GAP-0355",
+            "GAP-0356"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 0,
+            "P1": 10,
+            "P2": 0
+          },
+          "file_locks": [
+            "scripts/stream_parquet.py"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_12_lane_2.md",
+          "branch": "feat/swarm-wave-12-lane-2",
+          "worktree": "/workspace/WuBuPreTrain-wave12-lane2",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_12_lane_3",
+          "lane": 3,
+          "gap_ids": [
+            "GAP-0815",
+            "GAP-0816",
+            "GAP-0825",
+            "GAP-0826",
+            "GAP-0835",
+            "GAP-0836",
+            "GAP-0845",
+            "GAP-0846",
+            "GAP-0895",
+            "GAP-0896"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 0,
+            "P1": 10,
+            "P2": 0
+          },
+          "file_locks": [
+            "scripts/wubu_ckpt_tool.py",
+            "src/wubu_bitball.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_12_lane_3.md",
+          "branch": "feat/swarm-wave-12-lane-3",
+          "worktree": "/workspace/WuBuPreTrain-wave12-lane3",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_12_lane_4",
+          "lane": 4,
+          "gap_ids": [
+            "GAP-0225",
+            "GAP-0226",
+            "GAP-0235",
+            "GAP-0236",
+            "GAP-0405",
+            "GAP-0406",
+            "GAP-0415",
+            "GAP-0416",
+            "GAP-0425",
+            "GAP-0426"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 0,
+            "P1": 10,
+            "P2": 0
+          },
+          "file_locks": [
+            "src/wubu_flex_train.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_12_lane_4.md",
+          "branch": "feat/swarm-wave-12-lane-4",
+          "worktree": "/workspace/WuBuPreTrain-wave12-lane4",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_12_lane_5",
+          "lane": 5,
+          "gap_ids": [
+            "GAP-0635",
+            "GAP-0636",
+            "GAP-0645",
+            "GAP-0646",
+            "GAP-0655",
+            "GAP-0656",
+            "GAP-0665",
+            "GAP-0666",
+            "GAP-0695",
+            "GAP-0696"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 0,
+            "P1": 10,
+            "P2": 0
+          },
+          "file_locks": [
+            "src/wubu_kvfs_pager.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_12_lane_5.md",
+          "branch": "feat/swarm-wave-12-lane-5",
+          "worktree": "/workspace/WuBuPreTrain-wave12-lane5",
+          "status": "queued"
+        }
+      ]
+    },
+    {
+      "wave_id": "wave_13",
+      "status": "queued",
+      "gap_ids": [
+        "GAP-0735",
+        "GAP-0736",
+        "GAP-0745",
+        "GAP-0746",
+        "GAP-0755",
+        "GAP-0756",
+        "GAP-0765",
+        "GAP-0766",
+        "GAP-0297",
+        "GAP-0298",
+        "GAP-0365",
+        "GAP-0366",
+        "GAP-0307",
+        "GAP-0308",
+        "GAP-0317",
+        "GAP-0318",
+        "GAP-0327",
+        "GAP-0328",
+        "GAP-0337",
+        "GAP-0338",
+        "GAP-0945",
+        "GAP-0946",
+        "GAP-0807",
+        "GAP-0808",
+        "GAP-0817",
+        "GAP-0818",
+        "GAP-0827",
+        "GAP-0828",
+        "GAP-0837",
+        "GAP-0838",
+        "GAP-0535",
+        "GAP-0536",
+        "GAP-0545",
+        "GAP-0546",
+        "GAP-0555",
+        "GAP-0556",
+        "GAP-0507",
+        "GAP-0508",
+        "GAP-0517",
+        "GAP-0518",
+        "GAP-0435",
+        "GAP-0436",
+        "GAP-0197",
+        "GAP-0198",
+        "GAP-0227",
+        "GAP-0228",
+        "GAP-0237",
+        "GAP-0238",
+        "GAP-0407",
+        "GAP-0408"
+      ],
+      "gap_count": 50,
+      "priority_mix": {
+        "P0": 0,
+        "P1": 50,
+        "P2": 0
+      },
+      "file_locks": [
+        "scripts/stream_parquet.py",
+        "scripts/wubu_ckpt_tool.py",
+        "src/wubu_bitball.c",
+        "src/wubu_flex_infer.c",
+        "src/wubu_flex_train.c",
+        "src/wubu_omni.c",
+        "src/wubu_omni_unify.c"
+      ],
+      "lanes": [
+        {
+          "worker_id": "wave_13_lane_1",
+          "lane": 1,
+          "gap_ids": [
+            "GAP-0735",
+            "GAP-0736",
+            "GAP-0745",
+            "GAP-0746",
+            "GAP-0755",
+            "GAP-0756",
+            "GAP-0765",
+            "GAP-0766",
+            "GAP-0297",
+            "GAP-0298"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 0,
+            "P1": 10,
+            "P2": 0
+          },
+          "file_locks": [
+            "src/wubu_omni.c",
+            "src/wubu_omni_unify.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_13_lane_1.md",
+          "branch": "feat/swarm-wave-13-lane-1",
+          "worktree": "/workspace/WuBuPreTrain-wave13-lane1",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_13_lane_2",
+          "lane": 2,
+          "gap_ids": [
+            "GAP-0365",
+            "GAP-0366",
+            "GAP-0307",
+            "GAP-0308",
+            "GAP-0317",
+            "GAP-0318",
+            "GAP-0327",
+            "GAP-0328",
+            "GAP-0337",
+            "GAP-0338"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 0,
+            "P1": 10,
+            "P2": 0
+          },
+          "file_locks": [
+            "scripts/stream_parquet.py"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_13_lane_2.md",
+          "branch": "feat/swarm-wave-13-lane-2",
+          "worktree": "/workspace/WuBuPreTrain-wave13-lane2",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_13_lane_3",
+          "lane": 3,
+          "gap_ids": [
+            "GAP-0945",
+            "GAP-0946",
+            "GAP-0807",
+            "GAP-0808",
+            "GAP-0817",
+            "GAP-0818",
+            "GAP-0827",
+            "GAP-0828",
+            "GAP-0837",
+            "GAP-0838"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 0,
+            "P1": 10,
+            "P2": 0
+          },
+          "file_locks": [
+            "scripts/wubu_ckpt_tool.py",
+            "src/wubu_bitball.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_13_lane_3.md",
+          "branch": "feat/swarm-wave-13-lane-3",
+          "worktree": "/workspace/WuBuPreTrain-wave13-lane3",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_13_lane_4",
+          "lane": 4,
+          "gap_ids": [
+            "GAP-0535",
+            "GAP-0536",
+            "GAP-0545",
+            "GAP-0546",
+            "GAP-0555",
+            "GAP-0556",
+            "GAP-0507",
+            "GAP-0508",
+            "GAP-0517",
+            "GAP-0518"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 0,
+            "P1": 10,
+            "P2": 0
+          },
+          "file_locks": [
+            "src/wubu_flex_infer.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_13_lane_4.md",
+          "branch": "feat/swarm-wave-13-lane-4",
+          "worktree": "/workspace/WuBuPreTrain-wave13-lane4",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_13_lane_5",
+          "lane": 5,
+          "gap_ids": [
+            "GAP-0435",
+            "GAP-0436",
+            "GAP-0197",
+            "GAP-0198",
+            "GAP-0227",
+            "GAP-0228",
+            "GAP-0237",
+            "GAP-0238",
+            "GAP-0407",
+            "GAP-0408"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 0,
+            "P1": 10,
+            "P2": 0
+          },
+          "file_locks": [
+            "src/wubu_flex_train.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_13_lane_5.md",
+          "branch": "feat/swarm-wave-13-lane-5",
+          "worktree": "/workspace/WuBuPreTrain-wave13-lane5",
+          "status": "queued"
+        }
+      ]
+    },
+    {
+      "wave_id": "wave_14",
+      "status": "queued",
+      "gap_ids": [
+        "GAP-0035",
+        "GAP-0036",
+        "GAP-0045",
+        "GAP-0046",
+        "GAP-0855",
+        "GAP-0856",
+        "GAP-0007",
+        "GAP-0008",
+        "GAP-0017",
+        "GAP-0018",
+        "GAP-0885",
+        "GAP-0886",
+        "GAP-0627",
+        "GAP-0628",
+        "GAP-0637",
+        "GAP-0638",
+        "GAP-0647",
+        "GAP-0648",
+        "GAP-0657",
+        "GAP-0658",
+        "GAP-0707",
+        "GAP-0708",
+        "GAP-0717",
+        "GAP-0718",
+        "GAP-0727",
+        "GAP-0728",
+        "GAP-0737",
+        "GAP-0738",
+        "GAP-0747",
+        "GAP-0748",
+        "GAP-0347",
+        "GAP-0348",
+        "GAP-0357",
+        "GAP-0358",
+        "GAP-0367",
+        "GAP-0368",
+        "GAP-0309",
+        "GAP-0310",
+        "GAP-0319",
+        "GAP-0320",
+        "GAP-0847",
+        "GAP-0848",
+        "GAP-0897",
+        "GAP-0898",
+        "GAP-0947",
+        "GAP-0948",
+        "GAP-0809",
+        "GAP-0810",
+        "GAP-0819",
+        "GAP-0820"
+      ],
+      "gap_count": 50,
+      "priority_mix": {
+        "P0": 0,
+        "P1": 42,
+        "P2": 8
+      },
+      "file_locks": [
+        "scripts/stream_parquet.py",
+        "scripts/wubu_ckpt_tool.py",
+        "src/wubu_bitball.c",
+        "src/wubu_kernels.c",
+        "src/wubu_kvfs_pager.c",
+        "src/wubu_omni.c",
+        "src/wubu_omni_unify.c"
+      ],
+      "lanes": [
+        {
+          "worker_id": "wave_14_lane_1",
+          "lane": 1,
+          "gap_ids": [
+            "GAP-0035",
+            "GAP-0036",
+            "GAP-0045",
+            "GAP-0046",
+            "GAP-0855",
+            "GAP-0856",
+            "GAP-0007",
+            "GAP-0008",
+            "GAP-0017",
+            "GAP-0018"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 0,
+            "P1": 10,
+            "P2": 0
+          },
+          "file_locks": [
+            "src/wubu_kernels.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_14_lane_1.md",
+          "branch": "feat/swarm-wave-14-lane-1",
+          "worktree": "/workspace/WuBuPreTrain-wave14-lane1",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_14_lane_2",
+          "lane": 2,
+          "gap_ids": [
+            "GAP-0885",
+            "GAP-0886",
+            "GAP-0627",
+            "GAP-0628",
+            "GAP-0637",
+            "GAP-0638",
+            "GAP-0647",
+            "GAP-0648",
+            "GAP-0657",
+            "GAP-0658"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 0,
+            "P1": 10,
+            "P2": 0
+          },
+          "file_locks": [
+            "src/wubu_kvfs_pager.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_14_lane_2.md",
+          "branch": "feat/swarm-wave-14-lane-2",
+          "worktree": "/workspace/WuBuPreTrain-wave14-lane2",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_14_lane_3",
+          "lane": 3,
+          "gap_ids": [
+            "GAP-0707",
+            "GAP-0708",
+            "GAP-0717",
+            "GAP-0718",
+            "GAP-0727",
+            "GAP-0728",
+            "GAP-0737",
+            "GAP-0738",
+            "GAP-0747",
+            "GAP-0748"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 0,
+            "P1": 10,
+            "P2": 0
+          },
+          "file_locks": [
+            "src/wubu_omni.c",
+            "src/wubu_omni_unify.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_14_lane_3.md",
+          "branch": "feat/swarm-wave-14-lane-3",
+          "worktree": "/workspace/WuBuPreTrain-wave14-lane3",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_14_lane_4",
+          "lane": 4,
+          "gap_ids": [
+            "GAP-0347",
+            "GAP-0348",
+            "GAP-0357",
+            "GAP-0358",
+            "GAP-0367",
+            "GAP-0368",
+            "GAP-0309",
+            "GAP-0310",
+            "GAP-0319",
+            "GAP-0320"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 0,
+            "P1": 6,
+            "P2": 4
+          },
+          "file_locks": [
+            "scripts/stream_parquet.py"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_14_lane_4.md",
+          "branch": "feat/swarm-wave-14-lane-4",
+          "worktree": "/workspace/WuBuPreTrain-wave14-lane4",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_14_lane_5",
+          "lane": 5,
+          "gap_ids": [
+            "GAP-0847",
+            "GAP-0848",
+            "GAP-0897",
+            "GAP-0898",
+            "GAP-0947",
+            "GAP-0948",
+            "GAP-0809",
+            "GAP-0810",
+            "GAP-0819",
+            "GAP-0820"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 0,
+            "P1": 6,
+            "P2": 4
+          },
+          "file_locks": [
+            "scripts/wubu_ckpt_tool.py",
+            "src/wubu_bitball.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_14_lane_5.md",
+          "branch": "feat/swarm-wave-14-lane-5",
+          "worktree": "/workspace/WuBuPreTrain-wave14-lane5",
+          "status": "queued"
+        }
+      ]
+    },
+    {
+      "wave_id": "wave_15",
+      "status": "queued",
+      "gap_ids": [
+        "GAP-0565",
+        "GAP-0566",
+        "GAP-0575",
+        "GAP-0576",
+        "GAP-0447",
+        "GAP-0448",
+        "GAP-0457",
+        "GAP-0458",
+        "GAP-0567",
+        "GAP-0568",
+        "GAP-0527",
+        "GAP-0528",
+        "GAP-0537",
+        "GAP-0538",
+        "GAP-0547",
+        "GAP-0548",
+        "GAP-0557",
+        "GAP-0558",
+        "GAP-0509",
+        "GAP-0510",
+        "GAP-0417",
+        "GAP-0418",
+        "GAP-0427",
+        "GAP-0428",
+        "GAP-0437",
+        "GAP-0438",
+        "GAP-0199",
+        "GAP-0200",
+        "GAP-0229",
+        "GAP-0230",
+        "GAP-0027",
+        "GAP-0028",
+        "GAP-0037",
+        "GAP-0038",
+        "GAP-0047",
+        "GAP-0048",
+        "GAP-0857",
+        "GAP-0858",
+        "GAP-0009",
+        "GAP-0010",
+        "GAP-0667",
+        "GAP-0668",
+        "GAP-0697",
+        "GAP-0698",
+        "GAP-0887",
+        "GAP-0888",
+        "GAP-0629",
+        "GAP-0630",
+        "GAP-0639",
+        "GAP-0640"
+      ],
+      "gap_count": 50,
+      "priority_mix": {
+        "P0": 0,
+        "P1": 38,
+        "P2": 12
+      },
+      "file_locks": [
+        "src/wubu_ball_ttc.c",
+        "src/wubu_flex_infer.c",
+        "src/wubu_flex_train.c",
+        "src/wubu_kernels.c",
+        "src/wubu_kvfs_pager.c"
+      ],
+      "lanes": [
+        {
+          "worker_id": "wave_15_lane_1",
+          "lane": 1,
+          "gap_ids": [
+            "GAP-0565",
+            "GAP-0566",
+            "GAP-0575",
+            "GAP-0576",
+            "GAP-0447",
+            "GAP-0448",
+            "GAP-0457",
+            "GAP-0458",
+            "GAP-0567",
+            "GAP-0568"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 0,
+            "P1": 10,
+            "P2": 0
+          },
+          "file_locks": [
+            "src/wubu_ball_ttc.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_15_lane_1.md",
+          "branch": "feat/swarm-wave-15-lane-1",
+          "worktree": "/workspace/WuBuPreTrain-wave15-lane1",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_15_lane_2",
+          "lane": 2,
+          "gap_ids": [
+            "GAP-0527",
+            "GAP-0528",
+            "GAP-0537",
+            "GAP-0538",
+            "GAP-0547",
+            "GAP-0548",
+            "GAP-0557",
+            "GAP-0558",
+            "GAP-0509",
+            "GAP-0510"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 0,
+            "P1": 8,
+            "P2": 2
+          },
+          "file_locks": [
+            "src/wubu_flex_infer.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_15_lane_2.md",
+          "branch": "feat/swarm-wave-15-lane-2",
+          "worktree": "/workspace/WuBuPreTrain-wave15-lane2",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_15_lane_3",
+          "lane": 3,
+          "gap_ids": [
+            "GAP-0417",
+            "GAP-0418",
+            "GAP-0427",
+            "GAP-0428",
+            "GAP-0437",
+            "GAP-0438",
+            "GAP-0199",
+            "GAP-0200",
+            "GAP-0229",
+            "GAP-0230"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 0,
+            "P1": 6,
+            "P2": 4
+          },
+          "file_locks": [
+            "src/wubu_flex_train.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_15_lane_3.md",
+          "branch": "feat/swarm-wave-15-lane-3",
+          "worktree": "/workspace/WuBuPreTrain-wave15-lane3",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_15_lane_4",
+          "lane": 4,
+          "gap_ids": [
+            "GAP-0027",
+            "GAP-0028",
+            "GAP-0037",
+            "GAP-0038",
+            "GAP-0047",
+            "GAP-0048",
+            "GAP-0857",
+            "GAP-0858",
+            "GAP-0009",
+            "GAP-0010"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 0,
+            "P1": 8,
+            "P2": 2
+          },
+          "file_locks": [
+            "src/wubu_kernels.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_15_lane_4.md",
+          "branch": "feat/swarm-wave-15-lane-4",
+          "worktree": "/workspace/WuBuPreTrain-wave15-lane4",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_15_lane_5",
+          "lane": 5,
+          "gap_ids": [
+            "GAP-0667",
+            "GAP-0668",
+            "GAP-0697",
+            "GAP-0698",
+            "GAP-0887",
+            "GAP-0888",
+            "GAP-0629",
+            "GAP-0630",
+            "GAP-0639",
+            "GAP-0640"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 0,
+            "P1": 6,
+            "P2": 4
+          },
+          "file_locks": [
+            "src/wubu_kvfs_pager.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_15_lane_5.md",
+          "branch": "feat/swarm-wave-15-lane-5",
+          "worktree": "/workspace/WuBuPreTrain-wave15-lane5",
+          "status": "queued"
+        }
+      ]
+    },
+    {
+      "wave_id": "wave_16",
+      "status": "queued",
+      "gap_ids": [
+        "GAP-0585",
+        "GAP-0586",
+        "GAP-0875",
+        "GAP-0876",
+        "GAP-0097",
+        "GAP-0098",
+        "GAP-0187",
+        "GAP-0188",
+        "GAP-0587",
+        "GAP-0588",
+        "GAP-0757",
+        "GAP-0758",
+        "GAP-0767",
+        "GAP-0768",
+        "GAP-0299",
+        "GAP-0300",
+        "GAP-0709",
+        "GAP-0710",
+        "GAP-0719",
+        "GAP-0720",
+        "GAP-0125",
+        "GAP-0126",
+        "GAP-0135",
+        "GAP-0136",
+        "GAP-0107",
+        "GAP-0108",
+        "GAP-0117",
+        "GAP-0118",
+        "GAP-0127",
+        "GAP-0128",
+        "GAP-0215",
+        "GAP-0216",
+        "GAP-0207",
+        "GAP-0208",
+        "GAP-0217",
+        "GAP-0218",
+        "GAP-0209",
+        "GAP-0210",
+        "GAP-0219",
+        "GAP-0220",
+        "GAP-0275",
+        "GAP-0276",
+        "GAP-0267",
+        "GAP-0268",
+        "GAP-0277",
+        "GAP-0278",
+        "GAP-0269",
+        "GAP-0270",
+        "GAP-0279",
+        "GAP-0280"
+      ],
+      "gap_count": 50,
+      "priority_mix": {
+        "P0": 0,
+        "P1": 36,
+        "P2": 14
+      },
+      "file_locks": [
+        "src/wubu_ball_attn.c",
+        "src/wubu_ball_moe.c",
+        "src/wubu_model.c",
+        "src/wubu_omni.c",
+        "src/wubu_omni_unify.c",
+        "src/wubu_opt.c"
+      ],
+      "lanes": [
+        {
+          "worker_id": "wave_16_lane_1",
+          "lane": 1,
+          "gap_ids": [
+            "GAP-0585",
+            "GAP-0586",
+            "GAP-0875",
+            "GAP-0876",
+            "GAP-0097",
+            "GAP-0098",
+            "GAP-0187",
+            "GAP-0188",
+            "GAP-0587",
+            "GAP-0588"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 0,
+            "P1": 10,
+            "P2": 0
+          },
+          "file_locks": [
+            "src/wubu_model.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_16_lane_1.md",
+          "branch": "feat/swarm-wave-16-lane-1",
+          "worktree": "/workspace/WuBuPreTrain-wave16-lane1",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_16_lane_2",
+          "lane": 2,
+          "gap_ids": [
+            "GAP-0757",
+            "GAP-0758",
+            "GAP-0767",
+            "GAP-0768",
+            "GAP-0299",
+            "GAP-0300",
+            "GAP-0709",
+            "GAP-0710",
+            "GAP-0719",
+            "GAP-0720"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 0,
+            "P1": 4,
+            "P2": 6
+          },
+          "file_locks": [
+            "src/wubu_omni.c",
+            "src/wubu_omni_unify.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_16_lane_2.md",
+          "branch": "feat/swarm-wave-16-lane-2",
+          "worktree": "/workspace/WuBuPreTrain-wave16-lane2",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_16_lane_3",
+          "lane": 3,
+          "gap_ids": [
+            "GAP-0125",
+            "GAP-0126",
+            "GAP-0135",
+            "GAP-0136",
+            "GAP-0107",
+            "GAP-0108",
+            "GAP-0117",
+            "GAP-0118",
+            "GAP-0127",
+            "GAP-0128"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 0,
+            "P1": 10,
+            "P2": 0
+          },
+          "file_locks": [
+            "src/wubu_opt.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_16_lane_3.md",
+          "branch": "feat/swarm-wave-16-lane-3",
+          "worktree": "/workspace/WuBuPreTrain-wave16-lane3",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_16_lane_4",
+          "lane": 4,
+          "gap_ids": [
+            "GAP-0215",
+            "GAP-0216",
+            "GAP-0207",
+            "GAP-0208",
+            "GAP-0217",
+            "GAP-0218",
+            "GAP-0209",
+            "GAP-0210",
+            "GAP-0219",
+            "GAP-0220"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 0,
+            "P1": 6,
+            "P2": 4
+          },
+          "file_locks": [
+            "src/wubu_ball_attn.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_16_lane_4.md",
+          "branch": "feat/swarm-wave-16-lane-4",
+          "worktree": "/workspace/WuBuPreTrain-wave16-lane4",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_16_lane_5",
+          "lane": 5,
+          "gap_ids": [
+            "GAP-0275",
+            "GAP-0276",
+            "GAP-0267",
+            "GAP-0268",
+            "GAP-0277",
+            "GAP-0278",
+            "GAP-0269",
+            "GAP-0270",
+            "GAP-0279",
+            "GAP-0280"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 0,
+            "P1": 6,
+            "P2": 4
+          },
+          "file_locks": [
+            "src/wubu_ball_moe.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_16_lane_5.md",
+          "branch": "feat/swarm-wave-16-lane-5",
+          "worktree": "/workspace/WuBuPreTrain-wave16-lane5",
+          "status": "queued"
+        }
+      ]
+    },
+    {
+      "wave_id": "wave_17",
+      "status": "queued",
+      "gap_ids": [
+        "GAP-0257",
+        "GAP-0258",
+        "GAP-0677",
+        "GAP-0678",
+        "GAP-0249",
+        "GAP-0250",
+        "GAP-0259",
+        "GAP-0260",
+        "GAP-0679",
+        "GAP-0680",
+        "GAP-0577",
+        "GAP-0578",
+        "GAP-0449",
+        "GAP-0450",
+        "GAP-0459",
+        "GAP-0460",
+        "GAP-0569",
+        "GAP-0570",
+        "GAP-0579",
+        "GAP-0580",
+        "GAP-0285",
+        "GAP-0286",
+        "GAP-0087",
+        "GAP-0088",
+        "GAP-0287",
+        "GAP-0288",
+        "GAP-0089",
+        "GAP-0090",
+        "GAP-0289",
+        "GAP-0290",
+        "GAP-0385",
+        "GAP-0386",
+        "GAP-0377",
+        "GAP-0378",
+        "GAP-0387",
+        "GAP-0388",
+        "GAP-0379",
+        "GAP-0380",
+        "GAP-0389",
+        "GAP-0390",
+        "GAP-0595",
+        "GAP-0596",
+        "GAP-0497",
+        "GAP-0498",
+        "GAP-0597",
+        "GAP-0598",
+        "GAP-0499",
+        "GAP-0500",
+        "GAP-0599",
+        "GAP-0600"
+      ],
+      "gap_count": 50,
+      "priority_mix": {
+        "P0": 0,
+        "P1": 24,
+        "P2": 26
+      },
+      "file_locks": [
+        "src/wubu_ball_ssm.c",
+        "src/wubu_ball_ttc.c",
+        "src/wubu_byte_patch.c",
+        "src/wubu_curriculum.c",
+        "src/wubu_hive_mesh.c"
+      ],
+      "lanes": [
+        {
+          "worker_id": "wave_17_lane_1",
+          "lane": 1,
+          "gap_ids": [
+            "GAP-0257",
+            "GAP-0258",
+            "GAP-0677",
+            "GAP-0678",
+            "GAP-0249",
+            "GAP-0250",
+            "GAP-0259",
+            "GAP-0260",
+            "GAP-0679",
+            "GAP-0680"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 0,
+            "P1": 4,
+            "P2": 6
+          },
+          "file_locks": [
+            "src/wubu_ball_ssm.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_17_lane_1.md",
+          "branch": "feat/swarm-wave-17-lane-1",
+          "worktree": "/workspace/WuBuPreTrain-wave17-lane1",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_17_lane_2",
+          "lane": 2,
+          "gap_ids": [
+            "GAP-0577",
+            "GAP-0578",
+            "GAP-0449",
+            "GAP-0450",
+            "GAP-0459",
+            "GAP-0460",
+            "GAP-0569",
+            "GAP-0570",
+            "GAP-0579",
+            "GAP-0580"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 0,
+            "P1": 2,
+            "P2": 8
+          },
+          "file_locks": [
+            "src/wubu_ball_ttc.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_17_lane_2.md",
+          "branch": "feat/swarm-wave-17-lane-2",
+          "worktree": "/workspace/WuBuPreTrain-wave17-lane2",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_17_lane_3",
+          "lane": 3,
+          "gap_ids": [
+            "GAP-0285",
+            "GAP-0286",
+            "GAP-0087",
+            "GAP-0088",
+            "GAP-0287",
+            "GAP-0288",
+            "GAP-0089",
+            "GAP-0090",
+            "GAP-0289",
+            "GAP-0290"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 0,
+            "P1": 6,
+            "P2": 4
+          },
+          "file_locks": [
+            "src/wubu_byte_patch.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_17_lane_3.md",
+          "branch": "feat/swarm-wave-17-lane-3",
+          "worktree": "/workspace/WuBuPreTrain-wave17-lane3",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_17_lane_4",
+          "lane": 4,
+          "gap_ids": [
+            "GAP-0385",
+            "GAP-0386",
+            "GAP-0377",
+            "GAP-0378",
+            "GAP-0387",
+            "GAP-0388",
+            "GAP-0379",
+            "GAP-0380",
+            "GAP-0389",
+            "GAP-0390"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 0,
+            "P1": 6,
+            "P2": 4
+          },
+          "file_locks": [
+            "src/wubu_curriculum.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_17_lane_4.md",
+          "branch": "feat/swarm-wave-17-lane-4",
+          "worktree": "/workspace/WuBuPreTrain-wave17-lane4",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_17_lane_5",
+          "lane": 5,
+          "gap_ids": [
+            "GAP-0595",
+            "GAP-0596",
+            "GAP-0497",
+            "GAP-0498",
+            "GAP-0597",
+            "GAP-0598",
+            "GAP-0499",
+            "GAP-0500",
+            "GAP-0599",
+            "GAP-0600"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 0,
+            "P1": 6,
+            "P2": 4
+          },
+          "file_locks": [
+            "src/wubu_hive_mesh.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_17_lane_5.md",
+          "branch": "feat/swarm-wave-17-lane-5",
+          "worktree": "/workspace/WuBuPreTrain-wave17-lane5",
+          "status": "queued"
+        }
+      ]
+    },
+    {
+      "wave_id": "wave_18",
+      "status": "queued",
+      "gap_ids": [
+        "GAP-0617",
+        "GAP-0618",
+        "GAP-0687",
+        "GAP-0688",
+        "GAP-0609",
+        "GAP-0610",
+        "GAP-0619",
+        "GAP-0620",
+        "GAP-0689",
+        "GAP-0690",
+        "GAP-0877",
+        "GAP-0878",
+        "GAP-0099",
+        "GAP-0100",
+        "GAP-0189",
+        "GAP-0190",
+        "GAP-0589",
+        "GAP-0590",
+        "GAP-0879",
+        "GAP-0880",
+        "GAP-0785",
+        "GAP-0786",
+        "GAP-0487",
+        "GAP-0488",
+        "GAP-0787",
+        "GAP-0788",
+        "GAP-0489",
+        "GAP-0490",
+        "GAP-0789",
+        "GAP-0790",
+        "GAP-0137",
+        "GAP-0138",
+        "GAP-0109",
+        "GAP-0110",
+        "GAP-0119",
+        "GAP-0120",
+        "GAP-0129",
+        "GAP-0130",
+        "GAP-0139",
+        "GAP-0140",
+        "GAP-0475",
+        "GAP-0476",
+        "GAP-0467",
+        "GAP-0468",
+        "GAP-0477",
+        "GAP-0478",
+        "GAP-0469",
+        "GAP-0470",
+        "GAP-0479",
+        "GAP-0480"
+      ],
+      "gap_count": 50,
+      "priority_mix": {
+        "P0": 0,
+        "P1": 20,
+        "P2": 30
+      },
+      "file_locks": [
+        "src/wubu_kvfs.c",
+        "src/wubu_model.c",
+        "src/wubu_omni_reason.c",
+        "src/wubu_opt.c",
+        "src/wubu_plato_absorb.c"
+      ],
+      "lanes": [
+        {
+          "worker_id": "wave_18_lane_1",
+          "lane": 1,
+          "gap_ids": [
+            "GAP-0617",
+            "GAP-0618",
+            "GAP-0687",
+            "GAP-0688",
+            "GAP-0609",
+            "GAP-0610",
+            "GAP-0619",
+            "GAP-0620",
+            "GAP-0689",
+            "GAP-0690"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 0,
+            "P1": 4,
+            "P2": 6
+          },
+          "file_locks": [
+            "src/wubu_kvfs.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_18_lane_1.md",
+          "branch": "feat/swarm-wave-18-lane-1",
+          "worktree": "/workspace/WuBuPreTrain-wave18-lane1",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_18_lane_2",
+          "lane": 2,
+          "gap_ids": [
+            "GAP-0877",
+            "GAP-0878",
+            "GAP-0099",
+            "GAP-0100",
+            "GAP-0189",
+            "GAP-0190",
+            "GAP-0589",
+            "GAP-0590",
+            "GAP-0879",
+            "GAP-0880"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 0,
+            "P1": 2,
+            "P2": 8
+          },
+          "file_locks": [
+            "src/wubu_model.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_18_lane_2.md",
+          "branch": "feat/swarm-wave-18-lane-2",
+          "worktree": "/workspace/WuBuPreTrain-wave18-lane2",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_18_lane_3",
+          "lane": 3,
+          "gap_ids": [
+            "GAP-0785",
+            "GAP-0786",
+            "GAP-0487",
+            "GAP-0488",
+            "GAP-0787",
+            "GAP-0788",
+            "GAP-0489",
+            "GAP-0490",
+            "GAP-0789",
+            "GAP-0790"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 0,
+            "P1": 6,
+            "P2": 4
+          },
+          "file_locks": [
+            "src/wubu_omni_reason.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_18_lane_3.md",
+          "branch": "feat/swarm-wave-18-lane-3",
+          "worktree": "/workspace/WuBuPreTrain-wave18-lane3",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_18_lane_4",
+          "lane": 4,
+          "gap_ids": [
+            "GAP-0137",
+            "GAP-0138",
+            "GAP-0109",
+            "GAP-0110",
+            "GAP-0119",
+            "GAP-0120",
+            "GAP-0129",
+            "GAP-0130",
+            "GAP-0139",
+            "GAP-0140"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 0,
+            "P1": 2,
+            "P2": 8
+          },
+          "file_locks": [
+            "src/wubu_opt.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_18_lane_4.md",
+          "branch": "feat/swarm-wave-18-lane-4",
+          "worktree": "/workspace/WuBuPreTrain-wave18-lane4",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_18_lane_5",
+          "lane": 5,
+          "gap_ids": [
+            "GAP-0475",
+            "GAP-0476",
+            "GAP-0467",
+            "GAP-0468",
+            "GAP-0477",
+            "GAP-0478",
+            "GAP-0469",
+            "GAP-0470",
+            "GAP-0479",
+            "GAP-0480"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 0,
+            "P1": 6,
+            "P2": 4
+          },
+          "file_locks": [
+            "src/wubu_plato_absorb.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_18_lane_5.md",
+          "branch": "feat/swarm-wave-18-lane-5",
+          "worktree": "/workspace/WuBuPreTrain-wave18-lane5",
+          "status": "queued"
+        }
+      ]
+    },
+    {
+      "wave_id": "wave_19",
+      "status": "queued",
+      "gap_ids": [
+        "GAP-0865",
+        "GAP-0866",
+        "GAP-0077",
+        "GAP-0078",
+        "GAP-0867",
+        "GAP-0868",
+        "GAP-0079",
+        "GAP-0080",
+        "GAP-0869",
+        "GAP-0870",
+        "GAP-0157",
+        "GAP-0158",
+        "GAP-0167",
+        "GAP-0168",
+        "GAP-0149",
+        "GAP-0150",
+        "GAP-0159",
+        "GAP-0160",
+        "GAP-0169",
+        "GAP-0170",
+        "GAP-0065",
+        "GAP-0066",
+        "GAP-0057",
+        "GAP-0058",
+        "GAP-0067",
+        "GAP-0068",
+        "GAP-0059",
+        "GAP-0060",
+        "GAP-0069",
+        "GAP-0070",
+        "GAP-0329",
+        "GAP-0330",
+        "GAP-0339",
+        "GAP-0340",
+        "GAP-0349",
+        "GAP-0350",
+        "GAP-0359",
+        "GAP-0360",
+        "GAP-0369",
+        "GAP-0370",
+        "GAP-0829",
+        "GAP-0830",
+        "GAP-0839",
+        "GAP-0840",
+        "GAP-0849",
+        "GAP-0850",
+        "GAP-0899",
+        "GAP-0900",
+        "GAP-0949",
+        "GAP-0950"
+      ],
+      "gap_count": 50,
+      "priority_mix": {
+        "P0": 0,
+        "P1": 16,
+        "P2": 34
+      },
+      "file_locks": [
+        "scripts/stream_parquet.py",
+        "scripts/wubu_ckpt_tool.py",
+        "src/wubu_bitball.c",
+        "src/wubu_register.c",
+        "src/wubu_riemann_opt.c",
+        "src/wubu_tiling.c"
+      ],
+      "lanes": [
+        {
+          "worker_id": "wave_19_lane_1",
+          "lane": 1,
+          "gap_ids": [
+            "GAP-0865",
+            "GAP-0866",
+            "GAP-0077",
+            "GAP-0078",
+            "GAP-0867",
+            "GAP-0868",
+            "GAP-0079",
+            "GAP-0080",
+            "GAP-0869",
+            "GAP-0870"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 0,
+            "P1": 6,
+            "P2": 4
+          },
+          "file_locks": [
+            "src/wubu_register.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_19_lane_1.md",
+          "branch": "feat/swarm-wave-19-lane-1",
+          "worktree": "/workspace/WuBuPreTrain-wave19-lane1",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_19_lane_2",
+          "lane": 2,
+          "gap_ids": [
+            "GAP-0157",
+            "GAP-0158",
+            "GAP-0167",
+            "GAP-0168",
+            "GAP-0149",
+            "GAP-0150",
+            "GAP-0159",
+            "GAP-0160",
+            "GAP-0169",
+            "GAP-0170"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 0,
+            "P1": 4,
+            "P2": 6
+          },
+          "file_locks": [
+            "src/wubu_riemann_opt.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_19_lane_2.md",
+          "branch": "feat/swarm-wave-19-lane-2",
+          "worktree": "/workspace/WuBuPreTrain-wave19-lane2",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_19_lane_3",
+          "lane": 3,
+          "gap_ids": [
+            "GAP-0065",
+            "GAP-0066",
+            "GAP-0057",
+            "GAP-0058",
+            "GAP-0067",
+            "GAP-0068",
+            "GAP-0059",
+            "GAP-0060",
+            "GAP-0069",
+            "GAP-0070"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 0,
+            "P1": 6,
+            "P2": 4
+          },
+          "file_locks": [
+            "src/wubu_tiling.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_19_lane_3.md",
+          "branch": "feat/swarm-wave-19-lane-3",
+          "worktree": "/workspace/WuBuPreTrain-wave19-lane3",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_19_lane_4",
+          "lane": 4,
+          "gap_ids": [
+            "GAP-0329",
+            "GAP-0330",
+            "GAP-0339",
+            "GAP-0340",
+            "GAP-0349",
+            "GAP-0350",
+            "GAP-0359",
+            "GAP-0360",
+            "GAP-0369",
+            "GAP-0370"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 0,
+            "P1": 0,
+            "P2": 10
+          },
+          "file_locks": [
+            "scripts/stream_parquet.py"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_19_lane_4.md",
+          "branch": "feat/swarm-wave-19-lane-4",
+          "worktree": "/workspace/WuBuPreTrain-wave19-lane4",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_19_lane_5",
+          "lane": 5,
+          "gap_ids": [
+            "GAP-0829",
+            "GAP-0830",
+            "GAP-0839",
+            "GAP-0840",
+            "GAP-0849",
+            "GAP-0850",
+            "GAP-0899",
+            "GAP-0900",
+            "GAP-0949",
+            "GAP-0950"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 0,
+            "P1": 0,
+            "P2": 10
+          },
+          "file_locks": [
+            "scripts/wubu_ckpt_tool.py",
+            "src/wubu_bitball.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_19_lane_5.md",
+          "branch": "feat/swarm-wave-19-lane-5",
+          "worktree": "/workspace/WuBuPreTrain-wave19-lane5",
+          "status": "queued"
+        }
+      ]
+    },
+    {
+      "wave_id": "wave_20",
+      "status": "queued",
+      "gap_ids": [
+        "GAP-0519",
+        "GAP-0520",
+        "GAP-0529",
+        "GAP-0530",
+        "GAP-0539",
+        "GAP-0540",
+        "GAP-0549",
+        "GAP-0550",
+        "GAP-0559",
+        "GAP-0560",
+        "GAP-0239",
+        "GAP-0240",
+        "GAP-0409",
+        "GAP-0410",
+        "GAP-0419",
+        "GAP-0420",
+        "GAP-0429",
+        "GAP-0430",
+        "GAP-0439",
+        "GAP-0440",
+        "GAP-0019",
+        "GAP-0020",
+        "GAP-0029",
+        "GAP-0030",
+        "GAP-0039",
+        "GAP-0040",
+        "GAP-0049",
+        "GAP-0050",
+        "GAP-0859",
+        "GAP-0860",
+        "GAP-0649",
+        "GAP-0650",
+        "GAP-0659",
+        "GAP-0660",
+        "GAP-0669",
+        "GAP-0670",
+        "GAP-0699",
+        "GAP-0700",
+        "GAP-0889",
+        "GAP-0890",
+        "GAP-0729",
+        "GAP-0730",
+        "GAP-0739",
+        "GAP-0740",
+        "GAP-0749",
+        "GAP-0750",
+        "GAP-0759",
+        "GAP-0760",
+        "GAP-0769",
+        "GAP-0770"
+      ],
+      "gap_count": 50,
+      "priority_mix": {
+        "P0": 0,
+        "P1": 0,
+        "P2": 50
+      },
+      "file_locks": [
+        "src/wubu_flex_infer.c",
+        "src/wubu_flex_train.c",
+        "src/wubu_kernels.c",
+        "src/wubu_kvfs_pager.c",
+        "src/wubu_omni.c",
+        "src/wubu_omni_unify.c"
+      ],
+      "lanes": [
+        {
+          "worker_id": "wave_20_lane_1",
+          "lane": 1,
+          "gap_ids": [
+            "GAP-0519",
+            "GAP-0520",
+            "GAP-0529",
+            "GAP-0530",
+            "GAP-0539",
+            "GAP-0540",
+            "GAP-0549",
+            "GAP-0550",
+            "GAP-0559",
+            "GAP-0560"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 0,
+            "P1": 0,
+            "P2": 10
+          },
+          "file_locks": [
+            "src/wubu_flex_infer.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_20_lane_1.md",
+          "branch": "feat/swarm-wave-20-lane-1",
+          "worktree": "/workspace/WuBuPreTrain-wave20-lane1",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_20_lane_2",
+          "lane": 2,
+          "gap_ids": [
+            "GAP-0239",
+            "GAP-0240",
+            "GAP-0409",
+            "GAP-0410",
+            "GAP-0419",
+            "GAP-0420",
+            "GAP-0429",
+            "GAP-0430",
+            "GAP-0439",
+            "GAP-0440"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 0,
+            "P1": 0,
+            "P2": 10
+          },
+          "file_locks": [
+            "src/wubu_flex_train.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_20_lane_2.md",
+          "branch": "feat/swarm-wave-20-lane-2",
+          "worktree": "/workspace/WuBuPreTrain-wave20-lane2",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_20_lane_3",
+          "lane": 3,
+          "gap_ids": [
+            "GAP-0019",
+            "GAP-0020",
+            "GAP-0029",
+            "GAP-0030",
+            "GAP-0039",
+            "GAP-0040",
+            "GAP-0049",
+            "GAP-0050",
+            "GAP-0859",
+            "GAP-0860"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 0,
+            "P1": 0,
+            "P2": 10
+          },
+          "file_locks": [
+            "src/wubu_kernels.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_20_lane_3.md",
+          "branch": "feat/swarm-wave-20-lane-3",
+          "worktree": "/workspace/WuBuPreTrain-wave20-lane3",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_20_lane_4",
+          "lane": 4,
+          "gap_ids": [
+            "GAP-0649",
+            "GAP-0650",
+            "GAP-0659",
+            "GAP-0660",
+            "GAP-0669",
+            "GAP-0670",
+            "GAP-0699",
+            "GAP-0700",
+            "GAP-0889",
+            "GAP-0890"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 0,
+            "P1": 0,
+            "P2": 10
+          },
+          "file_locks": [
+            "src/wubu_kvfs_pager.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_20_lane_4.md",
+          "branch": "feat/swarm-wave-20-lane-4",
+          "worktree": "/workspace/WuBuPreTrain-wave20-lane4",
+          "status": "queued"
+        },
+        {
+          "worker_id": "wave_20_lane_5",
+          "lane": 5,
+          "gap_ids": [
+            "GAP-0729",
+            "GAP-0730",
+            "GAP-0739",
+            "GAP-0740",
+            "GAP-0749",
+            "GAP-0750",
+            "GAP-0759",
+            "GAP-0760",
+            "GAP-0769",
+            "GAP-0770"
+          ],
+          "gap_count": 10,
+          "priority_mix": {
+            "P0": 0,
+            "P1": 0,
+            "P2": 10
+          },
+          "file_locks": [
+            "src/wubu_omni.c",
+            "src/wubu_omni_unify.c"
+          ],
+          "prompt_file": "research/swarm_wave_prompts/wave_20_lane_5.md",
+          "branch": "feat/swarm-wave-20-lane-5",
+          "worktree": "/workspace/WuBuPreTrain-wave20-lane5",
+          "status": "queued"
+        }
+      ]
+    }
+  ],
+  "worktree_health": [
+    {
+      "path": "/workspace/WuBuPreTrain",
+      "branch": "main",
+      "head": "4078d3ff102a",
+      "exists": true,
+      "dirty_files": 2,
+      "clean": false
+    },
+    {
+      "path": "/workspace/WuBuPreTrain-code11",
+      "branch": "feat/code11-workflow-gap-orchestrator",
+      "head": "8bfcc912879b",
+      "exists": true,
+      "dirty_files": 106,
+      "clean": false
+    },
+    {
+      "path": "/workspace/WuBuPreTrain-code12",
+      "branch": "feat/code12-dory2-mother-seed-plato-wizard",
+      "head": "a76d079cd872",
+      "exists": true,
+      "dirty_files": 3,
+      "clean": false
+    },
+    {
+      "path": "/workspace/WuBuPreTrain-code13",
+      "branch": "feat/code13-devils-advocate-deep-audit-and-fixes",
+      "head": "4078d3ff102a",
+      "exists": true,
+      "dirty_files": 2,
+      "clean": false
+    },
+    {
+      "path": "/workspace/WuBuPreTrain-code7",
+      "branch": "feat/code7-live-blt-entropy-patching",
+      "head": "bc3577eff9bf",
+      "exists": true,
+      "dirty_files": 8,
+      "clean": false
+    },
+    {
+      "path": "/workspace/WuBuPreTrain-code9",
+      "branch": "feat/code9-riemannian-math-plato-distill",
+      "head": "a76d079cd872",
+      "exists": true,
+      "dirty_files": 3,
+      "clean": false
+    },
+    {
+      "path": "/workspace/WuBuPreTrain-wave10-rlvr",
+      "branch": "feat/wave10-rlvr",
+      "head": "82fd50c65844",
+      "exists": true,
+      "dirty_files": 0,
+      "clean": true
+    },
+    {
+      "path": "/workspace/WuBuPreTrain-wave11-memory",
+      "branch": "feat/wave11-memory",
+      "head": "b2cd7988872d",
+      "exists": true,
+      "dirty_files": 0,
+      "clean": true
+    },
+    {
+      "path": "/workspace/WuBuPreTrain-wave11-symbolic",
+      "branch": "feat/wave11-symbolic",
+      "head": "b2cd7988872d",
+      "exists": true,
+      "dirty_files": 0,
+      "clean": true
+    }
+  ],
+  "active_swarm_workers": [
+    {
+      "wave_id": "audit1",
+      "status": "DONE (rc=0)",
+      "pid": 555341,
+      "alive": false
+    },
+    {
+      "wave_id": "best1",
+      "status": "FAILED (rc=1)",
+      "pid": 799757,
+      "alive": false
+    },
+    {
+      "wave_id": "best2",
+      "status": "DONE (rc=0)",
+      "pid": 799879,
+      "alive": false
+    },
+    {
+      "wave_id": "best3",
+      "status": "FAILED (rc=1)",
+      "pid": 799994,
+      "alive": false
+    },
+    {
+      "wave_id": "best3b",
+      "status": "DONE (rc=0)",
+      "pid": 830805,
+      "alive": false
+    },
+    {
+      "wave_id": "code1",
+      "status": "DONE (rc=0)",
+      "pid": 926299,
+      "alive": false
+    },
+    {
+      "wave_id": "code10",
+      "status": "DONE (rc=0)",
+      "pid": 1011914,
+      "alive": false
+    },
+    {
+      "wave_id": "code11",
+      "status": "RUNNING",
+      "pid": 1031266,
+      "alive": true
+    },
+    {
+      "wave_id": "code12",
+      "status": "RUNNING",
+      "pid": 1050713,
+      "alive": true
+    },
+    {
+      "wave_id": "code13",
+      "status": "RUNNING",
+      "pid": 1074953,
+      "alive": true
+    },
+    {
+      "wave_id": "code2",
+      "status": "DONE (rc=0)",
+      "pid": 926408,
+      "alive": false
+    },
+    {
+      "wave_id": "code3",
+      "status": "DONE (rc=0)",
+      "pid": 926554,
+      "alive": false
+    },
+    {
+      "wave_id": "code4",
+      "status": "DONE (rc=0)",
+      "pid": 931203,
+      "alive": false
+    },
+    {
+      "wave_id": "code5",
+      "status": "DONE (rc=0)",
+      "pid": 939359,
+      "alive": false
+    },
+    {
+      "wave_id": "code6",
+      "status": "DONE (rc=0)",
+      "pid": 978618,
+      "alive": false
+    },
+    {
+      "wave_id": "code7",
+      "status": "RUNNING",
+      "pid": 978771,
+      "alive": true
+    },
+    {
+      "wave_id": "code8",
+      "status": "DONE (rc=0)",
+      "pid": 993438,
+      "alive": false
+    },
+    {
+      "wave_id": "code9",
+      "status": "RUNNING",
+      "pid": 1036636,
+      "alive": true
+    },
+    {
+      "wave_id": "fingerprint_fix",
+      "status": "UNKNOWN",
+      "pid": null,
+      "alive": false
+    },
+    {
+      "wave_id": "fix1",
+      "status": "DONE (rc=0)",
+      "pid": 501713,
+      "alive": false
+    },
+    {
+      "wave_id": "fix2",
+      "status": "DONE (rc=0)",
+      "pid": 511514,
+      "alive": false
+    },
+    {
+      "wave_id": "fix3",
+      "status": "DONE (rc=0)",
+      "pid": 511740,
+      "alive": false
+    },
+    {
+      "wave_id": "fix4",
+      "status": "DONE (rc=0)",
+      "pid": 511912,
+      "alive": false
+    },
+    {
+      "wave_id": "prompts",
+      "status": "UNKNOWN",
+      "pid": null,
+      "alive": false
+    },
+    {
+      "wave_id": "qwen_std",
+      "status": "DONE (rc=0)",
+      "pid": 638186,
+      "alive": false
+    },
+    {
+      "wave_id": "real1",
+      "status": "DONE (rc=0)",
+      "pid": 588815,
+      "alive": false
+    },
+    {
+      "wave_id": "real2",
+      "status": "DONE (rc=0)",
+      "pid": 588976,
+      "alive": false
+    },
+    {
+      "wave_id": "real3",
+      "status": "DONE (rc=0)",
+      "pid": 589139,
+      "alive": false
+    },
+    {
+      "wave_id": "real4",
+      "status": "DONE (rc=0)",
+      "pid": 598251,
+      "alive": false
+    },
+    {
+      "wave_id": "real5",
+      "status": "DONE (rc=0)",
+      "pid": 598376,
+      "alive": false
+    },
+    {
+      "wave_id": "real6",
+      "status": "DONE (rc=0)",
+      "pid": 695006,
+      "alive": false
+    },
+    {
+      "wave_id": "sweep1",
+      "status": "DONE (rc=0)",
+      "pid": 730053,
+      "alive": false
+    },
+    {
+      "wave_id": "sweep2",
+      "status": "FAILED (rc=1)",
+      "pid": 730548,
+      "alive": false
+    },
+    {
+      "wave_id": "verify1",
+      "status": "DONE (rc=0)",
+      "pid": 568173,
+      "alive": false
+    },
+    {
+      "wave_id": "verify2",
+      "status": "DONE (rc=0)",
+      "pid": 695548,
+      "alive": false
+    },
+    {
+      "wave_id": "wave10a",
+      "status": "STOPPED",
+      "pid": 497327,
+      "alive": false
+    },
+    {
+      "wave_id": "wave10b",
+      "status": "DONE (rc=0)",
+      "pid": 497377,
+      "alive": false
+    },
+    {
+      "wave_id": "wave10c",
+      "status": "STOPPED",
+      "pid": 497507,
+      "alive": false
+    },
+    {
+      "wave_id": "wave10d",
+      "status": "DONE (rc=0)",
+      "pid": 546755,
+      "alive": false
+    },
+    {
+      "wave_id": "wave11a",
+      "status": "STOPPED",
+      "pid": 499050,
+      "alive": false
+    },
+    {
+      "wave_id": "wave11b",
+      "status": "STOPPED",
+      "pid": 499114,
+      "alive": false
+    },
+    {
+      "wave_id": "wave12a",
+      "status": "DONE (rc=0)",
+      "pid": 522288,
+      "alive": false
+    },
+    {
+      "wave_id": "wave12b",
+      "status": "DONE (rc=0)",
+      "pid": 538027,
+      "alive": false
+    },
+    {
+      "wave_id": "wave12c",
+      "status": "DONE (rc=0)",
+      "pid": 538211,
+      "alive": false
+    },
+    {
+      "wave_id": "wave6a",
+      "status": "DONE (rc=0)",
+      "pid": 431268,
+      "alive": false
+    },
+    {
+      "wave_id": "wave6b",
+      "status": "DONE (rc=0)",
+      "pid": 431274,
+      "alive": false
+    },
+    {
+      "wave_id": "wave7a",
+      "status": "DONE (rc=0)",
+      "pid": 433495,
+      "alive": false
+    },
+    {
+      "wave_id": "wave7b",
+      "status": "DONE (rc=0)",
+      "pid": 444163,
+      "alive": false
+    },
+    {
+      "wave_id": "wave7c",
+      "status": "DONE (rc=0)",
+      "pid": 444171,
+      "alive": false
+    },
+    {
+      "wave_id": "wave7d",
+      "status": "DONE (rc=0)",
+      "pid": 433541,
+      "alive": false
+    },
+    {
+      "wave_id": "wave8a",
+      "status": "DONE (rc=0)",
+      "pid": 451208,
+      "alive": false
+    },
+    {
+      "wave_id": "wave8b",
+      "status": "DONE (rc=0)",
+      "pid": 459326,
+      "alive": false
+    },
+    {
+      "wave_id": "wave8c",
+      "status": "DONE (rc=0)",
+      "pid": 463206,
+      "alive": false
+    },
+    {
+      "wave_id": "wave8d",
+      "status": "DONE (rc=0)",
+      "pid": 466893,
+      "alive": false
+    },
+    {
+      "wave_id": "wave9a",
+      "status": "DONE (rc=0)",
+      "pid": 468760,
+      "alive": false
+    },
+    {
+      "wave_id": "wave9b",
+      "status": "DONE (rc=0)",
+      "pid": 470867,
+      "alive": false
+    },
+    {
+      "wave_id": "wave9c",
+      "status": "DONE (rc=0)",
+      "pid": 472508,
+      "alive": false
+    },
+    {
+      "wave_id": "wave9d",
+      "status": "DONE (rc=0)",
+      "pid": 478447,
+      "alive": false
+    },
+    {
+      "wave_id": "win1",
+      "status": "FAILED (rc=1)",
+      "pid": 883230,
+      "alive": false
+    },
+    {
+      "wave_id": "win2",
+      "status": "DONE (rc=0)",
+      "pid": 883337,
+      "alive": false
+    },
+    {
+      "wave_id": "win3",
+      "status": "DONE (rc=0)",
+      "pid": 883463,
+      "alive": false
+    }
+  ]
+}

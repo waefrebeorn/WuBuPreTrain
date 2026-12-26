@@ -673,6 +673,15 @@ else
 fi
 rm -rf "$GATE_S_DIR"
 
+# Gate T: WuBu Swarm & Gap Accelerator self-test (verified closures, zero false
+# closures, conflict-free parallel wave locks, prompt generation)
+if python3 scripts/wubu_gap_orchestrator.py --self-test >/tmp/wubu_reg_p$$_gate_t.out 2>&1; then
+  gate_pass "Gate T: WuBu Gap Orchestrator self-test passed (verified closures, zero false closures, disjoint wave locks)"
+else
+  cat /tmp/wubu_reg_p$$_gate_t.out >&2
+  gate_fail "Gate T: WuBu Gap Orchestrator self-test failed"
+fi
+rm -f /tmp/wubu_reg_p$$_gate_t.out
 
 echo "=== Regression Eval Summary: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]
