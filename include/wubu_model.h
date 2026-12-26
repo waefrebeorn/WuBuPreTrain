@@ -294,6 +294,11 @@ typedef struct {
     size_t         lo_ssm_in_w;
     size_t         lo_ssm_in_b;
     bool           borrowed_params;      /* W2500-2065: true when params points to externally owned/mapped buffer */
+    /* Mother-seed provenance (Plato's Key absorption of external teacher tensors) */
+    char           mother_seed_repo[192];
+    char           mother_seed_license[96];
+    uint32_t       mother_seed_tensors_absorbed;
+    float          mother_seed_spectral_energy;
 } WuBuModel;
 
 typedef struct {

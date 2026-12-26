@@ -10247,6 +10247,15 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "has_muon_state",    WUBU_KV_U32, &muon_flag,              4u, &n_kv);
     const char *vocab_kind = (m->cfg.vocab_size == WUBU_MODEL_MAX_VOCAB) ? "omni320" : "byte256";
     err |= bb_append_kv(&payload, "vocab_kind",        WUBU_KV_STR, vocab_kind,              (uint32_t)strlen(vocab_kind), &n_kv);
+    /* Mother-seed provenance KVs (Plato's Key absorption) */
+    err |= bb_append_kv(&payload, "mother_seed_repo",            WUBU_KV_STR, m->mother_seed_repo,
+                        (uint32_t)strlen(m->mother_seed_repo), &n_kv);
+    err |= bb_append_kv(&payload, "mother_seed_license",         WUBU_KV_STR, m->mother_seed_license,
+                        (uint32_t)strlen(m->mother_seed_license), &n_kv);
+    err |= bb_append_kv(&payload, "mother_seed_tensors_absorbed", WUBU_KV_U32,
+                        &m->mother_seed_tensors_absorbed, 4u, &n_kv);
+    err |= bb_append_kv(&payload, "mother_seed_spectral_energy", WUBU_KV_F32,
+                        &m->mother_seed_spectral_energy, 4u, &n_kv);
     uint32_t core_mask = WUBU_CORE_KV_ALL;
     err |= bb_append_kv(&payload, "core_mask",         WUBU_KV_U32, &core_mask,              4u, &n_kv);
     uint64_t cfg_hash = wubu_config_fingerprint(&m->cfg);
@@ -10507,6 +10516,12 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
     bool     has_crc32c          = false;
     float    stored_curvs[WUBU_MODEL_MAX_LAYERS];
     uint32_t n_stored_curvs  = 0u;
+    char     stored_mseed_repo[192];
+    char     stored_mseed_license[96];
+    uint32_t stored_mseed_tensors = 0u;
+    float    stored_mseed_energy  = 0.0f;
+    stored_mseed_repo[0] = '\0';
+    stored_mseed_license[0] = '\0';
     size_t pos = 0u;
     for (uint32_t i = 0; i < hdr.n_kv; i++) {
         if (pos + 4u > payload_len) return -1;
@@ -10525,6 +10540,18 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
         #define MATCH_KEY(s) (klen == (uint32_t)strlen(s) && memcmp(key, (s), klen) == 0)
         if (vtype == WUBU_KV_STR && MATCH_KEY("vocab_kind")) {
             if (!((vlen == 7u && memcmp(vptr, "byte256", 7u) == 0) || (vlen == 7u && memcmp(vptr, "omni320", 7u) == 0))) return -4;
+        } else if (vtype == WUBU_KV_STR && MATCH_KEY("mother_seed_repo")) {
+            size_t mlen = (vlen < sizeof(stored_mseed_repo) - 1u) ? (size_t)vlen : (sizeof(stored_mseed_repo) - 1u);
+            memcpy(stored_mseed_repo, vptr, mlen);
+            stored_mseed_repo[mlen] = '\0';
+        } else if (vtype == WUBU_KV_STR && MATCH_KEY("mother_seed_license")) {
+            size_t mlen = (vlen < sizeof(stored_mseed_license) - 1u) ? (size_t)vlen : (sizeof(stored_mseed_license) - 1u);
+            memcpy(stored_mseed_license, vptr, mlen);
+            stored_mseed_license[mlen] = '\0';
+        } else if (vtype == WUBU_KV_U32 && vlen == 4u && MATCH_KEY("mother_seed_tensors_absorbed")) {
+            memcpy(&stored_mseed_tensors, vptr, 4u);
+        } else if (vtype == WUBU_KV_F32 && vlen == 4u && MATCH_KEY("mother_seed_spectral_energy")) {
+            memcpy(&stored_mseed_energy, vptr, 4u);
         } else if (vtype == WUBU_KV_U64 && vlen == 8u && MATCH_KEY("cfg_hash")) {
             memcpy(&stored_cfg_hash, vptr, 8u);
             has_cfg_hash = true;
@@ -10863,6 +10890,10 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
     m->last_lr_max         = stored_last_lr;
     m->last_weight_decay   = stored_last_wd;
     m->last_grad_clip      = stored_last_gclip;
+    memcpy(m->mother_seed_repo, stored_mseed_repo, sizeof(m->mother_seed_repo));
+    memcpy(m->mother_seed_license, stored_mseed_license, sizeof(m->mother_seed_license));
+    m->mother_seed_tensors_absorbed = stored_mseed_tensors;
+    m->mother_seed_spectral_energy  = stored_mseed_energy;
     /* W2500-1759: verify optimizer tensor length & FNV-1a digests when present */
     if (has_opt_state && has_opt_hashes && override_cfg == NULL && m->opt_m && m->opt_v) {
         if (stored_opt_nelems != (uint64_t)m->n_params) { wubu_free(m); return -2; }
