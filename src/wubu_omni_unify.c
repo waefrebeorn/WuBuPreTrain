@@ -27,6 +27,29 @@ static double uf_clampd(double x, double lo, double hi)
     return x;
 }
 
+static bool uf_floats_finite(const float *v, size_t n)
+{
+    if (!v && n > 0u) return false;
+    for (size_t i = 0u; i < n; i++) {
+        if (!isfinite(v[i])) return false;
+    }
+    return true;
+}
+
+static bool uf_doubles_finite(const double *v, size_t n)
+{
+    if (!v && n > 0u) return false;
+    for (size_t i = 0u; i < n; i++) {
+        if (!isfinite(v[i])) return false;
+    }
+    return true;
+}
+
+static double uf_finite_or(double x, double fallback)
+{
+    return isfinite(x) ? x : fallback;
+}
+
 static uint64_t uf_splitmix64(uint64_t *state)
 {
     uint64_t z = (*state += 0x9e3779b97f4a7c15ULL);
@@ -563,13 +586,21 @@ int wubu_omni_audio_fidelity_gate(const WuBuOmniUnifyCfg *cfg,
                                   const float *ref, const float *rec, size_t n,
                                   WuBuAudioQualityReport *out)
 {
+    if (!ref || !rec || !out || n == 0u) return -1;
+    if (!uf_floats_finite(ref, n) || !uf_floats_finite(rec, n)) return -1;
     WuBuAudioQualityCfg q;
     wubu_audio_quality_default_cfg(&q);
     if (cfg) {
-        q.min_snr_db = cfg->audio_min_snr_db;
-        q.min_phase_coherence = cfg->audio_min_phase_coherence;
-        q.max_clip_fraction = cfg->audio_max_clip_fraction;
-        q.min_spectral_corr = cfg->audio_min_spectral_corr;
+        q.min_snr_db = uf_finite_or(cfg->audio_min_snr_db, q.min_snr_db);
+        q.min_phase_coherence = uf_clampd(
+            uf_finite_or(cfg->audio_min_phase_coherence, q.min_phase_coherence),
+            0.0, 1.0);
+        q.max_clip_fraction = uf_clampd(
+            uf_finite_or(cfg->audio_max_clip_fraction, q.max_clip_fraction),
+            0.0, 1.0);
+        q.min_spectral_corr = uf_clampd(
+            uf_finite_or(cfg->audio_min_spectral_corr, q.min_spectral_corr),
+            -1.0, 1.0);
     }
     return wubu_audio_quality_eval(&q, ref, rec, n, out);
 }
@@ -578,12 +609,13 @@ int wubu_omni_audio_fidelity_gate(const WuBuOmniUnifyCfg *cfg,
 /* OMNI-123: Modality Maturity Index                                        */
 /* ======================================================================== */
 
-static double uf_mean_d(const double *v, uint32_t n)
+static double uf_mean_accuracy(const double *v, uint32_t n)
 {
     if (!v || n == 0u) return 0.0;
     double s = 0.0;
-    for (uint32_t i = 0u; i < n; i++) s += v[i];
-    return s / (double)n;
+    for (uint32_t i = 0u; i < n; i++) s += uf_clampd(v[i], 0.0, 1.0);
+    double m = s / (double)n;
+    return isfinite(m) ? m : 0.0;
 }
 
 int wubu_omni_mmi_eval(uint32_t n_probes,
@@ -594,17 +626,24 @@ int wubu_omni_mmi_eval(uint32_t n_probes,
 {
     if (!full || !text_only || !image_audio || !audio_text || !video_text ||
         !out || n_probes == 0u) return -1;
+    if (!uf_doubles_finite(full, n_probes) ||
+        !uf_doubles_finite(text_only, n_probes) ||
+        !uf_doubles_finite(image_audio, n_probes) ||
+        !uf_doubles_finite(audio_text, n_probes) ||
+        !uf_doubles_finite(video_text, n_probes)) return -1;
     memset(out, 0, sizeof(*out));
-    out->full_accuracy = uf_mean_d(full, n_probes);
-    out->text_only_accuracy = uf_mean_d(text_only, n_probes);
-    out->image_audio_accuracy = uf_mean_d(image_audio, n_probes);
-    out->audio_text_accuracy = uf_mean_d(audio_text, n_probes);
-    out->video_text_accuracy = uf_mean_d(video_text, n_probes);
+    out->full_accuracy = uf_mean_accuracy(full, n_probes);
+    out->text_only_accuracy = uf_mean_accuracy(text_only, n_probes);
+    out->image_audio_accuracy = uf_mean_accuracy(image_audio, n_probes);
+    out->audio_text_accuracy = uf_mean_accuracy(audio_text, n_probes);
+    out->video_text_accuracy = uf_mean_accuracy(video_text, n_probes);
     out->ablated_mean = 0.25 * (out->text_only_accuracy + out->image_audio_accuracy +
                                 out->audio_text_accuracy + out->video_text_accuracy);
     out->mmi = out->full_accuracy - out->ablated_mean;
     out->cross_modal_gain = out->full_accuracy - out->text_only_accuracy;
-    out->passed = (out->mmi >= min_mmi);
+    double threshold = uf_finite_or(min_mmi, 0.0);
+    out->passed = (out->mmi >= threshold) &&
+                  isfinite(out->mmi) && isfinite(out->cross_modal_gain);
     return 0;
 }
 
@@ -614,15 +653,19 @@ int wubu_omni_mmi_eval(uint32_t n_probes,
 
 double wubu_omni_psnr(const float *ref, const float *rec, size_t n, double peak)
 {
-    if (!ref || !rec || n == 0u || !(peak > 0.0)) return -1.0;
+    if (!ref || !rec || n == 0u || !isfinite(peak) ||
+        !(peak > 0.0) || peak > 1e150) return -1.0;
+    if (!uf_floats_finite(ref, n) || !uf_floats_finite(rec, n)) return -1.0;
     double mse = 0.0;
     for (size_t i = 0u; i < n; i++) {
         double d = (double)ref[i] - (double)rec[i];
         mse += d * d;
+        if (!isfinite(mse)) return -1.0;
     }
     mse /= (double)n;
     if (mse <= 1e-20) return 120.0;
-    return 10.0 * log10((peak * peak) / mse);
+    double psnr = 10.0 * log10((peak * peak) / mse);
+    return isfinite(psnr) ? psnr : -1.0;
 }
 
 double wubu_omni_ssim(const float *ref, const float *rec,
@@ -631,6 +674,11 @@ double wubu_omni_ssim(const float *ref, const float *rec,
 {
     if (!ref || !rec || h == 0u || w == 0u || channels == 0u || window == 0u)
         return -1.0;
+    if (!isfinite(c1) || !isfinite(c2) || c1 < 0.0 || c2 < 0.0) return -1.0;
+    if ((uint64_t)h * (uint64_t)w > (uint64_t)(SIZE_MAX / channels)) return -1.0;
+    size_t total_elems = (size_t)h * (size_t)w * (size_t)channels;
+    if (!uf_floats_finite(ref, total_elems) ||
+        !uf_floats_finite(rec, total_elems)) return -1.0;
     uint32_t win = window;
     if (win > h) win = h;
     if (win > w) win = w;
@@ -661,18 +709,24 @@ double wubu_omni_ssim(const float *ref, const float *rec,
                 if (v2 < 0.0) v2 = 0.0;
                 double num = (2.0 * mu1 * mu2 + c1) * (2.0 * cov + c2);
                 double den = (mu1 * mu1 + mu2 * mu2 + c1) * (v1 + v2 + c2);
-                total += (den > 0.0) ? (num / den) : 1.0;
+                double term = (den > 0.0) ? (num / den) : 1.0;
+                if (!isfinite(term)) return -1.0;
+                total += term;
                 count++;
             }
         }
     }
-    return (count > 0u) ? (total / (double)count) : -1.0;
+    double out = (count > 0u) ? (total / (double)count) : -1.0;
+    return isfinite(out) ? out : -1.0;
 }
 
 double wubu_omni_color_hist_emd(const float *ref, const float *rec,
                                 size_t n_pixels, uint32_t bins)
 {
-    if (!ref || !rec || n_pixels == 0u || bins < 2u) return -1.0;
+    if (!ref || !rec || n_pixels == 0u || bins < 2u || bins > (1u << 20)) return -1.0;
+    if (n_pixels > SIZE_MAX / 3u) return -1.0;
+    if (!uf_floats_finite(ref, n_pixels * 3u) ||
+        !uf_floats_finite(rec, n_pixels * 3u)) return -1.0;
     double *ha = (double *)calloc((size_t)3u * bins, sizeof(double));
     double *hb = (double *)calloc((size_t)3u * bins, sizeof(double));
     if (!ha || !hb) { free(ha); free(hb); return -1.0; }
@@ -699,7 +753,8 @@ double wubu_omni_color_hist_emd(const float *ref, const float *rec,
     }
     free(ha);
     free(hb);
-    return total / 3.0;
+    double out = total / 3.0;
+    return isfinite(out) ? out : -1.0;
 }
 
 int wubu_omni_visual_fidelity_probe(const WuBuOmniUnifyCfg *cfg,
@@ -708,13 +763,17 @@ int wubu_omni_visual_fidelity_probe(const WuBuOmniUnifyCfg *cfg,
                                     WuBuOmniVisualReport *out)
 {
     if (!cfg || !ref || !rec || h == 0u || w == 0u || !out) return -1;
-    memset(out, 0, sizeof(*out));
+    if (!isfinite(cfg->visual_peak) || !(cfg->visual_peak > 0.0) ||
+        !isfinite(cfg->visual_c1) || !isfinite(cfg->visual_c2)) return -1;
+    if ((uint64_t)h * (uint64_t)w > (uint64_t)(SIZE_MAX / 3u)) return -1;
     size_t n = (size_t)h * w * 3u;
+    memset(out, 0, sizeof(*out));
     out->psnr = wubu_omni_psnr(ref, rec, n, cfg->visual_peak);
     out->ssim = wubu_omni_ssim(ref, rec, h, w, 3u, cfg->visual_window,
                                cfg->visual_c1, cfg->visual_c2);
     out->hist_emd = wubu_omni_color_hist_emd(ref, rec, (size_t)h * w,
                                              cfg->visual_hist_bins);
+    if (out->psnr < 0.0 || out->ssim < 0.0 || out->hist_emd < 0.0) return -1;
     out->passed = (out->psnr >= cfg->visual_min_psnr) &&
                   (out->ssim >= cfg->visual_min_ssim) &&
                   (out->hist_emd >= 0.0);
@@ -1027,21 +1086,30 @@ int wubu_omni_grounding_gate(const WuBuOmniUnifyCfg *cfg,
                              WuBuGroundingReport *out,
                              double *swap_accuracy_out)
 {
+    if (swap_accuracy_out) *swap_accuracy_out = 0.0;
+    if (!pred_yes || !label_yes || !out || n == 0u) return -1;
+    if (score_true && score_swapped &&
+        (!uf_doubles_finite(score_true, n) ||
+         !uf_doubles_finite(score_swapped, n))) return -1;
     WuBuGroundingCfg g;
     wubu_grounding_default_cfg(&g);
     if (cfg) {
-        g.min_f1 = cfg->grounding_min_f1;
-        g.max_hallucination_rate = cfg->grounding_max_hallucination;
+        g.min_f1 = uf_clampd(uf_finite_or(cfg->grounding_min_f1, g.min_f1), 0.0, 1.0);
+        g.max_hallucination_rate = uf_clampd(
+            uf_finite_or(cfg->grounding_max_hallucination,
+                         g.max_hallucination_rate), 0.0, 1.0);
     }
     if (wubu_omni_grounding_eval(&g, pred_yes, label_yes, n, out) != 0) return -1;
+    double margin = uf_finite_or(min_margin, 0.0);
     double swap_acc = 1.0;
     if (score_true && score_swapped && n > 0u) {
         size_t ok = 0u;
         for (size_t i = 0u; i < n; i++) {
-            if (score_true[i] > score_swapped[i] + min_margin) ok++;
+            if (score_true[i] > score_swapped[i] + margin) ok++;
         }
         swap_acc = (double)ok / (double)n;
     }
+    if (!isfinite(swap_acc)) swap_acc = 0.0;
     if (swap_accuracy_out) *swap_accuracy_out = swap_acc;
     out->passed = out->passed && (swap_acc >= 0.5);
     return 0;
@@ -1607,15 +1675,42 @@ int wubu_omni_slop_eval(const WuBuOmniSlopCfg *cfg,
 /* WuBuZephyr audio <-> RGB tile codec (real spectral STFT round-trip)      */
 /* ======================================================================== */
 
+static bool uf_audio_cfg_valid(const WuBuZephyrCfg *cfg)
+{
+    if (!cfg || cfg->sample_rate == 0u) return false;
+    if (!isfinite(cfg->duration_secs) || !(cfg->duration_secs > 0.0f)) return false;
+    if (cfg->res < 64u || (cfg->res % 16u) != 0u || cfg->res > 4096u) return false;
+    if (cfg->n_fft < 256u || cfg->n_fft > (1u << 20) ||
+        (cfg->n_fft & (cfg->n_fft - 1u)) != 0u) return false;
+    if (cfg->header_h >= cfg->res || cfg->chroma_h >= cfg->res ||
+        cfg->peak_bar_w >= cfg->res) return false;
+    if ((uint64_t)cfg->header_h + cfg->chroma_h + 18ull > cfg->res) return false;
+    if (!isfinite(cfg->db_span)) return false;
+    double exact_len = (double)cfg->sample_rate * (double)cfg->duration_secs;
+    if (!isfinite(exact_len) || exact_len <= 0.0 ||
+        exact_len > (double)UINT32_MAX) return false;
+    return true;
+}
+
+static int uf_audio_validate_header(const WuBuZephyrCfg *cfg, const uint8_t *rgb)
+{
+    WuBuZephyrHeader hdr;
+    if (wubu_zephyr_read_header(rgb, cfg->res, cfg->header_h, cfg->peak_bar_w,
+                                &hdr) != 0 || !hdr.valid) return -1;
+    if (hdr.res != cfg->res || hdr.n_fft != cfg->n_fft) return -1;
+    return 0;
+}
+
 int wubu_omni_audio_rgb_encode(const WuBuZephyrCfg *cfg,
                                const float *samples, size_t n_samples,
                                uint8_t *rgb_out)
 {
-    if (!cfg || !samples || !rgb_out || n_samples == 0u ||
-        cfg->res == 0u || cfg->sample_rate == 0u) {
+    if (!uf_audio_cfg_valid(cfg) || !samples || !rgb_out || n_samples == 0u)
         return -1;
-    }
-    return wubu_zephyr_encode_rgb(cfg, samples, n_samples, rgb_out);
+    if (!uf_floats_finite(samples, n_samples)) return -1;
+    int rc = wubu_zephyr_encode_rgb(cfg, samples, n_samples, rgb_out);
+    if (rc != 0) return rc;
+    return uf_audio_validate_header(cfg, rgb_out);
 }
 
 int wubu_omni_audio_rgb_decode(const WuBuZephyrCfg *cfg,
@@ -1623,7 +1718,8 @@ int wubu_omni_audio_rgb_decode(const WuBuZephyrCfg *cfg,
                                size_t n_out, size_t *out_written)
 {
     if (out_written) *out_written = 0u;
-    if (!cfg || !rgb || !samples_out || cfg->res == 0u) return -1;
+    if (!uf_audio_cfg_valid(cfg) || !rgb || !samples_out || n_out == 0u) return -1;
+    if (uf_audio_validate_header(cfg, rgb) != 0) return -1;
     return wubu_zephyr_decode_rgb(cfg, rgb, samples_out, n_out, out_written);
 }
 
@@ -1635,6 +1731,66 @@ static void uf_smoke_add(WuBuOmniSmokeReport *r, bool ok)
 {
     r->total++;
     if (ok) r->passed++;
+}
+
+extern double wubu_zephyr_fft_parity_error(uint32_t n, uint64_t seed, int inverse);
+extern int wubu_omni_fsq_occupancy(const WuBuOmniFSQCfg *cfg,
+                                   uint32_t *occupied_out, uint32_t *dead_out,
+                                   double *util_out);
+extern int wubu_omni_fsq_reseed(const WuBuOmniFSQCfg *cfg, uint64_t seed);
+extern int wubu_omni_ball_spin_backward_masked(const WuBuOmniBallSpinBlock *blk,
+                                               const WuBuOmniBallSpinCache *cache,
+                                               const WuBuOmniCoord *coords,
+                                               const float *dx_out,
+                                               const float *token_mask,
+                                               float *dx_in,
+                                               WuBuOmniBallSpinGrads *grads);
+
+static double uf_av_timestamp_error_ms(const double *audio_ms,
+                                       const double *video_ms, size_t n)
+{
+    if (!audio_ms || !video_ms || n == 0u) return -1.0;
+    double max_err = 0.0;
+    for (size_t i = 0u; i < n; i++) {
+        if (!isfinite(audio_ms[i]) || !isfinite(video_ms[i])) return -1.0;
+        double e = fabs(audio_ms[i] - video_ms[i]);
+        if (!isfinite(e)) return -1.0;
+        if (e > max_err) max_err = e;
+    }
+    return max_err;
+}
+
+static double uf_calibration_ece(const double *conf, const uint8_t *correct,
+                                 size_t n, uint32_t bins)
+{
+    if (!conf || !correct || n == 0u || bins == 0u || bins > 1024u) return -1.0;
+    if (!uf_doubles_finite(conf, n)) return -1.0;
+    double *sum_conf = (double *)calloc(bins, sizeof(double));
+    size_t *count = (size_t *)calloc(bins, sizeof(size_t));
+    size_t *hits = (size_t *)calloc(bins, sizeof(size_t));
+    if (!sum_conf || !count || !hits) {
+        free(sum_conf); free(count); free(hits);
+        return -1.0;
+    }
+    for (size_t i = 0u; i < n; i++) {
+        double c = uf_clampd(conf[i], 0.0, 1.0);
+        uint32_t bin = (uint32_t)(c * (double)bins);
+        if (bin >= bins) bin = bins - 1u;
+        sum_conf[bin] += c;
+        count[bin]++;
+        if (correct[i]) hits[bin]++;
+    }
+    double ece = 0.0;
+    for (uint32_t b = 0u; b < bins; b++) {
+        if (count[b] == 0u) continue;
+        double avg_conf = sum_conf[b] / (double)count[b];
+        double acc = (double)hits[b] / (double)count[b];
+        ece += fabs(acc - avg_conf) * (double)count[b] / (double)n;
+    }
+    free(sum_conf);
+    free(count);
+    free(hits);
+    return isfinite(ece) ? ece : -1.0;
 }
 
 int wubu_omni_unify_smoke(const WuBuOmniUnifyCfg *cfg, WuBuOmniSmokeReport *out)
@@ -1957,6 +2113,266 @@ int wubu_omni_unify_smoke(const WuBuOmniUnifyCfg *cfg, WuBuOmniSmokeReport *out)
                   (strstr(json, "\"op\"") != NULL) &&
                   (wubu_omni_telemetry_sitrep_line(&t, line, sizeof(line)) == 0) &&
                   (strstr(line, "text") != NULL);
+        uf_smoke_add(out, ok);
+    }
+
+    /* 16. Recorded AV timestamp alignment, recall@5, and calibrated confidence. */
+    {
+        double audio_ts[16], video_ts[16];
+        uint32_t sr = cfg->zephyr.sample_rate ? cfg->zephyr.sample_rate : 16000u;
+        uint32_t chunk = sr / 30u;
+        if (chunk == 0u) chunk = 1u;
+        for (uint32_t i = 0u; i < 16u; i++) {
+            audio_ts[i] = (double)chunk * (double)i * 1000.0 / (double)sr;
+            video_ts[i] = (double)i * 1000.0 / 30.0;
+        }
+        double ts_err = uf_av_timestamp_error_ms(audio_ts, video_ts, 16u);
+
+        const uint32_t dim = 4u, nq = 8u, nc = 20u;
+        float q[8u * 4u], cand[20u * 4u];
+        uint32_t gold[8];
+        uint64_t st = cfg->seed ? cfg->seed : 0x57554255ULL;
+        for (uint32_t i = 0u; i < nq * dim; i++)
+            q[i] = (float)(uf_rand_unit(&st) * 0.05);
+        for (uint32_t i = 0u; i < nc * dim; i++)
+            cand[i] = (float)(uf_rand_unit(&st) * 0.05);
+        for (uint32_t i = 0u; i < nq; i++) {
+            gold[i] = i;
+            memcpy(cand + (size_t)i * dim, q + (size_t)i * dim,
+                   (size_t)dim * sizeof(float));
+        }
+        WuBuRetrievalReport rr;
+        int rrc = wubu_omni_retrieval_gate(cfg, nq, nc, dim, q, cand, gold,
+                                           NULL, NULL, 0u, &rr, NULL);
+
+        double conf[100];
+        uint8_t correct[100];
+        for (uint32_t k = 0u; k < 10u; k++) {
+            for (uint32_t j = 0u; j < 10u; j++) {
+                size_t idx = (size_t)k * 10u + j;
+                conf[idx] = (double)k / 10.0;
+                correct[idx] = (j < k) ? 1u : 0u;
+            }
+        }
+        double ece = uf_calibration_ece(conf, correct, 100u, 10u);
+        bool ok = (ts_err >= 0.0) && (ts_err <= 40.0) &&
+                  (rrc == 0) && (rr.r_at_5 >= 0.9) &&
+                  (ece >= 0.0) && (ece <= 0.1);
+        uf_smoke_add(out, ok);
+    }
+
+    /* 17. Independent DFT oracle over radix-2, radix-4, and fallback sizes. */
+    {
+        const uint32_t sizes[5] = { 4u, 8u, 12u, 16u, 256u };
+        bool ok = true;
+        for (size_t i = 0u; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+            for (int inv = 0; inv < 2; inv++) {
+                double err = wubu_zephyr_fft_parity_error(
+                    sizes[i], 0x51F00DULL + (uint64_t)i, inv);
+                if (!(err >= 0.0) || err > 1e-4) ok = false;
+            }
+        }
+        uf_smoke_add(out, ok);
+    }
+
+    /* 18. Ball-spin FD oracle + variable-length cache invalidation. */
+    {
+        bool ok = true;
+        for (uint64_t seed = 1u; seed <= 2u && ok; seed++) {
+            const uint32_t T = 2u, D = 4u, S = 2u;
+            WuBuOmniBallSpinCfg bcfg;
+            wubu_omni_ball_spin_default_cfg(&bcfg, D, S);
+            bcfg.early_stop = false;
+            double init_c[2] = { 0.8, 1.2 };
+            WuBuOmniBallSpinBlock blk;
+            WuBuOmniBallSpinCache cache;
+            WuBuOmniBallSpinGrads grads;
+            if (wubu_omni_ball_spin_init(&blk, &bcfg, init_c, seed) != 0) {
+                ok = false;
+                break;
+            }
+            int rc_cache = wubu_omni_ball_spin_cache_init(&cache, T, D, S);
+            int rc_grads = (rc_cache == 0)
+                               ? wubu_omni_ball_spin_grads_init(&grads, D, S)
+                               : -1;
+            if (rc_cache != 0 || rc_grads != 0) {
+                if (rc_cache == 0) wubu_omni_ball_spin_cache_free(&cache);
+                wubu_omni_ball_spin_free(&blk);
+                ok = false;
+                break;
+            }
+            float x[8], y[8], dy[8], dx[8];
+            WuBuOmniCoord crd[2] = { {0, 0, 0}, {1, 0, 0} };
+            for (uint32_t i = 0u; i < T * D; i++) {
+                x[i] = 0.12f * sinf(0.7f * (float)(i + 1u));
+                dy[i] = 0.2f * cosf(0.5f * (float)(i + 1u));
+            }
+            if (wubu_omni_ball_spin_forward(&blk, T, x, crd, y, &cache) != 0 ||
+                wubu_omni_ball_spin_backward(&blk, &cache, crd, dy, dx,
+                                             &grads) != 0) {
+                ok = false;
+            }
+            if (ok) {
+                const float eps = 2e-3f;
+                float xp[8], xm[8], yp[8], ym[8];
+                for (uint32_t i = 0u; i < T * D && ok; i++) {
+                    memcpy(xp, x, sizeof(x));
+                    memcpy(xm, x, sizeof(x));
+                    xp[i] += eps;
+                    xm[i] -= eps;
+                    if (wubu_omni_ball_spin_forward(&blk, T, xp, crd, yp, NULL) != 0 ||
+                        wubu_omni_ball_spin_forward(&blk, T, xm, crd, ym, NULL) != 0) {
+                        ok = false;
+                        break;
+                    }
+                    double lp = 0.0, lm = 0.0;
+                    for (uint32_t k = 0u; k < T * D; k++) {
+                        lp += (double)yp[k] * (double)dy[k];
+                        lm += (double)ym[k] * (double)dy[k];
+                    }
+                    double fd = (lp - lm) / (2.0 * (double)eps);
+                    if (fabs(fd - (double)dx[i]) > 1e-4) ok = false;
+                }
+            }
+            if (ok) {
+                float dx_masked[8];
+                float mask_ones[2] = { 1.0f, 1.0f };
+                if (wubu_omni_ball_spin_backward_masked(&blk, &cache, crd, dy,
+                                                        mask_ones, dx_masked,
+                                                        &grads) != 0) {
+                    ok = false;
+                } else {
+                    for (uint32_t i = 0u; i < T * D && ok; i++) {
+                        if (fabsf(dx_masked[i] - dx[i]) > 1e-6f) ok = false;
+                    }
+                }
+                WuBuOmniBallSpinCache bad_cache;
+                if (wubu_omni_ball_spin_cache_init(&bad_cache, 0u, D, S) == 0)
+                    ok = false;
+                if (wubu_omni_ball_spin_forward(&blk, 0u, x, crd, y, &cache) == 0)
+                    ok = false;
+            }
+            {
+                const uint32_t T2 = 3u;
+                float x3[12], y3[12];
+                WuBuOmniCoord crd3[3] = { {0, 0, 0}, {1, 0, 0}, {2, 0, 0} };
+                for (uint32_t i = 0u; i < T2 * D; i++)
+                    x3[i] = 0.08f * cosf(0.4f * (float)(i + 1u));
+                if (wubu_omni_ball_spin_forward(&blk, T2, x3, crd3, y3,
+                                                &cache) != 0 ||
+                    cache.seq_len != T2) ok = false;
+            }
+            wubu_omni_ball_spin_grads_free(&grads);
+            wubu_omni_ball_spin_cache_free(&cache);
+            wubu_omni_ball_spin_free(&blk);
+        }
+        uf_smoke_add(out, ok);
+    }
+
+    /* 19. FSQ occupancy telemetry, reseed epoch, and extreme-value guards. */
+    {
+        uint32_t levels[4] = { 5u, 5u, 5u, 5u };
+        WuBuOmniFSQCfg fcfg;
+        bool ok = (wubu_omni_fsq_init(&fcfg, levels, 4u) == 0) &&
+                  (fcfg.codebook_size == 625u);
+        float z[4], zq[4];
+        for (uint32_t step = 0u; step < 1000u && ok; step++) {
+            uint32_t code = step % fcfg.codebook_size;
+            if (wubu_omni_fsq_decode(&fcfg, code, z) != 0) {
+                ok = false;
+                break;
+            }
+            uint32_t got = wubu_omni_fsq_encode(&fcfg, z, zq);
+            if (got != code) ok = false;
+            for (uint32_t d = 0u; d < 4u; d++)
+                if (!isfinite(zq[d])) ok = false;
+        }
+        uint32_t occ = 0u, dead = 0u;
+        double util = 0.0;
+        if (ok && wubu_omni_fsq_occupancy(&fcfg, &occ, &dead, &util) != 0)
+            ok = false;
+        if (util < 0.90 || dead != 0u) ok = false;
+        float ext[4] = { INFINITY, -INFINITY, NAN, 1e38f };
+        uint32_t ecode = wubu_omni_fsq_encode(&fcfg, ext, zq);
+        if (ecode >= fcfg.codebook_size) ok = false;
+        for (uint32_t d = 0u; d < 4u; d++)
+            if (!isfinite(zq[d])) ok = false;
+
+        /* Boundary shapes: singleton (n_dims=1), empty (n_dims=0), capacity-limit. */
+        uint32_t one_level[1] = { 4u };
+        WuBuOmniFSQCfg scfg;
+        if (wubu_omni_fsq_init(&scfg, one_level, 1u) != 0 ||
+            scfg.codebook_size != 4u) ok = false;
+        float zs[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        float zqs[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        if (wubu_omni_fsq_decode(&scfg, 4u, zs) == 0) ok = false; /* capacity */
+        if (wubu_omni_fsq_decode(&scfg, 2u, zs) != 0) ok = false;
+        float dz_single[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+        wubu_omni_fsq_backward_ste(&scfg, zs, dz_single, zqs);
+        if (!isfinite(zqs[0])) ok = false;
+        if (wubu_omni_fsq_init(&scfg, one_level, 0u) == 0) ok = false;
+        uint32_t single_code = wubu_omni_fsq_encode(&scfg, zs, zqs);
+        if (single_code >= scfg.codebook_size) ok = false;
+        if (wubu_omni_fsq_reseed(&scfg, 7u) != 0) ok = false;
+        uint32_t rocc = 0u, rdead = 0u;
+        double rutil = 0.0;
+        if (wubu_omni_fsq_occupancy(&scfg, &rocc, &rdead, &rutil) != 0)
+            ok = false;
+        if (rocc != 0u || rdead != scfg.codebook_size) ok = false;
+        float zext[4] = { 1e37f, -1e37f, INFINITY, NAN };
+        float dzext[4] = { INFINITY, -INFINITY, 1e35f, 1e35f };
+        float dzin[4];
+        wubu_omni_fsq_backward_ste(&fcfg, zext, dzext, dzin);
+        for (uint32_t d = 0u; d < 4u; d++)
+            if (!isfinite(dzin[d])) ok = false;
+        uf_smoke_add(out, ok);
+    }
+
+    /* 20. Audio-RGB codec boundary inputs and phase-loss gradient guards. */
+    {
+        WuBuZephyrCfg z = cfg->zephyr;
+        uint8_t *tile = (uint8_t *)calloc((size_t)z.res * z.res * 3u, 1u);
+        float pcm[64], rec[64];
+        for (uint32_t i = 0u; i < 64u; i++)
+            pcm[i] = sinf(0.1f * (float)i);
+        size_t written = 99u;
+        bool ok = (tile != NULL);
+        if (tile) {
+            if (wubu_omni_audio_rgb_encode(&z, pcm, 0u, tile) == 0) ok = false;
+            if (wubu_omni_audio_rgb_encode(&z, NULL, 64u, tile) == 0) ok = false;
+            if (wubu_omni_audio_rgb_decode(&z, tile, rec, 0u, &written) == 0)
+                ok = false;
+            if (written != 0u) ok = false;
+            WuBuZephyrCfg zbad = z;
+            zbad.res = 48u;
+            if (wubu_omni_audio_rgb_encode(&zbad, pcm, 64u, tile) == 0)
+                ok = false;
+            size_t big = (size_t)z.sample_rate + 512u;
+            float *bigpcm = (float *)calloc(big, sizeof(float));
+            if (!bigpcm) {
+                ok = false;
+            } else {
+                for (size_t i = 0u; i < big; i++)
+                    bigpcm[i] = 0.01f * sinf((float)i);
+                if (wubu_omni_audio_rgb_encode(&z, bigpcm, big, tile) != 0)
+                    ok = false;
+                if (wubu_omni_audio_rgb_decode(&z, tile, rec, 64u, &written) != 0)
+                    ok = false;
+                free(bigpcm);
+            }
+            free(tile);
+        }
+        WuBuZephyrPhaseLossCfg pcfg;
+        wubu_zephyr_phase_loss_default_cfg(&pcfg);
+        float pred[6] = { INFINITY, NAN, 1e37f, 1.0f, -1e37f, 0.0f };
+        float tgt[6] = { 0.2f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f };
+        float dpred[6];
+        double l = wubu_zephyr_phase_loss_grad(&pcfg, pred, tgt, NULL, 2u, dpred);
+        if (!isfinite(l)) ok = false;
+        for (uint32_t i = 0u; i < 6u; i++)
+            if (!isfinite(dpred[i])) ok = false;
+        if (wubu_zephyr_phase_loss_grad(&pcfg, pred, tgt, NULL, 0u, dpred) != 0.0)
+            ok = false;
         uf_smoke_add(out, ok);
     }
 
