@@ -1,10 +1,14 @@
 #include "wubu_riemann_opt.h"
 
+#include <float.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
 static const double k_pi = 3.14159265358979323846;
+
+/* Small work buffers live on the stack so scalar edge shapes never allocate. */
+#define RIEM_STACK_CAP 256u
 
 /* ======================================================================== */
 /* Internal Poincare-ball geometry                                           */
@@ -22,6 +26,44 @@ static double riem_dot(const double *x, const double *y, size_t d)
     double s = 0.0;
     for (size_t i = 0; i < d; i++) s += x[i] * y[i];
     return s;
+}
+
+static int riem_finite_vec(const double *x, size_t d)
+{
+    for (size_t i = 0; i < d; i++)
+        if (!isfinite(x[i])) return 0;
+    return 1;
+}
+
+static double riem_norm_finite(const double *x, size_t d)
+{
+    double scale = 0.0;
+    for (size_t i = 0; i < d; i++) {
+        double a = fabs(x[i]);
+        if (a > scale) scale = a;
+    }
+    if (!(scale > 0.0)) return 0.0;
+    if (!isfinite(scale)) return DBL_MAX;
+    double s = 0.0;
+    for (size_t i = 0; i < d; i++) {
+        double t = x[i] / scale;
+        s += t * t;
+    }
+    double nrm = scale * sqrt(s);
+    return isfinite(nrm) ? nrm : DBL_MAX;
+}
+
+static double riem_clamp_finite(double v)
+{
+    if (isfinite(v)) return v;
+    if (isnan(v)) return 0.0;
+    return (v > 0.0) ? DBL_MAX : -DBL_MAX;
+}
+
+static int riem_capacity_ok(size_t count, size_t elem_size)
+{
+    if (count == 0u || elem_size == 0u) return 1;
+    return count <= SIZE_MAX / elem_size;
 }
 
 static double riem_tanh_over_u(double u)
@@ -56,22 +98,32 @@ static double riem_acosh1p(double x)
 double wubu_riem_conformal(double c, const double *x, size_t d)
 {
     if (!x || d == 0u) return 2.0;
-    double denom = 1.0 - c * riem_norm2(x, d);
+    if (!isfinite(c)) return 2.0;
+    double n2 = riem_norm2(x, d);
+    double denom = 1.0 - c * n2;
+    if (!isfinite(denom)) denom = (denom > 0.0) ? DBL_MAX : 1e-12;
     if (denom < 1e-12) denom = 1e-12;
-    return 2.0 / denom;
+    double lam = 2.0 / denom;
+    return isfinite(lam) ? lam : DBL_MAX;
 }
 
 void wubu_riem_project(double c, double *x, size_t d, double margin)
 {
     if (!x || d == 0u) return;
-    if (c <= 0.0) return;
-    if (margin < 0.0) margin = 0.0;
+    if (!isfinite(c) || c <= 0.0) return;
+    if (!riem_finite_vec(x, d)) {
+        memset(x, 0, d * sizeof(double));
+        return;
+    }
+    if (!isfinite(margin) || margin < 0.0) margin = 0.0;
     if (margin >= 1.0) margin = 0.999999;
-    double n2 = riem_norm2(x, d);
-    double limit = (1.0 - margin) / sqrt(c);
-    double limit2 = limit * limit;
-    if (n2 > limit2 && n2 > 0.0) {
-        double s = limit / sqrt(n2);
+    double sc = sqrt(c);
+    if (!(sc > 0.0) || !isfinite(sc)) return;
+    double limit = (1.0 - margin) / sc;
+    if (!isfinite(limit)) return;
+    double nrm = riem_norm_finite(x, d);
+    if (nrm > limit && nrm > 0.0) {
+        double s = limit / nrm;
         for (size_t i = 0; i < d; i++) x[i] *= s;
     }
 }
@@ -128,52 +180,84 @@ static void riem_log_zero(double c, const double *y, double *out, size_t d)
 void wubu_riem_exp_map(double c, const double *x, const double *v, double *out, size_t d)
 {
     if (!x || !v || !out || d == 0u) return;
-    if (c <= 0.0) {
-        for (size_t i = 0; i < d; i++) out[i] = x[i] + v[i];
+    if (!riem_finite_vec(x, d) || !riem_finite_vec(v, d)) {
+        memcpy(out, x, d * sizeof(double));
         return;
     }
-    double nv = sqrt(riem_norm2(v, d));
+    if (!isfinite(c)) c = 0.0;
+    if (c <= 0.0) {
+        for (size_t i = 0; i < d; i++) out[i] = riem_clamp_finite(x[i] + v[i]);
+        return;
+    }
+    double nv = riem_norm_finite(v, d);
     if (nv < 1e-15) {
         memcpy(out, x, d * sizeof(double));
         return;
     }
+    if (!riem_capacity_ok(d, sizeof(double))) return;
     double sc = sqrt(c);
     double lam_x = wubu_riem_conformal(c, x, d);
+    if (!(sc > 0.0) || !isfinite(sc) || !(lam_x > 0.0) || !isfinite(lam_x)) {
+        memcpy(out, x, d * sizeof(double));
+        return;
+    }
     double u = 0.5 * sc * lam_x * nv;
-    double coeff = (u < 1e-3) ? (0.5 * lam_x * riem_tanh_over_u(u))
-                              : (tanh(u) / (sc * nv));
-    double stack_second[256];
-    double *second = (d <= 256u) ? stack_second : (double *)malloc(d * sizeof(double));
+    double coeff;
+    if (!isfinite(u)) {
+        coeff = 0.0;
+    } else if (u < 1e-3) {
+        coeff = 0.5 * lam_x * riem_tanh_over_u(u);
+    } else {
+        double denom = sc * nv;
+        coeff = isfinite(denom) && denom > 0.0 ? tanh(u) / denom : 0.0;
+    }
+    if (!isfinite(coeff)) coeff = 0.0;
+    double stack_second[RIEM_STACK_CAP];
+    double *second = (d <= RIEM_STACK_CAP) ? stack_second
+                                           : (double *)malloc(d * sizeof(double));
     if (!second) return;
     for (size_t i = 0; i < d; i++) second[i] = coeff * v[i];
     riem_mobius_add(c, x, second, out, d);
     if (second != stack_second) free(second);
+    if (!riem_finite_vec(out, d)) memcpy(out, x, d * sizeof(double));
 }
 
 void wubu_riem_log_map(double c, const double *x, const double *y, double *out, size_t d)
 {
     if (!x || !y || !out || d == 0u) return;
-    if (c <= 0.0) {
-        for (size_t i = 0; i < d; i++) out[i] = y[i] - x[i];
+    if (!riem_finite_vec(x, d) || !riem_finite_vec(y, d)) {
+        memset(out, 0, d * sizeof(double));
         return;
     }
-    double stack_nx[256], stack_u[256];
-    double *neg_x = (d <= 256u) ? stack_nx : (double *)malloc(d * sizeof(double));
-    double *u = (d <= 256u) ? stack_u : (double *)malloc(d * sizeof(double));
+    if (!isfinite(c)) c = 0.0;
+    if (c <= 0.0) {
+        for (size_t i = 0; i < d; i++) out[i] = riem_clamp_finite(y[i] - x[i]);
+        return;
+    }
+    if (!riem_capacity_ok(d, sizeof(double))) return;
+    double stack_nx[RIEM_STACK_CAP], stack_u[RIEM_STACK_CAP];
+    double *neg_x = (d <= RIEM_STACK_CAP) ? stack_nx : (double *)malloc(d * sizeof(double));
+    double *u = (d <= RIEM_STACK_CAP) ? stack_u : (double *)malloc(d * sizeof(double));
     if (!neg_x || !u) {
         if (neg_x != stack_nx) free(neg_x);
         if (u != stack_u) free(u);
+        memset(out, 0, d * sizeof(double));
         return;
     }
     for (size_t i = 0; i < d; i++) neg_x[i] = -x[i];
     riem_mobius_add(c, neg_x, y, u, d);
-    double nu = sqrt(riem_norm2(u, d));
+    double nu = riem_norm_finite(u, d);
     double sc = sqrt(c);
     double lam_x = wubu_riem_conformal(c, x, d);
-    double arg = sc * nu;
-    if (arg >= 1.0 - 1e-12) arg = 1.0 - 1e-12;
-    double coeff = (2.0 / lam_x) * riem_atanh_over_u(arg);
-    for (size_t i = 0; i < d; i++) out[i] = coeff * u[i];
+    if (!(sc > 0.0) || !isfinite(sc) || !(lam_x > 0.0) || !isfinite(lam_x)) {
+        memset(out, 0, d * sizeof(double));
+    } else {
+        double arg = sc * nu;
+        if (!isfinite(arg) || arg >= 1.0 - 1e-12) arg = 1.0 - 1e-12;
+        double coeff = (2.0 / lam_x) * riem_atanh_over_u(arg);
+        if (!isfinite(coeff)) coeff = 0.0;
+        for (size_t i = 0; i < d; i++) out[i] = riem_clamp_finite(coeff * u[i]);
+    }
     if (neg_x != stack_nx) free(neg_x);
     if (u != stack_u) free(u);
 }
@@ -199,22 +283,36 @@ void wubu_riem_parallel_transport(double c, const double *x, const double *y,
                                   const double *v, double *out, size_t d)
 {
     if (!x || !y || !v || !out || d == 0u) return;
+    if (!riem_finite_vec(x, d) || !riem_finite_vec(y, d) || !riem_finite_vec(v, d)) {
+        memset(out, 0, d * sizeof(double));
+        return;
+    }
+    if (!isfinite(c)) c = 0.0;
     if (c <= 0.0) {
         memcpy(out, v, d * sizeof(double));
         return;
     }
-    double stack_nx[256], stack_gyr[256];
-    double *neg_x = (d <= 256u) ? stack_nx : (double *)malloc(d * sizeof(double));
-    double *gyr = (d <= 256u) ? stack_gyr : (double *)malloc(d * sizeof(double));
+    if (!riem_capacity_ok(d, sizeof(double))) return;
+    double stack_nx[RIEM_STACK_CAP], stack_gyr[RIEM_STACK_CAP];
+    double *neg_x = (d <= RIEM_STACK_CAP) ? stack_nx : (double *)malloc(d * sizeof(double));
+    double *gyr = (d <= RIEM_STACK_CAP) ? stack_gyr : (double *)malloc(d * sizeof(double));
     if (!neg_x || !gyr) {
         if (neg_x != stack_nx) free(neg_x);
         if (gyr != stack_gyr) free(gyr);
+        memset(out, 0, d * sizeof(double));
         return;
     }
     for (size_t i = 0; i < d; i++) neg_x[i] = -x[i];
     riem_gyration(c, y, neg_x, v, gyr, d);
-    double ratio = wubu_riem_conformal(c, x, d) / wubu_riem_conformal(c, y, d);
-    for (size_t i = 0; i < d; i++) out[i] = ratio * gyr[i];
+    double lam_x = wubu_riem_conformal(c, x, d);
+    double lam_y = wubu_riem_conformal(c, y, d);
+    if (!(lam_y > 0.0) || !isfinite(lam_y)) {
+        memset(out, 0, d * sizeof(double));
+    } else {
+        double ratio = lam_x / lam_y;
+        if (!isfinite(ratio)) ratio = 0.0;
+        for (size_t i = 0; i < d; i++) out[i] = riem_clamp_finite(ratio * gyr[i]);
+    }
     if (neg_x != stack_nx) free(neg_x);
     if (gyr != stack_gyr) free(gyr);
 }
@@ -222,13 +320,21 @@ void wubu_riem_parallel_transport(double c, const double *x, const double *y,
 double wubu_riem_distance(double c, const double *x, const double *y, size_t d)
 {
     if (!x || !y || d == 0u) return 0.0;
-    if (c <= 0.0) {
+    if (!riem_finite_vec(x, d) || !riem_finite_vec(y, d)) return 0.0;
+    if (!isfinite(c) || c <= 0.0) {
+        double best = 0.0;
+        for (size_t i = 0; i < d; i++) {
+            double diff = fabs(x[i] - y[i]);
+            if (diff > best) best = diff;
+        }
+        if (!(best > 0.0)) return 0.0;
         double s = 0.0;
         for (size_t i = 0; i < d; i++) {
-            double diff = x[i] - y[i];
-            s += diff * diff;
+            double t = (x[i] - y[i]) / best;
+            s += t * t;
         }
-        return sqrt(s);
+        double nrm = best * sqrt(s);
+        return isfinite(nrm) ? nrm : DBL_MAX;
     }
     double xx = riem_norm2(x, d);
     double yy = riem_norm2(y, d);
@@ -239,17 +345,26 @@ double wubu_riem_distance(double c, const double *x, const double *y, size_t d)
     }
     double d1 = 1.0 - c * xx;
     double d2 = 1.0 - c * yy;
+    if (!isfinite(d1)) d1 = 1e-12;
+    if (!isfinite(d2)) d2 = 1e-12;
     if (d1 < 1e-12) d1 = 1e-12;
     if (d2 < 1e-12) d2 = 1e-12;
     double delta = 2.0 * c * dsq / (d1 * d2);
-    return (1.0 / sqrt(c)) * riem_acosh1p(delta);
+    if (!isfinite(delta)) delta = DBL_MAX;
+    double dist = (1.0 / sqrt(c)) * riem_acosh1p(delta);
+    return isfinite(dist) ? dist : DBL_MAX;
 }
 
 double wubu_riem_tangent_norm(double c, const double *x, const double *v, size_t d)
 {
     if (!x || !v || d == 0u) return 0.0;
-    if (c <= 0.0) return sqrt(riem_norm2(v, d));
-    return wubu_riem_conformal(c, x, d) * sqrt(riem_norm2(v, d));
+    if (!riem_finite_vec(x, d) || !riem_finite_vec(v, d)) return 0.0;
+    double nv = riem_norm_finite(v, d);
+    if (!isfinite(c) || c <= 0.0) return nv;
+    double lam = wubu_riem_conformal(c, x, d);
+    if (!(lam > 0.0) || !isfinite(lam)) return DBL_MAX;
+    double tn = lam * nv;
+    return isfinite(tn) ? tn : DBL_MAX;
 }
 
 double wubu_riem_einstein_midpoint(double c, const double *const *points,
@@ -297,16 +412,21 @@ void wubu_riem_adam_cfg_default(WuBuRiemAdamCfg *cfg)
     cfg->eps = 1e-8;
     cfg->weight_decay = 0.01;
     cfg->max_tangent_norm = 1.0;
-    cfg->ball_margin = 1e-6;
+    cfg->ball_margin = 1e-3;
     cfg->use_amsgrad = 0;
 }
 
 int wubu_riem_adam_init(WuBuRiemAdam *st, const WuBuRiemAdamCfg *cfg, size_t dim)
 {
     if (!st || !cfg || dim == 0u) return -1;
-    if (cfg->beta1 < 0.0 || cfg->beta1 >= 1.0) return -1;
-    if (cfg->beta2 < 0.0 || cfg->beta2 >= 1.0) return -1;
-    if (!(cfg->eps > 0.0)) return -1;
+    if (!riem_capacity_ok(dim, sizeof(double))) return -1;
+    if (!isfinite(cfg->beta1) || cfg->beta1 < 0.0 || cfg->beta1 >= 1.0) return -1;
+    if (!isfinite(cfg->beta2) || cfg->beta2 < 0.0 || cfg->beta2 >= 1.0) return -1;
+    if (!isfinite(cfg->eps) || !(cfg->eps > 0.0)) return -1;
+    if (!isfinite(cfg->weight_decay) || cfg->weight_decay < 0.0) return -1;
+    if (!isfinite(cfg->max_tangent_norm)) return -1;
+    if (!isfinite(cfg->ball_margin) || cfg->ball_margin < 0.0 ||
+        cfg->ball_margin >= 1.0) return -1;
     memset(st, 0, sizeof(*st));
     st->dim = dim;
     st->beta1 = cfg->beta1;
@@ -337,15 +457,25 @@ void wubu_riem_adam_destroy(WuBuRiemAdam *st)
 
 void wubu_riem_decoupled_weight_decay(double c, double *x, size_t d, double lr, double wd)
 {
-    if (!x || d == 0u || lr <= 0.0 || wd <= 0.0 || c <= 0.0) return;
+    if (!x || d == 0u || !isfinite(c) || c <= 0.0) return;
+    if (!isfinite(lr) || lr <= 0.0 || !isfinite(wd) || wd <= 0.0) return;
+    if (!riem_finite_vec(x, d)) {
+        memset(x, 0, d * sizeof(double));
+        return;
+    }
+    if (!riem_capacity_ok(d, sizeof(double))) return;
     double keep = 1.0 - lr * wd;
-    if (keep < 0.0) keep = 0.0;
-    double stack_v[256];
-    double *v = (d <= 256u) ? stack_v : (double *)malloc(d * sizeof(double));
+    if (!(keep > 0.0) || !isfinite(keep)) keep = 0.0;
+    if (keep > 1.0) keep = 1.0;
+    double stack_v[RIEM_STACK_CAP];
+    double *v = (d <= RIEM_STACK_CAP) ? stack_v : (double *)malloc(d * sizeof(double));
     if (!v) return;
     riem_log_zero(c, x, v, d);
-    for (size_t i = 0; i < d; i++) v[i] *= keep;
+    for (size_t i = 0; i < d; i++) v[i] = riem_clamp_finite(v[i] * keep);
     riem_exp_zero(c, v, x, d);
+    double margin = (c > 0.0) ? 1e-6 : 0.0;
+    wubu_riem_project(c, x, d, margin);
+    if (!riem_finite_vec(x, d)) memset(x, 0, d * sizeof(double));
     if (v != stack_v) free(v);
 }
 
@@ -353,18 +483,43 @@ double wubu_riem_riemannian_grad(double c, const double *x, const double *euc_gr
                                  double *g_riem, size_t d)
 {
     if (!x || !euc_grad || !g_riem || d == 0u) return 0.0;
+    if (!riem_finite_vec(x, d) || !riem_finite_vec(euc_grad, d)) {
+        memset(g_riem, 0, d * sizeof(double));
+        return 0.0;
+    }
     double lam = wubu_riem_conformal(c, x, d);
+    if (!(lam > 0.0) || !isfinite(lam)) {
+        for (size_t i = 0; i < d; i++) g_riem[i] = riem_clamp_finite(euc_grad[i]);
+        return wubu_riem_tangent_norm(c, x, g_riem, d);
+    }
     double inv_lam2 = 1.0 / (lam * lam);
-    for (size_t i = 0; i < d; i++) g_riem[i] = euc_grad[i] * inv_lam2;
-    return wubu_riem_tangent_norm(c, x, g_riem, d);
+    if (!isfinite(inv_lam2)) inv_lam2 = DBL_MIN;
+    double n2 = 0.0;
+    for (size_t i = 0; i < d; i++) {
+        double g = riem_clamp_finite(euc_grad[i] * inv_lam2);
+        g_riem[i] = g;
+        n2 += g * g;
+    }
+    double gn = sqrt(n2);
+    double tn = lam * gn;
+    return isfinite(tn) ? tn : DBL_MAX;
 }
 
 double wubu_riem_clip_tangent(double c, const double *x, double *g_riem,
                               size_t d, double max_norm)
 {
     if (!x || !g_riem || d == 0u) return 0.0;
-    double tn = wubu_riem_tangent_norm(c, x, g_riem, d);
-    if (max_norm > 0.0 && tn > max_norm && tn > 1e-15) {
+    if (!riem_finite_vec(x, d) || !riem_finite_vec(g_riem, d)) {
+        memset(g_riem, 0, d * sizeof(double));
+        return 0.0;
+    }
+    double nrm = riem_norm_finite(g_riem, d);
+    if (!(nrm > 0.0)) return 0.0;
+    double lam = wubu_riem_conformal(c, x, d);
+    if (!(lam > 0.0) || !isfinite(lam)) lam = 1.0;
+    double tn = lam * nrm;
+    if (!isfinite(tn)) tn = DBL_MAX;
+    if (isfinite(max_norm) && max_norm > 0.0 && tn > max_norm) {
         double s = max_norm / tn;
         for (size_t i = 0; i < d; i++) g_riem[i] *= s;
         return max_norm;
@@ -374,8 +529,14 @@ double wubu_riem_clip_tangent(double c, const double *x, double *g_riem,
 
 int wubu_riem_adam_rebind_curvature(WuBuRiemAdam *st, double c_new)
 {
-    if (!st || !(c_new > 0.0)) return -1;
-    if (!(st->c_prev > 0.0)) {
+    if (!st || !isfinite(c_new) || !(c_new > 0.0)) return -1;
+    if (st->dim == 0u || !st->m || !st->v_root || !st->v_max) return -1;
+    if (!riem_capacity_ok(st->dim, sizeof(double))) return -1;
+    if (!isfinite(st->beta1) || !isfinite(st->beta2) || !isfinite(st->eps)) return -1;
+    if (!riem_finite_vec(st->m, st->dim) ||
+        !riem_finite_vec(st->v_root, st->dim) ||
+        !riem_finite_vec(st->v_max, st->dim)) return -3;
+    if (!(st->c_prev > 0.0) || !isfinite(st->c_prev)) {
         st->c_prev = c_new;
         return 0;
     }
@@ -383,11 +544,15 @@ int wubu_riem_adam_rebind_curvature(WuBuRiemAdam *st, double c_new)
         st->c_prev = c_new;
         return 0;
     }
+    /* Exact conformal frame transport between nested ball curvatures. */
     double factor = sqrt(st->c_prev / c_new);
+    if (!isfinite(factor)) return -3;
+    double factor2 = factor * factor;
+    if (!isfinite(factor2)) return -3;
     for (size_t i = 0; i < st->dim; i++) {
-        st->m[i] *= factor;
-        st->v_root[i] *= factor;
-        st->v_max[i] *= factor * factor;
+        st->m[i] = riem_clamp_finite(st->m[i] * factor);
+        st->v_root[i] = riem_clamp_finite(st->v_root[i] * factor);
+        st->v_max[i] = riem_clamp_finite(st->v_max[i] * factor2);
     }
     st->c_prev = c_new;
     return 0;
@@ -396,74 +561,123 @@ int wubu_riem_adam_rebind_curvature(WuBuRiemAdam *st, double c_new)
 int wubu_riem_adam_step(WuBuRiemAdam *st, double c, double *x,
                         const double *euc_grad, double lr)
 {
-    if (!st || !x || !euc_grad || lr <= 0.0 || !(c > 0.0)) return -1;
+    if (!st || !x || !euc_grad || !isfinite(lr) || !(lr > 0.0)) return -1;
+    if (!isfinite(c) || !(c > 0.0)) return -1;
     size_t d = st->dim;
-    if (st->c_prev <= 0.0) {
+    if (d == 0u || !st->m || !st->v_root || !st->v_max) return -1;
+    if (!riem_capacity_ok(d, sizeof(double))) return -1;
+    if (!isfinite(st->beta1) || !isfinite(st->beta2) || !isfinite(st->eps) ||
+        !isfinite(st->weight_decay) || !isfinite(st->max_tangent_norm) ||
+        !isfinite(st->ball_margin)) return -1;
+    if (st->beta1 < 0.0 || st->beta1 >= 1.0 ||
+        st->beta2 < 0.0 || st->beta2 >= 1.0) return -1;
+    if (!(st->eps > 0.0)) return -1;
+    if (!riem_finite_vec(x, d) || !riem_finite_vec(euc_grad, d)) return -3;
+    if (!riem_finite_vec(st->m, d) || !riem_finite_vec(st->v_root, d) ||
+        !riem_finite_vec(st->v_max, d)) return -3;
+
+    if (st->c_prev <= 0.0 || !isfinite(st->c_prev)) {
         st->c_prev = c;
     } else if (fabs(c - st->c_prev) > 1e-15 * (c > st->c_prev ? c : st->c_prev)) {
-        wubu_riem_adam_rebind_curvature(st, c);
+        int rc = wubu_riem_adam_rebind_curvature(st, c);
+        if (rc != 0) return rc;
     }
 
-    double stack_old[256], stack_gr[256], stack_step[256], stack_mnew[256], stack_vnew[256];
-    double *x_old = (d <= 256u) ? stack_old : (double *)malloc(d * sizeof(double));
-    double *g_riem = (d <= 256u) ? stack_gr : (double *)malloc(d * sizeof(double));
-    double *step = (d <= 256u) ? stack_step : (double *)malloc(d * sizeof(double));
-    double *m_new = (d <= 256u) ? stack_mnew : (double *)malloc(d * sizeof(double));
-    double *v_new = (d <= 256u) ? stack_vnew : (double *)malloc(d * sizeof(double));
-    if (!x_old || !g_riem || !step || !m_new || !v_new) {
-        if (x_old != stack_old) free(x_old);
-        if (g_riem != stack_gr) free(g_riem);
-        if (step != stack_step) free(step);
-        if (m_new != stack_mnew) free(m_new);
-        if (v_new != stack_vnew) free(v_new);
-        return -2;
+    double stack_old[RIEM_STACK_CAP], stack_gr[RIEM_STACK_CAP];
+    double stack_step[RIEM_STACK_CAP], stack_mnew[RIEM_STACK_CAP];
+    double stack_vnew[RIEM_STACK_CAP], stack_xnew[RIEM_STACK_CAP];
+    double stack_vpre[RIEM_STACK_CAP];
+    const int on_stack = (d <= RIEM_STACK_CAP);
+    double *buf = NULL;
+    double *x_old, *g_riem, *step, *m_new, *v_new, *x_new, *v_pre;
+    if (on_stack) {
+        x_old = stack_old;
+        g_riem = stack_gr;
+        step = stack_step;
+        m_new = stack_mnew;
+        v_new = stack_vnew;
+        x_new = stack_xnew;
+        v_pre = stack_vpre;
+    } else {
+        if (!riem_capacity_ok(d, 7u * sizeof(double))) return -1;
+        buf = (double *)malloc(7u * d * sizeof(double));
+        if (!buf) return -2;
+        x_old = buf;
+        g_riem = x_old + d;
+        step = g_riem + d;
+        m_new = step + d;
+        v_new = m_new + d;
+        x_new = v_new + d;
+        v_pre = x_new + d;
+    }
+
+    memcpy(x_old, x, d * sizeof(double));
+    double margin = st->ball_margin;
+    if (!(margin > 0.0)) margin = DBL_EPSILON;
+    wubu_riem_project(c, x_old, d, margin);
+    if (!riem_finite_vec(x_old, d)) {
+        if (buf) free(buf);
+        return -3;
     }
 
     if (st->weight_decay > 0.0) {
-        wubu_riem_decoupled_weight_decay(c, x, d, lr, st->weight_decay);
+        wubu_riem_decoupled_weight_decay(c, x_old, d, lr, st->weight_decay);
+        if (!riem_finite_vec(x_old, d)) {
+            if (buf) free(buf);
+            return -3;
+        }
     }
-    memcpy(x_old, x, d * sizeof(double));
-    wubu_riem_riemannian_grad(c, x_old, euc_grad, g_riem, d);
-    wubu_riem_clip_tangent(c, x_old, g_riem, d, st->max_tangent_norm);
+    (void)wubu_riem_riemannian_grad(c, x_old, euc_grad, g_riem, d);
+    (void)wubu_riem_clip_tangent(c, x_old, g_riem, d, st->max_tangent_norm);
 
     st->t++;
     double bc1 = 1.0 - pow(st->beta1, (double)st->t);
     double bc2 = 1.0 - pow(st->beta2, (double)st->t);
-    if (bc1 < 1e-12) bc1 = 1e-12;
-    if (bc2 < 1e-12) bc2 = 1e-12;
+    if (!(bc1 > 1e-12) || !isfinite(bc1)) bc1 = 1e-12;
+    if (!(bc2 > 1e-12) || !isfinite(bc2)) bc2 = 1e-12;
 
     for (size_t i = 0; i < d; i++) {
         double g = g_riem[i];
         double old_root = st->v_root[i];
         double sign = (old_root < 0.0) ? -1.0 : 1.0;
         double v = st->beta2 * old_root * old_root + (1.0 - st->beta2) * g * g;
-        st->m[i] = st->beta1 * st->m[i] + (1.0 - st->beta1) * g;
-        st->v_root[i] = sign * sqrt(v > 0.0 ? v : 0.0);
+        if (!isfinite(v) || v < 0.0) v = isfinite(v) ? 0.0 : DBL_MAX;
+        st->m[i] = riem_clamp_finite(st->beta1 * st->m[i] + (1.0 - st->beta1) * g);
+        st->v_root[i] = sign * sqrt(v);
+        if (!isfinite(st->v_root[i])) st->v_root[i] = sign * sqrt(DBL_MAX);
         if (st->use_amsgrad) {
             if (v > st->v_max[i]) st->v_max[i] = v;
             v_new[i] = st->v_max[i];
         } else {
             v_new[i] = v;
         }
+        v_pre[i] = st->v_root[i];
         double mhat = st->m[i] / bc1;
         double denom = sqrt(v_new[i] / bc2) + st->eps;
-        step[i] = -lr * mhat / denom;
+        if (!(denom > 0.0) || !isfinite(denom)) denom = DBL_EPSILON;
+        double si = -lr * mhat / denom;
+        step[i] = riem_clamp_finite(si);
     }
-    wubu_riem_clip_tangent(c, x_old, step, d, st->max_tangent_norm);
+    (void)wubu_riem_clip_tangent(c, x_old, step, d, st->max_tangent_norm);
 
-    wubu_riem_exp_map(c, x_old, step, x, d);
-    wubu_riem_project(c, x, d, st->ball_margin);
+    wubu_riem_exp_map(c, x_old, step, x_new, d);
+    wubu_riem_project(c, x_new, d, margin);
+    if (!riem_finite_vec(x_new, d)) {
+        if (buf) free(buf);
+        return -3;
+    }
 
-    wubu_riem_parallel_transport(c, x_old, x, st->m, m_new, d);
-    wubu_riem_parallel_transport(c, x_old, x, st->v_root, v_new, d);
+    wubu_riem_parallel_transport(c, x_old, x_new, st->m, m_new, d);
+    wubu_riem_parallel_transport(c, x_old, x_new, v_pre, v_new, d);
+    if (!riem_finite_vec(m_new, d) || !riem_finite_vec(v_new, d)) {
+        if (buf) free(buf);
+        return -3;
+    }
+    memcpy(x, x_new, d * sizeof(double));
     memcpy(st->m, m_new, d * sizeof(double));
     memcpy(st->v_root, v_new, d * sizeof(double));
-
-    if (x_old != stack_old) free(x_old);
-    if (g_riem != stack_gr) free(g_riem);
-    if (step != stack_step) free(step);
-    if (m_new != stack_mnew) free(m_new);
-    if (v_new != stack_vnew) free(v_new);
+    st->c_prev = c;
+    if (buf) free(buf);
     return 0;
 }
 
@@ -487,7 +701,7 @@ void wubu_riem_muon_cfg_default(WuBuRiemMuonCfg *cfg)
     cfg->beta1 = 0.95;
     cfg->eps = 1e-8;
     cfg->max_tangent_norm = 1.0;
-    cfg->ball_margin = 1e-6;
+    cfg->ball_margin = 1e-3;
     cfg->spectral_scale = 1.0;
     wubu_riem_ns_cfg_default(&cfg->ns);
 }
@@ -497,10 +711,20 @@ int wubu_riem_muon_init(WuBuRiemMuon *st, const WuBuRiemMuonCfg *cfg,
 {
     if (!st || !cfg || rows == 0u || cols == 0u) return -1;
     if (rows > SIZE_MAX / cols) return -1;
+    size_t n = rows * cols;
+    if (!riem_capacity_ok(n, sizeof(double))) return -1;
+    if (!isfinite(cfg->beta1) || cfg->beta1 < 0.0 || cfg->beta1 >= 1.0) return -1;
+    if (!isfinite(cfg->eps) || !(cfg->eps > 0.0)) return -1;
+    if (!isfinite(cfg->max_tangent_norm)) return -1;
+    if (!isfinite(cfg->ball_margin) || cfg->ball_margin < 0.0 ||
+        cfg->ball_margin >= 1.0) return -1;
+    if (!isfinite(cfg->spectral_scale)) return -1;
+    if (!isfinite(cfg->ns.a) || !isfinite(cfg->ns.b) || !isfinite(cfg->ns.c) ||
+        !isfinite(cfg->ns.eps)) return -1;
     memset(st, 0, sizeof(*st));
     st->rows = rows;
     st->cols = cols;
-    st->n = rows * cols;
+    st->n = n;
     st->beta1 = cfg->beta1;
     st->eps = cfg->eps;
     st->max_tangent_norm = cfg->max_tangent_norm;
@@ -522,19 +746,28 @@ void wubu_riem_muon_destroy(WuBuRiemMuon *st)
 int wubu_riem_newton_schulz(double *G, size_t rows, size_t cols, const WuBuNsCfg *cfg)
 {
     if (!G || rows == 0u || cols == 0u || !cfg) return -1;
+    if (rows > SIZE_MAX / cols) return -1;
+    size_t mn = rows * cols;
+    if (!riem_capacity_ok(mn, sizeof(double))) return -1;
     if (cfg->steps <= 0) return 0;
-    double norm2 = riem_norm2(G, rows * cols);
-    if (!isfinite(norm2)) return -1;
-    if (norm2 <= 1e-30) return 0;
-    double inv_norm = 1.0 / (sqrt(norm2) + (cfg->eps > 0.0 ? cfg->eps : 1e-12));
+    if (!riem_finite_vec(G, mn)) return -3;
+    double nrm = riem_norm_finite(G, mn);
+    if (!isfinite(nrm)) return -3;
+    if (nrm <= 1e-15) return 0;
+    double eps = (isfinite(cfg->eps) && cfg->eps > 0.0) ? cfg->eps : 1e-12;
+    double inv_norm = 1.0 / (nrm + eps);
 
     const int transposed = (rows > cols);
     const size_t m = transposed ? cols : rows;
     const size_t n = transposed ? rows : cols;
-    const size_t mn = m * n;
     const size_t mm = m * m;
+    if (m > SIZE_MAX / m || n > SIZE_MAX / n) return -1;
+    if (mm > SIZE_MAX / 3u || mn > SIZE_MAX / 2u) return -1;
+    if (2u * mn > SIZE_MAX - 3u * mm) return -1;
+    size_t buf_doubles = 2u * mn + 3u * mm;
+    if (!riem_capacity_ok(buf_doubles, sizeof(double))) return -1;
 
-    double *buf = (double *)malloc((2u * mn + 3u * mm) * sizeof(double));
+    double *buf = (double *)malloc(buf_doubles * sizeof(double));
     if (!buf) return -2;
     double *X = buf;
     double *Xn = X + mn;
@@ -547,7 +780,7 @@ int wubu_riem_newton_schulz(double *G, size_t rows, size_t cols, const WuBuNsCfg
             for (size_t k = 0; k < cols; k++)
                 X[k * rows + r] = G[r * cols + k] * inv_norm;
     } else {
-        for (size_t i = 0; i < rows * cols; i++) X[i] = G[i] * inv_norm;
+        for (size_t i = 0; i < mn; i++) X[i] = G[i] * inv_norm;
     }
 
     for (int it = 0; it < cfg->steps; it++) {
@@ -578,12 +811,16 @@ int wubu_riem_newton_schulz(double *G, size_t rows, size_t cols, const WuBuNsCfg
         Xn = tmp;
     }
 
+    if (!riem_finite_vec(X, mn)) {
+        free(buf);
+        return -3;
+    }
     if (transposed) {
         for (size_t r = 0; r < rows; r++)
             for (size_t k = 0; k < cols; k++)
                 G[r * cols + k] = X[k * rows + r];
     } else {
-        memcpy(G, X, rows * cols * sizeof(double));
+        memcpy(G, X, mn * sizeof(double));
     }
     free(buf);
     return 0;
@@ -592,6 +829,11 @@ int wubu_riem_newton_schulz(double *G, size_t rows, size_t cols, const WuBuNsCfg
 double wubu_riem_cautious_mask(double *u, const double *g, size_t n, double max_scale)
 {
     if (!u || !g || n == 0u) return 1.0;
+    if (!riem_finite_vec(u, n) || !riem_finite_vec(g, n)) {
+        memset(u, 0, n * sizeof(double));
+        return 0.0;
+    }
+    if (!isfinite(max_scale)) max_scale = 0.0;
     size_t active = 0u;
     for (size_t i = 0; i < n; i++) {
         if (u[i] * g[i] > 0.0) active++;
@@ -599,14 +841,18 @@ double wubu_riem_cautious_mask(double *u, const double *g, size_t n, double max_
     }
     if (active == 0u) return 0.0;
     double scale = (double)n / (double)active;
+    if (!isfinite(scale)) scale = max_scale;
     if (max_scale > 0.0 && scale > max_scale) scale = max_scale;
-    for (size_t i = 0; i < n; i++) u[i] *= scale;
+    for (size_t i = 0; i < n; i++) u[i] = riem_clamp_finite(u[i] * scale);
     return (double)active / (double)n;
 }
 
 double wubu_riem_spectral_norm(const double *G, size_t rows, size_t cols, int iters)
 {
     if (!G || rows == 0u || cols == 0u) return 0.0;
+    if (rows > SIZE_MAX / cols) return 0.0;
+    size_t mn = rows * cols;
+    if (!riem_finite_vec(G, mn)) return 0.0;
     if (iters <= 0) iters = 1;
     double *u = (double *)malloc(rows * sizeof(double));
     double *v = (double *)malloc(cols * sizeof(double));
@@ -616,8 +862,9 @@ double wubu_riem_spectral_norm(const double *G, size_t rows, size_t cols, int it
         return 0.0;
     }
     for (size_t j = 0; j < cols; j++) v[j] = 1.0 / (double)(j + 1u);
-    double vn = sqrt(riem_norm2(v, cols));
+    double vn = riem_norm_finite(v, cols);
     if (vn > 0.0) for (size_t j = 0; j < cols; j++) v[j] /= vn;
+    else v[0] = 1.0;
     double sigma = 0.0;
     for (int it = 0; it < iters; it++) {
         double un = 0.0;
@@ -629,6 +876,7 @@ double wubu_riem_spectral_norm(const double *G, size_t rows, size_t cols, int it
             un += acc * acc;
         }
         sigma = sqrt(un);
+        if (!isfinite(sigma)) sigma = DBL_MAX;
         if (sigma < 1e-15) break;
         for (size_t r = 0; r < rows; r++) u[r] /= sigma;
         double vnorm = 0.0;
@@ -639,64 +887,98 @@ double wubu_riem_spectral_norm(const double *G, size_t rows, size_t cols, int it
             vnorm += acc * acc;
         }
         vnorm = sqrt(vnorm);
+        if (!isfinite(vnorm)) {
+            sigma = DBL_MAX;
+            break;
+        }
         if (vnorm < 1e-15) break;
         for (size_t j = 0; j < cols; j++) v[j] /= vnorm;
         sigma = vnorm;
     }
     free(u);
     free(v);
-    return sigma;
+    return isfinite(sigma) ? sigma : DBL_MAX;
 }
 
 int wubu_riem_muon_step(WuBuRiemMuon *st, double c, double *X,
                         const double *euc_grad, double lr)
 {
-    if (!st || !X || !euc_grad || lr <= 0.0 || !(c > 0.0)) return -1;
-    size_t n = st->n;
-    double *x_old = (double *)malloc(n * sizeof(double));
-    double *g_riem = (double *)malloc(n * sizeof(double));
-    double *m_new = (double *)malloc(n * sizeof(double));
-    double *work = (double *)malloc(n * sizeof(double));
-    double *step = (double *)malloc(n * sizeof(double));
-    double *zero = (double *)calloc(n, sizeof(double));
-    if (!x_old || !g_riem || !m_new || !work || !step || !zero) {
-        free(x_old); free(g_riem); free(m_new);
-        free(work); free(step); free(zero);
-        return -2;
+    if (!st || !X || !euc_grad || !isfinite(lr) || !(lr > 0.0)) return -1;
+    if (!isfinite(c) || !(c > 0.0)) return -1;
+    if (st->rows == 0u || st->cols == 0u || st->rows > SIZE_MAX / st->cols) return -1;
+    size_t n = st->rows * st->cols;
+    if (st->n != n || !st->mom) return -1;
+    if (!riem_capacity_ok(n, sizeof(double))) return -1;
+    if (!isfinite(st->beta1) || st->beta1 < 0.0 || st->beta1 >= 1.0) return -1;
+    if (!isfinite(st->eps) || !(st->eps > 0.0)) return -1;
+    if (!isfinite(st->max_tangent_norm) || !isfinite(st->ball_margin) ||
+        !isfinite(st->spectral_scale)) return -1;
+    if (!riem_finite_vec(X, n) || !riem_finite_vec(euc_grad, n) ||
+        !riem_finite_vec(st->mom, n)) return -3;
+
+    double stack_buf[7u * RIEM_STACK_CAP];
+    const int on_stack = (n <= RIEM_STACK_CAP);
+    double *buf = NULL;
+    if (on_stack) {
+        buf = stack_buf;
+    } else {
+        if (!riem_capacity_ok(n, 7u * sizeof(double))) return -1;
+        buf = (double *)malloc(7u * n * sizeof(double));
+        if (!buf) return -2;
     }
+    double *x_old = buf;
+    double *g_riem = x_old + n;
+    double *m_tmp = g_riem + n;
+    double *work = m_tmp + n;
+    double *step = work + n;
+    double *x_new = step + n;
+    double *zero = x_new + n;
 
     memcpy(x_old, X, n * sizeof(double));
-    wubu_riem_riemannian_grad(c, x_old, euc_grad, g_riem, n);
-    wubu_riem_clip_tangent(c, x_old, g_riem, n, st->max_tangent_norm);
+    double margin = st->ball_margin;
+    if (!(margin > 0.0)) margin = DBL_EPSILON;
+    wubu_riem_project(c, x_old, n, margin);
+    memset(zero, 0, n * sizeof(double));
 
-    for (size_t i = 0; i < n; i++) {
-        st->mom[i] = st->beta1 * st->mom[i] + (1.0 - st->beta1) * g_riem[i];
-    }
+    (void)wubu_riem_riemannian_grad(c, x_old, euc_grad, g_riem, n);
+    (void)wubu_riem_clip_tangent(c, x_old, g_riem, n, st->max_tangent_norm);
+
+    for (size_t i = 0; i < n; i++)
+        m_tmp[i] = riem_clamp_finite(st->beta1 * st->mom[i] +
+                                     (1.0 - st->beta1) * g_riem[i]);
+
     /* Move momentum into T_0 B_c^n (exact parallel transport to origin). */
-    wubu_riem_parallel_transport(c, x_old, zero, st->mom, work, n);
-
+    wubu_riem_parallel_transport(c, x_old, zero, m_tmp, work, n);
     if (wubu_riem_newton_schulz(work, st->rows, st->cols, &st->ns) != 0) {
-        free(x_old); free(g_riem); free(m_new);
-        free(work); free(step); free(zero);
+        if (!on_stack) free(buf);
         return -3;
     }
     double sn = wubu_riem_spectral_norm(work, st->rows, st->cols, 8);
     double scale = lr * st->spectral_scale;
-    if (sn > 1e-12) scale /= sn;
-    for (size_t i = 0; i < n; i++) work[i] *= -scale;
+    if (!isfinite(scale)) scale = 0.0;
+    if (sn > 1e-12 && isfinite(sn)) scale /= sn;
+    if (!isfinite(scale)) scale = 0.0;
+    for (size_t i = 0; i < n; i++) work[i] = riem_clamp_finite(work[i] * -scale);
 
     /* Push the orthogonalized tangent update back to T_x B_c^n. */
     wubu_riem_parallel_transport(c, zero, x_old, work, step, n);
-    wubu_riem_clip_tangent(c, x_old, step, n, st->max_tangent_norm);
-    wubu_riem_exp_map(c, x_old, step, X, n);
-    wubu_riem_project(c, X, n, st->ball_margin);
+    (void)wubu_riem_clip_tangent(c, x_old, step, n, st->max_tangent_norm);
+    wubu_riem_exp_map(c, x_old, step, x_new, n);
+    wubu_riem_project(c, x_new, n, margin);
+    if (!riem_finite_vec(x_new, n)) {
+        if (!on_stack) free(buf);
+        return -3;
+    }
 
-    wubu_riem_parallel_transport(c, x_old, X, st->mom, m_new, n);
-    memcpy(st->mom, m_new, n * sizeof(double));
+    wubu_riem_parallel_transport(c, x_old, x_new, m_tmp, work, n);
+    if (!riem_finite_vec(work, n)) {
+        if (!on_stack) free(buf);
+        return -3;
+    }
+    memcpy(X, x_new, n * sizeof(double));
+    memcpy(st->mom, work, n * sizeof(double));
     st->t++;
-
-    free(x_old); free(g_riem); free(m_new);
-    free(work); free(step); free(zero);
+    if (!on_stack) free(buf);
     return 0;
 }
 
@@ -748,36 +1030,82 @@ void wubu_riem_soap_cfg_default(WuBuRiemSoapCfg *cfg)
     cfg->power = 4.0;
     cfg->lr_scale = 1.0;
     cfg->max_tangent_norm = 1.0;
-    cfg->ball_margin = 1e-6;
+    cfg->ball_margin = 1e-3;
     cfg->eig_interval = 10;
     cfg->eig_max_sweeps = 12;
 }
 
-int wubu_riem_jacobi_eigh(const double *A, double *V, double *w, size_t n, int max_sweeps)
+static int riem_jacobi_eigh_impl(const double *A, double *V, double *w, size_t n,
+                                 int max_sweeps, int warm_start)
 {
     if (!A || !V || !w || n == 0u || max_sweeps <= 0) return -1;
+    if (n > SIZE_MAX / n) return -1;
+    if (!riem_capacity_ok(n * n, sizeof(double))) return -1;
+    if (!riem_finite_vec(A, n * n)) return -3;
+    if (n == 1u) {
+        if (!warm_start) V[0] = 1.0;
+        w[0] = A[0];
+        return 0;
+    }
     double *M = (double *)malloc(n * n * sizeof(double));
     if (!M) return -2;
-    for (size_t i = 0; i < n; i++)
-        for (size_t j = 0; j < n; j++)
-            M[i * n + j] = 0.5 * (A[i * n + j] + A[j * n + i]);
-    for (size_t i = 0; i < n; i++)
-        for (size_t j = 0; j < n; j++)
-            V[i * n + j] = (i == j) ? 1.0 : 0.0;
+    if (warm_start) {
+        if (!riem_finite_vec(V, n * n)) {
+            free(M);
+            return -3;
+        }
+        double *AV = (double *)malloc(n * n * sizeof(double));
+        if (!AV) {
+            free(M);
+            return -2;
+        }
+        riem_mat_mul(A, V, n, n, n, AV);
+        riem_mat_atb(V, AV, n, n, n, M);
+        free(AV);
+        for (size_t i = 0; i < n; i++)
+            for (size_t j = i + 1u; j < n; j++) {
+                double avg = 0.5 * (M[i * n + j] + M[j * n + i]);
+                M[i * n + j] = avg;
+                M[j * n + i] = avg;
+            }
+    } else {
+        for (size_t i = 0; i < n; i++)
+            for (size_t j = 0; j < n; j++)
+                M[i * n + j] = 0.5 * (A[i * n + j] + A[j * n + i]);
+        for (size_t i = 0; i < n; i++)
+            for (size_t j = 0; j < n; j++)
+                V[i * n + j] = (i == j) ? 1.0 : 0.0;
+    }
+
+    double scale = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        double d = fabs(M[i * n + i]);
+        if (d > scale) scale = d;
+    }
+    if (!(scale > 0.0)) {
+        for (size_t i = 0; i < n; i++) w[i] = M[i * n + i];
+        free(M);
+        return 0;
+    }
+    double tol = 1e-13 * scale;
+    double tiny = 1e-16 * scale;
 
     for (int sweep = 0; sweep < max_sweeps; sweep++) {
         double off = 0.0;
         for (size_t p = 0; p < n; p++)
-            for (size_t q = p + 1u; q < n; q++)
-                off += M[p * n + q] * M[p * n + q];
-        if (off < 1e-28) break;
+            for (size_t q = p + 1u; q < n; q++) {
+                double a = fabs(M[p * n + q]);
+                if (a > off) off = a;
+            }
+        if (off <= tol) break;
         for (size_t p = 0; p < n; p++) {
             for (size_t q = p + 1u; q < n; q++) {
                 double apq = M[p * n + q];
-                if (fabs(apq) < 1e-18) continue;
+                if (fabs(apq) <= tiny) continue;
                 double app = M[p * n + p];
                 double aqq = M[q * n + q];
                 double tau = (aqq - app) / (2.0 * apq);
+                if (!isfinite(tau)) continue;
                 double t = (tau >= 0.0 ? 1.0 : -1.0) /
                            (fabs(tau) + sqrt(1.0 + tau * tau));
                 double cc = 1.0 / sqrt(1.0 + t * t);
@@ -801,23 +1129,76 @@ int wubu_riem_jacobi_eigh(const double *A, double *V, double *w, size_t n, int m
         }
     }
     for (size_t i = 0; i < n; i++) w[i] = M[i * n + i];
+    /* Canonical eigenpair ordering keeps warm and cold starts bit-compatible. */
+    for (size_t i = 0; i < n; i++) {
+        size_t best = i;
+        for (size_t j = i + 1u; j < n; j++)
+            if (w[j] > w[best]) best = j;
+        if (best != i) {
+            double tmp_w = w[i];
+            w[i] = w[best];
+            w[best] = tmp_w;
+            for (size_t k = 0; k < n; k++) {
+                double tmp_v = V[k * n + i];
+                V[k * n + i] = V[k * n + best];
+                V[k * n + best] = tmp_v;
+            }
+        }
+    }
+    for (size_t i = 0; i < n; i++) {
+        size_t pivot = 0;
+        double best_abs = 0.0;
+        for (size_t k = 0; k < n; k++) {
+            double a = fabs(V[k * n + i]);
+            if (a > best_abs) {
+                best_abs = a;
+                pivot = k;
+            }
+        }
+        if (V[pivot * n + i] < 0.0) {
+            for (size_t k = 0; k < n; k++) V[k * n + i] = -V[k * n + i];
+        }
+    }
     free(M);
     return 0;
+}
+
+int wubu_riem_jacobi_eigh(const double *A, double *V, double *w, size_t n, int max_sweeps)
+{
+    return riem_jacobi_eigh_impl(A, V, w, n, max_sweeps, 0);
+}
+
+static int riem_jacobi_eigh_warm(const double *A, double *V, double *w, size_t n,
+                                 int max_sweeps)
+{
+    return riem_jacobi_eigh_impl(A, V, w, n, max_sweeps, 1);
 }
 
 int wubu_riem_soap_init(WuBuRiemSoap *st, const WuBuRiemSoapCfg *cfg,
                         size_t rows, size_t cols)
 {
     if (!st || !cfg || rows == 0u || cols == 0u) return -1;
-    if (rows > SIZE_MAX / cols) return -1;
-    if (!(cfg->beta1 >= 0.0 && cfg->beta1 < 1.0)) return -1;
-    if (!(cfg->beta2 >= 0.0 && cfg->beta2 < 1.0)) return -1;
-    if (!(cfg->eps > 0.0) || !(cfg->damping > 0.0) || !(cfg->power > 0.0)) return -1;
+    if (rows > SIZE_MAX / cols || rows > SIZE_MAX / rows || cols > SIZE_MAX / cols)
+        return -1;
+    size_t n = rows * cols;
+    if (!riem_capacity_ok(n, sizeof(double)) ||
+        !riem_capacity_ok(rows * rows, sizeof(double)) ||
+        !riem_capacity_ok(cols * cols, sizeof(double))) return -1;
+    if (!isfinite(cfg->beta1) || !(cfg->beta1 >= 0.0 && cfg->beta1 < 1.0)) return -1;
+    if (!isfinite(cfg->beta2) || !(cfg->beta2 >= 0.0 && cfg->beta2 < 1.0)) return -1;
+    if (!isfinite(cfg->eps) || !(cfg->eps > 0.0) ||
+        !isfinite(cfg->damping) || !(cfg->damping > 0.0) ||
+        !isfinite(cfg->power) || !(cfg->power > 0.0)) return -1;
+    if (!isfinite(cfg->factor_decay) || cfg->factor_decay < 0.0 ||
+        cfg->factor_decay > 1.0) return -1;
+    if (!isfinite(cfg->lr_scale) || !isfinite(cfg->max_tangent_norm) ||
+        !isfinite(cfg->ball_margin) || cfg->ball_margin < 0.0 ||
+        cfg->ball_margin >= 1.0) return -1;
+    if (cfg->eig_interval < 0 || cfg->eig_max_sweeps <= 0) return -1;
     memset(st, 0, sizeof(*st));
     st->rows = rows;
     st->cols = cols;
     st->cfg = *cfg;
-    size_t n = rows * cols;
     st->L = (double *)calloc(rows * rows, sizeof(double));
     st->R = (double *)calloc(cols * cols, sizeof(double));
     st->QL = (double *)calloc(rows * rows, sizeof(double));
@@ -874,29 +1255,69 @@ static void soap_rotate_back(const double *QL, const double *QR, size_t rows, si
 int wubu_riem_soap_step(WuBuRiemSoap *st, double c, double *X,
                         const double *euc_grad, double lr)
 {
-    if (!st || !X || !euc_grad || lr <= 0.0 || !(c > 0.0)) return -1;
+    if (!st || !X || !euc_grad || !isfinite(lr) || !(lr > 0.0)) return -1;
+    if (!isfinite(c) || !(c > 0.0)) return -1;
+    if (st->rows == 0u || st->cols == 0u) return -1;
+    if (st->rows > SIZE_MAX / st->cols) return -1;
     size_t rows = st->rows, cols = st->cols, n = rows * cols;
-    double *x_old = (double *)malloc(n * sizeof(double));
-    double *g_riem = (double *)malloc(n * sizeof(double));
-    double *Gr = (double *)malloc(n * sizeof(double));
-    double *Y = (double *)malloc(n * sizeof(double));
-    double *U = (double *)malloc(n * sizeof(double));
+    if (rows > SIZE_MAX / rows || cols > SIZE_MAX / cols) return -1;
+    if (!st->L || !st->R || !st->QL || !st->QR || !st->wL || !st->wR ||
+        !st->m_rot || !st->v_root || !st->amb || !st->tmp) return -1;
+    if (!riem_capacity_ok(n, sizeof(double)) ||
+        !riem_capacity_ok(rows * rows, sizeof(double)) ||
+        !riem_capacity_ok(cols * cols, sizeof(double))) return -1;
+    if (!isfinite(st->cfg.beta1) || !isfinite(st->cfg.beta2) ||
+        !isfinite(st->cfg.eps) || !(st->cfg.eps > 0.0) ||
+        !isfinite(st->cfg.factor_decay) || !isfinite(st->cfg.damping) ||
+        !isfinite(st->cfg.power) || !isfinite(st->cfg.lr_scale) ||
+        !isfinite(st->cfg.max_tangent_norm) || !isfinite(st->cfg.ball_margin))
+        return -1;
+    if (!riem_finite_vec(X, n) || !riem_finite_vec(euc_grad, n)) return -3;
+    if (!riem_finite_vec(st->L, rows * rows) || !riem_finite_vec(st->R, cols * cols) ||
+        !riem_finite_vec(st->m_rot, n) || !riem_finite_vec(st->v_root, n)) return -3;
+
+    double stack_buf[6u * RIEM_STACK_CAP];
+    const int on_stack = (n <= RIEM_STACK_CAP);
+    double *small = NULL;
+    if (on_stack) {
+        small = stack_buf;
+    } else {
+        if (!riem_capacity_ok(n, 6u * sizeof(double))) return -1;
+        small = (double *)malloc(6u * n * sizeof(double));
+        if (!small) return -2;
+    }
+    double *x_old = small;
+    double *g_riem = x_old + n;
+    double *Gr = g_riem + n;
+    double *Y = Gr + n;
+    double *U = Y + n;
+    double *x_new = U + n;
+
     double *GGt = (double *)malloc(rows * rows * sizeof(double));
     double *GtG = (double *)malloc(cols * cols * sizeof(double));
-    if (!x_old || !g_riem || !Gr || !Y || !U || !GGt || !GtG) {
-        free(x_old); free(g_riem); free(Gr); free(Y); free(U);
-        free(GGt); free(GtG);
+    if (!GGt || !GtG) {
+        free(GGt);
+        free(GtG);
+        if (!on_stack) free(small);
         return -2;
     }
 
     memcpy(x_old, X, n * sizeof(double));
-    wubu_riem_riemannian_grad(c, x_old, euc_grad, g_riem, n);
-    wubu_riem_clip_tangent(c, x_old, g_riem, n, st->cfg.max_tangent_norm);
+    double margin = st->cfg.ball_margin;
+    if (!(margin > 0.0)) margin = DBL_EPSILON;
+    wubu_riem_project(c, x_old, n, margin);
+    (void)wubu_riem_riemannian_grad(c, x_old, euc_grad, g_riem, n);
+    (void)wubu_riem_clip_tangent(c, x_old, g_riem, n, st->cfg.max_tangent_norm);
 
     st->t++;
     double fd = st->cfg.factor_decay;
     riem_mat_abt(g_riem, g_riem, rows, cols, rows, GGt);
     riem_mat_atb(g_riem, g_riem, cols, rows, cols, GtG);
+    if (!riem_finite_vec(GGt, rows * rows) || !riem_finite_vec(GtG, cols * cols)) {
+        free(GGt); free(GtG);
+        if (!on_stack) free(small);
+        return -3;
+    }
     for (size_t i = 0; i < rows * rows; i++)
         st->L[i] = fd * st->L[i] + (1.0 - fd) * GGt[i];
     for (size_t i = 0; i < cols * cols; i++)
@@ -913,19 +1334,23 @@ int wubu_riem_soap_step(WuBuRiemSoap *st, double c, double *X,
             oldQR = (double *)malloc(cols * cols * sizeof(double));
             if (!oldQL || !oldQR) {
                 free(oldQL); free(oldQR);
-                free(x_old); free(g_riem); free(Gr); free(Y); free(U);
                 free(GGt); free(GtG);
+                if (!on_stack) free(small);
                 return -2;
             }
             memcpy(oldQL, st->QL, rows * rows * sizeof(double));
             memcpy(oldQR, st->QR, cols * cols * sizeof(double));
         }
-        if (wubu_riem_jacobi_eigh(st->L, st->QL, st->wL, rows, st->cfg.eig_max_sweeps) != 0 ||
-            wubu_riem_jacobi_eigh(st->R, st->QR, st->wR, cols, st->cfg.eig_max_sweeps) != 0) {
+        int rc = riem_jacobi_eigh_warm(st->L, st->QL, st->wL, rows,
+                                       st->cfg.eig_max_sweeps);
+        if (rc == 0)
+            rc = riem_jacobi_eigh_warm(st->R, st->QR, st->wR, cols,
+                                       st->cfg.eig_max_sweeps);
+        if (rc != 0) {
             free(oldQL); free(oldQR);
-            free(x_old); free(g_riem); free(Gr); free(Y); free(U);
             free(GGt); free(GtG);
-            return -3;
+            if (!on_stack) free(small);
+            return rc;
         }
         if (oldQL && oldQR) {
             /* Rebase first moment into the refreshed eigenbasis. */
@@ -936,6 +1361,11 @@ int wubu_riem_soap_step(WuBuRiemSoap *st, double c, double *X,
         }
         free(oldQL);
         free(oldQR);
+        if (!riem_finite_vec(st->m_rot, n) || !riem_finite_vec(st->v_root, n)) {
+            free(GGt); free(GtG);
+            if (!on_stack) free(small);
+            return -3;
+        }
         st->eig_ready = 1;
     }
 
@@ -943,8 +1373,8 @@ int wubu_riem_soap_step(WuBuRiemSoap *st, double c, double *X,
 
     double bc1 = 1.0 - pow(st->cfg.beta1, (double)st->t);
     double bc2 = 1.0 - pow(st->cfg.beta2, (double)st->t);
-    if (bc1 < 1e-12) bc1 = 1e-12;
-    if (bc2 < 1e-12) bc2 = 1e-12;
+    if (!(bc1 > 1e-12) || !isfinite(bc1)) bc1 = 1e-12;
+    if (!(bc2 > 1e-12) || !isfinite(bc2)) bc2 = 1e-12;
 
     for (size_t i = 0; i < n; i++) {
         double g = Gr[i];
@@ -952,38 +1382,56 @@ int wubu_riem_soap_step(WuBuRiemSoap *st, double c, double *X,
         double sign = (old_root < 0.0) ? -1.0 : 1.0;
         double v = st->cfg.beta2 * old_root * old_root +
                    (1.0 - st->cfg.beta2) * g * g;
-        st->m_rot[i] = st->cfg.beta1 * st->m_rot[i] + (1.0 - st->cfg.beta1) * g;
-        st->v_root[i] = sign * sqrt(v > 0.0 ? v : 0.0);
+        if (!isfinite(v) || v < 0.0) v = isfinite(v) ? 0.0 : DBL_MAX;
+        st->m_rot[i] = riem_clamp_finite(st->cfg.beta1 * st->m_rot[i] +
+                                         (1.0 - st->cfg.beta1) * g);
+        st->v_root[i] = sign * sqrt(v);
+        if (!isfinite(st->v_root[i])) st->v_root[i] = sign * sqrt(DBL_MAX);
         double mhat = st->m_rot[i] / bc1;
         double denom = sqrt(v / bc2) + st->cfg.eps;
-        Y[i] = mhat / denom;
+        if (!(denom > 0.0) || !isfinite(denom)) denom = DBL_EPSILON;
+        Y[i] = riem_clamp_finite(mhat / denom);
     }
     for (size_t r = 0; r < rows; r++) {
         double a = pow(st->wL[r] + st->cfg.damping, -st->cfg.power);
+        if (!isfinite(a) || a < 0.0) a = 0.0;
         for (size_t q = 0; q < cols; q++) {
             double b = pow(st->wR[q] + st->cfg.damping, -st->cfg.power);
-            Y[r * cols + q] *= a * b;
+            if (!isfinite(b) || b < 0.0) b = 0.0;
+            Y[r * cols + q] = riem_clamp_finite(Y[r * cols + q] * a * b);
         }
     }
     soap_rotate_back(st->QL, st->QR, rows, cols, Y, st->amb, U);
     double scale = -lr * st->cfg.lr_scale;
-    for (size_t i = 0; i < n; i++) U[i] *= scale;
-    wubu_riem_clip_tangent(c, x_old, U, n, st->cfg.max_tangent_norm);
+    if (!isfinite(scale)) scale = 0.0;
+    for (size_t i = 0; i < n; i++) U[i] = riem_clamp_finite(U[i] * scale);
+    (void)wubu_riem_clip_tangent(c, x_old, U, n, st->cfg.max_tangent_norm);
 
-    wubu_riem_exp_map(c, x_old, U, X, n);
-    wubu_riem_project(c, X, n, st->cfg.ball_margin);
+    wubu_riem_exp_map(c, x_old, U, x_new, n);
+    wubu_riem_project(c, x_new, n, margin);
+    if (!riem_finite_vec(x_new, n)) {
+        free(GGt); free(GtG);
+        if (!on_stack) free(small);
+        return -3;
+    }
 
     /* Parallel transport of the SOAP moments into T_X B_c^n. */
     soap_rotate_back(st->QL, st->QR, rows, cols, st->m_rot, st->amb, st->tmp);
-    wubu_riem_parallel_transport(c, x_old, X, st->tmp, Y, n);
+    wubu_riem_parallel_transport(c, x_old, x_new, st->tmp, Y, n);
     soap_rotate(st->QL, st->QR, rows, cols, Y, st->amb, st->m_rot);
 
     soap_rotate_back(st->QL, st->QR, rows, cols, st->v_root, st->amb, st->tmp);
-    wubu_riem_parallel_transport(c, x_old, X, st->tmp, Y, n);
+    wubu_riem_parallel_transport(c, x_old, x_new, st->tmp, Y, n);
     soap_rotate(st->QL, st->QR, rows, cols, Y, st->amb, st->v_root);
+    if (!riem_finite_vec(st->m_rot, n) || !riem_finite_vec(st->v_root, n)) {
+        free(GGt); free(GtG);
+        if (!on_stack) free(small);
+        return -3;
+    }
 
-    free(x_old); free(g_riem); free(Gr); free(Y); free(U);
+    memcpy(X, x_new, n * sizeof(double));
     free(GGt); free(GtG);
+    if (!on_stack) free(small);
     return 0;
 }
 
@@ -991,24 +1439,42 @@ int wubu_riem_transport_frame(double c, const double *x_old, const double *x_new
                               double *frame, size_t n_basis, size_t d)
 {
     if (!x_old || !x_new || !frame || n_basis == 0u || d == 0u) return -1;
+    if (n_basis > d) return -1;
+    if (!riem_capacity_ok(n_basis, d) || !riem_capacity_ok(d, sizeof(double)))
+        return -1;
+    if (!isfinite(c) || !riem_finite_vec(x_old, d) || !riem_finite_vec(x_new, d))
+        return -3;
+    if (!riem_finite_vec(frame, n_basis * d)) return -3;
     double *tmp = (double *)malloc(d * sizeof(double));
     if (!tmp) return -2;
     double lam_new = wubu_riem_conformal(c, x_new, d);
-    double target_norm = (lam_new > 1e-12) ? (1.0 / lam_new) : 1.0;
+    if (!(lam_new > 0.0) || !isfinite(lam_new)) {
+        free(tmp);
+        return -3;
+    }
+    double target_norm = 1.0 / lam_new;
+    if (!isfinite(target_norm)) target_norm = DBL_MIN;
     for (size_t k = 0; k < n_basis; k++) {
         double *row = frame + k * d;
         wubu_riem_parallel_transport(c, x_old, x_new, row, tmp, d);
-        memcpy(row, tmp, d * sizeof(double));
-        /* Riemannian Gram-Schmidt at x_new. */
+        if (!riem_finite_vec(tmp, d)) {
+            free(tmp);
+            return -3;
+        }
+        /* Riemannian Gram-Schmidt at x_new (Euclidean dot up to common conformal). */
         for (size_t j = 0; j < k; j++) {
             const double *prev = frame + j * d;
-            double proj = riem_dot(row, prev, d);
-            for (size_t i = 0; i < d; i++) row[i] -= proj * prev[i];
+            double pn2 = riem_dot(prev, prev, d);
+            if (!(pn2 > 1e-30)) continue;
+            double proj = riem_dot(tmp, prev, d) / pn2;
+            for (size_t i = 0; i < d; i++) tmp[i] -= proj * prev[i];
         }
-        double nrm = sqrt(riem_norm2(row, d));
-        if (nrm > 1e-12) {
+        double nrm = riem_norm_finite(tmp, d);
+        if (!(nrm > 1e-12)) {
+            memset(row, 0, d * sizeof(double));
+        } else {
             double s = target_norm / nrm;
-            for (size_t i = 0; i < d; i++) row[i] *= s;
+            for (size_t i = 0; i < d; i++) row[i] = riem_clamp_finite(tmp[i] * s);
         }
     }
     free(tmp);
