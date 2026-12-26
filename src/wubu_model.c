@@ -3468,7 +3468,8 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                                         size_t *scratch_cap,
                                         bool include_z_loss,
                                         bool include_mtp_loss,
-                                        double mtp_weight_override)
+                                        double mtp_weight_override,
+                                        bool last_pos_only)
 {
     const uint32_t L32 = m->cfg.n_layers;
     const uint32_t K   = (active_loops < 1u) ? 1u
@@ -3518,7 +3519,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
     const uint32_t Kmtp = m->cfg.mtp_steps;
     const double mtp_w_eff = (mtp_weight_override > 0.0) ? mtp_weight_override
                                                           : (double)m->cfg.mtp_weight;
-    bool mtp_on = include_mtp_loss && (Kmtp > 1u) &&
+    bool mtp_on = include_mtp_loss && !last_pos_only && (Kmtp > 1u) &&
                   (mtp_w_eff > 0.0) && (m->off_mtp != 0u);
     uint32_t n_mtp_active = 0u;
     if (mtp_on) {
@@ -4334,12 +4335,16 @@ static double seq_forward_backward_impl(const WuBuModel *m,
     }
 
     double total_loss = 0.0;
-    const double inv_T = 1.0 / (double)T;
-    const double zl = (include_z_loss && m->cfg.z_loss > 0.0f) ? (double)m->cfg.z_loss : 0.0;
+    const double inv_T = last_pos_only ? 1.0 : (1.0 / (double)T);
+    const double zl = (include_z_loss && !last_pos_only && m->cfg.z_loss > 0.0f) ? (double)m->cfg.z_loss : 0.0;
     for (size_t t = 0; t < T; t++) {
+        if (last_pos_only && t + 1u < T) continue;
         total_loss += wubu_softmax_ce_row_simd(
             logits + t * V, lm_b, V, tokens[t + 1], softcap, zl, inv_T,
             grad_accum ? (grad_accum + m->off_lm_b) : NULL);
+    }
+    if (last_pos_only && T > 1u && grad_accum) {
+        memset(logits, 0, (T - 1u) * V * sizeof(float));
     }
 
     if (out_max_ball_norm2) *out_max_ball_norm2 = max_bn2;
@@ -5559,7 +5564,7 @@ double wubu_seq_forward_backward(const WuBuModel *m,
     return seq_forward_backward_impl(m, tokens, seq_len,
                                      effective_loops(&m->cfg),
                                      grad_accum, (double)m->cfg.lambda_conf,
-                                     out_max_ball_norm2, NULL, NULL, NULL, true, true, 0.0);
+                                     out_max_ball_norm2, NULL, NULL, NULL, true, true, 0.0, false);
 }
 
 double wubu_seq_forward_backward_loops(const WuBuModel *m,
@@ -5574,7 +5579,20 @@ double wubu_seq_forward_backward_loops(const WuBuModel *m,
                                                            : active_loops);
     return seq_forward_backward_impl(m, tokens, seq_len, k,
                                      grad_accum, (double)m->cfg.lambda_conf,
-                                     out_max_ball_norm2, NULL, NULL, NULL, true, true, 0.0);
+                                     out_max_ball_norm2, NULL, NULL, NULL, true, true, 0.0, false);
+}
+
+double wubu_seq_last_token_loss_grad(const WuBuModel *m,
+                                     const uint8_t *tokens,
+                                     size_t n_tokens,
+                                     double *grad_accum,
+                                     double *out_max_ball_norm2)
+{
+    if (!m || !tokens || !grad_accum || n_tokens < 2u) return 0.0;
+    return seq_forward_backward_impl(m, tokens, n_tokens - 1u,
+                                     effective_loops(&m->cfg),
+                                     grad_accum, 0.0, out_max_ball_norm2,
+                                     NULL, NULL, NULL, false, false, 0.0, true);
 }
 
 int wubu_seq_logits(const WuBuModel *m,
@@ -5588,7 +5606,7 @@ int wubu_seq_logits(const WuBuModel *m,
                      : (active_loops > WUBU_MODEL_MAX_LOOPS ? WUBU_MODEL_MAX_LOOPS
                                                            : active_loops);
     (void)seq_forward_backward_impl(m, tokens, seq_len, k,
-                                    NULL, 0.0, NULL, out_logits_256, NULL, NULL, false, false, 0.0);
+                                    NULL, 0.0, NULL, out_logits_256, NULL, NULL, false, false, 0.0, false);
     return 0;
 }
 
@@ -5665,7 +5683,7 @@ int wubu_eval_bytes_ex(const WuBuModel *m,
         double wloss = seq_forward_backward_impl(m, data + off, T,
                                                  loops,
                                                  NULL, 0.0, &bn2, NULL,
-                                                 &eval_scratch, &eval_scratch_cap, false, false, 0.0);
+                                                 &eval_scratch, &eval_scratch_cap, false, false, 0.0, false);
         loss_sum += wloss;
         double wb = wloss / WUBU_LN2;
         win_bpc[i] = wb;
@@ -5978,7 +5996,7 @@ static void hive_model_worker(int worker_rank,
                                               ctx->train_data + off,
                                               T, ctx->active_loops,
                                               local_grad, (double)ctx->model->cfg.lambda_conf,
-                                              &bn2, NULL, sbuf, scap, true, true, ctx->mtp_weight);
+                                              &bn2, NULL, sbuf, scap, true, true, ctx->mtp_weight, false);
         if (bn2 > max_bn2) max_bn2 = bn2;
         count++;
     }
@@ -7094,7 +7112,7 @@ int wubu_adapt_online(WuBuModel *m,
     double bn2 = 0.0, max_bn2 = 0.0;
     double loss_before = seq_forward_backward_impl(m, text, T,
                                                    effective_loops(&m->cfg),
-                                                   NULL, 0.0, &bn2, NULL, NULL, NULL, true, true, 0.0);
+                                                   NULL, 0.0, &bn2, NULL, NULL, NULL, true, true, 0.0, false);
     if (bn2 > max_bn2) max_bn2 = bn2;
     if (out_bpc_before) *out_bpc_before = loss_before / log(2.0);
 
@@ -7118,7 +7136,7 @@ int wubu_adapt_online(WuBuModel *m,
 
     double loss_after = seq_forward_backward_impl(m, text, T,
                                                   effective_loops(&m->cfg),
-                                                  NULL, 0.0, &bn2, NULL, NULL, NULL, true, true, 0.0);
+                                                  NULL, 0.0, &bn2, NULL, NULL, NULL, true, true, 0.0, false);
     if (bn2 > max_bn2) max_bn2 = bn2;
     if (out_bpc_after) *out_bpc_after = loss_after / log(2.0);
     if (out_max_ball_norm2) *out_max_ball_norm2 = max_bn2;
@@ -10733,7 +10751,7 @@ int wubu_verify_logits_loss_parity(const WuBuModel *m,
     }
     double logits_loss = sum_nll / (double)(seq_len - 1u);
     double max_bn2 = 0.0;
-    double fb_loss = seq_forward_backward_impl(m, tokens, seq_len - 1u, effective_loops(&m->cfg), NULL, 0.0, &max_bn2, NULL, NULL, NULL, false, true, 0.0);
+    double fb_loss = seq_forward_backward_impl(m, tokens, seq_len - 1u, effective_loops(&m->cfg), NULL, 0.0, &max_bn2, NULL, NULL, NULL, false, true, 0.0, false);
     double diff = fabs(logits_loss - fb_loss);
     if (out_logits_loss) *out_logits_loss = logits_loss;
     if (out_fb_loss)     *out_fb_loss = fb_loss;

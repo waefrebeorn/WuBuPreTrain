@@ -327,5 +327,131 @@ else
   fail "omni-encode-rgb exited non-zero"
 fi
 
+# 5. Live RLVR / GRPO training on the loaded WuBuModel parameters
+GRPO_LOG="$WORK/rlvr_grpo.log"
+if "$BIN" --load "$CKPT" --rlvr-grpo --grpo-group-size 8 --grpo-beta 0.05 \
+     --grpo-steps 100 --grpo-lr 0.01 --grpo-tasks 4 --seed 42 >"$GRPO_LOG" 2>&1; then
+  if GRMETRIC="$(python3 - "$GRPO_LOG" <<'PYEOF'
+import math, re, sys
+log = open(sys.argv[1], errors="ignore").read()
+m = re.search(
+    r"\[WuBu RLVR-GRPO\] group=(\d+) steps=(\d+) tasks=(\d+) epochs=(\d+) "
+    r"beta=([0-9.]+) lr=([0-9.]+) reward_before=([0-9.]+) reward_after=([0-9.]+) "
+    r"lift=([-0-9.]+) loss=([-0-9.eE]+) kl=([0-9.]+) adv_abs=([0-9.]+) "
+    r"max_bn2=([0-9.]+) grad_norm=([0-9.]+) changed=(\d+) finite=(\d+)", log)
+if not m:
+    print("missing RLVR-GRPO metrics", file=sys.stderr)
+    sys.exit(1)
+before, after = float(m.group(7)), float(m.group(8))
+lift = float(m.group(9)); loss = float(m.group(10)); kl = float(m.group(11))
+max_bn2 = float(m.group(13)); grad_norm = float(m.group(14))
+finite = int(m.group(16)); changed = int(m.group(15))
+if finite != 1:
+    print(f"RLVR-GRPO reported finite={finite}", file=sys.stderr)
+    sys.exit(1)
+if not (math.isfinite(loss) and math.isfinite(kl) and math.isfinite(grad_norm)):
+    print("non-finite RLVR telemetry", file=sys.stderr)
+    sys.exit(1)
+if not (after > before and lift > 0.02):
+    print(f"reward did not lift: {before:.4f} -> {after:.4f} (lift {lift:.4f})", file=sys.stderr)
+    sys.exit(1)
+if grad_norm <= 0.0 or changed <= 0:
+    print(f"no live parameter update (grad_norm={grad_norm}, changed={changed})", file=sys.stderr)
+    sys.exit(1)
+if not (math.isfinite(max_bn2) and max_bn2 < 0.80):
+    print(f"ball closure violated: max_bn2={max_bn2:.4f}", file=sys.stderr)
+    sys.exit(1)
+print(f"reward {before:.4f}->{after:.4f} lift={lift:.4f} loss={loss:.4f} "
+      f"grad_norm={grad_norm:.3f} changed={changed} max_bn2={max_bn2:.4f}")
+PYEOF
+  )"; then
+    pass "rlvr-grpo live update ($GRMETRIC)"
+  else
+    cat "$GRPO_LOG" >&2
+    fail "rlvr-grpo metric / reward-lift assertions"
+  fi
+else
+  cat "$GRPO_LOG" >&2
+  fail "rlvr-grpo exited non-zero"
+fi
+
+# 6. Filesystem-backed paged KV cache: exact needle recall from disk pages
+KVDIR="$WORK/kvfs"
+mkdir -p "$KVDIR"
+KV_LOG="$WORK/kvfs_exact.log"
+if "$BIN" --kv-fs-dir "$KVDIR" --kv-fs-tokens 4096 --kv-fs-needles 3 --kv-fs-topk 4 \
+     --kvfs-page-tokens 64 --kvfs-ram-pages 4 >"$KV_LOG" 2>&1; then
+  if KVMETRIC="$(python3 - "$KV_LOG" <<'PYEOF'
+import math, re, sys
+log = open(sys.argv[1], errors="ignore").read()
+m = re.search(
+    r"\[WuBu KVFS-EXACT\] haystack=(\d+) pages=(\d+) needles=(\d+) top1_hits=(\d+) "
+    r"topk_hits=(\d+) needle_recall=([0-9.]+) \((\d+)/(\d+)\) payload_exact=(\d+) "
+    r"evict=(\d+) disk_reads=(\d+) crc_ok=(\d+) mmap=(\d+)", log)
+if not m:
+    print("missing KVFS-EXACT metrics", file=sys.stderr)
+    sys.exit(1)
+needles = int(m.group(3)); topk_hits = int(m.group(5))
+recall = float(m.group(6)); payload = int(m.group(9))
+evict = int(m.group(10)); disk_reads = int(m.group(11))
+crc_ok = int(m.group(12)); mmap = int(m.group(13))
+recalled, total = int(m.group(7)), int(m.group(8))
+if not (math.isfinite(recall) and abs(recall - 1.0) < 1e-12):
+    print(f"needle recall not 100%: {recall}", file=sys.stderr)
+    sys.exit(1)
+if payload != 1 or topk_hits != needles or recalled != total or total <= 0:
+    print(f"payload/topk mismatch payload={payload} hits={topk_hits}/{needles} tokens={recalled}/{total}", file=sys.stderr)
+    sys.exit(1)
+if evict <= 0 or disk_reads <= 0 or crc_ok != 1 or mmap != 1:
+    print(f"not disk-backed: evict={evict} reads={disk_reads} crc={crc_ok} mmap={mmap}", file=sys.stderr)
+    sys.exit(1)
+print(f"recall={recall:.4f} needles={topk_hits}/{needles} tokens={recalled}/{total} "
+      f"evictions={evict} disk_reads={disk_reads}")
+PYEOF
+  )"; then
+    pass "kv-fs-dir exact paged needle recall ($KVMETRIC)"
+  else
+    cat "$KV_LOG" >&2
+    fail "kv-fs-dir exact recall assertions"
+  fi
+else
+  cat "$KV_LOG" >&2
+  fail "kv-fs-dir exited non-zero"
+fi
+
+# 7. Live tool-use symbolic executor: <calc>/<tool> -> <result> injection
+TOOL_LOG="$WORK/tool_exec.log"
+if "$BIN" --load "$CKPT" --infer-mode tool --tool-exec --tokens 4 \
+     --prompt '<calc>2+3*4</calc> <tool>sqrt(144)+max(3,9)</tool>' >"$TOOL_LOG" 2>&1; then
+  if TOOLMETRIC="$(python3 - "$TOOL_LOG" <<'PYEOF'
+import re, sys
+log = open(sys.argv[1], errors="ignore").read()
+if "<calc>2+3*4</calc><result>14</result>" not in log:
+    print("missing exact calc result injection", file=sys.stderr)
+    sys.exit(1)
+if "<tool>sqrt(144)+max(3,9)</tool><result>21</result>" not in log:
+    print("missing exact tool result injection", file=sys.stderr)
+    sys.exit(1)
+m = re.search(r"\[WuBu tool-exec\] blocks=(\d+) results=(\d+) errors=(\d+) last_value=(-?\d+)", log)
+if not m:
+    print("missing tool-exec telemetry", file=sys.stderr)
+    sys.exit(1)
+blocks, results, errors, last = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
+if blocks != 2 or results != 2 or errors != 0 or last != 21:
+    print(f"bad tool-exec counters blocks={blocks} results={results} errors={errors} last={last}", file=sys.stderr)
+    sys.exit(1)
+print(f"blocks={blocks} results={results} last_value={last}")
+PYEOF
+  )"; then
+    pass "infer-mode tool --tool-exec exact arithmetic injection ($TOOLMETRIC)"
+  else
+    cat "$TOOL_LOG" >&2
+    fail "tool-exec arithmetic injection assertions"
+  fi
+else
+  cat "$TOOL_LOG" >&2
+  fail "tool-exec exited non-zero"
+fi
+
 echo "=== WuBu CLI Integration Summary: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]

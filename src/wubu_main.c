@@ -2,6 +2,7 @@
 #include "wubu_omni.h"
 #include "wubu_plato_key.h"
 #include "wubu_kvfs.h"
+#include "wubu_rlvr.h"
 #include "wubu_flex_infer.h"
 #include "wubu_bitball.h"
 #include "wubu_ball_moe.h"
@@ -374,12 +375,136 @@ static void write_generated_bytes(const uint32_t *tokens, uint32_t n)
     }
 }
 
+static int run_tool_exec_mode(const WuBuModel *m, const char *prompt,
+                              uint32_t max_tokens, double temp, double top_p,
+                              uint32_t top_k, uint64_t seed)
+{
+    if (!m || !prompt || max_tokens == 0u) return -1;
+    WuBuFlexCtx ctx;
+    if (flex_ctx_init(&ctx, m) != 0) return -1;
+
+    WuBuFlexModel fm;
+    memset(&fm, 0, sizeof(fm));
+    fm.vocab = ctx.vocab;
+    fm.max_ctx = m->cfg.max_ctx ? m->cfg.max_ctx : m->cfg.ctx_len;
+    fm.ctx = &ctx;
+    fm.next_logits = flex_next_logits_cb;
+    fm.masked_logits = flex_masked_logits_cb;
+
+    WuBuFlexRng rng;
+    wubu_flex_rng_seed(&rng, seed);
+    WuBuSamplerConfig sampler;
+    wubu_sampler_config_default(&sampler);
+    sampler.temperature = (float)temp;
+    sampler.top_p = (float)top_p;
+    sampler.top_k = top_k;
+    sampler.kind = (temp <= 0.0) ? WUBU_SAMPLE_GREEDY : WUBU_SAMPLE_STOCHASTIC;
+
+    size_t plen = strlen(prompt);
+    size_t cap = plen + (size_t)max_tokens * 2u + 8192u;
+    char *work = (char *)calloc(cap, 1u);
+    if (!work) {
+        flex_ctx_free(&ctx);
+        return -1;
+    }
+    if (plen >= cap) plen = cap - 1u;
+    memcpy(work, prompt, plen);
+    size_t len = plen;
+    work[len] = '\0';
+
+    WuBuToolExecStats total;
+    memset(&total, 0, sizeof(total));
+    uint32_t remain = max_tokens;
+    int rc = 0;
+
+    for (uint32_t round = 0; round < 8u && rc == 0; round++) {
+        WuBuToolExecStats st;
+        if (wubu_tool_exec_process(work, cap, &len, &st) != 0) {
+            rc = -1;
+            break;
+        }
+        total.blocks += st.blocks;
+        total.results += st.results;
+        total.errors += st.errors;
+        if (st.results > 0u) total.last_value = st.last_value;
+        if (remain == 0u) break;
+
+        uint32_t chunk = remain;
+        uint32_t *ptoks = bytes_to_tokens(work, len);
+        uint32_t *out = (uint32_t *)calloc((size_t)chunk + 1u, sizeof(uint32_t));
+        if (!ptoks || !out) {
+            free(ptoks);
+            free(out);
+            rc = -1;
+            break;
+        }
+        WuBuGenConfig gc;
+        memset(&gc, 0, sizeof(gc));
+        gc.max_new_tokens = chunk;
+        gc.sampler = sampler;
+        WuBuGenStats gs;
+        memset(&gs, 0, sizeof(gs));
+        uint32_t out_len = 0u;
+        size_t before_gen = len;
+        rc = wubu_flex_generate(&fm, ptoks, (uint32_t)len, &gc, &rng,
+                                out, chunk, &out_len, &gs);
+        free(ptoks);
+        if (rc == 0) {
+            if (len + out_len + 1u >= cap) out_len = (uint32_t)(cap - len - 1u);
+            for (uint32_t i = 0; i < out_len; i++) {
+                uint8_t b = (out[i] <= 255u) ? (uint8_t)out[i] : (uint8_t)'?';
+                work[len++] = (char)b;
+            }
+            work[len] = '\0';
+            remain = (out_len < remain) ? (remain - out_len) : 0u;
+        }
+        free(out);
+        if (rc != 0) break;
+
+        /* Another round is only needed when the model emitted a complete tool block. */
+        bool has_tool = false;
+        for (size_t i = before_gen; i + 6u <= len; i++) {
+            if (memcmp(work + i, "<calc>", 6u) == 0 ||
+                memcmp(work + i, "<tool>", 6u) == 0) {
+                has_tool = true;
+                break;
+            }
+        }
+        if (!has_tool) break;
+        if (remain == 0u) {
+            WuBuToolExecStats st2;
+            if (wubu_tool_exec_process(work, cap, &len, &st2) == 0) {
+                total.blocks += st2.blocks;
+                total.results += st2.results;
+                total.errors += st2.errors;
+                if (st2.results > 0u) total.last_value = st2.last_value;
+            }
+            break;
+        }
+    }
+
+    if (rc == 0) {
+        fwrite(work, 1, len, stdout);
+        fputc('\n', stdout);
+        fflush(stdout);
+        fprintf(stderr, "[WuBu tool-exec] blocks=%u results=%u errors=%u last_value=%lld tokens=%zu\n",
+                total.blocks, total.results, total.errors,
+                (long long)total.last_value, len);
+    }
+    free(work);
+    flex_ctx_free(&ctx);
+    return rc;
+}
+
 static int run_flex_infer_mode(const WuBuModel *m, const char *mode, const char *prompt,
                                uint32_t max_tokens, double temp, double top_p,
                                uint32_t top_k, uint32_t loops, uint64_t seed,
-                               const char *tool_name)
+                               const char *tool_name, bool tool_exec)
 {
     if (!m || !mode || !prompt || max_tokens == 0u) return -1;
+    if (strcmp(mode, "tool") == 0 && tool_exec) {
+        return run_tool_exec_mode(m, prompt, max_tokens, temp, top_p, top_k, seed);
+    }
     WuBuFlexCtx ctx;
     if (flex_ctx_init(&ctx, m) != 0) return -1;
 
@@ -1916,7 +2041,11 @@ static void print_usage(const char *prog)
     printf("  LogP:   %s --eval-logprobs <ckpt.wubu> [--stdin-jsonl] [--loops K]\n", prog);
     printf("  Infer:  %s --load <ckpt.wubu> --prompt \"...\" [--tokens N] [--max-tokens N] [--temp T] [--top-p P]\n"
            "             [--top-k K] [--seed S] [--spec-mtp] [--infer-mode ar|mtp|diffusion|ttc|loop|chat|fim|tool|embed|omni]\n"
-           "             [--tool-name NAME] [--loops K] [--contrastive-loop gamma]\n", prog);
+           "             [--tool-name NAME] [--tool-exec] [--loops K] [--contrastive-loop gamma]\n", prog);
+    printf("  RLVR:   %s [--load <ckpt.wubu>] --rlvr-grpo [--grpo-group-size G] [--grpo-beta B]\n"
+           "             [--grpo-steps N] [--grpo-lr F] [--grpo-tasks P] [--grpo-epochs E] [--save <out.wubu>]\n", prog);
+    printf("  KVFS:   %s --kv-fs-dir <dir> [--kv-fs-tokens N] [--kv-fs-needles N] [--kv-fs-topk K]\n"
+           "             [--kvfs-page-tokens N] [--kvfs-ram-pages N]\n", prog);
     printf("  Omni:   %s --load <ckpt.wubu> --omni-encode-wav <in.wav> | --omni-encode-rgb <in.ppm>\n"
            "             [--omni-patch-size P] [--omni-quant-levels Q] [--omni-gen-tokens N] [--omni-min-snr F]\n", prog);
     printf("  BitBall:%s --quantize-bitball <in.wubu> <out.wbb> [--val <val.txt>] [--bitball-encoding base3|two-bit]\n"
@@ -2157,6 +2286,19 @@ int main(int argc, char **argv)
     uint32_t top_k     = 0u;
     const char *infer_mode = NULL;
     const char *tool_name = "wubu";
+    bool   tool_exec     = false;
+    bool   save_explicit = false;
+    bool   rlvr_grpo     = false;
+    uint32_t grpo_group_size = 8u;
+    double   grpo_beta       = 0.05;
+    uint32_t grpo_steps      = 12u;
+    double   grpo_lr         = 0.0;
+    uint32_t grpo_tasks      = 1u;
+    uint32_t grpo_epochs     = 2u;
+    const char *kv_fs_dir    = NULL;
+    uint32_t kv_fs_tokens    = 4096u;
+    uint32_t kv_fs_needles   = 3u;
+    uint32_t kv_fs_topk      = 4u;
     const char *quantize_bitball_in = NULL;
     const char *quantize_bitball_out = NULL;
     const char *eval_bitball_path = NULL;
@@ -2182,7 +2324,7 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--val") == 0 && i + 1 < argc)          val_path     = argv[++i];
         else if (strcmp(argv[i], "--val-domains") == 0 && i + 1 < argc)  val_domains  = argv[++i];
         else if (strcmp(argv[i], "--resume") == 0 && i + 1 < argc)       resume_path  = argv[++i];
-        else if (strcmp(argv[i], "--save") == 0 && i + 1 < argc)         save_path    = argv[++i];
+        else if (strcmp(argv[i], "--save") == 0 && i + 1 < argc) {       save_path    = argv[++i]; save_explicit = true; }
         else if (strcmp(argv[i], "--load") == 0 && i + 1 < argc)         load_path    = argv[++i];
         else if (strcmp(argv[i], "--eval") == 0 && i + 1 < argc)         eval_path    = argv[++i];
         else if (strcmp(argv[i], "--eval-logprobs") == 0 && i + 1 < argc) eval_lp_path = argv[++i];
@@ -2701,6 +2843,39 @@ int main(int argc, char **argv)
         }
         else if (strcmp(argv[i], "--infer-mode") == 0 && i + 1 < argc)   infer_mode   = argv[++i];
         else if (strcmp(argv[i], "--tool-name") == 0 && i + 1 < argc)    tool_name    = argv[++i];
+        else if (strcmp(argv[i], "--tool-exec") == 0)                    tool_exec    = true;
+        else if (strcmp(argv[i], "--rlvr-grpo") == 0)                    rlvr_grpo    = true;
+        else if (strcmp(argv[i], "--grpo-group-size") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v > 0) grpo_group_size = (uint32_t)v;
+        }
+        else if (strcmp(argv[i], "--grpo-beta") == 0 && i + 1 < argc)    grpo_beta    = atof(argv[++i]);
+        else if (strcmp(argv[i], "--grpo-steps") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v > 0) grpo_steps = (uint32_t)v;
+        }
+        else if (strcmp(argv[i], "--grpo-lr") == 0 && i + 1 < argc)      grpo_lr      = atof(argv[++i]);
+        else if (strcmp(argv[i], "--grpo-tasks") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v > 0) grpo_tasks = (uint32_t)v;
+        }
+        else if (strcmp(argv[i], "--grpo-epochs") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v > 0) grpo_epochs = (uint32_t)v;
+        }
+        else if (strcmp(argv[i], "--kv-fs-dir") == 0 && i + 1 < argc)    kv_fs_dir    = argv[++i];
+        else if (strcmp(argv[i], "--kv-fs-tokens") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v > 0) kv_fs_tokens = (uint32_t)v;
+        }
+        else if (strcmp(argv[i], "--kv-fs-needles") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v > 0) kv_fs_needles = (uint32_t)v;
+        }
+        else if (strcmp(argv[i], "--kv-fs-topk") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v > 0) kv_fs_topk = (uint32_t)v;
+        }
         else if (strcmp(argv[i], "--quantize-bitball") == 0 && i + 2 < argc) {
             quantize_bitball_in  = argv[++i];
             quantize_bitball_out = argv[++i];
@@ -2803,6 +2978,24 @@ int main(int argc, char **argv)
         fprintf(stderr, "ERROR: --dist-port %d out of accepted range [1, 65535]\n", dist_port);
         return 2;
     }
+    if (!isfinite(grpo_beta) || grpo_beta < 0.0) {
+        fprintf(stderr, "ERROR: --grpo-beta must be finite and >= 0\n");
+        return 2;
+    }
+    if (grpo_group_size < 2u || grpo_group_size > 1024u) {
+        fprintf(stderr, "ERROR: --grpo-group-size %u out of accepted range [2, 1024]\n", grpo_group_size);
+        return 2;
+    }
+    if (grpo_lr < 0.0 || !isfinite(grpo_lr)) {
+        fprintf(stderr, "ERROR: --grpo-lr must be finite and >= 0\n");
+        return 2;
+    }
+    if (kv_fs_tokens < 64u || kv_fs_tokens > WUBU_KVFS_MAX_CTX_LIMIT) {
+        fprintf(stderr, "ERROR: --kv-fs-tokens %u out of accepted range [64, %u]\n",
+                kv_fs_tokens, WUBU_KVFS_MAX_CTX_LIMIT);
+        return 2;
+    }
+    if (kv_fs_dir) kvfs_dir = kv_fs_dir;
 
     if ((omni_wav_path || omni_rgb_path) && !load_path) {
         fprintf(stderr, "ERROR: --omni-encode-wav/--omni-encode-rgb require --load <ckpt.wubu>\n");
@@ -3133,6 +3326,68 @@ int main(int argc, char **argv)
         return wubu_plato_key_selftest();
     }
 
+    if (kv_fs_dir && !train_path && !stream_stdin && !eval_path && !eval_lp_path &&
+        !load_path && eval_needle_len == 0u) {
+        WuBuKVFSConfig kcfg;
+        wubu_kvfs_default_config(&kcfg, 1u, 16u);
+        snprintf(kcfg.dir_path, sizeof(kcfg.dir_path), "%s", kv_fs_dir);
+        kcfg.max_ctx = kv_fs_tokens;
+        kcfg.page_tokens = kvfs_page_tokens;
+        kcfg.ram_page_budget = kvfs_ram_pages;
+        WuBuKVFSExactNeedleReport rep;
+        if (wubu_kvfs_exact_needle_bench(&kcfg, kv_fs_tokens, kv_fs_needles,
+                                         kv_fs_topk, &rep) != 0) {
+            fprintf(stderr, "ERROR: wubu_kvfs_exact_needle_bench failed\n");
+            return 1;
+        }
+        printf("[WuBu KVFS-EXACT] haystack=%u pages=%u needles=%u top1_hits=%u topk_hits=%u "
+               "needle_recall=%.4f (%zu/%zu) payload_exact=%d evict=%llu disk_reads=%llu "
+               "crc_ok=%d mmap=%d %.2fs\n",
+               rep.haystack_tokens, rep.pages_written, rep.n_needles,
+               rep.top1_hits, rep.topk_hits, rep.exact_recall,
+               rep.needle_tokens_recalled, rep.needle_tokens_total,
+               rep.payload_exact ? 1 : 0, (unsigned long long)rep.evictions,
+               (unsigned long long)rep.disk_reads, rep.crc_all_valid ? 1 : 0,
+               rep.mmap_used ? 1 : 0, rep.elapsed_sec);
+        return (rep.payload_exact && rep.topk_hits == rep.n_needles &&
+                rep.crc_all_valid) ? 0 : 1;
+    }
+
+    if (rlvr_grpo && !train_path && !stream_stdin && !eval_path && !load_path) {
+        WuBuModel m;
+        WuBuConfig cfg = wubu_preset(scale);
+        if (wubu_init(&m, &cfg, seed) != 0) {
+            fprintf(stderr, "ERROR: model init failed for --rlvr-grpo\n");
+            return 1;
+        }
+        WuBuRlvrCfg rc_cfg;
+        wubu_rlvr_default_cfg(&rc_cfg);
+        rc_cfg.group_size = grpo_group_size;
+        rc_cfg.beta = grpo_beta;
+        rc_cfg.steps = grpo_steps;
+        rc_cfg.tasks_per_step = grpo_tasks;
+        rc_cfg.ppo_epochs = grpo_epochs;
+        rc_cfg.lr = (grpo_lr > 0.0) ? grpo_lr : rc_cfg.lr;
+        rc_cfg.seed = seed ? seed : rc_cfg.seed;
+        WuBuRlvrStats st;
+        int rc = wubu_rlvr_grpo_train(&m, &rc_cfg, &st);
+        printf("[WuBu RLVR-GRPO] group=%u steps=%u tasks=%u epochs=%u beta=%.4f lr=%.4f "
+               "reward_before=%.4f reward_after=%.4f lift=%.4f loss=%.4f kl=%.4f "
+               "adv_abs=%.4f max_bn2=%.4f grad_norm=%.4f changed=%llu finite=%d\n",
+               st.group_size, st.steps_done, st.tasks_used, grpo_epochs,
+               rc_cfg.beta, rc_cfg.lr, st.reward_before, st.reward_after,
+               st.reward_lift, st.mean_loss, st.mean_kl, st.mean_abs_advantage,
+               st.max_bn2, st.last_grad_norm,
+               (unsigned long long)st.params_changed, st.finite);
+        if (rc == 0 && save_explicit) {
+            if (wubu_save(&m, save_path, save_opt) == 0) {
+                printf("  saved checkpoint: %s\n", save_path);
+            }
+        }
+        wubu_free(&m);
+        return rc == 0 ? 0 : 1;
+    }
+
     if (eval_needle_len > 0u && !train_path && !eval_path && !load_path) {
         WuBuConfig ncfg = wubu_preset(scale);
         if (max_ctx_cli > 0u) ncfg.max_ctx = max_ctx_cli;
@@ -3381,6 +3636,34 @@ int main(int argc, char **argv)
         if (has_c_min_base) m.cfg.c_min_base = (float)c_min_base;
         if (has_c_min_ratio) m.cfg.c_min_ratio = (float)c_min_ratio;
         apply_pretrain_overrides(&m.cfg, &pretrain_ov);
+        if (rlvr_grpo) {
+            WuBuRlvrCfg rc_cfg;
+            wubu_rlvr_default_cfg(&rc_cfg);
+            rc_cfg.group_size = grpo_group_size;
+            rc_cfg.beta = grpo_beta;
+            rc_cfg.steps = grpo_steps;
+            rc_cfg.tasks_per_step = grpo_tasks;
+            rc_cfg.ppo_epochs = grpo_epochs;
+            rc_cfg.lr = (grpo_lr > 0.0) ? grpo_lr : rc_cfg.lr;
+            rc_cfg.seed = seed ? seed : rc_cfg.seed;
+            WuBuRlvrStats st;
+            int rc = wubu_rlvr_grpo_train(&m, &rc_cfg, &st);
+            printf("[WuBu RLVR-GRPO] group=%u steps=%u tasks=%u epochs=%u beta=%.4f lr=%.4f "
+                   "reward_before=%.4f reward_after=%.4f lift=%.4f loss=%.4f kl=%.4f "
+                   "adv_abs=%.4f max_bn2=%.4f grad_norm=%.4f changed=%llu finite=%d\n",
+                   st.group_size, st.steps_done, st.tasks_used, grpo_epochs,
+                   rc_cfg.beta, rc_cfg.lr, st.reward_before, st.reward_after,
+                   st.reward_lift, st.mean_loss, st.mean_kl, st.mean_abs_advantage,
+                   st.max_bn2, st.last_grad_norm,
+                   (unsigned long long)st.params_changed, st.finite);
+            if (rc == 0 && save_explicit) {
+                if (wubu_save(&m, save_path, save_opt) == 0) {
+                    printf("  saved checkpoint: %s\n", save_path);
+                }
+            }
+            wubu_free(&m);
+            return rc == 0 ? 0 : 1;
+        }
         if (omni_wav_path || omni_rgb_path) {
             int rc = run_omni_bridge(&m, omni_wav_path, omni_rgb_path,
                                      omni_patch_size, omni_quant_levels,
@@ -3400,7 +3683,7 @@ int main(int argc, char **argv)
                                          prompt ? prompt : "ROMEO:\n",
                                          mt, temp, top_p, top_k,
                                          (uint32_t)(loops > 0 ? loops : (int)1),
-                                         seed, tool_name);
+                                         seed, tool_name, tool_exec);
             wubu_free(&m);
             return rc == 0 ? 0 : 1;
         }

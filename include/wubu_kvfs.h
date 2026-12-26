@@ -167,4 +167,32 @@ int wubu_kvfs_eval_needle(const WuBuModel *m,
                           uint32_t quant_mode,
                           WuBuKVFSNeedleReport *out);
 
+/* Exact-recall paged needle bench: streams a haystack larger than the RAM
+ * page budget into the filesystem-backed KV store, retrieves needle pages by
+ * top-k hyperbolic distance, forces those pages back from disk through mmap,
+ * and verifies byte-exact token payload recall. */
+typedef struct {
+    uint32_t haystack_tokens;
+    uint32_t page_tokens;
+    uint32_t pages_written;
+    uint32_t n_needles;
+    uint32_t top1_hits;
+    uint32_t topk_hits;
+    size_t   needle_tokens_total;
+    size_t   needle_tokens_recalled;
+    double   exact_recall;
+    uint64_t disk_reads;
+    uint64_t evictions;
+    bool     payload_exact;
+    bool     crc_all_valid;
+    bool     mmap_used;
+    double   elapsed_sec;
+} WuBuKVFSExactNeedleReport;
+
+int wubu_kvfs_exact_needle_bench(const WuBuKVFSConfig *cfg,
+                                 uint32_t haystack_len,
+                                 uint32_t n_needles,
+                                 uint32_t top_k,
+                                 WuBuKVFSExactNeedleReport *out);
+
 #endif /* WUBU_KVFS_H */
