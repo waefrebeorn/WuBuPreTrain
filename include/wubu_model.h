@@ -460,6 +460,11 @@ int wubu_seq_logits(const WuBuModel *m,
                          uint32_t active_loops,
                          float *out_logits_256);
 
+/* Geometric boundary pressure (max c_h ||h||^2 over the hyperbolic state). */
+int wubu_probe_geometric_bn2(const WuBuModel *m,
+                             const uint8_t *tokens, size_t seq_len,
+                             double *out_bn2);
+
 int wubu_eval_bytes(const WuBuModel *m,
                          const uint8_t *data,
                          size_t data_len,
@@ -832,6 +837,11 @@ int wubu_verify_step_seq_parity(const WuBuModel *m,
                                 double *out_max_norm2_diff);
 
 int wubu_load_strict_config(WuBuModel *m, const char *path, const WuBuConfig *expected_cfg);
+
+/* Live per-layer FFN tangent-input capture for calibrated physics folding. */
+void   wubu_probe_begin_ffn_capture(float *buf, size_t cap_rows, size_t dim, uint32_t n_layers);
+void   wubu_probe_end_ffn_capture(void);
+size_t wubu_probe_ffn_capture_rows(uint32_t layer);
 
 /* Wave 6B tiny-SLM pretraining helpers (W2500-0286, 0287, 0291, 0406) */
 void   wubu_embedding_norm_stats(const float *emb, size_t vocab, size_t dim,

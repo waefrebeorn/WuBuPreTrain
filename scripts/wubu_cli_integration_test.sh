@@ -549,5 +549,77 @@ else
   fail "canvas 2D masked diffusion exited non-zero"
 fi
 
+# 5. Bidirectional physics-bounded scaling (grow + shrink) with Ball-LoRA
+GLOG="$WORK/phys_grow.log"
+SLOG="$WORK/phys_shrink.log"
+LORA="$WORK/ball_lora.bin"
+if "$BIN" --train "$CORPUS" --val "$CORPUS" --scale tiny --steps 20 --batch 4 --workers 2 \
+     --seed 42 --physics-scale grow --scale-check-every 10 \
+     --scale-eff-rank-high 0.0 --scale-bn2-thresh 0.99 --scale-entropy-high 99 \
+     --scale-max-params 300000 --scale-max-bpc-delta 0.05 \
+     --ball-lora-rank 4 --ball-lora-save "$LORA" \
+     --save "$WORK/grown.wubu" >"$GLOG" 2>&1 && [ -s "$WORK/grown.wubu" ] && [ -s "$LORA" ]; then
+  if PMETRIC="$(python3 - "$GLOG" <<'PYEOF'
+import re, sys
+log = open(sys.argv[1], errors="ignore").read()
+rows = re.findall(r"\[WuBu physics-scale\].*kind=(\w+) params=(\d+)->(\d+)", log)
+grew = [(k, int(a), int(b)) for k, a, b in rows if k.startswith("GROW_") and int(b) > int(a)]
+lora = "[WuBu ball-lora]" in log and "[WuBu ball-lora] saved" in log
+if not rows or not grew or not lora:
+    print(f"physics scale/lora missing: rows={rows} grew={grew} lora={lora}", file=sys.stderr)
+    sys.exit(1)
+print(f"kind={grew[0][0]} params={grew[0][1]}->{grew[0][2]} lora=ok")
+PYEOF
+  )"; then
+    pass "physics-scale grow -> $PMETRIC"
+  else
+    cat "$GLOG" >&2
+    fail "physics-scale grow metric parse"
+  fi
+else
+  cat "$GLOG" >&2
+  fail "physics-scale grow exited non-zero"
+fi
+
+if "$BIN" --eval "$WORK/grown.wubu" --val "$CORPUS" >"$WORK/grow_eval.log" 2>&1; then
+  pass "grown .wubu reloads cleanly"
+else
+  cat "$WORK/grow_eval.log" >&2
+  fail "grown .wubu reload failed"
+fi
+
+if "$BIN" --train "$CORPUS" --val "$CORPUS" --resume "$WORK/grown.wubu" --steps 10 --batch 4 \
+     --workers 2 --seed 42 --physics-scale shrink --scale-check-every 5 \
+     --scale-eff-rank-low 1.0 --scale-entropy-high 99 --scale-max-bpc-delta 10 \
+     --scale-energy-floor 0.95 --scale-ffn-step 16 --scale-min-d-ff 64 \
+     --save "$WORK/shrunk.wubu" >"$SLOG" 2>&1 && [ -s "$WORK/shrunk.wubu" ]; then
+  if SMETRIC="$(python3 - "$SLOG" <<'PYEOF'
+import re, sys
+log = open(sys.argv[1], errors="ignore").read()
+rows = re.findall(r"\[WuBu physics-scale\].*kind=(\w+) params=(\d+)->(\d+)", log)
+shrunk = [(k, int(a), int(b)) for k, a, b in rows if k.startswith("SHRINK_") and int(b) < int(a)]
+if not shrunk:
+    print(f"no shrink morphism recorded: {rows}", file=sys.stderr)
+    sys.exit(1)
+print(f"kind={shrunk[0][0]} params={shrunk[0][1]}->{shrunk[0][2]}")
+PYEOF
+  )"; then
+    pass "physics-scale shrink -> $SMETRIC"
+  else
+    cat "$SLOG" >&2
+    fail "physics-scale shrink metric parse"
+  fi
+else
+  cat "$SLOG" >&2
+  fail "physics-scale shrink exited non-zero"
+fi
+
+if "$BIN" --eval "$WORK/shrunk.wubu" --val "$CORPUS" >"$WORK/shrink_eval.log" 2>&1; then
+  pass "shrunk .wubu reloads cleanly"
+else
+  cat "$WORK/shrink_eval.log" >&2
+  fail "shrunk .wubu reload failed"
+fi
+
 echo "=== WuBu CLI Integration Summary: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]

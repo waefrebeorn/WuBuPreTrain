@@ -50,6 +50,36 @@ bool wubu_stop_requested(void) { return g_wubu_stop_requested != 0; }
 /* W2500-2263: Compile-time ln(2) constant for loss-to-BPC conversion */
 static const double WUBU_LN2 = 0.69314718055994530942;
 
+/* Calibrated physics-fold capture of per-layer FFN tangent inputs (xn2). */
+static float   *g_ffn_capture_buf = NULL;
+static size_t   g_ffn_capture_cap = 0u;
+static size_t   g_ffn_capture_dim = 0u;
+static uint32_t g_ffn_capture_layers = 0u;
+static size_t   g_ffn_capture_rows[WUBU_MODEL_MAX_LAYERS];
+
+void wubu_probe_begin_ffn_capture(float *buf, size_t cap_rows, size_t dim, uint32_t n_layers)
+{
+    g_ffn_capture_buf = buf;
+    g_ffn_capture_cap = cap_rows;
+    g_ffn_capture_dim = dim;
+    g_ffn_capture_layers = (n_layers > WUBU_MODEL_MAX_LAYERS) ? WUBU_MODEL_MAX_LAYERS : n_layers;
+    for (size_t i = 0u; i < WUBU_MODEL_MAX_LAYERS; i++) g_ffn_capture_rows[i] = 0u;
+}
+
+void wubu_probe_end_ffn_capture(void)
+{
+    g_ffn_capture_buf = NULL;
+    g_ffn_capture_cap = 0u;
+    g_ffn_capture_dim = 0u;
+    g_ffn_capture_layers = 0u;
+}
+
+size_t wubu_probe_ffn_capture_rows(uint32_t layer)
+{
+    if (layer >= WUBU_MODEL_MAX_LAYERS) return 0u;
+    return g_ffn_capture_rows[layer];
+}
+
 /* Model matmul hot path wired to the dispatched wubu_kernels SIMD GEMM. */
 static int wubu_model_gemm(size_t M, size_t N, size_t K,
                            const float *A, bool trans_a,
@@ -4289,6 +4319,15 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         }
 
         rmsnorm_fwd(x1_l, ln2, xn2_l, rrms2_l, TB, D);
+        if (g_ffn_capture_buf && p < g_ffn_capture_layers && g_ffn_capture_dim == D) {
+            size_t have = g_ffn_capture_rows[p];
+            size_t cap = g_ffn_capture_cap;
+            for (size_t t = 0; t < TB && have < cap; t++, have++) {
+                memcpy(g_ffn_capture_buf + ((size_t)p * cap + have) * D,
+                       xn2_l + t * D, D * sizeof(float));
+            }
+            g_ffn_capture_rows[p] = have;
+        }
         wubu_model_gemm(TB, F, D, xn2_l, false, w_gate, true, g_l,  false, &tcfg, NULL);
         wubu_model_gemm(TB, F, D, xn2_l, false, w_up,   true, up_l, false, &tcfg, NULL);
         if (m->cfg.ffn_act == 1u) {
@@ -5826,6 +5865,20 @@ double wubu_seq_last_token_loss_grad(const WuBuModel *m,
                                      effective_loops(&m->cfg),
                                      grad_accum, 0.0, out_max_ball_norm2,
                                      NULL, NULL, NULL, false, false, 0.0, true);
+}
+
+int wubu_probe_geometric_bn2(const WuBuModel *m,
+                             const uint8_t *tokens, size_t seq_len,
+                             double *out_bn2)
+{
+    if (!m || !tokens || seq_len == 0u || !out_bn2) return -1;
+    double bn2 = 0.0;
+    double loss = seq_forward_backward_impl(m, tokens, seq_len,
+                                            effective_loops(&m->cfg),
+                                            NULL, 0.0, &bn2, NULL,
+                                            NULL, NULL, false, false, 0.0);
+    *out_bn2 = bn2;
+    return isfinite(loss) ? 0 : -2;
 }
 
 int wubu_seq_logits(const WuBuModel *m,
