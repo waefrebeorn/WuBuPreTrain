@@ -13,6 +13,44 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Deterministic error codes shared by the inference primitives.  Callers
+ * outside this translation unit treat any non-zero return as failure; the
+ * distinct values make the failure mode reproducible in diagnostics. */
+enum {
+    WUBU_FLEX_OK = 0,
+    WUBU_FLEX_ERR_ARG = -1,
+    WUBU_FLEX_ERR_EMPTY = -2,
+    WUBU_FLEX_ERR_FINITE = -3,
+    WUBU_FLEX_ERR_MASKED = -4,
+    WUBU_FLEX_ERR_CAPACITY = -5,
+    WUBU_FLEX_ERR_STATE = -6,
+    WUBU_FLEX_ERR_NOMEM = -7
+};
+
+/* Smallest positive temperature accepted by the stochastic paths.  Tiny
+ * temperatures are numerically equivalent to greedy decoding and would only
+ * trigger underflow, so they are clamped to this floor. */
+static const double wubu_temperature_floor = 1.0e-6;
+
+static int wubu_finite_f64(double v)
+{
+    return isfinite(v) ? 1 : 0;
+}
+
+static int wubu_finite_f32(float v)
+{
+    return isfinite((double)v) ? 1 : 0;
+}
+
+static int wubu_size_mul_ok(size_t count, size_t elem, size_t *out)
+{
+    if (count != 0u && elem > SIZE_MAX / count) {
+        return 0;
+    }
+    *out = count * elem;
+    return 1;
+}
+
 /* ======================================================================== */
 /* 1. Deterministic RNG and probability primitives                          */
 /* ======================================================================== */
@@ -79,33 +117,66 @@ double wubu_logsumexp(const float *logits, uint32_t n)
 
 int wubu_softmax(const float *logits, uint32_t n, float temperature, float *probs)
 {
-    if (!logits || !probs || n == 0u || !(temperature > 0.0f) || !isfinite(temperature)) {
-        return -1;
+    if (!logits || !probs) {
+        return WUBU_FLEX_ERR_ARG;
     }
+    if (n == 0u) {
+        return WUBU_FLEX_ERR_EMPTY;
+    }
+    if (!(temperature > 0.0f) || !wubu_finite_f32(temperature)) {
+        return WUBU_FLEX_ERR_ARG;
+    }
+    size_t bytes = 0u;
+    if (!wubu_size_mul_ok((size_t)n, sizeof(float), &bytes)) {
+        return WUBU_FLEX_ERR_CAPACITY;
+    }
+    (void)bytes;
+
+    /* Reject all-non-finite rows deterministically and ignore isolated
+     * non-finite entries (they carry no probability mass). */
+    double temp = (double)temperature;
+    if (temp < wubu_temperature_floor) {
+        temp = wubu_temperature_floor;
+    }
+    uint32_t finite_count = 0u;
     double maxv = -INFINITY;
     for (uint32_t i = 0; i < n; i++) {
-        double v = (double)logits[i] / (double)temperature;
+        if (!wubu_finite_f32(logits[i])) {
+            continue;
+        }
+        finite_count++;
+        double v = (double)logits[i] / temp;
         if (v > maxv) {
             maxv = v;
         }
     }
-    if (!isfinite(maxv)) {
-        return -1;
+    if (finite_count == 0u || !wubu_finite_f64(maxv)) {
+        return WUBU_FLEX_ERR_FINITE;
+    }
+    if (n == 1u) {
+        probs[0] = 1.0f;
+        return WUBU_FLEX_OK;
     }
     double sum = 0.0;
     for (uint32_t i = 0; i < n; i++) {
-        double v = (double)logits[i] / (double)temperature;
-        double e = isfinite(v) ? exp(v - maxv) : 0.0;
+        double e = 0.0;
+        if (wubu_finite_f32(logits[i])) {
+            double v = (double)logits[i] / temp;
+            double d = v - maxv;
+            if (d > -745.0) {
+                e = exp(d);
+            }
+        }
         probs[i] = (float)e;
         sum += e;
     }
-    if (sum <= 0.0) {
-        return -1;
+    if (!(sum > 0.0) || !wubu_finite_f64(sum)) {
+        return WUBU_FLEX_ERR_FINITE;
     }
     for (uint32_t i = 0; i < n; i++) {
         probs[i] = (float)((double)probs[i] / sum);
     }
-    return 0;
+    return WUBU_FLEX_OK;
 }
 
 double wubu_entropy_nats(const float *probs, uint32_t n)
@@ -115,12 +186,15 @@ double wubu_entropy_nats(const float *probs, uint32_t n)
     }
     double h = 0.0;
     for (uint32_t i = 0; i < n; i++) {
+        if (!wubu_finite_f32(probs[i])) {
+            continue;
+        }
         double p = (double)probs[i];
         if (p > 0.0) {
             h -= p * log(p);
         }
     }
-    return h < 0.0 ? 0.0 : h;
+    return (h < 0.0 || !wubu_finite_f64(h)) ? 0.0 : h;
 }
 
 double wubu_entropy_bits(const float *probs, uint32_t n)
@@ -135,6 +209,9 @@ double wubu_total_variation(const float *p, const float *q, uint32_t n)
     }
     double acc = 0.0;
     for (uint32_t i = 0; i < n; i++) {
+        if (!wubu_finite_f32(p[i]) || !wubu_finite_f32(q[i])) {
+            continue;
+        }
         acc += fabs((double)p[i] - (double)q[i]);
     }
     return 0.5 * acc;
@@ -147,6 +224,9 @@ double wubu_kl_divergence(const float *p, const float *q, uint32_t n)
     }
     double acc = 0.0;
     for (uint32_t i = 0; i < n; i++) {
+        if (!wubu_finite_f32(p[i]) || !wubu_finite_f32(q[i])) {
+            continue;
+        }
         double pi = (double)p[i];
         double qi = (double)q[i];
         if (pi > 0.0) {
@@ -156,7 +236,7 @@ double wubu_kl_divergence(const float *p, const float *q, uint32_t n)
             acc += pi * log(pi / qi);
         }
     }
-    return acc < 0.0 ? 0.0 : acc;
+    return (acc < 0.0 || !wubu_finite_f64(acc)) ? 0.0 : acc;
 }
 
 int wubu_argmax(const float *values, uint32_t n, uint32_t *out)
@@ -182,37 +262,53 @@ int wubu_argmax(const float *values, uint32_t n, uint32_t *out)
 
 int wubu_sample_probs(const float *probs, uint32_t n, WuBuFlexRng *rng, uint32_t *out)
 {
-    if (!probs || !rng || !out || n == 0u) {
-        return -1;
+    if (!probs || !rng || !out) {
+        return WUBU_FLEX_ERR_ARG;
     }
+    if (n == 0u) {
+        return WUBU_FLEX_ERR_EMPTY;
+    }
+    size_t bytes = 0u;
+    if (!wubu_size_mul_ok((size_t)n, sizeof(float), &bytes)) {
+        return WUBU_FLEX_ERR_CAPACITY;
+    }
+    (void)bytes;
     double total = 0.0;
+    uint32_t last_positive = UINT32_MAX;
     for (uint32_t i = 0; i < n; i++) {
-        if (probs[i] > 0.0f) {
-            total += (double)probs[i];
+        double p = (double)probs[i];
+        if (!wubu_finite_f64(p)) {
+            continue;
+        }
+        if (p > 0.0) {
+            total += p;
+            last_positive = i;
         }
     }
-    if (!(total > 0.0)) {
-        return -1;
+    if (!(total > 0.0) || !wubu_finite_f64(total)) {
+        return WUBU_FLEX_ERR_FINITE;
+    }
+    if (last_positive == UINT32_MAX) {
+        return WUBU_FLEX_ERR_STATE;
     }
     double u = wubu_flex_rng_f64(rng) * total;
     double acc = 0.0;
-    uint32_t last = UINT32_MAX;
+    uint32_t graceful = last_positive;
     for (uint32_t i = 0; i < n; i++) {
         double p = (double)probs[i];
-        if (p > 0.0) {
-            last = i;
+        if (wubu_finite_f64(p) && p > 0.0) {
+            graceful = i;
             acc += p;
             if (u < acc) {
                 *out = i;
-                return 0;
+                return WUBU_FLEX_OK;
             }
         }
     }
-    if (last == UINT32_MAX) {
-        return -1;
-    }
-    *out = last;
-    return 0;
+    /* Floating-point rounding can leave u at the clamped tail; fall back to
+     * the last positive entry instead of failing or leaking a zero tail. */
+    *out = graceful;
+    return WUBU_FLEX_OK;
 }
 
 /* ======================================================================== */
@@ -247,9 +343,20 @@ void wubu_mirostat_init(WuBuMirostatState *st, const WuBuSamplerConfig *cfg)
     if (!st || !cfg) {
         return;
     }
-    st->tau = (double)cfg->mirostat_tau;
-    st->eta = (double)cfg->mirostat_eta;
-    st->mu = 2.0 * st->tau;
+    double tau = (double)cfg->mirostat_tau;
+    double eta = (double)cfg->mirostat_eta;
+    if (!wubu_finite_f64(tau) || tau < 0.0) {
+        tau = 0.0;
+    }
+    if (!wubu_finite_f64(eta) || eta <= 0.0) {
+        eta = 1.0;
+    }
+    st->tau = tau;
+    st->eta = eta;
+    st->mu = 2.0 * tau;
+    if (!wubu_finite_f64(st->mu)) {
+        st->mu = 0.0;
+    }
     st->steps = 0;
     st->surprise_sum = 0.0;
 }
@@ -294,7 +401,7 @@ static void wubu_apply_repetition_penalties(const WuBuSamplerConfig *cfg,
                                            const uint32_t *history, uint32_t history_len,
                                            uint32_t vocab, double *adj)
 {
-    if (!history || history_len == 0u) {
+    if (!cfg || !history || history_len == 0u || vocab == 0u) {
         return;
     }
     uint32_t *freq = (uint32_t *)calloc(vocab, sizeof(uint32_t));
@@ -306,28 +413,37 @@ static void wubu_apply_repetition_penalties(const WuBuSamplerConfig *cfg,
             freq[history[i]]++;
         }
     }
+    int use_rep = wubu_finite_f32(cfg->repetition_penalty) &&
+                  cfg->repetition_penalty > 0.0f && cfg->repetition_penalty != 1.0f;
+    int use_freq = wubu_finite_f32(cfg->frequency_penalty) && cfg->frequency_penalty != 0.0f;
+    int use_pres = wubu_finite_f32(cfg->presence_penalty) && cfg->presence_penalty != 0.0f;
     for (uint32_t i = 0; i < vocab; i++) {
         if (freq[i] == 0u) {
             continue;
         }
-        if (cfg->repetition_penalty > 0.0f && cfg->repetition_penalty != 1.0f) {
+        if (use_rep) {
             if (adj[i] > 0.0) {
                 adj[i] /= (double)cfg->repetition_penalty;
-            } else {
+            } else if (wubu_finite_f64(adj[i])) {
                 adj[i] *= (double)cfg->repetition_penalty;
             }
         }
-        if (cfg->frequency_penalty != 0.0f) {
+        if (use_freq && wubu_finite_f64(adj[i])) {
             adj[i] -= (double)cfg->frequency_penalty * (double)freq[i];
         }
-        if (cfg->presence_penalty != 0.0f) {
+        if (use_pres && wubu_finite_f64(adj[i])) {
             adj[i] -= (double)cfg->presence_penalty;
+        }
+        if (!wubu_finite_f64(adj[i])) {
+            adj[i] = -INFINITY;
         }
     }
     free(freq);
 
-    if (cfg->dry_multiplier > 0.0f && cfg->dry_allowed_length >= 1u &&
-        history_len > cfg->dry_allowed_length) {
+    int use_dry = wubu_finite_f32(cfg->dry_multiplier) && cfg->dry_multiplier > 0.0f &&
+                  wubu_finite_f32(cfg->dry_base) && cfg->dry_base > 0.0f &&
+                  cfg->dry_allowed_length >= 1u && history_len > cfg->dry_allowed_length;
+    if (use_dry) {
         double *dry = (double *)calloc(vocab, sizeof(double));
         if (!dry) {
             return;
@@ -346,6 +462,9 @@ static void wubu_apply_repetition_penalties(const WuBuSamplerConfig *cfg,
                 }
                 double pen = (double)cfg->dry_multiplier *
                              pow((double)cfg->dry_base, (double)e);
+                if (!wubu_finite_f64(pen) || pen > DBL_MAX) {
+                    pen = DBL_MAX;
+                }
                 uint32_t follower = history[p + 1u];
                 if (follower < vocab && pen > dry[follower]) {
                     dry[follower] = pen;
@@ -353,19 +472,195 @@ static void wubu_apply_repetition_penalties(const WuBuSamplerConfig *cfg,
             }
         }
         for (uint32_t i = 0; i < vocab; i++) {
-            adj[i] -= dry[i];
+            if (dry[i] > 0.0) {
+                if (wubu_finite_f64(adj[i])) {
+                    adj[i] -= dry[i];
+                } else {
+                    adj[i] = -INFINITY;
+                }
+            }
         }
         free(dry);
     }
 }
 
+/* Pure per-filter helpers: each takes the unnormalised candidate vector and
+ * deterministically zeroes the entries it rejects.  Keeping them separate
+ * makes every sampler branch independently testable and prevents one
+ * malformed configuration from corrupting the shared probability vector. */
+
+static void wubu_filter_typical(double *filt, const double *probs, uint32_t vocab,
+                                double hbits, float typical_p,
+                                WuBuTypicalIdx *tid, uint8_t *keep)
+{
+    if (!filt || !probs || !tid || !keep) {
+        return;
+    }
+    if (!wubu_finite_f32(typical_p) || !(typical_p > 0.0f) || !(typical_p < 1.0f)) {
+        return;
+    }
+    uint32_t nt = 0u;
+    double hnats = hbits * log(2.0);
+    for (uint32_t i = 0; i < vocab; i++) {
+        if (wubu_finite_f64(probs[i]) && probs[i] > 0.0) {
+            tid[nt].idx = i;
+            tid[nt].shift = fabs(-log(probs[i]) - hnats);
+            nt++;
+        }
+    }
+    if (nt == 0u) {
+        return;
+    }
+    qsort(tid, nt, sizeof(WuBuTypicalIdx), wubu_typical_idx_asc);
+    double cum = 0.0;
+    for (uint32_t k = 0; k < nt; k++) {
+        keep[tid[k].idx] = 1u;
+        cum += probs[tid[k].idx];
+        if (cum >= (double)typical_p) {
+            break;
+        }
+    }
+    for (uint32_t i = 0; i < vocab; i++) {
+        if (!keep[i]) {
+            filt[i] = 0.0;
+        }
+    }
+}
+
+static uint32_t wubu_prob_collect(const double *filt, uint32_t vocab, WuBuProbIdx *order)
+{
+    uint32_t nz = 0u;
+    for (uint32_t i = 0; i < vocab; i++) {
+        if (wubu_finite_f64(filt[i]) && filt[i] > 0.0) {
+            order[nz].p = filt[i];
+            order[nz].idx = i;
+            nz++;
+        }
+    }
+    return nz;
+}
+
+static void wubu_filter_top_k(double *filt, uint32_t vocab, uint32_t top_k,
+                              WuBuProbIdx *order)
+{
+    if (!filt || !order || top_k == 0u || top_k >= vocab) {
+        return;
+    }
+    uint32_t nz = wubu_prob_collect(filt, vocab, order);
+    if (nz <= top_k) {
+        return;
+    }
+    qsort(order, nz, sizeof(WuBuProbIdx), wubu_prob_idx_desc);
+    for (uint32_t k = top_k; k < nz; k++) {
+        filt[order[k].idx] = 0.0;
+    }
+}
+
+static void wubu_filter_top_p(double *filt, uint32_t vocab, float top_p,
+                              WuBuProbIdx *order)
+{
+    if (!filt || !order || !wubu_finite_f32(top_p) || !(top_p > 0.0f) || !(top_p < 1.0f)) {
+        return;
+    }
+    uint32_t nz = wubu_prob_collect(filt, vocab, order);
+    if (nz == 0u) {
+        return;
+    }
+    double total = 0.0;
+    for (uint32_t k = 0; k < nz; k++) {
+        total += order[k].p;
+    }
+    if (!(total > 0.0) || !wubu_finite_f64(total)) {
+        return;
+    }
+    qsort(order, nz, sizeof(WuBuProbIdx), wubu_prob_idx_desc);
+    double cum = 0.0;
+    uint32_t keep_n = 0u;
+    for (uint32_t k = 0; k < nz; k++) {
+        cum += order[k].p / total;
+        keep_n = k + 1u;
+        if (cum >= (double)top_p) {
+            break;
+        }
+    }
+    if (keep_n == 0u) {
+        keep_n = 1u;
+    }
+    for (uint32_t k = keep_n; k < nz; k++) {
+        filt[order[k].idx] = 0.0;
+    }
+}
+
+static void wubu_filter_min_p(double *filt, uint32_t vocab, float min_p)
+{
+    if (!filt || !wubu_finite_f32(min_p) || !(min_p > 0.0f)) {
+        return;
+    }
+    double maxp = 0.0;
+    for (uint32_t i = 0; i < vocab; i++) {
+        if (wubu_finite_f64(filt[i]) && filt[i] > maxp) {
+            maxp = filt[i];
+        }
+    }
+    if (!(maxp > 0.0)) {
+        return;
+    }
+    double th = (double)min_p * maxp;
+    for (uint32_t i = 0; i < vocab; i++) {
+        if (filt[i] < th) {
+            filt[i] = 0.0;
+        }
+    }
+}
+
+static int wubu_filter_sample(const double *filt, uint32_t vocab, WuBuFlexRng *rng,
+                              uint32_t *out_token, uint32_t *out_candidates)
+{
+    double fsum = 0.0;
+    uint32_t kept = 0u;
+    uint32_t last_positive = UINT32_MAX;
+    for (uint32_t i = 0; i < vocab; i++) {
+        if (wubu_finite_f64(filt[i]) && filt[i] > 0.0) {
+            fsum += filt[i];
+            kept++;
+            last_positive = i;
+        }
+    }
+    if (kept == 0u || !(fsum > 0.0) || !wubu_finite_f64(fsum)) {
+        return WUBU_FLEX_ERR_FINITE;
+    }
+    double u = wubu_flex_rng_f64(rng) * fsum;
+    double acc = 0.0;
+    uint32_t graceful = last_positive;
+    for (uint32_t i = 0; i < vocab; i++) {
+        if (wubu_finite_f64(filt[i]) && filt[i] > 0.0) {
+            graceful = i;
+            acc += filt[i];
+            if (u < acc) {
+                *out_token = i;
+                *out_candidates = kept;
+                return WUBU_FLEX_OK;
+            }
+        }
+    }
+    *out_token = graceful;
+    *out_candidates = kept;
+    return WUBU_FLEX_OK;
+}
+
 static double wubu_clamp_mu(double mu, const WuBuSamplerConfig *cfg)
 {
+    if (!wubu_finite_f64(mu)) {
+        return 0.0;
+    }
     if (mu < 0.0) {
         mu = 0.0;
     }
     double hi = (double)cfg->mirostat_max_surprise;
-    if (hi > 0.0 && mu > hi) {
+    if (!wubu_finite_f64(hi) || hi <= 0.0) {
+        return mu;
+    }
+    if (mu > hi) {
         mu = hi;
     }
     return mu;
@@ -379,62 +674,86 @@ int wubu_sample_logits(const float *logits, uint32_t vocab,
                        const uint8_t *token_mask,
                        uint32_t *out_token, WuBuSampleInfo *info)
 {
-    if (!logits || !cfg || !rng || !out_token || vocab == 0u) {
-        return -1;
+    if (!logits || !cfg || !rng || !out_token) {
+        return WUBU_FLEX_ERR_ARG;
+    }
+    if (vocab == 0u) {
+        return WUBU_FLEX_ERR_EMPTY;
+    }
+    size_t row_bytes = 0u;
+    if (!wubu_size_mul_ok((size_t)vocab, sizeof(double), &row_bytes)) {
+        return WUBU_FLEX_ERR_CAPACITY;
     }
 
-    double *adj = (double *)malloc((size_t)vocab * sizeof(double));
-    double *probs = (double *)malloc((size_t)vocab * sizeof(double));
+    double *adj = (double *)malloc(row_bytes);
+    double *probs = (double *)malloc(row_bytes);
     if (!adj || !probs) {
         free(adj);
         free(probs);
-        return -1;
+        return WUBU_FLEX_ERR_NOMEM;
     }
 
     uint32_t allowed_count = 0u;
+    uint32_t masked_count = 0u;
     for (uint32_t i = 0; i < vocab; i++) {
-        if (token_mask && token_mask[i] == 0u) {
+        int masked = token_mask && token_mask[i] == 0u;
+        if (masked) {
+            masked_count++;
             adj[i] = -INFINITY;
-        } else {
+            continue;
+        }
+        if (wubu_finite_f32(logits[i])) {
             adj[i] = (double)logits[i];
-            if (isfinite(adj[i])) {
-                allowed_count++;
-            }
+            allowed_count++;
+        } else {
+            adj[i] = -INFINITY;
         }
     }
     if (allowed_count == 0u) {
+        int rc = (masked_count == vocab) ? WUBU_FLEX_ERR_MASKED : WUBU_FLEX_ERR_FINITE;
         free(adj);
         free(probs);
-        return -1;
+        return rc;
     }
 
     wubu_apply_repetition_penalties(cfg, history, history_len, vocab, adj);
 
-    double temp = (double)cfg->temperature;
-    if (!(temp > 0.0) || !isfinite(temp)) {
+    double temp = wubu_finite_f32(cfg->temperature) ? (double)cfg->temperature : 0.0;
+    int force_greedy = (cfg->kind == WUBU_SAMPLE_GREEDY) || !(temp > 0.0);
+    if (!force_greedy && temp < wubu_temperature_floor) {
+        temp = wubu_temperature_floor;
+    }
+    if (force_greedy) {
         temp = 1.0;
     }
+
     double maxv = -INFINITY;
     for (uint32_t i = 0; i < vocab; i++) {
-        if (isfinite(adj[i]) && adj[i] > maxv) {
+        if (wubu_finite_f64(adj[i]) && adj[i] > maxv) {
             maxv = adj[i];
         }
     }
-    if (!isfinite(maxv)) {
+    if (!wubu_finite_f64(maxv)) {
         free(adj);
         free(probs);
-        return -1;
+        return WUBU_FLEX_ERR_FINITE;
     }
     double sum = 0.0;
     for (uint32_t i = 0; i < vocab; i++) {
-        double e = isfinite(adj[i]) ? exp((adj[i] - maxv) / temp) : 0.0;
+        double e = 0.0;
+        if (wubu_finite_f64(adj[i])) {
+            double d = (adj[i] - maxv) / temp;
+            if (d > -745.0) {
+                e = exp(d);
+            }
+        }
         probs[i] = e;
         sum += e;
     }
-    if (!(sum > 0.0)) {
+    if (!(sum > 0.0) || !wubu_finite_f64(sum)) {
         free(adj);
         free(probs);
-        return -1;
+        return WUBU_FLEX_ERR_FINITE;
     }
     for (uint32_t i = 0; i < vocab; i++) {
         probs[i] /= sum;
@@ -446,26 +765,26 @@ int wubu_sample_logits(const float *logits, uint32_t vocab,
             hbits -= probs[i] * log2(probs[i]);
         }
     }
-    if (hbits < 0.0) {
+    if (hbits < 0.0 || !wubu_finite_f64(hbits)) {
         hbits = 0.0;
     }
 
     uint32_t chosen = 0u;
     uint32_t candidates = allowed_count;
-    int sampled = 0;
-
-    int force_greedy = (cfg->kind == WUBU_SAMPLE_GREEDY) || !(cfg->temperature > 0.0f);
+    int rc = WUBU_FLEX_OK;
 
     if (force_greedy) {
         double bestv = -INFINITY;
         for (uint32_t i = 0; i < vocab; i++) {
-            if (isfinite(adj[i]) && adj[i] > bestv) {
+            if (wubu_finite_f64(adj[i]) && adj[i] > bestv) {
                 bestv = adj[i];
                 chosen = i;
             }
         }
+        if (!wubu_finite_f64(bestv)) {
+            rc = WUBU_FLEX_ERR_FINITE;
+        }
         candidates = 1u;
-        sampled = 0;
     } else if (cfg->kind == WUBU_SAMPLE_MIROSTAT) {
         WuBuMirostatState local;
         WuBuMirostatState *st = mirostat;
@@ -473,7 +792,14 @@ int wubu_sample_logits(const float *logits, uint32_t vocab,
             wubu_mirostat_init(&local, cfg);
             st = &local;
         }
+        if (!wubu_finite_f64(st->mu) || !wubu_finite_f64(st->eta) ||
+            !wubu_finite_f64(st->tau) || !(st->eta > 0.0) || !(st->tau >= 0.0)) {
+            wubu_mirostat_init(st, cfg);
+        }
         double threshold = pow(2.0, -st->mu);
+        if (!wubu_finite_f64(threshold) || threshold < 0.0) {
+            threshold = 0.0;
+        }
         double kept_sum = 0.0;
         uint32_t kept = 0u;
         for (uint32_t i = 0; i < vocab; i++) {
@@ -484,7 +810,7 @@ int wubu_sample_logits(const float *logits, uint32_t vocab,
         }
         if (kept == 0u || !(kept_sum > 0.0)) {
             uint32_t am = 0u;
-            if (wubu_argmax(logits, vocab, &am) != 0) {
+            if (wubu_argmax(logits, vocab, &am) != 0 || !wubu_finite_f32(logits[am])) {
                 am = 0u;
             }
             chosen = am;
@@ -493,9 +819,11 @@ int wubu_sample_logits(const float *logits, uint32_t vocab,
             double u = wubu_flex_rng_f64(rng) * kept_sum;
             double acc = 0.0;
             int found = 0;
+            uint32_t graceful = UINT32_MAX;
             for (uint32_t i = 0; i < vocab; i++) {
                 if (probs[i] >= threshold) {
                     acc += probs[i];
+                    graceful = i;
                     chosen = i;
                     if (u < acc) {
                         found = 1;
@@ -504,12 +832,7 @@ int wubu_sample_logits(const float *logits, uint32_t vocab,
                 }
             }
             if (!found) {
-                for (uint32_t i = vocab; i > 0u; i--) {
-                    if (probs[i - 1u] >= threshold) {
-                        chosen = i - 1u;
-                        break;
-                    }
-                }
+                chosen = (graceful != UINT32_MAX) ? graceful : 0u;
             }
             candidates = kept;
         }
@@ -518,162 +841,72 @@ int wubu_sample_logits(const float *logits, uint32_t vocab,
         st->mu = wubu_clamp_mu(st->mu - st->eta * (surprise - st->tau), cfg);
         st->steps++;
         st->surprise_sum += surprise;
-        sampled = 1;
+        if (!wubu_finite_f64(st->surprise_sum)) {
+            st->surprise_sum = 0.0;
+        }
     } else {
-        double *filt = (double *)malloc((size_t)vocab * sizeof(double));
+        double *filt = (double *)malloc(row_bytes);
         WuBuProbIdx *order = (WuBuProbIdx *)malloc((size_t)vocab * sizeof(WuBuProbIdx));
+        WuBuTypicalIdx *tid = NULL;
+        uint8_t *keep = NULL;
         if (!filt || !order) {
             free(filt);
             free(order);
             free(adj);
             free(probs);
-            return -1;
+            return WUBU_FLEX_ERR_NOMEM;
         }
         for (uint32_t i = 0; i < vocab; i++) {
             filt[i] = probs[i];
         }
 
-        if (cfg->typical_p < 1.0f && cfg->typical_p > 0.0f) {
-            WuBuTypicalIdx *tid = (WuBuTypicalIdx *)malloc((size_t)vocab * sizeof(WuBuTypicalIdx));
-            if (tid) {
-                uint32_t nt = 0u;
-                double hnats = hbits * log(2.0);
-                for (uint32_t i = 0; i < vocab; i++) {
-                    if (probs[i] > 0.0) {
-                        tid[nt].idx = i;
-                        tid[nt].shift = fabs(-log(probs[i]) - hnats);
-                        nt++;
-                    }
-                }
-                qsort(tid, nt, sizeof(WuBuTypicalIdx), wubu_typical_idx_asc);
-                uint8_t *keep = (uint8_t *)calloc(vocab, sizeof(uint8_t));
-                if (keep) {
-                    double cum = 0.0;
-                    for (uint32_t k = 0; k < nt; k++) {
-                        keep[tid[k].idx] = 1u;
-                        cum += probs[tid[k].idx];
-                        if (cum >= (double)cfg->typical_p) {
-                            break;
-                        }
-                    }
-                    for (uint32_t i = 0; i < vocab; i++) {
-                        if (!keep[i]) {
-                            filt[i] = 0.0;
-                        }
-                    }
-                    free(keep);
-                }
+        if (wubu_finite_f32(cfg->typical_p) && cfg->typical_p < 1.0f && cfg->typical_p > 0.0f) {
+            tid = (WuBuTypicalIdx *)malloc((size_t)vocab * sizeof(WuBuTypicalIdx));
+            keep = (uint8_t *)calloc(vocab, sizeof(uint8_t));
+            if (!tid || !keep) {
                 free(tid);
+                free(keep);
+                free(filt);
+                free(order);
+                free(adj);
+                free(probs);
+                return WUBU_FLEX_ERR_NOMEM;
             }
+            wubu_filter_typical(filt, probs, vocab, hbits, cfg->typical_p, tid, keep);
+            free(tid);
+            free(keep);
         }
+        wubu_filter_top_k(filt, vocab, cfg->top_k, order);
+        wubu_filter_top_p(filt, vocab, cfg->top_p, order);
+        wubu_filter_min_p(filt, vocab, cfg->min_p);
 
-        if (cfg->top_k > 0u && cfg->top_k < vocab) {
-            uint32_t nz = 0u;
-            for (uint32_t i = 0; i < vocab; i++) {
-                if (filt[i] > 0.0) {
-                    order[nz].p = filt[i];
-                    order[nz].idx = i;
-                    nz++;
-                }
-            }
-            qsort(order, nz, sizeof(WuBuProbIdx), wubu_prob_idx_desc);
-            for (uint32_t k = cfg->top_k; k < nz; k++) {
-                filt[order[k].idx] = 0.0;
-            }
-        }
-
-        if (cfg->top_p < 1.0f && cfg->top_p > 0.0f) {
-            uint32_t nz = 0u;
-            for (uint32_t i = 0; i < vocab; i++) {
-                if (filt[i] > 0.0) {
-                    order[nz].p = filt[i];
-                    order[nz].idx = i;
-                    nz++;
-                }
-            }
-            qsort(order, nz, sizeof(WuBuProbIdx), wubu_prob_idx_desc);
-            double total = 0.0;
-            for (uint32_t k = 0; k < nz; k++) {
-                total += order[k].p;
-            }
-            if (total > 0.0) {
-                double cum = 0.0;
-                uint32_t keep_n = 0u;
-                for (uint32_t k = 0; k < nz; k++) {
-                    cum += order[k].p / total;
-                    keep_n = k + 1u;
-                    if (cum >= (double)cfg->top_p) {
-                        break;
-                    }
-                }
-                if (keep_n == 0u) {
-                    keep_n = 1u;
-                }
-                for (uint32_t k = keep_n; k < nz; k++) {
-                    filt[order[k].idx] = 0.0;
-                }
-            }
-        }
-
-        if (cfg->min_p > 0.0f) {
-            double maxp = 0.0;
-            for (uint32_t i = 0; i < vocab; i++) {
-                if (filt[i] > maxp) {
-                    maxp = filt[i];
-                }
-            }
-            double th = (double)cfg->min_p * maxp;
-            for (uint32_t i = 0; i < vocab; i++) {
-                if (filt[i] < th) {
-                    filt[i] = 0.0;
-                }
-            }
-        }
-
-        double fsum = 0.0;
-        uint32_t kept = 0u;
-        for (uint32_t i = 0; i < vocab; i++) {
-            if (filt[i] > 0.0) {
-                fsum += filt[i];
-                kept++;
-            }
-        }
-        if (kept == 0u || !(fsum > 0.0)) {
+        uint32_t kept_candidates = 0u;
+        int sres = wubu_filter_sample(filt, vocab, rng, &chosen, &kept_candidates);
+        if (sres != WUBU_FLEX_OK) {
+            /* Degenerate filter saturation: fall back to the finite-mode
+             * argmax so the caller never receives a non-finite token. */
             double bestv = -INFINITY;
             for (uint32_t i = 0; i < vocab; i++) {
-                if (isfinite(adj[i]) && adj[i] > bestv) {
+                if (wubu_finite_f64(adj[i]) && adj[i] > bestv) {
                     bestv = adj[i];
                     chosen = i;
                 }
             }
+            if (!wubu_finite_f64(bestv)) {
+                rc = WUBU_FLEX_ERR_FINITE;
+            }
             candidates = 1u;
         } else {
-            double u = wubu_flex_rng_f64(rng) * fsum;
-            double acc = 0.0;
-            int found = 0;
-            for (uint32_t i = 0; i < vocab; i++) {
-                if (filt[i] > 0.0) {
-                    acc += filt[i];
-                    chosen = i;
-                    if (u < acc) {
-                        found = 1;
-                        break;
-                    }
-                }
-            }
-            if (!found) {
-                for (uint32_t i = vocab; i > 0u; i--) {
-                    if (filt[i - 1u] > 0.0) {
-                        chosen = i - 1u;
-                        break;
-                    }
-                }
-            }
-            candidates = kept;
+            candidates = kept_candidates;
         }
         free(filt);
         free(order);
-        sampled = 1;
+    }
+
+    if (rc != WUBU_FLEX_OK) {
+        free(adj);
+        free(probs);
+        return rc;
     }
 
     double pch = probs[chosen];
@@ -688,11 +921,10 @@ int wubu_sample_logits(const float *logits, uint32_t vocab,
         info->surprise_bits = (float)surprise;
         info->greedy = (uint8_t)(force_greedy ? 1u : 0u);
     }
-    (void)sampled;
 
     free(adj);
     free(probs);
-    return 0;
+    return WUBU_FLEX_OK;
 }
 
 /* ======================================================================== */
@@ -715,16 +947,30 @@ void wubu_cfg_grammar_init(WuBuCfgGrammar *g, uint32_t vocab, uint32_t n_states,
     g->state = start_state;
 }
 
+static int wubu_cfg_table_ok(const WuBuCfgGrammar *g)
+{
+    if (!g || !g->allowed || g->n_states == 0u || g->vocab == 0u ||
+        g->state >= g->n_states) {
+        return 0;
+    }
+    size_t cells = 0u;
+    return wubu_size_mul_ok((size_t)g->n_states, (size_t)g->vocab, &cells);
+}
+
 uint32_t wubu_cfg_grammar_mask(const WuBuCfgGrammar *g, uint8_t *mask_out)
 {
-    if (!g || !mask_out || !g->allowed || g->n_states == 0u || g->state >= g->n_states) {
+    if (!mask_out) {
         return 0u;
     }
-    const uint8_t *row = g->allowed + (size_t)g->state * (size_t)g->vocab;
+    if (!wubu_cfg_table_ok(g)) {
+        return 0u;
+    }
+    size_t offset = (size_t)g->state * (size_t)g->vocab;
+    const uint8_t *row = g->allowed + offset;
     uint32_t count = 0u;
     for (uint32_t i = 0; i < g->vocab; i++) {
-        mask_out[i] = row[i];
-        if (row[i] != 0u) {
+        mask_out[i] = row[i] != 0u ? 1u : 0u;
+        if (mask_out[i] != 0u) {
             count++;
         }
     }
@@ -733,17 +979,22 @@ uint32_t wubu_cfg_grammar_mask(const WuBuCfgGrammar *g, uint8_t *mask_out)
 
 int wubu_cfg_grammar_accept(WuBuCfgGrammar *g, uint32_t token)
 {
-    if (!g || !g->allowed || !g->next_state || g->n_states == 0u ||
-        g->state >= g->n_states || token >= g->vocab) {
-        return -1;
+    if (!g || !g->next_state || token >= g->vocab) {
+        return WUBU_FLEX_ERR_ARG;
+    }
+    if (!wubu_cfg_table_ok(g)) {
+        return WUBU_FLEX_ERR_STATE;
     }
     size_t offset = (size_t)g->state * (size_t)g->vocab + (size_t)token;
+    if (g->allowed[offset] == 0u) {
+        return WUBU_FLEX_ERR_MASKED;
+    }
     uint32_t next = g->next_state[offset];
     if (next == UINT32_MAX || next >= g->n_states) {
-        return -1;
+        return WUBU_FLEX_ERR_STATE;
     }
     g->state = next;
-    return 0;
+    return WUBU_FLEX_OK;
 }
 
 enum {
@@ -800,10 +1051,12 @@ static const char *wubu_json_literal_text(uint8_t id)
 
 static void wubu_json_value_complete(WuBuJsonGrammar *g)
 {
-    if (g->depth == 0u) {
+    if (g->depth == 0u || !g->containers || g->depth > g->max_depth) {
         g->finished = 1u;
         g->phase = WUBU_JSON_PH_DONE;
-    } else if (g->containers[g->depth - 1u] == 0u) {
+        return;
+    }
+    if (g->containers[g->depth - 1u] == 0u) {
         g->phase = WUBU_JSON_PH_OBJ_COMMA_END;
     } else {
         g->phase = WUBU_JSON_PH_ARR_COMMA_END;
@@ -812,7 +1065,7 @@ static void wubu_json_value_complete(WuBuJsonGrammar *g)
 
 static int wubu_json_container_term_allowed(const WuBuJsonGrammar *g, uint8_t c)
 {
-    if (g->depth == 0u) {
+    if (g->depth == 0u || !g->containers || g->depth > g->max_depth) {
         return 0;
     }
     uint8_t cont = g->containers[g->depth - 1u];
@@ -874,7 +1127,7 @@ static int wubu_json_simple_escape(uint8_t c)
 
 static int wubu_json_byte_allowed(const WuBuJsonGrammar *g, uint8_t c)
 {
-    if (g->finished) {
+    if (!g || !g->containers || g->finished || g->depth > g->max_depth) {
         return 0;
     }
     switch (g->phase) {
@@ -888,27 +1141,30 @@ static int wubu_json_byte_allowed(const WuBuJsonGrammar *g, uint8_t c)
         }
         return wubu_json_is_digit(c);
     case WUBU_JSON_PH_FIRST_OBJ:
-        return c == '"' || c == '}';
+        return g->depth > 0u && (c == '"' || c == '}');
     case WUBU_JSON_PH_FIRST_ARR:
+        if (g->depth == 0u) {
+            return 0;
+        }
         if (c == ']' || c == '{' || c == '[' || c == '"' || c == '-' ||
             c == 't' || c == 'f' || c == 'n') {
             return 1;
         }
         return wubu_json_is_digit(c);
     case WUBU_JSON_PH_OBJ_KEY:
-        return c == '"';
+        return g->depth > 0u && c == '"';
     case WUBU_JSON_PH_COLON:
-        return c == ':';
+        return g->depth > 0u && c == ':';
     case WUBU_JSON_PH_OBJ_COMMA_END:
-        return c == ',' || c == '}';
+        return g->depth > 0u && (c == ',' || c == '}');
     case WUBU_JSON_PH_ARR_COMMA_END:
-        return c == ',' || c == ']';
+        return g->depth > 0u && (c == ',' || c == ']');
     case WUBU_JSON_PH_STRING:
         return wubu_json_byte_allowed_in_string(c) || c == '\\' || c == '"';
     case WUBU_JSON_PH_ESCAPE:
         return wubu_json_simple_escape(c);
     case WUBU_JSON_PH_UNICODE:
-        return wubu_json_is_hex(c);
+        return g->unicode_left > 0u && wubu_json_is_hex(c);
     case WUBU_JSON_PH_NUMBER: {
         int term_ok = wubu_json_container_term_allowed(g, c);
         switch (g->number_state) {
@@ -934,6 +1190,9 @@ static int wubu_json_byte_allowed(const WuBuJsonGrammar *g, uint8_t c)
     }
     case WUBU_JSON_PH_LITERAL: {
         const char *txt = wubu_json_literal_text(g->literal_id);
+        if (g->literal_pos > 4u) {
+            return 0;
+        }
         return (uint8_t)txt[g->literal_pos] == c;
     }
     default:
@@ -941,22 +1200,68 @@ static int wubu_json_byte_allowed(const WuBuJsonGrammar *g, uint8_t c)
     }
 }
 
+typedef struct {
+    const WuBuJsonGrammar *owner;
+    uint64_t signature;
+    uint32_t count;
+    uint8_t mask[256];
+    int valid;
+} WuBuJsonMaskCache;
+
+static _Thread_local WuBuJsonMaskCache wubu_json_mask_cache;
+
+static uint64_t wubu_json_state_signature(const WuBuJsonGrammar *g)
+{
+    uint64_t h = 1469598103934665603ULL;
+    uint32_t scalars[12] = {
+        g->vocab, g->max_depth, g->depth, g->phase,
+        g->string_is_key, g->escape, g->unicode_left, g->number_state,
+        g->literal_id, g->literal_pos, g->started, g->finished
+    };
+    for (uint32_t i = 0; i < 12u; i++) {
+        h ^= (uint64_t)scalars[i];
+        h *= 1099511628211ULL;
+    }
+    uint32_t n = g->depth < g->max_depth ? g->depth : g->max_depth;
+    for (uint32_t i = 0; i < n; i++) {
+        h ^= (uint64_t)g->containers[i] + 0x9E3779B97F4A7C15ULL;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
 int wubu_json_grammar_mask(const WuBuJsonGrammar *g, uint8_t *mask_out)
 {
-    if (!g || !mask_out || !g->containers || g->vocab == 0u) {
+    if (!mask_out) {
         return 0;
     }
-    for (uint32_t i = 0; i < g->vocab; i++) {
-        mask_out[i] = 0u;
+    if (!g || !g->containers || g->vocab == 0u || g->depth > g->max_depth) {
+        return 0;
     }
-    uint32_t count = 0u;
     uint32_t limit = g->vocab < 256u ? g->vocab : 256u;
+    uint64_t sig = wubu_json_state_signature(g);
+    if (wubu_json_mask_cache.valid && wubu_json_mask_cache.owner == g &&
+        wubu_json_mask_cache.signature == sig) {
+        memset(mask_out, 0, (size_t)g->vocab);
+        memcpy(mask_out, wubu_json_mask_cache.mask, (size_t)limit);
+        return (int)wubu_json_mask_cache.count;
+    }
+    uint8_t local[256];
+    memset(local, 0, sizeof(local));
+    uint32_t count = 0u;
     for (uint32_t c = 0; c < limit; c++) {
         if (wubu_json_byte_allowed(g, (uint8_t)c)) {
-            mask_out[c] = 1u;
+            local[c] = 1u;
             count++;
         }
     }
+    wubu_json_mask_cache.owner = g;
+    wubu_json_mask_cache.signature = sig;
+    wubu_json_mask_cache.count = count;
+    memcpy(wubu_json_mask_cache.mask, local, sizeof(local));
+    wubu_json_mask_cache.valid = 1;
+    memset(mask_out, 0, (size_t)g->vocab);
+    memcpy(mask_out, local, (size_t)limit);
     return (int)count;
 }
 
@@ -1058,37 +1363,38 @@ static int wubu_json_accept_number(WuBuJsonGrammar *g, uint8_t c)
 
 int wubu_json_grammar_accept(WuBuJsonGrammar *g, uint32_t token)
 {
-    if (!g || !g->containers || token > 255u || g->finished) {
-        return -1;
+    if (!g || !g->containers || token > 255u || g->finished ||
+        g->depth > g->max_depth) {
+        return WUBU_FLEX_ERR_ARG;
     }
     uint8_t c = (uint8_t)token;
     if (!wubu_json_byte_allowed(g, c)) {
-        return -1;
+        return WUBU_FLEX_ERR_MASKED;
     }
     switch (g->phase) {
     case WUBU_JSON_PH_VALUE:
         g->started = 1u;
         if (c == '{') {
             if (g->depth >= g->max_depth) {
-                return -1;
+                return WUBU_FLEX_ERR_CAPACITY;
             }
             g->containers[g->depth++] = 0u;
             g->phase = WUBU_JSON_PH_FIRST_OBJ;
-            return 0;
+            return WUBU_FLEX_OK;
         }
         if (c == '[') {
             if (g->depth >= g->max_depth) {
-                return -1;
+                return WUBU_FLEX_ERR_CAPACITY;
             }
             g->containers[g->depth++] = 1u;
             g->phase = WUBU_JSON_PH_FIRST_ARR;
-            return 0;
+            return WUBU_FLEX_OK;
         }
         if (c == '"') {
             g->string_is_key = 0u;
             g->escape = 0u;
             g->phase = WUBU_JSON_PH_STRING;
-            return 0;
+            return WUBU_FLEX_OK;
         }
         if (c == '-' || wubu_json_is_digit(c)) {
             g->number_state = (c == '-') ? WUBU_JSON_NUM_AFTER_MINUS
@@ -1098,27 +1404,33 @@ int wubu_json_grammar_accept(WuBuJsonGrammar *g, uint32_t token)
                 g->finished = 1u;
                 g->phase = WUBU_JSON_PH_DONE;
             }
-            return 0;
+            return WUBU_FLEX_OK;
         }
         g->literal_id = (c == 't') ? 0u : (c == 'f' ? 1u : 2u);
         g->literal_pos = 1u;
         g->phase = WUBU_JSON_PH_LITERAL;
-        return 0;
+        return WUBU_FLEX_OK;
     case WUBU_JSON_PH_FIRST_OBJ:
         if (c == '}') {
+            if (g->depth == 0u) {
+                return WUBU_FLEX_ERR_STATE;
+            }
             g->depth--;
             wubu_json_value_complete(g);
-            return 0;
+            return WUBU_FLEX_OK;
         }
         g->string_is_key = 1u;
         g->escape = 0u;
         g->phase = WUBU_JSON_PH_STRING;
-        return 0;
+        return WUBU_FLEX_OK;
     case WUBU_JSON_PH_FIRST_ARR:
         if (c == ']') {
+            if (g->depth == 0u) {
+                return WUBU_FLEX_ERR_STATE;
+            }
             g->depth--;
             wubu_json_value_complete(g);
-            return 0;
+            return WUBU_FLEX_OK;
         }
         g->phase = WUBU_JSON_PH_VALUE;
         /* Fall through: re-dispatch the value starter via recursive call. */
@@ -1127,26 +1439,32 @@ int wubu_json_grammar_accept(WuBuJsonGrammar *g, uint32_t token)
         g->string_is_key = 1u;
         g->escape = 0u;
         g->phase = WUBU_JSON_PH_STRING;
-        return 0;
+        return WUBU_FLEX_OK;
     case WUBU_JSON_PH_COLON:
         g->phase = WUBU_JSON_PH_VALUE;
-        return 0;
+        return WUBU_FLEX_OK;
     case WUBU_JSON_PH_OBJ_COMMA_END:
         if (c == ',') {
             g->phase = WUBU_JSON_PH_OBJ_KEY;
         } else {
+            if (g->depth == 0u) {
+                return WUBU_FLEX_ERR_STATE;
+            }
             g->depth--;
             wubu_json_value_complete(g);
         }
-        return 0;
+        return WUBU_FLEX_OK;
     case WUBU_JSON_PH_ARR_COMMA_END:
         if (c == ',') {
             g->phase = WUBU_JSON_PH_VALUE;
         } else {
+            if (g->depth == 0u) {
+                return WUBU_FLEX_ERR_STATE;
+            }
             g->depth--;
             wubu_json_value_complete(g);
         }
-        return 0;
+        return WUBU_FLEX_OK;
     case WUBU_JSON_PH_STRING:
         if (c == '"') {
             if (g->string_is_key) {
@@ -1155,39 +1473,46 @@ int wubu_json_grammar_accept(WuBuJsonGrammar *g, uint32_t token)
             } else {
                 wubu_json_value_complete(g);
             }
-            return 0;
+            return WUBU_FLEX_OK;
         }
         if (c == '\\') {
             g->escape = 1u;
             g->phase = WUBU_JSON_PH_ESCAPE;
         }
-        return 0;
+        return WUBU_FLEX_OK;
     case WUBU_JSON_PH_ESCAPE:
         if (c == 'u') {
             g->unicode_left = 4u;
             g->phase = WUBU_JSON_PH_UNICODE;
         } else {
+            g->escape = 0u;
             g->phase = WUBU_JSON_PH_STRING;
         }
-        return 0;
+        return WUBU_FLEX_OK;
     case WUBU_JSON_PH_UNICODE:
+        if (g->unicode_left == 0u) {
+            return WUBU_FLEX_ERR_STATE;
+        }
         g->unicode_left--;
         if (g->unicode_left == 0u) {
             g->phase = WUBU_JSON_PH_STRING;
         }
-        return 0;
+        return WUBU_FLEX_OK;
     case WUBU_JSON_PH_NUMBER:
         return wubu_json_accept_number(g, c);
     case WUBU_JSON_PH_LITERAL: {
         const char *txt = wubu_json_literal_text(g->literal_id);
+        if (g->literal_pos >= 5u) {
+            return WUBU_FLEX_ERR_STATE;
+        }
         g->literal_pos++;
         if (txt[g->literal_pos] == '\0') {
             wubu_json_value_complete(g);
         }
-        return 0;
+        return WUBU_FLEX_OK;
     }
     default:
-        return -1;
+        return WUBU_FLEX_ERR_STATE;
     }
 }
 
@@ -1195,17 +1520,51 @@ int wubu_json_grammar_accept(WuBuJsonGrammar *g, uint32_t token)
 /* 4. Speculative / MTP parallel draft-verify decoding                      */
 /* ======================================================================== */
 
+static int wubu_spec_row_stats(const float *row, uint32_t vocab,
+                               double *out_mass, double *out_entropy_bits)
+{
+    if (!row || vocab == 0u) {
+        return 0;
+    }
+    double mass = 0.0;
+    for (uint32_t i = 0; i < vocab; i++) {
+        double v = (double)row[i];
+        if (!wubu_finite_f64(v) || v < 0.0) {
+            return 0;
+        }
+        mass += v;
+    }
+    if (!(mass > 0.0) || !wubu_finite_f64(mass)) {
+        return 0;
+    }
+    double h = 0.0;
+    for (uint32_t i = 0; i < vocab; i++) {
+        double v = (double)row[i];
+        if (v > 0.0) {
+            double p = v / mass;
+            h -= p * log2(p);
+        }
+    }
+    if (out_mass) {
+        *out_mass = mass;
+    }
+    if (out_entropy_bits) {
+        *out_entropy_bits = (h > 0.0 && wubu_finite_f64(h)) ? h : 0.0;
+    }
+    return 1;
+}
+
 static int wubu_sample_residual(const float *p, const float *q, uint32_t vocab,
                                 WuBuFlexRng *rng, uint32_t *out)
 {
     double total = 0.0;
     for (uint32_t i = 0; i < vocab; i++) {
         double d = (double)p[i] - (double)q[i];
-        if (d > 0.0) {
+        if (wubu_finite_f64(d) && d > 0.0) {
             total += d;
         }
     }
-    if (!(total > 0.0)) {
+    if (!(total > 0.0) || !wubu_finite_f64(total)) {
         return wubu_sample_probs(p, vocab, rng, out);
     }
     double u = wubu_flex_rng_f64(rng) * total;
@@ -1213,20 +1572,39 @@ static int wubu_sample_residual(const float *p, const float *q, uint32_t vocab,
     uint32_t last = UINT32_MAX;
     for (uint32_t i = 0; i < vocab; i++) {
         double d = (double)p[i] - (double)q[i];
-        if (d > 0.0) {
+        if (wubu_finite_f64(d) && d > 0.0) {
             last = i;
             acc += d;
             if (u < acc) {
                 *out = i;
-                return 0;
+                return WUBU_FLEX_OK;
             }
         }
     }
     if (last == UINT32_MAX) {
-        return -1;
+        return WUBU_FLEX_ERR_FINITE;
     }
     *out = last;
-    return 0;
+    return WUBU_FLEX_OK;
+}
+
+static int wubu_spec_row_ok(const float *row, uint32_t vocab)
+{
+    return wubu_spec_row_stats(row, vocab, NULL, NULL);
+}
+
+static void wubu_spec_stats_commit(WuBuSpecStats *stats, uint32_t emitted)
+{
+    if (!stats) {
+        return;
+    }
+    stats->target_calls++;
+    stats->emitted_tokens += emitted;
+    uint64_t total = stats->accepted + stats->rejected;
+    stats->acceptance_rate = total > 0u
+        ? (double)stats->accepted / (double)total : 0.0;
+    stats->speedup = stats->target_calls > 0u
+        ? (double)stats->emitted_tokens / (double)stats->target_calls : 0.0;
 }
 
 int wubu_speculative_verify(const float *draft_probs,
@@ -1239,22 +1617,66 @@ int wubu_speculative_verify(const float *draft_probs,
                             uint32_t *out_count,
                             WuBuSpecStats *stats)
 {
-    if (!draft_probs || !target_probs || !rng || !out_tokens || !out_count ||
-        n_draft == 0u || vocab == 0u || out_cap < n_draft + 1u) {
-        return -1;
+    if (!draft_probs || !target_probs || !rng || !out_tokens || !out_count) {
+        return WUBU_FLEX_ERR_ARG;
     }
+    if (n_draft == 0u || vocab == 0u) {
+        return WUBU_FLEX_ERR_EMPTY;
+    }
+    if (n_draft == UINT32_MAX || out_cap < n_draft + 1u) {
+        return WUBU_FLEX_ERR_CAPACITY;
+    }
+    size_t rows_bytes = 0u;
+    if (!wubu_size_mul_ok((size_t)vocab, sizeof(float), &rows_bytes)) {
+        return WUBU_FLEX_ERR_CAPACITY;
+    }
+    (void)rows_bytes;
+
+    /* A row-chain is the degenerate single-branch draft tree.  Verification
+     * stays lossless: each accepted token is drawn from q and accepted with
+     * min(1, p/q); a rejection is repaired by sampling the residual p - q.
+     * Low-entropy targets are worth verifying; when the target row is close
+     * to uniform the chain stops early and emits the exact target bonus. */
+    double max_entropy_bits = log2((double)vocab);
+    double early_stop_bits = max_entropy_bits * 0.9;
 
     uint32_t emitted = 0u;
     for (uint32_t i = 0; i < n_draft; i++) {
         const float *q = draft_probs + (size_t)i * (size_t)vocab;
         const float *p = target_probs + (size_t)i * (size_t)vocab;
+        if (!wubu_spec_row_ok(q, vocab) || !wubu_spec_row_ok(p, vocab)) {
+            return WUBU_FLEX_ERR_FINITE;
+        }
+        if (i > 0u) {
+            double p_entropy = 0.0;
+            (void)wubu_spec_row_stats(p, vocab, NULL, &p_entropy);
+            if (max_entropy_bits > 0.0 && p_entropy > early_stop_bits) {
+                uint32_t bonus = 0u;
+                if (wubu_sample_probs(p, vocab, rng, &bonus) != WUBU_FLEX_OK) {
+                    return WUBU_FLEX_ERR_FINITE;
+                }
+                out_tokens[emitted++] = bonus;
+                *out_count = emitted;
+                wubu_spec_stats_commit(stats, emitted);
+                return WUBU_FLEX_OK;
+            }
+        }
         uint32_t draft_tok = 0u;
-        if (wubu_sample_probs(q, vocab, rng, &draft_tok) != 0) {
-            return -1;
+        if (wubu_sample_probs(q, vocab, rng, &draft_tok) != WUBU_FLEX_OK) {
+            return WUBU_FLEX_ERR_FINITE;
+        }
+        if (draft_tok >= vocab) {
+            return WUBU_FLEX_ERR_STATE;
         }
         double qd = (double)q[draft_tok];
         double pd = (double)p[draft_tok];
-        double accept_prob = (qd > 0.0) ? (pd / qd) : 0.0;
+        double accept_prob = 0.0;
+        if (qd > 0.0 && wubu_finite_f64(pd) && pd >= 0.0) {
+            accept_prob = pd / qd;
+        }
+        if (!wubu_finite_f64(accept_prob)) {
+            accept_prob = 0.0;
+        }
         if (accept_prob > 1.0) {
             accept_prob = 1.0;
         }
@@ -1269,8 +1691,8 @@ int wubu_speculative_verify(const float *draft_probs,
             }
         } else {
             uint32_t replacement = 0u;
-            if (wubu_sample_residual(p, q, vocab, rng, &replacement) != 0) {
-                return -1;
+            if (wubu_sample_residual(p, q, vocab, rng, &replacement) != WUBU_FLEX_OK) {
+                return WUBU_FLEX_ERR_FINITE;
             }
             out_tokens[emitted++] = replacement;
             if (stats) {
@@ -1278,36 +1700,26 @@ int wubu_speculative_verify(const float *draft_probs,
                 stats->draft_tokens++;
             }
             *out_count = emitted;
-            if (stats) {
-                stats->target_calls++;
-                stats->emitted_tokens += emitted;
-                uint64_t total = stats->accepted + stats->rejected;
-                stats->acceptance_rate = total > 0u
-                    ? (double)stats->accepted / (double)total : 0.0;
-                stats->speedup = stats->target_calls > 0u
-                    ? (double)stats->emitted_tokens / (double)stats->target_calls : 0.0;
-            }
-            return 0;
+            wubu_spec_stats_commit(stats, emitted);
+            return WUBU_FLEX_OK;
         }
     }
 
+    if (emitted >= out_cap) {
+        return WUBU_FLEX_ERR_CAPACITY;
+    }
     const float *p_bonus = target_probs + (size_t)n_draft * (size_t)vocab;
+    if (!wubu_spec_row_ok(p_bonus, vocab)) {
+        return WUBU_FLEX_ERR_FINITE;
+    }
     uint32_t bonus = 0u;
-    if (wubu_sample_probs(p_bonus, vocab, rng, &bonus) != 0) {
-        return -1;
+    if (wubu_sample_probs(p_bonus, vocab, rng, &bonus) != WUBU_FLEX_OK) {
+        return WUBU_FLEX_ERR_FINITE;
     }
     out_tokens[emitted++] = bonus;
     *out_count = emitted;
-    if (stats) {
-        stats->target_calls++;
-        stats->emitted_tokens += emitted;
-        uint64_t total = stats->accepted + stats->rejected;
-        stats->acceptance_rate = total > 0u
-            ? (double)stats->accepted / (double)total : 0.0;
-        stats->speedup = stats->target_calls > 0u
-            ? (double)stats->emitted_tokens / (double)stats->target_calls : 0.0;
-    }
-    return 0;
+    wubu_spec_stats_commit(stats, emitted);
+    return WUBU_FLEX_OK;
 }
 
 /* ======================================================================== */
@@ -1339,9 +1751,22 @@ int wubu_diffusion_unmask(const WuBuDiffusionConfig *cfg,
                           WuBuFlexRng *rng,
                           uint32_t *out_grid, WuBuDiffusionStats *stats)
 {
-    if (!cfg || !initial_grid || !fn || !out_grid || n_pos == 0u || cfg->vocab == 0u ||
-        cfg->steps == 0u) {
-        return -1;
+    if (!cfg || !initial_grid || !fn || !out_grid) {
+        return WUBU_FLEX_ERR_ARG;
+    }
+    if (n_pos == 0u || cfg->vocab == 0u || cfg->steps == 0u) {
+        return WUBU_FLEX_ERR_EMPTY;
+    }
+    if (cfg->mask_token >= cfg->vocab) {
+        return WUBU_FLEX_ERR_ARG;
+    }
+    uint64_t logits_elems = (uint64_t)n_pos * (uint64_t)cfg->vocab;
+    if (logits_elems > (uint64_t)(SIZE_MAX / sizeof(float))) {
+        return WUBU_FLEX_ERR_CAPACITY;
+    }
+    size_t cand_bytes = 0u;
+    if (!wubu_size_mul_ok((size_t)n_pos, sizeof(WuBuUnmaskCandidate), &cand_bytes)) {
+        return WUBU_FLEX_ERR_CAPACITY;
     }
     memcpy(out_grid, initial_grid, (size_t)n_pos * sizeof(uint32_t));
 
@@ -1357,14 +1782,26 @@ int wubu_diffusion_unmask(const WuBuDiffusionConfig *cfg,
         stats->remaining_masked = masked;
     }
 
-    float *logits = (float *)malloc((size_t)n_pos * (size_t)cfg->vocab * sizeof(float));
+    float *logits = (float *)malloc((size_t)logits_elems * sizeof(float));
     float *probs = (float *)malloc((size_t)cfg->vocab * sizeof(float));
-    WuBuUnmaskCandidate *cand = (WuBuUnmaskCandidate *)malloc((size_t)n_pos * sizeof(WuBuUnmaskCandidate));
+    WuBuUnmaskCandidate *cand = (WuBuUnmaskCandidate *)malloc(cand_bytes);
     if (!logits || !probs || !cand) {
         free(logits);
         free(probs);
         free(cand);
-        return -1;
+        return WUBU_FLEX_ERR_NOMEM;
+    }
+
+    double frac = (double)cfg->unmask_fraction;
+    if (!wubu_finite_f64(frac) || frac <= 0.0) {
+        frac = 1.0;
+    }
+    if (frac > 1.0) {
+        frac = 1.0;
+    }
+    double diff_temp = cfg->temperature;
+    if (!wubu_finite_f32(cfg->temperature) || diff_temp <= 0.0f) {
+        diff_temp = 0.0f;
     }
 
     double conf_sum = 0.0;
@@ -1389,12 +1826,12 @@ int wubu_diffusion_unmask(const WuBuDiffusionConfig *cfg,
             double ent = 0.0;
             int have_probs = 0;
             if (wubu_softmax(row, cfg->vocab,
-                             (cfg->temperature > 0.0f) ? cfg->temperature : 1.0f,
-                             probs) == 0) {
+                             (diff_temp > 0.0f) ? diff_temp : 1.0f,
+                             probs) == WUBU_FLEX_OK) {
                 have_probs = 1;
                 ent = wubu_entropy_bits(probs, cfg->vocab);
             }
-            if (cfg->temperature > 0.0f && rng && have_probs) {
+            if (diff_temp > 0.0f && rng && have_probs) {
                 if (cfg->confidence_mode == 1u) {
                     double maxh = log2((double)cfg->vocab);
                     conf = (maxh > 0.0) ? 1.0 - ent / maxh : 1.0;
@@ -1405,15 +1842,25 @@ int wubu_diffusion_unmask(const WuBuDiffusionConfig *cfg,
                         }
                     }
                 }
-                if (wubu_sample_probs(probs, cfg->vocab, rng, &tok) != 0) {
+                if (conf < 0.0 || !wubu_finite_f64(conf)) {
+                    conf = 0.0;
+                }
+                if (conf > 1.0) {
+                    conf = 1.0;
+                }
+                if (wubu_sample_probs(probs, cfg->vocab, rng, &tok) != WUBU_FLEX_OK) {
                     tok = 0u;
+                    conf = 0.0;
                 }
             } else {
-                if (!have_probs || wubu_argmax(row, cfg->vocab, &tok) != 0) {
+                if (!have_probs || wubu_argmax(row, cfg->vocab, &tok) != WUBU_FLEX_OK) {
                     tok = 0u;
                     conf = 0.0;
                 } else {
                     conf = (double)probs[tok];
+                    if (!wubu_finite_f64(conf)) {
+                        conf = 0.0;
+                    }
                 }
             }
             cand[nc].pos = pos;
@@ -1428,7 +1875,19 @@ int wubu_diffusion_unmask(const WuBuDiffusionConfig *cfg,
         }
         qsort(cand, nc, sizeof(WuBuUnmaskCandidate), wubu_unmask_desc);
 
-        uint32_t want = (uint32_t)ceil((double)cfg->unmask_fraction * (double)nc);
+        /* Confidence-adaptive schedule: confident steps unmask a larger
+         * fraction, uncertain steps a smaller one.  The final step always
+         * clears every remaining mask. */
+        double mean_conf_step = (double)step_conf_sum / (double)nc;
+        if (!wubu_finite_f64(mean_conf_step) || mean_conf_step < 0.0) {
+            mean_conf_step = 0.0;
+        }
+        if (mean_conf_step > 1.0) {
+            mean_conf_step = 1.0;
+        }
+        double adapt = 0.5 + mean_conf_step;
+        double want_d = ceil(frac * (double)nc * adapt);
+        uint32_t want = (want_d > (double)UINT32_MAX) ? UINT32_MAX : (uint32_t)want_d;
         if (want < cfg->min_unmask) {
             want = cfg->min_unmask;
         }
@@ -1449,7 +1908,7 @@ int wubu_diffusion_unmask(const WuBuDiffusionConfig *cfg,
             step_conf += cand[k].confidence;
         }
         masked = (masked > want) ? (masked - want) : 0u;
-        double mean_conf_step = (want > 0u) ? step_conf / (double)want : 0.0;
+        double mean_step_conf = (want > 0u) ? step_conf / (double)want : 0.0;
         double mean_ent_step = (double)step_ent_sum / (double)nc;
         last_entropy = mean_ent_step;
         if (stats) {
@@ -1459,7 +1918,7 @@ int wubu_diffusion_unmask(const WuBuDiffusionConfig *cfg,
                 stats->step_masked[hi] = masked_before;
                 stats->step_unmasked[hi] = want;
                 stats->step_remaining[hi] = masked;
-                stats->step_confidence[hi] = mean_conf_step;
+                stats->step_confidence[hi] = mean_step_conf;
                 stats->step_entropy[hi] = mean_ent_step;
             }
         }
@@ -1474,7 +1933,7 @@ int wubu_diffusion_unmask(const WuBuDiffusionConfig *cfg,
     free(logits);
     free(probs);
     free(cand);
-    return 0;
+    return (masked == 0u) ? WUBU_FLEX_OK : WUBU_FLEX_ERR_CAPACITY;
 }
 
 int wubu_canvas_diffusion_unmask(const WuBuDiffusionConfig *cfg,
@@ -1483,11 +1942,16 @@ int wubu_canvas_diffusion_unmask(const WuBuDiffusionConfig *cfg,
                                  WuBuFlexRng *rng,
                                  uint32_t *out_page, WuBuDiffusionStats *stats)
 {
-    if (!cfg || !initial_page || !out_page || !fn || cfg->rows == 0u || cfg->cols == 0u) {
-        return -1;
+    if (!cfg || !initial_page || !out_page || !fn) {
+        return WUBU_FLEX_ERR_ARG;
+    }
+    if (cfg->rows == 0u || cfg->cols == 0u) {
+        return WUBU_FLEX_ERR_EMPTY;
     }
     uint64_t n64 = (uint64_t)cfg->rows * (uint64_t)cfg->cols;
-    if (n64 == 0u || n64 > (uint64_t)UINT32_MAX) return -1;
+    if (n64 == 0u || n64 > (uint64_t)UINT32_MAX) {
+        return WUBU_FLEX_ERR_CAPACITY;
+    }
     return wubu_diffusion_unmask(cfg, initial_page, (uint32_t)n64, fn, ctx, rng, out_page, stats);
 }
 
@@ -1516,40 +1980,159 @@ double wubu_canvas_page_mean_ball_norm2(uint32_t rows, uint32_t cols, double cur
     return sum / ((double)rows * (double)cols);
 }
 
+static int wubu_flow_velocity_valid(const WuBuFlowVelocityFn fn, const float *x, uint32_t n,
+                                    double t, void *ctx, float *v)
+{
+    fn(x, n, (float)t, ctx, v);
+    for (uint32_t i = 0; i < n; i++) {
+        if (!wubu_finite_f32(v[i])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 int wubu_rectified_flow_integrate(const float *x_init, uint32_t n, uint32_t steps,
                                   WuBuFlowVelocityFn fn, void *ctx,
                                   float *x_out, double *rmse_out)
 {
-    if (!x_init || !fn || !x_out || n == 0u || steps == 0u) {
-        return -1;
+    if (!x_init || !fn || !x_out) {
+        return WUBU_FLEX_ERR_ARG;
     }
-    float *x = (float *)malloc((size_t)n * sizeof(float));
-    float *v = (float *)malloc((size_t)n * sizeof(float));
-    if (!x || !v) {
-        free(x);
-        free(v);
-        return -1;
+    if (n == 0u || steps == 0u) {
+        return WUBU_FLEX_ERR_EMPTY;
     }
-    memcpy(x, x_init, (size_t)n * sizeof(float));
-    double dt = 1.0 / (double)steps;
-    double last_energy = 0.0;
-    for (uint32_t s = 0; s < steps; s++) {
-        double t = (double)s * dt;
-        fn(x, n, (float)t, ctx, v);
-        double acc = 0.0;
-        for (uint32_t i = 0; i < n; i++) {
-            x[i] = (float)((double)x[i] + dt * (double)v[i]);
-            acc += (double)v[i] * (double)v[i];
+    size_t bytes = 0u;
+    if (!wubu_size_mul_ok((size_t)n, sizeof(float), &bytes)) {
+        return WUBU_FLEX_ERR_CAPACITY;
+    }
+    if ((uint64_t)steps > (uint64_t)(1u << 22)) {
+        return WUBU_FLEX_ERR_CAPACITY;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        if (!wubu_finite_f32(x_init[i])) {
+            return WUBU_FLEX_ERR_FINITE;
         }
-        last_energy = acc;
     }
-    memcpy(x_out, x, (size_t)n * sizeof(float));
+    float *x = (float *)malloc(bytes);
+    float *xb = (float *)malloc(bytes);
+    float *xh = (float *)malloc(bytes);
+    float *xs = (float *)malloc(bytes);
+    float *x2 = (float *)malloc(bytes);
+    float *v1 = (float *)malloc(bytes);
+    float *v2 = (float *)malloc(bytes);
+    float *v3 = (float *)malloc(bytes);
+    if (!x || !xb || !xh || !xs || !x2 || !v1 || !v2 || !v3) {
+        free(x); free(xb); free(xh); free(xs);
+        free(x2); free(v1); free(v2); free(v3);
+        return WUBU_FLEX_ERR_NOMEM;
+    }
+    memcpy(x, x_init, bytes);
+
+    double t = 0.0;
+    double dt = 1.0 / (double)steps;
+    uint32_t used = 0u;
+    uint32_t guard = 0u;
+    uint32_t max_guard = steps * 8u + 16u;
+    double last_energy = 0.0;
+
+    while (t < 1.0 - 1.0e-12 && used < steps && guard < max_guard) {
+        guard++;
+        double h = dt;
+        if (t + h > 1.0) {
+            h = 1.0 - t;
+        }
+        if (used + 1u == steps) {
+            h = 1.0 - t;
+        }
+        if (h <= 0.0) {
+            break;
+        }
+        double h2 = 0.5 * h;
+
+        /* Explicit midpoint predictor for the full step. */
+        if (!wubu_flow_velocity_valid(fn, x, n, t, ctx, v1)) {
+            goto finite_fail;
+        }
+        for (uint32_t i = 0; i < n; i++) {
+            xs[i] = (float)((double)x[i] + 0.5 * h * (double)v1[i]);
+        }
+        if (!wubu_flow_velocity_valid(fn, xs, n, t + h2, ctx, v2)) {
+            goto finite_fail;
+        }
+        for (uint32_t i = 0; i < n; i++) {
+            xb[i] = (float)((double)x[i] + h * (double)v2[i]);
+        }
+
+        /* Two half steps give a local error estimate for step adaptation. */
+        for (uint32_t i = 0; i < n; i++) {
+            xh[i] = (float)((double)x[i] + 0.5 * h2 * (double)v1[i]);
+        }
+        if (!wubu_flow_velocity_valid(fn, xh, n, t + 0.5 * h2, ctx, v3)) {
+            goto finite_fail;
+        }
+        for (uint32_t i = 0; i < n; i++) {
+            float state_half = (float)((double)x[i] + h2 * (double)v3[i]);
+            xh[i] = state_half;
+            xs[i] = (float)((double)state_half + 0.5 * h2 * (double)v3[i]);
+        }
+        if (!wubu_flow_velocity_valid(fn, xs, n, t + 1.5 * h2, ctx, v3)) {
+            goto finite_fail;
+        }
+        for (uint32_t i = 0; i < n; i++) {
+            x2[i] = (float)((double)xh[i] + h2 * (double)v3[i]);
+        }
+
+        double err = 0.0;
+        double scale = 1.0;
+        double energy = 0.0;
+        for (uint32_t i = 0; i < n; i++) {
+            double d = fabs((double)xb[i] - (double)x2[i]);
+            if (d > err) {
+                err = d;
+            }
+            double mag = fabs((double)x[i]);
+            if (mag > scale) {
+                scale = mag;
+            }
+            energy += (double)v3[i] * (double)v3[i];
+        }
+        double tol = 1.0e-4 * scale;
+        if (err > tol && h > 1.0e-7 && used + 1u < steps && guard + 1u < max_guard) {
+            dt = h2;
+            continue;
+        }
+        memcpy(x, x2, bytes);
+        t += h;
+        used++;
+        last_energy = energy;
+        if (err <= 0.25 * tol && used + 1u < steps) {
+            dt = (h * 2.0 < 1.0 - t) ? h * 2.0 : (1.0 - t);
+        } else if (err > 0.5 * tol) {
+            dt = h2;
+        } else {
+            dt = h;
+        }
+        if (dt <= 0.0) {
+            dt = 1.0 / (double)steps;
+        }
+    }
+
+    if (t < 1.0 - 1.0e-9) {
+        goto finite_fail;
+    }
+    memcpy(x_out, x, bytes);
     if (rmse_out) {
         *rmse_out = sqrt(last_energy / (double)n);
     }
-    free(x);
-    free(v);
-    return 0;
+    free(x); free(xb); free(xh); free(xs);
+    free(x2); free(v1); free(v2); free(v3);
+    return WUBU_FLEX_OK;
+
+finite_fail:
+    free(x); free(xb); free(xh); free(xs);
+    free(x2); free(v1); free(v2); free(v3);
+    return WUBU_FLEX_ERR_FINITE;
 }
 
 /* ======================================================================== */
@@ -1654,6 +2237,13 @@ typedef struct {
     uint8_t finished;
 } WuBuBeam;
 
+typedef struct {
+    double score;
+    uint32_t parent;
+    uint32_t token;
+    uint8_t finished;
+} WuBuBeamCand;
+
 static int wubu_beam_alloc(WuBuBeam *b, uint32_t max_len)
 {
     b->tokens = (uint32_t *)malloc((size_t)max_len * sizeof(uint32_t));
@@ -1666,28 +2256,87 @@ static int wubu_beam_alloc(WuBuBeam *b, uint32_t max_len)
     return 0;
 }
 
+static int wubu_beam_cand_better(const WuBuBeamCand *a, const WuBuBeamCand *b)
+{
+    if (a->score > b->score) {
+        return 1;
+    }
+    if (a->score < b->score) {
+        return 0;
+    }
+    if (a->parent != b->parent) {
+        return a->parent < b->parent;
+    }
+    return a->token < b->token;
+}
+
+/* Bounded top-k insertion with a total tie-break order on
+ * (score descending, parent ascending, token ascending).  This keeps memory
+ * O(beam_width) instead of materialising bw * vocab candidate sequences. */
+static void wubu_beam_cand_insert(WuBuBeamCand *top, uint32_t *n_top, uint32_t cap,
+                                  const WuBuBeamCand *cand)
+{
+    if (!top || !n_top || cap == 0u) {
+        return;
+    }
+    if (*n_top == cap && !wubu_beam_cand_better(cand, &top[cap - 1u])) {
+        return;
+    }
+    uint32_t limit = *n_top < cap ? *n_top : cap;
+    uint32_t pos = 0u;
+    while (pos < limit && !wubu_beam_cand_better(cand, &top[pos])) {
+        pos++;
+    }
+    if (pos >= cap) {
+        return;
+    }
+    uint32_t end = (*n_top < cap) ? *n_top : cap - 1u;
+    for (uint32_t j = end; j > pos; j--) {
+        top[j] = top[j - 1u];
+    }
+    top[pos] = *cand;
+    if (*n_top < cap) {
+        (*n_top)++;
+    }
+}
+
 int wubu_beam_search(const WuBuBeamConfig *cfg,
                      const uint32_t *prompt, uint32_t prompt_len,
                      WuBuSeqLogitsFn fn, void *ctx,
                      uint32_t *out_seq, uint32_t out_cap,
                      uint32_t *out_len, double *out_score)
 {
-    if (!cfg || !fn || !out_seq || !out_len || cfg->vocab == 0u || cfg->beam_width == 0u ||
-        cfg->max_len == 0u || out_cap == 0u || (prompt_len > 0u && !prompt)) {
-        return -1;
+    if (!cfg || !fn || !out_seq || !out_len) {
+        return WUBU_FLEX_ERR_ARG;
+    }
+    if (cfg->vocab == 0u || cfg->beam_width == 0u || cfg->max_len == 0u || out_cap == 0u) {
+        return WUBU_FLEX_ERR_EMPTY;
+    }
+    if (prompt_len > 0u && !prompt) {
+        return WUBU_FLEX_ERR_ARG;
+    }
+    if (cfg->beam_width == UINT32_MAX) {
+        return WUBU_FLEX_ERR_CAPACITY;
     }
     uint32_t bw = cfg->beam_width;
     uint32_t vocab = cfg->vocab;
     uint32_t max_len = cfg->max_len;
+    double lp = wubu_finite_f32(cfg->length_penalty) ? (double)cfg->length_penalty : 0.0;
+    double beam_temp = (wubu_finite_f32(cfg->temperature) && cfg->temperature > 0.0f)
+        ? (double)cfg->temperature : 1.0;
 
+    size_t prompt_ctx = (size_t)prompt_len + (size_t)max_len + 1u;
+    if (prompt_ctx > SIZE_MAX / sizeof(uint32_t)) {
+        return WUBU_FLEX_ERR_CAPACITY;
+    }
     WuBuBeam *cur = (WuBuBeam *)calloc(bw, sizeof(WuBuBeam));
     WuBuBeam *next = (WuBuBeam *)calloc(bw, sizeof(WuBuBeam));
-    WuBuBeam *done = (WuBuBeam *)calloc(bw + 1u, sizeof(WuBuBeam));
-    WuBuBeam *expansions = (WuBuBeam *)calloc((size_t)bw * (size_t)vocab, sizeof(WuBuBeam));
+    WuBuBeam *done = (WuBuBeam *)calloc((size_t)bw + 1u, sizeof(WuBuBeam));
+    WuBuBeamCand *top = (WuBuBeamCand *)calloc(bw, sizeof(WuBuBeamCand));
     float *logits = (float *)malloc((size_t)vocab * sizeof(float));
     float *probs = (float *)malloc((size_t)vocab * sizeof(float));
-    uint32_t *ctx_seq = (uint32_t *)malloc((size_t)(prompt_len + max_len + 1u) * sizeof(uint32_t));
-    if (!cur || !next || !done || !expansions || !logits || !probs || !ctx_seq) {
+    uint32_t *ctx_seq = (uint32_t *)malloc(prompt_ctx * sizeof(uint32_t));
+    if (!cur || !next || !done || !top || !logits || !probs || !ctx_seq) {
         goto fail;
     }
     for (uint32_t i = 0; i < bw; i++) {
@@ -1698,12 +2347,6 @@ int wubu_beam_search(const WuBuBeamConfig *cfg,
     }
     for (uint32_t i = 0; i <= bw; i++) {
         if (wubu_beam_alloc(&done[i], max_len) != 0) {
-            goto fail;
-        }
-    }
-    size_t n_exp = (size_t)bw * (size_t)vocab;
-    for (size_t i = 0; i < n_exp; i++) {
-        if (wubu_beam_alloc(&expansions[i], max_len) != 0) {
             goto fail;
         }
     }
@@ -1718,7 +2361,7 @@ int wubu_beam_search(const WuBuBeamConfig *cfg,
     uint32_t n_done = 0u;
 
     for (uint32_t step = 0; step < max_len; step++) {
-        uint32_t n_exp_used = 0u;
+        uint32_t n_top = 0u;
         for (uint32_t b = 0; b < n_cur; b++) {
             if (cur[b].finished) {
                 continue;
@@ -1726,58 +2369,52 @@ int wubu_beam_search(const WuBuBeamConfig *cfg,
             memcpy(ctx_seq + prompt_len, cur[b].tokens,
                    (size_t)cur[b].len * sizeof(uint32_t));
             fn(ctx, ctx_seq, prompt_len + cur[b].len, logits);
-            if (wubu_softmax(logits, vocab, cfg->temperature > 0.0f ? cfg->temperature : 1.0f,
-                             probs) != 0) {
+            if (wubu_softmax(logits, vocab, (float)beam_temp, probs) != WUBU_FLEX_OK) {
                 continue;
             }
             for (uint32_t t = 0; t < vocab; t++) {
-                if (probs[t] <= 0.0f) {
+                double p = (double)probs[t];
+                if (!(p > 0.0) || !wubu_finite_f64(p)) {
                     continue;
                 }
-                WuBuBeam *e = &expansions[n_exp_used];
-                memcpy(e->tokens, cur[b].tokens, (size_t)cur[b].len * sizeof(uint32_t));
-                e->tokens[cur[b].len] = t;
-                e->len = cur[b].len + 1u;
-                e->score = cur[b].score + log((double)probs[t]);
-                e->finished = (cfg->has_eos && t == cfg->eos_token) ? 1u : 0u;
-                n_exp_used++;
+                double cand_score = cur[b].score + log(p);
+                if (!wubu_finite_f64(cand_score)) {
+                    continue;
+                }
+                WuBuBeamCand cand;
+                cand.score = cand_score;
+                cand.parent = b;
+                cand.token = t;
+                cand.finished = (uint8_t)((cfg->has_eos && t == cfg->eos_token) ? 1u : 0u);
+                wubu_beam_cand_insert(top, &n_top, bw, &cand);
             }
         }
-        if (n_exp_used == 0u) {
+        if (n_top == 0u) {
             break;
         }
-        /* Sort expansions by score descending using a simple selection of top bw. */
-        for (uint32_t pick = 0; pick < bw && pick < n_exp_used; pick++) {
-            uint32_t best = pick;
-            for (uint32_t k = pick + 1u; k < n_exp_used; k++) {
-                if (expansions[k].score > expansions[best].score) {
-                    best = k;
-                }
-            }
-            if (best != pick) {
-                WuBuBeam tmp = expansions[pick];
-                expansions[pick] = expansions[best];
-                expansions[best] = tmp;
-            }
-        }
         uint32_t n_next = 0u;
-        for (uint32_t pick = 0; pick < bw && pick < n_exp_used; pick++) {
-            WuBuBeam *e = &expansions[pick];
-            if (e->finished) {
-                if (n_done < bw) {
-                    memcpy(done[n_done].tokens, e->tokens, (size_t)e->len * sizeof(uint32_t));
-                    done[n_done].len = e->len;
-                    done[n_done].score = e->score;
-                    done[n_done].finished = 1u;
-                    n_done++;
-                }
-            } else {
-                memcpy(next[n_next].tokens, e->tokens, (size_t)e->len * sizeof(uint32_t));
-                next[n_next].len = e->len;
-                next[n_next].score = e->score;
-                next[n_next].finished = 0u;
-                n_next++;
+        for (uint32_t pick = 0; pick < n_top; pick++) {
+            const WuBuBeamCand *cand = &top[pick];
+            if (cand->parent >= n_cur) {
+                continue;
             }
+            const WuBuBeam *parent = &cur[cand->parent];
+            WuBuBeam *dst = NULL;
+            if (cand->finished) {
+                if (n_done < bw) {
+                    dst = &done[n_done++];
+                }
+            } else if (n_next < bw) {
+                dst = &next[n_next++];
+            }
+            if (!dst) {
+                continue;
+            }
+            memcpy(dst->tokens, parent->tokens, (size_t)parent->len * sizeof(uint32_t));
+            dst->tokens[parent->len] = cand->token;
+            dst->len = parent->len + 1u;
+            dst->score = cand->score;
+            dst->finished = cand->finished;
         }
         for (uint32_t i = 0; i < n_next; i++) {
             WuBuBeam tmp = cur[i];
@@ -1793,17 +2430,15 @@ int wubu_beam_search(const WuBuBeamConfig *cfg,
     double best_norm = -INFINITY;
     WuBuBeam *best = NULL;
     for (uint32_t i = 0; i < n_done; i++) {
-        double lp = cfg->length_penalty;
         double norm = done[i].score / pow((double)done[i].len, lp);
-        if (norm > best_norm) {
+        if (wubu_finite_f64(norm) && norm > best_norm) {
             best_norm = norm;
             best = &done[i];
         }
     }
     for (uint32_t i = 0; i < n_cur; i++) {
-        double lp = cfg->length_penalty;
         double norm = cur[i].score / pow((double)cur[i].len, lp);
-        if (norm > best_norm) {
+        if (wubu_finite_f64(norm) && norm > best_norm) {
             best_norm = norm;
             best = &cur[i];
         }
@@ -1825,17 +2460,14 @@ int wubu_beam_search(const WuBuBeamConfig *cfg,
     for (uint32_t i = 0; i <= bw; i++) {
         free(done[i].tokens);
     }
-    for (size_t i = 0; i < n_exp; i++) {
-        free(expansions[i].tokens);
-    }
     free(cur);
     free(next);
     free(done);
-    free(expansions);
+    free(top);
     free(logits);
     free(probs);
     free(ctx_seq);
-    return 0;
+    return WUBU_FLEX_OK;
 
 fail:
     if (cur) {
@@ -1853,20 +2485,14 @@ fail:
             free(done[i].tokens);
         }
     }
-    if (expansions) {
-        size_t n_exp = (size_t)bw * (size_t)vocab;
-        for (size_t i = 0; i < n_exp; i++) {
-            free(expansions[i].tokens);
-        }
-    }
     free(cur);
     free(next);
     free(done);
-    free(expansions);
+    free(top);
     free(logits);
     free(probs);
     free(ctx_seq);
-    return -1;
+    return WUBU_FLEX_ERR_NOMEM;
 }
 
 /* ---- Hyperbolic geometry helpers (defined here, used by MCTS/rerank) --- */
@@ -2100,19 +2726,61 @@ typedef struct {
     uint32_t visits;
     double value_sum;
     uint32_t n_children;
-    uint32_t *children;
+    uint32_t child_offset;   /* UINT32_MAX until the child block is reserved */
     float point[2];
 } WuBuMctsNode;
 
-static int wubu_mcts_ucb_select(const WuBuMctsNode *nodes, uint32_t node_idx,
-                                float exploration, float curvature)
+typedef struct {
+    uint32_t *data;
+    size_t len;
+    size_t cap;
+} WuBuChildPool;
+
+static int wubu_child_pool_reserve(WuBuChildPool *pool, size_t extra, uint32_t **out_block)
+{
+    if (!pool || !out_block || extra == 0u) {
+        return WUBU_FLEX_ERR_ARG;
+    }
+    if (extra > SIZE_MAX - pool->len) {
+        return WUBU_FLEX_ERR_CAPACITY;
+    }
+    size_t need = pool->len + extra;
+    if (need > pool->cap) {
+        size_t new_cap = pool->cap ? pool->cap : 64u;
+        while (new_cap < need) {
+            if (new_cap > SIZE_MAX / 2u) {
+                new_cap = need;
+                break;
+            }
+            new_cap *= 2u;
+        }
+        if (new_cap > SIZE_MAX / sizeof(uint32_t)) {
+            return WUBU_FLEX_ERR_CAPACITY;
+        }
+        uint32_t *grown = (uint32_t *)realloc(pool->data, new_cap * sizeof(uint32_t));
+        if (!grown) {
+            return WUBU_FLEX_ERR_NOMEM;
+        }
+        pool->data = grown;
+        pool->cap = new_cap;
+    }
+    *out_block = pool->data + pool->len;
+    pool->len = need;
+    return WUBU_FLEX_OK;
+}
+
+static int wubu_mcts_ucb_select(const WuBuMctsNode *nodes, const uint32_t *child_data,
+                                uint32_t node_idx, float exploration, float curvature)
 {
     const WuBuMctsNode *node = &nodes[node_idx];
+    if (!child_data || node->n_children == 0u || node->child_offset == UINT32_MAX) {
+        return -1;
+    }
     uint32_t best = 0u;
     double best_score = -INFINITY;
     double log_parent = log((double)node->visits + 1.0);
     for (uint32_t i = 0; i < node->n_children; i++) {
-        uint32_t cid = node->children[i];
+        uint32_t cid = child_data[node->child_offset + i];
         const WuBuMctsNode *child = &nodes[cid];
         double q = child->visits > 0u ? child->value_sum / (double)child->visits : 0.0;
         double dist = 0.0;
@@ -2120,6 +2788,9 @@ static int wubu_mcts_ucb_select(const WuBuMctsNode *nodes, uint32_t node_idx,
         double explore = (child->visits > 0u)
             ? (double)exploration * sqrt(log_parent / (double)child->visits) * (1.0 + dist)
             : 1.0e9;
+        if (!wubu_finite_f64(explore)) {
+            explore = 0.0;
+        }
         double score = q + explore;
         if (score > best_score) {
             best_score = score;
@@ -2134,19 +2805,34 @@ int wubu_hyperbolic_mcts(const WuBuMctsConfig *cfg,
                          uint32_t *best_actions, uint32_t *best_len,
                          float *best_reward, WuBuMctsStats *stats)
 {
-    if (!cfg || !reward_fn || !best_actions || !best_len || cfg->n_actions == 0u ||
-        cfg->max_depth == 0u || cfg->n_sims == 0u || !(cfg->curvature > 0.0f)) {
-        return -1;
+    if (!cfg || !reward_fn || !best_actions || !best_len) {
+        return WUBU_FLEX_ERR_ARG;
     }
-    uint32_t max_nodes = 1u + cfg->n_sims * cfg->max_depth;
+    if (cfg->n_actions == 0u || cfg->max_depth == 0u || cfg->n_sims == 0u) {
+        return WUBU_FLEX_ERR_EMPTY;
+    }
+    if (!(cfg->curvature > 0.0f) || !wubu_finite_f32(cfg->curvature)) {
+        return WUBU_FLEX_ERR_ARG;
+    }
+    uint64_t max_nodes64 = 1u + (uint64_t)cfg->n_sims * (uint64_t)cfg->max_depth;
+    if (max_nodes64 > (uint64_t)UINT32_MAX || cfg->max_depth == UINT32_MAX ||
+        cfg->n_actions > UINT32_MAX / 2u) {
+        return WUBU_FLEX_ERR_CAPACITY;
+    }
+    uint32_t max_nodes = (uint32_t)max_nodes64;
     WuBuMctsNode *nodes = (WuBuMctsNode *)calloc(max_nodes, sizeof(WuBuMctsNode));
     float *action_points = (float *)calloc((size_t)cfg->n_actions * 2u, sizeof(float));
-    uint32_t *path = (uint32_t *)calloc(cfg->max_depth + 1u, sizeof(uint32_t));
+    uint32_t *path = (uint32_t *)calloc((size_t)cfg->max_depth + 1u, sizeof(uint32_t));
+    WuBuChildPool pool;
+    memset(&pool, 0, sizeof(pool));
     if (!nodes || !action_points || !path) {
         free(nodes);
         free(action_points);
         free(path);
-        return -1;
+        return WUBU_FLEX_ERR_NOMEM;
+    }
+    for (uint32_t i = 0; i < max_nodes; i++) {
+        nodes[i].child_offset = UINT32_MAX;
     }
 
     for (uint32_t a = 0; a < cfg->n_actions; a++) {
@@ -2167,8 +2853,16 @@ int wubu_hyperbolic_mcts(const WuBuMctsConfig *cfg,
     wubu_flex_rng_seed(&rng, cfg->seed);
     float global_best = -INFINITY;
     uint32_t global_best_len = 0u;
+    uint32_t sims_run = 0u;
+    float exploration = wubu_finite_f32(cfg->exploration) ? cfg->exploration : 0.0f;
 
     for (uint32_t sim = 0; sim < cfg->n_sims; sim++) {
+        /* Budget-aware early stop: once the shared node pool is saturated no
+         * further tree growth (or useful expansion) is possible. */
+        if (n_nodes >= max_nodes) {
+            break;
+        }
+        sims_run++;
         uint32_t path_len = 0u;
         uint32_t node_idx = 0u;
         uint32_t depth = 0u;
@@ -2188,29 +2882,37 @@ int wubu_hyperbolic_mcts(const WuBuMctsConfig *cfg,
                 child->visits = 0u;
                 child->value_sum = 0.0;
                 child->n_children = 0u;
-                child->children = NULL;
+                child->child_offset = UINT32_MAX;
                 if (wubu_poincare_mobius_add(node->point, &action_points[action * 2u],
                                              2u, cfg->curvature, child->point) != 0) {
                     child->point[0] = node->point[0];
                     child->point[1] = node->point[1];
                 }
-                if (!node->children) {
-                    node->children = (uint32_t *)malloc((size_t)cfg->n_actions * sizeof(uint32_t));
-                    if (!node->children) {
+                if (node->child_offset == UINT32_MAX) {
+                    uint32_t *block = NULL;
+                    if (wubu_child_pool_reserve(&pool, (size_t)cfg->n_actions, &block) != WUBU_FLEX_OK) {
                         goto fail;
                     }
+                    if (pool.len > (size_t)UINT32_MAX) {
+                        goto fail;
+                    }
+                    node->child_offset = (uint32_t)(block - pool.data);
                 }
-                node->children[node->n_children++] = cid;
+                if (pool.len > (size_t)UINT32_MAX ||
+                    (size_t)node->child_offset + node->n_children >= pool.len) {
+                    goto fail;
+                }
+                pool.data[node->child_offset + node->n_children++] = cid;
                 path[path_len++] = action;
                 node_idx = cid;
                 depth++;
                 break;
             }
-            int sel = wubu_mcts_ucb_select(nodes, node_idx, cfg->exploration, cfg->curvature);
+            int sel = wubu_mcts_ucb_select(nodes, pool.data, node_idx, exploration, cfg->curvature);
             if (sel < 0) {
                 break;
             }
-            uint32_t cid = nodes[node_idx].children[(uint32_t)sel];
+            uint32_t cid = pool.data[nodes[node_idx].child_offset + (uint32_t)sel];
             path[path_len++] = nodes[cid].action;
             node_idx = cid;
             depth++;
@@ -2222,6 +2924,9 @@ int wubu_hyperbolic_mcts(const WuBuMctsConfig *cfg,
             path[rollout_len++] = action;
         }
         float reward = reward_fn(path, rollout_len, ctx);
+        if (!wubu_finite_f32(reward)) {
+            reward = 0.0f;
+        }
         if (reward > global_best) {
             global_best = reward;
             global_best_len = rollout_len;
@@ -2253,29 +2958,25 @@ int wubu_hyperbolic_mcts(const WuBuMctsConfig *cfg,
         *best_reward = global_best;
     }
     if (stats) {
-        stats->simulations = cfg->n_sims;
+        stats->simulations = sims_run;
         stats->nodes_allocated = n_nodes;
         stats->best_reward = global_best;
         stats->best_depth = global_best_len;
         stats->mean_hyperbolic_radius = n_nodes > 1u ? radius_sum / (double)(n_nodes - 1u) : 0.0;
     }
 
-    for (uint32_t i = 0; i < n_nodes; i++) {
-        free(nodes[i].children);
-    }
+    free(pool.data);
     free(nodes);
     free(action_points);
     free(path);
-    return 0;
+    return WUBU_FLEX_OK;
 
 fail:
-    for (uint32_t i = 0; i < n_nodes; i++) {
-        free(nodes[i].children);
-    }
+    free(pool.data);
     free(nodes);
     free(action_points);
     free(path);
-    return -1;
+    return WUBU_FLEX_ERR_NOMEM;
 }
 
 /* ---- Geodesic reranking and Best-of-N consensus ------------------------ */
