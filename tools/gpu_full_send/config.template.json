@@ -1,0 +1,83 @@
+{
+  "schema": "wubu.gpu_full_send.config",
+  "budget_cap_usd": 0.0,
+  "notes": [
+    "Copy to a path outside git, point WUBU_GPU_PROVIDER_CONFIG at it, and edit as needed.",
+    "budget_cap_usd stays 0.00 for strictly free pools; any positive spend is refused while the cap is 0.00.",
+    "provider keys: modelscope_amd, radeon_cloud, kaggle_dual_t4, modelscope_nvidia_a10, colab_t4"
+  ],
+  "providers": {
+    "modelscope_amd": {
+      "max_session_hours": 12.0,
+      "idle_release_minutes": 0,
+      "circuit_breaker": {
+        "budget_cap_usd": 0.0
+      },
+      "auto_grab": {
+        "enabled": true,
+        "retry_interval_sec": 90,
+        "max_retries": 20,
+        "backoff": "exponential",
+        "release_on_idle": true
+      }
+    },
+    "radeon_cloud": {
+      "max_session_hours": 8.0,
+      "idle_release_minutes": 480,
+      "circuit_breaker": {
+        "budget_cap_usd": 0.0,
+        "min_credits_floor": 5.0
+      },
+      "auto_grab": {
+        "enabled": true,
+        "retry_interval_sec": 60,
+        "max_retries": 30,
+        "backoff": "exponential",
+        "release_on_idle": true
+      }
+    },
+    "kaggle_dual_t4": {
+      "max_session_hours": 12.0,
+      "idle_release_minutes": 0,
+      "circuit_breaker": {
+        "budget_cap_usd": 0.0
+      },
+      "auto_grab": {
+        "enabled": true,
+        "retry_interval_sec": 120,
+        "max_retries": 15,
+        "backoff": "exponential",
+        "release_on_idle": true
+      }
+    },
+    "modelscope_nvidia_a10": {
+      "max_session_hours": 12.0,
+      "idle_release_minutes": 0,
+      "circuit_breaker": {
+        "budget_cap_usd": 0.0
+      },
+      "auto_grab": {
+        "enabled": true,
+        "retry_interval_sec": 90,
+        "max_retries": 20,
+        "backoff": "exponential",
+        "release_on_idle": true
+      }
+    },
+    "colab_t4": {
+      "max_session_hours": 12.0,
+      "idle_release_minutes": 60,
+      "circuit_breaker": {
+        "budget_cap_usd": 0.0,
+        "min_ccu_floor": 2.0
+      },
+      "auto_grab": {
+        "enabled": true,
+        "retry_interval_sec": 60,
+        "max_retries": 30,
+        "backoff": "exponential",
+        "release_on_idle": true
+      }
+    }
+  }
+}

@@ -1,0 +1,221 @@
+#!/usr/bin/env bash
+# WuBu GPU Full Send remote bootstrap.
+#
+# Runs inside an ephemeral free-GPU node (ModelScope AMD 192G, Radeon Cloud 48G,
+# Kaggle Dual T4 30G, ModelScope NVIDIA A10 24G, or Colab T4 15G).
+#
+#  1. Auto-detects hipcc (ROCm), nvcc (CUDA), and AVX-512/AVX2 CPU capability.
+#  2. Compiles wubu_fast (plus a GPU backend target when the repo provides one).
+#  3. Runs a tiny training sanity check.
+#  4. Streams HF Parquet training from research/hf_parquet_mega_2000.json.
+#
+# Every knob comes from CLI flags or environment variables; nothing is baked in.
+set -euo pipefail
+
+ROOT_DIR="${WUBU_BUNDLE_ROOT:-}"
+if [ -z "$ROOT_DIR" ]; then
+  ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+fi
+cd "$ROOT_DIR"
+
+STEPS="${WUBU_STEPS:-500}"
+BATCH="${WUBU_BATCH:-16}"
+WORKERS="${WUBU_WORKERS:-4}"
+SCALE="${WUBU_SCALE:-base}"
+STAGE="${WUBU_MEGA_STAGE:-stage1_base_pretrain}"
+TIER="${WUBU_MEGA_TIER:-}"
+LIMIT="${WUBU_MEGA_LIMIT:-0}"
+MAX_BYTES="${WUBU_MAX_BYTES:-0}"
+MAX_SECONDS="${WUBU_MAX_SECONDS:-0}"
+SAVE="${WUBU_SAVE:-checkpoints/wubu_remote.wubu}"
+RESUME="${WUBU_RESUME:-}"
+SEED="${WUBU_SEED:-42}"
+SANITY_STEPS="${WUBU_SANITY_STEPS:-10}"
+JOBS="${WUBU_MAKE_JOBS:-$(nproc 2>/dev/null || echo 2)}"
+DEADLINE="${WUBU_SESSION_DEADLINE_EPOCH:-0}"
+SAFETY_MARGIN="${WUBU_SESSION_SAFETY_MARGIN_SEC:-180}"
+LOG_DIR="${WUBU_LOG_DIR:-checkpoints}"
+
+usage() {
+  cat <<'USAGE'
+Usage: remote_bootstrap.sh [options]
+
+Options:
+  --steps N          Training steps for this session (default: 500)
+  --batch N          Batch size (default: 16)
+  --workers N        Data workers (default: 4)
+  --scale NAME       WuBu scale preset (default: base)
+  --stage NAME       Mega-catalog curriculum stage (default: stage1_base_pretrain)
+  --tier S|A|B       Mega-catalog quality tier filter
+  --limit N          Cap mega-catalog datasets in the slice (0 = all)
+  --max-bytes N      Byte budget for the Parquet stream (0 = unlimited)
+  --max-seconds N    Wall-clock cap for training (0 = unlimited)
+  --resume PATH      Resume from this .wubu checkpoint
+  --save PATH        Save/overwrite this .wubu checkpoint
+  --seed N           Stream seed (default: 42)
+  --sanity-steps N   Sanity-check training steps (default: 10)
+  --no-sanity        Skip the quick sanity check
+  -h, --help         Show this help
+USAGE
+}
+
+SANITY_STEPS_DEFAULT="$SANITY_STEPS"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --steps) STEPS="$2"; shift 2 ;;
+    --batch) BATCH="$2"; shift 2 ;;
+    --workers) WORKERS="$2"; shift 2 ;;
+    --scale) SCALE="$2"; shift 2 ;;
+    --stage) STAGE="$2"; shift 2 ;;
+    --tier) TIER="$2"; shift 2 ;;
+    --limit) LIMIT="$2"; shift 2 ;;
+    --max-bytes) MAX_BYTES="$2"; shift 2 ;;
+    --max-seconds) MAX_SECONDS="$2"; shift 2 ;;
+    --resume) RESUME="$2"; shift 2 ;;
+    --save) SAVE="$2"; shift 2 ;;
+    --seed) SEED="$2"; shift 2 ;;
+    --sanity-steps) SANITY_STEPS="$2"; shift 2 ;;
+    --no-sanity) SANITY_STEPS="0"; shift 1 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+mkdir -p "$LOG_DIR" "$(dirname "$SAVE")"
+
+# --- 1. Backend and CPU capability detection ---------------------------------
+BACKEND="cpu"
+CPU_FEATURES="unknown"
+if command -v hipcc >/dev/null 2>&1; then
+  BACKEND="rocm"
+elif command -v nvcc >/dev/null 2>&1; then
+  BACKEND="cuda"
+fi
+if [ -r /proc/cpuinfo ]; then
+  if grep -qm1 -E 'avx512f' /proc/cpuinfo; then
+    CPU_FEATURES="avx512"
+  elif grep -qm1 -E 'avx2' /proc/cpuinfo; then
+    CPU_FEATURES="avx2"
+  else
+    CPU_FEATURES="scalar"
+  fi
+fi
+echo "[bootstrap] backend=$BACKEND cpu=$CPU_FEATURES jobs=$JOBS"
+
+# --- 2. Compile ---------------------------------------------------------------
+make -j"$JOBS" wubu-fast
+GPU_TARGET=""
+for target in wubu_gpu wubu_cuda wubu_rocm; do
+  if make -n "$target" >/dev/null 2>&1; then
+    GPU_TARGET="$target"
+    break
+  fi
+done
+if [ -n "$GPU_TARGET" ] && [ "$BACKEND" != "cpu" ]; then
+  echo "[bootstrap] building GPU backend target: $GPU_TARGET"
+  make -j"$JOBS" "$GPU_TARGET"
+else
+  echo "[bootstrap] no GPU kernel target in Makefile; wubu_fast runs on the node CPU (march=native)"
+fi
+
+# --- 3. Sanity check ----------------------------------------------------------
+if [ "$SANITY_STEPS" -gt 0 ] 2>/dev/null; then
+  SANITY_DIR="$(mktemp -d "${TMPDIR:-/tmp}/wubu_sanity.XXXXXX")"
+  cleanup_sanity() { rm -rf "$SANITY_DIR"; }
+  trap cleanup_sanity EXIT
+  python3 - "$SANITY_DIR/corpus.txt" <<'PYEOF'
+import sys
+text = "WuBu hyperbolic geometry nested ball pretraining sanity corpus. " * 200
+with open(sys.argv[1], "w", encoding="utf-8") as handle:
+    handle.write(text)
+PYEOF
+  ./wubu_fast --train "$SANITY_DIR/corpus.txt" --val "$SANITY_DIR/corpus.txt" \
+    --scale tiny --steps "$SANITY_STEPS" --batch 4 --workers 2 --seed "$SEED" \
+    --save "$SANITY_DIR/sanity.wubu" >"$SANITY_DIR/sanity.log" 2>&1
+  if ! grep -qE 'tok/s|BPC|val_bpc' "$SANITY_DIR/sanity.log"; then
+    echo "[bootstrap] sanity check produced no training telemetry" >&2
+    tail -n 20 "$SANITY_DIR/sanity.log" >&2
+    exit 1
+  fi
+  echo "[bootstrap] sanity check passed (${SANITY_STEPS} steps)"
+  rm -rf "$SANITY_DIR"
+  trap - EXIT
+fi
+
+# --- 4. Session deadline budget ----------------------------------------------
+if [ "$DEADLINE" -gt 0 ] 2>/dev/null; then
+  BUDGET_SECONDS="$(python3 - "$DEADLINE" "$SAFETY_MARGIN" <<'PYEOF'
+import sys, time
+deadline, margin = float(sys.argv[1]), float(sys.argv[2])
+remaining = max(0, int(deadline - time.time() - margin))
+print(remaining)
+PYEOF
+)"
+  if [ "$BUDGET_SECONDS" -le 0 ]; then
+    echo "[bootstrap] session deadline reached; not starting training" >&2
+    exit 0
+  fi
+  if [ "$MAX_SECONDS" -le 0 ] 2>/dev/null || [ "$BUDGET_SECONDS" -lt "$MAX_SECONDS" ]; then
+    MAX_SECONDS="$BUDGET_SECONDS"
+  fi
+  echo "[bootstrap] session deadline budget: ${MAX_SECONDS}s"
+fi
+
+if [ -n "$RESUME" ] && [ "$SAVE" = "checkpoints/wubu_remote.wubu" ]; then
+  SAVE="$RESUME"
+fi
+RESUME_ARGS=()
+if [ -n "$RESUME" ]; then
+  if [ -f "$RESUME" ]; then
+    RESUME_ARGS=(--resume "$RESUME")
+    echo "[bootstrap] resuming from $RESUME"
+  else
+    echo "[bootstrap] resume path $RESUME not found; starting a fresh checkpoint"
+  fi
+fi
+
+# --- 5. Stream HF Parquet training -------------------------------------------
+TRAIN_LOG="$LOG_DIR/wubu_remote_train.log"
+MEGA_ARGS=(--mega-catalog research/hf_parquet_mega_2000.json --mega-stage "$STAGE")
+if [ -n "$TIER" ]; then
+  MEGA_ARGS+=(--mega-tier "$TIER")
+fi
+if [ "$LIMIT" -gt 0 ] 2>/dev/null; then
+  MEGA_ARGS+=(--mega-limit "$LIMIT")
+fi
+if [ "$MAX_BYTES" -gt 0 ] 2>/dev/null; then
+  MEGA_ARGS+=(--max-bytes "$MAX_BYTES")
+fi
+MAX_SECONDS_ARGS=()
+if [ "$MAX_SECONDS" -gt 0 ] 2>/dev/null; then
+  MAX_SECONDS_ARGS=(--max-seconds "$MAX_SECONDS")
+fi
+
+echo "[bootstrap] training: steps=$STEPS batch=$BATCH workers=$WORKERS scale=$SCALE stage=$STAGE save=$SAVE"
+python3 scripts/stream_parquet.py "${MEGA_ARGS[@]}" --seed "$SEED" 2>>"$TRAIN_LOG" \
+  | ./wubu_fast --stream-stdin ${RESUME_ARGS[@]+"${RESUME_ARGS[@]}"} \
+      --save "$SAVE" --save-opt \
+      --steps "$STEPS" --batch "$BATCH" --workers "$WORKERS" --scale "$SCALE" \
+      ${MAX_SECONDS_ARGS[@]+"${MAX_SECONDS_ARGS[@]}"} >>"$TRAIN_LOG" 2>&1
+
+STATUS=0
+python3 - "$SAVE" "$BACKEND" "$CPU_FEATURES" "$STEPS" "$STAGE" <<'PYEOF' >"$LOG_DIR/bootstrap_result.json"
+import json, os, sys, time
+save, backend, cpu_features, steps, stage = sys.argv[1:6]
+try:
+    size = os.path.getsize(save)
+except OSError:
+    size = 0
+print(json.dumps({
+    "schema": "wubu.gpu_full_send.bootstrap_result",
+    "checkpoint": save,
+    "checkpoint_bytes": size,
+    "backend": backend,
+    "cpu_features": cpu_features,
+    "steps": int(steps),
+    "stage": stage,
+    "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+}, indent=2, sort_keys=True))
+PYEOF
+echo "[bootstrap] done; checkpoint=$SAVE log=$TRAIN_LOG"
+exit "$STATUS"
