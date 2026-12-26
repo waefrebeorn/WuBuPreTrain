@@ -8,11 +8,33 @@
 #include "wubu_omni_reason.h"
 
 #include <float.h>
+#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
 static const double REASON_PI = 3.14159265358979323846;
+
+/* Deterministic finite-value sanitizer: NaN falls back, infinities clamp to a
+ * signed finite bound so no caller ever observes NaN/Inf. */
+static double reason_finite_or(double x, double fallback)
+{
+    return isfinite(x) ? x : fallback;
+}
+
+static double reason_nonneg(double x)
+{
+    if (!isfinite(x) || x <= 0.0) {
+        return 0.0;
+    }
+    return x;
+}
+
+/* Positive epsilon floor derived from DBL_MIN rather than a baked constant. */
+static double reason_floor(double x)
+{
+    return (isfinite(x) && x > 0.0) ? x : DBL_MIN;
+}
 
 const char *wubu_reason_modality_name(WuBuReasonModality mod)
 {
@@ -68,6 +90,9 @@ double wubu_reason_z_loss(const double *logits, size_t n_classes,
     if (logits == NULL || cfg == NULL || n_classes == 0) {
         return 0.0;
     }
+    if (!isfinite(cfg->z_loss_weight) || cfg->z_loss_weight <= 0.0) {
+        return 0.0;
+    }
     double max_logit = logits[0];
     if (!isfinite(max_logit)) {
         return 0.0;
@@ -88,12 +113,34 @@ double wubu_reason_z_loss(const double *logits, size_t n_classes,
     if (!isfinite(log_z)) {
         return 0.0;
     }
-    return cfg->z_loss_weight * log_z * log_z;
+    double weight = cfg->z_loss_weight;
+    /* Clamp log Z so the squared term and its weight product stay finite. */
+    double log_z_cap = sqrt(DBL_MAX / weight);
+    if (!isfinite(log_z_cap)) {
+        log_z_cap = DBL_MAX;
+    }
+    if (log_z > log_z_cap) {
+        log_z = log_z_cap;
+    }
+    if (log_z < -log_z_cap) {
+        log_z = -log_z_cap;
+    }
+    double loss = weight * log_z * log_z;
+    if (!isfinite(loss) || loss < 0.0) {
+        return DBL_MAX;
+    }
+    return loss;
 }
 
 double wubu_reason_softcap_scalar(double logit, double cap)
 {
-    if (cap <= 0.0) {
+    if (!isfinite(logit)) {
+        if (isinf(logit) && isfinite(cap) && cap > 0.0) {
+            return (logit > 0.0) ? cap : -cap;
+        }
+        return 0.0;
+    }
+    if (!isfinite(cap) || cap <= 0.0) {
         return logit;
     }
     return cap * tanh(logit / cap);
@@ -104,7 +151,12 @@ int wubu_reason_softcap(double *logits, size_t n, double cap)
     if (logits == NULL && n > 0) {
         return -1;
     }
-    if (cap <= 0.0) {
+    if (!isfinite(cap) || cap <= 0.0) {
+        for (size_t i = 0; i < n; i++) {
+            if (!isfinite(logits[i])) {
+                logits[i] = 0.0;
+            }
+        }
         return 0;
     }
     for (size_t i = 0; i < n; i++) {
@@ -139,19 +191,40 @@ double wubu_reason_flow_sample_timestep(const WuBuReasonFlowCfg *cfg,
     if (cfg == NULL || rng == NULL) {
         return 0.5;
     }
+    double mean = reason_finite_or(cfg->timestep_mean, 0.0);
+    double std = reason_finite_or(cfg->timestep_std, 0.0);
+    if (std < 0.0) {
+        std = -std;
+    }
+    double eps = cfg->timestep_eps;
+    if (!isfinite(eps) || eps <= 0.0 || eps >= 0.5) {
+        eps = DBL_EPSILON;
+    }
     double u1 = wubu_reason_rng_uniform(rng);
     double u2 = wubu_reason_rng_uniform(rng);
     if (u1 < 1.0e-12) {
         u1 = 1.0e-12;
     }
     double z = sqrt(-2.0 * log(u1)) * cos(2.0 * REASON_PI * u2);
-    double logit = cfg->timestep_mean + cfg->timestep_std * z;
-    double t = 1.0 / (1.0 + exp(-logit));
-    if (t < cfg->timestep_eps) {
-        t = cfg->timestep_eps;
+    double logit = mean + std * z;
+    if (!isfinite(logit)) {
+        logit = (logit > 0.0) ? DBL_MAX : -DBL_MAX;
     }
-    if (t > 1.0 - cfg->timestep_eps) {
-        t = 1.0 - cfg->timestep_eps;
+    /* Overflow-safe logistic; the closed form matches 1/(1+exp(-logit)). */
+    double t;
+    if (logit >= 0.0) {
+        double e = exp(-logit);
+        t = 1.0 / (1.0 + e);
+    } else {
+        double e = exp(logit);
+        t = e / (1.0 + e);
+    }
+    t = reason_finite_or(t, (logit >= 0.0) ? 1.0 : 0.0);
+    if (t < eps) {
+        t = eps;
+    }
+    if (t > 1.0 - eps) {
+        t = 1.0 - eps;
     }
     return t;
 }
@@ -163,12 +236,32 @@ double wubu_reason_flow_matching_loss(const double *target_velocity,
     if (target_velocity == NULL || pred_velocity == NULL || n == 0) {
         return 0.0;
     }
-    double sum = 0.0;
+    /* Streaming mean keeps huge widths from overflowing the accumulator and
+     * skips non-finite terms deterministically. */
+    double mean = 0.0;
     for (size_t i = 0; i < n; i++) {
-        double diff = target_velocity[i] - pred_velocity[i];
-        sum += diff * diff;
+        double a = target_velocity[i];
+        double b = pred_velocity[i];
+        double diff = 0.0;
+        if (isfinite(a) && isfinite(b)) {
+            diff = a - b;
+        }
+        if (!isfinite(diff)) {
+            diff = 0.0;
+        }
+        double term = diff * diff;
+        if (!isfinite(term)) {
+            term = DBL_MAX;
+        }
+        mean += (term - mean) / (double)(i + 1u);
+        if (!isfinite(mean)) {
+            mean = DBL_MAX;
+        }
     }
-    return sum / (double)n;
+    if (!isfinite(mean) || mean < 0.0) {
+        return 0.0;
+    }
+    return mean;
 }
 
 double wubu_reason_flow_lambda(const WuBuReasonFlowCfg *cfg, double ar_ce,
@@ -177,23 +270,37 @@ double wubu_reason_flow_lambda(const WuBuReasonFlowCfg *cfg, double ar_ce,
     if (cfg == NULL) {
         return 1.0;
     }
-    double flow_var = flow_mse;
-    if (cfg->flow_ema > 0.0) {
+    double ar = reason_nonneg(ar_ce);
+    double flow_var = reason_nonneg(flow_mse);
+    double floor = reason_floor(cfg->variance_floor);
+    if (isfinite(cfg->flow_ema) && cfg->flow_ema > 0.0) {
         flow_var = cfg->flow_ema;
     }
-    double ratio = (ar_ce + cfg->variance_floor) /
-                   (flow_var + cfg->variance_floor);
-    if (ratio < 0.0) {
+    double ratio = (ar + floor) / (flow_var + floor);
+    if (!isfinite(ratio) || ratio < 0.0) {
         ratio = 0.0;
     }
-    double lambda = cfg->lambda_target * ratio;
-    if (lambda < cfg->lambda_min) {
-        lambda = cfg->lambda_min;
+    double target = (isfinite(cfg->lambda_target) && cfg->lambda_target >= 0.0)
+                        ? cfg->lambda_target : 1.0;
+    double lambda = target * ratio;
+    if (!isfinite(lambda)) {
+        lambda = target;
     }
-    if (lambda > cfg->lambda_max) {
-        lambda = cfg->lambda_max;
+    double lo = (isfinite(cfg->lambda_min) && cfg->lambda_min > 0.0)
+                    ? cfg->lambda_min : 0.0;
+    double hi = isfinite(cfg->lambda_max) ? cfg->lambda_max : DBL_MAX;
+    if (hi < lo) {
+        double tmp = lo;
+        lo = hi;
+        hi = tmp;
     }
-    return lambda;
+    if (lambda < lo) {
+        lambda = lo;
+    }
+    if (lambda > hi) {
+        lambda = hi;
+    }
+    return reason_finite_or(lambda, 1.0);
 }
 
 double wubu_reason_flow_observe(WuBuReasonFlowCfg *cfg, double flow_mse)
@@ -201,11 +308,23 @@ double wubu_reason_flow_observe(WuBuReasonFlowCfg *cfg, double flow_mse)
     if (cfg == NULL) {
         return 0.0;
     }
+    if (!isfinite(flow_mse) || flow_mse < 0.0) {
+        flow_mse = 0.0;
+    }
+    double beta = cfg->ema_beta;
+    if (!isfinite(beta) || beta < 0.0 || beta > 1.0) {
+        beta = 0.0;
+    }
+    if (!isfinite(cfg->flow_ema) || cfg->flow_ema < 0.0) {
+        cfg->flow_ema = 0.0;
+    }
     if (cfg->flow_ema <= 0.0) {
         cfg->flow_ema = flow_mse;
     } else {
-        cfg->flow_ema = cfg->ema_beta * cfg->flow_ema +
-                        (1.0 - cfg->ema_beta) * flow_mse;
+        cfg->flow_ema = beta * cfg->flow_ema + (1.0 - beta) * flow_mse;
+    }
+    if (!isfinite(cfg->flow_ema) || cfg->flow_ema < 0.0) {
+        cfg->flow_ema = 0.0;
     }
     return cfg->flow_ema;
 }
@@ -213,7 +332,14 @@ double wubu_reason_flow_observe(WuBuReasonFlowCfg *cfg, double flow_mse)
 double wubu_reason_transfusion_loss(double ar_ce, double flow_mse,
                                     double lambda_flow)
 {
-    return ar_ce + lambda_flow * flow_mse;
+    double ar = reason_nonneg(ar_ce);
+    double flow = reason_nonneg(flow_mse);
+    double lambda = reason_nonneg(lambda_flow);
+    double loss = ar + lambda * flow;
+    if (!isfinite(loss) || loss < 0.0) {
+        return DBL_MAX;
+    }
+    return loss;
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -290,17 +416,33 @@ double wubu_reason_missing_modality_penalty(const double *full_loss,
                                             double weight)
 {
     if (full_loss == NULL || partial_loss == NULL || n_modalities == 0 ||
-        weight <= 0.0) {
+        !isfinite(weight) || weight <= 0.0) {
         return 0.0;
     }
     double sum = 0.0;
     for (uint32_t m = 0; m < n_modalities; m++) {
-        double excess = partial_loss[m] - full_loss[m];
+        double f = full_loss[m];
+        double p = partial_loss[m];
+        if (!isfinite(f) || !isfinite(p)) {
+            continue;
+        }
+        double excess = p - f;
+        if (!isfinite(excess)) {
+            continue;
+        }
         if (excess > 0.0) {
             sum += excess;
+            if (!isfinite(sum)) {
+                sum = DBL_MAX;
+                break;
+            }
         }
     }
-    return weight * sum / (double)n_modalities;
+    double out = weight * sum / (double)n_modalities;
+    if (!isfinite(out) || out < 0.0) {
+        return DBL_MAX;
+    }
+    return out;
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -344,8 +486,18 @@ uint32_t wubu_reason_curriculum_stage(double progress,
     if (cfg == NULL) {
         return 0;
     }
+    if (!isfinite(progress)) {
+        return (progress > 0.0) ? (WUBU_REASON_MAX_STAGES - 1u) : 0u;
+    }
     for (uint32_t s = 0; s < WUBU_REASON_MAX_STAGES; s++) {
-        if (progress < cfg->stage_end[s]) {
+        double bound = cfg->stage_end[s];
+        if (!isfinite(bound)) {
+            if (isinf(bound) && bound > 0.0) {
+                return s;
+            }
+            continue;
+        }
+        if (progress < bound) {
             return s;
         }
     }
@@ -359,13 +511,26 @@ int wubu_reason_curriculum_plan(double progress,
     if (cfg == NULL || out == NULL) {
         return -1;
     }
+    memset(out, 0, sizeof(*out));
     uint32_t stage = wubu_reason_curriculum_stage(progress, cfg);
     out->stage = stage;
-    memcpy(out->mix, cfg->modality_mix[stage], sizeof(out->mix));
-    out->backbone_lr_mult = cfg->backbone_lr[stage];
-    out->vision_lr_mult = cfg->vision_lr[stage];
-    out->audio_lr_mult = cfg->audio_lr[stage];
-    out->codec_lr_mult = cfg->codec_lr[stage];
+    double mix_sum = 0.0;
+    for (uint32_t m = 0; m < WUBU_REASON_MAX_MODALITIES; m++) {
+        double v = cfg->modality_mix[stage][m];
+        if (!isfinite(v) || v < 0.0) {
+            v = 0.0;
+        }
+        out->mix[m] = v;
+        mix_sum += v;
+    }
+    if (!isfinite(mix_sum) || mix_sum <= 0.0) {
+        memset(out->mix, 0, sizeof(out->mix));
+        out->mix[WUBU_REASON_MOD_TEXT] = 1.0;
+    }
+    out->backbone_lr_mult = reason_nonneg(cfg->backbone_lr[stage]);
+    out->vision_lr_mult = reason_nonneg(cfg->vision_lr[stage]);
+    out->audio_lr_mult = reason_nonneg(cfg->audio_lr[stage]);
+    out->codec_lr_mult = reason_nonneg(cfg->codec_lr[stage]);
     return 0;
 }
 
@@ -1333,13 +1498,17 @@ int wubu_reason_pcm16_decode(const uint8_t *bytes, size_t n_bytes,
     if (bytes == NULL || out == NULL) {
         return -1;
     }
-    size_t samples = n_bytes / 2;
-    if (samples > cap) {
+    size_t samples = n_bytes / 2u;
+    if (samples > cap || samples > (size_t)INT_MAX) {
         return -1;
     }
     for (size_t i = 0; i < samples; i++) {
-        int16_t s = (int16_t)reason_rd_le16(bytes + 2 * i);
-        out[i] = (double)s / 32768.0;
+        int16_t s = (int16_t)reason_rd_le16(bytes + 2u * i);
+        double v = (double)s / 32768.0;
+        if (!isfinite(v)) {
+            v = 0.0;
+        }
+        out[i] = v;
     }
     return (int)samples;
 }
@@ -1349,21 +1518,39 @@ int wubu_reason_zephyr_encode_tile(const double *pcm, size_t n_samples,
                                    double *tile_out)
 {
     if (pcm == NULL || cfg == NULL || tile_out == NULL ||
-        cfg->tile_cols == 0 || cfg->frames_per_col == 0 ||
-        n_samples < (size_t)cfg->tile_cols * cfg->frames_per_col) {
+        cfg->tile_cols == 0 || cfg->frames_per_col == 0) {
+        return -1;
+    }
+    size_t cols = (size_t)cfg->tile_cols;
+    size_t frames = (size_t)cfg->frames_per_col;
+    if (cols > SIZE_MAX / frames || cols > SIZE_MAX / 3u) {
+        return -1;
+    }
+    size_t need = cols * frames;
+    if (need > n_samples) {
         return -1;
     }
     double limit = cfg->clip_limit;
-    if (limit <= 0.0 || limit > 1.0) {
+    if (!isfinite(limit) || limit <= 0.0 || limit > 1.0) {
         limit = 1.0;
     }
-    for (uint32_t col = 0; col < cfg->tile_cols; col++) {
-        size_t base = (size_t)col * cfg->frames_per_col;
-        double vmax = -1.0e9;
-        double vmin = 1.0e9;
+    for (size_t col = 0; col < cols; col++) {
+        size_t base = col * frames;
+        double vmax = -DBL_MAX;
+        double vmin = DBL_MAX;
         double sumsq = 0.0;
-        for (uint32_t k = 0; k < cfg->frames_per_col; k++) {
+        for (size_t k = 0; k < frames; k++) {
             double v = pcm[base + k];
+            if (!isfinite(v)) {
+                v = 0.0;
+            }
+            /* PCM16 decodes into [-1, 1]; clamp so extreme-scale inputs can
+             * neither overflow sumsq nor leak NaN into the tile. */
+            if (v > 1.0) {
+                v = 1.0;
+            } else if (v < -1.0) {
+                v = -1.0;
+            }
             if (v > vmax) {
                 vmax = v;
             }
@@ -1372,52 +1559,69 @@ int wubu_reason_zephyr_encode_tile(const double *pcm, size_t n_samples,
             }
             sumsq += v * v;
         }
-        double rms = sqrt(sumsq / (double)cfg->frames_per_col);
+        double rms = reason_finite_or(sqrt(sumsq / (double)frames), 0.0);
         double r = 0.5 * (vmax + 1.0);
         double g = 0.5 * (vmin + 1.0);
         double b = rms;
-        if (r < 0.0) {
+        if (!isfinite(r) || r < 0.0) {
             r = 0.0;
         }
         if (r > limit) {
             r = limit;
         }
-        if (g < 0.0) {
+        if (!isfinite(g) || g < 0.0) {
             g = 0.0;
         }
         if (g > limit) {
             g = limit;
         }
-        if (b < 0.0) {
+        if (!isfinite(b) || b < 0.0) {
             b = 0.0;
         }
         if (b > limit) {
             b = limit;
         }
-        tile_out[col * 3 + 0] = r;
-        tile_out[col * 3 + 1] = g;
-        tile_out[col * 3 + 2] = b;
+        tile_out[col * 3u + 0u] = r;
+        tile_out[col * 3u + 1u] = g;
+        tile_out[col * 3u + 2u] = b;
     }
     return 0;
 }
 
-double wubu_reason_zephyr_tile_fidelity_db(const double *pcm, size_t n_samples,
+double wubu_reason_zephyr_tile_fidelity_db(const double *pcm,
+                                           size_t n_samples,
                                            const WuBuReasonZephyrCfg *cfg)
 {
     if (pcm == NULL || cfg == NULL || cfg->tile_cols == 0 ||
-        cfg->frames_per_col == 0 ||
-        n_samples < (size_t)cfg->tile_cols * cfg->frames_per_col) {
+        cfg->frames_per_col == 0) {
+        return -1.0;
+    }
+    size_t cols = (size_t)cfg->tile_cols;
+    size_t frames = (size_t)cfg->frames_per_col;
+    if (cols > SIZE_MAX / frames) {
+        return -1.0;
+    }
+    size_t need = cols * frames;
+    if (need > n_samples || !isfinite(cfg->sr_target_db)) {
         return -1.0;
     }
     double signal = 0.0;
     double noise = 0.0;
-    for (uint32_t col = 0; col < cfg->tile_cols; col++) {
-        size_t base = (size_t)col * cfg->frames_per_col;
-        double vmax = -1.0e9;
-        double vmin = 1.0e9;
+    for (size_t col = 0; col < cols; col++) {
+        size_t base = col * frames;
+        double vmax = -DBL_MAX;
+        double vmin = DBL_MAX;
         double sumsq = 0.0;
-        for (uint32_t k = 0; k < cfg->frames_per_col; k++) {
+        for (size_t k = 0; k < frames; k++) {
             double v = pcm[base + k];
+            if (!isfinite(v)) {
+                v = 0.0;
+            }
+            if (v > 1.0) {
+                v = 1.0;
+            } else if (v < -1.0) {
+                v = -1.0;
+            }
             if (v > vmax) {
                 vmax = v;
             }
@@ -1426,12 +1630,15 @@ double wubu_reason_zephyr_tile_fidelity_db(const double *pcm, size_t n_samples,
             }
             sumsq += v * v;
         }
-        double rms = sqrt(sumsq / (double)cfg->frames_per_col);
+        double rms = reason_finite_or(sqrt(sumsq / (double)frames), 0.0);
         /* Recover peak-to-peak amplitude from the encoded R/G cells. */
         double amp = 0.5 * (vmax - vmin);
         signal += rms * rms;
         double err = rms - amp * 0.70710678118654752440;
         noise += err * err;
+        if (!isfinite(signal) || !isfinite(noise)) {
+            return -1.0;
+        }
     }
     if (noise <= 1.0e-18) {
         return 120.0;
@@ -1439,7 +1646,12 @@ double wubu_reason_zephyr_tile_fidelity_db(const double *pcm, size_t n_samples,
     if (signal <= 1.0e-18) {
         return 0.0;
     }
-    return 10.0 * log10(signal / noise);
+    double ratio = signal / noise;
+    if (!isfinite(ratio) || ratio <= 0.0) {
+        return -1.0;
+    }
+    double db = 10.0 * log10(ratio);
+    return isfinite(db) ? db : 120.0;
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -1692,11 +1904,22 @@ static uint8_t reason_paeth(uint8_t a, uint8_t b, uint8_t c)
     return c;
 }
 
+static bool reason_png_chunk_type_valid(const uint8_t *type)
+{
+    for (int i = 0; i < 4; i++) {
+        uint8_t c = type[i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 int wubu_reason_png_decode(const uint8_t *data, size_t len,
                            WuBuReasonImage *out)
 {
     static const uint8_t sig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
-    if (data == NULL || out == NULL || len < 8) {
+    if (data == NULL || out == NULL || len <= 8u) {
         return -1;
     }
     memset(out, 0, sizeof(*out));
@@ -1706,19 +1929,35 @@ int wubu_reason_png_decode(const uint8_t *data, size_t len,
     size_t pos = 8;
     uint32_t width = 0, height = 0;
     uint8_t depth = 0, color = 0, interlace = 0;
-    int have_ihdr = 0, have_iend = 0;
+    int have_ihdr = 0, have_iend = 0, seen_idat = 0, idat_closed = 0;
+    int first_chunk = 1;
     uint8_t *idat = NULL;
     size_t idat_len = 0, idat_cap = 0;
-    while (pos + 12u <= len && !have_iend) {
+    while (pos < len && !have_iend) {
+        if (len - pos < 12u) {
+            free(idat);
+            return -1;
+        }
         uint32_t clen = reason_rd_be32(data + pos);
         const uint8_t *ctype = data + pos + 4;
-        if ((size_t)clen + 12u > len - pos) {
+        if (!reason_png_chunk_type_valid(ctype)) {
+            free(idat);
+            return -1;
+        }
+        if ((size_t)clen > len - pos - 12u) {
             free(idat);
             return -1;
         }
         const uint8_t *cdata = data + pos + 8;
+        if (first_chunk) {
+            if (memcmp(ctype, "IHDR", 4) != 0 || clen != 13u) {
+                free(idat);
+                return -1;
+            }
+            first_chunk = 0;
+        }
         if (memcmp(ctype, "IHDR", 4) == 0) {
-            if (clen < 13) {
+            if (have_ihdr || clen != 13u) {
                 free(idat);
                 return -1;
             }
@@ -1726,11 +1965,22 @@ int wubu_reason_png_decode(const uint8_t *data, size_t len,
             height = reason_rd_be32(cdata + 4);
             depth = cdata[8];
             color = cdata[9];
+            uint8_t compression = cdata[10];
+            uint8_t filter = cdata[11];
             interlace = cdata[12];
+            if (compression != 0u || filter != 0u) {
+                free(idat);
+                return -1;
+            }
             have_ihdr = 1;
         } else if (memcmp(ctype, "IDAT", 4) == 0) {
+            if (!have_ihdr || idat_closed) {
+                free(idat);
+                return -1;
+            }
             if (clen > 0u) {
-                if (clen > 64u * 1024u * 1024u || idat_len > SIZE_MAX - clen) {
+                if (clen > 64u * 1024u * 1024u ||
+                    idat_len > 64u * 1024u * 1024u - clen) {
                     free(idat);
                     return -1;
                 }
@@ -1754,9 +2004,17 @@ int wubu_reason_png_decode(const uint8_t *data, size_t len,
                 }
                 memcpy(idat + idat_len, cdata, clen);
                 idat_len += clen;
+                seen_idat = 1;
             }
         } else if (memcmp(ctype, "IEND", 4) == 0) {
+            if (!have_ihdr || clen != 0u || !seen_idat) {
+                free(idat);
+                return -1;
+            }
             have_iend = 1;
+        } else if (seen_idat) {
+            /* Any non-IDAT chunk closes the consecutive IDAT run. */
+            idat_closed = 1;
         }
         pos += (size_t)clen + 12u;
     }
@@ -1769,7 +2027,19 @@ int wubu_reason_png_decode(const uint8_t *data, size_t len,
         return -1;
     }
     size_t channels = (color == 6) ? 4u : 3u;
+    if ((size_t)width > SIZE_MAX / channels) {
+        free(idat);
+        return -1;
+    }
     size_t row_bytes = (size_t)width * channels;
+    if (row_bytes == SIZE_MAX) {
+        free(idat);
+        return -1;
+    }
+    if ((size_t)height > SIZE_MAX / (row_bytes + 1u)) {
+        free(idat);
+        return -1;
+    }
     size_t raw_size = (size_t)height * (row_bytes + 1u);
     if (raw_size > 64u * 1024u * 1024u) {
         free(idat);
@@ -1790,6 +2060,11 @@ int wubu_reason_png_decode(const uint8_t *data, size_t len,
     }
     free(idat);
 
+    if ((size_t)width > SIZE_MAX / (size_t)height ||
+        (size_t)width * (size_t)height > SIZE_MAX / channels) {
+        free(raw);
+        return -1;
+    }
     uint8_t *pixels = (uint8_t *)malloc((size_t)width * (size_t)height *
                                         channels);
     if (pixels == NULL) {
@@ -1841,13 +2116,27 @@ int wubu_reason_png_has_iend(const uint8_t *data, size_t len)
         return 0;
     }
     size_t pos = 8;
-    while (pos + 12u <= len) {
-        uint32_t clen = reason_rd_be32(data + pos);
-        if ((size_t)clen + 12u > len - pos) {
+    int first_chunk = 1;
+    while (pos < len) {
+        if (len - pos < 12u) {
             return 0;
         }
-        if (memcmp(data + pos + 4, "IEND", 4) == 0) {
-            return 1;
+        uint32_t clen = reason_rd_be32(data + pos);
+        const uint8_t *ctype = data + pos + 4;
+        if (!reason_png_chunk_type_valid(ctype)) {
+            return 0;
+        }
+        if ((size_t)clen > len - pos - 12u) {
+            return 0;
+        }
+        if (first_chunk) {
+            if (memcmp(ctype, "IHDR", 4) != 0 || clen != 13u) {
+                return 0;
+            }
+            first_chunk = 0;
+        }
+        if (memcmp(ctype, "IEND", 4) == 0) {
+            return (clen == 0u) ? 1 : 0;
         }
         pos += (size_t)clen + 12u;
     }
@@ -1861,7 +2150,7 @@ int wubu_reason_jpeg_probe(const uint8_t *data, size_t len,
         return -1;
     }
     size_t pos = 2;
-    while (pos + 1 < len) {
+    while (pos < len) {
         if (data[pos] != 0xFF) {
             pos++;
             continue;
@@ -1873,15 +2162,23 @@ int wubu_reason_jpeg_probe(const uint8_t *data, size_t len,
             break;
         }
         uint8_t marker = data[pos++];
-        if (marker == 0xD8 || marker == 0xD9 || marker == 0x01 ||
+        if (marker == 0x00) {
+            /* Byte-stuffed 0xFF inside entropy-coded data. */
+            continue;
+        }
+        if (marker == 0xD8 || marker == 0x01 ||
             (marker >= 0xD0 && marker <= 0xD7)) {
             continue;
         }
-        if (pos + 2 > len) {
+        if (marker == 0xD9) {
+            /* EOI reached before any SOF marker. */
+            break;
+        }
+        if (len - pos < 2u) {
             return -1;
         }
         uint16_t seg_len = reason_rd_be16(data + pos);
-        if (seg_len < 2 || pos + seg_len > len) {
+        if (seg_len < 2u || (size_t)seg_len > len - pos) {
             return -1;
         }
         int is_sof = (marker == 0xC0 || marker == 0xC1 || marker == 0xC2 ||
@@ -1890,11 +2187,14 @@ int wubu_reason_jpeg_probe(const uint8_t *data, size_t len,
                       marker == 0xCB || marker == 0xCD || marker == 0xCE ||
                       marker == 0xCF);
         if (is_sof) {
-            if (seg_len < 7) {
+            if (seg_len < 7u) {
                 return -1;
             }
             uint32_t h = reason_rd_be16(data + pos + 3);
             uint32_t w = reason_rd_be16(data + pos + 5);
+            if (w == 0u || h == 0u) {
+                return -1;
+            }
             if (width_out != NULL) {
                 *width_out = w;
             }
@@ -1921,47 +2221,75 @@ int wubu_reason_wav_decode(const uint8_t *data, size_t len,
     if (memcmp(data, "RIFF", 4) != 0 || memcmp(data + 8, "WAVE", 4) != 0) {
         return -1;
     }
+    uint32_t riff_size = reason_rd_le32(data + 4);
+    if (riff_size < 4u || (size_t)riff_size > len - 8u) {
+        return -1;
+    }
+    size_t limit = (size_t)riff_size + 8u;
     size_t pos = 12;
     uint32_t channels = 0, sample_rate = 0, bits = 0;
+    int have_fmt = 0;
     const uint8_t *pcm = NULL;
     size_t pcm_len = 0;
-    while (pos + 8u <= len) {
+    while (pos < limit && limit - pos >= 8u) {
         const uint8_t *id = data + pos;
         uint32_t csize = reason_rd_le32(data + pos + 4);
-        if ((size_t)csize > len - pos - 8u) {
-            break;
+        if ((size_t)csize > limit - pos - 8u) {
+            return -1;
         }
         const uint8_t *cdata = data + pos + 8;
         if (memcmp(id, "fmt ", 4) == 0) {
-            if (csize < 16) {
+            if (have_fmt || csize < 16u) {
                 return -1;
             }
             uint16_t format = reason_rd_le16(cdata);
             channels = reason_rd_le16(cdata + 2);
             sample_rate = reason_rd_le32(cdata + 4);
+            uint16_t block_align = reason_rd_le16(cdata + 12);
             bits = reason_rd_le16(cdata + 14);
-            if (format != 1) {
+            if (format != 1u || channels == 0u || channels > 64u ||
+                sample_rate == 0u || bits != 16u) {
                 return -1;
             }
+            if (block_align != 0u && block_align != channels * 2u) {
+                return -1;
+            }
+            have_fmt = 1;
         } else if (memcmp(id, "data", 4) == 0) {
+            if (!have_fmt || csize == 0u) {
+                return -1;
+            }
             pcm = cdata;
             pcm_len = csize;
+            break;
         }
         pos += 8u + (size_t)csize + ((size_t)csize & 1u);
     }
-    if (pcm == NULL || channels == 0 || bits != 16 || sample_rate == 0) {
+    if (!have_fmt || pcm == NULL || pcm_len == 0u) {
         return -1;
     }
     size_t n_samples = pcm_len / 2u;
-    size_t n_frames = n_samples / channels;
-    n_samples = n_frames * channels;
+    size_t n_frames = n_samples / (size_t)channels;
+    n_samples = n_frames * (size_t)channels;
+    if (n_samples == 0u || n_samples > SIZE_MAX / sizeof(double)) {
+        return -1;
+    }
     double *samples = (double *)malloc(n_samples * sizeof(double));
     if (samples == NULL) {
         return -1;
     }
     for (size_t i = 0; i < n_samples; i++) {
-        int16_t s = (int16_t)reason_rd_le16(pcm + 2 * i);
-        samples[i] = (double)s / 32768.0;
+        int16_t s = (int16_t)reason_rd_le16(pcm + 2u * i);
+        double v = (double)s / 32768.0;
+        if (!isfinite(v)) {
+            v = 0.0;
+        }
+        if (v > 1.0) {
+            v = 1.0;
+        } else if (v < -1.0) {
+            v = -1.0;
+        }
+        samples[i] = v;
     }
     out->sample_rate = sample_rate;
     out->channels = channels;
