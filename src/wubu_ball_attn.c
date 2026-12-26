@@ -9,11 +9,346 @@
 #endif
 #include "wubu_tiling.h"
 
+#include <float.h>
 #include <math.h>
+#include <stdbool.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define WBA_STACK_D 64u
+
+/* Deterministic, structured status codes. Every public entry point returns
+ * one of these (success is always 0). */
+#define WBA_OK              0
+#define WBA_ERR_INVALID   (-1)
+#define WBA_ERR_NONFINITE (-2)
+#define WBA_ERR_CAPACITY  (-3)
+#define WBA_ERR_ALLOC     (-4)
+
+/* Numerical safety envelope. These are guards (not manifold constants): every
+ * curvature/scale is still supplied by config + learnable parameters. */
+#define WBA_BALL_Q_BOUND   0.998
+#define WBA_QTILE          64u
+#define WBA_LOG_BETA_LIMIT 20.0
+
+static int wba_finite_f32(const float *x, size_t n)
+{
+    if (!x) return 0;
+    for (size_t i = 0; i < n; i++) if (!isfinite((double)x[i])) return 0;
+    return 1;
+}
+
+static int wba_finite_f64(const double *x, size_t n)
+{
+    if (!x) return 0;
+    for (size_t i = 0; i < n; i++) if (!isfinite(x[i])) return 0;
+    return 1;
+}
+
+/* ---------------- Runtime ISA dispatch for the geodesic reductions --------- */
+#if defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#define WBA_X86_DISPATCH 1
+#else
+#define WBA_X86_DISPATCH 0
+#endif
+
+enum {
+    WBA_ISA_SCALAR = 0,
+    WBA_ISA_AVX2   = 1,
+    WBA_ISA_AVX512 = 2
+};
+
+static _Thread_local int g_wba_force_isa = -1;
+
+static int wba_isa_detect(void)
+{
+#if WBA_X86_DISPATCH && defined(__GNUC__)
+    __builtin_cpu_init();
+    if (__builtin_cpu_supports("avx512f")) return WBA_ISA_AVX512;
+    if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) return WBA_ISA_AVX2;
+#endif
+    return WBA_ISA_SCALAR;
+}
+
+static int wba_isa_level(void)
+{
+    static _Thread_local int cached = -1;
+    if (g_wba_force_isa >= 0) return g_wba_force_isa;
+    if (cached < 0) cached = wba_isa_detect();
+    return cached;
+}
+
+static void wba_geo_stats_scalar(const double *q, const double *k, size_t d,
+                                 double *out_diff2, double *out_q2, double *out_k2)
+{
+    double diff2 = 0.0, q2 = 0.0, k2 = 0.0;
+    for (size_t j = 0; j < d; j++) {
+        double dq = q[j] - k[j];
+        diff2 += dq * dq;
+        q2 += q[j] * q[j];
+        k2 += k[j] * k[j];
+    }
+    *out_diff2 = diff2; *out_q2 = q2; *out_k2 = k2;
+}
+
+static double wba_dot_scalar(const double *a, const double *b, size_t d)
+{
+    double s = 0.0;
+    for (size_t j = 0; j < d; j++) s += a[j] * b[j];
+    return s;
+}
+
+#if WBA_X86_DISPATCH
+__attribute__((target("avx2,fma")))
+static double wba_hsum256(__m256d v)
+{
+    __m128d lo = _mm256_castpd256_pd128(v);
+    __m128d hi = _mm256_extractf128_pd(v, 1);
+    __m128d s = _mm_add_pd(lo, hi);
+    return _mm_cvtsd_f64(_mm_add_sd(s, _mm_unpackhi_pd(s, s)));
+}
+
+__attribute__((target("avx2,fma")))
+static void wba_geo_stats_avx2(const double *q, const double *k, size_t d,
+                               double *out_diff2, double *out_q2, double *out_k2)
+{
+    __m256d vd = _mm256_setzero_pd();
+    __m256d vq = _mm256_setzero_pd();
+    __m256d vk = _mm256_setzero_pd();
+    size_t j = 0;
+    for (; j + 3u < d; j += 4u) {
+        __m256d qj = _mm256_loadu_pd(q + j);
+        __m256d kj = _mm256_loadu_pd(k + j);
+        __m256d dj = _mm256_sub_pd(qj, kj);
+        vd = _mm256_fmadd_pd(dj, dj, vd);
+        vq = _mm256_fmadd_pd(qj, qj, vq);
+        vk = _mm256_fmadd_pd(kj, kj, vk);
+    }
+    double diff2 = wba_hsum256(vd);
+    double q2 = wba_hsum256(vq);
+    double k2 = wba_hsum256(vk);
+    for (; j < d; j++) {
+        double dq = q[j] - k[j];
+        diff2 += dq * dq; q2 += q[j] * q[j]; k2 += k[j] * k[j];
+    }
+    *out_diff2 = diff2; *out_q2 = q2; *out_k2 = k2;
+}
+
+__attribute__((target("avx2,fma")))
+static double wba_dot_avx2(const double *a, const double *b, size_t d)
+{
+    __m256d acc = _mm256_setzero_pd();
+    size_t j = 0;
+    for (; j + 3u < d; j += 4u)
+        acc = _mm256_fmadd_pd(_mm256_loadu_pd(a + j), _mm256_loadu_pd(b + j), acc);
+    double s = wba_hsum256(acc);
+    for (; j < d; j++) s += a[j] * b[j];
+    return s;
+}
+
+__attribute__((target("avx512f,fma")))
+static void wba_geo_stats_avx512(const double *q, const double *k, size_t d,
+                                 double *out_diff2, double *out_q2, double *out_k2)
+{
+    __m512d vd = _mm512_setzero_pd();
+    __m512d vq = _mm512_setzero_pd();
+    __m512d vk = _mm512_setzero_pd();
+    size_t j = 0;
+    for (; j + 7u < d; j += 8u) {
+        __m512d qj = _mm512_loadu_pd(q + j);
+        __m512d kj = _mm512_loadu_pd(k + j);
+        __m512d dj = _mm512_sub_pd(qj, kj);
+        vd = _mm512_fmadd_pd(dj, dj, vd);
+        vq = _mm512_fmadd_pd(qj, qj, vq);
+        vk = _mm512_fmadd_pd(kj, kj, vk);
+    }
+    double diff2 = _mm512_reduce_add_pd(vd);
+    double q2 = _mm512_reduce_add_pd(vq);
+    double k2 = _mm512_reduce_add_pd(vk);
+    for (; j < d; j++) {
+        double dq = q[j] - k[j];
+        diff2 += dq * dq; q2 += q[j] * q[j]; k2 += k[j] * k[j];
+    }
+    *out_diff2 = diff2; *out_q2 = q2; *out_k2 = k2;
+}
+
+__attribute__((target("avx512f,fma")))
+static double wba_dot_avx512(const double *a, const double *b, size_t d)
+{
+    __m512d acc = _mm512_setzero_pd();
+    size_t j = 0;
+    for (; j + 7u < d; j += 8u)
+        acc = _mm512_fmadd_pd(_mm512_loadu_pd(a + j), _mm512_loadu_pd(b + j), acc);
+    double s = _mm512_reduce_add_pd(acc);
+    for (; j < d; j++) s += a[j] * b[j];
+    return s;
+}
+#endif
+
+static void wba_geo_stats(const double *q, const double *k, size_t d,
+                          double *out_diff2, double *out_q2, double *out_k2)
+{
+    int lvl = wba_isa_level();
+#if WBA_X86_DISPATCH
+    if (lvl >= WBA_ISA_AVX512 && d >= 8u) {
+        wba_geo_stats_avx512(q, k, d, out_diff2, out_q2, out_k2);
+        return;
+    }
+    if (lvl >= WBA_ISA_AVX2 && d >= 4u) {
+        wba_geo_stats_avx2(q, k, d, out_diff2, out_q2, out_k2);
+        return;
+    }
+#endif
+    (void)lvl;
+    wba_geo_stats_scalar(q, k, d, out_diff2, out_q2, out_k2);
+}
+
+static double wba_dot(const double *a, const double *b, size_t d)
+{
+    int lvl = wba_isa_level();
+#if WBA_X86_DISPATCH
+    if (lvl >= WBA_ISA_AVX512 && d >= 8u) return wba_dot_avx512(a, b, d);
+    if (lvl >= WBA_ISA_AVX2 && d >= 4u) return wba_dot_avx2(a, b, d);
+#endif
+    (void)lvl;
+    return wba_dot_scalar(a, b, d);
+}
+
+/* ---------------- Bounded per-call scratch arena (reused, grow-only) ------- */
+typedef struct {
+    unsigned char *base;
+    size_t cap;
+    size_t used;
+} WbaArena;
+
+static _Thread_local WbaArena g_wba_arena = { NULL, 0u, 0u };
+static int g_wba_arena_registered = 0;
+
+static void wba_arena_release(void)
+{
+    free(g_wba_arena.base);
+    g_wba_arena.base = NULL;
+    g_wba_arena.cap = 0u;
+    g_wba_arena.used = 0u;
+}
+
+static int wba_arena_begin(size_t bytes)
+{
+    if (bytes < 4096u) bytes = 4096u;
+    if (bytes > g_wba_arena.cap) {
+        void *p = NULL;
+        if (posix_memalign(&p, 64u, bytes) != 0 || !p) return WBA_ERR_ALLOC;
+        free(g_wba_arena.base);
+        g_wba_arena.base = (unsigned char *)p;
+        g_wba_arena.cap = bytes;
+    }
+    if (!g_wba_arena_registered) {
+        atexit(wba_arena_release);
+        g_wba_arena_registered = 1;
+    }
+    g_wba_arena.used = 0u;
+    return WBA_OK;
+}
+
+static void *wba_arena_take(size_t bytes)
+{
+    size_t off = (g_wba_arena.used + 63u) & ~(size_t)63u;
+    if (off > g_wba_arena.cap || bytes > g_wba_arena.cap - off) return NULL;
+    g_wba_arena.used = off + bytes;
+    return g_wba_arena.base + off;
+}
+
+/* ---------------- Curvature tables (per-head, scheduled) ---------------- */
+typedef struct {
+    size_t n_heads;
+    double c[WUBU_BALL_ATTN_MAX_HEADS];
+} WbaCurvTable;
+
+static int wba_curvature_envelope(const WuBuBallAttnCfg *cfg, double *lo, double *hi)
+{
+    if (!cfg) return WBA_ERR_INVALID;
+    if (!isfinite(cfg->c_min) || !isfinite(cfg->c_max)) return WBA_ERR_NONFINITE;
+    double cmin = cfg->c_min;
+    double cmax = cfg->c_max;
+    if (cmax <= 0.0) return WBA_ERR_INVALID;
+    if (cmin < 0.0) cmin = 0.0;
+    if (cmin > cmax) { double swap = cmin; cmin = cmax; cmax = swap; }
+    /* Config-derived floor: never divide by a vanishing curvature. */
+    double floor = cmax * 1e-6;
+    if (floor < 1e-12) floor = 1e-12;
+    if (cmin < floor) cmin = floor;
+    *lo = cmin;
+    *hi = cmax;
+    return WBA_OK;
+}
+
+static double wba_curvature_clamp(const WuBuBallAttnCfg *cfg, double c)
+{
+    double lo = 1e-12, hi = 1.0;
+    if (wba_curvature_envelope(cfg, &lo, &hi) != WBA_OK) return 1e-12;
+    if (!isfinite(c)) return lo;
+    if (c < lo) c = lo;
+    if (c > hi) c = hi;
+    return c;
+}
+
+/* Fill a per-head curvature table. Explicit per-head raw alphas are used when
+ * supplied; otherwise every head shares the single learned alpha. */
+static int wba_curv_table_fill(const WuBuBallAttnCfg *cfg,
+                               const float *alpha_scalar,
+                               const double *alpha_heads,
+                               size_t n_heads,
+                               WbaCurvTable *tbl)
+{
+    if (!cfg || !tbl || n_heads == 0u || n_heads > WUBU_BALL_ATTN_MAX_HEADS) return WBA_ERR_INVALID;
+    double lo = 0.0, hi = 0.0;
+    int erc = wba_curvature_envelope(cfg, &lo, &hi);
+    if (erc != WBA_OK) return erc;
+    (void)lo; (void)hi;
+    tbl->n_heads = n_heads;
+    if (alpha_heads) {
+        if (!wba_finite_f64(alpha_heads, n_heads)) return WBA_ERR_NONFINITE;
+        for (size_t h = 0; h < n_heads; h++) {
+            double c = wubu_ball_attn_curvature(cfg->c_min, cfg->c_max, alpha_heads[h]);
+            tbl->c[h] = wba_curvature_clamp(cfg, c);
+        }
+    } else {
+        if (!alpha_scalar || !isfinite((double)*alpha_scalar)) return WBA_ERR_NONFINITE;
+        double c = wubu_ball_attn_curvature(cfg->c_min, cfg->c_max, (double)*alpha_scalar);
+        c = wba_curvature_clamp(cfg, c);
+        for (size_t h = 0; h < n_heads; h++) tbl->c[h] = c;
+    }
+    return WBA_OK;
+}
+
+/* Time-varying schedule: rotate the per-head curvature table once per period.
+ * period == 0 selects the unrotated table. */
+static void wba_curv_table_rotate(WbaCurvTable *tbl, uint32_t step, uint32_t period)
+{
+    if (!tbl || period == 0u || tbl->n_heads <= 1u) return;
+    size_t shift = (size_t)((step / period) % (uint32_t)tbl->n_heads);
+    if (shift == 0u) return;
+    double tmp[WUBU_BALL_ATTN_MAX_HEADS];
+    for (size_t h = 0; h < tbl->n_heads; h++) tmp[h] = tbl->c[(h + shift) % tbl->n_heads];
+    for (size_t h = 0; h < tbl->n_heads; h++) tbl->c[h] = tmp[h];
+}
+
+/* Clamp a ball point so c*||p||^2 <= WBA_BALL_Q_BOUND. Returns c*||p||^2. */
+static double wba_clamp_ball_point(double c, double *p, size_t d)
+{
+    double r2 = 0.0;
+    for (size_t j = 0; j < d; j++) r2 += p[j] * p[j];
+    if (!isfinite(r2)) return r2;
+    double q = c * r2;
+    if (q > WBA_BALL_Q_BOUND) {
+        double s = sqrt(WBA_BALL_Q_BOUND / q);
+        for (size_t j = 0; j < d; j++) p[j] *= s;
+        q = WBA_BALL_Q_BOUND;
+    }
+    return q;
+}
 
 /* ---------------- Scalar helpers ---------------- */
 static double wba_sigmoid(double x)
@@ -128,10 +463,16 @@ static void wba_lift_fwd(double c, double tau, const double *u, double *p, size_
 {
     double u2 = 0.0;
     for (size_t j = 0; j < d; j++) u2 += u[j] * u[j];
-    double inv_s = 1.0 / sqrt(1.0 + tau * u2);
+    if (!isfinite(u2)) {
+        for (size_t j = 0; j < d; j++) p[j] = 0.0;
+        return;
+    }
+    double denom = 1.0 + tau * u2;
+    double inv_s = (denom > 0.0 && isfinite(denom)) ? 1.0 / sqrt(denom) : 0.0;
     double w[WBA_STACK_D] = {0};
     for (size_t j = 0; j < d; j++) w[j] = u[j] * inv_s;
     wubu_exp_map_zero(c, w, p, d);
+    (void)wba_clamp_ball_point(c, p, d);
 }
 
 static void wba_lift_bwd(double c, double tau, const double *u, const double *dp,
@@ -182,6 +523,7 @@ static void wba_midpoint_fwd(double c, const double *const *pts, const double *w
     if (inside < 1e-15) inside = 1e-15;
     double denom = 1.0 + sqrt(inside);
     for (size_t j = 0; j < d; j++) out[j] = mK[j] / denom;
+    (void)wba_clamp_ball_point(c, out, d);
 }
 
 static void wba_midpoint_bwd(double c, const double *const *pts, const double *w,
@@ -259,17 +601,14 @@ static double wba_geo_score_fwd(double c, double beta, const double *q,
                                 const double *k, size_t d)
 {
     double diff2 = 0.0, q2 = 0.0, k2 = 0.0;
-    for (size_t j = 0; j < d; j++) {
-        double dj = q[j] - k[j];
-        diff2 += dj * dj;
-        q2 += q[j] * q[j];
-        k2 += k[j] * k[j];
-    }
+    wba_geo_stats(q, k, d, &diff2, &q2, &k2);
+    if (!isfinite(diff2) || !isfinite(q2) || !isfinite(k2) || !(c > 0.0)) return 0.0;
     double d1 = 1.0 - c * q2;
     if (d1 < 1e-9) d1 = 1e-9;
     double d2 = 1.0 - c * k2;
     if (d2 < 1e-9) d2 = 1e-9;
     double delta = 2.0 * c * diff2 / (d1 * d2);
+    if (!isfinite(delta)) delta = 1e300;
     double f;
     if (delta < 1e-6) {
         f = 2.0 * delta * (1.0 - delta / 6.0);
@@ -278,7 +617,8 @@ static double wba_geo_score_fwd(double c, double beta, const double *q,
         f = a * a;
     }
     double D2 = f / c;
-    return -0.5 * beta * D2 / sqrt((double)d);
+    double s = -0.5 * beta * D2 / sqrt((double)d);
+    return isfinite(s) ? s : 0.0;
 }
 
 static void wba_geo_score_bwd(double c, double beta, const double *q, const double *k,
@@ -286,17 +626,17 @@ static void wba_geo_score_bwd(double c, double beta, const double *q, const doub
                               double *dc_acc, double *dbeta_acc)
 {
     double diff2 = 0.0, q2 = 0.0, k2 = 0.0;
-    for (size_t j = 0; j < d; j++) {
-        double dj = q[j] - k[j];
-        diff2 += dj * dj;
-        q2 += q[j] * q[j];
-        k2 += k[j] * k[j];
+    wba_geo_stats(q, k, d, &diff2, &q2, &k2);
+    if (!isfinite(diff2) || !isfinite(q2) || !isfinite(k2) || !(c > 0.0) ||
+        !isfinite(dL_ds)) {
+        return;
     }
     double d1 = 1.0 - c * q2;
     if (d1 < 1e-9) d1 = 1e-9;
     double d2 = 1.0 - c * k2;
     if (d2 < 1e-9) d2 = 1e-9;
     double delta = 2.0 * c * diff2 / (d1 * d2);
+    if (!isfinite(delta)) delta = 1e300;
     double f, fp;
     if (delta < 1e-6) {
         f = 2.0 * delta * (1.0 - delta / 6.0);
@@ -304,7 +644,7 @@ static void wba_geo_score_bwd(double c, double beta, const double *q, const doub
     } else {
         double a = acosh(1.0 + delta);
         f = a * a;
-        fp = 2.0 * a / sqrt(delta * (delta + 2.0));
+        fp = 2.0 * a / (sqrt(delta) * sqrt(delta + 2.0));
     }
     double D2 = f / c;
     double sqD = sqrt((double)d);
@@ -336,17 +676,17 @@ struct WuBuBallAttnCache {
     size_t T, D, H, DH, W, max_slots, nnest;
     double c;
     double alpha_c;
-    double *beta;
+    double *c_head;   /* [H] per-head curvature actually used */
+    double *beta;     /* [H] */
     float  *x;
     float  *ln_w;
     float  *xn;
     float  *rrms;
     float  *Uq, *Uk, *Uv;
     double *q, *k, *v;
-    double *mP;
     float  *y;
     double *knest, *vnest;
-    double *p;
+    float  *p;        /* [T*H*max_slots] attention probabilities (f32) */
     float  *Uq_raw, *Uk_raw;
     float  *rrms_q, *rrms_k;
     double *th_cap;
@@ -362,6 +702,7 @@ void wubu_ball_attn_cache_free(WuBuBallAttnCache *c)
         wubu_mla_internal_cache_free(c->mla);
         c->mla = NULL;
     }
+    free(c->c_head);
     free(c->beta);
     free(c->x);
     free(c->ln_w);
@@ -373,7 +714,6 @@ void wubu_ball_attn_cache_free(WuBuBallAttnCache *c)
     free(c->q);
     free(c->k);
     free(c->v);
-    free(c->mP);
     free(c->y);
     free(c->knest);
     free(c->vnest);
@@ -506,56 +846,76 @@ static void wba_hyp_evict_w_bwd(double c, const double *a, const double *b, size
     }
 }
 
-int wubu_ball_attn_forward(const WuBuBallAttnCfg *cfg,
-                           const float *x, const float *ln_w,
-                           const float *w_q, const float *w_k,
-                           const float *w_v, const float *w_o,
-                           const float *alpha_c, const float *log_beta,
-                           size_t T, float *out, double *out_max_bn2,
-                           WuBuBallAttnCache **out_cache)
+static int wba_forward_core(const WuBuBallAttnCfg *cfg,
+                            const WbaCurvTable *ct,
+                            const float *x, const float *ln_w,
+                            const float *w_q, const float *w_k,
+                            const float *w_v, const float *w_o,
+                            const float *log_beta, double alpha_scalar,
+                            size_t T, float *out, double *out_max_bn2,
+                            WuBuBallAttnCache **out_cache)
 {
-    if (!cfg || !x || !ln_w || !w_q || !w_k || !w_v || !w_o ||
-        !alpha_c || !log_beta || !out || T == 0u || cfg->attn_window == 0u) {
-        return -1;
+    if (!cfg || !ct || !x || !ln_w || !w_q || !w_k || !w_v || !w_o ||
+        !log_beta || !out || T == 0u || cfg->attn_window == 0u) {
+        return WBA_ERR_INVALID;
     }
     const size_t D  = cfg->d_model;
     const size_t H  = cfg->n_heads;
     const size_t DH = cfg->d_head;
     const size_t W  = cfg->attn_window;
     if (D == 0u || H == 0u || DH == 0u || DH > WBA_STACK_D ||
-        H > WUBU_BALL_ATTN_MAX_HEADS) {
-        return -1;
+        H > WUBU_BALL_ATTN_MAX_HEADS || ct->n_heads != H || DH * H != D) {
+        return WBA_ERR_INVALID;
     }
+    if (!isfinite(cfg->tangent_beta) || !isfinite(cfg->nest_decay) ||
+        !isfinite(cfg->score_softcap) || !isfinite(cfg->mix_scale)) {
+        return WBA_ERR_NONFINITE;
+    }
+    if (T > SIZE_MAX / D || (T * D) > SIZE_MAX / (sizeof(double) * 8u)) {
+        return WBA_ERR_CAPACITY;
+    }
+    memset(out, 0, T * D * sizeof(float));
+    if (!wba_finite_f32(x, T * D) || !wba_finite_f32(ln_w, D) ||
+        !wba_finite_f32(w_q, D * D) || !wba_finite_f32(w_k, D * D) ||
+        !wba_finite_f32(w_v, D * D) || !wba_finite_f32(w_o, D * D) ||
+        !wba_finite_f32(log_beta, H) ||
+        (cfg->qk_scale && !wba_finite_f32(cfg->qk_scale, H))) {
+        return WBA_ERR_NONFINITE;
+    }
+
     const bool euc = (cfg->euclidean_mode != 0);
-    const double c = wubu_ball_attn_curvature(cfg->c_min, cfg->c_max, (double)*alpha_c);
     const double tau = cfg->tangent_beta;
     const double rho = cfg->nest_decay;
+    const bool use_nest = (!euc && rho > 0.0 && T > W);
+    const size_t win_eff = (T < W) ? T : W;
+    const size_t max_slots = win_eff + (use_nest ? 1u : 0u);
+    if (max_slots == 0u) return WBA_ERR_INVALID;
 
     WuBuBallAttnCache *cache = (WuBuBallAttnCache *)calloc(1, sizeof(*cache));
-    if (!cache) return -1;
+    if (!cache) return WBA_ERR_ALLOC;
     cache->T = T; cache->D = D; cache->H = H; cache->DH = DH;
-    cache->W = W; cache->max_slots = W + 1u;
-    cache->nnest = (T > W) ? (T - W) : 0u;
-    cache->c = c;
-    cache->alpha_c = (double)*alpha_c;
+    cache->W = W; cache->max_slots = max_slots;
+    cache->nnest = use_nest ? (T - W) : 0u;
+    cache->c = ct->c[0];
+    cache->alpha_c = alpha_scalar;
 
     size_t TD = T * D;
-    cache->beta  = (double *)malloc(H * sizeof(double));
-    cache->x     = (float *)malloc(TD * sizeof(float));
-    cache->ln_w  = (float *)malloc(D * sizeof(float));
-    cache->xn    = (float *)malloc(TD * sizeof(float));
-    cache->rrms  = (float *)malloc(T * sizeof(float));
-    cache->Uq    = (float *)malloc(TD * sizeof(float));
-    cache->Uk    = (float *)malloc(TD * sizeof(float));
-    cache->Uv    = (float *)malloc(TD * sizeof(float));
-    cache->q     = (double *)malloc(TD * sizeof(double));
-    cache->k     = (double *)malloc(TD * sizeof(double));
-    cache->v     = (double *)malloc(TD * sizeof(double));
-    cache->mP    = (double *)malloc(TD * sizeof(double));
-    cache->y     = (float *)malloc(TD * sizeof(float));
-    cache->knest = cache->nnest ? (double *)malloc(cache->nnest * D * sizeof(double)) : NULL;
-    cache->vnest = cache->nnest ? (double *)malloc(cache->nnest * D * sizeof(double)) : NULL;
-    cache->p     = (double *)malloc(T * H * cache->max_slots * sizeof(double));
+    cache->c_head = (double *)malloc(H * sizeof(double));
+    cache->beta   = (double *)malloc(H * sizeof(double));
+    cache->x      = (float *)malloc(TD * sizeof(float));
+    cache->ln_w   = (float *)malloc(D * sizeof(float));
+    cache->xn     = (float *)malloc(TD * sizeof(float));
+    cache->rrms   = (float *)malloc(T * sizeof(float));
+    cache->Uq     = (float *)malloc(TD * sizeof(float));
+    cache->Uk     = (float *)malloc(TD * sizeof(float));
+    cache->Uv     = (float *)malloc(TD * sizeof(float));
+    cache->q      = (double *)malloc(TD * sizeof(double));
+    cache->k      = (double *)malloc(TD * sizeof(double));
+    cache->v      = (double *)malloc(TD * sizeof(double));
+    cache->y      = (float *)malloc(TD * sizeof(float));
+    cache->knest  = cache->nnest ? (double *)malloc(cache->nnest * D * sizeof(double)) : NULL;
+    cache->vnest  = cache->nnest ? (double *)malloc(cache->nnest * D * sizeof(double)) : NULL;
+    cache->p      = (float *)malloc(T * H * max_slots * sizeof(float));
     if (cfg->qk_norm) {
         cache->Uq_raw = (float *)malloc(TD * sizeof(float));
         cache->Uk_raw = (float *)malloc(TD * sizeof(float));
@@ -563,29 +923,42 @@ int wubu_ball_attn_forward(const WuBuBallAttnCfg *cfg,
         cache->rrms_k = (float *)malloc(T * H * sizeof(float));
     }
     if (cfg->score_softcap > 0.0) {
-        cache->th_cap = (double *)calloc(T * H * cache->max_slots, sizeof(double));
+        cache->th_cap = (double *)calloc(T * H * max_slots, sizeof(double));
     }
 
-    const double **kp = (const double **)malloc(cache->max_slots * sizeof(*kp));
-    const double **vp = (const double **)malloc(cache->max_slots * sizeof(*vp));
-    double *scores = (double *)malloc(cache->max_slots * sizeof(double));
-    double *pw = (double *)malloc(cache->max_slots * sizeof(double));
-
-    int rc = 0;
-    if (!cache->beta || !cache->x || !cache->ln_w || !cache->xn || !cache->rrms ||
-        !cache->Uq || !cache->Uk || !cache->Uv || !cache->q || !cache->k ||
-        !cache->v || !cache->mP || !cache->y || !cache->p ||
+    size_t scratch = max_slots * (2u * sizeof(const double *) + 2u * sizeof(double)) + 4096u;
+    int rc = (wba_arena_begin(scratch) == WBA_OK) ? WBA_OK : WBA_ERR_ALLOC;
+    const double **kp = NULL;
+    const double **vp = NULL;
+    double *scores = NULL;
+    double *pw = NULL;
+    if (rc == WBA_OK) {
+        kp = (const double **)wba_arena_take(max_slots * sizeof(*kp));
+        vp = (const double **)wba_arena_take(max_slots * sizeof(*vp));
+        scores = (double *)wba_arena_take(max_slots * sizeof(double));
+        pw = (double *)wba_arena_take(max_slots * sizeof(double));
+        if (!kp || !vp || !scores || !pw) rc = WBA_ERR_ALLOC;
+    }
+    if (!cache->c_head || !cache->beta || !cache->x || !cache->ln_w || !cache->xn ||
+        !cache->rrms || !cache->Uq || !cache->Uk || !cache->Uv || !cache->q ||
+        !cache->k || !cache->v || !cache->y || !cache->p ||
         (cfg->qk_norm && (!cache->Uq_raw || !cache->Uk_raw || !cache->rrms_q || !cache->rrms_k)) ||
         (cfg->score_softcap > 0.0 && !cache->th_cap) ||
-        (cache->nnest && (!cache->knest || !cache->vnest)) ||
-        !kp || !vp || !scores || !pw) {
-        rc = -1;
-        goto cleanup;
+        (cache->nnest && (!cache->knest || !cache->vnest))) {
+        rc = WBA_ERR_ALLOC;
+    }
+    if (rc != WBA_OK) goto cleanup;
+
+    for (size_t h = 0; h < H; h++) {
+        cache->c_head[h] = ct->c[h];
+        double lb = (double)log_beta[h];
+        if (lb > WBA_LOG_BETA_LIMIT) lb = WBA_LOG_BETA_LIMIT;
+        if (lb < -WBA_LOG_BETA_LIMIT) lb = -WBA_LOG_BETA_LIMIT;
+        cache->beta[h] = exp(lb);
     }
 
     memcpy(cache->x, x, TD * sizeof(float));
     memcpy(cache->ln_w, ln_w, D * sizeof(float));
-    for (size_t h = 0; h < H; h++) cache->beta[h] = exp((double)log_beta[h]);
 
     wba_rmsnorm_fwd(x, ln_w, cache->xn, cache->rrms, T, D);
 
@@ -593,7 +966,12 @@ int wubu_ball_attn_forward(const WuBuBallAttnCfg *cfg,
     if (wba_gemm(T, D, D, cache->xn, false, w_q, true, cache->Uq, false, &tcfg, NULL) != 0 ||
         wba_gemm(T, D, D, cache->xn, false, w_k, true, cache->Uk, false, &tcfg, NULL) != 0 ||
         wba_gemm(T, D, D, cache->xn, false, w_v, true, cache->Uv, false, &tcfg, NULL) != 0) {
-        rc = -1;
+        rc = WBA_ERR_INVALID;
+        goto cleanup;
+    }
+    if (!wba_finite_f32(cache->Uq, TD) || !wba_finite_f32(cache->Uk, TD) ||
+        !wba_finite_f32(cache->Uv, TD)) {
+        rc = WBA_ERR_NONFINITE;
         goto cleanup;
     }
     if (cfg->qk_norm) {
@@ -625,8 +1003,9 @@ int wubu_ball_attn_forward(const WuBuBallAttnCfg *cfg,
     double max_bn2 = 0.0;
     double uq[WBA_STACK_D], uk[WBA_STACK_D], uv[WBA_STACK_D];
 
-    for (size_t t = 0; t < T; t++) {
-        for (size_t h = 0; h < H; h++) {
+    for (size_t h = 0; h < H; h++) {
+        const double c_h = cache->c_head[h];
+        for (size_t t = 0; t < T; t++) {
             size_t base = t * D + h * DH;
             if (euc) {
                 for (size_t j = 0; j < DH; j++) {
@@ -640,29 +1019,34 @@ int wubu_ball_attn_forward(const WuBuBallAttnCfg *cfg,
                     uk[j] = (double)cache->Uk[base + j];
                     uv[j] = (double)cache->Uv[base + j];
                 }
-                wba_lift_fwd(c, tau, uq, cache->q + base, DH);
-                wba_lift_fwd(c, tau, uk, cache->k + base, DH);
-                wba_lift_fwd(c, tau, uv, cache->v + base, DH);
+                wba_lift_fwd(c_h, tau, uq, cache->q + base, DH);
+                wba_lift_fwd(c_h, tau, uk, cache->k + base, DH);
+                wba_lift_fwd(c_h, tau, uv, cache->v + base, DH);
                 double qn2 = 0.0, kn2 = 0.0, vn2 = 0.0;
                 for (size_t j = 0; j < DH; j++) {
                     double qv = cache->q[base + j];
                     double kv = cache->k[base + j];
                     double vv = cache->v[base + j];
+                    if (!isfinite(qv) || !isfinite(kv) || !isfinite(vv)) {
+                        rc = WBA_ERR_NONFINITE;
+                        goto cleanup;
+                    }
                     qn2 += qv * qv;
                     kn2 += kv * kv;
                     vn2 += vv * vv;
                 }
-                if (c * qn2 > max_bn2) max_bn2 = c * qn2;
-                if (c * kn2 > max_bn2) max_bn2 = c * kn2;
-                if (c * vn2 > max_bn2) max_bn2 = c * vn2;
+                if (c_h * qn2 > max_bn2) max_bn2 = c_h * qn2;
+                if (c_h * kn2 > max_bn2) max_bn2 = c_h * kn2;
+                if (c_h * vn2 > max_bn2) max_bn2 = c_h * vn2;
             }
         }
     }
 
-    if (!euc && rho > 0.0 && cache->nnest > 0u) {
+    if (use_nest) {
         double w2[2] = { rho, 1.0 };
         for (size_t e = 0; e < cache->nnest; e++) {
             for (size_t h = 0; h < H; h++) {
+                const double c_h = cache->c_head[h];
                 size_t ebase = e * D + h * DH;
                 size_t nebase = e * D + h * DH;
                 if (e == 0u) {
@@ -677,47 +1061,56 @@ int wubu_ball_attn_forward(const WuBuBallAttnCfg *cfg,
                         cache->vnest + (e - 1u) * D + h * DH,
                         cache->v + ebase
                     };
-                    double w2_eff[2] = { w2[0], cfg->hyp_evict ? wba_hyp_evict_w_fwd(c, kpts[0], kpts[1], DH) : w2[1] };
-                    wba_midpoint_fwd(c, kpts, w2_eff, 2, cache->knest + nebase, DH);
-                    wba_midpoint_fwd(c, vpts, w2_eff, 2, cache->vnest + nebase, DH);
+                    double w2_eff[2] = { w2[0], cfg->hyp_evict ? wba_hyp_evict_w_fwd(c_h, kpts[0], kpts[1], DH) : w2[1] };
+                    wba_midpoint_fwd(c_h, kpts, w2_eff, 2, cache->knest + nebase, DH);
+                    wba_midpoint_fwd(c_h, vpts, w2_eff, 2, cache->vnest + nebase, DH);
                 }
                 double knn2 = 0.0, vnn2 = 0.0;
                 for (size_t j = 0; j < DH; j++) {
                     double kn = cache->knest[nebase + j];
                     double vn = cache->vnest[nebase + j];
+                    if (!isfinite(kn) || !isfinite(vn)) { rc = WBA_ERR_NONFINITE; goto cleanup; }
                     knn2 += kn * kn;
                     vnn2 += vn * vn;
                 }
-                if (c * knn2 > max_bn2) max_bn2 = c * knn2;
-                if (c * vnn2 > max_bn2) max_bn2 = c * vnn2;
+                if (c_h * knn2 > max_bn2) max_bn2 = c_h * knn2;
+                if (c_h * vnn2 > max_bn2) max_bn2 = c_h * vnn2;
             }
         }
     }
 
     const double inv_sqD = 1.0 / sqrt((double)DH);
 
-    for (size_t t = 0; t < T; t++) {
-        for (size_t h = 0; h < H; h++) {
-            int nslots;
-            size_t kh = wba_kv_head(cfg, h);
-            if (euc || rho <= 0.0) {
-                nslots = wba_slot_map(t, W, 0, kh, D, DH,
-                                      cache->k, cache->v, NULL, NULL, kp, vp);
-            } else {
-                nslots = wba_slot_map(t, W, 1, kh, D, DH,
-                                      cache->k, cache->v, cache->knest, cache->vnest, kp, vp);
-            }
-            const double *qt = cache->q + t * D + h * DH;
-            double *pstore = cache->p + (t * H + h) * cache->max_slots;
+    /* Stream geodesic scores one bounded query tile at a time: no T x T
+     * distance buffer is ever materialized. */
+    for (size_t t0 = 0; t0 < T; t0 += WBA_QTILE) {
+        size_t t1 = t0 + WBA_QTILE;
+        if (t1 > T) t1 = T;
+        for (size_t t = t0; t < t1; t++) {
+            for (size_t h = 0; h < H; h++) {
+                const double c_h = cache->c_head[h];
+                int nslots;
+                size_t kh = wba_kv_head(cfg, h);
+                if (!use_nest) {
+                    nslots = wba_slot_map(t, W, 0, kh, D, DH,
+                                          cache->k, cache->v, NULL, NULL, kp, vp);
+                } else {
+                    nslots = wba_slot_map(t, W, 1, kh, D, DH,
+                                          cache->k, cache->v, cache->knest, cache->vnest, kp, vp);
+                }
+                const double *qt = cache->q + t * D + h * DH;
+                float *pstore = cache->p + (t * H + h) * max_slots;
 
-            if (euc) {
                 for (int i = 0; i < nslots; i++) {
-                    double dot = 0.0;
-                    for (size_t j = 0; j < DH; j++) dot += qt[j] * kp[i][j];
-                    double sc = cache->beta[h] * dot * inv_sqD;
+                    double sc;
+                    if (euc) {
+                        sc = cache->beta[h] * wba_dot(qt, kp[i], DH) * inv_sqD;
+                    } else {
+                        sc = wba_geo_score_fwd(c_h, cache->beta[h], qt, kp[i], DH);
+                    }
                     if (cfg->score_softcap > 0.0) {
                         double th = tanh(sc / cfg->score_softcap);
-                        cache->th_cap[(t * H + h) * cache->max_slots + (size_t)i] = th;
+                        cache->th_cap[(t * H + h) * max_slots + (size_t)i] = th;
                         sc = cfg->score_softcap * th;
                     }
                     scores[i] = sc;
@@ -725,40 +1118,40 @@ int wubu_ball_attn_forward(const WuBuBallAttnCfg *cfg,
                 double mx = -1e30;
                 for (int i = 0; i < nslots; i++) if (scores[i] > mx) mx = scores[i];
                 double sum = 0.0;
-                for (int i = 0; i < nslots; i++) { pw[i] = exp(scores[i] - mx); sum += pw[i]; }
-                for (int i = 0; i < nslots; i++) { pw[i] /= sum; pstore[i] = pw[i]; }
-                float *yt = cache->y + t * D + h * DH;
-                for (size_t j = 0; j < DH; j++) yt[j] = 0.0f;
                 for (int i = 0; i < nslots; i++) {
-                    for (size_t j = 0; j < DH; j++) yt[j] += (float)(pw[i] * vp[i][j]);
+                    pw[i] = exp(scores[i] - mx);
+                    sum += pw[i];
                 }
-            } else {
-                for (int i = 0; i < nslots; i++) {
-                    double sc = wba_geo_score_fwd(c, cache->beta[h], qt, kp[i], DH);
-                    if (cfg->score_softcap > 0.0) {
-                        double th = tanh(sc / cfg->score_softcap);
-                        cache->th_cap[(t * H + h) * cache->max_slots + (size_t)i] = th;
-                        sc = cfg->score_softcap * th;
-                    }
-                    scores[i] = sc;
+                if (!(sum > 0.0) || !isfinite(sum)) {
+                    double uni = 1.0 / (double)nslots;
+                    for (int i = 0; i < nslots; i++) pw[i] = uni;
+                } else {
+                    for (int i = 0; i < nslots; i++) pw[i] /= sum;
                 }
-                double mx = -1e30;
-                for (int i = 0; i < nslots; i++) if (scores[i] > mx) mx = scores[i];
-                double sum = 0.0;
-                for (int i = 0; i < nslots; i++) { pw[i] = exp(scores[i] - mx); sum += pw[i]; }
-                for (int i = 0; i < nslots; i++) { pw[i] /= sum; pstore[i] = pw[i]; }
+                for (int i = 0; i < nslots; i++) pstore[i] = (float)pw[i];
 
-                double mP_t[WBA_STACK_D];
-                wba_midpoint_fwd(c, vp, pw, nslots, mP_t, DH);
-                double mn2 = 0.0;
-                for (size_t j = 0; j < DH; j++) {
-                    cache->mP[t * D + h * DH + j] = mP_t[j];
-                    mn2 += mP_t[j] * mP_t[j];
+                if (euc) {
+                    float *yt = cache->y + t * D + h * DH;
+                    for (size_t j = 0; j < DH; j++) yt[j] = 0.0f;
+                    for (int i = 0; i < nslots; i++) {
+                        for (size_t j = 0; j < DH; j++) yt[j] += (float)(pw[i] * vp[i][j]);
+                    }
+                } else {
+                    double mP_t[WBA_STACK_D];
+                    wba_midpoint_fwd(c_h, vp, pw, nslots, mP_t, DH);
+                    double mn2 = 0.0;
+                    for (size_t j = 0; j < DH; j++) {
+                        if (!isfinite(mP_t[j])) { rc = WBA_ERR_NONFINITE; goto cleanup; }
+                        mn2 += mP_t[j] * mP_t[j];
+                    }
+                    if (c_h * mn2 > max_bn2) max_bn2 = c_h * mn2;
+                    double yh[WBA_STACK_D];
+                    wubu_log_map_zero(c_h, mP_t, yh, DH);
+                    for (size_t j = 0; j < DH; j++) {
+                        if (!isfinite(yh[j])) { rc = WBA_ERR_NONFINITE; goto cleanup; }
+                        cache->y[t * D + h * DH + j] = (float)yh[j];
+                    }
                 }
-                if (c * mn2 > max_bn2) max_bn2 = c * mn2;
-                double yh[WBA_STACK_D];
-                wubu_log_map_zero(c, mP_t, yh, DH);
-                for (size_t j = 0; j < DH; j++) cache->y[t * D + h * DH + j] = (float)yh[j];
             }
         }
     }
@@ -766,7 +1159,7 @@ int wubu_ball_attn_forward(const WuBuBallAttnCfg *cfg,
     /* Differential Transformer paired-head subtraction (W2500-0334) */
     if (cfg->attn_diff && (H % 2u) == 0u) {
         cache->y_raw = (float *)malloc(T * D * sizeof(float));
-        if (!cache->y_raw) { rc = -1; goto cleanup; }
+        if (!cache->y_raw) { rc = WBA_ERR_ALLOC; goto cleanup; }
         memcpy(cache->y_raw, cache->y, T * D * sizeof(float));
         for (size_t g = 0; g < H / 2u; g++) {
             double raw = cfg->diff_lambda ? (double)cfg->diff_lambda[g] : -1.4;
@@ -784,23 +1177,23 @@ int wubu_ball_attn_forward(const WuBuBallAttnCfg *cfg,
         }
     }
 
-        if (wba_gemm(T, D, D, cache->y, false, w_o, true, out, false, &tcfg, NULL) != 0) {
-        rc = -1;
+    if (wba_gemm(T, D, D, cache->y, false, w_o, true, out, false, &tcfg, NULL) != 0) {
+        rc = WBA_ERR_INVALID;
         goto cleanup;
     }
     if (cfg->mix_scale > 0.0) {
         float ms = (float)cfg->mix_scale;
         for (size_t i = 0; i < TD; i++) out[i] *= ms;
     }
+    if (!wba_finite_f32(out, TD)) {
+        rc = WBA_ERR_NONFINITE;
+        goto cleanup;
+    }
 
     if (out_max_bn2) *out_max_bn2 = max_bn2;
 
 cleanup:
-    free(kp);
-    free(vp);
-    free(scores);
-    free(pw);
-    if (rc == 0 && out_cache) {
+    if (rc == WBA_OK && out_cache) {
         *out_cache = cache;
     } else {
         wubu_ball_attn_cache_free(cache);
@@ -808,7 +1201,105 @@ cleanup:
     return rc;
 }
 
+int wubu_ball_attn_forward(const WuBuBallAttnCfg *cfg,
+                           const float *x, const float *ln_w,
+                           const float *w_q, const float *w_k,
+                           const float *w_v, const float *w_o,
+                           const float *alpha_c, const float *log_beta,
+                           size_t T, float *out, double *out_max_bn2,
+                           WuBuBallAttnCache **out_cache)
+{
+    if (!cfg || !alpha_c) return WBA_ERR_INVALID;
+    WbaCurvTable ct;
+    int rc = wba_curv_table_fill(cfg, alpha_c, NULL, cfg->n_heads, &ct);
+    if (rc != WBA_OK) return rc;
+    rc = wba_forward_core(cfg, &ct, x, ln_w, w_q, w_k, w_v, w_o,
+                          log_beta, (double)*alpha_c, T, out, out_max_bn2,
+                          out_cache);
+    return rc;
+}
+
 /* ---------------- Sequence backward ---------------- */
+/* Shared per-(query,key) row backward: one implementation used by both the
+ * windowed sequence backward and the span-masked backward. */
+static void wba_row_bwd(const WuBuBallAttnCfg *cfg, int euc, int nslots,
+                        double c_h, double beta_h,
+                        const double *qt,
+                        const double *const *kp,
+                        const double *const *vp,
+                        double *const *dkp,
+                        double *const *dvp,
+                        const double *dyt,
+                        const double *prow,
+                        const double *thcap_row,
+                        const double *mp_row,
+                        double *dqt,
+                        double *dp,
+                        double *dbeta_out,
+                        double *dc_acc)
+{
+    const size_t DH = (size_t)cfg->d_head;
+    const double inv_sqD = 1.0 / sqrt((double)DH);
+    const bool soft = (cfg->score_softcap > 0.0);
+
+    if (euc) {
+        for (int i = 0; i < nslots; i++) dp[i] = wba_dot(dyt, vp[i], DH);
+        for (int i = 0; i < nslots; i++) {
+            for (size_t j = 0; j < DH; j++) dvp[i][j] += prow[i] * dyt[j];
+        }
+        double sum_pdp = 0.0;
+        for (int i = 0; i < nslots; i++) sum_pdp += prow[i] * dp[i];
+        for (int i = 0; i < nslots; i++) {
+            double ds = prow[i] * (dp[i] - sum_pdp);
+            if (soft && thcap_row) ds *= (1.0 - thcap_row[i] * thcap_row[i]);
+            double qk = wba_dot(qt, kp[i], DH);
+            *dbeta_out += ds * qk * inv_sqD;
+            double coef = ds * beta_h * inv_sqD;
+            for (size_t j = 0; j < DH; j++) {
+                dqt[j] += coef * kp[i][j];
+                dkp[i][j] += coef * qt[j];
+            }
+        }
+        return;
+    }
+
+    double dmP[WBA_STACK_D];
+    double dc_log = 0.0;
+    if (mp_row) {
+        wubu_log_map_zero_bwd(c_h, mp_row, dyt, dmP, &dc_log, (size_t)DH);
+    } else {
+        for (size_t j = 0; j < DH; j++) dmP[j] = dyt[j];
+    }
+    *dc_acc += dc_log;
+    for (int i = 0; i < nslots; i++) dp[i] = 0.0;
+    wba_midpoint_bwd(c_h, vp, prow, nslots, dmP, dvp, dp, dc_acc, DH);
+
+    double sum_pdp = 0.0;
+    for (int i = 0; i < nslots; i++) sum_pdp += prow[i] * dp[i];
+    for (int i = 0; i < nslots; i++) {
+        double ds = prow[i] * (dp[i] - sum_pdp);
+        if (soft && thcap_row) ds *= (1.0 - thcap_row[i] * thcap_row[i]);
+        double dbeta_h = 0.0;
+        wba_geo_score_bwd(c_h, beta_h, qt, kp[i], DH, ds,
+                          dqt, dkp[i], dc_acc, &dbeta_h);
+        *dbeta_out += dbeta_h;
+    }
+}
+
+/* ---------------- Sequence backward ---------------- */
+/* Forward declaration: span-masked backward shares the same math core. */
+static void wba_backward_core(const WuBuBallAttnCfg *cfg,
+                              const WuBuBallAttnCache *cache,
+                              const uint8_t *attn_mask,
+                              const float *d_out, size_t T,
+                              float *dx_acc,
+                              const float *w_q, const float *w_k,
+                              const float *w_v, const float *w_o,
+                              double *d_ln_w,
+                              double *d_w_q, double *d_w_k,
+                              double *d_w_v, double *d_w_o,
+                              double *d_alpha_c, double *d_log_beta);
+
 void wubu_ball_attn_backward(const WuBuBallAttnCfg *cfg,
                              const WuBuBallAttnCache *cache,
                              const float *d_out, size_t T,
@@ -820,70 +1311,106 @@ void wubu_ball_attn_backward(const WuBuBallAttnCfg *cfg,
                              double *d_w_v, double *d_w_o,
                              double *d_alpha_c, double *d_log_beta)
 {
-    if (!cfg || !cache || !d_out || !cache->x || T == 0u) return;
+    wba_backward_core(cfg, cache, NULL, d_out, T, dx_acc, w_q, w_k, w_v, w_o,
+                      d_ln_w, d_w_q, d_w_k, d_w_v, d_w_o, d_alpha_c, d_log_beta);
+}
+
+static void wba_backward_core(const WuBuBallAttnCfg *cfg,
+                              const WuBuBallAttnCache *cache,
+                              const uint8_t *attn_mask,
+                              const float *d_out, size_t T,
+                              float *dx_acc,
+                              const float *w_q, const float *w_k,
+                              const float *w_v, const float *w_o,
+                              double *d_ln_w,
+                              double *d_w_q, double *d_w_k,
+                              double *d_w_v, double *d_w_o,
+                              double *d_alpha_c, double *d_log_beta)
+{
+    if (!cfg || !cache || !d_out || !cache->x || !cache->q || !cache->k ||
+        !cache->v || !cache->y || T == 0u || T != cache->T) return;
+    if (!wba_finite_f32(d_out, T * cache->D)) return;
     const size_t D  = cache->D;
     const size_t H  = cache->H;
     const size_t DH = cache->DH;
     const size_t W  = cache->W;
     const size_t max_slots = cache->max_slots;
     const bool euc = (cfg->euclidean_mode != 0);
-    const double c = cache->c;
     const double tau = cfg->tangent_beta;
     const double rho = cfg->nest_decay;
     const size_t nnest = cache->nnest;
     const size_t TD = T * D;
-    const double inv_sqD = 1.0 / sqrt((double)DH);
+    const bool masked = (attn_mask != NULL);
+    const bool use_nest = (!euc && rho > 0.0 && nnest > 0u && !masked);
+    const int rho_pos = use_nest ? 1 : 0;
 
-    float *dy     = (float *)malloc(TD * sizeof(float));
-    float *dw_tmp = (float *)malloc(D * D * sizeof(float));
-    float *dUqF   = (float *)calloc(TD, sizeof(float));
-    float *dUkF   = (float *)calloc(TD, sizeof(float));
-    float *dUvF   = (float *)calloc(TD, sizeof(float));
-    float *dxn    = (float *)calloc(TD, sizeof(float));
-    double *dq    = (double *)calloc(TD, sizeof(double));
-    double *dk    = (double *)calloc(TD, sizeof(double));
-    double *dv    = (double *)calloc(TD, sizeof(double));
-    double *dkN   = (double *)calloc(nnest ? nnest * D : 1u, sizeof(double));
-    double *dvN   = (double *)calloc(nnest ? nnest * D : 1u, sizeof(double));
-    double *dbeta = (double *)calloc(H, sizeof(double));
+    /* All scratch comes from the reused, grow-only arena. */
+    size_t scratch = TD * (5u * sizeof(float) + 3u * sizeof(double)) +
+                     D * D * sizeof(float) +
+                     (nnest ? nnest : 1u) * D * sizeof(double) * 2u +
+                     H * sizeof(double) * 2u +
+                     max_slots * (4u * sizeof(void *) + 2u * sizeof(double)) +
+                     TD * sizeof(float) + 4096u;
+    if (wba_arena_begin(scratch) != WBA_OK) return;
 
-    const double **kp = (const double **)malloc(max_slots * sizeof(*kp));
-    const double **vp = (const double **)malloc(max_slots * sizeof(*vp));
-    double **dkp = (double **)malloc(max_slots * sizeof(*dkp));
-    double **dvp = (double **)malloc(max_slots * sizeof(*dvp));
-    double *dp = (double *)malloc(max_slots * sizeof(double));
-    double *pw = (double *)malloc(max_slots * sizeof(double));
+    float *dy     = (float *)wba_arena_take(TD * sizeof(float));
+    float *dw_tmp = (float *)wba_arena_take(D * D * sizeof(float));
+    float *dUqF   = (float *)wba_arena_take(TD * sizeof(float));
+    float *dUkF   = (float *)wba_arena_take(TD * sizeof(float));
+    float *dUvF   = (float *)wba_arena_take(TD * sizeof(float));
+    float *dxn    = (float *)wba_arena_take(TD * sizeof(float));
+    double *dq    = (double *)wba_arena_take(TD * sizeof(double));
+    double *dk    = (double *)wba_arena_take(TD * sizeof(double));
+    double *dv    = (double *)wba_arena_take(TD * sizeof(double));
+    double *dkN   = (double *)wba_arena_take((nnest ? nnest : 1u) * D * sizeof(double));
+    double *dvN   = (double *)wba_arena_take((nnest ? nnest : 1u) * D * sizeof(double));
+    double *dbeta = (double *)wba_arena_take(H * sizeof(double));
+    double *dch   = (double *)wba_arena_take(H * sizeof(double));
+    const double **kp = (const double **)wba_arena_take(max_slots * sizeof(*kp));
+    const double **vp = (const double **)wba_arena_take(max_slots * sizeof(*vp));
+    double **dkp = (double **)wba_arena_take(max_slots * sizeof(*dkp));
+    double **dvp = (double **)wba_arena_take(max_slots * sizeof(*dvp));
+    double *dp = (double *)wba_arena_take(max_slots * sizeof(double));
+    double *pw = (double *)wba_arena_take(max_slots * sizeof(double));
+    double *thbuf = (double *)wba_arena_take(max_slots * sizeof(double));
+    float *d_out_eff_buf = (cfg->mix_scale > 0.0) ? (float *)wba_arena_take(TD * sizeof(float)) : NULL;
 
     if (!dy || !dw_tmp || !dUqF || !dUkF || !dUvF || !dxn || !dq || !dk || !dv ||
-        !dkN || !dvN || !dbeta || !kp || !vp || !dkp || !dvp || !dp || !pw) {
-        goto cleanup;
+        !dkN || !dvN || !dbeta || !dch || !kp || !vp || !dkp || !dvp || !dp ||
+        !pw || !thbuf || (cfg->mix_scale > 0.0 && !d_out_eff_buf)) {
+        return;
     }
+    memset(dUqF, 0, TD * sizeof(float));
+    memset(dUkF, 0, TD * sizeof(float));
+    memset(dUvF, 0, TD * sizeof(float));
+    memset(dxn, 0, TD * sizeof(float));
+    memset(dq, 0, TD * sizeof(double));
+    memset(dk, 0, TD * sizeof(double));
+    memset(dv, 0, TD * sizeof(double));
+    memset(dkN, 0, (nnest ? nnest : 1u) * D * sizeof(double));
+    memset(dvN, 0, (nnest ? nnest : 1u) * D * sizeof(double));
+    memset(dbeta, 0, H * sizeof(double));
+    memset(dch, 0, H * sizeof(double));
 
     WuBuTileConfig tcfg = wba_tile_cfg();
-    double d_c = 0.0;
+    double d_c_sum = 0.0;
 
     /* out projection: out = mix_scale * (y * W_o^T) */
-    float *d_out_eff_buf = NULL;
     const float *d_out_use = d_out;
     if (cfg->mix_scale > 0.0) {
-        d_out_eff_buf = (float *)malloc(TD * sizeof(float));
-        if (d_out_eff_buf) {
-            if (cfg->d_mix_scale) {
-                if (wba_gemm(T, D, D, cache->y, false, w_o, true, d_out_eff_buf, false, &tcfg, NULL) == 0) {
-                    double dm = 0.0;
-                    for (size_t i = 0; i < TD; i++) dm += (double)d_out[i] * (double)d_out_eff_buf[i];
-                    *cfg->d_mix_scale += dm;
-                }
+        if (cfg->d_mix_scale) {
+            if (wba_gemm(T, D, D, cache->y, false, w_o, true, d_out_eff_buf, false, &tcfg, NULL) == 0) {
+                double dm = 0.0;
+                for (size_t i = 0; i < TD; i++) dm += (double)d_out[i] * (double)d_out_eff_buf[i];
+                *cfg->d_mix_scale += dm;
             }
-            float ms = (float)cfg->mix_scale;
-            for (size_t i = 0; i < TD; i++) d_out_eff_buf[i] = d_out[i] * ms;
-            d_out_use = d_out_eff_buf;
         }
+        float ms = (float)cfg->mix_scale;
+        for (size_t i = 0; i < TD; i++) d_out_eff_buf[i] = d_out[i] * ms;
+        d_out_use = d_out_eff_buf;
     }
-    if (wba_gemm(T, D, D, d_out_use, false, w_o,
-                        false, dy, false, &tcfg, NULL) != 0) { free(d_out_eff_buf); goto cleanup; }
-    if (wba_gemm(D, D, T, d_out_use, true, cache->y, false, dw_tmp, false, &tcfg, NULL) != 0) { free(d_out_eff_buf); goto cleanup; }
-    free(d_out_eff_buf);
+    if (wba_gemm(T, D, D, d_out_use, false, w_o, false, dy, false, &tcfg, NULL) != 0) return;
+    if (wba_gemm(D, D, T, d_out_use, true, cache->y, false, dw_tmp, false, &tcfg, NULL) != 0) return;
     for (size_t i = 0; i < D * D; i++) d_w_o[i] += (double)dw_tmp[i];
 
     /* Differential Transformer paired-head subtraction backward (W2500-0334) */
@@ -911,100 +1438,130 @@ void wubu_ball_attn_backward(const WuBuBallAttnCfg *cfg,
         }
     }
 
-    for (size_t t = 0; t < T; t++) {
-        for (size_t h = 0; h < H; h++) {
-            int nslots;
-            int rho_pos = (!euc && rho > 0.0) ? 1 : 0;
-            size_t kh = wba_kv_head(cfg, h);
-            nslots = wba_slot_map(t, W, rho_pos, kh, D, DH,
-                                  cache->k, cache->v, cache->knest, cache->vnest, kp, vp);
-            for (int i = 0; i < nslots; i++) {
-                if (t < W) {
-                    size_t s = (size_t)i;
-                    dkp[i] = dk + s * D + kh * DH;
-                    dvp[i] = dv + s * D + kh * DH;
-                } else if (rho_pos) {
-                    if (i == 0) {
-                        dkp[i] = dkN + (t - W) * D + kh * DH;
-                        dvp[i] = dvN + (t - W) * D + kh * DH;
-                    } else {
-                        size_t s = t - W + (size_t)i;
-                        dkp[i] = dk + s * D + kh * DH;
-                        dvp[i] = dv + s * D + kh * DH;
+    const float *y_pre = (cfg->attn_diff && (H % 2u) == 0u && cache->y_raw) ? cache->y_raw : cache->y;
+
+    /* Stream per-query tiles. */
+    for (size_t t0 = 0; t0 < T; t0 += WBA_QTILE) {
+        size_t t1 = t0 + WBA_QTILE;
+        if (t1 > T) t1 = T;
+        for (size_t t = t0; t < t1; t++) {
+            for (size_t h = 0; h < H; h++) {
+                const double c_h = cache->c_head ? cache->c_head[h] : cache->c;
+                const double beta_h = cache->beta ? cache->beta[h] : 1.0;
+                size_t kh = wba_kv_head(cfg, h);
+                int nslots;
+
+                if (!masked) {
+                    nslots = wba_slot_map(t, W, rho_pos, kh, D, DH,
+                                          cache->k, cache->v, cache->knest, cache->vnest,
+                                          kp, vp);
+                    for (int i = 0; i < nslots; i++) {
+                        if (t < W) {
+                            size_t s = (size_t)i;
+                            dkp[i] = dk + s * D + kh * DH;
+                            dvp[i] = dv + s * D + kh * DH;
+                        } else if (rho_pos) {
+                            if (i == 0) {
+                                dkp[i] = dkN + (t - W) * D + kh * DH;
+                                dvp[i] = dvN + (t - W) * D + kh * DH;
+                            } else {
+                                size_t s = t - W + (size_t)i;
+                                dkp[i] = dk + s * D + kh * DH;
+                                dvp[i] = dv + s * D + kh * DH;
+                            }
+                        } else {
+                            size_t s = t - W + 1u + (size_t)i;
+                            dkp[i] = dk + s * D + kh * DH;
+                            dvp[i] = dv + s * D + kh * DH;
+                        }
                     }
                 } else {
-                    size_t s = t - W + 1u + (size_t)i;
-                    dkp[i] = dk + s * D + kh * DH;
-                    dvp[i] = dv + s * D + kh * DH;
-                }
-            }
-
-            const double *qt = cache->q + t * D + h * DH;
-            const double *pstore = cache->p + (t * H + h) * max_slots;
-            for (int i = 0; i < nslots; i++) pw[i] = pstore[i];
-
-            double dyt[WBA_STACK_D];
-            for (size_t j = 0; j < DH; j++) dyt[j] = (double)dy[t * D + h * DH + j];
-
-            double *dqt = dq + t * D + h * DH;
-
-            if (euc) {
-                for (int i = 0; i < nslots; i++) {
-                    double dot = 0.0;
-                    for (size_t j = 0; j < DH; j++) dot += dyt[j] * vp[i][j];
-                    dp[i] = dot;
-                }
-                for (int i = 0; i < nslots; i++) {
-                    for (size_t j = 0; j < DH; j++) dvp[i][j] += pw[i] * dyt[j];
-                }
-                double sum_pdp = 0.0;
-                for (int i = 0; i < nslots; i++) sum_pdp += pw[i] * dp[i];
-                for (int i = 0; i < nslots; i++) {
-                    double ds = pw[i] * (dp[i] - sum_pdp);
-                    if (cfg->score_softcap > 0.0) {
-                        double th = cache->th_cap[(t * H + h) * max_slots + (size_t)i];
-                        ds *= (1.0 - th * th);
-                    }
-                    double qk = 0.0;
-                    for (size_t j = 0; j < DH; j++) qk += qt[j] * kp[i][j];
-                    dbeta[h] += ds * qk * inv_sqD;
-                    double coef = ds * cache->beta[h] * inv_sqD;
-                    for (size_t j = 0; j < DH; j++) {
-                        dqt[j] += coef * kp[i][j];
-                        dkp[i][j] += coef * qt[j];
+                    /* Span-masked path: allowed keys in ascending index order. */
+                    const uint8_t *mrow = attn_mask + t * T;
+                    nslots = 0;
+                    for (size_t s = 0; s < T; s++) {
+                        if (!mrow[s]) continue;
+                        kp[nslots] = cache->k + s * D + h * DH;
+                        vp[nslots] = cache->v + s * D + h * DH;
+                        dkp[nslots] = dk + s * D + h * DH;
+                        dvp[nslots] = dv + s * D + h * DH;
+                        nslots++;
                     }
                 }
-            } else {
-                double mP_t[WBA_STACK_D], dmP[WBA_STACK_D];
-                for (size_t j = 0; j < DH; j++) mP_t[j] = cache->mP[t * D + h * DH + j];
-                double dc_log = 0.0;
-                wubu_log_map_zero_bwd(c, mP_t, dyt, dmP, &dc_log, DH);
-                d_c += dc_log;
-                for (int i = 0; i < nslots; i++) dp[i] = 0.0;
-                wba_midpoint_bwd(c, vp, pw, nslots, dmP, dvp, dp, &d_c, DH);
 
-                double sum_pdp = 0.0;
-                for (int i = 0; i < nslots; i++) sum_pdp += pw[i] * dp[i];
-                for (int i = 0; i < nslots; i++) {
-                    double ds = pw[i] * (dp[i] - sum_pdp);
-                    if (cfg->score_softcap > 0.0) {
-                        double th = cache->th_cap[(t * H + h) * max_slots + (size_t)i];
-                        ds *= (1.0 - th * th);
+                const double *qt = cache->q + t * D + h * DH;
+                double dyt[WBA_STACK_D];
+                for (size_t j = 0; j < DH; j++) dyt[j] = (double)dy[t * D + h * DH + j];
+
+                /* Reconstruct probabilities: cached for windowed, recomputed
+                 * from the same streamed score tile for the masked path. */
+                if (masked) {
+                    if (nslots == 0) continue;
+                    double mx = -1e30;
+                    for (int i = 0; i < nslots; i++) {
+                        double sc;
+                        if (euc) {
+                            sc = beta_h * wba_dot(qt, kp[i], DH) / sqrt((double)DH);
+                        } else {
+                            sc = wba_geo_score_fwd(c_h, beta_h, qt, kp[i], DH);
+                        }
+                        thbuf[i] = 0.0;
+                        if (cfg->score_softcap > 0.0) {
+                            thbuf[i] = tanh(sc / cfg->score_softcap);
+                            sc = cfg->score_softcap * thbuf[i];
+                        }
+                        pw[i] = sc;
+                        if (sc > mx) mx = sc;
                     }
-                    double dbeta_h = 0.0;
-                    wba_geo_score_bwd(c, cache->beta[h], qt, kp[i], DH, ds,
-                                      dqt, dkp[i], &d_c, &dbeta_h);
-                    dbeta[h] += dbeta_h;
+                    double sum = 0.0;
+                    for (int i = 0; i < nslots; i++) {
+                        pw[i] = exp(pw[i] - mx);
+                        sum += pw[i];
+                    }
+                    if (!(sum > 0.0) || !isfinite(sum)) {
+                        double uni = 1.0 / (double)nslots;
+                        for (int i = 0; i < nslots; i++) pw[i] = uni;
+                    } else {
+                        for (int i = 0; i < nslots; i++) pw[i] /= sum;
+                    }
+                } else {
+                    const float *pstore = cache->p + (t * H + h) * max_slots;
+                    for (int i = 0; i < nslots; i++) pw[i] = (double)pstore[i];
                 }
+
+                const double *thcap_row = NULL;
+                if (cfg->score_softcap > 0.0) {
+                    if (masked) {
+                        thcap_row = thbuf;
+                    } else {
+                        thcap_row = cache->th_cap + (t * H + h) * max_slots;
+                    }
+                }
+
+                double mP_t[WBA_STACK_D];
+                const double *mp_row = NULL;
+                if (!euc) {
+                    double ytmp[WBA_STACK_D];
+                    for (size_t j = 0; j < DH; j++)
+                        ytmp[j] = (double)y_pre[t * D + h * DH + j];
+                    wubu_exp_map_zero(c_h, ytmp, mP_t, DH);
+                    mp_row = mP_t;
+                }
+
+                wba_row_bwd(cfg, euc ? 1 : 0, nslots, c_h, beta_h,
+                            qt, kp, vp, dkp, dvp, dyt, pw,
+                            thcap_row, mp_row, dq + t * D + h * DH, dp,
+                            &dbeta[h], &dch[h]);
             }
         }
     }
 
     /* Nest recurrence BPTT (t = T-1 .. W) */
-    if (!euc && rho > 0.0 && nnest > 0u) {
+    if (use_nest) {
         double w2[2] = { rho, 1.0 };
         for (size_t ee = nnest; ee-- > 0u; ) {
             for (size_t h = 0; h < H; h++) {
+                const double c_h = cache->c_head ? cache->c_head[h] : cache->c;
                 double *dkn = dkN + ee * D + h * DH;
                 double *dvn = dvN + ee * D + h * DH;
                 if (ee == 0u) {
@@ -1029,12 +1586,13 @@ void wubu_ball_attn_backward(const WuBuBallAttnCfg *cfg,
                         dvN + (ee - 1u) * D + h * DH,
                         dv + ee * D + h * DH
                     };
-                    double w2_eff[2] = { w2[0], cfg->hyp_evict ? wba_hyp_evict_w_fwd(c, kpts[0], kpts[1], DH) : w2[1] };
+                    double w2_eff[2] = { w2[0], cfg->hyp_evict ? wba_hyp_evict_w_fwd(c_h, kpts[0], kpts[1], DH) : w2[1] };
                     double dw_k[2] = { 0.0, 0.0 }, dw_v[2] = { 0.0, 0.0 };
-                    wba_midpoint_bwd(c, kpts, w2_eff, 2, dkn, kdst, dw_k, &d_c, DH);
-                    wba_midpoint_bwd(c, vpts, w2_eff, 2, dvn, vdst, dw_v, &d_c, DH);
+                    wba_midpoint_bwd(c_h, kpts, w2_eff, 2, dkn, kdst, dw_k, &dch[h], DH);
+                    wba_midpoint_bwd(c_h, vpts, w2_eff, 2, dvn, vdst, dw_v, &dch[h], DH);
                     if (cfg->hyp_evict) {
-                        wba_hyp_evict_w_bwd(c, kpts[0], kpts[1], DH, dw_k[1] + dw_v[1], kdst[0], kdst[1], &d_c);
+                        wba_hyp_evict_w_bwd(c_h, kpts[0], kpts[1], DH, dw_k[1] + dw_v[1],
+                                            kdst[0], kdst[1], &dch[h]);
                     }
                 }
             }
@@ -1044,6 +1602,7 @@ void wubu_ball_attn_backward(const WuBuBallAttnCfg *cfg,
     /* Tangent-lift backward (or identity in Euclidean mode) */
     for (size_t t = 0; t < T; t++) {
         for (size_t h = 0; h < H; h++) {
+            const double c_h = cache->c_head ? cache->c_head[h] : cache->c;
             size_t base = t * D + h * DH;
             if (euc) {
                 for (size_t j = 0; j < DH; j++) {
@@ -1054,15 +1613,15 @@ void wubu_ball_attn_backward(const WuBuBallAttnCfg *cfg,
             } else {
                 double u[WBA_STACK_D], du[WBA_STACK_D];
                 for (size_t j = 0; j < DH; j++) u[j] = (double)cache->Uq[base + j];
-                wba_lift_bwd(c, tau, u, dq + base, du, &d_c, DH);
+                wba_lift_bwd(c_h, tau, u, dq + base, du, &dch[h], DH);
                 for (size_t j = 0; j < DH; j++) dUqF[base + j] = (float)du[j];
 
                 for (size_t j = 0; j < DH; j++) u[j] = (double)cache->Uk[base + j];
-                wba_lift_bwd(c, tau, u, dk + base, du, &d_c, DH);
+                wba_lift_bwd(c_h, tau, u, dk + base, du, &dch[h], DH);
                 for (size_t j = 0; j < DH; j++) dUkF[base + j] = (float)du[j];
 
                 for (size_t j = 0; j < DH; j++) u[j] = (double)cache->Uv[base + j];
-                wba_lift_bwd(c, tau, u, dv + base, du, &d_c, DH);
+                wba_lift_bwd(c_h, tau, u, dv + base, du, &dch[h], DH);
                 for (size_t j = 0; j < DH; j++) dUvF[base + j] = (float)du[j];
             }
         }
@@ -1102,49 +1661,30 @@ void wubu_ball_attn_backward(const WuBuBallAttnCfg *cfg,
     }
 
     /* Projection backward */
-    if (wba_gemm(D, D, T, dUqF, true, cache->xn, false, dw_tmp, false, &tcfg, NULL) != 0) goto cleanup;
+    if (wba_gemm(D, D, T, dUqF, true, cache->xn, false, dw_tmp, false, &tcfg, NULL) != 0) return;
     for (size_t i = 0; i < D * D; i++) d_w_q[i] += (double)dw_tmp[i];
-    if (wba_gemm(D, D, T, dUkF, true, cache->xn, false, dw_tmp, false, &tcfg, NULL) != 0) goto cleanup;
+    if (wba_gemm(D, D, T, dUkF, true, cache->xn, false, dw_tmp, false, &tcfg, NULL) != 0) return;
     for (size_t i = 0; i < D * D; i++) d_w_k[i] += (double)dw_tmp[i];
-    if (wba_gemm(D, D, T, dUvF, true, cache->xn, false, dw_tmp, false, &tcfg, NULL) != 0) goto cleanup;
+    if (wba_gemm(D, D, T, dUvF, true, cache->xn, false, dw_tmp, false, &tcfg, NULL) != 0) return;
     for (size_t i = 0; i < D * D; i++) d_w_v[i] += (double)dw_tmp[i];
 
-    if (wba_gemm(T, D, D, dUqF, false, w_q, false, dxn, false, &tcfg, NULL) != 0) goto cleanup;
-    if (wba_gemm(T, D, D, dUkF, false, w_k, false, dxn, true, &tcfg, NULL) != 0) goto cleanup;
-    if (wba_gemm(T, D, D, dUvF, false, w_v, false, dxn, true, &tcfg, NULL) != 0) goto cleanup;
+    if (wba_gemm(T, D, D, dUqF, false, w_q, false, dxn, false, &tcfg, NULL) != 0) return;
+    if (wba_gemm(T, D, D, dUkF, false, w_k, false, dxn, true, &tcfg, NULL) != 0) return;
+    if (wba_gemm(T, D, D, dUvF, false, w_v, false, dxn, true, &tcfg, NULL) != 0) return;
 
     /* ln_attn rmsnorm backward (accumulates into dx_acc) */
     wba_rmsnorm_bwd(cache->x, cache->ln_w, cache->rrms, dxn, dx_acc, d_ln_w, T, D);
 
+    for (size_t h = 0; h < H; h++) d_c_sum += dch[h];
     if (d_alpha_c) {
-        *d_alpha_c += d_c * wubu_ball_attn_curvature_deriv(cfg->c_min, cfg->c_max,
-                                                            cache->alpha_c);
+        *d_alpha_c += d_c_sum * wubu_ball_attn_curvature_deriv(cfg->c_min, cfg->c_max,
+                                                                cache->alpha_c);
     }
     if (d_log_beta) {
         for (size_t h = 0; h < H; h++) {
             d_log_beta[h] += dbeta[h] * cache->beta[h];
         }
     }
-
-cleanup:
-    free(dy);
-    free(dw_tmp);
-    free(dUqF);
-    free(dUkF);
-    free(dUvF);
-    free(dxn);
-    free(dq);
-    free(dk);
-    free(dv);
-    free(dkN);
-    free(dvN);
-    free(dbeta);
-    free(kp);
-    free(vp);
-    free(dkp);
-    free(dvp);
-    free(dp);
-    free(pw);
 }
 
 /* ---------------- Recurrent single-token step ---------------- */
@@ -1162,48 +1702,155 @@ static void wba_matvec(const float *W, const float *x, float *y, size_t rows, si
 #endif
 }
 
-int wubu_ball_attn_step(const WuBuBallAttnCfg *cfg,
-                        WuBuBallAttnSlotState *st,
-                        const float *x, const float *ln_w,
-                        const float *w_q, const float *w_k,
-                        const float *w_v, const float *w_o,
-                        const float *alpha_c, const float *log_beta,
-                        float *out, double *out_max_bn2)
+/* Compact the KV ring buffer to its live prefix. Returns the number of live
+ * slots (>= 0) or a structured error code. */
+int wubu_ball_attn_slot_compact(WuBuBallAttnSlotState *st, const WuBuBallAttnCfg *cfg)
 {
-    if (!cfg || !st || !x || !ln_w || !w_q || !w_k || !w_v || !w_o ||
-        !alpha_c || !log_beta || !out || cfg->attn_window == 0u) {
-        return -1;
+    if (!st || !cfg || !st->k_ring || !st->v_ring || !st->k_nest || !st->v_nest)
+        return WBA_ERR_INVALID;
+    const size_t D = cfg->d_model;
+    const size_t W = cfg->attn_window;
+    if (D == 0u || W == 0u || W > SIZE_MAX / D) return WBA_ERR_INVALID;
+    uint32_t live = (st->count < (uint32_t)W) ? st->count : (uint32_t)W;
+    if (st->count >= (uint32_t)W) {
+        size_t start = (size_t)(st->count % (uint32_t)W);
+        if (start != 0u) {
+            float *tk = (float *)malloc(W * D * sizeof(float));
+            float *tv = (float *)malloc(W * D * sizeof(float));
+            if (!tk || !tv) {
+                free(tk); free(tv);
+                return WBA_ERR_ALLOC;
+            }
+            for (size_t i = 0; i < W; i++) {
+                size_t src = (start + i) % W;
+                memcpy(tk + i * D, st->k_ring + src * D, D * sizeof(float));
+                memcpy(tv + i * D, st->v_ring + src * D, D * sizeof(float));
+            }
+            memcpy(st->k_ring, tk, W * D * sizeof(float));
+            memcpy(st->v_ring, tv, W * D * sizeof(float));
+            free(tk); free(tv);
+        }
+        st->count = (uint32_t)W;
+    } else {
+        if (live < (uint32_t)W) {
+            memset(st->k_ring + (size_t)live * D, 0, (W - (size_t)live) * D * sizeof(float));
+            memset(st->v_ring + (size_t)live * D, 0, (W - (size_t)live) * D * sizeof(float));
+        }
     }
+    return (int)live;
+}
+
+/* Explicit reset schedule: reset when step_index is a multiple of reset_period.
+ * Returns 1 if a reset happened, 0 otherwise, negative on invalid arguments. */
+int wubu_ball_attn_slot_reset_schedule(WuBuBallAttnSlotState *st,
+                                       const WuBuBallAttnCfg *cfg,
+                                       uint32_t step_index, uint32_t reset_period)
+{
+    if (!st || !cfg || cfg->attn_window == 0u || cfg->d_model == 0u) return WBA_ERR_INVALID;
+    if (reset_period == 0u) return 0;
+    if ((step_index % reset_period) != 0u) return 0;
+    wubu_ball_attn_slot_reset(st, cfg);
+    return 1;
+}
+
+/* Public curvature-schedule helper: fill n_heads curvatures for a given step.
+ * alpha_heads, when non-NULL, is a [n_heads] raw-alpha table; otherwise the
+ * scalar alpha is shared. A non-zero reset_period rotates the table across
+ * schedule segments so every head sees time-varying curvature. */
+int wubu_ball_attn_curvature_schedule(const WuBuBallAttnCfg *cfg,
+                                      const float *alpha_c,
+                                      const float *alpha_c_heads,
+                                      size_t n_heads, uint32_t step_index,
+                                      uint32_t reset_period, double *c_out)
+{
+    if (!cfg || !c_out || n_heads == 0u || n_heads > WUBU_BALL_ATTN_MAX_HEADS)
+        return WBA_ERR_INVALID;
+    WbaCurvTable ct;
+    double ah[WUBU_BALL_ATTN_MAX_HEADS];
+    const double *ahp = NULL;
+    if (alpha_c_heads) {
+        for (size_t h = 0; h < n_heads; h++) {
+            if (!isfinite((double)alpha_c_heads[h])) return WBA_ERR_NONFINITE;
+            ah[h] = (double)alpha_c_heads[h];
+        }
+        ahp = ah;
+    } else if (!alpha_c) {
+        return WBA_ERR_INVALID;
+    }
+    int rc = wba_curv_table_fill(cfg, alpha_c, ahp, n_heads, &ct);
+    if (rc != WBA_OK) return rc;
+    if (reset_period > 0u) {
+        wba_curv_table_rotate(&ct, step_index / reset_period, 1u);
+    }
+    for (size_t h = 0; h < n_heads; h++) c_out[h] = ct.c[h];
+    return WBA_OK;
+}
+
+static int wba_step_core(const WuBuBallAttnCfg *cfg,
+                         const WbaCurvTable *ct,
+                         WuBuBallAttnSlotState *st,
+                         const float *x, const float *ln_w,
+                         const float *w_q, const float *w_k,
+                         const float *w_v, const float *w_o,
+                         const float *log_beta,
+                         float *out, double *out_max_bn2)
+{
+    if (!cfg || !ct || !st || !x || !ln_w || !w_q || !w_k || !w_v || !w_o ||
+        !log_beta || !out || cfg->attn_window == 0u) {
+        return WBA_ERR_INVALID;
+    }
+    if (!st->k_ring || !st->v_ring || !st->k_nest || !st->v_nest) return WBA_ERR_INVALID;
     const size_t D  = cfg->d_model;
     const size_t H  = cfg->n_heads;
     const size_t DH = cfg->d_head;
     const size_t W  = cfg->attn_window;
-    if (DH == 0u || DH > WBA_STACK_D || H > WUBU_BALL_ATTN_MAX_HEADS) return -1;
+    if (D == 0u || H == 0u || DH == 0u || DH > WBA_STACK_D ||
+        H > WUBU_BALL_ATTN_MAX_HEADS || DH * H != D || ct->n_heads != H ||
+        W > SIZE_MAX / D) {
+        return WBA_ERR_INVALID;
+    }
+    if (!isfinite(cfg->tangent_beta) || !isfinite(cfg->nest_decay) ||
+        !isfinite(cfg->score_softcap)) {
+        return WBA_ERR_NONFINITE;
+    }
+    if (st->count == UINT32_MAX) return WBA_ERR_CAPACITY;
+    memset(out, 0, D * sizeof(float));
+    if (!wba_finite_f32(x, D) || !wba_finite_f32(ln_w, D) ||
+        !wba_finite_f32(w_q, D * D) || !wba_finite_f32(w_k, D * D) ||
+        !wba_finite_f32(w_v, D * D) || !wba_finite_f32(w_o, D * D) ||
+        !wba_finite_f32(log_beta, H) ||
+        (cfg->qk_scale && !wba_finite_f32(cfg->qk_scale, H))) {
+        return WBA_ERR_NONFINITE;
+    }
+
     const bool euc = (cfg->euclidean_mode != 0);
-    const double c = wubu_ball_attn_curvature(cfg->c_min, cfg->c_max, (double)*alpha_c);
     const double tau = cfg->tangent_beta;
     const double rho = cfg->nest_decay;
 
-    float *xn   = (float *)malloc(D * sizeof(float));
-    float *uq   = (float *)malloc(D * sizeof(float));
-    float *uk   = (float *)malloc(D * sizeof(float));
-    float *uv   = (float *)malloc(D * sizeof(float));
-    double *qh  = (double *)malloc(D * sizeof(double));
-    double *kh  = (double *)malloc(D * sizeof(double));
-    double *vh  = (double *)malloc(D * sizeof(double));
-    double *yh  = (double *)malloc(D * sizeof(double));
-    const double **kp = (const double **)malloc((W + 1u) * sizeof(*kp));
-    const double **vp = (const double **)malloc((W + 1u) * sizeof(*vp));
-    double *slotK = (double *)malloc((W + 1u) * D * sizeof(double));
-    double *slotV = (double *)malloc((W + 1u) * D * sizeof(double));
-    double *scores = (double *)malloc((W + 1u) * sizeof(double));
-    double *pw = (double *)malloc((W + 1u) * sizeof(double));
+    size_t scratch = 5u * D * sizeof(float) + 4u * D * sizeof(double) +
+                     (W + 1u) * D * sizeof(double) * 2u +
+                     (W + 1u) * (2u * sizeof(double) + 2u * sizeof(void *)) + 4096u;
+    if (wba_arena_begin(scratch) != WBA_OK) return WBA_ERR_ALLOC;
 
-    int rc = 0;
+    float *xn   = (float *)wba_arena_take(D * sizeof(float));
+    float *uq   = (float *)wba_arena_take(D * sizeof(float));
+    float *uk   = (float *)wba_arena_take(D * sizeof(float));
+    float *uv   = (float *)wba_arena_take(D * sizeof(float));
+    double *qh  = (double *)wba_arena_take(D * sizeof(double));
+    double *kh  = (double *)wba_arena_take(D * sizeof(double));
+    double *vh  = (double *)wba_arena_take(D * sizeof(double));
+    double *yh  = (double *)wba_arena_take(D * sizeof(double));
+    const double **kp = (const double **)wba_arena_take((W + 1u) * sizeof(*kp));
+    const double **vp = (const double **)wba_arena_take((W + 1u) * sizeof(*vp));
+    double *slotK = (double *)wba_arena_take((W + 1u) * D * sizeof(double));
+    double *slotV = (double *)wba_arena_take((W + 1u) * D * sizeof(double));
+    double *scores = (double *)wba_arena_take((W + 1u) * sizeof(double));
+    double *pw = (double *)wba_arena_take((W + 1u) * sizeof(double));
+    float *otmp = (float *)wba_arena_take(D * sizeof(float));
+
     if (!xn || !uq || !uk || !uv || !qh || !kh || !vh || !yh || !kp || !vp ||
-        !slotK || !slotV || !scores || !pw) {
-        rc = -1;
-        goto cleanup;
+        !slotK || !slotV || !scores || !pw || !otmp) {
+        return WBA_ERR_ALLOC;
     }
 
     float rrms = 0.0f;
@@ -1212,6 +1859,8 @@ int wubu_ball_attn_step(const WuBuBallAttnCfg *cfg,
     wba_matvec(w_q, xn, uq, D, D);
     wba_matvec(w_k, xn, uk, D, D);
     wba_matvec(w_v, xn, uv, D, D);
+    if (!wba_finite_f32(uq, D) || !wba_finite_f32(uk, D) || !wba_finite_f32(uv, D))
+        return WBA_ERR_NONFINITE;
     if (cfg->qk_norm) {
         for (size_t h = 0; h < H; h++) {
             size_t base = h * DH;
@@ -1235,6 +1884,7 @@ int wubu_ball_attn_step(const WuBuBallAttnCfg *cfg,
     double max_bn2 = 0.0;
     double uvec[WBA_STACK_D];
     for (size_t h = 0; h < H; h++) {
+        const double c_h = ct->c[h];
         size_t base = h * DH;
         if (euc) {
             for (size_t j = 0; j < DH; j++) {
@@ -1244,20 +1894,22 @@ int wubu_ball_attn_step(const WuBuBallAttnCfg *cfg,
             }
         } else {
             for (size_t j = 0; j < DH; j++) uvec[j] = (double)uq[base + j];
-            wba_lift_fwd(c, tau, uvec, qh + base, DH);
+            wba_lift_fwd(c_h, tau, uvec, qh + base, DH);
             for (size_t j = 0; j < DH; j++) uvec[j] = (double)uk[base + j];
-            wba_lift_fwd(c, tau, uvec, kh + base, DH);
+            wba_lift_fwd(c_h, tau, uvec, kh + base, DH);
             for (size_t j = 0; j < DH; j++) uvec[j] = (double)uv[base + j];
-            wba_lift_fwd(c, tau, uvec, vh + base, DH);
+            wba_lift_fwd(c_h, tau, uvec, vh + base, DH);
             double qn2 = 0.0, kn2 = 0.0, vn2 = 0.0;
             for (size_t j = 0; j < DH; j++) {
+                if (!isfinite(qh[base + j]) || !isfinite(kh[base + j]) || !isfinite(vh[base + j]))
+                    return WBA_ERR_NONFINITE;
                 qn2 += qh[base + j] * qh[base + j];
                 kn2 += kh[base + j] * kh[base + j];
                 vn2 += vh[base + j] * vh[base + j];
             }
-            if (c * qn2 > max_bn2) max_bn2 = c * qn2;
-            if (c * kn2 > max_bn2) max_bn2 = c * kn2;
-            if (c * vn2 > max_bn2) max_bn2 = c * vn2;
+            if (c_h * qn2 > max_bn2) max_bn2 = c_h * qn2;
+            if (c_h * kn2 > max_bn2) max_bn2 = c_h * kn2;
+            if (c_h * vn2 > max_bn2) max_bn2 = c_h * vn2;
         }
     }
 
@@ -1267,6 +1919,7 @@ int wubu_ball_attn_step(const WuBuBallAttnCfg *cfg,
     /* Evict oldest ring entry into nested summary ball (hyperbolic + nesting). */
     if (!euc && rho > 0.0 && t >= W) {
         for (size_t h = 0; h < H; h++) {
+            const double c_h = ct->c[h];
             double ke[WBA_STACK_D], ve[WBA_STACK_D];
             double kn[WBA_STACK_D], vn[WBA_STACK_D];
             for (size_t j = 0; j < DH; j++) {
@@ -1285,19 +1938,20 @@ int wubu_ball_attn_step(const WuBuBallAttnCfg *cfg,
                 }
                 const double *kpts[2] = { kprev, ke };
                 const double *vpts[2] = { vprev, ve };
-                double w2_eff[2] = { w2[0], cfg->hyp_evict ? wba_hyp_evict_w_fwd(c, kpts[0], kpts[1], DH) : w2[1] };
-                wba_midpoint_fwd(c, kpts, w2_eff, 2, kn, DH);
-                wba_midpoint_fwd(c, vpts, w2_eff, 2, vn, DH);
+                double w2_eff[2] = { w2[0], cfg->hyp_evict ? wba_hyp_evict_w_fwd(c_h, kpts[0], kpts[1], DH) : w2[1] };
+                wba_midpoint_fwd(c_h, kpts, w2_eff, 2, kn, DH);
+                wba_midpoint_fwd(c_h, vpts, w2_eff, 2, vn, DH);
             }
             double knn2 = 0.0, vnn2 = 0.0;
             for (size_t j = 0; j < DH; j++) {
+                if (!isfinite(kn[j]) || !isfinite(vn[j])) return WBA_ERR_NONFINITE;
                 st->k_nest[h * DH + j] = (float)kn[j];
                 st->v_nest[h * DH + j] = (float)vn[j];
                 knn2 += kn[j] * kn[j];
                 vnn2 += vn[j] * vn[j];
             }
-            if (c * knn2 > max_bn2) max_bn2 = c * knn2;
-            if (c * vnn2 > max_bn2) max_bn2 = c * vnn2;
+            if (c_h * knn2 > max_bn2) max_bn2 = c_h * knn2;
+            if (c_h * vnn2 > max_bn2) max_bn2 = c_h * vnn2;
         }
         st->nest_count++;
     }
@@ -1346,51 +2000,56 @@ int wubu_ball_attn_step(const WuBuBallAttnCfg *cfg,
 
     const double inv_sqD = 1.0 / sqrt((double)DH);
     for (size_t h = 0; h < H; h++) {
+        const double c_h = ct->c[h];
         size_t kh_idx = wba_kv_head(cfg, h);
         for (int i = 0; i < nslots; i++) {
             kp[i] = slotK + (size_t)i * D + kh_idx * DH;
             vp[i] = slotV + (size_t)i * D + kh_idx * DH;
         }
         const double *qt = qh + h * DH;
-        double beta_h = exp((double)log_beta[h]);
+        double lb = (double)log_beta[h];
+        if (lb > WBA_LOG_BETA_LIMIT) lb = WBA_LOG_BETA_LIMIT;
+        if (lb < -WBA_LOG_BETA_LIMIT) lb = -WBA_LOG_BETA_LIMIT;
+        double beta_h = exp(lb);
+
+        for (int i = 0; i < nslots; i++) {
+            double sc;
+            if (euc) {
+                sc = beta_h * wba_dot(qt, kp[i], DH) * inv_sqD;
+            } else {
+                sc = wba_geo_score_fwd(c_h, beta_h, qt, kp[i], DH);
+            }
+            if (cfg->score_softcap > 0.0) sc = cfg->score_softcap * tanh(sc / cfg->score_softcap);
+            scores[i] = sc;
+        }
+        double mx = -1e30;
+        for (int i = 0; i < nslots; i++) if (scores[i] > mx) mx = scores[i];
+        double sum = 0.0;
+        for (int i = 0; i < nslots; i++) { pw[i] = exp(scores[i] - mx); sum += pw[i]; }
+        if (!(sum > 0.0) || !isfinite(sum)) {
+            double uni = 1.0 / (double)nslots;
+            for (int i = 0; i < nslots; i++) pw[i] = uni;
+        } else {
+            for (int i = 0; i < nslots; i++) pw[i] /= sum;
+        }
 
         if (euc) {
-            for (int i = 0; i < nslots; i++) {
-                double dot = 0.0;
-                for (size_t j = 0; j < DH; j++) dot += qt[j] * kp[i][j];
-                double sc = beta_h * dot * inv_sqD;
-                if (cfg->score_softcap > 0.0) sc = cfg->score_softcap * tanh(sc / cfg->score_softcap);
-                scores[i] = sc;
-            }
-            double mx = -1e30;
-            for (int i = 0; i < nslots; i++) if (scores[i] > mx) mx = scores[i];
-            double sum = 0.0;
-            for (int i = 0; i < nslots; i++) { pw[i] = exp(scores[i] - mx); sum += pw[i]; }
-            for (int i = 0; i < nslots; i++) pw[i] /= sum;
             for (size_t j = 0; j < DH; j++) {
                 double acc = 0.0;
                 for (int i = 0; i < nslots; i++) acc += pw[i] * vp[i][j];
                 yh[h * DH + j] = acc;
             }
         } else {
-            for (int i = 0; i < nslots; i++) {
-                double sc = wba_geo_score_fwd(c, beta_h, qt, kp[i], DH);
-                if (cfg->score_softcap > 0.0) sc = cfg->score_softcap * tanh(sc / cfg->score_softcap);
-                scores[i] = sc;
-            }
-            double mx = -1e30;
-            for (int i = 0; i < nslots; i++) if (scores[i] > mx) mx = scores[i];
-            double sum = 0.0;
-            for (int i = 0; i < nslots; i++) { pw[i] = exp(scores[i] - mx); sum += pw[i]; }
-            for (int i = 0; i < nslots; i++) pw[i] /= sum;
-
             double mP_t[WBA_STACK_D];
-            wba_midpoint_fwd(c, vp, pw, nslots, mP_t, DH);
+            wba_midpoint_fwd(c_h, vp, pw, nslots, mP_t, DH);
             double mn2 = 0.0;
-            for (size_t j = 0; j < DH; j++) mn2 += mP_t[j] * mP_t[j];
-            if (c * mn2 > max_bn2) max_bn2 = c * mn2;
+            for (size_t j = 0; j < DH; j++) {
+                if (!isfinite(mP_t[j])) return WBA_ERR_NONFINITE;
+                mn2 += mP_t[j] * mP_t[j];
+            }
+            if (c_h * mn2 > max_bn2) max_bn2 = c_h * mn2;
             double y_t[WBA_STACK_D];
-            wubu_log_map_zero(c, mP_t, y_t, DH);
+            wubu_log_map_zero(c_h, mP_t, y_t, DH);
             for (size_t j = 0; j < DH; j++) yh[h * DH + j] = y_t[j];
         }
     }
@@ -1411,119 +2070,237 @@ int wubu_ball_attn_step(const WuBuBallAttnCfg *cfg,
         }
     }
 
-        /* out = W_o * y  (use a temp because wba_matvec does not support aliasing) */
-    {
-        float *otmp = (float *)malloc(D * sizeof(float));
-        if (!otmp) { rc = -1; goto cleanup; }
-        for (size_t j = 0; j < D; j++) otmp[j] = (float)yh[j];
-        wba_matvec(w_o, otmp, out, D, D);
-        free(otmp);
-    }
+    for (size_t j = 0; j < D; j++) otmp[j] = (float)yh[j];
+    wba_matvec(w_o, otmp, out, D, D);
+    if (!wba_finite_f32(out, D)) return WBA_ERR_NONFINITE;
 
     st->count = t + 1u;
     if (out_max_bn2) *out_max_bn2 = max_bn2;
-
-cleanup:
-    free(xn);
-    free(uq);
-    free(uk);
-    free(uv);
-    free(qh);
-    free(kh);
-    free(vh);
-    free(yh);
-    free(kp);
-    free(vp);
-    free(slotK);
-    free(slotV);
-    free(scores);
-    free(pw);
-    return rc;
+    return WBA_OK;
 }
 
-/* ── Span-aware masked Poincare Ball Attention forward (OMNI-022 / OMNI-034) ── */
-int wubu_ball_attn_forward_masked(const WuBuBallAttnCfg *cfg,
+int wubu_ball_attn_step(const WuBuBallAttnCfg *cfg,
+                        WuBuBallAttnSlotState *st,
+                        const float *x, const float *ln_w,
+                        const float *w_q, const float *w_k,
+                        const float *w_v, const float *w_o,
+                        const float *alpha_c, const float *log_beta,
+                        float *out, double *out_max_bn2)
+{
+    if (!cfg || !alpha_c) return WBA_ERR_INVALID;
+    WbaCurvTable ct;
+    int rc = wba_curv_table_fill(cfg, alpha_c, NULL, cfg->n_heads, &ct);
+    if (rc != WBA_OK) return rc;
+    return wba_step_core(cfg, &ct, st, x, ln_w, w_q, w_k, w_v, w_o,
+                         log_beta, out, out_max_bn2);
+}
+
+/* Per-head curvature table + explicit reset schedule for the incremental
+ * cache. On a scheduled reset the cache restarts from a clean ring and the
+ * head curvature table rotates to the next schedule segment. */
+int wubu_ball_attn_step_scheduled(const WuBuBallAttnCfg *cfg,
+                                  WuBuBallAttnSlotState *st,
+                                  const float *alpha_c_heads,
+                                  uint32_t step_index, uint32_t reset_period,
                                   const float *x, const float *ln_w,
                                   const float *w_q, const float *w_k,
                                   const float *w_v, const float *w_o,
-                                  const float *alpha_c, const float *log_beta,
-                                  const uint8_t *attn_mask,
-                                  size_t T, float *out, double *out_max_bn2)
+                                  const float *log_beta,
+                                  float *out, double *out_max_bn2)
 {
-    if (!cfg || !x || !ln_w || !w_q || !w_k || !w_v || !w_o ||
-        !alpha_c || !log_beta || !out || T == 0u) {
-        return -1;
+    if (!cfg || !st || !alpha_c_heads) return WBA_ERR_INVALID;
+    if (cfg->n_heads == 0u || cfg->n_heads > WUBU_BALL_ATTN_MAX_HEADS) return WBA_ERR_INVALID;
+    double lo = 0.0, hi = 0.0;
+    int erc = wba_curvature_envelope(cfg, &lo, &hi);
+    if (erc != WBA_OK) return erc;
+    (void)lo; (void)hi;
+    WbaCurvTable base;
+    base.n_heads = cfg->n_heads;
+    for (size_t h = 0; h < cfg->n_heads; h++) {
+        if (!isfinite((double)alpha_c_heads[h])) return WBA_ERR_NONFINITE;
+        base.c[h] = wba_curvature_clamp(cfg, wubu_ball_attn_curvature(
+                        cfg->c_min, cfg->c_max, (double)alpha_c_heads[h]));
+    }
+    if (reset_period > 0u && (step_index % reset_period) == 0u) {
+        wubu_ball_attn_slot_reset(st, cfg);
+        wba_curv_table_rotate(&base, step_index / reset_period, 1u);
+    }
+    return wba_step_core(cfg, &base, st, x, ln_w, w_q, w_k, w_v, w_o,
+                         log_beta, out, out_max_bn2);
+}
+
+/* ── Span-aware masked Poincare Ball Attention forward (OMNI-022 / OMNI-034) ── */
+static int wba_masked_forward_core(const WuBuBallAttnCfg *cfg,
+                                   const WbaCurvTable *ct,
+                                   const float *x, const float *ln_w,
+                                   const float *w_q, const float *w_k,
+                                   const float *w_v, const float *w_o,
+                                   const float *log_beta, double alpha_scalar,
+                                   const uint8_t *attn_mask,
+                                   size_t T, float *out, double *out_max_bn2,
+                                   WuBuBallAttnCache **out_cache, int keep_cache)
+{
+    if (!cfg || !ct || !x || !ln_w || !w_q || !w_k || !w_v || !w_o ||
+        !log_beta || !out || T == 0u) {
+        return WBA_ERR_INVALID;
     }
     const size_t D  = cfg->d_model;
     const size_t H  = cfg->n_heads;
     const size_t DH = cfg->d_head;
     if (D == 0u || H == 0u || DH == 0u || DH > WBA_STACK_D ||
-        H > WUBU_BALL_ATTN_MAX_HEADS) {
-        return -1;
+        H > WUBU_BALL_ATTN_MAX_HEADS || ct->n_heads != H || DH * H != D) {
+        return WBA_ERR_INVALID;
     }
-    const bool euc   = (cfg->euclidean_mode != 0);
-    const double c   = wubu_ball_attn_curvature(cfg->c_min, cfg->c_max, (double)*alpha_c);
+    if (!isfinite(cfg->tangent_beta) || !isfinite(cfg->score_softcap)) return WBA_ERR_NONFINITE;
+    if (T > SIZE_MAX / D || (T * D) > SIZE_MAX / (sizeof(double) * 8u)) return WBA_ERR_CAPACITY;
+    memset(out, 0, T * D * sizeof(float));
+    if (!wba_finite_f32(x, T * D) || !wba_finite_f32(ln_w, D) ||
+        !wba_finite_f32(w_q, D * D) || !wba_finite_f32(w_k, D * D) ||
+        !wba_finite_f32(w_v, D * D) || !wba_finite_f32(w_o, D * D) ||
+        !wba_finite_f32(log_beta, H)) {
+        return WBA_ERR_NONFINITE;
+    }
+
+    const bool euc = (cfg->euclidean_mode != 0);
     const double tau = cfg->tangent_beta;
     const double inv_sqD = 1.0 / sqrt((double)DH);
+    const size_t TD = T * D;
 
-    size_t TD = T * D;
-    float  *xn   = (float *)malloc(TD * sizeof(float));
-    float  *Uq   = (float *)malloc(TD * sizeof(float));
-    float  *Uk   = (float *)malloc(TD * sizeof(float));
-    float  *Uv   = (float *)malloc(TD * sizeof(float));
-    double *q    = (double *)malloc(TD * sizeof(double));
-    double *k    = (double *)malloc(TD * sizeof(double));
-    double *v    = (double *)malloc(TD * sizeof(double));
-    float  *y    = (float *)malloc(TD * sizeof(float));
-    double *scores = (double *)malloc(T * sizeof(double));
-    double *pw     = (double *)malloc(T * sizeof(double));
-    const double **vp = (const double **)malloc(T * sizeof(const double *));
-    if (!xn || !Uq || !Uk || !Uv || !q || !k || !v || !y || !scores || !pw || !vp) {
-        free(xn); free(Uq); free(Uk); free(Uv); free(q); free(k); free(v);
-        free(y); free(scores); free(pw); free(vp);
-        return -1;
-    }
-
-    double beta[WUBU_BALL_ATTN_MAX_HEADS];
-    for (size_t h = 0; h < H; h++) {
-        double lb = (double)log_beta[h];
-        if (lb > 4.0) lb = 4.0;
-        if (lb < -4.0) lb = -4.0;
-        beta[h] = exp(lb);
-    }
-
-    for (size_t t = 0; t < T; t++) {
-        const float *xt = x + t * D;
-        float *xnt = xn + t * D;
-        double ss = 0.0;
-        for (size_t d = 0; d < D; d++) ss += (double)xt[d] * (double)xt[d];
-        float rrms = (float)(1.0 / sqrt(ss / (double)D + 1e-6));
-        for (size_t d = 0; d < D; d++) xnt[d] = xt[d] * rrms * ln_w[d];
-    }
-
-    for (size_t t = 0; t < T; t++) {
-        const float *xnt = xn + t * D;
-        for (size_t o = 0; o < D; o++) {
-            double sq = 0.0, sk = 0.0, sv = 0.0;
-            const float *wq_r = w_q + o * D;
-            const float *wk_r = w_k + o * D;
-            const float *wv_r = w_v + o * D;
-            for (size_t d = 0; d < D; d++) {
-                double xv = (double)xnt[d];
-                sq += (double)wq_r[d] * xv;
-                sk += (double)wk_r[d] * xv;
-                sv += (double)wv_r[d] * xv;
-            }
-            Uq[t * D + o] = (float)sq;
-            Uk[t * D + o] = (float)sk;
-            Uv[t * D + o] = (float)sv;
+    WuBuBallAttnCache *cache = NULL;
+    if (keep_cache) {
+        cache = (WuBuBallAttnCache *)calloc(1, sizeof(*cache));
+        if (!cache) return WBA_ERR_ALLOC;
+        cache->T = T; cache->D = D; cache->H = H; cache->DH = DH;
+        cache->W = T; cache->max_slots = T; cache->nnest = 0u;
+        cache->c = ct->c[0];
+        cache->alpha_c = alpha_scalar;
+        cache->c_head = (double *)malloc(H * sizeof(double));
+        cache->beta   = (double *)malloc(H * sizeof(double));
+        cache->x      = (float *)malloc(TD * sizeof(float));
+        cache->ln_w   = (float *)malloc(D * sizeof(float));
+        cache->xn     = (float *)malloc(TD * sizeof(float));
+        cache->rrms   = (float *)malloc(T * sizeof(float));
+        cache->Uq     = (float *)malloc(TD * sizeof(float));
+        cache->Uk     = (float *)malloc(TD * sizeof(float));
+        cache->Uv     = (float *)malloc(TD * sizeof(float));
+        cache->q      = (double *)malloc(TD * sizeof(double));
+        cache->k      = (double *)malloc(TD * sizeof(double));
+        cache->v      = (double *)malloc(TD * sizeof(double));
+        cache->y      = (float *)malloc(TD * sizeof(float));
+        if (cfg->qk_norm) {
+            cache->Uq_raw = (float *)malloc(TD * sizeof(float));
+            cache->Uk_raw = (float *)malloc(TD * sizeof(float));
+            cache->rrms_q = (float *)malloc(T * H * sizeof(float));
+            cache->rrms_k = (float *)malloc(T * H * sizeof(float));
         }
+        if (!cache->c_head || !cache->beta || !cache->x || !cache->ln_w ||
+            !cache->xn || !cache->rrms || !cache->Uq || !cache->Uk ||
+            !cache->Uv || !cache->q || !cache->k || !cache->v || !cache->y ||
+            (cfg->qk_norm && (!cache->Uq_raw || !cache->Uk_raw ||
+                              !cache->rrms_q || !cache->rrms_k))) {
+            wubu_ball_attn_cache_free(cache);
+            return WBA_ERR_ALLOC;
+        }
+        for (size_t h = 0; h < H; h++) {
+            cache->c_head[h] = ct->c[h];
+            double lb = (double)log_beta[h];
+            if (lb > WBA_LOG_BETA_LIMIT) lb = WBA_LOG_BETA_LIMIT;
+            if (lb < -WBA_LOG_BETA_LIMIT) lb = -WBA_LOG_BETA_LIMIT;
+            cache->beta[h] = exp(lb);
+        }
+        memcpy(cache->x, x, TD * sizeof(float));
+        memcpy(cache->ln_w, ln_w, D * sizeof(float));
+    }
+
+    /* Bounded scratch from the reused arena: never a T x T table. */
+    size_t scratch = TD * (5u * sizeof(float) + 3u * sizeof(double)) +
+                     T * (2u * sizeof(double) + sizeof(void *)) + 4096u;
+    if (cfg->qk_norm) scratch += TD * 2u * sizeof(float) + T * H * 2u * sizeof(float);
+    if (wba_arena_begin(scratch) != WBA_OK) {
+        wubu_ball_attn_cache_free(cache);
+        return WBA_ERR_ALLOC;
+    }
+
+    float  *xn   = (float *)wba_arena_take(TD * sizeof(float));
+    float  *Uq   = (float *)wba_arena_take(TD * sizeof(float));
+    float  *Uk   = (float *)wba_arena_take(TD * sizeof(float));
+    float  *Uv   = (float *)wba_arena_take(TD * sizeof(float));
+    double *q    = (double *)wba_arena_take(TD * sizeof(double));
+    double *k    = (double *)wba_arena_take(TD * sizeof(double));
+    double *v    = (double *)wba_arena_take(TD * sizeof(double));
+    float  *y    = (float *)wba_arena_take(TD * sizeof(float));
+    double *scores = (double *)wba_arena_take(T * sizeof(double));
+    double *pw     = (double *)wba_arena_take(T * sizeof(double));
+    const double **vp = (const double **)wba_arena_take(T * sizeof(const double *));
+    float *Uq_raw = NULL, *Uk_raw = NULL, *rrms_q = NULL, *rrms_k = NULL;
+    if (cfg->qk_norm) {
+        Uq_raw = (float *)wba_arena_take(TD * sizeof(float));
+        Uk_raw = (float *)wba_arena_take(TD * sizeof(float));
+        rrms_q = (float *)wba_arena_take(T * H * sizeof(float));
+        rrms_k = (float *)wba_arena_take(T * H * sizeof(float));
+    }
+    if (!xn || !Uq || !Uk || !Uv || !q || !k || !v || !y || !scores ||
+        !pw || !vp || (cfg->qk_norm && (!Uq_raw || !Uk_raw || !rrms_q || !rrms_k))) {
+        wubu_ball_attn_cache_free(cache);
+        return WBA_ERR_ALLOC;
+    }
+
+    wba_rmsnorm_fwd(x, ln_w, xn, cache ? cache->rrms : NULL, T, D);
+
+    WuBuTileConfig tcfg = wba_tile_cfg();
+    if (wba_gemm(T, D, D, xn, false, w_q, true, Uq, false, &tcfg, NULL) != 0 ||
+        wba_gemm(T, D, D, xn, false, w_k, true, Uk, false, &tcfg, NULL) != 0 ||
+        wba_gemm(T, D, D, xn, false, w_v, true, Uv, false, &tcfg, NULL) != 0) {
+        wubu_ball_attn_cache_free(cache);
+        return WBA_ERR_INVALID;
+    }
+    if (!wba_finite_f32(Uq, TD) || !wba_finite_f32(Uk, TD) || !wba_finite_f32(Uv, TD)) {
+        wubu_ball_attn_cache_free(cache);
+        return WBA_ERR_NONFINITE;
+    }
+    if (cfg->qk_norm) {
+        memcpy(Uq_raw, Uq, TD * sizeof(float));
+        memcpy(Uk_raw, Uk, TD * sizeof(float));
+        for (size_t t = 0; t < T; t++) {
+            for (size_t h = 0; h < H; h++) {
+                size_t base = t * D + h * DH;
+                double s_h = cfg->qk_scale ? (double)cfg->qk_scale[h] : 1.0;
+                double ssq = 0.0, ssk = 0.0;
+                for (size_t j = 0; j < DH; j++) {
+                    double qv = (double)Uq_raw[base + j];
+                    double kv = (double)Uk_raw[base + j];
+                    ssq += qv * qv;
+                    ssk += kv * kv;
+                }
+                double rq = 1.0 / sqrt(ssq / (double)DH + 1e-5);
+                double rk = 1.0 / sqrt(ssk / (double)DH + 1e-5);
+                rrms_q[t * H + h] = (float)rq;
+                rrms_k[t * H + h] = (float)rk;
+                for (size_t j = 0; j < DH; j++) {
+                    Uq[base + j] = (float)((double)Uq_raw[base + j] * rq * s_h);
+                    Uk[base + j] = (float)((double)Uk_raw[base + j] * rk * s_h);
+                }
+            }
+        }
+        if (cache) {
+            memcpy(cache->Uq_raw, Uq_raw, TD * sizeof(float));
+            memcpy(cache->Uk_raw, Uk_raw, TD * sizeof(float));
+            memcpy(cache->rrms_q, rrms_q, T * H * sizeof(float));
+            memcpy(cache->rrms_k, rrms_k, T * H * sizeof(float));
+        }
+    }
+    if (cache) {
+        memcpy(cache->Uq, Uq, TD * sizeof(float));
+        memcpy(cache->Uk, Uk, TD * sizeof(float));
+        memcpy(cache->Uv, Uv, TD * sizeof(float));
+        memcpy(cache->xn, xn, TD * sizeof(float));
     }
 
     double max_bn2 = 0.0;
     double uq_b[WBA_STACK_D], uk_b[WBA_STACK_D], uv_b[WBA_STACK_D];
     for (size_t t = 0; t < T; t++) {
         for (size_t h = 0; h < H; h++) {
+            const double c_h = ct->c[h];
             size_t base = t * D + h * DH;
             if (euc) {
                 for (size_t j = 0; j < DH; j++) {
@@ -1537,92 +2314,177 @@ int wubu_ball_attn_forward_masked(const WuBuBallAttnCfg *cfg,
                     uk_b[j] = (double)Uk[base + j];
                     uv_b[j] = (double)Uv[base + j];
                 }
-                wba_lift_fwd(c, tau, uq_b, q + base, DH);
-                wba_lift_fwd(c, tau, uk_b, k + base, DH);
-                wba_lift_fwd(c, tau, uv_b, v + base, DH);
+                wba_lift_fwd(c_h, tau, uq_b, q + base, DH);
+                wba_lift_fwd(c_h, tau, uk_b, k + base, DH);
+                wba_lift_fwd(c_h, tau, uv_b, v + base, DH);
                 double qn2 = 0.0, kn2 = 0.0, vn2 = 0.0;
                 for (size_t j = 0; j < DH; j++) {
+                    if (!isfinite(q[base + j]) || !isfinite(k[base + j]) || !isfinite(v[base + j])) {
+                        wubu_ball_attn_cache_free(cache);
+                        return WBA_ERR_NONFINITE;
+                    }
                     qn2 += q[base + j] * q[base + j];
                     kn2 += k[base + j] * k[base + j];
                     vn2 += v[base + j] * v[base + j];
                 }
-                if (c * qn2 > max_bn2) max_bn2 = c * qn2;
-                if (c * kn2 > max_bn2) max_bn2 = c * kn2;
-                if (c * vn2 > max_bn2) max_bn2 = c * vn2;
+                if (c_h * qn2 > max_bn2) max_bn2 = c_h * qn2;
+                if (c_h * kn2 > max_bn2) max_bn2 = c_h * kn2;
+                if (c_h * vn2 > max_bn2) max_bn2 = c_h * vn2;
             }
         }
     }
+    if (cache) {
+        memcpy(cache->q, q, TD * sizeof(double));
+        memcpy(cache->k, k, TD * sizeof(double));
+        memcpy(cache->v, v, TD * sizeof(double));
+    }
 
-    for (size_t t = 0; t < T; t++) {
-        const uint8_t *mrow = attn_mask ? (attn_mask + t * T) : NULL;
-        for (size_t h = 0; h < H; h++) {
-            const double *qt = q + t * D + h * DH;
-            size_t n_allowed = 0u;
-            double mx = -1e30;
-            for (size_t s = 0; s < T; s++) {
-                bool allow = mrow ? (mrow[s] != 0u) : (s <= t);
-                if (!allow) continue;
-                const double *ks = k + s * D + h * DH;
-                const double *vs = v + s * D + h * DH;
-                double sc;
-                if (euc) {
-                    double dot = 0.0;
-                    for (size_t j = 0; j < DH; j++) dot += qt[j] * ks[j];
-                    sc = beta[h] * dot * inv_sqD;
-                } else {
-                    sc = wba_geo_score_fwd(c, beta[h], qt, ks, DH);
+    /* Stream one query tile at a time; workspace is O(T), never O(T*T). */
+    for (size_t t0 = 0; t0 < T; t0 += WBA_QTILE) {
+        size_t t1 = t0 + WBA_QTILE;
+        if (t1 > T) t1 = T;
+        for (size_t t = t0; t < t1; t++) {
+            const uint8_t *mrow = attn_mask ? (attn_mask + t * T) : NULL;
+            for (size_t h = 0; h < H; h++) {
+                const double c_h = ct->c[h];
+                const double beta_h = exp((double)((log_beta[h] > WBA_LOG_BETA_LIMIT) ? WBA_LOG_BETA_LIMIT :
+                                         ((log_beta[h] < -WBA_LOG_BETA_LIMIT) ? -WBA_LOG_BETA_LIMIT : log_beta[h])));
+                const double *qt = q + t * D + h * DH;
+                size_t n_allowed = 0u;
+                double mx = -1e30;
+                for (size_t s = 0; s < T; s++) {
+                    bool allow = mrow ? (mrow[s] != 0u) : (s <= t);
+                    if (!allow) continue;
+                    const double *ks = k + s * D + h * DH;
+                    const double *vs = v + s * D + h * DH;
+                    double sc;
+                    if (euc) {
+                        sc = beta_h * wba_dot(qt, ks, DH) * inv_sqD;
+                    } else {
+                        sc = wba_geo_score_fwd(c_h, beta_h, qt, ks, DH);
+                    }
+                    if (cfg->score_softcap > 0.0)
+                        sc = cfg->score_softcap * tanh(sc / cfg->score_softcap);
+                    scores[n_allowed] = sc;
+                    vp[n_allowed] = vs;
+                    if (sc > mx) mx = sc;
+                    n_allowed++;
                 }
-                if (cfg->score_softcap > 0.0)
-                    sc = cfg->score_softcap * tanh(sc / cfg->score_softcap);
-                scores[n_allowed] = sc;
-                vp[n_allowed] = vs;
-                if (sc > mx) mx = sc;
-                n_allowed++;
-            }
-            float *yt = y + t * D + h * DH;
-            if (n_allowed == 0u) {
-                for (size_t j = 0; j < DH; j++) yt[j] = 0.0f;
-                continue;
-            }
-            double sum = 0.0;
-            for (size_t i = 0; i < n_allowed; i++) {
-                pw[i] = exp(scores[i] - mx);
-                sum += pw[i];
-            }
-            for (size_t i = 0; i < n_allowed; i++) pw[i] /= sum;
+                float *yt = y + t * D + h * DH;
+                if (n_allowed == 0u) {
+                    for (size_t j = 0; j < DH; j++) yt[j] = 0.0f;
+                    continue;
+                }
+                double sum = 0.0;
+                for (size_t i = 0; i < n_allowed; i++) {
+                    pw[i] = exp(scores[i] - mx);
+                    sum += pw[i];
+                }
+                if (!(sum > 0.0) || !isfinite(sum)) {
+                    double uni = 1.0 / (double)n_allowed;
+                    for (size_t i = 0; i < n_allowed; i++) pw[i] = uni;
+                } else {
+                    for (size_t i = 0; i < n_allowed; i++) pw[i] /= sum;
+                }
 
-            if (euc) {
-                for (size_t j = 0; j < DH; j++) yt[j] = 0.0f;
-                for (size_t i = 0; i < n_allowed; i++)
-                    for (size_t j = 0; j < DH; j++)
-                        yt[j] += (float)(pw[i] * vp[i][j]);
-            } else {
-                double mP_t[WBA_STACK_D], yh[WBA_STACK_D];
-                wba_midpoint_fwd(c, vp, pw, (int)n_allowed, mP_t, DH);
-                double mn2 = 0.0;
-                for (size_t j = 0; j < DH; j++) mn2 += mP_t[j] * mP_t[j];
-                if (c * mn2 > max_bn2) max_bn2 = c * mn2;
-                wubu_log_map_zero(c, mP_t, yh, DH);
-                for (size_t j = 0; j < DH; j++) yt[j] = (float)yh[j];
+                if (euc) {
+                    for (size_t j = 0; j < DH; j++) yt[j] = 0.0f;
+                    for (size_t i = 0; i < n_allowed; i++)
+                        for (size_t j = 0; j < DH; j++)
+                            yt[j] += (float)(pw[i] * vp[i][j]);
+                } else {
+                    double mP_t[WBA_STACK_D], yh[WBA_STACK_D];
+                    wba_midpoint_fwd(c_h, vp, pw, (int)n_allowed, mP_t, DH);
+                    double mn2 = 0.0;
+                    for (size_t j = 0; j < DH; j++) {
+                        if (!isfinite(mP_t[j])) {
+                            wubu_ball_attn_cache_free(cache);
+                            return WBA_ERR_NONFINITE;
+                        }
+                        mn2 += mP_t[j] * mP_t[j];
+                    }
+                    if (c_h * mn2 > max_bn2) max_bn2 = c_h * mn2;
+                    wubu_log_map_zero(c_h, mP_t, yh, DH);
+                    for (size_t j = 0; j < DH; j++) {
+                        if (!isfinite(yh[j])) {
+                            wubu_ball_attn_cache_free(cache);
+                            return WBA_ERR_NONFINITE;
+                        }
+                        yt[j] = (float)yh[j];
+                    }
+                }
             }
         }
     }
+    if (cache) memcpy(cache->y, y, TD * sizeof(float));
 
-    for (size_t t = 0; t < T; t++) {
-        const float *yt = y + t * D;
-        float *ot = out + t * D;
-        for (size_t o = 0; o < D; o++) {
-            double acc = 0.0;
-            const float *wo_r = w_o + o * D;
-            for (size_t d = 0; d < D; d++) acc += (double)wo_r[d] * (double)yt[d];
-            ot[o] = (float)acc;
-        }
+    if (wba_gemm(T, D, D, y, false, w_o, true, out, false, &tcfg, NULL) != 0) {
+        wubu_ball_attn_cache_free(cache);
+        return WBA_ERR_INVALID;
+    }
+    if (!wba_finite_f32(out, TD)) {
+        wubu_ball_attn_cache_free(cache);
+        return WBA_ERR_NONFINITE;
     }
 
     if (out_max_bn2) *out_max_bn2 = max_bn2;
-    free(xn); free(Uq); free(Uk); free(Uv); free(q); free(k); free(v);
-    free(y); free(scores); free(pw); free(vp);
-    return 0;
+    if (out_cache && keep_cache) *out_cache = cache;
+    return WBA_OK;
+}
+
+int wubu_ball_attn_forward_masked(const WuBuBallAttnCfg *cfg,
+                                  const float *x, const float *ln_w,
+                                  const float *w_q, const float *w_k,
+                                  const float *w_v, const float *w_o,
+                                  const float *alpha_c, const float *log_beta,
+                                  const uint8_t *attn_mask,
+                                  size_t T, float *out, double *out_max_bn2)
+{
+    if (!cfg || !alpha_c) return WBA_ERR_INVALID;
+    WbaCurvTable ct;
+    int rc = wba_curv_table_fill(cfg, alpha_c, NULL, cfg->n_heads, &ct);
+    if (rc != WBA_OK) return rc;
+    return wba_masked_forward_core(cfg, &ct, x, ln_w, w_q, w_k, w_v, w_o,
+                                   log_beta, (double)*alpha_c, attn_mask, T,
+                                   out, out_max_bn2, NULL, 0);
+}
+
+/* Cached masked forward + shared-core masked backward (new internal API used
+ * by the in-file differential oracle and available to callers that declare
+ * the prototypes). */
+int wubu_ball_attn_forward_masked_cached(const WuBuBallAttnCfg *cfg,
+                                         const float *x, const float *ln_w,
+                                         const float *w_q, const float *w_k,
+                                         const float *w_v, const float *w_o,
+                                         const float *alpha_c, const float *log_beta,
+                                         const uint8_t *attn_mask,
+                                         size_t T, float *out, double *out_max_bn2,
+                                         WuBuBallAttnCache **out_cache)
+{
+    if (!cfg || !alpha_c || !out_cache) return WBA_ERR_INVALID;
+    WbaCurvTable ct;
+    int rc = wba_curv_table_fill(cfg, alpha_c, NULL, cfg->n_heads, &ct);
+    if (rc != WBA_OK) return rc;
+    return wba_masked_forward_core(cfg, &ct, x, ln_w, w_q, w_k, w_v, w_o,
+                                   log_beta, (double)*alpha_c, attn_mask, T,
+                                   out, out_max_bn2, out_cache, 1);
+}
+
+void wubu_ball_attn_backward_masked(const WuBuBallAttnCfg *cfg,
+                                    const WuBuBallAttnCache *cache,
+                                    const uint8_t *attn_mask,
+                                    const float *d_out, size_t T,
+                                    float *dx_acc,
+                                    const float *w_q, const float *w_k,
+                                    const float *w_v, const float *w_o,
+                                    double *d_ln_w,
+                                    double *d_w_q, double *d_w_k,
+                                    double *d_w_v, double *d_w_o,
+                                    double *d_alpha_c, double *d_log_beta)
+{
+    wba_backward_core(cfg, cache, attn_mask ? attn_mask : (const uint8_t *)NULL,
+                      d_out, T, dx_acc, w_q, w_k, w_v, w_o, d_ln_w,
+                      d_w_q, d_w_k, d_w_v, d_w_o, d_alpha_c, d_log_beta);
 }
 
 /* =====================================================================
@@ -2230,4 +3092,813 @@ int wubu_mla_attn_step(const WuBuMlaAttnCfg *cfg, WuBuMlaSlotState *st,
     free(q); free(k); free(v); free(lat); free(uraw); free(krope);
     free(qrot); free(scores); free(y); free(kold); free(vold);
     return 0;
+}
+
+/* =====================================================================
+ * Deterministic in-file self-test + reference oracles.
+ *
+ * Exposed as wubu_ball_attn_self_test() (returns 0 on 100% pass). Covers
+ * empty/singleton/unaligned/non-multiple-width/capacity-limit boundaries,
+ * finite/norm guards at extreme curvature+scale, brute-force/FD reference
+ * oracles over multiple seeds, per-head curvature schedules, KV compaction,
+ * SIMD-vs-scalar parity and a 1,000-case deterministic fuzz corpus.
+ * ===================================================================== */
+
+int wubu_ball_attn_forward_heads(const WuBuBallAttnCfg *cfg,
+                                 const float *alpha_c_heads,
+                                 const float *x, const float *ln_w,
+                                 const float *w_q, const float *w_k,
+                                 const float *w_v, const float *w_o,
+                                 const float *log_beta,
+                                 size_t T, float *out, double *out_max_bn2,
+                                 WuBuBallAttnCache **out_cache)
+{
+    if (!cfg || !alpha_c_heads) return WBA_ERR_INVALID;
+    size_t H = cfg->n_heads;
+    if (H == 0u || H > WUBU_BALL_ATTN_MAX_HEADS) return WBA_ERR_INVALID;
+    double ah[WUBU_BALL_ATTN_MAX_HEADS];
+    for (size_t h = 0; h < H; h++) {
+        if (!isfinite((double)alpha_c_heads[h])) return WBA_ERR_NONFINITE;
+        ah[h] = (double)alpha_c_heads[h];
+    }
+    WbaCurvTable ct;
+    int rc = wba_curv_table_fill(cfg, NULL, ah, H, &ct);
+    if (rc != WBA_OK) return rc;
+    return wba_forward_core(cfg, &ct, x, ln_w, w_q, w_k, w_v, w_o,
+                            log_beta, 0.0, T, out, out_max_bn2, out_cache);
+}
+
+typedef struct { uint64_t s; } WbaRng;
+
+static uint64_t wba_rng_next(WbaRng *r)
+{
+    r->s = r->s * 6364136223846793005ULL + 1442695040888963407ULL;
+    return r->s;
+}
+
+static double wba_rng_sym(WbaRng *r)
+{
+    return (double)((wba_rng_next(r) >> 11) & 0x1fffffULL) / 2097152.0 - 0.5;
+}
+
+static WuBuBallAttnCfg wba_test_cfg(size_t D, size_t H, size_t DH, size_t W, int euc)
+{
+    WuBuBallAttnCfg cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.attn_window = (uint32_t)W;
+    cfg.n_heads = (uint32_t)H;
+    cfg.d_head = (uint32_t)DH;
+    cfg.d_model = (uint32_t)D;
+    cfg.c_min = 0.05;
+    cfg.c_max = 4.0;
+    cfg.tangent_beta = 0.1;
+    cfg.nest_decay = 0.5;
+    cfg.euclidean_mode = euc;
+    return cfg;
+}
+
+#define WBA_ST_CHECK(cond) do { if (!(cond)) fails++; } while (0)
+
+/* ---------------- Boundary / capacity coverage ---------------- */
+static int wba_st_boundaries(void)
+{
+    int fails = 0;
+    WbaRng rng = { 0x9e3779b97f4a7c15ULL };
+    const size_t Hs[] = { 1u, 2u, 3u, 8u };
+    for (size_t li = 0; li < 40u; li++) {
+        size_t DH = 1u + (li % 4u);
+        size_t H = Hs[li % (sizeof(Hs) / sizeof(Hs[0]))];
+        size_t D = DH * H;
+        size_t W = 1u + (li % 7u);
+        size_t T = li;
+        WuBuBallAttnCfg cfg = wba_test_cfg(D, H, DH, W, (int)(li % 5u == 0u));
+        float *x = (float *)malloc((T ? T : 1u) * D * sizeof(float));
+        float *ln = (float *)malloc(D * sizeof(float));
+        float *wq = (float *)malloc(D * D * sizeof(float));
+        float *wk = (float *)malloc(D * D * sizeof(float));
+        float *wv = (float *)malloc(D * D * sizeof(float));
+        float *wo = (float *)malloc(D * D * sizeof(float));
+        float *lb = (float *)malloc(H * sizeof(float));
+        float *out = (float *)malloc((T ? T : 1u) * D * sizeof(float));
+        float alpha = 0.0f;
+        if (!x || !ln || !wq || !wk || !wv || !wo || !lb || !out) {
+            free(x); free(ln); free(wq); free(wk); free(wv); free(wo);
+            free(lb); free(out);
+            fails++;
+            continue;
+        }
+        for (size_t i = 0; i < T * D; i++) x[i] = (float)wba_rng_sym(&rng);
+        for (size_t i = 0; i < D; i++) ln[i] = 1.0f + 0.1f * (float)wba_rng_sym(&rng);
+        for (size_t i = 0; i < D * D; i++) {
+            wq[i] = 0.2f * (float)wba_rng_sym(&rng);
+            wk[i] = 0.2f * (float)wba_rng_sym(&rng);
+            wv[i] = 0.2f * (float)wba_rng_sym(&rng);
+            wo[i] = 0.2f * (float)wba_rng_sym(&rng);
+        }
+        for (size_t h = 0; h < H; h++) lb[h] = 0.1f * (float)wba_rng_sym(&rng);
+
+        WuBuBallAttnCache *cache = NULL;
+        double bn2 = 0.0;
+        int rc = wubu_ball_attn_forward(&cfg, x, ln, wq, wk, wv, wo, &alpha,
+                                        lb, T, out, &bn2, &cache);
+        if (T == 0u) {
+            WBA_ST_CHECK(rc != 0);
+        } else {
+            WBA_ST_CHECK(rc == 0);
+            if (rc == 0) {
+                WBA_ST_CHECK(bn2 <= 0.999);
+                WBA_ST_CHECK(wba_finite_f32(out, T * D));
+                float *dout = (float *)malloc(T * D * sizeof(float));
+                float *dx = (float *)calloc(T * D, sizeof(float));
+                double *dln = (double *)calloc(D, sizeof(double));
+                double *dwq = (double *)calloc(D * D, sizeof(double));
+                double *dwk = (double *)calloc(D * D, sizeof(double));
+                double *dwv = (double *)calloc(D * D, sizeof(double));
+                double *dwo = (double *)calloc(D * D, sizeof(double));
+                double *dlb = (double *)calloc(H, sizeof(double));
+                double da = 0.0;
+                if (dout && dx && dln && dwq && dwk && dwv && dwo && dlb) {
+                    for (size_t i = 0; i < T * D; i++) dout[i] = (float)wba_rng_sym(&rng);
+                    wubu_ball_attn_backward(&cfg, cache, dout, T, dx, wq, wk, wv, wo,
+                                            dln, dwq, dwk, dwv, dwo, &da, dlb);
+                    WBA_ST_CHECK(wba_finite_f32(dx, T * D));
+                } else {
+                    fails++;
+                }
+                free(dout); free(dx); free(dln); free(dwq); free(dwk);
+                free(dwv); free(dwo); free(dlb);
+            }
+        }
+        wubu_ball_attn_cache_free(cache);
+
+        if (T > 0u) {
+            float mout[8 * 64];
+            double mbn2 = 0.0;
+            uint8_t mask[64];
+            size_t TT = T < 8u ? T : 8u;
+            for (size_t i = 0; i < TT * TT; i++) mask[i] = (uint8_t)((i % 3u) != 0u);
+            int mrc = wubu_ball_attn_forward_masked(&cfg, x, ln, wq, wk, wv, wo,
+                                                    &alpha, lb, mask, TT, mout, &mbn2);
+            WBA_ST_CHECK(mrc == 0);
+            if (mrc == 0) {
+                WBA_ST_CHECK(mbn2 <= 0.999);
+                WBA_ST_CHECK(wba_finite_f32(mout, TT * D));
+            }
+        }
+        free(x); free(ln); free(wq); free(wk); free(wv); free(wo);
+        free(lb); free(out);
+    }
+
+    /* Capacity-limit checks. */
+    {
+        WuBuBallAttnCfg cfg = wba_test_cfg(8u, 2u, 4u, 4u, 0);
+        WuBuBallAttnSlotState st;
+        WBA_ST_CHECK(wubu_ball_attn_slot_init(&st, &cfg) == 0);
+        if (st.k_ring) {
+            st.count = UINT32_MAX;
+            float xv[8] = {0}, ln[8], wq[64] = {0}, out[8], lb[2] = {0};
+            for (int i = 0; i < 8; i++) ln[i] = 1.0f;
+            float alpha = 0.0f;
+            int rc = wubu_ball_attn_step(&cfg, &st, xv, ln, wq, wq, wq, wq,
+                                         &alpha, lb, out, NULL);
+            WBA_ST_CHECK(rc == WBA_ERR_CAPACITY);
+            wubu_ball_attn_slot_free(&st);
+        }
+        WuBuBallAttnCfg bad = wba_test_cfg(8u, 2u, 4u, 0u, 0);
+        WuBuBallAttnSlotState st2;
+        WBA_ST_CHECK(wubu_ball_attn_slot_init(&st2, &bad) != 0);
+    }
+    return fails;
+}
+
+/* ---------------- Extreme curvature / scale finite guards ---------------- */
+static int wba_st_guards(void)
+{
+    int fails = 0;
+    WbaRng rng = { 0x123456789abcdefULL };
+    const double cmin_arr[] = { 1e-12, 1e-6, 1.0, 1e4 };
+    const double cmax_arr[] = { 1e-9, 1e-3, 1e3, 1e9 };
+    const float scales[] = { 1e-12f, 1.0f, 1e6f, 1e18f };
+    for (size_t i = 0; i < 200u; i++) {
+        size_t DH = 1u + (i % 8u);
+        size_t H = 1u + (i % 4u);
+        size_t D = DH * H;
+        size_t T = 1u + (i % 9u);
+        size_t W = 1u + (i % 5u);
+        WuBuBallAttnCfg cfg = wba_test_cfg(D, H, DH, W, (int)(i % 9u == 0u));
+        cfg.c_min = cmin_arr[i % 4u];
+        cfg.c_max = cmax_arr[(i / 4u) % 4u];
+        if (cfg.c_max < cfg.c_min) { double tmp = cfg.c_max; cfg.c_max = cfg.c_min; cfg.c_min = tmp; }
+        cfg.tangent_beta = (i % 3u == 0u) ? 1e6 : 0.1;
+        float sc = scales[i % 4u];
+        float *x = (float *)malloc(T * D * sizeof(float));
+        float *ln = (float *)malloc(D * sizeof(float));
+        float *wq = (float *)malloc(D * D * sizeof(float));
+        float *wk = (float *)malloc(D * D * sizeof(float));
+        float *wv = (float *)malloc(D * D * sizeof(float));
+        float *wo = (float *)malloc(D * D * sizeof(float));
+        float *lb = (float *)malloc(H * sizeof(float));
+        float *out = (float *)malloc(T * D * sizeof(float));
+        float alpha = (float)((i % 7u) - 3u) * 3.0f;
+        if (!x || !ln || !wq || !wk || !wv || !wo || !lb || !out) {
+            free(x); free(ln); free(wq); free(wk); free(wv); free(wo);
+            free(lb); free(out); fails++; continue;
+        }
+        for (size_t j = 0; j < T * D; j++) x[j] = sc * (float)wba_rng_sym(&rng);
+        for (size_t j = 0; j < D; j++) ln[j] = 1.0f;
+        for (size_t j = 0; j < D * D; j++) {
+            wq[j] = sc * 0.01f * (float)wba_rng_sym(&rng);
+            wk[j] = sc * 0.01f * (float)wba_rng_sym(&rng);
+            wv[j] = sc * 0.01f * (float)wba_rng_sym(&rng);
+            wo[j] = sc * 0.01f * (float)wba_rng_sym(&rng);
+        }
+        for (size_t h = 0; h < H; h++) lb[h] = (float)((i % 5u) - 2u) * 10.0f;
+        double bn2 = 0.0;
+        WuBuBallAttnCache *cache = NULL;
+        int rc = wubu_ball_attn_forward(&cfg, x, ln, wq, wk, wv, wo, &alpha,
+                                        lb, T, out, &bn2, &cache);
+        WBA_ST_CHECK(rc == 0 || rc == WBA_ERR_NONFINITE || rc == WBA_ERR_INVALID);
+        if (rc == 0) {
+            WBA_ST_CHECK(wba_finite_f32(out, T * D));
+            WBA_ST_CHECK(isfinite(bn2) && bn2 <= 0.999);
+        } else {
+            WBA_ST_CHECK(wba_finite_f32(out, T * D));
+        }
+        wubu_ball_attn_cache_free(cache);
+        free(x); free(ln); free(wq); free(wk); free(wv); free(wo);
+        free(lb); free(out);
+    }
+
+    /* Non-finite inputs must be rejected with a structured error. */
+    {
+        WuBuBallAttnCfg cfg = wba_test_cfg(8u, 2u, 4u, 4u, 0);
+        float x[32], ln[8], wq[64], out[32], lb[2] = {0};
+        float alpha = 0.0f;
+        for (int i = 0; i < 32; i++) x[i] = 0.1f;
+        for (int i = 0; i < 8; i++) ln[i] = 1.0f;
+        for (int i = 0; i < 64; i++) wq[i] = 0.01f;
+        x[3] = NAN;
+        WBA_ST_CHECK(wubu_ball_attn_forward(&cfg, x, ln, wq, wq, wq, wq, &alpha,
+                                            lb, 4u, out, NULL, NULL) == WBA_ERR_NONFINITE);
+        x[3] = 0.1f; wq[5] = INFINITY;
+        WBA_ST_CHECK(wubu_ball_attn_forward(&cfg, x, ln, wq, wq, wq, wq, &alpha,
+                                            lb, 4u, out, NULL, NULL) == WBA_ERR_NONFINITE);
+    }
+    return fails;
+}
+
+/* ---------------- Reference oracles (brute force + finite differences) --- */
+static double wba_st_obj(const WuBuBallAttnCfg *cfg, int masked,
+                         const float *x, const float *ln,
+                         const float *wq, const float *wk,
+                         const float *wv, const float *wo,
+                         const float *alpha, const float *lb,
+                         const uint8_t *mask, size_t T, const float *dout)
+{
+    size_t D = cfg->d_model;
+    float *o = (float *)malloc(T * D * sizeof(float));
+    if (!o) return NAN;
+    int rc = masked
+        ? wubu_ball_attn_forward_masked(cfg, x, ln, wq, wk, wv, wo, alpha, lb,
+                                        mask, T, o, NULL)
+        : wubu_ball_attn_forward(cfg, x, ln, wq, wk, wv, wo, alpha, lb,
+                                 T, o, NULL, NULL);
+    if (rc != 0) { free(o); return NAN; }
+    double s = 0.0;
+    for (size_t i = 0; i < T * D; i++) s += (double)o[i] * (double)dout[i];
+    free(o);
+    return s;
+}
+
+static int wba_st_fd_case(uint64_t seed, int euc, int masked)
+{
+    int fails = 0;
+    WbaRng rng = { seed };
+    size_t DH = 4u, H = 2u, D = 8u, T = 6u, W = 4u;
+    WuBuBallAttnCfg cfg = wba_test_cfg(D, H, DH, W, euc);
+    float *x = (float *)malloc(T * D * sizeof(float));
+    float *ln = (float *)malloc(D * sizeof(float));
+    float *wq = (float *)malloc(D * D * sizeof(float));
+    float *wk = (float *)malloc(D * D * sizeof(float));
+    float *wv = (float *)malloc(D * D * sizeof(float));
+    float *wo = (float *)malloc(D * D * sizeof(float));
+    float *lb = (float *)malloc(H * sizeof(float));
+    float *dout = (float *)malloc(T * D * sizeof(float));
+    float *dx = (float *)calloc(T * D, sizeof(float));
+    double *dln = (double *)calloc(D, sizeof(double));
+    double *dwq = (double *)calloc(D * D, sizeof(double));
+    double *dwk = (double *)calloc(D * D, sizeof(double));
+    double *dwv = (double *)calloc(D * D, sizeof(double));
+    double *dwo = (double *)calloc(D * D, sizeof(double));
+    double *dlb = (double *)calloc(H, sizeof(double));
+    double da = 0.0;
+    uint8_t mask[36];
+    if (!x || !ln || !wq || !wk || !wv || !wo || !lb || !dout || !dx ||
+        !dln || !dwq || !dwk || !dwv || !dwo || !dlb) {
+        free(x); free(ln); free(wq); free(wk); free(wv); free(wo);
+        free(lb); free(dout); free(dx); free(dln); free(dwq); free(dwk);
+        free(dwv); free(dwo); free(dlb);
+        return 1;
+    }
+    for (size_t i = 0; i < T * D; i++) x[i] = 0.35f * (float)wba_rng_sym(&rng);
+    for (size_t i = 0; i < D; i++) ln[i] = 1.0f + 0.1f * (float)wba_rng_sym(&rng);
+    for (size_t i = 0; i < D * D; i++) {
+        wq[i] = 0.18f * (float)wba_rng_sym(&rng);
+        wk[i] = 0.18f * (float)wba_rng_sym(&rng);
+        wv[i] = 0.18f * (float)wba_rng_sym(&rng);
+        wo[i] = 0.18f * (float)wba_rng_sym(&rng);
+    }
+    for (size_t h = 0; h < H; h++) lb[h] = 0.2f * (float)wba_rng_sym(&rng);
+    for (size_t i = 0; i < T * D; i++) dout[i] = 0.2f * (float)wba_rng_sym(&rng);
+    for (size_t t = 0; t < T; t++)
+        for (size_t s = 0; s < T; s++)
+            mask[t * T + s] = (uint8_t)(s <= t || ((t == 4u) && (s == 5u)));
+    float alpha = 0.25f;
+
+    WuBuBallAttnCache *cache = NULL;
+    int rc;
+    if (masked) {
+        rc = wubu_ball_attn_forward_masked_cached(&cfg, x, ln, wq, wk, wv, wo,
+                                                  &alpha, lb, mask, T, dx, NULL,
+                                                  &cache);
+    } else {
+        rc = wubu_ball_attn_forward(&cfg, x, ln, wq, wk, wv, wo, &alpha, lb,
+                                    T, dx, NULL, &cache);
+    }
+    if (rc != 0 || !cache) {
+        free(x); free(ln); free(wq); free(wk); free(wv); free(wo);
+        free(lb); free(dout); free(dx); free(dln); free(dwq); free(dwk);
+        free(dwv); free(dwo); free(dlb);
+        return 1;
+    }
+    /* Use dx as the forward output buffer; reuse a zeroed accumulator. */
+    float *dx_acc = (float *)calloc(T * D, sizeof(float));
+    if (!dx_acc) {
+        wubu_ball_attn_cache_free(cache);
+        free(x); free(ln); free(wq); free(wk); free(wv); free(wo);
+        free(lb); free(dout); free(dx); free(dln); free(dwq); free(dwk);
+        free(dwv); free(dwo); free(dlb);
+        return 1;
+    }
+    if (masked) {
+        wubu_ball_attn_backward_masked(&cfg, cache, mask, dout, T, dx_acc,
+                                       wq, wk, wv, wo, dln, dwq, dwk, dwv,
+                                       dwo, &da, dlb);
+    } else {
+        wubu_ball_attn_backward(&cfg, cache, dout, T, dx_acc,
+                                wq, wk, wv, wo, dln, dwq, dwk, dwv, dwo,
+                                &da, dlb);
+    }
+    wubu_ball_attn_cache_free(cache);
+
+    double eps = 1e-3;
+    double max_abs_err = 0.0, max_grad = 0.0;
+    /* x gradient */
+    for (size_t i = 0; i < T * D; i++) {
+        float orig = x[i];
+        x[i] = orig + (float)eps;
+        double fp = wba_st_obj(&cfg, masked, x, ln, wq, wk, wv, wo, &alpha, lb,
+                               mask, T, dout);
+        x[i] = orig - (float)eps;
+        double fm = wba_st_obj(&cfg, masked, x, ln, wq, wk, wv, wo, &alpha, lb,
+                               mask, T, dout);
+        x[i] = orig;
+        double fd = (fp - fm) / (2.0 * eps);
+        double err = fabs(fd - (double)dx_acc[i]);
+        if (err > max_abs_err) max_abs_err = err;
+        if (fabs(fd) > max_grad) max_grad = fabs(fd);
+    }
+    /* w_o gradient (sample) */
+    for (size_t i = 0; i < D * D; i += 7u) {
+        float orig = wo[i];
+        wo[i] = orig + (float)eps;
+        double fp = wba_st_obj(&cfg, masked, x, ln, wq, wk, wv, wo, &alpha, lb,
+                               mask, T, dout);
+        wo[i] = orig - (float)eps;
+        double fm = wba_st_obj(&cfg, masked, x, ln, wq, wk, wv, wo, &alpha, lb,
+                               mask, T, dout);
+        wo[i] = orig;
+        double fd = (fp - fm) / (2.0 * eps);
+        double err = fabs(fd - dwo[i]);
+        if (err > max_abs_err) max_abs_err = err;
+        if (fabs(fd) > max_grad) max_grad = fabs(fd);
+    }
+    /* alpha + log_beta gradients */
+    {
+        float orig = alpha;
+        alpha = orig + (float)eps;
+        double fp = wba_st_obj(&cfg, masked, x, ln, wq, wk, wv, wo, &alpha, lb,
+                               mask, T, dout);
+        alpha = orig - (float)eps;
+        double fm = wba_st_obj(&cfg, masked, x, ln, wq, wk, wv, wo, &alpha, lb,
+                               mask, T, dout);
+        alpha = orig;
+        double fd = (fp - fm) / (2.0 * eps);
+        double err = fabs(fd - da);
+        if (err > max_abs_err) max_abs_err = err;
+        if (fabs(fd) > max_grad) max_grad = fabs(fd);
+    }
+    for (size_t h = 0; h < H; h++) {
+        float orig = lb[h];
+        lb[h] = orig + (float)eps;
+        double fp = wba_st_obj(&cfg, masked, x, ln, wq, wk, wv, wo, &alpha, lb,
+                               mask, T, dout);
+        lb[h] = orig - (float)eps;
+        double fm = wba_st_obj(&cfg, masked, x, ln, wq, wk, wv, wo, &alpha, lb,
+                               mask, T, dout);
+        lb[h] = orig;
+        double fd = (fp - fm) / (2.0 * eps);
+        double err = fabs(fd - dlb[h]);
+        if (err > max_abs_err) max_abs_err = err;
+        if (fabs(fd) > max_grad) max_grad = fabs(fd);
+    }
+    WBA_ST_CHECK(max_abs_err <= 1e-4 * max_grad + 1e-5);
+    WBA_ST_CHECK(wba_finite_f32(dx_acc, T * D));
+    WBA_ST_CHECK(wba_finite_f64(dln, D));
+
+    free(dx_acc);
+    free(x); free(ln); free(wq); free(wk); free(wv); free(wo);
+    free(lb); free(dout); free(dx); free(dln); free(dwq); free(dwk);
+    free(dwv); free(dwo); free(dlb);
+    return fails;
+}
+
+/* Independent Euclidean brute-force reference: exact causal window attention. */
+static int wba_st_euclid_oracle(uint64_t seed)
+{
+    int fails = 0;
+    WbaRng rng = { seed };
+    size_t DH = 4u, H = 2u, D = 8u, T = 7u, W = 4u;
+    WuBuBallAttnCfg cfg = wba_test_cfg(D, H, DH, W, 1);
+    float *x = (float *)malloc(T * D * sizeof(float));
+    float *ln = (float *)malloc(D * sizeof(float));
+    float *wq = (float *)malloc(D * D * sizeof(float));
+    float *wk = (float *)malloc(D * D * sizeof(float));
+    float *wv = (float *)malloc(D * D * sizeof(float));
+    float *wo = (float *)malloc(D * D * sizeof(float));
+    float *lb = (float *)malloc(H * sizeof(float));
+    float *out = (float *)malloc(T * D * sizeof(float));
+    float *ref = (float *)calloc(T * D, sizeof(float));
+    double *xn = (double *)malloc(T * D * sizeof(double));
+    double *uq = (double *)malloc(T * D * sizeof(double));
+    double *uk = (double *)malloc(T * D * sizeof(double));
+    double *uv = (double *)malloc(T * D * sizeof(double));
+    double *yy = (double *)malloc(T * D * sizeof(double));
+    if (!x || !ln || !wq || !wk || !wv || !wo || !lb || !out || !ref ||
+        !xn || !uq || !uk || !uv || !yy) {
+        free(x); free(ln); free(wq); free(wk); free(wv); free(wo);
+        free(lb); free(out); free(ref); free(xn); free(uq); free(uk);
+        free(uv); free(yy);
+        return 1;
+    }
+    for (size_t i = 0; i < T * D; i++) x[i] = 0.4f * (float)wba_rng_sym(&rng);
+    for (size_t i = 0; i < D; i++) ln[i] = 1.0f;
+    for (size_t i = 0; i < D * D; i++) {
+        wq[i] = 0.15f * (float)wba_rng_sym(&rng);
+        wk[i] = 0.15f * (float)wba_rng_sym(&rng);
+        wv[i] = 0.15f * (float)wba_rng_sym(&rng);
+        wo[i] = 0.15f * (float)wba_rng_sym(&rng);
+    }
+    for (size_t h = 0; h < H; h++) lb[h] = 0.1f;
+    float alpha = 0.0f;
+    int rc = wubu_ball_attn_forward(&cfg, x, ln, wq, wk, wv, wo, &alpha, lb,
+                                    T, out, NULL, NULL);
+    WBA_ST_CHECK(rc == 0);
+
+    /* Brute force (double, independent loop structure). */
+    for (size_t t = 0; t < T; t++) {
+        double ss = 0.0;
+        for (size_t d = 0; d < D; d++) ss += (double)x[t * D + d] * (double)x[t * D + d];
+        double rr = 1.0 / sqrt(ss / (double)D + 1e-5);
+        for (size_t d = 0; d < D; d++) xn[t * D + d] = (double)x[t * D + d] * rr * (double)ln[d];
+    }
+    for (size_t t = 0; t < T; t++) {
+        for (size_t o = 0; o < D; o++) {
+            double sq = 0.0, sk = 0.0, sv = 0.0;
+            for (size_t d = 0; d < D; d++) {
+                sq += (double)wq[o * D + d] * xn[t * D + d];
+                sk += (double)wk[o * D + d] * xn[t * D + d];
+                sv += (double)wv[o * D + d] * xn[t * D + d];
+            }
+            uq[t * D + o] = sq; uk[t * D + o] = sk; uv[t * D + o] = sv;
+        }
+    }
+    for (size_t t = 0; t < T; t++) {
+        size_t s0 = (t + 1u > W) ? (t + 1u - W) : 0u;
+        for (size_t h = 0; h < H; h++) {
+            double beta = exp((double)lb[h]);
+            double inv_sq = 1.0 / sqrt((double)DH);
+            double scores[32], mx = -1e30;
+            size_t ns = t + 1u - s0;
+            for (size_t i = 0; i < ns; i++) {
+                size_t s = s0 + i;
+                double dot = 0.0;
+                for (size_t j = 0; j < DH; j++)
+                    dot += uq[t * D + h * DH + j] * uk[s * D + h * DH + j];
+                scores[i] = beta * dot * inv_sq;
+                if (scores[i] > mx) mx = scores[i];
+            }
+            double sum = 0.0;
+            for (size_t i = 0; i < ns; i++) { scores[i] = exp(scores[i] - mx); sum += scores[i]; }
+            for (size_t j = 0; j < DH; j++) {
+                double acc = 0.0;
+                for (size_t i = 0; i < ns; i++) {
+                    size_t s = s0 + i;
+                    acc += (scores[i] / sum) * uv[s * D + h * DH + j];
+                }
+                yy[t * D + h * DH + j] = acc;
+            }
+        }
+    }
+    for (size_t t = 0; t < T; t++) {
+        for (size_t o = 0; o < D; o++) {
+            double acc = 0.0;
+            for (size_t d = 0; d < D; d++) acc += (double)wo[o * D + d] * yy[t * D + d];
+            ref[t * D + o] = (float)acc;
+        }
+    }
+    double md = 0.0;
+    for (size_t i = 0; i < T * D; i++) {
+        double d = fabs((double)out[i] - (double)ref[i]);
+        if (d > md) md = d;
+    }
+    WBA_ST_CHECK(md <= 1e-4);
+
+    free(x); free(ln); free(wq); free(wk); free(wv); free(wo);
+    free(lb); free(out); free(ref); free(xn); free(uq); free(uk);
+    free(uv); free(yy);
+    return fails;
+}
+
+static int wba_st_step_oracle(uint64_t seed)
+{
+    int fails = 0;
+    WbaRng rng = { seed };
+    size_t DH = 4u, H = 2u, D = 8u, W = 4u, T = 11u;
+    WuBuBallAttnCfg cfg = wba_test_cfg(D, H, DH, W, 0);
+    float *x = (float *)malloc(T * D * sizeof(float));
+    float *ln = (float *)malloc(D * sizeof(float));
+    float *wq = (float *)malloc(D * D * sizeof(float));
+    float *wk = (float *)malloc(D * D * sizeof(float));
+    float *wv = (float *)malloc(D * D * sizeof(float));
+    float *wo = (float *)malloc(D * D * sizeof(float));
+    float *lb = (float *)malloc(H * sizeof(float));
+    float *of = (float *)malloc(T * D * sizeof(float));
+    float *os = (float *)malloc(T * D * sizeof(float));
+    if (!x || !ln || !wq || !wk || !wv || !wo || !lb || !of || !os) {
+        free(x); free(ln); free(wq); free(wk); free(wv); free(wo);
+        free(lb); free(of); free(os);
+        return 1;
+    }
+    for (size_t i = 0; i < T * D; i++) x[i] = 0.35f * (float)wba_rng_sym(&rng);
+    for (size_t i = 0; i < D; i++) ln[i] = 1.0f;
+    for (size_t i = 0; i < D * D; i++) {
+        wq[i] = 0.18f * (float)wba_rng_sym(&rng);
+        wk[i] = 0.18f * (float)wba_rng_sym(&rng);
+        wv[i] = 0.18f * (float)wba_rng_sym(&rng);
+        wo[i] = 0.18f * (float)wba_rng_sym(&rng);
+    }
+    for (size_t h = 0; h < H; h++) lb[h] = 0.1f;
+    float alpha = 0.2f;
+    int rc = wubu_ball_attn_forward(&cfg, x, ln, wq, wk, wv, wo, &alpha, lb,
+                                    T, of, NULL, NULL);
+    WBA_ST_CHECK(rc == 0);
+    WuBuBallAttnSlotState st;
+    WBA_ST_CHECK(wubu_ball_attn_slot_init(&st, &cfg) == 0);
+    int s_ok = 1;
+    for (size_t t = 0; t < T; t++) {
+        int sr = wubu_ball_attn_step(&cfg, &st, x + t * D, ln, wq, wk, wv, wo,
+                                     &alpha, lb, os + t * D, NULL);
+        if (sr != 0) s_ok = 0;
+    }
+    WBA_ST_CHECK(s_ok);
+    double md = 0.0;
+    for (size_t i = 0; i < T * D; i++) {
+        double d = fabs((double)of[i] - (double)os[i]);
+        if (d > md) md = d;
+    }
+    WBA_ST_CHECK(md <= 2e-4);
+
+    /* Compaction must preserve the live ring order and not alter future steps. */
+    WuBuBallAttnSlotState st2;
+    WBA_ST_CHECK(wubu_ball_attn_slot_init(&st2, &cfg) == 0);
+    for (size_t t = 0; t < 9u; t++)
+        wubu_ball_attn_step(&cfg, &st2, x + (t % T) * D, ln, wq, wk, wv, wo,
+                            &alpha, lb, os, NULL);
+    int live = wubu_ball_attn_slot_compact(&st2, &cfg);
+    WBA_ST_CHECK(live == (int)W);
+    WBA_ST_CHECK(st2.count == (uint32_t)W);
+
+    /* Scheduled reset + per-head curvatures: schedule resets every 2 steps. */
+    {
+        WuBuBallAttnSlotState sts;
+        WBA_ST_CHECK(wubu_ball_attn_slot_init(&sts, &cfg) == 0);
+        float ah[2] = { -1.5f, 1.5f };
+        float so[8];
+        for (uint32_t i = 0; i < 6u; i++) {
+            int sr = wubu_ball_attn_step_scheduled(&cfg, &sts, ah, i, 2u,
+                                                   x, ln, wq, wk, wv, wo, lb,
+                                                   so, NULL);
+            WBA_ST_CHECK(sr == 0);
+            if (i % 2u == 0u) WBA_ST_CHECK(sts.count == 1u);
+        }
+        wubu_ball_attn_slot_free(&sts);
+    }
+
+    wubu_ball_attn_slot_free(&st);
+    wubu_ball_attn_slot_free(&st2);
+    free(x); free(ln); free(wq); free(wk); free(wv); free(wo);
+    free(lb); free(of); free(os);
+    return fails;
+}
+
+/* Per-head curvature tables with 8 distinct curvatures + schedule. */
+static int wba_st_per_head(void)
+{
+    int fails = 0;
+    WbaRng rng = { 0xfeedfacecafebeefULL };
+    size_t DH = 2u, H = 8u, D = 16u, W = 4u, T = 6u;
+    WuBuBallAttnCfg cfg = wba_test_cfg(D, H, DH, W, 0);
+    float ah[8];
+    for (size_t h = 0; h < H; h++) ah[h] = -2.5f + 0.7f * (float)h;
+    double c0[8], c1[8];
+    WBA_ST_CHECK(wubu_ball_attn_curvature_schedule(&cfg, NULL, ah, H, 0u, 0u, c0) == 0);
+    WBA_ST_CHECK(wubu_ball_attn_curvature_schedule(&cfg, NULL, ah, H, 1u, 1u, c1) == 0);
+    int have_dup = 0;
+    for (size_t h = 0; h < H; h++) {
+        WBA_ST_CHECK(isfinite(c0[h]) && c0[h] >= cfg.c_min && c0[h] <= cfg.c_max);
+        for (size_t j = 0; j < h; j++)
+            if (fabs(c0[j] - c0[h]) < 1e-6) have_dup = 1;
+    }
+    WBA_ST_CHECK(!have_dup);
+    int rotated = 0;
+    for (size_t h = 0; h < H; h++) if (fabs(c0[h] - c1[h]) > 1e-6) rotated = 1;
+    WBA_ST_CHECK(rotated);
+
+    float *x = (float *)malloc(T * D * sizeof(float));
+    float *ln = (float *)malloc(D * sizeof(float));
+    float *wq = (float *)malloc(D * D * sizeof(float));
+    float *wk = (float *)malloc(D * D * sizeof(float));
+    float *wv = (float *)malloc(D * D * sizeof(float));
+    float *wo = (float *)malloc(D * D * sizeof(float));
+    float *lb = (float *)malloc(H * sizeof(float));
+    float *out = (float *)malloc(T * D * sizeof(float));
+    if (!x || !ln || !wq || !wk || !wv || !wo || !lb || !out) {
+        free(x); free(ln); free(wq); free(wk); free(wv); free(wo);
+        free(lb); free(out);
+        return fails + 1;
+    }
+    for (size_t i = 0; i < T * D; i++) x[i] = 0.3f * (float)wba_rng_sym(&rng);
+    for (size_t i = 0; i < D; i++) ln[i] = 1.0f;
+    for (size_t i = 0; i < D * D; i++) {
+        wq[i] = 0.15f * (float)wba_rng_sym(&rng);
+        wk[i] = 0.15f * (float)wba_rng_sym(&rng);
+        wv[i] = 0.15f * (float)wba_rng_sym(&rng);
+        wo[i] = 0.15f * (float)wba_rng_sym(&rng);
+    }
+    for (size_t h = 0; h < H; h++) lb[h] = 0.0f;
+    double bn2 = 0.0;
+    int rc = wubu_ball_attn_forward_heads(&cfg, ah, x, ln, wq, wk, wv, wo, lb,
+                                          T, out, &bn2, NULL);
+    WBA_ST_CHECK(rc == 0);
+    WBA_ST_CHECK(wba_finite_f32(out, T * D));
+    WBA_ST_CHECK(isfinite(bn2) && bn2 <= 0.999);
+    free(x); free(ln); free(wq); free(wk); free(wv); free(wo);
+    free(lb); free(out);
+    return fails;
+}
+
+/* ---------------- SIMD vs scalar oracle ---------------- */
+static int wba_st_simd(void)
+{
+    int fails = 0;
+    int saved = g_wba_force_isa;
+    WbaRng rng = { 0xabcdef1234567890ULL };
+    int hw = wba_isa_detect();
+    if (hw == WBA_ISA_SCALAR) { g_wba_force_isa = saved; return 0; }
+    for (size_t d = 1; d <= 17; d++) {
+        double q[24], k[24];
+        for (size_t j = 0; j < d; j++) { q[j] = wba_rng_sym(&rng); k[j] = wba_rng_sym(&rng); }
+        double sd, sq, sk, ad, aq, ak;
+        g_wba_force_isa = WBA_ISA_SCALAR;
+        wba_geo_stats(q, k, d, &sd, &sq, &sk);
+        double sdot = wba_dot(q, k, d);
+        for (int lvl = WBA_ISA_AVX2; lvl <= hw; lvl++) {
+            if (lvl > WBA_ISA_AVX512) continue;
+            g_wba_force_isa = lvl;
+            wba_geo_stats(q, k, d, &ad, &aq, &ak);
+            double adot = wba_dot(q, k, d);
+            WBA_ST_CHECK(fabs(sd - ad) < 1e-12 && fabs(sq - aq) < 1e-12 &&
+                         fabs(sk - ak) < 1e-12 && fabs(sdot - adot) < 1e-12);
+        }
+    }
+    g_wba_force_isa = saved;
+    return fails;
+}
+
+/* ---------------- Deterministic 1,000-case fuzz corpus ---------------- */
+static int wba_st_fuzz(void)
+{
+    int fails = 0;
+    WbaRng rng = { 0x55aa55aa12345678ULL };
+    static const float scales[] = { 1e-6f, 0.01f, 1.0f, 1e3f, 1e12f };
+    for (size_t iter = 0; iter < 1000u; iter++) {
+        size_t DH = 1u + (iter % 5u);
+        size_t H = 1u + ((iter / 5u) % 4u);
+        size_t D = DH * H;
+        size_t T = (iter * 37u) % 65u;
+        size_t W = 1u + ((iter * 11u) % 9u);
+        WuBuBallAttnCfg cfg = wba_test_cfg(D, H, DH, W, (int)((iter % 7u) == 0u));
+        cfg.qk_norm = (iter % 13u == 0u) ? 1 : 0;
+        cfg.score_softcap = (iter % 17u == 0u) ? 1.0 : 0.0;
+        cfg.nest_decay = (iter % 3u == 0u) ? 0.0 : 0.5;
+        float sc = scales[iter % 5u];
+        float *x = (float *)malloc((T ? T : 1u) * D * sizeof(float));
+        float *ln = (float *)malloc(D * sizeof(float));
+        float *wq = (float *)malloc(D * D * sizeof(float));
+        float *wk = (float *)malloc(D * D * sizeof(float));
+        float *wv = (float *)malloc(D * D * sizeof(float));
+        float *wo = (float *)malloc(D * D * sizeof(float));
+        float *lb = (float *)malloc(H * sizeof(float));
+        float *out = (float *)malloc((T ? T : 1u) * D * sizeof(float));
+        float alpha = (float)((iter % 9u) - 4u);
+        if (!x || !ln || !wq || !wk || !wv || !wo || !lb || !out) {
+            free(x); free(ln); free(wq); free(wk); free(wv); free(wo);
+            free(lb); free(out); fails++; continue;
+        }
+        for (size_t j = 0; j < T * D; j++) x[j] = sc * (float)wba_rng_sym(&rng);
+        for (size_t j = 0; j < D; j++) ln[j] = 1.0f;
+        for (size_t j = 0; j < D * D; j++) {
+            wq[j] = 0.05f * (float)wba_rng_sym(&rng);
+            wk[j] = 0.05f * (float)wba_rng_sym(&rng);
+            wv[j] = 0.05f * (float)wba_rng_sym(&rng);
+            wo[j] = 0.05f * (float)wba_rng_sym(&rng);
+        }
+        for (size_t h = 0; h < H; h++) lb[h] = (float)((iter % 5u) - 2u);
+        WuBuBallAttnCache *cache = NULL;
+        double bn2 = 0.0;
+        int rc = wubu_ball_attn_forward(&cfg, x, ln, wq, wk, wv, wo, &alpha,
+                                        lb, T, out, &bn2, &cache);
+        if (T == 0u) {
+            WBA_ST_CHECK(rc != 0);
+        } else {
+            WBA_ST_CHECK(rc == 0 || rc == WBA_ERR_NONFINITE || rc == WBA_ERR_INVALID);
+            if (rc == 0) {
+                WBA_ST_CHECK(wba_finite_f32(out, T * D));
+                WBA_ST_CHECK(!isfinite(bn2) ? 0 : bn2 <= 0.999);
+                double mbn2 = 0.0;
+                int mrc = wubu_ball_attn_forward_masked(&cfg, x, ln, wq, wk, wv, wo,
+                                                        &alpha, lb, NULL, T, out, &mbn2);
+                WBA_ST_CHECK(mrc == 0 || mrc == WBA_ERR_NONFINITE || mrc == WBA_ERR_INVALID);
+                if (mrc == 0) {
+                    WBA_ST_CHECK(wba_finite_f32(out, T * D));
+                    WBA_ST_CHECK(mbn2 <= 0.999);
+                }
+            }
+        }
+        wubu_ball_attn_cache_free(cache);
+        free(x); free(ln); free(wq); free(wk); free(wv); free(wo);
+        free(lb); free(out);
+    }
+    return fails;
+}
+
+int wubu_ball_attn_self_test(void)
+{
+    int total = 0;
+    int part = wba_st_boundaries();
+    if (part) fprintf(stderr, "[wubu_ball_attn_self_test] boundaries: %d\n", part);
+    total += part;
+    part = wba_st_guards();
+    if (part) fprintf(stderr, "[wubu_ball_attn_self_test] guards: %d\n", part);
+    total += part;
+    for (uint64_t seed = 1u; seed <= 3u; seed++) {
+        part = wba_st_fd_case(seed * 0x1234567ULL, 0, 0);
+        if (part) fprintf(stderr, "[wubu_ball_attn_self_test] fd full seed %llu: %d\n",
+                          (unsigned long long)seed, part);
+        total += part;
+        part = wba_st_fd_case(seed * 0x7654321ULL, 0, 1);
+        if (part) fprintf(stderr, "[wubu_ball_attn_self_test] fd masked seed %llu: %d\n",
+                          (unsigned long long)seed, part);
+        total += part;
+    }
+    part = wba_st_euclid_oracle(0x9e3779b97f4a7c15ULL);
+    if (part) fprintf(stderr, "[wubu_ball_attn_self_test] euclid oracle: %d\n", part);
+    total += part;
+    for (uint64_t seed = 1u; seed <= 3u; seed++) {
+        part = wba_st_step_oracle(seed * 0x102030405ULL);
+        if (part) fprintf(stderr, "[wubu_ball_attn_self_test] step oracle seed %llu: %d\n",
+                          (unsigned long long)seed, part);
+        total += part;
+    }
+    part = wba_st_per_head();
+    if (part) fprintf(stderr, "[wubu_ball_attn_self_test] per-head: %d\n", part);
+    total += part;
+    part = wba_st_simd();
+    if (part) fprintf(stderr, "[wubu_ball_attn_self_test] simd: %d\n", part);
+    total += part;
+    part = wba_st_fuzz();
+    if (part) fprintf(stderr, "[wubu_ball_attn_self_test] fuzz: %d\n", part);
+    total += part;
+    return total;
 }
