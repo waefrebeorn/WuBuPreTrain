@@ -3905,6 +3905,292 @@ int wubu_omni_pcm_to_zephyr_tiles(const WuBuZephyrCfg *zcfg,
     return 0;
 }
 
+/* --- OMNI-136: Unified Omni RGB-patch bridge (WuBuZephyr / Pixel RGB -> tokens) --- */
+
+void wubu_omni_bridge_default_cfg(WuBuOmniBridgeCfg *cfg, uint32_t vocab_size)
+{
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->patch_size     = 16u;
+    cfg->align_multiple = 16u;
+    cfg->max_patches    = 4096u;
+    cfg->unshuffle_r    = 2u;
+    cfg->max_tokens     = 4096u;
+    cfg->min_snr_db     = 40.0;
+    uint32_t levels = 2u;
+    if (vocab_size > 0u) {
+        levels = 1u;
+        while (levels < 255u) {
+            uint64_t next = (uint64_t)(levels + 1u);
+            if (next * next * next > (uint64_t)vocab_size) break;
+            levels++;
+        }
+        if (levels < 2u) levels = 2u;
+    }
+    cfg->quant_levels = levels;
+}
+
+static int omni_ppm_next_int(const uint8_t *data, size_t len, size_t *pos,
+                             uint32_t *out)
+{
+    if (!data || !pos || !out) return -1;
+    while (*pos < len) {
+        uint8_t c = data[*pos];
+        if (c == '#') {
+            while (*pos < len && data[*pos] != '\n') (*pos)++;
+        } else if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            (*pos)++;
+        } else {
+            break;
+        }
+    }
+    if (*pos >= len) return -1;
+    uint64_t value = 0u;
+    size_t digits = 0u;
+    while (*pos < len) {
+        uint8_t c = data[*pos];
+        if (c < '0' || c > '9') break;
+        value = value * 10u + (uint64_t)(c - '0');
+        if (value > 0xFFFFFFFFu) return -1;
+        digits++;
+        (*pos)++;
+    }
+    if (digits == 0u) return -1;
+    *out = (uint32_t)value;
+    return 0;
+}
+
+int wubu_omni_ppm_parse(const uint8_t *data, size_t len,
+                        uint32_t *out_h, uint32_t *out_w, uint8_t **out_rgb)
+{
+    if (!data || !out_h || !out_w || !out_rgb || len < 4u) return -1;
+    *out_rgb = NULL;
+    if (data[0] != 'P' || (data[1] != '6' && data[1] != '3')) return -1;
+    int binary = (data[1] == '6');
+    size_t pos = 2u;
+    uint32_t width = 0u, height = 0u, maxval = 0u;
+    if (omni_ppm_next_int(data, len, &pos, &width) != 0 ||
+        omni_ppm_next_int(data, len, &pos, &height) != 0 ||
+        omni_ppm_next_int(data, len, &pos, &maxval) != 0) return -1;
+    if (width == 0u || height == 0u || maxval == 0u) return -1;
+    if ((uint64_t)width * (uint64_t)height > (uint64_t)(SIZE_MAX / 3u)) return -1;
+    size_t npix = (size_t)width * (size_t)height;
+    if (npix > 64u * 1024u * 1024u) return -1;
+    uint8_t *rgb = (uint8_t *)malloc(npix * 3u);
+    if (!rgb) return -1;
+
+    if (binary) {
+        if (pos >= len || (data[pos] != ' ' && data[pos] != '\t' &&
+                           data[pos] != '\r' && data[pos] != '\n')) {
+            free(rgb);
+            return -1;
+        }
+        pos++;
+        size_t need = npix * 3u;
+        if (len - pos < need) {
+            free(rgb);
+            return -1;
+        }
+        const uint8_t *src = data + pos;
+        if (maxval == 255u) {
+            memcpy(rgb, src, need);
+        } else {
+            for (size_t i = 0u; i < need; i++) {
+                uint64_t v = (uint64_t)src[i];
+                rgb[i] = (uint8_t)((v * 255u + (uint64_t)maxval / 2u) / (uint64_t)maxval);
+            }
+        }
+    } else {
+        for (size_t i = 0u; i < npix * 3u; i++) {
+            uint32_t v = 0u;
+            if (omni_ppm_next_int(data, len, &pos, &v) != 0) {
+                free(rgb);
+                return -1;
+            }
+            if (v > maxval) v = maxval;
+            rgb[i] = (uint8_t)(((uint64_t)v * 255u + (uint64_t)maxval / 2u) /
+                               (uint64_t)maxval);
+        }
+    }
+    *out_h = height;
+    *out_w = width;
+    *out_rgb = rgb;
+    return 0;
+}
+
+int wubu_omni_tile_to_tokens(const WuBuOmniBridgeCfg *cfg,
+                             const uint8_t *tile_rgb, uint32_t H, uint32_t W,
+                             WuBuModalityId mod, uint32_t span_id,
+                             uint32_t item_id, uint32_t vocab_size,
+                             uint32_t *tokens_out, size_t token_cap,
+                             WuBuOmniBridgeReport *report)
+{
+    if (!cfg || !tile_rgb || !tokens_out || H == 0u || W == 0u ||
+        vocab_size == 0u || token_cap == 0u) return -1;
+    if (report) memset(report, 0, sizeof(*report));
+
+    uint32_t levels = cfg->quant_levels;
+    if (levels < 2u) levels = 2u;
+    while (levels > 2u && (uint64_t)levels * (uint64_t)levels *
+                          (uint64_t)levels > (uint64_t)vocab_size) {
+        levels--;
+    }
+    if ((uint64_t)levels * (uint64_t)levels * (uint64_t)levels >
+        (uint64_t)vocab_size) return -1;
+
+    WuBuOmniPatchCfg pcfg;
+    wubu_omni_patch_default_cfg(&pcfg);
+    if (cfg->patch_size > 0u) pcfg.patch_size = cfg->patch_size;
+    if (cfg->align_multiple > 0u) pcfg.align_multiple = cfg->align_multiple;
+    if (cfg->max_patches > 0u) pcfg.max_patches = cfg->max_patches;
+    if (cfg->unshuffle_r > 0u) pcfg.unshuffle_r = cfg->unshuffle_r;
+
+    WuBuOmniStream stream;
+    if (wubu_omni_stream_init(&stream, 64u, 0u) != 0) return -1;
+    int n_patches = wubu_omni_patchify_rgb(&pcfg, tile_rgb, H, W, mod,
+                                           span_id, item_id, 0, &stream);
+    if (n_patches <= 0) {
+        wubu_omni_stream_free(&stream);
+        return -1;
+    }
+
+    size_t limit = token_cap;
+    if (cfg->max_tokens > 0u && (size_t)cfg->max_tokens < limit)
+        limit = (size_t)cfg->max_tokens;
+    if ((size_t)n_patches < limit) limit = (size_t)n_patches;
+
+    double mse_sum = 0.0;
+    size_t n_chan = 0u;
+    size_t emitted = 0u;
+    const double inv_q = 1.0 / (double)(levels - 1u);
+    for (size_t i = 0u; i < stream.len && emitted < limit; i++) {
+        const WuBuOmniToken *token = &stream.tokens[i];
+        if (!token->continuous || token->continuous_dim < 3u) continue;
+        uint32_t npix = token->continuous_dim / 3u;
+        double sums[3] = { 0.0, 0.0, 0.0 };
+        for (uint32_t p = 0u; p < npix; p++) {
+            sums[0] += (double)token->continuous[(size_t)p * 3u + 0u];
+            sums[1] += (double)token->continuous[(size_t)p * 3u + 1u];
+            sums[2] += (double)token->continuous[(size_t)p * 3u + 2u];
+        }
+        double mean[3] = { sums[0] / (double)npix,
+                           sums[1] / (double)npix,
+                           sums[2] / (double)npix };
+        uint32_t q[3];
+        for (uint32_t c = 0u; c < 3u; c++) {
+            double v = omni_clampd(mean[c], 0.0, 1.0);
+            long qi = lround(v * (double)(levels - 1u));
+            if (qi < 0) qi = 0;
+            if (qi >= (long)levels) qi = (long)(levels - 1u);
+            q[c] = (uint32_t)qi;
+            double rq = (double)q[c] * inv_q;
+            double d = mean[c] - rq;
+            mse_sum += d * d;
+            n_chan++;
+        }
+        uint32_t id = (q[0] * levels + q[1]) * levels + q[2];
+        if (id >= vocab_size) id %= vocab_size;
+        tokens_out[emitted++] = id;
+    }
+    wubu_omni_stream_free(&stream);
+    if (emitted == 0u) return -1;
+
+    if (report) {
+        uint32_t ah = 0u, aw = 0u;
+        wubu_omni_align_dims(H, W, pcfg.align_multiple, &ah, &aw);
+        uint32_t ps = pcfg.patch_size > 0u ? pcfg.patch_size : 16u;
+        report->n_patches = (uint32_t)emitted;
+        report->n_tokens = (uint32_t)emitted;
+        report->rows = ah / ps;
+        report->cols = aw / ps;
+        report->patch_size = ps;
+        report->quant_levels = levels;
+        double mse = n_chan ? (mse_sum / (double)n_chan) : 0.0;
+        report->quant_psnr_db = (mse <= 1e-18) ? 120.0 : 10.0 * log10(1.0 / mse);
+    }
+    return (int)emitted;
+}
+
+int wubu_omni_rgb_to_tokens(const WuBuOmniBridgeCfg *cfg,
+                            const uint8_t *rgb, uint32_t H, uint32_t W,
+                            WuBuModalityId mod, uint32_t span_id,
+                            uint32_t item_id, uint32_t vocab_size,
+                            uint32_t *tokens_out, size_t token_cap,
+                            WuBuOmniBridgeReport *report)
+{
+    return wubu_omni_tile_to_tokens(cfg, rgb, H, W, mod, span_id, item_id,
+                                    vocab_size, tokens_out, token_cap, report);
+}
+
+int wubu_omni_wav_to_tokens(const WuBuOmniBridgeCfg *cfg,
+                            const WuBuZephyrCfg *zcfg,
+                            const uint8_t *wav_bytes, size_t wav_len,
+                            uint32_t vocab_size,
+                            uint32_t *tokens_out, size_t token_cap,
+                            WuBuOmniBridgeReport *report)
+{
+    if (!cfg || !zcfg || !wav_bytes || wav_len < 44u ||
+        !tokens_out || token_cap == 0u || vocab_size == 0u) return -1;
+    if (report) memset(report, 0, sizeof(*report));
+
+    size_t pcm_cap = wav_len / 2u + 1u;
+    float *pcm = (float *)calloc(pcm_cap, sizeof(float));
+    if (!pcm) return -1;
+
+    uint32_t sample_rate = 0u;
+    uint16_t channels = 0u;
+    size_t n_samples = 0u;
+    if (wubu_omni_wav_parse_pcm16(wav_bytes, wav_len, &sample_rate, &channels,
+                                  pcm, pcm_cap, &n_samples) != 0 ||
+        n_samples == 0u) {
+        free(pcm);
+        return -1;
+    }
+    (void)channels;
+
+    WuBuZephyrCfg zc = *zcfg;
+    if (sample_rate > 0u) zc.sample_rate = sample_rate;
+    zc.duration_secs = (float)n_samples / (float)zc.sample_rate;
+    if (zc.duration_secs <= 0.0f) zc.duration_secs = 1.0f;
+
+    size_t target_len = (size_t)floorf((float)zc.sample_rate * zc.duration_secs + 0.5f);
+    if (target_len < zc.n_fft) target_len = zc.n_fft;
+    size_t tile_bytes = (size_t)zc.res * (size_t)zc.res * 3u;
+    uint8_t *tile = (uint8_t *)calloc(tile_bytes, 1u);
+    float *reference = (float *)calloc(target_len, sizeof(float));
+    float *recon = (float *)calloc(target_len, sizeof(float));
+    if (!tile || !reference || !recon) {
+        free(pcm); free(tile); free(reference); free(recon);
+        return -1;
+    }
+    size_t copy_n = n_samples < target_len ? n_samples : target_len;
+    memcpy(reference, pcm, copy_n * sizeof(float));
+
+    int rc = wubu_zephyr_encode_rgb(&zc, reference, target_len, tile);
+    size_t written = 0u;
+    if (rc == 0)
+        rc = wubu_zephyr_decode_rgb(&zc, tile, recon, target_len, &written);
+    double snr = 0.0;
+    if (rc == 0 && written == target_len)
+        snr = wubu_zephyr_snr_db(reference, recon, target_len);
+
+    int n_tok = -1;
+    if (rc == 0) {
+        n_tok = wubu_omni_tile_to_tokens(cfg, tile, zc.res, zc.res,
+                                         WUBU_MOD_ZEPHYR_AUDIO, 0u, 0u,
+                                         vocab_size, tokens_out, token_cap, report);
+    }
+    if (n_tok >= 0 && report) {
+        report->zephyr_snr_db = snr;
+        report->snr_ok = (snr >= cfg->min_snr_db);
+    }
+    free(pcm);
+    free(tile);
+    free(reference);
+    free(recon);
+    return n_tok;
+}
+
 /* --- OMNI-109: Modality-tagged self-describing .wubu checkpoint sections --- */
 const char *wubu_omni_modality_namespace(WuBuModalityId mod)
 {

@@ -916,6 +916,65 @@ int wubu_omni_pcm_to_zephyr_tiles(const WuBuZephyrCfg *zcfg,
                                   uint8_t *tiles_rgb_out, size_t max_tiles,
                                   size_t *n_tiles_out);
 
+/* OMNI-136: Unified Omni RGB-patch bridge.
+ * WuBuZephyr audio tiles and Pixel RGB images are patchified through the real
+ * 16px-aligned NaViT/AnyRes patchifier and quantized into a discrete Omni
+ * token stream that can be fed straight into the live WuBuModel ball tokens
+ * (RGB-as-tokens credit: @summerAI_O / Summer110622 Pixel). */
+typedef struct {
+    uint32_t patch_size;      /* spatial patch edge (default 16)            */
+    uint32_t align_multiple;  /* dynamic-resolution alignment (default 16)  */
+    uint32_t max_patches;     /* hard cap on emitted patches (default 4096) */
+    uint32_t unshuffle_r;     /* pixel-unshuffle stride (default 2)         */
+    uint32_t quant_levels;    /* per-channel quant levels; clamped to vocab */
+    uint32_t max_tokens;      /* hard cap on emitted discrete tokens        */
+    double   min_snr_db;      /* WuBuZephyr round-trip SNR gate (dB)        */
+} WuBuOmniBridgeCfg;
+
+typedef struct {
+    uint32_t n_patches;       /* number of RGB patches emitted              */
+    uint32_t n_tokens;        /* number of quantized Omni tokens emitted    */
+    uint32_t rows;            /* patch grid rows                            */
+    uint32_t cols;            /* patch grid cols                            */
+    uint32_t patch_size;      /* resolved patch edge                        */
+    uint32_t quant_levels;    /* resolved per-channel quant levels          */
+    double   quant_psnr_db;   /* patch-mean colour quantization PSNR        */
+    double   zephyr_snr_db;   /* waveform round-trip SNR (audio only)       */
+    bool     snr_ok;          /* true when zephyr SNR cleared the gate      */
+} WuBuOmniBridgeReport;
+
+void wubu_omni_bridge_default_cfg(WuBuOmniBridgeCfg *cfg, uint32_t vocab_size);
+
+/* Parse a binary P6 or ASCII P3 PPM image into a newly allocated RGB8 buffer.
+ * Caller owns *out_rgb (free()). Returns 0 on success. */
+int wubu_omni_ppm_parse(const uint8_t *data, size_t len,
+                        uint32_t *out_h, uint32_t *out_w, uint8_t **out_rgb);
+
+/* Quantize an RGB8 image through real patchification into Omni tokens. */
+int wubu_omni_rgb_to_tokens(const WuBuOmniBridgeCfg *cfg,
+                            const uint8_t *rgb, uint32_t H, uint32_t W,
+                            WuBuModalityId mod, uint32_t span_id,
+                            uint32_t item_id, uint32_t vocab_size,
+                            uint32_t *tokens_out, size_t token_cap,
+                            WuBuOmniBridgeReport *report);
+
+/* Quantize a pre-rendered RGB tile (e.g. a WuBuZephyr tile) into tokens. */
+int wubu_omni_tile_to_tokens(const WuBuOmniBridgeCfg *cfg,
+                             const uint8_t *tile_rgb, uint32_t H, uint32_t W,
+                             WuBuModalityId mod, uint32_t span_id,
+                             uint32_t item_id, uint32_t vocab_size,
+                             uint32_t *tokens_out, size_t token_cap,
+                             WuBuOmniBridgeReport *report);
+
+/* Parse a PCM16 WAV, run the WuBuZephyr Hann 50%-COLA STFT-to-RGB codec,
+ * verify round-trip SNR, patchify the tile and emit quantized Omni tokens. */
+int wubu_omni_wav_to_tokens(const WuBuOmniBridgeCfg *cfg,
+                            const WuBuZephyrCfg *zcfg,
+                            const uint8_t *wav_bytes, size_t wav_len,
+                            uint32_t vocab_size,
+                            uint32_t *tokens_out, size_t token_cap,
+                            WuBuOmniBridgeReport *report);
+
 /* OMNI-109: Modality-tagged self-describing .wubu checkpoint sections
  * Namespaces: mod.text.*, mod.vision_zephyr.*, mod.audio_rvq.*,
  *             mod.video.*, mod.action.* (hot-swap / graft any modality ball) */

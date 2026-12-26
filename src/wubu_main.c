@@ -1632,6 +1632,249 @@ static int run_eval_logprobs_stdin(const WuBuModel *m)
 }
 
 
+/* ── Unified Omni RGB-patch bridge CLI (--omni-encode-wav / --omni-encode-rgb) ── */
+
+typedef struct {
+    double   logit_min;
+    double   logit_max;
+    double   logit_mean;
+    double   mean_token_logprob;
+    double   top1_prob;
+    double   top1_logprob;
+    double   entropy;
+    uint32_t top1_token;
+    bool     logits_finite;
+    double   logits_parity_max_abs;
+    uint32_t gen_tokens[64];
+    uint32_t n_gen;
+} WuBuOmniModelReport;
+
+static double omni_logsumexp_vocab(const float *logits, uint32_t vocab,
+                                   double *out_max)
+{
+    double max_l = (double)logits[0];
+    for (uint32_t v = 1u; v < vocab; v++) {
+        double lv = (double)logits[v];
+        if (lv > max_l) max_l = lv;
+    }
+    double sum = 0.0;
+    for (uint32_t v = 0u; v < vocab; v++) {
+        sum += exp((double)logits[v] - max_l);
+    }
+    if (out_max) *out_max = max_l;
+    return max_l + log(sum);
+}
+
+static int omni_model_probe(const WuBuModel *model,
+                            const uint32_t *tokens, size_t n_tokens,
+                            uint32_t gen_steps, WuBuOmniModelReport *out)
+{
+    if (!model || !tokens || n_tokens == 0u || !out) return -1;
+    memset(out, 0, sizeof(*out));
+    uint32_t vocab = model->cfg.vocab_size;
+    if (vocab == 0u || vocab > WUBU_MODEL_MAX_VOCAB) return -1;
+
+    uint8_t *byte_tokens = (uint8_t *)malloc(n_tokens);
+    if (!byte_tokens) return -1;
+    for (size_t i = 0u; i < n_tokens; i++) {
+        byte_tokens[i] = (uint8_t)(tokens[i] & 0xFFu);
+    }
+
+    WuBuState state;
+    if (wubu_state_init(&state, &model->cfg) != 0) {
+        free(byte_tokens);
+        return -1;
+    }
+    float logits[WUBU_MODEL_MAX_VOCAB];
+    float stream_last[WUBU_MODEL_MAX_VOCAB];
+    float seq_last[WUBU_MODEL_MAX_VOCAB];
+    memset(logits, 0, sizeof(logits));
+    memset(stream_last, 0, sizeof(stream_last));
+    memset(seq_last, 0, sizeof(seq_last));
+
+    bool finite = true;
+    double sum_logp = 0.0;
+    size_t n_pairs = 0u;
+    for (size_t i = 0u; i < n_tokens; i++) {
+        wubu_step_token(model, &state, byte_tokens[i], logits);
+        for (uint32_t v = 0u; v < vocab; v++) {
+            if (!isfinite((double)logits[v])) finite = false;
+        }
+        if (i + 1u < n_tokens) {
+            double lse = omni_logsumexp_vocab(logits, vocab, NULL);
+            uint32_t next_tok = (uint32_t)byte_tokens[i + 1u];
+            if (next_tok >= vocab) next_tok %= vocab;
+            sum_logp += (double)logits[next_tok] - lse;
+            n_pairs++;
+        }
+    }
+    memcpy(stream_last, logits, (size_t)vocab * sizeof(float));
+
+    uint32_t loops = model->cfg.n_loops > 0u ? model->cfg.n_loops : 1u;
+    if (wubu_seq_logits(model, byte_tokens, n_tokens, loops, seq_last) == 0) {
+        double parity = 0.0;
+        for (uint32_t v = 0u; v < vocab; v++) {
+            double d = fabs((double)stream_last[v] - (double)seq_last[v]);
+            if (d > parity) parity = d;
+        }
+        out->logits_parity_max_abs = parity;
+    } else {
+        finite = false;
+    }
+
+    double lse = omni_logsumexp_vocab(logits, vocab, NULL);
+    double logit_min = 1e300, logit_max = -1e300, logit_sum = 0.0;
+    uint32_t top1 = 0u;
+    double top1_val = -1e300;
+    double entropy = 0.0;
+    for (uint32_t v = 0u; v < vocab; v++) {
+        double lv = (double)logits[v];
+        if (lv < logit_min) logit_min = lv;
+        if (lv > logit_max) logit_max = lv;
+        logit_sum += lv;
+        if (lv > top1_val) { top1_val = lv; top1 = v; }
+        double prob = exp(lv - lse);
+        if (prob > 1e-30) entropy -= prob * log(prob);
+    }
+
+    out->logits_finite = finite;
+    out->top1_token = top1;
+    out->top1_logprob = top1_val - lse;
+    out->top1_prob = exp(top1_val - lse);
+    out->entropy = entropy;
+    out->mean_token_logprob = n_pairs ? sum_logp / (double)n_pairs : 0.0;
+    out->logit_min = logit_min;
+    out->logit_max = logit_max;
+    out->logit_mean = logit_sum / (double)vocab;
+    if (!finite) {
+        out->top1_prob = 0.0;
+        out->top1_logprob = 0.0;
+        out->entropy = 0.0;
+        out->mean_token_logprob = 0.0;
+        out->logit_min = 0.0;
+        out->logit_max = 0.0;
+        out->logit_mean = 0.0;
+        out->top1_token = 0u;
+    }
+
+    uint32_t lim = vocab < 256u ? vocab : 256u;
+    size_t gcap = gen_steps;
+    if (gcap > sizeof(out->gen_tokens) / sizeof(out->gen_tokens[0]))
+        gcap = sizeof(out->gen_tokens) / sizeof(out->gen_tokens[0]);
+    for (size_t g = 0u; g < gcap; g++) {
+        uint32_t best = 0u;
+        double best_val = (double)logits[0];
+        for (uint32_t v = 1u; v < lim; v++) {
+            if ((double)logits[v] > best_val) {
+                best_val = (double)logits[v];
+                best = v;
+            }
+        }
+        out->gen_tokens[out->n_gen++] = best;
+        wubu_step_token(model, &state, (uint8_t)best, logits);
+    }
+
+    wubu_state_free(&state);
+    free(byte_tokens);
+    return 0;
+}
+
+static int run_omni_bridge(const WuBuModel *model,
+                           const char *wav_path, const char *rgb_path,
+                           uint32_t patch_size, uint32_t quant_levels,
+                           uint32_t gen_tokens, double min_snr_db)
+{
+    if (!model || (!wav_path && !rgb_path)) return 1;
+    const char *path = wav_path ? wav_path : rgb_path;
+    const char *mode = wav_path ? "wav" : "rgb";
+
+    WuBuOmniBridgeCfg bcfg;
+    wubu_omni_bridge_default_cfg(&bcfg, model->cfg.vocab_size);
+    if (patch_size > 0u) {
+        bcfg.patch_size = patch_size;
+        bcfg.align_multiple = patch_size;
+    }
+    if (quant_levels > 0u) bcfg.quant_levels = quant_levels;
+    if (min_snr_db > 0.0) bcfg.min_snr_db = min_snr_db;
+
+    size_t file_len = 0u;
+    uint8_t *file_buf = read_entire_file(path, &file_len);
+    if (!file_buf) {
+        fprintf(stderr, "ERROR: cannot read Omni input %s\n", path);
+        return 1;
+    }
+
+    size_t token_cap = bcfg.max_tokens > 0u ? (size_t)bcfg.max_tokens : 4096u;
+    uint32_t *tokens = (uint32_t *)calloc(token_cap, sizeof(uint32_t));
+    if (!tokens) {
+        free(file_buf);
+        return 1;
+    }
+
+    WuBuOmniBridgeReport br;
+    memset(&br, 0, sizeof(br));
+    int n_tok = -1;
+    if (wav_path) {
+        WuBuZephyrCfg zc;
+        wubu_zephyr_default_cfg(&zc);
+        n_tok = wubu_omni_wav_to_tokens(&bcfg, &zc, file_buf, file_len,
+                                        model->cfg.vocab_size, tokens,
+                                        token_cap, &br);
+    } else {
+        uint32_t img_h = 0u, img_w = 0u;
+        uint8_t *rgb = NULL;
+        if (wubu_omni_ppm_parse(file_buf, file_len, &img_h, &img_w, &rgb) == 0) {
+            n_tok = wubu_omni_rgb_to_tokens(&bcfg, rgb, img_h, img_w,
+                                            WUBU_MOD_IMAGE, 0u, 0u,
+                                            model->cfg.vocab_size, tokens,
+                                            token_cap, &br);
+            free(rgb);
+        }
+    }
+    free(file_buf);
+    if (n_tok <= 0) {
+        fprintf(stderr, "ERROR: Omni %s encode failed for %s\n", mode, path);
+        free(tokens);
+        return 1;
+    }
+
+    WuBuOmniModelReport mr;
+    if (omni_model_probe(model, tokens, (size_t)n_tok, gen_tokens, &mr) != 0) {
+        fprintf(stderr, "ERROR: live WuBuModel forward failed for Omni %s\n", mode);
+        free(tokens);
+        return 1;
+    }
+    uint32_t n_gen_used = mr.n_gen;
+    uint32_t gen_copy[64];
+    for (uint32_t g = 0u; g < n_gen_used; g++) gen_copy[g] = mr.gen_tokens[g];
+
+    bool ok = mr.logits_finite && mr.logits_parity_max_abs < 1e-3;
+    if (wav_path && !br.snr_ok) ok = false;
+
+    printf("[WuBu Omni] {\"mode\":\"%s\",\"n_tokens\":%u,\"n_patches\":%u,"
+           "\"rows\":%u,\"cols\":%u,\"patch_size\":%u,\"quant_levels\":%u,"
+           "\"quant_psnr_db\":%.4f,\"zephyr_snr_db\":%.4f,\"snr_ok\":%s,"
+           "\"logits_finite\":%s,\"logit_min\":%.6f,\"logit_max\":%.6f,"
+           "\"logit_mean\":%.6f,\"mean_token_logprob\":%.6f,"
+           "\"top1_token\":%u,\"top1_prob\":%.6f,\"top1_logprob\":%.6f,"
+           "\"entropy\":%.6f,\"logits_parity_max_abs\":%.9g,\"gen_tokens\":[",
+           mode, br.n_tokens, br.n_patches, br.rows, br.cols, br.patch_size,
+           br.quant_levels, br.quant_psnr_db, br.zephyr_snr_db,
+           br.snr_ok ? "true" : "false",
+           mr.logits_finite ? "true" : "false",
+           mr.logit_min, mr.logit_max, mr.logit_mean, mr.mean_token_logprob,
+           mr.top1_token, mr.top1_prob, mr.top1_logprob, mr.entropy,
+           mr.logits_parity_max_abs);
+    for (uint32_t g = 0u; g < n_gen_used; g++) {
+        printf("%s%u", g ? "," : "", gen_copy[g]);
+    }
+    printf("]}\n");
+    fflush(stdout);
+
+    free(tokens);
+    return ok ? 0 : 1;
+}
+
 static void print_usage(const char *prog)
 {
     printf("WuBu -- Live-Use, Live-Testing C11 Nested Hyperbolic Base Model\n");
@@ -1674,6 +1917,8 @@ static void print_usage(const char *prog)
     printf("  Infer:  %s --load <ckpt.wubu> --prompt \"...\" [--tokens N] [--max-tokens N] [--temp T] [--top-p P]\n"
            "             [--top-k K] [--seed S] [--spec-mtp] [--infer-mode ar|mtp|diffusion|ttc|loop|chat|fim|tool|embed|omni]\n"
            "             [--tool-name NAME] [--loops K] [--contrastive-loop gamma]\n", prog);
+    printf("  Omni:   %s --load <ckpt.wubu> --omni-encode-wav <in.wav> | --omni-encode-rgb <in.ppm>\n"
+           "             [--omni-patch-size P] [--omni-quant-levels Q] [--omni-gen-tokens N] [--omni-min-snr F]\n", prog);
     printf("  BitBall:%s --quantize-bitball <in.wubu> <out.wbb> [--val <val.txt>] [--bitball-encoding base3|two-bit]\n"
            "             [--bitball-group-size G] [--bitball-threshold-ratio R] [--bitball-repeats N] [--bitball-batch N]\n"
            "             %s --eval-bitball <out.wbb> [--val <val.txt>] [--bitball-repeats N] [--bitball-batch N]\n", prog, prog);
@@ -1728,6 +1973,12 @@ int main(int argc, char **argv)
     const char *load_path    = NULL;
     const char *eval_path    = NULL;
     const char *eval_lp_path = NULL;
+    const char *omni_wav_path = NULL;
+    const char *omni_rgb_path = NULL;
+    uint32_t    omni_patch_size = 0u;
+    uint32_t    omni_quant_levels = 0u;
+    uint32_t    omni_gen_tokens = 8u;
+    double      omni_min_snr_db = 0.0;
     bool        stdin_jsonl  = false;
     const char *prompt       = NULL;
     bool        stream_stdin = false;
@@ -2013,6 +2264,23 @@ int main(int argc, char **argv)
         }
         else if (strcmp(argv[i], "--delta-mem") == 0)                    delta_mem    = true;
         else if (strcmp(argv[i], "--omni-vocab") == 0)                   omni_vocab   = true;
+        else if (strcmp(argv[i], "--omni-encode-wav") == 0 && i + 1 < argc) omni_wav_path = argv[++i];
+        else if (strcmp(argv[i], "--omni-encode-rgb") == 0 && i + 1 < argc) omni_rgb_path = argv[++i];
+        else if (strcmp(argv[i], "--omni-patch-size") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v > 0) omni_patch_size = (uint32_t)v;
+        }
+        else if (strcmp(argv[i], "--omni-quant-levels") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v >= 2) omni_quant_levels = (uint32_t)v;
+        }
+        else if (strcmp(argv[i], "--omni-gen-tokens") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v >= 0) omni_gen_tokens = (uint32_t)v;
+        }
+        else if (strcmp(argv[i], "--omni-min-snr") == 0 && i + 1 < argc) {
+            omni_min_snr_db = atof(argv[++i]);
+        }
         else if (strcmp(argv[i], "--zephyr-selftest") == 0)              zephyr_selftest = true;
         else if (strcmp(argv[i], "--plato-key-selftest") == 0)           plato_key_selftest = true;
         else if (strcmp(argv[i], "--delta-rank") == 0 && i + 1 < argc) {
@@ -2533,6 +2801,11 @@ int main(int argc, char **argv)
     }
     if (dist_port < 1 || dist_port > 65535) {
         fprintf(stderr, "ERROR: --dist-port %d out of accepted range [1, 65535]\n", dist_port);
+        return 2;
+    }
+
+    if ((omni_wav_path || omni_rgb_path) && !load_path) {
+        fprintf(stderr, "ERROR: --omni-encode-wav/--omni-encode-rgb require --load <ckpt.wubu>\n");
         return 2;
     }
 
@@ -3108,6 +3381,13 @@ int main(int argc, char **argv)
         if (has_c_min_base) m.cfg.c_min_base = (float)c_min_base;
         if (has_c_min_ratio) m.cfg.c_min_ratio = (float)c_min_ratio;
         apply_pretrain_overrides(&m.cfg, &pretrain_ov);
+        if (omni_wav_path || omni_rgb_path) {
+            int rc = run_omni_bridge(&m, omni_wav_path, omni_rgb_path,
+                                     omni_patch_size, omni_quant_levels,
+                                     omni_gen_tokens, omni_min_snr_db);
+            wubu_free(&m);
+            return rc;
+        }
         if (moe_experts > 0u) {
             int rc = run_moe_balance(&m, moe_experts, moe_topk, moe_hidden,
                                      moe_steps, moe_reps, moe_bias_rate, seed);

@@ -447,7 +447,7 @@ elif ! "$FAST_BIN" --train "$GATE_P_DIR/train.txt" --val "$GATE_P_DIR/val.txt" -
      >"$GATE_P_DIR/train.log" 2>&1; then
   GATE_P_OK=0
 elif ! python3 scripts/wubu_qwen_eval.py --checkpoint "$GATE_P_DIR/model.wubu" --bin "$FAST_BIN" \
-     --fast --tasks mmlu,gsm8k,humaneval,ifeval,bfcl_v3,ruler_1m_niah \
+     --fast --tasks mmlu,gsm8k,humaneval,ifeval,bfcl_v3,ruler_1m_niah,omni_audio_probe,omni_vision_probe \
      --train-data "$GATE_P_DIR/train.txt" --omni-checkpoint "$GATE_P_DIR/model.wubu" \
      --out "$GATE_P_DIR/qwen_eval.json" >"$GATE_P_DIR/qwen_eval.log" 2>&1; then
   GATE_P_OK=0
@@ -461,6 +461,9 @@ assert "ci95_half_width" in benchmarks["mmlu"], "Wilson CI missing"
 assert report["contamination"]["enabled"] is True, "contamination audit not enabled"
 assert report["contamination"]["passed"] is True, "contamination audit failed"
 assert report["omni_zero_degradation"]["passed"] is True, "omni zero-degradation failed"
+assert benchmarks["omni_audio_probe"]["passed"] is True, "omni audio probe failed"
+assert benchmarks["omni_vision_probe"]["passed"] is True, "omni vision probe failed"
+assert report["omni_live_probes"]["runnable_omni_benchmark_count"] >= 2, "omni runnable probe count missing"
 gap = benchmarks["mmlu"]["gap_pp"]["Qwen3-0.6B-Base"]
 assert gap is not None, "Qwen3-0.6B gap missing"
 print("Gate P JSON checks OK")
