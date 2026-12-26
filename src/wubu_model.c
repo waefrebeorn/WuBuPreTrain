@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "wubu_model.h"
+#include "wubu_byte_patch.h"
 #include "wubu_kernels.h"
 #include "wubu_plato_key.h"
 #include "wubu_tiling.h"
@@ -1224,6 +1225,9 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.mtp_weight = 0.3f;
     c.patch_size = 1u;
     c.patch_entropy_thresh = 0.0f;
+    c.patch_mode = 0u;
+    c.patch_max_bytes = 0u;
+    c.patch_ctx_scale = 0.0f;
     c.delta_mem = 0u;
     c.delta_rank = 0u;
     c.delta_beta_init = 0.15f;
@@ -1341,13 +1345,45 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     return c;
 }
 
+static int wubu_patch_enabled(const WuBuConfig *cfg)
+{
+    return cfg && (cfg->patch_size > 1u || cfg->patch_mode == 1u);
+}
+
+static size_t wubu_effective_patch_bytes(const WuBuConfig *cfg)
+{
+    size_t P = (cfg->patch_size > 1u) ? (size_t)cfg->patch_size : 1u;
+    if (cfg->patch_mode == 1u) {
+        size_t mb = (cfg->patch_max_bytes > 1u) ? (size_t)cfg->patch_max_bytes : P;
+        if (mb < 2u) mb = 2u;
+        if (mb > WUBU_MODEL_MAX_PATCH_SIZE) mb = WUBU_MODEL_MAX_PATCH_SIZE;
+        if (mb > P) P = mb;
+    }
+    return P;
+}
+
+static size_t wubu_effective_byte_window(const WuBuConfig *cfg)
+{
+    size_t T = (size_t)cfg->ctx_len;
+    if (cfg->patch_mode == 1u && cfg->patch_ctx_scale > 1.0f) {
+        double scaled = (double)T * (double)cfg->patch_ctx_scale;
+        if (scaled > 1.0 && scaled < 1.0e9) {
+            T = (size_t)(scaled + 0.5);
+        }
+        if (cfg->max_ctx > 0u && T > (size_t)cfg->max_ctx) {
+            T = (size_t)cfg->max_ctx;
+        }
+    }
+    return T;
+}
+
 static void compute_layout(WuBuModel *m)
 {
     const size_t V = m->cfg.vocab_size;
     const size_t D = m->cfg.d_model;
     const size_t F = m->cfg.d_ff;
     const size_t L_phys = wubu_phys_layers(&m->cfg);
-    const size_t P = m->cfg.patch_size;
+    const size_t P = wubu_effective_patch_bytes(&m->cfg);
 
     size_t lo = 0;
     m->lo_ln1     = lo; lo += D;
@@ -1517,7 +1553,7 @@ static void compute_layout(WuBuModel *m)
     m->off_patch_dec_w_gate = 0u;
     m->off_patch_pool_w     = SIZE_MAX;
     m->off_patch_ent_bias   = SIZE_MAX;
-    if (m->cfg.patch_size > 1u) {
+    if (wubu_patch_enabled(&m->cfg)) {
         m->off_patch_enc_w_in  = off; off += D * D;
         m->off_patch_enc_c_raw = off; off += 1u;
         m->off_patch_enc_pos   = off; off += P * D;
@@ -1577,6 +1613,22 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
         m->cfg.ngram_buckets = WUBU_MODEL_MAX_NGRAM_BUCKETS;
     if (m->cfg.patch_size == 0u) m->cfg.patch_size = 1u;
     if (m->cfg.patch_size > WUBU_MODEL_MAX_PATCH_SIZE) m->cfg.patch_size = WUBU_MODEL_MAX_PATCH_SIZE;
+    if (m->cfg.patch_mode > 1u) m->cfg.patch_mode = 1u;
+    if (m->cfg.patch_mode == 1u) {
+        if (m->cfg.patch_max_bytes == 0u) {
+            m->cfg.patch_max_bytes = (m->cfg.patch_size > 1u)
+                ? m->cfg.patch_size : WUBU_MODEL_MAX_PATCH_SIZE;
+        }
+        if (m->cfg.patch_max_bytes < 2u) m->cfg.patch_max_bytes = 2u;
+        if (m->cfg.patch_max_bytes > WUBU_MODEL_MAX_PATCH_SIZE)
+            m->cfg.patch_max_bytes = WUBU_MODEL_MAX_PATCH_SIZE;
+        if (m->cfg.patch_size < m->cfg.patch_max_bytes)
+            m->cfg.patch_size = m->cfg.patch_max_bytes;
+        if (m->cfg.patch_min_len == 0u) m->cfg.patch_min_len = 2u;
+        if (m->cfg.patch_max_len == 0u) m->cfg.patch_max_len = m->cfg.patch_max_bytes;
+        if (m->cfg.patch_entropy_thresh <= 0.0f) m->cfg.patch_entropy_thresh = 3.5f;
+        if (m->cfg.patch_ctx_scale < 1.0f) m->cfg.patch_ctx_scale = 1.0f;
+    }
     if (m->cfg.patch_entropy_thresh < 0.0f) m->cfg.patch_entropy_thresh = 0.0f;
     if (m->cfg.delta_beta_init <= 1e-4f || m->cfg.delta_beta_init >= 1.0f - 1e-4f) m->cfg.delta_beta_init = 0.15f;
     if (m->cfg.ctx_scale <= 0.0f) m->cfg.ctx_scale = 1.0f;
@@ -1834,8 +1886,8 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
     }
 
     /* Byte-to-Patch Poincare ball nesting weights */
-    if (m->cfg.patch_size > 1u) {
-        const size_t P = (size_t)m->cfg.patch_size;
+    if (wubu_patch_enabled(&m->cfg)) {
+        const size_t P = wubu_effective_patch_bytes(&m->cfg);
         float *enc_w_in  = m->params + m->off_patch_enc_w_in;
         float *enc_c_raw = m->params + m->off_patch_enc_c_raw;
         float *enc_pos   = m->params + m->off_patch_enc_pos;
@@ -2267,6 +2319,186 @@ static void patch_inner_encode(const WuBuModel *m,
     for (size_t j = 0; j < D; j++) xmid[j] = kmid[j] / denom;
     wubu_log_map_zero(c_p, xmid, xp, D);
     for (size_t j = 0; j < D; j++) pvec_out[j] = (float)xp[j];
+}
+
+static void patch_embed_grad_accum(const WuBuModel *m, const uint8_t *toks,
+                                   size_t p, uint8_t prev_before,
+                                   const double *dein, double *grad_accum);
+
+/* Pooled tangent-space inner encoder (used for entropy-driven dynamic patches):
+ * pool all patch bytes (embeddings + hashed n-grams + positional) into a single
+ * mean, project once with w_in, then lift into the Poincare ball latent. This
+ * keeps the local encoder at O(D^2) per patch instead of per byte. */
+static void patch_inner_encode_pooled(const WuBuModel *m,
+                                      const uint8_t *toks, size_t len,
+                                      uint8_t prev_before,
+                                      double *work, float *pvec_out)
+{
+    const size_t D = m->cfg.d_model;
+    const bool euc = (m->cfg.euclidean_mode != 0u);
+    const bool emb_norm = (m->cfg.emb_unit_norm != 0u);
+    const bool bigr = (m->cfg.bigram_emb != 0u && m->off_bigram_emb != SIZE_MAX);
+    const bool ngon = (m->cfg.ngram_buckets > 0u && m->off_ngram_emb != SIZE_MAX);
+    const float *emb  = m->params + m->off_emb;
+    const float *w_in = m->params + m->off_patch_enc_w_in;
+    const float *epos = m->params + m->off_patch_enc_pos;
+    const float *bigr_w = bigr ? (m->params + m->off_bigram_emb) : NULL;
+
+    double *acc  = work;
+    double *ein  = work + D;
+    double *u    = work + 2u * D;
+    double *mean = work + 3u * D;
+
+    for (size_t j = 0; j < D; j++) acc[j] = 0.0;
+    for (size_t p = 0; p < len; p++) {
+        const uint8_t tok = toks[p];
+        const float *et = emb + (size_t)tok * D;
+        const float *ep = epos + p * D;
+        double invn = 1.0;
+        if (emb_norm) {
+            double ss = 0.0;
+            for (size_t j = 0; j < D; j++) ss += (double)et[j] * (double)et[j];
+            invn = 1.0 / sqrt(ss + 1e-8);
+        }
+        const uint32_t prev = (p > 0u) ? (uint32_t)toks[p - 1u]
+                                       : (uint32_t)prev_before;
+        const uint32_t hsh = ((prev * 131u) ^ (uint32_t)tok) & 1023u;
+        const float *bb = bigr ? (bigr_w + (size_t)hsh * D) : NULL;
+        const float *halo_e = (m->cfg.patch_halo != 0u && p == 0u)
+            ? (emb + (size_t)prev_before * D) : NULL;
+        for (size_t j = 0; j < D; j++) {
+            ein[j] = (double)et[j] * invn + (bb ? (double)bb[j] : 0.0) +
+                     (double)ep[j] +
+                     (halo_e ? 0.25 * (double)halo_e[j] : 0.0);
+        }
+        if (ngon) {
+            const size_t wstart = (p >= 3u) ? (p - 3u) : 0u;
+            size_t wlen = p + 1u - wstart;
+            if (wlen > 4u) wlen = 4u;
+            ngram_forward_add_f64(m, toks + wstart, wlen, ein);
+        }
+        for (size_t j = 0; j < D; j++) acc[j] += ein[j];
+    }
+    double inv = 1.0 / (double)(len ? len : 1u);
+    for (size_t j = 0; j < D; j++) mean[j] = acc[j] * inv;
+    for (size_t r = 0; r < D; r++) {
+        const float *wr = w_in + r * D;
+        double s = 0.0;
+        for (size_t c = 0; c < D; c++) s += (double)wr[c] * mean[c];
+        u[r] = s;
+    }
+    double c_p = 0.0;
+    if (!euc) {
+        c_p = effective_c_min_base(&m->cfg) +
+              softplus_d((double)m->params[m->off_patch_enc_c_raw]);
+    }
+    double beta = (double)m->cfg.tangent_beta;
+    double u2 = 0.0;
+    for (size_t j = 0; j < D; j++) u2 += u[j] * u[j];
+    double inv_s = 1.0 / sqrt(1.0 + c_p * beta * u2);
+    for (size_t j = 0; j < D; j++) pvec_out[j] = (float)(u[j] * inv_s);
+}
+
+/* Matching backward for patch_inner_encode_pooled. */
+static void patch_inner_backward_pooled(const WuBuModel *m,
+                                        const uint8_t *toks, size_t len,
+                                        uint8_t prev_before,
+                                        const double *dp, double *work,
+                                        double *grad_accum)
+{
+    const size_t D = m->cfg.d_model;
+    const bool euc = (m->cfg.euclidean_mode != 0u);
+    const bool emb_norm = (m->cfg.emb_unit_norm != 0u);
+    const bool bigr = (m->cfg.bigram_emb != 0u && m->off_bigram_emb != SIZE_MAX);
+    const bool ngon = (m->cfg.ngram_buckets > 0u && m->off_ngram_emb != SIZE_MAX);
+    const float *emb  = m->params + m->off_emb;
+    const float *w_in = m->params + m->off_patch_enc_w_in;
+    const float *epos = m->params + m->off_patch_enc_pos;
+    const float *bigr_w = bigr ? (m->params + m->off_bigram_emb) : NULL;
+
+    double *acc  = work;
+    double *ein  = work + D;
+    double *u    = work + 2u * D;
+    double *mean = work + 3u * D;
+    double *du   = work + 4u * D;
+    double *dein = work + 5u * D;
+
+    for (size_t j = 0; j < D; j++) acc[j] = 0.0;
+    for (size_t p = 0; p < len; p++) {
+        const uint8_t tok = toks[p];
+        const float *et = emb + (size_t)tok * D;
+        const float *ep = epos + p * D;
+        double invn = 1.0;
+        if (emb_norm) {
+            double ss = 0.0;
+            for (size_t j = 0; j < D; j++) ss += (double)et[j] * (double)et[j];
+            invn = 1.0 / sqrt(ss + 1e-8);
+        }
+        const uint32_t prev = (p > 0u) ? (uint32_t)toks[p - 1u]
+                                       : (uint32_t)prev_before;
+        const uint32_t hsh = ((prev * 131u) ^ (uint32_t)tok) & 1023u;
+        const float *bb = bigr ? (bigr_w + (size_t)hsh * D) : NULL;
+        const float *halo_e = (m->cfg.patch_halo != 0u && p == 0u)
+            ? (emb + (size_t)prev_before * D) : NULL;
+        for (size_t j = 0; j < D; j++) {
+            ein[j] = (double)et[j] * invn + (bb ? (double)bb[j] : 0.0) +
+                     (double)ep[j] +
+                     (halo_e ? 0.25 * (double)halo_e[j] : 0.0);
+        }
+        if (ngon) {
+            const size_t wstart = (p >= 3u) ? (p - 3u) : 0u;
+            size_t wlen = p + 1u - wstart;
+            if (wlen > 4u) wlen = 4u;
+            ngram_forward_add_f64(m, toks + wstart, wlen, ein);
+        }
+        for (size_t j = 0; j < D; j++) acc[j] += ein[j];
+    }
+    double inv = 1.0 / (double)(len ? len : 1u);
+    for (size_t j = 0; j < D; j++) mean[j] = acc[j] * inv;
+    for (size_t r = 0; r < D; r++) {
+        const float *wr = w_in + r * D;
+        double s = 0.0;
+        for (size_t c = 0; c < D; c++) s += (double)wr[c] * mean[c];
+        u[r] = s;
+    }
+    double c_p = 0.0, c_raw = 0.0, sig_c = 0.0;
+    if (!euc) {
+        c_raw = (double)m->params[m->off_patch_enc_c_raw];
+        c_p = effective_c_min_base(&m->cfg) + softplus_d(c_raw);
+        sig_c = sigmoid_d(c_raw);
+    }
+    double beta = (double)m->cfg.tangent_beta;
+    double u2 = 0.0, dot = 0.0;
+    for (size_t j = 0; j < D; j++) {
+        u2 += u[j] * u[j];
+        dot += u[j] * dp[j];
+    }
+    double s = sqrt(1.0 + c_p * beta * u2);
+    double inv_s3 = 1.0 / (s * s * s);
+    for (size_t j = 0; j < D; j++) {
+        du[j] = dp[j] / s - c_p * beta * dot * u[j] * inv_s3;
+    }
+    if (!euc) {
+        double dcp = 0.0;
+        for (size_t j = 0; j < D; j++) {
+            dcp += dp[j] * (-0.5 * beta * u2 * u[j] * inv_s3);
+        }
+        grad_accum[m->off_patch_enc_c_raw] += dcp * sig_c;
+    }
+    for (size_t r = 0; r < D; r++) {
+        double *gw = grad_accum + m->off_patch_enc_w_in + r * D;
+        for (size_t c = 0; c < D; c++) gw[c] += du[r] * mean[c];
+    }
+    for (size_t c = 0; c < D; c++) {
+        double s2 = 0.0;
+        for (size_t r = 0; r < D; r++) {
+            s2 += (double)w_in[r * D + c] * du[r];
+        }
+        dein[c] = s2 * inv;
+    }
+    for (size_t p = 0; p < len; p++) {
+        patch_embed_grad_accum(m, toks, p, prev_before, dein, grad_accum);
+    }
 }
 
 /* Accumulate inner-encoder embedding, positional, bigram grads for one byte. */
@@ -3456,6 +3688,17 @@ static void rope_rotate_inplace(float *u, size_t T, size_t H, size_t DH,
 }
 
 /* ---------------- Forward + Analytical Backward (1 sequence) ---------------- */
+static size_t patch_last_tok(const uint8_t *tokens, size_t t, size_t P,
+                             bool patch_mode, const size_t *patch_start,
+                             const size_t *patch_len)
+{
+    if (!patch_mode) return (size_t)tokens[t];
+    if (patch_start && patch_len) {
+        return (size_t)tokens[patch_start[t] + patch_len[t] - 1u];
+    }
+    return (size_t)tokens[(t + 1u) * P - 1u];
+}
+
 static double seq_forward_backward_impl(const WuBuModel *m,
                                         const uint8_t *tokens,
                                         size_t seq_len,
@@ -3487,7 +3730,9 @@ static double seq_forward_backward_impl(const WuBuModel *m,
     const size_t R  = delta_on ? effective_delta_rank(&m->cfg) : 0u;
     const size_t DR = H * R;
 
-    const size_t P = (m->cfg.patch_size > 1u) ? (size_t)m->cfg.patch_size : 1u;
+    const bool entropy_patch = (m->cfg.patch_mode == 1u);
+    size_t P = wubu_effective_patch_bytes(&m->cfg);
+    if (entropy_patch && P < 2u) P = 2u;
     const bool patch_mode = (P > 1u);
     const bool loop_exp_on = (K > 1u && m->cfg.loop_exp_inject != 0u && !euc);
     const bool loop_emb_on = (K > 1u && m->cfg.loop_emb_inject != 0.0f);
@@ -3513,8 +3758,66 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             }
         }
     }
-    const size_t M = patch_mode ? ((T + P - 1u) / P) : 0u;
-    const size_t TB = patch_mode ? ((M > 1u) ? (M - 1u) : 0u) : T;
+    size_t M = patch_mode ? ((T + P - 1u) / P) : 0u;
+    size_t TB = patch_mode ? ((M > 1u) ? (M - 1u) : 0u) : T;
+
+    /* BLT dynamic entropy patching: build the variable-length patch plan that
+     * the backbone runs at (patch-rate) while the local encoder/decoder map
+     * bytes <-> Poincare-ball patch latents. */
+    size_t *patch_start = NULL;
+    size_t *patch_len = NULL;
+    uint32_t *patch_of = NULL;
+    if (entropy_patch && T > 0u) {
+        WuBuBytePatchCfg pcfg;
+        wubu_byte_patch_default_cfg(&pcfg);
+        pcfg.ngram_order = 2u;
+        pcfg.hash_buckets = 1024u;
+        pcfg.min_patch_bytes = (m->cfg.patch_min_len > 0u)
+                                   ? (uint32_t)m->cfg.patch_min_len : 2u;
+        pcfg.max_patch_bytes = (uint32_t)P;
+        if (pcfg.min_patch_bytes > pcfg.max_patch_bytes) {
+            pcfg.min_patch_bytes = pcfg.max_patch_bytes;
+        }
+        pcfg.target_patch_bytes =
+            (pcfg.min_patch_bytes + pcfg.max_patch_bytes) / 2u;
+        if (pcfg.target_patch_bytes < pcfg.min_patch_bytes) {
+            pcfg.target_patch_bytes = pcfg.min_patch_bytes;
+        }
+        pcfg.entropy_threshold_bits =
+            (m->cfg.patch_entropy_thresh > 0.0f)
+                ? (double)m->cfg.patch_entropy_thresh : 3.5;
+        WuBuBytePatchPlan bp_plan;
+        wubu_byte_patch_plan_init(&bp_plan);
+        if (wubu_byte_patch_plan_build_entropy(
+                &pcfg, tokens, T, WUBU_BYTE_CLASS_AUTO, &bp_plan) == 0 &&
+            bp_plan.count > 0u) {
+            M = bp_plan.count;
+            TB = (M > 1u) ? (M - 1u) : 0u;
+            patch_start = (size_t *)malloc(M * sizeof(size_t));
+            patch_len = (size_t *)malloc(M * sizeof(size_t));
+            patch_of = (uint32_t *)malloc(T * sizeof(uint32_t));
+            if (!patch_start || !patch_len || !patch_of) {
+                free(patch_start);
+                free(patch_len);
+                free(patch_of);
+                patch_start = patch_len = NULL;
+                patch_of = NULL;
+                wubu_byte_patch_plan_free(&bp_plan);
+                return 0.0;
+            }
+            for (size_t mm = 0; mm < M; mm++) {
+                patch_start[mm] = (size_t)bp_plan.patches[mm].start;
+                patch_len[mm] = (size_t)bp_plan.patches[mm].length;
+                for (size_t q = 0; q < patch_len[mm]; q++) {
+                    patch_of[patch_start[mm] + q] = (uint32_t)mm;
+                }
+            }
+        }
+        wubu_byte_patch_plan_free(&bp_plan);
+    }
+#define PATCH_INDEX_OF(tt) (patch_of ? (size_t)patch_of[(tt)] : ((tt) / P))
+#define PATCH_OFFSET_OF(tt) (patch_of ? ((tt) - patch_start[(size_t)patch_of[(tt)]]) : ((tt) % P))
+#define BLT_PATCH_FREE() do { free(patch_start); free(patch_len); free(patch_of); } while (0)
 
     const uint32_t Kmtp = m->cfg.mtp_steps;
     const double mtp_w_eff = (mtp_weight_override > 0.0) ? mtp_weight_override
@@ -3596,6 +3899,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             float *nb = (float *)realloc(*scratch_buf, act_floats * sizeof(float));
             if (!nb) {
                 free(attn_caches);
+                BLT_PATCH_FREE();
                 return 0.0;
             }
             *scratch_buf = nb;
@@ -3607,6 +3911,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         buf = (float *)malloc(act_floats * sizeof(float));
         if (!buf) {
             free(attn_caches);
+            BLT_PATCH_FREE();
             return 0.0;
         }
     }
@@ -3687,11 +3992,20 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             free(enc_work);
                 if (doc_reset_mask && doc_reset_mask != doc_reset_stack) free(doc_reset_mask);
         if (owns_buf) free(buf);
+            BLT_PATCH_FREE();
             return 0.0;
         }
         for (size_t mm = 0; mm < TB; mm++) {
-            uint8_t prev_b = (mm > 0u) ? tokens[mm * P - 1u] : 0u;
-            patch_inner_encode(m, tokens + mm * P, P, prev_b, enc_work, x_bk + mm * D);
+            size_t pstart = patch_mode && patch_start ? patch_start[mm] : mm * P;
+            size_t plen = patch_mode && patch_len ? patch_len[mm] : P;
+            uint8_t prev_b = (pstart > 0u) ? tokens[pstart - 1u] : 0u;
+            if (entropy_patch) {
+                patch_inner_encode_pooled(m, tokens + pstart, plen, prev_b,
+                                          enc_work, x_bk + mm * D);
+            } else {
+                patch_inner_encode(m, tokens + pstart, plen, prev_b, enc_work,
+                                   x_bk + mm * D);
+            }
         }
     } else {
         const float *emb = m->params + m->off_emb;
@@ -3808,7 +4122,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                     float *zt = z + t * D;
                     const float *eb = NULL;
                     if (loop_emb_on) {
-                        size_t lt = patch_mode ? (size_t)tokens[(t + 1u) * P - 1u] : (size_t)tokens[t];
+                        size_t lt = patch_last_tok(tokens, t, P, patch_mode, patch_start, patch_len);
                         eb = emb + lt * D;
                     }
                     for (size_t h = 0; h < H; h++) {
@@ -3842,7 +4156,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                         zt[j] = (float)((double)ht[j] + la * ((double)x0[j] - proj * (double)ht[j]));
                     }
                     if (loop_emb_on) {
-                        size_t lt = patch_mode ? (size_t)tokens[(t + 1u) * P - 1u] : (size_t)tokens[t];
+                        size_t lt = patch_last_tok(tokens, t, P, patch_mode, patch_start, patch_len);
                         const float *eb = emb + lt * D;
                         for (size_t j = 0; j < D; j++) zt[j] += (float)(lemb * (double)eb[j]);
                     }
@@ -3853,7 +4167,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 }
                 if (loop_emb_on) {
                     for (size_t t = 0; t < TB; t++) {
-                        size_t lt = patch_mode ? (size_t)tokens[(t + 1u) * P - 1u] : (size_t)tokens[t];
+                        size_t lt = patch_last_tok(tokens, t, P, patch_mode, patch_start, patch_len);
                         const float *eb = emb + lt * D;
                         for (size_t j = 0; j < D; j++)
                             z[t * D + j] += m->cfg.loop_emb_inject * eb[j];
@@ -4098,6 +4412,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 }
                 if (doc_reset_mask && doc_reset_mask != doc_reset_stack) free(doc_reset_mask);
         if (owns_buf) free(buf);
+                BLT_PATCH_FREE();
                 return 0.0;
             }
             if (abn2 > max_bn2) max_bn2 = abn2;
@@ -4205,7 +4520,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         const float *emb     = m->params + m->off_emb;
         const float *O       = x_bk + S * TDb;
         for (size_t t = 0; t < T; t++) {
-            const size_t pp = t % P;
+            const size_t pp = PATCH_OFFSET_OF(t);
             const float *et = emb + (size_t)tokens[t] * D;
             const float *ep = dec_pos + pp * D;
             float *ed = dec_e + t * D;
@@ -4230,7 +4545,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 double sp = sl_prev ? (double)sl_prev[j] : 0.0;
                 sl[j] = (float)(a * sp + (1.0 - a) * cval);
             }
-            const size_t mm = t / P;
+            const size_t mm = PATCH_INDEX_OF(t);
             const float *C = (mm == 0) ? zero_D : (O + (mm - 1) * D);
             float *vt = dec_v + t * D;
             for (size_t j = 0; j < D; j++) vt[j] = (float)((double)C[j] + (double)sl[j]);
@@ -4238,7 +4553,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         wubu_model_gemm(T, D, D, dec_v,    false, dec_w, true, dec_u, false, &tcfg, NULL);
         wubu_model_gemm(T, D, D, dec_cloc, false, dwg,   true, dec_g, false, &tcfg, NULL);
         for (size_t t = 0; t < T; t++) {
-            const size_t mm = t / P;
+            const size_t mm = PATCH_INDEX_OF(t);
             const float *C  = (mm == 0) ? zero_D : (O + (mm - 1) * D);
             const float *cl = dec_cloc + t * D;
             const float *ut = dec_u + t * D;
@@ -4259,8 +4574,8 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         const float *emb     = m->params + m->off_emb;
         const float *O       = x_bk + S * TDb;
         for (size_t t = 0; t < T; t++) {
-            const size_t mm = t / P;
-            const size_t pp = t % P;
+            const size_t mm = PATCH_INDEX_OF(t);
+            const size_t pp = PATCH_OFFSET_OF(t);
             const float *C  = (mm == 0) ? zero_D : (O + (mm - 1) * D);
             if (pp == 0) memset(dec_sum, 0, D * sizeof(float));
             const float *et = emb + (size_t)tokens[t] * D;
@@ -4303,6 +4618,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             }
             if (doc_reset_mask && doc_reset_mask != doc_reset_stack) free(doc_reset_mask);
             if (owns_buf) free(buf);
+            BLT_PATCH_FREE();
             return 0.0;
         }
         wubu_model_gemm(T, Rlm, D, xf, false, lm_up, true, hr, false, &tcfg, NULL);
@@ -4330,6 +4646,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             free(enc_work);
             if (doc_reset_mask && doc_reset_mask != doc_reset_stack) free(doc_reset_mask);
         if (owns_buf) free(buf);
+            BLT_PATCH_FREE();
             return 0.0;
         }
     }
@@ -4386,6 +4703,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             }
             if (doc_reset_mask && doc_reset_mask != doc_reset_stack) free(doc_reset_mask);
         if (owns_buf) free(buf);
+            BLT_PATCH_FREE();
             return 0.0;
         }
         size_t mp = 0;
@@ -4481,6 +4799,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         }
         if (doc_reset_mask && doc_reset_mask != doc_reset_stack) free(doc_reset_mask);
         if (owns_buf) free(buf);
+        BLT_PATCH_FREE();
         return total_all;
     }
 
@@ -4498,6 +4817,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             }
             if (doc_reset_mask && doc_reset_mask != doc_reset_stack) free(doc_reset_mask);
             if (owns_buf) free(buf);
+            BLT_PATCH_FREE();
             return 0.0;
         }
         wubu_model_gemm(T, Rlm, D, xf, false, lm_up, true, hr, false, &tcfg, NULL);
@@ -4551,6 +4871,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                     free(mtp_buf); free(enc_work);
                     if (attn_caches) { for (size_t ss = 0; ss < S; ss++) wubu_ball_attn_cache_free(attn_caches[ss]); free(attn_caches); }
                     if (owns_buf) free(buf);
+                    BLT_PATCH_FREE();
                     return 0.0;
                 }
                 wubu_model_gemm(Tk, Rlm, D, m_hm, false, lm_up, true, mr, false, &tcfg, NULL);
@@ -4593,6 +4914,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                     free(mtp_buf); free(enc_work);
                     if (attn_caches) { for (size_t ss = 0; ss < S; ss++) wubu_ball_attn_cache_free(attn_caches[ss]); free(attn_caches); }
                     if (owns_buf) free(buf);
+                    BLT_PATCH_FREE();
                     return 0.0;
                 }
                 wubu_model_gemm(Tk, Rlm, D, m_hm, false, lm_up, true, mr, false, &tcfg, NULL);
@@ -4660,6 +4982,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 free(attn_caches);
             }
             if (owns_buf) free(buf);
+            BLT_PATCH_FREE();
             return 0.0;
         }
         const float *dec_w = m->params + m->off_patch_dec_w_out;
@@ -4667,7 +4990,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         const float *dra   = m->params + m->off_patch_dec_rec_a;
         const float *dwg   = m->params + m->off_patch_dec_w_gate;
         for (size_t t = 0; t < T; t++) {
-            const size_t mm = t / P;
+            const size_t mm = PATCH_INDEX_OF(t);
             const float *dh = dx_hb + t * D;
             const float *ut = dec_u + t * D;
             const float *gt = dec_g + t * D;
@@ -4694,7 +5017,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         wubu_model_gemm(T, D, D, dgp_f, false, dwg,     false, dcl_f,  true,  &tcfg, NULL);
 
         for (size_t t = 0; t < T; t++) {
-            const size_t mm = t / P;
+            const size_t mm = PATCH_INDEX_OF(t);
             double *dCm = dC + mm * D;
             for (size_t j = 0; j < D; j++) dCm[j] += (double)dvt_f[t * D + j];
         }
@@ -4741,7 +5064,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             }
         }
         for (size_t t = 0; t < T; t++) {
-            const size_t pp = t % P;
+            const size_t pp = PATCH_OFFSET_OF(t);
             const double *de = d_e_dec + t * D;
             double *gpos = grad_accum + m->off_patch_dec_pos + pp * D;
             double *ge   = grad_accum + m->off_emb + (size_t)tokens[t] * D;
@@ -4771,13 +5094,14 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             }
             if (doc_reset_mask && doc_reset_mask != doc_reset_stack) free(doc_reset_mask);
         if (owns_buf) free(buf);
+            BLT_PATCH_FREE();
             return 0.0;
         }
         const float *dec_w   = m->params + m->off_patch_dec_w_out;
         /* u_dec already stored in dec_u; v in dec_v; e_dec in dec_e */
         for (size_t t = 0; t < T; t++) {
-            const size_t mm = t / P;
-            const size_t pp = t % P;
+            const size_t mm = PATCH_INDEX_OF(t);
+            const size_t pp = PATCH_OFFSET_OF(t);
             const float *dh = dx_hb + t * D;
             const float *ut = dec_u + t * D;
             const float *vt = dec_v + t * D;
@@ -4806,12 +5130,13 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             }
             double inv_n = 1.0 / (double)(pp + 1);
             for (size_t q = 0; q <= pp; q++) {
-                double *deq = d_e_dec + (mm * P + q) * D;
+                double *deq = d_e_dec +
+                              ((patch_start ? patch_start[mm] : mm * P) + q) * D;
                 for (size_t c = 0; c < D; c++) deq[c] += dv[c] * inv_n;
             }
         }
         for (size_t t = 0; t < T; t++) {
-            const size_t pp = t % P;
+            const size_t pp = PATCH_OFFSET_OF(t);
             double *de = d_e_dec + t * D;
             double *gpos = grad_accum + m->off_patch_dec_pos + pp * D;
             double *ge   = grad_accum + m->off_emb + (size_t)tokens[t] * D;
@@ -5384,7 +5709,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                     const float *dz = dt1 + t * D;
                     float *dx0 = dx_pre + t * D;
                     float *dh  = dx + t * D;
-                    const size_t lt = patch_mode ? (size_t)tokens[(t + 1u) * P - 1u] : (size_t)tokens[t];
+                    const size_t lt = patch_last_tok(tokens, t, P, patch_mode, patch_start, patch_len);
                     const float *eb = loop_emb_on ? (emb + lt * D) : NULL;
                     double *ge = (loop_emb_on && grad_accum) ? (grad_accum + m->off_emb + lt * D) : NULL;
                     for (size_t h = 0; h < H; h++) {
@@ -5435,7 +5760,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                                           + ddot * (double)x0[j] + 2.0 * dhn2 * (double)ht[j]);
                     }
                     if (loop_emb_on) {
-                        size_t lt = patch_mode ? (size_t)tokens[(t + 1u) * P - 1u] : (size_t)tokens[t];
+                        size_t lt = patch_last_tok(tokens, t, P, patch_mode, patch_start, patch_len);
                         double *ge = grad_accum + m->off_emb + lt * D;
                         for (size_t j = 0; j < D; j++) ge[j] += lemb * (double)dz[j];
                     }
@@ -5447,7 +5772,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 }
                 if (loop_emb_on) {
                     for (size_t t = 0; t < TB; t++) {
-                        size_t lt = patch_mode ? (size_t)tokens[(t + 1u) * P - 1u] : (size_t)tokens[t];
+                        size_t lt = patch_last_tok(tokens, t, P, patch_mode, patch_start, patch_len);
                         double *ge = grad_accum + m->off_emb + lt * D;
                         const float *dz = dt1 + t * D;
                         for (size_t j = 0; j < D; j++) ge[j] += lemb * (double)dz[j];
@@ -5505,8 +5830,17 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         if (dp) {
             for (size_t mm = 0; mm < TB; mm++) {
                 for (size_t j = 0; j < D; j++) dp[j] = (double)dx_bk[mm * D + j];
-                uint8_t prev_b = (mm > 0u) ? tokens[mm * P - 1u] : 0u;
-                patch_inner_backward(m, tokens + mm * P, P, prev_b, dp, enc_work, grad_accum);
+                size_t pstart = patch_start ? patch_start[mm] : mm * P;
+                size_t plen = patch_len ? patch_len[mm] : P;
+                uint8_t prev_b = (pstart > 0u) ? tokens[pstart - 1u] : 0u;
+                if (entropy_patch) {
+                    patch_inner_backward_pooled(m, tokens + pstart, plen,
+                                                prev_b, dp, enc_work,
+                                                grad_accum);
+                } else {
+                    patch_inner_backward(m, tokens + pstart, plen, prev_b, dp,
+                                         enc_work, grad_accum);
+                }
             }
             free(dp);
         }
@@ -5552,6 +5886,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
     free(enc_work);
     if (doc_reset_mask && doc_reset_mask != doc_reset_stack) free(doc_reset_mask);
         if (owns_buf) free(buf);
+    BLT_PATCH_FREE();
     return total_all;
 }
 
@@ -5636,7 +5971,7 @@ int wubu_eval_bytes_ex(const WuBuModel *m,
         out->err_code = WUBU_EVAL_ERR_TOO_SHORT;
         return -1;
     }
-    size_t T = m->cfg.ctx_len;
+    size_t T = wubu_effective_byte_window(&m->cfg);
     /* W2500-2259: clamp short eval split to data_len-1 with explicit stderr warning */
     if (data_len <= T + 1u) {
         T = data_len - 1u;
@@ -5978,7 +6313,7 @@ static void hive_model_worker(int worker_rank,
 {
     (void)n_params;
     HiveTrainCtx *ctx = (HiveTrainCtx *)shared_ctx;
-    const size_t T = ctx->model->cfg.ctx_len;
+    const size_t T = wubu_effective_byte_window(&ctx->model->cfg);
     const size_t max_off = ctx->train_len - T - 1u;
 
     double loss_sum = 0.0;
@@ -6515,7 +6850,8 @@ int wubu_train(WuBuModel *m,
                     const WuBuTrainConfig *tcfg,
                     WuBuTrainStats *out_stats)
 {
-    if (!m || !train_data || !tcfg || train_len <= (size_t)m->cfg.ctx_len + 1u) return -1;
+    if (!m || !train_data || !tcfg ||
+        train_len <= wubu_effective_byte_window(&m->cfg) + 1u) return -1;
 
     if (tcfg->z_loss > 0.0) m->cfg.z_loss = (float)tcfg->z_loss;
 
@@ -6580,8 +6916,9 @@ int wubu_train(WuBuModel *m,
            m->cfg.euclidean_mode ? "EUCLID-BASELINE" : "NESTED-POINCARE",
            m->n_params, m->cfg.n_layers, m->cfg.d_model, m->cfg.n_heads,
            m->cfg.euclidean_mode ? "R^" : "B_c^",
-           m->cfg.d_model / m->cfg.n_heads, m->cfg.d_ff, m->cfg.ctx_len,
-           workers, batch, (size_t)batch * (size_t)m->cfg.ctx_len);
+           m->cfg.d_model / m->cfg.n_heads, m->cfg.d_ff,
+           (unsigned)wubu_effective_byte_window(&m->cfg),
+           workers, batch, (size_t)batch * (size_t)wubu_effective_byte_window(&m->cfg));
     fflush(stdout);
 
     float *worker_scratch[64];
@@ -6688,7 +7025,7 @@ int wubu_train(WuBuModel *m,
 
         int sched_step = (int)((uint64_t)s + sched_offset);
         double lr = compute_step_lr(sched_step, tcfg, &m->cfg) * spike_lr_mult;
-        uint64_t step_toks = (uint64_t)batch * (uint64_t)grad_accum * (uint64_t)m->cfg.ctx_len;
+        uint64_t step_toks = (uint64_t)batch * (uint64_t)grad_accum * (uint64_t)wubu_effective_byte_window(&m->cfg);
         if (!spike_triggered) {
             last_gnorm = apply_optimizer_update(m, accum_grad, holo_c, &zclip_st, lr, tcfg->weight_decay,
                                                 tcfg->grad_clip, tcfg->hclip_riem, step_toks,
@@ -6703,7 +7040,7 @@ int wubu_train(WuBuModel *m,
 
         bool is_eval = (tcfg->eval_every > 0) &&
                        (((s + 1) % tcfg->eval_every == 0) || (s == 0) || (s + 1 == tcfg->steps));
-        if (is_eval && val_data && val_len > (size_t)m->cfg.ctx_len + 1u) {
+        if (is_eval && val_data && val_len > wubu_effective_byte_window(&m->cfg) + 1u) {
             WuBuEvalStats ev;
             if (eval_bytes_with_ema(m, val_data, val_len, tcfg->eval_batches > 0 ? tcfg->eval_batches : 48, tcfg->eval_stride, &ev) == 0) {
                 double el = now_sec() - t0;
@@ -6987,7 +7324,7 @@ int wubu_train_stream(WuBuModel *m,
         }
 
         double lr = compute_step_lr(s, tcfg, &m->cfg);
-        uint64_t step_toks = (uint64_t)batch * (uint64_t)grad_accum * (uint64_t)m->cfg.ctx_len;
+        uint64_t step_toks = (uint64_t)batch * (uint64_t)grad_accum * (uint64_t)wubu_effective_byte_window(&m->cfg);
         last_gnorm = apply_optimizer_update(m, accum_grad, holo_c, &zclip_st, lr, tcfg->weight_decay,
                                             tcfg->grad_clip, tcfg->hclip_riem, step_toks,
                                             step_loss, tcfg);
@@ -7205,8 +7542,8 @@ int wubu_state_init(WuBuState *st, const WuBuConfig *cfg)
             }
         }
     }
-    if (cfg->patch_size > 1u) {
-        const size_t P = (size_t)cfg->patch_size;
+    if (wubu_patch_enabled(cfg)) {
+        const size_t P = wubu_effective_patch_bytes(cfg);
         st->patch_ctx      = (float *)calloc(D, sizeof(float));
         st->patch_sum      = (float *)calloc(D, sizeof(float));
         st->patch_work     = (float *)calloc(8u * D, sizeof(float));
@@ -8534,7 +8871,7 @@ static size_t max_model_tensor_refs(const WuBuConfig *cfg)
 {
     size_t n_w = 10u + 24u * (size_t)cfg->n_layers;
     if (cfg->mtp_steps > 1u) n_w += 4u * (size_t)(cfg->mtp_steps - 1u);
-    if (cfg->patch_size > 1u) n_w += 12u;
+    if (wubu_patch_enabled(cfg)) n_w += 12u;
     if (cfg->ngram_buckets > 0u) n_w += 1u;
     return 3u * n_w + 16u;
 }
@@ -8666,8 +9003,8 @@ static size_t collect_model_tensors(WuBuModel *m, bool include_opt,
             }
         }
     }
-    if (m->cfg.patch_size > 1u) {
-        const size_t P = (size_t)m->cfg.patch_size;
+    if (wubu_patch_enabled(&m->cfg)) {
+        const size_t P = wubu_effective_patch_bytes(&m->cfg);
         ADD_TENSOR("patch_enc.w_in",    m->off_patch_enc_w_in,  D * D);
         ADD_TENSOR("patch_enc.c_raw",   m->off_patch_enc_c_raw, 1u);
         ADD_TENSOR("patch_enc.pos_emb", m->off_patch_enc_pos,   P * D);
@@ -8749,6 +9086,13 @@ uint64_t wubu_config_fingerprint(const WuBuConfig *cfg)
     h = fnv1a_update(h, &cfg->mtp_seq,        sizeof(cfg->mtp_seq));
     h = fnv1a_update(h, &cfg->ngram_buckets,  sizeof(cfg->ngram_buckets));
     h = fnv1a_update(h, &cfg->patch_size,     sizeof(cfg->patch_size));
+    if (cfg->patch_mode != 0u) {
+        h = fnv1a_update(h, &cfg->patch_mode, sizeof(cfg->patch_mode));
+        h = fnv1a_update(h, &cfg->patch_max_bytes, sizeof(cfg->patch_max_bytes));
+    }
+    if (cfg->patch_ctx_scale > 0.0f) {
+        h = fnv1a_update(h, &cfg->patch_ctx_scale, sizeof(cfg->patch_ctx_scale));
+    }
     return h;
 }
 
@@ -8833,6 +9177,9 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "mtp_weight",        WUBU_KV_F32, &m->cfg.mtp_weight,        4u, &n_kv);
     err |= bb_append_kv(&payload, "patch_size",        WUBU_KV_U32, &m->cfg.patch_size,        4u, &n_kv);
     err |= bb_append_kv(&payload, "patch_entropy_thresh", WUBU_KV_F32, &m->cfg.patch_entropy_thresh, 4u, &n_kv);
+    err |= bb_append_kv(&payload, "patch_mode",        WUBU_KV_U32, &m->cfg.patch_mode,        4u, &n_kv);
+    err |= bb_append_kv(&payload, "patch_max_bytes",   WUBU_KV_U32, &m->cfg.patch_max_bytes,   4u, &n_kv);
+    err |= bb_append_kv(&payload, "patch_ctx_scale",   WUBU_KV_F32, &m->cfg.patch_ctx_scale,   4u, &n_kv);
     err |= bb_append_kv(&payload, "delta_mem",            WUBU_KV_U32, &m->cfg.delta_mem,            4u, &n_kv);
     err |= bb_append_kv(&payload, "delta_rank",           WUBU_KV_U32, &m->cfg.delta_rank,           4u, &n_kv);
     err |= bb_append_kv(&payload, "delta_beta_init",      WUBU_KV_F32, &m->cfg.delta_beta_init,      4u, &n_kv);
@@ -9250,6 +9597,8 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 else if (MATCH_KEY("n_loops"))        { seen_core_mask |= WUBU_CORE_KV_N_LOOPS;    if (!override_cfg) cfg.n_loops        = u; }
             else if (!override_cfg && MATCH_KEY("mtp_steps"))      cfg.mtp_steps      = u;
             else if (!override_cfg && MATCH_KEY("patch_size"))            cfg.patch_size            = u;
+            else if (!override_cfg && MATCH_KEY("patch_mode"))            cfg.patch_mode            = u;
+            else if (!override_cfg && MATCH_KEY("patch_max_bytes"))       cfg.patch_max_bytes       = u;
             else if (!override_cfg && MATCH_KEY("per_head_curv"))         cfg.per_head_curv         = u;
             else if (!override_cfg && MATCH_KEY("adaptive_tangent_beta")) cfg.adaptive_tangent_beta = u;
             else if (!override_cfg && MATCH_KEY("orth_inject"))           cfg.orth_inject           = u;
@@ -9312,6 +9661,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 else if (MATCH_KEY("c_min_ratio"))       cfg.c_min_ratio       = f;
             else if (MATCH_KEY("mtp_weight"))           cfg.mtp_weight           = f;
             else if (MATCH_KEY("patch_entropy_thresh")) cfg.patch_entropy_thresh = f;
+            else if (MATCH_KEY("patch_ctx_scale"))      cfg.patch_ctx_scale      = f;
             else if (MATCH_KEY("delta_beta_init"))      cfg.delta_beta_init      = f;
             else if (MATCH_KEY("logit_softcap"))         cfg.logit_softcap         = f;
             else if (MATCH_KEY("rope_yarn_scale"))       cfg.rope_yarn_scale       = f;
@@ -9712,6 +10062,14 @@ int wubu_validate_config(const WuBuConfig *cfg, char *err_buf, size_t err_cap)
     if (cfg->attn_head_dim > 0u && (cfg->attn_head_dim < 2u || (cfg->attn_head_dim & 1u) != 0u)) {
         if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "attn_head_dim=%u must be even >= 2", cfg->attn_head_dim);
         return -9;
+    }
+    if (cfg->patch_mode > 1u) {
+        if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "patch_mode=%u must be 0 (fixed) or 1 (entropy)", cfg->patch_mode);
+        return -11;
+    }
+    if (cfg->patch_max_bytes > WUBU_MODEL_MAX_PATCH_SIZE) {
+        if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "patch_max_bytes=%u exceeds %u", cfg->patch_max_bytes, WUBU_MODEL_MAX_PATCH_SIZE);
+        return -12;
     }
     if (err_buf && err_cap > 0) err_buf[0] = '\0';
     return 0;

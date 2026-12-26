@@ -2010,6 +2010,7 @@ static void print_usage(const char *prog)
            "             [--loops K] [--loop-alpha A] [--stoch-loops] [--contrastive-loop gamma]\n"
            "             [--lambda-conf F] [--tangent-beta F] [--c-min-base F] [--c-min-ratio F]\n"
 "             [--mtp-steps K] [--mtp-depth K] [--mtp-weight F] [--ngram-buckets N] [--patch-size P] [--patch-entropy-thresh F]\n"
+"             [--patch-mode fixed|entropy] [--patch-max-bytes N] [--patch-ctx-scale F]\n"
 "             [--delta-mem] [--delta-rank R] [--delta-beta-init F]\n"
 "             [--logit-softcap F] [--ema-decay F]\n"
 "             [--per-head-curv] [--adaptive-tangent-beta] [--orth-inject]\n"
@@ -2092,6 +2093,36 @@ static void print_2026_scorecard(const WuBuModel *m, double overall_bpc, double 
     printf("* Effective active parameters (8B raw). Live Qwen/Gemma4 CPU reference engine: waefrebeorn/wubuwizard.\n");
 }
 
+static void apply_byte_patch_overrides(WuBuConfig *cfg,
+                                       int has_mode, int mode,
+                                       int has_max, int max_bytes,
+                                       int has_scale, double scale)
+{
+    if (has_mode) {
+        cfg->patch_mode = (uint32_t)mode;
+        if (mode == 1 && cfg->patch_ctx_scale < 1.0f) {
+            cfg->patch_ctx_scale = 4.0f;
+        }
+        if (mode == 1 && cfg->patch_max_bytes == 0u) {
+            cfg->patch_max_bytes = (cfg->patch_size > 1u)
+                ? cfg->patch_size : WUBU_MODEL_MAX_PATCH_SIZE;
+        }
+    }
+    if (has_max) {
+        cfg->patch_max_bytes = (uint32_t)max_bytes;
+        if (cfg->patch_size < (uint32_t)max_bytes) {
+            cfg->patch_size = (uint32_t)max_bytes;
+        }
+    }
+    if (has_scale) {
+        cfg->patch_ctx_scale = (float)scale;
+    }
+    if (cfg->patch_mode == 1u && cfg->patch_max_bytes == 0u) {
+        cfg->patch_max_bytes = (cfg->patch_size > 1u)
+            ? cfg->patch_size : WUBU_MODEL_MAX_PATCH_SIZE;
+    }
+}
+
 int main(int argc, char **argv)
 {
     const char *train_path   = NULL;
@@ -2148,6 +2179,12 @@ int main(int argc, char **argv)
     int    patch_size         = 1;
     bool   has_patch_entropy  = false;
     double patch_entropy_thresh = 0.0;
+    bool   has_patch_mode     = false;
+    int    patch_mode_cli     = 0;
+    bool   has_patch_max_bytes = false;
+    int    patch_max_bytes    = 0;
+    bool   has_patch_ctx_scale = false;
+    double patch_ctx_scale    = 0.0;
     bool   delta_mem          = false;
     bool   has_delta_rank     = false;
     int    delta_rank         = 0;
@@ -2403,6 +2440,31 @@ int main(int argc, char **argv)
             patch_entropy_thresh = atof(argv[++i]);
             if (patch_entropy_thresh < 0.0) patch_entropy_thresh = 0.0;
             has_patch_entropy = true;
+        }
+        else if (strcmp(argv[i], "--patch-mode") == 0 && i + 1 < argc) {
+            const char *mode = argv[++i];
+            if (strcmp(mode, "entropy") == 0) patch_mode_cli = 1;
+            else if (strcmp(mode, "fixed") == 0) patch_mode_cli = 0;
+            else if (strcmp(mode, "1") == 0) patch_mode_cli = 1;
+            else if (strcmp(mode, "0") == 0) patch_mode_cli = 0;
+            else {
+                fprintf(stderr, "ERROR: --patch-mode must be fixed|entropy (got %s)\n", mode);
+                return 2;
+            }
+            has_patch_mode = true;
+        }
+        else if (strcmp(argv[i], "--patch-max-bytes") == 0 && i + 1 < argc) {
+            patch_max_bytes = atoi(argv[++i]);
+            if (patch_max_bytes < 2) patch_max_bytes = 2;
+            if (patch_max_bytes > (int)WUBU_MODEL_MAX_PATCH_SIZE)
+                patch_max_bytes = (int)WUBU_MODEL_MAX_PATCH_SIZE;
+            has_patch_max_bytes = true;
+        }
+        else if (strcmp(argv[i], "--patch-ctx-scale") == 0 && i + 1 < argc) {
+            patch_ctx_scale = atof(argv[++i]);
+            if (!(patch_ctx_scale >= 1.0)) patch_ctx_scale = 1.0;
+            if (patch_ctx_scale > 64.0) patch_ctx_scale = 64.0;
+            has_patch_ctx_scale = true;
         }
         else if (strcmp(argv[i], "--delta-mem") == 0)                    delta_mem    = true;
         else if (strcmp(argv[i], "--omni-vocab") == 0)                   omni_vocab   = true;
@@ -3065,7 +3127,7 @@ int main(int argc, char **argv)
             if (has_yarn_orig_ctx) m.cfg.rope_yarn_orig_ctx = rope_yarn_orig_ctx;
             if (has_delta_state_clip) m.cfg.delta_state_clip = (float)delta_state_clip;
             if (has_doc_reset_byte) m.cfg.doc_reset_byte = doc_reset_byte;
-            if (has_mtp_steps || has_mtp_depth || has_ngram_buckets || has_mtp_weight || has_patch_size || has_patch_entropy || delta_mem || has_delta_rank || has_delta_beta ||
+            if (has_mtp_steps || has_mtp_depth || has_ngram_buckets || has_mtp_weight || has_patch_size || has_patch_entropy || has_patch_mode || has_patch_max_bytes || has_patch_ctx_scale || delta_mem || has_delta_rank || has_delta_beta ||
                 per_head_curv || adaptive_tangent_beta || orth_inject || has_res_init_scale || attn_qk_norm || has_attn_score_softcap ||
                 head_gate || value_res || res_scale || tie_embeddings || has_ffn_act || mtp_tie_head || patch_local_rec ||
                 has_ff || fast_silu || has_ffn_topk || any_wave3_override(&w3)) {
@@ -3079,6 +3141,9 @@ int main(int argc, char **argv)
                 if (has_mtp_weight) ov.mtp_weight = (float)mtp_weight;
                 if (has_patch_size) ov.patch_size = (uint32_t)patch_size;
                 if (has_patch_entropy) ov.patch_entropy_thresh = (float)patch_entropy_thresh;
+                apply_byte_patch_overrides(&ov, has_patch_mode, patch_mode_cli,
+                                           has_patch_max_bytes, patch_max_bytes,
+                                           has_patch_ctx_scale, patch_ctx_scale);
                 if (delta_mem || has_delta_rank || has_delta_beta) ov.delta_mem = 1u;
                 if (has_delta_rank) ov.delta_rank = (uint32_t)delta_rank;
                 if (has_delta_beta) ov.delta_beta_init = (float)delta_beta_init;
@@ -3140,6 +3205,9 @@ int main(int argc, char **argv)
             if (has_mtp_weight) cfg.mtp_weight = (float)mtp_weight;
             if (has_patch_size) cfg.patch_size = (uint32_t)patch_size;
             if (has_patch_entropy) cfg.patch_entropy_thresh = (float)patch_entropy_thresh;
+            apply_byte_patch_overrides(&cfg, has_patch_mode, patch_mode_cli,
+                                       has_patch_max_bytes, patch_max_bytes,
+                                       has_patch_ctx_scale, patch_ctx_scale);
             if (delta_mem || has_delta_rank || has_delta_beta) cfg.delta_mem = 1u;
             if (has_delta_rank) cfg.delta_rank = (uint32_t)delta_rank;
             if (has_delta_beta) cfg.delta_beta_init = (float)delta_beta_init;
@@ -3480,7 +3548,7 @@ int main(int argc, char **argv)
             fprintf(stderr, "ERROR: cannot load checkpoint %s\n", eval_path);
             return 1;
         }
-        if (has_mtp_steps || has_mtp_depth || has_ngram_buckets || has_mtp_weight || has_patch_size || has_patch_entropy || any_wave3_override(&w3)) {
+        if (has_mtp_steps || has_mtp_depth || has_ngram_buckets || has_mtp_weight || has_patch_size || has_patch_entropy || has_patch_mode || has_patch_max_bytes || has_patch_ctx_scale || any_wave3_override(&w3)) {
             WuBuConfig ov = m.cfg;
             if (has_mtp_steps) ov.mtp_steps = (uint32_t)mtp_steps;
             if (has_mtp_depth) {
@@ -3491,6 +3559,9 @@ int main(int argc, char **argv)
             if (has_mtp_weight) ov.mtp_weight = (float)mtp_weight;
             if (has_patch_size) ov.patch_size = (uint32_t)patch_size;
             if (has_patch_entropy) ov.patch_entropy_thresh = (float)patch_entropy_thresh;
+                apply_byte_patch_overrides(&ov, has_patch_mode, patch_mode_cli,
+                                           has_patch_max_bytes, patch_max_bytes,
+                                           has_patch_ctx_scale, patch_ctx_scale);
             apply_wave3_overrides(&ov, &w3);
             wubu_free(&m);
             if (wubu_load_with_config(&m, eval_path, &ov) != 0) {
@@ -3610,7 +3681,7 @@ int main(int argc, char **argv)
             fprintf(stderr, "ERROR: cannot load checkpoint %s\n", load_path);
             return 1;
         }
-        if (has_mtp_steps || has_mtp_depth || has_ngram_buckets || has_mtp_weight || has_patch_size || has_patch_entropy || any_wave3_override(&w3)) {
+        if (has_mtp_steps || has_mtp_depth || has_ngram_buckets || has_mtp_weight || has_patch_size || has_patch_entropy || has_patch_mode || has_patch_max_bytes || has_patch_ctx_scale || any_wave3_override(&w3)) {
             WuBuConfig ov = m.cfg;
             if (has_mtp_steps) ov.mtp_steps = (uint32_t)mtp_steps;
             if (has_mtp_depth) {
@@ -3621,6 +3692,9 @@ int main(int argc, char **argv)
             if (has_mtp_weight) ov.mtp_weight = (float)mtp_weight;
             if (has_patch_size) ov.patch_size = (uint32_t)patch_size;
             if (has_patch_entropy) ov.patch_entropy_thresh = (float)patch_entropy_thresh;
+                apply_byte_patch_overrides(&ov, has_patch_mode, patch_mode_cli,
+                                           has_patch_max_bytes, patch_max_bytes,
+                                           has_patch_ctx_scale, patch_ctx_scale);
             apply_wave3_overrides(&ov, &w3);
             wubu_free(&m);
             if (wubu_load_with_config(&m, load_path, &ov) != 0) {

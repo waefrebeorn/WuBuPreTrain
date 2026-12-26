@@ -65,6 +65,8 @@ typedef struct {
     double entropy_smoothing;
     double entropy_jump_sigma;
     double entropy_jump_min_bits;
+    double entropy_threshold_bits;
+    double entropy_prior_weight;
 
     double code_symbol_ratio;
     double utf8_printable_ratio;
@@ -176,6 +178,22 @@ int    wubu_byte_patch_entropy_monotonic_boundaries(
     const WuBuBytePatchCfg *cfg, const uint32_t *positions, size_t count,
     size_t len, uint32_t *out_positions, size_t capacity, size_t *out_count);
 
+/* BLT-style conditional next-byte entropy: H(byte_t | n-gram context) using a
+ * hashed n-gram context model interpolated with the running unigram prior.
+ * out_entropy (len doubles) receives the causal entropy estimate for each
+ * byte; the estimate at position t uses only bytes [0..t-1]. */
+int    wubu_byte_patch_entropy_conditional_series(
+    const WuBuBytePatchCfg *cfg, const uint8_t *data, size_t len,
+    double *out_entropy);
+
+/* Dynamic entropy patching plan: cut at high-entropy byte boundaries while
+ * merging predictable runs, respecting min/max bytes, UTF-8/code/binary/RGB
+ * boundary policy. This is the live segmentation used by the WuBu model. */
+int    wubu_byte_patch_plan_build_entropy(const WuBuBytePatchCfg *cfg,
+                                          const uint8_t *data, size_t len,
+                                          WuBuByteClass hint,
+                                          WuBuBytePatchPlan *plan);
+
 int wubu_byte_patch_classify(const WuBuBytePatchCfg *cfg,
                              const uint8_t *data, size_t len,
                              WuBuByteClass hint, WuBuByteClass *out_class);
@@ -262,5 +280,35 @@ int wubu_byte_patch_benchmark(const WuBuBytePatchCfg *cfg,
                               const uint8_t *data, size_t len,
                               uint32_t repeats,
                               WuBuBytePatchBenchReport *report);
+
+/*
+ * Double-precision differentiable BLT pipeline used for exact finite-difference
+ * gradient verification:
+ *   local byte encoder (byte embeddings -> Einstein/tangent pooling per patch)
+ *   -> Poincare ball transformer layer (log_c -> linear -> exp_c)
+ *   -> local byte decoder (cross-attention over patch latents -> 256-way CE).
+ *
+ * Parameter layout in the flat array (all doubles):
+ *   [0]                 byte_emb  : vocab * dim
+ *   [+vocab*dim]        enc_w     : dim * dim
+ *   [+dim*dim]          ball_w    : dim * dim
+ *   [+dim*dim]          ball_b    : dim
+ *   [+dim]              dec_w     : vocab * dim
+ *   [+vocab*dim]        dec_b     : vocab
+ * Returns 0 on success and writes the scalar loss and the analytical gradient
+ * (same length as params) when out_grad is non-NULL. */
+typedef struct {
+    uint32_t dim;
+    uint32_t vocab;
+    uint32_t patch_len;
+    double   curvature;
+} WuBuByteBltSpec;
+
+size_t wubu_byte_patch_blt_param_count(const WuBuByteBltSpec *spec);
+int    wubu_byte_patch_blt_loss_grad(const WuBuByteBltSpec *spec,
+                                     const uint8_t *tokens, size_t len,
+                                     const double *params,
+                                     double *out_loss,
+                                     double *out_grad);
 
 #endif /* WUBU_BYTE_PATCH_H */

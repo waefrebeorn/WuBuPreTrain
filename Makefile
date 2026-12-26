@@ -22,6 +22,7 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_kvfs_pager.c \
         src/wubu_rlvr.c \
         src/wubu_kernels.c src/wubu_model.c \
+        src/wubu_byte_patch.c \
         src/wubu_flex_infer.c \
         src/wubu_ball_moe.c \
         src/wubu_bitball.c
@@ -29,7 +30,6 @@ SRCS := src/wubu_plato_key.c \
 TEST_EXTRA_SRCS := src/wubu_ball_moe.c \
                    src/wubu_ball_ssm.c \
                    src/wubu_ball_ttc.c \
-                   src/wubu_byte_patch.c \
   src/wubu_flex_train.c \
   src/wubu_bitball.c \
                    src/wubu_curriculum.c \

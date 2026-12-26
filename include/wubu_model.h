@@ -85,6 +85,9 @@ typedef struct {
     float    mtp_weight;           /* default 0.3f */
     uint32_t patch_size;           /* default 1; 2..16 enables byte-to-patch Poincare nesting */
     float    patch_entropy_thresh; /* default 0.0f; >0 enables dynamic entropy boundary hook */
+    uint32_t patch_mode;           /* 0 = fixed byte patches, 1 = entropy-driven dynamic patches */
+    uint32_t patch_max_bytes;      /* max bytes per dynamic patch (0 = patch_size) */
+    float    patch_ctx_scale;      /* byte-window scale vs ctx_len in entropy mode (<=1 = off) */
     uint32_t delta_mem;         /* 0 = off (default), 1 = enable Gated DeltaNet-2 associative memory */
     uint32_t delta_rank;        /* per-head state rank R (0 = default d_model/n_heads, max 32) */
     float    delta_beta_init;   /* initial write strength in (0,1), default 0.15f */
