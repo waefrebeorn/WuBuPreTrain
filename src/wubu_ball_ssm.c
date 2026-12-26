@@ -693,12 +693,13 @@ static void ssm_exp0_vjp(const WuBuBallSsmCfg *cfg, const double *tangent,
     }
 }
 
-int wubu_ball_ssm_backward(const WuBuBallSsmCfg *cfg,
-                           const WuBuBallSsmParams *params,
-                           const double *x, size_t tokens,
-                           const double *initial_tangent,
-                           const double *target, double *grad_x,
-                           double *grad_initial_tangent, double *loss_out)
+int wubu_ball_ssm_backward_full(const WuBuBallSsmCfg *cfg,
+                                const WuBuBallSsmParams *params,
+                                const double *x, size_t tokens,
+                                const double *initial_tangent,
+                                const double *target, double *grad_x,
+                                double *grad_initial_tangent, double *loss_out,
+                                WuBuBallSsmGrad *grad_params)
 {
     if (!cfg || !params || !x || !target || !grad_x || tokens == 0u ||
         wubu_ball_ssm_cfg_validate(cfg) != 0 ||
@@ -802,6 +803,17 @@ int wubu_ball_ssm_backward(const WuBuBallSsmCfg *cfg,
                 grad_d_pre * params->decay_w[index] +
                 grad_g_pre * params->gate_w[index] +
                 grad_drive * params->in_w[index];
+            if (grad_params) {
+                double x_value = x[token * dim + index];
+                if (grad_params->contraction_w) grad_params->contraction_w[index] += grad_c_pre * x_value;
+                if (grad_params->contraction_b) grad_params->contraction_b[index] += grad_c_pre;
+                if (grad_params->decay_w) grad_params->decay_w[index] += grad_d_pre * x_value;
+                if (grad_params->decay_b) grad_params->decay_b[index] += grad_d_pre;
+                if (grad_params->gate_w) grad_params->gate_w[index] += grad_g_pre * x_value;
+                if (grad_params->gate_b) grad_params->gate_b[index] += grad_g_pre;
+                if (grad_params->in_w) grad_params->in_w[index] += grad_drive * x_value;
+                if (grad_params->in_b) grad_params->in_b[index] += grad_drive;
+            }
             grad_previous[index] = a[index] * downstream;
         }
         memcpy(grad_h, grad_previous, dim * sizeof(double));
@@ -816,6 +828,18 @@ int wubu_ball_ssm_backward(const WuBuBallSsmCfg *cfg,
     free(a); free(u); free(contraction); free(decay); free(gate);
     free(scaled); free(ball); free(grad_scaled);
     return status;
+}
+
+int wubu_ball_ssm_backward(const WuBuBallSsmCfg *cfg,
+                           const WuBuBallSsmParams *params,
+                           const double *x, size_t tokens,
+                           const double *initial_tangent,
+                           const double *target, double *grad_x,
+                           double *grad_initial_tangent, double *loss_out)
+{
+    return wubu_ball_ssm_backward_full(cfg, params, x, tokens, initial_tangent,
+                                       target, grad_x, grad_initial_tangent,
+                                       loss_out, NULL);
 }
 
 static int ssm_objective(const WuBuBallSsmCfg *cfg,

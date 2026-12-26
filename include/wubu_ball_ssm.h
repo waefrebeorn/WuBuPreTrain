@@ -68,6 +68,17 @@ typedef struct {
 } WuBuBallSsmParamSet;
 
 typedef struct {
+    double *contraction_w;
+    double *contraction_b;
+    double *decay_w;
+    double *decay_b;
+    double *gate_w;
+    double *gate_b;
+    double *in_w;
+    double *in_b;
+} WuBuBallSsmGrad;
+
+typedef struct {
     uint32_t dim;
     double  *tangent;             /* [dim], recurrent tangent state */
     double   norm;                /* last tangent norm */
@@ -144,6 +155,18 @@ int wubu_ball_ssm_backward(const WuBuBallSsmCfg *cfg,
                            const double *initial_tangent,
                            const double *target, double *grad_x,
                            double *grad_initial_tangent, double *loss_out);
+
+/* Full reverse-mode pass that additionally accumulates gradients for the
+ * contraction/decay/gate/input affine tensors.  grad_params may be NULL to
+ * reproduce wubu_ball_ssm_backward exactly.  Each gradient array is
+ * accumulated (not overwritten) and is length cfg->dim. */
+int wubu_ball_ssm_backward_full(const WuBuBallSsmCfg *cfg,
+                                const WuBuBallSsmParams *params,
+                                const double *x, size_t tokens,
+                                const double *initial_tangent,
+                                const double *target, double *grad_x,
+                                double *grad_initial_tangent, double *loss_out,
+                                WuBuBallSsmGrad *grad_params);
 int wubu_ball_ssm_central_fd_grad(const WuBuBallSsmCfg *cfg,
                                   const WuBuBallSsmParams *params,
                                   const double *x, size_t tokens,

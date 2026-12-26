@@ -3,11 +3,13 @@
  * hyperbolic state-space and hybrid recurrent-attention module.
  */
 #include "wubu_ball_ssm.h"
+#include "wubu_model.h"
 
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 /* Throughput is only meaningful in an optimized build: ASan/UBSan runs are
  * intentionally slow, so the 1M tok/s gate is compiled out there. */
@@ -678,6 +680,81 @@ static void test_central_fd_gradient(void)
     wubu_ball_ssm_params_free(&set);
 }
 
+static double eval_ssm_loss(const WuBuBallSsmCfg *cfg,
+                            const WuBuBallSsmParams *params,
+                            const double *x, size_t tokens,
+                            const double *initial, const double *target)
+{
+    double *grad_x = (double *)calloc(tokens * (size_t)cfg->dim, sizeof(double));
+    if (!grad_x) return NAN;
+    double loss = NAN;
+    if (wubu_ball_ssm_backward_full(cfg, params, x, tokens, initial, target,
+                                    grad_x, NULL, &loss, NULL) != 0) {
+        loss = NAN;
+    }
+    free(grad_x);
+    return loss;
+}
+
+static void test_param_fd_gradient(void)
+{
+    printf("[Test 16b] analytic versus central FD parameter gradient\n");
+    const uint32_t dim = 3u;
+    WuBuBallSsmCfg cfg = make_cfg(dim);
+    const size_t tokens = 4u;
+    double x[12], target[12];
+    fill_input(x, tokens, dim, 0.25);
+    fill_input(target, tokens, dim, 0.85);
+    for (size_t index = 0; index < tokens * dim; index++) target[index] *= 0.25;
+    double initial[3] = {0.04, -0.01, 0.02};
+    WuBuBallSsmParamSet set;
+    CHECK(wubu_ball_ssm_params_init(&cfg, &set, 23u) == 0,
+          "parameter init succeeds");
+    WuBuBallSsmParams params = wubu_ball_ssm_params_view(&set);
+
+    double *g[8];
+    for (int k = 0; k < 8; k++) g[k] = (double *)calloc(dim, sizeof(double));
+    WuBuBallSsmGrad grads;
+    grads.contraction_w = g[0];
+    grads.contraction_b = g[1];
+    grads.decay_w = g[2];
+    grads.decay_b = g[3];
+    grads.gate_w = g[4];
+    grads.gate_b = g[5];
+    grads.in_w = g[6];
+    grads.in_b = g[7];
+    double *grad_x = (double *)calloc(tokens * dim, sizeof(double));
+    double loss = 0.0;
+    int rc = wubu_ball_ssm_backward_full(&cfg, &params, x, tokens, initial, target,
+                                         grad_x, NULL, &loss, &grads);
+    CHECK(rc == 0, "backward_full succeeds");
+
+    double *arrays[8] = { set.contraction_w, set.contraction_b,
+                          set.decay_w, set.decay_b,
+                          set.gate_w, set.gate_b,
+                          set.in_w, set.in_b };
+    const double eps = 1e-6;
+    const size_t idx = 1u;
+    double max_error = 0.0;
+    for (int k = 0; k < 8; k++) {
+        double saved = arrays[k][idx];
+        arrays[k][idx] = saved + eps;
+        double loss_plus = eval_ssm_loss(&cfg, &params, x, tokens, initial, target);
+        arrays[k][idx] = saved - eps;
+        double loss_minus = eval_ssm_loss(&cfg, &params, x, tokens, initial, target);
+        arrays[k][idx] = saved;
+        double numeric = (loss_plus - loss_minus) / (2.0 * eps);
+        double error = fabs(numeric - g[k][idx]);
+        if (error > max_error) max_error = error;
+    }
+    CHECK(max_error < 1e-5, "parameter FD max err=%.3e", max_error);
+    printf("METRIC ssm_param_fd_max_abs=%.12g\n", max_error);
+
+    for (int k = 0; k < 8; k++) free(g[k]);
+    free(grad_x);
+    wubu_ball_ssm_params_free(&set);
+}
+
 static void test_tangent_clipping(void)
 {
     printf("[Test 17] tangent state norm clipping\n");
@@ -1226,6 +1303,136 @@ static void test_seeded_params_and_benchmark(void)
     wubu_ball_ssm_params_free(&other);
 }
 
+static double hybrid_now_seconds(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
+}
+
+static WuBuConfig hybrid_model_cfg(uint32_t n_layers, uint32_t ctx_len, uint32_t ssm_mask)
+{
+    WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
+    cfg.n_layers = n_layers;
+    cfg.ctx_len = ctx_len;
+    cfg.ssm_mask = ssm_mask;
+    return cfg;
+}
+
+static void hybrid_fill_tokens(uint8_t *tokens, size_t count)
+{
+    for (size_t i = 0; i < count; i++)
+        tokens[i] = (uint8_t)(33u + (i * 37u + 11u) % 90u);
+}
+
+static void test_hybrid_model_forward_backward(void)
+{
+    printf("[Test 38] hybrid Ball-SSM model forward + backward + FD gradient\n");
+    WuBuConfig cfg = hybrid_model_cfg(4u, 16u, 7u); /* 3:1 SSM:attention (layers 0,1,2 SSM) */
+    WuBuModel m;
+    CHECK(wubu_init(&m, &cfg, 4242u) == 0, "hybrid model init");
+    uint8_t tokens[12];
+    hybrid_fill_tokens(tokens, sizeof(tokens));
+    double *grad = (double *)calloc(m.n_params, sizeof(double));
+    double max_bn2 = 0.0;
+    double loss = wubu_seq_forward_backward(&m, tokens, sizeof(tokens) - 1u, grad, &max_bn2);
+    CHECK(isfinite(loss), "hybrid forward loss finite=%.6f", loss);
+    CHECK(max_bn2 < 0.80, "hybrid max_bn2=%.4f < 0.80", max_bn2);
+
+    size_t ssm_idx = m.off_layers + m.lo_ssm_in_w + 1u;
+    CHECK(isfinite(grad[ssm_idx]) && fabs(grad[ssm_idx]) > 1e-12,
+          "SSM input-weight gradient nonzero=%.6e", grad[ssm_idx]);
+
+    double eps = 1e-2;
+    double saved = (double)m.params[ssm_idx];
+    m.params[ssm_idx] = (float)(saved + eps);
+    double loss_plus = wubu_seq_forward_backward(&m, tokens, sizeof(tokens) - 1u, NULL, NULL);
+    m.params[ssm_idx] = (float)(saved - eps);
+    double loss_minus = wubu_seq_forward_backward(&m, tokens, sizeof(tokens) - 1u, NULL, NULL);
+    m.params[ssm_idx] = (float)saved;
+    double numeric = (loss_plus - loss_minus) / (2.0 * eps);
+    double fd_err = fabs(numeric - grad[ssm_idx]);
+    printf("METRIC hybrid_ssm_model_fd_max_abs=%.6e\n", fd_err);
+    CHECK(fd_err < 1e-5, "hybrid model FD err=%.6e < 1e-5", fd_err);
+
+    free(grad);
+    wubu_free(&m);
+}
+
+static void test_hybrid_model_save_reload(void)
+{
+    printf("[Test 39] hybrid Ball-SSM .wubu save/reload parity\n");
+    WuBuConfig cfg = hybrid_model_cfg(4u, 16u, 7u);
+    WuBuModel m;
+    CHECK(wubu_init(&m, &cfg, 777u) == 0, "hybrid save/reload init");
+    uint8_t tokens[12];
+    hybrid_fill_tokens(tokens, sizeof(tokens));
+    double bn2_a = 0.0, bn2_b = 0.0;
+    double loss_a = wubu_seq_forward_backward(&m, tokens, sizeof(tokens) - 1u, NULL, &bn2_a);
+    const char *path = "/tmp/test_ball_ssm_hybrid.wubu";
+    CHECK(wubu_save(&m, path, true) == 0, "hybrid .wubu save");
+    WuBuModel loaded;
+    CHECK(wubu_load(&loaded, path) == 0, "hybrid .wubu load");
+    CHECK(loaded.cfg.ssm_mask == cfg.ssm_mask, "ssm_mask round-trips");
+    double loss_b = wubu_seq_forward_backward(&loaded, tokens, sizeof(tokens) - 1u, NULL, &bn2_b);
+    CHECK(fabs(loss_a - loss_b) < 1e-6, "save/reload loss parity |delta|=%.3e < 1e-6",
+          fabs(loss_a - loss_b));
+    CHECK(fabs(bn2_a - bn2_b) < 1e-6, "save/reload max_bn2 parity |delta|=%.3e",
+          fabs(bn2_a - bn2_b));
+    remove(path);
+    wubu_free(&m);
+    wubu_free(&loaded);
+}
+
+static void test_hybrid_model_training_drop(void)
+{
+    printf("[Test 40] hybrid Ball-SSM training reduces loss\n");
+    WuBuConfig cfg = hybrid_model_cfg(4u, 16u, 7u);
+    WuBuModel m;
+    CHECK(wubu_init(&m, &cfg, 5u) == 0, "hybrid training init");
+    const char *corpus = "wubu ball hyperbolic state space layer mixes with global attention. ";
+    uint8_t data[256];
+    size_t clen = strlen(corpus);
+    for (size_t i = 0; i < sizeof(data); i++) data[i] = (uint8_t)corpus[i % clen];
+    double loss_before = wubu_seq_forward_backward(&m, data, 32u, NULL, NULL);
+    WuBuTrainConfig tc;
+    memset(&tc, 0, sizeof(tc));
+    tc.steps = 8; tc.batch_size = 2; tc.num_workers = 1;
+    tc.lr_max = 3e-3; tc.lr_min = 3e-4; tc.weight_decay = 0.01;
+    tc.grad_clip = 1.0; tc.hclip_riem = 2.0; tc.eval_every = 100; tc.eval_batches = 2;
+    tc.seed = 42ULL; tc.opt_type = WUBU_OPT_ADAMW;
+    tc.lr_schedule = WUBU_LR_COSINE;
+    WuBuTrainStats st;
+    int rc = wubu_train(&m, data, sizeof(data), data, sizeof(data), &tc, &st);
+    CHECK(rc == 0, "hybrid training run completes");
+    CHECK(isfinite(st.final_train_loss) && st.final_train_loss < loss_before,
+          "hybrid training reduces loss (%.4f -> %.4f)", loss_before, st.final_train_loss);
+    wubu_free(&m);
+}
+
+static void test_hybrid_model_linear_scaling(void)
+{
+    printf("[Test 41] Ball-SSM layers scale linearly O(N) with context length\n");
+    WuBuConfig cfg = hybrid_model_cfg(2u, 256u, 3u); /* all layers Ball-SSM */
+    WuBuModel m;
+    CHECK(wubu_init(&m, &cfg, 909u) == 0, "hybrid scaling init");
+    uint8_t tokens[260];
+    hybrid_fill_tokens(tokens, sizeof(tokens));
+    double t0 = hybrid_now_seconds();
+    double loss_small = wubu_seq_forward_backward(&m, tokens, 64u, NULL, NULL);
+    double t1 = hybrid_now_seconds();
+    double loss_big = wubu_seq_forward_backward(&m, tokens, 256u, NULL, NULL);
+    double t2 = hybrid_now_seconds();
+    double small = t1 - t0;
+    double big = t2 - t1;
+    double ratio = (small > 1e-9) ? (big / small) : 0.0;
+    printf("METRIC ball_ssm_scaling_t64=%.6f ball_ssm_scaling_t256=%.6f ratio=%.3f\n",
+           small, big, ratio);
+    CHECK(isfinite(loss_small) && isfinite(loss_big), "scaling losses finite");
+    CHECK(ratio < 8.0, "O(N) scaling ratio=%.3f < 8.0 for 4x tokens", ratio);
+    wubu_free(&m);
+}
+
 int main(void)
 {
     test_geometry_exp0();
@@ -1244,6 +1451,7 @@ int main(void)
     test_recurrent_parallel_parity();
     test_analytic_backward();
     test_central_fd_gradient();
+    test_param_fd_gradient();
     test_tangent_clipping();
     test_streaming_memory();
     test_streaming_equivalence();
@@ -1265,6 +1473,10 @@ int main(void)
     test_seeded_params_and_benchmark();
     test_long_horizon_scan_parity();
     test_long_range_recall();
+    test_hybrid_model_forward_backward();
+    test_hybrid_model_save_reload();
+    test_hybrid_model_training_drop();
+    test_hybrid_model_linear_scaling();
     printf("RESULT pass=%d fail=%d total=%d\n",
            g_pass, g_fail, g_pass + g_fail);
     return g_fail == 0 ? 0 : 1;

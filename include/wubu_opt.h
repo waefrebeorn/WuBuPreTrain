@@ -30,7 +30,8 @@ typedef enum {
 
 typedef enum {
     WUBU_OPT_ADAMW = 0,
-    WUBU_OPT_MUON  = 1
+    WUBU_OPT_MUON  = 1,
+    WUBU_OPT_RIEMANN_MUON = 2
 } WuBuOptType;
 
 /* Holographic gradient cell: exact value = q * 2*pi + r, r in (-pi, pi] */

@@ -3,6 +3,7 @@
  * Pure C11.  Builds with -O2 -Wall -Wextra -Werror and ASan+UBSan+LSan.
  */
 #include "wubu_riemann_opt.h"
+#include "wubu_model.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -886,6 +887,93 @@ static void test_telemetry_and_stability(void)
     wubu_riem_adam_destroy(&st);
 }
 
+static void test_muon_retraction(void)
+{
+    const size_t rows = 6u, cols = 5u;
+    const size_t n = rows * cols;
+    const double c = 0.05;
+    double X[30], G[30];
+    WuBuRiemMuonCfg cfg;
+    wubu_riem_muon_cfg_default(&cfg);
+    cfg.beta1 = 0.95;
+    cfg.ball_margin = 1e-4;
+    WuBuRiemMuon st;
+    CHECK(wubu_riem_muon_init(&st, &cfg, rows, cols) == 0,
+          "riemann muon init");
+
+    const double radius = 1.0 / sqrt(c);
+    for (size_t i = 0; i < n; i++) {
+        X[i] = 0.95 * radius / sqrt((double)n);
+        G[i] = 0.0;
+    }
+    int ok = 1;
+    double max_bn2 = 0.0;
+    for (int step = 0; step < 80; step++) {
+        for (size_t i = 0; i < n; i++) {
+            G[i] = sin(0.7 * (double)(step + 1) + 0.3 * (double)(i + 1));
+        }
+        if (wubu_riem_muon_step(&st, c, X, G, 0.5) != 0) { ok = 0; break; }
+        double bn2 = c * vnorm2(X, n);
+        if (bn2 > max_bn2) max_bn2 = bn2;
+        if (!(bn2 < 1.0)) ok = 0;
+    }
+    CHECK(ok, "riemann muon stays inside the weight ball");
+    CHECK(max_bn2 < 0.9999, "retraction keeps max_bn2 < 0.9999 (interior)");
+    printf("[metric] riemann_muon_retraction_max_bn2=%.6f\n", max_bn2);
+    wubu_riem_muon_destroy(&st);
+}
+
+static void test_model_riemann_muon_training(void)
+{
+    WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
+    cfg.ctx_len = 16u;
+    cfg.opt_type = WUBU_OPT_RIEMANN_MUON;
+    WuBuModel m;
+    CHECK(wubu_init(&m, &cfg, 1234u) == 0, "riemann-muon model init");
+    const char *corpus = "wubu ball hyperbolic manifold tangent curvature optimization. ";
+    uint8_t data[256];
+    size_t clen = strlen(corpus);
+    for (size_t i = 0; i < sizeof(data); i++) data[i] = (uint8_t)corpus[i % clen];
+    double loss_before = wubu_seq_forward_backward(&m, data, 32u, NULL, NULL);
+
+    WuBuTrainConfig tc;
+    memset(&tc, 0, sizeof(tc));
+    tc.steps = 24; tc.batch_size = 4; tc.num_workers = 1;
+    tc.lr_max = 3e-3; tc.lr_min = 3e-4; tc.weight_decay = 0.01;
+    tc.grad_clip = 1.0; tc.hclip_riem = 2.0; tc.eval_every = 100; tc.eval_batches = 4;
+    tc.seed = 42ULL; tc.opt_type = WUBU_OPT_RIEMANN_MUON;
+    tc.muon_lr = 0.02; tc.muon_beta = 0.95;
+    tc.ns_steps = 5; tc.ns_a = 3.4445; tc.ns_b = -4.7750; tc.ns_c = 2.0315;
+    tc.lr_schedule = WUBU_LR_COSINE;
+    WuBuTrainStats st;
+    CHECK(wubu_train(&m, data, sizeof(data), data, sizeof(data), &tc, &st) == 0,
+          "riemann-muon training completes");
+    CHECK(isfinite(st.final_train_loss) && st.final_train_loss < loss_before,
+          "riemann-muon reduces loss");
+    CHECK(st.max_ball_norm2 < 0.80, "riemann-muon max_bn2 < 0.80");
+    printf("[metric] riemann_muon_train_loss=%.6f->%.6f max_bn2=%.6f\n",
+           loss_before, st.final_train_loss, st.max_ball_norm2);
+    CHECK(m.opt_muon != NULL, "riemann-muon momentum buffer allocated");
+
+    const char *path = "/tmp/test_riemann_muon_state.wubu";
+    CHECK(wubu_save(&m, path, true) == 0, "riemann-muon save with optimizer state");
+    WuBuModel loaded;
+    CHECK(wubu_load(&loaded, path) == 0, "riemann-muon load with optimizer state");
+    CHECK(loaded.cfg.opt_type == WUBU_OPT_RIEMANN_MUON && loaded.opt_muon != NULL,
+          "optimizer type and state survive reload");
+    size_t off = m.off_layers + m.lo_w_in;
+    CHECK(memcmp(m.opt_muon + off, loaded.opt_muon + off,
+                 m.cfg.d_model * m.cfg.d_model * sizeof(float)) == 0,
+          "opt.muon w_in round-trips bit-exactly");
+    double l1 = wubu_seq_forward_backward(&m, data, 32u, NULL, NULL);
+    double l2 = wubu_seq_forward_backward(&loaded, data, 32u, NULL, NULL);
+    CHECK(fabs(l1 - l2) < 1e-6, "save/reload loss parity < 1e-6");
+    printf("[metric] riemann_muon_reload_parity=%.3e\n", fabs(l1 - l2));
+    remove(path);
+    wubu_free(&m);
+    wubu_free(&loaded);
+}
+
 int main(void)
 {
     test_geometry();
@@ -903,6 +991,8 @@ int main(void)
     test_grad_clip();
     test_line_search_and_fd();
     test_telemetry_and_stability();
+    test_muon_retraction();
+    test_model_riemann_muon_training();
 
     printf("[summary] pass=%d fail=%d total=%d\n", g_pass, g_fail, g_pass + g_fail);
     return (g_fail == 0) ? 0 : 1;

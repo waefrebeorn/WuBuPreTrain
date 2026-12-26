@@ -53,7 +53,56 @@ typedef struct {
     double         rope_base;
     bool           has_rope_scale;
     double         rope_scale;
+    bool           has_ssm_mask;
+    uint32_t       ssm_mask;
+    bool           has_ssm_curvature;
+    double         ssm_curvature;
+    bool           has_muon_curv;
+    double         muon_curv;
+    const char    *ssm_layers_spec;
 } WuBuCliTrainOverrides;
+
+/* Parse --ssm-layers <mask|ratio>:
+ *   "3:1"       -> 3 linear-time Ball-SSM layers then 1 global Ball-Attention layer
+ *   "0,1,2"     -> explicit layer indices selected as Ball-SSM
+ *   "0b1010"/"0x5"/"10" -> raw bitmask (bit l = 1 -> layer l is Ball-SSM)
+ */
+static uint32_t wubu_parse_ssm_layers(const char *spec, uint32_t n_layers)
+{
+    if (!spec || !*spec || n_layers == 0u) return 0u;
+    uint32_t mask = 0u;
+    const char *colon = strchr(spec, ':');
+    if (colon) {
+        unsigned long ssm_n = strtoul(spec, NULL, 10);
+        unsigned long attn_n = strtoul(colon + 1, NULL, 10);
+        if (ssm_n == 0ul && attn_n == 0ul) return 0u;
+        if (ssm_n == 0ul) ssm_n = 1ul;
+        if (attn_n == 0ul) attn_n = 1ul;
+        uint32_t block = (uint32_t)(ssm_n + attn_n);
+        for (uint32_t i = 0; i < n_layers && i < 32u; i++) {
+            if ((i % block) < ssm_n) mask |= (1u << i);
+        }
+        return mask;
+    }
+    if (strchr(spec, ',') != NULL) {
+        const char *p = spec;
+        while (*p) {
+            while (*p == ',' || *p == ' ' || *p == '\t') p++;
+            if (!*p) break;
+            char *end = NULL;
+            unsigned long idx = strtoul(p, &end, 10);
+            if (end == p) { p++; continue; }
+            if (idx < n_layers && idx < 32u) mask |= (1u << idx);
+            p = end;
+        }
+        return mask;
+    }
+    if (spec[0] == '0' && (spec[1] == 'b' || spec[1] == 'B'))
+        return (uint32_t)strtoul(spec + 2, NULL, 2);
+    if (spec[0] == '0' && (spec[1] == 'x' || spec[1] == 'X'))
+        return (uint32_t)strtoul(spec + 2, NULL, 16);
+    return (uint32_t)strtoul(spec, NULL, 10);
+}
 
 static void apply_pretrain_overrides(WuBuConfig *cfg, const WuBuCliTrainOverrides *o)
 {
@@ -66,6 +115,10 @@ static void apply_pretrain_overrides(WuBuConfig *cfg, const WuBuCliTrainOverride
     if (o->has_wsd_decay_frac)   cfg->decay_frac     = (float)o->wsd_decay_frac;
     if (o->has_rope_base)        cfg->rope_base      = (float)o->rope_base;
     if (o->has_rope_scale)       cfg->ctx_scale      = (float)o->rope_scale;
+    if (o->has_ssm_mask)         cfg->ssm_mask       = o->ssm_mask;
+    if (o->has_ssm_curvature)    cfg->ssm_curvature  = (float)o->ssm_curvature;
+    if (o->has_muon_curv)        cfg->muon_curv      = (float)o->muon_curv;
+    if (o->ssm_layers_spec)      cfg->ssm_mask       = wubu_parse_ssm_layers(o->ssm_layers_spec, cfg->n_layers);
 }
 
 static bool build_dist_peers(char *buf, size_t cap, const char *host, int port, int world)
@@ -2156,7 +2209,8 @@ static void print_usage(const char *prog)
            "             [--infer-mode diffusion --canvas-rows R --canvas-cols C --diffusion-steps K]\n"
            "             [--canvas-mask <pattern>]  ('#' mask, '.' keep, others fixed)\n"
            "             [--attn-temp T] [--attn-tangent-beta B] [--attn-nest-decay R]\n"
-           "             [--z-loss F] [--opt adamw|muon] [--muon-lr F] [--muon-mom F]\n"
+           "             [--z-loss F] [--opt adamw|muon|riemann-muon] [--muon-lr F] [--muon-mom F]\n"
+           "             [--muon-curv C] [--ssm-layers <mask|ratio>] [--ssm-curvature C]\n"
            "             [--muon-ns-steps N] [--muon-mom-warmup N] [--muon-rms-match] [--mup-base-width D]\n"
            "             [--zclip-z Z] [--zclip-ema A] [--curv-lr-scale F]\n"
            "             [--grad-accum N] [--schedule cosine|wsd|1sqrt] [--wsd-decay-frac F]\n"
@@ -2749,8 +2803,22 @@ int main(int argc, char **argv)
         }
         else if (strcmp(argv[i], "--opt") == 0 && i + 1 < argc) {
             const char *v = argv[++i];
-            pretrain_ov.opt_type = (strcmp(v, "muon") == 0) ? WUBU_OPT_MUON : WUBU_OPT_ADAMW;
+            if (strcmp(v, "muon") == 0) pretrain_ov.opt_type = WUBU_OPT_MUON;
+            else if (strcmp(v, "riemann-muon") == 0 || strcmp(v, "riemann_muon") == 0)
+                pretrain_ov.opt_type = WUBU_OPT_RIEMANN_MUON;
+            else pretrain_ov.opt_type = WUBU_OPT_ADAMW;
             pretrain_ov.has_opt_type = true;
+        }
+        else if (strcmp(argv[i], "--muon-curv") == 0 && i + 1 < argc) {
+            pretrain_ov.muon_curv = atof(argv[++i]);
+            pretrain_ov.has_muon_curv = true;
+        }
+        else if (strcmp(argv[i], "--ssm-layers") == 0 && i + 1 < argc) {
+            pretrain_ov.ssm_layers_spec = argv[++i];
+        }
+        else if (strcmp(argv[i], "--ssm-curvature") == 0 && i + 1 < argc) {
+            pretrain_ov.ssm_curvature = atof(argv[++i]);
+            pretrain_ov.has_ssm_curvature = true;
         }
         else if (strcmp(argv[i], "--muon-lr") == 0 && i + 1 < argc) {
             pretrain_ov.muon_lr = atof(argv[++i]);
