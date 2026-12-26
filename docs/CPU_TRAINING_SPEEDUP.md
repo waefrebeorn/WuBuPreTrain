@@ -114,3 +114,41 @@ All gates pass in this worktree:
 - `make -j4 test` — 1450/1450 checks across all suites
 - `make -j4 san` — ASan + UBSan + LSan clean
 - `STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh` — 21/21 gates
+
+## Large-model throughput scaling gate (D16)
+
+Deterministic in-suite benchmark (`tests/test_kernels.c`, section 12) built from
+two parameter-counted model configs, trained on a fixed 2048-byte corpus with
+batch 4 (256 tok/step) for 2 steps per worker count:
+
+| Model | Parameters | Config | 1 worker | 4 workers | 4/1 scaling |
+|---|---:|---|---:|---:|---:|
+| 1.2M | 1,253,768 | L=8, d=128, H=16, ff=256, ctx=64 | 599.7 tok/s | 816.5 tok/s | **1.36x** |
+| 8M | 7,823,884 | L=12, d=256, H=8, ff=576, ctx=64 | 111.2 tok/s | 163.6 tok/s | **1.47x** |
+
+Both configs verify positive scaling (4-worker throughput above 1-worker) with
+no regression under contention; the test asserts `4-worker >= 1.05x 1-worker`.
+The per-run values vary with box load, so the gate checks the scaling ratio
+with a bounded margin rather than absolute tok/s.
+
+## Hot-path SIMD RMSNorm / softmax micro-benchmark (D18)
+
+`src/wubu_model.c` now calls the runtime-dispatched `wubu_krmsnorm_f32_rrms`
+for every RMSNorm forward (including the unit-norm loop path) and the fused
+`wubu_kmax_f32` + `wubu_kexp_sum_f32` softmax kernels for the cross-entropy hot
+path, replacing the scalar `expf` transcendental loop in the default `-O2`
+build. The exp-sum kernel uses double-precision lanes so the analytic
+softmax gradient stays consistent with the finite-difference probes.
+
+`tests/test_kernels.c` section 11 measures min-of-10 scalar vs dispatched
+timings on a 65536-element row with max-abs parity `< 1e-5` against an `exp()`
+double oracle:
+
+| Kernel | scalar (us) | avx2_fma | avx512f_fma |
+|---|---:|---:|---:|
+| `wubu_krmsnorm_f32` | 91.37 | 22.33 (4.09x) | 15.39 (5.94x) |
+| `wubu_kfused_softmax_f32` | 468.96 | 206.09 (2.28x) | 109.91 (4.27x) |
+
+The gate asserts a measured speedup (`>= 1.5x`) for every supported SIMD ISA
+and `max_abs_diff < 1e-5` numeric parity against the scalar reference.
+

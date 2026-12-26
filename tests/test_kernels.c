@@ -10,6 +10,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "wubu_kernels.h"
+#include "wubu_model.h"
 
 #include <float.h>
 #include <math.h>
@@ -134,6 +135,8 @@ static void test_fast_gemm(void);
 static void test_activations(void);
 static void test_fast_math(void);
 static void test_benchmarks(void);
+static void test_softmax_microbench(void);
+static void test_scaling_throughput_gate(void);
 
 static void test_dispatch_and_primitives(void)
 {
@@ -1522,6 +1525,218 @@ static void test_benchmarks(void)
     wubu_kernel_set_forced_isa(orig);
 }
 
+static void softmax_ref_scalar(const float *x, float *out, size_t n, double *lse_out)
+{
+    double mx = -1e300;
+    for (size_t i = 0; i < n; i++) {
+        double v = (double)x[i];
+        if (v > mx) mx = v;
+    }
+    double sum = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        double e = exp((double)x[i] - mx);
+        out[i] = (float)e;
+        sum += e;
+    }
+    for (size_t i = 0; i < n; i++) out[i] = (float)((double)out[i] / sum);
+    if (lse_out) *lse_out = mx + log(sum);
+}
+
+static void test_softmax_microbench(void)
+{
+    printf("\n=== 11. Fused SIMD RMSNorm / softmax micro-benchmark (W2500-2531/2535) ===\n");
+    WuBuKernelIsa orig = wubu_kernel_forced_isa();
+    WuBuKernelIsa targets[3];
+    int n_targets = 0;
+    collect_targets(targets, &n_targets);
+
+    const size_t n = 1u << 16;
+    const float eps = 1e-5f;
+    Rng rng = {0x9e3779b97f4a7c15ULL};
+    float *x = (float *)calloc(n, sizeof(float));
+    float *w = (float *)calloc(n, sizeof(float));
+    float *out = (float *)calloc(n, sizeof(float));
+    float *ref_rms = (float *)calloc(n, sizeof(float));
+    float *ref_sm = (float *)calloc(n, sizeof(float));
+    CHECK(x && w && out && ref_rms && ref_sm, "alloc softmax microbench buffers");
+    if (!x || !w || !out || !ref_rms || !ref_sm) {
+        free(x); free(w); free(out); free(ref_rms); free(ref_sm);
+        wubu_kernel_set_forced_isa(orig);
+        return;
+    }
+
+    fill_random(&rng, x, n, -4.0f, 4.0f);
+    fill_random(&rng, w, n, 0.5f, 1.5f);
+
+    double sumsq = 0.0;
+    for (size_t i = 0; i < n; i++) sumsq += (double)x[i] * (double)x[i];
+    double inv_rms = 1.0 / sqrt(sumsq / (double)n + (double)eps);
+    for (size_t i = 0; i < n; i++)
+        ref_rms[i] = (float)((double)x[i] * inv_rms * (double)w[i]);
+
+    double lse_ref = 0.0;
+    softmax_ref_scalar(x, ref_sm, n, &lse_ref);
+
+    for (int ti = 0; ti < n_targets; ti++) {
+        const char *name = wubu_kernel_isa_name(targets[ti]);
+        wubu_kernel_set_forced_isa(targets[ti]);
+        wubu_krmsnorm_f32(x, w, out, n, eps);
+        float rms_err = max_abs_diff(out, ref_rms, n);
+        CHECK(rms_err < 1e-5f, "rmsnorm microbench parity %s err=%g",
+              name, (double)rms_err);
+        double lse = wubu_kfused_softmax_f32(x, out, n);
+        float sm_err = max_abs_diff(out, ref_sm, n);
+        CHECK(sm_err < 1e-5f, "softmax microbench parity %s err=%g",
+              name, (double)sm_err);
+        CHECK(fabs(lse - lse_ref) < 1e-4, "softmax microbench LSE parity %s err=%g",
+              name, fabs(lse - lse_ref));
+    }
+
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_UNDEFINED__)
+    {
+        const int reps = 10;
+        double rms_t[3], sm_t[3];
+        for (int ti = 0; ti < n_targets; ti++) {
+            wubu_kernel_set_forced_isa(targets[ti]);
+            double best = 1e30;
+            for (int r = 0; r < reps; r++) {
+                double t0 = now_seconds();
+                wubu_krmsnorm_f32(x, w, out, n, eps);
+                double dt = now_seconds() - t0;
+                if (dt < best) best = dt;
+                g_bench_sink += (double)out[0];
+            }
+            rms_t[ti] = best;
+            best = 1e30;
+            for (int r = 0; r < reps; r++) {
+                double t0 = now_seconds();
+                g_bench_sink += wubu_kfused_softmax_f32(x, out, n);
+                double dt = now_seconds() - t0;
+                if (dt < best) best = dt;
+            }
+            sm_t[ti] = best;
+        }
+        printf("%-14s %10s", "kernel", "scalar_us");
+        for (int ti = 1; ti < n_targets; ti++)
+            printf("  %10s(x)", wubu_kernel_isa_name(targets[ti]));
+        printf("\n");
+        printf("%-14s %10.2f", "rmsnorm", rms_t[0] * 1e6);
+        for (int ti = 1; ti < n_targets; ti++)
+            printf("  %10.2f(%5.2fx)", rms_t[ti] * 1e6, rms_t[0] / rms_t[ti]);
+        printf("\n");
+        printf("%-14s %10.2f", "softmax", sm_t[0] * 1e6);
+        for (int ti = 1; ti < n_targets; ti++)
+            printf("  %10.2f(%5.2fx)", sm_t[ti] * 1e6, sm_t[0] / sm_t[ti]);
+        printf("\n");
+        for (int ti = 1; ti < n_targets; ti++) {
+            const char *name = wubu_kernel_isa_name(targets[ti]);
+            double rms_x = rms_t[0] / rms_t[ti];
+            double sm_x = sm_t[0] / sm_t[ti];
+            CHECK(rms_x >= 1.5, "rmsnorm %s speedup %.2fx >= 1.5x", name, rms_x);
+            CHECK(sm_x >= 1.5, "softmax %s speedup %.2fx >= 1.5x", name, sm_x);
+        }
+    }
+#endif
+
+    free(x); free(w); free(out); free(ref_rms); free(ref_sm);
+    wubu_kernel_set_forced_isa(orig);
+}
+
+static double scaling_run_tps(unsigned n_layers, unsigned d_model, unsigned n_heads,
+                              unsigned d_ff, unsigned ctx_len,
+                              int workers, int steps, int batch)
+{
+    WuBuConfig cfg = wubu_preset(WUBU_SCALE_BASE);
+    cfg.n_layers = n_layers;
+    cfg.d_model = d_model;
+    cfg.n_heads = n_heads;
+    cfg.d_ff = d_ff;
+    cfg.ctx_len = ctx_len;
+    WuBuModel model;
+    memset(&model, 0, sizeof(model));
+    if (wubu_init(&model, &cfg, 42u) != 0) return 0.0;
+
+    const size_t train_len = 2048u;
+    uint8_t *train = (uint8_t *)malloc(train_len);
+    if (!train) { wubu_free(&model); return 0.0; }
+    for (size_t i = 0; i < train_len; i++)
+        train[i] = (uint8_t)((i * 131u + 7u) % 61u + 'a');
+
+    WuBuTrainConfig tcfg;
+    memset(&tcfg, 0, sizeof(tcfg));
+    tcfg.steps = steps;
+    tcfg.batch_size = batch;
+    tcfg.num_workers = workers;
+    tcfg.lr_max = 1e-3;
+    tcfg.seed = 42;
+    tcfg.eval_every = 0;
+    WuBuTrainStats st;
+    memset(&st, 0, sizeof(st));
+    int rc = wubu_train(&model, train, train_len, train, 1024u, &tcfg, &st);
+    double tps = (rc == 0) ? st.tok_per_sec : 0.0;
+    if (!(tps > 0.0) && st.elapsed_sec > 0.0)
+        tps = (double)st.total_tokens / st.elapsed_sec;
+
+    wubu_free(&model);
+    free(train);
+    return tps;
+}
+
+static void test_scaling_throughput_gate(void)
+{
+    printf("\n=== 12. Deterministic 1.2M / 8M training throughput scaling (1 vs 4 workers) ===\n");
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_UNDEFINED__)
+    const int steps = 1;
+    const int batch = 2;
+    const int assert_scaling = 0;
+#else
+    const int steps = 2;
+    const int batch = 4;
+    const int assert_scaling = 1;
+#endif
+    static const struct {
+        const char *label;
+        unsigned n_layers, d_model, n_heads, d_ff, ctx_len;
+        size_t min_params, max_params;
+    } models[2] = {
+        { "1.2M",  8u, 128u, 16u, 256u, 64u, 1150000u, 1350000u },
+        { "8M",   12u, 256u,  8u, 576u, 64u, 7500000u, 8500000u },
+    };
+    for (int mi = 0; mi < 2; mi++) {
+        WuBuConfig cfg = wubu_preset(WUBU_SCALE_BASE);
+        cfg.n_layers = models[mi].n_layers;
+        cfg.d_model = models[mi].d_model;
+        cfg.n_heads = models[mi].n_heads;
+        cfg.d_ff = models[mi].d_ff;
+        cfg.ctx_len = models[mi].ctx_len;
+        size_t n_params = wubu_count_params(&cfg);
+        printf("  %s config: %zu params (L=%u d=%u H=%u ff=%u ctx=%u)\n",
+               models[mi].label, n_params, cfg.n_layers, cfg.d_model,
+               cfg.n_heads, cfg.d_ff, cfg.ctx_len);
+        CHECK(n_params >= models[mi].min_params && n_params <= models[mi].max_params,
+              "%s parameter count %zu within [%zu, %zu]", models[mi].label,
+              n_params, models[mi].min_params, models[mi].max_params);
+
+        double tps1 = scaling_run_tps(models[mi].n_layers, models[mi].d_model,
+                                      models[mi].n_heads, models[mi].d_ff,
+                                      models[mi].ctx_len, 1, steps, batch);
+        double tps4 = scaling_run_tps(models[mi].n_layers, models[mi].d_model,
+                                      models[mi].n_heads, models[mi].d_ff,
+                                      models[mi].ctx_len, 4, steps, batch);
+        double scale_x = (tps1 > 0.0) ? tps4 / tps1 : 0.0;
+        printf("  %s throughput: 1 worker %.1f tok/s, 4 workers %.1f tok/s (%.2fx)\n",
+               models[mi].label, tps1, tps4, scale_x);
+        CHECK(tps1 > 0.0, "%s 1-worker throughput > 0", models[mi].label);
+        CHECK(tps4 > 0.0, "%s 4-worker throughput > 0", models[mi].label);
+        if (assert_scaling) {
+            CHECK(scale_x >= 1.05,
+                  "%s 1->4 worker scaling %.2fx >= 1.05x (no regression under contention)",
+                  models[mi].label, scale_x);
+        }
+        (void)scale_x;
+    }
+}
+
 static uint32_t max_ulp_diff_vec(const float *a, const float *b, size_t n)
 {
     uint32_t m = 0u;
@@ -1547,6 +1762,8 @@ int main(void)
     test_activations();
     test_fast_math();
     test_benchmarks();
+    test_softmax_microbench();
+    test_scaling_throughput_gate();
     printf("\n=== Summary: %d checks, %d failures ===\n", g_checks, g_failures);
     return (g_failures == 0) ? 0 : 1;
 }

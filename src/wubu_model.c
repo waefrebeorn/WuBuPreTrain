@@ -1324,9 +1324,11 @@ static double wubu_softmax_ce_row_simd(float *lt, const float *lm_b, size_t V,
                                        double inv_T, double *g_lm_b)
 {
     double cap_u[WUBU_MODEL_MAX_VOCAB];
-    float mxf = -1e30f;
+    double sum_e = 1.0;
+    double lse;
 
     if (softcap > 0.0) {
+        float mxf = -1e30f;
         for (size_t v = 0; v < V; v++) {
             double val = (double)lt[v] + (double)lm_b[v];
             double u = tanh(val / softcap);
@@ -1335,68 +1337,17 @@ static double wubu_softmax_ce_row_simd(float *lt, const float *lm_b, size_t V,
             lt[v] = vf;
             if (vf > mxf) mxf = vf;
         }
+        for (size_t v = 0; v < V; v++) lt[v] -= mxf;
+        sum_e = wubu_kexp_sum_f32(lt, lt, V);
+        lse = (double)mxf + log(sum_e > 1e-30 ? sum_e : 1e-30);
     } else {
-        size_t v = 0;
-#if defined(__AVX512F__)
-        __m512 vmax = _mm512_set1_ps(-1e30f);
-        for (; v + 16u <= V; v += 16u) {
-            __m512 x = _mm512_add_ps(_mm512_loadu_ps(lt + v), _mm512_loadu_ps(lm_b + v));
-            _mm512_storeu_ps(lt + v, x);
-            vmax = _mm512_max_ps(vmax, x);
-        }
-        mxf = _mm512_reduce_max_ps(vmax);
-#elif defined(__AVX2__) && defined(__FMA__)
-        __m256 vmax = _mm256_set1_ps(-1e30f);
-        for (; v + 8u <= V; v += 8u) {
-            __m256 x = _mm256_add_ps(_mm256_loadu_ps(lt + v), _mm256_loadu_ps(lm_b + v));
-            _mm256_storeu_ps(lt + v, x);
-            vmax = _mm256_max_ps(vmax, x);
-        }
-        float tmp[8];
-        _mm256_storeu_ps(tmp, vmax);
-        for (int k = 0; k < 8; k++) if (tmp[k] > mxf) mxf = tmp[k];
-#endif
-        for (; v < V; v++) {
-            float vf = lt[v] + lm_b[v];
-            lt[v] = vf;
-            if (vf > mxf) mxf = vf;
-        }
+        wubu_kaxpy_f32(1.0f, lm_b, lt, V);
+        float mxf = wubu_kmax_f32(lt, V);
+        for (size_t v = 0; v < V; v++) lt[v] -= mxf;
+        sum_e = wubu_kexp_sum_f32(lt, lt, V);
+        lse = (double)mxf + log(sum_e > 1e-30 ? sum_e : 1e-30);
     }
 
-    double sum_e = 0.0;
-    {
-        size_t v = 0;
-#if defined(__AVX512F__)
-        __m512 vm = _mm512_set1_ps(mxf);
-        __m512d vs = _mm512_setzero_pd();
-        for (; v + 16u <= V; v += 16u) {
-            __m512 ef = wubu_fast_exp512_ps(_mm512_sub_ps(_mm512_loadu_ps(lt + v), vm));
-            _mm512_storeu_ps(lt + v, ef);
-            vs = _mm512_add_pd(vs, _mm512_cvtps_pd(_mm512_castps512_ps256(ef)));
-            vs = _mm512_add_pd(vs, _mm512_cvtps_pd(_mm512_extractf32x8_ps(ef, 1)));
-        }
-        sum_e = _mm512_reduce_add_pd(vs);
-#elif defined(__AVX2__) && defined(__FMA__)
-        __m256 vm = _mm256_set1_ps(mxf);
-        __m256d vs = _mm256_setzero_pd();
-        for (; v + 8u <= V; v += 8u) {
-            __m256 ef = wubu_fast_exp256_ps(_mm256_sub_ps(_mm256_loadu_ps(lt + v), vm));
-            _mm256_storeu_ps(lt + v, ef);
-            vs = _mm256_add_pd(vs, _mm256_cvtps_pd(_mm256_castps256_ps128(ef)));
-            vs = _mm256_add_pd(vs, _mm256_cvtps_pd(_mm256_extractf128_ps(ef, 1)));
-        }
-        double stmp[4];
-        _mm256_storeu_pd(stmp, vs);
-        sum_e = (stmp[0] + stmp[1]) + (stmp[2] + stmp[3]);
-#endif
-        for (; v < V; v++) {
-            float ef = expf(lt[v] - mxf);
-            lt[v] = ef;
-            sum_e += (double)ef;
-        }
-    }
-
-    double lse = (double)mxf + log(sum_e > 1e-30 ? sum_e : 1e-30);
     double loss = 0.0;
     if (zl > 0.0) loss += zl * lse * lse;
     double inv_s = 1.0 / sum_e;
@@ -1414,34 +1365,11 @@ static double wubu_softmax_ce_row_simd(float *lt, const float *lm_b, size_t V,
             }
         } else {
             const double scale_p_d = (inv_s * (1.0 + 2.0 * zl * lse)) * inv_T;
-            const double tgt_ef = (double)lt[tgt];
-            const float scale_p = (float)scale_p_d;
-            (void)scale_p;
-            size_t v = 0;
-#if defined(__AVX512F__)
-            __m512 vsp = _mm512_set1_ps(scale_p);
-            for (; v + 16u <= V; v += 16u) {
-                __m512 vg = _mm512_mul_ps(_mm512_loadu_ps(lt + v), vsp);
-                _mm512_storeu_ps(lt + v, vg);
-            }
-#elif defined(__AVX2__) && defined(__FMA__)
-            __m256 vsp = _mm256_set1_ps(scale_p);
-            for (; v + 8u <= V; v += 8u) {
-                __m256 vg = _mm256_mul_ps(_mm256_loadu_ps(lt + v), vsp);
-                _mm256_storeu_ps(lt + v, vg);
-            }
-#endif
-            size_t v_simd = v;
-            for (size_t u = 0; u < v_simd; u++) g_lm_b[u] += (double)lt[u];
-            if ((size_t)tgt < v_simd) {
-                double g_tgt = tgt_ef * scale_p_d - inv_T;
-                g_lm_b[tgt] += g_tgt - (double)lt[tgt];
-                lt[tgt] = (float)g_tgt;
-            }
-            for (size_t u = v_simd; u < V; u++) {
-                double g = (double)lt[u] * scale_p_d - ((u == (size_t)tgt) ? inv_T : 0.0);
-                lt[u] = (float)g;
-                g_lm_b[u] += g;
+            for (size_t v = 0; v < V; v++) {
+                double g = (double)lt[v] * scale_p_d -
+                           ((v == (size_t)tgt) ? inv_T : 0.0);
+                lt[v] = (float)g;
+                g_lm_b[v] += g;
             }
         }
     }
@@ -1927,14 +1855,8 @@ static void rmsnorm_unit_fwd(const float *x, float *y, float *rrms_out,
     for (size_t t = 0; t < T; t++) {
         const float *xt = x + t * D;
         float *yt = y + t * D;
-#if WUBU_MODEL_USE_KERNELS
         float ss = wubu_knorm2_f32(xt, D);
         float r = 1.0f / sqrtf(ss / (float)D + eps);
-#else
-        double ss = 0.0;
-        for (size_t j = 0; j < D; j++) ss += (double)xt[j] * (double)xt[j];
-        float r = (float)(1.0 / sqrt(ss / (double)D + (double)eps));
-#endif
         if (rrms_out) rrms_out[t] = r;
         for (size_t j = 0; j < D; j++) yt[j] = xt[j] * r;
     }
@@ -2845,22 +2767,10 @@ static void rmsnorm_fwd(const float *x, const float *w, float *y, float *rrms_ou
                         size_t T, size_t D)
 {
     const float eps = 1e-5f;
-#if WUBU_MODEL_USE_KERNELS
     for (size_t t = 0; t < T; t++) {
         float r = wubu_krmsnorm_f32_rrms(x + t * D, w, y + t * D, D, eps);
         if (rrms_out) rrms_out[t] = r;
     }
-#else
-    for (size_t t = 0; t < T; t++) {
-        const float *xt = x + t * D;
-        float *yt = y + t * D;
-        double ss = 0.0;
-        for (size_t j = 0; j < D; j++) ss += (double)xt[j] * (double)xt[j];
-        float r = (float)(1.0 / sqrt(ss / (double)D + (double)eps));
-        if (rrms_out) rrms_out[t] = r;
-        for (size_t j = 0; j < D; j++) yt[j] = xt[j] * r * w[j];
-    }
-#endif
 }
 
 static void rmsnorm_bwd(const float *x, const float *w, const float *rrms,

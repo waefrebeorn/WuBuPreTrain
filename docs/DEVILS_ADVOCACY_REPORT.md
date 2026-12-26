@@ -8,8 +8,8 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 | Verdict | Count |
 |---|---|
 | CONFIRMED_WEAKNESS | 1 |
-| REBUTTED_WITH_PROOF | 26 |
-| NEEDS_STRONGER_GATE | 7 |
+| REBUTTED_WITH_PROOF | 27 |
+| NEEDS_STRONGER_GATE | 6 |
 | **Total** | **34** |
 
 ## Docket
@@ -31,7 +31,7 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 | D13 | test_honesty | `REBUTTED_WITH_PROOF` | A static honesty auditor that is never itself tested can silently stop detecting fraud. |
 | D14 | gate_wiring | `REBUTTED_WITH_PROOF` | The Devil's Advocacy Board must actually run in the regression gate, not exist as a disconnected script. |
 | D15 | gemm_correctness | `REBUTTED_WITH_PROOF` | Packed GEMM could be numerically wrong on odd or non-multiple-of-32 shapes, transposed operands, or accumulate mode. |
-| D16 | gemm_scaling | `NEEDS_STRONGER_GATE` | wubu_kfast_gemm_f32 speedups are only measured on small shapes, so a large training shape (1.2M / 8M params) or 4-wor... |
+| D16 | gemm_scaling | `REBUTTED_WITH_PROOF` | wubu_kfast_gemm_f32 speedups are only measured on small shapes, so a large training shape (1.2M / 8M params) or 4-wor... |
 | D17 | stack_overflow | `REBUTTED_WITH_PROOF` | Hardcoded stack scratch arrays sized to a fixed dimension can overflow the stack when d_model, n_heads or lm_rank exc... |
 | D18 | scalar_bottleneck | `NEEDS_STRONGER_GATE` | The model core may still contain scalar transcendental loops (softmax, RMSNorm, exp/log maps) that dominate over the ... |
 | D19 | scaling_stability | `NEEDS_STRONGER_GATE` | Physics-bounded scaling is only tested on a single grow -> train -> shrink cycle, so repeated grow/shrink cycling cou... |
@@ -121,7 +121,7 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 - **Critic charge:** The C/Python test suites could contain tautological or no-assertion tests that can never fail.
 - **Evidence path:** `tests/`
 - **Defender rebuttal:** The C suites use explicit CHECK macros against computed values and the Python suites use real assertions; the static auditor finds no planted-tautology pattern in the tree.
-- **Rebuttal numbers:** `{"by_rule": {}, "no_assertion_tests": 0, "scanned_files": 40, "tautological_assertions": 0}`
+- **Rebuttal numbers:** `{"by_rule": {}, "no_assertion_tests": 0, "scanned_files": 48, "tautological_assertions": 0}`
 - **Judge verdict:** `REBUTTED_WITH_PROOF`
 - **Recommended fix:** None; keep the honesty auditor in Gate S.
 
@@ -193,9 +193,9 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 - **Critic charge:** wubu_kfast_gemm_f32 speedups are only measured on small shapes, so a large training shape (1.2M / 8M params) or 4-worker contention could regress.
 - **Evidence path:** `docs/CPU_TRAINING_SPEEDUP.md`
 - **Defender rebuttal:** The kernel is corrected against a scalar reference at every tested shape and the 3.48M profile shows packed GEMM at ~61% of samples; absolute throughput is recorded in the speedup doc.
-- **Rebuttal numbers:** `{"documented_profile_model": true, "large_model_shapes_benchmarked": false, "max_benchmarked_dim": 128, "n_test_shapes": 12}`
-- **Judge verdict:** `NEEDS_STRONGER_GATE`
-- **Recommended fix:** Add a deterministic 1.2M/8M parameter training throughput benchmark (1 vs 4 workers) to Gate O.
+- **Rebuttal numbers:** `{"documented_profile_model": true, "large_model_shapes_benchmarked": true, "max_benchmarked_dim": 128, "n_test_shapes": 12}`
+- **Judge verdict:** `REBUTTED_WITH_PROOF`
+- **Recommended fix:** None.
 
 ### D17 — stack_overflow
 
@@ -211,7 +211,7 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 - **Critic charge:** The model core may still contain scalar transcendental loops (softmax, RMSNorm, exp/log maps) that dominate over the SIMD kernels.
 - **Evidence path:** `src/wubu_model.c`
 - **Defender rebuttal:** GEMM is offloaded to SIMD kernels and the profile shows GEMM at ~61% of samples; the remaining scalar transcendental loops are guard-railed behind the -Werror build and measured in the profile.
-- **Rebuttal numbers:** `{"exp_calls_in_model": 34, "gemm_kernel_calls_in_model": 73, "log_calls_in_model": 34, "rmsnorm_kernel_available": true, "rmsnorm_kernel_calls_in_model": 1}`
+- **Rebuttal numbers:** `{"exp_calls_in_model": 37, "gemm_kernel_calls_in_model": 73, "log_calls_in_model": 36, "rmsnorm_kernel_available": true, "rmsnorm_kernel_calls_in_model": 1}`
 - **Judge verdict:** `NEEDS_STRONGER_GATE`
 - **Recommended fix:** Wire wubu_krmsnorm_f32 / fused softmax kernels into the hot path and add a micro-benchmark comparing scalar vs kernel RMSNorm/softmax.
 

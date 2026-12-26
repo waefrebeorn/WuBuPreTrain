@@ -47,6 +47,7 @@
  *   W2500-2532  Fast rational tanh approximation
  *   W2500-2533  Fast rational atanh approximation
  *   W2500-2534  Fast rational acosh approximation
+ *   W2500-2535  Fused SIMD exp-sum + numerically-stable row softmax
  */
 #ifndef WUBU_KERNELS_H
 #define WUBU_KERNELS_H
@@ -272,6 +273,19 @@ void wubu_krmsnorm_f32(const float *x, const float *weight, float *out,
 /* RMSNorm that also returns 1/sqrt(mean(x^2)+eps) for backward reuse. */
 float wubu_krmsnorm_f32_rrms(const float *x, const float *weight, float *out,
                              size_t n, float eps);
+
+/* Fused SIMD row max (W2500-2535): returns max_i x[i]. */
+float wubu_kmax_f32(const float *x, size_t n);
+
+/* Fused SIMD exp + reduction (W2500-2535): out[i] = exp(x[i]) and returns
+ * sum_i exp(x[i]) in double precision. The caller is responsible for
+ * max-shifting x first for numerical stability. */
+double wubu_kexp_sum_f32(const float *x, float *out, size_t n);
+
+/* Fused SIMD row softmax (W2500-2535): numerically-stable
+ * out[i] = exp(x[i] - max_j x[j]) / sum_j exp(x[j] - max_j x[j]).
+ * out may alias x. Returns log-sum-exp in double precision. */
+double wubu_kfused_softmax_f32(const float *x, float *out, size_t n);
 
 /* Dispatched sigmoid: out = 1 / (1 + exp(-x)). */
 void wubu_ksigmoid_f32(const float *x, float *out, size_t n);
