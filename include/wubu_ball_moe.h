@@ -50,9 +50,13 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+#include "wubu_elastic_loop.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+#define WUBU_BALL_MOE_MAX_NEST_DEPTH 8u
 
 typedef enum {
     WUBU_BALL_MOE_TOKEN_CHOICE  = 0,
@@ -83,6 +87,15 @@ typedef struct {
     double   split_noise;          /* perturbation applied to a split copy */
     double   eps;                  /* numerical stabilizer */
     uint64_t seed;                 /* deterministic initialization seed */
+
+    /* Elastic Latent Recurrence (arXiv:2610.12582) */
+    uint32_t elr_max_loops;        /* mixed-depth loop budget K (1..max) */
+    uint32_t nest_depth;           /* recursive WuBu-in-WuBu child shells */
+    uint32_t nest_loops;           /* elastic loop budget per child shell */
+    double   elr_one_loop_frac;    /* rotating k=1 microbatch fraction [0,1] */
+    double   elr_loop_blend;       /* geodesic blend per replay loop [0,1] */
+    double   nest_curvature_scale; /* c_child = c_parent * scale each level */
+    double   nest_mix;             /* parent/child geodesic mix [0,1] */
 } WuBuBallMoECfg;
 
 typedef struct {
@@ -154,6 +167,18 @@ typedef struct {
 typedef struct WuBuBallMoECache WuBuBallMoECache;
 
 typedef struct {
+    uint32_t loops;                /* loop steps executed at the parent shell */
+    uint32_t replayed_loops;       /* loop steps reusing loop-1 routes */
+    uint32_t nest_depth;           /* recursive child shells evaluated */
+    uint64_t route_assignments;    /* routed assignments captured on loop 1 */
+    uint64_t replayed_assignments; /* routed assignments replayed on later loops */
+    double   route_reuse_ratio;    /* replayed / total loop assignments */
+    double   aux_loss_scale;       /* loop-1 load-balance aux-loss multiplier */
+    double   mean_loop_delta;      /* mean geodesic change per replay step */
+    double   max_child_bn2;        /* max c_child*||y||^2 across child shells */
+} WuBuBallMoELoopStats;
+
+typedef struct {
     double   tokens_per_sec;
     double   seconds;
     double   load_cv;
@@ -194,6 +219,16 @@ void     wubu_ball_moe_reset_loads(WuBuBallMoE *m);
 /* ---- Forward / backward / loss ---- */
 int    wubu_ball_moe_forward(WuBuBallMoE *m, const double *x, size_t T,
                              double *out, WuBuBallMoECache **out_cache);
+int    wubu_ball_moe_forward_loops(WuBuBallMoE *m, const double *x, size_t T,
+                                   uint32_t n_loops, double *out,
+                                   WuBuBallMoECache **out_cache,
+                                   WuBuBallMoELoopStats *stats);
+int    wubu_ball_moe_forward_nested(WuBuBallMoE *m, const double *x, size_t T,
+                                    uint32_t n_loops, uint32_t nest_depth,
+                                    double *out, WuBuBallMoELoopStats *stats);
+uint32_t wubu_ball_moe_microbatch_loops(const WuBuBallMoE *m, uint64_t step,
+                                        uint32_t microbatch, uint32_t rank,
+                                        uint32_t world);
 void   wubu_ball_moe_forward_cache_free(WuBuBallMoECache *cache);
 int    wubu_ball_moe_backward(WuBuBallMoE *m, const WuBuBallMoECache *cache,
                               const double *d_out, double *dx);
