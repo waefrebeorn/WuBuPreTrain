@@ -1,6 +1,33 @@
 #!/usr/bin/env bash
 # WuBu Automated History-to-Evals Regression Gate
 # Turns every recurring failure mode from real sessions into a fast, zero-flake check.
+#
+# Hardened runner (GAP-0901..GAP-0910):
+#   * per-gate wall-clock timing with budgets and explicit online/offline provenance
+#   * cached build artifacts shared between gates (one fast build, object cache)
+#   * every threshold lives in the runner config (JSON file, WUBU_REG_* env, CLI override)
+#   * compact JSON summary + streaming JSONL gate records with bounded cardinality
+#   * fail-closed schema + finite-metric validation of every emitted artifact
+#   * deterministic boundary/fuzz self-test gate with a brute-force numeric oracle
+#   * replayable manifest (source hash, binary hash, config fingerprint, seeds)
+#
+# Usage: ./scripts/wubu_regression_eval.sh [options]
+#   --config FILE          JSON threshold/budget config
+#   --workers N            parallel gate workers (default: min(nproc, 4))
+#   --offline | --online   force network mode (default: auto-detect)
+#   --json-out FILE        compact summary JSON
+#   --jsonl-out FILE       streaming per-gate JSONL
+#   --history FILE         append the run to a bounded scorecard history JSONL
+#   --manifest FILE        replayable manifest JSON
+#   --replay FILE          verify an archived manifest and exit
+#   --max-artifact-mb F    artifact footprint budget in MiB
+#   --gate-budget SEC      per-gate wall-clock budget
+#   --total-budget SEC     whole-run wall-clock budget
+#   --no-build-cache       disable the cross-run compiled-object cache
+#   --self-test            run only the runner self-test (boundaries/fuzz/oracle)
+#   --benchmark-scaling    measure parallel worker scaling and exit
+#   --print-config         print the resolved config + fingerprint and exit
+#   --help
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
@@ -10,138 +37,1405 @@ NPROC="$(nproc 2>/dev/null || echo 2)"
 STRICT_TIMELESS="${STRICT_TIMELESS:-0}"
 REG_TMP="$(mktemp -d "${TMPDIR:-/tmp}/wubu_reg.XXXXXX")"
 trap 'rm -rf "$REG_TMP"' EXIT
-PASS=0
-FAIL=0
+
+LIB_DIR="${REG_TMP}/lib"
+RESULTS_DIR="${REG_TMP}/results"
+OUT_DIR="${REG_TMP}/gate_logs"
+mkdir -p "$LIB_DIR" "$RESULTS_DIR" "$OUT_DIR"
+LIB_PY="${LIB_DIR}/wubu_reg_lib.py"
+
+cat >"$LIB_PY" <<'PYLIB_EOF'
+#!/usr/bin/env python3
+"""WuBu regression-runner helper library (config, schema, digest, oracle, self-test)."""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import random
+import shlex
+import sys
+
+SCHEMA_GATE = "wubu.regression.gate/1"
+SCHEMA_SUMMARY = "wubu.regression.summary/1"
+SCHEMA_MANIFEST = "wubu.regression.manifest/1"
+SCHEMA_HISTORY = "wubu.regression.history/1"
+SCHEMA_SELFTEST = "wubu.regression.selftest/1"
+
+GATE_STATUSES = ("pass", "fail")
+GATE_FIELDS = ("id", "status", "rc", "elapsed_s", "budget_s", "mode",
+               "checks", "errors", "error_code", "message")
+SEMANTIC_FIELDS = ("id", "status", "rc", "checks", "errors", "error_code")
+Z95 = 1.959963984540054
+
+# Every runner threshold is config here: no literal threshold in the gate bodies.
+CONFIG_SPEC = {
+    "workers":                 {"default": 4,      "type": "int",   "min": 1,     "max": 64},
+    "gate_budget_s":           {"default": 300.0,  "type": "float", "min": 1.0,   "max": 3600.0},
+    "total_budget_s":          {"default": 1200.0, "type": "float", "min": 10.0,  "max": 7200.0},
+    "bn2_max":                 {"default": 0.80,   "type": "float", "min": 1e-6,  "max": 0.999999},
+    "bpc_drop_min":            {"default": 0.15,   "type": "float", "min": 0.0,   "max": 100.0},
+    "domain_regression_tol":   {"default": 0.10,   "type": "float", "min": 0.0,   "max": 1.0},
+    "gate_o_steps":            {"default": 200,    "type": "int",   "min": 1,     "max": 100000},
+    "gate_o_batch":            {"default": 4,      "type": "int",   "min": 1,     "max": 512},
+    "gate_o_workers":          {"default": 2,      "type": "int",   "min": 1,     "max": 64},
+    "smoke_steps":             {"default": 20,     "type": "int",   "min": 1,     "max": 10000},
+    "smoke_batch":             {"default": 4,      "type": "int",   "min": 1,     "max": 512},
+    "smoke_workers":           {"default": 2,      "type": "int",   "min": 1,     "max": 64},
+    "min_test_suites":         {"default": 13,     "type": "int",   "min": 1,     "max": 1000},
+    "min_sniff_checks":        {"default": 18,     "type": "int",   "min": 0,     "max": 10000},
+    "min_board_checks":        {"default": 5,      "type": "int",   "min": 0,     "max": 10000},
+    "min_docket_charges":      {"default": 28,     "type": "int",   "min": 0,     "max": 10000},
+    "lexicon_real_min":        {"default": 0.80,   "type": "float", "min": 0.0,   "max": 1.0},
+    "lexicon_gib_max":         {"default": 0.50,   "type": "float", "min": 0.0,   "max": 1.0},
+    "lexicon_min_words":       {"default": 2000,   "type": "int",   "min": 1,     "max": 1000000},
+    "artifact_budget_mb":      {"default": 50.0,   "type": "float", "min": 0.1,   "max": 4096.0},
+    "history_max_records":     {"default": 50,     "type": "int",   "min": 1,     "max": 100000},
+    "seed":                    {"default": 42,     "type": "int",   "min": 0,     "max": 2147483647},
+    "fuzz_lengths":            {"default": 1000,   "type": "int",   "min": 1,     "max": 100000},
+    "fuzz_seed":               {"default": 2026,   "type": "int",   "min": 0,     "max": 2147483647},
+    "offline":                 {"default": "auto", "type": "enum",  "choices": ("auto", "online", "offline")},
+}
+
+
+def canonical(obj) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+
+
+def sha256_hex(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _reject_constant(token):
+    raise ValueError("non-finite JSON constant: " + token)
+
+
+def strict_loads(text: str):
+    return json.loads(text, parse_constant=_reject_constant)
+
+
+def strict_load_file(path: str):
+    """Return (obj, error_code). error_code empty on success."""
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            text = handle.read()
+    except FileNotFoundError:
+        return None, "E_MISSING"
+    except OSError:
+        return None, "E_IO"
+    if not text.strip():
+        return None, "E_EMPTY"
+    try:
+        return strict_loads(text), ""
+    except ValueError as exc:
+        if "non-finite" in str(exc):
+            return None, "E_NONFINITE"
+        return None, "E_JSON"
+    except Exception:
+        return None, "E_JSON"
+
+
+def is_finite_number(value) -> bool:
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(float(value)))
+
+
+def is_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def validate_gate_record(rec):
+    """Return a list of (error_code, detail) problems. Empty list means valid."""
+    problems = []
+    if not isinstance(rec, dict):
+        return [("E_SCHEMA", "gate record is not an object")]
+    if rec.get("schema") != SCHEMA_GATE:
+        problems.append(("E_SCHEMA", "bad gate schema tag"))
+    for field in GATE_FIELDS:
+        if field not in rec:
+            problems.append(("E_SCHEMA", "missing field " + field))
+    if rec.get("status") not in GATE_STATUSES:
+        problems.append(("E_SCHEMA", "bad status"))
+    if not isinstance(rec.get("id"), str) or not rec.get("id"):
+        problems.append(("E_SCHEMA", "bad id"))
+    for field in ("elapsed_s", "budget_s"):
+        if field in rec:
+            value = rec.get(field)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                problems.append(("E_SCHEMA", field + " must be numeric"))
+            elif not math.isfinite(float(value)):
+                problems.append(("E_NONFINITE", field + " not finite"))
+    for field in ("rc", "checks", "errors"):
+        if field in rec and not is_int(rec.get(field)):
+            problems.append(("E_SCHEMA", field + " must be int"))
+    if rec.get("status") == "pass":
+        if is_int(rec.get("errors")) and rec.get("errors") != 0:
+            problems.append(("E_SCHEMA", "pass record with errors"))
+        if rec.get("error_code"):
+            problems.append(("E_SCHEMA", "pass record with error_code"))
+    if rec.get("status") == "fail" and is_int(rec.get("errors")) and rec.get("errors") == 0:
+        problems.append(("E_SCHEMA", "fail record without errors"))
+    if is_finite_number(rec.get("elapsed_s")) and is_finite_number(rec.get("budget_s")):
+        if float(rec["budget_s"]) <= 0.0:
+            problems.append(("E_SCHEMA", "non-positive budget_s"))
+    return problems
+
+
+def validate_summary(summary):
+    problems = []
+    if not isinstance(summary, dict):
+        return [("E_SCHEMA", "summary is not an object")]
+    if summary.get("schema") != SCHEMA_SUMMARY:
+        problems.append(("E_SCHEMA", "bad summary schema tag"))
+    for field in ("gates", "totals", "digest", "config_fingerprint", "net_mode"):
+        if field not in summary:
+            problems.append(("E_SCHEMA", "missing summary field " + field))
+    gates = summary.get("gates")
+    if not isinstance(gates, list):
+        problems.append(("E_SCHEMA", "gates must be a list"))
+    elif len(gates) == 0:
+        problems.append(("E_EMPTY", "summary has no gates"))
+    else:
+        for rec in gates:
+            for code, detail in validate_gate_record(rec):
+                problems.append((code, detail))
+        expected = semantic_digest(gates)
+        if summary.get("digest") != expected:
+            problems.append(("E_DIGEST", "summary digest mismatch"))
+    totals = summary.get("totals")
+    if not isinstance(totals, dict):
+        problems.append(("E_SCHEMA", "totals must be an object"))
+    else:
+        for field in ("gates", "passed", "failed", "errors", "checks"):
+            if not is_int(totals.get(field)):
+                problems.append(("E_SCHEMA", "totals." + field + " must be int"))
+        if not is_finite_number(totals.get("elapsed_s")):
+            problems.append(("E_NONFINITE", "totals.elapsed_s not finite"))
+        if is_int(totals.get("gates")) and is_int(totals.get("passed")) and is_int(totals.get("failed")):
+            if totals["passed"] + totals["failed"] != totals["gates"]:
+                problems.append(("E_SCHEMA", "totals do not add up"))
+    return problems
+
+
+def validate_manifest(manifest):
+    problems = []
+    if not isinstance(manifest, dict):
+        return [("E_SCHEMA", "manifest is not an object")]
+    if manifest.get("schema") != SCHEMA_MANIFEST:
+        problems.append(("E_SCHEMA", "bad manifest schema tag"))
+    for field in ("source", "binary", "config", "config_fingerprint", "seed", "gates", "digest"):
+        if field not in manifest:
+            problems.append(("E_SCHEMA", "missing manifest field " + field))
+    gates = manifest.get("gates")
+    if isinstance(gates, list):
+        if not gates:
+            problems.append(("E_EMPTY", "manifest has no gates"))
+        for rec in gates:
+            for code, detail in validate_gate_record(rec):
+                problems.append((code, detail))
+        if not problems and manifest.get("digest") != semantic_digest(gates):
+            problems.append(("E_DIGEST", "manifest digest mismatch"))
+    return problems
+
+
+def semantic_gate(rec):
+    return {field: rec.get(field) for field in SEMANTIC_FIELDS}
+
+
+def semantic_digest(records):
+    canonical_rows = sorted((semantic_gate(r) for r in records), key=lambda r: str(r.get("id")))
+    return sha256_hex(canonical(canonical_rows))
+
+
+def copy_gate_record(rec):
+    out = {"schema": SCHEMA_GATE}
+    for field in GATE_FIELDS:
+        out[field] = rec.get(field)
+    return out
+
+
+def failure_record(gid, code, message, budget_s):
+    return {
+        "schema": SCHEMA_GATE,
+        "id": gid,
+        "status": "fail",
+        "rc": 1,
+        "elapsed_s": 0.0,
+        "budget_s": float(budget_s),
+        "mode": "local",
+        "checks": 0,
+        "errors": 1,
+        "error_code": code,
+        "message": message,
+    }
+
+
+def summarize_gates(records, config, order, net_mode, total_elapsed):
+    """Deterministically order + total gate records. Returns (summary, problems)."""
+    problems = []
+    if not records:
+        return None, [("E_EMPTY", "no gate records")]
+    rank = {gid: idx for idx, gid in enumerate(order)}
+    ordered = sorted(records, key=lambda r: (rank.get(str(r.get("id")), len(rank)), str(r.get("id"))))
+    for rec in ordered:
+        for code, detail in validate_gate_record(rec):
+            problems.append((code, detail))
+    passed = sum(1 for r in ordered if r.get("status") == "pass")
+    failed = len(ordered) - passed
+    summary = {
+        "schema": SCHEMA_SUMMARY,
+        "runner": "scripts/wubu_regression_eval.sh",
+        "net_mode": net_mode,
+        "config_fingerprint": config.get("fingerprint", ""),
+        "config": config.get("values", {}),
+        "seed": config.get("values", {}).get("seed"),
+        "gates": ordered,
+        "totals": {
+            "gates": len(ordered),
+            "passed": passed,
+            "failed": failed,
+            "errors": sum(int(r.get("errors") or 0) for r in ordered),
+            "checks": sum(int(r.get("checks") or 0) for r in ordered),
+            "elapsed_s": round(float(total_elapsed), 3),
+        },
+        "budget": {
+            "total_budget_s": float(config.get("values", {}).get("total_budget_s", 0.0)),
+            "within": float(total_elapsed) <= float(config.get("values", {}).get("total_budget_s", 0.0)),
+        },
+        "digest": semantic_digest(ordered),
+    }
+    return summary, problems
+
+
+def config_fingerprint(values):
+    return sha256_hex(canonical(values))[:16]
+
+
+def coerce_config(raw):
+    """Validate + coerce a raw config dict. Returns (values, problems)."""
+    values = {}
+    problems = []
+    for key, spec in CONFIG_SPEC.items():
+        value = raw.get(key, spec["default"])
+        kind = spec["type"]
+        try:
+            if kind == "int":
+                if isinstance(value, bool):
+                    raise ValueError("bool")
+                if isinstance(value, float) and not value.is_integer():
+                    raise ValueError("not integral")
+                value = int(value)
+            elif kind == "float":
+                if isinstance(value, bool):
+                    raise ValueError("bool")
+                value = float(value)
+            elif kind == "enum":
+                value = str(value)
+            if kind == "enum":
+                if value not in spec["choices"]:
+                    raise ValueError("not in " + repr(spec["choices"]))
+            else:
+                if not math.isfinite(float(value)):
+                    raise ValueError("not finite")
+                if value < spec["min"] or value > spec["max"]:
+                    raise ValueError("out of range [%s, %s]" % (spec["min"], spec["max"]))
+        except (TypeError, ValueError) as exc:
+            problems.append("E_CONFIG: %s=%r: %s" % (key, raw.get(key), exc))
+            continue
+        values[key] = value
+    return values, problems
+
+
+def _parse_float(text):
+    try:
+        return float(text)
+    except ValueError:
+        raise ValueError("not a number: %r" % (text,))
+
+
+def cmd_bootstrap(argv):
+    """argv = [tmp_dir, *cli_args]. Prints shell `KEY='value'` lines."""
+    tmp_dir = argv[0]
+    args = argv[1:]
+    raw = {}
+    opts = {
+        "json_out": "", "jsonl_out": "", "history_out": "", "manifest_out": "",
+        "self_test": 0, "print_config": 0, "help": 0, "benchmark": 0,
+        "replay": 0, "replay_path": "", "no_build_cache": 0,
+    }
+    cli_config_path = ""
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        def need_value():
+            nonlocal index
+            if index + 1 >= len(args):
+                sys.stderr.write("E_CONFIG: %s needs a value\n" % arg)
+                sys.exit(2)
+            index += 1
+            return args[index]
+        if arg == "--config":
+            cli_config_path = need_value()
+        elif arg == "--workers":
+            raw["workers"] = need_value()
+        elif arg == "--offline":
+            raw["offline"] = "offline"
+        elif arg == "--online":
+            raw["offline"] = "online"
+        elif arg == "--json-out":
+            opts["json_out"] = need_value()
+        elif arg == "--jsonl-out":
+            opts["jsonl_out"] = need_value()
+        elif arg == "--history":
+            opts["history_out"] = need_value()
+        elif arg == "--manifest":
+            opts["manifest_out"] = need_value()
+        elif arg == "--max-artifact-mb":
+            raw["artifact_budget_mb"] = need_value()
+        elif arg == "--gate-budget":
+            raw["gate_budget_s"] = need_value()
+        elif arg == "--total-budget":
+            raw["total_budget_s"] = need_value()
+        elif arg == "--seed":
+            raw["seed"] = need_value()
+        elif arg == "--fuzz-lengths":
+            raw["fuzz_lengths"] = need_value()
+        elif arg == "--self-test":
+            opts["self_test"] = 1
+        elif arg == "--benchmark-scaling":
+            opts["benchmark"] = 1
+        elif arg == "--print-config":
+            opts["print_config"] = 1
+        elif arg == "--replay":
+            opts["replay"] = 1
+            opts["replay_path"] = need_value()
+        elif arg == "--no-build-cache":
+            opts["no_build_cache"] = 1
+        elif arg in ("--help", "-h"):
+            opts["help"] = 1
+        else:
+            sys.stderr.write("E_CONFIG: unknown argument %r\n" % arg)
+            sys.exit(2)
+        index += 1
+
+    if cli_config_path:
+        obj, code = strict_load_file(cli_config_path)
+        if code:
+            sys.stderr.write("E_CONFIG: cannot read --config %s (%s)\n" % (cli_config_path, code))
+            sys.exit(2)
+        if not isinstance(obj, dict):
+            sys.stderr.write("E_CONFIG: --config must be a JSON object\n")
+            sys.exit(2)
+        for key, value in obj.items():
+            if key not in CONFIG_SPEC:
+                sys.stderr.write("E_CONFIG: unknown config key %r\n" % key)
+                sys.exit(2)
+            raw[key] = value
+
+    for key in CONFIG_SPEC:
+        env_name = "WUBU_REG_" + key.upper()
+        if env_name in os.environ:
+            raw[key] = os.environ[env_name]
+
+    if "workers" not in raw:
+        raw["workers"] = max(1, min(int(os.cpu_count() or 2), 4))
+
+    values, problems = coerce_config(raw)
+    if problems:
+        for problem in problems:
+            sys.stderr.write(problem + "\n")
+        sys.exit(2)
+    if not cli_config_path:
+        # keep workers default from CLI/env intact
+        pass
+    values["offline"] = values.get("offline", "auto")
+    fingerprint = config_fingerprint(values)
+
+    config_path = os.path.join(tmp_dir, "config.json")
+    with open(config_path, "w", encoding="utf-8") as handle:
+        handle.write(canonical({"fingerprint": fingerprint, "values": values}))
+
+    exports = {
+        "CFG_WORKERS": values["workers"],
+        "CFG_GATE_BUDGET_S": values["gate_budget_s"],
+        "CFG_TOTAL_BUDGET_S": values["total_budget_s"],
+        "CFG_BN2_MAX": values["bn2_max"],
+        "CFG_BPC_DROP_MIN": values["bpc_drop_min"],
+        "CFG_DOMAIN_TOL": values["domain_regression_tol"],
+        "CFG_GATE_O_STEPS": values["gate_o_steps"],
+        "CFG_GATE_O_BATCH": values["gate_o_batch"],
+        "CFG_GATE_O_WORKERS": values["gate_o_workers"],
+        "CFG_SMOKE_STEPS": values["smoke_steps"],
+        "CFG_SMOKE_BATCH": values["smoke_batch"],
+        "CFG_SMOKE_WORKERS": values["smoke_workers"],
+        "CFG_MIN_TEST_SUITES": values["min_test_suites"],
+        "CFG_MIN_SNIFF_CHECKS": values["min_sniff_checks"],
+        "CFG_MIN_BOARD_CHECKS": values["min_board_checks"],
+        "CFG_MIN_DOCKET_CHARGES": values["min_docket_charges"],
+        "CFG_LEXICON_REAL_MIN": values["lexicon_real_min"],
+        "CFG_LEXICON_GIB_MAX": values["lexicon_gib_max"],
+        "CFG_LEXICON_MIN_WORDS": values["lexicon_min_words"],
+        "CFG_ARTIFACT_BUDGET_MB": values["artifact_budget_mb"],
+        "CFG_HISTORY_MAX_RECORDS": values["history_max_records"],
+        "CFG_SEED": values["seed"],
+        "CFG_FUZZ_LENGTHS": values["fuzz_lengths"],
+        "CFG_FUZZ_SEED": values["fuzz_seed"],
+        "CFG_OFFLINE_MODE": values["offline"],
+        "CFG_FINGERPRINT": fingerprint,
+        "CFG_JSON_PATH": config_path,
+        "OPT_JSON_OUT": opts["json_out"],
+        "OPT_JSONL_OUT": opts["jsonl_out"],
+        "OPT_HISTORY_OUT": opts["history_out"],
+        "OPT_MANIFEST_OUT": opts["manifest_out"],
+        "FLAG_HELP": opts["help"],
+        "FLAG_SELF_TEST": opts["self_test"],
+        "FLAG_PRINT_CONFIG": opts["print_config"],
+        "FLAG_BENCHMARK": opts["benchmark"],
+        "FLAG_REPLAY": opts["replay"],
+        "FLAG_NO_BUILD_CACHE": opts["no_build_cache"],
+        "REPLAY_PATH": opts["replay_path"],
+    }
+    for key, value in exports.items():
+        print("%s=%s" % (key, shlex.quote(str(value))))
+    return 0
+
+
+def cmd_emit(argv):
+    (results_dir, gid, status, rc, elapsed, budget, mode, checks,
+     errors, code, message) = argv
+    try:
+        rec = {
+            "schema": SCHEMA_GATE,
+            "id": gid,
+            "status": status,
+            "rc": int(rc),
+            "elapsed_s": round(float(elapsed), 3),
+            "budget_s": float(budget),
+            "mode": mode,
+            "checks": int(checks),
+            "errors": int(errors),
+            "error_code": code,
+            "message": message,
+        }
+    except ValueError as exc:
+        sys.stderr.write("E_EMIT: %s\n" % exc)
+        return 2
+    problems = validate_gate_record(rec)
+    if problems:
+        rec["status"] = "fail"
+        rec["errors"] = int(rec.get("errors") or 0) + 1
+        rec["error_code"] = problems[0][0]
+    path = os.path.join(results_dir, gid + ".json")
+    tmp = path + ".tmp.%d" % os.getpid()
+    with open(tmp, "w", encoding="utf-8") as handle:
+        handle.write(canonical(rec))
+    os.replace(tmp, path)
+    return 0
+
+
+def _tree_size(root):
+    total = 0
+    for base, _dirs, files in os.walk(root):
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(base, name))
+            except OSError:
+                pass
+    return total
+
+
+def _file_size(path):
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return 0
+
+
+def _sha256_file(path):
+    digest = hashlib.sha256()
+    try:
+        with open(path, "rb") as handle:
+            for chunk in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+    except OSError:
+        return ""
+
+
+def _source_metadata(root):
+    git_head = "unknown"
+    git_dirty = None
+    try:
+        import subprocess
+        git_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root,
+                                  capture_output=True, text=True, timeout=10).stdout.strip() or "unknown"
+        status = subprocess.run(["git", "status", "--porcelain"], cwd=root,
+                                capture_output=True, text=True, timeout=10).stdout
+        git_dirty = bool(status.strip())
+    except Exception:
+        pass
+    digest = hashlib.sha256()
+    for sub in ("src", "include", "scripts", "tests"):
+        base = os.path.join(root, sub)
+        if not os.path.isdir(base):
+            continue
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames.sort()
+            for name in sorted(filenames):
+                path = os.path.join(dirpath, name)
+                rel = os.path.relpath(path, root)
+                try:
+                    with open(path, "rb") as handle:
+                        content = handle.read()
+                except OSError:
+                    continue
+                digest.update(rel.encode("utf-8") + b"\0" + hashlib.sha256(content).digest())
+    makefile = os.path.join(root, "Makefile")
+    if os.path.isfile(makefile):
+        with open(makefile, "rb") as handle:
+            digest.update(b"Makefile\0" + hashlib.sha256(handle.read()).digest())
+    return {
+        "git_head": git_head,
+        "git_dirty": git_dirty,
+        "tree_hash": digest.hexdigest(),
+    }
+
+
+def _bounded_history(path, records, max_records):
+    """Append records to a JSONL history file, keeping at most max_records lines."""
+    existing = []
+    if os.path.isfile(path):
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                existing = [line for line in handle.read().splitlines() if line.strip()]
+        except OSError:
+            existing = []
+    merged = existing + [canonical(record) for record in records]
+    if len(merged) > max_records:
+        merged = merged[-max_records:]
+    tmp = path + ".tmp.%d" % os.getpid()
+    with open(tmp, "w", encoding="utf-8") as handle:
+        for line in merged:
+            handle.write(line + "\n")
+    os.replace(tmp, path)
+    return len(merged)
+
+
+def cmd_finalize(argv):
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--results-dir", required=True)
+    parser.add_argument("--config-json", required=True)
+    parser.add_argument("--order", required=True)
+    parser.add_argument("--total-elapsed", type=float, required=True)
+    parser.add_argument("--net-mode", required=True)
+    parser.add_argument("--out-summary", required=True)
+    parser.add_argument("--out-jsonl", required=True)
+    parser.add_argument("--out-manifest", required=True)
+    parser.add_argument("--out-history", required=True)
+    parser.add_argument("--root", required=True)
+    parser.add_argument("--artifact-dir", default="")
+    parser.add_argument("--gate-logs-dir", default="")
+    args = parser.parse_args(argv)
+
+    cfg_obj, cfg_err = strict_load_file(args.config_json)
+    if cfg_err:
+        print("E_CONFIG: cannot read resolved config (%s)" % cfg_err, file=sys.stderr)
+        return 2
+    config = cfg_obj
+    values = config.get("values", {})
+    order = [gid for gid in args.order.split(",") if gid]
+
+    records = []
+    problems = []
+    for gid in order:
+        path = os.path.join(args.results_dir, gid + ".json")
+        rec, code = strict_load_file(path)
+        if code:
+            records.append(failure_record(gid, "E_MISSING" if code == "E_MISSING" else code,
+                                          "gate result missing/corrupt: " + code,
+                                          values.get("gate_budget_s", 0.0)))
+            problems.append((code, "gate %s: %s" % (gid, code)))
+            continue
+        for code, detail in validate_gate_record(rec):
+            problems.append((code, "gate %s: %s" % (gid, detail)))
+        records.append(rec)
+
+    summary, summary_problems = summarize_gates(records, config, order, args.net_mode, args.total_elapsed)
+    for code, detail in summary_problems:
+        problems.append((code, detail))
+    if summary is None:
+        print("E_EMPTY: no gate records were produced", file=sys.stderr)
+        return 3
+
+    # stream gate records to JSONL (one compact record per line, canonical order)
+    with open(args.out_jsonl, "w", encoding="utf-8") as handle:
+        for rec in summary["gates"]:
+            handle.write(canonical(rec) + "\n")
+
+    source = _source_metadata(args.root)
+    binary_path = os.path.join(args.root, "wubu_fast")
+    binary = {
+        "path": "wubu_fast",
+        "sha256": _sha256_file(binary_path) if os.path.isfile(binary_path) else "",
+        "size_bytes": _file_size(binary_path),
+    }
+    manifest = {
+        "schema": SCHEMA_MANIFEST,
+        "runner": "scripts/wubu_regression_eval.sh",
+        "net_mode": args.net_mode,
+        "config_fingerprint": config.get("fingerprint", ""),
+        "config": values,
+        "seed": values.get("seed"),
+        "source": source,
+        "binary": binary,
+        "gates": summary["gates"],
+        "digest": summary["digest"],
+        "totals": summary["totals"],
+    }
+    problems.extend(validate_manifest(manifest))
+    with open(args.out_manifest, "w", encoding="utf-8") as handle:
+        handle.write(canonical(manifest))
+
+    artifact_bytes = _tree_size(args.artifact_dir) if args.artifact_dir else 0
+    for path in (args.out_summary, args.out_jsonl, args.out_manifest, args.out_history):
+        artifact_bytes += _file_size(path)
+    budget_bytes = int(float(values.get("artifact_budget_mb", 0.0)) * 1024 * 1024)
+    summary["artifacts"] = {"bytes": artifact_bytes, "budget_bytes": budget_bytes,
+                            "within": artifact_bytes <= budget_bytes}
+    if artifact_bytes > budget_bytes:
+        problems.append(("E_ARTIFACT", "artifact footprint %d > budget %d" % (artifact_bytes, budget_bytes)))
+    with open(args.out_summary, "w", encoding="utf-8") as handle:
+        handle.write(canonical(summary))
+    summary_bytes = _file_size(args.out_summary)
+    log_bytes = _tree_size(args.gate_logs_dir) if args.gate_logs_dir else 0
+    summary["output"] = {"gate_log_bytes": log_bytes, "summary_bytes": summary_bytes,
+                         "compactness_ratio": round(log_bytes / max(summary_bytes, 1), 2)}
+    with open(args.out_summary, "w", encoding="utf-8") as handle:
+        handle.write(canonical(summary))
+
+    history_records = [
+        {"schema": SCHEMA_HISTORY, "kind": "run", "digest": summary["digest"],
+         "net_mode": args.net_mode, "config_fingerprint": summary["config_fingerprint"],
+         "totals": summary["totals"]},
+    ]
+    for rec in summary["gates"]:
+        history_records.append({"schema": SCHEMA_HISTORY, "kind": "gate", "id": rec["id"],
+                                "status": rec["status"], "elapsed_s": rec["elapsed_s"],
+                                "checks": rec["checks"], "errors": rec["errors"],
+                                "error_code": rec["error_code"]})
+    kept = _bounded_history(args.out_history, history_records,
+                            int(values.get("history_max_records", 50)))
+
+    print(canonical({"digest": summary["digest"], "totals": summary["totals"],
+                     "artifacts": summary["artifacts"], "history_records": kept,
+                     "problems": ["%s: %s" % p for p in problems]}))
+    if problems:
+        for code, detail in problems:
+            print("E: %s: %s" % (code, detail), file=sys.stderr)
+        return 1
+    if summary["totals"]["failed"]:
+        return 1
+    return 0
+
+
+def cmd_replay(argv):
+    from argparse import ArgumentParser
+    parser = ArgumentParser()
+    parser.add_argument("--manifest", required=True)
+    args = parser.parse_args(argv)
+    manifest, code = strict_load_file(args.manifest)
+    if code:
+        print(canonical({"ok": False, "error_code": code, "manifest": args.manifest}))
+        return 2
+    problems = validate_manifest(manifest)
+    if problems:
+        print(canonical({"ok": False, "error_code": problems[0][0],
+                         "problems": ["%s: %s" % p for p in problems]}))
+        return 1
+    recomputed = semantic_digest(manifest["gates"])
+    ok = recomputed == manifest["digest"]
+    print(canonical({"ok": ok, "digest": recomputed, "gates": len(manifest["gates"]),
+                     "source_tree_hash": manifest.get("source", {}).get("tree_hash", ""),
+                     "config_fingerprint": manifest.get("config_fingerprint", "")}))
+    return 0 if ok else 1
+
+
+def wilson_ci(k, n, z=Z95):
+    """Analytic Wilson score interval on a proportion (0..1)."""
+    if n <= 0:
+        return (0.0, 0.0)
+    p = k / float(n)
+    z2 = z * z
+    denom = 1.0 + z2 / n
+    center = (p + z2 / (2.0 * n)) / denom
+    half = z * math.sqrt((p * (1.0 - p) + z2 / (4.0 * n)) / n) / denom
+    return (max(0.0, center - half), min(1.0, center + half))
+
+
+def wilson_ci_oracle_p(phat, n, z=Z95):
+    """Brute-force bisection oracle on a proportion: solve |phat-p|/sqrt(p(1-p)/n) == z."""
+    if n <= 0:
+        return (0.0, 0.0)
+    phat = min(1.0, max(0.0, float(phat)))
+
+    def stat(p):
+        if p <= 0.0 or p >= 1.0:
+            return float("inf")
+        return abs(phat - p) / math.sqrt(p * (1.0 - p) / n)
+
+    def bisect_lower(lo, hi):
+        # below the lower root: stat > z ; above it: stat < z
+        for _ in range(200):
+            mid = 0.5 * (lo + hi)
+            if stat(mid) < z:
+                hi = mid
+            else:
+                lo = mid
+        return 0.5 * (lo + hi)
+
+    def bisect_upper(lo, hi):
+        # below the upper root: stat < z ; above it: stat > z
+        for _ in range(200):
+            mid = 0.5 * (lo + hi)
+            if stat(mid) < z:
+                lo = mid
+            else:
+                hi = mid
+        return 0.5 * (lo + hi)
+
+    lo = 0.0 if phat <= 0.0 else bisect_lower(0.0, phat)
+    hi = 1.0 if phat >= 1.0 else bisect_upper(phat, 1.0)
+    return (lo, hi)
+
+
+def wilson_ci_oracle(k, n, z=Z95):
+    return wilson_ci_oracle_p(k / float(n) if n > 0 else 0.0, n, z)
+
+
+def _make_record(gid, status="pass", elapsed=0.1, checks=1, errors=0, code="", message="ok"):
+    return {
+        "schema": SCHEMA_GATE, "id": gid, "status": status, "rc": 0 if status == "pass" else 1,
+        "elapsed_s": elapsed, "budget_s": 300.0, "mode": "local", "checks": checks,
+        "errors": errors, "error_code": code, "message": message,
+    }
+
+
+def _self_test_config():
+    values, problems = coerce_config({})
+    assert not problems, problems
+    return {"fingerprint": config_fingerprint(values), "values": values}
+
+
+def cmd_self_test(argv):
+    from argparse import ArgumentParser
+    parser = ArgumentParser()
+    parser.add_argument("--fuzz-lengths", type=int, default=1000)
+    parser.add_argument("--seed", type=int, default=2026)
+    parser.add_argument("--json-out", default="")
+    args = parser.parse_args(argv)
+
+    checks = 0
+    failures = []
+
+    def check(name, cond, detail=""):
+        nonlocal checks
+        checks += 1
+        if not cond:
+            failures.append("%s: %s" % (name, detail))
+
+    cfg = _self_test_config()
+    order = ["A1", "A2", "B", "C", "D", "E"]
+    boundary = {}
+
+    # Boundary: empty artifact -> deterministic E_EMPTY
+    empty_summary, empty_problems = summarize_gates([], cfg, order, "offline", 0.0)
+    check("boundary.empty", empty_summary is None and empty_problems
+          and empty_problems[0][0] == "E_EMPTY", str(empty_problems))
+    boundary["empty"] = "E_EMPTY"
+
+    # Boundary: singleton
+    single = _make_record("A1")
+    s1, p1 = summarize_gates([single], cfg, order, "offline", 0.2)
+    check("boundary.singleton", not p1 and s1["totals"]["passed"] == 1, str(p1))
+    boundary["singleton"] = "ok"
+
+    # Boundary: unaligned (3 records, workers=4)
+    three = [_make_record(g) for g in ("A1", "B", "C")]
+    s3, p3 = summarize_gates(three, cfg, order, "offline", 0.3)
+    check("boundary.unaligned", not p3 and s3["totals"]["gates"] == 3, str(p3))
+    boundary["unaligned"] = "ok"
+
+    # Boundary: non-multiple-of-width (7 records, width 4) -> order-independent digest
+    seven = [_make_record(g) for g in ("A1", "A2", "B", "C", "D", "E", "A1")][:7]
+    shuffled = list(reversed(seven))
+    sa, pa = summarize_gates(seven, cfg, order, "offline", 0.4)
+    sb, pb = summarize_gates(shuffled, cfg, order, "offline", 0.4)
+    check("boundary.non_multiple_width",
+          not pa and not pb and sa["digest"] == sb["digest"]
+          and [r["id"] for r in sa["gates"]] == [r["id"] for r in sb["gates"]], "")
+    boundary["non_multiple_width"] = "ok"
+
+    # Boundary: capacity limit -> history bounded to max records
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        hist = os.path.join(tmp, "history.jsonl")
+        kept = _bounded_history(hist, [{"i": i} for i in range(120)], 50)
+        lines = open(hist, encoding="utf-8").read().splitlines()
+        check("boundary.capacity_limit", kept == 50 and len(lines) == 50, "%d/%d" % (kept, len(lines)))
+    boundary["capacity_limit"] = "ok"
+
+    # Malformed fixtures: deterministic rejection codes, 100% rejection
+    malformed = {
+        "empty": ("", "E_EMPTY"),
+        "truncated": ('{"schema":"wubu.regression.gate/1"', "E_JSON"),
+        "resolve_missing": (canonical({"id": "A1"}), "E_SCHEMA"),
+        "nonfinite": ('{"schema":"wubu.regression.gate/1","id":"A1","status":"pass","rc":0,'
+                      '"elapsed_s":NaN,"budget_s":1.0,"mode":"local","checks":1,"errors":0,'
+                      '"error_code":"","message":"x"}', "E_NONFINITE"),
+        "bad_type": (canonical({"schema": SCHEMA_GATE, "id": "A1", "status": "pass", "rc": 0,
+                                "elapsed_s": "abc", "budget_s": 1.0, "mode": "local",
+                                "checks": 1, "errors": 0, "error_code": "", "message": "x"}), "E_SCHEMA"),
+        "bad_status": (canonical(dict(_make_record("A1"), status="maybe")), "E_SCHEMA"),
+        "missing_artifact": (None, "E_MISSING"),
+    }
+    rejected = 0
+    for name, (payload, expected) in malformed.items():
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "fixture.json")
+            if payload is not None:
+                with open(path, "w", encoding="utf-8") as handle:
+                    handle.write(payload)
+            obj, code = strict_load_file(path)
+            if not code and isinstance(obj, dict):
+                problems = validate_gate_record(obj)
+                code = problems[0][0] if problems else "OK"
+            if code == expected:
+                rejected += 1
+            check("malformed." + name, code == expected, "got %s want %s" % (code, expected))
+    check("malformed.100pct", rejected == len(malformed), "%d/%d" % (rejected, len(malformed)))
+
+    # Corrupted JSON digest -> E_DIGEST
+    good = _make_record("A1")
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "manifest.json")
+        manifest = {"schema": SCHEMA_MANIFEST, "source": {}, "binary": {},
+                    "config": {}, "config_fingerprint": "", "seed": 0,
+                    "gates": [good], "digest": "0" * 64}
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(canonical(manifest))
+        obj, code = strict_load_file(path)
+        problems = validate_manifest(obj)
+        check("malformed.digest", problems and problems[0][0] == "E_DIGEST", str(problems))
+
+    # Numeric oracle: Wilson CI vs brute-force bisection over multiple seeds
+    rng = random.Random(args.seed)
+    max_rel_err = 0.0
+    oracle_cases = 0
+    for sample_n in (1, 3, 17, 100, 250):
+        for k in sorted({0, sample_n, sample_n // 2, rng.randrange(0, sample_n + 1)}):
+            lo, hi = wilson_ci(k, sample_n)
+            olo, ohi = wilson_ci_oracle(k, sample_n)
+            oracle_cases += 1
+            for a, b in ((lo, olo), (hi, ohi)):
+                err = abs(a - b) / max(abs(b), 1e-9)
+                max_rel_err = max(max_rel_err, err)
+                check("oracle.wilson", err <= 1e-4, "k=%d n=%d %r vs %r" % (k, sample_n, a, b))
+    check("oracle.seeds", oracle_cases >= 15, str(oracle_cases))
+
+    # Differential check against scripts/eval_scorecard.py's Wilson implementation
+    scorecard_ok = True
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "eval_scorecard_under_test", os.path.join(os.getcwd(), "scripts", "eval_scorecard.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        for acc, n in ((0.0, 10), (25.0, 10), (50.0, 4), (100.0, 7), (73.0, 33)):
+            lo_p, hi_p, hw_p = mod._wilson_ci95(acc, n)
+            olo, ohi = wilson_ci_oracle_p(acc / 100.0, n)
+            if abs(lo_p - olo * 100.0) > 0.02 or abs(hi_p - ohi * 100.0) > 0.02:
+                scorecard_ok = False
+    except Exception as exc:  # pragma: no cover - import guard
+        scorecard_ok = False
+        failures.append("oracle.scorecard import: %s" % exc)
+    check("oracle.scorecard_parity", scorecard_ok, "eval_scorecard Wilson drift")
+
+    # Discrete paths: exact digest match / mismatch
+    a = [_make_record("A1"), _make_record("B")]
+    b = [_make_record("A1"), _make_record("B")]
+    c = [_make_record("A1"), _make_record("B", status="fail", errors=1, code="E_GATE")]
+    check("discrete.exact_match", semantic_digest(a) == semantic_digest(b), "")
+    check("discrete.exact_mismatch", semantic_digest(a) != semantic_digest(c), "")
+
+    # Fuzz: deterministic corpus of fuzz_lengths payload sizes, zero crashes
+    fuzz_crashes = 0
+    fuzz_roundtrips = 0
+    alphabet = '{}[]",:0123456789.eE+-truefalsnl abcXYZ\\\n\t'
+    frng = random.Random(args.seed ^ 0x5A5A)
+    for length in range(args.fuzz_lengths):
+        payload = "".join(frng.choice(alphabet) for _ in range(length))
+        try:
+            parsed = strict_loads(payload)
+            if isinstance(parsed, dict):
+                validate_gate_record(parsed)
+        except (ValueError, TypeError, KeyError):
+            pass
+        except Exception:
+            fuzz_crashes += 1
+        record = _make_record("F%d" % (length % 7), message=("m" * (length % 64)))
+        try:
+            round_trip = strict_loads(canonical(record))
+            if round_trip == record and semantic_digest([record]) == semantic_digest([round_trip]):
+                fuzz_roundtrips += 1
+        except Exception:
+            fuzz_crashes += 1
+    check("fuzz.lengths", fuzz_roundtrips == args.fuzz_lengths,
+          "%d/%d" % (fuzz_roundtrips, args.fuzz_lengths))
+    check("fuzz.crashes", fuzz_crashes == 0, str(fuzz_crashes))
+
+    # Config round-trip: CLI/env/config values survive coercion, ranges fail closed
+    rt_ok = True
+    for key, spec in CONFIG_SPEC.items():
+        probe = {"workers": 3, "gate_budget_s": 12.5, "total_budget_s": 100.0,
+                 "bn2_max": 0.5, "bpc_drop_min": 0.2, "domain_regression_tol": 0.05,
+                 "gate_o_steps": 5, "gate_o_batch": 2, "gate_o_workers": 1,
+                 "smoke_steps": 3, "smoke_batch": 2, "smoke_workers": 1,
+                 "min_test_suites": 2, "min_sniff_checks": 1, "min_board_checks": 1,
+                 "min_docket_charges": 1, "lexicon_real_min": 0.7, "lexicon_gib_max": 0.6,
+                 "lexicon_min_words": 100,
+                 "artifact_budget_mb": 10.0,
+                 "history_max_records": 5, "seed": 7, "fuzz_lengths": 10,
+                 "fuzz_seed": 9, "offline": "online"}
+        values, problems = coerce_config(probe)
+        if problems or values.get(key) != probe[key]:
+            rt_ok = False
+    check("config.roundtrip", rt_ok, "config/CLI value round-trip")
+    bad_values, bad_problems = coerce_config({"workers": 0, "bn2_max": 2.0, "offline": "bogus"})
+    check("config.range_validation", len(bad_problems) == 3, str(bad_problems))
+    check("config.fingerprint",
+          config_fingerprint({"a": 1}) != config_fingerprint({"a": 2}), "")
+    _ = bad_values
+
+    result = {
+        "schema": SCHEMA_SELFTEST,
+        "checks": checks,
+        "failures": failures,
+        "passed": not failures,
+        "boundary": boundary,
+        "malformed_rejected": rejected,
+        "malformed_total": len(malformed),
+        "oracle_cases": oracle_cases,
+        "oracle_max_rel_err": max_rel_err,
+        "fuzz_lengths": args.fuzz_lengths,
+        "fuzz_crashes": fuzz_crashes,
+        "fuzz_roundtrips": fuzz_roundtrips,
+    }
+    if args.json_out:
+        with open(args.json_out, "w", encoding="utf-8") as handle:
+            handle.write(canonical(result))
+    print(canonical(result))
+    return 0 if not failures else 1
+
+
+def main(argv):
+    if len(argv) < 2:
+        sys.stderr.write("usage: wubu_reg_lib.py <bootstrap|emit|finalize|replay|self-test> ...\n")
+        return 2
+    command = argv[1]
+    rest = argv[2:]
+    if command == "bootstrap":
+        return cmd_bootstrap(rest)
+    if command == "emit":
+        return cmd_emit(rest)
+    if command == "finalize":
+        return cmd_finalize(rest)
+    if command == "replay":
+        return cmd_replay(rest)
+    if command == "self-test":
+        return cmd_self_test(rest)
+    sys.stderr.write("unknown command: %s\n" % command)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
+PYLIB_EOF
+
+chmod +x "$LIB_PY"
+
+if ! BOOTSTRAP_OUT="$(python3 "$LIB_PY" bootstrap "$REG_TMP" "$@")"; then
+  exit 2
+fi
+eval "$BOOTSTRAP_OUT"
+
+if [ "$FLAG_HELP" -eq 1 ]; then
+  sed -n '2,34p' "$0"
+  exit 0
+fi
+if [ "$FLAG_PRINT_CONFIG" -eq 1 ]; then
+  cat "$CFG_JSON_PATH"
+  echo
+  exit 0
+fi
+
+ARCHIVE_DIR="${WUBU_REG_ARCHIVE_DIR:-${TMPDIR:-/tmp}/wubu_regression_archive}"
+mkdir -p "$ARCHIVE_DIR"
+RUN_JSON="${OPT_JSON_OUT:-${ARCHIVE_DIR}/summary.json}"
+RUN_JSONL="${OPT_JSONL_OUT:-${ARCHIVE_DIR}/gates.jsonl}"
+RUN_MANIFEST="${OPT_MANIFEST_OUT:-${ARCHIVE_DIR}/manifest.json}"
+RUN_HISTORY="${OPT_HISTORY_OUT:-${ARCHIVE_DIR}/history.jsonl}"
+mkdir -p "$(dirname "$RUN_JSON")" "$(dirname "$RUN_JSONL")" \
+         "$(dirname "$RUN_MANIFEST")" "$(dirname "$RUN_HISTORY")"
+
+if [ "$FLAG_REPLAY" -eq 1 ]; then
+  python3 "$LIB_PY" replay --manifest "$REPLAY_PATH"
+  exit $?
+fi
+
+if [ "$FLAG_SELF_TEST" -eq 1 ]; then
+  python3 "$LIB_PY" self-test --fuzz-lengths "$CFG_FUZZ_LENGTHS" --seed "$CFG_FUZZ_SEED"
+  exit $?
+fi
+
+# ---- Parallel worker scaling benchmark (identical outputs across worker counts)
+
+bench_worker() {
+  python3 -c '
+total = 0
+for i in range(3000000):
+    total = (total * 131 + i) % 1000003
+print(total)
+'
+}
+
+bench_pool() {
+  local workers="$1" odir="$2"
+  mkdir -p "$odir"
+  local launched=0 idx
+  for idx in 1 2 3 4 5 6 7 8; do
+    bench_worker >"$odir/job_${idx}.out" &
+    launched=$((launched + 1))
+    if [ "$launched" -ge "$workers" ]; then
+      wait -n || true
+      launched=$((launched - 1))
+    fi
+  done
+  wait || true
+}
+
+if [ "$FLAG_BENCHMARK" -eq 1 ]; then
+  BENCH_DIR="${REG_TMP}/bench"
+  B0="$(date +%s.%N)"
+  bench_pool 1 "$BENCH_DIR/w1"
+  B1="$(date +%s.%N)"
+  B2="$(date +%s.%N)"
+  bench_pool "$CFG_WORKERS" "$BENCH_DIR/w4"
+  B3="$(date +%s.%N)"
+  T1="$(awk -v a="$B0" -v b="$B1" 'BEGIN { printf "%.3f", (b - a) }')"
+  T4="$(awk -v a="$B2" -v b="$B3" 'BEGIN { printf "%.3f", (b - a) }')"
+  python3 - "$BENCH_DIR" "$T1" "$T4" "$CFG_WORKERS" <<'PYBENCH'
+import hashlib, json, os, sys
+root, t1, t4, workers = sys.argv[1], float(sys.argv[2]), float(sys.argv[3]), int(sys.argv[4])
+def digest(sub):
+    h = hashlib.sha256()
+    for idx in range(1, 9):
+        path = os.path.join(root, sub, "job_%d.out" % idx)
+        with open(path, "rb") as handle:
+            h.update(handle.read())
+    return h.hexdigest()
+d1, d4 = digest("w1"), digest("w4")
+print(json.dumps({"workers_1_s": t1, "workers_%d_s" % workers: t4,
+                  "speedup": round(t1 / t4, 2) if t4 > 0 else 0.0,
+                  "identical_outputs": d1 == d4,
+                  "outputs_digest": d1}, sort_keys=True))
+PYBENCH
+  exit 0
+fi
+
+# ---- Gate result bookkeeping -------------------------------------------------
+
+GATE_ID=""
+GATE_MODE="local"
+GATE_T0="0"
+GATE_CHECKS=0
+GATE_ERRORS=0
+GATE_TMP=""
+
+gate_begin() {
+  GATE_ID="$1"
+  GATE_MODE="${2:-local}"
+  GATE_T0="$(date +%s.%N)"
+  GATE_CHECKS=0
+  GATE_ERRORS=0
+  GATE_TMP="${REG_TMP}/g/${GATE_ID}"
+  mkdir -p "$GATE_TMP"
+}
+
+gate_emit() {
+  local id="$1" status="$2" rc="$3" message="$4" code="${5:-}"
+  local t1 elapsed over
+  t1="$(date +%s.%N)"
+  elapsed="$(awk -v a="$GATE_T0" -v b="$t1" 'BEGIN { printf "%.3f", (b - a) }')"
+  over="$(awk -v e="$elapsed" -v b="$CFG_GATE_BUDGET_S" 'BEGIN { print (e > b) ? 1 : 0 }')"
+  if [ "$over" = "1" ] && [ "$status" = "pass" ]; then
+    status="fail"
+    rc="1"
+    code="E_BUDGET"
+    echo "[FAIL] Gate ${id}: budget exceeded (${elapsed}s > ${CFG_GATE_BUDGET_S}s)" >&2
+    GATE_ERRORS=$((GATE_ERRORS + 1))
+  fi
+  python3 "$LIB_PY" emit "$RESULTS_DIR" "$id" "$status" "$rc" "$elapsed" \
+    "$CFG_GATE_BUDGET_S" "$GATE_MODE" "$GATE_CHECKS" "$GATE_ERRORS" "$code" "$message" || true
+}
 
 gate_pass() {
-  echo "[PASS] $1"
-  PASS=$((PASS + 1))
+  local message="$1"
+  local id="${2:-}"
+  if [ -z "$id" ]; then
+    id="$(printf '%s\n' "$message" | sed -n 's/^Gate \([A-Za-z0-9][A-Za-z0-9]*\):.*/\1/p')"
+  fi
+  if [ -z "$id" ]; then
+    id="${GATE_ID}"
+  fi
+  GATE_CHECKS=$((GATE_CHECKS + 1))
+  echo "[PASS] $message"
+  gate_emit "$id" "pass" 0 "$message" ""
 }
 
 gate_fail() {
-  echo "[FAIL] $1" >&2
-  FAIL=$((FAIL + 1))
+  local id="$1" message="$2" code="${3:-E_GATE}"
+  GATE_ERRORS=$((GATE_ERRORS + 1))
+  echo "[FAIL] $message" >&2
+  gate_emit "$id" "fail" 1 "$message" "$code"
 }
 
-echo "=== WuBu Regression Eval Gate (jobs=$NPROC, strict_timeless=$STRICT_TIMELESS) ==="
+# ---- Shared helpers ----------------------------------------------------------
 
-# Gate A1: Zero versioned labels in code/tests/scripts/Makefile
-if grep -rnEi 'v0\.0[2-9]|v0_0[2-9]|v00[2-9]' src/ include/ tests/ scripts/ Makefile \
-     --exclude="wubu_regression_eval.sh" >/tmp/wubu_reg_p$$_a1.out 2>&1; then
-  cat /tmp/wubu_reg_p$$_a1.out >&2
-  gate_fail "Gate A1: Found forbidden versioned labels"
-else
-  gate_pass "Gate A1: Zero versioned labels in src/, include/, tests/, scripts/, Makefile"
-fi
-rm -f /tmp/wubu_reg_p$$_a1.out
+probe_online() {
+  timeout 6 python3 - <<'PYPROBE' >/dev/null 2>&1
+import socket, sys
+try:
+    socket.setdefaulttimeout(2.0)
+    sock = socket.create_connection(("huggingface.co", 443), timeout=2.0)
+    sock.close()
+except Exception:
+    sys.exit(1)
+sys.exit(0)
+PYPROBE
+}
 
-# Gate A2: Timeless Naming Rule — ZERO version-coded filenames or C symbols
-# Enforce timeless naming across the entire tree.
-# While on a pre-rename branch, enforce ZERO *new* version-coded filenames or C symbols in git diff / untracked files.
-if [ ! -f src/wubu_"v"001.c ] || [ "$STRICT_TIMELESS" = "1" ]; then
-  VER_FILES="$(find src include tests scripts -maxdepth 2 -type f 2>/dev/null | grep -Ei 'v0*0[0-9]|v0[._]0[0-9]' || true)"
-  VER_SYMS="$(grep -rnEi '\b(wubu_[v]00[0-9]|WuBu[V]00[0-9]|WUBU_[V]00[0-9]|v[0]0[0-9]|v[0]\.[0][0-9])\b' src/ include/ tests/ scripts/ Makefile .github/ AGENTS.md --exclude='wubu_regression_eval.sh' || true)"
-  if [ -n "$VER_FILES" ] || [ -n "$VER_SYMS" ]; then
-    [ -n "$VER_FILES" ] && echo "Version-coded filenames:" >&2 && echo "$VER_FILES" >&2
-    [ -n "$VER_SYMS" ] && echo "Version-coded C symbols:" >&2 && echo "$VER_SYMS" | head -n 30 >&2
-    gate_fail "Gate A2: Found version-coded filenames or C symbols"
-  else
-    gate_pass "Gate A2: Zero version-coded filenames or C symbols across src/, include/, tests/, scripts/, Makefile"
+# Cached build: gate E, O, P, Q and R all need the same fast binary. The
+# marker + flock make sure it is built exactly once per run.
+ensure_fast_build() {
+  local marker="${REG_TMP}/fast_build.ok"
+  if [ -f "$marker" ] && [ -x ./wubu_fast ]; then
+    return 0
   fi
-else
-  NEW_VER_FILES="$(git status --porcelain | awk '{print $NF}' | grep -Ei '^(src|include|tests|scripts)/.*(v0*0[0-9]|v0[._]0[0-9])' || true)"
-  # Fallback incremental check
-  NEW_VER_FILES="$(git status --porcelain | awk '$1 ~ /^(\?\?|A)/ {print $NF}' | grep -Ei '^(src|include|tests|scripts)/.*(v0*0[0-9]|v0[._]0[0-9])' || true)"
-  NEW_VER_SYMS="$(git diff HEAD -- src/ include/ tests/ | grep -E '^\+[^+]' | grep -Ei '\b(wubu_[v]00[0-9]|WuBu[V]00[0-9]|WUBU_[V]00[0-9]|v[0]0[0-9])\b' || true)"
-  if [ -n "$NEW_VER_FILES" ] || [ -n "$NEW_VER_SYMS" ]; then
-    [ -n "$NEW_VER_FILES" ] && echo "Newly added version-coded filenames:" >&2 && echo "$NEW_VER_FILES" >&2
-    [ -n "$NEW_VER_SYMS" ] && echo "Newly added version-coded C symbols:" >&2 && echo "$NEW_VER_SYMS" >&2
-    gate_fail "Gate A2: Found newly introduced version-coded filenames or C symbols"
-  else
-    gate_pass "Gate A2: Zero newly introduced version-coded filenames/C symbols (full-tree strict mode auto-enables post-rename or with STRICT_TIMELESS=1)"
+  (
+    flock 9
+    if [ -f "$marker" ] && [ -x ./wubu_fast ]; then
+      exit 0
+    fi
+    make -j"$NPROC" wubu-fast >"${REG_TMP}/fast_build.log" 2>&1 || exit 1
+    touch "$marker"
+  ) 9>"${REG_TMP}/build.lock"
+}
+
+# Tests hardcode scratch paths under /tmp (e.g. /tmp/wubu_test_kvfs_65k) and
+# leave page files behind on an aborted run. Reset only stale residue.
+reset_test_scratch() {
+  local dir="/tmp/wubu_test_kvfs_65k"
+  if [ -d "$dir" ]; then
+    local count
+    count="$(ls "$dir" 2>/dev/null | wc -l | tr -d ' ')"
+    if [ "${count:-0}" -gt 1 ]; then
+      python3 - "$dir" <<'PYCLR'
+import shutil, sys
+shutil.rmtree(sys.argv[1], ignore_errors=True)
+PYCLR
+    fi
   fi
-fi
+}
 
-# Gate B: Zero hardcoded manifold #define constants
-if grep -rnE '^[[:space:]]*#[[:space:]]*define[[:space:]]+WUBU_(TANGENT_BETA|MODEL_LAMBDA_CONF|LAMBDA_CONF|C_MIN_BASE|C_MIN_RATIO|LOOP_ALPHA)\b' \
-     src/ include/ tests/ >/tmp/wubu_reg_p$$_b.out 2>&1; then
-  cat /tmp/wubu_reg_p$$_b.out >&2
-  gate_fail "Gate B: Found hardcoded manifold #define constants"
-else
-  gate_pass "Gate B: Zero hardcoded manifold #define constants (all configurable via config + CLI)"
-fi
-rm -f /tmp/wubu_reg_p$$_b.out
+# Serialize test-binary execution: make test, make san and Gate N share
+# hardcoded /tmp paths inside the C suites.
+TEST_GATE_LOCK="${TMPDIR:-/tmp}/wubu_regression_test_binaries.lock"
 
-# Gate C: scripts/stream_parquet.py piped to head -c 4096 exits cleanly (no BrokenPipeError / SIGPIPE crash)
-set +e
-python3 scripts/stream_parquet.py --dataset HuggingFaceFW/fineweb-edu --config sample-10BT \
-  --batch-rows 5 --max-bytes 65536 2>/tmp/wubu_reg_p$$_c.err | head -c 4096 >/tmp/wubu_reg_p$$_c.out
-PS_ARR=("${PIPESTATUS[@]}")
-set -e
-SP_RC="${PS_ARR[0]}"
-SP_BYTES="$(wc -c < /tmp/wubu_reg_p$$_c.out)"
-if grep -qi "BrokenPipeError\|Traceback" /tmp/wubu_reg_p$$_c.err; then
-  cat /tmp/wubu_reg_p$$_c.err >&2
-  gate_fail "Gate C: stream_parquet.py emitted BrokenPipeError/Traceback on pipe close (rc=$SP_RC)"
-elif [ "$SP_RC" -eq 0 ] && [ "$SP_BYTES" -eq 4096 ]; then
-  gate_pass "Gate C: stream_parquet.py | head -c 4096 exited cleanly (rc=0, 4096 bytes, 0 stderr errors)"
-elif grep -qiE "URLError|Temporary failure|timed out|Name or service" /tmp/wubu_reg_p$$_c.err; then
-  python3 -c "import py_compile; py_compile.compile('scripts/stream_parquet.py', doraise=True)"
-  gate_pass "Gate C: stream_parquet.py syntax clean (HF offline in this environment; no BrokenPipeError)"
-else
-  cat /tmp/wubu_reg_p$$_c.err >&2
-  gate_fail "Gate C: stream_parquet.py unexpected exit rc=$SP_RC bytes=$SP_BYTES"
-fi
-rm -f /tmp/wubu_reg_p$$_c.err /tmp/wubu_reg_p$$_c.out
-
-# Gate D: Zero secrets/tokens in tracked files
-SECRET_RE='\b(ghp_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{20,}|keen_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{20,}|xai-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{30,})'
-if git ls-files -z | xargs -0 grep -nE "$SECRET_RE" >/tmp/wubu_reg_p$$_d.out 2>&1; then
-  cat /tmp/wubu_reg_p$$_d.out >&2
-  gate_fail "Gate D: Potential secret/token found in tracked files"
-else
-  gate_pass "Gate D: Zero secrets/tokens (ghp_, hf_, keen_, sk-, xai-, AIza) in tracked files"
-fi
-rm -f /tmp/wubu_reg_p$$_d.out
-
-# Gate F1 & F2: Build with -Werror, run unit tests (incl. self-describing .wubu warm-start partial load),
-# and run ASan+UBSan.
-if make -j"$NPROC" test >/tmp/wubu_reg_p$$_test.out 2>&1; then
-  if grep -q "loaded 27/28 tensors, 1 newly initialized, 1 skipped" /tmp/wubu_reg_p$$_test.out; then
-    gate_pass "Gate F1: make test passed under -Werror + verified self-describing .wubu warm-start partial load"
-  else
-    tail -n 20 /tmp/wubu_reg_p$$_test.out >&2
-    gate_fail "Gate F1: make test passed but warm-start partial load line missing"
-  fi
-else
-  tail -n 30 /tmp/wubu_reg_p$$_test.out >&2
-  gate_fail "Gate F1: make test failed"
-fi
-rm -f /tmp/wubu_reg_p$$_test.out
-
-if make -j"$NPROC" san >/tmp/wubu_reg_p$$_san.out 2>&1; then
-  gate_pass "Gate F2: make san (ASan + UBSan) passed 100% clean"
-else
-  tail -n 30 /tmp/wubu_reg_p$$_san.out >&2
-  gate_fail "Gate F2: make san failed"
-fi
-rm -f /tmp/wubu_reg_p$$_san.out
-
-# Gate E: Fast smoke test (interior ball closure max_bn2 < 0.80 + distinct curvatures across shells)
 FAST_BIN="./wubu_fast"
 FAST_TGT="wubu-fast"
-if make -j"$NPROC" "$FAST_TGT" >/tmp/wubu_reg_p$$_vfast.out 2>&1; then
-  SMOKE_TXT="/tmp/wubu_reg_p$$_smoke_corpus.txt"
-  SMOKE_CKPT="/tmp/wubu_reg_p$$_smoke.wubu"
-  python3 -c "
-s = 'WuBu nested Poincare ball hyperbolic geometry recursive self improvement C11 pretraining. ' * 200
-open('$SMOKE_TXT', 'w').write(s)
-"
-  "$FAST_BIN" --train "$SMOKE_TXT" --val "$SMOKE_TXT" --scale tiny --steps 20 --batch 4 --workers 2 \
-    --seed 42 --save "$SMOKE_CKPT" >/tmp/wubu_reg_p$$_smoke.out 2>&1
-  if python3 - /tmp/wubu_reg_p$$_smoke.out <<'PYEOF'
+SMOKE_TXT="${REG_TMP}/smoke_corpus.txt"
+SMOKE_CKPT="${REG_TMP}/smoke.wubu"
+LIVE_BOARD_CKPT="${REG_TMP}/live_board.wubu"
+
+NET_MODE="offline"
+if [ "$CFG_OFFLINE_MODE" = "online" ]; then
+  NET_MODE="online"
+elif [ "$CFG_OFFLINE_MODE" = "auto" ] && probe_online; then
+  NET_MODE="online"
+fi
+
+TOTAL_T0="$(date +%s.%N)"
+
+# ---- Gate bodies -------------------------------------------------------------
+
+gate_A1() {
+  gate_begin A1 local
+  local out="${GATE_TMP}/a1.out"
+  if grep -rnEi 'v0\.0[2-9]|v0_0[2-9]|v00[2-9]' src/ include/ tests/ scripts/ Makefile \
+       --exclude="wubu_regression_eval.sh" >"$out" 2>&1; then
+    cat "$out" >&2
+    gate_fail A1 "Gate A1: Found forbidden versioned labels" E_TIMELESS
+  else
+    gate_pass "Gate A1: Zero versioned labels in src/, include/, tests/, scripts/, Makefile"
+  fi
+}
+
+gate_A2() {
+  gate_begin A2 local
+  if [ ! -f src/wubu_"v"001.c ] || [ "$STRICT_TIMELESS" = "1" ]; then
+    local ver_files ver_syms
+    ver_files="$(find src include tests scripts -maxdepth 2 -type f 2>/dev/null | grep -Ei 'v0*0[0-9]|v0[._]0[0-9]' || true)"
+    ver_syms="$(grep -rnEi '\b(wubu_[v]00[0-9]|WuBu[V]00[0-9]|WUBU_[V]00[0-9]|v[0]0[0-9]|v[0]\.[0][0-9])\b' src/ include/ tests/ scripts/ Makefile .github/ AGENTS.md --exclude='wubu_regression_eval.sh' || true)"
+    if [ -n "$ver_files" ] || [ -n "$ver_syms" ]; then
+      [ -n "$ver_files" ] && echo "Version-coded filenames:" >&2 && echo "$ver_files" >&2
+      [ -n "$ver_syms" ] && echo "Version-coded C symbols:" >&2 && echo "$ver_syms" | head -n 30 >&2
+      gate_fail A2 "Gate A2: Found version-coded filenames or C symbols" E_TIMELESS
+    else
+      gate_pass "Gate A2: Zero version-coded filenames or C symbols across src/, include/, tests/, scripts/, Makefile"
+    fi
+  else
+    local new_files new_syms
+    new_files="$(git status --porcelain | awk '$1 ~ /^(\?\?|A)/ {print $NF}' | grep -Ei '^(src|include|tests|scripts)/.*(v0*0[0-9]|v0[._]0[0-9])' || true)"
+    new_syms="$(git diff HEAD -- src/ include/ tests/ | grep -E '^\+[^+]' | grep -Ei '\b(wubu_[v]00[0-9]|WuBu[V]00[0-9]|WUBU_[V]00[0-9]|v[0]0[0-9])\b' || true)"
+    if [ -n "$new_files" ] || [ -n "$new_syms" ]; then
+      [ -n "$new_files" ] && echo "Newly added version-coded filenames:" >&2 && echo "$new_files" >&2
+      [ -n "$new_syms" ] && echo "Newly added version-coded C symbols:" >&2 && echo "$new_syms" >&2
+      gate_fail A2 "Gate A2: Found newly introduced version-coded filenames or C symbols" E_TIMELESS
+    else
+      gate_pass "Gate A2: Zero newly introduced version-coded filenames/C symbols (full-tree strict mode auto-enables post-rename or with STRICT_TIMELESS=1)"
+    fi
+  fi
+}
+
+gate_B() {
+  gate_begin B local
+  if grep -rnE '^[[:space:]]*#[[:space:]]*define[[:space:]]+WUBU_(TANGENT_BETA|MODEL_LAMBDA_CONF|LAMBDA_CONF|C_MIN_BASE|C_MIN_RATIO|LOOP_ALPHA)\b' \
+       src/ include/ tests/ >"${GATE_TMP}/b.out" 2>&1; then
+    cat "${GATE_TMP}/b.out" >&2
+    gate_fail B "Gate B: Found hardcoded manifold #define constants" E_MANIFOLD
+  else
+    gate_pass "Gate B: Zero hardcoded manifold #define constants (all configurable via config + CLI)"
+  fi
+}
+
+gate_C() {
+  local mode="offline"
+  [ "$NET_MODE" = "online" ] && mode="online"
+  gate_begin C "$mode"
+  local out="${GATE_TMP}/c.out"
+  local err="${GATE_TMP}/c.err"
+  if [ "$NET_MODE" != "online" ]; then
+    if python3 -c "import py_compile; py_compile.compile('scripts/stream_parquet.py', doraise=True)"; then
+      gate_pass "Gate C: stream_parquet.py syntax clean (offline mode: network unavailable, live path skipped)"
+    else
+      gate_fail C "Gate C: stream_parquet.py syntax check failed (offline mode)" E_SCHEMA
+    fi
+    return
+  fi
+  set +e
+  python3 scripts/stream_parquet.py --dataset HuggingFaceFW/fineweb-edu --config sample-10BT \
+    --batch-rows 5 --max-bytes 65536 2>"$err" | head -c 4096 >"$out"
+  local arr=("${PIPESTATUS[@]}")
+  set -e
+  local rc="${arr[0]}"
+  local bytes
+  bytes="$(wc -c < "$out")"
+  if grep -qi "BrokenPipeError\|Traceback" "$err"; then
+    cat "$err" >&2
+    gate_fail C "Gate C: stream_parquet.py emitted BrokenPipeError/Traceback on pipe close (rc=$rc)" E_STREAM
+  elif [ "$rc" -eq 0 ] && [ "$bytes" -eq 4096 ]; then
+    gate_pass "Gate C: stream_parquet.py | head -c 4096 exited cleanly (online, rc=0, 4096 bytes, 0 stderr errors)"
+  elif grep -qiE "URLError|Temporary failure|timed out|Name or service" "$err"; then
+    python3 -c "import py_compile; py_compile.compile('scripts/stream_parquet.py', doraise=True)"
+    gate_pass "Gate C: stream_parquet.py syntax clean (online probe succeeded, HF unreachable -> offline fallback, no BrokenPipeError)"
+  else
+    cat "$err" >&2
+    gate_fail C "Gate C: stream_parquet.py unexpected exit rc=$rc bytes=$bytes" E_STREAM
+  fi
+}
+
+gate_D() {
+  gate_begin D local
+  local secret_re='\b(ghp_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{20,}|keen_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{20,}|xai-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{30,})'
+  if git ls-files -z | xargs -0 grep -nE "$secret_re" >"${GATE_TMP}/d.out" 2>&1; then
+    cat "${GATE_TMP}/d.out" >&2
+    gate_fail D "Gate D: Potential secret/token found in tracked files" E_SECRET
+  else
+    gate_pass "Gate D: Zero secrets/tokens (ghp_, hf_, keen_, sk-, xai-, AIza) in tracked files"
+  fi
+}
+
+gate_F1() {
+  gate_begin F1 local
+  local log="${GATE_TMP}/test.out"
+  reset_test_scratch
+  (
+    flock 8
+    make -j"$NPROC" test
+  ) 8>"$TEST_GATE_LOCK" >"$log" 2>&1
+  local rc=$?
+  if [ "$rc" -eq 0 ]; then
+    if grep -q "loaded 27/28 tensors, 1 newly initialized, 1 skipped" "$log"; then
+      gate_pass "Gate F1: make test passed under -Werror + verified self-describing .wubu warm-start partial load"
+    else
+      tail -n 20 "$log" >&2
+      gate_fail F1 "Gate F1: make test passed but warm-start partial load line missing" E_SCHEMA
+    fi
+  else
+    tail -n 30 "$log" >&2
+    gate_fail F1 "Gate F1: make test failed" E_TEST
+  fi
+}
+
+gate_F2() {
+  gate_begin F2 local
+  local log="${GATE_TMP}/san.out"
+  reset_test_scratch
+  (
+    flock 8
+    make -j"$NPROC" san
+  ) 8>"$TEST_GATE_LOCK" >"$log" 2>&1
+  local rc=$?
+  if [ "$rc" -eq 0 ]; then
+    gate_pass "Gate F2: make san (ASan + UBSan) passed 100% clean"
+  else
+    tail -n 30 "$log" >&2
+    gate_fail F2 "Gate F2: make san failed" E_SAN
+  fi
+}
+
+gate_E() {
+  gate_begin E local
+  if ! ensure_fast_build; then
+    tail -n 20 "${REG_TMP}/fast_build.log" >&2 2>/dev/null || true
+    gate_fail E "Gate E: fast binary build failed" E_BUILD
+    return
+  fi
+  local log="${GATE_TMP}/smoke.out"
+  python3 - "$SMOKE_TXT" <<'PYCORPUS'
+import sys
+text = "WuBu nested Poincare ball hyperbolic geometry recursive self improvement C11 pretraining. " * 200
+open(sys.argv[1], "w", encoding="utf-8").write(text)
+PYCORPUS
+  "$FAST_BIN" --train "$SMOKE_TXT" --val "$SMOKE_TXT" --scale tiny --steps "$CFG_SMOKE_STEPS" \
+    --batch "$CFG_SMOKE_BATCH" --workers "$CFG_SMOKE_WORKERS" --seed "$CFG_SEED" \
+    --save "$SMOKE_CKPT" >"$log" 2>&1
+  if python3 - "$log" "$CFG_BN2_MAX" <<'PYEOF'
 import re, sys
 txt = open(sys.argv[1], errors="ignore").read()
+bn2_max = float(sys.argv[2])
 m = list(re.finditer(r"c=\[([0-9.,]+)\]\s*\|\s*bn2=([0-9.]+)", txt))
 if not m:
     print("No curvature/bn2 line found in smoke output", file=sys.stderr)
@@ -149,196 +1443,317 @@ if not m:
 last = m[-1]
 cs = [float(x) for x in last.group(1).split(",")]
 bn2 = float(last.group(2))
-if not (bn2 < 0.80):
-    print(f"Interior ball closure violated: bn2={bn2} >= 0.80", file=sys.stderr)
+if not (bn2 < bn2_max):
+    print(f"Interior ball closure violated: bn2={bn2} >= {bn2_max}", file=sys.stderr)
     sys.exit(1)
 if len(set(round(x, 4) for x in cs)) < len(cs):
     print(f"Curvatures not distinct across shells: {cs}", file=sys.stderr)
     sys.exit(1)
-print(f"Smoke OK: bn2={bn2:.4f} < 0.80, distinct curvatures={cs}")
+print(f"Smoke OK: bn2={bn2:.4f} < {bn2_max:.2f}, distinct curvatures={cs}")
 PYEOF
   then
-    gate_pass "Gate E: Smoke test verified interior ball closure (bn2 < 0.80) and distinct shell curvatures"
+    gate_pass "Gate E: Smoke test verified interior ball closure (bn2 < ${CFG_BN2_MAX}) and distinct shell curvatures"
   else
-    gate_fail "Gate E: Smoke test failed ball closure or curvature check"
+    gate_fail E "Gate E: Smoke test failed ball closure or curvature check" E_NUMERIC
   fi
-  # Gate G: Checkpoint inspector/verifier/manifest + train/val overlap check (W2500-2048, W2500-2057, W2500-2378, W2500-2397)
-  SMOKE_MAN="/tmp/wubu_reg_p$$_smoke.manifest.json"
-  SMOKE_VAL2="/tmp/wubu_reg_p$$_smoke_disjoint.txt"
-  python3 -c "open('$SMOKE_VAL2','w').write('Completely separate held out validation strings alpha beta gamma delta. '*80)"
-  if python3 scripts/wubu_ckpt_tool.py verify "$SMOKE_CKPT" >/tmp/wubu_reg_p$$_g.out 2>&1 &&      python3 scripts/wubu_ckpt_tool.py manifest "$SMOKE_CKPT" --write "$SMOKE_MAN" >>/tmp/wubu_reg_p$$_g.out 2>&1 &&      python3 scripts/wubu_ckpt_tool.py manifest "$SMOKE_CKPT" --verify "$SMOKE_MAN" >>/tmp/wubu_reg_p$$_g.out 2>&1 &&      python3 scripts/wubu_ckpt_tool.py overlap --train "$SMOKE_TXT" --val "$SMOKE_VAL2" >>/tmp/wubu_reg_p$$_g.out 2>&1; then
+}
+
+gate_G() {
+  gate_begin G local
+  local man="${GATE_TMP}/smoke.manifest.json"
+  local val2="${GATE_TMP}/smoke_disjoint.txt"
+  local log="${GATE_TMP}/g.out"
+  python3 - "$val2" <<'PYVAL'
+import sys
+open(sys.argv[1], "w", encoding="utf-8").write(
+    "Completely separate held out validation strings alpha beta gamma delta. " * 80)
+PYVAL
+  if python3 scripts/wubu_ckpt_tool.py verify "$SMOKE_CKPT" >"$log" 2>&1 && \
+     python3 scripts/wubu_ckpt_tool.py manifest "$SMOKE_CKPT" --write "$man" >>"$log" 2>&1 && \
+     python3 scripts/wubu_ckpt_tool.py manifest "$SMOKE_CKPT" --verify "$man" >>"$log" 2>&1 && \
+     python3 scripts/wubu_ckpt_tool.py overlap --train "$SMOKE_TXT" --val "$val2" >>"$log" 2>&1; then
     gate_pass "Gate G: wubu_ckpt_tool.py verify + SHA-256 manifest seal/verify + overlap check passed"
   else
-    cat /tmp/wubu_reg_p$$_g.out >&2
-    gate_fail "Gate G: wubu_ckpt_tool.py failed"
+    cat "$log" >&2
+    gate_fail G "Gate G: wubu_ckpt_tool.py failed" E_CKPT
   fi
-  rm -f "$SMOKE_MAN" "$SMOKE_VAL2" /tmp/wubu_reg_p$$_g.out
+}
 
-  # Gate I: Live 2026 Scorecard offline smoke check (Wilson CI95 + domain BPC + delta)
-  SMOKE_SC="/tmp/wubu_reg_p$$_scorecard.json"
-  SMOKE_HIST="/tmp/wubu_reg_p$$_history.jsonl"
-  if python3 scripts/eval_scorecard.py --checkpoint "$SMOKE_CKPT" --bin "$FAST_BIN"        --offline --n-samples 4 --val-domains smoke="$SMOKE_TXT"        --out "$SMOKE_SC" --history-jsonl "$SMOKE_HIST" >/tmp/wubu_reg_p$$_i.out 2>&1 &&      python3 -c "import json; d=json.load(open('$SMOKE_SC')); assert 'ci95_half_width' in d['benchmarks']['arc_easy'] and 'smoke' in d['domain_bpc']"; then
-    gate_pass "Gate I: eval_scorecard.py --offline verified Wilson 95% CI, domain BPC & history JSONL"
+gate_I() {
+  gate_begin I local
+  local sc="${GATE_TMP}/scorecard.json"
+  local hist="${GATE_TMP}/history.jsonl"
+  local log="${GATE_TMP}/i.out"
+  if python3 scripts/eval_scorecard.py --checkpoint "$SMOKE_CKPT" --bin "$FAST_BIN" \
+       --offline --n-samples 4 --val-domains smoke="$SMOKE_TXT" \
+       --out "$sc" --history-jsonl "$hist" >"$log" 2>&1 && \
+     python3 - "$sc" <<'PYEOF'
+import json, math, sys
+d = json.load(open(sys.argv[1]))
+assert 'ci95_half_width' in d['benchmarks']['arc_easy'] and 'smoke' in d['domain_bpc']
+def walk(node):
+    if isinstance(node, bool):
+        return True
+    if isinstance(node, (int, float)):
+        return math.isfinite(float(node))
+    if isinstance(node, dict):
+        return all(walk(v) for v in node.values())
+    if isinstance(node, list):
+        return all(walk(v) for v in node)
+    return True
+assert walk(d), "non-finite metric in scorecard"
+PYEOF
+  then
+    gate_pass "Gate I: eval_scorecard.py --offline verified Wilson 95% CI, domain BPC & history JSONL (all metrics finite)"
   else
-    cat /tmp/wubu_reg_p$$_i.out >&2
-    gate_fail "Gate I: eval_scorecard.py --offline failed"
+    cat "$log" >&2
+    gate_fail I "Gate I: eval_scorecard.py --offline failed" E_SCORECARD
   fi
-  rm -f "$SMOKE_SC" "$SMOKE_HIST" /tmp/wubu_reg_p$$_i.out
+}
 
-  # Gate J: Wave 3C mmap load, loop sweep, scorecard JSON + budget gate, and journal/KV inspection
-  SMOKE_SCJ="/tmp/wubu_reg_p$$_scj.json"
-  if "$FAST_BIN" --eval "$SMOKE_CKPT" --val "$SMOKE_TXT" --mmap-load --eval-stride 16 --sweep-loops --scorecard-json "$SMOKE_SCJ" >/tmp/wubu_reg_p$$_j.out 2>&1 &&
-     python3 scripts/wubu_ckpt_tool.py inspect "$SMOKE_CKPT" --json >/tmp/wubu_reg_p$$_j2.json &&
-     python3 -c "import json; d=json.load(open('/tmp/wubu_reg_p$$_j2.json')); assert d['journal']['committed'] is True; assert d['kv']['vocab_kind']=='byte256'; assert 'cfg_hash' in d['kv'] and 'curvatures' in d['kv']; sc=json.load(open('$SMOKE_SCJ')); assert sc['model']=='WuBu' and sc['params']>0"; then
+gate_J() {
+  gate_begin J local
+  local scj="${GATE_TMP}/scj.json"
+  local inspect="${GATE_TMP}/inspect.json"
+  local log="${GATE_TMP}/j.out"
+  if "$FAST_BIN" --eval "$SMOKE_CKPT" --val "$SMOKE_TXT" --mmap-load --eval-stride 16 \
+       --sweep-loops --scorecard-json "$scj" >"$log" 2>&1 && \
+     python3 scripts/wubu_ckpt_tool.py inspect "$SMOKE_CKPT" --json >"$inspect" && \
+     python3 - "$inspect" "$scj" <<'PYEOF'
+import json, math, sys
+d = json.load(open(sys.argv[1]))
+assert d['journal']['committed'] is True
+assert d['kv']['vocab_kind'] == 'byte256'
+assert 'cfg_hash' in d['kv'] and 'curvatures' in d['kv']
+sc = json.load(open(sys.argv[2]))
+assert sc['model'] == 'WuBu' and sc['params'] > 0
+assert all(math.isfinite(float(v)) for v in sc.values() if isinstance(v, (int, float)) and not isinstance(v, bool))
+PYEOF
+  then
     gate_pass "Gate J: Wave 3C mmap load, strided loop-sweep, scorecard JSON, journal & KV metadata verified"
   else
-    cat /tmp/wubu_reg_p$$_j.out >&2 || true
-    gate_fail "Gate J: Wave 3C smoke check failed"
+    cat "$log" >&2 2>/dev/null || true
+    gate_fail J "Gate J: Wave 3C smoke check failed" E_SCORECARD
   fi
-  rm -f "$SMOKE_SCJ" /tmp/wubu_reg_p$$_j.out /tmp/wubu_reg_p$$_j2.json "$SMOKE_CKPT.journal"
+}
 
-  # Gate K: Wave 4C file_size_bytes verify, 13-gram contamination, domain regression gate, CLI bounds & eval-history JSONL
-  SMOKE_W4_HIST="/tmp/wubu_reg_p$$_w4_hist.jsonl"
-  SMOKE_W4_SC="/tmp/wubu_reg_p$$_w4_sc.json"
-  SMOKE_W4_VAL="/tmp/wubu_reg_p$$_w4_disjoint.txt"
-  rm -f "$SMOKE_W4_HIST" "$SMOKE_W4_SC" "$SMOKE_W4_VAL"
-  python3 -c "open('$SMOKE_W4_VAL','w').write('Unrelated held-out geometry validation paragraphs 1234567890. '*80)"
-  if ! "$FAST_BIN" --train "$SMOKE_TXT" --steps 1 --workers 99 --save /tmp/wubu_reg_p$$_never.wubu >/dev/null 2>&1 &&
-     "$FAST_BIN" --train "$SMOKE_TXT" --val "$SMOKE_W4_VAL" --scale tiny --steps 2 --accum-steps 2 --batch 4 --workers 2 --eval-history "$SMOKE_W4_HIST" --save "$SMOKE_CKPT" >/tmp/wubu_reg_p$$_k.out 2>&1 &&
-     python3 scripts/wubu_ckpt_tool.py verify "$SMOKE_CKPT" --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['healthy'] and d['file_size_ok']" &&
-     python3 scripts/eval_scorecard.py --checkpoint "$SMOKE_CKPT" --bin "$FAST_BIN" --offline --n-samples 4 --val-domains smoke="$SMOKE_W4_VAL" --check-contamination "$SMOKE_TXT:$SMOKE_W4_VAL" --domain-regression-tol 0.10 --out "$SMOKE_W4_SC" >>/tmp/wubu_reg_p$$_k.out 2>&1 &&
-     python3 -c "import json; d=json.load(open('$SMOKE_W4_SC')); assert d['contamination']['passed'] and d['domain_regression_gate']['passed']; lines=[json.loads(l) for l in open('$SMOKE_W4_HIST') if l.strip()]; assert len(lines)>=1 and 'val_bpc' in lines[0]"; then
+gate_K() {
+  gate_begin K local
+  local hist="${GATE_TMP}/w4_hist.jsonl"
+  local sc="${GATE_TMP}/w4_sc.json"
+  local val="${GATE_TMP}/w4_disjoint.txt"
+  local log="${GATE_TMP}/k.out"
+  local never="${GATE_TMP}/never.wubu"
+  python3 - "$val" <<'PYVAL'
+import sys
+open(sys.argv[1], "w", encoding="utf-8").write(
+    "Unrelated held-out geometry validation paragraphs 1234567890. " * 80)
+PYVAL
+  if ! "$FAST_BIN" --train "$SMOKE_TXT" --steps 1 --workers 99 --save "$never" >/dev/null 2>&1 && \
+     "$FAST_BIN" --train "$SMOKE_TXT" --val "$val" --scale tiny --steps 2 --accum-steps 2 \
+       --batch "$CFG_SMOKE_BATCH" --workers "$CFG_SMOKE_WORKERS" --eval-history "$hist" \
+       --save "$SMOKE_CKPT" >"$log" 2>&1 && \
+     python3 scripts/wubu_ckpt_tool.py verify "$SMOKE_CKPT" --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['healthy'] and d['file_size_ok']" && \
+     python3 scripts/eval_scorecard.py --checkpoint "$SMOKE_CKPT" --bin "$FAST_BIN" --offline --n-samples 4 \
+       --val-domains smoke="$val" --check-contamination "$SMOKE_TXT:$val" \
+       --domain-regression-tol "$CFG_DOMAIN_TOL" --out "$sc" >>"$log" 2>&1 && \
+     python3 - "$sc" "$hist" <<'PYEOF'
+import json, math, sys
+d = json.load(open(sys.argv[1]))
+assert d['contamination']['passed'] and d['domain_regression_gate']['passed']
+lines = [json.loads(l) for l in open(sys.argv[2]) if l.strip()]
+assert len(lines) >= 1 and 'val_bpc' in lines[0]
+assert all(math.isfinite(float(x['val_bpc'])) for x in lines if 'val_bpc' in x)
+PYEOF
+  then
     gate_pass "Gate K: Wave 4C CLI bounds, accum-steps, eval-history JSONL, file_size_ok, 13-gram contamination & domain regression gate verified"
   else
-    cat /tmp/wubu_reg_p$$_k.out >&2 || true
-    gate_fail "Gate K: Wave 4C verification failed"
+    cat "$log" >&2 2>/dev/null || true
+    gate_fail K "Gate K: Wave 4C verification failed" E_SCORECARD
   fi
-  rm -f "$SMOKE_W4_HIST" "$SMOKE_W4_SC" "$SMOKE_W4_VAL" /tmp/wubu_reg_p$$_k.out /tmp/wubu_reg_p$$_never.wubu
-  # Gate L: Wave 5C Multi-Basin Parquet Router, 2026 NIAH/RULER/Code-Math Scorecard, and Checkpoint Prune/Provenance
-  SMOKE_W5_SC="/tmp/wubu_reg_p$$_w5_sc.json"
-  SMOKE_W5_DIR="/tmp/wubu_reg_p$$_w5_prune"
-  rm -rf "$SMOKE_W5_SC" "$SMOKE_W5_DIR"
-  mkdir -p "$SMOKE_W5_DIR"
-  cp "$SMOKE_CKPT" "$SMOKE_W5_DIR/c1.wubu" && cp "$SMOKE_CKPT" "$SMOKE_W5_DIR/c2.wubu" && cp "$SMOKE_CKPT" "$SMOKE_W5_DIR/c3.wubu"
-  if python3 scripts/stream_parquet.py --basin-profile agi_mix --dry-run-mix 500 --seed 42 >/tmp/wubu_reg_p$$_l1.json 2>&1 &&
-     python3 -c "import json; d=json.load(open('/tmp/wubu_reg_p$$_l1.json')); assert len(d['counts'])==6 and sum(d['counts'].values())==500" &&
-     python3 scripts/eval_scorecard.py --self-test >/tmp/wubu_reg_p$$_l2.json 2>&1 &&
-     python3 scripts/eval_scorecard.py --checkpoint "$SMOKE_CKPT" --bin "$FAST_BIN" --offline --benchmarks long_context --n-samples 3 --niah-probe-bytes 256 --out "$SMOKE_W5_SC" >/tmp/wubu_reg_p$$_l3.out 2>&1 &&
-     python3 -c "import json; d=json.load(open('$SMOKE_W5_SC')); assert set(d['benchmarks'].keys())=={'niah_single','niah_multi','ruler_reasoning','longbench_code_math'} and d['tokenizer_hygiene']['bytes_per_token']==1.0" &&
-     python3 scripts/wubu_ckpt_tool.py inspect "$SMOKE_CKPT" --json | python3 -c "import json,sys; kv=json.load(sys.stdin)['kv']; assert kv['format_rev']==1 and kv['endian']==16909060 and 'crc32c_tensors' in kv and 'build_id' in kv" &&
-     python3 scripts/wubu_ckpt_tool.py prune --dir "$SMOKE_W5_DIR" --keep 2 --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert len(d['kept'])==2 and len(d['removed'])==1"; then
+}
+
+gate_L() {
+  gate_begin L local
+  local sc="${GATE_TMP}/w5_sc.json"
+  local prune_dir="${GATE_TMP}/w5_prune"
+  local l1="${GATE_TMP}/l1.json"
+  local l2="${GATE_TMP}/l2.json"
+  local l3="${GATE_TMP}/l3.out"
+  mkdir -p "$prune_dir"
+  cp "$SMOKE_CKPT" "$prune_dir/c1.wubu"
+  cp "$SMOKE_CKPT" "$prune_dir/c2.wubu"
+  cp "$SMOKE_CKPT" "$prune_dir/c3.wubu"
+  if python3 scripts/stream_parquet.py --basin-profile agi_mix --dry-run-mix 500 --seed 42 >"$l1" 2>&1 && \
+     python3 - "$l1" <<'PYEOF' &&
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert len(d['counts']) == 6 and sum(d['counts'].values()) == 500
+PYEOF
+     python3 scripts/eval_scorecard.py --self-test >"$l2" 2>&1 && \
+     python3 scripts/eval_scorecard.py --checkpoint "$SMOKE_CKPT" --bin "$FAST_BIN" --offline \
+       --benchmarks long_context --n-samples 3 --niah-probe-bytes 256 --out "$sc" >"$l3" 2>&1 && \
+     python3 - "$sc" <<'PYEOF' &&
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert set(d['benchmarks'].keys()) == {'niah_single', 'niah_multi', 'ruler_reasoning', 'longbench_code_math'}
+assert d['tokenizer_hygiene']['bytes_per_token'] == 1.0
+PYEOF
+     python3 scripts/wubu_ckpt_tool.py inspect "$SMOKE_CKPT" --json | python3 -c "import json,sys; kv=json.load(sys.stdin)['kv']; assert kv['format_rev']==1 and kv['endian']==16909060 and 'crc32c_tensors' in kv and 'build_id' in kv" && \
+     python3 scripts/wubu_ckpt_tool.py prune --dir "$prune_dir" --keep 2 --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert len(d['kept'])==2 and len(d['removed'])==1"; then
     gate_pass "Gate L: Wave 5C Multi-Basin Router, 2026 NIAH/RULER/Code-Math Scorecard, Provenance KVs & Prune verified"
   else
-    cat /tmp/wubu_reg_p$$_l1.json /tmp/wubu_reg_p$$_l2.json /tmp/wubu_reg_p$$_l3.out >&2 2>/dev/null || true
-    gate_fail "Gate L: Wave 5C verification failed"
+    cat "$l1" "$l2" "$l3" >&2 2>/dev/null || true
+    gate_fail L "Gate L: Wave 5C verification failed" E_SCORECARD
   fi
-  rm -rf "$SMOKE_W5_SC" "$SMOKE_W5_DIR" /tmp/wubu_reg_p$$_l1.json /tmp/wubu_reg_p$$_l2.json /tmp/wubu_reg_p$$_l3.out
-  rm -f "$SMOKE_TXT" "$SMOKE_CKPT" /tmp/wubu_reg_p$$_smoke.out
-else
-  tail -n 20 /tmp/wubu_reg_p$$_vfast.out >&2
-  gate_fail "Gate E: fast binary build failed"
-fi
-rm -f /tmp/wubu_reg_p$$_vfast.out
+}
 
-# Gate H: stream_parquet.py Domain 04 offline self-test (quality filter, MinHash dedup, DoReMi, anneal, DRR)
-if python3 scripts/stream_parquet.py --self-test >/tmp/wubu_reg_p$$_h.out 2>&1; then
-  gate_pass "Gate H: stream_parquet.py --self-test passed (QualityFilter, MinHash LSH dedup, DoReMi, Anneal, DRR)"
-else
-  cat /tmp/wubu_reg_p$$_h.out >&2
-  gate_fail "Gate H: stream_parquet.py --self-test failed"
-fi
-rm -f /tmp/wubu_reg_p$$_h.out
-
-# Gate M: Wave 6A Omni modality-bundle surgery (OMNI-110) + Omni Intelligence Scorecard (OMNI-121)
-if python3 scripts/wubu_ckpt_tool.py omni-verify /tmp/test_wubu_wave6a_src.wubuomni --json >/tmp/wubu_reg_p$$_m.json 2>&1 &&
-   python3 -c "import json; d=json.load(open('/tmp/wubu_reg_p$$_m.json')); assert d['healthy'] and d['n_tensors']==2" &&
-   python3 scripts/wubu_ckpt_tool.py omni-extract /tmp/test_wubu_wave6a_src.wubuomni --modality image --out /tmp/test_wubu_wave6a_extract_gate.wubuomni >/dev/null 2>&1 &&
-   python3 scripts/wubu_ckpt_tool.py omni-graft --dst /tmp/test_wubu_wave6a_dst.wubuomni --src /tmp/test_wubu_wave6a_src.wubuomni --modality image --out /tmp/test_wubu_wave6a_graft_gate.wubuomni >/dev/null 2>&1 &&
-   python3 scripts/wubu_ckpt_tool.py omni-diff /tmp/test_wubu_wave6a_dst.wubuomni /tmp/test_wubu_wave6a_graft_gate.wubuomni --json >/tmp/wubu_reg_p$$_m2.json 2>&1 &&
-   python3 -c "import json; d=json.load(open('/tmp/wubu_reg_p$$_m2.json')); assert d['added']==['mod.vision_zephyr.stem'] and not d['removed']" &&
-   python3 scripts/eval_scorecard.py --omni-self-test >/tmp/wubu_reg_p$$_m3.json 2>&1 &&
-   python3 -c "import json; d=json.load(open('/tmp/wubu_reg_p$$_m3.json')); assert d['omni_self_test']=='PASS'"; then
-  gate_pass "Gate M: Wave 6A Omni modality bundle surgery (verify/extract/graft/diff) & Omni Intelligence Scorecard self-test passed"
-else
-  cat /tmp/wubu_reg_p$$_m.json /tmp/wubu_reg_p$$_m2.json /tmp/wubu_reg_p$$_m3.json >&2 2>/dev/null || true
-  gate_fail "Gate M: Wave 6A Omni surgery or Omni Intelligence Scorecard failed"
-fi
-rm -f /tmp/wubu_reg_p$$_m.json /tmp/wubu_reg_p$$_m2.json /tmp/wubu_reg_p$$_m3.json /tmp/test_wubu_wave6a_extract_gate.wubuomni /tmp/test_wubu_wave6a_graft_gate.wubuomni
-
-# Gate N0: All public include/wubu_*.h headers compile together in one C11 TU
-if ./scripts/check_all_headers.sh >/tmp/wubu_reg_p$$_gate_n_$$0.out 2>&1; then
-  gate_pass "Gate N0: All include/wubu_*.h headers compile together in one C11 TU (-Wall -Wextra -Werror)"
-else
-  cat /tmp/wubu_reg_p$$_gate_n_$$0.out >&2
-  gate_fail "Gate N0: Public headers do not compile together in a single TU"
-fi
-rm -f /tmp/wubu_reg_p$$_gate_n_$$0.out
-
-# Gate N: Compile and run ALL C11 test suites under -O2 -Wall -Wextra -Werror with zero warnings
-GATE_N_DIR="/tmp/wubu_reg_p$$_gate_n_$$"
-rm -rf "$GATE_N_DIR"
-mkdir -p "$GATE_N_DIR/mod"
-GATE_N_OK=1
-GATE_N_COUNT=0
-GATE_N_EXPECTED="$(find tests -maxdepth 1 -name 'test_*.c' | wc -l | tr -d ' ')"
-for src in src/*.c; do
-  base="$(basename "$src" .c)"
-  case "$base" in main|wubu_main) continue ;; esac
-    OPT_F="-O2"; case "$src" in *bitball*) OPT_F="-O3 -march=native" ;; esac
-  if ! gcc -std=c11 $OPT_F -Wall -Wextra -Werror -Iinclude -D_POSIX_C_SOURCE=200809L \
-       -c "$src" -o "$GATE_N_DIR/mod/$base.o" >"$GATE_N_DIR/compile.log" 2>&1; then
-    echo "Gate N: module compile failed: $src" >&2
-    cat "$GATE_N_DIR/compile.log" >&2
-    GATE_N_OK=0
-    break
+gate_H() {
+  gate_begin H local
+  local log="${GATE_TMP}/h.out"
+  if python3 scripts/stream_parquet.py --self-test >"$log" 2>&1; then
+    gate_pass "Gate H: stream_parquet.py --self-test passed (QualityFilter, MinHash LSH dedup, DoReMi, Anneal, DRR)"
+  else
+    cat "$log" >&2
+    gate_fail H "Gate H: stream_parquet.py --self-test failed" E_TEST
   fi
-  if grep -qi 'warning:' "$GATE_N_DIR/compile.log"; then
-    echo "Gate N: compiler warning in $src" >&2
-    cat "$GATE_N_DIR/compile.log" >&2
-    GATE_N_OK=0
-    break
-  fi
-done
-if [ "$GATE_N_OK" -eq 1 ]; then
-  for tsrc in tests/test_*.c; do
-    tname="$(basename "$tsrc" .c)"
-    tbin="$GATE_N_DIR/$tname"
-    OPT_F="-O2"; case "$tsrc" in *bitball*) OPT_F="-O3 -march=native" ;; esac
-    if ! gcc -std=c11 $OPT_F -Wall -Wextra -Werror -Iinclude -D_POSIX_C_SOURCE=200809L \
-         "$tsrc" "$GATE_N_DIR"/mod/*.o -o "$tbin" -lm -lpthread \
-         >"$GATE_N_DIR/compile.log" 2>&1; then
-      echo "Gate N: test compile failed: $tsrc" >&2
-      cat "$GATE_N_DIR/compile.log" >&2
-      GATE_N_OK=0
-      break
-    fi
-    if grep -qi 'warning:' "$GATE_N_DIR/compile.log"; then
-      echo "Gate N: compiler warning in $tsrc" >&2
-      cat "$GATE_N_DIR/compile.log" >&2
-      GATE_N_OK=0
-      break
-    fi
-    if ! "$tbin" >"$GATE_N_DIR/$tname.log" 2>&1; then
-      echo "Gate N: test FAILED: $tname" >&2
-      tail -n 20 "$GATE_N_DIR/$tname.log" >&2
-      GATE_N_OK=0
-      break
-    fi
-    GATE_N_COUNT=$((GATE_N_COUNT + 1))
-  done
-fi
-if [ "$GATE_N_OK" -eq 1 ] && [ "$GATE_N_EXPECTED" -ge 13 ] && [ "$GATE_N_COUNT" -eq "$GATE_N_EXPECTED" ]; then
-  gate_pass "Gate N: All $GATE_N_COUNT C11 test suites compiled (-O2 -Wall -Wextra -Werror, 0 warnings) and passed"
-else
-  gate_fail "Gate N: Test suite gate failed ($GATE_N_COUNT/$GATE_N_EXPECTED suites passed)"
-fi
-rm -rf "$GATE_N_DIR"
+}
 
-# Gate O: End-to-end wubu_fast training quality gate (200 deterministic steps)
-GATE_O_DIR="/tmp/wubu_reg_p$$_gate_o"
-rm -rf "$GATE_O_DIR"
-mkdir -p "$GATE_O_DIR"
-python3 - "$GATE_O_DIR" <<'PYEOF'
+gate_M() {
+  gate_begin M local
+  local m1="${GATE_TMP}/m1.json"
+  local m2="${GATE_TMP}/m2.json"
+  local m3="${GATE_TMP}/m3.json"
+  local extract="/tmp/test_wubu_wave6a_extract_gate.wubuomni"
+  local graft="/tmp/test_wubu_wave6a_graft_gate.wubuomni"
+  if python3 scripts/wubu_ckpt_tool.py omni-verify /tmp/test_wubu_wave6a_src.wubuomni --json >"$m1" 2>&1 && \
+     python3 -c "import json; d=json.load(open('$m1')); assert d['healthy'] and d['n_tensors']==2" && \
+     python3 scripts/wubu_ckpt_tool.py omni-extract /tmp/test_wubu_wave6a_src.wubuomni --modality image --out "$extract" >/dev/null 2>&1 && \
+     python3 scripts/wubu_ckpt_tool.py omni-graft --dst /tmp/test_wubu_wave6a_dst.wubuomni --src /tmp/test_wubu_wave6a_src.wubuomni --modality image --out "$graft" >/dev/null 2>&1 && \
+     python3 scripts/wubu_ckpt_tool.py omni-diff /tmp/test_wubu_wave6a_dst.wubuomni "$graft" --json >"$m2" 2>&1 && \
+     python3 -c "import json; d=json.load(open('$m2')); assert d['added']==['mod.vision_zephyr.stem'] and not d['removed']" && \
+     python3 scripts/eval_scorecard.py --omni-self-test >"$m3" 2>&1 && \
+     python3 -c "import json; d=json.load(open('$m3')); assert d['omni_self_test']=='PASS'"; then
+    gate_pass "Gate M: Wave 6A Omni modality bundle surgery (verify/extract/graft/diff) & Omni Intelligence Scorecard self-test passed"
+  else
+    cat "$m1" "$m2" "$m3" >&2 2>/dev/null || true
+    gate_fail M "Gate M: Wave 6A Omni surgery or Omni Intelligence Scorecard failed" E_OMNI
+  fi
+  rm -f "$extract" "$graft"
+}
+
+gate_N0() {
+  gate_begin N0 local
+  local log="${GATE_TMP}/n0.out"
+  if ./scripts/check_all_headers.sh >"$log" 2>&1; then
+    gate_pass "Gate N0: All include/wubu_*.h headers compile together in one C11 TU (-Wall -Wextra -Werror)"
+  else
+    cat "$log" >&2
+    gate_fail N0 "Gate N0: Public headers do not compile together in a single TU" E_BUILD
+  fi
+}
+
+gate_N() {
+  gate_begin N local
+  local gate_dir="${REG_TMP}/gate_n"
+  local moddir="${gate_dir}/mod"
+  local log="${gate_dir}/compile.log"
+  mkdir -p "$moddir" "$gate_dir"
+  local n_src
+  n_src="$(ls src/*.c | grep -vE '/(main|wubu_main)\.c$' | wc -l | tr -d ' ')"
+  local src_hash
+  src_hash="$( { cat src/*.c include/*.h Makefile 2>/dev/null; gcc -dumpmachine 2>/dev/null; uname -m; } | sha256sum | cut -d' ' -f1 )"
+  local cache_root="${WUBU_REG_CACHE_DIR:-${TMPDIR:-/tmp}/wubu_regression_cache}"
+  local cached="${cache_root}/gate_n/${src_hash}"
+  local use_cache=0
+  if [ "$FLAG_NO_BUILD_CACHE" -eq 0 ] && [ -d "$cached/mod" ] && \
+     [ "$(ls "$cached/mod"/*.o 2>/dev/null | wc -l | tr -d ' ')" -eq "$n_src" ]; then
+    use_cache=1
+    moddir="$cached/mod"
+  fi
+
+  GATE_N_OK=1
+  if [ "$use_cache" -eq 0 ]; then
+    for src in src/*.c; do
+      local base
+      base="$(basename "$src" .c)"
+      case "$base" in main|wubu_main) continue ;; esac
+      local opt_f="-O2"
+      case "$src" in *bitball*) opt_f="-O3 -march=native" ;; esac
+      if ! gcc -std=c11 $opt_f -Wall -Wextra -Werror -Iinclude -D_POSIX_C_SOURCE=200809L \
+           -c "$src" -o "$moddir/$base.o" >"$log" 2>&1; then
+        echo "Gate N: module compile failed: $src" >&2
+        cat "$log" >&2
+        GATE_N_OK=0
+        break
+      fi
+      if grep -qi 'warning:' "$log"; then
+        echo "Gate N: compiler warning in $src" >&2
+        cat "$log" >&2
+        GATE_N_OK=0
+        break
+      fi
+    done
+    if [ "$GATE_N_OK" -eq 1 ] && [ "$FLAG_NO_BUILD_CACHE" -eq 0 ]; then
+      mkdir -p "${cache_root}/gate_n"
+      local tmpc="${cache_root}/gate_n/.tmp.$$"
+      mkdir -p "$tmpc/mod"
+      cp "$moddir"/*.o "$tmpc/mod/" 2>/dev/null && [ ! -d "$cached" ] && mv "$tmpc" "$cached" 2>/dev/null || true
+    fi
+  fi
+
+  local tests_dir="${gate_dir}/tests"
+  mkdir -p "$tests_dir"
+  local expected count actual
+  expected="$(find tests -maxdepth 1 -name 'test_*.c' | wc -l | tr -d ' ')"
+  count=0
+  if [ "$GATE_N_OK" -eq 1 ]; then
+    (
+      flock 8
+      for tsrc in tests/test_*.c; do
+        tname="$(basename "$tsrc" .c)"
+        tbin="$tests_dir/$tname"
+        opt_f="-O2"
+        case "$tsrc" in *bitball*) opt_f="-O3 -march=native" ;; esac
+        if ! gcc -std=c11 $opt_f -Wall -Wextra -Werror -Iinclude -D_POSIX_C_SOURCE=200809L \
+             "$tsrc" "$moddir"/*.o -o "$tbin" -lm -lpthread >"$log" 2>&1; then
+          echo "Gate N: test compile failed: $tsrc" >&2
+          cat "$log" >&2
+          exit 1
+        fi
+        if grep -qi 'warning:' "$log"; then
+          echo "Gate N: compiler warning in $tsrc" >&2
+          cat "$log" >&2
+          exit 1
+        fi
+        if ! "$tbin" >"$tests_dir/$tname.log" 2>&1; then
+          echo "Gate N: test FAILED: $tname" >&2
+          tail -n 20 "$tests_dir/$tname.log" >&2
+          exit 1
+        fi
+        echo "$tname" >> "$tests_dir/passed.txt"
+        rm -f "$tbin"
+      done
+    ) 8>"$TEST_GATE_LOCK"
+    local rc=$?
+    if [ "$rc" -ne 0 ]; then
+      GATE_N_OK=0
+    fi
+    count="$(wc -l < "$tests_dir/passed.txt" 2>/dev/null | tr -d ' ' || echo 0)"
+  fi
+  actual="${count:-0}"
+  if [ "$GATE_N_OK" -eq 1 ] && [ "$expected" -ge "$CFG_MIN_TEST_SUITES" ] && [ "$actual" -eq "$expected" ]; then
+    gate_pass "Gate N: All $actual C11 test suites compiled (-O2 -Wall -Wextra -Werror, 0 warnings) and passed (object cache: $use_cache)"
+  else
+    gate_fail N "Gate N: Test suite gate failed ($actual/$expected suites passed)" E_TEST
+  fi
+}
+
+gate_O() {
+  gate_begin O local
+  local dir="${GATE_TMP}/o"
+  mkdir -p "$dir"
+  python3 - "$dir" <<'PYEOF'
 import random, sys
 out = sys.argv[1]
 rng = random.Random(42)
@@ -349,17 +1764,20 @@ with open(out + "/train.txt", "w") as f:
 with open(out + "/val.txt", "w") as f:
     f.write("\n".join(lines[300:]))
 PYEOF
-if make -j"$NPROC" wubu-fast >"$GATE_O_DIR/build.log" 2>&1 && \
-   "$FAST_BIN" --train "$GATE_O_DIR/train.txt" --val "$GATE_O_DIR/val.txt" --scale tiny \
-     --steps 200 --batch 4 --workers 2 --seed 42 --save "$GATE_O_DIR/model.wubu" \
-     >"$GATE_O_DIR/train.log" 2>&1 && \
-   "$FAST_BIN" --eval "$GATE_O_DIR/model.wubu" --val "$GATE_O_DIR/val.txt" \
-     >"$GATE_O_DIR/eval.log" 2>&1; then
-  if GATE_O_SUMMARY="$(python3 - "$GATE_O_DIR/train.log" "$GATE_O_DIR/eval.log" <<'PYEOF'
+  if ensure_fast_build && \
+     "$FAST_BIN" --train "$dir/train.txt" --val "$dir/val.txt" --scale tiny \
+       --steps "$CFG_GATE_O_STEPS" --batch "$CFG_GATE_O_BATCH" --workers "$CFG_GATE_O_WORKERS" \
+       --seed "$CFG_SEED" --save "$dir/model.wubu" >"$dir/train.log" 2>&1 && \
+     "$FAST_BIN" --eval "$dir/model.wubu" --val "$dir/val.txt" >"$dir/eval.log" 2>&1; then
+    local summary
+    if summary="$(python3 - "$dir/train.log" "$dir/eval.log" "$CFG_BPC_DROP_MIN" "$CFG_BN2_MAX" "$CFG_GATE_O_STEPS" <<'PYEOF'
 import math, re, sys
 
 train_txt = open(sys.argv[1], errors="ignore").read()
 eval_txt = open(sys.argv[2], errors="ignore").read()
+bpc_drop_min = float(sys.argv[3])
+bn2_max = float(sys.argv[4])
+steps = int(sys.argv[5])
 
 if re.search(r"(?<![A-Za-z])(?:nan|inf)(?![A-Za-z])", train_txt + "\n" + eval_txt, re.I):
     print("ERROR: NaN/Inf detected in training transcript", file=sys.stderr)
@@ -373,8 +1791,8 @@ if not bpcs or not m_eval:
 first_bpc = bpcs[0]
 final_bpc = float(m_eval.group(1))
 drop = first_bpc - final_bpc
-if drop < 0.15:
-    print(f"ERROR: BPC drop {drop:.4f} < 0.15 (first={first_bpc:.4f}, final={final_bpc:.4f})", file=sys.stderr)
+if drop < bpc_drop_min:
+    print(f"ERROR: BPC drop {drop:.4f} < {bpc_drop_min:.2f} (first={first_bpc:.4f}, final={final_bpc:.4f})", file=sys.stderr)
     sys.exit(1)
 
 bn2 = [float(x) for x in re.findall(r"\bbn2=([0-9.]+)", train_txt)]
@@ -383,8 +1801,8 @@ if not bn2:
     print("ERROR: could not parse bn2 values", file=sys.stderr)
     sys.exit(1)
 max_bn2 = max(bn2)
-if max_bn2 >= 0.80:
-    print(f"ERROR: interior ball closure violated: max_bn2={max_bn2:.4f} >= 0.80", file=sys.stderr)
+if max_bn2 >= bn2_max:
+    print(f"ERROR: interior ball closure violated: max_bn2={max_bn2:.4f} >= {bn2_max}", file=sys.stderr)
     sys.exit(1)
 if "escaped-ball" in train_txt or "escaped-ball" in eval_txt:
     print("ERROR: escaped-ball alarm raised", file=sys.stderr)
@@ -401,34 +1819,33 @@ if not math.isfinite(throughput) or throughput <= 0.0:
     print(f"ERROR: invalid throughput {throughput}", file=sys.stderr)
     sys.exit(1)
 
-if "steps=200" not in train_txt:
-    print("ERROR: training did not complete 200 steps", file=sys.stderr)
+if f"steps={steps}" not in train_txt:
+    print(f"ERROR: training did not complete {steps} steps", file=sys.stderr)
     sys.exit(1)
 
-print(f"200-step training: BPC {first_bpc:.4f} -> {final_bpc:.4f} (drop {drop:.4f} >= 0.15), "
-      f"max_bn2={max_bn2:.4f} < 0.80, throughput={throughput:.1f} tok/s")
+print(f"{steps}-step training: BPC {first_bpc:.4f} -> {final_bpc:.4f} (drop {drop:.4f} >= {bpc_drop_min:.2f}), "
+      f"max_bn2={max_bn2:.4f} < {bn2_max}, throughput={throughput:.1f} tok/s")
 PYEOF
-  )"; then
-    echo "  $GATE_O_SUMMARY"
-    gate_pass "Gate O: $GATE_O_SUMMARY"
+    )"; then
+      echo "  $summary"
+      gate_pass "Gate O: $summary"
+    else
+      gate_fail O "Gate O: ${CFG_GATE_O_STEPS}-step training quality validation failed" E_NUMERIC
+    fi
   else
-    gate_fail "Gate O: 200-step training quality validation failed"
+    [ -f "$dir/train.log" ] && tail -n 10 "$dir/train.log" >&2 || true
+    gate_fail O "Gate O: wubu_fast ${CFG_GATE_O_STEPS}-step training/eval run failed" E_TRAIN
   fi
-else
-  [ -f "$GATE_O_DIR/train.log" ] && tail -n 10 "$GATE_O_DIR/train.log" >&2 || true
-  gate_fail "Gate O: wubu_fast 200-step training/eval run failed"
-fi
-LIVE_BOARD_CKPT="${REG_TMP}/live_board.wubu"
-if [ -f "$GATE_O_DIR/model.wubu" ]; then
-  cp "$GATE_O_DIR/model.wubu" "$LIVE_BOARD_CKPT"
-fi
-rm -rf "$GATE_O_DIR"
+  if [ -f "$dir/model.wubu" ]; then
+    cp "$dir/model.wubu" "$LIVE_BOARD_CKPT"
+  fi
+}
 
-# Gate P: Strict numeric engineering standards + Qwen-standard evaluation harness
-GATE_P_DIR="${REG_TMP}/wubu_reg_gate_p"
-rm -rf "$GATE_P_DIR"
-mkdir -p "$GATE_P_DIR"
-python3 - "$GATE_P_DIR" <<'PYEOF'
+gate_P() {
+  gate_begin P local
+  local dir="${GATE_TMP}/p"
+  mkdir -p "$dir"
+  python3 - "$dir" <<'PYEOF'
 import random, sys
 out = sys.argv[1]
 rng = random.Random(2026)
@@ -439,23 +1856,25 @@ with open(out + "/train.txt", "w") as handle:
 with open(out + "/val.txt", "w") as handle:
     handle.write("\n".join(lines[200:]))
 PYEOF
-GATE_P_OK=1
-if ! make -j"$NPROC" test_standards_gate >"$GATE_P_DIR/build.log" 2>&1; then
-  GATE_P_OK=0
-elif ! ./test_standards_gate >"$GATE_P_DIR/standards.log" 2>&1; then
-  GATE_P_OK=0
-elif ! python3 scripts/wubu_qwen_eval.py --self-test >"$GATE_P_DIR/qwen_selftest.json" 2>&1; then
-  GATE_P_OK=0
-elif ! "$FAST_BIN" --train "$GATE_P_DIR/train.txt" --val "$GATE_P_DIR/val.txt" --scale tiny \
-     --steps 2 --batch 4 --workers 2 --seed 42 --save "$GATE_P_DIR/model.wubu" \
-     >"$GATE_P_DIR/train.log" 2>&1; then
-  GATE_P_OK=0
-elif ! python3 scripts/wubu_qwen_eval.py --checkpoint "$GATE_P_DIR/model.wubu" --bin "$FAST_BIN" \
-     --fast --tasks mmlu,gsm8k,humaneval,multipl_e,crux_o,mgsm,include,ifeval,bfcl_v3,ruler_1m_niah,omni_audio_probe,omni_vision_probe \
-     --train-data "$GATE_P_DIR/train.txt" --omni-checkpoint "$GATE_P_DIR/model.wubu" \
-     --out "$GATE_P_DIR/qwen_eval.json" >"$GATE_P_DIR/qwen_eval.log" 2>&1; then
-  GATE_P_OK=0
-elif ! python3 - "$GATE_P_DIR/qwen_eval.json" "$GATE_P_DIR" <<'PYEOF'
+  local ok=1
+  if ! ensure_fast_build; then
+    ok=0
+  elif ! make -j"$NPROC" test_standards_gate >"$dir/build.log" 2>&1; then
+    ok=0
+  elif ! ./test_standards_gate >"$dir/standards.log" 2>&1; then
+    ok=0
+  elif ! python3 scripts/wubu_qwen_eval.py --self-test >"$dir/qwen_selftest.json" 2>&1; then
+    ok=0
+  elif ! "$FAST_BIN" --train "$dir/train.txt" --val "$dir/val.txt" --scale tiny \
+       --steps 2 --batch "$CFG_SMOKE_BATCH" --workers "$CFG_SMOKE_WORKERS" --seed "$CFG_SEED" \
+       --save "$dir/model.wubu" >"$dir/train.log" 2>&1; then
+    ok=0
+  elif ! python3 scripts/wubu_qwen_eval.py --checkpoint "$dir/model.wubu" --bin "$FAST_BIN" \
+       --fast --tasks mmlu,gsm8k,humaneval,multipl_e,crux_o,mgsm,include,ifeval,bfcl_v3,ruler_1m_niah,omni_audio_probe,omni_vision_probe \
+       --train-data "$dir/train.txt" --omni-checkpoint "$dir/model.wubu" \
+       --out "$dir/qwen_eval.json" >"$dir/qwen_eval.log" 2>&1; then
+    ok=0
+  elif ! python3 - "$dir/qwen_eval.json" "$dir" "$CFG_MIN_TEST_SUITES" <<'PYEOF'
 import argparse, importlib.util, json, os, sys
 
 report = json.load(open(sys.argv[1]))
@@ -523,27 +1942,30 @@ raw_hits = sum(qwen.audit_items(raw_auditor, items)["ngram13_hits"]
 assert raw_hits > 0, "unfiltered control stream had no contamination hits"
 print("Gate P JSON + 13-gram decontamination round-trip OK (raw=%d -> filtered=0)" % raw_hits)
 PYEOF
-then
-  GATE_P_OK=0
-fi
-if [ "$GATE_P_OK" -eq 1 ]; then
-  gate_pass "Gate P: numeric standards gate (38 checks) + wubu_qwen_eval.py --self-test + offline fast report (15/15 Qwen3 benchmarks, Wilson CI, 13-gram audit, Omni zero-degradation, Qwen3-0.6B gap) + char/word 13-gram decontamination round-trip verified"
-else
-  for log in build.log standards.log qwen_selftest.json train.log qwen_eval.log; do
-    [ -f "$GATE_P_DIR/$log" ] && tail -n 15 "$GATE_P_DIR/$log" >&2
-  done
-  gate_fail "Gate P: numeric standards or Qwen evaluation harness verification failed"
-fi
-rm -rf "$GATE_P_DIR"
+  then
+    ok=0
+  fi
+  if [ "$ok" -eq 1 ]; then
+    gate_pass "Gate P: numeric standards gate + wubu_qwen_eval.py --self-test + offline fast report (15/15 Qwen3 benchmarks, Wilson CI, 13-gram audit, Omni zero-degradation, Qwen3-0.6B gap) + char/word 13-gram decontamination round-trip verified"
+  else
+    for f in build.log standards.log qwen_selftest.json train.log qwen_eval.log; do
+      [ -f "$dir/$f" ] && tail -n 15 "$dir/$f" >&2
+    done
+    gate_fail P "Gate P: numeric standards or Qwen evaluation harness verification failed" E_QWEN
+  fi
+}
 
-# Gate Q: Lexicon honesty, script regression safety, CLI bounds, prune step ordering and zombie scoping
-GATE_Q_DIR="/tmp/wubu_reg_p$$_gate_q"
-rm -rf "$GATE_Q_DIR"
-mkdir -p "$GATE_Q_DIR/repo/checkpoints"
-GATE_Q_OK=1
+gate_Q() {
+  gate_begin Q local
+  local dir="${GATE_TMP}/q"
+  mkdir -p "$dir/repo/checkpoints"
+  local ok=1
 
-if ! python3 - "$GATE_Q_DIR" <<'PYEOF' >"$GATE_Q_DIR/lexicon.out" 2>&1
+  if ! python3 - "$CFG_LEXICON_REAL_MIN" "$CFG_LEXICON_GIB_MAX" "$CFG_LEXICON_MIN_WORDS" <<'PYEOF' >"$dir/lexicon.out" 2>&1
 import importlib.util, sys
+real_min = float(sys.argv[1])
+gib_max = float(sys.argv[2])
+min_words = int(sys.argv[3])
 spec = importlib.util.spec_from_file_location("eval_scorecard", "scripts/eval_scorecard.py")
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
@@ -551,119 +1973,119 @@ real_ratio, _, real_ppl = mod._lexical_analysis(
     "The capital of France is Paris and the history of the Roman Empire.")
 gib_ratio, _, gib_ppl = mod._lexical_analysis(
     "cholesterolic metoring zorblax quimtastic flembric snorfle wuggle")
-assert real_ratio > 0.80, f"real English ratio {real_ratio:.4f} <= 0.80"
-assert gib_ratio < 0.50, f"gibberish ratio {gib_ratio:.4f} >= 0.50"
+assert real_ratio > real_min, f"real English ratio {real_ratio:.4f} <= {real_min}"
+assert gib_ratio < gib_max, f"gibberish ratio {gib_ratio:.4f} >= {gib_max}"
 assert real_ppl < gib_ppl, f"lexicon ppl real={real_ppl} gib={gib_ppl}"
-assert len(mod._load_english_lexicon()) >= 2000, "lexicon smaller than 2000 words"
+assert len(mod._load_english_lexicon()) >= min_words, f"lexicon smaller than {min_words} words"
 print(f"lexicon real_ratio={real_ratio:.3f} gibberish_ratio={gib_ratio:.3f} real_ppl={real_ppl:.1f} gib_ppl={gib_ppl:.1f}")
 PYEOF
-then
-  GATE_Q_OK=0
-fi
+  then
+    ok=0
+  fi
 
-set +e
-printf 'BROKENBUNDLE' > "$GATE_Q_DIR/bad.wubuomni"
-python3 scripts/stream_omni_parquet.py --offline-selftest --limit 4 2>"$GATE_Q_DIR/omni.err" \
-  | head -c 64 >/dev/null
-OMNI_ARR=("${PIPESTATUS[@]}")
-python3 scripts/wubu_ckpt_tool.py omni-inspect "$GATE_Q_DIR/bad.wubuomni" >/dev/null 2>"$GATE_Q_DIR/omni_bad.err"
-OMNI_BAD_RC=$?
-"$FAST_BIN" --load /dev/null --tokens -5 >/dev/null 2>"$GATE_Q_DIR/cli1.err"
-CLI1_RC=$?
-"$FAST_BIN" --train /dev/null --steps 1 --top-p 1.5 >/dev/null 2>"$GATE_Q_DIR/cli2.err"
-CLI2_RC=$?
-"$FAST_BIN" --train /dev/null --steps 1 --ring-kb -5 >/dev/null 2>"$GATE_Q_DIR/cli3.err"
-CLI3_RC=$?
-"$FAST_BIN" --train /dev/null --steps 1 --dist-world 0 >/dev/null 2>"$GATE_Q_DIR/cli4.err"
-CLI4_RC=$?
-set -e
+  set +e
+  printf 'BROKENBUNDLE' > "$dir/bad.wubuomni"
+  python3 scripts/stream_omni_parquet.py --offline-selftest --limit 4 2>"$dir/omni.err" \
+    | head -c 64 >/dev/null
+  local omni_arr=("${PIPESTATUS[@]}")
+  python3 scripts/wubu_ckpt_tool.py omni-inspect "$dir/bad.wubuomni" >/dev/null 2>"$dir/omni_bad.err"
+  local omni_bad_rc=$?
+  "$FAST_BIN" --load /dev/null --tokens -5 >/dev/null 2>"$dir/cli1.err"
+  local cli1_rc=$?
+  "$FAST_BIN" --train /dev/null --steps 1 --top-p 1.5 >/dev/null 2>"$dir/cli2.err"
+  local cli2_rc=$?
+  "$FAST_BIN" --train /dev/null --steps 1 --ring-kb -5 >/dev/null 2>"$dir/cli3.err"
+  local cli3_rc=$?
+  "$FAST_BIN" --train /dev/null --steps 1 --dist-world 0 >/dev/null 2>"$dir/cli4.err"
+  local cli4_rc=$?
+  set -e
 
-if [ "${OMNI_ARR[0]}" -ne 0 ] || grep -qi "BrokenPipeError\|Traceback" "$GATE_Q_DIR/omni.err"; then
-  GATE_Q_OK=0
-fi
-if [ "$OMNI_BAD_RC" -eq 0 ] || grep -qi "Traceback" "$GATE_Q_DIR/omni_bad.err"; then
-  GATE_Q_OK=0
-fi
-if [ "$CLI1_RC" -ne 2 ] || [ "$CLI2_RC" -ne 2 ] || [ "$CLI3_RC" -ne 2 ] || [ "$CLI4_RC" -ne 2 ]; then
-  GATE_Q_OK=0
-fi
+  if [ "${omni_arr[0]}" -ne 0 ] || grep -qi "BrokenPipeError\|Traceback" "$dir/omni.err"; then
+    ok=0
+  fi
+  if [ "$omni_bad_rc" -eq 0 ] || grep -qi "Traceback" "$dir/omni_bad.err"; then
+    ok=0
+  fi
+  if [ "$cli1_rc" -ne 2 ] || [ "$cli2_rc" -ne 2 ] || [ "$cli3_rc" -ne 2 ] || [ "$cli4_rc" -ne 2 ]; then
+    ok=0
+  fi
 
-# Prune must keep the checkpoint with the highest step even if its mtime is older.
-python3 -c "open('$GATE_Q_DIR/corpus.txt','w').write('wubu hyperbolic geometry training corpus ' * 200)"
-if ! "$FAST_BIN" --train "$GATE_Q_DIR/corpus.txt" --scale tiny --steps 2 --batch 2 --workers 1 \
-      --save "$GATE_Q_DIR/a.wubu" >/dev/null 2>&1 || \
-   ! "$FAST_BIN" --train "$GATE_Q_DIR/corpus.txt" --scale tiny --steps 5 --batch 2 --workers 1 \
-      --save "$GATE_Q_DIR/b.wubu" >/dev/null 2>&1; then
-  GATE_Q_OK=0
-else
-  touch -d "2000-01-01" "$GATE_Q_DIR/b.wubu"
-  if ! python3 scripts/wubu_ckpt_tool.py prune --dir "$GATE_Q_DIR" --keep 1 --json \
-        >"$GATE_Q_DIR/prune.json" 2>&1 || \
-     ! python3 - "$GATE_Q_DIR/prune.json" "$GATE_Q_DIR/b.wubu" <<'PYEOF'
+  python3 -c "open('$dir/corpus.txt','w').write('wubu hyperbolic geometry training corpus ' * 200)"
+  if ! "$FAST_BIN" --train "$dir/corpus.txt" --scale tiny --steps 2 --batch 2 --workers 1 \
+        --save "$dir/a.wubu" >/dev/null 2>&1 || \
+     ! "$FAST_BIN" --train "$dir/corpus.txt" --scale tiny --steps 5 --batch 2 --workers 1 \
+        --save "$dir/b.wubu" >/dev/null 2>&1; then
+    ok=0
+  else
+    touch -d "2000-01-01" "$dir/b.wubu"
+    if ! python3 scripts/wubu_ckpt_tool.py prune --dir "$dir" --keep 1 --json \
+          >"$dir/prune.json" 2>&1 || \
+       ! python3 - "$dir/prune.json" "$dir/b.wubu" <<'PYEOF'
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert len(d["kept"]) == 1 and d["kept"][0].endswith("b.wubu"), d
 assert len(d["removed"]) == 1 and d["removed"][0].endswith("a.wubu"), d
 PYEOF
-  then
-    GATE_Q_OK=0
+    then
+      ok=0
+    fi
   fi
-fi
 
-WUBU_REPO_DIR="$GATE_Q_DIR/repo" ./scripts/sitrep.sh >"$GATE_Q_DIR/sitrep.out" 2>&1 || true
-if ! grep -q '^zombies: 0$' "$GATE_Q_DIR/sitrep.out" || \
-   ! grep -q '^system_zombies: ' "$GATE_Q_DIR/sitrep.out" || \
-   ! grep -q 'reap_children' scripts/wubu_daemon.sh; then
-  GATE_Q_OK=0
-fi
+  WUBU_REPO_DIR="$dir/repo" ./scripts/sitrep.sh >"$dir/sitrep.out" 2>&1 || true
+  if ! grep -q '^zombies: 0$' "$dir/sitrep.out" || \
+     ! grep -q '^system_zombies: ' "$dir/sitrep.out" || \
+     ! grep -q 'reap_children' scripts/wubu_daemon.sh; then
+    ok=0
+  fi
 
-if [ "$GATE_Q_OK" -eq 1 ]; then
-  gate_pass "Gate Q: Lexicon honesty, Omni streamer SIGPIPE, malformed-input safety, CLI bounds, prune step ordering & daemon zombie scoping verified"
-else
-  cat "$GATE_Q_DIR/lexicon.out" "$GATE_Q_DIR/omni.err" "$GATE_Q_DIR/omni_bad.err" \
-      "$GATE_Q_DIR/cli1.err" "$GATE_Q_DIR/cli2.err" "$GATE_Q_DIR/cli3.err" \
-      "$GATE_Q_DIR/cli4.err" "$GATE_Q_DIR/sitrep.out" >&2 2>/dev/null || true
-  gate_fail "Gate Q: Lexicon/script/CLI/zombie regression check failed"
-fi
-rm -rf "$GATE_Q_DIR"
+  if [ "$ok" -eq 1 ]; then
+    gate_pass "Gate Q: Lexicon honesty, Omni streamer SIGPIPE, malformed-input safety, CLI bounds, prune step ordering & daemon zombie scoping verified"
+  else
+    cat "$dir/lexicon.out" "$dir/omni.err" "$dir/omni_bad.err" \
+        "$dir/cli1.err" "$dir/cli2.err" "$dir/cli3.err" \
+        "$dir/cli4.err" "$dir/sitrep.out" >&2 2>/dev/null || true
+    gate_fail Q "Gate Q: Lexicon/script/CLI/zombie regression check failed" E_GATE
+  fi
+}
 
+gate_R() {
+  gate_begin R local
+  local log="${GATE_TMP}/r.out"
+  if ensure_fast_build && ./scripts/wubu_cli_integration_test.sh "$FAST_BIN" >"$log" 2>&1; then
+    gate_pass "Gate R: CLI integration verified (infer-mode chat/ar/mtp/ttc, quantize/eval BitBall roundtrip, MoE CV<0.05 & excess MaxVio<0.15, MLA rank save/load, canvas 2D diffusion)"
+  else
+    tail -n 30 "$log" >&2 || true
+    [ -f "${REG_TMP}/fast_build.log" ] && cat "${REG_TMP}/fast_build.log" >&2 2>/dev/null || true
+    gate_fail R "Gate R: End-to-end CLI integration failed" E_CLI
+  fi
+}
 
-# Gate R: End-to-end CLI integration (real .wubu -> infer modes + BitBall roundtrip + MoE balancing)
-if make -j"$NPROC" wubu-fast >/tmp/wubu_reg_p$$_gate_q_build.log 2>&1 && \
-   ./scripts/wubu_cli_integration_test.sh "$FAST_BIN" >/tmp/wubu_reg_p$$_gate_q.log 2>&1; then
-  gate_pass "Gate R: CLI integration verified (infer-mode chat/ar/mtp/ttc, quantize/eval BitBall roundtrip, MoE CV<0.05 & excess MaxVio<0.15, MLA rank save/load, canvas 2D diffusion)"
-else
-  tail -n 30 /tmp/wubu_reg_p$$_gate_q.log >&2 || true
-  cat /tmp/wubu_reg_p$$_gate_q_build.log >&2 2>/dev/null || true
-  gate_fail "Gate R: End-to-end CLI integration failed"
-fi
-rm -f /tmp/wubu_reg_p$$_gate_q.log /tmp/wubu_reg_p$$_gate_q_build.log
-
-
-# Gate S: Automated Devil's Advocacy Board + Community Sniff-Test & Anti-Fraud Suite
-# Catches boilerplate haystacks, silent fallbacks, stubbed CLI flags, tautological
-# tests, and missing sycophancy / meta-linguistic / procedural anti-overfit suites.
-GATE_S_DIR="/tmp/wubu_reg_p$$_gate_s"
-rm -rf "$GATE_S_DIR"
-mkdir -p "$GATE_S_DIR"
-BOARD_LIVE_ARGS=()
-if [ -s "$LIVE_BOARD_CKPT" ]; then
-  BOARD_LIVE_ARGS=(--bin "$FAST_BIN" --checkpoint "$LIVE_BOARD_CKPT")
-fi
-if python3 scripts/wubu_sniff_tests.py --self-test >"$GATE_S_DIR/sniff.json" 2>&1 && \
-   python3 scripts/wubu_devils_advocate.py --self-test --audit-repo \
-     ${BOARD_LIVE_ARGS[@]+"${BOARD_LIVE_ARGS[@]}"} >"$GATE_S_DIR/board.json" 2>&1 && \
-   python3 - "$GATE_S_DIR/sniff.json" "$GATE_S_DIR/board.json" "$LIVE_BOARD_CKPT" <<'PYEOF'
+gate_S() {
+  gate_begin S local
+  local dir="${GATE_TMP}/s"
+  mkdir -p "$dir"
+  local -a board_live_args=()
+  if [ -s "$LIVE_BOARD_CKPT" ]; then
+    board_live_args=(--bin "$FAST_BIN" --checkpoint "$LIVE_BOARD_CKPT")
+  fi
+  if python3 scripts/wubu_sniff_tests.py --self-test >"$dir/sniff.json" 2>&1 && \
+     python3 scripts/wubu_devils_advocate.py --self-test --audit-repo \
+       ${board_live_args[@]+"${board_live_args[@]}"} >"$dir/board.json" 2>&1 && \
+     python3 - "$dir/sniff.json" "$dir/board.json" "$LIVE_BOARD_CKPT" \
+       "$CFG_MIN_SNIFF_CHECKS" "$CFG_MIN_BOARD_CHECKS" "$CFG_MIN_DOCKET_CHARGES" <<'PYEOF'
 import json, os, sys
 sniff = json.load(open(sys.argv[1]))
 board = json.load(open(sys.argv[2]))
 live_ckpt = sys.argv[3]
+min_sniff = int(sys.argv[4])
+min_board = int(sys.argv[5])
+min_docket = int(sys.argv[6])
 assert sniff.get("passed") is True, "sniff self-test failed"
-assert sniff.get("n_checks", 0) >= 18, "sniff self-test coverage too small"
+assert sniff.get("n_checks", 0) >= min_sniff, "sniff self-test coverage too small"
 assert board.get("passed") is True, "devils advocate self-test failed"
-assert board.get("n_checks", 0) >= 5, "devils advocate self-test coverage too small"
+assert board.get("n_checks", 0) >= min_board, "devils advocate self-test coverage too small"
 docket = json.load(open("research/devils_advocacy_docket.json"))
-assert docket.get("n_charges", 0) >= 28, "docket too small"
+assert docket.get("n_charges", 0) >= min_docket, "docket too small"
 assert sum(docket["verdict_counts"].values()) == docket["n_charges"]
 required = ("id", "category", "critic_charge", "evidence_path",
             "defender_rebuttal", "rebuttal_numbers", "judge_verdict", "recommended_fix")
@@ -682,23 +2104,127 @@ print("Gate S: sniff self-test %d/%d, board self-test %d/%d, docket %s charges %
     sniff["n_passed"], sniff["n_checks"], board["n_passed"], board["n_checks"],
     docket["n_charges"], json.dumps(docket["verdict_counts"], sort_keys=True)))
 PYEOF
-then
-  gate_pass "Gate S: Devil's Advocacy Board + sniff-test anti-fraud suite self-test and docket schema verified"
-else
-  cat "$GATE_S_DIR/sniff.json" "$GATE_S_DIR/board.json" >&2 2>/dev/null || true
-  gate_fail "Gate S: Devil's Advocacy Board or sniff-test anti-fraud suite failed"
-fi
-rm -rf "$GATE_S_DIR"
+  then
+    gate_pass "Gate S: Devil's Advocacy Board + sniff-test anti-fraud suite self-test and docket schema verified"
+  else
+    cat "$dir/sniff.json" "$dir/board.json" >&2 2>/dev/null || true
+    gate_fail S "Gate S: Devil's Advocacy Board or sniff-test anti-fraud suite failed" E_BOARD
+  fi
+}
 
-# Gate T: WuBu Swarm & Gap Accelerator self-test (verified closures, zero false
-# closures, conflict-free parallel wave locks, prompt generation)
-if python3 scripts/wubu_gap_orchestrator.py --self-test >/tmp/wubu_reg_p$$_gate_t.out 2>&1; then
-  gate_pass "Gate T: WuBu Gap Orchestrator self-test passed (verified closures, zero false closures, disjoint wave locks)"
-else
-  cat /tmp/wubu_reg_p$$_gate_t.out >&2
-  gate_fail "Gate T: WuBu Gap Orchestrator self-test failed"
-fi
-rm -f /tmp/wubu_reg_p$$_gate_t.out
+gate_T() {
+  gate_begin T local
+  local log="${GATE_TMP}/t.out"
+  if python3 scripts/wubu_gap_orchestrator.py --self-test >"$log" 2>&1; then
+    gate_pass "Gate T: WuBu Gap Orchestrator self-test passed (verified closures, zero false closures, disjoint wave locks)"
+  else
+    cat "$log" >&2
+    gate_fail T "Gate T: WuBu Gap Orchestrator self-test failed" E_ORCH
+  fi
+}
 
-echo "=== Regression Eval Summary: $PASS passed, $FAIL failed ==="
-[ "$FAIL" -eq 0 ]
+gate_U() {
+  gate_begin U local
+  local out="${GATE_TMP}/selftest.json"
+  local log="${GATE_TMP}/selftest.log"
+  if python3 "$LIB_PY" self-test --fuzz-lengths "$CFG_FUZZ_LENGTHS" --seed "$CFG_FUZZ_SEED" \
+       --json-out "$out" >"$log" 2>&1; then
+    local checks rejected total oracle
+    checks="$(python3 -c "import json;print(json.load(open('$out'))['checks'])")"
+    rejected="$(python3 -c "import json;d=json.load(open('$out'));print('%d/%d'%(d['malformed_rejected'],d['malformed_total']))")"
+    oracle="$(python3 -c "import json;print(json.load(open('$out'))['oracle_cases'])")"
+    total="$((checks))"
+    gate_pass "Runner self-test U: passed (boundaries=5, malformed=$rejected, oracle=$oracle cases, fuzz=$CFG_FUZZ_LENGTHS lengths, checks=$total)" U
+  else
+    cat "$log" >&2
+    gate_fail U "Gate U: runner self-test failed" E_SELFTEST
+  fi
+}
+
+# ---- Scheduler ---------------------------------------------------------------
+
+declare -A GATE_DEPS=(
+  [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="" [H]="" [M]=""
+  [N]="" [N0]="" [O]="E" [P]="E F1" [Q]="E" [R]="E" [T]="" [U]=""
+  [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O"
+)
+
+GATE_ORDER=(A1 A2 B C D F1 F2 E G I J K L H M N0 N O P Q R S T U)
+SCHEDULE_ORDER=(E F1 F2 N O A1 A2 B C D H M N0 T U G I J K L Q P R S)
+
+deps_done() {
+  local id="$1" dep
+  for dep in ${GATE_DEPS[$id]:-}; do
+    [ -f "${RESULTS_DIR}/${dep}.json" ] || return 1
+  done
+  return 0
+}
+
+run_gate() {
+  local id="$1"
+  ( "gate_${id}" ) >"${OUT_DIR}/${id}.log" 2>&1 || true
+  # Bound the artifact footprint: transient per-gate scratch is not retained.
+  if [ "${WUBU_REG_KEEP_GATE_TMP:-0}" != "1" ]; then
+    rm -rf "${REG_TMP}/g/${id}" 2>/dev/null || true
+  fi
+}
+
+PENDING=("${SCHEDULE_ORDER[@]}")
+INFLIGHT=0
+while [ "${#PENDING[@]}" -gt 0 ] || [ "$INFLIGHT" -gt 0 ]; do
+  NEXT_PENDING=()
+  for gate_id in "${PENDING[@]}"; do
+    if [ "$INFLIGHT" -lt "$CFG_WORKERS" ] && deps_done "$gate_id"; then
+      run_gate "$gate_id" &
+      INFLIGHT=$((INFLIGHT + 1))
+    else
+      NEXT_PENDING+=("$gate_id")
+    fi
+  done
+  PENDING=("${NEXT_PENDING[@]+"${NEXT_PENDING[@]}"}")
+  if [ "$INFLIGHT" -eq 0 ]; then
+    break
+  fi
+  wait -n || true
+  INFLIGHT=$((INFLIGHT - 1))
+done
+wait || true
+
+# Fail closed: every gate in the canonical order must have produced a record.
+for gate_id in "${GATE_ORDER[@]}"; do
+  if [ ! -f "${RESULTS_DIR}/${gate_id}.json" ]; then
+    python3 "$LIB_PY" emit "$RESULTS_DIR" "$gate_id" fail 1 0 "$CFG_GATE_BUDGET_S" local 0 1 E_CRASH \
+      "Gate ${gate_id}: gate did not produce a result record" || true
+  fi
+done
+
+TOTAL_T1="$(date +%s.%N)"
+TOTAL_ELAPSED="$(awk -v a="$TOTAL_T0" -v b="$TOTAL_T1" 'BEGIN { printf "%.3f", (b - a) }')"
+ORDER_CSV="$(IFS=,; echo "${GATE_ORDER[*]}")"
+FINAL_RC=0
+FINAL_OUT="$(python3 "$LIB_PY" finalize \
+  --results-dir "$RESULTS_DIR" \
+  --config-json "$CFG_JSON_PATH" \
+  --order "$ORDER_CSV" \
+  --total-elapsed "$TOTAL_ELAPSED" \
+  --net-mode "$NET_MODE" \
+  --out-summary "$RUN_JSON" \
+  --out-jsonl "$RUN_JSONL" \
+  --out-manifest "$RUN_MANIFEST" \
+  --out-history "$RUN_HISTORY" \
+  --root "$ROOT_DIR" \
+  --artifact-dir "$REG_TMP" \
+  --gate-logs-dir "$OUT_DIR")" || FINAL_RC=$?
+
+for gate_id in "${GATE_ORDER[@]}"; do
+  [ -f "${OUT_DIR}/${gate_id}.log" ] && cat "${OUT_DIR}/${gate_id}.log"
+done
+
+mkdir -p "${ARCHIVE_DIR}/gate_logs"
+cp -f "${OUT_DIR}"/*.log "${ARCHIVE_DIR}/gate_logs/" 2>/dev/null || true
+
+echo "=== Regression Eval Summary: $(python3 -c "import json;d=json.load(open('$RUN_JSON'));print(d['totals']['passed'],'passed,',d['totals']['failed'],'failed')" 2>/dev/null || echo "unknown") ==="
+echo "    mode=$NET_MODE config_fp=$CFG_FINGERPRINT workers=$CFG_WORKERS elapsed=${TOTAL_ELAPSED}s digest=$(python3 -c "import json;print(json.load(open('$RUN_JSON'))['digest'])" 2>/dev/null || echo unknown)"
+echo "    summary=$RUN_JSON manifest=$RUN_MANIFEST gates_jsonl=$RUN_JSONL history=$RUN_HISTORY"
+exit "$FINAL_RC"
+
