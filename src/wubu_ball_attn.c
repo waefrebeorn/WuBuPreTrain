@@ -329,6 +329,9 @@ static void wba_geo_score_bwd(double c, double beta, const double *q, const doub
 }
 
 /* ---------------- Sequence cache ---------------- */
+typedef struct WuBuMlaAttnCache WuBuMlaAttnCache;
+static void wubu_mla_internal_cache_free(WuBuMlaAttnCache *m);
+
 struct WuBuBallAttnCache {
     size_t T, D, H, DH, W, max_slots, nnest;
     double c;
@@ -348,11 +351,17 @@ struct WuBuBallAttnCache {
     float  *rrms_q, *rrms_k;
     double *th_cap;
     float  *y_raw;
+    /* MLA payload (non-NULL when this cache was produced by the MLA path). */
+    WuBuMlaAttnCache *mla;
 };
 
 void wubu_ball_attn_cache_free(WuBuBallAttnCache *c)
 {
     if (!c) return;
+    if (c->mla) {
+        wubu_mla_internal_cache_free(c->mla);
+        c->mla = NULL;
+    }
     free(c->beta);
     free(c->x);
     free(c->ln_w);
@@ -1613,5 +1622,612 @@ int wubu_ball_attn_forward_masked(const WuBuBallAttnCfg *cfg,
     if (out_max_bn2) *out_max_bn2 = max_bn2;
     free(xn); free(Uq); free(Uk); free(Uv); free(q); free(k); free(v);
     free(y); free(scores); free(pw); free(vp);
+    return 0;
+}
+
+/* =====================================================================
+ * Multi-Head Latent Attention (MLA) with compressed KV cache
+ * ===================================================================== */
+
+struct WuBuMlaAttnCache {
+    size_t T, D, H, DH, R, r, W;
+    double tau;
+    double *beta;     /* [H] inverse temperature in score */
+    double *x;        /* [T*D] normalized input */
+    double *q;        /* [T*D] W_q x (raw, pre-RoPE) */
+    double *latent;   /* [T*R] ball-closed c_KV (the compressed KV cache) */
+    double *krope;    /* [T*r] RoPE(W_kr x) (shared decoupled key cache) */
+    double *y;        /* [T*D] pre-W_o attention output */
+    double *p;        /* [T*H*T] attention probabilities */
+    float  *raw_x;    /* [T*D] pre-RMSNorm input (for rmsnorm_bwd) */
+    float  *rrms;     /* [T] RMSNorm statistics */
+    size_t  kv_elems; /* logical KV cache elements T*(R+r) */
+};
+
+static void wubu_mla_internal_cache_free(WuBuMlaAttnCache *c)
+{
+    if (!c) return;
+    free(c->beta);
+    free(c->x);
+    free(c->q);
+    free(c->latent);
+    free(c->krope);
+    free(c->y);
+    free(c->p);
+    free(c->raw_x);
+    free(c->rrms);
+    free(c);
+}
+
+size_t wubu_mla_attn_kv_cache_elems(const WuBuMlaAttnCfg *cfg)
+{
+    if (!cfg || cfg->mla_rank == 0u) return 0u;
+    size_t rope = (size_t)cfg->rope_dim;
+    if (rope > (size_t)cfg->d_head) rope = (size_t)cfg->d_head;
+    return (size_t)cfg->mla_rank + rope;
+}
+
+double wubu_mla_attn_kv_compression_ratio(const WuBuMlaAttnCfg *cfg)
+{
+    if (!cfg || cfg->mla_rank == 0u) return 1.0;
+    size_t full = 2u * (size_t)cfg->d_model;
+    size_t comp = wubu_mla_attn_kv_cache_elems(cfg);
+    return (comp > 0u) ? (double)full / (double)comp : 1.0;
+}
+
+size_t wubu_mla_attn_cache_kv_elems(const WuBuBallAttnCache *cache)
+{
+    if (!cache || !cache->mla) return 0u;
+    return cache->mla->kv_elems;
+}
+
+void wubu_mla_attn_cache_set_norm(WuBuBallAttnCache *cache, const float *raw_x,
+                                  const float *xn, const float *rrms,
+                                  size_t T, size_t D)
+{
+    (void)xn; /* normalized copy already lives in cache->mla->x */
+    if (!cache || !cache->mla || !raw_x || !rrms) return;
+    WuBuMlaAttnCache *c = cache->mla;
+    free(c->raw_x);
+    free(c->rrms);
+    c->raw_x = (float *)malloc(T * D * sizeof(float));
+    c->rrms  = (float *)malloc(T * sizeof(float));
+    if (c->raw_x) memcpy(c->raw_x, raw_x, T * D * sizeof(float));
+    if (c->rrms)  memcpy(c->rrms, rrms, T * sizeof(float));
+}
+
+const float *wubu_mla_attn_cache_raw_x(const WuBuBallAttnCache *cache)
+{
+    return (cache && cache->mla) ? cache->mla->raw_x : NULL;
+}
+
+const float *wubu_mla_attn_cache_rrms(const WuBuBallAttnCache *cache)
+{
+    return (cache && cache->mla) ? cache->mla->rrms : NULL;
+}
+
+static double mla_sincos_angle(double base, size_t pair, size_t pairs, size_t pos)
+{
+    if (pairs == 0u) return 0.0;
+    double freq = pow(base > 1.0 ? base : 2.0, -(2.0 * (double)pair) / (double)pairs);
+    return (double)pos * freq;
+}
+
+static void mla_apply_rope_vec(double *v, size_t r, size_t pos, double base, int inverse)
+{
+    size_t pairs = r / 2u;
+    for (size_t pr = 0; pr < pairs; pr++) {
+        double ang = mla_sincos_angle(base, pr, pairs, pos);
+        double cs = cos(ang), sn = sin(ang);
+        if (inverse) sn = -sn;
+        double a = v[2u * pr];
+        double b = v[2u * pr + 1u];
+        v[2u * pr]      = a * cs - b * sn;
+        v[2u * pr + 1u] = a * sn + b * cs;
+    }
+}
+
+static int mla_cfg_valid(const WuBuMlaAttnCfg *cfg)
+{
+    if (!cfg || cfg->n_heads == 0u || cfg->d_head == 0u || cfg->d_model == 0u) return 0;
+    if ((size_t)cfg->n_heads * (size_t)cfg->d_head != (size_t)cfg->d_model) return 0;
+    if (cfg->mla_rank == 0u) return 0;
+    if ((cfg->rope_dim & 1u) != 0u) return 0;
+    if (cfg->rope_dim > cfg->d_head) return 0;
+    return 1;
+}
+
+/* Project h -> latent (with smooth Poincare ball closure) and expand to K, V. */
+static void mla_expand_token(const WuBuMlaAttnCfg *cfg, const double *x,
+                             const double *w_dkv, const double *w_uk,
+                             const double *w_uv, double *latent,
+                             double *k_out, double *v_out, double *u_raw)
+{
+    const size_t D = cfg->d_model;
+    const size_t R = cfg->mla_rank;
+    double u2 = 0.0;
+    for (size_t r = 0; r < R; r++) {
+        double acc = 0.0;
+        const double *wr = w_dkv + r * D;
+        for (size_t j = 0; j < D; j++) acc += wr[j] * x[j];
+        u_raw[r] = acc;
+        u2 += acc * acc;
+    }
+    double g = 1.0 / sqrt(1.0 + cfg->tangent_beta * u2);
+    for (size_t r = 0; r < R; r++) latent[r] = u_raw[r] * g;
+    for (size_t i = 0; i < D; i++) {
+        double ak = 0.0, av = 0.0;
+        const double *ruk = w_uk + i * R;
+        const double *ruv = w_uv + i * R;
+        for (size_t r = 0; r < R; r++) {
+            ak += ruk[r] * latent[r];
+            av += ruv[r] * latent[r];
+        }
+        k_out[i] = ak;
+        v_out[i] = av;
+    }
+}
+
+static void mla_rope_key_token(const WuBuMlaAttnCfg *cfg, const double *x,
+                               const double *w_kr, size_t pos, double *krope_out)
+{
+    const size_t D = cfg->d_model;
+    const size_t r = cfg->rope_dim;
+    for (size_t j = 0; j < r; j++) {
+        double acc = 0.0;
+        const double *wr = w_kr + j * D;
+        for (size_t d = 0; d < D; d++) acc += wr[d] * x[d];
+        krope_out[j] = acc;
+    }
+    mla_apply_rope_vec(krope_out, r, pos, cfg->rope_base, 0);
+}
+
+static void mla_softmax(double *v, size_t n, double *mx_out)
+{
+    double mx = -1e300;
+    for (size_t i = 0; i < n; i++) if (v[i] > mx) mx = v[i];
+    double sum = 0.0;
+    for (size_t i = 0; i < n; i++) { v[i] = exp(v[i] - mx); sum += v[i]; }
+    if (sum < 1e-300) sum = 1e-300;
+    for (size_t i = 0; i < n; i++) v[i] /= sum;
+    if (mx_out) *mx_out = mx;
+}
+
+int wubu_mla_attn_forward(const WuBuMlaAttnCfg *cfg,
+                          const double *x,
+                          const double *w_dkv, const double *w_uk,
+                          const double *w_uv, const double *w_kr,
+                          const double *w_q, const double *w_o,
+                          const double *log_beta,
+                          size_t T, double *out,
+                          WuBuBallAttnCache **out_cache)
+{
+    if (!mla_cfg_valid(cfg) || !x || !w_dkv || !w_uk || !w_uv || !w_kr ||
+        !w_q || !w_o || !out || T == 0u) return -1;
+    const size_t D = cfg->d_model, H = cfg->n_heads, DH = cfg->d_head;
+    const size_t R = cfg->mla_rank, r = cfg->rope_dim;
+    size_t W = cfg->window;
+    if (cfg->causal && (W == 0u || W > T)) W = T;
+
+    WuBuMlaAttnCache *c = (WuBuMlaAttnCache *)calloc(1u, sizeof(*c));
+    if (!c) return -1;
+    c->T = T; c->D = D; c->H = H; c->DH = DH; c->R = R; c->r = r; c->W = W;
+    c->tau = cfg->tangent_beta;
+    c->beta = (double *)calloc(H, sizeof(double));
+    c->x = (double *)malloc(T * D * sizeof(double));
+    c->q = (double *)malloc(T * D * sizeof(double));
+    c->latent = (double *)malloc(T * R * sizeof(double));
+    c->krope = (double *)malloc(T * r * sizeof(double));
+    c->y = (double *)malloc(T * D * sizeof(double));
+    c->p = (double *)calloc(T * H * T, sizeof(double));
+    double *kall = (double *)malloc(T * D * sizeof(double));
+    double *vall = (double *)malloc(T * D * sizeof(double));
+    double *uraw = (double *)malloc(R * sizeof(double));
+    double *scores = (double *)malloc(T * sizeof(double));
+    double *qrot = (double *)malloc(r * sizeof(double));
+    if (!c->beta || !c->x || !c->q || !c->latent || !c->krope || !c->y || !c->p ||
+        !kall || !vall || !uraw || !scores || !qrot) {
+        wubu_mla_internal_cache_free(c);
+        free(kall); free(vall); free(uraw); free(scores); free(qrot);
+        return -1;
+    }
+    for (size_t h = 0; h < H; h++) c->beta[h] = log_beta ? exp(log_beta[h]) : 1.0;
+    memcpy(c->x, x, T * D * sizeof(double));
+    c->kv_elems = T * (R + r);
+
+    for (size_t t = 0; t < T; t++) {
+        const double *xt = x + t * D;
+        mla_expand_token(cfg, xt, w_dkv, w_uk, w_uv,
+                         c->latent + t * R, kall + t * D, vall + t * D, uraw);
+        mla_rope_key_token(cfg, xt, w_kr, t, c->krope + t * r);
+        double *qt = c->q + t * D;
+        for (size_t i = 0; i < D; i++) {
+            double acc = 0.0;
+            const double *wq = w_q + i * D;
+            for (size_t j = 0; j < D; j++) acc += wq[j] * xt[j];
+            qt[i] = acc;
+        }
+    }
+
+    const double inv_sq = 1.0 / sqrt((double)(DH + r));
+    for (size_t t = 0; t < T; t++) {
+        for (size_t h = 0; h < H; h++) {
+            const double *qh = c->q + t * D + h * DH;
+            for (size_t j = 0; j < r; j++) qrot[j] = qh[j];
+            mla_apply_rope_vec(qrot, r, t, cfg->rope_base, 0);
+            size_t s0 = 0u, s1 = T - 1u;
+            if (cfg->causal) {
+                s1 = t;
+                if (W > 0u && t + 1u > W) s0 = t + 1u - W;
+            }
+            size_t ns = 0u;
+            for (size_t s = s0; s <= s1; s++) {
+                const double *kh = kall + s * D + h * DH;
+                double dot = 0.0;
+                for (size_t j = 0; j < DH; j++) dot += qh[j] * kh[j];
+                for (size_t j = 0; j < r; j++) dot += qrot[j] * c->krope[s * r + j];
+                scores[ns++] = c->beta[h] * dot * inv_sq;
+            }
+            mla_softmax(scores, ns, NULL);
+            double *prow = c->p + (t * H + h) * T;
+            for (size_t i = 0; i < ns; i++) prow[s0 + i] = scores[i];
+            double *yt = c->y + t * D + h * DH;
+            for (size_t j = 0; j < DH; j++) yt[j] = 0.0;
+            for (size_t i = 0; i < ns; i++) {
+                size_t s = s0 + i;
+                const double *vh = vall + s * D + h * DH;
+                for (size_t j = 0; j < DH; j++) yt[j] += scores[i] * vh[j];
+            }
+        }
+    }
+
+    for (size_t t = 0; t < T; t++) {
+        const double *yt = c->y + t * D;
+        double *ot = out + t * D;
+        for (size_t i = 0; i < D; i++) {
+            double acc = 0.0;
+            const double *wo = w_o + i * D;
+            for (size_t j = 0; j < D; j++) acc += wo[j] * yt[j];
+            ot[i] = acc;
+        }
+    }
+
+    free(kall); free(vall); free(uraw); free(scores); free(qrot);
+
+    if (out_cache) {
+        WuBuBallAttnCache *shell = (WuBuBallAttnCache *)calloc(1u, sizeof(*shell));
+        if (!shell) {
+            wubu_mla_internal_cache_free(c);
+            return -1;
+        }
+        shell->mla = c;
+        shell->T = T; shell->D = D; shell->H = H; shell->DH = DH; shell->W = W;
+        *out_cache = shell;
+    } else {
+        wubu_mla_internal_cache_free(c);
+    }
+    return 0;
+}
+
+void wubu_mla_attn_backward(const WuBuMlaAttnCfg *cfg,
+                            const WuBuBallAttnCache *cache,
+                            const double *w_dkv, const double *w_uk,
+                            const double *w_uv, const double *w_kr,
+                            const double *w_q, const double *w_o,
+                            const double *d_out, size_t T,
+                            double *dx_acc,
+                            double *d_w_dkv, double *d_w_uk,
+                            double *d_w_uv, double *d_w_kr,
+                            double *d_w_q, double *d_w_o,
+                            double *d_log_beta)
+{
+    if (!cfg || !cache || !cache->mla || !d_out || !dx_acc ||
+        !w_dkv || !w_uk || !w_uv || !w_kr || !w_q || !w_o || T == 0u) return;
+    WuBuMlaAttnCache *c = cache->mla;
+    const size_t D = c->D, H = c->H, DH = c->DH, R = c->R, r = c->r;
+    const size_t W = c->W;
+    const double tau = c->tau;
+    const double inv_sq = 1.0 / sqrt((double)(DH + r));
+
+    double *dy = (double *)calloc(T * D, sizeof(double));
+    double *kall = (double *)malloc(T * D * sizeof(double));
+    double *vall = (double *)malloc(T * D * sizeof(double));
+    double *dq = (double *)calloc(T * D, sizeof(double));
+    double *dk = (double *)calloc(T * D, sizeof(double));
+    double *dv = (double *)calloc(T * D, sizeof(double));
+    double *dkrope = (double *)calloc(T * r, sizeof(double));
+    double *dbeta = (double *)calloc(H, sizeof(double));
+    double *uraw = (double *)malloc(R * sizeof(double));
+    double *dc = (double *)malloc(R * sizeof(double));
+    double *du = (double *)malloc(R * sizeof(double));
+    double *scores = (double *)malloc(T * sizeof(double));
+    double *dp = (double *)malloc(T * sizeof(double));
+    double *qrot = (double *)malloc(r * sizeof(double));
+    double *dqrope = (double *)malloc(r * sizeof(double));
+    if (!dy || !kall || !vall || !dq || !dk || !dv || !dkrope || !dbeta || !uraw ||
+        !dc || !du || !scores || !dp || !qrot || !dqrope) {
+        free(dy); free(kall); free(vall); free(dq); free(dk); free(dv);
+        free(dkrope); free(dbeta); free(uraw); free(dc); free(du);
+        free(scores); free(dp); free(qrot); free(dqrope);
+        return;
+    }
+
+    /* Recompute expanded K/V from the compressed latent cache. */
+    for (size_t t = 0; t < T; t++) {
+        const double *lat = c->latent + t * R;
+        for (size_t i = 0; i < D; i++) {
+            double ak = 0.0, av = 0.0;
+            const double *ruk = w_uk + i * R;
+            const double *ruv = w_uv + i * R;
+            for (size_t q = 0; q < R; q++) { ak += ruk[q] * lat[q]; av += ruv[q] * lat[q]; }
+            kall[t * D + i] = ak;
+            vall[t * D + i] = av;
+        }
+    }
+
+    /* out = W_o y: dW_o and dy. */
+    for (size_t t = 0; t < T; t++) {
+        const double *dot = d_out + t * D;
+        const double *yt = c->y + t * D;
+        for (size_t i = 0; i < D; i++) {
+            double *dwo = d_w_o + i * D;
+            for (size_t j = 0; j < D; j++) dwo[j] += dot[i] * yt[j];
+        }
+        double *dyt = dy + t * D;
+        for (size_t j = 0; j < D; j++) {
+            double acc = 0.0;
+            for (size_t i = 0; i < D; i++) acc += w_o[i * D + j] * dot[i];
+            dyt[j] = acc;
+        }
+    }
+
+    for (size_t t = 0; t < T; t++) {
+        for (size_t h = 0; h < H; h++) {
+            const double *dyt = dy + t * D + h * DH;
+            const double *qh = c->q + t * D + h * DH;
+            const double *prow = c->p + (t * H + h) * T;
+            size_t s0 = 0u, s1 = T - 1u;
+            if (cfg->causal) {
+                s1 = t;
+                if (W > 0u && t + 1u > W) s0 = t + 1u - W;
+            }
+            size_t ns = s1 - s0 + 1u;
+            for (size_t i = 0; i < ns; i++) {
+                size_t s = s0 + i;
+                const double *vh = vall + s * D + h * DH;
+                double d = 0.0;
+                for (size_t j = 0; j < DH; j++) d += dyt[j] * vh[j];
+                dp[i] = d;
+            }
+            double sum_pdp = 0.0;
+            for (size_t i = 0; i < ns; i++) sum_pdp += prow[s0 + i] * dp[i];
+
+            for (size_t j = 0; j < r; j++) qrot[j] = qh[j];
+            mla_apply_rope_vec(qrot, r, t, cfg->rope_base, 0);
+            for (size_t j = 0; j < r; j++) dqrope[j] = 0.0;
+
+            double *dqh = dq + t * D + h * DH;
+            for (size_t i = 0; i < ns; i++) {
+                size_t s = s0 + i;
+                double ps = prow[s];
+                double ds = ps * (dp[i] - sum_pdp);
+                const double *kh = kall + s * D + h * DH;
+                double raw = 0.0;
+                for (size_t j = 0; j < DH; j++) raw += qh[j] * kh[j];
+                for (size_t j = 0; j < r; j++) raw += qrot[j] * c->krope[s * r + j];
+                dbeta[h] += ds * c->beta[h] * raw * inv_sq;
+                double coef = ds * c->beta[h] * inv_sq;
+                double *dkh = dk + s * D + h * DH;
+                double *dvh = dv + s * D + h * DH;
+                for (size_t j = 0; j < DH; j++) {
+                    dqh[j] += coef * kh[j];
+                    dkh[j] += coef * qh[j];
+                    dvh[j] += ps * dyt[j];
+                }
+                for (size_t j = 0; j < r; j++) {
+                    dqrope[j] += coef * c->krope[s * r + j];
+                    dkrope[s * r + j] += coef * qrot[j];
+                }
+            }
+            mla_apply_rope_vec(dqrope, r, t, cfg->rope_base, 1);
+            for (size_t j = 0; j < r; j++) dqh[j] += dqrope[j];
+        }
+    }
+
+    /* RoPE inverse on decoupled key gradients -> gradient of pre-rotation key. */
+    for (size_t t = 0; t < T; t++) mla_apply_rope_vec(dkrope + t * r, r, t, cfg->rope_base, 1);
+
+    double g = 0.0;
+    for (size_t t = 0; t < T; t++) {
+        const double *xt = c->x + t * D;
+        const double *lat = c->latent + t * R;
+        const double *dk_t = dk + t * D;
+        const double *dv_t = dv + t * D;
+        for (size_t q = 0; q < R; q++) dc[q] = 0.0;
+
+        for (size_t i = 0; i < D; i++) {
+            double *duk = d_w_uk + i * R;
+            double *duv = d_w_uv + i * R;
+            double kvi = dk_t[i], vvi = dv_t[i];
+            for (size_t q = 0; q < R; q++) {
+                duk[q] += kvi * lat[q];
+                duv[q] += vvi * lat[q];
+            }
+        }
+        for (size_t q = 0; q < R; q++) {
+            double s = 0.0;
+            for (size_t i = 0; i < D; i++)
+                s += w_uk[i * R + q] * dk_t[i] + w_uv[i * R + q] * dv_t[i];
+            dc[q] = s;
+        }
+        double u2 = 0.0, udc = 0.0;
+        for (size_t q = 0; q < R; q++) {
+            double acc = 0.0;
+            const double *wd = w_dkv + q * D;
+            for (size_t j = 0; j < D; j++) acc += wd[j] * xt[j];
+            uraw[q] = acc;
+            u2 += acc * acc;
+            udc += acc * dc[q];
+        }
+        g = 1.0 / sqrt(1.0 + tau * u2);
+        double g3 = g * g * g;
+        for (size_t q = 0; q < R; q++) du[q] = g * dc[q] - tau * g3 * udc * uraw[q];
+
+        for (size_t q = 0; q < R; q++) {
+            double *dwd = d_w_dkv + q * D;
+            double *dx_t = dx_acc + t * D;
+            for (size_t j = 0; j < D; j++) {
+                dwd[j] += du[q] * xt[j];
+                dx_t[j] += w_dkv[q * D + j] * du[q];
+            }
+        }
+        const double *dkr = dkrope + t * r;
+        for (size_t j = 0; j < r; j++) {
+            double *dwkr = d_w_kr + j * D;
+            double dkj = dkr[j];
+            for (size_t d = 0; d < D; d++) {
+                dwkr[d] += dkj * xt[d];
+                dx_acc[t * D + d] += w_kr[j * D + d] * dkj;
+            }
+        }
+        const double *dq_t = dq + t * D;
+        for (size_t i = 0; i < D; i++) {
+            double *dwq = d_w_q + i * D;
+            double dqi = dq_t[i];
+            for (size_t j = 0; j < D; j++) {
+                dwq[j] += dqi * xt[j];
+                dx_acc[t * D + j] += w_q[i * D + j] * dqi;
+            }
+        }
+    }
+    if (d_log_beta) {
+        for (size_t h = 0; h < H; h++) d_log_beta[h] += dbeta[h];
+    }
+
+    free(dy); free(kall); free(vall); free(dq); free(dk); free(dv);
+    free(dkrope); free(dbeta); free(uraw); free(dc); free(du);
+    free(scores); free(dp); free(qrot); free(dqrope);
+}
+
+int wubu_mla_attn_slot_init(WuBuMlaSlotState *st, const WuBuMlaAttnCfg *cfg)
+{
+    if (!st || !cfg || cfg->mla_rank == 0u) return -1;
+    memset(st, 0, sizeof(*st));
+    size_t W = (cfg->window > 0u) ? (size_t)cfg->window : 1u;
+    st->latent_ring = (double *)calloc(W * cfg->mla_rank, sizeof(double));
+    st->krope_ring = (double *)calloc(W * (size_t)cfg->rope_dim, sizeof(double));
+    if (!st->latent_ring || !st->krope_ring) {
+        wubu_mla_attn_slot_free(st);
+        return -1;
+    }
+    return 0;
+}
+
+void wubu_mla_attn_slot_reset(WuBuMlaSlotState *st)
+{
+    if (!st) return;
+    st->count = 0u;
+}
+
+void wubu_mla_attn_slot_free(WuBuMlaSlotState *st)
+{
+    if (!st) return;
+    free(st->latent_ring);
+    free(st->krope_ring);
+    memset(st, 0, sizeof(*st));
+}
+
+int wubu_mla_attn_step(const WuBuMlaAttnCfg *cfg, WuBuMlaSlotState *st,
+                       const double *x,
+                       const double *w_dkv, const double *w_uk,
+                       const double *w_uv, const double *w_kr,
+                       const double *w_q, const double *w_o,
+                       const double *log_beta, uint32_t pos,
+                       double *out)
+{
+    if (!mla_cfg_valid(cfg) || !st || !st->latent_ring || !x || !out) return -1;
+    const size_t D = cfg->d_model, H = cfg->n_heads, DH = cfg->d_head;
+    const size_t R = cfg->mla_rank, r = cfg->rope_dim;
+    const size_t W = (cfg->window > 0u) ? (size_t)cfg->window : 1u;
+
+    double *q = (double *)malloc(D * sizeof(double));
+    double *k = (double *)malloc(D * sizeof(double));
+    double *v = (double *)malloc(D * sizeof(double));
+    double *lat = (double *)malloc(R * sizeof(double));
+    double *uraw = (double *)malloc(R * sizeof(double));
+    double *krope = (double *)malloc(r * sizeof(double));
+    double *qrot = (double *)malloc(r * sizeof(double));
+    double *scores = (double *)malloc(W * sizeof(double));
+    double *y = (double *)calloc(D, sizeof(double));
+    double *kold = (double *)malloc(D * sizeof(double));
+    double *vold = (double *)malloc(D * sizeof(double));
+    if (!q || !k || !v || !lat || !uraw || !krope || !qrot || !scores || !y ||
+        !kold || !vold) {
+        free(q); free(k); free(v); free(lat); free(uraw); free(krope);
+        free(qrot); free(scores); free(y); free(kold); free(vold);
+        return -1;
+    }
+
+    mla_expand_token(cfg, x, w_dkv, w_uk, w_uv, lat, k, v, uraw);
+    mla_rope_key_token(cfg, x, w_kr, (size_t)pos, krope);
+    for (size_t i = 0; i < D; i++) {
+        double acc = 0.0;
+        const double *wq = w_q + i * D;
+        for (size_t j = 0; j < D; j++) acc += wq[j] * x[j];
+        q[i] = acc;
+    }
+
+    size_t slot = (size_t)pos % W;
+    memcpy(st->latent_ring + slot * R, lat, R * sizeof(double));
+    memcpy(st->krope_ring + slot * r, krope, r * sizeof(double));
+    st->count = (st->count < W) ? (st->count + 1u) : W;
+
+    double inv_sq = 1.0 / sqrt((double)(DH + r));
+    for (size_t h = 0; h < H; h++) {
+        const double *qh = q + h * DH;
+        double beta = log_beta ? exp(log_beta[h]) : 1.0;
+        for (size_t j = 0; j < r; j++) qrot[j] = qh[j];
+        mla_apply_rope_vec(qrot, r, (size_t)pos, cfg->rope_base, 0);
+        size_t ns = st->count;
+        for (size_t back = 0; back < ns; back++) {
+            size_t s = (size_t)pos - back;
+            size_t sslot = s % W;
+            const double *ls = st->latent_ring + sslot * R;
+            for (size_t i = 0; i < D; i++) {
+                double ak = 0.0;
+                const double *ruk = w_uk + i * R;
+                for (size_t qq = 0; qq < R; qq++) ak += ruk[qq] * ls[qq];
+                kold[i] = ak;
+            }
+            const double *kh = kold + h * DH;
+            double dot = 0.0;
+            for (size_t j = 0; j < DH; j++) dot += qh[j] * kh[j];
+            for (size_t j = 0; j < r; j++) dot += qrot[j] * st->krope_ring[sslot * r + j];
+            scores[back] = beta * dot * inv_sq;
+        }
+        mla_softmax(scores, ns, NULL);
+        for (size_t i = 0; i < DH; i++) y[h * DH + i] = 0.0;
+        for (size_t back = 0; back < ns; back++) {
+            size_t s = (size_t)pos - back;
+            size_t sslot = s % W;
+            const double *ls = st->latent_ring + sslot * R;
+            for (size_t i = 0; i < D; i++) {
+                double av = 0.0;
+                const double *ruv = w_uv + i * R;
+                for (size_t qq = 0; qq < R; qq++) av += ruv[qq] * ls[qq];
+                vold[i] = av;
+            }
+            const double *vh = vold + h * DH;
+            for (size_t i = 0; i < DH; i++) y[h * DH + i] += scores[back] * vh[i];
+        }
+    }
+    for (size_t i = 0; i < D; i++) {
+        double acc = 0.0;
+        const double *wo = w_o + i * D;
+        for (size_t j = 0; j < D; j++) acc += wo[j] * y[j];
+        out[i] = acc;
+    }
+    free(q); free(k); free(v); free(lat); free(uraw); free(krope);
+    free(qrot); free(scores); free(y); free(kold); free(vold);
     return 0;
 }

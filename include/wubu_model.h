@@ -169,6 +169,9 @@ typedef struct {
     uint32_t patch_const_guard;     /* W2500-1040: constant-run patch merging guard */
     uint32_t patch_hash_tiebreak;   /* W2500-1036: deterministic FNV tiebreak for entropy ties */
     uint32_t kaiming_conv_init;     /* W2500-1095: Kaiming-scaled depthwise conv init */
+    /* Multi-Head Latent Attention (MLA) compressed KV cache */
+    uint32_t mla_rank;      /* 0 = standard full attention; >0 = latent KV rank R */
+    uint32_t mla_rope_dim;  /* decoupled RoPE key width (0 = derive from mla_rank) */
 } WuBuConfig;
 
 typedef struct {
@@ -223,6 +226,11 @@ typedef struct {
     size_t         lo_w_o;
     size_t         lo_alpha_c_attn;
     size_t         lo_log_beta_attn;
+    /* Per-layer MLA latent KV projections (SIZE_MAX when cfg.mla_rank == 0) */
+    size_t         lo_mla_w_dkv;   /* [R * D] */
+    size_t         lo_mla_w_uk;    /* [D * R] */
+    size_t         lo_mla_w_uv;    /* [D * R] */
+    size_t         lo_mla_w_kr;    /* [mla_rope_dim * D] */
     /* Gated DeltaNet-2 associative memory offsets (present only when cfg.delta_mem != 0) */
     size_t         lo_delta_wk;
     size_t         lo_delta_wq;
@@ -393,6 +401,7 @@ typedef struct {
     float         *scratch;
     size_t         n_state_slots;
     WuBuBallAttnSlotState *attn_slots; /* [n_state_slots] when attn_window > 0 */
+    WuBuMlaSlotState *mla_slots;       /* [n_state_slots] when MLA is enabled */
     size_t         pos;                /* running token position for Geodesic RoPE */
     /* Byte-to-patch streaming state (allocated when cfg.patch_size > 1) */
     float         *patch_ctx;     /* D: shifted outer context C[m] */
@@ -417,6 +426,9 @@ int            wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed);
 void           wubu_free(WuBuModel *m);
 double         wubu_layer_curvature(const WuBuModel *m, uint32_t layer);
 double         wubu_layer_attn_curvature(const WuBuModel *m, uint32_t layer);
+/* MLA compressed KV cache accounting: elements stored per token and ratio vs full MHA. */
+size_t wubu_model_mla_kv_elements(const WuBuConfig *cfg, size_t seq_len);
+double wubu_model_mla_kv_ratio(const WuBuConfig *cfg);
 
 double wubu_seq_forward_backward(const WuBuModel *m,
                                       const uint8_t *tokens,

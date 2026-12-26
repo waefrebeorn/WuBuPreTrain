@@ -1370,11 +1370,15 @@ int wubu_diffusion_unmask(const WuBuDiffusionConfig *cfg,
     double conf_sum = 0.0;
     uint32_t conf_count = 0u;
     uint32_t steps_used = 0u;
+    double last_entropy = 0.0;
 
     for (uint32_t step = 0; step < cfg->steps && masked > 0u; step++) {
         steps_used = step + 1u;
         fn(out_grid, n_pos, step, cfg->steps, ctx, logits);
+        uint32_t masked_before = masked;
         uint32_t nc = 0u;
+        double step_conf_sum = 0.0;
+        double step_ent_sum = 0.0;
         for (uint32_t pos = 0; pos < n_pos; pos++) {
             if (out_grid[pos] != cfg->mask_token) {
                 continue;
@@ -1382,12 +1386,18 @@ int wubu_diffusion_unmask(const WuBuDiffusionConfig *cfg,
             const float *row = logits + (size_t)pos * (size_t)cfg->vocab;
             uint32_t tok = 0u;
             double conf = 0.0;
-            if (cfg->temperature > 0.0f && rng &&
-                wubu_softmax(row, cfg->vocab, cfg->temperature, probs) == 0) {
+            double ent = 0.0;
+            int have_probs = 0;
+            if (wubu_softmax(row, cfg->vocab,
+                             (cfg->temperature > 0.0f) ? cfg->temperature : 1.0f,
+                             probs) == 0) {
+                have_probs = 1;
+                ent = wubu_entropy_bits(probs, cfg->vocab);
+            }
+            if (cfg->temperature > 0.0f && rng && have_probs) {
                 if (cfg->confidence_mode == 1u) {
-                    double h = wubu_entropy_bits(probs, cfg->vocab);
                     double maxh = log2((double)cfg->vocab);
-                    conf = (maxh > 0.0) ? 1.0 - h / maxh : 1.0;
+                    conf = (maxh > 0.0) ? 1.0 - ent / maxh : 1.0;
                 } else {
                     for (uint32_t k = 0; k < cfg->vocab; k++) {
                         if ((double)probs[k] > conf) {
@@ -1399,8 +1409,7 @@ int wubu_diffusion_unmask(const WuBuDiffusionConfig *cfg,
                     tok = 0u;
                 }
             } else {
-                if (wubu_softmax(row, cfg->vocab, 1.0f, probs) != 0 ||
-                    wubu_argmax(row, cfg->vocab, &tok) != 0) {
+                if (!have_probs || wubu_argmax(row, cfg->vocab, &tok) != 0) {
                     tok = 0u;
                     conf = 0.0;
                 } else {
@@ -1410,6 +1419,8 @@ int wubu_diffusion_unmask(const WuBuDiffusionConfig *cfg,
             cand[nc].pos = pos;
             cand[nc].confidence = conf;
             cand[nc].token = tok;
+            step_conf_sum += conf;
+            step_ent_sum += ent;
             nc++;
         }
         if (nc == 0u) {
@@ -1430,14 +1441,27 @@ int wubu_diffusion_unmask(const WuBuDiffusionConfig *cfg,
         if (want > nc) {
             want = nc;
         }
+        double step_conf = 0.0;
         for (uint32_t k = 0; k < want; k++) {
             out_grid[cand[k].pos] = cand[k].token;
             conf_sum += cand[k].confidence;
             conf_count++;
+            step_conf += cand[k].confidence;
         }
         masked = (masked > want) ? (masked - want) : 0u;
+        double mean_conf_step = (want > 0u) ? step_conf / (double)want : 0.0;
+        double mean_ent_step = (double)step_ent_sum / (double)nc;
+        last_entropy = mean_ent_step;
         if (stats) {
             stats->unmasked_total += want;
+            if (stats->history_len < WUBU_DIFFUSION_HISTORY_MAX) {
+                uint32_t hi = stats->history_len++;
+                stats->step_masked[hi] = masked_before;
+                stats->step_unmasked[hi] = want;
+                stats->step_remaining[hi] = masked;
+                stats->step_confidence[hi] = mean_conf_step;
+                stats->step_entropy[hi] = mean_ent_step;
+            }
         }
     }
 
@@ -1445,11 +1469,51 @@ int wubu_diffusion_unmask(const WuBuDiffusionConfig *cfg,
         stats->steps_used = steps_used;
         stats->remaining_masked = masked;
         stats->mean_confidence = conf_count > 0u ? conf_sum / (double)conf_count : 0.0;
+        stats->final_entropy_bits = last_entropy;
     }
     free(logits);
     free(probs);
     free(cand);
     return 0;
+}
+
+int wubu_canvas_diffusion_unmask(const WuBuDiffusionConfig *cfg,
+                                 const uint32_t *initial_page,
+                                 WuBuDiffusionLogitsFn fn, void *ctx,
+                                 WuBuFlexRng *rng,
+                                 uint32_t *out_page, WuBuDiffusionStats *stats)
+{
+    if (!cfg || !initial_page || !out_page || !fn || cfg->rows == 0u || cfg->cols == 0u) {
+        return -1;
+    }
+    uint64_t n64 = (uint64_t)cfg->rows * (uint64_t)cfg->cols;
+    if (n64 == 0u || n64 > (uint64_t)UINT32_MAX) return -1;
+    return wubu_diffusion_unmask(cfg, initial_page, (uint32_t)n64, fn, ctx, rng, out_page, stats);
+}
+
+double wubu_canvas_page_ball_norm2(uint32_t row, uint32_t col,
+                                   uint32_t rows, uint32_t cols,
+                                   double curvature)
+{
+    if (rows == 0u || cols == 0u) return 0.0;
+    double u = (2.0 * (double)col + 1.0 - (double)cols) / (double)cols;
+    double v = (2.0 * (double)row + 1.0 - (double)rows) / (double)rows;
+    double radial = 0.5 * (u * u + v * v);
+    double scale = (curvature > 0.0) ? sqrt(curvature) : 1.0;
+    double rho = tanh(scale * sqrt(radial));
+    return rho * rho;
+}
+
+double wubu_canvas_page_mean_ball_norm2(uint32_t rows, uint32_t cols, double curvature)
+{
+    if (rows == 0u || cols == 0u) return 0.0;
+    double sum = 0.0;
+    for (uint32_t r = 0; r < rows; r++) {
+        for (uint32_t c = 0; c < cols; c++) {
+            sum += wubu_canvas_page_ball_norm2(r, c, rows, cols, curvature);
+        }
+    }
+    return sum / ((double)rows * (double)cols);
 }
 
 int wubu_rectified_flow_integrate(const float *x_init, uint32_t n, uint32_t steps,

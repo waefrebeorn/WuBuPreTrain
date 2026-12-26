@@ -627,7 +627,7 @@ rm -rf "$GATE_Q_DIR"
 # Gate R: End-to-end CLI integration (real .wubu -> infer modes + BitBall roundtrip + MoE balancing)
 if make -j"$NPROC" wubu-fast >/tmp/wubu_reg_p$$_gate_q_build.log 2>&1 && \
    ./scripts/wubu_cli_integration_test.sh "$FAST_BIN" >/tmp/wubu_reg_p$$_gate_q.log 2>&1; then
-  gate_pass "Gate R: CLI integration verified (infer-mode chat/ar/mtp/ttc, quantize/eval BitBall roundtrip, MoE CV<0.05 & excess MaxVio<0.15)"
+  gate_pass "Gate R: CLI integration verified (infer-mode chat/ar/mtp/ttc, quantize/eval BitBall roundtrip, MoE CV<0.05 & excess MaxVio<0.15, MLA rank save/load, canvas 2D diffusion)"
 else
   tail -n 30 /tmp/wubu_reg_p$$_gate_q.log >&2 || true
   cat /tmp/wubu_reg_p$$_gate_q_build.log >&2 2>/dev/null || true
