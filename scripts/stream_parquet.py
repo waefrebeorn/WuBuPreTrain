@@ -244,6 +244,167 @@ class RollingDedup:
         return False
 
 
+DECONTAM_NGRAM_WINDOW = 13
+DECONTAM_BLOOM_BITS = 1 << 22
+DECONTAM_BLOOM_HASHES = 3
+
+
+def decontam_hash64(text: str) -> int:
+    return int.from_bytes(
+        hashlib.blake2b(text.encode("utf-8", errors="ignore"), digest_size=8).digest(),
+        "little",
+    )
+
+
+def decontam_char_ngrams(text: str, window: int = DECONTAM_NGRAM_WINDOW) -> set:
+    norm = " ".join(str(text).lower().split())
+    w = max(1, int(window))
+    if len(norm) < w:
+        return set()
+    return {norm[i:i + w] for i in range(len(norm) - w + 1)}
+
+
+def decontam_word_ngrams(text: str, window: int = DECONTAM_NGRAM_WINDOW) -> set:
+    tokens = " ".join(str(text).lower().split()).split()
+    w = max(1, int(window))
+    if len(tokens) < w:
+        return set()
+    return {" ".join(tokens[i:i + w]) for i in range(len(tokens) - w + 1)}
+
+
+class BloomFilter:
+    """Compact Bloom filter over 64-bit n-gram hashes (Kirsch-Mitzenmacher probes)."""
+
+    def __init__(self, num_bits: int = DECONTAM_BLOOM_BITS,
+                 num_hashes: int = DECONTAM_BLOOM_HASHES) -> None:
+        self.num_bits = max(8, int(num_bits))
+        self.num_hashes = max(1, int(num_hashes))
+        self.bits = bytearray((self.num_bits + 7) // 8)
+
+    def _indexes(self, hash64: int) -> list:
+        low = hash64 & 0xFFFFFFFF
+        high = ((hash64 >> 32) & 0xFFFFFFFF) | 1
+        return [((low + i * high) % self.num_bits) for i in range(self.num_hashes)]
+
+    def add(self, hash64: int) -> None:
+        for index in self._indexes(hash64):
+            self.bits[index >> 3] |= (1 << (index & 7))
+
+    def contains(self, hash64: int) -> bool:
+        for index in self._indexes(hash64):
+            if not (self.bits[index >> 3] & (1 << (index & 7))):
+                return False
+        return True
+
+
+class BenchmarkDecontaminationFilter:
+    """13-gram (word-level AND char-level) benchmark-contamination filter.
+
+    Built from evaluation-benchmark n-grams exported by
+    `scripts/wubu_qwen_eval.py --export-ngrams`. Membership uses a Bloom
+    filter by default (configurable bits/hashes) and can fall back to exact
+    hash sets when `bloom_bits=0`. A document is rejected when it shares ANY
+    char-level or word-level 13-gram with the benchmark set.
+    """
+
+    def __init__(self, char_ngrams=None, word_ngrams=None,
+                 char_window: int = DECONTAM_NGRAM_WINDOW,
+                 word_window: int = DECONTAM_NGRAM_WINDOW,
+                 bloom_bits: int = DECONTAM_BLOOM_BITS,
+                 bloom_hashes: int = DECONTAM_BLOOM_HASHES) -> None:
+        self.char_window = max(1, int(char_window))
+        self.word_window = max(1, int(word_window))
+        self.use_bloom = int(bloom_bits) > 0
+        self.char_bloom = BloomFilter(bloom_bits, bloom_hashes) if self.use_bloom else None
+        self.word_bloom = BloomFilter(bloom_bits, bloom_hashes) if self.use_bloom else None
+        self.char_exact = set()
+        self.word_exact = set()
+        self.checked = 0
+        self.dropped = 0
+        self.char_hits = 0
+        self.word_hits = 0
+        if char_ngrams:
+            for gram in char_ngrams:
+                self._add_char(gram)
+        if word_ngrams:
+            for gram in word_ngrams:
+                self._add_word(gram)
+
+    def _add_char(self, gram: str) -> None:
+        if self.use_bloom:
+            self.char_bloom.add(decontam_hash64(gram))
+        else:
+            self.char_exact.add(decontam_hash64(gram))
+
+    def _add_word(self, gram: str) -> None:
+        if self.use_bloom:
+            self.word_bloom.add(decontam_hash64(gram))
+        else:
+            self.word_exact.add(decontam_hash64(gram))
+
+    def _has_char(self, gram: str) -> bool:
+        h = decontam_hash64(gram)
+        return self.char_bloom.contains(h) if self.use_bloom else (h in self.char_exact)
+
+    def _has_word(self, gram: str) -> bool:
+        h = decontam_hash64(gram)
+        return self.word_bloom.contains(h) if self.use_bloom else (h in self.word_exact)
+
+    def add_text(self, text: str) -> None:
+        for gram in decontam_char_ngrams(text, self.char_window):
+            self._add_char(gram)
+        for gram in decontam_word_ngrams(text, self.word_window):
+            self._add_word(gram)
+
+    @classmethod
+    def from_texts(cls, texts, **kwargs) -> "BenchmarkDecontaminationFilter":
+        instance = cls(**kwargs)
+        for text in texts:
+            instance.add_text(text)
+        return instance
+
+    @classmethod
+    def from_ngram_file(cls, path: str, **kwargs) -> "BenchmarkDecontaminationFilter":
+        with open(path, "r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+        char_window = int(kwargs.pop("char_window", payload.get("char_window", DECONTAM_NGRAM_WINDOW)))
+        word_window = int(kwargs.pop("word_window", payload.get("word_window", DECONTAM_NGRAM_WINDOW)))
+        return cls(
+            char_ngrams=payload.get("char_ngrams", []),
+            word_ngrams=payload.get("word_ngrams", []),
+            char_window=char_window,
+            word_window=word_window,
+            **kwargs,
+        )
+
+    def is_contaminated(self, text: str) -> bool:
+        self.checked += 1
+        char_hit = any(self._has_char(gram) for gram in decontam_char_ngrams(text, self.char_window))
+        word_hit = any(self._has_word(gram) for gram in decontam_word_ngrams(text, self.word_window))
+        if char_hit:
+            self.char_hits += 1
+        if word_hit:
+            self.word_hits += 1
+        if char_hit or word_hit:
+            self.dropped += 1
+            return True
+        return False
+
+    def accept(self, text: str) -> bool:
+        return not self.is_contaminated(text)
+
+    def stats(self) -> dict:
+        return {
+            "checked": self.checked,
+            "dropped": self.dropped,
+            "char_hits": self.char_hits,
+            "word_hits": self.word_hits,
+            "bloom": self.use_bloom,
+            "char_window": self.char_window,
+            "word_window": self.word_window,
+        }
+
+
 def doremi_update_weights(current_weights: dict, domain_val_bpc: dict,
                           ref_bpc: dict = None, step_size: float = 0.5,
                           min_w: float = 0.02, max_w: float = 0.80) -> dict:
@@ -748,7 +909,8 @@ def stream_weighted_sources(sources: list, batch_rows: int, max_bytes: int, seed
                             health_tracker=None,
                             min_byte_entropy: float = 0.0,
                             flush_bytes: int = 0,
-                            ramp_rows: int = 0) -> int:
+                            ramp_rows: int = 0,
+                            decontam=None) -> int:
     active = [i for i, src in enumerate(sources) if src.weight > 0.0 and not src.exhausted]
     if not active:
         return 1
@@ -814,6 +976,8 @@ def stream_weighted_sources(sources: list, batch_rows: int, max_bytes: int, seed
             continue
         if emit_basin_headers:
             text = format_basin_header(getattr(src, "domain", src.dataset), basin_header_fmt) + text
+        if decontam is not None and decontam.is_contaminated(text):
+            continue
         if cross_page_dedup is not None:
             text = cross_page_dedup.filter_text(text)
             if not text:
@@ -2031,6 +2195,35 @@ def run_self_test() -> int:
     assert dd.is_duplicate(doc1_near), "Near-duplicate must be rejected by MinHash LSH"
     assert not dd.is_duplicate(doc2), "Distinct document must pass"
 
+    # 2b. BenchmarkDecontaminationFilter: word + char 13-gram Bloom/hash filter
+    eval_doc = ("What is the capital of France? Answer with the option letter only. "
+                "Paris Lyon Marseille Nice")
+    clean_doc = "An unrelated passage about tidal mechanics and coastal weather patterns."
+    dnf = BenchmarkDecontaminationFilter.from_texts([eval_doc], bloom_bits=1 << 16)
+    assert dnf.is_contaminated(eval_doc), "Exact evaluation text must be flagged"
+    assert dnf.is_contaminated("repeat " + eval_doc[-60:]), "Shared 13-char n-gram must be flagged"
+    assert not dnf.is_contaminated(clean_doc), "Clean text must pass decontamination"
+    dnf_char = BenchmarkDecontaminationFilter(
+        char_ngrams=decontam_char_ngrams(eval_doc), bloom_bits=0)
+    assert dnf_char.is_contaminated(eval_doc) and dnf_char.char_hits == 1, "Char 13-gram filter failed"
+    dnf_word = BenchmarkDecontaminationFilter(
+        word_ngrams=decontam_word_ngrams(eval_doc), bloom_bits=0)
+    assert dnf_word.is_contaminated(eval_doc) and dnf_word.word_hits == 1, "Word 13-gram filter failed"
+    dnf_exact = BenchmarkDecontaminationFilter.from_texts([eval_doc], bloom_bits=0)
+    assert dnf_exact.is_contaminated(eval_doc) and not dnf_exact.is_contaminated(clean_doc), \
+        "Exact-mode decontamination disagrees with Bloom mode"
+    tmp_ng = "/tmp/wubu_decontam_ngrams_test.json"
+    atomic_write_json(tmp_ng, {
+        "char_window": 13,
+        "word_window": 13,
+        "char_ngrams": sorted(decontam_char_ngrams(eval_doc)),
+        "word_ngrams": sorted(decontam_word_ngrams(eval_doc)),
+    })
+    dnf_loaded = BenchmarkDecontaminationFilter.from_ngram_file(tmp_ng, bloom_bits=1 << 16)
+    assert dnf_loaded.is_contaminated(eval_doc) and not dnf_loaded.is_contaminated(clean_doc), \
+        "JSON n-gram export round-trip failed"
+    os.remove(tmp_ng)
+
     # 3. DoReMi group-DRO weight update (W2500-0801)
     w0 = {"web": 0.5, "code": 0.5}
     w1 = doremi_update_weights(w0, {"web": 2.0, "code": 3.2}, step_size=0.5)
@@ -2166,6 +2359,35 @@ def run_self_test() -> int:
         doc_sentinel=True, min_row_bytes=20, max_row_bytes=100, strict_utf8=True,
     )
     assert rc_clip == 0 and len(bio.getvalue()) == 50 and b"\x1e" in bio.getvalue()
+
+    # Decontamination filter wired into the streaming path.
+    dec_src = ParquetSource(normalize_source({"dataset": "mockd", "config": "c", "split": "train", "weight": 1.0}))
+    dec_src.rows = [
+        {"row": {"content": eval_doc}},
+        {"row": {"content": clean_doc + " " + clean_doc}},
+    ]
+    dec_src.exhausted = False
+    dec_src.index = 0
+
+    def _dec_next(br, val_guard=None):
+        if dec_src.index >= len(dec_src.rows):
+            dec_src.exhausted = True
+            return None
+        item = dec_src.rows[dec_src.index]
+        dec_src.index += 1
+        dec_src.cursor += 1
+        return item
+
+    dec_src.next_row = _dec_next
+    dec_bio = io.BytesIO()
+    dec_filter = BenchmarkDecontaminationFilter.from_texts([eval_doc], bloom_bits=1 << 16)
+    rc_dec = stream_weighted_sources(
+        [dec_src], 10, max_bytes=10000, seed=1, replay_buf=None, replay_ratio=0.0,
+        out_stream=dec_bio, offsets_state={}, offsets_path="", decontam=dec_filter,
+    )
+    dec_output = dec_bio.getvalue()
+    assert rc_dec == 0 and b"capital of France" not in dec_output, "contaminated row leaked into stream"
+    assert b"tidal mechanics" in dec_output, "clean row dropped by decontamination filter"
 
 
     # 13. Wave 5C: Multi-Dataset Basin Router + 12 Domain 04 upgrades
@@ -2338,6 +2560,7 @@ def run_self_test() -> int:
         },
         "wave4c_domain04": {"textbook_units": tbg.generated, "utf8_malformed": u_cnt["malformed_utf8"], "cross_page_dropped": cpd.dropped, "val_guard_skips": vg.skips, "clipped_bytes": len(bio.getvalue())},
         "quality_filter": {"kept": qf.kept, "dropped": qf.dropped, "reasons": dict(qf.reasons)},
+        "decontamination": dnf.stats(),
         "dedup": {"seen": dd.seen, "exact_dups": dd.exact_dups, "near_dups": dd.near_dups},
         "doremi": w1,
         "anneal_weights": {"web": round(s1.weight, 4), "textbooks-math": round(s2.weight, 4)},
@@ -2388,6 +2611,14 @@ def main() -> int:
                     help="Enable rolling exact SHA-256 + MinHash LSH near-duplicate dedup (W2500-0826)")
     ap.add_argument("--dedup-cap", type=int, default=50000)
     ap.add_argument("--dedup-shingle", type=int, default=16)
+    ap.add_argument("--decontam-ngrams", default="",
+                    help="JSON benchmark n-gram export from wubu_qwen_eval.py --export-ngrams to filter out (char+word 13-grams)")
+    ap.add_argument("--decontam-bloom-bits", type=int, default=DECONTAM_BLOOM_BITS,
+                    help="Bloom filter bits for benchmark decontamination (0 = exact hash sets)")
+    ap.add_argument("--decontam-hashes", type=int, default=DECONTAM_BLOOM_HASHES,
+                    help="Bloom filter probe count for benchmark decontamination")
+    ap.add_argument("--decontam-window", type=int, default=DECONTAM_NGRAM_WINDOW,
+                    help="n-gram window for word-level and char-level decontamination")
     ap.add_argument("--doremi-weights-file", default="",
                     help="JSON file of DoReMi domain weights to apply/update (W2500-0801)")
     ap.add_argument("--update-doremi-weights", default="",
@@ -2537,6 +2768,20 @@ def main() -> int:
 
     dedup = RollingDedup(cap=args.dedup_cap, shingle_len=args.dedup_shingle) if args.dedup else None
 
+    decontam = None
+    if args.decontam_ngrams:
+        try:
+            decontam = BenchmarkDecontaminationFilter.from_ngram_file(
+                args.decontam_ngrams,
+                char_window=args.decontam_window,
+                word_window=args.decontam_window,
+                bloom_bits=args.decontam_bloom_bits,
+                bloom_hashes=args.decontam_hashes,
+            )
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            sys.stderr.write(f"[stream_parquet] invalid --decontam-ngrams {args.decontam_ngrams!r}: {exc}\n")
+            return 2
+
     out_fp = None
     rc = 0
     try:
@@ -2568,6 +2813,7 @@ def main() -> int:
             min_byte_entropy=args.min_byte_entropy,
             flush_bytes=args.flush_bytes,
             ramp_rows=args.ramp_rows,
+            decontam=decontam,
         )
     except BrokenPipeError:
         silence_broken_stdout()
