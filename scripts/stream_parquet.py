@@ -25,6 +25,7 @@ import zlib
 import math
 import os
 import random
+import re
 import signal
 import sys
 import tempfile
@@ -34,6 +35,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
+
+try:
+    import fcntl as _fcntl
+except ImportError:  # non-POSIX platforms fall back to O_EXCL sentinel locks
+    _fcntl = None
 
 DEFAULT_DATASET = "HuggingFaceFW/fineweb-edu"
 HF_ROWS_URL = "https://datasets-server.huggingface.co/rows"
@@ -51,6 +57,7 @@ ERR_OUT_OF_RANGE = 5
 ERR_CAPACITY = 6
 ERR_EMPTY_SET = 7
 ERR_IO = 8
+ERR_CORRUPT = 9
 
 ERROR_CODE_NAMES = {
     ERR_OK: "ok",
@@ -62,6 +69,7 @@ ERROR_CODE_NAMES = {
     ERR_CAPACITY: "capacity",
     ERR_EMPTY_SET: "empty_set",
     ERR_IO: "io_error",
+    ERR_CORRUPT: "corrupt_manifest",
 }
 
 
@@ -84,31 +92,49 @@ def finite_float(value, default=None):
 
 def project_weight_map(raw: dict, floor: float = 0.0, ceiling: float = 1.0,
                        total: float = 1.0) -> dict:
-    """Deterministically project arbitrary weights onto {sum == total, floor <= w <= ceiling}."""
+    """Deterministically project arbitrary weights onto {sum == total, floor <= w <= ceiling}.
+
+    Relative ratios are preserved by proportional water-filling; any entry that
+    would fall outside ``[floor, ceiling]`` is pinned to the bound and the
+    remaining mass is redistributed over the unconstrained entries.
+    """
     keys = sorted(str(k) for k in (raw or {}).keys())
     if not keys:
         return {}
     n = len(keys)
-    lo = max(0.0, min(float(floor), total / float(n)))
-    hi = max(lo, min(float(ceiling), total))
+    total = max(0.0, finite_float(total, 0.0) or 0.0)
+    lo = max(0.0, min(finite_float(floor, 0.0) or 0.0, total / float(n)))
+    hi = max(lo, min(finite_float(ceiling, 1.0) or 0.0, total))
     vals = {}
     for k in keys:
         v = finite_float(raw.get(k, 0.0), 0.0)
-        vals[k] = min(hi, max(lo, v))
-    for _ in range(256):
-        current = sum(vals.values())
-        gap = total - current
-        if abs(gap) <= 1e-12:
+        vals[k] = max(0.0, 0.0 if v is None else v)
+    fixed = {}
+    free = list(keys)
+    for _ in range(128):
+        if not free:
             break
-        movable = [
-            k for k in keys
-            if (gap > 0.0 and vals[k] < hi - 1e-12) or (gap < 0.0 and vals[k] > lo + 1e-12)
-        ]
-        if not movable:
+        remaining = total - sum(fixed.values())
+        if remaining <= 0.0:
+            for k in free:
+                vals[k] = lo
             break
-        share = gap / float(len(movable))
-        for k in movable:
-            vals[k] = min(hi, max(lo, vals[k] + share))
+        weight_sum = sum(vals[k] for k in free)
+        if weight_sum <= 0.0:
+            share = remaining / float(len(free))
+            for k in free:
+                vals[k] = share
+        else:
+            scale = remaining / weight_sum
+            for k in free:
+                vals[k] = vals[k] * scale
+        violated = [k for k in free if vals[k] < lo - 1e-12 or vals[k] > hi + 1e-12]
+        if not violated:
+            break
+        for k in violated:
+            vals[k] = lo if vals[k] < lo else hi
+            fixed[k] = vals[k]
+            free.remove(k)
     rounded = {k: round(vals[k], 6) for k in keys}
     drift = round(total - sum(rounded.values()), 6)
     if abs(drift) > 0.0:
@@ -122,7 +148,6 @@ def project_weight_map(raw: dict, floor: float = 0.0, ceiling: float = 1.0,
                 rounded[k] = max(lo, min(hi, candidate))
                 break
     return rounded
-
 def compute_backoff_delay(attempt: int, retry_after=None, base: float = 1.0, cap: float = 30.0, rng=None) -> float:
     """W2500-0758: Full-jitter HTTP backoff with Retry-After cap."""
     r = rng if rng is not None else random
@@ -459,17 +484,25 @@ class QualityFilter:
             if count == 0:
                 continue
             k = min(count - 1, int(math.floor(count * target)))
-            eps = 1e-4
             alphas = sorted(r["alpha"] for r in rows)
             entropies = sorted(r["entropy"] for r in rows)
             lengths = sorted(r["bytes"] for r in rows)
             reps = sorted(r["rep"] for r in rows)
+            # Calibration may only relax the built-in family gate: with small
+            # labelled samples a tightened percentile would false-reject
+            # curated high-quality text.
+            base = self._gate_for_family(fam)
             calibration[fam] = {
-                "min_alpha_ratio": max(0.0, alphas[k] - max(0.05, eps)),
-                "min_entropy": max(0.0, entropies[k] - max(0.25, eps)),
-                "max_entropy": min(8.0, entropies[count - 1 - k] + max(0.25, eps)),
-                "min_bytes": max(1, int(lengths[k] * 0.25)),
-                "max_rep_ratio": min(1.0, reps[count - 1 - k] + max(0.05, eps)),
+                "min_alpha_ratio": min(float(base["min_alpha_ratio"]),
+                                       max(0.0, alphas[k] - 0.05)),
+                "min_entropy": min(float(base["min_entropy"]),
+                                   max(0.0, entropies[k] - 0.25)),
+                "max_entropy": max(float(base["max_entropy"]),
+                                   min(8.0, entropies[count - 1 - k] + 0.25)),
+                "min_bytes": min(int(base["min_bytes"]),
+                                 max(1, int(lengths[k] * 0.25))),
+                "max_rep_ratio": max(float(base["max_rep_ratio"]),
+                                     min(1.0, reps[count - 1 - k] + 0.05)),
             }
         self.calibration = calibration
         self.calibration_samples = seen
@@ -964,6 +997,8 @@ def doremi_update_weights(current_weights: dict, domain_val_bpc: dict,
     if not sanitized_bpc:
         counters["empty"] += 1
         return {}
+    if len(keys) == 1:
+        return {keys[0]: 1.0}
 
     step = finite_float(step_size, 0.0)
     step = max(0.0, min(8.0, step))
@@ -1281,9 +1316,149 @@ def save_offsets(path: str, offsets: dict) -> None:
     atomic_write_json(path, offsets)
 
 
-def sync_offsets(sources: list, offsets_state: dict) -> None:
-    for src in sources:
-        offsets_state[src.key] = src.cursor
+class FileLock:
+    """Cross-process advisory lock guarding cursor / journal read-modify-write.
+
+    Uses ``fcntl.flock`` on POSIX and an O_EXCL sentinel on platforms without
+    ``fcntl``.  Acquisition is bounded by ``timeout`` so a wedged peer cannot
+    stall resume forever.
+    """
+
+    def __init__(self, path: str, timeout: float = 5.0, poll: float = 0.002) -> None:
+        self.path = path
+        value = finite_float(timeout, 5.0)
+        self.timeout = 5.0 if value is None else max(0.0, value)
+        poll_value = finite_float(poll, 0.002)
+        self.poll = max(0.0005, 0.002 if poll_value is None else poll_value)
+        self._fd = None
+        self._excl_path = path + ".excl"
+        self.acquired = False
+        self.timed_out = False
+
+    def acquire(self) -> bool:
+        directory = os.path.dirname(os.path.abspath(self.path)) or "."
+        os.makedirs(directory, exist_ok=True)
+        deadline = time.monotonic() + self.timeout
+        if _fcntl is not None:
+            fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
+            while True:
+                try:
+                    _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+                    self._fd = fd
+                    self.acquired = True
+                    return True
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        os.close(fd)
+                        self.timed_out = True
+                        return False
+                    time.sleep(self.poll)
+        while True:
+            try:
+                fd = os.open(self._excl_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+                self._fd = fd
+                self.acquired = True
+                return True
+            except FileExistsError:
+                if time.monotonic() >= deadline:
+                    self.timed_out = True
+                    return False
+                time.sleep(self.poll)
+            except OSError:
+                self.timed_out = True
+                return False
+
+    def release(self) -> None:
+        fd, self._fd = self._fd, None
+        if fd is None:
+            return
+        try:
+            if _fcntl is not None:
+                try:
+                    _fcntl.flock(fd, _fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            else:
+                try:
+                    os.unlink(self._excl_path)
+                except OSError:
+                    pass
+        finally:
+            os.close(fd)
+            self.acquired = False
+
+    def __enter__(self) -> "FileLock":
+        self.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        self.release()
+        return False
+
+
+def cas_offsets(path: str, expected: dict, updated: dict,
+                max_retries: int = 8, lock_timeout: float = 5.0) -> int:
+    """Atomic cross-process compare-and-swap on a JSON offset sidecar.
+
+    ``expected`` holds the caller's snapshot; every key must still match the
+    on-disk value (default 0 when absent) or the attempt is retried.  Returns a
+    deterministic error code.
+    """
+    self_path = str(path or "")
+    if not self_path:
+        return ERR_EMPTY_INPUT
+    if not isinstance(expected, dict) or not isinstance(updated, dict):
+        return ERR_INVALID_TYPE
+    retries = max(1, int(finite_float(max_retries, 8) or 8))
+    for _ in range(retries):
+        lock = FileLock(self_path + ".lock", timeout=lock_timeout)
+        with lock:
+            if not lock.acquired:
+                return ERR_IO
+            current = load_offsets(self_path) if os.path.isfile(self_path) else {}
+            conflict = False
+            for key, old in expected.items():
+                old_val = finite_float(old)
+                if old_val is None or old_val < 0.0:
+                    return ERR_OUT_OF_RANGE
+                if current.get(str(key), 0) != int(old_val):
+                    conflict = True
+                    break
+            if conflict:
+                continue
+            merged = dict(current)
+            for key, value in updated.items():
+                val = finite_float(value)
+                if val is None or val < 0.0:
+                    return ERR_OUT_OF_RANGE
+                merged[str(key)] = int(val)
+            try:
+                save_offsets(self_path, merged)
+            except OSError:
+                return ERR_IO
+            return ERR_OK
+    return ERR_OUT_OF_RANGE
+
+
+def sync_offsets(sources: list, offsets_state: dict, offsets_path: str = "",
+                 max_retries: int = 8) -> int:
+    """Sync in-memory cursors into ``offsets_state`` and optionally persist via CAS."""
+    if not isinstance(offsets_state, dict):
+        return ERR_INVALID_TYPE
+    snapshot = {str(k): int(v) for k, v in offsets_state.items() if isinstance(v, int)}
+    updated = {}
+    for src in sources or []:
+        key = str(getattr(src, "key", ""))
+        cursor = finite_float(getattr(src, "cursor", 0), 0.0)
+        if not key:
+            continue
+        if cursor is None or cursor < 0.0:
+            return ERR_OUT_OF_RANGE
+        offsets_state[key] = int(cursor)
+        updated[key] = int(cursor)
+    if not offsets_path:
+        return ERR_OK
+    return cas_offsets(offsets_path, snapshot, updated, max_retries=max_retries)
 
 
 def select_weighted(weights: list, rng: random.Random) -> int:
@@ -1403,28 +1578,149 @@ def resolve_text_field(row: dict, primary_field: str = "text") -> str:
     return ""
 
 
+def shard_content_id(record: dict) -> str:
+    """Deterministic content address derived from canonical shard metadata."""
+    canonical = json.dumps(record if isinstance(record, dict) else {}, sort_keys=True,
+                           separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(canonical.encode("utf-8", errors="strict")).hexdigest()
+
+
+def shard_manifest_id(shards: list) -> str:
+    """Content-addressed ID covering every shard record in canonical order."""
+    canonical = json.dumps(shards if isinstance(shards, list) else [],
+                           sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(canonical.encode("utf-8", errors="strict")).hexdigest()
+
+
+def _shard_error(dataset, config, split, code: int, **extra) -> dict:
+    result = {
+        "dataset": dataset,
+        "config": config,
+        "split": split,
+        "shards": [],
+        "total_bytes": 0,
+        "manifest_id": "",
+        "error": code,
+        "error_name": error_code_name(code),
+    }
+    result.update(extra)
+    return result
+
+
 def discover_parquet_shards(dataset: str, config: str, split: str, fetcher=None) -> dict:
-    """W2500-0755: Parquet shard metadata discovery before row fetch."""
+    """Parquet shard metadata discovery with a content-addressed manifest.
+
+    Returns ``manifest_id`` (a SHA-256 over the canonical shard list) plus a
+    per-shard ``content_id`` so a resumed stream can detect a changed shard
+    layout instead of blindly trusting a Hugging Face URL.  Invalid payloads
+    map to deterministic error codes rather than raising.
+    """
+    if not str(dataset or "").strip() or not str(config or "").strip() or not str(split or "").strip():
+        return _shard_error(dataset, config, split, ERR_EMPTY_INPUT)
     fn = fetcher if fetcher is not None else fetch_json_with_backoff
     params = urllib.parse.urlencode({"dataset": dataset, "config": config, "split": split})
-    payload = fn(f"{HF_PARQUET_URL}?{params}")
-    files = payload.get("parquet_files", []) if isinstance(payload, dict) else []
+    try:
+        payload = fn(f"{HF_PARQUET_URL}?{params}")
+    except Exception:
+        return _shard_error(dataset, config, split, ERR_IO)
+    if not isinstance(payload, dict):
+        return _shard_error(dataset, config, split, ERR_INVALID_TYPE)
+    files = payload.get("parquet_files", [])
+    if not isinstance(files, list):
+        return _shard_error(dataset, config, split, ERR_INVALID_TYPE)
     shards = []
-    total_size = 0
+    by_key = {}
+    skipped_invalid = 0
+    invalid_sizes = 0
     for f in files:
         if not isinstance(f, dict):
+            skipped_invalid += 1
             continue
         if split and f.get("split") and f.get("split") != split:
             continue
-        sz = int(f.get("size", 0) or 0)
-        total_size += sz
-        shards.append({
-            "filename": f.get("filename", ""),
-            "url": f.get("url", ""),
-            "size": sz,
-            "split": f.get("split", split),
-        })
-    return {"dataset": dataset, "config": config, "split": split, "shards": shards, "total_bytes": total_size}
+        url = str(f.get("url", "") or "").strip()
+        filename = str(f.get("filename", "") or "").strip()
+        if not url and not filename:
+            skipped_invalid += 1
+            continue
+        raw_size = finite_float(f.get("size", 0), None)
+        if raw_size is None or raw_size < 0.0:
+            invalid_sizes += 1
+            raw_size = 0.0
+        dedup_key = url or filename
+        size = int(raw_size)
+        previous = by_key.get(dedup_key)
+        if previous is not None and previous["size"] >= size:
+            continue
+        rec = {
+            "filename": filename,
+            "url": url,
+            "size": size,
+            "split": str(f.get("split", split)),
+        }
+        rec["content_id"] = shard_content_id(rec)
+        by_key[dedup_key] = rec
+    shards = sorted(by_key.values(), key=lambda r: (r["content_id"], r["url"], r["filename"]))
+    if not shards:
+        return _shard_error(dataset, config, split, ERR_EMPTY_SET,
+                            skipped_invalid=skipped_invalid, invalid_sizes=invalid_sizes)
+    total_size = sum(rec["size"] for rec in shards)
+    manifest_id = shard_manifest_id(shards)
+    return {
+        "dataset": dataset,
+        "config": config,
+        "split": split,
+        "shards": shards,
+        "total_bytes": total_size,
+        "manifest_id": manifest_id,
+        "error": ERR_OK,
+        "error_name": error_code_name(ERR_OK),
+        "skipped_invalid": skipped_invalid,
+        "invalid_sizes": invalid_sizes,
+    }
+
+
+def save_shard_manifest(path: str, manifest: dict) -> int:
+    """Persist a content-addressed shard manifest atomically."""
+    if not isinstance(manifest, dict) or not manifest.get("shards"):
+        return ERR_EMPTY_SET
+    payload = {
+        "dataset": manifest.get("dataset", ""),
+        "config": manifest.get("config", ""),
+        "split": manifest.get("split", ""),
+        "shards": manifest.get("shards", []),
+        "total_bytes": manifest.get("total_bytes", 0),
+        "manifest_id": manifest.get("manifest_id") or shard_manifest_id(manifest.get("shards", [])),
+    }
+    try:
+        atomic_write_json(path, payload)
+    except OSError:
+        return ERR_IO
+    return ERR_OK
+
+
+def load_shard_manifest(path: str) -> dict:
+    """Load and verify a shard manifest; a mismatch returns ``ERR_CORRUPT``."""
+    data = load_json_map(path)
+    if not isinstance(data, dict) or "shards" not in data:
+        return {"shards": [], "manifest_id": "", "error": ERR_EMPTY_SET,
+                "error_name": error_code_name(ERR_EMPTY_SET)}
+    shards = data.get("shards", [])
+    if not isinstance(shards, list):
+        return {"shards": [], "manifest_id": "", "error": ERR_INVALID_TYPE,
+                "error_name": error_code_name(ERR_INVALID_TYPE)}
+    expected_id = str(data.get("manifest_id", ""))
+    actual_id = shard_manifest_id(shards)
+    if expected_id and expected_id != actual_id:
+        data = dict(data)
+        data["error"] = ERR_CORRUPT
+        data["error_name"] = error_code_name(ERR_CORRUPT)
+        return data
+    data = dict(data)
+    data["manifest_id"] = actual_id
+    data["error"] = ERR_OK
+    data["error_name"] = error_code_name(ERR_OK)
+    return data
 
 
 class CrossPageParagraphDedup:
@@ -1584,8 +1880,36 @@ class ValidationOffsetGuard:
         return cursor
 
 
-def verify_math_expression(expr_str: str, expected_answer: int) -> bool:
-    """W2500-0887: Recomputed-answer math verification via restricted AST walker."""
+MATH_DIFFICULTIES = ("easy", "medium", "hard")
+MAX_MATH_EXPRESSION_CHARS = 512
+
+# Data-generation ranges per difficulty tier (overridable per generator instance).
+DEFAULT_MATH_DIFFICULTY_RANGES = {
+    "easy": {"add": (5, 60), "sub": (20, 80), "pct_base": (2, 8), "pct": (10, 50), "textbook": (2, 8)},
+    "medium": {"add": (20, 240), "sub": (80, 400), "pct_base": (4, 20), "pct": (10, 50), "textbook": (4, 16)},
+    "hard": {"add": (120, 900), "sub": (240, 800), "pct_base": (10, 40), "pct": (10, 50), "textbook": (8, 30)},
+}
+
+
+def verify_math_expression(expr_str, expected_answer) -> bool:
+    """Recomputed-answer math verification via a restricted AST walker.
+
+    Rejects non-text, empty, oversized or non-finite expressions and answers so
+    a malformed generator payload can never pass verification.
+    """
+    counters = {}
+    if isinstance(expr_str, (bytes, bytearray, memoryview)):
+        try:
+            expr_str = bytes(expr_str).decode("utf-8", errors="strict")
+        except UnicodeDecodeError:
+            return False
+    if not isinstance(expr_str, str) or not expr_str.strip():
+        return False
+    if len(expr_str) > MAX_MATH_EXPRESSION_CHARS:
+        return False
+    expected = finite_float(expected_answer)
+    if expected is None:
+        return False
     ops = {
         ast.Add: lambda a, b: a + b,
         ast.Sub: lambda a, b: a - b,
@@ -1598,8 +1922,12 @@ def verify_math_expression(expr_str: str, expected_answer: int) -> bool:
     def _eval(node):
         if isinstance(node, ast.Expression):
             return _eval(node.body)
-        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
-            return node.value
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) \
+                and not isinstance(node.value, bool):
+            val = finite_float(node.value)
+            if val is None:
+                raise ValueError("non-finite constant")
+            return val
         if isinstance(node, ast.BinOp) and type(node.op) in ops:
             return ops[type(node.op)](_eval(node.left), _eval(node.right))
         if isinstance(node, ast.UnaryOp) and type(node.op) in uops:
@@ -1609,53 +1937,181 @@ def verify_math_expression(expr_str: str, expected_answer: int) -> bool:
     try:
         tree = ast.parse(expr_str.strip(), mode="eval")
         val = _eval(tree)
-        return abs(float(val) - float(expected_answer)) < 1e-9
+        val_f = finite_float(val)
+        if val_f is None:
+            return False
+        tolerance = 1e-6 * max(1.0, abs(expected))
+        return abs(val_f - expected) <= tolerance
+    except (SyntaxError, ValueError, ZeroDivisionError, OverflowError, RecursionError, TypeError):
+        return False
     except Exception:
         return False
 
 
+def verify_math_problem(problem_text) -> bool:
+    """Recompute the arithmetic relation embedded in a synthetic math/textbook record."""
+    if isinstance(problem_text, (bytes, bytearray, memoryview)):
+        try:
+            problem_text = bytes(problem_text).decode("utf-8", errors="strict")
+        except UnicodeDecodeError:
+            return False
+    if not isinstance(problem_text, str) or not problem_text.strip():
+        return False
+    if "[SYNTH:MATH]" not in problem_text and "[SYNTH:TEXTBOOK]" not in problem_text:
+        return False
+    answer_match = re.search(r"Answer:\s*(-?\d+(?:\.\d+)?)", problem_text)
+    if not answer_match:
+        return False
+    expected = finite_float(answer_match.group(1))
+    if expected is None:
+        return False
+    for line in problem_text.splitlines():
+        if "=" not in line:
+            continue
+        parts = line.split("=")
+        for idx in range(len(parts) - 1, 0, -1):
+            rhs_match = re.match(r"\s*(-?\d+(?:\.\d+)?)", parts[idx])
+            if not rhs_match:
+                continue
+            expr = parts[idx - 1]
+            if ":" in expr:
+                expr = expr.rsplit(":", 1)[1]
+            expr = expr.strip()
+            if not expr:
+                continue
+            value = finite_float(rhs_match.group(1))
+            if value is None:
+                continue
+            if not verify_math_expression(expr, value):
+                continue
+            if abs(value - expected) <= 1e-6 * max(1.0, abs(expected)):
+                return True
+    return False
+
+
+def _difficulty_init(seed: int, decontam, difficulty_ranges, counters: dict, always_verify: bool):
+    rng = random.Random(seed)
+    ranges = {}
+    for name in MATH_DIFFICULTIES:
+        base = DEFAULT_MATH_DIFFICULTY_RANGES[name]
+        override = (difficulty_ranges or {}).get(name) if isinstance(difficulty_ranges, dict) else None
+        merged = dict(base)
+        if isinstance(override, dict):
+            for key, bounds in override.items():
+                try:
+                    lo, hi = int(bounds[0]), int(bounds[1])
+                except (TypeError, IndexError, ValueError):
+                    continue
+                if lo <= hi:
+                    merged[str(key)] = (lo, hi)
+        ranges[name] = merged
+    return rng, ranges
+
+
+def _difficulty_choice(rng: random.Random, difficulty, ranges: dict):
+    if isinstance(difficulty, str) and difficulty in ranges:
+        return difficulty, ERR_OK
+    if difficulty is None:
+        return rng.choice(MATH_DIFFICULTIES), ERR_OK
+    return rng.choice(MATH_DIFFICULTIES), ERR_INVALID_TYPE
+
+
 class TemplateTextbookGenerator:
-    """W2500-0876: Deterministic template textbook generator with worked examples & provenance."""
+    """W2500-0876: Deterministic template textbook generator with worked examples & provenance.
 
-    def __init__(self, seed: int = 2026) -> None:
-        self.rng = random.Random(seed)
+    Adds per-difficulty value ranges, 13-gram decontamination against a supplied
+    held-out benchmark filter, and structured counters for malformed/admitted
+    records.
+    """
+
+    def __init__(self, seed: int = 2026, decontam=None,
+                 difficulty_ranges: dict = None, counters: dict = None) -> None:
+        self.rng, self.ranges = _difficulty_init(seed, decontam, difficulty_ranges, counters, True)
+        self.decontam = decontam
+        self.counters = counters if isinstance(counters, dict) else {}
+        for key in ("generated", "decontaminated", "duplicate_skipped", "malformed_rejected",
+                    "verified", "verification_failed", "easy", "medium", "hard", "invalid_difficulty"):
+            self.counters.setdefault(key, 0)
         self.generated = 0
+        self.last_error = ERR_OK
+        self._seen = set()
 
-    def next_unit(self) -> str:
-        kind = self.rng.randrange(3)
+    def _emit(self, unit: str, difficulty: str) -> str:
+        if self.decontam is not None and self.decontam.is_contaminated(unit):
+            self.counters["decontaminated"] += 1
+            self.last_error = ERR_OUT_OF_RANGE
+            return ""
+        try:
+            raw = unit.encode("utf-8", errors="strict")
+        except UnicodeEncodeError:
+            self.counters["malformed_rejected"] += 1
+            self.last_error = ERR_MALFORMED_UTF8
+            return ""
+        if not raw:
+            self.counters["malformed_rejected"] += 1
+            self.last_error = ERR_EMPTY_INPUT
+            return ""
+        digest = hashlib.sha256(raw).digest()
+        if digest in self._seen:
+            self.counters["duplicate_skipped"] += 1
+            self.last_error = ERR_OUT_OF_RANGE
+            return ""
+        self._seen.add(digest)
+        if not verify_math_problem(unit):
+            self.counters["verification_failed"] += 1
+            self.last_error = ERR_CORRUPT
+            return ""
+        self.counters["verified"] += 1
+        self.counters["generated"] += 1
+        self.counters[difficulty] += 1
         self.generated += 1
-        if kind == 0:
-            r = self.rng.randint(2, 15)
-            h = self.rng.randint(3, 20)
-            vol_num = r * r * h
-            return (
-                "[SYNTH:TEXTBOOK] Topic: Cylinder Volume.\n"
-                "Explanation: The volume of a right circular cylinder with radius r and height h is V = pi * r^2 * h.\n"
-                f"Worked Example: For r = {r} and h = {h}, r^2 * h = {r} * {r} * {h} = {vol_num}.\n"
-                f"Answer: {vol_num}*pi"
-            )
-        if kind == 1:
-            a = self.rng.randint(3, 25)
-            d = self.rng.randint(2, 12)
-            n = self.rng.randint(4, 10)
-            nth = a + (n - 1) * d
-            assert verify_math_expression(f"{a} + ({n} - 1) * {d}", nth)
-            return (
-                "[SYNTH:TEXTBOOK] Topic: Arithmetic Progression.\n"
-                "Explanation: The n-th term of an arithmetic sequence with first term a and common difference d is a_n = a + (n - 1) * d.\n"
-                f"Worked Example: Given a = {a}, d = {d}, n = {n}, compute a_{n} = {a} + ({n} - 1) * {d} = {nth}.\n"
-                f"Answer: {nth}"
-            )
-        v = self.rng.randint(5, 40)
-        t = self.rng.randint(2, 12)
-        dist = v * t
-        assert verify_math_expression(f"{v} * {t}", dist)
-        return (
-            "[SYNTH:TEXTBOOK] Topic: Uniform Motion.\n"
-            "Explanation: At constant speed v over time t, distance traveled is d = v * t.\n"
-            f"Worked Example: Moving at {v} m/s for {t} s covers {v} * {t} = {dist} m.\n"
-            f"Answer: {dist}"
-        )
+        self.last_error = ERR_OK
+        return unit
+
+    def next_unit(self, difficulty: str = None, max_attempts: int = 8) -> str:
+        attempts = max(1, int(finite_float(max_attempts, 8) or 8))
+        for _ in range(attempts):
+            tier, tier_code = _difficulty_choice(self.rng, difficulty, self.ranges)
+            if tier_code != ERR_OK:
+                self.counters["invalid_difficulty"] += 1
+            ranges = self.ranges[tier]
+            kind = self.rng.randrange(3)
+            if kind == 0:
+                r = self.rng.randint(*ranges["textbook"])
+                h = self.rng.randint(*ranges["textbook"])
+                vol_num = r * r * h
+                unit = (
+                    "[SYNTH:TEXTBOOK] Topic: Cylinder Volume.\n"
+                    "Explanation: The volume of a right circular cylinder with radius r and height h is V = pi * r^2 * h.\n"
+                    f"Worked Example: For r = {r} and h = {h}, r^2 * h = {r} * {r} * {h} = {vol_num}.\n"
+                    f"Answer: {vol_num}*pi"
+                )
+            elif kind == 1:
+                a = self.rng.randint(3, 25)
+                d = self.rng.randint(2, 12)
+                n = self.rng.randint(4, 10)
+                nth = a + (n - 1) * d
+                unit = (
+                    "[SYNTH:TEXTBOOK] Topic: Arithmetic Progression.\n"
+                    "Explanation: The n-th term of an arithmetic sequence with first term a and common difference d is a_n = a + (n - 1) * d.\n"
+                    f"Worked Example: Given a = {a}, d = {d}, n = {n}, compute a_{n} = {a} + ({n} - 1) * {d} = {nth}.\n"
+                    f"Answer: {nth}"
+                )
+            else:
+                v = self.rng.randint(5, 40)
+                t = self.rng.randint(2, 12)
+                dist = v * t
+                unit = (
+                    "[SYNTH:TEXTBOOK] Topic: Uniform Motion.\n"
+                    "Explanation: At constant speed v over time t, distance traveled is d = v * t.\n"
+                    f"Worked Example: Moving at {v} m/s for {t} s covers {v} * {t} = {dist} m.\n"
+                    f"Answer: {dist}"
+                )
+            emitted = self._emit(unit, tier)
+            if emitted:
+                return emitted
+        self.last_error = ERR_CAPACITY
+        return ""
 
 
 class ParquetSource:
@@ -1816,8 +2272,9 @@ def stream_weighted_sources(sources: list, batch_rows: int, max_bytes: int, seed
             continue
         fetched_any = True
         if src.index == 1:
-            sync_offsets(sources, offsets_state)
-            save_offsets(offsets_path, offsets_state)
+            sync_code = sync_offsets(sources, offsets_state, offsets_path=offsets_path)
+            if sync_code != ERR_OK:
+                stats["errors"][src.key] = stats["errors"].get(src.key, 0) + 1
             stats["cursor_commits"] += 1
 
         if not isinstance(item, dict):
@@ -2182,43 +2639,98 @@ class ByteReservoirReplayBuffer:
 
 
 class ProgrammaticMathGenerator:
-    """W2500-0877: Deterministic integer add/sub/percentage word-problem generator with verified answers."""
+    """W2500-0877: Deterministic integer add/sub/percentage word-problem generator.
 
-    def __init__(self, seed: int = 1337) -> None:
-        self.rng = random.Random(seed)
+    Findings are answer-verified through a restricted AST recomputation,
+    decontaminated against a held-out 13-gram filter, stratified across
+    easy/medium/hard difficulty ranges, and counted with structured counters.
+    """
+
+    def __init__(self, seed: int = 1337, decontam=None,
+                 difficulty_ranges: dict = None, counters: dict = None) -> None:
+        self.rng, self.ranges = _difficulty_init(seed, decontam, difficulty_ranges, counters, True)
+        self.decontam = decontam
+        self.counters = counters if isinstance(counters, dict) else {}
+        for key in ("generated", "decontaminated", "duplicate_skipped", "malformed_rejected",
+                    "verified", "verification_failed", "easy", "medium", "hard", "invalid_difficulty"):
+            self.counters.setdefault(key, 0)
         self.generated = 0
+        self.last_error = ERR_OK
+        self._seen = set()
 
-    def next_problem(self) -> str:
-        kind = self.rng.randrange(3)
+    def _emit(self, problem: str, difficulty: str) -> str:
+        if self.decontam is not None and self.decontam.is_contaminated(problem):
+            self.counters["decontaminated"] += 1
+            self.last_error = ERR_OUT_OF_RANGE
+            return ""
+        try:
+            raw = problem.encode("utf-8", errors="strict")
+        except UnicodeEncodeError:
+            self.counters["malformed_rejected"] += 1
+            self.last_error = ERR_MALFORMED_UTF8
+            return ""
+        if not raw:
+            self.counters["malformed_rejected"] += 1
+            self.last_error = ERR_EMPTY_INPUT
+            return ""
+        digest = hashlib.sha256(raw).digest()
+        if digest in self._seen:
+            self.counters["duplicate_skipped"] += 1
+            self.last_error = ERR_OUT_OF_RANGE
+            return ""
+        self._seen.add(digest)
+        if not verify_math_problem(problem):
+            self.counters["verification_failed"] += 1
+            self.last_error = ERR_CORRUPT
+            return ""
+        self.counters["verified"] += 1
+        self.counters["generated"] += 1
+        self.counters[difficulty] += 1
         self.generated += 1
-        if kind == 0:
-            a = self.rng.randint(12, 480)
-            b = self.rng.randint(7, 320)
-            ans = a + b
-            assert verify_math_expression(f"{a} + {b}", ans)
-            return (
-                f"[SYNTH:MATH] Problem: A warehouse holds {a} crates and receives {b} more crates. "
-                f"How many crates are there in total?\n"
-                f"Solution: {a} + {b} = {ans}.\nAnswer: {ans}"
-            )
-        if kind == 1:
-            a = self.rng.randint(80, 600)
-            b = self.rng.randint(10, a - 5)
-            ans = a - b
-            assert verify_math_expression(f"{a} - {b}", ans)
-            return (
-                f"[SYNTH:MATH] Problem: A library starts with {a} books and lends out {b} books. "
-                f"How many books remain?\n"
-                f"Solution: {a} - {b} = {ans}.\nAnswer: {ans}"
-            )
-        pct = self.rng.choice([10, 20, 25, 50])
-        base = self.rng.randint(2, 40) * 20
-        ans = (base * pct) // 100
-        assert verify_math_expression(f"({base} * {pct}) // 100", ans)
-        return (
-            f"[SYNTH:MATH] Problem: What is {pct}% of {base}?\n"
-            f"Solution: ({pct} / 100) * {base} = {ans}.\nAnswer: {ans}"
-        )
+        self.last_error = ERR_OK
+        return problem
+
+    def next_problem(self, difficulty: str = None, max_attempts: int = 8) -> str:
+        attempts = max(1, int(finite_float(max_attempts, 8) or 8))
+        for _ in range(attempts):
+            tier, tier_code = _difficulty_choice(self.rng, difficulty, self.ranges)
+            if tier_code != ERR_OK:
+                self.counters["invalid_difficulty"] += 1
+            ranges = self.ranges[tier]
+            kind = self.rng.randrange(3)
+            if kind == 0:
+                a = self.rng.randint(*ranges["add"])
+                b = self.rng.randint(*ranges["add"])
+                ans = a + b
+                problem = (
+                    f"[SYNTH:MATH] Problem: A warehouse holds {a} crates and receives {b} more crates. "
+                    f"How many crates are there in total?\n"
+                    f"Solution: {a} + {b} = {ans}.\nAnswer: {ans}"
+                )
+            elif kind == 1:
+                lo, hi = ranges["sub"]
+                a = self.rng.randint(lo, hi)
+                b = self.rng.randint(max(1, hi // 10), max(2, a - 1))
+                ans = a - b
+                problem = (
+                    f"[SYNTH:MATH] Problem: A library starts with {a} books and lends out {b} books. "
+                    f"How many books remain?\n"
+                    f"Solution: {a} - {b} = {ans}.\nAnswer: {ans}"
+                )
+            else:
+                pct = self.rng.choice([10, 20, 25, 50])
+                base_lo, base_hi = ranges["pct_base"]
+                base = self.rng.randint(base_lo, base_hi) * 20
+                ans = (base * pct) // 100
+                problem = (
+                    f"[SYNTH:MATH] Problem: What is {pct}% of {base}?\n"
+                    f"Solution: ({pct} / 100) * {base} = {ans}.\nAnswer: {ans}"
+                )
+            emitted = self._emit(problem, tier)
+            if emitted:
+                return emitted
+        self.last_error = ERR_CAPACITY
+        return ""
 
 
 class LengthStager:
@@ -2257,30 +2769,157 @@ class LengthStager:
 
 
 class MultiShardPageCursor:
-    """W2500-0751 & W2500-0759: Round-robin Parquet page cursor with resumable JSON offsets."""
+    """W2500-0751 & W2500-0759: Round-robin Parquet page cursor with locked offsets.
 
-    def __init__(self, datasets: list, offsets_file: str = "", batch_rows: int = 100) -> None:
-        self.datasets = list(datasets)
-        self.offsets_file = offsets_file
+    Reservations take an exclusive cross-process lock around the read-modify-write
+    of the offset sidecar and record an in-flight page journal.  A process killed
+    mid-page leaves the journal behind; the next cursor instance rewinds to the
+    journaled page start so a partial page is re-read rather than skipped.
+    """
+
+    def __init__(self, datasets: list, offsets_file: str = "", batch_rows: int = 100,
+                 lock_timeout: float = 5.0) -> None:
+        self.datasets = [str(d) for d in (datasets or []) if str(d)]
+        self.offsets_file = str(offsets_file or "")
         self.batch_rows = max(1, min(100, int(batch_rows)))
+        timeout = finite_float(lock_timeout, 5.0)
+        self.lock_timeout = 5.0 if timeout is None else max(0.0, timeout)
         self.offset_by_dataset = {d: 0 for d in self.datasets}
-        if offsets_file and os.path.isfile(offsets_file):
-            saved = load_offsets(offsets_file)
-            for d in self.datasets:
-                if d in saved:
-                    self.offset_by_dataset[d] = int(saved[d])
         self._idx = 0
+        self.pages_reserved = 0
+        self.pages_committed = 0
+        self.recovered_pages = 0
+        self.journal = None
+        self.last_error = ERR_OK
+        if self.offsets_file:
+            self._reload_offsets()
+            self._recover_journal()
 
-    def next_page_spec(self) -> tuple:
-        if not self.datasets:
-            raise ValueError("no datasets configured")
-        ds = self.datasets[self._idx % len(self.datasets)]
-        off = self.offset_by_dataset[ds]
-        self.offset_by_dataset[ds] = off + self.batch_rows
-        self._idx = (self._idx + 1) % len(self.datasets)
+    def _journal_path(self) -> str:
+        return self.offsets_file + ".journal"
+
+    def _reload_offsets(self) -> None:
+        if not self.offsets_file or not os.path.isfile(self.offsets_file):
+            return
+        saved = load_offsets(self.offsets_file)
+        for d in self.datasets:
+            if d in saved and saved[d] >= 0:
+                self.offset_by_dataset[d] = int(saved[d])
+
+    def _recover_journal(self) -> None:
+        if not self.offsets_file:
+            return
+        path = self._journal_path()
+        if not os.path.isfile(path):
+            return
+        state = load_json_map(path)
+        ds = str(state.get("dataset", ""))
+        start = finite_float(state.get("start_offset", -1), -1.0)
+        if ds not in self.offset_by_dataset or start is None or start < 0.0:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            return
+        if self.offset_by_dataset[ds] != int(start):
+            self.offset_by_dataset[ds] = int(start)
+            self.recovered_pages += 1
+            try:
+                self._persist_offsets()
+            except OSError:
+                self.last_error = ERR_IO
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+    def _persist_offsets(self) -> None:
         if self.offsets_file:
             save_offsets(self.offsets_file, self.offset_by_dataset)
+
+    def next_page_spec(self) -> tuple:
+        self.last_error = ERR_OK
+        if not self.datasets:
+            self.last_error = ERR_EMPTY_SET
+            raise ValueError("no datasets configured")
+        ds = self.datasets[self._idx % len(self.datasets)]
+        if self.offsets_file:
+            lock = FileLock(self.offsets_file + ".lock", timeout=self.lock_timeout)
+            with lock:
+                if not lock.acquired:
+                    self.last_error = ERR_IO
+                    raise OSError("could not acquire offsets lock")
+                saved = load_offsets(self.offsets_file) if os.path.isfile(self.offsets_file) else {}
+                off = int(saved.get(ds, self.offset_by_dataset.get(ds, 0)))
+                if off < 0:
+                    off = 0
+                new_off = off + self.batch_rows
+                saved[ds] = new_off
+                save_offsets(self.offsets_file, saved)
+                for d in self.datasets:
+                    if d in saved:
+                        self.offset_by_dataset[d] = int(saved[d])
+                journal = {
+                    "dataset": ds,
+                    "start_offset": off,
+                    "end_offset": new_off,
+                    "rows": self.batch_rows,
+                }
+                atomic_write_json(self._journal_path(), journal)
+                self.journal = journal
+        else:
+            off = self.offset_by_dataset[ds]
+            new_off = off + self.batch_rows
+            self.offset_by_dataset[ds] = new_off
+            self.journal = {
+                "dataset": ds,
+                "start_offset": off,
+                "end_offset": new_off,
+                "rows": self.batch_rows,
+            }
+        self._idx = (self._idx + 1) % len(self.datasets)
+        self.pages_reserved += 1
         return ds, off, self.batch_rows
+
+    def commit_page(self, rows_consumed: int = None) -> int:
+        """Finalize the reserved page; partial reads rewind so no rows are skipped."""
+        self.last_error = ERR_OK
+        if not self.journal:
+            self.last_error = ERR_EMPTY_SET
+            return ERR_EMPTY_SET
+        total = int(self.journal.get("rows", self.batch_rows))
+        ds = str(self.journal.get("dataset", ""))
+        start = int(self.journal.get("start_offset", 0))
+        if rows_consumed is None:
+            used = total
+        else:
+            value = finite_float(rows_consumed)
+            if value is None or value < 0.0 or value > total:
+                self.last_error = ERR_OUT_OF_RANGE
+                return ERR_OUT_OF_RANGE
+            used = int(value)
+        next_off = start + used
+        self.offset_by_dataset[ds] = next_off
+        if self.offsets_file:
+            lock = FileLock(self.offsets_file + ".lock", timeout=self.lock_timeout)
+            with lock:
+                if not lock.acquired:
+                    self.last_error = ERR_IO
+                    return ERR_IO
+                saved = load_offsets(self.offsets_file) if os.path.isfile(self.offsets_file) else {}
+                saved[ds] = next_off
+                try:
+                    save_offsets(self.offsets_file, saved)
+                except OSError:
+                    self.last_error = ERR_IO
+                    return ERR_IO
+            try:
+                os.remove(self._journal_path())
+            except OSError:
+                pass
+        self.journal = None
+        self.pages_committed += 1
+        return ERR_OK
 
 
 def loss_feedback_interleave_weights(sources: list, sitrep_path: str, eta: float = 0.15,
@@ -3047,6 +3686,7 @@ class SeededWindowOffsetShuffler:
         return self._queue.pop()
 
     def snapshot(self) -> dict:
+        version, internal, gauss = self._rng.getstate()
         return {
             "window_pages": self.window_pages,
             "batch_rows": self.batch_rows,
@@ -3055,6 +3695,8 @@ class SeededWindowOffsetShuffler:
             "queue": list(self._queue),
             "cycles": self.cycles,
             "offsets_issued": self.offsets_issued,
+            "rng_state": [int(version), [int(x) for x in internal],
+                          None if gauss is None else float(gauss)],
         }
 
     def restore(self, state: dict) -> int:
@@ -3068,6 +3710,15 @@ class SeededWindowOffsetShuffler:
             self._queue = [int(v) for v in queue] if isinstance(queue, list) else []
             self.cycles = int(state.get("cycles", 0) or 0)
             self.offsets_issued = int(state.get("offsets_issued", 0) or 0)
+            rng_state = state.get("rng_state")
+            if isinstance(rng_state, list) and len(rng_state) == 3:
+                self._rng.setstate((
+                    int(rng_state[0]),
+                    tuple(int(x) for x in rng_state[1]),
+                    None if rng_state[2] is None else float(rng_state[2]),
+                ))
+            else:
+                self._rng = random.Random(self.seed)
         except (TypeError, ValueError):
             self.last_error = ERR_INVALID_TYPE
             return ERR_INVALID_TYPE
@@ -3768,18 +4419,67 @@ def cosine_anneal_replay_ratio(cycle: int, total_cycles: int, r_start: float = 0
 
 
 class TransactionalCursor:
-    """W2500-1879: Commit sidecar cursor only after successful stream flush & trainer rc == 0."""
-    def __init__(self, path: str):
-        self.path = path
-        self.pending: dict[str, int] = {}
+    """W2500-1879: Commit sidecar cursor only after successful stream flush & trainer rc == 0.
 
-    def stage(self, offsets: dict[str, int]) -> None:
-        self.pending = dict(offsets)
+    Staging validates offsets (finite, non-negative ints), and commit merges the
+    pending offsets under an exclusive cross-process lock so concurrent workers
+    cannot clobber each other's cursors.
+    """
+
+    def __init__(self, path: str, lock_timeout: float = 5.0) -> None:
+        self.path = str(path or "")
+        timeout = finite_float(lock_timeout, 5.0)
+        self.lock_timeout = 5.0 if timeout is None else max(0.0, timeout)
+        self.pending: dict[str, int] = {}
+        self.commits = 0
+        self.aborts = 0
+        self.last_error = ERR_OK
+
+    def stage(self, offsets: dict[str, int]) -> int:
+        self.last_error = ERR_OK
+        if not isinstance(offsets, dict):
+            self.last_error = ERR_INVALID_TYPE
+            return ERR_INVALID_TYPE
+        cleaned = {}
+        for key, value in offsets.items():
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                self.last_error = ERR_INVALID_TYPE
+                return ERR_INVALID_TYPE
+            val = finite_float(value)
+            if val is None:
+                self.last_error = ERR_NON_FINITE
+                return ERR_NON_FINITE
+            if val < 0.0:
+                self.last_error = ERR_OUT_OF_RANGE
+                return ERR_OUT_OF_RANGE
+            cleaned[str(key)] = int(val)
+        self.pending = cleaned
+        return ERR_OK
 
     def commit(self, flush_ok: bool, trainer_rc: int) -> bool:
+        self.last_error = ERR_OK
         if not flush_ok or int(trainer_rc) != 0:
+            self.aborts += 1
             return False
-        save_offsets(self.path, self.pending)
+        if not self.path:
+            self.last_error = ERR_EMPTY_INPUT
+            return False
+        if not self.pending:
+            self.last_error = ERR_EMPTY_SET
+            return False
+        lock = FileLock(self.path + ".lock", timeout=self.lock_timeout)
+        with lock:
+            if not lock.acquired:
+                self.last_error = ERR_IO
+                return False
+            saved = load_offsets(self.path) if os.path.isfile(self.path) else {}
+            saved.update(self.pending)
+            try:
+                save_offsets(self.path, saved)
+            except OSError:
+                self.last_error = ERR_IO
+                return False
+        self.commits += 1
         return True
 
 
@@ -3957,6 +4657,35 @@ def run_boundary_fuzz_audit() -> dict:
         assert qf_default.accept(bad_str) is False
     assert admitted_malformed == 0, f"admitted {admitted_malformed} malformed records"
 
+    dedup_fuzz_cases = 0
+    for i in range(1000):
+        payload = bytes(rng.randrange(0, 256) for _ in range(i % 96))
+        dedup_fuzz_cases += 1
+        assert isinstance(dedup.is_duplicate(payload), bool)
+        assert isinstance(cross.filter_text(payload), str)
+        assert isinstance(skipper.should_skip(payload), bool)
+    malformed_counts = {
+        "rolling": dedup.rejected_malformed,
+        "cross_page": cross.rejected_malformed,
+        "skipper": skipper.rejected_malformed,
+    }
+    assert malformed_counts["rolling"] > 0
+
+    math_gen = ProgrammaticMathGenerator(seed=11)
+    text_gen = TemplateTextbookGenerator(seed=12)
+    synth_checked = 0
+    for i in range(1000):
+        difficulty = MATH_DIFFICULTIES[i % len(MATH_DIFFICULTIES)]
+        problem = math_gen.next_problem(difficulty=difficulty)
+        unit = text_gen.next_unit(difficulty=difficulty)
+        if problem:
+            assert verify_math_problem(problem)
+            synth_checked += 1
+        if unit:
+            assert verify_math_problem(unit)
+            synth_checked += 1
+    assert synth_checked >= 1900, synth_checked
+
     return {
         "boundary_lengths": boundary_lengths,
         "fuzz_cases": fuzz_cases,
@@ -3964,6 +4693,9 @@ def run_boundary_fuzz_audit() -> dict:
         "malformed_admitted": admitted_malformed,
         "utf8_checked": utf8_counters.get("checked", 0),
         "utf8_malformed": utf8_counters.get("malformed_utf8", 0),
+        "dedup_fuzz_cases": dedup_fuzz_cases,
+        "dedup_malformed": malformed_counts,
+        "synthetic_verified": synth_checked,
     }
 
 
@@ -3978,11 +4710,19 @@ def run_gap_lane_selftest() -> dict:
     for _lang, docs in sorted(corpus.items()):
         calibration_samples.extend((doc, True) for doc in docs[:-1])
         validation_samples.append((docs[-1], True))
+    validation_samples.extend([
+        (b"\xff\xfe malformed payload", False),
+        ("spam token repeat " * 30, False),
+        ("@#$%^&*()_+-=[]{}|;':,./<>?!" * 8, False),
+        ("tiny", False),
+        ("", False),
+    ])
     qcal = QualityFilter(min_bytes=40)
     calibration = qcal.calibrate(calibration_samples)
     assert len(calibration) >= 5, f"too few calibrated families: {sorted(calibration)}"
     audit = qcal.audit(validation_samples)
     assert audit["false_reject_rate"] <= 0.05, f"high-quality false reject: {audit}"
+    assert audit["false_accept_rate"] == 0.0, f"low-quality false accept: {audit}"
     qcal_again = QualityFilter(min_bytes=40)
     assert qcal_again.calibrate(calibration_samples) == calibration, "calibration not deterministic"
     malformed_bytes = [b"\xff", b"\x80", b"\xc3\x28", b"\xe2\x28\xa1", b"\xf0\x28\x8c\x28"]
@@ -3990,9 +4730,59 @@ def run_gap_lane_selftest() -> dict:
     assert qcal.accept(b"") is False and qcal.last_error == ERR_EMPTY_INPUT
     assert qcal.accept(None) is False and qcal.last_error == ERR_INVALID_TYPE
     assert qcal.accept("spam token repeat " * 30) is False
-    assert qcal.accept(b"The quick brown fox jumps over the lazy dog near the river bank " * 2) is True
+    assert qcal.accept(
+        "Hyperbolic geometry embeds hierarchical trees with exponentially lower "
+        "distortion than flat Euclidean space while preserving shortest paths.") is True
     cal_counters = dict(qcal.counters)
     assert cal_counters.get("checked", 0) > 0 and cal_counters.get("malformed_utf8", 0) >= 5
+
+    # --- Independent brute-force oracles for numeric/discrete helpers ---
+    def _entropy_reference(raw: bytes) -> float:
+        if not raw:
+            return 0.0
+        counts = {}
+        for byte in raw:
+            counts[byte] = counts.get(byte, 0) + 1
+        total = float(len(raw))
+        return -sum((c / total) * math.log2(c / total) for c in counts.values())
+
+    def _utf8_reference(payload) -> bytes:
+        if isinstance(payload, (bytes, bytearray, memoryview)):
+            raw = bytes(payload)
+            try:
+                raw.decode("utf-8", errors="strict")
+            except UnicodeDecodeError:
+                return b""
+            return raw
+        if isinstance(payload, str):
+            try:
+                return payload.encode("utf-8", errors="strict")
+            except UnicodeEncodeError:
+                return b""
+        return b""
+
+    oracle_rng = random.Random(303)
+    max_rel_err = 0.0
+    for seed in range(24):
+        payload = bytes(oracle_rng.randrange(0, 256) for _ in range(seed * 7 % 97))
+        got = byte_shannon_entropy(payload)
+        ref = _entropy_reference(payload)
+        if ref > 0.0:
+            max_rel_err = max(max_rel_err, abs(got - ref) / ref)
+        assert abs(got - ref) <= 1e-4, (seed, got, ref)
+        assert strict_utf8_bytes(payload, {}) == _utf8_reference(payload)
+        for threshold in (0.0, 1.0, 2.5, 4.0, 8.5, float("nan")):
+            expected = False if not math.isfinite(threshold) else (
+                True if threshold <= 0.0 else (
+                    bool(payload) and _utf8_reference(payload) != b""
+                    and byte_shannon_entropy(payload) >= threshold))
+            assert row_passes_min_entropy(payload, threshold) is expected
+    assert max_rel_err <= 1e-4, f"entropy relative error {max_rel_err}"
+    assert strict_utf8_bytes("héllo 漢字 🚀", {}) == "héllo 漢字 🚀".encode("utf-8")
+    assert strict_utf8_bytes("", {}) == b""
+    assert strict_utf8_bytes(b"", {}) == b""
+    assert strict_utf8_bytes(1234, {}) == b""
+    entropy_oracle = {"max_relative_error": round(max_rel_err, 9), "checked": 24}
 
     # --- Dedup mode matrix, persistence, bounded memory, recall / unique loss ---
     matrix = dedup_mode_tradeoffs()
@@ -4057,6 +4847,74 @@ def run_gap_lane_selftest() -> dict:
     skipper_loaded = PageSelfSimilaritySkipper.load(tmp_skip)
     assert skipper_loaded.should_skip("hyperbolic manifold page content " * 8) is True
     os.remove(tmp_skip)
+
+    # --- Independent brute-force oracles for the dedup components ---
+    exact_reference = set()
+    exact_dedup = RollingDedup(cap=64, shingle_len=12, bands=4, mode="exact")
+    oracle_docs = [
+        " ".join(f"{gen.choice(words)}{gen.randrange(10000)}" for _ in range(20))
+        for _ in range(40)
+    ]
+    for doc in oracle_docs + oracle_docs[:10] + ["", b"\xff"]:
+        if not isinstance(doc, str) or not doc.strip():
+            assert exact_dedup.is_duplicate(doc) is True
+            continue
+        norm = " ".join(doc.lower().split()).encode("utf-8")
+        expected_dup = hashlib.sha256(norm).digest() in exact_reference
+        assert exact_dedup.is_duplicate(doc) is expected_dup
+        exact_reference.add(hashlib.sha256(norm).digest())
+
+    def _char_shingles(text: str, k: int = 8) -> set:
+        raw = " ".join(text.lower().split()).encode("utf-8")
+        return {raw[i:i + k] for i in range(max(0, len(raw) - k + 1))}
+
+    def _jaccard(a: set, b: set) -> float:
+        if not a or not b:
+            return 0.0
+        return len(a & b) / float(len(a | b))
+
+    lsh_oracle = RollingDedup(cap=128, shingle_len=8, bands=8, mode="minhash")
+    lsh_doc_a = " ".join(f"token{idx} manifold geometry hyperbolic" for idx in range(30))
+    lsh_doc_near = lsh_doc_a.replace("token15", "token99", 1)
+    lsh_doc_far = " ".join(f"unrelated fable forest river {idx}" for idx in range(30))
+    assert _jaccard(_char_shingles(lsh_doc_a), _char_shingles(lsh_doc_near)) >= 0.8
+    assert _jaccard(_char_shingles(lsh_doc_a), _char_shingles(lsh_doc_far)) <= 0.2
+    assert not lsh_oracle.is_duplicate(lsh_doc_a)
+    assert lsh_oracle.is_duplicate(lsh_doc_near) is True
+    assert lsh_oracle.is_duplicate(lsh_doc_far) is False
+
+    cp_oracle = CrossPageParagraphDedup(maxlen=4)
+    ref_queue = collections.deque()
+    ref_seen = set()
+    for step in range(40):
+        paras = [f"Paragraph number {gen.randrange(10)} with shared window text"
+                 if step % 2 == 0 else f"Unique paragraph {step} with fresh content"
+                 for _ in range(3)]
+        text = "\n\n".join(paras)
+        got = cp_oracle.filter_text(text)
+        expected = []
+        for para in paras:
+            norm = " ".join(para.split()).strip()
+            if not norm:
+                continue
+            digest = hashlib.blake2b(norm.encode("utf-8"), digest_size=16).digest()
+            if digest in ref_seen:
+                continue
+            ref_seen.add(digest)
+            ref_queue.append(digest)
+            if len(ref_queue) > 4:
+                ref_seen.discard(ref_queue.popleft())
+            expected.append(para)
+        assert got == "\n\n".join(expected)
+        assert cp_oracle.dropped == cp_oracle.paragraphs_seen - cp_oracle.kept
+
+    skip_oracle = PageSelfSimilaritySkipper(threshold=0.9, window=8, num_perm=8)
+    page_a = " ".join(f"hyperbolic page {i} manifold geometry" for i in range(40))
+    page_b = " ".join(f"unrelated coastal tide note {i} weather" for i in range(40))
+    assert skip_oracle.should_skip(page_a) is False
+    assert skip_oracle.should_skip(page_a) is True
+    assert skip_oracle.should_skip(page_b) is False
+    assert skip_oracle.skipped == 1 and skip_oracle.checked == 3
 
     # --- DoReMi variance normalization, replay floors, checkpointing ---
     assert doremi_update_weights({}, {}) == {}
@@ -4225,7 +5083,7 @@ def run_gap_lane_selftest() -> dict:
         src = ParquetSource(normalize_source(
             {"dataset": "mockstream", "config": "c", "split": "train", "weight": 1.0}))
         src.cursor = int(cursor)
-        src.rows = list(rows)
+        src.rows = list(rows)[max(0, int(cursor)):]
         src.index = 0
 
         def _next(batch_rows, val_guard=None):
@@ -4286,17 +5144,287 @@ def run_gap_lane_selftest() -> dict:
     assert rc == 0 and dup_stats["duplicate_rows_skipped"] == 1
     assert dup_stats["rows"]["mockstream|c|train"] == 2
 
+    # --- Brute-force oracle for DoReMi + curriculum reference math ---
+    doremi_max_err = 0.0
+    for seed in range(12):
+        rng_d = random.Random(seed)
+        domains = ["a", "b", "c"]
+        base_w = {k: rng_d.uniform(0.1, 0.9) for k in domains}
+        bpc = {k: rng_d.uniform(1.5, 3.5) for k in domains}
+        variance = {k: rng_d.uniform(0.25, 4.0) for k in domains}
+        step = rng_d.uniform(0.05, 0.8)
+        got = doremi_update_weights(base_w, bpc, step_size=step,
+                                    min_w=0.0, max_w=1.0, domain_val_var=variance)
+        mean_bpc = sum(bpc.values()) / float(len(domains))
+        raw = {}
+        for k in domains:
+            std = math.sqrt(variance[k] + 1e-6)
+            excess = max(-4.0, min(4.0, (bpc[k] - mean_bpc) / std))
+            raw[k] = base_w[k] * math.exp(step * excess)
+        total = sum(raw.values())
+        for k in domains:
+            ref = raw[k] / total
+            doremi_max_err = max(doremi_max_err, abs(got[k] - ref))
+            assert abs(got[k] - ref) <= 1e-4, (seed, k, got[k], ref)
+    assert doremi_max_err <= 1e-4
+
+    for seed in range(12):
+        rng_c = random.Random(seed + 100)
+        raw_weights = [rng_c.uniform(0.01, 1.0) for _ in range(4)]
+        factor = rng_c.uniform(1.5, 4.0)
+        got_sources = [ParquetSource(normalize_source(
+            {"dataset": f"ds{i}", "config": "c", "split": "train", "weight": w}))
+            for i, w in enumerate(raw_weights)]
+        assert apply_curriculum_stage(got_sources, "anneal", ["ds1"], factor) == ERR_OK
+        scaled = [w * factor if i == 1 else w for i, w in enumerate(raw_weights)]
+        total = sum(scaled)
+        for i, src in enumerate(got_sources):
+            assert abs(src.weight - scaled[i] / total) <= 1e-9
+
+    tmp_lf_oracle = "/tmp/wubu_gap_lane_lf_oracle.json"
+    atomic_write_json(tmp_lf_oracle, {"domain_bpc": {"alpha": 1.0, "beta": 2.0, "gamma": 3.0}})
+    lf_oracle_sources = [
+        ParquetSource(normalize_source({"dataset": d, "config": "c", "split": "train", "weight": 1.0 / 3.0}))
+        for d in ("alpha", "beta", "gamma")
+    ]
+    lf_oracle = loss_feedback_interleave_weights(lf_oracle_sources, tmp_lf_oracle, eta=0.1,
+                                                 replay_floor=0.0)
+    os.remove(tmp_lf_oracle)
+    assert abs(sum(s.weight for s in lf_oracle_sources) - 1.0) <= 1e-4
+    assert lf_oracle["gamma"] >= lf_oracle["beta"] >= lf_oracle["alpha"]
+
+    # --- Content-addressed shard manifests + deterministic error codes ---
+    assert discover_parquet_shards("", "cfg", "train")["error"] == ERR_EMPTY_INPUT
+    assert discover_parquet_shards("ds", "", "train")["error"] == ERR_EMPTY_INPUT
+    assert discover_parquet_shards("ds", "cfg", "")["error"] == ERR_EMPTY_INPUT
+    assert discover_parquet_shards(
+        "ds", "cfg", "train", fetcher=lambda url: "not-a-dict")["error"] == ERR_INVALID_TYPE
+    assert discover_parquet_shards(
+        "ds", "cfg", "train", fetcher=lambda url: {"parquet_files": "bad"})["error"] == ERR_INVALID_TYPE
+
+    def _boom(_url):
+        raise RuntimeError("network failure")
+
+    assert discover_parquet_shards("ds", "cfg", "train", fetcher=_boom)["error"] == ERR_IO
+    assert discover_parquet_shards(
+        "ds", "cfg", "train", fetcher=lambda url: {"parquet_files": []})["error"] == ERR_EMPTY_SET
+
+    shard_payload = {"parquet_files": [
+        {"filename": "b.parquet", "url": "https://x/b.parquet", "size": 2048, "split": "train"},
+        {"filename": "a.parquet", "url": "https://x/a.parquet", "size": "bad", "split": "train"},
+        {"filename": "a.parquet", "url": "https://x/a.parquet", "size": 1024, "split": "train"},
+        {"filename": "c.parquet", "url": "https://x/c.parquet", "size": -5, "split": "train"},
+        {"filename": "d.parquet", "url": "https://x/d.parquet", "size": 512, "split": "test"},
+        "garbage",
+        {"filename": "", "url": ""},
+    ]}
+    manifest_a = discover_parquet_shards("ds", "cfg", "train", fetcher=lambda url: shard_payload)
+    manifest_b = discover_parquet_shards(
+        "ds", "cfg", "train",
+        fetcher=lambda url: {"parquet_files": list(reversed(shard_payload["parquet_files"]))})
+    assert manifest_a["error"] == ERR_OK and len(manifest_a["shards"]) == 3
+    assert manifest_a["total_bytes"] == 2048 + 1024
+    assert manifest_a["invalid_sizes"] == 2 and manifest_a["skipped_invalid"] == 2
+    assert manifest_a["manifest_id"] == manifest_b["manifest_id"], "manifest not content-addressed"
+    assert all(len(s["content_id"]) == 64 for s in manifest_a["shards"])
+    singleton = discover_parquet_shards(
+        "ds", "cfg", "train",
+        fetcher=lambda url: {"parquet_files": [
+            {"filename": "only.parquet", "url": "https://x/only.parquet", "size": 999, "split": "train"}]})
+    assert len(singleton["shards"]) == 1 and singleton["shards"][0]["size"] == 999
+
+    tmp_manifest = "/tmp/wubu_gap_lane_manifest.json"
+    if os.path.exists(tmp_manifest):
+        os.remove(tmp_manifest)
+    assert save_shard_manifest(tmp_manifest, manifest_a) == ERR_OK
+    loaded_manifest = load_shard_manifest(tmp_manifest)
+    assert loaded_manifest["error"] == ERR_OK
+    assert loaded_manifest["manifest_id"] == manifest_a["manifest_id"]
+    tampered = json.loads(json.dumps(json.load(open(tmp_manifest, "r", encoding="utf-8"))))
+    tampered["shards"][0]["size"] += 1
+    atomic_write_json(tmp_manifest, tampered)
+    assert load_shard_manifest(tmp_manifest)["error"] == ERR_CORRUPT
+    os.remove(tmp_manifest)
+
+    # --- Locked / CAS cursor, journal recovery, boundary shapes ---
+    cursor_path = "/tmp/wubu_gap_lane_cursor_offsets.json"
+    for stale in (cursor_path, cursor_path + ".journal", cursor_path + ".lock"):
+        if os.path.exists(stale):
+            os.remove(stale)
+
+    empty_cursor = MultiShardPageCursor([])
+    try:
+        empty_cursor.next_page_spec()
+        assert False, "empty cursor must raise"
+    except ValueError:
+        assert empty_cursor.last_error == ERR_EMPTY_SET
+
+    capped_cursor = MultiShardPageCursor(["only"], batch_rows=100000)
+    assert capped_cursor.batch_rows == 100
+
+    single_cursor = MultiShardPageCursor(["dsA"], offsets_file=cursor_path, batch_rows=7)
+    assert single_cursor.next_page_spec() == ("dsA", 0, 7)
+    assert single_cursor.commit_page(101) == ERR_OUT_OF_RANGE
+    assert single_cursor.commit_page(-1) == ERR_OUT_OF_RANGE
+    assert single_cursor.commit_page(5) == ERR_OK
+    assert single_cursor.offset_by_dataset["dsA"] == 5
+    assert load_offsets(cursor_path)["dsA"] == 5
+    assert single_cursor.next_page_spec() == ("dsA", 5, 7)
+    assert single_cursor.commit_page(0) == ERR_OK
+    assert load_offsets(cursor_path)["dsA"] == 5
+    for stale in (cursor_path, cursor_path + ".journal", cursor_path + ".lock"):
+        if os.path.exists(stale):
+            os.remove(stale)
+
+    unaligned_shapes = 0
+    for width in (1, 3, 7, 13, 49, 100):
+        shape_path = f"/tmp/wubu_gap_lane_cursor_{width}.json"
+        for stale in (shape_path, shape_path + ".journal", shape_path + ".lock"):
+            if os.path.exists(stale):
+                os.remove(stale)
+        shape_cursor = MultiShardPageCursor(["x", "y"], offsets_file=shape_path, batch_rows=width)
+        for _ in range(6):
+            ds_picked, off_picked, width_picked = shape_cursor.next_page_spec()
+            assert width_picked == width and off_picked % width == 0
+            assert shape_cursor.commit_page(width) == ERR_OK
+            unaligned_shapes += 1
+        assert load_offsets(shape_path)["x"] == width * 3
+        assert load_offsets(shape_path)["y"] == width * 3
+        for stale in (shape_path, shape_path + ".journal", shape_path + ".lock"):
+            if os.path.exists(stale):
+                os.remove(stale)
+
+    kill_path = "/tmp/wubu_gap_lane_forced_kills.json"
+    for stale in (kill_path, kill_path + ".journal", kill_path + ".lock"):
+        if os.path.exists(stale):
+            os.remove(stale)
+    forced_kills = 100
+    corrupted_resumes = 0
+    max_resume_latency = 0.0
+    for i in range(forced_kills):
+        tick = time.monotonic()
+        dying = MultiShardPageCursor(["shardA", "shardB"], offsets_file=kill_path, batch_rows=16)
+        ds_picked, off_picked, width_picked = dying.next_page_spec()
+        if i % 2 == 1:
+            assert dying.commit_page(width_picked) == ERR_OK
+        resumed = MultiShardPageCursor(["shardA", "shardB"], offsets_file=kill_path, batch_rows=16)
+        latency = time.monotonic() - tick
+        max_resume_latency = max(max_resume_latency, latency)
+        if i % 2 == 0:
+            if resumed.offset_by_dataset[ds_picked] != off_picked:
+                corrupted_resumes += 1
+            assert resumed.next_page_spec() == (ds_picked, off_picked, width_picked)
+            assert resumed.commit_page(width_picked) == ERR_OK
+        else:
+            if resumed.offset_by_dataset[ds_picked] != off_picked + width_picked:
+                corrupted_resumes += 1
+    assert corrupted_resumes == 0, f"corrupted resumes: {corrupted_resumes}"
+    assert max_resume_latency <= 1.0, f"resume latency {max_resume_latency}"
+    for stale in (kill_path, kill_path + ".journal", kill_path + ".lock"):
+        if os.path.exists(stale):
+            os.remove(stale)
+
+    tmp_tx = "/tmp/wubu_gap_lane_tx.json"
+    if os.path.exists(tmp_tx):
+        os.remove(tmp_tx)
+    tx = TransactionalCursor(tmp_tx)
+    assert tx.stage({"a": float("nan")}) == ERR_NON_FINITE
+    assert tx.stage({"a": -3}) == ERR_OUT_OF_RANGE
+    assert tx.stage({"a": "bad"}) == ERR_INVALID_TYPE
+    assert tx.stage([]) == ERR_INVALID_TYPE
+    assert tx.stage({"a": 12}) == ERR_OK
+    assert tx.commit(True, 1) is False and not os.path.exists(tmp_tx)
+    assert tx.commit(False, 0) is False and not os.path.exists(tmp_tx)
+    assert tx.commit(True, 0) is True and load_offsets(tmp_tx)["a"] == 12
+    os.remove(tmp_tx)
+
+    tmp_sync = "/tmp/wubu_gap_lane_sync.json"
+    if os.path.exists(tmp_sync):
+        os.remove(tmp_sync)
+    sync_src = ParquetSource(normalize_source(
+        {"dataset": "sync", "config": "c", "split": "train", "weight": 1.0}))
+    sync_src.cursor = 25
+    sync_state = {}
+    assert sync_offsets([sync_src], sync_state, offsets_path=tmp_sync) == ERR_OK
+    assert sync_state[sync_src.key] == 25 and load_offsets(tmp_sync)[sync_src.key] == 25
+    assert cas_offsets(tmp_sync, {sync_src.key: 25}, {sync_src.key: 30}) == ERR_OK
+    assert cas_offsets(tmp_sync, {sync_src.key: 25}, {sync_src.key: 40}) == ERR_OUT_OF_RANGE
+    assert load_offsets(tmp_sync)[sync_src.key] == 30
+    assert cas_offsets(tmp_sync, {}, {}) == ERR_OK
+    os.remove(tmp_sync)
+    for stale in (tmp_sync + ".lock",):
+        if os.path.exists(stale):
+            os.remove(stale)
+
+    # --- Synthetic generators: difficulty, decontamination, verification ---
+    tier_counts = {}
+    for tier in MATH_DIFFICULTIES:
+        mg_tier = ProgrammaticMathGenerator(seed=21)
+        tbg_tier = TemplateTextbookGenerator(seed=22)
+        got_math = [mg_tier.next_problem(difficulty=tier) for _ in range(12)]
+        got_units = [tbg_tier.next_unit(difficulty=tier) for _ in range(12)]
+        assert all(p and verify_math_problem(p) for p in got_math)
+        assert all(u and verify_math_problem(u) for u in got_units)
+        assert mg_tier.counters[tier] == 12 and tbg_tier.counters[tier] == 12
+        tier_counts[tier] = len(got_math) + len(got_units)
+    assert all(v == 24 for v in tier_counts.values()), tier_counts
+
+    det_a = ProgrammaticMathGenerator(seed=77)
+    det_b = ProgrammaticMathGenerator(seed=77)
+    assert [det_a.next_problem(difficulty="hard") for _ in range(5)] == \
+        [det_b.next_problem(difficulty="hard") for _ in range(5)]
+    bad_tier_gen = ProgrammaticMathGenerator(seed=78)
+    assert bad_tier_gen.next_problem(difficulty="ultra") != ""
+    assert bad_tier_gen.counters["invalid_difficulty"] == 1
+    bad_tier_units = TemplateTextbookGenerator(seed=79)
+    assert bad_tier_units.next_unit(difficulty="ultra") != ""
+    assert bad_tier_units.counters["invalid_difficulty"] == 1
+
+    probe_gen = ProgrammaticMathGenerator(seed=555)
+    probe_problems = [probe_gen.next_problem() for _ in range(6)]
+    probe_filter = BenchmarkDecontaminationFilter.from_texts(probe_problems, bloom_bits=1 << 16)
+    blocked_gen = ProgrammaticMathGenerator(seed=555, decontam=probe_filter)
+    assert blocked_gen.next_problem(max_attempts=2) == ""
+    assert blocked_gen.counters["decontaminated"] >= 1 and blocked_gen.last_error == ERR_CAPACITY
+
+    probe_tbg = TemplateTextbookGenerator(seed=556)
+    probe_units = [probe_tbg.next_unit() for _ in range(6)]
+    probe_unit_filter = BenchmarkDecontaminationFilter.from_texts(probe_units, bloom_bits=1 << 16)
+    blocked_units = TemplateTextbookGenerator(seed=556, decontam=probe_unit_filter)
+    assert blocked_units.next_unit(max_attempts=2) == ""
+    assert blocked_units.counters["decontaminated"] >= 1
+
+    assert verify_math_expression("", 0) is False
+    assert verify_math_expression(None, 0) is False
+    assert verify_math_expression(b"\xff", 0) is False
+    assert verify_math_expression("1 / 0", 0) is False
+    assert verify_math_expression("__import__('os')", 0) is False
+    assert verify_math_expression("2 ** 10", 1024) is False
+    assert verify_math_expression("1 + 1", float("nan")) is False
+    assert verify_math_expression("9" * 600, 9) is False
+    assert verify_math_problem("") is False
+    assert verify_math_problem("[SYNTH:MATH] no arithmetic relation") is False
+    assert verify_math_problem(probe_problems[0]) is True
+
     return {
         "quality_audit": audit,
         "calibrated_languages": sorted(calibration),
+        "entropy_oracle": entropy_oracle,
         "dedup_recall": round(dup_recall, 4),
         "unique_loss": round(unique_loss, 4),
         "doremi_bpc_gap": round(bpc_gap, 6),
         "doremi_min_weight": round(min_sim_weight, 6),
+        "doremi_oracle_max_error": round(doremi_max_err, 9),
         "replay_protected_hit_rate": round(sched_stats["protected_hit_rate"], 4),
         "replay_stale_rate": round(sched_stats["stale_rate"], 4),
         "restart_bytes": len(combined),
         "duplicate_rows_skipped": dup_stats["duplicate_rows_skipped"],
+        "forced_kills": forced_kills,
+        "corrupted_resumes": corrupted_resumes,
+        "max_resume_latency": round(max_resume_latency, 6),
+        "unaligned_shapes": unaligned_shapes,
+        "manifest_id": manifest_a["manifest_id"][:12],
+        "synthetic_tiers": tier_counts,
     }
 
 
@@ -4409,12 +5537,17 @@ def run_self_test() -> int:
         os.remove(tmp_off)
     cur = MultiShardPageCursor(["dsA", "dsB"], offsets_file=tmp_off, batch_rows=50)
     p1 = cur.next_page_spec()
+    assert cur.commit_page() == ERR_OK
     p2 = cur.next_page_spec()
+    assert cur.commit_page() == ERR_OK
     p3 = cur.next_page_spec()
+    assert cur.commit_page() == ERR_OK
     assert p1 == ("dsA", 0, 50) and p2 == ("dsB", 0, 50) and p3 == ("dsA", 50, 50)
     cur2 = MultiShardPageCursor(["dsA", "dsB"], offsets_file=tmp_off, batch_rows=50)
     assert cur2.offset_by_dataset["dsA"] == 100 and cur2.offset_by_dataset["dsB"] == 50
-    os.remove(tmp_off)
+    for stale in (tmp_off, tmp_off + ".journal", tmp_off + ".lock"):
+        if os.path.exists(stale):
+            os.remove(stale)
 
     # 11. Anneal 30% target domain (W2500-0902) + loss-feedback interleave (W2500-0756)
     s_a = ParquetSource(normalize_source({"dataset": "web", "config": "c", "split": "train", "weight": 0.5}))
@@ -4709,8 +5842,19 @@ def run_self_test() -> int:
         "mega auto decontam over-rejected clean text"
     mega_tier_counts = collections.Counter(r["quality_tier"] for r in mega_datasets)
 
+    gap_started = time.monotonic()
+    gap_lane = run_gap_lane_selftest()
+    gap_seconds = time.monotonic() - gap_started
+    fuzz_started = time.monotonic()
+    boundary_fuzz = run_boundary_fuzz_audit()
+    fuzz_seconds = time.monotonic() - fuzz_started
+
     print(json.dumps({
         "self_test": "PASS",
+        "gap_lane": gap_lane,
+        "gap_lane_seconds": round(gap_seconds, 3),
+        "boundary_fuzz": boundary_fuzz,
+        "boundary_fuzz_seconds": round(fuzz_seconds, 3),
         "mega_catalog": {
             "datasets": len(mega_datasets),
             "unique_ids": len(set(mega_ids)),
@@ -4990,11 +6134,10 @@ def main() -> int:
         sys.stderr.write(f"[stream_parquet] error: {exc}\n")
         rc = 1
     finally:
-        sync_offsets(sources, offsets_state)
-        try:
-            save_offsets(args.offsets_file, offsets_state)
-        except OSError as exc:
-            sys.stderr.write(f"[stream_parquet] warning: could not save offsets: {exc}\n")
+        sync_code = sync_offsets(sources, offsets_state, offsets_path=args.offsets_file)
+        if sync_code not in (ERR_OK, ERR_EMPTY_INPUT):
+            sys.stderr.write(
+                f"[stream_parquet] warning: could not save offsets ({error_code_name(sync_code)})\n")
         if out_fp is not None:
             try:
                 out_fp.close()
