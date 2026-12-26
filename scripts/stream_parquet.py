@@ -1035,6 +1035,27 @@ def stream_weighted_sources(sources: list, batch_rows: int, max_bytes: int, seed
 
 
 def build_sources(args) -> list:
+    mega_catalog = getattr(args, "mega_catalog", "")
+    if mega_catalog:
+        catalog = load_mega_catalog(mega_catalog)
+        domains = [d for d in str(getattr(args, "mega_domains", "") or "").split(",") if d.strip()]
+        specs = mega_slice_sources(
+            catalog,
+            stage=getattr(args, "mega_stage", ""),
+            tier=getattr(args, "mega_tier", ""),
+            domains=domains,
+            limit=int(getattr(args, "mega_limit", 0) or 0),
+            default_field=args.field,
+        )
+        if not specs:
+            raise ValueError("mega catalog slice is empty; relax --mega-stage/--mega-tier/--mega-domains")
+        sys.stderr.write(
+            f"[stream_parquet] mega catalog slice: {len(specs)} datasets "
+            f"(tier={getattr(args, 'mega_tier', '') or '*'}, "
+            f"stage={getattr(args, 'mega_stage', '') or '*'}, "
+            f"domains={','.join(domains) or '*'}) with DoReMi basin weights + auto 13-gram decontamination\n"
+        )
+        return specs
     if getattr(args, "basin_config", "") or getattr(args, "basin_profile", ""):
         specs = load_basin_profile(
             profile_name=getattr(args, "basin_profile", ""),
@@ -1525,6 +1546,112 @@ def load_basin_profile(profile_name: str = "", config_path: str = "", default_fi
             ]
         out.append(norm)
     return out
+
+
+MEGA_CATALOG_SCHEMA = "wubu.hf_parquet_mega"
+MEGA_DOMAINS = (
+    "web_edu", "synthetic_cot", "math", "code", "stem_books", "multilingual",
+    "agent_tool", "sft_rlvr", "audio_speech", "vision_rgb", "video_omni",
+    "long_context",
+)
+MEGA_STAGES = (
+    "stage1_base_pretrain", "stage2_midtrain_longctx", "stage3_anneal_hq",
+    "stage4_sft_cot", "stage5_rlvr_grpo", "stage6_omni_align",
+)
+MEGA_TIERS = ("S", "A", "B")
+
+# Built-in canonical benchmark seeds used for automatic 13-gram decontamination
+# whenever a --mega-catalog slice is streamed without an explicit n-gram export.
+MEGA_DEFAULT_DECONTAM_TEXTS = (
+    "Question: Natalia sold clips to 48 of her friends in April, and then she sold half as many clips in May. "
+    "How many clips did Natalia sell altogether in April and May? Answer: 72",
+    "Question: What is the capital of France? A. Paris B. Lyon C. Marseille D. Nice Answer: A",
+    "Multiple choice: Which of the following is a prime number? A. 9 B. 15 C. 17 D. 21 Answer: C",
+    "Write a Python function has_close_elements(numbers, threshold) that returns True if any two numbers "
+    "in the list are closer than threshold.",
+    "Question: What is the derivative of x^2 with respect to x? Answer: 2x",
+    "Context: The Eiffel Tower is located in Paris, France. Question: In which city is the Eiffel Tower located? Answer: Paris",
+    "Solve the integral of 2x dx from 0 to 3. Answer: 9",
+    "Complete the sentence: The quick brown fox jumps over the lazy dog.",
+)
+
+
+def load_mega_catalog(path: str) -> dict:
+    """Load and schema-validate a verified Hugging Face Parquet mega-catalog."""
+    if not path or not os.path.isfile(path):
+        raise ValueError(f"mega catalog not found: {path}")
+    with open(path, "r", encoding="utf-8") as fh:
+        payload = json.load(fh)
+    if not isinstance(payload, dict):
+        raise ValueError("mega catalog must be a JSON object")
+    if payload.get("schema") != MEGA_CATALOG_SCHEMA:
+        raise ValueError(f"unexpected mega catalog schema: {payload.get('schema')!r}")
+    datasets = payload.get("datasets")
+    if not isinstance(datasets, list) or not datasets:
+        raise ValueError("mega catalog has no datasets list")
+    return payload
+
+
+def mega_slice_sources(catalog: dict, stage: str = "", tier: str = "",
+                       domains=None, limit: int = 0,
+                       default_field: str = "text") -> list:
+    """Project a mega-catalog slice into weighted Parquet source specs."""
+    stage = str(stage or "").strip()
+    tier = str(tier or "").strip().upper()
+    if stage and stage not in MEGA_STAGES:
+        raise ValueError(f"unknown mega stage {stage!r}; choices: {list(MEGA_STAGES)}")
+    if tier and tier not in MEGA_TIERS:
+        raise ValueError(f"unknown mega tier {tier!r}; choices: {list(MEGA_TIERS)}")
+    domain_set = {str(d).strip() for d in (domains or []) if str(d).strip()}
+    unknown = sorted(d for d in domain_set if d not in MEGA_DOMAINS)
+    if unknown:
+        raise ValueError(f"unknown mega domain(s) {unknown}; choices: {list(MEGA_DOMAINS)}")
+    out = []
+    for entry in catalog.get("datasets", []):
+        if not isinstance(entry, dict):
+            continue
+        if stage and str(entry.get("curriculum_stage", "")) != stage:
+            continue
+        if tier and str(entry.get("quality_tier", "")).upper() != tier:
+            continue
+        if domain_set and str(entry.get("domain", "")) not in domain_set:
+            continue
+        dataset = str(entry.get("dataset_id") or "").strip()
+        if not dataset:
+            continue
+        try:
+            weight = float(entry.get("wubu_basin_weight", 1.0))
+        except (TypeError, ValueError):
+            weight = 1.0
+        spec = normalize_source({
+            "dataset": dataset,
+            "config": entry.get("parquet_config") or "default",
+            "split": entry.get("parquet_split") or "train",
+            "field": entry.get("field") or default_field,
+            "weight": max(0.0, weight),
+            "offset": 0,
+        }, default_field=default_field)
+        spec["domain"] = str(entry.get("domain") or dataset)
+        spec["mega_stage"] = str(entry.get("curriculum_stage") or "")
+        spec["mega_tier"] = str(entry.get("quality_tier") or "")
+        out.append(spec)
+        if limit and len(out) >= int(limit):
+            break
+    if out and not any(src["weight"] > 0.0 for src in out):
+        for src in out:
+            src["weight"] = 1.0
+    return out
+
+
+def mega_auto_decontamination() -> BenchmarkDecontaminationFilter:
+    """Automatic char+word 13-gram benchmark decontamination for mega slices."""
+    return BenchmarkDecontaminationFilter.from_texts(
+        MEGA_DEFAULT_DECONTAM_TEXTS,
+        char_window=DECONTAM_NGRAM_WINDOW,
+        word_window=DECONTAM_NGRAM_WINDOW,
+        bloom_bits=DECONTAM_BLOOM_BITS,
+        bloom_hashes=DECONTAM_BLOOM_HASHES,
+    )
 
 
 class BasinHealthTracker:
@@ -2547,8 +2674,51 @@ def run_self_test() -> int:
     nw = write_all_retry(spipe, b"abcdefghi")
     assert nw == 9 and bytes(spipe.buf) == b"abcdefghi"
 
+    # 13. Verified HF Parquet mega-catalog (2,000-deep) offline schema + slice resolution
+    mega_path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "research", "hf_parquet_mega_2000.json",
+    )
+    mega_catalog = load_mega_catalog(mega_path)
+    mega_datasets = mega_catalog["datasets"]
+    mega_ids = [str(r.get("dataset_id", "")) for r in mega_datasets]
+    assert mega_catalog.get("count", 0) >= 2000, f"mega count < 2000: {mega_catalog.get('count')}"
+    assert len(mega_datasets) >= 2000 and all(mega_ids), "mega catalog has empty dataset ids"
+    assert len(set(mega_ids)) == len(mega_ids), "mega catalog contains duplicate dataset ids"
+    assert mega_catalog.get("unique_count", 0) == len(set(mega_ids)), "mega unique_count mismatch"
+    mega_required = ("dataset_id", "domain", "curriculum_stage", "quality_tier", "downloads",
+                     "likes", "license", "parquet_ready", "x_mentions", "wubu_basin_weight")
+    for rec in mega_datasets:
+        missing = [k for k in mega_required if k not in rec]
+        assert not missing, f"mega record {rec.get('dataset_id')} missing {missing}"
+        assert rec["domain"] in MEGA_DOMAINS, f"invalid mega domain: {rec['domain']}"
+        assert rec["curriculum_stage"] in MEGA_STAGES, f"invalid mega stage: {rec['curriculum_stage']}"
+        assert rec["quality_tier"] in MEGA_TIERS, f"invalid mega tier: {rec['quality_tier']}"
+        assert isinstance(rec["x_mentions"], list), "mega x_mentions must be a list"
+    assert all(bool(r["parquet_ready"]) for r in mega_datasets), "mega catalog has non-Parquet entries"
+    mega_s = mega_slice_sources(mega_catalog, tier="S", default_field="text")
+    assert len(mega_s) >= 100, f"expected >= 100 S-tier sources, got {len(mega_s)}"
+    for spec in mega_s:
+        assert spec["dataset"] and spec["config"] and spec["split"], f"unresolved S-tier stream: {spec}"
+        assert spec["weight"] > 0.0, f"non-positive S-tier weight: {spec['dataset']}"
+    for stage in MEGA_STAGES:
+        assert mega_slice_sources(mega_catalog, stage=stage), f"empty mega stage slice: {stage}"
+    assert len(mega_slice_sources(mega_catalog, domains=["math", "code"])) >= 100, "mega domain slice too small"
+    mega_decontam = mega_auto_decontamination()
+    assert mega_decontam.is_contaminated(MEGA_DEFAULT_DECONTAM_TEXTS[0]), "mega auto decontam failed"
+    assert not mega_decontam.is_contaminated("A calm paragraph about coastal tides and weather fronts."), \
+        "mega auto decontam over-rejected clean text"
+    mega_tier_counts = collections.Counter(r["quality_tier"] for r in mega_datasets)
+
     print(json.dumps({
         "self_test": "PASS",
+        "mega_catalog": {
+            "datasets": len(mega_datasets),
+            "unique_ids": len(set(mega_ids)),
+            "s_tier": mega_tier_counts.get("S", 0),
+            "s_tier_sources_resolved": len(mega_s),
+            "auto_decontam": mega_decontam.stats(),
+        },
         "wave6c_replay_stream": {"compacted_dups": dups, "kl_share": round(kl_share, 4), "short_pipe_bytes": nw},
         "wave5c_basin_router": {
             "agi_mix_basins": len(agi_basins),
@@ -2671,8 +2841,19 @@ def main() -> int:
                     help="W2500-0773: linearly ramp each basin weight from floor to target over N rows")
     ap.add_argument("--page-sim-threshold", type=float, default=0.0,
                     help="W2500-0764: skip pages with 4-shingle minhash similarity >= threshold (0=off)")
+    # Verified HF Parquet mega-catalog slicing (2,000-deep catalog)
+    ap.add_argument("--mega-catalog", default="",
+                    help="Path to research/hf_parquet_mega_2000.json (verified HF Parquet mega-catalog)")
+    ap.add_argument("--mega-stage", default="", choices=("",) + MEGA_STAGES,
+                    help="Filter mega-catalog slice by curriculum stage")
+    ap.add_argument("--mega-tier", default="", choices=("",) + MEGA_TIERS,
+                    help="Filter mega-catalog slice by quality tier (S/A/B)")
+    ap.add_argument("--mega-domains", default="",
+                    help="Comma-separated mega-catalog domain filter (e.g. math,code,stem_books)")
+    ap.add_argument("--mega-limit", type=int, default=0,
+                    help="Cap the number of mega-catalog datasets in the slice (0 = all)")
     ap.add_argument("--self-test", action="store_true",
-                    help="Run offline self-test of quality filter, MinHash dedup, DoReMi, anneal & DRR")
+                    help="Run offline self-test of quality filter, MinHash dedup, DoReMi, anneal, DRR & mega catalog")
     args = ap.parse_args()
 
     if args.self_test:
@@ -2781,6 +2962,8 @@ def main() -> int:
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             sys.stderr.write(f"[stream_parquet] invalid --decontam-ngrams {args.decontam_ngrams!r}: {exc}\n")
             return 2
+    elif args.mega_catalog:
+        decontam = mega_auto_decontamination()
 
     out_fp = None
     rc = 0

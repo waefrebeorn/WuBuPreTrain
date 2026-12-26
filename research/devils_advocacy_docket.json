@@ -145,7 +145,7 @@
           "swallowed_exception": 1
         },
         "no_assertion_tests": 0,
-        "scanned_files": 35,
+        "scanned_files": 38,
         "tautological_assertions": 0
       },
       "recommended_fix": "None; keep the honesty auditor in Gate S."
@@ -350,84 +350,84 @@
           "snippet": "except Exception: pass"
         },
         {
-          "line": 2586,
+          "line": 2756,
           "path": "scripts/stream_parquet.py",
           "rule": "stubbed_cli_flag",
           "severity": "medium",
           "snippet": "--replay-temp"
         },
         {
-          "line": 2632,
+          "line": 2802,
           "path": "scripts/stream_parquet.py",
           "rule": "stubbed_cli_flag",
           "severity": "medium",
           "snippet": "--bigram-band"
         },
         {
-          "line": 2633,
+          "line": 2803,
           "path": "scripts/stream_parquet.py",
           "rule": "stubbed_cli_flag",
           "severity": "medium",
           "snippet": "--replay-cap-bytes"
         },
         {
-          "line": 2634,
+          "line": 2804,
           "path": "scripts/stream_parquet.py",
           "rule": "stubbed_cli_flag",
           "severity": "medium",
           "snippet": "--replay-per-domain"
         },
         {
-          "line": 2635,
+          "line": 2805,
           "path": "scripts/stream_parquet.py",
           "rule": "stubbed_cli_flag",
           "severity": "medium",
           "snippet": "--synth-math-ratio"
         },
         {
-          "line": 2636,
+          "line": 2806,
           "path": "scripts/stream_parquet.py",
           "rule": "stubbed_cli_flag",
           "severity": "medium",
           "snippet": "--length-stage"
         },
         {
-          "line": 2640,
+          "line": 2810,
           "path": "scripts/stream_parquet.py",
           "rule": "stubbed_cli_flag",
           "severity": "medium",
           "snippet": "--server-filter"
         },
         {
-          "line": 2641,
+          "line": 2811,
           "path": "scripts/stream_parquet.py",
           "rule": "stubbed_cli_flag",
           "severity": "medium",
           "snippet": "--discover-shards"
         },
         {
-          "line": 2648,
+          "line": 2818,
           "path": "scripts/stream_parquet.py",
           "rule": "stubbed_cli_flag",
           "severity": "medium",
           "snippet": "--synth-textbook-ratio"
         },
         {
-          "line": 2666,
+          "line": 2836,
           "path": "scripts/stream_parquet.py",
           "rule": "stubbed_cli_flag",
           "severity": "medium",
           "snippet": "--prefetch-pages"
         },
         {
-          "line": 2668,
+          "line": 2838,
           "path": "scripts/stream_parquet.py",
           "rule": "stubbed_cli_flag",
           "severity": "medium",
           "snippet": "--shuffle-window"
         },
         {
-          "line": 2672,
+          "line": 2842,
           "path": "scripts/stream_parquet.py",
           "rule": "stubbed_cli_flag",
           "severity": "medium",
@@ -443,7 +443,7 @@
       ],
       "n_findings": 17,
       "passed": false,
-      "scanned_files": 35
+      "scanned_files": 38
     },
     "meta_linguistic": {
       "families": [
