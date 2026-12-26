@@ -205,5 +205,127 @@ else
   fail "moe-experts exited non-zero"
 fi
 
+# 4. Unified Omni RGB-patch bridge: real WuBuZephyr WAV + Pixel PPM -> live WuBuModel
+WAV="$WORK/omni_probe.wav"
+PPM="$WORK/omni_probe.ppm"
+python3 - "$WAV" "$PPM" <<'PYEOF'
+import math, struct, sys, wave
+wav_path, ppm_path = sys.argv[1], sys.argv[2]
+sr = 16000
+n = sr
+frames = bytearray()
+two_pi = 2.0 * math.pi
+for i in range(n):
+    t = i / float(sr)
+    chirp = two_pi * (220.0 * t + 0.5 * (1760.0 - 220.0) * t * t)
+    v = (0.36 * math.sin(two_pi * 440.0 * t)
+         + 0.28 * math.sin(two_pi * 660.0 * t + 0.3)
+         + 0.22 * math.sin(two_pi * 1320.0 * t + 0.7)
+         + 0.14 * math.sin(chirp))
+    v = max(-1.0, min(1.0, v))
+    frames.extend(struct.pack("<h", int(round(v * 32767.0))))
+with wave.open(wav_path, "wb") as handle:
+    handle.setnchannels(1)
+    handle.setsampwidth(2)
+    handle.setframerate(sr)
+    handle.writeframes(bytes(frames))
+w = h = 64
+data = bytearray()
+for y in range(h):
+    for x in range(w):
+        data.extend(((x * 4) % 256, (y * 4) % 256, ((x + y) * 2) % 256))
+with open(ppm_path, "wb") as handle:
+    handle.write(b"P6\n%d %d\n255\n" % (w, h))
+    handle.write(bytes(data))
+PYEOF
+
+OM_WAV_LOG="$WORK/omni_wav.log"
+if "$BIN" --load "$CKPT" --omni-encode-wav "$WAV" >"$OM_WAV_LOG" 2>&1; then
+  if OMMETRIC="$(python3 - "$OM_WAV_LOG" <<'PYEOF'
+import json, math, sys
+log = open(sys.argv[1], errors="ignore").read()
+line = None
+for candidate in log.splitlines():
+    if candidate.strip().startswith("[WuBu Omni] "):
+        line = candidate.strip()[len("[WuBu Omni] "):]
+if line is None:
+    print("missing [WuBu Omni] JSON line", file=sys.stderr)
+    sys.exit(1)
+m = json.loads(line)
+snr = float(m["zephyr_snr_db"])
+parity = float(m["logits_parity_max_abs"])
+if m.get("mode") != "wav" or int(m.get("n_tokens", 0)) <= 0:
+    print("bad Omni wav token accounting", file=sys.stderr)
+    sys.exit(1)
+if not (math.isfinite(snr) and snr >= 40.0):
+    print(f"Zephyr round-trip SNR {snr} < 40 dB", file=sys.stderr)
+    sys.exit(1)
+if m.get("logits_finite") is not True:
+    print("non-finite live model logits", file=sys.stderr)
+    sys.exit(1)
+if not (math.isfinite(parity) and parity < 1e-3):
+    print(f"logits parity too large: {parity}", file=sys.stderr)
+    sys.exit(1)
+if not m.get("gen_tokens"):
+    print("no generated tokens", file=sys.stderr)
+    sys.exit(1)
+print(f"zephyr_snr_db={snr:.2f} n_tokens={m['n_tokens']} "
+      f"parity={parity:.2e} token_logprob={float(m['mean_token_logprob']):.4f}")
+PYEOF
+  )"; then
+    pass "omni-encode-wav -> live WuBuModel ($OMMETRIC)"
+  else
+    cat "$OM_WAV_LOG" >&2
+    fail "omni-encode-wav metric parse"
+  fi
+else
+  cat "$OM_WAV_LOG" >&2
+  fail "omni-encode-wav exited non-zero"
+fi
+
+OM_RGB_LOG="$WORK/omni_rgb.log"
+if "$BIN" --load "$CKPT" --omni-encode-rgb "$PPM" >"$OM_RGB_LOG" 2>&1; then
+  if OMMETRIC="$(python3 - "$OM_RGB_LOG" <<'PYEOF'
+import json, math, sys
+log = open(sys.argv[1], errors="ignore").read()
+line = None
+for candidate in log.splitlines():
+    if candidate.strip().startswith("[WuBu Omni] "):
+        line = candidate.strip()[len("[WuBu Omni] "):]
+if line is None:
+    print("missing [WuBu Omni] JSON line", file=sys.stderr)
+    sys.exit(1)
+m = json.loads(line)
+psnr = float(m["quant_psnr_db"])
+parity = float(m["logits_parity_max_abs"])
+if m.get("mode") != "rgb" or int(m.get("n_patches", 0)) < 4:
+    print("bad Omni rgb patch accounting", file=sys.stderr)
+    sys.exit(1)
+if int(m.get("n_tokens", 0)) != int(m.get("n_patches", 0)):
+    print("rgb token count != patch count", file=sys.stderr)
+    sys.exit(1)
+if m.get("logits_finite") is not True:
+    print("non-finite live model logits", file=sys.stderr)
+    sys.exit(1)
+if not (math.isfinite(parity) and parity < 1e-3):
+    print(f"logits parity too large: {parity}", file=sys.stderr)
+    sys.exit(1)
+if not (math.isfinite(psnr) and psnr > 15.0):
+    print(f"RGB patch quantization PSNR too low: {psnr}", file=sys.stderr)
+    sys.exit(1)
+print(f"n_patches={m['n_patches']} quant_psnr_db={psnr:.2f} "
+      f"parity={parity:.2e} token_logprob={float(m['mean_token_logprob']):.4f}")
+PYEOF
+  )"; then
+    pass "omni-encode-rgb -> live WuBuModel ($OMMETRIC)"
+  else
+    cat "$OM_RGB_LOG" >&2
+    fail "omni-encode-rgb metric parse"
+  fi
+else
+  cat "$OM_RGB_LOG" >&2
+  fail "omni-encode-rgb exited non-zero"
+fi
+
 echo "=== WuBu CLI Integration Summary: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]

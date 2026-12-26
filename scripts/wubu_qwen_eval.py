@@ -164,6 +164,16 @@ TASK_SPECS = {
     "ifeval": {"setting": "strict-prompt", "kind": "ifeval", "ref": "ifeval"},
     "bfcl_v3": {"setting": "tool-calling", "kind": "bfcl", "ref": "bfcl_v3"},
     "ruler_1m_niah": {"setting": "multi-needle", "kind": "ruler", "ref": "ruler_1m_niah"},
+    "omni_audio_probe": {
+        "setting": "live WuBuZephyr Hann 50%-COLA STFT-to-RGB -> quantized tokens -> WuBuModel",
+        "kind": "omni_audio",
+        "ref": None,
+    },
+    "omni_vision_probe": {
+        "setting": "live Pixel RGB patch tokenization -> WuBuModel",
+        "kind": "omni_vision",
+        "ref": None,
+    },
 }
 
 DEFAULT_TASKS = (
@@ -185,6 +195,8 @@ DEFAULT_TASKS = (
     "ifeval",
     "bfcl_v3",
     "ruler_1m_niah",
+    "omni_audio_probe",
+    "omni_vision_probe",
 )
 
 FAST_TASKS = (
@@ -196,7 +208,25 @@ FAST_TASKS = (
     "ifeval",
     "bfcl_v3",
     "ruler_1m_niah",
+    "omni_audio_probe",
+    "omni_vision_probe",
 )
+
+# Qwen3-Omni published benchmarks that require a real speech-ASR / audio-visual
+# foundation model. Kept explicitly n/a instead of fabricated.
+OMNI_UNIMPLEMENTED_BENCHMARKS = {
+    "librispeech_clean_wer": "speech ASR requires trained audio-language acoustic model",
+    "librispeech_other_wer": "speech ASR requires trained audio-language acoustic model",
+    "mmau": "audio understanding benchmark requires pretrained AuT-class encoder",
+    "mmsu": "speech understanding benchmark requires pretrained AuT-class encoder",
+    "voicebench": "voice-chatting benchmark requires speech generation + ASR",
+    "rul_muchomusic": "music understanding requires pretrained audio encoder",
+    "mmmu": "image-text QA requires trained multimodal VLM",
+    "omnibench": "omni-modal reasoning requires trained multimodal model",
+    "av_odyssey": "audio-visual benchmark requires synchronized AV encoder",
+    "seed_tts_zh_wer": "TTS WER requires speech synthesis model",
+    "seed_tts_en_wer": "TTS WER requires speech synthesis model",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -1661,6 +1691,134 @@ def load_items(task, n, args):
 
 
 # ---------------------------------------------------------------------------
+# Live Omni audio / vision probes (execute real wubu_fast --omni-encode-*)
+# ---------------------------------------------------------------------------
+
+def write_omni_wav_fixture(path, sample_rate=16000, duration=1.0):
+    import struct
+    import wave
+    n_samples = int(sample_rate * duration)
+    frames = bytearray()
+    two_pi = 2.0 * math.pi
+    for index in range(n_samples):
+        t = float(index) / float(sample_rate)
+        chirp = two_pi * (220.0 * t + 0.5 * (1760.0 - 220.0) * t * t / duration)
+        value = (0.36 * math.sin(two_pi * 440.0 * t)
+                 + 0.28 * math.sin(two_pi * 660.0 * t + 0.3)
+                 + 0.22 * math.sin(two_pi * 1320.0 * t + 0.7)
+                 + 0.14 * math.sin(chirp))
+        value = max(-1.0, min(1.0, value))
+        frames.extend(struct.pack("<h", int(round(value * 32767.0))))
+    with wave.open(str(path), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(sample_rate)
+        handle.writeframes(bytes(frames))
+    return n_samples
+
+
+def write_omni_ppm_fixture(path, width=64, height=64):
+    data = bytearray()
+    for y in range(height):
+        for x in range(width):
+            data.append((x * 4) % 256)
+            data.append((y * 4) % 256)
+            data.append(((x + y) * 2) % 256)
+    with open(path, "wb") as handle:
+        handle.write(b"P6\n%d %d\n255\n" % (width, height))
+        handle.write(bytes(data))
+    return width, height
+
+
+def parse_omni_json(stdout):
+    for line in stdout.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("[WuBu Omni] "):
+            try:
+                return json.loads(stripped[len("[WuBu Omni] "):])
+            except json.JSONDecodeError as exc:
+                raise EvalError("invalid Omni JSON payload: %s" % exc) from exc
+    raise EvalError("evaluator did not emit a [WuBu Omni] JSON line")
+
+
+def run_omni_probe_binary(bin_path, checkpoint, mode, fixture_path, timeout=120):
+    command = [bin_path, "--load", checkpoint,
+               "--omni-encode-" + mode, str(fixture_path)]
+    try:
+        completed = subprocess.run(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise EvalError("failed to execute Omni probe: %s" % exc) from exc
+    metrics = None
+    try:
+        metrics = parse_omni_json(completed.stdout)
+    except EvalError:
+        metrics = None
+    if metrics is None:
+        detail = completed.stderr.strip() or completed.stdout.strip()
+        raise EvalError("Omni probe exited with status %d: %s"
+                        % (completed.returncode, clip(detail, 800)))
+    return metrics, completed.returncode
+
+
+def evaluate_omni_probe(task, args):
+    started = time.monotonic()
+    mode = "wav" if task == "omni_audio_probe" else "rgb"
+    with tempfile.TemporaryDirectory(prefix="wubu_omni_") as tmpdir:
+        if mode == "wav":
+            fixture = os.path.join(tmpdir, "probe.wav")
+            write_omni_wav_fixture(fixture)
+        else:
+            fixture = os.path.join(tmpdir, "probe.ppm")
+            write_omni_ppm_fixture(fixture)
+        metrics, returncode = run_omni_probe_binary(
+            args.bin, args.checkpoint, mode, fixture,
+            timeout=max(float(args.timeout), 60.0) * 2.0,
+        )
+    logits_ok = bool(metrics.get("logits_finite"))
+    parity = metrics.get("logits_parity_max_abs")
+    parity_ok = finite(parity) and float(parity) < 1e-3
+    result = {
+        "n": 1,
+        "source": "live_wubu_fast_omni_encode_" + mode,
+        "setting": TASK_SPECS[task]["setting"],
+        "kind": TASK_SPECS[task]["kind"],
+        "logits_finite": logits_ok,
+        "mean_token_logprob": metrics.get("mean_token_logprob"),
+        "logits_parity_max_abs": parity,
+        "metrics": metrics,
+        "contamination": {"enabled": False, "passed": None},
+        "elapsed_sec": round(time.monotonic() - started, 4),
+    }
+    if mode == "wav":
+        snr = metrics.get("zephyr_snr_db")
+        snr_ok = finite(snr) and float(snr) >= 40.0
+        result.update({
+            "score": round(float(snr), 4) if finite(snr) else 0.0,
+            "score_unit": "snr_db",
+            "min_snr_db": 40.0,
+            "snr_ok": snr_ok,
+            "passed": bool(returncode == 0 and logits_ok and parity_ok and snr_ok),
+        })
+    else:
+        n_patches = int(metrics.get("n_patches", 0))
+        psnr = metrics.get("quant_psnr_db")
+        result.update({
+            "score": round(float(psnr), 4) if finite(psnr) else 0.0,
+            "score_unit": "quant_psnr_db",
+            "n_patches": n_patches,
+            "passed": bool(returncode == 0 and logits_ok and parity_ok and n_patches > 0),
+        })
+    return result
+
+
+# ---------------------------------------------------------------------------
 # Omni zero-degradation rule
 # ---------------------------------------------------------------------------
 
@@ -1833,6 +1991,34 @@ def self_test():
     _assert(not numbers_match(extract_final_number("no digits"), 5.0), "CoT false match")
     report["cot_verifier"] = "PASS"
 
+    # Live Omni audio / vision probe fixtures + parser.
+    _assert(TASK_SPECS["omni_audio_probe"]["kind"] == "omni_audio", "omni audio task missing")
+    _assert(TASK_SPECS["omni_vision_probe"]["kind"] == "omni_vision", "omni vision task missing")
+    _assert("omni_audio_probe" in DEFAULT_TASKS and "omni_vision_probe" in DEFAULT_TASKS,
+            "omni probes must be part of the default task list")
+    parsed = parse_omni_json(
+        '[wubu_load] probe\n'
+        '[WuBu Omni] {"mode":"wav","n_tokens":4,"n_patches":4,"zephyr_snr_db":45.5,'
+        '"logits_finite":true,"logits_parity_max_abs":0.000001,"mean_token_logprob":-2.0}\n'
+    )
+    _assert(parsed["mode"] == "wav" and parsed["n_tokens"] == 4, "omni JSON parser mismatch")
+    _assert(abs(parsed["zephyr_snr_db"] - 45.5) < 1e-9, "omni JSON SNR mismatch")
+    with tempfile.TemporaryDirectory(prefix="wubu_omni_selftest_") as tmpdir:
+        wav_path = os.path.join(tmpdir, "probe.wav")
+        ppm_path = os.path.join(tmpdir, "probe.ppm")
+        n_samples = write_omni_wav_fixture(wav_path)
+        _assert(n_samples == 16000, "omni WAV fixture sample count mismatch")
+        with open(wav_path, "rb") as handle:
+            header = handle.read(12)
+        _assert(header[:4] == b"RIFF" and header[8:12] == b"WAVE",
+                "omni WAV fixture is not a RIFF/WAVE file")
+        width, height = write_omni_ppm_fixture(ppm_path)
+        _assert(width == 64 and height == 64, "omni PPM fixture size mismatch")
+        with open(ppm_path, "rb") as handle:
+            header = handle.read(2)
+        _assert(header == b"P6", "omni PPM fixture must be binary P6")
+    report["omni_live_probes"] = "PASS"
+
     return report
 
 
@@ -1842,6 +2028,8 @@ def self_test():
 
 def evaluate_task(task, args, n_samples, auditor):
     spec = TASK_SPECS[task]
+    if spec["kind"] in ("omni_audio", "omni_vision"):
+        return evaluate_omni_probe(task, args)
     started = time.monotonic()
     items, source = load_items(task, n_samples, args)
     if not items:
@@ -2061,6 +2249,21 @@ def run_evaluation(args):
     else:
         report["contamination"]["passed"] = None
 
+    # Live Omni probe accounting. Real audio/vision probes run against
+    # wubu_fast; speech-ASR and audio-visual benchmarks remain honestly n/a.
+    omni_tasks_run = [
+        name for name in tasks
+        if TASK_SPECS[name]["kind"] in ("omni_audio", "omni_vision")
+    ]
+    report["omni_live_probes"] = {
+        "runnable_omni_benchmark_count": len(omni_tasks_run),
+        "runnable_omni_tasks": omni_tasks_run,
+        "unimplemented_qwen3_omni_benchmarks": {
+            name: {"status": "n/a", "reason": reason}
+            for name, reason in OMNI_UNIMPLEMENTED_BENCHMARKS.items()
+        },
+    }
+
     # Omni zero-degradation: compare text-only vs Omni-enabled on the same
     # multiple-choice slice. When no omni checkpoint is provided, report not_run.
     if args.omni_checkpoint:
@@ -2151,6 +2354,11 @@ def main(argv=None):
             print("  %-16s %7.2f  n=%d  ci95=+-%.2f  source=%s"
                   % (name, score, result.get("n", 0),
                      result.get("ci95_half_width", 0.0), result.get("source", "?")))
+        elif "score" in result:
+            print("  %-16s %7.2f  unit=%s  passed=%s  n=%d  source=%s"
+                  % (name, float(result.get("score", 0.0)),
+                     result.get("score_unit", "?"), result.get("passed", False),
+                     result.get("n", 0), result.get("source", "?")))
         else:
             print("  %-16s   n/a   %s" % (name, result.get("error", "")))
     return 0
