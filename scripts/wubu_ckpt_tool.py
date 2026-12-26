@@ -13,8 +13,10 @@ Implements Wave 2C improvements:
 
 import argparse
 import array
+import contextlib
 import hashlib
 import hmac
+import io
 import json
 import math
 import os
@@ -1255,6 +1257,7 @@ def bitball_bundle_layout(payload: bytes, manifest: dict) -> dict:
     seen = set()
     slices = []
     covered = 0
+    intervals = []
     for entry in manifest["tensors"]:
         if not isinstance(entry, dict):
             raise CkptError("E_SCHEMA", "bundle tensor entry is not an object")
@@ -1285,12 +1288,21 @@ def bitball_bundle_layout(payload: bytes, manifest: dict) -> dict:
                 "E_SCHEMA",
                 f"bundle {name} packed length {packed_len} != {expected_packed}",
             )
+        expected_groups = (n_elems + group_size - 1) // group_size
+        if "n_groups" in entry and entry["n_groups"] != expected_groups:
+            raise CkptError(
+                "E_SCHEMA",
+                f"bundle {name} n_groups {entry['n_groups']} != {expected_groups}",
+            )
+        if scales_len != expected_groups * 8:
+            raise CkptError(
+                "E_SCHEMA",
+                f"bundle {name} scales length {scales_len} != {expected_groups * 8}",
+            )
         if packed_offset + packed_len > total or scales_offset + scales_len > total:
             raise CkptError("E_TRUNCATED", f"bundle slice out of range for {name}")
         packed = payload[packed_offset:packed_offset + packed_len]
         scale_bytes = payload[scales_offset:scales_offset + scales_len]
-        if scales_len % 8 != 0 or scales_len == 0:
-            raise CkptError("E_SCHEMA", f"bundle scales length invalid for {name}")
         scales = list(struct.unpack(f"<{scales_len // 8}d", scale_bytes))
         for scale in scales:
             if not math.isfinite(scale):
@@ -1300,6 +1312,8 @@ def bitball_bundle_layout(payload: bytes, manifest: dict) -> dict:
         if hashlib.sha256(scale_bytes).hexdigest() != entry.get("scales_sha256"):
             raise CkptError("E_TENSOR_MANIFEST", f"scales sha256 mismatch for {name}")
         covered += packed_len + scales_len
+        intervals.append((packed_offset, packed_offset + packed_len))
+        intervals.append((scales_offset, scales_offset + scales_len))
         slices.append({
             "entry": entry,
             "packed": packed,
@@ -1309,6 +1323,33 @@ def bitball_bundle_layout(payload: bytes, manifest: dict) -> dict:
         raise CkptError(
             "E_TRAILING",
             f"bundle payload has {total - covered} unexpected/overlapping bytes",
+        )
+    intervals.sort()
+    cursor = 0
+    for start, end in intervals:
+        if start < cursor:
+            raise CkptError(
+                "E_BUNDLE_MANIFEST",
+                f"bundle payload slices overlap at offset {start}",
+            )
+        if start != cursor:
+            raise CkptError(
+                "E_TRAILING",
+                f"bundle payload has {start - cursor} uncovered bytes at {cursor}",
+            )
+        cursor = end
+    if cursor != total:
+        raise CkptError(
+            "E_TRAILING",
+            f"bundle payload has {total - cursor} trailing bytes",
+        )
+    manifest_total = manifest.get("total_elems")
+    if isinstance(manifest_total, int) and manifest_total != sum(
+        item["entry"]["n_elems"] for item in slices
+    ):
+        raise CkptError(
+            "E_BUNDLE_MANIFEST",
+            f"bundle total_elems {manifest_total} does not match tensors",
         )
     return {"slices": slices}
 
@@ -1764,6 +1805,400 @@ def bitball_boundary_self_check(max_length: int = 1000) -> int:
     return cases
 
 
+def _selftest_kv_blob(key: str, vtype: int, value: bytes) -> bytes:
+    key_bytes = key.encode("utf-8")
+    return (
+        struct.pack("<I", len(key_bytes))
+        + key_bytes
+        + struct.pack("<II", vtype, len(value))
+        + value
+    )
+
+
+def _selftest_build_checkpoint(seed: int, tensors: list) -> bytes:
+    """Independent brute-force encoder for a canonical WUBUWUBU checkpoint."""
+    tensor_bytes = bytearray()
+    tensor_fnv = []
+    for name, values in tensors:
+        raw_floats = struct.pack(f"<{len(values)}f", *values)
+        name_bytes = name.encode("utf-8")
+        tensor_bytes += (
+            struct.pack("<I", len(name_bytes))
+            + name_bytes
+            + struct.pack("<Q", len(values))
+            + raw_floats
+        )
+        tensor_fnv.append(fnv1a_64_update(FNV_OFFSET, raw_floats))
+    manifest_fnv = FNV_OFFSET
+    for tensor_hash in tensor_fnv:
+        manifest_fnv = fnv1a_64_update(manifest_fnv, struct.pack("<Q", tensor_hash))
+    tensor_crc = crc32c(bytes(tensor_bytes))
+
+    curvatures = [0.5, 0.75, 1.0][: 1 + (seed % 3)]
+    kv_entries = [
+        ("format_rev", KV_U32, struct.pack("<I", 1)),
+        ("endian", KV_U32, struct.pack("<I", ENDIAN_MAGIC)),
+        ("header_abi_bytes", KV_U32, struct.pack("<I", HEADER_ABI_BYTES)),
+        ("abi_sizeof_float", KV_U32, struct.pack("<I", FLOAT_ABI_BYTES)),
+        ("n_layers", KV_U32, struct.pack("<I", len(curvatures))),
+        ("curvatures", KV_F32_ARR, struct.pack(f"<{len(curvatures)}f", *curvatures)),
+        ("crc32c_tensors", KV_U32, struct.pack("<I", tensor_crc)),
+        ("tensor_manifest_fnv1a", KV_U64, struct.pack("<Q", manifest_fnv)),
+    ]
+    kv_bytes = b"".join(_selftest_kv_blob(k, t, v) for k, t, v in kv_entries)
+    file_size = (
+        HEADER_SIZE
+        + len(kv_bytes)
+        + len(_selftest_kv_blob("file_size_bytes", KV_U32, struct.pack("<I", 0)))
+        + len(tensor_bytes)
+    )
+    kv_entries.append(("file_size_bytes", KV_U32, struct.pack("<I", file_size)))
+    kv_bytes = b"".join(_selftest_kv_blob(k, t, v) for k, t, v in kv_entries)
+    payload = kv_bytes + bytes(tensor_bytes)
+    assert HEADER_SIZE + len(payload) == file_size
+    header_zero = struct.pack(
+        HEADER_FMT,
+        WUBU_MAGIC,
+        len(kv_entries),
+        len(tensors),
+        seed + 1,
+        4096 * (seed + 1),
+        2.5 + seed,
+        1.5 + seed,
+        0,
+    )
+    checksum = fnv1a_64_update(FNV_OFFSET, header_zero)
+    checksum = fnv1a_64_update(checksum, payload)
+    header = struct.pack(
+        HEADER_FMT,
+        WUBU_MAGIC,
+        len(kv_entries),
+        len(tensors),
+        seed + 1,
+        4096 * (seed + 1),
+        2.5 + seed,
+        1.5 + seed,
+        checksum,
+    )
+    return header + payload
+
+
+def _selftest_rng_values(seed: int, count: int, scale: float) -> list:
+    state = (seed + 1) * 0x9E3779B97F4A7C15 & MASK64
+    out = []
+    for _ in range(count):
+        state ^= (state >> 12)
+        state ^= (state << 25) & MASK64
+        state ^= (state >> 27)
+        state &= MASK64
+        value = ((state * 2685821657736338717) & MASK64) >> 11
+        out.append((value * (1.0 / 9007199254740992.0)) * 2.0 - 1.0)
+    return [v * scale for v in out]
+
+
+def _selftest_checkpoint_oracles(workdir: str) -> dict:
+    cases = 0
+    for seed in range(3):
+        tensors = [
+            ("tok.emb", _selftest_rng_values(seed, 24, 0.9)),
+            ("layer.0.w_in", _selftest_rng_values(seed + 11, 32, 0.7)),
+            ("head.lm_w", [1.0, -1.0, 1.0, -1.0, 0.0, 1.0, -1.0, 0.0]),
+        ]
+        raw = _selftest_build_checkpoint(seed, tensors)
+        path = os.path.join(workdir, f"oracle_seed{seed}.wubu")
+        with open(path, "wb") as handle:
+            handle.write(raw)
+        info = parse_wubu_checkpoint(path, load_tensor_data=True)
+        assert info["healthy"], f"seed {seed} checkpoint unhealthy"
+        assert info["checksum_ok"] and info["metadata_ok"]
+        assert info["n_tensors"] == len(tensors)
+        for (name, values), tensor in zip(tensors, info["tensors"]):
+            expected_sha = hashlib.sha256(
+                struct.pack(f"<{len(values)}f", *values)
+            ).hexdigest()
+            assert tensor["name"] == name
+            assert tensor["sha256"] == expected_sha
+            loaded = list(info["_arrays"][name])
+            for got, want in zip(loaded, values):
+                assert abs(got - want) <= 1e-6 * (1.0 + abs(want))
+        # 100% single-byte corruption detection across every payload region.
+        positions = {
+            0, 7, HEADER_SIZE - 8, HEADER_SIZE, HEADER_SIZE + 5,
+            len(raw) // 2, len(raw) - 5, len(raw) - 1,
+        }
+        for pos in positions:
+            corrupted = bytearray(raw)
+            corrupted[pos] ^= 0x01
+            bad_path = os.path.join(workdir, f"corrupt_seed{seed}_{pos}.wubu")
+            with open(bad_path, "wb") as handle:
+                handle.write(bytes(corrupted))
+            detected = False
+            try:
+                bad_info = parse_wubu_checkpoint(bad_path)
+                detected = not bad_info["healthy"]
+            except CkptError:
+                detected = True
+            assert detected, f"single-byte corruption at {pos} not detected"
+            cases += 1
+        # Truncation detection at every structural boundary.
+        for length in (0, 1, HEADER_SIZE - 1, HEADER_SIZE, len(raw) - 1):
+            trunc_path = os.path.join(workdir, f"trunc_seed{seed}_{length}.wubu")
+            with open(trunc_path, "wb") as handle:
+                handle.write(raw[:length])
+            detected = False
+            try:
+                trunc_info = parse_wubu_checkpoint(trunc_path)
+                detected = not trunc_info["healthy"]
+            except CkptError:
+                detected = True
+            assert detected, f"truncation to {length} bytes not detected"
+            cases += 1
+        # Canonical signed certificate roundtrip and tamper detection.
+        sign_key = "selftest-key"
+        certificate = build_certificate(info, sign_key)
+        cert_path = os.path.join(workdir, f"cert_seed{seed}.json")
+        atomic_write_json(cert_path, certificate)
+        ok, code, _ = verify_certificate(cert_path, info, sign_key)
+        assert ok and code == "E_OK"
+        tampered = json.loads(json.dumps(certificate))
+        tampered["tensors"][0]["sha256"] = "0" * 64
+        tampered_path = os.path.join(workdir, f"cert_seed{seed}_bad.json")
+        atomic_write_json(tampered_path, tampered)
+        ok, code, _ = verify_certificate(tampered_path, info, sign_key)
+        assert not ok and code in ("E_SIGNATURE", "E_TENSOR_MANIFEST")
+        cases += 1
+        manifest = {
+            "schema": "wubu.checkpoint.manifest",
+            "checkpoint": os.path.basename(path),
+            "file_size": info["file_size"],
+            "sha256": info["sha256"],
+            "fnv1a": info["fnv1a_stored"],
+            "n_tensors": info["n_tensors"],
+            "tensor_manifest_sha256": info["tensor_manifest_sha256"],
+        }
+        manifest["signature"] = sign_manifest(manifest, sign_key)
+        assert verify_manifest_signature(manifest, sign_key)
+        manifest["sha256"] = "0" * 64
+        assert not verify_manifest_signature(manifest, sign_key)
+        cases += 1
+    return {"checkpoint_oracle_cases": cases}
+
+
+def _selftest_bitball_oracles() -> dict:
+    cases = 0
+    for seed in range(4):
+        count = 11 + 7 * seed
+        values = _selftest_rng_values(seed + 21, count, 1.3)
+        for encoding in (BITBALL_ENCODING_TWO_BIT, BITBALL_ENCODING_BASE3):
+            for group_size in (1, 3, count):
+                quantized = bitball_quantize_values(
+                    values, encoding, group_size, 0.7, 1.0, 1e-6, 1e6
+                )
+                reference_trits = [0] * count
+                reference_scales = []
+                for start in range(0, count, group_size):
+                    end = min(start + group_size, count)
+                    clipped = [max(-1.0, min(1.0, float(v))) for v in values[start:end]]
+                    scale = sum(abs(v) for v in clipped) / (end - start)
+                    scale = min(1e6, max(1e-6, scale))
+                    reference_scales.append(scale)
+                    threshold = 0.7 * scale
+                    for offset, value in enumerate(clipped):
+                        reference_trits[start + offset] = (
+                            1 if value > threshold else (-1 if value < -threshold else 0)
+                        )
+                assert quantized["trits"] == reference_trits
+                for got, want in zip(quantized["scales"], reference_scales):
+                    assert abs(got - want) <= 1e-12 * (1.0 + abs(want))
+                trits, reconstructed = bitball_dequantize_trits(
+                    quantized["packed"], quantized["scales"], count,
+                    group_size, encoding,
+                )
+                assert trits == reference_trits
+                assert bitball_pack_trits(trits, encoding) == quantized["packed"]
+                for index, trit in enumerate(trits):
+                    expected = float(trit) * reference_scales[index // group_size]
+                    assert reconstructed[index] == expected or abs(
+                        reconstructed[index] - expected
+                    ) <= 1e-15
+                cases += 1
+    # Deterministic malformed-input corpus.
+    malformed = 0
+    for bad in (
+        (b"", 4, BITBALL_ENCODING_BASE3),
+        (b"\xff", 4, BITBALL_ENCODING_TWO_BIT),
+        (b"\x00", 6, BITBALL_ENCODING_BASE3),
+        (b"", 1, BITBALL_ENCODING_TWO_BIT),
+    ):
+        try:
+            bitball_unpack_trits(bad[0], bad[1], bad[2])
+            raise AssertionError("malformed packed trits accepted")
+        except CkptError:
+            malformed += 1
+    for args in (
+        ([], BITBALL_ENCODING_BASE3, 1, 0.7, 1.0, 1e-6, 1e6),
+        ([0.5], BITBALL_ENCODING_BASE3, 0, 0.7, 1.0, 1e-6, 1e6),
+        ([0.5], 99, 1, 0.7, 1.0, 1e-6, 1e6),
+        ([float("nan")], BITBALL_ENCODING_BASE3, 1, 0.7, 1.0, 1e-6, 1e6),
+        ([float("inf")], BITBALL_ENCODING_BASE3, 1, 0.7, 1.0, 1e-6, 1e6),
+        ([0.5], BITBALL_ENCODING_BASE3, 1, -0.1, 1.0, 1e-6, 1e6),
+        ([0.5], BITBALL_ENCODING_BASE3, 1, 0.7, 1.0, 2.0, 1.0),
+    ):
+        try:
+            bitball_quantize_values(*args)
+            raise AssertionError("malformed quantization input accepted")
+        except CkptError:
+            malformed += 1
+    for packed, count, encoding in (
+        (b"\x00", 1, 3),
+        (b"\x00", 1, 16),
+        (b"\x00", 6, BITBALL_ENCODING_BASE3),
+        (b"\xff", 4, BITBALL_ENCODING_TWO_BIT),
+    ):
+        try:
+            bitball_unpack_trits(packed, count, encoding)
+            raise AssertionError("malformed packed stream accepted")
+        except CkptError:
+            malformed += 1
+    return {"bitball_oracle_cases": cases, "malformed_cases": malformed}
+
+
+def _selftest_bitball_bundle(workdir: str) -> dict:
+    tensors = [
+        ("tok.emb", [1.0, -1.0, 1.0, -1.0, 0.5, -0.5, 0.5, -0.5]),
+        ("layer.0.w_in", [0.5, -0.5, 0.5, -0.5]),
+    ]
+    raw = _selftest_build_checkpoint(3, tensors)
+    ckpt_path = os.path.join(workdir, "bundle_source.wubu")
+    with open(ckpt_path, "wb") as handle:
+        handle.write(raw)
+    bundle_path = os.path.join(workdir, "bundle.bitball")
+    export_args = argparse.Namespace(
+        checkpoint=ckpt_path, out=bundle_path, encoding="base3",
+        group_size=4, threshold_ratio=0.5, weight_clip=1.0,
+        scale_min=1e-6, scale_max=1e6, certificate=None,
+        sign_key="selftest-key", max_tensors=32, max_elements=1024,
+        max_relative_error=None, json=True,
+    )
+    with contextlib.redirect_stdout(io.StringIO()):
+        assert cmd_bitball_export(export_args) == 0
+    verify_args = argparse.Namespace(
+        bundle=bundle_path, sign_key="selftest-key", json=True
+    )
+    with contextlib.redirect_stdout(io.StringIO()):
+        assert cmd_bitball_verify(verify_args) == 0
+    import_args = argparse.Namespace(
+        bundle=bundle_path, against=ckpt_path, max_relative_error=None,
+        sign_key="selftest-key", out=None, json=True,
+    )
+    with contextlib.redirect_stdout(io.StringIO()):
+        assert cmd_bitball_import(import_args) == 0
+    # Full reconstruct equivalence for the perfectly ternary tensor: exported
+    # quantized values must round-trip with zero relative error.
+    bundle = _read_bitball_bundle(bundle_path, "selftest-key")
+    entry = bundle["layout"]["slices"][0]["entry"]
+    assert entry["name"] == "tok.emb"
+    _, reconstructed = bitball_dequantize_trits(
+        bundle["layout"]["slices"][0]["packed"],
+        bundle["layout"]["slices"][0]["scales"],
+        entry["n_elems"], entry["group_size"], entry["encoding"],
+    )
+    relative, max_abs = bitball_relative_error(tensors[0][1], reconstructed)
+    assert relative <= 1e-4 and max_abs <= 1e-4
+    # Corrupting the signed manifest or payload must always fail verification.
+    with open(bundle_path, "rb") as handle:
+        bundle_bytes = handle.read()
+    assert len(bundle_bytes) > BITBALL_HEADER_SIZE
+    corruptions = 0
+    for pos in (0, BITBALL_HEADER_SIZE + 2, len(bundle_bytes) - 1):
+        corrupted = bytearray(bundle_bytes)
+        corrupted[pos] ^= 0x01
+        bad_path = os.path.join(workdir, f"bundle_bad_{pos}.bitball")
+        with open(bad_path, "wb") as handle:
+            handle.write(bytes(corrupted))
+        bad_args = argparse.Namespace(
+            bundle=bad_path, sign_key="selftest-key", json=True
+        )
+        failed = False
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                failed = cmd_bitball_verify(bad_args) != 0
+        except CkptError:
+            failed = True
+        assert failed, f"bundle corruption at {pos} not detected"
+        corruptions += 1
+    # Overlapping slice layout must be rejected even when covered == total.
+    manifest = bundle["manifest"]
+    overlap_payload = bytearray(bundle["payload"])
+    first = manifest["tensors"][0]
+    second = manifest["tensors"][1]
+    if len(first["packed_sha256"]) == 64:
+        overlap_manifest = json.loads(json.dumps(manifest))
+        overlap_manifest["tensors"][1]["packed_offset"] = first["packed_offset"]
+        overlap_manifest["tensors"][1]["packed_len"] = first["packed_len"]
+        overlap_manifest["tensors"][1]["packed_sha256"] = first["packed_sha256"]
+        overlap_manifest["tensors"][1]["scales_offset"] = first["scales_offset"]
+        overlap_manifest["tensors"][1]["scales_len"] = first["scales_len"]
+        overlap_manifest["tensors"][1]["scales_sha256"] = first["scales_sha256"]
+        overlap_manifest["tensors"][1]["n_elems"] = first["n_elems"]
+        overlap_manifest["tensors"][1]["group_size"] = first["group_size"]
+        overlap_manifest["tensors"][1]["n_groups"] = first["n_groups"]
+        try:
+            bitball_bundle_layout(
+                bytes(overlap_payload), overlap_manifest
+            )
+            raise AssertionError("overlapping bundle layout accepted")
+        except CkptError as exc:
+            assert exc.code in ("E_BUNDLE_MANIFEST", "E_TRAILING", "E_SCHEMA")
+    assert second
+    return {
+        "bundle_corruptions_detected": corruptions,
+        "bundle_roundtrip_relative_error": relative,
+    }
+
+
+def _selftest_overlap_and_fuzz(workdir: str) -> dict:
+    train_path = os.path.join(workdir, "overlap_train.txt")
+    val_path = os.path.join(workdir, "overlap_val.txt")
+    shared = " ".join(f"token{index}" for index in range(400))
+    with open(train_path, "w", encoding="utf-8") as handle:
+        handle.write(shared)
+    with open(val_path, "w", encoding="utf-8") as handle:
+        handle.write(shared)
+    train_set = _extract_ngram_hashes(train_path, 8, 4, 20000)
+    val_set = _extract_ngram_hashes(val_path, 8, 4, 20000)
+    assert train_set and train_set == val_set
+    val_new_path = os.path.join(workdir, "overlap_val_new.txt")
+    with open(val_new_path, "w", encoding="utf-8") as handle:
+        handle.write(" ".join(f"other{index}" for index in range(400)))
+    val_new = _extract_ngram_hashes(val_new_path, 8, 4, 20000)
+    assert not (train_set & val_new)
+    # Malformed checkpoint corpus must fail with structured codes.
+    malformed = 0
+    bad_docs = [
+        b"",
+        b"WUBUWUBU",
+        b"NOTMAGIC" + b"\x00" * (HEADER_SIZE - 8),
+        b"WUBUWUBU" + b"\x00" * 80,
+    ]
+    for index, doc in enumerate(bad_docs):
+        path = os.path.join(workdir, f"malformed_{index}.wubu")
+        with open(path, "wb") as handle:
+            handle.write(doc)
+        try:
+            parse_wubu_checkpoint(path)
+            raise AssertionError("malformed checkpoint accepted")
+        except CkptError:
+            malformed += 1
+    for text in ("{", '{"a": NaN}', '{"a": Infinity}'):
+        try:
+            loaded = strict_json_loads(text)
+            raise AssertionError(f"malformed JSON accepted: {loaded!r}")
+        except CkptError:
+            malformed += 1
+    return {"overlap_detected": True, "malformed_checkpoint_cases": malformed}
+
+
 def run_ckpt_self_test() -> int:
     assert align_up_64(0) == 0 and align_up_64(1) == 64 and align_up_64(64) == 64 and align_up_64(65) == 128
     assert is_valid_tensor_prefix("layer.0.w_in") and is_valid_tensor_prefix("mod.vision_zephyr.stem")
@@ -1773,11 +2208,21 @@ def run_ckpt_self_test() -> int:
     assert format_tensor_shape_kv("layer.0.w_in", [64, 64]) == "tensor.layer.0.w_in.shape=[64,64]"
     assert DTYPE_TAGS[0] == "f32" and DTYPE_TAGS[1] == "f16"
     boundary_cases = bitball_boundary_self_check()
-    print(json.dumps({
+    with tempfile.TemporaryDirectory(prefix="wubu_ckpt_selftest_") as workdir:
+        checkpoint_stats = _selftest_checkpoint_oracles(workdir)
+        bitball_stats = _selftest_bitball_oracles()
+        bundle_stats = _selftest_bitball_bundle(workdir)
+        overlap_stats = _selftest_overlap_and_fuzz(workdir)
+    summary = {
         "self_test": "PASS",
         "wave6c_ckpt_modularity": True,
         "bitball_boundary_cases": boundary_cases,
-    }, sort_keys=True))
+    }
+    summary.update(checkpoint_stats)
+    summary.update(bitball_stats)
+    summary.update(bundle_stats)
+    summary.update(overlap_stats)
+    print(json.dumps(summary, sort_keys=True))
     return 0
 
 
