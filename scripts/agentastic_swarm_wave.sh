@@ -155,7 +155,7 @@ PREAMBLE
         echo "FAILED (rc=$rc)" > "$6"
       fi
     ' _ "$AGENTASTIC_BIN" "$wt_dir" "$out_file" "$full_prompt" "$log_file" "$status_file" \
-      >/dev/null 2>&1 </dev/null &
+      >/dev/null 2>&1 </dev/null 9>&- &
     worker_pid=$!
     echo "$worker_pid" > "$pid_file"
     echo "Launched Agentastic Swarm worker wave_id=$wave_id pid=$worker_pid branch=$branch wt=$wt_dir"
