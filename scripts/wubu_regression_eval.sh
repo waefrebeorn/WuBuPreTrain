@@ -636,5 +636,43 @@ fi
 rm -f /tmp/wubu_reg_p$$_gate_q.log /tmp/wubu_reg_p$$_gate_q_build.log
 
 
+# Gate S: Automated Devil's Advocacy Board + Community Sniff-Test & Anti-Fraud Suite
+# Catches boilerplate haystacks, silent fallbacks, stubbed CLI flags, tautological
+# tests, and missing sycophancy / meta-linguistic / procedural anti-overfit suites.
+GATE_S_DIR="/tmp/wubu_reg_p$$_gate_s"
+rm -rf "$GATE_S_DIR"
+mkdir -p "$GATE_S_DIR"
+if python3 scripts/wubu_sniff_tests.py --self-test >"$GATE_S_DIR/sniff.json" 2>&1 && \
+   python3 scripts/wubu_devils_advocate.py --self-test --audit-repo >"$GATE_S_DIR/board.json" 2>&1 && \
+   python3 - "$GATE_S_DIR/sniff.json" "$GATE_S_DIR/board.json" <<'PYEOF'
+import json, sys
+sniff = json.load(open(sys.argv[1]))
+board = json.load(open(sys.argv[2]))
+assert sniff.get("passed") is True, "sniff self-test failed"
+assert sniff.get("n_checks", 0) >= 18, "sniff self-test coverage too small"
+assert board.get("passed") is True, "devils advocate self-test failed"
+assert board.get("n_checks", 0) >= 5, "devils advocate self-test coverage too small"
+docket = json.load(open("research/devils_advocacy_docket.json"))
+assert docket.get("n_charges", 0) >= 10, "docket too small"
+assert sum(docket["verdict_counts"].values()) == docket["n_charges"]
+required = ("id", "category", "critic_charge", "evidence_path",
+            "defender_rebuttal", "rebuttal_numbers", "judge_verdict", "recommended_fix")
+for charge in docket["charges"]:
+    for field in required:
+        assert field in charge, "charge missing " + field
+    assert charge["judge_verdict"] in ("CONFIRMED_WEAKNESS", "REBUTTED_WITH_PROOF", "NEEDS_STRONGER_GATE")
+print("Gate S: sniff self-test %d/%d, board self-test %d/%d, docket %s charges %s" % (
+    sniff["n_passed"], sniff["n_checks"], board["n_passed"], board["n_checks"],
+    docket["n_charges"], json.dumps(docket["verdict_counts"], sort_keys=True)))
+PYEOF
+then
+  gate_pass "Gate S: Devil's Advocacy Board + sniff-test anti-fraud suite self-test and docket schema verified"
+else
+  cat "$GATE_S_DIR/sniff.json" "$GATE_S_DIR/board.json" >&2 2>/dev/null || true
+  gate_fail "Gate S: Devil's Advocacy Board or sniff-test anti-fraud suite failed"
+fi
+rm -rf "$GATE_S_DIR"
+
+
 echo "=== Regression Eval Summary: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]
