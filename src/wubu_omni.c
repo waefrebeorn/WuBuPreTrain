@@ -47,6 +47,22 @@ static double omni_clampd(double x, double lo, double hi)
     return x < lo ? lo : (x > hi ? hi : x);
 }
 
+static bool omni_floats_finite(const float *v, size_t n)
+{
+    if (!v && n > 0u) return false;
+    for (size_t i = 0u; i < n; i++) {
+        if (!isfinite(v[i])) return false;
+    }
+    return true;
+}
+
+static float omni_sanitize_finite(float x, float fallback)
+{
+    return isfinite(x) ? x : fallback;
+}
+
+static double spin_radius_safely(const float *x, uint32_t d);
+
 /* ═══════════════════════════════════════════════════════════════════════════
  * 1. Reserved Omni Control Tokens (OMNI-001)
  * ═══════════════════════════════════════════════════════════════════════════ */
@@ -136,9 +152,16 @@ void wubu_omni_stream_free(WuBuOmniStream *s)
 
 static int omni_stream_ensure_tok(WuBuOmniStream *s, size_t need)
 {
+    if (!s || need == 0u) return need == 0u ? 0 : -1;
+    if (need > SIZE_MAX - s->len) return -1;
     if (s->len + need <= s->cap) return 0;
-    size_t ncap = s->cap ? s->cap * 2u : 64u;
-    while (ncap < s->len + need) ncap *= 2u;
+    size_t want = s->len + need;
+    size_t ncap = s->cap ? s->cap : 64u;
+    while (ncap < want) {
+        if (ncap > SIZE_MAX / 2u) { ncap = want; break; }
+        ncap *= 2u;
+    }
+    if (ncap > SIZE_MAX / sizeof(WuBuOmniToken)) return -1;
     WuBuOmniToken *nt = (WuBuOmniToken *)realloc(s->tokens, ncap * sizeof(WuBuOmniToken));
     if (!nt) return -1;
     s->tokens = nt;
@@ -148,9 +171,16 @@ static int omni_stream_ensure_tok(WuBuOmniStream *s, size_t need)
 
 static int omni_stream_ensure_arena(WuBuOmniStream *s, size_t need)
 {
+    if (!s || need == 0u) return need == 0u ? 0 : -1;
+    if (need > SIZE_MAX - s->arena_len) return -1;
     if (s->arena_len + need <= s->arena_cap) return 0;
-    size_t ncap = s->arena_cap ? s->arena_cap * 2u : 1024u;
-    while (ncap < s->arena_len + need) ncap *= 2u;
+    size_t want = s->arena_len + need;
+    size_t ncap = s->arena_cap ? s->arena_cap : 1024u;
+    while (ncap < want) {
+        if (ncap > SIZE_MAX / 2u) { ncap = want; break; }
+        ncap *= 2u;
+    }
+    if (ncap > SIZE_MAX / sizeof(float)) return -1;
     float *na = (float *)malloc(ncap * sizeof(float));
     if (!na) return -1;
     if (s->arena && s->arena_len > 0u) {
@@ -211,17 +241,26 @@ int wubu_omni_stream_push_continuous(WuBuOmniStream *s, WuBuModalityId mod,
 int wubu_omni_pack_streams(const WuBuOmniStream *inputs, size_t n_inputs,
                            size_t max_tokens, WuBuOmniStream *packed_out)
 {
-    if (!inputs || !packed_out || max_tokens == 0u) return -1;
+    if (!packed_out || max_tokens == 0u || (n_inputs > 0u && !inputs)) return -1;
     wubu_omni_stream_reset(packed_out);
     int packed_items = 0;
     uint32_t next_span_base = 0u;
     for (size_t i = 0; i < n_inputs; i++) {
         const WuBuOmniStream *in = &inputs[i];
-        if (packed_out->len + in->len > max_tokens) continue;
+        if (in->len == 0u) continue;
+        if (!in->tokens) return -1;
+        if (in->len > max_tokens || in->len > max_tokens - packed_out->len) continue;
         uint32_t max_span_seen = 0u;
         for (size_t j = 0; j < in->len; j++) {
             const WuBuOmniToken *tk = &in->tokens[j];
             if (tk->span_id > max_span_seen) max_span_seen = tk->span_id;
+            if ((unsigned)tk->modality >= WUBU_MOD_COUNT) return -1;
+            if (tk->continuous != NULL) {
+                if (tk->continuous_dim == 0u) return -1;
+            } else if (tk->continuous_dim > 0u) {
+                return -1;
+            }
+            if (next_span_base > UINT32_MAX - tk->span_id) return -1;
             uint32_t mapped_span = next_span_base + tk->span_id;
             int rc;
             if (tk->continuous && tk->continuous_dim > 0u) {
@@ -235,6 +274,7 @@ int wubu_omni_pack_streams(const WuBuOmniStream *inputs, size_t n_inputs,
             }
             if (rc != 0) return -1;
         }
+        if (max_span_seen >= UINT32_MAX - next_span_base) return -1;
         next_span_base += max_span_seen + 1u;
         packed_items++;
     }
@@ -324,23 +364,33 @@ static void tmrope_resolve_pairs(const WuBuOmniTMRoPECfg *cfg, uint32_t head_dim
     *px = base + (rem >= 1u ? 1u : 0u);
 }
 
+static double tmrope_safe_scale(double s)
+{
+    if (!isfinite(s)) return 1.0;
+    const double lim = 1e12;
+    return omni_clampd(s, -lim, lim);
+}
+
 static void tmrope_rotate_pairs(const float *in, float *out,
                                 uint32_t pair_start, uint32_t n_pairs,
                                 double pos, double theta_base, double sign)
 {
     if (n_pairs == 0u) return;
+    if (!isfinite(pos)) pos = 0.0;
     double denom_scale = (n_pairs > 1u) ? (double)n_pairs : 1.0;
     for (uint32_t p = 0; p < n_pairs; p++) {
         double freq = pow(theta_base, -(double)p / denom_scale);
         double ang  = sign * pos * freq;
-        double c    = cos(ang);
-        double s    = sin(ang);
+        double c    = isfinite(ang) ? cos(ang) : 1.0;
+        double s    = isfinite(ang) ? sin(ang) : 0.0;
         uint32_t i0 = 2u * (pair_start + p);
         uint32_t i1 = i0 + 1u;
-        double a = (double)in[i0];
-        double b = (double)in[i1];
-        out[i0] = (float)(a * c - b * s);
-        out[i1] = (float)(a * s + b * c);
+        double a = (double)omni_sanitize_finite(in[i0], 0.0f);
+        double b = (double)omni_sanitize_finite(in[i1], 0.0f);
+        float r0 = (float)(a * c - b * s);
+        float r1 = (float)(a * s + b * c);
+        out[i0] = isfinite(r0) ? r0 : 0.0f;
+        out[i1] = isfinite(r1) ? r1 : 0.0f;
     }
 }
 
@@ -351,12 +401,18 @@ void wubu_omni_tmrope_apply(const WuBuOmniTMRoPECfg *cfg,
 {
     if (!cfg || !coord || !in || !out || head_dim == 0u) return;
     if (in != out) memcpy(out, in, (size_t)head_dim * sizeof(float));
+    for (uint32_t i = 0u; i < head_dim; i++)
+        if (!isfinite(out[i])) out[i] = 0.0f;
     uint32_t pt = 0u, py = 0u, px = 0u;
     tmrope_resolve_pairs(cfg, head_dim, &pt, &py, &px);
-    double tb = cfg->theta_base > 1.0 ? cfg->theta_base : 10000.0;
-    tmrope_rotate_pairs(in, out, 0u,      pt, (double)coord->t * cfg->scale_t, tb, 1.0);
-    tmrope_rotate_pairs(in, out, pt,      py, (double)coord->y * cfg->scale_y, tb, 1.0);
-    tmrope_rotate_pairs(in, out, pt + py, px, (double)coord->x * cfg->scale_x, tb, 1.0);
+    double tb = (isfinite(cfg->theta_base) && cfg->theta_base > 1.0)
+                    ? cfg->theta_base : 10000.0;
+    double st = tmrope_safe_scale(cfg->scale_t);
+    double sy = tmrope_safe_scale(cfg->scale_y);
+    double sx = tmrope_safe_scale(cfg->scale_x);
+    tmrope_rotate_pairs(in, out, 0u,      pt, (double)coord->t * st, tb, 1.0);
+    tmrope_rotate_pairs(in, out, pt,      py, (double)coord->y * sy, tb, 1.0);
+    tmrope_rotate_pairs(in, out, pt + py, px, (double)coord->x * sx, tb, 1.0);
 }
 
 void wubu_omni_tmrope_backward(const WuBuOmniTMRoPECfg *cfg,
@@ -366,13 +422,21 @@ void wubu_omni_tmrope_backward(const WuBuOmniTMRoPECfg *cfg,
 {
     if (!cfg || !coord || !d_out || !d_in || head_dim == 0u) return;
     if (d_out != d_in) memcpy(d_in, d_out, (size_t)head_dim * sizeof(float));
+    for (uint32_t i = 0u; i < head_dim; i++)
+        if (!isfinite(d_in[i])) d_in[i] = 0.0f;
     uint32_t pt = 0u, py = 0u, px = 0u;
     tmrope_resolve_pairs(cfg, head_dim, &pt, &py, &px);
-    double tb = cfg->theta_base > 1.0 ? cfg->theta_base : 10000.0;
+    double tb = (isfinite(cfg->theta_base) && cfg->theta_base > 1.0)
+                    ? cfg->theta_base : 10000.0;
+    double st = tmrope_safe_scale(cfg->scale_t);
+    double sy = tmrope_safe_scale(cfg->scale_y);
+    double sx = tmrope_safe_scale(cfg->scale_x);
     /* Transpose of orthogonal rotation R(theta) is R(-theta) */
-    tmrope_rotate_pairs(d_out, d_in, 0u,      pt, (double)coord->t * cfg->scale_t, tb, -1.0);
-    tmrope_rotate_pairs(d_out, d_in, pt,      py, (double)coord->y * cfg->scale_y, tb, -1.0);
-    tmrope_rotate_pairs(d_out, d_in, pt + py, px, (double)coord->x * cfg->scale_x, tb, -1.0);
+    tmrope_rotate_pairs(d_out, d_in, 0u,      pt, (double)coord->t * st, tb, -1.0);
+    tmrope_rotate_pairs(d_out, d_in, pt,      py, (double)coord->y * sy, tb, -1.0);
+    tmrope_rotate_pairs(d_out, d_in, pt + py, px, (double)coord->x * sx, tb, -1.0);
+    for (uint32_t i = 0u; i < head_dim; i++)
+        if (!isfinite(d_in[i])) d_in[i] = 0.0f;
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -392,13 +456,43 @@ void wubu_omni_patch_default_cfg(WuBuOmniPatchCfg *cfg)
 void wubu_omni_align_dims(uint32_t H, uint32_t W, uint32_t align_multiple,
                           uint32_t *out_H, uint32_t *out_W)
 {
-    uint32_t a = align_multiple > 0u ? align_multiple : 16u;
-    uint32_t ah = ((H + a / 2u) / a) * a;
-    uint32_t aw = ((W + a / 2u) / a) * a;
+    uint64_t a = align_multiple > 0u ? (uint64_t)align_multiple : 16u;
+    uint64_t ah = (((uint64_t)H + a / 2u) / a) * a;
+    uint64_t aw = (((uint64_t)W + a / 2u) / a) * a;
     if (ah < a) ah = a;
     if (aw < a) aw = a;
-    if (out_H) *out_H = ah;
-    if (out_W) *out_W = aw;
+    if (ah > UINT32_MAX) ah = UINT32_MAX;
+    if (aw > UINT32_MAX) aw = UINT32_MAX;
+    if (out_H) *out_H = (uint32_t)ah;
+    if (out_W) *out_W = (uint32_t)aw;
+}
+
+static void omni_rgb_sample_bilinear(const uint8_t *rgb, uint32_t H, uint32_t W,
+                                     double fy, double fx, float out3[3])
+{
+    if (H == 0u || W == 0u) {
+        out3[0] = out3[1] = out3[2] = 0.0f;
+        return;
+    }
+    if (fy < 0.0) fy = 0.0;
+    if (fx < 0.0) fx = 0.0;
+    if (fy > (double)(H - 1u)) fy = (double)(H - 1u);
+    if (fx > (double)(W - 1u)) fx = (double)(W - 1u);
+    uint32_t y0 = (uint32_t)fy;
+    uint32_t x0 = (uint32_t)fx;
+    uint32_t y1 = (y0 + 1u < H) ? (y0 + 1u) : y0;
+    uint32_t x1 = (x0 + 1u < W) ? (x0 + 1u) : x0;
+    double wy = fy - (double)y0;
+    double wx = fx - (double)x0;
+    const uint8_t *p00 = rgb + ((size_t)y0 * W + x0) * 3u;
+    const uint8_t *p01 = rgb + ((size_t)y0 * W + x1) * 3u;
+    const uint8_t *p10 = rgb + ((size_t)y1 * W + x0) * 3u;
+    const uint8_t *p11 = rgb + ((size_t)y1 * W + x1) * 3u;
+    for (uint32_t ch = 0u; ch < 3u; ch++) {
+        double top = (1.0 - wx) * (double)p00[ch] + wx * (double)p01[ch];
+        double bot = (1.0 - wx) * (double)p10[ch] + wx * (double)p11[ch];
+        out3[ch] = (float)(((1.0 - wy) * top + wy * bot) * (1.0 / 255.0));
+    }
 }
 
 int wubu_omni_patchify_rgb(const WuBuOmniPatchCfg *cfg,
@@ -407,15 +501,25 @@ int wubu_omni_patchify_rgb(const WuBuOmniPatchCfg *cfg,
                            uint32_t item_id, int32_t time_index,
                            WuBuOmniStream *stream_out)
 {
-    if (!cfg || !rgb || !stream_out || H == 0u || W == 0u) return -1;
+    if (!cfg || !rgb || !stream_out || H == 0u || W == 0u ||
+        (unsigned)mod >= WUBU_MOD_COUNT) return -1;
+    if ((uint64_t)H * (uint64_t)W > (64ull * 1024ull * 1024ull)) return -1;
     uint32_t ps = cfg->patch_size > 0u ? cfg->patch_size : 16u;
+    if (ps > (1u << 14)) return -1;
+    uint64_t pdim64 = 3ull * (uint64_t)ps * (uint64_t)ps;
+    if (pdim64 == 0ull || pdim64 > (4ull * 1024ull * 1024ull)) return -1;
+    uint32_t pdim = (uint32_t)pdim64;
+
     uint32_t ah = 0u, aw = 0u;
     wubu_omni_align_dims(H, W, cfg->align_multiple ? cfg->align_multiple : ps, &ah, &aw);
-    uint32_t ny = ah / ps;
-    uint32_t nx = aw / ps;
+    uint32_t ny = (ah + ps - 1u) / ps;
+    uint32_t nx = (aw + ps - 1u) / ps;
     if (ny == 0u) ny = 1u;
     if (nx == 0u) nx = 1u;
-    uint32_t pdim = 3u * ps * ps;
+    uint64_t source_h = (uint64_t)ny * (uint64_t)ps;
+    uint64_t source_w = (uint64_t)nx * (uint64_t)ps;
+    if (source_h > UINT32_MAX || source_w > UINT32_MAX) return -1;
+
     float *pbuf = (float *)malloc((size_t)pdim * sizeof(float));
     if (!pbuf) return -1;
 
@@ -426,16 +530,16 @@ int wubu_omni_patchify_rgb(const WuBuOmniPatchCfg *cfg,
                 break;
             size_t idx = 0u;
             for (uint32_t dy = 0; dy < ps; dy++) {
-                /* Nearest-aligned coordinate mapping into source (H, W) */
-                uint32_t sy = (uint32_t)(((uint64_t)(py * ps + dy) * H) / ah);
-                if (sy >= H) sy = H - 1u;
+                double oy = (double)((uint64_t)py * ps + dy) + 0.5;
+                double fy = oy * (double)H / (double)source_h - 0.5;
                 for (uint32_t dx = 0; dx < ps; dx++) {
-                    uint32_t sx = (uint32_t)(((uint64_t)(px * ps + dx) * W) / aw);
-                    if (sx >= W) sx = W - 1u;
-                    const uint8_t *p = rgb + ((size_t)sy * W + sx) * 3u;
-                    pbuf[idx++] = (float)p[0] * (1.0f / 255.0f);
-                    pbuf[idx++] = (float)p[1] * (1.0f / 255.0f);
-                    pbuf[idx++] = (float)p[2] * (1.0f / 255.0f);
+                    double ox = (double)((uint64_t)px * ps + dx) + 0.5;
+                    double fx = ox * (double)W / (double)source_w - 0.5;
+                    float sample[3];
+                    omni_rgb_sample_bilinear(rgb, H, W, fy, fx, sample);
+                    pbuf[idx++] = sample[0];
+                    pbuf[idx++] = sample[1];
+                    pbuf[idx++] = sample[2];
                 }
             }
             WuBuOmniCoord coord = { time_index, (int32_t)py, (int32_t)px };
@@ -485,6 +589,17 @@ void wubu_vision_zephyr_stem_free(WuBuVisionZephyrStem *stem)
     memset(stem, 0, sizeof(*stem));
 }
 
+static int vision_zephyr_stem_valid(const WuBuVisionZephyrStem *stem)
+{
+    if (!stem || stem->patch_size == 0u || stem->unshuffle_r == 0u ||
+        stem->d_model == 0u || stem->stem_in_dim == 0u ||
+        !stem->w_proj || !stem->b_proj) return 0;
+    if ((stem->patch_size % stem->unshuffle_r) != 0u) return 0;
+    if ((uint64_t)3u * stem->unshuffle_r * stem->unshuffle_r != stem->stem_in_dim)
+        return 0;
+    return 1;
+}
+
 /* Compute 2x2 (r x r) pixel-unshuffle pooled feature u[3*r*r] from patch[ps*ps*3] */
 static void vision_zephyr_unshuffle_pool(const WuBuVisionZephyrStem *stem,
                                          const float *patch, float *u)
@@ -495,6 +610,7 @@ static void vision_zephyr_unshuffle_pool(const WuBuVisionZephyrStem *stem,
     const uint32_t nx = ps / r;
     const float inv_n = 1.0f / (float)(ny * nx);
     memset(u, 0, (size_t)stem->stem_in_dim * sizeof(float));
+    if (ny == 0u || nx == 0u) return;
     for (uint32_t cy = 0; cy < ny; cy++) {
         for (uint32_t cx = 0; cx < nx; cx++) {
             for (uint32_t sy = 0; sy < r; sy++) {
@@ -503,20 +619,23 @@ static void vision_zephyr_unshuffle_pool(const WuBuVisionZephyrStem *stem,
                     uint32_t x = cx * r + sx;
                     const float *px = patch + ((size_t)y * ps + x) * 3u;
                     size_t ubase = ((size_t)sy * r + sx) * 3u;
-                    u[ubase + 0u] += px[0];
-                    u[ubase + 1u] += px[1];
-                    u[ubase + 2u] += px[2];
+                    u[ubase + 0u] += omni_sanitize_finite(px[0], 0.0f);
+                    u[ubase + 1u] += omni_sanitize_finite(px[1], 0.0f);
+                    u[ubase + 2u] += omni_sanitize_finite(px[2], 0.0f);
                 }
             }
         }
     }
-    for (uint32_t k = 0; k < stem->stem_in_dim; k++) u[k] *= inv_n;
+    for (uint32_t k = 0; k < stem->stem_in_dim; k++) {
+        u[k] *= inv_n;
+        if (!isfinite(u[k])) u[k] = 0.0f;
+    }
 }
 
 void wubu_vision_zephyr_stem_forward(const WuBuVisionZephyrStem *stem,
                                      const float *patch, float *out)
 {
-    if (!stem || !patch || !out) return;
+    if (!vision_zephyr_stem_valid(stem) || !patch || !out) return;
     float *u = (float *)malloc((size_t)stem->stem_in_dim * sizeof(float));
     if (!u) return;
     vision_zephyr_unshuffle_pool(stem, patch, u);
@@ -525,7 +644,7 @@ void wubu_vision_zephyr_stem_forward(const WuBuVisionZephyrStem *stem,
         double acc = (double)stem->b_proj[d];
         for (uint32_t k = 0; k < stem->stem_in_dim; k++)
             acc += (double)wrow[k] * (double)u[k];
-        out[d] = (float)acc;
+        out[d] = isfinite(acc) ? (float)acc : 0.0f;
     }
     free(u);
 }
@@ -535,14 +654,14 @@ void wubu_vision_zephyr_stem_backward(const WuBuVisionZephyrStem *stem,
                                       float *d_patch,
                                       double *d_w_proj, double *d_b_proj)
 {
-    if (!stem || !patch || !d_out) return;
+    if (!vision_zephyr_stem_valid(stem) || !patch || !d_out) return;
     float *u   = (float *)malloc((size_t)stem->stem_in_dim * sizeof(float));
     double *du = (double *)calloc((size_t)stem->stem_in_dim, sizeof(double));
     if (!u || !du) { free(u); free(du); return; }
     vision_zephyr_unshuffle_pool(stem, patch, u);
 
     for (uint32_t d = 0; d < stem->d_model; d++) {
-        double g = (double)d_out[d];
+        double g = (double)omni_sanitize_finite(d_out[d], 0.0f);
         if (d_b_proj) d_b_proj[d] += g;
         const float *wrow = stem->w_proj + (size_t)d * stem->stem_in_dim;
         double *dwrow = d_w_proj ? (d_w_proj + (size_t)d * stem->stem_in_dim) : NULL;
@@ -557,7 +676,7 @@ void wubu_vision_zephyr_stem_backward(const WuBuVisionZephyrStem *stem,
         const uint32_t r  = stem->unshuffle_r;
         const uint32_t ny = ps / r;
         const uint32_t nx = ps / r;
-        const double inv_n = 1.0 / (double)(ny * nx);
+        const double inv_n = (ny && nx) ? 1.0 / (double)(ny * nx) : 0.0;
         for (uint32_t cy = 0; cy < ny; cy++) {
             for (uint32_t cx = 0; cx < nx; cx++) {
                 for (uint32_t sy = 0; sy < r; sy++) {
@@ -566,9 +685,10 @@ void wubu_vision_zephyr_stem_backward(const WuBuVisionZephyrStem *stem,
                         uint32_t x = cx * r + sx;
                         float *dp = d_patch + ((size_t)y * ps + x) * 3u;
                         size_t ubase = ((size_t)sy * r + sx) * 3u;
-                        dp[0] = (float)(du[ubase + 0u] * inv_n);
-                        dp[1] = (float)(du[ubase + 1u] * inv_n);
-                        dp[2] = (float)(du[ubase + 2u] * inv_n);
+                        for (uint32_t ch = 0u; ch < 3u; ch++) {
+                            double g = du[ubase + ch] * inv_n;
+                            dp[ch] = isfinite(g) ? (float)g : 0.0f;
+                        }
                     }
                 }
             }
@@ -746,10 +866,55 @@ void wubu_zephyr_microtile_cfg(WuBuZephyrCfg *cfg, uint32_t sample_rate,
     cfg->db_span       = WUBU_ZEPHYR_DB_SPAN;
 }
 
-/* Pure-C11 radix-2 Cooley-Tukey FFT */
+/* Scalar O(n^2) DFT fallback for non-power-of-two transforms. */
+static void zephyr_fft_dft_fallback(float *re, float *im, uint32_t n, int inverse)
+{
+    double *out_r = (double *)calloc(n, sizeof(double));
+    double *out_i = (double *)calloc(n, sizeof(double));
+    if (!out_r || !out_i) {
+        free(out_r); free(out_i);
+        /* In-place deterministic fallback: zero so no NaN/Inf can leak. */
+        for (uint32_t i = 0u; i < n; i++) { re[i] = 0.0f; im[i] = 0.0f; }
+        return;
+    }
+    const double sign = inverse ? 1.0 : -1.0;
+    const double scale = inverse ? (1.0 / (double)n) : 1.0;
+    const double two_pi = 2.0 * (double)WUBU_OMNI_PI;
+    for (uint32_t k = 0u; k < n; k++) {
+        double acc_r = 0.0, acc_i = 0.0;
+        for (uint32_t j = 0u; j < n; j++) {
+            double ang = sign * two_pi * (double)((uint64_t)k * (uint64_t)j % n) / (double)n;
+            double c = cos(ang);
+            double s = sin(ang);
+            double xr = omni_sanitize_finite(re[j], 0.0f);
+            double xi = omni_sanitize_finite(im[j], 0.0f);
+            acc_r += xr * c - xi * s;
+            acc_i += xr * s + xi * c;
+        }
+        out_r[k] = acc_r * scale;
+        out_i[k] = acc_i * scale;
+    }
+    for (uint32_t k = 0u; k < n; k++) {
+        re[k] = isfinite(out_r[k]) ? (float)out_r[k] : 0.0f;
+        im[k] = isfinite(out_i[k]) ? (float)out_i[k] : 0.0f;
+    }
+    free(out_r);
+    free(out_i);
+}
+
+/* Pure-C11 radix-2 Cooley-Tukey FFT with explicit non-power-of-two fallback. */
 void wubu_zephyr_fft(float *re, float *im, uint32_t n, int inverse)
 {
-    if (!re || !im || n < 2u || (n & (n - 1u)) != 0u) return;
+    if (!re || !im || n == 0u) return;
+    for (uint32_t i = 0u; i < n; i++) {
+        re[i] = omni_sanitize_finite(re[i], 0.0f);
+        im[i] = omni_sanitize_finite(im[i], 0.0f);
+    }
+    if (n == 1u) return;
+    if ((n & (n - 1u)) != 0u) {
+        zephyr_fft_dft_fallback(re, im, n, inverse);
+        return;
+    }
     for (uint32_t i = 1u, j = 0u; i < n; i++) {
         uint32_t bit = n >> 1u;
         for (; j & bit; bit >>= 1u) j ^= bit;
@@ -761,7 +926,7 @@ void wubu_zephyr_fft(float *re, float *im, uint32_t n, int inverse)
     }
     double sign = inverse ? 1.0 : -1.0;
     for (uint32_t len = 2u; len <= n; len <<= 1u) {
-        double ang = sign * 2.0 * WUBU_OMNI_PI / (double)len;
+        double ang = sign * 2.0 * (double)WUBU_OMNI_PI / (double)len;
         double wlen_r = cos(ang);
         double wlen_i = sin(ang);
         uint32_t half = len >> 1u;
@@ -783,6 +948,7 @@ void wubu_zephyr_fft(float *re, float *im, uint32_t n, int inverse)
                 wr = nwr;
             }
         }
+        if (len == n) break;
     }
     if (inverse) {
         float inv_n = 1.0f / (float)n;
@@ -790,6 +956,10 @@ void wubu_zephyr_fft(float *re, float *im, uint32_t n, int inverse)
             re[i] *= inv_n;
             im[i] *= inv_n;
         }
+    }
+    for (uint32_t i = 0u; i < n; i++) {
+        if (!isfinite(re[i])) re[i] = 0.0f;
+        if (!isfinite(im[i])) im[i] = 0.0f;
     }
 }
 
@@ -901,6 +1071,7 @@ static uint32_t zephyr_hdr_block_w(uint32_t res)
 static void zephyr_write_header_and_peak(const WuBuZephyrCfg *cfg, float peak_amp,
                                          uint8_t *rgb)
 {
+    if (!isfinite(peak_amp)) peak_amp = 0.0f;
     const uint32_t res = cfg->res;
     const uint32_t hdr_h = cfg->header_h < res ? cfg->header_h : 0u;
     const uint32_t pb_w  = cfg->peak_bar_w < res ? cfg->peak_bar_w : 0u;
@@ -1004,15 +1175,27 @@ int wubu_zephyr_read_header(const uint8_t *rgb, uint32_t res,
     return 0;
 }
 
+static int zephyr_cfg_valid(const WuBuZephyrCfg *cfg)
+{
+    if (!cfg) return 0;
+    if (cfg->sample_rate == 0u) return 0;
+    if (!isfinite(cfg->duration_secs) || !(cfg->duration_secs > 0.0f)) return 0;
+    if (cfg->res < 64u || (cfg->res % 16u) != 0u || cfg->res > 4096u) return 0;
+    if (cfg->n_fft < 256u || cfg->n_fft > (1u << 20) ||
+        (cfg->n_fft & (cfg->n_fft - 1u)) != 0u) return 0;
+    if (cfg->header_h >= cfg->res || cfg->chroma_h >= cfg->res ||
+        cfg->peak_bar_w >= cfg->res) return 0;
+    if ((uint64_t)cfg->header_h + cfg->chroma_h + 18ull > cfg->res) return 0;
+    if (!isfinite(cfg->db_span)) return 0;
+    return 1;
+}
+
 int wubu_zephyr_encode_rgb(const WuBuZephyrCfg *cfg,
                            const float *samples, size_t n_samples,
                            uint8_t *rgb_out)
 {
-    if (!cfg || !samples || !rgb_out) return -1;
-    if (cfg->res < 64u || (cfg->res % 16u) != 0u) return -1;
-    if (cfg->n_fft < 256u || (cfg->n_fft & (cfg->n_fft - 1u)) != 0u) return -1;
-    if (cfg->header_h + cfg->chroma_h + 18u > cfg->res) return -1;
-    if (cfg->peak_bar_w >= cfg->res) return -1;
+    if (!zephyr_cfg_valid(cfg) || !rgb_out) return -1;
+    if (n_samples > 0u && !samples) return -1;
 
     const uint32_t res       = cfg->res;
     const uint32_t n_fft     = cfg->n_fft;
@@ -1022,8 +1205,13 @@ int wubu_zephyr_encode_rgb(const WuBuZephyrCfg *cfg,
     const uint32_t spec_w    = res - cfg->peak_bar_w;
     const size_t   tile_bytes = (size_t)res * (size_t)res * 3u;
     const size_t   active_bytes = (size_t)zone_h * (size_t)spec_w * 3u;
+    if (active_bytes == 0u || tile_bytes / 3u != (size_t)res * (size_t)res)
+        return -1;
 
-    size_t target_len = (size_t)floorf((float)cfg->sample_rate * cfg->duration_secs + 0.5f);
+    double exact_len = (double)cfg->sample_rate * (double)cfg->duration_secs;
+    if (!isfinite(exact_len) || exact_len <= 0.0) return -1;
+    if (exact_len > (double)UINT32_MAX) return -1;
+    size_t target_len = (size_t)floor(exact_len + 0.5);
     if (target_len < n_fft) target_len = n_fft;
     const uint32_t hop = n_fft / 2u; /* Hann 50% overlap */
     uint64_t frames64 = ((uint64_t)target_len + (uint64_t)hop + (uint64_t)hop - 1u) /
@@ -1032,6 +1220,7 @@ int wubu_zephyr_encode_rgb(const WuBuZephyrCfg *cfg,
     const uint32_t frames = (uint32_t)frames64;
 
     if (active_bytes <= ZEPHYR_STREAM_HDR_BYTES + (size_t)frames * 4u) return -1;
+    if ((uint64_t)bins * (uint64_t)frames > 64ull * 1024ull * 1024ull) return -1;
 
     float *pcm   = (float *)calloc(target_len, sizeof(float));
     float *win   = (float *)malloc((size_t)n_fft * sizeof(float));
@@ -1048,7 +1237,7 @@ int wubu_zephyr_encode_rgb(const WuBuZephyrCfg *cfg,
     }
 
     size_t copy_n = n_samples < target_len ? n_samples : target_len;
-    memcpy(pcm, samples, copy_n * sizeof(float));
+    if (copy_n > 0u) memcpy(pcm, samples, copy_n * sizeof(float));
 
     float peak = 0.0f;
     for (size_t i = 0; i < target_len; i++) {
@@ -1173,7 +1362,7 @@ int wubu_zephyr_decode_rgb(const WuBuZephyrCfg *cfg,
                            size_t *out_written)
 {
     if (out_written) *out_written = 0u;
-    if (!cfg || !rgb || !samples_out || n_out == 0u) return -1;
+    if (!zephyr_cfg_valid(cfg) || !rgb || !samples_out || n_out == 0u) return -1;
 
     WuBuZephyrCfg p = *cfg;
     WuBuZephyrHeader hdr;
@@ -1183,6 +1372,7 @@ int wubu_zephyr_decode_rgb(const WuBuZephyrCfg *cfg,
         if (hdr.n_fft >= 256u && (hdr.n_fft & (hdr.n_fft - 1u)) == 0u)
             p.n_fft = hdr.n_fft;
     }
+    if (!zephyr_cfg_valid(&p)) return -1;
 
     const uint32_t res = p.res;
     const uint32_t n_fft = p.n_fft;
@@ -1215,9 +1405,10 @@ int wubu_zephyr_decode_rgb(const WuBuZephyrCfg *cfg,
     if (frames == 0u || frames > 0x100000u) goto done;
     if (mag_bits < 1u || mag_bits > 15u) goto done;
     if (phase_bits < 1u || phase_bits > 12u) goto done;
-    if (!(peak > 0.0f) || !isfinite(peak)) goto done;
+    if (!(peak >= 0.0f) || !isfinite(peak)) goto done;
     size_t fixed = ZEPHYR_STREAM_HDR_BYTES + (size_t)frames * 4u;
     if (fixed >= active_bytes) goto done;
+    if ((uint64_t)bins * (uint64_t)frames > 64ull * 1024ull * 1024ull) goto done;
 
     size_t target_len_s = (size_t)target_len;
     float *win = (float *)malloc((size_t)n_fft * sizeof(float));
@@ -1272,10 +1463,14 @@ int wubu_zephyr_decode_rgb(const WuBuZephyrCfg *cfg,
     }
 
     for (size_t i = 0u; i < target_len_s; i++) {
-        if (env[i] > 1e-10f) pcm[i] /= env[i];
+        if (env[i] > 1e-10f && isfinite(env[i])) pcm[i] /= env[i];
+        if (!isfinite(pcm[i])) pcm[i] = 0.0f;
     }
     size_t write_n = n_out < target_len_s ? n_out : target_len_s;
-    for (size_t i = 0u; i < write_n; i++) samples_out[i] = pcm[i] * peak;
+    for (size_t i = 0u; i < write_n; i++) {
+        float outv = pcm[i] * peak;
+        samples_out[i] = isfinite(outv) ? outv : 0.0f;
+    }
     if (out_written) *out_written = write_n;
 
     free(win); free(re); free(im); free(pcm); free(env);
@@ -1919,38 +2114,50 @@ int wubu_omni_rgb_to_poincare(const WuBuVisionZephyrStem *stem,
                               float *x_parent_out,
                               WuBuOmniOperatingPoint *op_out)
 {
-    if (!stem || !mcfg || !rgb_in || !x_parent_out || n_items == 0u ||
-        (unsigned)mod >= WUBU_MOD_COUNT) return -1;
+    if (!vision_zephyr_stem_valid(stem) || !mcfg || !rgb_in || !x_parent_out ||
+        n_items == 0u || (unsigned)mod >= WUBU_MOD_COUNT) return -1;
+    if (!isfinite(mcfg->c_min) || !isfinite(mcfg->c_max) ||
+        !(mcfg->c_min > 0.0) || mcfg->c_max < mcfg->c_min ||
+        !isfinite(mcfg->c_mod[mod]) || !isfinite(mcfg->c_parent) ||
+        !isfinite(mcfg->c_level[WUBU_OMNI_LEVEL_PIXEL])) return -1;
     const uint32_t D = stem->d_model;
+    if ((uint64_t)3u * stem->patch_size * stem->patch_size > UINT32_MAX) return -1;
     const uint32_t patch_floats = 3u * stem->patch_size * stem->patch_size;
     if (item_floats != 3u && item_floats != patch_floats) return -1;
+    if (item_floats == 0u || n_items > SIZE_MAX / (size_t)item_floats) return -1;
 
     float *tang = (float *)malloc((size_t)D * sizeof(float));
     float *xsub = (float *)malloc((size_t)D * sizeof(float));
-    float *tile_patch = (item_floats == 3u)
-                            ? (float *)malloc((size_t)patch_floats * sizeof(float))
-                            : NULL;
-    if (!tang || !xsub || (item_floats == 3u && !tile_patch)) {
-        free(tang); free(xsub); free(tile_patch);
+    float *san = (float *)malloc((size_t)patch_floats * sizeof(float));
+    if (!tang || !xsub || !san) {
+        free(tang); free(xsub); free(san);
         return -1;
     }
 
     for (size_t i = 0u; i < n_items; i++) {
         const float *src = rgb_in + i * (size_t)item_floats;
         if (item_floats == 3u) {
+            float r = omni_clampf(omni_sanitize_finite(src[0], 0.0f), -1e6f, 1e6f);
+            float g = omni_clampf(omni_sanitize_finite(src[1], 0.0f), -1e6f, 1e6f);
+            float b = omni_clampf(omni_sanitize_finite(src[2], 0.0f), -1e6f, 1e6f);
             /* Broadcast single RGB pixel (e.g. Text-as-RGB Pixel triplet) across
              * the shared Vision+Zephyr stem so every modality shares ONE encoder. */
             for (uint32_t p = 0u; p < stem->patch_size * stem->patch_size; p++) {
-                tile_patch[3u * p + 0u] = src[0];
-                tile_patch[3u * p + 1u] = src[1];
-                tile_patch[3u * p + 2u] = src[2];
+                san[3u * p + 0u] = r;
+                san[3u * p + 1u] = g;
+                san[3u * p + 2u] = b;
             }
-            wubu_vision_zephyr_stem_forward(stem, tile_patch, tang);
         } else {
-            wubu_vision_zephyr_stem_forward(stem, src, tang);
+            for (uint32_t k = 0u; k < patch_floats; k++)
+                san[k] = omni_clampf(omni_sanitize_finite(src[k], 0.0f), -1e6f, 1e6f);
         }
+        wubu_vision_zephyr_stem_forward(stem, san, tang);
         float *xp = x_parent_out + i * (size_t)D;
         wubu_omni_manifold_lift_to_parent(mcfg, mod, D, tang, xsub, xp);
+        for (uint32_t d = 0u; d < D; d++) {
+            if (!isfinite(xsub[d])) xsub[d] = 0.0f;
+            if (!isfinite(xp[d])) xp[d] = 0.0f;
+        }
         if (op_out) {
             wubu_omni_operating_point_probe(mcfg, mod, D, xsub, xp, false, op_out);
         }
@@ -1961,7 +2168,7 @@ int wubu_omni_rgb_to_poincare(const WuBuVisionZephyrStem *stem,
 
     free(tang);
     free(xsub);
-    free(tile_patch);
+    free(san);
     return 0;
 }
 
@@ -1989,22 +2196,53 @@ void wubu_omni_level_transport(const WuBuOmniManifoldCfg *cfg,
 static void omni_exp0(double c, uint32_t dim, const float *v, float *x_out)
 {
     double sc = sqrt(c);
-    double nv2 = 0.0;
-    for (uint32_t i = 0u; i < dim; i++) nv2 += (double)v[i] * (double)v[i];
-    double u = sc * sqrt(nv2);
-    double f = (u > 1e-7) ? (tanh(u) / u) : (1.0 - (u * u) / 3.0);
-    for (uint32_t i = 0u; i < dim; i++) x_out[i] = (float)(f * (double)v[i]);
+    double r = spin_radius_safely(v, dim);
+    if (!(r > 0.0) || !isfinite(r)) {
+        for (uint32_t i = 0u; i < dim; i++) x_out[i] = 0.0f;
+        return;
+    }
+    double a = sc * r;
+    double out_r;
+    if (a < 1e-6) {
+        out_r = r * (1.0 - (a * a) / 3.0);
+    } else {
+        out_r = ((a > 40.0) ? 1.0 : tanh(a)) / sc;
+    }
+    double max_r = 0.99 / sc;
+    if (out_r > max_r) out_r = max_r;
+    double scale = out_r / r;
+    for (uint32_t i = 0u; i < dim; i++) {
+        double vi = (double)omni_sanitize_finite(v[i], 0.0f);
+        double xo = vi * scale;
+        x_out[i] = isfinite(xo) ? (float)xo : 0.0f;
+    }
 }
 
 static void omni_log0(double c, uint32_t dim, const float *x, float *v_out)
 {
     double sc = sqrt(c);
-    double nx2 = 0.0;
-    for (uint32_t i = 0u; i < dim; i++) nx2 += (double)x[i] * (double)x[i];
-    double u = sc * sqrt(nx2);
-    if (u >= 0.999999) u = 0.999999;
-    double f = (u > 1e-7) ? (atanh(u) / u) : (1.0 + (u * u) / 3.0);
-    for (uint32_t i = 0u; i < dim; i++) v_out[i] = (float)(f * (double)x[i]);
+    double r = spin_radius_safely(x, dim);
+    if (!(r > 0.0) || !isfinite(r)) {
+        for (uint32_t i = 0u; i < dim; i++) v_out[i] = 0.0f;
+        return;
+    }
+    double a = sc * r;
+    double limit = 0.999999;
+    double f;
+    if (a < 1e-6) {
+        f = 1.0 + (a * a) / 3.0;
+    } else {
+        if (a > limit) a = limit;
+        f = atanh(a) / a;
+    }
+    double inv_r = 1.0 / r;
+    double big_r_v = atanh(limit) / sc;
+    for (uint32_t i = 0u; i < dim; i++) {
+        double xi = (double)omni_sanitize_finite(x[i], 0.0f);
+        double vo = xi * f;
+        if (r > 1e8) vo = (xi * inv_r) * big_r_v;
+        v_out[i] = isfinite(vo) ? (float)vo : 0.0f;
+    }
 }
 
 int wubu_omni_movie_init(WuBuOmniMovieState *st,
@@ -2015,14 +2253,33 @@ int wubu_omni_movie_init(WuBuOmniMovieState *st,
 {
     if (!st || !canvas || canvas->width == 0u || canvas->height == 0u || d_model == 0u)
         return -1;
+    if (canvas->vbi_h > canvas->height || canvas->hbi_w > canvas->width) return -1;
+    uint64_t f64 = (uint64_t)canvas->width * (uint64_t)canvas->height * 3ull;
+    if (f64 == 0ull || f64 > UINT32_MAX) return -1;
+    if ((uint64_t)d_model * f64 > (uint64_t)(SIZE_MAX / sizeof(float))) return -1;
     memset(st, 0, sizeof(*st));
-    if (mcfg) st->mcfg = *mcfg;
-    else wubu_omni_manifold_default_cfg(&st->mcfg);
+    WuBuOmniManifoldCfg def_cfg;
+    wubu_omni_manifold_default_cfg(&def_cfg);
+    if (mcfg && isfinite(mcfg->c_min) && isfinite(mcfg->c_max) &&
+        mcfg->c_min > 0.0 && mcfg->c_max >= mcfg->c_min) {
+        st->mcfg = *mcfg;
+    } else {
+        st->mcfg = def_cfg;
+    }
+    for (uint32_t l = 0u; l < WUBU_OMNI_LEVEL_COUNT; l++) {
+        if (!isfinite(st->mcfg.c_level[l]) || !(st->mcfg.c_level[l] > 0.0))
+            st->mcfg.c_level[l] = def_cfg.c_level[l];
+    }
+    for (uint32_t m = 0u; m < WUBU_MOD_COUNT; m++) {
+        if (!isfinite(st->mcfg.c_mod[m]) || !(st->mcfg.c_mod[m] > 0.0))
+            st->mcfg.c_mod[m] = def_cfg.c_mod[m];
+    }
     wubu_omni_tmrope_default_cfg(&st->tmrope);
     st->canvas         = *canvas;
     st->d_model        = d_model;
-    st->frame_floats   = canvas->width * canvas->height * 3u;
-    st->temporal_decay = omni_clampd(temporal_decay, 0.0, 0.99);
+    st->frame_floats   = (uint32_t)f64;
+    st->temporal_decay = isfinite(temporal_decay)
+                             ? omni_clampd(temporal_decay, 0.0, 0.99) : 0.0;
 
     st->temporal_ball = (float *)calloc((size_t)d_model, sizeof(float));
     st->enc_w         = (float *)calloc((size_t)d_model * st->frame_floats, sizeof(float));
@@ -2075,8 +2332,13 @@ int wubu_omni_movie_push_frame(WuBuOmniMovieState *st,
 {
     if (!st || !rgb_canvas || H != st->canvas.height || W != st->canvas.width)
         return -1;
+    if (st->d_model == 0u || st->frame_floats == 0u ||
+        (uint64_t)H * (uint64_t)W * 3ull != st->frame_floats ||
+        !st->temporal_ball || !st->enc_w || !st->dec_w || !st->dec_b) return -1;
     const uint32_t D = st->d_model;
     const uint32_t F = st->frame_floats;
+    if (!omni_floats_finite(rgb_canvas, F)) return -1;
+    if (st->frame_count == UINT32_MAX) return -1;
     const double c_pix  = omni_clampd(st->mcfg.c_level[WUBU_OMNI_LEVEL_PIXEL],    st->mcfg.c_min, st->mcfg.c_max);
     const double c_temp = omni_clampd(st->mcfg.c_level[WUBU_OMNI_LEVEL_TEMPORAL], st->mcfg.c_min, st->mcfg.c_max);
     const double c_root = omni_clampd(st->mcfg.c_level[WUBU_OMNI_LEVEL_ROOT],     st->mcfg.c_min, st->mcfg.c_max);
@@ -2099,8 +2361,11 @@ int wubu_omni_movie_push_frame(WuBuOmniMovieState *st,
     for (uint32_t d = 0u; d < D; d++) {
         const float *wr = st->enc_w + (size_t)d * F;
         double acc = 0.0;
-        for (uint32_t f = 0u; f < F; f++) acc += (double)wr[f] * (double)rgb_canvas[f];
-        v_pix[d] = (float)acc;
+        for (uint32_t f = 0u; f < F; f++) {
+            double pix = (double)omni_clampf(rgb_canvas[f], 0.0f, 1.0f);
+            acc += (double)omni_sanitize_finite(wr[f], 0.0f) * pix;
+        }
+        v_pix[d] = isfinite(acc) ? (float)acc : 0.0f;
     }
 
     /* 2. Lift into PIXEL Poincare ball -> transport to CANVAS ball */
@@ -2121,6 +2386,8 @@ int wubu_omni_movie_push_frame(WuBuOmniMovieState *st,
     for (uint32_t d = 0u; d < D; d++)
         v_comb[d] = (float)(dec * (double)v_prev[d] + (1.0 - dec) * scale_c * (double)v_rot[d]);
     omni_exp0(c_temp, D, v_comb, st->temporal_ball);
+    for (uint32_t d = 0u; d < D; d++)
+        if (!isfinite(st->temporal_ball[d])) st->temporal_ball[d] = 0.0f;
     st->frame_count++;
 
     /* 5. Transport TEMPORAL -> OMNI ROOT ball */
@@ -2158,6 +2425,9 @@ int wubu_omni_movie_decode_frame(const WuBuOmniMovieState *st,
         return -1;
     const uint32_t D = st->d_model;
     const uint32_t F = st->frame_floats;
+    if (D == 0u || F == 0u || (uint64_t)H * (uint64_t)W * 3ull != F ||
+        !st->dec_w || !st->dec_b) return -1;
+    if (!omni_floats_finite(x_temporal, D)) return -1;
     const double c_can = omni_clampd(st->mcfg.c_level[WUBU_OMNI_LEVEL_CANVAS], st->mcfg.c_min, st->mcfg.c_max);
 
     float *x_can   = (float *)calloc((size_t)D, sizeof(float));
@@ -2178,8 +2448,10 @@ int wubu_omni_movie_decode_frame(const WuBuOmniMovieState *st,
     for (uint32_t f = 0u; f < F; f++) {
         const float *wr = st->dec_w + (size_t)f * D;
         double acc = (double)st->dec_b[f];
-        for (uint32_t d = 0u; d < D; d++) acc += (double)wr[d] * (double)v_unrot[d];
-        rgb_out[f] = omni_clampf((float)acc, 0.0f, 1.0f);
+        for (uint32_t d = 0u; d < D; d++)
+            acc += (double)omni_sanitize_finite(wr[d], 0.0f) *
+                   (double)omni_sanitize_finite(v_unrot[d], 0.0f);
+        rgb_out[f] = isfinite(acc) ? omni_clampf((float)acc, 0.0f, 1.0f) : 0.0f;
     }
 
     free(x_can); free(v_rot); free(v_unrot);
@@ -2208,26 +2480,51 @@ static float spin_rand_sym(uint64_t *st, double scale)
 
 static double spin_clampd(double x, double lo, double hi)
 {
+    if (!isfinite(x)) return lo;
     if (x < lo) return lo;
     if (x > hi) return hi;
     return x;
 }
 
+static double spin_radius_safely(const float *x, uint32_t d)
+{
+    double r2 = 0.0;
+    for (uint32_t j = 0u; j < d; j++) {
+        double xj = omni_sanitize_finite(x[j], 0.0f);
+        double ax = fabs(xj);
+        if (ax > 1e150) return 1e150;
+        r2 += xj * xj;
+        if (!isfinite(r2) || r2 > 1e300) return 1e150;
+    }
+    return sqrt(r2);
+}
+
 static void spin_log0_fwd(const float *x, uint32_t d, double c, float *u_out)
 {
     double sc = sqrt(c);
-    double n2 = 0.0;
-    for (uint32_t j = 0u; j < d; j++) n2 += (double)x[j] * (double)x[j];
-    double r = sqrt(n2);
-    double a = sc * r;
+    double r = spin_radius_safely(x, d);
+    if (r <= 0.0 || !isfinite(r)) {
+        for (uint32_t j = 0u; j < d; j++) u_out[j] = 0.0f;
+        return;
+    }
+    double limit = 1.0 - 1e-7;
+    double a_raw = sc * r;
+    double a = isfinite(a_raw) ? a_raw : limit;
     double g;
     if (a < 1e-6) {
         g = 1.0 + (a * a) / 3.0;
     } else {
-        if (a > 1.0 - 1e-7) a = 1.0 - 1e-7;
+        if (a > limit) a = limit;
         g = atanh(a) / a;
     }
-    for (uint32_t j = 0u; j < d; j++) u_out[j] = (float)((double)x[j] * g);
+    double inv_r = 1.0 / r;
+    double big_r_u = atanh(a > 0.0 ? a : limit) / sc;
+    for (uint32_t j = 0u; j < d; j++) {
+        double xj = omni_sanitize_finite(x[j], 0.0f);
+        double uj = xj * g;
+        if (r > 1e8) uj = (xj * inv_r) * big_r_u;
+        u_out[j] = isfinite(uj) ? (float)uj : 0.0f;
+    }
 }
 
 static void spin_log0_bwd(const float *x, uint32_t d, double c,
@@ -2236,46 +2533,64 @@ static void spin_log0_bwd(const float *x, uint32_t d, double c,
     double sc = sqrt(c);
     double n2 = 0.0, x_du = 0.0;
     for (uint32_t j = 0u; j < d; j++) {
-        double xj = (double)x[j], duj = (double)du[j];
+        double xj = (double)omni_sanitize_finite(x[j], 0.0f);
+        double duj = (double)omni_sanitize_finite(du[j], 0.0f);
         n2 += xj * xj;
         x_du += xj * duj;
     }
+    if (!isfinite(n2) || n2 > 1e300) { n2 = 1e300; }
+    if (!isfinite(x_du)) x_du = 0.0;
     double r = sqrt(n2);
     double a = sc * r;
     double g, coeff_r2, coeff_c;
     if (a < 1e-5) {
         g        = 1.0 + (a * a) / 3.0;
         coeff_r2 = (2.0 * c) / 3.0;
-        coeff_c  = (n2) / 3.0;
+        coeff_c  = n2 / 3.0;
     } else {
         if (a > 1.0 - 1e-7) a = 1.0 - 1e-7;
         g = atanh(a) / a;
         double diff = (1.0 / (1.0 - a * a)) - g;
-        coeff_r2 = diff / n2;
+        coeff_r2 = (n2 > 0.0) ? (diff / n2) : 0.0;
         coeff_c  = diff / (2.0 * c);
     }
     for (uint32_t j = 0u; j < d; j++) {
-        dx_add[j] += (float)(g * (double)du[j] + coeff_r2 * x_du * (double)x[j]);
+        double xj = (double)omni_sanitize_finite(x[j], 0.0f);
+        double duj = (double)omni_sanitize_finite(du[j], 0.0f);
+        double add = g * duj + coeff_r2 * x_du * xj;
+        if (isfinite(add)) dx_add[j] += (float)add;
     }
-    if (dc_add) *dc_add += coeff_c * x_du;
+    if (dc_add) {
+        double dc = coeff_c * x_du;
+        if (isfinite(dc)) *dc_add += dc;
+    }
 }
 
 static double spin_exp0_fwd(const float *v, uint32_t d, double c,
                             double max_norm_ratio, float *x_out)
 {
     double sc = sqrt(c);
-    double n2 = 0.0;
-    for (uint32_t j = 0u; j < d; j++) n2 += (double)v[j] * (double)v[j];
-    double r = sqrt(n2);
-    double a = sc * r;
-    double f = (a < 1e-6) ? (1.0 - (a * a) / 3.0) : (tanh(a) / a);
-    double out_r = r * f;
-    double max_r = spin_clampd(max_norm_ratio, 0.05, 0.995) / sc;
-    if (out_r > max_r && out_r > 1e-12) {
-        f *= (max_r / out_r);
-        out_r = max_r;
+    double r = spin_radius_safely(v, d);
+    if (r <= 0.0 || !isfinite(r)) {
+        for (uint32_t j = 0u; j < d; j++) x_out[j] = 0.0f;
+        return 0.0;
     }
-    for (uint32_t j = 0u; j < d; j++) x_out[j] = (float)((double)v[j] * f);
+    double a = sc * r;
+    double out_r;
+    if (a < 1e-6) {
+        out_r = r * (1.0 - (a * a) / 3.0);
+    } else {
+        double ta = (a > 40.0) ? 1.0 : tanh(a);
+        out_r = ta / sc;
+    }
+    double max_r = spin_clampd(max_norm_ratio, 0.05, 0.995) / sc;
+    if (out_r > max_r) out_r = max_r;
+    double scale = out_r / r;
+    for (uint32_t j = 0u; j < d; j++) {
+        double vj = (double)omni_sanitize_finite(v[j], 0.0f);
+        double xj = vj * scale;
+        x_out[j] = isfinite(xj) ? (float)xj : 0.0f;
+    }
     return c * out_r * out_r;
 }
 
@@ -2283,19 +2598,29 @@ static void spin_exp0_bwd(const float *v, uint32_t d, double c,
                           const float *dx, float *dv_out, double *dc_add)
 {
     double sc = sqrt(c);
-    double n2 = 0.0, v_dx = 0.0;
+    double r = spin_radius_safely(v, d);
+    if (!(r > 0.0) || !isfinite(r)) {
+        for (uint32_t j = 0u; j < d; j++) dv_out[j] = 0.0f;
+        return;
+    }
+    double n2 = r * r;
+    double v_dx = 0.0;
     for (uint32_t j = 0u; j < d; j++) {
-        double vj = (double)v[j], dxj = (double)dx[j];
-        n2 += vj * vj;
+        double vj = (double)omni_sanitize_finite(v[j], 0.0f);
+        double dxj = (double)omni_sanitize_finite(dx[j], 0.0f);
         v_dx += vj * dxj;
     }
-    double r = sqrt(n2);
+    if (!isfinite(v_dx)) v_dx = 0.0;
     double a = sc * r;
     double f, coeff_r2, coeff_c;
     if (a < 1e-5) {
         f        = 1.0 - (a * a) / 3.0;
         coeff_r2 = -(2.0 * c) / 3.0;
-        coeff_c  = -(n2) / 3.0;
+        coeff_c  = -n2 / 3.0;
+    } else if (a > 40.0) {
+        f = 0.0;
+        coeff_r2 = 0.0;
+        coeff_c = 0.0;
     } else {
         double th = tanh(a);
         f = th / a;
@@ -2305,25 +2630,43 @@ static void spin_exp0_bwd(const float *v, uint32_t d, double c,
         coeff_c  = diff / (2.0 * c);
     }
     for (uint32_t j = 0u; j < d; j++) {
-        dv_out[j] = (float)(f * (double)dx[j] + coeff_r2 * v_dx * (double)v[j]);
+        double dxj = (double)omni_sanitize_finite(dx[j], 0.0f);
+        double vj = (double)omni_sanitize_finite(v[j], 0.0f);
+        double out = f * dxj + coeff_r2 * v_dx * vj;
+        dv_out[j] = isfinite(out) ? (float)out : 0.0f;
     }
-    if (dc_add) *dc_add += coeff_c * v_dx;
+    if (dc_add) {
+        double dc = coeff_c * v_dx;
+        if (isfinite(dc)) *dc_add += dc;
+    }
 }
 
 static double spin_poincare_dist(const float *u, const float *v, uint32_t d, double c)
 {
     double nu2 = 0.0, nv2 = 0.0, nd2 = 0.0;
     for (uint32_t j = 0u; j < d; j++) {
-        double uj = (double)u[j], vj = (double)v[j], dj = uj - vj;
+        double uj = (double)omni_sanitize_finite(u[j], 0.0f);
+        double vj = (double)omni_sanitize_finite(v[j], 0.0f);
+        double dj = uj - vj;
         nu2 += uj * uj; nv2 += vj * vj; nd2 += dj * dj;
     }
+    if (!isfinite(nu2) || !isfinite(nv2) || !isfinite(nd2)) return 0.0;
     double A = 1.0 - c * nu2;
     double B = 1.0 - c * nv2;
     if (A < 1e-7) A = 1e-7;
     if (B < 1e-7) B = 1e-7;
     double delta = 2.0 * c * nd2 / (A * B);
+    if (!isfinite(delta)) return 0.0;
     if (delta < 0.0) delta = 0.0;
-    return acosh(1.0 + delta) / sqrt(c);
+    double dval = acosh(1.0 + delta) / sqrt(c);
+    return isfinite(dval) ? dval : 0.0;
+}
+
+static double spin_gate_weight(const WuBuOmniBallSpinCfg *cfg, uint32_t spin_idx)
+{
+    double a = omni_clampd(cfg->residual_alpha, 0.0, 1.0);
+    if (!isfinite(a)) a = 0.5;
+    return 1.0 / (1.0 + (double)spin_idx * (1.0 - a));
 }
 
 void wubu_omni_ball_spin_default_cfg(WuBuOmniBallSpinCfg *cfg,
@@ -2374,7 +2717,8 @@ int wubu_omni_ball_spin_init(WuBuOmniBallSpinBlock *blk,
 
     const double phi = 1.6180339887498948482;
     for (uint32_t k = 0u; k < cfg->max_spins; k++) {
-        if (init_curvatures && init_curvatures[k] > 0.0) {
+        if (init_curvatures && init_curvatures[k] > 0.0 &&
+            isfinite(init_curvatures[k])) {
             blk->c_spin[k] = init_curvatures[k];
         } else {
             int lvl = (int)cfg->level_schedule[k];
@@ -2414,14 +2758,20 @@ int wubu_omni_ball_spin_cache_init(WuBuOmniBallSpinCache *cache,
 {
     if (!cache || seq_len == 0u || d_model == 0u ||
         max_spins == 0u || max_spins > WUBU_OMNI_MAX_SPINS) return -1;
+    uint64_t td64 = (uint64_t)seq_len * (uint64_t)d_model;
+    uint64_t std64 = (uint64_t)max_spins * td64;
+    uint64_t stt64 = (uint64_t)max_spins * (uint64_t)seq_len * (uint64_t)seq_len;
+    if (td64 > (uint64_t)(SIZE_MAX / sizeof(float)) ||
+        std64 > (uint64_t)(SIZE_MAX / sizeof(float)) ||
+        stt64 > (uint64_t)(SIZE_MAX / sizeof(float))) return -1;
     memset(cache, 0, sizeof(*cache));
     cache->seq_len   = seq_len;
     cache->d_model   = d_model;
     cache->max_spins = max_spins;
 
-    size_t td  = (size_t)seq_len * (size_t)d_model;
-    size_t std = (size_t)max_spins * td;
-    size_t stt = (size_t)max_spins * (size_t)seq_len * (size_t)seq_len;
+    size_t td  = (size_t)td64;
+    size_t std = (size_t)std64;
+    size_t stt = (size_t)stt64;
 
     cache->x_hist        = (float *)calloc((size_t)(max_spins + 1u) * td, sizeof(float));
     cache->u_hist        = (float *)calloc(std, sizeof(float));
@@ -2490,15 +2840,16 @@ int wubu_omni_ball_spin_grads_init(WuBuOmniBallSpinGrads *grads,
 void wubu_omni_ball_spin_grads_zero(WuBuOmniBallSpinGrads *grads,
                                     uint32_t d_model, uint32_t max_spins)
 {
-    if (!grads) return;
+    if (!grads || d_model == 0u || max_spins == 0u ||
+        max_spins > WUBU_OMNI_MAX_SPINS) return;
     size_t dd = (size_t)d_model * (size_t)d_model;
-    memset(grads->dc_spin,  0, (size_t)max_spins * sizeof(double));
-    memset(grads->dwq,      0, dd * sizeof(float));
-    memset(grads->dwk,      0, dd * sizeof(float));
-    memset(grads->dwv,      0, dd * sizeof(float));
-    memset(grads->dwo,      0, dd * sizeof(float));
-    memset(grads->dwd_gate, 0, dd * sizeof(float));
-    memset(grads->dwd_val,  0, dd * sizeof(float));
+    if (grads->dc_spin)  memset(grads->dc_spin,  0, (size_t)max_spins * sizeof(double));
+    if (grads->dwq)      memset(grads->dwq,      0, dd * sizeof(float));
+    if (grads->dwk)      memset(grads->dwk,      0, dd * sizeof(float));
+    if (grads->dwv)      memset(grads->dwv,      0, dd * sizeof(float));
+    if (grads->dwo)      memset(grads->dwo,      0, dd * sizeof(float));
+    if (grads->dwd_gate) memset(grads->dwd_gate, 0, dd * sizeof(float));
+    if (grads->dwd_val)  memset(grads->dwd_val,  0, dd * sizeof(float));
 }
 
 void wubu_omni_ball_spin_grads_free(WuBuOmniBallSpinGrads *grads)
@@ -2519,8 +2870,12 @@ static void spin_matvec_t(const float *x, const float *w, uint32_t d, float *y)
     /* y[j] = sum_i x[i] * W[i, j] */
     for (uint32_t j = 0u; j < d; j++) {
         double acc = 0.0;
-        for (uint32_t i = 0u; i < d; i++) acc += (double)x[i] * (double)w[(size_t)i * d + j];
-        y[j] = (float)acc;
+        for (uint32_t i = 0u; i < d; i++) {
+            double xi = (double)omni_sanitize_finite(x[i], 0.0f);
+            double wij = (double)omni_sanitize_finite(w[(size_t)i * d + j], 0.0f);
+            acc += xi * wij;
+        }
+        y[j] = isfinite(acc) ? (float)acc : 0.0f;
     }
 }
 
@@ -2534,22 +2889,38 @@ int wubu_omni_ball_spin_forward(const WuBuOmniBallSpinBlock *blk,
     if (!blk || !x_in || !x_out || seq_len == 0u) return -1;
     uint32_t D = blk->cfg.d_model;
     uint32_t S = blk->cfg.max_spins;
+    if (D == 0u || S == 0u || S > WUBU_OMNI_MAX_SPINS) return -1;
+    if (!blk->c_spin || !blk->wq || !blk->wk || !blk->wv ||
+        !blk->wo || !blk->wd_gate || !blk->wd_val) return -1;
+    if ((uint64_t)seq_len * (uint64_t)D > (uint64_t)(SIZE_MAX / sizeof(float))) return -1;
+    for (uint32_t k = 0u; k < S; k++) {
+        if (!(blk->c_spin[k] > 0.0) || !isfinite(blk->c_spin[k])) return -1;
+    }
     size_t td = (size_t)seq_len * (size_t)D;
+    if (!omni_floats_finite(x_in, td)) return -1;
 
     WuBuOmniBallSpinCache local_cache;
     bool own_cache = (cache == NULL);
     if (own_cache) {
         if (wubu_omni_ball_spin_cache_init(&local_cache, seq_len, D, S) != 0) return -1;
         cache = &local_cache;
-    } else if (cache->seq_len < seq_len || cache->d_model != D || cache->max_spins < S) {
-        return -1;
+    } else if (cache->seq_len != seq_len || cache->d_model != D ||
+               cache->max_spins != S || !cache->x_hist || !cache->u0) {
+        /* Variable-length cache invalidation: reallocate for the new shape. */
+        wubu_omni_ball_spin_cache_free(cache);
+        if (wubu_omni_ball_spin_cache_init(cache, seq_len, D, S) != 0) return -1;
     }
+    for (uint32_t k = 0u; k < WUBU_OMNI_MAX_SPINS; k++) cache->spin_deltas[k] = 0.0;
+    cache->spins_run = 0u;
+    cache->max_bn2 = 0.0;
 
-    double alpha = blk->cfg.residual_alpha;
-    double beta0 = blk->cfg.x0_inject_beta;
-    double decay = blk->cfg.delta_decay;
-    double eps   = (blk->cfg.eps > 0.0) ? blk->cfg.eps : 1e-8;
-    double attn_scale = 1.0 / (sqrt((double)D) * (blk->cfg.attn_temp > 1e-6 ? blk->cfg.attn_temp : 1.0));
+    double alpha = omni_clampd(blk->cfg.residual_alpha, 0.0, 1.0);
+    double beta0 = omni_clampd(blk->cfg.x0_inject_beta, 0.0, 1.0);
+    double decay = omni_clampd(blk->cfg.delta_decay, 0.0, 0.999);
+    double eps   = (blk->cfg.eps > 0.0 && isfinite(blk->cfg.eps)) ? blk->cfg.eps : 1e-8;
+    double temp  = (blk->cfg.attn_temp > 1e-6 && isfinite(blk->cfg.attn_temp))
+                       ? blk->cfg.attn_temp : 1.0;
+    double attn_scale = 1.0 / (sqrt((double)D) * temp);
 
     memcpy(cache->x_hist, x_in, td * sizeof(float));
     /* Sensory anchor u0 = log_0^{c_0}(x_0) for OMNI-075 orthogonal injection */
@@ -2570,6 +2941,8 @@ int wubu_omni_ball_spin_forward(const WuBuOmniBallSpinBlock *blk,
     for (uint32_t k = 0u; k < S; k++) {
         double c_k    = blk->c_spin[k];
         double c_next = (k + 1u < S) ? blk->c_spin[k + 1u] : c_k;
+        double gate_k = spin_gate_weight(&blk->cfg, k);
+        double alpha_k = alpha * gate_k;
 
         const float *xk = cache->x_hist + (size_t)k * td;
         float *xnext    = cache->x_hist + (size_t)(k + 1u) * td;
@@ -2601,8 +2974,13 @@ int wubu_omni_ball_spin_forward(const WuBuOmniBallSpinBlock *blk,
             spin_matvec_t(urot + (size_t)t * D, blk->wd_gate, D, dg_t);
             spin_matvec_t(urot + (size_t)t * D, blk->wd_val,  D, dv_t);
             for (uint32_t j = 0u; j < D; j++) {
-                dg_t[j] = (float)(1.0 / (1.0 + exp(-(double)dg_t[j])));
-                dv_t[j] = (float)tanh((double)dv_t[j]);
+                double g_in = (double)dg_t[j];
+                if (!isfinite(g_in)) g_in = 0.0;
+                if (g_in > 60.0) g_in = 60.0;
+                if (g_in < -60.0) g_in = -60.0;
+                dg_t[j] = (float)(1.0 / (1.0 + exp(-g_in)));
+                double v_in = (double)dv_t[j];
+                dv_t[j] = isfinite(v_in) ? (float)tanh(v_in) : 0.0f;
             }
             /* DeltaNet-2 recurrent state S_t = decay*S_{t-1} + g_t*(v_t - S_{t-1}) */
             float *ds_t = DS + (size_t)t * D;
@@ -2611,7 +2989,8 @@ int wubu_omni_ball_spin_forward(const WuBuOmniBallSpinBlock *blk,
                 double sp = ds_prev ? (double)ds_prev[j] : 0.0;
                 double gt = (double)dg_t[j];
                 double vt = (double)dv_t[j];
-                ds_t[j] = (float)(decay * sp + gt * (vt - sp));
+                double ds = decay * sp + gt * (vt - sp);
+                ds_t[j] = isfinite(ds) ? (float)ds : 0.0f;
             }
         }
 
@@ -2626,16 +3005,22 @@ int wubu_omni_ball_spin_forward(const WuBuOmniBallSpinBlock *blk,
                 double dot = 0.0;
                 for (uint32_t d = 0u; d < D; d++) dot += (double)qt[d] * (double)kj[d];
                 double sc = dot * attn_scale;
+                if (!isfinite(sc)) sc = 0.0;
                 aw_row[j] = (float)sc;
                 if (sc > max_s) max_s = sc;
             }
             double sum_e = 0.0;
             for (uint32_t j = 0u; j <= t; j++) {
                 double e = exp((double)aw_row[j] - max_s);
+                if (!isfinite(e)) e = 0.0;
                 aw_row[j] = (float)e;
                 sum_e += e;
             }
-            for (uint32_t j = 0u; j <= t; j++) aw_row[j] = (float)((double)aw_row[j] / (sum_e + 1e-15));
+            if (!(sum_e > 0.0) || !isfinite(sum_e)) sum_e = 1.0;
+            for (uint32_t j = 0u; j <= t; j++) {
+                double w = (double)aw_row[j] / sum_e;
+                aw_row[j] = isfinite(w) ? (float)w : 0.0f;
+            }
             for (uint32_t j = t + 1u; j < seq_len; j++) aw_row[j] = 0.0f;
 
             float *ctx_t = ACTX + (size_t)t * D;
@@ -2644,7 +3029,7 @@ int wubu_omni_ball_spin_forward(const WuBuOmniBallSpinBlock *blk,
                 for (uint32_t j = 0u; j <= t; j++) {
                     acc += (double)aw_row[j] * (double)V[(size_t)j * D + d];
                 }
-                ctx_t[d] = (float)acc;
+                ctx_t[d] = isfinite(acc) ? (float)acc : 0.0f;
             }
             spin_matvec_t(ctx_t, blk->wo, D, attn_proj);
 
@@ -2657,15 +3042,17 @@ int wubu_omni_ball_spin_forward(const WuBuOmniBallSpinBlock *blk,
                 dot0k += (double)u0_t[d] * (double)uk_t[d];
                 n2k   += (double)uk_t[d] * (double)uk_t[d];
             }
+            if (!isfinite(dot0k)) dot0k = 0.0;
+            if (!isfinite(n2k)) n2k = 0.0;
             double proj = dot0k / (n2k + eps);
 
             float *vn_t = VN + (size_t)t * D;
             for (uint32_t d = 0u; d < D; d++) {
                 double u0_orth = (double)u0_t[d] - proj * (double)uk_t[d];
-                double upd = (1.0 - alpha) * (double)uk_t[d]
-                           + alpha * ((double)attn_proj[d] + (double)ds_t[d])
+                double upd = (1.0 - alpha_k) * (double)uk_t[d]
+                           + alpha_k * ((double)attn_proj[d] + (double)ds_t[d])
                            + beta0 * u0_orth;
-                vn_t[d] = (float)upd;
+                vn_t[d] = isfinite(upd) ? (float)upd : 0.0f;
             }
 
             double bn2 = spin_exp0_fwd(vn_t, D, c_next, blk->cfg.max_norm_ratio,
@@ -2703,18 +3090,28 @@ int wubu_omni_ball_spin_backward(const WuBuOmniBallSpinBlock *blk,
                                  WuBuOmniBallSpinGrads *grads)
 {
     if (!blk || !cache || !dx_out || !dx_in || !grads) return -1;
+    if (!cache->x_hist || !cache->u_hist || !cache->u_rot_hist || !cache->q_hist ||
+        !cache->k_hist || !cache->v_hist || !cache->attn_w_hist ||
+        !cache->attn_ctx_hist || !cache->dg_hist || !cache->dv_hist ||
+        !cache->ds_hist || !cache->v_next_hist || !cache->u0) return -1;
     uint32_t T = cache->seq_len;
     uint32_t D = cache->d_model;
     uint32_t S = blk->cfg.max_spins;
     uint32_t spins = cache->spins_run;
-    if (spins == 0u || spins > S) return -1;
+    if (T == 0u || D == 0u || S == 0u || S > WUBU_OMNI_MAX_SPINS ||
+        spins == 0u || spins > S || !blk->c_spin) return -1;
+    if (!grads->dc_spin || !grads->dwq || !grads->dwk || !grads->dwv ||
+        !grads->dwo || !grads->dwd_gate || !grads->dwd_val) return -1;
 
     size_t td = (size_t)T * (size_t)D;
-    double alpha = blk->cfg.residual_alpha;
-    double beta0 = blk->cfg.x0_inject_beta;
-    double decay = blk->cfg.delta_decay;
-    double eps   = (blk->cfg.eps > 0.0) ? blk->cfg.eps : 1e-8;
-    double attn_scale = 1.0 / (sqrt((double)D) * (blk->cfg.attn_temp > 1e-6 ? blk->cfg.attn_temp : 1.0));
+    if (!omni_floats_finite(dx_out, td)) return -1;
+    double alpha = omni_clampd(blk->cfg.residual_alpha, 0.0, 1.0);
+    double beta0 = omni_clampd(blk->cfg.x0_inject_beta, 0.0, 1.0);
+    double decay = omni_clampd(blk->cfg.delta_decay, 0.0, 0.999);
+    double eps   = (blk->cfg.eps > 0.0 && isfinite(blk->cfg.eps)) ? blk->cfg.eps : 1e-8;
+    double temp  = (blk->cfg.attn_temp > 1e-6 && isfinite(blk->cfg.attn_temp))
+                       ? blk->cfg.attn_temp : 1.0;
+    double attn_scale = 1.0 / (sqrt((double)D) * temp);
 
     float *dx_cur   = (float *)malloc(td * sizeof(float));
     float *dx_prev  = (float *)calloc(td, sizeof(float));
@@ -2757,6 +3154,8 @@ int wubu_omni_ball_spin_backward(const WuBuOmniBallSpinBlock *blk,
         const float *DV   = cache->dv_hist       + (size_t)k * td;
         const float *DS   = cache->ds_hist       + (size_t)k * td;
         const float *VN   = cache->v_next_hist   + (size_t)k * td;
+        double gate_k = spin_gate_weight(&blk->cfg, k);
+        double alpha_k = alpha * gate_k;
 
         memset(dx_prev, 0, td * sizeof(float));
         memset(duk,     0, td * sizeof(float));
@@ -2795,9 +3194,9 @@ int wubu_omni_ball_spin_backward(const WuBuOmniBallSpinBlock *blk,
 
             for (uint32_t d = 0u; d < D; d++) {
                 double dv = (double)dvn_t[d];
-                dattn_p[(size_t)t * D + d] = (float)(alpha * dv);
-                dds[(size_t)t * D + d]     = (float)(alpha * dv);
-                duk_t[d] += (float)((1.0 - alpha) * dv - beta0 * proj * dv
+                dattn_p[(size_t)t * D + d] = (float)(alpha_k * dv);
+                dds[(size_t)t * D + d]     = (float)(alpha_k * dv);
+                duk_t[d] += (float)((1.0 - alpha_k) * dv - beta0 * proj * dv
                                     + ddot0k * (double)u0_t[d] + 2.0 * dn2k * (double)uk_t[d]);
                 du0_t[d] += (float)(beta0 * dv + ddot0k * (double)uk_t[d]);
             }
@@ -2916,6 +3315,8 @@ int wubu_omni_ball_spin_backward(const WuBuOmniBallSpinBlock *blk,
                       &grads->dc_spin[0]);
     }
     memcpy(dx_in, dx_cur, td * sizeof(float));
+    for (size_t i = 0u; i < td; i++)
+        if (!isfinite(dx_in[i])) dx_in[i] = 0.0f;
 
     free(dx_cur); free(dx_prev); free(du0_acc); free(dvn); free(duk);
     free(durot); free(dattn_p); free(dctx); free(dQ); free(dK);
@@ -3461,8 +3862,15 @@ int wubu_omni_video_keyframe_delta(const uint8_t *prev_rgb, const uint8_t *curr_
                                    float *mean_sad_out)
 {
     if (!curr_rgb || h == 0u || w == 0u || block_size == 0u) return -1;
-    uint32_t bh = (h + block_size - 1u) / block_size;
-    uint32_t bw = (w + block_size - 1u) / block_size;
+    if (!isfinite(keyframe_thresh) || !isfinite(block_thresh)) return -1;
+    if ((uint64_t)h * (uint64_t)w > (uint64_t)(SIZE_MAX / 3u)) return -1;
+    if ((uint64_t)h * (uint64_t)w * 3ull > (uint64_t)(SIZE_MAX / sizeof(uint8_t))) return -1;
+    keyframe_thresh = omni_clampf(keyframe_thresh, 0.0f, 1.0f);
+    block_thresh = omni_clampf(block_thresh, 0.0f, 1.0f);
+    uint32_t bh = (uint32_t)(((uint64_t)h + block_size - 1ull) / block_size);
+    uint32_t bw = (uint32_t)(((uint64_t)w + block_size - 1ull) / block_size);
+    if ((uint64_t)bh * (uint64_t)bw > (uint64_t)(SIZE_MAX / sizeof(uint8_t)))
+        return -1;
     size_t n_blocks = (size_t)bh * (size_t)bw;
 
     if (!prev_rgb) {
