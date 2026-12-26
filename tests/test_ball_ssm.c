@@ -1306,8 +1306,34 @@ static void test_seeded_params_and_benchmark(void)
 static double hybrid_now_seconds(void)
 {
     struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
     return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
+}
+
+static double hybrid_median_seconds(WuBuModel *m, const uint8_t *tokens,
+                                    size_t n_tokens, double *loss_out)
+{
+    enum { HYBRID_WARMUP_RUNS = 1, HYBRID_TIMED_RUNS = 5 };
+    double samples[HYBRID_TIMED_RUNS];
+    for (int i = 0; i < HYBRID_WARMUP_RUNS; i++) {
+        *loss_out = wubu_seq_forward_backward(m, tokens, n_tokens, NULL, NULL);
+    }
+    for (int i = 0; i < HYBRID_TIMED_RUNS; i++) {
+        double t0 = hybrid_now_seconds();
+        *loss_out = wubu_seq_forward_backward(m, tokens, n_tokens, NULL, NULL);
+        double t1 = hybrid_now_seconds();
+        samples[i] = t1 - t0;
+    }
+    for (int i = 1; i < HYBRID_TIMED_RUNS; i++) {
+        double key = samples[i];
+        int j = i - 1;
+        while (j >= 0 && samples[j] > key) {
+            samples[j + 1] = samples[j];
+            j--;
+        }
+        samples[j + 1] = key;
+    }
+    return samples[HYBRID_TIMED_RUNS / 2];
 }
 
 static WuBuConfig hybrid_model_cfg(uint32_t n_layers, uint32_t ctx_len, uint32_t ssm_mask)
@@ -1418,13 +1444,9 @@ static void test_hybrid_model_linear_scaling(void)
     CHECK(wubu_init(&m, &cfg, 909u) == 0, "hybrid scaling init");
     uint8_t tokens[260];
     hybrid_fill_tokens(tokens, sizeof(tokens));
-    double t0 = hybrid_now_seconds();
-    double loss_small = wubu_seq_forward_backward(&m, tokens, 64u, NULL, NULL);
-    double t1 = hybrid_now_seconds();
-    double loss_big = wubu_seq_forward_backward(&m, tokens, 256u, NULL, NULL);
-    double t2 = hybrid_now_seconds();
-    double small = t1 - t0;
-    double big = t2 - t1;
+    double loss_small = 0.0, loss_big = 0.0;
+    double small = hybrid_median_seconds(&m, tokens, 64u, &loss_small);
+    double big = hybrid_median_seconds(&m, tokens, 256u, &loss_big);
     double ratio = (small > 1e-9) ? (big / small) : 0.0;
     printf("METRIC ball_ssm_scaling_t64=%.6f ball_ssm_scaling_t256=%.6f ratio=%.3f\n",
            small, big, ratio);
