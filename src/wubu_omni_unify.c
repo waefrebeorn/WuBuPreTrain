@@ -1807,10 +1807,297 @@ static double uf_calibration_ece(const double *conf, const uint8_t *correct,
     return isfinite(ece) ? ece : -1.0;
 }
 
+/* ======================================================================== */
+/* OMNI-136: Brute-force differential oracles + malformed-input fuzz corpus  */
+/* ======================================================================== */
+
+/* Independent reference math for the audio, visual, MMI and grounding gates.
+ * These deliberately recompute each metric from its definition so any silent
+ * drift in the production gate is caught by the tolerance assertions below. */
+static double uf_oracle_audio_snr(const float *ref, const float *rec, size_t n)
+{
+    double sig = 0.0, noise = 0.0;
+    for (size_t i = 0u; i < n; i++) {
+        double x = (double)ref[i], y = (double)rec[i];
+        sig += x * x;
+        double d = x - y;
+        noise += d * d;
+    }
+    if (noise <= 1e-20) return 120.0;
+    if (sig <= 1e-20) return -120.0;
+    return 10.0 * log10(sig / noise);
+}
+
+static double uf_oracle_audio_clip_frac(const float *rec, size_t n)
+{
+    size_t clips = 0u;
+    for (size_t i = 0u; i < n; i++)
+        if (fabs((double)rec[i]) >= 0.999) clips++;
+    return (double)clips / (double)n;
+}
+
+static double uf_oracle_psnr(const float *ref, const float *rec, size_t n,
+                             double peak)
+{
+    double mse = 0.0;
+    for (size_t i = 0u; i < n; i++) {
+        double d = (double)ref[i] - (double)rec[i];
+        mse += d * d;
+    }
+    mse /= (double)n;
+    if (mse <= 1e-20) return 120.0;
+    return 10.0 * log10((peak * peak) / mse);
+}
+
+static double uf_oracle_ssim(const float *ref, const float *rec,
+                             uint32_t h, uint32_t w, uint32_t win,
+                             double c1, double c2)
+{
+    uint32_t hh = win > h ? h : win;
+    uint32_t ww = win > w ? w : win;
+    double total = 0.0;
+    uint32_t count = 0u;
+    for (uint32_t c = 0u; c < 3u; c++) {
+        for (uint32_t y0 = 0u; y0 + hh <= h; y0 += hh) {
+            for (uint32_t x0 = 0u; x0 + ww <= w; x0 += ww) {
+                double s1 = 0.0, s2 = 0.0, s11 = 0.0, s22 = 0.0, s12 = 0.0;
+                double nn = 0.0;
+                for (uint32_t y = y0; y < y0 + hh; y++) {
+                    for (uint32_t x = x0; x < x0 + ww; x++) {
+                        size_t idx = ((size_t)y * w + x) * 3u + c;
+                        double a = (double)ref[idx];
+                        double b = (double)rec[idx];
+                        s1 += a; s2 += b;
+                        s11 += a * a; s22 += b * b; s12 += a * b;
+                        nn += 1.0;
+                    }
+                }
+                double m1 = s1 / nn, m2 = s2 / nn;
+                double v1 = s11 / nn - m1 * m1;
+                double v2 = s22 / nn - m2 * m2;
+                double cov = s12 / nn - m1 * m2;
+                if (v1 < 0.0) v1 = 0.0;
+                if (v2 < 0.0) v2 = 0.0;
+                total += ((2.0 * m1 * m2 + c1) * (2.0 * cov + c2)) /
+                         ((m1 * m1 + m2 * m2 + c1) * (v1 + v2 + c2));
+                count++;
+            }
+        }
+    }
+    return count ? total / (double)count : -1.0;
+}
+
+/* Multi-seed differential oracle suite. Every numeric path is compared against
+ * the brute-force reference with a relative tolerance (default 1e-4) and every
+ * discrete decision is compared for exact equality. */
+static bool uf_differential_oracle_suite(const WuBuOmniUnifyCfg *cfg)
+{
+    bool ok = true;
+    const size_t n_audio = 512u;
+    const uint32_t h = 8u, w = 8u;
+    const size_t n_vis = (size_t)h * w * 3u;
+    const double rel_tol = 1e-4;
+
+    float *a_ref = (float *)malloc(n_audio * sizeof(float));
+    float *a_rec = (float *)malloc(n_audio * sizeof(float));
+    float *v_ref = (float *)malloc(n_vis * sizeof(float));
+    float *v_rec = (float *)malloc(n_vis * sizeof(float));
+    if (!a_ref || !a_rec || !v_ref || !v_rec) {
+        free(a_ref); free(a_rec); free(v_ref); free(v_rec);
+        return false;
+    }
+
+    for (uint64_t seed = 1u; seed <= 3u && ok; seed++) {
+        uint64_t st = seed * 0x9e3779b97f4a7c15ULL;
+
+        /* --- audio fidelity gate: SNR + clip fraction + discrete pass --- */
+        for (size_t i = 0u; i < n_audio; i++) {
+            double ph = 2.0 * 3.14159265358979323846 *
+                        (200.0 + 37.0 * (double)seed) * (double)i / 16000.0;
+            a_ref[i] = (float)(0.5 * sin(ph));
+            double noise = 0.02 * uf_rand_unit(&st);
+            a_rec[i] = (float)((double)a_ref[i] + noise);
+        }
+        WuBuAudioQualityReport q;
+        if (wubu_omni_audio_fidelity_gate(cfg, a_ref, a_rec, n_audio, &q) != 0) {
+            ok = false;
+            break;
+        }
+        double snr_ref = uf_oracle_audio_snr(a_ref, a_rec, n_audio);
+        double clip_ref = uf_oracle_audio_clip_frac(a_rec, n_audio);
+        double snr_den = fabs(snr_ref) > 1.0 ? fabs(snr_ref) : 1.0;
+        if (fabs(q.snr_db - snr_ref) / snr_den > rel_tol) ok = false;
+        if (fabs(q.clip_fraction - clip_ref) > 1e-9) ok = false;
+        bool pass_ref = (q.snr_db >= cfg->audio_min_snr_db) &&
+                        (q.phase_coherence >= cfg->audio_min_phase_coherence) &&
+                        (q.clip_fraction <= cfg->audio_max_clip_fraction) &&
+                        (q.spectral_corr >= cfg->audio_min_spectral_corr);
+        if (q.passed != pass_ref) ok = false;
+
+        /* --- visual fidelity probe: PSNR + SSIM brute-force reference --- */
+        for (size_t i = 0u; i < n_vis; i++) {
+            v_ref[i] = (float)((double)((i * 13u + seed * 7u) % 29u) / 28.0);
+            v_rec[i] = (float)((double)v_ref[i] +
+                               0.01 * uf_rand_unit(&st));
+        }
+        WuBuOmniVisualReport vr;
+        if (wubu_omni_visual_fidelity_probe(cfg, v_ref, v_rec, h, w, &vr) != 0) {
+            ok = false;
+            break;
+        }
+        double psnr_ref = uf_oracle_psnr(v_ref, v_rec, n_vis, cfg->visual_peak);
+        double psnr_den = fabs(psnr_ref) > 1.0 ? fabs(psnr_ref) : 1.0;
+        if (fabs(vr.psnr - psnr_ref) / psnr_den > rel_tol) ok = false;
+        double ssim_ref = uf_oracle_ssim(v_ref, v_rec, h, w,
+                                         cfg->visual_window,
+                                         cfg->visual_c1, cfg->visual_c2);
+        if (fabs(vr.ssim - ssim_ref) > rel_tol) ok = false;
+        bool vpass_ref = (vr.psnr >= cfg->visual_min_psnr) &&
+                         (vr.ssim >= cfg->visual_min_ssim) &&
+                         (vr.hist_emd >= 0.0);
+        if (vr.passed != vpass_ref) ok = false;
+
+        /* --- MMI eval: brute-force means and threshold decision --- */
+        const uint32_t np = 8u;
+        double full[8], ton[8], iav[8], iat[8], ivt[8];
+        for (uint32_t i = 0u; i < np; i++) {
+            full[i] = 0.5 + 0.5 * uf_rand_unit(&st) * 0.5 + 0.0;
+            ton[i]  = 0.2 + 0.1 * uf_rand_unit(&st);
+            iav[i]  = 0.3 + 0.1 * uf_rand_unit(&st);
+            iat[i]  = 0.3 + 0.1 * uf_rand_unit(&st);
+            ivt[i]  = 0.3 + 0.1 * uf_rand_unit(&st);
+        }
+        WuBuOmniMMIReport mr;
+        if (wubu_omni_mmi_eval(np, full, ton, iav, iat, ivt, 0.05, &mr) != 0) {
+            ok = false;
+            break;
+        }
+        double sfull = 0.0, ston = 0.0, siav = 0.0, siat = 0.0, sivt = 0.0;
+        for (uint32_t i = 0u; i < np; i++) {
+            sfull += full[i]; ston += ton[i]; siav += iav[i];
+            siat += iat[i]; sivt += ivt[i];
+        }
+        sfull /= (double)np; ston /= (double)np; siav /= (double)np;
+        siat /= (double)np; sivt /= (double)np;
+        double mmi_ref = sfull - 0.25 * (ston + siav + siat + sivt);
+        if (fabs(mr.full_accuracy - sfull) > rel_tol) ok = false;
+        if (fabs(mr.mmi - mmi_ref) > rel_tol) ok = false;
+        if (mr.passed != (mmi_ref >= 0.05)) ok = false;
+
+        /* --- grounding gate: brute-force confusion matrix + exact decision --- */
+        const size_t ng = 16u;
+        uint8_t pred[16], lab[16];
+        double strue[16], sswap[16];
+        for (size_t i = 0u; i < ng; i++) {
+            pred[i] = (uint8_t)((i + seed) % 3u != 0u);
+            lab[i]  = (uint8_t)((i + seed) % 4u != 0u);
+            strue[i] = 0.7 + 0.1 * uf_rand_unit(&st);
+            sswap[i] = 0.2 + 0.1 * uf_rand_unit(&st);
+        }
+        WuBuGroundingReport gr;
+        double swap_acc = 0.0;
+        if (wubu_omni_grounding_gate(cfg, pred, lab, ng, strue, sswap,
+                                     0.1, &gr, &swap_acc) != 0) {
+            ok = false;
+            break;
+        }
+        size_t tp = 0u, fp = 0u, fn = 0u, tn = 0u, swap_ok = 0u;
+        for (size_t i = 0u; i < ng; i++) {
+            bool p = pred[i] != 0u, l = lab[i] != 0u;
+            if (p && l) tp++;
+            else if (p && !l) fp++;
+            else if (!p && l) fn++;
+            else tn++;
+            if (strue[i] > sswap[i] + 0.1) swap_ok++;
+        }
+        double prec = (tp + fp) ? (double)tp / (double)(tp + fp) : 1.0;
+        double rec = (tp + fn) ? (double)tp / (double)(tp + fn) : 1.0;
+        double f1 = (prec + rec) > 0.0 ? 2.0 * prec * rec / (prec + rec) : 0.0;
+        double hall = (fp + tn) ? (double)fp / (double)(fp + tn) : 0.0;
+        if (fabs(gr.precision - prec) > rel_tol) ok = false;
+        if (fabs(gr.recall - rec) > rel_tol) ok = false;
+        if (fabs(gr.f1 - f1) > rel_tol) ok = false;
+        if (fabs(gr.hallucination_rate - hall) > rel_tol) ok = false;
+        if (swap_acc != (double)swap_ok / (double)ng) ok = false;
+    }
+
+    free(a_ref); free(a_rec); free(v_ref); free(v_rec);
+    return ok;
+}
+
+/* Deterministic malformed-input fuzz corpus for the four omni gates. Every
+ * call must either reject with -1 or return finite, in-range outputs. */
+static bool uf_fuzz_corpus_suite(const WuBuOmniUnifyCfg *cfg)
+{
+    bool ok = true;
+    WuBuAudioQualityReport q;
+    WuBuOmniVisualReport vr;
+    WuBuOmniMMIReport mr;
+    WuBuGroundingReport gr;
+    double swap_acc = 0.0;
+    uint8_t pred[4] = { 0u, 1u, 1u, 0u };
+    uint8_t lab[4] = { 0u, 0u, 1u, 1u };
+
+    /* Empty / NULL boundary inputs must be rejected. */
+    if (wubu_omni_audio_fidelity_gate(cfg, NULL, NULL, 0u, &q) == 0) ok = false;
+    if (wubu_omni_audio_fidelity_gate(NULL, NULL, NULL, 1u, &q) == 0) ok = false;
+    if (wubu_omni_visual_fidelity_probe(NULL, NULL, NULL, 0u, 0u, &vr) == 0) ok = false;
+    if (wubu_omni_visual_fidelity_probe(cfg, NULL, NULL, 0u, 0u, &vr) == 0) ok = false;
+    if (wubu_omni_mmi_eval(0u, NULL, NULL, NULL, NULL, NULL, 0.0, &mr) == 0) ok = false;
+    if (wubu_omni_grounding_gate(cfg, NULL, NULL, 0u, NULL, NULL, 0.0, &gr, &swap_acc) == 0)
+        ok = false;
+
+    /* Non-finite payloads (NaN/Inf) must be rejected without leaking. */
+    float bad_audio[8] = { NAN, INFINITY, -INFINITY, 0.25f, 0.5f, 0.75f, 1.0f, 0.0f };
+    if (wubu_omni_audio_fidelity_gate(cfg, bad_audio, bad_audio, 8u, &q) == 0)
+        ok = false;
+    float bad_vis[24];
+    for (uint32_t i = 0u; i < 24u; i++) bad_vis[i] = (i & 1u) ? NAN : INFINITY;
+    if (wubu_omni_visual_fidelity_probe(cfg, bad_vis, bad_vis, 2u, 4u, &vr) == 0)
+        ok = false;
+    double bad_d[3] = { NAN, 0.5, INFINITY };
+    if (wubu_omni_mmi_eval(3u, bad_d, bad_d, bad_d, bad_d, bad_d, 0.0, &mr) == 0)
+        ok = false;
+    if (wubu_omni_grounding_gate(cfg, (const uint8_t *)"abc",
+                                 (const uint8_t *)"abc", 3u,
+                                 bad_d, bad_d, 0.0, &gr, &swap_acc) == 0)
+        ok = false;
+
+    /* Malformed shapes / capacity limits must fail closed (finite, no leak). */
+    float small[12] = { 0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f,
+                         0.7f, 0.8f, 0.9f, 0.2f, 0.3f, 0.4f };
+    if (wubu_omni_visual_fidelity_probe(cfg, small, small, 0u, 4u, &vr) == 0)
+        ok = false;
+    double flat4[4] = { 0.5, 0.5, 0.5, 0.5 };
+    if (wubu_omni_mmi_eval(4u, flat4, flat4, flat4, flat4, flat4, 0.0,
+                           &mr) != 0) ok = false;
+    if (!isfinite(mr.mmi)) ok = false;
+    if (wubu_omni_grounding_gate(cfg, pred, lab, 4u, NULL, NULL, 0.0,
+                                 &gr, &swap_acc) != 0) ok = false;
+    if (!isfinite(swap_acc) || swap_acc < 0.0 || swap_acc > 1.0) ok = false;
+    if (!isfinite(gr.f1) || gr.f1 < 0.0 || gr.f1 > 1.0) ok = false;
+
+    /* Truncated / singleton inputs must still stay finite. */
+    float one = 0.5f;
+    if (wubu_omni_audio_fidelity_gate(cfg, &one, &one, 1u, &q) != 0) ok = false;
+    if (!isfinite(q.snr_db) || q.clip_fraction < 0.0 || q.clip_fraction > 1.0)
+        ok = false;
+    WuBuOmniMMIReport sing;
+    double one_dbl = 0.5;
+    if (wubu_omni_mmi_eval(1u, &one_dbl, &one_dbl, &one_dbl, &one_dbl,
+                           &one_dbl, 0.0, &sing) != 0) ok = false;
+    if (!isfinite(sing.mmi)) ok = false;
+    return ok;
+}
+
 int wubu_omni_unify_smoke(const WuBuOmniUnifyCfg *cfg, WuBuOmniSmokeReport *out)
 {
     if (!cfg || !out) return -1;
     memset(out, 0, sizeof(*out));
+
+    /* 0. Multi-seed differential oracles + malformed-input fuzz corpus. */
+    uf_smoke_add(out, uf_differential_oracle_suite(cfg));
+    uf_smoke_add(out, uf_fuzz_corpus_suite(cfg));
 
     /* 1. Text-as-RGB triplet lossless round-trip (OMNI-009). */
     {
