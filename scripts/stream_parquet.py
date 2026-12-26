@@ -29,6 +29,7 @@ import signal
 import sys
 import tempfile
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -39,6 +40,88 @@ HF_ROWS_URL = "https://datasets-server.huggingface.co/rows"
 HF_FILTER_URL = "https://datasets-server.huggingface.co/filter"
 HF_PARQUET_URL = "https://datasets-server.huggingface.co/parquet"
 FALLBACK_TEXT_FIELDS = ("text", "content", "document", "markdown")
+
+# Deterministic error codes returned by boundary-safe helpers.
+ERR_OK = 0
+ERR_EMPTY_INPUT = 1
+ERR_INVALID_TYPE = 2
+ERR_MALFORMED_UTF8 = 3
+ERR_NON_FINITE = 4
+ERR_OUT_OF_RANGE = 5
+ERR_CAPACITY = 6
+ERR_EMPTY_SET = 7
+ERR_IO = 8
+
+ERROR_CODE_NAMES = {
+    ERR_OK: "ok",
+    ERR_EMPTY_INPUT: "empty_input",
+    ERR_INVALID_TYPE: "invalid_type",
+    ERR_MALFORMED_UTF8: "malformed_utf8",
+    ERR_NON_FINITE: "non_finite",
+    ERR_OUT_OF_RANGE: "out_of_range",
+    ERR_CAPACITY: "capacity",
+    ERR_EMPTY_SET: "empty_set",
+    ERR_IO: "io_error",
+}
+
+
+def error_code_name(code: int) -> str:
+    if isinstance(code, bool) or not isinstance(code, int):
+        return ERROR_CODE_NAMES[ERR_INVALID_TYPE]
+    return ERROR_CODE_NAMES.get(code, "unknown")
+
+
+def finite_float(value, default=None):
+    """Return a finite float, or ``default`` when the value is non-finite/invalid."""
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(out):
+        return default
+    return out
+
+
+def project_weight_map(raw: dict, floor: float = 0.0, ceiling: float = 1.0,
+                       total: float = 1.0) -> dict:
+    """Deterministically project arbitrary weights onto {sum == total, floor <= w <= ceiling}."""
+    keys = sorted(str(k) for k in (raw or {}).keys())
+    if not keys:
+        return {}
+    n = len(keys)
+    lo = max(0.0, min(float(floor), total / float(n)))
+    hi = max(lo, min(float(ceiling), total))
+    vals = {}
+    for k in keys:
+        v = finite_float(raw.get(k, 0.0), 0.0)
+        vals[k] = min(hi, max(lo, v))
+    for _ in range(256):
+        current = sum(vals.values())
+        gap = total - current
+        if abs(gap) <= 1e-12:
+            break
+        movable = [
+            k for k in keys
+            if (gap > 0.0 and vals[k] < hi - 1e-12) or (gap < 0.0 and vals[k] > lo + 1e-12)
+        ]
+        if not movable:
+            break
+        share = gap / float(len(movable))
+        for k in movable:
+            vals[k] = min(hi, max(lo, vals[k] + share))
+    rounded = {k: round(vals[k], 6) for k in keys}
+    drift = round(total - sum(rounded.values()), 6)
+    if abs(drift) > 0.0:
+        if drift > 0.0:
+            order = sorted(keys, key=lambda x: (rounded[x], x), reverse=False)
+        else:
+            order = sorted(keys, key=lambda x: (rounded[x], x), reverse=True)
+        for k in order:
+            candidate = round(rounded[k] + drift, 6)
+            if lo - 1e-9 <= candidate <= hi + 1e-9:
+                rounded[k] = max(lo, min(hi, candidate))
+                break
+    return rounded
 
 def compute_backoff_delay(attempt: int, retry_after=None, base: float = 1.0, cap: float = 30.0, rng=None) -> float:
     """W2500-0758: Full-jitter HTTP backoff with Retry-After cap."""
@@ -89,83 +172,386 @@ def fetch_json_with_backoff(url: str, max_retries: int = 6, timeout: int = 25) -
     raise RuntimeError(f"failed after {max_retries} retries: {last_exc}")
 
 
-def byte_shannon_entropy(data: bytes) -> float:
-    n = len(data)
+def byte_shannon_entropy(data) -> float:
+    """Byte-level Shannon entropy with deterministic edge handling.
+
+    Empty input, singletons, invalid types and non-finite results all map to 0.0
+    so callers can compare against a finite threshold without crashing.
+    """
+    if data is None:
+        return 0.0
+    if isinstance(data, str):
+        try:
+            raw = data.encode("utf-8", errors="strict")
+        except UnicodeEncodeError:
+            return 0.0
+    elif isinstance(data, (bytes, bytearray, memoryview)):
+        raw = bytes(data)
+    else:
+        return 0.0
+    n = len(raw)
     if n == 0:
         return 0.0
-    counts = collections.Counter(data)
+    counts = collections.Counter(raw)
+    if len(counts) == 1:
+        return 0.0
     ent = 0.0
     inv_n = 1.0 / n
     for c in counts.values():
         p = c * inv_n
         ent -= p * math.log2(p)
+    if not math.isfinite(ent) or ent <= 0.0:
+        return 0.0
     return ent
 
 
+LANGUAGE_GATE_DEFAULTS = {
+    "latin": {"min_entropy": 2.5, "max_entropy": 6.8, "alpha_ratio_scale": 1.0, "min_bytes_scale": 1.0},
+    "cyrillic": {"min_entropy": 2.0, "max_entropy": 7.0, "alpha_ratio_scale": 0.8, "min_bytes_scale": 1.0},
+    "cjk": {"min_entropy": 1.8, "max_entropy": 7.2, "alpha_ratio_scale": 0.7, "min_bytes_scale": 0.5},
+    "arabic": {"min_entropy": 1.8, "max_entropy": 7.2, "alpha_ratio_scale": 0.75, "min_bytes_scale": 0.5},
+    "devanagari": {"min_entropy": 1.8, "max_entropy": 7.2, "alpha_ratio_scale": 0.75, "min_bytes_scale": 0.5},
+    "greek": {"min_entropy": 2.2, "max_entropy": 7.0, "alpha_ratio_scale": 0.8, "min_bytes_scale": 0.8},
+    "hebrew": {"min_entropy": 2.0, "max_entropy": 7.2, "alpha_ratio_scale": 0.75, "min_bytes_scale": 0.8},
+    "mixed": {"min_entropy": 2.0, "max_entropy": 7.0, "alpha_ratio_scale": 0.8, "min_bytes_scale": 0.8},
+}
+
+
+def script_family_of_char(ch: str) -> str:
+    """Map a single character to a coarse Unicode script family."""
+    if not ch:
+        return ""
+    cp = ord(ch)
+    if (0x3400 <= cp <= 0x4DBF or 0x4E00 <= cp <= 0x9FFF or 0x3040 <= cp <= 0x30FF
+            or 0xAC00 <= cp <= 0xD7AF or 0x3000 <= cp <= 0x303F or 0xFF00 <= cp <= 0xFFEF):
+        return "cjk"
+    if 0x0400 <= cp <= 0x052F:
+        return "cyrillic"
+    if 0x0600 <= cp <= 0x06FF or 0x0750 <= cp <= 0x077F or 0x08A0 <= cp <= 0x08FF:
+        return "arabic"
+    if 0x0900 <= cp <= 0x097F:
+        return "devanagari"
+    if 0x0370 <= cp <= 0x03FF:
+        return "greek"
+    if 0x0590 <= cp <= 0x05FF:
+        return "hebrew"
+    if (0x0041 <= cp <= 0x005A or 0x0061 <= cp <= 0x007A
+            or 0x00C0 <= cp <= 0x024F or 0x1E00 <= cp <= 0x1EFF):
+        return "latin"
+    return ""
+
+
+def detect_language_family(text) -> str:
+    """Deterministically classify text into a coarse script family."""
+    if isinstance(text, (bytes, bytearray, memoryview)):
+        try:
+            text = bytes(text).decode("utf-8", errors="strict")
+        except UnicodeDecodeError:
+            return "unknown"
+    if not isinstance(text, str) or not text:
+        return "unknown"
+    counts = collections.Counter()
+    for ch in text:
+        if not ch.isalpha():
+            continue
+        fam = script_family_of_char(ch)
+        if fam:
+            counts[fam] += 1
+    if not counts:
+        return "unknown"
+    total = sum(counts.values())
+    ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    top_family, top_count = ranked[0]
+    if top_count / float(total) < 0.6:
+        return "mixed"
+    return top_family
+
+
+def normalize_multilingual_text(text) -> str:
+    """NFKC multilingual normalization: line endings, control removal and edge trimming."""
+    if isinstance(text, (bytes, bytearray, memoryview)):
+        try:
+            text = bytes(text).decode("utf-8", errors="strict")
+        except UnicodeDecodeError:
+            return ""
+    if not isinstance(text, str) or not text:
+        return ""
+    norm = unicodedata.normalize("NFKC", text)
+    norm = norm.replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = "".join(
+        ch for ch in norm
+        if ch in ("\n", "\t") or unicodedata.category(ch) not in ("Cc", "Cf", "Cs")
+    )
+    return cleaned.strip()
+
+
 class QualityFilter:
-    """W2500-0852: Gopher-style quality, entropy, and repetition filter."""
+    """Gopher-style quality, entropy, and repetition filter with per-language gates.
+
+    Supports deterministic calibration from a labeled sample so each script
+    family gets thresholds that keep false-rejects bounded.
+    """
 
     def __init__(self, min_bytes: int = 80, max_bytes: int = 500000,
                  min_alpha_ratio: float = 0.55, max_rep_ratio: float = 0.35,
-                 min_entropy: float = 2.5, max_entropy: float = 6.8) -> None:
-        self.min_bytes = min_bytes
-        self.max_bytes = max_bytes
-        self.min_alpha_ratio = min_alpha_ratio
-        self.max_rep_ratio = max_rep_ratio
-        self.min_entropy = min_entropy
-        self.max_entropy = max_entropy
+                 min_entropy: float = 2.5, max_entropy: float = 6.8,
+                 language_profiles=None, target_false_reject: float = 0.05,
+                 use_language_profiles: bool = True) -> None:
+        self.min_bytes = max(1, int(min_bytes))
+        self.max_bytes = int(max_bytes)
+        self.min_alpha_ratio = float(min_alpha_ratio)
+        self.max_rep_ratio = float(max_rep_ratio)
+        self.min_entropy = float(min_entropy)
+        self.max_entropy = float(max_entropy)
+        self.use_language_profiles = bool(use_language_profiles)
+        self.target_false_reject = min(0.5, max(0.0, finite_float(target_false_reject, 0.05)))
+        self.language_profiles = {}
+        for family, profile in (language_profiles or {}).items():
+            if isinstance(profile, dict):
+                self.language_profiles[str(family)] = dict(profile)
+        self.calibration = {}
+        self.calibration_samples = 0
         self.kept = 0
         self.dropped = 0
         self.reasons = collections.Counter()
+        self.counters = collections.Counter()
+        self.last_error = ERR_OK
 
-    def accept(self, text: str) -> bool:
-        raw = text.encode("utf-8", errors="ignore")
+    def _gate_for_family(self, family: str) -> dict:
+        gate = {
+            "min_bytes": self.min_bytes,
+            "max_bytes": self.max_bytes,
+            "min_alpha_ratio": self.min_alpha_ratio,
+            "max_rep_ratio": self.max_rep_ratio,
+            "min_entropy": self.min_entropy,
+            "max_entropy": self.max_entropy,
+        }
+        defaults = LANGUAGE_GATE_DEFAULTS.get(family)
+        if self.use_language_profiles and defaults:
+            gate["min_entropy"] = min(self.min_entropy, float(defaults["min_entropy"]))
+            gate["max_entropy"] = max(self.max_entropy, float(defaults["max_entropy"]))
+            gate["min_alpha_ratio"] = self.min_alpha_ratio * float(defaults["alpha_ratio_scale"])
+            gate["min_bytes"] = max(1, int(self.min_bytes * float(defaults["min_bytes_scale"])))
+        if family in self.language_profiles:
+            gate.update(self.language_profiles[family])
+        if family in self.calibration:
+            gate.update(self.calibration[family])
+        return gate
+
+    def _reject(self, reason: str, code: int) -> tuple:
+        self.dropped += 1
+        self.reasons[reason] += 1
+        self.counters["rejected"] += 1
+        self.counters[reason] += 1
+        self.last_error = code
+        return False, code
+
+    def evaluate(self, text, family: str = None) -> tuple:
+        """Return ``(accepted, error_code)`` with fully deterministic edge behavior."""
+        self.counters["checked"] += 1
+        self.last_error = ERR_OK
+        if isinstance(text, (bytes, bytearray, memoryview)):
+            try:
+                text = bytes(text).decode("utf-8", errors="strict")
+            except UnicodeDecodeError:
+                return self._reject("malformed_utf8", ERR_MALFORMED_UTF8)
+        elif isinstance(text, str):
+            try:
+                text.encode("utf-8", errors="strict")
+            except UnicodeEncodeError:
+                return self._reject("malformed_utf8", ERR_MALFORMED_UTF8)
+        else:
+            return self._reject("invalid_type", ERR_INVALID_TYPE)
+
+        norm = normalize_multilingual_text(text)
+        if not norm:
+            return self._reject("empty", ERR_EMPTY_INPUT)
+        raw = norm.encode("utf-8", errors="strict")
         n = len(raw)
-        if n < self.min_bytes:
-            self.dropped += 1
-            self.reasons["too_short"] += 1
-            return False
-        if self.max_bytes > 0 and n > self.max_bytes:
-            self.dropped += 1
-            self.reasons["too_long"] += 1
-            return False
+        fam = family if isinstance(family, str) and family else detect_language_family(norm)
+        gate = self._gate_for_family(fam)
+        if n < int(gate["min_bytes"]):
+            return self._reject("too_short", ERR_OUT_OF_RANGE)
+        if int(gate["max_bytes"]) > 0 and n > int(gate["max_bytes"]):
+            return self._reject("too_long", ERR_CAPACITY)
 
-        # Alphanumeric + whitespace ratio
-        total_chars = len(text)
+        total_chars = len(norm)
         if total_chars == 0:
-            self.dropped += 1
-            self.reasons["empty"] += 1
-            return False
-        alnum = sum(1 for ch in text if ch.isalnum() or ch.isspace())
-        if (alnum / total_chars) < self.min_alpha_ratio:
-            self.dropped += 1
-            self.reasons["low_alpha"] += 1
-            return False
+            return self._reject("empty", ERR_EMPTY_INPUT)
+        alnum = sum(1 for ch in norm if ch.isalnum() or ch.isspace())
+        if (alnum / total_chars) < float(gate["min_alpha_ratio"]):
+            return self._reject("low_alpha", ERR_OUT_OF_RANGE)
 
-        # 4-word shingle repetition ratio
-        words = text.lower().split()
+        words = norm.lower().split()
         if len(words) >= 12:
             shingles = [tuple(words[i:i + 4]) for i in range(len(words) - 3)]
             unique_ratio = len(set(shingles)) / len(shingles)
-            if (1.0 - unique_ratio) > self.max_rep_ratio:
-                self.dropped += 1
-                self.reasons["repetitive"] += 1
-                return False
+            if (1.0 - unique_ratio) > float(gate["max_rep_ratio"]):
+                return self._reject("repetitive", ERR_OUT_OF_RANGE)
 
-        # Byte Shannon entropy band (rejects low-entropy spam & high-entropy binary/base64)
         sample = raw[:4096]
         ent = byte_shannon_entropy(sample)
-        if ent < self.min_entropy or ent > self.max_entropy:
-            self.dropped += 1
-            self.reasons["entropy_oob"] += 1
-            return False
+        if not math.isfinite(ent):
+            return self._reject("nonfinite", ERR_NON_FINITE)
+        if ent < float(gate["min_entropy"]) or ent > float(gate["max_entropy"]):
+            return self._reject("entropy_oob", ERR_OUT_OF_RANGE)
 
         self.kept += 1
-        return True
+        self.counters["accepted"] += 1
+        self.last_error = ERR_OK
+        return True, ERR_OK
+
+    def accept(self, text, family: str = None) -> bool:
+        return self.evaluate(text, family)[0]
+
+    def calibrate(self, samples, target_false_reject: float = None) -> dict:
+        """Calibrate per-language gates from labeled ``(text, is_high_quality)`` samples."""
+        target = self.target_false_reject if target_false_reject is None else finite_float(
+            target_false_reject, self.target_false_reject)
+        target = min(0.5, max(0.0, target))
+        per_family = collections.defaultdict(list)
+        seen = 0
+        for item in samples or []:
+            if isinstance(item, dict):
+                text = item.get("text", "")
+                label = bool(item.get("label", item.get("high_quality", False)))
+                family = item.get("language") or item.get("family")
+            else:
+                try:
+                    text, label = item[0], bool(item[1])
+                except (TypeError, IndexError):
+                    continue
+                family = None
+            seen += 1
+            if not label:
+                continue
+            if isinstance(text, (bytes, bytearray, memoryview)):
+                try:
+                    text = bytes(text).decode("utf-8", errors="strict")
+                except UnicodeDecodeError:
+                    continue
+            if not isinstance(text, str):
+                continue
+            norm = normalize_multilingual_text(text)
+            if not norm:
+                continue
+            raw = norm.encode("utf-8", errors="strict")
+            fam = family if isinstance(family, str) and family else detect_language_family(norm)
+            total_chars = len(norm)
+            alnum = sum(1 for ch in norm if ch.isalnum() or ch.isspace())
+            alpha_ratio = (alnum / total_chars) if total_chars else 0.0
+            words = norm.lower().split()
+            rep_ratio = 0.0
+            if len(words) >= 12:
+                shingles = [tuple(words[i:i + 4]) for i in range(len(words) - 3)]
+                rep_ratio = 1.0 - len(set(shingles)) / float(len(shingles))
+            per_family[fam].append({
+                "bytes": len(raw),
+                "alpha": alpha_ratio,
+                "entropy": byte_shannon_entropy(raw[:4096]),
+                "rep": rep_ratio,
+            })
+
+        calibration = {}
+        for fam in sorted(per_family):
+            rows = per_family[fam]
+            count = len(rows)
+            if count == 0:
+                continue
+            k = min(count - 1, int(math.floor(count * target)))
+            eps = 1e-4
+            alphas = sorted(r["alpha"] for r in rows)
+            entropies = sorted(r["entropy"] for r in rows)
+            lengths = sorted(r["bytes"] for r in rows)
+            reps = sorted(r["rep"] for r in rows)
+            calibration[fam] = {
+                "min_alpha_ratio": max(0.0, alphas[k] - max(0.05, eps)),
+                "min_entropy": max(0.0, entropies[k] - max(0.25, eps)),
+                "max_entropy": min(8.0, entropies[count - 1 - k] + max(0.25, eps)),
+                "min_bytes": max(1, int(lengths[k] * 0.25)),
+                "max_rep_ratio": min(1.0, reps[count - 1 - k] + max(0.05, eps)),
+            }
+        self.calibration = calibration
+        self.calibration_samples = seen
+        return copy.deepcopy(calibration)
+
+    def audit(self, samples) -> dict:
+        """Deterministic confusion-matrix audit over labeled samples."""
+        true_accept = false_reject = true_reject = false_accept = 0
+        for item in samples or []:
+            if isinstance(item, dict):
+                text = item.get("text", "")
+                label = bool(item.get("label", item.get("high_quality", False)))
+                family = item.get("language") or item.get("family")
+            else:
+                try:
+                    text, label = item[0], bool(item[1])
+                except (TypeError, IndexError):
+                    continue
+                family = None
+            predicted = self.accept(text, family=family)
+            if label and predicted:
+                true_accept += 1
+            elif label and not predicted:
+                false_reject += 1
+            elif not label and predicted:
+                false_accept += 1
+            else:
+                true_reject += 1
+        positives = true_accept + false_reject
+        negatives = true_reject + false_accept
+        return {
+            "checked": true_accept + false_reject + true_reject + false_accept,
+            "true_accept": true_accept,
+            "false_reject": false_reject,
+            "true_reject": true_reject,
+            "false_accept": false_accept,
+            "false_reject_rate": (false_reject / positives) if positives else 0.0,
+            "false_accept_rate": (false_accept / negatives) if negatives else 0.0,
+            "precision": (true_accept / (true_accept + false_accept)) if (true_accept + false_accept) else 0.0,
+            "recall": (true_accept / positives) if positives else 0.0,
+        }
+
+    def stats(self) -> dict:
+        return {
+            "kept": self.kept,
+            "dropped": self.dropped,
+            "reasons": dict(self.reasons),
+            "counters": dict(self.counters),
+            "calibrated_families": sorted(self.calibration.keys()),
+            "target_false_reject": self.target_false_reject,
+        }
+
+
+DEDUP_MODE_MATRIX = {
+    "exact": {
+        "checks": ("sha256",),
+        "memory": "O(cap)",
+        "recall": "exact byte-identical duplicates only",
+        "false_positive_risk": "none",
+    },
+    "minhash": {
+        "checks": ("minhash_lsh",),
+        "memory": "O(cap * bands)",
+        "recall": "near-duplicates with >=2 band collisions",
+        "false_positive_risk": "bounded by band rows",
+    },
+    "hybrid": {
+        "checks": ("sha256", "minhash_lsh"),
+        "memory": "O(cap * (1 + bands))",
+        "recall": "exact + near-duplicates",
+        "false_positive_risk": "low (exact first, then LSH)",
+    },
+}
+
+
+def dedup_mode_tradeoffs() -> dict:
+    """Return the documented deterministic dedup mode matrix."""
+    return copy.deepcopy(DEDUP_MODE_MATRIX)
 
 
 class RollingDedup:
-    """W2500-0826: Bounded rolling exact SHA-256 + banded MinHash LSH near-duplicate filter."""
+    """Bounded rolling exact SHA-256 + banded MinHash LSH near-duplicate filter."""
 
     _SEEDS = (
         0x9E3779B1, 0x85EBCA77, 0xC2B2AE3D, 0x27D4EB2F,
@@ -173,11 +559,14 @@ class RollingDedup:
         0x11A4C53B, 0x7F4A7C15, 0x517CC1B7, 0x2545F491,
         0x94D049BB, 0xBF58476D, 0x3C6EF372, 0xA54FF53A,
     )
+    MODES = ("exact", "minhash", "hybrid")
 
-    def __init__(self, cap: int = 50000, shingle_len: int = 16, bands: int = 8) -> None:
-        self.cap = max(64, int(cap))
-        self.shingle_len = max(6, int(shingle_len))
+    def __init__(self, cap: int = 50000, shingle_len: int = 16, bands: int = 8,
+                 mode: str = "hybrid") -> None:
+        self.cap = max(1, int(cap))
+        self.shingle_len = max(1, int(shingle_len))
         self.bands = max(1, min(int(bands), len(self._SEEDS) // 2))
+        self.mode = mode if mode in self.MODES else "hybrid"
         self.rows_per_band = 2
         self._exact_set = set()
         self._exact_queue = collections.deque()
@@ -186,6 +575,15 @@ class RollingDedup:
         self.seen = 0
         self.exact_dups = 0
         self.near_dups = 0
+        self.empty_skipped = 0
+        self.rejected_malformed = 0
+        self.last_error = ERR_OK
+
+    def _use_exact(self) -> bool:
+        return self.mode in ("exact", "hybrid")
+
+    def _use_minhash(self) -> bool:
+        return self.mode in ("minhash", "hybrid")
 
     def _minhash_bands(self, norm: bytes) -> list:
         k = self.shingle_len
@@ -197,6 +595,8 @@ class RollingDedup:
                 zlib.crc32(norm[i:i + k]) & 0xFFFFFFFF
                 for i in range(0, len(norm) - k + 1, step)
             ]
+        if not shingles:
+            shingles = [0]
         sig = []
         n_hashes = self.bands * self.rows_per_band
         for idx in range(n_hashes):
@@ -212,36 +612,150 @@ class RollingDedup:
             for b in range(self.bands)
         ]
 
-    def is_duplicate(self, text: str) -> bool:
+    def is_duplicate(self, text) -> bool:
+        """Return True when ``text`` is a duplicate (or an invalid/empty record)."""
         self.seen += 1
-        norm = " ".join(text.lower().split()).encode("utf-8", errors="ignore")
+        self.last_error = ERR_OK
+        if isinstance(text, (bytes, bytearray, memoryview)):
+            try:
+                text = bytes(text).decode("utf-8", errors="strict")
+            except UnicodeDecodeError:
+                self.rejected_malformed += 1
+                self.last_error = ERR_MALFORMED_UTF8
+                return True
+        elif not isinstance(text, str):
+            self.rejected_malformed += 1
+            self.last_error = ERR_INVALID_TYPE
+            return True
+        try:
+            text.encode("utf-8", errors="strict")
+        except UnicodeEncodeError:
+            self.rejected_malformed += 1
+            self.last_error = ERR_MALFORMED_UTF8
+            return True
+
+        norm_text = " ".join(text.lower().split())
+        if not norm_text:
+            self.empty_skipped += 1
+            self.last_error = ERR_EMPTY_INPUT
+            return True
+        norm = norm_text.encode("utf-8", errors="strict")
         digest = hashlib.sha256(norm).digest()
-        if digest in self._exact_set:
+
+        if self._use_exact() and digest in self._exact_set:
             self.exact_dups += 1
             return True
 
-        band_keys = self._minhash_bands(norm[:8192])
-        hits = sum(1 for b, k1, k2 in band_keys if (k1, k2) in self._lsh_buckets[b])
-        # Require at least 2 band matches for near-duplicate rejection to avoid false positives
-        if hits >= 2:
-            self.near_dups += 1
-            return True
+        band_keys = self._minhash_bands(norm[:8192]) if self._use_minhash() else []
+        if band_keys:
+            hits = sum(1 for b, k1, k2 in band_keys if (k1, k2) in self._lsh_buckets[b])
+            if hits >= 2:
+                self.near_dups += 1
+                return True
 
-        # Insert into bounded rings
-        if len(self._exact_queue) >= self.cap:
-            old = self._exact_queue.popleft()
-            self._exact_set.discard(old)
-        self._exact_set.add(digest)
-        self._exact_queue.append(digest)
+        if self._use_exact():
+            if len(self._exact_queue) >= self.cap:
+                old = self._exact_queue.popleft()
+                self._exact_set.discard(old)
+            self._exact_set.add(digest)
+            self._exact_queue.append(digest)
 
-        if len(self._lsh_queue) >= self.cap:
-            old_bands = self._lsh_queue.popleft()
-            for b, k1, k2 in old_bands:
-                self._lsh_buckets[b].discard((k1, k2))
-        for b, k1, k2 in band_keys:
-            self._lsh_buckets[b].add((k1, k2))
-        self._lsh_queue.append(band_keys)
+        if self._use_minhash():
+            if len(self._lsh_queue) >= self.cap:
+                old_bands = self._lsh_queue.popleft()
+                for b, k1, k2 in old_bands:
+                    self._lsh_buckets[b].discard((k1, k2))
+            for b, k1, k2 in band_keys:
+                self._lsh_buckets[b].add((k1, k2))
+            self._lsh_queue.append(band_keys)
         return False
+
+    def to_state(self) -> dict:
+        return {
+            "mode": self.mode,
+            "cap": self.cap,
+            "shingle_len": self.shingle_len,
+            "bands": self.bands,
+            "seen": self.seen,
+            "exact_dups": self.exact_dups,
+            "near_dups": self.near_dups,
+            "exact_hashes": [h.hex() for h in self._exact_queue],
+            "lsh_entries": [[b, k1, k2] for bands in self._lsh_queue for b, k1, k2 in bands],
+        }
+
+    def save(self, path: str) -> str:
+        if not path:
+            return ""
+        atomic_write_json(path, self.to_state())
+        return path
+
+    @classmethod
+    def from_state(cls, state: dict) -> "RollingDedup":
+        state = state if isinstance(state, dict) else {}
+        obj = cls(
+            cap=int(state.get("cap", 50000) or 50000),
+            shingle_len=int(state.get("shingle_len", 16) or 16),
+            bands=int(state.get("bands", 8) or 8),
+            mode=str(state.get("mode", "hybrid")),
+        )
+        exact_hashes = state.get("exact_hashes", [])
+        if isinstance(exact_hashes, list):
+            for hex_digest in exact_hashes[-obj.cap:]:
+                try:
+                    digest = bytes.fromhex(str(hex_digest))
+                except ValueError:
+                    continue
+                if digest not in obj._exact_set:
+                    obj._exact_set.add(digest)
+                    obj._exact_queue.append(digest)
+        lsh_entries = state.get("lsh_entries", [])
+        if isinstance(lsh_entries, list):
+            # Rebuild bounded band queues by grouping consecutive cap windows.
+            rebuilt = []
+            for entry in lsh_entries:
+                try:
+                    b, k1, k2 = int(entry[0]), int(entry[1]), int(entry[2])
+                except (TypeError, ValueError, IndexError):
+                    continue
+                if 0 <= b < obj.bands:
+                    rebuilt.append((b, k1, k2))
+            if rebuilt:
+                per_band = max(1, len(rebuilt) // obj.bands)
+                for b in range(obj.bands):
+                    chunk = rebuilt[b * per_band:(b + 1) * per_band] if b < obj.bands - 1 else rebuilt[b * per_band:]
+                    for _, k1, k2 in chunk:
+                        obj._lsh_buckets[b].add((k1, k2))
+                    if chunk:
+                        obj._lsh_queue.append(chunk)
+        obj.seen = int(state.get("seen", 0) or 0)
+        obj.exact_dups = int(state.get("exact_dups", 0) or 0)
+        obj.near_dups = int(state.get("near_dups", 0) or 0)
+        return obj
+
+    @classmethod
+    def load(cls, path: str) -> "RollingDedup":
+        data = load_json_map(path)
+        return cls.from_state(data)
+
+    def stats(self) -> dict:
+        unique = max(0, self.seen - self.exact_dups - self.near_dups - self.empty_skipped - self.rejected_malformed)
+        bucket_entries = sum(len(bucket) for bucket in self._lsh_buckets)
+        return {
+            "mode": self.mode,
+            "seen": self.seen,
+            "exact_dups": self.exact_dups,
+            "near_dups": self.near_dups,
+            "unique": unique,
+            "empty_skipped": self.empty_skipped,
+            "rejected_malformed": self.rejected_malformed,
+            "overlap_rate": ((self.exact_dups + self.near_dups) / float(self.seen)) if self.seen else 0.0,
+            "exact_index_size": len(self._exact_set),
+            "lsh_bucket_entries": bucket_entries,
+            "cap": self.cap,
+            "shingle_len": self.shingle_len,
+            "bands": self.bands,
+            "estimated_bytes": len(self._exact_set) * 48 + bucket_entries * 24,
+        }
 
 
 DECONTAM_NGRAM_WINDOW = 13
@@ -407,62 +921,249 @@ class BenchmarkDecontaminationFilter:
 
 def doremi_update_weights(current_weights: dict, domain_val_bpc: dict,
                           ref_bpc: dict = None, step_size: float = 0.5,
-                          min_w: float = 0.02, max_w: float = 0.80) -> dict:
-    """W2500-0801: DoReMi group-DRO exponentiated-gradient domain weight update."""
-    keys = sorted(set(current_weights.keys()) | set(domain_val_bpc.keys()))
+                          min_w: float = 0.02, max_w: float = 0.80,
+                          domain_val_var: dict = None,
+                          replay_floor: float = None,
+                          counters: dict = None) -> dict:
+    """DoReMi group-DRO weight update with variance normalization and replay floors.
+
+    ``domain_val_var`` supplies per-domain validation variance used to normalize
+    the exponentiated gradients. ``replay_floor`` guarantees an explicit minimum
+    share for every active domain so no domain starves.
+    """
+    counters = counters if counters is not None else {}
+    counters.setdefault("updates", 0)
+    counters.setdefault("empty", 0)
+    counters.setdefault("skipped_nonfinite", 0)
+    counters.setdefault("skipped_invalid", 0)
+    counters["updates"] += 1
+
+    if not isinstance(current_weights, dict):
+        current_weights = {}
+    if not isinstance(domain_val_bpc, dict):
+        domain_val_bpc = {}
+    keys = sorted(
+        str(k) for k in (set(current_weights.keys()) | set(domain_val_bpc.keys()))
+        if str(k).strip()
+    )
     if not keys:
+        counters["empty"] += 1
         return {}
-    ref = ref_bpc or {}
-    mean_bpc = sum(domain_val_bpc.values()) / len(domain_val_bpc) if domain_val_bpc else 0.0
-    updated = {}
+
+    sanitized_bpc = {}
+    for raw_key, raw_val in domain_val_bpc.items():
+        key = str(raw_key)
+        if not key.strip():
+            counters["skipped_invalid"] += 1
+            continue
+        val = finite_float(raw_val)
+        if val is None:
+            counters["skipped_nonfinite"] += 1
+            continue
+        sanitized_bpc[key] = val
+    if not sanitized_bpc:
+        counters["empty"] += 1
+        return {}
+
+    step = finite_float(step_size, 0.0)
+    step = max(0.0, min(8.0, step))
+    floor = finite_float(replay_floor, finite_float(min_w, 0.02))
+    lo = max(0.0, min(floor, 1.0 / float(len(keys))))
+    hi = max(lo, min(finite_float(max_w, 0.80), 1.0 - lo * (len(keys) - 1)))
+
+    ref = ref_bpc if isinstance(ref_bpc, dict) else {}
+    var_map = domain_val_var if isinstance(domain_val_var, dict) else {}
+    mean_bpc = sum(sanitized_bpc.values()) / float(len(sanitized_bpc))
+
+    raw_weights = {}
     for k in keys:
-        base_w = max(min_w, float(current_weights.get(k, 1.0 / len(keys))))
-        if k in domain_val_bpc:
-            baseline = float(ref.get(k, mean_bpc))
-            excess = max(-4.0, min(4.0, float(domain_val_bpc[k]) - baseline))
-            w = base_w * math.exp(step_size * excess)
+        base_w = finite_float(current_weights.get(k, 1.0 / float(len(keys))))
+        if base_w is None or base_w <= 0.0:
+            base_w = 1.0 / float(len(keys))
+        if k in sanitized_bpc:
+            baseline = finite_float(ref.get(k), mean_bpc)
+            if baseline is None:
+                baseline = mean_bpc
+            variance = finite_float(var_map.get(k), 1.0) if var_map else 1.0
+            variance = max(0.0, variance)
+            std = math.sqrt(variance + 1e-6)
+            excess = max(-4.0, min(4.0, (sanitized_bpc[k] - baseline) / std))
+            w = base_w * math.exp(step * excess)
         else:
             w = base_w
-        updated[k] = max(min_w, min(max_w, w))
-    total = sum(updated.values())
-    if total <= 0.0:
-        return {k: round(1.0 / len(keys), 6) for k in keys}
-    return {k: round(v / total, 6) for k, v in updated.items()}
+        if not math.isfinite(w) or w <= 0.0:
+            counters["skipped_nonfinite"] += 1
+            w = lo if lo > 0.0 else 1e-9
+        raw_weights[k] = w
+
+    projected = project_weight_map(raw_weights, floor=lo, ceiling=hi, total=1.0)
+    return projected
 
 
-def apply_curriculum_stage(sources: list, stage: str, boost_domains: list, boost_factor: float) -> None:
-    """W2500-0901: Two-phase stable-then-anneal weight adjustment."""
-    if stage != "anneal" or not boost_domains or boost_factor <= 1.0:
-        return
-    needles = [d.strip().lower() for d in boost_domains if d.strip()]
+class MixStateCheckpoint:
+    """Checkpointable DoReMi mix state with explicit per-domain replay floors."""
+
+    def __init__(self, path: str = "", min_w: float = 0.02, max_w: float = 0.80,
+                 replay_floor: float = None) -> None:
+        self.path = path
+        self.min_w = max(0.0, finite_float(min_w, 0.02))
+        self.max_w = max(self.min_w, finite_float(max_w, 0.80))
+        self.replay_floor = self.min_w if replay_floor is None else max(self.min_w, finite_float(replay_floor, self.min_w))
+        self.weights = {}
+        self.updates = 0
+        self.errors = collections.Counter()
+        if path and os.path.exists(path):
+            self.load(path)
+
+    def snapshot(self) -> dict:
+        return {
+            "weights": dict(sorted(self.weights.items())),
+            "updates": int(self.updates),
+            "replay_floor": self.replay_floor,
+            "min_w": self.min_w,
+            "max_w": self.max_w,
+        }
+
+    def save(self, path: str = "") -> int:
+        target = path or self.path
+        if not target:
+            return ERR_EMPTY_INPUT
+        try:
+            atomic_write_json(target, self.snapshot())
+        except OSError:
+            self.errors["io"] += 1
+            return ERR_IO
+        return ERR_OK
+
+    def load(self, path: str = "") -> int:
+        target = path or self.path
+        data = load_json_map(target)
+        if not isinstance(data, dict) or "weights" not in data:
+            self.errors["empty_set"] += 1
+            return ERR_EMPTY_SET
+        weights = data.get("weights", {})
+        self.weights = {
+            str(k): finite_float(v, 0.0) for k, v in weights.items()
+        } if isinstance(weights, dict) else {}
+        self.updates = int(data.get("updates", 0) or 0)
+        self.replay_floor = finite_float(data.get("replay_floor"), self.replay_floor)
+        return ERR_OK
+
+    def apply_losses(self, domain_val_bpc: dict, ref_bpc: dict = None,
+                     step_size: float = 0.5, domain_val_var: dict = None) -> dict:
+        updated = doremi_update_weights(
+            self.weights,
+            domain_val_bpc,
+            ref_bpc=ref_bpc,
+            step_size=step_size,
+            min_w=self.min_w,
+            max_w=self.max_w,
+            domain_val_var=domain_val_var,
+            replay_floor=self.replay_floor,
+            counters=self.errors,
+        )
+        if updated:
+            self.weights = updated
+            self.updates += 1
+            if self.path:
+                self.save(self.path)
+        return updated
+
+
+def apply_curriculum_stage(sources: list, stage: str, boost_domains: list, boost_factor: float) -> int:
+    """Two-phase stable-then-anneal weight adjustment with deterministic error codes."""
+    if not isinstance(sources, list) or not sources:
+        return ERR_EMPTY_SET
+    if not isinstance(stage, str):
+        return ERR_INVALID_TYPE
+    factor = finite_float(boost_factor)
+    if factor is None:
+        return ERR_NON_FINITE
+    if factor <= 1.0:
+        return ERR_OUT_OF_RANGE
+    factor = min(factor, 1e6)
+    if stage != "anneal" or not boost_domains:
+        return ERR_OK
+    needles = [str(d).strip().lower() for d in boost_domains if str(d).strip()]
+    if not needles:
+        return ERR_EMPTY_SET
     for src in sources:
-        hay = f"{src.dataset}|{src.config}|{src.key}".lower()
+        if not hasattr(src, "weight"):
+            continue
+        current = finite_float(getattr(src, "weight"), 0.0)
+        if current is None or current < 0.0:
+            current = 0.0
+        hay = f"{getattr(src, 'dataset', '')}|{getattr(src, 'config', '')}|{getattr(src, 'key', '')}".lower()
         if any(nd in hay for nd in needles):
-            src.weight *= boost_factor
-    total = sum(s.weight for s in sources)
+            current *= factor
+        src.weight = current
+    total = sum(finite_float(s.weight, 0.0) or 0.0 for s in sources)
     if total > 0.0:
         for src in sources:
-            src.weight /= total
+            src.weight = (finite_float(src.weight, 0.0) or 0.0) / total
+    else:
+        share = 1.0 / float(len(sources))
+        for src in sources:
+            src.weight = share
+    return ERR_OK
 
 
 class ReplayBuffer:
-    def __init__(self, path: str, seed: int) -> None:
-        with open(path, "rb") as f:
-            self.data = f.read()
+    def __init__(self, path: str, seed: int, max_sample_bytes: int = 8 * 1024 * 1024) -> None:
+        self.path = path
+        self.data = b""
+        self.load_error = ERR_OK
+        try:
+            with open(path, "rb") as f:
+                self.data = f.read()
+        except OSError:
+            self.load_error = ERR_IO
         self.n = len(self.data)
+        self.max_sample_bytes = max(1, int(max_sample_bytes))
         self.rng = random.Random(seed)
+        self.samples = 0
+        self.bytes_sampled = 0
+        self.last_error = ERR_OK
+
+    def capacity_bytes(self) -> int:
+        return self.n
+
+    def total_bytes(self) -> int:
+        return self.n
 
     def sample_bytes(self, length: int) -> bytes:
-        if self.n == 0 or length <= 0:
+        self.last_error = ERR_OK
+        if not isinstance(length, int) or isinstance(length, bool):
+            self.last_error = ERR_INVALID_TYPE
             return b""
+        if length <= 0:
+            self.last_error = ERR_OUT_OF_RANGE
+            return b""
+        if self.n == 0:
+            self.last_error = ERR_EMPTY_INPUT
+            return b""
+        out_len = min(length, self.max_sample_bytes)
         start = self.rng.randrange(0, self.n)
-        if start + length <= self.n:
-            return self.data[start:start + length]
-        out = bytearray(self.data[start:])
-        while len(out) < length:
-            need = length - len(out)
-            out.extend(self.data[:min(need, self.n)])
-        return bytes(out)
+        if start + out_len <= self.n:
+            out = self.data[start:start + out_len]
+        else:
+            out = bytearray(self.data[start:])
+            while len(out) < out_len:
+                need = out_len - len(out)
+                out.extend(self.data[:min(need, self.n)])
+            out = bytes(out)
+        self.samples += 1
+        self.bytes_sampled += len(out)
+        return out
+
+    def stats(self) -> dict:
+        return {
+            "path": self.path,
+            "capacity_bytes": self.n,
+            "samples": self.samples,
+            "bytes_sampled": self.bytes_sampled,
+            "load_error": error_code_name(self.load_error),
+        }
 
 
 def source_key(entry: dict) -> str:
@@ -599,39 +1300,79 @@ def select_weighted(weights: list, rng: random.Random) -> int:
 
 
 class DeficitRoundRobinScheduler:
-    """W2500-0752: Weighted Deficit Round-Robin byte scheduler."""
+    """Weighted Deficit Round-Robin byte scheduler with bounded deficits."""
 
     def __init__(self, sources: list, quantum: float = 4096.0) -> None:
-        self.sources = sources
-        self.quantum = max(256.0, float(quantum))
-        self.deficits = {i: 0.0 for i in range(len(sources))}
+        self.sources = list(sources) if sources else []
+        q = finite_float(quantum, 4096.0)
+        self.quantum = max(1.0, min(q, 1e12))
+        self.deficits = {i: 0.0 for i in range(len(self.sources))}
         self._rr_pos = 0
+        self.schedules = 0
+        self.charges = 0
+        self.bytes_served = 0
+        self.last_error = ERR_OK
 
     def next_index(self, active: list) -> int:
+        self.last_error = ERR_OK
         if not active:
+            self.last_error = ERR_EMPTY_SET
             return -1
-        total_w = sum(self.sources[i].weight for i in active)
+        valid = []
+        for i in active:
+            if isinstance(i, int) and 0 <= i < len(self.sources):
+                try:
+                    w = finite_float(getattr(self.sources[i], "weight", 0.0), 0.0)
+                except Exception:
+                    w = 0.0
+                if w is not None and w >= 0.0:
+                    valid.append(i)
+        if not valid:
+            self.last_error = ERR_OUT_OF_RANGE
+            return -1
+        total_w = sum(finite_float(getattr(self.sources[i], "weight", 0.0), 0.0) or 0.0 for i in valid)
         if total_w <= 0.0:
             return 0
-        # Replenish deficit for all active sources proportional to weight
-        for i in active:
-            self.deficits[i] += self.quantum * (self.sources[i].weight / total_w)
-        # Pick active source with highest deficit (tie-break by round-robin)
+        for i in valid:
+            self.deficits[i] += self.quantum * ((finite_float(getattr(self.sources[i], "weight", 0.0), 0.0) or 0.0) / total_w)
+            self.deficits[i] = min(self.deficits[i], self.quantum * 1e6)
         best_pos = 0
         best_val = -1e30
-        n = len(active)
+        n = len(valid)
         for step in range(n):
             pos = (self._rr_pos + step) % n
-            idx = active[pos]
+            idx = valid[pos]
             val = self.deficits[idx]
             if val > best_val:
                 best_val = val
                 best_pos = pos
         self._rr_pos = (best_pos + 1) % n
+        self.schedules += 1
         return best_pos
 
-    def charge(self, source_idx: int, n_bytes: int) -> None:
-        self.deficits[source_idx] -= float(max(1, n_bytes))
+    def charge(self, source_idx: int, n_bytes: int) -> int:
+        if not isinstance(source_idx, int) or source_idx < 0 or source_idx >= len(self.sources):
+            self.last_error = ERR_OUT_OF_RANGE
+            return ERR_OUT_OF_RANGE
+        amount = finite_float(n_bytes, 0.0)
+        if amount is None or amount < 0.0:
+            self.last_error = ERR_OUT_OF_RANGE
+            return ERR_OUT_OF_RANGE
+        self.deficits[source_idx] -= float(max(0.0, amount))
+        self.charges += 1
+        self.bytes_served += int(max(0.0, amount))
+        self.last_error = ERR_OK
+        return ERR_OK
+
+    def stats(self) -> dict:
+        return {
+            "sources": len(self.sources),
+            "quantum": self.quantum,
+            "schedules": self.schedules,
+            "charges": self.charges,
+            "bytes_served": self.bytes_served,
+            "deficits": {str(k): round(v, 4) for k, v in sorted(self.deficits.items())},
+        }
 
 
 def dry_run_mix(sources: list, draws: int, seed: int) -> dict:
@@ -687,7 +1428,7 @@ def discover_parquet_shards(dataset: str, config: str, split: str, fetcher=None)
 
 
 class CrossPageParagraphDedup:
-    """W2500-0761: Cross-page rolling dedup window over the last 256 paragraph hashes."""
+    """Cross-page rolling dedup window over the last ``maxlen`` paragraph hashes."""
 
     def __init__(self, maxlen: int = 256) -> None:
         self.maxlen = max(1, int(maxlen))
@@ -695,14 +1436,41 @@ class CrossPageParagraphDedup:
         self.seen = set()
         self.dropped = 0
         self.kept = 0
+        self.paragraphs_seen = 0
+        self.empty_skipped = 0
+        self.rejected_malformed = 0
+        self.last_error = ERR_OK
 
-    def filter_text(self, text: str) -> str:
+    def filter_text(self, text) -> str:
+        self.last_error = ERR_OK
+        if isinstance(text, (bytes, bytearray, memoryview)):
+            try:
+                text = bytes(text).decode("utf-8", errors="strict")
+            except UnicodeDecodeError:
+                self.rejected_malformed += 1
+                self.last_error = ERR_MALFORMED_UTF8
+                return ""
+        elif not isinstance(text, str):
+            self.rejected_malformed += 1
+            self.last_error = ERR_INVALID_TYPE
+            return ""
+        if not text:
+            self.empty_skipped += 1
+            self.last_error = ERR_EMPTY_INPUT
+            return ""
         out_paras = []
         for para in text.split("\n\n"):
             norm = " ".join(para.split()).strip()
             if not norm:
                 continue
-            h = hashlib.blake2b(norm.encode("utf-8", errors="ignore"), digest_size=16).digest()
+            self.paragraphs_seen += 1
+            try:
+                digest_input = norm.encode("utf-8", errors="strict")
+            except UnicodeEncodeError:
+                self.rejected_malformed += 1
+                self.last_error = ERR_MALFORMED_UTF8
+                continue
+            h = hashlib.blake2b(digest_input, digest_size=16).digest()
             if h in self.seen:
                 self.dropped += 1
                 continue
@@ -715,22 +1483,86 @@ class CrossPageParagraphDedup:
             out_paras.append(para)
         return "\n\n".join(out_paras)
 
+    def stats(self) -> dict:
+        return {
+            "maxlen": self.maxlen,
+            "paragraphs_seen": self.paragraphs_seen,
+            "kept": self.kept,
+            "dropped": self.dropped,
+            "queued": len(self.queue),
+            "overlap_rate": (self.dropped / float(self.paragraphs_seen)) if self.paragraphs_seen else 0.0,
+            "empty_skipped": self.empty_skipped,
+            "rejected_malformed": self.rejected_malformed,
+        }
 
-def strict_utf8_bytes(text_or_bytes, counters: dict) -> bytes:
-    """W2500-0762: Malformed-UTF8 row skip with counters."""
-    counters.setdefault("checked", 0)
-    counters.setdefault("malformed_utf8", 0)
+    def to_state(self) -> dict:
+        return {
+            "maxlen": self.maxlen,
+            "hashes": [h.hex() for h in self.queue],
+        }
+
+    def save(self, path: str) -> str:
+        if not path:
+            return ""
+        atomic_write_json(path, self.to_state())
+        return path
+
+    @classmethod
+    def from_state(cls, state: dict) -> "CrossPageParagraphDedup":
+        state = state if isinstance(state, dict) else {}
+        obj = cls(maxlen=int(state.get("maxlen", 256) or 256))
+        for hex_hash in state.get("hashes", [])[-obj.maxlen:]:
+            try:
+                h = bytes.fromhex(str(hex_hash))
+            except ValueError:
+                continue
+            if h not in obj.seen:
+                obj.seen.add(h)
+                obj.queue.append(h)
+        return obj
+
+    @classmethod
+    def load(cls, path: str) -> "CrossPageParagraphDedup":
+        return cls.from_state(load_json_map(path))
+
+
+def strict_utf8_bytes(text_or_bytes, counters: dict = None) -> bytes:
+    """Strict UTF-8 validation with structured counter increments.
+
+    Returns the encoded byte payload for valid, non-empty UTF-8 input and
+    ``b""`` for empty, malformed, or non-text input.
+    """
+    counters = counters if counters is not None else {}
+    for key in ("checked", "accepted_utf8", "malformed_utf8", "empty_utf8", "rejected_non_utf8"):
+        counters.setdefault(key, 0)
     counters["checked"] += 1
-    try:
-        if isinstance(text_or_bytes, bytes):
-            decoded = text_or_bytes.decode("utf-8", errors="strict")
-            return decoded.encode("utf-8", errors="strict")
-        if isinstance(text_or_bytes, str):
-            return text_or_bytes.encode("utf-8", errors="strict")
-    except (UnicodeDecodeError, UnicodeEncodeError):
-        counters["malformed_utf8"] += 1
-        return b""
+    if isinstance(text_or_bytes, (bytes, bytearray, memoryview)):
+        raw = bytes(text_or_bytes)
+        try:
+            raw.decode("utf-8", errors="strict")
+        except UnicodeDecodeError:
+            counters["malformed_utf8"] += 1
+            counters["rejected_non_utf8"] += 1
+            return b""
+        if not raw:
+            counters["empty_utf8"] += 1
+            return b""
+        counters["accepted_utf8"] += 1
+        return raw
+    if isinstance(text_or_bytes, str):
+        try:
+            raw = text_or_bytes.encode("utf-8", errors="strict")
+        except UnicodeEncodeError:
+            counters["malformed_utf8"] += 1
+            counters["rejected_non_utf8"] += 1
+            return b""
+        if not raw:
+            counters["empty_utf8"] += 1
+            return b""
+        counters["accepted_utf8"] += 1
+        return raw
     counters["malformed_utf8"] += 1
+    counters["rejected_non_utf8"] += 1
     return b""
 
 
@@ -910,14 +1742,36 @@ def stream_weighted_sources(sources: list, batch_rows: int, max_bytes: int, seed
                             min_byte_entropy: float = 0.0,
                             flush_bytes: int = 0,
                             ramp_rows: int = 0,
-                            decontam=None) -> int:
+                            decontam=None,
+                            shard_stats: dict = None,
+                            avoid_row_repeats: bool = False,
+                            replay_scheduler=None) -> int:
+    if not sources:
+        return 1
     active = [i for i, src in enumerate(sources) if src.weight > 0.0 and not src.exhausted]
     if not active:
         return 1
     rng = random.Random(seed)
     drr = DeficitRoundRobinScheduler(sources) if scheduler_mode == "drr" else None
     ramper = DatasetWeightRamper({s.key: s.weight for s in sources}, ramp_rows=ramp_rows) if ramp_rows > 0 else None
-    r_ratio = min(max(replay_ratio, 0.0), 0.90) if replay_buf else 0.0
+    r_ratio = min(max(finite_float(replay_ratio, 0.0), 0.0), 0.90) if replay_buf else 0.0
+    entropy_floor = finite_float(min_byte_entropy, 0.0)
+    if entropy_floor is None or entropy_floor < 0.0:
+        entropy_floor = 0.0
+    min_rb = max(0, int(finite_float(min_row_bytes, 0.0) or 0.0))
+    max_rb = max(0, int(finite_float(max_row_bytes, 0.0) or 0.0))
+    flush_at = max(0, int(finite_float(flush_bytes, 0.0) or 0.0))
+    stats = shard_stats if isinstance(shard_stats, dict) else {}
+    stats.setdefault("rows", {s.key: 0 for s in sources})
+    stats.setdefault("bytes", {s.key: 0 for s in sources})
+    stats.setdefault("errors", {s.key: 0 for s in sources})
+    filtered = collections.Counter()
+    stats["filtered"] = filtered
+    stats["utf8"] = stats.get("utf8", {})
+    stats.setdefault("duplicate_rows_skipped", 0)
+    stats.setdefault("emitted_bytes", 0)
+    stats.setdefault("cursor_commits", 0)
+    cycle_seen = set()
     emitted = 0
     fetched_any = False
     pending_buf = bytearray()
@@ -929,10 +1783,14 @@ def stream_weighted_sources(sources: list, batch_rows: int, max_bytes: int, seed
             choice_in_pool = drr.next_index(pool)
         else:
             active_weights = [
-                ramper.effective_weight(sources[i].key) if ramper is not None else sources[i].weight
+                finite_float(ramper.effective_weight(sources[i].key), 0.0)
+                if ramper is not None else (finite_float(sources[i].weight, 0.0) or 0.0)
                 for i in pool
             ]
             choice_in_pool = select_weighted(active_weights, rng)
+        if not pool:
+            break
+        choice_in_pool = max(0, min(int(choice_in_pool), len(pool) - 1))
         src_idx = pool[choice_in_pool]
         src = sources[src_idx]
         try:
@@ -943,6 +1801,7 @@ def stream_weighted_sources(sources: list, batch_rows: int, max_bytes: int, seed
                 ramper.observe(src.key)
         except Exception as exc:
             src.failed = True
+            stats["errors"][src.key] = stats["errors"].get(src.key, 0) + 1
             sys.stderr.write(f"[stream_parquet] source {src.key} failed: {exc}\n")
             if health_tracker is not None:
                 tripped = health_tracker.record_failure(src.key)
@@ -959,32 +1818,51 @@ def stream_weighted_sources(sources: list, batch_rows: int, max_bytes: int, seed
         if src.index == 1:
             sync_offsets(sources, offsets_state)
             save_offsets(offsets_path, offsets_state)
+            stats["cursor_commits"] += 1
 
         if not isinstance(item, dict):
+            stats["errors"][src.key] = stats["errors"].get(src.key, 0) + 1
+            filtered["malformed_row"] += 1
             sys.stderr.write(f"[stream_parquet] discarding malformed row from {src.key}\n")
             continue
         row = item.get("row", {})
         if not isinstance(row, dict):
+            stats["errors"][src.key] = stats["errors"].get(src.key, 0) + 1
+            filtered["malformed_payload"] += 1
             sys.stderr.write(f"[stream_parquet] discarding row with non-object payload from {src.key}\n")
             continue
+        if avoid_row_repeats:
+            row_id = item.get("row_idx", src.cursor)
+            row_key = (src.key, row_id)
+            if row_key in cycle_seen:
+                stats["duplicate_rows_skipped"] += 1
+                filtered["duplicate_row"] += 1
+                continue
+            cycle_seen.add(row_key)
         text = resolve_text_field(row, src.field)
         if not text:
+            filtered["empty_text"] += 1
             continue
         if getattr(src, "norm_mode", ""):
             text = normalize_field_text(text, src.norm_mode)
-        if min_byte_entropy > 0.0 and not row_passes_min_entropy(text, min_byte_entropy):
+        if entropy_floor > 0.0 and not row_passes_min_entropy(text, entropy_floor):
+            filtered["low_entropy"] += 1
             continue
         if emit_basin_headers:
             text = format_basin_header(getattr(src, "domain", src.dataset), basin_header_fmt) + text
         if decontam is not None and decontam.is_contaminated(text):
+            filtered["decontaminated"] += 1
             continue
         if cross_page_dedup is not None:
             text = cross_page_dedup.filter_text(text)
             if not text:
+                filtered["cross_page_dup"] += 1
                 continue
         if qfilter is not None and not qfilter.accept(text):
+            filtered["quality"] += 1
             continue
         if dedup is not None and dedup.is_duplicate(text):
+            filtered["dedup"] += 1
             continue
 
         sep = "\x1e" if doc_sentinel else "\n\n"
@@ -993,32 +1871,42 @@ def stream_weighted_sources(sources: list, batch_rows: int, max_bytes: int, seed
             utf8_counters = getattr(stream_weighted_sources, "_utf8_counters", {"checked": 0, "malformed_utf8": 0})
             stream_weighted_sources._utf8_counters = utf8_counters
             chunk = strict_utf8_bytes(clean_text, utf8_counters)
+            stats["utf8"] = dict(utf8_counters)
             if not chunk:
+                filtered["malformed_utf8"] += 1
                 continue
         else:
             chunk = clean_text.encode("utf-8", errors="ignore")
-        if min_row_bytes > 0 and len(chunk) < min_row_bytes:
+        if min_rb > 0 and len(chunk) < min_rb:
+            filtered["too_small_row"] += 1
             continue
-        if max_row_bytes > 0 and len(chunk) > max_row_bytes:
+        if max_rb > 0 and len(chunk) > max_rb:
+            filtered["too_large_row"] += 1
             continue
-        # W2500-0757: Page-level byte accounting with clipped emission for byte-exact max_bytes
         if max_bytes > 0 and emitted + len(chunk) > max_bytes:
             chunk = chunk[: max(0, max_bytes - emitted)]
         if not chunk:
             break
-        if flush_bytes > 0:
+        if flush_at > 0:
             pending_buf.extend(chunk)
-            if len(pending_buf) >= flush_bytes:
+            if len(pending_buf) >= flush_at:
                 out_stream.write(bytes(pending_buf))
                 pending_buf.clear()
         else:
             out_stream.write(chunk)
         emitted += len(chunk)
+        stats["rows"][src.key] = stats["rows"].get(src.key, 0) + 1
+        stats["bytes"][src.key] = stats["bytes"].get(src.key, 0) + len(chunk)
+        stats["emitted_bytes"] = emitted
         if drr is not None:
             drr.charge(src_idx, len(chunk))
         if replay_buf is not None and r_ratio > 0.0:
             rep_len = max(512, int(len(chunk) * (r_ratio / (1.0 - r_ratio))))
-            rep_chunk = replay_buf.sample_bytes(rep_len) + b"\n\n"
+            if replay_scheduler is not None:
+                rep_raw = replay_scheduler.sample(length=rep_len)
+            else:
+                rep_raw = replay_buf.sample_bytes(rep_len)
+            rep_chunk = rep_raw + b"\n\n"
             out_stream.write(rep_chunk)
             emitted += len(rep_chunk)
         out_stream.flush()
@@ -1029,6 +1917,7 @@ def stream_weighted_sources(sources: list, batch_rows: int, max_bytes: int, seed
         out_stream.write(bytes(pending_buf))
         out_stream.flush()
         pending_buf.clear()
+    stats["emitted_bytes"] = emitted
     if not fetched_any and any(src.failed for src in sources):
         return 1
     return 0
@@ -1158,15 +2047,22 @@ class ByteBigramBandFilter:
 
 
 class ByteReservoirReplayBuffer:
-    """W2500-0776 & W2500-0777: Byte-capped reservoir replay buffer with per-domain slabs."""
+    """Byte-capped reservoir replay buffer with per-domain slabs and strict validation."""
 
-    def __init__(self, capacity_bytes: int = 1048576, per_domain: bool = True, seed: int = 42) -> None:
-        self.capacity_bytes = max(1024, int(capacity_bytes))
+    def __init__(self, capacity_bytes: int = 1048576, per_domain: bool = True, seed: int = 42,
+                 contamination_gate=None) -> None:
+        self.capacity_bytes = max(1, int(capacity_bytes))
         self.per_domain = bool(per_domain)
         self.rng = random.Random(seed)
+        self.contamination_gate = contamination_gate
         self.slabs = {}        # domain -> list[bytes]
         self.slab_bytes = {}   # domain -> int
         self.slab_seen = {}    # domain -> int
+        self.rejected_empty = 0
+        self.rejected_malformed = 0
+        self.rejected_contaminated = 0
+        self.rejected_capacity = 0
+        self.last_error = ERR_OK
 
     def _key(self, domain: str) -> str:
         return domain if self.per_domain else "_global"
@@ -1174,13 +2070,56 @@ class ByteReservoirReplayBuffer:
     def _slab_cap(self) -> int:
         if not self.per_domain or not self.slabs:
             return self.capacity_bytes
-        return max(512, self.capacity_bytes // max(1, len(self.slabs)))
+        return max(1, self.capacity_bytes // max(1, len(self.slabs)))
 
-    def add(self, text: str, domain: str = "default") -> None:
-        raw = text.encode("utf-8", errors="ignore")
+    def _is_contaminated(self, raw: bytes) -> bool:
+        gate = self.contamination_gate
+        if gate is None:
+            return False
+        try:
+            text = raw.decode("utf-8", errors="strict")
+        except UnicodeDecodeError:
+            return True
+        if hasattr(gate, "is_contaminated"):
+            return bool(gate.is_contaminated(text))
+        if callable(gate):
+            return bool(gate(text))
+        return False
+
+    def add(self, text, domain: str = "default", priority: float = 1.0) -> int:
+        self.last_error = ERR_OK
+        if isinstance(text, (bytes, bytearray, memoryview)):
+            raw = bytes(text)
+            try:
+                raw.decode("utf-8", errors="strict")
+            except UnicodeDecodeError:
+                self.rejected_malformed += 1
+                self.last_error = ERR_MALFORMED_UTF8
+                return ERR_MALFORMED_UTF8
+        elif isinstance(text, str):
+            try:
+                raw = text.encode("utf-8", errors="strict")
+            except UnicodeEncodeError:
+                self.rejected_malformed += 1
+                self.last_error = ERR_MALFORMED_UTF8
+                return ERR_MALFORMED_UTF8
+        else:
+            self.rejected_malformed += 1
+            self.last_error = ERR_INVALID_TYPE
+            return ERR_INVALID_TYPE
         if not raw:
-            return
-        k = self._key(domain)
+            self.rejected_empty += 1
+            self.last_error = ERR_EMPTY_INPUT
+            return ERR_EMPTY_INPUT
+        if len(raw) > self.capacity_bytes:
+            self.rejected_capacity += 1
+            self.last_error = ERR_CAPACITY
+            return ERR_CAPACITY
+        if self._is_contaminated(raw):
+            self.rejected_contaminated += 1
+            self.last_error = ERR_OUT_OF_RANGE
+            return ERR_OUT_OF_RANGE
+        k = self._key(str(domain))
         if k not in self.slabs:
             self.slabs[k] = []
             self.slab_bytes[k] = 0
@@ -1192,28 +2131,54 @@ class ByteReservoirReplayBuffer:
             self.slabs[k].append(raw)
             self.slab_bytes[k] += len(raw)
         elif self.slabs[k]:
-            # Reservoir replacement with probability len(slab) / seen
             j = self.rng.randrange(seen)
             if j < len(self.slabs[k]):
                 old = self.slabs[k][j]
                 self.slab_bytes[k] += len(raw) - len(old)
                 self.slabs[k][j] = raw
+        else:
+            self.rejected_capacity += 1
+            self.last_error = ERR_CAPACITY
+            return ERR_CAPACITY
+        return ERR_OK
 
     def sample(self, domain: str = "default") -> bytes:
-        k = self._key(domain)
+        self.last_error = ERR_OK
+        k = self._key(str(domain))
         buf = self.slabs.get(k)
         if not buf:
-            # Fallback to any populated slab
-            for v in self.slabs.values():
-                if v:
-                    buf = v
+            for name in sorted(self.slabs):
+                if self.slabs[name]:
+                    buf = self.slabs[name]
                     break
         if not buf:
+            self.last_error = ERR_EMPTY_INPUT
             return b""
         return self.rng.choice(buf)
 
+    def sample_bytes(self, length: int, domain: str = "default") -> bytes:
+        out = self.sample(domain)
+        if length <= 0 or not out:
+            return b""
+        return out[:int(length)]
+
     def total_bytes(self) -> int:
         return sum(self.slab_bytes.values())
+
+    def capacity_bytes_total(self) -> int:
+        return self.capacity_bytes
+
+    def stats(self) -> dict:
+        return {
+            "capacity_bytes": self.capacity_bytes,
+            "total_bytes": self.total_bytes(),
+            "domains": {k: self.slab_bytes.get(k, 0) for k in sorted(self.slabs)},
+            "seen": {k: self.slab_seen.get(k, 0) for k in sorted(self.slabs)},
+            "rejected_empty": self.rejected_empty,
+            "rejected_malformed": self.rejected_malformed,
+            "rejected_contaminated": self.rejected_contaminated,
+            "rejected_capacity": self.rejected_capacity,
+        }
 
 
 class ProgrammaticMathGenerator:
@@ -1318,14 +2283,30 @@ class MultiShardPageCursor:
         return ds, off, self.batch_rows
 
 
-def loss_feedback_interleave_weights(sources: list, sitrep_path: str, eta: float = 0.15) -> dict:
-    """W2500-0756: Read per-domain BPC from sitrep.json and nudge shares by eta*(mean_bpc - domain_bpc)."""
-    if not sources or not sitrep_path or not os.path.isfile(sitrep_path):
+def loss_feedback_interleave_weights(sources: list, sitrep_path: str, eta: float = 0.15,
+                                     domain_val_var: dict = None,
+                                     replay_floor: float = 0.02,
+                                     counters: dict = None) -> dict:
+    """Nudge shares by ``eta * (domain_bpc - mean_bpc)`` with variance normalization and floors."""
+    counters = counters if counters is not None else {}
+    counters.setdefault("calls", 0)
+    counters.setdefault("empty", 0)
+    counters.setdefault("skipped_nonfinite", 0)
+    counters["calls"] += 1
+    if not isinstance(sources, list) or not sources or not sitrep_path or not os.path.isfile(sitrep_path):
+        counters["empty"] += 1
         return {}
+    step = finite_float(eta, 0.0)
+    if step is None or step < 0.0:
+        counters["skipped_nonfinite"] += 1
+        return {}
+    step = min(step, 1.0)
     try:
         with open(sitrep_path, "r", encoding="utf-8") as f:
             sr = json.load(f)
-    except Exception:
+    except (OSError, ValueError, json.JSONDecodeError):
+        return {}
+    if not isinstance(sr, dict):
         return {}
     dom_bpc = {}
     sc = sr.get("scorecard") or {}
@@ -1333,46 +2314,65 @@ def loss_feedback_interleave_weights(sources: list, sitrep_path: str, eta: float
     if isinstance(raw_dom, dict):
         for k, v in raw_dom.items():
             if isinstance(v, dict) and v.get("val_bpc") is not None:
-                dom_bpc[k.lower()] = float(v["val_bpc"])
-            elif isinstance(v, (int, float)):
-                dom_bpc[k.lower()] = float(v)
+                val = finite_float(v["val_bpc"])
+            elif isinstance(v, (int, float)) and not isinstance(v, bool):
+                val = finite_float(v)
+            else:
+                val = None
+            if val is None:
+                counters["skipped_nonfinite"] += 1
+                continue
+            dom_bpc[str(k).lower()] = val
     if not dom_bpc:
         return {}
-    mean_bpc = sum(dom_bpc.values()) / len(dom_bpc)
+    mean_bpc = sum(dom_bpc.values()) / float(len(dom_bpc))
+    var_map = domain_val_var if isinstance(domain_val_var, dict) else {}
+
     updated = {}
+    raw_weights = {}
     for src in sources:
-        name = src.dataset.lower()
+        name = str(getattr(src, "dataset", "")).lower()
         bpc = None
-        for dk, dv in dom_bpc.items():
+        for dk in sorted(dom_bpc):
             if dk in name:
-                bpc = dv
+                bpc = dom_bpc[dk]
                 break
         if bpc is not None:
-            new_w = src.weight + eta * (bpc - mean_bpc)
-            src.weight = max(0.02, min(0.60, new_w))
-            updated[src.dataset] = round(src.weight, 4)
-    tot = sum(src.weight for src in sources)
-    if tot > 0.0:
-        for src in sources:
-            src.weight /= tot
-            if src.dataset in updated:
-                updated[src.dataset] = round(src.weight, 4)
+            base = finite_float(getattr(src, "weight", 0.0), 0.0)
+            variance = finite_float(var_map.get(name, 1.0), 1.0) if var_map else 1.0
+            std = math.sqrt(max(0.0, variance) + 1e-6)
+            excess = max(-4.0, min(4.0, (bpc - mean_bpc) / std))
+            new_w = (base or 0.0) + step * excess
+            raw_weights[getattr(src, "dataset", name)] = new_w
+            updated[getattr(src, "dataset", name)] = round(new_w, 4)
+        else:
+            raw_weights[getattr(src, "dataset", name)] = finite_float(getattr(src, "weight", 0.0), 0.0) or 0.0
+    if not raw_weights:
+        return {}
+    floor = max(0.0, min(finite_float(replay_floor, 0.02), 1.0 / float(len(sources))))
+    projected = project_weight_map(raw_weights, floor=floor, ceiling=0.60, total=1.0)
+    for src in sources:
+        name = getattr(src, "dataset", str(id(src)))
+        if name in projected:
+            src.weight = projected[name]
+            updated[name] = round(src.weight, 4)
     return updated
 
 
-def apply_anneal_30pct(sources: list, target_domain: str) -> None:
-    """W2500-0902: Anneal upweight of candidate domain to 30%, remainder uniform."""
-    if not sources or not target_domain:
-        return
+def apply_anneal_30pct(sources: list, target_domain: str) -> int:
+    """Anneal upweight of candidate domain to 30%, remainder uniform."""
+    if not isinstance(sources, list) or not sources or not target_domain or not isinstance(target_domain, str):
+        return ERR_EMPTY_SET
     tlow = target_domain.lower()
-    matched = [s for s in sources if tlow in s.dataset.lower()]
-    others = [s for s in sources if tlow not in s.dataset.lower()]
+    matched = [s for s in sources if tlow in str(getattr(s, "dataset", "")).lower()]
+    others = [s for s in sources if tlow not in str(getattr(s, "dataset", "")).lower()]
     if not matched or not others:
-        return
+        return ERR_EMPTY_SET
     for s in matched:
         s.weight = 0.30 / len(matched)
     for s in others:
         s.weight = 0.70 / len(others)
+    return ERR_OK
 
 
 
@@ -1727,26 +2727,47 @@ def normalize_field_text(text: str, mode: str = "prose") -> str:
 
 
 # W2500-0770: Low-entropy row early drop
-def row_passes_min_entropy(text: str, min_entropy: float = 0.0) -> bool:
-    """Return True if the UTF-8 byte Shannon entropy of text is >= min_entropy."""
-    if min_entropy <= 0.0:
+def row_passes_min_entropy(text, min_entropy: float = 0.0) -> bool:
+    """Return True if the UTF-8 byte Shannon entropy of text is >= min_entropy.
+
+    Non-finite thresholds fail closed and non-text/empty input fails closed
+    whenever a positive threshold is requested.
+    """
+    threshold = finite_float(min_entropy, None)
+    if threshold is None:
+        return False
+    if threshold <= 0.0:
         return True
-    raw = text.encode("utf-8", errors="ignore")
+    if isinstance(text, (bytes, bytearray, memoryview)):
+        raw = strict_utf8_bytes(text, {})
+    elif isinstance(text, str):
+        try:
+            raw = text.encode("utf-8", errors="strict")
+        except UnicodeEncodeError:
+            return False
+    else:
+        return False
     if not raw:
         return False
-    return byte_shannon_entropy(raw) >= min_entropy
+    ent = byte_shannon_entropy(raw)
+    if not math.isfinite(ent):
+        return False
+    return ent >= threshold
 
 
-# W2500-0764: Page-level self-similarity skip
 class PageSelfSimilaritySkipper:
     """4-shingle MinHash page-level skipper against a rolling window."""
 
     def __init__(self, threshold: float = 0.85, window: int = 128, num_perm: int = 16) -> None:
-        self.threshold = float(threshold)
+        self.threshold = min(1.0, max(0.0, finite_float(threshold, 0.85)))
         self.window = max(1, int(window))
         self.num_perm = max(4, int(num_perm))
         self._history = collections.deque(maxlen=self.window)
         self.skipped = 0
+        self.checked = 0
+        self.empty_skipped = 0
+        self.rejected_malformed = 0
+        self.last_error = ERR_OK
 
     def _signature(self, page_text: str) -> tuple:
         raw = page_text.encode("utf-8", errors="ignore")
@@ -1756,6 +2777,8 @@ class PageSelfSimilaritySkipper:
         step = max(1, len(raw) // 512)
         for i in range(0, len(raw) - 3, step):
             shingles.add(zlib.crc32(raw[i:i + 4]) & 0xFFFFFFFF)
+        if not shingles:
+            shingles.add(0)
         sig = []
         for k in range(self.num_perm):
             salt = ((k + 1) * 0x9E3779B1) & 0xFFFFFFFF
@@ -1763,7 +2786,24 @@ class PageSelfSimilaritySkipper:
             sig.append(m)
         return tuple(sig)
 
-    def should_skip(self, page_text: str) -> bool:
+    def should_skip(self, page_text) -> bool:
+        self.checked += 1
+        self.last_error = ERR_OK
+        if isinstance(page_text, (bytes, bytearray, memoryview)):
+            try:
+                page_text = bytes(page_text).decode("utf-8", errors="strict")
+            except UnicodeDecodeError:
+                self.rejected_malformed += 1
+                self.last_error = ERR_MALFORMED_UTF8
+                return True
+        elif not isinstance(page_text, str):
+            self.rejected_malformed += 1
+            self.last_error = ERR_INVALID_TYPE
+            return True
+        if not page_text.strip():
+            self.empty_skipped += 1
+            self.last_error = ERR_EMPTY_INPUT
+            return True
         sig = self._signature(page_text)
         for prev in self._history:
             matches = sum(1 for a, b in zip(sig, prev) if a == b)
@@ -1773,29 +2813,94 @@ class PageSelfSimilaritySkipper:
         self._history.append(sig)
         return False
 
+    def stats(self) -> dict:
+        return {
+            "checked": self.checked,
+            "skipped": self.skipped,
+            "empty_skipped": self.empty_skipped,
+            "rejected_malformed": self.rejected_malformed,
+            "history_len": len(self._history),
+            "window": self.window,
+            "threshold": self.threshold,
+            "num_perm": self.num_perm,
+        }
+
+    def to_state(self) -> dict:
+        return {
+            "threshold": self.threshold,
+            "window": self.window,
+            "num_perm": self.num_perm,
+            "history": [list(sig) for sig in self._history],
+        }
+
+    def save(self, path: str) -> str:
+        if not path:
+            return ""
+        atomic_write_json(path, self.to_state())
+        return path
+
+    @classmethod
+    def from_state(cls, state: dict) -> "PageSelfSimilaritySkipper":
+        state = state if isinstance(state, dict) else {}
+        obj = cls(
+            threshold=state.get("threshold", 0.85),
+            window=state.get("window", 128),
+            num_perm=state.get("num_perm", 16),
+        )
+        for sig in state.get("history", [])[-obj.window:]:
+            if isinstance(sig, list) and len(sig) == obj.num_perm:
+                obj._history.append(tuple(int(v) for v in sig))
+        return obj
+
+    @classmethod
+    def load(cls, path: str) -> "PageSelfSimilaritySkipper":
+        return cls.from_state(load_json_map(path))
+
 
 # W2500-0767: Multi-config blending for one dataset family
 class MultiConfigBlender:
     """Rotates across multiple configs of one dataset family according to share weights."""
 
     def __init__(self, configs: list, seed: int = 1337) -> None:
-        self.configs = [
-            {"config": str(c["config"]), "share": max(1e-6, float(c.get("share", 1.0)))}
-            for c in configs
-        ]
+        normalized = []
+        for item in configs or []:
+            if not isinstance(item, dict) or not str(item.get("config", "")).strip():
+                continue
+            share = finite_float(item.get("share", 1.0), 0.0)
+            normalized.append({
+                "config": str(item["config"]),
+                "share": max(1e-6, share if share is not None and share > 0.0 else 1e-6),
+            })
+        self.configs = normalized
         self._rng = random.Random(seed)
         self._counts = {c["config"]: 0 for c in self.configs}
+        self.empty_polls = 0
+        self.last_error = ERR_OK
 
     def pick_config(self) -> str:
+        if not self.configs:
+            self.empty_polls += 1
+            self.last_error = ERR_EMPTY_SET
+            return ""
         if len(self.configs) == 1:
             cfg = self.configs[0]["config"]
             self._counts[cfg] += 1
+            self.last_error = ERR_OK
             return cfg
         weights = [c["share"] for c in self.configs]
         idx = select_weighted(weights, self._rng)
+        idx = max(0, min(idx, len(self.configs) - 1))
         cfg = self.configs[idx]["config"]
         self._counts[cfg] += 1
+        self.last_error = ERR_OK
         return cfg
+
+    def stats(self) -> dict:
+        return {
+            "configs": [c["config"] for c in self.configs],
+            "counts": dict(sorted(self._counts.items())),
+            "empty_polls": self.empty_polls,
+        }
 
 
 # W2500-0768: Direct shard HTTP-range reader with optional pyarrow
@@ -1918,20 +3023,84 @@ class BrokenPipeSafeWriter:
 class SeededWindowOffsetShuffler:
     """Samples page offsets inside a sliding window of W pages with deterministic seed."""
 
-    def __init__(self, window_pages: int = 200, batch_rows: int = 100, seed: int = 1337, start_offset: int = 0) -> None:
+    def __init__(self, window_pages: int = 200, batch_rows: int = 100, seed: int = 1337,
+                 start_offset: int = 0) -> None:
         self.window_pages = max(1, int(window_pages))
         self.batch_rows = max(1, int(batch_rows))
-        self._rng = random.Random(seed)
+        self.seed = int(seed)
+        self._rng = random.Random(self.seed)
         self._base = max(0, int(start_offset))
         self._queue = []
+        self.cycles = 0
+        self.offsets_issued = 0
+        self.last_error = ERR_OK
 
     def next_offset(self) -> int:
+        self.last_error = ERR_OK
         if not self._queue:
             offsets = [self._base + i * self.batch_rows for i in range(self.window_pages)]
             self._rng.shuffle(offsets)
             self._queue = offsets
             self._base += self.window_pages * self.batch_rows
+            self.cycles += 1
+        self.offsets_issued += 1
         return self._queue.pop()
+
+    def snapshot(self) -> dict:
+        return {
+            "window_pages": self.window_pages,
+            "batch_rows": self.batch_rows,
+            "seed": self.seed,
+            "base": self._base,
+            "queue": list(self._queue),
+            "cycles": self.cycles,
+            "offsets_issued": self.offsets_issued,
+        }
+
+    def restore(self, state: dict) -> int:
+        if not isinstance(state, dict):
+            return ERR_INVALID_TYPE
+        try:
+            self.window_pages = max(1, int(state.get("window_pages", self.window_pages)))
+            self.batch_rows = max(1, int(state.get("batch_rows", self.batch_rows)))
+            self._base = max(0, int(state.get("base", self._base)))
+            queue = state.get("queue", [])
+            self._queue = [int(v) for v in queue] if isinstance(queue, list) else []
+            self.cycles = int(state.get("cycles", 0) or 0)
+            self.offsets_issued = int(state.get("offsets_issued", 0) or 0)
+        except (TypeError, ValueError):
+            self.last_error = ERR_INVALID_TYPE
+            return ERR_INVALID_TYPE
+        self.last_error = ERR_OK
+        return ERR_OK
+
+    def save(self, path: str) -> str:
+        if not path:
+            return ""
+        atomic_write_json(path, self.snapshot())
+        return path
+
+    @classmethod
+    def load(cls, path: str) -> "SeededWindowOffsetShuffler":
+        state = load_json_map(path)
+        obj = cls(
+            window_pages=int(state.get("window_pages", 200) or 200),
+            batch_rows=int(state.get("batch_rows", 100) or 100),
+            seed=int(state.get("seed", 1337) or 0),
+        )
+        obj.restore(state)
+        return obj
+
+    def stats(self) -> dict:
+        return {
+            "window_pages": self.window_pages,
+            "batch_rows": self.batch_rows,
+            "seed": self.seed,
+            "base": self._base,
+            "queue_len": len(self._queue),
+            "cycles": self.cycles,
+            "offsets_issued": self.offsets_issued,
+        }
 
 
 # W2500-0773: Dataset weight ramp-in schedule
@@ -1996,30 +3165,113 @@ class AgeDecayedReplayPriority:
 # =============================================================================
 
 class LossStratifiedReplay:
-    """W2500-0779: Store high-loss chunks in a priority slab and sample at configurable share."""
+    """Store high-loss chunks in a priority slab and sample at configurable share."""
     def __init__(self, high_loss_threshold: float = 3.0, priority_share: float = 0.5,
-                 max_items: int = 2048, seed: int = 0):
-        self.high_loss_threshold = float(high_loss_threshold)
-        self.priority_share = max(0.0, min(1.0, float(priority_share)))
+                 max_items: int = 2048, seed: int = 0, max_bytes: int = 0,
+                 contamination_gate=None):
+        self.high_loss_threshold = finite_float(high_loss_threshold, 3.0)
+        self.priority_share = max(0.0, min(1.0, finite_float(priority_share, 0.5)))
         self.max_items = max(1, int(max_items))
+        self.max_bytes = max(0, int(max_bytes))
+        self.contamination_gate = contamination_gate
         self.priority_slab: list[tuple[bytes, float]] = []
         self.regular_slab: list[tuple[bytes, float]] = []
         self._rng = random.Random(seed)
+        self.total_bytes = 0
+        self.rejected_empty = 0
+        self.rejected_nonfinite = 0
+        self.rejected_malformed = 0
+        self.rejected_contaminated = 0
+        self.last_error = ERR_OK
 
-    def add(self, chunk: bytes, loss: float) -> None:
-        slab = self.priority_slab if float(loss) >= self.high_loss_threshold else self.regular_slab
-        slab.append((chunk, float(loss)))
-        if len(slab) > self.max_items:
-            slab.pop(0)
+    def _contaminated(self, chunk: bytes) -> bool:
+        gate = self.contamination_gate
+        if gate is None:
+            return False
+        try:
+            text = chunk.decode("utf-8", errors="strict")
+        except UnicodeDecodeError:
+            return True
+        if hasattr(gate, "is_contaminated"):
+            return bool(gate.is_contaminated(text))
+        if callable(gate):
+            return bool(gate(text))
+        return False
+
+    def _evict(self, slab: list) -> None:
+        while slab and (len(slab) > self.max_items or (self.max_bytes > 0 and self.total_bytes > self.max_bytes)):
+            chunk, _ = slab.pop(0)
+            self.total_bytes -= len(chunk)
+
+    def add(self, chunk, loss: float) -> int:
+        self.last_error = ERR_OK
+        if isinstance(chunk, str):
+            try:
+                chunk = chunk.encode("utf-8", errors="strict")
+            except UnicodeEncodeError:
+                self.rejected_malformed += 1
+                self.last_error = ERR_MALFORMED_UTF8
+                return ERR_MALFORMED_UTF8
+        elif isinstance(chunk, (bytes, bytearray, memoryview)):
+            chunk = bytes(chunk)
+            try:
+                chunk.decode("utf-8", errors="strict")
+            except UnicodeDecodeError:
+                self.rejected_malformed += 1
+                self.last_error = ERR_MALFORMED_UTF8
+                return ERR_MALFORMED_UTF8
+        else:
+            self.rejected_malformed += 1
+            self.last_error = ERR_INVALID_TYPE
+            return ERR_INVALID_TYPE
+        if not chunk:
+            self.rejected_empty += 1
+            self.last_error = ERR_EMPTY_INPUT
+            return ERR_EMPTY_INPUT
+        loss_val = finite_float(loss)
+        if loss_val is None:
+            self.rejected_nonfinite += 1
+            self.last_error = ERR_NON_FINITE
+            return ERR_NON_FINITE
+        if self._contaminated(chunk):
+            self.rejected_contaminated += 1
+            self.last_error = ERR_OUT_OF_RANGE
+            return ERR_OUT_OF_RANGE
+        slab = self.priority_slab if loss_val >= self.high_loss_threshold else self.regular_slab
+        slab.append((chunk, loss_val))
+        self.total_bytes += len(chunk)
+        self._evict(slab)
+        return ERR_OK
 
     def sample(self) -> bytes:
+        self.last_error = ERR_OK
         use_pri = bool(self.priority_slab) and (
             not self.regular_slab or self._rng.random() < self.priority_share
         )
         slab = self.priority_slab if use_pri else self.regular_slab
         if not slab:
+            self.last_error = ERR_EMPTY_INPUT
             return b""
         return self._rng.choice(slab)[0]
+
+    def sample_bytes(self, length: int) -> bytes:
+        out = self.sample()
+        if length <= 0 or not out:
+            return b""
+        return out[:int(length)]
+
+    def stats(self) -> dict:
+        return {
+            "priority_items": len(self.priority_slab),
+            "regular_items": len(self.regular_slab),
+            "total_bytes": self.total_bytes,
+            "max_bytes": self.max_bytes,
+            "max_items": self.max_items,
+            "rejected_empty": self.rejected_empty,
+            "rejected_nonfinite": self.rejected_nonfinite,
+            "rejected_malformed": self.rejected_malformed,
+            "rejected_contaminated": self.rejected_contaminated,
+        }
 
 
 class NgramCoverageReplay:
@@ -2081,32 +3333,309 @@ class AdaptiveReplayController:
 
 
 class AnchoredReplayBuffer:
-    """W2500-0783: Pin a best-checkpoint anchor slice with configurable anchor sampling share."""
-    def __init__(self, anchor_share: float = 0.10, max_anchor_bytes: int = 512 * 1024, seed: int = 0):
-        self.anchor_share = max(0.0, min(1.0, float(anchor_share)))
+    """Pin a best-checkpoint anchor slice with configurable anchor sampling share."""
+    def __init__(self, anchor_share: float = 0.10, max_anchor_bytes: int = 512 * 1024,
+                 seed: int = 0, max_rolling_bytes: int = 512 * 1024,
+                 contamination_gate=None):
+        self.anchor_share = max(0.0, min(1.0, finite_float(anchor_share, 0.10)))
         self.max_anchor_bytes = max(1, int(max_anchor_bytes))
+        self.max_rolling_bytes = max(1, int(max_rolling_bytes))
+        self.contamination_gate = contamination_gate
         self.anchor_slice: bytes = b""
         self.rolling_chunks: list[bytes] = []
+        self.rolling_bytes = 0
         self._rng = random.Random(seed)
+        self.rejected_malformed = 0
+        self.rejected_contaminated = 0
+        self.rejected_empty = 0
+        self.last_error = ERR_OK
 
-    def pin_best_anchor(self, stream_slice: bytes) -> None:
-        self.anchor_slice = bytes(stream_slice[:self.max_anchor_bytes])
+    def _contaminated(self, chunk: bytes) -> bool:
+        gate = self.contamination_gate
+        if gate is None:
+            return False
+        try:
+            text = chunk.decode("utf-8", errors="strict")
+        except UnicodeDecodeError:
+            return True
+        if hasattr(gate, "is_contaminated"):
+            return bool(gate.is_contaminated(text))
+        if callable(gate):
+            return bool(gate(text))
+        return False
 
-    def add_rolling(self, chunk: bytes) -> None:
-        self.rolling_chunks.append(chunk)
+    @staticmethod
+    def _coerce_bytes(data) -> bytes:
+        if isinstance(data, str):
+            return data.encode("utf-8", errors="strict")
+        if isinstance(data, (bytes, bytearray, memoryview)):
+            return bytes(data)
+        raise TypeError("expected bytes or str")
+
+    def pin_best_anchor(self, stream_slice) -> int:
+        self.last_error = ERR_OK
+        try:
+            raw = self._coerce_bytes(stream_slice)
+            raw.decode("utf-8", errors="strict")
+        except (TypeError, UnicodeDecodeError, UnicodeEncodeError):
+            self.rejected_malformed += 1
+            self.last_error = ERR_MALFORMED_UTF8
+            return ERR_MALFORMED_UTF8
+        if not raw:
+            self.rejected_empty += 1
+            self.last_error = ERR_EMPTY_INPUT
+            return ERR_EMPTY_INPUT
+        if self._contaminated(raw):
+            self.rejected_contaminated += 1
+            self.last_error = ERR_OUT_OF_RANGE
+            return ERR_OUT_OF_RANGE
+        self.anchor_slice = raw[:self.max_anchor_bytes]
+        return ERR_OK
+
+    def add_rolling(self, chunk) -> int:
+        self.last_error = ERR_OK
+        try:
+            raw = self._coerce_bytes(chunk)
+            raw.decode("utf-8", errors="strict")
+        except (TypeError, UnicodeDecodeError, UnicodeEncodeError):
+            self.rejected_malformed += 1
+            self.last_error = ERR_MALFORMED_UTF8
+            return ERR_MALFORMED_UTF8
+        if not raw:
+            self.rejected_empty += 1
+            self.last_error = ERR_EMPTY_INPUT
+            return ERR_EMPTY_INPUT
+        if self._contaminated(raw):
+            self.rejected_contaminated += 1
+            self.last_error = ERR_OUT_OF_RANGE
+            return ERR_OUT_OF_RANGE
+        raw = raw[:self.max_rolling_bytes]
+        self.rolling_chunks.append(raw)
+        self.rolling_bytes += len(raw)
+        while self.rolling_chunks and self.rolling_bytes > self.max_rolling_bytes:
+            old = self.rolling_chunks.pop(0)
+            self.rolling_bytes -= len(old)
+        return ERR_OK
 
     def sample(self, win_bytes: int = 128) -> bytes:
+        self.last_error = ERR_OK
+        win = int(max(0, win_bytes))
         use_anchor = bool(self.anchor_slice) and (
             not self.rolling_chunks or self._rng.random() < self.anchor_share
         )
         if use_anchor:
-            if len(self.anchor_slice) <= win_bytes:
+            if win <= 0:
+                self.last_error = ERR_OUT_OF_RANGE
+                return b""
+            if len(self.anchor_slice) <= win:
                 return self.anchor_slice
-            off = self._rng.randint(0, len(self.anchor_slice) - win_bytes)
-            return self.anchor_slice[off:off + win_bytes]
+            off = self._rng.randint(0, len(self.anchor_slice) - win)
+            return self.anchor_slice[off:off + win]
         if not self.rolling_chunks:
+            self.last_error = ERR_EMPTY_INPUT
             return b""
-        return self._rng.choice(self.rolling_chunks)
+        chunk = self._rng.choice(self.rolling_chunks)
+        return chunk[:win] if win > 0 else chunk
+
+    def sample_bytes(self, length: int) -> bytes:
+        return self.sample(win_bytes=length)
+
+    def total_bytes(self) -> int:
+        return len(self.anchor_slice) + self.rolling_bytes
+
+    def stats(self) -> dict:
+        return {
+            "anchor_bytes": len(self.anchor_slice),
+            "rolling_chunks": len(self.rolling_chunks),
+            "rolling_bytes": self.rolling_bytes,
+            "total_bytes": self.total_bytes(),
+            "max_anchor_bytes": self.max_anchor_bytes,
+            "max_rolling_bytes": self.max_rolling_bytes,
+            "rejected_malformed": self.rejected_malformed,
+            "rejected_contaminated": self.rejected_contaminated,
+            "rejected_empty": self.rejected_empty,
+        }
+
+
+class UnifiedReplayScheduler:
+    """Single replay selector with capacity accounting, age decay and contamination gating."""
+
+    def __init__(self, capacity_bytes: int = 0, decay: float = 0.98, stale_after: int = 64,
+                 protected_share: float = 0.95, seed: int = 0, contamination_gate=None) -> None:
+        self.capacity_bytes = max(0, int(capacity_bytes))
+        self.decay = min(max(finite_float(decay, 0.98), 0.5), 0.9999)
+        self.stale_after = max(1, int(stale_after))
+        self.protected_share = max(0.0, min(1.0, finite_float(protected_share, 0.95)))
+        self.contamination_gate = contamination_gate
+        self._rng = random.Random(seed)
+        self._tick = 0
+        self._records = {}
+        self.samples = 0
+        self.protected_samples = 0
+        self.stale_samples = 0
+        self.rejected_contaminated = 0
+        self.blocked_empty = 0
+        self.rejected_malformed = 0
+        self.last_error = ERR_OK
+
+    def register(self, name: str, buffer, domain: str = "default",
+                 protected: bool = False, weight: float = 1.0) -> dict:
+        w = finite_float(weight, 1.0)
+        rec = {
+            "name": str(name),
+            "buffer": buffer,
+            "domain": str(domain),
+            "protected": bool(protected),
+            "weight": max(1e-9, w if w is not None else 1.0),
+            "added": self._tick,
+            "last": self._tick,
+            "pulls": 0,
+        }
+        self._records[rec["name"]] = rec
+        return rec
+
+    @staticmethod
+    def _buffer_bytes(buf) -> int:
+        for attr in ("total_bytes", "size_bytes"):
+            fn = getattr(buf, attr, None)
+            if callable(fn):
+                try:
+                    return max(0, int(fn()))
+                except Exception:
+                    return 0
+        for attr in ("capacity_bytes", "n"):
+            val = getattr(buf, attr, None)
+            if isinstance(val, (int, float)):
+                return max(0, int(val))
+        data = getattr(buf, "data", None)
+        if isinstance(data, (bytes, bytearray)):
+            return len(data)
+        return 0
+
+    @staticmethod
+    def _buffer_sample(buf, length: int, domain: str = None) -> bytes:
+        if hasattr(buf, "sample_bytes"):
+            try:
+                return buf.sample_bytes(length, domain=domain) if domain else buf.sample_bytes(length)
+            except TypeError:
+                return buf.sample_bytes(length)
+        if hasattr(buf, "sample"):
+            try:
+                data = buf.sample(domain) if domain else buf.sample()
+            except TypeError:
+                try:
+                    data = buf.sample(length)
+                except TypeError:
+                    data = buf.sample()
+            if isinstance(data, str):
+                try:
+                    data = data.encode("utf-8", errors="strict")
+                except UnicodeEncodeError:
+                    return b""
+            elif isinstance(data, (bytearray, memoryview)):
+                data = bytes(data)
+            if not isinstance(data, bytes):
+                return b""
+            return data[:length] if length > 0 else data
+        return b""
+
+    def total_bytes(self) -> int:
+        return sum(self._buffer_bytes(rec["buffer"]) for rec in self._records.values())
+
+    def over_capacity(self) -> int:
+        if self.capacity_bytes <= 0:
+            return 0
+        return max(0, self.total_bytes() - self.capacity_bytes)
+
+    def _contaminated(self, data: bytes) -> bool:
+        if self.contamination_gate is None:
+            return False
+        try:
+            text = data.decode("utf-8", errors="strict")
+        except UnicodeDecodeError:
+            return True
+        gate = self.contamination_gate
+        if hasattr(gate, "is_contaminated"):
+            return bool(gate.is_contaminated(text))
+        if callable(gate):
+            return bool(gate(text))
+        return False
+
+    def sample(self, length: int = 128, domain: str = None,
+               protected_only: bool = False) -> bytes:
+        """Sample from registered buffers deterministically under decay and gating."""
+        self.last_error = ERR_OK
+        if length <= 0:
+            self.last_error = ERR_OUT_OF_RANGE
+            return b""
+        self._tick += 1
+        pool = []
+        for rec in self._records.values():
+            if domain is not None and rec["domain"] != domain:
+                continue
+            if protected_only and not rec["protected"]:
+                continue
+            if self._buffer_bytes(rec["buffer"]) <= 0:
+                continue
+            pool.append(rec)
+        if not pool:
+            self.blocked_empty += 1
+            self.last_error = ERR_EMPTY_INPUT
+            return b""
+        protected = [rec for rec in pool if rec["protected"]]
+        if protected and self._rng.random() < self.protected_share:
+            pool = protected
+        # Prefer non-stale candidates when any exist so stale-sample rate stays low.
+        fresh = [rec for rec in pool if (self._tick - rec["last"]) <= self.stale_after]
+        if fresh:
+            pool = fresh
+        weights = []
+        for rec in pool:
+            age = max(0, self._tick - rec["last"])
+            weights.append(max(1e-12, rec["weight"] * (self.decay ** age)))
+        idx = select_weighted(weights, self._rng)
+        idx = max(0, min(idx, len(pool) - 1))
+        rec = pool[idx]
+        data = self._buffer_sample(rec["buffer"], length, rec["domain"])
+        if not data:
+            self.blocked_empty += 1
+            self.last_error = ERR_EMPTY_INPUT
+            return b""
+        try:
+            data.decode("utf-8", errors="strict")
+        except UnicodeDecodeError:
+            self.rejected_malformed += 1
+            self.last_error = ERR_MALFORMED_UTF8
+            return b""
+        if self._contaminated(data):
+            self.rejected_contaminated += 1
+            self.last_error = ERR_OUT_OF_RANGE
+            return b""
+        age = self._tick - rec["last"]
+        if age > self.stale_after:
+            self.stale_samples += 1
+        rec["last"] = self._tick
+        rec["pulls"] += 1
+        self.samples += 1
+        if rec["protected"]:
+            self.protected_samples += 1
+        return data
+
+    def stats(self) -> dict:
+        return {
+            "registered": len(self._records),
+            "total_bytes": self.total_bytes(),
+            "capacity_bytes": self.capacity_bytes,
+            "over_capacity": self.over_capacity(),
+            "samples": self.samples,
+            "protected_samples": self.protected_samples,
+            "protected_hit_rate": (self.protected_samples / float(self.samples)) if self.samples else 0.0,
+            "stale_samples": self.stale_samples,
+            "stale_rate": (self.stale_samples / float(self.samples)) if self.samples else 0.0,
+            "rejected_contaminated": self.rejected_contaminated,
+            "rejected_malformed": self.rejected_malformed,
+            "blocked_empty": self.blocked_empty,
+        }
 
 
 def doc_aligned_replay_chunk(buf: bytes, ctx_len: int, seed: int = 0) -> bytes:
@@ -2300,6 +3829,476 @@ def write_all_retry(stream, data: bytes, max_retries: int = 8) -> int:
             if retries > max_retries:
                 raise
     return total
+
+def _multilingual_quality_corpus() -> dict:
+    return {
+        "latin_en": [
+            "Hyperbolic geometry embeds hierarchical trees with exponentially lower distortion than flat Euclidean space while preserving shortest paths.",
+            "The Poincare ball model represents hyperbolic space inside a bounded unit ball whose conformal metric expands toward the boundary.",
+            "Streaming parquet datasets requires careful backpressure and deterministic offsets so that restarts resume at the exact byte boundary.",
+        ],
+        "latin_fr": [
+            "La geometrie hyperbolique plonge les arbres hierarchiques avec une distorsion exponentiellement plus faible tout en preservant les chemins.",
+            "Le modele de la boule de Poincare represente l'espace hyperbolique dans une boule unite dont la metrique conforme s'etend vers le bord.",
+            "Le streaming de jeux de donnees parquet exige un controle de pression et des decalages deterministes pour reprendre au bon octet.",
+        ],
+        "latin_de": [
+            "Die hyperbolische Geometrie bettet hierarchische Baume mit exponentiell geringerer Verzerrung ein und erhalt dabei kurzeste Wege.",
+            "Das Poincare-Ballmodell stellt den hyperbolischen Raum in einer beschrankten Einheitskugel dar, deren konforme Metrik zum Rand wachst.",
+            "Das Streaming von Parquet-Datensatzen erfordert sorgfaltige Ruckmeldung und deterministische Verschiebungen fur exakte Neustarts.",
+        ],
+        "cyrillic": [
+            "Гиперболическая геометрия вкладывает иерархические деревья с экспоненциально меньшим искажением и сохраняет кратчайшие пути.",
+            "Модель шара Пуанкаре представляет гиперболическое пространство внутри единичного шара с конформной метрикой у границы.",
+            "Потоковая передача наборов данных требует аккуратного управления обратным давлением и детерминированных смещений при перезапуске.",
+        ],
+        "cjk": [
+            "双曲几何以指数级更低的失真嵌入层次树结构，并在保持最短路径的同时提供稳定的数值表示与收敛特性。",
+            "庞加莱球模型将双曲空间映射到有界单位球内部，其共形度量在靠近边界时持续扩张并保持一致。",
+            "流式读取数据集需要精确的背压控制与确定性的游标偏移，使训练在每次重启时都能从正确的字节位置恢复。",
+        ],
+        "arabic": [
+            "تدمج الهندسة الزائدية الأشجار الهرمية بتشوه أقل بشكل أسي مع الحفاظ على أقصر المسارات ودقة التمثيل العددي.",
+            "تمثل كرة بوانكاريه الفضاء الزائدية داخل كرة وحدة محدودة حيث تتوسع المتريتا المتوافقة قرب الحدود.",
+            "يتطلب البث المتدفق لمجموعات البيانات تحكما دقيقا في الضغط الخلفي وإزاحات حتمية لاستئناف التدريب من الحدود الصحيحة.",
+        ],
+        "devanagari": [
+            "हाइपरबॉलिक ज्यामिति पदानुक्रमित वृक्षों को घातीय रूप से कम विकृति के साथ एम्बेड करती है और लघुतम पथ सुरक्षित रखती है।",
+            "पोंकारे गोला मॉडल हाइपरबॉलिक स्थान को एक सीमित इकाई गोले के भीतर दर्शाता है जिसका मीट्रिक सीमा की ओर फैलता है।",
+            "डेटा सेट की स्ट्रीमिंग के लिए सटीक बैकप्रेशर नियंत्रण और निर्धारक ऑफसेट आवश्यक हैं ताकि पुनरारंभ सही स्थान से हो।",
+        ],
+        "greek": [
+            "Η υπερβολική γεωμετρία ενσωματώνει ιεραρχικά δέντρα με εκθετικά μικρότερη παραμόρφωση διατηρώντας τις συντομότερες διαδρομές.",
+            "Το μοντέλο της σφαίρας Πουανκαρέ αναπαριστά τον υπερβολικό χώρο μέσα σε μοναδιαία σφαίρα με σύμμορφη μετρική.",
+            "Η ροή συνόλων δεδομένων απαιτεί προσεκτικό έλεγχο πίεσης και ντετερμινιστικές μετατοπίσεις για ακριβή επανεκκίνηση.",
+        ],
+        "hebrew": [
+            "הגיאומטריה ההיפרבולית מטביעה עצים היררכיים עם עיוות קטן בהרבה באופן מעריכי תוך שמירה על המסלולים הקצרים.",
+            "מודל כדור פואנקרה מציג את המרחב ההיפרבולי בתוך כדור יחידה חסום שבו המטריקה הקונפורמית מתרחבת אל הגבול.",
+            "הזרמת מערכי נתונים דורשת בקרת לחץ מדויקת והיסטים דטרמיניסטיים כדי לחדש את האימון מהגבול הנכון.",
+        ],
+    }
+
+
+def run_boundary_fuzz_audit() -> dict:
+    """Exercise 1,000 boundary lengths and 10,000 fuzz cases for memory/UTF-8 safety."""
+    rng = random.Random(2026)
+    qf = QualityFilter(min_bytes=1, max_bytes=0, min_alpha_ratio=0.0,
+                       max_rep_ratio=0.99, min_entropy=0.0, max_entropy=8.0)
+    utf8_counters = {}
+    dedup = RollingDedup(cap=2048, shingle_len=8, bands=4)
+    cross = CrossPageParagraphDedup(maxlen=16)
+    skipper = PageSelfSimilaritySkipper(threshold=0.95, window=16, num_perm=8)
+    boundary_lengths = 1000
+    for n in range(boundary_lengths):
+        text = ("Alpha beta gamma delta epsilon zeta eta theta iota kappa " * (n // 52 + 1))[:n]
+        ent = byte_shannon_entropy(text)
+        assert math.isfinite(ent) and 0.0 <= ent <= 8.0, (n, ent)
+        assert byte_shannon_entropy(b"") == 0.0
+        assert byte_shannon_entropy(b"x") == 0.0
+        assert byte_shannon_entropy(None) == 0.0
+        assert byte_shannon_entropy(12345) == 0.0
+        assert row_passes_min_entropy(text, 0.0) is True
+        assert row_passes_min_entropy(text, float("nan")) is False
+        assert row_passes_min_entropy(None, 1.0) is False
+        assert row_passes_min_entropy(b"\xff", 1.0) is False
+        chunk = strict_utf8_bytes(text, utf8_counters)
+        assert chunk == text.encode("utf-8")
+        assert strict_utf8_bytes(b"\xff\xfe" + chunk, utf8_counters) == b""
+        decision_one = qf.evaluate(text)
+        decision_two = qf.evaluate(text)
+        assert decision_one == decision_two
+        assert error_code_name(decision_one[1]) == error_code_name(decision_two[1])
+        if n % 5 == 0:
+            assert isinstance(cross.filter_text(text), str)
+            assert isinstance(skipper.should_skip(text), bool)
+        if n < 8:
+            assert isinstance(dedup.is_duplicate(text), bool)
+    small = RollingDedup(cap=4, shingle_len=8, bands=2)
+    for i in range(10):
+        small.is_duplicate(f"unique document number {i} with distinct content body")
+    small_stats = small.stats()
+    assert small_stats["exact_index_size"] <= 4 and small_stats["cap"] == 4
+
+    qf_default = QualityFilter()
+    fuzz_cases = 10000
+    malformed_cases = 0
+    admitted_malformed = 0
+    for i in range(fuzz_cases):
+        kind = i % 5
+        if kind == 0:
+            payload = bytes(rng.randrange(0, 256) for _ in range(i % 64))
+        elif kind == 1:
+            payload = b"\xff\xfe" + bytes(rng.randrange(0, 256) for _ in range(i % 48))
+        elif kind == 2:
+            payload = ("clean ascii prose sentence about geometry %d " % i).encode("utf-8") + b"\xc3"
+        elif kind == 3:
+            payload = ("Internationalization café naïve 漢字 🚀 " * (i % 3)).encode("utf-8")
+        else:
+            payload = ("spam " * (i % 40)).encode("ascii")
+        valid = True
+        try:
+            payload.decode("utf-8", errors="strict")
+        except UnicodeDecodeError:
+            valid = False
+        if not valid:
+            malformed_cases += 1
+            assert strict_utf8_bytes(payload, {}) == b""
+            if qf_default.accept(payload):
+                admitted_malformed += 1
+        else:
+            qf_default.accept(payload)
+            row_passes_min_entropy(payload, 2.0)
+            byte_shannon_entropy(payload)
+    for i in range(16):
+        bad_str = "abc" + chr(0xD800 + i) + "def"
+        malformed_cases += 1
+        assert strict_utf8_bytes(bad_str, {}) == b""
+        assert qf_default.accept(bad_str) is False
+    assert admitted_malformed == 0, f"admitted {admitted_malformed} malformed records"
+
+    return {
+        "boundary_lengths": boundary_lengths,
+        "fuzz_cases": fuzz_cases,
+        "malformed_cases": malformed_cases,
+        "malformed_admitted": admitted_malformed,
+        "utf8_checked": utf8_counters.get("checked", 0),
+        "utf8_malformed": utf8_counters.get("malformed_utf8", 0),
+    }
+
+
+def run_gap_lane_selftest() -> dict:
+    """Boundary, calibration, persistence and determinism checks for the stream lane gaps."""
+    import io
+
+    # --- Quality calibration + audit ---
+    corpus = _multilingual_quality_corpus()
+    calibration_samples = []
+    validation_samples = []
+    for _lang, docs in sorted(corpus.items()):
+        calibration_samples.extend((doc, True) for doc in docs[:-1])
+        validation_samples.append((docs[-1], True))
+    qcal = QualityFilter(min_bytes=40)
+    calibration = qcal.calibrate(calibration_samples)
+    assert len(calibration) >= 5, f"too few calibrated families: {sorted(calibration)}"
+    audit = qcal.audit(validation_samples)
+    assert audit["false_reject_rate"] <= 0.05, f"high-quality false reject: {audit}"
+    qcal_again = QualityFilter(min_bytes=40)
+    assert qcal_again.calibrate(calibration_samples) == calibration, "calibration not deterministic"
+    malformed_bytes = [b"\xff", b"\x80", b"\xc3\x28", b"\xe2\x28\xa1", b"\xf0\x28\x8c\x28"]
+    assert all(not qcal.accept(raw) for raw in malformed_bytes)
+    assert qcal.accept(b"") is False and qcal.last_error == ERR_EMPTY_INPUT
+    assert qcal.accept(None) is False and qcal.last_error == ERR_INVALID_TYPE
+    assert qcal.accept("spam token repeat " * 30) is False
+    assert qcal.accept(b"The quick brown fox jumps over the lazy dog near the river bank " * 2) is True
+    cal_counters = dict(qcal.counters)
+    assert cal_counters.get("checked", 0) > 0 and cal_counters.get("malformed_utf8", 0) >= 5
+
+    # --- Dedup mode matrix, persistence, bounded memory, recall / unique loss ---
+    matrix = dedup_mode_tradeoffs()
+    assert set(matrix) == {"exact", "minhash", "hybrid"}
+    base_doc = ("The Poincare ball model maps the entire hyperbolic space inside the unit "
+                "Euclidean ball with conformal metric.")
+    near_doc = base_doc[:-1] + "!"
+    for mode in ("exact", "minhash", "hybrid"):
+        dm = RollingDedup(cap=64, shingle_len=12, bands=6, mode=mode)
+        assert not dm.is_duplicate(base_doc)
+        assert dm.is_duplicate(base_doc), f"exact duplicate missed in {mode}"
+        if mode == "exact":
+            assert not dm.is_duplicate(near_doc), "exact mode should not reject near duplicate"
+        else:
+            assert dm.is_duplicate(near_doc), f"near duplicate missed in {mode}"
+    tmp_dedup = "/tmp/wubu_gap_lane_dedup_state.json"
+    if os.path.exists(tmp_dedup):
+        os.remove(tmp_dedup)
+    persist = RollingDedup(cap=16, shingle_len=12, bands=4, mode="hybrid")
+    assert not persist.is_duplicate(base_doc)
+    persist.save(tmp_dedup)
+    loaded = RollingDedup.load(tmp_dedup)
+    assert loaded.is_duplicate(base_doc) and loaded.stats()["exact_dups"] == 1
+    os.remove(tmp_dedup)
+
+    gen = random.Random(7)
+    words = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "theta", "iota",
+             "kappa", "lambda", "sigma", "omega", "manifold", "geodesic", "curvature"]
+    unique_docs = [
+        " ".join(gen.choice(words) + str(gen.randrange(100000)) for _ in range(24))
+        for _ in range(200)
+    ]
+    recall_dedup = RollingDedup(cap=4096, shingle_len=12, bands=8)
+    for doc in unique_docs:
+        assert not recall_dedup.is_duplicate(doc), "unique doc wrongly flagged"
+    dup_hits = sum(1 for doc in unique_docs if recall_dedup.is_duplicate(doc))
+    dup_recall = dup_hits / float(len(unique_docs))
+    assert dup_recall >= 0.95, f"duplicate recall {dup_recall}"
+    fresh_docs = [
+        " ".join("fresh" + str(gen.randrange(1000000)) for _ in range(24))
+        for _ in range(200)
+    ]
+    unique_loss = sum(1 for doc in fresh_docs if recall_dedup.is_duplicate(doc)) / float(len(fresh_docs))
+    assert unique_loss <= 0.01, f"unique loss {unique_loss}"
+
+    cross = CrossPageParagraphDedup(maxlen=4)
+    assert cross.filter_text("") == "" and cross.last_error == ERR_EMPTY_INPUT
+    assert cross.filter_text(b"\xff\xfe") == "" and cross.last_error == ERR_MALFORMED_UTF8
+    assert cross.filter_text("A")
+    tmp_cross = "/tmp/wubu_gap_lane_cross_state.json"
+    cross.save(tmp_cross)
+    cross_loaded = CrossPageParagraphDedup.load(tmp_cross)
+    assert cross_loaded.filter_text("A") == ""
+    os.remove(tmp_cross)
+
+    skipper = PageSelfSimilaritySkipper(threshold=0.9, window=4, num_perm=8)
+    assert skipper.should_skip("") is True and skipper.last_error == ERR_EMPTY_INPUT
+    assert skipper.should_skip(b"\xff") is True and skipper.last_error == ERR_MALFORMED_UTF8
+    assert skipper.should_skip("hyperbolic manifold page content " * 8) is False
+    tmp_skip = "/tmp/wubu_gap_lane_skip_state.json"
+    skipper.save(tmp_skip)
+    skipper_loaded = PageSelfSimilaritySkipper.load(tmp_skip)
+    assert skipper_loaded.should_skip("hyperbolic manifold page content " * 8) is True
+    os.remove(tmp_skip)
+
+    # --- DoReMi variance normalization, replay floors, checkpointing ---
+    assert doremi_update_weights({}, {}) == {}
+    assert doremi_update_weights({"only": 1.0}, {"only": 2.0}) == {"only": 1.0}
+    doremi_counters = {}
+    nan_weights = doremi_update_weights(
+        {"a": 0.5, "b": 0.5}, {"a": float("nan"), "b": 2.0}, counters=doremi_counters)
+    assert doremi_counters["skipped_nonfinite"] == 1
+    assert abs(sum(nan_weights.values()) - 1.0) < 1e-4
+    w_low_var = doremi_update_weights({"a": 0.5, "b": 0.5}, {"a": 2.0, "b": 3.0},
+                                      domain_val_var={"a": 0.01, "b": 0.01})
+    w_high_var = doremi_update_weights({"a": 0.5, "b": 0.5}, {"a": 2.0, "b": 3.0},
+                                       domain_val_var={"a": 100.0, "b": 100.0})
+    assert abs(w_low_var["b"] - 0.5) > abs(w_high_var["b"] - 0.5)
+
+    base_bpc = {"web": 2.10, "code": 2.00, "math": 2.20, "books": 1.95}
+    sim_weights = {k: 0.25 for k in base_bpc}
+    min_sim_weight = 1.0
+    for _step in range(50):
+        sim_bpc = {k: base_bpc[k] - sim_weights[k] for k in base_bpc}
+        sim_weights = doremi_update_weights(
+            sim_weights, sim_bpc, step_size=0.5, min_w=0.02, max_w=0.80,
+            domain_val_var={k: 1.0 for k in base_bpc}, replay_floor=0.05)
+        assert abs(sum(sim_weights.values()) - 1.0) < 1e-4
+        assert all(math.isfinite(v) and v >= 0.02 - 1e-6 for v in sim_weights.values())
+        min_sim_weight = min(min_sim_weight, min(sim_weights.values()))
+    final_bpc = {k: base_bpc[k] - sim_weights[k] for k in base_bpc}
+    bpc_gap = max(final_bpc.values()) - min(final_bpc.values())
+    assert bpc_gap <= 0.1, f"DoReMi validation BPC gap {bpc_gap}"
+
+    tmp_mix = "/tmp/wubu_gap_lane_mix_state.json"
+    if os.path.exists(tmp_mix):
+        os.remove(tmp_mix)
+    mix_cp = MixStateCheckpoint(tmp_mix, min_w=0.02, max_w=0.80, replay_floor=0.05)
+    assert mix_cp.apply_losses({"web": 2.0, "code": 3.0})
+    assert mix_cp.save() == ERR_OK
+    mix_loaded = MixStateCheckpoint(tmp_mix)
+    assert mix_loaded.weights == mix_cp.weights and mix_loaded.updates == 1
+    os.remove(tmp_mix)
+
+    s_a = ParquetSource(normalize_source({"dataset": "web", "config": "c", "split": "train", "weight": 0.5}))
+    s_b = ParquetSource(normalize_source({"dataset": "code", "config": "c", "split": "train", "weight": 0.5}))
+    assert apply_curriculum_stage([], "anneal", ["code"], 2.0) == ERR_EMPTY_SET
+    assert apply_curriculum_stage([s_a, s_b], "anneal", ["code"], float("nan")) == ERR_NON_FINITE
+    assert apply_curriculum_stage([s_a, s_b], "anneal", ["code"], 1.0) == ERR_OUT_OF_RANGE
+    assert apply_curriculum_stage([s_a, s_b], "stable", ["code"], 2.0) == ERR_OK
+    small_sources = [ParquetSource(normalize_source({"dataset": "web", "config": "c", "split": "train", "weight": 0.5})),
+                     ParquetSource(normalize_source({"dataset": "code", "config": "c", "split": "train", "weight": 0.5}))]
+    assert apply_curriculum_stage(small_sources, "anneal", ["code"], 3.0) == ERR_OK
+    assert abs(sum(s.weight for s in small_sources) - 1.0) < 1e-9
+    assert small_sources[1].weight > small_sources[0].weight
+
+    tmp_sitrep = "/tmp/wubu_gap_lane_sitrep.json"
+    atomic_write_json(tmp_sitrep, {"domain_bpc": {"web": 2.0, "code": float("nan"), "math": 2.5}})
+    lf_counters = {}
+    lf_sources = [
+        ParquetSource(normalize_source({"dataset": "web", "config": "c", "split": "train", "weight": 0.5})),
+        ParquetSource(normalize_source({"dataset": "math", "config": "c", "split": "train", "weight": 0.5})),
+    ]
+    lf_updated = loss_feedback_interleave_weights(lf_sources, tmp_sitrep, eta=0.15,
+                                                 replay_floor=0.05, counters=lf_counters)
+    assert lf_updated and abs(sum(s.weight for s in lf_sources) - 1.0) < 1e-4
+    assert all(s.weight >= 0.05 - 1e-6 for s in lf_sources)
+    assert loss_feedback_interleave_weights([], tmp_sitrep) == {}
+    assert loss_feedback_interleave_weights(lf_sources, "/tmp/does_not_exist.json") == {}
+    os.remove(tmp_sitrep)
+
+    # --- Replay buffer boundaries, capacity accounting, unified scheduler ---
+    tmp_rb = "/tmp/wubu_gap_lane_replay.bin"
+    with open(tmp_rb, "wb") as handle:
+        handle.write(b"abcdefgh")
+    rbuf = ReplayBuffer(tmp_rb, seed=1)
+    assert len(rbuf.sample_bytes(20)) == 20
+    assert rbuf.sample_bytes(0) == b"" and rbuf.last_error == ERR_OUT_OF_RANGE
+    assert rbuf.sample_bytes(-4) == b""
+    assert rbuf.sample_bytes("bad") == b"" and rbuf.last_error == ERR_INVALID_TYPE
+    assert rbuf.stats()["capacity_bytes"] == 8
+    os.remove(tmp_rb)
+    with open(tmp_rb, "wb") as handle:
+        handle.write(b"")
+    empty_rb = ReplayBuffer(tmp_rb, seed=1)
+    assert empty_rb.sample_bytes(4) == b"" and empty_rb.last_error == ERR_EMPTY_INPUT
+    os.remove(tmp_rb)
+
+    decontam_guard = BenchmarkDecontaminationFilter.from_texts(
+        ["What is the capital of France? Answer: Paris"], bloom_bits=1 << 14)
+    brrb = ByteReservoirReplayBuffer(capacity_bytes=256, per_domain=True, seed=3,
+                                     contamination_gate=decontam_guard)
+    assert brrb.add(b"", "code") == ERR_EMPTY_INPUT
+    assert brrb.add(b"\xff\xfe", "code") == ERR_MALFORMED_UTF8
+    assert brrb.add("What is the capital of France? Answer: Paris", "code") == ERR_OUT_OF_RANGE
+    assert brrb.add(b"clean code sample body", "code") == ERR_OK
+    assert brrb.add(b"x" * 300, "code") == ERR_CAPACITY
+    assert brrb.total_bytes() <= 256
+    assert brrb.stats()["rejected_malformed"] >= 1
+    assert brrb.sample("code")
+    assert brrb.sample("missing-domain") != b""
+
+    lsr = LossStratifiedReplay(max_items=4, max_bytes=64, seed=2, contamination_gate=decontam_guard)
+    assert lsr.add(b"", 1.0) == ERR_EMPTY_INPUT
+    assert lsr.add(b"\xff\xfe", 1.0) == ERR_MALFORMED_UTF8
+    assert lsr.add(b"valid chunk", float("nan")) == ERR_NON_FINITE
+    assert lsr.add(b"What is the capital of France? Answer: Paris", 5.0) == ERR_OUT_OF_RANGE
+    for idx in range(8):
+        assert lsr.add(f"regular chunk number {idx}".encode(), 1.0) == ERR_OK
+    assert lsr.total_bytes <= 64
+    assert lsr.sample()
+
+    arb = AnchoredReplayBuffer(anchor_share=0.5, max_anchor_bytes=32, max_rolling_bytes=32, seed=4,
+                               contamination_gate=decontam_guard)
+    assert arb.pin_best_anchor(b"") == ERR_EMPTY_INPUT
+    assert arb.pin_best_anchor(b"\xff\xfe") == ERR_MALFORMED_UTF8
+    assert arb.pin_best_anchor(b"ANCHOR_GOLDEN_BEST_CKPT_SLICE") == ERR_OK
+    assert arb.add_rolling(b"") == ERR_EMPTY_INPUT
+    assert arb.add_rolling(b"\xff") == ERR_MALFORMED_UTF8
+    for idx in range(8):
+        assert arb.add_rolling(f"rolling chunk number {idx}".encode()) == ERR_OK
+    assert arb.total_bytes() <= 32 + 32
+    assert arb.sample(16)
+
+    sched = UnifiedReplayScheduler(capacity_bytes=4096, stale_after=16, protected_share=0.95,
+                                   seed=11, contamination_gate=decontam_guard)
+    protected_buf = ByteReservoirReplayBuffer(capacity_bytes=1024, per_domain=True, seed=1)
+    regular_buf = ByteReservoirReplayBuffer(capacity_bytes=1024, per_domain=True, seed=2)
+    for idx in range(12):
+        assert protected_buf.add(f"protected clean text sample number {idx}", "protected") == ERR_OK
+        assert regular_buf.add(f"regular clean text sample number {idx}", "regular") == ERR_OK
+    sched.register("protected", protected_buf, domain="protected", protected=True, weight=1.0)
+    sched.register("regular", regular_buf, domain="regular", protected=False, weight=1.0)
+    for _ in range(200):
+        assert sched.sample(64)
+    sched_stats = sched.stats()
+    assert sched_stats["protected_hit_rate"] >= 0.90, sched_stats
+    assert sched_stats["stale_rate"] <= 0.05, sched_stats
+    assert sched_stats["over_capacity"] == 0
+    assert sched.sample(0) == b""
+
+    # --- Streaming scheduler, shuffler, restart determinism, per-shard counters ---
+    drr = DeficitRoundRobinScheduler([s_a, s_b], quantum=float("nan"))
+    assert drr.next_index([]) == -1 and drr.last_error == ERR_EMPTY_SET
+    assert drr.next_index([0, 1, 99, -3]) in (0, 1)
+    assert drr.charge(99, 10) == ERR_OUT_OF_RANGE
+    assert drr.charge(0, 10) == ERR_OK
+    assert drr.stats()["bytes_served"] == 10
+    empty_blender = MultiConfigBlender([])
+    assert empty_blender.pick_config() == "" and empty_blender.last_error == ERR_EMPTY_SET
+    nan_blender = MultiConfigBlender([{"config": "a", "share": float("nan")},
+                                      {"config": "b", "share": 1.0}], seed=1)
+    assert nan_blender.pick_config() in ("a", "b")
+    single_blender = MultiConfigBlender([{"config": "only", "share": 1.0}])
+    assert single_blender.pick_config() == "only"
+
+    shuf_one = SeededWindowOffsetShuffler(window_pages=8, batch_rows=16, seed=99)
+    first = [shuf_one.next_offset() for _ in range(5)]
+    snap = shuf_one.snapshot()
+    second = [shuf_one.next_offset() for _ in range(5)]
+    shuf_two = SeededWindowOffsetShuffler(window_pages=8, batch_rows=16, seed=99)
+    assert shuf_two.restore(snap) == ERR_OK
+    assert [shuf_two.next_offset() for _ in range(5)] == second
+    cycle = SeededWindowOffsetShuffler(window_pages=8, batch_rows=16, seed=99)
+    cycle_offsets = [cycle.next_offset() for _ in range(8)]
+    assert sorted(cycle_offsets) == [i * 16 for i in range(8)]
+    assert len(set(first)) == len(first)
+
+    def _make_mock_stream(rows, cursor=0):
+        src = ParquetSource(normalize_source(
+            {"dataset": "mockstream", "config": "c", "split": "train", "weight": 1.0}))
+        src.cursor = int(cursor)
+        src.rows = list(rows)
+        src.index = 0
+
+        def _next(batch_rows, val_guard=None):
+            if src.index >= len(src.rows):
+                src.exhausted = True
+                return None
+            item = src.rows[src.index]
+            src.index += 1
+            src.cursor += 1
+            return item
+
+        src.next_row = _next
+        return src
+
+    empty_rc = stream_weighted_sources([], 10, 0, 1, None, 0.0, io.BytesIO(), {}, "")
+    assert empty_rc == 1
+
+    rows = [{"row_idx": idx, "row": {"text": f"{idx:04d}" + "x" * 34}} for idx in range(10)]
+    tmp_offsets = "/tmp/wubu_gap_lane_offsets.json"
+    if os.path.exists(tmp_offsets):
+        os.remove(tmp_offsets)
+    restart_chunks = []
+    for _restart in range(10):
+        offsets_state = load_offsets(tmp_offsets)
+        stream_src = _make_mock_stream(rows, cursor=offsets_state.get("mockstream|c|train", 0))
+        chunk_buf = io.BytesIO()
+        rc = stream_weighted_sources(
+            [stream_src], 10, 40, seed=7, replay_buf=None, replay_ratio=0.0,
+            out_stream=chunk_buf, offsets_state=offsets_state, offsets_path=tmp_offsets,
+            avoid_row_repeats=True)
+        assert rc == 0
+        restart_chunks.append(chunk_buf.getvalue())
+    combined = b"".join(restart_chunks)
+    full_src = _make_mock_stream(rows)
+    full_buf = io.BytesIO()
+    full_stats = {}
+    rc = stream_weighted_sources(
+        [full_src], 10, 0, seed=7, replay_buf=None, replay_ratio=0.0,
+        out_stream=full_buf, offsets_state={}, offsets_path="",
+        avoid_row_repeats=True, shard_stats=full_stats)
+    assert rc == 0 and combined == full_buf.getvalue()
+    assert len(combined) == 10 * 40
+    assert full_stats["rows"]["mockstream|c|train"] == 10
+    os.remove(tmp_offsets)
+
+    dup_rows = [
+        {"row_idx": 0, "row": {"text": "duplicate row content " + "y" * 28}},
+        {"row_idx": 0, "row": {"text": "duplicate row content " + "y" * 28}},
+        {"row_idx": 1, "row": {"text": "unique row content " + "z" * 31}},
+    ]
+    dup_src = _make_mock_stream(dup_rows)
+    dup_buf = io.BytesIO()
+    dup_stats = {}
+    rc = stream_weighted_sources(
+        [dup_src], 10, 0, seed=1, replay_buf=None, replay_ratio=0.0,
+        out_stream=dup_buf, offsets_state={}, offsets_path="",
+        avoid_row_repeats=True, shard_stats=dup_stats)
+    assert rc == 0 and dup_stats["duplicate_rows_skipped"] == 1
+    assert dup_stats["rows"]["mockstream|c|train"] == 2
+
+    return {
+        "quality_audit": audit,
+        "calibrated_languages": sorted(calibration),
+        "dedup_recall": round(dup_recall, 4),
+        "unique_loss": round(unique_loss, 4),
+        "doremi_bpc_gap": round(bpc_gap, 6),
+        "doremi_min_weight": round(min_sim_weight, 6),
+        "replay_protected_hit_rate": round(sched_stats["protected_hit_rate"], 4),
+        "replay_stale_rate": round(sched_stats["stale_rate"], 4),
+        "restart_bytes": len(combined),
+        "duplicate_rows_skipped": dup_stats["duplicate_rows_skipped"],
+    }
+
 
 def run_self_test() -> int:
     # 1. QualityFilter (W2500-0852)
