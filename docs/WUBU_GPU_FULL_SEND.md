@@ -1,0 +1,425 @@
+# WuBu GPU Full Send — Free-GPU AetherHub Toolset
+
+Operator runbook for launching, syncing, resuming, and failing over WuBu
+training across AetherHub's free cloud GPU pools: ModelScope AMD (192 GB),
+Radeon Cloud (48 GB), Kaggle Dual T4 (30 GB), ModelScope NVIDIA A10 (24 GB),
+and Google Colab T4 (15 GB, plus L4/A100/H100/G4 on Pro/Ultra).
+
+Everything in this toolset is stdlib-only Python + bash, uses timeless names,
+keeps credentials out of the repo, and enforces a zero-spend circuit breaker
+and a hard validation preflight gate before any `--live` launch.
+
+---
+
+## 1. Architecture
+
+```
+  scripts/wubu_gpu_full_send.sh          (activates /workspace/.venvs/wubu-gpu)
+            │
+            ▼
+  tools/gpu_full_send/orchestrator.py    (status · doctor · plan · bundle ·
+            │                             preflight · launch · sync · failover · release)
+            ├── provider_registry.py     five free pools, VRAM/vendor/session/idle policy,
+            │                            auto-grab retry policy, $0.00 circuit breaker
+            ├── bundle.py                deterministic .tar.gz + SHA-256 manifest
+            │   └── remote_bootstrap.sh  runs on the free node: backend detect → build →
+            │                            sanity check → stream HF Parquet training
+            ├── checkpoint_bridge.py     atomic .wubu + sitrep.json publish/verify/resume
+            └── AetherHubAdapter         wraps /workspace/.venvs/wubu-gpu/bin/aetherhub
+
+  Free GPU node (ephemeral)
+     bash remote_bootstrap.sh --steps 500 --batch 16 --workers 4 --scale base
+       → make wubu-fast (+ GPU target if the repo provides one)
+       → sanity training check
+       → python3 scripts/stream_parquet.py --mega-catalog research/hf_parquet_mega_2000.json \
+           | ./wubu_fast --stream-stdin --resume <ckpt> --save <ckpt> --save-opt ...
+```
+
+Failover order is VRAM-descending: `modelscope_amd` (192 GB) → `radeon_cloud`
+(48 GB) → `kaggle_dual_t4` (30 GB) → `modelscope_nvidia_a10` (24 GB) →
+`colab_t4` (15 GB).
+
+---
+
+## 2. What was verified live on this box
+
+These facts were verified by running the commands, not assumed:
+
+- Isolated virtualenv created at `/workspace/.venvs/wubu-gpu` (Python 3.13.5).
+- `pip install "aetherhub[kaggle,colab,radeon]"` installed **aetherhub 0.2.8**
+  with optional deps `kaggle`, `google-colab-cli`, `amd-oneclick-sdk`.
+- `aetherhub --version` prints `aetherhub 0.2.8`.
+- `aetherhub --help` exposes subcommands:
+  `up, desktop, serve, open, status, stop, login, doctor, auth, pair,
+  sync-export, sync-import`, and auth targets `modelscope`, `radeon`, `colab`,
+  `kaggle` (plus `--token-stdin/--token-file`, `--start`, `--poll`, `--code`,
+  `--key-file`, `--account`, `--logout`).
+- `aetherhub doctor --json` returns valid JSON:
+  `ok: true`, `version: "0.2.8"`, `python: "3.13.5"`, `platform: "linux"`,
+  `install_mode: "wheel/site-packages"`, `data_root: ~/.aetherhub`,
+  and auth state `unconfigured` for all four providers on this fresh box.
+- `aetherhub status` reports `AetherHub is not running on http://127.0.0.1:18090`.
+- `aetherhub-mcp` is installed (local stdio MCP server, default
+  `http://127.0.0.1:18090`); its tools are `aetherhub_status`,
+  `aetherhub_compute_status`, `aetherhub_list_models`,
+  `aetherhub_inspect_and_plan`, `aetherhub_job_status`, `aetherhub_deploy`,
+  `aetherhub_stop_service`, `aetherhub_test_tools`.
+- Upstream quirk: the Python distribution is named `aetherhub`, but it does
+  **not** expose a top-level `aetherhub` package. The importable modules are
+  top-level (`desktop`, `providers`, `compute_status`, `mcp_server`,
+  `compute.*`). Use the `aetherhub` CLI for orchestration; do not write
+  `import aetherhub`.
+- AetherHub's own Colab settings default to `idle_release_sec: 3600`,
+  `min_ccu_floor: 2.0`, `gpu_order: [G4, A100, H100, L4]`, and Radeon enforces
+  a default credits floor of `5.0` with an 8h auto-reclaim ceiling. The
+  provider registry mirrors those policies.
+- AetherHub 0.2.8 is an inference/compute orchestrator and does not ship a
+  generic "run arbitrary shell script on the free node" CLI flag. The
+  orchestrator therefore handles auth/doctor/server/dispatch locally and
+  emits the exact remote bootstrap command for the node's terminal. Set
+  `WUBU_GPU_REMOTE_LAUNCH_CMD` to have `launch --live` invoke your own
+  SSH/terminal dispatch wrapper automatically.
+
+---
+
+## 3. Setup
+
+```bash
+# 1. Isolated venv outside the repo
+mkdir -p /workspace/.venvs
+python3 -m venv /workspace/.venvs/wubu-gpu
+/workspace/.venvs/wubu-gpu/bin/pip install --upgrade pip
+/workspace/.venvs/wubu-gpu/bin/pip install "aetherhub[kaggle,colab,radeon]"
+
+# 2. Verify the install
+/workspace/.venvs/wubu-gpu/bin/aetherhub --help
+/workspace/.venvs/wubu-gpu/bin/aetherhub --version
+/workspace/.venvs/wubu-gpu/bin/aetherhub doctor --json
+
+# 3. Verify the WuBu toolset (activates the venv automatically)
+./scripts/wubu_gpu_full_send.sh doctor
+./scripts/wubu_gpu_full_send.sh plan
+```
+
+The wrapper looks for `aetherhub` in this order:
+`$AETHERHUB_BIN` → `/workspace/.venvs/wubu-gpu/bin/aetherhub` → `PATH`.
+
+Optional configuration (copy outside the repo, then point an env var at it):
+
+```bash
+cp tools/gpu_full_send/config.template.json ~/.wubu_gpu_config.json
+export WUBU_GPU_PROVIDER_CONFIG=~/.wubu_gpu_config.json
+```
+
+---
+
+## 4. The five free GPU pools
+
+| Key | AetherHub provider | VRAM | Vendor | Max session | Idle release | Auth |
+|---|---|---|---|---|---|---|
+| `modelscope_amd` | `modelscope-amd` | 192 GB | ROCm/HIP | 12 h | — (checkpoint often) | ModelScope access token |
+| `radeon_cloud` | `radeon` | 48 GB | ROCm/HIP | 8 h | 480 min auto-reclaim | Radeon device link (RCC) |
+| `kaggle_dual_t4` | `kaggle` | 30 GB (2×15) | CUDA | 12 h | — | Kaggle OAuth / `kaggle.json` |
+| `modelscope_nvidia_a10` | `modelscope-nvidia` | 24 GB | CUDA | 12 h | — | Same ModelScope token |
+| `colab_t4` | `colab` | 15 GB | CUDA | 12 h | 60 min auto-release | Colab OAuth |
+
+Every pool defaults to a **$0.00 budget cap**, auto-grab enabled with
+exponential retry, and `release_on_idle` enabled.
+
+Values are data in `provider_registry.py` and can be overridden via
+`WUBU_GPU_PROVIDER_CONFIG` without editing code.
+
+---
+
+## 5. Accounts and auth for flipping `--dry-run` → `--live`
+
+All credentials are read from environment variables or stored by AetherHub in
+`~/.aetherhub` (outside this repo). Never write tokens into the repository,
+logs, bundle, or commits.
+
+### ModelScope (AMD 192 GB + NVIDIA A10 24 GB)
+- Account: modelscope.cn account; create an access token at
+  `https://modelscope.cn/my/access/token`.
+- Headless login (avoids shell history):
+  ```bash
+  echo "<MODELSCOPE_TOKEN>" | aetherhub auth modelscope --token-stdin
+  # or: aetherhub auth modelscope --token-file /path/outside/repo/token.txt
+  ```
+- One token covers both `modelscope-amd` and `modelscope-nvidia`.
+
+### AMD Radeon Cloud (48 GB)
+- Account: Radeon Cloud / AMD developer account. No cookie file needed.
+- Non-interactive two-step login:
+  ```bash
+  aetherhub auth radeon --start        # prints a one-time device link
+  aetherhub auth radeon --poll <TX_ID> # poll the transaction once
+  ```
+- `aetherhub auth radeon --logout` removes the local RCC token.
+- AetherHub enforces a 5-credit floor and an 8h auto-reclaim ceiling.
+
+### Kaggle Dual T4 (30 GB)
+- Account: kaggle.com account with GPU quota; API key from Kaggle settings.
+- Step login:
+  ```bash
+  aetherhub auth kaggle --start
+  aetherhub auth kaggle --code <verification-code>
+  ```
+- Or key file:
+  ```bash
+  aetherhub auth kaggle --key-file /path/outside/repo/kaggle.json
+  ```
+- Or env: `KAGGLE_USERNAME` + `KAGGLE_KEY`.
+
+### Google Colab T4 (15 GB; Pro/Ultra: L4/A100/H100/G4)
+- Account: Google account with Colab access.
+- Step login:
+  ```bash
+  aetherhub auth colab --start
+  aetherhub auth colab --code <oauth-code>   # optional --account account1
+  ```
+- On Pro/Ultra, pick higher-VRAM GPUs in AetherHub's compute settings
+  (`gpu_order` in Colab settings) before launching.
+- AetherHub applies a 60-minute idle release and a 2.0 CCU low-balance floor.
+
+Verify all providers after login:
+
+```bash
+aetherhub doctor --json | python3 -c "import json,sys; print(json.load(sys.stdin)['auth'])"
+```
+
+---
+
+## 6. Exact "full send" commands
+
+```bash
+# 1. Health check and plan
+./scripts/wubu_gpu_full_send.sh doctor
+./scripts/wubu_gpu_full_send.sh plan
+
+# 2. Build the deterministic source bundle + SHA-256 manifest (dist/ is ephemeral)
+./scripts/wubu_gpu_full_send.sh bundle
+
+# 3. Run the hard validation gate and write the validated stamp
+./scripts/wubu_gpu_full_send.sh preflight --run-gate
+
+# 4. Dry-run the launch (no validation or auth required)
+./scripts/wubu_gpu_full_send.sh launch --dry-run
+
+# 5. Live launch once validated (requires provider auth)
+./scripts/wubu_gpu_full_send.sh launch --live
+# Explicit provider / vendor pools:
+./scripts/wubu_gpu_full_send.sh launch --live --provider modelscope_amd
+./scripts/wubu_gpu_full_send.sh launch --live --vendor cuda --min-vram 24
+
+# 6. Sync a finished session's checkpoint + sitrep into the handoff bridge
+./scripts/wubu_gpu_full_send.sh sync --source checkpoints --provider colab_t4
+
+# 7. Advance to the next pool when a session expires or is preempted
+./scripts/wubu_gpu_full_send.sh failover
+./scripts/wubu_gpu_full_send.sh failover --vendor rocm
+
+# 8. Release the session / stop the AetherHub gateway
+./scripts/wubu_gpu_full_send.sh release
+```
+
+One-liner pipeline (validation → bundle → live launch):
+
+```bash
+./scripts/wubu_gpu_full_send.sh preflight --run-gate \
+  && ./scripts/wubu_gpu_full_send.sh bundle \
+  && ./scripts/wubu_gpu_full_send.sh launch --live
+```
+
+The `launch --live` flow:
+1. Refuses to run unless a validation stamp is present (or
+   `--force-unvalidated` is passed explicitly).
+2. Enforces the zero-spend circuit breaker (`--estimated-cost-usd` must be
+   `$0.00` while the budget cap is `$0.00`).
+3. Selects the highest-VRAM provider that is authenticated (or `--provider`).
+4. Ensures the AetherHub gateway is running (`aetherhub serve --daemon`).
+5. Writes a dispatch record under
+   `checkpoints/gpu_full_send/dispatches/<run_id>.json` containing the bundle
+   SHA-256, resume step, and exact bootstrap command.
+6. If `WUBU_GPU_REMOTE_LAUNCH_CMD` is set, formats and runs it with
+   `{bundle}`, `{provider}`, `{provider_key}`, `{bootstrap}`, `{run_id}`.
+
+Example remote hook (your own SSH/terminal dispatch):
+
+```bash
+export WUBU_GPU_REMOTE_LAUNCH_CMD='ssh gpu-node "cd /workspace && bash {bootstrap}"'
+./scripts/wubu_gpu_full_send.sh launch --live --provider kaggle_dual_t4
+```
+
+On the free node, paste/run the printed command:
+
+```bash
+bash remote_bootstrap.sh --steps 500 --batch 16 --workers 4 --scale base
+```
+
+---
+
+## 7. Remote bootstrap (`remote_bootstrap.sh`)
+
+The bundle places `remote_bootstrap.sh` at the archive root. It:
+
+1. Detects `hipcc` (ROCm) → `nvcc` (CUDA) → CPU AVX-512 / AVX2 / scalar.
+2. Builds `wubu_fast` via `make wubu-fast`, plus a GPU target
+   (`wubu_gpu` / `wubu_cuda` / `wubu_rocm`) if the repository's Makefile
+   defines one. If no GPU kernel target exists, it says so and runs on the
+   node's CPU with `-march=native`.
+3. Runs a tiny `wubu_fast` sanity check and requires training telemetry.
+4. Streams HF Parquet training from
+   `research/hf_parquet_mega_2000.json`:
+
+   ```bash
+   python3 scripts/stream_parquet.py --mega-catalog research/hf_parquet_mega_2000.json \
+       --mega-stage stage1_base_pretrain \
+     | ./wubu_fast --stream-stdin --resume <ckpt> --save <ckpt> --save-opt \
+         --steps 500 --batch 16 --workers 4 --scale base
+   ```
+
+Knobs (flags or env): `--steps/--batch/--workers/--scale/--stage/--tier/
+--limit/--max-bytes/--max-seconds/--resume/--save/--seed/--sanity-steps/--no-sanity`.
+Session-deadline budgeting: set `WUBU_SESSION_DEADLINE_EPOCH`; the bootstrap
+computes `--max-seconds` from the remaining time minus a safety margin
+(`WUBU_SESSION_SAFETY_MARGIN_SEC`, default 180s) so the checkpoint lands before
+the free session is reclaimed.
+
+---
+
+## 8. Checkpoint handoff & resume
+
+`checkpoint_bridge.py` owns `checkpoints/gpu_full_send/` (gitignored):
+
+```
+checkpoints/gpu_full_send/
+  handoff.json                     latest verified handoff
+  handoffs/<run_id>.json           per-run handoff metadata
+  manifests/<run_id>.json          checkpoint + sitrep SHA-256 manifest
+  checkpoints/<run_id>/model.wubu  atomic published checkpoint
+  checkpoints/<run_id>/sitrep.json
+  transfers/<run_id>.json          resumable transfer manifest
+  dispatches/<run_id>.json         live launch dispatch record
+  state.json                       orchestrator run state
+  validated.stamp                  validation gate stamp (JSON)
+```
+
+Behaviour:
+
+- **Atomic**: writes to a temp file, fsyncs, then `os.replace`.
+- **Verified**: every publish records SHA-256 + byte size; `verify` recomputes
+  and rejects any mismatch (`ChecksumMismatch`).
+- **Resumable**: `resumable_copy` copies in chunks and records `bytes_copied`
+  in a transfer manifest, resuming from the `.part` offset after interruption.
+- **Handoff**: the next node gets `resume_command`
+  (`wubu_fast --stream-stdin --resume <ckpt> --save <ckpt> --save-opt --steps ...`)
+  and the exact step/tokens, so a timeout or idle release loses nothing.
+- `launch --dry-run` / `launch --live` pick up the latest handoff automatically
+  (use `--no-resume` to start fresh).
+
+When a remote session finishes, run on the coordinator:
+
+```bash
+./scripts/wubu_gpu_full_send.sh sync --source checkpoints --provider <provider>
+./scripts/wubu_gpu_full_send.sh sync --show-handoff
+```
+
+---
+
+## 9. Zero-spend circuit breaker
+
+- Default cap is `$0.00` (`WUBU_GPU_BUDGET_CAP_USD=0.0`).
+- Any non-zero spend request is refused (`CircuitBreakerOpen`) while the cap is
+  `$0.00`; `launch --estimated-cost-usd 0.25` exits `2`.
+- To allow a budget, set `WUBU_GPU_BUDGET_CAP_USD=<usd>` (and configure provider
+  caps in `config.template.json`). Spend is tracked cumulatively.
+- Provider-level free safeguards mirrored from AetherHub: Colab
+  `min_ccu_floor=2.0`, Radeon `min_credits_floor=5.0`.
+
+---
+
+## 10. Validation preflight gate
+
+`preflight` checks required sources, the AetherHub CLI, registry health,
+the zero-spend breaker, bundle round-trip, and the validation stamp.
+
+- `preflight --run-gate` runs
+  `STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh` and writes
+  `checkpoints/gpu_full_send/validated.stamp` on success (commit-bound).
+- `launch --live` refuses unless the stamp is valid for the current HEAD commit.
+- `--force-unvalidated` overrides explicitly (recorded in the dispatch record).
+- `WUBU_GPU_VALIDATED_STAMP` can point at an external stamp file.
+
+---
+
+## 11. Configuration and environment
+
+| Variable | Purpose |
+|---|---|
+| `AETHERHUB_BIN` | Explicit AetherHub CLI path |
+| `WUBU_GPU_VENV` | Virtualenv directory (default `/workspace/.venvs/wubu-gpu`) |
+| `WUBU_GPU_FULL_SEND_STATE` | State directory (default `<repo>/checkpoints/gpu_full_send`) |
+| `WUBU_GPU_VALIDATED_STAMP` | Override validation stamp path |
+| `WUBU_GPU_BUDGET_CAP_USD` | Zero-spend circuit breaker cap (default 0.00) |
+| `WUBU_GPU_PROVIDER_CONFIG` | JSON registry override file |
+| `WUBU_GPU_REMOTE_LAUNCH_CMD` | Optional live dispatch hook template |
+| `WUBU_REPO_ROOT` | Repository root override |
+| `MODELSCOPE_API_TOKEN` | ModelScope auth env |
+| `KAGGLE_USERNAME` / `KAGGLE_KEY` | Kaggle auth env |
+| `COLAB_CREDENTIALS` | Colab credentials env (if used) |
+
+---
+
+## 12. Troubleshooting
+
+- **`aetherhub CLI not found`** — reinstall into
+  `/workspace/.venvs/wubu-gpu` (see Setup) or set `AETHERHUB_BIN`.
+- **`aetherhub doctor --json` fails** — run it directly; check
+  `~/.aetherhub` is writable.
+- **`ModuleNotFoundError: No module named 'aetherhub'`** — expected upstream
+  quirk; the distribution installs top-level modules. Use the CLI.
+- **`launch --live` refused: preflight gate** — run
+  `preflight --run-gate` (or pass `--force-unvalidated`).
+- **`not authenticated`** — complete the provider login in section 5 and
+  re-check `aetherhub doctor --json`.
+- **`circuit breaker open`** — the budget cap is `$0.00`; keep free pools only
+  or set `WUBU_GPU_BUDGET_CAP_USD`.
+- **`bundle SHA-256 mismatch`** — rebuild with `bundle`; re-verify before
+  dispatching.
+- **`no checkpoints found` on sync** — pass `--source` pointing at the session's
+  checkpoint directory.
+
+---
+
+## 13. Tests and verification
+
+```bash
+# Fast toolset tests (venv python and system python)
+/workspace/.venvs/wubu-gpu/bin/python -m unittest discover -s tests \
+  -p "test_wubu_gpu_orchestrator.py" -v
+python3 -m unittest discover -s tests -p "test_wubu_gpu_orchestrator.py" -v
+
+# CLI smoke checks
+./scripts/wubu_gpu_full_send.sh doctor
+./scripts/wubu_gpu_full_send.sh plan
+
+# Full WuBu gates
+make clean && make -j4 all && make -j4 fast
+make -j4 test
+make -j4 san
+STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh
+```
+
+## 14. File map
+
+- `tools/gpu_full_send/provider_registry.py` — 5-pool registry, failover,
+  circuit breaker, env/config overrides.
+- `tools/gpu_full_send/bundle.py` — deterministic tarball + SHA-256 manifest,
+  secret/artifact exclusion.
+- `tools/gpu_full_send/checkpoint_bridge.py` — atomic checkpoint/sitrep
+  publish, verify, resumable transfer, handoff.
+- `tools/gpu_full_send/orchestrator.py` — the full-send CLI.
+- `tools/gpu_full_send/remote_bootstrap.sh` — node bootstrap.
+- `tools/gpu_full_send/config.template.json` — registry override template.
+- `scripts/wubu_gpu_full_send.sh` — venv-aware wrapper.
+- `tests/test_wubu_gpu_orchestrator.py` — end-to-end test suite.
