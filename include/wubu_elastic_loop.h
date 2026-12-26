@@ -47,6 +47,7 @@ typedef struct {
     double   curvature;
     double   max_norm_ratio;
     double   layer_scale;
+    double   one_loop_frac;      /* ELR Eq. 3: rotating k=1 microbatch fraction */
 } WuBuElasticLoopCfg;
 
 typedef struct {
@@ -78,6 +79,86 @@ int wubu_elastic_mobius_mix(const float *h_k, const float *h_0,
 
 /* Loop mixing schedule: alpha_k = 1/(k+2), beta_k = 1 - alpha_k. */
 int wubu_elastic_loop_schedule(uint32_t max_loops, float *alpha_out, float *beta_out);
+
+/* Mixed-depth ELR microbatch schedule (arXiv:2610.12582 Eq. 3).
+ * A rotating fraction `one_loop_frac` of microbatches is forced to execute
+ * k = 1; the remaining microbatches sample k uniformly from {2..max_loops}.
+ * The selection is deterministic in (step, microbatch, rank, world, seed) so
+ * every rank in an optimizer update can reproduce the same k schedule. */
+typedef struct {
+    uint32_t loops;          /* loop depth to execute for this microbatch */
+    bool     forced_one_loop;/* true when the k=1 override fired */
+} WuBuElasticLoopPick;
+
+static inline double wubu_elastic_clamp_one_loop_frac(double frac)
+{
+    if (!(frac > 0.0)) return 0.0;
+    if (frac > 1.0) return 1.0;
+    return frac;
+}
+
+static inline uint64_t wubu_elastic_mix64(uint64_t x)
+{
+    x += UINT64_C(0x9E3779B97F4A7C15);
+    x = (x ^ (x >> 30)) * UINT64_C(0xBF58476D1CE4E5B9);
+    x = (x ^ (x >> 27)) * UINT64_C(0x94D049BB133111EB);
+    return x ^ (x >> 31);
+}
+
+static inline WuBuElasticLoopPick wubu_elastic_schedule_pick(
+    uint64_t step, uint32_t microbatch, uint32_t rank, uint32_t world,
+    uint32_t max_loops, double one_loop_frac, uint64_t seed)
+{
+    WuBuElasticLoopPick pick;
+    pick.loops = 1u;
+    pick.forced_one_loop = false;
+    if (max_loops == 0u) return pick;
+    if (max_loops > WUBU_ELASTIC_MAX_LOOPS) max_loops = WUBU_ELASTIC_MAX_LOOPS;
+    if (max_loops == 1u) return pick;
+
+    double frac = wubu_elastic_clamp_one_loop_frac(one_loop_frac);
+    uint64_t key = seed;
+    key ^= wubu_elastic_mix64(step);
+    key ^= wubu_elastic_mix64((uint64_t)microbatch * UINT64_C(0x9E3779B97F4A7C15) +
+                              (uint64_t)rank);
+    key ^= wubu_elastic_mix64((uint64_t)world + UINT64_C(0xBF58476D1CE4E5B9));
+    uint64_t r = wubu_elastic_mix64(key);
+    double unit = (double)(r >> 11) * (1.0 / 9007199254740992.0);
+    if (unit < frac) {
+        pick.loops = 1u;
+        pick.forced_one_loop = true;
+        return pick;
+    }
+    uint64_t r2 = wubu_elastic_mix64(r);
+    uint32_t span = max_loops - 1u;
+    pick.loops = 2u + (uint32_t)(r2 % (uint64_t)span);
+    return pick;
+}
+
+static inline uint32_t wubu_elastic_microbatch_loops(
+    uint64_t step, uint32_t microbatch, uint32_t rank, uint32_t world,
+    uint32_t max_loops, double one_loop_frac, uint64_t seed)
+{
+    return wubu_elastic_schedule_pick(step, microbatch, rank, world,
+                                      max_loops, one_loop_frac, seed).loops;
+}
+
+static inline double wubu_elastic_expected_loops(uint32_t max_loops,
+                                                 double one_loop_frac)
+{
+    if (max_loops == 0u) return 0.0;
+    if (max_loops == 1u) return 1.0;
+    double f = wubu_elastic_clamp_one_loop_frac(one_loop_frac);
+    return f + (1.0 - f) * 0.5 * (double)(max_loops + 2u);
+}
+
+static inline void wubu_elastic_loop_set_one_loop_frac(WuBuElasticLoopCfg *cfg,
+                                                       double frac)
+{
+    if (cfg != NULL) {
+        cfg->one_loop_frac = wubu_elastic_clamp_one_loop_frac(frac);
+    }
+}
 
 /* Rank-H Householder Gated DeltaProduct step (double precision for exact
  * analytical-vs-finite-difference gradient verification).

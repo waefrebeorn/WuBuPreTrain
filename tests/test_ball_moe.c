@@ -1089,6 +1089,309 @@ static void test_zloss_and_reset(void)
     wubu_ball_moe_free(&m);
 }
 
+/* ---------------- Test 11: ELR cross-loop route replay ---------------- */
+
+static double mse_against(const double *a, const double *b, size_t n)
+{
+    double s = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        double d = a[i] - b[i];
+        s += d * d;
+    }
+    return 0.5 * s / (double)n;
+}
+
+static int token_ball_ok(const double *y, size_t T, uint32_t d, double c)
+{
+    for (size_t t = 0; t < T; t++) {
+        double n2 = 0.0;
+        for (uint32_t j = 0; j < d; j++) {
+            n2 += y[t * d + j] * y[t * d + j];
+        }
+        if (!(c * n2 < 1.0)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void test_elr_route_replay_and_schedule(void)
+{
+    printf("[Test 11] ELR cross-loop route replay + one-loop schedule\n");
+    WuBuBallMoECfg cfg;
+    wubu_ball_moe_cfg_default(&cfg);
+    cfg.n_experts = 4u;
+    cfg.n_shared = 1u;
+    cfg.dim = 6u;
+    cfg.hidden = 8u;
+    cfg.top_k = 2u;
+    cfg.curvature = 0.5;
+    cfg.z_loss_weight = 0.02;
+    cfg.capacity_factor = 10.0;
+    cfg.seed = 9137u;
+    cfg.elr_max_loops = 4u;
+    cfg.elr_loop_blend = 0.25;
+    cfg.elr_one_loop_frac = 0.33;
+    WuBuBallMoE m;
+    CHECK(wubu_ball_moe_init(&m, &cfg) == 0, "init ELR replay model");
+
+    const size_t T = 16u;
+    double x[16 * 6];
+    fill_tokens(x, T, 6u, cfg.curvature, 0.55);
+
+    double out1[16 * 6];
+    WuBuBallMoECache *c1 = NULL;
+    CHECK(wubu_ball_moe_forward(&m, x, T, out1, &c1) == 0, "base forward");
+    uint64_t base_routed = wubu_ball_moe_cache_routed_count(c1);
+    uint64_t base_loads[4];
+    for (uint32_t e = 0; e < 4u; e++) base_loads[e] = m.p.loads[e];
+    double z1 = m.stats.z_loss;
+
+    double out1b[16 * 6];
+    WuBuBallMoELoopStats st1;
+    memset(&st1, 0, sizeof(st1));
+    CHECK(wubu_ball_moe_forward_loops(&m, x, T, 1u, out1b, NULL, &st1) == 0,
+          "loop=1 replay forward");
+    CHECK(max_abs_diff(out1, out1b, T * 6u) < 1e-12,
+          "loop=1 exact parity err=%.3e",
+          max_abs_diff(out1, out1b, T * 6u));
+    CHECK(st1.loops == 1u && st1.replayed_loops == 0u,
+          "loop=1 stats depth");
+    CHECK(st1.route_reuse_ratio == 0.0 && st1.replayed_assignments == 0u,
+          "loop=1 has no replay assignments");
+
+    double out4[16 * 6];
+    WuBuBallMoELoopStats st4;
+    memset(&st4, 0, sizeof(st4));
+    CHECK(wubu_ball_moe_forward_loops(&m, x, T, 4u, out4, NULL, &st4) == 0,
+          "loop=4 replay forward");
+    CHECK(st4.loops == 4u && st4.replayed_loops == 3u,
+          "loop=4 stats depth");
+    CHECK(st4.route_assignments == base_routed,
+          "loop=4 captures loop-1 routes (%llu)",
+          (unsigned long long)st4.route_assignments);
+    CHECK(st4.replayed_assignments == base_routed * 3u,
+          "loop=4 replays routes 3x (%llu)",
+          (unsigned long long)st4.replayed_assignments);
+    CHECK(fabs(st4.route_reuse_ratio - 0.75) < 1e-12,
+          "route reuse ratio=%.6f", st4.route_reuse_ratio);
+    CHECK(fabs(st4.aux_loss_scale - 4.0) < 1e-12,
+          "aux loss scaled by k=%.1f", st4.aux_loss_scale);
+    CHECK(st4.mean_loop_delta > 0.0 && isfinite(st4.mean_loop_delta),
+          "mean loop delta=%.6f", st4.mean_loop_delta);
+    CHECK(fabs(m.stats.z_loss - z1 * 4.0) < 1e-9,
+          "z-loss scaled by k: %.8f vs %.8f", m.stats.z_loss, z1 * 4.0);
+    int loads_same = 1;
+    for (uint32_t e = 0; e < 4u; e++) {
+        if (m.p.loads[e] != base_loads[e]) loads_same = 0;
+    }
+    CHECK(loads_same, "replayed loops do not re-count expert loads");
+    CHECK(max_abs_diff(out1, out4, T * 6u) > 1e-7,
+          "loop depth changes output err=%.3e",
+          max_abs_diff(out1, out4, T * 6u));
+    CHECK(token_ball_ok(out4, T, 6u, cfg.curvature),
+          "looped outputs stay strictly inside ball");
+    wubu_ball_moe_forward_cache_free(c1);
+
+    /* Load-balance verification under replay: CV < 0.05, excess MaxVio < 0.15. */
+    for (int iter = 0; iter < 600; iter++) {
+        CHECK(wubu_ball_moe_forward(&m, x, T, out4, NULL) == 0,
+              "replay balance forward");
+        CHECK(wubu_ball_moe_update_router_bias(&m) == 0,
+              "replay balance update");
+    }
+    WuBuBallMoELoopStats stb;
+    CHECK(wubu_ball_moe_forward_loops(&m, x, T, 4u, out4, NULL, &stb) == 0,
+          "balanced replay forward");
+    CHECK(m.stats.load_cv < 0.05, "replay load_cv %.5f < 0.05",
+          m.stats.load_cv);
+    CHECK(m.stats.maxvio - 1.0 < 0.15,
+          "replay excess maxvio %.5f < 0.15", m.stats.maxvio - 1.0);
+    printf("  replay balance: cv=%.5f maxvio=%.5f reuse=%.3f\n",
+           m.stats.load_cv, m.stats.maxvio, stb.route_reuse_ratio);
+
+    /* 0.33 one-loop fraction schedule. */
+    uint32_t ksum = 0u, forced = 0u, total = 0u;
+    int deterministic = 1;
+    uint64_t step_masks[8];
+    memset(step_masks, 0, sizeof(step_masks));
+    for (uint64_t step = 0; step < 500u; step++) {
+        for (uint32_t mb = 0; mb < 8u; mb++) {
+            for (uint32_t r = 0; r < 2u; r++) {
+                WuBuElasticLoopPick pick = wubu_elastic_schedule_pick(
+                    step, mb, r, 2u, cfg.elr_max_loops,
+                    cfg.elr_one_loop_frac, cfg.seed);
+                uint32_t k = wubu_ball_moe_microbatch_loops(
+                    &m, step, mb, r, 2u);
+                if (k != pick.loops ||
+                    k != wubu_elastic_microbatch_loops(
+                        step, mb, r, 2u, cfg.elr_max_loops,
+                        cfg.elr_one_loop_frac, cfg.seed)) {
+                    deterministic = 0;
+                }
+                if (k < 1u || k > cfg.elr_max_loops) deterministic = 0;
+                ksum += k;
+                forced += pick.forced_one_loop ? 1u : 0u;
+                total++;
+                if (step < 8u && pick.forced_one_loop) {
+                    step_masks[step] |= (uint64_t)1u << (mb * 2u + r);
+                }
+            }
+        }
+    }
+    double frac = (double)forced / (double)total;
+    double mean_k = (double)ksum / (double)total;
+    double expect_k = wubu_elastic_expected_loops(cfg.elr_max_loops,
+                                                  cfg.elr_one_loop_frac);
+    int masks_differ = 0;
+    for (size_t i = 1u; i < 8u; i++) {
+        if (step_masks[i] != step_masks[0]) masks_differ = 1;
+    }
+    CHECK(deterministic, "schedule deterministic and within loop bounds");
+    CHECK(fabs(frac - 0.33) < 0.02,
+          "one-loop fraction %.4f ~= 0.33", frac);
+    CHECK(fabs(mean_k - expect_k) < 0.1,
+          "mean loop depth %.4f ~= expected %.4f", mean_k, expect_k);
+    CHECK(masks_differ, "one-loop override rotates across steps");
+
+    WuBuElasticLoopCfg ecfg;
+    wubu_elastic_loop_default_cfg(&ecfg);
+    wubu_elastic_loop_set_one_loop_frac(&ecfg, 0.33);
+    CHECK(fabs(ecfg.one_loop_frac - 0.33) < 1e-12,
+          "elastic loop cfg one-loop fraction hook");
+
+    wubu_ball_moe_free(&m);
+}
+
+/* ---------------- Test 12: recursive WuBu-in-WuBu ball nesting -------- */
+
+static void test_nested_ball_loops(void)
+{
+    printf("[Test 12] recursive WuBu-in-WuBu ball nesting\n");
+    WuBuBallMoECfg cfg;
+    wubu_ball_moe_cfg_default(&cfg);
+    cfg.n_experts = 4u;
+    cfg.n_shared = 1u;
+    cfg.dim = 6u;
+    cfg.hidden = 8u;
+    cfg.top_k = 2u;
+    cfg.curvature = 0.5;
+    cfg.capacity_factor = 10.0;
+    cfg.seed = 261012582u;
+    cfg.elr_max_loops = 4u;
+    cfg.elr_loop_blend = 0.25;
+    cfg.nest_depth = 2u;
+    cfg.nest_loops = 2u;
+    cfg.nest_curvature_scale = 2.0;
+    cfg.nest_mix = 0.35;
+    WuBuBallMoE m;
+    CHECK(wubu_ball_moe_init(&m, &cfg) == 0, "init nested ball model");
+
+    const size_t T = 12u;
+    double x[12 * 6];
+    fill_tokens(x, T, 6u, cfg.curvature, 0.5);
+
+    double flat[12 * 6];
+    WuBuBallMoELoopStats fstats;
+    CHECK(wubu_ball_moe_forward_loops(&m, x, T, 4u, flat, NULL, &fstats) == 0,
+          "flat loop forward");
+    double nested[12 * 6];
+    WuBuBallMoELoopStats nstats;
+    CHECK(wubu_ball_moe_forward_nested(&m, x, T, 4u, 2u, nested, &nstats) == 0,
+          "nested loop forward");
+    CHECK(nstats.loops == 4u && nstats.nest_depth == 2u,
+          "nested stats depth loops=%u nest=%u", nstats.loops, nstats.nest_depth);
+    CHECK(nstats.replayed_assignments > 0u, "nested reuses loop-1 routes");
+    CHECK(nstats.route_reuse_ratio > 0.0 && nstats.route_reuse_ratio < 1.0,
+          "nested route reuse ratio=%.4f", nstats.route_reuse_ratio);
+    CHECK(nstats.max_child_bn2 > 0.0 && nstats.max_child_bn2 < 1.0,
+          "child ball containment max_child_bn2=%.6f", nstats.max_child_bn2);
+    CHECK(token_ball_ok(nested, T, 6u, cfg.curvature),
+          "nested output inside parent ball");
+    int finite = 1;
+    for (size_t i = 0; i < T * 6u; i++) {
+        if (!isfinite(nested[i])) finite = 0;
+    }
+    CHECK(finite, "nested output finite");
+    CHECK(max_abs_diff(flat, nested, T * 6u) > 1e-7,
+          "nested child shells change output err=%.3e",
+          max_abs_diff(flat, nested, T * 6u));
+
+    /* depth 0 must reduce exactly to flat loop replay. */
+    double d0[12 * 6];
+    WuBuBallMoELoopStats d0s;
+    CHECK(wubu_ball_moe_forward_nested(&m, x, T, 4u, 0u, d0, &d0s) == 0,
+          "depth=0 nested forward");
+    CHECK(max_abs_diff(flat, d0, T * 6u) < 1e-12,
+          "depth=0 equals flat err=%.3e", max_abs_diff(flat, d0, T * 6u));
+    CHECK(d0s.nest_depth == 0u && d0s.max_child_bn2 == 0.0,
+          "depth=0 stats flat");
+
+    CHECK(wubu_ball_moe_forward_nested(&m, x, T, 4u,
+                                       WUBU_BALL_MOE_MAX_NEST_DEPTH + 1u,
+                                       nested, NULL) == -1,
+          "excess nest depth rejected");
+    CHECK(wubu_ball_moe_forward_nested(&m, x, T, 0u, 1u, nested, NULL) == -1,
+          "zero loops rejected");
+    CHECK(wubu_ball_moe_forward_nested(&m, x, T,
+                                       WUBU_ELASTIC_MAX_LOOPS + 1u, 1u,
+                                       nested, NULL) == -1,
+          "excess loops rejected");
+    wubu_ball_moe_free(&m);
+}
+
+/* ---------------- Test 13: measurable loop-depth quality gain --------- */
+
+static void test_loop_depth_quality_gain(void)
+{
+    printf("[Test 13] loop-depth quality gain\n");
+    WuBuBallMoECfg cfg;
+    wubu_ball_moe_cfg_default(&cfg);
+    cfg.n_experts = 3u;
+    cfg.n_shared = 1u;
+    cfg.dim = 6u;
+    cfg.hidden = 8u;
+    cfg.top_k = 2u;
+    cfg.curvature = 0.5;
+    cfg.capacity_factor = 10.0;
+    cfg.expert_init_scale = 0.06;
+    cfg.z_loss_weight = 0.0;
+    cfg.seed = 31337u;
+    cfg.elr_loop_blend = 0.25;
+    WuBuBallMoE m;
+    CHECK(wubu_ball_moe_init(&m, &cfg) == 0, "init depth-gain model");
+
+    const size_t T = 16u;
+    double x[16 * 6];
+    fill_tokens(x, T, 6u, cfg.curvature, 0.5);
+
+    /* Deep convergent target; measure how quickly loop depth approaches it. */
+    double target[16 * 6];
+    WuBuBallMoELoopStats ts;
+    CHECK(wubu_ball_moe_forward_loops(&m, x, T, 8u, target, NULL, &ts) == 0,
+          "deep target forward");
+    double out1[16 * 6], out2[16 * 6], out4[16 * 6];
+    WuBuBallMoELoopStats s1, s2, s4;
+    CHECK(wubu_ball_moe_forward_loops(&m, x, T, 1u, out1, NULL, &s1) == 0,
+          "depth 1 forward");
+    CHECK(wubu_ball_moe_forward_loops(&m, x, T, 2u, out2, NULL, &s2) == 0,
+          "depth 2 forward");
+    CHECK(wubu_ball_moe_forward_loops(&m, x, T, 4u, out4, NULL, &s4) == 0,
+          "depth 4 forward");
+    double l1 = mse_against(out1, target, T * 6u);
+    double l2 = mse_against(out2, target, T * 6u);
+    double l4 = mse_against(out4, target, T * 6u);
+    printf("  loop depth mse: k=1 %.6e k=2 %.6e k=4 %.6e\n", l1, l2, l4);
+    CHECK(l1 > 0.0 && l2 <= l1 + 1e-15 && l4 < l2,
+          "loss decreases with loop depth (%.3e -> %.3e -> %.3e)",
+          l1, l2, l4);
+    CHECK(l4 < 0.75 * l1, "k=4 improves >=25%% over k=1 (%.3e -> %.3e)",
+          l1, l4);
+    CHECK(s1.mean_loop_delta == 0.0 && s4.mean_loop_delta > 0.0,
+          "loop delta telemetry tracks depth");
+    wubu_ball_moe_free(&m);
+}
+
 int main(void)
 {
     test_geometry_forward_backward();
@@ -1101,6 +1404,9 @@ int main(void)
     test_live_expert_lifecycle();
     test_benchmark_and_boundary();
     test_zloss_and_reset();
+    test_elr_route_replay_and_schedule();
+    test_nested_ball_loops();
+    test_loop_depth_quality_gain();
 
     printf("\nBall-MoE tests: pass=%d fail=%d total=%d\n", g_pass, g_fail, g_pass + g_fail);
     return (g_fail == 0) ? 0 : 1;
