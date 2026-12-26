@@ -803,17 +803,28 @@ int wubu_sample_logits(const float *logits, uint32_t vocab,
         double kept_sum = 0.0;
         uint32_t kept = 0u;
         for (uint32_t i = 0; i < vocab; i++) {
-            if (probs[i] >= threshold) {
+            if (probs[i] > 0.0 && probs[i] >= threshold) {
                 kept_sum += probs[i];
                 kept++;
             }
         }
         if (kept == 0u || !(kept_sum > 0.0)) {
-            uint32_t am = 0u;
-            if (wubu_argmax(logits, vocab, &am) != 0 || !wubu_finite_f32(logits[am])) {
-                am = 0u;
+            /* Mask-aware greedy fallback: never emit a masked or zero-mass
+             * token when the Mirostat threshold rejects the whole support. */
+            double bestv = -INFINITY;
+            uint32_t best = UINT32_MAX;
+            for (uint32_t i = 0; i < vocab; i++) {
+                if (wubu_finite_f64(adj[i]) && adj[i] > bestv) {
+                    bestv = adj[i];
+                    best = i;
+                }
             }
-            chosen = am;
+            if (best == UINT32_MAX) {
+                free(adj);
+                free(probs);
+                return WUBU_FLEX_ERR_FINITE;
+            }
+            chosen = best;
             candidates = 1u;
         } else {
             double u = wubu_flex_rng_f64(rng) * kept_sum;
@@ -821,7 +832,7 @@ int wubu_sample_logits(const float *logits, uint32_t vocab,
             int found = 0;
             uint32_t graceful = UINT32_MAX;
             for (uint32_t i = 0; i < vocab; i++) {
-                if (probs[i] >= threshold) {
+                if (probs[i] > 0.0 && probs[i] >= threshold) {
                     acc += probs[i];
                     graceful = i;
                     chosen = i;
@@ -1620,6 +1631,7 @@ int wubu_speculative_verify(const float *draft_probs,
     if (!draft_probs || !target_probs || !rng || !out_tokens || !out_count) {
         return WUBU_FLEX_ERR_ARG;
     }
+    *out_count = 0u;
     if (n_draft == 0u || vocab == 0u) {
         return WUBU_FLEX_ERR_EMPTY;
     }
@@ -2325,10 +2337,13 @@ int wubu_beam_search(const WuBuBeamConfig *cfg,
     double beam_temp = (wubu_finite_f32(cfg->temperature) && cfg->temperature > 0.0f)
         ? (double)cfg->temperature : 1.0;
 
-    size_t prompt_ctx = (size_t)prompt_len + (size_t)max_len + 1u;
-    if (prompt_ctx > SIZE_MAX / sizeof(uint32_t)) {
+    uint64_t prompt_ctx64 = (uint64_t)prompt_len + (uint64_t)max_len + 1u;
+    if (prompt_ctx64 > (uint64_t)UINT32_MAX ||
+        prompt_ctx64 > (uint64_t)(SIZE_MAX / sizeof(uint32_t))) {
         return WUBU_FLEX_ERR_CAPACITY;
     }
+    size_t prompt_ctx = (size_t)prompt_ctx64;
+    int fail_rc = WUBU_FLEX_ERR_NOMEM;
     WuBuBeam *cur = (WuBuBeam *)calloc(bw, sizeof(WuBuBeam));
     WuBuBeam *next = (WuBuBeam *)calloc(bw, sizeof(WuBuBeam));
     WuBuBeam *done = (WuBuBeam *)calloc((size_t)bw + 1u, sizeof(WuBuBeam));
@@ -2359,6 +2374,7 @@ int wubu_beam_search(const WuBuBeamConfig *cfg,
     cur[0].finished = 0u;
     uint32_t n_cur = 1u;
     uint32_t n_done = 0u;
+    int any_finite_row = 0;
 
     for (uint32_t step = 0; step < max_len; step++) {
         uint32_t n_top = 0u;
@@ -2372,6 +2388,7 @@ int wubu_beam_search(const WuBuBeamConfig *cfg,
             if (wubu_softmax(logits, vocab, (float)beam_temp, probs) != WUBU_FLEX_OK) {
                 continue;
             }
+            any_finite_row = 1;
             for (uint32_t t = 0; t < vocab; t++) {
                 double p = (double)probs[t];
                 if (!(p > 0.0) || !wubu_finite_f64(p)) {
@@ -2427,6 +2444,11 @@ int wubu_beam_search(const WuBuBeamConfig *cfg,
         }
     }
 
+    if (!any_finite_row) {
+        fail_rc = WUBU_FLEX_ERR_FINITE;
+        goto fail;
+    }
+
     double best_norm = -INFINITY;
     WuBuBeam *best = NULL;
     for (uint32_t i = 0; i < n_done; i++) {
@@ -2444,6 +2466,7 @@ int wubu_beam_search(const WuBuBeamConfig *cfg,
         }
     }
     if (!best) {
+        fail_rc = WUBU_FLEX_ERR_FINITE;
         goto fail;
     }
     uint32_t out_n = best->len < out_cap ? best->len : out_cap;
@@ -2492,7 +2515,7 @@ fail:
     free(logits);
     free(probs);
     free(ctx_seq);
-    return WUBU_FLEX_ERR_NOMEM;
+    return fail_rc;
 }
 
 /* ---- Hyperbolic geometry helpers (defined here, used by MCTS/rerank) --- */
@@ -3618,18 +3641,29 @@ static int wubu_generate_constrained_json(const WuBuFlexModel *model,
 {
     if (!model || !model->next_logits || !cfg || !rng || !out_tokens || !out_len ||
         model->vocab == 0u || out_cap == 0u || (prompt_len > 0u && !prompt)) {
-        return -1;
+        return WUBU_FLEX_ERR_ARG;
+    }
+    if (cfg->max_new_tokens == 0u) {
+        return WUBU_FLEX_ERR_EMPTY;
+    }
+    if (max_depth == 0u) {
+        return WUBU_FLEX_ERR_ARG;
+    }
+    uint64_t max_new64 = cfg->max_new_tokens;
+    if (max_new64 > (uint64_t)out_cap) {
+        max_new64 = (uint64_t)out_cap;
+    }
+    uint64_t ctx_cap64 = (uint64_t)prompt_len + max_new64 + 1u;
+    if (ctx_cap64 > (uint64_t)UINT32_MAX ||
+        ctx_cap64 > (uint64_t)(SIZE_MAX / sizeof(uint32_t))) {
+        return WUBU_FLEX_ERR_CAPACITY;
     }
     WuBuJsonGrammar grammar;
     if (wubu_json_grammar_init(&grammar, model->vocab, max_depth) != 0) {
-        return -1;
+        return WUBU_FLEX_ERR_NOMEM;
     }
-    uint32_t max_new = cfg->max_new_tokens;
-    if (max_new == 0u || max_new > out_cap) {
-        max_new = out_cap;
-    }
-    size_t ctx_cap = (size_t)prompt_len + (size_t)max_new + 1u;
-    uint32_t *ctx_buf = (uint32_t *)malloc(ctx_cap * sizeof(uint32_t));
+    uint32_t max_new = (uint32_t)max_new64;
+    uint32_t *ctx_buf = (uint32_t *)malloc((size_t)ctx_cap64 * sizeof(uint32_t));
     float *logits = (float *)malloc((size_t)model->vocab * sizeof(float));
     uint8_t *mask = (uint8_t *)malloc((size_t)model->vocab);
     if (!ctx_buf || !logits || !mask) {
@@ -3637,7 +3671,7 @@ static int wubu_generate_constrained_json(const WuBuFlexModel *model,
         free(logits);
         free(mask);
         wubu_json_grammar_free(&grammar);
-        return -1;
+        return WUBU_FLEX_ERR_NOMEM;
     }
     if (prompt_len > 0u) {
         memcpy(ctx_buf, prompt, (size_t)prompt_len * sizeof(uint32_t));
@@ -3652,7 +3686,7 @@ static int wubu_generate_constrained_json(const WuBuFlexModel *model,
     uint32_t generated = 0u;
     double entropy_sum = 0.0;
     double surprise_sum = 0.0;
-    int rc = 0;
+    int rc = WUBU_FLEX_OK;
 
     for (uint32_t step = 0; step < max_new && !wubu_json_grammar_done(&grammar); step++) {
         uint32_t start = 0u;
@@ -3662,23 +3696,25 @@ static int wubu_generate_constrained_json(const WuBuFlexModel *model,
             n_ctx = model->max_ctx;
         }
         if (model->next_logits(model->ctx, ctx_buf + start, n_ctx, logits) != 0) {
-            rc = -1;
+            rc = WUBU_FLEX_ERR_STATE;
             break;
         }
         if (wubu_json_grammar_mask(&grammar, mask) <= 0) {
+            rc = WUBU_FLEX_ERR_MASKED;
             break;
         }
         uint32_t tok = 0u;
         WuBuSampleInfo info;
         memset(&info, 0, sizeof(info));
-        if (wubu_sample_logits(logits, model->vocab, &cfg->sampler,
-                               ctx_buf + start, n_ctx, &mirostat, rng,
-                               mask, &tok, &info) != 0) {
-            rc = -1;
+        int sres = wubu_sample_logits(logits, model->vocab, &cfg->sampler,
+                                      ctx_buf + start, n_ctx, &mirostat, rng,
+                                      mask, &tok, &info);
+        if (sres != WUBU_FLEX_OK) {
+            rc = sres;
             break;
         }
         if (wubu_json_grammar_accept(&grammar, tok) != 0) {
-            rc = -1;
+            rc = WUBU_FLEX_ERR_STATE;
             break;
         }
         out_tokens[generated] = tok;
@@ -3689,6 +3725,9 @@ static int wubu_generate_constrained_json(const WuBuFlexModel *model,
         if (cfg->stream_fn) {
             cfg->stream_fn(cfg->stream_ctx, tok, &info);
         }
+    }
+    if (rc == WUBU_FLEX_OK && !wubu_json_grammar_done(&grammar)) {
+        rc = WUBU_FLEX_ERR_CAPACITY;
     }
     *out_len = generated;
     if (stats) {
@@ -3852,6 +3891,534 @@ static int wubu_valid_tool_name(const char *name)
     return 1;
 }
 
+/* ---- Tool-call schema compilation, validation and deterministic dispatch ----
+ *
+ * The public tool-call entry point takes only a tool name, so the schema
+ * registry below compiles a compact descriptor (``name:type[,name:type...]``)
+ * for every known tool.  Unknown tools receive a permissive schema that still
+ * validates JSON syntax.  Argument types are validated structurally and a
+ * non-conforming generation is retried with structured feedback. */
+
+enum {
+    WUBU_TOOL_SCHEMA_MAX_ARGS = 16,
+    WUBU_TOOL_NAME_MAX = 48,
+    WUBU_TOOL_ARG_NAME_MAX = 32
+};
+
+typedef enum {
+    WUBU_TOOL_TYPE_ANY = 0,
+    WUBU_TOOL_TYPE_STRING,
+    WUBU_TOOL_TYPE_NUMBER,
+    WUBU_TOOL_TYPE_INTEGER,
+    WUBU_TOOL_TYPE_BOOLEAN,
+    WUBU_TOOL_TYPE_ARRAY,
+    WUBU_TOOL_TYPE_OBJECT
+} WuBuToolArgType;
+
+typedef struct {
+    char name[WUBU_TOOL_ARG_NAME_MAX];
+    WuBuToolArgType type;
+    uint8_t required;
+} WuBuToolArgSpec;
+
+typedef struct {
+    char tool[WUBU_TOOL_NAME_MAX];
+    WuBuToolArgSpec args[WUBU_TOOL_SCHEMA_MAX_ARGS];
+    uint32_t n_args;
+    uint32_t required_mask;
+    uint8_t allow_extra;
+} WuBuToolSchema;
+
+typedef struct {
+    const char *cur;
+    const char *end;
+} WuBuJsonScan;
+
+static int wubu_tool_parse_type(const char *s, size_t n, WuBuToolArgType *out)
+{
+    if (!s || !out) {
+        return 0;
+    }
+    if (n == 3u && memcmp(s, "any", 3u) == 0) {
+        *out = WUBU_TOOL_TYPE_ANY;
+        return 1;
+    }
+    if (n == 6u && memcmp(s, "string", 6u) == 0) {
+        *out = WUBU_TOOL_TYPE_STRING;
+        return 1;
+    }
+    if (n == 6u && memcmp(s, "number", 6u) == 0) {
+        *out = WUBU_TOOL_TYPE_NUMBER;
+        return 1;
+    }
+    if (n == 7u && memcmp(s, "integer", 7u) == 0) {
+        *out = WUBU_TOOL_TYPE_INTEGER;
+        return 1;
+    }
+    if (n == 7u && memcmp(s, "boolean", 7u) == 0) {
+        *out = WUBU_TOOL_TYPE_BOOLEAN;
+        return 1;
+    }
+    if (n == 5u && memcmp(s, "array", 5u) == 0) {
+        *out = WUBU_TOOL_TYPE_ARRAY;
+        return 1;
+    }
+    if (n == 6u && memcmp(s, "object", 6u) == 0) {
+        *out = WUBU_TOOL_TYPE_OBJECT;
+        return 1;
+    }
+    return 0;
+}
+
+static int wubu_tool_schema_compile(WuBuToolSchema *schema, const char *tool_name,
+                                    const char *descriptor)
+{
+    if (!schema) {
+        return 0;
+    }
+    memset(schema, 0, sizeof(*schema));
+    schema->allow_extra = 1u;
+    if (tool_name) {
+        size_t tn = strlen(tool_name);
+        if (tn >= sizeof(schema->tool)) {
+            tn = sizeof(schema->tool) - 1u;
+        }
+        memcpy(schema->tool, tool_name, tn);
+    }
+    if (!descriptor) {
+        return 1;
+    }
+    const char *p = descriptor;
+    while (*p) {
+        while (*p == ',' || *p == ';' || *p == ' ') {
+            p++;
+        }
+        if (!*p) {
+            break;
+        }
+        const char *tok = p;
+        while (*p && *p != ',' && *p != ';') {
+            p++;
+        }
+        size_t tok_len = (size_t)(p - tok);
+        while (tok_len > 0u && tok[tok_len - 1u] == ' ') {
+            tok_len--;
+        }
+        const char *colon = NULL;
+        for (size_t i = 0; i < tok_len; i++) {
+            if (tok[i] == ':') {
+                colon = tok + i;
+                break;
+            }
+        }
+        if (!colon) {
+            continue;
+        }
+        size_t name_len = (size_t)(colon - tok);
+        const char *type_s = colon + 1;
+        size_t type_len = (size_t)((tok + tok_len) - type_s);
+        int required = 0;
+        if (type_len > 0u && type_s[type_len - 1u] == '*') {
+            required = 1;
+            type_len--;
+        }
+        WuBuToolArgType type = WUBU_TOOL_TYPE_ANY;
+        if (!wubu_tool_parse_type(type_s, type_len, &type)) {
+            continue;
+        }
+        if (name_len == 0u || name_len >= WUBU_TOOL_ARG_NAME_MAX ||
+            schema->n_args >= (uint32_t)WUBU_TOOL_SCHEMA_MAX_ARGS) {
+            continue;
+        }
+        WuBuToolArgSpec *spec = &schema->args[schema->n_args];
+        memcpy(spec->name, tok, name_len);
+        spec->name[name_len] = '\0';
+        spec->type = type;
+        spec->required = (uint8_t)required;
+        if (required) {
+            schema->required_mask |= (1u << schema->n_args);
+        }
+        schema->n_args++;
+    }
+    return 1;
+}
+
+static const char *wubu_tool_schema_lookup(const char *tool_name)
+{
+    static const struct {
+        const char *name;
+        const char *descriptor;
+    } registry[] = {
+        {"search_web", "query:string,limit:integer,offset:integer,recursive:boolean"},
+        {"get_weather", "location:string,units:string,days:integer"},
+        {"send_email", "to:string,subject:string,body:string"},
+        {"run_python", "code:string,timeout_ms:integer"},
+        {"read_file", "path:string,offset:integer,limit:integer"},
+        {"write_file", "path:string,content:string"},
+        {"calculator", "expression:string,precision:integer"}
+    };
+    if (!tool_name) {
+        return "";
+    }
+    for (size_t i = 0; i < sizeof(registry) / sizeof(registry[0]); i++) {
+        if (strcmp(registry[i].name, tool_name) == 0) {
+            return registry[i].descriptor;
+        }
+    }
+    return "";
+}
+
+static int wubu_tool_schema_find_index(const WuBuToolSchema *schema,
+                                       const char *key, size_t key_len)
+{
+    if (!schema || !key) {
+        return -1;
+    }
+    for (uint32_t i = 0; i < schema->n_args; i++) {
+        size_t n = strlen(schema->args[i].name);
+        if (n == key_len && memcmp(schema->args[i].name, key, key_len) == 0) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static void wubu_json_scan_ws(WuBuJsonScan *s)
+{
+    while (s->cur < s->end) {
+        char c = *s->cur;
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+            s->cur++;
+        } else {
+            break;
+        }
+    }
+}
+
+static int wubu_json_scan_string(WuBuJsonScan *s, const char **out_start, size_t *out_len)
+{
+    if (s->cur >= s->end || *s->cur != '"') {
+        return 0;
+    }
+    s->cur++;
+    const char *start = s->cur;
+    while (s->cur < s->end) {
+        unsigned char c = (unsigned char)*s->cur;
+        if (c == '"') {
+            if (out_start) {
+                *out_start = start;
+            }
+            if (out_len) {
+                *out_len = (size_t)(s->cur - start);
+            }
+            s->cur++;
+            return 1;
+        }
+        if (c == '\\') {
+            s->cur++;
+            if (s->cur >= s->end) {
+                return 0;
+            }
+            char esc = *s->cur;
+            if (esc == 'u') {
+                s->cur++;
+                for (int k = 0; k < 4; k++) {
+                    if (s->cur >= s->end || !wubu_json_is_hex((uint8_t)*s->cur)) {
+                        return 0;
+                    }
+                    s->cur++;
+                }
+            } else if (esc == '"' || esc == '\\' || esc == '/' || esc == 'b' ||
+                       esc == 'f' || esc == 'n' || esc == 'r' || esc == 't') {
+                s->cur++;
+            } else {
+                return 0;
+            }
+        } else if (c < 0x20u) {
+            return 0;
+        } else {
+            s->cur++;
+        }
+    }
+    return 0;
+}
+
+static int wubu_json_scan_number(WuBuJsonScan *s, int *is_integer)
+{
+    if (s->cur < s->end && *s->cur == '-') {
+        s->cur++;
+    }
+    if (s->cur >= s->end) {
+        return 0;
+    }
+    if (*s->cur == '0') {
+        s->cur++;
+    } else if (*s->cur >= '1' && *s->cur <= '9') {
+        s->cur++;
+        while (s->cur < s->end && wubu_json_is_digit((uint8_t)*s->cur)) {
+            s->cur++;
+        }
+    } else {
+        return 0;
+    }
+    int integer = 1;
+    if (s->cur < s->end && *s->cur == '.') {
+        integer = 0;
+        s->cur++;
+        if (s->cur >= s->end || !wubu_json_is_digit((uint8_t)*s->cur)) {
+            return 0;
+        }
+        while (s->cur < s->end && wubu_json_is_digit((uint8_t)*s->cur)) {
+            s->cur++;
+        }
+    }
+    if (s->cur < s->end && (*s->cur == 'e' || *s->cur == 'E')) {
+        integer = 0;
+        s->cur++;
+        if (s->cur < s->end && (*s->cur == '+' || *s->cur == '-')) {
+            s->cur++;
+        }
+        if (s->cur >= s->end || !wubu_json_is_digit((uint8_t)*s->cur)) {
+            return 0;
+        }
+        while (s->cur < s->end && wubu_json_is_digit((uint8_t)*s->cur)) {
+            s->cur++;
+        }
+    }
+    if (is_integer) {
+        *is_integer = integer;
+    }
+    return 1;
+}
+
+static int wubu_json_scan_value(WuBuJsonScan *s, WuBuToolArgType expect,
+                                uint32_t depth, uint32_t max_depth)
+{
+    wubu_json_scan_ws(s);
+    if (s->cur >= s->end) {
+        return 0;
+    }
+    char c = *s->cur;
+    if (c == '{' || c == '[') {
+        int is_obj = (c == '{');
+        WuBuToolArgType container = is_obj ? WUBU_TOOL_TYPE_OBJECT : WUBU_TOOL_TYPE_ARRAY;
+        if (expect != WUBU_TOOL_TYPE_ANY && expect != container) {
+            return 0;
+        }
+        if (depth >= max_depth) {
+            return 0;
+        }
+        s->cur++;
+        wubu_json_scan_ws(s);
+        if (s->cur < s->end && *s->cur == (is_obj ? '}' : ']')) {
+            s->cur++;
+            return 1;
+        }
+        for (;;) {
+            if (is_obj) {
+                wubu_json_scan_ws(s);
+                if (!wubu_json_scan_string(s, NULL, NULL)) {
+                    return 0;
+                }
+                wubu_json_scan_ws(s);
+                if (s->cur >= s->end || *s->cur != ':') {
+                    return 0;
+                }
+                s->cur++;
+            }
+            if (!wubu_json_scan_value(s, WUBU_TOOL_TYPE_ANY, depth + 1u, max_depth)) {
+                return 0;
+            }
+            wubu_json_scan_ws(s);
+            if (s->cur >= s->end) {
+                return 0;
+            }
+            if (*s->cur == ',') {
+                s->cur++;
+                continue;
+            }
+            if (*s->cur == (is_obj ? '}' : ']')) {
+                s->cur++;
+                return 1;
+            }
+            return 0;
+        }
+    }
+    if (c == '"') {
+        if (expect != WUBU_TOOL_TYPE_ANY && expect != WUBU_TOOL_TYPE_STRING) {
+            return 0;
+        }
+        return wubu_json_scan_string(s, NULL, NULL);
+    }
+    if (c == 't' || c == 'f') {
+        if (expect != WUBU_TOOL_TYPE_ANY && expect != WUBU_TOOL_TYPE_BOOLEAN) {
+            return 0;
+        }
+        const char *lit = (c == 't') ? "true" : "false";
+        size_t n = strlen(lit);
+        if ((size_t)(s->end - s->cur) < n || memcmp(s->cur, lit, n) != 0) {
+            return 0;
+        }
+        s->cur += n;
+        return 1;
+    }
+    if (c == 'n') {
+        if (expect != WUBU_TOOL_TYPE_ANY) {
+            return 0;
+        }
+        if ((size_t)(s->end - s->cur) < 4u || memcmp(s->cur, "null", 4u) != 0) {
+            return 0;
+        }
+        s->cur += 4;
+        return 1;
+    }
+    if (c == '-' || (c >= '0' && c <= '9')) {
+        if (expect == WUBU_TOOL_TYPE_STRING || expect == WUBU_TOOL_TYPE_BOOLEAN ||
+            expect == WUBU_TOOL_TYPE_ARRAY || expect == WUBU_TOOL_TYPE_OBJECT) {
+            return 0;
+        }
+        int integer = 0;
+        if (!wubu_json_scan_number(s, &integer)) {
+            return 0;
+        }
+        if (expect == WUBU_TOOL_TYPE_INTEGER && !integer) {
+            return 0;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+static int wubu_tool_validate_arguments(const WuBuToolSchema *schema,
+                                        const char *args, size_t args_len,
+                                        uint32_t max_depth, uint32_t *error_out)
+{
+    if (error_out) {
+        *error_out = WUBU_FLEX_OK;
+    }
+    if (!schema || !args) {
+        if (error_out) {
+            *error_out = WUBU_FLEX_ERR_ARG;
+        }
+        return WUBU_FLEX_ERR_ARG;
+    }
+    if (args_len == 0u) {
+        if (error_out) {
+            *error_out = WUBU_FLEX_ERR_EMPTY;
+        }
+        return WUBU_FLEX_ERR_EMPTY;
+    }
+    WuBuJsonScan scan;
+    scan.cur = args;
+    scan.end = args + args_len;
+    wubu_json_scan_ws(&scan);
+    if (scan.cur >= scan.end) {
+        if (error_out) {
+            *error_out = WUBU_FLEX_ERR_EMPTY;
+        }
+        return WUBU_FLEX_ERR_EMPTY;
+    }
+    if (*scan.cur != '{') {
+        if (schema->required_mask != 0u) {
+            if (error_out) {
+                *error_out = WUBU_FLEX_ERR_STATE;
+            }
+            return WUBU_FLEX_ERR_STATE;
+        }
+        if (!wubu_json_scan_value(&scan, WUBU_TOOL_TYPE_ANY, 0u, max_depth)) {
+            if (error_out) {
+                *error_out = WUBU_FLEX_ERR_STATE;
+            }
+            return WUBU_FLEX_ERR_STATE;
+        }
+        wubu_json_scan_ws(&scan);
+        if (scan.cur != scan.end) {
+            if (error_out) {
+                *error_out = WUBU_FLEX_ERR_STATE;
+            }
+            return WUBU_FLEX_ERR_STATE;
+        }
+        return WUBU_FLEX_OK;
+    }
+
+    scan.cur++;
+    wubu_json_scan_ws(&scan);
+    uint32_t found_mask = 0u;
+    if (scan.cur < scan.end && *scan.cur == '}') {
+        scan.cur++;
+    } else {
+        for (;;) {
+            wubu_json_scan_ws(&scan);
+            const char *key = NULL;
+            size_t key_len = 0u;
+            if (!wubu_json_scan_string(&scan, &key, &key_len)) {
+                if (error_out) {
+                    *error_out = WUBU_FLEX_ERR_STATE;
+                }
+                return WUBU_FLEX_ERR_STATE;
+            }
+            wubu_json_scan_ws(&scan);
+            if (scan.cur >= scan.end || *scan.cur != ':') {
+                if (error_out) {
+                    *error_out = WUBU_FLEX_ERR_STATE;
+                }
+                return WUBU_FLEX_ERR_STATE;
+            }
+            scan.cur++;
+            int idx = wubu_tool_schema_find_index(schema, key, key_len);
+            if (idx < 0 && !schema->allow_extra) {
+                if (error_out) {
+                    *error_out = WUBU_FLEX_ERR_STATE;
+                }
+                return WUBU_FLEX_ERR_STATE;
+            }
+            WuBuToolArgType expect = (idx >= 0) ? schema->args[idx].type : WUBU_TOOL_TYPE_ANY;
+            if (!wubu_json_scan_value(&scan, expect, 1u, max_depth)) {
+                if (error_out) {
+                    *error_out = WUBU_FLEX_ERR_STATE;
+                }
+                return WUBU_FLEX_ERR_STATE;
+            }
+            if (idx >= 0) {
+                found_mask |= (1u << (uint32_t)idx);
+            }
+            wubu_json_scan_ws(&scan);
+            if (scan.cur >= scan.end) {
+                if (error_out) {
+                    *error_out = WUBU_FLEX_ERR_STATE;
+                }
+                return WUBU_FLEX_ERR_STATE;
+            }
+            if (*scan.cur == ',') {
+                scan.cur++;
+                continue;
+            }
+            if (*scan.cur == '}') {
+                scan.cur++;
+                break;
+            }
+            if (error_out) {
+                *error_out = WUBU_FLEX_ERR_STATE;
+            }
+            return WUBU_FLEX_ERR_STATE;
+        }
+    }
+    wubu_json_scan_ws(&scan);
+    if (scan.cur != scan.end) {
+        if (error_out) {
+            *error_out = WUBU_FLEX_ERR_STATE;
+        }
+        return WUBU_FLEX_ERR_STATE;
+    }
+    if ((found_mask & schema->required_mask) != schema->required_mask) {
+        if (error_out) {
+            *error_out = WUBU_FLEX_ERR_STATE;
+        }
+        return WUBU_FLEX_ERR_STATE;
+    }
+    return WUBU_FLEX_OK;
+}
+
 int wubu_flex_tool_call(const WuBuFlexModel *model, const char *tool_name,
                         const uint32_t *prompt, uint32_t prompt_len,
                         const WuBuToolCallConfig *cfg, WuBuFlexRng *rng,
@@ -3861,21 +4428,45 @@ int wubu_flex_tool_call(const WuBuFlexModel *model, const char *tool_name,
     if (!model || !model->next_logits || !cfg || !rng || !json_out || !json_len ||
         !wubu_valid_tool_name(tool_name) || model->vocab == 0u ||
         (prompt_len > 0u && !prompt)) {
-        return -1;
+        return WUBU_FLEX_ERR_ARG;
     }
-    WuBuJsonGrammar grammar;
-    if (wubu_json_grammar_init(&grammar, model->vocab, cfg->max_depth) != 0) {
-        return -1;
+    *json_len = 0u;
+    json_out[0] = '\0';
+    if (json_cap < 2u) {
+        return WUBU_FLEX_ERR_CAPACITY;
     }
+    if (cfg->max_depth == 0u) {
+        return WUBU_FLEX_ERR_ARG;
+    }
+    if (cfg->max_new_tokens == 0u) {
+        return WUBU_FLEX_ERR_EMPTY;
+    }
+    uint64_t ctx_cap64 = (uint64_t)prompt_len + (uint64_t)cfg->max_new_tokens + 8u;
+    if (ctx_cap64 > (uint64_t)UINT32_MAX ||
+        ctx_cap64 > (uint64_t)(SIZE_MAX / sizeof(uint32_t))) {
+        return WUBU_FLEX_ERR_CAPACITY;
+    }
+    size_t logits_bytes = 0u;
+    if (!wubu_size_mul_ok((size_t)model->vocab, sizeof(float), &logits_bytes)) {
+        return WUBU_FLEX_ERR_CAPACITY;
+    }
+    size_t mask_bytes = 0u;
+    if (!wubu_size_mul_ok((size_t)model->vocab, sizeof(uint8_t), &mask_bytes)) {
+        return WUBU_FLEX_ERR_CAPACITY;
+    }
+    (void)logits_bytes;
+    (void)mask_bytes;
+
     int prefix_n = snprintf(json_out, (size_t)json_cap,
                             "{\"tool\":\"%s\",\"arguments\":", tool_name);
-    if (prefix_n < 0 || (uint32_t)prefix_n >= json_cap) {
-        wubu_json_grammar_free(&grammar);
-        return -1;
+    if (prefix_n < 0 || (uint64_t)(uint32_t)prefix_n + 1u >= (uint64_t)json_cap) {
+        return WUBU_FLEX_ERR_CAPACITY;
     }
-    uint32_t written = (uint32_t)prefix_n;
-    uint32_t max_new = cfg->max_new_tokens;
-    uint32_t ctx_cap_len = prompt_len + max_new + 8u;
+
+    WuBuToolSchema schema;
+    wubu_tool_schema_compile(&schema, tool_name, wubu_tool_schema_lookup(tool_name));
+
+    uint32_t ctx_cap_len = (uint32_t)ctx_cap64;
     uint32_t *ctx_buf = (uint32_t *)malloc((size_t)ctx_cap_len * sizeof(uint32_t));
     float *logits = (float *)malloc((size_t)model->vocab * sizeof(float));
     uint8_t *mask = (uint8_t *)malloc((size_t)model->vocab);
@@ -3883,66 +4474,134 @@ int wubu_flex_tool_call(const WuBuFlexModel *model, const char *tool_name,
         free(ctx_buf);
         free(logits);
         free(mask);
-        wubu_json_grammar_free(&grammar);
-        return -1;
+        return WUBU_FLEX_ERR_NOMEM;
     }
-    if (prompt_len > 0u) {
-        memcpy(ctx_buf, prompt, (size_t)prompt_len * sizeof(uint32_t));
+
+    /* Deterministic retry budget derived from the configured depth.  Each
+     * failed validation widens sampling slightly and mixes the structured
+     * validation error into a fresh RNG substream before retrying. */
+    uint32_t max_attempts = cfg->max_depth;
+    if (max_attempts < 1u) {
+        max_attempts = 1u;
     }
-    uint32_t ctx_len = prompt_len;
-    WuBuMirostatState mirostat;
-    wubu_mirostat_init(&mirostat, &cfg->sampler);
+    if (max_attempts > 4u) {
+        max_attempts = 4u;
+    }
+    uint32_t validation_max_depth = cfg->max_depth + 2u;
     uint32_t generated = 0u;
     double entropy_sum = 0.0;
     double surprise_sum = 0.0;
-    int rc = 0;
+    uint32_t last_error = WUBU_FLEX_OK;
+    int rc = WUBU_FLEX_ERR_STATE;
 
-    for (uint32_t step = 0; step < max_new && !wubu_json_grammar_done(&grammar); step++) {
-        uint32_t start = 0u;
-        uint32_t n_ctx = ctx_len;
-        if (model->max_ctx > 0u && n_ctx > model->max_ctx) {
-            start = n_ctx - model->max_ctx;
-            n_ctx = model->max_ctx;
+    for (uint32_t attempt = 0; attempt < max_attempts; attempt++) {
+        if (attempt > 0u) {
+            uint64_t feedback = ((uint64_t)last_error << 32) ^ (uint64_t)attempt;
+            wubu_flex_rng_seed(rng, rng->state ^ (feedback * 0x9E3779B97F4A7C15ULL));
         }
-        if (model->next_logits(model->ctx, ctx_buf + start, n_ctx, logits) != 0) {
-            rc = -1;
+        WuBuSamplerConfig attempt_cfg = cfg->sampler;
+        if (attempt > 0u) {
+            double base_temp = (double)attempt_cfg.temperature;
+            if (!(base_temp > 0.0) || !wubu_finite_f64(base_temp)) {
+                base_temp = 1.0;
+            }
+            attempt_cfg.temperature = (float)(base_temp * (1.0 + 0.25 * (double)attempt));
+        }
+        WuBuJsonGrammar grammar;
+        if (wubu_json_grammar_init(&grammar, model->vocab, cfg->max_depth) != 0) {
+            rc = WUBU_FLEX_ERR_NOMEM;
             break;
         }
-        if (wubu_json_grammar_mask(&grammar, mask) <= 0) {
+        uint32_t written = (uint32_t)prefix_n;
+        uint32_t ctx_len = prompt_len;
+        if (prompt_len > 0u) {
+            memcpy(ctx_buf, prompt, (size_t)prompt_len * sizeof(uint32_t));
+        }
+        WuBuMirostatState mirostat;
+        wubu_mirostat_init(&mirostat, &attempt_cfg);
+        uint32_t attempt_generated = 0u;
+        double attempt_entropy = 0.0;
+        double attempt_surprise = 0.0;
+        int gen_rc = WUBU_FLEX_OK;
+
+        for (uint32_t step = 0;
+             step < cfg->max_new_tokens && !wubu_json_grammar_done(&grammar);
+             step++) {
+            uint32_t start = 0u;
+            uint32_t n_ctx = ctx_len;
+            if (model->max_ctx > 0u && n_ctx > model->max_ctx) {
+                start = n_ctx - model->max_ctx;
+                n_ctx = model->max_ctx;
+            }
+            if (model->next_logits(model->ctx, ctx_buf + start, n_ctx, logits) != 0) {
+                gen_rc = WUBU_FLEX_ERR_STATE;
+                break;
+            }
+            if (wubu_json_grammar_mask(&grammar, mask) <= 0) {
+                gen_rc = WUBU_FLEX_ERR_MASKED;
+                break;
+            }
+            uint32_t tok = 0u;
+            WuBuSampleInfo info;
+            memset(&info, 0, sizeof(info));
+            int sres = wubu_sample_logits(logits, model->vocab, &attempt_cfg,
+                                          ctx_buf + start, n_ctx, &mirostat, rng,
+                                          mask, &tok, &info);
+            if (sres != WUBU_FLEX_OK) {
+                gen_rc = sres;
+                break;
+            }
+            if (wubu_json_grammar_accept(&grammar, tok) != 0) {
+                gen_rc = WUBU_FLEX_ERR_STATE;
+                break;
+            }
+            if (tok > 255u || (uint64_t)written + 2u >= (uint64_t)json_cap) {
+                gen_rc = WUBU_FLEX_ERR_CAPACITY;
+                break;
+            }
+            json_out[written++] = (char)(uint8_t)tok;
+            ctx_buf[ctx_len++] = tok;
+            attempt_generated++;
+            attempt_entropy += (double)info.entropy_bits;
+            attempt_surprise += (double)info.surprise_bits;
+        }
+        if (gen_rc == WUBU_FLEX_OK && !wubu_json_grammar_done(&grammar)) {
+            gen_rc = WUBU_FLEX_ERR_CAPACITY;
+        }
+        if (gen_rc == WUBU_FLEX_OK) {
+            if ((uint64_t)written + 1u >= (uint64_t)json_cap) {
+                gen_rc = WUBU_FLEX_ERR_CAPACITY;
+            } else {
+                json_out[written++] = '}';
+                json_out[written] = '\0';
+            }
+        }
+        wubu_json_grammar_free(&grammar);
+        if (gen_rc != WUBU_FLEX_OK) {
+            rc = gen_rc;
             break;
         }
-        uint32_t tok = 0u;
-        WuBuSampleInfo info;
-        memset(&info, 0, sizeof(info));
-        if (wubu_sample_logits(logits, model->vocab, &cfg->sampler,
-                               ctx_buf + start, n_ctx, &mirostat, rng,
-                               mask, &tok, &info) != 0) {
-            rc = -1;
+
+        uint32_t verr = WUBU_FLEX_OK;
+        size_t args_len = (size_t)(written - 1u - (uint32_t)prefix_n);
+        int vrc = wubu_tool_validate_arguments(&schema, json_out + prefix_n, args_len,
+                                               validation_max_depth, &verr);
+        if (vrc == WUBU_FLEX_OK) {
+            rc = WUBU_FLEX_OK;
+            generated = attempt_generated;
+            entropy_sum = attempt_entropy;
+            surprise_sum = attempt_surprise;
+            *json_len = written;
             break;
         }
-        if (wubu_json_grammar_accept(&grammar, tok) != 0) {
-            rc = -1;
-            break;
-        }
-        if (tok > 255u || written + 1u >= json_cap) {
-            rc = -1;
-            break;
-        }
-        json_out[written++] = (char)(uint8_t)tok;
-        ctx_buf[ctx_len++] = tok;
-        generated++;
-        entropy_sum += (double)info.entropy_bits;
-        surprise_sum += (double)info.surprise_bits;
+        last_error = (uint32_t)verr;
+        rc = WUBU_FLEX_ERR_STATE;
     }
-    if (rc == 0) {
-        if (written + 1u >= json_cap) {
-            rc = -1;
-        } else {
-            json_out[written++] = '}';
-            json_out[written] = '\0';
-        }
+
+    if (rc != WUBU_FLEX_OK) {
+        *json_len = 0u;
+        json_out[0] = '\0';
     }
-    *json_len = written;
     if (stats) {
         memset(stats, 0, sizeof(*stats));
         stats->n_prompt = prompt_len;
@@ -3953,7 +4612,6 @@ int wubu_flex_tool_call(const WuBuFlexModel *model, const char *tool_name,
     free(ctx_buf);
     free(logits);
     free(mask);
-    wubu_json_grammar_free(&grammar);
     return rc;
 }
 
