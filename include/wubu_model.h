@@ -431,6 +431,16 @@ double wubu_seq_forward_backward_loops(const WuBuModel *m,
                                             double *grad_accum,
                                             double *out_max_ball_norm2);
 
+/* Gradient of the single final-position cross-entropy loss:
+ *   -log p(tokens[n_tokens-1] | tokens[0..n_tokens-2]).
+ * Only the last prediction contributes to grad_accum (useful for RL policy
+ * gradients / GRPO updates where earlier prompt positions carry no reward). */
+double wubu_seq_last_token_loss_grad(const WuBuModel *m,
+                                     const uint8_t *tokens,
+                                     size_t n_tokens,
+                                     double *grad_accum,
+                                     double *out_max_ball_norm2);
+
 /* Analytic final-position logits for a sequence (used for parity checks). */
 int wubu_seq_logits(const WuBuModel *m,
                          const uint8_t *tokens,

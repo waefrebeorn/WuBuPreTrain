@@ -881,3 +881,216 @@ int wubu_kvfs_eval_needle(const WuBuModel *m,
     wubu_kvfs_close(&fs);
     return 0;
 }
+
+/* ---------------- Exact paged needle recall (byte-exact across disk pages) ---------------- */
+int wubu_kvfs_exact_needle_bench(const WuBuKVFSConfig *cfg,
+                                 uint32_t haystack_len,
+                                 uint32_t n_needles,
+                                 uint32_t top_k,
+                                 WuBuKVFSExactNeedleReport *out)
+{
+    if (!cfg || !out || haystack_len == 0u) return -1;
+    memset(out, 0, sizeof(*out));
+    if (n_needles == 0u) n_needles = 1u;
+    if (n_needles > 4u) n_needles = 4u;
+    if (top_k == 0u) top_k = 4u;
+    if (top_k > 64u) top_k = 64u;
+
+    WuBuKVFSConfig kcfg = *cfg;
+    kcfg.quant_mode = WUBU_KVFS_QUANT_F32; /* exact payload recall needs lossless pages */
+    if (kcfg.d_model < 4u) kcfg.d_model = 4u;
+    if (kcfg.d_model > 256u) kcfg.d_model = 256u;
+    if (kcfg.page_tokens < 8u) kcfg.page_tokens = 8u;
+    if (kcfg.max_ctx < haystack_len) kcfg.max_ctx = haystack_len;
+    if (kcfg.max_ctx > WUBU_KVFS_MAX_CTX_LIMIT) kcfg.max_ctx = WUBU_KVFS_MAX_CTX_LIMIT;
+    if (haystack_len > kcfg.max_ctx) haystack_len = kcfg.max_ctx;
+    if (haystack_len == 0u) return -1;
+
+    const uint32_t D = kcfg.d_model;
+    const uint32_t pt = kcfg.page_tokens;
+    const uint32_t total_pages = (haystack_len + pt - 1u) / pt;
+    if (kcfg.ram_page_budget == 0u) kcfg.ram_page_budget = 1u;
+    if (total_pages > 1u && kcfg.ram_page_budget > total_pages - 1u) {
+        kcfg.ram_page_budget = total_pages - 1u;
+    }
+
+    static const char *const needle_text[4] = {
+        "WuBu-Key: 948271-Hyperbolic",
+        "WuBu-Key: 135790-Poincare",
+        "WuBu-Key: 246801-Nested",
+        "WuBu-Key: 864209-Tangent"
+    };
+
+    uint32_t needle_pos[4] = { 0, 0, 0, 0 };
+    uint32_t needle_page[4] = { 0, 0, 0, 0 };
+    uint32_t needle_len[4] = { 0, 0, 0, 0 };
+    for (uint32_t k = 0; k < n_needles; k++) {
+        size_t nl = strlen(needle_text[k]);
+        if (nl > pt) nl = pt;
+        uint64_t raw = ((uint64_t)(k + 1u) * (uint64_t)haystack_len) /
+                       (uint64_t)(n_needles + 1u);
+        uint32_t page = (uint32_t)(raw / (uint64_t)pt);
+        for (uint32_t prev = 0u; prev < k; prev++) {
+            if (page == needle_page[prev]) page++;
+        }
+        if (page >= total_pages) page = total_pages - 1u;
+        uint32_t pos = page * pt;
+        if (pos + nl > haystack_len) nl = haystack_len - pos;
+        if (nl == 0u) return -1;
+        needle_pos[k] = pos;
+        needle_page[k] = page;
+        needle_len[k] = (uint32_t)nl;
+    }
+
+    uint8_t *expected = (uint8_t *)malloc((size_t)haystack_len + 1u);
+    if (!expected) return -1;
+    static const char filler[] =
+        "the nested poincare manifold streams context across hyperbolic shells ";
+    const size_t flen = sizeof(filler) - 1u;
+    for (uint32_t i = 0; i < haystack_len; i++) {
+        expected[i] = (uint8_t)filler[i % flen];
+    }
+    for (uint32_t k = 0; k < n_needles; k++) {
+        memcpy(expected + needle_pos[k], needle_text[k], needle_len[k]);
+    }
+    expected[haystack_len] = '\0';
+
+    float *dirs = (float *)calloc((size_t)n_needles * D, sizeof(float));
+    int32_t *page_needle = (int32_t *)malloc((size_t)total_pages * sizeof(int32_t));
+    float *k_vec = (float *)calloc(D, sizeof(float));
+    float *v_vec = (float *)calloc(D, sizeof(float));
+    if (!dirs || !page_needle || !k_vec || !v_vec) {
+        free(expected); free(dirs); free(page_needle); free(k_vec); free(v_vec);
+        return -1;
+    }
+    for (uint32_t p = 0; p < total_pages; p++) page_needle[p] = -1;
+    for (uint32_t k = 0; k < n_needles; k++) page_needle[needle_page[k]] = (int32_t)k;
+
+    for (uint32_t k = 0; k < n_needles; k++) {
+        float *dk = dirs + (size_t)k * D;
+        double n2 = 0.0;
+        for (uint32_t j = 0; j < D; j++) {
+            double v = 0.5 * sin(0.7 * (double)(j + 1u) * (double)(k + 1u)) +
+                       0.25 * cos(0.31 * (double)(j + 1u) + 0.9 * (double)k);
+            dk[j] = (float)v;
+            n2 += v * v;
+        }
+        double sc = (n2 > 1e-12) ? (0.5 / sqrt(n2)) : 0.5;
+        for (uint32_t j = 0; j < D; j++) dk[j] = (float)((double)dk[j] * sc);
+    }
+
+    WuBuKVFS fs;
+    if (wubu_kvfs_open(&fs, &kcfg) != 0) {
+        free(expected); free(dirs); free(page_needle); free(k_vec); free(v_vec);
+        return -1;
+    }
+
+    double t0 = kvfs_now_sec();
+    int rc = 0;
+    for (uint32_t i = 0; i < haystack_len && rc == 0; i++) {
+        uint32_t page = i / pt;
+        int32_t nid = page_needle[page];
+        for (uint32_t j = 0; j < D; j++) {
+            double bg = 0.10 * sin(0.11 * (double)(i + 1u) + 0.7 * (double)(j + 1u)) +
+                        0.05 * cos(0.07 * (double)(j + 1u));
+            if (nid >= 0) {
+                k_vec[j] = (float)(0.60 * (double)dirs[(size_t)nid * D + j] + 0.04 * bg);
+            } else {
+                k_vec[j] = (float)(0.60 * bg);
+            }
+            v_vec[j] = 0.0f;
+        }
+        v_vec[0] = (float)(uint8_t)expected[i];
+        kvfs_project_ball(k_vec, D, kcfg.curvature, kcfg.max_norm2_ratio, NULL);
+        if (wubu_kvfs_append_token(&fs, 0u, k_vec, v_vec, NULL) != 0) { rc = -1; break; }
+    }
+    if (rc == 0 && wubu_kvfs_flush(&fs) != 0) rc = -1;
+
+    uint32_t top1_hits = 0u, topk_hits = 0u;
+    uint32_t *pages = (uint32_t *)calloc(top_k, sizeof(uint32_t));
+    float *dists = (float *)calloc(top_k, sizeof(float));
+    float *query = (float *)calloc(D, sizeof(float));
+    float *rk = (float *)calloc((size_t)pt * D, sizeof(float));
+    float *rv = (float *)calloc((size_t)pt * D, sizeof(float));
+    if (!pages || !dists || !query || !rk || !rv) { rc = -1; }
+
+    if (rc == 0) {
+        for (uint32_t k = 0; k < n_needles; k++) {
+            const float *dk = dirs + (size_t)k * D;
+            for (uint32_t j = 0; j < D; j++) query[j] = (float)(0.60 * (double)dk[j]);
+            kvfs_project_ball(query, D, kcfg.curvature, kcfg.max_norm2_ratio, NULL);
+            int got = wubu_kvfs_retrieve_topk_pages(&fs, 0u, query, top_k,
+                                                    pages, dists);
+            if (got <= 0) continue;
+            for (int i = 0; i < got; i++) {
+                if (pages[i] == needle_page[k]) {
+                    topk_hits++;
+                    if (i == 0) top1_hits++;
+                    break;
+                }
+            }
+        }
+    }
+
+    size_t needle_tokens_total = 0u, needle_tokens_recalled = 0u;
+    bool payload_exact = (rc == 0);
+    if (rc == 0) {
+        for (uint32_t k = 0; k < n_needles; k++) {
+            /* Evict the needle page from the RAM LRU by touching other pages. */
+            for (uint32_t r = 1u; r <= kcfg.ram_page_budget; r++) {
+                uint32_t other = (needle_page[k] + r) % total_pages;
+                if (other == needle_page[k]) continue;
+                uint32_t tmpc = 0u;
+                (void)wubu_kvfs_read_page(&fs, 0u, other, rk, rv, &tmpc);
+            }
+            uint32_t cnt = 0u;
+            if (wubu_kvfs_read_page(&fs, 0u, needle_page[k], rk, rv, &cnt) != 0) {
+                payload_exact = false;
+                continue;
+            }
+            uint32_t max_t = (cnt > pt) ? pt : cnt;
+            for (uint32_t t = 0; t < max_t; t++) {
+                uint32_t gp = needle_page[k] * pt + t;
+                if (gp >= haystack_len) break;
+                double got = (double)lrintf(rv[(size_t)t * D]);
+                if (fabs(got - (double)expected[gp]) > 1e-6) payload_exact = false;
+            }
+            for (uint32_t b = 0; b < needle_len[k]; b++) {
+                uint32_t gp = needle_pos[k] + b;
+                uint32_t local = gp - needle_page[k] * pt;
+                double got = (double)lrintf(rv[(size_t)local * D]);
+                needle_tokens_total++;
+                if (fabs(got - (double)expected[gp]) <= 1e-6) needle_tokens_recalled++;
+            }
+        }
+    }
+
+    WuBuKVFSStats st;
+    wubu_kvfs_stats(&fs, &st);
+    double elapsed = kvfs_now_sec() - t0;
+
+    out->haystack_tokens        = haystack_len;
+    out->page_tokens            = pt;
+    out->pages_written          = (uint32_t)st.pages_written;
+    out->n_needles              = n_needles;
+    out->top1_hits              = top1_hits;
+    out->topk_hits              = topk_hits;
+    out->needle_tokens_total    = needle_tokens_total;
+    out->needle_tokens_recalled = needle_tokens_recalled;
+    out->exact_recall           = (needle_tokens_total > 0u)
+                                ? ((double)needle_tokens_recalled / (double)needle_tokens_total)
+                                : 0.0;
+    out->disk_reads             = st.disk_reads;
+    out->evictions              = st.evictions;
+    out->payload_exact          = payload_exact &&
+                                  needle_tokens_total > 0u &&
+                                  needle_tokens_recalled == needle_tokens_total;
+    out->crc_all_valid          = (st.crc_errors == 0u);
+    out->mmap_used              = kcfg.use_mmap;
+    out->elapsed_sec            = elapsed;
+
+    free(expected); free(dirs); free(page_needle); free(k_vec); free(v_vec);
+    free(pages); free(dists); free(query); free(rk); free(rv);
+    wubu_kvfs_close(&fs);
+    return (rc == 0) ? 0 : -1;
+}
