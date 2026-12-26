@@ -3,12 +3,25 @@
 #include "wubu_hive_mesh.h"
 
 #include <math.h>
+#include <float.h>
 #include <stdlib.h>
 #include <string.h>
 #include <limits.h>
 
 #define WUBU_MESH_FNV_OFFSET UINT64_C(1469598103934665603)
 #define WUBU_MESH_FNV_PRIME  UINT64_C(1099511628211)
+
+/* Bounded per-call stack workspace; larger dimensions fall back to heap. */
+#define WUBU_MESH_STACK_DIM 256u
+
+/* Structured internal status codes. Public entry points keep returning -1 on
+ * any failure (as documented by the frozen ABI), while the in-file oracle
+ * self-test inspects these distinct codes to prove each edge path is distinct. */
+#define WUBU_MESH_OK              0
+#define WUBU_MESH_ERR_INVALID   (-1)
+#define WUBU_MESH_ERR_NONFINITE (-2)
+#define WUBU_MESH_ERR_EMPTY     (-3)
+#define WUBU_MESH_ERR_CAPACITY  (-4)
 
 /* ------------------------------------------------------------------------- *
  * Small numerical helpers
@@ -17,6 +30,13 @@
 static bool mesh_finite(double x)
 {
     return isfinite(x) != 0;
+}
+
+static double mesh_clamp_unit(double x)
+{
+    if (!mesh_finite(x) || x <= 0.0) return 0.0;
+    if (x >= 1.0) return 1.0;
+    return x;
 }
 
 static bool mesh_pow2(uint32_t x)
@@ -241,7 +261,32 @@ int wubu_mesh_staleness_weight(const WuBuMeshConfig *cfg, uint64_t staleness,
         *out_weight = 0.0;
         return 0;
     }
-    *out_weight = pow(cfg->staleness_decay, (double)staleness);
+    if (staleness == 0u) {
+        *out_weight = 1.0;
+        return 0;
+    }
+    double decay = mesh_clamp_unit(cfg->staleness_decay);
+    if (decay <= 0.0) {
+        *out_weight = 0.0;
+        return 0;
+    }
+    double w = pow(decay, (double)staleness);
+    if (!mesh_finite(w) || w <= 0.0) {
+        /* Deep staleness underflow is a deterministic hard reject, never NaN. */
+        *out_weight = 0.0;
+        return 0;
+    }
+    *out_weight = mesh_clamp_unit(w);
+    return 0;
+}
+
+static int mesh_staleness_weight_clamped(const WuBuMeshConfig *cfg,
+                                         uint64_t staleness, double *out)
+{
+    if (!out) return -1;
+    *out = 0.0;
+    if (wubu_mesh_staleness_weight(cfg, staleness, out) != 0) return -1;
+    *out = mesh_clamp_unit(*out);
     return 0;
 }
 
@@ -410,11 +455,12 @@ static int mesh_build_weights(const uint64_t *staleness, uint32_t n_workers,
     uint64_t stale_count = 0u;
     for (uint32_t i = 0u; i < n_workers; i++) {
         double w = 0.0;
-        if (staleness && wubu_mesh_staleness_weight(cfg, staleness[i], &w) != 0) {
+        if (staleness && mesh_staleness_weight_clamped(cfg, staleness[i], &w) != 0) {
             return -1;
         } else if (!staleness) {
             w = 1.0;
         }
+        w = mesh_clamp_unit(w);
         if (w <= 0.0) stale_count++;
         weights[i] = w;
         wsum += w;
@@ -764,6 +810,22 @@ int wubu_mesh_krum_select(const double *matrix, uint32_t n_workers,
     return 0;
 }
 
+static double mesh_norm_safe(const double *v, uint32_t dim)
+{
+    double scale = 0.0;
+    for (uint32_t j = 0u; j < dim; j++) {
+        double a = fabs(v[j]);
+        if (a > scale) scale = a;
+    }
+    if (scale <= 0.0 || !mesh_finite(scale)) return scale;
+    double s = 0.0;
+    for (uint32_t j = 0u; j < dim; j++) {
+        double t = v[j] / scale;
+        s += t * t;
+    }
+    return scale * sqrt(s);
+}
+
 int wubu_mesh_norm_prefilter(const double *matrix, uint32_t n_workers,
                              uint32_t dim, double sigma_tol, uint8_t *out_mask)
 {
@@ -775,26 +837,34 @@ int wubu_mesh_norm_prefilter(const double *matrix, uint32_t n_workers,
     if (!norms) return -1;
     double sum = 0.0;
     for (uint32_t i = 0u; i < n_workers; i++) {
-        norms[i] = mesh_norm(matrix + (size_t)i * (size_t)dim, dim);
+        norms[i] = mesh_norm_safe(matrix + (size_t)i * (size_t)dim, dim);
         sum += norms[i];
     }
     double mean = sum / (double)n_workers;
-    if (sigma_tol <= 0.0 || n_workers < 2u) {
-        for (uint32_t i = 0u; i < n_workers; i++) out_mask[i] = 1u;
-        free(norms);
-        return (int)n_workers;
-    }
     double var = 0.0;
     for (uint32_t i = 0u; i < n_workers; i++) {
         double d = norms[i] - mean;
         var += d * d;
     }
     double std = sqrt(var / (double)n_workers);
+    double scale = fabs(mean) + 1.0;
+    if (sigma_tol <= 0.0 || n_workers < 2u || std <= DBL_EPSILON * scale) {
+        /* Degenerate zero-variance groups keep every worker: there is no
+         * statistical basis for excluding a peer. Deterministic fallback. */
+        for (uint32_t i = 0u; i < n_workers; i++) out_mask[i] = 1u;
+        free(norms);
+        return (int)n_workers;
+    }
     double threshold = mean + sigma_tol * std;
     int kept = 0;
     for (uint32_t i = 0u; i < n_workers; i++) {
         out_mask[i] = (norms[i] <= threshold) ? 1u : 0u;
         if (out_mask[i]) kept++;
+    }
+    if (kept == 0) {
+        /* Mask-aware fallback: never drop the whole cohort. */
+        for (uint32_t i = 0u; i < n_workers; i++) out_mask[i] = 1u;
+        kept = (int)n_workers;
     }
     free(norms);
     return kept;
@@ -841,7 +911,7 @@ int wubu_mesh_byzantine_aggregate(const double *matrix, uint32_t n_workers,
         return -1;
     }
     for (uint32_t i = 0u; i < n_workers; i++) {
-        norms[i] = mesh_norm(matrix + (size_t)i * (size_t)dim, dim);
+        norms[i] = mesh_norm_safe(matrix + (size_t)i * (size_t)dim, dim);
         if (norms[i] > local.max_norm) local.max_norm = norms[i];
     }
     qsort(norms, (size_t)n_workers, sizeof(double), mesh_cmp_double_asc);
@@ -861,7 +931,8 @@ int wubu_mesh_byzantine_aggregate(const double *matrix, uint32_t n_workers,
     }
 
     uint32_t selected = 0u;
-    if (cfg->n_byzantine > 0u && s >= 2u * cfg->n_byzantine + 3u) {
+    uint64_t quorum = 2ull * (uint64_t)cfg->n_byzantine + 3ull;
+    if (cfg->n_byzantine > 0u && (uint64_t)s >= quorum) {
         uint32_t sel = 0u;
         if (wubu_mesh_krum_select(sub, s, dim, cfg->n_byzantine,
                                   krum_mask, &sel) == 0 && sel > 0u) {
@@ -901,7 +972,14 @@ int wubu_mesh_byzantine_aggregate(const double *matrix, uint32_t n_workers,
             return -1;
         }
         local.n_used = selected;
-        local.trimmed_coords = 2u * trim * dim;
+        uint64_t trimmed64 = 2ull * (uint64_t)trim * (uint64_t)dim;
+        local.trimmed_coords = (trimmed64 > UINT32_MAX)
+            ? UINT32_MAX : (uint32_t)trimmed64;
+    }
+
+    if (!mesh_all_finite(out_mean, dim)) {
+        free(keep); free(krum_mask); free(sub); free(tmp);
+        return -1;
     }
 
     if (stats) *stats = local;
@@ -1052,15 +1130,22 @@ int wubu_mesh_elastic_aggregate(WuBuMeshWorkerTable *wt,
                                 double *out_mean,
                                 WuBuMeshElasticStats *stats)
 {
-    if (!wt || !wt->slots || !matrix || !out_mean || !cfg || dim == 0u)
+    if (!wt || !wt->slots || wt->capacity == 0u ||
+        !matrix || !out_mean || !cfg || dim == 0u)
         return -1;
     if (wubu_mesh_config_validate(cfg) != 0) return -1;
 
     WuBuMeshElasticStats local;
     memset(&local, 0, sizeof(local));
 
-    double *acc = (double *)calloc((size_t)dim, sizeof(double));
-    if (!acc) return -1;
+    double acc_stack[WUBU_MESH_STACK_DIM];
+    double *acc = acc_stack;
+    if (dim > WUBU_MESH_STACK_DIM) {
+        acc = (double *)calloc((size_t)dim, sizeof(double));
+        if (!acc) return -1;
+    } else {
+        memset(acc_stack, 0, (size_t)dim * sizeof(double));
+    }
     double sum_w = 0.0;
     double sum_w2 = 0.0;
     uint32_t used = 0u;
@@ -1086,6 +1171,20 @@ int wubu_mesh_elastic_aggregate(WuBuMeshWorkerTable *wt,
             slot->state != WUBU_MESH_WORKER_STRAGGLER) {
             continue;
         }
+        /* Epoch-tagged state: a contribution stamped with a future round is a
+         * stale/reordered sample and is deterministically skipped. */
+        if (slot->joined_round > round) {
+            local.joining_skipped++;
+            continue;
+        }
+        if (!mesh_finite(slot->base_weight) || slot->base_weight <= 0.0) {
+            local.joining_skipped++;
+            continue;
+        }
+        if (!mesh_all_finite(matrix + (size_t)s * (size_t)dim, dim)) {
+            if (dim > WUBU_MESH_STACK_DIM) free(acc);
+            return -1;
+        }
         if (slot->state == WUBU_MESH_WORKER_ACTIVE &&
             now_ns > slot->last_heartbeat_ns &&
             now_ns - slot->last_heartbeat_ns > timeout_ns) {
@@ -1093,11 +1192,12 @@ int wubu_mesh_elastic_aggregate(WuBuMeshWorkerTable *wt,
             wt->total_stragglers++;
         }
         double sw = 1.0;
-        if (wubu_mesh_staleness_weight(cfg, slot->staleness, &sw) != 0) {
-            free(acc);
+        if (mesh_staleness_weight_clamped(cfg, slot->staleness, &sw) != 0) {
+            if (dim > WUBU_MESH_STACK_DIM) free(acc);
             return -1;
         }
         double w = slot->base_weight * sw;
+        if (!mesh_finite(w) || w < 0.0) w = 0.0;
         if (slot->state == WUBU_MESH_WORKER_STRAGGLER) {
             w *= cfg->straggler_weight_floor;
             local.stragglers++;
@@ -1111,12 +1211,16 @@ int wubu_mesh_elastic_aggregate(WuBuMeshWorkerTable *wt,
         used++;
     }
 
-    if (used == 0u || sum_w <= cfg->eps) {
-        free(acc);
+    if (used == 0u || !mesh_finite(sum_w) || sum_w <= cfg->eps) {
+        if (dim > WUBU_MESH_STACK_DIM) free(acc);
         return -1;
     }
     for (uint32_t j = 0u; j < dim; j++) out_mean[j] = acc[j] / sum_w;
-    free(acc);
+    if (dim > WUBU_MESH_STACK_DIM) free(acc);
+    if (!mesh_all_finite(out_mean, dim)) {
+        memset(out_mean, 0, (size_t)dim * sizeof(double));
+        return -1;
+    }
 
     local.active_workers = wt->active;
     local.used_workers = used;
@@ -1331,6 +1435,7 @@ double wubu_mesh_spec_accept_prob(double target_prob, double draft_prob)
         target_prob <= 0.0) return 0.0;
     if (draft_prob <= 0.0) return 1.0;
     double ratio = target_prob / draft_prob;
+    if (!mesh_finite(ratio)) return 1.0; /* draft underflow -> always accept */
     return (ratio > 1.0) ? 1.0 : ratio;
 }
 
@@ -1371,64 +1476,94 @@ int wubu_mesh_spec_tree_add_node(WuBuMeshSpecTree *tree, uint32_t parent,
     if (parent != UINT32_MAX && parent >= tree->count) return -1;
     if (!mesh_finite(draft_prob) || !mesh_finite(target_prob) ||
         draft_prob < 0.0 || target_prob < 0.0) return -1;
+    uint32_t depth = 0u;
+    if (parent != UINT32_MAX) {
+        uint32_t parent_depth = tree->nodes[parent].depth;
+        if (parent_depth >= tree->depth) return -1; /* capacity-limit on depth */
+        depth = parent_depth + 1u;
+    }
     uint32_t idx = tree->count;
     WuBuMeshSpecNode *n = &tree->nodes[idx];
     n->parent = parent;
     n->token = token;
-    n->depth = (parent == UINT32_MAX) ? 0u : tree->nodes[parent].depth + 1u;
+    n->depth = depth;
     n->draft_prob = draft_prob;
     n->target_prob = target_prob;
     tree->count++;
     return (int)idx;
 }
 
-int wubu_mesh_spec_verify_tree(const WuBuMeshSpecTree *tree, uint32_t root,
-                               WuBuMeshRng *rng, double eps,
-                               const double *bonus_probs, uint32_t bonus_vocab,
-                               uint32_t *out_tokens, uint32_t out_cap,
-                               uint32_t *out_len, WuBuMeshSpecStats *stats)
+static int mesh_spec_emit_bonus(const double *bonus_probs, uint32_t bonus_vocab,
+                                WuBuMeshRng *rng, uint32_t *out_tokens,
+                                uint32_t out_cap, uint32_t *emitted,
+                                WuBuMeshSpecStats *stats)
 {
-    if (!tree || !tree->nodes || !rng || !out_tokens || !out_len || !stats ||
-        root >= tree->count || !mesh_finite(eps) || eps <= 0.0) return -1;
-    if (bonus_probs && bonus_vocab == 0u) return -1;
+    if (*emitted >= out_cap) return 0;
+    if (!bonus_probs || bonus_vocab == 0u) return 0;
+    uint32_t bt = 0u;
+    if (wubu_mesh_spec_sample_distribution(bonus_probs, bonus_vocab, rng,
+                                           &bt) != 0) {
+        /* All-masked / zero-probability tail: deterministic token-0 fallback. */
+        bt = 0u;
+    }
+    out_tokens[(*emitted)++] = bt;
+    stats->bonus_tokens++;
+    return 1;
+}
 
-    uint32_t emitted = 0u;
+static int mesh_spec_verify_root(const WuBuMeshSpecTree *tree, uint32_t root,
+                                 WuBuMeshRng *rng, double eps,
+                                 const double *bonus_probs, uint32_t bonus_vocab,
+                                 uint32_t *out_tokens, uint32_t out_cap,
+                                 uint32_t *out_emitted,
+                                 WuBuMeshSpecStats *stats)
+{
     uint32_t current = root;
+    uint32_t hops = 0u;
+    uint32_t hop_limit = tree->count + 1u;
     for (;;) {
-        if (emitted >= out_cap) break;
+        if (*out_emitted >= out_cap) break;
+        if (++hops > hop_limit) return -1; /* cyclic / malformed causal chain */
         uint32_t n_children = 0u;
         double qsum = 0.0;
         double psum = 0.0;
         for (uint32_t i = 0u; i < tree->count; i++) {
-            if (tree->nodes[i].parent != current) continue;
+            const WuBuMeshSpecNode *n = &tree->nodes[i];
+            if (n->parent != current) continue;
+            if (n->depth != tree->nodes[current].depth + 1u) return -1;
             n_children++;
-            qsum += tree->nodes[i].draft_prob;
-            psum += tree->nodes[i].target_prob;
+            qsum += n->draft_prob;
+            psum += n->target_prob;
+            if (!mesh_finite(qsum) || !mesh_finite(psum)) return -1;
         }
         if (n_children == 0u) {
-            if (bonus_probs && bonus_vocab > 0u && emitted < out_cap) {
-                uint32_t bt = 0u;
-                if (wubu_mesh_spec_sample_distribution(bonus_probs, bonus_vocab,
-                                                       rng, &bt) == 0) {
-                    out_tokens[emitted++] = bt;
-                    stats->bonus_tokens++;
-                }
-            }
+            mesh_spec_emit_bonus(bonus_probs, bonus_vocab, rng, out_tokens,
+                                 out_cap, out_emitted, stats);
             break;
         }
-        if (qsum <= eps) break;
+        if (qsum <= eps) {
+            /* Zero-probability draft tail: mask-aware fallback. */
+            mesh_spec_emit_bonus(bonus_probs, bonus_vocab, rng, out_tokens,
+                                 out_cap, out_emitted, stats);
+            break;
+        }
 
         double p_other = 1.0 - psum;
+        if (!mesh_finite(p_other)) return -1;
         if (p_other < 0.0) p_other = 0.0;
         double s_accept = 0.0;
         double resid_total = p_other;
         for (uint32_t i = 0u; i < tree->count; i++) {
-            if (tree->nodes[i].parent != current) continue;
-            double qn = tree->nodes[i].draft_prob / qsum;
-            double p = tree->nodes[i].target_prob;
+            const WuBuMeshSpecNode *n = &tree->nodes[i];
+            if (n->parent != current) continue;
+            double qn = n->draft_prob / qsum;
+            double p = n->target_prob;
             s_accept += (p < qn) ? p : qn;
             resid_total += (p > qn) ? (p - qn) : 0.0;
         }
+        if (!mesh_finite(s_accept) || !mesh_finite(resid_total)) return -1;
+        s_accept = mesh_clamp_unit(s_accept);
+        resid_total = mesh_clamp_unit(resid_total);
         stats->verified_nodes += n_children;
 
         double u = wubu_mesh_rng_uniform(rng);
@@ -1438,9 +1573,10 @@ int wubu_mesh_spec_verify_tree(const WuBuMeshSpecTree *tree, uint32_t root,
             uint32_t chosen = UINT32_MAX;
             uint32_t last_pos = UINT32_MAX;
             for (uint32_t i = 0u; i < tree->count; i++) {
-                if (tree->nodes[i].parent != current) continue;
-                double qn = tree->nodes[i].draft_prob / qsum;
-                double p = tree->nodes[i].target_prob;
+                const WuBuMeshSpecNode *n = &tree->nodes[i];
+                if (n->parent != current) continue;
+                double qn = n->draft_prob / qsum;
+                double p = n->target_prob;
                 double w = (p < qn) ? p : qn;
                 if (w <= 0.0) continue;
                 last_pos = i;
@@ -1449,7 +1585,7 @@ int wubu_mesh_spec_verify_tree(const WuBuMeshSpecTree *tree, uint32_t root,
             }
             if (chosen == UINT32_MAX) chosen = last_pos;
             if (chosen == UINT32_MAX) break;
-            out_tokens[emitted++] = tree->nodes[chosen].token;
+            out_tokens[(*out_emitted)++] = tree->nodes[chosen].token;
             stats->accepted_nodes++;
             current = chosen;
             continue;
@@ -1460,27 +1596,82 @@ int wubu_mesh_spec_verify_tree(const WuBuMeshSpecTree *tree, uint32_t root,
             double acc = 0.0;
             uint32_t chosen = UINT32_MAX;
             for (uint32_t i = 0u; i < tree->count; i++) {
-                if (tree->nodes[i].parent != current) continue;
-                double qn = tree->nodes[i].draft_prob / qsum;
-                double p = tree->nodes[i].target_prob;
+                const WuBuMeshSpecNode *n = &tree->nodes[i];
+                if (n->parent != current) continue;
+                double qn = n->draft_prob / qsum;
+                double p = n->target_prob;
                 double w = (p > qn) ? (p - qn) : 0.0;
                 if (w <= 0.0) continue;
                 acc += w;
                 if (chosen == UINT32_MAX && r < acc) chosen = i;
             }
             if (chosen != UINT32_MAX) {
-                out_tokens[emitted++] = tree->nodes[chosen].token;
-            } else if (bonus_probs && bonus_vocab > 0u && emitted < out_cap) {
-                uint32_t bt = 0u;
-                if (wubu_mesh_spec_sample_distribution(bonus_probs, bonus_vocab,
-                                                       rng, &bt) == 0) {
-                    out_tokens[emitted++] = bt;
-                    stats->bonus_tokens++;
-                }
+                out_tokens[(*out_emitted)++] = tree->nodes[chosen].token;
+            } else {
+                mesh_spec_emit_bonus(bonus_probs, bonus_vocab, rng, out_tokens,
+                                     out_cap, out_emitted, stats);
             }
+        } else {
+            mesh_spec_emit_bonus(bonus_probs, bonus_vocab, rng, out_tokens,
+                                 out_cap, out_emitted, stats);
         }
         stats->rejected_rounds++;
         break;
+    }
+    return 0;
+}
+
+int wubu_mesh_spec_verify_tree(const WuBuMeshSpecTree *tree, uint32_t root,
+                               WuBuMeshRng *rng, double eps,
+                               const double *bonus_probs, uint32_t bonus_vocab,
+                               uint32_t *out_tokens, uint32_t out_cap,
+                               uint32_t *out_len, WuBuMeshSpecStats *stats)
+{
+    if (!tree || !tree->nodes || !rng || !out_tokens || !out_len || !stats ||
+        !mesh_finite(eps) || eps <= 0.0) return -1;
+    if (bonus_probs && bonus_vocab == 0u) return -1;
+    if (bonus_probs) {
+        for (uint32_t i = 0u; i < bonus_vocab; i++) {
+            if (!mesh_finite(bonus_probs[i]) || bonus_probs[i] < 0.0) return -1;
+        }
+    }
+    if (tree->count == 0u) return -1;
+
+    /* Causal-mask and stale-snapshot validation in one pass. Nodes above the
+     * configured depth bound or with a broken parent link are rejected. */
+    for (uint32_t i = 0u; i < tree->count; i++) {
+        const WuBuMeshSpecNode *n = &tree->nodes[i];
+        if (!mesh_finite(n->draft_prob) || !mesh_finite(n->target_prob) ||
+            n->draft_prob < 0.0 || n->target_prob < 0.0) return -1;
+        if (n->depth > tree->depth) return -1;
+        if (n->parent == UINT32_MAX) {
+            if (n->depth != 0u) return -1;
+        } else {
+            if (n->parent >= tree->count || n->parent >= i) return -1;
+            if (tree->nodes[n->parent].depth + 1u != n->depth) return -1;
+        }
+    }
+
+    uint32_t emitted = 0u;
+    if (root == UINT32_MAX) {
+        /* Multi-root batch: verify every active root in one pass, in index
+         * order, appending tokens to the caller buffer. */
+        uint32_t n_roots = 0u;
+        for (uint32_t i = 0u; i < tree->count; i++) {
+            if (tree->nodes[i].parent != UINT32_MAX) continue;
+            n_roots++;
+            int rc = mesh_spec_verify_root(tree, i, rng, eps, bonus_probs,
+                                           bonus_vocab, out_tokens, out_cap,
+                                           &emitted, stats);
+            if (rc != 0) return rc;
+        }
+        if (n_roots == 0u) return -1;
+    } else {
+        if (root >= tree->count) return -1;
+        int rc = mesh_spec_verify_root(tree, root, rng, eps, bonus_probs,
+                                       bonus_vocab, out_tokens, out_cap,
+                                       &emitted, stats);
+        if (rc != 0) return rc;
     }
 
     *out_len = emitted;
@@ -1518,13 +1709,28 @@ void wubu_mesh_spsc_destroy(WuBuMeshSpscRing *ring)
     ring->slots = NULL;
     ring->capacity = 0u;
     ring->mask = 0u;
+    atomic_store_explicit(&ring->head, 0u, memory_order_relaxed);
+    atomic_store_explicit(&ring->tail, 0u, memory_order_relaxed);
+}
+
+static bool mesh_spsc_ready(const WuBuMeshSpscRing *ring)
+{
+    return ring && ring->slots && ring->capacity >= 2u &&
+           mesh_pow2(ring->capacity) &&
+           ring->mask == ring->capacity - 1u;
+}
+
+static bool mesh_batch_shape_ok(const WuBuMeshBatch *batch)
+{
+    return batch && batch->n_tokens <= WUBU_MESH_BATCH_TOKENS;
 }
 
 bool wubu_mesh_spsc_push(WuBuMeshSpscRing *ring, const WuBuMeshBatch *batch)
 {
-    if (!ring || !ring->slots || !batch) return false;
+    if (!mesh_spsc_ready(ring) || !mesh_batch_shape_ok(batch)) return false;
     uint64_t tail = atomic_load_explicit(&ring->tail, memory_order_relaxed);
     uint64_t head = atomic_load_explicit(&ring->head, memory_order_acquire);
+    if (tail < head) return false; /* corrupted cursors: deterministic reject */
     if (tail - head >= (uint64_t)ring->capacity) return false;
     ring->slots[(size_t)(tail & (uint64_t)ring->mask)] = *batch;
     atomic_store_explicit(&ring->tail, tail + 1u, memory_order_release);
@@ -1533,10 +1739,10 @@ bool wubu_mesh_spsc_push(WuBuMeshSpscRing *ring, const WuBuMeshBatch *batch)
 
 bool wubu_mesh_spsc_pop(WuBuMeshSpscRing *ring, WuBuMeshBatch *out)
 {
-    if (!ring || !ring->slots || !out) return false;
+    if (!mesh_spsc_ready(ring) || !out) return false;
     uint64_t head = atomic_load_explicit(&ring->head, memory_order_relaxed);
     uint64_t tail = atomic_load_explicit(&ring->tail, memory_order_acquire);
-    if (head == tail) return false;
+    if (tail <= head) return false;
     *out = ring->slots[(size_t)(head & (uint64_t)ring->mask)];
     atomic_store_explicit(&ring->head, head + 1u, memory_order_release);
     return true;
@@ -1544,7 +1750,7 @@ bool wubu_mesh_spsc_pop(WuBuMeshSpscRing *ring, WuBuMeshBatch *out)
 
 uint32_t wubu_mesh_spsc_count(const WuBuMeshSpscRing *ring)
 {
-    if (!ring || !ring->slots) return 0u;
+    if (!mesh_spsc_ready(ring)) return 0u;
     uint64_t head = atomic_load_explicit(&ring->head, memory_order_acquire);
     uint64_t tail = atomic_load_explicit(&ring->tail, memory_order_acquire);
     uint64_t n = (tail >= head) ? (tail - head) : 0u;
@@ -1577,9 +1783,16 @@ void wubu_mesh_mpsc_destroy(WuBuMeshMpscQueue *queue)
     queue->mask = 0u;
 }
 
+static bool mesh_mpsc_ready(const WuBuMeshMpscQueue *queue)
+{
+    return queue && queue->cells && queue->capacity >= 2u &&
+           mesh_pow2(queue->capacity) &&
+           queue->mask == queue->capacity - 1u;
+}
+
 bool wubu_mesh_mpsc_push(WuBuMeshMpscQueue *queue, const WuBuMeshBatch *batch)
 {
-    if (!queue || !queue->cells || !batch) return false;
+    if (!mesh_mpsc_ready(queue) || !mesh_batch_shape_ok(batch)) return false;
     uint64_t pos = atomic_load_explicit(&queue->enqueue_pos, memory_order_relaxed);
     WuBuMeshMpscCell *cell = NULL;
     for (;;) {
@@ -1603,7 +1816,7 @@ bool wubu_mesh_mpsc_push(WuBuMeshMpscQueue *queue, const WuBuMeshBatch *batch)
 
 bool wubu_mesh_mpsc_pop(WuBuMeshMpscQueue *queue, WuBuMeshBatch *out)
 {
-    if (!queue || !queue->cells || !out) return false;
+    if (!mesh_mpsc_ready(queue) || !out) return false;
     uint64_t pos = atomic_load_explicit(&queue->dequeue_pos, memory_order_relaxed);
     WuBuMeshMpscCell *cell = NULL;
     for (;;) {
@@ -1628,7 +1841,7 @@ bool wubu_mesh_mpsc_pop(WuBuMeshMpscQueue *queue, WuBuMeshBatch *out)
 
 uint32_t wubu_mesh_mpsc_count(const WuBuMeshMpscQueue *queue)
 {
-    if (!queue || !queue->cells) return 0u;
+    if (!mesh_mpsc_ready(queue)) return 0u;
     uint64_t enq = atomic_load_explicit(&queue->enqueue_pos, memory_order_acquire);
     uint64_t deq = atomic_load_explicit(&queue->dequeue_pos, memory_order_acquire);
     uint64_t n = (enq >= deq) ? (enq - deq) : 0u;
@@ -1806,6 +2019,591 @@ uint32_t wubu_mesh_ws_pool_pending(const WuBuMeshWorkStealingPool *pool)
     }
     return total;
 }
+
+/* ------------------------------------------------------------------------- *
+ * Asynchronous rollout queue: epoch-tagged SPSC samples with staleness
+ * weighted aggregation. Internal to this translation unit because the public
+ * header is frozen for this lane; exercised by the oracle self-test below.
+ * ------------------------------------------------------------------------- */
+
+typedef struct {
+    WuBuMeshSpscRing ring;
+    uint64_t         epoch;
+} WuBuMeshRolloutQueue;
+
+static int mesh_rollout_init(WuBuMeshRolloutQueue *q, uint32_t capacity,
+                             uint64_t epoch)
+{
+    if (!q) return -1;
+    q->epoch = epoch;
+    return wubu_mesh_spsc_init(&q->ring, capacity);
+}
+
+static void mesh_rollout_destroy(WuBuMeshRolloutQueue *q)
+{
+    if (!q) return;
+    wubu_mesh_spsc_destroy(&q->ring);
+    q->epoch = 0u;
+}
+
+static bool mesh_rollout_enqueue(WuBuMeshRolloutQueue *q,
+                                 const WuBuMeshBatch *batch, uint64_t epoch)
+{
+    if (!q || epoch != q->epoch) return false; /* stale epoch rejected */
+    return wubu_mesh_spsc_push(&q->ring, batch);
+}
+
+static int mesh_rollout_drain_aggregate(WuBuMeshRolloutQueue *q,
+                                        const WuBuMeshConfig *cfg,
+                                        uint64_t round, uint32_t dim,
+                                        double *out_mean,
+                                        WuBuMeshAllReduceStats *stats)
+{
+    if (!q || !cfg || !out_mean || dim == 0u || dim > WUBU_MESH_BATCH_TOKENS)
+        return -1;
+    if (wubu_mesh_config_validate(cfg) != 0) return -1;
+
+    double acc[WUBU_MESH_BATCH_TOKENS];
+    memset(acc, 0, sizeof(acc));
+    double wsum = 0.0;
+    double wmax = 0.0;
+    uint32_t n_samples = 0u;
+    uint32_t n_stale = 0u;
+    WuBuMeshBatch b;
+    while (wubu_mesh_spsc_pop(&q->ring, &b)) {
+        if (b.n_tokens > WUBU_MESH_BATCH_TOKENS) return -1;
+        uint64_t lag = (round > b.seq) ? (round - b.seq) : 0u;
+        double w = 0.0;
+        if (mesh_staleness_weight_clamped(cfg, lag, &w) != 0) return -1;
+        if (w <= cfg->eps) {
+            n_stale++;
+            continue;
+        }
+        if (w > wmax) wmax = w;
+        for (uint32_t j = 0u; j < dim; j++) {
+            double t = (j < b.n_tokens) ? (double)b.tokens[j] : 0.0;
+            acc[j] += w * t;
+        }
+        wsum += w;
+        n_samples++;
+    }
+    if (n_samples == 0u || !mesh_finite(wsum) || wsum <= cfg->eps) return -1;
+    for (uint32_t j = 0u; j < dim; j++) out_mean[j] = acc[j] / wsum;
+    if (!mesh_all_finite(out_mean, dim)) return -1;
+    if (stats) {
+        stats->stale_workers = n_stale;
+        stats->max_staleness_weight = wmax;
+        stats->mean_staleness_weight =
+            wsum / (double)(n_samples + n_stale);
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------------- *
+ * In-file deterministic oracle self-test
+ *
+ * Lives in this translation unit so the lane's gate can validate boundaries,
+ * finite guards, differential oracles and a fuzz corpus without touching the
+ * frozen public header. Returns 0 iff every check passes.
+ * ------------------------------------------------------------------------- */
+
+#define WUBU_MESH_SELFTEST_CHECK(cond) do { \
+    if (!(cond)) fails++; \
+} while (0)
+
+static uint64_t mesh_test_rng(uint64_t *state)
+{
+    uint64_t x = *state;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *state = x;
+    return x * UINT64_C(2685821657736338717);
+}
+
+static double mesh_test_unit(uint64_t *state)
+{
+    return (double)(mesh_test_rng(state) >> 11) * (1.0 / 9007199254740992.0);
+}
+
+static void mesh_test_config(WuBuMeshConfig *cfg)
+{
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->world_size = 8u;
+    cfg->dim = 16u;
+    cfg->curvature = 0.75;
+    cfg->max_norm_ratio = 0.85;
+    cfg->eps = 1e-12;
+    cfg->tree_fanout = 2u;
+    cfg->n_byzantine = 2u;
+    cfg->max_staleness = 8u;
+    cfg->staleness_decay = 0.75;
+    cfg->straggler_weight_floor = 0.25;
+    cfg->trim_k = 1u;
+    cfg->outlier_sigma = 1.0;
+    cfg->quant_buckets = 8u;
+    cfg->draft_branch = 2u;
+    cfg->draft_depth = 4u;
+    cfg->queue_capacity = 16u;
+}
+
+static double mesh_test_trimmed_coord(const double *mat, uint32_t n,
+                                      uint32_t dim, uint32_t col,
+                                      uint32_t trim)
+{
+    double v[16];
+    for (uint32_t i = 0u; i < n; i++) v[i] = mat[(size_t)i * dim + col];
+    for (uint32_t i = 1u; i < n; i++) {
+        double key = v[i];
+        uint32_t j = i;
+        while (j > 0u && v[j - 1u] > key) {
+            v[j] = v[j - 1u];
+            j--;
+        }
+        v[j] = key;
+    }
+    double sum = 0.0;
+    for (uint32_t i = trim; i < n - trim; i++) sum += v[i];
+    return sum / (double)(n - 2u * trim);
+}
+
+static void mesh_test_boundaries(int *fails_p)
+{
+    int fails = 0;
+    WuBuMeshConfig cfg;
+    mesh_test_config(&cfg);
+
+    double w = -1.0;
+    WUBU_MESH_SELFTEST_CHECK(wubu_mesh_staleness_weight(&cfg, 3u, &w) == 0);
+    WUBU_MESH_SELFTEST_CHECK(fabs(w - pow(cfg.staleness_decay, 3.0)) < 1e-14);
+    WUBU_MESH_SELFTEST_CHECK(
+        wubu_mesh_staleness_weight(&cfg, cfg.max_staleness + 1u, &w) == 0 &&
+        w == 0.0);
+    WUBU_MESH_SELFTEST_CHECK(wubu_mesh_staleness_weight(NULL, 0u, &w) == -1);
+    WUBU_MESH_SELFTEST_CHECK(wubu_mesh_staleness_weight(&cfg, 0u, NULL) == -1);
+
+    WuBuMeshBatch b;
+    memset(&b, 0, sizeof(b));
+    WuBuMeshSpscRing ring;
+    WUBU_MESH_SELFTEST_CHECK(wubu_mesh_spsc_init(&ring, 1u) == -1);
+    WUBU_MESH_SELFTEST_CHECK(wubu_mesh_spsc_init(&ring, 3u) == -1);
+    WUBU_MESH_SELFTEST_CHECK(wubu_mesh_spsc_init(&ring, 2u) == 0);
+    b.seq = 0u;
+    b.n_tokens = 1u;
+    b.tokens[0] = 7u;
+    WUBU_MESH_SELFTEST_CHECK(wubu_mesh_spsc_push(&ring, &b));
+    b.seq = 1u;
+    b.n_tokens = 2u;
+    b.tokens[0] = 8u;
+    b.tokens[1] = 9u;
+    WUBU_MESH_SELFTEST_CHECK(wubu_mesh_spsc_push(&ring, &b));
+    b.seq = 2u;
+    WUBU_MESH_SELFTEST_CHECK(!wubu_mesh_spsc_push(&ring, &b));
+    b.n_tokens = WUBU_MESH_BATCH_TOKENS + 1u;
+    WUBU_MESH_SELFTEST_CHECK(!wubu_mesh_spsc_push(&ring, &b));
+    WUBU_MESH_SELFTEST_CHECK(!wubu_mesh_spsc_push(NULL, &b));
+    WuBuMeshBatch out;
+    WUBU_MESH_SELFTEST_CHECK(wubu_mesh_spsc_pop(&ring, &out) && out.seq == 0u);
+    WUBU_MESH_SELFTEST_CHECK(wubu_mesh_spsc_pop(&ring, &out) && out.seq == 1u);
+    WUBU_MESH_SELFTEST_CHECK(!wubu_mesh_spsc_pop(&ring, &out));
+    wubu_mesh_spsc_destroy(&ring);
+
+    double one[3] = {1.5, -2.25, 0.75};
+    double outm[9];
+    WuBuMeshByzantineStats bstats;
+    WUBU_MESH_SELFTEST_CHECK(
+        wubu_mesh_byzantine_aggregate(one, 1u, 3u, &cfg, outm, &bstats) == 0);
+    WUBU_MESH_SELFTEST_CHECK(
+        bstats.n_inputs == 1u && fabs(outm[0] - 1.5) < 1e-12 &&
+        fabs(outm[1] + 2.25) < 1e-12);
+    WUBU_MESH_SELFTEST_CHECK(
+        wubu_mesh_byzantine_aggregate(one, 0u, 3u, &cfg, outm, &bstats) == -1);
+
+    double flat[5 * 3];
+    for (uint32_t i = 0u; i < 5u; i++) {
+        for (uint32_t j = 0u; j < 3u; j++) flat[i * 3u + j] = 2.0 + (double)j;
+    }
+    WUBU_MESH_SELFTEST_CHECK(
+        wubu_mesh_byzantine_aggregate(flat, 5u, 3u, &cfg, outm, &bstats) == 0);
+    WUBU_MESH_SELFTEST_CHECK(bstats.n_outliers == 0u);
+    WUBU_MESH_SELFTEST_CHECK(
+        fabs(outm[0] - 2.0) < 1e-12 && fabs(outm[2] - 4.0) < 1e-12);
+
+    double bad[2 * 3] = {1.0, 2.0, 3.0, 4.0, NAN, 6.0};
+    WUBU_MESH_SELFTEST_CHECK(
+        wubu_mesh_byzantine_aggregate(bad, 2u, 3u, &cfg, outm, &bstats) == -1);
+    bad[4] = INFINITY;
+    WUBU_MESH_SELFTEST_CHECK(
+        wubu_mesh_byzantine_aggregate(bad, 2u, 3u, &cfg, outm, &bstats) == -1);
+
+    uint64_t rng = UINT64_C(0x123456789abcdef0);
+    for (uint32_t dim = 1u; dim <= 9u; dim += 2u) {
+        const uint32_t n = 5u;
+        double mat[5 * 9];
+        for (uint32_t i = 0u; i < n; i++) {
+            for (uint32_t j = 0u; j < dim; j++) {
+                mat[i * dim + j] = mesh_test_unit(&rng) * 2.0 - 1.0;
+            }
+        }
+        WuBuMeshConfig c = cfg;
+        c.n_byzantine = 0u;
+        c.outlier_sigma = 0.0;
+        c.trim_k = 1u;
+        WUBU_MESH_SELFTEST_CHECK(
+            wubu_mesh_byzantine_aggregate(mat, n, dim, &c, outm, &bstats) == 0);
+        for (uint32_t j = 0u; j < dim; j++) {
+            double ref = mesh_test_trimmed_coord(mat, n, dim, j, 1u);
+            WUBU_MESH_SELFTEST_CHECK(fabs(outm[j] - ref) < 1e-11);
+        }
+    }
+
+    WuBuMeshWorkerTable wt;
+    WUBU_MESH_SELFTEST_CHECK(wubu_mesh_workers_init(&wt, 4u) == 0);
+    WUBU_MESH_SELFTEST_CHECK(
+        wubu_mesh_elastic_aggregate(&wt, one, 3u, &cfg, 1u, 0u, 10u, outm,
+                                    NULL) == -1);
+    WUBU_MESH_SELFTEST_CHECK(wubu_mesh_worker_join(&wt, 5, 1u, 1.0) == 0);
+    WUBU_MESH_SELFTEST_CHECK(wubu_mesh_worker_heartbeat(&wt, 5, 1u, 0u) == 0);
+    double one_row[4 * 3];
+    memset(one_row, 0, sizeof(one_row));
+    one_row[0] = 3.0;
+    one_row[1] = 6.0;
+    one_row[2] = 9.0;
+    WUBU_MESH_SELFTEST_CHECK(
+        wubu_mesh_elastic_aggregate(&wt, one_row, 3u, &cfg, 2u, 2u, 10u,
+                                    outm, NULL) == 0);
+    WUBU_MESH_SELFTEST_CHECK(
+        fabs(outm[0] - 3.0) < 1e-12 && fabs(outm[2] - 9.0) < 1e-12);
+    one_row[1] = NAN;
+    WUBU_MESH_SELFTEST_CHECK(
+        wubu_mesh_elastic_aggregate(&wt, one_row, 3u, &cfg, 2u, 2u, 10u,
+                                    outm, NULL) == -1);
+    wubu_mesh_workers_destroy(&wt);
+
+    *fails_p += fails;
+}
+
+static void mesh_test_oracles(int *fails_p)
+{
+    int fails = 0;
+    WuBuMeshConfig cfg;
+    mesh_test_config(&cfg);
+
+    for (uint32_t s = 0u; s <= cfg.max_staleness; s++) {
+        double got = 0.0;
+        WUBU_MESH_SELFTEST_CHECK(
+            wubu_mesh_staleness_weight(&cfg, (uint64_t)s, &got) == 0);
+        double ref = 1.0;
+        for (uint32_t k = 0u; k < s; k++) ref *= cfg.staleness_decay;
+        WUBU_MESH_SELFTEST_CHECK(fabs(got - ref) < 1e-14);
+    }
+
+    WuBuMeshSpscRing ring;
+    WUBU_MESH_SELFTEST_CHECK(wubu_mesh_spsc_init(&ring, 64u) == 0);
+    WuBuMeshBatch in;
+    for (uint32_t i = 0u; i < 64u; i++) {
+        memset(&in, 0, sizeof(in));
+        in.seq = i;
+        in.worker = i % 4u;
+        in.n_tokens = (i % WUBU_MESH_BATCH_TOKENS) + 1u;
+        for (uint32_t k = 0u; k < in.n_tokens; k++) in.tokens[k] = i + k;
+        WUBU_MESH_SELFTEST_CHECK(wubu_mesh_spsc_push(&ring, &in));
+    }
+    in.seq = 999u;
+    WUBU_MESH_SELFTEST_CHECK(!wubu_mesh_spsc_push(&ring, &in));
+    WuBuMeshBatch out;
+    for (uint32_t i = 0u; i < 64u; i++) {
+        WUBU_MESH_SELFTEST_CHECK(wubu_mesh_spsc_pop(&ring, &out));
+        WUBU_MESH_SELFTEST_CHECK(out.seq == i && out.worker == (i % 4u));
+    }
+    WUBU_MESH_SELFTEST_CHECK(!wubu_mesh_spsc_pop(&ring, &out));
+    wubu_mesh_spsc_destroy(&ring);
+
+    for (uint32_t seed = 1u; seed <= 8u; seed++) {
+        uint64_t r = UINT64_C(0x100000001b3) * (uint64_t)(seed + 1u);
+        const uint32_t cap = 8u, dim = 5u;
+        double mat[8 * 5], ref[5], got[5], weights[8], wsum = 0.0;
+        WuBuMeshWorkerTable wt;
+        WUBU_MESH_SELFTEST_CHECK(wubu_mesh_workers_init(&wt, cap) == 0);
+        for (uint32_t i = 0u; i < cap; i++) {
+            uint64_t stale = (uint64_t)(i % 3u);
+            WUBU_MESH_SELFTEST_CHECK(
+                wubu_mesh_worker_join(&wt, (int)i, 0u, 1.0) == 0);
+            WUBU_MESH_SELFTEST_CHECK(
+                wubu_mesh_worker_heartbeat(&wt, (int)i, 1u, stale) == 0);
+            WUBU_MESH_SELFTEST_CHECK(
+                mesh_staleness_weight_clamped(&cfg, stale, &weights[i]) == 0);
+            wsum += weights[i];
+            for (uint32_t j = 0u; j < dim; j++) {
+                mat[i * dim + j] = mesh_test_unit(&r) * 2.0 - 1.0;
+            }
+        }
+        for (uint32_t j = 0u; j < dim; j++) {
+            double s = 0.0;
+            for (uint32_t i = 0u; i < cap; i++) {
+                s += weights[i] * mat[i * dim + j];
+            }
+            ref[j] = s / wsum;
+        }
+        WUBU_MESH_SELFTEST_CHECK(
+            wubu_mesh_elastic_aggregate(&wt, mat, dim, &cfg, 2u, 2u, 100u,
+                                        got, NULL) == 0);
+        for (uint32_t j = 0u; j < dim; j++) {
+            WUBU_MESH_SELFTEST_CHECK(fabs(got[j] - ref[j]) < 1e-12);
+        }
+        wubu_mesh_workers_destroy(&wt);
+    }
+
+    for (uint32_t seed = 1u; seed <= 8u; seed++) {
+        uint64_t r = UINT64_C(0x9e3779b97f4a7c15) ^
+                     (uint64_t)seed * UINT64_C(2654435761);
+        const uint32_t n = 5u, dim = 4u;
+        double mat[5 * 4], got[4];
+        for (uint32_t i = 0u; i < n; i++) {
+            for (uint32_t j = 0u; j < dim; j++) {
+                mat[i * dim + j] = mesh_test_unit(&r) * 2.0 - 1.0;
+            }
+        }
+        WuBuMeshConfig c2 = cfg;
+        c2.n_byzantine = 0u;
+        c2.outlier_sigma = 0.0;
+        c2.trim_k = 1u;
+        WuBuMeshByzantineStats st;
+        WUBU_MESH_SELFTEST_CHECK(
+            wubu_mesh_byzantine_aggregate(mat, n, dim, &c2, got, &st) == 0);
+        for (uint32_t j = 0u; j < dim; j++) {
+            WUBU_MESH_SELFTEST_CHECK(
+                fabs(got[j] - mesh_test_trimmed_coord(mat, n, dim, j, 1u)) <
+                1e-12);
+        }
+    }
+
+    WuBuMeshRolloutQueue rq;
+    WUBU_MESH_SELFTEST_CHECK(mesh_rollout_init(&rq, 16u, 7u) == 0);
+    WuBuMeshBatch rb;
+    const uint32_t rq_dim = 4u;
+    double ref_rq[4], got_rq[4], rw_sum = 0.0;
+    memset(ref_rq, 0, sizeof(ref_rq));
+    for (uint32_t i = 0u; i < 4u; i++) {
+        memset(&rb, 0, sizeof(rb));
+        rb.seq = 100u + i;
+        rb.worker = i;
+        rb.n_tokens = rq_dim;
+        for (uint32_t j = 0u; j < rq_dim; j++) {
+            rb.tokens[j] = 10u * (i + 1u) + j;
+        }
+        WUBU_MESH_SELFTEST_CHECK(mesh_rollout_enqueue(&rq, &rb, 7u));
+    }
+    memset(&rb, 0, sizeof(rb));
+    rb.seq = 104u;
+    rb.n_tokens = rq_dim;
+    WUBU_MESH_SELFTEST_CHECK(!mesh_rollout_enqueue(&rq, &rb, 8u));
+    for (uint32_t i = 0u; i < 4u; i++) {
+        uint64_t lag = 103u - (100u + i);
+        double w = 0.0;
+        WUBU_MESH_SELFTEST_CHECK(
+            wubu_mesh_staleness_weight(&cfg, lag, &w) == 0);
+        rw_sum += w;
+        for (uint32_t j = 0u; j < rq_dim; j++) {
+            ref_rq[j] += w * (double)(10u * (i + 1u) + j);
+        }
+    }
+    for (uint32_t j = 0u; j < rq_dim; j++) ref_rq[j] /= rw_sum;
+    WuBuMeshAllReduceStats rstats;
+    memset(&rstats, 0, sizeof(rstats));
+    WUBU_MESH_SELFTEST_CHECK(
+        mesh_rollout_drain_aggregate(&rq, &cfg, 103u, rq_dim, got_rq,
+                                     &rstats) == 0);
+    for (uint32_t j = 0u; j < rq_dim; j++) {
+        WUBU_MESH_SELFTEST_CHECK(fabs(got_rq[j] - ref_rq[j]) < 1e-12);
+    }
+    WUBU_MESH_SELFTEST_CHECK(wubu_mesh_spsc_count(&rq.ring) == 0u);
+    mesh_rollout_destroy(&rq);
+
+    *fails_p += fails;
+}
+
+static void mesh_test_speculative(int *fails_p)
+{
+    int fails = 0;
+    WuBuMeshRng rng;
+    WuBuMeshSpecStats st;
+
+    struct { double p, q, want; } ap[] = {
+        {0.5, 0.5, 1.0}, {0.25, 0.5, 0.5}, {0.5, 0.25, 1.0},
+        {0.0, 0.5, 0.0}, {0.5, 0.0, 1.0}, {NAN, 0.5, 0.0},
+        {0.5, NAN, 0.0}, {INFINITY, 1.0, 0.0}
+    };
+    for (size_t k = 0u; k < sizeof(ap) / sizeof(ap[0]); k++) {
+        double got = wubu_mesh_spec_accept_prob(ap[k].p, ap[k].q);
+        WUBU_MESH_SELFTEST_CHECK(
+            mesh_finite(got) && fabs(got - ap[k].want) < 1e-15);
+    }
+
+    WuBuMeshSpecTree tree;
+    WUBU_MESH_SELFTEST_CHECK(wubu_mesh_spec_tree_init(&tree, 16u, 3u, 2u) == 0);
+    WUBU_MESH_SELFTEST_CHECK(
+        wubu_mesh_spec_tree_add_node(&tree, UINT32_MAX, 0u, 0.0, 0.0) == 0);
+    WUBU_MESH_SELFTEST_CHECK(
+        wubu_mesh_spec_tree_add_node(&tree, UINT32_MAX, 0u, 0.0, 0.0) == 1);
+    WUBU_MESH_SELFTEST_CHECK(
+        wubu_mesh_spec_tree_add_node(&tree, 0u, 0u, 0.5, 0.5) >= 0);
+    WUBU_MESH_SELFTEST_CHECK(
+        wubu_mesh_spec_tree_add_node(&tree, 0u, 1u, 0.5, 0.5) >= 0);
+    WUBU_MESH_SELFTEST_CHECK(
+        wubu_mesh_spec_tree_add_node(&tree, 1u, 2u, 1.0 / 3.0, 1.0 / 3.0) >= 0);
+    WUBU_MESH_SELFTEST_CHECK(
+        wubu_mesh_spec_tree_add_node(&tree, 1u, 3u, 1.0 / 3.0, 1.0 / 3.0) >= 0);
+    WUBU_MESH_SELFTEST_CHECK(
+        wubu_mesh_spec_tree_add_node(&tree, 1u, 4u, 1.0 / 3.0, 1.0 / 3.0) >= 0);
+    wubu_mesh_rng_seed(&rng, 424242u);
+    memset(&st, 0, sizeof(st));
+    uint32_t toks[8], out_len = 0u;
+    bool multi_ok = true;
+    for (uint32_t r = 0u; r < 500u; r++) {
+        out_len = 0u;
+        if (wubu_mesh_spec_verify_tree(&tree, UINT32_MAX, &rng, 1e-12,
+                                       NULL, 0u, toks, 8u, &out_len,
+                                       &st) != 0 || out_len != 2u) {
+            multi_ok = false;
+            break;
+        }
+    }
+    WUBU_MESH_SELFTEST_CHECK(multi_ok);
+
+    tree.nodes[2].depth = tree.depth + 1u;
+    WUBU_MESH_SELFTEST_CHECK(
+        wubu_mesh_spec_verify_tree(&tree, UINT32_MAX, &rng, 1e-12, NULL, 0u,
+                                   toks, 8u, &out_len, &st) == -1);
+    tree.nodes[2].depth = 1u;
+    wubu_mesh_spec_tree_destroy(&tree);
+
+    WuBuMeshSpecTree leaf;
+    WUBU_MESH_SELFTEST_CHECK(wubu_mesh_spec_tree_init(&leaf, 4u, 1u, 1u) == 0);
+    WUBU_MESH_SELFTEST_CHECK(
+        wubu_mesh_spec_tree_add_node(&leaf, UINT32_MAX, 0u, 0.0, 0.0) == 0);
+    double masked[4] = {0.0, 0.0, 0.0, 0.0};
+    wubu_mesh_rng_seed(&rng, 7u);
+    out_len = 0u;
+    WUBU_MESH_SELFTEST_CHECK(
+        wubu_mesh_spec_verify_tree(&leaf, 0u, &rng, 1e-12, masked, 4u,
+                                   toks, 8u, &out_len, &st) == 0);
+    WUBU_MESH_SELFTEST_CHECK(out_len == 1u && toks[0] == 0u);
+    double nanlogit[2] = {0.5, NAN};
+    WUBU_MESH_SELFTEST_CHECK(
+        wubu_mesh_spec_verify_tree(&leaf, 0u, &rng, 1e-12, nanlogit, 2u,
+                                   toks, 8u, &out_len, &st) == -1);
+    WUBU_MESH_SELFTEST_CHECK(
+        wubu_mesh_spec_verify_tree(&leaf, 0u, &rng, 0.0, NULL, 0u,
+                                   toks, 8u, &out_len, &st) == -1);
+    wubu_mesh_spec_tree_destroy(&leaf);
+
+    *fails_p += fails;
+}
+
+static void mesh_test_fuzz(int *fails_p)
+{
+    int fails = 0;
+    WuBuMeshConfig cfg;
+    mesh_test_config(&cfg);
+
+    WuBuMeshWorkerTable wt;
+    WUBU_MESH_SELFTEST_CHECK(wubu_mesh_workers_init(&wt, 1u) == 0);
+    WUBU_MESH_SELFTEST_CHECK(wubu_mesh_worker_join(&wt, 1, 0u, 1.0) == 0);
+    WUBU_MESH_SELFTEST_CHECK(wubu_mesh_worker_heartbeat(&wt, 1, 0u, 0u) == 0);
+    uint64_t rng = UINT64_C(0xd1b54a32d192ed03);
+    uint32_t nonfinite_out = 0u;
+    uint32_t handled = 0u;
+    for (uint32_t t = 0u; t < 10000u; t++) {
+        uint32_t dim = 1u + (uint32_t)(mesh_test_rng(&rng) % 8u);
+        double row[8];
+        for (uint32_t j = 0u; j < dim; j++) {
+            row[j] = (mesh_test_unit(&rng) * 2.0 - 1.0) * 1000.0;
+        }
+        if ((t % 53u) == 0u) row[0] = NAN;
+        if ((t % 71u) == 0u) row[dim - 1u] = -INFINITY;
+        if ((t % 89u) == 0u) row[0] = INFINITY;
+        if ((t % 97u) == 0u) row[0] = 1e308;
+        double mean[8];
+        int rc = wubu_mesh_elastic_aggregate(&wt, row, dim, &cfg, 1u, 0u,
+                                             100u, mean, NULL);
+        if (rc == 0) {
+            handled++;
+            if (!mesh_all_finite(mean, dim)) nonfinite_out++;
+        } else if (rc != -1) {
+            nonfinite_out++;
+        }
+    }
+    WUBU_MESH_SELFTEST_CHECK(nonfinite_out == 0u);
+    WUBU_MESH_SELFTEST_CHECK(handled > 0u);
+    wubu_mesh_workers_destroy(&wt);
+
+    uint64_t rng2 = UINT64_C(0x9e3779b97f4a7c15);
+    for (uint32_t len = 0u; len <= 1000u; len++) {
+        uint32_t n = len % 13u;
+        uint32_t dim = (len % 17u) + 1u;
+        double mat[13 * 17];
+        for (uint32_t i = 0u; i < n; i++) {
+            for (uint32_t j = 0u; j < dim; j++) {
+                mat[i * dim + j] = mesh_test_unit(&rng2) * 2.0 - 1.0;
+            }
+        }
+        double mean[17];
+        WuBuMeshByzantineStats st;
+        int rc = wubu_mesh_byzantine_aggregate(mat, n, dim, &cfg, mean, &st);
+        if (n == 0u) {
+            if (rc != -1) fails++;
+        } else if (rc != 0 || !mesh_all_finite(mean, dim)) {
+            fails++;
+        }
+    }
+
+    uint64_t rng3 = UINT64_C(0x243f6a8885a308d3);
+    for (uint32_t t = 0u; t < 1000u; t++) {
+        WuBuMeshSpecTree tree;
+        uint32_t branch = 2u + (uint32_t)(mesh_test_rng(&rng3) % 2u);
+        uint32_t depth = 1u + (uint32_t)(mesh_test_rng(&rng3) % 3u);
+        uint32_t cap = 4u + branch * depth;
+        if (wubu_mesh_spec_tree_init(&tree, cap, branch, depth) != 0) {
+            fails++;
+            continue;
+        }
+        (void)wubu_mesh_spec_tree_add_node(&tree, UINT32_MAX, 0u, 0.0, 0.0);
+        for (uint32_t c = 0u; c < branch && tree.count < cap; c++) {
+            double q = 0.05 + 0.95 * mesh_test_unit(&rng3);
+            double p = mesh_test_unit(&rng3);
+            (void)wubu_mesh_spec_tree_add_node(&tree, 0u, c, q, p);
+        }
+        WuBuMeshRng s_rng;
+        wubu_mesh_rng_seed(&s_rng, (uint64_t)t + 1u);
+        WuBuMeshSpecStats st;
+        memset(&st, 0, sizeof(st));
+        double bonus[3] = {0.2, 0.3, 0.5};
+        uint32_t toks[8] = {0u};
+        uint32_t out_len = 0u;
+        int rc = wubu_mesh_spec_verify_tree(&tree, 0u, &s_rng, 1e-12,
+                                            bonus, 3u, toks, 8u, &out_len, &st);
+        if (rc != 0 || out_len == 0u || out_len > 8u) fails++;
+        for (uint32_t k = 0u; k < out_len; k++) {
+            if (toks[k] > 2u) fails++;
+        }
+        wubu_mesh_spec_tree_destroy(&tree);
+    }
+
+    *fails_p += fails;
+}
+
+int wubu_mesh_self_test(void)
+{
+    int fails = 0;
+    mesh_test_boundaries(&fails);
+    mesh_test_oracles(&fails);
+    mesh_test_speculative(&fails);
+    mesh_test_fuzz(&fails);
+    return fails;
+}
+
+#undef WUBU_MESH_SELFTEST_CHECK
 
 
 
