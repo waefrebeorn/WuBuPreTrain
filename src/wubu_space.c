@@ -48,6 +48,84 @@ double wubu_vec_norm_sq(const double *x, size_t d)
     return s;
 }
 
+/* ------------------------------------------------------------------------- *
+ * Cancellation-free scalar kernels for the hyperbolic elementary functions.
+ * All kernels are evaluated in double precision and switch to their exact
+ * Taylor series below |u| < 1e-3 so the relative error stays at round-off.
+ * ------------------------------------------------------------------------- */
+
+/* tanh(u)/u */
+static double hyp_tanh_over_u(double u)
+{
+    double u2 = u * u;
+    if (u2 < 1e-6) return 1.0 - u2 / 3.0 + (2.0 / 15.0) * u2 * u2
+                      - (17.0 / 315.0) * u2 * u2 * u2;
+    return tanh(u) / u;
+}
+
+/* d/du [tanh(u)/u] */
+static double hyp_tanh_over_u_deriv(double u)
+{
+    double u2 = u * u;
+    if (u2 < 1e-6) return -2.0 * u / 3.0 + (8.0 / 15.0) * u * u2
+                      - (102.0 / 315.0) * u * u2 * u2;
+    double th = tanh(u);
+    return (u * (1.0 - th * th) - th) / u2;
+}
+
+/* atanh(u)/u */
+static double hyp_atanh_over_u(double u)
+{
+    double u2 = u * u;
+    if (u2 < 1e-6) return 1.0 + u2 / 3.0 + u2 * u2 / 5.0 + u2 * u2 * u2 / 7.0;
+    return atanh(u) / u;
+}
+
+/* d/du [atanh(u)/u] */
+static double hyp_atanh_over_u_deriv(double u)
+{
+    double u2 = u * u;
+    if (u2 < 1e-6) return (2.0 / 3.0) * u + (4.0 / 5.0) * u * u2
+                      + (6.0 / 7.0) * u * u2 * u2;
+    double a = atanh(u);
+    return (u / (1.0 - u2) - a) / u2;
+}
+
+/* acosh(1 + x) with the small-x series: cancellation-free as x -> 0. */
+static double hyp_acosh1p(double x)
+{
+    if (!(x > 0.0)) return 0.0;
+    if (x < 1e-3) {
+        double t = sqrt(2.0 * x);
+        double c1 = x / 12.0;
+        double c2 = x * x * (3.0 / 160.0);
+        double c3 = x * x * x * (5.0 / 896.0);
+        double c4 = x * x * x * x * (35.0 / 18432.0);
+        return t * (1.0 - c1 + c2 - c3 + c4);
+    }
+    return acosh(1.0 + x);
+}
+
+/* Smooth, C1 radial barrier on the Poincare ball.
+ *   t = sqrt(c) ||x||, t0 = 1 - eps
+ *   t' = t                                        (t <= t0)
+ *   t' = t0 + (1 - t0) * (1 - exp(-(t-t0)/(1-t0))) (t >  t0)
+ * Returns the radial scale factor g = t'/t and dg/dt in *out_dg. */
+static double hyp_barrier_scale(double t, double eps, double *out_dg)
+{
+    double t0 = 1.0 - eps;
+    if (!(t > t0) || t <= 0.0) {
+        if (out_dg) *out_dg = 0.0;
+        return 1.0;
+    }
+    double span = 1.0 - t0;
+    if (span < 1e-12) span = 1e-12;
+    double e = exp(-(t - t0) / span);
+    double tp = t0 + span * (1.0 - e);
+    if (out_dg) *out_dg = (tp - t * e) / (t * t);
+    return tp / t;
+}
+
 double wubu_vec_dot(const double *x, const double *y, size_t d)
 {
     double s = 0.0;
@@ -297,13 +375,7 @@ void wubu_exp_map_zero(double c, const double *v, double *out, size_t d)
         return;
     }
     double factor;
-    /* W2500-0063: small-norm nlerp series avoids cancellation in tanh(sc*n)/(sc*n) */
-    if (n < 1e-3) {
-        double cn2 = c * n2;
-        factor = 1.0 - cn2 / 3.0 + (2.0 * cn2 * cn2) / 15.0;
-    } else {
-        factor = tanh(sc * n) / (sc * n);
-    }
+    factor = hyp_tanh_over_u(sc * n);
     size_t i = 0;
 #if defined(__AVX512F__)
     __m512d vf = _mm512_set1_pd(factor);
@@ -334,7 +406,7 @@ void wubu_log_map_zero(double c, const double *y, double *out, size_t d)
     }
     double arg = sc * n;
     if (arg >= 1.0 - 1e-12) arg = 1.0 - 1e-12;
-    double factor = atanh(arg) / (sc * n);
+    double factor = hyp_atanh_over_u(arg);
     size_t i = 0;
 #if defined(__AVX512F__)
     __m512d vf = _mm512_set1_pd(factor);
@@ -364,7 +436,7 @@ void wubu_exp_map_x(double c, const double *x, const double *v, double *out, siz
         return;
     }
     double lam_x = wubu_conformal_factor(c, x, d);
-    double coeff = tanh(0.5 * sc * lam_x * nv) / (sc * nv);
+    double coeff = 0.5 * lam_x * hyp_tanh_over_u(0.5 * sc * lam_x * nv);
     double stack_tmp[256] = {0};
     double *second = (d <= 256u) ? stack_tmp : (double *)malloc(d * sizeof(double));
     if (!second) return;
@@ -395,15 +467,10 @@ void wubu_log_map_x(double c, const double *x, const double *y, double *out, siz
     double sc = sqrt(c);
     double nu = sqrt(wubu_vec_norm_sq(u, d));
     double lam_x = wubu_conformal_factor(c, x, d);
-    if (nu < 1e-12) {
-        double scale = 2.0 / lam_x;
-        for (size_t i = 0; i < d; i++) out[i] = scale * u[i];
-    } else {
-        double arg = sc * nu;
-        if (arg >= 1.0 - 1e-12) arg = 1.0 - 1e-12;
-        double coeff = (2.0 / (sc * lam_x)) * atanh(arg) / nu;
-        for (size_t i = 0; i < d; i++) out[i] = coeff * u[i];
-    }
+    double arg = sc * nu;
+    if (arg >= 1.0 - 1e-12) arg = 1.0 - 1e-12;
+    double coeff = (2.0 / lam_x) * hyp_atanh_over_u(arg);
+    for (size_t i = 0; i < d; i++) out[i] = coeff * u[i];
     if (neg_x != stack_nx) free(neg_x);
     if (u != stack_u) free(u);
 }
@@ -439,7 +506,57 @@ double wubu_poincare_dist(double c, const double *x, const double *y, size_t d)
     if (d1 < 1e-12) d1 = 1e-12;
     if (d2 < 1e-12) d2 = 1e-12;
     double delta = 2.0 * c * diff_sq / (d1 * d2);
-    return (1.0 / sqrt(c)) * acosh(1.0 + delta);
+    return (1.0 / sqrt(c)) * hyp_acosh1p(delta);
+}
+
+/* Exact analytic gradient of wubu_poincare_dist w.r.t. x, y and c.
+ * `dL_dd` is the scalar upstream derivative dL/d(distance). */
+double wubu_poincare_dist_bwd(double c, const double *x, const double *y,
+                              double dL_dd, double *grad_x, double *grad_y,
+                              double *dc_out, size_t d)
+{
+    double xx = wubu_vec_norm_sq(x, d);
+    double yy = wubu_vec_norm_sq(y, d);
+    double diff_sq = 0.0;
+    for (size_t i = 0; i < d; i++) {
+        double di = x[i] - y[i];
+        diff_sq += di * di;
+    }
+    if (!(c > 0.0)) {
+        double n = sqrt(diff_sq);
+        double inv_n = (n > 0.0) ? (1.0 / n) : 0.0;
+        for (size_t i = 0; i < d; i++) {
+            double g = dL_dd * inv_n * (x[i] - y[i]);
+            if (grad_x) grad_x[i] = g;
+            if (grad_y) grad_y[i] = -g;
+        }
+        if (dc_out) *dc_out = 0.0;
+        return n;
+    }
+    double A = 1.0 - c * xx;
+    double B = 1.0 - c * yy;
+    if (A < 1e-15) A = 1e-15;
+    if (B < 1e-15) B = 1e-15;
+    double delta = 2.0 * c * diff_sq / (A * B);
+    if (delta < 0.0) delta = 0.0;
+    double sc = sqrt(c);
+    double dist = hyp_acosh1p(delta) / sc;
+
+    double sinh_b = sqrt(delta * (delta + 2.0));
+    double inv_denom = (sinh_b > 1e-15) ? (dL_dd / (sc * sinh_b)) : 0.0;
+    double cr = 4.0 * c * inv_denom / (A * B);
+    double cx = 2.0 * c * delta * inv_denom / A;
+    double cy = 2.0 * c * delta * inv_denom / B;
+    for (size_t i = 0; i < d; i++) {
+        double di = x[i] - y[i];
+        if (grad_x) grad_x[i] = cr * di + cx * x[i];
+        if (grad_y) grad_y[i] = -cr * di + cy * y[i];
+    }
+    if (dc_out) {
+        double ddelta_dc = delta * (1.0 / c + xx / A + yy / B);
+        *dc_out = inv_denom * ddelta_dc - dL_dd * dist / (2.0 * c);
+    }
+    return dist;
 }
 
 /* Exact Einstein midpoint in Klein coordinates mapped back to Poincare ball */
@@ -510,15 +627,12 @@ void wubu_mobius_matvec(double c, const double *M, const double *x, double *out,
     double nx = sqrt(wubu_vec_norm_sq(x, in_d));
     double nz = sqrt(wubu_vec_norm_sq(z, out_d));
 
-    if (nx < 1e-10 || nz < 1e-10) {
-        memcpy(out, z, out_d * sizeof(double));
-    } else {
-        double ux = sc * nx;
-        if (ux >= 1.0 - 1e-12) ux = 1.0 - 1e-12;
-        double alpha = (nz / nx) * atanh(ux);
-        double coeff = tanh(alpha) / (sc * nz);
-        for (size_t r = 0; r < out_d; r++) out[r] = coeff * z[r];
-    }
+    double ux = sc * nx;
+    if (ux >= 1.0 - 1e-12) ux = 1.0 - 1e-12;
+    double axu = hyp_atanh_over_u(ux);
+    double alpha = sc * nz * axu;
+    double f = hyp_tanh_over_u(alpha) * axu;
+    for (size_t r = 0; r < out_d; r++) out[r] = f * z[r];
 
     if (z != stack_z) free(z);
 }
@@ -572,10 +686,8 @@ void wubu_exp_map_zero_bwd(double c, const double *v, const double *dy,
         return;
     }
     double u     = sc * r;
-    double th    = tanh(u);
-    double g     = th / u;
-    double sech2 = 1.0 - th * th;
-    double gp    = (u * sech2 - th) / (u * u);
+    double g     = hyp_tanh_over_u(u);
+    double gp    = hyp_tanh_over_u_deriv(u);
     double dot   = wubu_vec_dot(dy, v, d);
 
     double coef = (gp * sc / r) * dot;
@@ -602,9 +714,8 @@ void wubu_log_map_zero_bwd(double c, const double *y, const double *dv,
     }
     double u = sc * r;
     if (u >= 1.0 - 1e-10) u = 1.0 - 1e-10;
-    double ath = atanh(u);
-    double h   = ath / u;
-    double hp  = (u / (1.0 - u * u) - ath) / (u * u);
+    double h   = hyp_atanh_over_u(u);
+    double hp  = hyp_atanh_over_u_deriv(u);
     double dot = wubu_vec_dot(dv, y, d);
 
     double coef = (hp * sc / r) * dot;
@@ -719,6 +830,210 @@ void wubu_mobius_add_bwd(double c, const double *u, const double *v, const doubl
     }
 }
 
+/* Exact analytic backward of the conformal factor lambda_c(x) = 2/(1 - c||x||^2). */
+void wubu_conformal_factor_bwd(double c, const double *x, double dlam,
+                               double *dx_out, double *dc_out, size_t d)
+{
+    double xx = wubu_vec_norm_sq(x, d);
+    double denom = 1.0 - c * xx;
+    if (denom < 1e-15) denom = 1e-15;
+    double lam = 2.0 / denom;
+    if (dx_out) {
+        double coef = dlam * c * lam * lam;
+        for (size_t i = 0; i < d; i++) dx_out[i] = coef * x[i];
+    }
+    if (dc_out) *dc_out = dlam * 0.5 * lam * lam * xx;
+}
+
+/* Exact analytic backward of Thomas gyration gyr[u,v]w (all three vector args + c). */
+void wubu_thomas_gyration_bwd(double c, const double *u, const double *v, const double *w,
+                              const double *dy, double *du_out, double *dv_out,
+                              double *dw_out, double *dc_out, size_t d)
+{
+    double uu = wubu_vec_norm_sq(u, d);
+    double vv = wubu_vec_norm_sq(v, d);
+    double uv = wubu_vec_dot(u, v, d);
+    double uw = wubu_vec_dot(u, w, d);
+    double vw = wubu_vec_dot(v, w, d);
+    double c2 = c * c;
+    double A = -c2 * uw * vv + c * vw + 2.0 * c2 * uv * vw;
+    double B = -c2 * vw * uu - c * uw;
+    double D = 1.0 + 2.0 * c * uv + c2 * uu * vv;
+    if (D < 1e-12) D = 1e-12;
+    double invD = 1.0 / D;
+
+    double dA = 0.0, dB = 0.0, dD = 0.0, dy_dot_q = 0.0;
+    for (size_t i = 0; i < d; i++) {
+        double qi = A * u[i] + B * v[i];
+        double dq = 2.0 * dy[i] * invD;
+        dA += dq * u[i];
+        dB += dq * v[i];
+        dy_dot_q += dy[i] * qi;
+    }
+    dD = -2.0 * dy_dot_q * invD * invD;
+
+    double d_uw = dA * (-c2 * vv) + dB * (-c);
+    double d_vw = dA * (c + 2.0 * c2 * uv) + dB * (-c2 * uu);
+    double d_uv = dA * (2.0 * c2 * vw) + dD * (2.0 * c);
+    double d_uu = dB * (-c2 * vw) + dD * (c2 * vv);
+    double d_vv = dA * (-c2 * uw) + dD * (c2 * uu);
+
+    for (size_t i = 0; i < d; i++) {
+        double dq = 2.0 * dy[i] * invD;
+        du_out[i] = dq * A + 2.0 * d_uu * u[i] + d_uv * v[i] + d_uw * w[i];
+        dv_out[i] = dq * B + 2.0 * d_vv * v[i] + d_uv * u[i] + d_vw * w[i];
+        dw_out[i] = dy[i] + d_uw * u[i] + d_vw * v[i];
+    }
+    if (dc_out) {
+        double dA_dc = -2.0 * c * uw * vv + vw + 4.0 * c * uv * vw;
+        double dB_dc = -2.0 * c * vw * uu - uw;
+        double dD_dc = 2.0 * uv + 2.0 * c * uu * vv;
+        *dc_out = dA * dA_dc + dB * dB_dc + dD * dD_dc;
+    }
+}
+
+/* Exact analytic backward of parallel transport P_{x->y}(v) = (lam_x/lam_y) gyr[y,-x]v. */
+void wubu_parallel_transport_bwd(double c, const double *x, const double *y,
+                                 const double *v, const double *dy,
+                                 double *dx_out, double *dy_out,
+                                 double *dv_out, double *dc_out, size_t d)
+{
+    double stack_nx[256] = {0}, stack_g[256] = {0};
+    double *neg_x = (d <= 256u) ? stack_nx : (double *)malloc(d * sizeof(double));
+    double *g     = (d <= 256u) ? stack_g  : (double *)malloc(d * sizeof(double));
+    if (!neg_x || !g) {
+        if (neg_x != stack_nx) free(neg_x);
+        if (g != stack_g) free(g);
+        return;
+    }
+    for (size_t i = 0; i < d; i++) neg_x[i] = -x[i];
+    wubu_thomas_gyration(c, y, neg_x, v, g, d);
+    double lam_x = wubu_conformal_factor(c, x, d);
+    double lam_y = wubu_conformal_factor(c, y, d);
+    double ratio = lam_x / lam_y;
+
+    double dratio = 0.0;
+    for (size_t i = 0; i < d; i++) dratio += dy[i] * g[i];
+    double dlam_x = dratio / lam_y;
+    double dlam_y = -dratio * lam_x / (lam_y * lam_y);
+
+    double *dg = (double *)calloc(d, sizeof(double));
+    if (!dg) { free(neg_x); free(g); return; }
+    for (size_t i = 0; i < d; i++) dg[i] = ratio * dy[i];
+
+    double *dneg = (double *)calloc(d, sizeof(double));
+    double *dv_g = (double *)calloc(d, sizeof(double));
+    if (!dneg || !dv_g) { free(dg); free(dneg); free(dv_g); free(neg_x); free(g); return; }
+    double dc_g = 0.0;
+    wubu_thomas_gyration_bwd(c, y, neg_x, v, dg, dy_out, dneg, dv_g, &dc_g, d);
+
+    for (size_t i = 0; i < d; i++) {
+        dx_out[i] = -dneg[i] + dlam_x * c * lam_x * lam_x * x[i];
+        dy_out[i] += dlam_y * c * lam_y * lam_y * y[i];
+        dv_out[i] = dv_g[i];
+    }
+    if (dc_out) {
+        *dc_out = dc_g
+                + dlam_x * 0.5 * lam_x * lam_x * wubu_vec_norm_sq(x, d)
+                + dlam_y * 0.5 * lam_y * lam_y * wubu_vec_norm_sq(y, d);
+    }
+    free(dg); free(dneg); free(dv_g);
+    if (neg_x != stack_nx) free(neg_x);
+    if (g != stack_g) free(g);
+}
+
+/* Exact analytic backward of log_x^c(y): reverse of the exp_x chain. */
+void wubu_log_map_x_bwd(double c, const double *x, const double *y, const double *dv,
+                        double *dx_out, double *dy_out, double *dc_out, size_t d)
+{
+    if (!(c > 0.0)) {
+        for (size_t i = 0; i < d; i++) {
+            dx_out[i] = -dv[i];
+            dy_out[i] = dv[i];
+        }
+        if (dc_out) *dc_out = 0.0;
+        return;
+    }
+    double stack_nx[256] = {0}, stack_u[256] = {0};
+    double *neg_x = (d <= 256u) ? stack_nx : (double *)malloc(d * sizeof(double));
+    double *u     = (d <= 256u) ? stack_u  : (double *)malloc(d * sizeof(double));
+    if (!neg_x || !u) {
+        if (neg_x != stack_nx) free(neg_x);
+        if (u != stack_u) free(u);
+        return;
+    }
+    for (size_t i = 0; i < d; i++) neg_x[i] = -x[i];
+    wubu_mobius_add(c, neg_x, y, u, d);
+
+    double sc = sqrt(c);
+    double nu = sqrt(wubu_vec_norm_sq(u, d));
+    double lam_x = wubu_conformal_factor(c, x, d);
+    double arg = sc * nu;
+    if (arg >= 1.0 - 1e-12) arg = 1.0 - 1e-12;
+    double h   = hyp_atanh_over_u(arg);
+    double hp  = hyp_atanh_over_u_deriv(arg);
+    double k   = (2.0 / lam_x) * h;
+
+    double dot = wubu_vec_dot(dv, u, d);
+    double dL_dk = dot;
+    double dL_dlam = -dot * k / lam_x;
+    double dL_dnu = dL_dk * (2.0 / lam_x) * hp * sc;
+    double dL_dsc = dL_dk * (2.0 / lam_x) * hp * nu;
+
+    double nu_coef = (nu > 1e-300) ? (dL_dnu / nu) : 0.0;
+    double *du = (double *)calloc(d, sizeof(double));
+    if (!du) { if (neg_x != stack_nx) free(neg_x); if (u != stack_u) free(u); return; }
+    for (size_t i = 0; i < d; i++) du[i] = k * dv[i] + nu_coef * u[i];
+
+    double *dneg = (double *)calloc(d, sizeof(double));
+    if (!dneg) { free(du); if (neg_x != stack_nx) free(neg_x); if (u != stack_u) free(u); return; }
+    double dc_mob = 0.0;
+    wubu_mobius_add_bwd(c, neg_x, y, du, dneg, dy_out, &dc_mob, d);
+    for (size_t i = 0; i < d; i++) dx_out[i] = -dneg[i] + dL_dlam * c * lam_x * lam_x * x[i];
+    if (dc_out) {
+        *dc_out = dc_mob + dL_dsc / (2.0 * sc)
+                + dL_dlam * 0.5 * lam_x * lam_x * wubu_vec_norm_sq(x, d);
+    }
+    free(du); free(dneg);
+    if (neg_x != stack_nx) free(neg_x);
+    if (u != stack_u) free(u);
+}
+
+/* Smooth C1 radial barrier into the Poincare ball B_c^d and its exact Jacobian. */
+void wubu_ball_barrier(double c, double eps, const double *x, double *out, size_t d)
+{
+    if (!x || !out || d == 0u) return;
+    if (!(c > 0.0) || !(eps > 0.0) || !(eps < 1.0)) {
+        if (out != x) memcpy(out, x, d * sizeof(double));
+        return;
+    }
+    double t = sqrt(c * wubu_vec_norm_sq(x, d));
+    double g = hyp_barrier_scale(t, eps, NULL);
+    for (size_t i = 0; i < d; i++) out[i] = g * x[i];
+}
+
+void wubu_ball_barrier_bwd(double c, double eps, const double *x, const double *dy,
+                           double *dx_out, double *dc_out, size_t d)
+{
+    if (!x || !dy || !dx_out || d == 0u) return;
+    if (!(c > 0.0) || !(eps > 0.0) || !(eps < 1.0)) {
+        memcpy(dx_out, dy, d * sizeof(double));
+        if (dc_out) *dc_out = 0.0;
+        return;
+    }
+    double nsq = wubu_vec_norm_sq(x, d);
+    double t = sqrt(c * nsq);
+    double dg = 0.0;
+    double g = hyp_barrier_scale(t, eps, &dg);
+    double dot = wubu_vec_dot(dy, x, d);
+    double coef = (t > 0.0) ? (dg * c / t) * dot : 0.0;
+    for (size_t i = 0; i < d; i++) dx_out[i] = g * dy[i] + coef * x[i];
+    if (dc_out) {
+        double dtdc = (t > 0.0) ? (t / (2.0 * c)) : 0.0;
+        *dc_out = dot * dg * dtdc;
+    }
+}
+
 void wubu_mobius_matvec_bwd(double c, const double *M, const double *x, const double *dy,
                             double *dM_acc, double *dx_out, double *dc_out,
                             size_t out_d, size_t in_d)
@@ -757,55 +1072,36 @@ void wubu_mobius_matvec_bwd(double c, const double *M, const double *x, const do
     double nx = sqrt(wubu_vec_norm_sq(x, in_d));
     double nz = sqrt(wubu_vec_norm_sq(z, out_d));
 
-    if (nx < 1e-8 || nz < 1e-8) {
-        memcpy(dz, dy, out_d * sizeof(double));
-        for (size_t j = 0; j < in_d; j++) dx_out[j] = 0.0;
-        for (size_t r = 0; r < out_d; r++) {
-            for (size_t j = 0; j < in_d; j++) {
-                if (dM_acc) dM_acc[r * in_d + j] += dz[r] * x[j];
-                dx_out[j] += M[r * in_d + j] * dz[r];
-            }
+    double ux = sc * nx;
+    if (ux >= 1.0 - 1e-12) ux = 1.0 - 1e-12;
+    double axu  = hyp_atanh_over_u(ux);
+    double axu_d = hyp_atanh_over_u_deriv(ux);
+    double alpha = sc * nz * axu;
+    double f    = hyp_tanh_over_u(alpha) * axu;
+    double f_da = hyp_tanh_over_u_deriv(alpha);
+
+    double d_coeff = wubu_vec_dot(dy, z, out_d);
+    double d_alpha = d_coeff * axu * f_da;
+    double d_ux    = d_coeff * hyp_tanh_over_u(alpha) * axu_d
+                   + d_alpha * sc * nz * axu_d;
+    double d_nz    = d_alpha * sc * axu;
+    double d_sc    = d_alpha * nz * axu + d_ux * nx;
+    double d_nx    = d_ux * sc;
+
+    double z_coef = (nz > 1e-300) ? (d_nz / nz) : 0.0;
+    for (size_t r = 0; r < out_d; r++) dz[r] = f * dy[r] + z_coef * z[r];
+
+    double x_coef = (nx > 1e-300) ? (d_nx / nx) : 0.0;
+    for (size_t j = 0; j < in_d; j++) dx_out[j] = x_coef * x[j];
+    for (size_t r = 0; r < out_d; r++) {
+        const double *row = &M[r * in_d];
+        double dzr = dz[r];
+        for (size_t j = 0; j < in_d; j++) {
+            if (dM_acc) dM_acc[r * in_d + j] += dzr * x[j];
+            dx_out[j] += row[j] * dzr;
         }
-        if (dc_out) *dc_out = 0.0;
-    } else {
-        double ux = sc * nx;
-        if (ux >= 1.0 - 1e-10) ux = 1.0 - 1e-10;
-        double ax    = atanh(ux);
-        double alpha = (nz / nx) * ax;
-        double th    = tanh(alpha);
-        double coeff = th / (sc * nz);
-
-        double d_coeff = wubu_vec_dot(dy, z, out_d);
-        double d_th    = d_coeff / (sc * nz);
-        double d_nz    = -d_coeff * coeff / nz;
-        double d_sc    = -d_coeff * coeff / sc;
-
-        double d_alpha = d_th * (1.0 - th * th);
-        d_nz          += d_alpha * (ax / nx);
-        double d_nx    = -d_alpha * (alpha / nx);
-        double d_ax    = d_alpha * (nz / nx);
-
-        double d_ux    = d_ax / (1.0 - ux * ux);
-        d_nx          += d_ux * sc;
-        d_sc          += d_ux * nx;
-
-        double z_coef = d_nz / nz;
-        for (size_t r = 0; r < out_d; r++) {
-            dz[r] = coeff * dy[r] + z_coef * z[r];
-        }
-
-        double x_coef = d_nx / nx;
-        for (size_t j = 0; j < in_d; j++) dx_out[j] = x_coef * x[j];
-        for (size_t r = 0; r < out_d; r++) {
-            const double *row = &M[r * in_d];
-            double dzr = dz[r];
-            for (size_t j = 0; j < in_d; j++) {
-                if (dM_acc) dM_acc[r * in_d + j] += dzr * x[j];
-                dx_out[j] += row[j] * dzr;
-            }
-        }
-        if (dc_out) *dc_out = d_sc / (2.0 * sc);
     }
+    if (dc_out) *dc_out = d_sc / (2.0 * sc);
 
     if (z != stack_z) free(z);
     if (dz != stack_dz) free(dz);

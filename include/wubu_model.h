@@ -278,7 +278,38 @@ typedef struct {
     size_t         lo_delta_be;          /* optional [H] decoupled DeltaNet-2 erase bias (W2500-1258) */
     size_t         off_patch_ent_bias;   /* optional [1] learnable patch entropy bias (W2500-1010) */
     bool           borrowed_params;      /* W2500-2065: true when params points to externally owned/mapped buffer */
+    void          *distill;              /* Plato's Key manifold distillation state (NULL when off) */
 } WuBuModel;
+
+/* ------------------------------------------------------------------------- *
+ * Plato's Key Manifold Distillation ("Manifold Theft").
+ *
+ * A live student absorbs the geometry and predictive distribution of an
+ * arbitrary teacher checkpoint:
+ *     L = (1 - alpha) CE(student, y)
+ *       + alpha * T^2 * KL(softmax(z_T/T) || softmax(z_S/T))
+ *       + beta  * HyperbolicInfoNCE(exp_0(h_S), exp_0(P h_T))
+ * P is a learned tangent-space alignment projection [d_student x d_teacher]
+ * so teacher and student may use different d_model / n_layers.
+ * ------------------------------------------------------------------------- */
+
+typedef struct {
+    double alpha;          /* weight on T^2 * KL logit distillation [0,1]      */
+    double temperature;    /* softmax temperature T (> 0)                      */
+    double infonce;        /* beta: weight on hyperbolic InfoNCE (>= 0)        */
+    double infonce_temp;   /* InfoNCE temperature tau (> 0)                    */
+    double curvature;      /* distillation ball curvature (> 0; 0 = layer-0 c) */
+    double proj_lr;        /* learning rate for the tangent alignment matrix   */
+    size_t infonce_neg;    /* negatives per anchor (> 0)                       */
+} WuBuDistillConfig;
+
+void   wubu_distill_default_cfg(WuBuDistillConfig *cfg);
+int    wubu_model_distill_attach(WuBuModel *m, const WuBuModel *teacher,
+                                 const WuBuDistillConfig *cfg);
+void   wubu_model_distill_detach(WuBuModel *m);
+bool   wubu_model_distill_active(const WuBuModel *m);
+double wubu_model_distill_last_loss(const WuBuModel *m, double *out_kl,
+                                    double *out_infonce);
 
 typedef struct {
     int    steps;
@@ -442,6 +473,18 @@ double wubu_seq_forward_backward_loops(const WuBuModel *m,
                                             uint32_t active_loops,
                                             double *grad_accum,
                                             double *out_max_ball_norm2);
+
+/* One training sequence through the joint CE + manifold distillation loss.
+ * Falls back to plain CE when the model has no attached teacher. */
+double wubu_seq_distill_grad(const WuBuModel *m,
+                             const uint8_t *tokens,
+                             size_t seq_len,
+                             uint32_t active_loops,
+                             double *grad_accum,
+                             double *out_max_ball_norm2,
+                             double mtp_weight_override,
+                             float **scratch_buf,
+                             size_t *scratch_cap);
 
 /* Gradient of the single final-position cross-entropy loss:
  *   -log p(tokens[n_tokens-1] | tokens[0..n_tokens-2]).

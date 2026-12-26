@@ -2243,6 +2243,12 @@ int main(int argc, char **argv)
     const char *save_path    = "checkpoints/wubu.wubu";
     const char *load_path    = NULL;
     const char *eval_path    = NULL;
+    const char *distill_teacher_path = NULL;
+    const char *distill_logits_path  = NULL;
+    double      distill_alpha   = -1.0;
+    double      distill_temp    = -1.0;
+    double      distill_infonce = -1.0;
+    double      distill_curv    = -1.0;
     const char *eval_lp_path = NULL;
     const char *omni_wav_path = NULL;
     const char *omni_rgb_path = NULL;
@@ -2516,6 +2522,29 @@ int main(int argc, char **argv)
             contrastive_gamma = atof(argv[++i]);
             if (contrastive_gamma < 0.0) contrastive_gamma = 0.0;
             has_contrastive = true;
+        }
+        else if ((strcmp(argv[i], "--distill-teacher") == 0 ||
+                  strcmp(argv[i], "--distill-teacher-bin") == 0) && i + 1 < argc) {
+            distill_teacher_path = argv[++i];
+        }
+        else if (strcmp(argv[i], "--distill-logits") == 0 && i + 1 < argc) {
+            distill_logits_path = argv[++i];
+        }
+        else if (strcmp(argv[i], "--distill-alpha") == 0 && i + 1 < argc) {
+            distill_alpha = atof(argv[++i]);
+            if (distill_alpha < 0.0) distill_alpha = 0.0;
+            if (distill_alpha > 1.0) distill_alpha = 1.0;
+        }
+        else if (strcmp(argv[i], "--distill-temp") == 0 && i + 1 < argc) {
+            distill_temp = atof(argv[++i]);
+            if (distill_temp <= 0.0) distill_temp = 1.0;
+        }
+        else if (strcmp(argv[i], "--distill-infonce") == 0 && i + 1 < argc) {
+            distill_infonce = atof(argv[++i]);
+            if (distill_infonce < 0.0) distill_infonce = 0.0;
+        }
+        else if (strcmp(argv[i], "--distill-curv") == 0 && i + 1 < argc) {
+            distill_curv = atof(argv[++i]);
         }
         else if (strcmp(argv[i], "--lambda-conf") == 0 && i + 1 < argc) {
             lambda_conf = atof(argv[++i]);
@@ -3466,6 +3495,50 @@ int main(int argc, char **argv)
             }
         }
 
+        WuBuModel teacher_model;
+        bool teacher_loaded = false;
+        if (distill_teacher_path || distill_logits_path) {
+            const char *tpath = distill_teacher_path ? distill_teacher_path : distill_logits_path;
+            memset(&teacher_model, 0, sizeof(teacher_model));
+            if (wubu_load(&teacher_model, tpath) != 0) {
+                fprintf(stderr, "ERROR: cannot load distillation teacher '%s'\n", tpath);
+                wubu_free(&m);
+                free(val_buf);
+                return 1;
+            }
+            WuBuDistillConfig dcfg;
+            wubu_distill_default_cfg(&dcfg);
+            if (distill_alpha >= 0.0)   dcfg.alpha = distill_alpha;
+            if (distill_temp > 0.0)     dcfg.temperature = distill_temp;
+            if (distill_infonce >= 0.0) dcfg.infonce = distill_infonce;
+            if (distill_curv > 0.0)     dcfg.curvature = distill_curv;
+            if (teacher_model.cfg.ctx_len < m.cfg.ctx_len) {
+                fprintf(stderr, "ERROR: distillation teacher ctx_len=%u < student ctx_len=%u\n",
+                        teacher_model.cfg.ctx_len, m.cfg.ctx_len);
+                wubu_free(&teacher_model);
+                wubu_free(&m);
+                free(val_buf);
+                return 1;
+            }
+            int drc = wubu_model_distill_attach(&m, &teacher_model, &dcfg);
+            if (drc != 0) {
+                fprintf(stderr, "ERROR: cannot attach distillation teacher (alpha=%.3f T=%.2f beta=%.3f)\n",
+                        dcfg.alpha, dcfg.temperature, dcfg.infonce);
+                wubu_free(&teacher_model);
+                wubu_free(&m);
+                free(val_buf);
+                return 1;
+            }
+            teacher_loaded = true;
+            printf("[WuBu distill] teacher=%s d_model=%u->%u n_layers=%u->%u | alpha=%.3f T=%.2f "
+                   "beta=%.3f tau=%.2f c=%.4f | manifold theft live\n",
+                   tpath, teacher_model.cfg.d_model, m.cfg.d_model,
+                   teacher_model.cfg.n_layers, m.cfg.n_layers,
+                   dcfg.alpha, dcfg.temperature, dcfg.infonce, dcfg.infonce_temp,
+                   dcfg.curvature);
+            fflush(stdout);
+        }
+
         WuBuTrainConfig tc;
         memset(&tc, 0, sizeof(tc));
         tc.steps          = steps;
@@ -3571,6 +3644,7 @@ int main(int argc, char **argv)
             if (!train_buf) {
                 fprintf(stderr, "ERROR: cannot read %s\n", train_path);
                 if (ball_lora_active) wubu_ball_lora_free(&ball_lora);
+                if (teacher_loaded) wubu_free(&teacher_model);
                 wubu_free(&m);
                 free(val_buf);
                 return 1;
@@ -3664,6 +3738,7 @@ int main(int argc, char **argv)
                    st.final_val_loss, st.final_val_bpc, st.final_val_ppl);
             printf("  saved checkpoint (atomic): %s\n", save_path);
         }
+        if (teacher_loaded) wubu_free(&teacher_model);
         wubu_free(&m);
         free(val_buf);
         return rc;

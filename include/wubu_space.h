@@ -91,11 +91,27 @@ void   wubu_log_map_zero_bwd(double c, const double *y, const double *dv,
 /* Exact analytical backward for non-origin exp_x^c(v) w.r.t. x, v, c (W2500-0056). */
 void   wubu_exp_map_x_bwd(double c, const double *x, const double *v, const double *dy,
                           double *dx_out, double *dv_out, double *dc_out, size_t d);
+void   wubu_log_map_x_bwd(double c, const double *x, const double *y, const double *dv,
+                          double *dx_out, double *dy_out, double *dc_out, size_t d);
 void   wubu_mobius_add_bwd(double c, const double *u, const double *v, const double *dy,
                            double *du_out, double *dv_out, double *dc_out, size_t d);
 void   wubu_mobius_matvec_bwd(double c, const double *M, const double *x, const double *dy,
                               double *dM_acc, double *dx_out, double *dc_out,
                               size_t out_d, size_t in_d);
+void   wubu_conformal_factor_bwd(double c, const double *x, double dlam,
+                                 double *dx_out, double *dc_out, size_t d);
+double wubu_poincare_dist_bwd(double c, const double *x, const double *y, double dL_dd,
+                              double *grad_x, double *grad_y, double *dc_out, size_t d);
+void   wubu_thomas_gyration_bwd(double c, const double *u, const double *v, const double *w,
+                                const double *dy, double *du_out, double *dv_out,
+                                double *dw_out, double *dc_out, size_t d);
+void   wubu_parallel_transport_bwd(double c, const double *x, const double *y,
+                                   const double *v, const double *dy,
+                                   double *dx_out, double *dy_out,
+                                   double *dv_out, double *dc_out, size_t d);
+void   wubu_ball_barrier(double c, double eps, const double *x, double *out, size_t d);
+void   wubu_ball_barrier_bwd(double c, double eps, const double *x, const double *dy,
+                             double *dx_out, double *dc_out, size_t d);
 
 /* Learnable SO(d) orthogonal rotation via Cayley map: A = 0.5*(P - P^T), R = (I-A)(I+A)^{-1} */
 int    wubu_cayley_so_forward(const double *P, double *R, size_t d);

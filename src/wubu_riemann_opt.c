@@ -24,6 +24,35 @@ static double riem_dot(const double *x, const double *y, size_t d)
     return s;
 }
 
+static double riem_tanh_over_u(double u)
+{
+    double u2 = u * u;
+    if (u2 < 1e-6) return 1.0 - u2 / 3.0 + (2.0 / 15.0) * u2 * u2
+                      - (17.0 / 315.0) * u2 * u2 * u2;
+    return tanh(u) / u;
+}
+
+static double riem_atanh_over_u(double u)
+{
+    double u2 = u * u;
+    if (u2 < 1e-6) return 1.0 + u2 / 3.0 + u2 * u2 / 5.0 + u2 * u2 * u2 / 7.0;
+    return atanh(u) / u;
+}
+
+static double riem_acosh1p(double x)
+{
+    if (!(x > 0.0)) return 0.0;
+    if (x < 1e-3) {
+        double t = sqrt(2.0 * x);
+        double c1 = x / 12.0;
+        double c2 = x * x * (3.0 / 160.0);
+        double c3 = x * x * x * (5.0 / 896.0);
+        double c4 = x * x * x * x * (35.0 / 18432.0);
+        return t * (1.0 - c1 + c2 - c3 + c4);
+    }
+    return acosh(1.0 + x);
+}
+
 double wubu_riem_conformal(double c, const double *x, size_t d)
 {
     if (!x || d == 0u) return 2.0;
@@ -74,7 +103,7 @@ static void riem_exp_zero(double c, const double *v, double *out, size_t d)
         memset(out, 0, d * sizeof(double));
         return;
     }
-    double factor = tanh(sc * nv) / (sc * nv);
+    double factor = riem_tanh_over_u(sc * nv);
     for (size_t i = 0; i < d; i++) out[i] = factor * v[i];
 }
 
@@ -92,7 +121,7 @@ static void riem_log_zero(double c, const double *y, double *out, size_t d)
     }
     double arg = sc * ny;
     if (arg >= 1.0 - 1e-12) arg = 1.0 - 1e-12;
-    double factor = atanh(arg) / (sc * ny);
+    double factor = riem_atanh_over_u(arg);
     for (size_t i = 0; i < d; i++) out[i] = factor * y[i];
 }
 
@@ -110,7 +139,9 @@ void wubu_riem_exp_map(double c, const double *x, const double *v, double *out, 
     }
     double sc = sqrt(c);
     double lam_x = wubu_riem_conformal(c, x, d);
-    double coeff = tanh(0.5 * sc * lam_x * nv) / (sc * nv);
+    double u = 0.5 * sc * lam_x * nv;
+    double coeff = (u < 1e-3) ? (0.5 * lam_x * riem_tanh_over_u(u))
+                              : (tanh(u) / (sc * nv));
     double stack_second[256];
     double *second = (d <= 256u) ? stack_second : (double *)malloc(d * sizeof(double));
     if (!second) return;
@@ -139,15 +170,10 @@ void wubu_riem_log_map(double c, const double *x, const double *y, double *out, 
     double nu = sqrt(riem_norm2(u, d));
     double sc = sqrt(c);
     double lam_x = wubu_riem_conformal(c, x, d);
-    if (nu < 1e-15) {
-        double scale = 2.0 / lam_x;
-        for (size_t i = 0; i < d; i++) out[i] = scale * u[i];
-    } else {
-        double arg = sc * nu;
-        if (arg >= 1.0 - 1e-12) arg = 1.0 - 1e-12;
-        double coeff = (2.0 / (sc * lam_x)) * atanh(arg) / nu;
-        for (size_t i = 0; i < d; i++) out[i] = coeff * u[i];
-    }
+    double arg = sc * nu;
+    if (arg >= 1.0 - 1e-12) arg = 1.0 - 1e-12;
+    double coeff = (2.0 / lam_x) * riem_atanh_over_u(arg);
+    for (size_t i = 0; i < d; i++) out[i] = coeff * u[i];
     if (neg_x != stack_nx) free(neg_x);
     if (u != stack_u) free(u);
 }
@@ -216,7 +242,7 @@ double wubu_riem_distance(double c, const double *x, const double *y, size_t d)
     if (d1 < 1e-12) d1 = 1e-12;
     if (d2 < 1e-12) d2 = 1e-12;
     double delta = 2.0 * c * dsq / (d1 * d2);
-    return (1.0 / sqrt(c)) * acosh(1.0 + delta);
+    return (1.0 / sqrt(c)) * riem_acosh1p(delta);
 }
 
 double wubu_riem_tangent_norm(double c, const double *x, const double *v, size_t d)
