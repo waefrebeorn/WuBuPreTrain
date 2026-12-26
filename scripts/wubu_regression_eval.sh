@@ -418,6 +418,10 @@ else
   [ -f "$GATE_O_DIR/train.log" ] && tail -n 10 "$GATE_O_DIR/train.log" >&2 || true
   gate_fail "Gate O: wubu_fast 200-step training/eval run failed"
 fi
+LIVE_BOARD_CKPT="${REG_TMP}/live_board.wubu"
+if [ -f "$GATE_O_DIR/model.wubu" ]; then
+  cp "$GATE_O_DIR/model.wubu" "$LIVE_BOARD_CKPT"
+fi
 rm -rf "$GATE_O_DIR"
 
 # Gate P: Strict numeric engineering standards + Qwen-standard evaluation harness
@@ -642,18 +646,24 @@ rm -f /tmp/wubu_reg_p$$_gate_q.log /tmp/wubu_reg_p$$_gate_q_build.log
 GATE_S_DIR="/tmp/wubu_reg_p$$_gate_s"
 rm -rf "$GATE_S_DIR"
 mkdir -p "$GATE_S_DIR"
+BOARD_LIVE_ARGS=()
+if [ -s "$LIVE_BOARD_CKPT" ]; then
+  BOARD_LIVE_ARGS=(--bin "$FAST_BIN" --checkpoint "$LIVE_BOARD_CKPT")
+fi
 if python3 scripts/wubu_sniff_tests.py --self-test >"$GATE_S_DIR/sniff.json" 2>&1 && \
-   python3 scripts/wubu_devils_advocate.py --self-test --audit-repo >"$GATE_S_DIR/board.json" 2>&1 && \
-   python3 - "$GATE_S_DIR/sniff.json" "$GATE_S_DIR/board.json" <<'PYEOF'
-import json, sys
+   python3 scripts/wubu_devils_advocate.py --self-test --audit-repo \
+     ${BOARD_LIVE_ARGS[@]+"${BOARD_LIVE_ARGS[@]}"} >"$GATE_S_DIR/board.json" 2>&1 && \
+   python3 - "$GATE_S_DIR/sniff.json" "$GATE_S_DIR/board.json" "$LIVE_BOARD_CKPT" <<'PYEOF'
+import json, os, sys
 sniff = json.load(open(sys.argv[1]))
 board = json.load(open(sys.argv[2]))
+live_ckpt = sys.argv[3]
 assert sniff.get("passed") is True, "sniff self-test failed"
 assert sniff.get("n_checks", 0) >= 18, "sniff self-test coverage too small"
 assert board.get("passed") is True, "devils advocate self-test failed"
 assert board.get("n_checks", 0) >= 5, "devils advocate self-test coverage too small"
 docket = json.load(open("research/devils_advocacy_docket.json"))
-assert docket.get("n_charges", 0) >= 10, "docket too small"
+assert docket.get("n_charges", 0) >= 28, "docket too small"
 assert sum(docket["verdict_counts"].values()) == docket["n_charges"]
 required = ("id", "category", "critic_charge", "evidence_path",
             "defender_rebuttal", "rebuttal_numbers", "judge_verdict", "recommended_fix")
@@ -661,6 +671,13 @@ for charge in docket["charges"]:
     for field in required:
         assert field in charge, "charge missing " + field
     assert charge["judge_verdict"] in ("CONFIRMED_WEAKNESS", "REBUTTED_WITH_PROOF", "NEEDS_STRONGER_GATE")
+if live_ckpt and os.path.isfile(live_ckpt):
+    gates = docket.get("sniff_audit", {}).get("model_gates", {})
+    assert gates.get("model_backed") is True, "live board did not score the Gate O checkpoint"
+    for cid in ("D10", "D11", "D12"):
+        charge = next(c for c in docket["charges"] if c["id"] == cid)
+        assert charge["rebuttal_numbers"].get("live_model_scored") is True, \
+            "%s was not scored against the live checkpoint" % cid
 print("Gate S: sniff self-test %d/%d, board self-test %d/%d, docket %s charges %s" % (
     sniff["n_passed"], sniff["n_checks"], board["n_passed"], board["n_checks"],
     docket["n_charges"], json.dumps(docket["verdict_counts"], sort_keys=True)))

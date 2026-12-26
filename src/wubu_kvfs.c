@@ -765,9 +765,9 @@ int wubu_kvfs_eval_needle(const WuBuModel *m,
     needle_pos = (needle_pos / kcfg.page_tokens) * kcfg.page_tokens;
     uint32_t needle_page = (uint32_t)(needle_pos / kcfg.page_tokens);
 
-    static const char filler[] =
-        "The nested Poincare manifold streams context across hierarchical hyperbolic shells. ";
-    const size_t flen = sizeof(filler) - 1u;
+    /* High-entropy deterministic filler so recall is not trivially easy on a
+     * repeated template string. */
+    uint64_t hay_state = 0x9E3779B97F4A7C15ull;
 
     double t0 = kvfs_now_sec();
     /* Stream all haystack tokens into WuBuKVFS with O(1) RAM */
@@ -777,7 +777,10 @@ int wubu_kvfs_eval_needle(const WuBuModel *m,
         if (in_needle) {
             tok = (uint8_t)needle[pos - needle_pos];
         } else {
-            tok = (uint8_t)filler[pos % flen];
+            hay_state ^= hay_state >> 12;
+            hay_state ^= hay_state << 25;
+            hay_state ^= hay_state >> 27;
+            tok = (uint8_t)((hay_state * 0x2545F4914F6CDD1Dull) >> 56);
         }
         const float *e = emb + (size_t)tok * D;
         /* Project embedding into Poincare ball; amplify needle signature slightly like key write */
@@ -944,11 +947,14 @@ int wubu_kvfs_exact_needle_bench(const WuBuKVFSConfig *cfg,
 
     uint8_t *expected = (uint8_t *)malloc((size_t)haystack_len + 1u);
     if (!expected) return -1;
-    static const char filler[] =
-        "the nested poincare manifold streams context across hyperbolic shells ";
-    const size_t flen = sizeof(filler) - 1u;
+    /* High-entropy deterministic filler: a repeated template would make paged
+     * needle recall trivially easy and hide eviction/recall collapse. */
+    uint64_t filler_state = 0x9E3779B97F4A7C15ull;
     for (uint32_t i = 0; i < haystack_len; i++) {
-        expected[i] = (uint8_t)filler[i % flen];
+        filler_state ^= filler_state >> 12;
+        filler_state ^= filler_state << 25;
+        filler_state ^= filler_state >> 27;
+        expected[i] = (uint8_t)((filler_state * 0x2545F4914F6CDD1Dull) >> 56);
     }
     for (uint32_t k = 0; k < n_needles; k++) {
         memcpy(expected + needle_pos[k], needle_text[k], needle_len[k]);

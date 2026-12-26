@@ -2753,8 +2753,6 @@ def main() -> int:
     ap.add_argument("--batch-rows", type=int, default=100, help="Rows per Parquet API page (<=100)")
     ap.add_argument("--max-bytes", type=int, default=0, help="Max UTF-8 bytes to stream (0 = infinite)")
     ap.add_argument("--replay-file", default="", help="Optional local replay corpus path to interleave")
-    ap.add_argument("--replay-temp", type=float, default=1.0,
-                    help="W2500-0791: softmax temperature for priority replay sampling")
     ap.add_argument("--replay-ratio", type=float, default=0.0, help="Fraction of streamed bytes from replay-file (0..0.9)")
     ap.add_argument("--seed", type=int, default=0, help="Weighted-mix and replay PRNG seed (0 = time-based for replay)")
     ap.add_argument("--out-file", default="", help="Optional output file path instead of stdout")
@@ -2799,23 +2797,15 @@ def main() -> int:
     ap.add_argument("--anneal-boost-domains", default="code,math,textbook,cosmopedia,fineweb-edu",
                     help="Comma-separated domain substrings upweighted in anneal stage")
     ap.add_argument("--anneal-boost-factor", type=float, default=2.0)
-    ap.add_argument("--bigram-band", action="store_true", help="W2500-0851: Enable byte bigram perplexity band filter")
-    ap.add_argument("--replay-cap-bytes", type=int, default=0, help="W2500-0776: Byte-capped reservoir replay buffer size")
-    ap.add_argument("--replay-per-domain", action="store_true", help="W2500-0777: Partition reservoir replay by domain")
-    ap.add_argument("--synth-math-ratio", type=float, default=0.0, help="W2500-0877: Fraction of synthetic verified math word problems")
-    ap.add_argument("--length-stage", action="store_true", help="W2500-0927: 4-bucket ascending byte-length staging")
     ap.add_argument("--anneal-target", default="", help="W2500-0902: Anneal target domain share to 0.30")
     ap.add_argument("--loss-feedback-sitrep", default="", help="W2500-0756: Path to sitrep.json for loss-feedback interleave")
     ap.add_argument("--loss-feedback-eta", type=float, default=0.15, help="W2500-0756: Step size eta for loss-feedback nudges")
-    ap.add_argument("--server-filter", default="", help="W2500-0754: Optional datasets-server /filter WHERE predicate")
-    ap.add_argument("--discover-shards", action="store_true", help="W2500-0755: Query /parquet shard metadata before streaming")
     ap.add_argument("--cross-page-dedup", action="store_true", help="W2500-0761: Enable 256-paragraph cross-page rolling dedup")
     ap.add_argument("--strict-utf8", action="store_true", help="W2500-0762: Skip malformed UTF-8 rows with counters")
     ap.add_argument("--doc-sentinel", action="store_true", help="W2500-0765: Emit 0x1e document boundary sentinel")
     ap.add_argument("--min-row-bytes", type=int, default=0, help="W2500-0766: Minimum row byte length filter")
     ap.add_argument("--max-row-bytes", type=int, default=0, help="W2500-0766: Maximum row byte length filter")
     ap.add_argument("--val-offset-guard", default="", metavar="START:END", help="W2500-0774: Reserved validation offset range to skip")
-    ap.add_argument("--synth-textbook-ratio", type=float, default=0.0, help="W2500-0876: Fraction of template textbook worked examples")
     # Wave 5C: Multi-Dataset Zero-Download Parquet Basin Router & Domain 04 flags
     ap.add_argument("--basin-profile", default="", choices=("", "agi_mix", "code_math", "multilingual"),
                     help="Multi-dataset zero-download Parquet basin profile")
@@ -2833,14 +2823,8 @@ def main() -> int:
                     help="W2500-0770: drop rows whose UTF-8 byte Shannon entropy is below this threshold")
     ap.add_argument("--flush-bytes", type=int, default=0,
                     help="W2500-0769: buffer output until at least N bytes (e.g. batch*ctx_len)")
-    ap.add_argument("--prefetch-pages", type=int, default=2,
-                    help="W2500-0760: bounded prefetch queue depth for Parquet pages")
-    ap.add_argument("--shuffle-window", type=int, default=0,
-                    help="W2500-0772: sliding window size in pages for seeded offset shuffle (0=sequential)")
     ap.add_argument("--ramp-rows", type=int, default=0,
                     help="W2500-0773: linearly ramp each basin weight from floor to target over N rows")
-    ap.add_argument("--page-sim-threshold", type=float, default=0.0,
-                    help="W2500-0764: skip pages with 4-shingle minhash similarity >= threshold (0=off)")
     # Verified HF Parquet mega-catalog slicing (2,000-deep catalog)
     ap.add_argument("--mega-catalog", default="",
                     help="Path to research/hf_parquet_mega_2000.json (verified HF Parquet mega-catalog)")

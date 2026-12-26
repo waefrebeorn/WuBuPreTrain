@@ -13,6 +13,7 @@ import math
 import os
 import random
 import re
+import resource
 import subprocess
 import sys
 import time
@@ -581,22 +582,47 @@ def _offline_humaneval_rows():
 
 
 
+_HAYSTACK_VOCAB: tuple[str, ...] | None = None
+
+
+def _haystack_vocabulary():
+    """Return the seeded haystack word pool (never a tiny fixed sentence bank)."""
+    global _HAYSTACK_VOCAB
+    if _HAYSTACK_VOCAB is None:
+        words = sorted(set(COMMON_ENGLISH_WORDS.split()))
+        _HAYSTACK_VOCAB = tuple(w for w in words if w.isalpha() and len(w) >= 3)
+    return _HAYSTACK_VOCAB
+
+
 def _make_haystack_text(target_bytes, seed):
+    """Seeded high-entropy haystack.
+
+    It draws from the embedded English lexicon with per-sentence length,
+    punctuation and numeric-code variation.  Gate S audits the produced text
+    and requires unique-5-gram >= 0.30 and gzip ratio >= 0.25 before a haystack
+    is allowed to back a reported NIAH score.
+    """
     rng = random.Random(seed)
-    sentences = [
-        "Hyperbolic manifolds embed hierarchical trees with exponentially lower distortion.",
-        "Streaming Parquet basins deliver continuous multilingual and scientific text.",
-        "Curvature-aware attention routes signals across nested Poincare balls.",
-        "Deterministic evaluation windows keep regression gates reproducible across runs.",
-        "Modular checkpoints preserve tensor shapes, hashes, and optimizer provenance.",
-    ]
+    vocab = _haystack_vocabulary()
+    if not vocab:
+        raise EvalError("haystack vocabulary is empty")
     parts = []
     size = 0
     while size < target_bytes:
-        s = sentences[rng.randrange(len(sentences))]
-        parts.append(s)
-        size += len(s) + 1
+        count = rng.randint(7, 16)
+        words = [vocab[rng.randrange(len(vocab))] for _ in range(count)]
+        sentence = " ".join(words).capitalize()
+        if rng.random() < 0.35:
+            sentence += " (%d)" % rng.randint(10, 99999)
+        sentence += rng.choice((".", ".", ".", "?", "!"))
+        parts.append(sentence)
+        size += len(sentence) + 1
     return " ".join(parts)[:target_bytes]
+
+
+def _niah_bucket(depth):
+    """Resident window covers the first 75% of the haystack; deeper pages are paged out."""
+    return "evicted_paged" if float(depth) >= 0.75 else "resident"
 
 
 def _offline_niah_single_items(probe_bytes=512, depths=(0.1, 0.5, 0.9)):
@@ -613,7 +639,10 @@ def _offline_niah_single_items(probe_bytes=512, depths=(0.1, 0.5, 0.9)):
         needle = " [PASSKEY: The secret launch code for sector %d is %s.] " % (idx + 1, gold_code)
         doc = hay[:pos] + needle + hay[pos:]
         prompt = doc + "\nQuestion: What is the secret launch code for sector %d?\nAnswer:" % (idx + 1)
-        items.append(_mc_item(prompt, [gold_code, d1, d2, d3], 0))
+        item = _mc_item(prompt, [gold_code, d1, d2, d3], 0)
+        item["depth"] = float(depth)
+        item["bucket"] = _niah_bucket(depth)
+        items.append(item)
     return items
 
 
@@ -802,6 +831,7 @@ def _evaluate_items(bin_path, checkpoint, items):
     correct_raw = 0
     random_total = 0.0
     canonical_bpc = []
+    bucket_flags = {}
 
     for chunk_start in range(0, len(items), SCORE_BATCH_ITEMS):
         chunk = items[chunk_start:chunk_start + SCORE_BATCH_ITEMS]
@@ -859,6 +889,9 @@ def _evaluate_items(bin_path, checkpoint, items):
             if best_raw == item["gold"]:
                 correct_raw += 1
             random_total += 100.0 / len(item["choices"])
+            bucket = item.get("bucket")
+            if bucket:
+                bucket_flags.setdefault(bucket, []).append(best_norm == item["gold"])
 
             if "canonical_index" in item:
                 canonical_record = raw_records[item["canonical_index"]]
@@ -879,13 +912,49 @@ def _evaluate_items(bin_path, checkpoint, items):
     }
     if canonical_bpc:
         result["canonical_bpc"] = sum(canonical_bpc) / len(canonical_bpc)
+    if bucket_flags:
+        def _bucket_pct(name):
+            flags = bucket_flags.get(name)
+            if not flags:
+                return None
+            return round(100.0 * sum(flags) / len(flags), 4)
+
+        result["resident_recall"] = _bucket_pct("resident")
+        result["evicted_paged_recall"] = _bucket_pct("evicted_paged")
+        if result["resident_recall"] is not None and result["evicted_paged_recall"] is not None:
+            result["paged_recall_gap_pp"] = round(
+                result["resident_recall"] - result["evicted_paged_recall"], 4
+            )
     return result
+
+
+def _parse_niah_depths(value):
+    """Parse --niah-depths (comma string or iterable) into a validated tuple."""
+    if isinstance(value, (tuple, list)):
+        raw = list(value)
+    else:
+        raw = [part.strip() for part in str(value).split(",") if part.strip()]
+    if not raw:
+        raise ValueError("--niah-depths must list at least one depth in [0, 1]")
+    depths = []
+    for part in raw:
+        depth = float(part)
+        if not 0.0 <= depth <= 1.0:
+            raise ValueError("--niah-depths entries must lie within [0, 1]")
+        depths.append(depth)
+    return tuple(depths)
 
 
 def _evaluate_benchmark(name, args):
     started = time.monotonic()
     items, source = _load_items(
-        name, args.n_samples, args.timeout, args.offline
+        name,
+        args.n_samples,
+        args.timeout,
+        args.offline,
+        niah_probe_bytes=args.niah_probe_bytes,
+        niah_depths=_parse_niah_depths(args.niah_depths),
+        niah_needles=args.niah_needles,
     )
     metrics = _evaluate_items(args.bin, args.checkpoint, items)
     metrics.update(
@@ -896,6 +965,77 @@ def _evaluate_benchmark(name, args):
         }
     )
     return metrics
+
+
+def _peak_rss_mb():
+    """Current process peak RSS in MiB (VmHWM when available, else getrusage)."""
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as handle:
+            for line in handle:
+                if line.startswith("VmHWM:"):
+                    return round(int(line.split()[1]) / 1024.0, 4)
+    except (OSError, ValueError, IndexError):
+        pass
+    return round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 4)
+
+
+def _child_peak_rss_mb():
+    """Peak RSS of reaped evaluator children in MiB."""
+    return round(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 1024.0, 4)
+
+
+def _checkpoint_kv_budget(checkpoint):
+    """Measure the retained KV cache budget from the checkpoint's self-describing config."""
+    budget = {
+        "source": None,
+        "retained_kv_bytes": None,
+        "retained_kv_mb": None,
+        "ctx_len": None,
+        "n_layers": None,
+        "d_model": None,
+        "error": None,
+    }
+    tool = Path(__file__).resolve().parent / "wubu_ckpt_tool.py"
+    if not tool.is_file():
+        budget["error"] = "wubu_ckpt_tool.py not found"
+        return budget
+    try:
+        completed = subprocess.run(
+            [sys.executable, str(tool), "inspect", str(checkpoint), "--json"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        budget["error"] = "inspect failed: %s" % exc
+        return budget
+    if completed.returncode != 0:
+        budget["error"] = "inspect rc=%d" % completed.returncode
+        return budget
+    try:
+        info = json.loads(completed.stdout)
+        cfg = info["kv"]
+        n_layers = int(cfg["n_layers"])
+        d_model = int(cfg["d_model"])
+        ctx_len = int(cfg["ctx_len"])
+    except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+        budget["error"] = "inspect payload unusable: %s" % exc
+        return budget
+    if n_layers <= 0 or d_model <= 0 or ctx_len <= 0:
+        budget["error"] = "checkpoint geometry is non-positive"
+        return budget
+    retained_bytes = 2 * n_layers * ctx_len * d_model * 4
+    budget.update({
+        "source": "wubu_ckpt_tool.py inspect",
+        "retained_kv_bytes": retained_bytes,
+        "retained_kv_mb": round(retained_bytes / (1024.0 * 1024.0), 6),
+        "ctx_len": ctx_len,
+        "n_layers": n_layers,
+        "d_model": d_model,
+    })
+    return budget
 
 
 def _atomic_write_json(path, data):
@@ -936,6 +1076,8 @@ def _update_sitrep(path, scorecard):
         "macro_average": scorecard["macro_average"],
         "domain_bpc": scorecard.get("domain_bpc", {}),
         "delta_vs_prev": scorecard.get("delta_vs_prev"),
+        "peak_rss_mb": (scorecard.get("memory") or {}).get("peak_rss_mb"),
+        "retained_kv_budget": (scorecard.get("memory") or {}).get("retained_kv_budget"),
         "benchmarks": {
             name: {
                 "acc_norm": value["acc_norm"],
@@ -2077,6 +2219,70 @@ def _run_self_test():
     assert len(n2) == 3 and all("NEEDLE 4:" in x["prompt"] for x in n2)
     assert len(rr) == 4 and all("SET " in x["prompt"] for x in rr)
     assert len(cm) == 4 and all(len(x["choices"]) == 4 for x in cm)
+
+    # D02: the advertised NIAH knobs must genuinely change the generated probe.
+    assert _parse_niah_depths("0.1,0.5,0.9") == (0.1, 0.5, 0.9)
+    try:
+        _parse_niah_depths("1.5")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("out-of-range --niah-depths was accepted")
+    short_probe = _offline_niah_single_items(probe_bytes=256, depths=(0.25, 0.75, 0.9))
+    long_probe = _offline_niah_single_items(probe_bytes=1024, depths=(0.25, 0.75, 0.9))
+    assert len(long_probe[0]["prompt"]) > len(short_probe[0]["prompt"]), \
+        "--niah-probe-bytes did not change probe size"
+    deep_probe = _offline_niah_single_items(probe_bytes=512, depths=(0.05, 0.5, 0.95))
+    shallow_probe = _offline_niah_single_items(probe_bytes=512, depths=(0.2, 0.4, 0.6))
+    assert deep_probe[0]["prompt"].index("PASSKEY") != shallow_probe[0]["prompt"].index("PASSKEY"), \
+        "--niah-depths did not change needle placement"
+    assert deep_probe[2]["bucket"] == "evicted_paged" and deep_probe[0]["bucket"] == "resident"
+    multi3 = _offline_niah_multi_items(probe_bytes=256, n_needles=3)
+    multi6 = _offline_niah_multi_items(probe_bytes=256, n_needles=6)
+    assert "sum of all 3 needle" in multi3[0]["prompt"]
+    assert "sum of all 6 needle" in multi6[0]["prompt"], "--niah-needles did not change niah_multi"
+
+    captured = {}
+    original_load = _load_items
+    original_eval = _evaluate_items
+
+    def _capture_load(name, n_samples, timeout, offline, **kwargs):
+        captured.update({"name": name, "kwargs": kwargs})
+        return ([{"prompt": "p", "choices": ["a", "b"], "gold": 0}], "synthetic_2026")
+
+    def _capture_eval(bin_path, checkpoint, items):
+        return {"acc_norm": 100.0, "acc_raw": 100.0, "random_baseline": 50.0}
+
+    class _StubArgs:
+        n_samples = 4
+        timeout = 1
+        offline = True
+        niah_probe_bytes = 333
+        niah_depths = "0.2,0.8"
+        niah_needles = 5
+        bin = "/nonexistent"
+        checkpoint = "/nonexistent"
+
+    try:
+        globals()["_load_items"] = _capture_load
+        globals()["_evaluate_items"] = _capture_eval
+        _evaluate_benchmark("niah_single", _StubArgs())
+    finally:
+        globals()["_load_items"] = original_load
+        globals()["_evaluate_items"] = original_eval
+    assert captured["kwargs"]["niah_probe_bytes"] == 333
+    assert captured["kwargs"]["niah_depths"] == (0.2, 0.8)
+    assert captured["kwargs"]["niah_needles"] == 5
+
+    # D01: the NIAH haystack must clear the Gate S entropy bar (not boilerplate).
+    import gzip as _gzip
+    hay_sample = _make_haystack_text(16384, 1000)
+    hay_words = re.findall(r"[A-Za-z0-9]+", hay_sample.lower())
+    shingles = [" ".join(hay_words[i:i + 5]) for i in range(len(hay_words) - 4)]
+    uniq5 = len(set(shingles)) / float(len(shingles)) if shingles else 0.0
+    gz_ratio = len(_gzip.compress(hay_sample.encode("utf-8"), 9, mtime=0)) / float(len(hay_sample.encode("utf-8")))
+    assert uniq5 >= 0.30, f"haystack unique-5-gram ratio {uniq5:.3f} < 0.30"
+    assert gz_ratio >= 0.25, f"haystack gzip ratio {gz_ratio:.3f} < 0.25"
     assert _selected_benchmarks("long_context") == list(LONG_CONTEXT_BENCHMARKS)
     assert len(_selected_benchmarks("all_2026")) == 11
     lo, hi, hw = _wilson_ci95(75.0, 20)
@@ -2278,6 +2484,11 @@ def main(argv=None):
         "budget_gate": budget_gate,
         "domain_regression_gate": domain_reg_gate,
         "contamination": contamination,
+        "memory": {
+            "peak_rss_mb": _peak_rss_mb(),
+            "peak_child_rss_mb": _child_peak_rss_mb(),
+            "retained_kv_budget": _checkpoint_kv_budget(args.checkpoint),
+        },
         "tokenizer_hygiene": {
             "vocab_size": 256,
             "bytes_per_token": 1.0,
