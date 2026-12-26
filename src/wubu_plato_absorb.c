@@ -9,6 +9,8 @@
 #include "wubu_plato_absorb.h"
 
 #include <math.h>
+#include <pthread.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -23,6 +25,44 @@ static bool arr_finite(const double *a, size_t n)
         if (!isfinite(a[i])) return false;
     }
     return true;
+}
+
+/* Overflow-checked element count used by every bulk entry point so that a
+ * capacity-limit shape (huge logical length) is rejected deterministically
+ * before any allocation or scan touches memory. */
+static bool absorb_mul_ok(size_t a, size_t b, size_t *out)
+{
+    if (a != 0u && b > SIZE_MAX / a) return false;
+    if (out) *out = a * b;
+    return true;
+}
+
+/* Finite cap derived from eps (never a baked-in manifold constant). */
+static double absorb_scale_cap(double eps)
+{
+    double cap = (eps > 0.0) ? (1.0 / eps) : 0.0;
+    if (!isfinite(cap) || cap <= 0.0) {
+        cap = (eps > 0.0) ? (1.0 / sqrt(eps)) : 1.0;
+    }
+    if (!isfinite(cap) || cap <= 0.0) cap = 1.0;
+    return cap;
+}
+
+static double absorb_scaled_clamp(double value, double scale, double cap)
+{
+    double z = value * scale;
+    if (z > cap) return cap;
+    if (z < -cap) return -cap;
+    return z;
+}
+
+static double absorb_kl_clamp(double kl, double eps)
+{
+    double cap = absorb_scale_cap(eps);
+    if (!isfinite(kl)) return cap;
+    if (kl < 0.0) return 0.0;
+    if (kl > cap) return cap;
+    return kl;
 }
 
 static double vec_sqnorm(const double *x, uint32_t dim)
@@ -323,7 +363,9 @@ int wubu_absorb_frechet_mean(const double *pts, size_t n, uint32_t dim,
     if (!pts || !mean_out || n == 0u || dim == 0u ||
         !(c > 0.0) || !(eps > 0.0) || !(eps < 1.0) || max_iter == 0u)
         return -1;
-    if (!arr_finite(pts, n * (size_t)dim)) return -1;
+    size_t nd = 0u;
+    if (!absorb_mul_ok(n, (size_t)dim, &nd)) return -1;
+    if (!arr_finite(pts, nd)) return -1;
 
     double *m   = (double *)malloc((size_t)dim * sizeof(double));
     double *acc = (double *)malloc((size_t)dim * sizeof(double));
@@ -615,7 +657,8 @@ int wubu_absorb_align(const WuBuAbsorbAlignCfg *cfg,
 {
     if (!align_cfg_valid(cfg) || !teacher || !student ||
         n == 0u || dim == 0u) return -1;
-    size_t nd = n * (size_t)dim;
+    size_t nd = 0u;
+    if (!absorb_mul_ok(n, (size_t)dim, &nd)) return -1;
     if (!arr_finite(teacher, nd) || !arr_finite(student, nd)) return -1;
 
     double eps = cfg->eps;
@@ -841,7 +884,8 @@ int wubu_absorb_apply(const WuBuAbsorbAlignCfg *cfg,
 {
     if (!align_cfg_valid(cfg) || !teacher || !r_mat || !aligned_ball_out ||
         n == 0u || dim == 0u || !isfinite(scale)) return -1;
-    size_t nd = n * (size_t)dim;
+    size_t nd = 0u;
+    if (!absorb_mul_ok(n, (size_t)dim, &nd)) return -1;
     if (!arr_finite(teacher, nd)) return -1;
 
     double eps = cfg->eps;
@@ -893,7 +937,10 @@ double wubu_absorb_cka(size_t n,
 {
     if (!x || !y || n < 2u || dx == 0u || dy == 0u || !(eps > 0.0))
         return -1.0;
-    if (!arr_finite(x, n * (size_t)dx) || !arr_finite(y, n * (size_t)dy))
+    size_t nx = 0u, ny = 0u;
+    if (!absorb_mul_ok(n, (size_t)dx, &nx) ||
+        !absorb_mul_ok(n, (size_t)dy, &ny)) return -1.0;
+    if (!arr_finite(x, nx) || !arr_finite(y, ny))
         return -1.0;
     if (geodesic_gram && !(sigma > 0.0)) return -1.0;
 
@@ -1143,11 +1190,20 @@ double wubu_absorb_distill_grad(const WuBuAbsorbDistillCfg *cfg,
     double invT = 1.0 / T;
     double eps = cfg->eps;
     double invN = 1.0 / (double)n;
+    double cap = absorb_scale_cap(eps);
 
+    size_t n_ball = 0u, n_log = 0u;
     bool need_repr = (cfg->alpha_repr > 0.0 && student_ball && dim > 0u);
     bool need_kl = (cfg->alpha_kl > 0.0 && student_logits && vocab > 0u);
-    if (need_repr && !arr_finite(student_ball, n * (size_t)dim)) return -1.0;
-    if (need_kl && !arr_finite(student_logits, n * (size_t)vocab)) return -1.0;
+    if (need_repr) {
+        if (!absorb_mul_ok(n, (size_t)dim, &n_ball)) return -1.0;
+        if (!arr_finite(student_ball, n_ball)) return -1.0;
+    }
+    if (need_kl) {
+        if (!absorb_mul_ok(n, (size_t)vocab, &n_log)) return -1.0;
+        if (!arr_finite(student_logits, n_log)) return -1.0;
+    }
+    if (teacher_weights && !arr_finite(teacher_weights, n_teachers)) return -1.0;
 
     double ct = (cfg->teacher_curvature > 0.0) ? cfg->teacher_curvature : c;
     bool relift = fabs(ct - c) > eps;
@@ -1234,14 +1290,15 @@ double wubu_absorb_distill_grad(const WuBuAbsorbDistillCfg *cfg,
         }
         for (size_t i = 0u; i < n; i++) {
             const double *zs = student_logits + i * vocab;
-            double max_s = zs[0] * invT;
+            double max_s = absorb_scaled_clamp(zs[0], invT, cap);
             for (uint32_t j = 1u; j < vocab; j++) {
-                double val = zs[j] * invT;
+                double val = absorb_scaled_clamp(zs[j], invT, cap);
                 if (val > max_s) max_s = val;
             }
             double sum_s = 0.0;
             for (uint32_t j = 0u; j < vocab; j++) {
-                qs[j] = exp(zs[j] * invT - max_s);
+                double val = absorb_scaled_clamp(zs[j], invT, cap);
+                qs[j] = exp(val - max_s);
                 sum_s += qs[j];
             }
             double log_zs = log(sum_s + eps);
@@ -1249,15 +1306,21 @@ double wubu_absorb_distill_grad(const WuBuAbsorbDistillCfg *cfg,
 
             for (size_t k = 0u; k < n_teachers; k++) {
                 if (!teachers[k].logits || !(tw[k] > 0.0)) continue;
+                if (!arr_finite(teachers[k].logits, n_log)) {
+                    free(qs); free(pt); free(tw); free(grad_tmp);
+                    free(vtmp); free(lift);
+                    return -1.0;
+                }
                 const double *zt = teachers[k].logits + i * vocab;
-                double max_t = zt[0] * invT;
+                double max_t = absorb_scaled_clamp(zt[0], invT, cap);
                 for (uint32_t j = 1u; j < vocab; j++) {
-                    double val = zt[j] * invT;
+                    double val = absorb_scaled_clamp(zt[j], invT, cap);
                     if (val > max_t) max_t = val;
                 }
                 double sum_t = 0.0;
                 for (uint32_t j = 0u; j < vocab; j++) {
-                    pt[j] = exp(zt[j] * invT - max_t);
+                    double val = absorb_scaled_clamp(zt[j], invT, cap);
+                    pt[j] = exp(val - max_t);
                     sum_t += pt[j];
                 }
                 double log_zt = log(sum_t + eps);
@@ -1266,12 +1329,14 @@ double wubu_absorb_distill_grad(const WuBuAbsorbDistillCfg *cfg,
                     double pj = pt[j] / (sum_t + eps);
                     pt[j] = pj;
                     if (pj > 0.0) {
-                        double log_p = zt[j] * invT - max_t - log_zt;
-                        double log_q = zs[j] * invT - max_s - log_zs;
+                        double z_t = absorb_scaled_clamp(zt[j], invT, cap);
+                        double z_s = absorb_scaled_clamp(zs[j], invT, cap);
+                        double log_p = z_t - max_t - log_zt;
+                        double log_q = z_s - max_s - log_zs;
                         kl += pj * (log_p - log_q);
                     }
                 }
-                if (kl < 0.0) kl = 0.0;
+                kl = absorb_kl_clamp(kl, eps);
                 double coeff = cfg->alpha_kl * invN * tw[k];
                 loss_kl += coeff * T * T * kl;
                 if (grad_logits) {
@@ -1348,14 +1413,23 @@ double wubu_absorb_infonce_grad(const WuBuAbsorbContrastCfg *cfg,
         !(cfg->temperature > 0.0) || !(cfg->eps > 0.0))
         return -1.0;
     if (n_neg > 0u && !negative_ball) return -1.0;
-    if (!arr_finite(student_ball, n * (size_t)dim) ||
-        !arr_finite(positive_ball, n * (size_t)dim)) return -1.0;
-    if (n_neg > 0u && !arr_finite(negative_ball, n * n_neg * (size_t)dim))
+    size_t n_row = 0u, n_neg_all = 0u;
+    if (!absorb_mul_ok(n, (size_t)dim, &n_row)) return -1.0;
+    if (n_neg > 0u) {
+        size_t n_neg_rows = 0u;
+        if (!absorb_mul_ok(n, n_neg, &n_neg_rows) ||
+            !absorb_mul_ok(n_neg_rows, (size_t)dim, &n_neg_all)) return -1.0;
+    }
+    if (!arr_finite(student_ball, n_row) ||
+        !arr_finite(positive_ball, n_row)) return -1.0;
+    if (n_neg > 0u && !arr_finite(negative_ball, n_neg_all))
         return -1.0;
 
     double T = cfg->temperature;
     double eps = cfg->eps;
+    double invT = 1.0 / T;
     double invN = 1.0 / (double)n;
+    double cap = absorb_scale_cap(eps);
 
     if (grad_student) memset(grad_student, 0, n * (size_t)dim * sizeof(double));
 
@@ -1373,21 +1447,22 @@ double wubu_absorb_infonce_grad(const WuBuAbsorbContrastCfg *cfg,
         double dpos = dist_grad_raw(s, positive_ball + i * dim, dim,
                                     curvature, eps, gp);
         if (!(dpos >= 0.0)) { free(gp); free(nd); free(ngrads); return -1.0; }
-        double lp = -dpos / T;
+        double lp = -absorb_scaled_clamp(dpos, invT, cap);
         double mx = lp;
         for (size_t j = 0u; j < n_neg; j++) {
             const double *neg = negative_ball + (i * n_neg + j) * dim;
             double *gn = ngrads + j * (size_t)dim;
             double dn = dist_grad_raw(s, neg, dim, curvature, eps, gn);
             if (!(dn >= 0.0)) { free(gp); free(nd); free(ngrads); return -1.0; }
-            nd[j] = dn;
-            double ln = -dn / T;
+            double sd = absorb_scaled_clamp(dn, invT, cap);
+            nd[j] = sd;
+            double ln = -sd;
             if (ln > mx) mx = ln;
         }
         double zp = exp(lp - mx);
         double zsum = zp;
         for (size_t j = 0u; j < n_neg; j++) {
-            zsum += exp(-nd[j] / T - mx);
+            zsum += exp(-nd[j] - mx);
         }
         double ppos = zp / zsum;
         total += (mx - lp) + log(zsum);
@@ -1400,7 +1475,7 @@ double wubu_absorb_infonce_grad(const WuBuAbsorbContrastCfg *cfg,
 
         for (size_t j = 0u; j < n_neg; j++) {
             if (g) {
-                double pneg = exp(-nd[j] / T - mx) / zsum;
+                double pneg = exp(-nd[j] - mx) / zsum;
                 double gneg = -invN * pneg / T;
                 const double *gn = ngrads + j * (size_t)dim;
                 for (uint32_t k = 0u; k < dim; k++) g[k] += gneg * gn[k];
@@ -1426,8 +1501,10 @@ double wubu_absorb_relational_grad(size_t n, uint32_t dim, double curvature,
     if (!student_ball || !teacher_ball ||
         n == 0u || dim == 0u || !(curvature > 0.0) || !(eps > 0.0))
         return -1.0;
-    if (!arr_finite(student_ball, n * (size_t)dim) ||
-        !arr_finite(teacher_ball, n * (size_t)dim)) return -1.0;
+    size_t n_row = 0u;
+    if (!absorb_mul_ok(n, (size_t)dim, &n_row)) return -1.0;
+    if (!arr_finite(student_ball, n_row) ||
+        !arr_finite(teacher_ball, n_row)) return -1.0;
 
     if (grad_student) memset(grad_student, 0, n * (size_t)dim * sizeof(double));
     if (n < 2u) {
@@ -1440,6 +1517,7 @@ double wubu_absorb_relational_grad(size_t n, uint32_t dim, double curvature,
 
     size_t npairs = n * (n - 1u) / 2u;
     double denom = (double)(n * (n - 1u));
+    double cap = absorb_scale_cap(eps);
     double sum_sq = 0.0;
     double sum_teacher_sq = 0.0;
     for (size_t i = 0u; i < n; i++) {
@@ -1451,7 +1529,7 @@ double wubu_absorb_relational_grad(size_t n, uint32_t dim, double curvature,
             double dt = dist_raw(teacher_ball + i * dim,
                                  teacher_ball + j * dim, dim, curvature, eps);
             if (!(dt >= 0.0)) { free(g); return -1.0; }
-            double r = ds - dt;
+            double r = absorb_scaled_clamp(ds - dt, 1.0, cap);
             sum_sq += r * r;
             sum_teacher_sq += dt * dt;
             double coeff = 2.0 * r / denom;
@@ -1547,8 +1625,9 @@ double wubu_absorb_anchor_loss(const double *student, const double *anchors,
 {
     if (!student || !anchors || n_anchors == 0u || dim == 0u ||
         !(c > 0.0) || !(eps > 0.0)) return -1.0;
-    if (!arr_finite(student, n_anchors * (size_t)dim) ||
-        !arr_finite(anchors, n_anchors * (size_t)dim)) return -1.0;
+    size_t nd = 0u;
+    if (!absorb_mul_ok(n_anchors, (size_t)dim, &nd)) return -1.0;
+    if (!arr_finite(student, nd) || !arr_finite(anchors, nd)) return -1.0;
     if (replay_weights && !arr_finite(replay_weights, n_anchors)) return -1.0;
 
     size_t shift = (size_t)(step % (uint64_t)n_anchors);
@@ -1557,7 +1636,9 @@ double wubu_absorb_anchor_loss(const double *student, const double *anchors,
     for (size_t i = 0u; i < n_anchors; i++) {
         double w = 1.0;
         if (replay_weights) {
-            w = replay_weights[(i + shift) % n_anchors];
+            size_t idx = (i >= n_anchors - shift) ? (i - (n_anchors - shift))
+                                                  : (i + shift);
+            w = replay_weights[idx];
             if (!(w > 0.0)) continue;
         }
         double d = dist_raw(student + i * dim, anchors + i * dim, dim, c, eps);
@@ -1579,7 +1660,8 @@ int wubu_absorb_graft_init(WuBuAbsorbGraftState *st,
         n_anchors == 0u || dim == 0u) return -1;
 
     memset(st, 0, sizeof(*st));
-    size_t nd = n_anchors * (size_t)dim;
+    size_t nd = 0u;
+    if (!absorb_mul_ok(n_anchors, (size_t)dim, &nd) || nd == 0u) return -1;
     st->anchors = (double *)malloc(nd * sizeof(double));
     st->student = (double *)malloc(nd * sizeof(double));
     st->replay_weights = (double *)calloc(n_anchors, sizeof(double));
@@ -1657,11 +1739,14 @@ int wubu_absorb_graft_step(WuBuAbsorbGraftState *st,
     if (!st || !cfg || !new_targets || !graft_cfg_valid(cfg) ||
         !st->anchors || !st->student || st->n_anchors == 0u ||
         st->dim == 0u || n_new == 0u) return -1;
-    if (!arr_finite(new_targets, n_new * (size_t)st->dim)) return -1;
+    size_t nd = 0u, n_new_el = 0u;
+    if (!absorb_mul_ok(st->n_anchors, (size_t)st->dim, &nd) ||
+        !absorb_mul_ok(n_new, (size_t)st->dim, &n_new_el)) return -1;
+    if (st->step == SIZE_MAX) return -1;
+    if (!arr_finite(new_targets, n_new_el)) return -1;
 
     size_t n_anchors = st->n_anchors;
     uint32_t dim = st->dim;
-    size_t nd = n_anchors * (size_t)dim;
     size_t step_next = st->step + 1u;
 
     double curv = st->curvature;
@@ -1760,8 +1845,1719 @@ int wubu_absorb_graft_step(WuBuAbsorbGraftState *st,
 }
 
 /* ------------------------------------------------------------------------- *
+ * Unified loss composer: temperature annealing, batched normalization,
+ * deterministic parallel accumulation, shared-scratch group rollout,
+ * reward guardrails and EMA-anchored graft rollback.
+ * ------------------------------------------------------------------------- */
+
+typedef enum {
+    WUBU_ABSORB_OK = 0,
+    WUBU_ABSORB_ERR_ARG = -1,
+    WUBU_ABSORB_ERR_EMPTY = -2,
+    WUBU_ABSORB_ERR_SHAPE = -3,
+    WUBU_ABSORB_ERR_NONFINITE = -4,
+    WUBU_ABSORB_ERR_RANGE = -5,
+    WUBU_ABSORB_ERR_NOMEM = -6
+} WuBuAbsorbStatus;
+
+static int absorb_anneal_temperature(double t_start, double t_end,
+                                     size_t step, size_t total_steps,
+                                     double *out)
+{
+    if (!out || !(t_start > 0.0) || !(t_end > 0.0)) return WUBU_ABSORB_ERR_ARG;
+    double frac = 1.0;
+    if (total_steps > 0u && step < total_steps) {
+        frac = (double)step / (double)total_steps;
+    }
+    double t = exp(log(t_start) + (log(t_end) - log(t_start)) * frac);
+    if (!isfinite(t) || t <= 0.0) return WUBU_ABSORB_ERR_RANGE;
+    *out = t;
+    return WUBU_ABSORB_OK;
+}
+
+/* Finite reward clamps + epsilon floor on the group standard deviation.
+ * Zero-variance groups (including singletons) yield zero advantages. */
+static int absorb_group_advantage(const double *rewards, size_t n,
+                                  double reward_clamp, double eps,
+                                  double *adv_out,
+                                  double *mean_out, double *std_out)
+{
+    if (!adv_out || !(eps > 0.0)) return WUBU_ABSORB_ERR_ARG;
+    if (n == 0u) return WUBU_ABSORB_ERR_EMPTY;
+    double rc = (isfinite(reward_clamp) && reward_clamp > 0.0)
+        ? reward_clamp : 1.0;
+    double mean = 0.0;
+    for (size_t i = 0u; i < n; i++) {
+        double r = rewards ? rewards[i] : 0.0;
+        if (!isfinite(r)) r = (r > 0.0) ? rc : ((r < 0.0) ? -rc : 0.0);
+        if (r > rc) r = rc;
+        if (r < -rc) r = -rc;
+        adv_out[i] = r;
+        mean += r;
+    }
+    mean /= (double)n;
+    if (mean_out) *mean_out = mean;
+    if (n == 1u) {
+        adv_out[0] = 0.0;
+        if (std_out) *std_out = 0.0;
+        return WUBU_ABSORB_OK;
+    }
+    double var = 0.0;
+    for (size_t i = 0u; i < n; i++) {
+        double d = adv_out[i] - mean;
+        var += d * d;
+    }
+    var /= (double)n;
+    double stdv = sqrt(var);
+    if (!isfinite(stdv)) stdv = 0.0;
+    double denom = (stdv > eps) ? stdv : eps;
+    for (size_t i = 0u; i < n; i++) adv_out[i] = (adv_out[i] - mean) / denom;
+    if (std_out) *std_out = stdv;
+    return WUBU_ABSORB_OK;
+}
+
+static double absorb_grad_norm(const double *a, size_t na,
+                               const double *b, size_t nb)
+{
+    double s = 0.0;
+    if (a) {
+        for (size_t i = 0u; i < na; i++) s += a[i] * a[i];
+    }
+    if (b) {
+        for (size_t i = 0u; i < nb; i++) s += b[i] * b[i];
+    }
+    return sqrt(s);
+}
+
+static void absorb_scale_buffers(double *a, size_t na,
+                                 double *b, size_t nb, double scale)
+{
+    if (a) {
+        for (size_t i = 0u; i < na; i++) a[i] *= scale;
+    }
+    if (b) {
+        for (size_t i = 0u; i < nb; i++) b[i] *= scale;
+    }
+}
+
+typedef struct {
+    const WuBuAbsorbDistillCfg *cfg;
+    size_t begin;
+    size_t rows;
+    uint32_t dim;
+    uint32_t vocab;
+    const double *student_ball;
+    const double *student_logits;
+    const WuBuAbsorbDistillTeacher *teachers;
+    const double *teacher_weights;
+    size_t n_teachers;
+    double *grad_ball;
+    double *grad_logits;
+    double loss;
+    double lr;
+    double lk;
+    int ok;
+} WuBuAbsorbDistillJob;
+
+static void *absorb_distill_worker(void *arg)
+{
+    WuBuAbsorbDistillJob *job = (WuBuAbsorbDistillJob *)arg;
+    job->ok = 0;
+    if (job->rows == 0u) {
+        job->loss = 0.0;
+        job->ok = 1;
+        return NULL;
+    }
+    WuBuAbsorbDistillTeacher *shard = NULL;
+    if (job->n_teachers > 0u) {
+        shard = (WuBuAbsorbDistillTeacher *)calloc(job->n_teachers,
+                                                   sizeof(*shard));
+        if (!shard) return NULL;
+        for (size_t k = 0u; k < job->n_teachers; k++) {
+            shard[k].ball_repr = job->teachers[k].ball_repr
+                ? job->teachers[k].ball_repr + job->begin * (size_t)job->dim
+                : NULL;
+            shard[k].logits = job->teachers[k].logits
+                ? job->teachers[k].logits + job->begin * (size_t)job->vocab
+                : NULL;
+        }
+    }
+    const double *sb = job->student_ball
+        ? job->student_ball + job->begin * (size_t)job->dim : NULL;
+    const double *sl = job->student_logits
+        ? job->student_logits + job->begin * (size_t)job->vocab : NULL;
+    double loss = wubu_absorb_distill_grad(job->cfg, job->rows, job->dim,
+                                           job->vocab, sb, sl, shard,
+                                           job->teacher_weights,
+                                           job->n_teachers, job->grad_ball,
+                                           job->grad_logits, &job->lr,
+                                           &job->lk);
+    free(shard);
+    if (!(loss >= 0.0) || !isfinite(loss)) return NULL;
+    job->loss = loss;
+    job->ok = 1;
+    return NULL;
+}
+
+/* Parallel gradient accumulation with deterministic shard reduction order.
+ * Each shard is a batch-mean gradient; the parent combines them in ascending
+ * shard order weighted by shard size, which matches the sequential batch
+ * mean independent of scheduling. */
+static int wubu_absorb_parallel_distill(const WuBuAbsorbDistillCfg *cfg,
+                                        size_t n, uint32_t dim, uint32_t vocab,
+                                        const double *student_ball,
+                                        const double *student_logits,
+                                        const WuBuAbsorbDistillTeacher *teachers,
+                                        const double *teacher_weights,
+                                        size_t n_teachers,
+                                        size_t n_workers,
+                                        double *grad_ball,
+                                        double *grad_logits,
+                                        double *loss_out,
+                                        double *lr_out,
+                                        double *lk_out)
+{
+    if (!cfg || !teachers || n == 0u || n_teachers == 0u)
+        return WUBU_ABSORB_ERR_ARG;
+    size_t n_ball = 0u, n_log = 0u;
+    bool need_ball = (student_ball != NULL && dim > 0u);
+    bool need_log = (student_logits != NULL && vocab > 0u);
+    if (need_ball && !absorb_mul_ok(n, (size_t)dim, &n_ball))
+        return WUBU_ABSORB_ERR_SHAPE;
+    if (need_log && !absorb_mul_ok(n, (size_t)vocab, &n_log))
+        return WUBU_ABSORB_ERR_SHAPE;
+
+    if (n_workers <= 1u || n == 1u) {
+        double lr = 0.0, lk = 0.0;
+        double loss = wubu_absorb_distill_grad(cfg, n, dim, vocab,
+                                               student_ball, student_logits,
+                                               teachers, teacher_weights,
+                                               n_teachers, grad_ball,
+                                               grad_logits, &lr, &lk);
+        if (!(loss >= 0.0) || !isfinite(loss)) return WUBU_ABSORB_ERR_NONFINITE;
+        if (loss_out) *loss_out = loss;
+        if (lr_out) *lr_out = lr;
+        if (lk_out) *lk_out = lk;
+        return WUBU_ABSORB_OK;
+    }
+    if (n_workers > 4u) n_workers = 4u;
+    if (n_workers > n) n_workers = n;
+    size_t n_shards = n_workers;
+
+    WuBuAbsorbDistillJob *jobs =
+        (WuBuAbsorbDistillJob *)calloc(n_shards, sizeof(*jobs));
+    pthread_t *tids = (pthread_t *)calloc(n_shards, sizeof(*tids));
+    uint8_t *spawned = (uint8_t *)calloc(n_shards, 1u);
+    if (!jobs || !tids || !spawned) {
+        free(jobs); free(tids); free(spawned);
+        return WUBU_ABSORB_ERR_NOMEM;
+    }
+    int status = WUBU_ABSORB_OK;
+    for (size_t s = 0u; s < n_shards && status == WUBU_ABSORB_OK; s++) {
+        size_t begin = (n * s) / n_shards;
+        size_t end = (n * (s + 1u)) / n_shards;
+        size_t rows = end - begin;
+        jobs[s].cfg = cfg;
+        jobs[s].begin = begin;
+        jobs[s].rows = rows;
+        jobs[s].dim = dim;
+        jobs[s].vocab = vocab;
+        jobs[s].student_ball = student_ball;
+        jobs[s].student_logits = student_logits;
+        jobs[s].teachers = teachers;
+        jobs[s].teacher_weights = teacher_weights;
+        jobs[s].n_teachers = n_teachers;
+        jobs[s].grad_ball = NULL;
+        jobs[s].grad_logits = NULL;
+        if (grad_ball) {
+            size_t cnt = 0u;
+            if (!absorb_mul_ok(rows, (size_t)dim, &cnt) || cnt == 0u) {
+                status = WUBU_ABSORB_ERR_SHAPE;
+                break;
+            }
+            jobs[s].grad_ball = (double *)calloc(cnt, sizeof(double));
+            if (!jobs[s].grad_ball) status = WUBU_ABSORB_ERR_NOMEM;
+        }
+        if (status == WUBU_ABSORB_OK && grad_logits) {
+            size_t cnt = 0u;
+            if (!absorb_mul_ok(rows, (size_t)vocab, &cnt) || cnt == 0u) {
+                status = WUBU_ABSORB_ERR_SHAPE;
+                break;
+            }
+            jobs[s].grad_logits = (double *)calloc(cnt, sizeof(double));
+            if (!jobs[s].grad_logits) status = WUBU_ABSORB_ERR_NOMEM;
+        }
+    }
+
+    if (status == WUBU_ABSORB_OK) {
+        for (size_t s = 0u; s < n_shards; s++) {
+            if (pthread_create(&tids[s], NULL, absorb_distill_worker,
+                               &jobs[s]) == 0) {
+                spawned[s] = 1u;
+            } else {
+                absorb_distill_worker(&jobs[s]);
+            }
+        }
+        for (size_t s = 0u; s < n_shards; s++) {
+            if (spawned[s]) (void)pthread_join(tids[s], NULL);
+        }
+        for (size_t s = 0u; s < n_shards; s++) {
+            if (!jobs[s].ok) status = WUBU_ABSORB_ERR_NONFINITE;
+        }
+    }
+
+    if (status == WUBU_ABSORB_OK) {
+        if (grad_ball && n_ball > 0u) memset(grad_ball, 0, n_ball * sizeof(double));
+        if (grad_logits && n_log > 0u) memset(grad_logits, 0, n_log * sizeof(double));
+        double total = 0.0, total_lr = 0.0, total_lk = 0.0;
+        for (size_t s = 0u; s < n_shards; s++) {
+            double w = (double)jobs[s].rows / (double)n;
+            total += w * jobs[s].loss;
+            total_lr += w * jobs[s].lr;
+            total_lk += w * jobs[s].lk;
+            if (grad_ball) {
+                size_t cnt = jobs[s].rows * (size_t)dim;
+                size_t off = jobs[s].begin * (size_t)dim;
+                for (size_t i = 0u; i < cnt; i++) {
+                    grad_ball[off + i] += w * jobs[s].grad_ball[i];
+                }
+            }
+            if (grad_logits) {
+                size_t cnt = jobs[s].rows * (size_t)vocab;
+                size_t off = jobs[s].begin * (size_t)vocab;
+                for (size_t i = 0u; i < cnt; i++) {
+                    grad_logits[off + i] += w * jobs[s].grad_logits[i];
+                }
+            }
+        }
+        if (!isfinite(total) || total < 0.0) status = WUBU_ABSORB_ERR_NONFINITE;
+        if (status == WUBU_ABSORB_OK) {
+            if (loss_out) *loss_out = total;
+            if (lr_out) *lr_out = total_lr;
+            if (lk_out) *lk_out = total_lk;
+        }
+    }
+
+    for (size_t s = 0u; s < n_shards; s++) {
+        free(jobs[s].grad_ball);
+        free(jobs[s].grad_logits);
+    }
+    free(jobs);
+    free(tids);
+    free(spawned);
+    return status;
+}
+
+typedef struct {
+    double *row_ball;
+    double *row_logits;
+    size_t ball_cap;
+    size_t logit_cap;
+} WuBuAbsorbRowScratch;
+
+static int absorb_row_scratch_reserve(WuBuAbsorbRowScratch *sc,
+                                      uint32_t dim, uint32_t vocab)
+{
+    if (!sc) return WUBU_ABSORB_ERR_ARG;
+    if ((size_t)dim > sc->ball_cap) {
+        double *nb = (double *)malloc((size_t)dim * sizeof(double));
+        if (!nb) return WUBU_ABSORB_ERR_NOMEM;
+        free(sc->row_ball);
+        sc->row_ball = nb;
+        sc->ball_cap = (size_t)dim;
+    }
+    if ((size_t)vocab > sc->logit_cap) {
+        double *nl = (double *)malloc((size_t)vocab * sizeof(double));
+        if (!nl) return WUBU_ABSORB_ERR_NOMEM;
+        free(sc->row_logits);
+        sc->row_logits = nl;
+        sc->logit_cap = (size_t)vocab;
+    }
+    return WUBU_ABSORB_OK;
+}
+
+static void absorb_row_scratch_free(WuBuAbsorbRowScratch *sc)
+{
+    if (!sc) return;
+    free(sc->row_ball);
+    free(sc->row_logits);
+    memset(sc, 0, sizeof(*sc));
+}
+
+/* Group distillation with shared prompt state: one bounded row scratch is
+ * reused for every group member and responses are staged one at a time. */
+static int wubu_absorb_group_distill(const WuBuAbsorbDistillCfg *cfg,
+                                     size_t n, uint32_t dim, uint32_t vocab,
+                                     const double *student_ball,
+                                     const double *student_logits,
+                                     const WuBuAbsorbDistillTeacher *teachers,
+                                     const double *teacher_weights,
+                                     size_t n_teachers,
+                                     WuBuAbsorbRowScratch *scratch,
+                                     double *grad_ball,
+                                     double *grad_logits,
+                                     double *loss_out)
+{
+    if (!cfg || !teachers || !scratch || n == 0u || n_teachers == 0u)
+        return WUBU_ABSORB_ERR_ARG;
+    int rc = absorb_row_scratch_reserve(scratch, dim, vocab);
+    if (rc != WUBU_ABSORB_OK) return rc;
+
+    WuBuAbsorbDistillTeacher *row_t =
+        (WuBuAbsorbDistillTeacher *)calloc(n_teachers, sizeof(*row_t));
+    if (!row_t) return WUBU_ABSORB_ERR_NOMEM;
+
+    size_t n_ball = 0u, n_log = 0u;
+    if (student_ball && !absorb_mul_ok(n, (size_t)dim, &n_ball)) {
+        free(row_t);
+        return WUBU_ABSORB_ERR_SHAPE;
+    }
+    if (student_logits && !absorb_mul_ok(n, (size_t)vocab, &n_log)) {
+        free(row_t);
+        return WUBU_ABSORB_ERR_SHAPE;
+    }
+    if (grad_ball) memset(grad_ball, 0, n_ball * sizeof(double));
+    if (grad_logits) memset(grad_logits, 0, n_log * sizeof(double));
+
+    double total = 0.0;
+    for (size_t i = 0u; i < n; i++) {
+        const double *sb = NULL;
+        const double *sl = NULL;
+        if (student_ball) {
+            memcpy(scratch->row_ball, student_ball + i * dim,
+                   (size_t)dim * sizeof(double));
+            sb = scratch->row_ball;
+        }
+        if (student_logits) {
+            memcpy(scratch->row_logits, student_logits + i * vocab,
+                   (size_t)vocab * sizeof(double));
+            sl = scratch->row_logits;
+        }
+        for (size_t k = 0u; k < n_teachers; k++) {
+            row_t[k].ball_repr = teachers[k].ball_repr
+                ? teachers[k].ball_repr + i * dim : NULL;
+            row_t[k].logits = teachers[k].logits
+                ? teachers[k].logits + i * vocab : NULL;
+        }
+        double loss = wubu_absorb_distill_grad(cfg, 1u, dim, vocab, sb, sl,
+                                               row_t, teacher_weights,
+                                               n_teachers,
+                                               grad_ball ? grad_ball + i * dim : NULL,
+                                               grad_logits ? grad_logits + i * vocab : NULL,
+                                               NULL, NULL);
+        if (!(loss >= 0.0) || !isfinite(loss)) {
+            free(row_t);
+            return WUBU_ABSORB_ERR_NONFINITE;
+        }
+        total += loss;
+    }
+    free(row_t);
+    double inv_n = 1.0 / (double)n;
+    for (size_t i = 0u; i < n_ball; i++) {
+        if (grad_ball) grad_ball[i] *= inv_n;
+    }
+    for (size_t i = 0u; i < n_log; i++) {
+        if (grad_logits) grad_logits[i] *= inv_n;
+    }
+    if (loss_out) *loss_out = total * inv_n;
+    return WUBU_ABSORB_OK;
+}
+
+typedef struct {
+    double curvature;
+    double teacher_curvature;
+    double temperature_start;
+    double temperature_end;
+    size_t total_steps;
+    size_t step;
+    double alpha_distill;
+    double alpha_infonce;
+    double alpha_relational;
+    double grad_clip_norm;
+    double reward_clamp;
+    double group_eps;
+    double max_norm_ratio;
+    double eps;
+    size_t n_workers;
+} WuBuAbsorbComposeCfg;
+
+typedef struct {
+    int status;
+    double temperature;
+    double loss_distill;
+    double loss_infonce;
+    double loss_relational;
+    double loss_total;
+    double grad_norm;
+    double kl;
+    double reward_mean;
+    double reward_std;
+} WuBuAbsorbComposeReport;
+
+static int wubu_absorb_compose(const WuBuAbsorbComposeCfg *cfg,
+                               size_t n, uint32_t dim, uint32_t vocab,
+                               size_t n_neg,
+                               const double *student_ball,
+                               const double *student_logits,
+                               const WuBuAbsorbDistillTeacher *teachers,
+                               const double *teacher_weights,
+                               size_t n_teachers,
+                               const double *positive_ball,
+                               const double *negative_ball,
+                               const double *teacher_ball,
+                               const double *rewards,
+                               double *grad_ball,
+                               double *grad_logits,
+                               WuBuAbsorbComposeReport *report_out)
+{
+    WuBuAbsorbComposeReport rep;
+    memset(&rep, 0, sizeof(rep));
+    rep.status = WUBU_ABSORB_ERR_ARG;
+    if (report_out) *report_out = rep;
+
+    if (!cfg || n == 0u || dim == 0u || !(cfg->curvature > 0.0) ||
+        !(cfg->eps > 0.0) || cfg->alpha_distill < 0.0 ||
+        cfg->alpha_infonce < 0.0 || cfg->alpha_relational < 0.0)
+        return WUBU_ABSORB_ERR_ARG;
+    double alpha_sum = cfg->alpha_distill + cfg->alpha_infonce +
+                       cfg->alpha_relational;
+    if (!(alpha_sum > 0.0)) return WUBU_ABSORB_ERR_ARG;
+
+    size_t n_ball = 0u, n_log = 0u;
+    if (!absorb_mul_ok(n, (size_t)dim, &n_ball)) return WUBU_ABSORB_ERR_SHAPE;
+    if (vocab > 0u && !absorb_mul_ok(n, (size_t)vocab, &n_log))
+        return WUBU_ABSORB_ERR_SHAPE;
+
+    double temp = cfg->temperature_start;
+    int rc = absorb_anneal_temperature(cfg->temperature_start,
+                                       cfg->temperature_end, cfg->step,
+                                       cfg->total_steps, &temp);
+    if (rc != WUBU_ABSORB_OK) return rc;
+    rep.temperature = temp;
+
+    if (cfg->alpha_distill > 0.0) {
+        if (!teachers || n_teachers == 0u) return WUBU_ABSORB_ERR_ARG;
+        bool relift = (cfg->teacher_curvature > 0.0 &&
+                       fabs(cfg->teacher_curvature - cfg->curvature) > cfg->eps);
+        if (relift && (!(cfg->max_norm_ratio > 0.0) ||
+                       !(cfg->max_norm_ratio < 1.0)))
+            return WUBU_ABSORB_ERR_RANGE;
+        WuBuAbsorbDistillCfg dcfg;
+        wubu_absorb_distill_default_cfg(&dcfg);
+        dcfg.curvature = cfg->curvature;
+        dcfg.teacher_curvature = cfg->teacher_curvature;
+        dcfg.temperature = temp;
+        dcfg.alpha_repr = (student_ball && dim > 0u) ? 1.0 : 0.0;
+        dcfg.alpha_kl = (student_logits && vocab > 0u) ? 1.0 : 0.0;
+        dcfg.grad_clip_norm = 0.0;
+        dcfg.max_norm_ratio = cfg->max_norm_ratio;
+        dcfg.eps = cfg->eps;
+        double lr = 0.0, lk = 0.0;
+        rc = wubu_absorb_parallel_distill(&dcfg, n, dim, vocab,
+                                          student_ball, student_logits,
+                                          teachers, teacher_weights,
+                                          n_teachers, cfg->n_workers,
+                                          grad_ball, grad_logits,
+                                          NULL, &lr, &lk);
+        if (rc != WUBU_ABSORB_OK) return rc;
+        rep.loss_distill = lr + lk;
+        rep.kl = lk;
+    }
+
+    double *tmp_grad = NULL;
+    if (cfg->alpha_infonce > 0.0) {
+        if (!student_ball || !positive_ball) return WUBU_ABSORB_ERR_ARG;
+        WuBuAbsorbContrastCfg ccfg;
+        wubu_absorb_contrast_default_cfg(&ccfg);
+        ccfg.temperature = temp;
+        ccfg.eps = cfg->eps;
+        if (grad_ball) {
+            tmp_grad = (double *)calloc(n_ball, sizeof(double));
+            if (!tmp_grad) return WUBU_ABSORB_ERR_NOMEM;
+        }
+        double li = wubu_absorb_infonce_grad(&ccfg, n, dim, cfg->curvature,
+                                             student_ball, positive_ball,
+                                             negative_ball, n_neg, tmp_grad);
+        if (!(li >= 0.0) || !isfinite(li)) {
+            free(tmp_grad);
+            return WUBU_ABSORB_ERR_NONFINITE;
+        }
+        rep.loss_infonce = li;
+        if (grad_ball && tmp_grad) {
+            for (size_t i = 0u; i < n_ball; i++) grad_ball[i] += tmp_grad[i];
+        }
+        free(tmp_grad);
+        tmp_grad = NULL;
+    }
+
+    if (cfg->alpha_relational > 0.0) {
+        if (!student_ball || !teacher_ball) return WUBU_ABSORB_ERR_ARG;
+        double stress = 0.0;
+        if (grad_ball) {
+            tmp_grad = (double *)calloc(n_ball, sizeof(double));
+            if (!tmp_grad) return WUBU_ABSORB_ERR_NOMEM;
+        }
+        double lrel = wubu_absorb_relational_grad(n, dim, cfg->curvature,
+                                                  cfg->eps, student_ball,
+                                                  teacher_ball, tmp_grad,
+                                                  &stress);
+        if (!(lrel >= 0.0) || !isfinite(lrel)) {
+            free(tmp_grad);
+            return WUBU_ABSORB_ERR_NONFINITE;
+        }
+        rep.loss_relational = lrel;
+        if (grad_ball && tmp_grad) {
+            for (size_t i = 0u; i < n_ball; i++) grad_ball[i] += tmp_grad[i];
+        }
+        free(tmp_grad);
+        tmp_grad = NULL;
+    }
+
+    if (rewards) {
+        double *adv = (double *)malloc(n * sizeof(double));
+        if (!adv) return WUBU_ABSORB_ERR_NOMEM;
+        rc = absorb_group_advantage(rewards, n, cfg->reward_clamp,
+                                    cfg->group_eps > 0.0 ? cfg->group_eps
+                                                         : cfg->eps,
+                                    adv, &rep.reward_mean, &rep.reward_std);
+        if (rc != WUBU_ABSORB_OK) {
+            free(adv);
+            return rc;
+        }
+        if (grad_ball) {
+            for (size_t i = 0u; i < n; i++) {
+                double w = 1.0 + adv[i] / (1.0 + fabs(adv[i]));
+                for (uint32_t j = 0u; j < dim; j++) {
+                    grad_ball[i * (size_t)dim + j] *= w;
+                }
+            }
+        }
+        free(adv);
+    }
+
+    double total = (cfg->alpha_distill * rep.loss_distill +
+                    cfg->alpha_infonce * rep.loss_infonce +
+                    cfg->alpha_relational * rep.loss_relational) / alpha_sum;
+    if (!isfinite(total) || total < 0.0) return WUBU_ABSORB_ERR_NONFINITE;
+    rep.loss_total = total;
+
+    double gn = absorb_grad_norm(grad_ball, n_ball, grad_logits, n_log);
+    if (!isfinite(gn)) return WUBU_ABSORB_ERR_NONFINITE;
+    if (cfg->grad_clip_norm > 0.0 && gn > cfg->grad_clip_norm && gn > 0.0) {
+        double s = cfg->grad_clip_norm / gn;
+        absorb_scale_buffers(grad_ball, n_ball, grad_logits, n_log, s);
+        gn = absorb_grad_norm(grad_ball, n_ball, grad_logits, n_log);
+    }
+    rep.grad_norm = gn;
+    rep.status = WUBU_ABSORB_OK;
+    if (report_out) *report_out = rep;
+    return WUBU_ABSORB_OK;
+}
+
+typedef struct {
+    size_t n_anchors;
+    uint32_t dim;
+    double *frozen_anchors;
+    double *ema_anchors;
+    double *student;
+    double *replay_weights;
+    size_t step;
+    double curvature;
+    double radius_fraction;
+    double anchor_loss;
+    double best_anchor_loss;
+    double ema_decay;
+    double holdout_tol;
+    double conflict_cos;
+    size_t accepted_steps;
+    size_t rejected_steps;
+} WuBuAbsorbEmaGraft;
+
+static void wubu_absorb_ema_graft_free(WuBuAbsorbEmaGraft *st)
+{
+    if (!st) return;
+    free(st->frozen_anchors);
+    free(st->ema_anchors);
+    free(st->student);
+    free(st->replay_weights);
+    memset(st, 0, sizeof(*st));
+}
+
+static int absorb_ema_replay_weights(WuBuAbsorbEmaGraft *st,
+                                     const WuBuAbsorbGraftCfg *cfg)
+{
+    size_t n_anchors = st->n_anchors;
+    size_t *perm = (size_t *)malloc(n_anchors * sizeof(size_t));
+    if (!perm) return WUBU_ABSORB_ERR_NOMEM;
+    for (size_t i = 0u; i < n_anchors; i++) perm[i] = i;
+    uint64_t rng = cfg->seed;
+    for (size_t i = n_anchors - 1u; i > 0u; i--) {
+        size_t j = (size_t)(splitmix64(&rng) % (uint64_t)(i + 1u));
+        size_t tmp = perm[i];
+        perm[i] = perm[j];
+        perm[j] = tmp;
+    }
+    double rk = ceil(cfg->replay_fraction * (double)n_anchors);
+    size_t k = (rk < 1.0) ? 1u : (size_t)rk;
+    if (k > n_anchors) k = n_anchors;
+    for (size_t t = 0u; t < k; t++) {
+        st->replay_weights[perm[t]] = 0.5 + 0.5 * hash_unit(&rng);
+    }
+    free(perm);
+    return WUBU_ABSORB_OK;
+}
+
+static int wubu_absorb_ema_graft_init(WuBuAbsorbEmaGraft *st,
+                                      size_t n_anchors, uint32_t dim,
+                                      const double *anchors,
+                                      const double *student,
+                                      const WuBuAbsorbGraftCfg *cfg,
+                                      double ema_decay, double holdout_tol)
+{
+    if (!st || !anchors || !student || !graft_cfg_valid(cfg) ||
+        n_anchors == 0u || dim == 0u || !(ema_decay >= 0.0) ||
+        !(ema_decay < 1.0) || !(holdout_tol >= 0.0))
+        return WUBU_ABSORB_ERR_ARG;
+    memset(st, 0, sizeof(*st));
+    size_t nd = 0u;
+    if (!absorb_mul_ok(n_anchors, (size_t)dim, &nd) || nd == 0u)
+        return WUBU_ABSORB_ERR_SHAPE;
+    if (!arr_finite(anchors, nd) || !arr_finite(student, nd))
+        return WUBU_ABSORB_ERR_NONFINITE;
+
+    st->frozen_anchors = (double *)malloc(nd * sizeof(double));
+    st->ema_anchors = (double *)malloc(nd * sizeof(double));
+    st->student = (double *)malloc(nd * sizeof(double));
+    st->replay_weights = (double *)calloc(n_anchors, sizeof(double));
+    if (!st->frozen_anchors || !st->ema_anchors || !st->student ||
+        !st->replay_weights) {
+        wubu_absorb_ema_graft_free(st);
+        return WUBU_ABSORB_ERR_NOMEM;
+    }
+
+    memcpy(st->frozen_anchors, anchors, nd * sizeof(double));
+    memcpy(st->ema_anchors, anchors, nd * sizeof(double));
+    memcpy(st->student, student, nd * sizeof(double));
+    st->n_anchors = n_anchors;
+    st->dim = dim;
+    st->ema_decay = ema_decay;
+    st->holdout_tol = holdout_tol;
+    for (size_t i = 0u; i < n_anchors; i++) {
+        if (wubu_absorb_clamp(st->frozen_anchors + i * dim, dim, cfg->c_start,
+                              cfg->max_norm_ratio, cfg->eps) != 0 ||
+            wubu_absorb_clamp(st->ema_anchors + i * dim, dim, cfg->c_start,
+                              cfg->max_norm_ratio, cfg->eps) != 0 ||
+            wubu_absorb_clamp(st->student + i * dim, dim, cfg->c_start,
+                              cfg->max_norm_ratio, cfg->eps) != 0) {
+            wubu_absorb_ema_graft_free(st);
+            return WUBU_ABSORB_ERR_RANGE;
+        }
+    }
+    int rc = absorb_ema_replay_weights(st, cfg);
+    if (rc != WUBU_ABSORB_OK) {
+        wubu_absorb_ema_graft_free(st);
+        return rc;
+    }
+
+    double curv = cfg->c_start;
+    double radius = 1.0;
+    if (wubu_absorb_graft_schedule(cfg, 0u, &curv, &radius) != 0) {
+        wubu_absorb_ema_graft_free(st);
+        return WUBU_ABSORB_ERR_RANGE;
+    }
+    st->curvature = curv;
+    st->radius_fraction = radius;
+    double loss = wubu_absorb_anchor_loss(st->student, st->frozen_anchors,
+                                          st->replay_weights, n_anchors, dim,
+                                          curv, cfg->eps, 0u);
+    if (loss < 0.0) {
+        wubu_absorb_ema_graft_free(st);
+        return WUBU_ABSORB_ERR_NONFINITE;
+    }
+    st->anchor_loss = loss;
+    st->best_anchor_loss = loss;
+    return WUBU_ABSORB_OK;
+}
+
+static int wubu_absorb_ema_graft_step(WuBuAbsorbEmaGraft *st,
+                                      const WuBuAbsorbGraftCfg *cfg,
+                                      const double *new_targets, size_t n_new,
+                                      bool *accepted_out,
+                                      double *loss_before_out,
+                                      double *loss_after_out,
+                                      double *conflict_out)
+{
+    if (!st || !cfg || !new_targets || !graft_cfg_valid(cfg) ||
+        !st->frozen_anchors || !st->student || st->n_anchors == 0u ||
+        st->dim == 0u || n_new == 0u)
+        return WUBU_ABSORB_ERR_ARG;
+    size_t nd = 0u, n_new_el = 0u;
+    if (!absorb_mul_ok(st->n_anchors, (size_t)st->dim, &nd) ||
+        !absorb_mul_ok(n_new, (size_t)st->dim, &n_new_el))
+        return WUBU_ABSORB_ERR_SHAPE;
+    if (st->step == SIZE_MAX) return WUBU_ABSORB_ERR_RANGE;
+    if (!arr_finite(new_targets, n_new_el)) return WUBU_ABSORB_ERR_NONFINITE;
+
+    size_t n_anchors = st->n_anchors;
+    uint32_t dim = st->dim;
+    size_t step_next = st->step + 1u;
+
+    double curv = st->curvature;
+    double radius = st->radius_fraction;
+    if (wubu_absorb_graft_schedule(cfg, step_next, &curv, &radius) != 0)
+        return WUBU_ABSORB_ERR_RANGE;
+
+    double loss_before = wubu_absorb_anchor_loss(st->student, st->frozen_anchors,
+                                                 st->replay_weights, n_anchors,
+                                                 dim, curv, cfg->eps, step_next);
+    if (loss_before < 0.0) return WUBU_ABSORB_ERR_NONFINITE;
+
+    double *backup = (double *)malloc(nd * sizeof(double));
+    size_t *order = (size_t *)malloc(n_new * sizeof(size_t));
+    double *vtan = (double *)malloc((size_t)dim * sizeof(double));
+    double *nextp = (double *)malloc((size_t)dim * sizeof(double));
+    if (!backup || !order || !vtan || !nextp) {
+        free(backup); free(order); free(vtan); free(nextp);
+        return WUBU_ABSORB_ERR_NOMEM;
+    }
+    memcpy(backup, st->student, nd * sizeof(double));
+
+    for (size_t i = 0u; i < n_new; i++) order[i] = i;
+    uint64_t rng = cfg->seed ^ (uint64_t)step_next;
+    for (size_t i = n_new - 1u; i > 0u; i--) {
+        size_t j = (size_t)(splitmix64(&rng) % (uint64_t)(i + 1u));
+        size_t tmp = order[i];
+        order[i] = order[j];
+        order[j] = tmp;
+    }
+    double rk = ceil(radius * (double)n_new);
+    size_t k = (rk < 1.0) ? 1u : (size_t)rk;
+    if (k > n_new) k = n_new;
+
+    int rc = WUBU_ABSORB_OK;
+    for (size_t t = 0u; t < k; t++) {
+        const double *target = new_targets + order[t] * dim;
+        size_t best_a = 0u;
+        double best_d2 = HUGE_VAL;
+        for (size_t a = 0u; a < n_anchors; a++) {
+            const double *sa = st->student + a * dim;
+            double d2 = 0.0;
+            for (uint32_t j = 0u; j < dim; j++) {
+                double dj = sa[j] - target[j];
+                d2 += dj * dj;
+            }
+            if (d2 < best_d2) { best_d2 = d2; best_a = a; }
+        }
+        double *sa = st->student + best_a * dim;
+        if (ball_log_at(sa, target, dim, curv, cfg->eps, vtan) != 0) {
+            rc = WUBU_ABSORB_ERR_RANGE;
+            break;
+        }
+        for (uint32_t j = 0u; j < dim; j++) vtan[j] *= cfg->lr;
+        if (ball_exp_at(sa, vtan, dim, curv, cfg->max_norm_ratio,
+                        cfg->eps, nextp) != 0) {
+            rc = WUBU_ABSORB_ERR_RANGE;
+            break;
+        }
+        memcpy(sa, nextp, (size_t)dim * sizeof(double));
+    }
+    if (rc != WUBU_ABSORB_OK) {
+        memcpy(st->student, backup, nd * sizeof(double));
+        free(backup); free(order); free(vtan); free(nextp);
+        return rc;
+    }
+
+    double loss_after = wubu_absorb_anchor_loss(st->student, st->frozen_anchors,
+                                                st->replay_weights, n_anchors,
+                                                dim, curv, cfg->eps, step_next);
+    if (loss_after < 0.0) {
+        memcpy(st->student, backup, nd * sizeof(double));
+        free(backup); free(order); free(vtan); free(nextp);
+        return WUBU_ABSORB_ERR_NONFINITE;
+    }
+
+    /* Gradient-conflict cosine between the proposed graft delta and the
+     * frozen-anchor restoration direction. */
+    double dot = 0.0, d_norm = 0.0, a_norm = 0.0;
+    for (size_t a = 0u; a < n_anchors; a++) {
+        for (uint32_t j = 0u; j < dim; j++) {
+            size_t idx = a * (size_t)dim + (size_t)j;
+            double delta = st->student[idx] - backup[idx];
+            double dir = st->frozen_anchors[idx] - backup[idx];
+            dot += delta * dir;
+            d_norm += delta * delta;
+            a_norm += dir * dir;
+        }
+    }
+    double cden = sqrt(d_norm * a_norm);
+    double conflict = (cden > cfg->eps) ? (dot / cden) : 0.0;
+    if (!isfinite(conflict)) conflict = 0.0;
+    st->conflict_cos = conflict;
+
+    bool accepted = (loss_after <=
+                     loss_before + st->holdout_tol * (1.0 + loss_before));
+    if (accepted) {
+        st->accepted_steps++;
+        st->anchor_loss = loss_after;
+        if (loss_after < st->best_anchor_loss) st->best_anchor_loss = loss_after;
+        for (size_t a = 0u; a < n_anchors; a++) {
+            double *ema = st->ema_anchors + a * dim;
+            const double *stu = st->student + a * dim;
+            for (uint32_t j = 0u; j < dim; j++) {
+                ema[j] = st->ema_decay * ema[j] +
+                         (1.0 - st->ema_decay) * stu[j];
+            }
+            (void)wubu_absorb_clamp(ema, dim, curv, cfg->max_norm_ratio,
+                                    cfg->eps);
+        }
+    } else {
+        memcpy(st->student, backup, nd * sizeof(double));
+        st->rejected_steps++;
+        st->anchor_loss = loss_before;
+        loss_after = loss_before;
+    }
+    st->step = step_next;
+    st->curvature = curv;
+    st->radius_fraction = radius;
+
+    if (accepted_out) *accepted_out = accepted;
+    if (loss_before_out) *loss_before_out = loss_before;
+    if (loss_after_out) *loss_after_out = loss_after;
+    if (conflict_out) *conflict_out = conflict;
+
+    free(backup);
+    free(order);
+    free(vtan);
+    free(nextp);
+    return WUBU_ABSORB_OK;
+}
+
+/* ------------------------------------------------------------------------- *
  * Built-in selftest
  * ------------------------------------------------------------------------- */
+
+static double selftest_rel_err(double a, double b)
+{
+    double d = fabs(a - b);
+    double scale = 1.0 + fabs(a) + fabs(b);
+    return d / scale;
+}
+
+static int selftest_composer(void)
+{
+    const double eps = 1e-12;
+    double t = 0.0;
+    if (absorb_anneal_temperature(2.0, 0.5, 0u, 10u, &t) != WUBU_ABSORB_OK ||
+        fabs(t - 2.0) > 1e-12) return 1;
+    if (absorb_anneal_temperature(2.0, 0.5, 10u, 10u, &t) != WUBU_ABSORB_OK ||
+        fabs(t - 0.5) > 1e-12) return 2;
+    if (absorb_anneal_temperature(2.0, 0.5, 5u, 10u, &t) != WUBU_ABSORB_OK ||
+        !(t < 2.0 && t > 0.5)) return 3;
+    if (absorb_anneal_temperature(0.0, 0.5, 1u, 10u, &t) !=
+        WUBU_ABSORB_ERR_ARG) return 4;
+
+    double adv[4], mean = 0.0, stdv = 0.0;
+    double same[4] = { 1.0, 1.0, 1.0, 1.0 };
+    if (absorb_group_advantage(same, 4u, 5.0, eps, adv, &mean, &stdv) !=
+        WUBU_ABSORB_OK) return 5;
+    for (int i = 0; i < 4; i++) {
+        if (fabs(adv[i]) > 1e-15 || !isfinite(adv[i])) return 6;
+    }
+    double weird[4] = { NAN, INFINITY, -INFINITY, 3.0 };
+    if (absorb_group_advantage(weird, 4u, 5.0, eps, adv, &mean, &stdv) !=
+        WUBU_ABSORB_OK) return 7;
+    for (int i = 0; i < 4; i++) {
+        if (!isfinite(adv[i])) return 8;
+    }
+    double single[1] = { 2.0 };
+    if (absorb_group_advantage(single, 1u, 5.0, eps, adv, &mean, &stdv) !=
+        WUBU_ABSORB_OK || adv[0] != 0.0) return 9;
+    if (absorb_group_advantage(adv, 0u, 5.0, eps, adv, &mean, &stdv) !=
+        WUBU_ABSORB_ERR_EMPTY) return 10;
+
+    const size_t N = 5u;
+    const uint32_t D = 5u;
+    const uint32_t V = 7u;
+    const size_t NNE = 2u;
+    double student[N * D], teacher[N * D];
+    double s_log[N * V], t_log[N * V];
+    double pos[N * D], neg[N * NNE * D];
+    uint64_t rng = 0x12345u;
+    for (size_t i = 0u; i < N * D; i++) {
+        student[i] = 0.05 * (hash_unit(&rng) - 0.5);
+        teacher[i] = 0.05 * (hash_unit(&rng) - 0.5);
+        pos[i] = 0.04 * (hash_unit(&rng) - 0.5);
+    }
+    for (size_t i = 0u; i < N * V; i++) {
+        s_log[i] = 4.0 * (hash_unit(&rng) - 0.5);
+        t_log[i] = 4.0 * (hash_unit(&rng) - 0.5);
+    }
+    for (size_t i = 0u; i < N * NNE * D; i++) {
+        neg[i] = 0.04 * (hash_unit(&rng) - 0.5);
+    }
+    WuBuAbsorbDistillTeacher tch[1] = { { teacher, t_log } };
+
+    WuBuAbsorbComposeCfg cc;
+    memset(&cc, 0, sizeof(cc));
+    cc.curvature = 1.0;
+    cc.temperature_start = 0.8;
+    cc.temperature_end = 0.2;
+    cc.total_steps = 20u;
+    cc.step = 4u;
+    cc.alpha_distill = 1.0;
+    cc.alpha_infonce = 1.0;
+    cc.alpha_relational = 1.0;
+    cc.grad_clip_norm = 1.0;
+    cc.reward_clamp = 4.0;
+    cc.group_eps = eps;
+    cc.max_norm_ratio = 0.85;
+    cc.eps = eps;
+    cc.n_workers = 1u;
+
+    double gb[N * D], gl[N * V];
+    WuBuAbsorbComposeReport rep;
+    int rc = wubu_absorb_compose(&cc, N, D, V, NNE, student, s_log, tch,
+                                 NULL, 1u, pos, neg, teacher, NULL,
+                                 gb, gl, &rep);
+    if (rc != WUBU_ABSORB_OK || rep.status != WUBU_ABSORB_OK) return 11;
+    if (!isfinite(rep.loss_total) || rep.loss_total < 0.0) return 12;
+    if (!(rep.grad_norm <= 1.0 + 1e-9)) return 13;
+
+    /* Deterministic repeat with identical inputs. */
+    double gb2[N * D], gl2[N * V];
+    WuBuAbsorbComposeReport rep2;
+    if (wubu_absorb_compose(&cc, N, D, V, NNE, student, s_log, tch, NULL, 1u,
+                            pos, neg, teacher, NULL, gb2, gl2, &rep2) !=
+        WUBU_ABSORB_OK) return 14;
+    if (rep2.loss_total != rep.loss_total) return 15;
+    for (size_t i = 0u; i < N * D; i++) {
+        if (gb2[i] != gb[i]) return 16;
+    }
+    for (size_t i = 0u; i < N * V; i++) {
+        if (gl2[i] != gl[i]) return 17;
+    }
+
+    /* Zero-variance rewards leave the gradient unchanged. */
+    double zr[N];
+    for (size_t i = 0u; i < N; i++) zr[i] = 2.5;
+    double gbz[N * D], glz[N * V];
+    WuBuAbsorbComposeReport repz;
+    if (wubu_absorb_compose(&cc, N, D, V, NNE, student, s_log, tch, NULL, 1u,
+                            pos, neg, teacher, zr, gbz, glz, &repz) !=
+        WUBU_ABSORB_OK) return 18;
+    for (size_t i = 0u; i < N * D; i++) {
+        if (fabs(gbz[i] - gb[i]) > 1e-12) return 19;
+    }
+
+    /* Overflowing softmax/KL terms are clamped, never NaN/Inf. */
+    double huge_s[N * V], huge_t[N * V];
+    for (size_t i = 0u; i < N * V; i++) {
+        huge_s[i] = (i & 1u) ? 1e300 : -1e300;
+        huge_t[i] = (i & 1u) ? -1e300 : 1e300;
+    }
+    WuBuAbsorbDistillTeacher hkl = { NULL, huge_t };
+    WuBuAbsorbDistillCfg hcfg;
+    wubu_absorb_distill_default_cfg(&hcfg);
+    hcfg.temperature = 1e-9;
+    hcfg.alpha_repr = 0.0;
+    hcfg.alpha_kl = 1.0;
+    hcfg.eps = eps;
+    double hloss = wubu_absorb_distill_grad(&hcfg, N, 1u, V, NULL, huge_s,
+                                            &hkl, NULL, 1u, NULL, NULL,
+                                            NULL, NULL);
+    if (!(hloss >= 0.0) || !isfinite(hloss)) return 20;
+
+    /* 10,000 randomized reward distributions stay finite and bounded. */
+    for (size_t it = 0u; it < 10000u; it++) {
+        size_t gn = 1u + (it % 7u);
+        double gr[7], ga[7], gm = 0.0, gs = 0.0;
+        for (size_t j = 0u; j < gn; j++) {
+            gr[j] = 8.0 * (hash_unit(&rng) - 0.5);
+            if ((it % 23u) == 0u && j == 0u) gr[j] = (it & 1u) ? NAN : INFINITY;
+            if ((it % 31u) == 0u && j == gn - 1u) gr[j] = -INFINITY;
+        }
+        if (absorb_group_advantage(gr, gn, 4.0, eps, ga, &gm, &gs) !=
+            WUBU_ABSORB_OK) return 37;
+        for (size_t j = 0u; j < gn; j++) {
+            if (!isfinite(ga[j])) return 38;
+        }
+    }
+
+    /* Batch-size normalization parity. */
+    WuBuAbsorbDistillCfg dcfg;
+    wubu_absorb_distill_default_cfg(&dcfg);
+    dcfg.curvature = 1.0;
+    dcfg.alpha_repr = 1.0;
+    dcfg.alpha_kl = 0.0;
+    dcfg.eps = eps;
+    WuBuAbsorbDistillTeacher trepr = { teacher, NULL };
+    double full = wubu_absorb_distill_grad(&dcfg, N, D, 1u, student, NULL,
+                                           &trepr, NULL, 1u, NULL, NULL,
+                                           NULL, NULL);
+    double per_mean = 0.0;
+    for (size_t i = 0u; i < N; i++) {
+        WuBuAbsorbDistillTeacher ti = { teacher + i * D, NULL };
+        double li = wubu_absorb_distill_grad(&dcfg, 1u, D, 1u,
+                                             student + i * D, NULL, &ti, NULL,
+                                             1u, NULL, NULL, NULL, NULL);
+        if (!(li >= 0.0)) return 21;
+        per_mean += li;
+    }
+    per_mean /= (double)N;
+    if (fabs(full - per_mean) > 1e-10) return 22;
+
+    /* Deterministic parallel accumulation (1 vs 4 workers). */
+    double g1[N * D], g4[N * D], l1 = 0.0, l4 = 0.0;
+    if (wubu_absorb_parallel_distill(&dcfg, N, D, 1u, student, NULL, &trepr,
+                                     NULL, 1u, 1u, g1, NULL, &l1, NULL,
+                                     NULL) != WUBU_ABSORB_OK) return 23;
+    if (wubu_absorb_parallel_distill(&dcfg, N, D, 1u, student, NULL, &trepr,
+                                     NULL, 1u, 4u, g4, NULL, &l4, NULL,
+                                     NULL) != WUBU_ABSORB_OK) return 24;
+    if (fabs(l1 - l4) > 1e-9) return 25;
+    for (size_t i = 0u; i < N * D; i++) {
+        if (fabs(g1[i] - g4[i]) > 1e-9) return 26;
+    }
+
+    /* Shared-scratch group rollout matches full-batch distillation. */
+    WuBuAbsorbRowScratch scratch;
+    memset(&scratch, 0, sizeof(scratch));
+    double gpool[N * D], lpool = 0.0;
+    if (wubu_absorb_group_distill(&dcfg, N, D, 1u, student, NULL, &trepr,
+                                  NULL, 1u, &scratch, gpool, NULL,
+                                  &lpool) != WUBU_ABSORB_OK) return 27;
+    absorb_row_scratch_free(&scratch);
+    if (fabs(lpool - full) > 1e-10) return 28;
+    double gfull[N * D];
+    if (wubu_absorb_distill_grad(&dcfg, N, D, 1u, student, NULL, &trepr,
+                                 NULL, 1u, gfull, NULL, NULL, NULL) < 0.0)
+        return 29;
+    for (size_t i = 0u; i < N * D; i++) {
+        if (fabs(gpool[i] - gfull[i]) > 1e-10) return 30;
+    }
+
+    /* Annihilated boundary shapes return deterministic error codes. */
+    WuBuAbsorbComposeReport brep;
+    if (wubu_absorb_compose(&cc, 0u, D, V, NNE, student, s_log, tch, NULL, 1u,
+                            pos, neg, teacher, NULL, NULL, NULL, &brep) !=
+        WUBU_ABSORB_ERR_ARG) return 31;
+    if (wubu_absorb_compose(&cc, N, 0u, V, NNE, student, s_log, tch, NULL, 1u,
+                            pos, neg, teacher, NULL, NULL, NULL, &brep) !=
+        WUBU_ABSORB_ERR_ARG) return 32;
+    WuBuAbsorbComposeCfg ccz = cc;
+    ccz.alpha_distill = 0.0;
+    ccz.alpha_infonce = 0.0;
+    ccz.alpha_relational = 0.0;
+    if (wubu_absorb_compose(&ccz, N, D, V, NNE, student, s_log, tch, NULL, 1u,
+                            pos, neg, teacher, NULL, NULL, NULL, &brep) !=
+        WUBU_ABSORB_ERR_ARG) return 33;
+
+    /* 500-step annealed KL convergence: KL <= 0.02. */
+    double za[N * V], gza[N * V];
+    memset(za, 0, sizeof(za));
+    WuBuAbsorbDistillTeacher tkl = { NULL, t_log };
+    double kl_after = 0.0;
+    for (size_t step = 0u; step <= 500u; step++) {
+        double tt = 1.0;
+        if (absorb_anneal_temperature(1.0, 0.5, step, 500u, &tt) !=
+            WUBU_ABSORB_OK) return 34;
+        WuBuAbsorbDistillCfg kc;
+        wubu_absorb_distill_default_cfg(&kc);
+        kc.temperature = tt;
+        kc.alpha_repr = 0.0;
+        kc.alpha_kl = 1.0;
+        kc.eps = eps;
+        double l = wubu_absorb_distill_grad(&kc, N, 1u, V, NULL, za, &tkl,
+                                            NULL, 1u, NULL, gza, NULL,
+                                            &kl_after);
+        if (!(l >= 0.0) || !isfinite(l)) return 35;
+        if (step < 500u) {
+            for (size_t i = 0u; i < N * V; i++) za[i] -= 0.5 * gza[i];
+        }
+    }
+    if (!(kl_after <= 0.02)) return 36;
+
+    /* Teacher-student alignment feeds the unified composer. */
+    WuBuAbsorbAlignCfg acfg;
+    wubu_absorb_align_default_cfg(&acfg);
+    double t_euc[N * D], s_ball[N * D], aligned_ball[N * D];
+    for (size_t i = 0u; i < N * D; i++) {
+        t_euc[i] = 0.3 * (hash_unit(&rng) - 0.5);
+    }
+    for (size_t i = 0u; i < N; i++) {
+        double v[D];
+        for (uint32_t j = 0u; j < D; j++) {
+            v[j] = 0.05 * (hash_unit(&rng) - 0.5);
+        }
+        if (wubu_absorb_exp0(v, D, 1.0, 0.85, eps, s_ball + i * D) != 0)
+            return 39;
+    }
+    if (wubu_absorb_align(&acfg, N, D, t_euc, s_ball, NULL, aligned_ball,
+                          NULL, NULL, NULL) != 0) return 40;
+    WuBuAbsorbDistillTeacher atch = { aligned_ball, NULL };
+    WuBuAbsorbComposeCfg acc = cc;
+    acc.alpha_distill = 1.0;
+    acc.alpha_infonce = 0.0;
+    acc.alpha_relational = 0.0;
+    WuBuAbsorbComposeReport arep;
+    if (wubu_absorb_compose(&acc, N, D, 1u, 0u, s_ball, NULL, &atch, NULL,
+                            1u, NULL, NULL, aligned_ball, NULL, gb, NULL,
+                            &arep) != WUBU_ABSORB_OK) return 41;
+    if (!isfinite(arep.loss_total) || arep.loss_total < 0.0) return 42;
+    return 0;
+}
+
+static int selftest_oracles(void)
+{
+    const double eps = 1e-12;
+    const double h = 1e-6;
+    for (uint64_t seed = 1u; seed <= 4u; seed++) {
+        uint64_t rng = seed * 0x9E3779B97F4A7C15u;
+        const size_t N = 4u;
+        const uint32_t D = (uint32_t)(4u + seed % 3u);
+        const uint32_t V = 5u;
+        const size_t NNE = 2u;
+        double sb[N * D], tr[N * D], pos[N * D], neg[N * NNE * D];
+        double sl[N * V], tl[N * V];
+        for (size_t i = 0u; i < N * D; i++) {
+            sb[i] = 0.05 * (hash_unit(&rng) - 0.5);
+            tr[i] = 0.05 * (hash_unit(&rng) - 0.5);
+            pos[i] = 0.04 * (hash_unit(&rng) - 0.5);
+        }
+        for (size_t i = 0u; i < N * NNE * D; i++) {
+            neg[i] = 0.04 * (hash_unit(&rng) - 0.5);
+        }
+        for (size_t i = 0u; i < N * V; i++) {
+            sl[i] = 3.0 * (hash_unit(&rng) - 0.5);
+            tl[i] = 3.0 * (hash_unit(&rng) - 0.5);
+        }
+
+        WuBuAbsorbDistillCfg dcfg;
+        wubu_absorb_distill_default_cfg(&dcfg);
+        dcfg.curvature = 1.0;
+        dcfg.alpha_repr = 1.0;
+        dcfg.alpha_kl = 0.0;
+        dcfg.eps = eps;
+        WuBuAbsorbDistillTeacher trepr = { tr, NULL };
+        double g[N * D];
+        if (wubu_absorb_distill_grad(&dcfg, N, D, 1u, sb, NULL, &trepr, NULL,
+                                     1u, g, NULL, NULL, NULL) < 0.0) return 1;
+        for (size_t i = 0u; i < N; i++) {
+            for (uint32_t j = 0u; j < D; j++) {
+                double sp[N * D], sm[N * D];
+                memcpy(sp, sb, sizeof(sp));
+                memcpy(sm, sb, sizeof(sm));
+                sp[i * D + j] += h;
+                sm[i * D + j] -= h;
+                double fp = wubu_absorb_distill_grad(&dcfg, N, D, 1u, sp, NULL,
+                                                     &trepr, NULL, 1u, NULL,
+                                                     NULL, NULL, NULL);
+                double fm = wubu_absorb_distill_grad(&dcfg, N, D, 1u, sm, NULL,
+                                                     &trepr, NULL, 1u, NULL,
+                                                     NULL, NULL, NULL);
+                double fd = (fp - fm) / (2.0 * h);
+                if (selftest_rel_err(fd, g[i * D + j]) > 1e-4) return 2;
+            }
+        }
+
+        WuBuAbsorbDistillCfg kcfg;
+        wubu_absorb_distill_default_cfg(&kcfg);
+        kcfg.temperature = 1.5;
+        kcfg.alpha_repr = 0.0;
+        kcfg.alpha_kl = 1.0;
+        kcfg.eps = eps;
+        WuBuAbsorbDistillTeacher tkl = { NULL, tl };
+        double gk[N * V];
+        if (wubu_absorb_distill_grad(&kcfg, N, 1u, V, NULL, sl, &tkl, NULL,
+                                     1u, NULL, gk, NULL, NULL) < 0.0) return 3;
+        for (size_t i = 0u; i < N; i++) {
+            for (uint32_t j = 0u; j < V; j++) {
+                double sp[N * V], sm[N * V];
+                memcpy(sp, sl, sizeof(sp));
+                memcpy(sm, sl, sizeof(sm));
+                sp[i * V + j] += h;
+                sm[i * V + j] -= h;
+                double fp = wubu_absorb_distill_grad(&kcfg, N, 1u, V, NULL,
+                                                     sp, &tkl, NULL, 1u,
+                                                     NULL, NULL, NULL, NULL);
+                double fm = wubu_absorb_distill_grad(&kcfg, N, 1u, V, NULL,
+                                                     sm, &tkl, NULL, 1u,
+                                                     NULL, NULL, NULL, NULL);
+                double fd = (fp - fm) / (2.0 * h);
+                if (selftest_rel_err(fd, gk[i * V + j]) > 1e-4) return 4;
+            }
+        }
+
+        WuBuAbsorbContrastCfg ccfg;
+        wubu_absorb_contrast_default_cfg(&ccfg);
+        ccfg.temperature = 0.7;
+        ccfg.eps = eps;
+        double gi[N * D];
+        if (wubu_absorb_infonce_grad(&ccfg, N, D, 1.0, sb, pos, neg, NNE,
+                                     gi) < 0.0) return 5;
+        for (size_t i = 0u; i < N; i++) {
+            for (uint32_t j = 0u; j < D; j++) {
+                double sp[N * D], sm[N * D];
+                memcpy(sp, sb, sizeof(sp));
+                memcpy(sm, sb, sizeof(sm));
+                sp[i * D + j] += h;
+                sm[i * D + j] -= h;
+                double lp = wubu_absorb_infonce_grad(&ccfg, N, D, 1.0, sp, pos,
+                                                     neg, NNE, NULL);
+                double lm = wubu_absorb_infonce_grad(&ccfg, N, D, 1.0, sm, pos,
+                                                     neg, NNE, NULL);
+                double fd = (lp - lm) / (2.0 * h);
+                if (selftest_rel_err(fd, gi[i * D + j]) > 1e-4) return 6;
+            }
+        }
+
+        double gr[N * D];
+        double stress = 0.0;
+        if (wubu_absorb_relational_grad(N, D, 1.0, eps, sb, tr, gr,
+                                        &stress) < 0.0) return 7;
+        double gtmp[N * D];
+        for (size_t i = 0u; i < N; i++) {
+            for (uint32_t j = 0u; j < D; j++) {
+                double sp[N * D], sm[N * D];
+                memcpy(sp, sb, sizeof(sp));
+                memcpy(sm, sb, sizeof(sm));
+                sp[i * D + j] += h;
+                sm[i * D + j] -= h;
+                double lp = wubu_absorb_relational_grad(N, D, 1.0, eps, sp, tr,
+                                                        gtmp, NULL);
+                double lm = wubu_absorb_relational_grad(N, D, 1.0, eps, sm, tr,
+                                                        gtmp, NULL);
+                double fd = (lp - lm) / (2.0 * h);
+                if (selftest_rel_err(fd, gr[i * D + j]) > 1e-4) return 8;
+            }
+        }
+    }
+    return 0;
+}
+
+static int selftest_graft_ema(void)
+{
+    const size_t N = 5u;
+    const uint32_t D = 5u;
+    const double eps = 1e-12;
+    WuBuAbsorbGraftCfg cfg;
+    wubu_absorb_graft_default_cfg(&cfg);
+    cfg.c_start = 0.5;
+    cfg.c_end = 1.5;
+    cfg.warmup_steps = 2u;
+    cfg.total_steps = 4u;
+    cfg.replay_fraction = 0.5;
+    cfg.lr = 0.2;
+    cfg.forget_tol = 1e-3;
+    cfg.max_norm_ratio = 0.85;
+    cfg.eps = eps;
+    cfg.seed = 77u;
+
+    double anchors[N * D], student[N * D], far[N * D];
+    for (size_t i = 0u; i < N; i++) {
+        double vfar[D];
+        for (uint32_t j = 0u; j < D; j++) {
+            double v = 0.05 * sin(0.3 * (double)(i + 1u) +
+                                  0.4 * (double)(j + 1u));
+            double s = v + 0.01 * cos(0.2 * (double)(i + 1u) +
+                                      0.5 * (double)(j + 1u));
+            vfar[j] = 0.95;
+            anchors[i * D + j] = v;
+            student[i * D + j] = s;
+        }
+        if (wubu_absorb_exp0(vfar, D, cfg.c_start, cfg.max_norm_ratio, eps,
+                             far + i * D) != 0) return 28;
+    }
+
+    WuBuAbsorbEmaGraft st;
+    if (wubu_absorb_ema_graft_init(&st, N, D, anchors, student, &cfg,
+                                   0.9, 1e-3) != WUBU_ABSORB_OK) return 1;
+    if (st.n_anchors != N || st.dim != D || st.step != 0u) return 2;
+
+    bool acc = false;
+    double lb = 0.0, la = 0.0, conflict = 0.0;
+    if (wubu_absorb_ema_graft_step(&st, &cfg, anchors, N, &acc, &lb, &la,
+                                   &conflict) != WUBU_ABSORB_OK) return 3;
+    if (!acc || st.accepted_steps != 1u) return 4;
+    if (!isfinite(conflict)) return 5;
+
+    double *before = (double *)malloc(N * D * sizeof(double));
+    if (!before) return 6;
+    WuBuAbsorbGraftCfg strict = cfg;
+    strict.forget_tol = 0.0;
+    strict.lr = 1.0;
+    strict.replay_fraction = 1.0;
+    WuBuAbsorbEmaGraft fst;
+    if (wubu_absorb_ema_graft_init(&fst, N, D, anchors, student, &strict,
+                                   0.9, 0.0) != WUBU_ABSORB_OK) {
+        free(before);
+        return 7;
+    }
+    memcpy(before, fst.student, N * D * sizeof(double));
+    if (wubu_absorb_ema_graft_step(&fst, &strict, far, N, &acc, &lb, &la,
+                                   &conflict) != WUBU_ABSORB_OK) {
+        free(before);
+        wubu_absorb_ema_graft_free(&fst);
+        return 7;
+    }
+    if (acc || fst.rejected_steps != 1u) {
+        free(before);
+        wubu_absorb_ema_graft_free(&fst);
+        return 8;
+    }
+    for (size_t i = 0u; i < N * D; i++) {
+        if (fst.student[i] != before[i]) {
+            free(before);
+            wubu_absorb_ema_graft_free(&fst);
+            return 9;
+        }
+    }
+    free(before);
+    wubu_absorb_ema_graft_free(&fst);
+
+    /* Brute-force reference for the deterministic schedule and one graft
+     * step (exact discrete match). */
+    for (size_t step = 0u; step <= cfg.total_steps; step++) {
+        double c = 0.0, r = 0.0;
+        if (wubu_absorb_graft_schedule(&cfg, step, &c, &r) != 0) return 10;
+        double frac = (step >= cfg.total_steps) ? 1.0
+            : (double)step / (double)cfg.total_steps;
+        double cref = cfg.c_start * pow(cfg.c_end / cfg.c_start, frac);
+        double rref = (step + 1u >= cfg.warmup_steps) ? 1.0
+            : (double)(step + 1u) / (double)cfg.warmup_steps;
+        if (fabs(c - cref) > 1e-12 || fabs(r - rref) > 1e-12) return 11;
+    }
+
+    WuBuAbsorbEmaGraft oref;
+    if (wubu_absorb_ema_graft_init(&oref, N, D, anchors, anchors, &cfg,
+                                   0.9, 1e-3) != WUBU_ABSORB_OK) return 12;
+    bool a1 = false;
+    double l1b = 0.0, l1a = 0.0, c1 = 0.0;
+    if (wubu_absorb_ema_graft_step(&oref, &cfg, student, N, &a1, &l1b, &l1a,
+                                   &c1) != WUBU_ABSORB_OK) return 14;
+    /* Independent brute-force step (exact discrete match). */
+    {
+        double brute[N * D];
+        memcpy(brute, anchors, sizeof(brute));
+        size_t step_next = 1u;
+        double curv = 0.0, radius = 0.0;
+        if (wubu_absorb_graft_schedule(&cfg, step_next, &curv, &radius) != 0)
+            return 15;
+        size_t *order = (size_t *)malloc(N * sizeof(size_t));
+        if (!order) return 16;
+        for (size_t i = 0u; i < N; i++) order[i] = i;
+        uint64_t rng = cfg.seed ^ (uint64_t)step_next;
+        for (size_t i = N - 1u; i > 0u; i--) {
+            size_t j = (size_t)(splitmix64(&rng) % (uint64_t)(i + 1u));
+            size_t tmp = order[i];
+            order[i] = order[j];
+            order[j] = tmp;
+        }
+        double rk = ceil(radius * (double)N);
+        size_t k = (rk < 1.0) ? 1u : (size_t)rk;
+        if (k > N) k = N;
+        double vtan[D], nextp[D];
+        for (size_t t = 0u; t < k; t++) {
+            const double *target = student + order[t] * D;
+            size_t best_a = 0u;
+            double best_d2 = HUGE_VAL;
+            for (size_t a = 0u; a < N; a++) {
+                double d2 = 0.0;
+                for (uint32_t j = 0u; j < D; j++) {
+                    double dj = brute[a * D + j] - target[j];
+                    d2 += dj * dj;
+                }
+                if (d2 < best_d2) { best_d2 = d2; best_a = a; }
+            }
+            double *sa = brute + best_a * D;
+            if (ball_log_at(sa, target, D, curv, eps, vtan) != 0) {
+                free(order);
+                return 17;
+            }
+            for (uint32_t j = 0u; j < D; j++) vtan[j] *= cfg.lr;
+            if (ball_exp_at(sa, vtan, D, curv, cfg.max_norm_ratio, eps,
+                            nextp) != 0) {
+                free(order);
+                return 18;
+            }
+            memcpy(sa, nextp, (size_t)D * sizeof(double));
+        }
+        free(order);
+        for (size_t i = 0u; i < N * D; i++) {
+            if (oref.student[i] != brute[i]) return 20;
+        }
+    }
+    if (!a1 || oref.step != 1u) return 21;
+    wubu_absorb_ema_graft_free(&oref);
+
+    /* Boundary and capacity-limit cases. */
+    WuBuAbsorbEmaGraft bst;
+    if (wubu_absorb_ema_graft_init(&bst, 0u, D, anchors, student, &cfg,
+                                   0.9, 1e-3) != WUBU_ABSORB_ERR_ARG) return 22;
+    if (wubu_absorb_ema_graft_init(&bst, N, D, anchors, student, &cfg,
+                                   1.0, 1e-3) != WUBU_ABSORB_ERR_ARG) return 23;
+    if (wubu_absorb_ema_graft_init(&bst, N, D, anchors, student, &cfg,
+                                   0.9, -1.0) != WUBU_ABSORB_ERR_ARG) return 24;
+    if (wubu_absorb_ema_graft_init(&bst, N, D, anchors, student, &cfg,
+                                   0.9, 1e-3) != WUBU_ABSORB_OK) return 25;
+    if (wubu_absorb_ema_graft_step(&bst, &cfg, anchors, 0u, &acc, &lb, &la,
+                                   &conflict) != WUBU_ABSORB_ERR_ARG) return 26;
+    double poisoned[N * D];
+    memcpy(poisoned, anchors, sizeof(poisoned));
+    poisoned[0] = NAN;
+    if (wubu_absorb_ema_graft_step(&bst, &cfg, poisoned, N, &acc, &lb, &la,
+                                   &conflict) != WUBU_ABSORB_ERR_NONFINITE)
+        return 27;
+    wubu_absorb_ema_graft_free(&bst);
+    wubu_absorb_ema_graft_free(&st);
+    return 0;
+}
+
+static int selftest_boundary_fuzz(void)
+{
+    const double eps = 1e-12;
+    uint64_t rng = 0x5EED1234u;
+    WuBuAbsorbDistillCfg dcfg;
+    wubu_absorb_distill_default_cfg(&dcfg);
+    dcfg.curvature = 1.0;
+    dcfg.temperature = 0.7;
+    dcfg.alpha_repr = 1.0;
+    dcfg.alpha_kl = 1.0;
+    dcfg.eps = eps;
+    WuBuAbsorbContrastCfg ccfg;
+    wubu_absorb_contrast_default_cfg(&ccfg);
+    ccfg.temperature = 0.7;
+    ccfg.eps = eps;
+    WuBuAbsorbGraftCfg gcfg;
+    wubu_absorb_graft_default_cfg(&gcfg);
+    gcfg.total_steps = 4u;
+    gcfg.eps = eps;
+
+    size_t handled = 0u;
+    for (size_t iter = 0u; iter < 1000u; iter++) {
+        size_t n = iter % 9u;
+        uint32_t dim = (uint32_t)(1u + (iter % 17u));
+        uint32_t vocab = (uint32_t)(1u + (iter % 11u));
+        size_t n_neg = iter % 4u;
+        size_t nd = n * (size_t)dim;
+        size_t nv = n * (size_t)vocab;
+        size_t nneg_rows = n * n_neg;
+        size_t nneg = nneg_rows * (size_t)dim;
+
+        double *sb = nd ? (double *)malloc(nd * sizeof(double)) : NULL;
+        double *tr = nd ? (double *)malloc(nd * sizeof(double)) : NULL;
+        double *pos = nd ? (double *)malloc(nd * sizeof(double)) : NULL;
+        double *neg = nneg ? (double *)malloc(nneg * sizeof(double)) : NULL;
+        double *sl = nv ? (double *)malloc(nv * sizeof(double)) : NULL;
+        double *tl = nv ? (double *)malloc(nv * sizeof(double)) : NULL;
+        double *gb = nd ? (double *)malloc(nd * sizeof(double)) : NULL;
+        if ((nd && (!sb || !tr || !pos || !gb)) ||
+            (nv && (!sl || !tl)) || (nneg && !neg)) {
+            free(sb); free(tr); free(pos); free(neg);
+            free(sl); free(tl); free(gb);
+            return 1;
+        }
+        for (size_t i = 0u; i < nd; i++) {
+            sb[i] = 0.04 * (hash_unit(&rng) - 0.5);
+            tr[i] = 0.04 * (hash_unit(&rng) - 0.5);
+            pos[i] = 0.03 * (hash_unit(&rng) - 0.5);
+        }
+        for (size_t i = 0u; i < nneg; i++) {
+            neg[i] = 0.03 * (hash_unit(&rng) - 0.5);
+        }
+        for (size_t i = 0u; i < nv; i++) {
+            sl[i] = 3.0 * (hash_unit(&rng) - 0.5);
+            tl[i] = 3.0 * (hash_unit(&rng) - 0.5);
+        }
+
+        bool poison = ((iter % 17u) == 0u) && nd > 0u;
+        if (poison) {
+            sb[nd - 1u] = NAN;
+            sl[nv - 1u] = INFINITY;
+            tr[nd - 1u] = INFINITY;
+        }
+        bool poisoned_logits = ((iter % 29u) == 0u) && nv > 0u && !poison;
+        if (poisoned_logits) tl[nv - 1u] = NAN;
+
+        WuBuAbsorbDistillTeacher tch_r = { tr, NULL };
+        WuBuAbsorbDistillTeacher tch_k = { NULL, tl };
+        double lr = wubu_absorb_distill_grad(&dcfg, n, dim, vocab, sb, NULL,
+                                             &tch_r, NULL, 1u, gb, NULL,
+                                             NULL, NULL);
+        double lk = wubu_absorb_distill_grad(&dcfg, n, 1u, vocab, NULL, sl,
+                                             &tch_k, NULL, 1u, NULL, NULL,
+                                             NULL, NULL);
+        if (n == 0u || poison) {
+            if (lr != -1.0 || lk != -1.0) {
+                free(sb); free(tr); free(pos); free(neg);
+                free(sl); free(tl); free(gb);
+                return 2;
+            }
+        } else if (poisoned_logits) {
+            if (!(lr >= 0.0) || !isfinite(lr) || lk != -1.0) {
+                free(sb); free(tr); free(pos); free(neg);
+                free(sl); free(tl); free(gb);
+                return 2;
+            }
+            for (size_t i = 0u; i < nd; i++) {
+                if (!isfinite(gb[i])) {
+                    free(sb); free(tr); free(pos); free(neg);
+                    free(sl); free(tl); free(gb);
+                    return 4;
+                }
+            }
+        } else {
+            if (!(lr >= 0.0) || !isfinite(lr) ||
+                !(lk >= 0.0) || !isfinite(lk)) {
+                free(sb); free(tr); free(pos); free(neg);
+                free(sl); free(tl); free(gb);
+                return 3;
+            }
+            for (size_t i = 0u; i < nd; i++) {
+                if (!isfinite(gb[i])) {
+                    free(sb); free(tr); free(pos); free(neg);
+                    free(sl); free(tl); free(gb);
+                    return 4;
+                }
+            }
+        }
+        handled++;
+
+        double lin = wubu_absorb_infonce_grad(&ccfg, n, dim, 1.0, sb, pos,
+                                              n_neg > 0u ? neg : NULL, n_neg,
+                                              NULL);
+        if (n == 0u || poison) {
+            if (lin != -1.0) {
+                free(sb); free(tr); free(pos); free(neg);
+                free(sl); free(tl); free(gb);
+                return 5;
+            }
+        } else if (!(lin >= 0.0) || !isfinite(lin)) {
+            free(sb); free(tr); free(pos); free(neg);
+            free(sl); free(tl); free(gb);
+            return 6;
+        }
+        handled++;
+
+        double lrel = wubu_absorb_relational_grad(n, dim, 1.0, eps, sb, tr,
+                                                  NULL, NULL);
+        if (n == 0u || poison) {
+            if (lrel != -1.0) {
+                free(sb); free(tr); free(pos); free(neg);
+                free(sl); free(tl); free(gb);
+                return 7;
+            }
+        } else if (n == 1u) {
+            if (lrel != 0.0) {
+                free(sb); free(tr); free(pos); free(neg);
+                free(sl); free(tl); free(gb);
+                return 8;
+            }
+        } else if (!(lrel >= 0.0) || !isfinite(lrel)) {
+            free(sb); free(tr); free(pos); free(neg);
+            free(sl); free(tl); free(gb);
+            return 9;
+        }
+        handled++;
+
+        double lanc = wubu_absorb_anchor_loss(sb, tr, NULL, n, dim, 1.0, eps,
+                                              iter);
+        if (n == 0u || poison) {
+            if (lanc != -1.0) {
+                free(sb); free(tr); free(pos); free(neg);
+                free(sl); free(tl); free(gb);
+                return 10;
+            }
+        } else if (!(lanc >= 0.0) || !isfinite(lanc)) {
+            free(sb); free(tr); free(pos); free(neg);
+            free(sl); free(tl); free(gb);
+            return 11;
+        }
+        handled++;
+
+        double c_out = 0.0, r_out = 0.0;
+        if (wubu_absorb_graft_schedule(&gcfg, iter, &c_out, &r_out) != 0 ||
+            !(c_out > 0.0) || !isfinite(c_out) ||
+            r_out < 0.0 || r_out > 1.0 || !isfinite(r_out)) {
+            free(sb); free(tr); free(pos); free(neg);
+            free(sl); free(tl); free(gb);
+            return 12;
+        }
+        handled++;
+
+        WuBuAbsorbComposeCfg cc;
+        memset(&cc, 0, sizeof(cc));
+        cc.curvature = 1.0;
+        cc.temperature_start = 1.0;
+        cc.temperature_end = 0.25;
+        cc.total_steps = 8u;
+        cc.step = iter;
+        cc.alpha_distill = 0.5;
+        cc.alpha_infonce = (n_neg > 0u) ? 0.5 : 0.0;
+        cc.alpha_relational = 0.5;
+        cc.grad_clip_norm = 1.0;
+        cc.reward_clamp = 8.0;
+        cc.group_eps = eps;
+        cc.max_norm_ratio = 0.85;
+        cc.eps = eps;
+        cc.n_workers = 2u;
+        WuBuAbsorbComposeReport rep;
+        WuBuAbsorbDistillTeacher tboth = { tr, tl };
+        int crc = wubu_absorb_compose(&cc, n, dim, vocab, n_neg, sb, sl,
+                                      &tboth, NULL, 1u, pos, neg, tr, NULL,
+                                      gb, NULL, &rep);
+        if (n == 0u) {
+            if (crc != WUBU_ABSORB_ERR_ARG) {
+                free(sb); free(tr); free(pos); free(neg);
+                free(sl); free(tl); free(gb);
+                return 13;
+            }
+        } else if (poison || poisoned_logits) {
+            if (crc == WUBU_ABSORB_OK) {
+                free(sb); free(tr); free(pos); free(neg);
+                free(sl); free(tl); free(gb);
+                return 14;
+            }
+        } else {
+            if (crc != WUBU_ABSORB_OK ||
+                rep.status != WUBU_ABSORB_OK ||
+                !isfinite(rep.loss_total) ||
+                !isfinite(rep.grad_norm) ||
+                !(rep.grad_norm <= 1.0 + 1e-9)) {
+                free(sb); free(tr); free(pos); free(neg);
+                free(sl); free(tl); free(gb);
+                return 15;
+            }
+            for (size_t i = 0u; i < nd; i++) {
+                if (!isfinite(gb[i])) {
+                    free(sb); free(tr); free(pos); free(neg);
+                    free(sl); free(tl); free(gb);
+                    return 16;
+                }
+            }
+        }
+        handled++;
+
+        free(sb); free(tr); free(pos); free(neg);
+        free(sl); free(tl); free(gb);
+    }
+    if (handled != 6000u) return 17;
+
+    /* Capacity-limit shapes must fail before any element scan. */
+    double dummy = 0.0;
+    size_t huge_n = SIZE_MAX / 2u;
+    WuBuAbsorbDistillTeacher tdummy = { &dummy, NULL };
+    if (wubu_absorb_distill_grad(&dcfg, huge_n, 4u, 1u, &dummy, NULL,
+                                 &tdummy, NULL, 1u, NULL, NULL, NULL,
+                                 NULL) != -1.0) return 18;
+    if (wubu_absorb_infonce_grad(&ccfg, huge_n, 4u, 1.0, &dummy, &dummy,
+                                 NULL, 0u, NULL) != -1.0) return 19;
+    if (wubu_absorb_relational_grad(huge_n, 4u, 1.0, eps, &dummy, &dummy,
+                                    NULL, NULL) != -1.0) return 20;
+    if (wubu_absorb_anchor_loss(&dummy, &dummy, NULL, huge_n, 4u, 1.0, eps,
+                                0u) != -1.0) return 21;
+    return 0;
+}
 
 int wubu_absorb_selftest(void)
 {
@@ -1899,6 +3695,15 @@ int wubu_absorb_selftest(void)
         return 22;
     }
     wubu_absorb_graft_free(&gst);
+
+    int src = selftest_composer();
+    if (src != 0) return 30 + src;
+    src = selftest_oracles();
+    if (src != 0) return 50 + src;
+    src = selftest_graft_ema();
+    if (src != 0) return 70 + src;
+    src = selftest_boundary_fuzz();
+    if (src != 0) return 90 + src;
 
     return 0;
 }
