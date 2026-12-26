@@ -12,6 +12,13 @@ technical-report tables or the official model cards; unreported cells are marked
 `—` (never invented). WuBu must never claim a score that was not produced by a
 real run of `scripts/wubu_qwen_eval.py` in this worktree.
 
+Provenance rule: every numeric cell below carries a `Source` column naming the
+primary table (or the recorded artifact path from
+`docs/LIVE_QWEN_BASELINE.md` §9.1), and every gap/delta is recomputed from the
+recorded artifacts rather than typed by hand. The validation, boundary, fuzz,
+oracle and manifest guarantees that govern these tables are specified in §6 and
+shared with `docs/LIVE_QWEN_BASELINE.md` §9–§15.
+
 ---
 
 ## 1. Qwen3 15-Benchmark Base Standard
@@ -45,23 +52,30 @@ Published pre-trained (base) scores from Qwen3 Technical Report Table 8. The
 Qwen3 report expands multilingual coverage from 29 languages (Qwen2.5) to 119
 languages and dialects.
 
-| Benchmark | Qwen2.5-0.5B-Base | Qwen3-0.6B-Base | Delta (pp) |
-|-----------|------------------:|----------------:|-----------:|
-| MMLU (5-shot) | 47.50 | 52.81 | +5.31 |
-| MMLU-Redux (5-shot) | 45.10 | 51.26 | +6.16 |
-| MMLU-Pro (5-shot CoT) | 15.69 | 24.74 | +9.05 |
-| SuperGPQA (5-shot CoT) | 11.30 | 15.03 | +3.73 |
-| BBH (3-shot CoT) | 20.30 | 41.47 | +21.17 |
-| GPQA (5-shot CoT) | 24.75 | 26.77 | +2.02 |
-| GSM8K (4-shot CoT) | 41.62 | 59.59 | +17.97 |
-| MATH (4-shot CoT) | 19.48 | 32.44 | +12.96 |
-| EvalPlus (pass@1) | 31.85 | 36.23 | +4.38 |
-| MultiPL-E (pass@1) | 18.70 | 24.58 | +5.88 |
-| MBPP (pass@1) | 30.30 | 36.60 | +6.80 |
-| CRUX-O (pass@1) | 12.10 | 27.00 | +14.90 |
-| MGSM | 12.07 | 30.99 | +18.92 |
-| MMMLU | 31.53 | 50.16 | +18.63 |
-| INCLUDE | 24.74 | 34.26 | +9.52 |
+| Benchmark | Qwen2.5-0.5B-Base | Qwen3-0.6B-Base | Delta (pp) | Source |
+|-----------|------------------:|----------------:|-----------:|--------|
+| MMLU (5-shot) | 47.50 | 52.81 | +5.31 | Qwen3 report Table 8 |
+| MMLU-Redux (5-shot) | 45.10 | 51.26 | +6.16 | Qwen3 report Table 8 |
+| MMLU-Pro (5-shot CoT) | 15.69 | 24.74 | +9.05 | Qwen3 report Table 8 |
+| SuperGPQA (5-shot CoT) | 11.30 | 15.03 | +3.73 | Qwen3 report Table 8 |
+| BBH (3-shot CoT) | 20.30 | 41.47 | +21.17 | Qwen3 report Table 8 |
+| GPQA (5-shot CoT) | 24.75 | 26.77 | +2.02 | Qwen3 report Table 8 |
+| GSM8K (4-shot CoT) | 41.62 | 59.59 | +17.97 | Qwen3 report Table 8 |
+| MATH (4-shot CoT) | 19.48 | 32.44 | +12.96 | Qwen3 report Table 8 |
+| EvalPlus (pass@1) | 31.85 | 36.23 | +4.38 | Qwen3 report Table 8 |
+| MultiPL-E (pass@1) | 18.70 | 24.58 | +5.88 | Qwen3 report Table 8 |
+| MBPP (pass@1) | 30.30 | 36.60 | +6.80 | Qwen3 report Table 8 |
+| CRUX-O (pass@1) | 12.10 | 27.00 | +14.90 | Qwen3 report Table 8 |
+| MGSM | 12.07 | 30.99 | +18.92 | Qwen3 report Table 8 |
+| MMMLU | 31.53 | 50.16 | +18.63 | Qwen3 report Table 8 |
+| INCLUDE | 24.74 | 34.26 | +9.52 | Qwen3 report Table 8 |
+
+`Delta (pp)` is derived, never hand-entered:
+`delta = round(Qwen3-0.6B-Base - Qwen2.5-0.5B-Base, 2)`. The rendered delta must
+match the recorded artifact block
+`checkpoints/qwen_baseline_report.json#reference.Qwen3-0.6B-Base` and
+`#reference.Qwen2.5-0.5B-Base`; a mismatch fails closed
+(`WUBU_E_HASH_MISMATCH`, see §6.3).
 
 Notes:
 
@@ -81,16 +95,16 @@ Notes:
 Qwen3's post-trained models are evaluated with thinking and non-thinking modes.
 WuBu's harness tracks the thinking-mode bar when available.
 
-| Benchmark | Setting | Qwen3-0.6B (published) | Notes |
-|-----------|---------|-----------------------:|-------|
-| AIME'24 | thinking, 64 samples avg | 10.7 | Qwen3 Technical Report |
-| AIME'25 | thinking, 64 samples avg | 27.9 (thinking) / 2.6 (non-thinking) | Qwen3 Technical Report |
-| ZebraLogic | thinking | 30.3 | independent aggregate of report |
-| LiveCodeBench v5 | thinking | 12.3 | 2024-10 → 2025-02 window |
-| BFCL v3 | thinking | 46.4 | tool calling, overall accuracy |
-| IFEval | strict-prompt | 59.2 (non-thinking) / 59.2 (thinking) | Qwen3 Technical Report |
-| WritingBench | thinking | 5.6 | 10-point rubric |
-| RULER / 1M NIAH | long-context | — | not reported for 0.6B; WuBu must report its own |
+| Benchmark | Setting | Qwen3-0.6B (published) | Notes | Source |
+|-----------|---------|-----------------------:|-------|--------|
+| AIME'24 | thinking, 64 samples avg | 10.7 | thinking-mode bar | Qwen3 report |
+| AIME'25 | thinking, 64 samples avg | 27.9 (thinking) / 2.6 (non-thinking) | both modes recorded | Qwen3 report |
+| ZebraLogic | thinking | 30.3 | independent aggregate of report | Qwen3 report |
+| LiveCodeBench v5 | thinking | 12.3 | 2024-10 → 2025-02 window | Qwen3 report |
+| BFCL v3 | thinking | 46.4 | tool calling, overall accuracy | Qwen3 report |
+| IFEval | strict-prompt | 59.2 (non-thinking) / 59.2 (thinking) | strict prompt score | Qwen3 report |
+| WritingBench | thinking | 5.6 | 10-point rubric | Qwen3 report |
+| RULER / 1M NIAH | long-context | — | not reported for 0.6B; WuBu must report its own | — (unreported) |
 
 Agent-grade requirements enforced by WuBu's harness:
 
@@ -114,40 +128,46 @@ below are for Qwen3-Omni-30B-A3B (Instruct / Thinking where reported).
 
 ### 3.1 Audio → Text
 
-| Benchmark | Metric | Qwen3-Omni-30B-A3B |
-|-----------|--------|-------------------:|
-| LibriSpeech clean | WER (%) | 1.22 |
-| LibriSpeech other | WER (%) | 2.48 |
-| WenetSpeech net / meeting | WER (%) | 4.69 / 5.89 |
-| CommonVoice 15 en / zh | WER (%) | 6.05 / 4.31 |
-| Fleurs-en / Fleurs-zh | WER (%) | 2.72 / 2.20 |
-| Fleurs 19-language average | WER (%) | 5.33 |
-| MMAU (v05.15.25) | Accuracy (%) | 62.5 (Instruct) / 77.6 (Thinking) |
-| MMSU (audio reasoning) | Accuracy (%) | 56.4 (Instruct) / 77.7 (Thinking) |
-| VoiceBench overall | Score | 86.8 (Instruct) / 88.8 (Thinking) |
-| RUL-MuchoMusic | Accuracy | 52.0 |
-| MARBLE / music classification | Accuracy | reported alongside RUL-MuchoMusic in the report |
+| Benchmark | Metric | Qwen3-Omni-30B-A3B | Source |
+|-----------|--------|-------------------:|--------|
+| LibriSpeech clean | WER (%) | 1.22 | Qwen3-Omni report |
+| LibriSpeech other | WER (%) | 2.48 | Qwen3-Omni report |
+| WenetSpeech net / meeting | WER (%) | 4.69 / 5.89 | Qwen3-Omni report |
+| CommonVoice 15 en / zh | WER (%) | 6.05 / 4.31 | Qwen3-Omni report |
+| Fleurs-en / Fleurs-zh | WER (%) | 2.72 / 2.20 | Qwen3-Omni report |
+| Fleurs 19-language average | WER (%) | 5.33 | Qwen3-Omni report |
+| MMAU (v05.15.25) | Accuracy (%) | 62.5 (Instruct) / 77.6 (Thinking) | Qwen3-Omni report |
+| MMSU (audio reasoning) | Accuracy (%) | 56.4 (Instruct) / 77.7 (Thinking) | Qwen3-Omni report |
+| VoiceBench overall | Score | 86.8 (Instruct) / 88.8 (Thinking) | Qwen3-Omni report |
+| RUL-MuchoMusic | Accuracy | 52.0 | Qwen3-Omni report |
+| MARBLE / music classification | Accuracy | reported alongside RUL-MuchoMusic in the report | Qwen3-Omni report |
 
 ### 3.2 Vision / Audio-Visual → Text
 
-| Benchmark | Qwen3-Omni-30B-A3B-Instruct | Qwen3-Omni-30B-A3B-Thinking |
-|-----------|----------------------------:|----------------------------:|
-| MMMU (val) | 69.1 | 75.6 |
-| MMMU-Pro (overall) | 57.0 | 60.5 |
-| MMStar | 68.5 | 74.9 |
-| HallusionBench | 59.7 | 62.8 |
-| OmniBench (overall) | 58.41 | — |
-| OmniBench (audio-visual reasoning) | 63.6 | — |
-| AV-Odyssey | 34.7 | — |
-| WorldSense | 54.0 | — |
+| Benchmark | Qwen3-Omni-30B-A3B-Instruct | Qwen3-Omni-30B-A3B-Thinking | Source |
+|-----------|----------------------------:|----------------------------:|--------|
+| MMMU (val) | 69.1 | 75.6 | Qwen3-Omni report |
+| MMMU-Pro (overall) | 57.0 | 60.5 | Qwen3-Omni report |
+| MMStar | 68.5 | 74.9 | Qwen3-Omni report |
+| HallusionBench | 59.7 | 62.8 | Qwen3-Omni report |
+| OmniBench (overall) | 58.41 | — | Qwen3-Omni report |
+| OmniBench (audio-visual reasoning) | 63.6 | — | Qwen3-Omni report |
+| AV-Odyssey | 34.7 | — | Qwen3-Omni report |
+| WorldSense | 54.0 | — | Qwen3-Omni report |
 
 ### 3.3 Speech generation
 
-| Benchmark | Qwen3-Omni-30B-A3B |
-|-----------|-------------------:|
-| seed-tts-eval test-zh | WER 1.07% |
-| seed-tts-eval test-en | WER 1.39% |
-| seed-tts-eval multilingual 10-language average | WER ~1.93% |
+| Benchmark | Qwen3-Omni-30B-A3B | Source |
+|-----------|-------------------:|--------|
+| seed-tts-eval test-zh | WER 1.07% | Qwen3-Omni report |
+| seed-tts-eval test-en | WER 1.39% | Qwen3-Omni report |
+| seed-tts-eval multilingual 10-language average | WER ~1.93% | Qwen3-Omni report |
+
+Every `—` cell above is an unreported published value; it is never rendered as
+`0` and is excluded from any mean/average. `docs/LIVE_QWEN_BASELINE.md` §4
+carries the same values as recorded JSON paths
+(`reference.Qwen3-Omni-30B-A3B.<key>`), so each number here traces to a
+recorded artifact as well as to the primary report.
 
 ### 3.4 Qwen3-Omni Zero-Degradation Rule (normative)
 
@@ -156,7 +176,13 @@ checkpoint evaluated through the identical text harness:
 
 - `bpc_regression_pct = (omni_bpc - text_bpc) / text_bpc * 100`
 - `accuracy_regression_pct = (text_accuracy - omni_accuracy) / max(text_accuracy, 1e-9) * 100`
-- The gate **passes only if both regressions are ≤ 0.5%**.
+- The gate **passes only if both regressions are ≤ `omni_degradation_tolerance_pct`**.
+
+`omni_degradation_tolerance_pct` is a `WuBuConfig` field (CLI
+`--omni-tolerance-pct`, valid range `0.0 .. 100.0`, default `0.5`), range
+validated (`WUBU_E_CONFIG_RANGE`) and folded into the config fingerprint — the
+0.5% figure is a configured default, not a literal constant in the audit path
+(see §6.5).
 
 The check is implemented in `scripts/wubu_qwen_eval.py` via
 `check_omni_zero_degradation()` and is self-tested for both the passing and
@@ -271,7 +297,126 @@ Wilson CI, contamination audit, and reference gaps.
 
 ---
 
-## 6. Reproduce
+## 6. Provenance, validation & boundary contract
+
+This section makes the published reference tables in §1–§4 auditable and
+machine-checkable. It shares the schema, freshness, error-code and manifest
+machinery specified in `docs/LIVE_QWEN_BASELINE.md` §9–§15.
+
+### 6.1 Published reference table contract
+
+- Every row carries a `Source` column naming the primary table or model card;
+  §1.2, §2, §3.1–§3.3 and §4.3 have one. A row without `Source` is a hard error
+  (`WUBU_E_SOURCE_UNLABELED`), never rendered blank.
+- Unreported cells stay `—`; they are never coerced to `0` and never included in
+  an average. A `—` cell is excluded from derived columns such as `Delta (pp)`.
+- Published rows are never merged with WuBu offline fallback rows. When the
+  same benchmark also has a measured WuBu score, it appears only in the
+  measured artifact tables in `docs/LIVE_QWEN_BASELINE.md` §3, with its
+  `source` (`live`/`offline`) column visible.
+- Every derived column (`Delta (pp)`, gaps, means) is recomputed from recorded
+  JSON artifact blocks, not typed by hand; a divergence from the artifact is
+  `WUBU_E_HASH_MISMATCH`.
+- Reference values live in `checkpoints/qwen_baseline_report.json` under
+  `reference.<model>.<key>` (or `reference.Qwen3-Omni-30B-A3B.<key>` for Omni).
+  The standards renderer reads only those recorded blocks and fails closed when
+  they are stale or missing.
+
+### 6.2 Artifact provenance & staleness
+
+The standards tables are rendered from the same recorded artifacts and
+`checkpoints/standard_manifest.json` used by `LIVE_QWEN_BASELINE.md` §9.2. A
+standards cell is fresh only when the artifact SHA-256, source commit, binary
+hash, config fingerprint and age all match the manifest; otherwise the render
+aborts with `WUBU_E_ARTIFACT_STALE` before emitting a table. Stale or missing
+measured artifacts are never backfilled from an offline fallback generator.
+
+### 6.3 Deterministic error codes
+
+Standards validation shares the closed enum in `LIVE_QWEN_BASELINE.md` §9.3.
+The codes that the standards path emits:
+
+| Code | Standards trigger |
+|------|-------------------|
+| `WUBU_E_ARTIFACT_MISSING` | reference block or recorded report absent |
+| `WUBU_E_ARTIFACT_EMPTY` | empty reference block, zero benchmark rows |
+| `WUBU_E_JSON_CORRUPT` | corrupted/truncated recorded artifact |
+| `WUBU_E_SCHEMA_MISSING_KEY` | missing `source`, missing benchmark key, missing delta input |
+| `WUBU_E_METRIC_NONFINITE` | NaN/Inf/null where a published or measured metric is required |
+| `WUBU_E_SOURCE_UNLABELED` | row without a `Source` citation |
+| `WUBU_E_ARTIFACT_STALE` | manifest freshness check fails (§6.2) |
+| `WUBU_E_BOUNDARY_LENGTH` | malformed table shape (see §6.4) |
+| `WUBU_E_CAPACITY_LIMIT` | more rows than the 15-benchmark capacity limit |
+| `WUBU_E_HASH_MISMATCH` | derived delta/oracle disagrees with recorded artifact |
+| `WUBU_E_CONFIG_RANGE` | standards threshold outside its valid range (§6.5) |
+
+### 6.4 Boundary coverage for standards tables
+
+The standards renderer/validator exercises every edge shape explicitly and has
+a scalar fallback for each — no width assumptions, no partial table:
+
+| Shape | Concrete input | Required outcome |
+|-------|----------------|------------------|
+| empty | zero-row reference block or `{}` | `WUBU_E_ARTIFACT_EMPTY` / `WUBU_E_SCHEMA_MISSING_KEY`; never a pass |
+| singleton | a reference block with 1 benchmark row | valid one-row table, deterministic digest |
+| unaligned | 15 Qwen3 rows (odd, not a power of two) | all 15 processed, sorted, no padding read past the table |
+| non-multiple-width | row counts 1..31 not divisible by 8/16 | scalar path handles the remainder identically |
+| capacity limit | 15 rows accepted; a 16th row | 16th row rejected with `WUBU_E_CAPACITY_LIMIT` |
+| boundary sweep | 1,000 seed-derived lengths/shapes | 100% handled, 0 memory faults, 0 leaks |
+| unreported | `—` in a cell | carried as a sentinel, excluded from derived stats, never `0` |
+
+### 6.5 Config thresholds for standards
+
+No threshold in this document is a literal constant in the audit path:
+
+| `WuBuConfig` field | CLI flag | Valid range | Purpose |
+|--------------------|----------|-------------|---------|
+| `omni_degradation_tolerance_pct` | `--omni-tolerance-pct` | `0.0 .. 100.0` (default `0.5`) | §3.4 zero-degradation gate |
+| `standards_contamination_max_hits` | `--contam-max-hits` | `0 .. 1000000` (default `0`) | §4.2 decontamination gate |
+| `standards_min_live_benchmarks` | `--min-live-benchmarks` | `0 .. 15` | live-vs-offline disclosure gate |
+| `standards_max_gap_warn_pp` | `--max-gap-warn-pp` | `0.0 .. 100.0` | gap regression warning bound |
+| `standards_oracle_tolerance` | `--oracle-tol` | `0.0 .. 1e-2` (default `1e-4`) | numeric delta oracle (§6.6) |
+| `standards_reference_max_age_seconds` | `--reference-max-age-seconds` | `60 .. 2592000` | reference freshness window |
+| `standards_max_rows` | `--max-rows` | `1 .. 100000` (default `15`) | table capacity limit (§6.4) |
+| `standards_workers` | `--workers` | `1 .. 64` | parallel table render (§6.7) |
+
+Out-of-range values return `WUBU_E_CONFIG_RANGE`; every field is folded into
+the `config_fingerprint` shared with the baseline report.
+
+### 6.6 Oracle, fuzz, parallel scaling & footprint
+
+- **Oracle:** `Delta (pp)` per row and the Qwen3-0.6B gap are checked against an
+  exact `Decimal` reference over ≥ 3 seeds. Numeric tolerance is
+  `standards_oracle_tolerance` (default `<= 1e-4` relative); discrete columns
+  (benchmark key, setting, metric name, `Source`) must match exactly (100%).
+- **Fuzz:** the deterministic malformed-input corpus from
+  `LIVE_QWEN_BASELINE.md` §10.2 also runs against the standards validator:
+  truncated JSON, missing keys, NaN/Inf/1e999, wrong types, unlabeled `Source`,
+  duplicate benchmark rows, over-capacity tables and 1,000 boundary shapes.
+  Every fixture must return its exact error code in `<= 2 s` with 0 leaks and
+  0 sanitizer findings.
+- **Parallel/cached render:** `--workers N` renders per-section rows in parallel
+  with a content-addressed cache and merges in deterministic `(section, machine
+  index)` order, achieving `>= 2.0x` speedup at 4 workers with byte-identical
+  output.
+- **Footprint:** streamed parsing, `<= 50 MB` rendered artifact footprint, and
+  `<= 5%` overhead relative to a 1 GB checkpoint; over-budget runs fail with
+  `WUBU_E_SIZE_BUDGET`.
+- **Compact output:** `checkpoints/qwen_standards_table.jsonl` (one record per
+  row, schema-validated, canonical key order, sorted by section then benchmark)
+  with a SHA-256 summary digest written to
+  `checkpoints/qwen_standards_summary.sha256`; `>= 3x` smaller than the pretty
+  table form.
+- **Telemetry & manifest:** per-call counters and timing are appended to
+  `checkpoints/scorecard_history.jsonl` (§14 of the baseline report), and every
+  run writes a replayable `checkpoints/standard_manifest.json` with source
+  commit, binary/checkpoint hashes, seeds, config fingerprint, gate results and
+  the replay command. Replay must reproduce byte-identical output or fail with
+  `WUBU_E_HASH_MISMATCH`.
+
+---
+
+## 7. Reproduce
 
 ```bash
 make clean && make -j4 all && make -j4 fast
@@ -281,5 +426,12 @@ python3 scripts/wubu_qwen_eval.py --self-test
 python3 scripts/wubu_qwen_eval.py --checkpoint checkpoints/wubu.wubu \
   --bin ./wubu_fast --train-data data/wubu_train.txt \
   --out checkpoints/qwen_standard_eval.json
+python3 scripts/wubu_qwen_eval.py --replay checkpoints/standard_manifest.json
 STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh
+python3 scripts/wubu_gap_orchestrator.py --self-test
 ```
+
+The renderer gates in §6.2–§6.6 (schema validation, stale-artifact rejection,
+boundary sweep, fuzz corpus, differential oracle, parallel scaling and manifest
+replay) are fail-closed: any of the deterministic error codes in §6.3 makes the
+gate non-zero rather than emitting an unlabeled or stale cell.
