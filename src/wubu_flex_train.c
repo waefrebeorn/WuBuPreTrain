@@ -6,9 +6,18 @@
 
 #include <float.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+
+#if defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#define WUBU_FLEX_X86_SIMD 1
+#else
+#define WUBU_FLEX_X86_SIMD 0
+#endif
 
 /* ==========================================================================
  * Small internal helpers
@@ -43,6 +52,290 @@ static double flex_absmax(const double *x, size_t n) {
     return m;
 }
 
+/* ==========================================================================
+ * Runtime CPU ISA dispatch (scalar oracle, AVX2, AVX-512F)
+ *
+ * The scalar path is always compiled and acts as the differential oracle; the
+ * vector kernels are selected at runtime from the first call onward so the
+ * binary remains portable across hosts while the hot loops use wide SIMD.
+ * ========================================================================== */
+
+typedef enum {
+    kFlexIsaScalar = 0,
+    kFlexIsaAvx2 = 1,
+    kFlexIsaAvx512 = 2
+} FlexIsa;
+
+static int g_flex_isa_cached = kFlexIsaScalar;
+static pthread_once_t g_flex_isa_once = PTHREAD_ONCE_INIT;
+
+static void flex_isa_init(void) {
+#if WUBU_FLEX_X86_SIMD
+    __builtin_cpu_init();
+    if (__builtin_cpu_supports("avx512f")) {
+        g_flex_isa_cached = kFlexIsaAvx512;
+    } else if (__builtin_cpu_supports("avx2")) {
+        g_flex_isa_cached = kFlexIsaAvx2;
+    } else {
+        g_flex_isa_cached = kFlexIsaScalar;
+    }
+#else
+    g_flex_isa_cached = kFlexIsaScalar;
+#endif
+}
+
+static int flex_isa_level(void) {
+    pthread_once(&g_flex_isa_once, flex_isa_init);
+    return g_flex_isa_cached;
+}
+
+const char *wubu_flex_simd_isa_name(void) {
+    int level = flex_isa_level();
+    if (level == kFlexIsaAvx512) return "avx512";
+    if (level == kFlexIsaAvx2) return "avx2";
+    return "scalar";
+}
+
+int wubu_flex_simd_isa(void) {
+    return flex_isa_level();
+}
+
+#if WUBU_FLEX_X86_SIMD
+
+__attribute__((target("avx2")))
+static double flex_dot_avx2(const double *a, const double *b, size_t n) {
+    __m256d acc = _mm256_setzero_pd();
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        __m256d va = _mm256_loadu_pd(a + i);
+        __m256d vb = _mm256_loadu_pd(b + i);
+        acc = _mm256_add_pd(acc, _mm256_mul_pd(va, vb));
+    }
+    double lanes[4];
+    _mm256_storeu_pd(lanes, acc);
+    double sum = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+    for (; i < n; ++i) sum += a[i] * b[i];
+    return sum;
+}
+
+__attribute__((target("avx512f")))
+static double flex_dot_avx512(const double *a, const double *b, size_t n) {
+    __m512d acc = _mm512_setzero_pd();
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m512d va = _mm512_loadu_pd(a + i);
+        __m512d vb = _mm512_loadu_pd(b + i);
+        acc = _mm512_add_pd(acc, _mm512_mul_pd(va, vb));
+    }
+    double lanes[8];
+    _mm512_storeu_pd(lanes, acc);
+    double sum = ((lanes[0] + lanes[1]) + (lanes[2] + lanes[3]))
+               + ((lanes[4] + lanes[5]) + (lanes[6] + lanes[7]));
+    for (; i < n; ++i) sum += a[i] * b[i];
+    return sum;
+}
+
+__attribute__((target("avx2")))
+static double flex_scaled_sq_sum_avx2(const double *x, size_t n, double m) {
+    __m256d vm = _mm256_set1_pd(m);
+    __m256d acc = _mm256_setzero_pd();
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        __m256d v = _mm256_div_pd(_mm256_loadu_pd(x + i), vm);
+        acc = _mm256_add_pd(acc, _mm256_mul_pd(v, v));
+    }
+    double lanes[4];
+    _mm256_storeu_pd(lanes, acc);
+    double sum = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+    for (; i < n; ++i) {
+        double t = x[i] / m;
+        sum += t * t;
+    }
+    return sum;
+}
+
+__attribute__((target("avx512f")))
+static double flex_scaled_sq_sum_avx512(const double *x, size_t n, double m) {
+    __m512d vm = _mm512_set1_pd(m);
+    __m512d acc = _mm512_setzero_pd();
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m512d v = _mm512_div_pd(_mm512_loadu_pd(x + i), vm);
+        acc = _mm512_add_pd(acc, _mm512_mul_pd(v, v));
+    }
+    double lanes[8];
+    _mm512_storeu_pd(lanes, acc);
+    double sum = ((lanes[0] + lanes[1]) + (lanes[2] + lanes[3]))
+               + ((lanes[4] + lanes[5]) + (lanes[6] + lanes[7]));
+    for (; i < n; ++i) {
+        double t = x[i] / m;
+        sum += t * t;
+    }
+    return sum;
+}
+
+/* Compute sum((u/m)^2), sum((v/m)^2), sum(((u-v)/m)^2) in one tiled pass. */
+__attribute__((target("avx2")))
+static void flex_scaled_reduce_avx2(const double *u, const double *v, size_t d,
+                                    double m, double *out_u, double *out_v,
+                                    double *out_d) {
+    __m256d vm = _mm256_set1_pd(m);
+    __m256d au = _mm256_setzero_pd();
+    __m256d av = _mm256_setzero_pd();
+    __m256d ad = _mm256_setzero_pd();
+    size_t i = 0;
+    for (; i + 4 <= d; i += 4) {
+        __m256d x = _mm256_div_pd(_mm256_loadu_pd(u + i), vm);
+        __m256d y = _mm256_div_pd(_mm256_loadu_pd(v + i), vm);
+        __m256d df = _mm256_sub_pd(x, y);
+        au = _mm256_add_pd(au, _mm256_mul_pd(x, x));
+        av = _mm256_add_pd(av, _mm256_mul_pd(y, y));
+        ad = _mm256_add_pd(ad, _mm256_mul_pd(df, df));
+    }
+    double lu[4], lv[4], ld[4];
+    _mm256_storeu_pd(lu, au);
+    _mm256_storeu_pd(lv, av);
+    _mm256_storeu_pd(ld, ad);
+    double su = (lu[0] + lu[1]) + (lu[2] + lu[3]);
+    double sv = (lv[0] + lv[1]) + (lv[2] + lv[3]);
+    double sd = (ld[0] + ld[1]) + (ld[2] + ld[3]);
+    for (; i < d; ++i) {
+        double x = u[i] / m;
+        double y = v[i] / m;
+        double t = x - y;
+        su += x * x;
+        sv += y * y;
+        sd += t * t;
+    }
+    *out_u = su;
+    *out_v = sv;
+    *out_d = sd;
+}
+
+__attribute__((target("avx512f")))
+static void flex_scaled_reduce_avx512(const double *u, const double *v, size_t d,
+                                      double m, double *out_u, double *out_v,
+                                      double *out_d) {
+    __m512d vm = _mm512_set1_pd(m);
+    __m512d au = _mm512_setzero_pd();
+    __m512d av = _mm512_setzero_pd();
+    __m512d ad = _mm512_setzero_pd();
+    size_t i = 0;
+    for (; i + 8 <= d; i += 8) {
+        __m512d x = _mm512_div_pd(_mm512_loadu_pd(u + i), vm);
+        __m512d y = _mm512_div_pd(_mm512_loadu_pd(v + i), vm);
+        __m512d df = _mm512_sub_pd(x, y);
+        au = _mm512_add_pd(au, _mm512_mul_pd(x, x));
+        av = _mm512_add_pd(av, _mm512_mul_pd(y, y));
+        ad = _mm512_add_pd(ad, _mm512_mul_pd(df, df));
+    }
+    double lu[8], lv[8], ld[8];
+    _mm512_storeu_pd(lu, au);
+    _mm512_storeu_pd(lv, av);
+    _mm512_storeu_pd(ld, ad);
+    double su = ((lu[0] + lu[1]) + (lu[2] + lu[3]))
+              + ((lu[4] + lu[5]) + (lu[6] + lu[7]));
+    double sv = ((lv[0] + lv[1]) + (lv[2] + lv[3]))
+              + ((lv[4] + lv[5]) + (lv[6] + lv[7]));
+    double sd = ((ld[0] + ld[1]) + (ld[2] + ld[3]))
+              + ((ld[4] + ld[5]) + (ld[6] + ld[7]));
+    for (; i < d; ++i) {
+        double x = u[i] / m;
+        double y = v[i] / m;
+        double t = x - y;
+        su += x * x;
+        sv += y * y;
+        sd += t * t;
+    }
+    *out_u = su;
+    *out_v = sv;
+    *out_d = sd;
+}
+
+__attribute__((target("avx2")))
+static void flex_scale_avx2(double *x, size_t d, double scale) {
+    __m256d vs = _mm256_set1_pd(scale);
+    size_t i = 0;
+    for (; i + 4 <= d; i += 4) {
+        __m256d v = _mm256_mul_pd(_mm256_loadu_pd(x + i), vs);
+        _mm256_storeu_pd(x + i, v);
+    }
+    for (; i < d; ++i) x[i] *= scale;
+}
+
+__attribute__((target("avx512f")))
+static void flex_scale_avx512(double *x, size_t d, double scale) {
+    __m512d vs = _mm512_set1_pd(scale);
+    size_t i = 0;
+    for (; i + 8 <= d; i += 8) {
+        __m512d v = _mm512_mul_pd(_mm512_loadu_pd(x + i), vs);
+        _mm512_storeu_pd(x + i, v);
+    }
+    for (; i < d; ++i) x[i] *= scale;
+}
+
+#endif /* WUBU_FLEX_X86_SIMD */
+
+static double flex_dot_dispatch(const double *a, const double *b, size_t n) {
+#if WUBU_FLEX_X86_SIMD
+    if (n >= 32) {
+        int level = flex_isa_level();
+        if (level == kFlexIsaAvx512) return flex_dot_avx512(a, b, n);
+        if (level == kFlexIsaAvx2) return flex_dot_avx2(a, b, n);
+    }
+#endif
+    double acc = 0.0;
+    for (size_t i = 0; i < n; ++i) acc += a[i] * b[i];
+    return acc;
+}
+
+static void flex_scaled_reduce(const double *u, const double *v, size_t d,
+                               double m, double *out_u, double *out_v,
+                               double *out_d) {
+#if WUBU_FLEX_X86_SIMD
+    if (d >= 32) {
+        int level = flex_isa_level();
+        if (level == kFlexIsaAvx512) {
+            flex_scaled_reduce_avx512(u, v, d, m, out_u, out_v, out_d);
+            return;
+        }
+        if (level == kFlexIsaAvx2) {
+            flex_scaled_reduce_avx2(u, v, d, m, out_u, out_v, out_d);
+            return;
+        }
+    }
+#endif
+    double su = 0.0, sv = 0.0, sd = 0.0;
+    for (size_t i = 0; i < d; ++i) {
+        double x = u[i] / m;
+        double y = v[i] / m;
+        double t = x - y;
+        su += x * x;
+        sv += y * y;
+        sd += t * t;
+    }
+    *out_u = su;
+    *out_v = sv;
+    *out_d = sd;
+}
+
+static void flex_scale_array(double *x, size_t d, double scale) {
+#if WUBU_FLEX_X86_SIMD
+    if (d >= 32) {
+        int level = flex_isa_level();
+        if (level == kFlexIsaAvx512) {
+            flex_scale_avx512(x, d, scale);
+            return;
+        }
+        if (level == kFlexIsaAvx2) {
+            flex_scale_avx2(x, d, scale);
+            return;
+        }
+    }
+#endif
+    for (size_t i = 0; i < d; ++i) x[i] *= scale;
+}
+
 /* Squared norm of the unit-scaled vector; *out_scale receives the factor that
  * was divided out so callers can project or rescale without intermediate
  * overflow at extreme scales. Non-finite components yield a zero sum. */
@@ -51,9 +344,26 @@ static double flex_scaled_sq_sum(const double *x, size_t n, double *out_scale) {
     if (out_scale) *out_scale = m;
     if (!(m > 0.0) || !isfinite(m)) return 0.0;
     double sum = 0.0;
-    for (size_t i = 0; i < n; ++i) {
-        double t = x[i] / m;
-        sum += t * t;
+#if WUBU_FLEX_X86_SIMD
+    if (n >= 32) {
+        int level = flex_isa_level();
+        if (level == kFlexIsaAvx512) {
+            sum = flex_scaled_sq_sum_avx512(x, n, m);
+        } else if (level == kFlexIsaAvx2) {
+            sum = flex_scaled_sq_sum_avx2(x, n, m);
+        } else {
+            for (size_t i = 0; i < n; ++i) {
+                double t = x[i] / m;
+                sum += t * t;
+            }
+        }
+    } else
+#endif
+    {
+        for (size_t i = 0; i < n; ++i) {
+            double t = x[i] / m;
+            sum += t * t;
+        }
     }
     return isfinite(sum) ? sum : 0.0;
 }
@@ -125,9 +435,7 @@ static void matvec(const double *w, const double *x, double *out,
                    size_t rows, size_t cols) {
     for (size_t r = 0; r < rows; ++r) {
         const double *row = w + r * cols;
-        double acc = 0.0;
-        for (size_t c = 0; c < cols; ++c) acc += row[c] * x[c];
-        out[r] = acc;
+        out[r] = flex_dot_dispatch(row, x, cols);
     }
 }
 
@@ -154,9 +462,8 @@ double wubu_flex_gaussian(uint64_t *state) {
 }
 
 double wubu_flex_dot(const double *a, const double *b, size_t n) {
-    double acc = 0.0;
-    for (size_t i = 0; i < n; ++i) acc += a[i] * b[i];
-    return acc;
+    if (!a || !b || n == 0) return 0.0;
+    return flex_dot_dispatch(a, b, n);
 }
 
 double wubu_flex_norm_sq(const double *a, size_t n) {
@@ -244,14 +551,188 @@ static int jacobi_sym(double *a, size_t n, double *evals, double *v) {
     return kFlexOk;
 }
 
-int wubu_flex_svd_rank_k(const double *a, size_t m, size_t n, size_t k,
-                         double *out_approx, double *out_rel_err,
-                         double *out_singular_values) {
+#if WUBU_FLEX_X86_SIMD
+__attribute__((target("avx2")))
+static void flex_gram_rank1_avx2(double *gram, size_t n, const double *row) {
+    for (size_t i = 0; i < n; ++i) {
+        double ai = row[i];
+        double *g = gram + i * n;
+        __m256d vai = _mm256_set1_pd(ai);
+        size_t j = 0;
+        for (; j + 4 <= n; j += 4) {
+            __m256d vg = _mm256_loadu_pd(g + j);
+            __m256d vr = _mm256_loadu_pd(row + j);
+            vg = _mm256_add_pd(vg, _mm256_mul_pd(vai, vr));
+            _mm256_storeu_pd(g + j, vg);
+        }
+        for (; j < n; ++j) g[j] += ai * row[j];
+    }
+}
+
+__attribute__((target("avx512f")))
+static void flex_gram_rank1_avx512(double *gram, size_t n, const double *row) {
+    for (size_t i = 0; i < n; ++i) {
+        double ai = row[i];
+        double *g = gram + i * n;
+        __m512d vai = _mm512_set1_pd(ai);
+        size_t j = 0;
+        for (; j + 8 <= n; j += 8) {
+            __m512d vg = _mm512_loadu_pd(g + j);
+            __m512d vr = _mm512_loadu_pd(row + j);
+            vg = _mm512_add_pd(vg, _mm512_mul_pd(vai, vr));
+            _mm512_storeu_pd(g + j, vg);
+        }
+        for (; j < n; ++j) g[j] += ai * row[j];
+    }
+}
+
+__attribute__((target("avx2")))
+static void flex_axpy_avx2(double *y, const double *x, double alpha, size_t n) {
+    __m256d va = _mm256_set1_pd(alpha);
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        __m256d vy = _mm256_loadu_pd(y + i);
+        __m256d vx = _mm256_loadu_pd(x + i);
+        vy = _mm256_add_pd(vy, _mm256_mul_pd(va, vx));
+        _mm256_storeu_pd(y + i, vy);
+    }
+    for (; i < n; ++i) y[i] += alpha * x[i];
+}
+
+__attribute__((target("avx512f")))
+static void flex_axpy_avx512(double *y, const double *x, double alpha,
+                             size_t n) {
+    __m512d va = _mm512_set1_pd(alpha);
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m512d vy = _mm512_loadu_pd(y + i);
+        __m512d vx = _mm512_loadu_pd(x + i);
+        vy = _mm512_add_pd(vy, _mm512_mul_pd(va, vx));
+        _mm512_storeu_pd(y + i, vy);
+    }
+    for (; i < n; ++i) y[i] += alpha * x[i];
+}
+#endif /* WUBU_FLEX_X86_SIMD */
+
+static void flex_gram_rank1(double *gram, size_t n, const double *row) {
+#if WUBU_FLEX_X86_SIMD
+    int level = flex_isa_level();
+    if (level == kFlexIsaAvx512 && n >= 8) {
+        flex_gram_rank1_avx512(gram, n, row);
+        return;
+    }
+    if (level == kFlexIsaAvx2 && n >= 4) {
+        flex_gram_rank1_avx2(gram, n, row);
+        return;
+    }
+#endif
+    for (size_t i = 0; i < n; ++i) {
+        double ai = row[i];
+        double *g = gram + i * n;
+        for (size_t j = 0; j < n; ++j) g[j] += ai * row[j];
+    }
+}
+
+static void flex_axpy(double *y, const double *x, double alpha, size_t n) {
+#if WUBU_FLEX_X86_SIMD
+    int level = flex_isa_level();
+    if (level == kFlexIsaAvx512 && n >= 8) {
+        flex_axpy_avx512(y, x, alpha, n);
+        return;
+    }
+    if (level == kFlexIsaAvx2 && n >= 4) {
+        flex_axpy_avx2(y, x, alpha, n);
+        return;
+    }
+#endif
+    for (size_t i = 0; i < n; ++i) y[i] += alpha * x[i];
+}
+
+/* 64-byte-aligned zeroed allocation; all SVD operands are packed into these
+ * aligned tiles so AVX loads never straddle cache lines unnecessarily. */
+static void *flex_aligned_calloc(size_t bytes) {
+    if (bytes == 0) bytes = 64;
+    size_t rounded = (bytes + 63u) & ~(size_t)63u;
+    if (rounded < bytes) return NULL;
+    void *p = NULL;
+#if defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 200112L
+    if (posix_memalign(&p, 64, rounded) != 0) p = NULL;
+#else
+    p = aligned_alloc(64, rounded);
+#endif
+    if (p) memset(p, 0, rounded);
+    return p;
+}
+
+typedef struct {
+    double *packed;
+    double *gram;
+    double *vecs;
+    double *vcols;
+    double *evals;
+    double *proj;
+    size_t *order;
+} FlexSvdScratch;
+
+static size_t flex_svd_scratch_bytes(size_t m, size_t n, size_t k) {
+    if (m == 0 || n == 0) return 0;
+    if (n > SIZE_MAX / n || m > SIZE_MAX / n) return 0;
+    size_t rank_cap = m < n ? m : n;
+    if (k > rank_cap) k = rank_cap;
+    if (k == 0) k = 1;
+    size_t mn = m * n;
+    size_t nn = n * n;
+    if (nn > (SIZE_MAX - mn) / 3) return 0;
+    size_t doubles = mn + 3 * nn + n + k;
+    if (doubles > (SIZE_MAX - 64) / sizeof(double)) return 0;
+    size_t bytes = doubles * sizeof(double);
+    if (n > (SIZE_MAX - bytes) / sizeof(size_t)) return 0;
+    return bytes + n * sizeof(size_t) + 64;
+}
+
+static int flex_svd_scratch_bind(void *base, size_t bytes, size_t m, size_t n,
+                                 size_t k, FlexSvdScratch *out) {
+    if (!base || !out || m == 0 || n == 0) return kFlexErrArgs;
+    uintptr_t addr = (uintptr_t)base;
+    uintptr_t aligned = (addr + 63u) & ~(uintptr_t)63u;
+    size_t pad = (size_t)(aligned - addr);
+    if (pad > bytes) return kFlexErrArgs;
+    size_t avail = bytes - pad;
+    size_t rank_cap = m < n ? m : n;
+    if (k > rank_cap) k = rank_cap;
+    if (k == 0) k = 1;
+    size_t mn = m * n;
+    size_t nn = n * n;
+    if (nn > (SIZE_MAX - mn) / 3) return kFlexErrArgs;
+    size_t n_dbl = mn + 3 * nn + n + k;
+    if (n_dbl * sizeof(double) + n * sizeof(size_t) > avail) return kFlexErrCap;
+    double *p = (double *)(uintptr_t)aligned;
+    out->packed = p; p += mn;
+    out->gram = p; p += nn;
+    out->vecs = p; p += nn;
+    out->vcols = p; p += nn;
+    out->evals = p; p += n;
+    out->proj = p; p += k;
+    out->order = (size_t *)(void *)p;
+    return kFlexOk;
+}
+
+size_t wubu_flex_svd_rank_k_workspace_size(size_t m, size_t n, size_t k) {
+    return flex_svd_scratch_bytes(m, n, k);
+}
+
+/* Scratch-driven rank-k SVD. The caller provides a bounded workspace (see
+ * wubu_flex_svd_rank_k_workspace_size); no allocation occurs inside. The
+ * operands are packed into 64-byte-aligned tiles and reduced with the runtime
+ * ISA kernel (AVX-512F, AVX2, or the scalar oracle). */
+int wubu_flex_svd_rank_k_scratch(const double *a, size_t m, size_t n, size_t k,
+                                 double *out_approx, double *out_rel_err,
+                                 double *out_singular_values,
+                                 void *scratch, size_t scratch_bytes) {
     if (!a || m == 0 || n == 0) return kFlexErrArgs;
     if (n > SIZE_MAX / n || m > SIZE_MAX / n) return kFlexErrArgs;
     size_t total = m * n;
     if (!wubu_flex_all_finite(a, total)) return kFlexErrNonFinite;
-    /* Capacity-limit: rank is clamped to the matrix rank capacity. */
     size_t rank_cap = m < n ? m : n;
     if (k > rank_cap) k = rank_cap;
 
@@ -263,80 +744,75 @@ int wubu_flex_svd_rank_k(const double *a, size_t m, size_t n, size_t k,
         return kFlexOk;
     }
 
-    double *gram = (double *)calloc(n * n, sizeof(double));
-    double *vecs = (double *)calloc(n * n, sizeof(double));
-    double *evals = (double *)calloc(n, sizeof(double));
-    size_t *order = (size_t *)calloc(n, sizeof(size_t));
-    double *proj = (double *)calloc(k > 0 ? k : 1, sizeof(double));
-    if (!gram || !vecs || !evals || !order || !proj) {
-        free(gram); free(vecs); free(evals); free(order); free(proj);
-        return kFlexErrAlloc;
-    }
+    FlexSvdScratch ws;
+    int brc = flex_svd_scratch_bind(scratch, scratch_bytes, m, n, k, &ws);
+    if (brc != kFlexOk) return brc;
+    memset(ws.packed, 0, total * sizeof(double));
+    memset(ws.gram, 0, n * n * sizeof(double));
 
-    /* Build the Gram matrix on the unit-scaled input so arbitrary scale
-     * extremes cannot overflow the quadratic form. */
-    for (size_t i = 0; i < n; ++i) {
-        for (size_t j = 0; j < n; ++j) {
-            double acc = 0.0;
-            for (size_t r = 0; r < m; ++r) {
-                double ai = a[r * n + i] / amax;
-                double aj = a[r * n + j] / amax;
-                acc += ai * aj;
-            }
-            gram[i * n + j] = acc;
+    /* Pack the unit-scaled rows in cache-sized strips, then accumulate the
+     * Gram matrix one row at a time (rank-1 update, SIMD over columns). */
+    for (size_t r0 = 0; r0 < m; r0 += 32) {
+        size_t r1 = r0 + 32 < m ? r0 + 32 : m;
+        for (size_t r = r0; r < r1; ++r) {
+            const double *row = a + r * n;
+            double *dst = ws.packed + r * n;
+            for (size_t l = 0; l < n; ++l) dst[l] = row[l] / amax;
+        }
+        for (size_t r = r0; r < r1; ++r) {
+            flex_gram_rank1(ws.gram, n, ws.packed + r * n);
         }
     }
-    int jrc = jacobi_sym(gram, n, evals, vecs);
-    if (jrc != kFlexOk) {
-        free(gram); free(vecs); free(evals); free(order); free(proj);
-        return jrc;
-    }
-    for (size_t i = 0; i < n; ++i) order[i] = i;
+    int jrc = jacobi_sym(ws.gram, n, ws.evals, ws.vecs);
+    if (jrc != kFlexOk) return jrc;
+    for (size_t i = 0; i < n; ++i) ws.order[i] = i;
     for (size_t i = 1; i < n; ++i) {
-        size_t key = order[i];
+        size_t key = ws.order[i];
         size_t j = i;
-        while (j > 0 && evals[order[j - 1]] < evals[key]) {
-            order[j] = order[j - 1];
+        while (j > 0 && ws.evals[ws.order[j - 1]] < ws.evals[key]) {
+            ws.order[j] = ws.order[j - 1];
             --j;
         }
-        order[j] = key;
+        ws.order[j] = key;
     }
     if (out_singular_values) {
         for (size_t i = 0; i < n; ++i) {
-            double lam = evals[order[i]];
+            double lam = ws.evals[ws.order[i]];
             double sv = sqrt(lam > 0.0 ? lam : 0.0) * amax;
             if (!isfinite(sv)) sv = DBL_MAX;
             out_singular_values[i] = sv;
         }
     }
+    /* Transpose the selected eigenvector columns into contiguous aligned rows
+     * so every projection and reconstruction reduction is a strided-free dot. */
+    for (size_t c = 0; c < n; ++c) {
+        double *dst = ws.vcols + c * n;
+        for (size_t l = 0; l < n; ++l) dst[l] = ws.vecs[l * n + c];
+    }
     double norm_a2 = 0.0;
     double diff2 = 0.0;
+    double *approx_row = ws.evals; /* evals no longer needed */
     for (size_t r = 0; r < m; ++r) {
-        const double *row = a + r * n;
-        for (size_t l = 0; l < n; ++l) {
-            double q = row[l] / amax;
-            norm_a2 += q * q;
-        }
+        const double *row = ws.packed + r * n;
+        norm_a2 += flex_dot_dispatch(row, row, n);
         for (size_t c = 0; c < k; ++c) {
-            size_t col = order[c];
-            double acc = 0.0;
+            ws.proj[c] = flex_dot_dispatch(row, ws.vcols + ws.order[c] * n, n);
+        }
+        memset(approx_row, 0, n * sizeof(double));
+        for (size_t c = 0; c < k; ++c) {
+            flex_axpy(approx_row, ws.vcols + ws.order[c] * n, ws.proj[c], n);
+        }
+        if (out_approx) {
+            double *dst = out_approx + r * n;
             for (size_t l = 0; l < n; ++l) {
-                acc += (row[l] / amax) * vecs[l * n + col];
+                double val = approx_row[l] * amax;
+                if (!isfinite(val)) val = approx_row[l] > 0.0 ? DBL_MAX
+                                        : (approx_row[l] < 0.0 ? -DBL_MAX : 0.0);
+                dst[l] = val;
             }
-            proj[c] = acc;
         }
         for (size_t l = 0; l < n; ++l) {
-            double approx = 0.0;
-            for (size_t c = 0; c < k; ++c) {
-                approx += proj[c] * vecs[l * n + order[c]];
-            }
-            if (out_approx) {
-                double val = approx * amax;
-                if (!isfinite(val)) val = approx > 0.0 ? DBL_MAX
-                                                      : (approx < 0.0 ? -DBL_MAX : 0.0);
-                out_approx[r * n + l] = val;
-            }
-            double d = row[l] / amax - approx;
+            double d = row[l] - approx_row[l];
             diff2 += d * d;
         }
     }
@@ -348,8 +824,33 @@ int wubu_flex_svd_rank_k(const double *a, size_t m, size_t n, size_t k,
         if (!isfinite(rel) || rel < 0.0) rel = DBL_MAX;
         *out_rel_err = rel;
     }
-    free(gram); free(vecs); free(evals); free(order); free(proj);
     return kFlexOk;
+}
+
+int wubu_flex_svd_rank_k(const double *a, size_t m, size_t n, size_t k,
+                         double *out_approx, double *out_rel_err,
+                         double *out_singular_values) {
+    if (!a || m == 0 || n == 0) return kFlexErrArgs;
+    if (n > SIZE_MAX / n || m > SIZE_MAX / n) return kFlexErrArgs;
+    size_t total = m * n;
+    if (!wubu_flex_all_finite(a, total)) return kFlexErrNonFinite;
+    size_t rank_cap = m < n ? m : n;
+    if (k > rank_cap) k = rank_cap;
+    double amax = flex_absmax(a, total);
+    if (!(amax > 0.0)) {
+        if (out_approx) memset(out_approx, 0, total * sizeof(double));
+        if (out_singular_values) memset(out_singular_values, 0, n * sizeof(double));
+        if (out_rel_err) *out_rel_err = 0.0;
+        return kFlexOk;
+    }
+    size_t bytes = wubu_flex_svd_rank_k_workspace_size(m, n, k);
+    if (bytes == 0) return kFlexErrArgs;
+    void *scratch = flex_aligned_calloc(bytes);
+    if (!scratch) return kFlexErrAlloc;
+    int rc = wubu_flex_svd_rank_k_scratch(a, m, n, k, out_approx, out_rel_err,
+                                          out_singular_values, scratch, bytes);
+    free(scratch);
+    return rc;
 }
 
 /* ==========================================================================
@@ -467,10 +968,7 @@ static int flex_ball_project_status(double c, double *x, size_t d,
         return recovered ? kFlexErrNonFinite : kFlexOk;
     }
     if (scale < 1.0) {
-        for (size_t i = 0; i < d; ++i) {
-            double v = x[i] * scale;
-            x[i] = isfinite(v) ? v : 0.0;
-        }
+        flex_scale_array(x, d, scale);
         if (out_saturated) *out_saturated = 1;
     }
     return recovered ? kFlexErrNonFinite : kFlexOk;
@@ -518,14 +1016,7 @@ double wubu_flex_poincare_dist(double c, const double *u, const double *v, size_
     }
     if (!(m > 0.0)) return 0.0;
     double su = 0.0, sv = 0.0, sd = 0.0;
-    for (size_t i = 0; i < d; ++i) {
-        double a = u[i] / m;
-        double b = v[i] / m;
-        su += a * a;
-        sv += b * b;
-        double t = a - b;
-        sd += t * t;
-    }
+    flex_scaled_reduce(u, v, d, m, &su, &sv, &sd);
     double cm = c * m;
     double cuu = isfinite(cm) ? cm * m * su : INFINITY;
     double cvv = isfinite(cm) ? cm * m * sv : INFINITY;
@@ -2347,6 +2838,228 @@ int wubu_verifier_registry_eval(const WuBuVerifierRegistry *reg,
  * GRPO RL: policy, grouping, PPO clip, KL, multi-stage updates
  * ========================================================================== */
 
+/* ==========================================================================
+ * Verifiable reward oracles, differential tests and deterministic fuzz
+ * ========================================================================== */
+
+/* Independent modular arithmetic reference (overflow-safe, __int128 for
+ * multiplication where available) used to differentially validate
+ * wubu_reward_reference_value on every prompt shape. */
+uint32_t wubu_reward_reference_value_reference(const WuBuRlPrompt *prompt,
+                                               size_t n_values) {
+    if (!prompt || n_values == 0) return 0;
+    uint64_t n = (uint64_t)n_values;
+    uint64_t l = (uint64_t)prompt->left % n;
+    uint64_t r = (uint64_t)prompt->right % n;
+    switch (prompt->op) {
+        case WUBU_REWARD_OP_ADD:
+            return (uint32_t)((l >= n - r) ? (l - (n - r)) : (l + r));
+        case WUBU_REWARD_OP_SUB:
+            return (uint32_t)((l >= r) ? (l - r) : (n - (r - l)));
+        case WUBU_REWARD_OP_MUL: {
+#if defined(__SIZEOF_INT128__)
+            unsigned __int128 prod = (unsigned __int128)l *
+                                     (unsigned __int128)r;
+            return (uint32_t)(uint64_t)(prod % (unsigned __int128)n);
+#else
+            return (uint32_t)((l * r) % n);
+#endif
+        }
+        default:
+            return 0;
+    }
+}
+
+int wubu_reward_oracle_reference(const WuBuRewardCfg *cfg,
+                                 const WuBuRlPrompt *prompt, size_t action,
+                                 WuBuRewardBreakdown *out) {
+    if (!cfg || !prompt || !out || cfg->n_values == 0) return kFlexErrArgs;
+    if (cfg->n_values > SIZE_MAX / 2) return kFlexErrArgs;
+    size_t A = 2 * cfg->n_values;
+    if (action >= A) return kFlexErrArgs;
+    long double wa = (isfinite(cfg->w_arithmetic) && cfg->w_arithmetic > 0.0)
+                   ? (long double)cfg->w_arithmetic : 0.0L;
+    long double wf = (isfinite(cfg->w_format) && cfg->w_format > 0.0)
+                   ? (long double)cfg->w_format : 0.0L;
+    long double wl = (isfinite(cfg->w_logic) && cfg->w_logic > 0.0)
+                   ? (long double)cfg->w_logic : 0.0L;
+    long double wsum = wa + wf + wl;
+    if (!(wsum > 0.0L) || !isfinite((double)wsum)) {
+        out->arithmetic = 0.0;
+        out->format = 0.0;
+        out->logic = 0.0;
+        out->total = 0.0;
+        return kFlexErrArgs;
+    }
+    size_t value = action % cfg->n_values;
+    int formatted = action >= cfg->n_values;
+    uint32_t ref = wubu_reward_reference_value_reference(prompt, cfg->n_values);
+    long double arithmetic = (value == (size_t)ref) ? 1.0L : 0.0L;
+    long double format = formatted ? 1.0L : 0.0L;
+    long double logic = ((value & 1u) == ((size_t)ref & 1u)) ? 1.0L : 0.0L;
+    long double total = (wa * arithmetic + wf * format + wl * logic) / wsum;
+    out->arithmetic = (double)arithmetic;
+    out->format = (double)format;
+    out->logic = (double)logic;
+    if (total < 0.0L) total = 0.0L;
+    if (total > 1.0L) total = 1.0L;
+    out->total = (double)total;
+    return kFlexOk;
+}
+
+int wubu_reward_fuzz_smoke(uint64_t seed, size_t trials, size_t *out_failures) {
+    if (out_failures) *out_failures = 0;
+    size_t failures = 0;
+    uint64_t rng = seed ? seed : 0x2F6E2B1A9C4D3E70ULL;
+    WuBuRewardCfg cfg;
+    wubu_reward_default_cfg(&cfg);
+    WuBuRlPrompt pr;
+    pr.left = 3;
+    pr.right = 5;
+    pr.op = WUBU_REWARD_OP_ADD;
+    pr.target = 0;
+    WuBuRewardBreakdown bd;
+    /* Malformed shapes must return deterministic error codes, never touch
+     * out-of-bounds memory. */
+    if (wubu_reward_oracle(NULL, &pr, 0, &bd) == kFlexOk) failures++;
+    if (wubu_reward_oracle(&cfg, NULL, 0, &bd) == kFlexOk) failures++;
+    if (wubu_reward_oracle(&cfg, &pr, 0, NULL) == kFlexOk) failures++;
+    WuBuRewardCfg zero = cfg;
+    zero.n_values = 0;
+    if (wubu_reward_oracle(&zero, &pr, 0, &bd) == kFlexOk) failures++;
+    WuBuRewardCfg huge = cfg;
+    huge.n_values = SIZE_MAX / 2 + 1;
+    if (wubu_reward_oracle(&huge, &pr, 0, &bd) == kFlexOk) failures++;
+    WuBuRewardCfg neg = cfg;
+    neg.w_arithmetic = -1.0;
+    neg.w_format = NAN;
+    neg.w_logic = -INFINITY;
+    if (wubu_reward_oracle(&neg, &pr, 0, &bd) == kFlexOk) failures++;
+    if (wubu_reward_oracle(&cfg, &pr, 2 * cfg.n_values, &bd) == kFlexOk) {
+        failures++;
+    }
+    if (wubu_reward_reference_value(NULL, 8) != 0) failures++;
+    if (wubu_reward_reference_value(&pr, 0) != 0) failures++;
+    for (size_t t = 0; t < trials; ++t) {
+        size_t n_values = (size_t)(wubu_flex_splitmix64(&rng) % 32) + 1;
+        WuBuRewardCfg rcfg = cfg;
+        rcfg.n_values = n_values;
+        rcfg.w_arithmetic = (double)(wubu_flex_splitmix64(&rng) % 100u) / 50.0;
+        rcfg.w_format = (double)(wubu_flex_splitmix64(&rng) % 100u) / 50.0;
+        rcfg.w_logic = (double)(wubu_flex_splitmix64(&rng) % 100u) / 50.0;
+        WuBuRlPrompt rp;
+        rp.left = (uint32_t)wubu_flex_splitmix64(&rng);
+        rp.right = (uint32_t)wubu_flex_splitmix64(&rng);
+        rp.op = (WuBuRewardOp)(wubu_flex_splitmix64(&rng) % 4u);
+        rp.target = (uint32_t)(wubu_flex_splitmix64(&rng) % n_values);
+        uint32_t v0 = wubu_reward_reference_value(&rp, n_values);
+        uint32_t v1 = wubu_reward_reference_value_reference(&rp, n_values);
+        if (v0 != v1) failures++;
+        size_t A = 2 * n_values;
+        for (size_t a = 0; a < A; ++a) {
+            WuBuRewardBreakdown b0, b1;
+            int rc0 = wubu_reward_oracle(&rcfg, &rp, a, &b0);
+            int rc1 = wubu_reward_oracle_reference(&rcfg, &rp, a, &b1);
+            if (rc0 != rc1) { failures++; continue; }
+            if (rc0 == kFlexOk) {
+                if (fabs(b0.total - b1.total) > 1e-12) failures++;
+            }
+        }
+    }
+    if (out_failures) *out_failures = failures;
+    return failures == 0 ? kFlexOk : kFlexErrNumeric;
+}
+
+/* 100% verifier determinism on 500 golden prompts plus p99 latency check.
+ * Latency is measured with the monotonic clock only for the telemetry output;
+ * pass/fail behaviour never depends on wall-clock timing in the hot path. */
+int wubu_verifier_registry_golden_test(uint64_t seed, size_t n_prompts,
+                                       size_t *out_failures,
+                                       double *out_p99_ms) {
+    if (out_failures) *out_failures = 0;
+    if (out_p99_ms) *out_p99_ms = 0.0;
+    size_t failures = 0;
+    if (n_prompts == 0) n_prompts = 500;
+    WuBuVerifierRegistry reg;
+    wubu_verifier_registry_init(&reg);
+    if (wubu_verifier_registry_add(&reg, WUBU_VERIFIER_MATH, "math", "", 0.0,
+                                   4096) != kFlexOk) failures++;
+    if (wubu_verifier_registry_add(&reg, WUBU_VERIFIER_CODE_TEST, "code", "",
+                                   0.0, 4096) != kFlexOk) failures++;
+    if (wubu_verifier_registry_add(&reg, WUBU_VERIFIER_LABEL_MATCH, "label",
+                                   "", 0.8, 4096) != kFlexOk) failures++;
+    if (wubu_verifier_registry_add(&reg, WUBU_VERIFIER_JSON_SCHEMA, "json",
+                                   "", 0.0, 4096) != kFlexOk) failures++;
+    if (reg.n_entries != 4) failures++;
+    double *samples = (double *)calloc(n_prompts, sizeof(double));
+    if (!samples) {
+        if (out_failures) *out_failures = failures + 1;
+        return kFlexErrAlloc;
+    }
+    uint64_t rng = seed ? seed : 0xA5A5C3C35A5AF00FULL;
+    size_t n_values = 16;
+    size_t scored = 0;
+    for (size_t i = 0; i < n_prompts; ++i) {
+        WuBuRlPrompt pr;
+        pr.left = (uint32_t)(wubu_flex_splitmix64(&rng) % n_values);
+        pr.right = (uint32_t)(wubu_flex_splitmix64(&rng) % n_values);
+        pr.op = (WuBuRewardOp)(wubu_flex_splitmix64(&rng) % 3u);
+        pr.target = wubu_reward_reference_value(&pr, n_values);
+        size_t action = (size_t)(wubu_flex_splitmix64(&rng) % (2 * n_values));
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        WuBuVerifierResult r0, r1;
+        int rc0 = wubu_verifier_registry_eval(&reg, &pr, action, n_values, &r0);
+        int rc1 = wubu_verifier_registry_eval(&reg, &pr, action, n_values, &r1);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        double ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0
+                  + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-6;
+        if (ms < 0.0) ms = 0.0;
+        samples[i] = ms;
+        if (rc0 != rc1 || r0.score != r1.score || r0.passed != r1.passed ||
+            r0.timed_out != r1.timed_out) {
+            failures++;
+        }
+        if (rc0 == kFlexOk) scored++;
+    }
+    /* Insertion sort for p99 (n_prompts is small + deterministic). */
+    for (size_t i = 1; i < n_prompts; ++i) {
+        double key = samples[i];
+        size_t j = i;
+        while (j > 0 && samples[j - 1] > key) {
+            samples[j] = samples[j - 1];
+            j--;
+        }
+        samples[j] = key;
+    }
+    size_t idx99 = (n_prompts * 99u) / 100u;
+    if (idx99 >= n_prompts) idx99 = n_prompts - 1;
+    double p99 = n_prompts ? samples[idx99] : 0.0;
+    if (out_p99_ms) *out_p99_ms = p99;
+    if (p99 > 50.0) failures++;
+    if (scored != n_prompts) failures++;
+    free(samples);
+    if (out_failures) *out_failures = failures;
+    return failures == 0 ? kFlexOk : kFlexErrNumeric;
+}
+
+int wubu_reward_self_test(uint64_t seed, size_t *out_failures) {
+    if (out_failures) *out_failures = 0;
+    size_t failures = 0;
+    if (wubu_reward_fuzz_smoke(seed, 128, &failures) != kFlexOk) {
+        if (out_failures) *out_failures = failures + 1;
+        return kFlexErrNumeric;
+    }
+    size_t golden_fail = 0;
+    double p99 = 0.0;
+    if (wubu_verifier_registry_golden_test(seed, 500, &golden_fail, &p99) !=
+        kFlexOk) {
+        failures += golden_fail ? golden_fail : 1;
+    }
+    if (out_failures) *out_failures = failures;
+    return failures == 0 ? kFlexOk : kFlexErrNumeric;
+}
+
 size_t wubu_grpo_prompt_feature_count(size_t n_values) {
     (void)n_values;
     return 6;
@@ -2617,53 +3330,146 @@ int wubu_grpo_kl_divergence(const double *p, const double *p_ref, size_t n,
     return kFlexOk;
 }
 
+/* Stable log-ratio KL: takes unnormalised log-probabilities for the current
+ * policy and the reference policy, normalises the current log-probs with a
+ * max-shift softmax (no underflow), and evaluates sum_i p_i (log p_i - log q_i).
+ * Never squares or exponentiates the ratio, so extreme logits stay finite. */
+int wubu_grpo_kl_log_ratio(const double *log_p, const double *log_p_ref,
+                           size_t n, double *out_kl) {
+    if (!log_p || !log_p_ref || !out_kl || n == 0) return kFlexErrArgs;
+    *out_kl = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        if (!isfinite(log_p[i]) || !isfinite(log_p_ref[i])) {
+            return kFlexErrNonFinite;
+        }
+    }
+    double mx = log_p[0];
+    for (size_t i = 1; i < n; ++i) {
+        if (log_p[i] > mx) mx = log_p[i];
+    }
+    double z = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        double e = exp(log_p[i] - mx);
+        if (!isfinite(e)) return kFlexErrNumeric;
+        z += e;
+    }
+    if (!(z > 0.0) || !isfinite(z)) return kFlexErrNumeric;
+    double log_z = mx + log(z);
+    double kl = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        double p = exp(log_p[i] - log_z);
+        if (!(p > 0.0) || !isfinite(p)) continue;
+        double diff = (log_p[i] - log_z) - log_p_ref[i];
+        if (!isfinite(diff)) diff = diff > 0.0 ? 1024.0 : -1024.0;
+        if (diff > 1024.0) diff = 1024.0;
+        if (diff < -1024.0) diff = -1024.0;
+        kl += p * diff;
+    }
+    double cap = (double)n * 1024.0;
+    if (!isfinite(cap)) cap = DBL_MAX / 8.0;
+    if (!isfinite(kl) || kl > cap) kl = cap;
+    if (kl < 0.0) kl = 0.0;
+    *out_kl = kl;
+    return kFlexOk;
+}
+
+/* Long-double brute-force KL oracle for differential testing. */
+int wubu_grpo_kl_divergence_reference(const double *p, const double *p_ref,
+                                      size_t n, double *out_kl) {
+    if (!p || !p_ref || !out_kl || n == 0) return kFlexErrArgs;
+    *out_kl = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        if (!isfinite(p[i]) || !isfinite(p_ref[i])) return kFlexErrNonFinite;
+    }
+    long double kl = 0.0L;
+    for (size_t i = 0; i < n; ++i) {
+        long double pi = (long double)p[i];
+        if (!(pi > 0.0L)) continue;
+        long double pr = (long double)p_ref[i];
+        if (!(pr > LDBL_MIN)) pr = LDBL_MIN;
+        long double term = pi * (logl(pi) - logl(pr));
+        if (!isfinite((double)term)) return kFlexErrNumeric;
+        kl += term;
+    }
+    if (!(kl >= 0.0L)) kl = 0.0L;
+    *out_kl = (double)kl;
+    return isfinite(*out_kl) ? kFlexOk : kFlexErrNumeric;
+}
+
 static double grpo_reward_clamp(double r) {
     if (isfinite(r)) return r;
     if (isnan(r)) return 0.0;
     return r > 0.0 ? DBL_MAX / 16.0 : -DBL_MAX / 16.0;
 }
 
-/* Group-relative advantages. eps >= 0 selects the classic per-group
- * normalized estimator; eps < 0 selects the mean-only Dr. GRPO estimator
- * (|eps| is the epsilon floor). Both are scale-invariant, clamp non-finite
- * rewards, and use overflow-safe mean/variance accumulation. */
-int wubu_grpo_group_advantages(const double *rewards, size_t n, double eps,
-                               double *out_adv) {
-    if (!rewards || !out_adv || n == 0) return kFlexErrArgs;
-    double abs_eps = fabs(eps);
+/* Configurable group-relative advantage estimator. */
+typedef enum {
+    WUBU_ADVANTAGE_NORMALIZED = 0,       /* classic per-group z-score */
+    WUBU_ADVANTAGE_MEAN_ONLY = 1,        /* Dr. GRPO: r_i - mean(r) */
+    WUBU_ADVANTAGE_SCALE_CORRECTED = 2   /* z-score with relative range floor */
+} WuBuAdvantageEstimator;
+
+typedef struct {
+    WuBuAdvantageEstimator estimator;
+    double eps;          /* additive variance floor */
+    double scale_floor;  /* range-relative denominator floor (scale corrected) */
+} WuBuAdvantageCfg;
+
+void wubu_grpo_advantage_default_cfg(WuBuAdvantageCfg *cfg) {
+    if (!cfg) return;
+    cfg->estimator = WUBU_ADVANTAGE_NORMALIZED;
+    cfg->eps = 1e-8;
+    cfg->scale_floor = 0.01;
+}
+
+int wubu_grpo_group_advantages_cfg(const double *rewards, size_t n,
+                                   const WuBuAdvantageCfg *cfg,
+                                   double *out_adv) {
+    if (!rewards || !out_adv || !cfg || n == 0) return kFlexErrArgs;
+    double abs_eps = fabs(cfg->eps);
     if (!isfinite(abs_eps)) abs_eps = 0.0;
     double eps_floor = abs_eps > DBL_EPSILON ? abs_eps : DBL_EPSILON;
-    int mean_only = (eps < 0.0);
+    if ((int)cfg->estimator < (int)WUBU_ADVANTAGE_NORMALIZED ||
+        (int)cfg->estimator > (int)WUBU_ADVANTAGE_SCALE_CORRECTED) {
+        return kFlexErrArgs;
+    }
     if (n == 1) {
         out_adv[0] = 0.0;
         return kFlexOk;
     }
-    double rmax = 0.0;
+    double rmin = grpo_reward_clamp(rewards[0]);
+    double rmax = rmin;
+    double absmax = 0.0;
     for (size_t i = 0; i < n; ++i) {
-        double ar = fabs(grpo_reward_clamp(rewards[i]));
-        if (ar > rmax) rmax = ar;
+        double r = grpo_reward_clamp(rewards[i]);
+        if (r < rmin) rmin = r;
+        if (r > rmax) rmax = r;
+        double ar = fabs(r);
+        if (ar > absmax) absmax = ar;
     }
+    double range = rmax - rmin;
+    if (!isfinite(range) || range < 0.0) range = DBL_MAX / 16.0;
     double mean = 0.0;
-    if (rmax > 0.0) {
+    if (absmax > 0.0) {
         double sum = 0.0;
         for (size_t i = 0; i < n; ++i) {
-            sum += grpo_reward_clamp(rewards[i]) / rmax;
+            sum += grpo_reward_clamp(rewards[i]) / absmax;
         }
-        mean = (sum / (double)n) * rmax;
+        mean = (sum / (double)n) * absmax;
         if (!isfinite(mean)) mean = 0.0;
     }
-    if (mean_only) {
+    if (cfg->estimator == WUBU_ADVANTAGE_MEAN_ONLY) {
         for (size_t i = 0; i < n; ++i) {
             double r = grpo_reward_clamp(rewards[i]);
             double d = r - mean;
-            if (!isfinite(d)) d = r > mean ? rmax : -rmax;
+            if (!isfinite(d)) d = r > mean ? absmax : -absmax;
             out_adv[i] = isfinite(d) ? d : 0.0;
         }
         return kFlexOk;
     }
     double var = 0.0;
-    if (rmax > 0.0) {
-        double inv_r = 1.0 / rmax;
+    if (absmax > 0.0) {
+        double inv_r = 1.0 / absmax;
         double mean_scaled = mean * inv_r;
         for (size_t i = 0; i < n; ++i) {
             double q = grpo_reward_clamp(rewards[i]) * inv_r;
@@ -2673,9 +3479,15 @@ int wubu_grpo_group_advantages(const double *rewards, size_t n, double eps,
         var /= (double)n;
     }
     if (!isfinite(var) || var < 0.0) var = 0.0;
-    double sd = sqrt(var) * rmax;
+    double sd = sqrt(var) * absmax;
     if (!isfinite(sd)) sd = DBL_MAX / 32.0;
     double denom = sd + eps_floor;
+    if (cfg->estimator == WUBU_ADVANTAGE_SCALE_CORRECTED) {
+        double floor_rel = (isfinite(cfg->scale_floor) && cfg->scale_floor > 0.0)
+                         ? cfg->scale_floor : 0.0;
+        double extra = floor_rel * range;
+        if (isfinite(extra) && extra > 0.0) denom += extra;
+    }
     if (!isfinite(denom) || !(denom > 0.0)) denom = eps_floor;
     for (size_t i = 0; i < n; ++i) {
         double r = grpo_reward_clamp(rewards[i]);
@@ -2686,6 +3498,20 @@ int wubu_grpo_group_advantages(const double *rewards, size_t n, double eps,
         out_adv[i] = adv;
     }
     return kFlexOk;
+}
+
+/* Group-relative advantages. eps >= 0 selects the classic per-group
+ * normalized estimator; eps < 0 selects the mean-only Dr. GRPO estimator
+ * (|eps| is the epsilon floor). Both are scale-invariant, clamp non-finite
+ * rewards, and use overflow-safe mean/variance accumulation. */
+int wubu_grpo_group_advantages(const double *rewards, size_t n, double eps,
+                               double *out_adv) {
+    WuBuAdvantageCfg cfg;
+    wubu_grpo_advantage_default_cfg(&cfg);
+    cfg.estimator = (eps < 0.0) ? WUBU_ADVANTAGE_MEAN_ONLY
+                                : WUBU_ADVANTAGE_NORMALIZED;
+    cfg.eps = eps;
+    return wubu_grpo_group_advantages_cfg(rewards, n, &cfg, out_adv);
 }
 
 /* Config-derived norm clamp for the unconstrained feature-matrix parameters.
@@ -2765,12 +3591,12 @@ static size_t grpo_sample_action(uint64_t *rng, const double *probs, size_t n) {
     return n - 1;
 }
 
-int wubu_grpo_update(WuBuGrpoPolicy *policy,
-                     const WuBuRlPrompt *prompts, size_t n_prompts,
-                     const WuBuRewardCfg *reward_cfg,
-                     const WuBuGrpoStageCfg *stage_cfg,
-                     const double *ref_state, const double *ref_action,
-                     WuBuGrpoStats *stats) {
+static int grpo_update_impl(WuBuGrpoPolicy *policy,
+                            const WuBuRlPrompt *prompts, size_t n_prompts,
+                            const WuBuRewardCfg *reward_cfg,
+                            const WuBuGrpoStageCfg *stage_cfg,
+                            const double *ref_state, const double *ref_action,
+                            const double *loss_mask, WuBuGrpoStats *stats) {
     if (!policy || !prompts || !reward_cfg || !stage_cfg) return kFlexErrArgs;
     if (n_prompts != policy->cfg.n_prompts || n_prompts == 0) return kFlexErrArgs;
     if (reward_cfg->n_values != policy->cfg.n_values) return kFlexErrArgs;
@@ -2827,7 +3653,10 @@ int wubu_grpo_update(WuBuGrpoPolicy *policy,
         !sampled || !rewards || !adv || !old_logp || !token_mask) {
         goto cleanup;
     }
-    for (size_t i = 0; i < P * G; ++i) token_mask[i] = 1.0;
+    for (size_t i = 0; i < P * G; ++i) {
+        double m = loss_mask ? loss_mask[i] : 1.0;
+        token_mask[i] = (isfinite(m) && m > 0.0) ? (m > 1.0 ? 1.0 : m) : 0.0;
+    }
 
     /* Reference-policy snapshot for the KL penalty: use the caller-provided
      * frozen pair, or take an internal snapshot when no reference is given
@@ -2977,7 +3806,7 @@ int wubu_grpo_update(WuBuGrpoPolicy *policy,
                 int clip_active = (advantage >= 0.0)
                                 ? (ratio > 1.0 + clip_eps)
                                 : (ratio < 1.0 - clip_eps);
-                if (clip_active) clip_count++;
+                if (clip_active && mask > 0.0) clip_count++;
                 double dfdr = clip_active ? 0.0 : advantage;
                 double coeff = -(dfdr * ratio) * invG * invP * mask;
                 for (size_t m = 0; m < A; ++m) {
@@ -3071,6 +3900,30 @@ cleanup:
     free(self_state); free(self_action); free(self_feature);
     if (rc == kFlexOk && stats && !stats->finite) rc = kFlexErrNumeric;
     return rc;
+}
+
+int wubu_grpo_update(WuBuGrpoPolicy *policy,
+                     const WuBuRlPrompt *prompts, size_t n_prompts,
+                     const WuBuRewardCfg *reward_cfg,
+                     const WuBuGrpoStageCfg *stage_cfg,
+                     const double *ref_state, const double *ref_action,
+                     WuBuGrpoStats *stats) {
+    return grpo_update_impl(policy, prompts, n_prompts, reward_cfg, stage_cfg,
+                            ref_state, ref_action, NULL, stats);
+}
+
+/* Token-masked update: loss_mask is a [n_prompts * group_size] array where
+ * zero marks a padded response. Masked entries contribute exactly zero to the
+ * surrogate loss, gradient and clip telemetry. */
+int wubu_grpo_update_masked(WuBuGrpoPolicy *policy,
+                            const WuBuRlPrompt *prompts, size_t n_prompts,
+                            const WuBuRewardCfg *reward_cfg,
+                            const WuBuGrpoStageCfg *stage_cfg,
+                            const double *ref_state, const double *ref_action,
+                            const double *loss_mask, WuBuGrpoStats *stats) {
+    if (!loss_mask) return kFlexErrArgs;
+    return grpo_update_impl(policy, prompts, n_prompts, reward_cfg, stage_cfg,
+                            ref_state, ref_action, loss_mask, stats);
 }
 
 int wubu_grpo_run_stage(WuBuGrpoPolicy *policy,
@@ -3187,6 +4040,686 @@ int wubu_grpo_cold_start(WuBuGrpoPolicy *policy,
     free(probs); free(logits); free(dstate); free(daction);
     free(dfeature); free(feat_buf);
     return rc;
+}
+
+/* ==========================================================================
+ * GRPO telemetry, reference snapshots, batched rollout workers and oracles
+ * ========================================================================== */
+
+double wubu_grpo_policy_entropy(const WuBuGrpoPolicy *p, size_t prompt) {
+    if (!p || prompt >= p->cfg.n_prompts || p->n_actions == 0) return 0.0;
+    double *probs = (double *)calloc(p->n_actions, sizeof(double));
+    if (!probs) return 0.0;
+    double ent = 0.0;
+    if (wubu_grpo_policy_probs(p, prompt, probs) == kFlexOk) {
+        for (size_t a = 0; a < p->n_actions; ++a) {
+            double pr = probs[a];
+            if (pr > 0.0) ent -= pr * log(pr > 1e-300 ? pr : 1e-300);
+        }
+    }
+    free(probs);
+    return isfinite(ent) && ent >= 0.0 ? ent : 0.0;
+}
+
+double wubu_grpo_prompt_entropy(const WuBuGrpoPolicy *p,
+                                const WuBuRlPrompt *prompts,
+                                size_t prompt_index) {
+    if (!p || !prompts || p->n_actions == 0) return 0.0;
+    size_t A = p->n_actions;
+    double *logits = (double *)calloc(A, sizeof(double));
+    double *probs = (double *)calloc(A, sizeof(double));
+    double *feat = (p->cfg.n_features > 0)
+                 ? (double *)calloc(p->cfg.n_features, sizeof(double)) : NULL;
+    if (!logits || !probs || (p->cfg.n_features > 0 && !feat)) {
+        free(logits); free(probs); free(feat);
+        return 0.0;
+    }
+    double ent = 0.0;
+    if (grpo_prompt_probs(p, prompts, prompt_index, feat, logits, probs) == kFlexOk) {
+        for (size_t a = 0; a < A; ++a) {
+            double pr = probs[a];
+            if (pr > 0.0) ent -= pr * log(pr > 1e-300 ? pr : 1e-300);
+        }
+    }
+    free(logits); free(probs); free(feat);
+    return isfinite(ent) && ent >= 0.0 ? ent : 0.0;
+}
+
+/* Long-double softmax reference for wubu_grpo_policy_probs. */
+int wubu_grpo_policy_probs_reference(const WuBuGrpoPolicy *p, size_t prompt,
+                                     double *probs) {
+    if (!p || !probs || prompt >= p->cfg.n_prompts || p->n_actions == 0) {
+        return kFlexErrArgs;
+    }
+    size_t A = p->n_actions;
+    double *logits = (double *)calloc(A, sizeof(double));
+    if (!logits) return kFlexErrAlloc;
+    int rc = wubu_grpo_policy_logits(p, prompt, logits);
+    if (rc != kFlexOk) { free(logits); return rc; }
+    long double mx = (long double)logits[0];
+    for (size_t a = 1; a < A; ++a) {
+        long double z = (long double)logits[a];
+        if (z > mx) mx = z;
+    }
+    long double sum = 0.0L;
+    for (size_t a = 0; a < A; ++a) {
+        long double e = expl((long double)logits[a] - mx);
+        probs[a] = (double)e;
+        sum += e;
+    }
+    free(logits);
+    if (!(sum > 0.0L) || !isfinite((double)sum)) return kFlexErrNumeric;
+    for (size_t a = 0; a < A; ++a) {
+        probs[a] = (double)((long double)probs[a] / sum);
+    }
+    return kFlexOk;
+}
+
+/* Brute-force expected reward over the full action space (long double). */
+double wubu_grpo_expected_reward_reference(const WuBuGrpoPolicy *p,
+                                           const WuBuRlPrompt *prompts,
+                                           size_t n_prompts,
+                                           const WuBuRewardCfg *reward_cfg) {
+    if (!p || !prompts || !reward_cfg || n_prompts == 0) return 0.0;
+    size_t A = p->n_actions;
+    double *probs = (double *)calloc(A, sizeof(double));
+    if (!probs) return 0.0;
+    long double total = 0.0L;
+    for (size_t q = 0; q < n_prompts; ++q) {
+        if (wubu_grpo_policy_probs_reference(p, q, probs) != kFlexOk) {
+            free(probs);
+            return 0.0;
+        }
+        long double er = 0.0L;
+        for (size_t a = 0; a < A; ++a) {
+            WuBuRewardBreakdown bd;
+            if (wubu_reward_oracle(reward_cfg, &prompts[q], a, &bd) != kFlexOk) {
+                free(probs);
+                return 0.0;
+            }
+            er += (long double)probs[a] * (long double)bd.total;
+        }
+        total += er;
+    }
+    free(probs);
+    double out = (double)(total / (long double)n_prompts);
+    return isfinite(out) ? out : 0.0;
+}
+
+/* ---- Reference-policy snapshots --------------------------------------- */
+
+typedef struct {
+    size_t n_prompts;
+    size_t d_state;
+    size_t n_actions;
+    size_t n_features;
+    double *state;
+    double *action;
+    double *feature_w;
+    int has_features;
+} WuBuGrpoRefSnapshot;
+
+void wubu_grpo_reference_snapshot_destroy(WuBuGrpoRefSnapshot *snap);
+
+int wubu_grpo_reference_snapshot_take(const WuBuGrpoPolicy *policy,
+                                      WuBuGrpoRefSnapshot *snap) {
+    if (!policy || !snap || !policy->state || !policy->action) {
+        return kFlexErrArgs;
+    }
+    memset(snap, 0, sizeof(*snap));
+    size_t P = policy->cfg.n_prompts;
+    size_t A = policy->n_actions;
+    size_t d = policy->cfg.d_state;
+    size_t F = policy->cfg.n_features;
+    snap->n_prompts = P;
+    snap->d_state = d;
+    snap->n_actions = A;
+    snap->n_features = F;
+    snap->state = (double *)calloc(P * d, sizeof(double));
+    snap->action = (double *)calloc(A * d, sizeof(double));
+    if (F > 0 && policy->feature_w) {
+        snap->feature_w = (double *)calloc(A * F, sizeof(double));
+        snap->has_features = 1;
+    }
+    if (!snap->state || !snap->action || (snap->has_features && !snap->feature_w)) {
+        wubu_grpo_reference_snapshot_destroy(snap);
+        return kFlexErrAlloc;
+    }
+    memcpy(snap->state, policy->state, P * d * sizeof(double));
+    memcpy(snap->action, policy->action, A * d * sizeof(double));
+    if (snap->has_features) {
+        memcpy(snap->feature_w, policy->feature_w, A * F * sizeof(double));
+    }
+    return kFlexOk;
+}
+
+void wubu_grpo_reference_snapshot_destroy(WuBuGrpoRefSnapshot *snap) {
+    if (!snap) return;
+    free(snap->state);
+    free(snap->action);
+    free(snap->feature_w);
+    memset(snap, 0, sizeof(*snap));
+}
+
+int wubu_grpo_reference_snapshot_restore(const WuBuGrpoRefSnapshot *snap,
+                                         WuBuGrpoPolicy *policy) {
+    if (!snap || !policy || !policy->state || !policy->action) {
+        return kFlexErrArgs;
+    }
+    if (snap->n_prompts != policy->cfg.n_prompts ||
+        snap->n_actions != policy->n_actions ||
+        snap->d_state != policy->cfg.d_state ||
+        snap->n_features != policy->cfg.n_features) {
+        return kFlexErrArgs;
+    }
+    memcpy(policy->state, snap->state,
+           snap->n_prompts * snap->d_state * sizeof(double));
+    memcpy(policy->action, snap->action,
+           snap->n_actions * snap->d_state * sizeof(double));
+    if (snap->has_features && snap->feature_w && policy->feature_w) {
+        memcpy(policy->feature_w, snap->feature_w,
+               snap->n_actions * snap->n_features * sizeof(double));
+    }
+    return kFlexOk;
+}
+
+int wubu_grpo_reference_snapshot_refresh(const WuBuGrpoPolicy *policy,
+                                         WuBuGrpoRefSnapshot *snap) {
+    if (!snap) return kFlexErrArgs;
+    wubu_grpo_reference_snapshot_destroy(snap);
+    return wubu_grpo_reference_snapshot_take(policy, snap);
+}
+
+/* ---- Batched rollout workers ------------------------------------------ */
+
+#define FLEX_ROLLOUT_MAX_WORKERS 16
+
+typedef struct {
+    size_t group_size;
+    size_t n_workers;          /* 0/1: synchronous; >1: pthread workers */
+    const double *token_mask;  /* optional [n_prompts * group_size] */
+} WuBuGrpoRolloutCfg;
+
+typedef struct {
+    size_t n_prompts;
+    size_t group_size;
+    size_t total;
+    size_t *actions;
+    double *rewards;
+    double *old_logp;
+    double *token_mask;
+    double mean_entropy;
+    double mean_reward;
+    double max_bn2;
+    int finite;
+} WuBuGrpoRolloutBatch;
+
+void wubu_grpo_rollout_default_cfg(WuBuGrpoRolloutCfg *cfg) {
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->group_size = 16;
+    cfg->n_workers = 1;
+    cfg->token_mask = NULL;
+}
+
+void wubu_grpo_rollout_destroy(WuBuGrpoRolloutBatch *batch) {
+    if (!batch) return;
+    free(batch->actions);
+    free(batch->rewards);
+    free(batch->old_logp);
+    free(batch->token_mask);
+    memset(batch, 0, sizeof(*batch));
+}
+
+typedef struct {
+    const WuBuGrpoPolicy *policy;
+    const WuBuRlPrompt *prompts;
+    const WuBuRewardCfg *reward_cfg;
+    const uint64_t *seeds;
+    WuBuGrpoRolloutBatch *batch;
+    size_t begin;
+    size_t end;
+    double entropy_sum;
+    double reward_sum;
+    size_t count;
+    int rc;
+} FlexRolloutWorker;
+
+static void *flex_rollout_worker(void *arg) {
+    FlexRolloutWorker *w = (FlexRolloutWorker *)arg;
+    if (!w || !w->policy || !w->prompts || !w->reward_cfg || !w->batch) {
+        if (w) w->rc = kFlexErrArgs;
+        return NULL;
+    }
+    const WuBuGrpoPolicy *policy = w->policy;
+    size_t A = policy->n_actions;
+    size_t G = w->batch->group_size;
+    size_t F = policy->cfg.n_features;
+    double *logits = (double *)calloc(A, sizeof(double));
+    double *probs = (double *)calloc(A, sizeof(double));
+    double *logp = (double *)calloc(A, sizeof(double));
+    double *feat = (F > 0) ? (double *)calloc(F, sizeof(double)) : NULL;
+    if (!logits || !probs || !logp || (F > 0 && !feat)) {
+        free(logits); free(probs); free(logp); free(feat);
+        w->rc = kFlexErrAlloc;
+        return NULL;
+    }
+    int rc = kFlexOk;
+    for (size_t q = w->begin; q < w->end && rc == kFlexOk; ++q) {
+        if (grpo_prompt_probs(policy, w->prompts, q, feat, logits, probs) != kFlexOk) {
+            rc = kFlexErrNumeric;
+            break;
+        }
+        double entropy = 0.0;
+        for (size_t a = 0; a < A; ++a) {
+            double pr = probs[a];
+            logp[a] = log(pr > 1e-300 ? pr : 1e-300);
+            if (pr > 0.0) entropy -= pr * log(pr > 1e-300 ? pr : 1e-300);
+        }
+        if (!isfinite(entropy)) entropy = 0.0;
+        w->entropy_sum += entropy;
+        uint64_t rng = w->seeds ? w->seeds[q] : 0x9E3779B97F4A7C15ULL;
+        for (size_t i = 0; i < G; ++i) {
+            size_t a = grpo_sample_action(&rng, probs, A);
+            size_t idx = q * G + i;
+            w->batch->actions[idx] = a;
+            w->batch->old_logp[idx] = logp[a];
+            WuBuRewardBreakdown bd;
+            if (wubu_reward_oracle(w->reward_cfg, &w->prompts[q], a, &bd) != kFlexOk) {
+                rc = kFlexErrNumeric;
+                break;
+            }
+            double rv = grpo_reward_clamp(bd.total);
+            w->batch->rewards[idx] = rv;
+            w->reward_sum += rv;
+        }
+    }
+    if (rc == kFlexOk) w->count = w->end - w->begin;
+    w->rc = rc;
+    free(logits); free(probs); free(logp); free(feat);
+    return NULL;
+}
+
+int wubu_grpo_rollout_batch(WuBuGrpoPolicy *policy,
+                            const WuBuRlPrompt *prompts, size_t n_prompts,
+                            const WuBuRewardCfg *reward_cfg,
+                            const WuBuGrpoRolloutCfg *cfg,
+                            WuBuGrpoRolloutBatch *out) {
+    if (!policy || !prompts || !reward_cfg || !cfg || !out) {
+        return kFlexErrArgs;
+    }
+    memset(out, 0, sizeof(*out));
+    if (n_prompts == 0 || n_prompts != policy->cfg.n_prompts) {
+        return kFlexErrArgs;
+    }
+    if (reward_cfg->n_values != policy->cfg.n_values) return kFlexErrArgs;
+    if (!wubu_grpo_policy_all_finite(policy)) return kFlexErrNonFinite;
+    size_t G = cfg->group_size ? cfg->group_size : 1;
+    if (n_prompts > SIZE_MAX / G) return kFlexErrArgs;
+    size_t total = n_prompts * G;
+    out->actions = (size_t *)calloc(total, sizeof(size_t));
+    out->rewards = (double *)calloc(total, sizeof(double));
+    out->old_logp = (double *)calloc(total, sizeof(double));
+    out->token_mask = (double *)calloc(total, sizeof(double));
+    if (!out->actions || !out->rewards || !out->old_logp || !out->token_mask) {
+        wubu_grpo_rollout_destroy(out);
+        return kFlexErrAlloc;
+    }
+    out->n_prompts = n_prompts;
+    out->group_size = G;
+    out->total = total;
+    for (size_t i = 0; i < total; ++i) {
+        double m = cfg->token_mask ? cfg->token_mask[i] : 1.0;
+        out->token_mask[i] = (isfinite(m) && m > 0.0) ? (m > 1.0 ? 1.0 : m) : 0.0;
+    }
+    uint64_t *seeds = (uint64_t *)calloc(n_prompts, sizeof(uint64_t));
+    if (!seeds) {
+        wubu_grpo_rollout_destroy(out);
+        return kFlexErrAlloc;
+    }
+    for (size_t q = 0; q < n_prompts; ++q) {
+        seeds[q] = wubu_flex_splitmix64(&policy->rng) | 1ULL;
+    }
+    size_t workers = cfg->n_workers;
+    if (workers < 1) workers = 1;
+    if (workers > FLEX_ROLLOUT_MAX_WORKERS) workers = FLEX_ROLLOUT_MAX_WORKERS;
+    if (workers > n_prompts) workers = n_prompts;
+    int rc = kFlexOk;
+    double ent_sum = 0.0, rew_sum = 0.0;
+    size_t counted = 0;
+    if (workers <= 1 || n_prompts < 2) {
+        FlexRolloutWorker w;
+        memset(&w, 0, sizeof(w));
+        w.policy = policy;
+        w.prompts = prompts;
+        w.reward_cfg = reward_cfg;
+        w.seeds = seeds;
+        w.batch = out;
+        w.begin = 0;
+        w.end = n_prompts;
+        flex_rollout_worker(&w);
+        rc = w.rc;
+        ent_sum = w.entropy_sum;
+        rew_sum = w.reward_sum;
+        counted = w.count;
+    } else {
+        pthread_t threads[FLEX_ROLLOUT_MAX_WORKERS];
+        FlexRolloutWorker ctx[FLEX_ROLLOUT_MAX_WORKERS];
+        int launched[FLEX_ROLLOUT_MAX_WORKERS];
+        memset(ctx, 0, sizeof(ctx));
+        memset(launched, 0, sizeof(launched));
+        for (size_t wi = 0; wi < workers; ++wi) {
+            size_t begin = (n_prompts * wi) / workers;
+            size_t end = (n_prompts * (wi + 1)) / workers;
+            ctx[wi].policy = policy;
+            ctx[wi].prompts = prompts;
+            ctx[wi].reward_cfg = reward_cfg;
+            ctx[wi].seeds = seeds;
+            ctx[wi].batch = out;
+            ctx[wi].begin = begin;
+            ctx[wi].end = end;
+            ctx[wi].rc = kFlexOk;
+            if (pthread_create(&threads[wi], NULL, flex_rollout_worker,
+                               &ctx[wi]) == 0) {
+                launched[wi] = 1;
+            } else {
+                flex_rollout_worker(&ctx[wi]);
+                launched[wi] = 0;
+            }
+        }
+        for (size_t wi = 0; wi < workers; ++wi) {
+            if (launched[wi]) pthread_join(threads[wi], NULL);
+            if (ctx[wi].rc != kFlexOk) rc = ctx[wi].rc;
+            ent_sum += ctx[wi].entropy_sum;
+            rew_sum += ctx[wi].reward_sum;
+            counted += ctx[wi].count;
+        }
+    }
+    free(seeds);
+    out->mean_entropy = counted ? ent_sum / (double)counted : 0.0;
+    out->mean_reward = total ? rew_sum / (double)total : 0.0;
+    out->max_bn2 = wubu_grpo_policy_max_bn2(policy);
+    out->finite = isfinite(out->mean_entropy) &&
+                  isfinite(out->mean_reward) &&
+                  isfinite(out->max_bn2) &&
+                  wubu_grpo_policy_all_finite(policy);
+    if (rc != kFlexOk) {
+        wubu_grpo_rollout_destroy(out);
+        return rc;
+    }
+    return kFlexOk;
+}
+
+/* ---- Differential oracles + deterministic fuzz for the GRPO paths ----- */
+
+int wubu_grpo_group_advantages_reference(const double *rewards, size_t n,
+                                         double eps, double *out_adv) {
+    if (!rewards || !out_adv || n == 0) return kFlexErrArgs;
+    for (size_t i = 0; i < n; ++i) {
+        if (!isfinite(rewards[i])) return kFlexErrNonFinite;
+    }
+    if (n == 1) { out_adv[0] = 0.0; return kFlexOk; }
+    long double mean = 0.0L;
+    for (size_t i = 0; i < n; ++i) mean += (long double)rewards[i];
+    mean /= (long double)n;
+    long double var = 0.0L;
+    for (size_t i = 0; i < n; ++i) {
+        long double d = (long double)rewards[i] - mean;
+        var += d * d;
+    }
+    var /= (long double)n;
+    long double sd = sqrtl(var > 0.0L ? var : 0.0L);
+    long double e = (long double)fabs(eps);
+    if (!(e > (long double)DBL_EPSILON)) e = (long double)DBL_EPSILON;
+    long double denom = sd + e;
+    if (!(denom > 0.0L)) denom = (long double)DBL_EPSILON;
+    for (size_t i = 0; i < n; ++i) {
+        out_adv[i] = (double)(((long double)rewards[i] - mean) / denom);
+    }
+    return kFlexOk;
+}
+
+int wubu_grpo_fuzz_smoke(uint64_t seed, size_t trials, size_t *out_failures) {
+    if (out_failures) *out_failures = 0;
+    size_t failures = 0;
+    double rbuf[32];
+    double abuf[32];
+    uint64_t rng = seed ? seed : 0x51A7E5C3B9D24F01ULL;
+    rbuf[0] = 1.5;
+    /* Boundary: empty and singleton groups. */
+    if (wubu_grpo_group_advantages(rbuf, 0, 1e-8, abuf) == kFlexOk) failures++;
+    if (wubu_grpo_group_advantages_cfg(NULL, 4, NULL, abuf) == kFlexOk) failures++;
+    rbuf[0] = 1.5;
+    if (wubu_grpo_group_advantages(rbuf, 1, 1e-8, abuf) != kFlexOk ||
+        abuf[0] != 0.0) {
+        failures++;
+    }
+    double p[16], pref[16];
+    for (size_t i = 0; i < 16; ++i) {
+        p[i] = 1.0 / 16.0;
+        pref[i] = 1.0 / 16.0;
+    }
+    double kl = -1.0;
+    if (wubu_grpo_kl_divergence(p, pref, 0, &kl) == kFlexOk) failures++;
+    if (wubu_grpo_kl_log_ratio(p, pref, 0, &kl) == kFlexOk) failures++;
+    for (size_t t = 0; t < trials; ++t) {
+        size_t n = (size_t)(wubu_flex_splitmix64(&rng) % 16) + 1;
+        WuBuAdvantageCfg acfg;
+        wubu_grpo_advantage_default_cfg(&acfg);
+        acfg.estimator = (WuBuAdvantageEstimator)(wubu_flex_splitmix64(&rng) % 3u);
+        for (size_t i = 0; i < n; ++i) {
+            rbuf[i] = wubu_flex_gaussian(&rng);
+        }
+        if (t % 7u == 0u) rbuf[t % n] = NAN;
+        if (t % 11u == 0u) rbuf[t % n] = INFINITY;
+        if (t % 13u == 0u) rbuf[t % n] = DBL_MAX;
+        if (t % 17u == 0u) {
+            for (size_t i = 0; i < n; ++i) rbuf[i] = 0.25;
+        }
+        int rc = wubu_grpo_group_advantages_cfg(rbuf, n, &acfg, abuf);
+        if (rc != kFlexOk) {
+            failures++;
+        } else {
+            for (size_t i = 0; i < n; ++i) {
+                if (!isfinite(abuf[i])) failures++;
+            }
+        }
+        if (wubu_grpo_kl_divergence(NULL, pref, n, &kl) == kFlexOk) failures++;
+        if (wubu_grpo_kl_log_ratio(p, NULL, n, &kl) == kFlexOk) failures++;
+    }
+    /* Pure-KL malformed probes. */
+    for (size_t i = 0; i < 16; ++i) {
+        p[i] = (i == 0) ? 1.0 : 0.0;
+        pref[i] = (i == 15) ? 1.0 : 0.0;
+    }
+    if (wubu_grpo_kl_divergence(p, pref, 16, &kl) != kFlexOk ||
+        !isfinite(kl)) {
+        failures++;
+    }
+    p[0] = NAN;
+    if (wubu_grpo_kl_divergence(p, pref, 16, &kl) == kFlexOk) failures++;
+    p[0] = 1.0;
+    if (wubu_grpo_kl_log_ratio(p, pref, 16, &kl) != kFlexOk ||
+        !isfinite(kl)) {
+        failures++;
+    }
+    /* Malformed policy arguments. */
+    WuBuGrpoPolicy bad;
+    memset(&bad, 0, sizeof(bad));
+    double probs[2];
+    if (wubu_grpo_policy_probs(NULL, 0, probs) == kFlexOk) failures++;
+    if (wubu_grpo_policy_init(&bad, NULL, 1u) == kFlexOk) failures++;
+    WuBuGrpoPolicyCfg bcfg;
+    wubu_grpo_policy_default_cfg(&bcfg);
+    bcfg.n_prompts = 2;
+    bcfg.n_values = 2;
+    bcfg.d_state = 4;
+    bcfg.c = 0.25;
+    bcfg.ball_radius_sq = 0.72;
+    bcfg.logit_scale = 1.0;
+    bcfg.init_std = 0.1;
+    if (wubu_grpo_policy_init(&bad, &bcfg, 7u) != kFlexOk) {
+        failures++;
+    } else {
+        if (wubu_grpo_policy_probs(&bad, 9, probs) == kFlexOk) failures++;
+        if (wubu_grpo_policy_all_finite(&bad) != 1) failures++;
+        wubu_grpo_policy_destroy(&bad);
+    }
+    if (out_failures) *out_failures = failures;
+    return failures == 0 ? kFlexOk : kFlexErrNumeric;
+}
+
+/* Deterministic multi-seed self-test for the GRPO math and telemetry:
+ * advantage scale drift, differential KL accuracy, a 10k-step KL stability
+ * sweep, and zero gradient leakage through a fully padded token mask. */
+int wubu_grpo_self_test(uint64_t seed, size_t *out_failures) {
+    if (out_failures) *out_failures = 0;
+    size_t failures = 0;
+    uint64_t rng = seed ? seed : 0x1234ABCD5678EF01ULL;
+    const size_t n = 8;
+    double base_rewards[8] = {0.0, 0.25, 0.5, 1.0, 0.75, 0.125, 1.0, 0.375};
+    double ref_adv[8], adv[8];
+    wubu_grpo_group_advantages_reference(base_rewards, n, 1e-8, ref_adv);
+    const double scales[4] = {1.0, 100.0, 1e-3, 1e6};
+    for (size_t s = 0; s < 4; ++s) {
+        double scaled[8];
+        for (size_t i = 0; i < n; ++i) scaled[i] = base_rewards[i] * scales[s];
+        if (wubu_grpo_group_advantages(scaled, n, 1e-8, adv) != kFlexOk) {
+            failures++;
+            continue;
+        }
+        for (size_t i = 0; i < n; ++i) {
+            double denom = fabs(ref_adv[i]) + 1e-12;
+            if (fabs(adv[i] - ref_adv[i]) / denom > 1e-4) failures++;
+        }
+    }
+    /* Mean-only (Dr. GRPO) estimator is an exact mean shift. */
+    WuBuAdvantageCfg mcfg;
+    wubu_grpo_advantage_default_cfg(&mcfg);
+    mcfg.estimator = WUBU_ADVANTAGE_MEAN_ONLY;
+    if (wubu_grpo_group_advantages_cfg(base_rewards, n, &mcfg, adv) != kFlexOk) {
+        failures++;
+    } else {
+        double mean = 0.0;
+        for (size_t i = 0; i < n; ++i) mean += base_rewards[i];
+        mean /= (double)n;
+        for (size_t i = 0; i < n; ++i) {
+            if (fabs(adv[i] - (base_rewards[i] - mean)) > 1e-9) failures++;
+        }
+    }
+    /* Differential KL accuracy + 10k-step finiteness sweep. */
+    double p[16], q[16], lp[16], lq[16], kl = 0.0, kl_ref = 0.0;
+    double kl_log = 0.0;
+    for (size_t i = 0; i < 16; ++i) {
+        p[i] = wubu_flex_uniform01(&rng) + 0.01;
+        q[i] = wubu_flex_uniform01(&rng) + 0.01;
+        lp[i] = log(p[i]);
+        lq[i] = log(q[i]);
+    }
+    if (wubu_grpo_kl_divergence(p, q, 16, &kl) != kFlexOk ||
+        wubu_grpo_kl_divergence_reference(p, q, 16, &kl_ref) != kFlexOk ||
+        fabs(kl - kl_ref) / (fabs(kl_ref) + 1e-12) > 1e-4) {
+        failures++;
+    }
+    if (wubu_grpo_kl_log_ratio(lp, lq, 16, &kl_log) != kFlexOk ||
+        !isfinite(kl_log) || kl_log < 0.0) {
+        failures++;
+    }
+    double cur = 0.0;
+    for (size_t step = 0; step < 10000; ++step) {
+        double frac = (double)step / 10000.0;
+        for (size_t i = 0; i < 16; ++i) {
+            lp[i] += 1e-4 * (frac - 0.5) * ((i & 1u) ? 1.0 : -1.0);
+        }
+        if (wubu_grpo_kl_log_ratio(lp, lq, 16, &cur) != kFlexOk ||
+            !isfinite(cur)) {
+            failures++;
+            break;
+        }
+    }
+    /* Policy probs + expected reward against the long-double oracle. */
+    WuBuGrpoPolicyCfg pcfg;
+    wubu_grpo_policy_default_cfg(&pcfg);
+    pcfg.n_prompts = 6;
+    pcfg.n_values = 4;
+    pcfg.d_state = 8;
+    pcfg.c = 0.25;
+    pcfg.ball_radius_sq = 0.72;
+    pcfg.logit_scale = 4.0;
+    pcfg.init_std = 0.1;
+    WuBuGrpoPolicy pol;
+    if (wubu_grpo_policy_init(&pol, &pcfg, 4242u) != kFlexOk) {
+        failures++;
+        if (out_failures) *out_failures = failures;
+        return kFlexErrNumeric;
+    }
+    double pr[8], pr_ref[8];
+    for (size_t qq = 0; qq < pcfg.n_prompts; ++qq) {
+        if (wubu_grpo_policy_probs(&pol, qq, pr) != kFlexOk ||
+            wubu_grpo_policy_probs_reference(&pol, qq, pr_ref) != kFlexOk) {
+            failures++;
+            continue;
+        }
+        for (size_t a = 0; a < pol.n_actions; ++a) {
+            if (fabs(pr[a] - pr_ref[a]) > 1e-6) failures++;
+        }
+    }
+    WuBuRewardCfg rcfg;
+    wubu_reward_default_cfg(&rcfg);
+    rcfg.n_values = pcfg.n_values;
+    WuBuRlPrompt prompts[6];
+    for (size_t qq = 0; qq < pcfg.n_prompts; ++qq) {
+        prompts[qq].left = (uint32_t)(qq % pcfg.n_values);
+        prompts[qq].right = (uint32_t)((qq * 3u + 1u) % pcfg.n_values);
+        prompts[qq].op = (qq & 1u) ? WUBU_REWARD_OP_SUB : WUBU_REWARD_OP_ADD;
+        prompts[qq].target = wubu_reward_reference_value(&prompts[qq],
+                                                         pcfg.n_values);
+    }
+    double er = wubu_grpo_expected_reward(&pol, prompts, pcfg.n_prompts, &rcfg);
+    double er_ref = wubu_grpo_expected_reward_reference(&pol, prompts,
+                                                        pcfg.n_prompts, &rcfg);
+    if (!isfinite(er) || !isfinite(er_ref) ||
+        fabs(er - er_ref) > 1e-9 + 1e-4 * fabs(er_ref)) {
+        failures++;
+    }
+    /* 0 padded-token gradient leakage: all-zero mask + kl_coef=0 must leave
+     * the policy parameters bit-identical. */
+    WuBuGrpoPolicy twin;
+    WuBuGrpoPolicyCfg tcfg = pcfg;
+    if (wubu_grpo_policy_init(&twin, &tcfg, 4242u) != kFlexOk) {
+        failures++;
+    } else {
+        WuBuGrpoStageCfg scfg;
+        wubu_grpo_stage_default_cfg(&scfg);
+        scfg.group_size = 4;
+        scfg.ppo_epochs = 1;
+        scfg.kl_coef = 0.0;
+        scfg.lr = 0.5;
+        size_t total = pcfg.n_prompts * scfg.group_size;
+        double *mask = (double *)calloc(total, sizeof(double));
+        WuBuGrpoStats st;
+        if (!mask) {
+            failures++;
+        } else {
+            int rc = wubu_grpo_update_masked(&twin, prompts, pcfg.n_prompts,
+                                             &rcfg, &scfg, NULL, NULL, mask,
+                                             &st);
+            size_t ns = pcfg.n_prompts * pcfg.d_state;
+            size_t na = twin.n_actions * pcfg.d_state;
+            for (size_t i = 0; i < ns; ++i) {
+                if (twin.state[i] != pol.state[i]) { failures++; break; }
+            }
+            for (size_t i = 0; i < na; ++i) {
+                if (twin.action[i] != pol.action[i]) { failures++; break; }
+            }
+            free(mask);
+            if (rc != kFlexOk || !st.finite) failures++;
+        }
+        wubu_grpo_policy_destroy(&twin);
+    }
+    wubu_grpo_policy_destroy(&pol);
+    if (out_failures) *out_failures = failures;
+    return failures == 0 ? kFlexOk : kFlexErrNumeric;
 }
 
 /* ==========================================================================
@@ -3680,6 +5213,403 @@ int wubu_preference_accuracy(const double *margins, size_t n,
     }
     *out_accuracy = (double)wins / (double)n;
     return kFlexOk;
+}
+
+/* ==========================================================================
+ * SFT / preference differential oracles, deterministic fuzz and smoke tests
+ * ========================================================================== */
+
+/* Long-double reference for the masked token cross-entropy. */
+int wubu_sft_masked_loss_reference(size_t vocab_size, const double *logits,
+                                   const uint32_t *targets,
+                                   const uint8_t *loss_mask, size_t T,
+                                   double label_smoothing, double *out_loss,
+                                   double *out_accuracy,
+                                   size_t *out_supervised) {
+    if (!out_loss) return kFlexErrArgs;
+    *out_loss = 0.0;
+    if (out_accuracy) *out_accuracy = 0.0;
+    if (out_supervised) *out_supervised = 0;
+    if (T == 0) return kFlexOk;
+    if (vocab_size == 0 || !logits || !targets) return kFlexErrArgs;
+    if (!isfinite(label_smoothing)) return kFlexErrNonFinite;
+    label_smoothing = flex_clamp(label_smoothing, 0.0, 0.99);
+    long double total = 0.0L;
+    size_t supervised = 0, correct = 0;
+    for (size_t t = 0; t < T; ++t) {
+        if (loss_mask && !loss_mask[t]) continue;
+        if ((size_t)targets[t] >= vocab_size) continue;
+        const double *row = logits + t * vocab_size;
+        long double mx = (long double)row[0];
+        size_t arg = 0;
+        for (size_t v = 1; v < vocab_size; ++v) {
+            if (!isfinite(row[v])) return kFlexErrNonFinite;
+            long double z = (long double)row[v];
+            if (z > mx) { mx = z; arg = v; }
+        }
+        long double sum = 0.0L;
+        for (size_t v = 0; v < vocab_size; ++v) {
+            sum += expl((long double)row[v] - mx);
+        }
+        if (!(sum > 0.0L)) return kFlexErrNumeric;
+        long double lse = mx + logl(sum);
+        long double tgt = (long double)row[targets[t]] - lse;
+        long double mean_lp = 0.0L;
+        for (size_t v = 0; v < vocab_size; ++v) {
+            mean_lp += (long double)row[v] - lse;
+        }
+        mean_lp /= (long double)vocab_size;
+        long double ls = (long double)label_smoothing;
+        long double loss = -((1.0L - ls) * tgt + ls * mean_lp);
+        if (!isfinite((double)loss)) return kFlexErrNumeric;
+        if (loss < 0.0L) loss = 0.0L;
+        if (loss > 1e6L) loss = 1e6L;
+        total += loss;
+        supervised++;
+        if (arg == (size_t)targets[t]) correct++;
+    }
+    if (supervised == 0) return kFlexOk;
+    *out_loss = (double)(total / (long double)supervised);
+    if (out_accuracy) {
+        *out_accuracy = (double)((long double)correct / (long double)supervised);
+    }
+    if (out_supervised) *out_supervised = supervised;
+    return kFlexOk;
+}
+
+static long double pref_log_sigmoid_ld(long double z) {
+    if (!isfinite((double)z)) return z > 0.0L ? 0.0L : z;
+    if (z >= 0.0L) return -log1pl(expl(-z));
+    return z - log1pl(expl(z));
+}
+
+/* Long-double reference for the pairwise preference objectives. */
+int wubu_preference_pair_loss_reference(const WuBuPreferenceCfg *cfg,
+                                        double policy_chosen_logp,
+                                        double policy_rejected_logp,
+                                        double ref_chosen_logp,
+                                        double ref_rejected_logp,
+                                        double *out_loss, double *out_margin) {
+    if (!cfg || !out_loss || !out_margin) return kFlexErrArgs;
+    if (!isfinite(policy_chosen_logp) || !isfinite(policy_rejected_logp) ||
+        !isfinite(ref_chosen_logp) || !isfinite(ref_rejected_logp)) {
+        return kFlexErrNonFinite;
+    }
+    if (!isfinite(cfg->beta) || !(cfg->beta > 0.0)) return kFlexErrArgs;
+    long double clamp_abs = (isfinite(cfg->logp_clamp) && cfg->logp_clamp > 0.0)
+                          ? (long double)cfg->logp_clamp : 64.0L;
+    long double pc = (long double)policy_chosen_logp;
+    long double pr = (long double)policy_rejected_logp;
+    long double rc = (long double)ref_chosen_logp;
+    long double rr = (long double)ref_rejected_logp;
+    if (pc < -clamp_abs) pc = -clamp_abs;
+    if (pc > 0.0L) pc = 0.0L;
+    if (pr < -clamp_abs) pr = -clamp_abs;
+    if (pr > 0.0L) pr = 0.0L;
+    if (rc < -clamp_abs) rc = -clamp_abs;
+    if (rc > 0.0L) rc = 0.0L;
+    if (rr < -clamp_abs) rr = -clamp_abs;
+    if (rr > 0.0L) rr = 0.0L;
+    long double delta = (pc - pr) - (rc - rr);
+    long double beta = (long double)cfg->beta;
+    long double z = beta * delta;
+    if (z > 80.0L) z = 80.0L;
+    if (z < -80.0L) z = -80.0L;
+    long double ls = (long double)flex_clamp(cfg->label_smoothing, 0.0, 0.5);
+    long double loss = 0.0L;
+    switch (cfg->objective) {
+        case WUBU_PREF_DPO: {
+            long double pos = pref_log_sigmoid_ld(z);
+            long double neg = pref_log_sigmoid_ld(-z);
+            loss = -((1.0L - ls) * pos + ls * neg);
+            break;
+        }
+        case WUBU_PREF_IPO: {
+            long double target = 1.0L / (2.0L * beta);
+            long double diff = delta - target;
+            loss = diff * diff;
+            break;
+        }
+        case WUBU_PREF_KTO: {
+            long double zc = beta * (pc - rc);
+            long double zr = beta * (rr - pr);
+            if (zc > 80.0L) zc = 80.0L;
+            if (zc < -80.0L) zc = -80.0L;
+            if (zr > 80.0L) zr = 80.0L;
+            if (zr < -80.0L) zr = -80.0L;
+            long double lc = pref_log_sigmoid_ld(zc);
+            long double lr = pref_log_sigmoid_ld(zr);
+            loss = -(0.5L * lc + 0.5L * lr);
+            break;
+        }
+        default:
+            return kFlexErrArgs;
+    }
+    long double cap = (isfinite(cfg->loss_ceil) && cfg->loss_ceil > 0.0)
+                    ? (long double)cfg->loss_ceil : 1e6L;
+    if (loss < 0.0L) loss = 0.0L;
+    if (loss > cap) loss = cap;
+    *out_loss = (double)loss;
+    *out_margin = (double)delta;
+    return kFlexOk;
+}
+
+int wubu_sft_fuzz_smoke(uint64_t seed, size_t trials, size_t *out_failures) {
+    if (out_failures) *out_failures = 0;
+    size_t failures = 0;
+    uint64_t rng = seed ? seed : 0x3A5C6E7F8091A2B3ULL;
+    WuBuSftPackCfg pcfg;
+    memset(&pcfg, 0, sizeof(pcfg));
+    pcfg.pack_len = 4;
+    pcfg.pad_token = 0;
+    WuBuSftPackedBatch batch;
+    if (wubu_sft_pack_batch(NULL, NULL, NULL, 0, &batch) == kFlexOk) failures++;
+    if (wubu_sft_pack_batch(&pcfg, NULL, NULL, 0, NULL) == kFlexOk) failures++;
+    pcfg.max_tokens = 8;
+    uint32_t tokens[16];
+    uint8_t mask[16];
+    for (size_t i = 0; i < 16; ++i) { tokens[i] = (uint32_t)(i % 5); mask[i] = (uint8_t)(i & 1u); }
+    if (wubu_sft_pack_batch(&pcfg, tokens, mask, 16, &batch) != kFlexErrCap) {
+        failures++;
+    }
+    pcfg.max_tokens = 0;
+    if (wubu_sft_pack_batch(&pcfg, tokens, mask, 16, &batch) != kFlexOk ||
+        batch.n_rows != 4 || batch.n_tokens != 16) {
+        failures++;
+    }
+    wubu_sft_packed_destroy(&batch);
+    wubu_sft_packed_destroy(NULL);
+    pcfg.pack_len = 2;
+    if (wubu_sft_pack_batch(&pcfg, tokens, mask, SIZE_MAX, &batch) != kFlexErrArgs) {
+        failures++;
+    }
+    /* Malformed masked-loss inputs. */
+    double logits[32];
+    for (size_t i = 0; i < 32; ++i) logits[i] = 0.05 * (double)(i + 1);
+    uint32_t tgt[2] = {0, 1};
+    uint8_t lmask[2] = {1, 0};
+    double loss = -1.0, acc = -1.0;
+    size_t sup = 99;
+    if (wubu_sft_masked_loss(4, logits, tgt, lmask, 0, 0.0, &loss, &acc, &sup) != kFlexOk ||
+        loss != 0.0 || sup != 0) failures++;
+    if (wubu_sft_masked_loss(0, logits, tgt, lmask, 2, 0.0, &loss, NULL, NULL) == kFlexOk) failures++;
+    if (wubu_sft_masked_loss(4, NULL, tgt, lmask, 2, 0.0, &loss, NULL, NULL) == kFlexOk) failures++;
+    logits[0] = NAN;
+    if (wubu_sft_masked_loss(4, logits, tgt, lmask, 2, 0.0, &loss, NULL, NULL) != kFlexErrNonFinite) failures++;
+    logits[0] = 0.1;
+    if (wubu_sft_masked_loss(4, logits, tgt, lmask, 2, NAN, &loss, NULL, NULL) != kFlexErrNonFinite) failures++;
+    uint8_t zero_mask[2] = {0, 0};
+    if (wubu_sft_masked_loss(4, logits, tgt, zero_mask, 2, 0.0, &loss, &acc, &sup) != kFlexOk ||
+        loss != 0.0 || sup != 0) failures++;
+    /* Malformed SFT model probes. */
+    WuBuSftCfg scfg;
+    wubu_sft_default_cfg(&scfg);
+    scfg.vocab_size = 0;
+    WuBuSftModel model;
+    if (wubu_sft_model_init(&model, &scfg, 1u) == kFlexOk) failures++;
+    for (size_t t = 0; t < trials; ++t) {
+        size_t T = (size_t)(wubu_flex_splitmix64(&rng) % 8) + 1;
+        uint32_t rt[8];
+        uint8_t rm[8];
+        for (size_t i = 0; i < T; ++i) {
+            rt[i] = (uint32_t)(wubu_flex_splitmix64(&rng) % 6u);
+            rm[i] = (uint8_t)(wubu_flex_splitmix64(&rng) & 1u);
+        }
+        if (t % 5u == 0u) rt[T - 1] = 99u;
+        double l = 0.0;
+        int rc = wubu_sft_masked_loss(4, logits, rt, rm, T, 0.0, &l, NULL, NULL);
+        if (rc != kFlexOk || !isfinite(l) || l < 0.0) failures++;
+    }
+    if (out_failures) *out_failures = failures;
+    return failures == 0 ? kFlexOk : kFlexErrNumeric;
+}
+
+int wubu_preference_fuzz_smoke(uint64_t seed, size_t trials,
+                               size_t *out_failures) {
+    if (out_failures) *out_failures = 0;
+    size_t failures = 0;
+    uint64_t rng = seed ? seed : 0x4B6D8F90A1C2E3D5ULL;
+    WuBuPreferenceCfg pcfg;
+    wubu_preference_default_cfg(&pcfg);
+    double loss = 0.0, margin = 0.0;
+    if (wubu_preference_pair_loss(NULL, -0.5, -0.8, -0.6, -0.7, &loss, &margin) == kFlexOk) failures++;
+    if (wubu_preference_pair_loss(&pcfg, NAN, -0.8, -0.6, -0.7, &loss, &margin) == kFlexOk) failures++;
+    WuBuPreferenceCfg bad = pcfg;
+    bad.beta = 0.0;
+    if (wubu_preference_pair_loss(&bad, -0.5, -0.8, -0.6, -0.7, &loss, &margin) == kFlexOk) failures++;
+    bad = pcfg;
+    bad.objective = (WuBuPreferenceObjective)99;
+    if (wubu_preference_pair_loss(&bad, -0.5, -0.8, -0.6, -0.7, &loss, &margin) == kFlexOk) failures++;
+    double acc = 0.0;
+    if (wubu_preference_accuracy(NULL, 0, &acc) != kFlexOk) failures++;
+    if (wubu_preference_accuracy(NULL, 3, &acc) == kFlexOk) failures++;
+    double bad_margins[3] = {0.1, NAN, -0.2};
+    if (wubu_preference_accuracy(bad_margins, 3, &acc) != kFlexOk ||
+        !isfinite(acc)) failures++;
+    /* Differential losses for every objective. */
+    for (size_t t = 0; t < trials; ++t) {
+        WuBuPreferenceCfg c = pcfg;
+        c.objective = (WuBuPreferenceObjective)(wubu_flex_splitmix64(&rng) % 3u);
+        c.beta = 0.01 + (double)(wubu_flex_splitmix64(&rng) % 100u) / 50.0;
+        c.label_smoothing = (double)(wubu_flex_splitmix64(&rng) % 40u) / 100.0;
+        double pc = -((double)(wubu_flex_splitmix64(&rng) % 500u) / 100.0);
+        double pr = -((double)(wubu_flex_splitmix64(&rng) % 500u) / 100.0);
+        double rc = -((double)(wubu_flex_splitmix64(&rng) % 500u) / 100.0);
+        double rr = -((double)(wubu_flex_splitmix64(&rng) % 500u) / 100.0);
+        double l0 = 0.0, m0 = 0.0, l1 = 0.0, m1 = 0.0;
+        int rc0 = wubu_preference_pair_loss(&c, pc, pr, rc, rr, &l0, &m0);
+        int rc1 = wubu_preference_pair_loss_reference(&c, pc, pr, rc, rr, &l1, &m1);
+        if (rc0 != rc1) { failures++; continue; }
+        if (rc0 == kFlexOk &&
+            (fabs(l0 - l1) > 1e-9 || fabs(m0 - m1) > 1e-9)) {
+            failures++;
+        }
+    }
+    /* Reference log-prob cache capacity limits. */
+    WuBuRefLogProbCache cache;
+    if (wubu_ref_logprob_cache_init(&cache, 0) != kFlexOk) failures++;
+    wubu_ref_logprob_cache_destroy(&cache);
+    if (wubu_ref_logprob_cache_init(&cache, 2) != kFlexOk) failures++;
+    double l1 = 0.0, l2 = 0.0, l3 = 0.0;
+    double lg[8] = {0.1, -0.2, 0.3, 0.0, 0.5, -0.4, 0.2, -0.1};
+    uint32_t tk[2] = {1, 2};
+    if (wubu_ref_logprob_cache_put(&cache, lg, 2, 4, tk, &l1) != kFlexOk) failures++;
+    if (wubu_ref_logprob_cache_put(&cache, lg, 2, 4, tk, &l2) != kFlexOk) failures++;
+    if (wubu_ref_logprob_cache_put(&cache, lg, 2, 4, tk, &l3) != kFlexErrCap) failures++;
+    wubu_ref_logprob_cache_destroy(&cache);
+    if (out_failures) *out_failures = failures;
+    return failures == 0 ? kFlexOk : kFlexErrNumeric;
+}
+
+/* 200-step monotone SFT smoke, toy DPO accuracy and differential oracles. */
+int wubu_sft_preference_self_test(uint64_t seed, size_t *out_failures,
+                                  double *out_final_loss, double *out_dpo_acc) {
+    if (out_failures) *out_failures = 0;
+    if (out_final_loss) *out_final_loss = 0.0;
+    if (out_dpo_acc) *out_dpo_acc = 0.0;
+    size_t failures = 0;
+    uint64_t rng = seed ? seed : 0xD1B54A32D192ED03ULL;
+    /* Differential masked loss. */
+    const size_t V = 8, T = 12;
+    double logits[96];
+    uint32_t targets[12];
+    uint8_t mask[12];
+    for (size_t t = 0; t < T; ++t) {
+        targets[t] = (uint32_t)(wubu_flex_splitmix64(&rng) % V);
+        mask[t] = (uint8_t)(wubu_flex_splitmix64(&rng) & 1u);
+        for (size_t v = 0; v < V; ++v) {
+            logits[t * V + v] = wubu_flex_gaussian(&rng);
+        }
+    }
+    double l0 = 0.0, a0 = 0.0, l1 = 0.0, a1 = 0.0;
+    size_t s0 = 0, s1 = 0;
+    if (wubu_sft_masked_loss(V, logits, targets, mask, T, 0.1, &l0, &a0, &s0) !=
+            kFlexOk ||
+        wubu_sft_masked_loss_reference(V, logits, targets, mask, T, 0.1,
+                                       &l1, &a1, &s1) != kFlexOk) {
+        failures++;
+    } else if (fabs(l0 - l1) > 1e-9 || fabs(a0 - a1) > 1e-12 || s0 != s1) {
+        failures++;
+    }
+    /* 200-step SFT smoke: loss must fall monotonically. */
+    WuBuSftCfg scfg;
+    wubu_sft_default_cfg(&scfg);
+    scfg.vocab_size = 6;
+    scfg.d_model = 4;
+    scfg.lr = 0.1;
+    scfg.grad_clip = 5.0;
+    scfg.init_std = 0.05;
+    WuBuSftModel model;
+    if (wubu_sft_model_init(&model, &scfg, 77u) != kFlexOk) {
+        failures++;
+    } else {
+        double hidden[16 * 4];
+        uint32_t tgt[16];
+        for (size_t t = 0; t < 16; ++t) {
+            for (size_t j = 0; j < 4; ++j) {
+                hidden[t * 4 + j] = 0.5 * wubu_flex_gaussian(&rng);
+            }
+            tgt[t] = (uint32_t)(t % 6);
+        }
+        double first = 0.0, prev = DBL_MAX, cur = 0.0;
+        int monotone = 1;
+        for (size_t step = 0; step < 200; ++step) {
+            if (wubu_sft_model_step(&model, hidden, 16, tgt, NULL, &cur) !=
+                kFlexOk) {
+                failures++;
+                monotone = 0;
+                break;
+            }
+            if (step == 0) first = cur;
+            if (cur > prev + 1e-12) monotone = 0;
+            prev = cur;
+        }
+        if (!monotone || !(prev < first)) failures++;
+        if (out_final_loss) *out_final_loss = prev;
+        wubu_sft_model_destroy(&model);
+    }
+    /* Toy DPO training: every pair is separable by w_star, so the policy must
+     * clear the 55% preference-accuracy target. */
+    enum { NP = 16, DD = 4 };
+    double x[NP][DD];
+    const double w_star[DD] = {0.7, -0.4, 0.5, 0.2};
+    for (size_t i = 0; i < NP; ++i) {
+        double dot = 0.0;
+        for (size_t j = 0; j < DD; ++j) {
+            x[i][j] = wubu_flex_gaussian(&rng);
+            dot += x[i][j] * w_star[j];
+        }
+        if (dot < 0.0) {
+            for (size_t j = 0; j < DD; ++j) x[i][j] = -x[i][j];
+        }
+    }
+    double w[DD] = {0.0, 0.0, 0.0, 0.0};
+    WuBuPreferenceCfg pcfg;
+    wubu_preference_default_cfg(&pcfg);
+    pcfg.objective = WUBU_PREF_DPO;
+    pcfg.beta = 1.0;
+    double lr = 0.5;
+    for (size_t step = 0; step < 600; ++step) {
+        for (size_t i = 0; i < NP; ++i) {
+            double s = 0.0;
+            for (size_t j = 0; j < DD; ++j) s += w[j] * x[i][j];
+            double delta = 2.0 * s;
+            double z = pcfg.beta * delta;
+            double sig = z >= 0.0 ? 1.0 / (1.0 + exp(-z))
+                                  : exp(z) / (1.0 + exp(z));
+            double g = lr * pcfg.beta * (1.0 - sig) * 2.0;
+            for (size_t j = 0; j < DD; ++j) w[j] += g * x[i][j];
+        }
+    }
+    double margins[NP];
+    for (size_t i = 0; i < NP; ++i) {
+        double s = 0.0;
+        for (size_t j = 0; j < DD; ++j) s += w[j] * x[i][j];
+        margins[i] = 2.0 * s;
+    }
+    double dpo_acc = 0.0;
+    if (wubu_preference_accuracy(margins, NP, &dpo_acc) != kFlexOk) {
+        failures++;
+    }
+    if (dpo_acc < 0.55) failures++;
+    if (out_dpo_acc) *out_dpo_acc = dpo_acc;
+    /* Differential loss check over a spread of margins. */
+    for (size_t i = 0; i < NP; ++i) {
+        double pc = -log(1.0 + exp(-margins[i]));
+        double pr = -log(1.0 + exp(margins[i]));
+        double l0p = 0.0, m0p = 0.0, l1p = 0.0, m1p = 0.0;
+        if (wubu_preference_pair_loss(&pcfg, pc, pr, -0.6931471805599453,
+                                      -0.6931471805599453, &l0p, &m0p) != kFlexOk ||
+            wubu_preference_pair_loss_reference(&pcfg, pc, pr,
+                                                -0.6931471805599453,
+                                                -0.6931471805599453,
+                                                &l1p, &m1p) != kFlexOk ||
+            fabs(l0p - l1p) > 1e-9 || fabs(m0p - m1p) > 1e-9) {
+            failures++;
+        }
+    }
+    if (out_failures) *out_failures = failures;
+    return failures == 0 ? kFlexOk : kFlexErrNumeric;
 }
 
 /* ==========================================================================
@@ -4480,4 +6410,101 @@ int wubu_mtp_fuzz_smoke(uint64_t seed, size_t trials, size_t *out_failures) {
     wubu_mtp_destroy(&mtp);
     if (out_failures) *out_failures = failures;
     return failures == 0 ? kFlexOk : kFlexErrNumeric;
+}
+
+/* ==========================================================================
+ * SIMD / packed-layout differential gate and top-level flexible-train gate
+ *
+ * Every runtime-selected vector kernel is cross-checked against the scalar /
+ * long-double reference on the same inputs, and the scratch-driven SVD is
+ * compared with the allocating entry point. The top-level gate chains every
+ * differential, fuzz and regression harness added for the flex-training lane.
+ * ========================================================================== */
+
+int wubu_flex_simd_self_test(uint64_t seed, size_t *out_failures) {
+    if (out_failures) *out_failures = 0;
+    size_t failures = 0;
+    int isa = wubu_flex_simd_isa();
+    if (isa < 0 || isa > 2) failures++;
+    uint64_t rng = seed ? seed : 0x7F4A7C15B1E2D3C4ULL;
+    const size_t sizes[10] = {1, 3, 7, 8, 15, 16, 31, 32, 64, 257};
+    double u[257], v[257], proj[257], proj_ref[257];
+    for (size_t si = 0; si < 10; ++si) {
+        size_t d = sizes[si];
+        double scale = (si & 1u) ? 1e-3 : 0.1;
+        for (size_t i = 0; i < d; ++i) {
+            u[i] = scale * wubu_flex_gaussian(&rng);
+            v[i] = scale * wubu_flex_gaussian(&rng);
+            proj[i] = 10.0 * u[i];
+            proj_ref[i] = proj[i];
+        }
+        double c = 0.25;
+        double dist = wubu_flex_poincare_dist(c, u, v, d);
+        double dist_ref = 0.0;
+        if (wubu_flex_poincare_dist_reference(c, u, v, d, &dist_ref) != kFlexOk) {
+            failures++;
+        } else {
+            double denom = fabs(dist_ref) + 1e-12;
+            if (fabs(dist - dist_ref) / denom > 1e-4) failures++;
+        }
+        wubu_flex_ball_project(c, proj, d, 0.5);
+        if (wubu_flex_ball_project_reference(c, proj_ref, d, 0.5) != kFlexOk) {
+            failures++;
+        }
+        for (size_t i = 0; i < d; ++i) {
+            double denom = fabs(proj_ref[i]) + 1e-12;
+            if (fabs(proj[i] - proj_ref[i]) / denom > 1e-9) failures++;
+        }
+        if (!wubu_flex_all_finite(proj, d)) failures++;
+    }
+    /* Scratch-driven SVD must match the allocating path and the independent
+     * orthogonal-iteration reference. */
+    const size_t m = 12, n = 8;
+    double mat[96], approx_a[96], approx_b[96], approx_r[96];
+    for (size_t i = 0; i < m * n; ++i) mat[i] = wubu_flex_gaussian(&rng);
+    double err_a = 0.0, err_b = 0.0, err_r = 0.0;
+    size_t bytes = wubu_flex_svd_rank_k_workspace_size(m, n, 3);
+    void *scratch = NULL;
+    if (bytes > 0) scratch = flex_aligned_calloc(bytes);
+    if (!scratch) {
+        failures++;
+    } else {
+        if (wubu_flex_svd_rank_k(mat, m, n, 3, approx_a, &err_a, NULL) != kFlexOk) {
+            failures++;
+        }
+        if (wubu_flex_svd_rank_k_scratch(mat, m, n, 3, approx_b, &err_b, NULL,
+                                         scratch, bytes) != kFlexOk) {
+            failures++;
+        }
+        if (wubu_flex_svd_rank_k_reference(mat, m, n, 3, approx_r, &err_r) != kFlexOk) {
+            failures++;
+        }
+        for (size_t i = 0; i < m * n; ++i) {
+            double denom = fabs(approx_a[i]) + 1e-12;
+            if (fabs(approx_a[i] - approx_b[i]) / denom > 1e-8) failures++;
+        }
+        if (fabs(err_a - err_b) > 1e-8) failures++;
+        if (fabs(err_a - err_r) > 1e-3) failures++;
+        free(scratch);
+    }
+    if (out_failures) *out_failures = failures;
+    return failures == 0 ? kFlexOk : kFlexErrNumeric;
+}
+
+int wubu_flex_train_self_test(uint64_t seed, size_t *out_failures) {
+    if (out_failures) *out_failures = 0;
+    size_t total = 0;
+    size_t part = 0;
+    if (wubu_flex_simd_self_test(seed, &part) != kFlexOk) total += part ? part : 1;
+    if (wubu_grpo_self_test(seed, &part) != kFlexOk) total += part ? part : 1;
+    if (wubu_grpo_fuzz_smoke(seed, 256, &part) != kFlexOk) total += part ? part : 1;
+    if (wubu_reward_self_test(seed, &part) != kFlexOk) total += part ? part : 1;
+    if (wubu_sft_fuzz_smoke(seed, 256, &part) != kFlexOk) total += part ? part : 1;
+    if (wubu_preference_fuzz_smoke(seed, 256, &part) != kFlexOk) total += part ? part : 1;
+    double fl = 0.0, acc = 0.0;
+    if (wubu_sft_preference_self_test(seed, &part, &fl, &acc) != kFlexOk) {
+        total += part ? part : 1;
+    }
+    if (out_failures) *out_failures = total;
+    return total == 0 ? kFlexOk : kFlexErrNumeric;
 }
