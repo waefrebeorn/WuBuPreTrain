@@ -233,11 +233,12 @@ WUBU_ALWAYS_INLINE float k_curvature_guard_f32(float c)
     return c;
 }
 
-/* Interior-of-ball limit: 1 - 16 ulps, derived from the float format. Keeps
- * c * ||x||^2 strictly below 1 without inventing a tuned manifold constant. */
+/* Interior-of-ball limit derived from the float format's unit roundoff:
+ * 1 - 2^14 * FLT_EPSILON = 0.998046875, keeping c * ||x||^2 <= 0.999 with
+ * headroom for accumulated rounding. */
 WUBU_ALWAYS_INLINE float k_ball_limit_f32(void)
 {
-    return 1.0f - 16.0f * FLT_EPSILON;
+    return 1.0f - 16384.0f * FLT_EPSILON;
 }
 
 /* Overflow-free bounded element count for the block-quantized matvecs. */
@@ -1047,30 +1048,38 @@ static void k_mobius_coeffs(float c, float uu, float vv, float uv,
 }
 
 /* Pull an output vector back inside the Poincare ball when an extreme input
- * would exceed the guard limit. Returns the updated squared norm. */
+ * would exceed the guard limit. Returns the updated squared norm. The norm is
+ * recomputed in double precision only on the slow overflow path, so the common
+ * case pays no extra memory pass. */
 static float k_ball_clamp_out(float c, float *out, size_t d, float n2)
 {
-    bool bad = !isfinite(n2) || n2 < 0.0f;
-    if (bad) n2 = 0.0f;
     float cg = k_curvature_guard_f32(c);
     float limit = k_ball_limit_f32();
-    bool rescale = bad;
+    if (isfinite(n2) && n2 >= 0.0f) {
+        if (cg <= 0.0f) return n2;
+        if ((double)cg * (double)n2 <= (double)limit) return n2;
+    }
+    /* Slow path: elements leave the fused kernel finite (clamped), but the
+     * float reduction may have saturated at FLT_MAX. Recover the true norm in
+     * double precision before deriving the scale factor. */
+    double true_n2 = 0.0;
+    for (size_t i = 0; i < d; i++) {
+        float v = k_clamp_finite_f32(out[i]);
+        out[i] = v;
+        double t = (double)v;
+        true_n2 += t * t;
+    }
     if (cg > 0.0f) {
-        float scaled = cg * n2;
-        if (!isfinite(scaled) || scaled > limit) {
-            rescale = true;
-            float target = limit / cg;
-            if (!isfinite(target) || target <= 0.0f) target = 0.0f;
-            float ratio = (n2 > 0.0f && isfinite(n2)) ? sqrtf(target / n2) : 0.0f;
-            if (!isfinite(ratio)) ratio = 0.0f;
-            for (size_t i = 0; i < d; i++) out[i] *= ratio;
-            n2 = target;
+        double target = (double)limit / (double)cg;
+        double ratio = (true_n2 > 0.0 && isfinite(true_n2))
+                           ? sqrt(target / true_n2) : 0.0;
+        if (!isfinite(ratio)) ratio = 0.0;
+        for (size_t i = 0; i < d; i++) {
+            out[i] = k_clamp_finite_f32((float)((double)out[i] * ratio));
         }
+        return (float)target;
     }
-    if (rescale) {
-        for (size_t i = 0; i < d; i++) out[i] = k_clamp_finite_f32(out[i]);
-    }
-    return n2;
+    return (isfinite(true_n2) && true_n2 >= 0.0) ? (float)true_n2 : 0.0f;
 }
 
 void wubu_kmobius_add_f32(float c, const float *u, const float *v, float *out, size_t d)
@@ -1517,49 +1526,206 @@ void wubu_klog_map_zero_bwd_f32(float c, const float *y, const float *dy,
 /* W2500-2519 .. W2500-2529: quantization & hyperbolic quantized matvec       */
 /* ========================================================================= */
 
+/* Structured validation results shared by the block encoders/decoders.
+ *   WUBU_KQ_OK             success
+ *   WUBU_KQ_ERR_INVALID    NULL pointer, unaligned length or size overflow
+ *   WUBU_KQ_ERR_NONFINITE  NaN/Inf encountered in the source or block metadata
+ * The header still documents the legacy 0/-1 contract; the finer -2 code lets
+ * callers distinguish malformed geometry from non-finite payloads without
+ * aborting on the first bad value. */
+enum {
+    WUBU_KQ_OK             =  0,
+    WUBU_KQ_ERR_INVALID    = -1,
+    WUBU_KQ_ERR_NONFINITE  = -2
+};
+
+/* Largest finite binary16 value, derived from the block format definition
+ * (0x7BFF) rather than a tuned manifold constant. Used to saturate extreme
+ * finite scales before conversion so a quantizer never emits an Inf scale. */
+WUBU_ALWAYS_INLINE float k_f16_max_finite(void)
+{
+    return k_f16_bits_to_f32(0x7BFFu);
+}
+
+/* Saturating float -> binary16 conversion. Non-finite inputs map to the
+ * corresponding finite extremum/zero so downstream dequantize can never see a
+ * non-finite scale. */
+WUBU_ALWAYS_INLINE uint16_t k_f32_to_f16_bits_sat(float f)
+{
+    if (isnan(f)) return 0u;
+    float lim = k_f16_max_finite();
+    if (!isfinite(f)) return (f > 0.0f) ? 0x7BFFu : (uint16_t)(0x8000u | 0x7BFFu);
+    if (f > lim) f = lim;
+    if (f < -lim) f = -lim;
+    return k_f32_to_f16_bits(f);
+}
+
+/* Clamp a ratio into the representable quantization range before lrintf() so
+ * extreme finite scales can never trigger an out-of-range float-to-int cast. */
+WUBU_ALWAYS_INLINE long k_q_round_clamped(float v, long lo, long hi)
+{
+    float fl = (float)lo, fh = (float)hi;
+    if (!(v > fl)) v = fl;
+    if (v > fh) v = fh;
+    return (long)lrintf(v);
+}
+
 static int k_q8_0_round(float v)
 {
-    int q = (int)lrintf(v);
-    if (q > 127) q = 127;
-    if (q < -127) q = -127;
-    return q;
+    return (int)k_q_round_clamped(v, -127, 127);
 }
+
+WUBU_NO_VEC static bool k_q8_0_amax_scalar(const float *xp, float *amax)
+{
+    float m = 0.0f;
+    for (size_t i = 0; i < WUBU_QK32; i++) {
+        if (!isfinite(xp[i])) return false;
+        float a = fabsf(xp[i]);
+        if (a > m) m = a;
+    }
+    *amax = m;
+    return true;
+}
+
+WUBU_NO_VEC static void k_q8_0_store_block_scalar(const float *xp, float inv_d,
+                                                  int8_t *qs)
+{
+    for (size_t i = 0; i < WUBU_QK32; i++) {
+        int q = (inv_d > 0.0f) ? k_q8_0_round(xp[i] * inv_d) : 0;
+        qs[i] = (int8_t)q;
+    }
+}
+
+#if WUBU_KERNELS_X86
+WUBU_TARGET_AVX2 static bool k_q8_0_amax_avx2(const float *xp, float *amax)
+{
+    const __m256 sign = _mm256_set1_ps(-0.0f);
+    const __m256 lim  = _mm256_set1_ps(FLT_MAX);
+    __m256 vmax = _mm256_setzero_ps();
+    __m256 bad  = _mm256_setzero_ps();
+    for (size_t i = 0; i < WUBU_QK32; i += 8u) {
+        __m256 v = _mm256_loadu_ps(xp + i);
+        __m256 a = _mm256_andnot_ps(sign, v);
+        bad  = _mm256_or_ps(bad, _mm256_cmp_ps(a, lim, _CMP_NLE_UQ));
+        vmax = _mm256_max_ps(vmax, a);
+    }
+    if (_mm256_movemask_ps(bad) != 0) return false;
+    __m128 lo = _mm256_castps256_ps128(vmax);
+    __m128 hi = _mm256_extractf128_ps(vmax, 1);
+    __m128 m  = _mm_max_ps(lo, hi);
+    m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+    m = _mm_max_ss(m, _mm_shuffle_ps(m, m, 1));
+    *amax = _mm_cvtss_f32(m);
+    return true;
+}
+
+WUBU_TARGET_AVX2 static void k_q8_0_store_block_avx2(const float *xp, float inv_d,
+                                                     int8_t *qs)
+{
+    __m256 vd  = _mm256_set1_ps(inv_d);
+    __m256 vlo = _mm256_set1_ps(-127.0f);
+    __m256 vhi = _mm256_set1_ps(127.0f);
+    __m256i q[4];
+    for (int g = 0; g < 4; g++) {
+        __m256 x = _mm256_loadu_ps(xp + (size_t)g * 8u);
+        x = (inv_d > 0.0f) ? _mm256_mul_ps(x, vd) : _mm256_setzero_ps();
+        x = _mm256_min_ps(_mm256_max_ps(x, vlo), vhi);
+        q[g] = _mm256_cvtps_epi32(x);
+    }
+    __m256i p0 = _mm256_permute4x64_epi64(_mm256_packs_epi32(q[0], q[1]), 0xD8);
+    __m256i p1 = _mm256_permute4x64_epi64(_mm256_packs_epi32(q[2], q[3]), 0xD8);
+    __m256i b  = _mm256_permute4x64_epi64(_mm256_packs_epi16(p0, p1), 0xD8);
+    _mm256_storeu_si256((__m256i *)qs, b);
+}
+
+WUBU_TARGET_AVX512 static bool k_q8_0_amax_avx512(const float *xp, float *amax)
+{
+    const __m512i absmask = _mm512_set1_epi32(0x7FFFFFFF);
+    __m512 vmax = _mm512_setzero_ps();
+    __mmask16 bad = 0;
+    for (size_t i = 0; i < WUBU_QK32; i += 16u) {
+        __m512 v = _mm512_loadu_ps(xp + i);
+        __m512 a = _mm512_castsi512_ps(
+            _mm512_and_si512(_mm512_castps_si512(v), absmask));
+        bad |= _mm512_cmp_ps_mask(a, _mm512_set1_ps(FLT_MAX), _CMP_NLE_UQ);
+        vmax = _mm512_max_ps(vmax, a);
+    }
+    if (bad != 0) return false;
+    *amax = _mm512_reduce_max_ps(vmax);
+    return true;
+}
+
+WUBU_TARGET_AVX512 static void k_q8_0_store_block_avx512(const float *xp, float inv_d,
+                                                         int8_t *qs)
+{
+    __m512 vd  = _mm512_set1_ps(inv_d);
+    __m512 vlo = _mm512_set1_ps(-127.0f);
+    __m512 vhi = _mm512_set1_ps(127.0f);
+    for (int g = 0; g < 2; g++) {
+        __m512 x = _mm512_loadu_ps(xp + (size_t)g * 16u);
+        x = (inv_d > 0.0f) ? _mm512_mul_ps(x, vd) : _mm512_setzero_ps();
+        x = _mm512_min_ps(_mm512_max_ps(x, vlo), vhi);
+        __m512i qi = _mm512_cvtps_epi32(x);
+        __m128i qb = _mm512_cvtepi32_epi8(qi);
+        _mm_storeu_si128((__m128i *)(qs + (size_t)g * 16u), qb);
+    }
+}
+#endif
 
 int wubu_kquantize_q8_0(const float *src, WuBuBlockQ8_0 *dst, size_t n)
 {
-    if (!src || !dst || (n % WUBU_QK32) != 0u) return -1;
+    if (!src || !dst) return WUBU_KQ_ERR_INVALID;
+    if (n == 0u) return WUBU_KQ_OK;
+    if ((n % WUBU_QK32) != 0u) return WUBU_KQ_ERR_INVALID;
     size_t nb = n / WUBU_QK32;
+    if (!k_size_mul_ok(nb, sizeof(WuBuBlockQ8_0), 1u) ||
+        !k_size_mul_ok(n, sizeof(float), 1u)) return WUBU_KQ_ERR_INVALID;
+
+    WuBuKernelIsa isa = k_get_isa();
     for (size_t b = 0; b < nb; b++) {
         const float *xp = src + b * WUBU_QK32;
         float amax = 0.0f;
-        for (size_t i = 0; i < WUBU_QK32; i++) {
-            if (!isfinite(xp[i])) return -1;
-            float a = fabsf(xp[i]);
-            if (a > amax) amax = a;
-        }
-        uint16_t dh = k_f32_to_f16_bits(amax / 127.0f);
+        bool finite;
+#if WUBU_KERNELS_X86
+        if (isa == WUBU_KERNEL_ISA_AVX512F)       finite = k_q8_0_amax_avx512(xp, &amax);
+        else if (isa == WUBU_KERNEL_ISA_AVX2)     finite = k_q8_0_amax_avx2(xp, &amax);
+        else                                      finite = k_q8_0_amax_scalar(xp, &amax);
+#else
+        (void)isa;
+        finite = k_q8_0_amax_scalar(xp, &amax);
+#endif
+        if (!finite) return WUBU_KQ_ERR_NONFINITE;
+        uint16_t dh = k_f32_to_f16_bits_sat(amax / 127.0f);
         float d = k_f16_bits_to_f32(dh);
+        float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
         dst[b].d = dh;
-        for (size_t i = 0; i < WUBU_QK32; i++) {
-            int q = (d > 0.0f) ? k_q8_0_round(xp[i] / d) : 0;
-            dst[b].qs[i] = (int8_t)q;
-        }
+#if WUBU_KERNELS_X86
+        if (isa == WUBU_KERNEL_ISA_AVX512F)       k_q8_0_store_block_avx512(xp, inv_d, dst[b].qs);
+        else if (isa == WUBU_KERNEL_ISA_AVX2)     k_q8_0_store_block_avx2(xp, inv_d, dst[b].qs);
+        else                                      k_q8_0_store_block_scalar(xp, inv_d, dst[b].qs);
+#else
+        k_q8_0_store_block_scalar(xp, inv_d, dst[b].qs);
+#endif
     }
-    return 0;
+    return WUBU_KQ_OK;
 }
 
 int wubu_kdequantize_q8_0(const WuBuBlockQ8_0 *src, float *dst, size_t n)
 {
-    if (!src || !dst || (n % WUBU_QK32) != 0u) return -1;
+    if (!src || !dst) return WUBU_KQ_ERR_INVALID;
+    if (n == 0u) return WUBU_KQ_OK;
+    if ((n % WUBU_QK32) != 0u) return WUBU_KQ_ERR_INVALID;
     size_t nb = n / WUBU_QK32;
+    if (!k_size_mul_ok(nb, sizeof(WuBuBlockQ8_0), 1u) ||
+        !k_size_mul_ok(n, sizeof(float), 1u)) return WUBU_KQ_ERR_INVALID;
     for (size_t b = 0; b < nb; b++) {
         float d = k_f16_bits_to_f32(src[b].d);
-        if (!isfinite(d)) return -1;
+        if (!isfinite(d)) return WUBU_KQ_ERR_NONFINITE;
         float *yp = dst + b * WUBU_QK32;
         for (size_t i = 0; i < WUBU_QK32; i++)
             yp[i] = k_clamp_finite_f32(d * (float)src[b].qs[i]);
     }
-    return 0;
+    return WUBU_KQ_OK;
 }
 
 WUBU_NO_VEC static float k_dot_q8_0_scalar(const WuBuBlockQ8_0 *W, const float *x, size_t nb)
@@ -1619,6 +1785,8 @@ float wubu_kdot_q8_0(const WuBuBlockQ8_0 *W, const float *x, size_t n)
 {
     if (!W || !x || (n % WUBU_QK32) != 0u || n == 0u) return 0.0f;
     size_t nb = n / WUBU_QK32;
+    if (!k_size_mul_ok(nb, sizeof(WuBuBlockQ8_0), 1u) ||
+        !k_size_mul_ok(n, sizeof(float), 1u)) return 0.0f;
     float r;
 #if WUBU_KERNELS_X86
     switch (k_get_isa()) {
@@ -1654,23 +1822,199 @@ static void k_q4_k_pack_scales(uint8_t *q, const uint8_t *d, const uint8_t *m)
     }
 }
 
-static uint8_t k_clamp_u8(long v, long lo, long hi)
+WUBU_NO_VEC static bool k_q4_k_minmax32_scalar(const float *sp,
+                                              float *vmin, float *vmax)
 {
-    if (v < lo) v = lo;
-    if (v > hi) v = hi;
-    return (uint8_t)v;
+    float mn = 0.0f, mx = 0.0f;
+    for (int i = 0; i < 32; i++) {
+        if (!isfinite(sp[i])) return false;
+        if (sp[i] < mn) mn = sp[i];
+        if (sp[i] > mx) mx = sp[i];
+    }
+    *vmin = mn;
+    *vmax = mx;
+    return true;
 }
+
+WUBU_NO_VEC static void k_q4_k_pack32_scalar(const float *sp, float inv_step,
+                                             float eff_min, uint8_t *out)
+{
+    for (int i = 0; i < 32; i++) {
+        long q = 0;
+        if (inv_step > 0.0f)
+            q = k_q_round_clamped((sp[i] - eff_min) * inv_step, 0, 15);
+        out[i] = (uint8_t)q;
+    }
+}
+
+static void k_q4_k_pack_nibbles_scalar(const uint8_t *L, uint8_t *qs)
+{
+    for (int k = 0; k < 4; k++) {
+        for (int i = 0; i < 32; i++) {
+            uint8_t qlo = (uint8_t)(L[(2 * k) * 32 + i] & 0x0Fu);
+            uint8_t qhi = (uint8_t)(L[(2 * k + 1) * 32 + i] & 0x0Fu);
+            qs[k * 32 + i] = (uint8_t)(qlo | (qhi << 4));
+        }
+    }
+}
+
+#if WUBU_KERNELS_X86
+WUBU_TARGET_AVX2 static float k_hmin256(__m256 v)
+{
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 m = _mm_min_ps(lo, hi);
+    m = _mm_min_ps(m, _mm_movehl_ps(m, m));
+    m = _mm_min_ss(m, _mm_shuffle_ps(m, m, 1));
+    return _mm_cvtss_f32(m);
+}
+
+WUBU_TARGET_AVX2 static float k_hmax256(__m256 v)
+{
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 m = _mm_max_ps(lo, hi);
+    m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+    m = _mm_max_ss(m, _mm_shuffle_ps(m, m, 1));
+    return _mm_cvtss_f32(m);
+}
+
+WUBU_TARGET_AVX2 static bool k_q4_k_minmax32_avx2(const float *sp,
+                                                 float *vmin, float *vmax)
+{
+    const __m256 sign = _mm256_set1_ps(-0.0f);
+    const __m256 lim  = _mm256_set1_ps(FLT_MAX);
+    __m256 mn = _mm256_setzero_ps();
+    __m256 mx = _mm256_setzero_ps();
+    __m256 bad = _mm256_setzero_ps();
+    for (int i = 0; i < 32; i += 8) {
+        __m256 v = _mm256_loadu_ps(sp + i);
+        __m256 a = _mm256_andnot_ps(sign, v);
+        bad = _mm256_or_ps(bad, _mm256_cmp_ps(a, lim, _CMP_NLE_UQ));
+        mn = _mm256_min_ps(mn, v);
+        mx = _mm256_max_ps(mx, v);
+    }
+    if (_mm256_movemask_ps(bad) != 0) return false;
+    *vmin = k_hmin256(mn);
+    *vmax = k_hmax256(mx);
+    return true;
+}
+
+WUBU_TARGET_AVX2 static void k_q4_k_pack32_avx2(const float *sp, float inv_step,
+                                                float eff_min, uint8_t *out)
+{
+    __m256 vstep = _mm256_set1_ps(inv_step);
+    __m256 vmin_eff = _mm256_set1_ps(eff_min);
+    __m256 vlo = _mm256_setzero_ps();
+    __m256 vhi = _mm256_set1_ps(15.0f);
+    __m256i q[4];
+    for (int g = 0; g < 4; g++) {
+        __m256 x = _mm256_loadu_ps(sp + (size_t)g * 8u);
+        if (inv_step > 0.0f) {
+            x = _mm256_mul_ps(_mm256_sub_ps(x, vmin_eff), vstep);
+        } else {
+            x = _mm256_setzero_ps();
+        }
+        x = _mm256_min_ps(_mm256_max_ps(x, vlo), vhi);
+        q[g] = _mm256_cvtps_epi32(x);
+    }
+    __m256i p0 = _mm256_permute4x64_epi64(_mm256_packs_epi32(q[0], q[1]), 0xD8);
+    __m256i p1 = _mm256_permute4x64_epi64(_mm256_packs_epi32(q[2], q[3]), 0xD8);
+    __m256i b  = _mm256_permute4x64_epi64(_mm256_packs_epi16(p0, p1), 0xD8);
+    _mm256_storeu_si256((__m256i *)out, b);
+}
+
+WUBU_TARGET_AVX2 static void k_q4_k_pack_nibbles_avx2(const uint8_t *L,
+                                                     uint8_t *qs)
+{
+    const __m256i mask = _mm256_set1_epi8(0x0F);
+    for (int k = 0; k < 4; k++) {
+        __m256i lo = _mm256_loadu_si256(
+            (const __m256i *)(L + (size_t)(2 * k) * 32u));
+        __m256i hi = _mm256_loadu_si256(
+            (const __m256i *)(L + (size_t)(2 * k + 1) * 32u));
+        __m256i packed = _mm256_or_si256(
+            _mm256_and_si256(lo, mask),
+            _mm256_slli_epi16(_mm256_and_si256(hi, mask), 4));
+        _mm256_storeu_si256((__m256i *)(qs + (size_t)k * 32u), packed);
+    }
+}
+
+WUBU_TARGET_AVX512 static bool k_q4_k_minmax32_avx512(const float *sp,
+                                                     float *vmin, float *vmax)
+{
+    const __m512i absmask = _mm512_set1_epi32(0x7FFFFFFF);
+    __m512 mn = _mm512_setzero_ps();
+    __m512 mx = _mm512_setzero_ps();
+    __mmask16 bad = 0;
+    for (int i = 0; i < 32; i += 16) {
+        __m512 v = _mm512_loadu_ps(sp + i);
+        __m512 a = _mm512_castsi512_ps(
+            _mm512_and_si512(_mm512_castps_si512(v), absmask));
+        bad |= _mm512_cmp_ps_mask(a, _mm512_set1_ps(FLT_MAX), _CMP_NLE_UQ);
+        mn = _mm512_min_ps(mn, v);
+        mx = _mm512_max_ps(mx, v);
+    }
+    if (bad != 0) return false;
+    *vmin = _mm512_reduce_min_ps(mn);
+    *vmax = _mm512_reduce_max_ps(mx);
+    return true;
+}
+
+WUBU_TARGET_AVX512 static void k_q4_k_pack32_avx512(const float *sp, float inv_step,
+                                                    float eff_min, uint8_t *out)
+{
+    __m512 vstep = _mm512_set1_ps(inv_step);
+    __m512 vmin_eff = _mm512_set1_ps(eff_min);
+    __m512 vlo = _mm512_setzero_ps();
+    __m512 vhi = _mm512_set1_ps(15.0f);
+    for (int g = 0; g < 2; g++) {
+        __m512 x = _mm512_loadu_ps(sp + (size_t)g * 16u);
+        if (inv_step > 0.0f) {
+            x = _mm512_mul_ps(_mm512_sub_ps(x, vmin_eff), vstep);
+        } else {
+            x = _mm512_setzero_ps();
+        }
+        x = _mm512_min_ps(_mm512_max_ps(x, vlo), vhi);
+        __m512i qi = _mm512_cvtps_epi32(x);
+        __m128i qb = _mm512_cvtepi32_epi8(qi);
+        _mm_storeu_si128((__m128i *)(out + (size_t)g * 16u), qb);
+    }
+}
+
+WUBU_TARGET_AVX512 static void k_q4_k_pack_nibbles_avx512(const uint8_t *L,
+                                                         uint8_t *qs)
+{
+    const __m256i mask = _mm256_set1_epi8(0x0F);
+    for (int k = 0; k < 4; k++) {
+        __m256i lo = _mm256_loadu_si256(
+            (const __m256i *)(L + (size_t)(2 * k) * 32u));
+        __m256i hi = _mm256_loadu_si256(
+            (const __m256i *)(L + (size_t)(2 * k + 1) * 32u));
+        __m256i packed = _mm256_or_si256(
+            _mm256_and_si256(lo, mask),
+            _mm256_slli_epi16(_mm256_and_si256(hi, mask), 4));
+        _mm256_storeu_si256((__m256i *)(qs + (size_t)k * 32u), packed);
+    }
+}
+#endif
 
 int wubu_kquantize_q4_k(const float *src, WuBuBlockQ4_K *dst, size_t n)
 {
-    if (!src || !dst || (n % WUBU_QK_K) != 0u) return -1;
+    if (!src || !dst) return WUBU_KQ_ERR_INVALID;
+    if (n == 0u) return WUBU_KQ_OK;
+    if ((n % WUBU_QK_K) != 0u) return WUBU_KQ_ERR_INVALID;
     size_t nb = n / WUBU_QK_K;
+    if (!k_size_mul_ok(nb, sizeof(WuBuBlockQ4_K), 1u) ||
+        !k_size_mul_ok(n, sizeof(float), 1u)) return WUBU_KQ_ERR_INVALID;
+
+    WuBuKernelIsa isa = k_get_isa();
+#if !WUBU_KERNELS_X86
+    (void)isa;
+#endif
     uint8_t L[WUBU_QK_K];
     for (size_t b = 0; b < nb; b++) {
         const float *xp = src + b * WUBU_QK_K;
-        for (size_t i = 0; i < WUBU_QK_K; i++) {
-            if (!isfinite(xp[i])) return -1;
-        }
         float step[8];
         float lo[8];
         float max_step = 0.0f;
@@ -1678,66 +2022,90 @@ int wubu_kquantize_q4_k(const float *src, WuBuBlockQ4_K *dst, size_t n)
 
         for (int j = 0; j < 8; j++) {
             const float *sp = xp + j * 32;
-            float vmin = 0.0f;
-            float vmax = 0.0f;
-            for (int i = 0; i < 32; i++) {
-                float v = sp[i];
-                if (v < vmin) vmin = v;
-                if (v > vmax) vmax = v;
-            }
+            float vmin = 0.0f, vmax = 0.0f;
+            bool finite;
+#if WUBU_KERNELS_X86
+            if (isa == WUBU_KERNEL_ISA_AVX512F)
+                finite = k_q4_k_minmax32_avx512(sp, &vmin, &vmax);
+            else if (isa == WUBU_KERNEL_ISA_AVX2)
+                finite = k_q4_k_minmax32_avx2(sp, &vmin, &vmax);
+            else
+                finite = k_q4_k_minmax32_scalar(sp, &vmin, &vmax);
+#else
+            finite = k_q4_k_minmax32_scalar(sp, &vmin, &vmax);
+#endif
+            if (!finite) return WUBU_KQ_ERR_NONFINITE;
+
             float span = vmax - vmin;
-            step[j] = (span > 0.0f) ? (span / 15.0f) : 0.0f;
+            if (!isfinite(span)) span = FLT_MAX;
+            if (!(span > 0.0f)) span = 0.0f;
+            step[j] = span / 15.0f;
+            if (!isfinite(step[j])) step[j] = FLT_MAX;
             lo[j] = vmin;
             if (step[j] > max_step) max_step = step[j];
-            if (-vmin > max_neg_lo) max_neg_lo = -vmin;
+            float neg_lo = -vmin;
+            if (neg_lo > max_neg_lo) max_neg_lo = neg_lo;
         }
 
         float d_target = (max_step > 0.0f) ? (max_step / 63.0f) : 0.0f;
         float dmin_target = (max_neg_lo > 0.0f) ? (max_neg_lo / 63.0f) : 0.0f;
-        dst[b].d = k_f32_to_f16_bits(d_target);
-        dst[b].dmin = k_f32_to_f16_bits(dmin_target);
+        dst[b].d = k_f32_to_f16_bits_sat(d_target);
+        dst[b].dmin = k_f32_to_f16_bits_sat(dmin_target);
         float d = k_f16_bits_to_f32(dst[b].d);
         float dmin = k_f16_bits_to_f32(dst[b].dmin);
 
         uint8_t sc[8], mn[8];
         for (int j = 0; j < 8; j++) {
-            long s_q = (d > 0.0f) ? lrintf(step[j] / d) : 0;
-            long m_q = (dmin > 0.0f) ? lrintf(-lo[j] / dmin) : 0;
-            sc[j] = k_clamp_u8(s_q, 0, 63);
-            mn[j] = k_clamp_u8(m_q, 0, 63);
+            long s_q = (d > 0.0f)
+                ? k_q_round_clamped(step[j] / d, 0, 63) : 0;
+            long m_q = (dmin > 0.0f)
+                ? k_q_round_clamped(-lo[j] / dmin, 0, 63) : 0;
+            sc[j] = (uint8_t)s_q;
+            mn[j] = (uint8_t)m_q;
             float eff_step = d * (float)sc[j];
             float eff_min = -dmin * (float)mn[j];
+            float inv_step = (eff_step > 0.0f) ? (1.0f / eff_step) : 0.0f;
             const float *sp = xp + j * 32;
             uint8_t *lp = L + j * 32;
-            for (int i = 0; i < 32; i++) {
-                long q = 0;
-                if (eff_step > 0.0f) {
-                    q = lrintf((sp[i] - eff_min) / eff_step);
-                }
-                lp[i] = k_clamp_u8(q, 0, 15);
-            }
+#if WUBU_KERNELS_X86
+            if (isa == WUBU_KERNEL_ISA_AVX512F)
+                k_q4_k_pack32_avx512(sp, inv_step, eff_min, lp);
+            else if (isa == WUBU_KERNEL_ISA_AVX2)
+                k_q4_k_pack32_avx2(sp, inv_step, eff_min, lp);
+            else
+                k_q4_k_pack32_scalar(sp, inv_step, eff_min, lp);
+#else
+            k_q4_k_pack32_scalar(sp, inv_step, eff_min, lp);
+#endif
         }
 
-        for (int k = 0; k < 4; k++) {
-            for (int i = 0; i < 32; i++) {
-                uint8_t qlo = (uint8_t)(L[(2 * k) * 32 + i] & 0x0Fu);
-                uint8_t qhi = (uint8_t)(L[(2 * k + 1) * 32 + i] & 0x0Fu);
-                dst[b].qs[k * 32 + i] = (uint8_t)(qlo | (qhi << 4));
-            }
-        }
+#if WUBU_KERNELS_X86
+        if (isa == WUBU_KERNEL_ISA_AVX512F)
+            k_q4_k_pack_nibbles_avx512(L, dst[b].qs);
+        else if (isa == WUBU_KERNEL_ISA_AVX2)
+            k_q4_k_pack_nibbles_avx2(L, dst[b].qs);
+        else
+            k_q4_k_pack_nibbles_scalar(L, dst[b].qs);
+#else
+        k_q4_k_pack_nibbles_scalar(L, dst[b].qs);
+#endif
         k_q4_k_pack_scales(dst[b].scales, sc, mn);
     }
-    return 0;
+    return WUBU_KQ_OK;
 }
 
 int wubu_kdequantize_q4_k(const WuBuBlockQ4_K *src, float *dst, size_t n)
 {
-    if (!src || !dst || (n % WUBU_QK_K) != 0u) return -1;
+    if (!src || !dst) return WUBU_KQ_ERR_INVALID;
+    if (n == 0u) return WUBU_KQ_OK;
+    if ((n % WUBU_QK_K) != 0u) return WUBU_KQ_ERR_INVALID;
     size_t nb = n / WUBU_QK_K;
+    if (!k_size_mul_ok(nb, sizeof(WuBuBlockQ4_K), 1u) ||
+        !k_size_mul_ok(n, sizeof(float), 1u)) return WUBU_KQ_ERR_INVALID;
     for (size_t b = 0; b < nb; b++) {
         float d = k_f16_bits_to_f32(src[b].d);
         float dmin = k_f16_bits_to_f32(src[b].dmin);
-        if (!isfinite(d) || !isfinite(dmin)) return -1;
+        if (!isfinite(d) || !isfinite(dmin)) return WUBU_KQ_ERR_NONFINITE;
         float *yp = dst + b * WUBU_QK_K;
         for (int j = 0; j < 8; j++) {
             uint8_t sc, mn;
@@ -1754,7 +2122,7 @@ int wubu_kdequantize_q4_k(const WuBuBlockQ4_K *src, float *dst, size_t n)
             }
         }
     }
-    return 0;
+    return WUBU_KQ_OK;
 }
 
 WUBU_NO_VEC static float k_dot_q4_k_scalar(const WuBuBlockQ4_K *W, const float *x, size_t nb)
@@ -1876,6 +2244,8 @@ float wubu_kdot_q4_k(const WuBuBlockQ4_K *W, const float *x, size_t n)
 {
     if (!W || !x || (n % WUBU_QK_K) != 0u || n == 0u) return 0.0f;
     size_t nb = n / WUBU_QK_K;
+    if (!k_size_mul_ok(nb, sizeof(WuBuBlockQ4_K), 1u) ||
+        !k_size_mul_ok(n, sizeof(float), 1u)) return 0.0f;
     float r;
 #if WUBU_KERNELS_X86
     switch (k_get_isa()) {
@@ -1893,31 +2263,39 @@ done:
 
 int wubu_kquantize_fp16(const float *src, WuBuBlockFP16 *dst, size_t n)
 {
-    if (!src || !dst || (n % WUBU_QK32) != 0u) return -1;
+    if (!src || !dst) return WUBU_KQ_ERR_INVALID;
+    if (n == 0u) return WUBU_KQ_OK;
+    if ((n % WUBU_QK32) != 0u) return WUBU_KQ_ERR_INVALID;
     size_t nb = n / WUBU_QK32;
+    if (!k_size_mul_ok(nb, sizeof(WuBuBlockFP16), 1u) ||
+        !k_size_mul_ok(n, sizeof(float), 1u)) return WUBU_KQ_ERR_INVALID;
     for (size_t b = 0; b < nb; b++) {
         const float *xp = src + b * WUBU_QK32;
         for (size_t i = 0; i < WUBU_QK32; i++) {
-            if (!isfinite(xp[i])) return -1;
-            dst[b].v[i] = k_f32_to_f16_bits(xp[i]);
+            if (!isfinite(xp[i])) return WUBU_KQ_ERR_NONFINITE;
+            dst[b].v[i] = k_f32_to_f16_bits_sat(xp[i]);
         }
     }
-    return 0;
+    return WUBU_KQ_OK;
 }
 
 int wubu_kdequantize_fp16(const WuBuBlockFP16 *src, float *dst, size_t n)
 {
-    if (!src || !dst || (n % WUBU_QK32) != 0u) return -1;
+    if (!src || !dst) return WUBU_KQ_ERR_INVALID;
+    if (n == 0u) return WUBU_KQ_OK;
+    if ((n % WUBU_QK32) != 0u) return WUBU_KQ_ERR_INVALID;
     size_t nb = n / WUBU_QK32;
+    if (!k_size_mul_ok(nb, sizeof(WuBuBlockFP16), 1u) ||
+        !k_size_mul_ok(n, sizeof(float), 1u)) return WUBU_KQ_ERR_INVALID;
     for (size_t b = 0; b < nb; b++) {
         float *yp = dst + b * WUBU_QK32;
         for (size_t i = 0; i < WUBU_QK32; i++) {
             float v = k_f16_bits_to_f32(src[b].v[i]);
-            if (!isfinite(v)) return -1;
+            if (!isfinite(v)) return WUBU_KQ_ERR_NONFINITE;
             yp[i] = v;
         }
     }
-    return 0;
+    return WUBU_KQ_OK;
 }
 
 WUBU_NO_VEC static float k_dot_fp16_scalar(const WuBuBlockFP16 *W, const float *x, size_t nb)
