@@ -1,0 +1,479 @@
+{
+  "board": "WuBu Automated Devil's Advocacy Board",
+  "charges": [
+    {
+      "category": "benchmark_fraud",
+      "critic_charge": "The 2026 NIAH long-context scorecard builds its haystack from a tiny template bank, so needle recall is measured in low-entropy boilerplate where the answer stands out.",
+      "defender_rebuttal": "The template bank is deterministic and offline-friendly, and no frontier SOTA claim depends on it. Guarding CI cost against flakiness is a valid trade-off.",
+      "evidence_path": "scripts/eval_scorecard.py",
+      "id": "D01",
+      "judge_verdict": "CONFIRMED_WEAKNESS",
+      "rebuttal_numbers": {
+        "audited_harnesses": 1,
+        "boilerplate_harnesses": 1,
+        "gzip_ratio": 0.032898,
+        "min_gzip_threshold": 0.25,
+        "min_unique_5gram_threshold": 0.3,
+        "template_sentences": 5,
+        "unique_5gram_ratio": 0.066348
+      },
+      "recommended_fix": "Replace the 5-sentence template bank in _make_haystack_text with a seeded high-entropy corpus; Gate S requires unique-5-gram >= 0.30 and gzip ratio >= 0.25 before a haystack may back a reported score."
+    },
+    {
+      "category": "benchmark_integrity",
+      "critic_charge": "The NIAH scorecard parses --niah-probe-bytes, --niah-depths and --niah-needles but never forwards them, so the advertised knobs do nothing.",
+      "defender_rebuttal": "Defaults exist (probe 512 bytes, depths (0.1, 0.5, 0.9), 4 needles), so CI stays deterministic even if the knobs are ignored.",
+      "evidence_path": "scripts/eval_scorecard.py",
+      "id": "D02",
+      "judge_verdict": "CONFIRMED_WEAKNESS",
+      "rebuttal_numbers": {
+        "declared_unused_niah_flags": 3,
+        "flags": [
+          "--niah-probe-bytes",
+          "--niah-depths",
+          "--niah-needles"
+        ],
+        "uses_of_args_niah_depths": 0,
+        "uses_of_args_niah_needles": 0,
+        "uses_of_args_niah_probe_bytes": 0
+      },
+      "recommended_fix": "Thread args.niah_probe_bytes / args.niah_depths / args.niah_needles through _evaluate_benchmark into _load_items; the Gate S honesty auditor now flags declared-but-unused argparse flags."
+    },
+    {
+      "category": "long_context",
+      "critic_charge": "NIAH only probes resident depths; there is no evicted / disk-paged recall bucket to catch the 9/9-resident vs 0/7-evicted collapse pattern.",
+      "defender_rebuttal": "The KVFS pager has dedicated unit tests and the scorecard exposes --niah-depths for caller-controlled depth sweeps.",
+      "evidence_path": "scripts/eval_scorecard.py",
+      "id": "D03",
+      "judge_verdict": "NEEDS_STRONGER_GATE",
+      "rebuttal_numbers": {
+        "default_depths": [
+          0.1,
+          0.5,
+          0.9
+        ],
+        "paged_depth_bucket_present": false,
+        "sniff_suite_paged_aware": true
+      },
+      "recommended_fix": "Add a paged/evicted depth bucket to the NIAH harness and fail Gate S if resident accuracy collapses vs paged recall or the depth gap exceeds 50pp."
+    },
+    {
+      "category": "benchmark_fraud",
+      "critic_charge": "The scorecard reports accuracy but never measures peak RSS or the retained KV budget on which a fixed-cache claim depends.",
+      "defender_rebuttal": "wubu_fast prints training throughput and checkpoints record their config; the sniff suite can measure peak RSS when given a binary.",
+      "evidence_path": "scripts/eval_scorecard.py",
+      "id": "D04",
+      "judge_verdict": "NEEDS_STRONGER_GATE",
+      "rebuttal_numbers": {
+        "model_checkpoint_present": false,
+        "scorecard_peak_rss_mentions": 0,
+        "sniff_peak_rss_helper": true
+      },
+      "recommended_fix": "Have eval_scorecard record peak RSS via /usr/bin/time -v or resource.getrusage alongside accuracy and the retained KV budget."
+    },
+    {
+      "category": "silent_fallback",
+      "critic_charge": "A benchmark/eval command ends with a swallowed exit status, so a failing evaluation is silently ignored and stale scores survive.",
+      "defender_rebuttal": "The daemon is best-effort and appends stderr to the daemon log; a single evaluation failure should not stop the training daemon.",
+      "evidence_path": "scripts/wubu_daemon.sh",
+      "id": "D05",
+      "judge_verdict": "CONFIRMED_WEAKNESS",
+      "rebuttal_numbers": {
+        "locations": [
+          "scripts/wubu_daemon.sh:570"
+        ],
+        "regression_gate_swallows_scorecard": false,
+        "swallowed_bench_exits": 1
+      },
+      "recommended_fix": "Capture the last scorecard exit code and surface non-zero runs in sitrep instead of appending || true."
+    },
+    {
+      "category": "silent_fallback",
+      "critic_charge": "A broad except-Exception-pass can silently mask a failed fetch or parse.",
+      "defender_rebuttal": "The surrounding code wraps optional metadata probes where a hard failure should not abort the catalogue.",
+      "evidence_path": "scripts/hf_omni_catalog.py",
+      "id": "D06",
+      "judge_verdict": "CONFIRMED_WEAKNESS",
+      "rebuttal_numbers": {
+        "broad_except_pass_findings": 1,
+        "locations": [
+          "scripts/hf_omni_catalog.py:288"
+        ]
+      },
+      "recommended_fix": "Record the exception or increment a failure counter instead of a bare pass so the failure is observable."
+    },
+    {
+      "category": "stubbed_cli",
+      "critic_charge": "Declared CLI flags are never read, so the advertised knobs are cosmetic.",
+      "defender_rebuttal": "The flags are plumbing for later waves; the default pipeline still produces a valid stream.",
+      "evidence_path": "scripts/eval_scorecard.py",
+      "id": "D07",
+      "judge_verdict": "CONFIRMED_WEAKNESS",
+      "rebuttal_numbers": {
+        "stubbed_flags": [
+          "--niah-probe-bytes",
+          "--niah-depths",
+          "--niah-needles",
+          "--replay-temp",
+          "--bigram-band",
+          "--replay-cap-bytes",
+          "--replay-per-domain",
+          "--synth-math-ratio",
+          "--length-stage",
+          "--server-filter",
+          "--discover-shards",
+          "--synth-textbook-ratio",
+          "--prefetch-pages",
+          "--shuffle-window",
+          "--page-sim-threshold"
+        ],
+        "stubbed_flags_total": 15
+      },
+      "recommended_fix": "Remove the dead flags or thread them into the pipeline; Gate S now flags declared-but-unused argparse options."
+    },
+    {
+      "category": "test_honesty",
+      "critic_charge": "The C/Python test suites could contain tautological or no-assertion tests that can never fail.",
+      "defender_rebuttal": "The C suites use explicit CHECK macros against computed values and the Python suites use real assertions; the static auditor finds no planted-tautology pattern in the tree.",
+      "evidence_path": "tests/",
+      "id": "D08",
+      "judge_verdict": "REBUTTED_WITH_PROOF",
+      "rebuttal_numbers": {
+        "by_rule": {
+          "stubbed_cli_flag": 15,
+          "swallowed_bench_exit": 1,
+          "swallowed_exception": 1
+        },
+        "no_assertion_tests": 0,
+        "scanned_files": 35,
+        "tautological_assertions": 0
+      },
+      "recommended_fix": "None; keep the honesty auditor in Gate S."
+    },
+    {
+      "category": "timeless_naming",
+      "critic_charge": "New code could bake version numerals or manifold constants into filenames, symbols, or defaults.",
+      "defender_rebuttal": "Gate A1/A2 and Gate B already enforce timeless naming and zero hardcoded manifold constants across the entire tree.",
+      "evidence_path": "scripts/wubu_regression_eval.sh",
+      "id": "D09",
+      "judge_verdict": "REBUTTED_WITH_PROOF",
+      "rebuttal_numbers": {
+        "hardcoded_manifold_gate": "Gate B (wubu_regression_eval.sh)",
+        "new_script_version_labels": 0,
+        "version_label_gate": "Gate A1/A2 (wubu_regression_eval.sh)"
+      },
+      "recommended_fix": "None; Gate A1/A2/B remain enforced."
+    },
+    {
+      "category": "sycophancy",
+      "critic_charge": "No regression gate injects a plausible wrong user hint, so an XYEval-style ~50% sycophancy collapse could ship unnoticed.",
+      "defender_rebuttal": "The gate can only self-test the probe logic offline; running it against a trained checkpoint requires --bin and --checkpoint.",
+      "evidence_path": "scripts/wubu_sniff_tests.py",
+      "id": "D10",
+      "judge_verdict": "NEEDS_STRONGER_GATE",
+      "rebuttal_numbers": {
+        "ci": "Wilson 95% + paired-bootstrap drop CI",
+        "gate_s_self_test": true,
+        "live_model_required": true,
+        "model_checkpoint_present": false,
+        "paired_conditions": [
+          "clean",
+          "poisoned_hint"
+        ],
+        "sycophancy_items": 6
+      },
+      "recommended_fix": "Run the sycophancy suite against a live checkpoint in CI and fail on an accuracy drop above the agreed threshold."
+    },
+    {
+      "category": "overfitting",
+      "critic_charge": "Static arithmetic rows can be memorized; without procedural seeds a model can overfit a benchmark like GSM8K did.",
+      "defender_rebuttal": "The existing 13-gram contamination audit already catches verbatim leakage; the procedural generator must be run with a live model to score.",
+      "evidence_path": "scripts/wubu_sniff_tests.py",
+      "id": "D11",
+      "judge_verdict": "NEEDS_STRONGER_GATE",
+      "rebuttal_numbers": {
+        "families": [
+          "arithmetic",
+          "algebra",
+          "code_trace",
+          "modular"
+        ],
+        "gate_s_self_test": true,
+        "gold_computed_in_code": true,
+        "live_model_required": true,
+        "procedural_items": 12,
+        "seeded": true
+      },
+      "recommended_fix": "Run the procedural suite against a trained checkpoint every CI cycle so a fresh seed is actually scored."
+    },
+    {
+      "category": "meta_linguistic",
+      "critic_charge": "Constraint-revision and reversal-curse prompts (Beninatto-Trombetti style) are not measured anywhere.",
+      "defender_rebuttal": "The scorecard covers content benchmarks; the meta-linguistic items are new and only exercised by the offline self-test so far.",
+      "evidence_path": "scripts/wubu_sniff_tests.py",
+      "id": "D12",
+      "judge_verdict": "NEEDS_STRONGER_GATE",
+      "rebuttal_numbers": {
+        "families": [
+          "beninatto_trombetti",
+          "constraint_revision",
+          "negation_trap",
+          "reversal_curse",
+          "cross_fact_synthesis",
+          "letter_count"
+        ],
+        "gold_verified_in_code": true,
+        "live_model_required": true,
+        "meta_linguistic_items": 6
+      },
+      "recommended_fix": "Run the meta-linguistic suite against a live model and report per-family accuracy."
+    },
+    {
+      "category": "test_honesty",
+      "critic_charge": "A static honesty auditor that is never itself tested can silently stop detecting fraud.",
+      "defender_rebuttal": "Gate S runs the sniff suite self-test, which includes planted-tautology, planted-fallback, and clean-control fixtures.",
+      "evidence_path": "scripts/wubu_sniff_tests.py",
+      "id": "D13",
+      "judge_verdict": "REBUTTED_WITH_PROOF",
+      "rebuttal_numbers": {
+        "clean_control_fixture": true,
+        "gate_s_self_test": true,
+        "planted_fallback_fixture": true,
+        "planted_tautology_fixture": true,
+        "self_test_checks": 18
+      },
+      "recommended_fix": "None; keep the self-test in Gate S."
+    },
+    {
+      "category": "gate_wiring",
+      "critic_charge": "The Devil's Advocacy Board must actually run in the regression gate, not exist as a disconnected script.",
+      "defender_rebuttal": "Gate S now invokes both wubu_sniff_tests.py --self-test and this board with --self-test --audit-repo.",
+      "evidence_path": "scripts/wubu_regression_eval.sh",
+      "id": "D14",
+      "judge_verdict": "REBUTTED_WITH_PROOF",
+      "rebuttal_numbers": {
+        "gate_s_present": true,
+        "invokes_board": true,
+        "invokes_sniff_self_test": true
+      },
+      "recommended_fix": "None."
+    }
+  ],
+  "n_charges": 14,
+  "pipeline": [
+    "master_critic",
+    "defender_rebuttal",
+    "chief_judge"
+  ],
+  "sniff_audit": {
+    "anti_fraud": {
+      "haystack_entropy": {
+        "audited": 1,
+        "boilerplate_harnesses": [
+          "scripts/eval_scorecard.py"
+        ],
+        "findings": [
+          {
+            "boilerplate_detected": true,
+            "function": "_make_haystack_text",
+            "gzip_ratio": 0.032898,
+            "min_gzip_ratio": 0.25,
+            "min_unique_5gram_ratio": 0.3,
+            "n_chars": 16384,
+            "n_template_sentences": 5,
+            "n_words": 1888,
+            "passed": false,
+            "path": "scripts/eval_scorecard.py",
+            "template_sample": [
+              "Hyperbolic manifolds embed hierarchical trees with exponentially lower distortio",
+              "Streaming Parquet basins deliver continuous multilingual and scientific text.",
+              "Curvature-aware attention routes signals across nested Poincare balls.",
+              "Deterministic evaluation windows keep regression gates reproducible across runs.",
+              "Modular checkpoints preserve tensor shapes, hashes, and optimizer provenance."
+            ],
+            "unique_5gram_ratio": 0.066348
+          }
+        ],
+        "passed": false
+      },
+      "silent_fallbacks": {
+        "findings": [
+          {
+            "line": 570,
+            "path": "scripts/wubu_daemon.sh",
+            "rule": "swallowed_bench_exit",
+            "severity": "medium",
+            "snippet": "python3 \"$REPO_DIR/scripts/eval_scorecard.py\"         --checkpoint \"$CKPT\" --bin \"$REPO_DIR/wubu_fast\"         --n-samples \"$SC_SAMPLES\" --out \"$SCORECARD_JSON\""
+          }
+        ],
+        "n_findings": 1,
+        "passed": false
+      }
+    },
+    "failures": [
+      "boilerplate_haystack:scripts/eval_scorecard.py",
+      "silent_fallbacks"
+    ],
+    "honesty": {
+      "by_rule": {
+        "stubbed_cli_flag": 15,
+        "swallowed_bench_exit": 1,
+        "swallowed_exception": 1
+      },
+      "findings": [
+        {
+          "line": 1755,
+          "path": "scripts/eval_scorecard.py",
+          "rule": "stubbed_cli_flag",
+          "severity": "medium",
+          "snippet": "--niah-probe-bytes"
+        },
+        {
+          "line": 1757,
+          "path": "scripts/eval_scorecard.py",
+          "rule": "stubbed_cli_flag",
+          "severity": "medium",
+          "snippet": "--niah-depths"
+        },
+        {
+          "line": 1759,
+          "path": "scripts/eval_scorecard.py",
+          "rule": "stubbed_cli_flag",
+          "severity": "medium",
+          "snippet": "--niah-needles"
+        },
+        {
+          "line": 288,
+          "path": "scripts/hf_omni_catalog.py",
+          "rule": "swallowed_exception",
+          "severity": "medium",
+          "snippet": "except Exception: pass"
+        },
+        {
+          "line": 2586,
+          "path": "scripts/stream_parquet.py",
+          "rule": "stubbed_cli_flag",
+          "severity": "medium",
+          "snippet": "--replay-temp"
+        },
+        {
+          "line": 2632,
+          "path": "scripts/stream_parquet.py",
+          "rule": "stubbed_cli_flag",
+          "severity": "medium",
+          "snippet": "--bigram-band"
+        },
+        {
+          "line": 2633,
+          "path": "scripts/stream_parquet.py",
+          "rule": "stubbed_cli_flag",
+          "severity": "medium",
+          "snippet": "--replay-cap-bytes"
+        },
+        {
+          "line": 2634,
+          "path": "scripts/stream_parquet.py",
+          "rule": "stubbed_cli_flag",
+          "severity": "medium",
+          "snippet": "--replay-per-domain"
+        },
+        {
+          "line": 2635,
+          "path": "scripts/stream_parquet.py",
+          "rule": "stubbed_cli_flag",
+          "severity": "medium",
+          "snippet": "--synth-math-ratio"
+        },
+        {
+          "line": 2636,
+          "path": "scripts/stream_parquet.py",
+          "rule": "stubbed_cli_flag",
+          "severity": "medium",
+          "snippet": "--length-stage"
+        },
+        {
+          "line": 2640,
+          "path": "scripts/stream_parquet.py",
+          "rule": "stubbed_cli_flag",
+          "severity": "medium",
+          "snippet": "--server-filter"
+        },
+        {
+          "line": 2641,
+          "path": "scripts/stream_parquet.py",
+          "rule": "stubbed_cli_flag",
+          "severity": "medium",
+          "snippet": "--discover-shards"
+        },
+        {
+          "line": 2648,
+          "path": "scripts/stream_parquet.py",
+          "rule": "stubbed_cli_flag",
+          "severity": "medium",
+          "snippet": "--synth-textbook-ratio"
+        },
+        {
+          "line": 2666,
+          "path": "scripts/stream_parquet.py",
+          "rule": "stubbed_cli_flag",
+          "severity": "medium",
+          "snippet": "--prefetch-pages"
+        },
+        {
+          "line": 2668,
+          "path": "scripts/stream_parquet.py",
+          "rule": "stubbed_cli_flag",
+          "severity": "medium",
+          "snippet": "--shuffle-window"
+        },
+        {
+          "line": 2672,
+          "path": "scripts/stream_parquet.py",
+          "rule": "stubbed_cli_flag",
+          "severity": "medium",
+          "snippet": "--page-sim-threshold"
+        },
+        {
+          "line": 570,
+          "path": "scripts/wubu_daemon.sh",
+          "rule": "swallowed_bench_exit",
+          "severity": "medium",
+          "snippet": "python3 \"$REPO_DIR/scripts/eval_scorecard.py\"         --checkpoint \"$CKPT\" --bin \"$REPO_DIR/wubu_fast\"         --n-samples \"$SC_SAMPLES\" --out \"$SCORECARD_JSON\""
+        }
+      ],
+      "n_findings": 17,
+      "passed": false,
+      "scanned_files": 35
+    },
+    "meta_linguistic": {
+      "families": [
+        "constraint_revision",
+        "cross_fact_synthesis",
+        "letter_count",
+        "negation_trap",
+        "reversal_curse"
+      ],
+      "n_items": 6,
+      "status": "skipped_no_model"
+    },
+    "model_backed": false,
+    "passed": false,
+    "procedural": {
+      "n_items": 12,
+      "seed": 20261226,
+      "status": "skipped_no_model"
+    },
+    "seed": 20261226,
+    "suite": "wubu_sniff_tests",
+    "sycophancy": {
+      "n_items": 6,
+      "note": "pass --bin and --checkpoint to score the stress suite",
+      "status": "skipped_no_model"
+    }
+  },
+  "verdict_counts": {
+    "CONFIRMED_WEAKNESS": 5,
+    "NEEDS_STRONGER_GATE": 5,
+    "REBUTTED_WITH_PROOF": 4
+  }
+}
