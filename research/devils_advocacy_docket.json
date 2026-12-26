@@ -377,15 +377,15 @@
     {
       "category": "canvas_likelihood",
       "critic_charge": "Masked diffusion may not improve conditional log-likelihood as unmasking steps increase, so it could be a heuristic rather than a generative model.",
-      "defender_rebuttal": "The diffusion test currently asserts finite logits and monotone unmasking; conditional log-likelihood per step is not yet recorded.",
+      "defender_rebuttal": "The canvas diffusion test records the mean conditional log-likelihood after each unmask step and asserts non-decreasing improvement.",
       "evidence_path": "src/wubu_flex_infer.c",
       "id": "D24",
-      "judge_verdict": "NEEDS_STRONGER_GATE",
+      "judge_verdict": "REBUTTED_WITH_PROOF",
       "rebuttal_numbers": {
-        "canvas_log_likelihood_monotone_asserted": false,
+        "canvas_log_likelihood_monotone_asserted": true,
         "canvas_unmask_monotone": true
       },
-      "recommended_fix": "Record mean conditional log-likelihood after each unmask step and assert non-decreasing improvement."
+      "recommended_fix": "None."
     },
     {
       "category": "rlvr_generalization",
@@ -672,7 +672,7 @@
       "unique_ids": 2000
     },
     "mla_canvas": {
-      "canvas_log_likelihood_monotone_asserted": false,
+      "canvas_log_likelihood_monotone_asserted": true,
       "canvas_unmask_monotone": true,
       "canvas_uses_live_model_logits": true,
       "fd_gate_is_1e6": true,
@@ -867,7 +867,7 @@
   },
   "verdict_counts": {
     "CONFIRMED_WEAKNESS": 0,
-    "NEEDS_STRONGER_GATE": 6,
-    "REBUTTED_WITH_PROOF": 28
+    "NEEDS_STRONGER_GATE": 5,
+    "REBUTTED_WITH_PROOF": 29
   }
 }

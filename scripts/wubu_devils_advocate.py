@@ -436,6 +436,9 @@ def deep_critic_charges(repo_root, deep) -> list[dict]:
             "canvas_log_likelihood_monotone_asserted": ll_ok,
             "canvas_unmask_monotone": mc["canvas_unmask_monotone"],
         },
+        "The canvas diffusion test records the mean conditional log-likelihood "
+        "after each unmask step and asserts non-decreasing improvement."
+        if ll_ok else
         "The diffusion test currently asserts finite logits and monotone unmasking; "
         "conditional log-likelihood per step is not yet recorded.",
         "REBUTTED_WITH_PROOF" if ll_ok else "NEEDS_STRONGER_GATE",

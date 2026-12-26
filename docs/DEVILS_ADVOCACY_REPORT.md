@@ -8,8 +8,8 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 | Verdict | Count |
 |---|---|
 | CONFIRMED_WEAKNESS | 0 |
-| REBUTTED_WITH_PROOF | 28 |
-| NEEDS_STRONGER_GATE | 6 |
+| REBUTTED_WITH_PROOF | 29 |
+| NEEDS_STRONGER_GATE | 5 |
 | **Total** | **34** |
 
 ## Docket
@@ -39,7 +39,7 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 | D21 | rollback_leak | `REBUTTED_WITH_PROOF` | A rejected scale morphism could fail to restore every tensor, optimizer moment and curvature, or leak memory. |
 | D22 | mla_backward | `REBUTTED_WITH_PROOF` | MLA's analytical backward may not match finite differences to < 1e-6 at non-trivial curvature and mla_rank > 0 across... |
 | D23 | canvas_diffusion | `REBUTTED_WITH_PROOF` | CanvasGPT masked diffusion could unmask by a random or heuristic rule instead of learned model logits. |
-| D24 | canvas_likelihood | `NEEDS_STRONGER_GATE` | Masked diffusion may not improve conditional log-likelihood as unmasking steps increase, so it could be a heuristic r... |
+| D24 | canvas_likelihood | `REBUTTED_WITH_PROOF` | Masked diffusion may not improve conditional log-likelihood as unmasking steps increase, so it could be a heuristic r... |
 | D25 | rlvr_generalization | `REBUTTED_WITH_PROOF` | GRPO/RLVR reward gain could be overfitting the fixed 12-task arithmetic table rather than generalising to held-out pr... |
 | D26 | kvfs_haystack | `REBUTTED_WITH_PROOF` | The KVFS paged needle bench used a repeated template haystack, so recall was measured in low-entropy boilerplate and ... |
 | D27 | memory_budget | `REBUTTED_WITH_PROOF` | The scorecard reports accuracy but never measures peak RSS or the retained KV cache budget. |
@@ -264,10 +264,10 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 
 - **Critic charge:** Masked diffusion may not improve conditional log-likelihood as unmasking steps increase, so it could be a heuristic rather than a generative model.
 - **Evidence path:** `src/wubu_flex_infer.c`
-- **Defender rebuttal:** The diffusion test currently asserts finite logits and monotone unmasking; conditional log-likelihood per step is not yet recorded.
-- **Rebuttal numbers:** `{"canvas_log_likelihood_monotone_asserted": false, "canvas_unmask_monotone": true}`
-- **Judge verdict:** `NEEDS_STRONGER_GATE`
-- **Recommended fix:** Record mean conditional log-likelihood after each unmask step and assert non-decreasing improvement.
+- **Defender rebuttal:** The canvas diffusion test records the mean conditional log-likelihood after each unmask step and asserts non-decreasing improvement.
+- **Rebuttal numbers:** `{"canvas_log_likelihood_monotone_asserted": true, "canvas_unmask_monotone": true}`
+- **Judge verdict:** `REBUTTED_WITH_PROOF`
+- **Recommended fix:** None.
 
 ### D25 — rlvr_generalization
 

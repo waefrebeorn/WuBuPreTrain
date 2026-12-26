@@ -102,6 +102,7 @@ def probe_physics_scale(repo: Path) -> dict:
 def probe_mla_canvas(repo: Path) -> dict:
     """MLA analytical backward FD check and CanvasGPT masked-diffusion logits."""
     test = _read(repo / "tests" / "test_mla_canvas.c")
+    flex_test = _read(repo / "tests" / "test_flex_infer.c")
     beta = re.search(r"cfg\.tangent_beta\s*=\s*([0-9.]+)", test)
     tol = re.search(r"maxrel\s*<\s*([0-9.eE+-]+)", test)
     return {
@@ -114,7 +115,11 @@ def probe_mla_canvas(repo: Path) -> dict:
         "canvas_uses_live_model_logits": "cc.callbacks" in test
         and "canvas_live_logits_cb" in test,
         "canvas_unmask_monotone": "step_remaining" in test,
-        "canvas_log_likelihood_monotone_asserted": "log_likelihood" in test,
+        "canvas_log_likelihood_monotone_asserted": (
+            "log_likelihood" in test
+            or ("step_cond_loglik" in flex_test
+                and "canvas_diffusion_loglik_monotone" in flex_test)
+        ),
     }
 
 
