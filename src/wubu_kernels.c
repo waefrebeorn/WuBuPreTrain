@@ -2602,6 +2602,378 @@ static int k_matmul_tb_panel(const float *A, bool trans_a,
 }
 #endif /* WUBU_KERNELS_X86 */
 
+#if WUBU_KERNELS_X86
+/* ------------------------------------------------------------------------- */
+/* Packed register-blocked SGEMM (AVX-512F 12x32 / AVX2+FMA 6x16)             */
+/* ------------------------------------------------------------------------- */
+
+#define K_FAST_GEMM_TLS_FLOATS 131072u
+static _Thread_local float k_fast_gemm_tls[K_FAST_GEMM_TLS_FLOATS];
+
+WUBU_TARGET_AVX512 static void k_fast_micro_12x32_avx512(
+    const float *A, size_t lda, const float *B, size_t ldb,
+    float *C, size_t ldc, size_t K, bool accumulate)
+{
+    const float *a00 = A +  0u * lda, *a01 = A +  1u * lda;
+    const float *a02 = A +  2u * lda, *a03 = A +  3u * lda;
+    const float *a04 = A +  4u * lda, *a05 = A +  5u * lda;
+    const float *a06 = A +  6u * lda, *a07 = A +  7u * lda;
+    const float *a08 = A +  8u * lda, *a09 = A +  9u * lda;
+    const float *a10 = A + 10u * lda, *a11 = A + 11u * lda;
+
+    __m512 c00, c01, c10, c11, c20, c21, c30, c31, c40, c41, c50, c51;
+    __m512 c60, c61, c70, c71, c80, c81, c90, c91, c100, c101, c110, c111;
+    if (accumulate) {
+        c00  = _mm512_loadu_ps(C +  0u * ldc); c01  = _mm512_loadu_ps(C +  0u * ldc + 16u);
+        c10  = _mm512_loadu_ps(C +  1u * ldc); c11  = _mm512_loadu_ps(C +  1u * ldc + 16u);
+        c20  = _mm512_loadu_ps(C +  2u * ldc); c21  = _mm512_loadu_ps(C +  2u * ldc + 16u);
+        c30  = _mm512_loadu_ps(C +  3u * ldc); c31  = _mm512_loadu_ps(C +  3u * ldc + 16u);
+        c40  = _mm512_loadu_ps(C +  4u * ldc); c41  = _mm512_loadu_ps(C +  4u * ldc + 16u);
+        c50  = _mm512_loadu_ps(C +  5u * ldc); c51  = _mm512_loadu_ps(C +  5u * ldc + 16u);
+        c60  = _mm512_loadu_ps(C +  6u * ldc); c61  = _mm512_loadu_ps(C +  6u * ldc + 16u);
+        c70  = _mm512_loadu_ps(C +  7u * ldc); c71  = _mm512_loadu_ps(C +  7u * ldc + 16u);
+        c80  = _mm512_loadu_ps(C +  8u * ldc); c81  = _mm512_loadu_ps(C +  8u * ldc + 16u);
+        c90  = _mm512_loadu_ps(C +  9u * ldc); c91  = _mm512_loadu_ps(C +  9u * ldc + 16u);
+        c100 = _mm512_loadu_ps(C + 10u * ldc); c101 = _mm512_loadu_ps(C + 10u * ldc + 16u);
+        c110 = _mm512_loadu_ps(C + 11u * ldc); c111 = _mm512_loadu_ps(C + 11u * ldc + 16u);
+    } else {
+        c00 = c01 = c10 = c11 = _mm512_setzero_ps();
+        c20 = c21 = c30 = c31 = _mm512_setzero_ps();
+        c40 = c41 = c50 = c51 = _mm512_setzero_ps();
+        c60 = c61 = c70 = c71 = _mm512_setzero_ps();
+        c80 = c81 = c90 = c91 = _mm512_setzero_ps();
+        c100 = c101 = c110 = c111 = _mm512_setzero_ps();
+    }
+
+    #define K_FAST_STEP12(KK) do { \
+        const float *brow_ = B + (KK) * ldb; \
+        __m512 bv0_ = _mm512_loadu_ps(brow_); \
+        __m512 bv1_ = _mm512_loadu_ps(brow_ + 16u); \
+        __m512 av_; \
+        av_ = _mm512_set1_ps(a00[(KK)]); c00 = _mm512_fmadd_ps(av_, bv0_, c00); c01 = _mm512_fmadd_ps(av_, bv1_, c01); \
+        av_ = _mm512_set1_ps(a01[(KK)]); c10 = _mm512_fmadd_ps(av_, bv0_, c10); c11 = _mm512_fmadd_ps(av_, bv1_, c11); \
+        av_ = _mm512_set1_ps(a02[(KK)]); c20 = _mm512_fmadd_ps(av_, bv0_, c20); c21 = _mm512_fmadd_ps(av_, bv1_, c21); \
+        av_ = _mm512_set1_ps(a03[(KK)]); c30 = _mm512_fmadd_ps(av_, bv0_, c30); c31 = _mm512_fmadd_ps(av_, bv1_, c31); \
+        av_ = _mm512_set1_ps(a04[(KK)]); c40 = _mm512_fmadd_ps(av_, bv0_, c40); c41 = _mm512_fmadd_ps(av_, bv1_, c41); \
+        av_ = _mm512_set1_ps(a05[(KK)]); c50 = _mm512_fmadd_ps(av_, bv0_, c50); c51 = _mm512_fmadd_ps(av_, bv1_, c51); \
+        av_ = _mm512_set1_ps(a06[(KK)]); c60 = _mm512_fmadd_ps(av_, bv0_, c60); c61 = _mm512_fmadd_ps(av_, bv1_, c61); \
+        av_ = _mm512_set1_ps(a07[(KK)]); c70 = _mm512_fmadd_ps(av_, bv0_, c70); c71 = _mm512_fmadd_ps(av_, bv1_, c71); \
+        av_ = _mm512_set1_ps(a08[(KK)]); c80 = _mm512_fmadd_ps(av_, bv0_, c80); c81 = _mm512_fmadd_ps(av_, bv1_, c81); \
+        av_ = _mm512_set1_ps(a09[(KK)]); c90 = _mm512_fmadd_ps(av_, bv0_, c90); c91 = _mm512_fmadd_ps(av_, bv1_, c91); \
+        av_ = _mm512_set1_ps(a10[(KK)]); c100 = _mm512_fmadd_ps(av_, bv0_, c100); c101 = _mm512_fmadd_ps(av_, bv1_, c101); \
+        av_ = _mm512_set1_ps(a11[(KK)]); c110 = _mm512_fmadd_ps(av_, bv0_, c110); c111 = _mm512_fmadd_ps(av_, bv1_, c111); \
+    } while (0)
+
+    size_t k = 0;
+    for (; k + 3u < K; k += 4u) {
+        if (k + 8u < K) {
+            _mm_prefetch((const char *)(B + (k + 8u) * ldb), _MM_HINT_T0);
+            _mm_prefetch((const char *)(B + (k + 8u) * ldb + 16u), _MM_HINT_T0);
+        }
+        K_FAST_STEP12(k);
+        K_FAST_STEP12(k + 1u);
+        K_FAST_STEP12(k + 2u);
+        K_FAST_STEP12(k + 3u);
+    }
+    for (; k < K; k++) K_FAST_STEP12(k);
+    #undef K_FAST_STEP12
+
+    _mm512_storeu_ps(C +  0u * ldc, c00); _mm512_storeu_ps(C +  0u * ldc + 16u, c01);
+    _mm512_storeu_ps(C +  1u * ldc, c10); _mm512_storeu_ps(C +  1u * ldc + 16u, c11);
+    _mm512_storeu_ps(C +  2u * ldc, c20); _mm512_storeu_ps(C +  2u * ldc + 16u, c21);
+    _mm512_storeu_ps(C +  3u * ldc, c30); _mm512_storeu_ps(C +  3u * ldc + 16u, c31);
+    _mm512_storeu_ps(C +  4u * ldc, c40); _mm512_storeu_ps(C +  4u * ldc + 16u, c41);
+    _mm512_storeu_ps(C +  5u * ldc, c50); _mm512_storeu_ps(C +  5u * ldc + 16u, c51);
+    _mm512_storeu_ps(C +  6u * ldc, c60); _mm512_storeu_ps(C +  6u * ldc + 16u, c61);
+    _mm512_storeu_ps(C +  7u * ldc, c70); _mm512_storeu_ps(C +  7u * ldc + 16u, c71);
+    _mm512_storeu_ps(C +  8u * ldc, c80); _mm512_storeu_ps(C +  8u * ldc + 16u, c81);
+    _mm512_storeu_ps(C +  9u * ldc, c90); _mm512_storeu_ps(C +  9u * ldc + 16u, c91);
+    _mm512_storeu_ps(C + 10u * ldc, c100); _mm512_storeu_ps(C + 10u * ldc + 16u, c101);
+    _mm512_storeu_ps(C + 11u * ldc, c110); _mm512_storeu_ps(C + 11u * ldc + 16u, c111);
+}
+
+WUBU_TARGET_AVX512 static void k_fast_micro_4x32_avx512(
+    const float *A, size_t lda, const float *B, size_t ldb,
+    float *C, size_t ldc, size_t K, bool accumulate)
+{
+    const float *a0 = A + 0u * lda, *a1 = A + 1u * lda;
+    const float *a2 = A + 2u * lda, *a3 = A + 3u * lda;
+    __m512 c00 = accumulate ? _mm512_loadu_ps(C + 0u * ldc) : _mm512_setzero_ps();
+    __m512 c01 = accumulate ? _mm512_loadu_ps(C + 0u * ldc + 16u) : _mm512_setzero_ps();
+    __m512 c10 = accumulate ? _mm512_loadu_ps(C + 1u * ldc) : _mm512_setzero_ps();
+    __m512 c11 = accumulate ? _mm512_loadu_ps(C + 1u * ldc + 16u) : _mm512_setzero_ps();
+    __m512 c20 = accumulate ? _mm512_loadu_ps(C + 2u * ldc) : _mm512_setzero_ps();
+    __m512 c21 = accumulate ? _mm512_loadu_ps(C + 2u * ldc + 16u) : _mm512_setzero_ps();
+    __m512 c30 = accumulate ? _mm512_loadu_ps(C + 3u * ldc) : _mm512_setzero_ps();
+    __m512 c31 = accumulate ? _mm512_loadu_ps(C + 3u * ldc + 16u) : _mm512_setzero_ps();
+    for (size_t k = 0; k < K; k++) {
+        const float *brow = B + k * ldb;
+        __m512 bv0 = _mm512_loadu_ps(brow);
+        __m512 bv1 = _mm512_loadu_ps(brow + 16u);
+        __m512 av = _mm512_set1_ps(a0[k]); c00 = _mm512_fmadd_ps(av, bv0, c00); c01 = _mm512_fmadd_ps(av, bv1, c01);
+        av = _mm512_set1_ps(a1[k]); c10 = _mm512_fmadd_ps(av, bv0, c10); c11 = _mm512_fmadd_ps(av, bv1, c11);
+        av = _mm512_set1_ps(a2[k]); c20 = _mm512_fmadd_ps(av, bv0, c20); c21 = _mm512_fmadd_ps(av, bv1, c21);
+        av = _mm512_set1_ps(a3[k]); c30 = _mm512_fmadd_ps(av, bv0, c30); c31 = _mm512_fmadd_ps(av, bv1, c31);
+    }
+    _mm512_storeu_ps(C + 0u * ldc, c00); _mm512_storeu_ps(C + 0u * ldc + 16u, c01);
+    _mm512_storeu_ps(C + 1u * ldc, c10); _mm512_storeu_ps(C + 1u * ldc + 16u, c11);
+    _mm512_storeu_ps(C + 2u * ldc, c20); _mm512_storeu_ps(C + 2u * ldc + 16u, c21);
+    _mm512_storeu_ps(C + 3u * ldc, c30); _mm512_storeu_ps(C + 3u * ldc + 16u, c31);
+}
+
+WUBU_TARGET_AVX512 static void k_fast_micro_1x32_avx512(
+    const float *A, const float *B, size_t ldb, float *C,
+    size_t K, bool accumulate)
+{
+    __m512 c0 = accumulate ? _mm512_loadu_ps(C) : _mm512_setzero_ps();
+    __m512 c1 = accumulate ? _mm512_loadu_ps(C + 16u) : _mm512_setzero_ps();
+    for (size_t k = 0; k < K; k++) {
+        __m512 av = _mm512_set1_ps(A[k]);
+        const float *brow = B + k * ldb;
+        c0 = _mm512_fmadd_ps(av, _mm512_loadu_ps(brow), c0);
+        c1 = _mm512_fmadd_ps(av, _mm512_loadu_ps(brow + 16u), c1);
+    }
+    _mm512_storeu_ps(C, c0);
+    _mm512_storeu_ps(C + 16u, c1);
+}
+
+WUBU_TARGET_AVX2 static void k_fast_micro_6x16_avx2(
+    const float *A, size_t lda, const float *B, size_t ldb,
+    float *C, size_t ldc, size_t K, bool accumulate)
+{
+    const float *a0 = A + 0u * lda, *a1 = A + 1u * lda, *a2 = A + 2u * lda;
+    const float *a3 = A + 3u * lda, *a4 = A + 4u * lda, *a5 = A + 5u * lda;
+    __m256 c00, c01, c10, c11, c20, c21, c30, c31, c40, c41, c50, c51;
+    if (accumulate) {
+        c00 = _mm256_loadu_ps(C + 0u * ldc); c01 = _mm256_loadu_ps(C + 0u * ldc + 8u);
+        c10 = _mm256_loadu_ps(C + 1u * ldc); c11 = _mm256_loadu_ps(C + 1u * ldc + 8u);
+        c20 = _mm256_loadu_ps(C + 2u * ldc); c21 = _mm256_loadu_ps(C + 2u * ldc + 8u);
+        c30 = _mm256_loadu_ps(C + 3u * ldc); c31 = _mm256_loadu_ps(C + 3u * ldc + 8u);
+        c40 = _mm256_loadu_ps(C + 4u * ldc); c41 = _mm256_loadu_ps(C + 4u * ldc + 8u);
+        c50 = _mm256_loadu_ps(C + 5u * ldc); c51 = _mm256_loadu_ps(C + 5u * ldc + 8u);
+    } else {
+        c00 = c01 = c10 = c11 = c20 = c21 = _mm256_setzero_ps();
+        c30 = c31 = c40 = c41 = c50 = c51 = _mm256_setzero_ps();
+    }
+    #define K_FAST_STEP6(KK) do { \
+        const float *brow_ = B + (KK) * ldb; \
+        __m256 bv0_ = _mm256_loadu_ps(brow_); \
+        __m256 bv1_ = _mm256_loadu_ps(brow_ + 8u); \
+        __m256 av_; \
+        av_ = _mm256_broadcast_ss(&a0[(KK)]); c00 = _mm256_fmadd_ps(av_, bv0_, c00); c01 = _mm256_fmadd_ps(av_, bv1_, c01); \
+        av_ = _mm256_broadcast_ss(&a1[(KK)]); c10 = _mm256_fmadd_ps(av_, bv0_, c10); c11 = _mm256_fmadd_ps(av_, bv1_, c11); \
+        av_ = _mm256_broadcast_ss(&a2[(KK)]); c20 = _mm256_fmadd_ps(av_, bv0_, c20); c21 = _mm256_fmadd_ps(av_, bv1_, c21); \
+        av_ = _mm256_broadcast_ss(&a3[(KK)]); c30 = _mm256_fmadd_ps(av_, bv0_, c30); c31 = _mm256_fmadd_ps(av_, bv1_, c31); \
+        av_ = _mm256_broadcast_ss(&a4[(KK)]); c40 = _mm256_fmadd_ps(av_, bv0_, c40); c41 = _mm256_fmadd_ps(av_, bv1_, c41); \
+        av_ = _mm256_broadcast_ss(&a5[(KK)]); c50 = _mm256_fmadd_ps(av_, bv0_, c50); c51 = _mm256_fmadd_ps(av_, bv1_, c51); \
+    } while (0)
+    size_t k = 0;
+    for (; k + 3u < K; k += 4u) {
+        K_FAST_STEP6(k); K_FAST_STEP6(k + 1u); K_FAST_STEP6(k + 2u); K_FAST_STEP6(k + 3u);
+    }
+    for (; k < K; k++) K_FAST_STEP6(k);
+    #undef K_FAST_STEP6
+    _mm256_storeu_ps(C + 0u * ldc, c00); _mm256_storeu_ps(C + 0u * ldc + 8u, c01);
+    _mm256_storeu_ps(C + 1u * ldc, c10); _mm256_storeu_ps(C + 1u * ldc + 8u, c11);
+    _mm256_storeu_ps(C + 2u * ldc, c20); _mm256_storeu_ps(C + 2u * ldc + 8u, c21);
+    _mm256_storeu_ps(C + 3u * ldc, c30); _mm256_storeu_ps(C + 3u * ldc + 8u, c31);
+    _mm256_storeu_ps(C + 4u * ldc, c40); _mm256_storeu_ps(C + 4u * ldc + 8u, c41);
+    _mm256_storeu_ps(C + 5u * ldc, c50); _mm256_storeu_ps(C + 5u * ldc + 8u, c51);
+}
+
+WUBU_TARGET_AVX2 static void k_fast_micro_4x16_avx2(
+    const float *A, size_t lda, const float *B, size_t ldb,
+    float *C, size_t ldc, size_t K, bool accumulate)
+{
+    const float *a0 = A + 0u * lda, *a1 = A + 1u * lda;
+    const float *a2 = A + 2u * lda, *a3 = A + 3u * lda;
+    __m256 c00 = accumulate ? _mm256_loadu_ps(C + 0u * ldc) : _mm256_setzero_ps();
+    __m256 c01 = accumulate ? _mm256_loadu_ps(C + 0u * ldc + 8u) : _mm256_setzero_ps();
+    __m256 c10 = accumulate ? _mm256_loadu_ps(C + 1u * ldc) : _mm256_setzero_ps();
+    __m256 c11 = accumulate ? _mm256_loadu_ps(C + 1u * ldc + 8u) : _mm256_setzero_ps();
+    __m256 c20 = accumulate ? _mm256_loadu_ps(C + 2u * ldc) : _mm256_setzero_ps();
+    __m256 c21 = accumulate ? _mm256_loadu_ps(C + 2u * ldc + 8u) : _mm256_setzero_ps();
+    __m256 c30 = accumulate ? _mm256_loadu_ps(C + 3u * ldc) : _mm256_setzero_ps();
+    __m256 c31 = accumulate ? _mm256_loadu_ps(C + 3u * ldc + 8u) : _mm256_setzero_ps();
+    for (size_t k = 0; k < K; k++) {
+        const float *brow = B + k * ldb;
+        __m256 bv0 = _mm256_loadu_ps(brow);
+        __m256 bv1 = _mm256_loadu_ps(brow + 8u);
+        __m256 av = _mm256_broadcast_ss(&a0[k]); c00 = _mm256_fmadd_ps(av, bv0, c00); c01 = _mm256_fmadd_ps(av, bv1, c01);
+        av = _mm256_broadcast_ss(&a1[k]); c10 = _mm256_fmadd_ps(av, bv0, c10); c11 = _mm256_fmadd_ps(av, bv1, c11);
+        av = _mm256_broadcast_ss(&a2[k]); c20 = _mm256_fmadd_ps(av, bv0, c20); c21 = _mm256_fmadd_ps(av, bv1, c21);
+        av = _mm256_broadcast_ss(&a3[k]); c30 = _mm256_fmadd_ps(av, bv0, c30); c31 = _mm256_fmadd_ps(av, bv1, c31);
+    }
+    _mm256_storeu_ps(C + 0u * ldc, c00); _mm256_storeu_ps(C + 0u * ldc + 8u, c01);
+    _mm256_storeu_ps(C + 1u * ldc, c10); _mm256_storeu_ps(C + 1u * ldc + 8u, c11);
+    _mm256_storeu_ps(C + 2u * ldc, c20); _mm256_storeu_ps(C + 2u * ldc + 8u, c21);
+    _mm256_storeu_ps(C + 3u * ldc, c30); _mm256_storeu_ps(C + 3u * ldc + 8u, c31);
+}
+
+WUBU_TARGET_AVX2 static void k_fast_micro_1x16_avx2(
+    const float *A, const float *B, size_t ldb, float *C,
+    size_t K, bool accumulate)
+{
+    __m256 c0 = accumulate ? _mm256_loadu_ps(C) : _mm256_setzero_ps();
+    __m256 c1 = accumulate ? _mm256_loadu_ps(C + 8u) : _mm256_setzero_ps();
+    for (size_t k = 0; k < K; k++) {
+        __m256 av = _mm256_broadcast_ss(&A[k]);
+        const float *brow = B + k * ldb;
+        c0 = _mm256_fmadd_ps(av, _mm256_loadu_ps(brow), c0);
+        c1 = _mm256_fmadd_ps(av, _mm256_loadu_ps(brow + 8u), c1);
+    }
+    _mm256_storeu_ps(C, c0);
+    _mm256_storeu_ps(C + 8u, c1);
+}
+#endif /* WUBU_KERNELS_X86 */
+
+static void k_fast_gemm_scalar_rows(const float *A, size_t lda,
+                                    const float *B, size_t ldb,
+                                    float *C, size_t ldc,
+                                    size_t bm, size_t bn, size_t K, bool accumulate)
+{
+    for (size_t i = 0; i < bm; i++) {
+        for (size_t j = 0; j < bn; j++) {
+            float acc = accumulate ? C[i * ldc + j] : 0.0f;
+            for (size_t k = 0; k < K; k++) acc = fmaf(A[i * lda + k], B[k * ldb + j], acc);
+            C[i * ldc + j] = acc;
+        }
+    }
+}
+
+int wubu_kfast_gemm_f32(size_t M, size_t N, size_t K,
+                        const float *A, bool trans_a,
+                        const float *B, bool trans_b,
+                        float *C, bool accumulate)
+{
+    if (!A || !B || !C || M == 0u || N == 0u || K == 0u) return -1;
+    if (M > SIZE_MAX / N || M > SIZE_MAX / K || N > SIZE_MAX / K) return -1;
+
+    WuBuKernelIsa isa = wubu_kernel_active_isa();
+#if WUBU_KERNELS_X86
+    if (isa == WUBU_KERNEL_ISA_AVX512F || isa == WUBU_KERNEL_ISA_AVX2) {
+        if (!trans_b) {
+            if (isa == WUBU_KERNEL_ISA_AVX512F) {
+                k_gemm_panel_avx512(A, trans_a, B, N, C, N, M, N, K, accumulate);
+            } else {
+                k_gemm_panel_avx2(A, trans_a, B, N, C, N, M, N, K, accumulate);
+            }
+            return 0;
+        }
+        const size_t NR = (isa == WUBU_KERNEL_ISA_AVX512F) ? 32u : 16u;
+        const size_t MR = (isa == WUBU_KERNEL_ISA_AVX512F) ? 12u : 6u;
+        size_t nb_total = (N + NR - 1u) / NR;
+        if (nb_total > SIZE_MAX / NR || nb_total * NR > SIZE_MAX / K) return -1;
+        size_t npad = nb_total * NR;
+        size_t b_floats = K * npad;
+        float *Bwork = k_fast_gemm_tls;
+        bool heap_b = false;
+        if (b_floats > K_FAST_GEMM_TLS_FLOATS) {
+            Bwork = (float *)malloc(b_floats * sizeof(float));
+            if (!Bwork) return -2;
+            heap_b = true;
+        }
+
+        for (size_t nb = 0; nb < nb_total; nb++) {
+            size_t j0 = nb * NR;
+            size_t nc = (j0 + NR <= N) ? NR : (N - j0);
+            float *dst = Bwork + nb * K * NR;
+            if (trans_b) {
+                size_t jb = 0;
+                for (; jb + 8u <= nc; jb += 8u) {
+                    size_t kb = 0;
+                    for (; kb + 8u <= K; kb += 8u) {
+                        k_transpose8x8_avx2(B + (j0 + jb) * K + kb, K,
+                                            dst + kb * NR + jb, NR);
+                    }
+                    for (; kb < K; kb++)
+                        for (size_t j = 0; j < 8u; j++) dst[kb * NR + jb + j] = B[(j0 + jb + j) * K + kb];
+                }
+                for (; jb < nc; jb++)
+                    for (size_t k = 0; k < K; k++) dst[k * NR + jb] = B[(j0 + jb) * K + k];
+            } else {
+                for (size_t k = 0; k < K; k++) {
+                    memcpy(dst + k * NR, B + k * N + j0, nc * sizeof(float));
+                }
+            }
+            const float *Bp = dst;
+            if (trans_a) {
+                if (isa == WUBU_KERNEL_ISA_AVX512F) {
+                    k_gemm_panel_avx512(A, true, Bp, NR, C + j0, N, M, nc, K, accumulate);
+                } else {
+                    k_gemm_panel_avx2(A, true, Bp, NR, C + j0, N, M, nc, K, accumulate);
+                }
+                continue;
+            }
+            const float *Ause = A;
+            size_t i0 = 0;
+            if (isa == WUBU_KERNEL_ISA_AVX512F) {
+                for (; i0 + MR <= M; i0 += MR) {
+                    if (nc == 32u) {
+                        k_fast_micro_12x32_avx512(Ause + i0 * K, K, Bp, NR,
+                                                  C + i0 * N + j0, N, K, accumulate);
+                    } else {
+                        k_fast_gemm_scalar_rows(Ause + i0 * K, K, Bp, NR,
+                                                C + i0 * N + j0, N, MR, nc, K, accumulate);
+                    }
+                }
+                for (; i0 + 4u <= M; i0 += 4u) {
+                    if (nc == 32u) {
+                        k_fast_micro_4x32_avx512(Ause + i0 * K, K, Bp, NR,
+                                                 C + i0 * N + j0, N, K, accumulate);
+                    } else {
+                        k_fast_gemm_scalar_rows(Ause + i0 * K, K, Bp, NR,
+                                                C + i0 * N + j0, N, 4u, nc, K, accumulate);
+                    }
+                }
+                for (; i0 < M; i0++) {
+                    if (nc == 32u) {
+                        k_fast_micro_1x32_avx512(Ause + i0 * K, Bp, NR,
+                                                 C + i0 * N + j0, K, accumulate);
+                    } else {
+                        k_fast_gemm_scalar_rows(Ause + i0 * K, K, Bp, NR,
+                                                C + i0 * N + j0, N, 1u, nc, K, accumulate);
+                    }
+                }
+            } else {
+                for (; i0 + MR <= M; i0 += MR) {
+                    if (nc == 16u) {
+                        k_fast_micro_6x16_avx2(Ause + i0 * K, K, Bp, NR,
+                                               C + i0 * N + j0, N, K, accumulate);
+                    } else {
+                        k_fast_gemm_scalar_rows(Ause + i0 * K, K, Bp, NR,
+                                                C + i0 * N + j0, N, MR, nc, K, accumulate);
+                    }
+                }
+                for (; i0 + 4u <= M; i0 += 4u) {
+                    if (nc == 16u) {
+                        k_fast_micro_4x16_avx2(Ause + i0 * K, K, Bp, NR,
+                                               C + i0 * N + j0, N, K, accumulate);
+                    } else {
+                        k_fast_gemm_scalar_rows(Ause + i0 * K, K, Bp, NR,
+                                                C + i0 * N + j0, N, 4u, nc, K, accumulate);
+                    }
+                }
+                for (; i0 < M; i0++) {
+                    if (nc == 16u) {
+                        k_fast_micro_1x16_avx2(Ause + i0 * K, Bp, NR,
+                                               C + i0 * N + j0, K, accumulate);
+                    } else {
+                        k_fast_gemm_scalar_rows(Ause + i0 * K, K, Bp, NR,
+                                                C + i0 * N + j0, N, 1u, nc, K, accumulate);
+                    }
+                }
+            }
+        }
+        if (heap_b) free(Bwork);
+        return 0;
+    }
+#endif
+    (void)trans_a; (void)trans_b;
+    k_matmul_scalar(A, trans_a, B, trans_b, C, M, N, K, accumulate);
+    return 0;
+}
+
 int wubu_kmatmul_f32(size_t M, size_t N, size_t K,
                      const float *A, bool trans_a,
                      const float *B, bool trans_b,

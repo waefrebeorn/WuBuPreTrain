@@ -391,53 +391,79 @@ int wubu_compute_hive_step(WuBuComputeHive *hive,
         }
     }
 
-    /* W2500-1810 & W2500-1808: Preflight non-finite guard + zero-sample worker skip */
+    /* W2500-1810 & W2500-1808: Preflight non-finite guard + zero-sample worker skip.
+     * Fuse per-worker validation, weighted gradient accumulation, normalization and
+     * the gradient norm into one pass over the parameter vector. */
+    size_t total_active = 0;
+    double total_loss = 0.0;
+    size_t total_samples = 0;
     for (int w = 0; w < count; w++) {
         if (cells[w]->local_samples == 0) {
             hive->zero_sample_skips++;
             continue;
         }
-        bool bad = !isfinite(cells[w]->local_loss);
-        if (!bad) {
-            for (size_t i = 0; i < hive->n_params; i++) {
-                if (!isfinite(cells[w]->local_grad[i])) {
-                    bad = true;
-                    break;
-                }
-            }
-        }
-        if (bad) {
-            hive->nonfinite_aborts++;
-            memset(hive->agg_grad, 0, hive->n_params * sizeof(double));
-            hive->last_step_ms = hive_now_ms() - t0_ms;
-            if (cells != stack_cells) free(cells);
-            return -5;
-        }
-    }
-
-    memset(hive->agg_grad, 0, hive->n_params * sizeof(double));
-    double total_loss = 0.0;
-    size_t total_samples = 0;
-    for (int w = 0; w < count; w++) {
-        if (cells[w]->local_samples == 0) continue;
+        total_active++;
         total_loss    += cells[w]->local_loss;
         total_samples += cells[w]->local_samples;
-        if (hive->weight_mode == (int)WUBU_HIVE_WEIGHT_SAMPLE_WEIGHTED) {
-            double wt = (double)cells[w]->local_samples;
-            for (size_t i = 0; i < hive->n_params; i++) hive->agg_grad[i] += cells[w]->local_grad[i] * wt;
-        } else {
-            for (size_t i = 0; i < hive->n_params; i++) hive->agg_grad[i] += cells[w]->local_grad[i];
-        }
     }
 
-    if (total_samples > 0) {
-        double inv_s = 1.0 / (double)total_samples;
-        for (size_t i = 0; i < hive->n_params; i++) hive->agg_grad[i] *= inv_s;
-        hive->last_loss = total_loss * inv_s;
-    } else hive->last_loss = 0.0;
+    if (total_active == 0) {
+        memset(hive->agg_grad, 0, hive->n_params * sizeof(double));
+        hive->last_loss = 0.0;
+        hive->last_samples = 0;
+        hive->last_grad_norm = 0.0;
+        hive->sync_rounds++;
+        hive->last_step_ms = hive_now_ms() - t0_ms;
+        if (out_avg_loss) *out_avg_loss = 0.0;
+        if (cells != stack_cells) free(cells);
+        return 0;
+    }
 
+    double inv_s = 1.0 / (double)total_samples;
+    const bool weighted = (hive->weight_mode == (int)WUBU_HIVE_WEIGHT_SAMPLE_WEIGHTED);
+    bool bad = false;
+    double norm_sq = 0.0;
+    size_t n_params = hive->n_params;
+    for (size_t i = 0; i < n_params; i++) {
+        double acc = 0.0;
+        bool row_bad = false;
+        if (weighted) {
+            for (int w = 0; w < count; w++) {
+                if (cells[w]->local_samples == 0) continue;
+                double g = cells[w]->local_grad[i];
+                if (!isfinite(g)) row_bad = true;
+                acc += g * (double)cells[w]->local_samples;
+            }
+        } else {
+            for (int w = 0; w < count; w++) {
+                if (cells[w]->local_samples == 0) continue;
+                double g = cells[w]->local_grad[i];
+                if (!isfinite(g)) row_bad = true;
+                acc += g;
+            }
+        }
+        if (row_bad) {
+            bad = true;
+            acc = 0.0;
+        }
+        double g = acc * inv_s;
+        hive->agg_grad[i] = g;
+        norm_sq += g * g;
+    }
+    for (int w = 0; w < count; w++) {
+        if (cells[w]->local_samples != 0 && !isfinite(cells[w]->local_loss)) bad = true;
+    }
+    if (bad) {
+        hive->nonfinite_aborts++;
+        memset(hive->agg_grad, 0, n_params * sizeof(double));
+        hive->last_step_ms = hive_now_ms() - t0_ms;
+        if (cells != stack_cells) free(cells);
+        return -5;
+    }
+
+    hive->last_loss = total_loss * inv_s;
     hive->last_samples   = total_samples;
-    hive->last_grad_norm = wubu_compute_hive_grad_norm(hive);
+    hive->last_grad_norm = sqrt(norm_sq);
     hive->sync_rounds++;
     hive->last_step_ms   = hive_now_ms() - t0_ms;
     if (out_avg_loss) *out_avg_loss = hive->last_loss;
