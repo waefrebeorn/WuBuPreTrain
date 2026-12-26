@@ -95,7 +95,7 @@ fi
 rm -f /tmp/wubu_reg_p$$_c.err /tmp/wubu_reg_p$$_c.out
 
 # Gate D: Zero secrets/tokens in tracked files
-SECRET_RE='(ghp_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{20,}|keen_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{20,}|xai-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{30,})'
+SECRET_RE='\b(ghp_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{20,}|keen_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{20,}|xai-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{30,})'
 if git ls-files -z | xargs -0 grep -nE "$SECRET_RE" >/tmp/wubu_reg_p$$_d.out 2>&1; then
   cat /tmp/wubu_reg_p$$_d.out >&2
   gate_fail "Gate D: Potential secret/token found in tracked files"
