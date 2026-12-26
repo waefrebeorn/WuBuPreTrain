@@ -190,14 +190,35 @@ def probe_mega_catalog(repo: Path) -> dict:
     except (OSError, json.JSONDecodeError) as exc:
         return {"error": "catalog unreadable: %s" % exc}
     entries = catalog.get("datasets", [])
+    proof = catalog.get("gate_s_proof") if isinstance(catalog.get("gate_s_proof"), dict) else {}
+    d33 = proof.get("d33_row_counts") if isinstance(proof.get("d33_row_counts"), dict) else {}
+    d34 = proof.get("d34_live_probe") if isinstance(proof.get("d34_live_probe"), dict) else {}
+    min_rows = int(d33.get("s_tier_min_rows", 10) or 10)
     s_tier = [e for e in entries if str(e.get("quality_tier", "")).upper() == "S"]
     s_noncommercial = [e["dataset_id"] for e in s_tier
                        if "nc" in str(e.get("license", "")).lower()]
     s_unknown = [e["dataset_id"] for e in s_tier
                  if str(e.get("license", "")).lower() in ("unknown", "other", "")]
-    missing_field = [e for e in entries if not e.get("field")]
+    missing_field = [e for e in entries if not (e.get("field") or e.get("text_column"))]
     missing_config = [e for e in entries if not e.get("parquet_config")]
+    with_rows = sum(1 for e in entries if isinstance(e.get("num_rows"), int))
+    s_below = [e.get("dataset_id") for e in s_tier
+               if isinstance(e.get("num_rows"), int) and e["num_rows"] < min_rows]
+    s_missing_rows = [e.get("dataset_id") for e in s_tier
+                      if not isinstance(e.get("num_rows"), int)]
     ids = [e.get("dataset_id", "") for e in entries]
+    live_status = str(d34.get("status") or "")
+    try:
+        live_bps = float(d34.get("bytes_per_sec") or 0.0)
+    except (TypeError, ValueError):
+        live_bps = 0.0
+    live_verified = (
+        live_status == "measured"
+        and live_bps > 0.0
+        and int(d34.get("decontam_window", 0) or 0) == 13
+        and bool(d34.get("decontam_known_benchmark_detected"))
+        and bool(d34.get("decontam_clean_text_passed"))
+    )
     return {
         "n_entries": len(entries),
         "unique_ids": len(set(ids)),
@@ -208,7 +229,19 @@ def probe_mega_catalog(repo: Path) -> dict:
         "s_tier_noncommercial_sample": sorted(s_noncommercial)[:8],
         "missing_text_field_schema": len(missing_field),
         "missing_parquet_config": len(missing_config),
-        "has_row_count_metadata": any("num_rows" in e or "rows" in e for e in entries),
+        "has_row_count_metadata": with_rows > 0,
+        "row_count_metadata": with_rows,
+        "s_tier_min_rows": min_rows,
+        "s_tier_below_min_rows": len(s_below),
+        "s_tier_missing_num_rows": len(s_missing_rows),
+        "live_stream_probe_status": live_status,
+        "live_stream_probe_measured": live_status == "measured",
+        "live_stream_probe_verified": live_verified,
+        "live_stream_bytes_per_sec": live_bps,
+        "live_stream_rows_checked": int(d34.get("rows_checked", 0) or 0),
+        "live_stream_decontam_window": int(d34.get("decontam_window", 0) or 0),
+        "live_stream_decontam_known_hit": bool(d34.get("decontam_known_benchmark_detected")),
+        "live_stream_decontam_clean_pass": bool(d34.get("decontam_clean_text_passed")),
         "decontamination_hook": "mega_auto_decontamination" in _read(
             repo / "scripts" / "stream_parquet.py"),
     }

@@ -46,7 +46,21 @@ DEFAULT_DATASET = "HuggingFaceFW/fineweb-edu"
 HF_ROWS_URL = "https://datasets-server.huggingface.co/rows"
 HF_FILTER_URL = "https://datasets-server.huggingface.co/filter"
 HF_PARQUET_URL = "https://datasets-server.huggingface.co/parquet"
-FALLBACK_TEXT_FIELDS = ("text", "content", "document", "markdown")
+TEXT_COLUMN_CANDIDATES = (
+    "text", "content", "code", "prompt", "body", "document", "markdown",
+    "sentence", "question", "answer", "query", "response", "completion",
+    "instruction", "input", "inputs", "output", "outputs", "targets",
+    "resp", "article", "comment", "review", "transcript", "caption",
+    "conversation", "conversations", "messages", "problem", "solution",
+    "context", "passage", "premise", "hypothesis", "dialogue", "utterance",
+    "source", "target", "title", "html", "raw_text", "text_content",
+    "generated_text",
+)
+FALLBACK_TEXT_FIELDS = TEXT_COLUMN_CANDIDATES
+NON_TEXT_COLUMNS = (
+    "id", "uuid", "uid", "idx", "index", "key", "url", "date", "timestamp",
+    "created_at", "updated_at",
+)
 
 # Deterministic error codes returned by boundary-safe helpers.
 ERR_OK = 0
@@ -1214,7 +1228,7 @@ def normalize_source(entry: dict, default_field: str = "text") -> dict:
         raise ValueError("mix source is missing 'dataset'")
     config = str(entry.get("config") or "").strip()
     split = str(entry.get("split") or "train").strip()
-    field = str(entry.get("field") or default_field).strip()
+    field = str(entry.get("field") or entry.get("text_column") or default_field).strip()
     try:
         weight = float(entry.get("weight", 1.0))
     except (TypeError, ValueError):
@@ -1567,16 +1581,77 @@ def dry_run_mix(sources: list, draws: int, seed: int) -> dict:
 
 
 
-def resolve_text_field(row: dict, primary_field: str = "text") -> str:
-    """W2500-0753: Fallback text-field chain resolution."""
+def derive_text_column_name(columns, features=None, preferred: str = "text") -> str:
+    """Deterministically choose the text column from schema columns + features."""
+    clean = []
+    for column in columns or []:
+        name = str(column or "").strip()
+        if name and name not in clean:
+            clean.append(name)
+    by_lower = {name.lower(): name for name in clean}
+    pref = str(preferred or "").strip()
+    if pref:
+        if pref in clean:
+            return pref
+        if pref.lower() in by_lower:
+            return by_lower[pref.lower()]
+    for candidate in TEXT_COLUMN_CANDIDATES:
+        if candidate in by_lower:
+            return by_lower[candidate]
+    if isinstance(features, dict):
+        string_columns = []
+        for name, spec in features.items():
+            type_name = ""
+            if isinstance(spec, dict):
+                type_name = str(spec.get("dtype") or spec.get("_type") or "").lower()
+            if "string" in type_name or "text" in type_name:
+                string_columns.append(str(name))
+        for name in string_columns:
+            if name.lower() not in NON_TEXT_COLUMNS:
+                return name
+        if string_columns:
+            return string_columns[0]
+        for name in features:
+            if str(name).lower() not in NON_TEXT_COLUMNS:
+                return str(name)
+    for name in clean:
+        if name.lower() not in NON_TEXT_COLUMNS:
+            return name
+    return str(preferred or "text")
+
+
+def resolve_text_column(row: dict, primary_field: str = "text") -> str:
+    """Resolve the text column name for a row using the deterministic fallback chain."""
     if not isinstance(row, dict):
         return ""
-    chain = [primary_field] + [k for k in FALLBACK_TEXT_FIELDS if k != primary_field]
+    chain = [str(primary_field or "").strip()]
+    chain.extend(key for key in TEXT_COLUMN_CANDIDATES if key != primary_field)
     for key in chain:
+        if not key:
+            continue
         val = row.get(key)
         if isinstance(val, str) and val.strip():
-            return val
+            return key
+    by_lower = {str(key).lower(): key for key in row}
+    for candidate in TEXT_COLUMN_CANDIDATES:
+        key = by_lower.get(candidate)
+        if key is not None:
+            val = row.get(key)
+            if isinstance(val, str) and val.strip():
+                return str(key)
+    for key, val in row.items():
+        if isinstance(val, str) and val.strip():
+            return str(key)
     return ""
+
+
+def resolve_text_field(row: dict, primary_field: str = "text") -> str:
+    """W2500-0753: Fallback text-field chain resolution."""
+    column = resolve_text_column(row, primary_field)
+    if not column:
+        return ""
+    value = row.get(column)
+    return value if isinstance(value, str) else ""
 
 
 def shard_content_id(record: dict) -> str:
@@ -2135,6 +2210,29 @@ class ParquetSource:
         self.domain = str(spec.get("domain", self.dataset))
         self.norm_mode = str(spec.get("norm_mode", "prose"))
         self.config_blender = MultiConfigBlender(spec["configs"]) if spec.get("configs") else None
+        self.field_probed = False
+        self.field_probe_changed = False
+
+    def probe_field_from_rows(self, rows: list) -> str:
+        if self.field_probed or not isinstance(rows, list):
+            return self.field
+        self.field_probed = True
+        columns = []
+        for item in rows[:8]:
+            row = item.get("row") if isinstance(item, dict) else None
+            if not isinstance(row, dict):
+                continue
+            for key in row.keys():
+                name = str(key)
+                if name not in columns:
+                    columns.append(name)
+        if not columns:
+            return self.field
+        resolved = derive_text_column_name(columns, preferred=self.field)
+        if resolved and resolved != self.field and resolved in columns:
+            self.field = resolved
+            self.field_probe_changed = True
+        return self.field
 
     def next_row(self, batch_rows: int, val_guard: ValidationOffsetGuard = None):
         if self.exhausted:
@@ -2175,6 +2273,7 @@ class ParquetSource:
                 return None
             self.rows = rows
             self.index = 0
+            self.probe_field_from_rows(rows)
         item = self.rows[self.index]
         self.index += 1
         self.cursor += 1
@@ -3332,7 +3431,7 @@ def mega_slice_sources(catalog: dict, stage: str = "", tier: str = "",
             "dataset": dataset,
             "config": entry.get("parquet_config") or "default",
             "split": entry.get("parquet_split") or "train",
-            "field": entry.get("field") or default_field,
+            "field": entry.get("field") or entry.get("text_column") or default_field,
             "weight": max(0.0, weight),
             "offset": 0,
         }, default_field=default_field)
@@ -3357,6 +3456,143 @@ def mega_auto_decontamination() -> BenchmarkDecontaminationFilter:
         bloom_bits=DECONTAM_BLOOM_BITS,
         bloom_hashes=DECONTAM_BLOOM_HASHES,
     )
+
+
+def _probe_fetch_json(url: str, timeout: int) -> tuple:
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "WuBu-Stream-Probe (live-catalog-probe)", "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read()
+    return json.loads(raw.decode("utf-8", errors="replace")), len(raw)
+
+
+def _probe_fetch_range(url: str, max_bytes: int, timeout: int) -> dict:
+    limit = max(1, int(max_bytes))
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "WuBu-Stream-Probe (live-catalog-probe)",
+        "Range": "bytes=0-%d" % (limit - 1),
+    })
+    started = time.perf_counter()
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = resp.read(limit)
+    elapsed = max(1e-9, time.perf_counter() - started)
+    return {
+        "bytes": len(data),
+        "elapsed_sec": round(elapsed, 6),
+        "bytes_per_sec": round(len(data) / elapsed, 3),
+    }
+
+
+def run_live_stream_probe(catalog_path: str, dataset_id: str = "",
+                          max_bytes: int = 65536, timeout: int = 15) -> dict:
+    """Opt-in live bytes/sec + 13-gram decontamination probe.
+
+    Returns a deterministic JSON-serialisable proof when HF is reachable and a
+    clean ``status: skipped`` proof when the network is unavailable.
+    """
+    proof = {
+        "status": "skipped",
+        "reason": "",
+        "hf_reachable": False,
+        "decontam_window": DECONTAM_NGRAM_WINDOW,
+        "measured_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    try:
+        catalog = load_mega_catalog(catalog_path)
+    except Exception as exc:
+        proof["reason"] = "catalog_unavailable: %s" % exc
+        return proof
+    entries = [e for e in catalog.get("datasets", []) if isinstance(e, dict)]
+    chosen = None
+    if dataset_id:
+        chosen = next((e for e in entries if e.get("dataset_id") == dataset_id), None)
+        if chosen is None:
+            proof["reason"] = "dataset_not_found"
+            return proof
+    if chosen is None:
+        for entry in entries:
+            if (str(entry.get("quality_tier") or "").upper() == "S"
+                    and int(entry.get("parquet_files", 0) or 0) > 0):
+                chosen = entry
+                break
+    if chosen is None:
+        proof["reason"] = "no_streamable_s_tier_entry"
+        return proof
+
+    dataset = str(chosen.get("dataset_id") or "")
+    config = str(chosen.get("parquet_config") or "default")
+    split = str(chosen.get("parquet_split") or "train")
+    field = str(chosen.get("field") or chosen.get("text_column") or "text")
+    proof.update({"dataset_id": dataset, "config": config, "split": split})
+    try:
+        parquet_params = urllib.parse.urlencode(
+            {"dataset": dataset, "config": config, "split": split})
+        payload, _ = _probe_fetch_json("%s?%s" % (HF_PARQUET_URL, parquet_params), timeout)
+        files = [f for f in payload.get("parquet_files", [])
+                 if isinstance(f, dict) and f.get("config") == config
+                 and f.get("split") == split and f.get("url")]
+        if not files:
+            files = [f for f in payload.get("parquet_files", [])
+                     if isinstance(f, dict) and f.get("url")]
+        if not files:
+            proof["reason"] = "no_parquet_shard"
+            return proof
+        files.sort(key=lambda f: (str(f.get("filename") or ""), str(f.get("url") or "")))
+        shard_url = str(files[0]["url"])
+        shard_stats = _probe_fetch_range(shard_url, max_bytes, timeout)
+        rows_params = urllib.parse.urlencode({
+            "dataset": dataset, "config": config, "split": split,
+            "offset": 0, "length": 20,
+        })
+        rows_started = time.perf_counter()
+        rows_payload, rows_bytes = _probe_fetch_json(
+            "%s?%s" % (HF_ROWS_URL, rows_params), timeout)
+        rows_elapsed = max(1e-9, time.perf_counter() - rows_started)
+        rows = rows_payload.get("rows", []) if isinstance(rows_payload, dict) else []
+        if not isinstance(rows, list):
+            rows = []
+        if rows and isinstance(rows[0], dict) and isinstance(rows[0].get("row"), dict):
+            field = derive_text_column_name(list(rows[0]["row"].keys()), preferred=field)
+        decontam = mega_auto_decontamination()
+        rows_checked = 0
+        rows_contaminated = 0
+        text_bytes = 0
+        for item in rows:
+            row = item.get("row") if isinstance(item, dict) else None
+            text = resolve_text_field(row if isinstance(row, dict) else {}, field)
+            if not text:
+                continue
+            rows_checked += 1
+            text_bytes += len(text.encode("utf-8", errors="ignore"))
+            if decontam.is_contaminated(text):
+                rows_contaminated += 1
+        known_detected = decontam.is_contaminated(MEGA_DEFAULT_DECONTAM_TEXTS[0])
+        clean_passed = not decontam.is_contaminated(
+            "A calm paragraph about coastal tides and weather fronts.")
+        proof.update({
+            "status": "measured" if (rows_checked > 0 and known_detected and clean_passed) else "skipped",
+            "reason": "" if (rows_checked > 0 and known_detected and clean_passed)
+            else "probe_incomplete",
+            "hf_reachable": True,
+            "field": field,
+            "shard_bytes": shard_stats["bytes"],
+            "shard_elapsed_sec": shard_stats["elapsed_sec"],
+            "bytes_per_sec": shard_stats["bytes_per_sec"],
+            "rows_bytes": rows_bytes,
+            "rows_elapsed_sec": round(rows_elapsed, 6),
+            "rows_bytes_per_sec": round(rows_bytes / rows_elapsed, 3),
+            "rows_checked": rows_checked,
+            "rows_contaminated": rows_contaminated,
+            "rows_clean": rows_checked - rows_contaminated,
+            "text_bytes": text_bytes,
+            "decontam_known_benchmark_detected": bool(known_detected),
+            "decontam_clean_text_passed": bool(clean_passed),
+        })
+    except Exception as exc:
+        proof["hf_reachable"] = False
+        proof["reason"] = "%s: %s" % (type(exc).__name__, exc)
+        proof["status"] = "skipped"
+    return proof
 
 
 class BasinHealthTracker:
@@ -6763,6 +6999,30 @@ def run_self_test() -> int:
         "mega auto decontam over-rejected clean text"
     mega_tier_counts = collections.Counter(r["quality_tier"] for r in mega_datasets)
 
+    # 13b. Deterministic text-column derivation + runtime fallback probe (D32)
+    assert derive_text_column_name(["id", "content"], preferred="text") == "content"
+    assert derive_text_column_name(["id", "code", "content"], preferred="text") == "content"
+    assert derive_text_column_name(["id", "prompt", "body"], preferred="text") == "prompt"
+    assert derive_text_column_name(["meta_only"], features={"meta_only": {"dtype": "string"}},
+                                   preferred="text") == "meta_only"
+    assert derive_text_column_name([], preferred="text") == "text"
+    assert resolve_text_column({"id": 3, "body": "hello world"}, "text") == "body"
+    assert resolve_text_field({"id": 3, "prompt": "solve x"}, "text") == "solve x"
+    assert resolve_text_field({"custom_column": "fallback text"}, "text") == "fallback text"
+    assert resolve_text_field({"id": 3}, "text") == ""
+    assert normalize_source({"dataset": "d", "config": "c", "split": "train",
+                             "text_column": "content", "weight": 1.0}, "text")["field"] == "content"
+    for rec in mega_datasets:
+        assert rec.get("field"), f"mega entry missing field/text column: {rec.get('dataset_id')}"
+        assert isinstance(rec.get("num_rows"), int), \
+            f"mega entry missing parquet-footer row count: {rec.get('dataset_id')}"
+    assert all(int(rec.get("num_rows", 0)) >= 10 for rec in mega_datasets
+               if str(rec.get("quality_tier", "")).upper() == "S"), \
+        "S-tier contains a < 10-row toy entry"
+    live_skip = run_live_stream_probe(
+        "/nonexistent/mega_catalog.json", dataset_id="", max_bytes=1, timeout=1)
+    assert live_skip.get("status") == "skipped", "live probe must skip cleanly when catalog/HF is unavailable"
+
     gap_started = time.monotonic()
     gap_lane = run_gap_lane_selftest()
     gap_seconds = time.monotonic() - gap_started
@@ -6792,6 +7052,9 @@ def run_self_test() -> int:
             "s_tier": mega_tier_counts.get("S", 0),
             "s_tier_sources_resolved": len(mega_s),
             "auto_decontam": mega_decontam.stats(),
+            "text_columns_resolved": sum(1 for r in mega_datasets if r.get("field")),
+            "row_counts_present": sum(1 for r in mega_datasets
+                                      if isinstance(r.get("num_rows"), int)),
         },
         "wave6c_replay_stream": {"compacted_dups": dups, "kl_share": round(kl_share, 4), "short_pipe_bytes": nw},
         "wave5c_basin_router": {
@@ -6912,12 +7175,38 @@ def main() -> int:
                     help="Comma-separated mega-catalog domain filter (e.g. math,code,stem_books)")
     ap.add_argument("--mega-limit", type=int, default=0,
                     help="Cap the number of mega-catalog datasets in the slice (0 = all)")
+    ap.add_argument("--live-probe", action="store_true",
+                    help="Opt-in live HF bytes/sec + 13-gram decontamination probe (clean skip when offline)")
+    ap.add_argument("--live-probe-out", default="",
+                    help="Path to write the live probe proof JSON")
+    ap.add_argument("--live-probe-bytes", type=int, default=65536,
+                    help="Maximum shard bytes to sample for the live bytes/sec probe")
+    ap.add_argument("--live-probe-dataset", default="",
+                    help="Override the mega-catalog dataset used by the live probe")
+    ap.add_argument("--live-probe-timeout", type=int, default=15,
+                    help="Network timeout in seconds for the live probe")
     ap.add_argument("--self-test", action="store_true",
                     help="Run offline self-test of quality filter, MinHash dedup, DoReMi, anneal, DRR & mega catalog")
     args = ap.parse_args()
 
     if args.self_test:
         return run_self_test()
+
+    if args.live_probe:
+        catalog_path = args.mega_catalog or os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "research", "hf_parquet_mega_2000.json",
+        )
+        proof = run_live_stream_probe(
+            catalog_path,
+            dataset_id=args.live_probe_dataset,
+            max_bytes=args.live_probe_bytes,
+            timeout=args.live_probe_timeout,
+        )
+        if args.live_probe_out:
+            atomic_write_json(args.live_probe_out, proof)
+        print(json.dumps(proof, sort_keys=True))
+        return 0
 
     if args.update_doremi_weights:
         raw = args.update_doremi_weights

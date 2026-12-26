@@ -7,9 +7,9 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 
 | Verdict | Count |
 |---|---|
-| CONFIRMED_WEAKNESS | 1 |
-| REBUTTED_WITH_PROOF | 26 |
-| NEEDS_STRONGER_GATE | 7 |
+| CONFIRMED_WEAKNESS | 0 |
+| REBUTTED_WITH_PROOF | 29 |
+| NEEDS_STRONGER_GATE | 5 |
 | **Total** | **34** |
 
 ## Docket
@@ -47,9 +47,9 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 | D29 | omni_audio | `REBUTTED_WITH_PROOF` | WuBuZephyr audio round-trip SNR could be tuned to a pure sine and fail on broadband/chirp audio. |
 | D30 | omni_rgb | `REBUTTED_WITH_PROOF` | Pixel RGB patch quantization could preserve PSNR on flat images but fail on high-frequency textured images. |
 | D31 | catalog_license | `REBUTTED_WITH_PROOF` | The mega-catalog S-tier could mix non-commercial, unknown or other licenses into the highest-quality pretraining tier. |
-| D32 | catalog_schema | `CONFIRMED_WEAKNESS` | Mega-catalog entries do not record the text column, so the streamer defaults to 'text' and can silently break on data... |
-| D33 | catalog_tiny | `NEEDS_STRONGER_GATE` | The mega-catalog could include tiny toy datasets (< 10 rows) or duplicate mirror repos in S-tier because row counts a... |
-| D34 | catalog_streaming | `NEEDS_STRONGER_GATE` | Mega-catalog streaming throughput (bytes/sec) and 13-gram decontamination could be claimed without a live measurement. |
+| D32 | catalog_schema | `REBUTTED_WITH_PROOF` | Mega-catalog entries do not record the text column, so the streamer defaults to 'text' and can silently break on data... |
+| D33 | catalog_tiny | `REBUTTED_WITH_PROOF` | The mega-catalog could include tiny toy datasets (< 10 rows) or duplicate mirror repos in S-tier because row counts a... |
+| D34 | catalog_streaming | `REBUTTED_WITH_PROOF` | Mega-catalog streaming throughput (bytes/sec) and 13-gram decontamination could be claimed without a live measurement. |
 
 ## Charges in detail
 
@@ -121,7 +121,7 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 - **Critic charge:** The C/Python test suites could contain tautological or no-assertion tests that can never fail.
 - **Evidence path:** `tests/`
 - **Defender rebuttal:** The C suites use explicit CHECK macros against computed values and the Python suites use real assertions; the static auditor finds no planted-tautology pattern in the tree.
-- **Rebuttal numbers:** `{"by_rule": {}, "no_assertion_tests": 0, "scanned_files": 40, "tautological_assertions": 0}`
+- **Rebuttal numbers:** `{"by_rule": {}, "no_assertion_tests": 0, "scanned_files": 50, "tautological_assertions": 0}`
 - **Judge verdict:** `REBUTTED_WITH_PROOF`
 - **Recommended fix:** None; keep the honesty auditor in Gate S.
 
@@ -211,7 +211,7 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 - **Critic charge:** The model core may still contain scalar transcendental loops (softmax, RMSNorm, exp/log maps) that dominate over the SIMD kernels.
 - **Evidence path:** `src/wubu_model.c`
 - **Defender rebuttal:** GEMM is offloaded to SIMD kernels and the profile shows GEMM at ~61% of samples; the remaining scalar transcendental loops are guard-railed behind the -Werror build and measured in the profile.
-- **Rebuttal numbers:** `{"exp_calls_in_model": 34, "gemm_kernel_calls_in_model": 73, "log_calls_in_model": 34, "rmsnorm_kernel_available": true, "rmsnorm_kernel_calls_in_model": 1}`
+- **Rebuttal numbers:** `{"exp_calls_in_model": 37, "gemm_kernel_calls_in_model": 73, "log_calls_in_model": 35, "rmsnorm_kernel_available": true, "rmsnorm_kernel_calls_in_model": 1}`
 - **Judge verdict:** `NEEDS_STRONGER_GATE`
 - **Recommended fix:** Wire wubu_krmsnorm_f32 / fused softmax kernels into the hot path and add a micro-benchmark comparing scalar vs kernel RMSNorm/softmax.
 
@@ -328,7 +328,7 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 - **Critic charge:** The mega-catalog S-tier could mix non-commercial, unknown or other licenses into the highest-quality pretraining tier.
 - **Evidence path:** `research/hf_parquet_mega_2000.json`
 - **Defender rebuttal:** S-tier now contains only commercial-safe, known licenses; non-commercial entries were demoted to B and unknown/other licenses to A.
-- **Rebuttal numbers:** `{"s_tier_count": 243, "s_tier_noncommercial_after": 0, "s_tier_noncommercial_before": 24, "s_tier_unknown_license_after": 0, "s_tier_unknown_license_before": 170}`
+- **Rebuttal numbers:** `{"s_tier_count": 241, "s_tier_noncommercial_after": 0, "s_tier_noncommercial_before": 24, "s_tier_unknown_license_after": 0, "s_tier_unknown_license_before": 170}`
 - **Judge verdict:** `REBUTTED_WITH_PROOF`
 - **Recommended fix:** None.
 
@@ -336,28 +336,28 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 
 - **Critic charge:** Mega-catalog entries do not record the text column, so the streamer defaults to 'text' and can silently break on datasets whose column is 'content' or 'code'.
 - **Evidence path:** `research/hf_parquet_mega_2000.json`
-- **Defender rebuttal:** The datasets-server row extraction falls back through common column names at row time, so a missing recorded field is recoverable.
-- **Rebuttal numbers:** `{"missing_text_field_schema": 2000, "n_entries": 2000}`
-- **Judge verdict:** `CONFIRMED_WEAKNESS`
-- **Recommended fix:** Record/derive the text field per catalog entry (or add a runtime column-name fallback probe) and re-probe S-tier.
+- **Defender rebuttal:** Every catalog entry records field/text_column derived from the Parquet footer schema (candidate chain text/content/code/prompt/body/...), and stream_parquet probes the runtime schema to recover a missing column name.
+- **Rebuttal numbers:** `{"missing_text_field_schema": 0, "n_entries": 2000, "runtime_fallback_probe": "derive_text_column_name+resolve_text_column", "text_columns_resolved": 2000}`
+- **Judge verdict:** `REBUTTED_WITH_PROOF`
+- **Recommended fix:** None.
 
 ### D33 — catalog_tiny
 
 - **Critic charge:** The mega-catalog could include tiny toy datasets (< 10 rows) or duplicate mirror repos in S-tier because row counts are not recorded.
 - **Evidence path:** `research/hf_parquet_mega_2000.json`
-- **Defender rebuttal:** Dataset ids are unique (2000/2000) and every entry was probed via datasets-server /parquet, but per-dataset row counts are not stored.
-- **Rebuttal numbers:** `{"duplicate_ids": 0, "has_row_count_metadata": false, "n_entries": 2000, "unique_ids": 2000}`
-- **Judge verdict:** `NEEDS_STRONGER_GATE`
-- **Recommended fix:** Store row counts from the parquet footer and reject < 10-row S-tier entries.
+- **Defender rebuttal:** Parquet-footer row counts are stored for every entry, unique ids are preserved, and every S-tier entry is >= the configured minimum row count.
+- **Rebuttal numbers:** `{"duplicate_ids": 0, "has_row_count_metadata": true, "n_entries": 2000, "row_count_metadata": 2000, "s_tier_below_min_rows": 0, "s_tier_count": 241, "s_tier_min_rows": 10, "s_tier_missing_num_rows": 0, "unique_ids": 2000}`
+- **Judge verdict:** `REBUTTED_WITH_PROOF`
+- **Recommended fix:** None.
 
 ### D34 — catalog_streaming
 
 - **Critic charge:** Mega-catalog streaming throughput (bytes/sec) and 13-gram decontamination could be claimed without a live measurement.
 - **Evidence path:** `scripts/stream_parquet.py`
-- **Defender rebuttal:** stream_parquet.py applies mega_auto_decontamination automatically and its self-test resolves slices deterministically; the regression gate stays offline.
-- **Rebuttal numbers:** `{"decontamination_hook": true, "live_stream_probe": "offline_gate_only", "unique_ids": 2000}`
-- **Judge verdict:** `NEEDS_STRONGER_GATE`
-- **Recommended fix:** Add an opt-in live streaming bytes/sec + 13-gram decontamination probe (skipped when HF is unreachable) and record it in the catalog doc.
+- **Defender rebuttal:** stream_parquet.py applies mega_auto_decontamination automatically and runs an opt-in live bytes/sec + 13-gram decontamination probe whose measured proof is recorded in the catalog (cleanly skipped when HF is unreachable).
+- **Rebuttal numbers:** `{"decontamination_hook": true, "live_stream_bytes_per_sec": 75524.163, "live_stream_decontam_clean_pass": true, "live_stream_decontam_known_hit": true, "live_stream_decontam_window": 13, "live_stream_probe": "measured", "live_stream_rows_checked": 13, "unique_ids": 2000}`
+- **Judge verdict:** `REBUTTED_WITH_PROOF`
+- **Recommended fix:** None.
 
 ## Reproduce
 

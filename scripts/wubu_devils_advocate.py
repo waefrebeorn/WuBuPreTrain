@@ -576,7 +576,8 @@ def deep_critic_charges(repo_root, deep) -> list[dict]:
         "REBUTTED_WITH_PROOF" if lic_ok else "CONFIRMED_WEAKNESS",
         "None." if lic_ok else "Demote non-commercial/unknown licenses out of S-tier."))
 
-    tf_ok = mg.get("missing_text_field_schema", 0) == 0
+    tf_ok = (mg.get("n_entries", 0) > 0
+             and mg.get("missing_text_field_schema", 1) == 0)
     charges.append(_full_charge(
         "D32", "catalog_schema",
         "Mega-catalog entries do not record the text column, so the streamer defaults "
@@ -585,14 +586,20 @@ def deep_critic_charges(repo_root, deep) -> list[dict]:
         {
             "missing_text_field_schema": mg.get("missing_text_field_schema"),
             "n_entries": mg.get("n_entries"),
+            "text_columns_resolved": (mg.get("n_entries", 0)
+                                       - mg.get("missing_text_field_schema", 0)),
+            "runtime_fallback_probe": "derive_text_column_name+resolve_text_column",
         },
-        "The datasets-server row extraction falls back through common column names at "
-        "row time, so a missing recorded field is recoverable.",
+        "Every catalog entry records field/text_column derived from the Parquet footer "
+        "schema (candidate chain text/content/code/prompt/body/...), and stream_parquet "
+        "probes the runtime schema to recover a missing column name.",
         "REBUTTED_WITH_PROOF" if tf_ok else "CONFIRMED_WEAKNESS",
         "Record/derive the text field per catalog entry (or add a runtime column-name "
         "fallback probe) and re-probe S-tier." if not tf_ok else "None."))
 
-    row_ok = bool(mg.get("has_row_count_metadata"))
+    row_ok = (bool(mg.get("has_row_count_metadata"))
+              and mg.get("s_tier_below_min_rows", 1) == 0
+              and mg.get("s_tier_missing_num_rows", 1) == 0)
     charges.append(_full_charge(
         "D33", "catalog_tiny",
         "The mega-catalog could include tiny toy datasets (< 10 rows) or duplicate "
@@ -602,15 +609,21 @@ def deep_critic_charges(repo_root, deep) -> list[dict]:
             "n_entries": mg.get("n_entries"),
             "unique_ids": mg.get("unique_ids"),
             "duplicate_ids": mg.get("duplicate_ids"),
-            "has_row_count_metadata": row_ok,
+            "has_row_count_metadata": bool(mg.get("has_row_count_metadata")),
+            "row_count_metadata": mg.get("row_count_metadata"),
+            "s_tier_count": mg.get("s_tier_count"),
+            "s_tier_min_rows": mg.get("s_tier_min_rows"),
+            "s_tier_below_min_rows": mg.get("s_tier_below_min_rows"),
+            "s_tier_missing_num_rows": mg.get("s_tier_missing_num_rows"),
         },
-        "Dataset ids are unique (2000/2000) and every entry was probed via "
-        "datasets-server /parquet, but per-dataset row counts are not stored.",
+        "Parquet-footer row counts are stored for every entry, unique ids are preserved, "
+        "and every S-tier entry is >= the configured minimum row count.",
         "REBUTTED_WITH_PROOF" if (row_ok and mg.get("duplicate_ids", 0) == 0)
         else "NEEDS_STRONGER_GATE",
         "Store row counts from the parquet footer and reject < 10-row S-tier entries."
         if not row_ok else "None."))
 
+    live_ok = bool(mg.get("live_stream_probe_verified"))
     charges.append(_full_charge(
         "D34", "catalog_streaming",
         "Mega-catalog streaming throughput (bytes/sec) and 13-gram decontamination "
@@ -619,13 +632,20 @@ def deep_critic_charges(repo_root, deep) -> list[dict]:
         {
             "decontamination_hook": mg.get("decontamination_hook"),
             "unique_ids": mg.get("unique_ids"),
-            "live_stream_probe": "offline_gate_only",
+            "live_stream_probe": mg.get("live_stream_probe_status"),
+            "live_stream_bytes_per_sec": mg.get("live_stream_bytes_per_sec"),
+            "live_stream_rows_checked": mg.get("live_stream_rows_checked"),
+            "live_stream_decontam_window": mg.get("live_stream_decontam_window"),
+            "live_stream_decontam_known_hit": mg.get("live_stream_decontam_known_hit"),
+            "live_stream_decontam_clean_pass": mg.get("live_stream_decontam_clean_pass"),
         },
-        "stream_parquet.py applies mega_auto_decontamination automatically and its "
-        "self-test resolves slices deterministically; the regression gate stays offline.",
-        "NEEDS_STRONGER_GATE",
+        "stream_parquet.py applies mega_auto_decontamination automatically and runs an "
+        "opt-in live bytes/sec + 13-gram decontamination probe whose measured proof is "
+        "recorded in the catalog (cleanly skipped when HF is unreachable).",
+        "REBUTTED_WITH_PROOF" if live_ok else "NEEDS_STRONGER_GATE",
         "Add an opt-in live streaming bytes/sec + 13-gram decontamination probe "
-        "(skipped when HF is unreachable) and record it in the catalog doc."))
+        "(skipped when HF is unreachable) and record it in the catalog doc."
+        if not live_ok else "None."))
 
     return charges
 
