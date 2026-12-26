@@ -447,17 +447,24 @@ elif ! "$FAST_BIN" --train "$GATE_P_DIR/train.txt" --val "$GATE_P_DIR/val.txt" -
      >"$GATE_P_DIR/train.log" 2>&1; then
   GATE_P_OK=0
 elif ! python3 scripts/wubu_qwen_eval.py --checkpoint "$GATE_P_DIR/model.wubu" --bin "$FAST_BIN" \
-     --fast --tasks mmlu,gsm8k,humaneval,ifeval,bfcl_v3,ruler_1m_niah,omni_audio_probe,omni_vision_probe \
+     --fast --tasks mmlu,gsm8k,humaneval,multipl_e,crux_o,mgsm,include,ifeval,bfcl_v3,ruler_1m_niah,omni_audio_probe,omni_vision_probe \
      --train-data "$GATE_P_DIR/train.txt" --omni-checkpoint "$GATE_P_DIR/model.wubu" \
      --out "$GATE_P_DIR/qwen_eval.json" >"$GATE_P_DIR/qwen_eval.log" 2>&1; then
   GATE_P_OK=0
-elif ! python3 - "$GATE_P_DIR/qwen_eval.json" <<'PYEOF'
-import json, sys
+elif ! python3 - "$GATE_P_DIR/qwen_eval.json" "$GATE_P_DIR" <<'PYEOF'
+import argparse, importlib.util, json, os, sys
+
 report = json.load(open(sys.argv[1]))
+gate_dir = sys.argv[2]
 benchmarks = report["benchmarks"]
-for task in ("mmlu", "gsm8k", "humaneval", "ifeval", "bfcl_v3", "ruler_1m_niah"):
+tasks = ("mmlu", "gsm8k", "humaneval", "multipl_e", "crux_o", "mgsm",
+         "include", "ifeval", "bfcl_v3", "ruler_1m_niah")
+for task in tasks:
     assert task in benchmarks and benchmarks[task]["n"] > 0, "missing benchmark: " + task
-assert "ci95_half_width" in benchmarks["mmlu"], "Wilson CI missing"
+for task in ("mmlu", "multipl_e", "crux_o", "mgsm", "include"):
+    assert "ci95_half_width" in benchmarks[task], "Wilson CI missing: " + task
+for task in ("multipl_e", "crux_o", "mgsm", "include"):
+    assert benchmarks[task]["gap_pp"]["Qwen3-0.6B-Base"] is not None, "gap missing: " + task
 assert report["contamination"]["enabled"] is True, "contamination audit not enabled"
 assert report["contamination"]["passed"] is True, "contamination audit failed"
 assert report["omni_zero_degradation"]["passed"] is True, "omni zero-degradation failed"
@@ -466,13 +473,57 @@ assert benchmarks["omni_vision_probe"]["passed"] is True, "omni vision probe fai
 assert report["omni_live_probes"]["runnable_omni_benchmark_count"] >= 2, "omni runnable probe count missing"
 gap = benchmarks["mmlu"]["gap_pp"]["Qwen3-0.6B-Base"]
 assert gap is not None, "Qwen3-0.6B gap missing"
-print("Gate P JSON checks OK")
+
+def _load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+qwen = _load("qwen_eval", "scripts/wubu_qwen_eval.py")
+stream = _load("stream_parquet", "scripts/stream_parquet.py")
+base = [k for k, v in qwen.QWEN3_0_6B_BASE.items() if v is not None]
+assert len(base) == 15 and all(k in qwen.TASK_SPECS for k in base), \
+    "not all 15 Qwen3-0.6B-Base benchmarks are runnable"
+
+namespace = argparse.Namespace(ruler_context_bytes=2048)
+decontam_tasks = ("mmlu", "multi_if", "polymath", "gsm8k", "math", "multipl_e",
+                  "crux_o", "mgsm", "include", "mmmlu")
+items_by_task = {task: qwen.load_offline_items(task, 16, namespace) for task in decontam_tasks}
+ngram_path = os.path.join(gate_dir, "eval_ngrams.json")
+qwen.write_ngram_export(ngram_path, items_by_task)
+decontam = stream.BenchmarkDecontaminationFilter.from_ngram_file(ngram_path)
+train_docs = []
+for task, items in items_by_task.items():
+    for item in items:
+        pieces = [item.get("prompt", "")]
+        pieces.extend(str(choice) for choice in item.get("choices", []))
+        train_docs.append("\n".join(pieces))
+clean_docs = ["An unrelated essay about ocean currents and coastal weather patterns." * 4
+              for _ in range(8)]
+filtered = [doc for doc in train_docs + clean_docs if decontam.accept(doc)]
+assert decontam.dropped >= len(train_docs), "decontamination filter dropped too few documents"
+assert decontam.char_hits > 0 and decontam.word_hits > 0, "char+word 13-gram hits not both active"
+filtered_path = os.path.join(gate_dir, "decontam_train.txt")
+with open(filtered_path, "w", encoding="utf-8") as handle:
+    handle.write("\n\n".join(filtered) + "\n")
+auditor = qwen.ContaminationAuditor([filtered_path])
+hits = sum(qwen.audit_items(auditor, items)["ngram13_hits"] for items in items_by_task.values())
+assert hits == 0, "decontaminated stream still has %d 13-gram hits" % hits
+raw_path = os.path.join(gate_dir, "raw_train.txt")
+with open(raw_path, "w", encoding="utf-8") as handle:
+    handle.write("\n\n".join(train_docs + clean_docs) + "\n")
+raw_auditor = qwen.ContaminationAuditor([raw_path])
+raw_hits = sum(qwen.audit_items(raw_auditor, items)["ngram13_hits"]
+               for items in items_by_task.values())
+assert raw_hits > 0, "unfiltered control stream had no contamination hits"
+print("Gate P JSON + 13-gram decontamination round-trip OK (raw=%d -> filtered=0)" % raw_hits)
 PYEOF
 then
   GATE_P_OK=0
 fi
 if [ "$GATE_P_OK" -eq 1 ]; then
-  gate_pass "Gate P: numeric standards gate (38 checks) + wubu_qwen_eval.py --self-test + offline fast report (Wilson CI, 13-gram audit, Omni zero-degradation, Qwen3-0.6B gap) verified"
+  gate_pass "Gate P: numeric standards gate (38 checks) + wubu_qwen_eval.py --self-test + offline fast report (15/15 Qwen3 benchmarks, Wilson CI, 13-gram audit, Omni zero-degradation, Qwen3-0.6B gap) + char/word 13-gram decontamination round-trip verified"
 else
   for log in build.log standards.log qwen_selftest.json train.log qwen_eval.log; do
     [ -f "$GATE_P_DIR/$log" ] && tail -n 15 "$GATE_P_DIR/$log" >&2

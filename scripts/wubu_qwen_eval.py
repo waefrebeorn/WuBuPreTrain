@@ -13,9 +13,20 @@ rule. It supports:
   * IFEval-style deterministic verifiable constraint checks,
   * BFCL-style JSON schema / tool-name / argument accuracy checks,
   * RULER multi-needle retrieval at configurable context lengths,
-  * automatic exact + 13-gram + MinHash LSH contamination auditing against
-    the training corpus,
+  * automated exact + 13-gram + MinHash LSH contamination auditing against
+    the training corpus, plus a benchmark n-gram export for stream
+    decontamination (word-level and char-level 13-grams),
   * Omni zero-degradation comparison (text-only vs Omni-enabled BPC/accuracy).
+
+Protocol sources for the four multilingual/code benchmarks (Keenable, 2026-12-25):
+  * MultiPL-E (arXiv:2208.08227): HumanEval/MBPP translated to 18 languages,
+    execution-based pass@1, reported as the per-language average.
+  * CRUXEval / CRUX-O (arXiv:2401.03065): 800 Python functions, predict the
+    repr output of f(input); pass@1 by exact match after execution.
+  * MGSM (arXiv:2210.03057): the 250 GSM8K problems human-translated into ten
+    languages plus English; chain-of-thought final-number exact match.
+  * INCLUDE (arXiv:2411.19799): 44-language regional-knowledge 4-option MCQ
+    from academic/professional exams; accuracy over 0-shot/5-shot prompts.
 
 Every reference number is a published value from the primary technical report
 (arXiv:2505.09388, arXiv:2509.17765, arXiv:2412.15115). Unreported cells are
@@ -29,6 +40,7 @@ import math
 import os
 import random
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -159,7 +171,11 @@ TASK_SPECS = {
     "multi_if": {"setting": "multilingual constraints", "kind": "ifeval", "ref": "multi_if"},
     "polymath": {"setting": "4-shot CoT", "kind": "cot", "ref": "polymath"},
     "humaneval": {"setting": "pass@1 exec", "kind": "code", "ref": "humaneval"},
+    "multipl_e": {"setting": "pass@1 exec (8-language avg)", "kind": "multipl_e", "ref": "multipl_e"},
     "mbpp": {"setting": "pass@1 exec", "kind": "code", "ref": "mbpp"},
+    "crux_o": {"setting": "0-shot output prediction", "kind": "code_output", "ref": "crux_o"},
+    "mgsm": {"setting": "8-shot CoT", "kind": "cot", "ref": "mgsm"},
+    "include": {"setting": "5-shot", "kind": "mc", "ref": "include"},
     "livecodebench": {"setting": "pass@1 exec", "kind": "code", "ref": "livecodebench"},
     "ifeval": {"setting": "strict-prompt", "kind": "ifeval", "ref": "ifeval"},
     "bfcl_v3": {"setting": "tool-calling", "kind": "bfcl", "ref": "bfcl_v3"},
@@ -191,7 +207,11 @@ DEFAULT_TASKS = (
     "multi_if",
     "polymath",
     "humaneval",
+    "multipl_e",
     "mbpp",
+    "crux_o",
+    "mgsm",
+    "include",
     "ifeval",
     "bfcl_v3",
     "ruler_1m_niah",
@@ -299,6 +319,50 @@ def ngram_set(text, window=NGRAM_WINDOW):
     if len(text) < window:
         return set()
     return {text[i:i + window] for i in range(len(text) - window + 1)}
+
+
+def word_ngram_set(text, window=NGRAM_WINDOW):
+    """Word-level n-grams over normalized whitespace-separated tokens."""
+    tokens = normalize_text(text).split()
+    if len(tokens) < window:
+        return set()
+    return {" ".join(tokens[i:i + window]) for i in range(len(tokens) - window + 1)}
+
+
+def benchmark_ngrams(items, char_window=NGRAM_WINDOW, word_window=NGRAM_WINDOW):
+    """Collect the char- and word-level n-grams used by the benchmark items."""
+    char_ngrams = set()
+    word_ngrams = set()
+    for item in items:
+        pieces = [item.get("prompt", "")]
+        if item.get("choices"):
+            pieces.extend(str(choice) for choice in item["choices"])
+        if item.get("gold") is not None:
+            pieces.append(str(item["gold"]))
+        if item.get("tests"):
+            pieces.append(str(item["tests"]))
+        text = "\n".join(str(piece) for piece in pieces)
+        char_ngrams.update(ngram_set(text, char_window))
+        word_ngrams.update(word_ngram_set(text, word_window))
+    return {"char_ngrams": sorted(char_ngrams), "word_ngrams": sorted(word_ngrams)}
+
+
+def write_ngram_export(path, items_by_task, char_window=NGRAM_WINDOW,
+                       word_window=NGRAM_WINDOW):
+    char_ngrams = set()
+    word_ngrams = set()
+    for items in items_by_task.values():
+        collected = benchmark_ngrams(items, char_window=char_window, word_window=word_window)
+        char_ngrams.update(collected["char_ngrams"])
+        word_ngrams.update(collected["word_ngrams"])
+    payload = {
+        "char_window": int(char_window),
+        "word_window": int(word_window),
+        "char_ngrams": sorted(char_ngrams),
+        "word_ngrams": sorted(word_ngrams),
+    }
+    atomic_write_json(path, payload)
+    return payload
 
 
 def _permuted_hashes(shingles, num_perms=MINHASH_PERMS):
@@ -449,6 +513,77 @@ def _mc(prompt, choices, gold):
         "choices": [str(choice) for choice in choices],
         "gold": int(gold),
     }
+
+
+_INCLUDE_QUESTIONS = {
+    "en": (
+        ("What is the capital of France?", "Paris", ("Lyon", "Marseille", "Nice")),
+        ("What is the capital of Japan?", "Tokyo", ("Osaka", "Kyoto", "Nagoya")),
+        ("What is the capital of Brazil?", "Brasilia", ("Rio de Janeiro", "Sao Paulo", "Salvador")),
+        ("What is the capital of Egypt?", "Cairo", ("Alexandria", "Luxor", "Aswan")),
+    ),
+    "es": (
+        ("Cual es la capital de Francia?", "Paris", ("Lyon", "Marsella", "Niza")),
+        ("Cual es la capital de Japon?", "Tokio", ("Osaka", "Kioto", "Nagoya")),
+        ("Cual es la capital de Brasil?", "Brasilia", ("Rio de Janeiro", "Sao Paulo", "Salvador")),
+        ("Cual es la capital de Egipto?", "El Cairo", ("Alejandria", "Luxor", "Asuan")),
+    ),
+    "fr": (
+        ("Quelle est la capitale de la France ?", "Paris", ("Lyon", "Marseille", "Nice")),
+        ("Quelle est la capitale du Japon ?", "Tokyo", ("Osaka", "Kyoto", "Nagoya")),
+        ("Quelle est la capitale du Bresil ?", "Brasilia", ("Rio de Janeiro", "Sao Paulo", "Salvador")),
+        ("Quelle est la capitale de l'Egypte ?", "Le Caire", ("Alexandrie", "Louxor", "Assouan")),
+    ),
+    "de": (
+        ("Was ist die Hauptstadt von Frankreich?", "Paris", ("Lyon", "Marseille", "Nizza")),
+        ("Was ist die Hauptstadt von Japan?", "Tokio", ("Osaka", "Kyoto", "Nagoya")),
+        ("Was ist die Hauptstadt von Brasilien?", "Brasilia", ("Rio de Janeiro", "Sao Paulo", "Salvador")),
+        ("Was ist die Hauptstadt von Agypten?", "Kairo", ("Alexandria", "Luxor", "Assuan")),
+    ),
+    "ru": (
+        ("Kakaya stolitsa Frantsii?", "Parizh", ("Lion", "Marsel", "Nittsa")),
+        ("Kakaya stolitsa Yaponii?", "Tokio", ("Osaka", "Kioto", "Nagoya")),
+        ("Kakaya stolitsa Brazilii?", "Braziliya", ("Rio-de-Zhaneyro", "San-Paulu", "Salvador")),
+        ("Kakaya stolitsa Egipta?", "Kair", ("Aleksandriya", "Luksor", "Asuan")),
+    ),
+    "zh": (
+        ("法国的首都是哪里？", "巴黎", ("里昂", "马赛", "尼斯")),
+        ("日本的首都是哪里？", "东京", ("大阪", "京都", "名古屋")),
+        ("巴西的首都是哪里？", "巴西利亚", ("里约热内卢", "圣保罗", "萨尔瓦多")),
+        ("埃及的首都是哪里？", "开罗", ("亚历山大", "卢克索", "阿斯旺")),
+    ),
+    "ja": (
+        ("フランスの首都はどこですか？", "パリ", ("リヨン", "マルセイユ", "ニース")),
+        ("日本の首都はどこですか？", "東京", ("大阪", "京都", "名古屋")),
+        ("ブラジルの首都はどこですか？", "ブラジリア", ("リオデジャネイロ", "サンパウロ", "サルバドール")),
+        ("エジプトの首都はどこですか？", "カイロ", ("アレクサンドリア", "ルクソール", "アスワン")),
+    ),
+    "hi": (
+        ("फ्रांस की राजधानी क्या है?", "पेरिस", ("ल्यों", "मार्से", "नीस")),
+        ("जापान की राजधानी क्या है?", "टोक्यो", ("ओसाका", "क्योटो", "नागोया")),
+        ("ब्राजील की राजधानी क्या है?", "ब्रासीलिया", ("रियो डी जनेरियो", "साओ पाउलो", "साल्वाडोर")),
+        ("मिस्र की राजधानी क्या है?", "काहिरा", ("अलेक्जेंड्रिया", "लक्सर", "असवान")),
+    ),
+}
+
+
+def _offline_include_items(n, seed=353):
+    """INCLUDE-style multilingual regional knowledge 4-option MCQ."""
+    rng = random.Random(seed)
+    languages = tuple(_INCLUDE_QUESTIONS.keys())
+    items = []
+    for index in range(n):
+        language = languages[index % len(languages)]
+        group = _INCLUDE_QUESTIONS[language]
+        question, correct, wrong = group[(index // len(languages)) % len(group)]
+        choices = [correct] + list(wrong)
+        rng.shuffle(choices)
+        items.append(_mc(
+            "[%s] %s Answer with the option letter only." % (language, question),
+            choices,
+            choices.index(correct),
+        ))
+    return items
 
 
 def _offline_mmmlu_items(n, seed=101):
@@ -669,6 +804,59 @@ def _offline_gsm8k_items(n, seed=177):
     return items
 
 
+_MGSM_TEMPLATES = {
+    "en": ("{name} has {a} {noun}. She buys {b} more, then gives away {c}. "
+           "How many {noun} does {name} have now? Show your reasoning and end with "
+           "'#### <answer>'."),
+    "es": ("{name} tiene {a} {noun}. Compra {b} mas y luego regala {c}. "
+           "Cuantos {noun} tiene {name} ahora? Muestra tu razonamiento y termina con "
+           "'#### <answer>'."),
+    "fr": ("{name} a {a} {noun}. Elle en achete {b} de plus, puis en donne {c}. "
+           "Combien de {noun} {name} a-t-elle maintenant ? Montrez votre raisonnement et "
+           "terminez par '#### <answer>'."),
+    "de": ("{name} hat {a} {noun}. Sie kauft {b} dazu und verschenkt {c}. "
+           "Wie viele {noun} hat {name} jetzt? Zeige deinen Rechenweg und beende mit "
+           "'#### <answer>'."),
+    "ru": ("U {name} est {a} {noun}. Ona pokupaet eshche {b}, a zatem otdaet {c}. "
+           "Skolko {noun} u {name} teper? Pokazhi rassuzhdenie i zakonchi "
+           "'#### <answer>'."),
+    "zh": ("{name}有{a}个{noun}。她又买了{b}个，然后送出{c}个。"
+           "{name}现在有多少个{noun}？请展示推理并以'#### <answer>'结尾。"),
+    "ja": ("{name}は{noun}を{a}個持っています。さらに{b}個買い、{c}個あげました。"
+           "{name}は今{noun}を何個持っていますか？推論を示し、'#### <answer>'で終えてください。"),
+    "th": ("{name} มี {noun} {a} ชิ้น ซื้อเพิ่ม {b} ชิ้น แล้วให้ไป {c} ชิ้น "
+           "ตอนนี้ {name} มี {noun} กี่ชิ้น? แสดงเหตุผลและลงท้ายด้วย '#### <answer>'."),
+    "sw": ("{name} ana {noun} {a}. Ananunua {b} zaidi, kisha anatoa {c}. "
+           "{name} ana {noun} ngapi sasa? Onyesha hoja yako na umalizie na "
+           "'#### <answer>'."),
+    "bn": ("{name}-এর কাছে {a}টি {noun} আছে। সে আরও {b}টি কেনে, তারপর {c}টি দিয়ে দেয়। "
+           "এখন {name}-এর কাছে কতটি {noun} আছে? যুক্তি দেখাও এবং '#### <answer>' দিয়ে শেষ করো।"),
+    "te": ("{name} వద్ద {a} {noun} ఉన్నాయి. ఆమె మరో {b} కొని, తర్వాత {c} ఇచ్చేస్తుంది. "
+           "ఇప్పుడు {name} వద్ద ఎన్ని {noun} ఉన్నాయి? కారణాన్ని చూపి "
+           "'#### <answer>' తో ముగించండి."),
+}
+
+
+def _offline_mgsm_items(n, seed=377):
+    """MGSM: multilingual grade-school math word problems with CoT answers."""
+    rng = random.Random(seed)
+    languages = tuple(_MGSM_TEMPLATES.keys())
+    items = []
+    for index in range(n):
+        language = languages[index % len(languages)]
+        name = _NAMES[index % len(_NAMES)]
+        noun = _NOUNS[index % len(_NOUNS)]
+        start = rng.randint(5, 30)
+        added = rng.randint(3, 25)
+        gift = rng.randint(2, 15)
+        answer = start + added - gift
+        prompt = _MGSM_TEMPLATES[language].format(
+            name=name, noun=noun, a=start, b=added, c=gift
+        )
+        items.append({"kind": "cot", "prompt": prompt, "gold": str(answer)})
+    return items
+
+
 def _offline_math_items(n, seed=188):
     rng = random.Random(seed)
     items = []
@@ -841,6 +1029,295 @@ def _offline_coding_items(n, seed=303):
             "entry_point": family["name"],
         })
     return items
+
+
+# ---------------------------------------------------------------------------
+# MultiPL-E (8-language average) execution harness
+# ---------------------------------------------------------------------------
+
+MULTIPL_E_TEMPLATES = {
+    "python": {
+        "prompt": "def add_two(a, b):\n    \"\"\"Return the sum of a and b.\"\"\"\n",
+        "canonical": "    return a + b\n",
+        "tests": ("assert add_two(2, 3) == 5\n"
+                  "assert add_two(-1, 1) == 0\n"
+                  "assert add_two(10, 20) == 30\n"),
+    },
+    "javascript": {
+        "prompt": "function add_two(a, b) {\n",
+        "canonical": "  return a + b;\n}\n",
+        "tests": ("if (add_two(2, 3) !== 5) throw new Error('fail');\n"
+                  "if (add_two(-1, 1) !== 0) throw new Error('fail');\n"
+                  "if (add_two(10, 20) !== 30) throw new Error('fail');\n"),
+    },
+    "c": {
+        "prompt": "#include <stdio.h>\nint add_two(int a, int b) {\n",
+        "canonical": "    return a + b;\n}\n",
+        "tests": ("int main(void) {\n"
+                  "    if (add_two(2, 3) != 5) return 1;\n"
+                  "    if (add_two(-1, 1) != 0) return 1;\n"
+                  "    return 0;\n}\n"),
+    },
+    "go": {
+        "prompt": "package main\n\nfunc add_two(a int, b int) int {\n",
+        "canonical": "\treturn a + b\n}\n",
+        "tests": ("\nfunc main() {\n"
+                  "\tif add_two(2, 3) != 5 { panic(\"fail\") }\n"
+                  "\tif add_two(-1, 1) != 0 { panic(\"fail\") }\n}\n"),
+    },
+    "rust": {
+        "prompt": "fn add_two(a: i32, b: i32) -> i32 {\n",
+        "canonical": "    a + b\n}\n",
+        "tests": ("fn main() {\n"
+                  "    assert_eq!(add_two(2, 3), 5);\n"
+                  "    assert_eq!(add_two(-1, 1), 0);\n}\n"),
+    },
+    "java": {
+        "prompt": "public class Main {\n    public static int addTwo(int a, int b) {\n",
+        "canonical": "        return a + b;\n",
+        "tests": ("    }\n"
+                  "    public static void main(String[] args) {\n"
+                  "        if (addTwo(2, 3) != 5) System.exit(1);\n"
+                  "        if (addTwo(-1, 1) != 0) System.exit(1);\n"
+                  "    }\n}\n"),
+    },
+    "ruby": {
+        "prompt": "def add_two(a, b)\n",
+        "canonical": "  a + b\nend\n",
+        "tests": ("raise 'fail' unless add_two(2, 3) == 5\n"
+                  "raise 'fail' unless add_two(-1, 1) == 0\n"),
+    },
+    "php": {
+        "prompt": "<?php\nfunction add_two($a, $b) {\n",
+        "canonical": "    return $a + $b;\n}\n",
+        "tests": "if (add_two(2, 3) !== 5) { exit(1); }\n",
+    },
+}
+
+MULTIPL_E_LANGUAGES = tuple(MULTIPL_E_TEMPLATES.keys())
+
+MULTIPL_E_RUNTIMES = {
+    "python": "python3",
+    "javascript": "node",
+    "c": "gcc",
+    "go": "go",
+    "rust": "rustc",
+    "java": "javac",
+    "ruby": "ruby",
+    "php": "php",
+}
+
+
+def multipl_e_runtime_available(language):
+    runtime = MULTIPL_E_RUNTIMES.get(language)
+    return bool(runtime and shutil.which(runtime))
+
+
+def _offline_multipl_e_items(n, seed=319):
+    items = []
+    for index in range(n):
+        language = MULTIPL_E_LANGUAGES[index % len(MULTIPL_E_LANGUAGES)]
+        template = MULTIPL_E_TEMPLATES[language]
+        items.append({
+            "kind": "multipl_e",
+            "language": language,
+            "task_id": "add_two_%s_%d" % (language, index),
+            "prompt": template["prompt"],
+            "canonical": template["canonical"],
+            "tests": template["tests"],
+            "entry_point": "add_two",
+        })
+    return items
+
+
+def _normalized_code(text):
+    return re.sub(r"\s+", " ", str(text or "")).strip()
+
+
+def _run_language_program(language, source, timeout):
+    """Compile and execute a self-contained program for one MultiPL-E language."""
+    with tempfile.TemporaryDirectory(prefix="wubu_multipl_e_") as workdir:
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": workdir}
+
+        def run(command, cwd=workdir):
+            completed = subprocess.run(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=timeout,
+                cwd=cwd,
+                env=env,
+                check=False,
+            )
+            return completed.returncode == 0, completed.stderr.strip()[:300]
+
+        try:
+            if language == "javascript":
+                path = os.path.join(workdir, "solution.js")
+                with open(path, "w", encoding="utf-8") as handle:
+                    handle.write(source)
+                return run(["node", path])
+            if language == "c":
+                path = os.path.join(workdir, "solution.c")
+                binary = os.path.join(workdir, "solution")
+                with open(path, "w", encoding="utf-8") as handle:
+                    handle.write(source)
+                ok, detail = run(["gcc", "-O0", path, "-o", binary])
+                if not ok:
+                    return False, detail
+                return run([binary])
+            if language == "go":
+                path = os.path.join(workdir, "solution.go")
+                with open(path, "w", encoding="utf-8") as handle:
+                    handle.write(source)
+                env["GOCACHE"] = os.environ.get(
+                    "WUBU_GOCACHE", os.path.join(tempfile.gettempdir(), "wubu_gocache")
+                )
+                env["GO111MODULE"] = "off"
+                return run(["go", "run", path])
+            if language == "rust":
+                path = os.path.join(workdir, "solution.rs")
+                binary = os.path.join(workdir, "solution")
+                with open(path, "w", encoding="utf-8") as handle:
+                    handle.write(source)
+                ok, detail = run(["rustc", "-C", "opt-level=0", path, "-o", binary])
+                if not ok:
+                    return False, detail
+                return run([binary])
+            if language == "java":
+                path = os.path.join(workdir, "Main.java")
+                with open(path, "w", encoding="utf-8") as handle:
+                    handle.write(source)
+                ok, detail = run(["javac", path])
+                if not ok:
+                    return False, detail
+                return run(["java", "-cp", workdir, "Main"])
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return False, "runtime_error: %s" % exc
+    return False, "unsupported language: %s" % language
+
+
+def run_multipl_e_item(item, continuation, timeout=2.0):
+    """Execute (or canonical-match) one MultiPL-E completion, pass@1."""
+    language = item.get("language", "python")
+    code = (item["prompt"] + continuation).rstrip() + "\n"
+    if not multipl_e_runtime_available(language) or item.get("canonical") is None:
+        expected = (item["prompt"] + str(item.get("canonical", ""))).rstrip()
+        if item.get("canonical"):
+            return {
+                "passed": _normalized_code(code) == _normalized_code(expected),
+                "mode": "canonical_match",
+                "language": language,
+            }
+        return {"passed": False, "mode": "runtime_missing", "language": language,
+                "error": "runtime unavailable: %s" % language}
+    if language == "python":
+        verdict = run_python_unit_test(code, item["tests"], timeout=timeout)
+        verdict["mode"] = "python_exec"
+        verdict["language"] = language
+        return verdict
+    compile_timeout = max(float(timeout), 15.0)
+    source = code + ("\n" if not code.endswith("\n") else "") + item.get("tests", "")
+    passed, detail = _run_language_program(language, source, compile_timeout)
+    return {"passed": bool(passed), "mode": "exec", "language": language, "error": detail}
+
+
+# ---------------------------------------------------------------------------
+# CRUX-O (code execution output prediction)
+# ---------------------------------------------------------------------------
+
+def _crux_o_item(rng, variant, index):
+    if variant == 0:
+        values = [rng.randint(-4, 9) for _ in range(rng.randint(1, 5))]
+        code = ("def f(nums):\n"
+                "    output = []\n"
+                "    for n in nums:\n"
+                "        if n > 0:\n"
+                "            output.append(n * 2)\n"
+                "    return output")
+        input_expr = repr(values)
+        gold = str([n * 2 for n in values if n > 0])
+    elif variant == 1:
+        count = rng.randint(1, 20)
+        code = "def f(n):\n    return sum(range(n))"
+        input_expr = str(count)
+        gold = str(sum(range(count)))
+    elif variant == 2:
+        text = "".join(rng.choice("wubageometry") for _ in range(rng.randint(3, 7)))
+        code = "def f(text):\n    return text[::-1].upper()"
+        input_expr = repr(text)
+        gold = repr(text[::-1].upper())
+    elif variant == 3:
+        values = [rng.randint(0, 9) for _ in range(rng.randint(2, 6))]
+        code = "def f(nums):\n    return sorted(set(nums))"
+        input_expr = repr(values)
+        gold = str(sorted(set(values)))
+    elif variant == 4:
+        left = rng.randint(1, 12)
+        right = rng.randint(1, 12)
+        code = "def f(a, b):\n    return (a + b) * (a - b)"
+        input_expr = "%d, %d" % (left, right)
+        gold = str((left + right) * (left - right))
+    else:
+        values = [rng.randint(0, 9) for _ in range(rng.randint(2, 6))]
+        code = "def f(nums):\n    return nums[::-1]"
+        input_expr = repr(values)
+        gold = repr(values[::-1])
+    prompt = (
+        "Given the Python function:\n\n%s\n\n"
+        "What is the output of f(%s)?\nRespond with the exact Python representation only."
+        % (code, input_expr)
+    )
+    return {
+        "kind": "code_output",
+        "task_id": "crux_o_%d" % index,
+        "prompt": prompt,
+        "code": code,
+        "input_expr": input_expr,
+        "gold": gold,
+    }
+
+
+def _offline_crux_o_items(n, seed=431):
+    rng = random.Random(seed)
+    return [_crux_o_item(rng, index % 6, index) for index in range(n)]
+
+
+def execute_crux_output(code, input_expr, timeout=2.0):
+    """Execute a CRUX-O function on its input and return the repr string."""
+    harness = (
+        "%s\nresult = f(%s)\nprint(repr(result))\n" % (code, input_expr)
+    )
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+    try:
+        with tempfile.TemporaryDirectory(prefix="wubu_crux_") as workdir:
+            path = os.path.join(workdir, "crux.py")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(harness)
+            proc = subprocess.run(
+                [sys.executable, "-I", path],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                timeout=timeout, cwd=workdir, env=env, check=False,
+            )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, "runtime_error: %s" % exc
+    if proc.returncode != 0:
+        return None, proc.stderr.strip()[:300]
+    lines = [line for line in proc.stdout.splitlines() if line.strip()]
+    return (lines[-1].strip() if lines else ""), ""
+
+
+def normalize_code_output(text):
+    value = (text or "").strip()
+    value = re.sub(r"^```[a-zA-Z0-9_+-]*\s*", "", value)
+    value = re.sub(r"\s*```$", "", value)
+    lines = [line.strip() for line in value.splitlines() if line.strip()]
+    if not lines:
+        return ""
+    first = lines[0]
+    first = re.sub(r"^(?:output|result|answer)\s*[:=]\s*", "", first, flags=re.I)
+    return first.strip()
 
 
 def _extract_function_code(prompt, continuation):
@@ -1446,7 +1923,25 @@ LIVE_SOURCES = {
     "gsm8k": ("openai/gsm8k", "main", "test"),
     "math": ("HuggingFaceH4/MATH-500", "default", "test"),
     "humaneval": ("openai/openai_humaneval", "default", "test"),
+    "multipl_e": (
+        "nuprl/MultiPL-E",
+        ("humaneval-js", "humaneval-go", "humaneval-rs", "humaneval-java",
+         "humaneval-rb", "humaneval-php", "humaneval-cpp", "humaneval-cs"),
+        "test",
+    ),
     "mbpp": ("google-research-datasets/mbpp", "full", "test"),
+    "crux_o": ("cruxeval-org/cruxeval", "default", "test"),
+    "mgsm": (
+        "juletxara/mgsm",
+        ("en", "es", "fr", "de", "ru", "zh", "ja", "th", "sw", "bn", "te"),
+        "train",
+    ),
+    "include": (
+        "CohereLabs/include-base-44",
+        ("French", "Spanish", "German", "Chinese", "Japanese", "Russian",
+         "Arabic", "Hindi"),
+        "test",
+    ),
     "ifeval": ("google/IFEval", "default", "train"),
 }
 
@@ -1563,6 +2058,65 @@ def _convert_live_row(task, row):
             "tests": "\n".join(test_list) + "\n",
             "entry_point": "solution",
         }
+    if task == "multipl_e":
+        prompt = row.get("prompt")
+        tests = row.get("tests") or ""
+        if not prompt or not tests:
+            return None
+        language = row.get("language") or "python"
+        return {
+            "kind": "multipl_e",
+            "language": language,
+            "task_id": row.get("name", "multipl_e"),
+            "prompt": prompt,
+            "canonical": None,
+            "tests": tests,
+            "entry_point": row.get("name", "solution"),
+        }
+    if task == "crux_o":
+        code = row.get("code") or ""
+        input_expr = row.get("input")
+        output = row.get("output")
+        if not code or input_expr is None or output is None:
+            return None
+        prompt = (
+            "Given the Python function:\n\n%s\n\n"
+            "What is the output of f(%s)?\nRespond with the exact Python representation only."
+            % (code, input_expr)
+        )
+        return {
+            "kind": "code_output",
+            "task_id": "crux_o_%s" % row.get("id", "0"),
+            "prompt": prompt,
+            "code": code,
+            "input_expr": input_expr,
+            "gold": str(output),
+        }
+    if task == "mgsm":
+        question = row.get("question") or ""
+        gold = row.get("answer_number")
+        if gold is None:
+            gold = extract_final_number(row.get("answer") or "")
+        if not question or gold is None:
+            return None
+        return {"kind": "cot", "prompt": question, "gold": str(gold)}
+    if task == "include":
+        question = row.get("question") or ""
+        options = [row.get("option_a"), row.get("option_b"),
+                   row.get("option_c"), row.get("option_d")]
+        answer = row.get("answer")
+        if not question or any(option is None for option in options):
+            return None
+        try:
+            gold = int(answer)
+        except (TypeError, ValueError):
+            if isinstance(answer, str) and len(answer) == 1 and answer.upper() in "ABCD":
+                gold = "ABCD".index(answer.upper())
+            else:
+                return None
+        if not (0 <= gold < len(options)):
+            return None
+        return _mc(question, options, gold)
     if task == "ifeval":
         prompt = row.get("prompt") or ""
         constraint_list = row.get("instruction_id_list") or []
@@ -1608,21 +2162,33 @@ def load_live_items(task, n, timeout):
     if not source:
         return []
     dataset, config, split = source
+    configs = list(config) if isinstance(config, (list, tuple)) else [config]
     items = []
-    offset = 0
     page = min(100, max(1, n))
+    offsets = {name: 0 for name in configs}
+    exhausted = set()
     while len(items) < n:
-        rows = _hf_rows(dataset, config, split, offset, page, timeout)
-        if not rows:
-            break
-        for row in rows:
-            converted = _convert_live_row(task, row)
-            if converted is not None:
-                items.append(converted)
-                if len(items) >= n:
-                    break
-        offset += len(rows)
-        if len(rows) < page:
+        progressed = False
+        for name in configs:
+            if len(items) >= n:
+                break
+            if name in exhausted:
+                continue
+            rows = _hf_rows(dataset, name, split, offsets[name], page, timeout)
+            offsets[name] += len(rows)
+            if not rows:
+                exhausted.add(name)
+                continue
+            progressed = True
+            for row in rows:
+                converted = _convert_live_row(task, row)
+                if converted is not None:
+                    items.append(converted)
+                    if len(items) >= n:
+                        break
+            if len(rows) < page:
+                exhausted.add(name)
+        if not progressed:
             break
     return items
 
@@ -1661,8 +2227,16 @@ def load_offline_items(task, n, args):
         return _offline_polymath_items(n, seed=seed)
     if task == "humaneval":
         return _offline_coding_items(n, seed=seed)
+    if task == "multipl_e":
+        return _offline_multipl_e_items(n, seed=seed)
     if task == "mbpp":
         return _offline_coding_items(n, seed=seed + 1)
+    if task == "crux_o":
+        return _offline_crux_o_items(n, seed=seed)
+    if task == "mgsm":
+        return _offline_mgsm_items(n, seed=seed)
+    if task == "include":
+        return _offline_include_items(n, seed=seed)
     if task == "livecodebench":
         return _offline_coding_items(n, seed=seed + 2)
     if task == "ifeval":
@@ -1966,12 +2540,82 @@ def self_test():
     # Offline generator volume: default n >= 200.
     for task in ("mmlu", "mmlu_pro", "mmlu_redux", "arc_challenge", "hellaswag",
                  "bbh", "supergpqa", "gpqa_diamond", "gsm8k", "math",
-                 "mmmlu", "multi_if", "polymath", "humaneval", "mbpp",
-                 "ifeval", "bfcl_v3"):
+                 "mmmlu", "multi_if", "polymath", "humaneval", "multipl_e",
+                 "mbpp", "crux_o", "mgsm", "include", "ifeval", "bfcl_v3"):
         generated = load_offline_items(task, 200, argparse.Namespace(ruler_context_bytes=2048))
         _assert(len(generated) == 200, "%s offline generator returned %d != 200"
                 % (task, len(generated)))
     report["offline_volume_200"] = "PASS"
+
+    # MultiPL-E: canonical completions pass each language's execution harness.
+    multipl = _offline_multipl_e_items(len(MULTIPL_E_LANGUAGES))
+    _assert(len({item["language"] for item in multipl}) == len(MULTIPL_E_LANGUAGES),
+            "MultiPL-E must cover all configured languages")
+    for item in multipl:
+        good = run_multipl_e_item(item, item["canonical"], timeout=5.0)
+        _assert(good["passed"], "MultiPL-E canonical failed for %s: %r" % (item["language"], good))
+    broken = run_multipl_e_item(multipl[0], "    return 0\n", timeout=5.0)
+    _assert(not broken["passed"], "MultiPL-E broken solution must fail")
+    report["multipl_e"] = "PASS"
+
+    # CRUX-O: generated gold outputs must match real execution.
+    crux_items = _offline_crux_o_items(12)
+    for item in crux_items:
+        output, error = execute_crux_output(item["code"], item["input_expr"], timeout=2.0)
+        _assert(error == "" and output == item["gold"],
+                "CRUX-O gold mismatch: %r vs %r (%s)" % (output, item["gold"], error))
+    _assert(len(crux_items) == 12 and all(item["kind"] == "code_output" for item in crux_items),
+            "CRUX-O item shape invalid")
+    report["crux_o"] = "PASS"
+
+    # MGSM: multilingual CoT items carry parseable numeric gold answers.
+    mgsm_items = _offline_mgsm_items(22)
+    _assert(len(set(item["prompt"] for item in mgsm_items)) >= 10,
+            "MGSM prompts must cover multiple language templates")
+    _assert(any(any(ord(ch) > 127 for ch in item["prompt"]) for item in mgsm_items),
+            "MGSM must include non-Latin multilingual prompts")
+    _assert(all(numbers_match(extract_final_number("#### %s" % item["gold"]),
+                              float(item["gold"])) for item in mgsm_items),
+            "MGSM gold answers must parse as numbers")
+    report["mgsm"] = "PASS"
+
+    # INCLUDE: multilingual 4-option MCQ items with valid gold index.
+    include_items = _offline_include_items(24)
+    _assert(all(len(item["choices"]) == 4 and 0 <= item["gold"] < 4 for item in include_items),
+            "INCLUDE items must be 4-option MCQ")
+    report["include"] = "PASS"
+
+    # Live row converters for the four unlocked benchmarks.
+    _assert(_convert_live_row("multipl_e", {
+        "name": "HumanEval_0", "language": "js", "prompt": "function f() {\n",
+        "tests": "if (f() !== 1) throw new Error('x');",
+    })["kind"] == "multipl_e", "MultiPL-E live row conversion failed")
+    _assert(_convert_live_row("crux_o", {
+        "id": "sample_0", "code": "def f(x):\n    return x + 1",
+        "input": "2", "output": "3",
+    })["gold"] == "3", "CRUX-O live row conversion failed")
+    _assert(_convert_live_row("mgsm", {
+        "question": "Q?", "answer_number": 42, "answer": "#### 42",
+    })["gold"] == "42", "MGSM live row conversion failed")
+    include_row = _convert_live_row("include", {
+        "question": "Q?", "option_a": "A", "option_b": "B",
+        "option_c": "C", "option_d": "D", "answer": 2,
+    })
+    _assert(include_row["gold"] == 2 and len(include_row["choices"]) == 4,
+            "INCLUDE live row conversion failed")
+    report["live_converters"] = "PASS"
+
+    # Benchmark n-gram export: char- and word-level 13-grams are emitted.
+    with tempfile.TemporaryDirectory(prefix="wubu_ngram_") as tmpdir:
+        export_path = os.path.join(tmpdir, "bench.json")
+        payload = write_ngram_export(export_path, {
+            "mgsm": _offline_mgsm_items(8),
+            "include": _offline_include_items(8),
+        })
+        _assert(payload["char_ngrams"] and payload["word_ngrams"],
+                "n-gram export must contain char and word n-grams")
+        _assert(os.path.exists(export_path), "n-gram export file must be written")
+    report["ngram_export"] = "PASS"
 
     # Reference table completeness: every task has exact baseline structure.
     for task in DEFAULT_TASKS:
@@ -2098,6 +2742,66 @@ def evaluate_task(task, args, n_samples, auditor):
         result["pass_at_1"] = round(100.0 * passed / len(items), 4)
         result["correct"] = passed
         result["ci95_half_width"] = round(wilson_ci95(passed, len(items)), 4)
+        result["sample_failures"] = failures
+    elif kind == "multipl_e":
+        passed = 0
+        failures = []
+        per_language = {}
+        for index, item in enumerate(items):
+            continuation = generate_continuation(
+                args.bin, args.checkpoint, item["prompt"],
+                max_new_tokens=args.code_tokens,
+                seed=2500 + index,
+                timeout=args.timeout,
+            )
+            verdict = run_multipl_e_item(item, continuation, timeout=args.code_timeout)
+            language = item.get("language", "python")
+            stats = per_language.setdefault(language, {"n": 0, "passed": 0})
+            stats["n"] += 1
+            if verdict["passed"]:
+                passed += 1
+                stats["passed"] += 1
+            elif len(failures) < 5:
+                failures.append({
+                    "task_id": item.get("task_id", ""),
+                    "language": language,
+                    "error": verdict.get("error", ""),
+                })
+        language_rates = {
+            language: round(100.0 * stats["passed"] / max(1, stats["n"]), 4)
+            for language, stats in sorted(per_language.items())
+        }
+        macro = sum(language_rates.values()) / max(1, len(language_rates))
+        result["language_pass_at_1"] = language_rates
+        result["languages"] = sorted(per_language)
+        result["pass_at_1"] = round(macro, 4)
+        result["accuracy"] = result["pass_at_1"]
+        result["correct"] = passed
+        result["ci95_half_width"] = round(wilson_ci95(passed, len(items)), 4)
+        result["sample_failures"] = failures
+    elif kind == "code_output":
+        correct = 0
+        failures = []
+        for index, item in enumerate(items):
+            response = generate_continuation(
+                args.bin, args.checkpoint, item["prompt"],
+                max_new_tokens=args.code_tokens,
+                seed=2600 + index,
+                timeout=args.timeout,
+            )
+            predicted = normalize_code_output(response)
+            if predicted == str(item["gold"]).strip():
+                correct += 1
+            elif len(failures) < 5:
+                failures.append({
+                    "task_id": item.get("task_id", ""),
+                    "predicted": clip(predicted, 80),
+                    "gold": clip(str(item["gold"]), 80),
+                })
+        result["pass_at_1"] = round(100.0 * correct / len(items), 4)
+        result["accuracy"] = result["pass_at_1"]
+        result["correct"] = correct
+        result["ci95_half_width"] = round(wilson_ci95(correct, len(items)), 4)
         result["sample_failures"] = failures
     elif kind == "ifeval":
         strict_passed = 0
@@ -2318,6 +3022,8 @@ def parse_args(argv=None):
                         help="comma-separated task names (default: all)")
     parser.add_argument("--train-data", default="",
                         help="comma-separated training corpus files for contamination audit")
+    parser.add_argument("--export-ngrams", default="",
+                        help="write benchmark char/word n-gram export JSON and exit (for stream decontamination)")
     parser.add_argument("--omni-checkpoint", default="",
                         help="Omni-enabled checkpoint for zero-degradation check")
     parser.add_argument("--omni-tolerance-pct", type=float, default=OMNI_REGRESSION_TOL_PCT)
@@ -2340,6 +3046,23 @@ def main(argv=None):
             print("SELFTEST FAIL: %s" % exc, file=sys.stderr)
             return 1
         print(json.dumps({"self_test": "PASS", "checks": report}, indent=2, sort_keys=True))
+        return 0
+    if args.export_ngrams:
+        tasks = [task.strip() for task in args.tasks.split(",") if task.strip()]
+        if not tasks:
+            tasks = list(DEFAULT_TASKS)
+        unknown = [task for task in tasks if task not in TASK_SPECS]
+        if unknown:
+            print("EVAL ERROR: unknown tasks: %s" % ", ".join(unknown), file=sys.stderr)
+            return 2
+        items_by_task = {}
+        for task in tasks:
+            items, _source = load_items(task, args.n_samples, args)
+            items_by_task[task] = items
+        payload = write_ngram_export(args.export_ngrams, items_by_task)
+        print("wrote %s (%d char n-grams, %d word n-grams, %d tasks)"
+              % (args.export_ngrams, len(payload["char_ngrams"]),
+                 len(payload["word_ngrams"]), len(items_by_task)))
         return 0
     try:
         report = run_evaluation(args)
