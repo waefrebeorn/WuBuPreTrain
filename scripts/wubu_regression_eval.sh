@@ -72,7 +72,7 @@ Z95 = 1.959963984540054
 # Every runner threshold is config here: no literal threshold in the gate bodies.
 CONFIG_SPEC = {
     "workers":                 {"default": 4,      "type": "int",   "min": 1,     "max": 64},
-    "gate_budget_s":           {"default": 300.0,  "type": "float", "min": 1.0,   "max": 3600.0},
+    "gate_budget_s":           {"default": 900.0,  "type": "float", "min": 1.0,   "max": 3600.0},
     "total_budget_s":          {"default": 1200.0, "type": "float", "min": 10.0,  "max": 7200.0},
     "bn2_max":                 {"default": 0.80,   "type": "float", "min": 1e-6,  "max": 0.999999},
     "bpc_drop_min":            {"default": 0.15,   "type": "float", "min": 0.0,   "max": 100.0},
@@ -2114,12 +2114,42 @@ PYEOF
 
 gate_T() {
   gate_begin T local
-  local log="${GATE_TMP}/t.out"
+  local dir="${GATE_TMP}/t"
+  local log="${dir}/orchestrator.log"
+  local build_log="${dir}/gpu_backend_build.log"
+  local parity_log="${dir}/gpu_backend_parity.log"
+  local orch_log="${dir}/gpu_orchestrator.log"
+  mkdir -p "$dir"
+  local ok=1
+  local detail=""
   if python3 scripts/wubu_gap_orchestrator.py --self-test >"$log" 2>&1; then
-    gate_pass "Gate T: WuBu Gap Orchestrator self-test passed (verified closures, zero false closures, disjoint wave locks)"
+    if (
+      flock 8
+      make -j"$NPROC" test_wubu_gpu_backend
+    ) 8>"$TEST_GATE_LOCK" >"$build_log" 2>&1; then
+      if ./test_wubu_gpu_backend >"$parity_log" 2>&1 && \
+         grep -q "test_wubu_gpu_backend: ALL PASS" "$parity_log"; then
+        if ! python3 tests/test_wubu_gpu_orchestrator.py >"$orch_log" 2>&1; then
+          ok=0
+          detail="AetherHub GPU orchestrator unit tests failed"
+        fi
+      else
+        ok=0
+        detail="GPU backend CPU-fallback parity suite failed"
+      fi
+    else
+      ok=0
+      detail="test_wubu_gpu_backend build failed"
+    fi
   else
-    cat "$log" >&2
-    gate_fail T "Gate T: WuBu Gap Orchestrator self-test failed" E_ORCH
+    ok=0
+    detail="WuBu Gap Orchestrator self-test failed"
+  fi
+  if [ "$ok" -eq 1 ]; then
+    gate_pass "Gate T: WuBu Gap Orchestrator self-test + GPU backend CPU-fallback parity + AetherHub GPU orchestrator unit tests passed"
+  else
+    tail -n 30 "$log" "$build_log" "$parity_log" "$orch_log" >&2 2>/dev/null || true
+    gate_fail T "Gate T: $detail" E_ORCH
   fi
 }
 
@@ -2144,8 +2174,8 @@ gate_U() {
 # ---- Scheduler ---------------------------------------------------------------
 
 declare -A GATE_DEPS=(
-  [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="" [H]="" [M]=""
-  [N]="" [N0]="" [O]="E" [P]="E F1" [Q]="E" [R]="E" [T]="" [U]=""
+  [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [H]="" [M]=""
+  [N]="F2" [N0]="" [O]="E" [P]="E F1" [Q]="E" [R]="E" [T]="N" [U]=""
   [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O"
 )
 
