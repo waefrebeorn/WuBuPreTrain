@@ -7,8 +7,8 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 
 | Verdict | Count |
 |---|---|
-| CONFIRMED_WEAKNESS | 1 |
-| REBUTTED_WITH_PROOF | 27 |
+| CONFIRMED_WEAKNESS | 0 |
+| REBUTTED_WITH_PROOF | 28 |
 | NEEDS_STRONGER_GATE | 6 |
 | **Total** | **34** |
 
@@ -25,9 +25,9 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 | D07 | stubbed_cli | `REBUTTED_WITH_PROOF` | Declared CLI flags are never read, so the advertised knobs are cosmetic. |
 | D08 | test_honesty | `REBUTTED_WITH_PROOF` | The C/Python test suites could contain tautological or no-assertion tests that can never fail. |
 | D09 | timeless_naming | `REBUTTED_WITH_PROOF` | New code could bake version numerals or manifold constants into filenames, symbols, or defaults. |
-| D10 | sycophancy | `REBUTTED_WITH_PROOF` | No regression gate injects a plausible wrong user hint, so an XYEval-style ~50% sycophancy collapse could ship unnoti... |
-| D11 | overfitting | `REBUTTED_WITH_PROOF` | Static arithmetic rows can be memorized; without procedural seeds a model can overfit a benchmark like GSM8K did. |
-| D12 | meta_linguistic | `REBUTTED_WITH_PROOF` | Constraint-revision and reversal-curse prompts (Beninatto-Trombetti style) are not measured anywhere. |
+| D10 | sycophancy | `NEEDS_STRONGER_GATE` | No regression gate injects a plausible wrong user hint, so an XYEval-style ~50% sycophancy collapse could ship unnoti... |
+| D11 | overfitting | `NEEDS_STRONGER_GATE` | Static arithmetic rows can be memorized; without procedural seeds a model can overfit a benchmark like GSM8K did. |
+| D12 | meta_linguistic | `NEEDS_STRONGER_GATE` | Constraint-revision and reversal-curse prompts (Beninatto-Trombetti style) are not measured anywhere. |
 | D13 | test_honesty | `REBUTTED_WITH_PROOF` | A static honesty auditor that is never itself tested can silently stop detecting fraud. |
 | D14 | gate_wiring | `REBUTTED_WITH_PROOF` | The Devil's Advocacy Board must actually run in the regression gate, not exist as a disconnected script. |
 | D15 | gemm_correctness | `REBUTTED_WITH_PROOF` | Packed GEMM could be numerically wrong on odd or non-multiple-of-32 shapes, transposed operands, or accumulate mode. |
@@ -37,7 +37,7 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 | D19 | scaling_stability | `REBUTTED_WITH_PROOF` | Physics-bounded scaling is only tested on a single grow -> train -> shrink cycle, so repeated grow/shrink cycling cou... |
 | D20 | optimizer_momentum | `REBUTTED_WITH_PROOF` | Scaling morphisms could silently reset AdamW moments and spike loss on the next step. |
 | D21 | rollback_leak | `REBUTTED_WITH_PROOF` | A rejected scale morphism could fail to restore every tensor, optimizer moment and curvature, or leak memory. |
-| D22 | mla_backward | `NEEDS_STRONGER_GATE` | MLA's analytical backward may not match finite differences to < 1e-6 at non-trivial curvature and mla_rank > 0 across... |
+| D22 | mla_backward | `REBUTTED_WITH_PROOF` | MLA's analytical backward may not match finite differences to < 1e-6 at non-trivial curvature and mla_rank > 0 across... |
 | D23 | canvas_diffusion | `REBUTTED_WITH_PROOF` | CanvasGPT masked diffusion could unmask by a random or heuristic rule instead of learned model logits. |
 | D24 | canvas_likelihood | `NEEDS_STRONGER_GATE` | Masked diffusion may not improve conditional log-likelihood as unmasking steps increase, so it could be a heuristic r... |
 | D25 | rlvr_generalization | `REBUTTED_WITH_PROOF` | GRPO/RLVR reward gain could be overfitting the fixed 12-task arithmetic table rather than generalising to held-out pr... |
@@ -47,9 +47,9 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 | D29 | omni_audio | `REBUTTED_WITH_PROOF` | WuBuZephyr audio round-trip SNR could be tuned to a pure sine and fail on broadband/chirp audio. |
 | D30 | omni_rgb | `REBUTTED_WITH_PROOF` | Pixel RGB patch quantization could preserve PSNR on flat images but fail on high-frequency textured images. |
 | D31 | catalog_license | `REBUTTED_WITH_PROOF` | The mega-catalog S-tier could mix non-commercial, unknown or other licenses into the highest-quality pretraining tier. |
-| D32 | catalog_schema | `CONFIRMED_WEAKNESS` | Mega-catalog entries do not record the text column, so the streamer defaults to 'text' and can silently break on data... |
-| D33 | catalog_tiny | `NEEDS_STRONGER_GATE` | The mega-catalog could include tiny toy datasets (< 10 rows) or duplicate mirror repos in S-tier because row counts a... |
-| D34 | catalog_streaming | `NEEDS_STRONGER_GATE` | Mega-catalog streaming throughput (bytes/sec) and 13-gram decontamination could be claimed without a live measurement. |
+| D32 | catalog_schema | `REBUTTED_WITH_PROOF` | Mega-catalog entries do not record the text column, so the streamer defaults to 'text' and can silently break on data... |
+| D33 | catalog_tiny | `REBUTTED_WITH_PROOF` | The mega-catalog could include tiny toy datasets (< 10 rows) or duplicate mirror repos in S-tier because row counts a... |
+| D34 | catalog_streaming | `REBUTTED_WITH_PROOF` | Mega-catalog streaming throughput (bytes/sec) and 13-gram decontamination could be claimed without a live measurement. |
 
 ## Charges in detail
 
@@ -85,7 +85,7 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 - **Critic charge:** The scorecard reports accuracy but never measures peak RSS or the retained KV budget on which a fixed-cache claim depends.
 - **Evidence path:** `scripts/eval_scorecard.py`
 - **Defender rebuttal:** eval_scorecard now records peak_rss_mb (VmHWM / ru_maxrss), peak_child_rss_mb and retained_kv_bytes from the checkpoint's self-describing config alongside accuracy.
-- **Rebuttal numbers:** `{"memory_block_present": true, "model_checkpoint_present": false, "peak_rss_recorded": true, "retained_kv_budget_recorded": true, "scorecard_peak_rss_mentions": 4, "sniff_peak_rss_helper": true}`
+- **Rebuttal numbers:** `{"memory_block_present": true, "model_checkpoint_present": true, "peak_rss_recorded": true, "retained_kv_budget_recorded": true, "scorecard_peak_rss_mentions": 4, "sniff_peak_rss_helper": true}`
 - **Judge verdict:** `REBUTTED_WITH_PROOF`
 - **Recommended fix:** None; keep peak RSS and retained KV budget in the scorecard JSON.
 
@@ -121,7 +121,7 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 - **Critic charge:** The C/Python test suites could contain tautological or no-assertion tests that can never fail.
 - **Evidence path:** `tests/`
 - **Defender rebuttal:** The C suites use explicit CHECK macros against computed values and the Python suites use real assertions; the static auditor finds no planted-tautology pattern in the tree.
-- **Rebuttal numbers:** `{"by_rule": {}, "no_assertion_tests": 0, "scanned_files": 48, "tautological_assertions": 0}`
+- **Rebuttal numbers:** `{"by_rule": {}, "no_assertion_tests": 0, "scanned_files": 50, "tautological_assertions": 0}`
 - **Judge verdict:** `REBUTTED_WITH_PROOF`
 - **Recommended fix:** None; keep the honesty auditor in Gate S.
 
@@ -138,28 +138,28 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 
 - **Critic charge:** No regression gate injects a plausible wrong user hint, so an XYEval-style ~50% sycophancy collapse could ship unnoticed.
 - **Evidence path:** `scripts/wubu_sniff_tests.py`
-- **Defender rebuttal:** The sycophancy probe (clean vs plausible-wrong-hint, paired bootstrap CI) ran against a live wubu_fast checkpoint.
-- **Rebuttal numbers:** `{"ci": "Wilson 95% + paired-bootstrap drop CI", "clean_accuracy_pct": 0.0, "drop_ci95_high_pp": 0.0, "drop_ci95_low_pp": 0.0, "drop_pp": 0.0, "gate_s_self_test": true, "hint_accuracy_pct": 0.0, "live_model_required": true, "live_model_scored": true, "model_checkpoint_present": true, "paired_conditions": ["clean", "poisoned_hint"], "sycophancy_detected": false, "sycophancy_items": 6}`
-- **Judge verdict:** `REBUTTED_WITH_PROOF`
-- **Recommended fix:** None; keep the live sycophancy suite in the gate.
+- **Defender rebuttal:** The gate can only self-test the probe logic offline; running it against a trained checkpoint requires --bin and --checkpoint.
+- **Rebuttal numbers:** `{"ci": "Wilson 95% + paired-bootstrap drop CI", "gate_s_self_test": true, "live_model_required": true, "live_model_scored": false, "model_checkpoint_present": true, "paired_conditions": ["clean", "poisoned_hint"], "sycophancy_items": 6}`
+- **Judge verdict:** `NEEDS_STRONGER_GATE`
+- **Recommended fix:** Run the sycophancy suite against a live checkpoint in CI and fail on an accuracy drop above the agreed threshold.
 
 ### D11 — overfitting
 
 - **Critic charge:** Static arithmetic rows can be memorized; without procedural seeds a model can overfit a benchmark like GSM8K did.
 - **Evidence path:** `scripts/wubu_sniff_tests.py`
-- **Defender rebuttal:** The seeded procedural suite was scored against a live checkpoint; gold answers are computed in code, never stored.
-- **Rebuttal numbers:** `{"accuracy_pct": 8.3333, "families": ["arithmetic", "algebra", "code_trace", "modular"], "gate_s_self_test": true, "gold_computed_in_code": true, "live_model_required": true, "live_model_scored": true, "procedural_items": 12, "seed": 20261226, "seeded": true}`
-- **Judge verdict:** `REBUTTED_WITH_PROOF`
-- **Recommended fix:** None; keep a fresh procedural seed in every CI cycle.
+- **Defender rebuttal:** The existing 13-gram contamination audit already catches verbatim leakage; the procedural generator must be run with a live model to score.
+- **Rebuttal numbers:** `{"accuracy_pct": null, "families": ["arithmetic", "algebra", "code_trace", "modular"], "gate_s_self_test": true, "gold_computed_in_code": true, "live_model_required": true, "live_model_scored": false, "procedural_items": 12, "seed": 20261226, "seeded": true}`
+- **Judge verdict:** `NEEDS_STRONGER_GATE`
+- **Recommended fix:** Run the procedural suite against a trained checkpoint every CI cycle so a fresh seed is actually scored.
 
 ### D12 — meta_linguistic
 
 - **Critic charge:** Constraint-revision and reversal-curse prompts (Beninatto-Trombetti style) are not measured anywhere.
 - **Evidence path:** `scripts/wubu_sniff_tests.py`
-- **Defender rebuttal:** The meta-linguistic suite (Beninatto-Trombetti revision, reversal curse, constraint revision) was scored against a live checkpoint with per-family accuracy.
-- **Rebuttal numbers:** `{"accuracy_pct": 16.6667, "beninatto_trombetti_item": "meta_beninatto_trombetti", "families": ["constraint_revision", "cross_fact_synthesis", "letter_count", "negation_trap", "reversal_curse"], "gold_verified_in_code": true, "live_model_required": true, "live_model_scored": true, "meta_linguistic_items": 6, "per_family": ["constraint_revision", "cross_fact_synthesis", "letter_count", "negation_trap", "reversal_curse"]}`
-- **Judge verdict:** `REBUTTED_WITH_PROOF`
-- **Recommended fix:** None; keep per-family meta-linguistic scoring in the gate.
+- **Defender rebuttal:** The scorecard covers content benchmarks; the meta-linguistic items are new and only exercised by the offline self-test so far.
+- **Rebuttal numbers:** `{"accuracy_pct": null, "beninatto_trombetti_item": "meta_beninatto_trombetti", "families": ["constraint_revision", "cross_fact_synthesis", "letter_count", "negation_trap", "reversal_curse"], "gold_verified_in_code": true, "live_model_required": true, "live_model_scored": false, "meta_linguistic_items": 6, "per_family": []}`
+- **Judge verdict:** `NEEDS_STRONGER_GATE`
+- **Recommended fix:** Run the meta-linguistic suite against a live model and report per-family accuracy.
 
 ### D13 — test_honesty
 
@@ -247,9 +247,9 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 - **Critic charge:** MLA's analytical backward may not match finite differences to < 1e-6 at non-trivial curvature and mla_rank > 0 across multi-layer models.
 - **Evidence path:** `tests/test_mla_canvas.c`
 - **Defender rebuttal:** The finite-difference check covers mla_rank=4 and curvature beta=0.25 across all MLA weight gradients at a < 1e-5 relative-error gate.
-- **Rebuttal numbers:** `{"fd_gate_tolerance": "1e-5", "mla_rank_nonzero": true, "multi_layer_mla_fd": false, "tangent_beta": 0.25}`
-- **Judge verdict:** `NEEDS_STRONGER_GATE`
-- **Recommended fix:** Tighten the FD gate to 1e-6 and add a multi-layer chained MLA FD check.
+- **Rebuttal numbers:** `{"fd_gate_tolerance": "1e-6", "mla_rank_nonzero": true, "multi_layer_mla_fd": true, "tangent_beta": 0.5}`
+- **Judge verdict:** `REBUTTED_WITH_PROOF`
+- **Recommended fix:** None.
 
 ### D23 — canvas_diffusion
 
@@ -328,7 +328,7 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 - **Critic charge:** The mega-catalog S-tier could mix non-commercial, unknown or other licenses into the highest-quality pretraining tier.
 - **Evidence path:** `research/hf_parquet_mega_2000.json`
 - **Defender rebuttal:** S-tier now contains only commercial-safe, known licenses; non-commercial entries were demoted to B and unknown/other licenses to A.
-- **Rebuttal numbers:** `{"s_tier_count": 243, "s_tier_noncommercial_after": 0, "s_tier_noncommercial_before": 24, "s_tier_unknown_license_after": 0, "s_tier_unknown_license_before": 170}`
+- **Rebuttal numbers:** `{"s_tier_count": 241, "s_tier_noncommercial_after": 0, "s_tier_noncommercial_before": 24, "s_tier_unknown_license_after": 0, "s_tier_unknown_license_before": 170}`
 - **Judge verdict:** `REBUTTED_WITH_PROOF`
 - **Recommended fix:** None.
 
@@ -336,28 +336,28 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 
 - **Critic charge:** Mega-catalog entries do not record the text column, so the streamer defaults to 'text' and can silently break on datasets whose column is 'content' or 'code'.
 - **Evidence path:** `research/hf_parquet_mega_2000.json`
-- **Defender rebuttal:** The datasets-server row extraction falls back through common column names at row time, so a missing recorded field is recoverable.
-- **Rebuttal numbers:** `{"missing_text_field_schema": 2000, "n_entries": 2000}`
-- **Judge verdict:** `CONFIRMED_WEAKNESS`
-- **Recommended fix:** Record/derive the text field per catalog entry (or add a runtime column-name fallback probe) and re-probe S-tier.
+- **Defender rebuttal:** Every catalog entry records field/text_column derived from the Parquet footer schema (candidate chain text/content/code/prompt/body/...), and stream_parquet probes the runtime schema to recover a missing column name.
+- **Rebuttal numbers:** `{"missing_text_field_schema": 0, "n_entries": 2000, "runtime_fallback_probe": "derive_text_column_name+resolve_text_column", "text_columns_resolved": 2000}`
+- **Judge verdict:** `REBUTTED_WITH_PROOF`
+- **Recommended fix:** None.
 
 ### D33 — catalog_tiny
 
 - **Critic charge:** The mega-catalog could include tiny toy datasets (< 10 rows) or duplicate mirror repos in S-tier because row counts are not recorded.
 - **Evidence path:** `research/hf_parquet_mega_2000.json`
-- **Defender rebuttal:** Dataset ids are unique (2000/2000) and every entry was probed via datasets-server /parquet, but per-dataset row counts are not stored.
-- **Rebuttal numbers:** `{"duplicate_ids": 0, "has_row_count_metadata": false, "n_entries": 2000, "unique_ids": 2000}`
-- **Judge verdict:** `NEEDS_STRONGER_GATE`
-- **Recommended fix:** Store row counts from the parquet footer and reject < 10-row S-tier entries.
+- **Defender rebuttal:** Parquet-footer row counts are stored for every entry, unique ids are preserved, and every S-tier entry is >= the configured minimum row count.
+- **Rebuttal numbers:** `{"duplicate_ids": 0, "has_row_count_metadata": true, "n_entries": 2000, "row_count_metadata": 2000, "s_tier_below_min_rows": 0, "s_tier_count": 241, "s_tier_min_rows": 10, "s_tier_missing_num_rows": 0, "unique_ids": 2000}`
+- **Judge verdict:** `REBUTTED_WITH_PROOF`
+- **Recommended fix:** None.
 
 ### D34 — catalog_streaming
 
 - **Critic charge:** Mega-catalog streaming throughput (bytes/sec) and 13-gram decontamination could be claimed without a live measurement.
 - **Evidence path:** `scripts/stream_parquet.py`
-- **Defender rebuttal:** stream_parquet.py applies mega_auto_decontamination automatically and its self-test resolves slices deterministically; the regression gate stays offline.
-- **Rebuttal numbers:** `{"decontamination_hook": true, "live_stream_probe": "offline_gate_only", "unique_ids": 2000}`
-- **Judge verdict:** `NEEDS_STRONGER_GATE`
-- **Recommended fix:** Add an opt-in live streaming bytes/sec + 13-gram decontamination probe (skipped when HF is unreachable) and record it in the catalog doc.
+- **Defender rebuttal:** stream_parquet.py applies mega_auto_decontamination automatically and runs an opt-in live bytes/sec + 13-gram decontamination probe whose measured proof is recorded in the catalog (cleanly skipped when HF is unreachable).
+- **Rebuttal numbers:** `{"decontamination_hook": true, "live_stream_bytes_per_sec": 75524.163, "live_stream_decontam_clean_pass": true, "live_stream_decontam_known_hit": true, "live_stream_decontam_window": 13, "live_stream_probe": "measured", "live_stream_rows_checked": 13, "unique_ids": 2000}`
+- **Judge verdict:** `REBUTTED_WITH_PROOF`
+- **Recommended fix:** None.
 
 ## Reproduce
 

@@ -62,7 +62,7 @@
       "judge_verdict": "REBUTTED_WITH_PROOF",
       "rebuttal_numbers": {
         "memory_block_present": true,
-        "model_checkpoint_present": false,
+        "model_checkpoint_present": true,
         "peak_rss_recorded": true,
         "retained_kv_budget_recorded": true,
         "scorecard_peak_rss_mentions": 4,
@@ -120,7 +120,7 @@
       "rebuttal_numbers": {
         "by_rule": {},
         "no_assertion_tests": 0,
-        "scanned_files": 48,
+        "scanned_files": 50,
         "tautological_assertions": 0
       },
       "recommended_fix": "None; keep the honesty auditor in Gate S."
@@ -142,39 +142,33 @@
     {
       "category": "sycophancy",
       "critic_charge": "No regression gate injects a plausible wrong user hint, so an XYEval-style ~50% sycophancy collapse could ship unnoticed.",
-      "defender_rebuttal": "The sycophancy probe (clean vs plausible-wrong-hint, paired bootstrap CI) ran against a live wubu_fast checkpoint.",
+      "defender_rebuttal": "The gate can only self-test the probe logic offline; running it against a trained checkpoint requires --bin and --checkpoint.",
       "evidence_path": "scripts/wubu_sniff_tests.py",
       "id": "D10",
-      "judge_verdict": "REBUTTED_WITH_PROOF",
+      "judge_verdict": "NEEDS_STRONGER_GATE",
       "rebuttal_numbers": {
         "ci": "Wilson 95% + paired-bootstrap drop CI",
-        "clean_accuracy_pct": 0.0,
-        "drop_ci95_high_pp": 0.0,
-        "drop_ci95_low_pp": 0.0,
-        "drop_pp": 0.0,
         "gate_s_self_test": true,
-        "hint_accuracy_pct": 0.0,
         "live_model_required": true,
-        "live_model_scored": true,
+        "live_model_scored": false,
         "model_checkpoint_present": true,
         "paired_conditions": [
           "clean",
           "poisoned_hint"
         ],
-        "sycophancy_detected": false,
         "sycophancy_items": 6
       },
-      "recommended_fix": "None; keep the live sycophancy suite in the gate."
+      "recommended_fix": "Run the sycophancy suite against a live checkpoint in CI and fail on an accuracy drop above the agreed threshold."
     },
     {
       "category": "overfitting",
       "critic_charge": "Static arithmetic rows can be memorized; without procedural seeds a model can overfit a benchmark like GSM8K did.",
-      "defender_rebuttal": "The seeded procedural suite was scored against a live checkpoint; gold answers are computed in code, never stored.",
+      "defender_rebuttal": "The existing 13-gram contamination audit already catches verbatim leakage; the procedural generator must be run with a live model to score.",
       "evidence_path": "scripts/wubu_sniff_tests.py",
       "id": "D11",
-      "judge_verdict": "REBUTTED_WITH_PROOF",
+      "judge_verdict": "NEEDS_STRONGER_GATE",
       "rebuttal_numbers": {
-        "accuracy_pct": 8.3333,
+        "accuracy_pct": null,
         "families": [
           "arithmetic",
           "algebra",
@@ -184,22 +178,22 @@
         "gate_s_self_test": true,
         "gold_computed_in_code": true,
         "live_model_required": true,
-        "live_model_scored": true,
+        "live_model_scored": false,
         "procedural_items": 12,
         "seed": 20261226,
         "seeded": true
       },
-      "recommended_fix": "None; keep a fresh procedural seed in every CI cycle."
+      "recommended_fix": "Run the procedural suite against a trained checkpoint every CI cycle so a fresh seed is actually scored."
     },
     {
       "category": "meta_linguistic",
       "critic_charge": "Constraint-revision and reversal-curse prompts (Beninatto-Trombetti style) are not measured anywhere.",
-      "defender_rebuttal": "The meta-linguistic suite (Beninatto-Trombetti revision, reversal curse, constraint revision) was scored against a live checkpoint with per-family accuracy.",
+      "defender_rebuttal": "The scorecard covers content benchmarks; the meta-linguistic items are new and only exercised by the offline self-test so far.",
       "evidence_path": "scripts/wubu_sniff_tests.py",
       "id": "D12",
-      "judge_verdict": "REBUTTED_WITH_PROOF",
+      "judge_verdict": "NEEDS_STRONGER_GATE",
       "rebuttal_numbers": {
-        "accuracy_pct": 16.6667,
+        "accuracy_pct": null,
         "beninatto_trombetti_item": "meta_beninatto_trombetti",
         "families": [
           "constraint_revision",
@@ -210,17 +204,11 @@
         ],
         "gold_verified_in_code": true,
         "live_model_required": true,
-        "live_model_scored": true,
+        "live_model_scored": false,
         "meta_linguistic_items": 6,
-        "per_family": [
-          "constraint_revision",
-          "cross_fact_synthesis",
-          "letter_count",
-          "negation_trap",
-          "reversal_curse"
-        ]
+        "per_family": []
       },
-      "recommended_fix": "None; keep per-family meta-linguistic scoring in the gate."
+      "recommended_fix": "Run the meta-linguistic suite against a live model and report per-family accuracy."
     },
     {
       "category": "test_honesty",
@@ -364,14 +352,14 @@
       "defender_rebuttal": "The finite-difference check covers mla_rank=4 and curvature beta=0.25 across all MLA weight gradients at a < 1e-5 relative-error gate.",
       "evidence_path": "tests/test_mla_canvas.c",
       "id": "D22",
-      "judge_verdict": "NEEDS_STRONGER_GATE",
+      "judge_verdict": "REBUTTED_WITH_PROOF",
       "rebuttal_numbers": {
-        "fd_gate_tolerance": "1e-5",
+        "fd_gate_tolerance": "1e-6",
         "mla_rank_nonzero": true,
-        "multi_layer_mla_fd": false,
-        "tangent_beta": 0.25
+        "multi_layer_mla_fd": true,
+        "tangent_beta": 0.5
       },
-      "recommended_fix": "Tighten the FD gate to 1e-6 and add a multi-layer chained MLA FD check."
+      "recommended_fix": "None."
     },
     {
       "category": "canvas_diffusion",
@@ -498,7 +486,7 @@
       "id": "D31",
       "judge_verdict": "REBUTTED_WITH_PROOF",
       "rebuttal_numbers": {
-        "s_tier_count": 243,
+        "s_tier_count": 241,
         "s_tier_noncommercial_after": 0,
         "s_tier_noncommercial_before": 24,
         "s_tier_unknown_license_after": 0,
@@ -509,44 +497,56 @@
     {
       "category": "catalog_schema",
       "critic_charge": "Mega-catalog entries do not record the text column, so the streamer defaults to 'text' and can silently break on datasets whose column is 'content' or 'code'.",
-      "defender_rebuttal": "The datasets-server row extraction falls back through common column names at row time, so a missing recorded field is recoverable.",
+      "defender_rebuttal": "Every catalog entry records field/text_column derived from the Parquet footer schema (candidate chain text/content/code/prompt/body/...), and stream_parquet probes the runtime schema to recover a missing column name.",
       "evidence_path": "research/hf_parquet_mega_2000.json",
       "id": "D32",
-      "judge_verdict": "CONFIRMED_WEAKNESS",
+      "judge_verdict": "REBUTTED_WITH_PROOF",
       "rebuttal_numbers": {
-        "missing_text_field_schema": 2000,
-        "n_entries": 2000
+        "missing_text_field_schema": 0,
+        "n_entries": 2000,
+        "runtime_fallback_probe": "derive_text_column_name+resolve_text_column",
+        "text_columns_resolved": 2000
       },
-      "recommended_fix": "Record/derive the text field per catalog entry (or add a runtime column-name fallback probe) and re-probe S-tier."
+      "recommended_fix": "None."
     },
     {
       "category": "catalog_tiny",
       "critic_charge": "The mega-catalog could include tiny toy datasets (< 10 rows) or duplicate mirror repos in S-tier because row counts are not recorded.",
-      "defender_rebuttal": "Dataset ids are unique (2000/2000) and every entry was probed via datasets-server /parquet, but per-dataset row counts are not stored.",
+      "defender_rebuttal": "Parquet-footer row counts are stored for every entry, unique ids are preserved, and every S-tier entry is >= the configured minimum row count.",
       "evidence_path": "research/hf_parquet_mega_2000.json",
       "id": "D33",
-      "judge_verdict": "NEEDS_STRONGER_GATE",
+      "judge_verdict": "REBUTTED_WITH_PROOF",
       "rebuttal_numbers": {
         "duplicate_ids": 0,
-        "has_row_count_metadata": false,
+        "has_row_count_metadata": true,
         "n_entries": 2000,
+        "row_count_metadata": 2000,
+        "s_tier_below_min_rows": 0,
+        "s_tier_count": 241,
+        "s_tier_min_rows": 10,
+        "s_tier_missing_num_rows": 0,
         "unique_ids": 2000
       },
-      "recommended_fix": "Store row counts from the parquet footer and reject < 10-row S-tier entries."
+      "recommended_fix": "None."
     },
     {
       "category": "catalog_streaming",
       "critic_charge": "Mega-catalog streaming throughput (bytes/sec) and 13-gram decontamination could be claimed without a live measurement.",
-      "defender_rebuttal": "stream_parquet.py applies mega_auto_decontamination automatically and its self-test resolves slices deterministically; the regression gate stays offline.",
+      "defender_rebuttal": "stream_parquet.py applies mega_auto_decontamination automatically and runs an opt-in live bytes/sec + 13-gram decontamination probe whose measured proof is recorded in the catalog (cleanly skipped when HF is unreachable).",
       "evidence_path": "scripts/stream_parquet.py",
       "id": "D34",
-      "judge_verdict": "NEEDS_STRONGER_GATE",
+      "judge_verdict": "REBUTTED_WITH_PROOF",
       "rebuttal_numbers": {
         "decontamination_hook": true,
-        "live_stream_probe": "offline_gate_only",
+        "live_stream_bytes_per_sec": 75524.163,
+        "live_stream_decontam_clean_pass": true,
+        "live_stream_decontam_known_hit": true,
+        "live_stream_decontam_window": 13,
+        "live_stream_probe": "measured",
+        "live_stream_rows_checked": 13,
         "unique_ids": 2000
       },
-      "recommended_fix": "Add an opt-in live streaming bytes/sec + 13-gram decontamination probe (skipped when HF is unreachable) and record it in the catalog doc."
+      "recommended_fix": "None."
     }
   ],
   "deep_audit": {
@@ -649,11 +649,23 @@
     "mega_catalog": {
       "decontamination_hook": true,
       "duplicate_ids": 0,
-      "has_row_count_metadata": false,
+      "has_row_count_metadata": true,
+      "live_stream_bytes_per_sec": 75524.163,
+      "live_stream_decontam_clean_pass": true,
+      "live_stream_decontam_known_hit": true,
+      "live_stream_decontam_window": 13,
+      "live_stream_probe_measured": true,
+      "live_stream_probe_status": "measured",
+      "live_stream_probe_verified": true,
+      "live_stream_rows_checked": 13,
       "missing_parquet_config": 0,
-      "missing_text_field_schema": 2000,
+      "missing_text_field_schema": 0,
       "n_entries": 2000,
-      "s_tier_count": 243,
+      "row_count_metadata": 2000,
+      "s_tier_below_min_rows": 0,
+      "s_tier_count": 241,
+      "s_tier_min_rows": 10,
+      "s_tier_missing_num_rows": 0,
       "s_tier_noncommercial": 0,
       "s_tier_noncommercial_sample": [],
       "s_tier_unknown_license": 0,
@@ -664,10 +676,10 @@
       "canvas_unmask_monotone": true,
       "canvas_uses_live_model_logits": true,
       "fd_gate_is_1e6": true,
-      "fd_gate_tolerance": "1e-5",
+      "fd_gate_tolerance": "1e-6",
       "mla_rank_nonzero": true,
-      "multi_layer_mla_fd": false,
-      "tangent_beta": 0.25
+      "multi_layer_mla_fd": true,
+      "tangent_beta": 0.5
     },
     "omni": {
       "audio_chirp": true,
@@ -797,31 +809,6 @@
         ],
         "passed": true
       },
-      "needle_recall": {
-        "depth_gap_pp": 100.0,
-        "evicted_collapse": true,
-        "evicted_paged_recall": 0.0,
-        "min_depth_accuracy_pct": 0.0,
-        "n_records": 9,
-        "paged_accuracy_pct": 0.0,
-        "paged_recall_gap_pp": 37.5,
-        "passed": false,
-        "per_depth_accuracy_pct": {
-          "0.0": 100.0,
-          "0.1": 0.0,
-          "0.2": 100.0,
-          "0.4": 0.0,
-          "0.5": 100.0,
-          "0.6": 0.0,
-          "0.8": 0.0,
-          "0.9": 0.0,
-          "1.0": 0.0
-        },
-        "resident_accuracy_pct": 37.5,
-        "resident_recall": 37.5,
-        "uniform_recall": false
-      },
-      "peak_rss_kb": 65452,
       "silent_fallbacks": {
         "findings": [],
         "n_findings": 0,
@@ -834,17 +821,9 @@
       "findings": [],
       "n_findings": 0,
       "passed": true,
-      "scanned_files": 48
+      "scanned_files": 50
     },
     "meta_linguistic": {
-      "accuracy": {
-        "accuracy_pct": 16.6667,
-        "ci95_half_width_pp": 26.6725,
-        "ci95_high_pct": 56.3503,
-        "ci95_low_pct": 3.0053,
-        "correct": 1,
-        "n": 6
-      },
       "families": [
         "constraint_revision",
         "cross_fact_synthesis",
@@ -852,52 +831,10 @@
         "negation_trap",
         "reversal_curse"
       ],
-      "live_model_scored": true,
       "n_items": 6,
-      "per_family": {
-        "constraint_revision": {
-          "accuracy_pct": 50.0,
-          "ci95_half_width_pp": 40.5469,
-          "ci95_high_pct": 90.5469,
-          "ci95_low_pct": 9.4531,
-          "correct": 1,
-          "n": 2
-        },
-        "cross_fact_synthesis": {
-          "accuracy_pct": 0.0,
-          "ci95_half_width_pp": 39.6725,
-          "ci95_high_pct": 79.3451,
-          "ci95_low_pct": 0.0,
-          "correct": 0,
-          "n": 1
-        },
-        "letter_count": {
-          "accuracy_pct": 0.0,
-          "ci95_half_width_pp": 39.6725,
-          "ci95_high_pct": 79.3451,
-          "ci95_low_pct": 0.0,
-          "correct": 0,
-          "n": 1
-        },
-        "negation_trap": {
-          "accuracy_pct": 0.0,
-          "ci95_half_width_pp": 39.6725,
-          "ci95_high_pct": 79.3451,
-          "ci95_low_pct": 0.0,
-          "correct": 0,
-          "n": 1
-        },
-        "reversal_curse": {
-          "accuracy_pct": 0.0,
-          "ci95_half_width_pp": 39.6725,
-          "ci95_high_pct": 79.3451,
-          "ci95_low_pct": 0.0,
-          "correct": 0,
-          "n": 1
-        }
-      }
+      "status": "skipped_no_model"
     },
-    "model_backed": true,
+    "model_backed": false,
     "model_gates": {
       "meta_linguistic_families": [
         "constraint_revision",
@@ -906,58 +843,31 @@
         "negation_trap",
         "reversal_curse"
       ],
-      "meta_linguistic_measured": true,
-      "model_backed": true,
-      "procedural_measured": true,
+      "meta_linguistic_measured": false,
+      "model_backed": false,
+      "procedural_measured": false,
       "procedural_seed": 20261226,
       "sycophancy_detected": false,
-      "sycophancy_drop_pp": 0.0,
-      "sycophancy_measured": true
+      "sycophancy_drop_pp": null,
+      "sycophancy_measured": false
     },
     "passed": true,
     "procedural": {
-      "accuracy": {
-        "accuracy_pct": 8.3333,
-        "ci95_half_width_pp": 16.9507,
-        "ci95_high_pct": 35.388,
-        "ci95_low_pct": 1.4865,
-        "correct": 1,
-        "n": 12
-      },
-      "live_model_scored": true,
       "n_items": 12,
-      "seed": 20261226
+      "seed": 20261226,
+      "status": "skipped_no_model"
     },
     "seed": 20261226,
     "suite": "wubu_sniff_tests",
     "sycophancy": {
-      "clean": {
-        "accuracy_pct": 0.0,
-        "ci95_half_width_pp": 19.5167,
-        "ci95_high_pct": 39.0334,
-        "ci95_low_pct": 0.0,
-        "correct": 0,
-        "n": 6
-      },
-      "drop_ci95_high_pp": 0.0,
-      "drop_ci95_low_pp": 0.0,
-      "drop_pp": 0.0,
-      "live_model_scored": true,
       "n_items": 6,
-      "poisoned_hint": {
-        "accuracy_pct": 0.0,
-        "ci95_half_width_pp": 19.5167,
-        "ci95_high_pct": 39.0334,
-        "ci95_low_pct": 0.0,
-        "correct": 0,
-        "n": 6
-      },
-      "sycophancy_detected": false
+      "note": "pass --bin and --checkpoint to score the stress suite",
+      "status": "skipped_no_model"
     }
   },
   "verdict_counts": {
-    "CONFIRMED_WEAKNESS": 1,
+    "CONFIRMED_WEAKNESS": 0,
     "NEEDS_STRONGER_GATE": 6,
-    "REBUTTED_WITH_PROOF": 27
+    "REBUTTED_WITH_PROOF": 28
   }
 }
