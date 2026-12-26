@@ -2,6 +2,7 @@
 
 #include "wubu_bitball.h"
 
+#include <float.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -20,9 +21,29 @@ static int bitball_encoding_valid(WuBuBitBallEncoding encoding)
 
 static double bitball_clamp(double value, double low, double high)
 {
+    if (isnan(value)) return low;
     if (value < low) return low;
     if (value > high) return high;
     return value;
+}
+
+/* Overflow-safe sum of |values| scaled by 1/count. Non-finite entries
+ * contribute zero so extreme-scale tensors yield a finite, deterministic
+ * scale instead of silently propagating NaN/Inf. */
+static double bitball_clamped_absmean(const double *values, size_t count,
+                                      double clip_bound)
+{
+    if (!values || count == 0u) return 0.0;
+    double inv = 1.0 / (double)count;
+    double sum = 0.0;
+    for (size_t index = 0; index < count; index++) {
+        double value = values[index];
+        if (!isfinite(value)) continue;
+        if (value > clip_bound) value = clip_bound;
+        if (value < -clip_bound) value = -clip_bound;
+        sum += fabs(value) * inv;
+    }
+    return isfinite(sum) ? sum : 0.0;
 }
 
 static int bitball_finite_array(const double *values, size_t count)
@@ -32,6 +53,29 @@ static int bitball_finite_array(const double *values, size_t count)
         if (!isfinite(values[index])) return 0;
     }
     return 1;
+}
+
+static int bitball_finite_bounded(const double *values, size_t count)
+{
+    if (!values) return 0;
+    double limit = DBL_MAX / 64.0;
+    for (size_t index = 0; index < count; index++) {
+        double value = values[index];
+        if (!isfinite(value) || fabs(value) > limit) return 0;
+    }
+    return 1;
+}
+
+static int bitball_sanitize_output(double *values, size_t count)
+{
+    int status = 0;
+    for (size_t index = 0; index < count; index++) {
+        if (!isfinite(values[index])) {
+            values[index] = 0.0;
+            status = -1;
+        }
+    }
+    return status;
 }
 
 static double bitball_clock_seconds(clock_t start)
@@ -167,11 +211,7 @@ size_t wubu_bitball_packed_bytes(WuBuBitBallEncoding encoding, size_t count)
 double wubu_bitball_absmean(const double *values, size_t count)
 {
     if (!values || count == 0u) return 0.0;
-    double sum = 0.0;
-    for (size_t index = 0; index < count; index++) {
-        sum += fabs(values[index]);
-    }
-    return sum / (double)count;
+    return bitball_clamped_absmean(values, count, INFINITY);
 }
 
 int wubu_bitball_ternarize(const double *values, size_t count,
@@ -183,16 +223,12 @@ int wubu_bitball_ternarize(const double *values, size_t count,
     if (!(clip_bound > 0.0) || !isfinite(clip_bound)) return -1;
     if (!bitball_finite_array(values, count)) return -1;
 
-    double sum = 0.0;
-    for (size_t index = 0; index < count; index++) {
-        double clipped = bitball_clamp(values[index], -clip_bound, clip_bound);
-        sum += fabs(clipped);
-    }
-    double scale = sum / (double)count;
+    double scale = bitball_clamped_absmean(values, count, clip_bound);
     if (!isfinite(scale)) return -1;
     if (scale_out) *scale_out = scale;
 
     double threshold = threshold_ratio * scale;
+    if (!isfinite(threshold)) threshold = DBL_MAX;
     for (size_t index = 0; index < count; index++) {
         double clipped = bitball_clamp(values[index], -clip_bound, clip_bound);
         trits[index] = bitball_trit_from_value(clipped, threshold);
@@ -205,11 +241,14 @@ int wubu_bitball_pack_two_bit(const int8_t *trits, size_t count,
                               size_t *bytes_written)
 {
     if (!trits || !out || count == 0u) return -1;
+    if (count > SIZE_MAX - 3u) return -1;
     size_t needed = wubu_bitball_packed_bytes(WUBU_BITBALL_PACK_TWO_BIT, count);
     if (out_capacity < needed) return -1;
-    memset(out, 0, needed);
     for (size_t index = 0; index < count; index++) {
         if (trits[index] < -1 || trits[index] > 1) return -1;
+    }
+    memset(out, 0, needed);
+    for (size_t index = 0; index < count; index++) {
         uint8_t code = bitball_two_bit_code(trits[index]);
         out[index / 4u] |= (uint8_t)(code << (2u * (index % 4u)));
     }
@@ -217,11 +256,125 @@ int wubu_bitball_pack_two_bit(const int8_t *trits, size_t count,
     return 0;
 }
 
+#if defined(__AVX512VBMI__) && defined(__AVX512BW__)
+static const uint8_t bitball_two_bit_vbmi_perm[64] = {
+    0u, 16u, 32u, 48u, 1u, 17u, 33u, 49u, 2u, 18u, 34u, 50u, 3u, 19u, 35u, 51u,
+    4u, 20u, 36u, 52u, 5u, 21u, 37u, 53u, 6u, 22u, 38u, 54u, 7u, 23u, 39u, 55u,
+    8u, 24u, 40u, 56u, 9u, 25u, 41u, 57u, 10u, 26u, 42u, 58u, 11u, 27u, 43u, 59u,
+    12u, 28u, 44u, 60u, 13u, 29u, 45u, 61u, 14u, 30u, 46u, 62u, 15u, 31u, 47u, 63u
+};
+
+static size_t bitball_unpack_two_bit_vbmi(const uint8_t *packed, size_t count,
+                                          int8_t *trits)
+{
+    size_t index = 0u;
+    const __m512i two_bit_mask = _mm512_set1_epi32(3);
+    const __m512i perm =
+        _mm512_loadu_si512((const void *)bitball_two_bit_vbmi_perm);
+    const __m512i reserved = _mm512_set1_epi8(3);
+    const __m512i one = _mm512_set1_epi8(1);
+    for (; index + 64u <= count; index += 64u) {
+        const uint8_t *src = packed + index / 4u;
+        __m128i bytes = _mm_loadu_si128((const __m128i *)(const void *)src);
+        __m512i expanded = _mm512_cvtepu8_epi32(bytes);
+        __m128i c0 = _mm512_cvtepi32_epi8(
+            _mm512_and_si512(expanded, two_bit_mask));
+        __m128i c1 = _mm512_cvtepi32_epi8(
+            _mm512_and_si512(_mm512_srli_epi32(expanded, 2), two_bit_mask));
+        __m128i c2 = _mm512_cvtepi32_epi8(
+            _mm512_and_si512(_mm512_srli_epi32(expanded, 4), two_bit_mask));
+        __m128i c3 = _mm512_cvtepi32_epi8(
+            _mm512_and_si512(_mm512_srli_epi32(expanded, 6), two_bit_mask));
+        __m512i codes = _mm512_castsi128_si512(c0);
+        codes = _mm512_inserti32x4(codes, c1, 1);
+        codes = _mm512_inserti32x4(codes, c2, 2);
+        codes = _mm512_inserti32x4(codes, c3, 3);
+        __m512i ordered = _mm512_permutexvar_epi8(perm, codes);
+        if (_mm512_cmpeq_epi8_mask(ordered, reserved) != 0) break;
+        __m512i out = _mm512_sub_epi8(ordered, one);
+        _mm512_storeu_si512((void *)(trits + index), out);
+    }
+    return index;
+}
+
+static size_t bitball_unpack_base3_vbmi(const uint8_t *packed, size_t count,
+                                        int8_t *trits)
+{
+    size_t index = 0u;
+    uint8_t digits[5][256];
+    for (size_t code = 0u; code < 256u; code++) {
+        uint32_t value = (uint32_t)code;
+        for (size_t digit = 0u; digit < 5u; digit++) {
+            digits[digit][code] = (uint8_t)(value % 3u);
+            value /= 3u;
+        }
+    }
+    uint8_t perm_index[5][64];
+    __mmask64 perm_mask[5][5];
+    memset(perm_mask, 0, sizeof(perm_mask));
+    for (size_t chunk = 0u; chunk < 5u; chunk++) {
+        for (size_t lane = 0u; lane < 64u; lane++) {
+            size_t pos = chunk * 64u + lane;
+            perm_index[chunk][lane] = (uint8_t)(pos / 5u);
+            perm_mask[chunk][pos % 5u] |= (__mmask64)1u << lane;
+        }
+    }
+    const __m512i low63 = _mm512_set1_epi8(63);
+    const __m512i bit64 = _mm512_set1_epi8(64);
+    const __m512i bit128 = _mm512_set1_epi8((char)128);
+    const __m512i one = _mm512_set1_epi8(1);
+    for (; index + 320u <= count; index += 320u) {
+        __m512i bytes =
+            _mm512_loadu_si512((const void *)(packed + index / 5u));
+        __m512i idx = _mm512_and_si512(bytes, low63);
+        __mmask64 hi1 = _mm512_test_epi8_mask(bytes, bit64);
+        __mmask64 hi2 = _mm512_test_epi8_mask(bytes, bit128);
+        __mmask64 hi3 = hi1 & hi2;
+        __m512i decoded[5];
+        for (size_t digit = 0u; digit < 5u; digit++) {
+            __m512i t0 =
+                _mm512_loadu_si512((const void *)(digits[digit] + 0u));
+            __m512i t1 =
+                _mm512_loadu_si512((const void *)(digits[digit] + 64u));
+            __m512i t2 =
+                _mm512_loadu_si512((const void *)(digits[digit] + 128u));
+            __m512i t3 =
+                _mm512_loadu_si512((const void *)(digits[digit] + 192u));
+            __m512i value = _mm512_permutexvar_epi8(idx, t0);
+            value = _mm512_mask_permutexvar_epi8(value, hi1, idx, t1);
+            value = _mm512_mask_permutexvar_epi8(value, hi2, idx, t2);
+            value = _mm512_mask_permutexvar_epi8(value, hi3, idx, t3);
+            decoded[digit] = _mm512_sub_epi8(value, one);
+        }
+        for (size_t chunk = 0u; chunk < 5u; chunk++) {
+            __m512i lane_index = _mm512_loadu_si512(
+                (const void *)perm_index[chunk]);
+            __m512i out = _mm512_maskz_permutexvar_epi8(
+                perm_mask[chunk][0], lane_index, decoded[0]);
+            out = _mm512_mask_permutexvar_epi8(
+                out, perm_mask[chunk][1], lane_index, decoded[1]);
+            out = _mm512_mask_permutexvar_epi8(
+                out, perm_mask[chunk][2], lane_index, decoded[2]);
+            out = _mm512_mask_permutexvar_epi8(
+                out, perm_mask[chunk][3], lane_index, decoded[3]);
+            out = _mm512_mask_permutexvar_epi8(
+                out, perm_mask[chunk][4], lane_index, decoded[4]);
+            _mm512_storeu_si512((void *)(trits + index + chunk * 64u), out);
+        }
+    }
+    return index;
+}
+#endif
+
 int wubu_bitball_unpack_two_bit(const uint8_t *packed, size_t count,
                                 int8_t *trits)
 {
     if (!packed || !trits || count == 0u) return -1;
-    for (size_t index = 0; index < count; index++) {
+    size_t index = 0u;
+#if defined(__AVX512VBMI__) && defined(__AVX512BW__)
+    index = bitball_unpack_two_bit_vbmi(packed, count, trits);
+#endif
+    for (; index < count; index++) {
         uint8_t byte = packed[index / 4u];
         uint8_t code = (uint8_t)((byte >> (2u * (index % 4u))) & 3u);
         if (bitball_trit_from_two_bit_code(code, &trits[index]) != 0) {
@@ -236,8 +389,12 @@ int wubu_bitball_pack_base3(const int8_t *trits, size_t count,
                             size_t *bytes_written)
 {
     if (!trits || !out || count == 0u) return -1;
+    if (count > SIZE_MAX - 4u) return -1;
     size_t needed = wubu_bitball_packed_bytes(WUBU_BITBALL_PACK_BASE3, count);
     if (out_capacity < needed) return -1;
+    for (size_t index = 0; index < count; index++) {
+        if (trits[index] < -1 || trits[index] > 1) return -1;
+    }
     memset(out, 0, needed);
     for (size_t byte_index = 0; byte_index < needed; byte_index++) {
         size_t start = byte_index * 5u;
@@ -246,7 +403,6 @@ int wubu_bitball_pack_base3(const int8_t *trits, size_t count,
         for (size_t offset = 0; offset < 5u && start + offset < count;
              offset++) {
             int8_t trit = trits[start + offset];
-            if (trit < -1 || trit > 1) return -1;
             code += (uint32_t)((int)trit + 1) * power;
             power *= 3u;
         }
@@ -260,12 +416,19 @@ int wubu_bitball_unpack_base3(const uint8_t *packed, size_t count,
                               int8_t *trits)
 {
     if (!packed || !trits || count == 0u) return -1;
-    for (size_t index = 0; index < count; index++) {
-        uint8_t byte = packed[index / 5u];
-        uint32_t code = (uint32_t)byte;
-        for (size_t skip = 0; skip < index % 5u; skip++) code /= 3u;
-        uint32_t digit = code % 3u;
-        trits[index] = (int8_t)((int)digit - 1);
+    size_t index = 0u;
+#if defined(__AVX512VBMI__) && defined(__AVX512BW__)
+    index = bitball_unpack_base3_vbmi(packed, count, trits);
+#endif
+    while (index < count) {
+        uint32_t code = (uint32_t)packed[index / 5u];
+        size_t group_end = (index / 5u + 1u) * 5u;
+        if (group_end > count) group_end = count;
+        while (index < group_end) {
+            trits[index] = (int8_t)((int)(code % 3u) - 1);
+            code /= 3u;
+            index++;
+        }
     }
     return 0;
 }
@@ -394,14 +557,26 @@ int wubu_bitball_matrix_quantize(WuBuBitBallMatrix *matrix,
             size_t start = group * factor;
             size_t end = start + factor;
             if (end > matrix->cols) end = matrix->cols;
+            size_t width = end - start;
+            if (width == 0u) {
+                free(trits);
+                free(row_packed);
+                return -1;
+            }
+            double inv = 1.0 / (double)width;
             double sum = 0.0;
             for (size_t col = start; col < end; col++) {
-                sum += fabs(matrix->shadow[row_offset + col]);
+                sum += fabs(matrix->shadow[row_offset + col]) * inv;
             }
-            double scale = sum / (double)(end - start);
-            scale = bitball_clamp(scale, cfg->scale_min, cfg->scale_max);
+            if (!isfinite(sum)) {
+                free(trits);
+                free(row_packed);
+                return -1;
+            }
+            double scale = bitball_clamp(sum, cfg->scale_min, cfg->scale_max);
             matrix->scales[row * matrix->groups + group] = scale;
             double threshold = cfg->threshold_ratio * scale;
+            if (!isfinite(threshold)) threshold = DBL_MAX;
             for (size_t col = start; col < end; col++) {
                 trits[col] = bitball_trit_from_value(
                     matrix->shadow[row_offset + col], threshold);
@@ -461,6 +636,11 @@ int wubu_bitball_matrix_dequantize(const WuBuBitBallMatrix *matrix,
         for (size_t col = 0; col < matrix->cols; col++) {
             size_t group = col / matrix->group_size;
             double scale = matrix->scales[row * matrix->groups + group];
+            if (!isfinite(scale)) {
+                free(trits);
+                free(row_bytes);
+                return -1;
+            }
             out[row * (size_t)matrix->cols + col] =
                 (double)trits[col] * scale;
         }
@@ -511,6 +691,7 @@ int wubu_bitball_matrix_verify(const WuBuBitBallMatrix *matrix,
             size_t end = start + matrix->group_size;
             if (end > matrix->cols) end = matrix->cols;
             double threshold = cfg->threshold_ratio * scale;
+            if (!isfinite(threshold)) threshold = DBL_MAX;
             for (size_t col = start; col < end; col++) {
                 int8_t expected = bitball_trit_from_value(
                     matrix->shadow[row_offset + col], threshold);
@@ -529,6 +710,12 @@ double wubu_bitball_matrix_relative_error(const WuBuBitBallMatrix *matrix,
     if (!bitball_matrix_valid(matrix) || !weights) return -1.0;
     size_t cells = (size_t)matrix->rows * (size_t)matrix->cols;
     if (!bitball_finite_array(weights, cells)) return -1.0;
+    double max_abs = 0.0;
+    for (size_t index = 0; index < cells; index++) {
+        double magnitude = fabs(weights[index]);
+        if (magnitude > max_abs) max_abs = magnitude;
+    }
+    double inv_reference = max_abs > 0.0 ? 1.0 / max_abs : 0.0;
     int8_t *trits = (int8_t *)malloc((size_t)matrix->cols * sizeof(int8_t));
     uint8_t *row_bytes = (uint8_t *)malloc(matrix->packed_row_bytes);
     if (!trits || !row_bytes) {
@@ -556,8 +743,10 @@ double wubu_bitball_matrix_relative_error(const WuBuBitBallMatrix *matrix,
         for (size_t col = 0; col < matrix->cols; col++) {
             double scale = matrix->scales[row * matrix->groups +
                                           col / matrix->group_size];
-            double reconstructed = (double)trits[col] * scale;
-            double original = weights[row * (size_t)matrix->cols + col];
+            double reconstructed =
+                (double)trits[col] * scale * inv_reference;
+            double original =
+                weights[row * (size_t)matrix->cols + col] * inv_reference;
             double diff = reconstructed - original;
             error += diff * diff;
             reference += original * original;
@@ -565,6 +754,7 @@ double wubu_bitball_matrix_relative_error(const WuBuBitBallMatrix *matrix,
     }
     free(trits);
     free(row_bytes);
+    if (!isfinite(error) || !isfinite(reference)) return -1.0;
     if (reference <= 0.0) return error > 0.0 ? 1.0 : 0.0;
     return sqrt(error / reference);
 }
@@ -893,7 +1083,7 @@ int wubu_bitball_gemv_lut(const WuBuBitBallMatrix *matrix,
                           const double *x, double *y)
 {
     if (!bitball_matrix_valid(matrix) || !x || !y) return -1;
-    if (!bitball_finite_array(x, matrix->cols)) return -1;
+    if (!bitball_finite_bounded(x, matrix->cols)) return -1;
 
     const size_t rows = (size_t)matrix->rows;
     BitBallLutBlock tile[BITBALL_LUT_TILE_BLOCKS];
@@ -924,7 +1114,7 @@ int wubu_bitball_gemv_lut(const WuBuBitBallMatrix *matrix,
         for (size_t row = 0; row < rows; row++) {
             y[row] *= matrix->scales[row];
         }
-        return 0;
+        return bitball_sanitize_output(y, rows);
     }
 
     const size_t capacity = (size_t)matrix->cols + 2u;
@@ -960,7 +1150,7 @@ int wubu_bitball_gemv_lut(const WuBuBitBallMatrix *matrix,
     }
     free(blocks);
     free(acc);
-    return 0;
+    return bitball_sanitize_output(y, rows);
 }
 
 int wubu_bitball_gemm_lut(const WuBuBitBallMatrix *matrix,
@@ -972,7 +1162,41 @@ int wubu_bitball_gemm_lut(const WuBuBitBallMatrix *matrix,
     for (uint32_t token = 0; token < batch; token++) {
         const double *x = x_batch + (size_t)token * matrix->cols;
         double *y = y_batch + (size_t)token * matrix->rows;
+        if (!bitball_finite_bounded(x, matrix->cols)) return -1;
         if (wubu_bitball_gemv_lut(matrix, x, y) != 0) return -1;
+    }
+    return 0;
+}
+
+static int bitball_activation_roundtrip(const double *x, uint32_t count,
+                                        uint32_t bits, uint32_t shell_size,
+                                        double *out)
+{
+    if (!x || !out || count == 0u || shell_size == 0u) return -1;
+    if (bits != 4u && bits != 8u) return -1;
+    if (!bitball_finite_bounded(x, count)) return -1;
+    double qmax = (double)((1u << (bits - 1u)) - 1u);
+    for (uint32_t start = 0u; start < count; start += shell_size) {
+        uint32_t end = start + shell_size;
+        if (end > count) end = count;
+        double absmax = 0.0;
+        for (uint32_t index = start; index < end; index++) {
+            double magnitude = fabs(x[index]);
+            if (magnitude > absmax) absmax = magnitude;
+        }
+        double scale = absmax > 0.0 ? absmax / qmax : 0.0;
+        if (!isfinite(scale)) return -1;
+        for (uint32_t index = start; index < end; index++) {
+            double code = 0.0;
+            if (scale > 0.0) {
+                code = round(x[index] / scale);
+                if (!isfinite(code)) {
+                    code = x[index] > 0.0 ? qmax : -qmax;
+                }
+                code = bitball_clamp(code, -qmax, qmax);
+            }
+            out[index] = code * scale;
+        }
     }
     return 0;
 }
@@ -982,22 +1206,10 @@ int wubu_bitball_gemv_lut_act(const WuBuBitBallMatrix *matrix,
                               uint32_t act_shell_size, double *y)
 {
     if (!bitball_matrix_valid(matrix) || !x || !y) return -1;
-    WuBuBitBallActSet set;
-    if (wubu_bitball_act_init(&set, matrix->cols, act_shell_size,
-                              act_bits) != 0) {
-        return -1;
-    }
-    if (wubu_bitball_act_quantize(&set, x) != 0) {
-        wubu_bitball_act_free(&set);
-        return -1;
-    }
     double *x_quant = (double *)malloc((size_t)matrix->cols * sizeof(double));
-    if (!x_quant) {
-        wubu_bitball_act_free(&set);
-        return -1;
-    }
-    int status = wubu_bitball_act_dequantize(&set, x_quant);
-    wubu_bitball_act_free(&set);
+    if (!x_quant) return -1;
+    int status = bitball_activation_roundtrip(x, matrix->cols, act_bits,
+                                              act_shell_size, x_quant);
     if (status == 0) status = wubu_bitball_gemv_lut(matrix, x_quant, y);
     free(x_quant);
     return status;
@@ -1011,6 +1223,11 @@ int wubu_bitball_ste_grad(const WuBuBitBallMatrix *matrix,
         !grad_shadow || !grad_scales) return -1;
     if (!bitball_finite_array(x, matrix->cols) ||
         !bitball_finite_array(grad_y, matrix->rows)) return -1;
+    double grad_bound = DBL_MAX;
+    if (matrix->cfg.shadow_lr > 0.0) {
+        grad_bound = matrix->cfg.weight_clip / matrix->cfg.shadow_lr;
+        if (!isfinite(grad_bound)) grad_bound = DBL_MAX;
+    }
     for (size_t row = 0; row < matrix->rows; row++) {
         size_t row_offset = row * (size_t)matrix->cols;
         for (size_t group = 0; group < matrix->groups; group++) {
@@ -1021,8 +1238,18 @@ int wubu_bitball_ste_grad(const WuBuBitBallMatrix *matrix,
             for (size_t col = start; col < end; col++) {
                 int8_t trit = 0;
                 if (bitball_row_trit(matrix, row, col, &trit) != 0) return -1;
-                grad_shadow[row_offset + col] = grad_y[row] * x[col];
-                scale_grad += grad_y[row] * (double)trit * x[col];
+                double shadow_grad = grad_y[row] * x[col];
+                double scale_term = grad_y[row] * (double)trit * x[col];
+                if (!isfinite(shadow_grad) || !isfinite(scale_term)) {
+                    return -1;
+                }
+                shadow_grad = bitball_clamp(shadow_grad, -grad_bound,
+                                            grad_bound);
+                scale_term = bitball_clamp(scale_term, -grad_bound,
+                                           grad_bound);
+                grad_shadow[row_offset + col] = shadow_grad;
+                scale_grad += scale_term;
+                if (!isfinite(scale_grad)) return -1;
             }
             grad_scales[row * matrix->groups + group] = scale_grad;
         }
@@ -1036,69 +1263,97 @@ int wubu_bitball_ste_enabled(const WuBuBitBallCfg *cfg, uint64_t step)
     return step >= (uint64_t)cfg->warmup_steps;
 }
 
+static double bitball_scaled_norm(const double *values, size_t count)
+{
+    double max_abs = 0.0;
+    for (size_t index = 0; index < count; index++) {
+        double magnitude = fabs(values[index]);
+        if (magnitude > max_abs) max_abs = magnitude;
+    }
+    if (max_abs == 0.0) return 0.0;
+    double inv = 1.0 / max_abs;
+    double sum = 0.0;
+    for (size_t index = 0; index < count; index++) {
+        double scaled = values[index] * inv;
+        sum += scaled * scaled;
+    }
+    double norm = max_abs * sqrt(sum);
+    return isfinite(norm) ? norm : INFINITY;
+}
+
 int wubu_bitball_riemannian_retract(double *weights, size_t count,
                                     const double *gradient, double lr,
                                     double curvature, double max_norm_ratio,
                                     double eps)
 {
     if (!weights || !gradient || count == 0u) return -1;
-    if (!(lr >= 0.0) || !(curvature > 0.0) ||
+    if (!(lr >= 0.0) || !isfinite(lr) || !(curvature > 0.0) ||
+        !isfinite(curvature) ||
         !(max_norm_ratio > 0.0 && max_norm_ratio < 1.0) ||
-        !(eps > 0.0)) return -1;
+        !isfinite(max_norm_ratio) || !(eps > 0.0) || !isfinite(eps)) {
+        return -1;
+    }
     if (!bitball_finite_array(weights, count) ||
         !bitball_finite_array(gradient, count)) return -1;
 
     double sqrt_c = sqrt(curvature);
     double radius_max = max_norm_ratio / sqrt_c;
-    double norm2 = 0.0;
-    for (size_t index = 0; index < count; index++) {
-        norm2 += weights[index] * weights[index];
-    }
-    double norm = sqrt(norm2);
+    double norm = bitball_scaled_norm(weights, count);
     if (norm > radius_max) {
         double shrink = radius_max / norm;
         for (size_t index = 0; index < count; index++) {
             weights[index] *= shrink;
         }
-        norm2 = radius_max * radius_max;
         norm = radius_max;
     }
+    double norm2 = norm * norm;
 
     double log_factor = 0.0;
     if (norm > eps) {
         double scaled = sqrt_c * norm;
-        if (scaled >= 1.0) scaled = 1.0 - eps;
+        if (!isfinite(scaled) || scaled >= 1.0) scaled = 1.0 - eps;
         log_factor = atanh(scaled) / (sqrt_c * norm);
+        if (!isfinite(log_factor)) log_factor = 0.0;
     }
     double denom = 1.0 - curvature * norm2;
-    if (denom < eps) denom = eps;
+    if (!(denom >= eps)) denom = eps;
     double lambda = 2.0 / denom;
     double gradient_scale = 1.0 / (lambda * lambda);
 
-    double tangent_norm2 = 0.0;
     for (size_t index = 0; index < count; index++) {
         double tangent = log_factor * weights[index];
-        double step = tangent - lr * gradient_scale * gradient[index];
+        if (!isfinite(tangent)) tangent = 0.0;
+        double step_grad = lr * gradient_scale * gradient[index];
+        if (!isfinite(step_grad)) {
+            step_grad = (gradient[index] >= 0.0 ? radius_max : -radius_max);
+        }
+        double step = tangent - step_grad;
+        if (!isfinite(step)) step = tangent;
         weights[index] = step;
-        tangent_norm2 += step * step;
     }
-    double tangent_norm = sqrt(tangent_norm2);
+    double tangent_norm = bitball_scaled_norm(weights, count);
     double exp_factor = 1.0;
     if (tangent_norm > eps) {
-        exp_factor = tanh(sqrt_c * tangent_norm) /
-                     (sqrt_c * tangent_norm);
+        double scaled_norm = sqrt_c * tangent_norm;
+        if (!isfinite(scaled_norm)) {
+            exp_factor = 0.0;
+        } else {
+            exp_factor = tanh(scaled_norm) / scaled_norm;
+        }
     }
-    double output_norm2 = 0.0;
+    if (!isfinite(exp_factor)) exp_factor = 0.0;
     for (size_t index = 0; index < count; index++) {
         weights[index] *= exp_factor;
-        output_norm2 += weights[index] * weights[index];
     }
-    double output_norm = sqrt(output_norm2);
+    double output_norm = bitball_scaled_norm(weights, count);
     if (output_norm > radius_max) {
         double shrink = radius_max / output_norm;
         for (size_t index = 0; index < count; index++) {
             weights[index] *= shrink;
         }
+    }
+    for (size_t index = 0; index < count; index++) {
+        if (!isfinite(weights[index])) return -1;
     }
     return 0;
 }
@@ -1171,8 +1426,15 @@ int wubu_bitball_qat_step(WuBuBitBallMatrix *matrix, const double *x,
     }
 
     for (size_t index = 0; index < scale_count; index++) {
-        double scale = matrix->scales[index] -
-                       cfg->shadow_lr * cfg->scale_lr_mult * grad_scales[index];
+        double delta = cfg->shadow_lr * cfg->scale_lr_mult *
+                       grad_scales[index];
+        double scale;
+        if (isfinite(delta)) {
+            scale = matrix->scales[index] - delta;
+        } else {
+            scale = grad_scales[index] > 0.0 ? cfg->scale_min
+                                             : cfg->scale_max;
+        }
         matrix->scales[index] = bitball_clamp(scale, cfg->scale_min,
                                               cfg->scale_max);
     }
@@ -1192,6 +1454,7 @@ int wubu_bitball_qat_step(WuBuBitBallMatrix *matrix, const double *x,
             size_t group = col / matrix->group_size;
             double scale = matrix->scales[row_index * matrix->groups + group];
             double threshold = cfg->threshold_ratio * scale;
+            if (!isfinite(threshold)) threshold = DBL_MAX;
             trits[col] = bitball_trit_from_value(
                 matrix->shadow[row_offset + col], threshold);
         }
@@ -1324,11 +1587,15 @@ int wubu_bitball_act_quantize(WuBuBitBallActSet *set, const double *values)
             if (magnitude > absmax) absmax = magnitude;
         }
         double scale = absmax > 0.0 ? absmax / qmax : 0.0;
+        if (!isfinite(scale)) return -1;
         set->scales[shell] = scale;
         for (uint32_t index = start; index < end; index++) {
             double code = 0.0;
             if (scale > 0.0) {
                 code = round(values[index] / scale);
+                if (!isfinite(code)) {
+                    code = values[index] > 0.0 ? qmax : -qmax;
+                }
                 code = bitball_clamp(code, -qmax, qmax);
             }
             set->codes[index] = (int8_t)code;
@@ -1342,7 +1609,9 @@ int wubu_bitball_act_dequantize(const WuBuBitBallActSet *set, double *values)
     if (!set || !set->scales || !set->codes || !values) return -1;
     for (uint32_t index = 0; index < set->count; index++) {
         uint32_t shell = index / set->shell_size;
-        values[index] = (double)set->codes[index] * set->scales[shell];
+        double scale = set->scales[shell];
+        if (!isfinite(scale)) return -1;
+        values[index] = (double)set->codes[index] * scale;
     }
     return 0;
 }
@@ -1457,6 +1726,10 @@ int wubu_bitball_benchmark(const WuBuBitBallMatrix *matrix,
 {
     if (!bitball_matrix_valid(matrix) || !x_batch || !report ||
         batch == 0u || repeats == 0u) return -1;
+    if (!bitball_finite_bounded(x_batch,
+                                (size_t)batch * (size_t)matrix->cols)) {
+        return -1;
+    }
 
     size_t cells = (size_t)matrix->rows * (size_t)matrix->cols;
     double *dequant = (double *)malloc(cells * sizeof(double));
