@@ -10,3 +10,4 @@ phase3_l2 | feat/phase3-l2-gpu-makefile-wiring | /workspace/WuBuPreTrain-phase3-
 phase3_l3 | feat/phase3-l3-runtime-core-wiring | /workspace/WuBuPreTrain-phase3-l3 | research/swarm_wave_prompts/phase3_lane_3_runtime_core_wiring.md
 phase3_l4 | feat/phase3-l4-runtime-systems-wiring | /workspace/WuBuPreTrain-phase3-l4 | research/swarm_wave_prompts/phase3_lane_4_runtime_systems_wiring.md
 phase3_l5 | feat/phase3-l5-ssm-timing-stability | /workspace/WuBuPreTrain-phase3-l5 | research/swarm_wave_prompts/phase3_lane_5_ssm_timing_stability.md
+phase3_l6 | feat/phase3-l6-live-sniff-d10-d12 | /workspace/WuBuPreTrain-phase3-l6 | research/swarm_wave_prompts/phase3_lane_6_live_sniff_d10_d12.md
