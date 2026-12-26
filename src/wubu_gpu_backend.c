@@ -1,0 +1,898 @@
+/*
+ * wubu_gpu_backend.c -- WuBu C11 GPU backend runtime + CPU reference kernels.
+ *
+ * Pure C11. All GPU dispatch is optional (WUBU_USE_CUDA / WUBU_USE_HIP).
+ * On CPU-only hosts the reference kernels run on the host and detection
+ * cleanly reports the CPU fallback.
+ */
+#include "wubu_gpu_backend.h"
+
+#include <float.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#if defined(__unix__) || defined(__APPLE__)
+#include <dlfcn.h>
+#endif
+
+/* ------------------------------------------------------------------------- */
+/* Numerically stable scalar math (matches WuBu's Poincare conventions)       */
+/* ------------------------------------------------------------------------- */
+
+static double wubu_gpu_positive_floor(double v)
+{
+    return (v > 0.0) ? v : (double)FLT_MIN;
+}
+
+static double wubu_gpu_domain_limit(double domain_eps)
+{
+    double eps = (domain_eps > 0.0) ? domain_eps : (double)FLT_EPSILON;
+    double lim = 1.0 - eps;
+    if (!(lim < 1.0)) lim = 1.0 - (double)FLT_EPSILON;
+    return lim;
+}
+
+/* tanh(u)/u with cancellation-free small-u series. */
+static double hyp_tanh_over_u(double u)
+{
+    double u2 = u * u;
+    if (u2 < 1e-6) {
+        return 1.0 - u2 / 3.0 + (2.0 / 15.0) * u2 * u2
+                   - (17.0 / 315.0) * u2 * u2 * u2;
+    }
+    return tanh(u) / u;
+}
+
+/* d/du [tanh(u)/u]. */
+static double hyp_tanh_over_u_deriv(double u)
+{
+    double u2 = u * u;
+    if (u2 < 1e-6) {
+        return -2.0 * u / 3.0 + (8.0 / 15.0) * u * u2
+                   - (102.0 / 315.0) * u * u2 * u2;
+    }
+    double th = tanh(u);
+    return (u * (1.0 - th * th) - th) / u2;
+}
+
+/* atanh(u)/u with cancellation-free small-u series. */
+static double hyp_atanh_over_u(double u)
+{
+    double u2 = u * u;
+    if (u2 < 1e-6) {
+        return 1.0 + u2 / 3.0 + u2 * u2 / 5.0 + u2 * u2 * u2 / 7.0;
+    }
+    return atanh(u) / u;
+}
+
+/* d/du [atanh(u)/u]. */
+static double hyp_atanh_over_u_deriv(double u)
+{
+    double u2 = u * u;
+    if (u2 < 1e-6) {
+        return (2.0 / 3.0) * u + (4.0 / 5.0) * u * u2
+                   + (6.0 / 7.0) * u * u2 * u2;
+    }
+    double a = atanh(u);
+    return (u / (1.0 - u2) - a) / u2;
+}
+
+/* acosh(1 + x) evaluated as 2*asinh(sqrt(x/2)) for stability as x -> 0. */
+static double hyp_acosh1p(double x)
+{
+    if (!(x > 0.0)) return 0.0;
+    return 2.0 * asinh(sqrt(0.5 * x));
+}
+
+static void ball_clamp_row(float *row, size_t dim, double max_norm)
+{
+    if (!(max_norm > 0.0)) return;
+    double n2 = 0.0;
+    for (size_t i = 0; i < dim; i++) {
+        double x = (double)row[i];
+        n2 += x * x;
+    }
+    double lim2 = max_norm * max_norm;
+    if (n2 > lim2 && n2 > 0.0) {
+        double scale = max_norm / sqrt(n2);
+        for (size_t i = 0; i < dim; i++) row[i] = (float)((double)row[i] * scale);
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* CPU reference kernels                                                      */
+/* ------------------------------------------------------------------------- */
+
+static int cpu_mobius_add_f32(const WuBuGpuBallConfig *cfg,
+                              const float *u, const float *v, float *out,
+                              size_t batch, size_t dim)
+{
+    double c = (double)cfg->curvature;
+    double max_norm = (double)cfg->max_norm;
+    for (size_t b = 0; b < batch; b++) {
+        const float *ur = u + b * dim;
+        const float *vr = v + b * dim;
+        float *orow = out + b * dim;
+        double uu = 0.0, vv = 0.0, uv = 0.0;
+        for (size_t i = 0; i < dim; i++) {
+            double x = (double)ur[i];
+            double y = (double)vr[i];
+            uu += x * x;
+            vv += y * y;
+            uv += x * y;
+        }
+        double A = 1.0 + 2.0 * c * uv + c * vv;
+        double B = 1.0 - c * uu;
+        double D = 1.0 + 2.0 * c * uv + c * c * uu * vv;
+        D = wubu_gpu_positive_floor(D);
+        double a = A / D;
+        double bb = B / D;
+        for (size_t i = 0; i < dim; i++) {
+            orow[i] = (float)(a * (double)ur[i] + bb * (double)vr[i]);
+        }
+        ball_clamp_row(orow, dim, max_norm);
+    }
+    return 0;
+}
+
+static int cpu_expmap0_f32(const WuBuGpuBallConfig *cfg,
+                           const float *v, float *out, size_t batch, size_t dim)
+{
+    double c = (double)cfg->curvature;
+    double sc = sqrt(c);
+    double max_norm = (double)cfg->max_norm;
+    for (size_t b = 0; b < batch; b++) {
+        const float *vr = v + b * dim;
+        float *orow = out + b * dim;
+        double n2 = 0.0;
+        for (size_t i = 0; i < dim; i++) {
+            double x = (double)vr[i];
+            n2 += x * x;
+        }
+        double r = sqrt(n2);
+        double factor = hyp_tanh_over_u(sc * r);
+        for (size_t i = 0; i < dim; i++) {
+            orow[i] = (float)(factor * (double)vr[i]);
+        }
+        ball_clamp_row(orow, dim, max_norm);
+    }
+    return 0;
+}
+
+static int cpu_logmap0_f32(const WuBuGpuBallConfig *cfg,
+                           const float *y, float *out, size_t batch, size_t dim)
+{
+    double c = (double)cfg->curvature;
+    double sc = sqrt(c);
+    double lim = wubu_gpu_domain_limit((double)cfg->domain_eps);
+    for (size_t b = 0; b < batch; b++) {
+        const float *yr = y + b * dim;
+        float *orow = out + b * dim;
+        double n2 = 0.0;
+        for (size_t i = 0; i < dim; i++) {
+            double x = (double)yr[i];
+            n2 += x * x;
+        }
+        double u = sc * sqrt(n2);
+        if (u > lim) u = lim;
+        double factor = hyp_atanh_over_u(u);
+        for (size_t i = 0; i < dim; i++) {
+            orow[i] = (float)(factor * (double)yr[i]);
+        }
+    }
+    return 0;
+}
+
+static int cpu_expmap0_bwd_f32(const WuBuGpuBallConfig *cfg,
+                               const float *v, const float *dy, float *dv,
+                               float *dc_out, size_t batch, size_t dim)
+{
+    double c = (double)cfg->curvature;
+    double sc = sqrt(c);
+    for (size_t b = 0; b < batch; b++) {
+        const float *vr = v + b * dim;
+        const float *dyr = dy + b * dim;
+        float *dvr = dv + b * dim;
+        double n2 = 0.0, dot = 0.0;
+        for (size_t i = 0; i < dim; i++) {
+            double x = (double)vr[i];
+            double g = (double)dyr[i];
+            n2 += x * x;
+            dot += g * x;
+        }
+        double r = sqrt(n2);
+        if (r <= 0.0) {
+            for (size_t i = 0; i < dim; i++) dvr[i] = (float)((double)dyr[i]);
+            if (dc_out) dc_out[b] = 0.0f;
+            continue;
+        }
+        double u = sc * r;
+        double g = hyp_tanh_over_u(u);
+        double gp = hyp_tanh_over_u_deriv(u);
+        double coef = gp * (sc / r) * dot;
+        for (size_t i = 0; i < dim; i++) {
+            dvr[i] = (float)(g * (double)dyr[i] + coef * (double)vr[i]);
+        }
+        if (dc_out) dc_out[b] = (float)(gp * (r / (2.0 * sc)) * dot);
+    }
+    return 0;
+}
+
+static int cpu_logmap0_bwd_f32(const WuBuGpuBallConfig *cfg,
+                               const float *y, const float *dy, float *dy_out,
+                               float *dc_out, size_t batch, size_t dim)
+{
+    double c = (double)cfg->curvature;
+    double sc = sqrt(c);
+    double lim = wubu_gpu_domain_limit((double)cfg->domain_eps);
+    for (size_t b = 0; b < batch; b++) {
+        const float *yr = y + b * dim;
+        const float *dyr = dy + b * dim;
+        float *outr = dy_out + b * dim;
+        double n2 = 0.0, dot = 0.0;
+        for (size_t i = 0; i < dim; i++) {
+            double x = (double)yr[i];
+            double g = (double)dyr[i];
+            n2 += x * x;
+            dot += g * x;
+        }
+        double r = sqrt(n2);
+        if (r <= 0.0) {
+            for (size_t i = 0; i < dim; i++) outr[i] = (float)((double)dyr[i]);
+            if (dc_out) dc_out[b] = 0.0f;
+            continue;
+        }
+        double u = sc * r;
+        if (u > lim) u = lim;
+        double h = hyp_atanh_over_u(u);
+        double hp = hyp_atanh_over_u_deriv(u);
+        double coef = hp * (sc / r) * dot;
+        for (size_t i = 0; i < dim; i++) {
+            outr[i] = (float)(h * (double)dyr[i] + coef * (double)yr[i]);
+        }
+        if (dc_out) dc_out[b] = (float)(hp * (r / (2.0 * sc)) * dot);
+    }
+    return 0;
+}
+
+static int cpu_poincare_dist_f32(const WuBuGpuBallConfig *cfg,
+                                 const float *x, const float *y, float *out,
+                                 size_t batch, size_t dim)
+{
+    double c = (double)cfg->curvature;
+    double sc = sqrt(c);
+    for (size_t b = 0; b < batch; b++) {
+        const float *xr = x + b * dim;
+        const float *yr = y + b * dim;
+        double xx = 0.0, yy = 0.0, diff2 = 0.0;
+        for (size_t i = 0; i < dim; i++) {
+            double a = (double)xr[i];
+            double bb = (double)yr[i];
+            double d = a - bb;
+            xx += a * a;
+            yy += bb * bb;
+            diff2 += d * d;
+        }
+        double A = wubu_gpu_positive_floor(1.0 - c * xx);
+        double B = wubu_gpu_positive_floor(1.0 - c * yy);
+        double delta = 2.0 * c * diff2 / (A * B);
+        out[b] = (float)(hyp_acosh1p(delta) / sc);
+    }
+    return 0;
+}
+
+static int cpu_rmsnorm_f32(const WuBuGpuRmsNormConfig *cfg,
+                           const float *x, const float *weight, float *out,
+                           float *rrms_out, size_t batch, size_t dim)
+{
+    double eps = (double)cfg->eps;
+    if (!(eps > 0.0)) eps = (double)FLT_MIN;
+    double inv_dim = 1.0 / (double)dim;
+    for (size_t b = 0; b < batch; b++) {
+        const float *xr = x + b * dim;
+        float *orow = out + b * dim;
+        double ss = 0.0;
+        for (size_t i = 0; i < dim; i++) {
+            double v = (double)xr[i];
+            ss += v * v;
+        }
+        double mean = wubu_gpu_positive_floor(ss * inv_dim + eps);
+        double r = 1.0 / sqrt(mean);
+        if (rrms_out) rrms_out[b] = (float)r;
+        for (size_t i = 0; i < dim; i++) {
+            orow[i] = (float)((double)xr[i] * r * (double)weight[i]);
+        }
+    }
+    return 0;
+}
+
+static int cpu_rmsnorm_bwd_f32(const WuBuGpuRmsNormConfig *cfg,
+                               const float *x, const float *weight,
+                               const float *rrms, const float *dy,
+                               float *dx, float *dw, size_t batch, size_t dim)
+{
+    double eps = (double)cfg->eps;
+    if (!(eps > 0.0)) eps = (double)FLT_MIN;
+    double inv_dim = 1.0 / (double)dim;
+    for (size_t b = 0; b < batch; b++) {
+        const float *xr = x + b * dim;
+        const float *dyr = dy + b * dim;
+        float *dxr = dx + b * dim;
+        double r;
+        if (rrms) {
+            r = (double)rrms[b];
+        } else {
+            double ss = 0.0;
+            for (size_t i = 0; i < dim; i++) {
+                double v = (double)xr[i];
+                ss += v * v;
+            }
+            r = 1.0 / sqrt(wubu_gpu_positive_floor(ss * inv_dim + eps));
+        }
+        double dot = 0.0;
+        for (size_t i = 0; i < dim; i++) {
+            dot += (double)dyr[i] * (double)weight[i] * (double)xr[i];
+        }
+        double scf = r * r * dot * inv_dim;
+        for (size_t i = 0; i < dim; i++) {
+            double xv = (double)xr[i];
+            double g = (double)dyr[i];
+            dxr[i] = (float)(r * (g * (double)weight[i] - xv * scf));
+            if (dw) dw[i] = (float)((double)dw[i] + g * xv * r);
+        }
+    }
+    return 0;
+}
+
+static int cpu_gemm_f32(const WuBuGpuGemmConfig *cfg,
+                        float alpha, float beta,
+                        bool transpose_a, bool transpose_b,
+                        const float *A, const float *B, float *C,
+                        size_t M, size_t N, size_t K,
+                        size_t lda, size_t ldb, size_t ldc)
+{
+    (void)cfg;
+    double da = (double)alpha;
+    double db = (double)beta;
+    for (size_t i = 0; i < M; i++) {
+        for (size_t j = 0; j < N; j++) {
+            double acc = 0.0;
+            for (size_t k = 0; k < K; k++) {
+                double av = transpose_a ? (double)A[k * lda + i] : (double)A[i * lda + k];
+                double bv = transpose_b ? (double)B[j * ldb + k] : (double)B[k * ldb + j];
+                acc += av * bv;
+            }
+            double prev = (db != 0.0) ? (double)C[i * ldc + j] : 0.0;
+            C[i * ldc + j] = (float)(da * acc + db * prev);
+        }
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Detection, backend selection, buffer lifecycle                             */
+/* ------------------------------------------------------------------------- */
+
+static WuBuGpuDeviceInfo g_device_info;
+static bool g_device_probed = false;
+static bool g_initialized = false;
+
+const char *wubu_gpu_backend_name(WuBuGpuBackendKind kind)
+{
+    switch (kind) {
+    case WUBU_GPU_CUDA: return "cuda";
+    case WUBU_GPU_HIP: return "hip";
+    case WUBU_GPU_NONE_CPU:
+    default: return "cpu";
+    }
+}
+
+static bool probe_runtime_library(const char *libname, char *out, size_t out_cap)
+{
+#if defined(__unix__) || defined(__APPLE__)
+    void *handle = dlopen(libname, RTLD_NOW | RTLD_LOCAL);
+    if (!handle) return false;
+    dlclose(handle);
+    if (out && out_cap > 0u) {
+        snprintf(out, out_cap, "%s", libname);
+    }
+    return true;
+#else
+    (void)libname;
+    (void)out;
+    (void)out_cap;
+    return false;
+#endif
+}
+
+WuBuGpuBackendKind wubu_gpu_detect_device(WuBuGpuDeviceInfo *info)
+{
+    WuBuGpuDeviceInfo tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.kind = WUBU_GPU_NONE_CPU;
+    tmp.device_index = -1;
+    tmp.device_count = 0;
+    tmp.available = false;
+    snprintf(tmp.name, sizeof(tmp.name), "%s", "cpu-fallback");
+    snprintf(tmp.vendor, sizeof(tmp.vendor), "%s", "host");
+
+#if defined(WUBU_USE_CUDA)
+    {
+        int count = 0;
+        if (wubu_cuda_device_count(&count) == 0 && count > 0) {
+            tmp.kind = WUBU_GPU_CUDA;
+            tmp.device_count = count;
+            tmp.device_index = 0;
+            tmp.available = true;
+            tmp.probed_via_runtime = true;
+            (void)wubu_cuda_describe_device(0, &tmp);
+            tmp.kind = WUBU_GPU_CUDA;
+            tmp.device_count = count;
+            tmp.device_index = 0;
+            tmp.available = true;
+            tmp.probed_via_runtime = true;
+            if (info) *info = tmp;
+            return WUBU_GPU_CUDA;
+        }
+    }
+#elif defined(WUBU_USE_HIP)
+    {
+        int count = 0;
+        if (wubu_hip_device_count(&count) == 0 && count > 0) {
+            tmp.kind = WUBU_GPU_HIP;
+            tmp.device_count = count;
+            tmp.device_index = 0;
+            tmp.available = true;
+            tmp.probed_via_runtime = true;
+            (void)wubu_hip_describe_device(0, &tmp);
+            tmp.kind = WUBU_GPU_HIP;
+            tmp.device_count = count;
+            tmp.device_index = 0;
+            tmp.available = true;
+            tmp.probed_via_runtime = true;
+            if (info) *info = tmp;
+            return WUBU_GPU_HIP;
+        }
+    }
+#endif
+
+    if (probe_runtime_library("libcudart.so", tmp.probe_library, sizeof(tmp.probe_library))) {
+        tmp.probed_via_dlopen = true;
+        snprintf(tmp.name, sizeof(tmp.name), "%s", "cuda-runtime-detected");
+        snprintf(tmp.vendor, sizeof(tmp.vendor), "%s", "nvidia");
+    } else if (probe_runtime_library("libamdhip64.so", tmp.probe_library,
+                                     sizeof(tmp.probe_library))) {
+        tmp.probed_via_dlopen = true;
+        snprintf(tmp.name, sizeof(tmp.name), "%s", "hip-runtime-detected");
+        snprintf(tmp.vendor, sizeof(tmp.vendor), "%s", "amd");
+    }
+    tmp.kind = WUBU_GPU_NONE_CPU;
+    tmp.available = false;
+    if (info) *info = tmp;
+    return WUBU_GPU_NONE_CPU;
+}
+
+WuBuGpuBackendKind wubu_gpu_active_kind(void)
+{
+    if (!g_device_probed) {
+        (void)wubu_gpu_detect_device(&g_device_info);
+        g_device_probed = true;
+    }
+    return g_device_info.kind;
+}
+
+int wubu_gpu_global_init(void)
+{
+    if (!g_device_probed) {
+        (void)wubu_gpu_detect_device(&g_device_info);
+        g_device_probed = true;
+    }
+    g_initialized = true;
+    return 0;
+}
+
+void wubu_gpu_global_shutdown(void)
+{
+#if defined(WUBU_USE_CUDA)
+    wubu_cuda_sync();
+#elif defined(WUBU_USE_HIP)
+    wubu_hip_sync();
+#endif
+    g_initialized = false;
+}
+
+int wubu_gpu_buffer_alloc(WuBuGpuBuffer *buf, size_t bytes, bool device_resident)
+{
+    if (!buf) return -1;
+    memset(buf, 0, sizeof(*buf));
+    buf->kind = wubu_gpu_active_kind();
+    buf->device_resident = device_resident;
+    buf->bytes = bytes;
+    if (bytes == 0u) {
+        buf->data = NULL;
+        return 0;
+    }
+#if defined(WUBU_USE_CUDA)
+    if (buf->kind == WUBU_GPU_CUDA && device_resident) {
+        void *ptr = NULL;
+        if (wubu_cuda_buffer_alloc(&ptr, bytes) != 0) return -1;
+        buf->data = ptr;
+        buf->host_mapped = false;
+        return 0;
+    }
+#endif
+#if defined(WUBU_USE_HIP)
+    if (buf->kind == WUBU_GPU_HIP && device_resident) {
+        void *ptr = NULL;
+        if (wubu_hip_buffer_alloc(&ptr, bytes) != 0) return -1;
+        buf->data = ptr;
+        buf->host_mapped = false;
+        return 0;
+    }
+#endif
+    buf->data = malloc(bytes);
+    if (!buf->data) return -1;
+    buf->kind = WUBU_GPU_NONE_CPU;
+    buf->device_resident = false;
+    buf->host_mapped = true;
+    return 0;
+}
+
+int wubu_gpu_buffer_free(WuBuGpuBuffer *buf)
+{
+    if (!buf) return -1;
+    if (buf->data) {
+#if defined(WUBU_USE_CUDA)
+        if (buf->kind == WUBU_GPU_CUDA && buf->device_resident) {
+            wubu_cuda_buffer_free(buf->data);
+        } else
+#endif
+#if defined(WUBU_USE_HIP)
+        if (buf->kind == WUBU_GPU_HIP && buf->device_resident) {
+            wubu_hip_buffer_free(buf->data);
+        } else
+#endif
+        {
+            free(buf->data);
+        }
+    }
+    memset(buf, 0, sizeof(*buf));
+    return 0;
+}
+
+int wubu_gpu_buffer_write(WuBuGpuBuffer *buf, const void *src, size_t bytes)
+{
+    if (!buf || (!src && bytes > 0u) || bytes > buf->bytes) return -1;
+    if (bytes == 0u) return 0;
+    if (!buf->data) return -1;
+#if defined(WUBU_USE_CUDA)
+    if (buf->kind == WUBU_GPU_CUDA && buf->device_resident) {
+        return wubu_cuda_memcpy_h2d(buf->data, src, bytes);
+    }
+#endif
+#if defined(WUBU_USE_HIP)
+    if (buf->kind == WUBU_GPU_HIP && buf->device_resident) {
+        return wubu_hip_memcpy_h2d(buf->data, src, bytes);
+    }
+#endif
+    memcpy(buf->data, src, bytes);
+    return 0;
+}
+
+int wubu_gpu_buffer_read(void *dst, const WuBuGpuBuffer *buf, size_t bytes)
+{
+    if (!buf || (!dst && bytes > 0u) || bytes > buf->bytes) return -1;
+    if (bytes == 0u) return 0;
+    if (!buf->data) return -1;
+#if defined(WUBU_USE_CUDA)
+    if (buf->kind == WUBU_GPU_CUDA && buf->device_resident) {
+        return wubu_cuda_memcpy_d2h(dst, buf->data, bytes);
+    }
+#endif
+#if defined(WUBU_USE_HIP)
+    if (buf->kind == WUBU_GPU_HIP && buf->device_resident) {
+        return wubu_hip_memcpy_d2h(dst, buf->data, bytes);
+    }
+#endif
+    memcpy(dst, buf->data, bytes);
+    return 0;
+}
+
+void *wubu_gpu_buffer_host_ptr(WuBuGpuBuffer *buf)
+{
+    if (!buf) return NULL;
+    return buf->data;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Kernel validation + backend dispatch                                       */
+/* ------------------------------------------------------------------------- */
+
+static int validate_ball(const WuBuGpuBallConfig *cfg, size_t batch, size_t dim,
+                         const void *a, const void *b, const void *out)
+{
+    if (!cfg || !a || !b || !out || batch == 0u || dim == 0u) return -1;
+    if (!(cfg->curvature > 0.0f)) return -1;
+    if (cfg->block_size == 0u) return -1;
+    if (!(cfg->max_norm >= 0.0f)) return -1;
+    return 0;
+}
+
+int wubu_gpu_mobius_add_f32(const WuBuGpuBallConfig *cfg,
+                            const float *u, const float *v, float *out,
+                            size_t batch, size_t dim)
+{
+    if (validate_ball(cfg, batch, dim, u, v, out) != 0) return -1;
+#if defined(WUBU_USE_CUDA)
+    if (wubu_gpu_active_kind() == WUBU_GPU_CUDA) {
+        return wubu_cuda_mobius_add_f32(cfg, u, v, out, batch, dim);
+    }
+#endif
+#if defined(WUBU_USE_HIP)
+    if (wubu_gpu_active_kind() == WUBU_GPU_HIP) {
+        return wubu_hip_mobius_add_f32(cfg, u, v, out, batch, dim);
+    }
+#endif
+    return cpu_mobius_add_f32(cfg, u, v, out, batch, dim);
+}
+
+int wubu_gpu_expmap0_f32(const WuBuGpuBallConfig *cfg,
+                         const float *v, float *out, size_t batch, size_t dim)
+{
+    if (validate_ball(cfg, batch, dim, v, v, out) != 0) return -1;
+#if defined(WUBU_USE_CUDA)
+    if (wubu_gpu_active_kind() == WUBU_GPU_CUDA) {
+        return wubu_cuda_expmap0_f32(cfg, v, out, batch, dim);
+    }
+#endif
+#if defined(WUBU_USE_HIP)
+    if (wubu_gpu_active_kind() == WUBU_GPU_HIP) {
+        return wubu_hip_expmap0_f32(cfg, v, out, batch, dim);
+    }
+#endif
+    return cpu_expmap0_f32(cfg, v, out, batch, dim);
+}
+
+int wubu_gpu_logmap0_f32(const WuBuGpuBallConfig *cfg,
+                         const float *y, float *out, size_t batch, size_t dim)
+{
+    if (validate_ball(cfg, batch, dim, y, y, out) != 0) return -1;
+#if defined(WUBU_USE_CUDA)
+    if (wubu_gpu_active_kind() == WUBU_GPU_CUDA) {
+        return wubu_cuda_logmap0_f32(cfg, y, out, batch, dim);
+    }
+#endif
+#if defined(WUBU_USE_HIP)
+    if (wubu_gpu_active_kind() == WUBU_GPU_HIP) {
+        return wubu_hip_logmap0_f32(cfg, y, out, batch, dim);
+    }
+#endif
+    return cpu_logmap0_f32(cfg, y, out, batch, dim);
+}
+
+int wubu_gpu_expmap0_bwd_f32(const WuBuGpuBallConfig *cfg,
+                             const float *v, const float *dy, float *dv,
+                             float *dc_out, size_t batch, size_t dim)
+{
+    if (validate_ball(cfg, batch, dim, v, dy, dv) != 0) return -1;
+#if defined(WUBU_USE_CUDA)
+    if (wubu_gpu_active_kind() == WUBU_GPU_CUDA) {
+        return wubu_cuda_expmap0_bwd_f32(cfg, v, dy, dv, dc_out, batch, dim);
+    }
+#endif
+#if defined(WUBU_USE_HIP)
+    if (wubu_gpu_active_kind() == WUBU_GPU_HIP) {
+        return wubu_hip_expmap0_bwd_f32(cfg, v, dy, dv, dc_out, batch, dim);
+    }
+#endif
+    return cpu_expmap0_bwd_f32(cfg, v, dy, dv, dc_out, batch, dim);
+}
+
+int wubu_gpu_logmap0_bwd_f32(const WuBuGpuBallConfig *cfg,
+                             const float *y, const float *dy, float *dy_out,
+                             float *dc_out, size_t batch, size_t dim)
+{
+    if (validate_ball(cfg, batch, dim, y, dy, dy_out) != 0) return -1;
+#if defined(WUBU_USE_CUDA)
+    if (wubu_gpu_active_kind() == WUBU_GPU_CUDA) {
+        return wubu_cuda_logmap0_bwd_f32(cfg, y, dy, dy_out, dc_out, batch, dim);
+    }
+#endif
+#if defined(WUBU_USE_HIP)
+    if (wubu_gpu_active_kind() == WUBU_GPU_HIP) {
+        return wubu_hip_logmap0_bwd_f32(cfg, y, dy, dy_out, dc_out, batch, dim);
+    }
+#endif
+    return cpu_logmap0_bwd_f32(cfg, y, dy, dy_out, dc_out, batch, dim);
+}
+
+int wubu_gpu_poincare_dist_f32(const WuBuGpuBallConfig *cfg,
+                               const float *x, const float *y, float *out,
+                               size_t batch, size_t dim)
+{
+    if (validate_ball(cfg, batch, dim, x, y, out) != 0) return -1;
+#if defined(WUBU_USE_CUDA)
+    if (wubu_gpu_active_kind() == WUBU_GPU_CUDA) {
+        return wubu_cuda_poincare_dist_f32(cfg, x, y, out, batch, dim);
+    }
+#endif
+#if defined(WUBU_USE_HIP)
+    if (wubu_gpu_active_kind() == WUBU_GPU_HIP) {
+        return wubu_hip_poincare_dist_f32(cfg, x, y, out, batch, dim);
+    }
+#endif
+    return cpu_poincare_dist_f32(cfg, x, y, out, batch, dim);
+}
+
+int wubu_gpu_rmsnorm_f32(const WuBuGpuRmsNormConfig *cfg,
+                         const float *x, const float *weight, float *out,
+                         float *rrms_out, size_t batch, size_t dim)
+{
+    if (!cfg || !x || !weight || !out || batch == 0u || dim == 0u) return -1;
+    if (cfg->block_size == 0u) return -1;
+#if defined(WUBU_USE_CUDA)
+    if (wubu_gpu_active_kind() == WUBU_GPU_CUDA) {
+        return wubu_cuda_rmsnorm_f32(cfg, x, weight, out, rrms_out, batch, dim);
+    }
+#endif
+#if defined(WUBU_USE_HIP)
+    if (wubu_gpu_active_kind() == WUBU_GPU_HIP) {
+        return wubu_hip_rmsnorm_f32(cfg, x, weight, out, rrms_out, batch, dim);
+    }
+#endif
+    return cpu_rmsnorm_f32(cfg, x, weight, out, rrms_out, batch, dim);
+}
+
+int wubu_gpu_rmsnorm_bwd_f32(const WuBuGpuRmsNormConfig *cfg,
+                             const float *x, const float *weight,
+                             const float *rrms, const float *dy,
+                             float *dx, float *dw, size_t batch, size_t dim)
+{
+    if (!cfg || !x || !weight || !dy || !dx || batch == 0u || dim == 0u) return -1;
+    if (cfg->block_size == 0u) return -1;
+#if defined(WUBU_USE_CUDA)
+    if (wubu_gpu_active_kind() == WUBU_GPU_CUDA) {
+        return wubu_cuda_rmsnorm_bwd_f32(cfg, x, weight, rrms, dy, dx, dw, batch, dim);
+    }
+#endif
+#if defined(WUBU_USE_HIP)
+    if (wubu_gpu_active_kind() == WUBU_GPU_HIP) {
+        return wubu_hip_rmsnorm_bwd_f32(cfg, x, weight, rrms, dy, dx, dw, batch, dim);
+    }
+#endif
+    return cpu_rmsnorm_bwd_f32(cfg, x, weight, rrms, dy, dx, dw, batch, dim);
+}
+
+int wubu_gpu_gemm_f32(const WuBuGpuGemmConfig *cfg,
+                      float alpha, float beta,
+                      bool transpose_a, bool transpose_b,
+                      const float *A, const float *B, float *C,
+                      size_t M, size_t N, size_t K,
+                      size_t lda, size_t ldb, size_t ldc)
+{
+    if (!cfg || !A || !B || !C) return -1;
+    if (cfg->tile_m == 0u || cfg->tile_n == 0u || cfg->tile_k == 0u) return -1;
+    if (M == 0u || N == 0u || K == 0u) return 0;
+    size_t min_lda = transpose_a ? M : K;
+    size_t min_ldb = transpose_b ? K : N;
+    if (lda < min_lda || ldb < min_ldb || ldc < N) return -1;
+#if defined(WUBU_USE_CUDA)
+    if (wubu_gpu_active_kind() == WUBU_GPU_CUDA) {
+        return wubu_cuda_gemm_f32(cfg, alpha, beta, transpose_a, transpose_b,
+                                  A, B, C, M, N, K, lda, ldb, ldc);
+    }
+#endif
+#if defined(WUBU_USE_HIP)
+    if (wubu_gpu_active_kind() == WUBU_GPU_HIP) {
+        return wubu_hip_gemm_f32(cfg, alpha, beta, transpose_a, transpose_b,
+                                 A, B, C, M, N, K, lda, ldb, ldc);
+    }
+#endif
+    return cpu_gemm_f32(cfg, alpha, beta, transpose_a, transpose_b,
+                        A, B, C, M, N, K, lda, ldb, ldc);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Real throughput micro-benchmark                                            */
+/* ------------------------------------------------------------------------- */
+
+int wubu_gpu_self_bench(const WuBuGpuBenchConfig *cfg, WuBuGpuBenchResult *out)
+{
+    if (!cfg || !out) return -1;
+    memset(out, 0, sizeof(*out));
+    if (cfg->batch == 0u || cfg->dim == 0u || cfg->iterations == 0u) return -1;
+    if (!(cfg->curvature > 0.0f) || cfg->block_size == 0u) return -1;
+
+    WuBuGpuBackendKind kind = wubu_gpu_active_kind();
+    out->kind = kind;
+    snprintf(out->backend_name, sizeof(out->backend_name), "%s",
+             wubu_gpu_backend_name(kind));
+    out->iterations = cfg->iterations;
+
+    size_t elems = cfg->batch * cfg->dim;
+    if (elems == 0u || elems > (SIZE_MAX / sizeof(float))) return -1;
+    float *buf_a = (float *)calloc(elems, sizeof(float));
+    float *buf_b = (float *)calloc(elems, sizeof(float));
+    float *buf_c = (float *)calloc(elems, sizeof(float));
+    float *buf_d = (float *)calloc(elems, sizeof(float));
+    if (!buf_a || !buf_b || !buf_c || !buf_d) {
+        free(buf_a);
+        free(buf_b);
+        free(buf_c);
+        free(buf_d);
+        return -1;
+    }
+
+    double scale = 1.0 / sqrt((double)cfg->curvature);
+    double fill_amp = 0.25 * scale;
+    if (!(fill_amp > 0.0)) fill_amp = 0.25;
+    for (size_t i = 0; i < elems; i++) {
+        double t = (double)(i % 97u) / 97.0 - 0.5;
+        buf_a[i] = (float)(fill_amp * 2.0 * t);
+        buf_b[i] = (float)(fill_amp * 0.5 * (double)((i % 31u) - 15) / 15.0);
+        buf_c[i] = 1.0f;
+        buf_d[i] = 0.5f;
+    }
+
+    WuBuGpuBallConfig bcfg;
+    bcfg.curvature = cfg->curvature;
+    bcfg.max_norm = cfg->max_norm;
+    bcfg.domain_eps = cfg->domain_eps;
+    bcfg.block_size = cfg->block_size;
+
+    WuBuGpuRmsNormConfig rcfg;
+    rcfg.eps = cfg->rmsnorm_eps;
+    rcfg.block_size = cfg->block_size;
+
+    int rc = 0;
+    double checksum = 0.0;
+    struct timespec t0, t1;
+    timespec_get(&t0, TIME_UTC);
+    for (size_t it = 0; it < cfg->iterations; it++) {
+        if (wubu_gpu_mobius_add_f32(&bcfg, buf_a, buf_b, buf_c, cfg->batch, cfg->dim) != 0) {
+            rc = -1;
+            break;
+        }
+        if (wubu_gpu_expmap0_f32(&bcfg, buf_c, buf_d, cfg->batch, cfg->dim) != 0) {
+            rc = -1;
+            break;
+        }
+        if (wubu_gpu_logmap0_f32(&bcfg, buf_d, buf_c, cfg->batch, cfg->dim) != 0) {
+            rc = -1;
+            break;
+        }
+        if (wubu_gpu_rmsnorm_f32(&rcfg, buf_c, buf_a, buf_d, NULL,
+                                 cfg->batch, cfg->dim) != 0) {
+            rc = -1;
+            break;
+        }
+        checksum += (double)buf_d[0] + (double)buf_c[elems - 1u];
+    }
+    timespec_get(&t1, TIME_UTC);
+
+    free(buf_a);
+    free(buf_b);
+    free(buf_c);
+    free(buf_d);
+    if (rc != 0) return -1;
+
+    double elapsed = (double)(t1.tv_sec - t0.tv_sec)
+                   + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-9;
+    if (!(elapsed > 0.0)) elapsed = 1e-9;
+
+    /* Four kernel passes per iteration over batch*dim elements. */
+    size_t element_visits = elems * cfg->iterations * 4u;
+    double flops = (double)element_visits * 7.0;
+    out->elapsed_ms = elapsed * 1e3;
+    out->gflops = flops / (elapsed * 1e9);
+    out->elements_per_sec = (double)element_visits / elapsed;
+    out->elements_processed = element_visits;
+    out->checksum = checksum;
+    out->ok = (out->gflops > 0.0) && (out->elements_per_sec > 0.0) &&
+              isfinite(out->gflops) && isfinite(out->elements_per_sec);
+    (void)g_initialized;
+    return out->ok ? 0 : -1;
+}

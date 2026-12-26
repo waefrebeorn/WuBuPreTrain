@@ -1,0 +1,237 @@
+/*
+ * wubu_gpu_backend.h -- WuBu pure-C11 GPU acceleration backend ABI.
+ *
+ * Backend abstraction for the WuBu Poincare-ball and linear/norm kernels.
+ * The public API is pure C11 and always builds on CPU-only hosts with no GPU
+ * SDK dependency. When compiled with -DWUBU_USE_CUDA or -DWUBU_USE_HIP the
+ * matching device translation unit supplies the wubu_cuda_* / wubu_hip_*
+ * C-ABI hooks. A runtime dlopen probe of libcudart.so / libamdhip64.so reports
+ * available GPU runtimes even on CPU-only builds.
+ *
+ * Every curvature c, ball radius clamp, epsilon, transpose flag, dimension and
+ * tile/block size is a runtime parameter supplied by the caller.
+ */
+#ifndef WUBU_GPU_BACKEND_H
+#define WUBU_GPU_BACKEND_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum WuBuGpuBackendKind {
+    WUBU_GPU_NONE_CPU = 0,
+    WUBU_GPU_CUDA = 1,
+    WUBU_GPU_HIP = 2
+} WuBuGpuBackendKind;
+
+typedef struct WuBuGpuDeviceInfo {
+    WuBuGpuBackendKind kind;
+    int device_index;
+    int device_count;
+    char name[128];
+    char vendor[64];
+    size_t global_mem_bytes;
+    int compute_major;
+    int compute_minor;
+    int multiprocessor_count;
+    bool available;
+    bool probed_via_runtime;
+    bool probed_via_dlopen;
+    char probe_library[64];
+} WuBuGpuDeviceInfo;
+
+typedef struct WuBuGpuBuffer {
+    void *data;
+    size_t bytes;
+    WuBuGpuBackendKind kind;
+    bool device_resident;
+    bool host_mapped;
+} WuBuGpuBuffer;
+
+/* Runtime kernel parameters. Curvature c > 0, max_norm <= 0 disables the
+ * Euclidean radius clamp, domain_eps <= 0 falls back to FLT_EPSILON, and every
+ * block/tile size is caller supplied. */
+typedef struct WuBuGpuBallConfig {
+    float curvature;
+    float max_norm;
+    float domain_eps;
+    unsigned int block_size;
+} WuBuGpuBallConfig;
+
+typedef struct WuBuGpuRmsNormConfig {
+    float eps;
+    unsigned int block_size;
+} WuBuGpuRmsNormConfig;
+
+typedef struct WuBuGpuGemmConfig {
+    unsigned int tile_m;
+    unsigned int tile_n;
+    unsigned int tile_k;
+} WuBuGpuGemmConfig;
+
+typedef struct WuBuGpuBenchConfig {
+    size_t batch;
+    size_t dim;
+    size_t iterations;
+    float curvature;
+    float max_norm;
+    float domain_eps;
+    float rmsnorm_eps;
+    unsigned int block_size;
+} WuBuGpuBenchConfig;
+
+typedef struct WuBuGpuBenchResult {
+    WuBuGpuBackendKind kind;
+    char backend_name[32];
+    double elapsed_ms;
+    double gflops;
+    double elements_per_sec;
+    size_t elements_processed;
+    size_t iterations;
+    double checksum;
+    bool ok;
+} WuBuGpuBenchResult;
+
+/* Detection and lifecycle. */
+WuBuGpuBackendKind wubu_gpu_detect_device(WuBuGpuDeviceInfo *info);
+WuBuGpuBackendKind wubu_gpu_active_kind(void);
+const char *wubu_gpu_backend_name(WuBuGpuBackendKind kind);
+int wubu_gpu_global_init(void);
+void wubu_gpu_global_shutdown(void);
+
+/* Host/device memory buffer abstraction. */
+int wubu_gpu_buffer_alloc(WuBuGpuBuffer *buf, size_t bytes, bool device_resident);
+int wubu_gpu_buffer_free(WuBuGpuBuffer *buf);
+int wubu_gpu_buffer_write(WuBuGpuBuffer *buf, const void *src, size_t bytes);
+int wubu_gpu_buffer_read(void *dst, const WuBuGpuBuffer *buf, size_t bytes);
+void *wubu_gpu_buffer_host_ptr(WuBuGpuBuffer *buf);
+
+/* Batched Poincare-ball kernels (row layout [batch, dim]). */
+int wubu_gpu_mobius_add_f32(const WuBuGpuBallConfig *cfg,
+                            const float *u, const float *v, float *out,
+                            size_t batch, size_t dim);
+int wubu_gpu_expmap0_f32(const WuBuGpuBallConfig *cfg,
+                         const float *v, float *out, size_t batch, size_t dim);
+int wubu_gpu_logmap0_f32(const WuBuGpuBallConfig *cfg,
+                         const float *y, float *out, size_t batch, size_t dim);
+int wubu_gpu_expmap0_bwd_f32(const WuBuGpuBallConfig *cfg,
+                             const float *v, const float *dy, float *dv,
+                             float *dc_out, size_t batch, size_t dim);
+int wubu_gpu_logmap0_bwd_f32(const WuBuGpuBallConfig *cfg,
+                             const float *y, const float *dy, float *dy_out,
+                             float *dc_out, size_t batch, size_t dim);
+int wubu_gpu_poincare_dist_f32(const WuBuGpuBallConfig *cfg,
+                               const float *x, const float *y, float *out,
+                               size_t batch, size_t dim);
+
+/* RMSNorm forward and backward. dw is accumulated (must be pre-zeroed). */
+int wubu_gpu_rmsnorm_f32(const WuBuGpuRmsNormConfig *cfg,
+                         const float *x, const float *weight, float *out,
+                         float *rrms_out, size_t batch, size_t dim);
+int wubu_gpu_rmsnorm_bwd_f32(const WuBuGpuRmsNormConfig *cfg,
+                             const float *x, const float *weight,
+                             const float *rrms, const float *dy,
+                             float *dx, float *dw, size_t batch, size_t dim);
+
+/* Row-major GEMM: C = alpha * op(A) @ op(B) + beta * C. */
+int wubu_gpu_gemm_f32(const WuBuGpuGemmConfig *cfg,
+                      float alpha, float beta,
+                      bool transpose_a, bool transpose_b,
+                      const float *A, const float *B, float *C,
+                      size_t M, size_t N, size_t K,
+                      size_t lda, size_t ldb, size_t ldc);
+
+/* Real throughput micro-benchmark over the batched kernels. */
+int wubu_gpu_self_bench(const WuBuGpuBenchConfig *cfg, WuBuGpuBenchResult *out);
+
+#if defined(WUBU_USE_CUDA) && defined(WUBU_USE_HIP)
+#error "Compile with at most one of WUBU_USE_CUDA and WUBU_USE_HIP"
+#endif
+
+#if defined(WUBU_USE_CUDA)
+int wubu_cuda_device_count(int *out_count);
+int wubu_cuda_describe_device(int index, WuBuGpuDeviceInfo *info);
+int wubu_cuda_buffer_alloc(void **ptr, size_t bytes);
+void wubu_cuda_buffer_free(void *ptr);
+int wubu_cuda_memcpy_h2d(void *dst, const void *src, size_t bytes);
+int wubu_cuda_memcpy_d2h(void *dst, const void *src, size_t bytes);
+int wubu_cuda_mobius_add_f32(const WuBuGpuBallConfig *cfg,
+                             const float *u, const float *v, float *out,
+                             size_t batch, size_t dim);
+int wubu_cuda_expmap0_f32(const WuBuGpuBallConfig *cfg,
+                          const float *v, float *out, size_t batch, size_t dim);
+int wubu_cuda_logmap0_f32(const WuBuGpuBallConfig *cfg,
+                          const float *y, float *out, size_t batch, size_t dim);
+int wubu_cuda_expmap0_bwd_f32(const WuBuGpuBallConfig *cfg,
+                              const float *v, const float *dy, float *dv,
+                              float *dc_out, size_t batch, size_t dim);
+int wubu_cuda_logmap0_bwd_f32(const WuBuGpuBallConfig *cfg,
+                              const float *y, const float *dy, float *dy_out,
+                              float *dc_out, size_t batch, size_t dim);
+int wubu_cuda_poincare_dist_f32(const WuBuGpuBallConfig *cfg,
+                                const float *x, const float *y, float *out,
+                                size_t batch, size_t dim);
+int wubu_cuda_rmsnorm_f32(const WuBuGpuRmsNormConfig *cfg,
+                          const float *x, const float *weight, float *out,
+                          float *rrms_out, size_t batch, size_t dim);
+int wubu_cuda_rmsnorm_bwd_f32(const WuBuGpuRmsNormConfig *cfg,
+                              const float *x, const float *weight,
+                              const float *rrms, const float *dy,
+                              float *dx, float *dw, size_t batch, size_t dim);
+int wubu_cuda_gemm_f32(const WuBuGpuGemmConfig *cfg,
+                       float alpha, float beta,
+                       bool transpose_a, bool transpose_b,
+                       const float *A, const float *B, float *C,
+                       size_t M, size_t N, size_t K,
+                       size_t lda, size_t ldb, size_t ldc);
+void wubu_cuda_sync(void);
+#endif
+
+#if defined(WUBU_USE_HIP)
+int wubu_hip_device_count(int *out_count);
+int wubu_hip_describe_device(int index, WuBuGpuDeviceInfo *info);
+int wubu_hip_buffer_alloc(void **ptr, size_t bytes);
+void wubu_hip_buffer_free(void *ptr);
+int wubu_hip_memcpy_h2d(void *dst, const void *src, size_t bytes);
+int wubu_hip_memcpy_d2h(void *dst, const void *src, size_t bytes);
+int wubu_hip_mobius_add_f32(const WuBuGpuBallConfig *cfg,
+                            const float *u, const float *v, float *out,
+                            size_t batch, size_t dim);
+int wubu_hip_expmap0_f32(const WuBuGpuBallConfig *cfg,
+                         const float *v, float *out, size_t batch, size_t dim);
+int wubu_hip_logmap0_f32(const WuBuGpuBallConfig *cfg,
+                         const float *y, float *out, size_t batch, size_t dim);
+int wubu_hip_expmap0_bwd_f32(const WuBuGpuBallConfig *cfg,
+                             const float *v, const float *dy, float *dv,
+                             float *dc_out, size_t batch, size_t dim);
+int wubu_hip_logmap0_bwd_f32(const WuBuGpuBallConfig *cfg,
+                             const float *y, const float *dy, float *dy_out,
+                             float *dc_out, size_t batch, size_t dim);
+int wubu_hip_poincare_dist_f32(const WuBuGpuBallConfig *cfg,
+                               const float *x, const float *y, float *out,
+                               size_t batch, size_t dim);
+int wubu_hip_rmsnorm_f32(const WuBuGpuRmsNormConfig *cfg,
+                         const float *x, const float *weight, float *out,
+                         float *rrms_out, size_t batch, size_t dim);
+int wubu_hip_rmsnorm_bwd_f32(const WuBuGpuRmsNormConfig *cfg,
+                             const float *x, const float *weight,
+                             const float *rrms, const float *dy,
+                             float *dx, float *dw, size_t batch, size_t dim);
+int wubu_hip_gemm_f32(const WuBuGpuGemmConfig *cfg,
+                      float alpha, float beta,
+                      bool transpose_a, bool transpose_b,
+                      const float *A, const float *B, float *C,
+                      size_t M, size_t N, size_t K,
+                      size_t lda, size_t ldb, size_t ldc);
+void wubu_hip_sync(void);
+#endif
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* WUBU_GPU_BACKEND_H */
