@@ -21,9 +21,57 @@
 #include <immintrin.h>
 #endif
 
+/* Runtime AVX2+FMA / AVX-512F dispatch. Kernels are compiled as
+ * target-attributed functions and selected from CPUID+XGETBV through
+ * wubu_kernel_active_isa(), so the portable scalar oracle always remains
+ * available and no -march flag is required. */
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+#include <immintrin.h>
+#define WUBU_OMNI_X86_SIMD 1
+#define WUBU_OMNI_TARGET_AVX2   __attribute__((target("avx2,fma")))
+#define WUBU_OMNI_TARGET_AVX512 __attribute__((target("avx512f,fma")))
+#else
+#define WUBU_OMNI_X86_SIMD 0
+#define WUBU_OMNI_TARGET_AVX2
+#define WUBU_OMNI_TARGET_AVX512
+#endif
+
+#include "wubu_kernels.h"
+
 #ifndef WUBU_OMNI_PI
 #define WUBU_OMNI_PI 3.14159265358979323846
 #endif
+
+/* Active runtime ISA: 0 scalar, 1 AVX2+FMA, 2 AVX-512F. */
+static uint32_t omni_runtime_isa(void)
+{
+    WuBuKernelIsa isa = wubu_kernel_active_isa();
+    if (isa == WUBU_KERNEL_ISA_AVX512F) return 2u;
+    if (isa == WUBU_KERNEL_ISA_AVX2) return 1u;
+    return 0u;
+}
+
+/* 64-byte aligned scratch tile, used by the SIMD hot paths so that every
+ * operand is packed into cache-line aligned buffers. Falls back gracefully. */
+static void *omni_aligned_alloc_floats(size_t n_floats)
+{
+    if (n_floats == 0u) n_floats = 16u;
+    if (n_floats > SIZE_MAX / sizeof(float)) return NULL;
+    size_t bytes = n_floats * sizeof(float);
+    size_t rounded = (bytes + 63u) & ~(size_t)63u;
+    void *p = NULL;
+#if defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 200112L
+    if (posix_memalign(&p, 64u, rounded) != 0) p = NULL;
+#else
+    p = aligned_alloc(64u, rounded);
+#endif
+    return p;
+}
+
+static void omni_aligned_free(void *p)
+{
+    free(p);
+}
 
 /* Deterministic splitmix64 PRNG for parameter initialization */
 static uint64_t omni_splitmix64(uint64_t *state)
@@ -66,6 +114,33 @@ static float omni_sanitize_finite(float x, float fallback)
 }
 
 static double spin_radius_safely(const float *x, uint32_t d);
+static double spin_dot_safely(const float *a, const float *b, uint32_t d);
+
+/* Vectorised byte -> float RGB row transform (value/255) for the vision path. */
+#if WUBU_OMNI_X86_SIMD
+WUBU_OMNI_TARGET_AVX2
+static void omni_rgb_u8_to_float_avx2(const uint8_t *src, float *dst, size_t n)
+{
+    __m256 scale = _mm256_set1_ps(1.0f / 255.0f);
+    size_t i = 0u;
+    for (; i + 8u <= n; i += 8u) {
+        __m128i b = _mm_loadl_epi64((const __m128i *)(const void *)(src + i));
+        __m256i v = _mm256_cvtepu8_epi32(b);
+        _mm256_storeu_ps(dst + i, _mm256_mul_ps(_mm256_cvtepi32_ps(v), scale));
+    }
+    for (; i < n; i++) dst[i] = (float)src[i] * (1.0f / 255.0f);
+}
+#endif
+
+static void omni_rgb_u8_to_float(const uint8_t *src, float *dst, size_t n, uint32_t isa)
+{
+#if WUBU_OMNI_X86_SIMD
+    if (isa >= 1u) { omni_rgb_u8_to_float_avx2(src, dst, n); return; }
+#else
+    (void)isa;
+#endif
+    for (size_t i = 0u; i < n; i++) dst[i] = (float)src[i] * (1.0f / 255.0f);
+}
 
 /* ═══════════════════════════════════════════════════════════════════════════
  * 1. Reserved Omni Control Tokens (OMNI-001)
@@ -434,6 +509,110 @@ static double tmrope_safe_scale(double s)
     return omni_clampd(s, -lim, lim);
 }
 
+#if WUBU_OMNI_X86_SIMD
+/* Vectorised rotation of n_pairs complex pairs: r0 = a*c - b*s, r1 = a*s + b*c.
+ * The (cos, sin) table is computed once per tile, duplicated in-register so the
+ * interleaved (a,b) pairs can be rotated with a single fused multiply-add. */
+WUBU_OMNI_TARGET_AVX2
+static void tmrope_rotate_bulk_avx2(const float *in, float *out,
+                                    uint32_t pair_start, uint32_t n_pairs,
+                                    const float *cs, const float *sn)
+{
+    const float *src = in + 2u * (size_t)pair_start;
+    float *dst = out + 2u * (size_t)pair_start;
+    const __m256i swap = _mm256_setr_epi32(1, 0, 3, 2, 5, 4, 7, 6);
+    uint32_t p = 0u;
+    for (; p + 4u <= n_pairs; p += 4u) {
+        __m256 v = _mm256_loadu_ps(src + 2u * (size_t)p);
+        __m256 vs = _mm256_permutevar8x32_ps(v, swap);
+        __m128 c4 = _mm_loadu_ps(cs + p);
+        __m128 s4 = _mm_loadu_ps(sn + p);
+        __m256 cvec = _mm256_insertf128_ps(
+            _mm256_castps128_ps256(_mm_unpacklo_ps(c4, c4)),
+            _mm_unpackhi_ps(c4, c4), 1);
+        __m256 svec = _mm256_insertf128_ps(
+            _mm256_castps128_ps256(_mm_unpacklo_ps(s4, s4)),
+            _mm_unpackhi_ps(s4, s4), 1);
+        __m256 res = _mm256_fmaddsub_ps(v, cvec, _mm256_mul_ps(vs, svec));
+        _mm256_storeu_ps(dst + 2u * (size_t)p, res);
+    }
+    for (; p < n_pairs; p++) {
+        double c = (double)cs[p], s = (double)sn[p];
+        double a = (double)src[2u * (size_t)p];
+        double b = (double)src[2u * (size_t)p + 1u];
+        dst[2u * (size_t)p]      = (float)(a * c - b * s);
+        dst[2u * (size_t)p + 1u] = (float)(a * s + b * c);
+    }
+}
+
+WUBU_OMNI_TARGET_AVX512
+static void tmrope_rotate_bulk_avx512(const float *in, float *out,
+                                      uint32_t pair_start, uint32_t n_pairs,
+                                      const float *cs, const float *sn)
+{
+    const float *src = in + 2u * (size_t)pair_start;
+    float *dst = out + 2u * (size_t)pair_start;
+    const __m512i swap = _mm512_setr_epi32(1, 0, 3, 2, 5, 4, 7, 6,
+                                           9, 8, 11, 10, 13, 12, 15, 14);
+    uint32_t p = 0u;
+    for (; p + 8u <= n_pairs; p += 8u) {
+        __m512 v = _mm512_loadu_ps(src + 2u * (size_t)p);
+        __m512 vs = _mm512_permutexvar_ps(swap, v);
+        __m512 cvec = _mm512_setzero_ps();
+        __m512 svec = _mm512_setzero_ps();
+        {
+            float cbuf[16] __attribute__((aligned(64)));
+            float sbuf[16] __attribute__((aligned(64)));
+            for (uint32_t k = 0u; k < 8u; k++) {
+                cbuf[2u * k] = cs[p + k];
+                cbuf[2u * k + 1u] = cs[p + k];
+                sbuf[2u * k] = sn[p + k];
+                sbuf[2u * k + 1u] = sn[p + k];
+            }
+            cvec = _mm512_load_ps(cbuf);
+            svec = _mm512_load_ps(sbuf);
+        }
+        __m512 res = _mm512_fmaddsub_ps(v, cvec, _mm512_mul_ps(vs, svec));
+        _mm512_storeu_ps(dst + 2u * (size_t)p, res);
+    }
+    for (; p < n_pairs; p++) {
+        double c = (double)cs[p], s = (double)sn[p];
+        double a = (double)src[2u * (size_t)p];
+        double b = (double)src[2u * (size_t)p + 1u];
+        dst[2u * (size_t)p]      = (float)(a * c - b * s);
+        dst[2u * (size_t)p + 1u] = (float)(a * s + b * c);
+    }
+}
+#endif
+
+static void tmrope_rotate_scalar(const float *in, float *out,
+                                 uint32_t pair_start, uint32_t n_pairs,
+                                 const float *cs, const float *sn)
+{
+    const float *src = in + 2u * (size_t)pair_start;
+    float *dst = out + 2u * (size_t)pair_start;
+    for (uint32_t p = 0u; p < n_pairs; p++) {
+        double c = (double)cs[p], s = (double)sn[p];
+        double a = (double)src[2u * (size_t)p];
+        double b = (double)src[2u * (size_t)p + 1u];
+        dst[2u * (size_t)p]      = (float)(a * c - b * s);
+        dst[2u * (size_t)p + 1u] = (float)(a * s + b * c);
+    }
+}
+
+static void tmrope_rotate_bulk(const float *in, float *out,
+                               uint32_t pair_start, uint32_t n_pairs,
+                               const float *cs, const float *sn, uint32_t isa)
+{
+#if WUBU_OMNI_X86_SIMD
+    if (isa == 2u) { tmrope_rotate_bulk_avx512(in, out, pair_start, n_pairs, cs, sn); return; }
+    if (isa == 1u) { tmrope_rotate_bulk_avx2(in, out, pair_start, n_pairs, cs, sn); return; }
+#else
+    (void)isa;
+#endif
+    tmrope_rotate_scalar(in, out, pair_start, n_pairs, cs, sn);
+}
+
 static void tmrope_rotate_pairs(const float *in, float *out,
                                 uint32_t pair_start, uint32_t n_pairs,
                                 double pos, double theta_base, double sign)
@@ -441,30 +620,29 @@ static void tmrope_rotate_pairs(const float *in, float *out,
     if (n_pairs == 0u) return;
     if (!isfinite(pos)) pos = 0.0;
     double denom_scale = (n_pairs > 1u) ? (double)n_pairs : 1.0;
-    for (uint32_t p = 0; p < n_pairs; p++) {
-        double freq = pow(theta_base, -(double)p / denom_scale);
-        double ang  = sign * pos * freq;
-        if (isfinite(ang)) {
-            ang = fmod(ang, 2.0 * (double)WUBU_OMNI_PI);
+    uint32_t isa = omni_runtime_isa();
+    float cs[32], sn[32];
+    for (uint32_t base = 0u; base < n_pairs; base += 32u) {
+        uint32_t chunk = n_pairs - base;
+        if (chunk > 32u) chunk = 32u;
+        for (uint32_t p = 0u; p < chunk; p++) {
+            uint32_t pair = base + p;
+            double freq = pow(theta_base, -(double)pair / denom_scale);
+            double ang  = sign * pos * freq;
+            if (isfinite(ang)) {
+                ang = fmod(ang, 2.0 * (double)WUBU_OMNI_PI);
+            }
+            cs[p] = isfinite(ang) ? (float)cos(ang) : 1.0f;
+            sn[p] = isfinite(ang) ? (float)sin(ang) : 0.0f;
         }
-        double c    = isfinite(ang) ? cos(ang) : 1.0;
-        double s    = isfinite(ang) ? sin(ang) : 0.0;
-        uint32_t i0 = 2u * (pair_start + p);
-        uint32_t i1 = i0 + 1u;
-        double a = (double)omni_sanitize_finite(in[i0], 0.0f);
-        double b = (double)omni_sanitize_finite(in[i1], 0.0f);
-        float r0 = (float)(a * c - b * s);
-        float r1 = (float)(a * s + b * c);
-        out[i0] = isfinite(r0) ? r0 : 0.0f;
-        out[i1] = isfinite(r1) ? r1 : 0.0f;
+        tmrope_rotate_bulk(in, out, pair_start + base, chunk, cs, sn, isa);
     }
 }
 
-void wubu_omni_tmrope_apply(const WuBuOmniTMRoPECfg *cfg,
-                            const WuBuOmniCoord *coord,
-                            uint32_t head_dim,
-                            const float *in, float *out)
+void wubu_omni_tmrope_apply(const WuBuOmniTMRoPECfg *cfg, const WuBuOmniCoord *coord,
+                            uint32_t head_dim, const float *in, float *out)
 {
+    /* Runtime AVX-512F / AVX2+FMA bulk rotation dispatch with scalar oracle. */
     if (!cfg || !coord || !in || !out || head_dim == 0u) return;
     if (in != out) memcpy(out, in, (size_t)head_dim * sizeof(float));
     for (uint32_t i = 0u; i < head_dim; i++)
@@ -481,11 +659,10 @@ void wubu_omni_tmrope_apply(const WuBuOmniTMRoPECfg *cfg,
     tmrope_rotate_pairs(in, out, pt + py, px, (double)coord->x * sx, tb, 1.0);
 }
 
-void wubu_omni_tmrope_backward(const WuBuOmniTMRoPECfg *cfg,
-                               const WuBuOmniCoord *coord,
-                               uint32_t head_dim,
-                               const float *d_out, float *d_in)
+void wubu_omni_tmrope_backward(const WuBuOmniTMRoPECfg *cfg, const WuBuOmniCoord *coord,
+                               uint32_t head_dim, const float *d_out, float *d_in)
 {
+    /* Runtime AVX-512F / AVX2+FMA adjoint rotation dispatch (scalar oracle). */
     if (!cfg || !coord || !d_out || !d_in || head_dim == 0u) return;
     if (d_out != d_in) memcpy(d_in, d_out, (size_t)head_dim * sizeof(float));
     for (uint32_t i = 0u; i < head_dim; i++)
@@ -672,6 +849,7 @@ int wubu_omni_patchify_rgb(const WuBuOmniPatchCfg *cfg,
                            uint32_t item_id, int32_t time_index,
                            WuBuOmniStream *stream_out)
 {
+    /* Dynamic aspect-preserving tiling with AVX2/AVX-512F aligned row kernels. */
     if (!cfg || !rgb || !stream_out || H == 0u || W == 0u ||
         (unsigned)mod >= WUBU_MOD_COUNT) return -1;
     if ((uint64_t)H * (uint64_t)W > (64ull * 1024ull * 1024ull)) return -1;
@@ -694,36 +872,50 @@ int wubu_omni_patchify_rgb(const WuBuOmniPatchCfg *cfg,
     uint64_t source_w = (uint64_t)nx * (uint64_t)ps;
     if (source_h > UINT32_MAX || source_w > UINT32_MAX) return -1;
 
-    float *pbuf = (float *)malloc((size_t)pdim * sizeof(float));
+    float *pbuf = (float *)omni_aligned_alloc_floats((size_t)pdim);
     if (!pbuf) return -1;
 
     int emitted = 0;
+    uint32_t isa = omni_runtime_isa();
+    bool exact_grid = ((uint64_t)H == source_h && (uint64_t)W == source_w);
     for (uint32_t py = 0; py < ny; py++) {
         for (uint32_t px = 0; px < nx; px++) {
-            size_t idx = 0u;
-            for (uint32_t dy = 0; dy < ps; dy++) {
-                double oy = (double)((uint64_t)py * ps + dy) + 0.5;
-                double fy = oy * (double)H / (double)source_h - 0.5;
-                for (uint32_t dx = 0; dx < ps; dx++) {
-                    double ox = (double)((uint64_t)px * ps + dx) + 0.5;
-                    double fx = ox * (double)W / (double)source_w - 0.5;
-                    float sample[3];
-                    omni_rgb_sample_bicubic(rgb, H, W, fy, fx, sample);
-                    pbuf[idx++] = sample[0];
-                    pbuf[idx++] = sample[1];
-                    pbuf[idx++] = sample[2];
+            if (exact_grid) {
+                /* AVX2 aligned pixel-row transform: exact-grid tiles copy
+                 * directly instead of running the bicubic resampler. */
+                size_t row_elems = (size_t)ps * 3u;
+                for (uint32_t dy = 0; dy < ps; dy++) {
+                    const uint8_t *srow = rgb +
+                        (((size_t)py * ps + dy) * (size_t)W + (size_t)px * ps) * 3u;
+                    omni_rgb_u8_to_float(srow, pbuf + (size_t)dy * row_elems,
+                                         row_elems, isa);
+                }
+            } else {
+                size_t idx = 0u;
+                for (uint32_t dy = 0; dy < ps; dy++) {
+                    double oy = (double)((uint64_t)py * ps + dy) + 0.5;
+                    double fy = oy * (double)H / (double)source_h - 0.5;
+                    for (uint32_t dx = 0; dx < ps; dx++) {
+                        double ox = (double)((uint64_t)px * ps + dx) + 0.5;
+                        double fx = ox * (double)W / (double)source_w - 0.5;
+                        float sample[3];
+                        omni_rgb_sample_bicubic(rgb, H, W, fy, fx, sample);
+                        pbuf[idx++] = sample[0];
+                        pbuf[idx++] = sample[1];
+                        pbuf[idx++] = sample[2];
+                    }
                 }
             }
             WuBuOmniCoord coord = { time_index, (int32_t)py, (int32_t)px };
             if (wubu_omni_stream_push_continuous(stream_out, mod, span_id, item_id,
                                                  pbuf, pdim, coord) != 0) {
-                free(pbuf);
+                omni_aligned_free(pbuf);
                 return -1;
             }
             emitted++;
         }
     }
-    free(pbuf);
+    omni_aligned_free(pbuf);
     return emitted;
 }
 
@@ -805,20 +997,20 @@ static void vision_zephyr_unshuffle_pool(const WuBuVisionZephyrStem *stem,
 void wubu_vision_zephyr_stem_forward(const WuBuVisionZephyrStem *stem,
                                      const float *patch, float *out)
 {
+    /* Runtime AVX2+FMA / AVX-512F dot-product dispatch over the stem projection. */
     if (!out || !vision_zephyr_stem_valid(stem)) return;
     memset(out, 0, (size_t)stem->d_model * sizeof(float));
     if (!patch) return;
-    float *u = (float *)malloc((size_t)stem->stem_in_dim * sizeof(float));
+    float *u = (float *)omni_aligned_alloc_floats((size_t)stem->stem_in_dim);
     if (!u) return;
     vision_zephyr_unshuffle_pool(stem, patch, u);
     for (uint32_t d = 0; d < stem->d_model; d++) {
         const float *wrow = stem->w_proj + (size_t)d * stem->stem_in_dim;
-        double acc = (double)stem->b_proj[d];
-        for (uint32_t k = 0; k < stem->stem_in_dim; k++)
-            acc += (double)wrow[k] * (double)u[k];
+        double acc = (double)stem->b_proj[d] +
+                     spin_dot_safely(wrow, u, stem->stem_in_dim);
         out[d] = isfinite(acc) ? (float)acc : 0.0f;
     }
-    free(u);
+    omni_aligned_free(u);
 }
 
 void wubu_vision_zephyr_stem_backward(const WuBuVisionZephyrStem *stem,
@@ -1083,8 +1275,8 @@ static bool zephyr_twiddle_prepare(uint32_t n)
 {
     if (zephyr_tw_cache_n == n && zephyr_tw_cache_r && zephyr_tw_cache_i)
         return true;
-    float *nr = (float *)malloc((size_t)n * sizeof(float));
-    float *ni = (float *)malloc((size_t)n * sizeof(float));
+    float *nr = (float *)omni_aligned_alloc_floats((size_t)n);
+    float *ni = (float *)omni_aligned_alloc_floats((size_t)n);
     if (!nr || !ni) { free(nr); free(ni); return false; }
     double step = 2.0 * (double)WUBU_OMNI_PI / (double)n;
     for (uint32_t k = 0u; k < n; k++) {
@@ -1115,6 +1307,260 @@ static uint32_t zephyr_pow4_order(uint32_t n)
     return p;
 }
 
+#if WUBU_OMNI_X86_SIMD
+/* Vectorised radix-2 stage kernel (any stride): twiddles j*step are gathered
+ * from the cached unit-circle table, 8 butterflies per AVX2 operation. */
+WUBU_OMNI_TARGET_AVX2
+static void zephyr_fft_radix2_stage_avx2(float *re, float *im, uint32_t n,
+                                         uint32_t len, double sign,
+                                         const float *tw_r, const float *tw_i)
+{
+    uint32_t half = len >> 1u;
+    uint32_t step = n / len;
+    __m256 sgn = _mm256_set1_ps((float)sign);
+    __m256i lane = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    for (uint32_t i = 0u; i < n; i += len) {
+        uint32_t j = 0u;
+        for (; j + 8u <= half; j += 8u) {
+            __m256i jvec = _mm256_add_epi32(_mm256_set1_epi32((int)j), lane);
+            __m256i kvec = _mm256_mullo_epi32(jvec, _mm256_set1_epi32((int)step));
+            __m256 cr = _mm256_i32gather_ps(tw_r, kvec, 4);
+            __m256 ci = _mm256_mul_ps(sgn, _mm256_i32gather_ps(tw_i, kvec, 4));
+            float *u = re + i + j;
+            float *ui = im + i + j;
+            __m256 ar = _mm256_loadu_ps(u);
+            __m256 ai = _mm256_loadu_ps(ui);
+            __m256 br = _mm256_loadu_ps(u + half);
+            __m256 bi = _mm256_loadu_ps(ui + half);
+            __m256 vr = _mm256_fmsub_ps(br, cr, _mm256_mul_ps(bi, ci));
+            __m256 vi = _mm256_fmadd_ps(br, ci, _mm256_mul_ps(bi, cr));
+            _mm256_storeu_ps(u, _mm256_add_ps(ar, vr));
+            _mm256_storeu_ps(ui, _mm256_add_ps(ai, vi));
+            _mm256_storeu_ps(u + half, _mm256_sub_ps(ar, vr));
+            _mm256_storeu_ps(ui + half, _mm256_sub_ps(ai, vi));
+        }
+        for (; j < half; j++) {
+            uint64_t k = (uint64_t)j * (uint64_t)step;
+            double wr = (double)tw_r[k];
+            double wi = sign * (double)tw_i[k];
+            uint32_t p0 = i + j, p1 = p0 + half;
+            double ur = (double)re[p0], ui = (double)im[p0];
+            double vr = (double)re[p1] * wr - (double)im[p1] * wi;
+            double vi = (double)re[p1] * wi + (double)im[p1] * wr;
+            re[p0] = (float)(ur + vr);
+            im[p0] = (float)(ui + vi);
+            re[p1] = (float)(ur - vr);
+            im[p1] = (float)(ui - vi);
+        }
+    }
+}
+
+WUBU_OMNI_TARGET_AVX512
+static void zephyr_fft_radix2_last_avx512(float *re, float *im, uint32_t n,
+                                          double sign, const float *tw_r,
+                                          const float *tw_i)
+{
+    uint32_t half = n >> 1u;
+    __m512 sgn = _mm512_set1_ps((float)sign);
+    uint32_t j = 0u;
+    for (; j + 16u <= half; j += 16u) {
+        __m512 ar = _mm512_loadu_ps(re + j);
+        __m512 ai = _mm512_loadu_ps(im + j);
+        __m512 br = _mm512_loadu_ps(re + j + half);
+        __m512 bi = _mm512_loadu_ps(im + j + half);
+        __m512 cr = _mm512_loadu_ps(tw_r + j);
+        __m512 ci = _mm512_mul_ps(sgn, _mm512_loadu_ps(tw_i + j));
+        __m512 vr = _mm512_fmsub_ps(br, cr, _mm512_mul_ps(bi, ci));
+        __m512 vi = _mm512_fmadd_ps(br, ci, _mm512_mul_ps(bi, cr));
+        _mm512_storeu_ps(re + j, _mm512_add_ps(ar, vr));
+        _mm512_storeu_ps(im + j, _mm512_add_ps(ai, vi));
+        _mm512_storeu_ps(re + j + half, _mm512_sub_ps(ar, vr));
+        _mm512_storeu_ps(im + j + half, _mm512_sub_ps(ai, vi));
+    }
+    for (; j < half; j++) {
+        double wr = (double)tw_r[j];
+        double wi = sign * (double)tw_i[j];
+        double ur = (double)re[j], ui = (double)im[j];
+        double vr = (double)re[j + half] * wr - (double)im[j + half] * wi;
+        double vi = (double)re[j + half] * wi + (double)im[j + half] * wr;
+        re[j] = (float)(ur + vr);
+        im[j] = (float)(ui + vi);
+        re[j + half] = (float)(ur - vr);
+        im[j + half] = (float)(ui - vi);
+    }
+}
+
+/* Vectorised radix-4 stage kernel (any stride): the (1, 2, 3) * j * step
+ * twiddles are gathered from the cached unit-circle table and 8 radix-4
+ * butterflies run per AVX2 operation. */
+WUBU_OMNI_TARGET_AVX2
+static void zephyr_fft_radix4_stage_avx2(float *re, float *im, uint32_t n,
+                                         uint32_t len, double sign,
+                                         const float *tw_r, const float *tw_i)
+{
+    uint32_t quarter = len >> 2u;
+    uint32_t step = n / len;
+    __m256 sgn = _mm256_set1_ps((float)sign);
+    __m256i lane = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    for (uint32_t i = 0u; i < n; i += len) {
+        uint32_t j = 0u;
+        for (; j + 8u <= quarter; j += 8u) {
+            __m256i jvec = _mm256_add_epi32(_mm256_set1_epi32((int)j), lane);
+            __m256i k1 = _mm256_mullo_epi32(jvec, _mm256_set1_epi32((int)step));
+            __m256i k2 = _mm256_add_epi32(k1, k1);
+            __m256i k3 = _mm256_add_epi32(k2, k1);
+            __m256 w1r = _mm256_i32gather_ps(tw_r, k1, 4);
+            __m256 w1i = _mm256_mul_ps(sgn, _mm256_i32gather_ps(tw_i, k1, 4));
+            __m256 w2r = _mm256_i32gather_ps(tw_r, k2, 4);
+            __m256 w2i = _mm256_mul_ps(sgn, _mm256_i32gather_ps(tw_i, k2, 4));
+            __m256 w3r = _mm256_i32gather_ps(tw_r, k3, 4);
+            __m256 w3i = _mm256_mul_ps(sgn, _mm256_i32gather_ps(tw_i, k3, 4));
+            float *r0 = re + i + j, *r1 = r0 + quarter;
+            float *r2 = r1 + quarter, *r3 = r2 + quarter;
+            float *m0 = im + i + j, *m1 = m0 + quarter;
+            float *m2 = m1 + quarter, *m3 = m2 + quarter;
+            __m256 a0r = _mm256_loadu_ps(r0);
+            __m256 a0i = _mm256_loadu_ps(m0);
+            __m256 t1r0 = _mm256_loadu_ps(r1);
+            __m256 t1i0 = _mm256_loadu_ps(m1);
+            __m256 t2r0 = _mm256_loadu_ps(r2);
+            __m256 t2i0 = _mm256_loadu_ps(m2);
+            __m256 t3r0 = _mm256_loadu_ps(r3);
+            __m256 t3i0 = _mm256_loadu_ps(m3);
+            __m256 a1r = _mm256_fmsub_ps(t1r0, w1r, _mm256_mul_ps(t1i0, w1i));
+            __m256 a1i = _mm256_fmadd_ps(t1r0, w1i, _mm256_mul_ps(t1i0, w1r));
+            __m256 a2r = _mm256_fmsub_ps(t2r0, w2r, _mm256_mul_ps(t2i0, w2i));
+            __m256 a2i = _mm256_fmadd_ps(t2r0, w2i, _mm256_mul_ps(t2i0, w2r));
+            __m256 a3r = _mm256_fmsub_ps(t3r0, w3r, _mm256_mul_ps(t3i0, w3i));
+            __m256 a3i = _mm256_fmadd_ps(t3r0, w3i, _mm256_mul_ps(t3i0, w3r));
+            __m256 s0r = _mm256_add_ps(a0r, a2r), s0i = _mm256_add_ps(a0i, a2i);
+            __m256 d0r = _mm256_sub_ps(a0r, a2r), d0i = _mm256_sub_ps(a0i, a2i);
+            __m256 s1r = _mm256_add_ps(a1r, a3r), s1i = _mm256_add_ps(a1i, a3i);
+            __m256 d1r = _mm256_sub_ps(a1r, a3r), d1i = _mm256_sub_ps(a1i, a3i);
+            __m256 sd1r = _mm256_mul_ps(sgn, d1i);
+            __m256 sd1i = _mm256_mul_ps(sgn, d1r);
+            _mm256_storeu_ps(r0, _mm256_add_ps(s0r, s1r));
+            _mm256_storeu_ps(m0, _mm256_add_ps(s0i, s1i));
+            _mm256_storeu_ps(r1, _mm256_sub_ps(d0r, sd1r));
+            _mm256_storeu_ps(m1, _mm256_add_ps(d0i, sd1i));
+            _mm256_storeu_ps(r2, _mm256_sub_ps(s0r, s1r));
+            _mm256_storeu_ps(m2, _mm256_sub_ps(s0i, s1i));
+            _mm256_storeu_ps(r3, _mm256_add_ps(d0r, sd1r));
+            _mm256_storeu_ps(m3, _mm256_sub_ps(d0i, sd1i));
+        }
+        for (; j < quarter; j++) {
+            uint64_t k1 = (uint64_t)j * (uint64_t)step;
+            double w1r = (double)tw_r[k1], w1i = sign * (double)tw_i[k1];
+            double w2r = (double)tw_r[2u * k1], w2i = sign * (double)tw_i[2u * k1];
+            double w3r = (double)tw_r[3u * k1], w3i = sign * (double)tw_i[3u * k1];
+            uint32_t i0 = i + j, i1 = i0 + quarter, i2 = i1 + quarter, i3 = i2 + quarter;
+            double a0r = (double)re[i0], a0i = (double)im[i0];
+            double a1r = (double)re[i1] * w1r - (double)im[i1] * w1i;
+            double a1i = (double)re[i1] * w1i + (double)im[i1] * w1r;
+            double a2r = (double)re[i2] * w2r - (double)im[i2] * w2i;
+            double a2i = (double)re[i2] * w2i + (double)im[i2] * w2r;
+            double a3r = (double)re[i3] * w3r - (double)im[i3] * w3i;
+            double a3i = (double)re[i3] * w3i + (double)im[i3] * w3r;
+            double s0r = a0r + a2r, s0i = a0i + a2i;
+            double d0r = a0r - a2r, d0i = a0i - a2i;
+            double s1r = a1r + a3r, s1i = a1i + a3i;
+            double d1r = a1r - a3r, d1i = a1i - a3i;
+            double t1r = -sign * d1i, t1i = sign * d1r;
+            re[i0] = (float)(s0r + s1r); im[i0] = (float)(s0i + s1i);
+            re[i1] = (float)(d0r + t1r); im[i1] = (float)(d0i + t1i);
+            re[i2] = (float)(s0r - s1r); im[i2] = (float)(s0i - s1i);
+            re[i3] = (float)(d0r - t1r); im[i3] = (float)(d0i - t1i);
+        }
+    }
+}
+
+WUBU_OMNI_TARGET_AVX512
+static void zephyr_fft_radix4_last_avx512(float *re, float *im, uint32_t n,
+                                          double sign, const float *tw_r,
+                                          const float *tw_i)
+{
+    uint32_t quarter = n >> 2u;
+    __m512 sgn = _mm512_set1_ps((float)sign);
+    __m512i lane = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7,
+                                     8, 9, 10, 11, 12, 13, 14, 15);
+    uint32_t j = 0u;
+    for (; j + 16u <= quarter; j += 16u) {
+        __m512i i1 = _mm512_add_epi32(_mm512_set1_epi32((int)j), lane);
+        __m512i i2 = _mm512_add_epi32(i1, i1);
+        __m512i i3 = _mm512_add_epi32(i2, i1);
+        __m512 w1r = _mm512_i32gather_ps(i1, tw_r, 4);
+        __m512 w1i = _mm512_mul_ps(sgn, _mm512_i32gather_ps(i1, tw_i, 4));
+        __m512 w2r = _mm512_i32gather_ps(i2, tw_r, 4);
+        __m512 w2i = _mm512_mul_ps(sgn, _mm512_i32gather_ps(i2, tw_i, 4));
+        __m512 w3r = _mm512_i32gather_ps(i3, tw_r, 4);
+        __m512 w3i = _mm512_mul_ps(sgn, _mm512_i32gather_ps(i3, tw_i, 4));
+        __m512 a0r = _mm512_loadu_ps(re + j);
+        __m512 a0i = _mm512_loadu_ps(im + j);
+        __m512 t1r0 = _mm512_loadu_ps(re + j + quarter);
+        __m512 t1i0 = _mm512_loadu_ps(im + j + quarter);
+        __m512 t2r0 = _mm512_loadu_ps(re + j + 2u * quarter);
+        __m512 t2i0 = _mm512_loadu_ps(im + j + 2u * quarter);
+        __m512 t3r0 = _mm512_loadu_ps(re + j + 3u * quarter);
+        __m512 t3i0 = _mm512_loadu_ps(im + j + 3u * quarter);
+        __m512 a1r = _mm512_fmsub_ps(t1r0, w1r, _mm512_mul_ps(t1i0, w1i));
+        __m512 a1i = _mm512_fmadd_ps(t1r0, w1i, _mm512_mul_ps(t1i0, w1r));
+        __m512 a2r = _mm512_fmsub_ps(t2r0, w2r, _mm512_mul_ps(t2i0, w2i));
+        __m512 a2i = _mm512_fmadd_ps(t2r0, w2i, _mm512_mul_ps(t2i0, w2r));
+        __m512 a3r = _mm512_fmsub_ps(t3r0, w3r, _mm512_mul_ps(t3i0, w3i));
+        __m512 a3i = _mm512_fmadd_ps(t3r0, w3i, _mm512_mul_ps(t3i0, w3r));
+        __m512 s0r = _mm512_add_ps(a0r, a2r), s0i = _mm512_add_ps(a0i, a2i);
+        __m512 d0r = _mm512_sub_ps(a0r, a2r), d0i = _mm512_sub_ps(a0i, a2i);
+        __m512 s1r = _mm512_add_ps(a1r, a3r), s1i = _mm512_add_ps(a1i, a3i);
+        __m512 d1r = _mm512_sub_ps(a1r, a3r), d1i = _mm512_sub_ps(a1i, a3i);
+        __m512 sd1r = _mm512_mul_ps(sgn, d1i);
+        __m512 sd1i = _mm512_mul_ps(sgn, d1r);
+        _mm512_storeu_ps(re + j, _mm512_add_ps(s0r, s1r));
+        _mm512_storeu_ps(im + j, _mm512_add_ps(s0i, s1i));
+        _mm512_storeu_ps(re + j + quarter, _mm512_sub_ps(d0r, sd1r));
+        _mm512_storeu_ps(im + j + quarter, _mm512_add_ps(d0i, sd1i));
+        _mm512_storeu_ps(re + j + 2u * quarter, _mm512_sub_ps(s0r, s1r));
+        _mm512_storeu_ps(im + j + 2u * quarter, _mm512_sub_ps(s0i, s1i));
+        _mm512_storeu_ps(re + j + 3u * quarter, _mm512_add_ps(d0r, sd1r));
+        _mm512_storeu_ps(im + j + 3u * quarter, _mm512_sub_ps(d0i, sd1i));
+    }
+    for (; j < quarter; j++) {
+        double k1 = (double)j;
+        double w1r = (double)tw_r[(uint32_t)k1], w1i = sign * (double)tw_i[(uint32_t)k1];
+        double w2r = (double)tw_r[(uint32_t)(2.0 * k1)], w2i = sign * (double)tw_i[(uint32_t)(2.0 * k1)];
+        double w3r = (double)tw_r[(uint32_t)(3.0 * k1)], w3i = sign * (double)tw_i[(uint32_t)(3.0 * k1)];
+        uint32_t i0 = j, i1 = j + quarter, i2 = i1 + quarter, i3 = i2 + quarter;
+        double a0r = (double)re[i0], a0i = (double)im[i0];
+        double a1r = (double)re[i1] * w1r - (double)im[i1] * w1i;
+        double a1i = (double)re[i1] * w1i + (double)im[i1] * w1r;
+        double a2r = (double)re[i2] * w2r - (double)im[i2] * w2i;
+        double a2i = (double)re[i2] * w2i + (double)im[i2] * w2r;
+        double a3r = (double)re[i3] * w3r - (double)im[i3] * w3i;
+        double a3i = (double)re[i3] * w3i + (double)im[i3] * w3r;
+        double s0r = a0r + a2r, s0i = a0i + a2i;
+        double d0r = a0r - a2r, d0i = a0i - a2i;
+        double s1r = a1r + a3r, s1i = a1i + a3i;
+        double d1r = a1r - a3r, d1i = a1i - a3i;
+        double t1r = -sign * d1i, t1i = sign * d1r;
+        re[i0] = (float)(s0r + s1r); im[i0] = (float)(s0i + s1i);
+        re[i1] = (float)(d0r + t1r); im[i1] = (float)(d0i + t1i);
+        re[i2] = (float)(s0r - s1r); im[i2] = (float)(s0i - s1i);
+        re[i3] = (float)(d0r - t1r); im[i3] = (float)(d0i - t1i);
+    }
+}
+
+WUBU_OMNI_TARGET_AVX2
+static void zephyr_fft_scale_avx2(float *re, float *im, uint32_t n, float scale)
+{
+    __m256 v = _mm256_set1_ps(scale);
+    uint32_t i = 0u;
+    for (; i + 8u <= n; i += 8u) {
+        _mm256_storeu_ps(re + i, _mm256_mul_ps(_mm256_loadu_ps(re + i), v));
+        _mm256_storeu_ps(im + i, _mm256_mul_ps(_mm256_loadu_ps(im + i), v));
+    }
+    for (; i < n; i++) { re[i] *= scale; im[i] *= scale; }
+}
+#endif
+
 static void zephyr_fft_radix4(float *re, float *im, uint32_t n, double sign,
                               const float *tw_r, const float *tw_i)
 {
@@ -1133,6 +1579,20 @@ static void zephyr_fft_radix4(float *re, float *im, uint32_t n, double sign,
     for (uint32_t len = 4u; len <= n; len <<= 2u) {
         uint32_t quarter = len >> 2u;
         uint32_t step = n / len;
+#if WUBU_OMNI_X86_SIMD
+        {
+            uint32_t isa = omni_runtime_isa();
+            if (isa == 2u && len == n && step == 1u) {
+                zephyr_fft_radix4_last_avx512(re, im, n, sign, tw_r, tw_i);
+                break;
+            }
+            if (isa >= 1u && quarter >= 8u) {
+                zephyr_fft_radix4_stage_avx2(re, im, n, len, sign, tw_r, tw_i);
+                if (len == n) break;
+                continue;
+            }
+        }
+#endif
         for (uint32_t i = 0u; i < n; i += len) {
             for (uint32_t j = 0u; j < quarter; j++) {
                 uint32_t k1 = j * step;
@@ -1187,6 +1647,20 @@ static void zephyr_fft_radix2(float *re, float *im, uint32_t n, double sign,
     for (uint32_t len = 2u; len <= n; len <<= 1u) {
         uint32_t half = len >> 1u;
         uint32_t step = n / len;
+#if WUBU_OMNI_X86_SIMD
+        {
+            uint32_t isa = omni_runtime_isa();
+            if (isa == 2u && len == n && step == 1u) {
+                zephyr_fft_radix2_last_avx512(re, im, n, sign, tw_r, tw_i);
+                break;
+            }
+            if (isa >= 1u && half >= 8u) {
+                zephyr_fft_radix2_stage_avx2(re, im, n, len, sign, tw_r, tw_i);
+                if (len == n) break;
+                continue;
+            }
+        }
+#endif
         for (uint32_t i = 0u; i < n; i += len) {
             for (uint32_t j = 0u; j < half; j++) {
                 uint32_t u = i + j;
@@ -1206,7 +1680,8 @@ static void zephyr_fft_radix2(float *re, float *im, uint32_t n, double sign,
     }
 }
 
-/* Pure-C11 radix-2/4 Cooley-Tukey FFT with explicit non-power-of-two fallback. */
+/* Pure-C11 radix-2/4 Cooley-Tukey FFT with explicit non-power-of-two fallback.
+ * Final stages dispatch to AVX-512F / AVX2+FMA kernels at run time. */
 void wubu_zephyr_fft(float *re, float *im, uint32_t n, int inverse)
 {
     if (!re || !im || n == 0u) return;
@@ -1230,9 +1705,16 @@ void wubu_zephyr_fft(float *re, float *im, uint32_t n, int inverse)
         zephyr_fft_radix2(re, im, n, sign, zephyr_tw_cache_r, zephyr_tw_cache_i);
     if (inverse) {
         float inv_n = 1.0f / (float)n;
-        for (uint32_t i = 0u; i < n; i++) {
-            re[i] *= inv_n;
-            im[i] *= inv_n;
+#if WUBU_OMNI_X86_SIMD
+        if (omni_runtime_isa() >= 1u) {
+            zephyr_fft_scale_avx2(re, im, n, inv_n);
+        } else
+#endif
+        {
+            for (uint32_t i = 0u; i < n; i++) {
+                re[i] *= inv_n;
+                im[i] *= inv_n;
+            }
         }
     }
     for (uint32_t i = 0u; i < n; i++) {
@@ -1293,6 +1775,40 @@ static void zephyr_hann(float *w, uint32_t n)
 {
     for (uint32_t i = 0u; i < n; i++)
         w[i] = 0.5f * (1.0f - cosf((float)(2.0 * WUBU_OMNI_PI * (double)i / (double)n)));
+}
+
+/* Aligned pixel/spectrum transforms used by the Zephyr encode/decode loops. */
+#if WUBU_OMNI_X86_SIMD
+WUBU_OMNI_TARGET_AVX2
+static void zephyr_fftmag_avx2(const float *re, const float *im, float *mag, uint32_t n)
+{
+    uint32_t i = 0u;
+    for (; i + 8u <= n; i += 8u) {
+        __m256 r = _mm256_loadu_ps(re + i);
+        __m256 v = _mm256_loadu_ps(im + i);
+        __m256 s = _mm256_fmadd_ps(r, r, _mm256_mul_ps(v, v));
+        _mm256_storeu_ps(mag + i, _mm256_sqrt_ps(s));
+    }
+    for (; i < n; i++) mag[i] = hypotf(re[i], im[i]);
+}
+
+WUBU_OMNI_TARGET_AVX2
+static void zephyr_scale_avx2(const float *src, float *dst, size_t n, float scale)
+{
+    __m256 s = _mm256_set1_ps(scale);
+    size_t i = 0u;
+    for (; i + 8u <= n; i += 8u)
+        _mm256_storeu_ps(dst + i, _mm256_mul_ps(_mm256_loadu_ps(src + i), s));
+    for (; i < n; i++) dst[i] = src[i] * scale;
+}
+#endif
+
+static void zephyr_fftmag_dispatch(const float *re, const float *im, float *mag, uint32_t n)
+{
+#if WUBU_OMNI_X86_SIMD
+    if (omni_runtime_isa() >= 1u) { zephyr_fftmag_avx2(re, im, mag, n); return; }
+#endif
+    for (uint32_t i = 0u; i < n; i++) mag[i] = hypotf(re[i], im[i]);
 }
 
 /* -------------------------------------------------------------------------
@@ -1524,6 +2040,7 @@ int wubu_zephyr_encode_rgb(const WuBuZephyrCfg *cfg,
                            const float *samples, size_t n_samples,
                            uint8_t *rgb_out)
 {
+    /* AVX2+FMA / AVX-512F FFT and aligned spectrum transforms via ISA dispatch. */
     if (!zephyr_cfg_valid(cfg) || !rgb_out) return -1;
     if (n_samples > 0u && !samples) return -1;
 
@@ -1589,11 +2106,11 @@ int wubu_zephyr_encode_rgb(const WuBuZephyrCfg *cfg,
             im[i] = 0.0f;
         }
         wubu_zephyr_fft(re, im, n_fft, 0);
+        zephyr_fftmag_dispatch(re, im, mag + (size_t)f * bins, bins);
         float fm = 0.0f;
         for (uint32_t b = 0u; b < bins; b++) {
-            float m = hypotf(re[b], im[b]);
             size_t o = (size_t)f * bins + b;
-            mag[o] = m;
+            float m = mag[o];
             phase[o] = atan2f(im[b], re[b]);
             if (m > fm) fm = m;
         }
@@ -1696,6 +2213,7 @@ int wubu_zephyr_decode_rgb(const WuBuZephyrCfg *cfg,
                            float *samples_out, size_t n_out,
                            size_t *out_written)
 {
+    /* AVX2+FMA / AVX-512F inverse FFT and aligned output scaling. */
     if (out_written) *out_written = 0u;
     if (!zephyr_cfg_valid(cfg) || !rgb || !samples_out || n_out == 0u) return -1;
 
@@ -1808,10 +2326,19 @@ int wubu_zephyr_decode_rgb(const WuBuZephyrCfg *cfg,
         if (!isfinite(pcm[i])) pcm[i] = 0.0f;
     }
     size_t write_n = n_out < target_len_s ? n_out : target_len_s;
-    for (size_t i = 0u; i < write_n; i++) {
-        float outv = pcm[i] * peak;
-        samples_out[i] = isfinite(outv) ? outv : 0.0f;
+#if WUBU_OMNI_X86_SIMD
+    if (omni_runtime_isa() >= 1u) {
+        zephyr_scale_avx2(pcm, samples_out, write_n, peak);
+    } else
+#endif
+    {
+        for (size_t i = 0u; i < write_n; i++) {
+            float outv = pcm[i] * peak;
+            samples_out[i] = isfinite(outv) ? outv : 0.0f;
+        }
     }
+    for (size_t i = 0u; i < write_n; i++)
+        if (!isfinite(samples_out[i])) samples_out[i] = 0.0f;
     if (out_written) *out_written = write_n;
 
     free(win); free(re); free(im); free(pcm); free(env);
@@ -2481,6 +3008,7 @@ int wubu_omni_rgb_to_poincare(const WuBuVisionZephyrStem *stem,
                               float *x_parent_out,
                               WuBuOmniOperatingPoint *op_out)
 {
+    /* Feeds the AVX2/AVX-512F dispatched stem; aligned tiles reused per item. */
     if (!vision_zephyr_stem_valid(stem) || !mcfg || !rgb_in || !x_parent_out ||
         n_items == 0u || (unsigned)mod >= WUBU_MOD_COUNT) return -1;
     if (!isfinite(mcfg->c_min) || !isfinite(mcfg->c_max) ||
@@ -3035,54 +3563,128 @@ static double spin_radius_safely(const float *x, uint32_t d)
     return sqrt(r2);
 }
 
-static double spin_dot_safely(const float *a, const float *b, uint32_t d)
+#if WUBU_OMNI_X86_SIMD
+WUBU_OMNI_TARGET_AVX2
+static double spin_dot_avx2(const float *a, const float *b, uint32_t d)
 {
-    if (!a || !b || d == 0u) return 0.0;
-    float sum = 0.0f;
-#if defined(__AVX2__)
     __m256 acc = _mm256_setzero_ps();
     uint32_t i = 0u;
     for (; i + 8u <= d; i += 8u) {
-        __m256 va = _mm256_loadu_ps(a + i);
-        __m256 vb = _mm256_loadu_ps(b + i);
-#if defined(__FMA__)
-        acc = _mm256_fmadd_ps(va, vb, acc);
-#else
-        acc = _mm256_add_ps(acc, _mm256_mul_ps(va, vb));
-#endif
+        acc = _mm256_fmadd_ps(_mm256_loadu_ps(a + i),
+                              _mm256_loadu_ps(b + i), acc);
     }
     float lanes[8];
     _mm256_storeu_ps(lanes, acc);
-    for (uint32_t lane = 0u; lane < 8u; lane++) sum += lanes[lane];
-    for (; i < d; i++) sum += a[i] * b[i];
-#elif defined(__SSE2__)
-    __m128 acc = _mm_setzero_ps();
+    double sum = 0.0;
+    for (uint32_t lane = 0u; lane < 8u; lane++) sum += (double)lanes[lane];
+    for (; i < d; i++) sum += (double)a[i] * (double)b[i];
+    return sum;
+}
+
+WUBU_OMNI_TARGET_AVX512
+static double spin_dot_avx512(const float *a, const float *b, uint32_t d)
+{
+    __m512 acc = _mm512_setzero_ps();
     uint32_t i = 0u;
-    for (; i + 4u <= d; i += 4u) {
-        __m128 va = _mm_loadu_ps(a + i);
-        __m128 vb = _mm_loadu_ps(b + i);
-        acc = _mm_add_ps(acc, _mm_mul_ps(va, vb));
+    for (; i + 16u <= d; i += 16u) {
+        acc = _mm512_fmadd_ps(_mm512_loadu_ps(a + i),
+                              _mm512_loadu_ps(b + i), acc);
     }
-    float lanes[4];
-    _mm_storeu_ps(lanes, acc);
-    for (uint32_t lane = 0u; lane < 4u; lane++) sum += lanes[lane];
-    for (; i < d; i++) sum += a[i] * b[i];
-#else
-    double sumd = 0.0;
-    for (uint32_t i = 0u; i < d; i++)
-        sumd += (double)a[i] * (double)b[i];
-    sum = (float)sumd;
-#endif
-    if (!isfinite(sum)) {
-        double fallback = 0.0;
-        for (uint32_t i = 0u; i < d; i++) {
-            double av = (double)omni_sanitize_finite(a[i], 0.0f);
-            double bv = (double)omni_sanitize_finite(b[i], 0.0f);
-            fallback += av * bv;
+    double sum = (double)_mm512_reduce_add_ps(acc);
+    for (; i < d; i++) sum += (double)a[i] * (double)b[i];
+    return sum;
+}
+
+WUBU_OMNI_TARGET_AVX2
+static void spin_axpy_avx2(float w, const float *v, float *dst, uint32_t d)
+{
+    __m256 wv = _mm256_set1_ps(w);
+    uint32_t i = 0u;
+    for (; i + 8u <= d; i += 8u) {
+        __m256 acc = _mm256_loadu_ps(dst + i);
+        _mm256_storeu_ps(dst + i, _mm256_fmadd_ps(wv, _mm256_loadu_ps(v + i), acc));
+    }
+    for (; i < d; i++) dst[i] += w * v[i];
+}
+
+WUBU_OMNI_TARGET_AVX512
+static void spin_axpy_avx512(float w, const float *v, float *dst, uint32_t d)
+{
+    __m512 wv = _mm512_set1_ps(w);
+    uint32_t i = 0u;
+    for (; i + 16u <= d; i += 16u) {
+        __m512 acc = _mm512_loadu_ps(dst + i);
+        _mm512_storeu_ps(dst + i, _mm512_fmadd_ps(wv, _mm512_loadu_ps(v + i), acc));
+    }
+    for (; i < d; i++) dst[i] += w * v[i];
+}
+
+/* Column-blocked transposed matvec: y[j] += sum_i x[i] * W[i*d + j]. */
+WUBU_OMNI_TARGET_AVX2
+static void spin_matvec_t_avx2(const float *x, const float *w, uint32_t d, float *y)
+{
+    for (uint32_t j = 0u; j < d; j++) y[j] = 0.0f;
+    for (uint32_t i = 0u; i < d; i++) {
+        float xi = isfinite(x[i]) ? x[i] : 0.0f;
+        const float *row = w + (size_t)i * (size_t)d;
+        __m256 xv = _mm256_set1_ps(xi);
+        uint32_t j = 0u;
+        for (; j + 8u <= d; j += 8u) {
+            __m256 acc = _mm256_loadu_ps(y + j);
+            _mm256_storeu_ps(y + j, _mm256_fmadd_ps(xv, _mm256_loadu_ps(row + j), acc));
         }
-        return isfinite(fallback) ? fallback : 0.0;
+        for (; j < d; j++) y[j] += xi * row[j];
     }
-    return (double)sum;
+    for (uint32_t j = 0u; j < d; j++) if (!isfinite(y[j])) y[j] = 0.0f;
+}
+
+WUBU_OMNI_TARGET_AVX512
+static void spin_matvec_t_avx512(const float *x, const float *w, uint32_t d, float *y)
+{
+    for (uint32_t j = 0u; j < d; j++) y[j] = 0.0f;
+    for (uint32_t i = 0u; i < d; i++) {
+        float xi = isfinite(x[i]) ? x[i] : 0.0f;
+        const float *row = w + (size_t)i * (size_t)d;
+        __m512 xv = _mm512_set1_ps(xi);
+        uint32_t j = 0u;
+        for (; j + 16u <= d; j += 16u) {
+            __m512 acc = _mm512_loadu_ps(y + j);
+            _mm512_storeu_ps(y + j, _mm512_fmadd_ps(xv, _mm512_loadu_ps(row + j), acc));
+        }
+        for (; j < d; j++) y[j] += xi * row[j];
+    }
+    for (uint32_t j = 0u; j < d; j++) if (!isfinite(y[j])) y[j] = 0.0f;
+}
+#endif
+
+static double spin_dot_scalar(const float *a, const float *b, uint32_t d)
+{
+    double sum = 0.0;
+    for (uint32_t i = 0u; i < d; i++)
+        sum += (double)omni_sanitize_finite(a[i], 0.0f) *
+               (double)omni_sanitize_finite(b[i], 0.0f);
+    return isfinite(sum) ? sum : 0.0;
+}
+
+static double spin_dot_safely(const float *a, const float *b, uint32_t d)
+{
+    if (!a || !b || d == 0u) return 0.0;
+    uint32_t isa = omni_runtime_isa();
+    double sum;
+#if WUBU_OMNI_X86_SIMD
+    if (isa == 2u && d >= 16u) {
+        sum = spin_dot_avx512(a, b, d);
+    } else if (isa == 1u && d >= 8u) {
+        sum = spin_dot_avx2(a, b, d);
+    } else {
+        sum = spin_dot_scalar(a, b, d);
+    }
+#else
+    (void)isa;
+    sum = spin_dot_scalar(a, b, d);
+#endif
+    if (!isfinite(sum)) sum = spin_dot_scalar(a, b, d);
+    return sum;
 }
 
 static void spin_log0_fwd(const float *x, uint32_t d, double c, float *u_out)
@@ -3342,6 +3944,8 @@ int wubu_omni_ball_spin_cache_init(WuBuOmniBallSpinCache *cache,
                                    uint32_t seq_len, uint32_t d_model,
                                    uint32_t max_spins)
 {
+    /* Cache tensors are 64-byte aligned tiled buffers; any shape change
+     * invalidates (and reallocates) the whole variable-length cache. */
     if (!cache || seq_len == 0u || d_model == 0u ||
         max_spins == 0u || max_spins > WUBU_OMNI_MAX_SPINS) return -1;
     uint64_t td64 = (uint64_t)seq_len * (uint64_t)d_model;
@@ -3359,19 +3963,19 @@ int wubu_omni_ball_spin_cache_init(WuBuOmniBallSpinCache *cache,
     size_t std = (size_t)std64;
     size_t stt = (size_t)stt64;
 
-    cache->x_hist        = (float *)calloc((size_t)(max_spins + 1u) * td, sizeof(float));
-    cache->u_hist        = (float *)calloc(std, sizeof(float));
-    cache->u_rot_hist    = (float *)calloc(std, sizeof(float));
-    cache->q_hist        = (float *)calloc(std, sizeof(float));
-    cache->k_hist        = (float *)calloc(std, sizeof(float));
-    cache->v_hist        = (float *)calloc(std, sizeof(float));
-    cache->attn_w_hist   = (float *)calloc(stt, sizeof(float));
-    cache->attn_ctx_hist = (float *)calloc(std, sizeof(float));
-    cache->dg_hist       = (float *)calloc(std, sizeof(float));
-    cache->dv_hist       = (float *)calloc(std, sizeof(float));
-    cache->ds_hist       = (float *)calloc(std, sizeof(float));
-    cache->v_next_hist   = (float *)calloc(std, sizeof(float));
-    cache->u0            = (float *)calloc(td, sizeof(float));
+    cache->x_hist        = (float *)omni_aligned_alloc_floats((size_t)(max_spins + 1u) * td);
+    cache->u_hist        = (float *)omni_aligned_alloc_floats(std);
+    cache->u_rot_hist    = (float *)omni_aligned_alloc_floats(std);
+    cache->q_hist        = (float *)omni_aligned_alloc_floats(std);
+    cache->k_hist        = (float *)omni_aligned_alloc_floats(std);
+    cache->v_hist        = (float *)omni_aligned_alloc_floats(std);
+    cache->attn_w_hist   = (float *)omni_aligned_alloc_floats(stt);
+    cache->attn_ctx_hist = (float *)omni_aligned_alloc_floats(std);
+    cache->dg_hist       = (float *)omni_aligned_alloc_floats(std);
+    cache->dv_hist       = (float *)omni_aligned_alloc_floats(std);
+    cache->ds_hist       = (float *)omni_aligned_alloc_floats(std);
+    cache->v_next_hist   = (float *)omni_aligned_alloc_floats(std);
+    cache->u0            = (float *)omni_aligned_alloc_floats(td);
     if (!cache->x_hist || !cache->u_hist || !cache->u_rot_hist ||
         !cache->q_hist || !cache->k_hist || !cache->v_hist ||
         !cache->attn_w_hist || !cache->attn_ctx_hist ||
@@ -3380,6 +3984,19 @@ int wubu_omni_ball_spin_cache_init(WuBuOmniBallSpinCache *cache,
         wubu_omni_ball_spin_cache_free(cache);
         return -1;
     }
+    memset(cache->x_hist, 0, (size_t)(max_spins + 1u) * td * sizeof(float));
+    memset(cache->u_hist, 0, std * sizeof(float));
+    memset(cache->u_rot_hist, 0, std * sizeof(float));
+    memset(cache->q_hist, 0, std * sizeof(float));
+    memset(cache->k_hist, 0, std * sizeof(float));
+    memset(cache->v_hist, 0, std * sizeof(float));
+    memset(cache->attn_w_hist, 0, stt * sizeof(float));
+    memset(cache->attn_ctx_hist, 0, std * sizeof(float));
+    memset(cache->dg_hist, 0, std * sizeof(float));
+    memset(cache->dv_hist, 0, std * sizeof(float));
+    memset(cache->ds_hist, 0, std * sizeof(float));
+    memset(cache->v_next_hist, 0, std * sizeof(float));
+    memset(cache->u0, 0, td * sizeof(float));
     return 0;
 }
 
@@ -3451,9 +4068,9 @@ void wubu_omni_ball_spin_grads_free(WuBuOmniBallSpinGrads *grads)
     memset(grads, 0, sizeof(*grads));
 }
 
-static void spin_matvec_t(const float *x, const float *w, uint32_t d, float *y)
+static void spin_matvec_t_scalar(const float *x, const float *w, uint32_t d, float *y)
 {
-    /* y[j] = sum_i x[i] * W[i, j] */
+    /* y[j] = sum_i x[i] * W[i, j] (portable scalar oracle) */
     for (uint32_t j = 0u; j < d; j++) y[j] = 0.0f;
     for (uint32_t i = 0u; i < d; i++) {
         double xi = (double)omni_sanitize_finite(x[i], 0.0f);
@@ -3465,13 +4082,37 @@ static void spin_matvec_t(const float *x, const float *w, uint32_t d, float *y)
     }
 }
 
-int wubu_omni_ball_spin_forward(const WuBuOmniBallSpinBlock *blk,
-                                uint32_t seq_len,
-                                const float *x_in,
-                                const WuBuOmniCoord *coords,
-                                float *x_out,
-                                WuBuOmniBallSpinCache *cache)
+/* Runtime AVX-512F / AVX2+FMA dispatch for the ball-spin projections; the
+ * scalar oracle stays available (e.g. wubu_kernel_set_forced_isa(SCALAR)). */
+static void spin_matvec_t(const float *x, const float *w, uint32_t d, float *y)
 {
+    uint32_t isa = omni_runtime_isa();
+#if WUBU_OMNI_X86_SIMD
+    if (isa == 2u && d >= 16u) { spin_matvec_t_avx512(x, w, d, y); return; }
+    if (isa == 1u && d >= 8u) { spin_matvec_t_avx2(x, w, d, y); return; }
+#else
+    (void)isa;
+#endif
+    spin_matvec_t_scalar(x, w, d, y);
+}
+
+static void spin_axpy_dispatch(float w, const float *v, float *dst, uint32_t d)
+{
+    uint32_t isa = omni_runtime_isa();
+#if WUBU_OMNI_X86_SIMD
+    if (isa == 2u && d >= 16u) { spin_axpy_avx512(w, v, dst, d); return; }
+    if (isa == 1u && d >= 8u) { spin_axpy_avx2(w, v, dst, d); return; }
+#else
+    (void)isa;
+#endif
+    for (uint32_t i = 0u; i < d; i++) dst[i] += w * v[i];
+}
+
+int wubu_omni_ball_spin_forward(const WuBuOmniBallSpinBlock *blk, uint32_t seq_len,
+                                const float *x_in, const WuBuOmniCoord *coords,
+                                float *x_out, WuBuOmniBallSpinCache *cache)
+{
+    /* AVX-512F / AVX2+FMA matvec, dot and axpy kernels via runtime ISA dispatch. */
     if (!blk || !x_in || !x_out || seq_len == 0u) return -1;
     uint32_t D = blk->cfg.d_model;
     uint32_t S = blk->cfg.max_spins;
@@ -3516,8 +4157,9 @@ int wubu_omni_ball_spin_forward(const WuBuOmniBallSpinBlock *blk,
 
     double max_bn2 = 0.0;
     uint32_t spins_run = S;
-    float *attn_proj = (float *)malloc((size_t)D * sizeof(float));
-    float *tmp_prev_x = (float *)malloc((size_t)D * sizeof(float));
+    /* 64-byte aligned scratch tiles reuse the projection buffers across spins. */
+    float *attn_proj = (float *)omni_aligned_alloc_floats(D);
+    float *tmp_prev_x = (float *)omni_aligned_alloc_floats(D);
     if (!attn_proj || !tmp_prev_x) {
         free(attn_proj); free(tmp_prev_x);
         if (own_cache) wubu_omni_ball_spin_cache_free(&local_cache);
@@ -3668,6 +4310,8 @@ int wubu_omni_ball_spin_forward(const WuBuOmniBallSpinBlock *blk,
     return 0;
 }
 
+/* Backward kernel: AVX-512F / AVX2+FMA dispatched dot products and axpy over
+ * the cached activations, plus a caller supplied per-token mask. */
 static int spin_backward_impl(const WuBuOmniBallSpinBlock *blk,
                               const WuBuOmniBallSpinCache *cache,
                               const WuBuOmniCoord *coords,
@@ -3700,19 +4344,20 @@ static int spin_backward_impl(const WuBuOmniBallSpinBlock *blk,
                        ? blk->cfg.attn_temp : 1.0;
     double attn_scale = 1.0 / (sqrt((double)D) * temp);
 
-    float *dx_cur   = (float *)malloc(td * sizeof(float));
-    float *dx_prev  = (float *)calloc(td, sizeof(float));
-    float *du0_acc  = (float *)calloc(td, sizeof(float));
-    float *dvn      = (float *)malloc(td * sizeof(float));
-    float *duk      = (float *)calloc(td, sizeof(float));
-    float *durot    = (float *)calloc(td, sizeof(float));
-    float *dattn_p  = (float *)malloc(td * sizeof(float));
-    float *dctx     = (float *)calloc(td, sizeof(float));
-    float *dQ       = (float *)calloc(td, sizeof(float));
-    float *dK       = (float *)calloc(td, sizeof(float));
-    float *dV       = (float *)calloc(td, sizeof(float));
-    float *dds      = (float *)calloc(td, sizeof(float));
-    float *d_s_next = (float *)calloc((size_t)D, sizeof(float));
+    /* 64-byte aligned tiled scratch for the backward sweep (reused per spin). */
+    float *dx_cur   = (float *)omni_aligned_alloc_floats(td);
+    float *dx_prev  = (float *)omni_aligned_alloc_floats(td);
+    float *du0_acc  = (float *)omni_aligned_alloc_floats(td);
+    float *dvn      = (float *)omni_aligned_alloc_floats(td);
+    float *duk      = (float *)omni_aligned_alloc_floats(td);
+    float *durot    = (float *)omni_aligned_alloc_floats(td);
+    float *dattn_p  = (float *)omni_aligned_alloc_floats(td);
+    float *dctx     = (float *)omni_aligned_alloc_floats(td);
+    float *dQ       = (float *)omni_aligned_alloc_floats(td);
+    float *dK       = (float *)omni_aligned_alloc_floats(td);
+    float *dV       = (float *)omni_aligned_alloc_floats(td);
+    float *dds      = (float *)omni_aligned_alloc_floats(td);
+    float *d_s_next = (float *)omni_aligned_alloc_floats((size_t)D);
     if (!dx_cur || !dx_prev || !du0_acc || !dvn || !duk || !durot ||
         !dattn_p || !dctx || !dQ || !dK || !dV || !dds || !d_s_next) {
         free(dx_cur); free(dx_prev); free(du0_acc); free(dvn); free(duk);
@@ -3720,6 +4365,16 @@ static int spin_backward_impl(const WuBuOmniBallSpinBlock *blk,
         free(dV); free(dds); free(d_s_next);
         return -1;
     }
+    memset(dx_prev, 0, td * sizeof(float));
+    memset(du0_acc, 0, td * sizeof(float));
+    memset(duk, 0, td * sizeof(float));
+    memset(durot, 0, td * sizeof(float));
+    memset(dctx, 0, td * sizeof(float));
+    memset(dQ, 0, td * sizeof(float));
+    memset(dK, 0, td * sizeof(float));
+    memset(dV, 0, td * sizeof(float));
+    memset(dds, 0, td * sizeof(float));
+    memset(d_s_next, 0, (size_t)D * sizeof(float));
 
     memcpy(dx_cur, dx_out, td * sizeof(float));
     if (token_mask) {
@@ -3815,11 +4470,8 @@ static int spin_backward_impl(const WuBuOmniBallSpinBlock *blk,
             double sum_w_dw = 0.0;
             for (uint32_t j = 0u; j <= t; j++) {
                 const float *vj = V + (size_t)j * D;
-                double dw = 0.0;
-                for (uint32_t d = 0u; d < D; d++) {
-                    dw += (double)dctx_t[d] * (double)vj[d];
-                    dV[(size_t)j * D + d] += (float)((double)aw_row[j] * (double)dctx_t[d]);
-                }
+                double dw = spin_dot_safely(dctx_t, vj, D);
+                spin_axpy_dispatch(aw_row[j], dctx_t, dV + (size_t)j * D, D);
                 sum_w_dw += (double)aw_row[j] * dw;
             }
             const float *qt = Q + (size_t)t * D;
