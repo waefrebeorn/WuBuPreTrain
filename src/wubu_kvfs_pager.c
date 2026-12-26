@@ -984,6 +984,8 @@ typedef struct {
     float *node_centroids;
     uint32_t *node_child_start;
     uint32_t *node_child_count;
+    uint32_t  layer_quant_mode;
+    double    layer_range_max;
 } PagerLayer;
 
 struct WuBuKVFSPagerLayer {
@@ -1524,19 +1526,85 @@ static int pager_load_page_into_slot(WuBuKVFSPager *p, uint32_t layer,
 
 /* ---------------- Page write ---------------- */
 
-static uint32_t pager_rebuffered_mode(const WuBuKVFSPagerConfig *cfg,
-                                      const float *k, const float *v, size_t elems)
+/* Error-aware per-layer / per-page quantization selection.  The configured
+ * mode is a precision ceiling; only strictly smaller dynamic ranges whose
+ * worst-case reconstruction error stays inside the curvature-derived
+ * tolerance are repacked at lower precision.  This keeps sparse, low-energy
+ * pages compact (INT4) without letting high-magnitude pages dominate the
+ * layer error budget. */
+static double pager_page_range(const float *k, const float *v, size_t elems,
+                               double *out_range)
 {
     double lo = 0.0, hi = 0.0;
+    bool seen = false;
     for (size_t i = 0; i < elems; i++) {
         double a = (double)k[i];
         double b = (double)v[i];
-        if (a < lo) lo = a;
-        if (a > hi) hi = a;
+        if (!seen) {
+            lo = hi = a;
+            seen = true;
+        } else {
+            if (a < lo) lo = a;
+            if (a > hi) hi = a;
+        }
         if (b < lo) lo = b;
         if (b > hi) hi = b;
     }
-    return pager_quant_mode_for_budget(cfg, cfg->quant_mode, hi - lo);
+    double range = seen ? (hi - lo) : 0.0;
+    if (!isfinite(range) || range < 0.0) range = 0.0;
+    if (out_range) *out_range = range;
+    return range;
+}
+
+static double pager_quant_tolerance(const WuBuKVFSPagerConfig *cfg)
+{
+    double tol = cfg->curvature * cfg->curvature_scale_max;
+    if (!isfinite(tol) || !(tol > 0.0)) tol = pager_epsilon_floor(cfg);
+    return tol;
+}
+
+static uint32_t pager_select_page_mode(const WuBuKVFSPagerConfig *cfg,
+                                       PagerLayer *layer,
+                                       const float *k, const float *v,
+                                       size_t elems, double *out_range)
+{
+    double range = pager_page_range(k, v, elems, out_range);
+    uint32_t requested = cfg->quant_mode;
+    uint32_t mode = requested;
+    double tol = pager_quant_tolerance(cfg);
+    double err4 = (range > 0.0)
+                      ? range / (2.0 * (double)pager_quant_levels(
+                                            WUBU_KVFS_PAGER_QUANT_INT4))
+                      : 0.0;
+    bool repack_int4 = (range <= tol) && (err4 <= tol) && isfinite(err4);
+    if (requested == WUBU_KVFS_PAGER_QUANT_INT8 && repack_int4) {
+        mode = WUBU_KVFS_PAGER_QUANT_INT4;
+    } else if (requested == WUBU_KVFS_PAGER_QUANT_FP16) {
+        /* FP16 is kept for high-energy layers; only near-constant pages
+         * whose INT8 step is well inside tolerance are packed down. */
+        double err8 = (range > 0.0)
+                          ? range / (2.0 * (double)pager_quant_levels(
+                                                WUBU_KVFS_PAGER_QUANT_INT8))
+                          : 0.0;
+        double tight = tol * (cfg->curvature_scale_min /
+                              cfg->curvature_scale_max);
+        if (isfinite(err8) && range <= tol && err8 <= tight) {
+            mode = WUBU_KVFS_PAGER_QUANT_INT8;
+        }
+    }
+    if (layer) {
+        if (range > layer->layer_range_max) layer->layer_range_max = range;
+        if (range <= 0.0 && layer->layer_quant_mode < mode) {
+            mode = layer->layer_quant_mode;
+        }
+        layer->layer_quant_mode =
+            (repack_int4 && requested >= WUBU_KVFS_PAGER_QUANT_INT8)
+                ? WUBU_KVFS_PAGER_QUANT_INT4 : requested;
+    }
+    if (mode > requested) mode = requested;
+    mode = pager_quant_mode_for_budget(cfg, mode, range);
+    if (mode > requested) mode = requested;
+    return mode;
 }
 
 static int pager_write_page_ex(WuBuKVFSPager *p, WuBuKVFSPagerSlot *s, bool defer_sync)
@@ -1554,8 +1622,12 @@ static int pager_write_page_ex(WuBuKVFSPager *p, WuBuKVFSPagerSlot *s, bool defe
         !pager_finite_buffer(s->v_buf, elems)) {
         return PAGER_EFINITE;
     }
-    uint32_t mode = pager_rebuffered_mode(&p->cfg, s->k_buf, s->v_buf, elems);
+    double page_range = 0.0;
+    uint32_t mode = pager_select_page_mode(&p->cfg, &p->layers[s->layer].l,
+                                           s->k_buf, s->v_buf, elems,
+                                           &page_range);
     if (mode > WUBU_KVFS_PAGER_QUANT_FP16) mode = p->cfg.quant_mode;
+    (void)page_range;
 
     float *landmark = (float *)calloc((size_t)d, sizeof(float));
     if (!landmark) return PAGER_ENOMEM;
@@ -1841,6 +1913,8 @@ int wubu_kvfs_pager_open(WuBuKVFSPager *p, const WuBuKVFSPagerConfig *cfg)
         pl->cap_pages = cap_pages;
         pl->n_pages = 0u;
         pl->total_tokens = 0u;
+        pl->layer_quant_mode = p->cfg.quant_mode;
+        pl->layer_range_max = 0.0;
         pl->info = (WuBuKVFSPagerPageInfo *)calloc(cap_pages, sizeof(WuBuKVFSPagerPageInfo));
         pl->landmarks = (float *)calloc(landmark_elems, sizeof(float));
         if (!pl->info || !pl->landmarks) {
@@ -1944,6 +2018,8 @@ static void pager_reset_layer_meta(WuBuKVFSPager *p, uint32_t layer)
     }
     l->n_pages = 0u;
     l->total_tokens = 0u;
+    l->layer_quant_mode = p->cfg.quant_mode;
+    l->layer_range_max = 0.0;
 }
 
 int wubu_kvfs_pager_scan(WuBuKVFSPager *p)
@@ -3122,34 +3198,339 @@ static size_t pager_peak_rss_bytes(void)
     return (size_t)ru.ru_maxrss * 1024u;
 }
 
+/* ---------------- Benchmark telemetry + deterministic probes ---------------- */
+
+typedef struct {
+    uint32_t cases;
+    uint32_t failures;
+} PagerProbeResult;
+
+typedef struct {
+    double   p50_query_sec;
+    double   p99_query_sec;
+    double   mean_query_sec;
+    uint64_t io_read_bytes;
+    uint64_t io_write_bytes;
+    uint64_t io_total_bytes;
+    double   io_amplification;
+    double   cache_hit_rate;
+    double   retrieval_recall;
+    double   retrieval_hit_rate;
+    double   storage_reduction;
+    double   max_landmark_norm2;
+    uint32_t pages_int4;
+    uint32_t pages_int8;
+    uint32_t pages_fp16;
+    uint32_t boundary_cases;
+    uint32_t boundary_failures;
+    uint32_t fuzz_cases;
+    uint32_t fuzz_failures;
+    uint32_t journal_cases;
+    uint32_t journal_failures;
+    uint32_t oracle_checked;
+    uint32_t oracle_matches;
+} PagerBenchTelemetry;
+
+static void pager_probe_record(PagerProbeResult *r, bool ok)
+{
+    if (!r) return;
+    r->cases++;
+    if (!ok) r->failures++;
+}
+
+static double pager_percentile_sorted(const double *sorted, uint32_t n, double q)
+{
+    if (!sorted || n == 0u) return 0.0;
+    if (!(q > 0.0)) return sorted[0];
+    if (q >= 1.0) return sorted[n - 1u];
+    uint32_t rank = (uint32_t)ceil(q * (double)n);
+    if (rank == 0u) rank = 1u;
+    if (rank > n) rank = n;
+    return sorted[rank - 1u];
+}
+
+static int pager_cmp_double(const void *a, const void *b)
+{
+    double da = *(const double *)a;
+    double db = *(const double *)b;
+    if (da < db) return -1;
+    if (da > db) return 1;
+    return 0;
+}
+
+/* Boundary + fuzz lengths for the tensor quantization path: empty, singleton,
+ * unaligned, non-multiple-width and capacity-limit shapes, then every length
+ * from one to one thousand.  Returns deterministic pass/fail counts. */
+static PagerProbeResult pager_quant_boundary_probe(void)
+{
+    enum { PAGER_PROBE_MAX_ELEMS = 2000 };
+    PagerProbeResult r;
+    memset(&r, 0, sizeof(r));
+    float in[PAGER_PROBE_MAX_ELEMS];
+    float out[PAGER_PROBE_MAX_ELEMS];
+    uint8_t qbuf[PAGER_PROBE_MAX_ELEMS * 2u];
+
+    float mn = 0.0f, sc = 0.0f;
+    pager_probe_record(&r, pager_encode_tensor(NULL, 0u,
+                                               WUBU_KVFS_PAGER_QUANT_INT8,
+                                               1.0, &mn, &sc, NULL) == PAGER_OK);
+    pager_probe_record(&r, pager_decode_tensor(NULL, 0u,
+                                               WUBU_KVFS_PAGER_QUANT_INT8,
+                                               1.0, 0.0f, 0.0f, NULL) == PAGER_OK);
+    pager_probe_record(&r, pager_tensor_bytes(2u, 3u,
+                                              WUBU_KVFS_PAGER_QUANT_FP16) == 12u);
+    pager_probe_record(&r, pager_tensor_bytes(UINT32_MAX, UINT32_MAX,
+                                              WUBU_KVFS_PAGER_QUANT_FP16) == 0u);
+
+    in[0] = 0.75f;
+    in[1] = -0.25f;
+    in[2] = 1.5f;
+    for (uint32_t mode = 0u; mode <= WUBU_KVFS_PAGER_QUANT_FP16; mode++) {
+        mn = 0.0f;
+        sc = 0.0f;
+        bool ok = (pager_encode_tensor(in, 1u, mode, 1.0, &mn, &sc, qbuf) == PAGER_OK);
+        if (ok) {
+            ok = (pager_decode_tensor(qbuf, 1u, mode, 1.0, mn, sc, out) == PAGER_OK);
+        }
+        if (ok) ok = (out[0] == 0.75f);
+        pager_probe_record(&r, ok);
+
+        /* Unaligned length seven. */
+        ok = (pager_encode_tensor(in, 7u, mode, 1.0, &mn, &sc, qbuf) == PAGER_OK);
+        if (ok) {
+            ok = (pager_decode_tensor(qbuf, 7u, mode, 1.0, mn, sc, out) == PAGER_OK);
+        }
+        pager_probe_record(&r, ok);
+    }
+
+    for (uint32_t n = 1u; n <= 1000u; n++) {
+        uint32_t elems = n * 2u;
+        for (uint32_t i = 0; i < elems; i++) {
+            double x = sin(0.013 * (double)(i + 1u) + 0.37 * (double)n);
+            in[i] = (float)(x * (1.0 + (double)(n % 7u)));
+        }
+        uint32_t mode = (n - 1u) % 3u;
+        mn = 0.0f;
+        sc = 0.0f;
+        bool ok = (pager_encode_tensor(in, elems, mode, 1.0, &mn, &sc, qbuf) == PAGER_OK);
+        if (ok) {
+            ok = (pager_decode_tensor(qbuf, elems, mode, 1.0, mn, sc, out) == PAGER_OK);
+        }
+        if (ok) {
+            for (uint32_t i = 0; i < elems; i++) {
+                if (!isfinite((double)out[i])) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        pager_probe_record(&r, ok);
+    }
+
+    in[0] = NAN;
+    mn = 0.0f;
+    sc = 0.0f;
+    pager_probe_record(&r, pager_encode_tensor(in, 1u, WUBU_KVFS_PAGER_QUANT_INT8,
+                                               1.0, &mn, &sc, qbuf) == PAGER_EFINITE);
+    return r;
+}
+
+/* 10,000 deterministic extreme-scale inputs through the ball projection and
+ * quantize/dequantize path: every output must remain finite. */
+static PagerProbeResult pager_finite_fuzz_probe(const WuBuKVFSPagerConfig *cfg)
+{
+    enum { PAGER_FUZZ_CASES = 10000, PAGER_FUZZ_DIM = 8 };
+    PagerProbeResult r;
+    memset(&r, 0, sizeof(r));
+    float in[PAGER_FUZZ_DIM];
+    float projected[PAGER_FUZZ_DIM];
+    float out[PAGER_FUZZ_DIM];
+    uint8_t qbuf[PAGER_FUZZ_DIM * 2u];
+    double c = (cfg && isfinite(cfg->curvature) && cfg->curvature > 0.0)
+                   ? cfg->curvature : 1.0;
+    double ratio = pager_effective_norm_ratio(cfg);
+    if (!(ratio > 0.0)) ratio = 0.999;
+    for (uint32_t k = 0; k < PAGER_FUZZ_CASES; k++) {
+        uint64_t st = 0x9E3779B97F4A7C15ull ^ ((uint64_t)k * 0xBF58476D1CE4E5B9ull);
+        uint64_t bits = pager_rng_next(&st);
+        int exp = (int)(bits % 241u) - 120;
+        double mant = 1.0 + (double)((bits >> 8) & 0xFFFFu) / 65536.0;
+        double mag = ldexp(mant, exp);
+        if (!isfinite(mag) || mag > (double)FLT_MAX) mag = (double)FLT_MAX;
+        for (uint32_t j = 0; j < PAGER_FUZZ_DIM; j++) {
+            uint64_t rj = pager_rng_next(&st);
+            double sign = (rj & 1u) ? 1.0 : -1.0;
+            double f = sign * mag * (0.5 + (double)((rj >> 1) & 0xFFFFu) / 131072.0);
+            if (!isfinite(f)) f = sign * (double)FLT_MAX;
+            if (f > (double)FLT_MAX) f = (double)FLT_MAX;
+            if (f < -(double)FLT_MAX) f = -(double)FLT_MAX;
+            in[j] = (float)f;
+            if ((k % 37u) == 0u && j == 0u) in[j] = (k & 1u) ? INFINITY : NAN;
+        }
+        memcpy(projected, in, sizeof(projected));
+        (void)pager_project_ball(projected, PAGER_FUZZ_DIM, c, ratio);
+        bool ok = true;
+        for (uint32_t j = 0; j < PAGER_FUZZ_DIM; j++) {
+            if (!isfinite((double)projected[j])) ok = false;
+        }
+        float mn = 0.0f, sc = 0.0f;
+        uint32_t mode = k % 3u;
+        int erc = pager_encode_tensor(projected, PAGER_FUZZ_DIM, mode, 1.0,
+                                      &mn, &sc, qbuf);
+        if (erc != PAGER_OK || !isfinite((double)mn) || !isfinite((double)sc)) {
+            ok = false;
+        } else if (pager_decode_tensor(qbuf, PAGER_FUZZ_DIM, mode, 1.0,
+                                       mn, sc, out) != PAGER_OK) {
+            ok = false;
+        } else {
+            for (uint32_t j = 0; j < PAGER_FUZZ_DIM; j++) {
+                if (!isfinite((double)out[j])) ok = false;
+            }
+        }
+        uint32_t bm = pager_quant_mode_for_budget(cfg, mode, fabs(mag));
+        if (bm > WUBU_KVFS_PAGER_QUANT_FP16) ok = false;
+        pager_probe_record(&r, ok);
+    }
+    return r;
+}
+
+/* Deterministic malformed journal corpus: every single-byte corruption of a
+ * valid record must be rejected, and each valid state must round-trip. */
+static PagerProbeResult pager_journal_fuzz_probe(void)
+{
+    PagerProbeResult r;
+    memset(&r, 0, sizeof(r));
+    uint8_t rec[PAGER_JOURNAL_BYTES];
+    uint32_t state = 0u, layer = 0u, page = 0u;
+    for (uint32_t st = 0u; st <= 1u; st++) {
+        pager_journal_pack(rec, st, 3u, 9u);
+        bool ok = pager_journal_record_valid(rec, &state, &layer, &page) &&
+                  state == st && layer == 3u && page == 9u;
+        pager_probe_record(&r, ok);
+        for (uint32_t b = 0u; b < PAGER_JOURNAL_BYTES; b++) {
+            uint8_t bad[PAGER_JOURNAL_BYTES];
+            memcpy(bad, rec, sizeof(bad));
+            bad[b] ^= 0x5Au;
+            pager_probe_record(&r, !pager_journal_record_valid(bad, NULL, NULL, NULL));
+        }
+    }
+    memset(rec, 0, sizeof(rec));
+    pager_probe_record(&r, !pager_journal_record_valid(rec, NULL, NULL, NULL));
+    for (size_t n = 0u; n < PAGER_JOURNAL_BYTES; n++) {
+        memset(rec, 0xA5, sizeof(rec));
+        pager_probe_record(&r, !pager_journal_record_valid(rec, NULL, NULL, NULL));
+    }
+    return r;
+}
+
+static void pager_bench_emit_json(const WuBuKVFSPagerNeedleReport *rep,
+                                  const PagerBenchTelemetry *t)
+{
+    if (!rep || !t) return;
+    double top1 = pager_sanitize_double(rep->top1_rate, 0.0);
+    double topk = pager_sanitize_double(rep->topk_rate, 0.0);
+    printf("{\"bench\":\"wubu_kvfs_pager_needle\","
+           "\"haystack_tokens\":%u,\"pages\":%u,\"n_queries\":%u,"
+           "\"n_needles\":%u,"
+           "\"p50_query_sec\":%.9g,\"p99_query_sec\":%.9g,"
+           "\"mean_query_sec\":%.9g,\"elapsed_sec\":%.9g,"
+           "\"tok_per_sec\":%.9g,\"top1_rate\":%.9g,\"topk_rate\":%.9g,"
+           "\"retrieval_recall\":%.9g,\"retrieval_hit_rate\":%.9g,"
+           "\"io_read_bytes\":%llu,\"io_write_bytes\":%llu,"
+           "\"io_bytes\":%llu,\"io_amplification\":%.9g,"
+           "\"cache_hit_rate\":%.9g,\"storage_reduction\":%.9g,"
+           "\"pages_int4\":%u,\"pages_int8\":%u,\"pages_fp16\":%u,"
+           "\"max_landmark_norm2\":%.9g,"
+           "\"boundary_cases\":%u,\"boundary_failures\":%u,"
+           "\"fuzz_cases\":%u,\"fuzz_failures\":%u,"
+           "\"journal_cases\":%u,\"journal_failures\":%u,"
+           "\"oracle_checked\":%u,\"oracle_matches\":%u}\n",
+           rep->haystack_tokens, rep->pages, rep->n_queries, rep->n_needles,
+           pager_sanitize_double(t->p50_query_sec, 0.0),
+           pager_sanitize_double(t->p99_query_sec, 0.0),
+           pager_sanitize_double(t->mean_query_sec, 0.0),
+           pager_sanitize_double(rep->elapsed_sec, 0.0),
+           pager_sanitize_double(rep->tok_per_sec, 0.0),
+           top1, topk,
+           pager_sanitize_double(t->retrieval_recall, 0.0),
+           pager_sanitize_double(t->retrieval_hit_rate, 0.0),
+           (unsigned long long)t->io_read_bytes,
+           (unsigned long long)t->io_write_bytes,
+           (unsigned long long)t->io_total_bytes,
+           pager_sanitize_double(t->io_amplification, 0.0),
+           pager_sanitize_double(t->cache_hit_rate, 0.0),
+           pager_sanitize_double(t->storage_reduction, 0.0),
+           t->pages_int4, t->pages_int8, t->pages_fp16,
+           pager_sanitize_double(t->max_landmark_norm2, 0.0),
+           t->boundary_cases, t->boundary_failures,
+           t->fuzz_cases, t->fuzz_failures,
+           t->journal_cases, t->journal_failures,
+           t->oracle_checked, t->oracle_matches);
+}
+
 int wubu_kvfs_pager_bench_needle(const WuBuKVFSPagerConfig *base_cfg,
                                  const WuBuKVFSPagerNeedleConfig *ncfg,
                                  WuBuKVFSPagerNeedleReport *out)
 {
-    if (!base_cfg || !ncfg || !out) return -1;
+    if (!base_cfg || !ncfg || !out) return PAGER_EINVAL;
     memset(out, 0, sizeof(*out));
     uint32_t H = ncfg->haystack_tokens;
-    if (H == 0u) return -1;
-    if (H > WUBU_KVFS_PAGER_MAX_CTX) return -1;
+    if (H == 0u) return PAGER_EINVAL;
+    if (H > WUBU_KVFS_PAGER_MAX_CTX) return PAGER_ECAPACITY;
+    if (base_cfg->n_layers == 0u || base_cfg->d_model == 0u ||
+        base_cfg->page_tokens == 0u) {
+        return PAGER_EINVAL;
+    }
+    if (base_cfg->quant_mode > WUBU_KVFS_PAGER_QUANT_FP16) return PAGER_EINVAL;
+    if (!isfinite(base_cfg->curvature) || !(base_cfg->curvature > 0.0) ||
+        !isfinite(base_cfg->max_norm2_ratio) ||
+        !(base_cfg->max_norm2_ratio > 0.0) ||
+        !(base_cfg->max_norm2_ratio < 1.0) ||
+        !isfinite(base_cfg->curvature_scale_min) ||
+        !isfinite(base_cfg->curvature_scale_max) ||
+        !(base_cfg->curvature_scale_min > 0.0) ||
+        !(base_cfg->curvature_scale_max >= base_cfg->curvature_scale_min)) {
+        return PAGER_EFINITE;
+    }
+    if (!isfinite(ncfg->noise_amplitude) || !isfinite(ncfg->needle_amplitude)) {
+        return PAGER_EFINITE;
+    }
     uint32_t n_q = (ncfg->n_queries > 0u) ? ncfg->n_queries : 1u;
 
     WuBuKVFSPagerConfig cfg = *base_cfg;
-    if (cfg.page_tokens == 0u) return -1;
-    if (cfg.max_ctx < H) cfg.max_ctx = H;
+    cfg.max_ctx = (cfg.max_ctx < H) ? H : cfg.max_ctx;
     if (cfg.max_ctx > WUBU_KVFS_PAGER_MAX_CTX) cfg.max_ctx = WUBU_KVFS_PAGER_MAX_CTX;
+    if (cfg.curvature > (double)FLT_MAX) cfg.curvature = (double)FLT_MAX;
+    if (cfg.curvature_scale_min < (double)FLT_MIN) {
+        cfg.curvature_scale_min = (double)FLT_MIN;
+    }
+    if (cfg.curvature_scale_max > (double)FLT_MAX) {
+        cfg.curvature_scale_max = (double)FLT_MAX;
+    }
+    cfg.max_norm2_ratio = pager_effective_norm_ratio(&cfg);
     snprintf(cfg.dir_path, sizeof(cfg.dir_path), "%s", base_cfg->dir_path);
-    if (pager_mkdir_p(cfg.dir_path) != 0) return -1;
+    if (pager_mkdir_p(cfg.dir_path) != 0) return PAGER_EIO;
+
+    /* Deterministic boundary / finite / journal fuzz probes run before any
+     * filesystem work so malformed inputs fail early with structured errors. */
+    PagerProbeResult boundary_probe = pager_quant_boundary_probe();
+    PagerProbeResult finite_probe = pager_finite_fuzz_probe(&cfg);
+    PagerProbeResult journal_probe = pager_journal_fuzz_probe();
+    if (boundary_probe.failures > 0u || finite_probe.failures > 0u ||
+        journal_probe.failures > 0u) {
+        return PAGER_EFINITE;
+    }
 
     char run_dir[WUBU_KVFS_PAGER_PATH_MAX];
     pager_unique_dir(&cfg, ncfg, run_dir, sizeof(run_dir));
-    if (pager_mkdir_p(run_dir) != 0) return -1;
+    if (pager_mkdir_p(run_dir) != 0) return PAGER_EIO;
     snprintf(cfg.dir_path, sizeof(cfg.dir_path), "%s", run_dir);
 
     uint32_t total_pages = (H + cfg.page_tokens - 1u) / cfg.page_tokens;
     uint32_t n_needles = (ncfg->n_needles > 0u) ? ncfg->n_needles : 1u;
     if (n_needles > total_pages) {
         (void)pager_rm_rf(run_dir);
-        return -1;
+        return PAGER_ECAPACITY;
     }
 
     uint32_t d = cfg.d_model;
@@ -3167,12 +3548,14 @@ int wubu_kvfs_pager_bench_needle(const WuBuKVFSPagerConfig *base_cfg,
     float *vbuf = (float *)calloc((size_t)cfg.page_tokens * d, sizeof(float));
     float *query = (float *)calloc(d, sizeof(float));
     int32_t *page_needle = (int32_t *)calloc(total_pages, sizeof(int32_t));
+    double *q_lat = (double *)calloc(n_q, sizeof(double));
     if (!needle_pos || !needle_page || !needle_len || !needle_dirs || !tmpdir ||
-        !kbuf || !vbuf || !query || !page_needle) {
+        !kbuf || !vbuf || !query || !page_needle || !q_lat) {
         free(needle_pos); free(needle_page); free(needle_len); free(needle_dirs);
         free(tmpdir); free(kbuf); free(vbuf); free(query); free(page_needle);
+        free(q_lat);
         (void)pager_rm_rf(run_dir);
-        return -1;
+        return PAGER_ENOMEM;
     }
     for (uint32_t p = 0; p < total_pages; p++) page_needle[p] = -1;
 
@@ -3244,12 +3627,26 @@ int wubu_kvfs_pager_bench_needle(const WuBuKVFSPagerConfig *base_cfg,
     if (wubu_kvfs_pager_open(&p, &cfg) != 0) {
         free(needle_pos); free(needle_page); free(needle_len); free(needle_dirs);
         free(tmpdir); free(kbuf); free(vbuf); free(query); free(page_needle);
+        free(q_lat);
         (void)pager_rm_rf(run_dir);
-        return -1;
+        return PAGER_EIO;
     }
 
+    double cs_cap = pager_curvature_scale(cfg.curvature, cfg.max_norm2_ratio,
+                                          cfg.curvature_scale_min,
+                                          cfg.curvature_scale_max);
+    double amp_ceiling = (cs_cap > 1.0)
+                             ? ((double)FLT_MAX / (4.0 * cs_cap))
+                             : ((double)FLT_MAX / 4.0);
+    if (!isfinite(amp_ceiling) || !(amp_ceiling > 0.0)) {
+        amp_ceiling = (double)FLT_MAX / 8.0;
+    }
     double noise_amp = (ncfg->noise_amplitude > 0.0) ? ncfg->noise_amplitude : 0.05;
     double needle_amp = (ncfg->needle_amplitude > 0.0) ? ncfg->needle_amplitude : 1.0;
+    if (noise_amp > amp_ceiling) noise_amp = amp_ceiling;
+    if (needle_amp > amp_ceiling) needle_amp = amp_ceiling;
+    if (!isfinite(noise_amp)) noise_amp = 0.0;
+    if (!isfinite(needle_amp)) needle_amp = 0.0;
     double t0 = pager_now_sec();
 
     uint32_t pos = 0u;
@@ -3282,16 +3679,25 @@ int wubu_kvfs_pager_bench_needle(const WuBuKVFSPagerConfig *base_cfg,
                 }
             }
         }
-        if (wubu_kvfs_pager_append_tokens(&p, 0u, kbuf, vbuf, batch, NULL) != 0) {
+        int arc = wubu_kvfs_pager_append_tokens(&p, 0u, kbuf, vbuf, batch, NULL);
+        if (arc != PAGER_OK) {
             wubu_kvfs_pager_close(&p);
             free(needle_pos); free(needle_page); free(needle_len); free(needle_dirs);
             free(tmpdir); free(kbuf); free(vbuf); free(query); free(page_needle);
+            free(q_lat);
             (void)pager_rm_rf(run_dir);
-            return -1;
+            return arc;
         }
         pos += batch;
     }
-    (void)wubu_kvfs_pager_flush(&p);
+    if (wubu_kvfs_pager_flush(&p) != PAGER_OK) {
+        wubu_kvfs_pager_close(&p);
+        free(needle_pos); free(needle_page); free(needle_len); free(needle_dirs);
+        free(tmpdir); free(kbuf); free(vbuf); free(query); free(page_needle);
+        free(q_lat);
+        (void)pager_rm_rf(run_dir);
+        return PAGER_EIO;
+    }
     (void)wubu_kvfs_pager_index_build(&p, 0u);
 
     uint32_t top_k = cfg.top_k;
@@ -3305,8 +3711,9 @@ int wubu_kvfs_pager_bench_needle(const WuBuKVFSPagerConfig *base_cfg,
         wubu_kvfs_pager_close(&p);
         free(needle_pos); free(needle_page); free(needle_len); free(needle_dirs);
         free(tmpdir); free(kbuf); free(vbuf); free(query); free(page_needle);
+        free(q_lat);
         (void)pager_rm_rf(run_dir);
-        return -1;
+        return PAGER_ENOMEM;
     }
 
     uint32_t top1_hits = 0u;
@@ -3315,6 +3722,8 @@ int wubu_kvfs_pager_bench_needle(const WuBuKVFSPagerConfig *base_cfg,
     uint64_t leaf_evals = 0u;
     uint32_t index_levels = 0u;
     double query_time = 0.0;
+    uint32_t oracle_checked = 0u;
+    uint32_t oracle_matches = 0u;
     for (uint32_t q = 0; q < n_q; q++) {
         uint32_t target_k = (n_needles > 1u) ? (q % n_needles) : 0u;
         const float *nd = needle_dirs + (size_t)target_k * d;
@@ -3327,11 +3736,33 @@ int wubu_kvfs_pager_bench_needle(const WuBuKVFSPagerConfig *base_cfg,
         WuBuKVFSPagerRetrieveResult meta;
         double q0 = pager_now_sec();
         int rc = wubu_kvfs_pager_retrieve(&p, 0u, query, top_k, pages, dists, &meta);
-        query_time += pager_now_sec() - q0;
+        double qdt = pager_now_sec() - q0;
+        query_time += qdt;
+        q_lat[q] = qdt;
         if (rc != 0) continue;
         nodes_visited += meta.nodes_visited;
         leaf_evals += meta.leaf_evals;
         index_levels = meta.index_levels;
+
+        /* Independent brute-force oracle over every landmark using the
+         * reference geodesic distance (no tree pruning, no quantized cache). */
+        {
+            const PagerLayer *ol = &p.layers[0].l;
+            uint32_t oracle_best = 0u;
+            double oracle_best_d = (double)DBL_MAX;
+            for (uint32_t pi = 0; pi < ol->n_pages; pi++) {
+                const float *lm = ol->landmarks + (size_t)pi * d;
+                double od = wubu_kvfs_pager_poincare_dist(query, lm, d,
+                                                           cfg.curvature);
+                if (od < oracle_best_d) {
+                    oracle_best_d = od;
+                    oracle_best = pi;
+                }
+            }
+            oracle_checked++;
+            if (meta.returned > 0u && pages[0] == oracle_best) oracle_matches++;
+        }
+
         if (meta.returned > 0u) {
             if (pages[0] == needle_page[target_k]) {
                 top1_hits++;
@@ -3380,6 +3811,64 @@ int wubu_kvfs_pager_bench_needle(const WuBuKVFSPagerConfig *base_cfg,
     WuBuKVFSPagerStats stats;
     wubu_kvfs_pager_stats(&p, &stats);
 
+    PagerBenchTelemetry telem;
+    memset(&telem, 0, sizeof(telem));
+    if (n_q > 1u) qsort(q_lat, n_q, sizeof(double), pager_cmp_double);
+    telem.p50_query_sec = pager_percentile_sorted(q_lat, n_q, 0.50);
+    telem.p99_query_sec = pager_percentile_sorted(q_lat, n_q, 0.99);
+    telem.mean_query_sec = (n_q > 0u) ? (query_time / (double)n_q) : 0.0;
+    telem.io_read_bytes = stats.bytes_read;
+    telem.io_write_bytes = stats.bytes_written;
+    telem.io_total_bytes = stats.bytes_read + stats.bytes_written;
+    double input_bytes = 2.0 * (double)H * (double)d * (double)sizeof(float);
+    telem.io_amplification = (input_bytes > 0.0)
+                                 ? ((double)telem.io_total_bytes / input_bytes)
+                                 : 0.0;
+    uint64_t cache_lookups = stats.cache_hits + stats.cache_misses;
+    telem.cache_hit_rate = (cache_lookups > 0u)
+                               ? ((double)stats.cache_hits / (double)cache_lookups)
+                               : 0.0;
+    telem.retrieval_recall = (double)topk_hits / (double)n_q;
+    telem.retrieval_hit_rate = (double)needle_topk_hits / (double)n_needles;
+    size_t baseline_bytes = 0u;
+    {
+        const PagerLayer *pl = p.layers ? &p.layers[0].l : NULL;
+        if (pl && pl->info) {
+            for (uint32_t i = 0; i < pl->n_pages; i++) {
+                const WuBuKVFSPagerPageInfo *pi = &pl->info[i];
+                if (pi->token_count == 0u) continue;
+                if (pi->quant_mode == WUBU_KVFS_PAGER_QUANT_INT4) {
+                    telem.pages_int4++;
+                } else if (pi->quant_mode == WUBU_KVFS_PAGER_QUANT_INT8) {
+                    telem.pages_int8++;
+                } else if (pi->quant_mode == WUBU_KVFS_PAGER_QUANT_FP16) {
+                    telem.pages_fp16++;
+                }
+                if (isfinite((double)pi->landmark_norm2) &&
+                    (double)pi->landmark_norm2 > telem.max_landmark_norm2) {
+                    telem.max_landmark_norm2 = (double)pi->landmark_norm2;
+                }
+                size_t base_payload =
+                    pager_data_bytes(pi->token_count, d, cfg.quant_mode) +
+                    PAGER_TRAILER_BYTES;
+                baseline_bytes += (size_t)PAGER_HEADER_BYTES + base_payload;
+            }
+        }
+    }
+    telem.storage_reduction =
+        (baseline_bytes > 0u && stats.bytes_written > 0u)
+            ? (1.0 - (double)stats.bytes_written / (double)baseline_bytes)
+            : 0.0;
+    if (telem.storage_reduction < 0.0) telem.storage_reduction = 0.0;
+    telem.boundary_cases = boundary_probe.cases;
+    telem.boundary_failures = boundary_probe.failures;
+    telem.fuzz_cases = finite_probe.cases;
+    telem.fuzz_failures = finite_probe.failures;
+    telem.journal_cases = journal_probe.cases;
+    telem.journal_failures = journal_probe.failures;
+    telem.oracle_checked = oracle_checked;
+    telem.oracle_matches = oracle_matches;
+
     out->haystack_tokens = H;
     out->pages = p.layers ? p.layers[0].l.n_pages : 0u;
     out->needle_page = needle_page[0];
@@ -3410,6 +3899,8 @@ int wubu_kvfs_pager_bench_needle(const WuBuKVFSPagerConfig *base_cfg,
     out->index_levels = index_levels;
     out->mean_query_sec = (n_q > 0u) ? (query_time / (double)n_q) : 0.0;
 
+    pager_bench_emit_json(out, &telem);
+
     free(pages);
     free(dists);
     free(needle_top1_hit);
@@ -3424,6 +3915,7 @@ int wubu_kvfs_pager_bench_needle(const WuBuKVFSPagerConfig *base_cfg,
     free(vbuf);
     free(query);
     free(page_needle);
+    free(q_lat);
     (void)pager_rm_rf(run_dir);
-    return 0;
+    return PAGER_OK;
 }
