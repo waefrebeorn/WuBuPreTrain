@@ -451,6 +451,100 @@ PYEOF
 else
   cat "$TOOL_LOG" >&2
   fail "tool-exec exited non-zero"
+# 5. MLA compressed KV cache (--mla-rank): train + save + reload + live infer
+CKPT_MLA="$WORK/model_mla.wubu"
+MLATRAIN_LOG="$WORK/train_mla.log"
+if "$BIN" --train "$CORPUS" --val "$CORPUS" --scale tiny --steps 2 --batch 4 \
+     --workers 2 --seed 42 --mla-rank 16 --save "$CKPT_MLA" >"$MLATRAIN_LOG" 2>&1 \
+     && [ -s "$CKPT_MLA" ]; then
+  MLA_INFER_LOG="$WORK/infer_mla.log"
+  if "$BIN" --load "$CKPT_MLA" --prompt "ROMEO:" --tokens 8 --temp 0.0 \
+       --infer-mode ar >"$MLA_INFER_LOG" 2>&1; then
+    if python3 - "$MLATRAIN_LOG" "$MLA_INFER_LOG" <<'PYEOF'
+import re, sys
+tlog = open(sys.argv[1], errors="ignore").read()
+ilog = open(sys.argv[2], errors="ignore").read()
+if "1 newly initialized" not in tlog and "0 newly initialized" not in tlog:
+    pass  # training does not print warm-start lines; presence of ckpt is checked by shell
+if "config fingerprint mismatch" in ilog:
+    print("MLA checkpoint fingerprint mismatch", file=sys.stderr)
+    sys.exit(1)
+if not re.search(r"\[WuBu infer\] mode=ar tokens=\d+ loops=\d+", ilog):
+    print("missing MLA infer metrics", file=sys.stderr)
+    sys.exit(1)
+if "loaded " in ilog and "0 newly initialized" not in ilog:
+    print("MLA reload did not restore all tensors", file=sys.stderr)
+    sys.exit(1)
+print("mla_rank=16 save/load/infer ok")
+PYEOF
+    then
+      pass "mla-rank 16 save/load + live ar infer"
+    else
+      cat "$MLA_INFER_LOG" >&2
+      fail "mla-rank 16 reload parity"
+    fi
+  else
+    cat "$MLA_INFER_LOG" >&2
+    fail "mla-rank 16 infer exited non-zero"
+  fi
+else
+  cat "$MLATRAIN_LOG" >&2
+  fail "mla-rank 16 train/save"
+fi
+
+# 6. Live 2D CanvasGPT masked diffusion with partial infill (--canvas-mask)
+CANVAS_LOG="$WORK/canvas_diffusion.log"
+if "$BIN" --load "$CKPT" --infer-mode diffusion --canvas-rows 4 --canvas-cols 8 \
+     --diffusion-steps 4 --canvas-mask "WuBu.####" --tokens 8 \
+     >"$CANVAS_LOG" 2>&1; then
+  if CMETRIC="$(python3 - "$CANVAS_LOG" <<'PYEOF'
+import math, re, sys
+log = open(sys.argv[1], errors="ignore").read()
+steps = re.findall(
+    r"\[WuBu canvas diffusion\] step=(\d+)/(\d+) masked=(\d+) unmasked=(\d+) "
+    r"remaining=(\d+) conf=([0-9.eE+-]+) entropy_bits=([0-9.eE+-]+)", log)
+conv = re.search(
+    r"\[WuBu canvas diffusion\] converged rows=(\d+) cols=(\d+) steps=(\d+) "
+    r"initial_masked=(\d+) unmasked=(\d+) remaining=(\d+) mean_conf=([0-9.eE+-]+) "
+    r"final_entropy_bits=([0-9.eE+-]+) ball_norm2_mean=([0-9.eE+-]+)", log)
+if not steps or not conv:
+    print("missing canvas diffusion metrics", file=sys.stderr)
+    sys.exit(1)
+prev_masked = None
+for st in steps:
+    masked = int(st[2]); unm = int(st[3]); rem = int(st[4])
+    if unm <= 0 or masked - unm != rem:
+        print(f"bad step unmask accounting: {st}", file=sys.stderr)
+        sys.exit(1)
+    if prev_masked is not None and masked >= prev_masked:
+        print("unmasked count is not monotone", file=sys.stderr)
+        sys.exit(1)
+    conf = float(st[5]); ent = float(st[6])
+    if not (math.isfinite(conf) and math.isfinite(ent)):
+        print("non-finite step confidence/entropy", file=sys.stderr)
+        sys.exit(1)
+    prev_masked = masked
+rows = int(conv.group(1)); cols = int(conv.group(2))
+remaining = int(conv.group(6)); bn2 = float(conv.group(9))
+if rows != 4 or cols != 8 or remaining != 0:
+    print(f"canvas did not converge: rows={rows} cols={cols} remaining={remaining}", file=sys.stderr)
+    sys.exit(1)
+if not (math.isfinite(bn2) and 0.0 < bn2 < 1.0):
+    print(f"canvas page not nested in ball: bn2={bn2}", file=sys.stderr)
+    sys.exit(1)
+print(f"rows={rows} cols={cols} steps={len(steps)} initial_masked={conv.group(4)} "
+      f"remaining=0 mean_conf={float(conv.group(7)):.4f} "
+      f"ball_norm2_mean={bn2:.4f}")
+PYEOF
+  )"; then
+    pass "canvas 2D masked diffusion converged ($CMETRIC)"
+  else
+    cat "$CANVAS_LOG" >&2
+    fail "canvas 2D masked diffusion metrics"
+  fi
+else
+  cat "$CANVAS_LOG" >&2
+  fail "canvas 2D masked diffusion exited non-zero"
 fi
 
 echo "=== WuBu CLI Integration Summary: $PASS passed, $FAIL failed ==="

@@ -192,6 +192,8 @@ int wubu_speculative_verify(const float *draft_probs,
 /* 5. Masked diffusion / rectified-flow parallel canvas unmasking           */
 /* ======================================================================== */
 
+#define WUBU_DIFFUSION_HISTORY_MAX 128u
+
 typedef struct {
     uint32_t vocab;
     uint32_t steps;
@@ -200,6 +202,8 @@ typedef struct {
     uint32_t min_unmask;          /* minimum positions unmasked per step */
     float    temperature;
     uint32_t confidence_mode;     /* 0 = max prob, 1 = negative entropy */
+    uint32_t rows;                /* 2D CanvasGPT page rows (0 => 1D line) */
+    uint32_t cols;                /* 2D CanvasGPT page cols (0 => 1D line) */
 } WuBuDiffusionConfig;
 
 typedef struct {
@@ -208,6 +212,13 @@ typedef struct {
     uint32_t unmasked_total;
     uint32_t remaining_masked;
     double   mean_confidence;
+    double   final_entropy_bits;
+    uint32_t history_len;
+    uint32_t step_masked[WUBU_DIFFUSION_HISTORY_MAX];
+    uint32_t step_unmasked[WUBU_DIFFUSION_HISTORY_MAX];
+    uint32_t step_remaining[WUBU_DIFFUSION_HISTORY_MAX];
+    double   step_confidence[WUBU_DIFFUSION_HISTORY_MAX];
+    double   step_entropy[WUBU_DIFFUSION_HISTORY_MAX];
 } WuBuDiffusionStats;
 
 typedef void (*WuBuDiffusionLogitsFn)(const uint32_t *grid, uint32_t n_pos,
@@ -219,6 +230,19 @@ int wubu_diffusion_unmask(const WuBuDiffusionConfig *cfg,
                           WuBuDiffusionLogitsFn fn, void *ctx,
                           WuBuFlexRng *rng,
                           uint32_t *out_grid, WuBuDiffusionStats *stats);
+
+/* 2D CanvasGPT page diffusion (row-major R x C page nested inside the WuBu ball). */
+int wubu_canvas_diffusion_unmask(const WuBuDiffusionConfig *cfg,
+                                 const uint32_t *initial_page,
+                                 WuBuDiffusionLogitsFn fn, void *ctx,
+                                 WuBuFlexRng *rng,
+                                 uint32_t *out_page, WuBuDiffusionStats *stats);
+
+/* Ball coordinate norm^2 of a 2D page cell, using the configured curvature. */
+double wubu_canvas_page_ball_norm2(uint32_t role_row, uint32_t col,
+                                   uint32_t rows, uint32_t cols,
+                                   double curvature);
+double wubu_canvas_page_mean_ball_norm2(uint32_t rows, uint32_t cols, double curvature);
 
 typedef void (*WuBuFlowVelocityFn)(const float *x, uint32_t n, float t,
                                    void *ctx, float *v_out);

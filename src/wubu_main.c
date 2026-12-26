@@ -82,14 +82,17 @@ static bool build_dist_peers(char *buf, size_t cap, const char *host, int port, 
 typedef struct {
     int      has_window, has_c_init, has_c_min, has_c_max;
     int      has_temp, has_tbeta, has_nest_decay;
+    int      has_mla_rank, has_mla_rope_dim;
     uint32_t window;
     float    c_init, c_min, c_max, temp, tbeta, nest_decay;
+    uint32_t mla_rank, mla_rope_dim;
 } WuBuAttnOverrides;
 
 static int any_attn_override(const WuBuAttnOverrides *o)
 {
     return o->has_window || o->has_c_init || o->has_c_min || o->has_c_max ||
-           o->has_temp || o->has_tbeta || o->has_nest_decay;
+           o->has_temp || o->has_tbeta || o->has_nest_decay ||
+           o->has_mla_rank || o->has_mla_rope_dim;
 }
 
 static void apply_attn_overrides(WuBuConfig *cfg, const WuBuAttnOverrides *o)
@@ -101,6 +104,11 @@ static void apply_attn_overrides(WuBuConfig *cfg, const WuBuAttnOverrides *o)
     if (o->has_temp)       cfg->attn_temp         = o->temp;
     if (o->has_tbeta)      cfg->attn_tangent_beta = o->tbeta;
     if (o->has_nest_decay) cfg->attn_nest_decay   = o->nest_decay;
+    if (o->has_mla_rank)   cfg->mla_rank          = o->mla_rank;
+    if (o->has_mla_rope_dim) cfg->mla_rope_dim    = o->mla_rope_dim;
+    if (cfg->mla_rank > 0u && cfg->attn_window == 0u) {
+        cfg->attn_window = (cfg->ctx_len > 0u) ? cfg->ctx_len : 1u;
+    }
 }
 
 typedef struct {
@@ -338,6 +346,50 @@ static void flex_diffusion_logits_cb(const uint32_t *grid, uint32_t n_pos,
     free(prefix);
 }
 
+typedef struct {
+    WuBuFlexCtx *fctx;
+    uint32_t     rows;
+    uint32_t     cols;
+} WuBuCanvasLogitsCtx;
+
+/* 2D CanvasGPT page context: previous rows + current row prefix (row-major page),
+ * with '\n' row separators, fed through the live WuBuModel. */
+static void flex_canvas_logits_cb(const uint32_t *grid, uint32_t n_pos,
+                                  uint32_t step, uint32_t steps, void *vctx,
+                                  float *logits_out)
+{
+    (void)step; (void)steps;
+    WuBuCanvasLogitsCtx *cc = (WuBuCanvasLogitsCtx *)vctx;
+    if (!cc || !cc->fctx || !grid || !logits_out) return;
+    WuBuFlexCtx *ctx = cc->fctx;
+    uint32_t rows = cc->rows, cols = cc->cols;
+    uint32_t mask_tok = ctx->vocab - 1u;
+    size_t cap = (size_t)rows * ((size_t)cols + 1u) + 1u;
+    uint32_t *seq = (uint32_t *)malloc(cap * sizeof(uint32_t));
+    if (!seq) return;
+    for (uint32_t pos = 0; pos < n_pos; pos++) {
+        uint32_t r = pos / cols, c = pos % cols;
+        size_t n = 0u;
+        for (uint32_t rr = 0; rr < r; rr++) {
+            for (uint32_t cx = 0; cx < cols; cx++) {
+                uint32_t tok = grid[rr * cols + cx];
+                seq[n++] = (tok == mask_tok) ? (uint32_t)'?' : tok;
+            }
+            seq[n++] = (uint32_t)'\n';
+        }
+        for (uint32_t cx = 0; cx < c; cx++) {
+            uint32_t tok = grid[r * cols + cx];
+            seq[n++] = (tok == mask_tok) ? (uint32_t)'?' : tok;
+        }
+        if (n == 0u) seq[n++] = (uint32_t)'\n';
+        float *row = logits_out + (size_t)pos * (size_t)ctx->vocab;
+        if (flex_ensure_logits(ctx, seq, (uint32_t)n, row) != 0) {
+            memset(row, 0, (size_t)ctx->vocab * sizeof(float));
+        }
+    }
+    free(seq);
+}
+
 static void flex_ponder_cb(const WuBuPonderInput *in, void *vctx,
                            float *hidden_out, float *logits_out)
 {
@@ -499,7 +551,9 @@ static int run_tool_exec_mode(const WuBuModel *m, const char *prompt,
 static int run_flex_infer_mode(const WuBuModel *m, const char *mode, const char *prompt,
                                uint32_t max_tokens, double temp, double top_p,
                                uint32_t top_k, uint32_t loops, uint64_t seed,
-                               const char *tool_name, bool tool_exec)
+                               const char *tool_name, bool tool_exec,
+                               uint32_t canvas_rows, uint32_t canvas_cols,
+                               uint32_t diffusion_steps, const char *canvas_mask)
 {
     if (!m || !mode || !prompt || max_tokens == 0u) return -1;
     if (strcmp(mode, "tool") == 0 && tool_exec) {
@@ -574,38 +628,118 @@ static int run_flex_infer_mode(const WuBuModel *m, const char *mode, const char 
             free(spec);
         }
     } else if (strcmp(mode, "diffusion") == 0) {
-        uint32_t n_pos = (uint32_t)plen + max_tokens;
         uint32_t mask_tok = ctx.vocab - 1u;
-        uint32_t *grid = (uint32_t *)malloc((size_t)n_pos * sizeof(uint32_t));
-        uint32_t *filled = (uint32_t *)malloc((size_t)n_pos * sizeof(uint32_t));
-        if (!grid || !filled) {
-            free(grid);
-            free(filled);
-            rc = -1;
-        } else {
-            for (size_t i = 0; i < plen; i++) grid[i] = ptoks[i];
-            for (uint32_t i = 0; i < max_tokens; i++) grid[plen + i] = mask_tok;
-            WuBuDiffusionConfig dc;
-            memset(&dc, 0, sizeof(dc));
-            dc.vocab = ctx.vocab;
-            dc.steps = max_tokens;
-            dc.mask_token = mask_tok;
-            dc.unmask_fraction = 1.0f / (float)max_tokens;
-            dc.min_unmask = 1u;
-            dc.temperature = (temp > 0.0) ? (float)temp : 1.0f;
-            dc.confidence_mode = 0u;
-            WuBuDiffusionStats ds;
-            double t0 = cli_now_sec();
-            rc = wubu_diffusion_unmask(&dc, grid, n_pos, flex_diffusion_logits_cb,
-                                       &ctx, &rng, filled, &ds);
-            elapsed = cli_now_sec() - t0;
-            if (rc == 0) {
-                write_generated_bytes(filled + plen, max_tokens);
-                out_len = max_tokens;
-                entropy_bits = ds.mean_confidence;
+        uint32_t steps = (diffusion_steps > 0u) ? diffusion_steps : max_tokens;
+        if (steps == 0u) steps = 1u;
+        if (canvas_rows > 0u && canvas_cols > 0u) {
+            uint64_t cells64 = (uint64_t)canvas_rows * (uint64_t)canvas_cols;
+            if (cells64 == 0u || cells64 > 65536u) {
+                rc = -1;
+            } else {
+                uint32_t n_cells = (uint32_t)cells64;
+                uint32_t *initial = (uint32_t *)malloc((size_t)n_cells * sizeof(uint32_t));
+                uint32_t *page = (uint32_t *)malloc((size_t)n_cells * sizeof(uint32_t));
+                if (!initial || !page) {
+                    free(initial);
+                    free(page);
+                    rc = -1;
+                } else {
+                    for (uint32_t i = 0; i < n_cells; i++) initial[i] = mask_tok;
+                    for (size_t i = 0; i < plen && i < (size_t)n_cells; i++) initial[i] = ptoks[i];
+                    size_t mlen = canvas_mask ? strlen(canvas_mask) : 0u;
+                    for (uint32_t i = 0; i < n_cells; i++) {
+                        char ch = (i < mlen) ? canvas_mask[i] : '#';
+                        if (ch == '#' || ch == '?' || ch == '_') {
+                            initial[i] = mask_tok;
+                        } else if (ch == '.') {
+                            if (initial[i] == mask_tok) initial[i] = (uint32_t)' ';
+                        } else {
+                            initial[i] = (uint32_t)(unsigned char)ch;
+                        }
+                    }
+                    WuBuDiffusionConfig dc;
+                    memset(&dc, 0, sizeof(dc));
+                    dc.vocab = ctx.vocab;
+                    dc.steps = steps;
+                    dc.mask_token = mask_tok;
+                    dc.unmask_fraction = 1.0f / (float)steps;
+                    dc.min_unmask = 1u;
+                    dc.temperature = (temp > 0.0) ? (float)temp : 1.0f;
+                    dc.confidence_mode = 0u;
+                    dc.rows = canvas_rows;
+                    dc.cols = canvas_cols;
+                    WuBuCanvasLogitsCtx cc;
+                    cc.fctx = &ctx;
+                    cc.rows = canvas_rows;
+                    cc.cols = canvas_cols;
+                    WuBuDiffusionStats ds;
+                    memset(&ds, 0, sizeof(ds));
+                    double t0 = cli_now_sec();
+                    rc = wubu_canvas_diffusion_unmask(&dc, initial, flex_canvas_logits_cb,
+                                                      &cc, &rng, page, &ds);
+                    elapsed = cli_now_sec() - t0;
+                    if (rc == 0) {
+                        for (uint32_t h = 0; h < ds.history_len; h++) {
+                            fprintf(stderr, "[WuBu canvas diffusion] step=%u/%u masked=%u unmasked=%u remaining=%u conf=%.6f entropy_bits=%.6f\n",
+                                    h + 1u, ds.steps_used, ds.step_masked[h], ds.step_unmasked[h],
+                                    ds.step_remaining[h], ds.step_confidence[h], ds.step_entropy[h]);
+                        }
+                        double curv = wubu_layer_curvature(m, 0);
+                        double mean_bn2 = wubu_canvas_page_mean_ball_norm2(canvas_rows, canvas_cols, curv);
+                        fprintf(stderr, "[WuBu canvas diffusion] converged rows=%u cols=%u steps=%u initial_masked=%u unmasked=%u remaining=%u mean_conf=%.6f final_entropy_bits=%.6f ball_norm2_mean=%.6f\n",
+                                canvas_rows, canvas_cols, ds.steps_used, ds.initial_masked,
+                                ds.unmasked_total, ds.remaining_masked, ds.mean_confidence,
+                                ds.final_entropy_bits, mean_bn2);
+                        for (uint32_t r = 0; r < canvas_rows; r++) {
+                            for (uint32_t c = 0; c < canvas_cols; c++) {
+                                uint32_t tok = page[r * canvas_cols + c];
+                                putchar((tok >= 32u && tok < 127u) ? (int)tok : '.');
+                            }
+                            putchar('\n');
+                        }
+                        out_len = n_cells;
+                        entropy_bits = ds.final_entropy_bits;
+                    }
+                    free(initial);
+                    free(page);
+                }
             }
-            free(grid);
-            free(filled);
+        } else {
+            uint32_t n_pos = (uint32_t)plen + max_tokens;
+            uint32_t *grid = (uint32_t *)malloc((size_t)n_pos * sizeof(uint32_t));
+            uint32_t *filled = (uint32_t *)malloc((size_t)n_pos * sizeof(uint32_t));
+            if (!grid || !filled) {
+                free(grid);
+                free(filled);
+                rc = -1;
+            } else {
+                for (size_t i = 0; i < plen; i++) grid[i] = ptoks[i];
+                for (uint32_t i = 0; i < max_tokens; i++) grid[plen + i] = mask_tok;
+                WuBuDiffusionConfig dc;
+                memset(&dc, 0, sizeof(dc));
+                dc.vocab = ctx.vocab;
+                dc.steps = steps;
+                dc.mask_token = mask_tok;
+                dc.unmask_fraction = 1.0f / (float)steps;
+                dc.min_unmask = 1u;
+                dc.temperature = (temp > 0.0) ? (float)temp : 1.0f;
+                dc.confidence_mode = 0u;
+                dc.rows = 0u;
+                dc.cols = 0u;
+                WuBuDiffusionStats ds;
+                memset(&ds, 0, sizeof(ds));
+                double t0 = cli_now_sec();
+                rc = wubu_diffusion_unmask(&dc, grid, n_pos, flex_diffusion_logits_cb,
+                                           &ctx, &rng, filled, &ds);
+                elapsed = cli_now_sec() - t0;
+                if (rc == 0) {
+                    write_generated_bytes(filled + plen, max_tokens);
+                    out_len = max_tokens;
+                    entropy_bits = ds.mean_confidence;
+                }
+                free(grid);
+                free(filled);
+            }
         }
     } else if (strcmp(mode, "ttc") == 0) {
         WuBuBeamConfig bc;
@@ -2017,6 +2151,9 @@ static void print_usage(const char *prog)
 "             [--head-gate] [--value-res] [--res-scale] [--tie-embeddings]\n"
 "             [--ffn-act swiglu|reglu|geglu|relu2] [--ff N] [--fast-silu] [--ffn-topk K] [--mtp-tie-head] [--patch-local-rec]\n"
            "             [--attn-window W] [--attn-c-init C] [--attn-c-min C] [--attn-c-max C]\n"
+           "             [--mla-rank R] [--mla-rope-dim D]  (DeepSeek-style latent KV cache)\n"
+           "             [--infer-mode diffusion --canvas-rows R --canvas-cols C --diffusion-steps K]\n"
+           "             [--canvas-mask <pattern>]  ('#' mask, '.' keep, others fixed)\n"
            "             [--attn-temp T] [--attn-tangent-beta B] [--attn-nest-decay R]\n"
            "             [--z-loss F] [--opt adamw|muon] [--muon-lr F] [--muon-mom F]\n"
            "             [--muon-ns-steps N] [--muon-mom-warmup N] [--muon-rms-match] [--mup-base-width D]\n"
@@ -2260,6 +2397,14 @@ int main(int argc, char **argv)
     double   attn_temp_cli       = 0.0;
     double   attn_tbeta_cli      = 0.0;
     double   attn_nest_decay_cli = 0.0;
+    int      has_mla_rank        = 0;
+    int      has_mla_rope_dim    = 0;
+    uint32_t mla_rank_cli        = 0u;
+    uint32_t mla_rope_dim_cli    = 0u;
+    uint32_t canvas_rows_cli     = 0u;
+    uint32_t canvas_cols_cli     = 0u;
+    uint32_t diffusion_steps_cli = 0u;
+    const char *canvas_mask_cli  = NULL;
 
     WuBuCliTrainOverrides pretrain_ov;
     memset(&pretrain_ov, 0, sizeof(pretrain_ov));
@@ -2519,6 +2664,33 @@ int main(int argc, char **argv)
         }
         else if (strcmp(argv[i], "--mtp-tie-head") == 0)          mtp_tie_head = true;
         else if (strcmp(argv[i], "--patch-local-rec") == 0)       patch_local_rec = true;
+        else if (strcmp(argv[i], "--mla-rank") == 0 && i + 1 < argc) {
+            long v = atol(argv[++i]);
+            if (v < 0) v = 0;
+            mla_rank_cli = (uint32_t)v;
+            has_mla_rank = 1;
+        }
+        else if (strcmp(argv[i], "--mla-rope-dim") == 0 && i + 1 < argc) {
+            long v = atol(argv[++i]);
+            if (v < 0) v = 0;
+            mla_rope_dim_cli = (uint32_t)v;
+            has_mla_rope_dim = 1;
+        }
+        else if (strcmp(argv[i], "--canvas-rows") == 0 && i + 1 < argc) {
+            long v = atol(argv[++i]);
+            canvas_rows_cli = (v > 0) ? (uint32_t)v : 0u;
+        }
+        else if (strcmp(argv[i], "--canvas-cols") == 0 && i + 1 < argc) {
+            long v = atol(argv[++i]);
+            canvas_cols_cli = (v > 0) ? (uint32_t)v : 0u;
+        }
+        else if (strcmp(argv[i], "--diffusion-steps") == 0 && i + 1 < argc) {
+            long v = atol(argv[++i]);
+            diffusion_steps_cli = (v > 0) ? (uint32_t)v : 0u;
+        }
+        else if (strcmp(argv[i], "--canvas-mask") == 0 && i + 1 < argc) {
+            canvas_mask_cli = argv[++i];
+        }
         else if (strcmp(argv[i], "--attn-window") == 0 && i + 1 < argc) {
             long v = atol(argv[++i]);
             attn_window_cli = (v > 0) ? (uint32_t)v : 0u;
@@ -3018,6 +3190,10 @@ int main(int argc, char **argv)
     ao.temp           = (float)attn_temp_cli;
     ao.tbeta          = (float)attn_tbeta_cli;
     ao.nest_decay     = (float)attn_nest_decay_cli;
+    ao.has_mla_rank      = has_mla_rank;
+    ao.has_mla_rope_dim  = has_mla_rope_dim;
+    ao.mla_rank          = mla_rank_cli;
+    ao.mla_rope_dim      = mla_rope_dim_cli;
 
     if (train_path || stream_stdin) {
         /* W2500-2433: Validate CLI bounds for steps, batch, and workers */
@@ -3683,7 +3859,9 @@ int main(int argc, char **argv)
                                          prompt ? prompt : "ROMEO:\n",
                                          mt, temp, top_p, top_k,
                                          (uint32_t)(loops > 0 ? loops : (int)1),
-                                         seed, tool_name, tool_exec);
+                                         seed, tool_name, tool_exec,
+                                         canvas_rows_cli, canvas_cols_cli,
+                                         diffusion_steps_cli, canvas_mask_cli);
             wubu_free(&m);
             return rc == 0 ? 0 : 1;
         }

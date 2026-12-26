@@ -1107,6 +1107,77 @@ static inline uint32_t effective_loops(const WuBuConfig *cfg)
     return k;
 }
 
+/* Decoupled RoPE key width for MLA (derived when not set explicitly). */
+static inline uint32_t cfg_mla_rope_dim(const WuBuConfig *cfg)
+{
+    if (!cfg || cfg->mla_rank == 0u) return 0u;
+    uint32_t dh = (cfg->n_heads > 0u) ? (cfg->d_model / cfg->n_heads) : cfg->d_model;
+    if (dh == 0u) dh = 1u;
+    uint32_t rr = cfg->mla_rope_dim;
+    if (rr == 0u) {
+        rr = (cfg->mla_rank / 2u) & ~1u;
+        if (rr < 2u) rr = 2u;
+    }
+    if (rr > dh) rr = dh;
+    if ((rr & 1u) != 0u) rr &= ~1u;
+    return rr;
+}
+
+static inline WuBuMlaAttnCfg fill_mla_cfg(const WuBuConfig *cfg)
+{
+    WuBuMlaAttnCfg mc;
+    memset(&mc, 0, sizeof(mc));
+    mc.n_heads = cfg->n_heads;
+    mc.d_head = (cfg->n_heads > 0u) ? (cfg->d_model / cfg->n_heads) : cfg->d_model;
+    mc.d_model = cfg->d_model;
+    mc.mla_rank = cfg->mla_rank;
+    mc.rope_dim = cfg_mla_rope_dim(cfg);
+    mc.window = cfg->attn_window;
+    mc.causal = 1;
+    mc.tangent_beta = (double)cfg->attn_tangent_beta;
+    if (mc.tangent_beta < 0.0) mc.tangent_beta = 0.0;
+    mc.rope_base = (cfg->rope_base > 1.0f) ? (double)cfg->rope_base : 10000.0;
+    return mc;
+}
+
+static size_t mla_pack_elems(const WuBuModel *m)
+{
+    if (!m || m->cfg.mla_rank == 0u) return 0u;
+    const size_t D = m->cfg.d_model;
+    const size_t R = m->cfg.mla_rank;
+    const size_t RR = cfg_mla_rope_dim(&m->cfg);
+    return 3u * R * D + RR * D + 2u * D * D + m->cfg.n_heads;
+}
+
+static void mla_pack_f32_to_f64(const WuBuModel *m, const float *lp, double *buf,
+                                double **w_dkv, double **w_uk, double **w_uv,
+                                double **w_kr, double **w_q, double **w_o, double **lb)
+{
+    const size_t D = m->cfg.d_model;
+    const size_t R = (size_t)m->cfg.mla_rank;
+    const size_t RR = (size_t)cfg_mla_rope_dim(&m->cfg);
+    const size_t H = (size_t)m->cfg.n_heads;
+    double *p = buf;
+    *w_dkv = p; p += R * D;
+    *w_uk  = p; p += D * R;
+    *w_uv  = p; p += D * R;
+    *w_kr  = p; p += RR * D;
+    *w_q   = p; p += D * D;
+    *w_o   = p; p += D * D;
+    *lb    = p;
+    for (size_t i = 0; i < R * D; i++) (*w_dkv)[i] = (double)lp[m->lo_mla_w_dkv + i];
+    for (size_t i = 0; i < D * R; i++) {
+        (*w_uk)[i] = (double)lp[m->lo_mla_w_uk + i];
+        (*w_uv)[i] = (double)lp[m->lo_mla_w_uv + i];
+    }
+    for (size_t i = 0; i < RR * D; i++) (*w_kr)[i] = (double)lp[m->lo_mla_w_kr + i];
+    for (size_t i = 0; i < D * D; i++) {
+        (*w_q)[i] = (double)lp[m->lo_w_q + i];
+        (*w_o)[i] = (double)lp[m->lo_w_o + i];
+    }
+    for (size_t h = 0; h < H; h++) (*lb)[h] = (double)lp[m->lo_log_beta_attn + h];
+}
+
 static uint32_t sample_active_loops(const WuBuModel *m, bool stoch, uint64_t step_seed)
 {
     uint32_t max_k = effective_loops(&m->cfg);
@@ -1302,6 +1373,8 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.patch_const_guard = 0u;
     c.patch_hash_tiebreak = 0u;
     c.kaiming_conv_init = 0u;
+    c.mla_rank = 0u;
+    c.mla_rope_dim = 0u;
     c.attn_window = 0u;
     c.attn_c_init = 0.1f;
     c.attn_c_min = 1e-3f;
@@ -1370,6 +1443,19 @@ static void compute_layout(WuBuModel *m)
         m->lo_w_o           = lo; lo += D * D;
         m->lo_alpha_c_attn  = lo; lo += 1;
         m->lo_log_beta_attn = lo; lo += m->cfg.n_heads;
+        if (m->cfg.mla_rank > 0u) {
+            const size_t R = (size_t)m->cfg.mla_rank;
+            const size_t RR = (size_t)cfg_mla_rope_dim(&m->cfg);
+            m->lo_mla_w_dkv = lo; lo += R * D;
+            m->lo_mla_w_uk  = lo; lo += D * R;
+            m->lo_mla_w_uv  = lo; lo += D * R;
+            m->lo_mla_w_kr  = lo; lo += RR * D;
+        } else {
+            m->lo_mla_w_dkv = SIZE_MAX;
+            m->lo_mla_w_uk  = SIZE_MAX;
+            m->lo_mla_w_uv  = SIZE_MAX;
+            m->lo_mla_w_kr  = SIZE_MAX;
+        }
     } else {
         m->lo_ln_attn       = SIZE_MAX;
         m->lo_w_q           = SIZE_MAX;
@@ -1378,6 +1464,10 @@ static void compute_layout(WuBuModel *m)
         m->lo_w_o           = SIZE_MAX;
         m->lo_alpha_c_attn  = SIZE_MAX;
         m->lo_log_beta_attn = SIZE_MAX;
+        m->lo_mla_w_dkv     = SIZE_MAX;
+        m->lo_mla_w_uk      = SIZE_MAX;
+        m->lo_mla_w_uv      = SIZE_MAX;
+        m->lo_mla_w_kr      = SIZE_MAX;
     }
     if (m->cfg.delta_mem != 0u) {
         const size_t R  = effective_delta_rank(&m->cfg);
@@ -1556,6 +1646,21 @@ size_t wubu_count_params(const WuBuConfig *cfg)
     return tmp.n_params;
 }
 
+size_t wubu_model_mla_kv_elements(const WuBuConfig *cfg, size_t seq_len)
+{
+    if (!cfg || cfg->mla_rank == 0u) return 0u;
+    size_t per_tok = (size_t)cfg->mla_rank + (size_t)cfg_mla_rope_dim(cfg);
+    return per_tok * seq_len * (size_t)((cfg->n_layers > 0u) ? cfg->n_layers : 1u);
+}
+
+double wubu_model_mla_kv_ratio(const WuBuConfig *cfg)
+{
+    if (!cfg || cfg->mla_rank == 0u) return 1.0;
+    size_t comp = (size_t)cfg->mla_rank + (size_t)cfg_mla_rope_dim(cfg);
+    if (comp == 0u) return 1.0;
+    return 2.0 * (double)cfg->d_model / (double)comp;
+}
+
 int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
 {
     if (!m || !cfg || cfg->n_layers == 0 || cfg->n_layers > WUBU_MODEL_MAX_LAYERS ||
@@ -1580,6 +1685,25 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
     if (m->cfg.patch_entropy_thresh < 0.0f) m->cfg.patch_entropy_thresh = 0.0f;
     if (m->cfg.delta_beta_init <= 1e-4f || m->cfg.delta_beta_init >= 1.0f - 1e-4f) m->cfg.delta_beta_init = 0.15f;
     if (m->cfg.ctx_scale <= 0.0f) m->cfg.ctx_scale = 1.0f;
+    if (m->cfg.mla_rank > 0u) {
+        if (m->cfg.mla_rank > m->cfg.d_model) m->cfg.mla_rank = m->cfg.d_model;
+        if (m->cfg.attn_window == 0u) m->cfg.attn_window = m->cfg.ctx_len;
+        if (m->cfg.attn_window == 0u) m->cfg.attn_window = 1u;
+        uint32_t dh = m->cfg.d_model / m->cfg.n_heads;
+        if (dh == 0u) dh = 1u;
+        if (m->cfg.mla_rope_dim == 0u) {
+            uint32_t rr = m->cfg.mla_rank / 2u;
+            rr &= ~1u;
+            if (rr < 2u) rr = 2u;
+            if (rr > dh) rr = dh;
+            m->cfg.mla_rope_dim = rr;
+        }
+        if (m->cfg.mla_rope_dim > dh) m->cfg.mla_rope_dim = dh;
+        if ((m->cfg.mla_rope_dim & 1u) != 0u) m->cfg.mla_rope_dim &= ~1u;
+        if (m->cfg.mla_rope_dim < 2u) m->cfg.mla_rope_dim = 2u;
+    } else {
+        m->cfg.mla_rope_dim = 0u;
+    }
     compute_layout(m);
     m->best_val_bpc = 1e9;
     m->last_train_loss = 0.0;
@@ -1782,6 +1906,22 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
             for (size_t h = 0; h < m->cfg.n_heads; h++) {
                 log_beta[h] = (float)(-log(t0));
             }
+        }
+
+        if (cfg->attn_window > 0u && cfg->mla_rank > 0u && m->lo_mla_w_dkv != SIZE_MAX) {
+            const size_t R  = (size_t)cfg->mla_rank;
+            const size_t RR = (size_t)cfg_mla_rope_dim(&m->cfg);
+            float *wdkv = lp + m->lo_mla_w_dkv;
+            float *wuk  = lp + m->lo_mla_w_uk;
+            float *wuv  = lp + m->lo_mla_w_uv;
+            float *wkr  = lp + m->lo_mla_w_kr;
+            for (size_t i = 0; i < R * D; i++) wdkv[i] = (float)(rng_normal(&rng) * s_d * 0.7);
+            const double s_lat = 1.0 / sqrt((double)R);
+            for (size_t i = 0; i < D * R; i++) {
+                wuk[i] = (float)(rng_normal(&rng) * s_lat * 0.7);
+                wuv[i] = (float)(rng_normal(&rng) * s_lat * 0.7);
+            }
+            for (size_t i = 0; i < RR * D; i++) wkr[i] = (float)(rng_normal(&rng) * s_d * 0.7);
         }
     }
 
@@ -4069,7 +4209,50 @@ static double seq_forward_backward_impl(const WuBuModel *m,
             for (size_t i = 0; i < TDb; i++) x1_l[i] += d_tmp_out[i];
         }
 
-        if (attn_on) {
+        if (attn_on && m->cfg.mla_rank > 0u && m->lo_mla_w_dkv != SIZE_MAX) {
+            float  *xn_a   = (float *)malloc(TDb * sizeof(float));
+            float  *rrms_a = (float *)malloc(TB * sizeof(float));
+            double *xdp    = (double *)malloc(TDb * sizeof(double));
+            double *odp    = (double *)malloc(TDb * sizeof(double));
+            size_t  wpk_n  = mla_pack_elems(m);
+            double *wpk    = (double *)malloc(wpk_n * sizeof(double));
+            if (!xn_a || !rrms_a || !xdp || !odp || !wpk) {
+                free(xn_a); free(rrms_a); free(xdp); free(odp); free(wpk);
+                if (attn_caches) {
+                    for (size_t ss = 0; ss < S; ss++) wubu_ball_attn_cache_free(attn_caches[ss]);
+                    free(attn_caches);
+                }
+                if (doc_reset_mask && doc_reset_mask != doc_reset_stack) free(doc_reset_mask);
+                if (owns_buf) free(buf);
+                return 0.0;
+            }
+            rmsnorm_fwd(x1_l, lp + m->lo_ln_attn, xn_a, rrms_a, TB, D);
+            for (size_t i = 0; i < TDb; i++) xdp[i] = (double)xn_a[i];
+            double *wdkv = NULL, *wuk = NULL, *wuv = NULL, *wkr = NULL;
+            double *wq = NULL, *wo = NULL, *lb = NULL;
+            mla_pack_f32_to_f64(m, lp, wpk, &wdkv, &wuk, &wuv, &wkr, &wq, &wo, &lb);
+            WuBuMlaAttnCfg mc = fill_mla_cfg(&m->cfg);
+            WuBuBallAttnCache *ac = NULL;
+            int arc = wubu_mla_attn_forward(&mc, xdp, wdkv, wuk, wuv, wkr, wq, wo, lb,
+                                            TB, odp, attn_caches ? &ac : NULL);
+            if (arc != 0) {
+                free(xn_a); free(rrms_a); free(xdp); free(odp); free(wpk);
+                if (attn_caches) {
+                    for (size_t ss = 0; ss < S; ss++) wubu_ball_attn_cache_free(attn_caches[ss]);
+                    free(attn_caches);
+                }
+                if (doc_reset_mask && doc_reset_mask != doc_reset_stack) free(doc_reset_mask);
+                if (owns_buf) free(buf);
+                return 0.0;
+            }
+            for (size_t i = 0; i < TDb; i++) dt1_bk[i] = (float)odp[i];
+            if (attn_caches) {
+                wubu_mla_attn_cache_set_norm(ac, x1_l, xn_a, rrms_a, TB, D);
+                attn_caches[s] = ac;
+            }
+            free(xn_a); free(rrms_a); free(xdp); free(odp); free(wpk);
+            for (size_t i = 0; i < TDb; i++) x1_l[i] += dt1_bk[i];
+        } else if (attn_on) {
             WuBuBallAttnCfg acfg;
             fill_attn_cfg(&acfg, &m->cfg);
             if (m->cfg.attn_qk_norm != 0u) acfg.qk_scale = lp + m->lo_qk_scale_attn;
@@ -4968,7 +5151,57 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         wubu_model_gemm(TB, D, F, df2_bk, false, w_up,   false, dt1, true,  &tcfg, NULL);
         rmsnorm_bwd(x1_l, ln2, rrms2_l, dt1, dx, glp + m->lo_ln2, TB, D);
 
-        if (attn_on && attn_caches && attn_caches[s]) {
+        if (attn_on && attn_caches && attn_caches[s] &&
+            m->cfg.mla_rank > 0u && m->lo_mla_w_dkv != SIZE_MAX) {
+            const size_t R  = (size_t)m->cfg.mla_rank;
+            const size_t RR = (size_t)cfg_mla_rope_dim(&m->cfg);
+            double *wpk   = (double *)malloc(mla_pack_elems(m) * sizeof(double));
+            double *doutd = (double *)malloc(TDb * sizeof(double));
+            double *dxd   = (double *)calloc(TDb, sizeof(double));
+            double *gdkv  = (double *)calloc(R * D, sizeof(double));
+            double *guk   = (double *)calloc(D * R, sizeof(double));
+            double *guv   = (double *)calloc(D * R, sizeof(double));
+            double *gkr   = (double *)calloc(RR * D, sizeof(double));
+            double *gq    = (double *)calloc(D * D, sizeof(double));
+            double *go    = (double *)calloc(D * D, sizeof(double));
+            double *glb   = (double *)calloc(H, sizeof(double));
+            if (!wpk || !doutd || !dxd || !gdkv || !guk || !guv || !gkr ||
+                !gq || !go || !glb) {
+                free(wpk); free(doutd); free(dxd); free(gdkv); free(guk);
+                free(guv); free(gkr); free(gq); free(go); free(glb);
+            } else {
+                for (size_t i = 0; i < TDb; i++) doutd[i] = (double)dx[i];
+                double *wdkv = NULL, *wuk = NULL, *wuv = NULL, *wkr = NULL;
+                double *wq = NULL, *wo = NULL, *lb = NULL;
+                mla_pack_f32_to_f64(m, lp, wpk, &wdkv, &wuk, &wuv, &wkr, &wq, &wo, &lb);
+                WuBuMlaAttnCfg mc = fill_mla_cfg(&m->cfg);
+                wubu_mla_attn_backward(&mc, attn_caches[s], wdkv, wuk, wuv, wkr, wq, wo,
+                                       doutd, TB, dxd,
+                                       gdkv, guk, guv, gkr, gq, go, glb);
+                for (size_t i = 0; i < R * D; i++) glp[m->lo_mla_w_dkv + i] += gdkv[i];
+                for (size_t i = 0; i < D * R; i++) {
+                    glp[m->lo_mla_w_uk + i] += guk[i];
+                    glp[m->lo_mla_w_uv + i] += guv[i];
+                }
+                for (size_t i = 0; i < RR * D; i++) glp[m->lo_mla_w_kr + i] += gkr[i];
+                for (size_t i = 0; i < D * D; i++) {
+                    glp[m->lo_w_q + i] += gq[i];
+                    glp[m->lo_w_o + i] += go[i];
+                }
+                for (size_t h = 0; h < H; h++) glp[m->lo_log_beta_attn + h] += glb[h];
+                for (size_t i = 0; i < TDb; i++) dt3[i] = (float)dxd[i];
+                const float *raw_x = wubu_mla_attn_cache_raw_x(attn_caches[s]);
+                const float *rrms  = wubu_mla_attn_cache_rrms(attn_caches[s]);
+                if (raw_x && rrms) {
+                    rmsnorm_bwd(raw_x, lp + m->lo_ln_attn, rrms, dt3, dx,
+                                glp + m->lo_ln_attn, TB, D);
+                } else {
+                    for (size_t i = 0; i < TDb; i++) dx[i] += dt3[i];
+                }
+                free(wpk); free(doutd); free(dxd); free(gdkv); free(guk);
+                free(guv); free(gkr); free(gq); free(go); free(glb);
+            }
+        } else if (attn_on && attn_caches && attn_caches[s]) {
             WuBuBallAttnCfg acfg;
             fill_attn_cfg(&acfg, &m->cfg);
             if (m->cfg.attn_qk_norm != 0u) {
@@ -7205,6 +7438,20 @@ int wubu_state_init(WuBuState *st, const WuBuConfig *cfg)
             }
         }
     }
+    if (cfg->attn_window > 0u && cfg->mla_rank > 0u) {
+        WuBuMlaAttnCfg mc = fill_mla_cfg(cfg);
+        st->mla_slots = (WuBuMlaSlotState *)calloc(S, sizeof(*st->mla_slots));
+        if (!st->mla_slots) { wubu_state_free(st); return -1; }
+        for (size_t i = 0; i < S; i++) {
+            if (wubu_mla_attn_slot_init(&st->mla_slots[i], &mc) != 0) {
+                for (size_t j = 0; j < i; j++) wubu_mla_attn_slot_free(&st->mla_slots[j]);
+                free(st->mla_slots);
+                st->mla_slots = NULL;
+                wubu_state_free(st);
+                return -1;
+            }
+        }
+    }
     if (cfg->patch_size > 1u) {
         const size_t P = (size_t)cfg->patch_size;
         st->patch_ctx      = (float *)calloc(D, sizeof(float));
@@ -7255,6 +7502,9 @@ void wubu_state_reset(WuBuState *st)
             wubu_ball_attn_slot_reset(&st->attn_slots[i], &acfg);
         }
     }
+    if (st->mla_slots) {
+        for (size_t i = 0; i < st->n_state_slots; i++) wubu_mla_attn_slot_reset(&st->mla_slots[i]);
+    }
     if (st->patch_ctx) memset(st->patch_ctx, 0, (size_t)st->cfg.d_model * sizeof(float));
     if (st->patch_sum) memset(st->patch_sum, 0, (size_t)st->cfg.d_model * sizeof(float));
     if (st->patch_conv_state) memset(st->patch_conv_state, 0, (WUBU_MODEL_CONV_K - 1u) * (size_t)st->cfg.d_model * sizeof(float));
@@ -7279,6 +7529,13 @@ void wubu_state_free(WuBuState *st)
         }
         free(st->attn_slots);
         st->attn_slots = NULL;
+    }
+    if (st->mla_slots) {
+        for (size_t i = 0; i < st->n_state_slots; i++) {
+            wubu_mla_attn_slot_free(&st->mla_slots[i]);
+        }
+        free(st->mla_slots);
+        st->mla_slots = NULL;
     }
     free(st->h_state);
     free(st->conv_state);
@@ -7803,7 +8060,31 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
             for (size_t j = 0; j < D; j++) x[j] += u[j];
         }
 
-        if (m->cfg.attn_window > 0u && st->attn_slots) {
+        if (m->cfg.attn_window > 0u && m->cfg.mla_rank > 0u &&
+            m->lo_mla_w_dkv != SIZE_MAX && st->mla_slots) {
+            float  *xn_s = (float *)malloc(D * sizeof(float));
+            float  *rr_s = (float *)malloc(sizeof(float));
+            double *xd_s = (double *)malloc(D * sizeof(double));
+            double *od_s = (double *)malloc(D * sizeof(double));
+            size_t wpn = mla_pack_elems(m);
+            double *wpk  = (double *)malloc(wpn * sizeof(double));
+            if (xn_s && rr_s && xd_s && od_s && wpk) {
+                rmsnorm_fwd(x, lp + m->lo_ln_attn, xn_s, rr_s, 1, D);
+                for (size_t j = 0; j < D; j++) xd_s[j] = (double)xn_s[j];
+                double *wdkv = NULL, *wuk = NULL, *wuv = NULL, *wkr = NULL;
+                double *wq = NULL, *wo = NULL, *lb = NULL;
+                mla_pack_f32_to_f64(m, lp, wpk, &wdkv, &wuk, &wuv, &wkr, &wq, &wo, &lb);
+                WuBuMlaAttnCfg mc = fill_mla_cfg(&m->cfg);
+                if (wubu_mla_attn_step(&mc, &st->mla_slots[s], xd_s,
+                                       wdkv, wuk, wuv, wkr, wq, wo, lb,
+                                       (uint32_t)st->pos, od_s) == 0) {
+                    const double amix = (m->lo_attn_mix_logit != SIZE_MAX)
+                                      ? sigmoid_d((double)lp[m->lo_attn_mix_logit]) : 1.0;
+                    for (size_t j = 0; j < D; j++) x[j] += (float)(amix * od_s[j]);
+                }
+            }
+            free(xn_s); free(rr_s); free(xd_s); free(od_s); free(wpk);
+        } else if (m->cfg.attn_window > 0u && st->attn_slots) {
             WuBuBallAttnCfg acfg;
             fill_attn_cfg(&acfg, &m->cfg);
             if (m->cfg.attn_qk_norm != 0u) acfg.qk_scale = lp + m->lo_qk_scale_attn;
@@ -8533,6 +8814,7 @@ static int bb_append_kv(WuBuByteBuf *b, const char *key, WuBuKvType type,
 static size_t max_model_tensor_refs(const WuBuConfig *cfg)
 {
     size_t n_w = 10u + 24u * (size_t)cfg->n_layers;
+    if (cfg->mla_rank > 0u) n_w += 4u * (size_t)cfg->n_layers;
     if (cfg->mtp_steps > 1u) n_w += 4u * (size_t)(cfg->mtp_steps - 1u);
     if (cfg->patch_size > 1u) n_w += 12u;
     if (cfg->ngram_buckets > 0u) n_w += 1u;
@@ -8616,6 +8898,13 @@ static size_t collect_model_tensors(WuBuModel *m, bool include_opt,
             snprintf(nm, sizeof(nm), "L%zu.attn_w_o",    l); ADD_TENSOR(nm, base + m->lo_w_o,           D * D);
             snprintf(nm, sizeof(nm), "L%zu.attn_c_raw",  l); ADD_TENSOR(nm, base + m->lo_alpha_c_attn,  1u);
             snprintf(nm, sizeof(nm), "L%zu.attn_beta",   l); ADD_TENSOR(nm, base + m->lo_log_beta_attn, m->cfg.n_heads);
+            if (m->cfg.mla_rank > 0u && m->lo_mla_w_dkv != SIZE_MAX) {
+                const size_t RR = (size_t)cfg_mla_rope_dim(&m->cfg);
+                snprintf(nm, sizeof(nm), "L%zu.mla_w_dkv", l); ADD_TENSOR(nm, base + m->lo_mla_w_dkv, (size_t)m->cfg.mla_rank * D);
+                snprintf(nm, sizeof(nm), "L%zu.mla_w_uk",  l); ADD_TENSOR(nm, base + m->lo_mla_w_uk,  D * (size_t)m->cfg.mla_rank);
+                snprintf(nm, sizeof(nm), "L%zu.mla_w_uv",  l); ADD_TENSOR(nm, base + m->lo_mla_w_uv,  D * (size_t)m->cfg.mla_rank);
+                snprintf(nm, sizeof(nm), "L%zu.mla_w_kr",  l); ADD_TENSOR(nm, base + m->lo_mla_w_kr,  RR * D);
+            }
             if (m->cfg.attn_qk_norm != 0u) {
                 snprintf(nm, sizeof(nm), "L%zu.attn_qk_scale", l); ADD_TENSOR(nm, base + m->lo_qk_scale_attn, m->cfg.n_heads);
             }
@@ -8749,6 +9038,8 @@ uint64_t wubu_config_fingerprint(const WuBuConfig *cfg)
     h = fnv1a_update(h, &cfg->mtp_seq,        sizeof(cfg->mtp_seq));
     h = fnv1a_update(h, &cfg->ngram_buckets,  sizeof(cfg->ngram_buckets));
     h = fnv1a_update(h, &cfg->patch_size,     sizeof(cfg->patch_size));
+    h = fnv1a_update(h, &cfg->mla_rank,       sizeof(cfg->mla_rank));
+    h = fnv1a_update(h, &cfg->mla_rope_dim,   sizeof(cfg->mla_rope_dim));
     return h;
 }
 
@@ -8815,6 +9106,8 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "attn_temp",         WUBU_KV_F32, &m->cfg.attn_temp,       4u, &n_kv);
     err |= bb_append_kv(&payload, "attn_tangent_beta", WUBU_KV_F32, &m->cfg.attn_tangent_beta, 4u, &n_kv);
     err |= bb_append_kv(&payload, "attn_nest_decay",   WUBU_KV_F32, &m->cfg.attn_nest_decay, 4u, &n_kv);
+    err |= bb_append_kv(&payload, "mla_rank",          WUBU_KV_U32, &m->cfg.mla_rank,        4u, &n_kv);
+    err |= bb_append_kv(&payload, "mla_rope_dim",      WUBU_KV_U32, &m->cfg.mla_rope_dim,    4u, &n_kv);
     err |= bb_append_kv(&payload, "z_loss",            WUBU_KV_F32, &m->cfg.z_loss,           4u, &n_kv);
     err |= bb_append_kv(&payload, "opt_type",          WUBU_KV_U32, &m->cfg.opt_type,         4u, &n_kv);
     err |= bb_append_kv(&payload, "muon_lr",           WUBU_KV_F32, &m->cfg.muon_lr,          4u, &n_kv);
@@ -9294,6 +9587,8 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
             else if (!override_cfg && MATCH_KEY("delta_mem"))      cfg.delta_mem      = u;
             else if (!override_cfg && MATCH_KEY("delta_rank"))     cfg.delta_rank     = u;
                 else if (!override_cfg && MATCH_KEY("attn_window"))    cfg.attn_window    = u;
+                else if (!override_cfg && MATCH_KEY("mla_rank"))       cfg.mla_rank       = u;
+                else if (!override_cfg && MATCH_KEY("mla_rope_dim"))   cfg.mla_rope_dim   = u;
                 else if (!override_cfg && MATCH_KEY("opt_type"))       cfg.opt_type       = u;
                 else if (!override_cfg && MATCH_KEY("ns_steps"))       cfg.ns_steps       = u;
                 else if (!override_cfg && MATCH_KEY("lr_schedule"))        cfg.lr_schedule        = u;
@@ -9708,6 +10003,22 @@ int wubu_validate_config(const WuBuConfig *cfg, char *err_buf, size_t err_cap)
     if (cfg->max_gen > 524288u) {
         if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "max_gen=%u exceeds 524288", cfg->max_gen);
         return -8;
+    }
+    if (cfg->mla_rank > 0u) {
+        if (cfg->mla_rank > cfg->d_model) {
+            if (err_buf && err_cap > 0)
+                snprintf(err_buf, err_cap, "mla_rank=%u exceeds d_model=%u", cfg->mla_rank, cfg->d_model);
+            return -11;
+        }
+        if (cfg->mla_rope_dim > 0u) {
+            uint32_t dh = cfg->d_model / cfg->n_heads;
+            if ((cfg->mla_rope_dim & 1u) != 0u || cfg->mla_rope_dim > dh) {
+                if (err_buf && err_cap > 0)
+                    snprintf(err_buf, err_cap, "mla_rope_dim=%u must be even and <= d_head=%u",
+                             cfg->mla_rope_dim, dh);
+                return -12;
+            }
+        }
     }
     if (cfg->attn_head_dim > 0u && (cfg->attn_head_dim < 2u || (cfg->attn_head_dim & 1u) != 0u)) {
         if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "attn_head_dim=%u must be even >= 2", cfg->attn_head_dim);

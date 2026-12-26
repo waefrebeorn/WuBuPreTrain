@@ -42,7 +42,7 @@ TEST_EXTRA_SRCS := src/wubu_ball_moe.c \
                    src/wubu_riemann_opt.c
 
 TEST_SUITES := ball_moe ball_ssm ball_ttc byte_patch curriculum hive_mesh \
-               kernels kvfs_pager omni_bridge omni_reason omni_systems omni_unify \
+               kernels kvfs_pager mla_canvas omni_bridge omni_reason omni_systems omni_unify \
                omni_world plato_absorb riemann_opt rlvr_kvfs_tool wubu_pretrain
 TEST_BINS     := $(addprefix test_,$(TEST_SUITES))
 TEST_SAN_BINS := $(addsuffix _san,$(TEST_BINS))
@@ -65,7 +65,7 @@ DEPS := $(OBJ_STD:.o=.d) $(OBJ_FAST:.o=.d) $(OBJ_SAN:.o=.d) \
 
 .PHONY: all fast wubu-model wubu-fast stream test test-all san san-all tsan eval-regress demo bench data corpus clean check-headers
 
-all: wubu_pretrain wubu test_wubu_pretrain test_flex_train test_standards_gate test_flex_infer test_bitball
+all: wubu_pretrain wubu test_wubu_pretrain test_flex_train test_standards_gate test_flex_infer test_bitball test_mla_canvas
 
 obj/std/%.o: %.c
 	@mkdir -p $(dir $@)
@@ -135,13 +135,14 @@ test_%_san: $(OBJ_SAN) $(OBJ_TEST_EXTRA_SAN) obj/san/tests/test_%.o
 test_flex_train_san: obj/san/src/wubu_flex_train.o obj/san/tests/test_flex_train.o
 	$(CC) $(SANFLG) $^ -o $@ $(LDFLAGS)
 
-san: test_wubu_pretrain_san test_kvfs_pager_san test_plato_absorb_san test_flex_train_san test_omni_bridge_san test_rlvr_kvfs_tool_san
+san: test_wubu_pretrain_san test_kvfs_pager_san test_plato_absorb_san test_flex_train_san test_omni_bridge_san test_rlvr_kvfs_tool_san test_mla_canvas_san
 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./test_wubu_pretrain_san
 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./test_kvfs_pager_san
 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./test_plato_absorb_san
 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./test_flex_train_san
 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./test_omni_bridge_san
 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./test_rlvr_kvfs_tool_san
+	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./test_mla_canvas_san
 
 san-all: san
 

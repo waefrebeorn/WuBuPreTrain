@@ -93,6 +93,82 @@ int  wubu_ball_attn_step(const WuBuBallAttnCfg *cfg,
                          const float *alpha_c, const float *log_beta,
                          float *out, double *out_max_bn2);
 
+/* =====================================================================
+ * Multi-Head Latent Attention (MLA) with compressed KV cache.
+ *
+ * DeepSeek-style low-rank joint KV compression:
+ *   c_KV_t = ball_closure(W_DKV x_t)               (latent on tangent/ball)
+ *   k_t    = W_UK c_KV_t,  v_t = W_UV c_KV_t       (expanded on the fly)
+ *   k_R_t  = RoPE(W_KR x_t)                        (shared decoupled key)
+ * The recurrent cache stores only c_KV (mla_rank) + k_R (rope_dim) per token
+ * instead of full per-head K and V (2 * d_model), giving a compression ratio
+ *   ratio = 2 * d_model / (mla_rank + rope_dim).
+ * The forward/backward below operate in double precision so finite-difference
+ * gradient checks are exact to well below 1e-5 relative error.
+ * ===================================================================== */
+typedef struct {
+    uint32_t n_heads;
+    uint32_t d_head;
+    uint32_t d_model;
+    uint32_t mla_rank;     /* latent KV width R > 0 */
+    uint32_t rope_dim;     /* decoupled RoPE key width (even, <= d_head) */
+    uint32_t window;       /* 0 = full causal; >0 = causal sliding window */
+    int      causal;       /* 1 = causal, 0 = bidirectional */
+    double   tangent_beta; /* smooth tangent->ball closure tau */
+    double   rope_base;    /* RoPE base frequency */
+} WuBuMlaAttnCfg;
+
+typedef struct {
+    double  *latent_ring;  /* [window * R] compressed c_KV cache */
+    double  *krope_ring;   /* [window * rope_dim] decoupled RoPE key cache */
+    uint32_t count;
+} WuBuMlaSlotState;
+
+size_t wubu_mla_attn_kv_cache_elems(const WuBuMlaAttnCfg *cfg);
+double wubu_mla_attn_kv_compression_ratio(const WuBuMlaAttnCfg *cfg);
+size_t wubu_mla_attn_cache_kv_elems(const WuBuBallAttnCache *cache);
+void   wubu_mla_attn_cache_set_norm(WuBuBallAttnCache *cache, const float *raw_x,
+                                    const float *xn, const float *rrms,
+                                    size_t T, size_t D);
+const float *wubu_mla_attn_cache_raw_x(const WuBuBallAttnCache *cache);
+const float *wubu_mla_attn_cache_rrms(const WuBuBallAttnCache *cache);
+
+int  wubu_mla_attn_forward(const WuBuMlaAttnCfg *cfg,
+                           const double *x,      /* [T*D] normalized input */
+                           const double *w_dkv,  /* [R*D] */
+                           const double *w_uk,   /* [D*R] */
+                           const double *w_uv,   /* [D*R] */
+                           const double *w_kr,   /* [rope_dim*D] */
+                           const double *w_q,    /* [D*D] */
+                           const double *w_o,    /* [D*D] */
+                           const double *log_beta, /* [H] or NULL */
+                           size_t T,
+                           double *out,          /* [T*D] */
+                           WuBuBallAttnCache **out_cache);
+
+void wubu_mla_attn_backward(const WuBuMlaAttnCfg *cfg,
+                            const WuBuBallAttnCache *cache,
+                            const double *w_dkv, const double *w_uk,
+                            const double *w_uv, const double *w_kr,
+                            const double *w_q, const double *w_o,
+                            const double *d_out, size_t T,
+                            double *dx_acc,      /* [T*D] accumulated */
+                            double *d_w_dkv, double *d_w_uk,
+                            double *d_w_uv, double *d_w_kr,
+                            double *d_w_q, double *d_w_o,
+                            double *d_log_beta);
+
+int  wubu_mla_attn_slot_init(WuBuMlaSlotState *st, const WuBuMlaAttnCfg *cfg);
+void wubu_mla_attn_slot_reset(WuBuMlaSlotState *st);
+void wubu_mla_attn_slot_free(WuBuMlaSlotState *st);
+int  wubu_mla_attn_step(const WuBuMlaAttnCfg *cfg, WuBuMlaSlotState *st,
+                        const double *x,
+                        const double *w_dkv, const double *w_uk,
+                        const double *w_uv, const double *w_kr,
+                        const double *w_q, const double *w_o,
+                        const double *log_beta, uint32_t pos,
+                        double *out);
+
 /* Span-aware masked Poincare Ball Attention forward (OMNI-022 / OMNI-034 / OMNI-007).
  * attn_mask is an optional [T * T] binary matrix (1 = query q may attend to key k,
  * 0 = blocked). When attn_mask is NULL, falls back to full causal masking (k <= q). */
