@@ -5876,7 +5876,7 @@ int wubu_probe_geometric_bn2(const WuBuModel *m,
     double loss = seq_forward_backward_impl(m, tokens, seq_len,
                                             effective_loops(&m->cfg),
                                             NULL, 0.0, &bn2, NULL,
-                                            NULL, NULL, false, false, 0.0);
+                                            NULL, NULL, false, false, 0.0, false);
     *out_bn2 = bn2;
     return isfinite(loss) ? 0 : -2;
 }
