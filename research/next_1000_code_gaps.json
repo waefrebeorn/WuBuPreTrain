@@ -59,7 +59,8 @@
       "5": 200
     },
     "by_status": {
-      "open": 1000
+      "open": 1000,
+      "closed": 0
     }
   },
   "gaps": [

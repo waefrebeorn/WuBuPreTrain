@@ -1,0 +1,96 @@
+# WuBu Swarm Wave Lane wave_12_lane_1
+
+Wave: `wave_12`  |  Lane: 1  |  Priority mix: {"P0": 4, "P1": 4, "P2": 2}
+
+## File locks (exclusive, conflict-free)
+
+You may ONLY modify these paths:
+
+- `tests/test_standards_gate.c`
+
+Do NOT edit `Makefile`, `src/wubu_main.c`, `include/wubu_model.h`, or
+`scripts/wubu_regression_eval.sh` unless that exact path is listed above.
+Shared integration files are reserved for the lane that owns them in this wave;
+cross-lane edits are the #1 cause of merge conflicts and are forbidden here.
+
+## Gaps assigned to this lane
+
+### GAP-0911 (P0, original wave 1)
+
+- **File:** `tests/test_standards_gate.c`
+- **Weakness:** Numeric standards are asserted as hard-coded thresholds without measured confidence intervals or provenance for each value. Boundary coverage for numeric standards gate is missing for empty, singleton, unaligned, non-multiple-width, and capacity-limit inputs.
+- **Fix:** Attach source provenance and tolerance math to each standard check and emit a machine-readable report. Add explicit boundary cases and scalar fallbacks for each edge shape, returning deterministic error codes.
+- **Metric target:** 38/38 checks pass with machine-readable JSON and source tags; all 1,000 boundary and fuzz lengths handled with 0 memory faults and 100% pass
+
+### GAP-0912 (P0, original wave 1)
+
+- **File:** `tests/test_standards_gate.c`
+- **Weakness:** Numeric standards are asserted as hard-coded thresholds without measured confidence intervals or provenance for each value. The numeric standards gate path has no guard for empty artifacts, missing keys, non-finite metrics, or corrupted JSON, so CI can pass on malformed data.
+- **Fix:** Attach source provenance and tolerance math to each standard check and emit a machine-readable report. Validate schemas and finite metrics, fail closed on missing artifacts, and return structured errors.
+- **Metric target:** 38/38 checks pass with machine-readable JSON and source tags; 100% malformed-fixture rejection and 0 false passes
+
+### GAP-0913 (P0, original wave 2)
+
+- **File:** `tests/test_standards_gate.c`
+- **Weakness:** Numeric standards are asserted as hard-coded thresholds without measured confidence intervals or provenance for each value. There is no independent differential or brute-force oracle for numeric standards gate, so silent drift from the reference math is undetected.
+- **Fix:** Attach source provenance and tolerance math to each standard check and emit a machine-readable report. Add finite-difference or brute-force reference tests for numeric standards gate over multiple seeds with tolerance assertions.
+- **Metric target:** 38/38 checks pass with machine-readable JSON and source tags; max relative error <= 1e-4 for numeric paths and exact match 100% for discrete paths
+
+### GAP-0914 (P0, original wave 2)
+
+- **File:** `tests/test_standards_gate.c`
+- **Weakness:** Numeric standards are asserted as hard-coded thresholds without measured confidence intervals or provenance for each value. No deterministic malformed-input fuzz or regression fixture is wired into the gate for numeric standards gate.
+- **Fix:** Attach source provenance and tolerance math to each standard check and emit a machine-readable report. Add a deterministic fuzz corpus and fast regression fixture for numeric standards gate to scripts/wubu_regression_eval.sh.
+- **Metric target:** 38/38 checks pass with machine-readable JSON and source tags; fuzz and regression gate 100% pass in <= 2 s per suite with 0 leaks or sanitizer findings
+
+### GAP-0915 (P1, original wave 3)
+
+- **File:** `tests/test_standards_gate.c`
+- **Weakness:** Numeric standards are asserted as hard-coded thresholds without measured confidence intervals or provenance for each value. The numeric standards gate path runs serially and has no parallel or cached execution mode with a measured scaling curve.
+- **Fix:** Attach source provenance and tolerance math to each standard check and emit a machine-readable report. Add parallel or cached execution, benchmark scaling across worker counts, and keep deterministic output ordering.
+- **Metric target:** 38/38 checks pass with machine-readable JSON and source tags; >= 2.0x wall-clock speedup on 4 cores with identical outputs
+
+### GAP-0916 (P1, original wave 3)
+
+- **File:** `tests/test_standards_gate.c`
+- **Weakness:** Numeric standards are asserted as hard-coded thresholds without measured confidence intervals or provenance for each value. Memory and disk footprint of numeric standards gate is not bounded or measured, so large reports and logs can exhaust CI runners.
+- **Fix:** Attach source provenance and tolerance math to each standard check and emit a machine-readable report. Report and bound artifact size, stream large JSON, and enforce a disk budget.
+- **Metric target:** 38/38 checks pass with machine-readable JSON and source tags; <= 50 MB artifact footprint and <= 5% overhead on a 1 GB checkpoint
+
+### GAP-0917 (P1, original wave 4)
+
+- **File:** `tests/test_standards_gate.c`
+- **Weakness:** Numeric standards are asserted as hard-coded thresholds without measured confidence intervals or provenance for each value. The numeric standards gate output has no compact machine-readable form, forcing verbose text logs and fragile parsing.
+- **Fix:** Attach source provenance and tolerance math to each standard check and emit a machine-readable report. Add compact JSON/JSONL output with schema validation and a stable summary digest.
+- **Metric target:** 38/38 checks pass with machine-readable JSON and source tags; 100% schema-valid outputs and >= 3x smaller artifact size
+
+### GAP-0918 (P1, original wave 4)
+
+- **File:** `tests/test_standards_gate.c`
+- **Weakness:** Numeric standards are asserted as hard-coded thresholds without measured confidence intervals or provenance for each value. Thresholds in numeric standards gate are literal constants with no WuBuConfig field, CLI parsing, or range validation.
+- **Fix:** Attach source provenance and tolerance math to each standard check and emit a machine-readable report. Move every threshold into WuBuConfig, parse a CLI override, validate ranges, and include it in the config fingerprint.
+- **Metric target:** 38/38 checks pass with machine-readable JSON and source tags; 0 hardcoded thresholds in the audited path and 100% config/CLI roundtrip pass
+
+### GAP-0919 (P2, original wave 5)
+
+- **File:** `tests/test_standards_gate.c`
+- **Weakness:** Numeric standards are asserted as hard-coded thresholds without measured confidence intervals or provenance for each value. The numeric standards gate path emits no structured counters, so regressions in errors, cycles, or memory are invisible to scorecards.
+- **Fix:** Attach source provenance and tolerance math to each standard check and emit a machine-readable report. Emit per-call counters, timing, and error totals into the scorecard/history JSONL with bounded cardinality.
+- **Metric target:** 38/38 checks pass with machine-readable JSON and source tags; 100% required JSON fields populated with <= 1% runtime overhead
+
+### GAP-0920 (P2, original wave 5)
+
+- **File:** `tests/test_standards_gate.c`
+- **Weakness:** Numeric standards are asserted as hard-coded thresholds without measured confidence intervals or provenance for each value. The numeric standards gate result is not reproducibly archived with hashes and environment metadata, so reruns cannot be audited.
+- **Fix:** Attach source provenance and tolerance math to each standard check and emit a machine-readable report. Archive a manifest with source hash, binary hash, seeds, and gate results, then replay from that manifest.
+- **Metric target:** 38/38 checks pass with machine-readable JSON and source tags; 100% of runs emit replayable manifests and byte-identical reruns
+
+## Required gates (run inside this worktree)
+
+- `make clean && make -j4 all && make -j4 fast` (0 warnings, `-Werror`)
+- `make -j4 test` (100% pass)
+- `make -j4 san` (ASan + UBSan + LSan, 0 leaks, 0 UB)
+- `STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh` (100% pass)
+- `python3 scripts/wubu_gap_orchestrator.py --self-test`
+
+Commit cleanly on your branch. Do not push. Do not rewrite history.
