@@ -754,5 +754,150 @@ else
   fail "hybrid Ball-SSM training/eval exited non-zero"
 fi
 
+# 8. BLT entropy-driven dynamic byte patching: live train/eval/warm-start + wall-clock BPC comparison
+BLT_SECS="${WUBU_BLT_GATE_SECONDS:-6}"
+BLT_TRAIN="$WORK/blt_train.txt"
+BLT_VAL="$WORK/blt_val.txt"
+python3 - "$BLT_TRAIN" "$BLT_VAL" <<'PYEOF'
+import sys
+train_unit = (
+    "The committee rejected the proposal because the projected maintenance costs exceeded "
+    "the budget by an order of magnitude. Nobody disputed the ambition of the plan, but "
+    "the engineers had already warned that the aging power grid could not sustain the load.\n"
+    "static int merge_intervals(Interval *items, size_t count) {\n"
+    "    if (!items || count < 2) return 0;\n"
+    "    qsort(items, count, sizeof(Interval), compare_by_start);\n"
+    "    size_t write = 1;\n"
+    "    for (size_t read = 1; read < count; read++) {\n"
+    "        if (items[read].start <= items[write - 1].end) {\n"
+    "            if (items[read].end > items[write - 1].end) items[write - 1].end = items[read].end;\n"
+    "        } else { items[write++] = items[read]; }\n"
+    "    }\n"
+    "    return (int)write;\n"
+    "}\n"
+    "A decoder that unrolls patches back to bytes must cross-attend carefully, otherwise "
+    "the exact next-byte cross-entropy silently drifts away from the raw byte stream.\n")
+val_unit = (
+    "Unseen validation paragraphs describe how variable-length patches keep byte-level "
+    "cross-entropy exact while the ball transformer runs at patch rate. Predictable runs "
+    "merge into a single latent while unpredictable boundaries get fresh patches.\n"
+    "int verify_patch_roundtrip(const uint8_t *buf, size_t n) { return n > 0; }\n")
+open(sys.argv[1], "w").write(train_unit * 200)
+val_txt = val_unit * 80
+open(sys.argv[2], "w").write(val_txt[:16000])
+PYEOF
+BLT_CKPT="$WORK/blt_entropy.wubu"
+BLT_TRAIN_LOG="$WORK/blt_train.log"
+if "$BIN" --train "$BLT_TRAIN" --val "$BLT_VAL" --scale tiny --steps 12 --batch 4 --workers 2 \
+     --seed 42 --patch-mode entropy --patch-max-bytes 16 --patch-entropy-thresh 3.5 \
+     --patch-ctx-scale 4 --save "$BLT_CKPT" >"$BLT_TRAIN_LOG" 2>&1 && [ -s "$BLT_CKPT" ]; then
+  if grep -q "ctx=256" "$BLT_TRAIN_LOG" && grep -q "tok/step" "$BLT_TRAIN_LOG"; then
+    pass "patch-mode entropy expanded effective byte context 4x (ctx=256, 1024 bytes/step)"
+  else
+    fail "patch-mode entropy did not expand effective byte context"
+  fi
+else
+  cat "$BLT_TRAIN_LOG" >&2
+  fail "patch-mode entropy training exited non-zero"
+fi
+
+BLT_EVAL_LOG="$WORK/blt_eval.log"
+if "$BIN" --eval "$BLT_CKPT" --val "$BLT_VAL" >"$BLT_EVAL_LOG" 2>&1; then
+  if BLT_BPC="$(python3 - "$BLT_EVAL_LOG" <<'PYEOF'
+import math, re, sys
+log = open(sys.argv[1], errors="ignore").read()
+m = re.search(r"OVERALL val \([^)]*\): loss=([0-9.]+)\s+BPC=([0-9.]+)", log)
+if not m:
+    print("missing entropy eval BPC", file=sys.stderr)
+    sys.exit(1)
+bpc = float(m.group(2))
+if not (math.isfinite(bpc) and 0.0 < bpc < 12.0):
+    print(f"invalid entropy eval BPC={bpc}", file=sys.stderr)
+    sys.exit(1)
+print(f"entropy_bpc={bpc:.4f}")
+PYEOF
+  )"; then
+    pass "patch-mode entropy eval on unseen bytes ($BLT_BPC)"
+  else
+    cat "$BLT_EVAL_LOG" >&2
+    fail "patch-mode entropy eval metric parse"
+  fi
+else
+  cat "$BLT_EVAL_LOG" >&2
+  fail "patch-mode entropy eval exited non-zero"
+fi
+
+BLT_RESUME_LOG="$WORK/blt_resume.log"
+if "$BIN" --train "$BLT_TRAIN" --val "$BLT_VAL" --resume "$BLT_CKPT" --steps 2 \
+     --batch 4 --workers 2 --seed 42 --save "$WORK/blt_resumed.wubu" \
+     >"$BLT_RESUME_LOG" 2>&1 && grep -q "ctx=256" "$BLT_RESUME_LOG"; then
+  pass "entropy patch config + weights persist in .wubu (warm-start resume kept ctx=256)"
+else
+  cat "$BLT_RESUME_LOG" >&2
+  fail "entropy patch config/weights warm-start persistence"
+fi
+
+BLT_RAW_CKPT="$WORK/blt_raw.wubu"
+BLT_ENT_CKPT="$WORK/blt_ent_timed.wubu"
+BLT_RAW_LOG="$WORK/blt_raw_timed.log"
+BLT_ENT_LOG2="$WORK/blt_ent_timed.log"
+if "$BIN" --train "$BLT_TRAIN" --val "$BLT_VAL" --scale tiny --n-layers 4 --steps 100000 \
+      --max-seconds "$BLT_SECS" --batch 4 --workers 2 --seed 42 \
+      --save "$BLT_RAW_CKPT" >"$BLT_RAW_LOG" 2>&1 && \
+   "$BIN" --train "$BLT_TRAIN" --val "$BLT_VAL" --scale tiny --n-layers 4 --steps 100000 \
+      --max-seconds "$BLT_SECS" --batch 4 --workers 2 --seed 42 \
+      --patch-mode entropy --patch-max-bytes 16 --patch-entropy-thresh 3.5 \
+      --patch-ctx-scale 4 --save "$BLT_ENT_CKPT" >"$BLT_ENT_LOG2" 2>&1 && \
+   "$BIN" --eval "$BLT_RAW_CKPT" --val "$BLT_VAL" >"$WORK/blt_raw_eval.log" 2>&1 && \
+   "$BIN" --eval "$BLT_ENT_CKPT" --val "$BLT_VAL" >"$WORK/blt_ent_eval.log" 2>&1; then
+  if BLT_CMP="$(python3 - "$BLT_RAW_LOG" "$BLT_ENT_LOG2" \
+       "$WORK/blt_raw_eval.log" "$WORK/blt_ent_eval.log" <<'PYEOF'
+import math, re, sys
+
+def done_tps(path):
+    log = open(path, errors="ignore").read()
+    m = re.search(r"Done!.*\(([0-9.]+) tok/s\)", log)
+    if not m:
+        return None
+    return float(m.group(1))
+
+def eval_bpc(path):
+    log = open(path, errors="ignore").read()
+    m = re.search(r"OVERALL val \([^)]*\): loss=([0-9.]+)\s+BPC=([0-9.]+)", log)
+    return float(m.group(2)) if m else None
+
+raw_tps = done_tps(sys.argv[1])
+ent_tps = done_tps(sys.argv[2])
+raw_bpc = eval_bpc(sys.argv[3])
+ent_bpc = eval_bpc(sys.argv[4])
+if None in (raw_tps, ent_tps, raw_bpc, ent_bpc):
+    print("missing timed BLT comparison metrics", file=sys.stderr)
+    sys.exit(1)
+if not all(math.isfinite(v) for v in (raw_tps, ent_tps, raw_bpc, ent_bpc)):
+    print("non-finite BLT comparison metrics", file=sys.stderr)
+    sys.exit(1)
+ent_score = ent_tps / ent_bpc
+raw_score = raw_tps / raw_bpc
+if not (ent_tps > raw_tps):
+    print(f"entropy bytes/sec {ent_tps} <= raw {raw_tps}", file=sys.stderr)
+    sys.exit(1)
+if not (ent_score >= raw_score * 0.9):
+    print(f"entropy BPC/wall-sec {ent_score:.1f} < {raw_score:.1f}", file=sys.stderr)
+    sys.exit(1)
+print(f"raw_bpc={raw_bpc:.4f} entropy_bpc={ent_bpc:.4f} "
+      f"raw_bps={raw_tps:.1f} entropy_bps={ent_tps:.1f} "
+      f"raw_bpc_per_sec={raw_score:.1f} entropy_bpc_per_sec={ent_score:.1f}")
+PYEOF
+  )"; then
+    pass "wall-clock BPC comparison: entropy patching beats raw baseline ($BLT_CMP)"
+  else
+    cat "$BLT_RAW_LOG" "$BLT_ENT_LOG2" >&2
+    fail "wall-clock BPC comparison thresholds"
+  fi
+else
+  cat "$BLT_RAW_LOG" "$BLT_ENT_LOG2" >&2 2>/dev/null || true
+  fail "wall-clock BPC comparison runs failed"
+fi
+
 echo "=== WuBu CLI Integration Summary: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]

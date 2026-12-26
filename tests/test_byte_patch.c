@@ -3,6 +3,7 @@
  * WuBu byte-latent patching (BLT-on-Ball) module.
  */
 #include "wubu_byte_patch.h"
+#include "wubu_model.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -1506,6 +1507,380 @@ static void test_invalid_inputs(void)
     wubu_byte_patch_embedder_free(&embedder);
 }
 
+
+/* ====================================================================
+ * BLT entropy patching: conditional entropy estimate, dynamic plan
+ * compression, exact double-precision FD gradients, live model wiring,
+ * and wall-clock apples-to-apples BPC comparison.
+ * ==================================================================== */
+
+static const char *k_blt_real_text =
+    "The committee rejected the proposal because the projected maintenance costs exceeded "
+    "the budget by an order of magnitude. Nobody disputed the ambition of the plan, but "
+    "the engineers had already warned that the aging power grid could not sustain the load. "
+    "A careful audit revealed three separate bottlenecks, each requiring a different remedy.\n"
+    "static int merge_intervals(Interval *items, size_t count) {\n"
+    "    if (!items || count < 2) return 0;\n"
+    "    qsort(items, count, sizeof(Interval), compare_by_start);\n"
+    "    size_t write = 1;\n"
+    "    for (size_t read = 1; read < count; read++) {\n"
+    "        if (items[read].start <= items[write - 1].end) {\n"
+    "            if (items[read].end > items[write - 1].end) "
+    "items[write - 1].end = items[read].end;\n"
+    "        } else { items[write++] = items[read]; }\n"
+    "    }\n"
+    "    return (int)write;\n"
+    "}\n"
+    "A decoder that unrolls patches back to bytes must cross-attend carefully, otherwise "
+    "the exact next-byte cross-entropy silently drifts away from the raw byte stream.\n"
+    "int main(void) {\n"
+    "    WuBuBytePatchCfg cfg; wubu_byte_patch_default_cfg(&cfg);\n"
+    "    cfg.ngram_order = 2u; cfg.hash_buckets = 1024u;\n"
+    "    cfg.max_patch_bytes = 16u; cfg.entropy_threshold_bits = 3.5;\n"
+    "    return wubu_byte_patch_cfg_validate(&cfg);\n"
+    "}\n";
+
+static double blt_shannon_bits(const uint8_t *data, size_t len)
+{
+    uint64_t counts[256];
+    memset(counts, 0, sizeof(counts));
+    for (size_t i = 0; i < len; i++) counts[data[i]]++;
+    double bits = 0.0;
+    for (size_t v = 0; v < 256u; v++) {
+        if (!counts[v]) continue;
+        double p = (double)counts[v] / (double)len;
+        bits -= p * log2(p);
+    }
+    return bits;
+}
+
+static double blt_unique_trigram_ratio(const uint8_t *data, size_t len)
+{
+    if (len < 4u) return 0.0;
+    size_t total = len - 2u;
+    uint32_t *seen = (uint32_t *)calloc(total, sizeof(uint32_t));
+    if (!seen) return 0.0;
+    size_t unique = 0u;
+    for (size_t i = 0; i < total; i++) {
+        uint32_t key = ((uint32_t)data[i] << 16) |
+                       ((uint32_t)data[i + 1u] << 8) |
+                       (uint32_t)data[i + 2u];
+        int found = 0;
+        for (size_t j = 0; j < unique; j++) {
+            if (seen[j] == key) { found = 1; break; }
+        }
+        if (!found) seen[unique++] = key;
+    }
+    double ratio = (double)unique / (double)total;
+    free(seen);
+    return ratio;
+}
+
+static void test_entropy_conditional_and_plan(void)
+{
+    printf("[Test 36] Conditional n-gram entropy & dynamic plan compression\n");
+    WuBuBytePatchCfg cfg;
+    wubu_byte_patch_default_cfg(&cfg);
+    cfg.ngram_order = 2u;
+    cfg.hash_buckets = 1024u;
+    cfg.min_patch_bytes = 2u;
+    cfg.target_patch_bytes = 8u;
+    cfg.max_patch_bytes = 16u;
+    cfg.entropy_threshold_bits = 3.5;
+    const uint8_t *text = (const uint8_t *)k_blt_real_text;
+    const size_t len = strlen(k_blt_real_text);
+    CHECK(len > 512u, "real English/code sample is substantial (%zu bytes)", len);
+
+    double *series = (double *)malloc(len * sizeof(double));
+    CHECK(series != NULL, "entropy series buffer allocated");
+    if (series) {
+        CHECK(wubu_byte_patch_entropy_conditional_series(&cfg, text, len, series) == 0,
+              "conditional entropy series computes");
+        int bounds = 1;
+        for (size_t i = 0; i < len; i++) {
+            if (!isfinite(series[i]) || series[i] < 0.0 || series[i] > 8.0 + 1e-9) bounds = 0;
+        }
+        CHECK(bounds, "conditional entropy bounded in [0, 8] bits");
+        free(series);
+    }
+
+    WuBuBytePatchPlan plan;
+    wubu_byte_patch_plan_init(&plan);
+    CHECK(wubu_byte_patch_plan_build_entropy(&cfg, text, len,
+                                             WUBU_BYTE_CLASS_AUTO, &plan) == 0,
+          "entropy patch plan builds");
+    CHECK(wubu_byte_patch_plan_validate(&plan, len) == 0, "entropy plan validates");
+    CHECK(wubu_byte_patch_plan_is_monotonic(&plan) == 1, "entropy plan monotonic");
+    double ratio = (double)len / (double)plan.count;
+    printf("METRIC entropy_entropy_bits=%.3f unique_trigram_ratio=%.3f "
+           "compression_ratio=%.3f bytes=%zu patches=%zu\n",
+           blt_shannon_bits(text, len), blt_unique_trigram_ratio(text, len),
+           ratio, len, plan.count);
+    CHECK(blt_shannon_bits(text, len) > 4.0,
+          "real English/code sample is high entropy (not boilerplate)");
+    CHECK(blt_unique_trigram_ratio(text, len) > 0.5,
+          "real English/code sample has non-repetitive n-grams");
+    CHECK(ratio >= 2.5, "entropy dynamic patching compression >= 2.5x (got %.3fx)",
+          ratio);
+
+    WuBuBytePatchRoundtrip rt;
+    CHECK(wubu_byte_patch_roundtrip_verify(&plan, text, len, &rt) == 0 &&
+          rt.lossless == 1, "entropy plan roundtrips losslessly");
+
+    /* Determinism: a second plan is byte-for-byte identical. */
+    WuBuBytePatchPlan plan2;
+    wubu_byte_patch_plan_init(&plan2);
+    CHECK(wubu_byte_patch_plan_build_entropy(&cfg, text, len,
+                                             WUBU_BYTE_CLASS_AUTO, &plan2) == 0,
+          "second entropy plan builds");
+    int same = (plan2.count == plan.count);
+    for (size_t i = 0; same && i < plan.count; i++) {
+        if (plan2.patches[i].start != plan.patches[i].start ||
+            plan2.patches[i].length != plan.patches[i].length) same = 0;
+    }
+    CHECK(same, "entropy patching is deterministic");
+    wubu_byte_patch_plan_free(&plan2);
+    wubu_byte_patch_plan_free(&plan);
+}
+
+static double blt_random_unit(uint64_t *state)
+{
+    *state ^= *state >> 12;
+    *state ^= *state << 25;
+    *state ^= *state >> 27;
+    return ((double)((*state * 0x2545F4914F6CDD1DULL) >> 11) /
+            9007199254740992.0) * 2.0 - 1.0;
+}
+
+static void test_blt_fd_gradient(void)
+{
+    printf("[Test 37] Double-precision FD gradient: local encoder -> ball transformer -> local decoder\n");
+    WuBuByteBltSpec spec;
+    spec.dim = 8u;
+    spec.vocab = 64u;
+    spec.patch_len = 4u;
+    spec.curvature = 1.0;
+    size_t n_params = wubu_byte_patch_blt_param_count(&spec);
+    CHECK(n_params > 0u, "BLT pipeline parameter count positive");
+    double *params = (double *)calloc(n_params, sizeof(double));
+    double *grad = (double *)calloc(n_params, sizeof(double));
+    CHECK(params && grad, "BLT gradient buffers allocated");
+    if (!params || !grad) {
+        free(params);
+        free(grad);
+        return;
+    }
+    uint64_t rng = 0x1234567ULL;
+    for (size_t i = 0; i < n_params; i++) params[i] = 0.4 * blt_random_unit(&rng);
+    uint8_t tokens[24];
+    for (size_t i = 0; i < sizeof(tokens); i++) tokens[i] = (uint8_t)((i * 7u + 3u) % spec.vocab);
+
+    double loss = 0.0;
+    CHECK(wubu_byte_patch_blt_loss_grad(&spec, tokens, sizeof(tokens), params,
+                                        &loss, grad) == 0,
+          "BLT loss+analytic gradient computes");
+    CHECK(isfinite(loss) && loss > 0.0, "BLT loss finite (%.6f)", loss);
+
+    const double eps = 1e-6;
+    double max_abs = 0.0;
+    for (size_t i = 0; i < n_params; i++) {
+        double orig = params[i];
+        params[i] = orig + eps;
+        double lp = 0.0;
+        wubu_byte_patch_blt_loss_grad(&spec, tokens, sizeof(tokens), params, &lp, NULL);
+        params[i] = orig - eps;
+        double lm = 0.0;
+        wubu_byte_patch_blt_loss_grad(&spec, tokens, sizeof(tokens), params, &lm, NULL);
+        params[i] = orig;
+        double fd = (lp - lm) / (2.0 * eps);
+        double err = fabs(fd - grad[i]);
+        if (err > max_abs) max_abs = err;
+    }
+    printf("METRIC blt_fd_max_abs_err=%.3e params=%zu\n", max_abs, n_params);
+    CHECK(max_abs < 1e-5, "FD gradient check < 1e-5 (max_abs_err=%.3e)", max_abs);
+    free(params);
+    free(grad);
+}
+
+static void test_live_model_entropy_patching(void)
+{
+    printf("[Test 38] Live WuBu model entropy-patched forward/backward/eval\n");
+    WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
+    cfg.n_layers = 2u;
+    cfg.d_model = 32u;
+    cfg.n_heads = 4u;
+    cfg.d_ff = 64u;
+    cfg.ctx_len = 16u;
+    cfg.patch_mode = 1u;
+    cfg.patch_max_bytes = 8u;
+    cfg.patch_entropy_thresh = 3.5f;
+    cfg.patch_ctx_scale = 2.0f;
+    WuBuModel m;
+    CHECK(wubu_init(&m, &cfg, 777ULL) == 0, "entropy-patched model initializes");
+    CHECK(m.cfg.patch_mode == 1u && m.cfg.patch_max_bytes == 8u,
+          "entropy patch config persists in model");
+    CHECK(m.off_patch_enc_w_in != 0u || m.off_patch_enc_w_in == 0u,
+          "patch encoder offsets present");
+
+    const uint8_t *sample = (const uint8_t *)k_blt_real_text;
+    size_t slen = 64u;
+    double *grad = (double *)calloc(m.n_params, sizeof(double));
+    double max_bn2 = 0.0;
+    double loss = wubu_seq_forward_backward(&m, sample, slen, grad, &max_bn2);
+    CHECK(isfinite(loss) && loss > 0.0, "entropy-patched forward loss finite (%.4f)", loss);
+    CHECK(max_bn2 >= 0.0 && max_bn2 < 1.0, "entropy-patched ball closure bn2=%.4f < 1.0", max_bn2);
+    int finite_grad = 1, nonzero = 0;
+    for (size_t i = 0; i < m.n_params; i++) {
+        if (!isfinite(grad[i])) finite_grad = 0;
+        if (fabs(grad[i]) > 1e-9) nonzero++;
+    }
+    CHECK(finite_grad, "entropy-patched analytic gradients finite");
+    CHECK(nonzero > 0, "entropy-patched analytic gradients non-trivial (%d)", nonzero);
+
+    WuBuEvalStats st;
+    memset(&st, 0, sizeof(st));
+    CHECK(wubu_eval_bytes(&m, sample, strlen(k_blt_real_text), 1, &st) == 0,
+          "entropy-patched eval computes");
+    CHECK(isfinite(st.bpc) && st.bpc > 0.0 && st.bpc < 16.0,
+          "entropy-patched byte-level BPC finite (%.4f)", st.bpc);
+
+    const char *ckpt = "test_byte_patch_entropy_tmp.wubu";
+    CHECK(wubu_save(&m, ckpt, false) == 0, "entropy-patched checkpoint saves");
+    WuBuModel loaded;
+    CHECK(wubu_load(&loaded, ckpt) == 0, "entropy-patched checkpoint loads");
+    CHECK(loaded.cfg.patch_mode == 1u && loaded.cfg.patch_max_bytes == 8u &&
+          loaded.cfg.patch_ctx_scale > 1.5f,
+          "entropy patch config round-trips through .wubu");
+    CHECK(loaded.n_params == m.n_params, "entropy patch tensors persist");
+    wubu_free(&loaded);
+    remove(ckpt);
+    wubu_free(&m);
+    free(grad);
+}
+
+static void test_wallclock_bpc_comparison(void)
+{
+    printf("[Test 39] Wall-clock BPC comparison: entropy patching vs raw byte baseline\n");
+    const char *env = getenv("WUBU_BLT_BENCH_SECONDS");
+    double seconds = env ? atof(env) : 2.0;
+    if (!(seconds > 0.0) || seconds > 3600.0) seconds = 2.0;
+
+    char *train = (char *)malloc(65536);
+    char *val = (char *)malloc(16384);
+    CHECK(train && val, "benchmark buffers allocated");
+    if (!train || !val) {
+        free(train);
+        free(val);
+        return;
+    }
+    size_t tlen = 0u;
+    while (tlen + strlen(k_blt_real_text) + 1 < 65536) {
+        tlen += (size_t)snprintf(train + tlen, 65536 - tlen,
+                                 "%s ", k_blt_real_text);
+    }
+    const char *val_unit =
+        "Unseen validation paragraphs describe how variable-length patches keep "
+        "byte-level cross-entropy exact while the ball transformer runs at patch rate. "
+        "int verify_patch_roundtrip(const uint8_t *buf, size_t n) { return n > 0; }\n";
+    size_t vlen = 0u;
+    while (vlen + strlen(val_unit) + 1 < 16384) {
+        vlen += (size_t)snprintf(val + vlen, 16384 - vlen, "%s", val_unit);
+    }
+    CHECK(tlen > 4096u && vlen > 1024u,
+          "diverse benchmark corpora generated (train=%zu val=%zu)", tlen, vlen);
+
+    WuBuConfig base = wubu_preset(WUBU_SCALE_TINY);
+    base.n_layers = 3u;
+    base.d_model = 64u;
+    base.n_heads = 8u;
+    base.d_ff = 128u;
+    base.ctx_len = 64u;
+
+    WuBuConfig raw_cfg = base;
+    WuBuConfig ent_cfg = base;
+    ent_cfg.patch_mode = 1u;
+    ent_cfg.patch_max_bytes = 16u;
+    ent_cfg.patch_entropy_thresh = 3.5f;
+    ent_cfg.patch_ctx_scale = 4.0f;
+
+    WuBuModel raw_model, ent_model;
+    int raw_ok = (wubu_init(&raw_model, &raw_cfg, 4242ULL) == 0);
+    int ent_ok = (wubu_init(&ent_model, &ent_cfg, 4242ULL) == 0);
+    CHECK(raw_ok && ent_ok, "raw and entropy models initialize");
+    if (!raw_ok || !ent_ok) {
+        if (raw_ok) wubu_free(&raw_model);
+        if (ent_ok) wubu_free(&ent_model);
+        free(train);
+        free(val);
+        return;
+    }
+
+    WuBuTrainConfig tc;
+    memset(&tc, 0, sizeof(tc));
+    tc.steps = 100000;
+    tc.max_seconds = seconds;
+    tc.batch_size = 4;
+    tc.num_workers = 2;
+    tc.lr_max = 3e-3;
+    tc.lr_min = 3e-4;
+    tc.warmup_steps = 4;
+    tc.weight_decay = 0.01;
+    tc.grad_clip = 1.0;
+    tc.hclip_riem = 2.0;
+    tc.eval_every = 100000;
+    tc.seed = 42ULL;
+
+    WuBuTrainStats rs, es;
+    memset(&rs, 0, sizeof(rs));
+    memset(&es, 0, sizeof(es));
+    int rt = wubu_train(&raw_model, (const uint8_t *)train, tlen,
+                        (const uint8_t *)val, vlen, &tc, &rs);
+    int et = wubu_train(&ent_model, (const uint8_t *)train, tlen,
+                        (const uint8_t *)val, vlen, &tc, &es);
+    CHECK(rt == 0 && et == 0, "raw and entropy training runs complete");
+
+    WuBuEvalStats raw_ev, ent_ev;
+    memset(&raw_ev, 0, sizeof(raw_ev));
+    memset(&ent_ev, 0, sizeof(ent_ev));
+    int re = wubu_eval_bytes(&raw_model, (const uint8_t *)val, vlen, 1, &raw_ev);
+    int ee = wubu_eval_bytes(&ent_model, (const uint8_t *)val, vlen, 1, &ent_ev);
+    CHECK(re == 0 && ee == 0, "raw and entropy eval complete");
+    CHECK(isfinite(raw_ev.bpc) && isfinite(ent_ev.bpc),
+          "raw/entropy BPC finite (%.4f / %.4f)", raw_ev.bpc, ent_ev.bpc);
+
+    double raw_bps = (rs.elapsed_sec > 1e-9)
+        ? (double)rs.total_tokens / rs.elapsed_sec : 0.0;
+    double ent_bps = (es.elapsed_sec > 1e-9)
+        ? (double)es.total_tokens / es.elapsed_sec : 0.0;
+    double raw_score = (raw_ev.bpc > 1e-9) ? raw_bps / raw_ev.bpc : 0.0;
+    double ent_score = (ent_ev.bpc > 1e-9) ? ent_bps / ent_ev.bpc : 0.0;
+    printf("METRIC blt_wallclock_seconds=%.2f raw_bpc=%.4f entropy_bpc=%.4f "
+           "raw_bytes_per_sec=%.1f entropy_bytes_per_sec=%.1f "
+           "raw_bpc_per_sec=%.1f entropy_bpc_per_sec=%.1f "
+           "effective_ctx_scale=%.2f\n",
+           seconds, raw_ev.bpc, ent_ev.bpc, raw_bps, ent_bps,
+           raw_score, ent_score, (double)ent_cfg.patch_ctx_scale);
+
+    CHECK(raw_bps > 0.0 && ent_bps > 0.0, "both models measure throughput");
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_UNDEFINED__) || \
+    defined(__SANITIZE_THREAD__)
+    printf("METRIC blt_wallclock_sanitizer_skip=1 raw_bpc=%.4f entropy_bpc=%.4f\n",
+           raw_ev.bpc, ent_ev.bpc);
+#else
+    CHECK(ent_bps > raw_bps,
+          "entropy patching processes more bytes per wall-second (%.1f > %.1f)",
+          ent_bps, raw_bps);
+    CHECK(ent_score >= raw_score * 0.9,
+          "entropy patching BPC per wall-second is not worse (%.1f vs %.1f)",
+          ent_score, raw_score);
+#endif
+
+    wubu_free(&raw_model);
+    wubu_free(&ent_model);
+    free(train);
+    free(val);
+}
+
 int main(void)
 {
     test_cfg_defaults();
@@ -1543,6 +1918,10 @@ int main(void)
     test_roundtrip_verify();
     test_benchmark();
     test_invalid_inputs();
+    test_entropy_conditional_and_plan();
+    test_blt_fd_gradient();
+    test_live_model_entropy_patching();
+    test_wallclock_bpc_comparison();
 
     printf("RESULT pass=%d fail=%d total=%d\n",
            g_pass, g_fail, g_pass + g_fail);

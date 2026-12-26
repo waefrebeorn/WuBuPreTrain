@@ -166,6 +166,8 @@ void wubu_byte_patch_default_cfg(WuBuBytePatchCfg *cfg)
     cfg->entropy_smoothing = 0.25;
     cfg->entropy_jump_sigma = 1.0;
     cfg->entropy_jump_min_bits = 0.25;
+    cfg->entropy_threshold_bits = 3.5;
+    cfg->entropy_prior_weight = 8.0;
 
     cfg->code_symbol_ratio = 0.05;
     cfg->utf8_printable_ratio = 0.85;
@@ -206,6 +208,10 @@ int wubu_byte_patch_cfg_validate(const WuBuBytePatchCfg *cfg)
         !isfinite(cfg->entropy_jump_sigma)) return -1;
     if (!(cfg->entropy_jump_min_bits >= 0.0) ||
         !isfinite(cfg->entropy_jump_min_bits)) return -1;
+    if (!(cfg->entropy_threshold_bits >= 0.0) ||
+        !isfinite(cfg->entropy_threshold_bits)) return -1;
+    if (!(cfg->entropy_prior_weight > 0.0) ||
+        !isfinite(cfg->entropy_prior_weight)) return -1;
     if (!(cfg->code_symbol_ratio >= 0.0 &&
           cfg->code_symbol_ratio <= 1.0)) return -1;
     if (!(cfg->utf8_printable_ratio >= 0.0 &&
@@ -387,6 +393,168 @@ int wubu_byte_patch_entropy_monotonic_boundaries(
     free(sorted);
     *out_count = accepted;
     if (accepted > capacity) return -1;
+    return 0;
+}
+
+static int bp_plan_push(WuBuBytePatchPlan *plan, uint32_t start,
+                        uint32_t length, WuBuByteClass byte_class,
+                        WuBuBoundaryKind boundary, double entropy_bits,
+                        double boundary_score);
+
+static uint64_t bp_context_hash(const uint8_t *data, size_t pos,
+                                uint32_t order, uint64_t salt)
+{
+    uint64_t hash = 0xCBF29CE484222325ULL ^ salt;
+    size_t start = (pos > (size_t)order) ? (pos - (size_t)order) : 0u;
+    for (size_t index = start; index < pos; index++) {
+        hash ^= (uint64_t)data[index];
+        hash *= 0x100000001B3ULL;
+    }
+    return bp_mix64(hash);
+}
+
+int wubu_byte_patch_entropy_conditional_series(
+    const WuBuBytePatchCfg *cfg, const uint8_t *data, size_t len,
+    double *out_entropy)
+{
+    if (!cfg || (len > 0u && (!data || !out_entropy))) return -1;
+    if (wubu_byte_patch_cfg_validate(cfg) != 0) return -1;
+    if (len == 0u) return 0;
+
+    uint32_t order = cfg->ngram_order ? cfg->ngram_order : 1u;
+    uint32_t buckets = cfg->hash_buckets ? cfg->hash_buckets : 256u;
+    if (len > SIZE_MAX / (size_t)buckets) return -1;
+    if ((size_t)buckets * 256u > SIZE_MAX / sizeof(uint32_t)) return -1;
+    uint32_t *counts = (uint32_t *)calloc((size_t)buckets * 256u,
+                                          sizeof(uint32_t));
+    uint64_t *totals = (uint64_t *)calloc((size_t)buckets, sizeof(uint64_t));
+    double unigram[256];
+    for (size_t v = 0; v < 256u; v++) unigram[v] = 0.0;
+    double unigram_total = 0.0;
+    if (!counts || !totals) {
+        free(counts);
+        free(totals);
+        return -1;
+    }
+
+    const double prior = cfg->entropy_prior_weight;
+    for (size_t t = 0; t < len; t++) {
+        uint32_t bucket = (uint32_t)(bp_context_hash(data, t, order,
+                                                      cfg->hash_salt) %
+                                     (uint64_t)buckets);
+        const uint32_t *row = counts + (size_t)bucket * 256u;
+        double total = (double)totals[bucket];
+        double denom = total + prior;
+        double entropy = 0.0;
+        for (size_t v = 0; v < 256u; v++) {
+            double base = (unigram_total > 0.0)
+                              ? (unigram[v] / unigram_total)
+                              : (1.0 / 256.0);
+            double probability = ((double)row[v] + prior * base) / denom;
+            if (probability > 1e-15) {
+                entropy -= probability * log2(probability);
+            }
+        }
+        if (entropy < 0.0) entropy = 0.0;
+        out_entropy[t] = entropy;
+        counts[(size_t)bucket * 256u + (size_t)data[t]]++;
+        totals[bucket]++;
+        unigram[(size_t)data[t]] += 1.0;
+        unigram_total += 1.0;
+    }
+    free(counts);
+    free(totals);
+    return 0;
+}
+
+int wubu_byte_patch_plan_build_entropy(const WuBuBytePatchCfg *cfg,
+                                       const uint8_t *data, size_t len,
+                                       WuBuByteClass hint,
+                                       WuBuBytePatchPlan *plan)
+{
+    if (!cfg || !plan || (len > 0u && !data)) return -1;
+    if (wubu_byte_patch_cfg_validate(cfg) != 0) return -1;
+    if (len > (size_t)UINT32_MAX) return -1;
+    wubu_byte_patch_plan_free(plan);
+    if (len == 0u) return 0;
+
+    WuBuByteClass byte_class = WUBU_BYTE_CLASS_TEXT;
+    if (wubu_byte_patch_classify(cfg, data, len, hint, &byte_class) != 0) {
+        return -1;
+    }
+    double *entropy = (double *)malloc(len * sizeof(double));
+    if (!entropy) return -1;
+    if (wubu_byte_patch_entropy_conditional_series(cfg, data, len,
+                                                   entropy) != 0) {
+        free(entropy);
+        return -1;
+    }
+
+    size_t min_len = (size_t)cfg->min_patch_bytes;
+    if (min_len == 0u) min_len = 1u;
+    size_t max_len = (size_t)cfg->max_patch_bytes;
+    if (max_len < min_len) max_len = min_len;
+    double threshold = cfg->entropy_threshold_bits;
+
+    size_t cursor = 0u;
+    while (cursor < len) {
+        size_t remaining = len - cursor;
+        size_t end;
+        WuBuBoundaryKind kind = WUBU_BOUNDARY_ADAPTIVE_LIMIT;
+        double boundary_score = 0.0;
+
+        if (remaining <= min_len) {
+            end = len;
+            kind = WUBU_BOUNDARY_END;
+        } else {
+            size_t limit = cursor + max_len;
+            if (limit > len) limit = len;
+            size_t low = cursor + min_len;
+            if (low > limit) low = limit;
+            end = 0u;
+            for (size_t probe = low; probe < limit; probe++) {
+                if (entropy[probe] >= threshold) {
+                    end = probe;
+                    boundary_score = entropy[probe];
+                    kind = WUBU_BOUNDARY_ENTROPY_JUMP;
+                    break;
+                }
+            }
+            if (end == 0u) {
+                end = limit;
+                kind = (end == len) ? WUBU_BOUNDARY_END
+                                    : WUBU_BOUNDARY_ADAPTIVE_LIMIT;
+            }
+            if (end < len && end > cursor) {
+                size_t snapped = 0u;
+                if (wubu_byte_patch_snap_boundary(cfg, byte_class, data, len,
+                                                  low, limit, end,
+                                                  &snapped) == 0 &&
+                    snapped > cursor) {
+                    end = snapped;
+                }
+            }
+            if (end <= cursor) end = limit > cursor ? limit : len;
+            if (end == len) kind = WUBU_BOUNDARY_END;
+        }
+
+        double patch_entropy = 0.0;
+        for (size_t index = cursor; index < end; index++) {
+            patch_entropy += entropy[index];
+        }
+        patch_entropy /= (double)(end - cursor);
+        if (bp_plan_push(plan, (uint32_t)cursor,
+                         (uint32_t)(end - cursor), byte_class, kind,
+                         patch_entropy, boundary_score) != 0) {
+            wubu_byte_patch_plan_free(plan);
+            free(entropy);
+            return -1;
+        }
+        cursor = end;
+    }
+
+    plan->total_bytes = len;
+    free(entropy);
     return 0;
 }
 
@@ -1362,5 +1530,300 @@ int wubu_byte_patch_benchmark(const WuBuBytePatchCfg *cfg,
     report->repeats = repeats;
     report->bytes_per_second = (double)report->bytes / elapsed;
     report->patches_per_second = (double)report->patches / elapsed;
+    return 0;
+}
+
+/* ====================================================================
+ * Double-precision differentiable BLT pipeline (local encoder ->
+ * Poincare ball transformer -> local byte decoder) for exact
+ * finite-difference gradient verification.
+ * ==================================================================== */
+
+static void bp_ball_exp_map(double c, const double *t, size_t dim,
+                            double *y, double *out_scale,
+                            double *out_dot_scale)
+{
+    double radius = bp_norm(t, dim);
+    double a = sqrt(c);
+    if (radius < 1e-12) {
+        for (size_t i = 0; i < dim; i++) y[i] = t[i];
+        if (out_scale) *out_scale = 1.0;
+        if (out_dot_scale) *out_dot_scale = -(2.0 / 3.0) * c;
+        return;
+    }
+    double u = a * radius;
+    double th = tanh(u);
+    double g = th / u;
+    for (size_t i = 0; i < dim; i++) y[i] = g * t[i];
+    if (out_scale) *out_scale = g;
+    if (out_dot_scale) {
+        double sech2 = 1.0 - th * th;
+        *out_dot_scale = (sech2 - g) / (radius * radius);
+    }
+}
+
+static void bp_ball_log_map(double c, const double *x, size_t dim,
+                            double *t, double *out_scale,
+                            double *out_dot_scale)
+{
+    double radius = bp_norm(x, dim);
+    double a = sqrt(c);
+    if (radius < 1e-12) {
+        for (size_t i = 0; i < dim; i++) t[i] = 0.0;
+        if (out_scale) *out_scale = 1.0;
+        if (out_dot_scale) *out_dot_scale = (2.0 / 3.0) * c;
+        return;
+    }
+    double u = a * radius;
+    if (u > 1.0 - 1e-12) u = 1.0 - 1e-12;
+    double f = atanh(u) / u;
+    for (size_t i = 0; i < dim; i++) t[i] = f * x[i];
+    if (out_scale) *out_scale = f;
+    if (out_dot_scale) {
+        *out_dot_scale = (1.0 / (1.0 - u * u) - f) / (radius * radius);
+    }
+}
+
+static void bp_ball_jac_transpose(double scale, double dot_scale,
+                                  const double *point, size_t dim,
+                                  const double *dir, double *out)
+{
+    double dot = bp_dot(point, dir, dim);
+    for (size_t i = 0; i < dim; i++) {
+        out[i] = scale * dir[i] + dot_scale * dot * point[i];
+    }
+}
+
+size_t wubu_byte_patch_blt_param_count(const WuBuByteBltSpec *spec)
+{
+    if (!spec || spec->dim == 0u || spec->vocab == 0u) return 0u;
+    size_t dim = (size_t)spec->dim;
+    size_t vocab = (size_t)spec->vocab;
+    return vocab * dim + dim * dim + dim * dim + dim + vocab * dim + vocab;
+}
+
+int wubu_byte_patch_blt_loss_grad(const WuBuByteBltSpec *spec,
+                                  const uint8_t *tokens, size_t len,
+                                  const double *params,
+                                  double *out_loss, double *out_grad)
+{
+    if (!spec || !tokens || !params || len == 0u) return -1;
+    if (spec->dim == 0u || spec->vocab == 0u || spec->patch_len == 0u) return -1;
+    if (!(spec->curvature > 0.0) || !isfinite(spec->curvature)) return -1;
+    size_t D = (size_t)spec->dim;
+    size_t V = (size_t)spec->vocab;
+    size_t PL = (size_t)spec->patch_len;
+    if (V > 256u || D > 512u) return -1;
+    size_t n_params = wubu_byte_patch_blt_param_count(spec);
+    if (n_params == 0u) return -1;
+    size_t off_emb = 0u;
+    size_t off_enc = off_emb + V * D;
+    size_t off_bw  = off_enc + D * D;
+    size_t off_bb  = off_bw + D * D;
+    size_t off_dw  = off_bb + D;
+    size_t off_db  = off_dw + V * D;
+    const double *byte_emb = params + off_emb;
+    const double *enc_w = params + off_enc;
+    const double *ball_w = params + off_bw;
+    const double *ball_b = params + off_bb;
+    const double *dec_w = params + off_dw;
+    const double *dec_b = params + off_db;
+
+    size_t n_patches = (len + PL - 1u) / PL;
+    double *cache = (double *)calloc(n_patches * 6u * D, sizeof(double));
+    double *scratch = (double *)calloc(8u * D, sizeof(double));
+    double *logits_p = (double *)calloc(V, sizeof(double));
+    double *probs_p = (double *)calloc(V, sizeof(double));
+    double *dy_patch = out_grad
+        ? (double *)calloc(n_patches * D, sizeof(double)) : NULL;
+    if (!cache || !scratch || !logits_p || !probs_p ||
+        (out_grad && !dy_patch)) {
+        free(cache); free(scratch); free(logits_p); free(probs_p);
+        free(dy_patch);
+        return -1;
+    }
+    double *p_m    = cache;
+    double *p_xlin = p_m + n_patches * D;
+    double *p_x    = p_xlin + n_patches * D;
+    double *p_t    = p_x + n_patches * D;
+    double *p_u    = p_t + n_patches * D;
+    double *p_y    = p_u + n_patches * D;
+    double *s_dq   = scratch;
+    double *s_dctx = scratch + D;
+    double *s_ctx  = scratch + 2u * D;
+    double *s_yprev = scratch + 3u * D;
+    double *s_du   = scratch + 4u * D;
+    double *s_dt   = scratch + 5u * D;
+    double *s_dx   = scratch + 6u * D;
+    double *s_dm   = scratch + 7u * D;
+
+    for (size_t p = 0; p < n_patches; p++) {
+        size_t start = p * PL;
+        size_t count = (len - start < PL) ? (len - start) : PL;
+        double *m = p_m + p * D;
+        for (size_t j = 0; j < D; j++) m[j] = 0.0;
+        for (size_t i = 0; i < count; i++) {
+            uint8_t tok = tokens[start + i];
+            if ((size_t)tok >= V) tok = 0u;
+            const double *e = byte_emb + (size_t)tok * D;
+            for (size_t j = 0; j < D; j++) m[j] += e[j];
+        }
+        double inv_n = 1.0 / (double)count;
+        for (size_t j = 0; j < D; j++) m[j] *= inv_n;
+        double *xlin = p_xlin + p * D;
+        for (size_t r = 0; r < D; r++) {
+            double s = 0.0;
+            const double *wr = enc_w + r * D;
+            for (size_t c = 0; c < D; c++) s += wr[c] * m[c];
+            xlin[r] = s;
+        }
+        bp_ball_exp_map(spec->curvature, xlin, D, p_x + p * D, NULL, NULL);
+        bp_ball_log_map(spec->curvature, p_x + p * D, D, p_t + p * D,
+                        NULL, NULL);
+        for (size_t r = 0; r < D; r++) {
+            double s = ball_b[r];
+            const double *wr = ball_w + r * D;
+            for (size_t c = 0; c < D; c++) s += wr[c] * p_t[p * D + c];
+            p_u[p * D + r] = s;
+        }
+        bp_ball_exp_map(spec->curvature, p_u + p * D, D, p_y + p * D,
+                        NULL, NULL);
+    }
+
+    double loss = 0.0;
+    double scale = 1.0 / sqrt((double)D);
+    for (size_t i = 0; i < len; i++) {
+        size_t p = i / PL;
+        uint8_t tok = tokens[i];
+        if ((size_t)tok >= V) tok = 0u;
+        const double *q = byte_emb + (size_t)tok * D;
+        const double *ycur = p_y + p * D;
+        if (p > 0u) {
+            memcpy(s_yprev, p_y + (p - 1u) * D, D * sizeof(double));
+        } else {
+            memset(s_yprev, 0, D * sizeof(double));
+        }
+        double s_prev = bp_dot(q, s_yprev, D) * scale;
+        double s_cur = bp_dot(q, ycur, D) * scale;
+        double mx = (s_prev > s_cur) ? s_prev : s_cur;
+        double e_prev = exp(s_prev - mx);
+        double e_cur = exp(s_cur - mx);
+        double sum = e_prev + e_cur;
+        double w_prev = e_prev / sum;
+        double w_cur = e_cur / sum;
+        for (size_t j = 0; j < D; j++) {
+            s_ctx[j] = w_prev * s_yprev[j] + w_cur * ycur[j];
+        }
+        for (size_t v = 0; v < V; v++) {
+            double s = dec_b[v];
+            const double *wr = dec_w + v * D;
+            for (size_t j = 0; j < D; j++) s += wr[j] * s_ctx[j];
+            logits_p[v] = s;
+        }
+        double mxv = logits_p[0];
+        for (size_t v = 1; v < V; v++) if (logits_p[v] > mxv) mxv = logits_p[v];
+        double zsum = 0.0;
+        for (size_t v = 0; v < V; v++) {
+            probs_p[v] = exp(logits_p[v] - mxv);
+            zsum += probs_p[v];
+        }
+        for (size_t v = 0; v < V; v++) probs_p[v] /= zsum;
+        uint8_t tgt = tokens[(i + 1u) % len];
+        if ((size_t)tgt >= V) tgt = 0u;
+        double pt = probs_p[tgt];
+        loss -= log(pt > 1e-300 ? pt : 1e-300);
+
+        if (out_grad) {
+            for (size_t v = 0; v < V; v++) {
+                probs_p[v] -= (v == (size_t)tgt) ? 1.0 : 0.0;
+            }
+            for (size_t j = 0; j < D; j++) {
+                s_dq[j] = 0.0;
+                s_dctx[j] = 0.0;
+            }
+            for (size_t v = 0; v < V; v++) {
+                double dl = probs_p[v];
+                out_grad[off_db + v] += dl;
+                double *gw = out_grad + off_dw + v * D;
+                for (size_t j = 0; j < D; j++) {
+                    gw[j] += dl * s_ctx[j];
+                    s_dctx[j] += dl * dec_w[v * D + j];
+                }
+            }
+            double dw_prev = bp_dot(s_dctx, s_yprev, D);
+            double dw_cur = bp_dot(s_dctx, ycur, D);
+            double dot_w = w_prev * dw_prev + w_cur * dw_cur;
+            double ds_prev = w_prev * (dw_prev - dot_w);
+            double ds_cur = w_cur * (dw_cur - dot_w);
+            for (size_t j = 0; j < D; j++) {
+                s_dq[j] = (ds_prev * s_yprev[j] + ds_cur * ycur[j]) * scale;
+                dy_patch[p * D + j] += w_cur * s_dctx[j] +
+                                       ds_cur * q[j] * scale;
+                if (p > 0u) {
+                    dy_patch[(p - 1u) * D + j] += w_prev * s_dctx[j] +
+                                                  ds_prev * q[j] * scale;
+                }
+            }
+            double *ge = out_grad + off_emb + (size_t)tok * D;
+            for (size_t j = 0; j < D; j++) ge[j] += s_dq[j];
+        }
+    }
+    loss /= (double)len;
+    if (out_loss) *out_loss = loss;
+
+    if (out_grad) {
+        for (size_t p = 0; p < n_patches; p++) {
+            const double *dy = dy_patch + p * D;
+            double escale = 0.0, edot = 0.0;
+            bp_ball_exp_map(spec->curvature, p_u + p * D, D, s_du,
+                            &escale, &edot);
+            bp_ball_jac_transpose(escale, edot, p_u + p * D, D, dy, s_du);
+            for (size_t r = 0; r < D; r++) {
+                out_grad[off_bb + r] += s_du[r];
+                double *gw = out_grad + off_bw + r * D;
+                const double *tr = p_t + p * D;
+                for (size_t c = 0; c < D; c++) gw[c] += s_du[r] * tr[c];
+            }
+            for (size_t c = 0; c < D; c++) {
+                double s = 0.0;
+                for (size_t r = 0; r < D; r++) s += ball_w[r * D + c] * s_du[r];
+                s_dt[c] = s;
+            }
+            double lscale = 0.0, ldot = 0.0;
+            bp_ball_log_map(spec->curvature, p_x + p * D, D, s_dm,
+                            &lscale, &ldot);
+            bp_ball_jac_transpose(lscale, ldot, p_x + p * D, D, s_dt, s_dx);
+            double xscale = 0.0, xdot = 0.0;
+            bp_ball_exp_map(spec->curvature, p_xlin + p * D, D, s_dm,
+                            &xscale, &xdot);
+            bp_ball_jac_transpose(xscale, xdot, p_xlin + p * D, D, s_dx, s_dx);
+            for (size_t r = 0; r < D; r++) {
+                double *gw = out_grad + off_enc + r * D;
+                const double *mr = p_m + p * D;
+                for (size_t c = 0; c < D; c++) gw[c] += s_dx[r] * mr[c];
+            }
+            size_t start = p * PL;
+            size_t count = (len - start < PL) ? (len - start) : PL;
+            for (size_t c = 0; c < D; c++) {
+                double s = 0.0;
+                for (size_t r = 0; r < D; r++) s += enc_w[r * D + c] * s_dx[r];
+                s_dm[c] = s / (double)count;
+            }
+            for (size_t i = 0; i < count; i++) {
+                uint8_t tok = tokens[start + i];
+                if ((size_t)tok >= V) tok = 0u;
+                double *ge = out_grad + off_emb + (size_t)tok * D;
+                for (size_t j = 0; j < D; j++) ge[j] += s_dm[j];
+            }
+        }
+        double inv_len = 1.0 / (double)len;
+        for (size_t k = 0; k < n_params; k++) out_grad[k] *= inv_len;
+    }
+
+    free(cache);
+    free(scratch);
+    free(logits_p);
+    free(probs_p);
+    free(dy_patch);
     return 0;
 }
