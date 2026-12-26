@@ -5,6 +5,7 @@
 #include "wubu_flex_infer.h"
 #include "wubu_bitball.h"
 #include "wubu_ball_moe.h"
+#include "wubu_physics_scale.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1907,7 +1908,11 @@ static void print_usage(const char *prog)
            "             [--mtp-seq] [--mtp-depth-decay F] [--mtp-warmup N]\n"
            "             [--dist-rank R] [--dist-world W] [--dist-master HOST] [--dist-port P]\n"
            "             [--eval-stride N] [--dual-slot] [--mmap-load]\n"
-           "             [--resume <in.wubu>] [--save <out.wubu>] [--save-opt] [--live-probes]\n", prog);
+           "             [--resume <in.wubu>] [--save <out.wubu>] [--save-opt] [--live-probes]\n"
+           "             [--physics-scale off|auto|grow|shrink] [--scale-check-every N]\n"
+           "             [--scale-min-params N] [--scale-max-params N] [--scale-eff-rank-high F]\n"
+           "             [--scale-eff-rank-low F] [--scale-bn2-thresh F] [--scale-energy-floor F]\n"
+           "             [--scale-max-bpc-delta F] [--ball-lora-rank R] [--ball-lora-alpha A]\n", prog);
     printf("  Stream: python3 scripts/stream_parquet.py | %s --stream-stdin [--ring-kb 256]\n"
            "             [--val <val.txt>] [--steps N] [--max-seconds S] [--resume <in.wubu>] [--save <out.wubu>]\n"
            "             [--loops K] [--stoch-loops] [--contrastive-loop gamma]\n", prog);
@@ -2093,6 +2098,23 @@ int main(int argc, char **argv)
     bool   mmap_load          = false;
     bool   sweep_loops        = false;
     bool   slop_gate          = false;
+    const char *physics_scale_mode = "off";
+    int    scale_check_every = 0;
+    long long scale_min_params = 0;
+    long long scale_max_params = 0;
+    double scale_eff_rank_high = -1.0;
+    double scale_eff_rank_low = -1.0;
+    double scale_bn2_thresh = -1.0;
+    double scale_energy_floor = -1.0;
+    double scale_max_bpc_delta = -1.0;
+    double scale_entropy_high = -1.0;
+    double scale_entropy_low = -1.0;
+    double scale_interior_bound = -1.0;
+    int    scale_ffn_step = 0;
+    int    scale_min_d_ff = 0;
+    int    ball_lora_rank = 0;
+    double ball_lora_alpha = 0.0;
+    const char *ball_lora_save = NULL;
     const char *scorecard_json_path = NULL;
     WuBuWave3Overrides w3;
     memset(&w3, 0, sizeof(w3));
@@ -2468,6 +2490,40 @@ int main(int argc, char **argv)
             sweep_loops = true;
         } else if (strcmp(argv[i], "--slop-gate") == 0) {
             slop_gate = true;
+        } else if (strcmp(argv[i], "--physics-scale") == 0 && i + 1 < argc) {
+            physics_scale_mode = argv[++i];
+        } else if (strcmp(argv[i], "--scale-check-every") == 0 && i + 1 < argc) {
+            scale_check_every = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--scale-min-params") == 0 && i + 1 < argc) {
+            scale_min_params = atoll(argv[++i]);
+        } else if (strcmp(argv[i], "--scale-max-params") == 0 && i + 1 < argc) {
+            scale_max_params = atoll(argv[++i]);
+        } else if (strcmp(argv[i], "--scale-eff-rank-high") == 0 && i + 1 < argc) {
+            scale_eff_rank_high = atof(argv[++i]);
+        } else if (strcmp(argv[i], "--scale-eff-rank-low") == 0 && i + 1 < argc) {
+            scale_eff_rank_low = atof(argv[++i]);
+        } else if (strcmp(argv[i], "--scale-bn2-thresh") == 0 && i + 1 < argc) {
+            scale_bn2_thresh = atof(argv[++i]);
+        } else if (strcmp(argv[i], "--scale-energy-floor") == 0 && i + 1 < argc) {
+            scale_energy_floor = atof(argv[++i]);
+        } else if (strcmp(argv[i], "--scale-max-bpc-delta") == 0 && i + 1 < argc) {
+            scale_max_bpc_delta = atof(argv[++i]);
+        } else if (strcmp(argv[i], "--scale-entropy-high") == 0 && i + 1 < argc) {
+            scale_entropy_high = atof(argv[++i]);
+        } else if (strcmp(argv[i], "--scale-entropy-low") == 0 && i + 1 < argc) {
+            scale_entropy_low = atof(argv[++i]);
+        } else if (strcmp(argv[i], "--scale-interior-bound") == 0 && i + 1 < argc) {
+            scale_interior_bound = atof(argv[++i]);
+        } else if (strcmp(argv[i], "--scale-ffn-step") == 0 && i + 1 < argc) {
+            scale_ffn_step = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--scale-min-d-ff") == 0 && i + 1 < argc) {
+            scale_min_d_ff = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--ball-lora-rank") == 0 && i + 1 < argc) {
+            ball_lora_rank = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--ball-lora-alpha") == 0 && i + 1 < argc) {
+            ball_lora_alpha = atof(argv[++i]);
+        } else if (strcmp(argv[i], "--ball-lora-save") == 0 && i + 1 < argc) {
+            ball_lora_save = argv[++i];
         } else if (strcmp(argv[i], "--scorecard-json") == 0 && i + 1 < argc) {
             scorecard_json_path = argv[++i];
         }
@@ -2826,6 +2882,36 @@ int main(int argc, char **argv)
     ao.tbeta          = (float)attn_tbeta_cli;
     ao.nest_decay     = (float)attn_nest_decay_cli;
 
+    WuBuScaleConfig scale_cfg;
+    wubu_scale_config_default(&scale_cfg);
+    if (strcmp(physics_scale_mode, "off") == 0) {
+        scale_cfg.mode = WUBU_SCALE_MODE_OFF;
+    } else if (strcmp(physics_scale_mode, "auto") == 0) {
+        scale_cfg.mode = WUBU_SCALE_MODE_AUTO;
+    } else if (strcmp(physics_scale_mode, "grow") == 0) {
+        scale_cfg.mode = WUBU_SCALE_MODE_GROW;
+    } else if (strcmp(physics_scale_mode, "shrink") == 0) {
+        scale_cfg.mode = WUBU_SCALE_MODE_SHRINK;
+    } else {
+        fprintf(stderr, "ERROR: --physics-scale must be off|auto|grow|shrink (got '%s')\n",
+                physics_scale_mode);
+        return 2;
+    }
+    if (scale_check_every > 0) scale_cfg.check_every = (uint32_t)scale_check_every;
+    if (scale_min_params > 0) scale_cfg.min_params = (size_t)scale_min_params;
+    if (scale_max_params > 0) scale_cfg.max_params = (size_t)scale_max_params;
+    if (scale_eff_rank_high >= 0.0) scale_cfg.eff_rank_high = scale_eff_rank_high;
+    if (scale_eff_rank_low >= 0.0) scale_cfg.eff_rank_low = scale_eff_rank_low;
+    if (scale_bn2_thresh >= 0.0) scale_cfg.bn2_thresh = scale_bn2_thresh;
+    if (scale_energy_floor >= 0.0) scale_cfg.energy_floor = scale_energy_floor;
+    if (scale_max_bpc_delta >= 0.0) scale_cfg.max_bpc_delta = scale_max_bpc_delta;
+    if (scale_entropy_high >= 0.0) scale_cfg.entropy_high = scale_entropy_high;
+    if (scale_entropy_low >= 0.0) scale_cfg.entropy_low = scale_entropy_low;
+    if (scale_interior_bound > 0.0) scale_cfg.interior_bound = scale_interior_bound;
+    if (scale_ffn_step > 0) scale_cfg.ffn_step = (uint32_t)scale_ffn_step;
+    if (scale_min_d_ff > 0) scale_cfg.min_d_ff = (uint32_t)scale_min_d_ff;
+    if (scale_cfg.check_every == 0u) scale_cfg.check_every = 50u;
+
     if (train_path || stream_stdin) {
         /* W2500-2433: Validate CLI bounds for steps, batch, and workers */
         if (steps < 1) {
@@ -3093,7 +3179,21 @@ int main(int argc, char **argv)
         tc.hive_peers     = (dist_world > 1) ? dist_peers : NULL;
 
         WuBuTrainStats st;
+        memset(&st, 0, sizeof(st));
         int rc = 0;
+        WuBuBallLora ball_lora;
+        memset(&ball_lora, 0, sizeof(ball_lora));
+        bool ball_lora_active = false;
+        if (ball_lora_rank > 0) {
+            double lora_alpha = (ball_lora_alpha > 0.0) ? ball_lora_alpha : (double)ball_lora_rank;
+            if (wubu_ball_lora_init(&ball_lora, m.cfg.n_layers, m.cfg.d_model,
+                                    (size_t)ball_lora_rank, lora_alpha, seed) == 0) {
+                ball_lora_active = true;
+                printf("[WuBu ball-lora] layers=%u dim=%u rank=%d params=%zu alpha=%.3f\n",
+                       m.cfg.n_layers, m.cfg.d_model, ball_lora_rank,
+                       wubu_ball_lora_params(&ball_lora), lora_alpha);
+            }
+        }
         if (stream_stdin) {
             rc = wubu_train_stream(&m, stdin, ring_kb * 1024u, val_buf, val_len, &tc, &st);
         } else {
@@ -3101,12 +3201,83 @@ int main(int argc, char **argv)
             uint8_t *train_buf = read_entire_file(train_path, &train_len);
             if (!train_buf) {
                 fprintf(stderr, "ERROR: cannot read %s\n", train_path);
+                if (ball_lora_active) wubu_ball_lora_free(&ball_lora);
                 wubu_free(&m);
                 free(val_buf);
                 return 1;
             }
-            rc = wubu_train(&m, train_buf, train_len, val_buf, val_len, &tc, &st);
+            if (scale_cfg.mode == WUBU_SCALE_MODE_OFF) {
+                rc = wubu_train(&m, train_buf, train_len, val_buf, val_len, &tc, &st);
+            } else {
+                WuBuPhysicsTracker tracker;
+                wubu_physics_tracker_init(&tracker);
+                int remaining = steps;
+                uint64_t total_steps = 0u, total_tokens = 0u;
+                double total_elapsed = 0.0;
+                while (remaining > 0 && rc == 0) {
+                    int chunk = (int)scale_cfg.check_every;
+                    if (chunk <= 0) chunk = 50;
+                    if (chunk > remaining) chunk = remaining;
+                    tc.steps = chunk;
+                    WuBuTrainStats cst;
+                    memset(&cst, 0, sizeof(cst));
+                    rc = wubu_train(&m, train_buf, train_len, val_buf, val_len, &tc, &cst);
+                    if (rc != 0) break;
+                    total_steps += cst.steps_done;
+                    total_tokens += cst.total_tokens;
+                    total_elapsed += cst.elapsed_sec;
+                    remaining -= chunk;
+                    st = cst;
+
+                    const uint8_t *probe = (val_buf && val_len > (size_t)m.cfg.ctx_len + 1u)
+                                         ? val_buf : train_buf;
+                    size_t probe_len = (val_buf && val_len > (size_t)m.cfg.ctx_len + 1u)
+                                     ? val_len : train_len;
+                    WuBuPhysicsTelemetry tel;
+                    memset(&tel, 0, sizeof(tel));
+                    if (wubu_physics_telemetry(&m, probe, probe_len, 256u, 64u, &tracker, &tel) == 0) {
+                        WuBuScaleDecision dec = wubu_scale_decide(&m, &scale_cfg, &tel);
+                        WuBuScaleDecision eff = dec;
+                        size_t params_before = m.n_params;
+                        if (dec.kind != WUBU_SCALE_HOLD)
+                            (void)wubu_scale_apply(&m, &dec, &scale_cfg, probe, probe_len, &eff);
+                        char kind[32];
+                        wubu_scale_decision_name(eff.kind, kind, sizeof(kind));
+                        printf("[WuBu physics-scale] step=%llu mode=%s kind=%s params=%zu->%zu "
+                               "eff_rank=%.4f null=%.4f fisher=%.3e bn2=%.4f cvel=%.3e "
+                               "bpc=%.4f slope=%.3e loops=%u floor=%.3f | %s\n",
+                               (unsigned long long)m.step, physics_scale_mode, kind,
+                               params_before, m.n_params,
+                               tel.effective_rank_fraction, tel.null_space_ratio,
+                               tel.fisher_rao_trace, tel.max_bn2, tel.curvature_velocity,
+                               tel.bpc, tel.bpc_slope,
+                               m.cfg.n_loops ? m.cfg.n_loops : 1u,
+                               scale_cfg.energy_floor, eff.reason);
+                        fflush(stdout);
+                    }
+                }
+                st.steps_done = total_steps;
+                st.total_tokens = total_tokens;
+                st.elapsed_sec = total_elapsed;
+                st.tok_per_sec = (total_elapsed > 1e-6)
+                               ? ((double)total_tokens / total_elapsed) : 0.0;
+            }
             free(train_buf);
+        }
+
+        if (ball_lora_active) {
+            const char *lp = ball_lora_save;
+            char default_lp[512];
+            if (!lp && save_path && save_path[0]) {
+                snprintf(default_lp, sizeof(default_lp), "%s.lora", save_path);
+                lp = default_lp;
+            }
+            if (lp) {
+                if (wubu_ball_lora_save(&ball_lora, lp) == 0)
+                    printf("[WuBu ball-lora] saved %s (%zu params)\n", lp,
+                           wubu_ball_lora_params(&ball_lora));
+            }
+            wubu_ball_lora_free(&ball_lora);
         }
 
         if (rc == 0) {
