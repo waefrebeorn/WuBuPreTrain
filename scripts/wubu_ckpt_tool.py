@@ -14,6 +14,7 @@ Implements Wave 2C improvements:
 import argparse
 import array
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -37,6 +38,186 @@ KV_F32_ARR = 6
 FNV_OFFSET = 14695981039346656037
 FNV_PRIME = 1099511628211
 MASK64 = (1 << 64) - 1
+
+HEADER_ABI_BYTES = HEADER_SIZE
+FLOAT_ABI_BYTES = 4
+ENDIAN_MAGIC = 0x01020304
+CRC32C_POLY = 0x82F63B78
+
+RC_OK = 0
+RC_FAIL = 1
+RC_USAGE = 2
+RC_IO = 3
+RC_PARSE = 4
+RC_INTEGRITY = 5
+RC_CAPACITY = 6
+RC_NONFINITE = 7
+RC_SCHEMA = 8
+
+ERROR_EXIT_CODES = {
+    "E_OK": RC_OK,
+    "E_NOT_FOUND": RC_IO,
+    "E_IO": RC_IO,
+    "E_EMPTY": RC_SCHEMA,
+    "E_MAGIC": RC_PARSE,
+    "E_TRUNCATED": RC_PARSE,
+    "E_CORRUPT_JSON": RC_SCHEMA,
+    "E_SCHEMA": RC_SCHEMA,
+    "E_UNSUPPORTED": RC_SCHEMA,
+    "E_TRIT": RC_SCHEMA,
+    "E_CHECKSUM": RC_INTEGRITY,
+    "E_TENSOR_MANIFEST": RC_INTEGRITY,
+    "E_METADATA": RC_INTEGRITY,
+    "E_TRAILING": RC_INTEGRITY,
+    "E_BUNDLE_MANIFEST": RC_INTEGRITY,
+    "E_SIGNATURE": RC_INTEGRITY,
+    "E_ROUNDTRIP": RC_INTEGRITY,
+    "E_NONFINITE": RC_NONFINITE,
+    "E_CAPACITY_LIMIT": RC_CAPACITY,
+}
+
+BITBALL_MAGIC = b"WUBUBBND"
+BITBALL_HEADER_FMT = "<8sIIIIQ"
+BITBALL_HEADER_SIZE = struct.calcsize(BITBALL_HEADER_FMT)
+BITBALL_ENCODING_TWO_BIT = 0
+BITBALL_ENCODING_BASE3 = 1
+BITBALL_ENCODING_NAMES = {
+    BITBALL_ENCODING_TWO_BIT: "two-bit",
+    BITBALL_ENCODING_BASE3: "base3",
+}
+BITBALL_NAME_TO_ENCODING = {
+    "two-bit": BITBALL_ENCODING_TWO_BIT,
+    "two_bit": BITBALL_ENCODING_TWO_BIT,
+    "2bit": BITBALL_ENCODING_TWO_BIT,
+    "base3": BITBALL_ENCODING_BASE3,
+    "base-3": BITBALL_ENCODING_BASE3,
+    "ternary": BITBALL_ENCODING_BASE3,
+}
+DEFAULT_SIGN_KEY = "wubu-bitball-manifest-integrity-key"
+DEFAULT_MAX_TENSORS = 100000
+DEFAULT_MAX_ELEMENTS = 1 << 31
+BITBALL_SCHEMA = "wubu.bitball.bundle"
+
+
+class CkptError(ValueError):
+    """Deterministic, structured checkpoint tool error."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def exit_code_for(code: str) -> int:
+    return ERROR_EXIT_CODES.get(code, RC_FAIL)
+
+
+def canonical_json(payload) -> str:
+    """Canonical JSON: sorted keys, compact separators, finite numbers only."""
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def strict_json_loads(text: str):
+    """Parse JSON, rejecting NaN/Infinity tokens and corrupted documents."""
+
+    def _reject(token):
+        raise CkptError("E_NONFINITE", f"non-finite JSON token rejected: {token}")
+
+    try:
+        return json.loads(text, parse_constant=_reject)
+    except CkptError:
+        raise
+    except (ValueError, TypeError) as exc:
+        raise CkptError("E_CORRUPT_JSON", f"corrupted JSON: {exc}") from exc
+
+
+def error_payload(code: str, message: str, **extra) -> dict:
+    payload = {"ok": False, "healthy": False, "error_code": code, "error": message}
+    payload.update(extra)
+    return payload
+
+
+def _build_crc32c_table() -> tuple:
+    table = []
+    for value in range(256):
+        crc = value
+        for _ in range(8):
+            crc = (crc >> 1) ^ (CRC32C_POLY if (crc & 1) else 0)
+        table.append(crc & 0xFFFFFFFF)
+    return tuple(table)
+
+
+CRC32C_TABLE = _build_crc32c_table()
+
+
+def crc32c_update(crc: int, data) -> int:
+    value = crc & 0xFFFFFFFF
+    table = CRC32C_TABLE
+    for byte in bytes(data):
+        value = (value >> 8) ^ table[(value ^ byte) & 0xFF]
+    return value & 0xFFFFFFFF
+
+
+def crc32c(data) -> int:
+    return (~crc32c_update(0xFFFFFFFF, data)) & 0xFFFFFFFF
+
+
+def tensor_manifest_digest(tensors: list) -> str:
+    """Canonical SHA-256 over ordered (name, tensor_sha256) pairs."""
+    digest = hashlib.sha256()
+    for tensor in tensors:
+        digest.update(str(tensor["name"]).encode("utf-8"))
+        digest.update(b"\x00")
+        digest.update(str(tensor.get("sha256", "")).encode("ascii"))
+        digest.update(b"\n")
+    return digest.hexdigest()
+
+
+def sign_manifest(payload: dict, key: str) -> str:
+    """HMAC-SHA-256 signature over the canonical manifest body."""
+    body = {k: v for k, v in payload.items() if k != "signature"}
+    text = canonical_json(body).encode("utf-8")
+    return hmac.new(str(key).encode("utf-8"), text, hashlib.sha256).hexdigest()
+
+
+def verify_manifest_signature(payload: dict, key: str) -> bool:
+    signature = payload.get("signature")
+    if not isinstance(signature, str):
+        return False
+    return hmac.compare_digest(signature, sign_manifest(payload, key))
+
+
+def metric_finite_errors(info: dict) -> list:
+    """Return structured errors for any non-finite header metric or KV value."""
+    errors = []
+    for key in ("step", "tokens_seen"):
+        value = info.get(key)
+        if isinstance(value, float) and not math.isfinite(value):
+            errors.append({"code": "E_NONFINITE", "message": f"{key} is not finite"})
+    for key in ("best_val_bpc", "last_train_loss"):
+        value = info.get(key)
+        if not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+            errors.append({
+                "code": "E_NONFINITE",
+                "message": f"header metric {key}={value!r} is not finite",
+            })
+    kv = info.get("kv", {})
+    if isinstance(kv, dict):
+        for key, value in kv.items():
+            if isinstance(value, (int, float)) and not math.isfinite(float(value)):
+                errors.append({
+                    "code": "E_NONFINITE",
+                    "message": f"KV {key}={value!r} is not finite",
+                })
+            elif isinstance(value, list):
+                for entry in value:
+                    if isinstance(entry, (int, float)) and not math.isfinite(float(entry)):
+                        errors.append({
+                            "code": "E_NONFINITE",
+                            "message": f"KV array {key} contains a non-finite value",
+                        })
+                        break
+    return errors
 
 
 def fnv1a_64_update(h: int, data: bytes) -> int:
@@ -77,50 +258,79 @@ def atomic_write_json(path: str, payload: dict) -> None:
 
 def parse_wubu_checkpoint(path: str, load_tensor_data: bool = False) -> dict:
     if not os.path.isfile(path):
-        raise ValueError(f"checkpoint not found: {path}")
+        raise CkptError("E_NOT_FOUND", f"checkpoint not found: {path}")
     file_size = os.path.getsize(path)
     if file_size < HEADER_SIZE:
-        raise ValueError(f"file too small ({file_size} < {HEADER_SIZE} bytes)")
+        raise CkptError(
+            "E_TRUNCATED", f"file too small ({file_size} < {HEADER_SIZE} bytes)"
+        )
 
     with open(path, "rb") as f:
         raw = f.read()
+    if len(raw) != file_size:
+        raise CkptError(
+            "E_TRUNCATED",
+            f"short read: expected {file_size} bytes, read {len(raw)}",
+        )
 
-    magic, n_kv, n_tensors, step, tokens_seen, best_val_bpc, last_train_loss, stored_cksum = struct.unpack_from(
-        HEADER_FMT, raw, 0
-    )
+    (
+        magic,
+        n_kv,
+        n_tensors,
+        step,
+        tokens_seen,
+        best_val_bpc,
+        last_train_loss,
+        stored_cksum,
+    ) = struct.unpack_from(HEADER_FMT, raw, 0)
     if magic != WUBU_MAGIC:
-        raise ValueError(f"invalid magic {magic!r} (expected {WUBU_MAGIC!r})")
+        raise CkptError(
+            "E_MAGIC", f"invalid magic {magic!r} (expected {WUBU_MAGIC!r})"
+        )
     if n_tensors == 0:
-        raise ValueError("empty checkpoint rejected (n_tensors == 0)")
+        raise CkptError("E_EMPTY", "empty checkpoint rejected (n_tensors == 0)")
 
     hdr_zero = struct.pack(
-        HEADER_FMT, magic, n_kv, n_tensors, step, tokens_seen, best_val_bpc, last_train_loss, 0
+        HEADER_FMT,
+        magic,
+        n_kv,
+        n_tensors,
+        step,
+        tokens_seen,
+        best_val_bpc,
+        last_train_loss,
+        0,
     )
     payload = memoryview(raw)[HEADER_SIZE:]
     payload_len = len(payload)
 
-    # Verify FNV-1a checksum
+    # Verify FNV-1a checksum (metadata + tensor payload).
     calc_cksum = fnv1a_64_update(FNV_OFFSET, hdr_zero)
     calc_cksum = fnv1a_64_update(calc_cksum, raw[HEADER_SIZE:])
     checksum_ok = (calc_cksum == stored_cksum)
 
     pos = 0
     kv = {}
+    kv_raw = []
+    duplicate_kv = []
     for i in range(n_kv):
         if pos + 4 > payload_len:
-            raise ValueError(f"truncated KV header at entry {i}")
+            raise CkptError("E_TRUNCATED", f"truncated KV header at entry {i}")
         (klen,) = struct.unpack_from("<I", payload, pos)
         pos += 4
         if pos + klen + 8 > payload_len:
-            raise ValueError(f"truncated KV key/meta at entry {i}")
+            raise CkptError("E_TRUNCATED", f"truncated KV key/meta at entry {i}")
         key = bytes(payload[pos:pos + klen]).decode("utf-8", errors="replace")
         pos += klen
         vtype, vlen = struct.unpack_from("<II", payload, pos)
         pos += 8
         if pos + vlen > payload_len:
-            raise ValueError(f"truncated KV value for '{key}'")
+            raise CkptError("E_TRUNCATED", f"truncated KV value for '{key}'")
         vbytes = bytes(payload[pos:pos + vlen])
         pos += vlen
+        if key in kv:
+            duplicate_kv.append(key)
+        kv_raw.append({"key": key, "type": int(vtype), "value": vbytes})
         if vtype == KV_U32 and vlen == 4:
             kv[key] = struct.unpack("<I", vbytes)[0]
         elif vtype == KV_F32 and vlen == 4:
@@ -139,31 +349,55 @@ def parse_wubu_checkpoint(path: str, load_tensor_data: bool = False) -> dict:
         else:
             kv[key] = f"<type={vtype},len={vlen}>"
 
+    tensors_start = pos
     tensors = []
     tensor_arrays = {} if load_tensor_data else None
     total_elems = 0
     total_nans = 0
     total_infs = 0
+    seen_names = set()
+    duplicate_tensors = []
+    want_manifest_fnv = (
+        "tensor_manifest_fnv1a" in kv
+        and isinstance(kv["tensor_manifest_fnv1a"], int)
+    )
+    manifest_fnv_computed = FNV_OFFSET
 
     for i in range(n_tensors):
         if pos + 4 > payload_len:
-            raise ValueError(f"truncated tensor name length at index {i}")
+            raise CkptError(
+                "E_TRUNCATED", f"truncated tensor name length at index {i}"
+            )
         (nlen,) = struct.unpack_from("<I", payload, pos)
         pos += 4
         if pos + nlen + 8 > payload_len:
-            raise ValueError(f"truncated tensor header at index {i}")
+            raise CkptError("E_TRUNCATED", f"truncated tensor header at index {i}")
         tname = bytes(payload[pos:pos + nlen]).decode("utf-8", errors="replace")
         pos += nlen
         (nel,) = struct.unpack_from("<Q", payload, pos)
         pos += 8
         nbytes = nel * 4
         if nbytes > payload_len - pos:
-            raise ValueError(f"tensor payload length guard triggered for '{tname}': need {nbytes}, have {payload_len - pos}")
+            raise CkptError(
+                "E_TRUNCATED",
+                f"tensor payload length guard triggered for '{tname}': "
+                f"need {nbytes}, have {payload_len - pos}",
+            )
+        tbytes = bytes(payload[pos:pos + nbytes])
         arr = array.array("f")
-        arr.frombytes(payload[pos:pos + nbytes])
+        arr.frombytes(tbytes)
         if sys.byteorder != "little":
             arr.byteswap()
         pos += nbytes
+        if tname in seen_names:
+            duplicate_tensors.append(tname)
+        seen_names.add(tname)
+
+        if want_manifest_fnv:
+            t_hash = fnv1a_64_update(FNV_OFFSET, tbytes)
+            manifest_fnv_computed = fnv1a_64_update(
+                manifest_fnv_computed, struct.pack("<Q", t_hash)
+            )
 
         t_nan = 0
         t_inf = 0
@@ -202,11 +436,163 @@ def parse_wubu_checkpoint(path: str, load_tensor_data: bool = False) -> dict:
             "l2_norm": round(t_l2, 6),
             "nan_count": t_nan,
             "inf_count": t_inf,
+            "sha256": hashlib.sha256(tbytes).hexdigest(),
         })
         if load_tensor_data:
             tensor_arrays[tname] = arr
 
+    tensors_end = pos
     trailing_bytes = payload_len - pos
+    tensor_manifest_sha256 = tensor_manifest_digest(tensors)
+
+    crc_info = None
+    if "crc32c_tensors" in kv and isinstance(kv["crc32c_tensors"], int):
+        stored_crc = int(kv["crc32c_tensors"]) & 0xFFFFFFFF
+        computed_crc = crc32c(raw[HEADER_SIZE + tensors_start:])
+        crc_info = {
+            "stored": f"0x{stored_crc:08x}",
+            "computed": f"0x{computed_crc:08x}",
+            "ok": stored_crc == computed_crc,
+        }
+
+    manifest_fnv_info = None
+    if want_manifest_fnv:
+        stored_manifest = int(kv["tensor_manifest_fnv1a"]) & MASK64
+        manifest_fnv_info = {
+            "stored": f"0x{stored_manifest:016x}",
+            "computed": f"0x{manifest_fnv_computed:016x}",
+            "ok": stored_manifest == manifest_fnv_computed,
+        }
+
+    metadata_checks = []
+
+    def add_check(name, ok, detail):
+        metadata_checks.append(
+            {"check": name, "ok": bool(ok), "detail": str(detail)}
+        )
+
+    def int_or_none(value):
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
+    add_check("n_kv_count", len(kv_raw) == n_kv, f"{len(kv_raw)} == {n_kv}")
+    add_check(
+        "duplicate_kv",
+        not duplicate_kv,
+        ",".join(duplicate_kv) if duplicate_kv else "none",
+    )
+    add_check(
+        "n_tensors_count",
+        len(tensors) == n_tensors,
+        f"{len(tensors)} == {n_tensors}",
+    )
+    add_check(
+        "duplicate_tensors",
+        not duplicate_tensors,
+        ",".join(duplicate_tensors) if duplicate_tensors else "none",
+    )
+    add_check(
+        "trailing_bytes", trailing_bytes == 0, f"{trailing_bytes} trailing bytes"
+    )
+    kv_fsize = int_or_none(kv.get("file_size_bytes"))
+    if kv_fsize is not None:
+        add_check(
+            "file_size_bytes",
+            kv_fsize == file_size,
+            f"{kv_fsize} == {file_size}",
+        )
+    kv_abi = int_or_none(kv.get("header_abi_bytes"))
+    if kv_abi is not None:
+        add_check(
+            "header_abi_bytes",
+            kv_abi == HEADER_ABI_BYTES,
+            f"{kv_abi} == {HEADER_ABI_BYTES}",
+        )
+    kv_float = int_or_none(kv.get("abi_sizeof_float"))
+    if kv_float is not None:
+        add_check(
+            "abi_sizeof_float",
+            kv_float == FLOAT_ABI_BYTES,
+            f"{kv_float} == {FLOAT_ABI_BYTES}",
+        )
+    kv_endian = int_or_none(kv.get("endian"))
+    if kv_endian is not None:
+        add_check(
+            "endian", kv_endian == ENDIAN_MAGIC, f"{kv_endian} == {ENDIAN_MAGIC}"
+        )
+    curvatures = kv.get("curvatures")
+    n_layers = int_or_none(kv.get("n_layers"))
+    if isinstance(curvatures, list) and n_layers is not None:
+        add_check(
+            "curvatures_len",
+            len(curvatures) == n_layers,
+            f"{len(curvatures)} == {n_layers}",
+        )
+    if crc_info is not None:
+        add_check(
+            "crc32c_tensors",
+            crc_info["ok"],
+            f"stored={crc_info['stored']} computed={crc_info['computed']}",
+        )
+    if manifest_fnv_info is not None:
+        add_check(
+            "tensor_manifest_fnv1a",
+            manifest_fnv_info["ok"],
+            f"stored={manifest_fnv_info['stored']} "
+            f"computed={manifest_fnv_info['computed']}",
+        )
+
+    finite_errors = metric_finite_errors({
+        "step": step,
+        "tokens_seen": tokens_seen,
+        "best_val_bpc": best_val_bpc,
+        "last_train_loss": last_train_loss,
+        "kv": kv,
+    })
+    add_check(
+        "finite_metrics",
+        not finite_errors,
+        "all finite" if not finite_errors else "; ".join(
+            item["message"] for item in finite_errors
+        ),
+    )
+    metadata_ok = all(item["ok"] for item in metadata_checks)
+    healthy = bool(
+        checksum_ok
+        and trailing_bytes == 0
+        and total_nans == 0
+        and total_infs == 0
+        and n_tensors > 0
+        and metadata_ok
+    )
+
+    errors = []
+    if not checksum_ok:
+        errors.append({
+            "code": "E_CHECKSUM",
+            "message": "FNV-1a checksum mismatch over header and payload",
+        })
+    if total_nans > 0 or total_infs > 0:
+        errors.append({
+            "code": "E_NONFINITE",
+            "message": f"non-finite tensors: nans={total_nans} infs={total_infs}",
+        })
+    errors.extend(finite_errors)
+    for item in metadata_checks:
+        if not item["ok"]:
+            code = (
+                "E_TRAILING"
+                if item["check"] == "trailing_bytes"
+                else "E_METADATA"
+            )
+            errors.append({
+                "code": code,
+                "message": f"metadata check failed: {item['check']} "
+                f"({item['detail']})",
+            })
+
     journal_info = None
     jpath = path + ".journal"
     if os.path.isfile(jpath):
@@ -214,7 +600,9 @@ def parse_wubu_checkpoint(path: str, load_tensor_data: bool = False) -> dict:
             with open(jpath, "rb") as jf:
                 jraw = jf.read(40)
             if len(jraw) == 40:
-                j_step, j_tok, j_pcrc, j_ocrc, j_comm, _ = struct.unpack("<QQQQII", jraw)
+                j_step, j_tok, j_pcrc, j_ocrc, j_comm, _ = struct.unpack(
+                    "<QQQQII", jraw
+                )
                 journal_info = {
                     "path": jpath,
                     "step": j_step,
@@ -239,26 +627,60 @@ def parse_wubu_checkpoint(path: str, load_tensor_data: bool = False) -> dict:
         "fnv1a_stored": f"0x{stored_cksum:016x}",
         "fnv1a_computed": f"0x{calc_cksum:016x}",
         "checksum_ok": checksum_ok,
+        "crc32c_tensors": crc_info,
+        "crc32c_ok": None if crc_info is None else crc_info["ok"],
+        "tensor_manifest_fnv1a": manifest_fnv_info,
+        "tensor_manifest_sha256": tensor_manifest_sha256,
+        "metadata_checks": metadata_checks,
+        "metadata_ok": metadata_ok,
+        "metadata_errors": [
+            item for item in metadata_checks if not item["ok"]
+        ],
         "trailing_bytes": trailing_bytes,
+        "tensors_start": tensors_start,
+        "tensors_end": tensors_end,
         "total_elems": total_elems,
         "total_nans": total_nans,
         "total_infs": total_infs,
-        "healthy": bool(checksum_ok and trailing_bytes == 0 and total_nans == 0 and total_infs == 0 and n_tensors > 0),
+        "errors": errors,
+        "healthy": healthy,
         "journal": journal_info,
         "kv": kv,
         "tensors": tensors,
+        "_kv_raw": kv_raw,
         "_arrays": tensor_arrays,
     }
 
 
+def strip_private_checkpoint_info(info: dict) -> dict:
+    out = dict(info)
+    out.pop("_arrays", None)
+    out.pop("_kv_raw", None)
+    return out
+
+
+def _first_error_code(info: dict) -> int:
+    errors = info.get("errors") or []
+    if errors and isinstance(errors[0], dict) and errors[0].get("code"):
+        return exit_code_for(errors[0]["code"])
+    return RC_INTEGRITY
+
+
 def cmd_inspect(args) -> int:
-    info = parse_wubu_checkpoint(args.checkpoint, load_tensor_data=False)
-    info.pop("_arrays", None)
+    try:
+        info = parse_wubu_checkpoint(args.checkpoint, load_tensor_data=False)
+    except CkptError as exc:
+        if args.json:
+            print(canonical_json(error_payload(exc.code, exc.message)))
+        else:
+            sys.stderr.write(f"[ckpt_tool] FAIL {args.checkpoint}: {exc.message}\n")
+        return exit_code_for(exc.code)
+    info = strip_private_checkpoint_info(info)
     if args.json:
         if not args.tensors:
             info["tensors_count"] = len(info.pop("tensors"))
         print(json.dumps(info, indent=2))
-        return 0 if info["healthy"] else 1
+        return 0 if info["healthy"] else _first_error_code(info)
 
     print(f"=== WuBu Checkpoint: {info['path']} ===")
     print(f"size={info['file_size']} bytes | sha256={info['sha256'][:16]}... | healthy={info['healthy']}")
@@ -279,25 +701,108 @@ def cmd_inspect(args) -> int:
                 f"{t['name']:<36} {t['n_elems']:>10} {t['l2_norm']:>10.4f} "
                 f"{t['min']:>10.4f} {t['max']:>10.4f} {t['nan_count']:>4} {t['inf_count']:>4}"
             )
-    return 0 if info["healthy"] else 1
+    return 0 if info["healthy"] else _first_error_code(info)
+
+
+def build_certificate(info: dict, sign_key: str) -> dict:
+    """Canonical JSON certificate capturing per-tensor SHA-256 hashes."""
+    tensors = info.get("tensors", [])
+    body = {
+        "schema": "wubu.checkpoint.certificate",
+        "checkpoint": os.path.basename(str(info.get("path", ""))),
+        "file_size": info.get("file_size"),
+        "sha256": info.get("sha256"),
+        "fnv1a_stored": info.get("fnv1a_stored"),
+        "fnv1a_computed": info.get("fnv1a_computed"),
+        "checksum_ok": bool(info.get("checksum_ok")),
+        "step": info.get("step"),
+        "tokens_seen": info.get("tokens_seen"),
+        "best_val_bpc": info.get("best_val_bpc"),
+        "last_train_loss": info.get("last_train_loss"),
+        "n_tensors": info.get("n_tensors"),
+        "total_elems": info.get("total_elems"),
+        "total_nans": info.get("total_nans"),
+        "total_infs": info.get("total_infs"),
+        "trailing_bytes": info.get("trailing_bytes"),
+        "tensor_manifest_sha256": info.get("tensor_manifest_sha256"),
+        "metadata_checks": info.get("metadata_checks", []),
+        "errors": info.get("errors", []),
+        "tensors": [
+            {
+                "name": t["name"],
+                "n_elems": t["n_elems"],
+                "sha256": t["sha256"],
+            }
+            for t in tensors
+        ],
+        "healthy": bool(info.get("healthy")),
+    }
+    body["signature"] = sign_manifest(body, sign_key)
+    return body
+
+
+def verify_certificate(path: str, info: dict, sign_key: str) -> tuple:
+    """Return (ok, code, detail) after checking a canonical certificate."""
+    if not os.path.isfile(path):
+        return False, "E_NOT_FOUND", f"certificate not found: {path}"
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            certificate = strict_json_loads(f.read())
+    except OSError as exc:
+        return False, "E_IO", f"certificate unreadable: {exc}"
+    if not isinstance(certificate, dict) or certificate.get("schema") != (
+        "wubu.checkpoint.certificate"
+    ):
+        return False, "E_SCHEMA", "certificate schema mismatch"
+    if not verify_manifest_signature(certificate, sign_key):
+        return False, "E_SIGNATURE", "certificate signature mismatch"
+    if certificate.get("sha256") != info.get("sha256"):
+        return False, "E_INTEGRITY", "checkpoint sha256 mismatch"
+    if certificate.get("file_size") != info.get("file_size"):
+        return False, "E_INTEGRITY", "checkpoint file_size mismatch"
+    if certificate.get("fnv1a_stored") != info.get("fnv1a_stored"):
+        return False, "E_INTEGRITY", "checkpoint fnv1a mismatch"
+    expected_tensors = [
+        {"name": t["name"], "n_elems": t["n_elems"], "sha256": t["sha256"]}
+        for t in info.get("tensors", [])
+    ]
+    if certificate.get("tensors") != expected_tensors:
+        return False, "E_TENSOR_MANIFEST", "per-tensor sha256 manifest mismatch"
+    return True, "E_OK", "certificate verified"
 
 
 def cmd_verify(args) -> int:
+    sign_key = getattr(args, "sign_key", None) or DEFAULT_SIGN_KEY
     try:
         info = parse_wubu_checkpoint(args.checkpoint, load_tensor_data=False)
-    except Exception as exc:
+    except CkptError as exc:
         if args.json:
-            print(json.dumps({"healthy": False, "error": str(exc)}))
+            print(canonical_json(error_payload(exc.code, exc.message)))
         else:
-            sys.stderr.write(f"[ckpt_tool] FAIL {args.checkpoint}: {exc}\n")
-        return 1
-    info.pop("_arrays", None)
+            sys.stderr.write(f"[ckpt_tool] FAIL {args.checkpoint}: {exc.message}\n")
+        return exit_code_for(exc.code)
+    info = strip_private_checkpoint_info(info)
     kv_fsize = info.get("kv", {}).get("file_size_bytes")
     try:
         file_size_ok = (kv_fsize is None) or (int(kv_fsize) == int(info["file_size"]))
     except (TypeError, ValueError):
         file_size_ok = False
-    healthy_all = bool(info["healthy"] and file_size_ok)
+    certificate_ok = None
+    certificate_error = None
+    if getattr(args, "verify_certificate", None):
+        certificate_ok, cert_code, cert_detail = verify_certificate(
+            args.verify_certificate, info, sign_key
+        )
+        if not certificate_ok:
+            certificate_error = {"code": cert_code, "message": cert_detail}
+    healthy_all = bool(
+        info["healthy"] and file_size_ok and certificate_ok is not False
+    )
+    if getattr(args, "certificate", None):
+        certificate = build_certificate(info, sign_key)
+        atomic_write_json(args.certificate, certificate)
+        if not args.json:
+            print(f"[ckpt_tool] wrote certificate {args.certificate}")
     summary = {
         "path": info["path"],
         "healthy": healthy_all,
@@ -312,6 +817,11 @@ def cmd_verify(args) -> int:
         "step": info["step"],
         "best_val_bpc": info["best_val_bpc"],
         "sha256": info["sha256"],
+        "tensor_manifest_sha256": info["tensor_manifest_sha256"],
+        "metadata_ok": info["metadata_ok"],
+        "metadata_errors": info["metadata_errors"],
+        "certificate_verified": certificate_ok,
+        "errors": info["errors"] + ([certificate_error] if certificate_error else []),
     }
     if args.json:
         print(json.dumps(summary, indent=2))
@@ -322,7 +832,16 @@ def cmd_verify(args) -> int:
             f"tensors={info['n_tensors']} elems={info['total_elems']} "
             f"fnv1a_ok={info['checksum_ok']} size_ok={file_size_ok} nans={info['total_nans']} infs={info['total_infs']}"
         )
-    return 0 if healthy_all else 1
+        if not healthy_all:
+            for item in summary["errors"]:
+                sys.stderr.write(
+                    f"[ckpt_tool]   {item.get('code')}: {item.get('message')}\n"
+                )
+    if healthy_all:
+        return 0
+    if summary["errors"]:
+        return exit_code_for(summary["errors"][0].get("code"))
+    return RC_INTEGRITY
 
 
 def cmd_diff(args) -> int:
@@ -397,12 +916,18 @@ def cmd_diff(args) -> int:
 
 
 def cmd_manifest(args) -> int:
-    info = parse_wubu_checkpoint(args.checkpoint, load_tensor_data=False)
+    sign_key = getattr(args, "sign_key", None) or DEFAULT_SIGN_KEY
+    try:
+        info = parse_wubu_checkpoint(args.checkpoint, load_tensor_data=False)
+    except CkptError as exc:
+        sys.stderr.write(f"[ckpt_tool] {exc.code}: {exc.message}\n")
+        return exit_code_for(exc.code)
     if args.write:
         if not info["healthy"]:
             sys.stderr.write(f"[ckpt_tool] refusing to seal unhealthy checkpoint: {args.checkpoint}\n")
             return 1
         manifest = {
+            "schema": "wubu.checkpoint.manifest",
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "checkpoint": os.path.basename(args.checkpoint),
             "file_size": info["file_size"],
@@ -413,8 +938,10 @@ def cmd_manifest(args) -> int:
             "best_val_bpc": info["best_val_bpc"],
             "n_tensors": info["n_tensors"],
             "total_elems": info["total_elems"],
+            "tensor_manifest_sha256": info["tensor_manifest_sha256"],
             "healthy": True,
         }
+        manifest["signature"] = sign_manifest(manifest, sign_key)
         atomic_write_json(args.write, manifest)
         print(f"[ckpt_tool] sealed manifest {args.write} (sha256={info['sha256'][:16]}..., step={info['step']})")
         return 0
@@ -424,26 +951,37 @@ def cmd_manifest(args) -> int:
             return 1
         try:
             with open(args.verify, "r", encoding="utf-8") as f:
-                m = json.load(f)
+                m = strict_json_loads(f.read())
             if not isinstance(m, dict):
-                raise ValueError("manifest is not a JSON object")
+                raise CkptError("E_SCHEMA", "manifest is not a JSON object")
             manifest_size = int(m.get("file_size", -1))
+        except CkptError as exc:
+            sys.stderr.write(f"[ckpt_tool] {exc.code}: manifest unreadable {args.verify}: {exc.message}\n")
+            return exit_code_for(exc.code)
         except (OSError, ValueError, TypeError) as exc:
             sys.stderr.write(f"[ckpt_tool] manifest unreadable: {args.verify}: {exc}\n")
             return 1
+        signature_ok = True
+        if "signature" in m:
+            signature_ok = verify_manifest_signature(m, sign_key)
         ok = (
             info["healthy"]
+            and signature_ok
             and m.get("sha256") == info["sha256"]
             and m.get("fnv1a") == info["fnv1a_stored"]
             and manifest_size == info["file_size"]
+            and m.get("tensor_manifest_sha256") == info["tensor_manifest_sha256"]
         )
         if ok:
             print(f"[ckpt_tool] manifest VERIFIED: {args.checkpoint} matches {args.verify}")
             return 0
-        sys.stderr.write(f"[ckpt_tool] manifest MISMATCH for {args.checkpoint} vs {args.verify}\n")
-        return 1
+        code = "E_SIGNATURE" if not signature_ok else "E_INTEGRITY"
+        sys.stderr.write(
+            f"[ckpt_tool] {code}: manifest MISMATCH for {args.checkpoint} vs {args.verify}\n"
+        )
+        return exit_code_for(code)
     sys.stderr.write("[ckpt_tool] specify --write or --verify for manifest\n")
-    return 2
+    return RC_USAGE
 
 
 def _extract_ngram_hashes(path: str, ngram: int, stride: int, max_hashes: int) -> set:
@@ -534,6 +1072,630 @@ def cmd_prune(args) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# BitBall quantized edge-bundle export / import / verify
+# ---------------------------------------------------------------------------
+
+def bitball_encoding_from_name(name: str) -> int:
+    key = str(name).strip().lower()
+    if key not in BITBALL_NAME_TO_ENCODING:
+        raise CkptError(
+            "E_UNSUPPORTED",
+            f"unsupported encoding {name!r} (expected two-bit or base3)",
+        )
+    return BITBALL_NAME_TO_ENCODING[key]
+
+
+def bitball_packed_bytes(encoding: int, count: int) -> int:
+    if count <= 0:
+        return 0
+    if encoding == BITBALL_ENCODING_TWO_BIT:
+        return (count + 3) // 4
+    if encoding == BITBALL_ENCODING_BASE3:
+        return (count + 4) // 5
+    raise CkptError("E_UNSUPPORTED", f"unsupported encoding id {encoding}")
+
+
+def bitball_pack_trits(trits: list, encoding: int) -> bytes:
+    count = len(trits)
+    out = bytearray(bitball_packed_bytes(encoding, count))
+    if encoding == BITBALL_ENCODING_TWO_BIT:
+        for index, trit in enumerate(trits):
+            if trit < -1 or trit > 1:
+                raise CkptError("E_TRIT", f"trit out of range at index {index}")
+            out[index // 4] |= (trit + 1) << (2 * (index % 4))
+        return bytes(out)
+    for byte_index in range(len(out)):
+        code = 0
+        power = 1
+        for offset in range(5):
+            index = byte_index * 5 + offset
+            if index >= count:
+                break
+            trit = trits[index]
+            if trit < -1 or trit > 1:
+                raise CkptError("E_TRIT", f"trit out of range at index {index}")
+            code += (trit + 1) * power
+            power *= 3
+        out[byte_index] = code
+    return bytes(out)
+
+
+def bitball_unpack_trits(packed: bytes, count: int, encoding: int) -> list:
+    needed = bitball_packed_bytes(encoding, count)
+    if len(packed) < needed:
+        raise CkptError(
+            "E_TRUNCATED",
+            f"packed trits truncated: need {needed} bytes, have {len(packed)}",
+        )
+    trits = [0] * count
+    if encoding == BITBALL_ENCODING_TWO_BIT:
+        for index in range(count):
+            code = (packed[index // 4] >> (2 * (index % 4))) & 3
+            if code == 3:
+                raise CkptError(
+                    "E_TRIT", f"reserved two-bit code at index {index}"
+                )
+            trits[index] = code - 1
+        return trits
+    for index in range(count):
+        code = packed[index // 5]
+        power = 1
+        for _ in range(index % 5):
+            power *= 3
+        trits[index] = (code // power) % 3 - 1
+    return trits
+
+
+def bitball_quantize_values(values, encoding: int, group_size: int,
+                           threshold_ratio: float, weight_clip: float,
+                           scale_min: float, scale_max: float) -> dict:
+    count = len(values)
+    if count == 0:
+        raise CkptError("E_EMPTY", "cannot quantize an empty tensor")
+    if group_size <= 0:
+        raise CkptError("E_SCHEMA", "group_size must be positive")
+    if not math.isfinite(threshold_ratio) or threshold_ratio < 0.0:
+        raise CkptError("E_SCHEMA", "threshold_ratio must be finite and >= 0")
+    if not (scale_min > 0.0) or not (scale_max >= scale_min):
+        raise CkptError("E_SCHEMA", "invalid scale bounds")
+    shadow = []
+    for value in values:
+        if not math.isfinite(value):
+            raise CkptError("E_NONFINITE", "non-finite tensor value")
+        if value > weight_clip:
+            shadow.append(weight_clip)
+        elif value < -weight_clip:
+            shadow.append(-weight_clip)
+        else:
+            shadow.append(float(value))
+    trits = [0] * count
+    scales = []
+    for start in range(0, count, group_size):
+        end = min(start + group_size, count)
+        width = end - start
+        inv = 1.0 / width
+        acc = 0.0
+        for index in range(start, end):
+            acc += abs(shadow[index]) * inv
+        if not math.isfinite(acc):
+            raise CkptError("E_NONFINITE", "non-finite group absmean")
+        scale = min(scale_max, max(scale_min, acc))
+        scales.append(scale)
+        threshold = threshold_ratio * scale
+        if not math.isfinite(threshold):
+            threshold = math.inf
+        for index in range(start, end):
+            value = shadow[index]
+            if value > threshold:
+                trits[index] = 1
+            elif value < -threshold:
+                trits[index] = -1
+            else:
+                trits[index] = 0
+    packed = bitball_pack_trits(trits, encoding)
+    return {
+        "packed": packed,
+        "trits": trits,
+        "scales": scales,
+        "n_elems": count,
+        "group_size": group_size,
+        "encoding": encoding,
+    }
+
+
+def bitball_dequantize_trits(packed: bytes, scales: list, n_elems: int,
+                             group_size: int, encoding: int) -> tuple:
+    trits = bitball_unpack_trits(packed, n_elems, encoding)
+    output = [0.0] * n_elems
+    for index, trit in enumerate(trits):
+        scale = scales[index // group_size]
+        if not math.isfinite(scale):
+            raise CkptError("E_NONFINITE", "non-finite group scale")
+        output[index] = float(trit) * scale
+    return trits, output
+
+
+def bitball_relative_error(original, reconstructed) -> tuple:
+    error_sq = 0.0
+    reference_sq = 0.0
+    max_abs = 0.0
+    for left, right in zip(original, reconstructed):
+        diff = float(right) - float(left)
+        error_sq += diff * diff
+        reference_sq += float(left) * float(left)
+        magnitude = abs(diff)
+        if magnitude > max_abs:
+            max_abs = magnitude
+    if not math.isfinite(error_sq) or not math.isfinite(reference_sq):
+        raise CkptError("E_NONFINITE", "non-finite quantization error")
+    relative = math.sqrt(error_sq / reference_sq) if reference_sq > 0.0 else (
+        math.sqrt(error_sq) if error_sq > 0.0 else 0.0
+    )
+    return relative, max_abs
+
+
+def bitball_read_manifest(manifest_bytes: bytes, sign_key: str) -> dict:
+    manifest = strict_json_loads(manifest_bytes.decode("utf-8", errors="strict"))
+    if not isinstance(manifest, dict):
+        raise CkptError("E_SCHEMA", "bundle manifest is not a JSON object")
+    if manifest.get("schema") != BITBALL_SCHEMA:
+        raise CkptError("E_SCHEMA", "bundle manifest schema mismatch")
+    if not verify_manifest_signature(manifest, sign_key):
+        raise CkptError("E_SIGNATURE", "bundle manifest signature mismatch")
+    tensors = manifest.get("tensors")
+    if not isinstance(tensors, list) or len(tensors) != manifest.get("n_tensors"):
+        raise CkptError("E_SCHEMA", "bundle tensor count mismatch")
+    return manifest
+
+
+def bitball_bundle_layout(payload: bytes, manifest: dict) -> dict:
+    """Validate offsets and return the raw per-tensor packed/scales slices."""
+    total = len(payload)
+    seen = set()
+    slices = []
+    covered = 0
+    for entry in manifest["tensors"]:
+        if not isinstance(entry, dict):
+            raise CkptError("E_SCHEMA", "bundle tensor entry is not an object")
+        name = entry.get("name")
+        if not isinstance(name, str) or not name or name in seen:
+            raise CkptError("E_SCHEMA", f"invalid or duplicate bundle tensor {name!r}")
+        seen.add(name)
+        n_elems = entry.get("n_elems")
+        group_size = entry.get("group_size")
+        packed_offset = entry.get("packed_offset")
+        packed_len = entry.get("packed_len")
+        scales_offset = entry.get("scales_offset")
+        scales_len = entry.get("scales_len")
+        for field, value in (
+            ("n_elems", n_elems), ("group_size", group_size),
+            ("packed_offset", packed_offset), ("packed_len", packed_len),
+            ("scales_offset", scales_offset), ("scales_len", scales_len),
+        ):
+            if not isinstance(value, int) or value < 0:
+                raise CkptError("E_SCHEMA", f"bundle {field} invalid for {name}")
+        if group_size == 0 or n_elems == 0:
+            raise CkptError("E_SCHEMA", f"bundle {name} has zero shape")
+        if entry.get("encoding") not in BITBALL_ENCODING_NAMES:
+            raise CkptError("E_UNSUPPORTED", f"bundle {name} encoding invalid")
+        expected_packed = bitball_packed_bytes(entry["encoding"], n_elems)
+        if packed_len != expected_packed:
+            raise CkptError(
+                "E_SCHEMA",
+                f"bundle {name} packed length {packed_len} != {expected_packed}",
+            )
+        if packed_offset + packed_len > total or scales_offset + scales_len > total:
+            raise CkptError("E_TRUNCATED", f"bundle slice out of range for {name}")
+        packed = payload[packed_offset:packed_offset + packed_len]
+        scale_bytes = payload[scales_offset:scales_offset + scales_len]
+        if scales_len % 8 != 0 or scales_len == 0:
+            raise CkptError("E_SCHEMA", f"bundle scales length invalid for {name}")
+        scales = list(struct.unpack(f"<{scales_len // 8}d", scale_bytes))
+        for scale in scales:
+            if not math.isfinite(scale):
+                raise CkptError("E_NONFINITE", f"bundle {name} has non-finite scale")
+        if hashlib.sha256(packed).hexdigest() != entry.get("packed_sha256"):
+            raise CkptError("E_TENSOR_MANIFEST", f"packed sha256 mismatch for {name}")
+        if hashlib.sha256(scale_bytes).hexdigest() != entry.get("scales_sha256"):
+            raise CkptError("E_TENSOR_MANIFEST", f"scales sha256 mismatch for {name}")
+        covered += packed_len + scales_len
+        slices.append({
+            "entry": entry,
+            "packed": packed,
+            "scales": scales,
+        })
+    if covered != total:
+        raise CkptError(
+            "E_TRAILING",
+            f"bundle payload has {total - covered} unexpected/overlapping bytes",
+        )
+    return {"slices": slices}
+
+
+def write_binary_atomic(path: str, data: bytes) -> None:
+    parent = os.path.dirname(os.path.abspath(path)) or "."
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".wubu_bundle_", suffix=".tmp", dir=parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def cmd_bitball_export(args) -> int:
+    sign_key = args.sign_key or DEFAULT_SIGN_KEY
+    try:
+        encoding = bitball_encoding_from_name(args.encoding)
+        info = parse_wubu_checkpoint(args.checkpoint, load_tensor_data=True)
+        if not info["healthy"]:
+            raise CkptError(
+                "E_INTEGRITY", "refusing to export an unhealthy checkpoint"
+            )
+        if info["n_tensors"] > args.max_tensors:
+            raise CkptError(
+                "E_CAPACITY_LIMIT",
+                f"tensor count {info['n_tensors']} exceeds limit {args.max_tensors}",
+            )
+        arrays = info["_arrays"]
+        payload = bytearray()
+        manifest_tensors = []
+        detailed = []
+        total_elems = 0
+        for tensor in info["tensors"]:
+            name = tensor["name"]
+            values = arrays[name]
+            n_elems = len(values)
+            if n_elems == 0:
+                raise CkptError("E_EMPTY", f"empty tensor {name}")
+            if n_elems > args.max_elements:
+                raise CkptError(
+                    "E_CAPACITY_LIMIT",
+                    f"tensor {name} has {n_elems} elems > {args.max_elements}",
+                )
+            group_size = args.group_size if args.group_size > 0 else n_elems
+            if group_size > n_elems:
+                group_size = n_elems
+            weight_clip = args.weight_clip
+            if weight_clip <= 0.0:
+                absmax = max((abs(float(v)) for v in values), default=0.0)
+                weight_clip = max(absmax, args.scale_min)
+            quantized = bitball_quantize_values(
+                values, encoding, group_size, args.threshold_ratio,
+                weight_clip, args.scale_min, args.scale_max,
+            )
+            packed = quantized["packed"]
+            scales = quantized["scales"]
+            scales_bytes = struct.pack(f"<{len(scales)}d", *scales)
+            trits, reconstructed = bitball_dequantize_trits(
+                packed, scales, n_elems, group_size, encoding
+            )
+            if trits != quantized["trits"]:
+                raise CkptError(
+                    "E_ROUNDTRIP", f"{name} pack/unpack trit mismatch"
+                )
+            rel_err, max_abs = bitball_relative_error(values, reconstructed)
+            if args.max_relative_error is not None and rel_err > args.max_relative_error:
+                raise CkptError(
+                    "E_ROUNDTRIP",
+                    f"{name} relative error {rel_err:.6g} exceeds "
+                    f"{args.max_relative_error:.6g}",
+                )
+            packed_offset = len(payload)
+            payload += packed
+            scales_offset = len(payload)
+            payload += scales_bytes
+            dequant_bytes = struct.pack(f"<{n_elems}d", *reconstructed)
+            entry = {
+                "name": name,
+                "n_elems": n_elems,
+                "n_groups": len(scales),
+                "encoding": encoding,
+                "group_size": group_size,
+                "packed_offset": packed_offset,
+                "packed_len": len(packed),
+                "packed_sha256": hashlib.sha256(packed).hexdigest(),
+                "scales_offset": scales_offset,
+                "scales_len": len(scales_bytes),
+                "scales_sha256": hashlib.sha256(scales_bytes).hexdigest(),
+                "dequant_sha256": hashlib.sha256(dequant_bytes).hexdigest(),
+                "original_sha256": tensor["sha256"],
+                "relative_error": rel_err,
+                "max_abs_error": max_abs,
+            }
+            manifest_tensors.append(entry)
+            detailed.append({
+                "name": name,
+                "n_elems": n_elems,
+                "n_groups": len(scales),
+                "relative_error": rel_err,
+                "max_abs_error": max_abs,
+                "packed_bytes": len(packed),
+                "scale_bytes": len(scales_bytes),
+            })
+            total_elems += n_elems
+        manifest = {
+            "schema": BITBALL_SCHEMA,
+            "source_checkpoint": os.path.basename(args.checkpoint),
+            "source_sha256": info["sha256"],
+            "encoding": BITBALL_ENCODING_NAMES[encoding],
+            "group_size": args.group_size,
+            "threshold_ratio": args.threshold_ratio,
+            "scale_min": args.scale_min,
+            "scale_max": args.scale_max,
+            "n_tensors": len(manifest_tensors),
+            "total_elems": total_elems,
+            "total_packed_bytes": sum(t["packed_len"] for t in manifest_tensors),
+            "tensors": manifest_tensors,
+        }
+        manifest["tensor_manifest_sha256"] = tensor_manifest_digest([
+            {"name": t["name"], "sha256": t["packed_sha256"]}
+            for t in manifest_tensors
+        ])
+        manifest["signature"] = sign_manifest(manifest, sign_key)
+        manifest_bytes = canonical_json(manifest).encode("utf-8")
+        header = struct.pack(
+            BITBALL_HEADER_FMT,
+            BITBALL_MAGIC,
+            encoding,
+            int(args.group_size),
+            len(manifest_tensors),
+            0,
+            len(manifest_bytes),
+        )
+        body = header + manifest_bytes + bytes(payload)
+        write_binary_atomic(args.out, body)
+        certificate = {
+            "schema": "wubu.bitball.certificate",
+            "bundle": os.path.basename(args.out),
+            "source_sha256": info["sha256"],
+            "bundle_sha256": hashlib.sha256(body).hexdigest(),
+            "n_tensors": len(manifest_tensors),
+            "total_elems": total_elems,
+            "tensor_manifest_sha256": manifest["tensor_manifest_sha256"],
+            "signature": manifest["signature"],
+            "tensors": detailed,
+        }
+        if args.certificate:
+            atomic_write_json(args.certificate, certificate)
+        result = {
+            "ok": True,
+            "bundle": args.out,
+            "n_tensors": len(manifest_tensors),
+            "total_elems": total_elems,
+            "encoding": BITBALL_ENCODING_NAMES[encoding],
+            "bundle_bytes": len(body),
+            "tensor_manifest_sha256": manifest["tensor_manifest_sha256"],
+            "signature": manifest["signature"],
+        }
+        if args.json:
+            print(canonical_json(result))
+        else:
+            print(
+                f"[ckpt_tool] exported {len(manifest_tensors)} tensors "
+                f"({total_elems} elems) -> {args.out} "
+                f"encoding={result['encoding']} bytes={len(body)}"
+            )
+        return 0
+    except CkptError as exc:
+        return _emit_structured_error(args, exc)
+
+
+def _emit_structured_error(args, exc: CkptError) -> int:
+    if getattr(args, "json", False):
+        print(canonical_json(error_payload(exc.code, exc.message)))
+    else:
+        sys.stderr.write(f"[ckpt_tool] {exc.code}: {exc.message}\n")
+    return exit_code_for(exc.code)
+
+
+def _read_bitball_bundle(path: str, sign_key: str) -> tuple:
+    if not os.path.isfile(path):
+        raise CkptError("E_NOT_FOUND", f"bundle not found: {path}")
+    with open(path, "rb") as handle:
+        raw = handle.read()
+    if len(raw) < BITBALL_HEADER_SIZE:
+        raise CkptError(
+            "E_TRUNCATED",
+            f"bundle too small ({len(raw)} < {BITBALL_HEADER_SIZE} bytes)",
+        )
+    magic, encoding, group_size, n_tensors, _reserved, manifest_len = (
+        struct.unpack_from(BITBALL_HEADER_FMT, raw, 0)
+    )
+    if magic != BITBALL_MAGIC:
+        raise CkptError("E_MAGIC", f"invalid bundle magic {magic!r}")
+    if encoding not in BITBALL_ENCODING_NAMES:
+        raise CkptError("E_UNSUPPORTED", f"unsupported bundle encoding {encoding}")
+    if manifest_len == 0 or BITBALL_HEADER_SIZE + manifest_len > len(raw):
+        raise CkptError("E_TRUNCATED", "bundle manifest length out of range")
+    manifest = bitball_read_manifest(
+        raw[BITBALL_HEADER_SIZE:BITBALL_HEADER_SIZE + manifest_len], sign_key
+    )
+    if manifest.get("n_tensors") != n_tensors:
+        raise CkptError("E_BUNDLE_MANIFEST", "bundle tensor count mismatch")
+    if manifest.get("encoding") != BITBALL_ENCODING_NAMES[encoding]:
+        raise CkptError("E_BUNDLE_MANIFEST", "bundle encoding mismatch")
+    payload = raw[BITBALL_HEADER_SIZE + manifest_len:]
+    layout = bitball_bundle_layout(payload, manifest)
+    for item in layout["slices"]:
+        if item["entry"]["encoding"] != encoding:
+            raise CkptError(
+                "E_BUNDLE_MANIFEST",
+                f"per-tensor encoding mismatch for {item['entry']['name']}",
+            )
+    return {
+        "raw": raw,
+        "manifest": manifest,
+        "layout": layout,
+        "encoding": encoding,
+        "group_size": group_size,
+        "payload": payload,
+    }
+
+
+def cmd_bitball_verify(args) -> int:
+    sign_key = args.sign_key or DEFAULT_SIGN_KEY
+    try:
+        bundle = _read_bitball_bundle(args.bundle, sign_key)
+        manifest = bundle["manifest"]
+        verified = []
+        for item in bundle["layout"]["slices"]:
+            entry = item["entry"]
+            trits, reconstructed = bitball_dequantize_trits(
+                item["packed"], item["scales"], entry["n_elems"],
+                entry["group_size"], entry["encoding"],
+            )
+            dequant_bytes = struct.pack(f"<{entry['n_elems']}d", *reconstructed)
+            if hashlib.sha256(dequant_bytes).hexdigest() != entry.get("dequant_sha256"):
+                raise CkptError(
+                    "E_TENSOR_MANIFEST",
+                    f"dequant sha256 mismatch for {entry['name']}",
+                )
+            if entry["encoding"] != bundle["encoding"]:
+                raise CkptError(
+                    "E_BUNDLE_MANIFEST",
+                    f"per-tensor encoding mismatch for {entry['name']}",
+                )
+            verified.append({
+                "name": entry["name"],
+                "n_elems": entry["n_elems"],
+                "n_groups": len(item["scales"]),
+                "packed_sha256": entry["packed_sha256"],
+                "dequant_sha256": entry["dequant_sha256"],
+            })
+        digest = tensor_manifest_digest([
+            {"name": item["name"], "sha256": item["packed_sha256"]}
+            for item in verified
+        ])
+        if digest != manifest.get("tensor_manifest_sha256"):
+            raise CkptError("E_BUNDLE_MANIFEST", "tensor manifest digest mismatch")
+        result = {
+            "ok": True,
+            "bundle": args.bundle,
+            "n_tensors": len(verified),
+            "encoding": manifest["encoding"],
+            "bundle_sha256": hashlib.sha256(bundle["raw"]).hexdigest(),
+            "tensor_manifest_sha256": digest,
+            "signature": manifest["signature"],
+        }
+        if args.json:
+            print(canonical_json(result))
+        else:
+            print(
+                f"[ckpt_tool] bundle VERIFIED: {args.bundle} "
+                f"tensors={len(verified)} encoding={manifest['encoding']}"
+            )
+        return 0
+    except CkptError as exc:
+        return _emit_structured_error(args, exc)
+
+
+def cmd_bitball_import(args) -> int:
+    sign_key = args.sign_key or DEFAULT_SIGN_KEY
+    try:
+        bundle = _read_bitball_bundle(args.bundle, sign_key)
+        manifest = bundle["manifest"]
+        reference = None
+        if args.against:
+            reference = parse_wubu_checkpoint(args.against, load_tensor_data=True)
+            if not reference["healthy"]:
+                raise CkptError(
+                    "E_INTEGRITY", "reference checkpoint is unhealthy"
+                )
+        reference_tensors = (
+            {t["name"]: t for t in reference["tensors"]}
+            if reference is not None else {}
+        )
+        reports = []
+        total_elems = 0
+        max_relative = 0.0
+        for item in bundle["layout"]["slices"]:
+            entry = item["entry"]
+            trits, reconstructed = bitball_dequantize_trits(
+                item["packed"], item["scales"], entry["n_elems"],
+                entry["group_size"], entry["encoding"],
+            )
+            repacked = bitball_pack_trits(trits, entry["encoding"])
+            if repacked != item["packed"]:
+                raise CkptError(
+                    "E_ROUNDTRIP",
+                    f"{entry['name']} fails pack/unpack conversion equivalence",
+                )
+            dequant_bytes = struct.pack(f"<{entry['n_elems']}d", *reconstructed)
+            if hashlib.sha256(dequant_bytes).hexdigest() != entry.get("dequant_sha256"):
+                raise CkptError(
+                    "E_TENSOR_MANIFEST",
+                    f"dequant sha256 mismatch for {entry['name']}",
+                )
+            relative = entry.get("relative_error", 0.0)
+            if args.against:
+                if entry["name"] not in reference_tensors:
+                    raise CkptError(
+                        "E_TENSOR_MANIFEST",
+                        f"reference missing tensor {entry['name']}",
+                    )
+                ref_tensor = reference_tensors[entry["name"]]
+                if ref_tensor["n_elems"] != entry["n_elems"]:
+                    raise CkptError(
+                        "E_TENSOR_MANIFEST",
+                        f"reference shape mismatch for {entry['name']}",
+                    )
+                if ref_tensor["sha256"] != entry.get("original_sha256"):
+                    raise CkptError(
+                        "E_TENSOR_MANIFEST",
+                        f"reference tensor sha256 mismatch for {entry['name']}",
+                    )
+                original = reference["_arrays"][entry["name"]]
+                relative, max_abs = bitball_relative_error(original, reconstructed)
+                if args.max_relative_error is not None and relative > args.max_relative_error:
+                    raise CkptError(
+                        "E_ROUNDTRIP",
+                        f"{entry['name']} relative error {relative:.6g} exceeds "
+                        f"{args.max_relative_error:.6g}",
+                    )
+            total_elems += entry["n_elems"]
+            if relative > max_relative:
+                max_relative = relative
+            reports.append({
+                "name": entry["name"],
+                "n_elems": entry["n_elems"],
+                "group_size": entry["group_size"],
+                "relative_error": relative,
+                "packed_sha256": entry["packed_sha256"],
+                "dequant_sha256": entry["dequant_sha256"],
+            })
+        result = {
+            "ok": True,
+            "bundle": args.bundle,
+            "n_tensors": len(reports),
+            "total_elems": total_elems,
+            "max_relative_error": max_relative,
+            "roundtrip_equivalence": True,
+            "tensors": reports,
+        }
+        if args.out:
+            atomic_write_json(args.out, result)
+        if args.json:
+            print(canonical_json(result))
+        else:
+            print(
+                f"[ckpt_tool] imported {len(reports)} tensors "
+                f"({total_elems} elems) roundtrip=OK "
+                f"max_relative_error={max_relative:.3g}"
+            )
+        return 0
+    except CkptError as exc:
+        return _emit_structured_error(args, exc)
+
+
 
 # Wave 6C Modularity Helpers (W2500-2003, 2004, 2031, 2032, 2039)
 VALID_TENSOR_PREFIXES = ("tok.", "layer.", "head.", "mod.", "opt.", "plato.", "omni.", "emb.", "ln_f.")
@@ -556,6 +1718,52 @@ def format_tensor_shape_kv(name: str, shape: list[int]) -> str:
     return f"tensor.{name}.shape=[{','.join(str(int(x)) for x in shape)}]"
 
 
+def bitball_boundary_self_check(max_length: int = 1000) -> int:
+    """Deterministic boundary + fuzz sweep for BitBall pack/quantize paths."""
+    cases = 0
+    for encoding in (BITBALL_ENCODING_TWO_BIT, BITBALL_ENCODING_BASE3):
+        for length in range(1, max_length + 1):
+            trits = [((index * 7 + length) % 3) - 1 for index in range(length)]
+            packed = bitball_pack_trits(trits, encoding)
+            assert len(packed) == bitball_packed_bytes(encoding, length)
+            decoded = bitball_unpack_trits(packed, length, encoding)
+            assert decoded == trits
+            group_size = length if length < 3 else max(1, length // 3)
+            values = [
+                ((((index * 37 + length * 11) % 101) - 50) / 51.0)
+                for index in range(length)
+            ]
+            quantized = bitball_quantize_values(
+                values, encoding, group_size, 0.7, 1.0, 1e-6, 1e6
+            )
+            unpacked, reconstructed = bitball_dequantize_trits(
+                quantized["packed"], quantized["scales"], length,
+                group_size, encoding,
+            )
+            assert unpacked == quantized["trits"]
+            assert len(reconstructed) == length
+            cases += 1
+    # Deterministic structured error paths.
+    try:
+        bitball_quantize_values([], BITBALL_ENCODING_BASE3, 1, 0.7, 1.0, 1e-6, 1e6)
+        raise AssertionError("empty tensor must reject")
+    except CkptError as exc:
+        assert exc.code == "E_EMPTY"
+    try:
+        bitball_quantize_values([0.5], BITBALL_ENCODING_BASE3, 0, 0.7, 1.0, 1e-6, 1e6)
+        raise AssertionError("zero group size must reject")
+    except CkptError as exc:
+        assert exc.code == "E_SCHEMA"
+    try:
+        bitball_quantize_values(
+            [0.1, float("nan")], BITBALL_ENCODING_BASE3, 1, 0.7, 1.0, 1e-6, 1e6
+        )
+        raise AssertionError("non-finite values must reject")
+    except CkptError as exc:
+        assert exc.code == "E_NONFINITE"
+    return cases
+
+
 def run_ckpt_self_test() -> int:
     assert align_up_64(0) == 0 and align_up_64(1) == 64 and align_up_64(64) == 64 and align_up_64(65) == 128
     assert is_valid_tensor_prefix("layer.0.w_in") and is_valid_tensor_prefix("mod.vision_zephyr.stem")
@@ -564,7 +1772,12 @@ def run_ckpt_self_test() -> int:
     assert not is_canonical_tensor_order(["tok.emb", "head.lm_w"])
     assert format_tensor_shape_kv("layer.0.w_in", [64, 64]) == "tensor.layer.0.w_in.shape=[64,64]"
     assert DTYPE_TAGS[0] == "f32" and DTYPE_TAGS[1] == "f16"
-    print(json.dumps({"self_test": "PASS", "wave6c_ckpt_modularity": True}, sort_keys=True))
+    boundary_cases = bitball_boundary_self_check()
+    print(json.dumps({
+        "self_test": "PASS",
+        "wave6c_ckpt_modularity": True,
+        "bitball_boundary_cases": boundary_cases,
+    }, sort_keys=True))
     return 0
 
 
@@ -828,6 +2041,9 @@ def main(argv=None) -> int:
     p_ver = sub.add_parser("verify", help="Verify checksum, payload guards, and zero NaN/Inf tensors")
     p_ver.add_argument("checkpoint")
     p_ver.add_argument("--json", action="store_true")
+    p_ver.add_argument("--certificate", default=None, help="Write a canonical signed JSON certificate")
+    p_ver.add_argument("--verify-certificate", default=None, help="Verify an existing certificate")
+    p_ver.add_argument("--sign-key", default=None, help="HMAC key used to sign/verify certificates")
     p_ver.set_defaults(func=cmd_verify)
 
     p_dif = sub.add_parser("diff", help="Diff KV metadata and tensor L2 deltas across two checkpoints")
@@ -840,6 +2056,7 @@ def main(argv=None) -> int:
     p_man.add_argument("checkpoint")
     p_man.add_argument("--write", default=None)
     p_man.add_argument("--verify", default=None)
+    p_man.add_argument("--sign-key", default=None, help="HMAC key used to sign/verify manifests")
     p_man.set_defaults(func=cmd_manifest)
 
     p_ov = sub.add_parser("overlap", help="Detect train/val data overlap via n-gram hash intersection")
@@ -859,6 +2076,40 @@ def main(argv=None) -> int:
     p_pr.add_argument("--dry-run", action="store_true")
     p_pr.add_argument("--json", action="store_true")
     p_pr.set_defaults(func=cmd_prune)
+
+    p_be = sub.add_parser("bitball-export", help="Export a quantized BitBall edge bundle with signed manifest")
+    p_be.add_argument("checkpoint")
+    p_be.add_argument("--out", required=True)
+    p_be.add_argument("--encoding", default="base3")
+    p_be.add_argument("--group-size", type=int, default=0,
+                      help="Group width (0 = one group spanning the tensor)")
+    p_be.add_argument("--threshold-ratio", type=float, default=0.7)
+    p_be.add_argument("--weight-clip", type=float, default=0.0,
+                      help="Shadow clip bound (0 = derive from tensor absmax)")
+    p_be.add_argument("--scale-min", type=float, default=1e-6)
+    p_be.add_argument("--scale-max", type=float, default=1e6)
+    p_be.add_argument("--certificate", default=None)
+    p_be.add_argument("--sign-key", default=None)
+    p_be.add_argument("--max-tensors", type=int, default=DEFAULT_MAX_TENSORS)
+    p_be.add_argument("--max-elements", type=int, default=DEFAULT_MAX_ELEMENTS)
+    p_be.add_argument("--max-relative-error", type=float, default=None)
+    p_be.add_argument("--json", action="store_true")
+    p_be.set_defaults(func=cmd_bitball_export)
+
+    p_bi = sub.add_parser("bitball-import", help="Import a BitBall bundle and verify roundtrip equivalence")
+    p_bi.add_argument("bundle")
+    p_bi.add_argument("--out", default=None, help="Optional JSON roundtrip report path")
+    p_bi.add_argument("--against", default=None, help="Reference checkpoint for equivalence checks")
+    p_bi.add_argument("--max-relative-error", type=float, default=None)
+    p_bi.add_argument("--sign-key", default=None)
+    p_bi.add_argument("--json", action="store_true")
+    p_bi.set_defaults(func=cmd_bitball_import)
+
+    p_bv = sub.add_parser("bitball-verify", help="Verify BitBall bundle signature, hashes and manifest")
+    p_bv.add_argument("bundle")
+    p_bv.add_argument("--sign-key", default=None)
+    p_bv.add_argument("--json", action="store_true")
+    p_bv.set_defaults(func=cmd_bitball_verify)
 
     p_oi = sub.add_parser("omni-inspect", help="OMNI-110: Inspect a modality-tagged WUBUOMNI bundle")
     p_oi.add_argument("bundle")
@@ -899,9 +2150,24 @@ def main(argv=None) -> int:
         return 2
     try:
         return args.func(args)
-    except (ValueError, OSError, json.JSONDecodeError) as exc:
-        sys.stderr.write(f"[ckpt_tool] error: {exc}\n")
-        return 1
+    except CkptError as exc:
+        if getattr(args, "json", False):
+            print(canonical_json(error_payload(exc.code, exc.message)))
+        else:
+            sys.stderr.write(f"[ckpt_tool] {exc.code}: {exc.message}\n")
+        return exit_code_for(exc.code)
+    except OSError as exc:
+        if getattr(args, "json", False):
+            print(canonical_json(error_payload("E_IO", str(exc))))
+        else:
+            sys.stderr.write(f"[ckpt_tool] E_IO: {exc}\n")
+        return RC_IO
+    except (ValueError, json.JSONDecodeError) as exc:
+        if getattr(args, "json", False):
+            print(canonical_json(error_payload("E_SCHEMA", str(exc))))
+        else:
+            sys.stderr.write(f"[ckpt_tool] error: {exc}\n")
+        return RC_SCHEMA
 
 
 if __name__ == "__main__":
