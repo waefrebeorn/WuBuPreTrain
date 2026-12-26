@@ -1,20 +1,721 @@
 #!/usr/bin/env bash
-# Compile every public include/wubu_*.h together in one C11 translation unit.
-# Guards against cross-header enum collisions and macro clashes.
+# WuBu public-header isolation gate.
+#
+# Single source of truth for the header list and the safety/regression gate
+# list (the embedded manifest). For every public include/wubu_*.h we compile an
+# isolated translation unit (-std=c11 -Wall -Wextra -Werror) and also keep the
+# historical check that all headers compile together in one C11 TU.
+#
+# Modes:
+#   (default)            verify manifest, compile each header standalone + all together
+#   --manifest           print the canonical manifest JSON
+#   --verify-manifest    verify manifest matches include/ and the regression script
+#   --self-test          boundary / fuzz / malformed-fixture / differential self-test
+#   --json               emit a compact machine-readable result document
+#   --archive PATH       write a replayable run archive
+#   --replay PATH        re-run and compare against a previous archive
+#
+# Exit codes are deterministic: 0 ok, 10 header-manifest drift, 11 gate-manifest
+# drift, 12 standalone header compile failure, 13 combined TU failure,
+# 14 malformed input / self-test failure, 15 artifact budget exceeded,
+# 16 invalid config.
 set -euo pipefail
+
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+export WUBU_REPO_ROOT="$ROOT_DIR"
 cd "$ROOT_DIR"
 
-TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
-TU="$TMP/all_headers.c"
-{
-  echo '/* generated: all public WuBu headers in one TU */'
-  for h in include/wubu_*.h; do
-    echo "#include \"$(basename "$h")\""
-  done
-  echo 'int main(void) { return 0; }'
-} > "$TU"
+exec python3 - "$@" <<'WUBU_HEADER_GATE_PY'
+import argparse
+import concurrent.futures
+import hashlib
+import json
+import math
+import os
+import platform
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
 
-${CC:-gcc} -std=c11 -Wall -Wextra -Werror -Iinclude -fsyntax-only "$TU"
-echo "[PASS] all public wubu_*.h headers compile together in a single C11 TU"
+ROOT = Path(os.environ.get("WUBU_REPO_ROOT", os.getcwd())).resolve()
+INCLUDE_DIR = ROOT / "include"
+REGRESSION_SCRIPT = ROOT / "scripts" / "wubu_regression_eval.sh"
+
+MANIFEST_SCHEMA = "wubu-header-gate-manifest"
+RESULT_SCHEMA = "wubu-header-gate-result"
+ARCHIVE_SCHEMA = "wubu-header-gate-archive"
+
+EXIT_OK = 0
+EXIT_HEADER_MANIFEST_DRIFT = 10
+EXIT_GATE_MANIFEST_DRIFT = 11
+EXIT_HEADER_COMPILE_FAILED = 12
+EXIT_COMBINED_TU_FAILED = 13
+EXIT_MALFORMED_INPUT = 14
+EXIT_BUDGET_EXCEEDED = 15
+EXIT_INVALID_CONFIG = 16
+
+CC_FLAGS = ("-std=c11", "-Wall", "-Wextra", "-Werror")
+STDERR_TAIL_BYTES = 2048
+
+# One manifest feeds both the header isolation gate and scripts/safety_check.sh.
+MANIFEST = {
+    "schema": MANIFEST_SCHEMA,
+    "headers": [
+        "wubu_ball_attn.h",
+        "wubu_ball_moe.h",
+        "wubu_ball_ssm.h",
+        "wubu_ball_ttc.h",
+        "wubu_bench.h",
+        "wubu_bitball.h",
+        "wubu_byte_patch.h",
+        "wubu_curriculum.h",
+        "wubu_elastic_loop.h",
+        "wubu_flex_infer.h",
+        "wubu_flex_train.h",
+        "wubu_hive.h",
+        "wubu_hive_mesh.h",
+        "wubu_kernels.h",
+        "wubu_kvfs.h",
+        "wubu_kvfs_pager.h",
+        "wubu_model.h",
+        "wubu_omni.h",
+        "wubu_omni_reason.h",
+        "wubu_omni_systems.h",
+        "wubu_omni_unify.h",
+        "wubu_omni_world.h",
+        "wubu_opt.h",
+        "wubu_physics_scale.h",
+        "wubu_plato_absorb.h",
+        "wubu_plato_key.h",
+        "wubu_pretrain.h",
+        "wubu_register.h",
+        "wubu_riemann_opt.h",
+        "wubu_rlvr.h",
+        "wubu_space.h",
+        "wubu_tiling.h",
+        "wubu_wizard_shard.h",
+    ],
+    "regression_gates": [
+        "A1", "A2", "B", "C", "D", "E", "F1", "F2", "G", "H", "I", "J", "K",
+        "L", "M", "N", "N0", "O", "P", "Q", "R", "S", "T",
+    ],
+    "safety_gates": [
+        {"id": "S1", "kind": "script", "path": "scripts/check_all_headers.sh", "args": ["--json"], "env": {}},
+        {"id": "S2", "kind": "make", "target": "test", "env": {}},
+        {"id": "S3", "kind": "make", "target": "san", "env": {}},
+        {"id": "S4", "kind": "script", "path": "scripts/wubu_regression_eval.sh", "args": [], "env": {"STRICT_TIMELESS": "1"}},
+        {"id": "S5", "kind": "python", "path": "scripts/stream_parquet.py", "args": ["--self-test"], "env": {}},
+        {"id": "S6", "kind": "python", "path": "scripts/eval_scorecard.py", "args": ["--self-test"], "env": {}},
+        {"id": "S7", "kind": "python", "path": "scripts/wubu_ckpt_tool.py", "args": ["--self-test"], "env": {}},
+        {"id": "S8", "kind": "script", "path": "scripts/safety_check.sh", "args": ["--self-test"], "env": {}},
+    ],
+    "thresholds": {
+        "jobs": 4,
+        "compile_timeout_seconds": 60,
+        "artifact_budget_bytes": 50 * 1024 * 1024,
+        "fuzz_max_length": 1000,
+        "seed": 42,
+    },
+}
+
+CONFIG_RANGES = {
+    "jobs": (1, 1024),
+    "compile_timeout_seconds": (0.0, 3600.0),
+    "artifact_budget_bytes": (1024, 1 << 30),
+    "fuzz_max_length": (1, 100000),
+    "seed": (0, (1 << 32) - 1),
+}
+
+
+def canonical(obj):
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def sha256_text(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def emit_error(code, message, **details):
+    payload = {"schema": "wubu-gate-error", "ok": False, "error_code": code, "message": message}
+    payload.update(details)
+    sys.stderr.write(canonical(payload) + "\n")
+    raise SystemExit(code)
+
+
+def _reject_constant(token):
+    raise ValueError("non-finite JSON constant: %s" % token)
+
+
+def load_json_artifact(path):
+    """Return (obj, error_code, message); error_code is 0 on success."""
+    try:
+        raw = Path(path).read_text(encoding="utf-8")
+    except OSError as exc:
+        return None, EXIT_MALFORMED_INPUT, "cannot read artifact: %s" % exc
+    if not raw.strip():
+        return None, EXIT_MALFORMED_INPUT, "empty artifact"
+    try:
+        obj = json.loads(raw, parse_constant=_reject_constant)
+    except (ValueError, json.JSONDecodeError) as exc:
+        return None, EXIT_MALFORMED_INPUT, "corrupted JSON artifact: %s" % exc
+    if not isinstance(obj, dict):
+        return None, EXIT_MALFORMED_INPUT, "artifact root must be a JSON object"
+    return obj, 0, ""
+
+
+def _is_finite_number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return math.isfinite(float(value))
+
+
+def validate_result_document(doc):
+    """Validate a header-gate result document; return a list of problem strings."""
+    problems = []
+    required = (
+        "schema", "manifest_digest", "config_fingerprint", "headers_total",
+        "headers_ok", "failures", "combined_tu_ok", "cache_hits",
+        "duration_ms", "summary_digest",
+    )
+    for key in required:
+        if key not in doc:
+            problems.append("missing key: %s" % key)
+    if problems:
+        return problems
+    if doc["schema"] != RESULT_SCHEMA:
+        problems.append("unexpected schema: %r" % (doc["schema"],))
+    if not isinstance(doc["failures"], list):
+        problems.append("failures must be a list")
+    if not isinstance(doc["combined_tu_ok"], bool):
+        problems.append("combined_tu_ok must be a boolean")
+    if not _is_finite_number(doc["duration_ms"]) or float(doc["duration_ms"]) < 0.0:
+        problems.append("duration_ms must be a finite non-negative number")
+    for key in ("headers_total", "headers_ok", "cache_hits"):
+        if isinstance(doc[key], bool) or not isinstance(doc[key], int) or doc[key] < 0:
+            problems.append("%s must be a non-negative integer" % key)
+    return problems
+
+
+# ---------------------------------------------------------------------------
+# Config (manifest thresholds + env config file + CLI override), range-validated
+# ---------------------------------------------------------------------------
+
+def resolve_config(args):
+    cfg = dict(MANIFEST["thresholds"])
+
+    env_path = os.environ.get("WUBU_GATE_CONFIG", "").strip()
+    if env_path:
+        overrides, code, message = load_json_artifact(env_path)
+        if code:
+            emit_error(EXIT_INVALID_CONFIG, "WUBU_GATE_CONFIG: %s" % message)
+        for key, value in overrides.items():
+            if key not in CONFIG_RANGES:
+                emit_error(EXIT_INVALID_CONFIG, "unknown config key: %s" % key, key=key)
+            cfg[key] = value
+
+    if args.jobs is not None:
+        cfg["jobs"] = args.jobs
+    if args.timeout is not None:
+        cfg["compile_timeout_seconds"] = args.timeout
+    if args.budget_bytes is not None:
+        cfg["artifact_budget_bytes"] = args.budget_bytes
+    if args.fuzz_max is not None:
+        cfg["fuzz_max_length"] = args.fuzz_max
+    if args.seed is not None:
+        cfg["seed"] = args.seed
+
+    for key, (low, high) in CONFIG_RANGES.items():
+        value = cfg.get(key)
+        if key == "compile_timeout_seconds":
+            if not _is_finite_number(value) or not (low < float(value) <= high):
+                emit_error(EXIT_INVALID_CONFIG, "%s out of range (%s, %s]" % (key, low, high), key=key, value=str(value))
+            cfg[key] = float(value)
+        else:
+            if isinstance(value, bool) or not isinstance(value, int) or not (low <= value <= high):
+                emit_error(EXIT_INVALID_CONFIG, "%s out of range [%s, %s]" % (key, low, high), key=key, value=str(value))
+
+    cfg["fingerprint"] = sha256_text(canonical({
+        k: cfg[k] for k in sorted(CONFIG_RANGES) }))
+    return cfg
+
+
+# ---------------------------------------------------------------------------
+# Manifest verification (headers on disk + regression gate ids)
+# ---------------------------------------------------------------------------
+
+def detect_headers():
+    return sorted(p.name for p in INCLUDE_DIR.glob("wubu_*.h"))
+
+
+def detect_regression_gates():
+    text = REGRESSION_SCRIPT.read_text(encoding="utf-8")
+    seen = []
+    for match in re.finditer(r'gate_pass "Gate ([A-Z]+[0-9]*):', text):
+        gate = match.group(1)
+        if gate not in seen:
+            seen.append(gate)
+    return seen
+
+
+def verify_manifest():
+    problems = []
+    disk_headers = detect_headers()
+    manifest_headers = list(MANIFEST["headers"])
+    if disk_headers != manifest_headers:
+        missing = sorted(set(manifest_headers) - set(disk_headers))
+        extra = sorted(set(disk_headers) - set(manifest_headers))
+        problems.append({
+            "code": EXIT_HEADER_MANIFEST_DRIFT,
+            "message": "header list drifted from include/wubu_*.h",
+            "missing_from_disk": missing,
+            "missing_from_manifest": extra,
+        })
+
+    disk_gates = detect_regression_gates()
+    manifest_gates = list(MANIFEST["regression_gates"])
+    if sorted(disk_gates) != sorted(manifest_gates):
+        extra = sorted(set(disk_gates) - set(manifest_gates))
+        missing = sorted(set(manifest_gates) - set(disk_gates))
+        problems.append({
+            "code": EXIT_GATE_MANIFEST_DRIFT,
+            "message": "regression gate list drifted from scripts/wubu_regression_eval.sh",
+            "missing_from_manifest": extra,
+            "missing_from_disk": missing,
+        })
+
+    ids = [g.get("id") for g in MANIFEST["safety_gates"]]
+    if len(ids) != len(set(ids)) or not ids or any(not isinstance(i, str) or not i for i in ids):
+        problems.append({
+            "code": EXIT_MALFORMED_INPUT,
+            "message": "safety gate ids must be unique non-empty strings",
+        })
+    return problems
+
+
+# ---------------------------------------------------------------------------
+# Compilation
+# ---------------------------------------------------------------------------
+
+def toolchain_identity(cc):
+    try:
+        proc = subprocess.run([cc, "--version"], capture_output=True, text=True, timeout=10)
+        first = (proc.stdout or proc.stderr or "").strip().splitlines()
+        return first[0] if first else cc
+    except (OSError, subprocess.SubprocessError):
+        return cc
+
+
+def compile_source(source, include_dirs, timeout, cc):
+    fd, path = tempfile.mkstemp(suffix=".c")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(source)
+        cmd = [cc] + list(CC_FLAGS)
+        for inc in include_dirs:
+            cmd.append("-I%s" % inc)
+        cmd += ["-fsyntax-only", path]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "exit_code": 124, "stderr_tail": "timeout after %ss" % timeout}
+        except OSError as exc:
+            return {"ok": False, "exit_code": 127, "stderr_tail": str(exc)}
+        err = (proc.stderr or "")[-STDERR_TAIL_BYTES:]
+        return {"ok": proc.returncode == 0, "exit_code": proc.returncode, "stderr_tail": err}
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def _cache_dir(explicit):
+    if explicit:
+        return Path(explicit)
+    return Path(os.environ.get("TMPDIR", "/tmp")) / "wubu_header_gate_cache"
+
+
+def _header_cache_entry(cache_dir, key):
+    path = cache_dir / ("%s.json" % key)
+    try:
+        entry = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if entry.get("key") == key and entry.get("ok") is True:
+        return entry
+    return None
+
+
+def compile_standalone(header_name, include_dir, timeout, cc, cc_identity, cache_dir):
+    source_path = Path(include_dir) / header_name
+    try:
+        header_text = source_path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return {"header": header_name, "ok": False, "cached": False, "exit_code": 2,
+                "stderr_tail": "cannot read header: %s" % exc}
+    key = sha256_text(canonical({
+        "kind": "standalone", "header": header_name, "body": header_text,
+        "cc": cc_identity, "flags": list(CC_FLAGS),
+    }))
+    if cache_dir is not None:
+        hit = _header_cache_entry(cache_dir, key)
+        if hit is not None:
+            return {"header": header_name, "ok": True, "cached": True, "exit_code": 0, "stderr_tail": ""}
+
+    source = '#include "%s"\nint main(void) { return 0; }\n' % header_name
+    outcome = compile_source(source, [include_dir], timeout, cc)
+
+    if outcome["ok"] and cache_dir is not None:
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            tmp = cache_dir / ("%s.json.tmp.%d" % (key, os.getpid()))
+            tmp.write_text(canonical({"key": key, "ok": True}), encoding="utf-8")
+            os.replace(tmp, cache_dir / ("%s.json" % key))
+        except OSError:
+            pass
+
+    return {"header": header_name, "ok": outcome["ok"], "cached": False,
+            "exit_code": outcome["exit_code"], "stderr_tail": outcome["stderr_tail"]}
+
+
+def compile_all_standalone(headers, include_dir, cfg, cc, cc_identity, cache_dir):
+    results = []
+    jobs = max(1, min(int(cfg["jobs"]), len(headers) or 1))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+        futures = {
+            pool.submit(compile_standalone, name, include_dir, cfg["compile_timeout_seconds"],
+                        cc, cc_identity, cache_dir): name
+            for name in headers
+        }
+        for future in concurrent.futures.as_completed(futures):
+            results.append(future.result())
+    results.sort(key=lambda item: item["header"])
+    return results
+
+
+def compile_combined(headers, include_dir, cfg, cc):
+    lines = ["/* generated: all public WuBu headers in one TU */"]
+    lines += ['#include "%s"' % name for name in headers]
+    lines.append("int main(void) { return 0; }")
+    return compile_source("\n".join(lines) + "\n", [include_dir],
+                          cfg["compile_timeout_seconds"], cc)
+
+
+# ---------------------------------------------------------------------------
+# Result / archive handling
+# ---------------------------------------------------------------------------
+
+def build_summary(cfg, manifest_digest, results, combined, duration_ms):
+    deterministic = {
+        "schema": RESULT_SCHEMA,
+        "manifest_digest": manifest_digest,
+        "config_fingerprint": cfg["fingerprint"],
+        "headers": [{"header": r["header"], "ok": r["ok"]} for r in results],
+        "combined_tu_ok": combined["ok"],
+    }
+    summary = {
+        "schema": RESULT_SCHEMA,
+        "ok": all(r["ok"] for r in results) and combined["ok"],
+        "manifest_digest": manifest_digest,
+        "config_fingerprint": cfg["fingerprint"],
+        "headers_total": len(results),
+        "headers_ok": sum(1 for r in results if r["ok"]),
+        "failures": [r["header"] for r in results if not r["ok"]],
+        "combined_tu_ok": combined["ok"],
+        "cache_hits": sum(1 for r in results if r["cached"]),
+        "duration_ms": duration_ms,
+        "summary_digest": sha256_text(canonical(deterministic)),
+    }
+    summary["artifact_bytes"] = len(canonical(summary)) + len(canonical(results))
+    return summary
+
+
+def source_hash():
+    digest = hashlib.sha256()
+    paths = ["scripts/check_all_headers.sh"] + ["include/%s" % name for name in MANIFEST["headers"]]
+    for rel in paths:
+        digest.update(rel.encode("utf-8"))
+        digest.update(b"\x00")
+        path = ROOT / rel
+        if path.exists():
+            digest.update(path.read_bytes())
+        digest.update(b"\x00")
+    return digest.hexdigest()
+
+
+def build_archive(cfg, manifest_digest, results, combined, summary):
+    return {
+        "schema": ARCHIVE_SCHEMA,
+        "manifest_digest": manifest_digest,
+        "config_fingerprint": cfg["fingerprint"],
+        "config": {k: cfg[k] for k in sorted(CONFIG_RANGES)},
+        "seeds": [cfg["seed"]],
+        "source_hash": source_hash(),
+        "toolchain": {
+            "cc": toolchain_identity(os.environ.get("CC", "gcc")),
+            "python": platform.python_version(),
+        },
+        "results": [{"header": r["header"], "ok": r["ok"]} for r in results],
+        "combined_tu_ok": combined["ok"],
+        "summary_digest": summary["summary_digest"],
+    }
+
+
+def archive_bytes_ok(payload, cfg):
+    size = len(canonical(payload))
+    if size > cfg["artifact_budget_bytes"]:
+        emit_error(EXIT_BUDGET_EXCEEDED, "artifact exceeds budget",
+                   artifact_bytes=size, budget_bytes=cfg["artifact_budget_bytes"])
+    return size
+
+
+# ---------------------------------------------------------------------------
+# Self-test (boundary, fuzz, differential, malformed fixtures)
+# ---------------------------------------------------------------------------
+
+def plan_batches(items, width):
+    if width < 1:
+        raise ValueError("width must be >= 1")
+    return [list(items[i:i + width]) for i in range(0, len(items), width)]
+
+
+def plan_batches_reference(items, width):
+    out = []
+    cursor = 0
+    total = len(items)
+    while cursor < total:
+        end = min(cursor + width, total)
+        out.append(list(items[cursor:end]))
+        cursor = end
+    return out
+
+
+def trim_tail(payload, cap):
+    if cap <= 0:
+        return ""
+    return payload[-cap:]
+
+
+def pseudo_random_floats(seed, count):
+    state = (seed * 6364136223846793005 + 1442695040888963407) & ((1 << 64) - 1)
+    values = []
+    for _ in range(count):
+        state = (state * 6364136223846793005 + 1442695040888963407) & ((1 << 64) - 1)
+        values.append(((state >> 11) & ((1 << 53) - 1)) / float(1 << 53))
+    return values
+
+
+def run_self_test(cfg):
+    failures = []
+    fuzz_max = int(cfg["fuzz_max_length"])
+    names = ["wubu_synthetic_%d.h" % i for i in range(fuzz_max)]
+
+    # Planner boundary + deterministic fuzz over every length 0..fuzz_max.
+    for width in (1, 2, 3, 7, 16, 31):
+        for length in range(0, fuzz_max + 1):
+            got = plan_batches(names[:length], width)
+            ref = plan_batches_reference(names[:length], width)
+            flat = [item for batch in got for item in batch]
+            if got != ref or flat != names[:length]:
+                failures.append("planner mismatch at length=%d width=%d" % (length, width))
+                break
+
+    # Tail truncation fuzz: never exceeds the cap and always keeps the suffix.
+    for length in range(0, fuzz_max + 1):
+        payload = "x" * length
+        cap = length % 37
+        trimmed = trim_tail(payload, cap)
+        if len(trimmed) > cap or (cap and not trimmed.endswith(payload[-cap:])):
+            failures.append("tail trim mismatch at length=%d cap=%d" % (length, cap))
+            break
+
+    # Numeric differential oracle over multiple seeds (tolerance 1e-4).
+    for seed in range(0, 8):
+        values = pseudo_random_floats(seed, 257)
+        reference = math.fsum(values) / len(values)
+        candidate = sum(values) / len(values)
+        rel = abs(candidate - reference) / max(1e-12, abs(reference))
+        if not math.isfinite(rel) or rel > 1e-4:
+            failures.append("numeric differential exceeded tolerance at seed=%d rel=%r" % (seed, rel))
+
+    # Malformed fixtures must be rejected (no false passes).
+    malformed_fixtures = [
+        ("empty", ""),
+        ("truncated", '{"schema": "wubu-header-gate-result"'),
+        ("non_finite", '{"schema": "wubu-header-gate-result", "duration_ms": NaN}'),
+        ("not_object", "[1, 2, 3]"),
+        ("missing_keys", '{"schema": "wubu-header-gate-result"}'),
+    ]
+    with tempfile.TemporaryDirectory() as tmpdir:
+        for label, raw in malformed_fixtures:
+            path = Path(tmpdir) / ("bad_%s.json" % label)
+            path.write_text(raw, encoding="utf-8")
+            obj, code, _message = load_json_artifact(path)
+            if code == 0:
+                if label == "missing_keys":
+                    problems = validate_result_document(obj)
+                    if not problems:
+                        failures.append("malformed fixture accepted: %s" % label)
+                else:
+                    failures.append("malformed fixture accepted: %s" % label)
+
+        # Boundary compile shapes: empty, singleton, unaligned, non-multiple width.
+        inc = Path(tmpdir) / "inc"
+        inc.mkdir()
+        shapes = {
+            "empty.h": "",
+            "newline.h": "\n",
+            "unaligned_three.h": "/*x*/\n",
+            "unaligned_seven.h": "/*1234*/\n",
+            "non_multiple_width.h": "/* 17 bytes! */\n",
+            "singleton.h": "int wubu_synthetic_singleton_value;\n",
+        }
+        for name, body in shapes.items():
+            (inc / name).write_text(body, encoding="utf-8")
+        cc = os.environ.get("CC", "gcc")
+        cc_identity = toolchain_identity(cc)
+        compiled = compile_all_standalone(
+            sorted(shapes), inc, cfg, cc, cc_identity, cache_dir=None)
+        for item in compiled:
+            if not item["ok"]:
+                failures.append("boundary header failed to compile: %s" % item["header"])
+
+        broken = inc / "broken.h"
+        broken.write_text("/* unterminated comment\n", encoding="utf-8")
+        bad = compile_all_standalone(["broken.h"], inc, cfg, cc, cc_identity, cache_dir=None)[0]
+        if bad["ok"]:
+            failures.append("malformed header was accepted: broken.h")
+
+    if failures:
+        emit_error(EXIT_MALFORMED_INPUT, "check_all_headers self-test failed", failures=failures[:20])
+
+    print("[PASS] check_all_headers.sh self-test: planner fuzz 0..%d, tail fuzz, "
+          "numeric tolerance <= 1e-4, malformed fixtures rejected, boundary compile shapes ok" % fuzz_max)
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def build_parser():
+    parser = argparse.ArgumentParser(description="WuBu public-header isolation gate")
+    parser.add_argument("--manifest", action="store_true", help="print canonical manifest JSON")
+    parser.add_argument("--verify-manifest", action="store_true", help="verify manifest only")
+    parser.add_argument("--self-test", action="store_true", help="run boundary/fuzz/differential self-test")
+    parser.add_argument("--json", action="store_true", help="emit compact JSON result")
+    parser.add_argument("--jobs", type=int, default=None)
+    parser.add_argument("--timeout", type=float, default=None)
+    parser.add_argument("--budget-bytes", type=int, default=None)
+    parser.add_argument("--fuzz-max", type=int, default=None)
+    parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--cache-dir", default=None)
+    parser.add_argument("--no-cache", action="store_true")
+    parser.add_argument("--archive", default=None, help="write replayable archive JSON")
+    parser.add_argument("--replay", default=None, help="replay and compare against an archive JSON")
+    return parser
+
+
+def main(argv):
+    args = build_parser().parse_args(argv)
+
+    if args.manifest:
+        sys.stdout.write(canonical(MANIFEST) + "\n")
+        return EXIT_OK
+
+    cfg = resolve_config(args)
+
+    if args.self_test:
+        return run_self_test(cfg)
+
+    problems = verify_manifest()
+    if problems:
+        emit_error(problems[0]["code"], problems[0]["message"], problems=problems)
+
+    if args.verify_manifest:
+        payload = {
+            "schema": "wubu-header-manifest-verification",
+            "ok": True,
+            "manifest_digest": sha256_text(canonical(MANIFEST)),
+            "headers_total": len(MANIFEST["headers"]),
+            "regression_gates_total": len(MANIFEST["regression_gates"]),
+            "safety_gates_total": len(MANIFEST["safety_gates"]),
+        }
+        if args.json:
+            sys.stdout.write(canonical(payload) + "\n")
+        else:
+            print("[PASS] manifest verified: %d headers, %d regression gates, %d safety gates" % (
+                payload["headers_total"], payload["regression_gates_total"], payload["safety_gates_total"]))
+        return EXIT_OK
+
+    headers = list(MANIFEST["headers"])
+    manifest_digest = sha256_text(canonical(MANIFEST))
+    cc = os.environ.get("CC", "gcc")
+    cc_identity = toolchain_identity(cc)
+    cache_dir = None if args.no_cache or args.cache_dir == "" else _cache_dir(args.cache_dir)
+
+    started = time.monotonic()
+    results = compile_all_standalone(headers, INCLUDE_DIR, cfg, cc, cc_identity, cache_dir)
+    combined = compile_combined(headers, INCLUDE_DIR, cfg, cc)
+    duration_ms = int((time.monotonic() - started) * 1000)
+    summary = build_summary(cfg, manifest_digest, results, combined, duration_ms)
+
+    if args.replay:
+        archived, code, message = load_json_artifact(args.replay)
+        if code:
+            emit_error(code, "replay: %s" % message)
+        if archived.get("schema") != ARCHIVE_SCHEMA:
+            emit_error(EXIT_MALFORMED_INPUT, "replay: unexpected archive schema")
+        if archived.get("manifest_digest") != manifest_digest:
+            emit_error(EXIT_HEADER_MANIFEST_DRIFT, "replay: manifest digest differs from archive")
+        expected = {item["header"]: item["ok"] for item in archived.get("results", [])}
+        actual = {item["header"]: item["ok"] for item in results}
+        if expected != actual or archived.get("combined_tu_ok") != combined["ok"]:
+            emit_error(EXIT_HEADER_COMPILE_FAILED, "replay: results differ from archive",
+                       expected=expected, actual=actual)
+
+    if args.archive:
+        archive = build_archive(cfg, manifest_digest, results, combined, summary)
+        size = archive_bytes_ok(archive, cfg)
+        Path(args.archive).write_text(canonical(archive) + "\n", encoding="utf-8")
+        summary["archive_bytes"] = size
+
+    if summary["artifact_bytes"] > cfg["artifact_budget_bytes"]:
+        emit_error(EXIT_BUDGET_EXCEEDED, "result artifact exceeds budget",
+                   artifact_bytes=summary["artifact_bytes"],
+                   budget_bytes=cfg["artifact_budget_bytes"])
+
+    if summary["headers_ok"] != summary["headers_total"]:
+        if args.json:
+            sys.stdout.write(canonical(summary) + "\n")
+        else:
+            for item in results:
+                if not item["ok"]:
+                    sys.stderr.write("[FAIL] %s: %s\n" % (item["header"], item["stderr_tail"].strip()))
+        emit_error(EXIT_HEADER_COMPILE_FAILED, "standalone header compile failed",
+                   failures=summary["failures"])
+    if not combined["ok"]:
+        if args.json:
+            sys.stdout.write(canonical(summary) + "\n")
+        else:
+            sys.stderr.write("[FAIL] combined TU: %s\n" % combined["stderr_tail"].strip())
+        emit_error(EXIT_COMBINED_TU_FAILED, "combined header TU failed")
+
+    if args.json:
+        sys.stdout.write(canonical(summary) + "\n")
+    else:
+        print("[PASS] header manifest verified (%d headers, %d regression gates, %d safety gates)" % (
+            len(headers), len(MANIFEST["regression_gates"]), len(MANIFEST["safety_gates"])))
+        print("[PASS] all %d public wubu_*.h headers compile standalone (-std=c11 -Wall -Wextra -Werror, %d cached)" % (
+            len(headers), summary["cache_hits"]))
+        print("[PASS] all %d public wubu_*.h headers compile together in one C11 TU" % len(headers))
+        print("summary_sha256=%s" % summary["summary_digest"])
+    return EXIT_OK
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
+WUBU_HEADER_GATE_PY
