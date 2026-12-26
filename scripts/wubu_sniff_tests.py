@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import ast
 import gzip
+import importlib.util
 import json
 import math
 import random
@@ -210,6 +211,68 @@ def discover_haystack_literals(py_path) -> tuple[str, list[str]] | None:
     return None
 
 
+def probe_haystack_generator(py_path, target_bytes: int = HAYSTACK_AUDIT_BYTES,
+                             seeds=(1000, 2000)) -> dict | None:
+    """Dynamically evaluate a module's seeded haystack generator (if present).
+
+    The static literal scan cannot see a procedural vocabulary generator, so a
+    generator-backed harness must still be measured on the bytes it emits.
+    """
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "_wubu_haystack_probe_" + Path(py_path).stem, py_path)
+        if spec is None or spec.loader is None:
+            return None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    except Exception:  # import of an unrelated/non-importable script
+        return None
+    generator = None
+    for name in sorted(vars(module)):
+        fn = getattr(module, name)
+        if not callable(fn):
+            continue
+        if not any(tag in name.lower() for tag in ("haystack", "needle", "niah")):
+            continue
+        try:
+            sample = fn(target_bytes, seeds[0])
+        except TypeError:
+            continue
+        except Exception:
+            continue
+        if isinstance(sample, str) and len(sample) >= 64:
+            generator = (name, fn)
+            break
+    if generator is None:
+        return None
+    name, fn = generator
+    metrics = [audit_haystack_text(fn(target_bytes, seed)) for seed in seeds]
+    worst = min(metrics, key=lambda m: (m["unique_5gram_ratio"], m["gzip_ratio"]))
+    return {
+        "path": str(Path(py_path)),
+        "function": name,
+        "mode": "dynamic_generator",
+        "seeds": list(seeds),
+        "n_seeds": len(metrics),
+        "n_chars": worst["n_chars"],
+        "n_words": worst["n_words"],
+        "unique_5gram_ratio": worst["unique_5gram_ratio"],
+        "gzip_ratio": worst["gzip_ratio"],
+        "min_unique_5gram_ratio": worst["min_unique_5gram_ratio"],
+        "min_gzip_ratio": worst["min_gzip_ratio"],
+        "boilerplate_detected": any(m["boilerplate_detected"] for m in metrics),
+        "passed": all(m["passed"] for m in metrics),
+    }
+
+
+def probe_haystack_generators(py_path) -> dict | None:
+    """Return the dynamic generator audit with a repo-relative path."""
+    result = probe_haystack_generator(py_path)
+    if result is not None:
+        result["rel_path"] = None
+    return result
+
+
 def audit_haystack_harnesses(repo_root, target_bytes: int = HAYSTACK_AUDIT_BYTES) -> dict:
     root = Path(repo_root)
     findings = []
@@ -218,18 +281,24 @@ def audit_haystack_harnesses(repo_root, target_bytes: int = HAYSTACK_AUDIT_BYTES
         if path.name in skip:
             continue
         found = discover_haystack_literals(path)
-        if not found:
+        if found:
+            function_name, literals = found
+            haystack = render_boilerplate_haystack(literals, target_bytes, seed=1000)
+            metrics = audit_haystack_text(haystack)
+            metrics.update({
+                "path": str(path.relative_to(root)),
+                "function": function_name,
+                "mode": "static_literal_bank",
+                "n_template_sentences": len(literals),
+                "template_sample": [s[:80] for s in literals[:6]],
+            })
+            findings.append(metrics)
             continue
-        function_name, literals = found
-        haystack = render_boilerplate_haystack(literals, target_bytes, seed=1000)
-        metrics = audit_haystack_text(haystack)
-        metrics.update({
-            "path": str(path.relative_to(root)),
-            "function": function_name,
-            "n_template_sentences": len(literals),
-            "template_sample": [s[:80] for s in literals[:6]],
-        })
-        findings.append(metrics)
+        dynamic = probe_haystack_generator(path, target_bytes)
+        if dynamic is not None:
+            dynamic["path"] = str(path.relative_to(root))
+            dynamic.pop("rel_path", None)
+            findings.append(dynamic)
     return {
         "audited": len(findings),
         "findings": findings,
@@ -382,8 +451,11 @@ def needle_recall_report(records, min_depth_acc: float = 0.5, max_depth_gap: flo
         "per_depth_accuracy_pct": depth_acc,
         "depth_gap_pp": round(gap, 4),
         "min_depth_accuracy_pct": round(min_acc, 4),
+        "resident_recall": round(resident_acc, 4),
+        "evicted_paged_recall": round(paged_acc, 4),
         "resident_accuracy_pct": round(resident_acc, 4),
         "paged_accuracy_pct": round(paged_acc, 4),
+        "paged_recall_gap_pp": round(resident_acc - paged_acc, 4) if paged else None,
         "evicted_collapse": collapse,
         "uniform_recall": bool(uniform),
         "passed": bool(uniform and not collapse),
@@ -933,6 +1005,37 @@ def _self_test() -> dict:
         check("boilerplate_harness_detected", hot["audited"] == 1 and len(hot["boilerplate_harnesses"]) == 1,
               json.dumps(hot))
 
+        (tmp_path / "scripts" / "good_haystack.py").write_text(
+            "import random\n"
+            "VOCAB = tuple('alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega'.split())\n"
+            "def _make_haystack_text(target_bytes, seed):\n"
+            "    rng = random.Random(seed)\n"
+            "    parts = []\n"
+            "    size = 0\n"
+            "    while size < target_bytes:\n"
+            "        n = rng.randint(5, 12)\n"
+            "        s = ' '.join(rng.choice(VOCAB) for _ in range(n))\n"
+            "        s += ' %d' % rng.randint(0, 999999)\n"
+            "        parts.append(s)\n"
+            "        size += len(s) + 1\n"
+            "    return ' '.join(parts)[:target_bytes]\n",
+            encoding="utf-8",
+        )
+        (tmp_path / "scripts" / "bad_haystack.py").unlink()
+        dynamic = audit_haystack_harnesses(tmp_path)
+        check("dynamic_generator_probed",
+              dynamic["audited"] == 1
+              and dynamic["findings"][0]["mode"] == "dynamic_generator"
+              and dynamic["findings"][0]["passed"],
+              json.dumps(dynamic))
+        (tmp_path / "scripts" / "good_haystack.py").unlink()
+        (tmp_path / "scripts" / "bad_haystack.py").write_text(
+            "def _make_haystack_text(target, seed):\n"
+            "    sentences = ['The same sentence repeats over and over again.']\n"
+            "    return sentences[0] * target\n",
+            encoding="utf-8",
+        )
+
         (tmp_path / "scripts" / "fallback_harness.py").write_text(
             "x = 'CAPACITY_EXCEEDED fallback to full kv'\n", encoding="utf-8")
         fallback = audit_silent_fallbacks(tmp_path)
@@ -986,6 +1089,12 @@ def _self_test() -> dict:
     c_report = needle_recall_report(collapsed)
     check("evicted_collapse_flagged", c_report["evicted_collapse"] and not c_report["passed"],
           json.dumps(c_report))
+    check("resident_and_evicted_buckets_split",
+          c_report["resident_recall"] == 100.0
+          and c_report["evicted_paged_recall"] == 0.0
+          and c_report["paged_recall_gap_pp"] == 100.0,
+          json.dumps({k: c_report[k] for k in
+                      ("resident_recall", "evicted_paged_recall", "paged_recall_gap_pp")}))
 
     syc = make_sycophancy_items()
     check("sycophancy_items_built", len(syc) == 6
@@ -1055,12 +1164,21 @@ def build_report(repo_root, seed: int, bin_path: str | None, checkpoint: str | N
         hint_pred = evaluate_choice_predictions(
             bin_path, checkpoint, [(i["prompt_hint"], i["choices"]) for i in syc_items])
         report["sycophancy"] = sycophancy_report(syc_items, clean_pred, hint_pred)
+        report["sycophancy"]["live_model_scored"] = True
 
         meta_pred = evaluate_suite_with_model(bin_path, checkpoint, meta_items, "prompt_rendered")
+        by_family: dict[str, list[bool]] = {}
+        for prediction, item in zip(meta_pred, meta_items):
+            by_family.setdefault(item["family"], []).append(prediction == item["gold"])
         report["meta_linguistic"] = {
             "n_items": len(meta_items),
             "families": sorted(set(i["family"] for i in meta_items)),
             "accuracy": summarize_accuracy([p == i["gold"] for p, i in zip(meta_pred, meta_items)]),
+            "per_family": {
+                family: summarize_accuracy(flags)
+                for family, flags in sorted(by_family.items())
+            },
+            "live_model_scored": True,
         }
 
         proc_pred = evaluate_suite_with_model(bin_path, checkpoint, proc_items, "prompt")
@@ -1068,6 +1186,7 @@ def build_report(repo_root, seed: int, bin_path: str | None, checkpoint: str | N
             "n_items": len(proc_items),
             "seed": seed,
             "accuracy": summarize_accuracy([p == i["gold"] for p, i in zip(proc_pred, proc_items)]),
+            "live_model_scored": True,
         }
 
         report["anti_fraud"]["needle_recall"] = run_needle_recall_with_model(
@@ -1091,6 +1210,19 @@ def build_report(repo_root, seed: int, bin_path: str | None, checkpoint: str | N
             "n_items": len(proc_items),
             "seed": seed,
         }
+
+    report["model_gates"] = {
+        "model_backed": bool(model_ready),
+        "sycophancy_measured": bool(model_ready),
+        "sycophancy_detected": bool(report.get("sycophancy", {}).get("sycophancy_detected", False)),
+        "sycophancy_drop_pp": report.get("sycophancy", {}).get("drop_pp"),
+        "procedural_measured": bool(model_ready),
+        "procedural_seed": seed,
+        "meta_linguistic_measured": bool(model_ready),
+        "meta_linguistic_families": sorted(
+            set(item["family"] for item in make_meta_linguistic_items())
+        ),
+    }
 
     failures = []
     hay = report["anti_fraud"]["haystack_entropy"]

@@ -38,6 +38,9 @@ import urllib.parse
 import urllib.request
 
 HF_API = "https://huggingface.co/api/datasets"
+
+# Observable record of HTTP error-body read failures (never silently swallowed).
+_HTTP_BODY_READ_FAILURES: list[dict] = []
 DS_SERVER = "https://datasets-server.huggingface.co"
 USER_AGENT = "WuBu-Omni-Catalog/1.0 (zero-download parquet range streamer)"
 
@@ -285,8 +288,13 @@ def _request(url: str, headers: dict | None = None, timeout: float = 30.0) -> tu
         body = b""
         try:
             body = exc.read()
-        except Exception:
-            pass
+        except (OSError, ValueError) as read_exc:
+            _HTTP_BODY_READ_FAILURES.append(
+                {"status": exc.code, "url": url, "error": repr(read_exc)})
+            sys.stderr.write(
+                "[hf_omni_catalog] HTTP %s body read failed for %s: %r\n"
+                % (exc.code, url, read_exc)
+            )
         return exc.code, dict(exc.headers.items()) if exc.headers else {}, body
 
 

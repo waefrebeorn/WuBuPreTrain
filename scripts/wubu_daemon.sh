@@ -567,7 +567,45 @@ while true; do
     if [ "$SC_EVERY" -gt 0 ] && [ $((cycle % SC_EVERY)) -eq 0 ] && [ -f "$REPO_DIR/scripts/eval_scorecard.py" ]; then
       VAL_DOMAINS_ARG=""
       [ -s "$FW_VAL_FILE" ] && VAL_DOMAINS_ARG="--val-domains fineweb=$FW_VAL_FILE"
-      python3 "$REPO_DIR/scripts/eval_scorecard.py"         --checkpoint "$CKPT" --bin "$REPO_DIR/wubu_fast"         --n-samples "$SC_SAMPLES" --out "$SCORECARD_JSON"         --update-sitrep "$SITREP_JSON" --history-jsonl "$EVAL_HIST_JSONL"         --coherence-check $VAL_DOMAINS_ARG >>"$DAEMON_LOG" 2>&1 || true
+      scorecard_rc=0
+      python3 "$REPO_DIR/scripts/eval_scorecard.py"         --checkpoint "$CKPT" --bin "$REPO_DIR/wubu_fast"         --n-samples "$SC_SAMPLES" --out "$SCORECARD_JSON"         --update-sitrep "$SITREP_JSON" --history-jsonl "$EVAL_HIST_JSONL"         --coherence-check $VAL_DOMAINS_ARG >>"$DAEMON_LOG" 2>&1 || scorecard_rc=$?
+      if [ "$scorecard_rc" -ne 0 ]; then
+        echo "[daemon] eval_scorecard failed with exit status $scorecard_rc" >>"$DAEMON_LOG"
+        python3 - "$SITREP_JSON" "$scorecard_rc" <<'PYEOF'
+import json, sys, time
+path, rc = sys.argv[1], int(sys.argv[2])
+try:
+    with open(path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+except (OSError, json.JSONDecodeError):
+    data = {}
+data["last_scorecard_rc"] = rc
+data["last_scorecard_failed_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+try:
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2)
+except OSError as exc:
+    sys.stderr.write("[daemon] could not record scorecard rc: %s\n" % exc)
+PYEOF
+      else
+        python3 - "$SITREP_JSON" <<'PYEOF'
+import json, sys, time
+path = sys.argv[1]
+try:
+    with open(path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+except (OSError, json.JSONDecodeError):
+    sys.exit(0)
+if data.get("last_scorecard_rc") not in (None, 0):
+    data["last_scorecard_rc"] = 0
+    data["last_scorecard_ok_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    try:
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+    except OSError:
+        pass
+PYEOF
+      fi
     fi
 
     # Periodic real English sample logging (non-blocking smoke of live quality)
