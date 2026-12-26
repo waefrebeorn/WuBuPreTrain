@@ -9043,6 +9043,29 @@ uint64_t wubu_config_fingerprint(const WuBuConfig *cfg)
     return h;
 }
 
+static uint64_t wubu_config_fingerprint_pre_mla(const WuBuConfig *cfg)
+{
+    if (!cfg) return 0ULL;
+    uint64_t h = 14695981039346656037ULL;
+    h = fnv1a_update(h, &cfg->n_layers,       sizeof(cfg->n_layers));
+    h = fnv1a_update(h, &cfg->d_model,        sizeof(cfg->d_model));
+    h = fnv1a_update(h, &cfg->n_heads,        sizeof(cfg->n_heads));
+    h = fnv1a_update(h, &cfg->d_ff,           sizeof(cfg->d_ff));
+    h = fnv1a_update(h, &cfg->vocab_size,     sizeof(cfg->vocab_size));
+    h = fnv1a_update(h, &cfg->ctx_len,        sizeof(cfg->ctx_len));
+    h = fnv1a_update(h, &cfg->n_loops,        sizeof(cfg->n_loops));
+    h = fnv1a_update(h, &cfg->euclidean_mode, sizeof(cfg->euclidean_mode));
+    h = fnv1a_update(h, &cfg->attn_window,    sizeof(cfg->attn_window));
+    h = fnv1a_update(h, &cfg->delta_mem,      sizeof(cfg->delta_mem));
+    h = fnv1a_update(h, &cfg->delta_rank,     sizeof(cfg->delta_rank));
+    h = fnv1a_update(h, &cfg->mtp_steps,      sizeof(cfg->mtp_steps));
+    h = fnv1a_update(h, &cfg->mtp_tie_head,   sizeof(cfg->mtp_tie_head));
+    h = fnv1a_update(h, &cfg->mtp_seq,        sizeof(cfg->mtp_seq));
+    h = fnv1a_update(h, &cfg->ngram_buckets,  sizeof(cfg->ngram_buckets));
+    h = fnv1a_update(h, &cfg->patch_size,     sizeof(cfg->patch_size));
+    return h;
+}
+
 uint64_t wubu_config_fingerprint_legacy(const WuBuConfig *cfg)
 {
     if (!cfg) return 0ULL;
@@ -9660,11 +9683,15 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
     if (has_cfg_hash) {
         uint64_t actual_hash = wubu_config_fingerprint(&cfg);
         if (actual_hash != stored_cfg_hash) {
-            uint64_t legacy_hash = wubu_config_fingerprint_legacy(&cfg);
+            uint64_t legacy_hash  = wubu_config_fingerprint_legacy(&cfg);
+            uint64_t pre_mla_hash = wubu_config_fingerprint_pre_mla(&cfg);
             if (legacy_hash == stored_cfg_hash) {
                 /* Checkpoint predates the mtp_tie_head/mtp_seq/ngram_buckets fields
                  * joining the fingerprint. Accept it and keep the old tensor layout. */
                 if (!override_cfg && !has_ngram_buckets) cfg.ngram_buckets = 0u;
+            } else if (pre_mla_hash == stored_cfg_hash &&
+                       cfg.mla_rank == 0u && cfg.mla_rope_dim == 0u) {
+                /* Checkpoint predates MLA fields joining the fingerprint. */
             } else if (!override_cfg) {
                 fprintf(stderr, "[wubu_load] %s: config fingerprint mismatch (stored=%016llx actual=%016llx)\n",
                         path_label, (unsigned long long)stored_cfg_hash, (unsigned long long)actual_hash);

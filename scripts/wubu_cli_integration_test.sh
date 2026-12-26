@@ -451,7 +451,9 @@ PYEOF
 else
   cat "$TOOL_LOG" >&2
   fail "tool-exec exited non-zero"
-# 5. MLA compressed KV cache (--mla-rank): train + save + reload + live infer
+fi
+
+# 8. MLA compressed KV cache (--mla-rank): train + save + reload + live infer
 CKPT_MLA="$WORK/model_mla.wubu"
 MLATRAIN_LOG="$WORK/train_mla.log"
 if "$BIN" --train "$CORPUS" --val "$CORPUS" --scale tiny --steps 2 --batch 4 \
