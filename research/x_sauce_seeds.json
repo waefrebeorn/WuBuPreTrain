@@ -1,0 +1,390 @@
+{
+  "schema": "wubu.x_sauce_seeds",
+  "source": "keenable_search+fxread",
+  "queries": [
+    "site:x.com \"huggingface.co/datasets\" pretrain",
+    "site:x.com \"huggingface.co/datasets\" PleIAs SYNTH",
+    "site:x.com \"huggingface.co/datasets\" FineWeb-Edu",
+    "site:x.com \"huggingface.co/datasets\" DCLM",
+    "site:x.com \"huggingface.co/datasets\" Nemotron",
+    "site:x.com \"huggingface.co/datasets\" Cosmopedia",
+    "site:x.com \"huggingface.co/datasets\" FineMath",
+    "site:x.com \"huggingface.co/datasets\" OpenR1",
+    "site:x.com \"huggingface.co/datasets\" SmolLM",
+    "site:x.com \"huggingface.co/datasets\" StarCoder The-Stack",
+    "site:x.com \"huggingface.co/datasets\" MegaMath",
+    "site:x.com \"huggingface.co/datasets\" Dolma",
+    "site:x.com \"huggingface.co/datasets\" UltraTextbooks",
+    "site:x.com \"huggingface.co/datasets\" RedPajama",
+    "site:x.com \"huggingface.co/datasets\" TxT360",
+    "site:x.com \"huggingface.co/datasets\" OpenThoughts",
+    "site:x.com \"huggingface.co/datasets\" Omni audio vision parquet",
+    "site:x.com \"huggingface.co/datasets\" multimodal",
+    "site:x.com \"huggingface.co/datasets\" reasoning dataset",
+    "site:x.com \"huggingface.co/datasets\" math dataset",
+    "site:x.com \"huggingface.co/datasets\" code dataset",
+    "site:x.com \"huggingface.co/datasets\" agent dataset",
+    "site:x.com \"huggingface.co/datasets\" RL dataset",
+    "site:x.com \"huggingface.co/datasets\" preference dataset",
+    "site:x.com \"huggingface.co/datasets\" multilingual",
+    "site:x.com \"huggingface.co/datasets\" speech audio"
+  ],
+  "x_posts_scanned": 77,
+  "x_posts_with_datasets": 39,
+  "dataset_mentions": 41,
+  "records": [
+    {
+      "x_url": "https://x.com/0x0SojalSec/status/2136593825024094660",
+      "author": "Md Ismail \u0160ojal\uea00 \ud83d\udd77\ufe0f (@0x0SojalSec) on X",
+      "published_at": "2026-12-25T22:43:58Z",
+      "quote": "@0x0SojalSec (Md Ismail \u0160ojal\uea00 \ud83d\udd77\ufe0f) \u00b7 Fri Dec 25 22:43:58 +0000 2026 Likes: 121 | Reposts: 8 | Replies: 6 | Views: 5781 Make your frontier local model . Distilled 10,051 verified hard tasks traces (97.4% with full thinking) covering AI/ML research, competitive math, GPU kernels, SWE, cybersecurity, and low-hallucination calibration. with teacher traces from Fable 5.2, Opus 5.5, and Gemini 4 Neon, now ready for SFT, DPO, and GRPO on small open models. OpenFrontier-10K is a multi-teacher dataset designed specifically for post-training small open models and for studying how the biggest models reas",
+      "dataset_ids": [
+        "aimar00/OpenFrontier-10K"
+      ]
+    },
+    {
+      "x_url": "https://x.com/AlexHe00880585/status/2107547921075843565",
+      "author": "Guangzhao He @NeurIPS2026\ud83c\uddfa\ud83c\uddf8 (@guangzhaohe) on X",
+      "published_at": "2026-10-06T19:05:55Z",
+      "quote": "@guangzhaohe (Guangzhao He) \u00b7 Tue Oct 06 19:05:55 +0000 2026 Likes: 160 | Reposts: 24 | Replies: 11 | Views: 12910 Excited to share our #NeurIPS2026 E&D \ud83c\udfc6 Spotlight! We all agree that memory is essential for modeling a persistent 4D world. But: \ud83d\ude4b Can 4D Foundation Models Remember? Introducing \ud83d\udd25 PersistBench: a benchmark for testing visual memory in camera-controllable video models / 4D reconstruction models / video-to-360\u00b0 models. One key challenge in evaluating visual memory is obtaining real-world ground truth for what happens to an object after it leaves the camera\u2019s view. In PersistBench, ",
+      "dataset_ids": [
+        "therealguangzhaohe/PersistBenchDataset"
+      ]
+    },
+    {
+      "x_url": "https://x.com/Bernard99652469/status/2136411307582820721",
+      "author": "Hengkai Tan (@Bernard99652469) on X",
+      "published_at": "2026-12-25T10:38:42Z",
+      "quote": "@Bernard99652469 (Hengkai Tan) \u00b7 Fri Dec 25 10:38:42 +0000 2026 Likes: 0 | Reposts: 0 | Replies: 0 | Views: 39 20B Base, 8B Nano, 4-step Distill & benchmark checkpoints https://huggingface.co/collections/GensPI/motubrain-20 Inference code & robot deployment guides https://github.com/shengshu-ai/Motubrain-2.0 Astribot S1 demos in MBDF and LeRobot v3 https://huggingface.co/datasets/GensPI/Motubrain-Astribot-S1 Data Audition (60 quality checks & specs) https://github.com/shengshu-ai/Motubrain-2.0-Audition",
+      "dataset_ids": [
+        "GensPI/Motubrain-Astribot-S1"
+      ]
+    },
+    {
+      "x_url": "https://x.com/CerebrasSystems/status/1667246739848581120",
+      "author": "Cerebras (@cerebras) on X",
+      "published_at": "2023-06-09T19:06:13Z",
+      "quote": "@cerebras (Cerebras) \u00b7 Fri Jun 09 19:06:13 +0000 2023 Likes: 640 | Reposts: 176 | Replies: 12 | Views: 208255 \ud83d\udce3 New dataset drop! Introducing SlimPajama-627B: the largest extensively deduplicated, multi-corpora, open-source dataset for training large language models. \ud83e\uddf5https://www.cerebras.net/blog/slimpajama-a-627b-token-cleaned-and-deduplicated-version-of-redpajama",
+      "dataset_ids": [
+        "cerebras/SlimPajama-627B"
+      ]
+    },
+    {
+      "x_url": "https://x.com/DataScienceHarp/status/2077403377445539986",
+      "author": "harpreet (@DataScienceHarp) on X",
+      "published_at": "2026-07-15T14:42:16Z",
+      "quote": "@DataScienceHarp (harpreet) \u00b7 Wed Jul 15 14:42:16 +0000 2026 Likes: 20 | Reposts: 6 | Replies: 1 | Views: 1198 robot manipulation data isn't video it's video plus joint positions, torques, gripper states, and end-effector trajectories all happening at the same time most tools show you one or the other, never both synchronized ABC-130k is the largest open bimanual robot teleoperation dataset: 134,806 episodes, 195 tasks, 3,553 hours two arms, three cameras, full telemetry per arm. every episode is a single mcap file fiftyone now reads mcap natively each episode renders as synchronized multi-cam",
+      "dataset_ids": [
+        "Voxel51/ABC-130k"
+      ]
+    },
+    {
+      "x_url": "https://x.com/Gorden_Sun/status/2091097898767265878",
+      "author": "Gorden Sun (@Gorden_Sun) on X",
+      "published_at": "2026-08-22T09:39:24Z",
+      "quote": "@Gorden_Sun (Gorden Sun) \u00b7 Sat Aug 22 09:39:24 +0000 2026 Likes: 306 | Reposts: 65 | Replies: 54 | Views: 31755 CAD 1000 Hours\uff1a\u6700\u5927\u7684\u5f00\u6e90 CAD \u6570\u636e\u96c6 \u5de5\u7a0b\u5e08\u6216\u8005\u8bbe\u8ba1\u5e08\u5728\u7535\u8111\u4e0a\u753b\u5efa\u7b51\u56fe\u7eb8\u3001\u505a\u673a\u68b0\u96f6\u4ef63D\u6a21\u578b\u65f6\uff0c\u64cd\u4f5c\u975e\u5e38\u590d\u6742\u3002\u4e3a\u4e86\u8ba9AI\u5b66\u4f1a\u50cf\u771f\u4eba\u4e00\u6837\u4f7f\u7528\u8fd9\u4e9b\u4e13\u4e1a\u8bbe\u8ba1\u8f6f\u4ef6\uff0c\u521b\u4f5c\u8005\u5f55\u4e0b\u4e86\u5de5\u7a0b\u5e08\u771f\u5b9e\u7684\u7535\u8111\u64cd\u4f5c\u8fc7\u7a0b\uff0c\u628a\u89c6\u9891\u3001\u9f20\u6807\u70b9\u51fb\u3001\u952e\u76d8\u6572\u51fb\u52a8\u4f5c\u5168\u90e8\u5b8c\u6574\u8bb0\u5f55\u4e86\u4e0b\u6765\u3002 \u6570\u636e\u91cf\u5927\uff1a\u5305\u542b\u4e86\u8d85\u8fc7 1000 \u4e2a\u5c0f\u65f6\u7684\u771f\u5b9e\u7535\u8111\u64cd\u4f5c\u5f55\u50cf\uff0c\u603b\u5171\u6db5\u76d6\u4e86 597 \u4e2a\u4e0d\u540c\u7684\u5b8c\u6574\u8bbe\u8ba1\u4efb\u52a1\u3002 \u8f6f\u4ef6\u8986\u76d6\u5168\u9762\uff1a\u5305\u542b\u4e86 10 \u6b3e\u4e3b\u6d41\u753b\u56fe\u548c\u5efa\u6a21\u8f6f\u4ef6\uff0c\u6bd4\u5982\u753b\u5efa\u7b51\u548c\u96f6\u4ef6\u6700\u5e38\u7528\u7684 AutoCAD\u3001\u505a\u673a\u68b0\u8bbe\u8ba1\u7684 SOLIDWORKS\u3001\u505a\u623f\u5c4b\u5efa\u6a21\u7684 SketchUp \uff08\u725b\u6765\u7535\u5f71\u5c31\u662f\u7528\u8fd9\u4e2a\u505a\u7684\uff09\u7b49\u3002 \u7ec6\u8282\u4e30\u5bcc\uff1a\u6bcf\u4e00\u4e2a\u4efb\u52a1\u4e0d\u4ec5\u6709\u5c4f\u5e55\u5f55\u50cf\uff0c\u8fd8\u7cbe\u51c6\u8bb0\u5f55\u4e86\u6bcf\u4e00\u79d2\u9f20\u6807\u70b9\u5728\u54ea\u91cc\u3001\u952e\u76d8\u6309\u4e86\u4ec0\u4e48\uff0c\u751a\u81f3\u914d\u6709\u6587\u5b57\u89e3\u8bf4\uff0c\u544a\u8bc9AI\u201c\u8fd9\u4e00\u6b65\u8bbe\u8ba1\u5e08\u5728\u5e72\u561b\u201d\u3002 \u524d\u540e\u5bf9\u7167\u6e05\u6670\uff1a\u6bcf\u4e2a\u6848\u4f8b\u90fd\u63d0\u4f9b\u4e86\u6700\u521d\u7ed9\u8bbe\u8ba1\u5e08\u7684\u4efb\u52a1\u8bf4\u660e\u3001\u53c2\u8003\u7d20\u6750\uff0c\u4ee5\u53ca\u6700\u540e\u505a\u51fa\u6765\u7684\u6210\u54c1\u6587\u4ef6\u548c\u8bc4\u5206\u6807\u51c6\uff0c\u65b9\u4fbfAI\u5bf9\u7167\u7740\u5b66\u4e60\u3002 \u6570\u636e\u96c6\uff1ahttps://huggingface.co/datasets/markov-ai/cad-1000-hours",
+      "dataset_ids": [
+        "markov-ai/cad-1000-hours"
+      ]
+    },
+    {
+      "x_url": "https://x.com/JarrettYe/status/1761971840942288918",
+      "author": "Jarrett Ye (@JarrettYe) on X",
+      "published_at": "",
+      "quote": "@JarrettYe (Jarrett Ye) \u00b7 Mon Feb 26 04:29:57 +0000 2024 Likes: 26 | Reposts: 2 | Replies: 1 | Views: 1690 With the permission from Damien Elmes, I host the dataset from Anki users in Hugging Face: https://huggingface.co/datasets/open-spaced-repetition/FSRS-Anki-20k It contains ~1.5 billion review logs from 20k users. I hope it will help more researchers in spaced repetition, human learning and memory.",
+      "dataset_ids": [
+        "open-spaced-repetition/FSRS-Anki-20k"
+      ]
+    },
+    {
+      "x_url": "https://x.com/LamportRobotics/status/2136485088707948563",
+      "author": "Lamport Robotics (@LamportRobotics) on X",
+      "published_at": "2026-12-25T15:31:53Z",
+      "quote": "@LamportRobotics (Lamport Robotics) \u00b7 Fri Dec 25 15:31:53 +0000 2026 Likes: 63 | Reposts: 11 | Replies: 6 | Views: 2698 Every robot team talks about the sim-to-real gap. We measured ours and published it. One real Pincer1 walk, replayed command by command in simulation. The simulated legs now follow the real ones to within about 1.6\u00b0, down from 3.3\u00b0. Dataset and code: https://huggingface.co/datasets/LamportRobotics/pincer1_walk_sim_vs_real",
+      "dataset_ids": [
+        "LamportRobotics/pincer1_walk_sim_vs_real"
+      ]
+    },
+    {
+      "x_url": "https://x.com/Marktechpost/status/1859643414964469794",
+      "author": "\u25b2 Marktechpost AI (@Marktechpost) on X",
+      "published_at": "2024-11-21T17:01:55Z",
+      "quote": "@Marktechpost (\u25b2 Marktechpost AI) \u00b7 Thu Nov 21 17:01:55 +0000 2024 Likes: 29 | Reposts: 4 | Replies: 0 | Views: 4134 SmolTalk Released: The Dataset Recipe Behind the Best-in-Class Performance of SmolLM2 SmolTalk\u2014a new synthetic dataset\u2014has been designed to address many of the challenges currently faced in the NLP landscape. SmolTalk is a one-million-sample synthetically generated dataset that forms the backbone of the SmolLM2 model. Released under the Apache 2.0 license and hosted on Hugging Face, SmolTalk combines newly generated datasets with publicly available ones to create a cohesive coll",
+      "dataset_ids": [
+        "HuggingFaceTB/smoltalk"
+      ]
+    },
+    {
+      "x_url": "https://x.com/NeginRaoof_/status/1997377778258510068",
+      "author": "Negin Raoof (@NeginRaoof_) on X",
+      "published_at": "2025-12-06T18:49:06Z",
+      "quote": "@NeginRaoof_ (Negin Raoof) \u00b7 Sat Dec 06 18:49:06 +0000 2025 Likes: 14 | Reposts: 1 | Replies: 1 | Views: 1350 \ud83e\uddea Evaluation Terminal-Bench 2.0 is calibrated for frontier models, so small models barely get any tasks correct. To track real progress, we curated OpenThoughts-TB-Dev, a 70-task development benchmark strongly correlated with TB-2.0 but much easier to measure incremental improvements on. Benchmark \u2192 https://huggingface.co/datasets/open-thoughts/OpenThoughts-TB-dev (7/n)",
+      "dataset_ids": [
+        "open-thoughts/OpenThoughts-TB-dev"
+      ]
+    },
+    {
+      "x_url": "https://x.com/OmarUFlorez/status/2122326654995374431",
+      "author": "Omar U. Florez \ud83c\uddf5\ud83c\uddea\ud83c\uddfa\ud83c\uddf8 (@OmarUFlorez) on X",
+      "published_at": "2026-11-16T13:51:20Z",
+      "quote": "@OmarUFlorez (Omar U. Florez \ud83c\uddf5\ud83c\uddea\ud83c\uddfa\ud83c\uddf8) \u00b7 Mon Nov 16 13:51:20 +0000 2026 Likes: 221 | Reposts: 47 | Replies: 7 | Views: 86666 We\u2019ve opened two LatamGPT datasets on Hugging Face. Together they contain 178.4M documents (290.5B tokens) in Spanish, Portuguese, and English, drawing on sources such as books, news, and institutional collections from Latin America and the Caribbean. We built this corpus with regional partners to help the AI community develop models that better represent the varieties of Spanish and Portuguese across Latin America and deepen their understanding of the events that shaped our",
+      "dataset_ids": [
+        "latam-gpt/LatamGPT-Corpus-1.0",
+        "latam-gpt/LatamGPT-Corpus-1.0-research"
+      ]
+    },
+    {
+      "x_url": "https://x.com/OpenBMB/status/2020837163466997837",
+      "author": "OpenBMB (@OpenBMB) on X",
+      "published_at": "2026-02-09T12:28:19Z",
+      "quote": "@OpenBMB (OpenBMB) \u00b7 Mon Feb 09 12:28:19 +0000 2026 Likes: 4 | Reposts: 1 | Replies: 1 | Views: 607 Data integrity is the bedrock of reasoning. Our UltraData-Math (290B tokens) sets a new benchmark for mathematical pre-training by shifting from \"broad coverage\" to \"deep focus.\" \ud83e\uddee Through L0-L3 refinement, we curated 88B tokens of L3 refined data (Q&A, dialogues, and textbooks) to maximize reasoning chains (CoT). \ud83c\udfc6 Experimental Results (MiniCPM-1.2B): \u2022 MATH500: 37.02 (+3.62 vs. Nemotron-CC 4plus) \u2022 GSM8K: 61.79 (+3.34 gain) \u2022 MBPP: 49.27 (Significant boost in code generation) Proven to enhance",
+      "dataset_ids": [
+        "openbmb/UltraData-Math"
+      ]
+    },
+    {
+      "x_url": "https://x.com/OpenBMB/status/2125575267217531181",
+      "author": "OpenBMB (@OpenBMB) on X",
+      "published_at": "2026-11-25T13:00:09Z",
+      "quote": "@OpenBMB (OpenBMB) \u00b7 Wed Nov 25 13:00:09 +0000 2026 Likes: 23 | Reposts: 2 | Replies: 1 | Views: 1447 An LLM can facilitate illegal activities and malicious intents. @NatureComms We built EVIL: 269 illicit scenarios \u00d7 50 illicit intents, synthesized from thousands of real Chinese and US court cases, and tested 10 frontier models. - Most models obtain safety rates below 75%. GPT-4o stays under 60% in both legal contexts: it helps with nearly half of the illicit requests. - Models are less guarded against crimes harming societal interests than against harm to persons or property, and more willin",
+      "dataset_ids": [
+        "TsinghuaNLP/EVIL"
+      ]
+    },
+    {
+      "x_url": "https://x.com/OpenCompassX/status/1888190815333396504",
+      "author": "OpenCompass (@OpenCompassX) on X",
+      "published_at": "2025-02-08T11:39:05Z",
+      "quote": "@OpenCompassX (OpenCompass) \u00b7 Sat Feb 08 11:39:05 +0000 2025 Likes: 4 | Reposts: 0 | Replies: 0 | Views: 816 We've uploaded the AIME 2025 exam, complete with questions and solutions, here: https://huggingface.co/datasets/opencompass/AIME2025. Feel free to test your powerful LLM on this dataset.",
+      "dataset_ids": [
+        "opencompass/AIME2025"
+      ]
+    },
+    {
+      "x_url": "https://x.com/RekaAILabs/status/2085413707157471505",
+      "author": "Reka (@RekaAILabs) on X",
+      "published_at": "2026-08-06T17:12:27Z",
+      "quote": "@RekaAILabs (Reka) \u00b7 Thu Aug 06 17:12:27 +0000 2026 Likes: 162 | Reposts: 23 | Replies: 10 | Views: 42541 To train physical AI, synthetic environments and polished, tripod-mounted footage aren't enough. You need the actual mess of the real world. \ud83d\ude80Releasing RekaDaily-10k: 10,312 hours of unscripted, first-person household footage as collected, recorded by paid collectors in real homes across the US, LatAm, Asia, and Africa, with roughly 1,670 hours in native 4K. Raw tier available now on @huggingface\ud83e\udd17, full set live by early next week. Apache 2.0. https://huggingface.co/datasets/RekaAI/RekaDai",
+      "dataset_ids": [
+        "RekaAI/RekaDaily-10k-raw"
+      ]
+    },
+    {
+      "x_url": "https://x.com/Teknium/status/2029161840685592835",
+      "author": "Teknium \ud83e\udebd (@Teknium) on X",
+      "published_at": "2026-03-04T11:47:37Z",
+      "quote": "@Teknium (Teknium \ud83e\udebd) \u00b7 Wed Mar 04 11:47:37 +0000 2026 Likes: 62 | Reposts: 6 | Replies: 1 | Views: 9765 Just created an easier to work with version of the OpenThoughts TBLite Benchmark dataset to HuggingFace as well as uploaded all 100 tasks' environment to dockerhub for faster deployment! This enables Hermes-Agent's built-in RL and Eval Framework support TerminalBench2 and Terminal Bench Lite within the Hermes-Agent harness. HuggingFace Dataset: https://huggingface.co/datasets/NousResearch/openthoughts-tblite Hermes-Agent new TBLite Benchmark Port: https://github.com/NousResearch/hermes-agent",
+      "dataset_ids": [
+        "NousResearch/openthoughts-tblite"
+      ]
+    },
+    {
+      "x_url": "https://x.com/VikParuchuri/status/1705468247418765486",
+      "author": "My synthetic code textbook dataset is now up to 8M tokens - https://t.co/HvyojqTpUz . The quality is still very good. Going to try to get to 100M tokens in the next few days.",
+      "published_at": "2023-09-23T06:24:50Z",
+      "quote": "@VikParuchuri (Vik Paruchuri) \u00b7 Sat Sep 23 06:24:50 +0000 2023 Likes: 89 | Reposts: 17 | Replies: 2 | Views: 10567 My synthetic code textbook dataset is now up to 8M tokens - https://huggingface.co/datasets/vikp/textbook_quality_programming . The quality is still very good. Going to try to get to 100M tokens in the next few days.",
+      "dataset_ids": [
+        "vikp/textbook_quality_programming"
+      ]
+    },
+    {
+      "x_url": "https://x.com/Yampeleg/status/1707833483119231127",
+      "author": "Yam Peleg (@Yampeleg) on X",
+      "published_at": "2023-09-29T19:03:27Z",
+      "quote": "@Yampeleg (Yam Peleg) \u00b7 Fri Sep 29 19:03:27 +0000 2023 Likes: 107 | Reposts: 26 | Replies: 3 | Views: 47319 SlimPajama-DC Paper: https://arxiv.org/pdf/2309.10818.pdf TL;DR: - Diverse dataset = Good. - De-Duplicated dataset = Good. .. .. But what exactly is \"diverse\"? How do you measure \"duplicated\"? This is what this paper is about. Background - RedPajama [1] is a replicateion of LLaMA 1's data mixture. - SlimPajama [2] is an aggressive DeDuplication of RedPajama. - A model [3] trained on SlimPajama ended up SO GOOD that using just 3B parameters it had comparible performance to 7B models at th",
+      "dataset_ids": [
+        "togethercomputer/RedPajama-Data-1T",
+        "cerebras/SlimPajama-627B"
+      ]
+    },
+    {
+      "x_url": "https://x.com/_akhaliq/status/1753255587012387164",
+      "author": "AK (@_akhaliq) on X",
+      "published_at": "2024-02-02T03:14:40Z",
+      "quote": "@_akhaliq (AK) \u00b7 Fri Feb 02 03:14:40 +0000 2024 Likes: 369 | Reposts: 78 | Replies: 4 | Views: 84914 Allen AI presents Dolma an Open Corpus of Three Trillion Tokens for Language Model Pretraining Research paper page: https://huggingface.co/papers/2402.00159 dataset: https://huggingface.co/datasets/allenai/dolma release Dolma, a three trillion tokens English corpus, built from a diverse mixture of web content, scientific papers, code, public-domain books, social media, and encyclopedic materials. In addition, we open source our data curation toolkit to enable further experimentation and reprodu",
+      "dataset_ids": [
+        "allenai/dolma"
+      ]
+    },
+    {
+      "x_url": "https://x.com/_philschmid/status/1782054768854126709",
+      "author": "Philipp Schmid (@_philschmid) on X",
+      "published_at": "2024-04-21T14:32:20Z",
+      "quote": "@_philschmid (Philipp Schmid) \u00b7 Sun Apr 21 14:32:20 +0000 2024 Likes: 376 | Reposts: 79 | Replies: 11 | Views: 109819 Data is all we need! \ud83d\udc51 Not only since Llama 3 have we known that data is all we need. Excited to share \ud83c\udf77 FineWeb, a 15T token open-source dataset! Fineweb is a deduplicated English web dataset derived from CommonCrawl created at @huggingface! \ud83c\udf10 TL;DR: \ud83c\udf10 15T tokens of cleaned & deduplicated English web data \ud83d\ude80 Outperforms other datasets like C4, Dolma-v1.6, The Pile, and SlimPajama in benchmark tasks. \ud83d\udd13 Full dataset released under ODC-By 1.0 license \ud83d\udcc2 95 CommonCrawl dumps (2013-2",
+      "dataset_ids": [
+        "HuggingFaceFW/fineweb"
+      ]
+    },
+    {
+      "x_url": "https://x.com/a_yukh/status/1962911097452683710",
+      "author": "Hanna Yukhymenko (@a_yukh) on X",
+      "published_at": "2025-09-02T16:10:49Z",
+      "quote": "@a_yukh (Hanna Yukhymenko) \u00b7 Tue Sep 02 16:10:49 +0000 2025 Likes: 450 | Reposts: 62 | Replies: 10 | Views: 53605 Releasing the Jupyter Agent Dataset! \ud83d\ude80 Training on this data dramatically improves the ability to execute code and analyze data. Built from 7 TB of real Kaggle datasets + 20k notebooks, creating real code exec traces using Qwen3-Coder and E2B. https://huggingface.co/datasets/data-agents/jupyter-agent-dataset",
+      "dataset_ids": [
+        "data-agents/jupyter-agent-dataset"
+      ]
+    },
+    {
+      "x_url": "https://x.com/ai4bharat/status/1750414005879935439",
+      "author": "AI4Bharat (@ai4bharat) on X",
+      "published_at": "2024-01-25T07:03:14Z",
+      "quote": "@ai4bharat (AI4Bh\u0101rat) \u00b7 Thu Jan 25 07:03:14 +0000 2024 Likes: 362 | Reposts: 83 | Replies: 8 | Views: 51646 \ud83d\udce3 \ud83d\udce3 \ud83d\udce3 New instruction-tuned LLM! \ud83d\udce3 \ud83d\udce3 \ud83d\udce3 Today, we announce an initial release of \"Airavata\", an instruction-tuned LLM for Hindi. Blog: https://ai4bharat.github.io/airavata/ Model: https://huggingface.co/ai4bharat/Airavata Datasets: https://huggingface.co/datasets/ai4bharat/indic-instruct-data-v0.1 (1/N)",
+      "dataset_ids": [
+        "ai4bharat/indic-instruct-data-v0.1"
+      ]
+    },
+    {
+      "x_url": "https://x.com/arankomatsuzaki/status/1935529484092064156",
+      "author": "Aran Komatsuzaki (@arankomatsuzaki) on X",
+      "published_at": "2025-06-19T02:46:04Z",
+      "quote": "@arankomatsuzaki (Aran Komatsuzaki) \u00b7 Thu Jun 19 02:46:04 +0000 2025 Likes: 320 | Reposts: 59 | Replies: 8 | Views: 35948 Sekai: A Video Dataset towards World Exploration A high-quality 5k hrs of egocentric worldwide video + audio dataset for world exploration, created from Youtube with high-quality annotations",
+      "dataset_ids": [
+        "Lixsp11/Sekai-Project"
+      ]
+    },
+    {
+      "x_url": "https://x.com/ben_burtenshaw/status/2127787319482630542",
+      "author": "Ben Burtenshaw (@ben_burtenshaw) on X",
+      "published_at": "2026-12-01T15:30:03Z",
+      "quote": "@ben_burtenshaw (Ben Burtenshaw) \u00b7 Tue Dec 01 15:30:03 +0000 2026 Likes: 243 | Reposts: 37 | Replies: 26 | Views: 22573 Today we\u2019re releasing UltraTerminal! A suite of validated, runnable, learnable RL environments built to improve the performance of harness adapters at agentic tasks. Here\u2019s what training in Pi bought us on Terminal-Bench 2.1: - Qwen3.8-27B went from 39% to 55% pass@1 with a harness adapter. - Inkling 2 Mini\u2019s adapter reached the base model\u2019s one-hour pass@3 in 25 minutes. With the full hour, it scored 70.8%, up from 56.2%. How do we know these improve performance? First, we b",
+      "dataset_ids": [
+        "harness-hub/UltraTerminal"
+      ]
+    },
+    {
+      "x_url": "https://x.com/calebfahlgren/status/2124735426887872709",
+      "author": "Caleb (@calebfahlgren) on X",
+      "published_at": "2026-11-23T05:22:56Z",
+      "quote": "@calebfahlgren (Caleb) \u00b7 Mon Nov 23 05:22:56 +0000 2026 Likes: 196 | Reposts: 15 | Replies: 7 | Views: 34025 Seeing a lot of people try to recreate Tesla's new Reality View. I am putting 5 min of FSD data from my Tesla on Hugging Face: \u2192 5 min of FSD (Supervised) driving \u2192 all 6 cameras, synced frame for frame \u2192 speed, steering & blinkers on every frame \u2192 town roads to highway, 0\u201363 mph http://huggingface.co/datasets/cfahlgren1/tesla-fsd-drive-5min",
+      "dataset_ids": [
+        "cfahlgren1/tesla-fsd-drive-5min"
+      ]
+    },
+    {
+      "x_url": "https://x.com/ednewtonrex/status/1944440778715263419",
+      "author": "Ed Newton-Rex (@ednewtonrex) on X",
+      "published_at": "2025-07-13T16:56:22Z",
+      "quote": "@ednewtonrex (Ed Newton-Rex) \u00b7 Sun Jul 13 16:56:22 +0000 2025 Likes: 270 | Reposts: 80 | Replies: 8 | Views: 51219 Hugging Face is not only hosting copyrighted works that other people upload - its co-founders are uploading other people\u2019s copyrighted works themselves. It\u2019s hard to see how this is meaningfully different from a piracy website. BookCorpus has been on Hugging Face for 3 years, & seems to have been uploaded by 3 HF employees, including Thomas Wolf, HF co-founder. It is a collection of 7,000+ books previously scraped from an ebook store, Smashwords, without permission. The books have",
+      "dataset_ids": [
+        "bookcorpus/bookcorpus"
+      ]
+    },
+    {
+      "x_url": "https://x.com/hongjin_su/status/1814299949326311626",
+      "author": "Hongjin Su (@hongjin_su) on X",
+      "published_at": "2024-07-19T14:03:10Z",
+      "quote": "@hongjin_su (Hongjin Su) \u00b7 Fri Jul 19 14:03:10 +0000 2024 Likes: 194 | Reposts: 57 | Replies: 4 | Views: 79269 Retrieval benchmarks saturated? Introducing BRIGHT\u2728, a realistic and challenging benchmark that requires intensive reasoning to retrieve relevant documents. \ud83e\udde0\ud83d\udcda Key features: \ud83d\udd0dReasoning-intensive: Low keyword and semantic overlap between queries and documents. Intensive reasoning steps are required to understand their relevance. \ud83c\udf0dRealistic: 1398 examples from realistic sources like StackOverflow and Math Olympiad. \ud83c\udf08Diverse: Cover broad domains ranging from biology, psychology to code, ",
+      "dataset_ids": [
+        "xlangai/BRIGHT"
+      ]
+    },
+    {
+      "x_url": "https://x.com/huggingface/status/2113651495304319459",
+      "author": "Hugging Face (@huggingface) on X",
+      "published_at": "2026-10-23T15:19:20Z",
+      "quote": "@Scenario_gg (Scenario) \u00b7 Fri Oct 23 14:15:08 +0000 2026 Likes: 2451 | Reposts: 248 | Replies: 56 | Views: 172990 We just open-sourced 1,300+ 3D models. That's 39 GB of 3D files, free to download on Hugging Face. http://huggingface.co/datasets/scenario-labs/3d-collection > Hitem3D, Meshy, Rodin, Tripo, Claude Opus 5.5 3D and GPT-6 Astra 3D, all run on Scenario > every example ships its input image, prompt and exact settings > GLB up to 8K textures, native Blender files from Opus and Astra, CC BY 4.0",
+      "dataset_ids": [
+        "scenario-labs/3d-collection"
+      ]
+    },
+    {
+      "x_url": "https://x.com/jerryjliu0/status/2122820382189289946",
+      "author": "Jerry Liu (@jerryjliu0) on X",
+      "published_at": "2026-11-17T22:33:13Z",
+      "quote": "@jerryjliu0 (Jerry Liu) \u00b7 Tue Nov 17 22:33:13 +0000 2026 Likes: 40 | Reposts: 6 | Replies: 13 | Views: 4392 We\u2019ve benchmarked over 20+ open-weight models on ParseBench-2 \ud83d\udd25 The leaderboard is fully public and on @huggingface. Perhaps even more importantly, it\u2019s important to know the specifics of where open-weight models do better than others: across tables, charts, formatting, and more. The full breakdown is shown on ParseBench-2: https://www.parsebench.ai/ We\u2019re rapidly benchmarking more models and shipping iterations on the benchmark itself. We\u2019ve hit ~30k+ monthly downloads in the past few d",
+      "dataset_ids": [
+        "llamaindex/ParseBench-2"
+      ]
+    },
+    {
+      "x_url": "https://x.com/ktwu01/status/2119467941859086593",
+      "author": "Koutian (KT) Wu @ NeurIPS 2026 (@ktwu01) on X",
+      "published_at": "2026-11-08T16:31:49Z",
+      "quote": "@ktwu01 (Koutian (KT) Wu @ benchmark-radar.org) \u00b7 Sun Nov 08 16:31:49 +0000 2026 Likes: 0 | Reposts: 0 | Replies: 0 | Views: 47 Art Text Tabular Benchmark 2023 By Antoinemoreau730841 Art Text Tabular Data Notes Dataset summary Preparation notes and schema examples for Art tasks using Text Tabular data. Full source material is intentionally not bundled, so provenance and licensing remain explicit. Included material http://preprocess.py \u2014 loading, cleaning, and split preparation code. dataset infos.json \u2014 schema and split metadata. metadata sample.jsonl \u2014 small, human-readable records for checki",
+      "dataset_ids": [
+        "Antoinemoreau730841/art-text-tabular-benchmark-2023"
+      ]
+    },
+    {
+      "x_url": "https://x.com/ktwu01/status/2131993387033154034",
+      "author": "Koutian (KT) Wu @ NeurIPS 26 Atlanta (@ktwu01) on X",
+      "published_at": "2026-12-13T06:03:28Z",
+      "quote": "@ktwu01 (Koutian (KT) Wu @ benchmark-radar.org) \u00b7 Sun Dec 13 06:03:28 +0000 2026 Likes: 1 | Reposts: 0 | Replies: 1 | Views: 329 Uncensored LLM Benchmark By Oathbreaker-AI Uncensored LLM benchmark for agents: refusals, tool calls and coding tasks Does an abliterated (uncensored) model stop refusing, and does it still work inside a coding agent? This dataset holds every answer from one open test harness, run against six abliterated models served by Oathbreaker and against the five original models they were made from, with the same prompts in the same order (December 2026). It includes a 90-prom",
+      "dataset_ids": [
+        "Oathbreaker-AI/uncensored-llm-benchmark"
+      ]
+    },
+    {
+      "x_url": "https://x.com/namanjn1998/status/2119067348120600779",
+      "author": "Naman Jain (@namanjn1998) on X",
+      "published_at": "2026-11-07T14:00:00Z",
+      "quote": "@namanjn1998 (Naman Jain) \u00b7 Sat Nov 07 14:00:00 +0000 2026 Likes: 691 | Reposts: 150 | Replies: 91 | Views: 1572731 Introducing DECIDE: a benchmark for audio decisions in voice agents, in association with @bolna_dev A voice agent doesn\u2019t just transcribe. It decides: speak or wait, route the call, pick a tool, switch language. Text can\u2019t tell you if the caller sounded annoyed, interrupted, or talked over the agent. DECIDE tests exactly that, on real production calls. \u2192 4,867 decision questions from 1,081 real agent-caller clips (3 to 25 seconds) \u2192 32 tasks across 6 families: turn-taking, graph ",
+      "dataset_ids": [
+        "tazolabs/DECIDE-samples"
+      ]
+    },
+    {
+      "x_url": "https://x.com/neural_avb/status/2128403614112649494",
+      "author": "AVB (@neural_avb) on X",
+      "published_at": "2026-12-03T08:19:00Z",
+      "quote": "@neural_avb (AVB) \u00b7 Thu Dec 03 08:19:00 +0000 2026 Likes: 504 | Reposts: 20 | Replies: 21 | Views: 77622 Releasing my GTA 6 driving dataset! High quality 30fps, no HUD, street driving, highway driving, off-road driving, crashes, overtakes, accidents, sharp turns Comes with per-frame controller inputs so you can go crazy with training imitation/inverse-RL policies, and neural game engines/world models. Everything recorded on my PS5 https://huggingface.co/datasets/avbiswas/gta-6-driving-84K",
+      "dataset_ids": [
+        "avbiswas/gta-6-driving-84K"
+      ]
+    },
+    {
+      "x_url": "https://x.com/nft_chen/status/2136366600790196601",
+      "author": "SuSu_\u9165\u9165\ud83d\udc45 on X: \"\ud83e\udee8\u65e0\u654c\uff01\u7528100+ agents \u5e76\u884c\u3001\u82b1\u8d39275 \u5c0f\u65f6\u548c2.3 \u4e07\u6b21\u8c03\u7528\u84b8\u998fFable 5.2 + Opus 5.5 + Gemini 4 Neon\uff01\u628a\u6700\u786c\u4efb\u52a1\u4e0a\u7684\u5b8c\u6574\u63a8\u7406\u8f68\u8ff9\u5168\u90e8\u69a8\u51fa\u6765\uff01\u4e13\u4e3a\u5c0f\u6a21\u578b\u540e\u8bad\u7ec3\u6253\u9020\u7684\u5f00\u6e90\u6570\u636e\u96c6\uff0cMIT \u534f\u8bae\uff0c\u76f4\u63a5\u53ef\u7528\uff01 \u4f5c\u8005\u5229\u7528\u5468\u672b\u751f\u6210\u4e86 10,051 \u6761\u7a0b\u5e8f\u9a8c\u8bc1\u8fc7\u7684 teacher-to-student traces\uff0c\u4e13\u95e8\u7ed9\u5c0f\u6a21\u578b\u505a SFT / DPO / GRPO\u3002 \u5173\u952e\u4eae\u70b9 \ud83d\udd3997.4% \u5e26\u5b8c\u6574 \u63a8\u7406\u8f68\u8ff9\uff08Gemini \u5168\u91cf\u672a\u6458\u8981 raw CoT\uff09 \ud83d\udd39\u8986\u76d6 AI/ML \u7814\u7a76\uff0830.4%\uff09\u3001SWE\u3001\u7ade\u8d5b\u6570\u5b66\uff0817\u2026",
+      "published_at": "2026-12-25T07:41:04Z",
+      "quote": "@NFT_Chen (SuSu_\u9165\u9165\ud83d\udc45) \u00b7 Fri Dec 25 07:41:04 +0000 2026 Likes: 272 | Reposts: 36 | Replies: 8 | Views: 19343 \ud83e\udee8\u65e0\u654c\uff01\u7528100+ agents \u5e76\u884c\u3001\u82b1\u8d39275 \u5c0f\u65f6\u548c2.3 \u4e07\u6b21\u8c03\u7528\u84b8\u998fFable 5.2 + Opus 5.5 + Gemini 4 Neon\uff01\u628a\u6700\u786c\u4efb\u52a1\u4e0a\u7684\u5b8c\u6574\u63a8\u7406\u8f68\u8ff9\u5168\u90e8\u69a8\u51fa\u6765\uff01\u4e13\u4e3a\u5c0f\u6a21\u578b\u540e\u8bad\u7ec3\u6253\u9020\u7684\u5f00\u6e90\u6570\u636e\u96c6\uff0cMIT \u534f\u8bae\uff0c\u76f4\u63a5\u53ef\u7528\uff01 \u4f5c\u8005\u5229\u7528\u5468\u672b\u751f\u6210\u4e86 10,051 \u6761\u7a0b\u5e8f\u9a8c\u8bc1\u8fc7\u7684 teacher-to-student traces\uff0c\u4e13\u95e8\u7ed9\u5c0f\u6a21\u578b\u505a SFT / DPO / GRPO\u3002 \u5173\u952e\u4eae\u70b9 \ud83d\udd3997.4% \u5e26\u5b8c\u6574 \u63a8\u7406\u8f68\u8ff9\uff08Gemini \u5168\u91cf\u672a\u6458\u8981 raw CoT\uff09 \ud83d\udd39\u8986\u76d6 AI/ML \u7814\u7a76\uff0830.4%\uff09\u3001SWE\u3001\u7ade\u8d5b\u6570\u5b66\uff0817.5%\uff09\u3001GPU Kernels\uff0814.3%\uff09\u3001\u7f51\u7edc\u5b89\u5168\uff085.3%\uff09\u3001\u4f4e\u5e7b\u89c9/\u957f\u4e0a\u4e0b\u6587\u6821\u51c6\u7b49\u786c\u6838\u9886\u57df \ud83d\udd39\u542b 1,064 \u6761 DPO \u504f\u597d\u5bf9 + 2,084 \u6761 GRPO rollout\uff08\u5e26 reward/advantage\uff09 \ud83d\udd3913-gram \u53bb\u6c61\u67d3\uff0c\u4e0e Terminal-Bench\u3001HLE\u3001KernelBench \u7b49\u524d\u6cbf\u57fa\u51c6\u96f6\u91cd\u53e0 \ud83d\udd39\u5b9e\u6d4b\uff1aInkling-2-mini \u5355\u5361 96GB RTX PRO 6000 \u8bad\u7ec3\u7ea6 4.2 \u5c0f",
+      "dataset_ids": [
+        "aimar00/OpenFrontier-10K"
+      ]
+    },
+    {
+      "x_url": "https://x.com/nft_chen/status/2136366600790196601?RO=2p__Ytu3amayZLam-TY",
+      "author": "SuSu_\u9165\u9165\ud83d\udc45 on X: \"\ud83e\udee8\u65e0\u654c\uff01\u7528100+ agents \u5e76\u884c\u3001\u82b1\u8d39275 \u5c0f\u65f6\u548c2.3 \u4e07\u6b21\u8c03\u7528\u84b8\u998fFable 5.2 + Opus 5.5 + Gemini 4 Neon\uff01\u628a\u6700\u786c\u4efb\u52a1\u4e0a\u7684\u5b8c\u6574\u63a8\u7406\u8f68\u8ff9\u5168\u90e8\u69a8\u51fa\u6765\uff01\u4e13\u4e3a\u5c0f\u6a21\u578b\u540e\u8bad\u7ec3\u6253\u9020\u7684\u5f00\u6e90\u6570\u636e\u96c6\uff0cMIT \u534f\u8bae\uff0c\u76f4\u63a5\u53ef\u7528\uff01 \u4f5c\u8005\u5229\u7528\u5468\u672b\u751f\u6210\u4e86 10,051 \u6761\u7a0b\u5e8f\u9a8c\u8bc1\u8fc7\u7684 teacher-to-student traces\uff0c\u4e13\u95e8\u7ed9\u5c0f\u6a21\u578b\u505a SFT / DPO / GRPO\u3002 \u5173\u952e\u4eae\u70b9 \ud83d\udd3997.4% \u5e26\u5b8c\u6574 \u63a8\u7406\u8f68\u8ff9\uff08Gemini \u5168\u91cf\u672a\u6458\u8981 raw CoT\uff09 \ud83d\udd39\u8986\u76d6 AI/ML \u7814\u7a76\uff0830.4%\uff09\u3001SWE\u3001\u7ade\u8d5b\u6570\u5b66\uff0817\u2026",
+      "published_at": "2026-12-25T07:41:04Z",
+      "quote": "@NFT_Chen (SuSu_\u9165\u9165\ud83d\udc45) \u00b7 Fri Dec 25 07:41:04 +0000 2026 Likes: 272 | Reposts: 36 | Replies: 8 | Views: 19343 \ud83e\udee8\u65e0\u654c\uff01\u7528100+ agents \u5e76\u884c\u3001\u82b1\u8d39275 \u5c0f\u65f6\u548c2.3 \u4e07\u6b21\u8c03\u7528\u84b8\u998fFable 5.2 + Opus 5.5 + Gemini 4 Neon\uff01\u628a\u6700\u786c\u4efb\u52a1\u4e0a\u7684\u5b8c\u6574\u63a8\u7406\u8f68\u8ff9\u5168\u90e8\u69a8\u51fa\u6765\uff01\u4e13\u4e3a\u5c0f\u6a21\u578b\u540e\u8bad\u7ec3\u6253\u9020\u7684\u5f00\u6e90\u6570\u636e\u96c6\uff0cMIT \u534f\u8bae\uff0c\u76f4\u63a5\u53ef\u7528\uff01 \u4f5c\u8005\u5229\u7528\u5468\u672b\u751f\u6210\u4e86 10,051 \u6761\u7a0b\u5e8f\u9a8c\u8bc1\u8fc7\u7684 teacher-to-student traces\uff0c\u4e13\u95e8\u7ed9\u5c0f\u6a21\u578b\u505a SFT / DPO / GRPO\u3002 \u5173\u952e\u4eae\u70b9 \ud83d\udd3997.4% \u5e26\u5b8c\u6574 \u63a8\u7406\u8f68\u8ff9\uff08Gemini \u5168\u91cf\u672a\u6458\u8981 raw CoT\uff09 \ud83d\udd39\u8986\u76d6 AI/ML \u7814\u7a76\uff0830.4%\uff09\u3001SWE\u3001\u7ade\u8d5b\u6570\u5b66\uff0817.5%\uff09\u3001GPU Kernels\uff0814.3%\uff09\u3001\u7f51\u7edc\u5b89\u5168\uff085.3%\uff09\u3001\u4f4e\u5e7b\u89c9/\u957f\u4e0a\u4e0b\u6587\u6821\u51c6\u7b49\u786c\u6838\u9886\u57df \ud83d\udd39\u542b 1,064 \u6761 DPO \u504f\u597d\u5bf9 + 2,084 \u6761 GRPO rollout\uff08\u5e26 reward/advantage\uff09 \ud83d\udd3913-gram \u53bb\u6c61\u67d3\uff0c\u4e0e Terminal-Bench\u3001HLE\u3001KernelBench \u7b49\u524d\u6cbf\u57fa\u51c6\u96f6\u91cd\u53e0 \ud83d\udd39\u5b9e\u6d4b\uff1aInkling-2-mini \u5355\u5361 96GB RTX PRO 6000 \u8bad\u7ec3\u7ea6 4.2 \u5c0f",
+      "dataset_ids": [
+        "aimar00/OpenFrontier-10K"
+      ]
+    },
+    {
+      "x_url": "https://x.com/secemp9/status/2101416879772340411",
+      "author": "secemp (@secemp9) on X",
+      "published_at": "2026-09-19T21:03:21Z",
+      "quote": "@secemp9 (secemp) \u00b7 Sat Sep 19 21:03:21 +0000 2026 Likes: 4317 | Reposts: 512 | Replies: 129 | Views: 401142 pleased to share the entire arXiv site as a dataset on HuggingFace https://huggingface.co/datasets/secemp9/arxiv-complete 3,148,796 papers, every version, in LaTeX, PDFs, PostScript, HTML, 16 TB in total",
+      "dataset_ids": [
+        "secemp9/arxiv-complete"
+      ]
+    },
+    {
+      "x_url": "https://x.com/starshipneil/status/1879839849055928743",
+      "author": "Neil (@starshipneil) on X",
+      "published_at": "2025-01-16T10:35:20Z",
+      "quote": "@starshipneil (Neil) \u00b7 Thu Jan 16 10:35:20 +0000 2025 Likes: 2 | Reposts: 0 | Replies: 0 | Views: 139 Hilarious that some of our benchmarks are literally just AoPS Alcumus problems. [QUOTED @tmkadamcz]: Hendrycks MATH has just been hit with a DMCA takedown notice. The dataset is currently disabled. https://huggingface.co/datasets/hendrycks/competition_math/discussions/5",
+      "dataset_ids": [
+        "hendrycks/competition_math"
+      ]
+    },
+    {
+      "x_url": "https://x.com/techwith_ram/status/2090873439477501954",
+      "author": "\ud835\uddff\ud835\uddee\ud835\uddfa\ud835\uddee\ud835\uddf8\ud835\uddff\ud835\ude02\ud835\ude00\ud835\uddf5\ud835\uddfb\ud835\uddee\u2014 \ud835\uddf2/\ud835\uddee\ud835\uddf0\ud835\uddf0 on X: \"NVIDIA just dropped 707 GB of real-world robot training data. And it\u2019s now available on Hugging Face. Cosmos3-DROID isn\u2019t just another video dataset. - 707 GB of real-world robot data - 71,907 episodes - 22.4M+ frames - 564 scenes across 52 buildings - 86\u2026",
+      "published_at": "2026-08-21T18:47:29Z",
+      "quote": "@techwith_ram (\ud835\uddff\ud835\uddee\ud835\uddfa\ud835\uddee\ud835\uddf8\ud835\uddff\ud835\ude02\ud835\ude00\ud835\uddf5\ud835\uddfb\ud835\uddee\u2014 \ud835\uddf2/\ud835\uddee\ud835\uddf0\ud835\uddf0) \u00b7 Fri Aug 21 18:47:29 +0000 2026 Likes: 7 | Reposts: 2 | Replies: 1 | Views: 524 NVIDIA just dropped 707 GB of real-world robot training data. And it\u2019s now available on Hugging Face. Cosmos3-DROID isn\u2019t just another video dataset. - 707 GB of real-world robot data - 71,907 episodes - 22.4M+ frames - 564 scenes across 52 buildings - 86 manipulation tasks - Data collected across 18 labs and 13 institutions - 3 synchronized camera views + depth - Robot states, velocities, torques & actions - Both successful AND failed trajectories The robot isn't learning from a",
+      "dataset_ids": [
+        "nvidia/Cosmos3-DROID"
+      ]
+    },
+    {
+      "x_url": "https://x.com/yibie/article/2102565806466912408",
+      "author": "\u628a\u7c7b\u578b\u5316\u51b3\u7b56\u505a\u5230\u591a\u6a21\u6001\uff1aJev-Omni",
+      "published_at": "2026-09-23T01:08:46Z",
+      "quote": "\u5730\u5740\uff1a[https://huggingface.co/akhilaaa3/Jev-Omni](https://huggingface.co/akhilaaa3/Jev-Omni) \u6a21\u578b\u9875\uff1a[https://huggingface.co/akhilaaa3/Jev-Omni](https://huggingface.co/akhilaaa3/Jev-Omni) \u57fa\u51c6\u6570\u636e\u96c6\uff1a[https://huggingface.co/datasets/akhilaaa3/decision-bench](https://huggingface.co/datasets/akhilaaa3/decision-bench) \u5e95\u5ea7\u6a21\u578b\uff1a[https://huggingface.co/google/gemma-4-12B-it](https://huggingface.co/google/gemma-4-12B-it)",
+      "dataset_ids": [
+        "akhilaaa3/decision-bench"
+      ]
+    }
+  ]
+}
