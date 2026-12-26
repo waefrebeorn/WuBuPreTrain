@@ -1738,6 +1738,20 @@ extern int wubu_omni_fsq_occupancy(const WuBuOmniFSQCfg *cfg,
                                    uint32_t *occupied_out, uint32_t *dead_out,
                                    double *util_out);
 extern int wubu_omni_fsq_reseed(const WuBuOmniFSQCfg *cfg, uint64_t seed);
+extern int wubu_omni_build_stream_boundary_mask(const WuBuOmniToken *tokens,
+                                                size_t T, uint8_t *mask_out);
+extern void wubu_omni_patch_pos_embed(uint32_t y, uint32_t x, uint32_t grid_h,
+                                      uint32_t grid_w, uint32_t dim, float *out);
+extern void wubu_omni_tmrope_apply_modality(const WuBuOmniTMRoPECfg *cfg,
+                                            WuBuModalityId mod,
+                                            const WuBuOmniCoord *coord,
+                                            uint32_t head_dim,
+                                            const float *in, float *out);
+extern void wubu_omni_tmrope_backward_modality(const WuBuOmniTMRoPECfg *cfg,
+                                               WuBuModalityId mod,
+                                               const WuBuOmniCoord *coord,
+                                               uint32_t head_dim,
+                                               const float *d_out, float *d_in);
 extern int wubu_omni_ball_spin_backward_masked(const WuBuOmniBallSpinBlock *blk,
                                                const WuBuOmniBallSpinCache *cache,
                                                const WuBuOmniCoord *coords,
@@ -2373,6 +2387,294 @@ int wubu_omni_unify_smoke(const WuBuOmniUnifyCfg *cfg, WuBuOmniSmokeReport *out)
             if (!isfinite(dpred[i])) ok = false;
         if (wubu_zephyr_phase_loss_grad(&pcfg, pred, tgt, NULL, 0u, dpred) != 0.0)
             ok = false;
+        uf_smoke_add(out, ok);
+    }
+
+    /* 21. Dynamic aspect-ratio patchification, 2D positions, and stem oracle. */
+    {
+        const uint32_t H = 33u, W = 47u;
+        uint8_t *img = (uint8_t *)malloc((size_t)H * W * 3u);
+        bool ok = (img != NULL);
+        if (img) {
+            for (size_t i = 0u; i < (size_t)H * W * 3u; i++)
+                img[i] = (uint8_t)((i * 29u + 7u) & 0xFFu);
+            WuBuOmniPatchCfg pcfg;
+            wubu_omni_patch_default_cfg(&pcfg);
+            pcfg.patch_size = 8u;
+            pcfg.align_multiple = 8u;
+            pcfg.max_patches = 0u;
+            WuBuOmniStream st;
+            if (wubu_omni_stream_init(&st, 40u, 16384u) == 0) {
+                int np = wubu_omni_patchify_rgb(&pcfg, img, H, W,
+                                                WUBU_MOD_IMAGE, 0u, 0u, 0,
+                                                &st);
+                if (np != 24 || st.len != 24u) ok = false;
+                for (uint32_t i = 0u; i < st.len && ok; i++) {
+                    if (st.tokens[i].continuous_dim != 8u * 8u * 3u) ok = false;
+                    if (st.tokens[i].coord.y < 0 || st.tokens[i].coord.y >= 4 ||
+                        st.tokens[i].coord.x < 0 || st.tokens[i].coord.x >= 6)
+                        ok = false;
+                }
+                WuBuOmniPatchCfg capped = pcfg;
+                capped.max_patches = 29u;
+                wubu_omni_stream_reset(&st);
+                if (wubu_omni_patchify_rgb(&capped, img, H, W, WUBU_MOD_IMAGE,
+                                           0u, 0u, 0, &st) == 0)
+                    ok = false;
+                wubu_omni_stream_free(&st);
+            }
+            free(img);
+        }
+
+        uint8_t constant[37u * 29u * 3u];
+        memset(constant, 173, sizeof(constant));
+        WuBuOmniPatchCfg pcfg;
+        wubu_omni_patch_default_cfg(&pcfg);
+        pcfg.patch_size = 8u;
+        pcfg.align_multiple = 8u;
+        pcfg.max_patches = 0u;
+        WuBuOmniStream st;
+        if (wubu_omni_stream_init(&st, 32u, 8192u) == 0) {
+            int np = wubu_omni_patchify_rgb(&pcfg, constant, 37u, 29u,
+                                            WUBU_MOD_IMAGE, 0u, 0u, 0,
+                                            &st);
+            double expected = 173.0 / 255.0;
+            if (np != 20) ok = false;
+            for (size_t i = 0u; i < st.arena_len && ok; i++)
+                if (fabs((double)st.arena[i] - expected) > 1e-5) ok = false;
+            wubu_omni_stream_free(&st);
+        }
+
+        float pe0[8], pe1[8], pe2[8];
+        wubu_omni_patch_pos_embed(0u, 0u, 5u, 6u, 8u, pe0);
+        wubu_omni_patch_pos_embed(0u, 1u, 5u, 6u, 8u, pe1);
+        wubu_omni_patch_pos_embed(1u, 0u, 5u, 6u, 8u, pe2);
+        bool distinct = false;
+        for (uint32_t i = 0u; i < 8u; i++)
+            if (fabs((double)pe0[i] - (double)pe1[i]) > 1e-6 ||
+                fabs((double)pe0[i] - (double)pe2[i]) > 1e-6) distinct = true;
+        if (!distinct) ok = false;
+
+        WuBuVisionZephyrStem stem;
+        if (wubu_vision_zephyr_stem_init(&stem, 8u, 2u, 16u,
+                                         cfg->seed + 31u) != 0) {
+            ok = false;
+        } else {
+            float patch[8u * 8u * 3u], out[16], ref[16], u[12];
+            for (size_t i = 0u; i < sizeof(patch) / sizeof(patch[0]); i++)
+                patch[i] = (float)(((double)(i * 17u % 101u)) / 100.0);
+            wubu_vision_zephyr_stem_forward(&stem, patch, out);
+            memset(u, 0, sizeof(u));
+            for (uint32_t y = 0u; y < 8u; y++) {
+                for (uint32_t x = 0u; x < 8u; x++) {
+                    size_t ub = ((size_t)(y % 2u) * 2u + (x % 2u)) * 3u;
+                    const float *p = patch + ((size_t)y * 8u + x) * 3u;
+                    for (uint32_t ch = 0u; ch < 3u; ch++)
+                        u[ub + ch] += p[ch] / 16.0f;
+                }
+            }
+            for (uint32_t d = 0u; d < 16u; d++) {
+                double acc = (double)stem.b_proj[d];
+                for (uint32_t k = 0u; k < 12u; k++)
+                    acc += (double)stem.w_proj[(size_t)d * 12u + k] *
+                           (double)u[k];
+                ref[d] = (float)acc;
+                if (fabs((double)out[d] - acc) > 1e-5) ok = false;
+            }
+            float xpar[16];
+            WuBuOmniOperatingPoint op;
+            wubu_omni_operating_point_reset(&op);
+            if (wubu_omni_rgb_to_poincare(&stem, &cfg->manifold, WUBU_MOD_IMAGE,
+                                          patch, 1u, 8u * 8u * 3u, NULL,
+                                          xpar, &op) != 0) {
+                ok = false;
+            } else {
+                float xref[16];
+                wubu_omni_manifold_lift_to_parent(&cfg->manifold, WUBU_MOD_IMAGE,
+                                                  16u, ref, NULL, xref);
+                for (uint32_t d = 0u; d < 16u; d++)
+                    if (fabs((double)xpar[d] - (double)xref[d]) > 1e-5) ok = false;
+            }
+            wubu_vision_zephyr_stem_free(&stem);
+        }
+        uf_smoke_add(out, ok);
+    }
+
+    /* 22. TMRoPE adjoint oracle, per-modality clocks, and stream boundaries. */
+    {
+        WuBuOmniTMRoPECfg rcfg;
+        wubu_omni_tmrope_default_cfg(&rcfg);
+        rcfg.scale_t = 1.0;
+        rcfg.scale_x = 3.0;
+        bool ok = true;
+        for (uint64_t seed = 1u; seed <= 3u && ok; seed++) {
+            float in[12], out[12], dout[12], din[12];
+            WuBuOmniCoord coord = { (int32_t)seed * 5, 3, 7 };
+            uint64_t state = seed * 0x9e3779b97f4a7c15ULL;
+            for (uint32_t i = 0u; i < 12u; i++) {
+                in[i] = (float)(uf_rand_unit(&state) * 0.5);
+                dout[i] = (float)(uf_rand_unit(&state) * 0.5);
+            }
+            wubu_omni_tmrope_apply(&rcfg, &coord, 12u, in, out);
+            wubu_omni_tmrope_backward(&rcfg, &coord, 12u, dout, din);
+            double lhs = 0.0, rhs = 0.0;
+            for (uint32_t i = 0u; i < 12u; i++) {
+                lhs += (double)out[i] * (double)dout[i];
+                rhs += (double)in[i] * (double)din[i];
+            }
+            if (fabs(lhs - rhs) > 1e-5) ok = false;
+            float va[12], vv[12], vi1[12], vi2[12], dp[12];
+            wubu_omni_tmrope_apply_modality(&rcfg, WUBU_MOD_ZEPHYR_AUDIO,
+                                            &coord, 12u, in, va);
+            wubu_omni_tmrope_apply_modality(&rcfg, WUBU_MOD_VIDEO,
+                                            &coord, 12u, in, vv);
+            double av_diff = 0.0;
+            for (uint32_t i = 0u; i < 12u; i++)
+                av_diff += fabs((double)va[i] - (double)vv[i]);
+            if (av_diff < 1e-6) ok = false;
+            WuBuOmniCoord ci1 = { 4, 2, 5 }, ci2 = { 9, 2, 5 };
+            wubu_omni_tmrope_apply_modality(&rcfg, WUBU_MOD_IMAGE, &ci1,
+                                            12u, in, vi1);
+            wubu_omni_tmrope_apply_modality(&rcfg, WUBU_MOD_IMAGE, &ci2,
+                                            12u, in, vi2);
+            for (uint32_t i = 0u; i < 12u; i++)
+                if (fabs((double)vi1[i] - (double)vi2[i]) > 1e-7) ok = false;
+            wubu_omni_tmrope_backward_modality(&rcfg, WUBU_MOD_ZEPHYR_AUDIO,
+                                               &coord, 12u, dout, dp);
+            for (uint32_t i = 0u; i < 12u; i++)
+                if (!isfinite(dp[i])) ok = false;
+        }
+
+        WuBuOmniToken bt[4];
+        memset(bt, 0, sizeof(bt));
+        for (uint32_t i = 0u; i < 4u; i++) {
+            bt[i].modality = WUBU_MOD_VIDEO;
+            bt[i].span_id = (i == 2u) ? 1u : 0u;
+            bt[i].item_id = 0u;
+            bt[i].coord.t = (i == 3u) ? -1 : (int32_t)i;
+        }
+        uint8_t bmask[16];
+        if (wubu_omni_build_stream_boundary_mask(bt, 4u, bmask) != 0)
+            ok = false;
+        if (bmask[1u * 4u + 0u] != 1u || bmask[0u * 4u + 1u] != 0u ||
+            bmask[2u * 4u + 0u] != 0u || bmask[3u * 4u + 3u] != 1u ||
+            bmask[3u * 4u + 0u] != 0u) ok = false;
+        uf_smoke_add(out, ok);
+    }
+
+    /* 23. Movie keyframe ring reconstruction within one quantization step. */
+    {
+        WuBuOmniCanvasLayout lay = { 16u, 16u, 2u, 1u };
+        WuBuOmniMovieState mv;
+        bool ok = (wubu_omni_movie_init(&mv, &cfg->manifold, &lay, 8u, 0.5,
+                                        cfg->seed + 47u) == 0);
+        const uint32_t F = 16u * 16u * 3u;
+        float frame[F], decoded[F];
+        for (uint32_t f = 0u; f < F; f++)
+            frame[f] = 0.05f + 0.9f * (float)((f * 37u) % 101u) / 100.0f;
+        float xt[8];
+        if (ok && wubu_omni_movie_push_frame(&mv, frame, 16u, 16u, 0,
+                                             xt, NULL, NULL) != 0) ok = false;
+        if (ok && wubu_omni_movie_decode_frame(&mv, xt, 0, decoded,
+                                               16u, 16u) != 0) ok = false;
+        if (ok) {
+            double err2 = 0.0, sig2 = 0.0;
+            for (uint32_t f = 0u; f < F; f++) {
+                double d = (double)decoded[f] - (double)frame[f];
+                err2 += d * d;
+                sig2 += (double)frame[f] * (double)frame[f];
+                if (fabs(d) > (1.0 / 255.0) + 1e-6) ok = false;
+            }
+            if (sig2 > 1e-12 && sqrt(err2 / sig2) > 0.01) ok = false;
+        }
+        if (ok) {
+            for (uint32_t t = 1u; t < 7u; t++) {
+                for (uint32_t f = 0u; f < F; f++)
+                    frame[f] = 0.5f + 0.4f * sinf((float)(f + t * 19u) * 0.03f);
+                if (wubu_omni_movie_push_frame(&mv, frame, 16u, 16u, (int32_t)t,
+                                               xt, NULL, NULL) != 0) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        wubu_omni_movie_free(&mv);
+        uf_smoke_add(out, ok);
+    }
+
+    /* 24. FSQ codec round-trip and annealed STE oracle over multiple seeds. */
+    {
+        uint32_t levels[3] = { 3u, 4u, 5u };
+        WuBuOmniFSQCfg fq;
+        bool ok = (wubu_omni_fsq_init(&fq, levels, 3u) == 0 &&
+                   fq.codebook_size == 60u);
+        for (uint64_t seed = 1u; seed <= 3u && ok; seed++) {
+            uint64_t state = seed * 0x57554255465351ULL;
+            float z[3], zq[3], zd[3], dzq[3], dz[3];
+            for (uint32_t i = 0u; i < 3u; i++) {
+                z[i] = (float)(0.8 * uf_rand_unit(&state));
+                dzq[i] = (float)(0.25 * uf_rand_unit(&state));
+            }
+            uint32_t code = wubu_omni_fsq_encode(&fq, z, zq);
+            if (code >= fq.codebook_size ||
+                wubu_omni_fsq_decode(&fq, code, zd) != 0) ok = false;
+            for (uint32_t i = 0u; i < 3u && ok; i++)
+                if (fabs((double)zq[i] - (double)zd[i]) > 1e-6) ok = false;
+            if (seed == 1u) {
+                wubu_omni_fsq_backward_ste(&fq, z, dzq, dz);
+                for (uint32_t i = 0u; i < 3u && ok; i++) {
+                    double th = tanh((double)z[i]);
+                    double ref = (double)dzq[i] * (1.0 - th * th);
+                    if (fabs((double)dz[i] - ref) > 1e-5) ok = false;
+                }
+            }
+        }
+        uf_smoke_add(out, ok);
+    }
+
+    /* 25. Deterministic audio container and phase-loss gradient oracle. */
+    {
+        WuBuZephyrCfg z = cfg->zephyr;
+        size_t n = (size_t)((double)z.sample_rate * (double)z.duration_secs + 0.5);
+        if (n < z.n_fft) n = z.n_fft;
+        float *pcm = (float *)malloc(n * sizeof(float));
+        uint8_t *tile0 = (uint8_t *)malloc((size_t)z.res * z.res * 3u);
+        uint8_t *tile1 = (uint8_t *)malloc((size_t)z.res * z.res * 3u);
+        float *rec = (float *)malloc(n * sizeof(float));
+        bool ok = (pcm && tile0 && tile1 && rec);
+        if (ok) {
+            uf_gen_probe_audio(pcm, n, (double)z.sample_rate);
+            size_t written = 0u;
+            if (wubu_omni_audio_rgb_encode(&z, pcm, n, tile0) != 0 ||
+                wubu_omni_audio_rgb_encode(&z, pcm, n, tile1) != 0 ||
+                memcmp(tile0, tile1, (size_t)z.res * z.res * 3u) != 0 ||
+                wubu_omni_audio_rgb_decode(&z, tile0, rec, n, &written) != 0 ||
+                written != n || wubu_zephyr_snr_db(pcm, rec, n) < 35.0) {
+                ok = false;
+            }
+        }
+        free(pcm); free(tile0); free(tile1); free(rec);
+
+        WuBuZephyrPhaseLossCfg pcfg;
+        wubu_zephyr_phase_loss_default_cfg(&pcfg);
+        float pred[9], tgt[9], grad[9];
+        for (uint32_t i = 0u; i < 9u; i++) {
+            pred[i] = 0.25f + 0.5f * (0.5f + 0.5f * sinf((float)i * 1.3f));
+            tgt[i] = 0.20f + 0.6f * (0.5f + 0.5f * cosf((float)i * 0.9f));
+        }
+        (void)wubu_zephyr_phase_loss_grad(&pcfg, pred, tgt, NULL, 3u, grad);
+        const float eps = 1e-3f;
+        for (uint32_t i = 0u; i < 9u && ok; i++) {
+            float pp[9], pm[9];
+            memcpy(pp, pred, sizeof(pred));
+            memcpy(pm, pred, sizeof(pred));
+            pp[i] += eps;
+            pm[i] -= eps;
+            double lp = wubu_zephyr_phase_loss_grad(&pcfg, pp, tgt, NULL, 3u, NULL);
+            double lm = wubu_zephyr_phase_loss_grad(&pcfg, pm, tgt, NULL, 3u, NULL);
+            double fd = (lp - lm) / (2.0 * (double)eps);
+            if (fabs(fd - (double)grad[i]) > 1e-4) ok = false;
+        }
         uf_smoke_add(out, ok);
     }
 

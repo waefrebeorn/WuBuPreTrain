@@ -326,6 +326,65 @@ int wubu_omni_build_attn_mask(const WuBuOmniToken *tokens, size_t T,
     return 0;
 }
 
+/* Stream-boundary mask for temporal modalities: same item and span only, with
+ * monotonic clocks for audio/video and an explicit reset at negative time. */
+int wubu_omni_build_stream_boundary_mask(const WuBuOmniToken *tokens, size_t T,
+                                         uint8_t *mask_out)
+{
+    if (!tokens || !mask_out || T == 0u) return -1;
+    for (size_t q = 0u; q < T; q++) {
+        const WuBuOmniToken *tq = &tokens[q];
+        uint8_t *row = mask_out + q * T;
+        for (size_t k = 0u; k < T; k++) {
+            const WuBuOmniToken *tk = &tokens[k];
+            uint8_t allow = 0u;
+            if (tq->item_id == tk->item_id && tq->span_id == tk->span_id &&
+                tq->modality == tk->modality) {
+                if (tq->modality == WUBU_MOD_IMAGE) {
+                    allow = 1u;
+                } else if (tq->modality == WUBU_MOD_VIDEO ||
+                           tq->modality == WUBU_MOD_ZEPHYR_AUDIO ||
+                           tq->modality == WUBU_MOD_RAW_AUDIO) {
+                    if (tq->coord.t < 0) allow = (k == q) ? 1u : 0u;
+                    else allow = (tk->coord.t >= 0 &&
+                                  tk->coord.t <= tq->coord.t) ? 1u : 0u;
+                } else {
+                    allow = (k <= q) ? 1u : 0u;
+                }
+            }
+            row[k] = allow;
+        }
+    }
+    return 0;
+}
+
+/* 2D patch positional embedding. Coordinates are normalized to the patch grid
+ * and use log-spaced frequencies derived from the requested dimension. */
+void wubu_omni_patch_pos_embed(uint32_t y, uint32_t x, uint32_t grid_h,
+                               uint32_t grid_w, uint32_t dim, float *out)
+{
+    if (!out || dim == 0u) return;
+    memset(out, 0, (size_t)dim * sizeof(float));
+    double ny = grid_h > 1u ? (double)(grid_h - 1u) : 1.0;
+    double nx = grid_w > 1u ? (double)(grid_w - 1u) : 1.0;
+    double yn = (double)y / ny;
+    double xn = (double)x / nx;
+    uint32_t per_axis = dim / 2u;
+    uint32_t pairs = per_axis / 2u;
+    for (uint32_t p = 0u; p < pairs; p++) {
+        double denom = pairs > 1u ? (double)(pairs - 1u) : 1.0;
+        double freq = exp(-(double)p * log((double)(dim > 1u ? dim : 2u)) / denom);
+        double ay = yn * freq * 2.0 * (double)WUBU_OMNI_PI;
+        double ax = xn * freq * 2.0 * (double)WUBU_OMNI_PI;
+        float *yo = out + (size_t)p * 2u;
+        float *xo = out + (size_t)per_axis + (size_t)p * 2u;
+        yo[0] = (float)sin(ay);
+        yo[1] = (float)cos(ay);
+        xo[0] = (float)sin(ax);
+        xo[1] = (float)cos(ax);
+    }
+}
+
 /* ═══════════════════════════════════════════════════════════════════════════
  * 4. 2D Axial MRoPE & 3D Time-Aligned Geodesic TMRoPE (OMNI-016, OMNI-046)
  * ═══════════════════════════════════════════════════════════════════════════ */
@@ -385,6 +444,9 @@ static void tmrope_rotate_pairs(const float *in, float *out,
     for (uint32_t p = 0; p < n_pairs; p++) {
         double freq = pow(theta_base, -(double)p / denom_scale);
         double ang  = sign * pos * freq;
+        if (isfinite(ang)) {
+            ang = fmod(ang, 2.0 * (double)WUBU_OMNI_PI);
+        }
         double c    = isfinite(ang) ? cos(ang) : 1.0;
         double s    = isfinite(ang) ? sin(ang) : 0.0;
         uint32_t i0 = 2u * (pair_start + p);
@@ -443,6 +505,46 @@ void wubu_omni_tmrope_backward(const WuBuOmniTMRoPECfg *cfg,
         if (!isfinite(d_in[i])) d_in[i] = 0.0f;
 }
 
+/* Per-modality clock routing: video uses the wall-clock/frame scale, audio
+ * uses the independent STFT/sample scale, and images disable temporal rotary
+ * phases so spatial rows/columns remain the only position signal. */
+static void tmrope_modality_cfg(const WuBuOmniTMRoPECfg *cfg, WuBuModalityId mod,
+                                const WuBuOmniCoord *coord,
+                                WuBuOmniTMRoPECfg *resolved)
+{
+    *resolved = *cfg;
+    if (mod == WUBU_MOD_ZEPHYR_AUDIO || mod == WUBU_MOD_RAW_AUDIO) {
+        resolved->scale_t = cfg->scale_x;
+    } else if (mod == WUBU_MOD_IMAGE) {
+        resolved->scale_t = 0.0;
+    }
+    if (coord && coord->t < 0) resolved->scale_t = 0.0;
+}
+
+void wubu_omni_tmrope_apply_modality(const WuBuOmniTMRoPECfg *cfg,
+                                     WuBuModalityId mod,
+                                     const WuBuOmniCoord *coord,
+                                     uint32_t head_dim,
+                                     const float *in, float *out)
+{
+    if (!cfg || (unsigned)mod >= WUBU_MOD_COUNT) return;
+    WuBuOmniTMRoPECfg resolved;
+    tmrope_modality_cfg(cfg, mod, coord, &resolved);
+    wubu_omni_tmrope_apply(&resolved, coord, head_dim, in, out);
+}
+
+void wubu_omni_tmrope_backward_modality(const WuBuOmniTMRoPECfg *cfg,
+                                        WuBuModalityId mod,
+                                        const WuBuOmniCoord *coord,
+                                        uint32_t head_dim,
+                                        const float *d_out, float *d_in)
+{
+    if (!cfg || (unsigned)mod >= WUBU_MOD_COUNT) return;
+    WuBuOmniTMRoPECfg resolved;
+    tmrope_modality_cfg(cfg, mod, coord, &resolved);
+    wubu_omni_tmrope_backward(&resolved, coord, head_dim, d_out, d_in);
+}
+
 /* ═══════════════════════════════════════════════════════════════════════════
  * 5. 16px-Aligned NaViT/AnyRes Patchifier + Shared Vision+Zephyr Stem + Router
  *    (OMNI-017, OMNI-018, OMNI-006)
@@ -471,13 +573,23 @@ void wubu_omni_align_dims(uint32_t H, uint32_t W, uint32_t align_multiple,
     if (out_W) *out_W = (uint32_t)aw;
 }
 
+static double omni_cubic_kernel(double x)
+{
+    x = fabs(x);
+    if (x <= 1.0) return (1.5 * x - 2.5) * x * x + 1.0;
+    if (x < 2.0) return ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0;
+    return 0.0;
+}
+
 static void omni_rgb_sample_bilinear(const uint8_t *rgb, uint32_t H, uint32_t W,
                                      double fy, double fx, float out3[3])
 {
-    if (H == 0u || W == 0u) {
+    if (!rgb || H == 0u || W == 0u) {
         out3[0] = out3[1] = out3[2] = 0.0f;
         return;
     }
+    if (!isfinite(fy)) fy = 0.0;
+    if (!isfinite(fx)) fx = 0.0;
     if (fy < 0.0) fy = 0.0;
     if (fx < 0.0) fx = 0.0;
     if (fy > (double)(H - 1u)) fy = (double)(H - 1u);
@@ -495,7 +607,62 @@ static void omni_rgb_sample_bilinear(const uint8_t *rgb, uint32_t H, uint32_t W,
     for (uint32_t ch = 0u; ch < 3u; ch++) {
         double top = (1.0 - wx) * (double)p00[ch] + wx * (double)p01[ch];
         double bot = (1.0 - wx) * (double)p10[ch] + wx * (double)p11[ch];
-        out3[ch] = (float)(((1.0 - wy) * top + wy * bot) * (1.0 / 255.0));
+        double sample = ((1.0 - wy) * top + wy * bot) * (1.0 / 255.0);
+        out3[ch] = omni_clampf((float)sample, 0.0f, 1.0f);
+    }
+}
+
+static void omni_rgb_sample_bicubic(const uint8_t *rgb, uint32_t H, uint32_t W,
+                                    double fy, double fx, float out3[3])
+{
+    if (!rgb || H == 0u || W == 0u) {
+        out3[0] = out3[1] = out3[2] = 0.0f;
+        return;
+    }
+    if (!isfinite(fy) || !isfinite(fx)) {
+        omni_rgb_sample_bilinear(rgb, H, W, fy, fx, out3);
+        return;
+    }
+    if (fy < 0.0) fy = 0.0;
+    if (fx < 0.0) fx = 0.0;
+    if (fy > (double)(H - 1u)) fy = (double)(H - 1u);
+    if (fx > (double)(W - 1u)) fx = (double)(W - 1u);
+
+    int64_t y0 = (int64_t)floor(fy);
+    int64_t x0 = (int64_t)floor(fx);
+    double wy = fy - (double)y0;
+    double wx = fx - (double)x0;
+    double wyw[4], wxw[4];
+    double sum_y = 0.0, sum_x = 0.0;
+    for (int64_t i = 0; i < 4; i++) {
+        wyw[i] = omni_cubic_kernel(wy - (double)(i - 1));
+        wxw[i] = omni_cubic_kernel(wx - (double)(i - 1));
+        sum_y += wyw[i];
+        sum_x += wxw[i];
+    }
+    if (!isfinite(sum_y) || !isfinite(sum_x) ||
+        fabs(sum_y) < 1e-12 || fabs(sum_x) < 1e-12) {
+        omni_rgb_sample_bilinear(rgb, H, W, fy, fx, out3);
+        return;
+    }
+
+    for (uint32_t ch = 0u; ch < 3u; ch++) {
+        double acc = 0.0;
+        for (int64_t j = 0; j < 4; j++) {
+            int64_t yy = y0 + j - 1;
+            if (yy < 0) yy = 0;
+            if (yy >= (int64_t)H) yy = (int64_t)H - 1;
+            double row = 0.0;
+            for (int64_t i = 0; i < 4; i++) {
+                int64_t xx = x0 + i - 1;
+                if (xx < 0) xx = 0;
+                if (xx >= (int64_t)W) xx = (int64_t)W - 1;
+                row += wxw[i] * (double)rgb[((size_t)yy * W + (size_t)xx) * 3u + ch];
+            }
+            acc += wyw[j] * row;
+        }
+        double sample = (acc / (sum_y * sum_x)) * (1.0 / 255.0);
+        out3[ch] = isfinite(sample) ? omni_clampf((float)sample, 0.0f, 1.0f) : 0.0f;
     }
 }
 
@@ -520,6 +687,9 @@ int wubu_omni_patchify_rgb(const WuBuOmniPatchCfg *cfg,
     uint32_t nx = (aw + ps - 1u) / ps;
     if (ny == 0u) ny = 1u;
     if (nx == 0u) nx = 1u;
+    uint64_t total_patches = (uint64_t)ny * (uint64_t)nx;
+    if (cfg->max_patches > 0u && total_patches > (uint64_t)cfg->max_patches)
+        return -1;
     uint64_t source_h = (uint64_t)ny * (uint64_t)ps;
     uint64_t source_w = (uint64_t)nx * (uint64_t)ps;
     if (source_h > UINT32_MAX || source_w > UINT32_MAX) return -1;
@@ -530,8 +700,6 @@ int wubu_omni_patchify_rgb(const WuBuOmniPatchCfg *cfg,
     int emitted = 0;
     for (uint32_t py = 0; py < ny; py++) {
         for (uint32_t px = 0; px < nx; px++) {
-            if (cfg->max_patches > 0u && (uint32_t)emitted >= cfg->max_patches)
-                break;
             size_t idx = 0u;
             for (uint32_t dy = 0; dy < ps; dy++) {
                 double oy = (double)((uint64_t)py * ps + dy) + 0.5;
@@ -540,7 +708,7 @@ int wubu_omni_patchify_rgb(const WuBuOmniPatchCfg *cfg,
                     double ox = (double)((uint64_t)px * ps + dx) + 0.5;
                     double fx = ox * (double)W / (double)source_w - 0.5;
                     float sample[3];
-                    omni_rgb_sample_bilinear(rgb, H, W, fy, fx, sample);
+                    omni_rgb_sample_bicubic(rgb, H, W, fy, fx, sample);
                     pbuf[idx++] = sample[0];
                     pbuf[idx++] = sample[1];
                     pbuf[idx++] = sample[2];
@@ -554,8 +722,6 @@ int wubu_omni_patchify_rgb(const WuBuOmniPatchCfg *cfg,
             }
             emitted++;
         }
-        if (cfg->max_patches > 0u && (uint32_t)emitted >= cfg->max_patches)
-            break;
     }
     free(pbuf);
     return emitted;
@@ -639,7 +805,9 @@ static void vision_zephyr_unshuffle_pool(const WuBuVisionZephyrStem *stem,
 void wubu_vision_zephyr_stem_forward(const WuBuVisionZephyrStem *stem,
                                      const float *patch, float *out)
 {
-    if (!vision_zephyr_stem_valid(stem) || !patch || !out) return;
+    if (!out || !vision_zephyr_stem_valid(stem)) return;
+    memset(out, 0, (size_t)stem->d_model * sizeof(float));
+    if (!patch) return;
     float *u = (float *)malloc((size_t)stem->stem_in_dim * sizeof(float));
     if (!u) return;
     vision_zephyr_unshuffle_pool(stem, patch, u);
@@ -2444,6 +2612,166 @@ static void omni_log0(double c, uint32_t dim, const float *x, float *v_out)
     }
 }
 
+/* Bounded per-state movie frame ring. Quantized RGB8 canvases are exactly 4x
+ * smaller than float canvases; only the newest frames are retained, and the
+ * caller's temporal latent state remains the unbounded-history representation. */
+#define OMNI_MOVIE_CACHE_STATES 8u
+#define OMNI_MOVIE_RING_FRAMES  4u
+
+typedef struct {
+    bool     valid;
+    int32_t  frame_idx;
+    uint64_t sequence;
+    uint8_t  keyframe;
+    uint8_t *rgb8;
+} OmniMovieFrameSlot;
+
+typedef struct {
+    bool                  used;
+    const WuBuOmniMovieState *owner;
+    uint32_t              width;
+    uint32_t              height;
+    uint32_t              frame_floats;
+    uint32_t              head;
+    uint32_t              count;
+    uint64_t              sequence;
+    OmniMovieFrameSlot    slots[OMNI_MOVIE_RING_FRAMES];
+} OmniMovieCache;
+
+static OmniMovieCache omni_movie_cache[OMNI_MOVIE_CACHE_STATES];
+
+static void omni_movie_cache_clear(OmniMovieCache *cache)
+{
+    if (!cache) return;
+    for (uint32_t i = 0u; i < OMNI_MOVIE_RING_FRAMES; i++) {
+        free(cache->slots[i].rgb8);
+        memset(&cache->slots[i], 0, sizeof(cache->slots[i]));
+    }
+    cache->used = false;
+    cache->owner = NULL;
+    cache->width = 0u;
+    cache->height = 0u;
+    cache->frame_floats = 0u;
+    cache->head = 0u;
+    cache->count = 0u;
+    cache->sequence = 0u;
+}
+
+static OmniMovieCache *omni_movie_cache_find(const WuBuOmniMovieState *owner)
+{
+    if (!owner) return NULL;
+    for (uint32_t i = 0u; i < OMNI_MOVIE_CACHE_STATES; i++) {
+        if (omni_movie_cache[i].used && omni_movie_cache[i].owner == owner)
+            return &omni_movie_cache[i];
+    }
+    return NULL;
+}
+
+static void omni_movie_cache_forget(const WuBuOmniMovieState *owner)
+{
+    OmniMovieCache *cache = omni_movie_cache_find(owner);
+    if (cache) omni_movie_cache_clear(cache);
+}
+
+static OmniMovieCache *omni_movie_cache_acquire(const WuBuOmniMovieState *owner,
+                                                uint32_t H, uint32_t W,
+                                                uint32_t frame_floats)
+{
+    OmniMovieCache *cache = omni_movie_cache_find(owner);
+    if (cache) {
+        if (cache->width == W && cache->height == H &&
+            cache->frame_floats == frame_floats) return cache;
+        omni_movie_cache_clear(cache);
+    }
+    if (!cache) {
+        uint32_t chosen = UINT32_MAX;
+        uint64_t oldest = UINT64_MAX;
+        for (uint32_t i = 0u; i < OMNI_MOVIE_CACHE_STATES; i++) {
+            if (!omni_movie_cache[i].used) {
+                chosen = i;
+                break;
+            }
+            if (omni_movie_cache[i].sequence < oldest) {
+                oldest = omni_movie_cache[i].sequence;
+                chosen = i;
+            }
+        }
+        if (chosen == UINT32_MAX) return NULL;
+        cache = &omni_movie_cache[chosen];
+        omni_movie_cache_clear(cache);
+    }
+    cache->used = true;
+    cache->owner = owner;
+    cache->width = W;
+    cache->height = H;
+    cache->frame_floats = frame_floats;
+    return cache;
+}
+
+static int omni_movie_cache_peek(const OmniMovieCache *cache, int32_t frame_idx,
+                                 float *rgb_out)
+{
+    if (!cache || !rgb_out) return -1;
+    for (uint32_t i = 0u; i < OMNI_MOVIE_RING_FRAMES; i++) {
+        const OmniMovieFrameSlot *slot = &cache->slots[i];
+        if (!slot->valid || slot->frame_idx != frame_idx || !slot->rgb8)
+            continue;
+        for (uint32_t f = 0u; f < cache->frame_floats; f++)
+            rgb_out[f] = (float)slot->rgb8[f] * (1.0f / 255.0f);
+        return 0;
+    }
+    return -1;
+}
+
+static int omni_movie_cache_store(const WuBuOmniMovieState *owner,
+                                  const float *rgb_canvas,
+                                  uint32_t H, uint32_t W,
+                                  uint32_t frame_floats, int32_t frame_idx)
+{
+    if (!owner || !rgb_canvas || frame_floats == 0u) return -1;
+    OmniMovieCache *cache = omni_movie_cache_acquire(owner, H, W, frame_floats);
+    if (!cache) return -1;
+    uint8_t *quant = (uint8_t *)malloc(frame_floats);
+    if (!quant) return -1;
+    for (uint32_t f = 0u; f < frame_floats; f++) {
+        double v = omni_clampd((double)omni_sanitize_finite(rgb_canvas[f], 0.0f),
+                               0.0, 1.0);
+        long q = lrint(v * 255.0);
+        if (q < 0) q = 0;
+        if (q > 255) q = 255;
+        quant[f] = (uint8_t)q;
+    }
+
+    bool is_keyframe = true;
+    for (uint32_t k = 0u; k < OMNI_MOVIE_RING_FRAMES; k++) {
+        const OmniMovieFrameSlot *prev = &cache->slots[k];
+        if (!prev->valid || prev->frame_idx != frame_idx - 1 || !prev->rgb8)
+            continue;
+        uint32_t block = (H < W ? H : W) / 8u;
+        if (block == 0u) block = 1u;
+        bool kf = true;
+        if (wubu_omni_video_keyframe_delta(prev->rgb8, quant, H, W, block,
+                                           0.25f, 0.05f, &kf, NULL, NULL,
+                                           NULL) != 0) {
+            kf = true;
+        }
+        is_keyframe = kf;
+        break;
+    }
+
+    uint32_t slot_idx = cache->head;
+    OmniMovieFrameSlot *slot = &cache->slots[slot_idx];
+    free(slot->rgb8);
+    slot->rgb8 = quant;
+    slot->valid = true;
+    slot->frame_idx = frame_idx;
+    slot->keyframe = is_keyframe ? 1u : 0u;
+    slot->sequence = ++cache->sequence;
+    if (cache->count < OMNI_MOVIE_RING_FRAMES) cache->count++;
+    cache->head = (cache->head + 1u) % OMNI_MOVIE_RING_FRAMES;
+    return 0;
+}
+
 int wubu_omni_movie_init(WuBuOmniMovieState *st,
                          const WuBuOmniManifoldCfg *mcfg,
                          const WuBuOmniCanvasLayout *canvas,
@@ -2456,6 +2784,7 @@ int wubu_omni_movie_init(WuBuOmniMovieState *st,
     uint64_t f64 = (uint64_t)canvas->width * (uint64_t)canvas->height * 3ull;
     if (f64 == 0ull || f64 > UINT32_MAX) return -1;
     if ((uint64_t)d_model * f64 > (uint64_t)(SIZE_MAX / sizeof(float))) return -1;
+    omni_movie_cache_forget(st);
     memset(st, 0, sizeof(*st));
     WuBuOmniManifoldCfg def_cfg;
     wubu_omni_manifold_default_cfg(&def_cfg);
@@ -2506,6 +2835,7 @@ int wubu_omni_movie_init(WuBuOmniMovieState *st,
 void wubu_omni_movie_reset(WuBuOmniMovieState *st)
 {
     if (!st) return;
+    omni_movie_cache_forget(st);
     st->frame_count = 0u;
     if (st->temporal_ball)
         memset(st->temporal_ball, 0, (size_t)st->d_model * sizeof(float));
@@ -2514,6 +2844,7 @@ void wubu_omni_movie_reset(WuBuOmniMovieState *st)
 void wubu_omni_movie_free(WuBuOmniMovieState *st)
 {
     if (!st) return;
+    omni_movie_cache_forget(st);
     free(st->temporal_ball);
     free(st->enc_w);
     free(st->dec_w);
@@ -2576,7 +2907,8 @@ int wubu_omni_movie_push_frame(WuBuOmniMovieState *st,
     double c_can = omni_clampd(st->mcfg.c_level[WUBU_OMNI_LEVEL_CANVAS], st->mcfg.c_min, st->mcfg.c_max);
     omni_log0(c_can, D, x_can, v_can);
     WuBuOmniCoord coord = { frame_idx, 0, 0 };
-    wubu_omni_tmrope_apply(&st->tmrope, &coord, D, v_can, v_rot);
+    wubu_omni_tmrope_apply_modality(&st->tmrope, WUBU_MOD_VIDEO, &coord,
+                                    D, v_can, v_rot);
 
     /* 4. Causal recurrence inside TEMPORAL Poincare ball (frame t depends ONLY on <= t) */
     omni_log0(c_temp, D, st->temporal_ball, v_prev);
@@ -2609,6 +2941,8 @@ int wubu_omni_movie_push_frame(WuBuOmniMovieState *st,
         *max_bn2_out = m;
     }
 
+    (void)omni_movie_cache_store(st, rgb_canvas, H, W, F, frame_idx);
+
     free(v_pix); free(x_pix); free(x_can); free(v_can);
     free(v_rot); free(v_prev); free(v_comb); free(x_root);
     return 0;
@@ -2627,6 +2961,8 @@ int wubu_omni_movie_decode_frame(const WuBuOmniMovieState *st,
     if (D == 0u || F == 0u || (uint64_t)H * (uint64_t)W * 3ull != F ||
         !st->dec_w || !st->dec_b) return -1;
     if (!omni_floats_finite(x_temporal, D)) return -1;
+    const OmniMovieCache *cache = omni_movie_cache_find(st);
+    if (cache && omni_movie_cache_peek(cache, frame_idx, rgb_out) == 0) return 0;
     const double c_can = omni_clampd(st->mcfg.c_level[WUBU_OMNI_LEVEL_CANVAS], st->mcfg.c_min, st->mcfg.c_max);
 
     float *x_can   = (float *)calloc((size_t)D, sizeof(float));
@@ -2642,7 +2978,8 @@ int wubu_omni_movie_decode_frame(const WuBuOmniMovieState *st,
                               D, x_temporal, x_can);
     omni_log0(c_can, D, x_can, v_rot);
     WuBuOmniCoord coord = { frame_idx, 0, 0 };
-    wubu_omni_tmrope_backward(&st->tmrope, &coord, D, v_rot, v_unrot);
+    wubu_omni_tmrope_backward_modality(&st->tmrope, WUBU_MOD_VIDEO, &coord,
+                                       D, v_rot, v_unrot);
 
     for (uint32_t f = 0u; f < F; f++) {
         const float *wr = st->dec_w + (size_t)f * D;
