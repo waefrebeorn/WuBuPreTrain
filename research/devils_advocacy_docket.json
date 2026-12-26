@@ -145,7 +145,7 @@
           "swallowed_exception": 1
         },
         "no_assertion_tests": 0,
-        "scanned_files": 35,
+        "scanned_files": 39,
         "tautological_assertions": 0
       },
       "recommended_fix": "None; keep the honesty auditor in Gate S."
@@ -443,7 +443,7 @@
       ],
       "n_findings": 17,
       "passed": false,
-      "scanned_files": 35
+      "scanned_files": 39
     },
     "meta_linguistic": {
       "families": [

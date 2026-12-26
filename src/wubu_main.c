@@ -7,6 +7,7 @@
 #include "wubu_bitball.h"
 #include "wubu_ball_moe.h"
 #include "wubu_physics_scale.h"
+#include "wubu_wizard_shard.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2197,6 +2198,8 @@ static void print_usage(const char *prog)
            "             [--moe-reps N] [--moe-bias-rate R]\n", prog);
     printf("  Live:   %s --load <ckpt.wubu> --live [--adapt-steps 3] [--adapt-lr 1e-3] [--save <out.wubu>]\n"
            "             [--loops K] [--contrastive-loop gamma]\n", prog);
+    printf("  Seed:   %s --absorb-mother-seed <slice.safetensors> [--scale tiny|base|cluster]\n"
+           "             [--d-model D] [--save <out.wubu>]\n", prog);
 }
 
 static void write_scorecard_json(const char *path, const WuBuModel *m,
@@ -2388,6 +2391,7 @@ int main(int argc, char **argv)
     bool   omni_vocab       = false;
     bool   zephyr_selftest  = false;
     bool   plato_key_selftest = false;
+    const char *absorb_mother_seed_path = NULL;
     int    mtp_warmup_steps = 0;
     /* Wave 5B: KVFS + 1M context + 512K max-gen + Domain 01/02/05 CLI flags */
     const char *kvfs_dir = NULL;
@@ -2592,6 +2596,7 @@ int main(int argc, char **argv)
         }
         else if (strcmp(argv[i], "--zephyr-selftest") == 0)              zephyr_selftest = true;
         else if (strcmp(argv[i], "--plato-key-selftest") == 0)           plato_key_selftest = true;
+        else if (strcmp(argv[i], "--absorb-mother-seed") == 0 && i + 1 < argc) absorb_mother_seed_path = argv[++i];
         else if (strcmp(argv[i], "--delta-rank") == 0 && i + 1 < argc) {
             delta_rank = atoi(argv[++i]);
             if (delta_rank < 0) delta_rank = 0;
@@ -3667,6 +3672,82 @@ int main(int argc, char **argv)
         wubu_free(&m);
         free(val_buf);
         return rc;
+    }
+
+    if (absorb_mother_seed_path) {
+        WuBuConfig cfg = wubu_preset(scale);
+        if (d_model_cli > 0)  cfg.d_model  = (uint32_t)d_model_cli;
+        if (n_layers_cli > 0) cfg.n_layers = (uint32_t)n_layers_cli;
+        if (n_heads_cli > 0)  cfg.n_heads  = (uint32_t)n_heads_cli;
+        if (cfg.n_heads == 0u || (cfg.d_model % cfg.n_heads) != 0u) {
+            fprintf(stderr, "ERROR: d_model (%u) must be divisible by n_heads (%u)\n",
+                    cfg.d_model, cfg.n_heads);
+            return 1;
+        }
+        WuBuModel m;
+        if (load_path) {
+            if (wubu_load(&m, load_path) != 0) {
+                fprintf(stderr, "ERROR: failed to load %s\n", load_path);
+                return 1;
+            }
+        } else if (wubu_init(&m, &cfg, seed) != 0) {
+            fprintf(stderr, "ERROR: model init failed for --absorb-mother-seed\n");
+            return 1;
+        }
+        WuBuShard shard;
+        if (wubu_shard_load_header(absorb_mother_seed_path, &shard) != 0) {
+            fprintf(stderr, "ERROR: failed to parse safetensors header %s\n",
+                    absorb_mother_seed_path);
+            wubu_free(&m);
+            return 1;
+        }
+        WuBuMotherSeedCfg mcfg;
+        wubu_mother_seed_default_cfg(&mcfg);
+        mcfg.seed = (uint32_t)(seed & 0xFFFFFFFFu);
+        uint32_t row_off = 0u;
+        size_t n_absorbed = 0u;
+        uint64_t t_rows = 0u;
+        double energy_sum = 0.0, corr_min = 1.0, max_bn2 = 0.0;
+        for (size_t i = 0u; i < shard.count && row_off < m.cfg.vocab_size; i++) {
+            const WuBuShardTensorInfo *ti = &shard.tensors[i];
+            if (ti->rank != 2u && ti->rank != 1u) continue;
+            mcfg.target_row_offset = row_off;
+            WuBuMotherSeedReport rep;
+            if (wubu_plato_absorb_mother_seed_slice(&m, absorb_mother_seed_path, &shard,
+                                                    ti, 0u, 0u, &mcfg, &rep) != 0) {
+                continue;
+            }
+            row_off += (uint32_t)rep.rows_written;
+            n_absorbed++;
+            t_rows += rep.rows_written;
+            energy_sum += rep.spectral_energy;
+            if (rep.cosine_corr < corr_min) corr_min = rep.cosine_corr;
+            if (rep.max_bn2 > max_bn2) max_bn2 = rep.max_bn2;
+            printf("[WuBu mother-seed] tensor=%s rows=%llu dim=%u->%u spectral=%.4f cos_corr=%.4f max_bn2=%.4f\n",
+                   ti->name, (unsigned long long)rep.rows_written,
+                   rep.dim_in, rep.dim_out, rep.spectral_energy,
+                   rep.cosine_corr, rep.max_bn2);
+        }
+        wubu_shard_free(&shard);
+        if (n_absorbed == 0u) {
+            fprintf(stderr, "ERROR: no absorbable tensors in %s\n", absorb_mother_seed_path);
+            wubu_free(&m);
+            return 1;
+        }
+        printf("[WuBu mother-seed] absorbed=%zu rows=%llu repo=%s license=%s "
+               "spectral_energy=%.4f cos_corr_min=%.4f max_bn2=%.4f\n",
+               n_absorbed, (unsigned long long)t_rows, m.mother_seed_repo,
+               m.mother_seed_license, energy_sum / (double)n_absorbed,
+               corr_min, max_bn2);
+        if (wubu_save(&m, save_path, save_opt) == 0) {
+            printf("[WuBu mother-seed] saved %s\n", save_path);
+        } else {
+            fprintf(stderr, "ERROR: failed to save %s\n", save_path);
+            wubu_free(&m);
+            return 1;
+        }
+        wubu_free(&m);
+        return 0;
     }
 
     if (plato_key_selftest) {
