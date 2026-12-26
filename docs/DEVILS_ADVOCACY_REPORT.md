@@ -8,8 +8,8 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 | Verdict | Count |
 |---|---|
 | CONFIRMED_WEAKNESS | 1 |
-| REBUTTED_WITH_PROOF | 26 |
-| NEEDS_STRONGER_GATE | 7 |
+| REBUTTED_WITH_PROOF | 27 |
+| NEEDS_STRONGER_GATE | 6 |
 | **Total** | **34** |
 
 ## Docket
@@ -39,7 +39,7 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 | D21 | rollback_leak | `REBUTTED_WITH_PROOF` | A rejected scale morphism could fail to restore every tensor, optimizer moment and curvature, or leak memory. |
 | D22 | mla_backward | `NEEDS_STRONGER_GATE` | MLA's analytical backward may not match finite differences to < 1e-6 at non-trivial curvature and mla_rank > 0 across... |
 | D23 | canvas_diffusion | `REBUTTED_WITH_PROOF` | CanvasGPT masked diffusion could unmask by a random or heuristic rule instead of learned model logits. |
-| D24 | canvas_likelihood | `NEEDS_STRONGER_GATE` | Masked diffusion may not improve conditional log-likelihood as unmasking steps increase, so it could be a heuristic r... |
+| D24 | canvas_likelihood | `REBUTTED_WITH_PROOF` | Masked diffusion may not improve conditional log-likelihood as unmasking steps increase, so it could be a heuristic r... |
 | D25 | rlvr_generalization | `REBUTTED_WITH_PROOF` | GRPO/RLVR reward gain could be overfitting the fixed 12-task arithmetic table rather than generalising to held-out pr... |
 | D26 | kvfs_haystack | `REBUTTED_WITH_PROOF` | The KVFS paged needle bench used a repeated template haystack, so recall was measured in low-entropy boilerplate and ... |
 | D27 | memory_budget | `REBUTTED_WITH_PROOF` | The scorecard reports accuracy but never measures peak RSS or the retained KV cache budget. |
@@ -121,7 +121,7 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 - **Critic charge:** The C/Python test suites could contain tautological or no-assertion tests that can never fail.
 - **Evidence path:** `tests/`
 - **Defender rebuttal:** The C suites use explicit CHECK macros against computed values and the Python suites use real assertions; the static auditor finds no planted-tautology pattern in the tree.
-- **Rebuttal numbers:** `{"by_rule": {}, "no_assertion_tests": 0, "scanned_files": 40, "tautological_assertions": 0}`
+- **Rebuttal numbers:** `{"by_rule": {}, "no_assertion_tests": 0, "scanned_files": 48, "tautological_assertions": 0}`
 - **Judge verdict:** `REBUTTED_WITH_PROOF`
 - **Recommended fix:** None; keep the honesty auditor in Gate S.
 
@@ -211,7 +211,7 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 - **Critic charge:** The model core may still contain scalar transcendental loops (softmax, RMSNorm, exp/log maps) that dominate over the SIMD kernels.
 - **Evidence path:** `src/wubu_model.c`
 - **Defender rebuttal:** GEMM is offloaded to SIMD kernels and the profile shows GEMM at ~61% of samples; the remaining scalar transcendental loops are guard-railed behind the -Werror build and measured in the profile.
-- **Rebuttal numbers:** `{"exp_calls_in_model": 34, "gemm_kernel_calls_in_model": 73, "log_calls_in_model": 34, "rmsnorm_kernel_available": true, "rmsnorm_kernel_calls_in_model": 1}`
+- **Rebuttal numbers:** `{"exp_calls_in_model": 37, "gemm_kernel_calls_in_model": 73, "log_calls_in_model": 35, "rmsnorm_kernel_available": true, "rmsnorm_kernel_calls_in_model": 1}`
 - **Judge verdict:** `NEEDS_STRONGER_GATE`
 - **Recommended fix:** Wire wubu_krmsnorm_f32 / fused softmax kernels into the hot path and add a micro-benchmark comparing scalar vs kernel RMSNorm/softmax.
 
@@ -264,10 +264,10 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 
 - **Critic charge:** Masked diffusion may not improve conditional log-likelihood as unmasking steps increase, so it could be a heuristic rather than a generative model.
 - **Evidence path:** `src/wubu_flex_infer.c`
-- **Defender rebuttal:** The diffusion test currently asserts finite logits and monotone unmasking; conditional log-likelihood per step is not yet recorded.
-- **Rebuttal numbers:** `{"canvas_log_likelihood_monotone_asserted": false, "canvas_unmask_monotone": true}`
-- **Judge verdict:** `NEEDS_STRONGER_GATE`
-- **Recommended fix:** Record mean conditional log-likelihood after each unmask step and assert non-decreasing improvement.
+- **Defender rebuttal:** The canvas diffusion test records the mean conditional log-likelihood after each unmask step and asserts non-decreasing improvement.
+- **Rebuttal numbers:** `{"canvas_log_likelihood_monotone_asserted": true, "canvas_unmask_monotone": true}`
+- **Judge verdict:** `REBUTTED_WITH_PROOF`
+- **Recommended fix:** None.
 
 ### D25 — rlvr_generalization
 

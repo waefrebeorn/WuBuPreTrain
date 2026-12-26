@@ -120,7 +120,7 @@
       "rebuttal_numbers": {
         "by_rule": {},
         "no_assertion_tests": 0,
-        "scanned_files": 40,
+        "scanned_files": 48,
         "tautological_assertions": 0
       },
       "recommended_fix": "None; keep the honesty auditor in Gate S."
@@ -309,9 +309,9 @@
       "id": "D18",
       "judge_verdict": "NEEDS_STRONGER_GATE",
       "rebuttal_numbers": {
-        "exp_calls_in_model": 34,
+        "exp_calls_in_model": 37,
         "gemm_kernel_calls_in_model": 73,
-        "log_calls_in_model": 34,
+        "log_calls_in_model": 35,
         "rmsnorm_kernel_available": true,
         "rmsnorm_kernel_calls_in_model": 1
       },
@@ -389,15 +389,15 @@
     {
       "category": "canvas_likelihood",
       "critic_charge": "Masked diffusion may not improve conditional log-likelihood as unmasking steps increase, so it could be a heuristic rather than a generative model.",
-      "defender_rebuttal": "The diffusion test currently asserts finite logits and monotone unmasking; conditional log-likelihood per step is not yet recorded.",
+      "defender_rebuttal": "The canvas diffusion test records the mean conditional log-likelihood after each unmask step and asserts non-decreasing improvement.",
       "evidence_path": "src/wubu_flex_infer.c",
       "id": "D24",
-      "judge_verdict": "NEEDS_STRONGER_GATE",
+      "judge_verdict": "REBUTTED_WITH_PROOF",
       "rebuttal_numbers": {
-        "canvas_log_likelihood_monotone_asserted": false,
+        "canvas_log_likelihood_monotone_asserted": true,
         "canvas_unmask_monotone": true
       },
-      "recommended_fix": "Record mean conditional log-likelihood after each unmask step and assert non-decreasing improvement."
+      "recommended_fix": "None."
     },
     {
       "category": "rlvr_generalization",
@@ -660,7 +660,7 @@
       "unique_ids": 2000
     },
     "mla_canvas": {
-      "canvas_log_likelihood_monotone_asserted": false,
+      "canvas_log_likelihood_monotone_asserted": true,
       "canvas_unmask_monotone": true,
       "canvas_uses_live_model_logits": true,
       "fd_gate_is_1e6": true,
@@ -697,9 +697,9 @@
       "heldout_suite_path": "tests/test_flex_train.c"
     },
     "scalar_hotspots": {
-      "exp_calls_in_model": 34,
+      "exp_calls_in_model": 37,
       "gemm_kernel_calls_in_model": 73,
-      "log_calls_in_model": 34,
+      "log_calls_in_model": 35,
       "rmsnorm_kernel_available": true,
       "rmsnorm_kernel_calls_in_model": 1
     },
@@ -711,16 +711,34 @@
       "fixed_512_before_fix": 7,
       "fixed_512_count": 2,
       "fixed_64_arrays": [
-        "src/wubu_ball_moe.c:chosen",
+        "src/wubu_ball_attn.c:mask",
+        "src/wubu_ball_moe.c:dummy",
+        "src/wubu_ball_moe.c:out2",
+        "src/wubu_ball_ttc.c:created",
+        "src/wubu_ball_ttc.c:created",
+        "src/wubu_bitball.c:weights",
+        "src/wubu_bitball.c:grad_shadow",
+        "src/wubu_bitball.c:grad_scales",
+        "src/wubu_bitball.c:dequant",
+        "src/wubu_bitball.c:shadow_before",
+        "src/wubu_bitball.c:scales_before",
+        "src/wubu_bitball.c:aerated_shadow",
+        "src/wubu_bitball.c:scales_expected",
+        "src/wubu_byte_patch.c:stack_accumulator",
         "src/wubu_hive_mesh.c:y",
         "src/wubu_hive_mesh.c:z",
         "src/wubu_hive_mesh.c:neg_base",
+        "src/wubu_kvfs.c:x",
+        "src/wubu_kvfs.c:sf2",
+        "src/wubu_kvfs.c:st",
+        "src/wubu_kvfs.c:orig",
         "src/wubu_main.c:gen_tokens",
         "src/wubu_main.c:gen_copy",
         "src/wubu_model.c:d_c_h",
         "src/wubu_model.c:max_bn2_per_worker",
         "src/wubu_model.c:worker_scratch_cap",
         "src/wubu_model.c:worker_scratch_cap",
+        "src/wubu_model.c:junk",
         "src/wubu_omni_reason.c:coeff",
         "src/wubu_omni_reason.c:sorted",
         "src/wubu_omni_reason.c:energy",
@@ -730,13 +748,16 @@
         "src/wubu_omni_unify.c:wav",
         "src/wubu_omni_unify.c:outbuf",
         "src/wubu_omni_unify.c:back",
+        "src/wubu_omni_unify.c:pcm",
         "src/wubu_opt.c:Xb",
+        "src/wubu_opt.c:x",
+        "src/wubu_opt.c:g2",
         "src/wubu_pretrain.c:z0",
         "src/wubu_pretrain.c:du1",
         "src/wubu_pretrain.c:z0"
       ],
       "fixed_64_before_fix": 4,
-      "fixed_64_count": 23,
+      "fixed_64_count": 44,
       "hive_guards_dim_gt64": true,
       "model_dimension_bound_arrays": 71,
       "model_fixed_512_arrays": [],
@@ -800,7 +821,7 @@
         "resident_recall": 37.5,
         "uniform_recall": false
       },
-      "peak_rss_kb": 41996,
+      "peak_rss_kb": 65236,
       "silent_fallbacks": {
         "findings": [],
         "n_findings": 0,
@@ -813,7 +834,7 @@
       "findings": [],
       "n_findings": 0,
       "passed": true,
-      "scanned_files": 40
+      "scanned_files": 48
     },
     "meta_linguistic": {
       "accuracy": {
@@ -936,7 +957,7 @@
   },
   "verdict_counts": {
     "CONFIRMED_WEAKNESS": 1,
-    "NEEDS_STRONGER_GATE": 7,
-    "REBUTTED_WITH_PROOF": 26
+    "NEEDS_STRONGER_GATE": 6,
+    "REBUTTED_WITH_PROOF": 27
   }
 }

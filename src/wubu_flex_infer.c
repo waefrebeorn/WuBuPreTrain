@@ -2476,7 +2476,49 @@ typedef struct {
     uint32_t pos;
     double confidence;
     uint32_t token;
+    double logprob;
+    int have_logprob;
 } WuBuUnmaskCandidate;
+
+static int wubu_diffusion_logprob(const float *logits, uint32_t vocab,
+                                  uint32_t token, double *out_logprob)
+{
+    if (!logits || !out_logprob || vocab == 0u || token >= vocab) {
+        return 0;
+    }
+    double maxv = -INFINITY;
+    for (uint32_t i = 0; i < vocab; i++) {
+        if (!wubu_finite_f32(logits[i])) {
+            continue;
+        }
+        double v = (double)logits[i];
+        if (v > maxv) {
+            maxv = v;
+        }
+    }
+    if (!wubu_finite_f64(maxv) || !wubu_finite_f32(logits[token])) {
+        return 0;
+    }
+    double sum = 0.0;
+    for (uint32_t i = 0; i < vocab; i++) {
+        if (!wubu_finite_f32(logits[i])) {
+            continue;
+        }
+        double d = (double)logits[i] - maxv;
+        if (d > -745.0) {
+            sum += exp(d);
+        }
+    }
+    if (!(sum > 0.0) || !wubu_finite_f64(sum)) {
+        return 0;
+    }
+    double lp = (double)logits[token] - (maxv + log(sum));
+    if (!wubu_finite_f64(lp)) {
+        return 0;
+    }
+    *out_logprob = lp;
+    return 1;
+}
 
 static int wubu_unmask_desc(const void *pa, const void *pb)
 {
@@ -2565,6 +2607,8 @@ int wubu_diffusion_unmask(const WuBuDiffusionConfig *cfg,
 
     double conf_sum = 0.0;
     uint32_t conf_count = 0u;
+    double cond_loglik_sum = 0.0;
+    uint64_t cond_loglik_count = 0u;
     uint32_t steps_used = 0u;
     double last_entropy = 0.0;
 
@@ -2621,6 +2665,12 @@ int wubu_diffusion_unmask(const WuBuDiffusionConfig *cfg,
             cand[nc].pos = pos;
             cand[nc].confidence = conf;
             cand[nc].token = tok;
+            cand[nc].have_logprob =
+                wubu_diffusion_logprob(row, cfg->vocab, tok,
+                                       &cand[nc].logprob);
+            if (!cand[nc].have_logprob) {
+                cand[nc].logprob = 0.0;
+            }
             step_conf_sum += conf;
             step_ent_sum += ent;
             nc++;
@@ -2656,15 +2706,26 @@ int wubu_diffusion_unmask(const WuBuDiffusionConfig *cfg,
             want = nc;
         }
         double step_conf = 0.0;
+        double step_ll_sum = 0.0;
+        uint32_t step_ll_count = 0u;
         for (uint32_t k = 0; k < want; k++) {
             out_grid[cand[k].pos] = cand[k].token;
             conf_sum += cand[k].confidence;
             conf_count++;
             step_conf += cand[k].confidence;
+            if (cand[k].have_logprob) {
+                step_ll_sum += cand[k].logprob;
+                step_ll_count++;
+            }
         }
+        cond_loglik_sum += step_ll_sum;
+        cond_loglik_count += step_ll_count;
         masked = (masked > want) ? (masked - want) : 0u;
         double mean_step_conf = (want > 0u) ? step_conf / (double)want : 0.0;
         double mean_ent_step = (double)step_ent_sum / (double)nc;
+        double mean_step_ll = (step_ll_count > 0u)
+                                  ? step_ll_sum / (double)step_ll_count
+                                  : 0.0;
         last_entropy = mean_ent_step;
         if (stats) {
             stats->unmasked_total += want;
@@ -2675,6 +2736,7 @@ int wubu_diffusion_unmask(const WuBuDiffusionConfig *cfg,
                 stats->step_remaining[hi] = masked;
                 stats->step_confidence[hi] = mean_step_conf;
                 stats->step_entropy[hi] = mean_ent_step;
+                stats->step_cond_loglik[hi] = mean_step_ll;
             }
         }
     }
@@ -2684,6 +2746,10 @@ int wubu_diffusion_unmask(const WuBuDiffusionConfig *cfg,
         stats->remaining_masked = masked;
         stats->mean_confidence = conf_count > 0u ? conf_sum / (double)conf_count : 0.0;
         stats->final_entropy_bits = last_entropy;
+        stats->mean_cond_loglik =
+            cond_loglik_count > 0u
+                ? cond_loglik_sum / (double)cond_loglik_count
+                : 0.0;
     }
     free(workspace);
     return (masked == 0u) ? WUBU_FLEX_OK : WUBU_FLEX_ERR_CAPACITY;
