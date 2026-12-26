@@ -2437,6 +2437,7 @@ void wubu_free(WuBuModel *m)
     free(m->opt_v);
     free(m->opt_muon);
     free(m->ema_params);
+    wubu_model_distill_detach(m);
     memset(m, 0, sizeof(*m));
 }
 
@@ -4340,7 +4341,12 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                                         bool include_z_loss,
                                         bool include_mtp_loss,
                                         double mtp_weight_override,
-                                        bool last_pos_only)
+                                        bool last_pos_only,
+                                        float *out_all_logits,
+                                        float *out_hidden,
+                                        const float *ext_logit_grad,
+                                        const float *ext_hidden_grad,
+                                        float ce_scale)
 {
     const uint32_t L32 = m->cfg.n_layers;
     const uint32_t K   = (active_loops < 1u) ? 1u
@@ -5305,6 +5311,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
     const float *lm_b = m->params + m->off_lm_b;
 
     rmsnorm_fwd(h_byte, ln_f, xf, rrmsf, T, D);
+    if (out_hidden) memcpy(out_hidden, xf, T * D * sizeof(float));
     if (lm_factor) {
         const size_t Rlm = (size_t)m->cfg.lm_rank;
         float *hr = (float *)malloc(T * Rlm * sizeof(float));
@@ -5328,6 +5335,16 @@ static double seq_forward_backward_impl(const WuBuModel *m,
 
     const double softcap = (m->cfg.logit_softcap > 0.0f) ? (double)m->cfg.logit_softcap : 0.0;
 
+    if (out_all_logits) {
+        for (size_t t = 0; t < T; t++) {
+            for (size_t v = 0; v < V; v++) {
+                double z = (double)logits[t * V + v] + (double)lm_b[v];
+                if (softcap > 0.0) z = softcap * tanh(z / softcap);
+                out_all_logits[t * V + v] = (float)z;
+            }
+        }
+    }
+
     if (out_last_logits) {
         const float *lt_last = logits + (T - 1) * V;
         for (size_t v = 0; v < V; v++) {
@@ -5350,6 +5367,10 @@ static double seq_forward_backward_impl(const WuBuModel *m,
     }
 
     double total_loss = 0.0;
+    double lm_b_snap[WUBU_MODEL_MAX_VOCAB];
+    if (grad_accum && ce_scale != 1.0f) {
+        for (size_t v = 0; v < V; v++) lm_b_snap[v] = grad_accum[m->off_lm_b + v];
+    }
     const double inv_T = last_pos_only ? 1.0 : (1.0 / (double)T);
     const double zl = (include_z_loss && !last_pos_only && m->cfg.z_loss > 0.0f) ? (double)m->cfg.z_loss : 0.0;
     for (size_t t = 0; t < T; t++) {
@@ -5360,6 +5381,24 @@ static double seq_forward_backward_impl(const WuBuModel *m,
     }
     if (last_pos_only && T > 1u && grad_accum) {
         memset(logits, 0, (T - 1u) * V * sizeof(float));
+    }
+    if (ce_scale != 1.0f) {
+        for (size_t i = 0; i < T * V; i++) logits[i] *= ce_scale;
+        total_loss *= (double)ce_scale;
+        if (grad_accum) {
+            for (size_t v = 0; v < V; v++) {
+                double delta = grad_accum[m->off_lm_b + v] - lm_b_snap[v];
+                grad_accum[m->off_lm_b + v] = lm_b_snap[v] + delta * (double)ce_scale;
+            }
+        }
+    }
+    if (ext_logit_grad && grad_accum) {
+        for (size_t v = 0; v < V; v++) {
+            double gb = 0.0;
+            for (size_t t = 0; t < T; t++) gb += (double)ext_logit_grad[t * V + v];
+            grad_accum[m->off_lm_b + v] += gb;
+        }
+        for (size_t i = 0; i < T * V; i++) logits[i] += ext_logit_grad[i];
     }
 
     if (out_max_ball_norm2) *out_max_ball_norm2 = max_bn2;
@@ -5532,6 +5571,10 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         accum_f32_to_f64(grad_accum + m->off_lm_w, dw_tmp, V * D);
         /* d_xf lives in `dx_byte` temporarily (T*D) */
         wubu_model_gemm(T, D, V, logits, false, lm_w, false, dx_byte, false, &tcfg, NULL);
+    }
+
+    if (ext_hidden_grad && grad_accum) {
+        for (size_t i = 0; i < T * D; i++) dx_byte[i] += ext_hidden_grad[i];
     }
 
     /* ---- Backward: MTP heads -> accumulate into d_xf (dx_byte) & grads ---- */
@@ -6688,7 +6731,8 @@ double wubu_seq_forward_backward(const WuBuModel *m,
     return seq_forward_backward_impl(m, tokens, seq_len,
                                      effective_loops(&m->cfg),
                                      grad_accum, (double)m->cfg.lambda_conf,
-                                     out_max_ball_norm2, NULL, NULL, NULL, true, true, 0.0, false);
+                                     out_max_ball_norm2, NULL, NULL, NULL, true, true, 0.0, false,
+                                     NULL, NULL, NULL, NULL, 1.0f);
 }
 
 double wubu_seq_forward_backward_loops(const WuBuModel *m,
@@ -6703,7 +6747,8 @@ double wubu_seq_forward_backward_loops(const WuBuModel *m,
                                                            : active_loops);
     return seq_forward_backward_impl(m, tokens, seq_len, k,
                                      grad_accum, (double)m->cfg.lambda_conf,
-                                     out_max_ball_norm2, NULL, NULL, NULL, true, true, 0.0, false);
+                                     out_max_ball_norm2, NULL, NULL, NULL, true, true, 0.0, false,
+                                     NULL, NULL, NULL, NULL, 1.0f);
 }
 
 double wubu_seq_last_token_loss_grad(const WuBuModel *m,
@@ -6716,7 +6761,8 @@ double wubu_seq_last_token_loss_grad(const WuBuModel *m,
     return seq_forward_backward_impl(m, tokens, n_tokens - 1u,
                                      effective_loops(&m->cfg),
                                      grad_accum, 0.0, out_max_ball_norm2,
-                                     NULL, NULL, NULL, false, false, 0.0, true);
+                                     NULL, NULL, NULL, false, false, 0.0, true,
+                                     NULL, NULL, NULL, NULL, 1.0f);
 }
 
 int wubu_probe_geometric_bn2(const WuBuModel *m,
@@ -6728,7 +6774,8 @@ int wubu_probe_geometric_bn2(const WuBuModel *m,
     double loss = seq_forward_backward_impl(m, tokens, seq_len,
                                             effective_loops(&m->cfg),
                                             NULL, 0.0, &bn2, NULL,
-                                            NULL, NULL, false, false, 0.0, false);
+                                            NULL, NULL, false, false, 0.0, false,
+                                            NULL, NULL, NULL, NULL, 1.0f);
     *out_bn2 = bn2;
     return isfinite(loss) ? 0 : -2;
 }
@@ -6744,8 +6791,353 @@ int wubu_seq_logits(const WuBuModel *m,
                      : (active_loops > WUBU_MODEL_MAX_LOOPS ? WUBU_MODEL_MAX_LOOPS
                                                            : active_loops);
     (void)seq_forward_backward_impl(m, tokens, seq_len, k,
-                                    NULL, 0.0, NULL, out_logits_256, NULL, NULL, false, false, 0.0, false);
+                                    NULL, 0.0, NULL, out_logits_256, NULL, NULL, false, false, 0.0, false,
+                                            NULL, NULL, NULL, NULL, 1.0f);
     return 0;
+}
+
+/* ======================================================================== *
+ * Plato's Key Manifold Distillation ("Manifold Theft")
+ *
+ * Live student absorbs a teacher checkpoint through
+ *   (1-a) CE  +  a * T^2 * KL(softmax(z_T/T) || softmax(z_S/T))
+ *            +  b * HyperbolicInfoNCE(exp_0(h_S), exp_0(P h_T))
+ * where P is a learned tangent-space alignment projection so teacher and
+ * student may have different d_model / n_layers.
+ * ======================================================================== */
+
+typedef struct {
+    const WuBuModel    *teacher;
+    WuBuDistillConfig   cfg;
+    float              *proj;      /* [d_student x d_teacher] */
+    double              last_kl;
+    double              last_infonce;
+    double              last_total;
+} WuBuDistillState;
+
+static uint64_t distill_splitmix64(uint64_t *state)
+{
+    uint64_t z = (*state += UINT64_C(0x9E3779B97F4A7C15));
+    z = (z ^ (z >> 30)) * UINT64_C(0xBF58476D1CE4E5B9);
+    z = (z ^ (z >> 27)) * UINT64_C(0x94D049BB133111EB);
+    return z ^ (z >> 31);
+}
+
+void wubu_distill_default_cfg(WuBuDistillConfig *cfg)
+{
+    if (!cfg) return;
+    cfg->alpha        = 0.5;
+    cfg->temperature  = 2.0;
+    cfg->infonce      = 0.05;
+    cfg->infonce_temp = 0.5;
+    cfg->curvature    = 0.0;   /* 0 => use the student's layer-0 curvature */
+    cfg->proj_lr      = 1e-3;
+    cfg->infonce_neg  = 8;
+}
+
+bool wubu_model_distill_active(const WuBuModel *m)
+{
+    if (!m || !m->distill) return false;
+    const WuBuDistillState *ds = (const WuBuDistillState *)m->distill;
+    return ds->teacher != NULL;
+}
+
+int wubu_model_distill_attach(WuBuModel *m, const WuBuModel *teacher,
+                              const WuBuDistillConfig *cfg)
+{
+    if (!m || !teacher || !cfg) return -1;
+    if (!(cfg->alpha > 0.0) && !(cfg->infonce > 0.0)) return -1;
+    if (!(cfg->temperature > 0.0) || !(cfg->infonce_temp > 0.0)) return -1;
+    if (cfg->alpha > 1.0 || cfg->alpha < 0.0) return -1;
+    if (cfg->infonce < 0.0) return -1;
+    if (m->cfg.vocab_size != teacher->cfg.vocab_size) return -1;
+    if (m->cfg.d_model == 0u || teacher->cfg.d_model == 0u) return -1;
+
+    wubu_model_distill_detach(m);
+
+    WuBuDistillState *ds = (WuBuDistillState *)calloc(1, sizeof *ds);
+    if (!ds) return -1;
+    const size_t Ds = (size_t)m->cfg.d_model;
+    const size_t Dt = (size_t)teacher->cfg.d_model;
+    ds->proj = (float *)calloc(Ds * Dt, sizeof(float));
+    if (!ds->proj) { free(ds); return -1; }
+
+    uint64_t rng = UINT64_C(0x5755425544495354) ^ (uint64_t)(Ds * 1315423911u + Dt * 2654435761u);
+    double scale = 1.0 / sqrt((double)Dt);
+    for (size_t i = 0; i < Ds * Dt; i++) {
+        double u = (double)(distill_splitmix64(&rng) >> 11) * (1.0 / 9007199254740992.0);
+        ds->proj[i] = (float)((2.0 * u - 1.0) * scale);
+    }
+    if (Ds == Dt) {
+        for (size_t i = 0; i < Ds; i++) ds->proj[i * Dt + i] += 1.0f;
+    }
+
+    ds->teacher = teacher;
+    ds->cfg = *cfg;
+    if (!(ds->cfg.curvature > 0.0)) {
+        ds->cfg.curvature = (m->cfg.euclidean_mode == 0u) ? wubu_layer_curvature(m, 0u) : 1.0;
+    }
+    if (ds->cfg.infonce_neg == 0u) ds->cfg.infonce_neg = 1u;
+
+    m->distill = ds;
+    return 0;
+}
+
+void wubu_model_distill_detach(WuBuModel *m)
+{
+    if (!m || !m->distill) return;
+    WuBuDistillState *ds = (WuBuDistillState *)m->distill;
+    free(ds->proj);
+    free(ds);
+    m->distill = NULL;
+}
+
+double wubu_model_distill_last_loss(const WuBuModel *m, double *out_kl, double *out_infonce)
+{
+    const WuBuDistillState *ds = (m && m->distill) ? (const WuBuDistillState *)m->distill : NULL;
+    double total = ds ? ds->last_total : 0.0;
+    if (out_kl) *out_kl = ds ? ds->last_kl : 0.0;
+    if (out_infonce) *out_infonce = ds ? ds->last_infonce : 0.0;
+    return total;
+}
+
+/* Forward-only pass that also returns every position's logits and the final
+ * hidden state (ln_f-normalized trunk output) needed by the teacher alignment. */
+static int seq_forward_logits_hidden(const WuBuModel *m, const uint8_t *tokens,
+                                     size_t seq_len, uint32_t active_loops,
+                                     float *out_logits, float *out_hidden)
+{
+    (void)seq_forward_backward_impl(m, tokens, seq_len, active_loops,
+                                    NULL, 0.0, NULL, NULL, NULL, NULL,
+                                    false, false, 0.0, false,
+                                    out_logits, out_hidden, NULL, NULL, 1.0f);
+    return 0;
+}
+
+/* Hyperbolic InfoNCE whose gradient is returned both for the student ball
+ * anchors and for the (projected) teacher positives. */
+static double distill_infonce_grad(size_t n, uint32_t dim, double c, double tau,
+                                   const double *sball, const double *pball,
+                                   const double *nball, size_t n_neg,
+                                   double *gs, double *gp)
+{
+    double invN = 1.0 / (double)n;
+    double total = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        const double *s = sball + i * dim;
+        const double *p = pball + i * dim;
+        double dpos = 0.0;
+        double *gsp = gs + i * dim;
+        double *gpp = gp + i * dim;
+        double *gs_tmp = (double *)calloc(dim, sizeof(double));
+        double *gp_tmp = (double *)calloc(dim, sizeof(double));
+        double *sn_tmp = (double *)calloc(dim, sizeof(double));
+        double *dn_tmp = (double *)calloc(dim, sizeof(double));
+        const double *neg = nball + i * n_neg * dim;
+        double *dneg = (double *)calloc(n_neg > 0 ? n_neg : 1, sizeof(double));
+        double *pneg = (double *)calloc(n_neg > 0 ? n_neg : 1, sizeof(double));
+        if (!gs_tmp || !gp_tmp || !sn_tmp || !dn_tmp || !dneg || !pneg) {
+            free(gs_tmp); free(gp_tmp); free(sn_tmp); free(dn_tmp);
+            free(dneg); free(pneg);
+            return -1.0;
+        }
+        dpos = wubu_poincare_dist_bwd(c, s, p, 1.0, gsp, gpp, NULL, dim);
+
+        double mx = -dpos / tau;
+        for (size_t j = 0; j < n_neg; j++) {
+            const double *nj = neg + j * dim;
+            dneg[j] = wubu_poincare_dist_bwd(c, s, nj, 1.0, sn_tmp, dn_tmp, NULL, dim);
+            double ln = -dneg[j] / tau;
+            if (ln > mx) mx = ln;
+        }
+        double zsum = exp(-dpos / tau - mx);
+        for (size_t j = 0; j < n_neg; j++) {
+            pneg[j] = exp(-dneg[j] / tau - mx);
+            zsum += pneg[j];
+        }
+        double ppos = exp(-dpos / tau - mx) / zsum;
+        total += (mx + dpos / tau) + log(zsum);
+
+        double cpos = invN * (1.0 - ppos) / tau;
+        for (uint32_t k = 0; k < dim; k++) {
+            gs_tmp[k] = cpos * gsp[k];
+            gp_tmp[k] = cpos * gpp[k];
+        }
+        for (size_t j = 0; j < n_neg; j++) {
+            double cn = -invN * pneg[j] / zsum / tau;
+            const double *nj = neg + j * dim;
+            wubu_poincare_dist_bwd(c, s, nj, cn, sn_tmp, dn_tmp, NULL, dim);
+            for (uint32_t k = 0; k < dim; k++) gs_tmp[k] += sn_tmp[k];
+        }
+        for (uint32_t k = 0; k < dim; k++) {
+            gsp[k] = gs_tmp[k];
+            gpp[k] = gp_tmp[k];
+        }
+        free(gs_tmp); free(gp_tmp); free(sn_tmp); free(dn_tmp);
+        free(dneg); free(pneg);
+    }
+    return total * invN;
+}
+
+double wubu_seq_distill_grad(const WuBuModel *m, const uint8_t *tokens, size_t seq_len,
+                             uint32_t active_loops, double *grad_accum,
+                             double *out_max_ball_norm2, double mtp_weight_override,
+                             float **scratch_buf, size_t *scratch_cap)
+{
+    if (!m || !tokens || !grad_accum) return 0.0;
+    WuBuDistillState *ds = (WuBuDistillState *)m->distill;
+    if (!ds || !ds->teacher) {
+        return seq_forward_backward_impl(m, tokens, seq_len, active_loops, grad_accum,
+                                         (double)m->cfg.lambda_conf, out_max_ball_norm2,
+                                         NULL, scratch_buf, scratch_cap, true, true,
+                                         mtp_weight_override, false,
+                                         NULL, NULL, NULL, NULL, 1.0f);
+    }
+
+    const WuBuModel *teacher = ds->teacher;
+    const WuBuDistillConfig *cfg = &ds->cfg;
+    const size_t T  = seq_len;
+    const size_t V  = (size_t)m->cfg.vocab_size;
+    const size_t D  = (size_t)m->cfg.d_model;
+    const size_t Dt = (size_t)teacher->cfg.d_model;
+    const double c  = cfg->curvature;
+
+    float *zs  = (float *)malloc(T * V * sizeof(float));
+    float *zt  = (float *)malloc(T * V * sizeof(float));
+    float *hs  = (float *)malloc(T * D * sizeof(float));
+    float *ht  = (float *)malloc(T * Dt * sizeof(float));
+    float *glogit = (float *)calloc(T * V, sizeof(float));
+    float *ghid   = (float *)calloc(T * D, sizeof(float));
+    if (!zs || !zt || !hs || !ht || !glogit || !ghid) {
+        free(zs); free(zt); free(hs); free(ht); free(glogit); free(ghid);
+        return seq_forward_backward_impl(m, tokens, seq_len, active_loops, grad_accum,
+                                         (double)m->cfg.lambda_conf, out_max_ball_norm2,
+                                         NULL, scratch_buf, scratch_cap, true, true,
+                                         mtp_weight_override, false,
+                                         NULL, NULL, NULL, NULL, 1.0f);
+    }
+    seq_forward_logits_hidden(m, tokens, T, active_loops, zs, hs);
+    seq_forward_logits_hidden(teacher, tokens, T, active_loops, zt, ht);
+
+    double kl_loss = 0.0, infonce_loss = 0.0;
+    const double softcap = (m->cfg.logit_softcap > 0.0f) ? (double)m->cfg.logit_softcap : 0.0;
+
+    /* ---- Temperature-scaled KL logit distillation ---- */
+    if (cfg->alpha > 0.0) {
+        WuBuPlatoDistillCfg pcfg;
+        wubu_plato_distill_default_cfg(&pcfg);
+        pcfg.temperature = cfg->temperature;
+        pcfg.alpha_repr  = 0.0;
+        pcfg.alpha_kl    = cfg->alpha;
+        WuBuPlatoTeacherView tv[1];
+        memset(tv, 0, sizeof tv);
+        tv[0].weight = 1.0;
+        tv[0].logits = zt;
+        double lkl = 0.0;
+        (void)wubu_plato_distill_loss_grad(&pcfg, T, 0u, (uint32_t)V,
+                                           NULL, zs, tv, 1u,
+                                           NULL, glogit, NULL, &lkl);
+        kl_loss = lkl;
+        if (softcap > 0.0) {
+            for (size_t i = 0; i < T * V; i++) {
+                double u = (double)zs[i] / softcap;
+                double jac = 1.0 - u * u;
+                if (jac < 0.0) jac = 0.0;
+                glogit[i] = (float)((double)glogit[i] * jac);
+            }
+        }
+    }
+
+    /* ---- Hyperbolic InfoNCE over hidden states (learned alignment) ---- */
+    if (cfg->infonce > 0.0) {
+        double *us = (double *)calloc(T * D, sizeof(double));
+        double *up = (double *)calloc(T * D, sizeof(double));
+        double *sb = (double *)calloc(T * D, sizeof(double));
+        double *pb = (double *)calloc(T * D, sizeof(double));
+        double *gsb = (double *)calloc(T * D, sizeof(double));
+        double *gpb = (double *)calloc(T * D, sizeof(double));
+        size_t n_neg = cfg->infonce_neg;
+        if (n_neg + 1u > T) n_neg = (T > 1u) ? (T - 1u) : 0u;
+        double *nball = (double *)calloc(T * (n_neg ? n_neg : 1u) * D, sizeof(double));
+        if (!us || !up || !sb || !pb || !gsb || !gpb || !nball) {
+            free(us); free(up); free(sb); free(pb); free(gsb); free(gpb); free(nball);
+        } else {
+            double hscale = 1.0 / sqrt((double)D);
+            for (size_t t = 0; t < T; t++) {
+                const float *h = hs + t * D;
+                for (size_t i = 0; i < D; i++) us[t * D + i] = (double)h[i] * hscale;
+                /* projection: up[t] = P * ht[t] */
+                for (size_t i = 0; i < D; i++) {
+                    double acc = 0.0;
+                    const float *prow = ds->proj + i * Dt;
+                    const float *hrow = ht + t * Dt;
+                    for (size_t j = 0; j < Dt; j++) acc += (double)prow[j] * (double)hrow[j];
+                    up[t * D + i] = acc;
+                }
+                wubu_exp_map_zero(c, us + t * D, sb + t * D, D);
+                wubu_exp_map_zero(c, up + t * D, pb + t * D, D);
+            }
+            if (n_neg > 0u) {
+                size_t step = (T - 1u) / n_neg;
+                if (step < 1u) step = 1u;
+                for (size_t t = 0; t < T; t++) {
+                    for (size_t j = 0; j < n_neg; j++) {
+                        size_t idx = (t + (j + 1u) * step) % T;
+                        if (idx == t) idx = (idx + 1u) % T;
+                        memcpy(nball + (t * n_neg + j) * D, pb + idx * D, D * sizeof(double));
+                    }
+                }
+            }
+            if (n_neg > 0u) {
+                infonce_loss = distill_infonce_grad(T, (uint32_t)D, c, cfg->infonce_temp,
+                                                    sb, pb, nball, n_neg, gsb, gpb);
+                if (infonce_loss >= 0.0) {
+                    infonce_loss *= cfg->infonce;
+                    /* chain through exp_0 to the tangent vectors */
+                    for (size_t t = 0; t < T; t++) {
+                        double gu_s[256], gu_p[256];
+                        double *v1 = (D <= 256u) ? gu_s : (double *)malloc(D * sizeof(double));
+                        double *v2 = (D <= 256u) ? gu_p : (double *)malloc(D * sizeof(double));
+                        if (!v1 || !v2) { free(v1); free(v2); continue; }
+                        wubu_exp_map_zero_bwd(c, us + t * D, gsb + t * D, v1, NULL, D);
+                        wubu_exp_map_zero_bwd(c, up + t * D, gpb + t * D, v2, NULL, D);
+                        /* student hidden gradient: beta * dL/dh_S */
+                        for (size_t i = 0; i < D; i++) {
+                            ghid[t * D + i] += (float)(cfg->infonce * v1[i] * hscale);
+                        }
+                        /* learned alignment projection: dL/dP += g_up (x) h_t */
+                        double clip = 0.0;
+                        for (size_t i = 0; i < D; i++) clip += v2[i] * v2[i];
+                        clip = sqrt(clip);
+                        double pscale = (clip > 4.0) ? (4.0 / clip) : 1.0;
+                        for (size_t i = 0; i < D; i++) {
+                            float *prow = ds->proj + i * Dt;
+                            double gi = cfg->proj_lr * pscale * cfg->infonce * v2[i];
+                            const float *hrow = ht + t * Dt;
+                            for (size_t j = 0; j < Dt; j++) {
+                                prow[j] = (float)((double)prow[j] - gi * (double)hrow[j]);
+                            }
+                        }
+                        if (v1 != gu_s) free(v1);
+                        if (v2 != gu_p) free(v2);
+                    }
+                }
+            }
+            free(us); free(up); free(sb); free(pb); free(gsb); free(gpb); free(nball);
+        }
+    }
+
+    double loss = seq_forward_backward_impl(m, tokens, seq_len, active_loops, grad_accum,
+                                            (double)m->cfg.lambda_conf, out_max_ball_norm2,
+                                            NULL, NULL, NULL, true, true,
+                                            mtp_weight_override, false,
+                                            NULL, NULL, glogit, ghid, (float)(1.0 - cfg->alpha));
+    ds->last_kl = kl_loss;
+    ds->last_infonce = infonce_loss;
+    ds->last_total = loss + kl_loss + infonce_loss;
+
+    free(zs); free(zt); free(hs); free(ht); free(glogit); free(ghid);
+    return ds->last_total;
 }
 
 /* ---------------- Evaluation ---------------- */
@@ -6821,7 +7213,8 @@ int wubu_eval_bytes_ex(const WuBuModel *m,
         double wloss = seq_forward_backward_impl(m, data + off, T,
                                                  loops,
                                                  NULL, 0.0, &bn2, NULL,
-                                                 &eval_scratch, &eval_scratch_cap, false, false, 0.0, false);
+                                                 &eval_scratch, &eval_scratch_cap, false, false, 0.0, false,
+                                                 NULL, NULL, NULL, NULL, 1.0f);
         loss_sum += wloss;
         double wb = wloss / WUBU_LN2;
         win_bpc[i] = wb;
@@ -7130,11 +7523,11 @@ static void hive_model_worker(int worker_rank,
         double bn2 = 0.0;
         float **sbuf = (ctx->worker_scratch && worker_rank >= 0 && worker_rank < 64) ? &ctx->worker_scratch[worker_rank] : NULL;
         size_t *scap = (ctx->worker_scratch_cap && worker_rank >= 0 && worker_rank < 64) ? &ctx->worker_scratch_cap[worker_rank] : NULL;
-        loss_sum += seq_forward_backward_impl(ctx->model,
-                                              ctx->train_data + off,
-                                              T, ctx->active_loops,
-                                              local_grad, (double)ctx->model->cfg.lambda_conf,
-                                              &bn2, NULL, sbuf, scap, true, true, ctx->mtp_weight, false);
+        loss_sum += wubu_seq_distill_grad(ctx->model,
+                                          ctx->train_data + off,
+                                          T, ctx->active_loops,
+                                          local_grad, &bn2, ctx->mtp_weight,
+                                          sbuf, scap);
         if (bn2 > max_bn2) max_bn2 = bn2;
         count++;
     }
@@ -8326,7 +8719,8 @@ int wubu_adapt_online(WuBuModel *m,
     double bn2 = 0.0, max_bn2 = 0.0;
     double loss_before = seq_forward_backward_impl(m, text, T,
                                                    effective_loops(&m->cfg),
-                                                   NULL, 0.0, &bn2, NULL, NULL, NULL, true, true, 0.0, false);
+                                                   NULL, 0.0, &bn2, NULL, NULL, NULL, true, true, 0.0, false,
+                                                   NULL, NULL, NULL, NULL, 1.0f);
     if (bn2 > max_bn2) max_bn2 = bn2;
     if (out_bpc_before) *out_bpc_before = loss_before / log(2.0);
 
@@ -8350,7 +8744,8 @@ int wubu_adapt_online(WuBuModel *m,
 
     double loss_after = seq_forward_backward_impl(m, text, T,
                                                   effective_loops(&m->cfg),
-                                                  NULL, 0.0, &bn2, NULL, NULL, NULL, true, true, 0.0, false);
+                                                  NULL, 0.0, &bn2, NULL, NULL, NULL, true, true, 0.0, false,
+                                                   NULL, NULL, NULL, NULL, 1.0f);
     if (bn2 > max_bn2) max_bn2 = bn2;
     if (out_bpc_after) *out_bpc_after = loss_after / log(2.0);
     if (out_max_ball_norm2) *out_max_ball_norm2 = max_bn2;
@@ -12166,7 +12561,7 @@ int wubu_verify_logits_loss_parity(const WuBuModel *m,
     }
     double logits_loss = sum_nll / (double)(seq_len - 1u);
     double max_bn2 = 0.0;
-    double fb_loss = seq_forward_backward_impl(m, tokens, seq_len - 1u, effective_loops(&m->cfg), NULL, 0.0, &max_bn2, NULL, NULL, NULL, false, true, 0.0, false);
+    double fb_loss = seq_forward_backward_impl(m, tokens, seq_len - 1u, effective_loops(&m->cfg), NULL, 0.0, &max_bn2, NULL, NULL, NULL, false, true, 0.0, false, NULL, NULL, NULL, NULL, 1.0f);
     double diff = fabs(logits_loss - fb_loss);
     if (out_logits_loss) *out_logits_loss = logits_loss;
     if (out_fb_loss)     *out_fb_loss = fb_loss;
