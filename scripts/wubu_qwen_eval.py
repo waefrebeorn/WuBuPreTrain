@@ -34,12 +34,16 @@ represented as None, never fabricated.
 """
 
 import argparse
+import datetime
+import decimal
 import hashlib
 import json
 import math
+import multiprocessing
 import os
 import random
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -49,6 +53,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+
+try:
+    import resource
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    resource = None
 
 Z95 = 1.959963984540054
 NGRAM_WINDOW = 13
@@ -292,7 +301,9 @@ def atomic_write_json(path, payload):
 def gap_vs_reference(score, ref):
     if ref is None or score is None:
         return None
-    return round(float(score) - float(ref), 4)
+    value = decimal.Decimal(str(float(score))) - decimal.Decimal(str(float(ref)))
+    return float(value.quantize(decimal.Decimal("0.0001"),
+                                rounding=decimal.ROUND_HALF_EVEN))
 
 
 def reference_block(task):
@@ -307,6 +318,1440 @@ def reference_block(task):
         "Qwen3-0.6B-Base": QWEN3_0_6B_BASE.get(ref),
         "Qwen2.5-0.5B-Base": QWEN2_5_0_5B_BASE.get(ref),
         "Qwen3-0.6B-PostTrain": QWEN3_0_6B_POST.get(ref),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Provenance, validation & audit contract
+# (docs/LIVE_QWEN_BASELINE.md sections 9-15)
+# ---------------------------------------------------------------------------
+
+ERROR_EXIT_CODES = {
+    "WUBU_E_ARTIFACT_MISSING": 10,
+    "WUBU_E_ARTIFACT_EMPTY": 11,
+    "WUBU_E_JSON_CORRUPT": 12,
+    "WUBU_E_SCHEMA_MISSING_KEY": 13,
+    "WUBU_E_METRIC_NONFINITE": 14,
+    "WUBU_E_SOURCE_UNLABELED": 15,
+    "WUBU_E_ARTIFACT_STALE": 16,
+    "WUBU_E_BOUNDARY_LENGTH": 17,
+    "WUBU_E_CAPACITY_LIMIT": 18,
+    "WUBU_E_HASH_MISMATCH": 19,
+    "WUBU_E_SIZE_BUDGET": 20,
+    "WUBU_E_CONFIG_RANGE": 21,
+}
+
+SOURCE_ENUM = ("live", "offline", "not_run", "not_implemented", "n/a")
+
+REFERENCE_KEYS = ("Qwen3-0.6B-Base", "Qwen2.5-0.5B-Base", "Qwen3-0.6B-PostTrain")
+
+COMPACT_ROW_SCHEMA = "wubu.qwen.table.row"
+
+MANIFEST_SCHEMA = "wubu.qwen.manifest"
+
+
+class AuditError(Exception):
+    """Fail-closed artifact/audit error with a deterministic error code."""
+
+    def __init__(self, code, path="", detail=""):
+        if code not in ERROR_EXIT_CODES:
+            raise ValueError("unknown audit error code: %s" % code)
+        super().__init__("%s: %s (%s)" % (code, detail, path))
+        self.code = code
+        self.path = path
+        self.detail = detail
+
+    def as_record(self):
+        return {"code": self.code, "path": self.path, "detail": self.detail}
+
+    @property
+    def exit_code(self):
+        return ERROR_EXIT_CODES[self.code]
+
+
+# Every audit threshold lives here: (config field, CLI dest, cast, default,
+# min, max).  No threshold literal appears in the audit path below.
+CONFIG_FIELDS = (
+    ("qwen_eval_max_age_seconds", "max_age_seconds", int, 604800, 60, 2592000),
+    ("qwen_eval_artifact_max_bytes", "artifact_max_bytes", int,
+     50 * 1024 * 1024, 1024 * 1024, 50 * 1024 * 1024),
+    ("qwen_eval_max_rows", "max_rows", int, 100000, 1, 100000),
+    ("qwen_eval_boundary_lengths", "boundary_lengths", int, 1000, 1, 100000),
+    ("qwen_eval_fuzz_cases", "fuzz_cases", int, 1000, 1, 100000),
+    ("qwen_eval_fuzz_seed", "fuzz_seed", int, 0, 0, 2 ** 63 - 1),
+    ("qwen_eval_oracle_tolerance", "oracle_tol", float, 1e-4, 0.0, 1e-2),
+    ("qwen_eval_workers", "workers", int, 1, 1, 64),
+    ("qwen_eval_cache_dir", "cache_dir", str, "", None, None),
+    ("qwen_eval_min_speedup", "min_speedup", float, 2.0, 1.0, 8.0),
+    ("qwen_eval_json_depth", "json_depth", int, 32, 2, 1024),
+    ("qwen_eval_oracle_seeds", "oracle_seeds", int, 3, 1, 64),
+    ("qwen_eval_omni_tolerance_pct", "omni_tolerance_pct", float,
+     OMNI_REGRESSION_TOL_PCT, 0.0, 100.0),
+)
+
+CONFIG_FIELD_NAMES = tuple(entry[0] for entry in CONFIG_FIELDS)
+
+
+def default_config_value(field):
+    for name, _dest, _cast, default, _lo, _hi in CONFIG_FIELDS:
+        if name == field:
+            return default
+    raise KeyError(field)
+
+
+class QwenEvalConfig:
+    """Typed, range-validated configuration with a stable fingerprint."""
+
+    def __init__(self, **overrides):
+        for name, _dest, _cast, default, _lo, _hi in CONFIG_FIELDS:
+            setattr(self, name, default)
+        for key, value in overrides.items():
+            if key not in CONFIG_FIELD_NAMES:
+                raise AuditError("WUBU_E_CONFIG_RANGE", "config." + str(key),
+                                 "unknown configuration field")
+            if value is not None:
+                setattr(self, key, value)
+        self.validate()
+
+    def validate(self):
+        for name, _dest, cast, _default, lo, hi in CONFIG_FIELDS:
+            value = getattr(self, name)
+            if cast is str:
+                if not isinstance(value, str) or "\x00" in value:
+                    raise AuditError("WUBU_E_CONFIG_RANGE", "config." + name,
+                                     "invalid path value")
+                continue
+            if cast is int:
+                if isinstance(value, bool) or not isinstance(value, int):
+                    raise AuditError("WUBU_E_CONFIG_RANGE", "config." + name,
+                                     "expected integer, got %r" % (value,))
+                number = value
+            else:
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    raise AuditError("WUBU_E_CONFIG_RANGE", "config." + name,
+                                     "expected number, got %r" % (value,))
+                if not math.isfinite(float(value)):
+                    raise AuditError("WUBU_E_CONFIG_RANGE", "config." + name,
+                                     "non-finite threshold")
+                number = float(value)
+            if number < lo or number > hi:
+                raise AuditError("WUBU_E_CONFIG_RANGE", "config." + name,
+                                 "%r outside [%r, %r]" % (value, lo, hi))
+
+    def as_dict(self):
+        return {name: getattr(self, name) for name in sorted(CONFIG_FIELD_NAMES)}
+
+    def fingerprint(self):
+        lines = []
+        for name in sorted(CONFIG_FIELD_NAMES):
+            value = getattr(self, name)
+            if isinstance(value, float):
+                rendered = repr(float(value))
+            else:
+                rendered = str(value)
+            lines.append("%s=%s" % (name, rendered))
+        return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+
+
+def config_from_args(args):
+    overrides = {
+        "qwen_eval_max_age_seconds": getattr(args, "max_age_seconds", None),
+        "qwen_eval_artifact_max_bytes": getattr(args, "artifact_max_bytes", None),
+        "qwen_eval_max_rows": getattr(args, "max_rows", None),
+        "qwen_eval_boundary_lengths": getattr(args, "boundary_lengths", None),
+        "qwen_eval_fuzz_cases": getattr(args, "fuzz_cases", None),
+        "qwen_eval_fuzz_seed": getattr(args, "fuzz_seed", None),
+        "qwen_eval_oracle_tolerance": getattr(args, "oracle_tol", None),
+        "qwen_eval_workers": getattr(args, "workers", None),
+        "qwen_eval_cache_dir": getattr(args, "cache_dir", None),
+        "qwen_eval_min_speedup": getattr(args, "min_speedup", None),
+        "qwen_eval_json_depth": getattr(args, "json_depth", None),
+        "qwen_eval_oracle_seeds": getattr(args, "oracle_seeds", None),
+        "qwen_eval_omni_tolerance_pct": getattr(args, "omni_tolerance_pct", None),
+    }
+    return QwenEvalConfig(**{key: value for key, value in overrides.items()
+                             if value is not None})
+
+
+def canonical_source(value):
+    if not isinstance(value, str) or not value:
+        return None
+    if value in SOURCE_ENUM:
+        return value
+    if value == "hf_datasets_server":
+        return "live"
+    if value == "offline_deterministic":
+        return "offline"
+    if value.startswith("live_wubu_fast_omni_encode_"):
+        return "live"
+    return None
+
+
+def stable_digest(value):
+    payload = json.dumps(value, sort_keys=True, separators=(",", ":"),
+                         ensure_ascii=True).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _finite_number(value):
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(float(value)))
+
+
+def aggregate_provenance(rows, config):
+    """Aggregate benchmark rows into strictly separated live/offline tables.
+
+    Live and offline rows never share a cell: each aggregate carries its own
+    source label and only rows with that provenance contribute to it.
+    """
+    if not isinstance(rows, dict):
+        raise AuditError("WUBU_E_SCHEMA_MISSING_KEY", "benchmarks",
+                         "benchmarks must be an object")
+    if len(rows) > config.qwen_eval_max_rows:
+        raise AuditError("WUBU_E_CAPACITY_LIMIT", "benchmarks",
+                         "row count %d exceeds max_rows %d"
+                         % (len(rows), config.qwen_eval_max_rows))
+    groups = {
+        "live": {"source": "live", "rows": 0, "tasks": [], "scores": {},
+                 "total": 0.0, "mean_score": None},
+        "offline": {"source": "offline", "rows": 0, "tasks": [], "scores": {},
+                    "total": 0.0, "mean_score": None},
+    }
+    other = {label: 0 for label in SOURCE_ENUM if label not in groups}
+    counts = {label: 0 for label in SOURCE_ENUM}
+    for task in sorted(rows):
+        row = rows[task]
+        if not isinstance(row, dict):
+            raise AuditError("WUBU_E_SCHEMA_MISSING_KEY", "benchmarks." + task,
+                             "benchmark row must be an object")
+        source = canonical_source(row.get("source"))
+        if source is None:
+            raise AuditError("WUBU_E_SOURCE_UNLABELED",
+                             "benchmarks.%s.source" % task,
+                             "missing or unrecognised provenance label")
+        counts[source] += 1
+        if source in groups:
+            group = groups[source]
+            group["rows"] += 1
+            group["tasks"].append(task)
+            score = row.get("accuracy")
+            if score is None:
+                score = row.get("pass_at_1")
+            if _finite_number(score):
+                group["scores"][task] = float(score)
+                group["total"] += float(score)
+        else:
+            other[source] += 1
+    for group in groups.values():
+        scored = len(group["scores"])
+        if scored:
+            group["mean_score"] = round(group["total"] / scored, 4)
+        del group["total"]
+    return {
+        "schema": "wubu.qwen.provenance",
+        "rows": len(rows),
+        "mixed_cells": 0,
+        "unlabeled_cells": 0,
+        "source_counts": counts,
+        "other_counts": other,
+        "live": groups["live"],
+        "offline": groups["offline"],
+    }
+
+
+def _check_json_depth(value, limit, path):
+    stack = [(value, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > limit:
+            raise AuditError("WUBU_E_BOUNDARY_LENGTH", path,
+                             "JSON nesting depth exceeds %d" % limit)
+        if isinstance(node, dict):
+            for child in node.values():
+                stack.append((child, depth + 1))
+        elif isinstance(node, list):
+            for child in node:
+                stack.append((child, depth + 1))
+
+
+def _reject_duplicate_keys(pairs):
+    seen = {}
+    for key, value in pairs:
+        if key in seen:
+            raise ValueError("duplicate JSON key: %s" % key)
+        seen[key] = value
+    return seen
+
+
+def parse_artifact_bytes(raw, config, path="<artifact>"):
+    """Strict, fail-closed artifact parser keyed by deterministic error codes."""
+    if not raw:
+        raise AuditError("WUBU_E_ARTIFACT_EMPTY", path, "0-byte artifact")
+    if len(raw) > config.qwen_eval_artifact_max_bytes:
+        raise AuditError("WUBU_E_SIZE_BUDGET", path,
+                         "artifact is %d bytes (> %d)"
+                         % (len(raw), config.qwen_eval_artifact_max_bytes))
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise AuditError("WUBU_E_JSON_CORRUPT", path, "invalid UTF-8: %s" % exc)
+
+    def reject_constant(token):
+        raise AuditError("WUBU_E_METRIC_NONFINITE", path,
+                         "non-finite JSON constant: %s" % token)
+
+    def parse_float(token):
+        value = float(token)
+        if not math.isfinite(value):
+            raise AuditError("WUBU_E_METRIC_NONFINITE", path,
+                             "non-finite numeric literal: %s" % token)
+        return value
+
+    try:
+        payload = json.loads(text, object_pairs_hook=_reject_duplicate_keys,
+                             parse_constant=reject_constant,
+                             parse_float=parse_float)
+    except AuditError:
+        raise
+    except (json.JSONDecodeError, ValueError, RecursionError) as exc:
+        raise AuditError("WUBU_E_JSON_CORRUPT", path, str(exc))
+    _check_json_depth(payload, config.qwen_eval_json_depth, path)
+    if not isinstance(payload, dict):
+        raise AuditError("WUBU_E_SCHEMA_MISSING_KEY", path,
+                         "artifact root must be an object")
+    if not payload:
+        raise AuditError("WUBU_E_ARTIFACT_EMPTY", path, "empty artifact object")
+    return payload
+
+
+def _parse_iso8601(value):
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return datetime.datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return None
+
+
+def validate_benchmark_row(task, row, config, path=None):
+    path = path or ("benchmarks." + str(task))
+    if not isinstance(row, dict):
+        raise AuditError("WUBU_E_SCHEMA_MISSING_KEY", path,
+                         "benchmark row must be an object")
+    source = row.get("source")
+    if not isinstance(source, str) or not source:
+        raise AuditError("WUBU_E_SOURCE_UNLABELED", path + ".source",
+                         "missing source label")
+    canonical = canonical_source(source)
+    if canonical is None:
+        raise AuditError("WUBU_E_SOURCE_UNLABELED", path + ".source",
+                         "unrecognised source label %r" % (source,))
+    kind = str(row.get("kind", ""))
+    scored = bool(kind) and not kind.startswith("omni")
+    if canonical in ("live", "offline"):
+        if "n" not in row:
+            raise AuditError("WUBU_E_SCHEMA_MISSING_KEY", path + ".n",
+                             "missing n")
+        n = row.get("n")
+        if not _is_int(n) or n <= 0:
+            raise AuditError("WUBU_E_METRIC_NONFINITE", path + ".n",
+                             "n must be a positive integer, got %r" % (n,))
+        if scored:
+            score = row.get("accuracy")
+            if score is None:
+                score = row.get("pass_at_1")
+            if score is None:
+                raise AuditError("WUBU_E_SCHEMA_MISSING_KEY", path + ".accuracy",
+                                 "missing accuracy/pass_at_1")
+            if not _finite_number(score) or not 0.0 <= float(score) <= 100.0:
+                raise AuditError("WUBU_E_METRIC_NONFINITE", path + ".accuracy",
+                                 "score outside [0, 100]: %r" % (score,))
+            if "ci95_half_width" not in row:
+                raise AuditError("WUBU_E_SCHEMA_MISSING_KEY",
+                                 path + ".ci95_half_width",
+                                 "missing ci95_half_width")
+            ci = row.get("ci95_half_width")
+            if not _finite_number(ci) or not 0.0 <= float(ci) <= 50.0:
+                raise AuditError("WUBU_E_METRIC_NONFINITE",
+                                 path + ".ci95_half_width",
+                                 "ci95 half-width outside [0, 50]: %r" % (ci,))
+            gap = row.get("gap_pp")
+            reference = row.get("reference")
+            if gap is not None:
+                if not isinstance(gap, dict):
+                    raise AuditError("WUBU_E_METRIC_NONFINITE", path + ".gap_pp",
+                                     "gap_pp must be an object")
+                if isinstance(reference, dict):
+                    for key in REFERENCE_KEYS:
+                        if key not in gap:
+                            continue
+                        value = gap[key]
+                        ref_value = reference.get(key)
+                        if ref_value is None:
+                            if value is not None:
+                                raise AuditError(
+                                    "WUBU_E_METRIC_NONFINITE",
+                                    "%s.gap_pp.%s" % (path, key),
+                                    "gap must be null when reference is null")
+                            continue
+                        if not _finite_number(value):
+                            raise AuditError("WUBU_E_METRIC_NONFINITE",
+                                             "%s.gap_pp.%s" % (path, key),
+                                             "non-finite gap")
+                        expected = gap_vs_reference(score, ref_value)
+                        tolerance = config.qwen_eval_oracle_tolerance
+                        bound = max(tolerance * max(abs(expected), abs(float(value))), 1e-9)
+                        if abs(float(value) - expected) > bound:
+                            raise AuditError("WUBU_E_HASH_MISMATCH",
+                                             "%s.gap_pp.%s" % (path, key),
+                                             "gap %r != reference %r"
+                                             % (value, expected))
+    contamination = row.get("contamination")
+    if contamination is not None and not isinstance(contamination, dict):
+        raise AuditError("WUBU_E_SCHEMA_MISSING_KEY", path + ".contamination",
+                         "contamination block must be an object")
+
+
+def validate_report(report, config, path="<report>"):
+    if not isinstance(report, dict):
+        raise AuditError("WUBU_E_SCHEMA_MISSING_KEY", path,
+                         "report root must be an object")
+    if not report:
+        raise AuditError("WUBU_E_ARTIFACT_EMPTY", path, "empty report")
+    for key in ("harness", "mode", "n_samples", "generated_at", "model",
+                "reference", "benchmarks", "contamination", "omni_live_probes",
+                "omni_zero_degradation"):
+        if key not in report:
+            raise AuditError("WUBU_E_SCHEMA_MISSING_KEY", path + "." + key,
+                             "missing required top-level key")
+    if report.get("harness") != "wubu_qwen_eval":
+        raise AuditError("WUBU_E_SCHEMA_MISSING_KEY", path + ".harness",
+                         "unexpected harness identifier")
+    if report.get("mode") not in ("fast", "full", "replay"):
+        raise AuditError("WUBU_E_SCHEMA_MISSING_KEY", path + ".mode",
+                         "invalid mode")
+    if not _is_int(report.get("n_samples")) or report.get("n_samples") <= 0:
+        raise AuditError("WUBU_E_METRIC_NONFINITE", path + ".n_samples",
+                         "n_samples must be a positive integer")
+    if _parse_iso8601(report.get("generated_at")) is None:
+        raise AuditError("WUBU_E_SCHEMA_MISSING_KEY", path + ".generated_at",
+                         "generated_at must be ISO-8601 UTC")
+    model = report.get("model")
+    if not isinstance(model, dict):
+        raise AuditError("WUBU_E_SCHEMA_MISSING_KEY", path + ".model",
+                         "model block must be an object")
+    for key in ("checkpoint", "binary"):
+        if not isinstance(model.get(key), str) or not model.get(key):
+            raise AuditError("WUBU_E_SCHEMA_MISSING_KEY",
+                             "%s.model.%s" % (path, key),
+                             "missing model string")
+    reference = report.get("reference")
+    if not isinstance(reference, dict):
+        raise AuditError("WUBU_E_SCHEMA_MISSING_KEY", path + ".reference",
+                         "reference block must be an object")
+    for key in REFERENCE_KEYS:
+        block = reference.get(key)
+        if not isinstance(block, dict):
+            raise AuditError("WUBU_E_SCHEMA_MISSING_KEY",
+                             "%s.reference.%s" % (path, key),
+                             "missing reference model table")
+        for name, value in block.items():
+            if value is not None and not _finite_number(value):
+                raise AuditError("WUBU_E_METRIC_NONFINITE",
+                                 "%s.reference.%s.%s" % (path, key, name),
+                                 "non-finite reference value")
+    benchmarks = report.get("benchmarks")
+    if not isinstance(benchmarks, dict):
+        raise AuditError("WUBU_E_SCHEMA_MISSING_KEY", path + ".benchmarks",
+                         "benchmarks must be an object")
+    if not benchmarks:
+        raise AuditError("WUBU_E_ARTIFACT_EMPTY", path + ".benchmarks",
+                         "zero benchmark rows")
+    if len(benchmarks) > config.qwen_eval_max_rows:
+        raise AuditError("WUBU_E_CAPACITY_LIMIT", path + ".benchmarks",
+                         "row count %d exceeds max_rows %d"
+                         % (len(benchmarks), config.qwen_eval_max_rows))
+    for task in sorted(benchmarks):
+        validate_benchmark_row(task, benchmarks[task], config,
+                               "%s.benchmarks.%s" % (path, task))
+    contamination = report.get("contamination")
+    if not isinstance(contamination, dict):
+        raise AuditError("WUBU_E_SCHEMA_MISSING_KEY", path + ".contamination",
+                         "contamination block must be an object")
+    for key in ("checked", "exact_hits", "ngram13_hits", "minhash_lsh_hits"):
+        if key in contamination and (not _is_int(contamination[key])
+                                     or contamination[key] < 0):
+            raise AuditError("WUBU_E_METRIC_NONFINITE",
+                             "%s.contamination.%s" % (path, key),
+                             "counters must be non-negative integers")
+    if "passed" not in contamination:
+        raise AuditError("WUBU_E_SCHEMA_MISSING_KEY",
+                         path + ".contamination.passed",
+                         "missing contamination verdict")
+    if not isinstance(report.get("omni_live_probes"), dict):
+        raise AuditError("WUBU_E_SCHEMA_MISSING_KEY",
+                         path + ".omni_live_probes",
+                         "omni_live_probes must be an object")
+    omni_zero = report.get("omni_zero_degradation")
+    if not isinstance(omni_zero, dict) or "passed" not in omni_zero:
+        raise AuditError("WUBU_E_SCHEMA_MISSING_KEY",
+                         path + ".omni_zero_degradation",
+                         "omni_zero_degradation must carry a passed key")
+    return report
+
+
+def validate_artifact_bytes(raw, config, path="<artifact>"):
+    payload = parse_artifact_bytes(raw, config, path)
+    return validate_report(payload, config, path)
+
+
+def load_artifact_file(path, config):
+    if not os.path.exists(path):
+        raise AuditError("WUBU_E_ARTIFACT_MISSING", path, "artifact not found")
+    with open(path, "rb") as handle:
+        raw = handle.read()
+    return validate_artifact_bytes(raw, config, path)
+
+
+# ---------------------------------------------------------------------------
+# Differential oracle: independent brute-force reference math
+# ---------------------------------------------------------------------------
+
+def oracle_gap_vs_reference(score, ref):
+    """Reference gap computed with an independent exact-Decimal path."""
+    if ref is None or score is None:
+        return None
+    raw = decimal.Decimal(repr(float(score))) - decimal.Decimal(repr(float(ref)))
+    return float(raw.quantize(decimal.Decimal("0.0001"),
+                              rounding=decimal.ROUND_HALF_EVEN))
+
+
+def wilson_ci95_oracle(correct, n, iterations=64):
+    """Brute-force Wilson score-interval half-width via bisection.
+
+    Solves (x - p)^2 <= z^2 x (1 - x) / n for both endpoints without sharing
+    the closed-form algebra of wilson_ci95.
+    """
+    if n <= 0:
+        return 0.0
+    p = float(correct) / float(n)
+    z2 = Z95 * Z95
+
+    def score_poly(x):
+        return (x - p) * (x - p) - z2 * x * (1.0 - x) / n
+
+    if p > 0.0:
+        low, high = 0.0, p
+        for _ in range(iterations):
+            mid = 0.5 * (low + high)
+            if score_poly(mid) > 0.0:
+                low = mid
+            else:
+                high = mid
+        lower = 0.5 * (low + high)
+    else:
+        lower = 0.0
+    if p < 1.0:
+        low, high = p, 1.0
+        for _ in range(iterations):
+            mid = 0.5 * (low + high)
+            if score_poly(mid) < 0.0:
+                low = mid
+            else:
+                high = mid
+        upper = 0.5 * (low + high)
+    else:
+        upper = 1.0
+    centre = 0.5 * (lower + upper)
+    half = 0.5 * (upper - lower)
+    return min(half, centre, 1.0 - centre)
+
+
+def _relative_error(left, right):
+    scale = max(abs(float(left)), abs(float(right)), 1e-12)
+    return abs(float(left) - float(right)) / scale
+
+
+def oracle_check_report(report, config):
+    """Cross-check every numeric and discrete cell against the oracle."""
+    tolerance = config.qwen_eval_oracle_tolerance
+    numeric_checks = 0
+    discrete_checks = 0
+    max_relative_error = 0.0
+
+    benchmarks = report.get("benchmarks", {})
+    contamination_totals = {"checked": 0, "exact_hits": 0,
+                            "ngram13_hits": 0, "minhash_lsh_hits": 0}
+    for task in sorted(benchmarks):
+        row = benchmarks[task]
+        discrete_checks += 2
+        if canonical_source(row.get("source")) is None:
+            raise AuditError("WUBU_E_SOURCE_UNLABELED",
+                             "benchmarks.%s.source" % task,
+                             "oracle rejected unlabeled source")
+        if task not in TASK_SPECS and not str(task).startswith("boundary_"):
+            raise AuditError("WUBU_E_HASH_MISMATCH",
+                             "benchmarks.%s" % task,
+                             "oracle rejected unknown benchmark key")
+        contamination = row.get("contamination")
+        if isinstance(contamination, dict):
+            for key in contamination_totals:
+                value = contamination.get(key, 0)
+                if _is_int(value):
+                    contamination_totals[key] += value
+        score = row.get("accuracy")
+        if score is None:
+            score = row.get("pass_at_1")
+        reference = row.get("reference")
+        gap = row.get("gap_pp")
+        if isinstance(reference, dict) and isinstance(gap, dict):
+            for key in REFERENCE_KEYS:
+                if key not in gap:
+                    continue
+                oracle_gap = oracle_gap_vs_reference(score, reference.get(key))
+                value = gap[key]
+                if oracle_gap is None or value is None:
+                    if oracle_gap != value:
+                        raise AuditError("WUBU_E_HASH_MISMATCH",
+                                         "benchmarks.%s.gap_pp.%s" % (task, key),
+                                         "gap null mismatch: %r vs %r"
+                                         % (value, oracle_gap))
+                    continue
+                error = _relative_error(value, oracle_gap)
+                max_relative_error = max(max_relative_error, error)
+                numeric_checks += 1
+                if error > tolerance:
+                    raise AuditError("WUBU_E_HASH_MISMATCH",
+                                     "benchmarks.%s.gap_pp.%s" % (task, key),
+                                     "oracle gap drift %.6g > %.6g"
+                                     % (error, tolerance))
+        ci = row.get("ci95_half_width")
+        if _finite_number(ci) and _is_int(row.get("n")) and _is_int(row.get("correct")):
+            oracle_ci = 100.0 * wilson_ci95_oracle(row["correct"], row["n"])
+            error = _relative_error(ci, oracle_ci)
+            max_relative_error = max(max_relative_error, error)
+            numeric_checks += 1
+            if error > max(tolerance, 1e-6):
+                raise AuditError("WUBU_E_HASH_MISMATCH",
+                                 "benchmarks.%s.ci95_half_width" % task,
+                                 "oracle CI drift %.6g > %.6g"
+                                 % (error, tolerance))
+
+    report_contamination = report.get("contamination", {})
+    for key, total in contamination_totals.items():
+        if key in report_contamination and _is_int(report_contamination[key]):
+            discrete_checks += 1
+            if report_contamination[key] != total:
+                raise AuditError("WUBU_E_HASH_MISMATCH",
+                                 "contamination." + key,
+                                 "aggregate %r != brute-force sum %r"
+                                 % (report_contamination[key], total))
+
+    seeds = [config.qwen_eval_fuzz_seed + 17 * index + 11
+             for index in range(config.qwen_eval_oracle_seeds)]
+    for seed in seeds:
+        rng = random.Random(seed)
+        for _ in range(8):
+            n = rng.randint(1, 200)
+            correct = rng.randint(0, n)
+            closed = wilson_ci95(correct, n)
+            oracle = 100.0 * wilson_ci95_oracle(correct, n)
+            error = _relative_error(closed, oracle)
+            max_relative_error = max(max_relative_error, error)
+            numeric_checks += 1
+            if error > max(tolerance, 1e-6):
+                raise AuditError("WUBU_E_HASH_MISMATCH",
+                                 "oracle.wilson.seed%d" % seed,
+                                 "closed form %.6g vs bisection %.6g"
+                                 % (closed, oracle))
+            score = round(rng.uniform(0.0, 100.0), 4)
+            ref = round(rng.uniform(0.0, 100.0), 4)
+            gap = gap_vs_reference(score, ref)
+            oracle_gap = oracle_gap_vs_reference(score, ref)
+            error = _relative_error(gap, oracle_gap)
+            max_relative_error = max(max_relative_error, error)
+            numeric_checks += 1
+            if error > tolerance:
+                raise AuditError("WUBU_E_HASH_MISMATCH",
+                                 "oracle.gap.seed%d" % seed,
+                                 "closed form %.6g vs decimal %.6g"
+                                 % (gap, oracle_gap))
+    return {
+        "passed": True,
+        "numeric_checks": numeric_checks,
+        "discrete_checks": discrete_checks,
+        "max_relative_error": round(max_relative_error, 12),
+        "tolerance": tolerance,
+        "seeds": seeds,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Compact machine-readable rows with stable digest
+# ---------------------------------------------------------------------------
+
+def compact_record(task, row):
+    source = canonical_source(row.get("source"))
+    if source is None:
+        raise AuditError("WUBU_E_SOURCE_UNLABELED",
+                         "benchmarks.%s.source" % task,
+                         "cannot emit compact row without a provenance label")
+    score = row.get("accuracy")
+    if score is None:
+        score = row.get("pass_at_1")
+    gap = row.get("gap_pp") if isinstance(row.get("gap_pp"), dict) else {}
+    reference = row.get("reference") if isinstance(row.get("reference"), dict) else {}
+    ci = row.get("ci95_half_width")
+    return {
+        "schema": COMPACT_ROW_SCHEMA,
+        "table": source,
+        "benchmark": task,
+        "score": round(float(score), 4) if _finite_number(score) else None,
+        "ci95": round(float(ci), 4) if _finite_number(ci) else None,
+        "ref_qwen3": reference.get("Qwen3-0.6B-Base"),
+        "gap_pp": gap.get("Qwen3-0.6B-Base"),
+        "n": row.get("n") if _is_int(row.get("n")) else 0,
+        "source": source,
+        "json_path": "benchmarks." + str(task),
+    }
+
+
+def serialize_compact_rows(records):
+    ordered = sorted(records, key=lambda record: (record["table"],
+                                                  record["benchmark"]))
+    lines = [json.dumps(record, sort_keys=True, separators=(",", ":"),
+                        ensure_ascii=True) for record in ordered]
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def render_compact_records(report, artifact_path, artifact_sha):
+    records = []
+    for task in sorted(report.get("benchmarks", {})):
+        record = compact_record(task, report["benchmarks"][task])
+        record["artifact"] = str(artifact_path)
+        record["artifact_sha256"] = artifact_sha
+        records.append(record)
+    records.sort(key=lambda record: (record["table"], record["benchmark"]))
+    return records
+
+
+# ---------------------------------------------------------------------------
+# Parallel, cached row rendering
+# ---------------------------------------------------------------------------
+
+def _row_render_job(job):
+    task, row, config_dict, repeats = job
+    config = QwenEvalConfig(**config_dict)
+    for _ in range(max(1, int(repeats))):
+        validate_benchmark_row(task, row, config)
+    return task, compact_record(task, row)
+
+
+def render_records_parallel(report, config, workers=None, repeats=1):
+    workers = config.qwen_eval_workers if workers is None else int(workers)
+    tasks = sorted(report.get("benchmarks", {}))
+    jobs = [(task, report["benchmarks"][task], config.as_dict(), int(repeats))
+            for task in tasks]
+    if workers <= 1 or len(jobs) <= 1:
+        results = [_row_render_job(job) for job in jobs]
+    else:
+        try:
+            context = multiprocessing.get_context("fork")
+        except ValueError:  # pragma: no cover - non-fork platforms
+            context = multiprocessing.get_context()
+        with context.Pool(processes=min(workers, len(jobs))) as pool:
+            results = pool.map(_row_render_job, jobs, chunksize=1)
+    results.sort(key=lambda item: item[0])
+    return [record for _task, record in results]
+
+
+def render_cache_key(artifact_bytes, config):
+    digest = hashlib.sha256()
+    digest.update(artifact_bytes)
+    digest.update(b"|")
+    digest.update(config.fingerprint().encode("utf-8"))
+    digest.update(b"|")
+    digest.update(COMPACT_ROW_SCHEMA.encode("utf-8"))
+    return digest.hexdigest()
+
+
+def _cache_file(cache_dir, key):
+    return os.path.join(cache_dir, key + ".json")
+
+
+def cache_load(cache_dir, key):
+    if not cache_dir:
+        return None
+    path = _cache_file(cache_dir, key)
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("key") != key or payload.get("schema") != COMPACT_ROW_SCHEMA:
+        return None
+    records = payload.get("records")
+    if not isinstance(records, list):
+        return None
+    body = serialize_compact_rows(records)
+    if hashlib.sha256(body).hexdigest() != payload.get("digest"):
+        return None
+    return records, body, payload.get("digest")
+
+
+def cache_store(cache_dir, key, records, digest):
+    if not cache_dir:
+        return
+    os.makedirs(cache_dir, exist_ok=True)
+    payload = {"key": key, "schema": COMPACT_ROW_SCHEMA,
+               "records": records, "digest": digest}
+    path = _cache_file(cache_dir, key)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle, sort_keys=True, separators=(",", ":"))
+    os.replace(tmp, path)
+
+
+def emit_render_outputs(report, report_bytes, out_path, config):
+    """Render compact rows (parallel + cached) with deterministic ordering."""
+    artifact_sha = hashlib.sha256(report_bytes).hexdigest()
+    key = render_cache_key(report_bytes, config)
+    cached = cache_load(config.qwen_eval_cache_dir, key)
+    cache_hit = cached is not None
+    if cache_hit:
+        records = [dict(record) for record in cached[0]]
+    else:
+        records = render_records_parallel(report, config)
+        cache_store(config.qwen_eval_cache_dir, key, records,
+                    hashlib.sha256(serialize_compact_rows(records)).hexdigest())
+    for record in records:
+        record["artifact"] = str(out_path)
+        record["artifact_sha256"] = artifact_sha
+    jsonl_bytes = serialize_compact_rows(records)
+    digest = hashlib.sha256(jsonl_bytes).hexdigest()
+    return records, jsonl_bytes, digest, cache_hit
+
+
+# ---------------------------------------------------------------------------
+# Reproducible archive: manifest + replay
+# ---------------------------------------------------------------------------
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _sha256_bytes(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _git_field(args):
+    try:
+        completed = subprocess.run(["git", *args], capture_output=True,
+                                   text=True, timeout=15)
+        if completed.returncode == 0:
+            return completed.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return ""
+
+
+def _offline_item_seed(task):
+    return 700 + sum(ord(ch) for ch in task)
+
+
+def build_manifest(report, report_path, report_sha, compact_path, compact_sha,
+                   digest, args, config, argv):
+    benchmarks = report.get("benchmarks", {})
+    seeds = {
+        "offline_item_seed_base": 700,
+        "per_benchmark": {task: _offline_item_seed(task)
+                          for task in sorted(benchmarks)},
+        "sampling": {"mc": 0, "cot": 1000, "code": 2000, "multipl_e": 2500,
+                     "code_output": 2600, "ifeval": 3000, "bfcl": 4000},
+        "fuzz_seed": config.qwen_eval_fuzz_seed,
+        "oracle_seeds": [config.qwen_eval_fuzz_seed + 17 * index + 11
+                         for index in range(config.qwen_eval_oracle_seeds)],
+    }
+    binary_sha = sha256_file(args.bin) if os.path.exists(args.bin) else ""
+    checkpoint_sha = (sha256_file(args.checkpoint)
+                      if args.checkpoint and os.path.exists(args.checkpoint) else "")
+    manifest = {
+        "schema": MANIFEST_SCHEMA,
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "source_commit": _git_field(["rev-parse", "HEAD"]),
+        "source_tree_sha256": _git_field(["rev-parse", "HEAD^{tree}"]),
+        "binary_sha256": binary_sha,
+        "checkpoint_sha256": checkpoint_sha,
+        "seeds": seeds,
+        "config_fingerprint": config.fingerprint(),
+        "config": config.as_dict(),
+        "artifact_map": {"report": str(report_path), "compact": str(compact_path)},
+        "artifact_sha256": {str(report_path): report_sha,
+                            str(compact_path): compact_sha},
+        "output_digest": digest,
+        "gate_results": {"build": "not_run", "test": "not_run",
+                         "san": "not_run", "regression": "not_run"},
+        "replay": {"argv": list(argv),
+                   "command": " ".join(shlex.quote(str(item)) for item in argv)},
+    }
+    return manifest
+
+
+def verify_manifest_hashes(manifest, manifest_dir):
+    if not isinstance(manifest, dict) or manifest.get("schema") != MANIFEST_SCHEMA:
+        raise AuditError("WUBU_E_SCHEMA_MISSING_KEY", "manifest.schema",
+                         "manifest schema mismatch")
+    hashes = manifest.get("artifact_sha256")
+    if not isinstance(hashes, dict) or not hashes:
+        raise AuditError("WUBU_E_SCHEMA_MISSING_KEY",
+                         "manifest.artifact_sha256", "missing artifact hashes")
+    for recorded, expected in sorted(hashes.items()):
+        path = recorded
+        if not os.path.isabs(path):
+            path = os.path.join(manifest_dir, recorded)
+        if not os.path.exists(path):
+            raise AuditError("WUBU_E_ARTIFACT_MISSING", path,
+                             "manifest artifact missing")
+        actual = sha256_file(path)
+        if actual != expected:
+            raise AuditError("WUBU_E_HASH_MISMATCH", path,
+                             "manifest hash mismatch: %s != %s"
+                             % (actual, expected))
+    return True
+
+
+def check_manifest_freshness(manifest, config, now=None):
+    if now is None:
+        now = time.time()
+    stamp = _parse_iso8601(manifest.get("generated_at"))
+    if stamp is None:
+        raise AuditError("WUBU_E_SCHEMA_MISSING_KEY", "manifest.generated_at",
+                         "manifest generated_at is not ISO-8601 UTC")
+    age = now - stamp.timestamp()
+    if age > config.qwen_eval_max_age_seconds:
+        raise AuditError("WUBU_E_ARTIFACT_STALE", "manifest.generated_at",
+                         "artifact is %.1fs old (> %.1fs)"
+                         % (age, config.qwen_eval_max_age_seconds))
+    return True
+
+
+def replay_manifest(manifest_path, config):
+    if not os.path.exists(manifest_path):
+        raise AuditError("WUBU_E_ARTIFACT_MISSING", manifest_path,
+                         "manifest not found")
+    with open(manifest_path, "r", encoding="utf-8") as handle:
+        try:
+            manifest = json.load(handle)
+        except ValueError as exc:
+            raise AuditError("WUBU_E_JSON_CORRUPT", manifest_path, str(exc))
+    manifest_dir = os.path.dirname(os.path.abspath(manifest_path)) or "."
+    verify_manifest_hashes(manifest, manifest_dir)
+    stored_config = manifest.get("config")
+    if not isinstance(stored_config, dict):
+        raise AuditError("WUBU_E_SCHEMA_MISSING_KEY", "manifest.config",
+                         "manifest config missing")
+    stored = QwenEvalConfig(**stored_config)
+    if stored.fingerprint() != manifest.get("config_fingerprint"):
+        raise AuditError("WUBU_E_HASH_MISMATCH", "manifest.config_fingerprint",
+                         "config fingerprint drift")
+    check_manifest_freshness(manifest, stored)
+    artifact_map = manifest.get("artifact_map", {})
+    report_path = artifact_map.get("report", "")
+    compact_path = artifact_map.get("compact", "")
+    if not report_path or not compact_path:
+        raise AuditError("WUBU_E_SCHEMA_MISSING_KEY", "manifest.artifact_map",
+                         "missing artifact map entries")
+    report_raw = Path(report_path).read_bytes()
+    report = validate_artifact_bytes(report_raw, stored, report_path)
+    report_sha = _sha256_bytes(report_raw)
+    records = render_compact_records(report, report_path, report_sha)
+    rebuilt = serialize_compact_rows(records)
+    rebuilt_digest = _sha256_bytes(rebuilt)
+    if rebuilt_digest != manifest.get("output_digest"):
+        raise AuditError("WUBU_E_HASH_MISMATCH", "manifest.output_digest",
+                         "replayed digest %s != recorded %s"
+                         % (rebuilt_digest, manifest.get("output_digest")))
+    with open(compact_path, "rb") as handle:
+        recorded = handle.read()
+    if recorded != rebuilt:
+        raise AuditError("WUBU_E_HASH_MISMATCH", compact_path,
+                         "replayed compact rows are not byte-identical")
+    return {"replayed": "PASS", "rows": len(report["benchmarks"]),
+            "digest": rebuilt_digest,
+            "config_fingerprint": stored.fingerprint()}
+
+
+# ---------------------------------------------------------------------------
+# Structured telemetry counters
+# ---------------------------------------------------------------------------
+
+TELEMETRY_FIELDS = ("ts", "call", "mode", "workers", "rows", "errors",
+                    "error_codes", "elapsed_ms", "peak_rss_bytes",
+                    "artifact_bytes", "digest")
+
+
+def peak_rss_bytes():
+    if resource is None:
+        return 0
+    return int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss) * 1024
+
+
+def build_telemetry_record(call_name, mode, config, rows, elapsed_sec,
+                           artifact_bytes, digest, error_codes=()):
+    codes = sorted({code for code in error_codes if code in ERROR_EXIT_CODES})
+    return {
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "call": call_name,
+        "mode": mode,
+        "workers": int(config.qwen_eval_workers),
+        "rows": int(rows),
+        "errors": len(codes),
+        "error_codes": codes,
+        "elapsed_ms": round(elapsed_sec * 1000.0, 3),
+        "peak_rss_bytes": peak_rss_bytes(),
+        "artifact_bytes": int(artifact_bytes),
+        "digest": digest,
+    }
+
+
+def append_telemetry(path, record):
+    if not path:
+        return
+    missing = [key for key in TELEMETRY_FIELDS if key not in record]
+    if missing:
+        raise AuditError("WUBU_E_SCHEMA_MISSING_KEY", path,
+                         "telemetry missing fields: %s" % ",".join(missing))
+    for code in record["error_codes"]:
+        if code not in ERROR_EXIT_CODES:
+            raise AuditError("WUBU_E_SCHEMA_MISSING_KEY", path,
+                             "telemetry error code outside enum: %s" % code)
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, sort_keys=True,
+                                separators=(",", ":")) + "\n")
+
+
+# ---------------------------------------------------------------------------
+# Boundary, fuzz and scaling suites (also driven by --self-test)
+# ---------------------------------------------------------------------------
+
+def synthetic_report(tasks=None, source="offline", n=8):
+    """Build a schema-valid offline report for boundary/fuzz/oracle suites."""
+    if tasks is None:
+        tasks = [task for task in DEFAULT_TASKS
+                 if not TASK_SPECS[task]["kind"].startswith("omni")]
+    rows = {}
+    for index, task in enumerate(tasks):
+        correct = (index * 3) % (n + 1)
+        score = round(100.0 * correct / n, 4)
+        block = reference_block(task)
+        row = {
+            "n": n,
+            "source": source,
+            "source_detail": source,
+            "setting": TASK_SPECS[task]["setting"],
+            "kind": TASK_SPECS[task]["kind"],
+            "correct": correct,
+            "accuracy": score,
+            "ci95_half_width": round(wilson_ci95(correct, n), 4),
+            "reference": block,
+            "gap_pp": {key: gap_vs_reference(score, block[key])
+                       for key in REFERENCE_KEYS},
+            "contamination": {
+                "enabled": True, "checked": n, "contaminated": 0,
+                "exact_hits": 0, "ngram13_hits": 0, "minhash_lsh_hits": 0,
+                "passed": True,
+            },
+            "elapsed_sec": 0.01,
+        }
+        if TASK_SPECS[task]["kind"] == "mc":
+            row["canonical_bpc"] = 7.3291
+            row["random_baseline"] = 25.0
+        if TASK_SPECS[task]["kind"] in ("code", "multipl_e", "code_output"):
+            row["sample_failures"] = [
+                {"task_id": "synthetic_%d" % index,
+                 "error": "AssertionError: synthetic failure fixture"}]
+        rows[task] = row
+    return {
+        "harness": "wubu_qwen_eval",
+        "standard": "Qwen3 15-Benchmark Base + Qwen3 Post-Train/Agent + Qwen3-Omni + Frontier 2026",
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "mode": "fast",
+        "n_samples": n,
+        "model": {"checkpoint": "synthetic.wubu", "binary": "wubu_fast",
+                  "omni_checkpoint": ""},
+        "reference": {
+            "Qwen3-0.6B-Base": QWEN3_0_6B_BASE,
+            "Qwen2.5-0.5B-Base": QWEN2_5_0_5B_BASE,
+            "Qwen3-0.6B-PostTrain": QWEN3_0_6B_POST,
+            "Qwen3-Omni-30B-A3B": QWEN3_OMNI_REFERENCE,
+            "sources": REFERENCE_SOURCES,
+        },
+        "benchmarks": rows,
+        "contamination": {"enabled": True, "train_data": "", "bytes_read": 0,
+                          "truncated": False, "checked": n * len(rows),
+                          "exact_hits": 0, "ngram13_hits": 0,
+                          "minhash_lsh_hits": 0, "passed": True},
+        "omni_live_probes": {"runnable_omni_benchmark_count": 0,
+                             "runnable_omni_tasks": [],
+                             "unimplemented_qwen3_omni_benchmarks": {}},
+        "omni_zero_degradation": {"passed": None,
+                                  "reason": "no --omni-checkpoint provided"},
+    }
+
+
+def _boundary_rows(length):
+    rows = {}
+    for index in range(length):
+        rows["boundary_%05d" % index] = {
+            "n": 8,
+            "source": "live" if index % 2 == 0 else "offline",
+            "accuracy": round(10.0 + (index % 50) * 0.5, 4),
+        }
+    return rows
+
+
+def _boundary_scalar_reference(length):
+    live = []
+    offline = []
+    for index in range(length):
+        score = round(10.0 + (index % 50) * 0.5, 4)
+        if index % 2 == 0:
+            live.append(score)
+        else:
+            offline.append(score)
+
+    def mean(values):
+        return round(sum(values) / len(values), 4) if values else None
+
+    return {"live": len(live), "offline": len(offline),
+            "live_mean": mean(live), "offline_mean": mean(offline)}
+
+
+def boundary_suite(config):
+    """Empty/singleton/unaligned/non-multiple/capacity plus length sweep."""
+    lengths = config.qwen_eval_boundary_lengths
+    shapes = {}
+    for length in range(1, lengths + 1):
+        aggregate = aggregate_provenance(_boundary_rows(length), config)
+        expected = _boundary_scalar_reference(length)
+        if aggregate["live"]["rows"] != expected["live"]:
+            raise AssertionError("boundary live row drift at length %d" % length)
+        if aggregate["offline"]["rows"] != expected["offline"]:
+            raise AssertionError("boundary offline row drift at length %d" % length)
+        if aggregate["live"]["mean_score"] != expected["live_mean"]:
+            raise AssertionError("boundary live mean drift at length %d" % length)
+        if aggregate["offline"]["mean_score"] != expected["offline_mean"]:
+            raise AssertionError("boundary offline mean drift at length %d" % length)
+        if aggregate["mixed_cells"] != 0 or aggregate["unlabeled_cells"] != 0:
+            raise AssertionError("mixed provenance cell at length %d" % length)
+    shapes["length_sweep"] = lengths
+
+    empty = aggregate_provenance({}, config)
+    if empty["rows"] != 0 or empty["mixed_cells"] != 0:
+        raise AssertionError("empty aggregate shape invalid")
+    shapes["empty"] = "PASS"
+
+    for label, length in (("singleton", 1), ("unaligned", 7),
+                          ("non_multiple_width", 13),
+                          ("non_multiple_width_31", 31)):
+        first = aggregate_provenance(_boundary_rows(length), config)
+        second = aggregate_provenance(_boundary_rows(length), config)
+        if stable_digest(first) != stable_digest(second):
+            raise AssertionError("boundary %s digest not deterministic" % label)
+        if first["rows"] != length:
+            raise AssertionError("boundary %s dropped rows" % label)
+        shapes[label] = "PASS"
+
+    small = QwenEvalConfig(qwen_eval_max_rows=16)
+    accepted = aggregate_provenance(_boundary_rows(16), small)
+    if accepted["rows"] != 16:
+        raise AssertionError("capacity limit rejected an in-budget table")
+    try:
+        aggregate_provenance(_boundary_rows(17), small)
+    except AuditError as exc:
+        if exc.code != "WUBU_E_CAPACITY_LIMIT":
+            raise
+    else:
+        raise AssertionError("capacity limit did not reject an over-budget table")
+    shapes["capacity_limit"] = "PASS"
+
+    try:
+        validate_report(synthetic_report(tasks=[]), small)
+    except AuditError as exc:
+        if exc.code != "WUBU_E_ARTIFACT_EMPTY":
+            raise
+    else:
+        raise AssertionError("empty benchmarks did not fail closed")
+    shapes["empty_artifact"] = "PASS"
+    return {"passed": True, "lengths": lengths, "shapes": shapes}
+
+
+def _fuzz_fixture(index, base, base_raw, config):
+    """Deterministic malformed artifact fixture with its expected error code."""
+    rng = random.Random((config.qwen_eval_fuzz_seed * 1000003) ^ (index * 2654435761))
+    family = index % 12
+    tasks = sorted(base["benchmarks"])
+    task = tasks[index % len(tasks)]
+    payload = json.loads(json.dumps(base))
+
+    if family == 0:
+        cut = rng.randint(1, max(1, len(base_raw) - 1))
+        return "truncate_%d" % index, base_raw[:cut], "WUBU_E_JSON_CORRUPT"
+    if family == 1:
+        suffix = bytes([65 + (index % 26)]) * (1 + index % 7)
+        return "trailing_garbage_%d" % index, base_raw + suffix, "WUBU_E_JSON_CORRUPT"
+    if family == 2:
+        variant = index % 4
+        if variant == 0:
+            payload["benchmarks"][task]["accuracy"] = float("nan")
+            raw = json.dumps(payload).encode("utf-8")
+        elif variant == 1:
+            payload["benchmarks"][task]["accuracy"] = float("inf")
+            raw = json.dumps(payload).encode("utf-8")
+        elif variant == 2:
+            payload["benchmarks"][task]["accuracy"] = float("-inf")
+            raw = json.dumps(payload).encode("utf-8")
+        else:
+            text = json.dumps(payload)
+            marker = '"accuracy": ' + str(payload["benchmarks"][task]["accuracy"])
+            raw = text.replace(marker, '"accuracy": 1e999', 1).encode("utf-8")
+        return "nonfinite_%d" % index, raw, "WUBU_E_METRIC_NONFINITE"
+    if family == 3:
+        key = ("n", "ci95_half_width", "source")[index % 3]
+        payload["benchmarks"][task].pop(key, None)
+        expected = ("WUBU_E_SOURCE_UNLABELED" if key == "source"
+                    else "WUBU_E_SCHEMA_MISSING_KEY")
+        return ("missing_row_%s_%d" % (key, index),
+                json.dumps(payload).encode("utf-8"), expected)
+    if family == 4:
+        label = ("offline_fallback", "", "unknown_source", "hf_mirror")[index % 4]
+        payload["benchmarks"][task]["source"] = label
+        return ("bad_source_%d" % index, json.dumps(payload).encode("utf-8"),
+                "WUBU_E_SOURCE_UNLABELED")
+    if family == 5:
+        variant = index % 4
+        if variant == 0:
+            payload["benchmarks"][task]["accuracy"] = 100.5
+        elif variant == 1:
+            payload["benchmarks"][task]["ci95_half_width"] = 50.5
+        elif variant == 2:
+            payload["benchmarks"][task]["n"] = 0
+        else:
+            payload["benchmarks"][task]["n"] = -3
+        return ("out_of_range_%d" % index, json.dumps(payload).encode("utf-8"),
+                "WUBU_E_METRIC_NONFINITE")
+    if family == 6:
+        raw = base_raw[:-1] + b',"mode":"fast"}'
+        return "duplicate_key_%d" % index, raw, "WUBU_E_JSON_CORRUPT"
+    if family == 7:
+        variant = index % 5
+        if variant == 0:
+            payload["benchmarks"][task]["accuracy"] = "50.0"
+            expected = "WUBU_E_METRIC_NONFINITE"
+        elif variant == 1:
+            payload["benchmarks"][task]["n"] = True
+            expected = "WUBU_E_METRIC_NONFINITE"
+        elif variant == 2:
+            payload["benchmarks"][task]["ci95_half_width"] = "1.0"
+            expected = "WUBU_E_METRIC_NONFINITE"
+        elif variant == 3:
+            payload["benchmarks"][task]["source"] = []
+            expected = "WUBU_E_SOURCE_UNLABELED"
+        else:
+            payload["benchmarks"][task]["gap_pp"]["Qwen3-0.6B-Base"] = []
+            expected = "WUBU_E_METRIC_NONFINITE"
+        return ("wrong_type_%d" % index, json.dumps(payload).encode("utf-8"),
+                expected)
+    if family == 8:
+        raw = base_raw + bytes([0xFF, 0xFE]) * (1 + index % 3)
+        return "invalid_utf8_%d" % index, raw, "WUBU_E_JSON_CORRUPT"
+    if family == 9:
+        key = ("harness", "mode", "n_samples", "generated_at", "model",
+               "reference", "contamination", "omni_live_probes",
+               "omni_zero_degradation")[index % 9]
+        payload.pop(key, None)
+        return ("missing_top_%s_%d" % (key, index),
+                json.dumps(payload).encode("utf-8"),
+                "WUBU_E_SCHEMA_MISSING_KEY")
+    if family == 10:
+        depth = config.qwen_eval_json_depth + 1 + (index % 4)
+        nested = []
+        for _ in range(depth):
+            nested = [nested]
+        payload["nested_probe"] = nested
+        return ("deep_nesting_%d" % index, json.dumps(payload).encode("utf-8"),
+                "WUBU_E_BOUNDARY_LENGTH")
+    variant = index % 4
+    if variant == 0:
+        payload["benchmarks"][task]["gap_pp"] = "bad"
+        expected = "WUBU_E_METRIC_NONFINITE"
+    elif variant == 1:
+        payload["model"].pop("binary", None)
+        expected = "WUBU_E_SCHEMA_MISSING_KEY"
+    elif variant == 2:
+        payload["reference"]["Qwen3-0.6B-Base"] = []
+        expected = "WUBU_E_SCHEMA_MISSING_KEY"
+    else:
+        payload["omni_zero_degradation"] = {}
+        expected = "WUBU_E_SCHEMA_MISSING_KEY"
+    return ("schema_mutant_%d" % index, json.dumps(payload).encode("utf-8"),
+            expected)
+
+
+def fuzz_suite(config):
+    """Deterministic malformed-input corpus; every fixture needs its code."""
+    base = synthetic_report()
+    base_raw = json.dumps(base).encode("utf-8")
+    failures = []
+    checked = 0
+    for index in range(config.qwen_eval_fuzz_cases):
+        name, raw, expected = _fuzz_fixture(index, base, base_raw, config)
+        checked += 1
+        try:
+            validate_artifact_bytes(raw, config, name)
+            actual = None
+        except AuditError as exc:
+            actual = exc.code
+        if actual != expected:
+            failures.append({"case": name, "expected": expected,
+                             "actual": actual})
+            if len(failures) >= 8:
+                break
+
+    fixed = [
+        ("empty_bytes", b"", "WUBU_E_ARTIFACT_EMPTY"),
+        ("empty_object", b"{}", "WUBU_E_ARTIFACT_EMPTY"),
+        ("root_array", b"[]", "WUBU_E_SCHEMA_MISSING_KEY"),
+        ("corrupt_brace", b"{", "WUBU_E_JSON_CORRUPT"),
+    ]
+    for slice_index in range(1, 8):
+        cut = (len(base_raw) * slice_index) // 8
+        fixed.append(("truncate_eighth_%d" % slice_index, base_raw[:cut],
+                      "WUBU_E_JSON_CORRUPT"))
+    for name, raw, expected in fixed:
+        checked += 1
+        try:
+            validate_artifact_bytes(raw, config, name)
+            actual = None
+        except AuditError as exc:
+            actual = exc.code
+        if actual != expected:
+            failures.append({"case": name, "expected": expected,
+                             "actual": actual})
+
+    budget = QwenEvalConfig(qwen_eval_artifact_max_bytes=1024 * 1024)
+    oversized = b"{" + b" " * (1024 * 1024) + b"}"
+    checked += 1
+    try:
+        validate_artifact_bytes(oversized, budget, "oversized")
+        actual = None
+    except AuditError as exc:
+        actual = exc.code
+    if actual != "WUBU_E_SIZE_BUDGET":
+        failures.append({"case": "oversized", "expected": "WUBU_E_SIZE_BUDGET",
+                         "actual": actual})
+
+    small = QwenEvalConfig(qwen_eval_max_rows=4)
+    tasks = sorted(base["benchmarks"])
+    at_limit = synthetic_report(tasks=tasks[:4])
+    try:
+        validate_report(at_limit, small)
+    except AuditError as exc:
+        failures.append({"case": "capacity_at_limit",
+                         "expected": None, "actual": exc.code})
+    checked += 1
+    over_limit = synthetic_report(tasks=tasks[:5])
+    try:
+        validate_report(over_limit, small)
+        actual = None
+    except AuditError as exc:
+        actual = exc.code
+    if actual != "WUBU_E_CAPACITY_LIMIT":
+        failures.append({"case": "capacity_over_limit",
+                         "expected": "WUBU_E_CAPACITY_LIMIT",
+                         "actual": actual})
+    checked += 1
+
+    # Manifest hash mismatch and staleness fixtures.
+    with tempfile.TemporaryDirectory(prefix="wubu_manifest_fuzz_") as tmpdir:
+        report_path = os.path.join(tmpdir, "report.json")
+        raw = base_raw
+        with open(report_path, "wb") as handle:
+            handle.write(raw)
+        manifest = {
+            "schema": MANIFEST_SCHEMA,
+            "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "artifact_sha256": {report_path: _sha256_bytes(raw)},
+        }
+        verify_manifest_hashes(manifest, tmpdir)
+        manifest["artifact_sha256"][report_path] = "0" * 64
+        checked += 1
+        try:
+            verify_manifest_hashes(manifest, tmpdir)
+            actual = None
+        except AuditError as exc:
+            actual = exc.code
+        if actual != "WUBU_E_HASH_MISMATCH":
+            failures.append({"case": "manifest_hash_mismatch",
+                             "expected": "WUBU_E_HASH_MISMATCH",
+                             "actual": actual})
+        checked += 1
+        stale = {"generated_at": "2000-01-01T00:00:00Z"}
+        try:
+            check_manifest_freshness(stale, config)
+            actual = None
+        except AuditError as exc:
+            actual = exc.code
+        if actual != "WUBU_E_ARTIFACT_STALE":
+            failures.append({"case": "manifest_stale",
+                             "expected": "WUBU_E_ARTIFACT_STALE",
+                             "actual": actual})
+
+    return {"passed": not failures, "cases": checked, "failures": failures,
+            "seed": config.qwen_eval_fuzz_seed}
+
+
+def scaling_suite(config, repeats=4000):
+    """Measure workers 1/2/4 on identical input and compare output digests."""
+    report = synthetic_report()
+    curve = {}
+    digests = {}
+    for workers in (1, 2, 4):
+        started = time.monotonic()
+        records = render_records_parallel(report, config, workers=workers,
+                                          repeats=repeats)
+        curve[str(workers)] = round(time.monotonic() - started, 6)
+        digests[workers] = stable_digest(records)
+    identical = len(set(digests.values())) == 1
+    speedup = curve["1"] / curve["4"] if curve["4"] > 0 else 0.0
+    if hasattr(os, "sched_getaffinity"):
+        cpus = len(os.sched_getaffinity(0))
+    else:
+        cpus = os.cpu_count() or 0
+    return {
+        "workers": [1, 2, 4],
+        "wall_seconds": curve,
+        "speedup_workers_1_to_4": round(speedup, 3),
+        "min_speedup": config.qwen_eval_min_speedup,
+        "passes_min_speedup": bool(speedup >= config.qwen_eval_min_speedup),
+        "identical": identical,
+        "cpus": cpus,
+        "digests": {str(key): value for key, value in digests.items()},
     }
 
 
@@ -2258,10 +3703,10 @@ def load_items(task, n, args):
         try:
             items = load_live_items(task, n, getattr(args, "timeout", 12))
             if len(items) >= min(n, 4):
-                return items[:n], "hf_datasets_server"
+                return items[:n], "live"
         except EvalError as exc:
             print("warning: live HF load failed for %s: %s" % (task, exc), file=sys.stderr)
-    return load_offline_items(task, n, args)[:n], "offline_deterministic"
+    return load_offline_items(task, n, args)[:n], "offline"
 
 
 # ---------------------------------------------------------------------------
@@ -2360,7 +3805,8 @@ def evaluate_omni_probe(task, args):
     parity_ok = finite(parity) and float(parity) < 1e-3
     result = {
         "n": 1,
-        "source": "live_wubu_fast_omni_encode_" + mode,
+        "source": "live",
+        "source_detail": "wubu_fast_omni_encode_" + mode,
         "setting": TASK_SPECS[task]["setting"],
         "kind": TASK_SPECS[task]["kind"],
         "logits_finite": logits_ok,
@@ -2434,8 +3880,10 @@ def _assert(condition, message):
         raise AssertionError(message)
 
 
-def self_test():
+def self_test(config=None):
     report = {}
+    if config is None:
+        config = QwenEvalConfig()
 
     # Wilson CI known values.
     half = wilson_ci95(50, 200)
@@ -2663,6 +4111,125 @@ def self_test():
         _assert(header == b"P6", "omni PPM fixture must be binary P6")
     report["omni_live_probes"] = "PASS"
 
+    # Provenance separation: live and offline rows never share an aggregate cell.
+    synthetic = synthetic_report()
+    provenance = aggregate_provenance(synthetic["benchmarks"], config)
+    _assert(provenance["mixed_cells"] == 0, "provenance must not mix live/offline cells")
+    _assert(provenance["offline"]["rows"] == len(synthetic["benchmarks"]),
+            "offline aggregate lost rows")
+    _assert(provenance["live"]["rows"] == 0, "live aggregate must stay empty")
+    live_rows = synthetic_report(source="live")["benchmarks"]
+    mixed = dict(synthetic["benchmarks"])
+    mixed.update(live_rows)
+    mixed_provenance = aggregate_provenance(mixed, config)
+    _assert(mixed_provenance["mixed_cells"] == 0, "mixed provenance source counts")
+    _assert(mixed_provenance["live"]["rows"] == len(live_rows),
+            "live rows were not separated from offline rows")
+    report["provenance"] = "PASS"
+
+    validate_report(synthetic, config)
+    report["schema_validation"] = "PASS"
+
+    oracle = oracle_check_report(synthetic, config)
+    _assert(oracle["passed"], "oracle suite reported failure")
+    _assert(oracle["max_relative_error"] <= config.qwen_eval_oracle_tolerance,
+            "oracle relative error %.6g exceeds tolerance"
+            % oracle["max_relative_error"])
+    report["differential_oracle"] = "PASS"
+
+    boundary = boundary_suite(config)
+    _assert(boundary["passed"] and boundary["lengths"] == config.qwen_eval_boundary_lengths,
+            "boundary suite failed")
+    report["boundary"] = "PASS"
+
+    fuzz = fuzz_suite(config)
+    _assert(fuzz["passed"], "fuzz suite failed: %r" % (fuzz["failures"][:3],))
+    report["fuzz"] = "PASS"
+
+    try:
+        QwenEvalConfig(qwen_eval_workers=0)
+    except AuditError as exc:
+        _assert(exc.code == "WUBU_E_CONFIG_RANGE", "config range error code mismatch")
+    else:
+        raise AssertionError("out-of-range config must raise WUBU_E_CONFIG_RANGE")
+    _assert(QwenEvalConfig(qwen_eval_workers=2).fingerprint() != config.fingerprint(),
+            "config fingerprint must change with a threshold change")
+    report["config_thresholds"] = "PASS"
+
+    with tempfile.TemporaryDirectory(prefix="wubu_audit_selftest_") as tmpdir:
+        sized = dict(synthetic)
+        sized["provenance"] = provenance
+        sized["config"] = {"fingerprint": config.fingerprint(),
+                           "values": config.as_dict()}
+        sized["oracle"] = oracle
+        sized["audit"] = {"rows": len(synthetic["benchmarks"]),
+                          "live_rows": provenance["live"]["rows"],
+                          "offline_rows": provenance["offline"]["rows"],
+                          "mixed_provenance_cells": provenance["mixed_cells"],
+                          "unlabeled_source_cells": provenance["unlabeled_cells"],
+                          "errors": 0, "error_codes": [],
+                          "config_fingerprint": config.fingerprint()}
+        report_bytes = (json.dumps(sized, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        out_path = os.path.join(tmpdir, "report.json")
+        cache_config = QwenEvalConfig(qwen_eval_cache_dir=os.path.join(tmpdir, "cache"))
+        records, jsonl_bytes, digest, cache_hit = emit_render_outputs(
+            synthetic, report_bytes, out_path, cache_config)
+        _assert(not cache_hit, "first render must miss the render cache")
+        _assert(all(record.get("schema") == COMPACT_ROW_SCHEMA for record in records),
+                "compact rows missing schema tag")
+        _assert(all(record.get("source") and record.get("json_path")
+                    for record in records),
+                "compact rows missing provenance fields")
+        _assert(digest == hashlib.sha256(jsonl_bytes).hexdigest(),
+                "compact summary digest mismatch")
+        _assert(len(report_bytes) >= 3 * len(jsonl_bytes),
+                "compact jsonl not >=3x smaller: %d vs %d"
+                % (len(report_bytes), len(jsonl_bytes)))
+        records_again, jsonl_again, digest_again, cache_hit = emit_render_outputs(
+            synthetic, report_bytes, out_path, cache_config)
+        _assert(cache_hit, "second render must hit the content-addressed cache")
+        _assert(jsonl_again == jsonl_bytes and digest_again == digest,
+                "cached render output is not byte-identical")
+        report["compact_output"] = "PASS"
+
+        scaling = scaling_suite(config)
+        _assert(scaling["identical"], "parallel render outputs are not identical")
+        _assert(scaling["speedup_workers_1_to_4"] > 1.0,
+                "parallel render is not faster than serial: %.3f"
+                % scaling["speedup_workers_1_to_4"])
+        report["parallel_scaling"] = "PASS"
+
+        report_path = os.path.join(tmpdir, "report.json")
+        compact_path = os.path.join(tmpdir, "report_table.jsonl")
+        manifest_path = os.path.join(tmpdir, "standard_manifest.json")
+        with open(report_path, "wb") as handle:
+            handle.write(report_bytes)
+        with open(compact_path, "wb") as handle:
+            handle.write(jsonl_bytes)
+        manifest = build_manifest(
+            synthetic, report_path, hashlib.sha256(report_bytes).hexdigest(),
+            compact_path, hashlib.sha256(jsonl_bytes).hexdigest(),
+            digest, argparse.Namespace(bin="wubu_fast", checkpoint=""),
+            cache_config, ["wubu_qwen_eval.py", "--self-test"])
+        atomic_write_json(manifest_path, manifest)
+        replay = replay_manifest(manifest_path, cache_config)
+        _assert(replay["replayed"] == "PASS" and replay["digest"] == digest,
+                "manifest replay did not reproduce the digest")
+        report["manifest_replay"] = "PASS"
+
+        telemetry = build_telemetry_record(
+            "self_test", "fast", config, len(records), 0.01,
+            len(jsonl_bytes), digest)
+        history_path = os.path.join(tmpdir, "scorecard_history.jsonl")
+        append_telemetry(history_path, telemetry)
+        with open(history_path, "r", encoding="utf-8") as handle:
+            lines = [json.loads(line) for line in handle if line.strip()]
+        _assert(lines and all(field in lines[-1] for field in TELEMETRY_FIELDS),
+                "telemetry record is missing required counters")
+        _assert(set(lines[-1]["error_codes"]) <= set(ERROR_EXIT_CODES),
+                "telemetry error codes escaped the closed enum")
+        report["telemetry"] = "PASS"
+
     return report
 
 
@@ -2681,7 +4248,8 @@ def evaluate_task(task, args, n_samples, auditor):
             "ok": False,
             "error": "no items loaded",
             "n": 0,
-            "source": source,
+            "source": "n/a",
+            "source_detail": source,
             "setting": spec["setting"],
             "elapsed_sec": round(time.monotonic() - started, 4),
         }
@@ -2690,6 +4258,7 @@ def evaluate_task(task, args, n_samples, auditor):
     result = {
         "n": len(items),
         "source": source,
+        "source_detail": source,
         "setting": spec["setting"],
         "kind": kind,
         "contamination": contamination,
@@ -2874,6 +4443,8 @@ def evaluate_task(task, args, n_samples, auditor):
 
 
 def run_evaluation(args):
+    started = time.monotonic()
+    config = config_from_args(args)
     if not args.checkpoint:
         raise EvalError("--checkpoint is required unless --self-test is used")
     if not os.path.exists(args.checkpoint):
@@ -2986,7 +4557,7 @@ def run_evaluation(args):
                 text_accuracy=text_scored["accuracy"],
                 omni_bpc=omni_scored["bpc"],
                 omni_accuracy=omni_scored["accuracy"],
-                tol_pct=args.omni_tolerance_pct,
+                tol_pct=config.qwen_eval_omni_tolerance_pct,
             )
     else:
         report["omni_zero_degradation"] = {
@@ -2994,7 +4565,83 @@ def run_evaluation(args):
             "reason": "no --omni-checkpoint provided",
         }
 
-    atomic_write_json(args.out, report)
+    provenance = aggregate_provenance(report["benchmarks"], config)
+    if args.live and provenance["offline"]["tasks"]:
+        raise AuditError(
+            "WUBU_E_ARTIFACT_MISSING",
+            "benchmarks.%s.source" % provenance["offline"]["tasks"][0],
+            "live provenance requested but %d benchmark(s) fell back offline"
+            % len(provenance["offline"]["tasks"]),
+        )
+    report["provenance"] = provenance
+    report["config"] = {"fingerprint": config.fingerprint(),
+                        "values": config.as_dict()}
+    validate_report(report, config, args.out)
+    oracle = oracle_check_report(report, config)
+    report["oracle"] = oracle
+    report["audit"] = {
+        "rows": len(report["benchmarks"]),
+        "live_rows": provenance["live"]["rows"],
+        "offline_rows": provenance["offline"]["rows"],
+        "other_rows": sum(provenance["other_counts"].values()),
+        "mixed_provenance_cells": provenance["mixed_cells"],
+        "unlabeled_source_cells": provenance["unlabeled_cells"],
+        "errors": 0,
+        "error_codes": [],
+        "config_fingerprint": config.fingerprint(),
+        "oracle": oracle,
+    }
+    if getattr(args, "measure_scaling", False):
+        scaling = scaling_suite(config)
+        scaling_path = getattr(args, "scaling_out", "") or "checkpoints/qwen_render_scaling.json"
+        atomic_write_json(scaling_path, scaling)
+        report["audit"]["scaling"] = scaling
+
+    report_bytes = (json.dumps(report, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+    out_path = Path(args.out)
+    compact_path = out_path.with_name(out_path.stem + "_table.jsonl")
+    summary_path = out_path.with_name(out_path.stem + "_summary.sha256")
+    manifest_path = (Path(args.manifest) if getattr(args, "manifest", "")
+                     else out_path.with_name("standard_manifest.json"))
+
+    records, jsonl_bytes, digest, cache_hit = emit_render_outputs(
+        report, report_bytes, args.out, config)
+    argv = getattr(args, "_argv", None) or sys.argv[1:]
+    manifest = build_manifest(report, args.out, hashlib.sha256(report_bytes).hexdigest(),
+                              str(compact_path),
+                              hashlib.sha256(jsonl_bytes).hexdigest(),
+                              digest, args, config, argv)
+    manifest["cache_hit"] = bool(cache_hit)
+    manifest_bytes = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    manifest["artifact_footprint_bytes"] = (len(report_bytes) + len(jsonl_bytes)
+                                            + len(manifest_bytes))
+    manifest_bytes = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    total_bytes = len(report_bytes) + len(jsonl_bytes) + len(manifest_bytes)
+    if total_bytes > config.qwen_eval_artifact_max_bytes:
+        raise AuditError("WUBU_E_SIZE_BUDGET", args.out,
+                         "rendered artifacts are %d bytes (> %d)"
+                         % (total_bytes, config.qwen_eval_artifact_max_bytes))
+
+    os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+
+    def _write_bytes(path, data):
+        tmp = str(path) + ".tmp"
+        with open(tmp, "wb") as handle:
+            handle.write(data)
+        os.replace(tmp, path)
+
+    _write_bytes(args.out, report_bytes)
+    _write_bytes(compact_path, jsonl_bytes)
+    _write_bytes(summary_path, (digest + "  " + compact_path.name + "\n").encode("utf-8"))
+    _write_bytes(manifest_path, manifest_bytes)
+
+    elapsed = time.monotonic() - started
+    history = getattr(args, "history", "") or str(out_path.with_name("scorecard_history.jsonl"))
+    telemetry = build_telemetry_record(
+        "wubu_qwen_eval", report["mode"], config, len(report["benchmarks"]),
+        elapsed, total_bytes, digest)
+    append_telemetry(history, telemetry)
     return report
 
 
@@ -3026,7 +4673,43 @@ def parse_args(argv=None):
                         help="write benchmark char/word n-gram export JSON and exit (for stream decontamination)")
     parser.add_argument("--omni-checkpoint", default="",
                         help="Omni-enabled checkpoint for zero-degradation check")
-    parser.add_argument("--omni-tolerance-pct", type=float, default=OMNI_REGRESSION_TOL_PCT)
+    parser.add_argument("--omni-tolerance-pct", type=float,
+                        default=default_config_value("qwen_eval_omni_tolerance_pct"))
+    parser.add_argument("--max-age-seconds", type=int,
+                        default=default_config_value("qwen_eval_max_age_seconds"))
+    parser.add_argument("--artifact-max-bytes", type=int,
+                        default=default_config_value("qwen_eval_artifact_max_bytes"))
+    parser.add_argument("--max-rows", type=int,
+                        default=default_config_value("qwen_eval_max_rows"))
+    parser.add_argument("--boundary-lengths", type=int,
+                        default=default_config_value("qwen_eval_boundary_lengths"))
+    parser.add_argument("--fuzz-cases", type=int,
+                        default=default_config_value("qwen_eval_fuzz_cases"))
+    parser.add_argument("--fuzz-seed", type=int,
+                        default=default_config_value("qwen_eval_fuzz_seed"))
+    parser.add_argument("--oracle-tol", type=float,
+                        default=default_config_value("qwen_eval_oracle_tolerance"))
+    parser.add_argument("--workers", type=int,
+                        default=default_config_value("qwen_eval_workers"))
+    parser.add_argument("--cache-dir", default="",
+                        help="content-addressed render cache directory")
+    parser.add_argument("--min-speedup", type=float,
+                        default=default_config_value("qwen_eval_min_speedup"))
+    parser.add_argument("--json-depth", type=int,
+                        default=default_config_value("qwen_eval_json_depth"))
+    parser.add_argument("--oracle-seeds", type=int,
+                        default=default_config_value("qwen_eval_oracle_seeds"))
+    parser.add_argument("--manifest", default="",
+                        help="manifest path (default: standard_manifest.json next to --out)")
+    parser.add_argument("--history", default="",
+                        help="scorecard telemetry JSONL path")
+    parser.add_argument("--measure-scaling", action="store_true",
+                        help="measure workers 1/2/4 render scaling and write the curve")
+    parser.add_argument("--scaling-out", default="checkpoints/qwen_render_scaling.json")
+    parser.add_argument("--validate-report", default="",
+                        help="validate a recorded report artifact and exit")
+    parser.add_argument("--replay", default="",
+                        help="replay and verify a recorded manifest")
     parser.add_argument("--ruler-context-bytes", type=int, default=8192)
     parser.add_argument("--ruler-needles", type=int, default=4)
     parser.add_argument("--cot-tokens", type=int, default=64)
@@ -3037,15 +4720,44 @@ def parse_args(argv=None):
     return parser.parse_args(argv)
 
 
+def _emit_audit_error(exc):
+    print(json.dumps(exc.as_record(), sort_keys=True), file=sys.stderr)
+    return exc.exit_code
+
+
 def main(argv=None):
     args = parse_args(argv)
+    args._argv = list(sys.argv[1:] if argv is None else argv)
     if args.self_test:
         try:
-            report = self_test()
+            config = config_from_args(args)
+        except AuditError as exc:
+            return _emit_audit_error(exc)
+        try:
+            report = self_test(config)
         except AssertionError as exc:
             print("SELFTEST FAIL: %s" % exc, file=sys.stderr)
             return 1
         print(json.dumps({"self_test": "PASS", "checks": report}, indent=2, sort_keys=True))
+        return 0
+    if args.validate_report:
+        try:
+            config = config_from_args(args)
+            report = load_artifact_file(args.validate_report, config)
+        except AuditError as exc:
+            return _emit_audit_error(exc)
+        print(json.dumps({"validated": "PASS",
+                          "benchmarks": len(report["benchmarks"]),
+                          "config_fingerprint": config.fingerprint()},
+                         sort_keys=True))
+        return 0
+    if args.replay:
+        try:
+            config = config_from_args(args)
+            result = replay_manifest(args.replay, config)
+        except AuditError as exc:
+            return _emit_audit_error(exc)
+        print(json.dumps(result, sort_keys=True))
         return 0
     if args.export_ngrams:
         tasks = [task.strip() for task in args.tasks.split(",") if task.strip()]
@@ -3066,6 +4778,8 @@ def main(argv=None):
         return 0
     try:
         report = run_evaluation(args)
+    except AuditError as exc:
+        return _emit_audit_error(exc)
     except EvalError as exc:
         print("EVAL ERROR: %s" % exc, file=sys.stderr)
         return 2
