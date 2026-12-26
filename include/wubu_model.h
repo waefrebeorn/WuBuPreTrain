@@ -172,6 +172,10 @@ typedef struct {
     /* Multi-Head Latent Attention (MLA) compressed KV cache */
     uint32_t mla_rank;      /* 0 = standard full attention; >0 = latent KV rank R */
     uint32_t mla_rope_dim;  /* decoupled RoPE key width (0 = derive from mla_rank) */
+    /* Hybrid Ball-SSM / Ball-Attention layer selection (0 = disabled) */
+    uint32_t ssm_mask;      /* bit l = 1 selects linear-time Ball-SSM layer l */
+    float    ssm_curvature; /* 0 => reuse the layer's Poincare curvature */
+    float    muon_curv;     /* Riemannian weight-ball curvature (0 => derived) */
 } WuBuConfig;
 
 typedef struct {
@@ -277,6 +281,15 @@ typedef struct {
     size_t         lo_shell_gate_w;      /* optional [H] per-head shell routing logits (W2500-0156) */
     size_t         lo_delta_be;          /* optional [H] decoupled DeltaNet-2 erase bias (W2500-1258) */
     size_t         off_patch_ent_bias;   /* optional [1] learnable patch entropy bias (W2500-1010) */
+    /* Hybrid Ball-SSM per-layer parameter offsets (SIZE_MAX when cfg.ssm_mask == 0) */
+    size_t         lo_ssm_contraction_w;
+    size_t         lo_ssm_contraction_b;
+    size_t         lo_ssm_decay_w;
+    size_t         lo_ssm_decay_b;
+    size_t         lo_ssm_gate_w;
+    size_t         lo_ssm_gate_b;
+    size_t         lo_ssm_in_w;
+    size_t         lo_ssm_in_b;
     bool           borrowed_params;      /* W2500-2065: true when params points to externally owned/mapped buffer */
 } WuBuModel;
 

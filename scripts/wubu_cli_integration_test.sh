@@ -549,5 +549,138 @@ else
   fail "canvas 2D masked diffusion exited non-zero"
 fi
 
+# 7. Apples-to-apples 200-step optimizer comparison: --opt riemann-muon vs --opt adamw
+OPT_TRAIN="$WORK/opt_train.txt"
+OPT_VAL="$WORK/opt_val.txt"
+python3 - "$OPT_TRAIN" "$OPT_VAL" <<'PYEOF'
+import random, sys
+rng = random.Random(42)
+vocab = ["wubu", "ball", "norm", "curv", "tangent", "layer", "token", "train"]
+lines = [" ".join(rng.choice(vocab) for _ in range(12)) for _ in range(400)]
+with open(sys.argv[1], "w") as f:
+    f.write("\n".join(lines[:300]))
+with open(sys.argv[2], "w") as f:
+    f.write("\n".join(lines[300:]))
+PYEOF
+ADAM_LOG="$WORK/train_adamw.log"
+RMUON_LOG="$WORK/train_riemann_muon.log"
+if "$BIN" --train "$OPT_TRAIN" --val "$OPT_VAL" --scale tiny \
+     --steps 200 --batch 4 --workers 1 --seed 42 \
+     --opt adamw --save "$WORK/adamw.wubu" >"$ADAM_LOG" 2>&1 && \
+   "$BIN" --train "$OPT_TRAIN" --val "$OPT_VAL" --scale tiny \
+     --steps 200 --batch 4 --workers 1 --seed 42 \
+     --opt riemann-muon --save "$WORK/riemann_muon.wubu" >"$RMUON_LOG" 2>&1; then
+  if OPTMETRIC="$(python3 - "$ADAM_LOG" "$RMUON_LOG" <<'PYEOF'
+import math, re, sys
+
+def parse(path):
+    txt = open(path, errors="ignore").read()
+    if re.search(r"(?<![A-Za-z])(?:nan|inf)(?![A-Za-z])", txt, re.I):
+        print(f"nan/inf detected in {path}", file=sys.stderr)
+        sys.exit(1)
+    m = re.search(r"final_val=([0-9.]+) \(([0-9.]+) BPC", txt)
+    t = re.search(r"\(([0-9.]+) tok/s\)", txt)
+    bn2 = [float(x) for x in re.findall(r"bn2=([0-9.]+)", txt)]
+    if not m or not t or not bn2:
+        print(f"missing optimizer metrics in {path}", file=sys.stderr)
+        sys.exit(1)
+    bpc = float(m.group(2))
+    tps = float(t.group(1))
+    if not (math.isfinite(bpc) and bpc > 0.0 and math.isfinite(tps) and tps > 0.0):
+        print(f"invalid bpc/tps in {path}: bpc={bpc} tps={tps}", file=sys.stderr)
+        sys.exit(1)
+    return bpc, tps, max(bn2)
+
+adam_bpc, adam_tps, adam_bn2 = parse(sys.argv[1])
+muon_bpc, muon_tps, muon_bn2 = parse(sys.argv[2])
+if adam_bn2 >= 0.80 or muon_bn2 >= 0.80:
+    print(f"interior ball closure violated adam_bn2={adam_bn2} muon_bn2={muon_bn2}",
+          file=sys.stderr)
+    sys.exit(1)
+delta_bpc = muon_bpc - adam_bpc
+if delta_bpc > 0.02:
+    print(f"riemann-muon BPC regressed by {delta_bpc:.4f}", file=sys.stderr)
+    sys.exit(1)
+print(f"adamw_bpc={adam_bpc:.4f} riemann_muon_bpc={muon_bpc:.4f} "
+      f"delta_bpc={delta_bpc:+.4f} adamw_tok_s={adam_tps:.1f} "
+      f"riemann_muon_tok_s={muon_tps:.1f} max_bn2={max(adam_bn2, muon_bn2):.4f}")
+PYEOF
+  )"; then
+    pass "200-step apples-to-apples optimizer comparison ($OPTMETRIC)"
+  else
+    tail -20 "$ADAM_LOG" >&2
+    tail -20 "$RMUON_LOG" >&2
+    fail "200-step optimizer BPC comparison"
+  fi
+else
+  tail -20 "$ADAM_LOG" >&2 || true
+  tail -20 "$RMUON_LOG" >&2 || true
+  fail "optimizer comparison training exited non-zero"
+fi
+
+# 8. Hybrid Ball-SSM + Ball-Attention layers (--ssm-layers 3:1) train + save/reload parity
+SSM_LOG="$WORK/train_ssm.log"
+SSM_CKPT="$WORK/ssm_hybrid.wubu"
+SSM_EVAL1="$WORK/eval_ssm_1.log"
+SSM_EVAL2="$WORK/eval_ssm_2.log"
+if "$BIN" --train "$OPT_TRAIN" --val "$OPT_VAL" --scale tiny --n-layers 4 \
+     --ssm-layers 3:1 --steps 40 --batch 4 --workers 1 --seed 42 \
+     --save "$SSM_CKPT" >"$SSM_LOG" 2>&1 && \
+   "$BIN" --eval "$SSM_CKPT" --val "$OPT_VAL" >"$SSM_EVAL1" 2>&1 && \
+   "$BIN" --eval "$SSM_CKPT" --val "$OPT_VAL" >"$SSM_EVAL2" 2>&1 && \
+   python3 scripts/wubu_ckpt_tool.py inspect "$SSM_CKPT" --json >"$WORK/ssm_inspect.json" 2>&1; then
+  if SSMMETRIC="$(python3 - "$SSM_LOG" "$SSM_EVAL1" "$SSM_EVAL2" "$WORK/ssm_inspect.json" <<'PYEOF'
+import json, math, re, sys
+train_txt = open(sys.argv[1], errors="ignore").read()
+if re.search(r"(?<![A-Za-z])(?:nan|inf)(?![A-Za-z])", train_txt, re.I):
+    print("nan/inf detected in hybrid SSM training", file=sys.stderr)
+    sys.exit(1)
+step_bpc = [float(m.group(1)) for m in re.finditer(r"\bval\s+[0-9.]+\s*\(\s*([0-9.]+)\s*BPC", train_txt)]
+if len(step_bpc) < 2:
+    print("missing hybrid SSM val BPC trajectory", file=sys.stderr)
+    sys.exit(1)
+bn2 = [float(x) for x in re.findall(r"\bbn2=([0-9.]+)", train_txt)]
+if not bn2 or max(bn2) >= 0.80:
+    print(f"hybrid SSM interior ball closure violated: max_bn2={max(bn2) if bn2 else 'none'}",
+          file=sys.stderr)
+    sys.exit(1)
+if step_bpc[-1] >= step_bpc[0] - 0.05:
+    print(f"hybrid SSM training did not drop loss: {step_bpc[0]:.4f} -> {step_bpc[-1]:.4f}",
+          file=sys.stderr)
+    sys.exit(1)
+def eval_bpc(path):
+    txt = open(path, errors="ignore").read()
+    m = re.search(r"OVERALL val[^\n]*BPC=([0-9.]+)", txt)
+    if not m:
+        print(f"missing eval BPC in {path}", file=sys.stderr)
+        sys.exit(1)
+    val = float(m.group(1))
+    if not math.isfinite(val):
+        print(f"non-finite eval BPC in {path}", file=sys.stderr)
+        sys.exit(1)
+    return val
+b1 = eval_bpc(sys.argv[2])
+b2 = eval_bpc(sys.argv[3])
+if abs(b1 - b2) >= 1e-6:
+    print(f"save/reload eval parity violated: {b1:.9f} vs {b2:.9f}", file=sys.stderr)
+    sys.exit(1)
+kv = json.load(open(sys.argv[4]))["kv"]
+if kv.get("ssm_mask") != 7:
+    print(f"ssm_mask not persisted: {kv.get('ssm_mask')}", file=sys.stderr)
+    sys.exit(1)
+print(f"hybrid_ssm_bpc={step_bpc[0]:.4f}->{step_bpc[-1]:.4f} max_bn2={max(bn2):.4f} "
+      f"reload_parity={abs(b1-b2):.3e} ssm_mask={kv.get('ssm_mask')}")
+PYEOF
+  )"; then
+    pass "hybrid Ball-SSM --ssm-layers 3:1 train + .wubu save/reload parity ($SSMMETRIC)"
+  else
+    tail -20 "$SSM_LOG" >&2
+    fail "hybrid Ball-SSM training or save/reload parity"
+  fi
+else
+  tail -20 "$SSM_LOG" >&2 || true
+  fail "hybrid Ball-SSM training/eval exited non-zero"
+fi
+
 echo "=== WuBu CLI Integration Summary: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]
