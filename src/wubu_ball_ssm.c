@@ -5,6 +5,13 @@
 #include <string.h>
 #include <time.h>
 
+#if defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#define WUBU_BALL_SSM_X86 1
+#else
+#define WUBU_BALL_SSM_X86 0
+#endif
+
 /* Deterministic status codes shared by the ball-SSM entry points.  The
  * historic invalid-argument contract (-1) is preserved so existing callers
  * and suites keep their exact expectations, while new overflow, non-finite
@@ -16,6 +23,70 @@ enum {
     SSM_ERR_OVERFLOW = -3,
     SSM_ERR_DIVERGED = -4
 };
+
+/* Runtime-selected SIMD kernel family.  The scalar path remains the oracle
+ * and the fallback for architectures without AVX2/AVX-512. */
+typedef enum {
+    SSM_ISA_SCALAR = 0,
+    SSM_ISA_AVX2 = 1,
+    SSM_ISA_AVX512 = 2
+} SsmIsa;
+
+/* 64-byte rows keep every padded token tile cache-line aligned.  The width
+ * is derived from the 64-byte tile geometry rather than a model constant. */
+#define SSM_TILE_BYTES 64u
+#define SSM_TILE_DOUBLES (SSM_TILE_BYTES / sizeof(double))
+
+static int ssm_isa_select(void)
+{
+#if WUBU_BALL_SSM_X86 && (defined(__GNUC__) || defined(__clang__))
+    __builtin_cpu_init();
+    if (__builtin_cpu_supports("avx512f") &&
+        __builtin_cpu_supports("avx512vl") &&
+        __builtin_cpu_supports("fma")) {
+        return SSM_ISA_AVX512;
+    }
+    if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) {
+        return SSM_ISA_AVX2;
+    }
+#endif
+    return SSM_ISA_SCALAR;
+}
+
+static const char *ssm_isa_name(SsmIsa isa)
+{
+    switch (isa) {
+#if WUBU_BALL_SSM_X86 && (defined(__GNUC__) || defined(__clang__))
+    case SSM_ISA_AVX2: return "avx2";
+    case SSM_ISA_AVX512: return "avx512";
+#endif
+    default: return "scalar";
+    }
+}
+
+const char *wubu_ball_ssm_isa_name(void)
+{
+    return ssm_isa_name((SsmIsa)ssm_isa_select());
+}
+
+static size_t ssm_padded_dim(size_t dim)
+{
+    return (dim + (SSM_TILE_DOUBLES - 1u)) & ~(SSM_TILE_DOUBLES - 1u);
+}
+
+static int ssm_aligned_alloc_doubles(size_t count, double **out)
+{
+    if (!out || count == 0u) return SSM_ERR_INVALID;
+    if (count > SIZE_MAX / sizeof(double)) return SSM_ERR_OVERFLOW;
+    size_t bytes = count * sizeof(double);
+    size_t alignment = SSM_TILE_BYTES;
+    if (bytes > SIZE_MAX - (alignment - 1u)) return SSM_ERR_OVERFLOW;
+    bytes = (bytes + alignment - 1u) & ~(alignment - 1u);
+    void *memory = aligned_alloc(alignment, bytes);
+    if (!memory) return SSM_ERR_OVERFLOW;
+    *out = (double *)memory;
+    return SSM_STATUS_OK;
+}
 
 static double ssm_pi(void)
 {
@@ -76,6 +147,365 @@ static double ssm_max_abs_difference(const double *left, const double *right,
         if (difference > maximum) maximum = difference;
     }
     return maximum;
+}
+
+static double ssm_vec_dot_scalar(const double *left, const double *right,
+                                 size_t count)
+{
+    double sum = 0.0;
+    for (size_t index = 0; index < count; index++) {
+        sum += left[index] * right[index];
+    }
+    return sum;
+}
+
+static void ssm_vec_axpy_scalar(double *destination, const double *source,
+                                double weight, size_t count)
+{
+    for (size_t index = 0; index < count; index++) {
+        destination[index] += weight * source[index];
+    }
+}
+
+#if WUBU_BALL_SSM_X86 && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx2,fma")))
+static double ssm_vec_dot_avx2(const double *left, const double *right,
+                               size_t count)
+{
+    __m256d acc0 = _mm256_setzero_pd();
+    __m256d acc1 = _mm256_setzero_pd();
+    size_t index = 0u;
+    for (; index + 8u <= count; index += 8u) {
+        acc0 = _mm256_fmadd_pd(_mm256_loadu_pd(left + index),
+                               _mm256_loadu_pd(right + index), acc0);
+        acc1 = _mm256_fmadd_pd(_mm256_loadu_pd(left + index + 4u),
+                               _mm256_loadu_pd(right + index + 4u), acc1);
+    }
+    for (; index + 4u <= count; index += 4u) {
+        acc0 = _mm256_fmadd_pd(_mm256_loadu_pd(left + index),
+                               _mm256_loadu_pd(right + index), acc0);
+    }
+    double lanes[4];
+    _mm256_storeu_pd(lanes, _mm256_add_pd(acc0, acc1));
+    double sum = lanes[0] + lanes[1] + lanes[2] + lanes[3];
+    for (; index < count; index++) sum += left[index] * right[index];
+    return sum;
+}
+
+__attribute__((target("avx512f,fma")))
+static double ssm_vec_dot_avx512(const double *left, const double *right,
+                                 size_t count)
+{
+    __m512d acc = _mm512_setzero_pd();
+    size_t index = 0u;
+    for (; index + 8u <= count; index += 8u) {
+        acc = _mm512_fmadd_pd(_mm512_loadu_pd(left + index),
+                              _mm512_loadu_pd(right + index), acc);
+    }
+    if (index + 4u <= count) {
+        __m512d tail_left = _mm512_maskz_loadu_pd((__mmask8)0x0Fu,
+                                                  left + index);
+        __m512d tail_right = _mm512_maskz_loadu_pd((__mmask8)0x0Fu,
+                                                   right + index);
+        acc = _mm512_fmadd_pd(tail_left, tail_right, acc);
+        index += 4u;
+    }
+    double lanes[8];
+    _mm512_storeu_pd(lanes, acc);
+    double sum = 0.0;
+    for (size_t lane = 0; lane < 8u; lane++) sum += lanes[lane];
+    for (; index < count; index++) sum += left[index] * right[index];
+    return sum;
+}
+
+__attribute__((target("avx2,fma")))
+static void ssm_vec_axpy_avx2(double *destination, const double *source,
+                              double weight, size_t count)
+{
+    __m256d broadcast = _mm256_set1_pd(weight);
+    size_t index = 0u;
+    for (; index + 4u <= count; index += 4u) {
+        __m256d dst = _mm256_loadu_pd(destination + index);
+        __m256d src = _mm256_loadu_pd(source + index);
+        _mm256_storeu_pd(destination + index,
+                         _mm256_fmadd_pd(broadcast, src, dst));
+    }
+    for (; index < count; index++) destination[index] += weight * source[index];
+}
+
+__attribute__((target("avx512f,fma")))
+static void ssm_vec_axpy_avx512(double *destination, const double *source,
+                                double weight, size_t count)
+{
+    __m512d broadcast = _mm512_set1_pd(weight);
+    size_t index = 0u;
+    for (; index + 8u <= count; index += 8u) {
+        __m512d dst = _mm512_loadu_pd(destination + index);
+        __m512d src = _mm512_loadu_pd(source + index);
+        _mm512_storeu_pd(destination + index,
+                         _mm512_fmadd_pd(broadcast, src, dst));
+    }
+    for (; index < count; index++) destination[index] += weight * source[index];
+}
+#endif
+
+static double ssm_vec_dot(SsmIsa isa, const double *left, const double *right,
+                          size_t count)
+{
+#if WUBU_BALL_SSM_X86 && (defined(__GNUC__) || defined(__clang__))
+    if (isa == SSM_ISA_AVX512 && count >= 8u) {
+        return ssm_vec_dot_avx512(left, right, count);
+    }
+    if (isa == SSM_ISA_AVX2 && count >= 4u) {
+        return ssm_vec_dot_avx2(left, right, count);
+    }
+#else
+    (void)isa;
+#endif
+    return ssm_vec_dot_scalar(left, right, count);
+}
+
+static void ssm_vec_axpy(SsmIsa isa, double *destination, const double *source,
+                         double weight, size_t count)
+{
+#if WUBU_BALL_SSM_X86 && (defined(__GNUC__) || defined(__clang__))
+    if (isa == SSM_ISA_AVX512 && count >= 8u) {
+        ssm_vec_axpy_avx512(destination, source, weight, count);
+        return;
+    }
+    if (isa == SSM_ISA_AVX2 && count >= 4u) {
+        ssm_vec_axpy_avx2(destination, source, weight, count);
+        return;
+    }
+#else
+    (void)isa;
+#endif
+    ssm_vec_axpy_scalar(destination, source, weight, count);
+}
+
+/* In-place Hillis-Steele associative composition for a packed token block.
+ * Each row is an affine transform (a, u): s' = a*s + u.  Descending token
+ * order allows the tree to update in place without the previous-level copy
+ * used by the scalar baseline. */
+static void ssm_scan_block_packed_scalar(double *scan_a, double *scan_u,
+                                         size_t block, size_t stride)
+{
+    for (size_t step = 1u; step < block; step <<= 1u) {
+        for (size_t token = block; token > step; token--) {
+            size_t current = (token - 1u) * stride;
+            size_t prior = (token - 1u - step) * stride;
+            for (size_t index = 0u; index < stride; index++) {
+                double coefficient = scan_a[current + index];
+                scan_u[current + index] = scan_u[current + index] +
+                    coefficient * scan_u[prior + index];
+                scan_a[current + index] =
+                    coefficient * scan_a[prior + index];
+            }
+        }
+    }
+}
+
+#if WUBU_BALL_SSM_X86 && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx2,fma")))
+static void ssm_scan_block_packed_avx2(double *scan_a, double *scan_u,
+                                       size_t block, size_t stride)
+{
+    for (size_t step = 1u; step < block; step <<= 1u) {
+        for (size_t token = block; token > step; token--) {
+            size_t current = (token - 1u) * stride;
+            size_t prior = (token - 1u - step) * stride;
+            size_t index = 0u;
+            for (; index + 4u <= stride; index += 4u) {
+                __m256d coefficient =
+                    _mm256_loadu_pd(scan_a + current + index);
+                __m256d prior_a = _mm256_loadu_pd(scan_a + prior + index);
+                __m256d value = _mm256_loadu_pd(scan_u + current + index);
+                __m256d prior_u = _mm256_loadu_pd(scan_u + prior + index);
+                _mm256_storeu_pd(scan_u + current + index,
+                                 _mm256_fmadd_pd(coefficient, prior_u,
+                                                 value));
+                _mm256_storeu_pd(scan_a + current + index,
+                                 _mm256_mul_pd(coefficient, prior_a));
+            }
+            for (; index < stride; index++) {
+                double coefficient = scan_a[current + index];
+                scan_u[current + index] = scan_u[current + index] +
+                    coefficient * scan_u[prior + index];
+                scan_a[current + index] =
+                    coefficient * scan_a[prior + index];
+            }
+        }
+    }
+}
+
+__attribute__((target("avx512f,fma")))
+static void ssm_scan_block_packed_avx512(double *scan_a, double *scan_u,
+                                         size_t block, size_t stride)
+{
+    for (size_t step = 1u; step < block; step <<= 1u) {
+        for (size_t token = block; token > step; token--) {
+            size_t current = (token - 1u) * stride;
+            size_t prior = (token - 1u - step) * stride;
+            for (size_t index = 0u; index < stride; index += 8u) {
+                __m512d coefficient =
+                    _mm512_loadu_pd(scan_a + current + index);
+                __m512d prior_a = _mm512_loadu_pd(scan_a + prior + index);
+                __m512d value = _mm512_loadu_pd(scan_u + current + index);
+                __m512d prior_u = _mm512_loadu_pd(scan_u + prior + index);
+                _mm512_storeu_pd(scan_u + current + index,
+                                 _mm512_fmadd_pd(coefficient, prior_u,
+                                                 value));
+                _mm512_storeu_pd(scan_a + current + index,
+                                 _mm512_mul_pd(coefficient, prior_a));
+            }
+        }
+    }
+}
+#endif
+
+static void ssm_scan_block_associative(SsmIsa isa, double *scan_a,
+                                       double *scan_u, size_t block,
+                                       size_t stride)
+{
+#if WUBU_BALL_SSM_X86 && (defined(__GNUC__) || defined(__clang__))
+    if (block > 1u && isa == SSM_ISA_AVX512) {
+        ssm_scan_block_packed_avx512(scan_a, scan_u, block, stride);
+        return;
+    }
+    if (block > 1u && isa == SSM_ISA_AVX2) {
+        ssm_scan_block_packed_avx2(scan_a, scan_u, block, stride);
+        return;
+    }
+#else
+    (void)isa;
+#endif
+    ssm_scan_block_packed_scalar(scan_a, scan_u, block, stride);
+}
+
+/* Packed chunk-prefix recurrence with an explicit carry vector.  This is the
+ * semigroup product of each chunk's affine transform with the incoming
+ * carry; its memory traffic is linear in chunk_size instead of the
+ * O(chunk_size * log(chunk_size)) tree used by the associative oracle. */
+static void ssm_scan_block_sequential_scalar(double *scan_a, double *scan_u,
+                                             double *carry, size_t block,
+                                             size_t stride)
+{
+    for (size_t token = 0; token < block; token++) {
+        size_t offset = token * stride;
+        for (size_t index = 0u; index < stride; index++) {
+            double next = scan_a[offset + index] * carry[index] +
+                          scan_u[offset + index];
+            carry[index] = next;
+            scan_u[offset + index] = next;
+        }
+    }
+}
+
+#if WUBU_BALL_SSM_X86 && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx2,fma")))
+static void ssm_scan_block_sequential_avx2(double *scan_a, double *scan_u,
+                                           double *carry, size_t block,
+                                           size_t stride)
+{
+    for (size_t token = 0; token < block; token++) {
+        size_t offset = token * stride;
+        size_t index = 0u;
+        for (; index + 4u <= stride; index += 4u) {
+            __m256d a = _mm256_loadu_pd(scan_a + offset + index);
+            __m256d u = _mm256_loadu_pd(scan_u + offset + index);
+            __m256d previous = _mm256_loadu_pd(carry + index);
+            __m256d next = _mm256_fmadd_pd(a, previous, u);
+            _mm256_storeu_pd(carry + index, next);
+            _mm256_storeu_pd(scan_u + offset + index, next);
+        }
+        for (; index < stride; index++) {
+            double next = scan_a[offset + index] * carry[index] +
+                          scan_u[offset + index];
+            carry[index] = next;
+            scan_u[offset + index] = next;
+        }
+    }
+}
+
+__attribute__((target("avx512f,fma")))
+static void ssm_scan_block_sequential_avx512(double *scan_a, double *scan_u,
+                                             double *carry, size_t block,
+                                             size_t stride)
+{
+    for (size_t token = 0; token < block; token++) {
+        size_t offset = token * stride;
+        for (size_t index = 0u; index < stride; index += 8u) {
+            __m512d a = _mm512_loadu_pd(scan_a + offset + index);
+            __m512d u = _mm512_loadu_pd(scan_u + offset + index);
+            __m512d previous = _mm512_loadu_pd(carry + index);
+            __m512d next = _mm512_fmadd_pd(a, previous, u);
+            _mm512_storeu_pd(carry + index, next);
+            _mm512_storeu_pd(scan_u + offset + index, next);
+        }
+    }
+}
+#endif
+
+static void ssm_scan_block_sequential(SsmIsa isa, double *scan_a,
+                                      double *scan_u, double *carry,
+                                      size_t block, size_t stride)
+{
+#if WUBU_BALL_SSM_X86 && (defined(__GNUC__) || defined(__clang__))
+    if (isa == SSM_ISA_AVX512) {
+        ssm_scan_block_sequential_avx512(scan_a, scan_u, carry, block,
+                                         stride);
+        return;
+    }
+    if (isa == SSM_ISA_AVX2) {
+        ssm_scan_block_sequential_avx2(scan_a, scan_u, carry, block, stride);
+        return;
+    }
+#else
+    (void)isa;
+#endif
+    ssm_scan_block_sequential_scalar(scan_a, scan_u, carry, block, stride);
+}
+
+static void ssm_scan_apply_carry(double *a_row, double *u_row,
+                                 const double *carry, size_t stride)
+{
+    for (size_t index = 0u; index < stride; index++) {
+        u_row[index] = u_row[index] + a_row[index] * carry[index];
+    }
+}
+
+static void ssm_scan_pack_row(double *destination, const double *source,
+                              size_t dim, size_t stride)
+{
+    memcpy(destination, source, dim * sizeof(double));
+    for (size_t index = dim; index < stride; index++) destination[index] = 0.0;
+}
+
+static size_t ssm_scan_chunk_for(const WuBuBallSsmCfg *cfg, size_t tokens)
+{
+    size_t chunk = cfg->chunk_size ? (size_t)cfg->chunk_size : tokens;
+    if (chunk > tokens) chunk = tokens;
+    if (chunk == 0u) chunk = 1u;
+    return chunk;
+}
+
+static int ssm_scan_scratch_layout(const WuBuBallSsmCfg *cfg, size_t tokens,
+                                   size_t *chunk_out, size_t *stride_out,
+                                   size_t *doubles_out)
+{
+    if (!cfg || tokens == 0u) return SSM_ERR_INVALID;
+    size_t stride = ssm_padded_dim((size_t)cfg->dim);
+    size_t chunk = ssm_scan_chunk_for(cfg, tokens);
+    if (stride == 0u) return SSM_ERR_INVALID;
+    size_t max_chunk = SIZE_MAX / stride;
+    if (max_chunk <= 1u) return SSM_ERR_OVERFLOW;
+    max_chunk = (max_chunk - 1u) / 2u;
+    if (chunk > max_chunk) return SSM_ERR_OVERFLOW;
+    size_t doubles = (2u * chunk + 1u) * stride;
+    if (chunk_out) *chunk_out = chunk;
+    if (stride_out) *stride_out = stride;
+    if (doubles_out) *doubles_out = doubles;
+    return SSM_STATUS_OK;
 }
 
 /* Config-derived capacity guard.  max_context is the longest sequence the
@@ -426,17 +856,14 @@ double wubu_ball_ssm_clip_tangent(const WuBuBallSsmCfg *cfg, double *tangent)
     return cfg->state_clip;
 }
 
-int wubu_ball_ssm_affine_coefficients(const WuBuBallSsmCfg *cfg,
-                                      const WuBuBallSsmParams *params,
-                                      const double *x,
-                                      double *a, double *u,
-                                      double *contraction, double *decay,
-                                      double *gate)
+/* Assumes cfg, params and x have already passed validation.  Hoisting the
+ * O(dim) validation pass out of token loops removes 8*dim redundant checks
+ * per token in the recurrent and parallel forward paths. */
+static int ssm_affine_core(const WuBuBallSsmCfg *cfg,
+                           const WuBuBallSsmParams *params,
+                           const double *x, double *a, double *u,
+                           double *contraction, double *decay, double *gate)
 {
-    if (!cfg || !a || !u ||
-        wubu_ball_ssm_cfg_validate(cfg) != 0 ||
-        !ssm_params_finite(params, cfg->dim) ||
-        !ssm_finite_array(x, cfg->dim)) return -1;
     double contraction_range = cfg->contraction_max - cfg->contraction_min;
     double decay_range = cfg->decay_max - cfg->decay_min;
     for (uint32_t index = 0; index < cfg->dim; index++) {
@@ -464,6 +891,20 @@ int wubu_ball_ssm_affine_coefficients(const WuBuBallSsmCfg *cfg,
         if (gate) gate[index] = g_value;
     }
     return SSM_STATUS_OK;
+}
+
+int wubu_ball_ssm_affine_coefficients(const WuBuBallSsmCfg *cfg,
+                                      const WuBuBallSsmParams *params,
+                                      const double *x,
+                                      double *a, double *u,
+                                      double *contraction, double *decay,
+                                      double *gate)
+{
+    if (!cfg || !a || !u ||
+        wubu_ball_ssm_cfg_validate(cfg) != 0 ||
+        !ssm_params_finite(params, cfg->dim) ||
+        !ssm_finite_array(x, cfg->dim)) return -1;
+    return ssm_affine_core(cfg, params, x, a, u, contraction, decay, gate);
 }
 
 int wubu_ball_ssm_state_init(WuBuBallSsmState *state,
@@ -505,34 +946,179 @@ size_t wubu_ball_ssm_state_bytes(const WuBuBallSsmCfg *cfg)
     return sizeof(WuBuBallSsmState) + bytes;
 }
 
-static int ssm_exp0_scaled(const WuBuBallSsmCfg *cfg,
-                           const double *tangent, double scale, double *ball)
+/* ---- Compact state encodings for edge deployment ----------------------- */
+
+static uint16_t ssm_f64_to_f16(double value)
 {
-    double norm = ssm_norm(tangent, cfg->dim);
-    double root = sqrt(cfg->curvature);
-    if (norm * fabs(scale) <= cfg->eps) {
-        for (uint32_t index = 0; index < cfg->dim; index++) ball[index] = 0.0;
-        return 0;
+    if (isnan(value)) return 0x7e00u;
+    uint16_t sign = signbit(value) ? 0x8000u : 0u;
+    double magnitude = fabs(value);
+    if (isinf(magnitude)) return (uint16_t)(sign | 0x7c00u);
+    if (magnitude == 0.0) return sign;
+    if (magnitude > 65504.0) return (uint16_t)(sign | 0x7c00u);
+    if (magnitude < 5.9604644775390625e-8) return sign;
+    if (magnitude < 6.103515625e-5) {
+        long quantized = lrint(magnitude * 16777216.0);
+        if (quantized <= 0) return sign;
+        if (quantized >= 1024) return (uint16_t)(sign | 0x0400u);
+        return (uint16_t)(sign | (uint16_t)quantized);
     }
-    double scaled_norm = norm * fabs(scale);
-    double factor = scale * tanh(0.5 * root * scaled_norm) /
-                    (root * scaled_norm);
-    for (uint32_t index = 0; index < cfg->dim; index++) {
-        ball[index] = tangent[index] * factor;
+    int exponent = 0;
+    double mantissa = frexp(magnitude, &exponent);
+    mantissa *= 2.0;
+    exponent -= 1;
+    long quantized = lrint((mantissa - 1.0) * 1024.0);
+    if (quantized >= 1024) {
+        quantized = 0;
+        exponent += 1;
     }
-    return wubu_ball_ssm_clamp(cfg, ball);
+    if (exponent > 15) return (uint16_t)(sign | 0x7c00u);
+    return (uint16_t)(sign | (uint16_t)((exponent + 15) << 10) |
+                      (uint16_t)quantized);
 }
 
-int wubu_ball_ssm_step(const WuBuBallSsmCfg *cfg,
-                       const WuBuBallSsmParams *params,
-                       WuBuBallSsmState *state,
-                       const double *x, double *out_ball)
+static double ssm_f16_to_f64(uint16_t bits)
 {
-    if (!cfg || !state || !state->tangent || !x ||
-        state->dim != cfg->dim ||
+    uint16_t sign = (uint16_t)((bits >> 15) & 1u);
+    uint16_t exponent = (uint16_t)((bits >> 10) & 0x1fu);
+    uint16_t mantissa = (uint16_t)(bits & 0x3ffu);
+    if (exponent == 0x1fu) {
+        return mantissa ? NAN : (sign ? -INFINITY : INFINITY);
+    }
+    double value;
+    if (exponent == 0u) {
+        value = ldexp((double)mantissa, -24);
+    } else {
+        value = ldexp((double)(1024u + mantissa), (int)exponent - 25);
+    }
+    return sign ? -value : value;
+}
+
+size_t wubu_ball_ssm_state_bytes_fp16(const WuBuBallSsmCfg *cfg)
+{
+    if (!cfg || wubu_ball_ssm_cfg_validate(cfg) != 0) return 0u;
+    size_t dim = (size_t)cfg->dim;
+    if (dim > (SIZE_MAX - sizeof(WuBuBallSsmState)) / sizeof(uint16_t)) {
+        return 0u;
+    }
+    return sizeof(WuBuBallSsmState) + dim * sizeof(uint16_t);
+}
+
+int wubu_ball_ssm_state_encode_fp16(const WuBuBallSsmCfg *cfg,
+                                    const double *state, uint16_t *out)
+{
+    if (!cfg || !state || !out ||
         wubu_ball_ssm_cfg_validate(cfg) != 0 ||
-        !ssm_params_finite(params, cfg->dim) ||
-        !ssm_finite_array(x, cfg->dim)) return SSM_ERR_INVALID;
+        !ssm_finite_array(state, cfg->dim)) return SSM_ERR_INVALID;
+    for (uint32_t index = 0; index < cfg->dim; index++) {
+        out[index] = ssm_f64_to_f16(state[index]);
+    }
+    return SSM_STATUS_OK;
+}
+
+int wubu_ball_ssm_state_decode_fp16(const WuBuBallSsmCfg *cfg,
+                                    const uint16_t *in, double *state)
+{
+    if (!cfg || !in || !state ||
+        wubu_ball_ssm_cfg_validate(cfg) != 0) return SSM_ERR_INVALID;
+    for (uint32_t index = 0; index < cfg->dim; index++) {
+        state[index] = ssm_f16_to_f64(in[index]);
+    }
+    return SSM_STATUS_OK;
+}
+
+size_t wubu_ball_ssm_tensor_int8_bytes(size_t rows, size_t cols)
+{
+    if (rows == 0u || cols == 0u) return 0u;
+    if (rows > SIZE_MAX / cols) return 0u;
+    size_t count = rows * cols;
+    if (rows > SIZE_MAX - count) return 0u;
+    if (count > SIZE_MAX - rows * sizeof(double)) return 0u;
+    return rows * sizeof(double) + count;
+}
+
+int wubu_ball_ssm_tensor_int8_encode(const double *values, size_t rows,
+                                     size_t cols, int8_t *out,
+                                     double *scales)
+{
+    if (!values || !out || !scales || rows == 0u || cols == 0u) {
+        return SSM_ERR_INVALID;
+    }
+    if (rows > SIZE_MAX / cols) return SSM_ERR_OVERFLOW;
+    for (size_t row = 0; row < rows; row++) {
+        const double *source = values + row * cols;
+        double maximum = 0.0;
+        for (size_t col = 0; col < cols; col++) {
+            if (!isfinite(source[col])) return SSM_ERR_NONFINITE;
+            double magnitude = fabs(source[col]);
+            if (magnitude > maximum) maximum = magnitude;
+        }
+        double scale = maximum > 0.0 ? maximum / 127.0 : 1.0;
+        scales[row] = scale;
+        for (size_t col = 0; col < cols; col++) {
+            long quantized = lrint(source[col] / scale);
+            if (quantized > 127) quantized = 127;
+            if (quantized < -127) quantized = -127;
+            out[row * cols + col] = (int8_t)quantized;
+        }
+    }
+    return SSM_STATUS_OK;
+}
+
+int wubu_ball_ssm_tensor_int8_decode(const int8_t *in, size_t rows,
+                                     size_t cols, const double *scales,
+                                     double *out)
+{
+    if (!in || !scales || !out || rows == 0u || cols == 0u) {
+        return SSM_ERR_INVALID;
+    }
+    if (rows > SIZE_MAX / cols) return SSM_ERR_OVERFLOW;
+    for (size_t row = 0; row < rows; row++) {
+        double scale = scales[row];
+        if (!isfinite(scale) || !(scale > 0.0)) return SSM_ERR_NONFINITE;
+        for (size_t col = 0; col < cols; col++) {
+            out[row * cols + col] = (double)in[row * cols + col] * scale;
+        }
+    }
+    return SSM_STATUS_OK;
+}
+
+static int ssm_exp0_scaled_core(const WuBuBallSsmCfg *cfg,
+                                const double *tangent, double tangent_norm,
+                                double scale, double *ball)
+{
+    double root = sqrt(cfg->curvature);
+    double scaled_norm = tangent_norm * fabs(scale);
+    if (scaled_norm <= cfg->eps) {
+        for (uint32_t index = 0; index < cfg->dim; index++) ball[index] = 0.0;
+        return SSM_STATUS_OK;
+    }
+    double factor = scale * tanh(0.5 * root * scaled_norm) /
+                    (root * scaled_norm);
+    double ball_norm2 = 0.0;
+    for (uint32_t index = 0; index < cfg->dim; index++) {
+        double value = tangent[index] * factor;
+        ball[index] = value;
+        ball_norm2 += value * value;
+    }
+    double ball_norm = sqrt(ball_norm2);
+    double allowed = cfg->max_norm_ratio / root;
+    if (ball_norm > cfg->eps && ball_norm > allowed) {
+        double rescale = allowed / ball_norm;
+        for (uint32_t index = 0; index < cfg->dim; index++) {
+            ball[index] *= rescale;
+        }
+    }
+    if (!ssm_finite_array(ball, cfg->dim)) return SSM_ERR_NONFINITE;
+    return SSM_STATUS_OK;
+}
+
+/* Assumes cfg, params, state and x have already passed validation. */
+static int ssm_step_core(const WuBuBallSsmCfg *cfg,
+                         const WuBuBallSsmParams *params,
+                         WuBuBallSsmState *state,
+                         const double *x, double *out_ball)
+{
     double contraction_range = cfg->contraction_max - cfg->contraction_min;
     double decay_range = cfg->decay_max - cfg->decay_min;
     double norm_sum = 0.0;
@@ -582,8 +1168,8 @@ int wubu_ball_ssm_step(const WuBuBallSsmCfg *cfg,
     state->steps++;
     state->position++;
     if (out_ball) {
-        int status = ssm_exp0_scaled(cfg, state->tangent,
-                                     cfg->tangent_scale, out_ball);
+        int status = ssm_exp0_scaled_core(cfg, state->tangent, norm,
+                                          cfg->tangent_scale, out_ball);
         if (status == 0) {
             for (uint32_t index = 0; index < cfg->dim; index++) {
                 out_ball[index] *= cfg->output_gain;
@@ -595,6 +1181,19 @@ int wubu_ball_ssm_step(const WuBuBallSsmCfg *cfg,
         return status;
     }
     return SSM_STATUS_OK;
+}
+
+int wubu_ball_ssm_step(const WuBuBallSsmCfg *cfg,
+                       const WuBuBallSsmParams *params,
+                       WuBuBallSsmState *state,
+                       const double *x, double *out_ball)
+{
+    if (!cfg || !state || !state->tangent || !x ||
+        state->dim != cfg->dim ||
+        wubu_ball_ssm_cfg_validate(cfg) != 0 ||
+        !ssm_params_finite(params, cfg->dim) ||
+        !ssm_finite_array(x, cfg->dim)) return SSM_ERR_INVALID;
+    return ssm_step_core(cfg, params, state, x, out_ball);
 }
 
 int wubu_ball_ssm_forward_recurrent(const WuBuBallSsmCfg *cfg,
@@ -613,182 +1212,130 @@ int wubu_ball_ssm_forward_recurrent(const WuBuBallSsmCfg *cfg,
     }
     if (!ssm_params_finite(params, cfg->dim) ||
         !ssm_finite_array(x, span)) return SSM_ERR_INVALID;
-    for (size_t token = 0; token < tokens; token++) {
-        int status = wubu_ball_ssm_step(cfg, params, state,
-                                        x + token * (size_t)cfg->dim,
-                                        out + token * (size_t)cfg->dim);
-        if (status != 0) return status;
-        if (!ssm_finite_array(out + token * (size_t)cfg->dim,
-                              cfg->dim)) return SSM_ERR_NONFINITE;
-    }
-    return SSM_STATUS_OK;
-}
-
-static int ssm_scan_block_scratch(const WuBuBallSsmCfg *cfg,
-                                  const double *a, const double *u,
-                                  size_t tokens, const double *initial_tangent,
-                                  double *sequence_tangent,
-                                  double *final_tangent,
-                                  double *scan_a, double *scan_u,
-                                  double *prev_a, double *prev_u)
-{
     size_t dim = (size_t)cfg->dim;
-    if (tokens == 0u) {
-        if (final_tangent) {
-            if (initial_tangent) {
-                memcpy(final_tangent, initial_tangent, dim * sizeof(double));
-            } else {
-                memset(final_tangent, 0, dim * sizeof(double));
-            }
-        }
-        return SSM_STATUS_OK;
-    }
-    size_t count = 0u;
-    if (ssm_checked_span(tokens, dim, &count) != 0) return SSM_ERR_OVERFLOW;
-    if (!scan_a || !scan_u || !prev_a || !prev_u) return SSM_ERR_INVALID;
     for (size_t token = 0; token < tokens; token++) {
-        for (size_t index = 0; index < dim; index++) {
-            size_t offset = token * dim + index;
-            scan_a[offset] = a[offset];
-            scan_u[offset] = u[offset];
-            if (token == 0u && initial_tangent) {
-                scan_u[offset] += a[offset] * initial_tangent[index];
-            }
-        }
-    }
-    for (size_t step = 1u; step < tokens; step <<= 1u) {
-        memcpy(prev_a, scan_a, count * sizeof(double));
-        memcpy(prev_u, scan_u, count * sizeof(double));
-        for (size_t token = step; token < tokens; token++) {
-            for (size_t index = 0; index < dim; index++) {
-                size_t offset = token * dim + index;
-                size_t prior = (token - step) * dim + index;
-                scan_u[offset] += scan_a[offset] * prev_u[prior];
-                scan_a[offset] *= prev_a[prior];
-            }
-        }
-    }
-    if (sequence_tangent) {
-        memcpy(sequence_tangent, scan_u, count * sizeof(double));
-    }
-    if (final_tangent) {
-        memcpy(final_tangent, scan_u + (tokens - 1u) * dim,
-               dim * sizeof(double));
+        int status = ssm_step_core(cfg, params, state, x + token * dim,
+                                   out + token * dim);
+        if (status != 0) return status;
     }
     return SSM_STATUS_OK;
 }
 
+/* Exact sequential recurrence used as an independent oracle in the
+ * in-file differential self-tests. */
 static int ssm_scan_block(const WuBuBallSsmCfg *cfg,
                           const double *a, const double *u,
                           size_t tokens, const double *initial_tangent,
                           double *sequence_tangent, double *final_tangent)
 {
-    if (tokens == 0u) {
-        size_t dim = (size_t)cfg->dim;
-        if (final_tangent) {
-            if (initial_tangent) {
-                memcpy(final_tangent, initial_tangent, dim * sizeof(double));
-            } else {
-                memset(final_tangent, 0, dim * sizeof(double));
+    if (!cfg || !a || !u || tokens == 0u) return SSM_ERR_INVALID;
+    size_t dim = (size_t)cfg->dim;
+    double *carry = (double *)calloc(dim, sizeof(double));
+    if (!carry) return SSM_ERR_OVERFLOW;
+    if (initial_tangent) memcpy(carry, initial_tangent, dim * sizeof(double));
+    for (size_t token = 0; token < tokens; token++) {
+        for (size_t index = 0; index < dim; index++) {
+            size_t offset = token * dim + index;
+            double next = a[offset] * carry[index] + u[offset];
+            if (!isfinite(next)) {
+                free(carry);
+                return SSM_ERR_NONFINITE;
             }
+            carry[index] = next;
+            if (sequence_tangent) sequence_tangent[offset] = next;
         }
-        return SSM_STATUS_OK;
     }
-    size_t count = 0u;
-    if (ssm_checked_span(tokens, (size_t)cfg->dim, &count) != 0) {
-        return SSM_ERR_OVERFLOW;
-    }
-    double *scan_a = (double *)malloc(count * sizeof(double));
-    double *scan_u = (double *)malloc(count * sizeof(double));
-    double *prev_a = (double *)malloc(count * sizeof(double));
-    double *prev_u = (double *)malloc(count * sizeof(double));
-    if (!scan_a || !scan_u || !prev_a || !prev_u) {
-        free(scan_a);
-        free(scan_u);
-        free(prev_a);
-        free(prev_u);
-        return SSM_ERR_OVERFLOW;
-    }
-    int status = ssm_scan_block_scratch(cfg, a, u, tokens, initial_tangent,
-                                        sequence_tangent, final_tangent,
-                                        scan_a, scan_u, prev_a, prev_u);
-    free(scan_a);
-    free(scan_u);
-    free(prev_a);
-    free(prev_u);
-    return status;
+    if (final_tangent) memcpy(final_tangent, carry, dim * sizeof(double));
+    free(carry);
+    return SSM_STATUS_OK;
 }
 
-/* Chunked associative scan.  Memory is bounded by chunk_size * dim (plus a
- * pair of carry vectors), independent of the sequence length, and each chunk
- * is composed into the running carry so the result matches the explicit
- * recurrence for any chunk boundary, including chunk_size == 0 and lengths
- * that are not multiples of the chunk width. */
-static int ssm_scan_chunked(const WuBuBallSsmCfg *cfg,
-                            const double *a, const double *u,
-                            size_t tokens, const double *initial_tangent,
-                            double *sequence_tangent, double *final_tangent)
+size_t wubu_ball_ssm_scan_scratch_bytes(const WuBuBallSsmCfg *cfg,
+                                        size_t tokens)
+{
+    if (!cfg || wubu_ball_ssm_cfg_validate(cfg) != 0) return 0u;
+    if (!ssm_capacity_ok(cfg, tokens)) return 0u;
+    size_t required = 0u;
+    if (ssm_scan_scratch_layout(cfg, tokens, NULL, NULL, &required) != 0) {
+        return 0u;
+    }
+    if (required > SIZE_MAX / sizeof(double)) return 0u;
+    size_t bytes = required * sizeof(double);
+    size_t alignment = SSM_TILE_BYTES;
+    if (bytes > SIZE_MAX - (alignment - 1u)) return 0u;
+    return (bytes + alignment - 1u) & ~(alignment - 1u);
+}
+
+static int ssm_scan_run_impl(SsmIsa isa, const WuBuBallSsmCfg *cfg,
+                             const double *a, const double *u, size_t tokens,
+                             const double *initial_tangent,
+                             double *sequence_tangent, double *final_tangent,
+                             double *workspace, size_t workspace_doubles,
+                             int associative)
 {
     size_t dim = (size_t)cfg->dim;
-    if (tokens == 0u) {
-        if (final_tangent) {
-            if (initial_tangent) {
-                memcpy(final_tangent, initial_tangent, dim * sizeof(double));
-            } else {
-                memset(final_tangent, 0, dim * sizeof(double));
-            }
-        }
-        return SSM_STATUS_OK;
-    }
-    size_t chunk = cfg->chunk_size ? (size_t)cfg->chunk_size : tokens;
-    if (chunk > tokens) chunk = tokens;
-    size_t scratch_count = 0u;
-    if (ssm_checked_span(chunk, dim, &scratch_count) != 0) {
-        return SSM_ERR_OVERFLOW;
-    }
-    double *scan_a = (double *)malloc(scratch_count * sizeof(double));
-    double *scan_u = (double *)malloc(scratch_count * sizeof(double));
-    double *prev_a = (double *)malloc(scratch_count * sizeof(double));
-    double *prev_u = (double *)malloc(scratch_count * sizeof(double));
-    double *carry = (double *)calloc(dim, sizeof(double));
-    double *next = (double *)calloc(dim, sizeof(double));
-    if (!scan_a || !scan_u || !prev_a || !prev_u || !carry || !next) {
-        free(scan_a);
-        free(scan_u);
-        free(prev_a);
-        free(prev_u);
-        free(carry);
-        free(next);
-        return SSM_ERR_OVERFLOW;
-    }
+    size_t chunk = 0u;
+    size_t stride = 0u;
+    size_t required = 0u;
+    int layout = ssm_scan_scratch_layout(cfg, tokens, &chunk, &stride,
+                                          &required);
+    if (layout != 0) return layout;
+    if (!workspace || workspace_doubles < required) return SSM_ERR_OVERFLOW;
+    double *scan_a = workspace;
+    double *scan_u = scan_a + chunk * stride;
+    double *carry = scan_u + chunk * stride;
+    memset(carry, 0, stride * sizeof(double));
     if (initial_tangent) memcpy(carry, initial_tangent, dim * sizeof(double));
-    int status = SSM_STATUS_OK;
-    for (size_t start = 0; start < tokens && status == 0; start += chunk) {
+    for (size_t start = 0; start < tokens; start += chunk) {
         size_t block = tokens - start;
         if (block > chunk) block = chunk;
-        status = ssm_scan_block_scratch(
-            cfg, a + start * dim, u + start * dim, block, carry,
-            sequence_tangent ? sequence_tangent + start * dim : NULL,
-            next, scan_a, scan_u, prev_a, prev_u);
-        if (status == 0) memcpy(carry, next, dim * sizeof(double));
+        for (size_t token = 0; token < block; token++) {
+            ssm_scan_pack_row(scan_a + token * stride,
+                              a + (start + token) * dim, dim, stride);
+            ssm_scan_pack_row(scan_u + token * stride,
+                              u + (start + token) * dim, dim, stride);
+        }
+        if (associative) {
+            ssm_scan_apply_carry(scan_a, scan_u, carry, stride);
+            ssm_scan_block_associative(isa, scan_a, scan_u, block, stride);
+            memcpy(carry, scan_u + (block - 1u) * stride,
+                   stride * sizeof(double));
+        } else {
+            ssm_scan_block_sequential(isa, scan_a, scan_u, carry, block,
+                                      stride);
+        }
+        if (sequence_tangent) {
+            for (size_t token = 0; token < block; token++) {
+                memcpy(sequence_tangent + (start + token) * dim,
+                       scan_u + token * stride, dim * sizeof(double));
+            }
+        }
     }
-    if (status == 0 && final_tangent) {
-        memcpy(final_tangent, carry, dim * sizeof(double));
-    }
-    free(scan_a);
-    free(scan_u);
-    free(prev_a);
-    free(prev_u);
-    free(carry);
-    free(next);
-    return status;
+    if (final_tangent) memcpy(final_tangent, carry, dim * sizeof(double));
+    return SSM_STATUS_OK;
 }
 
-int wubu_ball_ssm_parallel_scan(const WuBuBallSsmCfg *cfg,
-                                const double *a, const double *u,
-                                size_t tokens, const double *initial_tangent,
-                                double *sequence_tangent,
-                                double *final_tangent)
+static int ssm_scan_run(SsmIsa isa, const WuBuBallSsmCfg *cfg,
+                        const double *a, const double *u, size_t tokens,
+                        const double *initial_tangent,
+                        double *sequence_tangent, double *final_tangent,
+                        double *workspace, size_t workspace_doubles)
+{
+    return ssm_scan_run_impl(isa, cfg, a, u, tokens, initial_tangent,
+                             sequence_tangent, final_tangent, workspace,
+                             workspace_doubles, 0);
+}
+
+/* Caller-owned scratch variant.  Passing a NULL scratch makes the function
+ * allocate and release one bounded 64-byte-aligned arena internally. */
+int wubu_ball_ssm_parallel_scan_scratch(const WuBuBallSsmCfg *cfg,
+                                        const double *a, const double *u,
+                                        size_t tokens,
+                                        const double *initial_tangent,
+                                        double *sequence_tangent,
+                                        double *final_tangent,
+                                        double *scratch,
+                                        size_t scratch_doubles)
 {
     if (!cfg || !a || !u || tokens == 0u ||
         wubu_ball_ssm_cfg_validate(cfg) != 0) return SSM_ERR_INVALID;
@@ -801,8 +1348,40 @@ int wubu_ball_ssm_parallel_scan(const WuBuBallSsmCfg *cfg,
     }
     if (initial_tangent &&
         !ssm_finite_array(initial_tangent, cfg->dim)) return SSM_ERR_INVALID;
-    return ssm_scan_chunked(cfg, a, u, tokens, initial_tangent,
-                            sequence_tangent, final_tangent);
+    size_t chunk = 0u;
+    size_t stride = 0u;
+    size_t required = 0u;
+    int layout = ssm_scan_scratch_layout(cfg, tokens, &chunk, &stride,
+                                          &required);
+    if (layout != 0) return layout;
+    (void)chunk;
+    (void)stride;
+    if (scratch) {
+        if (scratch_doubles < required) return SSM_ERR_OVERFLOW;
+        SsmIsa isa = (SsmIsa)ssm_isa_select();
+        return ssm_scan_run(isa, cfg, a, u, tokens, initial_tangent,
+                            sequence_tangent, final_tangent, scratch,
+                            scratch_doubles);
+    }
+    double *arena = NULL;
+    int status = ssm_aligned_alloc_doubles(required, &arena);
+    if (status != 0) return status;
+    SsmIsa isa = (SsmIsa)ssm_isa_select();
+    status = ssm_scan_run(isa, cfg, a, u, tokens, initial_tangent,
+                          sequence_tangent, final_tangent, arena, required);
+    free(arena);
+    return status;
+}
+
+int wubu_ball_ssm_parallel_scan(const WuBuBallSsmCfg *cfg,
+                                const double *a, const double *u,
+                                size_t tokens, const double *initial_tangent,
+                                double *sequence_tangent,
+                                double *final_tangent)
+{
+    return wubu_ball_ssm_parallel_scan_scratch(
+        cfg, a, u, tokens, initial_tangent, sequence_tangent, final_tangent,
+        NULL, 0u);
 }
 
 int wubu_ball_ssm_forward_parallel(const WuBuBallSsmCfg *cfg,
@@ -823,58 +1402,48 @@ int wubu_ball_ssm_forward_parallel(const WuBuBallSsmCfg *cfg,
     if (initial_tangent &&
         !ssm_finite_array(initial_tangent, cfg->dim)) return SSM_ERR_INVALID;
     size_t dim = (size_t)cfg->dim;
-    size_t chunk = cfg->chunk_size ? (size_t)cfg->chunk_size : tokens;
-    if (chunk > tokens) chunk = tokens;
-    size_t scratch_count = 0u;
-    if (ssm_checked_span(chunk, dim, &scratch_count) != 0) {
-        return SSM_ERR_OVERFLOW;
-    }
-    double *a_block = (double *)malloc(scratch_count * sizeof(double));
-    double *u_block = (double *)malloc(scratch_count * sizeof(double));
-    double *sequence = (double *)malloc(scratch_count * sizeof(double));
-    double *scan_a = (double *)malloc(scratch_count * sizeof(double));
-    double *scan_u = (double *)malloc(scratch_count * sizeof(double));
-    double *prev_a = (double *)malloc(scratch_count * sizeof(double));
-    double *prev_u = (double *)malloc(scratch_count * sizeof(double));
-    double *carry = (double *)calloc(dim, sizeof(double));
-    double *next_carry = (double *)calloc(dim, sizeof(double));
-    double *ball = (double *)calloc(dim, sizeof(double));
-    if (!a_block || !u_block || !sequence || !scan_a || !scan_u ||
-        !prev_a || !prev_u || !carry || !next_carry || !ball) {
-        free(a_block);
-        free(u_block);
-        free(sequence);
-        free(scan_a);
-        free(scan_u);
-        free(prev_a);
-        free(prev_u);
-        free(carry);
-        free(next_carry);
-        free(ball);
-        return SSM_ERR_OVERFLOW;
-    }
+    size_t chunk = 0u;
+    size_t stride = 0u;
+    size_t scan_doubles = 0u;
+    int layout = ssm_scan_scratch_layout(cfg, tokens, &chunk, &stride,
+                                          &scan_doubles);
+    if (layout != 0) return layout;
+    if (scan_doubles > SIZE_MAX - stride) return SSM_ERR_OVERFLOW;
+    double *arena = NULL;
+    int status = ssm_aligned_alloc_doubles(scan_doubles + stride, &arena);
+    if (status != 0) return status;
+    double *scan_a = arena;
+    double *scan_u = scan_a + chunk * stride;
+    double *carry = scan_u + chunk * stride;
+    double *ball = carry + stride;
+    memset(carry, 0, stride * sizeof(double));
     if (initial_tangent) memcpy(carry, initial_tangent, dim * sizeof(double));
+    SsmIsa isa = (SsmIsa)ssm_isa_select();
 
-    int status = SSM_STATUS_OK;
     for (size_t start = 0; start < tokens && status == 0; start += chunk) {
         size_t block = tokens - start;
         if (block > chunk) block = chunk;
         for (size_t token = 0; token < block; token++) {
-            status = wubu_ball_ssm_affine_coefficients(
-                cfg, params, x + (start + token) * dim,
-                a_block + token * dim, u_block + token * dim,
-                NULL, NULL, NULL);
+            double *a_row = scan_a + token * stride;
+            double *u_row = scan_u + token * stride;
+            status = ssm_affine_core(cfg, params, x + (start + token) * dim,
+                                     a_row, u_row, NULL, NULL, NULL);
             if (status != 0) break;
+            for (size_t index = dim; index < stride; index++) {
+                a_row[index] = 0.0;
+                u_row[index] = 0.0;
+            }
         }
         if (status == 0) {
-            status = ssm_scan_block_scratch(
-                cfg, a_block, u_block, block, carry, sequence, next_carry,
-                scan_a, scan_u, prev_a, prev_u);
+            ssm_scan_block_sequential(isa, scan_a, scan_u, carry, block,
+                                      stride);
         }
         if (status == 0 && out) {
             for (size_t token = 0; token < block && status == 0; token++) {
-                status = ssm_exp0_scaled(cfg, sequence + token * dim,
-                                         cfg->tangent_scale, ball);
+                const double *row = scan_u + token * stride;
+                double row_norm = ssm_vec_dot(isa, row, row, dim);
+                status = ssm_exp0_scaled_core(cfg, row, sqrt(row_norm),
+                                              cfg->tangent_scale, ball);
                 if (status == 0) {
                     for (size_t index = 0; index < dim; index++) {
                         ball[index] *= cfg->output_gain;
@@ -888,7 +1457,6 @@ int wubu_ball_ssm_forward_parallel(const WuBuBallSsmCfg *cfg,
                 }
             }
         }
-        if (status == 0) memcpy(carry, next_carry, dim * sizeof(double));
     }
     if (status == 0 && final_tangent) {
         if (!ssm_finite_array(carry, dim)) {
@@ -897,16 +1465,7 @@ int wubu_ball_ssm_forward_parallel(const WuBuBallSsmCfg *cfg,
             memcpy(final_tangent, carry, dim * sizeof(double));
         }
     }
-    free(a_block);
-    free(u_block);
-    free(sequence);
-    free(scan_a);
-    free(scan_u);
-    free(prev_a);
-    free(prev_u);
-    free(carry);
-    free(next_carry);
-    free(ball);
+    free(arena);
     return status;
 }
 
@@ -1160,6 +1719,368 @@ int wubu_ball_ssm_central_fd_grad(const WuBuBallSsmCfg *cfg,
     return status;
 }
 
+static int ssm_ball_log_factor(const WuBuBallSsmCfg *cfg,
+                               const double *ball, SsmIsa isa,
+                               double *norm_out, double *factor_out)
+{
+    double norm2 = ssm_vec_dot(isa, ball, ball, cfg->dim);
+    if (!isfinite(norm2)) return SSM_ERR_NONFINITE;
+    double norm = sqrt(norm2);
+    if (norm_out) *norm_out = norm;
+    if (norm <= cfg->eps) {
+        *factor_out = 0.0;
+        return SSM_STATUS_OK;
+    }
+    double scaled = sqrt(cfg->curvature) * norm;
+    if (!(scaled < 1.0)) return SSM_ERR_INVALID;
+    double factor = 2.0 * atanh(scaled) / scaled;
+    if (!isfinite(factor)) return SSM_ERR_NONFINITE;
+    *factor_out = factor;
+    return SSM_STATUS_OK;
+}
+
+static double ssm_deltanet_update_scalar(double *state, const double *target,
+                                         size_t dim, double state_factor,
+                                         double target_factor, double beta,
+                                         double forget)
+{
+    double sum = 0.0;
+    for (size_t index = 0; index < dim; index++) {
+        double previous = forget * (state[index] * state_factor);
+        double target_tangent = target[index] * target_factor;
+        double next = previous + beta * (target_tangent - previous);
+        state[index] = next;
+        sum += next * next;
+    }
+    return sum;
+}
+
+#if WUBU_BALL_SSM_X86 && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx2,fma")))
+static double ssm_deltanet_update_avx2(double *state, const double *target,
+                                       size_t dim, double state_factor,
+                                       double target_factor, double beta,
+                                       double forget)
+{
+    __m256d sf = _mm256_set1_pd(state_factor);
+    __m256d tf = _mm256_set1_pd(target_factor);
+    __m256d beta_v = _mm256_set1_pd(beta);
+    __m256d forget_v = _mm256_set1_pd(forget);
+    __m256d acc = _mm256_setzero_pd();
+    size_t index = 0u;
+    for (; index + 4u <= dim; index += 4u) {
+        __m256d state_tangent =
+            _mm256_mul_pd(_mm256_loadu_pd(state + index), sf);
+        __m256d target_tangent =
+            _mm256_mul_pd(_mm256_loadu_pd(target + index), tf);
+        __m256d previous = _mm256_mul_pd(forget_v, state_tangent);
+        __m256d delta = _mm256_sub_pd(target_tangent, previous);
+        __m256d next = _mm256_fmadd_pd(beta_v, delta, previous);
+        _mm256_storeu_pd(state + index, next);
+        acc = _mm256_fmadd_pd(next, next, acc);
+    }
+    double lanes[4];
+    _mm256_storeu_pd(lanes, acc);
+    double sum = lanes[0] + lanes[1] + lanes[2] + lanes[3];
+    for (; index < dim; index++) {
+        double previous = forget * (state[index] * state_factor);
+        double target_tangent = target[index] * target_factor;
+        double next = previous + beta * (target_tangent - previous);
+        state[index] = next;
+        sum += next * next;
+    }
+    return sum;
+}
+
+__attribute__((target("avx512f,fma")))
+static double ssm_deltanet_update_avx512(double *state, const double *target,
+                                         size_t dim, double state_factor,
+                                         double target_factor, double beta,
+                                         double forget)
+{
+    __m512d sf = _mm512_set1_pd(state_factor);
+    __m512d tf = _mm512_set1_pd(target_factor);
+    __m512d beta_v = _mm512_set1_pd(beta);
+    __m512d forget_v = _mm512_set1_pd(forget);
+    __m512d acc = _mm512_setzero_pd();
+    size_t index = 0u;
+    for (; index + 8u <= dim; index += 8u) {
+        __m512d state_tangent =
+            _mm512_mul_pd(_mm512_loadu_pd(state + index), sf);
+        __m512d target_tangent =
+            _mm512_mul_pd(_mm512_loadu_pd(target + index), tf);
+        __m512d previous = _mm512_mul_pd(forget_v, state_tangent);
+        __m512d delta = _mm512_sub_pd(target_tangent, previous);
+        __m512d next = _mm512_fmadd_pd(beta_v, delta, previous);
+        _mm512_storeu_pd(state + index, next);
+        acc = _mm512_fmadd_pd(next, next, acc);
+    }
+    double lanes[8];
+    _mm512_storeu_pd(lanes, acc);
+    double sum = 0.0;
+    for (size_t lane = 0; lane < 8u; lane++) sum += lanes[lane];
+    for (; index < dim; index++) {
+        double previous = forget * (state[index] * state_factor);
+        double target_tangent = target[index] * target_factor;
+        double next = previous + beta * (target_tangent - previous);
+        state[index] = next;
+        sum += next * next;
+    }
+    return sum;
+}
+#endif
+
+static double ssm_deltanet_update(SsmIsa isa, double *state,
+                                  const double *target, size_t dim,
+                                  double state_factor, double target_factor,
+                                  double beta, double forget)
+{
+#if WUBU_BALL_SSM_X86 && (defined(__GNUC__) || defined(__clang__))
+    if (isa == SSM_ISA_AVX512 && dim >= 8u) {
+        return ssm_deltanet_update_avx512(state, target, dim, state_factor,
+                                          target_factor, beta, forget);
+    }
+    if (isa == SSM_ISA_AVX2 && dim >= 4u) {
+        return ssm_deltanet_update_avx2(state, target, dim, state_factor,
+                                        target_factor, beta, forget);
+    }
+#else
+    (void)isa;
+#endif
+    return ssm_deltanet_update_scalar(state, target, dim, state_factor,
+                                      target_factor, beta, forget);
+}
+
+#define SSM_HOUSEHOLDER_COLUMNS (SSM_TILE_DOUBLES * 8u)
+
+static void ssm_householder_forward_tile_scalar(
+    double *state, size_t cols, size_t col0, size_t width,
+    const double *normal, double inv_normal_norm, size_t rows,
+    double gate, double forget, double *dot, double *norm2)
+{
+    for (size_t col = 0; col < width; col++) {
+        dot[col] = 0.0;
+        norm2[col] = 0.0;
+    }
+    for (size_t row = 0; row < rows; row++) {
+        double unit = normal[row] * inv_normal_norm;
+        double *row_ptr = state + row * cols + col0;
+        for (size_t col = 0; col < width; col++) {
+            double value = forget * row_ptr[col];
+            row_ptr[col] = value;
+            dot[col] += unit * value;
+        }
+    }
+    for (size_t row = 0; row < rows; row++) {
+        double unit = normal[row] * inv_normal_norm;
+        double gate_unit = gate * unit;
+        double *row_ptr = state + row * cols + col0;
+        for (size_t col = 0; col < width; col++) {
+            double value = row_ptr[col] - gate_unit * dot[col];
+            row_ptr[col] = value;
+            norm2[col] += value * value;
+        }
+    }
+}
+
+static void ssm_householder_scale_tile_scalar(double *state, size_t cols,
+                                              size_t col0, size_t width,
+                                              size_t rows, const double *scale)
+{
+    for (size_t row = 0; row < rows; row++) {
+        double *row_ptr = state + row * cols + col0;
+        for (size_t col = 0; col < width; col++) {
+            row_ptr[col] *= scale[col];
+        }
+    }
+}
+
+#if WUBU_BALL_SSM_X86 && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx2,fma")))
+static void ssm_householder_forward_tile_avx2(
+    double *state, size_t cols, size_t col0, size_t width,
+    const double *normal, double inv_normal_norm, size_t rows,
+    double gate, double forget, double *dot, double *norm2)
+{
+    for (size_t col = 0; col < width; col++) {
+        dot[col] = 0.0;
+        norm2[col] = 0.0;
+    }
+    __m256d forget_v = _mm256_set1_pd(forget);
+    for (size_t row = 0; row < rows; row++) {
+        double unit = normal[row] * inv_normal_norm;
+        __m256d unit_v = _mm256_set1_pd(unit);
+        double *row_ptr = state + row * cols + col0;
+        size_t col = 0u;
+        for (; col + 4u <= width; col += 4u) {
+            __m256d value = _mm256_mul_pd(_mm256_loadu_pd(row_ptr + col),
+                                          forget_v);
+            _mm256_storeu_pd(row_ptr + col, value);
+            __m256d sum = _mm256_loadu_pd(dot + col);
+            _mm256_storeu_pd(dot + col, _mm256_fmadd_pd(unit_v, value, sum));
+        }
+        for (; col < width; col++) {
+            double value = forget * row_ptr[col];
+            row_ptr[col] = value;
+            dot[col] += unit * value;
+        }
+    }
+    for (size_t row = 0; row < rows; row++) {
+        double unit = normal[row] * inv_normal_norm;
+        __m256d gate_unit = _mm256_set1_pd(gate * unit);
+        double *row_ptr = state + row * cols + col0;
+        size_t col = 0u;
+        for (; col + 4u <= width; col += 4u) {
+            __m256d alpha = _mm256_mul_pd(gate_unit,
+                                          _mm256_loadu_pd(dot + col));
+            __m256d value = _mm256_sub_pd(_mm256_loadu_pd(row_ptr + col),
+                                          alpha);
+            _mm256_storeu_pd(row_ptr + col, value);
+            __m256d sum = _mm256_loadu_pd(norm2 + col);
+            _mm256_storeu_pd(norm2 + col, _mm256_fmadd_pd(value, value, sum));
+        }
+        for (; col < width; col++) {
+            double value = row_ptr[col] - gate * unit * dot[col];
+            row_ptr[col] = value;
+            norm2[col] += value * value;
+        }
+    }
+}
+
+__attribute__((target("avx512f,fma")))
+static void ssm_householder_forward_tile_avx512(
+    double *state, size_t cols, size_t col0, size_t width,
+    const double *normal, double inv_normal_norm, size_t rows,
+    double gate, double forget, double *dot, double *norm2)
+{
+    for (size_t col = 0; col < width; col++) {
+        dot[col] = 0.0;
+        norm2[col] = 0.0;
+    }
+    __m512d forget_v = _mm512_set1_pd(forget);
+    for (size_t row = 0; row < rows; row++) {
+        double unit = normal[row] * inv_normal_norm;
+        __m512d unit_v = _mm512_set1_pd(unit);
+        double *row_ptr = state + row * cols + col0;
+        size_t col = 0u;
+        for (; col + 8u <= width; col += 8u) {
+            __m512d value = _mm512_mul_pd(_mm512_loadu_pd(row_ptr + col),
+                                          forget_v);
+            _mm512_storeu_pd(row_ptr + col, value);
+            __m512d sum = _mm512_loadu_pd(dot + col);
+            _mm512_storeu_pd(dot + col, _mm512_fmadd_pd(unit_v, value, sum));
+        }
+        for (; col < width; col++) {
+            double value = forget * row_ptr[col];
+            row_ptr[col] = value;
+            dot[col] += unit * value;
+        }
+    }
+    for (size_t row = 0; row < rows; row++) {
+        double unit = normal[row] * inv_normal_norm;
+        __m512d gate_unit = _mm512_set1_pd(gate * unit);
+        double *row_ptr = state + row * cols + col0;
+        size_t col = 0u;
+        for (; col + 8u <= width; col += 8u) {
+            __m512d alpha = _mm512_mul_pd(gate_unit,
+                                          _mm512_loadu_pd(dot + col));
+            __m512d value = _mm512_sub_pd(_mm512_loadu_pd(row_ptr + col),
+                                          alpha);
+            _mm512_storeu_pd(row_ptr + col, value);
+            __m512d sum = _mm512_loadu_pd(norm2 + col);
+            _mm512_storeu_pd(norm2 + col, _mm512_fmadd_pd(value, value, sum));
+        }
+        for (; col < width; col++) {
+            double value = row_ptr[col] - gate * unit * dot[col];
+            row_ptr[col] = value;
+            norm2[col] += value * value;
+        }
+    }
+}
+
+__attribute__((target("avx2,fma")))
+static void ssm_householder_scale_tile_avx2(double *state, size_t cols,
+                                            size_t col0, size_t width,
+                                            size_t rows, const double *scale)
+{
+    for (size_t row = 0; row < rows; row++) {
+        double *row_ptr = state + row * cols + col0;
+        size_t col = 0u;
+        for (; col + 4u <= width; col += 4u) {
+            _mm256_storeu_pd(row_ptr + col,
+                _mm256_mul_pd(_mm256_loadu_pd(row_ptr + col),
+                              _mm256_loadu_pd(scale + col)));
+        }
+        for (; col < width; col++) row_ptr[col] *= scale[col];
+    }
+}
+
+__attribute__((target("avx512f,fma")))
+static void ssm_householder_scale_tile_avx512(double *state, size_t cols,
+                                              size_t col0, size_t width,
+                                              size_t rows, const double *scale)
+{
+    for (size_t row = 0; row < rows; row++) {
+        double *row_ptr = state + row * cols + col0;
+        size_t col = 0u;
+        for (; col + 8u <= width; col += 8u) {
+            _mm512_storeu_pd(row_ptr + col,
+                _mm512_mul_pd(_mm512_loadu_pd(row_ptr + col),
+                              _mm512_loadu_pd(scale + col)));
+        }
+        for (; col < width; col++) row_ptr[col] *= scale[col];
+    }
+}
+#endif
+
+static void ssm_householder_forward_tile(SsmIsa isa, double *state,
+                                         size_t cols, size_t col0, size_t width,
+                                         const double *normal,
+                                         double inv_normal_norm, size_t rows,
+                                         double gate, double forget,
+                                         double *dot, double *norm2)
+{
+#if WUBU_BALL_SSM_X86 && (defined(__GNUC__) || defined(__clang__))
+    if (isa == SSM_ISA_AVX512 && width >= 8u) {
+        ssm_householder_forward_tile_avx512(state, cols, col0, width, normal,
+                                            inv_normal_norm, rows, gate, forget,
+                                            dot, norm2);
+        return;
+    }
+    if (isa == SSM_ISA_AVX2 && width >= 4u) {
+        ssm_householder_forward_tile_avx2(state, cols, col0, width, normal,
+                                          inv_normal_norm, rows, gate, forget,
+                                          dot, norm2);
+        return;
+    }
+#else
+    (void)isa;
+#endif
+    ssm_householder_forward_tile_scalar(state, cols, col0, width, normal,
+                                        inv_normal_norm, rows, gate, forget,
+                                        dot, norm2);
+}
+
+static void ssm_householder_scale_tile(SsmIsa isa, double *state, size_t cols,
+                                       size_t col0, size_t width, size_t rows,
+                                       const double *scale)
+{
+#if WUBU_BALL_SSM_X86 && (defined(__GNUC__) || defined(__clang__))
+    if (isa == SSM_ISA_AVX512 && width >= 8u) {
+        ssm_householder_scale_tile_avx512(state, cols, col0, width, rows,
+                                          scale);
+        return;
+    }
+    if (isa == SSM_ISA_AVX2 && width >= 4u) {
+        ssm_householder_scale_tile_avx2(state, cols, col0, width, rows, scale);
+        return;
+    }
+#else
+    (void)isa;
+#endif
+    ssm_householder_scale_tile_scalar(state, cols, col0, width, rows, scale);
+}
+
 double wubu_ball_ssm_deltanet_spectral_radius(double beta)
 {
     if (!isfinite(beta) || beta < 0.0 || beta > 1.0) return -1.0;
@@ -1178,38 +2099,57 @@ int wubu_ball_ssm_deltanet_gated_step(const WuBuBallSsmCfg *cfg,
         !ssm_finite_array(ball_state, cfg->dim) ||
         !ssm_finite_array(ball_target, cfg->dim)) return SSM_ERR_INVALID;
     if (forget * fabs(1.0 - beta) > 1.0 + cfg->eps) return SSM_ERR_DIVERGED;
+    SsmIsa isa = (SsmIsa)ssm_isa_select();
+    double state_factor = 0.0;
+    double target_factor = 0.0;
+    int status = ssm_ball_log_factor(cfg, ball_state, isa, NULL,
+                                     &state_factor);
+    if (status != 0) return status;
+    status = ssm_ball_log_factor(cfg, ball_target, isa, NULL, &target_factor);
+    if (status != 0) return status;
     size_t dim = (size_t)cfg->dim;
-    double *state_tangent = (double *)calloc(dim, sizeof(double));
-    double *target_tangent = (double *)calloc(dim, sizeof(double));
-    double *output_ball = (double *)calloc(dim, sizeof(double));
-    if (!state_tangent || !target_tangent || !output_ball) {
-        free(state_tangent);
-        free(target_tangent);
-        free(output_ball);
-        return SSM_ERR_OVERFLOW;
+    double norm2 = ssm_deltanet_update(isa, ball_state, ball_target, dim,
+                                       state_factor, target_factor, beta,
+                                       forget);
+    if (!isfinite(norm2)) {
+        memset(ball_state, 0, dim * sizeof(double));
+        return SSM_ERR_NONFINITE;
     }
-    int status = wubu_ball_ssm_log0(cfg, ball_state, state_tangent);
-    if (status == 0) {
-        status = wubu_ball_ssm_log0(cfg, ball_target, target_tangent);
-    }
-    if (status == 0) {
+    double norm = sqrt(norm2);
+    if (norm > cfg->state_clip && norm > cfg->eps) {
+        double clip_scale = cfg->state_clip / norm;
         for (size_t index = 0; index < dim; index++) {
-            double previous = forget * state_tangent[index];
-            state_tangent[index] = previous +
-                beta * (target_tangent[index] - previous);
+            ball_state[index] *= clip_scale;
         }
-        double zeroed = 0.0;
-        if (ssm_clamp_tangent_norm(cfg, state_tangent, &zeroed) < 0.0) {
-            status = SSM_ERR_NONFINITE;
+        norm = cfg->state_clip;
+    }
+    if (!(norm > cfg->eps)) {
+        memset(ball_state, 0, dim * sizeof(double));
+        return SSM_STATUS_OK;
+    }
+    double root = sqrt(cfg->curvature);
+    double ball_factor = tanh(0.5 * root * norm) / (root * norm);
+    for (size_t index = 0; index < dim; index++) {
+        ball_state[index] *= ball_factor;
+    }
+    double ball_norm2 = ssm_vec_dot(isa, ball_state, ball_state, dim);
+    if (!isfinite(ball_norm2)) {
+        memset(ball_state, 0, dim * sizeof(double));
+        return SSM_ERR_NONFINITE;
+    }
+    double ball_norm = sqrt(ball_norm2);
+    double allowed = cfg->max_norm_ratio / root;
+    if (ball_norm > cfg->eps && ball_norm > allowed) {
+        double rescale = allowed / ball_norm;
+        for (size_t index = 0; index < dim; index++) {
+            ball_state[index] *= rescale;
         }
     }
-    if (status == 0) status = wubu_ball_ssm_exp0(cfg, state_tangent,
-                                                output_ball);
-    if (status == 0) memcpy(ball_state, output_ball, dim * sizeof(double));
-    free(state_tangent);
-    free(target_tangent);
-    free(output_ball);
-    return status;
+    if (!ssm_finite_array(ball_state, cfg->dim)) {
+        memset(ball_state, 0, dim * sizeof(double));
+        return SSM_ERR_NONFINITE;
+    }
+    return SSM_STATUS_OK;
 }
 
 int wubu_ball_ssm_deltanet_step(const WuBuBallSsmCfg *cfg,
@@ -1240,31 +2180,20 @@ int wubu_ball_ssm_householder_reflect(const WuBuBallSsmCfg *cfg,
         !ssm_finite_array(normal_tangent, cfg->dim) ||
         !ssm_finite_array(in_tangent, cfg->dim)) return SSM_ERR_INVALID;
     size_t dim = (size_t)cfg->dim;
-    double normal_norm = ssm_norm(normal_tangent, dim);
+    SsmIsa isa = (SsmIsa)ssm_isa_select();
+    double normal_norm2 = ssm_vec_dot(isa, normal_tangent, normal_tangent,
+                                     dim);
+    if (!isfinite(normal_norm2)) return SSM_ERR_NONFINITE;
+    double normal_norm = sqrt(normal_norm2);
     if (!(normal_norm > cfg->eps)) return SSM_ERR_INVALID;
-    double *unit = (double *)malloc(dim * sizeof(double));
-    double *temporary = (double *)malloc(dim * sizeof(double));
-    if (!unit || !temporary) {
-        free(unit);
-        free(temporary);
-        return SSM_ERR_OVERFLOW;
-    }
-    double dot = 0.0;
+    double dot = ssm_vec_dot(isa, normal_tangent, in_tangent, dim) /
+                 normal_norm;
+    double coefficient = gate * dot / normal_norm;
     for (size_t index = 0; index < dim; index++) {
-        unit[index] = normal_tangent[index] / normal_norm;
-        dot += unit[index] * in_tangent[index];
+        out_tangent[index] = in_tangent[index] -
+                             coefficient * normal_tangent[index];
     }
-    for (size_t index = 0; index < dim; index++) {
-        temporary[index] = in_tangent[index] - gate * dot * unit[index];
-    }
-    if (!ssm_finite_array(temporary, dim)) {
-        free(unit);
-        free(temporary);
-        return SSM_ERR_NONFINITE;
-    }
-    memcpy(out_tangent, temporary, dim * sizeof(double));
-    free(unit);
-    free(temporary);
+    if (!ssm_finite_array(out_tangent, dim)) return SSM_ERR_NONFINITE;
     return SSM_STATUS_OK;
 }
 
@@ -1282,40 +2211,46 @@ int wubu_ball_ssm_householder_state_gated(const WuBuBallSsmCfg *cfg,
     size_t span = 0u;
     if (ssm_checked_span(rows, cols, &span) != 0) return SSM_ERR_OVERFLOW;
     if (!ssm_finite_array(state, span)) return SSM_ERR_INVALID;
-    double normal_norm = ssm_norm(normal_tangent, rows);
-    if (!(normal_norm > cfg->eps)) return SSM_ERR_INVALID;
     if (forget * wubu_ball_ssm_householder_spectral_radius(cfg, gate) >
         1.0 + cfg->eps) return SSM_ERR_DIVERGED;
-    double *unit = (double *)malloc(rows * sizeof(double));
-    double *column = (double *)malloc(rows * sizeof(double));
-    if (!unit || !column) {
-        free(unit);
-        free(column);
-        return SSM_ERR_OVERFLOW;
+    SsmIsa isa = (SsmIsa)ssm_isa_select();
+    double normal_norm2 = ssm_vec_dot(isa, normal_tangent, normal_tangent,
+                                      rows);
+    if (!isfinite(normal_norm2)) return SSM_ERR_NONFINITE;
+    double normal_norm = sqrt(normal_norm2);
+    if (!(normal_norm > cfg->eps)) return SSM_ERR_INVALID;
+    double inv_normal_norm = 1.0 / normal_norm;
+    double dot[SSM_HOUSEHOLDER_COLUMNS];
+    double norm2[SSM_HOUSEHOLDER_COLUMNS];
+    double scale[SSM_HOUSEHOLDER_COLUMNS];
+    for (size_t col0 = 0; col0 < cols; col0 += SSM_HOUSEHOLDER_COLUMNS) {
+        size_t width = cols - col0;
+        if (width > SSM_HOUSEHOLDER_COLUMNS) width = SSM_HOUSEHOLDER_COLUMNS;
+        ssm_householder_forward_tile(isa, state, cols, col0, width,
+                                     normal_tangent, inv_normal_norm, rows,
+                                     gate, forget, dot, norm2);
+        int needs_scale = 0;
+        for (size_t col = 0; col < width; col++) {
+            if (!isfinite(norm2[col])) {
+                for (size_t row = 0; row < rows; row++) {
+                    state[row * cols + col0 + col] = 0.0;
+                }
+                return SSM_ERR_NONFINITE;
+            }
+            double norm = sqrt(norm2[col]);
+            double column_scale = 1.0;
+            if (norm > cfg->state_clip && norm > cfg->eps) {
+                column_scale = cfg->state_clip / norm;
+                needs_scale = 1;
+            }
+            scale[col] = column_scale;
+        }
+        if (needs_scale) {
+            ssm_householder_scale_tile(isa, state, cols, col0, width, rows,
+                                       scale);
+        }
     }
-    for (size_t row = 0; row < rows; row++) {
-        unit[row] = normal_tangent[row] / normal_norm;
-    }
-    for (size_t col = 0; col < cols; col++) {
-        double dot = 0.0;
-        for (size_t row = 0; row < rows; row++) {
-            column[row] = forget * state[row * cols + col];
-            dot += unit[row] * column[row];
-        }
-        for (size_t row = 0; row < rows; row++) {
-            column[row] -= gate * dot * unit[row];
-        }
-        if (ssm_clamp_tangent_norm(cfg, column, NULL) < 0.0) {
-            free(unit);
-            free(column);
-            return SSM_ERR_NONFINITE;
-        }
-        for (size_t row = 0; row < rows; row++) {
-            state[row * cols + col] = column[row];
-        }
-    }
-    free(unit);
-    free(column);
+    if (!ssm_finite_array(state, span)) return SSM_ERR_NONFINITE;
     return SSM_STATUS_OK;
 }
 
@@ -1436,6 +2371,7 @@ int wubu_ball_ssm_local_attention(const WuBuBallSsmCfg *cfg,
     }
     double scale = 1.0 /
         (sqrt((double)dim) * cfg->attention_temperature);
+    SsmIsa isa = (SsmIsa)ssm_isa_select();
     int status = SSM_STATUS_OK;
     for (size_t token = 0; token < tokens && status == 0; token++) {
         size_t window = (size_t)cfg->attention_window;
@@ -1445,10 +2381,7 @@ int wubu_ball_ssm_local_attention(const WuBuBallSsmCfg *cfg,
         double maximum = cfg->attention_sink;
         for (size_t offset = 0; offset < window; offset++) {
             const double *key = x + (start + offset) * dim;
-            double dot = 0.0;
-            for (size_t index = 0; index < dim; index++) {
-                dot += query[index] * key[index];
-            }
+            double dot = ssm_vec_dot(isa, query, key, dim);
             scores[offset] = dot * scale;
             if (!isfinite(scores[offset])) {
                 status = SSM_ERR_NONFINITE;
@@ -1467,9 +2400,7 @@ int wubu_ball_ssm_local_attention(const WuBuBallSsmCfg *cfg,
             double weight = exp(scores[offset] - maximum);
             denominator += weight;
             const double *value = x + (start + offset) * dim;
-            for (size_t index = 0; index < dim; index++) {
-                result[index] += weight * value[index];
-            }
+            ssm_vec_axpy(isa, result, value, weight, dim);
         }
         if (!(denominator > cfg->eps) || !isfinite(denominator)) {
             status = SSM_ERR_NONFINITE;
@@ -1531,8 +2462,8 @@ int wubu_ball_ssm_hybrid_forward(const WuBuBallSsmCfg *cfg,
         status = SSM_STATUS_OK;
     }
     for (size_t token = 0; token < tokens && status == 0; token++) {
-        status = wubu_ball_ssm_step(cfg, params, state,
-                                    x + token * dim, ssm_output);
+        status = ssm_step_core(cfg, params, state,
+                               x + token * dim, ssm_output);
         if (status == 0) {
             double *destination = out + token * dim;
             for (size_t index = 0; index < dim; index++) {
@@ -1598,7 +2529,10 @@ typedef struct {
     size_t state_bytes;
     double state_norm;
     double state_drift;
+    double norm_drift;
     double position_angle;
+    double rope_frequency;
+    double rope_radius;
     double elapsed_seconds;
 } WuBuBallSsmContextPoint;
 
@@ -1615,10 +2549,11 @@ static void ssm_sweep_input(const WuBuBallSsmCfg *cfg, size_t token,
 }
 
 /* Streaming context-length sweep.  Feed one synthetic token stream through the
- * O(1)-memory recurrence, recording state size, tangent norm, drift against
- * the first checkpoint, and the accumulated rotary angle at every checkpoint.
- * memory is constant for the whole sweep: only the recurrent state and one
- * input row are allocated regardless of the longest length. */
+ * O(1)-memory recurrence, recording state size, tangent norm, L2 drift
+ * against the first checkpoint, RoPE frequency/angle, rotation radius and
+ * latency at every checkpoint.  Memory is constant for the whole sweep: only
+ * the recurrent state, one input row and one baseline state are allocated
+ * regardless of the longest length. */
 int wubu_ball_ssm_context_sweep(const WuBuBallSsmCfg *cfg,
                                 const WuBuBallSsmParams *params,
                                 const size_t *lengths, size_t length_count,
@@ -1638,26 +2573,32 @@ int wubu_ball_ssm_context_sweep(const WuBuBallSsmCfg *cfg,
     if (!ssm_capacity_ok(cfg, longest)) return SSM_ERR_OVERFLOW;
     size_t total_bytes = wubu_ball_ssm_state_bytes(cfg);
     if (total_bytes == 0u) return SSM_ERR_INVALID;
+    size_t dim = (size_t)cfg->dim;
     WuBuBallSsmState state;
     if (wubu_ball_ssm_state_init(&state, cfg) != 0) return SSM_ERR_OVERFLOW;
-    double *row = (double *)malloc((size_t)cfg->dim * sizeof(double));
-    if (!row) {
+    double *row = (double *)malloc(dim * sizeof(double));
+    double *baseline_state = (double *)calloc(dim, sizeof(double));
+    double *rotated = (double *)calloc(dim, sizeof(double));
+    if (!row || !baseline_state || !rotated) {
+        free(row);
+        free(baseline_state);
+        free(rotated);
         wubu_ball_ssm_state_free(&state);
         return SSM_ERR_OVERFLOW;
     }
-    uint32_t pairs = (uint32_t)((size_t)cfg->dim / 2u);
+    uint32_t pairs = (uint32_t)(dim / 2u);
     double frequency = pairs > 0u
         ? wubu_ball_ssm_rope_frequency(cfg, 0u, pairs)
         : 0.0;
     clock_t start = clock();
     size_t next = 0u;
-    double baseline = 0.0;
+    double baseline_norm = 0.0;
     int status = SSM_STATUS_OK;
     for (size_t token = 0; token < longest && status == 0; token++) {
         for (uint32_t index = 0; index < cfg->dim; index++) {
             ssm_sweep_input(cfg, token, index, row + index);
         }
-        status = wubu_ball_ssm_step(cfg, params, &state, row, NULL);
+        status = ssm_step_core(cfg, params, &state, row, NULL);
         while (status == 0 && next < length_count &&
                lengths[next] == token + 1u) {
             clock_t now = clock();
@@ -1667,15 +2608,40 @@ int wubu_ball_ssm_context_sweep(const WuBuBallSsmCfg *cfg,
             points[next].state_bytes = total_bytes;
             points[next].state_norm = state.norm;
             points[next].elapsed_seconds = elapsed;
-            if (next == 0u) baseline = state.norm;
-            double scale = baseline > cfg->eps ? baseline : 1.0;
-            points[next].state_drift = fabs(state.norm - baseline) / scale;
+            if (next == 0u) {
+                baseline_norm = state.norm;
+                memcpy(baseline_state, state.tangent, dim * sizeof(double));
+            }
+            double difference = 0.0;
+            for (size_t index = 0; index < dim; index++) {
+                double delta = state.tangent[index] - baseline_state[index];
+                difference += delta * delta;
+            }
+            double norm_scale = baseline_norm > cfg->eps ? baseline_norm : 1.0;
+            points[next].state_drift =
+                sqrt(difference) / (norm_scale + cfg->eps);
+            points[next].norm_drift =
+                fabs(state.norm - baseline_norm) / norm_scale;
             points[next].position_angle =
                 (double)(lengths[next] - 1u) * frequency;
+            points[next].rope_frequency = frequency;
+            points[next].rope_radius = 1.0;
+            if (pairs > 0u) {
+                status = wubu_ball_ssm_gyrorope_tangent(
+                    cfg, state.tangent, (uint64_t)(lengths[next] - 1u),
+                    rotated);
+                if (status != 0) break;
+                double source_norm = ssm_norm(state.tangent, dim);
+                double rotated_norm = ssm_norm(rotated, dim);
+                points[next].rope_radius = rotated_norm /
+                    (source_norm > cfg->eps ? source_norm : 1.0);
+            }
             next++;
         }
     }
     free(row);
+    free(baseline_state);
+    free(rotated);
     wubu_ball_ssm_state_free(&state);
     return status;
 }
@@ -1938,6 +2904,97 @@ static int ssm_self_test_oracles(void)
             return -1;
         }
     }
+    /* Scratch API parity, bounded sizing, malformed scratch rejection. */
+    size_t scratch_bytes = wubu_ball_ssm_scan_scratch_bytes(&cfg, tokens);
+    if (scratch_bytes == 0u) {
+        free(a); free(u); free(b); free(full); free(chunked); free(brute);
+        wubu_ball_ssm_params_free(&set);
+        return -1;
+    }
+    double *scratch = NULL;
+    double *scratch_out = (double *)malloc(tokens * cfg.dim * sizeof(double));
+    if (ssm_aligned_alloc_doubles(scratch_bytes / sizeof(double),
+                                  &scratch) != 0 || !scratch_out) {
+        free(scratch); free(scratch_out);
+        free(a); free(u); free(b); free(full); free(chunked); free(brute);
+        wubu_ball_ssm_params_free(&set);
+        return -1;
+    }
+    double final_scratch[4];
+    int scratch_status = wubu_ball_ssm_parallel_scan_scratch(
+        &cfg, a, u, tokens, initial, scratch_out, final_scratch, scratch,
+        scratch_bytes / sizeof(double));
+    int scratch_ok = scratch_status == 0 &&
+        ssm_max_abs_difference(scratch_out, brute, tokens * cfg.dim) <= 1e-9;
+    if (scratch_ok) {
+        scratch_ok = wubu_ball_ssm_parallel_scan_scratch(
+            &cfg, a, u, tokens, initial, scratch_out, final_scratch,
+            scratch, 1u) == SSM_ERR_OVERFLOW;
+    }
+    if (scratch_ok) {
+        scratch_ok = ssm_scan_run_impl(
+            (SsmIsa)ssm_isa_select(), &cfg, a, u, tokens, initial,
+            scratch_out, final_scratch, scratch,
+            scratch_bytes / sizeof(double), 1) == 0 &&
+            ssm_max_abs_difference(scratch_out, brute,
+                                   tokens * cfg.dim) <= 1e-9;
+    }
+    free(scratch);
+    free(scratch_out);
+    if (!scratch_ok) {
+        free(a); free(u); free(b); free(full); free(chunked); free(brute);
+        wubu_ball_ssm_params_free(&set);
+        return -1;
+    }
+
+    /* state_bytes independent oracle across dimensions. */
+    for (uint32_t dim = 1u; dim <= 16u; dim++) {
+        WuBuBallSsmCfg scalar_cfg;
+        wubu_ball_ssm_default_cfg(&scalar_cfg, dim);
+        size_t expected = sizeof(WuBuBallSsmState) +
+                          (size_t)dim * sizeof(double);
+        if (wubu_ball_ssm_state_bytes(&scalar_cfg) != expected) return -1;
+        size_t compact = wubu_ball_ssm_state_bytes_fp16(&scalar_cfg);
+        if (compact == 0u || compact >= expected) return -1;
+    }
+    if (wubu_ball_ssm_state_bytes(NULL) != 0u) return -1;
+
+    /* Multi-seed, multi-chunk associative scan parity oracle. */
+    const uint32_t chunk_sizes[] = {0u, 1u, 2u, 3u, 7u, 32u};
+    uint64_t scan_seed = 0x51ed270b9a7c3d11ULL;
+    for (size_t chunk_index = 0;
+         chunk_index < sizeof(chunk_sizes) / sizeof(chunk_sizes[0]);
+         chunk_index++) {
+        WuBuBallSsmCfg scan_cfg = cfg;
+        scan_cfg.chunk_size = chunk_sizes[chunk_index];
+        for (int seed_index = 0; seed_index < 3; seed_index++) {
+            for (size_t index = 0; index < tokens * cfg.dim; index++) {
+                a[index] = 0.40 +
+                    0.50 * fabs(ssm_random_signed(&scan_seed));
+                u[index] = ssm_random_signed(&scan_seed);
+            }
+            if (ssm_scan_block(&scan_cfg, a, u, tokens, initial, full,
+                               final_full) != 0 ||
+                wubu_ball_ssm_parallel_scan(&scan_cfg, a, u, tokens,
+                                            initial, chunked,
+                                            final_chunked) != 0) {
+                free(a); free(u); free(b); free(full); free(chunked);
+                free(brute);
+                wubu_ball_ssm_params_free(&set);
+                return -1;
+            }
+            if (ssm_max_abs_difference(full, chunked,
+                                       tokens * cfg.dim) > 1e-9 ||
+                ssm_max_abs_difference(final_full, final_chunked,
+                                       cfg.dim) > 1e-9) {
+                free(a); free(u); free(b); free(full); free(chunked);
+                free(brute);
+                wubu_ball_ssm_params_free(&set);
+                return -1;
+            }
+        }
+    }
+
     /* DeltaNet spectral radius and gated midpoint oracle. */
     for (int step = 0; step <= 20; step++) {
         double beta = 0.05 * (double)step;
@@ -1953,7 +3010,7 @@ static int ssm_self_test_oracles(void)
     if (wubu_ball_ssm_deltanet_gated_step(&cfg, b, target_ball, 0.5, 0.5) != 0) {
         return -1;
     }
-    double midpoint[4], midpoint_ball[4];
+    double midpoint[4] = {0.0}, midpoint_ball[4] = {0.0};
     for (uint32_t index = 0; index < cfg.dim; index++) {
         midpoint[index] = 0.5 * (0.5 * state_tangent[index] +
                                  target_tangent[index]);
@@ -2115,6 +3172,87 @@ static int ssm_self_test_fuzz(void)
     return 0;
 }
 
+static int ssm_self_test_quantization(void)
+{
+    WuBuBallSsmCfg cfg = ssm_self_test_cfg(17u);
+    uint64_t random_state = 0xfeedfacecafebeefULL;
+    double nonfinite = NAN;
+    double state[17];
+    for (uint32_t index = 0; index < cfg.dim; index++) {
+        state[index] = 2.0 * ssm_random_signed(&random_state);
+    }
+    uint16_t encoded[17];
+    uint16_t reencoded[17];
+    double decoded[17];
+    if (wubu_ball_ssm_state_encode_fp16(&cfg, state, encoded) != 0 ||
+        wubu_ball_ssm_state_decode_fp16(&cfg, encoded, decoded) != 0 ||
+        wubu_ball_ssm_state_encode_fp16(&cfg, decoded, reencoded) != 0) {
+        return -1;
+    }
+    if (memcmp(encoded, reencoded, sizeof(encoded)) != 0) return -1;
+    for (uint32_t index = 0; index < cfg.dim; index++) {
+        double magnitude = fabs(state[index]);
+        double error = fabs(decoded[index] - state[index]);
+        if (magnitude > 1e-3 && error > 0.02 * magnitude) return -1;
+    }
+
+    const size_t rows = 32u;
+    const size_t cols = 17u;
+    const size_t count = rows * cols;
+    double *tensor = (double *)malloc(count * sizeof(double));
+    double *roundtrip = (double *)malloc(count * sizeof(double));
+    int8_t *quantized = (int8_t *)malloc(count);
+    int8_t *requantized = (int8_t *)malloc(count);
+    double *scales = (double *)malloc(rows * sizeof(double));
+    double *new_scales = (double *)malloc(rows * sizeof(double));
+    if (!tensor || !roundtrip || !quantized || !requantized ||
+        !scales || !new_scales) {
+        free(tensor); free(roundtrip); free(quantized); free(requantized);
+        free(scales); free(new_scales);
+        return -1;
+    }
+    for (size_t index = 0; index < count; index++) {
+        tensor[index] = 1.5 * ssm_random_signed(&random_state);
+    }
+    int ok = wubu_ball_ssm_tensor_int8_encode(tensor, rows, cols, quantized,
+                                              scales) == 0 &&
+             wubu_ball_ssm_tensor_int8_decode(quantized, rows, cols, scales,
+                                              roundtrip) == 0 &&
+             wubu_ball_ssm_tensor_int8_encode(roundtrip, rows, cols,
+                                              requantized, new_scales) == 0;
+    if (ok && (memcmp(quantized, requantized, count) != 0 ||
+               memcmp(scales, new_scales, rows * sizeof(double)) != 0)) {
+        ok = 0;
+    }
+    for (size_t row = 0; row < rows && ok; row++) {
+        double maximum = 0.0;
+        for (size_t col = 0; col < cols; col++) {
+            double magnitude = fabs(tensor[row * cols + col]);
+            if (magnitude > maximum) maximum = magnitude;
+        }
+        for (size_t col = 0; col < cols; col++) {
+            double error = fabs(roundtrip[row * cols + col] -
+                                tensor[row * cols + col]);
+            if (maximum > 1e-6 && error > 0.02 * maximum) {
+                ok = 0;
+                break;
+            }
+        }
+    }
+    if (ok) {
+        ok = wubu_ball_ssm_tensor_int8_encode(&nonfinite, 1u, 1u, quantized,
+                                               scales) == SSM_ERR_NONFINITE;
+    }
+    if (ok) {
+        WuBuBallSsmCfg tiny = ssm_self_test_cfg(1u);
+        ok = wubu_ball_ssm_state_encode_fp16(&tiny, &nonfinite, encoded) ==
+             SSM_ERR_INVALID;
+    }
+    free(tensor); free(roundtrip); free(quantized); free(requantized);
+    free(scales); free(new_scales);
+    return ok ? 0 : -1;
+}
+
 static int ssm_self_test_stability(void)
 {
     WuBuBallSsmCfg cfg = ssm_self_test_cfg(2u);
@@ -2139,6 +3277,59 @@ static int ssm_self_test_stability(void)
         }
     }
     wubu_ball_ssm_state_free(&state);
+    if (status == 0 && !wubu_ball_ssm_isa_name()) status = SSM_ERR_INVALID;
+    /* 1M-step gated DeltaNet and Householder streams: spectral radius stays
+     * <= 1.0 and the state never leaves the configured envelope. */
+    if (status == 0) {
+        double tangent_state[2] = {0.05, -0.03};
+        double tangent_target[2] = {0.04, 0.02};
+        double ball_state[2], ball_target[2];
+        if (wubu_ball_ssm_exp0(&cfg, tangent_state, ball_state) != 0 ||
+            wubu_ball_ssm_exp0(&cfg, tangent_target, ball_target) != 0) {
+            status = SSM_ERR_INVALID;
+        } else {
+            double beta = 0.5;
+            double forget = 0.9;
+            double radius = wubu_ball_ssm_deltanet_spectral_radius(beta);
+            if (!isfinite(radius) || radius > 1.0 + cfg.eps ||
+                forget * radius > 1.0 + cfg.eps) {
+                status = SSM_ERR_DIVERGED;
+            }
+            for (size_t token = 0; token < 1000000u && status == 0; token++) {
+                status = wubu_ball_ssm_deltanet_gated_step(
+                    &cfg, ball_state, ball_target, beta, forget);
+                if (status == 0) {
+                    double norm = sqrt(ball_state[0] * ball_state[0] +
+                                       ball_state[1] * ball_state[1]);
+                    double ball_radius = sqrt(cfg.curvature) * norm;
+                    if (!isfinite(ball_radius) ||
+                        ball_radius > cfg.max_norm_ratio + 1e-12) {
+                        status = SSM_ERR_DIVERGED;
+                    }
+                }
+            }
+        }
+    }
+    if (status == 0) {
+        double normal[2] = {0.6, -0.8};
+        double matrix[4] = {0.12, -0.05, 0.03, 0.09};
+        double gate = 1.0;
+        double forget = 0.9;
+        double radius = wubu_ball_ssm_householder_spectral_radius(&cfg, gate);
+        if (!isfinite(radius) || radius > 1.0 + cfg.eps ||
+            forget * radius > 1.0 + cfg.eps) {
+            status = SSM_ERR_DIVERGED;
+        }
+        for (size_t token = 0; token < 1000000u && status == 0; token++) {
+            status = wubu_ball_ssm_householder_state_gated(
+                &cfg, matrix, 2u, 2u, normal, gate, forget);
+            if (status == 0) {
+                for (size_t index = 0; index < 4u; index++) {
+                    if (!isfinite(matrix[index])) status = SSM_ERR_DIVERGED;
+                }
+            }
+        }
+    }
     /* Stable-hybrid fallback: attention beyond the tangent envelope is
      * dropped in favour of the recurrent branch. */
     if (status == 0) {
@@ -2181,9 +3372,6 @@ static int ssm_self_test_long_context(void)
 {
     WuBuBallSsmCfg cfg = ssm_self_test_cfg(2u);
     cfg.chunk_size = 64u;
-    WuBuBallSsmParamSet set;
-    if (wubu_ball_ssm_params_init(&cfg, &set, 41u) != 0) return -1;
-    WuBuBallSsmParams params = wubu_ball_ssm_params_view(&set);
     const size_t tokens = 65536u;
     size_t span = tokens * (size_t)cfg.dim;
     double *x = (double *)malloc(span * sizeof(double));
@@ -2191,7 +3379,6 @@ static int ssm_self_test_long_context(void)
     double *parallel = (double *)malloc(span * sizeof(double));
     if (!x || !recurrent || !parallel) {
         free(x); free(recurrent); free(parallel);
-        wubu_ball_ssm_params_free(&set);
         return -1;
     }
     for (size_t token = 0; token < tokens; token++) {
@@ -2200,24 +3387,41 @@ static int ssm_self_test_long_context(void)
                 0.05 * ssm_self_test_value(token, index);
         }
     }
-    WuBuBallSsmState state;
-    if (wubu_ball_ssm_state_init(&state, &cfg) != 0) {
-        free(x); free(recurrent); free(parallel);
-        wubu_ball_ssm_params_free(&set);
-        return -1;
-    }
-    int status = wubu_ball_ssm_forward_recurrent(&cfg, &params, x, tokens,
+    const uint64_t parity_seeds[] = {41u, 53u, 67u};
+    int status = SSM_STATUS_OK;
+    for (size_t seed_index = 0;
+         seed_index < sizeof(parity_seeds) / sizeof(parity_seeds[0]) &&
+         status == 0;
+         seed_index++) {
+        WuBuBallSsmParamSet set;
+        if (wubu_ball_ssm_params_init(&cfg, &set,
+                                      parity_seeds[seed_index]) != 0) {
+            status = SSM_ERR_INVALID;
+            break;
+        }
+        WuBuBallSsmParams params = wubu_ball_ssm_params_view(&set);
+        WuBuBallSsmState state;
+        if (wubu_ball_ssm_state_init(&state, &cfg) != 0) {
+            status = SSM_ERR_OVERFLOW;
+            wubu_ball_ssm_params_free(&set);
+            break;
+        }
+        status = wubu_ball_ssm_forward_recurrent(&cfg, &params, x, tokens,
                                                  &state, recurrent);
-    if (status == 0) {
-        status = wubu_ball_ssm_forward_parallel(&cfg, &params, x, tokens,
-                                                NULL, parallel, NULL);
+        if (status == 0) {
+            status = wubu_ball_ssm_forward_parallel(&cfg, &params, x, tokens,
+                                                    NULL, parallel, NULL);
+        }
+        if (status == 0) {
+            double error = ssm_max_abs_difference(recurrent, parallel, span);
+            if (error > 1e-5) status = SSM_ERR_DIVERGED;
+        }
+        wubu_ball_ssm_state_free(&state);
+        wubu_ball_ssm_params_free(&set);
     }
-    if (status == 0) {
-        double error = ssm_max_abs_difference(recurrent, parallel, span);
-        if (error > 1e-5) status = SSM_ERR_DIVERGED;
-    }
-    wubu_ball_ssm_state_free(&state);
-    free(x); free(recurrent); free(parallel);
+    free(x);
+    free(recurrent);
+    free(parallel);
 
     /* Context-length sweep: fixed memory, RoPE scaling, bounded drift. */
     if (status == 0) {
@@ -2226,35 +3430,65 @@ static int ssm_self_test_long_context(void)
         sweep_cfg.contraction_max = 0.98;
         sweep_cfg.decay_min = 0.95;
         sweep_cfg.decay_max = 0.99;
-        WuBuBallSsmParamSet sweep_set;
-        if (wubu_ball_ssm_params_init(&sweep_cfg, &sweep_set, 43u) != 0) {
-            wubu_ball_ssm_params_free(&set);
-            return -1;
-        }
-        WuBuBallSsmParams sweep_params =
-            wubu_ball_ssm_params_view(&sweep_set);
+        const uint64_t sweep_seeds[] = {43u, 59u};
         const size_t lengths[3] = {32768u, 131072u, 1048576u};
-        WuBuBallSsmContextPoint points[3];
-        if (wubu_ball_ssm_context_sweep(&sweep_cfg, &sweep_params, lengths,
-                                        3u, points) != 0) {
-            wubu_ball_ssm_params_free(&sweep_set);
-            wubu_ball_ssm_params_free(&set);
-            return -1;
-        }
-        for (size_t item = 0; item < 3u; item++) {
-            if (points[item].state_bytes > 2u * 1024u * 1024u) return -1;
-            if (!isfinite(points[item].state_norm) ||
-                !isfinite(points[item].state_drift) ||
-                !isfinite(points[item].position_angle)) return -1;
-            if (points[item].state_drift > 0.05) {
-                wubu_ball_ssm_params_free(&sweep_set);
-                wubu_ball_ssm_params_free(&set);
-                return -1;
+        for (size_t seed_index = 0;
+             seed_index < sizeof(sweep_seeds) / sizeof(sweep_seeds[0]) &&
+             status == 0;
+             seed_index++) {
+            WuBuBallSsmParamSet sweep_set;
+            if (wubu_ball_ssm_params_init(&sweep_cfg, &sweep_set,
+                                          sweep_seeds[seed_index]) != 0) {
+                status = SSM_ERR_INVALID;
+                break;
             }
+            WuBuBallSsmParams sweep_params =
+                wubu_ball_ssm_params_view(&sweep_set);
+            WuBuBallSsmContextPoint points[3];
+            if (wubu_ball_ssm_context_sweep(&sweep_cfg, &sweep_params,
+                                            lengths, 3u, points) != 0) {
+                status = SSM_ERR_DIVERGED;
+            }
+            for (size_t item = 0; item < 3u && status == 0; item++) {
+                if (points[item].state_bytes > 2u * 1024u * 1024u) {
+                    status = SSM_ERR_OVERFLOW;
+                    break;
+                }
+                if (item > 0u &&
+                    points[item].state_bytes != points[0].state_bytes) {
+                    status = SSM_ERR_DIVERGED;
+                    break;
+                }
+                if (!isfinite(points[item].state_norm) ||
+                    !isfinite(points[item].state_drift) ||
+                    !isfinite(points[item].norm_drift) ||
+                    !isfinite(points[item].position_angle) ||
+                    !isfinite(points[item].rope_frequency) ||
+                    !isfinite(points[item].rope_radius) ||
+                    !isfinite(points[item].elapsed_seconds)) {
+                    status = SSM_ERR_NONFINITE;
+                    break;
+                }
+                if (points[item].state_drift > 0.05 ||
+                    points[item].norm_drift > 0.05) {
+                    status = SSM_ERR_DIVERGED;
+                    break;
+                }
+                if (!(points[item].rope_frequency > 0.0) ||
+                    fabs(points[item].rope_radius - 1.0) > 1e-9 ||
+                    points[item].position_angle < 0.0) {
+                    status = SSM_ERR_DIVERGED;
+                    break;
+                }
+                if (item > 0u && points[item].position_angle <
+                                 points[item - 1u].position_angle) {
+                    status = SSM_ERR_DIVERGED;
+                    break;
+                }
+            }
+            wubu_ball_ssm_params_free(&sweep_set);
         }
-        wubu_ball_ssm_params_free(&sweep_set);
     }
-    wubu_ball_ssm_params_free(&set);
     return status == 0 ? 0 : -1;
 }
 
@@ -2262,6 +3496,7 @@ int wubu_ball_ssm_self_test(void)
 {
     if (ssm_self_test_boundaries() != 0) return -1;
     if (ssm_self_test_oracles() != 0) return -1;
+    if (ssm_self_test_quantization() != 0) return -1;
     if (ssm_self_test_fuzz() != 0) return -1;
     if (ssm_self_test_stability() != 0) return -1;
     if (ssm_self_test_long_context() != 0) return -1;
