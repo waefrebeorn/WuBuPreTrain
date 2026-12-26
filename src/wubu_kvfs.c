@@ -61,6 +61,8 @@ enum {
 #define KVFS_PREFETCH_READ     4096u
 #define KVFS_INDEX_MIN_PAGES   32u
 #define KVFS_INDEX_FANOUT      8u
+#define KVFS_TILE_PAGES        32u
+#define KVFS_QUERY_STACK_FLOATS 1024u
 
 static double kvfs_now_sec(void)
 {
@@ -139,6 +141,28 @@ static int kvfs_pwrite_all(int fd, const void *buf, size_t len, off_t off)
         done += (size_t)w;
     }
     return 0;
+}
+
+/* 64-byte aligned operand/scratch allocation for tiled SIMD reduction paths. */
+static void *kvfs_aligned_alloc(size_t bytes, size_t align)
+{
+    if (bytes == 0u) return NULL;
+    if (align < sizeof(void *)) align = sizeof(void *);
+    if ((align & (align - 1u)) != 0u) align = 64u;
+    if (bytes > SIZE_MAX - align) return NULL;
+    size_t rounded = (bytes + align - 1u) & ~(align - 1u);
+    void *p = NULL;
+    if (posix_memalign(&p, align, rounded) != 0) return NULL;
+    return p;
+}
+
+static void *kvfs_aligned_calloc(size_t count, size_t elem, size_t align)
+{
+    if (count == 0u || elem == 0u || count > SIZE_MAX / elem) return NULL;
+    size_t bytes = count * elem;
+    void *p = kvfs_aligned_alloc(bytes, align);
+    if (p) memset(p, 0, bytes);
+    return p;
 }
 
 /* ---------------- IEEE 802.3 CRC32 ---------------- */
@@ -353,17 +377,66 @@ static void kvfs_accum_avx2(const float *a, const float *b, uint32_t d,
 }
 #endif
 
-static bool kvfs_cpu_has_avx2_fma(void)
+#if defined(__x86_64__) || defined(__i386__)
+__attribute__((target("avx512f,fma")))
+static void kvfs_accum_avx512(const float *a, const float *b, uint32_t d,
+                              double *out_sq_a, double *out_sq_b, double *out_sq_diff)
+{
+    __m512d acc_a = _mm512_setzero_pd();
+    __m512d acc_b = _mm512_setzero_pd();
+    __m512d acc_d = _mm512_setzero_pd();
+    const __m256 zero = _mm256_setzero_ps();
+    const __m256 ord_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+    const __m256 max_f = _mm256_set1_ps(FLT_MAX);
+    uint32_t i = 0u;
+    for (; i + 8u <= d; i += 8u) {
+        __m256 fa = _mm256_loadu_ps(a + i);
+        __m256 fb = _mm256_loadu_ps(b + i);
+        __m256 ok_a = _mm256_and_ps(_mm256_cmp_ps(fa, fa, _CMP_ORD_Q),
+                                    _mm256_cmp_ps(_mm256_and_ps(fa, ord_mask), max_f, _CMP_LE_OQ));
+        __m256 ok_b = _mm256_and_ps(_mm256_cmp_ps(fb, fb, _CMP_ORD_Q),
+                                    _mm256_cmp_ps(_mm256_and_ps(fb, ord_mask), max_f, _CMP_LE_OQ));
+        fa = _mm256_blendv_ps(zero, fa, ok_a);
+        fb = _mm256_blendv_ps(zero, fb, ok_b);
+        __m256 fd = _mm256_sub_ps(fa, fb);
+
+        __m512d a0 = _mm512_cvtps_pd(fa);
+        __m512d b0 = _mm512_cvtps_pd(fb);
+        __m512d d0 = _mm512_cvtps_pd(fd);
+        acc_a = _mm512_fmadd_pd(a0, a0, acc_a);
+        acc_b = _mm512_fmadd_pd(b0, b0, acc_b);
+        acc_d = _mm512_fmadd_pd(d0, d0, acc_d);
+    }
+    double sa = _mm512_reduce_add_pd(acc_a);
+    double sb = _mm512_reduce_add_pd(acc_b);
+    double sd = _mm512_reduce_add_pd(acc_d);
+    for (; i < d; i++) {
+        double xa = kvfs_sanitize((double)a[i]);
+        double xb = kvfs_sanitize((double)b[i]);
+        double df = xa - xb;
+        sa += xa * xa;
+        sb += xb * xb;
+        sd += df * df;
+    }
+    *out_sq_a = sa;
+    *out_sq_b = sb;
+    *out_sq_diff = sd;
+}
+#endif
+
+static int kvfs_cpu_isa_level(void)
 {
 #if defined(__x86_64__) || defined(__i386__)
     static int cached = -1;
     if (cached < 0) {
         __builtin_cpu_init();
-        cached = (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) ? 1 : 0;
+        bool avx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+        bool avx512 = __builtin_cpu_supports("avx512f");
+        cached = (avx512 && avx2) ? 2 : (avx2 ? 1 : 0);
     }
-    return cached == 1;
+    return cached;
 #else
-    return false;
+    return 0;
 #endif
 }
 
@@ -372,7 +445,13 @@ double wubu_kvfs_poincare_dist(const float *a, const float *b, uint32_t d, doubl
     if (!a || !b || d == 0u) return 0.0;
     double c_eff = kvfs_effective_curvature(c);
 #if defined(__x86_64__) || defined(__i386__)
-    if (d >= 8u && kvfs_cpu_has_avx2_fma()) {
+    int isa = kvfs_cpu_isa_level();
+    if (isa >= 2 && d >= 8u) {
+        double sq_a = 0.0, sq_b = 0.0, sq_diff = 0.0;
+        kvfs_accum_avx512(a, b, d, &sq_a, &sq_b, &sq_diff);
+        return kvfs_poincare_from_sums(sq_a, sq_b, sq_diff, c_eff);
+    }
+    if (isa >= 1 && d >= 8u) {
         double sq_a = 0.0, sq_b = 0.0, sq_diff = 0.0;
         kvfs_accum_avx2(a, b, d, &sq_a, &sq_b, &sq_diff);
         return kvfs_poincare_from_sums(sq_a, sq_b, sq_diff, c_eff);
@@ -467,7 +546,30 @@ typedef struct KvfsContext {
     uint64_t index_queries;
     uint64_t index_pruned;
     uint64_t index_visited;
+
+    uint8_t *io_scratch;
+    size_t   io_scratch_bytes;
 } KvfsContext;
+
+/* Caller-owned bounded scratch reused across page writes: no per-call malloc
+ * of the serialized page image, and the buffer is 64-byte aligned so the
+ * packed operands land on cache-line boundaries for every page size. */
+static uint8_t *kvfs_ctx_scratch(KvfsContext *ctx, size_t bytes)
+{
+    if (!ctx || bytes == 0u || bytes > (size_t)KVFS_WAL_IMAGE_LIMIT) return NULL;
+    if (ctx->io_scratch && ctx->io_scratch_bytes >= bytes) return ctx->io_scratch;
+    size_t cap = (ctx->io_scratch_bytes > 0u) ? ctx->io_scratch_bytes : bytes;
+    while (cap < bytes) {
+        if (cap > (size_t)KVFS_WAL_IMAGE_LIMIT / 2u) { cap = (size_t)KVFS_WAL_IMAGE_LIMIT; break; }
+        cap *= 2u;
+    }
+    uint8_t *p = (uint8_t *)kvfs_aligned_alloc(cap, 64u);
+    if (!p) return NULL;
+    free(ctx->io_scratch);
+    ctx->io_scratch = p;
+    ctx->io_scratch_bytes = cap;
+    return p;
+}
 
 static pthread_mutex_t kvfs_ctx_mu = PTHREAD_MUTEX_INITIALIZER;
 static KvfsContext *kvfs_ctx_head = NULL;
@@ -1133,7 +1235,7 @@ static int kvfs_write_slot_to_disk(WuBuKVFS *fs, const WuBuKVFSLruSlot *slot)
         return KVFS_EBOUNDS;
     }
     size_t image_bytes = sizeof(WuBuKVFSPageHeader) + pay_bytes;
-    uint8_t *image = (uint8_t *)malloc(image_bytes);
+    uint8_t *image = kvfs_ctx_scratch(ctx, image_bytes);
     if (!image) return KVFS_EIO;
     uint8_t *pay = image + sizeof(WuBuKVFSPageHeader);
     uint8_t *cur = pay;
@@ -1212,7 +1314,6 @@ static int kvfs_write_slot_to_disk(WuBuKVFS *fs, const WuBuKVFSLruSlot *slot)
             rc = kvfs_wal_commit_batch(ctx);
         }
     }
-    free(image);
     return rc;
 }
 
@@ -1704,6 +1805,7 @@ static void kvfs_ctx_destroy(KvfsContext *ctx)
         free(ctx->index);
     }
     free(ctx->batch);
+    free(ctx->io_scratch);
     free(ctx);
 }
 
@@ -1915,6 +2017,18 @@ int wubu_kvfs_read_page(WuBuKVFS *fs, uint32_t layer, uint32_t page_idx,
     return KVFS_OK;
 }
 
+/* Tiled scan over a packed, 64-byte-aligned landmark block: offers cache
+ * reuse and hoisted invariants to the vectorized distance kernels. */
+static void kvfs_scan_tile(KvfsTopK *tk, const float *q_proj, const float *tile,
+                           const uint32_t *page_ids, uint32_t count,
+                           uint32_t d, double curvature)
+{
+    for (uint32_t i = 0; i < count; i++) {
+        double dist = wubu_kvfs_poincare_dist(q_proj, tile + (size_t)i * d, d, curvature);
+        kvfs_topk_insert(tk, page_ids[i], dist);
+    }
+}
+
 int wubu_kvfs_retrieve_topk_pages(const WuBuKVFS *fs, uint32_t layer,
                                   const float *query_k, uint32_t top_k,
                                   uint32_t *out_page_indices, float *out_dists)
@@ -1929,8 +2043,14 @@ int wubu_kvfs_retrieve_topk_pages(const WuBuKVFS *fs, uint32_t layer,
     uint32_t D = fs->cfg.d_model;
     if (!kvfs_finite_f32(query_k, D)) return KVFS_EFINITE;
 
-    float *q_proj = (float *)malloc((size_t)D * sizeof(float));
-    if (!q_proj) return KVFS_EIO;
+    _Alignas(64) float q_stack[KVFS_QUERY_STACK_FLOATS];
+    float *q_proj = q_stack;
+    bool q_heap = false;
+    if (D > (uint32_t)KVFS_QUERY_STACK_FLOATS) {
+        q_proj = (float *)kvfs_aligned_alloc((size_t)D * sizeof(float), 64u);
+        if (!q_proj) return KVFS_EIO;
+        q_heap = true;
+    }
     memcpy(q_proj, query_k, (size_t)D * sizeof(float));
     kvfs_project_ball(q_proj, D, fs->cfg.curvature, fs->cfg.max_norm2_ratio, NULL);
 
@@ -1938,8 +2058,11 @@ int wubu_kvfs_retrieve_topk_pages(const WuBuKVFS *fs, uint32_t layer,
     float *dists = out_dists;
     float *dists_alloc = NULL;
     if (!dists) {
-        dists_alloc = (float *)malloc((size_t)k * sizeof(float));
-        if (!dists_alloc) { free(q_proj); return KVFS_EIO; }
+        dists_alloc = (float *)kvfs_aligned_alloc((size_t)k * sizeof(float), 64u);
+        if (!dists_alloc) {
+            if (q_heap) free(q_proj);
+            return KVFS_EIO;
+        }
         dists = dists_alloc;
     }
 
@@ -1963,12 +2086,36 @@ int wubu_kvfs_retrieve_topk_pages(const WuBuKVFS *fs, uint32_t layer,
         }
     }
     if (!used_index) {
+        uint32_t tile_ids[KVFS_TILE_PAGES];
+        float *tile = NULL;
+        uint64_t tile_bytes64 = (uint64_t)D * (uint64_t)KVFS_TILE_PAGES * sizeof(float);
+        if (tile_bytes64 > 0u && tile_bytes64 <= (uint64_t)SIZE_MAX) {
+            tile = (float *)kvfs_aligned_alloc((size_t)tile_bytes64, 64u);
+        }
+        uint32_t tile_n = 0u;
         for (uint32_t p = 0; p < npages; p++) {
             if (!fs->meta[layer] || p >= fs->meta_cap[layer]) continue;
             const WuBuKVFSPageMeta *pm = &fs->meta[layer][p];
             if (!pm->landmark_k) continue;
-            double d = wubu_kvfs_poincare_dist(q_proj, pm->landmark_k, D, fs->cfg.curvature);
-            kvfs_topk_insert(&tk, p, d);
+            if (!tile) {
+                double d = wubu_kvfs_poincare_dist(q_proj, pm->landmark_k, D,
+                                                   fs->cfg.curvature);
+                kvfs_topk_insert(&tk, p, d);
+                continue;
+            }
+            memcpy(tile + (size_t)tile_n * D, pm->landmark_k, (size_t)D * sizeof(float));
+            tile_ids[tile_n] = p;
+            tile_n++;
+            if (tile_n == KVFS_TILE_PAGES) {
+                kvfs_scan_tile(&tk, q_proj, tile, tile_ids, tile_n, D, fs->cfg.curvature);
+                tile_n = 0u;
+            }
+        }
+        if (tile) {
+            if (tile_n > 0u) {
+                kvfs_scan_tile(&tk, q_proj, tile, tile_ids, tile_n, D, fs->cfg.curvature);
+            }
+            free(tile);
         }
     }
 
@@ -1981,7 +2128,7 @@ int wubu_kvfs_retrieve_topk_pages(const WuBuKVFS *fs, uint32_t layer,
     }
 
     if (dists_alloc) free(dists_alloc);
-    free(q_proj);
+    if (q_heap) free(q_proj);
     return (int)tk.found;
 }
 
@@ -2034,14 +2181,54 @@ static double kvfs_clamp_decay(double d, double fallback)
     return d;
 }
 
-/* Gated delta-rule error correction on head state S[rank x dh] */
-void wubu_delta_error_correct_head(float *S, const float *k, const float *v,
-                                   size_t rank, size_t dh, double alpha, double beta)
+/* Saturating double->float conversion: keeps every stored state component
+ * finite even when a rank-1 error-correction step exceeds the f32 range. */
+static float kvfs_to_f32_sat(double v)
 {
-    if (!S || !k || !v || rank == 0u || dh == 0u) return;
-    double a = isfinite(alpha) ? ((alpha < 0.0) ? 0.0 : (alpha > 1.0 ? 1.0 : alpha)) : 0.0;
-    double b = isfinite(beta) ? ((beta < 0.0) ? 0.0 : (beta > 1.0 ? 1.0 : beta)) : 0.0;
-    for (size_t j = 0; j < dh; j++) {
+    if (!isfinite(v)) return 0.0f;
+    if (v > (double)FLT_MAX) return FLT_MAX;
+    if (v < -(double)FLT_MAX) return -FLT_MAX;
+    return (float)v;
+}
+
+#if defined(__x86_64__) || defined(__i386__)
+static inline float kvfs_sanitize_f(float v)
+{
+    return isfinite(v) ? v : 0.0f;
+}
+
+/* Vector operand sanitizers: NaN and +/-Inf are flushed to zero exactly like
+ * the scalar kvfs_sanitize() oracle so SIMD and scalar stay bit-consistent. */
+__attribute__((target("avx2,fma")))
+static __m256 kvfs_sanitize_v256(__m256 x)
+{
+    const __m256 zero = _mm256_setzero_ps();
+    const __m256 ord_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+    const __m256 max_f = _mm256_set1_ps(FLT_MAX);
+    __m256 ok = _mm256_and_ps(_mm256_cmp_ps(x, x, _CMP_ORD_Q),
+                              _mm256_cmp_ps(_mm256_and_ps(x, ord_mask), max_f, _CMP_LE_OQ));
+    return _mm256_blendv_ps(zero, x, ok);
+}
+
+__attribute__((target("avx512f,avx2,fma")))
+static __m512 kvfs_sanitize_v512(__m512 x)
+{
+    const __m512 zero = _mm512_setzero_ps();
+    const __m512 max_f = _mm512_set1_ps(FLT_MAX);
+    __mmask16 ord = _mm512_cmp_ps_mask(x, x, _CMP_ORD_Q);
+    __m512 abs_x = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(x),
+                                                        _mm512_set1_epi32(0x7FFFFFFF)));
+    __mmask16 le = _mm512_cmp_ps_mask(abs_x, max_f, _CMP_LE_OQ);
+    return _mm512_mask_blend_ps((__mmask16)(ord & le), zero, x);
+}
+#endif
+
+/* Scalar oracle for delta-rule error correction over columns [j0, j1). */
+static void kvfs_delta_correct_cols(float *S, const float *k, const float *v,
+                                    size_t rank, size_t dh, size_t j0, size_t j1,
+                                    double a, double b)
+{
+    for (size_t j = j0; j < j1; j++) {
         double pred = 0.0;
         for (size_t r = 0; r < rank; r++) {
             pred += kvfs_sanitize((double)S[r * dh + j]) * kvfs_sanitize((double)k[r]);
@@ -2050,9 +2237,82 @@ void wubu_delta_error_correct_head(float *S, const float *k, const float *v,
         for (size_t r = 0; r < rank; r++) {
             double val = a * kvfs_sanitize((double)S[r * dh + j]) +
                          b * err * kvfs_sanitize((double)k[r]);
-            S[r * dh + j] = (float)(isfinite(val) ? val : 0.0);
+            S[r * dh + j] = kvfs_to_f32_sat(val);
         }
     }
+}
+
+#if defined(__x86_64__) || defined(__i386__)
+__attribute__((target("avx2,fma")))
+static void kvfs_delta_correct_avx2(float *S, const float *k, const float *v,
+                                    size_t rank, size_t dh, double a, double b)
+{
+    const __m256 va = _mm256_set1_ps((float)a);
+    const __m256 vb = _mm256_set1_ps((float)b);
+    size_t j = 0u;
+    for (; j + 8u <= dh; j += 8u) {
+        __m256 pred = _mm256_setzero_ps();
+        for (size_t r = 0; r < rank; r++) {
+            __m256 sv = kvfs_sanitize_v256(_mm256_loadu_ps(S + r * dh + j));
+            __m256 kr = _mm256_set1_ps(kvfs_sanitize_f(k[r]));
+            pred = _mm256_fmadd_ps(sv, kr, pred);
+        }
+        __m256 err = _mm256_sub_ps(kvfs_sanitize_v256(_mm256_loadu_ps(v + j)), pred);
+        for (size_t r = 0; r < rank; r++) {
+            __m256 sv = kvfs_sanitize_v256(_mm256_loadu_ps(S + r * dh + j));
+            __m256 kr = _mm256_set1_ps(kvfs_sanitize_f(k[r]));
+            __m256 val = _mm256_fmadd_ps(vb, _mm256_mul_ps(err, kr), _mm256_mul_ps(va, sv));
+            _mm256_storeu_ps(S + r * dh + j, kvfs_sanitize_v256(val));
+        }
+    }
+    kvfs_delta_correct_cols(S, k, v, rank, dh, j, dh, a, b);
+}
+
+__attribute__((target("avx512f,avx2,fma")))
+static void kvfs_delta_correct_avx512(float *S, const float *k, const float *v,
+                                      size_t rank, size_t dh, double a, double b)
+{
+    const __m512 va = _mm512_set1_ps((float)a);
+    const __m512 vb = _mm512_set1_ps((float)b);
+    size_t j = 0u;
+    for (; j + 16u <= dh; j += 16u) {
+        __m512 pred = _mm512_setzero_ps();
+        for (size_t r = 0; r < rank; r++) {
+            __m512 sv = kvfs_sanitize_v512(_mm512_loadu_ps(S + r * dh + j));
+            __m512 kr = _mm512_set1_ps(kvfs_sanitize_f(k[r]));
+            pred = _mm512_fmadd_ps(sv, kr, pred);
+        }
+        __m512 err = _mm512_sub_ps(kvfs_sanitize_v512(_mm512_loadu_ps(v + j)), pred);
+        for (size_t r = 0; r < rank; r++) {
+            __m512 sv = kvfs_sanitize_v512(_mm512_loadu_ps(S + r * dh + j));
+            __m512 kr = _mm512_set1_ps(kvfs_sanitize_f(k[r]));
+            __m512 val = _mm512_fmadd_ps(vb, _mm512_mul_ps(err, kr), _mm512_mul_ps(va, sv));
+            _mm512_storeu_ps(S + r * dh + j, kvfs_sanitize_v512(val));
+        }
+    }
+    kvfs_delta_correct_cols(S, k, v, rank, dh, j, dh, a, b);
+}
+#endif
+
+/* Gated delta-rule error correction on head state S[rank x dh] */
+void wubu_delta_error_correct_head(float *S, const float *k, const float *v,
+                                   size_t rank, size_t dh, double alpha, double beta)
+{
+    if (!S || !k || !v || rank == 0u || dh == 0u) return;
+    double a = isfinite(alpha) ? ((alpha < 0.0) ? 0.0 : (alpha > 1.0 ? 1.0 : alpha)) : 0.0;
+    double b = isfinite(beta) ? ((beta < 0.0) ? 0.0 : (beta > 1.0 ? 1.0 : beta)) : 0.0;
+#if defined(__x86_64__) || defined(__i386__)
+    int isa = kvfs_cpu_isa_level();
+    if (isa >= 2 && dh >= 16u) {
+        kvfs_delta_correct_avx512(S, k, v, rank, dh, a, b);
+        return;
+    }
+    if (isa >= 1 && dh >= 8u) {
+        kvfs_delta_correct_avx2(S, k, v, rank, dh, a, b);
+        return;
+    }
+#endif
+    kvfs_delta_correct_cols(S, k, v, rank, dh, 0u, dh, a, b);
 }
 
 /* State EMA momentum buffer for long memory */
@@ -2064,7 +2324,7 @@ void wubu_state_ema_update(float *ema_state, const float *cur_state, size_t n, d
     for (size_t i = 0; i < n; i++) {
         double val = g * kvfs_sanitize((double)ema_state[i]) +
                      om * kvfs_sanitize((double)cur_state[i]);
-        ema_state[i] = (float)(isfinite(val) ? val : 0.0);
+        ema_state[i] = kvfs_to_f32_sat(val);
     }
 }
 
@@ -2084,6 +2344,65 @@ double wubu_adaptive_curv_floor_from_state(double c_min_base, double state_norm2
     return val;
 }
 
+#if defined(__x86_64__) || defined(__i386__)
+__attribute__((target("avx2,fma")))
+static double kvfs_scaled_sumsq_avx2(const float *v, size_t n, double amax)
+{
+    const __m256 va = _mm256_set1_ps((float)amax);
+    __m256d acc_lo = _mm256_setzero_pd();
+    __m256d acc_hi = _mm256_setzero_pd();
+    size_t i = 0u;
+    for (; i + 8u <= n; i += 8u) {
+        __m256 u = _mm256_div_ps(kvfs_sanitize_v256(_mm256_loadu_ps(v + i)), va);
+        __m256d u0 = _mm256_cvtps_pd(_mm256_castps256_ps128(u));
+        __m256d u1 = _mm256_cvtps_pd(_mm256_extractf128_ps(u, 1));
+        acc_lo = _mm256_fmadd_pd(u0, u0, acc_lo);
+        acc_hi = _mm256_fmadd_pd(u1, u1, acc_hi);
+    }
+    double s = kvfs_hsum_pd(_mm256_add_pd(acc_lo, acc_hi));
+    for (; i < n; i++) {
+        double u = (double)v[i] / amax;
+        s += u * u;
+    }
+    return s;
+}
+
+__attribute__((target("avx512f,avx2,fma")))
+static double kvfs_scaled_sumsq_avx512(const float *v, size_t n, double amax)
+{
+    const __m256 va = _mm256_set1_ps((float)amax);
+    __m512d acc = _mm512_setzero_pd();
+    size_t i = 0u;
+    for (; i + 8u <= n; i += 8u) {
+        __m256 u = _mm256_div_ps(kvfs_sanitize_v256(_mm256_loadu_ps(v + i)), va);
+        __m512d u0 = _mm512_cvtps_pd(u);
+        acc = _mm512_fmadd_pd(u0, u0, acc);
+    }
+    double s = _mm512_reduce_add_pd(acc);
+    for (; i < n; i++) {
+        double u = (double)v[i] / amax;
+        s += u * u;
+    }
+    return s;
+}
+#endif
+
+static double kvfs_scaled_sumsq(const float *v, size_t n, double amax)
+{
+    if (!v || n == 0u || !(amax > 0.0)) return 0.0;
+#if defined(__x86_64__) || defined(__i386__)
+    int isa = kvfs_cpu_isa_level();
+    if (isa >= 2 && n >= 8u) return kvfs_scaled_sumsq_avx512(v, n, amax);
+    if (isa >= 1 && n >= 8u) return kvfs_scaled_sumsq_avx2(v, n, amax);
+#endif
+    double s = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        double u = (double)v[i] / amax;
+        s += u * u;
+    }
+    return s;
+}
+
 /* Hyperbolic state renormalization pass inside B_c^n. Overflow safe:
  * never divides inf by inf and always clamps the interior norm <= 0.999. */
 double wubu_hyp_state_renorm(float *state, size_t n, double c, double max_bn2)
@@ -2101,11 +2420,7 @@ double wubu_hyp_state_renorm(float *state, size_t n, double c, double max_bn2)
     }
     if (amax == 0.0) return 0.0;
 
-    double scaled_sq = 0.0;
-    for (size_t i = 0; i < n; i++) {
-        double u = (double)state[i] / amax;
-        scaled_sq += u * u;
-    }
+    double scaled_sq = kvfs_scaled_sumsq(state, n, amax);
     if (!isfinite(scaled_sq) || scaled_sq <= 0.0) {
         for (size_t i = 0; i < n; i++) state[i] = 0.0f;
         return 0.0;
@@ -2131,6 +2446,78 @@ double wubu_hyp_state_renorm(float *state, size_t n, double c, double max_bn2)
     return bn2;
 }
 
+/* Scalar oracle tail for the three-timescale decay update. */
+static void kvfs_three_timescale_tail(float *s_fast, float *s_med, float *s_slow,
+                                      const float *input, size_t from, size_t n,
+                                      double df, double dm, double ds)
+{
+    for (size_t i = from; i < n; i++) {
+        double x = kvfs_sanitize((double)input[i]);
+        double f = df * kvfs_sanitize((double)s_fast[i]) + (1.0 - df) * x;
+        double m = dm * kvfs_sanitize((double)s_med[i])  + (1.0 - dm) * x;
+        double s = ds * kvfs_sanitize((double)s_slow[i]) + (1.0 - ds) * x;
+        s_fast[i] = kvfs_to_f32_sat(f);
+        s_med[i]  = kvfs_to_f32_sat(m);
+        s_slow[i] = kvfs_to_f32_sat(s);
+    }
+}
+
+#if defined(__x86_64__) || defined(__i386__)
+__attribute__((target("avx2,fma")))
+static void kvfs_three_timescale_avx2(float *s_fast, float *s_med, float *s_slow,
+                                      const float *input, size_t n,
+                                      double df, double dm, double ds)
+{
+    const __m256 vdf = _mm256_set1_ps((float)df);
+    const __m256 vdm = _mm256_set1_ps((float)dm);
+    const __m256 vds = _mm256_set1_ps((float)ds);
+    const __m256 vomf = _mm256_set1_ps((float)(1.0 - df));
+    const __m256 vomm = _mm256_set1_ps((float)(1.0 - dm));
+    const __m256 voms = _mm256_set1_ps((float)(1.0 - ds));
+    size_t i = 0u;
+    for (; i + 8u <= n; i += 8u) {
+        __m256 x = kvfs_sanitize_v256(_mm256_loadu_ps(input + i));
+        __m256 f = _mm256_fmadd_ps(vdf, kvfs_sanitize_v256(_mm256_loadu_ps(s_fast + i)),
+                                   _mm256_mul_ps(vomf, x));
+        __m256 m = _mm256_fmadd_ps(vdm, kvfs_sanitize_v256(_mm256_loadu_ps(s_med + i)),
+                                   _mm256_mul_ps(vomm, x));
+        __m256 s = _mm256_fmadd_ps(vds, kvfs_sanitize_v256(_mm256_loadu_ps(s_slow + i)),
+                                   _mm256_mul_ps(voms, x));
+        _mm256_storeu_ps(s_fast + i, kvfs_sanitize_v256(f));
+        _mm256_storeu_ps(s_med + i, kvfs_sanitize_v256(m));
+        _mm256_storeu_ps(s_slow + i, kvfs_sanitize_v256(s));
+    }
+    kvfs_three_timescale_tail(s_fast, s_med, s_slow, input, i, n, df, dm, ds);
+}
+
+__attribute__((target("avx512f,avx2,fma")))
+static void kvfs_three_timescale_avx512(float *s_fast, float *s_med, float *s_slow,
+                                        const float *input, size_t n,
+                                        double df, double dm, double ds)
+{
+    const __m512 vdf = _mm512_set1_ps((float)df);
+    const __m512 vdm = _mm512_set1_ps((float)dm);
+    const __m512 vds = _mm512_set1_ps((float)ds);
+    const __m512 vomf = _mm512_set1_ps((float)(1.0 - df));
+    const __m512 vomm = _mm512_set1_ps((float)(1.0 - dm));
+    const __m512 voms = _mm512_set1_ps((float)(1.0 - ds));
+    size_t i = 0u;
+    for (; i + 16u <= n; i += 16u) {
+        __m512 x = kvfs_sanitize_v512(_mm512_loadu_ps(input + i));
+        __m512 f = _mm512_fmadd_ps(vdf, kvfs_sanitize_v512(_mm512_loadu_ps(s_fast + i)),
+                                   _mm512_mul_ps(vomf, x));
+        __m512 m = _mm512_fmadd_ps(vdm, kvfs_sanitize_v512(_mm512_loadu_ps(s_med + i)),
+                                   _mm512_mul_ps(vomm, x));
+        __m512 s = _mm512_fmadd_ps(vds, kvfs_sanitize_v512(_mm512_loadu_ps(s_slow + i)),
+                                   _mm512_mul_ps(voms, x));
+        _mm512_storeu_ps(s_fast + i, kvfs_sanitize_v512(f));
+        _mm512_storeu_ps(s_med + i, kvfs_sanitize_v512(m));
+        _mm512_storeu_ps(s_slow + i, kvfs_sanitize_v512(s));
+    }
+    kvfs_three_timescale_tail(s_fast, s_med, s_slow, input, i, n, df, dm, ds);
+}
+#endif
+
 /* Three-timescale exponential decay state (fast / medium / slow) */
 void wubu_three_timescale_state_update(float *s_fast, float *s_med, float *s_slow,
                                        const float *input, size_t n,
@@ -2140,15 +2527,18 @@ void wubu_three_timescale_state_update(float *s_fast, float *s_med, float *s_slo
     double df = kvfs_clamp_decay(decay_fast, 0.5);
     double dm = kvfs_clamp_decay(decay_med, 0.9);
     double ds = kvfs_clamp_decay(decay_slow, 0.99);
-    for (size_t i = 0; i < n; i++) {
-        double x = kvfs_sanitize((double)input[i]);
-        double f = df * kvfs_sanitize((double)s_fast[i]) + (1.0 - df) * x;
-        double m = dm * kvfs_sanitize((double)s_med[i])  + (1.0 - dm) * x;
-        double s = ds * kvfs_sanitize((double)s_slow[i]) + (1.0 - ds) * x;
-        s_fast[i] = (float)(isfinite(f) ? f : 0.0);
-        s_med[i]  = (float)(isfinite(m) ? m : 0.0);
-        s_slow[i] = (float)(isfinite(s) ? s : 0.0);
+#if defined(__x86_64__) || defined(__i386__)
+    int isa = kvfs_cpu_isa_level();
+    if (isa >= 2 && n >= 16u) {
+        kvfs_three_timescale_avx512(s_fast, s_med, s_slow, input, n, df, dm, ds);
+        return;
     }
+    if (isa >= 1 && n >= 8u) {
+        kvfs_three_timescale_avx2(s_fast, s_med, s_slow, input, n, df, dm, ds);
+        return;
+    }
+#endif
+    kvfs_three_timescale_tail(s_fast, s_med, s_slow, input, 0u, n, df, dm, ds);
 }
 
 /* ---------------- Unified Episodic Memory Controller ---------------- */
@@ -2220,11 +2610,11 @@ int wubu_episodic_controller_init(WuBuEpisodicController *ctl, size_t n,
     if (!isfinite(ctl->epsilon) || !(ctl->epsilon > 0.0)) ctl->epsilon = DBL_EPSILON;
     ctl->curvature_floor = c + ctl->epsilon;
 
-    ctl->s_fast = (float *)calloc(n, sizeof(float));
-    ctl->s_med = (float *)calloc(n, sizeof(float));
-    ctl->s_slow = (float *)calloc(n, sizeof(float));
-    ctl->s_consolidated = (float *)calloc(n, sizeof(float));
-    ctl->scratch = (float *)calloc(n, sizeof(float));
+    ctl->s_fast = (float *)kvfs_aligned_calloc(n, sizeof(float), 64u);
+    ctl->s_med = (float *)kvfs_aligned_calloc(n, sizeof(float), 64u);
+    ctl->s_slow = (float *)kvfs_aligned_calloc(n, sizeof(float), 64u);
+    ctl->s_consolidated = (float *)kvfs_aligned_calloc(n, sizeof(float), 64u);
+    ctl->scratch = (float *)kvfs_aligned_calloc(n, sizeof(float), 64u);
     if (!ctl->s_fast || !ctl->s_med || !ctl->s_slow ||
         !ctl->s_consolidated || !ctl->scratch) {
         free(ctl->s_fast); free(ctl->s_med); free(ctl->s_slow);
@@ -3088,6 +3478,186 @@ static int kvfs_selftest_episodic(uint64_t *rng, uint32_t iters)
     return fail ? -1 : 0;
 }
 
+static bool kvfs_oracle_close(double got, double want, double rel_tol, double abs_tol)
+{
+    if (!isfinite(got) || !isfinite(want)) return false;
+    return fabs(got - want) <= abs_tol + rel_tol * fabs(want);
+}
+
+/* Independent brute-force scalar oracle for the four episodic primitives,
+ * swept over multiple seeds, widths and tolerance assertions. */
+static int kvfs_selftest_episodic_oracle(uint64_t *rng, uint32_t iters)
+{
+    (void)rng;
+    static const size_t widths[8] = { 1u, 3u, 7u, 8u, 15u, 16u, 33u, 64u };
+    uint32_t rounds = (iters < 8u) ? 8u : iters;
+    if (rounds > 32u) rounds = 32u;
+
+    int fail = 0;
+    for (uint64_t seed = 1u; seed <= 6u && !fail; seed++) {
+        uint64_t local = seed * 0x9E3779B97F4A7C15ull + 0x1234567ull;
+        for (size_t wi = 0; wi < 8u && !fail; wi++) {
+            size_t n = widths[wi];
+            double df = 0.30 + 0.05 * (double)(seed % 3u);
+            double dm = 0.72 + 0.04 * (double)(seed % 2u);
+            double ds = 0.94 + 0.01 * (double)(seed % 4u);
+            float x[64], sf[64], sm[64], ss[64];
+            for (size_t i = 0; i < n; i++) {
+                x[i]  = (float)(kvfs_rng_unit(&local) * 2.0 - 1.0);
+                sf[i] = (float)(kvfs_rng_unit(&local) * 2.0 - 1.0);
+                sm[i] = (float)(kvfs_rng_unit(&local) * 2.0 - 1.0);
+                ss[i] = (float)(kvfs_rng_unit(&local) * 2.0 - 1.0);
+            }
+            float sf2[64], sm2[64], ss2[64];
+            for (size_t i = 0; i < n; i++) { sf2[i] = sf[i]; sm2[i] = sm[i]; ss2[i] = ss[i]; }
+            wubu_three_timescale_state_update(sf2, sm2, ss2, x, n, df, dm, ds);
+            for (size_t i = 0; i < n && !fail; i++) {
+                double want_f = df * (double)sf[i] + (1.0 - df) * (double)x[i];
+                double want_m = dm * (double)sm[i] + (1.0 - dm) * (double)x[i];
+                double want_s = ds * (double)ss[i] + (1.0 - ds) * (double)x[i];
+                if (!kvfs_oracle_close((double)sf2[i], want_f, 1e-4, 1e-5)) fail = 1;
+                if (!kvfs_oracle_close((double)sm2[i], want_m, 1e-4, 1e-5)) fail = 1;
+                if (!kvfs_oracle_close((double)ss2[i], want_s, 1e-4, 1e-5)) fail = 1;
+            }
+            if (fail) break;
+
+            /* Hyperbolic renormalization against overflow-safe brute force. */
+            float st[64];
+            double orig[64];
+            double c = 0.1 + 0.2 * (double)(seed % 3u);
+            double lim = 0.8;
+            for (size_t i = 0; i < n; i++) {
+                st[i] = (float)((kvfs_rng_unit(&local) * 2.0 - 1.0) * 4.0);
+                orig[i] = (double)st[i];
+            }
+            double sum2 = 0.0;
+            for (size_t i = 0; i < n; i++) sum2 += orig[i] * orig[i];
+            double bn2_in = c * sum2;
+            double want_bn = (bn2_in > lim) ? lim : bn2_in;
+            double scale = (bn2_in > lim) ? sqrt(lim / bn2_in) : 1.0;
+            double got_bn = wubu_hyp_state_renorm(st, n, c, lim);
+            if (!isfinite(got_bn) || got_bn > lim + 1e-6 ||
+                !kvfs_oracle_close(got_bn, want_bn, 1e-4, 1e-5)) fail = 1;
+            for (size_t i = 0; i < n && !fail; i++) {
+                double want = orig[i] * scale;
+                if (fabs((double)st[i] - want) > 1e-5 + 1e-4 * fabs(want)) fail = 1;
+            }
+            if (fail) break;
+
+            /* Delta-rule error correction against brute-force column math. */
+            size_t rank = 4u;
+            float S[4u * 64u], kk[4u], vv[64];
+            double Sref[4u * 64u];
+            for (size_t r = 0; r < rank; r++) {
+                kk[r] = (float)(kvfs_rng_unit(&local) * 2.0 - 1.0);
+            }
+            for (size_t j = 0; j < n; j++) {
+                vv[j] = (float)(kvfs_rng_unit(&local) * 2.0 - 1.0);
+            }
+            for (size_t r = 0; r < rank; r++) {
+                for (size_t j = 0; j < n; j++) {
+                    double val = kvfs_rng_unit(&local) * 2.0 - 1.0;
+                    S[r * n + j] = (float)val;
+                    Sref[r * n + j] = val;
+                }
+            }
+            double alpha = 0.5 + 0.1 * (double)(seed % 3u);
+            double beta = 0.25 + 0.05 * (double)(seed % 4u);
+            for (size_t j = 0; j < n; j++) {
+                double pred = 0.0;
+                for (size_t r = 0; r < rank; r++) pred += Sref[r * n + j] * (double)kk[r];
+                double err = (double)vv[j] - pred;
+                for (size_t r = 0; r < rank; r++) {
+                    Sref[r * n + j] = alpha * Sref[r * n + j] + beta * err * (double)kk[r];
+                }
+            }
+            wubu_delta_error_correct_head(S, kk, vv, rank, n, alpha, beta);
+            for (size_t idx = 0; idx < rank * n && !fail; idx++) {
+                if (!kvfs_oracle_close((double)S[idx], Sref[idx], 1e-4, 1e-5)) fail = 1;
+            }
+            if (fail) break;
+
+            /* Adaptive curvature floor against the closed-form reference. */
+            for (uint32_t rep = 0; rep < rounds && !fail; rep++) {
+                double base = 0.01 + 0.05 * (double)(rep % 7u);
+                double sn = 0.05 * (double)(rep + 1u);
+                double tgt = 0.5;
+                double gain = 0.5 + 0.25 * (double)(rep % 5u);
+                double excess = (sn > tgt) ? (sn - tgt) : 0.0;
+                double want = base * (1.0 + gain * excess);
+                double got = wubu_adaptive_curv_floor_from_state(base, sn, tgt, gain);
+                if (!kvfs_oracle_close(got, want, 1e-12, 0.0)) fail = 1;
+            }
+        }
+    }
+    return fail ? -1 : 0;
+}
+
+/* Deterministic malformed-input corpus across all four episodic primitives. */
+static int kvfs_selftest_episodic_fuzz(uint64_t *rng, uint32_t iters)
+{
+    (void)iters;
+    static const float corpus[] = {
+        0.0f, -0.0f, 1.0f, -1.0f, 1e-30f, -1e-30f, 1e30f, -1e30f,
+        FLT_MAX, -FLT_MAX, FLT_MIN, -FLT_MIN, NAN, INFINITY, -INFINITY
+    };
+    static const size_t dims[] = {
+        0u, 1u, 2u, 3u, 7u, 8u, 9u, 15u, 16u, 17u, 31u, 32u, 33u, 64u, 65u, 127u
+    };
+    static const double scalars[] = {
+        0.0, 1e-9, 0.25, 0.5, 0.9999, 1.0, 2.0, -1.0, NAN, INFINITY, -INFINITY
+    };
+    const size_t n_corpus = sizeof(corpus) / sizeof(corpus[0]);
+    const size_t n_dims = sizeof(dims) / sizeof(dims[0]);
+    const size_t n_scalars = sizeof(scalars) / sizeof(scalars[0]);
+
+    int fail = 0;
+    uint64_t local = 0xD1B54A32D192ED03ull;
+    if (rng && *rng) local = *rng;
+    for (size_t di = 0; di < n_dims && !fail; di++) {
+        size_t n = dims[di];
+        float x[128], sf[128], sm[128], ss[128], st[128];
+        float kk[8], vv[128];
+        float S[8u * 128u];
+        for (size_t i = 0; i < n; i++) {
+            x[i] = corpus[(i + (size_t)kvfs_rng_next(&local)) % n_corpus];
+            sf[i] = corpus[(i * 3u + (size_t)kvfs_rng_next(&local)) % n_corpus];
+            sm[i] = corpus[(i * 5u + (size_t)kvfs_rng_next(&local)) % n_corpus];
+            ss[i] = corpus[(i * 7u + (size_t)kvfs_rng_next(&local)) % n_corpus];
+            st[i] = corpus[(i * 11u + (size_t)kvfs_rng_next(&local)) % n_corpus];
+            vv[i] = corpus[(i * 13u + (size_t)kvfs_rng_next(&local)) % n_corpus];
+        }
+        for (size_t r = 0; r < 8u; r++) kk[r] = corpus[r % n_corpus];
+        for (size_t r = 0; r < 8u; r++) {
+            for (size_t j = 0; j < n; j++) {
+                S[r * n + j] = corpus[(r + j) % n_corpus];
+            }
+        }
+
+        for (size_t si = 0; si < n_scalars && !fail; si++) {
+            double s0 = scalars[si];
+            double s1 = scalars[(si + 3u) % n_scalars];
+            double s2 = scalars[(si + 5u) % n_scalars];
+            wubu_three_timescale_state_update(sf, sm, ss, x, n, s0, s1, s2);
+            for (size_t i = 0; i < n; i++) {
+                if (!isfinite(sf[i]) || !isfinite(sm[i]) || !isfinite(ss[i])) { fail = 1; break; }
+            }
+            double bn2 = wubu_hyp_state_renorm(st, n, s0, s1);
+            if (!isfinite(bn2) || bn2 < 0.0 || bn2 > 0.999) fail = 1;
+            for (size_t i = 0; i < n && !fail; i++) {
+                if (!isfinite(st[i])) fail = 1;
+            }
+            wubu_delta_error_correct_head(S, kk, vv, 8u, n, s0, s1);
+            for (size_t idx = 0; idx < 8u * n && !fail; idx++) {
+                if (!isfinite(S[idx])) fail = 1;
+            }
+            double cf = wubu_adaptive_curv_floor_from_state(s0, s1, s2, s0);
+            if (!isfinite(cf) || !(cf > 0.0)) fail = 1;
+        }
+    }
+    return fail ? -1 : 0;
+}
+
 static int kvfs_selftest_run(uint64_t seed, uint32_t iterations)
 {
     uint64_t rng = seed ? seed : 0x9E3779B97F4A7C15ull;
@@ -3110,6 +3680,8 @@ static int kvfs_selftest_run(uint64_t seed, uint32_t iterations)
     if (kvfs_selftest_crash(&rng, iters) != 0) return -1;
     if (kvfs_selftest_fuzz(&rng, iters) != 0) return -1;
     if (kvfs_selftest_episodic(&rng, iters) != 0) return -1;
+    if (kvfs_selftest_episodic_oracle(&rng, iters) != 0) return -1;
+    if (kvfs_selftest_episodic_fuzz(&rng, iters) != 0) return -1;
     return 0;
 }
 
@@ -3118,7 +3690,7 @@ int wubu_kvfs_selftest(uint64_t seed, uint32_t iterations)
     int rc = kvfs_selftest_run(seed, iterations);
     if (rc == 0) {
         printf("[WuBu KVFS self-test] boundary=12 poincare=oracle retrieval=index "
-               "crash=journal fuzz=deterministic episodic=controller PASS\n");
+               "crash=journal fuzz=deterministic episodic=controller+oracle+fuzz PASS\n");
     } else {
         fprintf(stderr, "[WuBu KVFS self-test] FAILED (rc=%d)\n", rc);
     }
