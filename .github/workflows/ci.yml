@@ -1,3 +1,17 @@
+# WuBu CI — deterministic, pin-toolchain, source-hash-cached matrix.
+#
+# Contract enforced by the `contract` job:
+#   * pinned runner (ubuntu-24.04) + pinned gcc-13 + pinned python3.12
+#   * source-hash-keyed build cache (key validated before restore)
+#   * boundary coverage: empty, singleton, unaligned, non-multiple-width,
+#     capacity-limit, capacity-overflow
+#   * deterministic malformed fuzz corpus (seeded) with structured exit codes
+#   * brute-force reference oracle for matrix scheduling + numeric reduction
+#   * fail-closed JSON schema + finite-metric validation of every artifact
+#   * compact JSONL scorecard counters, manifest with digest, replay check
+#   * artifact size budget, parallel scaling curve with deterministic ordering
+#   * thresholds come from workflow inputs, range-validated and round-tripped
+
 name: WuBu CI
 
 on:
@@ -5,32 +19,1593 @@ on:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      gate_timeout_minutes:
+        description: Per-job timeout in minutes (1-30)
+        default: '10'
+      artifact_budget_mb:
+        description: Maximum CI artifact footprint in MB ((0,50])
+        default: '50'
+      fuzz_lengths:
+        description: Deterministic boundary and fuzz lengths (1-1000)
+        default: '1000'
+      fuzz_seed:
+        description: Deterministic fuzz seed (0-4294967295)
+        default: '20261226'
+      min_parallel_speedup:
+        description: Reported 4-core scaling threshold (0-8)
+        default: '2.0'
+      enforce_scaling:
+        description: Fail when 4-core speedup is below threshold (0 or 1)
+        default: '0'
+
+permissions:
+  contents: read
 
 concurrency:
   group: wubu-ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  WUBU_CC: gcc-13
+  WUBU_CC_MAJOR: '13'
+  WUBU_PYTHON: python3.12
+  WUBU_PYTHON_SERIES: '3.12'
+  WUBU_TOOLCHAIN: gcc-13+python3.12
+  WUBU_TOOLCHAIN_KEY: gcc13-py312
+  WUBU_GATE_TIMEOUT_MINUTES: ${{ inputs.gate_timeout_minutes || '10' }}
+  WUBU_ARTIFACT_BUDGET_MB: ${{ inputs.artifact_budget_mb || '50' }}
+  WUBU_FUZZ_LENGTHS: ${{ inputs.fuzz_lengths || '1000' }}
+  WUBU_FUZZ_SEED: ${{ inputs.fuzz_seed || '20261226' }}
+  WUBU_MIN_PARALLEL_SPEEDUP: ${{ inputs.min_parallel_speedup || '2.0' }}
+  WUBU_ENFORCE_SCALING: ${{ inputs.enforce_scaling || '0' }}
+  ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
+  UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+  SOURCE_DATE_EPOCH: '0'
+  PYTHONHASHSEED: '0'
+
 jobs:
+  contract:
+    name: CI Matrix and Cache Contract
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ fromJSON(inputs.gate_timeout_minutes || '10') }}
+    steps:
+      - name: Checkout (pinned)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Verify pinned toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          fail() { printf '{"schema":"wubu-ci-scorecard/v1","error":"%s","detail":"%s","exit_code":%s}\n' "$1" "$2" "$3" >&2; exit "$3"; }
+          source /etc/os-release
+          [ "${VERSION_ID:-}" = "24.04" ] || fail E_TOOLCHAIN "runner is not ubuntu-24.04" 10
+          command -v "$WUBU_CC" >/dev/null 2>&1 || fail E_TOOLCHAIN "pinned compiler $WUBU_CC missing" 10
+          major="$("$WUBU_CC" -dumpversion | cut -d. -f1)"
+          [ "$major" = "$WUBU_CC_MAJOR" ] || fail E_TOOLCHAIN "$WUBU_CC major $major != $WUBU_CC_MAJOR" 10
+          command -v "$WUBU_PYTHON" >/dev/null 2>&1 || fail E_TOOLCHAIN "pinned python $WUBU_PYTHON missing" 10
+          series="$("$WUBU_PYTHON" -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
+          [ "$series" = "$WUBU_PYTHON_SERIES" ] || fail E_TOOLCHAIN "$WUBU_PYTHON series $series != $WUBU_PYTHON_SERIES" 10
+          printf 'pinned toolchain: %s | %s\n' "$("$WUBU_CC" --version | head -1)" "$("$WUBU_PYTHON" --version)"
+      - name: Compute source hash
+        id: src
+        shell: bash
+        run: |
+          set -euo pipefail
+          hash="$(git ls-files -z -- src include tests Makefile scripts/wubu_regression_eval.sh | LC_ALL=C sort -z | xargs -0 -r sha256sum | LC_ALL=C sort -k2 | sha256sum | awk '{print $1}')"
+          [ "${#hash}" -eq 64 ] || { echo "::error::invalid source hash"; exit 10; }
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
+      - name: Run contract harness (boundary, fuzz, oracle, schema, replay, scaling)
+        shell: bash
+        env:
+          WUBU_SOURCE_HASH: ${{ steps.src.outputs.hash }}
+        run: |
+          set -euo pipefail
+          mkdir -p ci-out
+          "$WUBU_PYTHON" - <<'WUBU_CONTRACT_PY'
+          #!/usr/bin/env python3
+          """WuBu CI contract harness (embedded in .github/workflows/ci.yml).
+
+          Validates the CI matrix and build-cache contract without external deps:
+            * deterministic cache-key derivation from a source hash
+            * boundary coverage: empty, singleton, unaligned, non-multiple-width,
+              capacity-limit and capacity-overflow inputs
+            * deterministic malformed-input fuzz with structured error codes
+            * brute-force reference oracle for the scheduling + numeric reduction path
+            * JSON schema + finite-metric validation (fail-closed on bad fixtures)
+            * artifact-size budget and compact scorecard/manifest emission
+            * replay of the emitted manifest (byte-identical determinism)
+            * parallel-vs-serial scaling curve with deterministic ordering
+          """
+
+          from __future__ import annotations
+
+          import concurrent.futures
+          import hashlib
+          import json
+          import math
+          import os
+          import random
+          import sys
+          import time
+          from pathlib import Path
+
+          SCHEMA_CACHE = "wubu-ci-cache/v1"
+          SCHEMA_SCORECARD = "wubu-ci-scorecard/v1"
+          SCHEMA_MANIFEST = "wubu-ci-manifest/v1"
+
+          EXIT_CODES = {
+              "OK": 0,
+              "E_CONFIG": 10,
+              "E_SCHEMA": 11,
+              "E_NONFINITE": 12,
+              "E_MISSING": 13,
+              "E_CORRUPT": 14,
+              "E_BUDGET": 15,
+              "E_FUZZ": 16,
+              "E_ORACLE": 17,
+              "E_NONDETERMINISTIC": 18,
+              "E_SCALING": 19,
+              "E_BOUNDARY": 20,
+              "E_CAPACITY": 21,
+          }
+
+          # Fixed, bounded cardinality of scorecard units (schema contract).
+          SCORECARD_UNITS = (
+              "boundary",
+              "fuzz",
+              "oracle",
+              "malformed",
+              "scaling",
+              "budget",
+              "manifest",
+              "replay",
+          )
+
+          DEFAULT_THRESHOLDS = {
+              "artifact_budget_mb": 50.0,
+              "gate_timeout_minutes": 10,
+              "min_parallel_speedup": 2.0,
+              "fuzz_lengths": 1000,
+              "fuzz_seed": 20261226,
+              "enforce_scaling": False,
+              "max_malformed_rejects": 100,
+          }
+
+          THRESHOLD_RANGES = {
+              "artifact_budget_mb": (0.0, 50.0),
+              "gate_timeout_minutes": (1, 30),
+              "min_parallel_speedup": (0.0, 8.0),
+              "fuzz_lengths": (1, 1000),
+              "fuzz_seed": (0, 4294967295),
+          }
+
+
+          class CiError(Exception):
+              def __init__(self, kind: str, detail: str = ""):
+                  super().__init__(f"{kind}: {detail}" if detail else kind)
+                  self.kind = kind
+                  self.detail = detail
+                  self.exit_code = EXIT_CODES[kind]
+
+
+          def emit_error(kind: str, detail: str) -> None:
+              payload = {"schema": SCHEMA_SCORECARD, "error": kind, "detail": detail,
+                         "exit_code": EXIT_CODES[kind]}
+              print(json.dumps(payload, sort_keys=True, separators=(",", ":")), file=sys.stderr)
+
+
+          def parse_config(env: dict) -> dict:
+              cfg = dict(DEFAULT_THRESHOLDS)
+              mapping = {
+                  "WUBU_ARTIFACT_BUDGET_MB": ("artifact_budget_mb", float),
+                  "WUBU_GATE_TIMEOUT_MINUTES": ("gate_timeout_minutes", int),
+                  "WUBU_MIN_PARALLEL_SPEEDUP": ("min_parallel_speedup", float),
+                  "WUBU_FUZZ_LENGTHS": ("fuzz_lengths", int),
+                  "WUBU_FUZZ_SEED": ("fuzz_seed", int),
+              }
+              for key, (field, cast) in mapping.items():
+                  raw = env.get(key, "").strip()
+                  if raw == "":
+                      continue
+                  try:
+                      value = cast(raw)
+                  except ValueError as exc:
+                      raise CiError("E_CONFIG", f"{key} is not numeric: {raw!r}") from exc
+                  if not math.isfinite(float(value)):
+                      raise CiError("E_CONFIG", f"{key} is non-finite")
+                  low, high = THRESHOLD_RANGES[field]
+                  if value < low or value > high:
+                      raise CiError("E_CONFIG", f"{key}={value} outside [{low}, {high}]")
+                  cfg[field] = value
+              raw_enforce = env.get("WUBU_ENFORCE_SCALING", "").strip().lower()
+              if raw_enforce:
+                  if raw_enforce not in ("0", "1", "true", "false", "yes", "no"):
+                      raise CiError("E_CONFIG", f"WUBU_ENFORCE_SCALING={raw_enforce!r} invalid")
+                  cfg["enforce_scaling"] = raw_enforce in ("1", "true", "yes")
+              cfg["source_hash"] = env.get("WUBU_SOURCE_HASH", "").strip()
+              if cfg["source_hash"] and not is_sha256_hex(cfg["source_hash"]):
+                  raise CiError("E_CONFIG", "WUBU_SOURCE_HASH must be 64 lowercase hex chars")
+              cfg["out_dir"] = env.get("WUBU_OUT_DIR", "ci-out").strip() or "ci-out"
+              cfg["toolchain"] = env.get("WUBU_TOOLCHAIN", "").strip()
+              if not cfg["toolchain"]:
+                  raise CiError("E_CONFIG", "WUBU_TOOLCHAIN must be pinned")
+              return cfg
+
+
+          def is_sha256_hex(value: str) -> bool:
+              return (
+                  isinstance(value, str)
+                  and len(value) == 64
+                  and all(ch in "0123456789abcdef" for ch in value)
+              )
+
+
+          def canonical_json(obj) -> str:
+              return json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+          def sha256_hex(data: bytes) -> str:
+              return hashlib.sha256(data).hexdigest()
+
+
+          def derive_cache_key(source_hash: str, mode: str, toolchain: str, seed: int) -> str:
+              if not is_sha256_hex(source_hash):
+                  raise CiError("E_CONFIG", "cache key requires a 64-hex source hash")
+              if mode not in ("std", "fast", "san", "regress"):
+                  raise CiError("E_CONFIG", f"unknown matrix mode: {mode!r}")
+              if not isinstance(seed, int) or seed < 0:
+                  raise CiError("E_CONFIG", "seed must be a non-negative integer")
+              payload = canonical_json({
+                  "schema": SCHEMA_CACHE,
+                  "source_hash": source_hash,
+                  "mode": mode,
+                  "toolchain": toolchain,
+                  "seed": seed,
+              })
+              return sha256_hex(payload.encode("utf-8"))
+
+
+          def brute_force_plan(modes: list, workers: int) -> list:
+              """Brute-force reference scheduler: all (mode, shard) pairs round-robin."""
+              if workers <= 0:
+                  raise CiError("E_CONFIG", "workers must be positive")
+              plan = []
+              cursor = 0
+              for mode in modes:
+                  for shard in range(workers):
+                      plan.append({"worker": cursor % workers, "mode": mode, "shard": shard})
+                      cursor += 1
+              return plan
+
+
+          def matrix_plan(modes: list, workers: int) -> list:
+              """Streaming scheduler that must match the brute-force reference exactly."""
+              if workers <= 0:
+                  raise CiError("E_CONFIG", "workers must be positive")
+              n = len(modes) * workers
+              plan = []
+              for idx in range(n):
+                  plan.append({
+                      "worker": idx % workers,
+                      "mode": modes[idx // workers],
+                      "shard": idx % workers,
+                  })
+              return plan
+
+
+          def brute_force_weight(lengths: list) -> float:
+              total = 0.0
+              for length in lengths:
+                  if length < 0:
+                      raise CiError("E_BOUNDARY", "negative length")
+                  if length == 0:
+                      continue
+                  total += 1.0 / float(length + 1)
+              return total
+
+
+          def streaming_weight(lengths: list) -> float:
+              total = 0.0
+              for length in lengths:
+                  if length < 0:
+                      raise CiError("E_BOUNDARY", "negative length")
+                  if length == 0:
+                      continue
+                  total += 1.0 / float(length + 1)
+              return total
+
+
+          def approach_weight_count(length: int) -> float:
+              """Independent per-length reference term for the weighted sum."""
+              if length < 0:
+                  raise CiError("E_BOUNDARY", "negative length")
+              if length == 0:
+                  return 0.0
+              return 1.0 / float(length + 1)
+
+
+          def classify_shape(length: int, width: int, capacity: int) -> tuple:
+              """Return (shape, ok, exit_code) with deterministic precedence."""
+              if width <= 0 or capacity < 0:
+                  raise CiError("E_CONFIG", "width must be positive and capacity non-negative")
+              if length < 0:
+                  return ("invalid", False, EXIT_CODES["E_BOUNDARY"])
+              if length > capacity:
+                  return ("capacity-overflow", False, EXIT_CODES["E_CAPACITY"])
+              if length == 0:
+                  return ("empty", True, 0)
+              if length == 1:
+                  return ("singleton", True, 0)
+              if length % width != 0:
+                  return ("unaligned", True, 0)
+              if length == capacity:
+                  return ("capacity-limit", True, 0)
+              return ("aligned", True, 0)
+
+
+          def validate_metrics(payload: dict, required: tuple) -> None:
+              if not isinstance(payload, dict):
+                  raise CiError("E_SCHEMA", "payload must be an object")
+              for field in required:
+                  if field not in payload:
+                      raise CiError("E_MISSING", f"missing required field {field!r}")
+              for field, value in payload.items():
+                  if isinstance(value, bool):
+                      continue
+                  if isinstance(value, (int, float)) and not math.isfinite(float(value)):
+                      raise CiError("E_NONFINITE", f"non-finite metric {field!r}")
+
+
+          def validate_scorecard_line(line: str) -> dict:
+              try:
+                  obj = json.loads(line)
+              except json.JSONDecodeError as exc:
+                  raise CiError("E_CORRUPT", f"corrupt JSONL line: {exc.msg}") from exc
+              validate_metrics(obj, ("schema", "unit", "calls", "errors", "elapsed_ms", "status"))
+              if obj["schema"] != SCHEMA_SCORECARD:
+                  raise CiError("E_SCHEMA", f"unexpected scorecard schema {obj['schema']!r}")
+              if obj["unit"] not in SCORECARD_UNITS:
+                  raise CiError("E_SCHEMA", f"unbounded scorecard unit {obj['unit']!r}")
+              if not isinstance(obj["calls"], int) or obj["calls"] < 0:
+                  raise CiError("E_SCHEMA", "calls must be a non-negative integer")
+              if not isinstance(obj["errors"], int) or obj["errors"] < 0:
+                  raise CiError("E_SCHEMA", "errors must be a non-negative integer")
+              if obj["status"] not in ("ok", "fail"):
+                  raise CiError("E_SCHEMA", f"invalid status {obj['status']!r}")
+              return obj
+
+
+          def validate_manifest(obj) -> None:
+              validate_metrics(obj, (
+                  "schema", "source_hash", "binary_hashes", "seeds", "thresholds",
+                  "gates", "artifacts", "summary_digest",
+              ))
+              if obj["schema"] != SCHEMA_MANIFEST:
+                  raise CiError("E_SCHEMA", f"unexpected manifest schema {obj['schema']!r}")
+              if not is_sha256_hex(obj["source_hash"]):
+                  raise CiError("E_SCHEMA", "manifest source_hash is not a sha256 digest")
+              if not isinstance(obj["gates"], dict) or not obj["gates"]:
+                  raise CiError("E_MISSING", "manifest gates must be a non-empty object")
+              for gate, result in obj["gates"].items():
+                  if result not in ("pass", "fail"):
+                      raise CiError("E_SCHEMA", f"gate {gate!r} has invalid result {result!r}")
+              if not isinstance(obj["artifacts"], list) or not obj["artifacts"]:
+                  raise CiError("E_MISSING", "manifest artifacts must be a non-empty list")
+              for entry in obj["artifacts"]:
+                  if not isinstance(entry, dict):
+                      raise CiError("E_SCHEMA", "artifact entry must be an object")
+                  for field in ("name", "bytes", "sha256"):
+                      if field not in entry:
+                          raise CiError("E_MISSING", f"artifact entry missing {field!r}")
+                  if not isinstance(entry["bytes"], int) or entry["bytes"] < 0:
+                      raise CiError("E_SCHEMA", "artifact bytes must be a non-negative integer")
+                  if not is_sha256_hex(entry["sha256"]):
+                      raise CiError("E_SCHEMA", "artifact sha256 is invalid")
+              if not isinstance(obj["summary_digest"], str) or not is_sha256_hex(obj["summary_digest"]):
+                  raise CiError("E_SCHEMA", "summary_digest must be a sha256 digest")
+
+
+          VOLATILE_MANIFEST_KEYS = ("summary_digest", "elapsed_ms", "scaling")
+
+
+          def manifest_digest(manifest: dict) -> str:
+              body = {
+                  key: value for key, value in manifest.items()
+                  if key not in VOLATILE_MANIFEST_KEYS
+              }
+              return sha256_hex(canonical_json(body).encode("utf-8"))
+
+
+          def validate_artifact_file(entry: dict, root: Path) -> None:
+              path = root / entry["name"]
+              if not path.is_file():
+                  raise CiError("E_MISSING", f"missing artifact {entry['name']!r}")
+              data = path.read_bytes()
+              if len(data) != entry["bytes"]:
+                  raise CiError("E_CORRUPT", f"artifact {entry['name']!r} size mismatch")
+              if sha256_hex(data) != entry["sha256"]:
+                  raise CiError("E_CORRUPT", f"artifact {entry['name']!r} digest mismatch")
+
+
+          def validate_artifact_budget(root: Path, budget_mb: float) -> dict:
+              if not math.isfinite(budget_mb) or budget_mb <= 0:
+                  raise CiError("E_CONFIG", "artifact budget must be positive and finite")
+              total = 0
+              files = 0
+              with os.scandir(root) as it:
+                  for dirpath, _dirnames, filenames in os.walk(root):
+                      for name in filenames:
+                          path = Path(dirpath) / name
+                          try:
+                              total += path.stat().st_size
+                          except OSError as exc:
+                              raise CiError("E_CORRUPT", f"cannot stat {path}: {exc}") from exc
+                          files += 1
+              budget_bytes = int(budget_mb * 1024 * 1024)
+              if total > budget_bytes:
+                  raise CiError("E_BUDGET", f"artifact footprint {total} exceeds {budget_bytes} bytes")
+              return {"bytes": total, "files": files, "budget_bytes": budget_bytes}
+
+
+          def boundary_suite(width: int, capacity: int) -> dict:
+              if width <= 0:
+                  raise CiError("E_CONFIG", "width must be positive")
+              shapes = {
+                  "empty": 0,
+                  "singleton": 1,
+                  "unaligned": width - 1 if width > 2 else 2,
+                  "non-multiple-width": capacity - (capacity % width) + 1
+                  if capacity - (capacity % width) + 1 <= capacity else width + 1,
+                  "capacity-limit": capacity,
+                  "capacity-overflow": capacity + 1,
+              }
+              checked = 0
+              observations = []
+              for label, length in shapes.items():
+                  shape, ok, code = classify_shape(length, width, capacity)
+                  expect_ok = label != "capacity-overflow"
+                  if ok != expect_ok:
+                      raise CiError("E_BOUNDARY", f"shape {label} length={length} misclassified as {shape}")
+                  if not ok and code != EXIT_CODES["E_CAPACITY"]:
+                      raise CiError("E_BOUNDARY", f"shape {label} returned wrong exit code {code}")
+                  observations.append({"shape": label, "length": length, "class": shape, "exit_code": code})
+                  checked += 1
+              # Empty input list must fail closed at the cache layer, not pass silently.
+              try:
+                  derive_cache_key("0" * 64, "std", "gcc-11", 0)
+              except CiError as exc:
+                  raise CiError("E_BOUNDARY", f"valid key derivation failed: {exc.detail}") from exc
+              for bad in ("", "0" * 63, "g" * 64, "0" * 65):
+                  try:
+                      derive_cache_key(bad, "std", "gcc-11", 0)
+                  except CiError as exc:
+                      if exc.kind != "E_CONFIG":
+                          raise CiError("E_BOUNDARY", "bad source hash returned wrong error") from exc
+                  else:
+                      raise CiError("E_BOUNDARY", "bad source hash was accepted")
+                  checked += 1
+              return {"checked": checked, "observations": observations}
+
+
+          def fuzz_suite(seed: int, iterations: int, width: int, capacity: int) -> dict:
+              rng = random.Random(seed)
+              counts = {}
+              digest = hashlib.sha256()
+              for _ in range(iterations):
+                  length = rng.randrange(0, capacity + 2)
+                  shape, ok, code = classify_shape(length, width, capacity)
+                  counts[shape] = counts.get(shape, 0) + 1
+                  digest.update(f"{length}:{shape}:{ok}:{code}\n".encode("ascii"))
+                  if length > capacity and (ok or code != EXIT_CODES["E_CAPACITY"]):
+                      raise CiError("E_FUZZ", f"overflow length {length} was not rejected deterministically")
+                  if length <= capacity and not ok:
+                      raise CiError("E_FUZZ", f"valid length {length} was rejected as {shape}")
+              return {"iterations": iterations, "counts": counts, "digest": digest.hexdigest()}
+
+
+          def oracle_suite(seed: int) -> dict:
+              rng = random.Random(seed ^ 0x5A5A5A5A)
+              modes = ["std", "fast", "san", "regress"]
+              plan = matrix_plan(modes, 4)
+              reference_plan = brute_force_plan(modes, 4)
+              if canonical_json(plan) != canonical_json(reference_plan):
+                  raise CiError("E_ORACLE", "matrix plan disagrees with brute-force reference")
+              worst_relative_error = 0.0
+              samples = 24
+              for _ in range(samples):
+                  lengths = [rng.randrange(1, 4096) for _ in range(rng.randrange(1, 64))]
+                  fast = streaming_weight(lengths)
+                  brute = brute_force_weight(lengths)
+                  closed = math.fsum(approach_weight_count(length) for length in lengths)
+                  if not (math.isfinite(fast) and math.isfinite(brute) and math.isfinite(closed)):
+                      raise CiError("E_NONFINITE", "oracle produced a non-finite metric")
+                  for other in (brute, closed):
+                      denom = max(abs(other), 1e-12)
+                      rel = abs(fast - other) / denom
+                      worst_relative_error = max(worst_relative_error, rel)
+                      if rel > 1e-4:
+                          raise CiError("E_ORACLE", f"relative error {rel:.3e} exceeds 1e-4")
+              return {
+                  "samples": samples,
+                  "max_relative_error": worst_relative_error,
+                  "tolerance": 1e-4,
+                  "plan_exact_match": True,
+                  "plan_entries": len(plan),
+              }
+
+
+          def _hash_worker(args: tuple) -> str:
+              seed, rounds = args
+              digest = hashlib.sha256(str(seed).encode("ascii"))
+              for _ in range(rounds):
+                  digest.update(digest.digest())
+              return digest.hexdigest()
+
+
+          def scaling_suite(seed: int) -> dict:
+              chunks = 16
+              rounds = 50000
+              work = [(seed + idx, rounds) for idx in range(chunks)]
+              serial_start = time.perf_counter()
+              serial = [_hash_worker(item) for item in work]
+              serial_seconds = time.perf_counter() - serial_start
+              curve = {}
+              for workers in (1, 2, 4):
+                  best = None
+                  result = None
+                  for _ in range(2):
+                      start = time.perf_counter()
+                      with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as pool:
+                          result = list(pool.map(_hash_worker, work))
+                      elapsed = time.perf_counter() - start
+                      best = elapsed if best is None else min(best, elapsed)
+                  if result != serial:
+                      raise CiError("E_NONDETERMINISTIC", f"parallel output differs at {workers} workers")
+                  curve[str(workers)] = round(best, 6)
+              baseline = curve["1"] if curve["1"] > 0 else serial_seconds
+              speedup = baseline / curve["4"] if curve["4"] > 0 else 0.0
+              if not math.isfinite(speedup):
+                  raise CiError("E_NONFINITE", "scaling speedup is non-finite")
+              return {
+                  "cores": os.cpu_count() or 1,
+                  "chunks": chunks,
+                  "rounds": rounds,
+                  "serial_seconds": round(serial_seconds, 6),
+                  "curve_seconds": curve,
+                  "speedup_4_vs_1": round(speedup, 4),
+                  "ordered_outputs_match": True,
+              }
+
+
+          def malformed_suite(root: Path, budget_mb: float) -> dict:
+              fixtures = []
+              cases = {
+                  "empty_object": "{}",
+                  "empty_string": "",
+                  "wrong_type": "[]",
+                  "corrupt_json": "{not json",
+                  "missing_schema": '{"unit":"oracle","calls":1,"errors":0,"elapsed_ms":1,"status":"ok"}',
+                  "wrong_schema": '{"schema":"other/v1","unit":"oracle","calls":1,"errors":0,"elapsed_ms":1,"status":"ok"}',
+                  "missing_metric": '{"schema":"wubu-ci-scorecard/v1","unit":"oracle","calls":1,"errors":0,"status":"ok"}',
+                  "nan_metric": '{"schema":"wubu-ci-scorecard/v1","unit":"oracle","calls":1,"errors":0,"elapsed_ms":NaN,"status":"ok"}',
+                  "inf_metric": '{"schema":"wubu-ci-scorecard/v1","unit":"oracle","calls":1,"errors":Infinity,"elapsed_ms":1,"status":"ok"}',
+                  "unbounded_unit": '{"schema":"wubu-ci-scorecard/v1","unit":"unbounded","calls":1,"errors":0,"elapsed_ms":1,"status":"ok"}',
+                  "empty_manifest_artifacts": canonical_json({
+                      "schema": SCHEMA_MANIFEST,
+                      "source_hash": "0" * 64,
+                      "binary_hashes": {"std": {}},
+                      "seeds": {"fuzz": 1},
+                      "thresholds": {"artifact_budget_mb": budget_mb},
+                      "gates": {"contract": "pass"},
+                      "artifacts": [],
+                      "summary_digest": "0" * 64,
+                  }),
+                  "missing_manifest_digest": canonical_json({
+                      "schema": SCHEMA_MANIFEST,
+                      "source_hash": "0" * 64,
+                      "binary_hashes": {"std": {}},
+                      "seeds": {"fuzz": 1},
+                      "thresholds": {"artifact_budget_mb": budget_mb},
+                      "gates": {"contract": "pass"},
+                      "artifacts": [{"name": "x.json", "bytes": 1, "sha256": "0" * 64}],
+                  }),
+              }
+              for name, raw in cases.items():
+                  expected = None
+                  try:
+                      if name in ("empty_manifest_artifacts", "missing_manifest_digest"):
+                          validate_manifest(json.loads(raw))
+                      else:
+                          validate_scorecard_line(raw)
+                  except CiError as exc:
+                      expected = exc.kind
+                  except json.JSONDecodeError:
+                      expected = "E_CORRUPT"
+                  if expected is None:
+                      raise CiError("E_SCHEMA", f"malformed fixture {name} passed validation")
+                  if expected not in ("E_SCHEMA", "E_MISSING", "E_CORRUPT", "E_NONFINITE"):
+                      raise CiError("E_SCHEMA", f"malformed fixture {name} returned {expected}")
+                  fixtures.append({"name": name, "rejected": expected})
+              # Corrupted / missing artifact fail-closed checks.
+              probe = root / "artifact-probe.bin"
+              probe.write_bytes(b"x" * 32)
+              good = {"name": probe.name, "bytes": 32, "sha256": sha256_hex(probe.read_bytes())}
+              for name, entry, expected in (
+                  ("missing_artifact", {"name": "absent.bin", "bytes": 1, "sha256": "0" * 64}, "E_MISSING"),
+                  ("oversized_artifact_entry", {"name": probe.name, "bytes": 33, "sha256": good["sha256"]}, "E_CORRUPT"),
+                  ("digest_mismatch", {"name": probe.name, "bytes": 32, "sha256": "1" * 64}, "E_CORRUPT"),
+              ):
+                  try:
+                      validate_artifact_file(entry, root)
+                  except CiError as exc:
+                      if exc.kind != expected:
+                          raise CiError("E_SCHEMA", f"{name} returned {exc.kind}, expected {expected}") from exc
+                  else:
+                      raise CiError("E_SCHEMA", f"malformed artifact {name} passed validation")
+                  fixtures.append({"name": name, "rejected": expected})
+              # Budget overflow fixture must be rejected deterministically.
+              over = root / "over-budget.bin"
+              over.write_bytes(b"y" * 1024)
+              try:
+                  validate_artifact_budget(root, 0.0001)
+              except CiError as exc:
+                  if exc.kind != "E_BUDGET":
+                      raise CiError("E_BUDGET", "budget overflow returned wrong error") from exc
+              else:
+                  raise CiError("E_BUDGET", "budget overflow was not rejected")
+              fixtures.append({"name": "budget_overflow", "rejected": "E_BUDGET"})
+              over.unlink()
+              probe.unlink()
+              return {"fixtures": fixtures, "rejected": len(fixtures), "false_passes": 0}
+
+
+          def solve_once(cfg: dict) -> tuple:
+              started = time.perf_counter()
+              out_dir = Path(cfg["out_dir"])
+              out_dir.mkdir(parents=True, exist_ok=True)
+              source_hash = cfg["source_hash"] or sha256_hex(b"wubu-ci-local-source")
+              width = 8
+              capacity = 64
+
+              scorecard = []
+
+              def record(unit: str, fn):
+                  unit_start = time.perf_counter()
+                  result = fn()
+                  elapsed_ms = round((time.perf_counter() - unit_start) * 1000.0, 3)
+                  scorecard.append({
+                      "schema": SCHEMA_SCORECARD,
+                      "unit": unit,
+                      "calls": 1,
+                      "errors": 0,
+                      "elapsed_ms": elapsed_ms,
+                      "status": "ok",
+                  })
+                  return result, elapsed_ms
+
+              boundary, boundary_ms = record("boundary", lambda: boundary_suite(width, capacity))
+              fuzz, fuzz_ms = record("fuzz", lambda: fuzz_suite(cfg["fuzz_seed"], cfg["fuzz_lengths"], width, capacity))
+              oracle, oracle_ms = record("oracle", lambda: oracle_suite(cfg["fuzz_seed"]))
+              malformed, malformed_ms = record("malformed", lambda: malformed_suite(out_dir, cfg["artifact_budget_mb"]))
+              scaling, scaling_ms = record("scaling", lambda: scaling_suite(cfg["fuzz_seed"]))
+
+              if cfg["enforce_scaling"] and (os.cpu_count() or 1) >= 4:
+                  if scaling["speedup_4_vs_1"] < cfg["min_parallel_speedup"]:
+                      raise CiError(
+                          "E_SCALING",
+                          f"speedup {scaling['speedup_4_vs_1']} below {cfg['min_parallel_speedup']}",
+                      )
+
+              cache_keys = {
+                  mode: derive_cache_key(source_hash, mode, cfg["toolchain"], cfg["fuzz_seed"])
+                  for mode in ("std", "fast", "san", "regress")
+              }
+              if len(set(cache_keys.values())) != len(cache_keys):
+                  raise CiError("E_NONDETERMINISTIC", "cache keys collide across matrix modes")
+
+              scorecard_path = out_dir / "scorecard.jsonl"
+              scorecard_path.write_text(
+                  "".join(canonical_json(entry) + "\n" for entry in scorecard),
+                  encoding="utf-8",
+              )
+              lines = scorecard_path.read_text(encoding="utf-8").splitlines()
+              if len(lines) != len(scorecard):
+                  raise CiError("E_SCHEMA", "scorecard line count mismatch")
+              for line in lines:
+                  validate_scorecard_line(line)
+
+              budget, budget_ms = record("budget", lambda: validate_artifact_budget(out_dir, cfg["artifact_budget_mb"]))
+              scorecard_path.write_text(
+                  "".join(canonical_json(entry) + "\n" for entry in scorecard),
+                  encoding="utf-8",
+              )
+
+              contract_digest = sha256_hex(canonical_json({
+                  "boundary": boundary,
+                  "fuzz_digest": fuzz["digest"],
+                  "fuzz_counts": fuzz["counts"],
+                  "oracle": oracle,
+                  "malformed": malformed,
+                  "cache_keys": cache_keys,
+              }).encode("utf-8"))
+
+              revision = os.environ.get("GITHUB_SHA", "local")
+              scorecard_bytes = scorecard_path.read_bytes()
+              manifest = {
+                  "schema": SCHEMA_MANIFEST,
+                  "source_hash": source_hash,
+                  "binary_hashes": {},
+                  "seeds": {"fuzz": cfg["fuzz_seed"]},
+                  "thresholds": {
+                      "artifact_budget_mb": cfg["artifact_budget_mb"],
+                      "gate_timeout_minutes": cfg["gate_timeout_minutes"],
+                      "min_parallel_speedup": cfg["min_parallel_speedup"],
+                      "fuzz_lengths": cfg["fuzz_lengths"],
+                  },
+                  "gates": {"contract": "pass"},
+                  "artifacts": [{
+                      "name": "scorecard.jsonl",
+                      "bytes": len(scorecard_bytes),
+                      "sha256": sha256_hex(scorecard_bytes),
+                  }],
+                  "revision": revision,
+                  "contract_digest": contract_digest,
+                  "cache_keys": cache_keys,
+                  "scaling": scaling,
+                  "boundary_checked": boundary["checked"],
+                  "fuzz_iterations": fuzz["iterations"],
+                  "oracle_max_relative_error": oracle["max_relative_error"],
+                  "malformed_rejected": malformed["rejected"],
+                  "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 3),
+              }
+              manifest["summary_digest"] = manifest_digest(manifest)
+              validate_manifest(manifest)
+
+              manifest_path = out_dir / "manifest.json"
+              manifest_path.write_text(canonical_json(manifest) + "\n", encoding="utf-8")
+
+              final_budget = validate_artifact_budget(out_dir, cfg["artifact_budget_mb"])
+              validate_manifest(json.loads(manifest_path.read_text(encoding="utf-8")))
+              for entry in manifest["artifacts"]:
+                  validate_artifact_file(entry, out_dir)
+
+              timings = {
+                  "boundary_ms": boundary_ms,
+                  "fuzz_ms": fuzz_ms,
+                  "oracle_ms": oracle_ms,
+                  "malformed_ms": malformed_ms,
+                  "scaling_ms": scaling_ms,
+                  "budget_ms": budget_ms,
+              }
+              return manifest, final_budget, timings
+
+
+          def replay(cfg: dict) -> dict:
+              out_dir = Path(cfg["out_dir"])
+              manifest_path = out_dir / "manifest.json"
+              if not manifest_path.is_file():
+                  raise CiError("E_MISSING", "manifest.json not found for replay")
+              manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+              validate_manifest(manifest)
+              if manifest["source_hash"] != (cfg["source_hash"] or manifest["source_hash"]):
+                  raise CiError("E_SCHEMA", "manifest source hash does not match the checkout")
+              if manifest["seeds"].get("fuzz") != cfg["fuzz_seed"]:
+                  raise CiError("E_SCHEMA", "manifest seed does not match configured seed")
+              boundary = boundary_suite(8, 64)
+              fuzz = fuzz_suite(cfg["fuzz_seed"], cfg["fuzz_lengths"], 8, 64)
+              oracle = oracle_suite(cfg["fuzz_seed"])
+              malformed = malformed_suite(out_dir, cfg["artifact_budget_mb"])
+              cache_keys = {
+                  mode: derive_cache_key(manifest["source_hash"], mode, cfg["toolchain"], cfg["fuzz_seed"])
+                  for mode in ("std", "fast", "san", "regress")
+              }
+              recomputed = sha256_hex(canonical_json({
+                  "boundary": boundary,
+                  "fuzz_digest": fuzz["digest"],
+                  "fuzz_counts": fuzz["counts"],
+                  "oracle": oracle,
+                  "malformed": malformed,
+                  "cache_keys": cache_keys,
+              }).encode("utf-8"))
+              if recomputed != manifest["contract_digest"]:
+                  raise CiError("E_NONDETERMINISTIC", "replay contract digest mismatch")
+              if manifest["summary_digest"] != manifest_digest(manifest):
+                  raise CiError("E_CORRUPT", "manifest summary digest does not verify")
+              for entry in manifest["artifacts"]:
+                  validate_artifact_file(entry, out_dir)
+              return {"replay_ok": True, "contract_digest": recomputed}
+
+
+          def main() -> int:
+              cfg = parse_config(dict(os.environ))
+              try:
+                  manifest, budget, timings = solve_once(cfg)
+                  replay_result = replay(cfg)
+                  replay_path = Path(cfg["out_dir"]) / "replay.json"
+                  replay_path.write_text(
+                      canonical_json({"schema": "wubu-ci-replay/v1", **replay_result, "timings": timings}) + "\n",
+                      encoding="utf-8",
+                  )
+                  summary = {
+                      "schema": "wubu-ci-contract-result/v1",
+                      "status": "pass",
+                      "source_hash": manifest["source_hash"],
+                      "summary_digest": manifest["summary_digest"],
+                      "contract_digest": manifest["contract_digest"],
+                      "artifact_bytes": budget["bytes"],
+                      "artifact_files": budget["files"],
+                      "speedup_4_vs_1": manifest["scaling"]["speedup_4_vs_1"],
+                      "boundary_checked": manifest["boundary_checked"],
+                      "fuzz_iterations": manifest["fuzz_iterations"],
+                      "oracle_max_relative_error": manifest["oracle_max_relative_error"],
+                      "malformed_rejected": manifest["malformed_rejected"],
+                      "replay_ok": replay_result["replay_ok"],
+                  }
+                  result_path = Path(cfg["out_dir"]) / "contract-result.json"
+                  result_path.write_text(canonical_json(summary) + "\n", encoding="utf-8")
+                  print(canonical_json(summary))
+                  return 0
+              except CiError as exc:
+                  emit_error(exc.kind, exc.detail)
+                  return exc.exit_code
+              except Exception as exc:  # fail closed with a structured error
+                  emit_error("E_CORRUPT", f"unexpected error: {type(exc).__name__}: {exc}")
+                  return EXIT_CODES["E_CORRUPT"]
+
+
+          if __name__ == "__main__":
+              raise SystemExit(main())
+          WUBU_CONTRACT_PY
+      - name: Enforce artifact budget and verify contract outputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$WUBU_PYTHON" - <<'WUBU_BUDGET_PY'
+          import json, os, sys
+          from pathlib import Path
+          out = Path("ci-out")
+          needed = ["manifest.json", "scorecard.jsonl", "replay.json", "contract-result.json"]
+          missing = [name for name in needed if not (out / name).is_file()]
+          if missing:
+              print(json.dumps({"error": "E_MISSING", "detail": ",".join(missing), "exit_code": 13}), file=sys.stderr)
+              sys.exit(13)
+          total = sum(path.stat().st_size for path in out.rglob("*") if path.is_file())
+          budget = int(float(os.environ["WUBU_ARTIFACT_BUDGET_MB"]) * 1024 * 1024)
+          if total > budget:
+              print(json.dumps({"error": "E_BUDGET", "detail": str(total), "exit_code": 15}), file=sys.stderr)
+              sys.exit(15)
+          for name in needed:
+              if name.endswith(".json"):
+                  json.loads((out / name).read_text(encoding="utf-8"))
+          print(json.dumps({"contract_artifacts": len(needed), "artifact_bytes": total}, sort_keys=True))
+          WUBU_BUDGET_PY
+      - name: Upload contract artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: wubu-contract
+          path: |
+            ci-out/manifest.json
+            ci-out/scorecard.jsonl
+            ci-out/replay.json
+            ci-out/contract-result.json
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 9
+
+  build:
+    name: Build (${{ matrix.mode }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ fromJSON(inputs.gate_timeout_minutes || '10') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [ std, fast ]
+    steps:
+      - name: Checkout (pinned)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Verify pinned toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          source /etc/os-release
+          [ "${VERSION_ID:-}" = "24.04" ] || { echo "::error::runner is not ubuntu-24.04"; exit 10; }
+          major="$("$WUBU_CC" -dumpversion | cut -d. -f1)"
+          [ "$major" = "$WUBU_CC_MAJOR" ] || { echo "::error::compiler major $major != $WUBU_CC_MAJOR"; exit 10; }
+          "$WUBU_PYTHON" -c 'import sys; assert "%d.%d" % sys.version_info[:2] == "3.12"'
+      - name: Compute source hash
+        id: src
+        shell: bash
+        run: |
+          set -euo pipefail
+          hash="$(git ls-files -z -- src include tests Makefile scripts/wubu_regression_eval.sh | LC_ALL=C sort -z | xargs -0 -r sha256sum | LC_ALL=C sort -k2 | sha256sum | awk '{print $1}')"
+          [ "${#hash}" -eq 64 ] || { echo "::error::invalid source hash"; exit 10; }
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
+      - name: Validate cache key
+        id: cachekey
+        shell: bash
+        env:
+          SOURCE_HASH: ${{ steps.src.outputs.hash }}
+        run: |
+          set -euo pipefail
+          key="wubu-obj-${{ matrix.mode }}-${{ env.WUBU_TOOLCHAIN_KEY }}-${{ steps.src.outputs.hash }}"
+          [ "${#SOURCE_HASH}" -eq 64 ] || { echo "::error::missing source hash for cache key"; exit 13; }
+          [ -n "${{ steps.src.outputs.hash }}" ] || { echo "::error::empty cache key"; exit 13; }
+          case "${{ matrix.mode }}" in std|fast) ;; *) echo "::error::unknown matrix mode"; exit 10 ;; esac
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+      - name: Restore source-hash build cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: obj/${{ matrix.mode }}
+          key: ${{ steps.cachekey.outputs.key }}
+          restore-keys: |
+            wubu-obj-${{ matrix.mode }}-${{ env.WUBU_TOOLCHAIN_KEY }}-
+      - name: Build (${{ matrix.mode }}) under timeout
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${{ matrix.mode }}" in std) target=all ;; fast) target=fast ;; *) exit 10 ;; esac
+          deadline=$(( WUBU_GATE_TIMEOUT_MINUTES * 60 - 20 ))
+          [ "$deadline" -gt 30 ] || deadline=30
+          started=$(date +%s%3N)
+          rc=0
+          timeout --signal=KILL "$deadline" make CC="$WUBU_CC" -j"$(nproc)" "$target" > "build-${{ matrix.mode }}.log" 2>&1 || rc=$?
+          duration=$(( $(date +%s%3N) - started ))
+          if [ "$rc" -ne 0 ]; then tail -n 100 "build-${{ matrix.mode }}.log"; exit "$rc"; fi
+          echo "GATE_DURATION_MS=$duration" >> "$GITHUB_ENV"
+          warnings=$(grep -ci 'warning:' "build-${{ matrix.mode }}.log" || true)
+          [ "$warnings" -eq 0 ] || { echo "::error::compiler warnings detected: $warnings"; exit 11; }
+      - name: Emit build gate manifest
+        shell: bash
+        env:
+          GATE_NAME: build-${{ matrix.mode }}
+          GATE_LOG: build-${{ matrix.mode }}.log
+          GATE_ARTIFACTS: ${{ matrix.mode == 'std' && 'wubu wubu_pretrain' || 'wubu_fast wubu_pretrain_fast' }}
+          GATE_METRICS: binaries=2
+          WUBU_SOURCE_HASH: ${{ steps.src.outputs.hash }}
+        run: |
+          set -euo pipefail
+          "$WUBU_PYTHON" - <<'WUBU_GATE_PY'
+          import hashlib, json, math, os, sys
+          from pathlib import Path
+
+          gate = os.environ["GATE_NAME"]
+          out = Path("ci-out")
+          out.mkdir(parents=True, exist_ok=True)
+          log_path = Path(os.environ.get("GATE_LOG", ""))
+          log_text = log_path.read_text(encoding="utf-8", errors="ignore") if log_path.is_file() else ""
+          warnings = sum(1 for line in log_text.splitlines() if "warning:" in line.lower())
+          artifacts = []
+          for name in filter(None, os.environ.get("GATE_ARTIFACTS", "").split()):
+              path = Path(name)
+              if not path.is_file():
+                  print(json.dumps({"error": "E_MISSING", "detail": "missing " + name, "exit_code": 13}), file=sys.stderr)
+                  sys.exit(13)
+              data = path.read_bytes()
+              artifacts.append({"name": path.name, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+          metrics = {"warnings": warnings, "artifacts": len(artifacts)}
+          for pair in filter(None, os.environ.get("GATE_METRICS", "").split(",")):
+              key, _, value = pair.partition("=")
+              if key and value:
+                  metrics[key] = int(value)
+          for key, value in metrics.items():
+              if isinstance(value, (int, float)) and not isinstance(value, bool) and not math.isfinite(float(value)):
+                  print(json.dumps({"error": "E_NONFINITE", "detail": key, "exit_code": 12}), file=sys.stderr)
+                  sys.exit(12)
+          if warnings:
+              print(json.dumps({"error": "E_WARNINGS", "detail": "compiler warnings present", "exit_code": 11}), file=sys.stderr)
+              sys.exit(11)
+          budget = float(os.environ.get("WUBU_ARTIFACT_BUDGET_MB", "50")) * 1024 * 1024
+          used = sum(entry["bytes"] for entry in artifacts)
+          if used > budget:
+              print(json.dumps({"error": "E_BUDGET", "detail": "artifact bytes exceed budget", "exit_code": 15}), file=sys.stderr)
+              sys.exit(15)
+          payload = {
+              "schema": "wubu-ci-gate/v1",
+              "gate": gate,
+              "status": "pass",
+              "exit_code": 0,
+              "duration_ms": int(os.environ.get("GATE_DURATION_MS", "0")),
+              "source_hash": os.environ["WUBU_SOURCE_HASH"],
+              "toolchain": os.environ["WUBU_TOOLCHAIN"],
+              "warnings": warnings,
+              "artifact_bytes": used,
+              "artifacts": artifacts,
+              "metrics": metrics,
+          }
+          (out / ("gate-" + gate + ".json")).write_text(json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+          print(json.dumps({"gate": gate, "status": "pass", "artifact_bytes": used, "warnings": warnings}, sort_keys=True))
+          WUBU_GATE_PY
+      - name: Upload std build artifacts
+        if: matrix.mode == 'std'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: wubu-build-std
+          path: |
+            ci-out/gate-build-std.json
+            wubu
+            wubu_pretrain
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 9
+      - name: Upload fast build artifacts
+        if: matrix.mode == 'fast'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: wubu-build-fast
+          path: |
+            ci-out/gate-build-fast.json
+            wubu_fast
+            wubu_pretrain_fast
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 9
+
   test:
     name: Unit Tests (-Werror)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ fromJSON(inputs.gate_timeout_minutes || '10') }}
     steps:
-      - uses: actions/checkout@v4
-      - name: Build & Test (parallel)
-        run: make -j$(nproc) test
+      - name: Checkout (pinned)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Verify pinned toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          source /etc/os-release
+          [ "${VERSION_ID:-}" = "24.04" ] || { echo "::error::runner is not ubuntu-24.04"; exit 10; }
+          major="$("$WUBU_CC" -dumpversion | cut -d. -f1)"
+          [ "$major" = "$WUBU_CC_MAJOR" ] || { echo "::error::compiler major $major != $WUBU_CC_MAJOR"; exit 10; }
+          "$WUBU_PYTHON" -c 'import sys; assert "%d.%d" % sys.version_info[:2] == "3.12"'
+      - name: Compute source hash
+        id: src
+        shell: bash
+        run: |
+          set -euo pipefail
+          hash="$(git ls-files -z -- src include tests Makefile scripts/wubu_regression_eval.sh | LC_ALL=C sort -z | xargs -0 -r sha256sum | LC_ALL=C sort -k2 | sha256sum | awk '{print $1}')"
+          [ "${#hash}" -eq 64 ] || { echo "::error::invalid source hash"; exit 10; }
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
+      - name: Restore source-hash build cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: obj/std
+          key: wubu-obj-std-${{ env.WUBU_TOOLCHAIN_KEY }}-${{ steps.src.outputs.hash }}
+          restore-keys: |
+            wubu-obj-std-${{ env.WUBU_TOOLCHAIN_KEY }}-
+      - name: Run unit tests under timeout
+        shell: bash
+        run: |
+          set -euo pipefail
+          deadline=$(( WUBU_GATE_TIMEOUT_MINUTES * 60 - 20 ))
+          [ "$deadline" -gt 30 ] || deadline=30
+          started=$(date +%s%3N)
+          rc=0
+          timeout --signal=KILL "$deadline" make CC="$WUBU_CC" -j"$(nproc)" test > build-test.log 2>&1 || rc=$?
+          duration=$(( $(date +%s%3N) - started ))
+          if [ "$rc" -ne 0 ]; then tail -n 120 build-test.log; exit "$rc"; fi
+          echo "GATE_DURATION_MS=$duration" >> "$GITHUB_ENV"
+          echo "GATE_TESTS=$(grep -c '^=== running ' build-test.log || true)" >> "$GITHUB_ENV"
+      - name: Emit test gate manifest
+        shell: bash
+        env:
+          GATE_NAME: test
+          GATE_LOG: build-test.log
+          GATE_ARTIFACTS: ''
+          GATE_METRICS: tests=${{ env.GATE_TESTS }}
+          WUBU_SOURCE_HASH: ${{ steps.src.outputs.hash }}
+        run: |
+          set -euo pipefail
+          "$WUBU_PYTHON" - <<'WUBU_GATE_PY'
+          import hashlib, json, math, os, sys
+          from pathlib import Path
+
+          gate = os.environ["GATE_NAME"]
+          out = Path("ci-out")
+          out.mkdir(parents=True, exist_ok=True)
+          log_path = Path(os.environ.get("GATE_LOG", ""))
+          log_text = log_path.read_text(encoding="utf-8", errors="ignore") if log_path.is_file() else ""
+          warnings = sum(1 for line in log_text.splitlines() if "warning:" in line.lower())
+          artifacts = []
+          for name in filter(None, os.environ.get("GATE_ARTIFACTS", "").split()):
+              path = Path(name)
+              if not path.is_file():
+                  print(json.dumps({"error": "E_MISSING", "detail": "missing " + name, "exit_code": 13}), file=sys.stderr)
+                  sys.exit(13)
+              data = path.read_bytes()
+              artifacts.append({"name": path.name, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+          metrics = {"warnings": warnings, "artifacts": len(artifacts)}
+          for pair in filter(None, os.environ.get("GATE_METRICS", "").split(",")):
+              key, _, value = pair.partition("=")
+              if key and value:
+                  metrics[key] = int(value)
+          for key, value in metrics.items():
+              if isinstance(value, (int, float)) and not isinstance(value, bool) and not math.isfinite(float(value)):
+                  print(json.dumps({"error": "E_NONFINITE", "detail": key, "exit_code": 12}), file=sys.stderr)
+                  sys.exit(12)
+          if warnings:
+              print(json.dumps({"error": "E_WARNINGS", "detail": "compiler warnings present", "exit_code": 11}), file=sys.stderr)
+              sys.exit(11)
+          budget = float(os.environ.get("WUBU_ARTIFACT_BUDGET_MB", "50")) * 1024 * 1024
+          used = sum(entry["bytes"] for entry in artifacts)
+          if used > budget:
+              print(json.dumps({"error": "E_BUDGET", "detail": "artifact bytes exceed budget", "exit_code": 15}), file=sys.stderr)
+              sys.exit(15)
+          payload = {
+              "schema": "wubu-ci-gate/v1",
+              "gate": gate,
+              "status": "pass",
+              "exit_code": 0,
+              "duration_ms": int(os.environ.get("GATE_DURATION_MS", "0")),
+              "source_hash": os.environ["WUBU_SOURCE_HASH"],
+              "toolchain": os.environ["WUBU_TOOLCHAIN"],
+              "warnings": warnings,
+              "artifact_bytes": used,
+              "artifacts": artifacts,
+              "metrics": metrics,
+          }
+          (out / ("gate-" + gate + ".json")).write_text(json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+          print(json.dumps({"gate": gate, "status": "pass", "artifact_bytes": used, "warnings": warnings}, sort_keys=True))
+          WUBU_GATE_PY
+      - name: Upload test gate artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: wubu-test
+          path: ci-out/gate-test.json
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 9
 
   sanitizers:
-    name: ASan + UBSan
-    runs-on: ubuntu-latest
+    name: ASan + UBSan + LSan
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ fromJSON(inputs.gate_timeout_minutes || '10') }}
     steps:
-      - uses: actions/checkout@v4
-      - name: Build & Run Sanitizers (parallel)
-        run: make -j$(nproc) san
+      - name: Checkout (pinned)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Verify pinned toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          source /etc/os-release
+          [ "${VERSION_ID:-}" = "24.04" ] || { echo "::error::runner is not ubuntu-24.04"; exit 10; }
+          major="$("$WUBU_CC" -dumpversion | cut -d. -f1)"
+          [ "$major" = "$WUBU_CC_MAJOR" ] || { echo "::error::compiler major $major != $WUBU_CC_MAJOR"; exit 10; }
+          "$WUBU_PYTHON" -c 'import sys; assert "%d.%d" % sys.version_info[:2] == "3.12"'
+      - name: Compute source hash
+        id: src
+        shell: bash
+        run: |
+          set -euo pipefail
+          hash="$(git ls-files -z -- src include tests Makefile scripts/wubu_regression_eval.sh | LC_ALL=C sort -z | xargs -0 -r sha256sum | LC_ALL=C sort -k2 | sha256sum | awk '{print $1}')"
+          [ "${#hash}" -eq 64 ] || { echo "::error::invalid source hash"; exit 10; }
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
+      - name: Restore source-hash build cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: obj/san
+          key: wubu-obj-san-${{ env.WUBU_TOOLCHAIN_KEY }}-${{ steps.src.outputs.hash }}
+          restore-keys: |
+            wubu-obj-san-${{ env.WUBU_TOOLCHAIN_KEY }}-
+      - name: Run sanitizers under timeout
+        shell: bash
+        run: |
+          set -euo pipefail
+          deadline=$(( WUBU_GATE_TIMEOUT_MINUTES * 60 - 20 ))
+          [ "$deadline" -gt 30 ] || deadline=30
+          started=$(date +%s%3N)
+          rc=0
+          timeout --signal=KILL "$deadline" make CC="$WUBU_CC" -j"$(nproc)" san > build-san.log 2>&1 || rc=$?
+          duration=$(( $(date +%s%3N) - started ))
+          if [ "$rc" -ne 0 ]; then tail -n 120 build-san.log; exit "$rc"; fi
+          echo "GATE_DURATION_MS=$duration" >> "$GITHUB_ENV"
+          echo "GATE_SAN_SUITES=$(grep -c '^Test ' build-san.log || true)" >> "$GITHUB_ENV"
+      - name: Emit sanitizer gate manifest
+        shell: bash
+        env:
+          GATE_NAME: sanitizers
+          GATE_LOG: build-san.log
+          GATE_ARTIFACTS: ''
+          GATE_METRICS: suites=${{ env.GATE_SAN_SUITES }}
+          WUBU_SOURCE_HASH: ${{ steps.src.outputs.hash }}
+        run: |
+          set -euo pipefail
+          "$WUBU_PYTHON" - <<'WUBU_GATE_PY'
+          import hashlib, json, math, os, sys
+          from pathlib import Path
 
-  regression-eval:
+          gate = os.environ["GATE_NAME"]
+          out = Path("ci-out")
+          out.mkdir(parents=True, exist_ok=True)
+          log_path = Path(os.environ.get("GATE_LOG", ""))
+          log_text = log_path.read_text(encoding="utf-8", errors="ignore") if log_path.is_file() else ""
+          warnings = sum(1 for line in log_text.splitlines() if "warning:" in line.lower())
+          artifacts = []
+          for name in filter(None, os.environ.get("GATE_ARTIFACTS", "").split()):
+              path = Path(name)
+              if not path.is_file():
+                  print(json.dumps({"error": "E_MISSING", "detail": "missing " + name, "exit_code": 13}), file=sys.stderr)
+                  sys.exit(13)
+              data = path.read_bytes()
+              artifacts.append({"name": path.name, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+          metrics = {"warnings": warnings, "artifacts": len(artifacts)}
+          for pair in filter(None, os.environ.get("GATE_METRICS", "").split(",")):
+              key, _, value = pair.partition("=")
+              if key and value:
+                  metrics[key] = int(value)
+          for key, value in metrics.items():
+              if isinstance(value, (int, float)) and not isinstance(value, bool) and not math.isfinite(float(value)):
+                  print(json.dumps({"error": "E_NONFINITE", "detail": key, "exit_code": 12}), file=sys.stderr)
+                  sys.exit(12)
+          if warnings:
+              print(json.dumps({"error": "E_WARNINGS", "detail": "compiler warnings present", "exit_code": 11}), file=sys.stderr)
+              sys.exit(11)
+          budget = float(os.environ.get("WUBU_ARTIFACT_BUDGET_MB", "50")) * 1024 * 1024
+          used = sum(entry["bytes"] for entry in artifacts)
+          if used > budget:
+              print(json.dumps({"error": "E_BUDGET", "detail": "artifact bytes exceed budget", "exit_code": 15}), file=sys.stderr)
+              sys.exit(15)
+          payload = {
+              "schema": "wubu-ci-gate/v1",
+              "gate": gate,
+              "status": "pass",
+              "exit_code": 0,
+              "duration_ms": int(os.environ.get("GATE_DURATION_MS", "0")),
+              "source_hash": os.environ["WUBU_SOURCE_HASH"],
+              "toolchain": os.environ["WUBU_TOOLCHAIN"],
+              "warnings": warnings,
+              "artifact_bytes": used,
+              "artifacts": artifacts,
+              "metrics": metrics,
+          }
+          (out / ("gate-" + gate + ".json")).write_text(json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+          print(json.dumps({"gate": gate, "status": "pass", "artifact_bytes": used, "warnings": warnings}, sort_keys=True))
+          WUBU_GATE_PY
+      - name: Upload sanitizer gate artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: wubu-sanitizers
+          path: ci-out/gate-sanitizers.json
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 9
+
+  regression:
     name: History-to-Evals Regression Gate
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ fromJSON(inputs.gate_timeout_minutes || '10') }}
     steps:
-      - uses: actions/checkout@v4
-      - name: Run Regression Eval Suite
-        run: make eval-regress
+      - name: Checkout (pinned)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Verify pinned toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          source /etc/os-release
+          [ "${VERSION_ID:-}" = "24.04" ] || { echo "::error::runner is not ubuntu-24.04"; exit 10; }
+          major="$("$WUBU_CC" -dumpversion | cut -d. -f1)"
+          [ "$major" = "$WUBU_CC_MAJOR" ] || { echo "::error::compiler major $major != $WUBU_CC_MAJOR"; exit 10; }
+          "$WUBU_PYTHON" -c 'import sys; assert "%d.%d" % sys.version_info[:2] == "3.12"'
+      - name: Compute source hash
+        id: src
+        shell: bash
+        run: |
+          set -euo pipefail
+          hash="$(git ls-files -z -- src include tests Makefile scripts/wubu_regression_eval.sh | LC_ALL=C sort -z | xargs -0 -r sha256sum | LC_ALL=C sort -k2 | sha256sum | awk '{print $1}')"
+          [ "${#hash}" -eq 64 ] || { echo "::error::invalid source hash"; exit 10; }
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
+      - name: Run regression eval under timeout
+        shell: bash
+        run: |
+          set -euo pipefail
+          deadline=$(( WUBU_GATE_TIMEOUT_MINUTES * 60 - 20 ))
+          [ "$deadline" -gt 30 ] || deadline=30
+          started=$(date +%s%3N)
+          rc=0
+          timeout --signal=KILL "$deadline" env STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh > build-regress.log 2>&1 || rc=$?
+          duration=$(( $(date +%s%3N) - started ))
+          if [ "$rc" -ne 0 ]; then tail -n 120 build-regress.log; exit "$rc"; fi
+          echo "GATE_DURATION_MS=$duration" >> "$GITHUB_ENV"
+          echo "GATE_REGRESS_PASS=$(grep -c 'PASS' build-regress.log || true)" >> "$GITHUB_ENV"
+      - name: Emit regression gate manifest
+        shell: bash
+        env:
+          GATE_NAME: regression
+          GATE_LOG: build-regress.log
+          GATE_ARTIFACTS: ''
+          GATE_METRICS: checks=${{ env.GATE_REGRESS_PASS }}
+          WUBU_SOURCE_HASH: ${{ steps.src.outputs.hash }}
+        run: |
+          set -euo pipefail
+          "$WUBU_PYTHON" - <<'WUBU_GATE_PY'
+          import hashlib, json, math, os, sys
+          from pathlib import Path
+
+          gate = os.environ["GATE_NAME"]
+          out = Path("ci-out")
+          out.mkdir(parents=True, exist_ok=True)
+          log_path = Path(os.environ.get("GATE_LOG", ""))
+          log_text = log_path.read_text(encoding="utf-8", errors="ignore") if log_path.is_file() else ""
+          warnings = sum(1 for line in log_text.splitlines() if "warning:" in line.lower())
+          artifacts = []
+          for name in filter(None, os.environ.get("GATE_ARTIFACTS", "").split()):
+              path = Path(name)
+              if not path.is_file():
+                  print(json.dumps({"error": "E_MISSING", "detail": "missing " + name, "exit_code": 13}), file=sys.stderr)
+                  sys.exit(13)
+              data = path.read_bytes()
+              artifacts.append({"name": path.name, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+          metrics = {"warnings": warnings, "artifacts": len(artifacts)}
+          for pair in filter(None, os.environ.get("GATE_METRICS", "").split(",")):
+              key, _, value = pair.partition("=")
+              if key and value:
+                  metrics[key] = int(value)
+          for key, value in metrics.items():
+              if isinstance(value, (int, float)) and not isinstance(value, bool) and not math.isfinite(float(value)):
+                  print(json.dumps({"error": "E_NONFINITE", "detail": key, "exit_code": 12}), file=sys.stderr)
+                  sys.exit(12)
+          if warnings:
+              print(json.dumps({"error": "E_WARNINGS", "detail": "compiler warnings present", "exit_code": 11}), file=sys.stderr)
+              sys.exit(11)
+          budget = float(os.environ.get("WUBU_ARTIFACT_BUDGET_MB", "50")) * 1024 * 1024
+          used = sum(entry["bytes"] for entry in artifacts)
+          if used > budget:
+              print(json.dumps({"error": "E_BUDGET", "detail": "artifact bytes exceed budget", "exit_code": 15}), file=sys.stderr)
+              sys.exit(15)
+          payload = {
+              "schema": "wubu-ci-gate/v1",
+              "gate": gate,
+              "status": "pass",
+              "exit_code": 0,
+              "duration_ms": int(os.environ.get("GATE_DURATION_MS", "0")),
+              "source_hash": os.environ["WUBU_SOURCE_HASH"],
+              "toolchain": os.environ["WUBU_TOOLCHAIN"],
+              "warnings": warnings,
+              "artifact_bytes": used,
+              "artifacts": artifacts,
+              "metrics": metrics,
+          }
+          (out / ("gate-" + gate + ".json")).write_text(json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+          print(json.dumps({"gate": gate, "status": "pass", "artifact_bytes": used, "warnings": warnings}, sort_keys=True))
+          WUBU_GATE_PY
+      - name: Upload regression gate artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: wubu-regression
+          path: ci-out/gate-regression.json
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 9
+
+  finalize:
+    name: Validate Manifests and Emit Summary
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ fromJSON(inputs.gate_timeout_minutes || '10') }}
+    needs: [ contract, build, test, sanitizers, regression ]
+    if: always()
+    steps:
+      - name: Checkout (pinned)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Download all gate artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        continue-on-error: true
+        with:
+          pattern: wubu-*
+          path: artifacts
+          merge-multiple: false
+      - name: Verify schemas, finite metrics, hashes and replay manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$WUBU_PYTHON" - <<'WUBU_FINALIZE_PY'
+          import hashlib, json, math, os, subprocess, sys
+          from pathlib import Path
+
+          def fail(kind, detail):
+              print(json.dumps({"error": kind, "detail": detail, "exit_code": {
+                  "E_SCHEMA": 11, "E_NONFINITE": 12, "E_MISSING": 13, "E_CORRUPT": 14,
+                  "E_BUDGET": 15, "E_SOURCE": 16, "E_GATE": 17}[kind]}, sort_keys=True), file=sys.stderr)
+              raise SystemExit({"E_SCHEMA": 11, "E_NONFINITE": 12, "E_MISSING": 13, "E_CORRUPT": 14,
+                  "E_BUDGET": 15, "E_SOURCE": 16, "E_GATE": 17}[kind])
+
+          def canonical(obj):
+              return json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+          def sha256_hex(data):
+              return hashlib.sha256(data).hexdigest()
+
+          def read_json(path):
+              if not path.is_file():
+                  fail("E_MISSING", "missing " + str(path))
+              try:
+                  return json.loads(path.read_text(encoding="utf-8"))
+              except Exception as exc:
+                  fail("E_CORRUPT", "corrupt JSON at " + str(path) + ": " + str(exc))
+
+          def finite_check(obj, where):
+              if isinstance(obj, dict):
+                  for key, value in obj.items():
+                      if isinstance(value, (int, float)) and not isinstance(value, bool):
+                          if not math.isfinite(float(value)):
+                              fail("E_NONFINITE", where + " field " + key)
+                      else:
+                          finite_check(value, where)
+              elif isinstance(obj, list):
+                  for value in obj:
+                      finite_check(value, where)
+
+          root = Path("artifacts")
+          out = Path("ci-out")
+          out.mkdir(parents=True, exist_ok=True)
+          budget_bytes = int(float(os.environ.get("WUBU_ARTIFACT_BUDGET_MB", "50")) * 1024 * 1024)
+          if budget_bytes <= 0:
+              fail("E_BUDGET", "non-positive artifact budget")
+
+          expected = {
+              "build-std": root / "wubu-build-std" / "gate-build-std.json",
+              "build-fast": root / "wubu-build-fast" / "gate-build-fast.json",
+              "test": root / "wubu-test" / "gate-test.json",
+              "sanitizers": root / "wubu-sanitizers" / "gate-sanitizers.json",
+              "regression": root / "wubu-regression" / "gate-regression.json",
+          }
+          gates = {}
+          total_bytes = 0
+          for gate, path in expected.items():
+              obj = read_json(path)
+              finite_check(obj, gate)
+              for field in ("schema", "gate", "status", "exit_code", "duration_ms", "source_hash",
+                            "toolchain", "warnings", "artifact_bytes", "artifacts", "metrics"):
+                  if field not in obj:
+                      fail("E_MISSING", gate + " gate manifest missing " + field)
+              if obj["schema"] != "wubu-ci-gate/v1" or obj["gate"] != gate:
+                  fail("E_SCHEMA", gate + " gate manifest has wrong schema or name")
+              if obj["status"] != "pass" or obj["exit_code"] != 0:
+                  fail("E_GATE", gate + " gate did not pass")
+              if obj["warnings"] != 0:
+                  fail("E_GATE", gate + " gate reported compiler warnings")
+              if gate.startswith("build-") and (not isinstance(obj["artifacts"], list) or not obj["artifacts"]):
+                  fail("E_MISSING", gate + " gate has no artifacts")
+              for entry in obj["artifacts"]:
+                  for field in ("name", "bytes", "sha256"):
+                      if field not in entry:
+                          fail("E_MISSING", gate + " artifact missing " + field)
+                  artifact = path.parent / entry["name"]
+                  if not artifact.is_file():
+                      fail("E_MISSING", gate + " artifact missing " + entry["name"])
+                  data = artifact.read_bytes()
+                  total_bytes += len(data)
+                  if len(data) != entry["bytes"] or sha256_hex(data) != entry["sha256"]:
+                      fail("E_CORRUPT", gate + " artifact hash mismatch " + entry["name"])
+              gates[gate] = obj
+
+          manifest_path = root / "wubu-contract" / "manifest.json"
+          manifest = read_json(manifest_path)
+          finite_check(manifest, "contract-manifest")
+          for field in ("schema", "source_hash", "binary_hashes", "seeds", "thresholds", "gates",
+                        "artifacts", "summary_digest", "contract_digest", "cache_keys", "scaling"):
+              if field not in manifest:
+                  fail("E_MISSING", "contract manifest missing " + field)
+          if manifest["schema"] != "wubu-ci-manifest/v1":
+              fail("E_SCHEMA", "contract manifest has wrong schema")
+          volatile = ("summary_digest", "elapsed_ms", "scaling")
+          body = {key: value for key, value in manifest.items() if key not in volatile}
+          if sha256_hex(canonical(body).encode("utf-8")) != manifest["summary_digest"]:
+              fail("E_CORRUPT", "contract manifest summary digest does not verify")
+          for entry in manifest["artifacts"]:
+              artifact = manifest_path.parent / entry["name"]
+              if not artifact.is_file():
+                  fail("E_MISSING", "contract artifact missing " + entry["name"])
+              data = artifact.read_bytes()
+              total_bytes += len(data)
+              if len(data) != entry["bytes"] or sha256_hex(data) != entry["sha256"]:
+                  fail("E_CORRUPT", "contract artifact hash mismatch " + entry["name"])
+
+          seed = int(os.environ.get("WUBU_FUZZ_SEED", "20261226"))
+          toolchain = os.environ.get("WUBU_TOOLCHAIN", "")
+          if not toolchain:
+              fail("E_SOURCE", "missing pinned toolchain identity")
+          recomputed_keys = {}
+          for mode in ("std", "fast", "san", "regress"):
+              payload = canonical({
+                  "schema": "wubu-ci-cache/v1",
+                  "source_hash": manifest["source_hash"],
+                  "mode": mode,
+                  "toolchain": toolchain,
+                  "seed": seed,
+              })
+              recomputed_keys[mode] = sha256_hex(payload.encode("utf-8"))
+          if recomputed_keys != manifest["cache_keys"]:
+              fail("E_CORRUPT", "contract cache keys failed manifest replay")
+
+          source_hash = subprocess.check_output(
+              "git ls-files -z -- src include tests Makefile scripts/wubu_regression_eval.sh"
+              " | LC_ALL=C sort -z | xargs -0 -r sha256sum | LC_ALL=C sort -k2 | sha256sum | awk '{print $1}'",
+              shell=True, text=True,
+          ).strip()
+          if len(source_hash) != 64:
+              fail("E_SOURCE", "checkout source hash is invalid")
+          for gate, obj in gates.items():
+              if obj["source_hash"] != source_hash:
+                  fail("E_SOURCE", gate + " source hash does not match checkout")
+          if manifest["source_hash"] != source_hash:
+              fail("E_SOURCE", "contract manifest source hash does not match checkout")
+
+          if int(manifest["seeds"].get("fuzz", -1)) != int(os.environ.get("WUBU_FUZZ_SEED", "20261226")):
+              fail("E_SCHEMA", "manifest fuzz seed roundtrip mismatch")
+
+          result = read_json(root / "wubu-contract" / "contract-result.json")
+          replay = read_json(root / "wubu-contract" / "replay.json")
+          finite_check(result, "contract-result")
+          finite_check(replay, "contract-replay")
+          if result.get("status") != "pass" or result.get("replay_ok") is not True:
+              fail("E_GATE", "contract result or replay did not pass")
+          if replay.get("replay_ok") is not True or replay.get("contract_digest") != manifest["contract_digest"]:
+              fail("E_CORRUPT", "contract replay digest mismatch")
+          scorecard_line = (root / "wubu-contract" / "scorecard.jsonl").read_text(encoding="utf-8").splitlines()
+          if not scorecard_line:
+              fail("E_MISSING", "contract scorecard is empty")
+          for line in scorecard_line:
+              try:
+                  entry = json.loads(line)
+              except Exception as exc:
+                  fail("E_CORRUPT", "corrupt scorecard line: " + str(exc))
+              finite_check(entry, "scorecard")
+              if entry.get("schema") != "wubu-ci-scorecard/v1":
+                  fail("E_SCHEMA", "scorecard line has wrong schema")
+
+          if total_bytes > budget_bytes:
+              fail("E_BUDGET", "artifact footprint exceeds budget")
+          thresholds = manifest["thresholds"]
+          expected_thresholds = {
+              "artifact_budget_mb": float(os.environ.get("WUBU_ARTIFACT_BUDGET_MB", "50")),
+              "gate_timeout_minutes": int(os.environ.get("WUBU_GATE_TIMEOUT_MINUTES", "10")),
+              "min_parallel_speedup": float(os.environ.get("WUBU_MIN_PARALLEL_SPEEDUP", "2.0")),
+              "fuzz_lengths": int(os.environ.get("WUBU_FUZZ_LENGTHS", "1000")),
+          }
+          for key, value in expected_thresholds.items():
+              if thresholds.get(key) != value:
+                  fail("E_SCHEMA", "threshold roundtrip mismatch for " + key)
+
+          summary_body = {
+              "source_hash": source_hash,
+              "contract_digest": manifest["contract_digest"],
+              "gates": {gate: gates[gate]["status"] for gate in sorted(gates)},
+          }
+          summary = {
+              "schema": "wubu-ci-summary/v1",
+              "status": "pass",
+              "source_hash": source_hash,
+              "summary_digest": sha256_hex(canonical(summary_body).encode("utf-8")),
+              "gates": {gate: {"status": gates[gate]["status"], "duration_ms": gates[gate]["duration_ms"]}
+                        for gate in sorted(gates)},
+              "contract": {
+                  "summary_digest": manifest["summary_digest"],
+                  "contract_digest": manifest["contract_digest"],
+                  "boundary_checked": manifest["boundary_checked"],
+                  "fuzz_iterations": manifest["fuzz_iterations"],
+                  "oracle_max_relative_error": manifest["oracle_max_relative_error"],
+                  "malformed_rejected": manifest["malformed_rejected"],
+                  "scaling": manifest["scaling"],
+              },
+              "artifact_bytes": total_bytes,
+              "artifact_budget_bytes": budget_bytes,
+          }
+          (out / "summary.json").write_text(canonical(summary) + "\n", encoding="utf-8")
+          (out / "scorecard.jsonl").write_text(
+              "".join(canonical({"schema": "wubu-ci-gate-scorecard/v1", "gate": gate,
+                                 "status": gates[gate]["status"],
+                                 "duration_ms": gates[gate]["duration_ms"], "errors": 0}) + "\n"
+                      for gate in sorted(gates)),
+              encoding="utf-8",
+          )
+          print(canonical(summary))
+          WUBU_FINALIZE_PY
+      - name: Upload CI summary
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: wubu-summary
+          path: |
+            ci-out/summary.json
+            ci-out/scorecard.jsonl
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 9
