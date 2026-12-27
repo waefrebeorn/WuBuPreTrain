@@ -402,4 +402,43 @@ WuBuMeshBatch *wubu_mesh_ws_pool_steal(WuBuMeshWorkStealingPool *pool,
                                        uint32_t worker);
 uint32_t wubu_mesh_ws_pool_pending(const WuBuMeshWorkStealingPool *pool);
 
+/* ------------------------------------------------------------------------- *
+ * Single-entry live runtime hook
+ *
+ * Loads a real .wubu checkpoint, builds one deterministic worker replica per
+ * mesh rank from the checkpoint parameter slice, runs ring/tree tangent
+ * all-reduce and an Einstein-midpoint sync, and (optionally) writes the
+ * synced slice into a new checkpoint and verifies the reload.
+ * ------------------------------------------------------------------------- */
+
+typedef struct {
+    WuBuMeshConfig mesh;       /* mesh policy; mesh.dim = synced slice length    */
+    uint32_t       slice_offset; /* flat parameter element offset into ckpt      */
+    uint32_t       rounds;       /* all-reduce rounds (0 => 1)                   */
+    uint64_t       seed;         /* deterministic worker perturbation seed       */
+    double         perturbation; /* deterministic per-worker offset magnitude    */
+} WuBuMeshRuntimeCfg;
+
+typedef struct {
+    uint32_t world_size;
+    uint32_t dim;
+    uint32_t rounds;
+    uint64_t bytes_sent;
+    uint64_t bytes_recv;
+    uint64_t stale_workers;
+    uint32_t einstein_merges;
+    double   ring_vs_tree_max_err;
+    double   ring_vs_reference_max_err;
+    double   mean_staleness_weight;
+    double   max_bn2;
+    bool     einstein_finite;
+    bool     wrote_checkpoint;
+    bool     reload_verified;
+} WuBuMeshRuntimeReport;
+
+int wubu_mesh_runtime_hook(const char *ckpt_path,
+                           const char *out_ckpt_path,
+                           const WuBuMeshRuntimeCfg *cfg,
+                           WuBuMeshRuntimeReport *out);
+
 #endif /* WUBU_HIVE_MESH_H */

@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "wubu_hive_mesh.h"
+#include "wubu_model.h"
 
 #include <math.h>
 #include <float.h>
@@ -2604,6 +2605,165 @@ int wubu_mesh_self_test(void)
 }
 
 #undef WUBU_MESH_SELFTEST_CHECK
+
+/* ------------------------------------------------------------------------- *
+ * Single-entry live runtime hook
+ * ------------------------------------------------------------------------- */
+
+int wubu_mesh_runtime_hook(const char *ckpt_path,
+                           const char *out_ckpt_path,
+                           const WuBuMeshRuntimeCfg *cfg,
+                           WuBuMeshRuntimeReport *out)
+{
+    if (out) memset(out, 0, sizeof(*out));
+    if (!ckpt_path || !cfg) return -1;
+    if (wubu_mesh_config_validate(&cfg->mesh) != 0) return -1;
+
+    const uint32_t W = cfg->mesh.world_size;
+    const uint32_t dim = cfg->mesh.dim;
+    const uint32_t rounds = (cfg->rounds == 0u) ? 1u : cfg->rounds;
+    if (W > 4096u || dim > 1048576u) return -1;
+
+    WuBuModel model;
+    memset(&model, 0, sizeof(model));
+    if (wubu_load(&model, ckpt_path) != 0) return -1;
+    if ((uint64_t)cfg->slice_offset + (uint64_t)dim > (uint64_t)model.n_params ||
+        !model.params) {
+        wubu_free(&model);
+        return -1;
+    }
+
+    double *mat = (double *)malloc((size_t)W * (size_t)dim * sizeof(double));
+    double *ring = (double *)calloc(dim, sizeof(double));
+    double *tree = (double *)calloc(dim, sizeof(double));
+    double *ref = (double *)calloc(dim, sizeof(double));
+    double *ball = (double *)malloc((size_t)W * (size_t)dim * sizeof(double));
+    double *weights = (double *)malloc((size_t)W * sizeof(double));
+    double *eball = (double *)calloc(dim, sizeof(double));
+    double *zero = (double *)calloc(dim, sizeof(double));
+    if (!mat || !ring || !tree || !ref || !ball || !weights || !eball || !zero) {
+        free(mat); free(ring); free(tree); free(ref);
+        free(ball); free(weights); free(eball); free(zero);
+        wubu_free(&model);
+        return -1;
+    }
+
+    /* Deterministic worker replicas built from the real checkpoint slice. */
+    WuBuMeshRng rng;
+    wubu_mesh_rng_seed(&rng, cfg->seed);
+    for (uint32_t j = 0u; j < dim; j++) {
+        double base = (double)model.params[(size_t)cfg->slice_offset + j];
+        for (uint32_t w = 0u; w < W; w++) {
+            double u = wubu_mesh_rng_uniform(&rng);
+            double v = base + cfg->perturbation * (2.0 * u - 1.0);
+            mat[(size_t)w * dim + j] = v;
+            ref[j] += v;
+        }
+        ref[j] /= (double)W;
+    }
+
+    uint64_t bytes_sent = 0u;
+    uint64_t bytes_recv = 0u;
+    uint64_t stale_workers = 0u;
+    double mean_staleness_weight = 0.0;
+    for (uint32_t r = 0u; r < rounds; r++) {
+        WuBuMeshAllReduceStats rs;
+        memset(&rs, 0, sizeof(rs));
+        if (wubu_mesh_ring_allreduce_tangent(mat, NULL, W, dim, &cfg->mesh, r,
+                                             ring, &rs) != 0) {
+            goto cleanup_fail;
+        }
+        bytes_sent += rs.bytes_sent;
+        bytes_recv += rs.bytes_recv;
+        stale_workers = rs.stale_workers;
+        mean_staleness_weight = rs.mean_staleness_weight;
+        if (wubu_mesh_tree_allreduce_tangent(mat, NULL, W, dim, &cfg->mesh, r,
+                                             tree, NULL) != 0) {
+            goto cleanup_fail;
+        }
+    }
+
+    double ring_vs_tree = 0.0;
+    double ring_vs_ref = 0.0;
+    for (uint32_t j = 0u; j < dim; j++) {
+        double e1 = fabs(ring[j] - tree[j]);
+        double e2 = fabs(ring[j] - ref[j]);
+        if (!mesh_finite(e1) || !mesh_finite(e2)) goto cleanup_fail;
+        if (e1 > ring_vs_tree) ring_vs_tree = e1;
+        if (e2 > ring_vs_ref) ring_vs_ref = e2;
+    }
+
+    for (uint32_t w = 0u; w < W; w++) {
+        if (wubu_mesh_exp_map(zero, mat + (size_t)w * dim, dim, &cfg->mesh,
+                              ball + (size_t)w * dim) != 0) {
+            goto cleanup_fail;
+        }
+        weights[w] = 1.0;
+    }
+    uint32_t merges = 0u;
+    if (wubu_mesh_tree_einstein_allreduce(ball, weights, W, dim, &cfg->mesh,
+                                          eball, &merges) != 0) {
+        goto cleanup_fail;
+    }
+    double en2 = 0.0;
+    bool einstein_finite = true;
+    for (uint32_t j = 0u; j < dim; j++) {
+        if (!mesh_finite(eball[j])) einstein_finite = false;
+        en2 += eball[j] * eball[j];
+    }
+    double max_bn2 = cfg->mesh.curvature * en2;
+    if (!mesh_finite(max_bn2) || max_bn2 >= 1.0) einstein_finite = false;
+
+    bool wrote_checkpoint = false;
+    bool reload_verified = false;
+    if (out_ckpt_path && out_ckpt_path[0]) {
+        for (uint32_t j = 0u; j < dim; j++) {
+            model.params[(size_t)cfg->slice_offset + j] = (float)ring[j];
+        }
+        if (wubu_save(&model, out_ckpt_path, false) != 0) goto cleanup_fail;
+        wrote_checkpoint = true;
+
+        WuBuModel reloaded;
+        memset(&reloaded, 0, sizeof(reloaded));
+        if (wubu_load(&reloaded, out_ckpt_path) == 0) {
+            bool ok = reloaded.params != NULL;
+            for (uint32_t j = 0u; ok && j < dim; j++) {
+                float got = reloaded.params[(size_t)cfg->slice_offset + j];
+                if (got != (float)ring[j]) ok = false;
+            }
+            reload_verified = ok;
+            wubu_free(&reloaded);
+        }
+    }
+
+    if (out) {
+        out->world_size = W;
+        out->dim = dim;
+        out->rounds = rounds;
+        out->bytes_sent = bytes_sent;
+        out->bytes_recv = bytes_recv;
+        out->stale_workers = stale_workers;
+        out->einstein_merges = merges;
+        out->ring_vs_tree_max_err = ring_vs_tree;
+        out->ring_vs_reference_max_err = ring_vs_ref;
+        out->mean_staleness_weight = mean_staleness_weight;
+        out->max_bn2 = max_bn2;
+        out->einstein_finite = einstein_finite;
+        out->wrote_checkpoint = wrote_checkpoint;
+        out->reload_verified = reload_verified;
+    }
+
+    free(mat); free(ring); free(tree); free(ref);
+    free(ball); free(weights); free(eball); free(zero);
+    wubu_free(&model);
+    return 0;
+
+cleanup_fail:
+    free(mat); free(ring); free(tree); free(ref);
+    free(ball); free(weights); free(eball); free(zero);
+    wubu_free(&model);
+    return -1;
+}
 
 
 

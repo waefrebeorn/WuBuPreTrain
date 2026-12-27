@@ -274,4 +274,32 @@ int  wubu_kvfs_pager_bench_needle(const WuBuKVFSPagerConfig *base_cfg,
 
 void wubu_kvfs_pager_stats(const WuBuKVFSPager *p, WuBuKVFSPagerStats *out);
 
+/* ------------------------------------------------------------------------- *
+ * Single-entry live runtime hook
+ *
+ * Loads a real .wubu checkpoint, pages every layer's weight block (attention
+ * K/V projections when present, otherwise the layer input/output projections)
+ * through the pager, flushes, reopens/recoveries from disk, builds the
+ * hierarchical Poincare index, retrieves and verifies the payload round-trip.
+ * ------------------------------------------------------------------------- */
+
+typedef struct {
+    uint32_t model_layers;
+    uint32_t model_d_model;
+    uint32_t layers_paged;
+    uint32_t tokens_paged;
+    uint32_t pages_total;
+    uint32_t pages_verified;
+    uint32_t retrieved_pages;
+    uint64_t bytes_written;
+    uint64_t bytes_read;
+    double   max_abs_err;
+    bool     roundtrip_ok;
+    bool     reopened;
+} WuBuKVFSPagerRuntimeReport;
+
+int wubu_kvfs_pager_runtime_hook(const char *ckpt_path,
+                                 const WuBuKVFSPagerConfig *cfg,
+                                 WuBuKVFSPagerRuntimeReport *out);
+
 #endif /* WUBU_KVFS_PAGER_H */
