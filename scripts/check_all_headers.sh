@@ -79,6 +79,7 @@ MANIFEST = {
         "wubu_hive_mesh.h",
         "wubu_hyper_rl.h",
         "wubu_kernels.h",
+        "wubu_kv_recall.h",
         "wubu_kvfs.h",
         "wubu_kvfs_pager.h",
         "wubu_model.h",
@@ -101,7 +102,7 @@ MANIFEST = {
         "wubu_wizard_shard.h",
     ],
     "regression_gates": [
-        "A1", "A2", "AA", "B", "C", "D", "D16", "E", "F1", "F2", "G", "H", "I", "J", "K",
+        "A1", "A2", "AA", "AG", "B", "C", "D", "D16", "E", "F1", "F2", "G", "H", "I", "J", "K",
         "L", "M", "N", "N0", "O", "P", "Q", "R", "S", "T", "V", "W", "Y", "Z",
     ],
     "safety_gates": [
