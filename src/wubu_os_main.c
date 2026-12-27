@@ -5,6 +5,10 @@
  * expression) and emits a machine-readable report for the smoke gate.
  */
 #include "wubu_nemo_gym.h"
+#include "wubu_nemo_guard_eval.h"
+#include "wubu_nemo_data.h"
+#include "wubu_nemo_speech.h"
+#include "wubu_cli_wiring.h"
 #include "wubu_os.h"
 
 #include <errno.h>
@@ -21,6 +25,11 @@ static void print_usage(FILE *f)
         "  wubuos --gym-eval [gym options]\n"
         "  wubuos --auto-experiment [gym options]\n"
         "  wubuos --gym-harden [gym options]\n"
+        "  wubuos --nemo-gym [gym options]\n"
+        "  wubuos --nemo-guard --guard-text S [guard options]\n"
+        "  wubuos --nemo-speech [speech options]\n"
+        "  wubuos --nemo-curator --curator-in P [--curator-out P]\n"
+        "  wubuos --teacher-pool status|doctor|ecosystem [--teacher-pool-json F]\n"
         "\n"
         "Options:\n"
         "  --queue-depth N            bounded scheduler queue (power of two)\n"
@@ -77,6 +86,31 @@ static void print_usage(FILE *f)
         "  --gym-tool-timeout-ms N    tool timeout threshold in ms\n"
         "  --gym-harden-episodes N    hardener episodes per perturbation\n"
         "  --gym-seed N               train seed (held-out seed is derived)\n"
+        "  --nemo-gym                 alias for --gym-eval\n"
+        "  --guard-text S             text evaluated by --nemo-guard\n"
+        "  --guard-curvature F        guardrail Poincare curvature\n"
+        "  --guard-max-radius F       radial guardrail block radius\n"
+        "  --guard-max-bn2 F          guardrail interior ceiling\n"
+        "  --guard-block-pattern S    lexical block pattern\n"
+        "  --guard-rewrite-from S     lexical rewrite pattern\n"
+        "  --guard-rewrite-to S       lexical rewrite replacement\n"
+        "  --speech-frames N          number of hops to synthesise\n"
+        "  --speech-seed N            speech fixture seed\n"
+        "  --speech-snr-min F         minimum reconstruction SNR dB\n"
+        "  --speech-max-rtf F         maximum real-time factor\n"
+        "  --speech-max-bn2 F         interior ball boundary\n"
+        "  --curator-in P             curator input path ('-' for stdin)\n"
+        "  --curator-out P            curator output path ('-' for stdout)\n"
+        "  --nemo-curate-curvature C  curator Poincare curvature\n"
+        "  --nemo-curate-threshold F  curator hyperbolic dedup threshold\n"
+        "  --nemo-curate-quality-min F  curator quality floor\n"
+        "  --nemo-curate-dim D        curator embedding dimension\n"
+        "  --nemo-curate-max-bn2 F    curator interior boundary\n"
+        "  --teacher-pool W           run the teacher-pool workflow\n"
+        "  --teacher-pool-json F      teacher-pool report path\n"
+        "  --teacher-pool-script P    teacher-pool script path\n"
+        "  --teacher-pool-secrets-file P  secrets file for the pool\n"
+        "  --teacher-pool-no-secrets-file  use process environment only\n"
         "  --help                     show this help\n");
 }
 
@@ -193,10 +227,51 @@ static void gym_scale_nesting(WuBuNemoGymConfig *gcfg)
     }
 }
 
+typedef struct {
+    bool     nemo_guard;
+    const char *guard_text;
+    double   guard_curvature;
+    double   guard_max_radius;
+    double   guard_max_bn2;
+    const char *guard_block_pattern;
+    const char *guard_rewrite_from;
+    const char *guard_rewrite_to;
+
+    bool     nemo_speech;
+    uint32_t speech_frames;
+    uint64_t speech_seed;
+    bool     speech_seed_set;
+    double   speech_snr_min;
+    double   speech_max_rtf;
+    double   speech_max_bn2;
+    uint32_t speech_vad_attack;
+    uint32_t speech_vad_hangover;
+    uint32_t speech_barge_confirm;
+    uint32_t speech_barge_timeout;
+    uint32_t speech_sample_rate;
+    uint32_t speech_frame_len;
+    uint32_t speech_hop_len;
+
+    bool     nemo_curate;
+    const char *curator_in;
+    const char *curator_out;
+    double   curate_curvature;
+    double   curate_threshold;
+    double   curate_quality_min;
+    double   curate_max_bn2;
+    uint32_t curate_dim;
+
+    const char *teacher_pool_workflow;
+    const char *teacher_pool_json;
+    const char *teacher_pool_script;
+    const char *teacher_pool_secrets_file;
+    bool     teacher_pool_no_secrets_file;
+} Phase8Cli;
+
 static int parse_cli(int argc, char **argv, WuBuOSConfig *cfg,
                      WuBuNemoGymConfig *gcfg, int *gym_mode,
                      bool *run_smoke, const char **tool_eval,
-                     uint64_t *syscalls, bool *json_out)
+                     uint64_t *syscalls, bool *json_out, Phase8Cli *p8)
 {
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -324,6 +399,89 @@ static int parse_cli(int argc, char **argv, WuBuOSConfig *cfg,
             gcfg->train_seed = seed;
             gcfg->heldout_seed = seed + 1u;
             gcfg->harden_seed = seed ^ 0x5DEECE66Dull;
+        } else if (strcmp(a, "--nemo-gym") == 0) {
+            *gym_mode = GYM_MODE_EVAL;
+        } else if (strcmp(a, "--nemo-guard") == 0) {
+            p8->nemo_guard = true;
+        } else if (strcmp(a, "--guard-text") == 0) {
+            if (i + 1 >= argc) return -1;
+            p8->guard_text = argv[++i];
+        } else if (strcmp(a, "--guard-curvature") == 0) {
+            if (i + 1 >= argc || parse_double(argv[++i], &p8->guard_curvature) != 0) return -1;
+        } else if (strcmp(a, "--guard-max-radius") == 0) {
+            if (i + 1 >= argc || parse_double(argv[++i], &p8->guard_max_radius) != 0) return -1;
+        } else if (strcmp(a, "--guard-max-bn2") == 0) {
+            if (i + 1 >= argc || parse_double(argv[++i], &p8->guard_max_bn2) != 0) return -1;
+        } else if (strcmp(a, "--guard-block-pattern") == 0) {
+            if (i + 1 >= argc) return -1;
+            p8->guard_block_pattern = argv[++i];
+        } else if (strcmp(a, "--guard-rewrite-from") == 0) {
+            if (i + 1 >= argc) return -1;
+            p8->guard_rewrite_from = argv[++i];
+        } else if (strcmp(a, "--guard-rewrite-to") == 0) {
+            if (i + 1 >= argc) return -1;
+            p8->guard_rewrite_to = argv[++i];
+        } else if (strcmp(a, "--nemo-speech") == 0) {
+            p8->nemo_speech = true;
+        } else if (strcmp(a, "--speech-frames") == 0) {
+            if (i + 1 >= argc || parse_u32(argv[++i], &p8->speech_frames) != 0)
+                return -1;
+        } else if (strcmp(a, "--speech-seed") == 0) {
+            if (i + 1 >= argc || parse_u64(argv[++i], &p8->speech_seed) != 0)
+                return -1;
+            p8->speech_seed_set = true;
+        } else if (strcmp(a, "--speech-snr-min") == 0) {
+            if (i + 1 >= argc || parse_double(argv[++i], &p8->speech_snr_min) != 0) return -1;
+        } else if (strcmp(a, "--speech-max-rtf") == 0) {
+            if (i + 1 >= argc || parse_double(argv[++i], &p8->speech_max_rtf) != 0) return -1;
+        } else if (strcmp(a, "--speech-max-bn2") == 0) {
+            if (i + 1 >= argc || parse_double(argv[++i], &p8->speech_max_bn2) != 0) return -1;
+        } else if (strcmp(a, "--speech-vad-attack") == 0) {
+            if (i + 1 >= argc || parse_u32(argv[++i], &p8->speech_vad_attack) != 0) return -1;
+        } else if (strcmp(a, "--speech-vad-hangover") == 0) {
+            if (i + 1 >= argc || parse_u32(argv[++i], &p8->speech_vad_hangover) != 0) return -1;
+        } else if (strcmp(a, "--speech-barge-confirm") == 0) {
+            if (i + 1 >= argc || parse_u32(argv[++i], &p8->speech_barge_confirm) != 0) return -1;
+        } else if (strcmp(a, "--speech-barge-timeout") == 0) {
+            if (i + 1 >= argc || parse_u32(argv[++i], &p8->speech_barge_timeout) != 0) return -1;
+        } else if (strcmp(a, "--speech-sample-rate") == 0) {
+            if (i + 1 >= argc || parse_u32(argv[++i], &p8->speech_sample_rate) != 0) return -1;
+        } else if (strcmp(a, "--speech-frame-len") == 0) {
+            if (i + 1 >= argc || parse_u32(argv[++i], &p8->speech_frame_len) != 0) return -1;
+        } else if (strcmp(a, "--speech-hop-len") == 0) {
+            if (i + 1 >= argc || parse_u32(argv[++i], &p8->speech_hop_len) != 0) return -1;
+        } else if (strcmp(a, "--nemo-curator") == 0) {
+            p8->nemo_curate = true;
+        } else if (strcmp(a, "--curator-in") == 0) {
+            if (i + 1 >= argc) return -1;
+            p8->curator_in = argv[++i];
+        } else if (strcmp(a, "--curator-out") == 0) {
+            if (i + 1 >= argc) return -1;
+            p8->curator_out = argv[++i];
+        } else if (strcmp(a, "--nemo-curate-curvature") == 0) {
+            if (i + 1 >= argc || parse_double(argv[++i], &p8->curate_curvature) != 0) return -1;
+        } else if (strcmp(a, "--nemo-curate-threshold") == 0) {
+            if (i + 1 >= argc || parse_double(argv[++i], &p8->curate_threshold) != 0) return -1;
+        } else if (strcmp(a, "--nemo-curate-quality-min") == 0) {
+            if (i + 1 >= argc || parse_double(argv[++i], &p8->curate_quality_min) != 0) return -1;
+        } else if (strcmp(a, "--nemo-curate-max-bn2") == 0) {
+            if (i + 1 >= argc || parse_double(argv[++i], &p8->curate_max_bn2) != 0) return -1;
+        } else if (strcmp(a, "--nemo-curate-dim") == 0) {
+            if (i + 1 >= argc || parse_u32(argv[++i], &p8->curate_dim) != 0) return -1;
+        } else if (strcmp(a, "--teacher-pool") == 0) {
+            if (i + 1 >= argc) return -1;
+            p8->teacher_pool_workflow = argv[++i];
+        } else if (strcmp(a, "--teacher-pool-json") == 0) {
+            if (i + 1 >= argc) return -1;
+            p8->teacher_pool_json = argv[++i];
+        } else if (strcmp(a, "--teacher-pool-script") == 0) {
+            if (i + 1 >= argc) return -1;
+            p8->teacher_pool_script = argv[++i];
+        } else if (strcmp(a, "--teacher-pool-secrets-file") == 0) {
+            if (i + 1 >= argc) return -1;
+            p8->teacher_pool_secrets_file = argv[++i];
+        } else if (strcmp(a, "--teacher-pool-no-secrets-file") == 0) {
+            p8->teacher_pool_no_secrets_file = true;
         } else {
             fprintf(stderr, "wubuos: unknown option '%s'\n", a);
             return -1;
@@ -332,72 +490,12 @@ static int parse_cli(int argc, char **argv, WuBuOSConfig *cfg,
     return 0;
 }
 
-static WuBuGymPolicy gym_solver_policy(const WuBuNemoGymConfig *gcfg)
-{
-    WuBuGymPolicy pol;
-    memset(&pol, 0, sizeof(pol));
-    pol.name = "solver";
-    wubu_gym_knobs_from_config(gcfg, &pol.knobs);
-    pol.skill = 1u;
-    pol.resilience = WUBU_GYM_RESILIENT_ALL;
-    pol.perturb = WUBU_GYM_PERTURB_NONE;
-    return pol;
-}
-
 static int run_gym_mode(int gym_mode, const WuBuNemoGymConfig *gcfg)
 {
-    char err[WUBU_GYM_ERRBUF];
-    int rc = wubu_nemo_gym_validate_config(gcfg, err, sizeof(err));
-    if (rc != WUBU_GYM_OK) {
-        fprintf(stderr, "wubuos: invalid gym config: %s\n", err);
-        return 3;
-    }
-
-    WuBuGymTaskSet train, heldout;
-    rc = wubu_gym_task_set_generate(&train, gcfg, gcfg->train_seed, gcfg->train_tasks);
-    if (rc != WUBU_GYM_OK) {
-        fprintf(stderr, "wubuos: train task generation failed rc=%d\n", rc);
-        return 3;
-    }
-    rc = wubu_gym_task_set_generate(&heldout, gcfg, gcfg->heldout_seed,
-                                    gcfg->heldout_tasks);
-    if (rc != WUBU_GYM_OK) {
-        fprintf(stderr, "wubuos: held-out task generation failed rc=%d\n", rc);
-        return 3;
-    }
-    size_t overlap = 0u;
-    rc = wubu_gym_task_sets_disjoint(&train, &heldout, &overlap);
-    if (rc != WUBU_GYM_OK) {
-        fprintf(stderr, "wubuos: gym leakage: %zu overlapping task ids\n", overlap);
-        return 1;
-    }
-
-    WuBuGymKnobs knobs;
-    wubu_gym_knobs_from_config(gcfg, &knobs);
-    switch (gym_mode) {
-    case GYM_MODE_EVAL: {
-        WuBuGymPolicy pol = gym_solver_policy(gcfg);
-        WuBuGymEvalReport rep;
-        rc = wubu_gym_eval_policy(gcfg, &pol, &heldout, NULL, &rep);
-        (void)wubu_gym_write_eval_json(stdout, gcfg, &rep);
-        return rc == WUBU_GYM_OK ? 0 : 1;
-    }
-    case GYM_MODE_EXPERIMENT: {
-        WuBuGymExperimentReport rep;
-        rc = wubu_gym_auto_experiment(gcfg, &train, &heldout, &rep);
-        (void)wubu_gym_write_experiment_json(stdout, gcfg, &rep);
-        return (rc == WUBU_GYM_OK && rep.verified_gain) ? 0 : 1;
-    }
-    case GYM_MODE_HARDEN: {
-        WuBuGymHardenReport rep;
-        rc = wubu_gym_harden(gcfg, &knobs, &rep);
-        (void)wubu_gym_write_harden_json(stdout, &rep);
-        return rc == WUBU_GYM_OK ? 0 : 1;
-    }
-    default:
-        break;
-    }
-    return 2;
+    int mode = WUBU_CLI_GYM_MODE_EVAL;
+    if (gym_mode == GYM_MODE_EXPERIMENT) mode = WUBU_CLI_GYM_MODE_EXPERIMENT;
+    else if (gym_mode == GYM_MODE_HARDEN) mode = WUBU_CLI_GYM_MODE_HARDEN;
+    return wubu_cli_run_nemo_gym(gcfg, mode, stdout);
 }
 
 int main(int argc, char **argv)
@@ -411,15 +509,108 @@ int main(int argc, char **argv)
     bool json_out = false;
     const char *tool_eval = NULL;
     uint64_t syscalls = 0u;
+    Phase8Cli p8;
+    memset(&p8, 0, sizeof(p8));
+    p8.speech_frames = 64u;
+    p8.speech_snr_min = -1.0;
+    p8.speech_max_rtf = -1.0;
+    p8.speech_max_bn2 = -1.0;
+    p8.curate_quality_min = -1.0;
+    p8.teacher_pool_script = "scripts/wubu_teacher_pool.py";
 
     if (parse_cli(argc, argv, &cfg, &gcfg, &gym_mode, &run_smoke, &tool_eval,
-                  &syscalls, &json_out) != 0) {
+                  &syscalls, &json_out, &p8) != 0) {
         print_usage(stderr);
         return 2;
     }
 
     if (gym_mode != GYM_MODE_NONE) {
         return run_gym_mode(gym_mode, &gcfg);
+    }
+
+    if (p8.nemo_guard) {
+        WuBuGuardPolicy gpolicy;
+        wubu_guard_policy_default(&gpolicy);
+        if (p8.guard_curvature > 0.0) gpolicy.ball_curvature = p8.guard_curvature;
+        if (p8.guard_max_bn2 > 0.0) gpolicy.max_bn2_ceiling = p8.guard_max_bn2;
+        if (p8.guard_max_radius > 0.0) {
+            (void)wubu_guard_policy_add_radial(&gpolicy, p8.guard_max_radius,
+                                               WUBU_GUARD_BLOCK);
+        }
+        if (p8.guard_block_pattern && p8.guard_block_pattern[0]) {
+            (void)wubu_guard_policy_add_lexical(&gpolicy, p8.guard_block_pattern,
+                                                "", WUBU_GUARD_BLOCK);
+        }
+        if (p8.guard_rewrite_from && p8.guard_rewrite_from[0]) {
+            (void)wubu_guard_policy_add_lexical(&gpolicy, p8.guard_rewrite_from,
+                                                p8.guard_rewrite_to ? p8.guard_rewrite_to : "",
+                                                WUBU_GUARD_REWRITE);
+        }
+        return wubu_cli_run_nemo_guard(&gpolicy,
+                                       p8.guard_text ? p8.guard_text : "",
+                                       stdout);
+    }
+
+    if (p8.nemo_speech) {
+        WuBuSpeechCfg scfg;
+        wubu_speech_default_cfg(&scfg);
+        if (p8.speech_seed_set) scfg.seed = p8.speech_seed;
+        if (p8.speech_snr_min >= 0.0) scfg.min_snr_db = p8.speech_snr_min;
+        if (p8.speech_max_rtf >= 0.0) scfg.max_rtf = p8.speech_max_rtf;
+        if (p8.speech_max_bn2 > 0.0) scfg.max_bn2 = p8.speech_max_bn2;
+        if (p8.speech_vad_attack > 0u) scfg.vad_attack_frames = p8.speech_vad_attack;
+        if (p8.speech_vad_hangover > 0u) scfg.vad_hangover_frames = p8.speech_vad_hangover;
+        if (p8.speech_barge_confirm > 0u) scfg.barge_in_confirm_frames = p8.speech_barge_confirm;
+        if (p8.speech_barge_timeout > 0u) scfg.barge_in_timeout_frames = p8.speech_barge_timeout;
+        if (p8.speech_sample_rate > 0u) scfg.sample_rate = p8.speech_sample_rate;
+        if (p8.speech_frame_len > 0u) scfg.frame_len = p8.speech_frame_len;
+        if (p8.speech_hop_len > 0u) scfg.hop_len = p8.speech_hop_len;
+        return wubu_cli_run_nemo_speech(&scfg, p8.speech_frames, stdout);
+    }
+
+    if (p8.nemo_curate) {
+        if (!p8.curator_in && !p8.curator_out) {
+            fprintf(stderr, "ERROR: --nemo-curator requires --curator-in or --curator-out\n");
+            return 2;
+        }
+        WuBuNemoConfig curcfg;
+        wubu_nemo_config_init(&curcfg);
+        if (p8.curate_curvature > 0.0) curcfg.curvature = p8.curate_curvature;
+        if (p8.curate_threshold > 0.0) curcfg.dedup_threshold = p8.curate_threshold;
+        if (p8.curate_quality_min >= 0.0) curcfg.quality_min = p8.curate_quality_min;
+        if (p8.curate_dim > 0u) curcfg.dim = p8.curate_dim;
+        if (p8.curate_max_bn2 > 0.0) curcfg.max_bn2 = p8.curate_max_bn2;
+        curcfg.seed = cfg.seed;
+        FILE *cin = stdin;
+        FILE *cout = stdout;
+        if (p8.curator_in && strcmp(p8.curator_in, "-") != 0) {
+            cin = fopen(p8.curator_in, "r");
+            if (!cin) {
+                fprintf(stderr, "ERROR: cannot open --curator-in %s\n", p8.curator_in);
+                return 1;
+            }
+        }
+        if (p8.curator_out && strcmp(p8.curator_out, "-") != 0) {
+            cout = fopen(p8.curator_out, "w");
+            if (!cout) {
+                fprintf(stderr, "ERROR: cannot open --curator-out %s\n", p8.curator_out);
+                if (cin != stdin) fclose(cin);
+                return 1;
+            }
+        }
+        int crc = wubu_cli_run_nemo_curator(&curcfg, cin, cout, stderr);
+        if (cin != stdin) fclose(cin);
+        if (cout != stdout) fclose(cout);
+        return crc;
+    }
+
+    if (p8.teacher_pool_workflow) {
+        return wubu_cli_run_teacher_pool(p8.teacher_pool_script,
+                                         p8.teacher_pool_workflow,
+                                         p8.teacher_pool_json,
+                                         p8.teacher_pool_secrets_file,
+                                         p8.teacher_pool_no_secrets_file,
+                                         stdout);
     }
 
     if (tool_eval) {

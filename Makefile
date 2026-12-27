@@ -118,7 +118,8 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_os_tool_rl.c \
         src/wubu_gpu_backend.c \
         src/wubu_fastpath.c \
-        src/wubu_nemo_speech.c
+        src/wubu_nemo_speech.c \
+        src/wubu_cli_wiring.c
 
 TEST_EXTRA_SRCS := src/wubu_ball_moe.c \
                    src/wubu_ball_ssm.c \
@@ -246,6 +247,20 @@ wubuos: $(OBJ_STD) obj/std/src/wubu_os_main.o
 
 wubuos_fast: $(OBJ_FAST) obj/fast/src/wubu_os_main.o
 	$(CC) $(FASTFLG) $^ -o $@ $(LDFLAGS)
+
+# Sanitized CLI binaries for the Phase 8 live-wiring checks (built on demand).
+wubu_fast_san: $(OBJ_SAN) obj/san/src/wubu_main.o
+	$(CC) $(SANFLG) $^ -o $@ $(LDFLAGS)
+
+wubuos_fast_san: $(OBJ_SAN) obj/san/src/wubu_os_main.o
+	$(CC) $(SANFLG) $^ -o $@ $(LDFLAGS)
+
+.PHONY: eval-phase8-wiring san-phase8-wiring
+eval-phase8-wiring: wubu_fast wubuos_fast
+	./scripts/wubu_phase8_live_wiring_test.sh ./wubu_fast ./wubuos_fast
+
+san-phase8-wiring: wubu_fast_san wubuos_fast_san
+	WUBU_LIVE_SAN=1 ./scripts/wubu_phase8_live_wiring_test.sh ./wubu_fast_san ./wubuos_fast_san
 
 eval-wubuos: wubuos
 	./scripts/wubu_os_smoke.sh ./wubuos
