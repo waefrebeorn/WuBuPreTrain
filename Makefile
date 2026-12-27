@@ -48,11 +48,12 @@ WUBU_LIVE_CKPT                    ?= checkpoints/wubu.wubu
 WUBU_LIVE_SEED_A                  ?= 20261226
 WUBU_LIVE_SEED_B                  ?= 20261227
 WUBU_LIVE_SYC_MAX_DROP_PP         ?= 10.0
-WUBU_LIVE_PROCEDURAL_MIN_ACC_PCT  ?= 25.0
+WUBU_LIVE_PROCEDURAL_BASELINE_ACC_PCT ?= 33.3333
 WUBU_LIVE_PROCEDURAL_MAX_GAP_PP   ?= 35.0
 WUBU_LIVE_PROCEDURAL_MIN_ITEMS    ?= 12
-WUBU_LIVE_META_MIN_ACC_PCT        ?= 33.3
+WUBU_LIVE_META_BASELINE_ACC_PCT   ?= 42.5
 WUBU_LIVE_META_MIN_PER_FAMILY     ?= 2
+WUBU_LIVE_REBUTTAL_ALPHA          ?= 0.05
 
 # Tests use fixed /tmp paths, so concurrent runs (even across worktrees) can race
 # on shared artifacts. When user+mount namespaces are available, every suite runs
@@ -71,12 +72,9 @@ TEST_ISO :=
 endif
 PARALLEL_RUNNER := $(WUBU_TEST_LOCK_DIR)/run_suite.sh
 
-# A pre-existing heap-buffer-overflow in the adaptive patch decoder (owned by
-# the model lane, out of scope for this Makefile-only lane) is reported here
-# instead of being silently hidden: the suite is still built and executed under
-# ASan+UBSan, and its finding is surfaced by the gate report. Clear this list
-# once the owning source lane fixes the defect; `san-strict` ignores it.
-WUBU_SAN_KNOWN_DEFECTS            ?= byte_patch
+# Sanitizer suites must pass 100% with zero whitelisted defects. Keep this list
+# empty: a failing ASan+UBSan+LSan suite is a hard gate failure, never hidden.
+WUBU_SAN_KNOWN_DEFECTS            ?=
 
 SAN_ENV := ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1
 
@@ -106,7 +104,8 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_wizard_train.c \
         src/wubu_elastic_loop.c \
         src/wubu_hive_mesh.c \
-        src/wubu_os.c
+        src/wubu_os.c \
+        src/wubu_gpu_backend.c
 
 TEST_EXTRA_SRCS := src/wubu_ball_moe.c \
                    src/wubu_ball_ssm.c \
@@ -120,8 +119,7 @@ TEST_EXTRA_SRCS := src/wubu_ball_moe.c \
                    src/wubu_omni_systems.c \
                    src/wubu_omni_unify.c \
                    src/wubu_omni_world.c \
-                   src/wubu_riemann_opt.c \
-                   src/wubu_gpu_backend.c
+                   src/wubu_riemann_opt.c
 
 TEST_SUITES := ball_moe ball_ssm ball_ttc bitball byte_patch curriculum dory_mother_seed \
                flex_infer flex_train hive_mesh kernels kvfs_pager math_plato_distill mla_canvas \
@@ -166,7 +164,7 @@ SERIAL_BATCH   := $(filter $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(T
         demo bench data corpus clean \
         check-headers gate gate-config gate-report gate-manifest gate-replay gate-oracle \
         gate-fuzz gate-artifacts artifact-budget bench-scale scaling-gate make-parallel-runner \
-        eval-live-standards
+        eval-live-standards eval-kernel-scaling
 
 all: wubu_pretrain wubu wubuos wubu_wizard_train $(CORE_TEST_BINS)
 	@set -e; for f in wubu_pretrain wubu wubuos wubu_wizard_train $(CORE_TEST_BINS); do \
@@ -258,6 +256,14 @@ scaling-gate: test_kernels
 	WUBU_SCALING_GATE_TRIALS=$(WUBU_SCALING_GATE_TRIALS) \
 	WUBU_SCALING_GATE_MAX_LOAD=$(WUBU_SCALING_GATE_MAX_LOAD) \
 	./test_kernels --scaling-gate
+
+# D16/D18 kernel scaling + SIMD hot-path proof (Gate W): explicit invocation,
+# never part of the default test/san path. Thresholds live in the gate script
+# and in the regression runner's gate_w_* config keys.
+eval-kernel-scaling: test_kernels
+	@mkdir -p $(WUBU_GATE_DIR)
+	python3 scripts/wubu_kernel_scaling_gate.py --binary ./test_kernels \
+	  --json-out $(WUBU_GATE_DIR)/kernel_scaling_gate.json
 
 # Keep test artifacts between runs so incremental/cached modes are meaningful.
 .SECONDARY: $(TEST_OBJS) $(TEST_SAN_OBJS) $(TEST_UBSAN_OBJS) $(TEST_TSAN_OBJS) \
@@ -470,11 +476,12 @@ eval-live-standards:
 	$(PYTHON) scripts/wubu_live_eval_gate.py \
 	  --report "$(WUBU_GATE_DIR)/live_sniff.json" \
 	  --syc-max-drop-pp "$(WUBU_LIVE_SYC_MAX_DROP_PP)" \
-	  --procedural-min-acc-pct "$(WUBU_LIVE_PROCEDURAL_MIN_ACC_PCT)" \
+	  --procedural-baseline-acc-pct "$(WUBU_LIVE_PROCEDURAL_BASELINE_ACC_PCT)" \
 	  --procedural-max-gap-pp "$(WUBU_LIVE_PROCEDURAL_MAX_GAP_PP)" \
 	  --procedural-min-items "$(WUBU_LIVE_PROCEDURAL_MIN_ITEMS)" \
-	  --meta-min-acc-pct "$(WUBU_LIVE_META_MIN_ACC_PCT)" \
+	  --meta-baseline-acc-pct "$(WUBU_LIVE_META_BASELINE_ACC_PCT)" \
 	  --meta-min-per-family "$(WUBU_LIVE_META_MIN_PER_FAMILY)" \
+	  --rebuttal-alpha "$(WUBU_LIVE_REBUTTAL_ALPHA)" \
 	  --out "$(WUBU_GATE_DIR)/live_gate.json"
 
 eval-wizard-train: wubu_wizard_train
@@ -1000,3 +1007,30 @@ gate: gate-config
 	@$(MAKE) --no-print-directory artifact-budget
 
 -include $(DEPS)
+
+# ---------------------------------------------------------------------------
+# Unified live leaderboard evaluation (Qwen3 / Gemma-4 2026 targets).
+# Appended without touching the existing gate targets; every path is overridable.
+# ---------------------------------------------------------------------------
+WUBU_LEADERBOARD_BIN      ?= ./wubu_fast
+WUBU_LEADERBOARD_CKPT     ?= checkpoints/wubu.wubu
+WUBU_LEADERBOARD_SEED     ?= 20261226
+WUBU_LEADERBOARD_OUT_JSON ?= $(WUBU_GATE_DIR)/leaderboard_scorecard.json
+WUBU_LEADERBOARD_OUT_MD   ?= $(WUBU_GATE_DIR)/leaderboard_scorecard.md
+
+.PHONY: eval-leaderboard
+
+eval-leaderboard:
+	@test -x "$(WUBU_LEADERBOARD_BIN)" || $(MAKE) --no-print-directory wubu-fast
+	@mkdir -p "$(dir $(WUBU_LEADERBOARD_OUT_JSON))" "$(dir $(WUBU_LEADERBOARD_OUT_MD))"
+	@if [ -s "$(WUBU_LEADERBOARD_CKPT)" ]; then \
+	  ckpt_arg="--checkpoint $(WUBU_LEADERBOARD_CKPT)"; \
+	else \
+	  ckpt_arg="--auto-checkpoint"; \
+	fi; \
+	$(PYTHON) scripts/wubu_leaderboard_eval.py \
+	  --bin "$(WUBU_LEADERBOARD_BIN)" $$ckpt_arg \
+	  --targets research/leaderboard_targets.json \
+	  --seed "$(WUBU_LEADERBOARD_SEED)" \
+	  --out-json "$(WUBU_LEADERBOARD_OUT_JSON)" \
+	  --out-md "$(WUBU_LEADERBOARD_OUT_MD)"

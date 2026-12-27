@@ -21,4 +21,214 @@ fi
 
 export PYTHONPATH="$ROOT_DIR${PYTHONPATH:+:$PYTHONPATH}"
 cd "$ROOT_DIR"
+
+if [ "${1:-}" = "--dry-run" ]; then
+  shift
+  exec "${PYTHON:-python3}" - "$ROOT_DIR" "$@" <<'PYEOF'
+#!/usr/bin/env python3
+"""Strict dry-run self-check for the WuBu GPU Full Send toolset.
+
+Verifies, without touching any GPU or live service:
+  * the isolated AetherHub CLI in /workspace/.venvs/wubu-gpu is runnable,
+  * the five target GPU pool manifest (VRAM/vendor/display names),
+  * the validation-stamp gate refuses unvalidated live launches,
+  * bundle candidate files and emitted JSON leak zero credentials.
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+
+root = Path(sys.argv[1]).resolve()
+extra_args = sys.argv[2:]
+sys.path.insert(0, str(root))
+
+from tools.gpu_full_send import bundle as bundle_mod
+from tools.gpu_full_send import orchestrator
+from tools.gpu_full_send import provider_registry as registry
+
+errors: list[str] = []
+checks: list[dict[str, object]] = []
+
+
+def record(name: str, ok: bool, detail: str) -> bool:
+    checks.append({"name": name, "ok": bool(ok), "detail": detail})
+    if not ok:
+        errors.append(f"{name}: {detail}")
+    return bool(ok)
+
+
+# 1. AetherHub CLI availability in the isolated virtualenv.
+expected_venv = Path(os.environ.get("WUBU_GPU_VENV", "/workspace/.venvs/wubu-gpu"))
+venv_cli = expected_venv / "bin" / "aetherhub"
+venv_cli_ok = venv_cli.is_file() and os.access(venv_cli, os.X_OK)
+adapter = orchestrator.AetherHubAdapter(orchestrator.discover_aetherhub())
+binary_ok = bool(adapter.available and adapter.binary)
+version = adapter.version() if binary_ok else None
+cli_ok = record(
+    "aetherhub_cli",
+    bool(venv_cli_ok and binary_ok and version),
+    f"venv_cli={venv_cli} executable={venv_cli_ok} binary={adapter.binary} version={version}",
+)
+
+# 2. Target free-GPU pool manifest.
+expected_pools = (
+    ("modelscope_amd", ("modelscope", "amd"), 192.0, "rocm"),
+    ("radeon_cloud", ("radeon",), 48.0, "rocm"),
+    ("kaggle_dual_t4", ("kaggle", "t4"), 30.0, "cuda"),
+    ("modelscope_nvidia_a10", ("modelscope", "a10"), 24.0, "cuda"),
+    ("colab_t4", ("colab", "t4"), 15.0, "cuda"),
+)
+providers = list(registry.default_providers())
+manifest_problems = list(registry.validate_registry(providers))
+if len(providers) != len(expected_pools):
+    manifest_problems.append(
+        f"expected {len(expected_pools)} pools, found {len(providers)}"
+    )
+by_key = {provider.key: provider for provider in providers}
+pools_payload: list[dict[str, object]] = []
+for key, name_tokens, vram_gb, vendor in expected_pools:
+    provider = by_key.get(key)
+    if provider is None:
+        manifest_problems.append(f"missing pool {key}")
+        continue
+    display = (provider.display_name or "").lower()
+    if abs(float(provider.vram_gb) - vram_gb) > 1e-6:
+        manifest_problems.append(
+            f"{key}: vram_gb={provider.vram_gb} expected {vram_gb}"
+        )
+    if provider.vendor != vendor:
+        manifest_problems.append(f"{key}: vendor={provider.vendor} expected {vendor}")
+    if not all(token in display for token in name_tokens):
+        manifest_problems.append(
+            f"{key}: display_name={provider.display_name!r} lacks {name_tokens}"
+        )
+    pools_payload.append(
+        {
+            "key": provider.key,
+            "display_name": provider.display_name,
+            "aetherhub_provider": provider.aetherhub_provider,
+            "vendor": provider.vendor,
+            "vram_gb": provider.vram_gb,
+            "priority": provider.priority,
+        }
+    )
+manifest_ok = record(
+    "pool_manifest",
+    not manifest_problems,
+    "five target pools verified" if not manifest_problems else "; ".join(manifest_problems),
+)
+
+# 3. Validation-stamp gating: an unvalidated live launch must be refused.
+state_dir_env = os.environ.get("WUBU_GPU_FULL_SEND_STATE")
+state_dir = (
+    Path(state_dir_env).resolve()
+    if state_dir_env
+    else orchestrator.default_state_dir(root)
+)
+validation = orchestrator.validation_status(root, state_dir)
+with tempfile.TemporaryDirectory(prefix="wubu_gpu_dryrun_") as tmp_state:
+    gate_code, gate_report = orchestrator.launch_plan(
+        root, Path(tmp_state), live=True, force_unvalidated=False
+    )
+gating_refused = gate_code == 2 and "preflight gate refused" in str(
+    gate_report.get("error", "")
+)
+gating_ok = record(
+    "validation_stamp_gating",
+    gating_refused,
+    (
+        f"unvalidated live launch refused (rc={gate_code})"
+        if gating_refused
+        else f"expected refusal rc=2, got rc={gate_code} error={gate_report.get('error')!r}"
+    ),
+)
+
+# 4. Zero secret leakage in bundle candidates and emitted status.
+candidate_paths = bundle_mod._iter_files(
+    root, bundle_mod.DEFAULT_INCLUDE, bundle_mod.FORBIDDEN_GLOBS
+)
+leaks: list[str] = []
+for path in candidate_paths:
+    rel = path.relative_to(root).as_posix()
+    try:
+        bundle_mod._scan_for_secrets(rel, path)
+    except bundle_mod.BundleSecretsError as exc:
+        leaks.append(str(exc))
+secret_env_names = (
+    "MODELSCOPE_API_TOKEN",
+    "MODELSCOPE_ACCESS_TOKEN",
+    "KAGGLE_KEY",
+    "KAGGLE_USERNAME",
+    "COLAB_CREDENTIALS",
+    "AETHERHUB_TOKEN",
+)
+enabled_secret_values = {
+    name: os.environ.get(name, "").strip()
+    for name in secret_env_names
+    if os.environ.get(name, "").strip()
+}
+secret_scan_ok = record(
+    "secret_leak_scan",
+    not leaks,
+    f"{len(candidate_paths)} bundle candidates scanned, {len(leaks)} leaks",
+)
+
+payload = {
+    "schema": "wubu.gpu_full_send.dry_run",
+    "mode": "dry-run",
+    "ok": not errors,
+    "repo_root": str(root),
+    "state_dir": str(state_dir),
+    "extra_args": extra_args,
+    "aetherhub": {
+        "ok": cli_ok,
+        "venv_dir": str(expected_venv),
+        "venv_cli": str(venv_cli),
+        "venv_cli_ok": venv_cli_ok,
+        "binary": str(adapter.binary) if adapter.binary else None,
+        "version": version,
+    },
+    "manifest": {
+        "ok": manifest_ok,
+        "pools": pools_payload,
+    },
+    "validation": {
+        "ok": gating_ok,
+        "validated": bool(validation.get("validated")),
+        "gating_enforced": gating_ok,
+        "stamp_path": str(orchestrator.validation_stamp_path(state_dir)),
+        "reason": validation.get("reason", "validated"),
+    },
+    "secret_scan": {
+        "ok": secret_scan_ok,
+        "files_scanned": len(candidate_paths),
+        "leaks": leaks,
+    },
+    "checks": checks,
+    "errors": errors,
+}
+payload_text = json.dumps(payload, indent=2, sort_keys=True)
+output_leaks = [
+    name for name, value in enabled_secret_values.items() if value in payload_text
+]
+if output_leaks:
+    payload["ok"] = False
+    payload["secret_scan"]["ok"] = False
+    payload["secret_scan"]["output_env_leaks"] = output_leaks
+    payload["errors"].append(
+        "output_env_leaks: credential env values appeared in dry-run status"
+    )
+    payload_text = json.dumps(payload, indent=2, sort_keys=True)
+else:
+    payload["secret_scan"]["output_env_leaks"] = []
+
+print(payload_text)
+sys.exit(0 if payload["ok"] else 1)
+PYEOF
+fi
+
 exec "${PYTHON:-python3}" -m tools.gpu_full_send.orchestrator "$@"

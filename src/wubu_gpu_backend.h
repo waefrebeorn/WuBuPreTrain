@@ -96,8 +96,41 @@ typedef struct WuBuGpuBenchResult {
     bool ok;
 } WuBuGpuBenchResult;
 
+/* Real forward/backward dispatch step probe. Every numerical knob is supplied
+ * by the caller (CLI/model config), never baked into the backend. */
+typedef struct WuBuGpuStepConfig {
+    size_t batch;
+    size_t dim;
+    size_t steps;
+    float curvature;
+    float max_norm;
+    float domain_eps;
+    float rmsnorm_eps;
+    float lr;
+    float input_scale;
+    unsigned int block_size;
+    uint64_t seed;
+} WuBuGpuStepConfig;
+
+typedef struct WuBuGpuStepResult {
+    size_t steps;
+    double initial_loss;
+    double final_loss;
+    double grad_norm;
+    double max_bn2;
+    bool finite;
+    bool decreased;
+    bool ok;
+} WuBuGpuStepResult;
+
 /* Detection and lifecycle. */
 WuBuGpuBackendKind wubu_gpu_detect_device(WuBuGpuDeviceInfo *info);
+/* Select the live dispatch backend from "auto"|"cpu"|"cuda"|"rocm" (also
+ * accepts "hip"). Returns 0 on success, -1 for an unknown backend, -2 when the
+ * requested backend is unavailable in this build/host, and -3 for an invalid
+ * device index. On success the choice becomes the active dispatch backend. */
+int wubu_gpu_select_backend(const char *request, int device_index,
+                            WuBuGpuDeviceInfo *out_info);
 WuBuGpuBackendKind wubu_gpu_active_kind(void);
 const char *wubu_gpu_backend_name(WuBuGpuBackendKind kind);
 int wubu_gpu_global_init(void);
@@ -147,6 +180,10 @@ int wubu_gpu_gemm_f32(const WuBuGpuGemmConfig *cfg,
 
 /* Real throughput micro-benchmark over the batched kernels. */
 int wubu_gpu_self_bench(const WuBuGpuBenchConfig *cfg, WuBuGpuBenchResult *out);
+
+/* Execute real forward/backward steps through the dispatch path (Poincare
+ * expmap, RMSNorm, GEMM and their backward kernels) and report loss/bn2. */
+int wubu_gpu_run_step(const WuBuGpuStepConfig *cfg, WuBuGpuStepResult *out);
 
 #if defined(WUBU_USE_CUDA) && defined(WUBU_USE_HIP)
 #error "Compile with at most one of WUBU_USE_CUDA and WUBU_USE_HIP"
