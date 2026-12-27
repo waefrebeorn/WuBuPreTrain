@@ -465,6 +465,91 @@ int wubu_shard_read_tensor_full(const char *path, const WuBuShard *shard,
                                         out, out_cap, out_count);
 }
 
+/* ------------------------------------------------------------------------- *
+ * Bounded-memory row-block streaming iterator
+ * ------------------------------------------------------------------------- */
+
+int wubu_shard_stream_open(WuBuShardStream *st,
+                           const char *path,
+                           const WuBuShard *shard,
+                           const WuBuShardTensorInfo *tensor,
+                           uint64_t block_rows)
+{
+    (void)shard;
+    if (!st || !path || !path[0] || !tensor) return -1;
+    if (tensor->rank != 2u) return -1;
+    if (tensor->shape[0] == 0u || tensor->shape[1] == 0u) return -1;
+    uint64_t rows = tensor->shape[0];
+    uint64_t cols = tensor->shape[1];
+    if (cols > (uint64_t)UINT32_MAX || rows > (uint64_t)UINT32_MAX) return -1;
+    uint32_t elem = wubu_shard_dtype_size(tensor->dtype);
+    if (elem == 0u) return -1;
+
+    uint64_t max_fit;
+    if (cols > (WUBU_SHARD_SLICE_BUF_BYTES / (uint64_t)elem)) {
+        max_fit = 1u;
+    } else {
+        max_fit = WUBU_SHARD_SLICE_BUF_BYTES / (cols * (uint64_t)elem);
+        if (max_fit == 0u) max_fit = 1u;
+    }
+    if (block_rows == 0u || block_rows > max_fit) block_rows = max_fit;
+
+    memset(st, 0, sizeof(*st));
+    if (snprintf(st->path, sizeof(st->path), "%s", path) < 0) return -1;
+    st->tensor = *tensor;
+    st->cols = cols;
+    st->first_row = 0u;
+    st->next_row = 0u;
+    st->end_row = rows;
+    st->block_rows = block_rows;
+    st->blocks_read = 0u;
+    st->block_elems = (uint64_t)block_rows * cols;
+    if (st->block_elems > (uint64_t)SIZE_MAX) return -1;
+    return 0;
+}
+
+int wubu_shard_stream_next(WuBuShardStream *st,
+                           float *out, size_t out_cap,
+                           uint64_t *out_row_offset,
+                           uint32_t *out_rows)
+{
+    if (!st || !out) return -1;
+    if (out_row_offset) *out_row_offset = st->next_row;
+    if (out_rows) *out_rows = 0u;
+    if (st->next_row >= st->end_row) return 1;
+
+    uint64_t remaining = st->end_row - st->next_row;
+    uint64_t take = (remaining < st->block_rows) ? remaining : st->block_rows;
+    uint64_t need = take * st->cols;
+    if (need == 0u || need > (uint64_t)out_cap) return -1;
+
+    uint64_t start[2] = { st->next_row, 0u };
+    uint64_t count[2] = { take, st->cols };
+    if (wubu_shard_read_tensor_slice(st->path, NULL, &st->tensor, start, count,
+                                     out, out_cap, NULL) != 0) {
+        return -1;
+    }
+    if (out_row_offset) *out_row_offset = st->next_row;
+    if (out_rows) *out_rows = (uint32_t)take;
+    st->next_row += take;
+    st->blocks_read += 1u;
+    return 0;
+}
+
+int wubu_shard_stream_rewind(WuBuShardStream *st)
+{
+    if (!st) return -1;
+    st->next_row = st->first_row;
+    st->blocks_read = 0u;
+    return 0;
+}
+
+void wubu_shard_stream_close(WuBuShardStream *st)
+{
+    if (!st) return;
+    memset(st, 0, sizeof(*st));
+}
+
 int wubu_shard_write(const char *path, const char *name, WuBuShardDtype dtype,
                      const uint64_t *shape, uint32_t rank,
                      const float *data, size_t numel)

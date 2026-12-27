@@ -21,7 +21,7 @@ python3 scripts/stream_parquet.py --dataset HuggingFaceFW/fineweb-edu --config s
 # Live-use + live-adapt interactive REPL:
 ./wubu_fast --load checkpoints/wubu.wubu --live --adapt-steps 3
 
-# Run full strict timeless regression suite (46 gates):
+# Run full strict timeless regression suite (47 gates):
 STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh
 ```
 
@@ -47,7 +47,9 @@ Zero third-party dependencies. Strictly portable `-std=c11 -O2 -Wall -Wextra -We
 
 ## Current Subsystem & Regression Status (`merge/integ-p7p8`)
 
-The strict regression harness (`STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh`) currently runs **46 passing gates** covering timeless naming, zero hardcoded manifold constants, zero-download Parquet streaming, secret scanning, ASan/UBSan cleanliness, SIMD kernel scaling, Devil's Advocacy Board (`Gate S` / `Gate V`), and recent subsystem modules:
+The strict regression harness (`STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh`) currently runs **47 passing gates** covering timeless naming, zero hardcoded manifold constants, zero-download Parquet streaming, secret scanning, ASan/UBSan cleanliness, SIMD kernel scaling, Devil's Advocacy Board (`Gate S` / `Gate V`), and recent subsystem modules:
+
+- **Live Streaming Dory2.0 Mother-Seed Geodesic Grafting (`Gate AS`)** — [`docs/DORY_MOTHER_SEED_LIVE.md`](docs/DORY_MOTHER_SEED_LIVE.md): bounded-memory safetensors row-block streaming, Plato's Key absorption into live `.wubu` checkpoints, geodesic teacher-pool ball-row grafting, verified BPC drop and interior closure `max_bn2 < 0.85`, zero secret leaks (`src/wubu_mother_seed_live.c`, `scripts/wubu_dory_live_graft.py`, `test_mother_seed_live`, `eval-dory-live`). Measured on the deterministic tiny fixture: C driver streams 4 blocks, control BPC `0.9706 -> 0.8246` (drop `0.1460`), `max_bn2 = 0.7225`; Python end-to-end self-test drop `0.3496`; the 64-row live Dory2.0 HTTP-Range probe records a smaller drop (`0.018`) and proves streaming/closure only — these are synthetic-fixture numbers, not a full-scale model-quality claim.
 
 - **Wizard-Native Distillation (`Gate X`)** — [`docs/WIZARD_TRAIN.md`](docs/WIZARD_TRAIN.md): teacher shard synthesis, Poincaré absorption, hyperbolic distillation, numeric BPC/KL/ball gates, and byte-exact reload with preserved `created_unix` provenance (`src/wubu_wizard_train.c`, `wubu_wizard_train`).
 - **Hyperbolic GRPO / RLVR (`Gate AA`)** — [`docs/HYPER_RL.md`](docs/HYPER_RL.md): Riemannian geodesic reward shaping, weakest-link objective, and on-policy distillation (`src/wubu_hyper_rl.c`).
@@ -104,7 +106,7 @@ Full methodology and tables in [`BENCHMARKS.md`](BENCHMARKS.md).
 - **Canonical TinyShakespeare (Karpathy `input.txt`, 1,115,394 bytes, 90/10 split, 4-core persistent hive, 12,609 exact params)**:
   - **WuBu `16 × B_c^4` Nested Poincaré SSM**: **`val_loss = 1.9920`**, **`val_BPC = 2.8739`**, **`val_PPL = 7.33`** at **441,483 tok/s** (3.48 s for 1.536M tokens on CPU)
   - Parameter-Matched Euclidean SSM: `val_loss = 1.9972`, `val_BPC = 2.8813`, `val_PPL = 7.37`
-- **Verification**: Strict portable C11 (`-std=c11 -O2 -Wall -Wextra -Werror`) + ASan/UBSan (`make san`: 0 leaks, 0 UB) + **46/46** regression gates in `STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh`.
+- **Verification**: Strict portable C11 (`-std=c11 -O2 -Wall -Wextra -Werror`) + ASan/UBSan (`make san`: 0 leaks, 0 UB) + **47/47** regression gates in `STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh`.
 - **Hot-Path Fusion (`Gate AH`, CPU-only, AVX-512F+FMA box, not yet red-team audited)**: fused RMSNorm **10.9×** and online softmax **8.5×** over the scalar reference (max relative error `1.4e-7` across 14 shapes), **0** scalar `exp`/`log` calls on the fused softmax hot path, full-model **162,821 tok/s** vs **102,409 tok/s** scalar (**1.59×**, BPC delta `3.3e-9`), and **3.99×** aggregate 4-worker scaling (per-core drop `0.19%`). One core of an AVX-512F+FMA CPU; results will differ on other ISAs.
 - **Gate AG — Two-Regime Paged-KV Evicted Recall (synthetic CPU fixtures: `needles = 9`, `probe_bytes = 1 MiB`, `page_tokens = 128`, `window_tokens = 256`, `topk_pages = 1`, `n_heads = 4`, `retrieval_heads = 3`)**:
   - `evicted_paged_recall = 1.000`, `resident_recall = 1.000`, `depth_gap_pp = 0.00`

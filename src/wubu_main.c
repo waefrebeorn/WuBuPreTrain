@@ -8,6 +8,7 @@
 #include "wubu_ball_moe.h"
 #include "wubu_physics_scale.h"
 #include "wubu_wizard_shard.h"
+#include "wubu_mother_seed_live.h"
 #include "wubu_ball_ttc.h"
 #include "wubu_curriculum.h"
 #include "wubu_elastic_loop.h"
@@ -2488,6 +2489,9 @@ static void print_usage(const char *prog)
            "             [--loops K] [--contrastive-loop gamma]\n", prog);
     printf("  Seed:   %s --absorb-mother-seed <slice.safetensors> [--scale tiny|base|cluster]\n"
            "             [--d-model D] [--save <out.wubu>]\n", prog);
+    printf("  Graft:  %s --graft-mother-seed <shard.safetensors> [--graft-block-rows N]\n"
+           "             [--graft-teacher-balls <balls.safetensors>] [--val <val.txt>]\n"
+           "             [--graft-steps N] [--graft-bn2-max B] [--save <out.wubu>]\n", prog);
 }
 
 static void write_scorecard_json(const char *path, const WuBuModel *m,
@@ -2918,6 +2922,17 @@ int main(int argc, char **argv)
     bool   zephyr_selftest  = false;
     bool   plato_key_selftest = false;
     const char *absorb_mother_seed_path = NULL;
+    uint32_t absorb_row_offset = 0u;
+    const char *graft_mother_seed_path = NULL;
+    const char *graft_teacher_balls_path = NULL;
+    uint64_t graft_block_rows = 0u;
+    uint64_t graft_max_rows = 0u;
+    int      graft_steps = 0;
+    int      graft_batch = 0;
+    double   graft_lr = 0.0;
+    double   graft_bn2_max = 0.0;
+    double   graft_min_bpc_drop = -1.0;
+    double   graft_alpha = -1.0;
     int    mtp_warmup_steps = 0;
     /* Wave 5B: KVFS + 1M context + 512K max-gen + Domain 01/02/05 CLI flags */
     const char *kvfs_dir = NULL;
@@ -3310,6 +3325,17 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--zephyr-selftest") == 0)              zephyr_selftest = true;
         else if (strcmp(argv[i], "--plato-key-selftest") == 0)           plato_key_selftest = true;
         else if (strcmp(argv[i], "--absorb-mother-seed") == 0 && i + 1 < argc) absorb_mother_seed_path = argv[++i];
+        else if (strcmp(argv[i], "--absorb-row-offset") == 0 && i + 1 < argc) absorb_row_offset = (uint32_t)strtoul(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--graft-mother-seed") == 0 && i + 1 < argc) graft_mother_seed_path = argv[++i];
+        else if (strcmp(argv[i], "--graft-teacher-balls") == 0 && i + 1 < argc) graft_teacher_balls_path = argv[++i];
+        else if (strcmp(argv[i], "--graft-block-rows") == 0 && i + 1 < argc) graft_block_rows = (uint64_t)strtoull(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--graft-max-rows") == 0 && i + 1 < argc) graft_max_rows = (uint64_t)strtoull(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--graft-steps") == 0 && i + 1 < argc) graft_steps = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--graft-batch") == 0 && i + 1 < argc) graft_batch = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--graft-lr") == 0 && i + 1 < argc) graft_lr = atof(argv[++i]);
+        else if (strcmp(argv[i], "--graft-bn2-max") == 0 && i + 1 < argc) graft_bn2_max = atof(argv[++i]);
+        else if (strcmp(argv[i], "--graft-min-bpc-drop") == 0 && i + 1 < argc) graft_min_bpc_drop = atof(argv[++i]);
+        else if (strcmp(argv[i], "--graft-alpha") == 0 && i + 1 < argc) graft_alpha = atof(argv[++i]);
         else if (strcmp(argv[i], "--delta-rank") == 0 && i + 1 < argc) {
             delta_rank = atoi(argv[++i]);
             if (delta_rank < 0) delta_rank = 0;
@@ -4892,6 +4918,46 @@ int main(int argc, char **argv)
         return rc;
     }
 
+    if (graft_mother_seed_path) {
+        WuBuMotherSeedLiveCfg gcfg;
+        wubu_mother_seed_live_default_cfg(&gcfg);
+        gcfg.shard_path = graft_mother_seed_path;
+        gcfg.ball_path = graft_teacher_balls_path;
+        gcfg.train_path = train_path;
+        gcfg.val_path = val_path;
+        gcfg.warm_start_path = load_path;
+        gcfg.save_path = save_path;
+        if (graft_block_rows > 0u) gcfg.block_rows = graft_block_rows;
+        if (graft_max_rows > 0u) gcfg.max_rows = graft_max_rows;
+        if (graft_steps > 0) gcfg.steps = (size_t)graft_steps;
+        if (graft_batch > 0) gcfg.batch_size = (uint32_t)graft_batch;
+        if (graft_lr > 0.0) { gcfg.lr_max = graft_lr; gcfg.lr_min = graft_lr * 0.1; }
+        if (graft_bn2_max > 0.0) gcfg.bn2_max = graft_bn2_max;
+        if (graft_min_bpc_drop >= 0.0) gcfg.min_bpc_drop = graft_min_bpc_drop;
+        if (graft_alpha >= 0.0) gcfg.graft_alpha = graft_alpha;
+        gcfg.seed = seed;
+        if (d_model_cli > 0)  gcfg.d_model  = (uint32_t)d_model_cli;
+        if (n_layers_cli > 0) gcfg.n_layers = (uint32_t)n_layers_cli;
+        if (n_heads_cli > 0)  gcfg.n_heads  = (uint32_t)n_heads_cli;
+
+        WuBuMotherSeedLiveReport grep;
+        memset(&grep, 0, sizeof(grep));
+        int grc = wubu_mother_seed_live_run(&gcfg, &grep);
+        printf("[WuBu mother-seed live] blocks=%llu rows_grafted=%llu pool_rows=%llu "
+               "spectral=%.4f cos_corr_min=%.4f max_bn2=%.4f interior_ok=%d "
+               "control_bpc=%.4f absorbed_bpc=%.4f grafted_bpc=%.4f bpc_drop=%.4f "
+               "bpc_drop_ok=%d reload_exact=%d status=%d\n",
+               (unsigned long long)grep.blocks_streamed,
+               (unsigned long long)grep.rows_grafted,
+               (unsigned long long)grep.pool_rows_grafted,
+               grep.spectral_energy, grep.cosine_corr_min, grep.max_bn2,
+               grep.interior_ok ? 1 : 0,
+               grep.control_bpc, grep.absorbed_bpc, grep.grafted_bpc,
+               grep.bpc_drop, grep.bpc_drop_ok ? 1 : 0,
+               grep.reload_exact ? 1 : 0, grep.status);
+        return (grc == 0) ? 0 : 1;
+    }
+
     if (absorb_mother_seed_path) {
         WuBuConfig cfg = wubu_preset(scale);
         if (d_model_cli > 0)  cfg.d_model  = (uint32_t)d_model_cli;
@@ -4922,7 +4988,7 @@ int main(int argc, char **argv)
         WuBuMotherSeedCfg mcfg;
         wubu_mother_seed_default_cfg(&mcfg);
         mcfg.seed = (uint32_t)(seed & 0xFFFFFFFFu);
-        uint32_t row_off = 0u;
+        uint32_t row_off = absorb_row_offset;
         size_t n_absorbed = 0u;
         uint64_t t_rows = 0u;
         double energy_sum = 0.0, corr_min = 1.0, max_bn2 = 0.0;

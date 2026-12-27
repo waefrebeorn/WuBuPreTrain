@@ -111,6 +111,7 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_wizard_shard.c \
         src/wubu_wizard_train.c \
         src/wubu_wizard_distill.c \
+        src/wubu_mother_seed_live.c \
         src/wubu_elastic_loop.c \
         src/wubu_hive_mesh.c \
         src/wubu_os.c \
@@ -138,7 +139,7 @@ TEST_EXTRA_SRCS := src/wubu_ball_moe.c \
 
 TEST_SUITES := aether_sync ball_moe ball_ssm ball_ttc bitball byte_patch curriculum dory_mother_seed \
                fastgemm flex_infer flex_train hive_mesh hyper_rl kernels kv_recall kvfs_pager math_plato_distill mla_canvas \
-               mtp_spec nemo_data nemo_guard_eval nemo_gym nemo_opt nemo_speech omni_bridge omni_reason omni_systems omni_unify omni_world physics_scale \
+               mother_seed_live mtp_spec nemo_data nemo_guard_eval nemo_gym nemo_opt nemo_speech omni_bridge omni_reason omni_systems omni_unify omni_world physics_scale \
                plato_absorb riemann_opt rlvr_kvfs_tool standards_gate wizard_distill wizard_train wubu_gpu_backend \
                wubu_os wubu_os_agent wubu_os_tool_rl wubu_pretrain fastpath
 TEST_BINS        := $(addprefix test_,$(TEST_SUITES))
@@ -181,7 +182,8 @@ SERIAL_BATCH   := $(filter $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(T
         check-headers gate gate-config gate-report gate-manifest gate-replay gate-oracle \
         gate-fuzz gate-artifacts artifact-budget bench-scale scaling-gate make-parallel-runner \
         eval-live-standards eval-kernel-scaling eval-hyper-rl eval-kv-recall eval-fastgemm eval-fastpath \
-        eval-wubuos-agent eval-aether-sync eval-wubuos-tool-rl eval-teacher-pool
+        eval-wubuos-agent eval-aether-sync eval-wubuos-tool-rl eval-teacher-pool \
+        eval-dory-live
 
 all: wubu_pretrain wubu wubuos wubu_wizard_train $(CORE_TEST_BINS)
 	@set -e; for f in wubu_pretrain wubu wubuos wubu_wizard_train $(CORE_TEST_BINS); do \
@@ -400,6 +402,26 @@ eval-teacher-pool:
 	  --backoff-base-ms "$(WUBU_TEACHER_POOL_BACKOFF_BASE_MS)" \
 	  --backoff-max-ms "$(WUBU_TEACHER_POOL_BACKOFF_MAX_MS)" \
 	  --max-attempts "$(WUBU_TEACHER_POOL_MAX_ATTEMPTS)"
+
+# Gate AS: live streaming Dory2.0 mother-seed graft + Gate AR teacher pool bridge.
+WUBU_DORY_LIVE_OUT_JSON       ?= $(WUBU_GATE_DIR)/dory_mother_seed_live.json
+WUBU_DORY_LIVE_BLOCK_ROWS     ?= 64
+WUBU_DORY_LIVE_STEPS          ?= 40
+WUBU_DORY_LIVE_BATCH          ?= 4
+WUBU_DORY_LIVE_BN2_MAX        ?= 0.85
+WUBU_DORY_LIVE_MIN_BPC_DROP   ?= 0.05
+WUBU_DORY_LIVE_SEED           ?= 42
+eval-dory-live: wubu_fast test_mother_seed_live
+	@mkdir -p $(WUBU_GATE_DIR)
+	./test_mother_seed_live
+	python3 scripts/wubu_dory_live_graft.py --self-test \
+	  --block-rows "$(WUBU_DORY_LIVE_BLOCK_ROWS)" \
+	  --steps "$(WUBU_DORY_LIVE_STEPS)" \
+	  --batch "$(WUBU_DORY_LIVE_BATCH)" \
+	  --bn2-max "$(WUBU_DORY_LIVE_BN2_MAX)" \
+	  --min-bpc-drop "$(WUBU_DORY_LIVE_MIN_BPC_DROP)" \
+	  --seed "$(WUBU_DORY_LIVE_SEED)" \
+	  --out "$(WUBU_DORY_LIVE_OUT_JSON)"
 
 # Gate AF: verifiable skill-generalization curriculum (D10/D11/D12).
 # Thresholds live in the gate script and in the regression runner's gate_af_* keys.
