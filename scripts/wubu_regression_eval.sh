@@ -3980,6 +3980,49 @@ PYAJ
   fi
 }
 
+gate_AS() {
+  gate_begin AS local
+  local dir="${GATE_TMP}/as"
+  local report="${dir}/plumber.json"
+  local log="${dir}/plumber.log"
+  mkdir -p "$dir"
+  if ! python3 scripts/wubu_plumber_check.py --json >"$report" 2>"$log"; then
+    tail -n 60 "$report" "$log" >&2 2>/dev/null || true
+    gate_fail AS "Gate AS: plumber check reports unwired modules or dead CLI flags" E_PLUMBER
+    return
+  fi
+  local ok=1
+  if ! (
+    flock 8
+    make -j"$NPROC" test_plumber_e2e
+  ) 8>"$TEST_GATE_LOCK" >>"$log" 2>&1; then
+    ok=0
+  elif ! ./test_plumber_e2e >>"$log" 2>&1; then
+    ok=0
+  fi
+  if [ "$ok" -eq 1 ] && python3 - "$report" <<'PYAS'
+import json, sys
+doc = json.load(open(sys.argv[1]))
+assert doc.get("ok") is True
+assert not doc.get("unwired_modules")
+assert not doc.get("cli_flags_problems")
+PYAS
+  then
+    local detail
+    detail="$(python3 - "$report" <<'PYAS2'
+import json, sys
+d = json.load(open(sys.argv[1]))
+print("wired=%d/%d cli_flags_problems=%d"
+      % (d["modules_wired"], d["modules_total"], len(d["cli_flags_problems"])))
+PYAS2
+)"
+    gate_pass "Gate AS: full-system plumber check + unified e2e pipeline passed ($detail)" AS
+  else
+    tail -n 80 "$log" "$report" >&2 2>/dev/null || true
+    gate_fail AS "Gate AS: unified plumber e2e pipeline failed" E_PLUMBER
+  fi
+}
+
 # ---- Scheduler ---------------------------------------------------------------
 
 gate_AL() {
@@ -4321,8 +4364,8 @@ declare -A GATE_DEPS=(
   [AE]="" [AF]="E" [AI]="E" [AJ]="E" [AM]="E" [AN]="" [AO]="" [AP]="E" [AQ]="E" [AR]="E"
 )
 
-GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR)
-SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR)
+GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS)
+SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS)
 
 deps_done() {
   local id="$1" dep

@@ -20,6 +20,13 @@
 #include "wubu_fastpath.h"
 #include "wubu_kv_recall.h"
 #include "wubu_wizard_distill.h"
+#include "wubu_flex_train.h"
+#include "wubu_fastgemm.h"
+#include "wubu_aether_sync.h"
+#include "wubu_omni_unify.h"
+#include "wubu_omni_world.h"
+#include "wubu_omni_reason.h"
+#include "wubu_omni_systems.h"
 /* The live CLI binary links the tested core module translation units directly so
  * --ttc-budget and --curriculum execute the exact same implementations that the
  * unit suites verify (they remain test units in Makefile SRCS-free binaries).
@@ -2510,6 +2517,9 @@ static void print_usage(const char *prog)
            "             [--loops K] [--contrastive-loop gamma]\n", prog);
     printf("  Seed:   %s --absorb-mother-seed <slice.safetensors> [--scale tiny|base|cluster]\n"
            "             [--d-model D] [--save <out.wubu>]\n", prog);
+    printf("  Plumb:  %s --kv-recall | --hyper-rl | --wizard-distill | --flex-train |\n"
+           "             --fastgemm | --aether-sync | --omni-world | --omni-reason |\n"
+           "             --omni-unify | --omni-systems | --fastpath (model hot path fuse)\n", prog);
 }
 
 static void write_scorecard_json(const char *path, const WuBuModel *m,
@@ -3212,6 +3222,402 @@ static int wubu_cli_wizard_distill_run(const WuBuCliWizardDistill *o, uint64_t s
     return rc == 0 ? 0 : 1;
 }
 
+/* ------------------------------------------------------------------------- */
+/* Phase 10 plumber check: one real runtime path per production subsystem.   */
+/* ------------------------------------------------------------------------- */
+
+typedef struct {
+    double        scale;
+    const double *target;
+} WuBuPlumberGradCtx;
+
+static int wubu_plumber_local_grad(const double *w, size_t dim, void *ctx,
+                                   double *grad_out)
+{
+    const WuBuPlumberGradCtx *gc = (const WuBuPlumberGradCtx *)ctx;
+    if (!gc || !grad_out) return -1;
+    for (size_t i = 0u; i < dim; i++) {
+        double tgt = gc->target ? gc->target[i] : 0.0;
+        grad_out[i] = gc->scale * (w[i] - tgt);
+    }
+    return 0;
+}
+
+static int run_aether_sync_mode(uint64_t seed)
+{
+    const uint32_t dim = 8u;
+    const size_t n_pools = 4u;
+    WuBuAetherSyncCfg cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.n_pools = n_pools;
+    cfg.dim = dim;
+    cfg.inner_steps = 2u;
+    cfg.n_tokens_per_step = 16u;
+    cfg.curvature = 1.0;
+    cfg.max_bn2 = 0.80;
+    cfg.inner_lr = 0.25;
+    cfg.outer_lr = 1.0;
+    cfg.momentum = 0.35;
+    cfg.staleness_decay = 0.10;
+    cfg.consensus_blend = 0.35;
+    cfg.max_tangent_norm = 4.0;
+    cfg.local_noise = 0.05;
+    cfg.speed_spread = 2.0;
+    cfg.donor_lr = 0.5;
+    cfg.donor_forget_tol = 1.0;
+    cfg.donor_steps = 2u;
+    cfg.eps = 1e-9;
+    cfg.bpc_scale = 1000.0;
+    cfg.value_bytes = sizeof(double);
+    cfg.seed = seed ? seed : 1ull;
+
+    double shared[8];
+    double targets[4][8];
+    for (uint32_t i = 0u; i < dim; i++) {
+        shared[i] = 0.01 * (double)((int)(cfg.seed % 7u) - 3);
+        for (size_t p = 0u; p < n_pools; p++)
+            targets[p][i] = 0.05 * (double)((int)((p + i) % 5u) - 2);
+    }
+    WuBuAetherSyncState st;
+    if (wubu_aether_sync_init(&st, shared, &cfg, NULL, NULL) != 0) {
+        fprintf(stderr, "ERROR: --aether-sync init failed\n");
+        return 1;
+    }
+    int rc = 0;
+    double max_bn2 = 0.0;
+    WuBuAetherRoundReport rrep;
+    memset(&rrep, 0, sizeof(rrep));
+    for (size_t round = 0u; round < 2u && rc == 0; round++) {
+        for (size_t p = 0u; p < n_pools; p++) {
+            WuBuPlumberGradCtx gc;
+            gc.scale = 1.0;
+            gc.target = targets[p];
+            if (wubu_aether_sync_run_local(&st, &cfg, p,
+                                           wubu_plumber_local_grad, &gc) != 0) {
+                rc = 1;
+                break;
+            }
+        }
+        if (rc == 0 && wubu_aether_sync_outer_step(&st, &cfg, &rrep) != 0) rc = 1;
+        if (st.max_bn2_seen > max_bn2) max_bn2 = st.max_bn2_seen;
+    }
+    double comms_diloco = 0.0, comms_sync = 0.0;
+    (void)wubu_aether_sync_comms(&cfg, n_pools, &comms_diloco, &comms_sync);
+    bool finite = wubu_aether_sync_vec_finite(st.shared, dim);
+    printf("[WuBu AETHER-SYNC] pools=%zu rounds=%llu active=%zu max_bn2=%.4f "
+           "diloco_bytes=%.2f sync_bytes=%.2f finite=%d\n",
+           n_pools, (unsigned long long)st.round, rrep.active_pools, max_bn2,
+           comms_diloco, comms_sync, finite ? 1 : 0);
+    wubu_aether_sync_free(&st);
+    return (rc == 0 && finite && max_bn2 <= cfg.max_bn2 + 1e-9) ? 0 : 1;
+}
+
+static int run_fastgemm_mode(uint64_t seed)
+{
+    const uint32_t M = 8u, N = 16u, K = 16u;
+    WuBuBitBallCfg bcfg;
+    wubu_bitball_default_cfg(&bcfg, N, K);
+    WuBuBitBallMatrix mat;
+    if (wubu_bitball_matrix_init(&mat, &bcfg) != 0) {
+        fprintf(stderr, "ERROR: --fastgemm bitball init failed\n");
+        return 1;
+    }
+    size_t cells = (size_t)N * (size_t)K;
+    double *weights = (double *)malloc(cells * sizeof(double));
+    if (!weights) {
+        wubu_bitball_matrix_free(&mat);
+        return 1;
+    }
+    uint64_t rng = seed ? seed : 1ull;
+    for (size_t i = 0u; i < cells; i++) {
+        rng = rng * UINT64_C(6364136223846793005) + UINT64_C(1442695040888963407);
+        weights[i] = (double)((int64_t)(rng >> 11) % 1000 - 500) / 500.0;
+    }
+    int rc = wubu_bitball_matrix_quantize(&mat, weights);
+    free(weights);
+    if (rc != 0) {
+        wubu_bitball_matrix_free(&mat);
+        fprintf(stderr, "ERROR: --fastgemm bitball quantize failed\n");
+        return 1;
+    }
+    float *A = (float *)malloc((size_t)M * (size_t)K * sizeof(float));
+    float *C = (float *)malloc((size_t)M * (size_t)N * sizeof(float));
+    if (!A || !C) {
+        free(A); free(C);
+        wubu_bitball_matrix_free(&mat);
+        return 1;
+    }
+    for (size_t i = 0u; i < (size_t)M * (size_t)K; i++) {
+        rng = rng * UINT64_C(2862933555777941757) + UINT64_C(3037000493);
+        A[i] = (float)(((double)(rng >> 11) / 4503599627370496.0) - 0.5);
+    }
+    WuBuFastGemmCfg fcfg;
+    wubu_fastgemm_default_cfg(&fcfg);
+    wubu_fastgemm_traffic_reset();
+    rc |= wubu_fastgemm_bitball(A, M, &mat, C, &fcfg);
+    size_t traffic = wubu_fastgemm_traffic_bytes();
+
+    /* Flash-hyperbolic attention: fused vs dense reference parity. */
+    const size_t seq = 4u, dim = 4u;
+    float Q[16], Kk[16], V[16], out_f[16], out_r[16];
+    for (size_t i = 0u; i < seq * dim; i++) {
+        rng = rng * UINT64_C(6364136223846793005) + UINT64_C(1442695040888963407);
+        double u = (double)(rng >> 11) / 4503599627370496.0;
+        Q[i]  = (float)(0.1 * (u - 0.5));
+        Kk[i] = (float)(0.1 * (u - 0.3));
+        V[i]  = (float)(0.2 * (u - 0.5));
+    }
+    WuBuFastHyperAttnCfg hcfg;
+    hcfg.curvature = 0.5f;
+    hcfg.q_block = 2u;
+    hcfg.k_block = 2u;
+    hcfg.temperature = 1.0f;
+    hcfg.eps = 1e-6f;
+    rc |= wubu_fast_hyper_attn(Q, Kk, V, seq, dim, &hcfg, out_f);
+    rc |= wubu_fast_hyper_attn_ref(Q, Kk, V, seq, dim, &hcfg, out_r);
+    double max_diff = 0.0;
+    bool finite = true;
+    for (size_t i = 0u; i < seq * dim; i++) {
+        if (!isfinite(out_f[i]) || !isfinite(out_r[i])) finite = false;
+        double d = fabs((double)out_f[i] - (double)out_r[i]);
+        if (d > max_diff) max_diff = d;
+    }
+    bool c_finite = true;
+    for (size_t i = 0u; i < (size_t)M * (size_t)N; i++)
+        if (!isfinite(C[i])) c_finite = false;
+
+    printf("[WuBu FASTGEMM] isa=%s gemm=%ux%ux%u traffic_bytes=%zu attn_max_diff=%.3e "
+           "finite=%d\n", wubu_fastgemm_isa_name(wubu_fastgemm_active_isa()),
+           M, N, K, traffic, max_diff, (finite && c_finite) ? 1 : 0);
+    free(A);
+    free(C);
+    wubu_bitball_matrix_free(&mat);
+    return (rc == 0 && finite && c_finite && max_diff < 1e-4) ? 0 : 1;
+}
+
+static int run_flex_train_mode(uint64_t seed)
+{
+    uint64_t rng = seed ? seed : 1ull;
+    int rc = 0;
+
+    WuBuMlaCfg mcfg;
+    wubu_mla_default_cfg(&mcfg);
+    mcfg.d_model = 8u;
+    mcfg.n_heads = 2u;
+    mcfg.d_head = 4u;
+    mcfg.d_latent = 4u;
+    mcfg.d_rope = 2u;
+    WuBuMla mla;
+    if (wubu_mla_init(&mla, &mcfg, rng) != 0) {
+        fprintf(stderr, "ERROR: --flex-train MLA init failed\n");
+        return 1;
+    }
+    const size_t T = 4u;
+    double h[4u * 8u];
+    for (size_t i = 0u; i < T * mcfg.d_model; i++) {
+        rng = wubu_flex_splitmix64(&rng);
+        h[i] = 0.1 * ((double)(rng >> 11) / 4503599627370496.0 - 0.5);
+    }
+    double out[4u * 8u];
+    double max_bn2 = 0.0;
+    rc |= wubu_mla_forward(&mla, h, T, out, &max_bn2);
+    double kv_ratio = wubu_mla_kv_compression_ratio(&mcfg);
+    wubu_mla_destroy(&mla);
+
+    WuBuMtpCfg tcfg;
+    wubu_mtp_default_cfg(&tcfg);
+    tcfg.vocab_size = 16u;
+    tcfg.d_model = 8u;
+    tcfg.n_heads = 3u;
+    tcfg.context_window = 4u;
+    WuBuMtp mtp;
+    if (rc == 0 && wubu_mtp_init(&mtp, &tcfg, rng) == 0) {
+        uint32_t toks[4] = { 1u, 5u, 9u, 13u };
+        double mtp_loss = 0.0;
+        double per_head[3] = { 0.0, 0.0, 0.0 };
+        rc |= wubu_mtp_loss_and_grad(&mtp, toks, 4u, &mtp_loss, per_head);
+        rc |= wubu_mtp_adam_step(&mtp, 0.01, 0.9, 0.999, 1e-8, 0.0);
+        wubu_mtp_destroy(&mtp);
+        if (!isfinite(mtp_loss)) rc = 1;
+    } else {
+        rc = 1;
+    }
+
+    WuBuCanvasCfg ccfg;
+    wubu_canvas_default_cfg(&ccfg);
+    WuBuCanvas cv;
+    if (rc == 0 && wubu_canvas_init(&cv, &ccfg) == 0) {
+        size_t root = 0u;
+        rc |= wubu_canvas_add_page(&cv, SIZE_MAX, 0.0, 0.0, &root);
+        double patch[4] = { 0.1, 0.2, 0.3, 0.4 };
+        double readback[4] = { 0.0, 0.0, 0.0, 0.0 };
+        rc |= wubu_canvas_patch_write(&cv, root, 1u, 1u, 2u, 2u, patch);
+        rc |= wubu_canvas_patch_read(&cv, root, 1u, 1u, 2u, 2u, readback);
+        double coord_bn2 = wubu_canvas_max_coord_bn2(&cv, root);
+        if (coord_bn2 >= 0.85) rc = 1;
+        wubu_canvas_destroy(&cv);
+    } else {
+        rc = 1;
+    }
+
+    printf("[WuBu FLEX-TRAIN] mla_kv_ratio=%.2f max_bn2=%.4f mtp_loss_finite=1 rc=%d\n",
+           kv_ratio, max_bn2, rc);
+    return (rc == 0 && max_bn2 < 0.85) ? 0 : 1;
+}
+
+static int run_hyper_rl_mode(uint64_t seed, uint32_t steps, uint32_t group)
+{
+    WuBuHyperRlTrainCfg cfg;
+    wubu_hyper_rl_train_default_cfg(&cfg);
+    if (steps >= 1u && steps <= 4096u) cfg.steps = steps;
+    if (group >= 2u && group <= 128u) cfg.group_size = group;
+    if (seed != 0u) cfg.seed = seed;
+    WuBuHyperRlGateStats st;
+    memset(&st, 0, sizeof(st));
+    int rc = wubu_hyper_rl_gate_run(&cfg, &st);
+    printf("[WuBu HYPER-RL] steps=%u group=%u pass_before=%.3f pass_after_worst=%.3f "
+           "heldout_gain_pp=%.2f max_bn2=%.4f collapse=%u nonverifiable=%u finite=%d\n",
+           st.steps_completed, cfg.group_size, st.pass_before,
+           st.pass_after_worst, st.held_out_pass_gain_pp, st.max_bn2,
+           st.collapse_events, st.nonverifiable_rewards, st.finite);
+    bool ok = rc == 0 && st.finite != 0 && st.max_bn2 <= cfg.shape.max_bn2 + 1e-9 &&
+              st.collapse_events == 0u && st.nonverifiable_rewards == 0u;
+    return ok ? 0 : 1;
+}
+
+static int run_omni_world_mode(uint64_t seed)
+{
+    WuBuWorldCfg cfg;
+    wubu_world_default_cfg(&cfg, 4u);
+    const double c = cfg.parent_curvature;
+    double frames[3u * 4u];
+    for (size_t i = 0u; i < 3u * 4u; i++)
+        frames[i] = 0.08 * (double)((int)((i + seed) % 5u) - 2) *
+                    ((i & 1u) ? -1.0 : 1.0);
+    double out[3u * 4u];
+    int rc = wubu_world_causal_transport(frames, 3u, 4u, c, 0.5, out);
+    WuBuWorldEpisodicBank bank;
+    rc |= wubu_world_episodic_init(&bank, 4u, 8u, c);
+    for (size_t i = 0u; i < 3u && rc == 0; i++)
+        rc |= wubu_world_episodic_push(&bank, out + i * 4u, (double)i);
+    size_t idx[2] = { 0u, 0u };
+    size_t found = (rc == 0) ? wubu_world_episodic_retrieve(&bank, out, 2u, idx) : 0u;
+    double fused[4] = { 0.0, 0.0, 0.0, 0.0 };
+    if (rc == 0)
+        rc |= wubu_world_episodic_recall_fuse(&bank, out, 2u, fused, NULL);
+    double chi = wubu_world_operating_point(c, fused, 4u);
+    bool finite = isfinite(chi);
+    for (size_t i = 0u; i < 4u; i++) if (!isfinite(fused[i])) finite = false;
+    wubu_world_episodic_free(&bank);
+    printf("[WuBu OMNI-WORLD] retrievals=%zu chi=%.4f finite=%d rc=%d\n",
+           found, chi, finite ? 1 : 0, rc);
+    return (rc == 0 && finite) ? 0 : 1;
+}
+
+static int run_omni_reason_mode(uint64_t seed)
+{
+    WuBuReasonHeadCfg hcfg;
+    wubu_reason_head_default_cfg(&hcfg);
+    double logits[8];
+    for (size_t i = 0u; i < 8u; i++) logits[i] = 0.2 * (double)i - 0.5;
+    double zl = wubu_reason_z_loss(logits, 8u, &hcfg);
+    int rc = wubu_reason_softcap(logits, 8u, hcfg.logit_softcap);
+
+    WuBuReasonFlowCfg fcfg;
+    wubu_reason_flow_default_cfg(&fcfg);
+    uint64_t rng = seed ? seed : 1ull;
+    double t = wubu_reason_flow_sample_timestep(&fcfg, &rng);
+    double tv[8], pv[8];
+    for (size_t i = 0u; i < 8u; i++) {
+        rng = wubu_reason_rng_next(&rng);
+        double u = (double)(rng >> 11) / 4503599627370496.0;
+        tv[i] = u - 0.5;
+        pv[i] = 0.5 * u - 0.25;
+    }
+    double flow = wubu_reason_flow_matching_loss(tv, pv, 8u);
+    double lam = wubu_reason_flow_lambda(&fcfg, 2.1, flow);
+    double transf = wubu_reason_transfusion_loss(2.1, flow, lam);
+
+    WuBuReasonCurriculumCfg ccfg;
+    wubu_reason_curriculum_default_cfg(&ccfg);
+    WuBuReasonCurriculumPlan plan;
+    memset(&plan, 0, sizeof(plan));
+    rc |= wubu_reason_curriculum_plan(0.5, &ccfg, &plan);
+
+    WuBuReasonZClipCfg zcfg;
+    wubu_reason_zclip_default_cfg(&zcfg, 4u);
+    WuBuReasonZClip zst;
+    wubu_reason_zclip_init(&zst, &zcfg);
+    double clip = 1.0;
+    for (uint32_t i = 0u; i < 64u; i++)
+        clip = wubu_reason_zclip_update(&zst, i % 4u, 0.1 + 0.01 * (double)i);
+
+    WuBuReasonGroupLrCfg gcfg;
+    wubu_reason_group_lr_default_cfg(&gcfg);
+    double lrm = wubu_reason_group_lr(&gcfg, WUBU_REASON_GROUP_BACKBONE, 100u, 1.0);
+
+    bool finite = isfinite(zl) && isfinite(t) && isfinite(flow) && isfinite(lam) &&
+                  isfinite(transf) && isfinite(clip) && isfinite(lrm);
+    printf("[WuBu OMNI-REASON] z_loss=%.4f flow=%.4f lambda=%.4f transf=%.4f "
+           "timestep=%.4f stage=%u clip=%.4f lr=%.4f finite=%d\n",
+           zl, flow, lam, transf, t, plan.stage, clip, lrm, finite ? 1 : 0);
+    return (rc == 0 && finite) ? 0 : 1;
+}
+
+static int run_omni_systems_mode(uint64_t seed)
+{
+    uint8_t rgb[16u * 16u * 3u];
+    char gt[256];
+    uint64_t digest = 0u;
+    WuBuSynthDocCfg dcfg;
+    wubu_sys_synth_doc_default_cfg(&dcfg, 16u, 16u, WUBU_SYNTH_DOC_OCR);
+    dcfg.seed = seed;
+    int rc = wubu_sys_synth_doc_generate(&dcfg, "WuBu 42", rgb, sizeof(rgb),
+                                        gt, sizeof(gt), &digest);
+    WuBuTelemetry tel;
+    wubu_sys_telemetry_init(&tel);
+    rc |= wubu_sys_telemetry_add(&tel, WUBU_TELEM_TEXT, 32u, 1.5, 0.02,
+                                 20.0, 0.9, 0.2, 0.3);
+    char json[1024];
+    double macro_loss = 0.0, mean_chi = 0.0;
+    rc |= wubu_sys_telemetry_json(&tel, json, sizeof(json), &macro_loss, &mean_chi);
+    uint64_t h = wubu_sys_hash_bytes(rgb, sizeof(rgb), seed);
+    bool finite = isfinite(macro_loss) && isfinite(mean_chi);
+    printf("[WuBu OMNI-SYSTEMS] synth_digest=%016llx hash=%016llx macro_loss=%.4f "
+           "mean_chi=%.4f finite=%d rc=%d\n",
+           (unsigned long long)digest, (unsigned long long)h, macro_loss, mean_chi,
+           finite ? 1 : 0, rc);
+    return (rc == 0 && finite && digest != 0u && h != 0u) ? 0 : 1;
+}
+
+static int run_omni_unify_mode(uint64_t seed)
+{
+    WuBuOmniUnifyCfg cfg;
+    wubu_omni_unify_default_cfg(&cfg);
+    if (seed != 0u) cfg.seed = seed;
+    WuBuOmniLiveHarness h;
+    if (wubu_omni_live_init(&h, &cfg) != 0) {
+        fprintf(stderr, "ERROR: --omni-unify live harness init failed\n");
+        return 1;
+    }
+    static const uint8_t text[] = "WuBu omni unified live pipeline";
+    int rc = wubu_omni_live_push_text(&h, text, sizeof(text) - 1u);
+    uint8_t rgb[16u * 16u * 3u];
+    for (size_t i = 0u; i < sizeof(rgb); i++)
+        rgb[i] = (uint8_t)((i * 37u + (size_t)seed) & 0xFFu);
+    if (rc == 0) rc = wubu_omni_live_push_rgb(&h, rgb, 16u, 16u);
+    uint32_t ntok = 0u;
+    if (rc == 0) rc = wubu_omni_live_step(&h, &ntok);
+    char json[2048];
+    int jrc = wubu_omni_telemetry_json(&h.telemetry, json, sizeof(json));
+    printf("[WuBu OMNI-UNIFY] steps=%u tokens=%u text=%u image=%u audio=%u "
+           "video=%u action=%u json_ok=%d rc=%d\n",
+           h.n_steps, ntok, h.n_text_items, h.n_image_items, h.n_audio_items,
+           h.n_video_items, h.n_action_items, jrc == 0 ? 1 : 0, rc);
+    wubu_omni_live_free(&h);
+    return (rc == 0 && jrc == 0 && ntok > 0u) ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
     const char *train_path   = NULL;
@@ -3413,6 +3819,15 @@ int main(int argc, char **argv)
     bool     wizard_distill   = false;
     WuBuCliWizardDistill wiz_opts;
     memset(&wiz_opts, 0, sizeof(wiz_opts));
+
+    /* Phase 10 plumber switches: every one dispatches a real production path. */
+    bool   fastgemm_cli        = false;
+    bool   flex_train_cli      = false;
+    bool   aether_sync_cli     = false;
+    bool   omni_world_cli      = false;
+    bool   omni_reason_cli     = false;
+    bool   omni_unify_cli      = false;
+    bool   omni_systems_cli    = false;
 
     int    has_attn_window     = 0;
     int    has_attn_c_init     = 0;
@@ -4543,6 +4958,13 @@ int main(int argc, char **argv)
             bitball_batch = (v > 0) ? (uint32_t)v : 1u;
         }
         else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc)         seed         = (uint64_t)strtoull(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--fastgemm") == 0)                     fastgemm_cli = true;
+        else if (strcmp(argv[i], "--flex-train") == 0)                   flex_train_cli = true;
+        else if (strcmp(argv[i], "--aether-sync") == 0)                  aether_sync_cli = true;
+        else if (strcmp(argv[i], "--omni-world") == 0)                   omni_world_cli = true;
+        else if (strcmp(argv[i], "--omni-reason") == 0)                  omni_reason_cli = true;
+        else if (strcmp(argv[i], "--omni-unify") == 0)                   omni_unify_cli = true;
+        else if (strcmp(argv[i], "--omni-systems") == 0)                 omni_systems_cli = true;
         else if (strcmp(argv[i], "--scale") == 0 && i + 1 < argc) {
             const char *sc = argv[++i];
             if      (strcmp(sc, "tiny") == 0)    scale = WUBU_SCALE_TINY;
@@ -4922,6 +5344,7 @@ int main(int argc, char **argv)
                 return 1;
             }
             cfg.euclidean_mode = euclid_mode ? 1u : 0u;
+            if (has_fastpath_cli) cfg.fastpath = fastpath_cli;
         if (omni_vocab) cfg.vocab_size = WUBU_OMNI_VOCAB_SIZE;
             if (loops > 0) cfg.n_loops = (uint32_t)loops;
             if (has_loop_alpha) cfg.loop_alpha = (float)loop_alpha;
@@ -5696,6 +6119,17 @@ int main(int argc, char **argv)
         return wubu_plato_key_selftest();
     }
 
+    if (aether_sync_cli)     return run_aether_sync_mode(seed);
+    if (fastgemm_cli)        return run_fastgemm_mode(seed);
+    if (flex_train_cli)      return run_flex_train_mode(seed);
+    if (hyper_rl && !train_path && !stream_stdin && !eval_path && !eval_lp_path &&
+        !load_path && !resume_path)
+        return run_hyper_rl_mode(seed, hyper_rl_steps, hyper_rl_group);
+    if (omni_world_cli)      return run_omni_world_mode(seed);
+    if (omni_reason_cli)     return run_omni_reason_mode(seed);
+    if (omni_systems_cli)    return run_omni_systems_mode(seed);
+    if (omni_unify_cli)      return run_omni_unify_mode(seed);
+
     if (kv_fs_dir && !train_path && !stream_stdin && !eval_path && !eval_lp_path &&
         !load_path && eval_needle_len == 0u) {
         WuBuKVFSConfig kcfg;
@@ -5868,6 +6302,7 @@ int main(int argc, char **argv)
             fprintf(stderr, "ERROR: cannot load checkpoint %s\n", eval_path);
             return 1;
         }
+        if (has_fastpath_cli) m.cfg.fastpath = fastpath_cli;
         if (has_mtp_steps || has_mtp_depth || has_ngram_buckets || has_mtp_weight || has_patch_size || has_patch_entropy || has_patch_mode || has_patch_max_bytes || has_patch_ctx_scale || any_wave3_override(&w3)) {
             WuBuConfig ov = m.cfg;
             if (has_mtp_steps) ov.mtp_steps = (uint32_t)mtp_steps;
@@ -6024,6 +6459,7 @@ int main(int argc, char **argv)
             fprintf(stderr, "ERROR: cannot load checkpoint %s\n", load_path);
             return 1;
         }
+        if (has_fastpath_cli) m.cfg.fastpath = fastpath_cli;
         if (has_mtp_steps || has_mtp_depth || has_ngram_buckets || has_mtp_weight || has_patch_size || has_patch_entropy || has_patch_mode || has_patch_max_bytes || has_patch_ctx_scale || any_wave3_override(&w3)) {
             WuBuConfig ov = m.cfg;
             if (has_mtp_steps) ov.mtp_steps = (uint32_t)mtp_steps;
