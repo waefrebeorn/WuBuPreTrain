@@ -1881,6 +1881,123 @@ static void test_wallclock_bpc_comparison(void)
     free(val);
 }
 
+static void test_patch_bounds_regression(void)
+{
+    printf("[Test 40] Byte-patch bound regression: odd/boundary chunks, zero/max edges\n");
+    WuBuBytePatchCfg cfg;
+    wubu_byte_patch_default_cfg(&cfg);
+    cfg.dim = 8u;
+    cfg.ngram_order = 2u;
+    cfg.hash_buckets = 1024u;
+    cfg.min_patch_bytes = 2u;
+    cfg.target_patch_bytes = 8u;
+    cfg.max_patch_bytes = 16u;
+    cfg.entropy_threshold_bits = 2.0;
+
+    /* Zero-length edge case is a valid, empty plan. */
+    WuBuBytePatchPlan empty;
+    wubu_byte_patch_plan_init(&empty);
+    CHECK(wubu_byte_patch_plan_build_entropy(&cfg, NULL, 0u,
+                                             WUBU_BYTE_CLASS_AUTO, &empty) == 0,
+          "zero-length byte patch plan builds");
+    CHECK(empty.count == 0u && empty.total_bytes == 0u,
+          "zero-length plan contains no patches");
+    wubu_byte_patch_plan_free(&empty);
+
+    static const char unit[] =
+        "int merge(uint8_t *p, size_t n) { return n > 0; }\n"
+        "static WuBuBytePatchCfg cfg; wubu_byte_patch_default_cfg(&cfg);\n"
+        "if (items[read].start <= items[write - 1].end) { merge(); }\n"
+        "/* \xe2\x80\x94 na\xc3\xafve \xe2\x82\xac */ int f(uint8_t *b, size_t n){return n>0;}\n";
+    uint8_t sample[512];
+    size_t sample_len = 0u;
+    while (sample_len + (sizeof(unit) - 1u) < sizeof(sample)) {
+        memcpy(sample + sample_len, unit, sizeof(unit) - 1u);
+        sample_len += sizeof(unit) - 1u;
+    }
+    CHECK(sample_len > 256u, "boundary sample assembled (%zu bytes)", sample_len);
+
+    const size_t odd_lengths[] = {1u, 2u, 3u, 5u, 7u, 17u, 31u, 63u, 129u, 256u};
+    for (size_t k = 0; k < sizeof(odd_lengths) / sizeof(odd_lengths[0]); k++) {
+        size_t n = odd_lengths[k];
+        if (n > sample_len) n = sample_len;
+        WuBuBytePatchPlan plan;
+        wubu_byte_patch_plan_init(&plan);
+        CHECK(wubu_byte_patch_plan_build_entropy(&cfg, sample, n,
+                                                 WUBU_BYTE_CLASS_AUTO, &plan) == 0,
+              "odd chunk length %zu plans", n);
+        CHECK(wubu_byte_patch_plan_validate(&plan, n) == 0,
+              "odd chunk length %zu validates", n);
+        CHECK(wubu_byte_patch_plan_is_monotonic(&plan) == 1,
+              "odd chunk length %zu monotonic", n);
+        CHECK(plan.total_bytes == n,
+              "odd chunk length %zu covers every byte", n);
+        wubu_byte_patch_plan_free(&plan);
+    }
+
+    /* Boundary snapping can stretch a planned patch beyond max_patch_bytes.
+     * The live model must keep every positional lookup inside its P-row
+     * encoder/decoder position tables regardless of the planned length. */
+    WuBuBytePatchPlan big;
+    wubu_byte_patch_plan_init(&big);
+    CHECK(wubu_byte_patch_plan_build_entropy(&cfg, sample, sample_len,
+                                             WUBU_BYTE_CLASS_AUTO, &big) == 0 &&
+          wubu_byte_patch_plan_validate(&big, sample_len) == 0,
+          "boundary sample plans losslessly");
+
+    const uint32_t max_patch_choices[] = {2u, WUBU_MODEL_MAX_PATCH_SIZE};
+    for (size_t mpi = 0; mpi < sizeof(max_patch_choices) / sizeof(max_patch_choices[0]); mpi++) {
+        WuBuConfig mcfg = wubu_preset(WUBU_SCALE_TINY);
+        mcfg.n_layers = 2u;
+        mcfg.d_model = 32u;
+        mcfg.n_heads = 4u;
+        mcfg.d_ff = 64u;
+        mcfg.ctx_len = 16u;
+        mcfg.patch_mode = 1u;
+        mcfg.patch_max_bytes = max_patch_choices[mpi];
+        mcfg.patch_entropy_thresh = 2.0f;
+        mcfg.patch_ctx_scale = 2.0f;
+        WuBuModel m;
+        int init_ok = (wubu_init(&m, &mcfg, 9090ULL + mpi) == 0);
+        CHECK(init_ok, "boundary model initializes (patch_max_bytes=%u)",
+              max_patch_choices[mpi]);
+        if (!init_ok) continue;
+        double *grad = (double *)calloc(m.n_params, sizeof(double));
+        CHECK(grad != NULL, "boundary gradient buffer allocated");
+        if (grad) {
+            const size_t seq_lens[] = {1u, 3u, 17u, 64u, 129u, 256u};
+            for (size_t k = 0; k < sizeof(seq_lens) / sizeof(seq_lens[0]); k++) {
+                size_t n = seq_lens[k];
+                if (n > sample_len) n = sample_len;
+                memset(grad, 0, m.n_params * sizeof(double));
+                double loss = wubu_seq_forward_backward(&m, sample, n, grad, NULL);
+                CHECK(isfinite(loss),
+                      "boundary forward/backward finite (len=%zu, loss=%.4f)", n, loss);
+                int finite_grad = 1;
+                for (size_t i = 0; i < m.n_params; i++) {
+                    if (!isfinite(grad[i])) { finite_grad = 0; break; }
+                }
+                CHECK(finite_grad, "boundary gradient finite (len=%zu)", n);
+            }
+            free(grad);
+        }
+        wubu_free(&m);
+    }
+
+    CHECK(wubu_seq_forward_backward(NULL, sample, 1u, NULL, NULL) < 0.0,
+          "null model rejected");
+    WuBuConfig zcfg = wubu_preset(WUBU_SCALE_TINY);
+    zcfg.patch_mode = 1u;
+    zcfg.patch_max_bytes = WUBU_MODEL_MAX_PATCH_SIZE;
+    WuBuModel zm;
+    if (wubu_init(&zm, &zcfg, 5150ULL) == 0) {
+        CHECK(wubu_seq_forward_backward(&zm, sample, 0u, NULL, NULL) < 0.0,
+              "zero-length sequence rejected");
+        wubu_free(&zm);
+    }
+    wubu_byte_patch_plan_free(&big);
+}
+
 int main(void)
 {
     test_cfg_defaults();
@@ -1922,6 +2039,7 @@ int main(void)
     test_blt_fd_gradient();
     test_live_model_entropy_patching();
     test_wallclock_bpc_comparison();
+    test_patch_bounds_regression();
 
     printf("RESULT pass=%d fail=%d total=%d\n",
            g_pass, g_fail, g_pass + g_fail);

@@ -4704,10 +4704,18 @@ static double seq_forward_backward_impl(const WuBuModel *m,
         if (wubu_byte_patch_plan_build_entropy(
                 &pcfg, tokens, T, WUBU_BYTE_CLASS_AUTO, &bp_plan) == 0 &&
             bp_plan.count > 0u) {
-            M = bp_plan.count;
-            TB = (M > 1u) ? (M - 1u) : 0u;
-            patch_start = (size_t *)malloc(M * sizeof(size_t));
-            patch_len = (size_t *)malloc(M * sizeof(size_t));
+            /* The inner encoder/decoder position tables hold P rows each, so
+             * patch offsets must stay below P.  Boundary snapping can stretch a
+             * planned patch past pcfg.max_patch_bytes, so subdivide any such
+             * patch into capacity-sized chunks while preserving byte coverage. */
+            const size_t chunk_cap = (P > 0u) ? P : 1u;
+            size_t sub_count = 0u;
+            for (size_t mm = 0; mm < bp_plan.count; mm++) {
+                size_t plen = (size_t)bp_plan.patches[mm].length;
+                sub_count += (plen + chunk_cap - 1u) / chunk_cap;
+            }
+            patch_start = (size_t *)malloc(sub_count * sizeof(size_t));
+            patch_len = (size_t *)malloc(sub_count * sizeof(size_t));
             patch_of = (uint32_t *)malloc(T * sizeof(uint32_t));
             if (!patch_start || !patch_len || !patch_of) {
                 free(patch_start);
@@ -4718,13 +4726,24 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 wubu_byte_patch_plan_free(&bp_plan);
                 return 0.0;
             }
-            for (size_t mm = 0; mm < M; mm++) {
-                patch_start[mm] = (size_t)bp_plan.patches[mm].start;
-                patch_len[mm] = (size_t)bp_plan.patches[mm].length;
-                for (size_t q = 0; q < patch_len[mm]; q++) {
-                    patch_of[patch_start[mm] + q] = (uint32_t)mm;
+            size_t sub = 0u;
+            for (size_t mm = 0; mm < bp_plan.count; mm++) {
+                size_t start = (size_t)bp_plan.patches[mm].start;
+                size_t remaining = (size_t)bp_plan.patches[mm].length;
+                while (remaining > 0u) {
+                    size_t chunk = (remaining < chunk_cap) ? remaining : chunk_cap;
+                    patch_start[sub] = start;
+                    patch_len[sub] = chunk;
+                    for (size_t q = 0; q < chunk; q++) {
+                        patch_of[start + q] = (uint32_t)sub;
+                    }
+                    start += chunk;
+                    remaining -= chunk;
+                    sub++;
                 }
             }
+            M = sub;
+            TB = (M > 1u) ? (M - 1u) : 0u;
         }
         wubu_byte_patch_plan_free(&bp_plan);
     }
