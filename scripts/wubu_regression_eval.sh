@@ -2416,7 +2416,9 @@ gate_AG() {
     --seed "$CFG_GATE_AG_SEED" \
     >>"$log" 2>&1
   local rc=$?
-  if [ "$rc" -eq 0 ] && [ -s "$out" ] && python3 - "$out" <<'PYAG'
+  if [ "$rc" -eq 0 ] && [ -s "$out" ] && \
+     python3 tests/test_redteam_gate_parsers.py GateAGFailClosed >>"$log" 2>&1 && \
+     python3 - "$out" <<'PYAG'
 import json, math, sys
 doc = json.load(open(sys.argv[1]))
 assert doc.get("schema") == "wubu.kv_recall_gate_result/1"
@@ -2483,7 +2485,9 @@ gate_AH() {
     --model-iters "$CFG_GATE_AH_MODEL_ITERS" \
     >>"$log" 2>&1
   local rc=$?
-  if [ "$rc" -eq 0 ] && [ -s "$out" ] && python3 - "$out" <<'PYAH'
+  if [ "$rc" -eq 0 ] && [ -s "$out" ] && \
+     python3 tests/test_redteam_gate_parsers.py GateAHFailClosed >>"$log" 2>&1 && \
+     python3 - "$out" <<'PYAH'
 import json, math, sys
 doc = json.load(open(sys.argv[1]))
 assert doc.get("schema") == "wubu.fastpath_gate_result/1"
@@ -2539,7 +2543,9 @@ gate_AI() {
     --seed "$CFG_GATE_AI_SEED" \
     >>"$log" 2>&1
   local rc=$?
-  if [ "$rc" -eq 0 ] && [ -s "$out" ] && python3 - "$out" <<'PYAI'
+  if [ "$rc" -eq 0 ] && [ -s "$out" ] && \
+     python3 tests/test_redteam_gate_parsers.py GateAIAndPlantedFixtures >>"$log" 2>&1 && \
+     python3 - "$out" <<'PYAI'
 import json, math, sys
 doc = json.load(open(sys.argv[1]))
 assert doc.get("schema") == "wubu.os_tool_rl_gate_result/1"
@@ -3950,6 +3956,9 @@ gate_AJ() {
       --max-sniff-regress-pp "$CFG_GATE_AJ_MAX_SNIFF_REGRESS_PP" >>"$log" 2>&1 || ok=0
   fi
   if [ "$ok" -eq 1 ]; then
+    python3 tests/test_redteam_gate_parsers.py GateAJFailClosed >>"$log" 2>&1 || ok=0
+  fi
+  if [ "$ok" -eq 1 ]; then
     local summary
     summary="$(python3 - "$report" <<'PYAJ'
 import json, sys
@@ -4270,6 +4279,9 @@ gate_AF() {
          --family-floor-pct "$CFG_GATE_AF_FAMILY_FLOOR_PCT" \
          --alpha "$CFG_GATE_AF_ALPHA" \
          --out "$dir/gate_af.json" >"$dir/gate.log" 2>&1; then
+      ok=0
+    elif ! python3 tests/test_redteam_gate_parsers.py GateAFFailClosed \
+         >"$dir/fixture.log" 2>&1; then
       ok=0
     fi
   fi
