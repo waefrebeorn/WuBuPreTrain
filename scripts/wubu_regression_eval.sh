@@ -239,6 +239,12 @@ CONFIG_SPEC = {
     "gate_ar_backoff_base_ms": {"default": 50,    "type": "int",   "min": 1,      "max": 10000},
     "gate_ar_backoff_max_ms":  {"default": 800,   "type": "int",   "min": 1,      "max": 60000},
     "gate_ar_max_attempts":    {"default": 3,     "type": "int",   "min": 1,      "max": 32},
+    "gate_au_block_rows":      {"default": 64,    "type": "int",   "min": 1,      "max": 4096},
+    "gate_au_steps":           {"default": 40,    "type": "int",   "min": 1,      "max": 10000},
+    "gate_au_batch":           {"default": 4,     "type": "int",   "min": 1,      "max": 512},
+    "gate_au_bn2_max":         {"default": 0.85,  "type": "float", "min": 0.000001, "max": 0.999999},
+    "gate_au_min_bpc_drop":    {"default": 0.05,  "type": "float", "min": 0.0,    "max": 100.0},
+    "gate_au_seed":            {"default": 42,    "type": "int",   "min": 0,      "max": 2147483647},
     "gate_aj_donors":          {"default": 2,      "type": "int",   "min": 1,     "max": 8},
     "gate_aj_eval_tokens":     {"default": 500000, "type": "int",   "min": 1024,  "max": 4000000},
     "gate_aj_steps":           {"default": 600,    "type": "int",   "min": 1,     "max": 100000},
@@ -857,6 +863,12 @@ def cmd_bootstrap(argv):
         "CFG_GATE_AR_BACKOFF_BASE_MS": values["gate_ar_backoff_base_ms"],
         "CFG_GATE_AR_BACKOFF_MAX_MS": values["gate_ar_backoff_max_ms"],
         "CFG_GATE_AR_MAX_ATTEMPTS": values["gate_ar_max_attempts"],
+        "CFG_GATE_AU_BLOCK_ROWS": values["gate_au_block_rows"],
+        "CFG_GATE_AU_STEPS": values["gate_au_steps"],
+        "CFG_GATE_AU_BATCH": values["gate_au_batch"],
+        "CFG_GATE_AU_BN2_MAX": values["gate_au_bn2_max"],
+        "CFG_GATE_AU_MIN_BPC_DROP": values["gate_au_min_bpc_drop"],
+        "CFG_GATE_AU_SEED": values["gate_au_seed"],
         "CFG_GATE_AJ_DONORS": values["gate_aj_donors"],
         "CFG_GATE_AJ_EVAL_TOKENS": values["gate_aj_eval_tokens"],
         "CFG_GATE_AJ_STEPS": values["gate_aj_steps"],
@@ -1559,6 +1571,9 @@ def cmd_self_test(argv):
                  "gate_ar_min_pairs": 6, "gate_ar_min_rotation_steps": 24,
                  "gate_ar_backoff_base_ms": 25, "gate_ar_backoff_max_ms": 500,
                  "gate_ar_max_attempts": 5,
+                 "gate_au_block_rows": 32, "gate_au_steps": 5,
+                 "gate_au_batch": 2, "gate_au_bn2_max": 0.8,
+                 "gate_au_min_bpc_drop": 0.02, "gate_au_seed": 7,
                  "gate_aj_donors": 2, "gate_aj_eval_tokens": 2048,
                  "gate_aj_steps": 5, "gate_aj_teacher_steps": 3,
                  "gate_aj_min_bpc_gain": 0.02, "gate_aj_max_bpc_gap": 0.4,
@@ -1626,9 +1641,9 @@ def cmd_self_test(argv):
                  "gate_ap_min_author_gaps": 2,
                  "gate_ap_train_steps": 2,
                  "gate_ap_seed": 7,
-                 "gate_as_train_tasks": 2, "gate_as_heldout_tasks": 2,
-                 "gate_as_steps": 4, "gate_as_seed": 7,
-                 "gate_as_max_bn2": 0.8, "gate_as_max_kl": 0.9,
+                 "gate_at_train_tasks": 2, "gate_at_heldout_tasks": 2,
+                 "gate_au_steps": 4, "gate_au_seed": 7,
+                 "gate_at_max_bn2": 0.8, "gate_at_max_kl": 0.9,
                  "artifact_budget_mb": 10.0,
                  "history_max_records": 5, "seed": 7, "fuzz_lengths": 10,
                  "fuzz_seed": 9, "offline": "online"}
@@ -2793,6 +2808,101 @@ PYAR2
   else
     tail -n 40 "$log" >&2
     gate_fail AR "Gate AR: multi-key teacher/embedding RLHF pool gate failed" E_TEACHER_POOL
+  fi
+}
+
+gate_AU() {
+  exec 8>"$TEST_GATE_LOCK"
+  flock 8
+  gate_begin AU local
+  local log="${GATE_TMP}/mother_seed_live.log"
+  local out="${GATE_TMP}/mother_seed_live.out"
+  local pyout="${GATE_TMP}/dory_live_selftest.json"
+  reset_test_scratch
+  make -j"$NPROC" test_mother_seed_live >"$log" 2>&1
+  local build_rc=$?
+  if [ "$build_rc" -ne 0 ]; then
+    tail -n 20 "$log" >&2
+    gate_fail AU "Gate AU: mother_seed_live test binary build failed" E_BUILD
+    return
+  fi
+  ./test_mother_seed_live >"$out" 2>>"$log"
+  local rc=$?
+  if [ "$rc" -eq 0 ] && python3 - "$out" "$CFG_GATE_AU_BN2_MAX" \
+       "$CFG_GATE_AU_MIN_BPC_DROP" <<'PYAS'
+import json, math, sys
+txt = open(sys.argv[1], errors="ignore").read()
+marker = "MOTHER_SEED_LIVE_GATE_JSON "
+payload = None
+for line in txt.splitlines():
+    idx = line.find(marker)
+    if idx >= 0:
+        payload = line[idx + len(marker):].strip()
+        break
+assert payload is not None, "missing MOTHER_SEED_LIVE_GATE_JSON"
+doc = json.loads(payload)
+assert doc.get("schema") == "wubu.mother_seed_live_gate/1"
+bn2_max = float(sys.argv[2])
+min_drop = float(sys.argv[3])
+for key in ("blocks_streamed", "rows_grafted", "spectral_energy",
+            "cosine_corr_min", "absorb_max_bn2", "max_bn2",
+            "control_bpc", "absorbed_bpc", "grafted_bpc", "bpc_drop"):
+    assert math.isfinite(float(doc[key])), key
+assert int(doc["blocks_streamed"]) >= 2
+assert int(doc["rows_grafted"]) >= 64
+assert float(doc["spectral_energy"]) >= 0.80
+assert float(doc["cosine_corr_min"]) >= 0.85
+assert float(doc["max_bn2"]) < bn2_max
+assert float(doc["grafted_bpc"]) < float(doc["control_bpc"])
+assert float(doc["bpc_drop"]) >= min_drop
+assert doc["interior_ok"] is True and doc["bpc_drop_ok"] is True
+assert doc["reload_exact"] is True and doc["finite"] is True
+assert int(doc["checks_failed"]) == 0
+PYAS
+  then
+    if ! python3 scripts/wubu_dory_live_graft.py --self-test \
+         --block-rows "$CFG_GATE_AU_BLOCK_ROWS" \
+         --steps "$CFG_GATE_AU_STEPS" \
+         --batch "$CFG_GATE_AU_BATCH" \
+         --bn2-max "$CFG_GATE_AU_BN2_MAX" \
+         --min-bpc-drop "$CFG_GATE_AU_MIN_BPC_DROP" \
+         --seed "$CFG_GATE_AU_SEED" \
+         --out "$pyout" >"${GATE_TMP}/dory_live_selftest.log" 2>&1; then
+      tail -n 20 "${GATE_TMP}/dory_live_selftest.log" >&2
+      gate_fail AU "Gate AU: streaming Dory2.0 live graft self-test failed" E_DORY_LIVE
+      return
+    fi
+    if [ ! -s "$pyout" ] || ! python3 - "$pyout" "$CFG_GATE_AU_BN2_MAX" \
+         "$CFG_GATE_AU_MIN_BPC_DROP" <<'PYAS2'
+import json, math, sys
+doc = json.load(open(sys.argv[1]))
+assert doc.get("schema") == "wubu.dory_mother_seed_live/1"
+assert doc.get("passed") is True
+m = doc["metrics"]
+assert int(m.get("secret_leaks", 1)) == 0
+assert int(m.get("stream_blocks", 0)) >= 2
+assert int(m.get("pool_rows", 0)) >= 1
+assert math.isfinite(float(m.get("pool_max_bn2", 1.0)))
+assert float(m["pool_max_bn2"]) < float(sys.argv[2])
+live = m["live"]
+assert int(live.get("returncode", 1)) == 0
+assert float(live["max_bn2"]) < float(sys.argv[2])
+assert float(live["bpc_drop"]) >= float(sys.argv[3])
+assert int(live.get("pool_rows", 0)) == int(m["pool_rows"])
+inc = m["incremental"]
+assert int(inc["rows"]) >= 64
+assert float(inc["max_bn2"]) < float(sys.argv[2])
+PYAS2
+    then
+      tail -n 40 "${GATE_TMP}/dory_live_selftest.log" >&2
+      gate_fail AU "Gate AU: streaming Dory2.0 live graft report failed schema/metrics checks" E_DORY_LIVE
+      return
+    fi
+    gate_pass "Gate AU: live streaming Dory2.0 mother-seed graft + Gate AR teacher-pool embeddings passed (BPC drop >= ${CFG_GATE_AU_MIN_BPC_DROP}, interior closure max_bn2 < ${CFG_GATE_AU_BN2_MAX}, 0 secret leaks)" AU
+  else
+    tail -n 30 "$out" >&2
+    tail -n 20 "$log" >&2
+    gate_fail AU "Gate AU: mother-seed live gate failed" E_DORY_LIVE
   fi
 }
 
@@ -4479,11 +4589,11 @@ declare -A GATE_DEPS=(
   [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [D16]="F2" [H]="" [M]=""
   [N]="D16" [N0]="" [O]="E" [P]="E F1" [Q]="E" [R]="E F1 F2" [T]="N" [U]=""
   [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O" [V]="O" [W]="E" [X]="E" [Y]="E" [Z]="E" [AA]="E" [AB]="E" [AC]="E" [AD]="E" [AG]="E" [AH]="E"
-  [AE]="" [AF]="E" [AI]="E" [AJ]="E" [AM]="E" [AN]="" [AO]="" [AP]="E" [AQ]="E" [AR]="E" [AS]="" [AT]=""
+  [AE]="" [AF]="E" [AI]="E" [AJ]="E" [AM]="E" [AN]="" [AO]="" [AP]="E" [AQ]="E" [AR]="E" [AS]="" [AT]="" [AU]="E"
 )
 
-GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT)
-SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT)
+GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU)
+SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU)
 
 deps_done() {
   local id="$1" dep

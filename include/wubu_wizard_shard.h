@@ -77,6 +77,52 @@ int wubu_shard_read_tensor_full(const char *path, const WuBuShard *shard,
                                 const WuBuShardTensorInfo *tensor,
                                 float *out, size_t out_cap, size_t *out_count);
 
+/* ------------------------------------------------------------------------- *
+ * Bounded-memory row-block streaming iterator
+ *
+ * Streams a 2-D tensor out of a safetensors shard one row block at a time.
+ * Each block is read through the same bounded (<= 16 MiB) slice reader, so a
+ * caller can consume a multi-gigabyte embedding table without ever holding
+ * more than one block in RAM. Nothing about the block size is hardcoded:
+ * block_rows == 0 derives the largest block that fits the shard buffer, and
+ * explicit values are clamped to that bound.
+ * ------------------------------------------------------------------------- */
+
+typedef struct {
+    char                 path[512];
+    WuBuShardTensorInfo  tensor;
+    uint64_t             cols;
+    uint64_t             first_row;
+    uint64_t             next_row;
+    uint64_t             end_row;
+    uint64_t             block_rows;
+    uint64_t             blocks_read;
+    uint64_t             block_elems;   /* element capacity of one block */
+} WuBuShardStream;
+
+/* Open a stream over `tensor` (must be 2-D). `first_row` is 0; call
+ * wubu_shard_stream_rewind() to restart, or open with block_rows == 0 to pick
+ * the maximum block that fits WUBU_SHARD_SLICE_BUF_BYTES. Returns 0 on ok. */
+int  wubu_shard_stream_open(WuBuShardStream *st,
+                            const char *path,
+                            const WuBuShard *shard,
+                            const WuBuShardTensorInfo *tensor,
+                            uint64_t block_rows);
+
+/* Read the next row block into `out` (row-major [rows, cols]). `out_cap` is
+ * the element capacity of `out` and must be >= st->block_elems.
+ * Returns 0 with out_row_offset and out_rows set, 1 at end of tensor, -1 error. */
+int  wubu_shard_stream_next(WuBuShardStream *st,
+                            float *out, size_t out_cap,
+                            uint64_t *out_row_offset,
+                            uint32_t *out_rows);
+
+/* Restart the stream at first_row and clear the block counter. */
+int  wubu_shard_stream_rewind(WuBuShardStream *st);
+
+/* Release any internal state owned by the stream (idempotent). */
+void wubu_shard_stream_close(WuBuShardStream *st);
+
 /* Write a single-tensor safetensors file (used by tests and offline self-test). */
 int wubu_shard_write(const char *path, const char *name, WuBuShardDtype dtype,
                      const uint64_t *shape, uint32_t rank,
