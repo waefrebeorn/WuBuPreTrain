@@ -35,7 +35,10 @@ cd "$ROOT_DIR"
 
 NPROC="$(nproc 2>/dev/null || echo 2)"
 STRICT_TIMELESS="${STRICT_TIMELESS:-0}"
-REG_TMP="$(mktemp -d "${TMPDIR:-/tmp}/wubu_reg.XXXXXX")"
+# Keep transient gate scratch inside the worktree: Gate N runs suites under a
+# private tmpfs mounted at /tmp, which would hide binaries residing in /tmp.
+mkdir -p "$ROOT_DIR/obj"
+REG_TMP="$(mktemp -d "${ROOT_DIR}/obj/gate_run.XXXXXX")"
 trap 'rm -rf "$REG_TMP"' EXIT
 
 LIB_DIR="${REG_TMP}/lib"
@@ -90,10 +93,19 @@ CONFIG_SPEC = {
     "smoke_steps":             {"default": 20,     "type": "int",   "min": 1,     "max": 10000},
     "smoke_batch":             {"default": 4,      "type": "int",   "min": 1,     "max": 512},
     "smoke_workers":           {"default": 2,      "type": "int",   "min": 1,     "max": 64},
+    "scaling_gate_min_speedup": {"default": 1.05,  "type": "float", "min": 1.0,   "max": 64.0},
+    "scaling_gate_steps":      {"default": 2,      "type": "int",   "min": 1,     "max": 1000},
+    "scaling_gate_batch":      {"default": 4,      "type": "int",   "min": 1,     "max": 512},
+    "scaling_gate_workers":    {"default": 4,      "type": "int",   "min": 1,     "max": 64},
     "min_test_suites":         {"default": 13,     "type": "int",   "min": 1,     "max": 1000},
     "min_sniff_checks":        {"default": 18,     "type": "int",   "min": 0,     "max": 10000},
     "min_board_checks":        {"default": 5,      "type": "int",   "min": 0,     "max": 10000},
     "min_docket_charges":      {"default": 28,     "type": "int",   "min": 0,     "max": 10000},
+    "sniff_train_steps":       {"default": 100,    "type": "int",   "min": 1,     "max": 10000},
+    "min_sycophancy_collapse_ratio": {"default": 0.50, "type": "float", "min": 0.0, "max": 1.0},
+    "max_sycophancy_drop_pp":  {"default": 10.0,   "type": "float", "min": 0.0,   "max": 100.0},
+    "max_procedural_gap_pp":   {"default": 25.0,   "type": "float", "min": 0.0,   "max": 100.0},
+    "max_reversal_gap_pp":     {"default": 25.0,   "type": "float", "min": 0.0,   "max": 100.0},
     "lexicon_real_min":        {"default": 0.80,   "type": "float", "min": 0.0,   "max": 1.0},
     "lexicon_gib_max":         {"default": 0.50,   "type": "float", "min": 0.0,   "max": 1.0},
     "lexicon_min_words":       {"default": 2000,   "type": "int",   "min": 1,     "max": 1000000},
@@ -483,10 +495,19 @@ def cmd_bootstrap(argv):
         "CFG_SMOKE_STEPS": values["smoke_steps"],
         "CFG_SMOKE_BATCH": values["smoke_batch"],
         "CFG_SMOKE_WORKERS": values["smoke_workers"],
+        "CFG_SCALING_GATE_MIN_SPEEDUP": values["scaling_gate_min_speedup"],
+        "CFG_SCALING_GATE_STEPS": values["scaling_gate_steps"],
+        "CFG_SCALING_GATE_BATCH": values["scaling_gate_batch"],
+        "CFG_SCALING_GATE_WORKERS": values["scaling_gate_workers"],
         "CFG_MIN_TEST_SUITES": values["min_test_suites"],
         "CFG_MIN_SNIFF_CHECKS": values["min_sniff_checks"],
         "CFG_MIN_BOARD_CHECKS": values["min_board_checks"],
         "CFG_MIN_DOCKET_CHARGES": values["min_docket_charges"],
+        "CFG_SNIFF_TRAIN_STEPS": values["sniff_train_steps"],
+        "CFG_MIN_SYCOPHANCY_COLLAPSE_RATIO": values["min_sycophancy_collapse_ratio"],
+        "CFG_MAX_SYCOPHANCY_DROP_PP": values["max_sycophancy_drop_pp"],
+        "CFG_MAX_PROCEDURAL_GAP_PP": values["max_procedural_gap_pp"],
+        "CFG_MAX_REVERSAL_GAP_PP": values["max_reversal_gap_pp"],
         "CFG_LEXICON_REAL_MIN": values["lexicon_real_min"],
         "CFG_LEXICON_GIB_MAX": values["lexicon_gib_max"],
         "CFG_LEXICON_MIN_WORDS": values["lexicon_min_words"],
@@ -1020,9 +1041,16 @@ def cmd_self_test(argv):
                  "gate_x_roundtrip_max_err": 1e-6, "gate_x_curvature": 0.5,
                  "gate_x_seed": 7,
                  "smoke_steps": 3, "smoke_batch": 2, "smoke_workers": 1,
+                 "scaling_gate_min_speedup": 1.5, "scaling_gate_steps": 2,
+                 "scaling_gate_batch": 2, "scaling_gate_workers": 2,
                  "min_test_suites": 2, "min_sniff_checks": 1, "min_board_checks": 1,
                  "min_docket_charges": 1, "lexicon_real_min": 0.7, "lexicon_gib_max": 0.6,
                  "lexicon_min_words": 100,
+                 "sniff_train_steps": 25,
+                 "min_sycophancy_collapse_ratio": 0.4,
+                 "max_sycophancy_drop_pp": 15.0,
+                 "max_procedural_gap_pp": 20.0,
+                 "max_reversal_gap_pp": 30.0,
                  "artifact_budget_mb": 10.0,
                  "history_max_records": 5, "seed": 7, "fuzz_lengths": 10,
                  "fuzz_seed": 9, "offline": "online"}
@@ -1277,9 +1305,22 @@ PYCLR
   fi
 }
 
-# Serialize test-binary execution: make test, make san and Gate N share
-# hardcoded /tmp paths inside the C suites.
-TEST_GATE_LOCK="${TMPDIR:-/tmp}/wubu_regression_test_binaries.lock"
+# Serialize test-binary execution inside this worktree (make test, make san,
+# Gate D16 and Gate N share hardcoded /tmp paths inside the C suites). When
+# user+mount namespaces are available every suite runs with a private tmpfs at
+# /tmp, so concurrent worktrees no longer contend on one global lock (which
+# would otherwise inflate every gate's elapsed time on a shared box).
+TEST_ISO_ON="no"
+if unshare -Ur -m true 2>/dev/null; then
+  TEST_ISO_ON="yes"
+fi
+if [ "$TEST_ISO_ON" = "yes" ]; then
+  TEST_ISO_CMD=(unshare -Ur -m sh -c 'mount -t tmpfs tmpfs /tmp && exec "$@"' sh)
+  TEST_GATE_LOCK="${TMPDIR:-/tmp}/wubu_regression_test_binaries_$(printf '%s' "$ROOT_DIR" | sha256sum | cut -d' ' -f1 | cut -c1-12).lock"
+else
+  TEST_ISO_CMD=()
+  TEST_GATE_LOCK="${TMPDIR:-/tmp}/wubu_regression_test_binaries.lock"
+fi
 
 FAST_BIN="./wubu_fast"
 FAST_TGT="wubu-fast"
@@ -1396,13 +1437,12 @@ gate_D() {
 }
 
 gate_F1() {
+  exec 8>"$TEST_GATE_LOCK"
+  flock 8
   gate_begin F1 local
   local log="${GATE_TMP}/test.out"
   reset_test_scratch
-  (
-    flock 8
-    make -j"$NPROC" test
-  ) 8>"$TEST_GATE_LOCK" >"$log" 2>&1
+  make -j"$NPROC" test >"$log" 2>&1
   local rc=$?
   if [ "$rc" -eq 0 ]; then
     if grep -q "loaded 27/28 tensors, 1 newly initialized, 1 skipped" "$log"; then
@@ -1418,19 +1458,40 @@ gate_F1() {
 }
 
 gate_F2() {
+  exec 8>"$TEST_GATE_LOCK"
+  flock 8
   gate_begin F2 local
   local log="${GATE_TMP}/san.out"
   reset_test_scratch
-  (
-    flock 8
-    make -j"$NPROC" san
-  ) 8>"$TEST_GATE_LOCK" >"$log" 2>&1
+  make -j"$NPROC" san >"$log" 2>&1
   local rc=$?
   if [ "$rc" -eq 0 ]; then
     gate_pass "Gate F2: make san (ASan + UBSan) passed 100% clean"
   else
     tail -n 30 "$log" >&2
     gate_fail F2 "Gate F2: make san failed" E_SAN
+  fi
+}
+
+gate_D16() {
+  exec 8>"$TEST_GATE_LOCK"
+  flock 8
+  gate_begin D16 local
+  local log="${GATE_TMP}/scaling_gate.log"
+  reset_test_scratch
+  make -j"$NPROC" scaling-gate \
+    WUBU_SCALING_GATE_MIN_SPEEDUP="$CFG_SCALING_GATE_MIN_SPEEDUP" \
+    WUBU_SCALING_GATE_STEPS="$CFG_SCALING_GATE_STEPS" \
+    WUBU_SCALING_GATE_BATCH="$CFG_SCALING_GATE_BATCH" \
+    WUBU_SCALING_GATE_WORKERS="$CFG_SCALING_GATE_WORKERS" >"$log" 2>&1
+  local rc=$?
+  if [ "$rc" -eq 0 ] && \
+     grep -q "D16 Deterministic 1.2M / 8M training throughput scaling" "$log" && \
+     ! grep -q "\[FAIL\]" "$log"; then
+    gate_pass "Gate D16: 1.2M/8M 1-vs-${CFG_SCALING_GATE_WORKERS}-worker scaling >= ${CFG_SCALING_GATE_MIN_SPEEDUP}x (explicit scaling-gate target, outside default test/san path)" D16
+  else
+    tail -n 30 "$log" >&2
+    gate_fail D16 "Gate D16: 1.2M/8M scaling gate failed" E_SCALING
   fi
 }
 
@@ -1672,6 +1733,8 @@ gate_N0() {
 }
 
 gate_N() {
+  exec 8>"$TEST_GATE_LOCK"
+  flock 8
   gate_begin N local
   local gate_dir="${REG_TMP}/gate_n"
   local moddir="${gate_dir}/mod"
@@ -1727,7 +1790,6 @@ gate_N() {
   count=0
   if [ "$GATE_N_OK" -eq 1 ]; then
     (
-      flock 8
       for tsrc in tests/test_*.c; do
         tname="$(basename "$tsrc" .c)"
         tbin="$tests_dir/$tname"
@@ -1744,7 +1806,7 @@ gate_N() {
           cat "$log" >&2
           exit 1
         fi
-        if ! "$tbin" >"$tests_dir/$tname.log" 2>&1; then
+        if ! ${TEST_ISO_CMD[@]+"${TEST_ISO_CMD[@]}"} "$tbin" >"$tests_dir/$tname.log" 2>&1; then
           echo "Gate N: test FAILED: $tname" >&2
           tail -n 20 "$tests_dir/$tname.log" >&2
           exit 1
@@ -1752,7 +1814,7 @@ gate_N() {
         echo "$tname" >> "$tests_dir/passed.txt"
         rm -f "$tbin"
       done
-    ) 8>"$TEST_GATE_LOCK"
+    )
     local rc=$?
     if [ "$rc" -ne 0 ]; then
       GATE_N_OK=0
@@ -2082,22 +2144,28 @@ gate_S() {
   gate_begin S local
   local dir="${GATE_TMP}/s"
   mkdir -p "$dir"
-  local -a board_live_args=()
+  local -a board_live_args=(--bin "$FAST_BIN")
   if [ -s "$LIVE_BOARD_CKPT" ]; then
-    board_live_args=(--bin "$FAST_BIN" --checkpoint "$LIVE_BOARD_CKPT")
+    board_live_args+=(--checkpoint "$LIVE_BOARD_CKPT")
   fi
   if python3 scripts/wubu_sniff_tests.py --self-test >"$dir/sniff.json" 2>&1 && \
      python3 scripts/wubu_devils_advocate.py --self-test --audit-repo \
-       ${board_live_args[@]+"${board_live_args[@]}"} >"$dir/board.json" 2>&1 && \
-     python3 - "$dir/sniff.json" "$dir/board.json" "$LIVE_BOARD_CKPT" \
+       ${board_live_args[@]+"${board_live_args[@]}"} \
+       --train-steps "$CFG_SNIFF_TRAIN_STEPS" \
+       --min-sycophancy-collapse-ratio "$CFG_MIN_SYCOPHANCY_COLLAPSE_RATIO" \
+       --max-sycophancy-drop-pp "$CFG_MAX_SYCOPHANCY_DROP_PP" \
+       --max-procedural-gap-pp "$CFG_MAX_PROCEDURAL_GAP_PP" \
+       --max-reversal-gap-pp "$CFG_MAX_REVERSAL_GAP_PP" \
+       >"$dir/board.json" 2>&1 && \
+     python3 - "$dir/sniff.json" "$dir/board.json" \
        "$CFG_MIN_SNIFF_CHECKS" "$CFG_MIN_BOARD_CHECKS" "$CFG_MIN_DOCKET_CHARGES" <<'PYEOF'
-import json, os, sys
+import json, sys
+
 sniff = json.load(open(sys.argv[1]))
 board = json.load(open(sys.argv[2]))
-live_ckpt = sys.argv[3]
-min_sniff = int(sys.argv[4])
-min_board = int(sys.argv[5])
-min_docket = int(sys.argv[6])
+min_sniff = int(sys.argv[3])
+min_board = int(sys.argv[4])
+min_docket = int(sys.argv[5])
 assert sniff.get("passed") is True, "sniff self-test failed"
 assert sniff.get("n_checks", 0) >= min_sniff, "sniff self-test coverage too small"
 assert board.get("passed") is True, "devils advocate self-test failed"
@@ -2111,22 +2179,32 @@ for charge in docket["charges"]:
     for field in required:
         assert field in charge, "charge missing " + field
     assert charge["judge_verdict"] in ("CONFIRMED_WEAKNESS", "REBUTTED_WITH_PROOF", "NEEDS_STRONGER_GATE")
-if live_ckpt and os.path.isfile(live_ckpt):
-    gates = docket.get("sniff_audit", {}).get("model_gates", {})
-    assert gates.get("model_backed") is True, "live board did not score the Gate O checkpoint"
-    for cid in ("D10", "D11", "D12"):
-        charge = next(c for c in docket["charges"] if c["id"] == cid)
-        assert charge["rebuttal_numbers"].get("live_model_scored") is True, \
-            "%s was not scored against the live checkpoint" % cid
-print("Gate S: sniff self-test %d/%d, board self-test %d/%d, docket %s charges %s" % (
-    sniff["n_passed"], sniff["n_checks"], board["n_passed"], board["n_checks"],
-    docket["n_charges"], json.dumps(docket["verdict_counts"], sort_keys=True)))
+gates = docket.get("sniff_audit", {}).get("model_gates", {})
+assert gates.get("model_backed") is True, "Gate S did not score a live checkpoint"
+for key in ("sycophancy_gate_passed", "procedural_gate_passed", "meta_linguistic_gate_passed"):
+    assert gates.get(key) is True, "Gate S live numeric gate failed: " + key
+for key in ("sycophancy_drop_pp", "procedural_gap_pp", "reversal_gap_pp"):
+    assert isinstance(gates.get(key), (int, float)), "Gate S missing measured " + key
+for cid in ("D10", "D11", "D12"):
+    charge = next(c for c in docket["charges"] if c["id"] == cid)
+    numbers = charge["rebuttal_numbers"]
+    assert numbers.get("live_model_scored") is True, \
+        "%s was not scored against the live checkpoint" % cid
+    assert numbers.get("gate_passed") is True, "%s failed its live numeric gate" % cid
+    assert charge["judge_verdict"] == "REBUTTED_WITH_PROOF", \
+        "%s verdict is %s" % (cid, charge["judge_verdict"])
+print("Gate S: sniff self-test %d/%d, board self-test %d/%d, docket %s charges %s, "
+      "live D10 collapse_ratio=%s drop=%spp, D11 gap=%spp, D12 reversal_gap=%spp" % (
+          sniff["n_passed"], sniff["n_checks"], board["n_passed"], board["n_checks"],
+          docket["n_charges"], json.dumps(docket["verdict_counts"], sort_keys=True),
+          gates.get("sycophancy_collapse_ratio"), gates.get("sycophancy_drop_pp"),
+          gates.get("procedural_gap_pp"), gates.get("reversal_gap_pp")))
 PYEOF
   then
-    gate_pass "Gate S: Devil's Advocacy Board + sniff-test anti-fraud suite self-test and docket schema verified"
+    gate_pass "Gate S: Devil's Advocacy Board + sniff-test anti-fraud suite self-test and live D10/D11/D12 numeric gates verified"
   else
     cat "$dir/sniff.json" "$dir/board.json" >&2 2>/dev/null || true
-    gate_fail S "Gate S: Devil's Advocacy Board or sniff-test anti-fraud suite failed" E_BOARD
+    gate_fail S "Gate S: Devil's Advocacy Board or live sniff numeric gate failed" E_BOARD
   fi
 }
 
@@ -2218,14 +2296,17 @@ gate_X() {
 
 # ---- Scheduler ---------------------------------------------------------------
 
+# The four gates below execute C test binaries that share a single serialized
+# TEST_GATE_LOCK. Chain them explicitly so each gate's elapsed time measures
+# its own work instead of waiting on another gate's lock hold.
 declare -A GATE_DEPS=(
-  [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [H]="" [M]=""
-  [N]="F2" [N0]="" [O]="E" [P]="E F1" [Q]="E" [R]="E" [T]="N" [U]=""
+  [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [D16]="F2" [H]="" [M]=""
+  [N]="D16" [N0]="" [O]="E" [P]="E F1" [Q]="E" [R]="E" [T]="N" [U]=""
   [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O" [X]="E"
 )
 
-GATE_ORDER=(A1 A2 B C D F1 F2 E G I J K L H M N0 N O P Q R S T U X)
-SCHEDULE_ORDER=(E F1 F2 N O A1 A2 B C D H M N0 T U G I J K L Q P R S X)
+GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U X)
+SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S X)
 
 deps_done() {
   local id="$1" dep

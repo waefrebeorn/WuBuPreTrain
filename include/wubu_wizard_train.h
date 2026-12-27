@@ -111,6 +111,9 @@ typedef struct {
 
     /* 0 when every hard gate passed; negative code otherwise. */
     int      status;
+
+    /* Human-readable reason for the first failing stage (empty on success). */
+    char     fail_reason[160];
 } WuBuWizardTrainReport;
 
 /* Fill cfg with defaults derived from the tiny preset and config helpers.

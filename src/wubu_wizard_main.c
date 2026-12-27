@@ -252,6 +252,21 @@ static int load_config_file(WuBuWizardTrainConfig *cfg, const char *path,
     return rc;
 }
 
+static void write_json_escaped(FILE *fp, const char *s)
+{
+    fputc('"', fp);
+    for (; *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c == '"' || c == '\\') { fputc('\\', fp); fputc((int)c, fp); }
+        else if (c == '\n') fputs("\\n", fp);
+        else if (c == '\r') fputs("\\r", fp);
+        else if (c == '\t') fputs("\\t", fp);
+        else if (c < 0x20u) fprintf(fp, "\\u%04x", (unsigned)c);
+        else fputc((int)c, fp);
+    }
+    fputc('"', fp);
+}
+
 static int write_report_json(const char *path, const WuBuWizardTrainConfig *cfg,
                              const WuBuWizardTrainReport *r)
 {
@@ -271,7 +286,7 @@ static int write_report_json(const char *path, const WuBuWizardTrainConfig *cfg,
         "\"roundtrip_exact\":%s,\"byte_exact_reload\":%s,"
         "\"reloaded_params\":%llu,\"nan_inf_count\":%llu,"
         "\"min_bpc_gain\":%.9g,\"bn2_max\":%.9g,\"max_kl\":%.9g,"
-        "\"roundtrip_max_err_gate\":%.9g}\n",
+        "\"roundtrip_max_err_gate\":%.9g,\"fail_reason\":",
         r->status, r->curvature,
         (unsigned long long)r->rows_absorbed,
         r->spectral_energy, r->cosine_corr,
@@ -285,6 +300,8 @@ static int write_report_json(const char *path, const WuBuWizardTrainConfig *cfg,
         (unsigned long long)r->reloaded_params,
         (unsigned long long)r->nan_inf_count,
         cfg->min_bpc_gain, cfg->max_bn2, cfg->max_kl, cfg->roundtrip_max_err);
+    write_json_escaped(fp, r->fail_reason);
+    fputs("}\n", fp);
     if (fp != stdout) fclose(fp);
     return 0;
 }
@@ -414,9 +431,10 @@ int main(int argc, char **argv)
     if (rc != 0) {
         fprintf(stderr,
                 "wubu_wizard_train: HARD GATE FAILED "
-                "(bpc_gain=%.6f min=%.6f max_bn2=%.6f gate=%.6f "
+                "(reason=%s bpc_gain=%.6f min=%.6f max_bn2=%.6f gate=%.6f "
                 "mean_kl=%.6f gate=%.6f roundtrip_err=%.3e gate=%.3e "
                 "byte_exact_reload=%s)\n",
+                report.fail_reason[0] ? report.fail_reason : "unknown",
                 report.bpc_gain, cfg.min_bpc_gain, report.max_bn2, cfg.max_bn2,
                 report.mean_kl, cfg.max_kl, report.roundtrip_max_err,
                 cfg.roundtrip_max_err,

@@ -285,4 +285,40 @@ double wubu_absorb_anchor_loss(const double *student, const double *anchors,
 
 int wubu_absorb_selftest(void);
 
+/* ------------------------------------------------------------------------- *
+ * Single-entry live runtime hook
+ *
+ * Loads a student and teacher .wubu checkpoint, extracts their embedding
+ * blocks, aligns the teacher into the student's interior Poincare ball and
+ * (optionally) grafts the aligned ball rows back into the student checkpoint.
+ * ------------------------------------------------------------------------- */
+
+typedef struct {
+    WuBuAbsorbAlignCfg align;  /* curvature/geometry alignment policy          */
+    uint32_t n_rows;           /* anchor rows (0 => min vocab of checkpoints)  */
+    uint32_t dim;              /* embedding columns (0 => min d_model)         */
+    bool     write_back;       /* graft aligned ball rows into student embeds  */
+} WuBuAbsorbRuntimeCfg;
+
+typedef struct {
+    uint32_t rows;
+    uint32_t dim;
+    double   cka_before;
+    double   cka_after;
+    double   scale;
+    double   ortho_err;
+    double   max_bn2;
+    double   mean_tangent_err;
+    double   mean_geodesic_err;
+    bool     alignment_ok;
+    bool     student_saved;
+    bool     student_reloaded;
+} WuBuAbsorbRuntimeReport;
+
+int wubu_absorb_runtime_hook(const char *student_ckpt,
+                             const char *teacher_ckpt,
+                             const char *out_ckpt,
+                             const WuBuAbsorbRuntimeCfg *cfg,
+                             WuBuAbsorbRuntimeReport *out);
+
 #endif /* WUBU_PLATO_ABSORB_H */

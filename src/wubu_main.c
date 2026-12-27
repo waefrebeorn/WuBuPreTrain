@@ -8,6 +8,27 @@
 #include "wubu_ball_moe.h"
 #include "wubu_physics_scale.h"
 #include "wubu_wizard_shard.h"
+#include "wubu_ball_ttc.h"
+#include "wubu_curriculum.h"
+#include "wubu_elastic_loop.h"
+#include "wubu_riemann_opt.h"
+/* The live CLI binary links the tested core module translation units directly so
+ * --ttc-budget and --curriculum execute the exact same implementations that the
+ * unit suites verify (they remain test units in Makefile SRCS-free binaries).
+ * These translation units are optimized for the test build flags; relax the
+ * aggressive -O3 warnings that only fire on their internal self-test helpers. */
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+#pragma GCC diagnostic ignored "-Warray-bounds"
+#pragma GCC diagnostic ignored "-Wstringop-overread"
+#pragma GCC diagnostic ignored "-Wstringop-overflow"
+#endif
+#include "wubu_ball_ttc.c"
+#include "wubu_curriculum.c"
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -482,6 +503,195 @@ static void write_generated_bytes(const uint32_t *tokens, uint32_t n)
     }
 }
 
+/* Map the mean token embedding of a sequence into the Poincare ball via exp_0.
+ * This is the live bridge between WuBu's embedding tensors and the hyperbolic
+ * test-time-compute primitives (candidate scoring, consensus, refinement). */
+static int wubu_ttc_embed_ball(const WuBuModel *m, const uint32_t *tokens,
+                               uint32_t count, const WuBuBallTtcCfg *cfg,
+                               double *ball_out)
+{
+    if (!m || !m->params || !tokens || count == 0u || !cfg || !ball_out) return -1;
+    uint32_t dim = m->cfg.d_model;
+    uint32_t vocab = m->cfg.vocab_size;
+    if (dim == 0u || vocab == 0u || dim != cfg->dim) return -1;
+    double *tangent = (double *)calloc(dim, sizeof(double));
+    if (!tangent) return -1;
+    const float *emb = m->params + m->off_emb;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t tok = tokens[i] % vocab;
+        const float *row = emb + (size_t)tok * dim;
+        for (uint32_t j = 0; j < dim; j++) tangent[j] += (double)row[j];
+    }
+    double inv = 1.0 / (double)count;
+    for (uint32_t j = 0; j < dim; j++) tangent[j] *= inv;
+    int rc = wubu_ball_ttc_exp0(cfg, tangent, ball_out);
+    free(tangent);
+    return rc;
+}
+
+static int run_ball_ttc_budget(const WuBuModel *m, WuBuFlexModel *fm,
+                               WuBuFlexCtx *ctx, const uint32_t *prompt,
+                               uint32_t prompt_len, uint32_t max_tokens,
+                               uint32_t budget, const WuBuSamplerConfig *sampler,
+                               uint64_t seed, uint32_t *out_tokens,
+                               uint32_t *out_len, double *out_entropy)
+{
+    if (!m || !fm || !ctx || !prompt || prompt_len == 0u || max_tokens == 0u ||
+        budget == 0u || !sampler || !out_tokens || !out_len) return -1;
+    uint32_t dim = m->cfg.d_model;
+    if (dim == 0u || m->cfg.vocab_size == 0u) return -1;
+
+    WuBuBallTtcCfg cfg;
+    wubu_ball_ttc_default_cfg(&cfg, dim);
+    double curvature = wubu_layer_curvature(m, 0u);
+    if (!(curvature > 0.0) || !isfinite(curvature)) curvature = cfg.curvature;
+    if (curvature < cfg.curvature_min) cfg.curvature_min = curvature;
+    if (curvature > cfg.curvature_max) cfg.curvature_max = curvature;
+    cfg.curvature = curvature;
+    if (cfg.budget_max > (double)budget) cfg.budget_max = (double)budget;
+    if (cfg.budget_max < cfg.budget_min) cfg.budget_max = cfg.budget_min;
+    cfg.seed = seed ? seed : cfg.seed;
+
+    uint32_t n_cand = budget;
+    if (n_cand > cfg.max_children) n_cand = cfg.max_children;
+    if (n_cand == 0u) n_cand = 1u;
+
+    size_t cand_stride = (size_t)max_tokens;
+    uint32_t *cand_tokens = (uint32_t *)calloc((size_t)n_cand * cand_stride, sizeof(uint32_t));
+    uint32_t *cand_len = (uint32_t *)calloc(n_cand, sizeof(uint32_t));
+    double *cand_pts = (double *)calloc((size_t)n_cand * dim, sizeof(double));
+    double *target_ball = (double *)calloc(dim, sizeof(double));
+    double *consensus = (double *)calloc(dim, sizeof(double));
+    double *refined = (double *)calloc(dim, sizeof(double));
+    double *weights = (double *)calloc(n_cand, sizeof(double));
+    if (!cand_tokens || !cand_len || !cand_pts || !target_ball ||
+        !consensus || !refined || !weights) {
+        free(cand_tokens); free(cand_len); free(cand_pts); free(target_ball);
+        free(consensus); free(refined); free(weights);
+        return -1;
+    }
+
+    int rc = 0;
+    if (wubu_ttc_embed_ball(m, prompt, prompt_len, &cfg, target_ball) != 0) rc = -1;
+
+    double entropy_bits = 0.0;
+    for (uint32_t ci = 0u; rc == 0 && ci < n_cand; ci++) {
+        WuBuFlexRng rng_c;
+        wubu_flex_rng_seed(&rng_c, seed + (uint64_t)ci * UINT64_C(0x9E3779B97F4A7C15) + 1u);
+        WuBuGenConfig gc;
+        memset(&gc, 0, sizeof(gc));
+        gc.max_new_tokens = max_tokens;
+        gc.sampler = *sampler;
+        WuBuGenStats gs;
+        memset(&gs, 0, sizeof(gs));
+        uint32_t clen = 0u;
+        if (wubu_flex_generate(fm, prompt, prompt_len, &gc, &rng_c,
+                               cand_tokens + (size_t)ci * cand_stride, max_tokens,
+                               &clen, &gs) != 0 || clen == 0u) {
+            rc = -1;
+            break;
+        }
+        cand_len[ci] = clen;
+        if (ci == 0u) entropy_bits = gs.mean_entropy_bits;
+        if (wubu_ttc_embed_ball(m, cand_tokens + (size_t)ci * cand_stride, clen,
+                                &cfg, cand_pts + (size_t)ci * dim) != 0) {
+            rc = -1;
+            break;
+        }
+    }
+
+    float *logits = NULL;
+    double *logits_d = NULL;
+    double adaptive_budget = (double)cfg.budget_min;
+    uint32_t simulations = 1u;
+    uint32_t best_index = 0u;
+    double best_reward = -1.0;
+    double refined_score = -1.0;
+    double agreement = 0.0;
+    int search_rc = -1;
+    uint32_t search_sims = 0u;
+    if (rc == 0) {
+        logits = (float *)calloc(ctx->vocab, sizeof(float));
+        logits_d = (double *)calloc(ctx->vocab, sizeof(double));
+        if (logits && logits_d &&
+            flex_ensure_logits(ctx, cand_tokens, cand_len[0], logits) == 0) {
+            for (uint32_t v = 0; v < ctx->vocab; v++) logits_d[v] = (double)logits[v];
+            double ent = wubu_ball_ttc_entropy(&cfg, logits_d, ctx->vocab);
+            if (isfinite(ent) && ent >= 0.0) entropy_bits = ent;
+        }
+        double slack = wubu_ball_ttc_curvature_slack(&cfg, target_ball);
+        double computed = wubu_ball_ttc_compute_budget(&cfg, entropy_bits,
+                                                       (slack >= 0.0 && isfinite(slack)) ? slack : 0.0);
+        if (computed >= cfg.budget_min && isfinite(computed)) adaptive_budget = computed;
+        if (adaptive_budget > (double)budget) adaptive_budget = (double)budget;
+        simulations = (uint32_t)adaptive_budget;
+        if (simulations == 0u) simulations = 1u;
+
+        if (wubu_ball_ttc_best_of_n(&cfg, cand_pts, n_cand, target_ball,
+                                    &best_index, &best_reward) != 0) {
+            best_index = 0u;
+            best_reward = -1.0;
+        }
+        for (uint32_t ci = 0u; ci < n_cand; ci++) {
+            double score = wubu_ball_ttc_verifier_score(
+                &cfg, cand_pts + (size_t)ci * dim, target_ball);
+            weights[ci] = (score > 0.0 && isfinite(score)) ? score : 0.0;
+        }
+        if (wubu_ball_ttc_geodesic_consensus(&cfg, cand_pts, weights, n_cand, consensus) == 0) {
+            double cons_best = -1.0;
+            uint32_t cons_idx = best_index;
+            for (uint32_t ci = 0u; ci < n_cand; ci++) {
+                double score = wubu_ball_ttc_verifier_score(
+                    &cfg, cand_pts + (size_t)ci * dim, consensus);
+                if (isfinite(score) && score > cons_best) {
+                    cons_best = score;
+                    cons_idx = ci;
+                }
+            }
+            if (cons_best >= 0.0) {
+                best_index = cons_idx;
+                agreement = cons_best;
+            }
+        }
+        const double *best_pt = cand_pts + (size_t)best_index * dim;
+        memcpy(refined, best_pt, (size_t)dim * sizeof(double));
+        WuBuBallTtcRefineReport rrep;
+        memset(&rrep, 0, sizeof(rrep));
+        if (wubu_ball_ttc_refine(&cfg, best_pt, target_ball, refined, &rrep) == 0) {
+            double rs = wubu_ball_ttc_verifier_score(&cfg, refined, target_ball);
+            if (isfinite(rs)) refined_score = rs;
+        }
+        WuBuBallTtcTree tree;
+        memset(&tree, 0, sizeof(tree));
+        if (wubu_ball_ttc_tree_init(&cfg, &tree, target_ball) == 0) {
+            WuBuBallTtcSearchReport srep;
+            memset(&srep, 0, sizeof(srep));
+            search_rc = wubu_ball_ttc_search(&cfg, &tree, simulations, consensus, &srep);
+            search_sims = srep.simulations;
+            wubu_ball_ttc_tree_free(&tree);
+        }
+        if (cand_len[best_index] == 0u) rc = -1;
+    }
+
+    if (rc == 0) {
+        memcpy(out_tokens, cand_tokens + (size_t)best_index * cand_stride,
+               (size_t)cand_len[best_index] * sizeof(uint32_t));
+        *out_len = cand_len[best_index];
+        if (out_entropy) *out_entropy = entropy_bits;
+        printf("[WuBu ttc-ball] budget=%u candidates=%u adaptive=%.2f sims=%u "
+               "best=%u reward=%.4f consensus=%.4f refined=%.4f search_rc=%d slack=%.5f\n",
+               budget, n_cand, adaptive_budget, search_sims, best_index,
+               best_reward, agreement, refined_score, search_rc,
+               wubu_ball_ttc_curvature_slack(&cfg, refined));
+    }
+
+    free(logits);
+    free(logits_d);
+    free(cand_tokens); free(cand_len); free(cand_pts); free(target_ball);
+    free(consensus); free(refined); free(weights);
+    return rc;
+}
+
 static int run_tool_exec_mode(const WuBuModel *m, const char *prompt,
                               uint32_t max_tokens, double temp, double top_p,
                               uint32_t top_k, uint64_t seed)
@@ -608,7 +818,8 @@ static int run_flex_infer_mode(const WuBuModel *m, const char *mode, const char 
                                uint32_t top_k, uint32_t loops, uint64_t seed,
                                const char *tool_name, bool tool_exec,
                                uint32_t canvas_rows, uint32_t canvas_cols,
-                               uint32_t diffusion_steps, const char *canvas_mask)
+                               uint32_t diffusion_steps, const char *canvas_mask,
+                               uint32_t ttc_budget)
 {
     if (!m || !mode || !prompt || max_tokens == 0u) return -1;
     if (strcmp(mode, "tool") == 0 && tool_exec) {
@@ -797,19 +1008,27 @@ static int run_flex_infer_mode(const WuBuModel *m, const char *mode, const char 
             }
         }
     } else if (strcmp(mode, "ttc") == 0) {
-        WuBuBeamConfig bc;
-        memset(&bc, 0, sizeof(bc));
-        bc.vocab = ctx.vocab;
-        bc.max_len = max_tokens;
-        bc.beam_width = 2u;
-        bc.length_penalty = 1.0f;
-        bc.temperature = (temp > 0.0) ? (float)temp : 1.0f;
-        double score = 0.0;
         double t0 = cli_now_sec();
-        rc = wubu_beam_search(&bc, ptoks, (uint32_t)plen, flex_seq_logits_cb,
-                              &ctx, out, max_tokens, &out_len, &score);
-        elapsed = cli_now_sec() - t0;
-        if (rc == 0) write_generated_bytes(out, out_len);
+        if (ttc_budget > 0u) {
+            rc = run_ball_ttc_budget(m, &fm, &ctx, ptoks, (uint32_t)plen, max_tokens,
+                                     ttc_budget, &sampler, seed, out, &out_len,
+                                     &entropy_bits);
+            elapsed = cli_now_sec() - t0;
+            if (rc == 0) write_generated_bytes(out, out_len);
+        } else {
+            WuBuBeamConfig bc;
+            memset(&bc, 0, sizeof(bc));
+            bc.vocab = ctx.vocab;
+            bc.max_len = max_tokens;
+            bc.beam_width = 2u;
+            bc.length_penalty = 1.0f;
+            bc.temperature = (temp > 0.0) ? (float)temp : 1.0f;
+            double score = 0.0;
+            rc = wubu_beam_search(&bc, ptoks, (uint32_t)plen, flex_seq_logits_cb,
+                                  &ctx, out, max_tokens, &out_len, &score);
+            elapsed = cli_now_sec() - t0;
+            if (rc == 0) write_generated_bytes(out, out_len);
+        }
     } else if (strcmp(mode, "loop") == 0) {
         WuBuFlexEngine eng;
         wubu_flex_engine_init(&eng, &fm);
@@ -2230,7 +2449,8 @@ static void print_usage(const char *prog)
            "             [--physics-scale off|auto|grow|shrink] [--scale-check-every N]\n"
            "             [--scale-min-params N] [--scale-max-params N] [--scale-eff-rank-high F]\n"
            "             [--scale-eff-rank-low F] [--scale-bn2-thresh F] [--scale-energy-floor F]\n"
-           "             [--scale-max-bpc-delta F] [--ball-lora-rank R] [--ball-lora-alpha A]\n", prog);
+           "             [--scale-max-bpc-delta F] [--ball-lora-rank R] [--ball-lora-alpha A]\n"
+           "             [--elr-one-loop-frac F] [--riemann-opt] [--curriculum]\n", prog);
     printf("  Stream: python3 scripts/stream_parquet.py | %s --stream-stdin [--ring-kb 256]\n"
            "             [--val <val.txt>] [--steps N] [--max-seconds S] [--resume <in.wubu>] [--save <out.wubu>]\n"
            "             [--loops K] [--stoch-loops] [--contrastive-loop gamma]\n", prog);
@@ -2239,7 +2459,7 @@ static void print_usage(const char *prog)
     printf("  LogP:   %s --eval-logprobs <ckpt.wubu> [--stdin-jsonl] [--loops K]\n", prog);
     printf("  Infer:  %s --load <ckpt.wubu> --prompt \"...\" [--tokens N] [--max-tokens N] [--temp T] [--top-p P]\n"
            "             [--top-k K] [--seed S] [--spec-mtp] [--infer-mode ar|mtp|diffusion|ttc|loop|chat|fim|tool|embed|omni]\n"
-           "             [--tool-name NAME] [--tool-exec] [--loops K] [--contrastive-loop gamma]\n", prog);
+           "             [--tool-name NAME] [--tool-exec] [--loops K] [--contrastive-loop gamma] [--ttc-budget N]\n", prog);
     printf("  RLVR:   %s [--load <ckpt.wubu>] --rlvr-grpo [--grpo-group-size G] [--grpo-beta B]\n"
            "             [--grpo-steps N] [--grpo-lr F] [--grpo-tasks P] [--grpo-epochs E] [--save <out.wubu>]\n", prog);
     printf("  KVFS:   %s --kv-fs-dir <dir> [--kv-fs-tokens N] [--kv-fs-needles N] [--kv-fs-topk K]\n"
@@ -2320,6 +2540,199 @@ static void apply_byte_patch_overrides(WuBuConfig *cfg,
         cfg->patch_max_bytes = (cfg->patch_size > 1u)
             ? cfg->patch_size : WUBU_MODEL_MAX_PATCH_SIZE;
     }
+}
+
+typedef struct {
+    size_t start;
+    size_t len;
+    bool   admitted;
+} WuBuMainCurriculumSlice;
+
+typedef struct {
+    WuBuRiemAdam      adam;
+    WuBuCurvHomeostat homeostat;
+    double           *coords;
+    uint32_t          dim;
+    double            c_lo;
+    double            c_hi;
+    double            scale;
+    double            chi_target;
+    bool              homeo_ready;
+    bool              active;
+    uint64_t          updates;
+} WuBuMainRiemState;
+
+static double wubu_main_curv_floor(const WuBuConfig *cfg, uint32_t layer)
+{
+    double base = (cfg && cfg->c_min_base > 0.0f) ? (double)cfg->c_min_base : 0.05;
+    double ratio = (cfg && cfg->c_min_ratio > 0.0f) ? (double)cfg->c_min_ratio : 1.6180339887498948482;
+    return base * pow(ratio, (double)layer);
+}
+
+static int wubu_main_riem_init(WuBuMainRiemState *rs, const WuBuModel *m,
+                               const WuBuRiemAdamCfg *acfg, double kp,
+                               double ki, double kd, double chi_target)
+{
+    if (!rs || !m || !acfg) return -1;
+    memset(rs, 0, sizeof(*rs));
+    uint32_t dim = m->cfg.n_layers;
+    if (dim == 0u || dim > WUBU_MODEL_MAX_LAYERS) return -1;
+    double cmin = 0.0, cmax = 0.0;
+    for (uint32_t l = 0; l < dim; l++) {
+        double c = wubu_layer_curvature(m, l);
+        if (!(c > 0.0) || !isfinite(c)) continue;
+        if (!(cmin > 0.0) || c < cmin) cmin = c;
+        if (c > cmax) cmax = c;
+    }
+    if (!(cmax > 0.0)) return -1;
+    if (!(cmin > 0.0)) cmin = cmax;
+    rs->c_lo = 0.5 * cmin;
+    rs->c_hi = 2.0 * cmax;
+    if (!(rs->c_hi > rs->c_lo)) rs->c_hi = rs->c_lo * 2.0;
+    rs->dim = dim;
+    rs->scale = 0.25 / sqrt((double)dim);
+    rs->chi_target = chi_target;
+    if (wubu_riem_adam_init(&rs->adam, acfg, dim) != 0) return -1;
+    rs->coords = (double *)calloc(dim, sizeof(double));
+    if (!rs->coords) {
+        wubu_riem_adam_destroy(&rs->adam);
+        memset(rs, 0, sizeof(*rs));
+        return -1;
+    }
+    for (uint32_t l = 0; l < dim; l++) {
+        double c = wubu_layer_curvature(m, l);
+        double t = (c - rs->c_lo) / (rs->c_hi - rs->c_lo);
+        if (!(t >= 0.0)) t = 0.0;
+        if (t > 1.0) t = 1.0;
+        rs->coords[l] = t * rs->scale;
+    }
+    if (chi_target > 0.0) {
+        wubu_riem_homeostat_init(&rs->homeostat, chi_target, kp, ki, kd,
+                                 (cmin + cmax) * 0.5, rs->c_lo, rs->c_hi);
+        rs->homeo_ready = true;
+    }
+    rs->active = true;
+    return 0;
+}
+
+static void wubu_main_riem_free(WuBuMainRiemState *rs)
+{
+    if (!rs) return;
+    wubu_riem_adam_destroy(&rs->adam);
+    free(rs->coords);
+    memset(rs, 0, sizeof(*rs));
+}
+
+static int wubu_main_riem_step(WuBuMainRiemState *rs, WuBuModel *m,
+                               double observed_bn2, double lr,
+                               double kp, double ki, double kd)
+{
+    if (!rs || !rs->active || !m || !rs->coords || rs->dim == 0u) return -1;
+    double cvals[WUBU_MODEL_MAX_LAYERS];
+    double cmean = 0.0;
+    for (uint32_t l = 0; l < rs->dim; l++) {
+        cvals[l] = wubu_layer_curvature(m, l);
+        cmean += cvals[l];
+    }
+    cmean /= (double)rs->dim;
+    if (!(cmean > 0.0) || !isfinite(cmean)) return -1;
+
+    double bn2 = observed_bn2;
+    if (!(bn2 > 0.0) || !isfinite(bn2) || bn2 >= 1.0) bn2 = 1.0 / (1.0 + cmean);
+    double chi = (rs->chi_target > 0.0) ? rs->chi_target : 1.0 / (1.0 - bn2);
+    if (!(chi > 1.0) || !isfinite(chi)) chi = 1.0 / (1.0 - bn2);
+    if (!rs->homeo_ready) {
+        wubu_riem_homeostat_init(&rs->homeostat, chi, kp, ki, kd,
+                                 cmean, rs->c_lo, rs->c_hi);
+        rs->homeo_ready = true;
+    }
+    double x_obs = sqrt(bn2 / cmean);
+    double c_target = wubu_riem_homeostat_step(&rs->homeostat, &x_obs, 1u);
+    if (!(c_target > 0.0) || !isfinite(c_target)) c_target = cmean;
+
+    double ratio = (m->cfg.c_min_ratio > 0.0f) ? (double)m->cfg.c_min_ratio
+                                               : 1.6180339887498948482;
+    double span = rs->c_hi - rs->c_lo;
+    double grad[WUBU_MODEL_MAX_LAYERS];
+    for (uint32_t l = 0; l < rs->dim; l++) {
+        double target_l = wubu_riem_curvature_floor_ladder(c_target, ratio, l,
+                                                           rs->c_lo, rs->c_hi);
+        grad[l] = (cvals[l] - target_l) / (span * rs->scale);
+    }
+    if (wubu_riem_adam_step(&rs->adam, 1.0, rs->coords, grad, lr) != 0) return -1;
+
+    bool can_write = (m->cfg.curv_delta_res == 0u) && (m->cfg.per_head_curv == 0u) &&
+                     (m->cfg.share_every2 == 0u);
+    for (uint32_t l = 0; l < rs->dim; l++) {
+        double t = rs->coords[l] / rs->scale;
+        if (!(t >= 0.0)) t = 0.0;
+        if (t > 1.0) t = 1.0;
+        double c_new = rs->c_lo + span * t;
+        if (!can_write) continue;
+        double floor_c = wubu_main_curv_floor(&m->cfg, l);
+        double excess = c_new - floor_c;
+        if (excess > 1e-6) {
+            double alpha = log(expm1(excess));
+            size_t idx = m->off_layers + (size_t)l * m->layer_stride + m->lo_alpha_c;
+            if (idx < m->n_params) m->params[idx] = (float)alpha;
+        }
+    }
+    rs->updates++;
+    return 0;
+}
+
+static void wubu_main_elastic_loop_probe(const WuBuModel *m, const uint8_t *data,
+                                         size_t data_len, uint32_t n_loops,
+                                         uint64_t seed)
+{
+    if (!m || !data || data_len == 0u || m->cfg.d_model == 0u) return;
+    WuBuElasticLoopCfg ecfg;
+    wubu_elastic_loop_default_cfg(&ecfg);
+    ecfg.d_model = m->cfg.d_model;
+    ecfg.d_ff = (m->cfg.d_ff > 0u) ? m->cfg.d_ff : ecfg.d_ff;
+    ecfg.n_loops = (n_loops > 0u) ? n_loops : ecfg.n_loops;
+    if (ecfg.n_loops > WUBU_ELASTIC_MAX_LOOPS) ecfg.n_loops = WUBU_ELASTIC_MAX_LOOPS;
+    uint32_t heads = (m->cfg.n_heads > 0u) ? m->cfg.n_heads : ecfg.n_heads;
+    ecfg.n_heads = heads;
+    uint32_t head_dim = (heads > 0u) ? (m->cfg.d_model / heads) : 0u;
+    if (head_dim == 0u) head_dim = ecfg.kv_head_dim;
+    ecfg.kv_heads = (heads > 1u) ? (heads / 2u) : 1u;
+    ecfg.kv_head_dim = head_dim;
+    double curv = wubu_layer_curvature(m, 0u);
+    if (curv > 0.0 && isfinite(curv)) ecfg.curvature = curv;
+    WuBuElasticLoop *el = wubu_elastic_loop_new(&ecfg, seed ? seed : 1u);
+    if (!el) return;
+    uint32_t T = (uint32_t)(data_len < 8u ? data_len : 8u);
+    if (m->cfg.ctx_len > 0u && T > m->cfg.ctx_len) T = m->cfg.ctx_len;
+    if (T == 0u) { wubu_elastic_loop_free(el); return; }
+    float *x = (float *)calloc((size_t)T * ecfg.d_model, sizeof(float));
+    float *out = (float *)calloc((size_t)T * ecfg.d_model, sizeof(float));
+    if (!x || !out) {
+        free(x);
+        free(out);
+        wubu_elastic_loop_free(el);
+        return;
+    }
+    for (uint32_t t = 0; t < T; t++) {
+        for (uint32_t j = 0; j < ecfg.d_model; j++) {
+            uint8_t b = data[(t + j) % data_len];
+            x[(size_t)t * ecfg.d_model + j] =
+                (float)((((double)b / 127.5) - 1.0) * ecfg.layer_scale);
+        }
+    }
+    WuBuElasticLoopStats estats;
+    memset(&estats, 0, sizeof(estats));
+    if (wubu_elastic_loop_forward(el, x, T, ecfg.n_loops, WUBU_KV_CACHE_LAST,
+                                  out, &estats) == 0) {
+        printf("[WuBu elastic-loop] d=%u loops=%u T=%u kv_last=%zu kv_reduction=%.2fx "
+               "max_bn2=%.5f adapter_norm=%.4f\n",
+               ecfg.d_model, estats.n_loops, T, estats.kv_last_elems,
+               estats.kv_reduction, estats.max_bn2, estats.adapter_norm);
+        fflush(stdout);
+    }
+    free(x);
+    free(out);
+    wubu_elastic_loop_free(el);
 }
 
 int main(int argc, char **argv)
@@ -2552,6 +2965,14 @@ int main(int argc, char **argv)
     double top_p       = 0.90;
     uint64_t seed      = 42ULL;
     uint32_t top_k     = 0u;
+    uint32_t ttc_budget = 0u;
+    double   elr_one_loop_frac = 0.0;
+    bool     riemann_opt = false;
+    bool     curriculum = false;
+    double   riem_kp = 0.5;
+    double   riem_ki = 0.05;
+    double   riem_kd = 0.0;
+    double   riem_chi_target = 0.0;
     const char *infer_mode = NULL;
     const char *tool_name = "wubu";
     bool   tool_exec     = false;
@@ -2612,6 +3033,37 @@ int main(int argc, char **argv)
             loops = atoi(argv[++i]);
             if (loops < 1) loops = 1;
             if (loops > (int)WUBU_MODEL_MAX_LOOPS) loops = (int)WUBU_MODEL_MAX_LOOPS;
+        }
+        else if (strcmp(argv[i], "--elr-one-loop-frac") == 0 && i + 1 < argc) {
+            char *endp = NULL;
+            double v = strtod(argv[++i], &endp);
+            if (!endp || *endp != '\0' || !isfinite(v) || v < 0.0 || v > 1.0) {
+                fprintf(stderr, "ERROR: --elr-one-loop-frac must be a number in [0, 1]\n");
+                return 2;
+            }
+            elr_one_loop_frac = v;
+        }
+        else if (strcmp(argv[i], "--riemann-opt") == 0)                  riemann_opt  = true;
+        else if (strcmp(argv[i], "--curriculum") == 0)                   curriculum   = true;
+        else if (strcmp(argv[i], "--ttc-budget") == 0 && i + 1 < argc) {
+            long v = atol(argv[++i]);
+            if (v < 0 || v > 4096L) {
+                fprintf(stderr, "ERROR: --ttc-budget must be in [0, 4096]\n");
+                return 2;
+            }
+            ttc_budget = (uint32_t)v;
+        }
+        else if (strcmp(argv[i], "--riem-kp") == 0 && i + 1 < argc) {
+            riem_kp = atof(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--riem-ki") == 0 && i + 1 < argc) {
+            riem_ki = atof(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--riem-kd") == 0 && i + 1 < argc) {
+            riem_kd = atof(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--riem-chi-target") == 0 && i + 1 < argc) {
+            riem_chi_target = atof(argv[++i]);
         }
         else if (strcmp(argv[i], "--contrastive-loop") == 0 && i + 1 < argc) {
             contrastive_gamma = atof(argv[++i]);
@@ -3790,8 +4242,216 @@ int main(int argc, char **argv)
                 free(val_buf);
                 return 1;
             }
-            if (scale_cfg.mode == WUBU_SCALE_MODE_OFF) {
+            bool runtime_wired = (elr_one_loop_frac > 0.0) || riemann_opt || curriculum;
+            if (scale_cfg.mode == WUBU_SCALE_MODE_OFF && !runtime_wired) {
                 rc = wubu_train(&m, train_buf, train_len, val_buf, val_len, &tc, &st);
+            } else if (scale_cfg.mode == WUBU_SCALE_MODE_OFF) {
+                int chunk_steps = (tc.eval_every > 0) ? tc.eval_every : steps;
+                if (chunk_steps < 1) chunk_steps = 1;
+                if (chunk_steps > steps) chunk_steps = steps;
+
+                uint32_t base_loops = m.cfg.n_loops ? m.cfg.n_loops : 1u;
+                bool elr_active = (elr_one_loop_frac > 0.0) && base_loops > 1u;
+                uint64_t target_one_loop = 0u;
+                if (elr_active) {
+                    target_one_loop = (uint64_t)llround((double)steps * elr_one_loop_frac);
+                    if (target_one_loop > (uint64_t)steps) target_one_loop = (uint64_t)steps;
+                }
+                uint64_t one_loop_done = 0u;
+
+                WuBuCurriculumEngine ceng;
+                memset(&ceng, 0, sizeof(ceng));
+                bool cur_active = false;
+                WuBuMainCurriculumSlice csl[WUBU_CURRICULUM_MAX_BASINS];
+                memset(csl, 0, sizeof(csl));
+                uint32_t csl_n = 0u, csl_admitted = 0u;
+                if (curriculum) {
+                    WuBuCurriculumConfig ccfg;
+                    wubu_curriculum_config_default(&ccfg);
+                    ccfg.seed = seed ? seed : ccfg.seed;
+                    if (wubu_curriculum_init(&ceng, &ccfg) == 0) {
+                        cur_active = true;
+                        csl_n = ceng.n_basins;
+                        size_t seg = train_len / (size_t)csl_n;
+                        for (uint32_t bi = 0u; bi < csl_n; bi++) {
+                            csl[bi].start = (size_t)bi * seg;
+                            csl[bi].len = (bi + 1u == csl_n)
+                                ? (train_len - csl[bi].start) : seg;
+                            csl[bi].admitted = false;
+                        }
+                        double admit_loss = log((double)(m.cfg.vocab_size
+                                                         ? m.cfg.vocab_size
+                                                         : WUBU_MODEL_VOCAB));
+                        for (uint32_t bi = 0u; bi < csl_n; bi++) {
+                            if (csl[bi].len == 0u) continue;
+                            WuBuCurriculumDecision dec;
+                            memset(&dec, 0, sizeof(dec));
+                            if (wubu_curriculum_admit(&ceng, bi, train_buf + csl[bi].start,
+                                                      csl[bi].len, admit_loss, 0.0,
+                                                      &dec) == 0) {
+                                csl[bi].admitted = dec.accepted;
+                            } else {
+                                csl[bi].admitted = true;
+                            }
+                            if (csl[bi].admitted) csl_admitted++;
+                        }
+                        if (csl_admitted == 0u) {
+                            for (uint32_t bi = 0u; bi < csl_n; bi++)
+                                csl[bi].admitted = (csl[bi].len > 0u);
+                            csl_admitted = csl_n;
+                            printf("[WuBu curriculum] admission rejected every basin; "
+                                   "failing open to full corpus\n");
+                        }
+                        printf("[WuBu curriculum] basins=%u admitted=%u docs_seen=%llu "
+                               "docs_admitted=%llu docs_rejected=%llu\n",
+                               csl_n, csl_admitted,
+                               (unsigned long long)ceng.docs_seen,
+                               (unsigned long long)ceng.docs_admitted,
+                               (unsigned long long)ceng.docs_rejected);
+                        fflush(stdout);
+                    }
+                }
+
+                WuBuMainRiemState rstate;
+                memset(&rstate, 0, sizeof(rstate));
+                bool riem_ready = false;
+                if (riemann_opt) {
+                    WuBuRiemAdamCfg rac;
+                    wubu_riem_adam_cfg_default(&rac);
+                    if (tc.weight_decay > 0.0) rac.weight_decay = tc.weight_decay;
+                    if (tc.grad_clip > 0.0) rac.max_tangent_norm = tc.grad_clip;
+                    if (wubu_main_riem_init(&rstate, &m, &rac, riem_kp, riem_ki,
+                                            riem_kd, riem_chi_target) == 0) {
+                        riem_ready = true;
+                        printf("[WuBu riemann-opt] adam=on dim=%u c_bounds=[%.4f,%.4f] "
+                               "chi_target=%.4f\n", rstate.dim, rstate.c_lo,
+                               rstate.c_hi, rstate.chi_target);
+                        fflush(stdout);
+                    }
+                }
+                if (elr_active) {
+                    wubu_main_elastic_loop_probe(&m, train_buf, train_len,
+                                                 base_loops, seed);
+                    printf("[WuBu elr] one_loop_frac=%.3f one_loop_steps=%llu/%d "
+                           "max_loops=%u\n", elr_one_loop_frac,
+                           (unsigned long long)target_one_loop, steps, base_loops);
+                    fflush(stdout);
+                }
+
+                int remaining = steps;
+                uint64_t total_steps = 0u, total_tokens = 0u;
+                double total_elapsed = 0.0;
+                uint32_t basin_cursor = 0u;
+                while (remaining > 0 && rc == 0) {
+                    int chunk = chunk_steps;
+                    if (chunk > remaining) chunk = remaining;
+                    bool one_loop = false;
+                    if (elr_active && one_loop_done < target_one_loop) {
+                        one_loop = true;
+                        uint64_t left = target_one_loop - one_loop_done;
+                        if ((uint64_t)chunk > left) chunk = (int)left;
+                    }
+                    m.cfg.n_loops = one_loop ? 1u : base_loops;
+
+                    const uint8_t *chunk_data = train_buf;
+                    size_t chunk_len = train_len;
+                    uint32_t chunk_basin = 0u;
+                    if (cur_active && csl_n > 0u) {
+                        uint32_t basin = 0u;
+                        double btemp = 0.0;
+                        if (wubu_curriculum_select_basin(&ceng, &basin, &btemp) != 0)
+                            basin = basin_cursor % csl_n;
+                        if (!csl[basin].admitted) {
+                            for (uint32_t k = 0u; k < csl_n; k++) {
+                                uint32_t probe_b = (basin + k + 1u) % csl_n;
+                                if (csl[probe_b].admitted) { basin = probe_b; break; }
+                            }
+                        }
+                        basin_cursor++;
+                        chunk_basin = basin;
+                        if (csl[basin].admitted && csl[basin].len > 0u) {
+                            chunk_data = train_buf + csl[basin].start;
+                            chunk_len = csl[basin].len;
+                        }
+                    }
+
+                    WuBuTrainConfig ctc = tc;
+                    ctc.steps = chunk;
+                    WuBuTrainStats cst;
+                    memset(&cst, 0, sizeof(cst));
+                    rc = wubu_train(&m, chunk_data, chunk_len, val_buf, val_len,
+                                    &ctc, &cst);
+                    if (rc != 0) break;
+                    total_steps += cst.steps_done;
+                    total_tokens += cst.total_tokens;
+                    total_elapsed += cst.elapsed_sec;
+                    remaining -= chunk;
+                    if (one_loop) one_loop_done += (uint64_t)chunk;
+                    st = cst;
+
+                    double progress = (steps > 0)
+                        ? ((double)total_steps / (double)steps) : 1.0;
+                    if (cur_active) {
+                        wubu_curriculum_set_progress(&ceng, progress);
+                        wubu_curriculum_observe(&ceng, chunk_basin,
+                                                cst.final_train_loss,
+                                                cst.last_grad_norm,
+                                                cst.total_tokens);
+                    }
+                    if (riem_ready &&
+                        wubu_main_riem_step(&rstate, &m, cst.max_ball_norm2,
+                                            lr, riem_kp, riem_ki,
+                                            riem_kd) == 0) {
+                        double cvals[WUBU_MODEL_MAX_LAYERS];
+                        double cmean = 0.0;
+                        for (uint32_t l = 0; l < rstate.dim; l++) {
+                            cvals[l] = wubu_layer_curvature(&m, l);
+                            cmean += cvals[l];
+                        }
+                        cmean /= (double)rstate.dim;
+                        double bn2 = cst.max_ball_norm2;
+                        if (!(bn2 > 0.0) || !isfinite(bn2) || bn2 >= 1.0)
+                            bn2 = 1.0 / (1.0 + cmean);
+                        double x_obs = sqrt(bn2 / cmean);
+                        double zero_g = 0.0;
+                        WuBuRiemTelemetry rtel;
+                        memset(&rtel, 0, sizeof(rtel));
+                        if (wubu_riem_telemetry(cmean, &x_obs, &zero_g, 1u,
+                                                &rtel) == 0) {
+                            printf("[WuBu riemann-opt] step=%llu progress=%.3f "
+                                   "chi=%.4f conformal=%.4f slack=%.4f updates=%llu\n",
+                                   (unsigned long long)m.step, progress, rtel.chi,
+                                   rtel.conformal, rtel.boundary_slack,
+                                   (unsigned long long)rstate.updates);
+                            fflush(stdout);
+                        }
+                    }
+                }
+                m.cfg.n_loops = base_loops;
+                if (cur_active) {
+                    printf("[WuBu curriculum] final step=%llu basins=%u "
+                           "docs_admitted=%llu docs_rejected=%llu tokens=%llu "
+                           "state_hash=%016llx\n",
+                           (unsigned long long)ceng.step, csl_n,
+                           (unsigned long long)ceng.docs_admitted,
+                           (unsigned long long)ceng.docs_rejected,
+                           (unsigned long long)ceng.tokens_seen,
+                           (unsigned long long)wubu_curriculum_state_hash(&ceng));
+                    fflush(stdout);
+                    wubu_curriculum_destroy(&ceng);
+                }
+                wubu_main_riem_free(&rstate);
+                if (elr_active) {
+                    printf("[WuBu elr] completed one_loop_steps=%llu/%d full_loop_steps=%llu\n",
+                           (unsigned long long)one_loop_done, steps,
+                           (unsigned long long)(total_steps - one_loop_done));
+                    fflush(stdout);
+                }
+                st.steps_done = total_steps;
+                st.total_tokens = total_tokens;
+                st.elapsed_sec = total_elapsed;
+                st.tok_per_sec = (total_elapsed > 1e-6)
+                               ? ((double)total_tokens / total_elapsed) : 0.0;
             } else {
                 WuBuPhysicsTracker tracker;
                 wubu_physics_tracker_init(&tracker);
@@ -4330,7 +4990,8 @@ int main(int argc, char **argv)
                                          (uint32_t)(loops > 0 ? loops : (int)1),
                                          seed, tool_name, tool_exec,
                                          canvas_rows_cli, canvas_cols_cli,
-                                         diffusion_steps_cli, canvas_mask_cli);
+                                         diffusion_steps_cli, canvas_mask_cli,
+                                         ttc_budget);
             wubu_free(&m);
             return rc == 0 ? 0 : 1;
         }

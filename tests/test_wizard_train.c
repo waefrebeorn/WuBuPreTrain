@@ -162,8 +162,10 @@ static void test_full_wizard_run(const char *tmpdir)
     WuBuWizardTrainReport rep;
     memset(&rep, 0, sizeof(rep));
     int rc = wubu_wizard_train_run(&cfg, &rep);
-    CHECK(rc == 0, "wizard run returns 0 (status=%d)", rep.status);
+    CHECK(rc == 0, "wizard run returns 0 (status=%d reason=%s)",
+          rep.status, rep.fail_reason);
     CHECK(rep.status == 0, "report status 0");
+    CHECK(rep.fail_reason[0] == '\0', "no failure reason on success");
     CHECK(all_finite_report(&rep), "all reported metrics finite");
     CHECK(rep.nan_inf_count == 0u, "zero NaN/Inf events");
     CHECK(rep.rows_absorbed > 0u, "teacher tensor rows absorbed (%llu)",
@@ -233,7 +235,60 @@ static void test_hard_gate_failure(const char *tmpdir)
     int rc = wubu_wizard_train_run(&cfg, &rep);
     CHECK(rc != 0, "impossible BPC gate returns failure");
     CHECK(rep.status != 0, "report status marks failure");
+    CHECK(rep.fail_reason[0] != '\0', "fail_reason recorded (%s)", rep.fail_reason);
     remove(shard);
+}
+
+static void test_checkpoint_wallclock_independence(const char *tmpdir)
+{
+    printf("[5] checkpoint bytes are wall-clock independent\n");
+    WuBuWizardTrainConfig cfg;
+    wubu_wizard_train_default_cfg(&cfg);
+    cfg.n_layers = 2u;
+    cfg.d_model = 32u;
+    cfg.n_heads = 4u;
+    cfg.d_ff = 64u;
+    cfg.vocab_size = 256u;
+    cfg.ctx_len = 16u;
+    cfg.seed = 99u;
+
+    WuBuConfig scfg;
+    CHECK(wubu_wizard_train_config_to_model(&cfg, &scfg) == 0, "config_to_model");
+    WuBuModel m;
+    memset(&m, 0, sizeof(m));
+    CHECK(wubu_init(&m, &scfg, cfg.seed) == 0, "init model for wall-clock probe");
+
+    char pa[512], pb[512];
+    snprintf(pa, sizeof(pa), "%s/wubu_wiz_wall_a_%ld.wubu", tmpdir, (long)getpid());
+    snprintf(pb, sizeof(pb), "%s/wubu_wiz_wall_b_%ld.wubu", tmpdir, (long)getpid());
+    remove(pa);
+    remove(pb);
+
+    int sa = wubu_save(&m, pa, false);
+    /* Cross a wall-clock second boundary: a timestamp in the payload would
+     * make the two saves differ and would flake byte-exact reload checks. */
+    sleep(2);
+    int sb = wubu_save(&m, pb, false);
+    CHECK(sa == 0 && sb == 0, "two saves succeed");
+
+    FILE *fa = fopen(pa, "rb");
+    FILE *fb = fopen(pb, "rb");
+    bool same = (fa != NULL && fb != NULL);
+    if (same) {
+        int ca, cb;
+        do {
+            ca = fgetc(fa);
+            cb = fgetc(fb);
+            if (ca != cb) { same = false; break; }
+        } while (ca != EOF);
+    }
+    if (fa) fclose(fa);
+    if (fb) fclose(fb);
+    CHECK(same, "checkpoint bytes identical across a wall-clock second boundary");
+
+    wubu_free(&m);
+    remove(pa);
+    remove(pb);
 }
 
 int main(void)
@@ -252,6 +307,7 @@ int main(void)
     test_synthetic_shard_determinism(tmpdir);
     test_full_wizard_run(tmpdir);
     test_hard_gate_failure(tmpdir);
+    test_checkpoint_wallclock_independence(tmpdir);
 
     char rm[512];
     snprintf(rm, sizeof(rm), "rm -rf %s", tmpdir);

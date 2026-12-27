@@ -10,6 +10,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "wubu_kernels.h"
+#include "wubu_model.h"
 
 #include <float.h>
 #include <math.h>
@@ -18,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 static int g_checks = 0;
 static int g_failures = 0;
@@ -134,6 +136,8 @@ static void test_fast_gemm(void);
 static void test_activations(void);
 static void test_fast_math(void);
 static void test_benchmarks(void);
+static void test_softmax_microbench(void);
+static void test_scaling_throughput_gate(void);
 
 static void test_dispatch_and_primitives(void)
 {
@@ -1522,6 +1526,290 @@ static void test_benchmarks(void)
     wubu_kernel_set_forced_isa(orig);
 }
 
+static void softmax_ref_scalar(const float *x, float *out, size_t n, double *lse_out)
+{
+    double mx = -1e300;
+    for (size_t i = 0; i < n; i++) {
+        double v = (double)x[i];
+        if (v > mx) mx = v;
+    }
+    double sum = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        double e = exp((double)x[i] - mx);
+        out[i] = (float)e;
+        sum += e;
+    }
+    for (size_t i = 0; i < n; i++) out[i] = (float)((double)out[i] / sum);
+    if (lse_out) *lse_out = mx + log(sum);
+}
+
+static void test_softmax_microbench(void)
+{
+    printf("\n=== 11. Fused SIMD RMSNorm / softmax micro-benchmark (W2500-2531/2535) ===\n");
+    WuBuKernelIsa orig = wubu_kernel_forced_isa();
+    WuBuKernelIsa targets[3];
+    int n_targets = 0;
+    collect_targets(targets, &n_targets);
+
+    const size_t n = 1u << 16;
+    const float eps = 1e-5f;
+    Rng rng = {0x9e3779b97f4a7c15ULL};
+    float *x = (float *)calloc(n, sizeof(float));
+    float *w = (float *)calloc(n, sizeof(float));
+    float *out = (float *)calloc(n, sizeof(float));
+    float *ref_rms = (float *)calloc(n, sizeof(float));
+    float *ref_sm = (float *)calloc(n, sizeof(float));
+    CHECK(x && w && out && ref_rms && ref_sm, "alloc softmax microbench buffers");
+    if (!x || !w || !out || !ref_rms || !ref_sm) {
+        free(x); free(w); free(out); free(ref_rms); free(ref_sm);
+        wubu_kernel_set_forced_isa(orig);
+        return;
+    }
+
+    fill_random(&rng, x, n, -4.0f, 4.0f);
+    fill_random(&rng, w, n, 0.5f, 1.5f);
+
+    double sumsq = 0.0;
+    for (size_t i = 0; i < n; i++) sumsq += (double)x[i] * (double)x[i];
+    double inv_rms = 1.0 / sqrt(sumsq / (double)n + (double)eps);
+    for (size_t i = 0; i < n; i++)
+        ref_rms[i] = (float)((double)x[i] * inv_rms * (double)w[i]);
+
+    double lse_ref = 0.0;
+    softmax_ref_scalar(x, ref_sm, n, &lse_ref);
+
+    for (int ti = 0; ti < n_targets; ti++) {
+        const char *name = wubu_kernel_isa_name(targets[ti]);
+        wubu_kernel_set_forced_isa(targets[ti]);
+        wubu_krmsnorm_f32(x, w, out, n, eps);
+        float rms_err = max_abs_diff(out, ref_rms, n);
+        CHECK(rms_err < 1e-5f, "rmsnorm microbench parity %s err=%g",
+              name, (double)rms_err);
+        double lse = wubu_kfused_softmax_f32(x, out, n);
+        float sm_err = max_abs_diff(out, ref_sm, n);
+        CHECK(sm_err < 1e-5f, "softmax microbench parity %s err=%g",
+              name, (double)sm_err);
+        CHECK(fabs(lse - lse_ref) < 1e-4, "softmax microbench LSE parity %s err=%g",
+              name, fabs(lse - lse_ref));
+    }
+
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_UNDEFINED__)
+    {
+        const int reps = 10;
+        double rms_t[3] = {0.0, 0.0, 0.0};
+        double sm_t[3] = {0.0, 0.0, 0.0};
+        for (int ti = 0; ti < n_targets; ti++) {
+            wubu_kernel_set_forced_isa(targets[ti]);
+            double best = 1e30;
+            for (int r = 0; r < reps; r++) {
+                double t0 = now_seconds();
+                wubu_krmsnorm_f32(x, w, out, n, eps);
+                double dt = now_seconds() - t0;
+                if (dt < best) best = dt;
+                g_bench_sink += (double)out[0];
+            }
+            rms_t[ti] = best;
+            best = 1e30;
+            for (int r = 0; r < reps; r++) {
+                double t0 = now_seconds();
+                g_bench_sink += wubu_kfused_softmax_f32(x, out, n);
+                double dt = now_seconds() - t0;
+                if (dt < best) best = dt;
+            }
+            sm_t[ti] = best;
+        }
+        printf("%-14s %10s", "kernel", "scalar_us");
+        for (int ti = 1; ti < n_targets; ti++)
+            printf("  %10s(x)", wubu_kernel_isa_name(targets[ti]));
+        printf("\n");
+        printf("%-14s %10.2f", "rmsnorm", rms_t[0] * 1e6);
+        for (int ti = 1; ti < n_targets; ti++)
+            printf("  %10.2f(%5.2fx)", rms_t[ti] * 1e6, rms_t[0] / rms_t[ti]);
+        printf("\n");
+        printf("%-14s %10.2f", "softmax", sm_t[0] * 1e6);
+        for (int ti = 1; ti < n_targets; ti++)
+            printf("  %10.2f(%5.2fx)", sm_t[ti] * 1e6, sm_t[0] / sm_t[ti]);
+        printf("\n");
+        for (int ti = 1; ti < n_targets; ti++) {
+            const char *name = wubu_kernel_isa_name(targets[ti]);
+            double rms_x = rms_t[0] / rms_t[ti];
+            double sm_x = sm_t[0] / sm_t[ti];
+            CHECK(rms_x >= 1.5, "rmsnorm %s speedup %.2fx >= 1.5x", name, rms_x);
+            CHECK(sm_x >= 1.5, "softmax %s speedup %.2fx >= 1.5x", name, sm_x);
+        }
+    }
+#endif
+
+    free(x); free(w); free(out); free(ref_rms); free(ref_sm);
+    wubu_kernel_set_forced_isa(orig);
+}
+
+static int kernel_env_int(const char *name, int fallback)
+{
+    const char *raw = getenv(name);
+    if (!raw || !*raw) return fallback;
+    char *end = NULL;
+    long val = strtol(raw, &end, 10);
+    if (!end || *end != '\0' || val < 1 || val > 1000000) return fallback;
+    return (int)val;
+}
+
+static double kernel_env_double(const char *name, double fallback)
+{
+    const char *raw = getenv(name);
+    if (!raw || !*raw) return fallback;
+    char *end = NULL;
+    double val = strtod(raw, &end);
+    if (!end || *end != '\0' || !isfinite(val) || val <= 0.0) return fallback;
+    return val;
+}
+
+static double kernel_host_load_per_core(void)
+{
+    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    if (cpus < 1) cpus = 1;
+    FILE *f = fopen("/proc/loadavg", "r");
+    if (!f) return 0.0;
+    double load = 0.0;
+    if (fscanf(f, "%lf", &load) != 1 || !isfinite(load) || load < 0.0) load = 0.0;
+    fclose(f);
+    return load / (double)cpus;
+}
+
+static int scaling_run_tps(unsigned n_layers, unsigned d_model, unsigned n_heads,
+                           unsigned d_ff, unsigned ctx_len,
+                           int workers, int steps, int batch, double *tps_out)
+{
+    if (tps_out) *tps_out = 0.0;
+    WuBuConfig cfg = wubu_preset(WUBU_SCALE_BASE);
+    cfg.n_layers = n_layers;
+    cfg.d_model = d_model;
+    cfg.n_heads = n_heads;
+    cfg.d_ff = d_ff;
+    cfg.ctx_len = ctx_len;
+    WuBuModel model;
+    memset(&model, 0, sizeof(model));
+    if (wubu_init(&model, &cfg, 42u) != 0) return 1;
+
+    const size_t train_len = 2048u;
+    uint8_t *train = (uint8_t *)malloc(train_len);
+    if (!train) { wubu_free(&model); return 1; }
+    for (size_t i = 0; i < train_len; i++)
+        train[i] = (uint8_t)((i * 131u + 7u) % 61u + 'a');
+
+    WuBuTrainConfig tcfg;
+    memset(&tcfg, 0, sizeof(tcfg));
+    tcfg.steps = steps;
+    tcfg.batch_size = batch;
+    tcfg.num_workers = workers;
+    tcfg.lr_max = 1e-3;
+    tcfg.seed = 42;
+    tcfg.eval_every = 0;
+    WuBuTrainStats st;
+    memset(&st, 0, sizeof(st));
+    int rc = wubu_train(&model, train, train_len, train, 1024u, &tcfg, &st);
+    double tps = (rc == 0) ? st.tok_per_sec : 0.0;
+    if (!(tps > 0.0) && st.elapsed_sec > 0.0)
+        tps = (double)st.total_tokens / st.elapsed_sec;
+    if (tps_out) *tps_out = tps;
+
+    wubu_free(&model);
+    free(train);
+    return rc;
+}
+
+/* Default-suite path: tiny deterministic config, never a timing assertion
+ * under sanitizers. The heavy D16 proof runs only via `--scaling-gate`. */
+static void test_scaling_smoke(void)
+{
+    printf("\n=== 12. Deterministic tiny training scaling smoke (D16 default path) ===\n");
+    double tps1 = 0.0, tps2 = 0.0;
+    int rc1 = scaling_run_tps(2u, 32u, 4u, 64u, 16u, 1, 1, 1, &tps1);
+    int rc2 = scaling_run_tps(2u, 32u, 4u, 64u, 16u, 2, 1, 1, &tps2);
+    CHECK(rc1 == 0, "tiny smoke 1-worker training rc=%d", rc1);
+    CHECK(rc2 == 0, "tiny smoke 2-worker training rc=%d", rc2);
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_UNDEFINED__)
+    CHECK(tps1 > 0.0, "tiny smoke 1-worker throughput > 0");
+    CHECK(tps2 > 0.0, "tiny smoke 2-worker throughput > 0");
+#endif
+    printf("  tiny smoke: 1 worker %.1f tok/s, 2 workers %.1f tok/s\n", tps1, tps2);
+}
+
+/* D16 proof: deterministic 1.2M / 8M parameter throughput with 1 vs N workers.
+ * Run explicitly via `make scaling-gate` (test_kernels --scaling-gate). */
+static void test_scaling_throughput_gate(void)
+{
+    printf("\n=== D16 Deterministic 1.2M / 8M training throughput scaling (1 vs %d workers) ===\n",
+           kernel_env_int("WUBU_SCALING_GATE_WORKERS", 4));
+    int steps = kernel_env_int("WUBU_SCALING_GATE_STEPS", 2);
+    int batch = kernel_env_int("WUBU_SCALING_GATE_BATCH", 4);
+    int workers = kernel_env_int("WUBU_SCALING_GATE_WORKERS", 4);
+    double min_speedup = kernel_env_double("WUBU_SCALING_GATE_MIN_SPEEDUP", 1.05);
+    double max_load = kernel_env_double("WUBU_SCALING_GATE_MAX_LOAD", 0.25);
+    double load_per_core = kernel_host_load_per_core();
+    int contended = load_per_core > max_load;
+    int trials = contended ? 1 : kernel_env_int("WUBU_SCALING_GATE_TRIALS", 2);
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_UNDEFINED__)
+    const int assert_scaling = 0;
+#else
+    const int assert_scaling = !contended;
+#endif
+    if (contended) {
+        printf("  host load/core %.2f > %.2f: timing assertion skipped (external contention)\n",
+               load_per_core, max_load);
+    }
+    static const struct {
+        const char *label;
+        unsigned n_layers, d_model, n_heads, d_ff, ctx_len;
+        size_t min_params, max_params;
+    } models[2] = {
+        { "1.2M",  8u, 128u, 16u, 256u, 64u, 1150000u, 1350000u },
+        { "8M",   12u, 256u,  8u, 576u, 64u, 7500000u, 8500000u },
+    };
+    for (int mi = 0; mi < 2; mi++) {
+        WuBuConfig cfg = wubu_preset(WUBU_SCALE_BASE);
+        cfg.n_layers = models[mi].n_layers;
+        cfg.d_model = models[mi].d_model;
+        cfg.n_heads = models[mi].n_heads;
+        cfg.d_ff = models[mi].d_ff;
+        cfg.ctx_len = models[mi].ctx_len;
+        size_t n_params = wubu_count_params(&cfg);
+        printf("  %s config: %zu params (L=%u d=%u H=%u ff=%u ctx=%u)\n",
+               models[mi].label, n_params, cfg.n_layers, cfg.d_model,
+               cfg.n_heads, cfg.d_ff, cfg.ctx_len);
+        CHECK(n_params >= models[mi].min_params && n_params <= models[mi].max_params,
+              "%s parameter count %zu within [%zu, %zu]", models[mi].label,
+              n_params, models[mi].min_params, models[mi].max_params);
+
+        double tps1 = 0.0, tpsn = 0.0;
+        int rc1 = 0, rcn = 0;
+        for (int t = 0; t < trials; t++) {
+            double tps = 0.0;
+            rc1 = scaling_run_tps(models[mi].n_layers, models[mi].d_model,
+                                  models[mi].n_heads, models[mi].d_ff,
+                                  models[mi].ctx_len, 1, steps, batch, &tps);
+            if (tps > tps1) tps1 = tps;
+            rcn = scaling_run_tps(models[mi].n_layers, models[mi].d_model,
+                                  models[mi].n_heads, models[mi].d_ff,
+                                  models[mi].ctx_len, workers, steps, batch, &tps);
+            if (tps > tpsn) tpsn = tps;
+        }
+        CHECK(rc1 == 0, "%s 1-worker training rc=%d", models[mi].label, rc1);
+        CHECK(rcn == 0, "%s %d-worker training rc=%d", models[mi].label, workers, rcn);
+        double scale_x = (tps1 > 0.0) ? tpsn / tps1 : 0.0;
+        printf("  %s throughput: 1 worker %.1f tok/s, %d workers %.1f tok/s (%.2fx, best of %d)\n",
+               models[mi].label, tps1, workers, tpsn, scale_x, trials);
+        CHECK(tps1 > 0.0, "%s 1-worker throughput > 0", models[mi].label);
+        CHECK(tpsn > 0.0, "%s %d-worker throughput > 0", models[mi].label, workers);
+        if (assert_scaling) {
+            CHECK(scale_x >= min_speedup,
+                  "%s 1->%d worker scaling %.2fx >= %.2fx (no regression under contention)",
+                  models[mi].label, workers, scale_x, min_speedup);
+        }
+        (void)scale_x;
+    }
+}
+
 static uint32_t max_ulp_diff_vec(const float *a, const float *b, size_t n)
 {
     uint32_t m = 0u;
@@ -1532,8 +1820,16 @@ static uint32_t max_ulp_diff_vec(const float *a, const float *b, size_t n)
     return m;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    if (argc > 1 && strcmp(argv[1], "--scaling-gate") == 0) {
+        printf("=== WuBu D16 Scaling Gate (explicit invocation) ===\n");
+        test_softmax_microbench();
+        test_scaling_throughput_gate();
+        printf("\n=== Summary: %d checks, %d failures ===\n", g_checks, g_failures);
+        return (g_failures == 0) ? 0 : 1;
+    }
     printf("=== WuBu Wave 8C Kernel Suite (35 W2500 upgrades) ===\n");
     test_dispatch_and_primitives();
     test_hyperbolic_forward();
@@ -1547,6 +1843,8 @@ int main(void)
     test_activations();
     test_fast_math();
     test_benchmarks();
+    test_softmax_microbench();
+    test_scaling_smoke();
     printf("\n=== Summary: %d checks, %d failures ===\n", g_checks, g_failures);
     return (g_failures == 0) ? 0 : 1;
 }

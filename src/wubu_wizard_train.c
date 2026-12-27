@@ -15,6 +15,7 @@
 #include "wubu_plato_absorb.h"
 
 #include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -733,6 +734,18 @@ static int wizard_verify_reload(const WuBuModel *student, const char *path,
  * Full wizard-native run
  * ------------------------------------------------------------------------- */
 
+/* Record the first failing stage so a negative status is diagnosable. */
+static void wizard_fail(WuBuWizardTrainReport *report, const char *fmt, ...)
+{
+    if (!report) return;
+    report->status = -1;
+    if (report->fail_reason[0] != '\0') return;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(report->fail_reason, sizeof(report->fail_reason), fmt, ap);
+    va_end(ap);
+}
+
 int wubu_wizard_train_run(const WuBuWizardTrainConfig *cfg,
                           WuBuWizardTrainReport *report)
 {
@@ -740,12 +753,28 @@ int wubu_wizard_train_run(const WuBuWizardTrainConfig *cfg,
     memset(&local, 0, sizeof(local));
     local.status = -1;
     if (!cfg) return -1;
-    if (cfg->steps == 0u || cfg->batch_size == 0u || cfg->steps > 100000u) return -1;
-    if (!(cfg->min_bpc_gain >= 0.0) || !(cfg->max_bn2 > 0.0) || cfg->max_bn2 >= 1.0) return -1;
-    if (!(cfg->max_kl >= 0.0) || !(cfg->roundtrip_max_err >= 0.0)) return -1;
+    if (cfg->steps == 0u || cfg->batch_size == 0u || cfg->steps > 100000u) {
+        wizard_fail(&local, "invalid config: steps=%zu batch_size=%u",
+                    cfg->steps, cfg->batch_size);
+        if (report) *report = local;
+        return -1;
+    }
+    if (!(cfg->min_bpc_gain >= 0.0) || !(cfg->max_bn2 > 0.0) || cfg->max_bn2 >= 1.0) {
+        wizard_fail(&local, "invalid config: min_bpc_gain=%.6f max_bn2=%.6f",
+                    cfg->min_bpc_gain, cfg->max_bn2);
+        if (report) *report = local;
+        return -1;
+    }
+    if (!(cfg->max_kl >= 0.0) || !(cfg->roundtrip_max_err >= 0.0)) {
+        wizard_fail(&local, "invalid config: max_kl=%.6f roundtrip_max_err=%.6f",
+                    cfg->max_kl, cfg->roundtrip_max_err);
+        if (report) *report = local;
+        return -1;
+    }
 
     WuBuConfig scfg;
     if (wubu_wizard_train_config_to_model(cfg, &scfg) != 0) {
+        wizard_fail(&local, "config_to_model rejected geometry");
         if (report) *report = local;
         return -1;
     }
@@ -758,20 +787,26 @@ int wubu_wizard_train_run(const WuBuWizardTrainConfig *cfg,
     bool synth_train = false;
     bool synth_val = false;
     if (cfg->train_path && cfg->train_path[0]) {
-        if (wizard_read_file(cfg->train_path, &train, &train_len) != 0) goto cleanup;
+        if (wizard_read_file(cfg->train_path, &train, &train_len) != 0) {
+            wizard_fail(&local, "train corpus read failed: %s", cfg->train_path);
+            goto cleanup;
+        }
     } else {
         train_len = 8192u;
         train = (uint8_t *)malloc(train_len);
-        if (!train) goto cleanup;
+        if (!train) { wizard_fail(&local, "train corpus alloc failed"); goto cleanup; }
         wizard_fill_corpus(train, train_len, cfg->seed ^ UINT64_C(0xA1B2C3D4E5F60718));
         synth_train = true;
     }
     if (cfg->val_path && cfg->val_path[0]) {
-        if (wizard_read_file(cfg->val_path, &val, &val_len) != 0) goto cleanup;
+        if (wizard_read_file(cfg->val_path, &val, &val_len) != 0) {
+            wizard_fail(&local, "val corpus read failed: %s", cfg->val_path);
+            goto cleanup;
+        }
     } else {
         val_len = 2048u;
         val = (uint8_t *)malloc(val_len);
-        if (!val) goto cleanup;
+        if (!val) { wizard_fail(&local, "val corpus alloc failed"); goto cleanup; }
         wizard_fill_corpus(val, val_len, cfg->seed ^ UINT64_C(0x0F1E2D3C4B5A6978));
         synth_val = true;
     }
@@ -781,9 +816,13 @@ int wubu_wizard_train_run(const WuBuWizardTrainConfig *cfg,
     /* Random-init control: identical config + seed, untouched. */
     WuBuModel control;
     memset(&control, 0, sizeof(control));
-    if (wubu_init(&control, &scfg, cfg->seed) != 0) goto cleanup;
+    if (wubu_init(&control, &scfg, cfg->seed) != 0) {
+        wizard_fail(&local, "control wubu_init failed");
+        goto cleanup;
+    }
     double control_bpc = 0.0;
     if (wizard_eval_bpc(&control, val, val_len, &control_bpc, NULL) != 0) {
+        wizard_fail(&local, "control held-out BPC eval failed");
         wubu_free(&control);
         goto cleanup;
     }
@@ -794,27 +833,39 @@ int wubu_wizard_train_run(const WuBuWizardTrainConfig *cfg,
     WuBuModel teacher;
     memset(&teacher, 0, sizeof(teacher));
     uint64_t teacher_seed = cfg->seed ^ UINT64_C(0x7E57C0DE5EED1234);
-    if (wubu_init(&teacher, &scfg, teacher_seed) != 0) goto cleanup;
+    if (wubu_init(&teacher, &scfg, teacher_seed) != 0) {
+        wizard_fail(&local, "teacher wubu_init failed");
+        goto cleanup;
+    }
     double teacher_bn2 = 0.0;
     if (cfg->teacher_steps > 0u && cfg->teacher_steps < 100000u) {
         if (wizard_train_plain(&teacher, train, train_len, cfg, cfg->teacher_steps,
                                teacher_seed ^ UINT64_C(0x1F3D5B79), &teacher_bn2) != 0) {
+            wizard_fail(&local, "teacher training failed (steps=%u)", cfg->teacher_steps);
             wubu_free(&teacher);
             goto cleanup;
         }
     }
     if (teacher_bn2 > local.max_bn2) local.max_bn2 = teacher_bn2;
-    if (local.max_bn2 >= cfg->max_bn2) { wubu_free(&teacher); goto cleanup; }
+    if (local.max_bn2 >= cfg->max_bn2) {
+        wizard_fail(&local, "teacher ball norm %.6f >= max_bn2 %.6f",
+                    local.max_bn2, cfg->max_bn2);
+        wubu_free(&teacher);
+        goto cleanup;
+    }
 
     /* Student: same init as control, optionally warm-started. */
     WuBuModel student;
     memset(&student, 0, sizeof(student));
     if (cfg->warm_start_path && cfg->warm_start_path[0]) {
         if (wubu_load(&student, cfg->warm_start_path) != 0) {
+            wizard_fail(&local, "warm-start checkpoint load failed: %s",
+                        cfg->warm_start_path);
             wubu_free(&teacher);
             goto cleanup;
         }
     } else if (wubu_init(&student, &scfg, cfg->seed) != 0) {
+        wizard_fail(&local, "student wubu_init failed");
         wubu_free(&teacher);
         goto cleanup;
     }
@@ -822,15 +873,19 @@ int wubu_wizard_train_run(const WuBuWizardTrainConfig *cfg,
     /* 1. Absorb the teacher shard into the student's interior Poincare ball. */
     if (cfg->teacher_path && cfg->teacher_path[0]) {
         if (wubu_wizard_train_absorb(&student, cfg, &local) != 0) {
+            wizard_fail(&local, "teacher shard absorption failed");
             wubu_free(&student); wubu_free(&teacher);
             goto cleanup;
         }
         if (!isfinite(local.absorb_max_bn2)) {
+            wizard_fail(&local, "absorbed ball norm non-finite (absorb_max_bn2)");
             wubu_free(&student); wubu_free(&teacher);
             goto cleanup;
         }
         if (local.absorb_max_bn2 > local.max_bn2) local.max_bn2 = local.absorb_max_bn2;
         if (local.absorb_max_bn2 >= cfg->max_bn2) {
+            wizard_fail(&local, "absorbed ball norm %.6f >= max_bn2 %.6f",
+                        local.absorb_max_bn2, cfg->max_bn2);
             wubu_free(&student); wubu_free(&teacher);
             goto cleanup;
         }
@@ -839,6 +894,7 @@ int wubu_wizard_train_run(const WuBuWizardTrainConfig *cfg,
     /* Evaluate the absorbed (pre-distillation) student. */
     double absorbed_bpc = 0.0;
     if (wizard_eval_bpc(&student, val, val_len, &absorbed_bpc, NULL) != 0) {
+        wizard_fail(&local, "absorbed-student held-out BPC eval failed");
         wubu_free(&student); wubu_free(&teacher);
         goto cleanup;
     }
@@ -847,6 +903,7 @@ int wubu_wizard_train_run(const WuBuWizardTrainConfig *cfg,
     /* 2. Starting alignment KL (only meaningful with a teacher). */
     double kl0 = 0.0;
     if (wizard_measure_alignment_kl(&student, &teacher, cfg, val, val_len, &kl0) != 0) {
+        wizard_fail(&local, "initial alignment KL measurement failed");
         wubu_free(&student); wubu_free(&teacher);
         goto cleanup;
     }
@@ -857,11 +914,14 @@ int wubu_wizard_train_run(const WuBuWizardTrainConfig *cfg,
     double final_loss = 0.0;
     if (wizard_train_distill(&student, &teacher, train, train_len,
                              val, val_len, cfg, &loop_bn2, &final_loss) != 0) {
+        wizard_fail(&local, "distillation loop training failed (steps=%zu)", cfg->steps);
         wubu_free(&student); wubu_free(&teacher);
         goto cleanup;
     }
     if (loop_bn2 > local.max_bn2) local.max_bn2 = loop_bn2;
     if (local.max_bn2 >= cfg->max_bn2) {
+        wizard_fail(&local, "distillation loop ball norm %.6f >= max_bn2 %.6f",
+                    local.max_bn2, cfg->max_bn2);
         wubu_free(&student); wubu_free(&teacher);
         goto cleanup;
     }
@@ -870,11 +930,14 @@ int wubu_wizard_train_run(const WuBuWizardTrainConfig *cfg,
     /* 4. Held-out student BPC + mean alignment KL. */
     double student_bpc = 0.0;
     if (wizard_eval_bpc(&student, val, val_len, &student_bpc, &loop_bn2) != 0) {
+        wizard_fail(&local, "distilled-student held-out BPC eval failed");
         wubu_free(&student); wubu_free(&teacher);
         goto cleanup;
     }
     if (loop_bn2 > local.max_bn2) local.max_bn2 = loop_bn2;
     if (local.max_bn2 >= cfg->max_bn2) {
+        wizard_fail(&local, "post-distill ball norm %.6f >= max_bn2 %.6f",
+                    local.max_bn2, cfg->max_bn2);
         wubu_free(&student); wubu_free(&teacher);
         goto cleanup;
     }
@@ -883,6 +946,7 @@ int wubu_wizard_train_run(const WuBuWizardTrainConfig *cfg,
 
     double kl_final = 0.0;
     if (wizard_measure_alignment_kl(&student, &teacher, cfg, val, val_len, &kl_final) != 0) {
+        wizard_fail(&local, "final alignment KL measurement failed");
         wubu_free(&student); wubu_free(&teacher);
         goto cleanup;
     }
@@ -892,11 +956,13 @@ int wubu_wizard_train_run(const WuBuWizardTrainConfig *cfg,
     /* 5. Save and verify byte-exact reload through the .wubu loader. */
     if (cfg->save_path && cfg->save_path[0]) {
         if (wubu_save(&student, cfg->save_path, false) != 0) {
+            wizard_fail(&local, "checkpoint save failed: %s", cfg->save_path);
             wubu_free(&student); wubu_free(&teacher);
             goto cleanup;
         }
         if (wizard_verify_reload(&student, cfg->save_path,
                                  &local.reloaded_params, &local.byte_exact_reload) != 0) {
+            wizard_fail(&local, "checkpoint reload verification failed");
             wubu_free(&student); wubu_free(&teacher);
             goto cleanup;
         }
@@ -910,6 +976,7 @@ int wubu_wizard_train_run(const WuBuWizardTrainConfig *cfg,
     bool rt_exact = false;
     if (wubu_wizard_train_roundtrip_probe(NULL, cfg->roundtrip_max_err,
                                           &rt_err, &rt_exact) != 0) {
+        wizard_fail(&local, "safetensors round-trip probe failed");
         wubu_free(&student); wubu_free(&teacher);
         goto cleanup;
     }
@@ -925,14 +992,45 @@ int wubu_wizard_train_run(const WuBuWizardTrainConfig *cfg,
                       isfinite(local.mean_kl) && isfinite(local.initial_kl) &&
                       isfinite(local.absorbed_bpc) && isfinite(local.final_train_loss) &&
                       isfinite(local.roundtrip_max_err);
-    if (!all_finite) goto cleanup;
-    if (local.nan_inf_count != 0u) goto cleanup;
-    if (local.max_bn2 >= cfg->max_bn2) goto cleanup;
-    if (local.bpc_gain < cfg->min_bpc_gain) goto cleanup;
-    if (local.mean_kl > cfg->max_kl) goto cleanup;
-    if (local.roundtrip_max_err > cfg->roundtrip_max_err) goto cleanup;
-    if (!local.roundtrip_exact) goto cleanup;
-    if (!local.byte_exact_reload) goto cleanup;
+    if (!all_finite) {
+        wizard_fail(&local, "non-finite metric (control=%.6f student=%.6f gain=%.6f "
+                    "bn2=%.6f kl=%.6f rt=%.3e)",
+                    local.control_bpc, local.student_bpc, local.bpc_gain,
+                    local.max_bn2, local.mean_kl, local.roundtrip_max_err);
+        goto cleanup;
+    }
+    if (local.nan_inf_count != 0u) {
+        wizard_fail(&local, "nan_inf_count=%llu",
+                    (unsigned long long)local.nan_inf_count);
+        goto cleanup;
+    }
+    if (local.max_bn2 >= cfg->max_bn2) {
+        wizard_fail(&local, "final max_bn2 %.6f >= %.6f", local.max_bn2, cfg->max_bn2);
+        goto cleanup;
+    }
+    if (local.bpc_gain < cfg->min_bpc_gain) {
+        wizard_fail(&local, "bpc_gain %.6f < %.6f (control=%.4f student=%.4f)",
+                    local.bpc_gain, cfg->min_bpc_gain,
+                    local.control_bpc, local.student_bpc);
+        goto cleanup;
+    }
+    if (local.mean_kl > cfg->max_kl) {
+        wizard_fail(&local, "mean_kl %.6f > %.6f", local.mean_kl, cfg->max_kl);
+        goto cleanup;
+    }
+    if (local.roundtrip_max_err > cfg->roundtrip_max_err) {
+        wizard_fail(&local, "roundtrip_max_err %.3e > %.3e",
+                    local.roundtrip_max_err, cfg->roundtrip_max_err);
+        goto cleanup;
+    }
+    if (!local.roundtrip_exact) {
+        wizard_fail(&local, "BF16/F16 round-trip not exact");
+        goto cleanup;
+    }
+    if (!local.byte_exact_reload) {
+        wizard_fail(&local, "checkpoint reload not byte-exact");
+        goto cleanup;
+    }
 
     local.status = 0;
     if (report) *report = local;

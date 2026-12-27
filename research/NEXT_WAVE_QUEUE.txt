@@ -16,3 +16,8 @@ phase4_l2 | feat/phase4-l2-kernel-scaling-simd | /workspace/WuBuPreTrain-phase4-
 phase4_l3 | feat/phase4-l3-wizard-native-train | /workspace/WuBuPreTrain-phase4-l3 | research/swarm_wave_prompts/phase4_lane_3_wizard_native_train.md
 phase4_l4 | feat/phase4-l4-wubuos-syscall-kernel | /workspace/WuBuPreTrain-phase4-l4 | research/swarm_wave_prompts/phase4_lane_4_wubuos_syscall_kernel.md
 phase4_l5 | feat/phase4-l5-mtp-mla-spec | /workspace/WuBuPreTrain-phase4-l5 | research/swarm_wave_prompts/phase4_lane_5_mtp_mla_spec.md
+phase5_l1 | feat/phase5-l1-zero-san-defects | /workspace/WuBuPreTrain-phase5-l1 | research/swarm_wave_prompts/phase5_lane_1_zero_san_defects.md
+phase5_l2 | feat/phase5-l2-gpu-full-send-wiring | /workspace/WuBuPreTrain-phase5-l2 | research/swarm_wave_prompts/phase5_lane_2_gpu_full_send_wiring.md
+phase5_l3 | feat/phase5-l3-redteam-convergence-audit | /workspace/WuBuPreTrain-phase5-l3 | research/swarm_wave_prompts/phase5_lane_3_redteam_convergence_audit.md
+phase5_l4 | feat/phase5-l4-leaderboard-eval-harness | /workspace/WuBuPreTrain-phase5-l4 | research/swarm_wave_prompts/phase5_lane_4_leaderboard_eval_harness.md
+phase5_l5 | feat/phase5-l5-kevin-bacon-phase6-seed | /workspace/WuBuPreTrain-phase5-l5 | research/swarm_wave_prompts/phase5_lane_5_kevin_bacon_lily_pad_phase6.md

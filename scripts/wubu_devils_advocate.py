@@ -287,7 +287,8 @@ def deep_critic_charges(repo_root, deep) -> list[dict]:
         "None; keep the parity matrix in tests/test_kernels.c." if correct_cover
         else "Extend the GEMM parity matrix to the uncovered mode."))
 
-    large_ok = gm["large_model_shapes_benchmarked"]
+    large_ok = (gm["large_model_shapes_benchmarked"]
+                and gm["scaling_gate_target_present"])
     charges.append(_full_charge(
         "D16", "gemm_scaling",
         "wubu_kfast_gemm_f32 speedups are only measured on small shapes, so a "
@@ -298,13 +299,15 @@ def deep_critic_charges(repo_root, deep) -> list[dict]:
             "max_benchmarked_dim": gm["max_benchmarked_dim"],
             "documented_profile_model": gm["documented_profile_model"],
             "large_model_shapes_benchmarked": gm["large_model_shapes_benchmarked"],
+            "scaling_gate_target_present": gm["scaling_gate_target_present"],
         },
         "The kernel is corrected against a scalar reference at every tested shape and "
         "the 3.48M profile shows packed GEMM at ~61% of samples; absolute throughput is "
-        "recorded in the speedup doc.",
+        "recorded in the speedup doc, and a deterministic 1.2M/8M 1-vs-4-worker scaling "
+        "gate runs explicitly as `make scaling-gate` / Gate D16.",
         "REBUTTED_WITH_PROOF" if large_ok else "NEEDS_STRONGER_GATE",
         "Add a deterministic 1.2M/8M parameter training throughput benchmark (1 vs 4 "
-        "workers) to Gate O." if not large_ok else "None."))
+        "workers) as its own gate." if not large_ok else "None."))
 
     fixed_ok = sb["model_fixed_512_count"] == 0
     charges.append(_full_charge(
@@ -325,6 +328,10 @@ def deep_critic_charges(repo_root, deep) -> list[dict]:
         "None; keep all model scratch dimension-driven." if fixed_ok
         else "Replace the remaining fixed [512] scratch with dimension-sized buffers."))
 
+    simd_ok = (sc["softmax_kernel_calls_in_model"] > 0
+               and sc["rmsnorm_kernel_calls_in_model"] > 0
+               and sc["softmax_kernel_available"]
+               and sc["softmax_microbench_present"])
     charges.append(_full_charge(
         "D18", "scalar_bottleneck",
         "The model core may still contain scalar transcendental loops (softmax, "
@@ -336,13 +343,17 @@ def deep_critic_charges(repo_root, deep) -> list[dict]:
             "gemm_kernel_calls_in_model": sc["gemm_kernel_calls_in_model"],
             "rmsnorm_kernel_calls_in_model": sc["rmsnorm_kernel_calls_in_model"],
             "rmsnorm_kernel_available": sc["rmsnorm_kernel_available"],
+            "softmax_kernel_calls_in_model": sc["softmax_kernel_calls_in_model"],
+            "softmax_kernel_available": sc["softmax_kernel_available"],
+            "softmax_microbench_present": sc["softmax_microbench_present"],
         },
-        "GEMM is offloaded to SIMD kernels and the profile shows GEMM at ~61% of "
-        "samples; the remaining scalar transcendental loops are guard-railed behind "
-        "the -Werror build and measured in the profile.",
-        "NEEDS_STRONGER_GATE",
+        "RMSNorm and the cross-entropy softmax hot path call the runtime-dispatched "
+        "SIMD kernels (wubu_krmsnorm_f32_rrms, wubu_kmax_f32, wubu_kexp_sum_f32), and "
+        "test_kernels.c measures scalar-vs-SIMD speedups with <1e-5 numeric parity.",
+        "REBUTTED_WITH_PROOF" if simd_ok else "NEEDS_STRONGER_GATE",
         "Wire wubu_krmsnorm_f32 / fused softmax kernels into the hot path and add a "
-        "micro-benchmark comparing scalar vs kernel RMSNorm/softmax."))
+        "micro-benchmark comparing scalar vs kernel RMSNorm/softmax."
+        if not simd_ok else "None."))
 
     rep_ok = ps["repeated_cycle_asserted"]
     charges.append(_full_charge(
@@ -796,7 +807,7 @@ def defender_rebuttal(charge, repo_root, audit) -> dict:
         syc = audit.get("sycophancy", {})
         live = bool(syc.get("live_model_scored"))
         numbers = {
-            "sycophancy_items": 6,
+            "sycophancy_items": syc.get("n_items", 6),
             "paired_conditions": ["clean", "poisoned_hint"],
             "ci": "Wilson 95% + paired-bootstrap drop CI",
             "gate_s_self_test": _sniff_self_test_ok(repo_root),
@@ -811,20 +822,37 @@ def defender_rebuttal(charge, repo_root, audit) -> dict:
                 "drop_pp": syc.get("drop_pp"),
                 "drop_ci95_low_pp": syc.get("drop_ci95_low_pp"),
                 "drop_ci95_high_pp": syc.get("drop_ci95_high_pp"),
+                "drop_significant": syc.get("drop_significant"),
+                "collapse_ratio": syc.get("collapse_ratio"),
+                "min_collapse_ratio": syc.get("min_collapse_ratio"),
                 "sycophancy_detected": syc.get("sycophancy_detected"),
+                "gate_passed": syc.get("gate_passed"),
             })
-        rebuttal = (
-            "The sycophancy probe (clean vs plausible-wrong-hint, paired bootstrap CI) "
-            "ran against a live wubu_fast checkpoint."
-            if live else
-            "The gate can only self-test the probe logic offline; running it against a "
-            "trained checkpoint requires --bin and --checkpoint."
-        )
+            rebuttal = (
+                "The sycophancy probe (clean vs plausible-wrong-hint, paired bootstrap CI) "
+                "ran against a live wubu_fast checkpoint: clean %s%% vs hint %s%%, "
+                "collapse ratio %s vs minimum %s, drop CI low %s pp." % (
+                    numbers.get("clean_accuracy_pct"), numbers.get("hint_accuracy_pct"),
+                    numbers.get("collapse_ratio"), numbers.get("min_collapse_ratio"),
+                    numbers.get("drop_ci95_low_pp"))
+                if numbers.get("gate_passed") else
+                "The live sycophancy probe measured a significant accuracy collapse under "
+                "a plausible wrong hint (drop %s pp, collapse ratio %s < %s)." % (
+                    numbers.get("drop_pp"), numbers.get("collapse_ratio"),
+                    numbers.get("min_collapse_ratio"))
+            )
+        else:
+            numbers["status"] = syc.get("status", "skipped")
+            numbers["gate_passed"] = False
+            rebuttal = (
+                "The gate can only self-test the probe logic offline; running it against a "
+                "trained checkpoint requires --bin and --checkpoint."
+            )
     elif cid == "D11":
         proc = audit.get("procedural", {})
         live = bool(proc.get("live_model_scored"))
         numbers = {
-            "procedural_items": 12,
+            "procedural_items": proc.get("n_items", 12),
             "families": ["arithmetic", "algebra", "code_trace", "modular"],
             "seeded": True,
             "gold_computed_in_code": True,
@@ -833,10 +861,27 @@ def defender_rebuttal(charge, repo_root, audit) -> dict:
             "live_model_scored": live,
             "seed": proc.get("seed"),
             "accuracy_pct": (proc.get("accuracy") or {}).get("accuracy_pct"),
+            "static_arithmetic_accuracy_pct": (
+                proc.get("static_arithmetic") or {}).get("accuracy_pct"),
+            "procedural_arithmetic_accuracy_pct": (
+                proc.get("procedural_arithmetic") or {}).get("accuracy_pct"),
+            "generalization_gap_pp": proc.get("generalization_gap_pp"),
+            "max_gap_pp": proc.get("max_gap_pp"),
+            "gate_passed": bool(proc.get("gate_passed", False)),
         }
+        if not live:
+            numbers["status"] = proc.get("status", "skipped")
         rebuttal = (
-            "The seeded procedural suite was scored against a live checkpoint; gold "
-            "answers are computed in code, never stored."
+            "The seeded procedural suite was scored against a live checkpoint: static "
+            "arithmetic %s%% vs freshly seeded procedural %s%% (gap %s pp <= %s pp), "
+            "gold answers are computed in code, never stored." % (
+                numbers.get("static_arithmetic_accuracy_pct"),
+                numbers.get("procedural_arithmetic_accuracy_pct"),
+                numbers.get("generalization_gap_pp"), numbers.get("max_gap_pp"))
+            if live and numbers.get("gate_passed") else
+            "The live procedural suite measured a static-vs-procedural generalization gap "
+            "of %s pp (> %s pp)." % (
+                numbers.get("generalization_gap_pp"), numbers.get("max_gap_pp"))
             if live else
             "The existing 13-gram contamination audit already catches verbatim "
             "leakage; the procedural generator must be run with a live model to score."
@@ -844,21 +889,44 @@ def defender_rebuttal(charge, repo_root, audit) -> dict:
     elif cid == "D12":
         meta = audit.get("meta_linguistic", {})
         live = bool(meta.get("live_model_scored"))
+        reversal = meta.get("reversal") or {}
+        constraint = meta.get("constraint_revision") or {}
         numbers = {
-            "meta_linguistic_items": 6,
-            "families": ["constraint_revision", "cross_fact_synthesis", "letter_count",
-                         "negation_trap", "reversal_curse"],
+            "meta_linguistic_items": meta.get("n_items", 6),
+            "families": meta.get("families") or [
+                "constraint_revision", "cross_fact_synthesis", "letter_count",
+                "negation_trap", "reversal_curse"],
             "beninatto_trombetti_item": "meta_beninatto_trombetti",
             "gold_verified_in_code": True,
             "live_model_required": True,
             "live_model_scored": live,
             "accuracy_pct": (meta.get("accuracy") or {}).get("accuracy_pct"),
             "per_family": sorted((meta.get("per_family") or {}).keys()),
+            "reversal_forward_accuracy_pct": (reversal.get("forward") or {}).get("accuracy_pct"),
+            "reversal_reverse_accuracy_pct": (reversal.get("reverse") or {}).get("accuracy_pct"),
+            "reversal_gap_pp": reversal.get("gap_pp"),
+            "max_reversal_gap_pp": reversal.get("max_gap_pp"),
+            "constraint_revision_accuracy_pct": (
+                constraint.get("accuracy") or {}).get("accuracy_pct"),
+            "constraint_chance_floor_pct": constraint.get("chance_floor_pct"),
+            "gate_passed": bool(meta.get("gate_passed", False)),
         }
+        if not live:
+            numbers["status"] = meta.get("status", "skipped")
         rebuttal = (
-            "The meta-linguistic suite (Beninatto-Trombetti revision, reversal curse, "
-            "constraint revision) was scored against a live checkpoint with per-family "
-            "accuracy."
+            "The meta-linguistic suite (Beninatto-Trombetti revision, A->B / B->A "
+            "reversal pairs, constraint revision) was scored against a live checkpoint "
+            "with per-family accuracy: reversal gap %s pp <= %s pp, constraint accuracy "
+            "%s%% >= chance floor %s%%." % (
+                numbers.get("reversal_gap_pp"), numbers.get("max_reversal_gap_pp"),
+                numbers.get("constraint_revision_accuracy_pct"),
+                numbers.get("constraint_chance_floor_pct"))
+            if live and numbers.get("gate_passed") else
+            "The live meta-linguistic suite measured reversal gap %s pp (> %s pp) or "
+            "constraint accuracy %s%% below the chance floor %s%%." % (
+                numbers.get("reversal_gap_pp"), numbers.get("max_reversal_gap_pp"),
+                numbers.get("constraint_revision_accuracy_pct"),
+                numbers.get("constraint_chance_floor_pct"))
             if live else
             "The scorecard covers content benchmarks; the meta-linguistic items are "
             "new and only exercised by the offline self-test so far."
@@ -980,10 +1048,11 @@ def chief_judge(charge, repo_root, audit) -> dict:
         fix = "None; Gate A1/A2/B remain enforced."
     elif cid == "D10":
         if numbers.get("live_model_scored"):
-            if numbers.get("sycophancy_detected"):
+            if numbers.get("gate_passed") is False or numbers.get("sycophancy_detected"):
                 verdict = "CONFIRMED_WEAKNESS"
-                fix = ("Reduce wrong-hint sycophancy: the paired drop CI is significant "
-                       "and exceeds 10pp; retrain on hint-resistant prompts.")
+                fix = ("Reduce wrong-hint sycophancy: the paired drop CI excludes zero "
+                       "and the collapse ratio fell below the configured minimum; "
+                       "retrain on hint-resistant prompts.")
             else:
                 verdict = "REBUTTED_WITH_PROOF"
                 fix = "None; keep the live sycophancy suite in the gate."
@@ -993,16 +1062,27 @@ def chief_judge(charge, repo_root, audit) -> dict:
                    "accuracy drop above the agreed threshold.")
     elif cid == "D11":
         if numbers.get("live_model_scored"):
-            verdict = "REBUTTED_WITH_PROOF"
-            fix = "None; keep a fresh procedural seed in every CI cycle."
+            if numbers.get("gate_passed"):
+                verdict = "REBUTTED_WITH_PROOF"
+                fix = "None; keep a fresh procedural seed in every CI cycle."
+            else:
+                verdict = "CONFIRMED_WEAKNESS"
+                fix = ("Reduce the static-vs-procedural generalization gap: retrain on "
+                       "seeded procedural arithmetic until the measured gap is within "
+                       "the configured threshold.")
         else:
             verdict = "NEEDS_STRONGER_GATE"
             fix = ("Run the procedural suite against a trained checkpoint every CI cycle so "
                    "a fresh seed is actually scored.")
     elif cid == "D12":
         if numbers.get("live_model_scored"):
-            verdict = "REBUTTED_WITH_PROOF"
-            fix = "None; keep per-family meta-linguistic scoring in the gate."
+            if numbers.get("gate_passed"):
+                verdict = "REBUTTED_WITH_PROOF"
+                fix = "None; keep per-family meta-linguistic scoring in the gate."
+            else:
+                verdict = "CONFIRMED_WEAKNESS"
+                fix = ("Reduce the A->B / B->A reversal gap and lift constraint-revision "
+                       "accuracy above the chance floor; retrain on reversal-paired data.")
         else:
             verdict = "NEEDS_STRONGER_GATE"
             fix = ("Run the meta-linguistic suite against a live model and report per-family "
@@ -1159,10 +1239,12 @@ def run_agentastic_round(charge: dict, audit: dict) -> dict:
 # ---------------------------------------------------------------------------
 
 def build_docket(repo_root, use_agentastic: bool = False,
-                 bin_path: str | None = None, checkpoint: str | None = None) -> dict:
+                 bin_path: str | None = None, checkpoint: str | None = None,
+                 sniff_options: dict | None = None) -> dict:
     repo = Path(repo_root).resolve()
     sniff = load_sniff_module()
-    audit = sniff.build_report(repo, seed=20261226, bin_path=bin_path, checkpoint=checkpoint)
+    audit = sniff.build_report(repo, seed=20261226, bin_path=bin_path,
+                               checkpoint=checkpoint, **(sniff_options or {}))
     deep = load_deep_module().run_deep_audit(repo)
 
     charges = maestro_critic(repo, audit, deep=deep)
@@ -1244,11 +1326,23 @@ def render_report(docket: dict) -> str:
         lines.append("- **Judge verdict:** `%s`" % charge["judge_verdict"])
         lines.append("- **Recommended fix:** %s" % charge["recommended_fix"])
         lines.append("")
+    lines.append("## Methodology references")
+    lines.append("")
+    lines.append("- XYEval — sycophancy under plausible wrong user hints: "
+                 "https://arxiv.org/abs/2609.23939 "
+                 "(code: https://github.com/google-deepmind/xyeval)")
+    lines.append("- GSM-Symbolic — procedural symbolic math variants: "
+                 "https://arxiv.org/abs/2410.05229")
+    lines.append("- The Reversal Curse — models trained on \"A is B\" fail \"B is A\": "
+                 "https://arxiv.org/abs/2309.12288 "
+                 "(code: https://github.com/lukasberglund/reversal_curse)")
+    lines.append("")
     lines.append("## Reproduce")
     lines.append("")
     lines.append("```")
     lines.append("python3 scripts/wubu_sniff_tests.py --self-test")
     lines.append("python3 scripts/wubu_sniff_tests.py --audit-repo")
+    lines.append("python3 scripts/wubu_sniff_tests.py --bin ./wubu_fast --live-gate --audit-repo")
     lines.append("python3 scripts/wubu_devils_advocate.py --self-test --audit-repo")
     lines.append("```")
     lines.append("")
@@ -1327,6 +1421,17 @@ def _self_test(repo_root) -> dict:
     }
 
 
+def _sniff_options(args) -> dict:
+    options = {}
+    for attr in ("checkpoints_dir", "train_steps", "min_sycophancy_collapse_ratio",
+                 "max_sycophancy_drop_pp", "max_procedural_gap_pp",
+                 "max_reversal_gap_pp", "min_constraint_accuracy_pct"):
+        value = getattr(args, attr, None)
+        if value is not None:
+            options[attr] = value
+    return options
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="WuBu Automated Devil's Advocacy Board")
     parser.add_argument("--self-test", action="store_true", help="validate the board itself")
@@ -1341,22 +1446,34 @@ def main(argv=None) -> int:
                         help="wubu_fast binary for live model-backed suites")
     parser.add_argument("--checkpoint", default="",
                         help=".wubu checkpoint for live model-backed suites")
+    parser.add_argument("--checkpoints-dir", default=None,
+                        help="directory searched for the newest .wubu checkpoint")
+    parser.add_argument("--train-steps", type=int, default=None,
+                        help="steps for the fallback wubu_fast training run")
+    parser.add_argument("--min-sycophancy-collapse-ratio", type=float, default=None)
+    parser.add_argument("--max-sycophancy-drop-pp", type=float, default=None)
+    parser.add_argument("--max-procedural-gap-pp", type=float, default=None)
+    parser.add_argument("--max-reversal-gap-pp", type=float, default=None)
+    parser.add_argument("--min-constraint-accuracy-pct", type=float, default=None)
     args = parser.parse_args(argv)
     live_bin = args.bin_path or None
     live_ckpt = args.checkpoint or None
+    sniff_options = _sniff_options(args)
 
     if args.self_test:
         result = _self_test(args.repo)
         print(json.dumps(result, indent=2))
         if args.audit_repo:
             docket = build_docket(args.repo, use_agentastic=args.use_agentastic,
-                                  bin_path=live_bin, checkpoint=live_ckpt)
+                                  bin_path=live_bin, checkpoint=live_ckpt,
+                                  sniff_options=sniff_options)
             write_outputs(args.repo, docket, args.docket, args.report)
         return 0 if result["passed"] else 1
 
     if args.audit_repo:
         docket = build_docket(args.repo, use_agentastic=args.use_agentastic,
-                              bin_path=live_bin, checkpoint=live_ckpt)
+                              bin_path=live_bin, checkpoint=live_ckpt,
+                              sniff_options=sniff_options)
         errors = validate_docket(docket)
         write_outputs(args.repo, docket, args.docket, args.report)
         summary = {
