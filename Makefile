@@ -113,7 +113,7 @@ TEST_EXTRA_SRCS := src/wubu_ball_moe.c \
 
 TEST_SUITES := ball_moe ball_ssm ball_ttc bitball byte_patch curriculum dory_mother_seed \
                flex_infer flex_train hive_mesh kernels kvfs_pager math_plato_distill mla_canvas \
-               omni_bridge omni_reason omni_systems omni_unify omni_world physics_scale \
+               mtp_spec omni_bridge omni_reason omni_systems omni_unify omni_world physics_scale \
                plato_absorb riemann_opt rlvr_kvfs_tool standards_gate wubu_gpu_backend wubu_os \
                wubu_pretrain
 TEST_BINS        := $(addprefix test_,$(TEST_SUITES))
@@ -425,6 +425,16 @@ sniff: wubu_fast
 	  --max-procedural-gap-pp $(WUBU_SNIFF_MAX_PROCEDURAL_GAP_PP) \
 	  --max-reversal-gap-pp $(WUBU_SNIFF_MAX_REVERSAL_GAP_PP) \
 	  --out $(WUBU_GATE_DIR)/sniff_live.json
+
+# Phase 4 Lane 5: MTP draft + MLA latent-KV speculative decode gate.
+.PHONY: eval-mtp-spec
+eval-mtp-spec: test_mtp_spec wubu_fast
+	@WUBU_MTP_SPEC_MIN_ACCEPT_TOKENS=$${WUBU_MTP_SPEC_MIN_ACCEPT_TOKENS:-1.25} \
+	 WUBU_MTP_SPEC_PROMPT_COUNT=$${WUBU_MTP_SPEC_PROMPT_COUNT:-64} \
+	 WUBU_MTP_SPEC_MLA_KV_COMPRESS_MIN=$${WUBU_MTP_SPEC_MLA_KV_COMPRESS_MIN:-2.0} \
+	 WUBU_MTP_SPEC_BPC_DELTA_MAX=$${WUBU_MTP_SPEC_BPC_DELTA_MAX:-0.02} \
+	 WUBU_MTP_SPEC_PEAK_RSS_RATIO_MAX=$${WUBU_MTP_SPEC_PEAK_RSS_RATIO_MAX:-0.75} \
+	 python3 scripts/wubu_mtp_spec_gate.py --bin ./test_mtp_spec --fast-bin ./wubu_fast
 
 demo: wubu_pretrain
 	./wubu_pretrain --demo

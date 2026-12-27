@@ -2468,6 +2468,496 @@ int wubu_speculative_verify_tree(const float *draft_probs,
     return rc;
 }
 
+/* Greedy-exact verification: accept a drafted token only when it equals the
+ * target argmax, otherwise emit the target argmax and stop the chain.  The
+ * result is token-identical to verifier-only greedy decoding. */
+int wubu_speculative_verify_greedy(const float *draft_probs,
+                                   const float *target_probs,
+                                   uint32_t n_draft,
+                                   uint32_t vocab,
+                                   uint32_t *out_tokens,
+                                   uint32_t out_cap,
+                                   uint32_t *out_count,
+                                   WuBuSpecStats *stats)
+{
+    if (!draft_probs || !target_probs || !out_tokens || !out_count) {
+        return WUBU_FLEX_ERR_ARG;
+    }
+    *out_count = 0u;
+    if (n_draft == 0u || vocab == 0u) {
+        return WUBU_FLEX_ERR_EMPTY;
+    }
+    if (n_draft == UINT32_MAX || out_cap < n_draft + 1u) {
+        return WUBU_FLEX_ERR_CAPACITY;
+    }
+
+    uint32_t emitted = 0u;
+    for (uint32_t i = 0; i < n_draft; i++) {
+        const float *q = draft_probs + (size_t)i * (size_t)vocab;
+        const float *p = target_probs + (size_t)i * (size_t)vocab;
+        if (!wubu_spec_row_ok(q, vocab) || !wubu_spec_row_ok(p, vocab)) {
+            return WUBU_FLEX_ERR_FINITE;
+        }
+        uint32_t draft_tok = 0u;
+        uint32_t target_tok = 0u;
+        if (wubu_argmax(q, vocab, &draft_tok) != 0 ||
+            wubu_argmax(p, vocab, &target_tok) != 0) {
+            return WUBU_FLEX_ERR_FINITE;
+        }
+        if (stats) {
+            stats->draft_tokens++;
+        }
+        if (draft_tok == target_tok) {
+            out_tokens[emitted++] = draft_tok;
+            if (stats) {
+                stats->accepted++;
+            }
+            continue;
+        }
+        out_tokens[emitted++] = target_tok;
+        if (stats) {
+            stats->rejected++;
+        }
+        *out_count = emitted;
+        wubu_spec_stats_commit(stats, emitted);
+        return WUBU_FLEX_OK;
+    }
+
+    if (emitted >= out_cap) {
+        return WUBU_FLEX_ERR_CAPACITY;
+    }
+    const float *p_bonus = target_probs + (size_t)n_draft * (size_t)vocab;
+    if (!wubu_spec_row_ok(p_bonus, vocab)) {
+        return WUBU_FLEX_ERR_FINITE;
+    }
+    uint32_t bonus = 0u;
+    if (wubu_argmax(p_bonus, vocab, &bonus) != 0) {
+        return WUBU_FLEX_ERR_FINITE;
+    }
+    out_tokens[emitted++] = bonus;
+    *out_count = emitted;
+    wubu_spec_stats_commit(stats, emitted);
+    return WUBU_FLEX_OK;
+}
+
+/* ---- MLA latent-KV budget ----------------------------------------------- */
+
+void wubu_mla_kv_budget_config_default(WuBuMlaKvBudgetConfig *cfg)
+{
+    if (!cfg) {
+        return;
+    }
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->n_layers = 8u;
+    cfg->n_heads = 8u;
+    cfg->d_head = 64u;
+    cfg->d_latent = 64u;
+    cfg->d_rope = 16u;
+    cfg->max_seq = 2048u;
+    cfg->bytes_per_elem = 4u;
+}
+
+static int wubu_mul_u64_ok(uint64_t a, uint64_t b, uint64_t *out)
+{
+    if (a != 0u && b > UINT64_MAX / a) {
+        return 0;
+    }
+    *out = a * b;
+    return 1;
+}
+
+static uint64_t wubu_sat_mul_u64(uint64_t a, uint64_t b)
+{
+    if (a == 0u || b == 0u) {
+        return 0u;
+    }
+    if (a > UINT64_MAX / b) {
+        return UINT64_MAX;
+    }
+    return a * b;
+}
+
+int wubu_mla_kv_budget(const WuBuMlaKvBudgetConfig *cfg, WuBuMlaKvBudget *out)
+{
+    if (!cfg || !out) {
+        return WUBU_FLEX_ERR_ARG;
+    }
+    memset(out, 0, sizeof(*out));
+    if (cfg->n_layers == 0u || cfg->n_heads == 0u || cfg->d_head == 0u ||
+        cfg->d_latent == 0u || cfg->max_seq == 0u || cfg->bytes_per_elem == 0u) {
+        return WUBU_FLEX_ERR_ARG;
+    }
+    uint64_t full_elems = 0u;
+    uint64_t latent_elems = 0u;
+    if (!wubu_mul_u64_ok((uint64_t)cfg->n_heads, 2u, &full_elems) ||
+        !wubu_mul_u64_ok(full_elems, (uint64_t)cfg->d_head, &full_elems) ||
+        !wubu_mul_u64_ok(full_elems, (uint64_t)cfg->n_layers, &full_elems) ||
+        !wubu_mul_u64_ok(full_elems, (uint64_t)cfg->bytes_per_elem, &full_elems)) {
+        return WUBU_FLEX_ERR_CAPACITY;
+    }
+    latent_elems = (uint64_t)cfg->d_latent + (uint64_t)cfg->d_rope;
+    if (!wubu_mul_u64_ok(latent_elems, (uint64_t)cfg->n_layers, &latent_elems) ||
+        !wubu_mul_u64_ok(latent_elems, (uint64_t)cfg->bytes_per_elem, &latent_elems)) {
+        return WUBU_FLEX_ERR_CAPACITY;
+    }
+    if (full_elems == 0u || latent_elems == 0u) {
+        return WUBU_FLEX_ERR_CAPACITY;
+    }
+    out->full_bytes_per_token = full_elems;
+    out->latent_bytes_per_token = latent_elems;
+    if (!wubu_mul_u64_ok(full_elems, (uint64_t)cfg->max_seq, &out->full_total_bytes) ||
+        !wubu_mul_u64_ok(latent_elems, (uint64_t)cfg->max_seq,
+                         &out->latent_total_bytes)) {
+        return WUBU_FLEX_ERR_CAPACITY;
+    }
+    out->saved_total_bytes = out->full_total_bytes - out->latent_total_bytes;
+    out->compression_ratio = (double)full_elems / (double)latent_elems;
+    if (!wubu_finite_f64(out->compression_ratio) || out->compression_ratio <= 0.0) {
+        return WUBU_FLEX_ERR_FINITE;
+    }
+    return WUBU_FLEX_OK;
+}
+
+/* ---- MTP speculative decoder -------------------------------------------- */
+
+void wubu_mtp_spec_config_default(WuBuMtpSpecConfig *cfg)
+{
+    if (!cfg) {
+        return;
+    }
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->max_new_tokens = 16u;
+    cfg->n_draft = 4u;
+    cfg->greedy = 1u;
+}
+
+static void wubu_spec_ctx_window(const WuBuFlexModel *model, uint32_t *ctx_buf,
+                                 uint32_t ctx_len, uint32_t **out_tokens,
+                                 uint32_t *out_n)
+{
+    uint32_t start = 0u;
+    uint32_t n = ctx_len;
+    if (model->max_ctx > 0u && n > model->max_ctx) {
+        start = n - model->max_ctx;
+        n = model->max_ctx;
+    }
+    *out_tokens = ctx_buf + start;
+    *out_n = n;
+}
+
+int wubu_mtp_spec_decode(const WuBuFlexModel *target,
+                         const uint32_t *prompt, uint32_t prompt_len,
+                         const WuBuMtpSpecConfig *cfg,
+                         WuBuFlexRng *rng,
+                         uint32_t *out_tokens, uint32_t out_cap,
+                         uint32_t *out_len, WuBuMtpSpecStats *stats)
+{
+    if (!target || !target->next_logits || !cfg || !out_tokens || !out_len ||
+        target->vocab == 0u || out_cap == 0u || (prompt_len > 0u && !prompt)) {
+        return WUBU_FLEX_ERR_ARG;
+    }
+    if (cfg->n_draft == 0u || cfg->n_draft > WUBU_MTP_DRAFT_MAX) {
+        return WUBU_FLEX_ERR_ARG;
+    }
+    if (!cfg->greedy && !rng) {
+        return WUBU_FLEX_ERR_ARG;
+    }
+    *out_len = 0u;
+    if (stats) {
+        memset(stats, 0, sizeof(*stats));
+    }
+
+    uint32_t vocab = target->vocab;
+    uint32_t max_new = cfg->max_new_tokens;
+    if (max_new > out_cap) {
+        max_new = out_cap;
+    }
+    if (max_new == 0u) {
+        return WUBU_FLEX_OK;
+    }
+    if (cfg->mla_kv && cfg->mla_kv->max_seq > 0u) {
+        if (prompt_len >= cfg->mla_kv->max_seq) {
+            return WUBU_FLEX_OK;
+        }
+        uint32_t room = cfg->mla_kv->max_seq - prompt_len;
+        if (max_new > room) {
+            max_new = room;
+        }
+    }
+    uint32_t n_draft = cfg->n_draft;
+    if (n_draft > max_new) {
+        n_draft = max_new;
+    }
+
+    size_t ctx_cap = (size_t)prompt_len + (size_t)max_new + (size_t)n_draft + 2u;
+    uint32_t *ctx_buf = (uint32_t *)calloc(ctx_cap, sizeof(uint32_t));
+    float *draft_probs = (float *)calloc((size_t)n_draft * (size_t)vocab, sizeof(float));
+    float *target_probs = (float *)calloc(((size_t)n_draft + 1u) * (size_t)vocab, sizeof(float));
+    float *logits = (float *)calloc((size_t)vocab, sizeof(float));
+    uint32_t *tmp_out = (uint32_t *)calloc((size_t)n_draft + 1u, sizeof(uint32_t));
+    int rc = WUBU_FLEX_OK;
+    if (!ctx_buf || !draft_probs || !target_probs || !logits || !tmp_out) {
+        rc = WUBU_FLEX_ERR_NOMEM;
+        goto done;
+    }
+    if (prompt_len > 0u) {
+        memcpy(ctx_buf, prompt, (size_t)prompt_len * sizeof(uint32_t));
+    }
+
+    uint32_t generated = 0u;
+    while (rc == WUBU_FLEX_OK && generated < max_new) {
+        uint32_t base = prompt_len + generated;
+        uint32_t remaining = max_new - generated;
+        uint32_t k = n_draft < remaining ? n_draft : remaining;
+        uint32_t drafted = 0u;
+
+        /* Draft phase: roll the draft head forward along its own chain. */
+        for (uint32_t i = 0; i < k; i++) {
+            uint32_t ctx_len = base + i;
+            uint32_t *win = NULL;
+            uint32_t win_n = 0u;
+            wubu_spec_ctx_window(target, ctx_buf, ctx_len, &win, &win_n);
+            if (cfg->draft_logits) {
+                if (cfg->draft_logits(cfg->draft_ctx, win, win_n, logits) != 0) {
+                    rc = WUBU_FLEX_ERR_STATE;
+                    break;
+                }
+            } else {
+                if (target->next_logits(target->ctx, win, win_n, logits) != 0) {
+                    rc = WUBU_FLEX_ERR_STATE;
+                    break;
+                }
+                if (stats) {
+                    stats->target_calls++;
+                }
+            }
+            float *q_row = draft_probs + (size_t)i * (size_t)vocab;
+            if (wubu_softmax(logits, vocab, 1.0f, q_row) != WUBU_FLEX_OK) {
+                rc = WUBU_FLEX_ERR_FINITE;
+                break;
+            }
+            uint32_t d_tok = 0u;
+            if (wubu_argmax(q_row, vocab, &d_tok) != 0) {
+                rc = WUBU_FLEX_ERR_FINITE;
+                break;
+            }
+            ctx_buf[ctx_len] = d_tok;
+            drafted++;
+        }
+        if (rc != WUBU_FLEX_OK) {
+            break;
+        }
+
+        /* Verify phase: evaluate the target along the drafted chain. */
+        uint32_t verify_rows = 0u;
+        uint32_t all_ok = 1u;
+        for (uint32_t i = 0; i < drafted; i++) {
+            uint32_t ctx_len = base + i;
+            uint32_t *win = NULL;
+            uint32_t win_n = 0u;
+            wubu_spec_ctx_window(target, ctx_buf, ctx_len, &win, &win_n);
+            if (target->next_logits(target->ctx, win, win_n, logits) != 0) {
+                rc = WUBU_FLEX_ERR_STATE;
+                break;
+            }
+            if (stats) {
+                stats->target_calls++;
+            }
+            float *p_row = target_probs + (size_t)i * (size_t)vocab;
+            if (wubu_softmax(logits, vocab, 1.0f, p_row) != WUBU_FLEX_OK) {
+                rc = WUBU_FLEX_ERR_FINITE;
+                break;
+            }
+            verify_rows++;
+            if (cfg->greedy) {
+                uint32_t t_tok = 0u;
+                uint32_t d_tok = 0u;
+                if (wubu_argmax(p_row, vocab, &t_tok) != 0 ||
+                    wubu_argmax(draft_probs + (size_t)i * (size_t)vocab, vocab, &d_tok) != 0) {
+                    rc = WUBU_FLEX_ERR_FINITE;
+                    break;
+                }
+                if (t_tok != d_tok) {
+                    all_ok = 0u;
+                    break;
+                }
+            }
+        }
+        if (rc != WUBU_FLEX_OK) {
+            break;
+        }
+
+        /* Bonus row: only needed once every drafted token verified. */
+        uint32_t bonus_ready = 0u;
+        if (!cfg->greedy || all_ok) {
+            uint32_t ctx_len = base + drafted;
+            uint32_t *win = NULL;
+            uint32_t win_n = 0u;
+            wubu_spec_ctx_window(target, ctx_buf, ctx_len, &win, &win_n);
+            if (target->next_logits(target->ctx, win, win_n, logits) != 0) {
+                rc = WUBU_FLEX_ERR_STATE;
+                break;
+            }
+            if (stats) {
+                stats->target_calls++;
+            }
+            float *p_bonus = target_probs + (size_t)drafted * (size_t)vocab;
+            if (wubu_softmax(logits, vocab, 1.0f, p_bonus) != WUBU_FLEX_OK) {
+                rc = WUBU_FLEX_ERR_FINITE;
+                break;
+            }
+            bonus_ready = 1u;
+        }
+        (void)bonus_ready;
+
+        uint32_t n_verify = (cfg->greedy && !all_ok) ? verify_rows : drafted;
+        if (n_verify == 0u) {
+            break;
+        }
+        uint32_t n_out = 0u;
+        WuBuSpecStats vstats;
+        memset(&vstats, 0, sizeof(vstats));
+        if (cfg->greedy) {
+            rc = wubu_speculative_verify_greedy(draft_probs, target_probs, n_verify,
+                                               vocab, tmp_out, n_draft + 1u,
+                                               &n_out, &vstats);
+        } else {
+            rc = wubu_speculative_verify(draft_probs, target_probs, n_verify,
+                                         vocab, rng, tmp_out, n_draft + 1u,
+                                         &n_out, &vstats);
+        }
+        if (rc != WUBU_FLEX_OK) {
+            break;
+        }
+
+        uint32_t append = n_out;
+        if (append > remaining) {
+            append = remaining;
+        }
+        uint32_t stop_hit = 0u;
+        for (uint32_t t = 0; t < append; t++) {
+            uint32_t tok = tmp_out[t];
+            out_tokens[generated] = tok;
+            ctx_buf[base + t] = tok;
+            generated++;
+            if (cfg->has_stop_token && tok == cfg->stop_token) {
+                stop_hit = 1u;
+                break;
+            }
+        }
+        if (stats) {
+            stats->verifier_passes++;
+            stats->draft_tokens += drafted;
+            stats->accepted_tokens += vstats.accepted;
+            stats->rejected_tokens += vstats.rejected;
+            stats->emitted_tokens += append;
+        }
+        if (stop_hit) {
+            break;
+        }
+    }
+
+    if (stats && rc == WUBU_FLEX_OK) {
+        stats->acceptance_rate = stats->draft_tokens > 0u
+            ? (double)stats->accepted_tokens / (double)stats->draft_tokens : 0.0;
+        stats->accepted_per_pass = stats->verifier_passes > 0u
+            ? (double)stats->accepted_tokens / (double)stats->verifier_passes : 0.0;
+        stats->speedup = stats->verifier_passes > 0u
+            ? (double)stats->emitted_tokens / (double)stats->verifier_passes : 0.0;
+        if (cfg->mla_kv) {
+            WuBuMlaKvBudget budget;
+            if (wubu_mla_kv_budget(cfg->mla_kv, &budget) == WUBU_FLEX_OK) {
+                stats->kv_compression_ratio = budget.compression_ratio;
+                stats->n_processed_tokens = prompt_len + generated;
+                stats->full_kv_bytes = wubu_sat_mul_u64(budget.full_bytes_per_token,
+                                                        stats->n_processed_tokens);
+                stats->latent_kv_bytes = wubu_sat_mul_u64(budget.latent_bytes_per_token,
+                                                          stats->n_processed_tokens);
+            }
+        }
+    }
+    *out_len = generated;
+
+done:
+    free(ctx_buf);
+    free(draft_probs);
+    free(target_probs);
+    free(logits);
+    free(tmp_out);
+    return rc;
+}
+
+/* ---- KV cache storage layouts ------------------------------------------- */
+
+void wubu_flex_kv_cache_config_default(WuBuFlexKvCacheConfig *cfg)
+{
+    if (!cfg) {
+        return;
+    }
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->n_layers = 8u;
+    cfg->n_heads = 8u;
+    cfg->d_head = 64u;
+    cfg->d_latent = 64u;
+    cfg->d_rope = 16u;
+    cfg->cap_tokens = 2048u;
+    cfg->bytes_per_elem = 4u;
+    cfg->latent_kv = 0u;
+}
+
+int wubu_flex_kv_cache_init(WuBuFlexKvCache *cache, const WuBuFlexKvCacheConfig *cfg)
+{
+    if (!cache || !cfg) {
+        return WUBU_FLEX_ERR_ARG;
+    }
+    memset(cache, 0, sizeof(*cache));
+    WuBuMlaKvBudgetConfig bcfg;
+    memset(&bcfg, 0, sizeof(bcfg));
+    bcfg.n_layers = cfg->n_layers;
+    bcfg.n_heads = cfg->n_heads;
+    bcfg.d_head = cfg->d_head;
+    bcfg.d_latent = cfg->d_latent;
+    bcfg.d_rope = cfg->d_rope;
+    bcfg.max_seq = cfg->cap_tokens;
+    bcfg.bytes_per_elem = cfg->bytes_per_elem;
+    WuBuMlaKvBudget budget;
+    if (wubu_mla_kv_budget(&bcfg, &budget) != WUBU_FLEX_OK) {
+        return WUBU_FLEX_ERR_ARG;
+    }
+    uint64_t want = cfg->latent_kv ? budget.latent_total_bytes
+                                   : budget.full_total_bytes;
+    uint64_t per_token = cfg->latent_kv ? budget.latent_bytes_per_token
+                                        : budget.full_bytes_per_token;
+    if (want == 0u || want > (uint64_t)SIZE_MAX || per_token > (uint64_t)UINT32_MAX) {
+        return WUBU_FLEX_ERR_CAPACITY;
+    }
+    uint8_t *storage = (uint8_t *)calloc((size_t)want, 1u);
+    if (!storage) {
+        return WUBU_FLEX_ERR_NOMEM;
+    }
+    /* Touch every page through a volatile pointer so peak-RSS accounting
+     * measures a resident cache rather than lazily-mapped zero pages. */
+    volatile uint8_t *touch = storage;
+    for (size_t off = 0; off < (size_t)want; off += 4096u) {
+        touch[off] = (uint8_t)(off & 0xFFu);
+    }
+    cache->storage = storage;
+    cache->bytes = (size_t)want;
+    cache->cap_tokens = cfg->cap_tokens;
+    cache->per_token_bytes = (uint32_t)per_token;
+    cache->latent_kv = cfg->latent_kv ? 1u : 0u;
+    return WUBU_FLEX_OK;
+}
+
+void wubu_flex_kv_cache_free(WuBuFlexKvCache *cache)
+{
+    if (!cache) {
+        return;
+    }
+    free(cache->storage);
+    memset(cache, 0, sizeof(*cache));
+}
+
 /* ======================================================================== */
 /* 5. Masked diffusion / rectified-flow parallel canvas unmasking           */
 /* ======================================================================== */
