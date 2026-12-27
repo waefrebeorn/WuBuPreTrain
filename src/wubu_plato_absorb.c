@@ -7,6 +7,7 @@
  * function arguments; no manifold hyperparameters are baked in.
  */
 #include "wubu_plato_absorb.h"
+#include "wubu_model.h"
 
 #include <math.h>
 #include <pthread.h>
@@ -3706,4 +3707,143 @@ int wubu_absorb_selftest(void)
     if (src != 0) return 90 + src;
 
     return 0;
+}
+
+/* ------------------------------------------------------------------------- *
+ * Single-entry live runtime hook
+ * ------------------------------------------------------------------------- */
+
+int wubu_absorb_runtime_hook(const char *student_ckpt,
+                             const char *teacher_ckpt,
+                             const char *out_ckpt,
+                             const WuBuAbsorbRuntimeCfg *cfg,
+                             WuBuAbsorbRuntimeReport *out)
+{
+    if (out) memset(out, 0, sizeof(*out));
+    if (!student_ckpt || !teacher_ckpt || !cfg) return -1;
+    if (!align_cfg_valid(&cfg->align)) return -1;
+
+    WuBuModel sm;
+    WuBuModel tm;
+    memset(&sm, 0, sizeof(sm));
+    memset(&tm, 0, sizeof(tm));
+    if (wubu_load(&sm, student_ckpt) != 0) return -1;
+    if (wubu_load(&tm, teacher_ckpt) != 0) {
+        wubu_free(&sm);
+        return -1;
+    }
+
+    const uint32_t ds = sm.cfg.d_model;
+    const uint32_t dt = tm.cfg.d_model;
+    const uint32_t vs = sm.cfg.vocab_size;
+    const uint32_t vt = tm.cfg.vocab_size;
+    uint32_t dim = (cfg->dim > 0u) ? cfg->dim : ((ds < dt) ? ds : dt);
+    uint32_t rows = (cfg->n_rows > 0u) ? cfg->n_rows : ((vs < vt) ? vs : vt);
+    if (dim == 0u || dim > ds || dim > dt || rows == 0u || rows > vs ||
+        rows > vt) {
+        wubu_free(&sm);
+        wubu_free(&tm);
+        return -1;
+    }
+
+    size_t nd = (size_t)rows * (size_t)dim;
+    double *teacher = (double *)malloc(nd * sizeof(double));
+    double *student = (double *)malloc(nd * sizeof(double));
+    double *aligned = (double *)malloc(nd * sizeof(double));
+    double *r_mat = (double *)malloc((size_t)dim * (size_t)dim * sizeof(double));
+    if (!teacher || !student || !aligned || !r_mat) {
+        free(teacher); free(student); free(aligned); free(r_mat);
+        wubu_free(&sm);
+        wubu_free(&tm);
+        return -1;
+    }
+
+    for (uint32_t i = 0u; i < rows; i++) {
+        for (uint32_t j = 0u; j < dim; j++) {
+            teacher[(size_t)i * dim + j] =
+                (double)tm.params[tm.off_emb + (size_t)i * dt + j];
+            student[(size_t)i * dim + j] =
+                (double)sm.params[sm.off_emb + (size_t)i * ds + j];
+        }
+        if (wubu_absorb_clamp(student + (size_t)i * dim, dim,
+                              cfg->align.target_curvature,
+                              cfg->align.max_norm_ratio,
+                              cfg->align.eps) != 0) {
+            goto fail;
+        }
+    }
+
+    WuBuAbsorbAlignReport arep;
+    memset(&arep, 0, sizeof(arep));
+    if (wubu_absorb_align(&cfg->align, rows, dim, teacher, student, r_mat,
+                          aligned, NULL, NULL, &arep) != 0) {
+        goto fail;
+    }
+
+    bool alignment_ok =
+        isfinite(arep.scale) && isfinite(arep.ortho_err) &&
+        isfinite(arep.max_bn2) && isfinite(arep.cka_after) &&
+        arep.ortho_err <= cfg->align.qr_tol &&
+        arep.max_bn2 > 0.0 && arep.max_bn2 < 1.0;
+
+    bool student_saved = false;
+    bool student_reloaded = false;
+    if (cfg->write_back && out_ckpt && out_ckpt[0]) {
+        for (uint32_t i = 0u; i < rows; i++) {
+            for (uint32_t j = 0u; j < dim; j++) {
+                sm.params[sm.off_emb + (size_t)i * ds + j] =
+                    (float)aligned[(size_t)i * dim + j];
+            }
+        }
+        if (wubu_save(&sm, out_ckpt, false) != 0) goto fail;
+        student_saved = true;
+
+        WuBuModel reloaded;
+        memset(&reloaded, 0, sizeof(reloaded));
+        if (wubu_load(&reloaded, out_ckpt) == 0) {
+            bool ok = reloaded.params != NULL;
+            for (uint32_t i = 0u; ok && i < rows; i++) {
+                for (uint32_t j = 0u; ok && j < dim; j++) {
+                    double got = (double)reloaded.params[
+                        reloaded.off_emb + (size_t)i * reloaded.cfg.d_model + j];
+                    double want = (double)(float)aligned[(size_t)i * dim + j];
+                    if (got != want) ok = false;
+                }
+            }
+            student_reloaded = ok;
+            wubu_free(&reloaded);
+        }
+    }
+
+    if (out) {
+        out->rows = rows;
+        out->dim = dim;
+        out->cka_before = arep.cka_before;
+        out->cka_after = arep.cka_after;
+        out->scale = arep.scale;
+        out->ortho_err = arep.ortho_err;
+        out->max_bn2 = arep.max_bn2;
+        out->mean_tangent_err = arep.mean_tangent_err;
+        out->mean_geodesic_err = arep.mean_geodesic_err;
+        out->alignment_ok = alignment_ok;
+        out->student_saved = student_saved;
+        out->student_reloaded = student_reloaded;
+    }
+
+    free(teacher);
+    free(student);
+    free(aligned);
+    free(r_mat);
+    wubu_free(&sm);
+    wubu_free(&tm);
+    return 0;
+
+fail:
+    free(teacher);
+    free(student);
+    free(aligned);
+    free(r_mat);
+    wubu_free(&sm);
+    wubu_free(&tm);
+    return -1;
 }

@@ -9,6 +9,7 @@
 #define _DEFAULT_SOURCE
 
 #include "wubu_kvfs_pager.h"
+#include "wubu_model.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -4515,4 +4516,194 @@ int wubu_kvfs_pager_bench_needle(const WuBuKVFSPagerConfig *base_cfg,
     free(q_lat);
     (void)pager_rm_rf(run_dir);
     return PAGER_OK;
+}
+
+/* ------------------------------------------------------------------------- *
+ * Single-entry live runtime hook
+ * ------------------------------------------------------------------------- */
+
+static double pager_runtime_quant_tol(uint32_t quant_mode, double max_abs)
+{
+    double span = (isfinite(max_abs) && max_abs > 1.0) ? max_abs : 1.0;
+    double frac;
+    switch (quant_mode) {
+        case WUBU_KVFS_PAGER_QUANT_FP16: frac = 2.0e-3; break;
+        case WUBU_KVFS_PAGER_QUANT_INT8: frac = 1.0 / 127.0; break;
+        default:                         frac = 1.0 / 7.0; break;
+    }
+    return frac * span + 1e-5;
+}
+
+int wubu_kvfs_pager_runtime_hook(const char *ckpt_path,
+                                 const WuBuKVFSPagerConfig *cfg,
+                                 WuBuKVFSPagerRuntimeReport *out)
+{
+    if (!ckpt_path || !cfg) return PAGER_EINVAL;
+    if (out) memset(out, 0, sizeof(*out));
+
+    WuBuModel model;
+    memset(&model, 0, sizeof(model));
+    int rc = wubu_load(&model, ckpt_path);
+    if (rc != 0) return PAGER_EIO;
+
+    const uint32_t L = model.cfg.n_layers;
+    const uint32_t D = model.cfg.d_model;
+    if (L == 0u || D == 0u || !model.params) {
+        wubu_free(&model);
+        return PAGER_EINVAL;
+    }
+
+    WuBuKVFSPagerConfig pc = *cfg;
+    pc.n_layers = L;
+    pc.d_model = D;
+    if (pc.page_tokens == 0u || pc.max_ctx < D) {
+        wubu_free(&model);
+        return PAGER_ECAPACITY;
+    }
+
+    uint32_t pages_per_layer = (D + pc.page_tokens - 1u) / pc.page_tokens;
+    if (pages_per_layer == 0u) pages_per_layer = 1u;
+    uint32_t top_k = (pc.top_k > 0u) ? pc.top_k : 1u;
+    if (top_k > pages_per_layer) top_k = pages_per_layer;
+
+    float *rk = (float *)malloc((size_t)pc.page_tokens * (size_t)D * sizeof(float));
+    float *rv = (float *)malloc((size_t)pc.page_tokens * (size_t)D * sizeof(float));
+    uint32_t *pages = (uint32_t *)calloc(top_k, sizeof(uint32_t));
+    float *dists = (float *)calloc(top_k, sizeof(float));
+    if (!rk || !rv || !pages || !dists) {
+        free(rk); free(rv); free(pages); free(dists);
+        wubu_free(&model);
+        return PAGER_ENOMEM;
+    }
+
+    WuBuKVFSPager pager;
+    memset(&pager, 0, sizeof(pager));
+    rc = wubu_kvfs_pager_open(&pager, &pc);
+    if (rc != PAGER_OK) {
+        free(rk); free(rv); free(pages); free(dists);
+        wubu_free(&model);
+        return rc;
+    }
+
+    WuBuKVFSPagerStats stats;
+    memset(&stats, 0, sizeof(stats));
+    WuBuKVFSPagerRetrieveResult meta;
+    uint32_t layers_paged = 0u;
+    uint32_t pages_verified = 0u;
+    uint32_t retrieved_pages = 0u;
+    double max_abs_err = 0.0;
+    double max_abs_val = 0.0;
+    bool reopened = false;
+
+    for (uint32_t l = 0u; l < L; l++) {
+        const float *base = model.params + model.off_layers +
+                            (size_t)l * model.layer_stride;
+        const float *ksrc;
+        const float *vsrc;
+        if (model.cfg.attn_window > 0u && model.lo_w_k != SIZE_MAX &&
+            model.lo_w_v != SIZE_MAX) {
+            ksrc = base + model.lo_w_k;
+            vsrc = base + model.lo_w_v;
+        } else {
+            ksrc = base + model.lo_w_in;
+            vsrc = base + model.lo_w_out;
+        }
+
+        for (size_t j = 0u; j < (size_t)D * (size_t)D; j++) {
+            double a = fabs((double)ksrc[j]);
+            double b = fabs((double)vsrc[j]);
+            if (!isfinite(a) || !isfinite(b)) {
+                rc = PAGER_EFINITE;
+                goto done;
+            }
+            if (a > max_abs_val) max_abs_val = a;
+            if (b > max_abs_val) max_abs_val = b;
+        }
+
+        uint64_t pos = 0u;
+        rc = wubu_kvfs_pager_append_tokens(&pager, l, ksrc, vsrc, D, &pos);
+        if (rc != PAGER_OK) goto done;
+        rc = wubu_kvfs_pager_index_build(&pager, l);
+        if (rc != PAGER_OK) goto done;
+        rc = wubu_kvfs_pager_retrieve(&pager, l, ksrc, top_k, pages, dists,
+                                      &meta);
+        if (rc != PAGER_OK) goto done;
+        retrieved_pages += meta.returned;
+
+        for (uint32_t pg = 0u; pg < pages_per_layer; pg++) {
+            uint32_t count = 0u;
+            rc = wubu_kvfs_pager_read_page(&pager, l, pg, rk, rv, &count);
+            if (rc != PAGER_OK) goto done;
+            uint32_t start = pg * pc.page_tokens;
+            uint32_t expect = D - start;
+            if (expect > pc.page_tokens) expect = pc.page_tokens;
+            if (count != expect) {
+                rc = PAGER_ECORRUPT;
+                goto done;
+            }
+            for (uint32_t t = 0u; t < count; t++) {
+                for (uint32_t j = 0u; j < D; j++) {
+                    size_t src = ((size_t)(start + t)) * (size_t)D + (size_t)j;
+                    size_t dst = ((size_t)t) * (size_t)D + (size_t)j;
+                    double dk = fabs((double)rk[dst] - (double)ksrc[src]);
+                    double dv = fabs((double)rv[dst] - (double)vsrc[src]);
+                    if (dk > max_abs_err) max_abs_err = dk;
+                    if (dv > max_abs_err) max_abs_err = dv;
+                }
+            }
+            pages_verified++;
+        }
+        layers_paged++;
+    }
+
+    rc = wubu_kvfs_pager_flush(&pager);
+    if (rc != PAGER_OK) goto done;
+    wubu_kvfs_pager_stats(&pager, &stats);
+    wubu_kvfs_pager_close(&pager);
+    memset(&pager, 0, sizeof(pager));
+
+    /* Reopen from disk to prove persistence and journal recovery. */
+    rc = wubu_kvfs_pager_open(&pager, &pc);
+    if (rc != PAGER_OK) goto done;
+    reopened = true;
+    for (uint32_t l = 0u; l < L; l++) {
+        WuBuKVFSPagerPageInfo info;
+        if (wubu_kvfs_pager_page_info(&pager, l, 0u, &info) != PAGER_OK) {
+            rc = PAGER_ECORRUPT;
+            goto done;
+        }
+        uint32_t expect = (D < pc.page_tokens) ? D : pc.page_tokens;
+        if (info.token_count != expect) {
+            rc = PAGER_ECORRUPT;
+            goto done;
+        }
+    }
+
+    if (out) {
+        out->model_layers = L;
+        out->model_d_model = D;
+        out->layers_paged = layers_paged;
+        out->tokens_paged = layers_paged * D;
+        out->pages_total = layers_paged * pages_per_layer;
+        out->pages_verified = pages_verified;
+        out->retrieved_pages = retrieved_pages;
+        out->bytes_written = stats.bytes_written;
+        out->bytes_read = stats.bytes_read;
+        out->max_abs_err = max_abs_err;
+        out->roundtrip_ok =
+            pages_verified == layers_paged * pages_per_layer &&
+            retrieved_pages > 0u && isfinite(max_abs_err) &&
+            max_abs_err <= pager_runtime_quant_tol(pc.quant_mode, max_abs_val);
+        out->reopened = reopened;
+    }
+    rc = PAGER_OK;
+
+done:
+    wubu_kvfs_pager_close(&pager);
+    free(rk);
+    free(rv);
+    free(pages);
+    free(dists);
+    wubu_free(&model);
+    return rc;
 }

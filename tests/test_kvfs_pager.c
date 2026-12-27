@@ -3,6 +3,9 @@
  *                      hyperbolic WuBuKVFS pager.
  */
 #include "wubu_kvfs_pager.h"
+#include "wubu_hive_mesh.h"
+#include "wubu_plato_absorb.h"
+#include "wubu_model.h"
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -846,6 +849,213 @@ static void test_needle_benchmark(void)
     (void)rm_rf(dir);
 }
 
+/* ---------------- Test 10: live runtime hooks on a real .wubu checkpoint ---------------- */
+
+static void test_runtime_checkpoint_hooks(void)
+{
+    printf("[Test 10] Live runtime hooks against real .wubu checkpoints\n");
+
+    char dir[256];
+    make_test_dir(dir, sizeof(dir), "runtime");
+    char student_ckpt[512];
+    char teacher_ckpt[512];
+    char absorbed_ckpt[512];
+    char synced_ckpt[512];
+    char pager_dir[512];
+    snprintf(student_ckpt, sizeof(student_ckpt), "%s/student.wubu", dir);
+    snprintf(teacher_ckpt, sizeof(teacher_ckpt), "%s/teacher.wubu", dir);
+    snprintf(absorbed_ckpt, sizeof(absorbed_ckpt), "%s/absorbed.wubu", dir);
+    snprintf(synced_ckpt, sizeof(synced_ckpt), "%s/synced.wubu", dir);
+    snprintf(pager_dir, sizeof(pager_dir), "%s/pager", dir);
+
+    WuBuConfig scfg = wubu_preset(WUBU_SCALE_TINY);
+    scfg.attn_window = 8u;  /* exercise the attention K/V weight paging path */
+    WuBuModel student;
+    memset(&student, 0, sizeof(student));
+    CHECK(wubu_init(&student, &scfg, 42u) == 0, "init tiny student model");
+
+    const uint32_t align_rows = 32u;
+    const uint32_t align_dim = 16u;
+    /* Push the student embedding rows toward the interior boundary so the
+     * hyperbolic log/exp maps are genuinely nonlinear during absorption. */
+    for (uint32_t i = 0u; i < align_rows; i++) {
+        for (uint32_t j = 0u; j < align_dim; j++) {
+            size_t idx = student.off_emb + (size_t)i * student.cfg.d_model + j;
+            student.params[idx] *= 6.0f;
+        }
+    }
+    CHECK(wubu_save(&student, student_ckpt, false) == 0,
+          "save real student .wubu checkpoint");
+
+    WuBuConfig tcfg = wubu_preset(WUBU_SCALE_TINY);
+    WuBuModel teacher;
+    memset(&teacher, 0, sizeof(teacher));
+    CHECK(wubu_init(&teacher, &tcfg, 4242u) == 0, "init tiny teacher model");
+
+    /* Give the teacher a real manifold relationship to the student: the first
+     * embedding block is a scaled copy of the student's ball rows. */
+    for (uint32_t i = 0u; i < align_rows; i++) {
+        for (uint32_t j = 0u; j < align_dim; j++) {
+            float sv = student.params[student.off_emb +
+                                      (size_t)i * student.cfg.d_model + j];
+            teacher.params[teacher.off_emb +
+                           (size_t)i * teacher.cfg.d_model + j] = 0.75f * sv;
+        }
+    }
+    CHECK(wubu_save(&teacher, teacher_ckpt, false) == 0,
+          "save real teacher .wubu checkpoint");
+    wubu_free(&student);
+    wubu_free(&teacher);
+
+    /* ---- KVFS pager hook: page + persist + recover + retrieve ---- */
+    WuBuKVFSPagerConfig pcfg;
+    wubu_kvfs_pager_default_config(&pcfg, 1u, 1u);
+    snprintf(pcfg.dir_path, sizeof(pcfg.dir_path), "%s", pager_dir);
+    pcfg.page_tokens = 16u;
+    pcfg.max_ctx = 1024u;
+    pcfg.max_gen = 64u;
+    pcfg.ram_page_budget = 4u;
+    pcfg.output_ring_slots = 16u;
+    pcfg.prefetch_depth = 2u;
+    pcfg.quant_mode = WUBU_KVFS_PAGER_QUANT_FP16;
+    pcfg.top_k = 4u;
+    pcfg.search_beam = 2u;
+    pcfg.index_fanout = 4u;
+    pcfg.journal_enabled = true;
+    pcfg.sync_on_write = false;
+    pcfg.recover_on_open = true;
+
+    WuBuKVFSPagerRuntimeReport krep;
+    memset(&krep, 0, sizeof(krep));
+    CHECK(wubu_kvfs_pager_runtime_hook(student_ckpt, &pcfg, &krep) == 0,
+          "kvfs pager runtime hook on real checkpoint");
+    CHECK(krep.model_layers == 2u && krep.model_d_model == 64u,
+          "pager sees checkpoint shape L=%u D=%u",
+          krep.model_layers, krep.model_d_model);
+    CHECK(krep.layers_paged == krep.model_layers,
+          "pager paged layers=%u", krep.layers_paged);
+    CHECK(krep.tokens_paged == krep.model_layers * krep.model_d_model,
+          "pager paged tokens=%u", krep.tokens_paged);
+    CHECK(krep.pages_total == 8u,
+          "pager pages_total=%u (expect 2 layers x 4 pages)", krep.pages_total);
+    CHECK(krep.pages_verified == krep.pages_total,
+          "pager verified %u/%u persisted pages",
+          krep.pages_verified, krep.pages_total);
+    CHECK(krep.retrieved_pages > 0u, "pager retrieved pages=%u",
+          krep.retrieved_pages);
+    CHECK(krep.roundtrip_ok, "pager roundtrip max_abs_err=%g", krep.max_abs_err);
+    CHECK(krep.reopened, "pager reopened and recovered from disk");
+    CHECK(krep.bytes_written > 0u && krep.bytes_read > 0u,
+          "pager IO bytes w=%llu r=%llu",
+          (unsigned long long)krep.bytes_written,
+          (unsigned long long)krep.bytes_read);
+
+    /* ---- Plato absorb hook: align + graft teacher into student checkpoint ---- */
+    WuBuAbsorbRuntimeCfg acfg;
+    memset(&acfg, 0, sizeof(acfg));
+    wubu_absorb_align_default_cfg(&acfg.align);
+    acfg.n_rows = align_rows;
+    acfg.dim = align_dim;
+    acfg.write_back = true;
+
+    WuBuAbsorbRuntimeReport arep;
+    memset(&arep, 0, sizeof(arep));
+    CHECK(wubu_absorb_runtime_hook(student_ckpt, teacher_ckpt, absorbed_ckpt,
+                                   &acfg, &arep) == 0,
+          "plato absorb runtime hook on real checkpoints");
+    CHECK(arep.rows == align_rows && arep.dim == align_dim,
+          "absorb rows=%u dim=%u", arep.rows, arep.dim);
+    CHECK(arep.alignment_ok,
+          "absorb alignment ok (ortho=%g max_bn2=%g)",
+          arep.ortho_err, arep.max_bn2);
+    CHECK(isfinite(arep.cka_before) && isfinite(arep.cka_after) &&
+          arep.cka_after > arep.cka_before,
+          "absorb improves CKA before=%g after=%g",
+          arep.cka_before, arep.cka_after);
+    CHECK(isfinite(arep.scale) && arep.max_bn2 < 1.0,
+          "absorb scale=%g max_bn2=%g", arep.scale, arep.max_bn2);
+    CHECK(arep.student_saved && arep.student_reloaded,
+          "absorbed student saved=%d reloaded=%d",
+          (int)arep.student_saved, (int)arep.student_reloaded);
+
+    /* Absorbed checkpoint must still evaluate as a live model. */
+    WuBuModel absorbed;
+    memset(&absorbed, 0, sizeof(absorbed));
+    CHECK(wubu_load(&absorbed, absorbed_ckpt) == 0,
+          "reload absorbed .wubu checkpoint");
+    const char *text = "wubu hyperbolic manifold absorption runtime checkpoint ";
+    size_t text_len = strlen(text);
+    WuBuEvalStats ev;
+    memset(&ev, 0, sizeof(ev));
+    CHECK(wubu_eval_bytes(&absorbed, (const uint8_t *)text, text_len, 1,
+                          &ev) == 0,
+          "evaluate absorbed checkpoint");
+    CHECK(isfinite(ev.bpc) && ev.bpc > 0.0 && ev.max_ball_norm2 < 1.0,
+          "absorbed eval bpc=%g max_bn2=%g", ev.bpc, ev.max_ball_norm2);
+    wubu_free(&absorbed);
+
+    /* ---- Hive mesh hook: checkpoint-backed ring/tree/Einstein sync ---- */
+    WuBuMeshRuntimeCfg mcfg;
+    memset(&mcfg, 0, sizeof(mcfg));
+    mcfg.mesh.world_size = 3u;
+    mcfg.mesh.dim = 32u;
+    mcfg.mesh.curvature = 0.75;
+    mcfg.mesh.max_norm_ratio = 0.85;
+    mcfg.mesh.eps = 1e-12;
+    mcfg.mesh.tree_fanout = 2u;
+    mcfg.mesh.n_byzantine = 0u;
+    mcfg.mesh.max_staleness = 8u;
+    mcfg.mesh.staleness_decay = 0.75;
+    mcfg.mesh.straggler_weight_floor = 0.25;
+    mcfg.mesh.trim_k = 0u;
+    mcfg.mesh.outlier_sigma = 0.0;
+    mcfg.mesh.quant_buckets = 0u;
+    mcfg.mesh.draft_branch = 2u;
+    mcfg.mesh.draft_depth = 2u;
+    mcfg.mesh.queue_capacity = 16u;
+    mcfg.slice_offset = 0u;
+    mcfg.rounds = 2u;
+    mcfg.seed = 0x5eedu;
+    mcfg.perturbation = 0.01;
+
+    WuBuMeshRuntimeReport mrep;
+    memset(&mrep, 0, sizeof(mrep));
+    CHECK(wubu_mesh_runtime_hook(absorbed_ckpt, synced_ckpt, &mcfg, &mrep) == 0,
+          "hive mesh runtime hook on real checkpoint");
+    CHECK(mrep.world_size == 3u && mrep.dim == 32u && mrep.rounds == 2u,
+          "mesh world=%u dim=%u rounds=%u",
+          mrep.world_size, mrep.dim, mrep.rounds);
+    CHECK(mrep.ring_vs_tree_max_err < 1e-9,
+          "mesh ring vs tree err=%g", mrep.ring_vs_tree_max_err);
+    CHECK(mrep.ring_vs_reference_max_err < 1e-9,
+          "mesh ring vs exact mean err=%g", mrep.ring_vs_reference_max_err);
+    CHECK(mrep.bytes_sent > 0u && mrep.bytes_recv > 0u,
+          "mesh traffic sent=%llu recv=%llu",
+          (unsigned long long)mrep.bytes_sent,
+          (unsigned long long)mrep.bytes_recv);
+    CHECK(mrep.einstein_finite && mrep.max_bn2 < 1.0,
+          "mesh Einstein sync finite=%d max_bn2=%g",
+          (int)mrep.einstein_finite, mrep.max_bn2);
+    CHECK(mrep.einstein_merges == 2u, "mesh Einstein merges=%u",
+          mrep.einstein_merges);
+    CHECK(mrep.wrote_checkpoint && mrep.reload_verified,
+          "mesh synced checkpoint saved=%d reloaded=%d",
+          (int)mrep.wrote_checkpoint, (int)mrep.reload_verified);
+
+    WuBuModel synced;
+    memset(&synced, 0, sizeof(synced));
+    CHECK(wubu_load(&synced, synced_ckpt) == 0, "reload synced .wubu checkpoint");
+    wubu_free(&synced);
+
+    printf("  runtime: kvfs %u pages err=%g | absorb cka %.4f->%.4f max_bn2=%.4f | "
+           "mesh ring/tree err=%.3g max_bn2=%.4f\n",
+           krep.pages_verified, krep.max_abs_err, arep.cka_before,
+           arep.cka_after, arep.max_bn2, mrep.ring_vs_tree_max_err,
+           mrep.max_bn2);
+
+    (void)rm_rf(dir);
+}
+
 int main(void)
 {
     test_crc_and_geometry();
@@ -857,6 +1067,7 @@ int main(void)
     test_journal_and_recovery();
     test_crc_corruption_detection();
     test_needle_benchmark();
+    test_runtime_checkpoint_hooks();
 
     printf("\n=== WuBuKVFS Pager Test Summary: %d passed, %d failed ===\n",
            g_pass, g_fail);
