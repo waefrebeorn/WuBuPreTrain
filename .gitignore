@@ -13,6 +13,8 @@ test_wizard_train_san
 test_wizard_distill
 test_wizard_geodesic_blend
 test_wubu_os_resume
+test_wubu_os_path_revalidate
+test_wubu_os_path_revalidate_san
 test_kvfs_pager
 test_kvfs_pager_san
 test_plato_absorb
