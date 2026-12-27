@@ -26,3 +26,8 @@ phase6_l2 | feat/phase6-l2-fastgemm-hyperbolic | /workspace/WuBuPreTrain-phase6-
 phase6_l3 | feat/phase6-l3-parquet-autoscale | /workspace/WuBuPreTrain-phase6-l3 | research/swarm_wave_prompts/phase6_lane_3_parquet_autoscale.md
 phase6_l4 | feat/phase6-l4-wubuos-agentic-kvfs | /workspace/WuBuPreTrain-phase6-l4 | research/swarm_wave_prompts/phase6_lane_4_wubuos_agentic_kvfs.md
 phase6_l5 | feat/phase6-l5-aether-sync-omni-curator | /workspace/WuBuPreTrain-phase6-l5 | research/swarm_wave_prompts/phase6_lane_5_aether_sync_omni_curator.md
+phase7_l1 | feat/phase7-l1-skill-curriculum | /workspace/WuBuPreTrain-phase7-l1 | research/swarm_wave_prompts/phase7_lane_1_skill_generalization_curriculum.md
+phase7_l2 | feat/phase7-l2-paged-kv-recall | /workspace/WuBuPreTrain-phase7-l2 | research/swarm_wave_prompts/phase7_lane_2_paged_kv_recall.md
+phase7_l3 | feat/phase7-l3-fastpath-kernel-fusion | /workspace/WuBuPreTrain-phase7-l3 | research/swarm_wave_prompts/phase7_lane_3_fastpath_kernel_fusion.md
+phase7_l4 | feat/phase7-l4-wubuos-tool-rl | /workspace/WuBuPreTrain-phase7-l4 | research/swarm_wave_prompts/phase7_lane_4_wubuos_tool_rl.md
+phase7_l5 | feat/phase7-l5-wizard-teacher-distill | /workspace/WuBuPreTrain-phase7-l5 | research/swarm_wave_prompts/phase7_lane_5_wizard_teacher_distill.md
