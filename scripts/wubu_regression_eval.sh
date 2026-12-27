@@ -80,6 +80,13 @@ CONFIG_SPEC = {
     "gate_o_steps":            {"default": 200,    "type": "int",   "min": 1,     "max": 100000},
     "gate_o_batch":            {"default": 4,      "type": "int",   "min": 1,     "max": 512},
     "gate_o_workers":          {"default": 2,      "type": "int",   "min": 1,     "max": 64},
+    "gate_x_steps":            {"default": 200,    "type": "int",   "min": 1,     "max": 100000},
+    "gate_x_min_bpc_gain":     {"default": 0.05,   "type": "float", "min": 0.0,   "max": 100.0},
+    "gate_x_bn2_max":          {"default": 0.80,   "type": "float", "min": 1e-6,  "max": 0.999999},
+    "gate_x_max_kl":           {"default": 0.10,   "type": "float", "min": 0.0,   "max": 100.0},
+    "gate_x_roundtrip_max_err":{"default": 1e-6,   "type": "float", "min": 0.0,   "max": 1.0},
+    "gate_x_curvature":        {"default": 0.5,    "type": "float", "min": 1e-6,  "max": 100.0},
+    "gate_x_seed":             {"default": 42,     "type": "int",   "min": 0,     "max": 2147483647},
     "smoke_steps":             {"default": 20,     "type": "int",   "min": 1,     "max": 10000},
     "smoke_batch":             {"default": 4,      "type": "int",   "min": 1,     "max": 512},
     "smoke_workers":           {"default": 2,      "type": "int",   "min": 1,     "max": 64},
@@ -466,6 +473,13 @@ def cmd_bootstrap(argv):
         "CFG_GATE_O_STEPS": values["gate_o_steps"],
         "CFG_GATE_O_BATCH": values["gate_o_batch"],
         "CFG_GATE_O_WORKERS": values["gate_o_workers"],
+        "CFG_GATE_X_STEPS": values["gate_x_steps"],
+        "CFG_GATE_X_MIN_BPC_GAIN": values["gate_x_min_bpc_gain"],
+        "CFG_GATE_X_BN2_MAX": values["gate_x_bn2_max"],
+        "CFG_GATE_X_MAX_KL": values["gate_x_max_kl"],
+        "CFG_GATE_X_ROUNDTRIP_MAX_ERR": values["gate_x_roundtrip_max_err"],
+        "CFG_GATE_X_CURVATURE": values["gate_x_curvature"],
+        "CFG_GATE_X_SEED": values["gate_x_seed"],
         "CFG_SMOKE_STEPS": values["smoke_steps"],
         "CFG_SMOKE_BATCH": values["smoke_batch"],
         "CFG_SMOKE_WORKERS": values["smoke_workers"],
@@ -1001,6 +1015,10 @@ def cmd_self_test(argv):
         probe = {"workers": 3, "gate_budget_s": 12.5, "total_budget_s": 100.0,
                  "bn2_max": 0.5, "bpc_drop_min": 0.2, "domain_regression_tol": 0.05,
                  "gate_o_steps": 5, "gate_o_batch": 2, "gate_o_workers": 1,
+                 "gate_x_steps": 5, "gate_x_min_bpc_gain": 0.01,
+                 "gate_x_bn2_max": 0.7, "gate_x_max_kl": 0.1,
+                 "gate_x_roundtrip_max_err": 1e-6, "gate_x_curvature": 0.5,
+                 "gate_x_seed": 7,
                  "smoke_steps": 3, "smoke_batch": 2, "smoke_workers": 1,
                  "min_test_suites": 2, "min_sniff_checks": 1, "min_board_checks": 1,
                  "min_docket_charges": 1, "lexicon_real_min": 0.7, "lexicon_gib_max": 0.6,
@@ -1660,7 +1678,7 @@ gate_N() {
   local log="${gate_dir}/compile.log"
   mkdir -p "$moddir" "$gate_dir"
   local n_src
-  n_src="$(ls src/*.c | grep -vE '/(main|wubu_main)\.c$' | wc -l | tr -d ' ')"
+  n_src="$(ls src/*.c | grep -vE '/(main|wubu_main|wubu_wizard_main)\.c$' | wc -l | tr -d ' ')"
   local src_hash
   src_hash="$( { cat src/*.c include/*.h Makefile 2>/dev/null; gcc -dumpmachine 2>/dev/null; uname -m; } | sha256sum | cut -d' ' -f1 )"
   local cache_root="${WUBU_REG_CACHE_DIR:-${TMPDIR:-/tmp}/wubu_regression_cache}"
@@ -1677,7 +1695,7 @@ gate_N() {
     for src in src/*.c; do
       local base
       base="$(basename "$src" .c)"
-      case "$base" in main|wubu_main) continue ;; esac
+      case "$base" in main|wubu_main|wubu_wizard_main) continue ;; esac
       local opt_f="-O2"
       case "$src" in *bitball*) opt_f="-O3 -march=native" ;; esac
       if ! gcc -std=c11 $opt_f -Wall -Wextra -Werror -Iinclude -D_POSIX_C_SOURCE=200809L \
@@ -2171,16 +2189,43 @@ gate_U() {
   fi
 }
 
+gate_X() {
+  gate_begin X local
+  local dir="${GATE_TMP}/x"
+  local log="${dir}/x.log"
+  mkdir -p "$dir"
+  if ! make -j"$NPROC" wubu_wizard_train >"$log" 2>&1; then
+    tail -n 20 "$log" >&2 || true
+    gate_fail X "Gate X: wubu_wizard_train build failed" E_BUILD
+    return
+  fi
+  if python3 scripts/wubu_wizard_distill_gate.py --bin ./wubu_wizard_train \
+       --steps "$CFG_GATE_X_STEPS" \
+       --min-bpc-gain "$CFG_GATE_X_MIN_BPC_GAIN" \
+       --bn2-max "$CFG_GATE_X_BN2_MAX" \
+       --max-kl "$CFG_GATE_X_MAX_KL" \
+       --roundtrip-max-err "$CFG_GATE_X_ROUNDTRIP_MAX_ERR" \
+       --curvature "$CFG_GATE_X_CURVATURE" \
+       --seed "$CFG_GATE_X_SEED" \
+       --work-dir "$dir" >>"$log" 2>&1; then
+    tail -n 1 "$log"
+    gate_pass "Gate X: Wizard-native distillation passed (BPC gain, bn2, KL, roundtrip, byte-exact reload)"
+  else
+    cat "$log" >&2 || true
+    gate_fail X "Gate X: Wizard-native distillation numeric gate failed" E_NUMERIC
+  fi
+}
+
 # ---- Scheduler ---------------------------------------------------------------
 
 declare -A GATE_DEPS=(
   [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [H]="" [M]=""
   [N]="F2" [N0]="" [O]="E" [P]="E F1" [Q]="E" [R]="E" [T]="N" [U]=""
-  [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O"
+  [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O" [X]="E"
 )
 
-GATE_ORDER=(A1 A2 B C D F1 F2 E G I J K L H M N0 N O P Q R S T U)
-SCHEDULE_ORDER=(E F1 F2 N O A1 A2 B C D H M N0 T U G I J K L Q P R S)
+GATE_ORDER=(A1 A2 B C D F1 F2 E G I J K L H M N0 N O P Q R S T U X)
+SCHEDULE_ORDER=(E F1 F2 N O A1 A2 B C D H M N0 T U G I J K L Q P R S X)
 
 deps_done() {
   local id="$1" dep

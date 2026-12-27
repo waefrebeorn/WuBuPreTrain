@@ -97,10 +97,11 @@ MANIFEST = {
         "wubu_space.h",
         "wubu_tiling.h",
         "wubu_wizard_shard.h",
+        "wubu_wizard_train.h",
     ],
     "regression_gates": [
         "A1", "A2", "B", "C", "D", "E", "F1", "F2", "G", "H", "I", "J", "K",
-        "L", "M", "N", "N0", "O", "P", "Q", "R", "S", "T",
+        "L", "M", "N", "N0", "O", "P", "Q", "R", "S", "T", "X",
     ],
     "safety_gates": [
         {"id": "S1", "kind": "script", "path": "scripts/check_all_headers.sh", "args": ["--json"], "env": {}},

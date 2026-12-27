@@ -3,8 +3,11 @@ wubu_pretrain
 wubu_pretrain_fast
 wubu
 wubu_fast
+wubu_wizard_train
 test_wubu_pretrain
 test_wubu_pretrain_san
+test_wizard_train
+test_wizard_train_san
 test_kvfs_pager
 test_kvfs_pager_san
 test_plato_absorb
