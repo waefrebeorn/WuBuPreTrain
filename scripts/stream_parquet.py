@@ -2329,6 +2329,8 @@ def write_shard_sitrep(path: str, shard_stats: dict) -> int:
         "yield": shard_stats.get("yield", {}),
         "loss": shard_stats.get("loss", {}),
         "loss_events": shard_stats.get("loss_events", {}),
+        "errors": shard_stats.get("errors", {}),
+        "error_messages": shard_stats.get("error_messages", {}),
     }
     try:
         atomic_write_json(path, payload)
@@ -2358,12 +2360,15 @@ def stream_weighted_sources(sources: list, batch_rows: int, max_bytes: int, seed
                             decontam=None,
                             shard_stats: dict = None,
                             avoid_row_repeats: bool = False,
-                            replay_scheduler=None) -> int:
+                            replay_scheduler=None,
+                            source_retries: int = 3) -> int:
     if not sources:
         return 1
     active = [i for i, src in enumerate(sources) if src.weight > 0.0 and not src.exhausted]
     if not active:
         return 1
+    max_source_retries = max(0, int(finite_float(source_retries, 0.0) or 0.0))
+    failure_counts: dict[int, int] = {}
     rng = random.Random(seed)
     drr = DeficitRoundRobinScheduler(sources) if scheduler_mode == "drr" else None
     ramper = DatasetWeightRamper({s.key: s.weight for s in sources}, ramp_rows=ramp_rows) if ramp_rows > 0 else None
@@ -2411,14 +2416,28 @@ def stream_weighted_sources(sources: list, batch_rows: int, max_bytes: int, seed
         src = sources[src_idx]
         try:
             item = src.next_row(batch_rows, val_guard=val_guard)
+            failure_counts[src_idx] = 0
+            stats.setdefault("error_messages", {}).pop(src.key, None)
             if health_tracker is not None:
                 health_tracker.record_success(src.key)
             if ramper is not None:
                 ramper.observe(src.key)
         except Exception as exc:
-            src.failed = True
             stats["errors"][src.key] = stats["errors"].get(src.key, 0) + 1
-            sys.stderr.write(f"[stream_parquet] source {src.key} failed: {exc}\n")
+            stats.setdefault("error_messages", {})[src.key] = f"{type(exc).__name__}: {exc}"
+            attempts = failure_counts.get(src_idx, 0) + 1
+            failure_counts[src_idx] = attempts
+            if attempts <= max_source_retries:
+                wait = compute_backoff_delay(attempts - 1, rng=rng, cap=min(30.0, 2.5 * attempts))
+                sys.stderr.write(
+                    f"[stream_parquet] source {src.key} attempt {attempts}/"
+                    f"{max_source_retries + 1} failed: {exc}; retrying in {wait:.1f}s\n")
+                time.sleep(wait)
+                continue
+            src.failed = True
+            sys.stderr.write(
+                f"[stream_parquet] source {src.key} permanently failed after "
+                f"{attempts} attempt(s): {exc}\n")
             if health_tracker is not None:
                 tripped = health_tracker.record_failure(src.key)
                 if tripped and len(active) > 1:
@@ -2538,6 +2557,10 @@ def stream_weighted_sources(sources: list, batch_rows: int, max_bytes: int, seed
     stats["emitted_bytes"] = emitted
     finalize_shard_stats(stats)
     if not fetched_any and any(src.failed for src in sources):
+        failed_keys = [src.key for src in sources if src.failed]
+        sys.stderr.write(
+            "[stream_parquet] all sources failed before emitting any rows: "
+            f"{', '.join(failed_keys)}\n")
         return 1
     return 0
 
@@ -7158,6 +7181,8 @@ def main() -> int:
                     help="Consecutive fetch failures before tripping a basin circuit breaker")
     ap.add_argument("--basin-cooldown-sec", type=float, default=30.0,
                     help="Cooldown seconds before retrying a rate-limited/failed basin")
+    ap.add_argument("--source-retries", type=int, default=3,
+                    help="Retry attempts per source before permanently dropping it from the mix")
     ap.add_argument("--min-byte-entropy", type=float, default=0.0,
                     help="W2500-0770: drop rows whose UTF-8 byte Shannon entropy is below this threshold")
     ap.add_argument("--flush-bytes", type=int, default=0,
@@ -7348,6 +7373,7 @@ def main() -> int:
             ramp_rows=args.ramp_rows,
             decontam=decontam,
             shard_stats=shard_stats,
+            source_retries=args.source_retries,
         )
     except BrokenPipeError:
         silence_broken_stdout()

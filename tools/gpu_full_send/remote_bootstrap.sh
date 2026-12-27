@@ -31,6 +31,7 @@ SAVE="${WUBU_SAVE:-checkpoints/wubu_remote.wubu}"
 RESUME="${WUBU_RESUME:-}"
 SEED="${WUBU_SEED:-42}"
 SANITY_STEPS="${WUBU_SANITY_STEPS:-10}"
+STREAM_RETRIES="${WUBU_STREAM_RETRIES:-3}"
 JOBS="${WUBU_MAKE_JOBS:-$(nproc 2>/dev/null || echo 2)}"
 DEADLINE="${WUBU_SESSION_DEADLINE_EPOCH:-0}"
 SAFETY_MARGIN="${WUBU_SESSION_SAFETY_MARGIN_SEC:-180}"
@@ -54,6 +55,7 @@ Options:
   --save PATH        Save/overwrite this .wubu checkpoint
   --seed N           Stream seed (default: 42)
   --sanity-steps N   Sanity-check training steps (default: 10)
+  --stream-retries N Retry the stream+train pipeline N times on failure (default: 3)
   --no-sanity        Skip the quick sanity check
   -h, --help         Show this help
 USAGE
@@ -75,6 +77,7 @@ while [ $# -gt 0 ]; do
     --save) SAVE="$2"; shift 2 ;;
     --seed) SEED="$2"; shift 2 ;;
     --sanity-steps) SANITY_STEPS="$2"; shift 2 ;;
+    --stream-retries) STREAM_RETRIES="$2"; shift 2 ;;
     --no-sanity) SANITY_STEPS="0"; shift 1 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
@@ -164,6 +167,15 @@ fi
 if [ -n "$RESUME" ] && [ "$SAVE" = "checkpoints/wubu_remote.wubu" ]; then
   SAVE="$RESUME"
 fi
+# Default to resuming the live checkpoint on the tree when the orchestrator did
+# not hand us an explicit path, so a restart never throws away trained steps.
+if [ -z "$RESUME" ] && [ -f "checkpoints/wubu.wubu" ]; then
+  RESUME="checkpoints/wubu.wubu"
+  if [ "$SAVE" = "checkpoints/wubu_remote.wubu" ]; then
+    SAVE="$RESUME"
+  fi
+  echo "[bootstrap] resuming from checkpoint in tree: $RESUME"
+fi
 RESUME_ARGS=()
 if [ -n "$RESUME" ]; then
   if [ -f "$RESUME" ]; then
@@ -192,16 +204,40 @@ if [ "$MAX_SECONDS" -gt 0 ] 2>/dev/null; then
 fi
 
 echo "[bootstrap] training: steps=$STEPS batch=$BATCH workers=$WORKERS scale=$SCALE stage=$STAGE save=$SAVE"
-python3 scripts/stream_parquet.py "${MEGA_ARGS[@]}" --seed "$SEED" 2>>"$TRAIN_LOG" \
-  | ./wubu_fast --stream-stdin ${RESUME_ARGS[@]+"${RESUME_ARGS[@]}"} \
-      --save "$SAVE" --save-opt \
-      --steps "$STEPS" --batch "$BATCH" --workers "$WORKERS" --scale "$SCALE" \
-      ${MAX_SECONDS_ARGS[@]+"${MAX_SECONDS_ARGS[@]}"} >>"$TRAIN_LOG" 2>&1
+ATTEMPT=0
+TRAIN_RC=1
+while [ "$ATTEMPT" -lt "$STREAM_RETRIES" ] 2>/dev/null || [ "$ATTEMPT" -eq 0 ]; do
+  ATTEMPT=$((ATTEMPT + 1))
+  set +e
+  python3 scripts/stream_parquet.py "${MEGA_ARGS[@]}" --seed "$SEED" 2>>"$TRAIN_LOG" \
+    | ./wubu_fast --stream-stdin ${RESUME_ARGS[@]+"${RESUME_ARGS[@]}"} \
+        --save "$SAVE" --save-opt \
+        --steps "$STEPS" --batch "$BATCH" --workers "$WORKERS" --scale "$SCALE" \
+        ${MAX_SECONDS_ARGS[@]+"${MAX_SECONDS_ARGS[@]}"} >>"$TRAIN_LOG" 2>&1
+  PIPE_RCS=("${PIPESTATUS[@]}")
+  set -e
+  TRAIN_RC=0
+  for rc in "${PIPE_RCS[@]}"; do
+    if [ "$rc" -ne 0 ]; then
+      TRAIN_RC="$rc"
+    fi
+  done
+  if [ "$TRAIN_RC" -eq 0 ]; then
+    break
+  fi
+  if [ "$ATTEMPT" -ge "$STREAM_RETRIES" ] 2>/dev/null; then
+    echo "[bootstrap] training failed after $ATTEMPT attempt(s) (rc=$TRAIN_RC)" >&2
+    break
+  fi
+  RETRY_WAIT=$((ATTEMPT * 10))
+  echo "[bootstrap] training attempt $ATTEMPT failed (rc=$TRAIN_RC); retrying in ${RETRY_WAIT}s"
+  sleep "$RETRY_WAIT"
+done
 
-STATUS=0
-python3 - "$SAVE" "$BACKEND" "$CPU_FEATURES" "$STEPS" "$STAGE" <<'PYEOF' >"$LOG_DIR/bootstrap_result.json"
+python3 - "$SAVE" "$BACKEND" "$CPU_FEATURES" "$STEPS" "$STAGE" "$TRAIN_RC" "$ATTEMPT" <<'PYEOF' >"$LOG_DIR/bootstrap_result.json"
 import json, os, sys, time
 save, backend, cpu_features, steps, stage = sys.argv[1:6]
+train_rc, attempts = int(sys.argv[6]), int(sys.argv[7])
 try:
     size = os.path.getsize(save)
 except OSError:
@@ -214,8 +250,10 @@ print(json.dumps({
     "cpu_features": cpu_features,
     "steps": int(steps),
     "stage": stage,
+    "returncode": train_rc,
+    "attempts": attempts,
     "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
 }, indent=2, sort_keys=True))
 PYEOF
 echo "[bootstrap] done; checkpoint=$SAVE log=$TRAIN_LOG"
-exit "$STATUS"
+exit "$TRAIN_RC"
