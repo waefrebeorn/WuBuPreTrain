@@ -1019,3 +1019,53 @@ eval-leaderboard:
 	  --seed "$(WUBU_LEADERBOARD_SEED)" \
 	  --out-json "$(WUBU_LEADERBOARD_OUT_JSON)" \
 	  --out-md "$(WUBU_LEADERBOARD_OUT_MD)"
+
+# ---------------------------------------------------------------------------
+# Live bidirectional physics-bounded Parquet autoscaling (Gate AC).
+# Appended without touching the existing gate targets; every threshold is
+# overridable from the environment or the command line.
+# ---------------------------------------------------------------------------
+WUBU_AUTOSCALE_BIN                 ?= ./wubu_fast
+WUBU_AUTOSCALE_SEED                ?= 20261226
+WUBU_AUTOSCALE_PARQUET_MODE        ?= auto
+WUBU_AUTOSCALE_MIN_GROWS           ?= 1
+WUBU_AUTOSCALE_MIN_SHRINKS         ?= 1
+WUBU_AUTOSCALE_STALL_TRIGGER_STEPS ?= 20
+WUBU_AUTOSCALE_MAX_BPC_DELTA       ?= 0.02
+WUBU_AUTOSCALE_BN2_MAX             ?= 0.80
+WUBU_AUTOSCALE_MAX_RUNTIME_RATIO   ?= 3.0
+WUBU_AUTOSCALE_MIN_PARAMS          ?= 0
+WUBU_AUTOSCALE_MAX_PARAMS          ?= 0
+WUBU_AUTOSCALE_OUT_JSON            ?= $(WUBU_GATE_DIR)/parquet_autoscale_report.json
+WUBU_AUTOSCALE_GATE_JSON           ?= $(WUBU_GATE_DIR)/parquet_autoscale_gate.json
+
+.PHONY: eval-autoscale
+
+eval-autoscale:
+	@test -x "$(WUBU_AUTOSCALE_BIN)" || $(MAKE) --no-print-directory wubu-fast
+	@mkdir -p "$(dir $(WUBU_AUTOSCALE_OUT_JSON))"
+	@$(PYTHON) tests/test_parquet_autoscale.py
+	@$(PYTHON) scripts/wubu_parquet_autoscale.py \
+	  --bin "$(WUBU_AUTOSCALE_BIN)" \
+	  --seed "$(WUBU_AUTOSCALE_SEED)" \
+	  --parquet-mode "$(WUBU_AUTOSCALE_PARQUET_MODE)" \
+	  --max-bpc-delta "$(WUBU_AUTOSCALE_MAX_BPC_DELTA)" \
+	  --min-params "$(WUBU_AUTOSCALE_MIN_PARAMS)" \
+	  --max-params "$(WUBU_AUTOSCALE_MAX_PARAMS)" \
+	  --interior-bound "$(WUBU_AUTOSCALE_BN2_MAX)" \
+	  --out "$(WUBU_AUTOSCALE_OUT_JSON)"
+	@parquet_expect="$(WUBU_AUTOSCALE_PARQUET_MODE)"; \
+	[ "$$parquet_expect" = "auto" ] && parquet_expect="any"; \
+	$(PYTHON) scripts/wubu_autoscale_gate.py \
+	  --report "$(WUBU_AUTOSCALE_OUT_JSON)" \
+	  --controller scripts/wubu_parquet_autoscale.py \
+	  --min-grows "$(WUBU_AUTOSCALE_MIN_GROWS)" \
+	  --min-shrinks "$(WUBU_AUTOSCALE_MIN_SHRINKS)" \
+	  --stall-trigger-steps "$(WUBU_AUTOSCALE_STALL_TRIGGER_STEPS)" \
+	  --max-bpc-delta "$(WUBU_AUTOSCALE_MAX_BPC_DELTA)" \
+	  --bn2-max "$(WUBU_AUTOSCALE_BN2_MAX)" \
+	  --max-runtime-ratio "$(WUBU_AUTOSCALE_MAX_RUNTIME_RATIO)" \
+	  --min-params "$(WUBU_AUTOSCALE_MIN_PARAMS)" \
+	  --max-params "$(WUBU_AUTOSCALE_MAX_PARAMS)" \
+	  --expected-parquet "$$parquet_expect" \
+	  --out "$(WUBU_AUTOSCALE_GATE_JSON)"
