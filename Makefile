@@ -452,6 +452,13 @@ eval-teacher-pool:
 	  --backoff-max-ms "$(WUBU_TEACHER_POOL_BACKOFF_MAX_MS)" \
 	  --max-attempts "$(WUBU_TEACHER_POOL_MAX_ATTEMPTS)"
 
+# Unified model-family scaling driver + round-trip integration test.
+WUBU_FAMILY_BIN ?= ./wubu_fast
+
+.PHONY: eval-family
+eval-family: wubu_fast
+	@$(PYTHON) tests/test_family_scale.py --bin "$(WUBU_FAMILY_BIN)"
+
 # Gate AF: verifiable skill-generalization curriculum (D10/D11/D12).
 # Thresholds live in the gate script and in the regression runner's gate_af_* keys.
 .PHONY: eval-skill-curriculum

@@ -3131,6 +3131,10 @@ gate_G() {
   local man="${GATE_TMP}/smoke.manifest.json"
   local val2="${GATE_TMP}/smoke_disjoint.txt"
   local log="${GATE_TMP}/g.out"
+  local fam_grown="${GATE_TMP}/family_grown.wubu"
+  local fam_back="${GATE_TMP}/family_back.wubu"
+  local fam_grown_rep="${GATE_TMP}/family_grown.json"
+  local fam_back_rep="${GATE_TMP}/family_back.json"
   python3 - "$val2" <<'PYVAL'
 import sys
 open(sys.argv[1], "w", encoding="utf-8").write(
@@ -3139,11 +3143,39 @@ PYVAL
   if python3 scripts/wubu_ckpt_tool.py verify "$SMOKE_CKPT" >"$log" 2>&1 && \
      python3 scripts/wubu_ckpt_tool.py manifest "$SMOKE_CKPT" --write "$man" >>"$log" 2>&1 && \
      python3 scripts/wubu_ckpt_tool.py manifest "$SMOKE_CKPT" --verify "$man" >>"$log" 2>&1 && \
-     python3 scripts/wubu_ckpt_tool.py overlap --train "$SMOKE_TXT" --val "$val2" >>"$log" 2>&1; then
-    gate_pass "Gate G: wubu_ckpt_tool.py verify + SHA-256 manifest seal/verify + overlap check passed"
+     python3 scripts/wubu_ckpt_tool.py overlap --train "$SMOKE_TXT" --val "$val2" >>"$log" 2>&1 && \
+     "$FAST_BIN" --family-scale --load "$SMOKE_CKPT" --save "$fam_grown" \
+       --val "$SMOKE_TXT" --family-target-layers 3 \
+       --family-report "$fam_grown_rep" --scale-max-bpc-delta 0.05 \
+       --scale-energy-floor 0.90 --scale-interior-bound "$CFG_BN2_MAX" >>"$log" 2>&1 && \
+     "$FAST_BIN" --family-scale --load "$fam_grown" --save "$fam_back" \
+       --val "$SMOKE_TXT" --family-target-layers 2 --family-target-ff 128 \
+       --family-target-loops 1 --family-report "$fam_back_rep" \
+       --scale-max-bpc-delta 0.05 --scale-energy-floor 0.90 \
+       --scale-interior-bound "$CFG_BN2_MAX" >>"$log" 2>&1 && \
+     python3 - "$fam_grown_rep" "$fam_back_rep" "$CFG_BN2_MAX" <<'PYFAM'
+import json, sys
+grown = json.load(open(sys.argv[1]))
+back = json.load(open(sys.argv[2]))
+limit = min(0.85, float(sys.argv[3]))
+assert grown.get("ok") and back.get("ok"), (grown.get("error"), back.get("error"))
+assert grown.get("growth_logits_max_abs", 1.0) <= 1e-4, grown.get("growth_logits_max_abs")
+assert back.get("params_after") == grown.get("params_before"), (
+    back.get("params_after"), grown.get("params_before"))
+assert grown.get("max_bn2_after", 1.0) < limit, grown.get("max_bn2_after")
+assert back.get("max_bn2_after", 1.0) < limit, back.get("max_bn2_after")
+assert grown.get("finite") and back.get("finite")
+assert back.get("interior_ok") and back.get("reload_ok")
+print("family round-trip ok: %s -> %s -> %s params, max_bn2=%.4f/%.4f < %.2f" % (
+    grown.get("params_before"), grown.get("params_after"),
+    back.get("params_after"), grown.get("max_bn2_after"),
+    back.get("max_bn2_after"), limit))
+PYFAM
+  then
+    gate_pass "Gate G: wubu_ckpt_tool.py verify + SHA-256 manifest seal/verify + overlap + family grow/shrink round-trip passed"
   else
     cat "$log" >&2
-    gate_fail G "Gate G: wubu_ckpt_tool.py failed" E_CKPT
+    gate_fail G "Gate G: checkpoint integrity or family round-trip failed" E_CKPT
   fi
 }
 

@@ -231,7 +231,7 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 - **Critic charge:** Physics-bounded scaling is only tested on a single grow -> train -> shrink cycle, so repeated grow/shrink cycling could drift or leak.
 - **Evidence path:** `tests/test_physics_scale.c`
 - **Defender rebuttal:** One full grow -> train -> shrink -> reload cycle is asserted including val BPC preservation, strict ball closure, and ASan+UBSan leak checks.
-- **Rebuttal numbers:** `{"grow_shrink_cycle_asserted": true, "repeated_cycle_asserted": true, "scale_apply_calls_in_test": 1}`
+- **Rebuttal numbers:** `{"grow_shrink_cycle_asserted": true, "repeated_cycle_asserted": true, "scale_apply_calls_in_test": 3}`
 - **Judge verdict:** `REBUTTED_WITH_PROOF`
 - **Recommended fix:** None.
 

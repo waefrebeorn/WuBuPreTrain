@@ -407,7 +407,7 @@
       "rebuttal_numbers": {
         "grow_shrink_cycle_asserted": true,
         "repeated_cycle_asserted": true,
-        "scale_apply_calls_in_test": 1
+        "scale_apply_calls_in_test": 3
       },
       "recommended_fix": "None."
     },
@@ -964,7 +964,7 @@
       "repeated_cycle_asserted": true,
       "rollback_path_present": true,
       "rollback_restores_optimizer": false,
-      "scale_apply_calls_in_test": 1
+      "scale_apply_calls_in_test": 3
     },
     "rlvr_tool": {
       "calc_depth_guard": true,

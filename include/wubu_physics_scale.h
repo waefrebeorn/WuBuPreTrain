@@ -64,6 +64,8 @@ typedef struct {
     double   stall_bpc_slope;  /* |BPC slope| <= this with curvature pressure (stall) */
     double   stall_curv_vel;   /* curvature velocity floor for a loss-curvature stall */
     double   degrade_bpc_slope;/* BPC slope >= this triggers shrink (0 = off) */
+    double   target_tolerance; /* relative error tolerance for family parameter targets */
+    double   parity_tolerance; /* max logits delta for exact growth parity checks */
     double   fold_ridge;       /* relative ridge for the least-squares fold */
     double   redundancy_thresh;/* shell redundancy threshold for merge */
     double   merge_absorb;     /* residual absorption scale for shell fusion */
@@ -163,6 +165,59 @@ typedef struct {
     uint64_t rollback_events;
 } WuBuScaleSummary;
 
+/* Offline / checkpoint-level family scaling targets.  Zero means unset. */
+typedef struct {
+    uint32_t target_layers;
+    uint32_t target_ff;
+    uint32_t target_loops;
+    size_t   target_params;
+    double   tolerance;
+    uint32_t planned_layers;
+    uint32_t planned_ff;
+    uint32_t planned_loops;
+    size_t   predicted_params;
+    double   relative_error;
+    bool     within_tolerance;
+} WuBuFamilyPlan;
+
+typedef struct {
+    size_t   params_before;
+    size_t   params_after;
+    size_t   target_params;
+    uint32_t layers_before;
+    uint32_t layers_after;
+    uint32_t ff_before;
+    uint32_t ff_after;
+    uint32_t loops_before;
+    uint32_t loops_after;
+    uint32_t d_model;
+    uint32_t n_heads;
+    uint32_t ctx_len;
+    uint32_t ops_applied;
+    uint32_t ops_rolled_back;
+    uint32_t grow_ops;
+    uint32_t shrink_ops;
+    double   growth_logits_max_abs;
+    double   bpc_before;
+    double   bpc_after;
+    double   bpc_delta;
+    double   max_bn2_before;
+    double   max_bn2_after;
+    double   effective_rank_before;
+    double   effective_rank_after;
+    double   null_space_before;
+    double   null_space_after;
+    double   fisher_before;
+    double   fisher_after;
+    double   curvature_velocity_after;
+    double   shell_redundancy_after;
+    bool     finite;
+    bool     interior_ok;
+    bool     bpc_guard_ok;
+    bool     growth_parity_ok;
+    char     error[192];
+} WuBuFamilyApplyReport;
+
 /* Global-attention ball-LoRA tangent adapter (compact low-rank adaptation). */
 typedef struct {
     size_t   n_layers;
@@ -197,6 +252,16 @@ size_t wubu_process_peak_rss_bytes(void);
 int    wubu_scale_write_json(const char *path, const char *mode,
                              const WuBuScaleSummary *summary,
                              const WuBuScaleEvent *events, size_t n_events);
+
+/* ---- Model-family planning + checkpoint-level bidirectional scaling ---- */
+int  wubu_scale_plan_family(const WuBuModel *m, const WuBuScaleConfig *cfg,
+                            uint32_t target_layers, uint32_t target_ff,
+                            uint32_t target_loops, size_t target_params,
+                            WuBuFamilyPlan *out);
+int  wubu_scale_apply_family(WuBuModel *m, const WuBuFamilyPlan *plan,
+                             const WuBuScaleConfig *cfg,
+                             const uint8_t *val_data, size_t val_len,
+                             WuBuFamilyApplyReport *out);
 
 /* ---- Growth morphisms (exact function preservation) ---- */
 int wubu_scale_nest_ball(WuBuModel *m, const WuBuScaleConfig *cfg,

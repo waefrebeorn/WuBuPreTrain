@@ -1,0 +1,60 @@
+{
+  "schema": "wubu.family.targets",
+  "description": "Data-driven target tiers for the unified ~ WuBu ~ base-model family. Budgets and memory-model coefficients are configuration data, never compiled C constants.",
+  "default_materialize_limit_params": 10000000,
+  "memory_model": {
+    "bytes_per_parameter": 4,
+    "runtime_overhead_mb": 32.0,
+    "activation_tensors_per_layer": 8.0,
+    "weights_fraction_for_budget_solve": 0.75,
+    "notes": "weights_mb is exact for f32 checkpoints; FLOPs and VRAM are deterministic estimates from the self-describing architecture (dense matmuls plus local attention, recurrent state and working activations)."
+  },
+  "defaults": {
+    "scale_max_bpc_delta": 0.05,
+    "scale_energy_floor": 0.99,
+    "scale_interior_bound": 0.80,
+    "scale_min_d_ff": 64,
+    "scale_ffn_step": 16,
+    "family_tolerance": 0.05,
+    "parity_tolerance": 1e-4,
+    "max_bn2_limit": 0.85
+  },
+  "targets": [
+    {
+      "name": "edge_cpu_nano",
+      "label": "Edge CPU nano",
+      "tier": "edge-cpu",
+      "target_params": 145000,
+      "memory_budget_mb": 128,
+      "flops_budget_per_token": 2000000,
+      "description": "Small CPU-resident base suitable for single-thread byte streaming."
+    },
+    {
+      "name": "edge_cpu_small",
+      "label": "Edge CPU small",
+      "tier": "edge-cpu",
+      "target_params": 658000,
+      "memory_budget_mb": 512,
+      "flops_budget_per_token": 10000000,
+      "description": "Four-shell CPU base expanding the nano checkpoint without retraining."
+    },
+    {
+      "name": "single_gpu_medium",
+      "label": "Single GPU medium",
+      "tier": "single-gpu",
+      "target_params": 4330000,
+      "memory_budget_mb": 4096,
+      "flops_budget_per_token": 80000000,
+      "description": "Single-GPU target reachable by nested-shell growth and FFN tangent widening."
+    },
+    {
+      "name": "multi_gpu_frontier",
+      "label": "Multi-GPU frontier",
+      "tier": "multi-gpu",
+      "target_params": 4000000000,
+      "memory_budget_mb": 65536,
+      "flops_budget_per_token": 60000000000,
+      "description": "Frontier structural target. Materialize only on a host with sufficient memory; the planner stays data-driven."
+    }
+  ]
+}
