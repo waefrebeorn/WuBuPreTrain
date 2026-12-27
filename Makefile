@@ -165,7 +165,7 @@ SERIAL_BATCH   := $(filter $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(T
         san san-all san-strict ubsan tsan eval-regress sniff eval-wubuos demo bench data corpus clean \
         check-headers gate gate-config gate-report gate-manifest gate-replay gate-oracle \
         gate-fuzz gate-artifacts artifact-budget bench-scale scaling-gate make-parallel-runner \
-        eval-live-standards
+        eval-live-standards eval-kernel-scaling
 
 all: wubu_pretrain wubu wubuos $(CORE_TEST_BINS)
 	@set -e; for f in wubu_pretrain wubu wubuos $(CORE_TEST_BINS); do \
@@ -254,6 +254,14 @@ scaling-gate: test_kernels
 	WUBU_SCALING_GATE_TRIALS=$(WUBU_SCALING_GATE_TRIALS) \
 	WUBU_SCALING_GATE_MAX_LOAD=$(WUBU_SCALING_GATE_MAX_LOAD) \
 	./test_kernels --scaling-gate
+
+# D16/D18 kernel scaling + SIMD hot-path proof (Gate W): explicit invocation,
+# never part of the default test/san path. Thresholds live in the gate script
+# and in the regression runner's gate_w_* config keys.
+eval-kernel-scaling: test_kernels
+	@mkdir -p $(WUBU_GATE_DIR)
+	python3 scripts/wubu_kernel_scaling_gate.py --binary ./test_kernels \
+	  --json-out $(WUBU_GATE_DIR)/kernel_scaling_gate.json
 
 # Keep test artifacts between runs so incremental/cached modes are meaningful.
 .SECONDARY: $(TEST_OBJS) $(TEST_SAN_OBJS) $(TEST_UBSAN_OBJS) $(TEST_TSAN_OBJS) \

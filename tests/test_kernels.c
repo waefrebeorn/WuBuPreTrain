@@ -1820,9 +1820,257 @@ static uint32_t max_ulp_diff_vec(const float *a, const float *b, size_t n)
     return m;
 }
 
+/* =========================================================================
+ * Machine-readable benchmarks for the kernel scaling gate (D16 large-shape
+ * GEMM throughput + D18 hot-path SIMD RMSNorm/softmax). Each mode prints a
+ * single strict JSON object; every threshold lives in the gate script.
+ * ========================================================================= */
+
+static double bench_monotonic_s(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static int kernel_gemm_bench_mode(const char *shape, int iters)
+{
+    size_t M = 0u, N = 0u, K = 0u;
+    if (strcmp(shape, "1m") == 0) {
+        M = 256u; N = 1152u; K = 1024u;
+    } else if (strcmp(shape, "8m") == 0) {
+        M = 256u; N = 2048u; K = 4096u;
+    } else {
+        fprintf(stderr, "unknown gemm shape: %s\n", shape);
+        return 2;
+    }
+    if (iters < 1) iters = 1;
+
+    float *A = (float *)malloc(M * K * sizeof(float));
+    float *B = (float *)malloc(N * K * sizeof(float));
+    float *C = (float *)malloc(M * N * sizeof(float));
+    if (!A || !B || !C) {
+        free(A); free(B); free(C);
+        return 2;
+    }
+    Rng rng = {0x123456789abcdefULL};
+    fill_random(&rng, A, M * K, -1.0f, 1.0f);
+    fill_random(&rng, B, N * K, -1.0f, 1.0f);
+    if (wubu_kfast_gemm_f32(M, N, K, A, false, B, true, C, false) != 0) {
+        free(A); free(B); free(C);
+        return 2;
+    }
+
+    double max_rel = 0.0;
+    for (size_t s = 0u; s < 8u; s++) {
+        size_t i = (s * 7919u + 3u) % M;
+        size_t j = (s * 104729u + 11u) % N;
+        double ref = 0.0;
+        for (size_t k = 0; k < K; k++)
+            ref += (double)A[i * K + k] * (double)B[j * K + k];
+        double denom = fabs(ref) > 1e-30 ? fabs(ref) : 1e-30;
+        double rel = fabs((double)C[i * N + j] - ref) / denom;
+        if (rel > max_rel) max_rel = rel;
+    }
+
+    int finite = 1;
+    for (size_t i = 0; i < M * N; i++) {
+        if (!isfinite(C[i])) { finite = 0; break; }
+    }
+
+    struct timespec c0, c1;
+    double t0 = bench_monotonic_s();
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c0);
+    for (int it = 0; it < iters; it++)
+        (void)wubu_kfast_gemm_f32(M, N, K, A, false, B, true, C, false);
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c1);
+    double wall = bench_monotonic_s() - t0;
+    double cpu = (double)(c1.tv_sec - c0.tv_sec) + (double)(c1.tv_nsec - c0.tv_nsec) * 1e-9;
+    if (!(wall > 0.0) || !isfinite(wall)) wall = 1e-9;
+    if (!(cpu > 0.0) || !isfinite(cpu)) cpu = 1e-9;
+    double flops = 2.0 * (double)M * (double)N * (double)K * (double)iters;
+    double gflops = flops / cpu / 1e9;
+    double wall_gflops = flops / wall / 1e9;
+
+    double checksum = 0.0;
+    for (size_t i = 0; i < M * N; i += 997u) checksum += (double)C[i];
+
+    printf("KERNEL_GEMM_JSON {\"schema\":\"wubu_kernel_gemm_bench\",\"shape\":\"%s\","
+           "\"M\":%zu,\"N\":%zu,\"K\":%zu,\"weights\":%zu,\"iters\":%d,"
+           "\"elapsed_s\":%.12g,\"cpu_s\":%.12g,\"gflops\":%.12g,"
+           "\"wall_gflops\":%.12g,\"max_rel_err\":%.12g,"
+           "\"checksum\":%.17g,\"finite\":%s}\n",
+           shape, M, N, K, K * N, iters, wall, cpu, gflops,
+           wall_gflops, max_rel, checksum, finite ? "true" : "false");
+
+    free(A); free(B); free(C);
+    return (finite && isfinite(gflops) && isfinite(wall_gflops) && isfinite(max_rel)) ? 0 : 1;
+}
+
+static int kernel_simd_bench_mode(void)
+{
+    const size_t n = 1u << 16;
+    const float eps = 1e-5f;
+    const int reps = 10;
+    WuBuKernelIsa orig = wubu_kernel_forced_isa();
+    WuBuKernelCaps caps = wubu_kernel_detect_caps();
+    WuBuKernelIsa kernel_isa = WUBU_KERNEL_ISA_SCALAR;
+    if (caps.avx512f) kernel_isa = WUBU_KERNEL_ISA_AVX512F;
+    else if (caps.avx2 && caps.fma) kernel_isa = WUBU_KERNEL_ISA_AVX2;
+
+    Rng rng = {0x9e3779b97f4a7c15ULL};
+    float *x = (float *)calloc(n, sizeof(float));
+    float *w = (float *)calloc(n, sizeof(float));
+    float *out = (float *)calloc(n, sizeof(float));
+    float *ref_rms = (float *)calloc(n, sizeof(float));
+    float *ref_sm = (float *)calloc(n, sizeof(float));
+    if (!x || !w || !out || !ref_rms || !ref_sm) {
+        free(x); free(w); free(out); free(ref_rms); free(ref_sm);
+        return 2;
+    }
+    fill_random(&rng, x, n, -4.0f, 4.0f);
+    fill_random(&rng, w, n, 0.5f, 1.5f);
+
+    double sumsq = 0.0;
+    for (size_t i = 0; i < n; i++) sumsq += (double)x[i] * (double)x[i];
+    double inv_rms = 1.0 / sqrt(sumsq / (double)n + (double)eps);
+    for (size_t i = 0; i < n; i++)
+        ref_rms[i] = (float)((double)x[i] * inv_rms * (double)w[i]);
+
+    double mx = -1e300, sum = 0.0;
+    for (size_t i = 0; i < n; i++) if ((double)x[i] > mx) mx = (double)x[i];
+    for (size_t i = 0; i < n; i++) {
+        double e = exp((double)x[i] - mx);
+        ref_sm[i] = (float)e;
+        sum += e;
+    }
+    for (size_t i = 0; i < n; i++) ref_sm[i] = (float)((double)ref_sm[i] / sum);
+
+    double rms_scalar = 1e30, sm_scalar = 1e30;
+    wubu_kernel_set_forced_isa(WUBU_KERNEL_ISA_SCALAR);
+    for (int r = 0; r < reps; r++) {
+        double t0 = bench_monotonic_s();
+        wubu_krmsnorm_f32(x, w, out, n, eps);
+        double dt = bench_monotonic_s() - t0;
+        if (dt < rms_scalar) rms_scalar = dt;
+        g_bench_sink += (double)out[0];
+        t0 = bench_monotonic_s();
+        g_bench_sink += wubu_kfused_softmax_f32(x, out, n);
+        dt = bench_monotonic_s() - t0;
+        if (dt < sm_scalar) sm_scalar = dt;
+    }
+
+    double rms_kernel = 1e30, sm_kernel = 1e30;
+    wubu_kernel_set_forced_isa(kernel_isa);
+    for (int r = 0; r < reps; r++) {
+        double t0 = bench_monotonic_s();
+        wubu_krmsnorm_f32(x, w, out, n, eps);
+        double dt = bench_monotonic_s() - t0;
+        if (dt < rms_kernel) rms_kernel = dt;
+        g_bench_sink += (double)out[0];
+        t0 = bench_monotonic_s();
+        g_bench_sink += wubu_kfused_softmax_f32(x, out, n);
+        dt = bench_monotonic_s() - t0;
+        if (dt < sm_kernel) sm_kernel = dt;
+    }
+
+    int finite = 1;
+    wubu_krmsnorm_f32(x, w, out, n, eps);
+    double rms_rel = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        double denom = fabs((double)ref_rms[i]) > 1e-30 ? fabs((double)ref_rms[i]) : 1e-30;
+        double rel = fabs((double)out[i] - (double)ref_rms[i]) / denom;
+        if (rel > rms_rel) rms_rel = rel;
+        if (!isfinite(out[i])) finite = 0;
+    }
+    double lse = wubu_kfused_softmax_f32(x, out, n);
+    double sm_rel = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        double denom = fabs((double)ref_sm[i]) > 1e-30 ? fabs((double)ref_sm[i]) : 1e-30;
+        double rel = fabs((double)out[i] - (double)ref_sm[i]) / denom;
+        if (rel > sm_rel) sm_rel = rel;
+        if (!isfinite(out[i])) finite = 0;
+    }
+    if (!isfinite(lse)) finite = 0;
+
+    if (!(rms_scalar > 0.0) || !isfinite(rms_scalar)) rms_scalar = 1e-9;
+    if (!(sm_scalar > 0.0) || !isfinite(sm_scalar)) sm_scalar = 1e-9;
+    if (!(rms_kernel > 0.0) || !isfinite(rms_kernel)) rms_kernel = 1e-9;
+    if (!(sm_kernel > 0.0) || !isfinite(sm_kernel)) sm_kernel = 1e-9;
+
+    printf("KERNEL_SIMD_JSON {\"schema\":\"wubu_kernel_simd_bench\",\"isa\":\"%s\","
+           "\"n\":%zu,\"reps\":%d,"
+           "\"rmsnorm\":{\"scalar_us\":%.12g,\"kernel_us\":%.12g,"
+           "\"speedup\":%.12g,\"max_rel_err\":%.12g},"
+           "\"softmax\":{\"scalar_us\":%.12g,\"kernel_us\":%.12g,"
+           "\"speedup\":%.12g,\"max_rel_err\":%.12g},"
+           "\"finite\":%s}\n",
+           wubu_kernel_isa_name(kernel_isa), n, reps,
+           rms_scalar * 1e6, rms_kernel * 1e6, rms_scalar / rms_kernel, rms_rel,
+           sm_scalar * 1e6, sm_kernel * 1e6, sm_scalar / sm_kernel, sm_rel,
+           finite ? "true" : "false");
+
+    free(x); free(w); free(out); free(ref_rms); free(ref_sm);
+    wubu_kernel_set_forced_isa(orig);
+    return finite ? 0 : 1;
+}
+
+/* D18 hot-path probe: one steady-state model forward on the gate benchmark
+ * shape. The wired RMSNorm/softmax path (and any scalar-ISA kernel fallback)
+ * notes every scalar libm exp/log call; the gate fails if that count exceeds
+ * its configured budget. */
+static int kernel_hotpath_bench_mode(void)
+{
+    WuBuConfig cfg = wubu_preset(WUBU_SCALE_BASE);
+    cfg.n_layers = 1u;
+    cfg.d_model = 32u;
+    cfg.n_heads = 2u;
+    cfg.d_ff = 64u;
+    cfg.ctx_len = 8u;
+    cfg.lambda_conf = 0.0f;
+    cfg.n_loops = 1u;
+
+    WuBuModel m;
+    memset(&m, 0, sizeof(m));
+    if (wubu_init(&m, &cfg, 42u) != 0) return 2;
+
+    const size_t seq_len = 2u;
+    uint8_t tok[3];
+    for (size_t i = 0; i < sizeof(tok); i++)
+        tok[i] = (uint8_t)((i * 13u + 7u) % 61u + 'a');
+
+    (void)wubu_seq_forward_backward(&m, tok, seq_len, NULL, NULL);
+
+    wubu_kernel_scalar_transcendental_reset();
+    double loss = wubu_seq_forward_backward(&m, tok, seq_len, NULL, NULL);
+    uint64_t scalar_calls = wubu_kernel_scalar_transcendental_count();
+    int finite = isfinite(loss) ? 1 : 0;
+
+    printf("KERNEL_HOTPATH_JSON {\"schema\":\"wubu_kernel_hotpath_bench\","
+           "\"n_layers\":%u,\"d_model\":%u,\"n_heads\":%u,\"d_ff\":%u,"
+           "\"seq_len\":%zu,\"lambda_conf\":%.12g,"
+           "\"scalar_transcendental_calls\":%llu,"
+           "\"loss\":%.12g,\"finite\":%s}\n",
+           cfg.n_layers, cfg.d_model, cfg.n_heads, cfg.d_ff, seq_len,
+           (double)cfg.lambda_conf, (unsigned long long)scalar_calls,
+           loss, finite ? "true" : "false");
+
+    wubu_free(&m);
+    return finite ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
+    if (argc > 1 && strcmp(argv[1], "--gemm-bench") == 0) {
+        const char *shape = (argc > 2) ? argv[2] : "1m";
+        int iters = (argc > 3) ? atoi(argv[3]) : 8;
+        return kernel_gemm_bench_mode(shape, iters);
+    }
+    if (argc > 1 && strcmp(argv[1], "--simd-bench") == 0)
+        return kernel_simd_bench_mode();
+    if (argc > 1 && strcmp(argv[1], "--hotpath-bench") == 0)
+        return kernel_hotpath_bench_mode();
     if (argc > 1 && strcmp(argv[1], "--scaling-gate") == 0) {
         printf("=== WuBu D16 Scaling Gate (explicit invocation) ===\n");
         test_softmax_microbench();

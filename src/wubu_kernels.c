@@ -264,6 +264,25 @@ static _Atomic unsigned g_dispatch_gen = 1u;
 static _Atomic int g_selfcheck_state = 0; /* 0 pending, 1 running, 2 done */
 static _Atomic size_t g_selfcheck_failures = 0;
 
+/* D18 hot-path instrumentation: counts scalar libm exp/log calls made by the
+ * wired RMSNorm/softmax path and by any scalar-ISA kernel fallback. */
+static _Atomic uint64_t g_scalar_transcendental_calls = 0;
+
+void wubu_kernel_scalar_transcendental_reset(void)
+{
+    atomic_store_explicit(&g_scalar_transcendental_calls, 0u, memory_order_release);
+}
+
+void wubu_kernel_scalar_transcendental_note(void)
+{
+    atomic_fetch_add_explicit(&g_scalar_transcendental_calls, 1u, memory_order_relaxed);
+}
+
+uint64_t wubu_kernel_scalar_transcendental_count(void)
+{
+    return atomic_load_explicit(&g_scalar_transcendental_calls, memory_order_acquire);
+}
+
 static void k_maybe_run_self_check(void);
 size_t wubu_kernel_self_check_failures(void);
 
@@ -4928,6 +4947,7 @@ void wubu_kswiglu_f32(const float *gate, const float *up, float *out, size_t n)
     for (size_t i = 0; i < n; i++) {
         float g = gate[i];
         float silu = g / (1.0f + wubu_kfast_exp_f32(-g));
+        wubu_kernel_scalar_transcendental_note();
         out[i] = k_clamp_finite_f32(up[i] * silu);
     }
 }
@@ -4942,8 +4962,10 @@ void wubu_ksigmoid_f32(const float *x, float *out, size_t n)
     default: break;
     }
 #endif
-    for (size_t i = 0; i < n; i++)
+    for (size_t i = 0; i < n; i++) {
+        wubu_kernel_scalar_transcendental_note();
         out[i] = k_clamp_finite_f32(1.0f / (1.0f + wubu_kfast_exp_f32(-x[i])));
+    }
 }
 
 #if WUBU_KERNELS_X86
@@ -5207,6 +5229,7 @@ WUBU_NO_VEC static double k_exp_sum_scalar(const float *x, float *out, size_t n)
     double sum = 0.0;
     for (size_t i = 0; i < n; i++) {
         float e = (float)exp((double)x[i]);
+        wubu_kernel_scalar_transcendental_note();
         out[i] = e;
         sum += (double)e;
     }
@@ -5304,6 +5327,7 @@ WUBU_TARGET_AVX2 static double k_exp_sum_avx2(const float *x, float *out, size_t
     }
     for (; i < n; i++) {
         float e = (float)exp((double)x[i]);
+        wubu_kernel_scalar_transcendental_note();
         out[i] = e;
         sum += (double)e;
     }
@@ -5324,6 +5348,7 @@ WUBU_TARGET_AVX512 static double k_exp_sum_avx512(const float *x, float *out, si
     double sum = _mm512_reduce_add_pd(acc);
     for (; i < n; i++) {
         float e = (float)exp((double)x[i]);
+        wubu_kernel_scalar_transcendental_note();
         out[i] = e;
         sum += (double)e;
     }
@@ -5362,17 +5387,31 @@ double wubu_kexp_sum_f32(const float *x, float *out, size_t n)
     return k_exp_sum_scalar(x, out, n);
 }
 
+double wubu_kfused_exp_sum_f32(const float *x, float *out, size_t n,
+                               float *out_max)
+{
+    if (out_max) *out_max = 0.0f;
+    if (!x || !out || n == 0u) return 0.0;
+    float mx = k_max_f32(x, n);
+    if (out_max) *out_max = mx;
+    if (!isfinite(mx)) {
+        for (size_t i = 0; i < n; i++) out[i] = 0.0f;
+        return 0.0;
+    }
+    for (size_t i = 0; i < n; i++) out[i] = x[i] - mx;
+    return wubu_kexp_sum_f32(out, out, n);
+}
+
 double wubu_kfused_softmax_f32(const float *x, float *out, size_t n)
 {
     if (!x || !out || n == 0u) return 0.0;
-    float mx = k_max_f32(x, n);
+    float mx = 0.0f;
+    double sum = wubu_kfused_exp_sum_f32(x, out, n, &mx);
     if (!isfinite(mx)) {
         float inv = 1.0f / (float)n;
         for (size_t i = 0; i < n; i++) out[i] = inv;
         return 0.0;
     }
-    for (size_t i = 0; i < n; i++) out[i] = x[i] - mx;
-    double sum = wubu_kexp_sum_f32(out, out, n);
     if (!(sum > 0.0) || !isfinite(sum)) {
         float inv = 1.0f / (float)n;
         for (size_t i = 0; i < n; i++) out[i] = inv;
@@ -5380,6 +5419,7 @@ double wubu_kfused_softmax_f32(const float *x, float *out, size_t n)
     }
     float inv = (float)(1.0 / sum);
     for (size_t i = 0; i < n; i++) out[i] *= inv;
+    wubu_kernel_scalar_transcendental_note();
     return (double)mx + log(sum);
 }
 
