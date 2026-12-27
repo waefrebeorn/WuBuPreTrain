@@ -93,6 +93,7 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_kvfs_pager.c \
         src/wubu_rlvr.c \
         src/wubu_hyper_rl.c \
+        src/wubu_nemo_gym.c \
         src/wubu_aether_sync.c \
         src/wubu_kernels.c src/wubu_model.c \
         src/wubu_ball_ssm.c \
@@ -127,7 +128,7 @@ TEST_EXTRA_SRCS := src/wubu_ball_moe.c \
                    src/wubu_riemann_opt.c
 
 TEST_SUITES := aether_sync ball_moe ball_ssm ball_ttc bitball byte_patch curriculum dory_mother_seed \
-               fastgemm flex_infer flex_train hive_mesh hyper_rl kernels kvfs_pager math_plato_distill mla_canvas \
+               fastgemm flex_infer flex_train hive_mesh hyper_rl kernels kvfs_pager math_plato_distill mla_canvas nemo_gym \
                mtp_spec omni_bridge omni_reason omni_systems omni_unify omni_world physics_scale \
                plato_absorb riemann_opt rlvr_kvfs_tool standards_gate wizard_train wubu_gpu_backend \
                wubu_os wubu_os_agent wubu_pretrain fastpath

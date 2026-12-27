@@ -51,6 +51,7 @@ The strict regression harness (`STRICT_TIMELESS=1 ./scripts/wubu_regression_eval
 
 - **Wizard-Native Distillation (`Gate X`)** — [`docs/WIZARD_TRAIN.md`](docs/WIZARD_TRAIN.md): teacher shard synthesis, Poincaré absorption, hyperbolic distillation, numeric BPC/KL/ball gates, and byte-exact reload with preserved `created_unix` provenance (`src/wubu_wizard_train.c`, `wubu_wizard_train`).
 - **Hyperbolic GRPO / RLVR (`Gate AA`)** — [`docs/HYPER_RL.md`](docs/HYPER_RL.md): Riemannian geodesic reward shaping, weakest-link objective, and on-policy distillation (`src/wubu_hyper_rl.c`).
+- **Hyperbolic ProRL Gym / Auto-Experimenter / Agent Hardener (`Gate AN`)** — [`docs/NEMO_HYPERBOLIC_GYM.md`](docs/NEMO_HYPERBOLIC_GYM.md): held-out task gym, geodesic advantage shaping, sign-test-verified auto-experiments, and Devil's Advocacy hardener (`src/wubu_nemo_gym.c`).
 - **Fused BitBall GEMM & Flash-Hyperbolic Attention (`Gate AB`)** — [`docs/FASTGEMM_HYPERBOLIC.md`](docs/FASTGEMM_HYPERBOLIC.md): hardware-aware BitBall GEMM + hyperbolic attention microkernels (`src/wubu_fastgemm.c`).
 - **Bidirectional Parquet Autoscaling (`Gate AC`)** — [`docs/PARQUET_AUTOSCALE.md`](docs/PARQUET_AUTOSCALE.md): physics-bounded grow/shrink policy driven by live telemetry (`scripts/wubu_parquet_autoscale.py`).
 - **`wubuos` Persistent Agentic Filesystem KV-Cache & Tool Use (`Gate AD`)** — [`docs/WUBUOS.md`](docs/WUBUOS.md), [`docs/WUBUOS_AGENT.md`](docs/WUBUOS_AGENT.md): filesystem-backed KV paging and multi-turn agentic tool loop (`src/wubu_os_agent.c`, `wubuos`).
