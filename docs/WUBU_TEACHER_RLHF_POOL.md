@@ -169,3 +169,13 @@ config keys `gate_ar_*`:
 Gate `AR` fails closed unless every check passes, `secret_leaks == 0`, the
 planted leak fixture is detected, rotation periods are 3/6, backoff is strictly
 increasing, and `max_bn2 < gate_ar_max_bn2`.
+
+## Honest caveats
+
+- Gate `AR` is a Python/CPU-only offline regression that mocks the NVIDIA NIM
+  and OpenRouter HTTP transports; it does not prove live provider quality or
+  quota behavior.
+- The generated preference, embedding, and ecosystem-task artifacts are not yet
+  wired into `wubu_fast` training or `wubuos`; `--live` probing is optional and
+  outside the regression gate.
+- Gate `AR` has not yet received an independent red-team audit.

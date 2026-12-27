@@ -108,3 +108,13 @@ fixtures, and non-bit-exact rollback reports.
 
 All thresholds are overridable through the `WUBU_WIZARD_DISTILL_*` Makefile
 variables and the `gate_aj_*` regression configuration keys.
+
+## Honest caveats
+
+- Gate AJ runs on CPU with deterministic synthetic corpus and teacher-shard
+  fixtures; the reported BPC, agreement, and sniff metrics do not come from a
+  trained production checkpoint or real teacher downloads.
+- The module is compiled into the library and exercised by
+  `test_wizard_distill`, but `wubu_wizard_distill` is not yet wired into
+  `wubu_main.c` or the live `wubu_fast` training loop.
+- Gate AJ has not yet received an independent red-team audit.
