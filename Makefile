@@ -92,6 +92,7 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_kvfs.c \
         src/wubu_kvfs_pager.c \
         src/wubu_rlvr.c \
+        src/wubu_hyper_rl.c \
         src/wubu_kernels.c src/wubu_model.c \
         src/wubu_ball_ssm.c \
         src/wubu_riemann_opt.c \
@@ -121,7 +122,7 @@ TEST_EXTRA_SRCS := src/wubu_ball_moe.c \
                    src/wubu_gpu_backend.c
 
 TEST_SUITES := ball_moe ball_ssm ball_ttc bitball byte_patch curriculum dory_mother_seed \
-               flex_infer flex_train hive_mesh kernels kvfs_pager math_plato_distill mla_canvas \
+               flex_infer flex_train hive_mesh hyper_rl kernels kvfs_pager math_plato_distill mla_canvas \
                mtp_spec omni_bridge omni_reason omni_systems omni_unify omni_world physics_scale \
                plato_absorb riemann_opt rlvr_kvfs_tool standards_gate wubu_gpu_backend wubu_os \
                wubu_pretrain
@@ -162,7 +163,7 @@ SERIAL_BATCH   := $(filter $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(T
         san san-all san-strict ubsan tsan eval-regress sniff eval-wubuos demo bench data corpus clean \
         check-headers gate gate-config gate-report gate-manifest gate-replay gate-oracle \
         gate-fuzz gate-artifacts artifact-budget bench-scale scaling-gate make-parallel-runner \
-        eval-live-standards eval-kernel-scaling
+        eval-live-standards eval-kernel-scaling eval-hyper-rl
 
 all: wubu_pretrain wubu wubuos $(CORE_TEST_BINS)
 	@set -e; for f in wubu_pretrain wubu wubuos $(CORE_TEST_BINS); do \
@@ -259,6 +260,13 @@ eval-kernel-scaling: test_kernels
 	@mkdir -p $(WUBU_GATE_DIR)
 	python3 scripts/wubu_kernel_scaling_gate.py --binary ./test_kernels \
 	  --json-out $(WUBU_GATE_DIR)/kernel_scaling_gate.json
+
+# Gate AA: sub-1B reasoning distillation + Riemannian GRPO/RLVR reward shaping.
+# Thresholds live in the gate script and in the regression runner's gate_aa_* keys.
+eval-hyper-rl: test_hyper_rl
+	@mkdir -p $(WUBU_GATE_DIR)
+	python3 scripts/wubu_hyper_rl_gate.py --binary ./test_hyper_rl \
+	  --json-out $(WUBU_GATE_DIR)/hyper_rl_gate.json
 
 # Keep test artifacts between runs so incremental/cached modes are meaningful.
 .SECONDARY: $(TEST_OBJS) $(TEST_SAN_OBJS) $(TEST_UBSAN_OBJS) $(TEST_TSAN_OBJS) \
