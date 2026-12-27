@@ -2695,6 +2695,10 @@ assert doc.get("schema") == "wubu.nemo_speech_gate/1"
 for key in ("reconstruction_snr_db", "fd_rel_err", "max_bn2", "rtf"):
     assert math.isfinite(float(doc[key])), key
 assert float(doc["reconstruction_snr_db"]) >= min_snr
+assert float(doc["reconstruction_snr_db"]) < 80.0
+assert int(doc["codec_lossy"]) == 1
+assert int(doc["codec_bits"]) >= 2
+assert float(doc["codec_bitrate_kbps"]) > 0.0
 assert float(doc["fd_rel_err"]) < fd_tol
 assert float(doc["max_bn2"]) < bn2_max
 assert float(doc["rtf"]) < max_rtf

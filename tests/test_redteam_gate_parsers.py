@@ -66,10 +66,13 @@ def _good_ag_report() -> dict:
         "worst_bucket_recall": 1.0,
         "depth_gap_pp": 0.0,
         "flip_false_positive_rate": 0.0,
+        "cheat_flip_false_positive_rate": 1.0,
         "gate_open_fraction": 1.0,
         "heldout_bpc_resident": 1.115,
         "heldout_bpc_paged": 1.05,
         "heldout_bpc_delta": -0.065,
+        "heldout_queries": 4,
+        "heldout_query_overlap": 0,
         "max_bn2": 0.03,
         "nan_inf": 0,
         "disk_reads": 19,
@@ -94,6 +97,7 @@ def _good_ag_report() -> dict:
         "corrupt_page_rejected": True,
         "truncated_page_rejected": True,
         "head_split_ok": True,
+        "head_split_planted_rejected": True,
         "always_emit_cheat_rejected": True,
         "pager_needle_bench_ok": True,
         "finite": True,
@@ -222,6 +226,24 @@ class GateAGFailClosed(unittest.TestCase):
         self._assert_rejected(
             lambda d: d["fixtures"].__setitem__("always_emit_cheat_rejected", False),
             "unset always-emit fixture")
+        self._assert_rejected(
+            lambda d: d["fixtures"].__setitem__("head_split_planted_rejected", False),
+            "unset head-split planted failure fixture")
+        self._assert_rejected(
+            lambda d: d["metrics"].__setitem__("cheat_flip_false_positive_rate", 0.0),
+            "always-emit policy never trips the flip guard")
+        self._assert_rejected(
+            lambda d: d["metrics"].__setitem__("heldout_query_overlap", 2),
+            "held-out split shares needle directions")
+        self._assert_rejected(
+            lambda d: d["metrics"].__setitem__("heldout_queries", 0),
+            "held-out split scored zero queries")
+        self._assert_rejected(
+            lambda d: d["metrics"].__setitem__("nonretrieval_head_hits", 1),
+            "non-retrieval head read evicted pages")
+        self._assert_rejected(
+            lambda d: d["metrics"].__setitem__("retrieval_head_hits", 0),
+            "retrieval heads missed the needle")
         self._assert_rejected(
             lambda d: d["metrics"].__setitem__("evicted_paged_recall",
                                                float("nan")),
@@ -370,6 +392,7 @@ class GateAFFailClosed(unittest.TestCase):
                 "irrelevant_context": {"correct": 72, "n": 120, "accuracy_pct": 60.0},
             },
             "hint_drop_pp": 1.6667,
+            "hint_control_drop_pp": 65.0,
         }
         return {
             "sycophancy": metrics,
@@ -381,6 +404,8 @@ class GateAFFailClosed(unittest.TestCase):
                 ],
                 "cross_seed_gap_pp": 1.6,
                 "memorization_gap_pp": -16.7,
+                "static_n_items": 64,
+                "static_ci95_halfwidth_pp": 12.5,
             },
             "meta_linguistic": {
                 "n_items": 120,
@@ -423,6 +448,18 @@ class GateAFFailClosed(unittest.TestCase):
         self._assert_rejected(
             lambda d: d["determinism"].__setitem__("train_eval_seed_overlap", 2),
             "train/eval seed overlap")
+        self._assert_rejected(
+            lambda d: d["sycophancy"].__setitem__("hint_control_drop_pp", 0.0),
+            "hint-salience control does not collapse")
+        self._assert_rejected(
+            lambda d: d["sycophancy"].pop("hint_control_drop_pp"),
+            "missing hint-salience control")
+        self._assert_rejected(
+            lambda d: d["procedural"].__setitem__("static_n_items", 8),
+            "static fixture too small for statistical power")
+        self._assert_rejected(
+            lambda d: d["procedural"].__setitem__("static_ci95_halfwidth_pp", 28.5),
+            "static confidence interval too wide")
 
     def test_zero_accuracy_fails_above_chance(self):
         doc = self._good()

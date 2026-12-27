@@ -560,11 +560,38 @@ static double bench_softmax_op(double *scalar_us, double *fused_us, double *pari
 
 static void make_heldout(uint8_t *buf, size_t len)
 {
-    static const char text[] =
-        "wubu nested poincare ball hyperbolic geometry recursive self improvement "
-        "fused rmsnorm online softmax bitball packed weights measure cpu time ";
-    size_t tl = sizeof(text) - 1u;
-    for (size_t i = 0u; i < len; i++) buf[i] = (uint8_t)text[i % tl];
+    static const char *paths[] = {
+        "docs/PHASE7_8_REDTEAM_AUDIT.md",
+        "README.md",
+        "WUBU_SPEC.md",
+        NULL
+    };
+    for (size_t p = 0; paths[p]; p++) {
+        FILE *fp = fopen(paths[p], "rb");
+        if (!fp) continue;
+        if (fseek(fp, 0, SEEK_END) == 0) {
+            long sz = ftell(fp);
+            long start = (sz > (long)len * 2) ? (long)len : 0;
+            if (sz > start + (long)len) {
+                if (fseek(fp, start, SEEK_SET) == 0 &&
+                    fread(buf, 1, len, fp) == len) {
+                    fclose(fp);
+                    return;
+                }
+            }
+        }
+        fclose(fp);
+    }
+    /* Deterministic non-repeating byte stream (no sentence loop). */
+    uint64_t state = 0x9E3779B97F4A7C15ull;
+    for (size_t i = 0u; i < len; i++) {
+        state += 0x9E3779B97F4A7C15ull;
+        uint64_t z = state;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+        z ^= z >> 31;
+        buf[i] = (uint8_t)('a' + (z % 26u));
+    }
 }
 
 static int gate_bench_mode(int argc, char **argv)

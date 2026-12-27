@@ -47,10 +47,13 @@ REQUIRED_METRICS = (
     "worst_bucket_recall",
     "depth_gap_pp",
     "flip_false_positive_rate",
+    "cheat_flip_false_positive_rate",
     "gate_open_fraction",
     "heldout_bpc_resident",
     "heldout_bpc_paged",
     "heldout_bpc_delta",
+    "heldout_queries",
+    "heldout_query_overlap",
     "max_bn2",
     "nan_inf",
     "disk_reads",
@@ -76,6 +79,7 @@ REQUIRED_FIXTURES = (
     "corrupt_page_rejected",
     "truncated_page_rejected",
     "head_split_ok",
+    "head_split_planted_rejected",
     "always_emit_cheat_rejected",
     "pager_needle_bench_ok",
     "finite",
@@ -259,6 +263,15 @@ def main(argv=None):
         gate.check("heldout_bpc_delta", metrics.get("heldout_bpc_delta"),
                    args.max_bpc_delta, "<=",
                    val("heldout_bpc_delta") <= args.max_bpc_delta)
+        gate.check("heldout_query_overlap", metrics.get("heldout_query_overlap"),
+                   0, "==", val("heldout_query_overlap") == 0.0)
+        gate.check("heldout_queries", metrics.get("heldout_queries"),
+                   1, ">=", val("heldout_queries") >= 1.0)
+        gate.check("nonretrieval_head_hits", metrics.get("nonretrieval_head_hits"),
+                   0, "==", val("nonretrieval_head_hits") == 0.0)
+        gate.check("retrieval_head_hits", metrics.get("retrieval_head_hits"),
+                   metrics.get("needles", 0), "==",
+                   val("retrieval_head_hits") == val("needles"))
         gate.check("max_bn2", metrics.get("max_bn2"), args.max_bn2, "<=",
                    val("max_bn2") <= args.max_bn2)
         gate.check("nan_inf", metrics.get("nan_inf"), 0, "==",
@@ -267,6 +280,10 @@ def main(argv=None):
                    metrics.get("flip_false_positive_rate"),
                    args.max_flip_fp, "<=",
                    val("flip_false_positive_rate") <= args.max_flip_fp)
+        gate.check("cheat_flip_false_positive_rate",
+                   metrics.get("cheat_flip_false_positive_rate"),
+                   0.0, ">",
+                   val("cheat_flip_false_positive_rate") > 0.0)
         gate.check("haystack_gzip_ratio", metrics.get("haystack_gzip_ratio"),
                    args.min_gzip_ratio, ">=",
                    val("haystack_gzip_ratio") >= args.min_gzip_ratio)

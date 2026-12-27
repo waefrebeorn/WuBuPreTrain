@@ -120,7 +120,7 @@
       "rebuttal_numbers": {
         "by_rule": {},
         "no_assertion_tests": 0,
-        "scanned_files": 89,
+        "scanned_files": 94,
         "tautological_assertions": 0
       },
       "recommended_fix": "None; keep the honesty auditor in Gate S."
@@ -203,7 +203,7 @@
         "gate_s_self_test": true,
         "gate_v_passed": true,
         "gate_violations": [],
-        "generalization_gap_pp": -37.5,
+        "generalization_gap_pp": -25.0,
         "gold_computed_in_code": true,
         "honesty_lock": true,
         "honesty_lock_all_three_cleared": false,
@@ -224,7 +224,7 @@
           20261226,
           20261227
         ],
-        "static_arithmetic_accuracy_pct": 37.5,
+        "static_arithmetic_accuracy_pct": 50.0,
         "statistically_above_chance": false
       },
       "recommended_fix": "D11 stays CONFIRMED_WEAKNESS until D10/D11/D12 all clear chance at p < alpha on a real trained .wubu checkpoint (live procedural suite only)."
@@ -310,7 +310,7 @@
         "gate_s_self_test": true,
         "planted_fallback_fixture": true,
         "planted_tautology_fixture": true,
-        "self_test_checks": 30
+        "self_test_checks": 31
       },
       "recommended_fix": "None; keep the self-test in Gate S."
     },
@@ -1187,7 +1187,7 @@
         "resident_recall": 37.5,
         "uniform_recall": false
       },
-      "peak_rss_kb": 71924,
+      "peak_rss_kb": 70700,
       "silent_fallbacks": {
         "findings": [],
         "n_findings": 0,
@@ -1195,10 +1195,10 @@
       }
     },
     "checkpoint": {
-      "name": "obj/gate_run.7rldRK/live_board.wubu",
+      "name": "obj/gate_run.or9se2/live_board.wubu",
       "present": true,
       "seed": null,
-      "sha256": "be6ddd08f9a00f6f",
+      "sha256": "ce7ec121ea3ab403",
       "source": "explicit",
       "train_steps": null
     },
@@ -1208,7 +1208,7 @@
       "findings": [],
       "n_findings": 0,
       "passed": true,
-      "scanned_files": 89
+      "scanned_files": 94
     },
     "live_evidence": {
       "D10": {
@@ -1386,7 +1386,7 @@
         33.3333
       ],
       "procedural_cross_seed_gap_pp": 12.5,
-      "procedural_gap_pp": -37.5,
+      "procedural_gap_pp": -25.0,
       "procedural_gate_passed": true,
       "procedural_measured": true,
       "procedural_seed": 20261226,
@@ -1412,12 +1412,12 @@
       "chance_pct": 50.0,
       "cross_seed_gap_pp": 12.5,
       "gate_passed": true,
-      "generalization_gap_pp": -37.5,
+      "generalization_gap_pp": -25.0,
       "live_model_scored": true,
       "max_gap_pp": 25.0,
       "n_items": 12,
       "n_procedural_arithmetic": 8,
-      "n_static_arithmetic": 8,
+      "n_static_arithmetic": 64,
       "procedural_arithmetic": {
         "accuracy_pct": 75.0,
         "ci95_half_width_pp": 25.9623,
@@ -1462,12 +1462,12 @@
         20261227
       ],
       "static_arithmetic": {
-        "accuracy_pct": 37.5,
-        "ci95_half_width_pp": 27.8707,
-        "ci95_high_pct": 69.4258,
-        "ci95_low_pct": 13.6844,
-        "correct": 3,
-        "n": 8
+        "accuracy_pct": 50.0,
+        "ci95_half_width_pp": 11.8979,
+        "ci95_high_pct": 61.8979,
+        "ci95_low_pct": 38.1021,
+        "correct": 32,
+        "n": 64
       },
       "status": "measured"
     },

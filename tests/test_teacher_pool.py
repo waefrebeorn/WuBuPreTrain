@@ -230,20 +230,25 @@ def test_planted_leak_fixture():
 def test_round_robin():
     pool, _transport, _clock = _pool_with_handler(
         lambda *_: _response(_chat_payload("ok")))
+    nvidia_period = pool.key_count(POOL.PROVIDER_NVIDIA)
+    openrouter_period = pool.key_count(POOL.PROVIDER_OPENROUTER)
+    assert nvidia_period >= 1 and openrouter_period >= 1
     messages = [{"role": "user", "content": "ping"}]
     nvidia_labels = []
-    for _ in range(12):
+    for _ in range(nvidia_period * 4):
         result = pool.chat("nvidia", "model-a", messages)
         nvidia_labels.append(result.key_label)
-    assert nvidia_labels == ["nvidia[%d]" % ((i % 3) + 1) for i in range(12)]
+    assert nvidia_labels == ["nvidia[%d]" % ((i % nvidia_period) + 1)
+                             for i in range(nvidia_period * 4)]
     openrouter_labels = []
-    for _ in range(18):
+    for _ in range(openrouter_period * 3):
         result = pool.chat("openrouter", "model-b", messages)
         openrouter_labels.append(result.key_label)
-    assert openrouter_labels == ["openrouter[%d]" % ((i % 6) + 1) for i in range(18)]
+    assert openrouter_labels == ["openrouter[%d]" % ((i % openrouter_period) + 1)
+                                 for i in range(openrouter_period * 3)]
     METRICS["rotation_steps"] = len(nvidia_labels) + len(openrouter_labels)
-    METRICS["nvidia_rotation_period"] = 3
-    METRICS["openrouter_rotation_period"] = 6
+    METRICS["nvidia_rotation_period"] = nvidia_period
+    METRICS["openrouter_rotation_period"] = openrouter_period
 
 
 @check("deterministic_backoff_and_key_failover")

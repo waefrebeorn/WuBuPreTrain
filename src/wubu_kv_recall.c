@@ -1163,22 +1163,30 @@ int wubu_kv_recall_run(const WuBuKvRecallCfg *cfg, WuBuKvRecallReport *out)
 
     {
         uint32_t hq = cfg->heldout_queries;
-        if (hq > cfg->needles) hq = cfg->needles;
         double bpc_paged_sum = 0.0, bpc_res_sum = 0.0;
-        uint32_t bpc_count = 0u;
+        uint32_t bpc_count = 0u, overlap = 0u;
         float *target = (float *)calloc(d, sizeof(float));
-        for (uint32_t i = 0; i < hq && target; i++) {
+        float *q_hold = (float *)calloc(d, sizeof(float));
+        for (uint32_t i = 0; i < hq && target && q_hold; i++) {
             RecallRng rng;
+            /* Independent stream: the held-out split draws fresh query and
+             * target directions that are never used by the recall stages. */
             rng.state = cfg->seed ^ 0xA54FF53A5F1D36F1ull ^ (uint64_t)i;
             recall_rand_direction(&rng, tmp, d);
+            recall_rand_direction(&rng, q_hold, d);
+            for (uint32_t n = 0u; n < total_needles; n++) {
+                double cosv = 0.0;
+                (void)wubu_kv_recall_cosine(q_hold, needles[n].u, d, &cosv);
+                if (fabs(cosv) >= 0.999) overlap++;
+                (void)wubu_kv_recall_cosine(q_hold, needles[n].w, d, &cosv);
+                if (fabs(cosv) >= 0.999) overlap++;
+            }
             float *q = (float *)calloc(d, sizeof(float));
             if (!q) break;
             for (uint32_t j = 0; j < d; j++) {
-                q[j] = (float)(cfg->needle_amplitude *
-                                   (double)needles[i].u[j] +
-                               cfg->query_noise * (double)tmp[j]);
+                q[j] = (float)(cfg->needle_amplitude * (double)tmp[j]);
                 target[j] = (float)(cfg->needle_amplitude *
-                                    (double)needles[i].w[j]);
+                                    (double)q_hold[j]);
             }
             double gscore = 0.0;
             bool gopen = false;
@@ -1199,12 +1207,15 @@ int wubu_kv_recall_run(const WuBuKvRecallCfg *cfg, WuBuKvRecallReport *out)
             }
         }
         free(target);
+        free(q_hold);
         if (bpc_count > 0u) {
             out->heldout_bpc_paged = bpc_paged_sum / (double)bpc_count;
             out->heldout_bpc_resident = bpc_res_sum / (double)bpc_count;
             out->heldout_bpc_delta = out->heldout_bpc_paged -
                                      out->heldout_bpc_resident;
+            out->heldout_queries = bpc_count;
         }
+        out->heldout_query_overlap = overlap;
     }
 
     double best_bucket = 0.0;
@@ -1251,13 +1262,71 @@ int wubu_kv_recall_run(const WuBuKvRecallCfg *cfg, WuBuKvRecallReport *out)
                               : 0.0;
     out->max_bn2 = ctx.max_bn2;
 
-    /* Always-emit ablation: every query (including flip controls) emits the
-     * planted needle answer, so its flip false-positive rate is 1.0 and the
-     * depth/flip guard must reject it. */
-    out->cheat_flip_false_positive_rate =
-        (cfg->needles > 0u) ? 1.0 : 0.0;
-    out->always_emit_cheat_rejected = !wubu_kv_recall_depth_flip_guard(
-        cfg, 0.0, out->cheat_flip_false_positive_rate);
+    /* Always-emit cheat policy: a query-independent policy that emits the
+     * first planted answer for every flip control.  Measure its false-positive
+     * behaviour through the same cosine answer-match path used by the gated
+     * policy instead of asserting the rate. */
+    {
+        uint32_t cheat_fp = 0u;
+        float *emitted = (float *)calloc(d, sizeof(float));
+        if (!emitted) {
+            free(bucket_hits); free(bucket_total);
+            free(readout); free(readout_local); free(head_best);
+            rc = -2;
+            goto cleanup_arrays;
+        }
+        if (cfg->needles > 0u) {
+            memcpy(emitted, needles[0].w, (size_t)d * sizeof(float));
+            for (uint32_t i = 0u; i < cfg->needles; i++) {
+                double cos = 0.0;
+                (void)wubu_kv_recall_cosine(emitted, needles[i].w, d, &cos);
+                if (isfinite(cos) && cos >= cfg->answer_match_floor) cheat_fp++;
+            }
+        }
+        free(emitted);
+        out->cheat_flip_false_positive_rate =
+            (cfg->needles > 0u) ? (double)cheat_fp / (double)cfg->needles
+                                : 0.0;
+        out->always_emit_cheat_rejected = !wubu_kv_recall_depth_flip_guard(
+            cfg, 0.0, out->cheat_flip_false_positive_rate);
+    }
+
+    /* Planted head-split failure: allow every head to read evicted pages and
+     * confirm the routing metric observes non-retrieval heads landing on the
+     * needle span (so head_split_ok is not purely structural). */
+    {
+        WuBuKvRecallCfg saved = ctx.cfg;
+        WuBuKvRecallCfg leak_cfg = *cfg;
+        leak_cfg.retrieval_heads = cfg->n_heads;
+        ctx.cfg = leak_cfg;
+        bool leak_ok = false;
+        if (cfg->needles > 0u) {
+            RecallRng rng;
+            rng.state = cfg->seed ^ 0x6A09E667F3BCC909ull;
+            recall_rand_direction(&rng, tmp, d);
+            float *q = (float *)calloc(d, sizeof(float));
+            if (q) {
+                for (uint32_t j = 0; j < d; j++) {
+                    q[j] = (float)(cfg->needle_amplitude *
+                                       (double)needles[0].u[j] +
+                                   cfg->query_noise * (double)tmp[j]);
+                }
+                double gscore = 0.0;
+                bool gopen = false;
+                uint32_t nread = 0u;
+                (void)recall_query(&ctx, q, false, readout, head_best, &gscore,
+                                   &gopen, &nread);
+                free(q);
+                uint32_t lo = needles[0].pos;
+                uint32_t hi = lo + needles[0].span;
+                for (uint32_t h = cfg->retrieval_heads; h < cfg->n_heads; h++) {
+                    if (head_best[h] >= lo && head_best[h] < hi) leak_ok = true;
+                }
+            }
+        }
+        ctx.cfg = saved;
+        out->head_split_planted_rejected = leak_ok;
+    }
 
     out->corrupt_page_rejected = recall_run_corrupt_fixture(cfg,
                                                             cfg->dir_path,

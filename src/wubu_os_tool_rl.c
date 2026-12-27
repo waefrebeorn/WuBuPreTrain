@@ -1802,10 +1802,12 @@ int wubu_os_tool_rl_evaluate(WuBuOsToolRlEnv *env,
     out->schema_failures = env->schema_failures;
     out->max_bn2 = wubu_os_tool_rl_max_bn2(env);
 
-    /* calibration on the combined trained + control distribution */
+    /* Calibration is measured on the held-out trained-policy episodes only.
+     * The random control and the blended mixture are reported separately so a
+     * policy/control separation cannot inflate the calibration metrics. */
     bool has_pos = false;
     bool has_neg = false;
-    for (size_t i = 0u; i < total; i++) {
+    for (uint32_t i = 0u; i < n; i++) {
         if (labels[i]) has_pos = true;
         else has_neg = true;
     }
@@ -1814,8 +1816,12 @@ int wubu_os_tool_rl_evaluate(WuBuOsToolRlEnv *env,
         free(labels);
         return WUBU_OS_TOOL_RL_EDISAGREE;
     }
-    out->reward_auc = wubu_os_tool_rl_roc_auc(scores, labels, total);
-    out->reward_brier = wubu_os_tool_rl_brier(scores, labels, total);
+    out->reward_auc = wubu_os_tool_rl_roc_auc(scores, labels, n);
+    out->reward_brier = wubu_os_tool_rl_brier(scores, labels, n);
+    out->control_auc = wubu_os_tool_rl_roc_auc(scores + n, labels + n, n);
+    out->control_brier = wubu_os_tool_rl_brier(scores + n, labels + n, n);
+    out->blended_auc = wubu_os_tool_rl_roc_auc(scores, labels, total);
+    out->blended_brier = wubu_os_tool_rl_brier(scores, labels, total);
     free(scores);
     free(labels);
     return WUBU_OS_OK;

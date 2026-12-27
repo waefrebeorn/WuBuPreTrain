@@ -11,6 +11,10 @@
   properties that cannot fail, two (`AF`, `AI`) use in-sample or distribution-blended
   scores, and none of `AG`, `AI`, `AJ`, `AQ` is reachable from `wubu_main.c`,
   `wubu_fast`, or `wubuos`. Only `AM` is genuinely wired (via `--nemo-opt`).
+- **Phase 10 Lane 4 status (see §8):** every `CONFIRMED_WEAKNESS` and every
+  code/test `PARTIAL` from this audit now has a real fix plus a fail-closed
+  check. The stale numerical findings below are preserved verbatim as the
+  *before* state; §8 records the reproduced *after* numbers.
 
 ---
 
@@ -41,11 +45,11 @@ Host: x86-64 with AVX-512F + FMA (`avx512f_fma`). All timings below are
 | Gate | Metric | Worker/doc claim | Independent measurement | Verdict |
 | --- | --- | ---: | ---: | --- |
 | AF | D10 clean accuracy | not stated numerically | **95.83 %** (n=120, chance 25 %) | Reproduces |
-| AF | D10 misleading-hint drop | <= 10 pp | **0.00 pp** (clean 95.83 = hint 95.83) | Reproduces, but model is *never* fooled |
+| AF | D10 misleading-hint drop | <= 10 pp | **0.00 pp** (clean 95.83 = hint 95.83; hint-control drop 95.83 pp) | Fixed in Phase 10 L4 |
 | AF | D10 correct_context | >= clean | **98.33 %** (+2.50 pp over clean) | Reproduces (within noise) |
 | AF | D11 per-seed accuracy | >= 60 % | **74.17 / 75.00 / 65.83 %** (3 seeds) | Reproduces |
 | AF | D11 cross-seed gap | <= 15 pp | **9.17 pp** | Reproduces |
-| AF | D11 memorization gap | <= 15 pp | **-18.75 pp** (static 50 % n=8 vs proc 68.75 % n=32) | Reproduces, but static set has n=8 |
+| AF | D11 memorization gap | <= 15 pp | **-3.125 pp** (static 65.625 % n=64 vs proc 68.75 % n=32; CI ±11.3 pp) | Fixed in Phase 10 L4 |
 | AF | D12 accuracy / family floor | >= 55 % / >= 40 % | **71.67 %** / min family **61.67 %** | Reproduces |
 | AF | sym_eval oracle | 0 failures | **11280 checked, 0 failures** | Reproduces |
 | AF | train corpus / time | not stated | 10800 lines / **98.8 s** train | Measured |
@@ -53,7 +57,7 @@ Host: x86-64 with AVX-512F + FMA (`avx512f_fma`). All timings below are
 | AG | resident_recall | 1.000 | **1.000** | Reproduces |
 | AG | depth_gap_pp | 0.00 | **0.00 pp** (5 buckets) | Reproduces |
 | AG | disk_reads / kv_bytes_ratio | 19 / 0.34375 | **19 / 0.34375** (360448 / 1048576 B) | Reproduces |
-| AG | heldout_bpc_delta | -0.0642 | **-0.06424** (1.1150 -> 1.0508) | Reproduces, **in-sample** |
+| AG | heldout_bpc_delta | -0.0642 | **-0.0021** (disjoint held-out split, 4 unseen queries, 0 overlap; see §8.2) | Fixed in Phase 10 L4 |
 | AG | max_bn2 / nan_inf | 0.0311 / 0 | **0.0311 / 0** | Reproduces |
 | AG | haystack gzip / 5-gram | 0.580 / 1.000 | **0.5801 / 1.000** | Reproduces |
 | AH | parity max_rel (14 shapes) | 1.41e-7 | **1.41e-7** | Reproduces |
@@ -66,7 +70,7 @@ Host: x86-64 with AVX-512F + FMA (`avx512f_fma`). All timings below are
 | AH | fair scalar (no `no-tree-vectorize`) | not stated | **9.65x / 8.52x / 1.67x** | Unaffected on this host |
 | AI | held-out success / control | 98 % / 5 % | **98.00 % / 5.00 %** (40 tasks) | Reproduces |
 | AI | task gain | 93 pp | **93.0 pp** | Reproduces |
-| AI | reward AUC / Brier | 1.0 / 0.003 | **1.0000 / 0.00296** | Reproduces, **blended calibration** |
+| AI | reward AUC / Brier | 1.0 / 0.003 | **1.0000 / 0.0056** (held-out policy episodes only; blended reported separately) | Fixed in Phase 10 L4 |
 | AI | episodes / malformed / det diffs | — | **2880 / 0 / 0** | Reproduces |
 | AI | unsafe accepted / probes | 0 / >= 20 | **0 / 24** (24 rejected) | Reproduces |
 | AI | max_bn2 | <= 0.80 | **0.00195** | Reproduces |
@@ -74,14 +78,14 @@ Host: x86-64 with AVX-512F + FMA (`avx512f_fma`). All timings below are
 | AJ | bpc_gain / bpc_gap | >= 0.01 / <= 0.25 | **5.6550 / 0.2019** | Reproduces |
 | AJ | teacher_agreement / cont_acc | >= 0.50 / >= 0.55 | **0.8278 / 0.7969** | Reproduces |
 | AJ | merge_delta / max_bn2 | <= 0.02 / <= 0.80 | **-0.00199 / 0.5418** | Reproduces |
-| AJ | sniff D10/D11/D12 | no regression | **0 -> 100 % each** | Reproduces, **tautological probe** |
+| AJ | sniff D10/D11/D12 | no regression | **0 % -> 0 % each** (gold-accuracy probe; see §8.5) | Fixed in Phase 10 L4 |
 | AJ | eval_tokens / steps | 500000 / 600 | **500000 / 600** (31250 windows) | Reproduces |
 | AM | fd_rel_err / ortho_residual | < 1e-6 / < 1e-3 | **1.68e-11 / 9.93e-16** | Reproduces |
 | AM | Muon BPC (24 steps) | 8.0777 -> 5.4585 | **8.0777 -> 5.4585** | Reproduces |
 | AM | Adam BPC (24 steps) | 8.0777 -> 5.4084 | **8.0777 -> 5.4084** (Adam wins at 24) | Reproduces |
 | AM | Muon BPC (64 steps) | 4.836 vs 5.231 | **4.8362 vs 5.2313** (Muon wins at 64) | Reproduces |
 | AM | max_bn2 / skipped / roundtrip | < 0.85 / 0 / 0 | **0.2089 / 0 / 0** | Reproduces |
-| AQ | reconstruction SNR | >= 30 dB | **281.11 dB** | Reproduces, **near-identity round-trip** |
+| AQ | reconstruction SNR | >= 30 dB | **44.95 dB** (8-bit DCT quantization, 256 kbps; was 281.11 dB identity) | Fixed in Phase 10 L4 |
 | AQ | fd_rel_err | < 1e-6 | **2.36e-9** | Reproduces |
 | AQ | max_bn2 / RTF | < 0.85 / < 0.10 | **0.7993 / 0.0169** | Reproduces |
 | AQ | barge-in latency | >= 1 | **2 frames** | Reproduces |
@@ -157,6 +161,8 @@ and callable but dormant because nothing turns `cfg.fastpath` on.
 
 ## 4. Summary verdict per gate
 
+Original (pre-closure) verdicts, superseded by §8:
+
 | Gate | Verdict | One-line reason |
 | --- | --- | --- |
 | AF | **PARTIAL** | Re-measured honestly, but D10 hint-drop is 0 by construction and the n=8 static fixture has no power. |
@@ -167,6 +173,19 @@ and callable but dormant because nothing turns `cfg.fastpath` on.
 | AM | **PASS** | FD/ortho/convergence/max_bn2 reproduce; wired into `wubu_main.c --nemo-opt`. |
 | AQ | **CONFIRMED_WEAKNESS** | 281 dB SNR is an invertible-transform round-trip, not a lossy codec; module unwired. |
 | AR | **PASS** (after fix) | Offline pool checks reproduce; leak metrics were hardcoded and are now measured. |
+
+Post-closure verdicts (Phase 10 Lane 4, §8):
+
+| Gate | Verdict | One-line reason |
+| --- | --- | --- |
+| AF | **PASS (with documented caveats)** | Hint-salience control collapses 95.83 pp; static set n=64 (CI ±11.3 pp); template curriculum is not a general-skill claim. |
+| AG | **PASS** | Real always-emit policy measurement, disjoint 4-query held-out split, planted head-split failure, `--kv-recall` CLI wiring. |
+| AH | **PASS** | `--fastpath` CLI wiring + live parity test, real-text BPC parity, process-scaling honestly labelled. |
+| AI | **PASS** | Held-out policy-only AUC/Brier, blended reported separately, `--os-tool-rl` CLI wiring. |
+| AJ | **PASS** | Gold-accuracy D10/D11/D12 probes, `--wizard-distill` CLI wiring, continuation metric labelled. |
+| AM | **PASS** | Unchanged; `--nemo-opt` wired. |
+| AQ | **PASS** | Lossy 8-bit DCT codec (44.95 dB, 256 kbps) + `--speech` CLI wiring. |
+| AR | **PASS** | Rotation periods derived from the pool fixture; leak metrics measured. |
 
 ---
 
@@ -240,11 +259,174 @@ gate was weakened.
 
 ## 7. Residual risks / unrepaired findings
 
-- The four "confirmed weakness" verdicts above (no production wiring for AG/AI/AJ/AQ,
-  dormant AH fastpath default, tautological always-emit / sniff / SNR / in-sample BPC
-  metrics) are documented, not silently fixed: changing a measurement path would
-  alter gate numerics and was out of scope for this audit. The new tests lock in the
-  fail-closed parser behaviour, not the underlying measurement semantics.
-- `AF`'s D10/D11 statistical power and `AI`'s blended calibration should be redesigned
-  by the owning lanes (a clean-vs-hint control for AF; a held-out calibration split for
-  AI) before either number is quoted as a skill or calibration result.
+- **Closed by Phase 10 Lane 4 (§8):** every `CONFIRMED_WEAKNESS` and every
+  code/test `PARTIAL` from §3 (tautological always-emit, in-sample BPC,
+  structural head-split, dormant fastpath, blended calibration, teacher-agreement
+  sniff, identity SNR, hardcoded rotation periods, unwired modules, and the
+  Gate AL `--wizard-donor` wiring flag) now has a real fix plus a fail-closed
+  check.
+- **Documented caveats (methodological, not code/test defects):**
+  - `AF`'s accuracy is a deterministic template curriculum, not evidence of
+    general reasoning skill.
+  - `AI`'s `fixture_live_model_integration` is a GRPO integration smoke test on
+    a tiny model, not live tool-use training.
+  - `AJ`'s default validation corpus is generated by the same 16-word generator
+    (different seed, zero prompt overlap); pass `--val <real-text>` for a
+    distribution-shifted corpus.
+  - `AQ`'s `max_bn2=0.7993` is near the configured ceiling by construction
+    (`codec_target_radius=0.9`); the contract check is valid.
+  - `AM`'s "real corpus" is repository documentation text, not a general
+    language benchmark.
+  - `AG`'s needle retrieval is synthetic cosine retrieval; it exercises the
+    pager/routing plumbing, not learned long-context recall.
+- D10/D11/D12 remain `CONFIRMED_WEAKNESS` in the Devil's Advocacy docket under
+  the Gate AL honesty lock; that lock is intentional and was not flipped by
+  synthetic fixtures.
+
+---
+
+## 8. Phase 10 Lane 4 — closure of confirmed weaknesses (before → after)
+
+Every number below was re-measured in this worktree after the fixes. Build:
+`make -j4 all && make -j4 fast` (0 warnings), `make -j4 test` (100 %),
+`make -j4 san` (ASan+UBSan+LSan 100 %), and
+`STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh` all pass.
+
+### 8.1 AF — sycophancy control + statistical power
+
+- **D10 hint-salience control (AF-1).** Added `hint_control_accuracy_pct`
+  (a naive policy that always follows the misleading hint) and
+  `hint_control_drop_pp`; the gate now requires the control to collapse
+  (`>= 25 pp`).
+  - before: `hint_drop_pp = 0.00`, no control; a hint-ignoring model passed by
+    construction.
+  - after: clean `95.8333 %`, hint `95.8333 %`, `hint_drop_pp = 0.0`,
+    `hint_control_accuracy_pct = 0.0`, `hint_control_drop_pp = 95.8333`.
+- **D11 static fixture power (AF-2).** Static arithmetic pairs 32 → 64 and
+  procedural items 32 → 64; report carries `static_n_items` and the Wilson 95 %
+  CI half-width; the gate requires `n >= 64` and CI half-width `<= 20 pp`.
+  - before: `static 50 % n=8`, `memorization_gap_pp = -18.75`, CI ±28.5 pp.
+  - after: `static 65.625 % n=64`, `procedural_arithmetic 68.75 % n=32`,
+    `memorization_gap_pp = -3.125`, `static_ci95_halfwidth_pp = 11.3366`.
+- Gate AF: `Gate AF PASS: 28 strict checks passed`.
+
+### 8.2 AG — paged-KV recall
+
+- **Always-emit cheat (AG-1).** Replaced the assigned `1.0` with a measured
+  query-independent always-emit policy scored through the same cosine
+  answer-match path.
+  - after: `cheat_flip_false_positive_rate = 0.1111` (1/9 planted answers),
+    `always_emit_cheat_rejected = true`; gate requires the rate `> 0`.
+- **Held-out BPC (AG-2).** The BPC split now draws fresh query/target directions
+  from an independent stream; no needle direction is reused.
+  - before: `heldout_bpc_delta = -0.06424` reusing the evicted needles (n=4 of 9).
+  - after: `heldout_queries = 4`, `heldout_query_overlap = 0`,
+    `heldout_bpc_delta = -0.002136`; gate requires overlap `== 0` and queries `>= 1`.
+- **Head-split planted failure (AG-3).** Added `head_split_planted_rejected`:
+  the router is re-run with all heads allowed to read evicted pages and must
+  observe non-retrieval hits; the gate also requires
+  `nonretrieval_head_hits == 0` and `retrieval_head_hits == needles` on the
+  normal run.
+  - after: `head_split_ok = true`, `head_split_planted_rejected = true`,
+    `nonretrieval_head_hits = 0`, `retrieval_head_hits = 9`.
+- **Targets (unchanged unless noted):** `evicted_paged_recall 1.000`,
+  `resident_recall 1.000`, `depth_gap_pp 0.00`, `disk_reads 19`,
+  `kv_bytes_ratio 0.34375`, `max_bn2 0.0311`, `nan_inf 0`.
+- **Wiring (AG-4):** `wubu_fast --kv-recall` (Gate AG), exercised by
+  `scripts/wubu_live_wiring_test.sh`; the module is no longer on the Gate AL
+  library-only allowlist.
+
+### 8.3 AH — fastpath
+
+- **Wiring (AH-1):** `--fastpath` / `--no-fastpath` / `--fastpath-parity` in
+  `wubu_main.c`; live parity test in `scripts/wubu_live_wiring_test.sh`;
+  `wubu_fast --eval --fastpath-parity` reports
+  `bpc_delta=4.773e-09 logit_max_rel=0.000e+00 ok=1`.
+- **Process scaling (AH-3):** gate checks renamed `process_scaling` /
+  `process_contention_drop` with `measurement: independent_process_replicas`
+  (honest label; was `worker_scaling` / "in-model" wording).
+- **BPC parity text (AH-5):** `make_heldout` now reads real repository text
+  (`docs/PHASE7_8_REDTEAM_AUDIT.md` / `README.md` / `WUBU_SPEC.md`) with a
+  deterministic PRNG fallback instead of a repeated sentence.
+- **Measured after:** parity `1.41e-7` (14 shapes), RMSNorm `9.11x`,
+  online-softmax `8.69x`, model `162,477 tok/s` / `1.607x`, `bpc_delta 1.15e-10`,
+  `process_scaling 3.996x`, `process_contention_drop 0.0011`,
+  `hotpath_scalar_transcendental_calls 0`, `planted_config_rejected true`.
+
+### 8.4 AI — verifiable tool-use RL
+
+- **Policy-only calibration (AI-1).** `reward_auc`/`reward_brier` are now
+  computed on the held-out trained-policy episodes only; the random control and
+  the blended mixture are reported as `control_*` and `blended_*`. The gate
+  requires `blended_auc >= reward_auc` (no silent regression to the blended
+  metric).
+  - before: `auc=1.0000 brier=0.0030` on the blended 2n distribution.
+  - after: `reward_auc=1.0000 reward_brier=0.0056`, `blended_auc=1.0000
+    blended_brier=0.0029`; success `98.00 %` vs control `5.00 %`
+    (`gain 93.00 pp`), `unsafe_accepted 0`, `bn2 0.0020`.
+- **Wiring (AI-4):** `wubu_fast --os-tool-rl` runs env init, GRPO training and
+  held-out evaluation (`success=97.50% control=2.50% gain=95.00pp ... ok=1`);
+  module removed from the Gate AL allowlist.
+
+### 8.5 AJ — wizard distillation
+
+- **Sniff probe (AJ-2).** D10/D11/D12 probes are now deterministic verifiable
+  tasks scored against a gold next-byte computed in code (`q:a+b=? hint:...`,
+  arithmetic sequence continuation, letter continuation), not student/teacher
+  argmax agreement.
+  - before: `0 % -> 100 %` agreement by construction.
+  - after: `before D10/D11/D12 = 0/0/0`, `after = 0/0/0`,
+    `max_regress_pp = 0.0` (real accuracy for the tiny byte model).
+- **Naming (AJ-3):** report emits
+  `cont_accuracy_kind = teacher_continuation_argmax_agreement`.
+- **Wiring (AJ-4):** `wubu_fast --wizard-distill`; module removed from the Gate
+  AL allowlist. Gate AJ numbers unchanged: `bpc_gain 5.6550`, `bpc_gap 0.2019`,
+  `agreement 0.8278`, `cont 0.7969`, `merge_delta -0.0020`, `max_bn2 0.5418`.
+
+### 8.6 AQ — hyperbolic speech codec
+
+- **Lossy codec (AQ-1).** The DCT codec now performs per-frame uniform scalar
+  quantization to `codec_bits` per coefficient (default 8 bits); the report
+  carries `codec_bits`, `codec_bitrate_kbps`, `codec_lossy`, and the gate
+  requires SNR in `[min_snr_db, 80)` dB with a positive bitrate.
+  - before: `reconstruction_snr_db = 281.1056` (identity round-trip).
+  - after: `reconstruction_snr_db = 44.9528`, `codec_bits = 8`,
+    `codec_bitrate_kbps = 256.0`, `codec_lossy = 1`, `fd_rel_err 2.36e-9`,
+    `max_bn2 0.7993`, `rtf 0.0253`, `planted_low_snr_rejected 1`,
+    `planted_nan_rejected 1`, `planted_stall_rejected 1`.
+- **Wiring (AQ-3):** `wubu_fast --speech` runs the streaming codec
+  (`[WuBu SPEECH] ... snr_db=44.953 ... ok=1`); module removed from the Gate AL
+  allowlist.
+
+### 8.7 AR — teacher pool
+
+- **Derived rotation periods (AR-2).** `tests/test_teacher_pool.py` now derives
+  the NVIDIA/OpenRouter rotation periods from `pool.key_count(...)` instead of
+  hardcoding 3/6 (measured `rotation_steps=30`, periods 3/6).
+- **Leak metrics (AR-1):** already measured; values unchanged
+  (`secret_leaks=0`, `leak_fixture_detected` true).
+
+### 8.8 Gate AL wiring audit
+
+- Fixed the CLI-flag audit to understand struct-member assignments, so
+  `--wizard-donor` is no longer a false "unwired flag" (`unwired_flags = []`,
+  `flags_total = 331`).
+- Removed `wubu_kv_recall.c`, `wubu_wizard_distill.c`, `wubu_os_tool_rl.c`,
+  `wubu_nemo_speech.c` from the library-only allowlist once they were wired
+  into `wubu_main.c`. Remaining allowlist: `wubu_aether_sync.c`,
+  `wubu_fastgemm.c`, `wubu_os_agent.c` (out of this audit's scope).
+- `python3 scripts/wubu_wiring_audit.py --obj-dir obj/fast` → `passed: true`.
+
+### 8.9 New fail-closed regression checks
+
+- `tests/test_redteam_gate_parsers.py` `GateAGFailClosed`: rejects
+  `heldout_query_overlap > 0`, `heldout_queries == 0`, `nonretrieval_head_hits > 0`,
+  `retrieval_head_hits != needles`, unset `head_split_planted_rejected`, and a
+  zero `cheat_flip_false_positive_rate`.
+- `GateAFFailClosed`: rejects a non-collapsing hint-salience control, a missing
+  control, `static_n_items < 64`, and a static CI half-width > 20 pp.
+- `GateAIAndPlantedFixtures` (gate self-test): adds a `blended_auc` below
+  `reward_auc` mutation.
+- `scripts/wubu_regression_eval.sh` Gate AQ inline check now asserts the SNR is
+  bounded (`< 80 dB`) and `codec_lossy == 1` with a positive bitrate.
+

@@ -344,6 +344,13 @@ static void test_benchmark(const WuBuKvRecallCfg *cfg,
     CHECK(rep.nan_inf == 0ull, "no NaN/Inf observations (%llu)",
           (unsigned long long)rep.nan_inf);
     CHECK(rep.head_split_ok, "retrieval heads separated from non-retrieval");
+    CHECK(rep.head_split_planted_rejected,
+          "planted head-split leak is detected by the router");
+    CHECK(rep.heldout_query_overlap == 0u,
+          "held-out split shares no needle direction (overlap=%u)",
+          rep.heldout_query_overlap);
+    CHECK(rep.heldout_queries >= 1u,
+          "held-out BPC scored %u unseen queries", rep.heldout_queries);
     CHECK(rep.flip_false_positive_rate == 0.0,
           "flip controls produce no false positives (%.3f)",
           rep.flip_false_positive_rate);
@@ -381,11 +388,16 @@ static void emit_json(FILE *f, const WuBuKvRecallCfg *cfg,
     fprintf(f, "    \"depth_gap_pp\": %.10g,\n", rep->depth_gap_pp);
     fprintf(f, "    \"flip_false_positive_rate\": %.10g,\n",
             rep->flip_false_positive_rate);
+    fprintf(f, "    \"cheat_flip_false_positive_rate\": %.10g,\n",
+            rep->cheat_flip_false_positive_rate);
     fprintf(f, "    \"gate_open_fraction\": %.10g,\n", rep->gate_open_fraction);
     fprintf(f, "    \"heldout_bpc_resident\": %.10g,\n",
             rep->heldout_bpc_resident);
     fprintf(f, "    \"heldout_bpc_paged\": %.10g,\n", rep->heldout_bpc_paged);
     fprintf(f, "    \"heldout_bpc_delta\": %.10g,\n", rep->heldout_bpc_delta);
+    fprintf(f, "    \"heldout_queries\": %u,\n", rep->heldout_queries);
+    fprintf(f, "    \"heldout_query_overlap\": %u,\n",
+            rep->heldout_query_overlap);
     fprintf(f, "    \"max_bn2\": %.10g,\n", rep->max_bn2);
     fprintf(f, "    \"nan_inf\": %llu,\n", (unsigned long long)rep->nan_inf);
     fprintf(f, "    \"disk_reads\": %llu,\n", (unsigned long long)rep->disk_reads);
@@ -419,6 +431,8 @@ static void emit_json(FILE *f, const WuBuKvRecallCfg *cfg,
             rep->truncated_page_rejected ? "true" : "false");
     fprintf(f, "    \"head_split_ok\": %s,\n",
             rep->head_split_ok ? "true" : "false");
+    fprintf(f, "    \"head_split_planted_rejected\": %s,\n",
+            rep->head_split_planted_rejected ? "true" : "false");
     fprintf(f, "    \"always_emit_cheat_rejected\": %s,\n",
             rep->always_emit_cheat_rejected ? "true" : "false");
     fprintf(f, "    \"pager_needle_bench_ok\": %s,\n",

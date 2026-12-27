@@ -10,7 +10,9 @@ numeric threshold is missed:
   * held-out BPC delta <= max_bpc_delta
   * hot-path scalar exp/log calls == 0 (runtime counter probe)
   * forced-unsupported ISA rejection
-  * 1-vs-N worker throughput scaling with a bounded per-core contention drop
+  * 1-vs-N independent-process throughput scaling with a bounded per-process
+    contention drop (measured by spawning N processes, one replica each; this
+    is cross-process replication scaling, not in-model thread scaling)
   * any missing or non-finite metric fails the gate
 
 Every threshold is a CLI flag / environment value; nothing is hardcoded in
@@ -300,11 +302,14 @@ def measure_workers(gate, binary, workers, trials, iters,
     per_core = multi_best / float(workers)
     drop = (one_best - per_core) / one_best if one_best > 0.0 else 1.0
     if not _finite(scaling) or not _finite(drop):
-        gate.fail_harness("non-finite worker scaling metrics")
+        gate.fail_harness("non-finite process scaling metrics")
         return None
-    gate.check("worker_scaling", scaling, min_scaling, ">=", scaling >= min_scaling)
-    gate.check("worker_contention_drop", drop, max_drop, "<=", drop <= max_drop)
+    gate.check("process_scaling", scaling, min_scaling, ">=",
+               scaling >= min_scaling)
+    gate.check("process_contention_drop", drop, max_drop, "<=",
+               drop <= max_drop)
     return {
+        "measurement": "independent_process_replicas",
         "workers": workers,
         "one_worker_toks_per_sec": one_best,
         "multi_worker_aggregate_toks_per_sec": multi_best,

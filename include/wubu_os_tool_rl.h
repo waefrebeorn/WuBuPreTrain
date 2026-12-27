@@ -244,6 +244,10 @@ typedef struct {
     uint64_t trajectory_digest;
     double   reward_auc;
     double   reward_brier;
+    double   control_auc;
+    double   control_brier;
+    double   blended_auc;
+    double   blended_brier;
     double   max_bn2;
 } WuBuOsToolRlEvalReport;
 

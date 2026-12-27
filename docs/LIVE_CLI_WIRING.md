@@ -202,6 +202,26 @@ Honest caveats:
   invocation can exit non-zero even though the pipeline ran correctly.
 - Gate AJ has still not received an independent red-team audit.
 
+## 4. Tool-use RL (`--os-tool-rl`) and speech codec (`--speech`)
+
+Phase 10 Lane 4 also wired the remaining Phase 7/8 modules that failed the
+Gate AL main-loop reachability audit:
+
+```sh
+./wubu_fast --os-tool-rl --os-tool-rl-steps 20 --os-tool-rl-tasks 16 \
+    --os-tool-rl-episodes 32
+./wubu_fast --speech --speech-frames 32
+```
+
+- `--os-tool-rl` initialises the WuBuOS tool environment, runs the verifiable
+  multi-turn GRPO loop and prints the held-out success/control metrics
+  (`[WuBu OS-TOOL-RL] ... ok=1`).
+- `--speech` runs the streaming hyperbolic DCT codec (with the lossy scalar
+  quantization stage) over a deterministic tone and prints SNR/RTF
+  (`[WuBu SPEECH] ... ok=1`).
+
+Both modules were removed from the Gate AL library-only allowlist.
+
 ## Verification
 
 ```sh
