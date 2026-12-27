@@ -899,5 +899,14 @@ else
   fail "wall-clock BPC comparison runs failed"
 fi
 
+# 9. Live CLI wiring: fastpath parity, paged-KV recall, wizard distillation
+LIVE_WIRING_LOG="$WORK/live_wiring.log"
+if ./scripts/wubu_live_wiring_test.sh "$BIN" >"$LIVE_WIRING_LOG" 2>&1; then
+  pass "live CLI wiring (fastpath parity / kv-recall / wizard-distill)"
+else
+  cat "$LIVE_WIRING_LOG" >&2
+  fail "live CLI wiring"
+fi
+
 echo "=== WuBu CLI Integration Summary: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]

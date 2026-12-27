@@ -115,6 +115,7 @@ typedef struct {
     uint64_t seed;
     const char *save_path;
     const char *report_path;
+    const char *student_init_path; /* optional warm-start student checkpoint */
 } WuBuWizardDistillConfig;
 
 typedef struct {

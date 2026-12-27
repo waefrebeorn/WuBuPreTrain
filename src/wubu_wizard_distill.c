@@ -1312,7 +1312,20 @@ int wubu_wizard_distill_run(const WuBuWizardDistillConfig *cfg,
         goto cleanup;
     }
 
-    if (wubu_init(&student, &mcfg, cfg->seed) != 0) goto cleanup;
+    if (cfg->student_init_path && cfg->student_init_path[0]) {
+        if (wubu_load(&student, cfg->student_init_path) != 0) goto cleanup;
+        student_live = true;
+        if (student.cfg.n_layers != mcfg.n_layers ||
+            student.cfg.d_model != mcfg.d_model ||
+            student.cfg.n_heads != mcfg.n_heads ||
+            student.cfg.vocab_size != mcfg.vocab_size) {
+            goto cleanup;
+        }
+        /* Keep the teacher on the same architecture as the warm-start student. */
+        mcfg = student.cfg;
+    } else if (wubu_init(&student, &mcfg, cfg->seed) != 0) {
+        goto cleanup;
+    }
     student_live = true;
     double c = wizd_curvature(&student, cfg);
 

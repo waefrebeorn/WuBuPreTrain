@@ -65,6 +65,7 @@ The strict regression harness (`STRICT_TIMELESS=1 ./scripts/wubu_regression_eval
 - **Verifiable Skill-Generalization Curriculum (`Gate AF`)** — [`docs/SKILL_CURRICULUM.md`](docs/SKILL_CURRICULUM.md): deterministic D10 sycophancy/selective-trust, D11 procedural anti-memorization, and D12 meta-linguistic curricula driving `wubu_fast` train/eval-logprobs with symbolic reward verification (`scripts/wubu_skill_curriculum.py`, `scripts/wubu_skill_curriculum_gate.py`).
 - **NeMo Riemannian Muon / Automodel Sharding & Run Manifest (`Gate AM`)** — [`docs/NEMO_RIEMANN_OPT.md`](docs/NEMO_RIEMANN_OPT.md): configurable Riemannian Muon with Newton-Schulz polar orthogonalization, deterministic shell sharding, Run manifests, and `.wubu` optimizer warm-start, wired into `wubu_fast` via `--nemo-opt` (`src/wubu_nemo_opt.c`, `include/wubu_nemo_opt.h`).
 - **Wizard Teacher-Shard Distillation (`Gate AJ`)** — [`docs/WIZARD_DISTILL.md`](docs/WIZARD_DISTILL.md): merge-once geodesic teacher-shard grafting, on-policy logit distillation, blended geodesic/KL objective, bit-exact rollback, and held-out BPC/agreement/sniff gates (`src/wubu_wizard_distill.c`, `include/wubu_wizard_distill.h`, `test_wizard_distill`, `eval-wizard-distill`).
+- **Live CLI Wiring for Fastpath, KV Recall & Wizard Distillation** — [`docs/LIVE_CLI_WIRING.md`](docs/LIVE_CLI_WIRING.md): `wubu_fast` exposes `--fastpath` / `--no-fastpath` (+ `--fastpath-parity`), `--kv-recall`, and `--wizard-distill` with measured BPC/logit parity, per-token KV byte accounting, real-checkpoint warm-start distillation, and JSON reports (`scripts/wubu_live_wiring_test.sh`, `make wubu_fast_san`).
 - **NeMo Hyperbolic Speech & Full-Duplex Voice-Agent Ball (`Gate AQ`)** — [`docs/NEMO_HYPERBOLIC_SPEECH.md`](docs/NEMO_HYPERBOLIC_SPEECH.md): streaming hyperbolic log-mel acoustic front-end + Poincaré DCT speech codec, causal VAD and barge-in state machine, and acoustic-token-to-`wubuos` tool turns (`src/wubu_nemo_speech.c`, `include/wubu_nemo_speech.h`, `test_nemo_speech`).
 - **Multi-Key Teacher / Embedding RLHF Pool (`Gate AR`)** — [`docs/WUBU_TEACHER_RLHF_POOL.md`](docs/WUBU_TEACHER_RLHF_POOL.md): offline-deterministic bridge to NVIDIA NIM + OpenRouter teacher/embedding key pools with redaction, deterministic rotation/backoff, and preference-pair / Poincaré-embedding / ecosystem-task generation (`scripts/wubu_teacher_pool.py`, `tests/test_teacher_pool.py`, `eval-teacher-pool`).
 - **NeMo Geodesic Guardrails, Switchyard, Lens, Trace Compass & Evaluator (`Gate AP`)** — [`docs/NEMO_GUARD_SWITCH_EVAL.md`](docs/NEMO_GUARD_SWITCH_EVAL.md): programmable hyperbolic radial/angular/lexical guardrails, multi-shell pressure/latency router, live Lens manifest telemetry JSON, hyperbolic failure clustering, external JSONL Evaluator, and coverage-gap Eval-Author, wired into `wubu_fast` via `--guardrails` / `--lens-json` (`src/wubu_nemo_guard_eval.c`, `include/wubu_nemo_guard_eval.h`).
@@ -81,16 +82,16 @@ We do not paper over weak or unwired gates. Independent red-team audits ([`resea
 - **Gate AB (`wubu_fastgemm.c`)** is not wired into `wubu_main.c`; the fair scalar speedup is `1.34×` (below the gate's `1.5×` threshold), the reference attention score helper is shared with the fast path, and decoded-buffer traffic puts total weight-path traffic at `>= 0.59375×` fp32 rather than the packed-only `0.09375×` counter.
 - **Gate AC (`scripts/wubu_parquet_autoscale.py`)** uses deterministic seeded corpora for numeric comparisons, runs the live Parquet probe separately without feeding it into policy updates, derives event BPC deltas from training telemetry, and accepts a binary-free fixture report outside the regression wrapper.
 - **Gate AD (`wubu_os_agent.c`)** is not yet wired into `wubu_main.c`; its 1M-context recall check tests the KVFS pager bench / fresh tiny-model top-k page hit rather than end-to-end generated needle text from a trained checkpoint.
-- **Gate AH (`wubu_fastpath.c`)** is wired into `src/wubu_model.c` behind `WuBuConfig.fastpath` (default `0`, so existing checkpoints stay on the scalar path; there is no CLI switch yet). Its speedups are CPU-only, measured on this box's ISA (AVX-512F+FMA), and have not yet received an independent red-team audit.
+- **Gate AH (`wubu_fastpath.c`)** is wired into `src/wubu_model.c` behind `WuBuConfig.fastpath` (default `0`, so existing checkpoints stay on the scalar path) and into `wubu_fast` via `--fastpath` / `--no-fastpath`, with a live `--fastpath-parity` comparison against `--no-fastpath` on real text (measured `bpc_delta=4.773e-09`, `logit_max_rel=0.0` on a tiny 2-step checkpoint). Its speedups are CPU-only, measured on this box's ISA (AVX-512F+FMA), and have not yet received an independent red-team audit.
 - **Gate X and Gate AE** pass their deterministic numeric fixtures but have not yet received a separate independent Phase 6 red-team audit or a live cluster/pretraining validation run.
-- **Gate AG (`wubu_kv_recall.c`)** is not wired into `wubu_main.c` (KV paging stays disabled, so the existing inference path is unchanged); its recall/BPC numbers come from deterministic synthetic high-entropy haystack fixtures on CPU rather than a trained long-context checkpoint, and the module has not yet received an independent red-team audit.
+- **Gate AG (`wubu_kv_recall.c`)** is wired into `wubu_main.c` via `--kv-recall` (standalone or attached to `--load` / `--eval`), reporting per-token KV bytes (`full_bytes_per_token`, `paged_bytes_per_token`, `model_kv_bytes_per_token`) and an optional `wubu.kv_recall.cli/1` JSON report; measured live CLI run: recall `1.000 / 1.000`, `kv_bytes_ratio=0.3438`, `full_bytes_per_token=512`, `paged_bytes_per_token=176`. Its recall/BPC numbers still come from deterministic synthetic high-entropy haystack fixtures on CPU rather than a trained long-context checkpoint, and the module has not yet received an independent red-team audit.
 - **Gate AI (`wubu_os_tool_rl.c`)** is compiled into the library and tested by `test_wubu_os_tool_rl`, but is not yet wired into `wubu_main.c` or `wubuos`; the 98.0% held-out score comes from an internal planner policy on seeded synthetic tool tasks (held-out changes the task seed domain), not a live `wubu_fast` checkpoint; `wubu_os_tool_rl_live_grpo_integration` initializes a fresh tiny model (`d_model=32`, 1 layer) and defaults to 1 step; and Gate AI has not yet received an independent red-team audit.
 - **Gate AN (`wubu_nemo_gym.c`)** runs a deterministic seeded synthetic hyperbolic task gym; its held-out reward, auto-experiment p-values, and hardener confirmed-charge counts come from synthetic CPU fixtures rather than a live trained checkpoint, and Gate AN has not yet received an independent red-team audit.
 - **Gate AM (`wubu_nemo_opt.c`)** is wired into `src/wubu_main.c` via `--nemo-opt` in `wubu_fast`, but its head-to-head BPC evidence comes from a tiny 1-layer model over repository Markdown, an AdamW baseline beats Riemannian Muon at 24 steps, and Gate AM has not yet received an independent red-team audit.
 - **Gate AR (`scripts/wubu_teacher_pool.py`)** is a data-generation tool that depends on external teacher/embedding providers (NVIDIA NIM + OpenRouter) and runs its regression gate offline against mocked HTTP on CPU; it is not yet wired into the `wubu_fast` training loop, and Gate AR has not yet received an independent red-team audit.
 - **Gate AO (`wubu_nemo_data.c`)** is wired into `src/wubu_main.c` via `--nemo-curate` on the `wubu_fast --stream-stdin` path (curation spills the filtered stream to a temporary file for `wubu_train_stream`). Dedup/quality/PII/SDG/DP/UserSim numbers come from deterministic internal fixtures; real-corpus curation quality and an independent red-team audit are still pending.
 - **Gate AF (`scripts/wubu_skill_curriculum.py`)** is a standalone Python curriculum harness/gate that drives `wubu_fast` `--train` / `--eval-logprobs`; it is not yet wired into live `wubu_fast` training, and has not yet received an independent red-team audit.
-- **Gate AJ (`wubu_wizard_distill.c`)** is compiled into the library and tested by `test_wizard_distill`, but is not yet wired into `wubu_main.c` / live `wubu_fast` training — its teacher shards, corpus, and numeric metrics come from deterministic synthetic fixtures on CPU rather than a real checkpoint, and Gate AJ has not yet received an independent red-team audit.
+- **Gate AJ (`wubu_wizard_distill.c`)** is wired into `wubu_fast` via `--wizard-distill`, which warm-starts the student from `--load <ckpt.wubu>`, reads real `--train` / `--val` corpus files, consumes `--wizard-donor` shards or exports teacher shards, applies the same hard numeric gates, and writes a JSON report. Warm-start smoke runs on a tiny checkpoint confirm that the gates fail loudly when the teacher is under-trained (see [`docs/LIVE_CLI_WIRING.md`](docs/LIVE_CLI_WIRING.md)); Gate AJ has not yet received an independent red-team audit.
 - **Gate AQ (`wubu_nemo_speech.c`)** is compiled into the library and tested by `test_nemo_speech`, but is not yet wired into `wubu_main.c` / `wubu_fast` — its SNR and RTF numbers come from seeded synthetic signals on CPU, voice turns are not yet wired into live chat, and Gate AQ has not yet received an independent red-team audit.
 - **Gate AP (`wubu_nemo_guard_eval.c`)** is wired into `wubu_fast` via `--guardrails` / `--lens-json` only on the single-prompt inference path (not the REPL, streaming, or speculative MTP path); its Guardrails/Evaluator/Trace tests are deterministic unit fixtures, and its live probe uses a 1-step tiny checkpoint rather than the full base model. Gate AP has not yet received an independent red-team audit.
 - **Gate AL (anti-LARP adversary gate)** runs deterministic synthetic corpora and a tiny freshly trained checkpoint on CPU; its GPU-backend model step uses CPU reference kernels on GPU-less hosts, and the D10/D11/D12 honesty lock keeps all three at `CONFIRMED_WEAKNESS` until a real trained checkpoint clears chance on all three. Gate AL has not yet received an independent red-team audit.
@@ -109,13 +110,13 @@ Full methodology and tables in [`BENCHMARKS.md`](BENCHMARKS.md).
 - **Canonical TinyShakespeare (Karpathy `input.txt`, 1,115,394 bytes, 90/10 split, 4-core persistent hive, 12,609 exact params)**:
   - **WuBu `16 × B_c^4` Nested Poincaré SSM**: **`val_loss = 1.9920`**, **`val_BPC = 2.8739`**, **`val_PPL = 7.33`** at **441,483 tok/s** (3.48 s for 1.536M tokens on CPU)
   - Parameter-Matched Euclidean SSM: `val_loss = 1.9972`, `val_BPC = 2.8813`, `val_PPL = 7.37`
-- **Verification**: Strict portable C11 (`-std=c11 -O2 -Wall -Wextra -Werror`) + ASan/UBSan (`make san`: 0 leaks, 0 UB) + **46/46** regression gates in `STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh`.
-- **Verification**: Strict portable C11 (`-std=c11 -O2 -Wall -Wextra -Werror`) + ASan/UBSan (`make san`: 0 leaks, 0 UB) + **44/44** regression gates in `STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh`.
-- **Hot-Path Fusion (`Gate AH`, CPU-only, AVX-512F+FMA box, not yet red-team audited)**: fused RMSNorm **10.9×** and online softmax **8.5×** over the scalar reference (max relative error `1.4e-7` across 14 shapes), **0** scalar `exp`/`log` calls on the fused softmax hot path, full-model **162,821 tok/s** vs **102,409 tok/s** scalar (**1.59×**, BPC delta `3.3e-9`), and **3.99×** aggregate 4-worker scaling (per-core drop `0.19%`). One core of an AVX-512F+FMA CPU; results will differ on other ISAs.
+- **Verification**: Strict portable C11 (`-std=c11 -O2 -Wall -Wextra -Werror`) + ASan/UBSan (`make san`: 0 leaks, 0 UB) + **47/47** regression gates in `STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh`.
+- **Hot-Path Fusion (`Gate AH`, CPU-only, AVX-512F+FMA box)**: fused RMSNorm **10.9×** and online softmax **8.5×** over the scalar reference (max relative error `1.4e-7` across 14 shapes), **0** scalar `exp`/`log` calls on the fused softmax hot path, full-model **162,821 tok/s** vs **102,409 tok/s** scalar (**1.59×**, BPC delta `3.3e-9`), and **3.99×** aggregate 4-worker scaling (per-core drop `0.19%`). Live CLI parity via `--fastpath --fastpath-parity` on a tiny 2-step checkpoint over 135,200 bytes of real text: **8** windows, `bpc_delta=4.773e-09`, `logit_max_rel=0.0`, `ok=1`. One core of an AVX-512F+FMA CPU; results will differ on other ISAs.
 - **Gate AG — Two-Regime Paged-KV Evicted Recall (synthetic CPU fixtures: `needles = 9`, `probe_bytes = 1 MiB`, `page_tokens = 128`, `window_tokens = 256`, `topk_pages = 1`, `n_heads = 4`, `retrieval_heads = 3`)**:
   - `evicted_paged_recall = 1.000`, `resident_recall = 1.000`, `depth_gap_pp = 0.00`
   - `kv_bytes_ratio = 0.344` (19 pager page reads, 352 KiB read vs 1 MiB resident KV)
   - `bpc_delta = -0.0642` (held-out `1.0508` paged vs `1.1150` resident), `max_bn2 = 0.0311`, `nan_inf = 0`
+  - Live `wubu_fast --kv-recall --scale tiny --kv-recall-tokens 8192` (`d_model=64`, `n_layers=2`, `n_heads=8`): `evicted_paged_recall = 1.000`, `resident_recall = 1.000`, `disk_reads = 18`, `page_read_bytes = 1,441,792`, `full_kv_bytes = 4,194,304`, `kv_bytes_ratio = 0.3438`, `full_bytes_per_token = 512`, `paged_bytes_per_token = 176`, `model_kv_bytes_per_token = 512`, `ok = 1`
   - Caveats: synthetic fixtures only (not a trained checkpoint), CPU-only, and not yet red-team audited.
 - **Gate AI — `wubuos` Verifiable Tool-Use RL (synthetic seeded tool tasks, CPU-only, not yet red-team audited)**:
   - Held-out multi-turn success **`98.0%`** vs `5.0%` uniform control (**+93.0 pp**) after 300 GRPO steps on 40 held-out tasks; checklist AUC **`1.000`**, Brier **`0.003`**
@@ -147,6 +148,7 @@ Full methodology and tables in [`BENCHMARKS.md`](BENCHMARKS.md).
 | [`docs/PARQUET_AUTOSCALE.md`](docs/PARQUET_AUTOSCALE.md) | Physics-bounded bidirectional Parquet autoscaling and Gate AC |
 | [`docs/AETHER_SYNC_OMNI.md`](docs/AETHER_SYNC_OMNI.md) | Multi-pool AetherHub synchronization, Omni curation, and Gate AE |
 | [`docs/KV_RECALL.md`](docs/KV_RECALL.md) | Two-regime long-context paged-KV evicted recall, two-regime attention composition, and Gate AG |
+| [`docs/LIVE_CLI_WIRING.md`](docs/LIVE_CLI_WIRING.md) | Live `wubu_fast` CLI wiring for `--fastpath` parity, `--kv-recall`, and `--wizard-distill` |
 | [`docs/SKILL_CURRICULUM.md`](docs/SKILL_CURRICULUM.md) | Verifiable D10/D11/D12 skill-generalization curriculum harness and Gate AF |
 | [`docs/NEMO_RIEMANN_OPT.md`](docs/NEMO_RIEMANN_OPT.md) | NeMo Riemannian Muon / Newton-Schulz optimizer, Automodel sharding, run manifest, `.wubu` warm-start, and Gate AM |
 | [`docs/NEMO_HYPERBOLIC_SPEECH.md`](docs/NEMO_HYPERBOLIC_SPEECH.md) | NeMo hyperbolic speech/voice-agent ball: Poincaré acoustic codec, causal VAD + barge-in, `wubuos` tool turns, and Gate AQ |
@@ -176,5 +178,44 @@ make fast && make bench      # Native AVX2+FMA build + full standard benchmark s
 make sniff                   # Live Gate S sniff gates for D10/D11/D12 (newest checkpoint, else fresh short run)
 ./wubu_pretrain_fast --demo  # 3 Spaces x 3 Compute Tiers (Tiny 32KB / Mid / 4-Core Hive)
 ```
+
+### Live CLI switches (`wubu_fast`)
+
+Full details and measured numbers live in [`docs/LIVE_CLI_WIRING.md`](docs/LIVE_CLI_WIRING.md).
+
+```bash
+# Fastpath (Gate AH): wire WuBuConfig.fastpath and verify BPC/logit parity on real text
+./wubu_fast --eval ckpt.wubu --val text.txt --fastpath --fastpath-parity
+./wubu_fast --eval ckpt.wubu --val text.txt --no-fastpath
+#   flags: --fastpath, --no-fastpath, --fastpath-parity, --fastpath-parity-tol F
+#   also applies to --train / --resume / --load / --rlvr-grpo / --eval-needle-len
+
+# Paged-KV recall (Gate AG): standalone or attached to a live checkpoint
+./wubu_fast --kv-recall --scale tiny --kv-recall-tokens 8192 --kv-recall-json kv.json
+./wubu_fast --load ckpt.wubu --kv-recall --prompt "WuBu" --tokens 4 --fastpath
+#   flags: --kv-recall, --kv-recall-dir D, --kv-recall-json F, --kv-recall-tokens N,
+#          --kv-recall-bytes B, --kv-recall-needles N, --kv-recall-topk K,
+#          --kv-recall-page-tokens N, --kv-recall-window N, --kv-recall-heads N,
+#          --kv-recall-retrieval-heads N, --kv-recall-depth-buckets N,
+#          --kv-recall-resident-needles N, --kv-recall-needle-span N,
+#          --kv-recall-score-floor F, --kv-recall-seed S
+
+# Wizard distillation (Gate AJ): real checkpoint warm-start, real corpus, donor shards
+./wubu_fast --wizard-distill --load ckpt.wubu --train train.txt --val val.txt \
+    --save distilled.wubu --wizard-export-donors 2 --wizard-export-dir /tmp/donors \
+    --wizard-report report.json --wizard-steps 60 --wizard-teacher-steps 80
+#   flags: --wizard-distill, --wizard-donor <shard> (repeatable, max 8),
+#          --wizard-export-donors N, --wizard-export-dir D, --wizard-report F,
+#          --wizard-steps N, --wizard-teacher-steps N, --wizard-eval-tokens N,
+#          --wizard-probe-count N, --wizard-sniff-items N,
+#          --wizard-min-bpc-gain F, --wizard-max-bpc-gap F,
+#          --wizard-min-teacher-agreement F, --wizard-min-cont-accuracy F,
+#          --wizard-max-merge-bpc-delta F, --wizard-bn2-max F,
+#          --wizard-max-sniff-regress-pp F
+```
+
+Verification: `make -j4 all && make -j4 fast`, `./scripts/check_all_headers.sh --json`,
+`./scripts/wubu_live_wiring_test.sh ./wubu_fast`, and
+`WUBU_LIVE_SAN=1 ./scripts/wubu_live_wiring_test.sh ./wubu_fast` (ASan+UBSan+LSan CLI pass).
 
 Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, backup fork [`waefrebeorn/pixel-ref`](https://github.com/waefrebeorn/pixel-ref)).

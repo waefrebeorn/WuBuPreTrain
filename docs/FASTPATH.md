@@ -102,9 +102,11 @@ Numbers are hardware-specific and will differ on other ISAs.
 - The speedups are CPU-only and measured on this box's ISA (AVX-512F+FMA);
   other ISAs will report different numbers (or take the scalar path).
 - It is wired into `src/wubu_model.c` behind `WuBuConfig.fastpath` (default
-  `0`, so existing checkpoints stay on the exact scalar path); there is no CLI
-  switch yet and no trained-checkpoint end-to-end evaluation beyond the
-  full-model timing fixture in `test_fastpath`.
+  `0`, so existing checkpoints stay on the exact scalar path) and into the live
+  `wubu_fast` CLI through `--fastpath` / `--no-fastpath`. `--fastpath-parity`
+  runs a paired BPC/logit comparison against `--no-fastpath` on real text (see
+  [`docs/LIVE_CLI_WIRING.md`](LIVE_CLI_WIRING.md)); measured on a tiny 2-step
+  checkpoint: `bpc_delta=4.773e-09`, `logit_max_rel=0.0`, `ok=1`.
 - Gate AH has not yet received an independent red-team audit.
 - BitBall dispatch reuses the existing `wubu_bitball.c` packed kernels; the
   gate's model throughput measures the fused control path, not a new GEMM.

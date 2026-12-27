@@ -106,8 +106,12 @@ Thresholds live in `CONFIG_SPEC` (`gate_ag_*`) and are passed through
 
 Caveats: these numbers come from the deterministic synthetic haystack
 fixtures above (not a trained checkpoint), were measured CPU-only, and the
-module has not yet been red-team audited. `wubu_kv_recall` is not wired into
-`wubu_main.c`; with KV paging disabled the prior inference path is unchanged.
+module has not yet been red-team audited. `wubu_kv_recall` is now wired into
+the live CLI via `--kv-recall` (standalone or attached to `--load` / `--eval`),
+which reports recall plus real KV byte accounting per token and can emit a
+`wubu.kv_recall.cli/1` JSON report (see
+[`docs/LIVE_CLI_WIRING.md`](LIVE_CLI_WIRING.md)); the fixture haystack itself
+is still synthetic.
 
 ## Sources (live Keenable graph-hop)
 

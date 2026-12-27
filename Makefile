@@ -189,7 +189,7 @@ SERIAL_BATCH   := $(filter $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(T
 
 .PHONY: all fast wubu-model wubu-fast stream test test-all test-parallel test-cached \
         san san-all san-strict ubsan tsan eval-regress sniff eval-wubuos eval-wizard-train \
-        eval-wizard-distill \
+        eval-wizard-distill wubu_fast_san \
         demo bench data corpus clean \
         check-headers gate gate-config gate-report gate-manifest gate-replay gate-oracle \
         gate-fuzz gate-artifacts artifact-budget bench-scale scaling-gate make-parallel-runner \
@@ -253,6 +253,11 @@ wubu: $(OBJ_STD) obj/std/src/wubu_main.o
 
 wubu_fast: $(OBJ_FAST) obj/fast/src/wubu_main.o
 	$(CC) $(FASTFLG) $^ -o $@ $(LDFLAGS)
+
+# ASan+UBSan+LSan build of the live CLI for the wired fastpath / KV recall /
+# wizard-distill end-to-end checks (see scripts/wubu_live_wiring_test.sh).
+wubu_fast_san: $(OBJ_SAN) obj/san/src/wubu_main.o
+	$(CC) $(SANFLG) $^ -o $@ $(LDFLAGS)
 
 wubuos: $(OBJ_STD) obj/std/src/wubu_os_main.o
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
