@@ -282,6 +282,20 @@ float wubu_kmax_f32(const float *x, size_t n);
  * max-shifting x first for numerical stability. */
 double wubu_kexp_sum_f32(const float *x, float *out, size_t n);
 
+/* Fused SIMD max-shift + exp + reduction (W2500-2535): computes
+ * max_i x[i] (when out_max is non-NULL), writes out[i] = exp(x[i] - max) and
+ * returns sum_i exp(x[i] - max) in double precision. This is the exact
+ * fused softmax warm-up stage used by the model hot path. */
+double wubu_kfused_exp_sum_f32(const float *x, float *out, size_t n,
+                               float *out_max);
+
+/* Scalar transcendental instrumentation for the D18 hot-path gate. Every
+ * scalar libm exp/log executed on a wired hot path (or scalar ISA fallback)
+ * is counted; the model forward resets and reads this counter. */
+void     wubu_kernel_scalar_transcendental_reset(void);
+void     wubu_kernel_scalar_transcendental_note(void);
+uint64_t wubu_kernel_scalar_transcendental_count(void);
+
 /* Fused SIMD row softmax (W2500-2535): numerically-stable
  * out[i] = exp(x[i] - max_j x[j]) / sum_j exp(x[j] - max_j x[j]).
  * out may alias x. Returns log-sum-exp in double precision. */

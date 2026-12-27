@@ -156,3 +156,66 @@ double oracle:
 The gate asserts a measured speedup (`>= 1.5x`) for every supported SIMD ISA
 and `max_abs_diff < 1e-5` numeric parity against the scalar reference.
 
+
+## Gate W: large-shape GEMM scaling + hot-path SIMD (D16 / D18)
+
+`make eval-kernel-scaling` (and `Gate W` in the regression eval) drives
+`scripts/wubu_kernel_scaling_gate.py`, which measures the two remaining
+`NEEDS_STRONGER_GATE` charges and fails loudly on any threshold miss:
+
+- D16 — `wubu_kfast_gemm_f32` at ~1.2M and ~8M weight shapes, 1 worker vs 4
+  concurrent workers. Per-worker throughput uses
+  `CLOCK_THREAD_CPUTIME_ID`, so unrelated OS preemption on a shared box cannot
+  corrupt the scaling ratio, while shared cache/bandwidth contention still
+  shows up as a per-core drop. A deterministic sample is also compared against
+  a double-precision dot oracle and every 4-worker checksum must match the
+  1-worker result.
+- D18 — runtime-dispatched `wubu_krmsnorm_f32` / softmax kernels versus their
+  forced-scalar reference (speedup + max relative parity error), plus a
+  steady-state model forward whose wired RMSNorm/softmax scalar libm `exp`/`log`
+  calls are counted by the kernel instrumentation (any scalar-ISA fallback is
+  counted too).
+
+### Before / after (same 4-core AVX-512F host)
+
+| Metric | Before | After | Gate |
+|---|---:|---:|---:|
+| 1.2M GEMM 4-worker speedup (M=256,N=1152,K=1024) | no gate | **3.9x** (117.6 -> 459.2 GF/s) | `>= 1.5x` |
+| 8M GEMM 4-worker speedup (M=256,N=2048,K=4096) | no gate | **3.75x** (86.7 -> 325.0 GF/s) | `>= 2.0x` |
+| 4-worker per-core drop (1.2M / 8M) | no gate | **2.4% / 6.2%** | `<= 10%` |
+| RMSNorm SIMD speedup / max rel err | scalar `expf` loop | **5.2x** / **1.6e-7** | `>= 1.5x`, `<= 1e-5` |
+| Softmax SIMD speedup / max rel err | scalar `expf` loop | **4.5x** / **4.6e-7** | `>= 1.5x`, `<= 1e-5` |
+| Wired hot-path scalar exp/log calls (benchmark forward) | **261** (256 `expf` + 1 `exp` + 4 `log`) | **4** (4 `log`, 0 `expf`/`exp`) | `<= 5` |
+
+Hot-path (D18) wiring in `src/wubu_model.c` / `src/wubu_kernels.c`:
+
+- `wubu_softmax_ce_row_simd` now runs the fused SIMD `wubu_kfused_exp_sum_f32`
+  max-shift + exp + double reduction kernel (the warm-up stage of
+  `wubu_kfused_softmax_f32`) in place of the separate `wubu_kmax_f32` /
+  `wubu_kexp_sum_f32` passes. It keeps double-precision normalization so the
+  analytic softmax gradient stays bit-consistent with the finite-difference
+  probes; only the two per-row scalar `log`s remain.
+- `wubu_kfused_softmax_f32` is built on the same fused kernel; the RMSNorm
+  forward already calls `wubu_krmsnorm_f32_rrms` on every row.
+- The kernel instrumentation (`wubu_kernel_scalar_transcendental_*`) notes every
+  scalar libm exp/log executed on the wired path plus every scalar-ISA kernel
+  fallback (`k_exp_sum_scalar`, the `wubu_ksigmoid_f32` / `wubu_kswiglu_f32`
+  scalar loops), so a CPU or build that falls off the SIMD path fails the gate.
+- Benchmark shape for the hot-path probe: L=1, d=32, H=2, ff=64, seq=2,
+  `lambda_conf=0` (the conformal regularizer's per-head `log` is not part of
+  the wired RMSNorm/softmax path).
+
+Gate thresholds live in the regression runner's `gate_w_*` config keys (and in
+`--scale-ratio-1m/8m`, `--contention-max-drop`, `--simd-speedup-min`,
+`--parity-max-rel`, `--scalar-transcendental-max-calls` on the script):
+
+- fail if `speedup_4w(1.2M) < gate_w_scale_ratio_1m` (default 1.5) or
+  `speedup_4w(8M) < gate_w_scale_ratio_8m` (default 2.0);
+- fail if 4-worker per-core throughput drops more than
+  `gate_w_contention_max_drop` (default 0.10) versus 1-worker;
+- fail if RMSNorm or softmax speedup < `gate_w_simd_speedup_min` (default 1.5)
+  or max relative error > `gate_w_parity_max_rel` (default 1e-5);
+- fail if the wired hot path executes more than
+  `gate_w_scalar_transcendental_max_calls` (default 5) scalar `exp`/`log`
+  calls per forward on the benchmark shape;
+- fail on any NaN/Inf output or sanitizer finding.

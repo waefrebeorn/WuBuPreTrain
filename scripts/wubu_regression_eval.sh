@@ -90,6 +90,16 @@ CONFIG_SPEC = {
     "scaling_gate_steps":      {"default": 2,      "type": "int",   "min": 1,     "max": 1000},
     "scaling_gate_batch":      {"default": 4,      "type": "int",   "min": 1,     "max": 512},
     "scaling_gate_workers":    {"default": 4,      "type": "int",   "min": 1,     "max": 64},
+    "gate_w_scale_ratio_1m":   {"default": 1.5,    "type": "float", "min": 1.0,   "max": 64.0},
+    "gate_w_scale_ratio_8m":   {"default": 2.0,    "type": "float", "min": 1.0,   "max": 64.0},
+    "gate_w_contention_max_drop": {"default": 0.10, "type": "float", "min": 0.0,  "max": 1.0},
+    "gate_w_simd_speedup_min": {"default": 1.5,    "type": "float", "min": 1.0,   "max": 64.0},
+    "gate_w_parity_max_rel":   {"default": 1e-5,   "type": "float", "min": 0.0,   "max": 1.0},
+    "gate_w_scalar_transcendental_max_calls": {"default": 5, "type": "int", "min": 0, "max": 1000000},
+    "gate_w_trials":           {"default": 3,      "type": "int",   "min": 1,     "max": 64},
+    "gate_w_workers":          {"default": 4,      "type": "int",   "min": 1,     "max": 64},
+    "gate_w_iters_1m":         {"default": 12,     "type": "int",   "min": 1,     "max": 10000},
+    "gate_w_iters_8m":         {"default": 3,      "type": "int",   "min": 1,     "max": 10000},
     "min_test_suites":         {"default": 13,     "type": "int",   "min": 1,     "max": 1000},
     "min_sniff_checks":        {"default": 18,     "type": "int",   "min": 0,     "max": 10000},
     "min_board_checks":        {"default": 5,      "type": "int",   "min": 0,     "max": 10000},
@@ -485,6 +495,16 @@ def cmd_bootstrap(argv):
         "CFG_SCALING_GATE_STEPS": values["scaling_gate_steps"],
         "CFG_SCALING_GATE_BATCH": values["scaling_gate_batch"],
         "CFG_SCALING_GATE_WORKERS": values["scaling_gate_workers"],
+        "CFG_GATE_W_SCALE_RATIO_1M": values["gate_w_scale_ratio_1m"],
+        "CFG_GATE_W_SCALE_RATIO_8M": values["gate_w_scale_ratio_8m"],
+        "CFG_GATE_W_CONTENTION_MAX_DROP": values["gate_w_contention_max_drop"],
+        "CFG_GATE_W_SIMD_SPEEDUP_MIN": values["gate_w_simd_speedup_min"],
+        "CFG_GATE_W_PARITY_MAX_REL": values["gate_w_parity_max_rel"],
+        "CFG_GATE_W_SCALAR_TRANSCENDENTAL_MAX_CALLS": values["gate_w_scalar_transcendental_max_calls"],
+        "CFG_GATE_W_TRIALS": values["gate_w_trials"],
+        "CFG_GATE_W_WORKERS": values["gate_w_workers"],
+        "CFG_GATE_W_ITERS_1M": values["gate_w_iters_1m"],
+        "CFG_GATE_W_ITERS_8M": values["gate_w_iters_8m"],
         "CFG_MIN_TEST_SUITES": values["min_test_suites"],
         "CFG_MIN_SNIFF_CHECKS": values["min_sniff_checks"],
         "CFG_MIN_BOARD_CHECKS": values["min_board_checks"],
@@ -1025,6 +1045,12 @@ def cmd_self_test(argv):
                  "smoke_steps": 3, "smoke_batch": 2, "smoke_workers": 1,
                  "scaling_gate_min_speedup": 1.5, "scaling_gate_steps": 2,
                  "scaling_gate_batch": 2, "scaling_gate_workers": 2,
+                 "gate_w_scale_ratio_1m": 1.6, "gate_w_scale_ratio_8m": 2.2,
+                 "gate_w_contention_max_drop": 0.15, "gate_w_simd_speedup_min": 1.7,
+                 "gate_w_parity_max_rel": 2e-5,
+                 "gate_w_scalar_transcendental_max_calls": 4,
+                 "gate_w_trials": 2, "gate_w_workers": 3,
+                 "gate_w_iters_1m": 5, "gate_w_iters_8m": 2,
                  "min_test_suites": 2, "min_sniff_checks": 1, "min_board_checks": 1,
                  "min_docket_charges": 1, "lexicon_real_min": 0.7, "lexicon_gib_max": 0.6,
                  "lexicon_min_words": 100,
@@ -1474,6 +1500,55 @@ gate_D16() {
   else
     tail -n 30 "$log" >&2
     gate_fail D16 "Gate D16: 1.2M/8M scaling gate failed" E_SCALING
+  fi
+}
+
+gate_W() {
+  exec 8>"$TEST_GATE_LOCK"
+  flock 8
+  gate_begin W local
+  local log="${GATE_TMP}/kernel_scaling.log"
+  local out="${GATE_TMP}/kernel_scaling.json"
+  reset_test_scratch
+  make -j"$NPROC" test_kernels >"$log" 2>&1
+  local build_rc=$?
+  if [ "$build_rc" -ne 0 ]; then
+    tail -n 20 "$log" >&2
+    gate_fail W "Gate W: kernel benchmark binary build failed" E_BUILD
+    return
+  fi
+  python3 scripts/wubu_kernel_scaling_gate.py \
+    --binary ./test_kernels \
+    --json-out "$out" \
+    --trials "$CFG_GATE_W_TRIALS" \
+    --workers "$CFG_GATE_W_WORKERS" \
+    --iters-1m "$CFG_GATE_W_ITERS_1M" \
+    --iters-8m "$CFG_GATE_W_ITERS_8M" \
+    --scale-ratio-1m "$CFG_GATE_W_SCALE_RATIO_1M" \
+    --scale-ratio-8m "$CFG_GATE_W_SCALE_RATIO_8M" \
+    --contention-max-drop "$CFG_GATE_W_CONTENTION_MAX_DROP" \
+    --simd-speedup-min "$CFG_GATE_W_SIMD_SPEEDUP_MIN" \
+    --parity-max-rel "$CFG_GATE_W_PARITY_MAX_REL" \
+    --scalar-transcendental-max-calls "$CFG_GATE_W_SCALAR_TRANSCENDENTAL_MAX_CALLS" \
+    >>"$log" 2>&1
+  local rc=$?
+  if [ "$rc" -eq 0 ] && [ -s "$out" ] && python3 - "$out" <<'PYW'
+import json, sys
+gate = json.load(open(sys.argv[1]))
+assert gate.get("schema") == "wubu.kernel_scaling_gate/1"
+assert gate.get("passed") is True
+assert gate["gemm"]["1m"]["speedup"] >= gate["config"]["scale_ratio_1m"]
+assert gate["gemm"]["8m"]["speedup"] >= gate["config"]["scale_ratio_8m"]
+assert gate["simd"]["rmsnorm"]["max_rel_err"] <= gate["config"]["parity_max_rel"]
+assert gate["simd"]["softmax"]["max_rel_err"] <= gate["config"]["parity_max_rel"]
+assert gate["hotpath"]["scalar_transcendental_calls"] <= \
+    gate["config"]["scalar_transcendental_max_calls"]
+PYW
+  then
+    gate_pass "Gate W: D16 1.2M/8M GEMM 1-vs-${CFG_GATE_W_WORKERS}-worker scaling (>= ${CFG_GATE_W_SCALE_RATIO_1M}x/${CFG_GATE_W_SCALE_RATIO_8M}x, per-core drop <= ${CFG_GATE_W_CONTENTION_MAX_DROP}) + D18 SIMD RMSNorm/softmax speedup >= ${CFG_GATE_W_SIMD_SPEEDUP_MIN}x, parity <= ${CFG_GATE_W_PARITY_MAX_REL}, hot-path scalar exp/log <= ${CFG_GATE_W_SCALAR_TRANSCENDENTAL_MAX_CALLS}/forward" W
+  else
+    tail -n 40 "$log" >&2
+    gate_fail W "Gate W: kernel scaling / SIMD hot-path gate failed" E_KERNEL_SCALING
   fi
 }
 
@@ -2257,11 +2332,11 @@ gate_U() {
 declare -A GATE_DEPS=(
   [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [D16]="F2" [H]="" [M]=""
   [N]="D16" [N0]="" [O]="E" [P]="E F1" [Q]="E" [R]="E" [T]="N" [U]=""
-  [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O"
+  [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O" [W]="E"
 )
 
-GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U)
-SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S)
+GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U W)
+SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S W)
 
 deps_done() {
   local id="$1" dep

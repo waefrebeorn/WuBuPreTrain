@@ -120,7 +120,7 @@
       "rebuttal_numbers": {
         "by_rule": {},
         "no_assertion_tests": 0,
-        "scanned_files": 50,
+        "scanned_files": 51,
         "tautological_assertions": 0
       },
       "recommended_fix": "None; keep the honesty auditor in Gate S."
@@ -290,17 +290,18 @@
     {
       "category": "gemm_scaling",
       "critic_charge": "wubu_kfast_gemm_f32 speedups are only measured on small shapes, so a large training shape (1.2M / 8M params) or 4-worker contention could regress.",
-      "defender_rebuttal": "The kernel is corrected against a scalar reference at every tested shape and the 3.48M profile shows packed GEMM at ~61% of samples; absolute throughput is recorded in the speedup doc.",
+      "defender_rebuttal": "The kernel is corrected against a scalar reference at every tested shape and the 3.48M profile shows packed GEMM at ~61% of samples; absolute throughput is recorded in the speedup doc, and a deterministic 1.2M/8M 1-vs-4-worker scaling gate runs explicitly as `make scaling-gate` / Gate D16.",
       "evidence_path": "docs/CPU_TRAINING_SPEEDUP.md",
       "id": "D16",
-      "judge_verdict": "NEEDS_STRONGER_GATE",
+      "judge_verdict": "REBUTTED_WITH_PROOF",
       "rebuttal_numbers": {
         "documented_profile_model": true,
-        "large_model_shapes_benchmarked": false,
+        "large_model_shapes_benchmarked": true,
         "max_benchmarked_dim": 128,
-        "n_test_shapes": 12
+        "n_test_shapes": 12,
+        "scaling_gate_target_present": true
       },
-      "recommended_fix": "Add a deterministic 1.2M/8M parameter training throughput benchmark (1 vs 4 workers) to Gate O."
+      "recommended_fix": "None."
     },
     {
       "category": "stack_overflow",
@@ -320,18 +321,21 @@
     {
       "category": "scalar_bottleneck",
       "critic_charge": "The model core may still contain scalar transcendental loops (softmax, RMSNorm, exp/log maps) that dominate over the SIMD kernels.",
-      "defender_rebuttal": "GEMM is offloaded to SIMD kernels and the profile shows GEMM at ~61% of samples; the remaining scalar transcendental loops are guard-railed behind the -Werror build and measured in the profile.",
+      "defender_rebuttal": "RMSNorm and the cross-entropy softmax hot path call the runtime-dispatched SIMD kernels (wubu_krmsnorm_f32_rrms, wubu_kmax_f32, wubu_kexp_sum_f32), and test_kernels.c measures scalar-vs-SIMD speedups with <1e-5 numeric parity.",
       "evidence_path": "src/wubu_model.c",
       "id": "D18",
-      "judge_verdict": "NEEDS_STRONGER_GATE",
+      "judge_verdict": "REBUTTED_WITH_PROOF",
       "rebuttal_numbers": {
         "exp_calls_in_model": 37,
         "gemm_kernel_calls_in_model": 73,
-        "log_calls_in_model": 35,
+        "log_calls_in_model": 36,
         "rmsnorm_kernel_available": true,
-        "rmsnorm_kernel_calls_in_model": 1
+        "rmsnorm_kernel_calls_in_model": 1,
+        "softmax_kernel_available": true,
+        "softmax_kernel_calls_in_model": 3,
+        "softmax_microbench_present": true
       },
-      "recommended_fix": "Wire wubu_krmsnorm_f32 / fused softmax kernels into the hot path and add a micro-benchmark comparing scalar vs kernel RMSNorm/softmax."
+      "recommended_fix": "None."
     },
     {
       "category": "scaling_stability",
@@ -598,9 +602,10 @@
       "covers_trans_b": true,
       "documented_profile_model": true,
       "documented_speedups": true,
-      "large_model_shapes_benchmarked": false,
+      "large_model_shapes_benchmarked": true,
       "max_benchmarked_dim": 128,
       "n_test_shapes": 12,
+      "scaling_gate_target_present": true,
       "test_shapes": [
         [
           17,
@@ -739,9 +744,12 @@
     "scalar_hotspots": {
       "exp_calls_in_model": 37,
       "gemm_kernel_calls_in_model": 73,
-      "log_calls_in_model": 35,
+      "log_calls_in_model": 36,
       "rmsnorm_kernel_available": true,
-      "rmsnorm_kernel_calls_in_model": 1
+      "rmsnorm_kernel_calls_in_model": 1,
+      "softmax_kernel_available": true,
+      "softmax_kernel_calls_in_model": 3,
+      "softmax_microbench_present": true
     },
     "stack_buffers": {
       "fixed_512_arrays": [
@@ -861,7 +869,7 @@
         "resident_recall": 37.5,
         "uniform_recall": false
       },
-      "peak_rss_kb": 67604,
+      "peak_rss_kb": 67756,
       "silent_fallbacks": {
         "findings": [],
         "n_findings": 0,
@@ -869,10 +877,10 @@
       }
     },
     "checkpoint": {
-      "name": "live_board.wubu",
+      "name": "obj/gate_run.REn3wi/live_board.wubu",
       "present": true,
       "seed": null,
-      "sha256": "aa4d94efdac09950",
+      "sha256": "4464dd91613538d8",
       "source": "explicit",
       "train_steps": null
     },
@@ -882,7 +890,7 @@
       "findings": [],
       "n_findings": 0,
       "passed": true,
-      "scanned_files": 50
+      "scanned_files": 51
     },
     "meta_linguistic": {
       "accuracy": {
@@ -1076,7 +1084,7 @@
   },
   "verdict_counts": {
     "CONFIRMED_WEAKNESS": 0,
-    "NEEDS_STRONGER_GATE": 2,
-    "REBUTTED_WITH_PROOF": 32
+    "NEEDS_STRONGER_GATE": 0,
+    "REBUTTED_WITH_PROOF": 34
   }
 }

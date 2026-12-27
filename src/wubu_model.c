@@ -1326,32 +1326,33 @@ static double wubu_softmax_ce_row_simd(float *lt, const float *lm_b, size_t V,
     double cap_u[WUBU_MODEL_MAX_VOCAB];
     double sum_e = 1.0;
     double lse;
+    float mxf = 0.0f;
 
     if (softcap > 0.0) {
-        float mxf = -1e30f;
         for (size_t v = 0; v < V; v++) {
             double val = (double)lt[v] + (double)lm_b[v];
             double u = tanh(val / softcap);
             cap_u[v] = u;
-            float vf = (float)(softcap * u);
-            lt[v] = vf;
-            if (vf > mxf) mxf = vf;
+            lt[v] = (float)(softcap * u);
         }
-        for (size_t v = 0; v < V; v++) lt[v] -= mxf;
-        sum_e = wubu_kexp_sum_f32(lt, lt, V);
+        /* Fused max-shift + SIMD exp + double reduction, the warm-up stage of
+         * wubu_kfused_softmax_f32. Replaces the previous wubu_kmax_f32 +
+         * wubu_kexp_sum_f32 sequence with one pass over the row and keeps the
+         * double-precision normalization used by the analytic softmax grad. */
+        sum_e = wubu_kfused_exp_sum_f32(lt, lt, V, &mxf);
         lse = (double)mxf + log(sum_e > 1e-30 ? sum_e : 1e-30);
     } else {
         wubu_kaxpy_f32(1.0f, lm_b, lt, V);
-        float mxf = wubu_kmax_f32(lt, V);
-        for (size_t v = 0; v < V; v++) lt[v] -= mxf;
-        sum_e = wubu_kexp_sum_f32(lt, lt, V);
+        sum_e = wubu_kfused_exp_sum_f32(lt, lt, V, &mxf);
         lse = (double)mxf + log(sum_e > 1e-30 ? sum_e : 1e-30);
     }
+    wubu_kernel_scalar_transcendental_note();
 
     double loss = 0.0;
     if (zl > 0.0) loss += zl * lse * lse;
     double inv_s = 1.0 / sum_e;
     double pt = (double)lt[tgt] * inv_s;
+    wubu_kernel_scalar_transcendental_note();
     loss -= log(pt > 1e-30 ? pt : 1e-30);
 
     if (g_lm_b) {
