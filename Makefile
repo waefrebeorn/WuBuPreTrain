@@ -178,6 +178,7 @@ SERIAL_BATCH   := $(filter $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(T
         san san-all san-strict ubsan tsan eval-regress sniff eval-wubuos eval-wizard-train \
         eval-wizard-distill \
         demo bench data corpus clean \
+        showcase showcase-quick \
         check-headers gate gate-config gate-report gate-manifest gate-replay gate-oracle \
         gate-fuzz gate-artifacts artifact-budget bench-scale scaling-gate make-parallel-runner \
         eval-live-standards eval-kernel-scaling eval-hyper-rl eval-kv-recall eval-fastgemm eval-fastpath \
@@ -698,6 +699,12 @@ corpus:
 
 bench: wubu_pretrain_fast
 	./wubu_pretrain_fast --bench
+
+showcase:
+	./scripts/wubu_public_showcase.sh --full
+
+showcase-quick:
+	./scripts/wubu_public_showcase.sh --quick
 
 clean:
 	rm -rf obj src/*.o tests/*.o wubu_pretrain wubu_pretrain_fast wubu wubu_fast wubuos \

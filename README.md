@@ -27,6 +27,39 @@ STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh
 
 ---
 
+## Show-and-Tell: One Command, Live Numbers
+
+```bash
+./scripts/wubu_public_showcase.sh --quick
+```
+
+This builds `wubu_fast`, `wubuos_fast` and `test_kv_recall`, trains a matched
+Poincaré + Euclidean pair (`--scale tiny`, 107,842 params each) on real text,
+runs the live held-out BPC eval, measures exact KV bytes/token + recall, runs
+live `wubuos` tool turns, and writes a sealed `report.json` + `report.md`
+(protocol, full tables and seal verification: [`docs/PUBLIC_BENCHMARKS.md`](docs/PUBLIC_BENCHMARKS.md)).
+
+Reproduced on a 4-vCPU Intel Xeon (7.76 GiB RAM, gcc 14.2, CPU-only
+`--gpu-backend auto` → `cpu-fallback`, TinyShakespeare, seed 42):
+
+| Profile | Params | Held-out BPC Poincaré | Held-out BPC Euclidean | Δ (Euclid − Poincaré) | max_bn2 (Poincaré) |
+|---|---:|---:|---:|---:|---:|
+| `--quick` (120 steps) | 107,842 | 3.5295 | 3.5120 | −0.0175 | 0.523 |
+| `--full` (400 steps) | 107,842 | 2.9871 | 2.9803 | −0.0068 | 0.503 |
+
+Exact model KV footprint at `--scale tiny`: **1,024 B/token** (`2L × 2 ×
+d=64 × f32`). Two-regime evicted/resident recall: **1.000 / 1.000** at
+`kv_bytes_ratio = 0.344`. KVFS exact-needle recall: **1.000** (3/3 quick,
+4/4 full). `wubuos`: **4 accepted / 3 rejected** tool turns, smoke `ok=true`.
+
+*Honest caveat:* this is a tiny 107K-parameter model on short training slices;
+the two geometries are effectively tied on held-out BPC at this budget (the
+gap can flip at lower step counts). The KV recall numbers come from
+deterministic high-entropy probe fixtures, not a trained long-context
+checkpoint, and no GPU backend was validated on the measurement host.
+
+---
+
 **Plato's Key in Ground-Up C11**: one recursive interface — `y = T_up(F_local(T_down(x)))` — unifying four scales of nested data transformation across CPU registers, L1 cache tiles, nested non-Euclidean hyperbolic manifolds, and an elastic multi-core compute hive.
 
 Zero third-party dependencies. Strictly portable `-std=c11 -O2 -Wall -Wextra -Werror` (`-lm -lpthread`), plus an optional native `make fast` (`-O3 -march=native`) AVX2+FMA / AVX-512 fast path.
@@ -128,6 +161,7 @@ Full methodology and tables in [`BENCHMARKS.md`](BENCHMARKS.md).
 | [`WUBU_SPEC.md`](WUBU_SPEC.md) | Base model architecture, zero-download streaming, 2026 Beat-Qwen -> Beat-E4B scorecard |
 | [`MODEL_CARD.md`](MODEL_CARD.md) | Hugging Face model card and quickstart |
 | [`BENCHMARKS.md`](BENCHMARKS.md) | CPU microkernel, hyperbolic hierarchy, and TinyShakespeare benchmark protocols |
+| [`docs/PUBLIC_BENCHMARKS.md`](docs/PUBLIC_BENCHMARKS.md) | One-command public show-and-tell: compute-matched Poincaré vs Euclidean BPC, exact KV bytes/token + recall, live `wubuos` tool turns, sealed JSON + Markdown reports |
 | [`GAPS_FIXED.md`](GAPS_FIXED.md) | Mathematical audit trail and closed implementation gaps |
 | [`docs/DEVILS_ADVOCACY_REPORT.md`](docs/DEVILS_ADVOCACY_REPORT.md) | Automated Devil's Advocacy Board live docket & sniff-test results |
 | [`docs/QWEN_AND_FRONTIER_STANDARDS.md`](docs/QWEN_AND_FRONTIER_STANDARDS.md) | Frontier evaluation standards and Qwen baseline comparison |
@@ -166,6 +200,7 @@ make all && make test        # Strict portable C11 build + unit/gradient/benchma
 make san                     # AddressSanitizer + UndefinedBehaviorSanitizer
 make data                    # Fetch Karpathy's canonical tinyshakespeare.txt (gitignored)
 make fast && make bench      # Native AVX2+FMA build + full standard benchmark suite
+./scripts/wubu_public_showcase.sh --quick  # One-command public show-and-tell (builds, trains, evals, seals reports)
 make sniff                   # Live Gate S sniff gates for D10/D11/D12 (newest checkpoint, else fresh short run)
 ./wubu_pretrain_fast --demo  # 3 Spaces x 3 Compute Tiers (Tiny 32KB / Mid / 4-Core Hive)
 ```
