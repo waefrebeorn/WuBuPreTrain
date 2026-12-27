@@ -119,6 +119,14 @@ CONFIG_SPEC = {
     "gate_aa_max_overhead_pct": {"default": 15.0,  "type": "float", "min": 0.0,   "max": 100000.0},
     "gate_aa_min_tasks":       {"default": 24,     "type": "int",   "min": 1,     "max": 100000},
     "gate_aa_min_worst_mode_gain_pp": {"default": 2.0, "type": "float", "min": 0.0, "max": 100.0},
+    "gate_ab_isa_parity_max_err":     {"default": 1e-6, "type": "float", "min": 0.0,  "max": 1.0},
+    "gate_ab_min_gflops":             {"default": 4.0,  "type": "float", "min": 0.01, "max": 100000.0},
+    "gate_ab_min_speedup":            {"default": 1.5,  "type": "float", "min": 1.0,  "max": 1000.0},
+    "gate_ab_max_weight_byte_ratio":  {"default": 0.25, "type": "float", "min": 1e-6, "max": 4.0},
+    "gate_ab_attn_score_max_err":     {"default": 1e-5, "type": "float", "min": 0.0,  "max": 1.0},
+    "gate_ab_attn_bn2_max":           {"default": 0.999, "type": "float", "min": 1e-6, "max": 0.999999},
+    "gate_ab_min_shapes":             {"default": 6,    "type": "int",   "min": 1,    "max": 1000},
+    "gate_ab_require_all_isas":       {"default": 1,    "type": "int",   "min": 0,    "max": 1},
     "min_test_suites":         {"default": 13,     "type": "int",   "min": 1,     "max": 1000},
     "min_sniff_checks":        {"default": 18,     "type": "int",   "min": 0,     "max": 10000},
     "min_board_checks":        {"default": 5,      "type": "int",   "min": 0,     "max": 10000},
@@ -547,6 +555,14 @@ def cmd_bootstrap(argv):
         "CFG_GATE_AA_MAX_OVERHEAD_PCT": values["gate_aa_max_overhead_pct"],
         "CFG_GATE_AA_MIN_TASKS": values["gate_aa_min_tasks"],
         "CFG_GATE_AA_MIN_WORST_MODE_GAIN_PP": values["gate_aa_min_worst_mode_gain_pp"],
+        "CFG_GATE_AB_ISA_PARITY_MAX_ERR": values["gate_ab_isa_parity_max_err"],
+        "CFG_GATE_AB_MIN_GFLOPS": values["gate_ab_min_gflops"],
+        "CFG_GATE_AB_MIN_SPEEDUP": values["gate_ab_min_speedup"],
+        "CFG_GATE_AB_MAX_WEIGHT_BYTE_RATIO": values["gate_ab_max_weight_byte_ratio"],
+        "CFG_GATE_AB_ATTN_SCORE_MAX_ERR": values["gate_ab_attn_score_max_err"],
+        "CFG_GATE_AB_ATTN_BN2_MAX": values["gate_ab_attn_bn2_max"],
+        "CFG_GATE_AB_MIN_SHAPES": values["gate_ab_min_shapes"],
+        "CFG_GATE_AB_REQUIRE_ALL_ISAS": values["gate_ab_require_all_isas"],
         "CFG_MIN_TEST_SUITES": values["min_test_suites"],
         "CFG_MIN_SNIFF_CHECKS": values["min_sniff_checks"],
         "CFG_MIN_BOARD_CHECKS": values["min_board_checks"],
@@ -1117,6 +1133,12 @@ def cmd_self_test(argv):
                  "gate_aa_min_pass_gain_pp": 2.0, "gate_aa_bn2_max": 0.5,
                  "gate_aa_max_adv_std": 1.5, "gate_aa_max_overhead_pct": 10.0,
                  "gate_aa_min_tasks": 12, "gate_aa_min_worst_mode_gain_pp": 1.0,
+                 "gate_ab_isa_parity_max_err": 5e-6,
+                 "gate_ab_min_gflops": 2.0, "gate_ab_min_speedup": 1.2,
+                 "gate_ab_max_weight_byte_ratio": 0.2,
+                 "gate_ab_attn_score_max_err": 1e-5,
+                 "gate_ab_attn_bn2_max": 0.9,
+                 "gate_ab_min_shapes": 3, "gate_ab_require_all_isas": 0,
                  "min_test_suites": 2, "min_sniff_checks": 1, "min_board_checks": 1,
                  "min_docket_charges": 1, "lexicon_real_min": 0.7, "lexicon_gib_max": 0.6,
                  "lexicon_min_words": 100,
@@ -1678,6 +1700,57 @@ PYAA
   fi
 }
 
+gate_AB() {
+  exec 8>"$TEST_GATE_LOCK"
+  flock 8
+  gate_begin AB local
+  local log="${GATE_TMP}/fastgemm.log"
+  local out="${GATE_TMP}/fastgemm.json"
+  reset_test_scratch
+  make -j"$NPROC" test_fastgemm >"$log" 2>&1
+  local build_rc=$?
+  if [ "$build_rc" -ne 0 ]; then
+    tail -n 20 "$log" >&2
+    gate_fail AB "Gate AB: fastgemm test binary build failed" E_BUILD
+    return
+  fi
+  python3 scripts/wubu_fastgemm_gate.py \
+    --binary ./test_fastgemm \
+    --json-out "$out" \
+    --isa-parity-max-err "$CFG_GATE_AB_ISA_PARITY_MAX_ERR" \
+    --min-gflops "$CFG_GATE_AB_MIN_GFLOPS" \
+    --min-speedup "$CFG_GATE_AB_MIN_SPEEDUP" \
+    --max-weight-byte-ratio "$CFG_GATE_AB_MAX_WEIGHT_BYTE_RATIO" \
+    --attn-score-max-err "$CFG_GATE_AB_ATTN_SCORE_MAX_ERR" \
+    --attn-bn2-max "$CFG_GATE_AB_ATTN_BN2_MAX" \
+    --min-shapes "$CFG_GATE_AB_MIN_SHAPES" \
+    --require-all-isas "$CFG_GATE_AB_REQUIRE_ALL_ISAS" \
+    >>"$log" 2>&1
+  local rc=$?
+  if [ "$rc" -eq 0 ] && [ -s "$out" ] && python3 - "$out" <<'PYAB'
+import json, sys
+gate = json.load(open(sys.argv[1]))
+assert gate.get("schema") == "wubu.fastgemm_gate/1"
+assert gate.get("passed") is True
+m = gate["metrics"]
+assert m["isa_parity_max_err"] <= gate["config"]["isa_parity_max_err"]
+assert m["gflops"] >= gate["config"]["min_gflops"]
+assert m["speedup"] >= gate["config"]["min_speedup"]
+assert m["weight_byte_ratio"] <= gate["config"]["max_weight_byte_ratio"]
+assert m["attn_score_max_err"] <= gate["config"]["attn_score_max_err"]
+assert m["attn_bn2_max"] <= gate["config"]["attn_bn2_max"]
+assert m["attn_nonfinite"] == 0
+assert m["shapes_passed"] >= gate["config"]["min_shapes"]
+assert m["forced_unsupported_rejected"] == 1
+PYAB
+  then
+    gate_pass "Gate AB: fused BitBall GEMM ISA parity <= ${CFG_GATE_AB_ISA_PARITY_MAX_ERR}, >= ${CFG_GATE_AB_MIN_GFLOPS} GFLOPS and ${CFG_GATE_AB_MIN_SPEEDUP}x scalar, weight traffic <= ${CFG_GATE_AB_MAX_WEIGHT_BYTE_RATIO}x fp32, Flash-Hyperbolic score parity <= ${CFG_GATE_AB_ATTN_SCORE_MAX_ERR} (bn2 <= ${CFG_GATE_AB_ATTN_BN2_MAX}), ${CFG_GATE_AB_MIN_SHAPES}+ shapes" AB
+  else
+    tail -n 40 "$log" >&2
+    gate_fail AB "Gate AB: fused BitBall GEMM / Flash-Hyperbolic attention gate failed" E_FASTGEMM
+  fi
+}
+
 gate_E() {
   gate_begin E local
   if ! ensure_fast_build; then
@@ -1943,7 +2016,7 @@ gate_N() {
       base="$(basename "$src" .c)"
       case "$base" in main|wubu_main|wubu_os_main) continue ;; esac
       local opt_f="-O2"
-      case "$src" in *bitball*) opt_f="-O3 -march=native" ;; esac
+      case "$src" in *bitball*|*fastgemm*) opt_f="-O3 -march=native" ;; esac
       if ! gcc -std=c11 $opt_f -Wall -Wextra -Werror -Iinclude -D_POSIX_C_SOURCE=200809L \
            -c "$src" -o "$moddir/$base.o" >"$log" 2>&1; then
         echo "Gate N: module compile failed: $src" >&2
@@ -1977,7 +2050,7 @@ gate_N() {
         tname="$(basename "$tsrc" .c)"
         tbin="$tests_dir/$tname"
         opt_f="-O2"
-        case "$tsrc" in *bitball*) opt_f="-O3 -march=native" ;; esac
+        case "$tsrc" in *bitball*|*fastgemm*) opt_f="-O3 -march=native" ;; esac
         if ! gcc -std=c11 $opt_f -Wall -Wextra -Werror -Iinclude -D_POSIX_C_SOURCE=200809L \
              "$tsrc" "$moddir"/*.o -o "$tbin" -lm -lpthread >"$log" 2>&1; then
           echo "Gate N: test compile failed: $tsrc" >&2
@@ -2625,11 +2698,11 @@ PYEOF
 declare -A GATE_DEPS=(
   [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [D16]="F2" [H]="" [M]=""
   [N]="D16" [N0]="" [O]="E" [P]="E F1" [Q]="E" [R]="E" [T]="N" [U]=""
-  [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O" [V]="O" [W]="E" [Y]="E" [Z]="E" [AA]="E"
+  [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O" [V]="O" [W]="E" [Y]="E" [Z]="E" [AA]="E" [AB]="E"
 )
 
-GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W Y Z AA)
-SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W Y Z AA)
+GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W Y Z AA AB)
+SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W Y Z AA AB)
 
 deps_done() {
   local id="$1" dep
