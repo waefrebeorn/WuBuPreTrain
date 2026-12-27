@@ -170,7 +170,7 @@ SERIAL_BATCH   := $(filter $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(T
         check-headers gate gate-config gate-report gate-manifest gate-replay gate-oracle \
         gate-fuzz gate-artifacts artifact-budget bench-scale scaling-gate make-parallel-runner \
         eval-live-standards eval-kernel-scaling eval-hyper-rl eval-fastgemm eval-fastpath \
-        eval-wubuos-agent eval-aether-sync
+        eval-wubuos-agent eval-aether-sync eval-teacher-pool
 
 all: wubu_pretrain wubu wubuos wubu_wizard_train $(CORE_TEST_BINS)
 	@set -e; for f in wubu_pretrain wubu wubuos wubu_wizard_train $(CORE_TEST_BINS); do \
@@ -353,6 +353,28 @@ eval-aether-sync: test_aether_sync
 	  --max-sniff-regress-pp "$(WUBU_AETHER_SYNC_MAX_SNIFF_REGRESS_PP)" \
 	  --seed "$(WUBU_AETHER_SYNC_SEED)" \
 	  --json-out "$(WUBU_AETHER_SYNC_OUT_JSON)"
+
+# Gate AR: multi-key teacher/embedding RLHF pool (offline deterministic tests).
+WUBU_TEACHER_POOL_OUT_JSON    ?= $(WUBU_GATE_DIR)/teacher_pool_result.json
+WUBU_TEACHER_POOL_BN2_MAX     ?= 0.85
+WUBU_TEACHER_POOL_MIN_TASKS   ?= 12
+WUBU_TEACHER_POOL_MIN_PAIRS   ?= 4
+WUBU_TEACHER_POOL_MIN_ROTATION_STEPS ?= 12
+WUBU_TEACHER_POOL_BACKOFF_BASE_MS ?= 50
+WUBU_TEACHER_POOL_BACKOFF_MAX_MS  ?= 800
+WUBU_TEACHER_POOL_MAX_ATTEMPTS ?= 3
+
+eval-teacher-pool:
+	@mkdir -p $(WUBU_GATE_DIR)
+	python3 tests/test_teacher_pool.py \
+	  --json-out "$(WUBU_TEACHER_POOL_OUT_JSON)" \
+	  --bn2-max "$(WUBU_TEACHER_POOL_BN2_MAX)" \
+	  --min-tasks "$(WUBU_TEACHER_POOL_MIN_TASKS)" \
+	  --min-pairs "$(WUBU_TEACHER_POOL_MIN_PAIRS)" \
+	  --min-rotation-steps "$(WUBU_TEACHER_POOL_MIN_ROTATION_STEPS)" \
+	  --backoff-base-ms "$(WUBU_TEACHER_POOL_BACKOFF_BASE_MS)" \
+	  --backoff-max-ms "$(WUBU_TEACHER_POOL_BACKOFF_MAX_MS)" \
+	  --max-attempts "$(WUBU_TEACHER_POOL_MAX_ATTEMPTS)"
 
 # Keep test artifacts between runs so incremental/cached modes are meaningful.
 .SECONDARY: $(TEST_OBJS) $(TEST_SAN_OBJS) $(TEST_UBSAN_OBJS) $(TEST_TSAN_OBJS) \
