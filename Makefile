@@ -143,6 +143,7 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_os_fetched.c \
         src/wubu_os_versioned_memory.c \
         src/wubu_os_note_prov.c \
+        src/wubu_os_mediate.c \
         src/wubu_gpu_backend.c \
         src/wubu_fastpath.c \
         src/wubu_nemo_speech.c \
@@ -172,7 +173,7 @@ TEST_SUITES := aether_sync anti_larp ball_moe ball_ssm ball_ttc bitball byte_pat
                wizard_geodesic_blend wizard_train wubu_gpu_backend wubu_os wubu_os_agent wubu_os_fs_journal \
                wubu_os_resume wubu_os_tool_rl wubu_os_shell wubu_os_step_perm wubu_pretrain fastpath plumber_e2e \
                wubu_os_effect_outbox wubu_os_cap_delegate wubu_os_fetched wubu_os_taint_log \
-               wubu_os_versioned_memory wubu_os_note_prov wubu_os_restricted_view wubu_os_fd_table
+               wubu_os_versioned_memory wubu_os_note_prov wubu_os_restricted_view wubu_os_fd_table wubu_os_mediate
 TEST_BINS        := $(addprefix test_,$(TEST_SUITES))
 TEST_SAN_BINS    := $(addsuffix _san,$(TEST_BINS))
 TEST_UBSAN_BINS  := $(addsuffix _ubsan,$(TEST_BINS))
@@ -227,9 +228,9 @@ eval-wubuos-agent eval-aether-sync eval-wubuos-tool-rl eval-wubuos-note-prov eva
         tsan eval-regress sniff eval-wubuos eval-wizard-train eval-wizard-distill wubu_fast_san demo bench data \
         corpus clean showcase showcase-quick check-headers gate gate-config gate-report gate-manifest gate-replay \
         gate-oracle gate-fuzz gate-artifacts artifact-budget bench-scale scaling-gate make-parallel-runner \
-        eval-live-standards eval-kernel-scaling eval-hyper-rl eval-kv-recall eval-fastgemm eval-fastpath \
-        eval-wubuos-agent eval-aether-sync eval-wubuos-tool-rl eval-teacher-pool eval-wubuos-fd-table \
-        eval-anti-larp
+        eval-live-standards eval-kernel-scaling eval-hyper-rl eval-kv-recall eval-fastgemm eval-fastpath
+eval-wubuos-agent eval-aether-sync eval-wubuos-tool-rl eval-teacher-pool eval-wubuos-fd-table eval-anti-larp \
+        eval-wubuos-mediate
 
 all: wubu_pretrain wubu wubuos wubu_wizard_train wubu_os_view $(CORE_TEST_BINS)
 	@set -e; for f in wubu_pretrain wubu wubuos wubu_wizard_train wubu_os_view $(CORE_TEST_BINS); do \
@@ -628,6 +629,11 @@ eval-wubuos-restricted-view: test_wubu_os_restricted_view
 	  --max-outside-accepts $(WUBU_RV_MAX_OUTSIDE_ACCEPTS) \
 	  --min-escape-attempts $(WUBU_RV_MIN_ESCAPE_ATTEMPTS) \
 	  --json-out $(WUBU_GATE_DIR)/wubuos_restricted_view_gate.json
+# wubuos process-level effect mediation (one boundary for typed tools, shells
+# and child processes; fail-closed denials + deterministic decision log).
+eval-wubuos-mediate: test_wubu_os_mediate
+	python3 scripts/wubu_os_mediate_gate.py --binary ./test_wubu_os_mediate \
+	  --json-out $(WUBU_GATE_DIR)/wubuos_mediate_gate.json
 
 # Gate AR: multi-key teacher/embedding RLHF pool (offline deterministic tests).
 WUBU_TEACHER_POOL_OUT_JSON    ?= $(WUBU_GATE_DIR)/teacher_pool_result.json

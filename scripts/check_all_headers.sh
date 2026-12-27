@@ -113,6 +113,7 @@ MANIFEST = {
         "wubu_os_note_prov.h",
         "wubu_os_restricted_view.h",
         "wubu_os_fd_table.h",
+        "wubu_os_mediate.h",
         "wubu_os_tool_rl.h",
         "wubu_os_versioned_memory.h",
         "wubu_physics_scale.h",
