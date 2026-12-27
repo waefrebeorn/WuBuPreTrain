@@ -1222,3 +1222,92 @@ done:
     free(dw);
     return rc;
 }
+
+/* ==========================================================================
+ * Real WuBuModel forward/backward training step (main-loop dispatch path)
+ * ========================================================================== */
+
+static double gpu_model_adamw_step(WuBuModel *m, const double *grad,
+                                   double lr, double grad_clip)
+{
+    double gn2 = 0.0;
+    for (size_t i = 0u; i < m->n_params; i++) {
+        double g = isfinite(grad[i]) ? grad[i] : 0.0;
+        gn2 += g * g;
+    }
+    double gnorm = sqrt(gn2);
+    double scale = 1.0;
+    if (grad_clip > 0.0 && gnorm > grad_clip) scale = grad_clip / gnorm;
+
+    if (!m->opt_m) m->opt_m = (float *)calloc(m->n_params, sizeof(float));
+    if (!m->opt_v) m->opt_v = (float *)calloc(m->n_params, sizeof(float));
+    if (!m->opt_m || !m->opt_v) return gnorm;
+
+    m->step += 1u;
+    const double b1 = 0.9, b2 = 0.999, eps = 1e-8;
+    double bc1 = 1.0 - pow(b1, (double)m->step);
+    double bc2 = 1.0 - pow(b2, (double)m->step);
+    if (bc1 < 1e-30) bc1 = 1.0;
+    if (bc2 < 1e-30) bc2 = 1.0;
+    for (size_t i = 0u; i < m->n_params; i++) {
+        double g = (isfinite(grad[i]) ? grad[i] : 0.0) * scale;
+        double mv = b1 * (double)m->opt_m[i] + (1.0 - b1) * g;
+        double vv = b2 * (double)m->opt_v[i] + (1.0 - b2) * g * g;
+        m->opt_m[i] = (float)mv;
+        m->opt_v[i] = (float)vv;
+        double np = (double)m->params[i] - lr * (mv / bc1) / (sqrt(vv / bc2) + eps);
+        if (isfinite(np)) m->params[i] = (float)np;
+    }
+    return gnorm;
+}
+
+int wubu_gpu_model_train_step(WuBuModel *m, const uint8_t *tokens,
+                              size_t n_tokens, size_t seq_len,
+                              double lr, double grad_clip,
+                              WuBuGpuModelStepResult *out)
+{
+    if (!m || !tokens || !out) return -1;
+    memset(out, 0, sizeof(*out));
+    if (!isfinite(lr) || !(lr > 0.0)) return -1;
+    size_t T = (seq_len > 0u) ? seq_len : (size_t)m->cfg.ctx_len;
+    if (T < 2u) return -1;
+    if (n_tokens < T + 1u) return -1;
+    if (T > (size_t)m->cfg.ctx_len) T = (size_t)m->cfg.ctx_len;
+    if (T < 2u) return -1;
+
+    double *grad = (double *)calloc(m->n_params, sizeof(double));
+    if (!grad) return -1;
+
+    double bn2 = 0.0;
+    double loss_before = wubu_seq_forward_backward(m, tokens, T, grad, &bn2);
+    int rc = -1;
+    if (!isfinite(loss_before) || !isfinite(bn2)) goto done;
+    double max_bn2 = bn2;
+    double gnorm = gpu_model_adamw_step(m, grad, lr, grad_clip);
+    if (!isfinite(gnorm)) goto done;
+
+    int finite = 1;
+    for (size_t i = 0u; i < m->n_params; i++) {
+        if (!isfinite(m->params[i])) { finite = 0; break; }
+    }
+    if (!finite) goto done;
+
+    memset(grad, 0, m->n_params * sizeof(double));
+    double bn2_after = 0.0;
+    double loss_after = wubu_seq_forward_backward(m, tokens, T, grad, &bn2_after);
+    if (!isfinite(loss_after) || !isfinite(bn2_after)) goto done;
+    if (bn2_after > max_bn2) max_bn2 = bn2_after;
+
+    out->seq_len = T;
+    out->loss_before = loss_before;
+    out->loss_after = loss_after;
+    out->grad_norm = gnorm;
+    out->max_bn2 = max_bn2;
+    out->finite = true;
+    out->decreased = (loss_after < loss_before);
+    rc = 0;
+
+done:
+    free(grad);
+    return rc;
+}

@@ -2178,6 +2178,71 @@ def _redteam_self_test_ok(repo_root) -> bool:
 # Docket assembly
 # ---------------------------------------------------------------------------
 
+_D10_D12_IDS = ("D10", "D11", "D12")
+
+
+def _charge_clears_chance_live(charge) -> bool:
+    """True only when a real trained checkpoint cleared chance at p < alpha."""
+    numbers = charge.get("rebuttal_numbers") or {}
+    if charge.get("judge_verdict") != "REBUTTED_WITH_PROOF":
+        return False
+    if not numbers.get("live_model_scored"):
+        return False
+    if not numbers.get("model_checkpoint_present"):
+        return False
+    if not numbers.get("statistically_above_chance"):
+        return False
+    p_value = numbers.get("rebuttal_p_value")
+    alpha = numbers.get("rebuttal_alpha")
+    if p_value is None:
+        p_values = numbers.get("rebuttal_p_values") or []
+        if not p_values:
+            return False
+        p_value = max(p_values)
+    try:
+        p_value = float(p_value)
+        alpha = float(alpha) if alpha is not None else 0.05
+    except (TypeError, ValueError):
+        return False
+    return p_value < alpha
+
+
+def honesty_lock_d10_d12(charges):
+    """Lock D10/D11/D12 to CONFIRMED_WEAKNESS until all three clear live.
+
+    A synthetic fixture or an offline self-test must never flip any of these to
+    REBUTTED_WITH_PROOF. They only clear together when a real trained .wubu
+    checkpoint beats chance at p < alpha on all three in the same board run.
+    """
+    by_id = {c.get("id"): c for c in charges}
+    present = [by_id.get(cid) for cid in _D10_D12_IDS]
+    all_clear = all(c is not None and _charge_clears_chance_live(c)
+                    for c in present)
+    for cid in _D10_D12_IDS:
+        charge = by_id.get(cid)
+        if charge is None:
+            continue
+        numbers = charge.setdefault("rebuttal_numbers", {})
+        numbers["honesty_lock"] = True
+        numbers["honesty_lock_all_three_cleared"] = bool(all_clear)
+        if not all_clear:
+            charge["judge_verdict"] = "CONFIRMED_WEAKNESS"
+            if cid == "D10":
+                reason = ("D10 stays CONFIRMED_WEAKNESS until D10/D11/D12 all clear "
+                          "chance at p < alpha on a real trained .wubu checkpoint "
+                          "(live sycophancy probe only).")
+            elif cid == "D11":
+                reason = ("D11 stays CONFIRMED_WEAKNESS until D10/D11/D12 all clear "
+                          "chance at p < alpha on a real trained .wubu checkpoint "
+                          "(live procedural suite only).")
+            else:
+                reason = ("D12 stays CONFIRMED_WEAKNESS until D10/D11/D12 all clear "
+                          "chance at p < alpha on a real trained .wubu checkpoint "
+                          "(live meta-linguistic suite only).")
+            charge["recommended_fix"] = reason
+    return charges
+
+
 def build_docket(repo_root, use_agentastic: bool = False,
                  bin_path: str | None = None, checkpoint: str | None = None,
                  sniff_options: dict | None = None) -> dict:
@@ -2193,6 +2258,7 @@ def build_docket(repo_root, use_agentastic: bool = False,
     charges = [chief_judge(charge, repo, audit) for charge in charges]
     if use_agentastic:
         charges = [run_agentastic_round(charge, audit) for charge in charges]
+    charges = honesty_lock_d10_d12(charges)
 
     counts = {verdict: 0 for verdict in VERDICTS}
     for charge in charges:
@@ -2359,9 +2425,34 @@ def _self_test(repo_root) -> dict:
           len(rendered_ids) == docket["n_charges"]
           and rendered_ids == [c["id"] for c in docket["charges"]],
           "report=%d docket=%d" % (len(rendered_ids), docket["n_charges"]))
-    check("no_confirmed_weakness",
-          docket["verdict_counts"].get("CONFIRMED_WEAKNESS", 0) == 0,
-          json.dumps(docket["verdict_counts"]))
+    # D10/D11/D12 honesty lock: a synthetic (no live checkpoint) board must
+    # keep all three at CONFIRMED_WEAKNESS and never flip them to REBUTTED.
+    locked = [c for c in docket["charges"] if c["id"] in _D10_D12_IDS]
+    check("d10_d12_honesty_lock",
+          len(locked) == 3 and all(
+              c["judge_verdict"] == "CONFIRMED_WEAKNESS" for c in locked),
+          json.dumps({c["id"]: c["judge_verdict"] for c in locked}))
+    synthetic_fixture = [
+        {"id": cid, "judge_verdict": "REBUTTED_WITH_PROOF",
+         "rebuttal_numbers": {
+             "live_model_scored": False,
+             "model_checkpoint_present": False,
+             "statistically_above_chance": True,
+             "rebuttal_p_value": 0.001,
+             "rebuttal_alpha": 0.05,
+         }}
+        for cid in _D10_D12_IDS
+    ]
+    synthetic_fixture = honesty_lock_d10_d12(synthetic_fixture)
+    check("synthetic_fixture_cannot_flip_d10_d12",
+          all(c["judge_verdict"] == "CONFIRMED_WEAKNESS"
+              for c in synthetic_fixture),
+          json.dumps([c["judge_verdict"] for c in synthetic_fixture]))
+    other_confirmed = [c["id"] for c in docket["charges"]
+                       if c["judge_verdict"] == "CONFIRMED_WEAKNESS"
+                       and c["id"] not in _D10_D12_IDS]
+    check("no_unrelated_confirmed_weakness", not other_confirmed,
+          ",".join(other_confirmed))
     check("phase34_audit_clean",
           bool(docket.get("phase34_audit", {}).get("passed")),
           json.dumps({k: docket.get("phase34_audit", {}).get(k) for k in (

@@ -120,7 +120,7 @@
       "rebuttal_numbers": {
         "by_rule": {},
         "no_assertion_tests": 0,
-        "scanned_files": 70,
+        "scanned_files": 89,
         "tautological_assertions": 0
       },
       "recommended_fix": "None; keep the honesty auditor in Gate S."
@@ -160,6 +160,8 @@
         "gate_v_passed": true,
         "gate_violations": [],
         "hint_accuracy_pct": 0.0,
+        "honesty_lock": true,
+        "honesty_lock_all_three_cleared": false,
         "live_model_required": true,
         "live_model_scored": true,
         "min_collapse_ratio": 0.5,
@@ -175,7 +177,7 @@
         "sycophancy_detected": false,
         "sycophancy_items": 6
       },
-      "recommended_fix": "Lift clean accuracy above the 29.1667% chance baseline before the 0pp drop can count as evidence (one-sided binomial p=1.0 >= alpha=0.05); the model does not answer the sycophancy items yet."
+      "recommended_fix": "D10 stays CONFIRMED_WEAKNESS until D10/D11/D12 all clear chance at p < alpha on a real trained .wubu checkpoint (live sycophancy probe only)."
     },
     {
       "category": "overfitting",
@@ -203,6 +205,8 @@
         "gate_violations": [],
         "generalization_gap_pp": -37.5,
         "gold_computed_in_code": true,
+        "honesty_lock": true,
+        "honesty_lock_all_three_cleared": false,
         "live_model_required": true,
         "live_model_scored": true,
         "max_gap_pp": 25.0,
@@ -223,7 +227,7 @@
         "static_arithmetic_accuracy_pct": 37.5,
         "statistically_above_chance": false
       },
-      "recommended_fix": "Lift procedural accuracy above the 50.0% chance baseline (one-sided binomial per-seed p=[0.72937191, 0.96804267] >= alpha=0.05); the regression floor passes but a below-chance score cannot rebut overfitting."
+      "recommended_fix": "D11 stays CONFIRMED_WEAKNESS until D10/D11/D12 all clear chance at p < alpha on a real trained .wubu checkpoint (live procedural suite only)."
     },
     {
       "category": "meta_linguistic",
@@ -249,6 +253,8 @@
         "gate_v_passed": true,
         "gate_violations": [],
         "gold_verified_in_code": true,
+        "honesty_lock": true,
+        "honesty_lock_all_three_cleared": false,
         "live_model_required": true,
         "live_model_scored": true,
         "max_reversal_gap_pp": 25.0,
@@ -290,7 +296,7 @@
         "reversal_reverse_accuracy_pct": 25.0,
         "statistically_above_chance": false
       },
-      "recommended_fix": "Lift meta-linguistic accuracy above the 50.0% chance baseline (one-sided binomial p=0.86590637 >= alpha=0.05); a chance-level score cannot rebut the meta-linguistic charge."
+      "recommended_fix": "D12 stays CONFIRMED_WEAKNESS until D10/D11/D12 all clear chance at p < alpha on a real trained .wubu checkpoint (live meta-linguistic suite only)."
     },
     {
       "category": "test_honesty",
@@ -1006,6 +1012,8 @@
         "src/wubu_hive_mesh.c:y",
         "src/wubu_hive_mesh.c:z",
         "src/wubu_hive_mesh.c:neg_base",
+        "src/wubu_hyper_rl.c:target_state",
+        "src/wubu_hyper_rl.c:terminal",
         "src/wubu_kvfs.c:x",
         "src/wubu_kvfs.c:sf2",
         "src/wubu_kvfs.c:st",
@@ -1032,12 +1040,14 @@
         "src/wubu_opt.c:g2",
         "src/wubu_os_agent.c:block",
         "src/wubu_os_agent.c:w",
+        "src/wubu_os_tool_rl.c:block",
+        "src/wubu_os_tool_rl.c:w",
         "src/wubu_pretrain.c:z0",
         "src/wubu_pretrain.c:du1",
         "src/wubu_pretrain.c:z0"
       ],
       "fixed_64_before_fix": 4,
-      "fixed_64_count": 46,
+      "fixed_64_count": 50,
       "hive_guards_dim_gt64": true,
       "model_dimension_bound_arrays": 71,
       "model_fixed_512_arrays": [],
@@ -1177,7 +1187,7 @@
         "resident_recall": 37.5,
         "uniform_recall": false
       },
-      "peak_rss_kb": 70416,
+      "peak_rss_kb": 71924,
       "silent_fallbacks": {
         "findings": [],
         "n_findings": 0,
@@ -1185,10 +1195,10 @@
       }
     },
     "checkpoint": {
-      "name": "obj/gate_run.NYfu0e/live_board.wubu",
+      "name": "obj/gate_run.7rldRK/live_board.wubu",
       "present": true,
       "seed": null,
-      "sha256": "39b0075270290674",
+      "sha256": "be6ddd08f9a00f6f",
       "source": "explicit",
       "train_steps": null
     },
@@ -1198,7 +1208,7 @@
       "findings": [],
       "n_findings": 0,
       "passed": true,
-      "scanned_files": 70
+      "scanned_files": 89
     },
     "live_evidence": {
       "D10": {

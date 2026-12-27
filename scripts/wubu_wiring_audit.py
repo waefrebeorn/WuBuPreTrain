@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+"""Gate AL main-loop wiring audit.
+
+Fails when a core ``SRCS`` module or a parsed CLI flag is only reachable from a
+test/side-probe binary instead of a production main loop (train / eval /
+generate).  The audit is purely static over the compiled object files, so it
+never depends on a model or dataset:
+
+  1. Parse ``SRCS`` from the Makefile and build the symbol call graph from the
+     production entrypoints (``wubu_main``, ``main``, ``wubu_os_main``,
+     ``wubu_wizard_main``).
+  2. Fail if any ``SRCS`` module outside the explicit library-only allowlist is
+     unreachable from every production entrypoint.
+  3. Fail if a CLI flag parsed by ``wubu_main.c`` assigns a variable that is
+     never consumed outside the argument-parsing block / usage text.
+  4. Fail if the GPU path is the synthetic probe only, or if the synthetic
+     hyper-RL gate is wired into the production binary instead of the real
+     held-out model path.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+
+SCHEMA = "wubu.wiring_audit/1"
+
+DEFAULT_GATE_ONLY_MODULES = (
+    "src/wubu_kv_recall.c",
+    "src/wubu_aether_sync.c",
+    "src/wubu_fastgemm.c",
+    "src/wubu_wizard_distill.c",
+    "src/wubu_os_agent.c",
+    "src/wubu_os_tool_rl.c",
+    "src/wubu_nemo_speech.c",
+)
+
+
+def _parse_srcs(makefile_text: str) -> list[str]:
+    m = re.search(r"^SRCS\s*:=\s*((?:.*\\\n)*.*)$", makefile_text, re.M)
+    if not m:
+        return []
+    return m.group(1).replace("\\\n", " ").split()
+
+
+def _nm_symbols(path: str, flag: str) -> set[str]:
+    out = subprocess.run(["nm", flag, "-P", path], capture_output=True,
+                         text=True, check=False).stdout
+    syms: set[str] = set()
+    for line in out.splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        syms.add(parts[0].split("@")[0])
+    return syms
+
+
+def _module_object(src: str, obj_dir: str) -> str:
+    base = os.path.basename(src)
+    return os.path.join(obj_dir, "src", base.replace(".c", ".o"))
+
+
+def _reachability(root: str, obj_dir: str, srcs: list[str]):
+    objs: dict[str, tuple[set[str], set[str]]] = {}
+    missing_objects: list[str] = []
+    for src in srcs:
+        obj = _module_object(src, obj_dir)
+        if not os.path.isfile(obj):
+            missing_objects.append(obj)
+            continue
+        objs[src] = (_nm_symbols(obj, "--defined-only"), _nm_symbols(obj, "-u"))
+    entries = {
+        "src/wubu_main.c": os.path.join(obj_dir, "src", "wubu_main.o"),
+        "main.c": os.path.join(obj_dir, "src", "main.o"),
+        "wubu_os_main.c": os.path.join(obj_dir, "src", "wubu_os_main.o"),
+        "wubu_wizard_main.c": os.path.join(obj_dir, "src", "wubu_wizard_main.o"),
+    }
+    # The fast variant does not build the wizard binary; fall back to the std
+    # object directory for entrypoints that only exist there.
+    std_dir = os.path.join(os.path.dirname(obj_dir), "std", "src")
+    starts: list[str] = []
+    for name, obj in entries.items():
+        if not os.path.isfile(obj):
+            alt = os.path.join(std_dir, os.path.basename(obj))
+            if os.path.isfile(alt):
+                obj = alt
+        if os.path.isfile(obj):
+            objs[name] = (_nm_symbols(obj, "--defined-only"), _nm_symbols(obj, "-u"))
+            starts.append(name)
+    defined_by: dict[str, set[str]] = {}
+    for mod, (_d, _u) in objs.items():
+        for sym in _d:
+            defined_by.setdefault(sym, set()).add(mod)
+    reach = set(starts)
+    stack = list(starts)
+    while stack:
+        mod = stack.pop()
+        _d, u = objs[mod]
+        for sym in u:
+            for owner in defined_by.get(sym, ()):
+                if owner not in reach:
+                    reach.add(owner)
+                    stack.append(owner)
+    return {src for src in objs if src in srcs}, reach, missing_objects
+
+
+def _find_block(text: str, open_index: int) -> int:
+    depth = 0
+    for j in range(open_index, len(text)):
+        if text[j] == "{":
+            depth += 1
+        elif text[j] == "}":
+            depth -= 1
+            if depth == 0:
+                return j
+    return len(text)
+
+
+def _audit_cli_flags(main_src: str):
+    """Return (flags_total, unwired) for flags parsed by the CLI."""
+    try:
+        src = open(main_src, "r", encoding="utf-8").read()
+    except OSError:
+        return 0, ["<unreadable wubu_main.c>"]
+    try:
+        start = src.index("for (int i = 1; i < argc; i++)")
+    except ValueError:
+        return 0, ["<argument parsing loop not found>"]
+    open_brace = src.index("{", start)
+    close_brace = _find_block(src, open_brace)
+    parse_loop = src[open_brace:close_brace + 1]
+    # Remove the usage-printer function from the consumption side so a flag that
+    # is only mentioned in the help text does not count as wired.
+    rest = src[:open_brace] + src[close_brace + 1:]
+    usage_m = re.search(r"static void [A-Za-z0-9_]*usage[A-Za-z0-9_]*\([^)]*\)\s*\{", rest)
+    if usage_m:
+        u_open = rest.index("{", usage_m.start())
+        u_close = _find_block(rest, u_open)
+        rest = rest[:usage_m.start()] + rest[u_close + 1:]
+
+    flags: dict[str, list[str]] = {}
+    matches = list(re.finditer(r'strcmp\(argv\[i\], "(--[a-z0-9-]+)"\)', parse_loop))
+    for idx, m in enumerate(matches):
+        flag = m.group(1)
+        # A branch ends at the next `else` clause (combined strcmp conditions on
+        # the same branch stay inside the segment).
+        boundary = re.search(r"\n\s*else\b", parse_loop[m.end():])
+        next_start = (m.end() + boundary.start()) if boundary else len(parse_loop)
+        seg = parse_loop[m.end():next_start]
+        if idx + 1 < len(matches) and matches[idx + 1].start() < next_start:
+            seg = parse_loop[m.end():next_start]
+        assigned = re.findall(r"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*", seg)
+        has_return = "return" in seg
+        flags[flag] = assigned + (["<return>"] if has_return else [])
+
+    unwired: list[str] = []
+    for flag, names in flags.items():
+        candidates = [n for n in names if n not in ("argc", "i", "<return>")]
+        if not candidates:
+            # Terminal flags (e.g. --help) that return directly are wired.
+            if "<return>" in names:
+                continue
+            unwired.append(flag)
+            continue
+        if not any(re.search(r"\b%s\b" % re.escape(v), rest) for v in candidates):
+            unwired.append(flag)
+    return len(flags), unwired
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="WuBu Gate AL main-loop wiring audit")
+    parser.add_argument("--root", default=".")
+    parser.add_argument("--obj-dir", default="obj/fast")
+    parser.add_argument("--json-out", default="")
+    parser.add_argument("--allow-library-only", action="append", default=None,
+                        help="SRCS module allowed to be gate-harness only")
+    args = parser.parse_args(argv)
+
+    root = os.path.abspath(args.root)
+    makefile = os.path.join(root, "Makefile")
+    srcs = _parse_srcs(open(makefile, "r", encoding="utf-8").read())
+    allow = set(args.allow_library_only) if args.allow_library_only is not None \
+        else set(DEFAULT_GATE_ONLY_MODULES)
+
+    modules, reach, missing = _reachability(root, os.path.join(root, args.obj_dir), srcs)
+    unreachable = sorted(src for src in srcs if src not in reach and src not in allow)
+    library_only = sorted(src for src in srcs if src in allow and src not in reach)
+
+    main_path = os.path.join(root, "src", "wubu_main.c")
+    flags_total, unwired_flags = _audit_cli_flags(main_path)
+    main_text = open(main_path, "r", encoding="utf-8").read()
+    gpu_real_wired = "wubu_gpu_model_train_step" in main_text
+    gpu_probe_only = ("wubu_gpu_run_step" in main_text)
+    hyper_real_wired = "wubu_hyper_rl_model_train" in main_text
+    hyper_probe_only = ("wubu_hyper_rl_gate_run" in main_text)
+
+    passed = (
+        not missing
+        and not unreachable
+        and not unwired_flags
+        and gpu_real_wired
+        and not gpu_probe_only
+        and hyper_real_wired
+        and not hyper_probe_only
+    )
+    doc = {
+        "schema": SCHEMA,
+        "passed": passed,
+        "modules_total": len(srcs),
+        "modules_reachable": len(modules & reach),
+        "unreachable_modules": unreachable,
+        "library_only_modules": library_only,
+        "missing_objects": sorted(missing),
+        "flags_total": flags_total,
+        "unwired_flags": sorted(unwired_flags),
+        "gpu_real_step_wired": gpu_real_wired,
+        "gpu_probe_only": gpu_probe_only,
+        "hyper_rl_real_path_wired": hyper_real_wired,
+        "hyper_rl_probe_only": hyper_probe_only,
+    }
+    if args.json_out:
+        with open(args.json_out, "w", encoding="utf-8") as handle:
+            json.dump(doc, handle, sort_keys=True, indent=2)
+            handle.write("\n")
+    print(json.dumps(doc, sort_keys=True))
+    return 0 if passed else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
