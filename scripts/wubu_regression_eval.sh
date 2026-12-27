@@ -150,6 +150,23 @@ CONFIG_SPEC = {
     "gate_ad_max_amplification": {"default": 1.1,  "type": "float", "min": 0.0,   "max": 1000.0},
     "gate_ad_bn2_max":         {"default": 0.80,   "type": "float", "min": 0.000001, "max": 0.999999},
     "gate_ad_seed":            {"default": 42,     "type": "int",   "min": 0,     "max": 2147483647},
+    "gate_ae_pools":           {"default": 8,      "type": "int",   "min": 2,     "max": 64},
+    "gate_ae_inner_steps":     {"default": 100,    "type": "int",   "min": 1,     "max": 100000},
+    "gate_ae_donors":          {"default": 3,      "type": "int",   "min": 1,     "max": 64},
+    "gate_ae_rounds":          {"default": 6,      "type": "int",   "min": 1,     "max": 1000},
+    "gate_ae_seed":            {"default": 20261226, "type": "int", "min": 0,     "max": 2147483647},
+    "gate_ae_min_comms_reduction": {"default": 10.0, "type": "float", "min": 0.0, "max": 100000.0},
+    "gate_ae_max_bpc_parity":  {"default": 0.02,   "type": "float", "min": 0.0,   "max": 10.0},
+    "gate_ae_max_merge_bpc_delta": {"default": 0.03, "type": "float", "min": 0.0, "max": 10.0},
+    "gate_ae_bn2_max":         {"default": 0.80,   "type": "float", "min": 0.000001, "max": 0.999999},
+    "gate_ae_min_dedup_removed_pct": {"default": 15.0, "type": "float", "min": 0.0, "max": 100.0},
+    "gate_ae_dedup_min_recall": {"default": 0.90,  "type": "float", "min": 0.0,   "max": 1.0},
+    "gate_ae_dedup_max_fpr":   {"default": 0.05,   "type": "float", "min": 0.0,   "max": 1.0},
+    "gate_ae_min_lowq_rejected_pct": {"default": 80.0, "type": "float", "min": 0.0, "max": 100.0},
+    "gate_ae_min_highq_retained_pct": {"default": 95.0, "type": "float", "min": 0.0, "max": 100.0},
+    "gate_ae_min_sdg_rows":    {"default": 64,     "type": "int",   "min": 1,     "max": 100000},
+    "gate_ae_min_sniff_gain_pp": {"default": 1.0,  "type": "float", "min": 0.0,   "max": 100.0},
+    "gate_ae_max_sniff_regress_pp": {"default": 0.5, "type": "float", "min": 0.0, "max": 100.0},
     "min_test_suites":         {"default": 13,     "type": "int",   "min": 1,     "max": 1000},
     "min_sniff_checks":        {"default": 18,     "type": "int",   "min": 0,     "max": 10000},
     "min_board_checks":        {"default": 5,      "type": "int",   "min": 0,     "max": 10000},
@@ -611,6 +628,23 @@ def cmd_bootstrap(argv):
         "CFG_GATE_AD_MAX_AMPLIFICATION": values["gate_ad_max_amplification"],
         "CFG_GATE_AD_BN2_MAX": values["gate_ad_bn2_max"],
         "CFG_GATE_AD_SEED": values["gate_ad_seed"],
+        "CFG_GATE_AE_POOLS": values["gate_ae_pools"],
+        "CFG_GATE_AE_INNER_STEPS": values["gate_ae_inner_steps"],
+        "CFG_GATE_AE_DONORS": values["gate_ae_donors"],
+        "CFG_GATE_AE_ROUNDS": values["gate_ae_rounds"],
+        "CFG_GATE_AE_SEED": values["gate_ae_seed"],
+        "CFG_GATE_AE_MIN_COMMS_REDUCTION": values["gate_ae_min_comms_reduction"],
+        "CFG_GATE_AE_MAX_BPC_PARITY": values["gate_ae_max_bpc_parity"],
+        "CFG_GATE_AE_MAX_MERGE_BPC_DELTA": values["gate_ae_max_merge_bpc_delta"],
+        "CFG_GATE_AE_BN2_MAX": values["gate_ae_bn2_max"],
+        "CFG_GATE_AE_MIN_DEDUP_REMOVED_PCT": values["gate_ae_min_dedup_removed_pct"],
+        "CFG_GATE_AE_DEDUP_MIN_RECALL": values["gate_ae_dedup_min_recall"],
+        "CFG_GATE_AE_DEDUP_MAX_FPR": values["gate_ae_dedup_max_fpr"],
+        "CFG_GATE_AE_MIN_LOWQ_REJECTED_PCT": values["gate_ae_min_lowq_rejected_pct"],
+        "CFG_GATE_AE_MIN_HIGHQ_RETAINED_PCT": values["gate_ae_min_highq_retained_pct"],
+        "CFG_GATE_AE_MIN_SDG_ROWS": values["gate_ae_min_sdg_rows"],
+        "CFG_GATE_AE_MIN_SNIFF_GAIN_PP": values["gate_ae_min_sniff_gain_pp"],
+        "CFG_GATE_AE_MAX_SNIFF_REGRESS_PP": values["gate_ae_max_sniff_regress_pp"],
         "CFG_MIN_TEST_SUITES": values["min_test_suites"],
         "CFG_MIN_SNIFF_CHECKS": values["min_sniff_checks"],
         "CFG_MIN_BOARD_CHECKS": values["min_board_checks"],
@@ -1203,6 +1237,14 @@ def cmd_self_test(argv):
                  "gate_ad_needle_tokens": 4096, "gate_ad_min_turns": 20,
                  "gate_ad_max_amplification": 2.0, "gate_ad_bn2_max": 0.5,
                  "gate_ad_seed": 7,
+                 "gate_ae_pools": 4, "gate_ae_inner_steps": 8, "gate_ae_donors": 2,
+                 "gate_ae_rounds": 2, "gate_ae_seed": 12345,
+                 "gate_ae_min_comms_reduction": 2.0, "gate_ae_max_bpc_parity": 0.5,
+                 "gate_ae_max_merge_bpc_delta": 0.5, "gate_ae_bn2_max": 0.9,
+                 "gate_ae_min_dedup_removed_pct": 1.0, "gate_ae_dedup_min_recall": 0.5,
+                 "gate_ae_dedup_max_fpr": 0.5, "gate_ae_min_lowq_rejected_pct": 10.0,
+                 "gate_ae_min_highq_retained_pct": 10.0, "gate_ae_min_sdg_rows": 4,
+                 "gate_ae_min_sniff_gain_pp": 0.1, "gate_ae_max_sniff_regress_pp": 5.0,
                  "min_test_suites": 2, "min_sniff_checks": 1, "min_board_checks": 1,
                  "min_docket_charges": 1, "lexicon_real_min": 0.7, "lexicon_gib_max": 0.6,
                  "lexicon_min_words": 100,
@@ -1872,6 +1914,117 @@ PYAD
   else
     tail -n 40 "$log" >&2
     gate_fail AD "Gate AD: wubuos agentic filesystem KV-cache gate failed" E_WUBUOS_AGENT
+  fi
+}
+
+gate_AE() {
+  exec 8>"$TEST_GATE_LOCK"
+  flock 8
+  gate_begin AE local
+  local dir="${GATE_TMP}/ae"
+  mkdir -p "$dir"
+  local log="${dir}/aether_sync.log"
+  local test_log="${dir}/omni_curator_test.log"
+  local out="${dir}/aether_sync_gate.json"
+  reset_test_scratch
+  make -j"$NPROC" test_aether_sync >"$log" 2>&1
+  local build_rc=$?
+  if [ "$build_rc" -ne 0 ]; then
+    tail -n 20 "$log" >&2
+    gate_fail AE "Gate AE: test_aether_sync build failed" E_BUILD
+    return
+  fi
+  local ok=1
+  python3 scripts/wubu_aether_sync_gate.py \
+    --binary ./test_aether_sync \
+    --curator scripts/wubu_omni_curator_pipeline.py \
+    --sniff scripts/wubu_sniff_tests.py \
+    --pools "$CFG_GATE_AE_POOLS" \
+    --inner-steps "$CFG_GATE_AE_INNER_STEPS" \
+    --donors "$CFG_GATE_AE_DONORS" \
+    --rounds "$CFG_GATE_AE_ROUNDS" \
+    --seed "$CFG_GATE_AE_SEED" \
+    --min-comms-reduction "$CFG_GATE_AE_MIN_COMMS_REDUCTION" \
+    --max-bpc-parity "$CFG_GATE_AE_MAX_BPC_PARITY" \
+    --max-merge-bpc-delta "$CFG_GATE_AE_MAX_MERGE_BPC_DELTA" \
+    --bn2-max "$CFG_GATE_AE_BN2_MAX" \
+    --min-dedup-removed-pct "$CFG_GATE_AE_MIN_DEDUP_REMOVED_PCT" \
+    --dedup-min-recall "$CFG_GATE_AE_DEDUP_MIN_RECALL" \
+    --dedup-max-fpr "$CFG_GATE_AE_DEDUP_MAX_FPR" \
+    --min-lowq-rejected-pct "$CFG_GATE_AE_MIN_LOWQ_REJECTED_PCT" \
+    --min-highq-retained-pct "$CFG_GATE_AE_MIN_HIGHQ_RETAINED_PCT" \
+    --min-sdg-rows "$CFG_GATE_AE_MIN_SDG_ROWS" \
+    --min-sniff-gain-pp "$CFG_GATE_AE_MIN_SNIFF_GAIN_PP" \
+    --max-sniff-regress-pp "$CFG_GATE_AE_MAX_SNIFF_REGRESS_PP" \
+    --json-out "$out" >>"$log" 2>&1 || ok=0
+  if [ "$ok" -eq 1 ]; then
+    python3 tests/test_omni_curator_pipeline.py >"$test_log" 2>&1 || ok=0
+  fi
+  if [ "$ok" -eq 1 ] && [ -s "$out" ] && python3 - "$out" <<'PYAE'
+import json, math, sys
+doc = json.load(open(sys.argv[1]))
+assert doc.get("schema") == "wubu.aether_sync.gate/1"
+assert doc.get("passed") is True
+assert not doc.get("violations")
+assert all(c.get("passed", True) for c in doc.get("checks", []))
+m = doc["metrics"]
+sync = m["sync"]
+cur = m["curation"]
+for key in ("comms_reduction", "bpc_parity", "hetero_gap", "absorb_bpc_delta",
+            "max_bn2", "absorb_max_bn2", "stalled_rounds", "dropped_rounds",
+            "resumed_pools"):
+    value = sync.get(key)
+    assert isinstance(value, (int, float)) and not isinstance(value, bool), key
+    assert math.isfinite(float(value)), key
+assert float(sync["comms_reduction"]) >= doc["config"]["min_comms_reduction"]
+assert float(sync["bpc_parity"]) <= doc["config"]["max_bpc_parity"]
+assert float(sync["hetero_gap"]) <= doc["config"]["max_bpc_parity"]
+assert float(sync["absorb_bpc_delta"]) <= doc["config"]["max_merge_bpc_delta"]
+assert float(sync["max_bn2"]) <= doc["config"]["bn2_max"]
+assert float(sync["absorb_max_bn2"]) <= doc["config"]["bn2_max"]
+assert int(sync["stalled_rounds"]) == 0
+assert int(sync["dropped_rounds"]) >= 1
+assert int(sync["resumed_pools"]) >= 1
+dedup = cur["dedup"]
+clf = cur["classifier"]
+sdg = cur["sdg"]
+sniff = cur["sniff"]
+assert float(dedup["removed_pct"]) >= doc["config"]["min_dedup_removed_pct"]
+assert float(dedup["recall"]) >= doc["config"]["dedup_min_recall"]
+assert float(dedup["false_positive_rate"]) <= doc["config"]["dedup_max_fpr"]
+assert float(clf["lowq_rejected_pct"]) >= doc["config"]["min_lowq_rejected_pct"]
+assert float(clf["highq_retained_pct"]) >= doc["config"]["min_highq_retained_pct"]
+assert int(sdg["rows"]) >= doc["config"]["min_sdg_rows"]
+assert int(sdg["duplicate_prompts"]) == 0
+assert int(sdg["invalid_verifications"]) == 0
+deltas = sniff["deltas_pp"]
+assert max(float(deltas[c]) for c in ("D10", "D11", "D12")) >= doc["config"]["min_sniff_gain_pp"]
+assert min(float(deltas[c]) for c in ("D10", "D11", "D12")) >= -doc["config"]["max_sniff_regress_pp"]
+assert int(m["secret_leaks"]) == 0
+assert m["validation_stamp_valid"] is True
+PYAE
+  then
+    local detail
+    detail="$(python3 - "$out" <<'PYAE2'
+import json, sys
+d = json.load(open(sys.argv[1]))
+s = d["metrics"]["sync"]
+c = d["metrics"]["curation"]
+print("comms=%.1fx parity=%.5f hetero=%.6f absorb=%+.5f bn2=%.4f stalled=%d | "
+      "dedup=%.1f%% recall=%.3f fpr=%.4f | clf=%.1f%%/%.1f%% | sdg=%d | sniff=%s"
+      % (s["comms_reduction"], s["bpc_parity"], s["hetero_gap"],
+         s["absorb_bpc_delta"], s["max_bn2"], int(s["stalled_rounds"]),
+         c["dedup"]["removed_pct"], c["dedup"]["recall"],
+         c["dedup"]["false_positive_rate"], c["classifier"]["lowq_rejected_pct"],
+         c["classifier"]["highq_retained_pct"], int(c["sdg"]["rows"]),
+         ",".join("%s:%+.1fpp" % (k, v)
+                  for k, v in sorted(c["sniff"]["deltas_pp"].items()))))
+PYAE2
+)"
+    gate_pass "Gate AE: AetherHub multi-pool sync + Omni curation passed ($detail)" AE
+  else
+    tail -n 60 "$log" "$test_log" "$out" >&2 2>/dev/null || true
+    gate_fail AE "Gate AE: AetherHub sync / Omni curation gate failed" E_AETHER_SYNC
   fi
 }
 
@@ -2919,10 +3072,11 @@ declare -A GATE_DEPS=(
   [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [D16]="F2" [H]="" [M]=""
   [N]="D16" [N0]="" [O]="E" [P]="E F1" [Q]="E" [R]="E" [T]="N" [U]=""
   [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O" [V]="O" [W]="E" [X]="E" [Y]="E" [Z]="E" [AA]="E" [AB]="E" [AC]="E" [AD]="E"
+  [AE]=""
 )
 
-GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD)
-SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD)
+GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE)
+SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE)
 
 deps_done() {
   local id="$1" dep
