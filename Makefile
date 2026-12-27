@@ -72,12 +72,9 @@ TEST_ISO :=
 endif
 PARALLEL_RUNNER := $(WUBU_TEST_LOCK_DIR)/run_suite.sh
 
-# A pre-existing heap-buffer-overflow in the adaptive patch decoder (owned by
-# the model lane, out of scope for this Makefile-only lane) is reported here
-# instead of being silently hidden: the suite is still built and executed under
-# ASan+UBSan, and its finding is surfaced by the gate report. Clear this list
-# once the owning source lane fixes the defect; `san-strict` ignores it.
-WUBU_SAN_KNOWN_DEFECTS            ?= byte_patch
+# Sanitizer suites must pass 100% with zero whitelisted defects. Keep this list
+# empty: a failing ASan+UBSan+LSan suite is a hard gate failure, never hidden.
+WUBU_SAN_KNOWN_DEFECTS            ?=
 
 SAN_ENV := ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1
 
