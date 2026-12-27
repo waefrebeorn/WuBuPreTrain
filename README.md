@@ -165,6 +165,7 @@ Full methodology and tables in [`BENCHMARKS.md`](BENCHMARKS.md).
 | [`research/PHASE7_KEVIN_BACON_LILY_PAD.md`](research/PHASE7_KEVIN_BACON_LILY_PAD.md) | Phase 7 Kevin Bacon + Lily Pad swarm roadmap |
 | [`docs/NEMO_WUBU_SLERM_BLUEPRINT.md`](docs/NEMO_WUBU_SLERM_BLUEPRINT.md) | Complete 29-repo NVIDIA-NeMo → `~ WuBu ~` non-Euclidean C11 SLERM blueprint (Phase 8 Gates `AM`–`AQ`) |
 | [`docs/WUBU_ECOSYSTEM_TREASURE_TROVE.md`](docs/WUBU_ECOSYSTEM_TREASURE_TROVE.md) | Full `wubuos` AGI ecosystem (`WuBuOS`, `slermes`, `wubuwizard`, `WuBuOffice`, `WuBuPad`, `wubufw-tools`, umbrella license) + teacher/embedding RLHF pool (Gate `AR`) |
+| [`research/WUBU_1500_IMPROVEMENTS.md`](research/WUBU_1500_IMPROVEMENTS.md) | Phase 10 Lane 0: 1,500 grounded engineering improvements across 15 scaling pillars, with machine-readable JSONL catalog |
 
 ---
 
