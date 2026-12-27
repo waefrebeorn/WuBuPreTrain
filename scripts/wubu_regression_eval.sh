@@ -107,6 +107,15 @@ CONFIG_SPEC = {
     "gate_z_mla_kv_compress_min": {"default": 2.0, "type": "float", "min": 1.0,   "max": 1024.0},
     "gate_z_bpc_delta_max":    {"default": 0.02,   "type": "float", "min": 0.0,   "max": 10.0},
     "gate_z_peak_rss_ratio_max": {"default": 0.75, "type": "float", "min": 0.0,   "max": 1.0},
+    "gate_ac_min_grows":       {"default": 1,    "type": "int",   "min": 0,     "max": 1000},
+    "gate_ac_min_shrinks":     {"default": 1,    "type": "int",   "min": 0,     "max": 1000},
+    "gate_ac_stall_trigger_steps": {"default": 20, "type": "int", "min": 1,     "max": 100000},
+    "gate_ac_max_bpc_delta":   {"default": 0.02, "type": "float", "min": 0.0,   "max": 10.0},
+    "gate_ac_bn2_max":         {"default": 0.80, "type": "float", "min": 1e-6,  "max": 0.999999},
+    "gate_ac_max_runtime_ratio": {"default": 3.0, "type": "float", "min": 1.0,  "max": 64.0},
+    "gate_ac_min_params":      {"default": 0,    "type": "int",   "min": 0,     "max": 1000000000000},
+    "gate_ac_max_params":      {"default": 0,    "type": "int",   "min": 0,     "max": 1000000000000},
+    "gate_ac_seed":            {"default": 20261226, "type": "int", "min": 0,  "max": 2147483647},
     "gate_w_scale_ratio_1m":   {"default": 1.5,    "type": "float", "min": 1.0,   "max": 64.0},
     "gate_w_scale_ratio_8m":   {"default": 2.0,    "type": "float", "min": 1.0,   "max": 64.0},
     "gate_w_contention_max_drop": {"default": 0.10, "type": "float", "min": 0.0,  "max": 1.0},
@@ -544,6 +553,15 @@ def cmd_bootstrap(argv):
         "CFG_GATE_Z_MLA_KV_COMPRESS_MIN": values["gate_z_mla_kv_compress_min"],
         "CFG_GATE_Z_BPC_DELTA_MAX": values["gate_z_bpc_delta_max"],
         "CFG_GATE_Z_PEAK_RSS_RATIO_MAX": values["gate_z_peak_rss_ratio_max"],
+        "CFG_GATE_AC_MIN_GROWS": values["gate_ac_min_grows"],
+        "CFG_GATE_AC_MIN_SHRINKS": values["gate_ac_min_shrinks"],
+        "CFG_GATE_AC_STALL_TRIGGER_STEPS": values["gate_ac_stall_trigger_steps"],
+        "CFG_GATE_AC_MAX_BPC_DELTA": values["gate_ac_max_bpc_delta"],
+        "CFG_GATE_AC_BN2_MAX": values["gate_ac_bn2_max"],
+        "CFG_GATE_AC_MAX_RUNTIME_RATIO": values["gate_ac_max_runtime_ratio"],
+        "CFG_GATE_AC_MIN_PARAMS": values["gate_ac_min_params"],
+        "CFG_GATE_AC_MAX_PARAMS": values["gate_ac_max_params"],
+        "CFG_GATE_AC_SEED": values["gate_ac_seed"],
         "CFG_GATE_W_SCALE_RATIO_1M": values["gate_w_scale_ratio_1m"],
         "CFG_GATE_W_SCALE_RATIO_8M": values["gate_w_scale_ratio_8m"],
         "CFG_GATE_W_CONTENTION_MAX_DROP": values["gate_w_contention_max_drop"],
@@ -1129,6 +1147,12 @@ def cmd_self_test(argv):
                  "gate_z_min_accept_tokens": 1.5, "gate_z_prompt_count": 8,
                  "gate_z_mla_kv_compress_min": 3.0, "gate_z_bpc_delta_max": 0.05,
                  "gate_z_peak_rss_ratio_max": 0.5,
+                 "gate_ac_min_grows": 2, "gate_ac_min_shrinks": 2,
+                 "gate_ac_stall_trigger_steps": 12,
+                 "gate_ac_max_bpc_delta": 0.01, "gate_ac_bn2_max": 0.7,
+                 "gate_ac_max_runtime_ratio": 4.0,
+                 "gate_ac_min_params": 1000, "gate_ac_max_params": 5000000,
+                 "gate_ac_seed": 12345,
                  "gate_w_scale_ratio_1m": 1.6, "gate_w_scale_ratio_8m": 2.2,
                  "gate_w_contention_max_drop": 0.15, "gate_w_simd_speedup_min": 1.7,
                  "gate_w_parity_max_rel": 2e-5,
@@ -2595,6 +2619,73 @@ PYZ2
 }
 
 # ---- Scheduler ---------------------------------------------------------------
+# Gate AC: live bidirectional physics-bounded Parquet autoscaling (Phase 6 Lane 3).
+gate_AC() {
+  exec 8>"$TEST_GATE_LOCK"
+  flock 8
+  gate_begin AC "$NET_MODE"
+  local dir="${GATE_TMP}/ac"
+  local report="${dir}/autoscale_report.json"
+  local gate_json="${dir}/autoscale_gate.json"
+  local log="${dir}/autoscale.log"
+  mkdir -p "$dir"
+  if ! ensure_fast_build; then
+    tail -n 20 "${REG_TMP}/fast_build.log" >&2 2>/dev/null || true
+    gate_fail AC "Gate AC: wubu_fast build failed" E_BUILD
+    return
+  fi
+  local ok=1
+  python3 scripts/wubu_parquet_autoscale.py \
+    --bin "$FAST_BIN" \
+    --seed "$CFG_GATE_AC_SEED" \
+    --parquet-mode "$NET_MODE" \
+    --max-bpc-delta "$CFG_GATE_AC_MAX_BPC_DELTA" \
+    --min-params "$CFG_GATE_AC_MIN_PARAMS" \
+    --max-params "$CFG_GATE_AC_MAX_PARAMS" \
+    --interior-bound "$CFG_GATE_AC_BN2_MAX" \
+    --out "$report" >"$log" 2>&1 || ok=0
+  if [ "$ok" -eq 1 ]; then
+    python3 scripts/wubu_autoscale_gate.py \
+      --report "$report" \
+      --controller scripts/wubu_parquet_autoscale.py \
+      --min-grows "$CFG_GATE_AC_MIN_GROWS" \
+      --min-shrinks "$CFG_GATE_AC_MIN_SHRINKS" \
+      --stall-trigger-steps "$CFG_GATE_AC_STALL_TRIGGER_STEPS" \
+      --max-bpc-delta "$CFG_GATE_AC_MAX_BPC_DELTA" \
+      --bn2-max "$CFG_GATE_AC_BN2_MAX" \
+      --max-runtime-ratio "$CFG_GATE_AC_MAX_RUNTIME_RATIO" \
+      --min-params "$CFG_GATE_AC_MIN_PARAMS" \
+      --max-params "$CFG_GATE_AC_MAX_PARAMS" \
+      --expected-parquet "$NET_MODE" \
+      --out "$gate_json" >>"$log" 2>&1 || ok=0
+  fi
+  if [ "$ok" -eq 1 ] && [ -s "$gate_json" ] && python3 - "$gate_json" <<'PYAC'
+import json, sys
+doc = json.load(open(sys.argv[1]))
+assert doc.get("schema") == "wubu.autoscale.gate/1"
+assert doc.get("passed") is True
+assert not doc.get("violations")
+assert int(doc.get("check_count", 0)) >= 8
+PYAC
+  then
+    local detail
+    detail="$(python3 - "$report" <<'PYAC2'
+import json, sys
+d = json.load(open(sys.argv[1]))
+m = d["metrics"]
+print("grows=%d shrinks=%d first_grow_step=%s max_bn2=%.4f bpc_delta=%+.4f runtime_ratio=%.2f"
+      % (m["grow_events"], m["shrink_events"], m["first_grow_step"], m["max_bn2"],
+         m["max_post_event_bpc_delta"], m["runtime_ratio"]))
+PYAC2
+)"
+    gate_pass "Gate AC: live bidirectional Parquet autoscaling passed ($detail; provenance=$NET_MODE)" AC
+  else
+    tail -n 60 "$log" "$gate_json" >&2 2>/dev/null || true
+    gate_fail AC "Gate AC: bidirectional Parquet autoscaling gate failed" E_AUTOSCALE
+  fi
+}
+
+# ---- Scheduler ---------------------------------------------------------------
 gate_V() {
   gate_begin V local
   local dir="${GATE_TMP}/v"
@@ -2679,10 +2770,11 @@ declare -A GATE_DEPS=(
   [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [D16]="F2" [H]="" [M]=""
   [N]="D16" [N0]="" [O]="E" [P]="E F1" [Q]="E" [R]="E" [T]="N" [U]=""
   [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O" [V]="O" [W]="E" [X]="E" [Y]="E" [Z]="E" [AA]="E"
+  [AC]="E"
 )
 
-GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA)
-SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA)
+GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AC)
+SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AC)
 
 deps_done() {
   local id="$1" dep
