@@ -8,6 +8,7 @@ Goal:
    - Live bidirectional physics-bounded scaling during real Parquet pretraining (automatic grow/shrink triggers on real loss-curvature stall)
    - `wubuos` persistent agentic filesystem KV-cache & multi-turn tool-use native training
    - Multi-pool AetherHub distributed gradient/checkpoint sync (Plato's Key manifold absorption across heterogeneous free GPUs)
+   - NVIDIA NeMo Curator (https://github.com/NVIDIA-NeMo/Curator, https://docs.nvidia.com/nemo/curator/latest/, Apache-2.0): inspect its GPU-accelerated fuzzy/semantic dedup (SemDeDup), classifier-based quality filtering, multimodal curation (image aesthetic, video scene segmentation, audio SNR/diarization), and Nemotron-4 style synthetic data generation (SDG) to design a concrete Phase 6 lane targeting WuBu's confirmed D10/D11/D12 sniff weaknesses and Omni curation on AetherHub NVIDIA pools
 3. Document every finding with exact verified URLs, dates, and concrete C11 integration specs in `research/phase6_frontier_research.md`.
 4. Author 5 disjoint, outcome-gated Phase 6 wave prompts (`phase6_lane_1`..`phase6_lane_5`) with strict numeric failing gates and append them to `research/NEXT_WAVE_QUEUE.txt` so the kickstand heartbeat never runs dry.
 Strict numeric failing gates (fail loudly, never warn):
