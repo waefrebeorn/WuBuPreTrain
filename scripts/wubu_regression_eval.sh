@@ -173,65 +173,19 @@ CONFIG_SPEC = {
     "gate_ae_min_sdg_rows":    {"default": 64,     "type": "int",   "min": 1,     "max": 100000},
     "gate_ae_min_sniff_gain_pp": {"default": 1.0,  "type": "float", "min": 0.0,   "max": 100.0},
     "gate_ae_max_sniff_regress_pp": {"default": 0.5, "type": "float", "min": 0.0, "max": 100.0},
-    "gate_ag_min_evicted_recall":  {"default": 0.90, "type": "float", "min": 0.0, "max": 1.0},
-    "gate_ag_min_resident_recall": {"default": 0.90, "type": "float", "min": 0.0, "max": 1.0},
-    "gate_ag_needles":             {"default": 9,    "type": "int",   "min": 1,   "max": 1024},
-    "gate_ag_probe_bytes":         {"default": 1048576, "type": "int", "min": 1024, "max": 67108864},
-    "gate_ag_depth_buckets":       {"default": 5,    "type": "int",   "min": 1,   "max": 256},
-    "gate_ag_page_tokens":         {"default": 128,  "type": "int",   "min": 1,   "max": 4096},
-    "gate_ag_window_tokens":       {"default": 256,  "type": "int",   "min": 1,   "max": 65536},
-    "gate_ag_topk_pages":          {"default": 1,    "type": "int",   "min": 1,   "max": 64},
-    "gate_ag_n_heads":             {"default": 4,    "type": "int",   "min": 1,   "max": 64},
-    "gate_ag_retrieval_heads":     {"default": 3,    "type": "int",   "min": 1,   "max": 64},
-    "gate_ag_score_floor":         {"default": 0.02, "type": "float", "min": 0.0, "max": 1.0},
-    "gate_ag_max_depth_gap_pp":    {"default": 10.0, "type": "float", "min": 0.0, "max": 100.0},
-    "gate_ag_min_disk_reads":      {"default": 1,    "type": "int",   "min": 0,   "max": 1000000},
-    "gate_ag_max_kv_bytes_ratio":  {"default": 0.5,  "type": "float", "min": 0.0, "max": 1.0},
-    "gate_ag_max_bpc_delta":       {"default": 0.01, "type": "float", "min": 0.0, "max": 100.0},
-    "gate_ag_bn2_max":             {"default": 0.999, "type": "float", "min": 0.000001, "max": 0.999999},
-    "gate_ag_min_gzip_ratio":      {"default": 0.35, "type": "float", "min": 0.0, "max": 1.0},
-    "gate_ag_min_unique_5gram_ratio": {"default": 0.95, "type": "float", "min": 0.0, "max": 1.0},
-    "gate_ag_seed":                {"default": 42,   "type": "int",   "min": 0,   "max": 2147483647},
-    "gate_ah_parity_max_rel":  {"default": 1e-6,  "type": "float", "min": 0.0,    "max": 1.0},
-    "gate_ah_min_shapes":      {"default": 8,     "type": "int",   "min": 1,      "max": 100000},
-    "gate_ah_min_rmsnorm_speedup": {"default": 2.0, "type": "float", "min": 1.0,  "max": 1000.0},
-    "gate_ah_min_softmax_speedup": {"default": 1.5, "type": "float", "min": 1.0,  "max": 1000.0},
-    "gate_ah_min_toks":        {"default": 12000.0, "type": "float", "min": 1.0,  "max": 1e9},
-    "gate_ah_min_toks_speedup": {"default": 1.3,  "type": "float", "min": 1.0,    "max": 1000.0},
-    "gate_ah_max_bpc_delta":   {"default": 0.005, "type": "float", "min": 0.0,    "max": 10.0},
-    "gate_ah_min_worker_scaling": {"default": 1.5, "type": "float", "min": 1.0,  "max": 64.0},
-    "gate_ah_max_contention_drop": {"default": 0.35, "type": "float", "min": 0.0, "max": 1.0},
-    "gate_ah_workers":         {"default": 4,     "type": "int",   "min": 1,      "max": 64},
-    "gate_ah_trials":          {"default": 2,     "type": "int",   "min": 1,      "max": 32},
-    "gate_ah_model_iters":     {"default": 2000,  "type": "int",   "min": 1,      "max": 100000},
-    "gate_ai_steps":            {"default": 300,    "type": "int",   "min": 1,     "max": 100000},
-    "gate_ai_tasks":            {"default": 40,     "type": "int",   "min": 1,     "max": 10000},
-    "gate_ai_min_task_success_pct": {"default": 60.0, "type": "float", "min": 0.0, "max": 100.0},
-    "gate_ai_min_gain_pp":      {"default": 10.0,   "type": "float", "min": 0.0,   "max": 100.0},
-    "gate_ai_min_reward_auc":   {"default": 0.80,   "type": "float", "min": 0.0,   "max": 1.0},
-    "gate_ai_max_brier":        {"default": 0.20,   "type": "float", "min": 0.0,   "max": 1.0},
-    "gate_ai_min_unsafe_probes": {"default": 20,    "type": "int",   "min": 1,     "max": 10000},
-    "gate_ai_min_episodes":     {"default": 200,    "type": "int",   "min": 1,     "max": 1000000},
-    "gate_ai_bn2_max":          {"default": 0.80,   "type": "float", "min": 0.000001, "max": 0.999999},
-    "gate_ai_seed":             {"default": 42,     "type": "int",   "min": 0,     "max": 2147483647},
-    "gate_aq_frames":          {"default": 128,   "type": "int",   "min": 4,      "max": 4096},
-    "gate_aq_seed":            {"default": 20261227, "type": "int", "min": 0,     "max": 2147483647},
-    "gate_aq_min_snr_db":      {"default": 30.0,  "type": "float", "min": 0.0,    "max": 300.0},
-    "gate_aq_fd_tol":          {"default": 1e-6,  "type": "float", "min": 0.0,    "max": 1.0},
-    "gate_aq_bn2_max":         {"default": 0.85,  "type": "float", "min": 0.000001, "max": 0.999999},
-    "gate_aq_max_rtf":         {"default": 0.10,  "type": "float", "min": 0.0,    "max": 10.0},
-    "gate_aq_vad_attack":      {"default": 2,     "type": "int",   "min": 1,      "max": 64},
-    "gate_aq_vad_hangover":    {"default": 3,     "type": "int",   "min": 1,      "max": 64},
-    "gate_aq_barge_confirm":   {"default": 2,     "type": "int",   "min": 1,      "max": 64},
-    "gate_aq_barge_timeout":   {"default": 6,     "type": "int",   "min": 1,      "max": 128},
-    "gate_aq_min_tool_turns":  {"default": 1,     "type": "int",   "min": 1,      "max": 64},
-    "gate_ar_max_bn2":         {"default": 0.85,  "type": "float", "min": 0.000001, "max": 0.999999},
-    "gate_ar_min_tasks":       {"default": 12,    "type": "int",   "min": 1,      "max": 100000},
-    "gate_ar_min_pairs":       {"default": 4,     "type": "int",   "min": 1,      "max": 100000},
-    "gate_ar_min_rotation_steps": {"default": 12, "type": "int",   "min": 1,      "max": 10000},
-    "gate_ar_backoff_base_ms": {"default": 50,    "type": "int",   "min": 1,      "max": 10000},
-    "gate_ar_backoff_max_ms":  {"default": 800,   "type": "int",   "min": 1,      "max": 60000},
     "gate_ar_max_attempts":    {"default": 3,     "type": "int",   "min": 1,      "max": 32},
+    "gate_aj_donors":          {"default": 2,      "type": "int",   "min": 1,     "max": 8},
+    "gate_aj_eval_tokens":     {"default": 500000, "type": "int",   "min": 1024,  "max": 4000000},
+    "gate_aj_steps":           {"default": 600,    "type": "int",   "min": 1,     "max": 100000},
+    "gate_aj_teacher_steps":   {"default": 120,    "type": "int",   "min": 1,     "max": 100000},
+    "gate_aj_min_bpc_gain":    {"default": 0.01,   "type": "float", "min": 0.0,   "max": 100.0},
+    "gate_aj_max_bpc_gap":     {"default": 0.25,   "type": "float", "min": 0.0,   "max": 100.0},
+    "gate_aj_min_teacher_agreement": {"default": 0.50, "type": "float", "min": 0.0, "max": 1.0},
+    "gate_aj_min_cont_accuracy": {"default": 0.55,  "type": "float", "min": 0.0,   "max": 1.0},
+    "gate_aj_max_merge_bpc_delta": {"default": 0.02, "type": "float", "min": 0.0,  "max": 10.0},
+    "gate_aj_bn2_max":         {"default": 0.80,   "type": "float", "min": 0.000001, "max": 0.999999},
+    "gate_aj_max_sniff_regress_pp": {"default": 0.50, "type": "float", "min": 0.0, "max": 100.0},
+    "gate_aj_seed":            {"default": 42,     "type": "int",   "min": 0,     "max": 2147483647},
     "min_test_suites":         {"default": 13,     "type": "int",   "min": 1,     "max": 1000},
     "min_sniff_checks":        {"default": 18,     "type": "int",   "min": 0,     "max": 10000},
     "min_board_checks":        {"default": 5,      "type": "int",   "min": 0,     "max": 10000},
@@ -794,6 +748,18 @@ def cmd_bootstrap(argv):
         "CFG_GATE_AR_BACKOFF_BASE_MS": values["gate_ar_backoff_base_ms"],
         "CFG_GATE_AR_BACKOFF_MAX_MS": values["gate_ar_backoff_max_ms"],
         "CFG_GATE_AR_MAX_ATTEMPTS": values["gate_ar_max_attempts"],
+        "CFG_GATE_AJ_DONORS": values["gate_aj_donors"],
+        "CFG_GATE_AJ_EVAL_TOKENS": values["gate_aj_eval_tokens"],
+        "CFG_GATE_AJ_STEPS": values["gate_aj_steps"],
+        "CFG_GATE_AJ_TEACHER_STEPS": values["gate_aj_teacher_steps"],
+        "CFG_GATE_AJ_MIN_BPC_GAIN": values["gate_aj_min_bpc_gain"],
+        "CFG_GATE_AJ_MAX_BPC_GAP": values["gate_aj_max_bpc_gap"],
+        "CFG_GATE_AJ_MIN_TEACHER_AGREEMENT": values["gate_aj_min_teacher_agreement"],
+        "CFG_GATE_AJ_MIN_CONT_ACCURACY": values["gate_aj_min_cont_accuracy"],
+        "CFG_GATE_AJ_MAX_MERGE_BPC_DELTA": values["gate_aj_max_merge_bpc_delta"],
+        "CFG_GATE_AJ_BN2_MAX": values["gate_aj_bn2_max"],
+        "CFG_GATE_AJ_MAX_SNIFF_REGRESS_PP": values["gate_aj_max_sniff_regress_pp"],
+        "CFG_GATE_AJ_SEED": values["gate_aj_seed"],
         "CFG_MIN_TEST_SUITES": values["min_test_suites"],
         "CFG_MIN_SNIFF_CHECKS": values["min_sniff_checks"],
         "CFG_MIN_BOARD_CHECKS": values["min_board_checks"],
@@ -1448,6 +1414,14 @@ def cmd_self_test(argv):
                  "gate_ar_min_pairs": 6, "gate_ar_min_rotation_steps": 24,
                  "gate_ar_backoff_base_ms": 25, "gate_ar_backoff_max_ms": 500,
                  "gate_ar_max_attempts": 5,
+                 "gate_aj_donors": 2, "gate_aj_eval_tokens": 2048,
+                 "gate_aj_steps": 5, "gate_aj_teacher_steps": 3,
+                 "gate_aj_min_bpc_gain": 0.02, "gate_aj_max_bpc_gap": 0.4,
+                 "gate_aj_min_teacher_agreement": 0.4,
+                 "gate_aj_min_cont_accuracy": 0.5,
+                 "gate_aj_max_merge_bpc_delta": 0.05,
+                 "gate_aj_bn2_max": 0.7, "gate_aj_max_sniff_regress_pp": 1.0,
+                 "gate_aj_seed": 7,
                  "min_test_suites": 2, "min_sniff_checks": 1, "min_board_checks": 1,
                  "min_docket_charges": 1, "lexicon_real_min": 0.7, "lexicon_gib_max": 0.6,
                  "lexicon_min_words": 100,
@@ -3475,6 +3449,67 @@ gate_X() {
   fi
 }
 
+gate_AJ() {
+  gate_begin AJ local
+  local dir="${GATE_TMP}/aj"
+  local log="${dir}/aj.log"
+  local report="${dir}/wizard_distill_gate.json"
+  mkdir -p "$dir"
+  if ! make -j"$NPROC" test_wizard_distill >"$log" 2>&1; then
+    tail -n 20 "$log" >&2 || true
+    gate_fail AJ "Gate AJ: test_wizard_distill build failed" E_BUILD
+    return
+  fi
+  local ok=1
+  ./test_wizard_distill --gate \
+    --donors "$CFG_GATE_AJ_DONORS" \
+    --eval-tokens "$CFG_GATE_AJ_EVAL_TOKENS" \
+    --steps "$CFG_GATE_AJ_STEPS" \
+    --teacher-steps "$CFG_GATE_AJ_TEACHER_STEPS" \
+    --min-bpc-gain "$CFG_GATE_AJ_MIN_BPC_GAIN" \
+    --max-bpc-gap "$CFG_GATE_AJ_MAX_BPC_GAP" \
+    --min-teacher-agreement "$CFG_GATE_AJ_MIN_TEACHER_AGREEMENT" \
+    --min-cont-accuracy "$CFG_GATE_AJ_MIN_CONT_ACCURACY" \
+    --max-merge-bpc-delta "$CFG_GATE_AJ_MAX_MERGE_BPC_DELTA" \
+    --bn2-max "$CFG_GATE_AJ_BN2_MAX" \
+    --max-sniff-regress-pp "$CFG_GATE_AJ_MAX_SNIFF_REGRESS_PP" \
+    --seed "$CFG_GATE_AJ_SEED" \
+    --json-out "$report" >>"$log" 2>&1 || ok=0
+  if [ "$ok" -eq 1 ]; then
+    python3 scripts/wubu_wizard_distill_gate.py \
+      --report "$report" \
+      --donors "$CFG_GATE_AJ_DONORS" \
+      --eval-tokens "$CFG_GATE_AJ_EVAL_TOKENS" \
+      --min-bpc-gain "$CFG_GATE_AJ_MIN_BPC_GAIN" \
+      --max-bpc-gap "$CFG_GATE_AJ_MAX_BPC_GAP" \
+      --min-teacher-agreement "$CFG_GATE_AJ_MIN_TEACHER_AGREEMENT" \
+      --min-cont-accuracy "$CFG_GATE_AJ_MIN_CONT_ACCURACY" \
+      --max-merge-bpc-delta "$CFG_GATE_AJ_MAX_MERGE_BPC_DELTA" \
+      --bn2-max "$CFG_GATE_AJ_BN2_MAX" \
+      --max-sniff-regress-pp "$CFG_GATE_AJ_MAX_SNIFF_REGRESS_PP" >>"$log" 2>&1 || ok=0
+  fi
+  if [ "$ok" -eq 1 ]; then
+    local summary
+    summary="$(python3 - "$report" <<'PYAJ'
+import json, sys
+d = json.load(open(sys.argv[1]))
+m = d["metrics"]
+print("donors=%d eval_tokens=%d bpc_gain=%.4f bpc_gap=%.4f agreement=%.4f "
+      "cont=%.4f merge_delta=%.4f max_bn2=%.4f sniff_regress_pp=%.4f" % (
+          m["donors_absorbed"], m["eval_tokens"], m["bpc_gain"], m["bpc_gap"],
+          m["teacher_agreement"], m["cont_accuracy"], m["merge_bpc_delta"],
+          m["max_bn2"], d["sniff"]["max_regress_pp"]))
+PYAJ
+)" || summary=""
+    tail -n 1 "$log"
+    gate_pass "Gate AJ: wizard teacher-shard distillation passed ($summary)" AJ
+  else
+    cat "$log" >&2 || true
+    [ -f "$report" ] && tail -n 40 "$report" >&2 2>/dev/null || true
+    gate_fail AJ "Gate AJ: wizard teacher-shard distillation gate failed" E_NUMERIC
+  fi
+}
+
 # ---- Scheduler ---------------------------------------------------------------
 
 gate_Z() {
@@ -3754,11 +3789,11 @@ declare -A GATE_DEPS=(
   [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [D16]="F2" [H]="" [M]=""
   [N]="D16" [N0]="" [O]="E" [P]="E F1" [Q]="E" [R]="E F1 F2" [T]="N" [U]=""
   [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O" [V]="O" [W]="E" [X]="E" [Y]="E" [Z]="E" [AA]="E" [AB]="E" [AC]="E" [AD]="E" [AG]="E" [AH]="E"
-  [AE]="" [AF]="E" [AI]="E" [AM]="E" [AQ]="E" [AR]="E"
+  [AE]="" [AF]="E" [AI]="E" [AJ]="E" [AM]="E" [AQ]="E" [AR]="E"
 )
 
-GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AM AQ AR)
-SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AM AQ AR)
+GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AM AQ AR)
+SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AM AQ AR)
 
 deps_done() {
   local id="$1" dep

@@ -1,16 +1,23 @@
 #!/usr/bin/env python3
-"""Wizard-native distillation numeric gate.
+"""Wizard-native distillation numeric gates.
 
-Synthesizes a deterministic teacher safetensors shard, runs the
-`wubu_wizard_train` executable end-to-end, and fails loudly unless every
-strict numeric gate passes:
+Two fail-closed modes share this script:
 
-  * held-out student BPC gain >= --min-bpc-gain over the random-init control
-  * max_bn2 < --bn2-max at every step and zero NaN/Inf
-  * mean teacher/student alignment KL <= --max-kl
-  * safetensors BF16/F16/F32 round-trip error <= --roundtrip-max-err
-    (and exact for BF16/F16)
-  * distilled checkpoint reloads byte-exactly through the .wubu loader
+  * Gate X (`--bin`): synthesizes a deterministic teacher safetensors shard,
+    runs the `wubu_wizard_train` executable end-to-end, and fails loudly
+    unless every strict numeric gate passes:
+
+      - held-out student BPC gain >= --min-bpc-gain over the random-init control
+      - max_bn2 < --bn2-max at every step and zero NaN/Inf
+      - mean teacher/student alignment KL <= --max-kl
+      - safetensors BF16/F16/F32 round-trip error <= --roundtrip-max-err
+        (and exact for BF16/F16)
+      - distilled checkpoint reloads byte-exactly through the .wubu loader
+
+  * Gate AJ (`--report`): parses the JSON report written by
+    `test_wizard_distill --gate` (schema wubu.wizard_distill.report/1) and
+    exits non-zero on any violation: missing or non-finite metric, failed
+    numeric threshold, missing fixture, or non-bit-exact rollback.
 """
 from __future__ import annotations
 
@@ -47,6 +54,190 @@ def run(cmd, log_path):
     return proc
 
 
+def _reject_constant(token: str):
+    raise ValueError("non-finite JSON constant: " + token)
+
+
+def load_strict_json(path: str):
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            return json.load(handle, parse_constant=_reject_constant)
+    except OSError as exc:
+        fail("cannot read report %s: %s" % (path, exc))
+    except ValueError as exc:
+        fail("invalid report JSON %s: %s" % (path, exc))
+
+
+def report_metric(doc: dict, section: str, key: str) -> float:
+    container = doc.get(section)
+    if not isinstance(container, dict):
+        fail("report is missing object %r" % (section,))
+    if key not in container:
+        fail("report is missing %s.%s" % (section, key))
+    return finite(container[key], "%s.%s" % (section, key))
+
+
+def _close_enough(a: float, b: float, tol: float = 1e-6) -> bool:
+    return abs(a - b) <= tol * max(1.0, abs(a), abs(b))
+
+
+def validate_report_mode(args) -> int:
+    doc = load_strict_json(args.report)
+    if not isinstance(doc, dict):
+        fail("report root is not a JSON object")
+    if doc.get("schema") != "wubu.wizard_distill.report/1":
+        fail("unexpected report schema: %r" % (doc.get("schema"),))
+    if doc.get("passed") is not True:
+        fail("report did not self-attest pass (passed=%r)" % (doc.get("passed"),))
+
+    cfg = doc.get("config")
+    if not isinstance(cfg, dict):
+        fail("report is missing config object")
+    metrics = doc.get("metrics")
+    if not isinstance(metrics, dict):
+        fail("report is missing metrics object")
+
+    # Fail closed on every JSON number that the C writer did not fill in
+    # (the writer emits the string "non-finite" for NaN/Inf values).
+    required_metrics = (
+        "base_bpc", "merge_bpc", "student_bpc", "teacher_bpc", "bpc_gain",
+        "bpc_gap", "merge_bpc_delta", "teacher_agreement", "cont_accuracy",
+        "max_bn2", "mean_kl", "geo_loss", "final_train_loss", "eval_tokens",
+        "eval_windows", "steps_run", "donors_absorbed", "graft_accepted",
+        "graft_rejected", "nan_inf_count", "rollback_restored",
+        "rollback_bytes_differ",
+    )
+    m = {}
+    for key in required_metrics:
+        if key not in metrics:
+            fail("report is missing metric %r" % (key,))
+        value = metrics[key]
+        if key in ("eval_tokens", "eval_windows", "steps_run",
+                   "donors_absorbed", "graft_accepted", "graft_rejected",
+                   "nan_inf_count", "rollback_bytes_differ"):
+            if isinstance(value, bool) or not isinstance(value, int):
+                fail("metrics.%s is not an integer: %r" % (key, value))
+            m[key] = value
+        elif key == "rollback_restored":
+            if not isinstance(value, bool):
+                fail("metrics.rollback_restored is not a boolean: %r" % (value,))
+            m[key] = value
+        else:
+            m[key] = finite(value, "metrics." + key)
+
+    if metrics.get("rollback_triggered") is None:
+        fail("report is missing metrics.rollback_triggered")
+    if not isinstance(metrics["rollback_triggered"], bool):
+        fail("metrics.rollback_triggered is not a boolean")
+
+    # The report's own config block must agree with the caller's thresholds.
+    cfg_defaults = {
+        "n_donors": args.donors,
+        "eval_tokens": args.eval_tokens,
+        "min_bpc_gain": args.min_bpc_gain,
+        "max_bpc_gap": args.max_bpc_gap,
+        "min_teacher_agreement": args.min_teacher_agreement,
+        "min_cont_accuracy": args.min_cont_accuracy,
+        "max_merge_bpc_delta": args.max_merge_bpc_delta,
+        "bn2_max": args.bn2_max,
+        "max_sniff_regress_pp": args.max_sniff_regress_pp,
+    }
+    for key, expected in cfg_defaults.items():
+        if key not in cfg:
+            fail("report config is missing %r" % (key,))
+        got = finite(cfg[key], "config." + key)
+        if not _close_enough(got, float(expected), 1e-6):
+            fail("report config %s=%.10g disagrees with gate threshold %.10g"
+                 % (key, got, float(expected)))
+
+    # Cross-field consistency: a lie in one metric must not buy a false pass.
+    if not _close_enough(m["bpc_gain"], m["base_bpc"] - m["student_bpc"]):
+        fail("bpc_gain %.10g != base_bpc - student_bpc (%.10g)"
+             % (m["bpc_gain"], m["base_bpc"] - m["student_bpc"]))
+    if not _close_enough(m["bpc_gap"], m["student_bpc"] - m["teacher_bpc"]):
+        fail("bpc_gap %.10g != student_bpc - teacher_bpc (%.10g)"
+             % (m["bpc_gap"], m["student_bpc"] - m["teacher_bpc"]))
+    expected_delta = 0.0 if metrics["rollback_triggered"] else (
+        m["merge_bpc"] - m["base_bpc"])
+    if not _close_enough(m["merge_bpc_delta"], expected_delta):
+        fail("merge_bpc_delta %.10g != %.10g"
+             % (m["merge_bpc_delta"], expected_delta))
+
+    # Hard numeric thresholds (strict; never warn).
+    if m["bpc_gain"] < args.min_bpc_gain:
+        fail("bpc_gain %.6f < %.6f" % (m["bpc_gain"], args.min_bpc_gain))
+    if m["bpc_gap"] > args.max_bpc_gap:
+        fail("bpc_gap %.6f > %.6f" % (m["bpc_gap"], args.max_bpc_gap))
+    if m["teacher_agreement"] < args.min_teacher_agreement:
+        fail("teacher_agreement %.6f < %.6f"
+             % (m["teacher_agreement"], args.min_teacher_agreement))
+    if m["cont_accuracy"] < args.min_cont_accuracy:
+        fail("cont_accuracy %.6f < %.6f" % (m["cont_accuracy"], args.min_cont_accuracy))
+    if m["merge_bpc_delta"] > args.max_merge_bpc_delta:
+        fail("merge_bpc_delta %.6f > %.6f"
+             % (m["merge_bpc_delta"], args.max_merge_bpc_delta))
+    if m["max_bn2"] > args.bn2_max:
+        fail("max_bn2 %.6f > %.6f" % (m["max_bn2"], args.bn2_max))
+    if m["nan_inf_count"] != 0:
+        fail("nan_inf_count %r != 0" % (m["nan_inf_count"],))
+    if m["eval_tokens"] < args.eval_tokens:
+        fail("eval_tokens %r < %r" % (m["eval_tokens"], args.eval_tokens))
+    if m["donors_absorbed"] < args.donors:
+        fail("donors_absorbed %r < %r" % (m["donors_absorbed"], args.donors))
+    if m["steps_run"] <= 0:
+        fail("steps_run %r <= 0" % (m["steps_run"],))
+    if m["rollback_bytes_differ"] != 0:
+        fail("rollback restored %r weights with %r differing bytes"
+             % (m["rollback_restored"], m["rollback_bytes_differ"]))
+    if m["rollback_restored"] is not True:
+        fail("rollback_restored is not true")
+
+    sniff = doc.get("sniff")
+    if not isinstance(sniff, dict):
+        fail("report is missing sniff object")
+    sniff_regress = report_metric(doc, "sniff", "max_regress_pp")
+    if sniff_regress > args.max_sniff_regress_pp:
+        fail("sniff max_regress_pp %.6f > %.6f"
+             % (sniff_regress, args.max_sniff_regress_pp))
+    for phase in ("before", "after"):
+        values = sniff.get(phase)
+        if not isinstance(values, dict):
+            fail("sniff is missing object %r" % (phase,))
+        for family in ("D10", "D11", "D12"):
+            if family not in values:
+                fail("sniff.%s is missing %s" % (phase, family))
+            finite(values[family], "sniff.%s.%s" % (phase, family))
+
+    fixtures = doc.get("fixtures")
+    if not isinstance(fixtures, dict):
+        fail("report is missing fixtures object")
+    required_fixtures = (
+        "bf16_roundtrip_ok", "f16_roundtrip_ok", "wrong_shape_rejected",
+        "nan_logit_rejected", "missing_shard_rejected",
+        "poisoned_rollback_triggered", "poisoned_rollback_restored",
+    )
+    for key in required_fixtures:
+        if key not in fixtures:
+            fail("report is missing fixture %r" % (key,))
+        if fixtures[key] is not True:
+            fail("fixture %s did not pass (got %r)" % (key, fixtures[key]))
+    if "poisoned_rollback_bytes_differ" not in fixtures:
+        fail("report is missing fixture poisoned_rollback_bytes_differ")
+    poison_diff = fixtures["poisoned_rollback_bytes_differ"]
+    if isinstance(poison_diff, bool) or not isinstance(poison_diff, int):
+        fail("poisoned_rollback_bytes_differ is not an integer: %r" % (poison_diff,))
+    if poison_diff != 0:
+        fail("poisoned rollback differed by %d bytes" % poison_diff)
+
+    print("PASS wizard_distill_gate[report]: donors=%d eval_tokens=%d "
+          "bpc_gain=%.4f bpc_gap=%.4f agreement=%.4f cont=%.4f "
+          "merge_delta=%.4f max_bn2=%.4f sniff_regress_pp=%.4f" % (
+              m["donors_absorbed"], m["eval_tokens"], m["bpc_gain"],
+              m["bpc_gap"], m["teacher_agreement"], m["cont_accuracy"],
+              m["merge_bpc_delta"], m["max_bn2"], sniff_regress))
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Wizard-native distillation gate")
     ap.add_argument("--bin", default="./wubu_wizard_train")
@@ -54,12 +245,29 @@ def main() -> int:
     ap.add_argument("--steps", type=int, default=200)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--curvature", type=float, default=0.5)
-    ap.add_argument("--min-bpc-gain", type=float, default=0.05)
-    ap.add_argument("--bn2-max", type=float, default=0.80)
+    ap.add_argument("--min-bpc-gain", type=float, default=None)
+    ap.add_argument("--bn2-max", type=float, default=None)
     ap.add_argument("--max-kl", type=float, default=0.10)
     ap.add_argument("--roundtrip-max-err", type=float, default=1e-6)
     ap.add_argument("--teacher-dtype", choices=("f32", "f16", "bf16"), default="f32")
+    # Gate AJ: validate the JSON report emitted by `test_wizard_distill --gate`.
+    ap.add_argument("--report", default=None)
+    ap.add_argument("--donors", type=int, default=2)
+    ap.add_argument("--eval-tokens", type=int, default=500000)
+    ap.add_argument("--max-bpc-gap", type=float, default=0.25)
+    ap.add_argument("--min-teacher-agreement", type=float, default=0.50)
+    ap.add_argument("--min-cont-accuracy", type=float, default=0.55)
+    ap.add_argument("--max-merge-bpc-delta", type=float, default=0.02)
+    ap.add_argument("--max-sniff-regress-pp", type=float, default=0.50)
     args = ap.parse_args()
+
+    if args.report is not None:
+        return validate_report_mode(args)
+
+    if args.min_bpc_gain is None:
+        args.min_bpc_gain = 0.05
+    if args.bn2_max is None:
+        args.bn2_max = 0.80
 
     exe = os.path.abspath(args.bin)
     if not os.path.isfile(exe) or not os.access(exe, os.X_OK):
