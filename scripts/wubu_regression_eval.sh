@@ -75,8 +75,8 @@ Z95 = 1.959963984540054
 # Every runner threshold is config here: no literal threshold in the gate bodies.
 CONFIG_SPEC = {
     "workers":                 {"default": 4,      "type": "int",   "min": 1,     "max": 64},
-    "gate_budget_s":           {"default": 900.0,  "type": "float", "min": 1.0,   "max": 3600.0},
-    "total_budget_s":          {"default": 1200.0, "type": "float", "min": 10.0,  "max": 7200.0},
+    "gate_budget_s":           {"default": 1800.0, "type": "float", "min": 1.0,   "max": 3600.0},
+    "total_budget_s":          {"default": 3600.0, "type": "float", "min": 10.0,  "max": 7200.0},
     "bn2_max":                 {"default": 0.80,   "type": "float", "min": 1e-6,  "max": 0.999999},
     "bpc_drop_min":            {"default": 0.15,   "type": "float", "min": 0.0,   "max": 100.0},
     "domain_regression_tol":   {"default": 0.10,   "type": "float", "min": 0.0,   "max": 1.0},

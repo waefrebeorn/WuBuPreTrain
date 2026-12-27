@@ -152,7 +152,14 @@ def _audit_cli_flags(main_src: str):
         seg = parse_loop[m.end():next_start]
         if idx + 1 < len(matches) and matches[idx + 1].start() < next_start:
             seg = parse_loop[m.end():next_start]
-        assigned = re.findall(r"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*", seg)
+        # Capture simple, struct-field, and array-element lvalues; record the
+        # root identifier so `wiz_opts.donors[n++] = ...` is recognized as an
+        # assignment to `wiz_opts` (the parsed flag payload).
+        assigned = re.findall(
+            r"(?<![A-Za-z0-9_.>])([A-Za-z_][A-Za-z0-9_]*)"
+            r"(?:\s*(?:\.\s*[A-Za-z_][A-Za-z0-9_]*|\[[^\]\n]*\]))*\s*=(?!=)",
+            seg,
+        )
         has_return = "return" in seg
         flags[flag] = assigned + (["<return>"] if has_return else [])
 

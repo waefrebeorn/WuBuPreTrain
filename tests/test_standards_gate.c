@@ -260,7 +260,9 @@ static void test_checkpoint_roundtrip(void)
     CHECK(wubu_seq_logits(&m, tokens, seq_len, 1u, logits_before) == 0,
           "round-trip pre-save logits");
 
-    const char *path = "/tmp/wubu_standards_gate_roundtrip.wubu";
+    char path[256];
+    snprintf(path, sizeof(path), "/tmp/wubu_standards_gate_roundtrip_%ld.wubu",
+             (long)getpid());
     unlink(path);
     CHECK(wubu_save(&m, path, false) == 0, "round-trip save");
 
@@ -282,6 +284,9 @@ static void test_checkpoint_roundtrip(void)
     wubu_free(&loaded);
     wubu_free(&m);
     unlink(path);
+    char journal[280];
+    snprintf(journal, sizeof(journal), "%s.journal", path);
+    unlink(journal);
 }
 
 /* ------------------------------------------------------------------ */
@@ -293,11 +298,16 @@ static void test_qwen_harness_self_test(void)
     const char *script = "scripts/wubu_qwen_eval.py";
     CHECK(access(script, R_OK) == 0, "qwen eval harness script present");
 
-    const char *out_path = "/tmp/wubu_standards_gate_qwen_selftest.json";
-    char command[512];
+    char out_path[256];
+    char err_path[256];
+    snprintf(out_path, sizeof(out_path),
+             "/tmp/wubu_standards_gate_qwen_selftest_%ld.json", (long)getpid());
+    snprintf(err_path, sizeof(err_path),
+             "/tmp/wubu_standards_gate_qwen_selftest_%ld.err", (long)getpid());
+    char command[768];
     snprintf(command, sizeof(command),
-             "python3 %s --self-test > '%s' 2>/tmp/wubu_standards_gate_qwen_selftest.err",
-             script, out_path);
+             "python3 %s --self-test > '%s' 2>'%s'",
+             script, out_path, err_path);
     int rc = system(command);
     CHECK(rc == 0, "wubu_qwen_eval.py --self-test exited 0 (rc=%d)", rc);
 
@@ -312,7 +322,7 @@ static void test_qwen_harness_self_test(void)
     }
     CHECK(passed_marker, "qwen eval self-test output reports self_test PASS");
     unlink(out_path);
-    unlink("/tmp/wubu_standards_gate_qwen_selftest.err");
+    unlink(err_path);
 }
 
 int main(void)
