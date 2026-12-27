@@ -215,7 +215,9 @@ _PHYSICS_RE = re.compile(
     r"params=(\d+)->(\d+)\s+eff_rank=([0-9eE+\-.]+)\s+null=([0-9eE+\-.]+)\s+"
     r"fisher=([0-9eE+\-.]+)\s+bn2=([0-9eE+\-.]+)\s+cvel=([0-9eE+\-.]+)\s+"
     r"bpc=([0-9eE+\-.]+)\s+slope=([0-9eE+\-.]+)\s+loops=(\d+)\s+"
-    r"floor=([0-9eE+\-.]+)\s+\|\s+(.*)$"
+    r"floor=([0-9eE+\-.]+)\s+"
+    r"(?:max_logit_delta=([0-9eE+\-.]+)\s+)?"
+    r"\|\s+(.*)$"
 )
 _PARAMS_RE = re.compile(r"Training (\d+) params")
 _EVAL_BPC_RE = re.compile(r"BPC=([0-9]+(?:\.[0-9]+)?)")
@@ -230,7 +232,8 @@ def parse_telemetry(text):
         if not match:
             continue
         (step, mode, kind, params_before, params_after, eff_rank, null_ratio,
-         fisher, bn2, cvel, bpc, slope, loops, floor, reason) = match.groups()
+         fisher, bn2, cvel, bpc, slope, loops, floor,
+         max_logit_delta, reason) = match.groups()
         rollback = "rollback" in reason.lower()
         samples.append({
             "step": int(step),
@@ -248,6 +251,8 @@ def parse_telemetry(text):
             "bpc_slope": float(slope),
             "loops": int(loops),
             "energy_floor": float(floor),
+            "max_logit_delta": (float(max_logit_delta)
+                                if max_logit_delta is not None else None),
             "reason": reason.strip(),
             "rollback": rollback,
         })

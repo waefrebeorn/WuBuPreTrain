@@ -2453,7 +2453,9 @@ static void print_usage(const char *prog)
            "             [--physics-scale off|auto|grow|shrink] [--scale-check-every N]\n"
            "             [--scale-min-params N] [--scale-max-params N] [--scale-eff-rank-high F]\n"
            "             [--scale-eff-rank-low F] [--scale-bn2-thresh F] [--scale-energy-floor F]\n"
-           "             [--scale-max-bpc-delta F] [--ball-lora-rank R] [--ball-lora-alpha A]\n"
+           "             [--scale-max-bpc-delta F] [--scale-parity-tol F] [--scale-json <out.json>]\n"
+           "             [--scale-stall-slope F] [--scale-stall-curv-vel F] [--scale-degrade-slope F]\n"
+           "             [--ball-lora-rank R] [--ball-lora-alpha A]\n"
            "             [--elr-one-loop-frac F] [--riemann-opt] [--curriculum]\n"
            "             [--nemo-opt] [--nemo-lr F] [--nemo-curvature C] [--nemo-target-bn2 F]\n"
            "             [--nemo-ns-steps N] [--nemo-max-tangent F] [--nemo-margin F] [--nemo-closure F]\n"
@@ -2905,6 +2907,11 @@ int main(int argc, char **argv)
     double scale_entropy_high = -1.0;
     double scale_entropy_low = -1.0;
     double scale_interior_bound = -1.0;
+    double scale_parity_tol = -1.0;
+    double scale_stall_slope = -1.0;
+    double scale_stall_curv_vel = -1.0;
+    double scale_degrade_slope = -1.0;
+    const char *scale_json_path = NULL;
     int    scale_ffn_step = 0;
     int    scale_min_d_ff = 0;
     int    ball_lora_rank = 0;
@@ -3564,6 +3571,16 @@ int main(int argc, char **argv)
             scale_ffn_step = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--scale-min-d-ff") == 0 && i + 1 < argc) {
             scale_min_d_ff = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--scale-parity-tol") == 0 && i + 1 < argc) {
+            scale_parity_tol = atof(argv[++i]);
+        } else if (strcmp(argv[i], "--scale-stall-slope") == 0 && i + 1 < argc) {
+            scale_stall_slope = atof(argv[++i]);
+        } else if (strcmp(argv[i], "--scale-stall-curv-vel") == 0 && i + 1 < argc) {
+            scale_stall_curv_vel = atof(argv[++i]);
+        } else if (strcmp(argv[i], "--scale-degrade-slope") == 0 && i + 1 < argc) {
+            scale_degrade_slope = atof(argv[++i]);
+        } else if (strcmp(argv[i], "--scale-json") == 0 && i + 1 < argc) {
+            scale_json_path = argv[++i];
         } else if (strcmp(argv[i], "--ball-lora-rank") == 0 && i + 1 < argc) {
             ball_lora_rank = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--ball-lora-alpha") == 0 && i + 1 < argc) {
@@ -4096,6 +4113,10 @@ int main(int argc, char **argv)
     if (scale_entropy_high >= 0.0) scale_cfg.entropy_high = scale_entropy_high;
     if (scale_entropy_low >= 0.0) scale_cfg.entropy_low = scale_entropy_low;
     if (scale_interior_bound > 0.0) scale_cfg.interior_bound = scale_interior_bound;
+    if (scale_parity_tol >= 0.0) scale_cfg.logit_parity_tol = scale_parity_tol;
+    if (scale_stall_slope >= 0.0) scale_cfg.stall_bpc_slope = scale_stall_slope;
+    if (scale_stall_curv_vel >= 0.0) scale_cfg.stall_curv_vel = scale_stall_curv_vel;
+    if (scale_degrade_slope >= 0.0) scale_cfg.degrade_bpc_slope = scale_degrade_slope;
     if (scale_ffn_step > 0) scale_cfg.ffn_step = (uint32_t)scale_ffn_step;
     if (scale_min_d_ff > 0) scale_cfg.min_d_ff = (uint32_t)scale_min_d_ff;
     if (scale_cfg.check_every == 0u) scale_cfg.check_every = 50u;
@@ -4802,6 +4823,11 @@ int main(int argc, char **argv)
             } else {
                 WuBuPhysicsTracker tracker;
                 wubu_physics_tracker_init(&tracker);
+                WuBuScaleSummary summary;
+                memset(&summary, 0, sizeof(summary));
+                summary.params_start = m.n_params;
+                WuBuScaleEvent *events = NULL;
+                size_t n_events = 0u, cap_events = 0u;
                 int remaining = steps;
                 uint64_t total_steps = 0u, total_tokens = 0u;
                 double total_elapsed = 0.0;
@@ -4817,6 +4843,8 @@ int main(int argc, char **argv)
                     total_steps += cst.steps_done;
                     total_tokens += cst.total_tokens;
                     total_elapsed += cst.elapsed_sec;
+                    summary.flops_total += (double)cst.total_tokens *
+                                           wubu_scale_estimate_flops_per_token(&m.cfg);
                     remaining -= chunk;
                     st = cst;
 
@@ -4827,24 +4855,121 @@ int main(int argc, char **argv)
                     WuBuPhysicsTelemetry tel;
                     memset(&tel, 0, sizeof(tel));
                     if (wubu_physics_telemetry(&m, probe, probe_len, 256u, 64u, &tracker, &tel) == 0) {
+                        if (summary.bpc_start == 0.0 && isfinite(tel.bpc))
+                            summary.bpc_start = tel.bpc;
+                        if (isfinite(tel.bpc)) summary.bpc_final = tel.bpc;
+                        if (tel.max_bn2 > summary.max_bn2) summary.max_bn2 = tel.max_bn2;
                         WuBuScaleDecision dec = wubu_scale_decide(&m, &scale_cfg, &tel);
                         WuBuScaleDecision eff = dec;
                         size_t params_before = m.n_params;
-                        if (dec.kind != WUBU_SCALE_HOLD)
+                        double max_logit_delta = 0.0;
+                        double bpc_before = tel.bpc;
+                        double bpc_after = tel.bpc;
+                        if (dec.kind != WUBU_SCALE_HOLD) {
+                            WuBuModel before_snap;
+                            bool have_snap = wubu_model_snapshot_alloc(&before_snap, &m) == 0;
+                            double bn2_before = tel.max_bn2;
+                            if (wubu_scale_eval_bpc(&m, probe, probe_len, &bpc_before,
+                                                    &bn2_before) != 0)
+                                bpc_before = tel.bpc;
                             (void)wubu_scale_apply(&m, &dec, &scale_cfg, probe, probe_len, &eff);
+                            if (have_snap) {
+                                size_t n_probe = (probe_len < (size_t)m.cfg.ctx_len)
+                                               ? probe_len : (size_t)m.cfg.ctx_len;
+                                if (n_probe > 0u)
+                                    (void)wubu_scale_logits_delta(&before_snap, &m, probe,
+                                                                  n_probe, &max_logit_delta);
+                                wubu_model_snapshot_free(&before_snap);
+                            }
+                            double bn2_after = tel.max_bn2;
+                            (void)wubu_scale_eval_bpc(&m, probe, probe_len, &bpc_after, &bn2_after);
+                            if (isfinite(bn2_after) && bn2_after > summary.max_bn2)
+                                summary.max_bn2 = bn2_after;
+                            if ((eff.kind == WUBU_SCALE_GROW_BALL ||
+                                 eff.kind == WUBU_SCALE_GROW_FFN) &&
+                                max_logit_delta > summary.max_logit_delta)
+                                summary.max_logit_delta = max_logit_delta;
+                            if (n_events == cap_events) {
+                                size_t ncap = (cap_events == 0u) ? 8u : cap_events * 2u;
+                                WuBuScaleEvent *grown =
+                                    (WuBuScaleEvent *)realloc(events, ncap * sizeof(*events));
+                                if (grown) { events = grown; cap_events = ncap; }
+                            }
+                            bool rolled_back = (strstr(eff.reason, "rollback") != NULL);
+                            if (rolled_back) summary.rollback_events++;
+                            if (n_events < cap_events) {
+                                WuBuScaleEvent *ev = &events[n_events++];
+                                memset(ev, 0, sizeof(*ev));
+                                ev->step = m.step;
+                                wubu_scale_decision_name(eff.kind, ev->kind, sizeof(ev->kind));
+                                ev->params_before = params_before;
+                                ev->params_after = m.n_params;
+                                ev->max_logit_delta = max_logit_delta;
+                                ev->bpc_before = bpc_before;
+                                ev->bpc_after = bpc_after;
+                                ev->max_bn2 = tel.max_bn2;
+                                ev->effective_rank_fraction = tel.effective_rank_fraction;
+                                ev->null_space_ratio = tel.null_space_ratio;
+                                ev->fisher_rao_trace = tel.fisher_rao_trace;
+                                ev->entropy = tel.entropy;
+                                ev->loops = m.cfg.n_loops ? m.cfg.n_loops : 1u;
+                                snprintf(ev->reason, sizeof(ev->reason), "%s", eff.reason);
+                            }
+                            if (!rolled_back) {
+                                if (eff.kind == WUBU_SCALE_GROW_LOOP ||
+                                    eff.kind == WUBU_SCALE_GROW_FFN ||
+                                    eff.kind == WUBU_SCALE_GROW_BALL)
+                                    summary.grow_events++;
+                                else if (eff.kind == WUBU_SCALE_SHRINK_LOOP ||
+                                         eff.kind == WUBU_SCALE_SHRINK_FFN ||
+                                         eff.kind == WUBU_SCALE_SHRINK_BALL)
+                                    summary.shrink_events++;
+                            }
+                        } else {
+                            summary.hold_events++;
+                        }
                         char kind[32];
                         wubu_scale_decision_name(eff.kind, kind, sizeof(kind));
                         printf("[WuBu physics-scale] step=%llu mode=%s kind=%s params=%zu->%zu "
                                "eff_rank=%.4f null=%.4f fisher=%.3e bn2=%.4f cvel=%.3e "
-                               "bpc=%.4f slope=%.3e loops=%u floor=%.3f | %s\n",
+                               "bpc=%.4f slope=%.3e loops=%u floor=%.3f "
+                               "max_logit_delta=%.3e | %s\n",
                                (unsigned long long)m.step, physics_scale_mode, kind,
                                params_before, m.n_params,
                                tel.effective_rank_fraction, tel.null_space_ratio,
                                tel.fisher_rao_trace, tel.max_bn2, tel.curvature_velocity,
                                tel.bpc, tel.bpc_slope,
                                m.cfg.n_loops ? m.cfg.n_loops : 1u,
-                               scale_cfg.energy_floor, eff.reason);
+                               scale_cfg.energy_floor, max_logit_delta, eff.reason);
                         fflush(stdout);
+                    }
+                }
+                summary.params_final = m.n_params;
+                summary.tokens = total_tokens;
+                summary.flops_per_token = wubu_scale_estimate_flops_per_token(&m.cfg);
+                summary.peak_rss_bytes = wubu_process_peak_rss_bytes();
+                if (scale_json_path && scale_json_path[0]) {
+                    int jrc = wubu_scale_write_json(scale_json_path, physics_scale_mode,
+                                                    &summary, events, n_events);
+                    if (jrc == 0) {
+                        printf("[WuBu physics-scale-json] path=%s params=%zu->%zu "
+                               "flops=%.3e flops_per_token=%.1f peak_rss_bytes=%zu "
+                               "max_bn2=%.4f max_logit_delta=%.3e events=%zu\n",
+                               scale_json_path, summary.params_start, summary.params_final,
+                               summary.flops_total, summary.flops_per_token,
+                               summary.peak_rss_bytes, summary.max_bn2,
+                               summary.max_logit_delta, n_events);
+                    } else {
+                        fprintf(stderr, "WARNING: --scale-json write failed rc=%d path=%s\n",
+                                jrc, scale_json_path);
+                    }
+                    fflush(stdout);
+                }
+                free(events);
+                if (rc == 0 && save_path && save_path[0]) {
+                    if (wubu_save(&m, save_path, save_opt) != 0) {
+                        fprintf(stderr, "ERROR: failed to save %s after physics-scale\n", save_path);
+                        rc = 1;
                     }
                 }
                 st.steps_done = total_steps;
