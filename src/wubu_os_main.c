@@ -6,6 +6,7 @@
  */
 #include "wubu_nemo_gym.h"
 #include "wubu_os.h"
+#include "wubu_os_shell.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -21,6 +22,8 @@ static void print_usage(FILE *f)
         "  wubuos --gym-eval [gym options]\n"
         "  wubuos --auto-experiment [gym options]\n"
         "  wubuos --gym-harden [gym options]\n"
+        "  wubuos --shell-cmd CMD [shell options]\n"
+        "  wubuos --shell-replay [shell options]\n"
         "\n"
         "Options:\n"
         "  --queue-depth N            bounded scheduler queue (power of two)\n"
@@ -77,6 +80,26 @@ static void print_usage(FILE *f)
         "  --gym-tool-timeout-ms N    tool timeout threshold in ms\n"
         "  --gym-harden-episodes N    hardener episodes per perturbation\n"
         "  --gym-seed N               train seed (held-out seed is derived)\n"
+        "  --shell-cmd CMD            execute one command in a persistent sandboxed session\n"
+        "  --shell-replay             replay the committed session journal (no execution)\n"
+        "  --shell-root PATH          sandbox command root (default /tmp/wubuos_shell_sandbox)\n"
+        "  --shell-state PATH         host-owned session state directory\n"
+        "  --shell-id ID              persistent session identifier\n"
+        "  --shell-timeout-ms N       per-command wall-clock timeout\n"
+        "  --shell-poll-ms N          cancellation/timeout poll slice\n"
+        "  --shell-max-output N       captured stdout+stderr byte cap\n"
+        "  --shell-max-commands N     session command cap\n"
+        "  --shell-max-rss-kb N       child RLIMIT_AS ceiling in KiB\n"
+        "  --shell-max-procs N        child RLIMIT_NPROC ceiling\n"
+        "  --shell-max-cpu-sec N      child RLIMIT_CPU ceiling in seconds\n"
+        "  --shell-allow-network      enable the network capability\n"
+        "  --shell-allow-env          enable $ / backtick / backslash expansion\n"
+        "  --shell-no-background      deny & background jobs\n"
+        "  --shell-no-compound        deny ; && || | chains\n"
+        "  --shell-no-redirect        deny < > redirections\n"
+        "  --shell-journal-sync       fsync every journal/telemetry write\n"
+        "  --shell-no-telemetry       disable NDJSON telemetry events\n"
+        "  --shell-deny-cmd NAME      add a command name to the deny list\n"
         "  --help                     show this help\n");
 }
 
@@ -181,6 +204,12 @@ enum {
     GYM_MODE_HARDEN = 3
 };
 
+enum {
+    SHELL_MODE_NONE = 0,
+    SHELL_MODE_RUN = 1,
+    SHELL_MODE_REPLAY = 2
+};
+
 static void gym_scale_nesting(WuBuNemoGymConfig *gcfg)
 {
     static const double fractions[WUBU_GYM_NEST_MAX] = {0.25, 0.50, 0.75, 0.90};
@@ -196,7 +225,9 @@ static void gym_scale_nesting(WuBuNemoGymConfig *gcfg)
 static int parse_cli(int argc, char **argv, WuBuOSConfig *cfg,
                      WuBuNemoGymConfig *gcfg, int *gym_mode,
                      bool *run_smoke, const char **tool_eval,
-                     uint64_t *syscalls, bool *json_out)
+                     uint64_t *syscalls, bool *json_out,
+                     WuBuOSShellConfig *scfg, int *shell_mode,
+                     const char **shell_cmd)
 {
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -324,6 +355,59 @@ static int parse_cli(int argc, char **argv, WuBuOSConfig *cfg,
             gcfg->train_seed = seed;
             gcfg->heldout_seed = seed + 1u;
             gcfg->harden_seed = seed ^ 0x5DEECE66Dull;
+        } else if (strcmp(a, "--shell-cmd") == 0) {
+            if (i + 1 >= argc) return -1;
+            *shell_cmd = argv[++i];
+            *shell_mode = SHELL_MODE_RUN;
+        } else if (strcmp(a, "--shell-replay") == 0) {
+            *shell_mode = SHELL_MODE_REPLAY;
+        } else if (strcmp(a, "--shell-root") == 0) {
+            if (i + 1 >= argc) return -1;
+            snprintf(scfg->sandbox_root, sizeof(scfg->sandbox_root), "%s", argv[++i]);
+        } else if (strcmp(a, "--shell-state") == 0) {
+            if (i + 1 >= argc) return -1;
+            snprintf(scfg->state_dir, sizeof(scfg->state_dir), "%s", argv[++i]);
+        } else if (strcmp(a, "--shell-id") == 0) {
+            if (i + 1 >= argc) return -1;
+            snprintf(scfg->session_id, sizeof(scfg->session_id), "%s", argv[++i]);
+        } else if (strcmp(a, "--shell-timeout-ms") == 0) {
+            if (i + 1 >= argc || parse_u32(argv[++i], &scfg->timeout_ms) != 0) return -1;
+        } else if (strcmp(a, "--shell-poll-ms") == 0) {
+            if (i + 1 >= argc || parse_u32(argv[++i], &scfg->poll_slice_ms) != 0) return -1;
+        } else if (strcmp(a, "--shell-max-output") == 0) {
+            if (i + 1 >= argc || parse_u32(argv[++i], &scfg->max_output_bytes) != 0) return -1;
+        } else if (strcmp(a, "--shell-max-commands") == 0) {
+            if (i + 1 >= argc || parse_u32(argv[++i], &scfg->max_commands) != 0) return -1;
+        } else if (strcmp(a, "--shell-max-journal") == 0) {
+            if (i + 1 >= argc || parse_u32(argv[++i], &scfg->max_journal_records) != 0) return -1;
+        } else if (strcmp(a, "--shell-max-telemetry") == 0) {
+            if (i + 1 >= argc || parse_u32(argv[++i], &scfg->max_telemetry_records) != 0) return -1;
+        } else if (strcmp(a, "--shell-max-rss-kb") == 0) {
+            if (i + 1 >= argc || parse_u64(argv[++i], &scfg->max_rss_kb) != 0) return -1;
+        } else if (strcmp(a, "--shell-max-procs") == 0) {
+            if (i + 1 >= argc || parse_u32(argv[++i], &scfg->max_procs) != 0) return -1;
+        } else if (strcmp(a, "--shell-max-cpu-sec") == 0) {
+            if (i + 1 >= argc || parse_u32(argv[++i], &scfg->max_cpu_seconds) != 0) return -1;
+        } else if (strcmp(a, "--shell-allow-network") == 0) {
+            scfg->allow_network = true;
+        } else if (strcmp(a, "--shell-allow-env") == 0) {
+            scfg->allow_env_expansion = true;
+        } else if (strcmp(a, "--shell-no-background") == 0) {
+            scfg->allow_background = false;
+        } else if (strcmp(a, "--shell-no-compound") == 0) {
+            scfg->allow_compound = false;
+        } else if (strcmp(a, "--shell-no-redirect") == 0) {
+            scfg->allow_redirect = false;
+        } else if (strcmp(a, "--shell-journal-sync") == 0) {
+            scfg->journal_sync = true;
+        } else if (strcmp(a, "--shell-no-telemetry") == 0) {
+            scfg->telemetry_enabled = false;
+        } else if (strcmp(a, "--shell-deny-cmd") == 0) {
+            if (i + 1 >= argc) return -1;
+            if (scfg->deny_command_count >= WUBU_OS_SHELL_DENY_MAX) return -1;
+            snprintf(scfg->deny_commands[scfg->deny_command_count],
+                     WUBU_OS_SHELL_DENY_LEN, "%s", argv[++i]);
+            scfg->deny_command_count++;
         } else {
             fprintf(stderr, "wubuos: unknown option '%s'\n", a);
             return -1;
@@ -400,22 +484,111 @@ static int run_gym_mode(int gym_mode, const WuBuNemoGymConfig *gcfg)
     return 2;
 }
 
+static int run_shell_mode(int shell_mode, const WuBuOSShellConfig *scfg,
+                          const char *cmd)
+{
+    int vrc = wubu_os_shell_validate_config(scfg);
+    if (vrc != WUBU_OS_SHELL_OK) {
+        fprintf(stderr, "wubuos: invalid shell config rc=%d\n", vrc);
+        return 3;
+    }
+    WuBuOSShellSession session;
+    int rc = wubu_os_shell_session_open(&session, scfg);
+    if (rc != WUBU_OS_SHELL_OK) {
+        fprintf(stderr, "wubuos: shell session open failed rc=%d\n", rc);
+        return 3;
+    }
+
+    if (shell_mode == SHELL_MODE_REPLAY) {
+        WuBuOSShellReplayReport rep;
+        rc = wubu_os_shell_session_replay(&session, &rep);
+        printf("{\n");
+        printf("  \"ok\": %s,\n", (rc == WUBU_OS_SHELL_OK && rep.ok) ? "true" : "false");
+        printf("  \"mode\": \"replay\",\n");
+        printf("  \"session_id\": \"%s\",\n", scfg->session_id);
+        printf("  \"records\": %llu,\n", (unsigned long long)rep.records);
+        printf("  \"last_seq\": %llu,\n", (unsigned long long)rep.last_seq);
+        printf("  \"mismatches\": %llu,\n", (unsigned long long)rep.mismatches);
+        printf("  \"torn_tail_bytes\": %llu,\n", (unsigned long long)rep.torn_tail_bytes);
+        printf("  \"corruption_detected\": %s,\n",
+               rep.corruption_detected ? "true" : "false");
+        printf("  \"cwd\": \"");
+        json_escape(stdout, rep.cwd_rel);
+        printf("\",\n");
+        printf("  \"state_hash\": \"%016llx\"\n",
+               (unsigned long long)rep.state_hash);
+        printf("}\n");
+        (void)wubu_os_shell_session_close(&session);
+        return (rc == WUBU_OS_SHELL_OK && rep.ok) ? 0 : 1;
+    }
+
+    WuBuOSShellResult res;
+    memset(&res, 0, sizeof(res));
+    rc = wubu_os_shell_session_run(&session, cmd, &res);
+    WuBuOSShellStats st;
+    wubu_os_shell_stats(&session, &st);
+
+    printf("{\n");
+    printf("  \"ok\": %s,\n", (rc == WUBU_OS_SHELL_OK && res.exit_code == 0) ? "true" : "false");
+    printf("  \"mode\": \"exec\",\n");
+    printf("  \"session_id\": \"%s\",\n", scfg->session_id);
+    printf("  \"seq\": %llu,\n", (unsigned long long)res.seq);
+    printf("  \"policy\": \"%s\",\n", wubu_os_shell_policy_name(res.policy));
+    printf("  \"denied\": %s,\n", res.denied ? "true" : "false");
+    printf("  \"escape_attempt\": %s,\n", res.escape_attempt ? "true" : "false");
+    printf("  \"exit_code\": %d,\n", res.exit_code);
+    printf("  \"term_signal\": %d,\n", res.term_signal);
+    printf("  \"timed_out\": %s,\n", res.timed_out ? "true" : "false");
+    printf("  \"cancelled\": %s,\n", res.cancelled ? "true" : "false");
+    printf("  \"duration_us\": %llu,\n", (unsigned long long)res.duration_us);
+    printf("  \"cpu_us\": %llu,\n", (unsigned long long)res.cpu_us);
+    printf("  \"max_rss_kb\": %llu,\n", (unsigned long long)res.max_rss_kb);
+    printf("  \"output_bytes\": %u,\n", res.output_bytes);
+    printf("  \"output_truncated\": %s,\n", res.output_truncated ? "true" : "false");
+    printf("  \"orphan_reaped\": %llu,\n", (unsigned long long)res.orphan_reaped);
+    printf("  \"orphan_process_count\": %llu,\n",
+           (unsigned long long)st.orphan_process_count);
+    printf("  \"sandbox_escapes_blocked\": %llu,\n",
+           (unsigned long long)st.sandbox_escapes);
+    printf("  \"journal_records\": %llu,\n", (unsigned long long)st.journal_records);
+    printf("  \"telemetry_events\": %llu,\n", (unsigned long long)st.telemetry_events);
+    printf("  \"artifact_path\": \"");
+    json_escape(stdout, res.artifact_path);
+    printf("\",\n");
+    printf("  \"output_preview\": \"");
+    json_escape(stdout, res.output);
+    printf("\"\n}\n");
+
+    (void)wubu_os_shell_session_close(&session);
+    if (rc == WUBU_OS_SHELL_OK && res.exit_code == 0) return 0;
+    return 1;
+}
+
 int main(int argc, char **argv)
 {
     WuBuOSConfig cfg;
     wubu_os_default_config(&cfg);
     WuBuNemoGymConfig gcfg;
     wubu_nemo_gym_default_config(&gcfg);
+    WuBuOSShellConfig scfg;
+    wubu_os_shell_default_config(&scfg);
     int gym_mode = GYM_MODE_NONE;
+    int shell_mode = SHELL_MODE_NONE;
     bool run_smoke = false;
     bool json_out = false;
     const char *tool_eval = NULL;
+    const char *shell_cmd = NULL;
     uint64_t syscalls = 0u;
 
     if (parse_cli(argc, argv, &cfg, &gcfg, &gym_mode, &run_smoke, &tool_eval,
-                  &syscalls, &json_out) != 0) {
+                  &syscalls, &json_out, &scfg, &shell_mode, &shell_cmd) != 0) {
         print_usage(stderr);
         return 2;
+    }
+
+    if (shell_mode != SHELL_MODE_NONE) {
+        return run_shell_mode(shell_mode, &scfg,
+                              shell_cmd ? shell_cmd : "");
     }
 
     if (gym_mode != GYM_MODE_NONE) {
