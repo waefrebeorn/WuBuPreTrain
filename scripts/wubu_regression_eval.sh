@@ -127,6 +127,13 @@ CONFIG_SPEC = {
     "gate_ab_attn_bn2_max":           {"default": 0.999, "type": "float", "min": 1e-6, "max": 0.999999},
     "gate_ab_min_shapes":             {"default": 6,    "type": "int",   "min": 1,    "max": 1000},
     "gate_ab_require_all_isas":       {"default": 1,    "type": "int",   "min": 0,    "max": 1},
+    "gate_ad_min_resets":      {"default": 3,      "type": "int",   "min": 1,     "max": 1000},
+    "gate_ad_min_recall":      {"default": 0.90,   "type": "float", "min": 0.0,   "max": 1.0},
+    "gate_ad_needle_tokens":   {"default": 1048576, "type": "int",  "min": 1024,  "max": 1048576},
+    "gate_ad_min_turns":       {"default": 50,     "type": "int",   "min": 1,     "max": 100000},
+    "gate_ad_max_amplification": {"default": 1.1,  "type": "float", "min": 0.0,   "max": 1000.0},
+    "gate_ad_bn2_max":         {"default": 0.80,   "type": "float", "min": 0.000001, "max": 0.999999},
+    "gate_ad_seed":            {"default": 42,     "type": "int",   "min": 0,     "max": 2147483647},
     "min_test_suites":         {"default": 13,     "type": "int",   "min": 1,     "max": 1000},
     "min_sniff_checks":        {"default": 18,     "type": "int",   "min": 0,     "max": 10000},
     "min_board_checks":        {"default": 5,      "type": "int",   "min": 0,     "max": 10000},
@@ -563,6 +570,13 @@ def cmd_bootstrap(argv):
         "CFG_GATE_AB_ATTN_BN2_MAX": values["gate_ab_attn_bn2_max"],
         "CFG_GATE_AB_MIN_SHAPES": values["gate_ab_min_shapes"],
         "CFG_GATE_AB_REQUIRE_ALL_ISAS": values["gate_ab_require_all_isas"],
+        "CFG_GATE_AD_MIN_RESETS": values["gate_ad_min_resets"],
+        "CFG_GATE_AD_MIN_RECALL": values["gate_ad_min_recall"],
+        "CFG_GATE_AD_NEEDLE_TOKENS": values["gate_ad_needle_tokens"],
+        "CFG_GATE_AD_MIN_TURNS": values["gate_ad_min_turns"],
+        "CFG_GATE_AD_MAX_AMPLIFICATION": values["gate_ad_max_amplification"],
+        "CFG_GATE_AD_BN2_MAX": values["gate_ad_bn2_max"],
+        "CFG_GATE_AD_SEED": values["gate_ad_seed"],
         "CFG_MIN_TEST_SUITES": values["min_test_suites"],
         "CFG_MIN_SNIFF_CHECKS": values["min_sniff_checks"],
         "CFG_MIN_BOARD_CHECKS": values["min_board_checks"],
@@ -1139,6 +1153,10 @@ def cmd_self_test(argv):
                  "gate_ab_attn_score_max_err": 1e-5,
                  "gate_ab_attn_bn2_max": 0.9,
                  "gate_ab_min_shapes": 3, "gate_ab_require_all_isas": 0,
+                 "gate_ad_min_resets": 4, "gate_ad_min_recall": 0.8,
+                 "gate_ad_needle_tokens": 4096, "gate_ad_min_turns": 20,
+                 "gate_ad_max_amplification": 2.0, "gate_ad_bn2_max": 0.5,
+                 "gate_ad_seed": 7,
                  "min_test_suites": 2, "min_sniff_checks": 1, "min_board_checks": 1,
                  "min_docket_charges": 1, "lexicon_real_min": 0.7, "lexicon_gib_max": 0.6,
                  "lexicon_min_words": 100,
@@ -1748,6 +1766,64 @@ PYAB
   else
     tail -n 40 "$log" >&2
     gate_fail AB "Gate AB: fused BitBall GEMM / Flash-Hyperbolic attention gate failed" E_FASTGEMM
+  fi
+}
+
+gate_AD() {
+  exec 8>"$TEST_GATE_LOCK"
+  flock 8
+  gate_begin AD local
+  local log="${GATE_TMP}/wubuos_agent.log"
+  local out="${GATE_TMP}/wubuos_agent_gate.json"
+  reset_test_scratch
+  make -j"$NPROC" test_wubu_os_agent >"$log" 2>&1
+  local build_rc=$?
+  if [ "$build_rc" -ne 0 ]; then
+    tail -n 20 "$log" >&2
+    gate_fail AD "Gate AD: wubuos agentic test binary build failed" E_BUILD
+    return
+  fi
+  python3 scripts/wubu_os_agent_gate.py \
+    --binary ./test_wubu_os_agent \
+    --json-out "$out" \
+    --min-resets "$CFG_GATE_AD_MIN_RESETS" \
+    --min-recall "$CFG_GATE_AD_MIN_RECALL" \
+    --needle-tokens "$CFG_GATE_AD_NEEDLE_TOKENS" \
+    --min-turns "$CFG_GATE_AD_MIN_TURNS" \
+    --max-amplification "$CFG_GATE_AD_MAX_AMPLIFICATION" \
+    --bn2-max "$CFG_GATE_AD_BN2_MAX" \
+    --seed "$CFG_GATE_AD_SEED" \
+    >>"$log" 2>&1
+  local rc=$?
+  if [ "$rc" -eq 0 ] && [ -s "$out" ] && python3 - "$out" <<'PYAD'
+import json, math, sys
+doc = json.load(open(sys.argv[1]))
+assert doc.get("schema") == "wubu.os_agent_gate_result/1"
+assert doc.get("passed") is True
+m = doc["metrics"]
+for key in ("context_resets", "continuation_bytes_lost", "needle_recall",
+            "turns", "schema_failure_rate", "unsafe_accepted",
+            "storage_amplification", "recovery_lost_committed_bytes",
+            "recovery_torn_reads", "max_bn2"):
+    assert math.isfinite(float(m[key])), key
+assert float(m["continuation_bytes_lost"]) == 0.0
+assert float(m["schema_failure_rate"]) == 0.0
+assert float(m["unsafe_accepted"]) == 0.0
+assert int(m["context_resets"]) >= int(doc["config"]["min_resets"])
+assert float(m["needle_recall"]) >= float(doc["config"]["min_recall"])
+assert int(m["turns"]) >= int(doc["config"]["min_turns"])
+assert float(m["storage_amplification"]) <= float(doc["config"]["max_amplification"])
+assert float(m["max_bn2"]) <= float(doc["config"]["bn2_max"])
+assert m["continuation_sha_match"] is True
+assert m["corruption_rejected"] is True
+assert int(m["recovery_lost_committed_bytes"]) == 0
+assert int(m["recovery_torn_reads"]) == 0
+PYAD
+  then
+    gate_pass "Gate AD: wubuos persistent agentic filesystem KV-cache + multi-turn tool use OK (resets >= ${CFG_GATE_AD_MIN_RESETS}, 0 lost bytes, needle recall >= ${CFG_GATE_AD_MIN_RECALL} at ${CFG_GATE_AD_NEEDLE_TOKENS} tokens, turns >= ${CFG_GATE_AD_MIN_TURNS}, schema fail rate 0.0%, 0 unsafe accepted, amplification <= ${CFG_GATE_AD_MAX_AMPLIFICATION}, exact crash recovery, corruption rejected, bn2 <= ${CFG_GATE_AD_BN2_MAX})" AD
+  else
+    tail -n 40 "$log" >&2
+    gate_fail AD "Gate AD: wubuos agentic filesystem KV-cache gate failed" E_WUBUOS_AGENT
   fi
 }
 
@@ -2698,11 +2774,11 @@ PYEOF
 declare -A GATE_DEPS=(
   [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [D16]="F2" [H]="" [M]=""
   [N]="D16" [N0]="" [O]="E" [P]="E F1" [Q]="E" [R]="E" [T]="N" [U]=""
-  [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O" [V]="O" [W]="E" [Y]="E" [Z]="E" [AA]="E" [AB]="E"
+  [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O" [V]="O" [W]="E" [Y]="E" [Z]="E" [AA]="E" [AB]="E" [AD]="E"
 )
 
-GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W Y Z AA AB)
-SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W Y Z AA AB)
+GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W Y Z AA AB AD)
+SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W Y Z AA AB AD)
 
 deps_done() {
   local id="$1" dep
