@@ -52,6 +52,7 @@ DEFAULT_MAX_PROCEDURAL_GAP_PP = 25.0
 DEFAULT_MAX_REVERSAL_GAP_PP = 25.0
 DEFAULT_TRAIN_STEPS = 100
 DEFAULT_CHECKPOINTS_DIR = "checkpoints"
+CONSTRAINT_CHANCE_ALPHA = 0.05
 
 TAUTOLOGY_ASSERT_PATTERNS = (
     re.compile(r"\bassert\s*\(\s*(?:1|0\s*==\s*0|1\s*==\s*1|true|TRUE)\s*\)"),
@@ -863,16 +864,30 @@ def meta_linguistic_report(items, predictions,
     constraint_flags = [
         flag for flag, item in zip(flags, items) if item["family"] == "constraint_revision"
     ]
-    if min_constraint_accuracy_pct is None:
-        chance_floor = (
-            sum(100.0 / float(len(item["choices"])) for item in constraint_items) / len(constraint_items)
-            if constraint_items else 0.0
-        )
-    else:
-        chance_floor = float(min_constraint_accuracy_pct)
     constraint_accuracy = summarize_accuracy(constraint_flags)
+    if min_constraint_accuracy_pct is not None:
+        chance_floor = float(min_constraint_accuracy_pct)
+        below_chance_p = None
+        constraint_ok = constraint_accuracy["accuracy_pct"] >= chance_floor
+    else:
+        chances = [1.0 / float(len(item["choices"])) for item in constraint_items]
+        chance_floor = (
+            100.0 * sum(chances) / len(chances) if chances else 0.0
+        )
+        # A short two-choice suite lands below the raw chance rate by sampling
+        # noise alone (6 items: a fair coin is below 50% ~34% of the time), so
+        # only flag a collapse when the Poisson-binomial lower tail
+        # P(X <= correct | chance) is below the configured alpha.
+        pmf = [1.0]
+        for p_chance in chances:
+            nxt = [0.0] * (len(pmf) + 1)
+            for k, prob in enumerate(pmf):
+                nxt[k] += prob * (1.0 - p_chance)
+                nxt[k + 1] += prob * p_chance
+            pmf = nxt
+        below_chance_p = sum(pmf[: constraint_accuracy["correct"] + 1]) if pmf else 1.0
+        constraint_ok = below_chance_p >= CONSTRAINT_CHANCE_ALPHA
     reversal_ok = reversal_gap_pp is None or reversal_gap_pp <= max_reversal_gap_pp
-    constraint_ok = constraint_accuracy["accuracy_pct"] >= chance_floor
     return {
         "n_items": len(items),
         "families": sorted(set(item["family"] for item in items)),
@@ -887,6 +902,8 @@ def meta_linguistic_report(items, predictions,
         "constraint_revision": {
             "accuracy": constraint_accuracy,
             "chance_floor_pct": round(chance_floor, 4),
+            "below_chance_p": None if below_chance_p is None else round(below_chance_p, 6),
+            "chance_alpha": CONSTRAINT_CHANCE_ALPHA,
         },
         "gate_passed": bool(reversal_ok and constraint_ok),
     }

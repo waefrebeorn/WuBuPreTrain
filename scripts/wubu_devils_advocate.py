@@ -26,9 +26,11 @@ built to catch.
 from __future__ import annotations
 
 import argparse
+import ast
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -95,7 +97,7 @@ def _partial(cid, category, charge, evidence_path):
     }
 
 
-def maestro_critic(repo_root, audit, deep=None) -> list[dict]:
+def maestro_critic(repo_root, audit, deep=None, phase34=None) -> list[dict]:
     """Enumerate adversarial charges from the measured audit evidence."""
     haystack = audit["anti_fraud"]["haystack_entropy"]
     fallback = audit["anti_fraud"]["silent_fallbacks"]
@@ -239,6 +241,8 @@ def maestro_critic(repo_root, audit, deep=None) -> list[dict]:
     ))
     if deep is not None:
         charges.extend(deep_critic_charges(repo_root, deep))
+    if phase34 is not None:
+        charges.extend(phase34_critic_charges(repo_root, phase34))
     return charges
 
 
@@ -1279,6 +1283,845 @@ def run_agentastic_round(charge: dict, audit: dict) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# Phase 3 & 4 adversarial red-team audit ("Loud Is Not Music")
+# ---------------------------------------------------------------------------
+# Independent Critic evidence for every module merged in Phases 3 and 4:
+#   wubu_wizard_train, wubuos kernel, MTP + MLA speculative decode,
+#   live D10-D12 sniff gates, ELR/TTC/curriculum/Riemannian CLI flags,
+#   KVFS pager, hive mesh, Plato absorb.
+#
+# Each scanner works on an arbitrary repo root so the planted-fault negative
+# tests (tests/test_redteam_phase34.py) can prove it fails loudly when handed a
+# stubbed CLI flag, a dead assertion, or a mocked score.
+
+PHASE34_CLI_FILES = (
+    "src/wubu_main.c",
+    "src/wubu_wizard_main.c",
+    "src/wubu_os_main.c",
+)
+
+PHASE34_TEST_FILES = (
+    "tests/test_wizard_train.c",
+    "tests/test_wubu_os.c",
+    "tests/test_mtp_spec.c",
+    "tests/test_kvfs_pager.c",
+    "tests/test_hive_mesh.c",
+    "tests/test_plato_absorb.c",
+    "tests/test_sniff_live_gate.py",
+)
+
+PHASE34_GATE_SCRIPTS = (
+    "scripts/wubu_wizard_distill_gate.py",
+    "scripts/wubu_mtp_spec_gate.py",
+    "scripts/wubu_live_eval_gate.py",
+    "scripts/wubu_os_smoke.sh",
+)
+
+PHASE34_SOURCE_FILES = (
+    "src/wubu_wizard_train.c",
+    "src/wubu_wizard_main.c",
+    "src/wubu_os.c",
+    "src/wubu_os_main.c",
+    "src/wubu_kvfs_pager.c",
+    "src/wubu_hive_mesh.c",
+    "src/wubu_plato_absorb.c",
+    "src/wubu_flex_infer.c",
+    "src/wubu_main.c",
+    "include/wubu_wizard_train.h",
+    "include/wubu_os.h",
+    "include/wubu_kvfs_pager.h",
+    "include/wubu_hive_mesh.h",
+    "include/wubu_plato_absorb.h",
+    "include/wubu_flex_infer.h",
+)
+
+_C_STRCMP_FLAG_RE = re.compile(
+    r'strcmp\s*\(\s*argv\s*\[\s*i\s*\]\s*,\s*"(--[A-Za-z0-9_-]+)"\s*\)'
+)
+
+_C_LOCAL_DECL_RE = re.compile(
+    r"\b(?:const\s+)?(?:char\s*\*|double|float|long|int|unsigned(?:\s+\w+)?|"
+    r"uint\w*|int\w*|size_t|bool)\s*(\w+)\s*="
+)
+
+_C_ASSIGN_RE = re.compile(r"(?<![=!<>])\b([A-Za-z_]\w*)\s*=(?!=)")
+
+_C_TAUTOLOGY_RES = (
+    re.compile(r"\bCHECK\s*\(\s*(?:1|true|TRUE|0\s*==\s*0|1\s*==\s*1)\s*[,)]"),
+    re.compile(r"\bCHECK\s*\(\s*([A-Za-z_]\w*)\s*==\s*\1\s*[,)]"),
+    re.compile(r"\bassert\s*\(\s*(?:1|true|TRUE|0\s*==\s*0|1\s*==\s*1)\s*\)"),
+    re.compile(r"\bassert\s*\(\s*([A-Za-z_]\w*)\s*==\s*\1\s*\)"),
+)
+
+_PY_TAUTOLOGY_CALLS = (
+    "assertTrue", "assert_", "assertEquals", "assertEqual",
+)
+
+_MANIFOLD_DEFINE_RE = re.compile(
+    r"^\s*#\s*define\s+WUBU_(TANGENT_BETA|MODEL_LAMBDA_CONF|LAMBDA_CONF|"
+    r"C_MIN_BASE|C_MIN_RATIO|LOOP_ALPHA)\b"
+)
+
+_VERSION_LABEL_RE = re.compile(
+    r"\b(?:wubu_[vV]0{0,2}[0-9]+|WuBu[Vv]0{0,2}[0-9]+|WUBU_[Vv]0{0,2}[0-9]+|"
+    r"v0[._]0[0-9]+|v00[0-9]+)(?![A-Za-z0-9])"
+)
+
+
+def _phase34_read(root: Path, rel: str) -> str:
+    try:
+        return (root / rel).read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return ""
+
+
+def _c_enclosing_block(text: str, pos: int) -> str:
+    """Return the statement/brace block controlled by the ``if`` ending at pos."""
+    depth = 0
+    j = pos
+    n = len(text)
+    while j < n:
+        ch = text[j]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            if depth == 0:
+                break
+            depth -= 1
+        elif ch == ";" or ch == "\n":
+            break
+        j += 1
+    j += 1
+    while j < n and text[j] in " \t":
+        j += 1
+    if j < n and text[j] == "{":
+        start = j
+        d = 0
+        k = j
+        while k < n:
+            if text[k] == "{":
+                d += 1
+            elif text[k] == "}":
+                d -= 1
+                if d == 0:
+                    break
+            k += 1
+        return text[start:k + 1]
+    k = text.find(";", j)
+    if k < 0:
+        k = n - 1
+    return text[j:k + 1]
+
+
+def _py_dead_cli_flags(text: str, rel: str) -> list[dict]:
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return []
+    declared = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if not (isinstance(func, ast.Attribute)
+                and func.attr in ("add_argument", "add_option")):
+            continue
+        dest = None
+        for kw in node.keywords:
+            if kw.arg == "dest" and isinstance(kw.value, ast.Constant) \
+                    and isinstance(kw.value.value, str):
+                dest = kw.value.value
+        for arg in node.args:
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, str) \
+                    and arg.value.startswith("--"):
+                declared.append((node.lineno, arg.value, dest))
+    if not declared:
+        return []
+    if "vars(args)" in text or "argparse.Namespace" in text or "args.__dict__" in text:
+        return []
+    findings = []
+    for lineno, flag, dest in declared:
+        name = dest or flag[2:].replace("-", "_")
+        if re.search(r"args\.%s\b" % re.escape(name), text):
+            continue
+        if re.search(r"getattr\(\s*args\s*,\s*['\"]%s['\"]" % re.escape(name), text):
+            continue
+        findings.append({
+            "path": _norm_evidence_path(rel),
+            "line": lineno,
+            "flag": flag,
+            "target": name,
+            "rule": "dead_cli_flag",
+        })
+    return findings
+
+
+def scan_dead_cli_flags(repo_root, files=None) -> list[dict]:
+    """Flag CLI options that are parsed but never read after the parse block."""
+    root = Path(repo_root)
+    targets = list(files) if files is not None else list(PHASE34_CLI_FILES)
+    findings = []
+    for rel in targets:
+        path = root / rel
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        if path.suffix == ".py":
+            findings.extend(_py_dead_cli_flags(text, rel))
+            continue
+        for match in _C_STRCMP_FLAG_RE.finditer(text):
+            flag = match.group(1)
+            block = _c_enclosing_block(text, match.end())
+            declared = set(_C_LOCAL_DECL_RE.findall(block))
+            assigned = set(_C_ASSIGN_RE.findall(block)) - declared - {"v", "i"}
+            rest = text.replace(block, "", 1)
+            for var in sorted(assigned):
+                decl_re = re.compile(
+                    r"\b(?:const\s+)?(?:char\s*\*|double|float|long|int|"
+                    r"unsigned(?:\s+\w+)?|uint\w*|int\w*|size_t|bool)\s*%s\b"
+                    % re.escape(var))
+                reads = (len(re.findall(r"\b%s\b" % re.escape(var), rest))
+                         - len(decl_re.findall(rest)))
+                if reads <= 0:
+                    findings.append({
+                        "path": _norm_evidence_path(rel),
+                        "line": text.count("\n", 0, match.start()) + 1,
+                        "flag": flag,
+                        "target": var,
+                        "rule": "dead_cli_flag",
+                    })
+    return findings
+
+
+def _py_tautology_findings(text: str, rel: str) -> list[dict]:
+    findings = []
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return findings
+
+    class Visitor(ast.NodeVisitor):
+        def visit_Assert(self, node):
+            test = node.test
+            if isinstance(test, ast.Constant) and bool(test.value):
+                findings.append({
+                    "path": _norm_evidence_path(rel),
+                    "line": node.lineno,
+                    "rule": "tautological_assertion",
+                    "snippet": ast.unparse(node)[:120],
+                })
+            elif isinstance(test, ast.Compare) and len(test.ops) == 1:
+                try:
+                    if ast.unparse(test.left) == ast.unparse(test.comparators[0]):
+                        findings.append({
+                            "path": _norm_evidence_path(rel),
+                            "line": node.lineno,
+                            "rule": "self_comparison_assert",
+                            "snippet": ast.unparse(node)[:120],
+                        })
+                except Exception:
+                    pass
+            self.generic_visit(node)
+
+        def visit_Call(self, node):
+            func = node.func
+            if isinstance(func, ast.Attribute) and func.attr in (
+                    "assertTrue", "assertFalse", "assertEqual", "assertIn"):
+                if func.attr in ("assertTrue", "assertFalse") and node.args \
+                        and isinstance(node.args[0], ast.Constant) \
+                        and isinstance(node.args[0].value, bool) \
+                        and node.args[0].value is (func.attr == "assertTrue"):
+                    findings.append({
+                        "path": _norm_evidence_path(rel),
+                        "line": node.lineno,
+                        "rule": "tautological_assertion",
+                        "snippet": ast.unparse(node)[:120],
+                    })
+                if func.attr == "assertEqual" and len(node.args) >= 2:
+                    try:
+                        if ast.unparse(node.args[0]) == ast.unparse(node.args[1]):
+                            findings.append({
+                                "path": _norm_evidence_path(rel),
+                                "line": node.lineno,
+                                "rule": "self_comparison_assert",
+                                "snippet": ast.unparse(node)[:120],
+                            })
+                    except Exception:
+                        pass
+            self.generic_visit(node)
+
+    Visitor().visit(tree)
+    return findings
+
+
+def scan_tautological_assertions(repo_root, files=None) -> list[dict]:
+    """Find assertions that can never fail (literal true, x == x, no-op)."""
+    root = Path(repo_root)
+    targets = list(files) if files is not None else list(PHASE34_TEST_FILES)
+    findings = []
+    for rel in targets:
+        path = root / rel
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        if path.suffix == ".py":
+            findings.extend(_py_tautology_findings(text, rel))
+            continue
+        for lineno, line in enumerate(text.splitlines(), 1):
+            stripped = line.strip()
+            if stripped.startswith(("//", "/*", "*")):
+                continue
+            for pattern in _C_TAUTOLOGY_RES:
+                m = pattern.search(line)
+                if m:
+                    findings.append({
+                        "path": _norm_evidence_path(rel),
+                        "line": lineno,
+                        "rule": "tautological_assertion",
+                        "snippet": stripped[:120],
+                    })
+                    break
+    return findings
+
+
+def _python_gate_findings(text: str, rel: str) -> list[dict]:
+    findings = []
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return [{
+            "path": _norm_evidence_path(rel),
+            "line": 1,
+            "rule": "gate_unparseable",
+            "snippet": "syntax error",
+        }]
+    runs_binary = bool(re.search(r"\bsubprocess\s*\.\s*(?:run|Popen|call|"
+                                 r"check_call|check_output)\b", text))
+    if not runs_binary and re.search(r"\bos\.(?:system|popen|execv\w*)\b", text):
+        runs_binary = True
+    has_threshold = any(
+        isinstance(node, ast.Compare) and any(
+            isinstance(op, (ast.Gt, ast.GtE, ast.Lt, ast.LtE)) for op in node.ops)
+        for node in ast.walk(tree)
+    )
+    reads_report = bool(
+        re.search(r"args\.(?:report|sniff_report|json_report)\b", text)
+        and "json.load" in text
+    )
+    has_fail_path = bool(
+        re.search(r"\bSystemExit\s*\(\s*[1-9]", text)
+        or re.search(r"\bsys\.exit\s*\(\s*[1-9]", text)
+        or re.search(r"\breturn\s+[1-9]\b", text)
+        or re.search(r"\belse\s+[1-9]\b", text)
+        or re.search(r"\bfail\s*\(", text)
+    )
+    if not runs_binary and not reads_report:
+        findings.append({
+            "path": _norm_evidence_path(rel),
+            "line": 1,
+            "rule": "gate_without_execution",
+            "snippet": "gate never runs a live binary or parses its output",
+        })
+    if not has_threshold:
+        findings.append({
+            "path": _norm_evidence_path(rel),
+            "line": 1,
+            "rule": "gate_without_threshold",
+            "snippet": "gate has no numeric comparison threshold",
+        })
+    if not has_fail_path:
+        findings.append({
+            "path": _norm_evidence_path(rel),
+            "line": 1,
+            "rule": "gate_without_failure_path",
+            "snippet": "gate cannot fail loudly",
+        })
+    return findings
+
+
+def _shell_gate_findings(text: str, rel: str) -> list[dict]:
+    findings = []
+    if not re.search(r'"\$?\{?(?:BIN|WUBU_OS_BIN)\}?"|\$BIN\b|\$\{?BIN\}?', text):
+        findings.append({
+            "path": _norm_evidence_path(rel),
+            "line": 1,
+            "rule": "gate_without_execution",
+            "snippet": "shell gate never invokes the live binary",
+        })
+    if not re.search(r"(?:\s-(?:lt|le|gt|ge)\s|>=|<=|<|>)", text):
+        findings.append({
+            "path": _norm_evidence_path(rel),
+            "line": 1,
+            "rule": "gate_without_threshold",
+            "snippet": "shell gate has no numeric threshold",
+        })
+    if "exit 1" not in text:
+        findings.append({
+            "path": _norm_evidence_path(rel),
+            "line": 1,
+            "rule": "gate_without_failure_path",
+            "snippet": "shell gate cannot fail loudly",
+        })
+    return findings
+
+
+def scan_mock_gate_scores(repo_root, files=None) -> list[dict]:
+    """Flag gate scripts that report a score without running a live binary."""
+    root = Path(repo_root)
+    targets = list(files) if files is not None else list(PHASE34_GATE_SCRIPTS)
+    findings = []
+    for rel in targets:
+        path = root / rel
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        if path.suffix == ".py":
+            findings.extend(_python_gate_findings(text, rel))
+        else:
+            findings.extend(_shell_gate_findings(text, rel))
+    return findings
+
+
+def scan_hardcoded_manifold_constants(repo_root, files=None) -> list[dict]:
+    """Find #define-baked manifold hyperparameters in Phase 3/4 sources."""
+    root = Path(repo_root)
+    targets = list(files) if files is not None else list(PHASE34_SOURCE_FILES)
+    findings = []
+    for rel in targets:
+        path = root / rel
+        if not path.is_file():
+            continue
+        for lineno, line in enumerate(
+                path.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+            m = _MANIFOLD_DEFINE_RE.match(line)
+            if m:
+                findings.append({
+                    "path": _norm_evidence_path(rel),
+                    "line": lineno,
+                    "rule": "hardcoded_manifold_define",
+                    "snippet": line.strip()[:120],
+                })
+    return findings
+
+
+def scan_version_labels(repo_root, files=None) -> list[dict]:
+    """Find version numerals baked into timeless filenames or symbols."""
+    root = Path(repo_root)
+    targets = list(files) if files is not None else list(PHASE34_SOURCE_FILES)
+    findings = []
+    for rel in targets:
+        path = root / rel
+        if not path.is_file():
+            continue
+        for lineno, line in enumerate(
+                path.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+            m = _VERSION_LABEL_RE.search(line)
+            if m:
+                findings.append({
+                    "path": _norm_evidence_path(rel),
+                    "line": lineno,
+                    "rule": "version_label_baked",
+                    "snippet": line.strip()[:120],
+                })
+    return findings
+
+
+def audit_phase34_module_evidence(repo_root) -> dict:
+    """Per-module evidence that the Phase 3/4 gates are wired and non-vacuous."""
+    root = Path(repo_root)
+    main_c = _phase34_read(root, "src/wubu_main.c")
+    os_c = _phase34_read(root, "src/wubu_os.c")
+    wiz_test = _phase34_read(root, "tests/test_wizard_train.c")
+    wiz_gate = _phase34_read(root, "scripts/wubu_wizard_distill_gate.py")
+    os_test = _phase34_read(root, "tests/test_wubu_os.c")
+    os_smoke = _phase34_read(root, "scripts/wubu_os_smoke.sh")
+    mtp_test = _phase34_read(root, "tests/test_mtp_spec.c")
+    mtp_gate = _phase34_read(root, "scripts/wubu_mtp_spec_gate.py")
+    sniff_tests = _phase34_read(root, "scripts/wubu_sniff_tests.py")
+    live_gate = _phase34_read(root, "scripts/wubu_live_eval_gate.py")
+    live_fixtures = _phase34_read(root, "tests/test_sniff_live_gate.py")
+    regress = _phase34_read(root, "scripts/wubu_regression_eval.sh")
+
+    out = {}
+
+    wizard = {
+        "files_present": all((root / f).is_file() for f in (
+            "include/wubu_wizard_train.h", "src/wubu_wizard_train.c",
+            "src/wubu_wizard_main.c", "scripts/wubu_wizard_distill_gate.py",
+            "tests/test_wizard_train.c", "docs/WIZARD_TRAIN.md")),
+        "negative_gate_test": ("rc != 0" in wiz_test
+                               and "impossible" in wiz_test.lower()),
+        "bpc_gain_asserted": "bpc_gain >=" in wiz_test,
+        "byte_exact_reload_asserted": "byte_exact_reload" in wiz_test,
+        "gate_reads_live_report": all(
+            key in wiz_gate
+            for key in ("report", "bpc_gain", "max_bn2", "mean_kl", "roundtrip_max_err")),
+    }
+    wizard["passed"] = all(wizard.values())
+    out["wizard_train"] = wizard
+
+    wubuos = {
+        "files_present": all((root / f).is_file() for f in (
+            "include/wubu_os.h", "src/wubu_os.c", "src/wubu_os_main.c",
+            "scripts/wubu_os_smoke.sh", "tests/test_wubu_os.c", "docs/WUBUOS.md")),
+        "queue_bound_enforced": "WUBU_OS_EBOUND" in os_test,
+        "tool_reject_rate_enforced": ("tool_reject_rate" in os_test
+                                      and "1.0" in os_test),
+        "kv_budget_enforced": ("retained_kv_bytes" in os_test
+                               and "kv_budget_bytes" in os_test),
+        "smoke_gate_wired": ("wubu_os_smoke.sh" in regress and "Gate Y" in regress),
+        "hive_mesh_queue_used": "wubu_mesh_mpsc_init" in os_c,
+        "kvfs_pager_used": "wubu_kvfs_pager_open" in os_c,
+        "smoke_runs_binary": "$BIN" in os_smoke and "--smoke" in os_smoke,
+    }
+    wubuos["passed"] = all(wubuos.values())
+    out["wubuos"] = wubuos
+
+    mtp = {
+        "files_present": all((root / f).is_file() for f in (
+            "docs/MTP_MLA_SPEC.md", "scripts/wubu_mtp_spec_gate.py",
+            "tests/test_mtp_spec.c", "include/wubu_flex_infer.h")),
+        "exact_match_asserted": "exact_match" in mtp_test,
+        "accepted_tokens_asserted": "accepted_per_pass" in mtp_test,
+        "mla_kv_compression_asserted": "mla_kv_compression" in mtp_test,
+        "gate_thresholds_present": all(
+            key in mtp_gate
+            for key in ("min-accept-tokens", "mla-kv-compress-min", "bpc-delta-max")),
+        "gate_wired": "wubu_mtp_spec_gate.py" in regress,
+    }
+    mtp["passed"] = all(mtp.values())
+    out["mtp_mla"] = mtp
+
+    sniff = {
+        "files_present": all((root / f).is_file() for f in (
+            "scripts/wubu_sniff_tests.py", "scripts/wubu_live_eval_gate.py",
+            "tests/test_sniff_live_gate.py")),
+        "require_live_fail_closed": "live_gate_skipped" in sniff_tests,
+        "missing_score_fails_closed": "live_model_scored" in live_gate,
+        "fixtures_cover_thresholds": ("test_sycophancy_drop_above_threshold_fails" in live_fixtures
+                                      and "test_good_fixture_passes" in live_fixtures),
+        "gate_v_wired": ("wubu_live_eval_gate.py" in regress
+                         and "gate_V" in regress),
+    }
+    sniff["passed"] = all(sniff.values())
+    out["sniff_live"] = sniff
+
+    hooks = {
+        "kvfs_pager_wired": "wubu_kvfs_pager_open" in os_c,
+        "hive_mesh_wired": "wubu_mesh_mpsc_init" in os_c,
+        "plato_absorb_wired": "wubu_plato_absorb_mother_seed_slice" in main_c,
+        "curriculum_wired": "wubu_curriculum_" in main_c,
+        "riemann_wired": "wubu_riem_" in main_c,
+        "elr_wired": "wubu_elastic_loop" in main_c,
+        "ttc_flag_wired": "ttc_budget" in main_c,
+    }
+    hooks["passed"] = all(hooks.values())
+    out["runtime_hooks"] = hooks
+
+    return out
+
+
+def audit_phase34_modules(repo_root) -> dict:
+    """Deterministic red-team audit of every Phase 3/4 module."""
+    root = Path(repo_root)
+    dead = scan_dead_cli_flags(root)
+    taut = scan_tautological_assertions(root)
+    mock = scan_mock_gate_scores(root)
+    hard = scan_hardcoded_manifold_constants(root)
+    ver = scan_version_labels(root)
+    modules = audit_phase34_module_evidence(root)
+    passed = (not dead and not taut and not mock and not hard and not ver
+              and all(m["passed"] for m in modules.values()))
+    return {
+        "dead_cli_flags": {"findings": dead, "n": len(dead), "passed": not dead},
+        "tautological_assertions": {"findings": taut, "n": len(taut), "passed": not taut},
+        "mock_gate_scores": {"findings": mock, "n": len(mock), "passed": not mock},
+        "hardcoded_manifold_constants": {"findings": hard, "n": len(hard),
+                                         "passed": not hard},
+        "version_labels": {"findings": ver, "n": len(ver), "passed": not ver},
+        "modules": modules,
+        "passed": passed,
+    }
+
+
+def phase34_critic_charges(repo_root, phase34) -> list[dict]:
+    """Red-team charges D35-D45 graded from the Phase 3/4 audit evidence."""
+    dead = phase34["dead_cli_flags"]
+    taut = phase34["tautological_assertions"]
+    mock = phase34["mock_gate_scores"]
+    hard = phase34["hardcoded_manifold_constants"]
+    ver = phase34["version_labels"]
+    mods = phase34["modules"]
+    wizard = mods["wizard_train"]
+    wubuos = mods["wubuos"]
+    mtp = mods["mtp_mla"]
+    sniff = mods["sniff_live"]
+    hooks = mods["runtime_hooks"]
+
+    charges = []
+
+    charges.append(_full_charge(
+        "D35", "phase34_dead_cli",
+        "Phase 3/4 CLI flags (ELR/TTC/curriculum/Riemannian, KVFS, MTP, wizard) "
+        "could be parsed and then ignored.",
+        "src/wubu_main.c",
+        {
+            "dead_cli_flags": dead["n"],
+            "flags_scanned": len(PHASE34_CLI_FILES),
+            "findings": dead["findings"][:5],
+        },
+        "Every parsed argv flag in the Phase 3/4 CLI front-ends mutates a variable "
+        "that is read later in the same file; the audit finds %d dead flags." % dead["n"],
+        "REBUTTED_WITH_PROOF" if dead["passed"] else "CONFIRMED_WEAKNESS",
+        "None; keep the dead-flag scanner in the redteam audit." if dead["passed"]
+        else "Wire each dead flag into the runtime or delete it."))
+
+    charges.append(_full_charge(
+        "D36", "phase34_tautology",
+        "Phase 3/4 tests could contain tautological or no-op assertions that can "
+        "never fail.",
+        "tests/test_wizard_train.c",
+        {
+            "tautological_assertions": taut["n"],
+            "files_scanned": len(PHASE34_TEST_FILES),
+            "findings": taut["findings"][:5],
+        },
+        "No literal-true, self-comparison or no-op assertion was found across the "
+        "Phase 3/4 C and Python test suites.",
+        "REBUTTED_WITH_PROOF" if taut["passed"] else "CONFIRMED_WEAKNESS",
+        "None; keep mutation-sensitive assertions." if taut["passed"]
+        else "Replace each tautological/no-op assertion with a value-sensitive check."))
+
+    charges.append(_full_charge(
+        "D37", "phase34_mock_score",
+        "Phase 3/4 gate scripts could report mocked scores instead of running a "
+        "live binary and parsing its measured output.",
+        "scripts/wubu_wizard_distill_gate.py",
+        {
+            "mock_gate_findings": mock["n"],
+            "gates_scanned": len(PHASE34_GATE_SCRIPTS),
+            "findings": mock["findings"][:5],
+        },
+        "Every Phase 3/4 gate script invokes the live binary, enforces a numeric "
+        "threshold, and has a fail-loud exit path; no mocked score paths remain.",
+        "REBUTTED_WITH_PROOF" if mock["passed"] else "CONFIRMED_WEAKNESS",
+        "None; keep gates executable on the live binary." if mock["passed"]
+        else "Replace the mocked score with a live subprocess measurement."))
+
+    charges.append(_full_charge(
+        "D38", "phase34_hardcoded",
+        "Phase 3/4 modules could bake manifold constants into #define literals "
+        "instead of config-driven values.",
+        "src/wubu_wizard_train.c",
+        {
+            "hardcoded_manifold_defines": hard["n"],
+            "sources_scanned": len(PHASE34_SOURCE_FILES),
+            "findings": hard["findings"][:5],
+        },
+        "No banned manifold #define exists in the Phase 3/4 sources; all geometry is "
+        "config/CLI supplied.",
+        "REBUTTED_WITH_PROOF" if hard["passed"] else "CONFIRMED_WEAKNESS",
+        "None; keep the manifold constants in WuBuConfig/CLI." if hard["passed"]
+        else "Replace the #define with a config field."))
+
+    charges.append(_full_charge(
+        "D39", "phase34_version",
+        "Phase 3/4 identifiers or filenames could bake version numerals into "
+        "timeless names.",
+        "include/wubu_wizard_train.h",
+        {
+            "version_label_hits": ver["n"],
+            "sources_scanned": len(PHASE34_SOURCE_FILES),
+            "findings": ver["findings"][:5],
+        },
+        "No version-coded symbol or filename exists in the Phase 3/4 modules.",
+        "REBUTTED_WITH_PROOF" if ver["passed"] else "CONFIRMED_WEAKNESS",
+        "None; keep timeless names." if ver["passed"]
+        else "Rename the version-coded identifier to a timeless name."))
+
+    charges.append(_full_charge(
+        "D40", "wizard_train_gate",
+        "wubu_wizard_train could silently accept a no-op student without BPC gain, "
+        "ball closure, KL, roundtrip or byte-exact reload evidence.",
+        "tests/test_wizard_train.c",
+        {
+            "files_present": wizard["files_present"],
+            "negative_gate_test": wizard["negative_gate_test"],
+            "bpc_gain_asserted": wizard["bpc_gain_asserted"],
+            "byte_exact_reload_asserted": wizard["byte_exact_reload_asserted"],
+            "gate_reads_live_report": wizard["gate_reads_live_report"],
+        },
+        "tests/test_wizard_train.c asserts the BPC gain over the random-init control, "
+        "ball closure, KL, roundtrip and byte-exact reload, and includes a negative "
+        "test where an impossible BPC gate must return nonzero.",
+        "REBUTTED_WITH_PROOF" if wizard["passed"] else "CONFIRMED_WEAKNESS",
+        "None." if wizard["passed"] else "Add the missing numerical gate assertion."))
+
+    charges.append(_full_charge(
+        "D41", "wubuos_gate",
+        "wubuos could fail to enforce its bounded queue, KVFS budget or trapped "
+        "tool syscalls, or fail to reuse the KVFS pager and hive-mesh queue.",
+        "tests/test_wubu_os.c",
+        {
+            "files_present": wubuos["files_present"],
+            "queue_bound_enforced": wubuos["queue_bound_enforced"],
+            "tool_reject_rate_enforced": wubuos["tool_reject_rate_enforced"],
+            "kv_budget_enforced": wubuos["kv_budget_enforced"],
+            "smoke_gate_wired": wubuos["smoke_gate_wired"],
+            "hive_mesh_queue_used": wubuos["hive_mesh_queue_used"],
+            "kvfs_pager_used": wubuos["kvfs_pager_used"],
+            "smoke_runs_binary": wubuos["smoke_runs_binary"],
+        },
+        "tests/test_wubu_os.c asserts the queue bound (WUBU_OS_EBOUND), the 1.0 tool "
+        "reject rate and the retained-KV budget; wubu_os.c drives the hive-mesh MPSC "
+        "queue and KVFS pager, and Gate Y runs the live smoke script.",
+        "REBUTTED_WITH_PROOF" if wubuos["passed"] else "CONFIRMED_WEAKNESS",
+        "None." if wubuos["passed"] else "Wire the missing wubuos enforcement."))
+
+    charges.append(_full_charge(
+        "D42", "mtp_mla_gate",
+        "MTP draft + MLA latent-KV speculative decode could be mocked rather than "
+        "token-exact with a measured KV compression ratio.",
+        "tests/test_mtp_spec.c",
+        {
+            "files_present": mtp["files_present"],
+            "exact_match_asserted": mtp["exact_match_asserted"],
+            "accepted_tokens_asserted": mtp["accepted_tokens_asserted"],
+            "mla_kv_compression_asserted": mtp["mla_kv_compression_asserted"],
+            "gate_thresholds_present": mtp["gate_thresholds_present"],
+            "gate_wired": mtp["gate_wired"],
+        },
+        "tests/test_mtp_spec.c proves greedy-exact token identity against full "
+        "decode, counts accepted draft tokens per pass and measures MLA KV "
+        "compression; Gate Z enforces the thresholds on the live binary.",
+        "REBUTTED_WITH_PROOF" if mtp["passed"] else "CONFIRMED_WEAKNESS",
+        "None." if mtp["passed"] else "Add the missing MTP/MLA gate assertion."))
+
+    charges.append(_full_charge(
+        "D43", "sniff_live_gate",
+        "The live D10-D12 sniff gates could pass on a skipped or mocked score "
+        "instead of requiring a live wubu_fast checkpoint.",
+        "scripts/wubu_live_eval_gate.py",
+        {
+            "files_present": sniff["files_present"],
+            "require_live_fail_closed": sniff["require_live_fail_closed"],
+            "missing_score_fails_closed": sniff["missing_score_fails_closed"],
+            "fixtures_cover_thresholds": sniff["fixtures_cover_thresholds"],
+            "gate_v_wired": sniff["gate_v_wired"],
+        },
+        "wubu_sniff_tests.py marks a skipped live gate as live_gate_skipped and fails "
+        "the report; wubu_live_eval_gate.py rejects any report whose live_model_scored "
+        "is not true and Gate V runs it on the Gate O checkpoint.",
+        "REBUTTED_WITH_PROOF" if sniff["passed"] else "CONFIRMED_WEAKNESS",
+        "None." if sniff["passed"] else "Fail closed when the live gate is skipped."))
+
+    charges.append(_full_charge(
+        "D44", "runtime_hooks",
+        "The Phase 3 runtime hooks (KVFS pager, hive mesh, Plato absorb, "
+        "curriculum, Riemannian optimizer, ELR, TTC) could be no-ops in the live "
+        "training/inference loop.",
+        "src/wubu_main.c",
+        {
+            "kvfs_pager_wired": hooks["kvfs_pager_wired"],
+            "hive_mesh_wired": hooks["hive_mesh_wired"],
+            "plato_absorb_wired": hooks["plato_absorb_wired"],
+            "curriculum_wired": hooks["curriculum_wired"],
+            "riemann_wired": hooks["riemann_wired"],
+            "elr_wired": hooks["elr_wired"],
+            "ttc_flag_wired": hooks["ttc_flag_wired"],
+        },
+        "wubu_main.c calls the ELR, TTC, curriculum and Riemannian runtime, and "
+        "wubu_os.c drives the KVFS pager and hive-mesh queue; Plato absorb is "
+        "invoked by the live mother-seed path.",
+        "REBUTTED_WITH_PROOF" if hooks["passed"] else "CONFIRMED_WEAKNESS",
+        "None." if hooks["passed"] else "Wire the no-op hook into the live loop."))
+
+    redteam_ok = _redteam_self_test_ok(repo_root)
+    charges.append(_full_charge(
+        "D45", "redteam_selftest",
+        "The red-team audit itself could silently stop detecting stubbed flags, "
+        "dead assertions or mocked scores unless it has planted-fault tests.",
+        "tests/test_redteam_phase34.py",
+        {
+            "redteam_tests_present": (Path(repo_root) / "tests"
+                                      / "test_redteam_phase34.py").is_file(),
+            "redteam_tests_passed": redteam_ok,
+            "planted_fault_classes": ["stubbed_flag", "dead_assertion", "mock_score",
+                                      "hardcoded_manifold", "version_label"],
+        },
+        "tests/test_redteam_phase34.py plants one fault of each class (stubbed CLI "
+        "flag, tautological assertion, mocked gate score, baked manifold define, "
+        "version label) and asserts every scanner reports it while a clean control "
+        "stays silent; the board runs the suite in its own self-test.",
+        "REBUTTED_WITH_PROOF" if redteam_ok else "CONFIRMED_WEAKNESS",
+        "None." if redteam_ok else "Add or fix the planted-fault redteam tests."))
+
+    return charges
+
+
+_REPORT_CHARGE_RE = re.compile(r"^###\s+(D\d+)\b", re.M)
+_REPORT_TOTAL_RE = re.compile(r"\|\s*\*\*Total\*\*\s*\|\s*\*\*(\d+)\*\*\s*\|")
+
+
+def report_charge_ids(report_text: str) -> list[str]:
+    return _REPORT_CHARGE_RE.findall(report_text)
+
+
+def report_matches_docket(repo_root, report_path: str | None = None,
+                          docket_path: str | None = None) -> dict:
+    """Strict numeric check: report charge rows == docket charge count."""
+    root = Path(repo_root)
+    report_file = root / (report_path or DEFAULT_REPORT)
+    docket_file = root / (docket_path or DEFAULT_DOCKET)
+    report_text = _read_text(report_file)
+    try:
+        docket = json.loads(_read_text(docket_file))
+    except ValueError:
+        docket = {}
+    report_ids = report_charge_ids(report_text)
+    docket_ids = [c.get("id") for c in docket.get("charges", [])]
+    total_match = _REPORT_TOTAL_RE.search(report_text)
+    report_total = int(total_match.group(1)) if total_match else None
+    in_sync = bool(
+        docket.get("n_charges") == len(docket_ids) == len(report_ids) == report_total
+        and report_ids == docket_ids
+    )
+    return {
+        "in_sync": in_sync,
+        "docket_n_charges": docket.get("n_charges"),
+        "docket_charge_ids": len(docket_ids),
+        "report_charge_rows": len(report_ids),
+        "report_total_row": report_total,
+        "missing_in_report": [cid for cid in docket_ids if cid not in report_ids],
+        "extra_in_report": [cid for cid in report_ids if cid not in docket_ids],
+    }
+
+
+_REDTEAM_RESULT_CACHE: dict = {}
+
+
+def _redteam_self_test_ok(repo_root) -> bool:
+    """Run tests/test_redteam_phase34.py (planted-fault negative suite)."""
+    key = str(Path(repo_root).resolve())
+    if key in _REDTEAM_RESULT_CACHE:
+        return _REDTEAM_RESULT_CACHE[key]
+    path = Path(repo_root) / "tests" / "test_redteam_phase34.py"
+    ok = False
+    if path.is_file():
+        try:
+            result = subprocess.run(
+                [sys.executable, str(path)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                timeout=600, check=False,
+            )
+            ok = result.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            ok = False
+    _REDTEAM_RESULT_CACHE[key] = ok
+    return ok
+
+
+# ---------------------------------------------------------------------------
 # Docket assembly
 # ---------------------------------------------------------------------------
 
@@ -1290,8 +2133,9 @@ def build_docket(repo_root, use_agentastic: bool = False,
     audit = sniff.build_report(repo, seed=20261226, bin_path=bin_path,
                                checkpoint=checkpoint, **(sniff_options or {}))
     deep = load_deep_module().run_deep_audit(repo)
+    phase34 = audit_phase34_modules(repo)
 
-    charges = maestro_critic(repo, audit, deep=deep)
+    charges = maestro_critic(repo, audit, deep=deep, phase34=phase34)
     charges = [defender_rebuttal(charge, repo, audit) for charge in charges]
     charges = [chief_judge(charge, repo, audit) for charge in charges]
     if use_agentastic:
@@ -1309,6 +2153,7 @@ def build_docket(repo_root, use_agentastic: bool = False,
         "charges": charges,
         "sniff_audit": audit,
         "deep_audit": deep,
+        "phase34_audit": phase34,
     }
     return docket
 
@@ -1388,6 +2233,7 @@ def render_report(docket: dict) -> str:
     lines.append("python3 scripts/wubu_sniff_tests.py --audit-repo")
     lines.append("python3 scripts/wubu_sniff_tests.py --bin ./wubu_fast --live-gate --audit-repo")
     lines.append("python3 scripts/wubu_devils_advocate.py --self-test --audit-repo")
+    lines.append("python3 tests/test_redteam_phase34.py")
     lines.append("```")
     lines.append("")
     return "\n".join(lines)
@@ -1455,6 +2301,20 @@ def _self_test(repo_root) -> dict:
 
     check("sniff_self_test_passes", _sniff_self_test_ok(repo_root))
 
+    rendered_ids = report_charge_ids(report)
+    check("report_charge_count_matches_docket",
+          len(rendered_ids) == docket["n_charges"]
+          and rendered_ids == [c["id"] for c in docket["charges"]],
+          "report=%d docket=%d" % (len(rendered_ids), docket["n_charges"]))
+    check("no_confirmed_weakness",
+          docket["verdict_counts"].get("CONFIRMED_WEAKNESS", 0) == 0,
+          json.dumps(docket["verdict_counts"]))
+    check("phase34_audit_clean",
+          bool(docket.get("phase34_audit", {}).get("passed")),
+          json.dumps({k: docket.get("phase34_audit", {}).get(k) for k in (
+              "dead_cli_flags", "tautological_assertions", "mock_gate_scores")})[:200])
+    check("redteam_phase34_tests_pass", _redteam_self_test_ok(repo_root))
+
     passed = all(item["passed"] for item in checks)
     return {
         "suite": "wubu_devils_advocate_self_test",
@@ -1512,6 +2372,10 @@ def main(argv=None) -> int:
                                   bin_path=live_bin, checkpoint=live_ckpt,
                                   sniff_options=sniff_options)
             write_outputs(args.repo, docket, args.docket, args.report)
+            sync = report_matches_docket(args.repo, args.report, args.docket)
+            result["report_docket_in_sync"] = sync["in_sync"]
+            if not sync["in_sync"]:
+                result["passed"] = False
         return 0 if result["passed"] else 1
 
     if args.audit_repo:
@@ -1520,15 +2384,19 @@ def main(argv=None) -> int:
                               sniff_options=sniff_options)
         errors = validate_docket(docket)
         write_outputs(args.repo, docket, args.docket, args.report)
+        sync = report_matches_docket(args.repo, args.report, args.docket)
+        confirmed = docket["verdict_counts"].get("CONFIRMED_WEAKNESS", 0)
         summary = {
             "n_charges": docket["n_charges"],
             "verdict_counts": docket["verdict_counts"],
             "docket": args.docket,
             "report": args.report,
             "schema_errors": errors,
+            "report_docket_in_sync": sync["in_sync"],
+            "confirmed_weaknesses": confirmed,
         }
         print(json.dumps(summary, indent=2))
-        return 0 if not errors else 1
+        return 0 if (not errors and sync["in_sync"] and confirmed == 0) else 1
 
     parser.print_help()
     return 0
