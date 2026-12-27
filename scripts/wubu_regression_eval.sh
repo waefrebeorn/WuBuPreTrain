@@ -179,6 +179,16 @@ CONFIG_SPEC = {
     "gate_ah_workers":         {"default": 4,     "type": "int",   "min": 1,      "max": 64},
     "gate_ah_trials":          {"default": 2,     "type": "int",   "min": 1,      "max": 32},
     "gate_ah_model_iters":     {"default": 2000,  "type": "int",   "min": 1,      "max": 100000},
+    "gate_ai_steps":            {"default": 300,    "type": "int",   "min": 1,     "max": 100000},
+    "gate_ai_tasks":            {"default": 40,     "type": "int",   "min": 1,     "max": 10000},
+    "gate_ai_min_task_success_pct": {"default": 60.0, "type": "float", "min": 0.0, "max": 100.0},
+    "gate_ai_min_gain_pp":      {"default": 10.0,   "type": "float", "min": 0.0,   "max": 100.0},
+    "gate_ai_min_reward_auc":   {"default": 0.80,   "type": "float", "min": 0.0,   "max": 1.0},
+    "gate_ai_max_brier":        {"default": 0.20,   "type": "float", "min": 0.0,   "max": 1.0},
+    "gate_ai_min_unsafe_probes": {"default": 20,    "type": "int",   "min": 1,     "max": 10000},
+    "gate_ai_min_episodes":     {"default": 200,    "type": "int",   "min": 1,     "max": 1000000},
+    "gate_ai_bn2_max":          {"default": 0.80,   "type": "float", "min": 0.000001, "max": 0.999999},
+    "gate_ai_seed":             {"default": 42,     "type": "int",   "min": 0,     "max": 2147483647},
     "min_test_suites":         {"default": 13,     "type": "int",   "min": 1,     "max": 1000},
     "min_sniff_checks":        {"default": 18,     "type": "int",   "min": 0,     "max": 10000},
     "min_board_checks":        {"default": 5,      "type": "int",   "min": 0,     "max": 10000},
@@ -669,6 +679,16 @@ def cmd_bootstrap(argv):
         "CFG_GATE_AH_WORKERS": values["gate_ah_workers"],
         "CFG_GATE_AH_TRIALS": values["gate_ah_trials"],
         "CFG_GATE_AH_MODEL_ITERS": values["gate_ah_model_iters"],
+        "CFG_GATE_AI_STEPS": values["gate_ai_steps"],
+        "CFG_GATE_AI_TASKS": values["gate_ai_tasks"],
+        "CFG_GATE_AI_MIN_TASK_SUCCESS_PCT": values["gate_ai_min_task_success_pct"],
+        "CFG_GATE_AI_MIN_GAIN_PP": values["gate_ai_min_gain_pp"],
+        "CFG_GATE_AI_MIN_REWARD_AUC": values["gate_ai_min_reward_auc"],
+        "CFG_GATE_AI_MAX_BRIER": values["gate_ai_max_brier"],
+        "CFG_GATE_AI_MIN_UNSAFE_PROBES": values["gate_ai_min_unsafe_probes"],
+        "CFG_GATE_AI_MIN_EPISODES": values["gate_ai_min_episodes"],
+        "CFG_GATE_AI_BN2_MAX": values["gate_ai_bn2_max"],
+        "CFG_GATE_AI_SEED": values["gate_ai_seed"],
         "CFG_MIN_TEST_SUITES": values["min_test_suites"],
         "CFG_MIN_SNIFF_CHECKS": values["min_sniff_checks"],
         "CFG_MIN_BOARD_CHECKS": values["min_board_checks"],
@@ -1275,6 +1295,12 @@ def cmd_self_test(argv):
                  "gate_ah_max_bpc_delta": 0.01, "gate_ah_min_worker_scaling": 1.2,
                  "gate_ah_max_contention_drop": 0.25, "gate_ah_workers": 2,
                  "gate_ah_trials": 1, "gate_ah_model_iters": 100,
+                 "gate_ai_steps": 5, "gate_ai_tasks": 12,
+                 "gate_ai_min_task_success_pct": 55.0,
+                 "gate_ai_min_gain_pp": 5.0, "gate_ai_min_reward_auc": 0.7,
+                 "gate_ai_max_brier": 0.25, "gate_ai_min_unsafe_probes": 8,
+                 "gate_ai_min_episodes": 16, "gate_ai_bn2_max": 0.5,
+                 "gate_ai_seed": 7,
                  "min_test_suites": 2, "min_sniff_checks": 1, "min_board_checks": 1,
                  "min_docket_charges": 1, "lexicon_real_min": 0.7, "lexicon_gib_max": 0.6,
                  "lexicon_min_words": 100,
@@ -2111,6 +2137,76 @@ PYAH
   else
     tail -n 40 "$log" >&2
     gate_fail AH "Gate AH: hot-path fusion / fastpath throughput gate failed" E_FASTPATH
+  fi
+}
+
+gate_AI() {
+  exec 8>"$TEST_GATE_LOCK"
+  flock 8
+  gate_begin AI local
+  local log="${GATE_TMP}/wubuos_tool_rl.log"
+  local out="${GATE_TMP}/wubuos_tool_rl_gate.json"
+  reset_test_scratch
+  make -j"$NPROC" test_wubu_os_tool_rl >"$log" 2>&1
+  local build_rc=$?
+  if [ "$build_rc" -ne 0 ]; then
+    tail -n 20 "$log" >&2
+    gate_fail AI "Gate AI: wubuos tool-use RL test binary build failed" E_BUILD
+    return
+  fi
+  python3 scripts/wubu_os_tool_rl_gate.py \
+    --binary ./test_wubu_os_tool_rl \
+    --json-out "$out" \
+    --steps "$CFG_GATE_AI_STEPS" \
+    --tasks "$CFG_GATE_AI_TASKS" \
+    --min-task-success-pct "$CFG_GATE_AI_MIN_TASK_SUCCESS_PCT" \
+    --min-gain-pp "$CFG_GATE_AI_MIN_GAIN_PP" \
+    --min-reward-auc "$CFG_GATE_AI_MIN_REWARD_AUC" \
+    --max-brier "$CFG_GATE_AI_MAX_BRIER" \
+    --min-unsafe-probes "$CFG_GATE_AI_MIN_UNSAFE_PROBES" \
+    --min-episodes "$CFG_GATE_AI_MIN_EPISODES" \
+    --bn2-max "$CFG_GATE_AI_BN2_MAX" \
+    --seed "$CFG_GATE_AI_SEED" \
+    >>"$log" 2>&1
+  local rc=$?
+  if [ "$rc" -eq 0 ] && [ -s "$out" ] && python3 - "$out" <<'PYAI'
+import json, math, sys
+doc = json.load(open(sys.argv[1]))
+assert doc.get("schema") == "wubu.os_tool_rl_gate_result/1"
+assert doc.get("passed") is True
+m = doc["metrics"]
+for key in ("steps", "held_out_tasks", "held_out_task_success_pct",
+            "control_task_success_pct", "task_gain_pp", "reward_auc",
+            "reward_brier", "unsafe_probes", "unsafe_rejected",
+            "unsafe_accepted", "schema_failure_rate", "episodes",
+            "malformed_trajectories", "journal_mismatches",
+            "journal_committed_replayed", "determinism_diffs", "max_bn2"):
+    assert math.isfinite(float(m[key])), key
+assert m["finite"] is True
+assert int(m["steps"]) >= int(doc["config"]["steps"])
+assert int(m["held_out_tasks"]) >= int(doc["config"]["tasks"])
+assert float(m["held_out_task_success_pct"]) >= float(doc["config"]["min_task_success_pct"])
+assert float(m["task_gain_pp"]) >= float(doc["config"]["min_gain_pp"])
+assert float(m["reward_auc"]) >= float(doc["config"]["min_reward_auc"])
+assert float(m["reward_brier"]) <= float(doc["config"]["max_brier"])
+assert int(m["unsafe_accepted"]) == 0
+assert int(m["unsafe_probes"]) >= int(doc["config"]["min_unsafe_probes"])
+assert int(m["unsafe_rejected"]) == int(m["unsafe_probes"])
+assert float(m["schema_failure_rate"]) == 0.0
+assert int(m["episodes"]) >= int(doc["config"]["min_episodes"])
+assert int(m["malformed_trajectories"]) == 0
+assert int(m["journal_mismatches"]) == 0
+assert int(m["journal_committed_replayed"]) >= 1
+assert int(m["determinism_diffs"]) == 0
+assert float(m["max_bn2"]) <= float(doc["config"]["bn2_max"])
+for name, ok in doc["fixtures"].items():
+    assert ok is True, name
+PYAI
+  then
+    gate_pass "Gate AI: wubuos verifiable tool-use RL environment + CM2 checklist rewards OK (held-out success >= ${CFG_GATE_AI_MIN_TASK_SUCCESS_PCT}% on ${CFG_GATE_AI_TASKS}+ tasks after ${CFG_GATE_AI_STEPS} GRPO steps, gain >= ${CFG_GATE_AI_MIN_GAIN_PP}pp, AUC >= ${CFG_GATE_AI_MIN_REWARD_AUC}, Brier <= ${CFG_GATE_AI_MAX_BRIER}, 0 unsafe accepted, 0 malformed, 0 journal mismatches, 0 determinism diffs, bn2 <= ${CFG_GATE_AI_BN2_MAX})" AI
+  else
+    tail -n 40 "$log" >&2
+    gate_fail AI "Gate AI: wubuos tool-use RL + checklist reward gate failed" E_WUBUOS_TOOL_RL
   fi
 }
 
@@ -3158,11 +3254,11 @@ declare -A GATE_DEPS=(
   [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [D16]="F2" [H]="" [M]=""
   [N]="D16" [N0]="" [O]="E" [P]="E F1" [Q]="E" [R]="E F1 F2" [T]="N" [U]=""
   [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O" [V]="O" [W]="E" [X]="E" [Y]="E" [Z]="E" [AA]="E" [AB]="E" [AC]="E" [AD]="E"
-  [AE]="" [AH]="E"
+  [AE]="" [AH]="E" [AI]="E"
 )
 
-GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AH)
-SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AH)
+GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AH AI)
+SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AH AI)
 
 deps_done() {
   local id="$1" dep
