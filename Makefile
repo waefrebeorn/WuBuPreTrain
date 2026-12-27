@@ -131,6 +131,7 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_os.c \
         src/wubu_os_agent.c \
         src/wubu_os_fs_journal.c \
+        src/wubu_os_effect_outbox.c \
         src/wubu_os_tool_rl.c \
         src/wubu_os_shell.c \
         src/wubu_os_step_perm.c \
@@ -156,11 +157,13 @@ TEST_EXTRA_SRCS := src/wubu_ball_moe.c \
                    src/wubu_nemo_opt.c \
                    src/wubu_nemo_guard_eval.c
 
-TEST_SUITES := aether_sync anti_larp ball_moe ball_ssm ball_ttc bitball byte_patch curriculum dory_mother_seed \
-               fastgemm flex_infer flex_train hive_mesh hyper_rl kernels kv_recall kvfs_pager live_rl math_plato_distill mla_canvas \
-               mother_seed_live mtp_spec nemo_data nemo_guard_eval nemo_gym nemo_opt nemo_speech omni_bridge omni_reason omni_systems omni_unify omni_world physics_scale physics_bidir_live \
-               plato_absorb riemann_opt rlvr_kvfs_tool standards_gate wizard_distill wizard_geodesic_blend wizard_train wubu_gpu_backend \
-               wubu_os wubu_os_agent wubu_os_fs_journal wubu_os_resume wubu_os_tool_rl wubu_os_shell wubu_os_step_perm wubu_pretrain fastpath plumber_e2e
+TEST_SUITES := aether_sync anti_larp ball_moe ball_ssm ball_ttc bitball byte_patch curriculum dory_mother_seed fastgemm \
+               flex_infer flex_train hive_mesh hyper_rl kernels kv_recall kvfs_pager live_rl math_plato_distill \
+               mla_canvas mother_seed_live mtp_spec nemo_data nemo_guard_eval nemo_gym nemo_opt nemo_speech \
+               omni_bridge omni_reason omni_systems omni_unify omni_world physics_scale physics_bidir_live \
+               plato_absorb riemann_opt rlvr_kvfs_tool standards_gate wizard_distill wizard_geodesic_blend \
+               wizard_train wubu_gpu_backend wubu_os wubu_os_agent wubu_os_fs_journal wubu_os_resume wubu_os_tool_rl \
+               wubu_os_shell wubu_os_step_perm wubu_pretrain fastpath plumber_e2e wubu_os_effect_outbox
 TEST_BINS        := $(addprefix test_,$(TEST_SUITES))
 TEST_SAN_BINS    := $(addsuffix _san,$(TEST_BINS))
 TEST_UBSAN_BINS  := $(addsuffix _ubsan,$(TEST_BINS))
@@ -196,14 +199,11 @@ SERIAL_BATCH   := $(filter $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(T
 
 .PHONY: all fast wubu-model wubu-fast stream test test-all test-parallel test-cached \
         san san-all san-strict ubsan tsan eval-regress sniff eval-wubuos eval-wizard-train \
-        eval-wizard-distill eval-wizard-blend wubu_fast_san \
-        demo bench data corpus clean \
-        showcase showcase-quick \
-        check-headers gate gate-config gate-report gate-manifest gate-replay gate-oracle \
-        gate-fuzz gate-artifacts artifact-budget bench-scale scaling-gate make-parallel-runner \
-        eval-live-standards eval-kernel-scaling eval-hyper-rl eval-live-rl eval-kv-recall eval-longctx-live eval-fastgemm eval-fastpath \
-        eval-wubuos-agent eval-aether-sync eval-wubuos-tool-rl eval-wubuos-step-perm eval-wubuos-resume eval-teacher-pool eval-anti-larp eval-dory-live \
-        eval-wubuos-shell eval-wubuos-fs-journal
+        eval-wizard-distill eval-wizard-blend wubu_fast_san demo bench data corpus clean showcase \
+        showcase-quick check-headers gate gate-config gate-report gate-manifest gate-replay gate-oracle gate-fuzz \
+        gate-artifacts artifact-budget bench-scale scaling-gate make-parallel-runner eval-live-standards eval-kernel-scaling eval-hyper-rl eval-live-rl \
+        eval-kv-recall eval-longctx-live eval-fastgemm eval-fastpath eval-wubuos-agent eval-aether-sync eval-wubuos-tool-rl eval-wubuos-step-perm eval-wubuos-resume \
+        eval-teacher-pool eval-anti-larp eval-dory-live eval-wubuos-shell eval-wubuos-fs-journal eval-effect-outbox
 
 all: wubu_pretrain wubu wubuos wubu_wizard_train $(CORE_TEST_BINS)
 	@set -e; for f in wubu_pretrain wubu wubuos wubu_wizard_train $(CORE_TEST_BINS); do \
@@ -442,6 +442,26 @@ eval-longctx-live: wubu_fast
 	@mkdir -p $(WUBU_GATE_DIR)
 	python3 scripts/wubu_longctx_1m_live.py --bin ./wubu_fast \
 	  --out $(WUBU_GATE_DIR)/longctx_1m_live.json
+# Gate AS: wubuos irreversible-effect outbox contract gate.
+WUBU_EFFECT_OUTBOX_MAX_VIOLATIONS   ?= 0
+WUBU_EFFECT_OUTBOX_MIN_CONTRACT_PCT ?= 100.0
+WUBU_EFFECT_OUTBOX_MIN_STAGED       ?= 1
+WUBU_EFFECT_OUTBOX_MIN_RELEASED     ?= 1
+WUBU_EFFECT_OUTBOX_MIN_ABORTED      ?= 1
+WUBU_EFFECT_OUTBOX_MIN_TAMPER_CASES ?= 1
+WUBU_EFFECT_OUTBOX_MIN_TORN_CASES   ?= 1
+
+eval-effect-outbox: test_wubu_os_effect_outbox
+	python3 scripts/wubu_os_effect_outbox_gate.py \
+	  --binary ./test_wubu_os_effect_outbox \
+	  --max-violations $(WUBU_EFFECT_OUTBOX_MAX_VIOLATIONS) \
+	  --min-contract-percent $(WUBU_EFFECT_OUTBOX_MIN_CONTRACT_PCT) \
+	  --min-staged $(WUBU_EFFECT_OUTBOX_MIN_STAGED) \
+	  --min-released $(WUBU_EFFECT_OUTBOX_MIN_RELEASED) \
+	  --min-aborted $(WUBU_EFFECT_OUTBOX_MIN_ABORTED) \
+	  --min-tamper-cases $(WUBU_EFFECT_OUTBOX_MIN_TAMPER_CASES) \
+	  --min-torn-cases $(WUBU_EFFECT_OUTBOX_MIN_TORN_CASES) \
+	  --json-out $(WUBU_GATE_DIR)/wubu_os_effect_outbox_gate.json
 
 # Gate AI: wubuos verifiable multi-turn tool-use RL + checklist rewards.
 # Thresholds live in the gate script and in the regression runner's gate_ai_* keys.

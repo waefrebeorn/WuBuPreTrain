@@ -106,6 +106,7 @@ MANIFEST = {
         "wubu_os_resume.h",
         "wubu_os_shell.h",
         "wubu_os_step_perm.h",
+        "wubu_os_effect_outbox.h",
         "wubu_os_tool_rl.h",
         "wubu_physics_scale.h",
         "wubu_plato_absorb.h",
