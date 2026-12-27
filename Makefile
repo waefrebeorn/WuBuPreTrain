@@ -144,6 +144,7 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_os_versioned_memory.c \
         src/wubu_os_note_prov.c \
         src/wubu_os_mediate.c \
+        src/wubu_os_schedule_restore.c \
         src/wubu_gpu_backend.c \
         src/wubu_fastpath.c \
         src/wubu_nemo_speech.c \
@@ -173,7 +174,8 @@ TEST_SUITES := aether_sync anti_larp ball_moe ball_ssm ball_ttc bitball byte_pat
                wizard_geodesic_blend wizard_train wubu_gpu_backend wubu_os wubu_os_agent wubu_os_fs_journal \
                wubu_os_resume wubu_os_tool_rl wubu_os_shell wubu_os_step_perm wubu_pretrain fastpath plumber_e2e \
                wubu_os_effect_outbox wubu_os_cap_delegate wubu_os_fetched wubu_os_taint_log \
-               wubu_os_versioned_memory wubu_os_note_prov wubu_os_restricted_view wubu_os_fd_table wubu_os_mediate
+               wubu_os_versioned_memory wubu_os_note_prov wubu_os_restricted_view wubu_os_fd_table wubu_os_mediate \
+               wubu_os_schedule_restore
 TEST_BINS        := $(addprefix test_,$(TEST_SUITES))
 TEST_SAN_BINS    := $(addsuffix _san,$(TEST_BINS))
 TEST_UBSAN_BINS  := $(addsuffix _ubsan,$(TEST_BINS))
@@ -224,13 +226,15 @@ eval-wubuos-agent eval-aether-sync eval-wubuos-tool-rl eval-teacher-pool eval-wu
         eval-live-standards eval-kernel-scaling eval-hyper-rl eval-kv-recall eval-fastgemm eval-fastpath
 eval-wubuos-agent eval-aether-sync eval-wubuos-tool-rl eval-wubuos-note-prov eval-teacher-pool eval-anti-larp \
         eval-wubuos-restricted-view
+eval-wubuos-agent eval-aether-sync eval-wubuos-tool-rl eval-teacher-pool eval-wubuos-fd-table eval-anti-larp \
+        eval-wubuos-mediate
 .PHONY: all fast wubu-model wubu-fast stream test test-all test-parallel test-cached san san-all san-strict ubsan \
         tsan eval-regress sniff eval-wubuos eval-wizard-train eval-wizard-distill wubu_fast_san demo bench data \
         corpus clean showcase showcase-quick check-headers gate gate-config gate-report gate-manifest gate-replay \
         gate-oracle gate-fuzz gate-artifacts artifact-budget bench-scale scaling-gate make-parallel-runner \
-        eval-live-standards eval-kernel-scaling eval-hyper-rl eval-kv-recall eval-fastgemm eval-fastpath
-eval-wubuos-agent eval-aether-sync eval-wubuos-tool-rl eval-teacher-pool eval-wubuos-fd-table eval-anti-larp \
-        eval-wubuos-mediate
+        eval-live-standards eval-kernel-scaling eval-hyper-rl eval-kv-recall eval-fastgemm eval-fastpath \
+        eval-wubuos-agent eval-aether-sync eval-wubuos-tool-rl eval-wubuos-schedule-restore eval-teacher-pool \
+        eval-anti-larp
 
 all: wubu_pretrain wubu wubuos wubu_wizard_train wubu_os_view $(CORE_TEST_BINS)
 	@set -e; for f in wubu_pretrain wubu wubuos wubu_wizard_train wubu_os_view $(CORE_TEST_BINS); do \
@@ -484,6 +488,12 @@ eval-wubuos-fd-table: test_wubu_os_fd_table
 	  --min-close-allowed $(WUBU_FD_TABLE_MIN_CLOSE_ALLOWED) \
 	  --min-trace-records $(WUBU_FD_TABLE_MIN_TRACE_RECORDS) \
 	  --json-out $(WUBU_GATE_DIR)/wubuos_fd_table_gate.json
+# Verified schedule restore: a resume verifies the record and re-asks before
+# any restored task becomes active.
+eval-wubuos-schedule-restore: test_wubu_os_schedule_restore
+	python3 scripts/wubu_os_schedule_restore_gate.py \
+	  --binary ./test_wubu_os_schedule_restore \
+	  --json-out $(WUBU_GATE_DIR)/wubuos_schedule_restore_gate.json
 
 # Gate AE: multi-pool AetherHub sync (Plato's Key absorption) + Omni curation.
 # Every threshold is overridable from the environment or the command line.
