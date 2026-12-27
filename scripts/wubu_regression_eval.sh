@@ -167,6 +167,18 @@ CONFIG_SPEC = {
     "gate_ae_min_sdg_rows":    {"default": 64,     "type": "int",   "min": 1,     "max": 100000},
     "gate_ae_min_sniff_gain_pp": {"default": 1.0,  "type": "float", "min": 0.0,   "max": 100.0},
     "gate_ae_max_sniff_regress_pp": {"default": 0.5, "type": "float", "min": 0.0, "max": 100.0},
+    "gate_ah_parity_max_rel":  {"default": 1e-6,  "type": "float", "min": 0.0,    "max": 1.0},
+    "gate_ah_min_shapes":      {"default": 8,     "type": "int",   "min": 1,      "max": 100000},
+    "gate_ah_min_rmsnorm_speedup": {"default": 2.0, "type": "float", "min": 1.0,  "max": 1000.0},
+    "gate_ah_min_softmax_speedup": {"default": 1.5, "type": "float", "min": 1.0,  "max": 1000.0},
+    "gate_ah_min_toks":        {"default": 12000.0, "type": "float", "min": 1.0,  "max": 1e9},
+    "gate_ah_min_toks_speedup": {"default": 1.3,  "type": "float", "min": 1.0,    "max": 1000.0},
+    "gate_ah_max_bpc_delta":   {"default": 0.005, "type": "float", "min": 0.0,    "max": 10.0},
+    "gate_ah_min_worker_scaling": {"default": 1.5, "type": "float", "min": 1.0,  "max": 64.0},
+    "gate_ah_max_contention_drop": {"default": 0.35, "type": "float", "min": 0.0, "max": 1.0},
+    "gate_ah_workers":         {"default": 4,     "type": "int",   "min": 1,      "max": 64},
+    "gate_ah_trials":          {"default": 2,     "type": "int",   "min": 1,      "max": 32},
+    "gate_ah_model_iters":     {"default": 2000,  "type": "int",   "min": 1,      "max": 100000},
     "min_test_suites":         {"default": 13,     "type": "int",   "min": 1,     "max": 1000},
     "min_sniff_checks":        {"default": 18,     "type": "int",   "min": 0,     "max": 10000},
     "min_board_checks":        {"default": 5,      "type": "int",   "min": 0,     "max": 10000},
@@ -645,6 +657,18 @@ def cmd_bootstrap(argv):
         "CFG_GATE_AE_MIN_SDG_ROWS": values["gate_ae_min_sdg_rows"],
         "CFG_GATE_AE_MIN_SNIFF_GAIN_PP": values["gate_ae_min_sniff_gain_pp"],
         "CFG_GATE_AE_MAX_SNIFF_REGRESS_PP": values["gate_ae_max_sniff_regress_pp"],
+        "CFG_GATE_AH_PARITY_MAX_REL": values["gate_ah_parity_max_rel"],
+        "CFG_GATE_AH_MIN_SHAPES": values["gate_ah_min_shapes"],
+        "CFG_GATE_AH_MIN_RMSNORM_SPEEDUP": values["gate_ah_min_rmsnorm_speedup"],
+        "CFG_GATE_AH_MIN_SOFTMAX_SPEEDUP": values["gate_ah_min_softmax_speedup"],
+        "CFG_GATE_AH_MIN_TOKS": values["gate_ah_min_toks"],
+        "CFG_GATE_AH_MIN_TOKS_SPEEDUP": values["gate_ah_min_toks_speedup"],
+        "CFG_GATE_AH_MAX_BPC_DELTA": values["gate_ah_max_bpc_delta"],
+        "CFG_GATE_AH_MIN_WORKER_SCALING": values["gate_ah_min_worker_scaling"],
+        "CFG_GATE_AH_MAX_CONTENTION_DROP": values["gate_ah_max_contention_drop"],
+        "CFG_GATE_AH_WORKERS": values["gate_ah_workers"],
+        "CFG_GATE_AH_TRIALS": values["gate_ah_trials"],
+        "CFG_GATE_AH_MODEL_ITERS": values["gate_ah_model_iters"],
         "CFG_MIN_TEST_SUITES": values["min_test_suites"],
         "CFG_MIN_SNIFF_CHECKS": values["min_sniff_checks"],
         "CFG_MIN_BOARD_CHECKS": values["min_board_checks"],
@@ -1245,6 +1269,12 @@ def cmd_self_test(argv):
                  "gate_ae_dedup_max_fpr": 0.5, "gate_ae_min_lowq_rejected_pct": 10.0,
                  "gate_ae_min_highq_retained_pct": 10.0, "gate_ae_min_sdg_rows": 4,
                  "gate_ae_min_sniff_gain_pp": 0.1, "gate_ae_max_sniff_regress_pp": 5.0,
+                 "gate_ah_parity_max_rel": 2e-6, "gate_ah_min_shapes": 6,
+                 "gate_ah_min_rmsnorm_speedup": 3.0, "gate_ah_min_softmax_speedup": 2.0,
+                 "gate_ah_min_toks": 5000.0, "gate_ah_min_toks_speedup": 1.5,
+                 "gate_ah_max_bpc_delta": 0.01, "gate_ah_min_worker_scaling": 1.2,
+                 "gate_ah_max_contention_drop": 0.25, "gate_ah_workers": 2,
+                 "gate_ah_trials": 1, "gate_ah_model_iters": 100,
                  "min_test_suites": 2, "min_sniff_checks": 1, "min_board_checks": 1,
                  "min_docket_charges": 1, "lexicon_real_min": 0.7, "lexicon_gib_max": 0.6,
                  "lexicon_min_words": 100,
@@ -2025,6 +2055,62 @@ PYAE2
   else
     tail -n 60 "$log" "$test_log" "$out" >&2 2>/dev/null || true
     gate_fail AE "Gate AE: AetherHub sync / Omni curation gate failed" E_AETHER_SYNC
+  fi
+}
+
+gate_AH() {
+  gate_begin AH local
+  local log="${GATE_TMP}/fastpath.log"
+  local out="${GATE_TMP}/fastpath_gate.json"
+  reset_test_scratch
+  make -j"$NPROC" test_fastpath >"$log" 2>&1
+  local build_rc=$?
+  if [ "$build_rc" -ne 0 ]; then
+    tail -n 20 "$log" >&2
+    gate_fail AH "Gate AH: fastpath test binary build failed" E_BUILD
+    return
+  fi
+  python3 scripts/wubu_fastpath_gate.py \
+    --binary ./test_fastpath \
+    --json-out "$out" \
+    --parity-max-rel "$CFG_GATE_AH_PARITY_MAX_REL" \
+    --min-shapes "$CFG_GATE_AH_MIN_SHAPES" \
+    --min-rmsnorm-speedup "$CFG_GATE_AH_MIN_RMSNORM_SPEEDUP" \
+    --min-softmax-speedup "$CFG_GATE_AH_MIN_SOFTMAX_SPEEDUP" \
+    --min-toks "$CFG_GATE_AH_MIN_TOKS" \
+    --min-toks-speedup "$CFG_GATE_AH_MIN_TOKS_SPEEDUP" \
+    --max-bpc-delta "$CFG_GATE_AH_MAX_BPC_DELTA" \
+    --min-worker-scaling "$CFG_GATE_AH_MIN_WORKER_SCALING" \
+    --max-contention-drop "$CFG_GATE_AH_MAX_CONTENTION_DROP" \
+    --workers "$CFG_GATE_AH_WORKERS" \
+    --trials "$CFG_GATE_AH_TRIALS" \
+    --model-iters "$CFG_GATE_AH_MODEL_ITERS" \
+    >>"$log" 2>&1
+  local rc=$?
+  if [ "$rc" -eq 0 ] && [ -s "$out" ] && python3 - "$out" <<'PYAH'
+import json, math, sys
+doc = json.load(open(sys.argv[1]))
+assert doc.get("schema") == "wubu.fastpath_gate_result/1"
+assert doc.get("passed") is True
+m = doc["metrics"]
+for key in ("active_isa", "detected_isa"):
+    assert isinstance(m[key], str) and m[key]
+for key in ("rmsnorm", "softmax", "model", "bpc", "hotpath", "workers"):
+    assert isinstance(m[key], dict), key
+assert float(m["rmsnorm"]["speedup"]) >= doc["config"]["min_rmsnorm_speedup"]
+assert float(m["softmax"]["speedup"]) >= doc["config"]["min_softmax_speedup"]
+assert float(m["model"]["fused_toks_per_sec"]) >= doc["config"]["min_toks"]
+assert float(m["model"]["speedup"]) >= doc["config"]["min_toks_speedup"]
+assert float(m["bpc"]["delta"]) <= doc["config"]["max_bpc_delta"]
+assert int(m["hotpath"]["scalar_transcendental_calls"]) == 0
+assert float(m["workers"]["scaling"]) >= doc["config"]["min_worker_scaling"]
+assert float(m["workers"]["per_core_drop"]) <= doc["config"]["max_contention_drop"]
+PYAH
+  then
+    gate_pass "Gate AH: hot-path fusion (RMSNorm >= ${CFG_GATE_AH_MIN_RMSNORM_SPEEDUP}x, softmax >= ${CFG_GATE_AH_MIN_SOFTMAX_SPEEDUP}x, parity <= ${CFG_GATE_AH_PARITY_MAX_REL}, scalar exp/log == 0) + full-model wubu tok/s >= ${CFG_GATE_AH_MIN_TOKS} and >= ${CFG_GATE_AH_MIN_TOKS_SPEEDUP}x scalar baseline, BPC delta <= ${CFG_GATE_AH_MAX_BPC_DELTA}, ${CFG_GATE_AH_WORKERS}-worker scaling >= ${CFG_GATE_AH_MIN_WORKER_SCALING}x (drop <= ${CFG_GATE_AH_MAX_CONTENTION_DROP})" AH
+  else
+    tail -n 40 "$log" >&2
+    gate_fail AH "Gate AH: hot-path fusion / fastpath throughput gate failed" E_FASTPATH
   fi
 }
 
@@ -3072,11 +3158,11 @@ declare -A GATE_DEPS=(
   [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [D16]="F2" [H]="" [M]=""
   [N]="D16" [N0]="" [O]="E" [P]="E F1" [Q]="E" [R]="E F1 F2" [T]="N" [U]=""
   [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O" [V]="O" [W]="E" [X]="E" [Y]="E" [Z]="E" [AA]="E" [AB]="E" [AC]="E" [AD]="E"
-  [AE]=""
+  [AE]="" [AH]="E"
 )
 
-GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE)
-SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE)
+GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AH)
+SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AH)
 
 deps_done() {
   local id="$1" dep

@@ -179,6 +179,7 @@ typedef struct {
     uint32_t ssm_mask;      /* bit l = 1 selects linear-time Ball-SSM layer l */
     float    ssm_curvature; /* 0 => reuse the layer's Poincare curvature */
     float    muon_curv;     /* Riemannian weight-ball curvature (0 => derived) */
+    uint32_t fastpath;      /* 0 = scalar baseline hot path, 1 = fused fastpath dispatch */
 } WuBuConfig;
 
 typedef struct {
