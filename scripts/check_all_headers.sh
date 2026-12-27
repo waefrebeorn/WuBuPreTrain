@@ -64,6 +64,7 @@ STDERR_TAIL_BYTES = 2048
 MANIFEST = {
     "schema": MANIFEST_SCHEMA,
     "headers": [
+        "wubu_aether_sync.h",
         "wubu_ball_attn.h",
         "wubu_ball_moe.h",
         "wubu_ball_ssm.h",
@@ -101,7 +102,7 @@ MANIFEST = {
         "wubu_wizard_shard.h",
     ],
     "regression_gates": [
-        "A1", "A2", "AA", "B", "C", "D", "D16", "E", "F1", "F2", "G", "H", "I", "J", "K",
+        "A1", "A2", "AA", "AE", "B", "C", "D", "D16", "E", "F1", "F2", "G", "H", "I", "J", "K",
         "L", "M", "N", "N0", "O", "P", "Q", "R", "S", "T", "V", "W", "Y", "Z",
     ],
     "safety_gates": [

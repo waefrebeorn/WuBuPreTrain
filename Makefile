@@ -93,6 +93,7 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_kvfs_pager.c \
         src/wubu_rlvr.c \
         src/wubu_hyper_rl.c \
+        src/wubu_aether_sync.c \
         src/wubu_kernels.c src/wubu_model.c \
         src/wubu_ball_ssm.c \
         src/wubu_riemann_opt.c \
@@ -121,7 +122,7 @@ TEST_EXTRA_SRCS := src/wubu_ball_moe.c \
                    src/wubu_omni_world.c \
                    src/wubu_riemann_opt.c
 
-TEST_SUITES := ball_moe ball_ssm ball_ttc bitball byte_patch curriculum dory_mother_seed \
+TEST_SUITES := aether_sync ball_moe ball_ssm ball_ttc bitball byte_patch curriculum dory_mother_seed \
                flex_infer flex_train hive_mesh hyper_rl kernels kvfs_pager math_plato_distill mla_canvas \
                mtp_spec omni_bridge omni_reason omni_systems omni_unify omni_world physics_scale \
                plato_absorb riemann_opt rlvr_kvfs_tool standards_gate wubu_gpu_backend wubu_os \
@@ -163,7 +164,7 @@ SERIAL_BATCH   := $(filter $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(T
         san san-all san-strict ubsan tsan eval-regress sniff eval-wubuos demo bench data corpus clean \
         check-headers gate gate-config gate-report gate-manifest gate-replay gate-oracle \
         gate-fuzz gate-artifacts artifact-budget bench-scale scaling-gate make-parallel-runner \
-        eval-live-standards eval-kernel-scaling eval-hyper-rl
+        eval-live-standards eval-kernel-scaling eval-hyper-rl eval-aether-sync
 
 all: wubu_pretrain wubu wubuos $(CORE_TEST_BINS)
 	@set -e; for f in wubu_pretrain wubu wubuos $(CORE_TEST_BINS); do \
@@ -267,6 +268,50 @@ eval-hyper-rl: test_hyper_rl
 	@mkdir -p $(WUBU_GATE_DIR)
 	python3 scripts/wubu_hyper_rl_gate.py --binary ./test_hyper_rl \
 	  --json-out $(WUBU_GATE_DIR)/hyper_rl_gate.json
+
+# Gate AE: multi-pool AetherHub sync (Plato's Key absorption) + Omni curation.
+# Every threshold is overridable from the environment or the command line.
+WUBU_AETHER_SYNC_POOLS              ?= 8
+WUBU_AETHER_SYNC_INNER_STEPS        ?= 100
+WUBU_AETHER_SYNC_DONORS             ?= 3
+WUBU_AETHER_SYNC_MIN_COMMS_REDUCTION ?= 10.0
+WUBU_AETHER_SYNC_MAX_BPC_PARITY     ?= 0.02
+WUBU_AETHER_SYNC_MAX_MERGE_BPC_DELTA ?= 0.03
+WUBU_AETHER_SYNC_BN2_MAX            ?= 0.80
+WUBU_AETHER_SYNC_MIN_DEDUP_REMOVED_PCT ?= 15.0
+WUBU_AETHER_SYNC_DEDUP_MIN_RECALL   ?= 0.90
+WUBU_AETHER_SYNC_DEDUP_MAX_FPR      ?= 0.05
+WUBU_AETHER_SYNC_MIN_LOWQ_REJECTED_PCT ?= 80.0
+WUBU_AETHER_SYNC_MIN_HIGHQ_RETAINED_PCT ?= 95.0
+WUBU_AETHER_SYNC_MIN_SDG_ROWS       ?= 64
+WUBU_AETHER_SYNC_MIN_SNIFF_GAIN_PP  ?= 1.0
+WUBU_AETHER_SYNC_MAX_SNIFF_REGRESS_PP ?= 0.5
+WUBU_AETHER_SYNC_SEED               ?= 20261226
+WUBU_AETHER_SYNC_OUT_JSON           ?= $(WUBU_GATE_DIR)/aether_sync_gate.json
+
+eval-aether-sync: test_aether_sync
+	@mkdir -p $(WUBU_GATE_DIR)
+	python3 scripts/wubu_aether_sync_gate.py \
+	  --binary ./test_aether_sync \
+	  --curator scripts/wubu_omni_curator_pipeline.py \
+	  --sniff scripts/wubu_sniff_tests.py \
+	  --pools "$(WUBU_AETHER_SYNC_POOLS)" \
+	  --inner-steps "$(WUBU_AETHER_SYNC_INNER_STEPS)" \
+	  --donors "$(WUBU_AETHER_SYNC_DONORS)" \
+	  --min-comms-reduction "$(WUBU_AETHER_SYNC_MIN_COMMS_REDUCTION)" \
+	  --max-bpc-parity "$(WUBU_AETHER_SYNC_MAX_BPC_PARITY)" \
+	  --max-merge-bpc-delta "$(WUBU_AETHER_SYNC_MAX_MERGE_BPC_DELTA)" \
+	  --bn2-max "$(WUBU_AETHER_SYNC_BN2_MAX)" \
+	  --min-dedup-removed-pct "$(WUBU_AETHER_SYNC_MIN_DEDUP_REMOVED_PCT)" \
+	  --dedup-min-recall "$(WUBU_AETHER_SYNC_DEDUP_MIN_RECALL)" \
+	  --dedup-max-fpr "$(WUBU_AETHER_SYNC_DEDUP_MAX_FPR)" \
+	  --min-lowq-rejected-pct "$(WUBU_AETHER_SYNC_MIN_LOWQ_REJECTED_PCT)" \
+	  --min-highq-retained-pct "$(WUBU_AETHER_SYNC_MIN_HIGHQ_RETAINED_PCT)" \
+	  --min-sdg-rows "$(WUBU_AETHER_SYNC_MIN_SDG_ROWS)" \
+	  --min-sniff-gain-pp "$(WUBU_AETHER_SYNC_MIN_SNIFF_GAIN_PP)" \
+	  --max-sniff-regress-pp "$(WUBU_AETHER_SYNC_MAX_SNIFF_REGRESS_PP)" \
+	  --seed "$(WUBU_AETHER_SYNC_SEED)" \
+	  --json-out "$(WUBU_AETHER_SYNC_OUT_JSON)"
 
 # Keep test artifacts between runs so incremental/cached modes are meaningful.
 .SECONDARY: $(TEST_OBJS) $(TEST_SAN_OBJS) $(TEST_UBSAN_OBJS) $(TEST_TSAN_OBJS) \
