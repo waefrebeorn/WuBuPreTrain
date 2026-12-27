@@ -683,6 +683,96 @@ static void test_three_cycle_bidirectional_stability(void)
     free(val);
 }
 
+static void test_family_plan_and_roundtrip(void)
+{
+    printf("\n=== Test 7: Model-family plan + grow/shrink round-trip ===\n");
+    uint8_t *train = (uint8_t *)malloc(2500u);
+    uint8_t *val = (uint8_t *)malloc(1200u);
+    size_t tlen = build_corpus(train, 2500u);
+    size_t vlen = build_corpus(val, 1200u);
+
+    WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
+    cfg.ctx_len = 32u;
+    cfg.n_layers = 2u;
+    WuBuModel m;
+    CHECK(wubu_init(&m, &cfg, 4321) == 0, "init family round-trip model (%zu params)", m.n_params);
+    train_model(&m, train, tlen, val, vlen, 60);
+
+    WuBuScaleConfig scfg;
+    wubu_scale_config_default(&scfg);
+    scfg.max_bpc_delta = 0.05;
+    scfg.energy_floor = 0.99;
+    scfg.interior_bound = 0.80;
+    scfg.min_d_ff = 64u;
+    scfg.ffn_step = 16u;
+    scfg.target_tolerance = 0.05;
+    scfg.parity_tolerance = 1e-5;
+
+    const size_t p_base = m.n_params;
+    const uint32_t l_base = m.cfg.n_layers;
+    const uint32_t f_base = m.cfg.d_ff;
+    const uint32_t k_base = m.cfg.n_loops ? m.cfg.n_loops : 1u;
+    const size_t target_grow = p_base + p_base / 3u;
+
+    WuBuFamilyPlan grow_plan;
+    memset(&grow_plan, 0, sizeof(grow_plan));
+    int rc = wubu_scale_plan_family(&m, &scfg, 0u, 0u, 0u, target_grow, &grow_plan);
+    CHECK(rc == 0 && grow_plan.predicted_params > p_base,
+          "family plan grow %zu -> %zu params (rel_err=%.4f, within=%d)",
+          p_base, grow_plan.predicted_params, grow_plan.relative_error,
+          grow_plan.within_tolerance ? 1 : 0);
+    CHECK(grow_plan.within_tolerance,
+          "grow plan meets target tolerance (%.4f <= %.4f)",
+          grow_plan.relative_error, grow_plan.tolerance);
+
+    WuBuFamilyApplyReport grow_rep;
+    memset(&grow_rep, 0, sizeof(grow_rep));
+    rc = wubu_scale_apply_family(&m, &grow_plan, &scfg, val, vlen, &grow_rep);
+    CHECK(rc == 0 && grow_rep.params_after == grow_plan.predicted_params,
+          "family grow applied exactly (rc=%d, %zu -> %zu params, ops=%u/%u, err=%s)",
+          rc, grow_rep.params_before, grow_rep.params_after, grow_rep.ops_applied,
+          grow_rep.ops_rolled_back, grow_rep.error);
+    CHECK(grow_rep.growth_logits_max_abs <= scfg.parity_tolerance,
+          "family grow is function-preserving (logits max abs=%.2e <= %.2e)",
+          grow_rep.growth_logits_max_abs, scfg.parity_tolerance);
+    CHECK(grow_rep.finite && grow_rep.max_bn2_after < 0.85 &&
+          grow_rep.interior_ok && grow_rep.bpc_guard_ok,
+          "family grow interior/guard/finite: max_bn2=%.4f BPC %.4f->%.4f",
+          grow_rep.max_bn2_after, grow_rep.bpc_before, grow_rep.bpc_after);
+
+    WuBuFamilyPlan shrink_plan;
+    memset(&shrink_plan, 0, sizeof(shrink_plan));
+    rc = wubu_scale_plan_family(&m, &scfg, l_base, f_base, k_base, 0u, &shrink_plan);
+    CHECK(rc == 0 && shrink_plan.planned_layers == l_base &&
+          shrink_plan.planned_ff == f_base && shrink_plan.planned_loops == k_base,
+          "family plan shrink back to base (%uL, %uF, %uK)",
+          shrink_plan.planned_layers, shrink_plan.planned_ff, shrink_plan.planned_loops);
+
+    WuBuFamilyApplyReport shrink_rep;
+    memset(&shrink_rep, 0, sizeof(shrink_rep));
+    rc = wubu_scale_apply_family(&m, &shrink_plan, &scfg, val, vlen, &shrink_rep);
+    CHECK(rc == 0 && shrink_rep.params_after == p_base,
+          "family shrink restores exact base params (%zu -> %zu, ops=%u)",
+          shrink_rep.params_before, shrink_rep.params_after, shrink_rep.ops_applied);
+    CHECK(shrink_rep.finite && shrink_rep.max_bn2_after < 0.85 &&
+          shrink_rep.interior_ok,
+          "family shrink keeps max_bn2 < 0.85 (%.4f) and finite state",
+          shrink_rep.max_bn2_after);
+    CHECK(shrink_rep.bpc_after <= shrink_rep.bpc_before + scfg.max_bpc_delta &&
+          shrink_rep.bpc_guard_ok,
+          "family shrink BPC guard %.4f -> %.4f (delta %+.4f <= %.4f)",
+          shrink_rep.bpc_before, shrink_rep.bpc_after, shrink_rep.bpc_delta,
+          scfg.max_bpc_delta);
+    CHECK(shrink_rep.effective_rank_after > 0.0 &&
+          isfinite(shrink_rep.effective_rank_after),
+          "family shrink effective rank finite=%.4f",
+          shrink_rep.effective_rank_after);
+
+    wubu_free(&m);
+    free(train);
+    free(val);
+}
+
 static void test_telemetry_and_controller(void)
 {
     printf("\n=== Test 5: Telemetry + bidirectional controller ===\n");
@@ -778,6 +868,7 @@ int main(void)
     test_ball_lora();
     test_telemetry_and_controller();
     test_three_cycle_bidirectional_stability();
+    test_family_plan_and_roundtrip();
     printf("\n=== Summary: %d passed, %d failed ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

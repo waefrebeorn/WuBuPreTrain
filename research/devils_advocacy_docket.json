@@ -120,7 +120,7 @@
       "rebuttal_numbers": {
         "by_rule": {},
         "no_assertion_tests": 0,
-        "scanned_files": 77,
+        "scanned_files": 86,
         "tautological_assertions": 0
       },
       "recommended_fix": "None; keep the honesty auditor in Gate S."
@@ -401,7 +401,7 @@
       "rebuttal_numbers": {
         "grow_shrink_cycle_asserted": true,
         "repeated_cycle_asserted": true,
-        "scale_apply_calls_in_test": 1
+        "scale_apply_calls_in_test": 3
       },
       "recommended_fix": "None."
     },
@@ -958,7 +958,7 @@
       "repeated_cycle_asserted": true,
       "rollback_path_present": true,
       "rollback_restores_optimizer": false,
-      "scale_apply_calls_in_test": 1
+      "scale_apply_calls_in_test": 3
     },
     "rlvr_tool": {
       "calc_depth_guard": true,
@@ -1179,7 +1179,7 @@
         "resident_recall": 37.5,
         "uniform_recall": false
       },
-      "peak_rss_kb": 70508,
+      "peak_rss_kb": 72268,
       "silent_fallbacks": {
         "findings": [],
         "n_findings": 0,
@@ -1187,10 +1187,10 @@
       }
     },
     "checkpoint": {
-      "name": "obj/gate_run.jWqrJi/live_board.wubu",
+      "name": "obj/gate_run.wzTsoJ/live_board.wubu",
       "present": true,
       "seed": null,
-      "sha256": "b947296b848527f7",
+      "sha256": "ae84d83195e2ef8e",
       "source": "explicit",
       "train_steps": null
     },
@@ -1200,7 +1200,7 @@
       "findings": [],
       "n_findings": 0,
       "passed": true,
-      "scanned_files": 77
+      "scanned_files": 86
     },
     "live_evidence": {
       "D10": {

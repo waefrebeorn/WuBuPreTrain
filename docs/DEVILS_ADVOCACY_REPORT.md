@@ -132,7 +132,7 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 - **Critic charge:** The C/Python test suites could contain tautological or no-assertion tests that can never fail.
 - **Evidence path:** `tests/`
 - **Defender rebuttal:** The C suites use explicit CHECK macros against computed values and the Python suites use real assertions; the static auditor finds no planted-tautology pattern in the tree.
-- **Rebuttal numbers:** `{"by_rule": {}, "no_assertion_tests": 0, "scanned_files": 77, "tautological_assertions": 0}`
+- **Rebuttal numbers:** `{"by_rule": {}, "no_assertion_tests": 0, "scanned_files": 86, "tautological_assertions": 0}`
 - **Judge verdict:** `REBUTTED_WITH_PROOF`
 - **Recommended fix:** None; keep the honesty auditor in Gate S.
 
@@ -231,7 +231,7 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 - **Critic charge:** Physics-bounded scaling is only tested on a single grow -> train -> shrink cycle, so repeated grow/shrink cycling could drift or leak.
 - **Evidence path:** `tests/test_physics_scale.c`
 - **Defender rebuttal:** One full grow -> train -> shrink -> reload cycle is asserted including val BPC preservation, strict ball closure, and ASan+UBSan leak checks.
-- **Rebuttal numbers:** `{"grow_shrink_cycle_asserted": true, "repeated_cycle_asserted": true, "scale_apply_calls_in_test": 1}`
+- **Rebuttal numbers:** `{"grow_shrink_cycle_asserted": true, "repeated_cycle_asserted": true, "scale_apply_calls_in_test": 3}`
 - **Judge verdict:** `REBUTTED_WITH_PROOF`
 - **Recommended fix:** None.
 

@@ -271,6 +271,228 @@ static int load_model_with_attn(WuBuModel *m, const char *path, const WuBuAttnOv
     return rc;
 }
 
+typedef struct {
+    const char *load_path;
+    const char *save_path;
+    const char *val_path;
+    const char *report_path;
+    uint32_t target_layers;
+    uint32_t target_ff;
+    uint32_t target_loops;
+    size_t   target_params;
+    bool     save_opt;
+} WuBuFamilyScaleCli;
+
+static void family_json_escape(FILE *fp, const char *s)
+{
+    fputc('"', fp);
+    if (s) {
+        for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+            switch (*p) {
+                case '"':  fputs("\\\"", fp); break;
+                case '\\': fputs("\\\\", fp); break;
+                case '\n': fputs("\\n", fp);  break;
+                case '\r': fputs("\\r", fp);  break;
+                case '\t': fputs("\\t", fp);  break;
+                default:
+                    if (*p < 0x20u) fprintf(fp, "\\u%04x", (unsigned int)*p);
+                    else fputc((int)*p, fp);
+                    break;
+            }
+        }
+    }
+    fputc('"', fp);
+}
+
+static int family_write_scale_report(const char *path,
+                                     const WuBuFamilyScaleCli *a,
+                                     const WuBuFamilyPlan *plan,
+                                     const WuBuFamilyApplyReport *rep,
+                                     int rc,
+                                     double reload_logits,
+                                     double reload_bpc,
+                                     double reload_bn2,
+                                     double reload_bpc_delta,
+                                     bool reload_ok)
+{
+    if (!path || path[0] == '\0') return 0;
+    FILE *fp = fopen(path, "w");
+    if (!fp) return -1;
+    const bool ok = (rc == 0) && reload_ok && rep->finite &&
+                    rep->growth_parity_ok && rep->bpc_guard_ok && rep->interior_ok;
+    fprintf(fp, "{\n");
+    fprintf(fp, "  \"schema\": \"wubu.family.scale.report\",\n");
+    fprintf(fp, "  \"input\": "); family_json_escape(fp, a->load_path); fprintf(fp, ",\n");
+    fprintf(fp, "  \"output\": "); family_json_escape(fp, a->save_path); fprintf(fp, ",\n");
+    fprintf(fp, "  \"validation\": "); family_json_escape(fp, a->val_path); fprintf(fp, ",\n");
+    fprintf(fp, "  \"ok\": %s,\n", ok ? "true" : "false");
+    fprintf(fp, "  \"returncode\": %d,\n", rc);
+    fprintf(fp, "  \"target\": {\"params\": %zu, \"layers\": %u, \"ff\": %u, \"loops\": %u},\n",
+            a->target_params, a->target_layers, a->target_ff, a->target_loops);
+    fprintf(fp, "  \"plan\": {\"layers\": %u, \"ff\": %u, \"loops\": %u, "
+                "\"predicted_params\": %zu, \"relative_error\": %.8f, "
+                "\"within_tolerance\": %s, \"tolerance\": %.8f},\n",
+            plan->planned_layers, plan->planned_ff, plan->planned_loops,
+            plan->predicted_params, plan->relative_error,
+            plan->within_tolerance ? "true" : "false", plan->tolerance);
+    fprintf(fp, "  \"config_before\": {\"n_layers\": %u, \"d_model\": %u, "
+                "\"n_heads\": %u, \"d_ff\": %u, \"ctx_len\": %u, \"n_loops\": %u},\n",
+            rep->layers_before, rep->d_model, rep->n_heads, rep->ff_before,
+            rep->ctx_len, rep->loops_before);
+    fprintf(fp, "  \"config_after\": {\"n_layers\": %u, \"d_model\": %u, "
+                "\"n_heads\": %u, \"d_ff\": %u, \"ctx_len\": %u, \"n_loops\": %u},\n",
+            rep->layers_after, rep->d_model, rep->n_heads, rep->ff_after,
+            rep->ctx_len, rep->loops_after);
+    fprintf(fp, "  \"params_before\": %zu,\n", rep->params_before);
+    fprintf(fp, "  \"params_after\": %zu,\n", rep->params_after);
+    fprintf(fp, "  \"ops_applied\": %u,\n", rep->ops_applied);
+    fprintf(fp, "  \"ops_rolled_back\": %u,\n", rep->ops_rolled_back);
+    fprintf(fp, "  \"grow_ops\": %u,\n", rep->grow_ops);
+    fprintf(fp, "  \"shrink_ops\": %u,\n", rep->shrink_ops);
+    fprintf(fp, "  \"growth_logits_max_abs\": %.12g,\n", rep->growth_logits_max_abs);
+    fprintf(fp, "  \"bpc_before\": %.8f,\n", rep->bpc_before);
+    fprintf(fp, "  \"bpc_after\": %.8f,\n", rep->bpc_after);
+    fprintf(fp, "  \"bpc_delta\": %.8f,\n", rep->bpc_delta);
+    fprintf(fp, "  \"max_bn2_before\": %.8f,\n", rep->max_bn2_before);
+    fprintf(fp, "  \"max_bn2_after\": %.8f,\n", rep->max_bn2_after);
+    fprintf(fp, "  \"effective_rank_before\": %.8f,\n", rep->effective_rank_before);
+    fprintf(fp, "  \"effective_rank_after\": %.8f,\n", rep->effective_rank_after);
+    fprintf(fp, "  \"null_space_before\": %.8f,\n", rep->null_space_before);
+    fprintf(fp, "  \"null_space_after\": %.8f,\n", rep->null_space_after);
+    fprintf(fp, "  \"fisher_before\": %.8e,\n", rep->fisher_before);
+    fprintf(fp, "  \"fisher_after\": %.8e,\n", rep->fisher_after);
+    fprintf(fp, "  \"curvature_velocity_after\": %.8e,\n", rep->curvature_velocity_after);
+    fprintf(fp, "  \"shell_redundancy_after\": %.8f,\n", rep->shell_redundancy_after);
+    fprintf(fp, "  \"finite\": %s,\n", rep->finite ? "true" : "false");
+    fprintf(fp, "  \"growth_parity_ok\": %s,\n", rep->growth_parity_ok ? "true" : "false");
+    fprintf(fp, "  \"bpc_guard_ok\": %s,\n", rep->bpc_guard_ok ? "true" : "false");
+    fprintf(fp, "  \"interior_ok\": %s,\n", rep->interior_ok ? "true" : "false");
+    fprintf(fp, "  \"reload_ok\": %s,\n", reload_ok ? "true" : "false");
+    fprintf(fp, "  \"reload_logits_max_abs\": %.12g,\n", reload_logits);
+    fprintf(fp, "  \"reload_bpc\": %.8f,\n", reload_bpc);
+    fprintf(fp, "  \"reload_max_bn2\": %.8f,\n", reload_bn2);
+    fprintf(fp, "  \"reload_bpc_delta\": %.8f,\n", reload_bpc_delta);
+    fprintf(fp, "  \"error\": "); family_json_escape(fp, rep->error); fprintf(fp, "\n");
+    fprintf(fp, "}\n");
+    int close_rc = fclose(fp);
+    return close_rc == 0 ? 0 : -1;
+}
+
+static int run_family_scale_command(const WuBuFamilyScaleCli *a,
+                                    const WuBuAttnOverrides *ao,
+                                    const WuBuScaleConfig *cfg_in)
+{
+    if (!a || !a->load_path || !a->save_path || !a->val_path) {
+        fprintf(stderr, "ERROR: --family-scale requires --load, --save, and --val\n");
+        return 2;
+    }
+    size_t vlen = 0u;
+    uint8_t *vbuf = read_entire_file(a->val_path, &vlen);
+    if (!vbuf) {
+        fprintf(stderr, "ERROR: cannot read family validation data %s\n", a->val_path);
+        return 1;
+    }
+
+    WuBuModel m;
+    memset(&m, 0, sizeof(m));
+    if (load_model_with_attn(&m, a->load_path, ao) != 0) {
+        fprintf(stderr, "ERROR: cannot load family base checkpoint %s\n", a->load_path);
+        free(vbuf);
+        return 1;
+    }
+
+    WuBuScaleConfig cfg = *cfg_in;
+    cfg.mode = WUBU_SCALE_MODE_AUTO;
+    WuBuFamilyPlan plan;
+    memset(&plan, 0, sizeof(plan));
+    int rc = wubu_scale_plan_family(&m, &cfg, a->target_layers, a->target_ff,
+                                   a->target_loops, a->target_params, &plan);
+    if (rc != 0) {
+        fprintf(stderr, "ERROR: family scale planner failed (rc=%d)\n", rc);
+        wubu_free(&m);
+        free(vbuf);
+        return 1;
+    }
+
+    printf("[WuBu family-scale] plan: %uL d_model=%u H=%u ff=%u K=%u params=%zu "
+           "-> %uL ff=%u K=%u params=%zu target=%zu rel_err=%.4f within_tol=%s\n",
+           m.cfg.n_layers, m.cfg.d_model, m.cfg.n_heads, m.cfg.d_ff,
+           m.cfg.n_loops ? m.cfg.n_loops : 1u, m.n_params,
+           plan.planned_layers, plan.planned_ff, plan.planned_loops,
+           plan.predicted_params, plan.target_params, plan.relative_error,
+           plan.within_tolerance ? "yes" : "no");
+    fflush(stdout);
+
+    WuBuFamilyApplyReport rep;
+    memset(&rep, 0, sizeof(rep));
+    rc = wubu_scale_apply_family(&m, &plan, &cfg, vbuf, vlen, &rep);
+
+    double reload_logits = 0.0, reload_bpc = 0.0, reload_bn2 = 0.0;
+    double reload_bpc_delta = 0.0;
+    bool reload_ok = false;
+    if (rc == 0) {
+        if (wubu_save(&m, a->save_path, a->save_opt) != 0) {
+            fprintf(stderr, "ERROR: failed to save family checkpoint %s\n", a->save_path);
+            rc = -20;
+        } else {
+            WuBuModel m2;
+            memset(&m2, 0, sizeof(m2));
+            if (wubu_load(&m2, a->save_path) != 0) {
+                fprintf(stderr, "ERROR: failed to reload family checkpoint %s\n", a->save_path);
+                rc = -21;
+            } else {
+                uint8_t probe[32];
+                size_t probe_len = vlen < sizeof(probe) ? vlen : sizeof(probe);
+                if (probe_len > (size_t)m.cfg.ctx_len) probe_len = (size_t)m.cfg.ctx_len;
+                if (probe_len < 2u) probe_len = 2u;
+                memcpy(probe, vbuf, probe_len);
+                double logits_delta = 0.0;
+                int lrc = wubu_scale_logits_delta(&m, &m2, probe, probe_len, &logits_delta);
+                double bpc_after = 0.0, bn2_after = 0.0;
+                int erc = wubu_scale_eval_bpc(&m, vbuf, vlen, &bpc_after, &bn2_after);
+                double bpc_reload = 0.0, bn2_reload = 0.0;
+                int rrc = wubu_scale_eval_bpc(&m2, vbuf, vlen, &bpc_reload, &bn2_reload);
+                if (lrc == 0 && erc == 0 && rrc == 0) {
+                    reload_logits = logits_delta;
+                    reload_bpc = bpc_reload;
+                    reload_bn2 = bn2_reload;
+                    reload_bpc_delta = fabs(bpc_reload - bpc_after);
+                    reload_ok = isfinite(reload_logits) &&
+                                reload_logits <= cfg.parity_tolerance &&
+                                isfinite(reload_bpc_delta) &&
+                                reload_bpc_delta <= cfg.parity_tolerance &&
+                                isfinite(reload_bn2) &&
+                                reload_bn2 < cfg.interior_bound;
+                }
+                wubu_free(&m2);
+            }
+        }
+    }
+
+    if (a->report_path) {
+        (void)family_write_scale_report(a->report_path, a, &plan, &rep, rc,
+                                        reload_logits, reload_bpc, reload_bn2,
+                                        reload_bpc_delta, reload_ok);
+    }
+
+    printf("[WuBu family-scale] %s %uL/%uF/%uK params=%zu->%zu bpc=%.4f->%.4f "
+           "max_bn2=%.4f eff_rank=%.4f->%.4f growth_parity=%.2e reload_parity=%.2e "
+           "reload_bpc_delta=%.2e ops=%u/%u finite=%d interior=%d bpc_guard=%d%s%s\n",
+           rc == 0 ? "OK" : "FAIL",
+           rep.layers_after, rep.ff_after, rep.loops_after,
+           rep.params_before, rep.params_after,
+           rep.bpc_before, rep.bpc_after, rep.max_bn2_after,
+           rep.effective_rank_before, rep.effective_rank_after,
+           rep.growth_logits_max_abs, reload_logits, reload_bpc_delta,
+           rep.ops_applied, rep.ops_rolled_back,
+           rep.finite ? 1 : 0, rep.interior_ok ? 1 : 0, rep.bpc_guard_ok ? 1 : 0,
+           rep.error[0] ? " | " : "", rep.error[0] ? rep.error : "");
+
+    wubu_free(&m);
+    free(vbuf);
+    return (rc == 0 && reload_ok) ? 0 : 1;
+}
+
 
 /* ── Flex-Infer live-model adapter (--infer-mode) ── */
 
@@ -2454,6 +2676,9 @@ static void print_usage(const char *prog)
            "             [--scale-min-params N] [--scale-max-params N] [--scale-eff-rank-high F]\n"
            "             [--scale-eff-rank-low F] [--scale-bn2-thresh F] [--scale-energy-floor F]\n"
            "             [--scale-max-bpc-delta F] [--ball-lora-rank R] [--ball-lora-alpha A]\n"
+           "             [--family-scale] [--family-target-params N] [--family-target-layers N]\n"
+           "             [--family-target-ff N] [--family-target-loops N] [--family-tolerance F]\n"
+           "             [--family-report PATH] [--load in.wubu --save out.wubu --val val.txt]\n"
            "             [--elr-one-loop-frac F] [--riemann-opt] [--curriculum]\n"
            "             [--nemo-opt] [--nemo-lr F] [--nemo-curvature C] [--nemo-target-bn2 F]\n"
            "             [--nemo-ns-steps N] [--nemo-max-tangent F] [--nemo-margin F] [--nemo-closure F]\n"
@@ -2907,6 +3132,14 @@ int main(int argc, char **argv)
     double scale_interior_bound = -1.0;
     int    scale_ffn_step = 0;
     int    scale_min_d_ff = 0;
+    bool   family_scale_mode = false;
+    long long family_target_params = 0;
+    int    family_target_layers = 0;
+    int    family_target_ff = 0;
+    int    family_target_loops = 0;
+    double family_tolerance = -1.0;
+    double family_parity_tol = -1.0;
+    const char *family_report_path = NULL;
     int    ball_lora_rank = 0;
     double ball_lora_alpha = 0.0;
     const char *ball_lora_save = NULL;
@@ -3564,6 +3797,22 @@ int main(int argc, char **argv)
             scale_ffn_step = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--scale-min-d-ff") == 0 && i + 1 < argc) {
             scale_min_d_ff = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--family-scale") == 0) {
+            family_scale_mode = true;
+        } else if (strcmp(argv[i], "--family-target-params") == 0 && i + 1 < argc) {
+            family_target_params = atoll(argv[++i]);
+        } else if (strcmp(argv[i], "--family-target-layers") == 0 && i + 1 < argc) {
+            family_target_layers = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--family-target-ff") == 0 && i + 1 < argc) {
+            family_target_ff = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--family-target-loops") == 0 && i + 1 < argc) {
+            family_target_loops = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--family-tolerance") == 0 && i + 1 < argc) {
+            family_tolerance = atof(argv[++i]);
+        } else if (strcmp(argv[i], "--family-parity-tol") == 0 && i + 1 < argc) {
+            family_parity_tol = atof(argv[++i]);
+        } else if (strcmp(argv[i], "--family-report") == 0 && i + 1 < argc) {
+            family_report_path = argv[++i];
         } else if (strcmp(argv[i], "--ball-lora-rank") == 0 && i + 1 < argc) {
             ball_lora_rank = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--ball-lora-alpha") == 0 && i + 1 < argc) {
@@ -4098,7 +4347,29 @@ int main(int argc, char **argv)
     if (scale_interior_bound > 0.0) scale_cfg.interior_bound = scale_interior_bound;
     if (scale_ffn_step > 0) scale_cfg.ffn_step = (uint32_t)scale_ffn_step;
     if (scale_min_d_ff > 0) scale_cfg.min_d_ff = (uint32_t)scale_min_d_ff;
+    if (family_tolerance >= 0.0) scale_cfg.target_tolerance = family_tolerance;
+    if (family_parity_tol >= 0.0) scale_cfg.parity_tolerance = family_parity_tol;
     if (scale_cfg.check_every == 0u) scale_cfg.check_every = 50u;
+
+    if (family_scale_mode) {
+        if (family_target_params < 0 || family_target_layers < 0 ||
+            family_target_ff < 0 || family_target_loops < 0) {
+            fprintf(stderr, "ERROR: family target values must be non-negative\n");
+            return 2;
+        }
+        WuBuFamilyScaleCli fa;
+        memset(&fa, 0, sizeof(fa));
+        fa.load_path = load_path;
+        fa.save_path = save_path;
+        fa.val_path = val_path;
+        fa.report_path = family_report_path;
+        fa.target_params = (size_t)family_target_params;
+        fa.target_layers = (uint32_t)family_target_layers;
+        fa.target_ff = (uint32_t)family_target_ff;
+        fa.target_loops = (uint32_t)family_target_loops;
+        fa.save_opt = save_opt;
+        return run_family_scale_command(&fa, &ao, &scale_cfg);
+    }
 
     if (train_path || stream_stdin) {
         /* W2500-2433: Validate CLI bounds for steps, batch, and workers */
