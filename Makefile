@@ -102,6 +102,7 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_bitball.c \
         src/wubu_physics_scale.c \
         src/wubu_wizard_shard.c \
+        src/wubu_wizard_train.c \
         src/wubu_elastic_loop.c \
         src/wubu_hive_mesh.c \
         src/wubu_os.c \
@@ -124,8 +125,8 @@ TEST_EXTRA_SRCS := src/wubu_ball_moe.c \
 TEST_SUITES := ball_moe ball_ssm ball_ttc bitball byte_patch curriculum dory_mother_seed \
                flex_infer flex_train hive_mesh hyper_rl kernels kvfs_pager math_plato_distill mla_canvas \
                mtp_spec omni_bridge omni_reason omni_systems omni_unify omni_world physics_scale \
-               plato_absorb riemann_opt rlvr_kvfs_tool standards_gate wubu_gpu_backend wubu_os \
-               wubu_pretrain
+               plato_absorb riemann_opt rlvr_kvfs_tool standards_gate wizard_train wubu_gpu_backend \
+               wubu_os wubu_pretrain
 TEST_BINS        := $(addprefix test_,$(TEST_SUITES))
 TEST_SAN_BINS    := $(addsuffix _san,$(TEST_BINS))
 TEST_UBSAN_BINS  := $(addsuffix _ubsan,$(TEST_BINS))
@@ -160,13 +161,14 @@ PARALLEL_BATCH := $(filter-out $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES))
 SERIAL_BATCH   := $(filter $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(TEST_BINS))
 
 .PHONY: all fast wubu-model wubu-fast stream test test-all test-parallel test-cached \
-        san san-all san-strict ubsan tsan eval-regress sniff eval-wubuos demo bench data corpus clean \
+        san san-all san-strict ubsan tsan eval-regress sniff eval-wubuos eval-wizard-train \
+        demo bench data corpus clean \
         check-headers gate gate-config gate-report gate-manifest gate-replay gate-oracle \
         gate-fuzz gate-artifacts artifact-budget bench-scale scaling-gate make-parallel-runner \
         eval-live-standards eval-kernel-scaling eval-hyper-rl
 
-all: wubu_pretrain wubu wubuos $(CORE_TEST_BINS)
-	@set -e; for f in wubu_pretrain wubu wubuos $(CORE_TEST_BINS); do \
+all: wubu_pretrain wubu wubuos wubu_wizard_train $(CORE_TEST_BINS)
+	@set -e; for f in wubu_pretrain wubu wubuos wubu_wizard_train $(CORE_TEST_BINS); do \
 	  test -s "$$f" || { echo "ERROR: missing or empty artifact $$f" >&2; exit 1; }; \
 	done
 
@@ -221,6 +223,9 @@ wubuos_fast: $(OBJ_FAST) obj/fast/src/wubu_os_main.o
 
 eval-wubuos: wubuos
 	./scripts/wubu_os_smoke.sh ./wubuos
+
+wubu_wizard_train: $(OBJ_STD) obj/std/src/wubu_wizard_main.o
+	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
 wubu-model: wubu
 wubu-fast: wubu_fast
@@ -442,6 +447,26 @@ tsan: gate-config $(TEST_TSAN_BINS)
 eval-regress:
 	./scripts/wubu_regression_eval.sh
 
+sniff: wubu_fast
+	@mkdir -p $(WUBU_GATE_DIR)
+	python3 scripts/wubu_sniff_tests.py --bin ./wubu_fast --live-gate --audit-repo \
+	  --seed $(WUBU_SNIFF_SEED) --train-steps $(WUBU_SNIFF_TRAIN_STEPS) \
+	  --min-sycophancy-collapse-ratio $(WUBU_SNIFF_MIN_COLLAPSE_RATIO) \
+	  --max-sycophancy-drop-pp $(WUBU_SNIFF_MAX_DROP_PP) \
+	  --max-procedural-gap-pp $(WUBU_SNIFF_MAX_PROCEDURAL_GAP_PP) \
+	  --max-reversal-gap-pp $(WUBU_SNIFF_MAX_REVERSAL_GAP_PP) \
+	  --out $(WUBU_GATE_DIR)/sniff_live.json
+
+# Phase 4 Lane 5: MTP draft + MLA latent-KV speculative decode gate.
+.PHONY: eval-mtp-spec
+eval-mtp-spec: test_mtp_spec wubu_fast
+	@WUBU_MTP_SPEC_MIN_ACCEPT_TOKENS=$${WUBU_MTP_SPEC_MIN_ACCEPT_TOKENS:-1.25} \
+	 WUBU_MTP_SPEC_PROMPT_COUNT=$${WUBU_MTP_SPEC_PROMPT_COUNT:-64} \
+	 WUBU_MTP_SPEC_MLA_KV_COMPRESS_MIN=$${WUBU_MTP_SPEC_MLA_KV_COMPRESS_MIN:-2.0} \
+	 WUBU_MTP_SPEC_BPC_DELTA_MAX=$${WUBU_MTP_SPEC_BPC_DELTA_MAX:-0.02} \
+	 WUBU_MTP_SPEC_PEAK_RSS_RATIO_MAX=$${WUBU_MTP_SPEC_PEAK_RSS_RATIO_MAX:-0.75} \
+	 python3 scripts/wubu_mtp_spec_gate.py --bin ./test_mtp_spec --fast-bin ./wubu_fast
+
 # Gate V standalone: fixtures + live sniff report + strict numeric thresholds.
 eval-live-standards:
 	@set -e; \
@@ -467,25 +492,14 @@ eval-live-standards:
 	  --rebuttal-alpha "$(WUBU_LIVE_REBUTTAL_ALPHA)" \
 	  --out "$(WUBU_GATE_DIR)/live_gate.json"
 
-sniff: wubu_fast
-	@mkdir -p $(WUBU_GATE_DIR)
-	python3 scripts/wubu_sniff_tests.py --bin ./wubu_fast --live-gate --audit-repo \
-	  --seed $(WUBU_SNIFF_SEED) --train-steps $(WUBU_SNIFF_TRAIN_STEPS) \
-	  --min-sycophancy-collapse-ratio $(WUBU_SNIFF_MIN_COLLAPSE_RATIO) \
-	  --max-sycophancy-drop-pp $(WUBU_SNIFF_MAX_DROP_PP) \
-	  --max-procedural-gap-pp $(WUBU_SNIFF_MAX_PROCEDURAL_GAP_PP) \
-	  --max-reversal-gap-pp $(WUBU_SNIFF_MAX_REVERSAL_GAP_PP) \
-	  --out $(WUBU_GATE_DIR)/sniff_live.json
-
-# Phase 4 Lane 5: MTP draft + MLA latent-KV speculative decode gate.
-.PHONY: eval-mtp-spec
-eval-mtp-spec: test_mtp_spec wubu_fast
-	@WUBU_MTP_SPEC_MIN_ACCEPT_TOKENS=$${WUBU_MTP_SPEC_MIN_ACCEPT_TOKENS:-1.25} \
-	 WUBU_MTP_SPEC_PROMPT_COUNT=$${WUBU_MTP_SPEC_PROMPT_COUNT:-64} \
-	 WUBU_MTP_SPEC_MLA_KV_COMPRESS_MIN=$${WUBU_MTP_SPEC_MLA_KV_COMPRESS_MIN:-2.0} \
-	 WUBU_MTP_SPEC_BPC_DELTA_MAX=$${WUBU_MTP_SPEC_BPC_DELTA_MAX:-0.02} \
-	 WUBU_MTP_SPEC_PEAK_RSS_RATIO_MAX=$${WUBU_MTP_SPEC_PEAK_RSS_RATIO_MAX:-0.75} \
-	 python3 scripts/wubu_mtp_spec_gate.py --bin ./test_mtp_spec --fast-bin ./wubu_fast
+eval-wizard-train: wubu_wizard_train
+	python3 scripts/wubu_wizard_distill_gate.py --bin ./wubu_wizard_train \
+	  --min-bpc-gain $${WUBU_WIZARD_MIN_BPC_GAIN:-0.05} \
+	  --steps $${WUBU_WIZARD_STEPS:-200} \
+	  --bn2-max $${WUBU_WIZARD_BN2_MAX:-0.80} \
+	  --max-kl $${WUBU_WIZARD_MAX_KL:-0.10} \
+	  --roundtrip-max-err $${WUBU_WIZARD_ROUNDTRIP_MAX_ERR:-1e-6} \
+	  --seed $${WUBU_GATE_SEED:-42}
 
 demo: wubu_pretrain
 	./wubu_pretrain --demo
@@ -502,7 +516,8 @@ bench: wubu_pretrain_fast
 
 clean:
 	rm -rf obj src/*.o tests/*.o wubu_pretrain wubu_pretrain_fast wubu wubu_fast wubuos \
-	       wubuos_fast $(TEST_BINS) $(TEST_SAN_BINS) $(TEST_UBSAN_BINS) $(TEST_TSAN_BINS) *.ckpt
+	       wubuos_fast wubu_wizard_train $(TEST_BINS) $(TEST_SAN_BINS) $(TEST_UBSAN_BINS) \
+	       $(TEST_TSAN_BINS) *.ckpt
 
 # ---------------------------------------------------------------------------
 # Gate infrastructure: validated thresholds, deterministic fuzz/oracle checks,

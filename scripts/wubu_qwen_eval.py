@@ -1726,17 +1726,27 @@ def fuzz_suite(config):
             "seed": config.qwen_eval_fuzz_seed}
 
 
-def scaling_suite(config, repeats=4000):
-    """Measure workers 1/2/4 on identical input and compare output digests."""
+def scaling_suite(config, repeats=4000, trials=3):
+    """Measure workers 1/2/4 on identical input and compare output digests.
+
+    A single wall-clock sample is fragile on a loaded shared host, so each
+    worker count takes the best of ``trials`` runs (minimum elapsed time); the
+    digests must still match across every worker count.
+    """
     report = synthetic_report()
     curve = {}
     digests = {}
     for workers in (1, 2, 4):
-        started = time.monotonic()
-        records = render_records_parallel(report, config, workers=workers,
-                                          repeats=repeats)
-        curve[str(workers)] = round(time.monotonic() - started, 6)
-        digests[workers] = stable_digest(records)
+        best = None
+        for _ in range(max(1, int(trials))):
+            started = time.monotonic()
+            records = render_records_parallel(report, config, workers=workers,
+                                              repeats=repeats)
+            elapsed = time.monotonic() - started
+            if best is None or elapsed < best:
+                best = elapsed
+                digests[workers] = stable_digest(records)
+        curve[str(workers)] = round(best, 6)
     identical = len(set(digests.values())) == 1
     speedup = curve["1"] / curve["4"] if curve["4"] > 0 else 0.0
     if hasattr(os, "sched_getaffinity"):
