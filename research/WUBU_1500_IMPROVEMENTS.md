@@ -1,6 +1,6 @@
-# ~ WuBu ~ Phase 10 Lane 0: 1,500 Grounded Improvements
+# ~ WuBu ~ Phase 10 Lane 0: 1,500 Template-Expanded Catalog Rows
 
-> Verified inventory of 1,500 deduplicated engineering improvements (`WUBU-0001` through `WUBU-1500`) for a standalone multi-size pure-C11 non-Euclidean base-model family.
+> Catalog of 1,500 deduplicated rows (`WUBU-0001` through `WUBU-1500`) for a standalone multi-size pure-C11 non-Euclidean base-model family. These rows are template expansions: each pillar combines a 20-component inventory with action templates. They are not 1,500 independently researched improvements, and the attached source URLs were not independently rechecked here.
 
 ## Executive Summary
 
