@@ -40,6 +40,7 @@ REQUIRED_SOURCE_FILES = (
     "src/wubu_main.c",
     "scripts/stream_parquet.py",
     "scripts/wubu_regression_eval.sh",
+    "scripts/wubu_launch_preflight.sh",
     "research/hf_parquet_mega_2000.json",
     "tools/gpu_full_send/remote_bootstrap.sh",
 )
@@ -515,6 +516,7 @@ def preflight_report(
     run_gate: bool = False,
     force_unvalidated: bool = False,
     write_stamp: bool = True,
+    deep: bool = False,
 ) -> dict[str, Any]:
     checks: list[dict[str, Any]] = []
 
@@ -524,6 +526,25 @@ def preflight_report(
             "repo_required_files",
             not missing,
             "all required sources present" if not missing else f"missing: {missing}",
+        )
+    )
+
+    binary = root / "wubu_fast"
+    checks.append(
+        _check(
+            "wubu_fast_binary",
+            binary.is_file() and os.access(binary, os.X_OK),
+            str(binary) if binary.is_file() else f"missing: {binary} (run make -j4 fast)",
+            required=False,
+        )
+    )
+    launch_script = root / "scripts" / "wubu_launch_preflight.sh"
+    checks.append(
+        _check(
+            "launch_preflight_script",
+            launch_script.is_file() and os.access(launch_script, os.X_OK),
+            str(launch_script) if launch_script.is_file() else f"missing: {launch_script}",
+            required=False,
         )
     )
 
@@ -593,6 +614,34 @@ def preflight_report(
     )
     checks.append(_check("validation_gate", validated_ok, detail))
 
+    deep_report: dict[str, Any] | None = None
+    if deep:
+        if launch_script.is_file():
+            proc = run_command(["bash", str(launch_script), "--json"], timeout=900)
+            try:
+                deep_report = json.loads(proc.stdout)
+            except (TypeError, ValueError) as exc:
+                deep_report = {
+                    "ok": False,
+                    "error": f"invalid JSON from launch preflight: {exc}",
+                    "stderr_tail": proc.stderr[-500:],
+                }
+            deep_ok = proc.returncode == 0 and bool(deep_report.get("ok"))
+            checks.append(
+                _check(
+                    "launch_preflight_deep",
+                    deep_ok,
+                    (
+                        "wubu_fast build + warm-start + smoke train + Parquet + AetherHub ok"
+                        if deep_ok
+                        else f"launch preflight failed (rc={proc.returncode}): "
+                        f"{deep_report.get('failed') or proc.stderr[-300:]}"
+                    ),
+                )
+            )
+        else:
+            checks.append(_check("launch_preflight_deep", False, "launch preflight script missing"))
+
     required_ok = all(check["ok"] for check in checks if check["required"])
     return {
         "ok": required_ok,
@@ -605,6 +654,7 @@ def preflight_report(
         "checks": checks,
         "validation": validation,
         "gate_run": gate_result,
+        "deep": deep_report,
     }
 
 
@@ -1117,6 +1167,7 @@ def _cmd_preflight(args: argparse.Namespace, root: Path, state_dir: Path) -> int
         state_dir,
         run_gate=args.run_gate,
         force_unvalidated=args.force_unvalidated,
+        deep=getattr(args, "deep", False),
     )
     if args.json:
         _print_json(report)
@@ -1288,6 +1339,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--force-unvalidated",
         action="store_true",
         help="Allow proceeding without a validated stamp (explicit override)",
+    )
+    preflight_p.add_argument(
+        "--deep",
+        action="store_true",
+        help="Also run scripts/wubu_launch_preflight.sh (build, warm-start, smoke train, Parquet, AetherHub)",
     )
     preflight_p.set_defaults(func=_cmd_preflight)
 

@@ -518,6 +518,8 @@ fi
 
 cycle=0
 lr_damp_factor="1.0"
+stream_retry_streak=0
+retry_sleep=0
 while true; do
   cycle=$((cycle + 1))
   write_pidfile
@@ -547,7 +549,12 @@ while true; do
 
   write_sitrep_and_protect_best "training" "" "" "$cycle" "$offset" "$DS_NAME" "$REPLAY_RATIO" "streaming weighted mix ($DS_NAME) + ${REPLAY_RATIO} replay ($CHUNK_STEPS steps, lr=$EFF_LR, offset=$offset)" "$RB_DELTA"
 
-  if python3 "$REPO_DIR/scripts/stream_parquet.py"         --mix-spec "$MIX_SPEC" --offsets-file "$PARQUET_OFFSETS" --seed "$cycle"         --max-bytes "$MAX_BYTES" $STREAM_FLAGS $DOREMI_ARG         --replay-file "$REPLAY_FILE" --replay-ratio "$REPLAY_RATIO" 2>>"$DAEMON_LOG" |       "$REPO_DIR/wubu_fast" --stream-stdin --resume "$CKPT" --save "$CKPT" --save-opt         --steps "$CHUNK_STEPS" --batch "$BATCH" --workers "$WORKERS" --lr "$EFF_LR" $EXTRA_FLAGS >>"$DAEMON_LOG" 2>&1; then
+  STREAM_ERR_FILE="$(mktemp "${TMPDIR:-/tmp}/wubu_stream_err.XXXXXX")"
+  if python3 "$REPO_DIR/scripts/stream_parquet.py"         --mix-spec "$MIX_SPEC" --offsets-file "$PARQUET_OFFSETS" --seed "$cycle"         --max-bytes "$MAX_BYTES" $STREAM_FLAGS $DOREMI_ARG         --replay-file "$REPLAY_FILE" --replay-ratio "$REPLAY_RATIO" 2>"$STREAM_ERR_FILE" |       "$REPO_DIR/wubu_fast" --stream-stdin --resume "$CKPT" --save "$CKPT" --save-opt         --steps "$CHUNK_STEPS" --batch "$BATCH" --workers "$WORKERS" --lr "$EFF_LR" $EXTRA_FLAGS >>"$DAEMON_LOG" 2>&1; then
+    cat "$STREAM_ERR_FILE" >> "$DAEMON_LOG"
+    rm -f "$STREAM_ERR_FILE"
+    stream_retry_streak=0
+    retry_sleep=0
     reap_children
     next_offset=$(get_offset)
     eval_out=$("$REPO_DIR/wubu_fast" --eval "$CKPT" --val "$VAL_FILE" 2>&1 || true)
@@ -618,12 +625,24 @@ PYEOF
       run_periodic_qwen_eval "$cycle" || true
     fi
   else
+    stream_rc=$?
+    cat "$STREAM_ERR_FILE" >> "$DAEMON_LOG"
+    stream_err_tail="$(tail -c 400 "$STREAM_ERR_FILE" | tr '\n' ' ' | tr -d '\r')"
+    [ -z "$stream_err_tail" ] && stream_err_tail="stream_parquet or wubu_fast exited non-zero (rc=$stream_rc)"
+    rm -f "$STREAM_ERR_FILE"
+    stream_retry_streak=$((stream_retry_streak + 1))
+    retry_sleep=$((5 * stream_retry_streak))
+    [ "$retry_sleep" -gt 120 ] && retry_sleep=120
     reap_children
     eval_out=$("$REPO_DIR/wubu_fast" --eval "$CKPT" --val "$VAL_FILE" 2>&1 || true)
     fw_eval_out=""
     [ -s "$FW_VAL_FILE" ] && fw_eval_out=$("$REPO_DIR/wubu_fast" --eval "$CKPT" --val "$FW_VAL_FILE" 2>&1 || true)
-    write_sitrep_and_protect_best "stream_retry" "$eval_out" "$fw_eval_out" "$cycle" "$offset" "$DS_NAME" "$REPLAY_RATIO" "parquet stream error, will retry" "$RB_DELTA"
+    write_sitrep_and_protect_best "stream_retry" "$eval_out" "$fw_eval_out" "$cycle" "$offset" "$DS_NAME" "$REPLAY_RATIO" "parquet stream error (rc=$stream_rc, streak=$stream_retry_streak, backoff=${retry_sleep}s): $stream_err_tail" "$RB_DELTA"
   fi
 
-  sleep "$SLEEP_BETWEEN"
+  if [ "$stream_retry_streak" -gt 0 ]; then
+    sleep "$retry_sleep"
+  else
+    sleep "$SLEEP_BETWEEN"
+  fi
 done

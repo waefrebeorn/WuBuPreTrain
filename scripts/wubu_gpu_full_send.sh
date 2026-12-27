@@ -177,6 +177,31 @@ secret_scan_ok = record(
     f"{len(candidate_paths)} bundle candidates scanned, {len(leaks)} leaks",
 )
 
+launch_script = root / "scripts" / "wubu_launch_preflight.sh"
+binary_path = root / "wubu_fast"
+checkpoint_candidates = [
+    root / "checkpoints" / "wubu.wubu",
+    root.parent / "WuBuPreTrain" / "checkpoints" / "wubu.wubu",
+]
+checkpoint_path = next((p for p in checkpoint_candidates if p.is_file()), None)
+launch_readiness = {
+    "ok": bool(
+        launch_script.is_file()
+        and os.access(launch_script, os.X_OK)
+        and binary_path.is_file()
+        and os.access(binary_path, os.X_OK)
+    ),
+    "launch_preflight_script": str(launch_script),
+    "launch_preflight_script_ok": launch_script.is_file()
+    and os.access(launch_script, os.X_OK),
+    "wubu_fast_binary": str(binary_path),
+    "wubu_fast_binary_ok": binary_path.is_file()
+    and os.access(binary_path, os.X_OK),
+    "checkpoint": str(checkpoint_path) if checkpoint_path else None,
+    "checkpoint_found": checkpoint_path is not None,
+    "hint": "run ./scripts/wubu_launch_preflight.sh before launch --live",
+}
+
 payload = {
     "schema": "wubu.gpu_full_send.dry_run",
     "mode": "dry-run",
@@ -184,6 +209,7 @@ payload = {
     "repo_root": str(root),
     "state_dir": str(state_dir),
     "extra_args": extra_args,
+    "launch_readiness": launch_readiness,
     "aetherhub": {
         "ok": cli_ok,
         "venv_dir": str(expected_venv),
