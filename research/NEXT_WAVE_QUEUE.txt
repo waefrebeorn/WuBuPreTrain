@@ -36,3 +36,4 @@ phase8_l2 | feat/phase8-l2-nemo-rl-gym | /workspace/WuBuPreTrain-phase8-l2 | res
 phase8_l3 | feat/phase8-l3-nemo-curator-sdg | /workspace/WuBuPreTrain-phase8-l3 | research/swarm_wave_prompts/phase8_lane_3_nemo_curator_sdg_privacy.md
 phase8_l4 | feat/phase8-l4-nemo-guard-eval | /workspace/WuBuPreTrain-phase8-l4 | research/swarm_wave_prompts/phase8_lane_4_nemo_guardrails_switchyard_eval.md
 phase8_l5 | feat/phase8-l5-nemo-speech-voice | /workspace/WuBuPreTrain-phase8-l5 | research/swarm_wave_prompts/phase8_lane_5_nemo_speech_voice_ball.md
+phase8_l6 | feat/phase8-l6-wubuos-teacher-pool | /workspace/WuBuPreTrain-phase8-l6 | research/swarm_wave_prompts/phase8_lane_6_wubuos_ecosystem_teacher_rlhf.md

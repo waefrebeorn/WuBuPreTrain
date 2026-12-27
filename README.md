@@ -101,6 +101,7 @@ Full methodology and tables in [`BENCHMARKS.md`](BENCHMARKS.md).
 | [`docs/HF_PARQUET_MEGA_2000.md`](docs/HF_PARQUET_MEGA_2000.md) | Zero-download Hugging Face Parquet dataset catalog |
 | [`research/PHASE7_KEVIN_BACON_LILY_PAD.md`](research/PHASE7_KEVIN_BACON_LILY_PAD.md) | Phase 7 Kevin Bacon + Lily Pad swarm roadmap |
 | [`docs/NEMO_WUBU_SLERM_BLUEPRINT.md`](docs/NEMO_WUBU_SLERM_BLUEPRINT.md) | Complete 29-repo NVIDIA-NeMo → `~ WuBu ~` non-Euclidean C11 SLERM blueprint (Phase 8 Gates `AM`–`AQ`) |
+| [`docs/WUBU_ECOSYSTEM_TREASURE_TROVE.md`](docs/WUBU_ECOSYSTEM_TREASURE_TROVE.md) | Full `wubuos` AGI ecosystem (`WuBuOS`, `slermes`, `wubuwizard`, `WuBuOffice`, `WuBuPad`, `wubufw-tools`, umbrella license) + teacher/embedding RLHF pool (Gate `AR`) |
 
 ---
 
