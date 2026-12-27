@@ -257,6 +257,18 @@ CONFIG_SPEC = {
     "gate_an_bn2_max":         {"default": 0.80,  "type": "float", "min": 1e-6,   "max": 0.999999},
     "gate_an_min_confirmed":   {"default": 3,     "type": "int",   "min": 1,      "max": 8},
     "gate_an_seed":            {"default": 20261227, "type": "int", "min": 0,     "max": 2147483647},
+    "gate_al_seed":            {"default": 20261227, "type": "int", "min": 0,     "max": 2147483647},
+    "gate_al_hyper_steps":     {"default": 4,      "type": "int",   "min": 1,     "max": 1000},
+    "gate_al_hyper_group":     {"default": 4,      "type": "int",   "min": 2,     "max": 64},
+    "gate_al_kv_lengths":      {"default": "512,1024,2048", "type": "str", "min": 0, "max": 200},
+    "gate_al_min_kv_recall":   {"default": 0.5,    "type": "float", "min": 0.0,   "max": 1.0},
+    "gate_al_min_kv_lengths":  {"default": 3,      "type": "int",   "min": 1,     "max": 8},
+    "gate_al_spec_prompts":    {"default": 4,      "type": "int",   "min": 1,     "max": 64},
+    "gate_al_train_steps":     {"default": 4,      "type": "int",   "min": 1,     "max": 1000},
+    "gate_al_ablation_steps":  {"default": 3,      "type": "int",   "min": 1,     "max": 1000},
+    "gate_al_bitball_max_bpc_delta": {"default": 2.0, "type": "float", "min": 0.0, "max": 100.0},
+    "gate_al_baseline_tokens": {"default": 8,      "type": "int",   "min": 1,     "max": 1024},
+    "gate_al_baseline_workers": {"default": 2,     "type": "int",   "min": 1,     "max": 64},
     "min_test_suites":         {"default": 13,     "type": "int",   "min": 1,     "max": 1000},
     "min_sniff_checks":        {"default": 18,     "type": "int",   "min": 0,     "max": 10000},
     "min_board_checks":        {"default": 5,      "type": "int",   "min": 0,     "max": 10000},
@@ -547,9 +559,16 @@ def coerce_config(raw):
                 value = float(value)
             elif kind == "enum":
                 value = str(value)
+            elif kind == "str":
+                value = str(value)
             if kind == "enum":
                 if value not in spec["choices"]:
                     raise ValueError("not in " + repr(spec["choices"]))
+            elif kind == "str":
+                if not value:
+                    raise ValueError("empty")
+                if len(value) > spec.get("max", 4096):
+                    raise ValueError("too long")
             else:
                 if not math.isfinite(float(value)):
                     raise ValueError("not finite")
@@ -850,6 +869,18 @@ def cmd_bootstrap(argv):
         "CFG_GATE_AN_BN2_MAX": values["gate_an_bn2_max"],
         "CFG_GATE_AN_MIN_CONFIRMED": values["gate_an_min_confirmed"],
         "CFG_GATE_AN_SEED": values["gate_an_seed"],
+        "CFG_GATE_AL_SEED": values["gate_al_seed"],
+        "CFG_GATE_AL_HYPER_STEPS": values["gate_al_hyper_steps"],
+        "CFG_GATE_AL_HYPER_GROUP": values["gate_al_hyper_group"],
+        "CFG_GATE_AL_KV_LENGTHS": values["gate_al_kv_lengths"],
+        "CFG_GATE_AL_MIN_KV_RECALL": values["gate_al_min_kv_recall"],
+        "CFG_GATE_AL_MIN_KV_LENGTHS": values["gate_al_min_kv_lengths"],
+        "CFG_GATE_AL_SPEC_PROMPTS": values["gate_al_spec_prompts"],
+        "CFG_GATE_AL_TRAIN_STEPS": values["gate_al_train_steps"],
+        "CFG_GATE_AL_ABLATION_STEPS": values["gate_al_ablation_steps"],
+        "CFG_GATE_AL_BITBALL_MAX_BPC_DELTA": values["gate_al_bitball_max_bpc_delta"],
+        "CFG_GATE_AL_BASELINE_TOKENS": values["gate_al_baseline_tokens"],
+        "CFG_GATE_AL_BASELINE_WORKERS": values["gate_al_baseline_workers"],
         "CFG_MIN_TEST_SUITES": values["min_test_suites"],
         "CFG_MIN_SNIFF_CHECKS": values["min_sniff_checks"],
         "CFG_MIN_BOARD_CHECKS": values["min_board_checks"],
@@ -1527,6 +1558,18 @@ def cmd_self_test(argv):
                  "gate_an_min_tasks": 12, "gate_an_alpha": 0.05,
                  "gate_an_min_gain": 0.02, "gate_an_bn2_max": 0.7,
                  "gate_an_min_confirmed": 2, "gate_an_seed": 12345,
+                 "gate_al_seed": 7,
+                 "gate_al_hyper_steps": 2,
+                 "gate_al_hyper_group": 3,
+                 "gate_al_kv_lengths": "512,1024",
+                 "gate_al_min_kv_recall": 0.4,
+                 "gate_al_min_kv_lengths": 2,
+                 "gate_al_spec_prompts": 3,
+                 "gate_al_train_steps": 2,
+                 "gate_al_ablation_steps": 1,
+                 "gate_al_bitball_max_bpc_delta": 1.0,
+                 "gate_al_baseline_tokens": 4,
+                 "gate_al_baseline_workers": 1,
                  "min_test_suites": 2, "min_sniff_checks": 1, "min_board_checks": 1,
                  "min_docket_charges": 1, "lexicon_real_min": 0.7, "lexicon_gib_max": 0.6,
                  "lexicon_min_words": 100,
@@ -3930,6 +3973,62 @@ PYAJ
 
 # ---- Scheduler ---------------------------------------------------------------
 
+gate_AL() {
+  exec 8>"$TEST_GATE_LOCK"
+  flock 8
+  gate_begin AL local
+  local dir="${GATE_TMP}/al"
+  local log="${dir}/anti_larp.log"
+  local out="${dir}/anti_larp_gate.json"
+  mkdir -p "$dir"
+  reset_test_scratch
+  if ! make -j"$NPROC" test_anti_larp wubu_fast wubu_wizard_train >"$log" 2>&1; then
+    tail -n 20 "$log" >&2
+    gate_fail AL "Gate AL: test_anti_larp / wubu_fast build failed" E_BUILD
+    return
+  fi
+  python3 scripts/wubu_anti_larp_gate.py \
+    --binary ./test_anti_larp \
+    --wubu-bin ./wubu_fast \
+    --root "$ROOT_DIR" \
+    --work-dir "${dir}/work" \
+    --seed "$CFG_GATE_AL_SEED" \
+    --hyper-steps "$CFG_GATE_AL_HYPER_STEPS" \
+    --hyper-group "$CFG_GATE_AL_HYPER_GROUP" \
+    --kv-lengths "$CFG_GATE_AL_KV_LENGTHS" \
+    --min-kv-recall "$CFG_GATE_AL_MIN_KV_RECALL" \
+    --min-kv-lengths "$CFG_GATE_AL_MIN_KV_LENGTHS" \
+    --spec-prompts "$CFG_GATE_AL_SPEC_PROMPTS" \
+    --train-steps "$CFG_GATE_AL_TRAIN_STEPS" \
+    --ablation-steps "$CFG_GATE_AL_ABLATION_STEPS" \
+    --bitball-max-bpc-delta "$CFG_GATE_AL_BITBALL_MAX_BPC_DELTA" \
+    --baseline-tokens "$CFG_GATE_AL_BASELINE_TOKENS" \
+    --baseline-workers "$CFG_GATE_AL_BASELINE_WORKERS" \
+    --json-out "$out" >>"$log" 2>&1
+  local rc=$?
+  if [ "$rc" -eq 0 ] && [ -s "$out" ] && python3 - "$out" <<'PYAL'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d.get("schema") == "wubu.anti_larp_gate_result/1"
+assert d.get("passed") is True
+assert d.get("checks") and len(d["checks"]) >= 20
+names = {c.get("name") for c in d["checks"] if c.get("passed")}
+for required in ("holdout_disjoint", "gpu_real_step", "kv_paired_recall",
+                 "spec_exact_match", "fastpath_parity", "wiring_audit",
+                 "baseline_parity", "bitball_bpc_delta",
+                 "ablation_compute_matched", "docket_d10_d12_locked",
+                 "d10_d12_synthetic_cannot_flip", "external_adapter"):
+    assert required in names, "missing passing check: " + required
+PYAL
+  then
+    gate_pass "Gate AL: anti-LARP adversary gate passed (held-out hyper-RL, GPU real step + wiring audit, KV bytes/token+recall, speculative==greedy, tuned baselines, BitBall BPC delta, compute-matched Euclidean/Poincare ablation, D10-D12 honesty lock, external harness adapter)" AL
+  else
+    tail -n 40 "$log" >&2
+    [ -f "$out" ] && tail -n 40 "$out" >&2 2>/dev/null || true
+    gate_fail AL "Gate AL: anti-LARP adversary gate failed" E_ANTI_LARP
+  fi
+}
+
 gate_Z() {
   gate_begin Z local
   local dir="${GATE_TMP}/z"
@@ -4210,8 +4309,8 @@ declare -A GATE_DEPS=(
   [AE]="" [AF]="E" [AI]="E" [AJ]="E" [AM]="E" [AN]="" [AO]="" [AP]="E" [AQ]="E" [AR]="E"
 )
 
-GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AM AN AO AP AQ AR)
-SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AM AN AO AP AQ AR)
+GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR)
+SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR)
 
 deps_done() {
   local id="$1" dep

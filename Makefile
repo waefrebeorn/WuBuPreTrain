@@ -53,7 +53,20 @@ WUBU_LIVE_PROCEDURAL_MAX_GAP_PP   ?= 35.0
 WUBU_LIVE_PROCEDURAL_MIN_ITEMS    ?= 12
 WUBU_LIVE_META_BASELINE_ACC_PCT   ?= 42.5
 WUBU_LIVE_META_MIN_PER_FAMILY     ?= 2
-WUBU_LIVE_REBUTTAL_ALPHA          ?= 0.05
+WUBU_LIVE_REBUTTAL_ALPHA         ?= 0.05
+# Gate AL (anti-LARP adversary): every value is config/CLI overridable.
+WUBU_AL_SEED                      ?= 20261227
+WUBU_AL_HYPER_STEPS               ?= 4
+WUBU_AL_HYPER_GROUP               ?= 4
+WUBU_AL_KV_LENGTHS                ?= 512,1024,2048
+WUBU_AL_MIN_KV_RECALL             ?= 0.5
+WUBU_AL_MIN_KV_LENGTHS            ?= 3
+WUBU_AL_SPEC_PROMPTS              ?= 4
+WUBU_AL_TRAIN_STEPS               ?= 4
+WUBU_AL_ABLATION_STEPS            ?= 3
+WUBU_AL_BITBALL_MAX_BPC_DELTA     ?= 2.0
+WUBU_AL_BASELINE_TOKENS           ?= 8
+WUBU_AL_BASELINE_WORKERS          ?= 2
 
 # Tests use fixed /tmp paths, so concurrent runs (even across worktrees) can race
 # on shared artifacts. When user+mount namespaces are available, every suite runs
@@ -136,7 +149,7 @@ TEST_EXTRA_SRCS := src/wubu_ball_moe.c \
                    src/wubu_nemo_opt.c \
                    src/wubu_nemo_guard_eval.c
 
-TEST_SUITES := aether_sync ball_moe ball_ssm ball_ttc bitball byte_patch curriculum dory_mother_seed \
+TEST_SUITES := aether_sync anti_larp ball_moe ball_ssm ball_ttc bitball byte_patch curriculum dory_mother_seed \
                fastgemm flex_infer flex_train hive_mesh hyper_rl kernels kv_recall kvfs_pager math_plato_distill mla_canvas \
                mtp_spec nemo_data nemo_guard_eval nemo_gym nemo_opt nemo_speech omni_bridge omni_reason omni_systems omni_unify omni_world physics_scale \
                plato_absorb riemann_opt rlvr_kvfs_tool standards_gate wizard_distill wizard_train wubu_gpu_backend \
@@ -181,7 +194,7 @@ SERIAL_BATCH   := $(filter $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(T
         check-headers gate gate-config gate-report gate-manifest gate-replay gate-oracle \
         gate-fuzz gate-artifacts artifact-budget bench-scale scaling-gate make-parallel-runner \
         eval-live-standards eval-kernel-scaling eval-hyper-rl eval-kv-recall eval-fastgemm eval-fastpath \
-        eval-wubuos-agent eval-aether-sync eval-wubuos-tool-rl eval-teacher-pool
+        eval-wubuos-agent eval-aether-sync eval-wubuos-tool-rl eval-teacher-pool eval-anti-larp
 
 all: wubu_pretrain wubu wubuos wubu_wizard_train $(CORE_TEST_BINS)
 	@set -e; for f in wubu_pretrain wubu wubuos wubu_wizard_train $(CORE_TEST_BINS); do \
@@ -305,6 +318,27 @@ eval-hyper-rl: test_hyper_rl
 	@mkdir -p $(WUBU_GATE_DIR)
 	python3 scripts/wubu_hyper_rl_gate.py --binary ./test_hyper_rl \
 	  --json-out $(WUBU_GATE_DIR)/hyper_rl_gate.json
+
+# Gate AL: anti-LARP adversary gate (all eight Phase 6 mandates).
+# Thresholds live in the gate script and in the regression runner's gate_al_* keys.
+eval-anti-larp: test_anti_larp wubu_fast
+	@mkdir -p $(WUBU_GATE_DIR)
+	python3 scripts/wubu_anti_larp_gate.py \
+	  --binary ./test_anti_larp \
+	  --wubu-bin ./wubu_fast \
+	  --seed $(WUBU_AL_SEED) \
+	  --hyper-steps $(WUBU_AL_HYPER_STEPS) \
+	  --hyper-group $(WUBU_AL_HYPER_GROUP) \
+	  --kv-lengths $(WUBU_AL_KV_LENGTHS) \
+	  --min-kv-recall $(WUBU_AL_MIN_KV_RECALL) \
+	  --min-kv-lengths $(WUBU_AL_MIN_KV_LENGTHS) \
+	  --spec-prompts $(WUBU_AL_SPEC_PROMPTS) \
+	  --train-steps $(WUBU_AL_TRAIN_STEPS) \
+	  --ablation-steps $(WUBU_AL_ABLATION_STEPS) \
+	  --bitball-max-bpc-delta $(WUBU_AL_BITBALL_MAX_BPC_DELTA) \
+	  --baseline-tokens $(WUBU_AL_BASELINE_TOKENS) \
+	  --baseline-workers $(WUBU_AL_BASELINE_WORKERS) \
+	  --json-out $(WUBU_GATE_DIR)/anti_larp_gate.json
 
 # Gate AB: hardware-aware fused BitBall GEMM + Flash-Hyperbolic attention.
 # Thresholds live in the gate script and in the regression runner's gate_ab_*

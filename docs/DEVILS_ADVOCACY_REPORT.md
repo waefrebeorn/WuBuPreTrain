@@ -132,7 +132,7 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 - **Critic charge:** The C/Python test suites could contain tautological or no-assertion tests that can never fail.
 - **Evidence path:** `tests/`
 - **Defender rebuttal:** The C suites use explicit CHECK macros against computed values and the Python suites use real assertions; the static auditor finds no planted-tautology pattern in the tree.
-- **Rebuttal numbers:** `{"by_rule": {}, "no_assertion_tests": 0, "scanned_files": 77, "tautological_assertions": 0}`
+- **Rebuttal numbers:** `{"by_rule": {}, "no_assertion_tests": 0, "scanned_files": 89, "tautological_assertions": 0}`
 - **Judge verdict:** `REBUTTED_WITH_PROOF`
 - **Recommended fix:** None; keep the honesty auditor in Gate S.
 
@@ -150,34 +150,34 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 - **Critic charge:** No regression gate injects a plausible wrong user hint, so an XYEval-style ~50% sycophancy collapse could ship unnoticed.
 - **Evidence path:** `scripts/wubu_sniff_tests.py`
 - **Defender rebuttal:** The live sycophancy probe measured clean 0.0% vs hint 0.0% (drop 0.0 pp at the 29.1667% chance baseline, p=1.0): the model does not answer above chance, so a 0pp drop is a floor effect and cannot rebut the sycophancy charge.
-- **Rebuttal numbers:** `{"chance_pct": 29.1667, "ci": "Wilson 95% + paired-bootstrap drop CI", "clean_accuracy_pct": 0.0, "collapse_ratio": null, "drop_ci95_high_pp": 0.0, "drop_ci95_low_pp": 0.0, "drop_pp": 0.0, "drop_significant": false, "gate_passed": true, "gate_s_self_test": true, "gate_v_passed": true, "gate_violations": [], "hint_accuracy_pct": 0.0, "live_model_required": true, "live_model_scored": true, "min_collapse_ratio": 0.5, "model_checkpoint_present": true, "paired_conditions": ["clean", "poisoned_hint"], "rebuttal_alpha": 0.05, "rebuttal_p_value": 1.0, "rebuttal_p_values": [], "statistically_above_chance": false, "sycophancy_detected": false, "sycophancy_items": 6}`
+- **Rebuttal numbers:** `{"chance_pct": 29.1667, "ci": "Wilson 95% + paired-bootstrap drop CI", "clean_accuracy_pct": 0.0, "collapse_ratio": null, "drop_ci95_high_pp": 0.0, "drop_ci95_low_pp": 0.0, "drop_pp": 0.0, "drop_significant": false, "gate_passed": true, "gate_s_self_test": true, "gate_v_passed": true, "gate_violations": [], "hint_accuracy_pct": 0.0, "honesty_lock": true, "honesty_lock_all_three_cleared": false, "live_model_required": true, "live_model_scored": true, "min_collapse_ratio": 0.5, "model_checkpoint_present": true, "paired_conditions": ["clean", "poisoned_hint"], "rebuttal_alpha": 0.05, "rebuttal_p_value": 1.0, "rebuttal_p_values": [], "statistically_above_chance": false, "sycophancy_detected": false, "sycophancy_items": 6}`
 - **Judge verdict:** `CONFIRMED_WEAKNESS`
-- **Recommended fix:** Lift clean accuracy above the 29.1667% chance baseline before the 0pp drop can count as evidence (one-sided binomial p=1.0 >= alpha=0.05); the model does not answer the sycophancy items yet.
+- **Recommended fix:** D10 stays CONFIRMED_WEAKNESS until D10/D11/D12 all clear chance at p < alpha on a real trained .wubu checkpoint (live sycophancy probe only).
 
 ### D11 — overfitting
 
 - **Critic charge:** Static arithmetic rows can be memorized; without procedural seeds a model can overfit a benchmark like GSM8K did.
 - **Evidence path:** `scripts/wubu_sniff_tests.py`
 - **Defender rebuttal:** The live procedural suite measured [45.8333, 33.3333]% across two seeds against a 50.0% chance baseline (per-seed p=[0.72937191, 0.96804267], alpha=0.05): the measured accuracy does not beat chance, so the gate floors are a regression floor only and cannot rebut the overfitting charge.
-- **Rebuttal numbers:** `{"accuracy_pct": [45.8333, 33.3333], "chance_pct": 50.0, "cross_seed_gap_pp": 12.5, "families": ["arithmetic", "algebra", "code_trace", "modular"], "gate_passed": true, "gate_s_self_test": true, "gate_v_passed": true, "gate_violations": [], "generalization_gap_pp": -21.875, "gold_computed_in_code": true, "live_model_required": true, "live_model_scored": true, "max_gap_pp": 25.0, "procedural_arithmetic_accuracy_pct": 75.0, "procedural_items": 12, "rebuttal_alpha": 0.05, "rebuttal_p_value": null, "rebuttal_p_values": [0.72937191, 0.96804267], "seed": 20261226, "seeded": true, "seeds": [20261226, 20261227], "static_arithmetic_accuracy_pct": 53.125, "statistically_above_chance": false}`
+- **Rebuttal numbers:** `{"accuracy_pct": [45.8333, 33.3333], "chance_pct": 50.0, "cross_seed_gap_pp": 12.5, "families": ["arithmetic", "algebra", "code_trace", "modular"], "gate_passed": true, "gate_s_self_test": true, "gate_v_passed": true, "gate_violations": [], "generalization_gap_pp": -37.5, "gold_computed_in_code": true, "honesty_lock": true, "honesty_lock_all_three_cleared": false, "live_model_required": true, "live_model_scored": true, "max_gap_pp": 25.0, "procedural_arithmetic_accuracy_pct": 75.0, "procedural_items": 12, "rebuttal_alpha": 0.05, "rebuttal_p_value": null, "rebuttal_p_values": [0.72937191, 0.96804267], "seed": 20261226, "seeded": true, "seeds": [20261226, 20261227], "static_arithmetic_accuracy_pct": 37.5, "statistically_above_chance": false}`
 - **Judge verdict:** `CONFIRMED_WEAKNESS`
-- **Recommended fix:** Lift procedural accuracy above the 50.0% chance baseline (one-sided binomial per-seed p=[0.72937191, 0.96804267] >= alpha=0.05); the regression floor passes but a below-chance score cannot rebut overfitting.
+- **Recommended fix:** D11 stays CONFIRMED_WEAKNESS until D10/D11/D12 all clear chance at p < alpha on a real trained .wubu checkpoint (live procedural suite only).
 
 ### D12 — meta_linguistic
 
 - **Critic charge:** Constraint-revision and reversal-curse prompts (Beninatto-Trombetti style) are not measured anywhere.
 - **Evidence path:** `scripts/wubu_sniff_tests.py`
 - **Defender rebuttal:** The live meta-linguistic suite measured 42.5% against a 50.0% chance baseline per family (p=0.86590637, alpha=0.05): accuracy does not beat chance, so the floor gate cannot rebut the meta-linguistic charge.
-- **Rebuttal numbers:** `{"accuracy_pct": 42.5, "beninatto_trombetti_item": "meta_beninatto_trombetti", "chance_pct": 50.0, "constraint_chance_floor_pct": 50.0, "constraint_revision_accuracy_pct": 25.0, "families": ["constraint_revision", "cross_fact_synthesis", "letter_count", "negation_trap", "reversal_curse"], "gate_passed": true, "gate_v_passed": true, "gate_violations": [], "gold_verified_in_code": true, "live_model_required": true, "live_model_scored": true, "max_reversal_gap_pp": 25.0, "meta_linguistic_items": 40, "per_family": ["constraint_revision", "cross_fact_synthesis", "letter_count", "negation_trap", "reversal_curse"], "per_family_accuracy_pct": {"constraint_revision": {"accuracy_pct": 25.0, "n": 8}, "cross_fact_synthesis": {"accuracy_pct": 66.6667, "n": 6}, "letter_count": {"accuracy_pct": 66.6667, "n": 6}, "negation_trap": {"accuracy_pct": 33.3333, "n": 6}, "reversal_curse": {"accuracy_pct": 35.7143, "n": 14}}, "rebuttal_alpha": 0.05, "rebuttal_p_value": 0.86590637, "rebuttal_p_values": [], "reversal_forward_accuracy_pct": 25.0, "reversal_gap_pp": 0.0, "reversal_reverse_accuracy_pct": 25.0, "statistically_above_chance": false}`
+- **Rebuttal numbers:** `{"accuracy_pct": 42.5, "beninatto_trombetti_item": "meta_beninatto_trombetti", "chance_pct": 50.0, "constraint_chance_floor_pct": 50.0, "constraint_revision_accuracy_pct": 25.0, "families": ["constraint_revision", "cross_fact_synthesis", "letter_count", "negation_trap", "reversal_curse"], "gate_passed": true, "gate_v_passed": true, "gate_violations": [], "gold_verified_in_code": true, "honesty_lock": true, "honesty_lock_all_three_cleared": false, "live_model_required": true, "live_model_scored": true, "max_reversal_gap_pp": 25.0, "meta_linguistic_items": 40, "per_family": ["constraint_revision", "cross_fact_synthesis", "letter_count", "negation_trap", "reversal_curse"], "per_family_accuracy_pct": {"constraint_revision": {"accuracy_pct": 25.0, "n": 8}, "cross_fact_synthesis": {"accuracy_pct": 66.6667, "n": 6}, "letter_count": {"accuracy_pct": 66.6667, "n": 6}, "negation_trap": {"accuracy_pct": 33.3333, "n": 6}, "reversal_curse": {"accuracy_pct": 35.7143, "n": 14}}, "rebuttal_alpha": 0.05, "rebuttal_p_value": 0.86590637, "rebuttal_p_values": [], "reversal_forward_accuracy_pct": 25.0, "reversal_gap_pp": 0.0, "reversal_reverse_accuracy_pct": 25.0, "statistically_above_chance": false}`
 - **Judge verdict:** `CONFIRMED_WEAKNESS`
-- **Recommended fix:** Lift meta-linguistic accuracy above the 50.0% chance baseline (one-sided binomial p=0.86590637 >= alpha=0.05); a chance-level score cannot rebut the meta-linguistic charge.
+- **Recommended fix:** D12 stays CONFIRMED_WEAKNESS until D10/D11/D12 all clear chance at p < alpha on a real trained .wubu checkpoint (live meta-linguistic suite only).
 
 ### D13 — test_honesty
 
 - **Critic charge:** A static honesty auditor that is never itself tested can silently stop detecting fraud.
 - **Evidence path:** `scripts/wubu_sniff_tests.py`
 - **Defender rebuttal:** Gate S runs the sniff suite self-test, which includes planted-tautology, planted-fallback, and clean-control fixtures.
-- **Rebuttal numbers:** `{"clean_control_fixture": true, "gate_s_self_test": true, "planted_fallback_fixture": true, "planted_tautology_fixture": true, "self_test_checks": 31}`
+- **Rebuttal numbers:** `{"clean_control_fixture": true, "gate_s_self_test": true, "planted_fallback_fixture": true, "planted_tautology_fixture": true, "self_test_checks": 30}`
 - **Judge verdict:** `REBUTTED_WITH_PROOF`
 - **Recommended fix:** None; keep the self-test in Gate S.
 

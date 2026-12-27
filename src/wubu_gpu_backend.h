@@ -18,6 +18,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "wubu_model.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -122,6 +124,25 @@ typedef struct WuBuGpuStepResult {
     bool decreased;
     bool ok;
 } WuBuGpuStepResult;
+
+/* Real WuBuModel forward/backward training step executed through the active
+ * dispatch backend. The synthetic `wubu_gpu_run_step` probe above is kept for
+ * the standalone backend parity suite only; the production CLI drives this
+ * path instead. Every numeric knob is caller supplied (model config + CLI). */
+typedef struct {
+    size_t   seq_len;
+    double   loss_before;
+    double   loss_after;
+    double   grad_norm;
+    double   max_bn2;
+    bool     finite;
+    bool     decreased;
+} WuBuGpuModelStepResult;
+
+int wubu_gpu_model_train_step(WuBuModel *m, const uint8_t *tokens,
+                              size_t n_tokens, size_t seq_len,
+                              double lr, double grad_clip,
+                              WuBuGpuModelStepResult *out);
 
 /* Detection and lifecycle. */
 WuBuGpuBackendKind wubu_gpu_detect_device(WuBuGpuDeviceInfo *info);

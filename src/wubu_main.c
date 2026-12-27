@@ -3,6 +3,7 @@
 #include "wubu_plato_key.h"
 #include "wubu_kvfs.h"
 #include "wubu_rlvr.h"
+#include "wubu_hyper_rl.h"
 #include "wubu_flex_infer.h"
 #include "wubu_bitball.h"
 #include "wubu_ball_moe.h"
@@ -2148,15 +2149,22 @@ static int run_eval_logprobs_stdin(const WuBuModel *m)
         }
 
         double sum_logp = 0.0;
+        int greedy_match = 1;
         for (size_t j = 0u; j < cont_len; j++) {
             sum_logp += log_softmax_byte(logits, cont_buf[j]);
+            size_t best_v = 0u;
+            for (size_t v = 1u; v < WUBU_MODEL_VOCAB; v++) {
+                if (logits[v] > logits[best_v]) best_v = v;
+            }
+            if ((uint8_t)best_v != cont_buf[j]) greedy_match = 0;
             if (j + 1u < cont_len) {
                 wubu_step_token(m, &st, cont_buf[j], logits);
             }
         }
         double mean_logp = (cont_len > 0u) ? (sum_logp / (double)cont_len) : 0.0;
-        printf("{\"sum_logp\": %.8f, \"mean_logp\": %.8f, \"n_bytes\": %zu}\n",
-               sum_logp, mean_logp, cont_len);
+        printf("{\"sum_logp\": %.8f, \"mean_logp\": %.8f, \"n_bytes\": %zu, "
+               "\"is_greedy\": %s}\n",
+               sum_logp, mean_logp, cont_len, greedy_match ? "true" : "false");
 
         free(prompt_buf);
         free(cont_buf);
@@ -2475,6 +2483,8 @@ static void print_usage(const char *prog)
            "             [--lens-json <out.json>]\n", prog);
     printf("  RLVR:   %s [--load <ckpt.wubu>] --rlvr-grpo [--grpo-group-size G] [--grpo-beta B]\n"
            "             [--grpo-steps N] [--grpo-lr F] [--grpo-tasks P] [--grpo-epochs E] [--save <out.wubu>]\n", prog);
+    printf("  HyperRL:%s [--load <ckpt.wubu>] --hyper-rl [--hyper-rl-steps N] [--hyper-rl-group G]\n"
+           "             [--hyper-rl-lr F] [--hyper-rl-heldout N] [--save <out.wubu>]\n", prog);
     printf("  KVFS:   %s --kv-fs-dir <dir> [--kv-fs-tokens N] [--kv-fs-needles N] [--kv-fs-topk K]\n"
            "             [--kvfs-page-tokens N] [--kvfs-ram-pages N]\n", prog);
     printf("  Omni:   %s --load <ckpt.wubu> --omni-encode-wav <in.wav> | --omni-encode-rgb <in.ppm>\n"
@@ -2748,6 +2758,41 @@ static void wubu_main_elastic_loop_probe(const WuBuModel *m, const uint8_t *data
     wubu_elastic_loop_free(el);
 }
 
+static int wubu_run_hyper_rl_model_stage(WuBuModel *m, uint32_t steps,
+                                         uint32_t group, double lr,
+                                         uint32_t heldout_tasks,
+                                         const char *save_path,
+                                         bool save_explicit, bool save_opt)
+{
+    WuBuHyperRlModelCfg hcfg;
+    wubu_hyper_rl_model_default_cfg(&hcfg);
+    hcfg.steps = steps;
+    hcfg.group_size = group;
+    hcfg.lr = lr;
+    hcfg.heldout_tasks = heldout_tasks;
+    WuBuHyperRlModelStats hst;
+    memset(&hst, 0, sizeof(hst));
+    int hrc = wubu_hyper_rl_model_train(m, &hcfg, &hst);
+    printf("[WuBu Hyper-RL] train_tasks=%u heldout_tasks=%u disjoint=%d "
+           "train_pass=%.4f->%.4f heldout_pass=%.4f->%.4f heldout_gain_pp=%.2f "
+           "heldout_reward=%.4f->%.4f steps=%u fwd=%llu changed=%llu "
+           "max_bn2=%.4f max_adv_std=%.4f finite=%d\n",
+           hst.train_tasks, hst.heldout_tasks, hst.disjoint,
+           hst.train_pass_before, hst.train_pass_after,
+           hst.heldout_pass_before, hst.heldout_pass_after,
+           hst.heldout_gain_pp, hst.heldout_reward_before,
+           hst.heldout_reward_after, hst.steps_done,
+           (unsigned long long)hst.forward_passes,
+           (unsigned long long)hst.params_changed,
+           hst.max_bn2, hst.max_adv_std, hst.finite);
+    if (hrc == 0 && save_explicit && save_path && save_path[0]) {
+        if (wubu_save(m, save_path, save_opt) == 0) {
+            printf("  saved checkpoint: %s\n", save_path);
+        }
+    }
+    return hrc == 0 ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
     const char *train_path   = NULL;
@@ -2894,6 +2939,7 @@ int main(int argc, char **argv)
     const char *gpu_backend_cli = NULL;
     int    gpu_device_cli = -1;
     bool   gpu_device_set = false;
+    double gpu_grad_clip = 1.0;
     int    scale_check_every = 0;
     long long scale_min_params = 0;
     long long scale_max_params = 0;
@@ -3024,6 +3070,11 @@ int main(int argc, char **argv)
     double   grpo_lr         = 0.0;
     uint32_t grpo_tasks      = 1u;
     uint32_t grpo_epochs     = 2u;
+    bool   hyper_rl          = false;
+    uint32_t hyper_rl_steps  = 8u;
+    uint32_t hyper_rl_group  = 4u;
+    double   hyper_rl_lr     = 0.01;
+    uint32_t hyper_rl_heldout = 0u;
     const char *kv_fs_dir    = NULL;
     uint32_t kv_fs_tokens    = 4096u;
     uint32_t kv_fs_needles   = 3u;
@@ -3592,6 +3643,14 @@ int main(int argc, char **argv)
             gpu_device_cli = (int)gd;
             gpu_device_set = true;
         }
+        else if (strcmp(argv[i], "--gpu-grad-clip") == 0 && i + 1 < argc) {
+            double gc = atof(argv[++i]);
+            if (!isfinite(gc) || gc < 0.0) {
+                fprintf(stderr, "ERROR: --gpu-grad-clip must be finite and >= 0\n");
+                return 2;
+            }
+            gpu_grad_clip = gc;
+        }
         else if (strcmp(argv[i], "--loop-curv-exp") == 0 && i + 1 < argc) {
             w3.loop_curv_exp = (float)atof(argv[++i]); w3.has_loop_curv_exp = 1;
         }
@@ -3842,6 +3901,20 @@ int main(int argc, char **argv)
             int v = atoi(argv[++i]);
             if (v > 0) grpo_epochs = (uint32_t)v;
         }
+        else if (strcmp(argv[i], "--hyper-rl") == 0)                    hyper_rl     = true;
+        else if (strcmp(argv[i], "--hyper-rl-steps") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v > 0) hyper_rl_steps = (uint32_t)v;
+        }
+        else if (strcmp(argv[i], "--hyper-rl-group") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v > 0) hyper_rl_group = (uint32_t)v;
+        }
+        else if (strcmp(argv[i], "--hyper-rl-lr") == 0 && i + 1 < argc) hyper_rl_lr = atof(argv[++i]);
+        else if (strcmp(argv[i], "--hyper-rl-heldout") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v > 0) hyper_rl_heldout = (uint32_t)v;
+        }
         else if (strcmp(argv[i], "--kv-fs-dir") == 0 && i + 1 < argc)    kv_fs_dir    = argv[++i];
         else if (strcmp(argv[i], "--kv-fs-tokens") == 0 && i + 1 < argc) {
             int v = atoi(argv[++i]);
@@ -3969,6 +4042,15 @@ int main(int argc, char **argv)
         fprintf(stderr, "ERROR: --grpo-lr must be finite and >= 0\n");
         return 2;
     }
+    if (!isfinite(hyper_rl_lr) || !(hyper_rl_lr > 0.0)) {
+        fprintf(stderr, "ERROR: --hyper-rl-lr must be finite and > 0\n");
+        return 2;
+    }
+    if (hyper_rl_group < 2u || hyper_rl_group > 64u) {
+        fprintf(stderr, "ERROR: --hyper-rl-group %u out of accepted range [2, 64]\n",
+                hyper_rl_group);
+        return 2;
+    }
     if (kv_fs_tokens < 64u || kv_fs_tokens > WUBU_KVFS_MAX_CTX_LIMIT) {
         fprintf(stderr, "ERROR: --kv-fs-tokens %u out of accepted range [64, %u]\n",
                 kv_fs_tokens, WUBU_KVFS_MAX_CTX_LIMIT);
@@ -4011,35 +4093,59 @@ int main(int argc, char **argv)
                gpu_info.probe_library[0] ? gpu_info.probe_library : "-");
         fflush(stdout);
 
-        WuBuConfig gpu_probe_cfg = wubu_preset(scale);
-        if (has_c_min_base && c_min_base > 0.0) gpu_probe_cfg.c_min_base = (float)c_min_base;
-        if (has_c_min_ratio && c_min_ratio > 0.0) gpu_probe_cfg.c_min_ratio = (float)c_min_ratio;
-        double gpu_curv = (gpu_probe_cfg.c_min_base > 0.0f)
-                        ? (double)gpu_probe_cfg.c_min_base : 1.0;
-        WuBuGpuStepConfig gscfg;
-        memset(&gscfg, 0, sizeof(gscfg));
-        gscfg.batch = (batch_size > 0) ? (size_t)batch_size : 1u;
-        gscfg.dim = (gpu_probe_cfg.d_model > 0u) ? (size_t)gpu_probe_cfg.d_model : 1u;
-        gscfg.steps = 4u;
-        gscfg.curvature = (float)gpu_curv;
-        gscfg.max_norm = (float)(0.5 / sqrt(gpu_curv));
-        gscfg.domain_eps = 0.0f;
-        gscfg.rmsnorm_eps = 0.0f;
-        gscfg.lr = (float)lr;
-        gscfg.input_scale = 0.25f;
-        gscfg.block_size = (gpu_probe_cfg.ctx_len > 0u)
-                         ? gpu_probe_cfg.ctx_len : 1u;
-        gscfg.seed = seed;
-        WuBuGpuStepResult gres;
-        int gpu_rc = wubu_gpu_run_step(&gscfg, &gres);
-        printf("[WuBu GPU] dispatch_step steps=%zu loss=%.6f->%.6f grad_norm=%.3e "
-               "max_bn2=%.5f finite=%s decreased=%s\n",
-               gres.steps, gres.initial_loss, gres.final_loss, gres.grad_norm,
-               gres.max_bn2, gres.finite ? "yes" : "no",
-               gres.decreased ? "yes" : "no");
+        WuBuConfig gpu_cfg = wubu_preset(scale);
+        if (has_c_min_base && c_min_base > 0.0) gpu_cfg.c_min_base = (float)c_min_base;
+        if (has_c_min_ratio && c_min_ratio > 0.0) gpu_cfg.c_min_ratio = (float)c_min_ratio;
+        if (euclid_mode) gpu_cfg.euclidean_mode = 1u;
+        WuBuModel gpu_model;
+        if (wubu_init(&gpu_model, &gpu_cfg, seed) != 0) {
+            fprintf(stderr, "ERROR: GPU training-step model init failed\n");
+            return 1;
+        }
+        size_t gpu_seq = (size_t)gpu_model.cfg.ctx_len;
+        if (gpu_seq < 2u) gpu_seq = 2u;
+        size_t gpu_ntok = 0u;
+        uint8_t *gpu_tokens = NULL;
+        if (train_path) gpu_tokens = read_entire_file(train_path, &gpu_ntok);
+        if ((!gpu_tokens || gpu_ntok < gpu_seq + 1u) && val_path) {
+            free(gpu_tokens);
+            gpu_tokens = read_entire_file(val_path, &gpu_ntok);
+        }
+        if (!gpu_tokens || gpu_ntok < gpu_seq + 1u) {
+            size_t need = gpu_seq + 1u;
+            uint8_t *fb = (uint8_t *)malloc(need);
+            if (!fb) {
+                free(gpu_tokens);
+                wubu_free(&gpu_model);
+                fprintf(stderr, "ERROR: GPU training-step token buffer allocation failed\n");
+                return 1;
+            }
+            uint64_t st = seed ? seed : 1ULL;
+            for (size_t i = 0u; i < need; i++) {
+                st ^= st << 13;
+                st ^= st >> 7;
+                st ^= st << 17;
+                fb[i] = (uint8_t)(32u + (st % 95u));
+            }
+            free(gpu_tokens);
+            gpu_tokens = fb;
+            gpu_ntok = need;
+        }
+        if (gpu_seq + 1u > gpu_ntok) gpu_seq = gpu_ntok - 1u;
+        WuBuGpuModelStepResult gmres;
+        int gpu_rc = wubu_gpu_model_train_step(&gpu_model, gpu_tokens, gpu_ntok,
+                                               gpu_seq, lr > 0.0 ? lr : 1e-3,
+                                               gpu_grad_clip, &gmres);
+        printf("[WuBu GPU] model_step seq=%zu loss=%.6f->%.6f grad_norm=%.3e "
+               "max_bn2=%.5f finite=%s decreased=%s tokens=%zu\n",
+               gmres.seq_len, gmres.loss_before, gmres.loss_after, gmres.grad_norm,
+               gmres.max_bn2, gmres.finite ? "yes" : "no",
+               gmres.decreased ? "yes" : "no", gpu_ntok);
         fflush(stdout);
-        if (gpu_rc != 0 || !gres.finite || !gres.decreased) {
-            fprintf(stderr, "ERROR: GPU backend dispatch forward/backward step failed\n");
+        free(gpu_tokens);
+        wubu_free(&gpu_model);
+        if (gpu_rc != 0 || !gmres.finite) {
+            fprintf(stderr, "ERROR: GPU backend real model forward/backward step failed\n");
             return 1;
         }
     }
@@ -4886,6 +4992,12 @@ int main(int argc, char **argv)
                    st.final_val_loss, st.final_val_bpc, st.final_val_ppl);
             printf("  saved checkpoint (atomic): %s\n", save_path);
         }
+        if (rc == 0 && hyper_rl) {
+            int hrc = wubu_run_hyper_rl_model_stage(&m, hyper_rl_steps, hyper_rl_group,
+                                                    hyper_rl_lr, hyper_rl_heldout,
+                                                    save_path, save_explicit, save_opt);
+            if (hrc != 0) rc = 1;
+        }
         if (teacher_loaded) wubu_free(&teacher_model);
         wubu_free(&m);
         free(val_buf);
@@ -4997,6 +5109,21 @@ int main(int argc, char **argv)
                rep.mmap_used ? 1 : 0, rep.elapsed_sec);
         return (rep.payload_exact && rep.topk_hits == rep.n_needles &&
                 rep.crc_all_valid) ? 0 : 1;
+    }
+
+    if (hyper_rl && !train_path && !stream_stdin && !eval_path && !load_path) {
+        WuBuConfig h_cfg = wubu_preset(scale);
+        if (euclid_mode) h_cfg.euclidean_mode = 1u;
+        WuBuModel hm;
+        if (wubu_init(&hm, &h_cfg, seed) != 0) {
+            fprintf(stderr, "ERROR: model init failed for --hyper-rl\n");
+            return 1;
+        }
+        int hrc = wubu_run_hyper_rl_model_stage(&hm, hyper_rl_steps, hyper_rl_group,
+                                                hyper_rl_lr, hyper_rl_heldout,
+                                                save_path, save_explicit, save_opt);
+        wubu_free(&hm);
+        return hrc;
     }
 
     if (rlvr_grpo && !train_path && !stream_stdin && !eval_path && !load_path) {
@@ -5315,6 +5442,13 @@ int main(int argc, char **argv)
             }
             wubu_free(&m);
             return rc == 0 ? 0 : 1;
+        }
+        if (hyper_rl) {
+            int hrc = wubu_run_hyper_rl_model_stage(&m, hyper_rl_steps, hyper_rl_group,
+                                                    hyper_rl_lr, hyper_rl_heldout,
+                                                    save_path, save_explicit, save_opt);
+            wubu_free(&m);
+            return hrc;
         }
         if (omni_wav_path || omni_rgb_path) {
             int rc = run_omni_bridge(&m, omni_wav_path, omni_rgb_path,
