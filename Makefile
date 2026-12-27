@@ -133,6 +133,7 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_os_fs_journal.c \
         src/wubu_os_effect_outbox.c \
         src/wubu_os_cap_delegate.c \
+        src/wubu_os_taint_log.c \
         src/wubu_os_tool_rl.c \
         src/wubu_os_shell.c \
         src/wubu_os_step_perm.c \
@@ -166,7 +167,7 @@ TEST_SUITES := aether_sync anti_larp ball_moe ball_ssm ball_ttc bitball byte_pat
                physics_bidir_live plato_absorb riemann_opt rlvr_kvfs_tool standards_gate wizard_distill \
                wizard_geodesic_blend wizard_train wubu_gpu_backend wubu_os wubu_os_agent wubu_os_fs_journal \
                wubu_os_resume wubu_os_tool_rl wubu_os_shell wubu_os_step_perm wubu_pretrain fastpath plumber_e2e \
-               wubu_os_effect_outbox wubu_os_cap_delegate wubu_os_fetched
+               wubu_os_effect_outbox wubu_os_cap_delegate wubu_os_fetched wubu_os_taint_log
 TEST_BINS        := $(addprefix test_,$(TEST_SUITES))
 TEST_SAN_BINS    := $(addsuffix _san,$(TEST_BINS))
 TEST_UBSAN_BINS  := $(addsuffix _ubsan,$(TEST_BINS))
@@ -208,6 +209,13 @@ SERIAL_BATCH   := $(filter $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(T
         eval-longctx-live eval-fastgemm eval-fastpath eval-wubuos-agent eval-aether-sync eval-wubuos-tool-rl \
         eval-wubuos-step-perm eval-wubuos-resume eval-teacher-pool eval-anti-larp eval-dory-live eval-wubuos-shell \
         eval-wubuos-fs-journal eval-effect-outbox eval-wubuos-cap-delegate eval-wubuos-fetched
+.PHONY: all fast wubu-model wubu-fast stream test test-all test-parallel test-cached san san-all san-strict ubsan \
+        tsan eval-regress sniff eval-wubuos eval-wizard-train eval-wizard-distill wubu_fast_san demo bench data \
+        corpus clean showcase showcase-quick check-headers gate gate-config gate-report gate-manifest gate-replay \
+        gate-oracle gate-fuzz gate-artifacts artifact-budget bench-scale scaling-gate make-parallel-runner \
+        eval-live-standards eval-kernel-scaling eval-hyper-rl eval-kv-recall eval-fastgemm eval-fastpath \
+        eval-wubuos-agent eval-aether-sync eval-wubuos-tool-rl eval-teacher-pool eval-wubuos-taint-log \
+        eval-anti-larp
 
 all: wubu_pretrain wubu wubuos wubu_wizard_train $(CORE_TEST_BINS)
 	@set -e; for f in wubu_pretrain wubu wubuos wubu_wizard_train $(CORE_TEST_BINS); do \
@@ -396,6 +404,39 @@ eval-wubuos-fetched: test_wubu_os_fetched
 	@mkdir -p $(WUBU_GATE_DIR)
 	python3 scripts/wubu_os_fetched_gate.py --binary ./test_wubu_os_fetched \
 	  --json-out $(WUBU_GATE_DIR)/wubuos_fetched_gate.json
+# wubuos pre-effect hash-chained taint log (pair with the effect outbox at merge).
+# Thresholds are CLI-overridable; defaults encode the contract's numeric bars.
+WUBU_TAINT_LOG_MAX_UNLOGGED           ?= 0
+WUBU_TAINT_LOG_MAX_BROKEN_CHAIN       ?= 0
+WUBU_TAINT_LOG_MAX_TAINTED_ACCEPT     ?= 0
+WUBU_TAINT_LOG_MAX_REPLAY_MISMATCH    ?= 0
+WUBU_TAINT_LOG_MIN_CONTRACT_PCT       ?= 100.0
+WUBU_TAINT_LOG_MIN_CONTRACT_CASES     ?= 1
+WUBU_TAINT_LOG_MIN_GATE_CALLS         ?= 1
+WUBU_TAINT_LOG_MIN_ALLOWED            ?= 1
+WUBU_TAINT_LOG_MIN_DENIED             ?= 1
+WUBU_TAINT_LOG_MIN_TAINTED_DENIED     ?= 1
+WUBU_TAINT_LOG_MIN_REVIEWED_ALLOWED   ?= 1
+WUBU_TAINT_LOG_MIN_RECORDS_REPLAYED   ?= 1
+WUBU_TAINT_LOG_MIN_LOG_BYTES          ?= 1
+
+eval-wubuos-taint-log: test_wubu_os_taint_log
+	python3 scripts/wubu_os_taint_log_gate.py \
+	  --binary ./test_wubu_os_taint_log \
+	  --max-unlogged $(WUBU_TAINT_LOG_MAX_UNLOGGED) \
+	  --max-broken-chain-accept $(WUBU_TAINT_LOG_MAX_BROKEN_CHAIN) \
+	  --max-tainted-unreviewed-accept $(WUBU_TAINT_LOG_MAX_TAINTED_ACCEPT) \
+	  --max-replay-mismatch $(WUBU_TAINT_LOG_MAX_REPLAY_MISMATCH) \
+	  --min-contract-percent $(WUBU_TAINT_LOG_MIN_CONTRACT_PCT) \
+	  --min-contract-cases $(WUBU_TAINT_LOG_MIN_CONTRACT_CASES) \
+	  --min-gate-calls $(WUBU_TAINT_LOG_MIN_GATE_CALLS) \
+	  --min-allowed $(WUBU_TAINT_LOG_MIN_ALLOWED) \
+	  --min-denied $(WUBU_TAINT_LOG_MIN_DENIED) \
+	  --min-tainted-denied $(WUBU_TAINT_LOG_MIN_TAINTED_DENIED) \
+	  --min-reviewed-allowed $(WUBU_TAINT_LOG_MIN_REVIEWED_ALLOWED) \
+	  --min-records-replayed $(WUBU_TAINT_LOG_MIN_RECORDS_REPLAYED) \
+	  --min-log-bytes $(WUBU_TAINT_LOG_MIN_LOG_BYTES) \
+	  --json-out $(WUBU_GATE_DIR)/wubuos_taint_log_gate.json
 
 # Gate AE: multi-pool AetherHub sync (Plato's Key absorption) + Omni curation.
 # Every threshold is overridable from the environment or the command line.
