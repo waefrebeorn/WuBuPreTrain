@@ -20,6 +20,8 @@
 #include "wubu_fastpath.h"
 #include "wubu_kv_recall.h"
 #include "wubu_wizard_distill.h"
+#include "wubu_os_tool_rl.h"
+#include "wubu_nemo_speech.h"
 /* The live CLI binary links the tested core module translation units directly so
  * --ttc-budget and --curriculum execute the exact same implementations that the
  * unit suites verify (they remain test units in Makefile SRCS-free binaries).
@@ -2499,6 +2501,9 @@ static void print_usage(const char *prog)
     printf("  Wizard:   %s --wizard-distill [--load <ckpt.wubu>] [--train <txt>] [--val <txt>]\n"
            "             [--wizard-donor <shard>]... | --wizard-export-donors N\n"
            "             [--wizard-steps N] [--wizard-report OUT.json] [--save <out.wubu>]  (Gate AJ)\n", prog);
+    printf("  ToolRL:   %s --os-tool-rl [--os-tool-rl-steps N] [--os-tool-rl-tasks N]\n"
+           "             [--os-tool-rl-episodes N] [--os-tool-rl-bn2 F]  (Gate AI)\n", prog);
+    printf("  Speech:   %s --speech [--speech-frames N] [--speech-snr-min F]  (Gate AQ)\n", prog);
     printf("  Omni:   %s --load <ckpt.wubu> --omni-encode-wav <in.wav> | --omni-encode-rgb <in.ppm>\n"
            "             [--omni-patch-size P] [--omni-quant-levels Q] [--omni-gen-tokens N] [--omni-min-snr F]\n", prog);
     printf("  BitBall:%s --quantize-bitball <in.wubu> <out.wbb> [--val <val.txt>] [--bitball-encoding base3|two-bit]\n"
@@ -2942,8 +2947,11 @@ static void wubu_cli_kv_recall_write_json(const char *path,
                "\"paged_bytes_per_token\": %.6f, \"model_kv_bytes_per_token\": %.6f, "
                "\"heldout_bpc_resident\": %.6f, \"heldout_bpc_paged\": %.6f, "
                "\"heldout_bpc_delta\": %.6f, \"max_bn2\": %.6f, \"nan_inf\": %llu, "
-               "\"head_split_ok\": %s, \"corrupt_page_rejected\": %s, "
+               "\"head_split_ok\": %s, \"head_split_planted_rejected\": %s, "
+               "\"corrupt_page_rejected\": %s, "
                "\"truncated_page_rejected\": %s, \"always_emit_cheat_rejected\": %s, "
+               "\"cheat_flip_false_positive_rate\": %.6f, "
+               "\"heldout_queries\": %u, \"heldout_query_overlap\": %u, "
                "\"elapsed_sec\": %.6f}\n",
             r->evicted_paged_recall, r->resident_recall,
             r->best_bucket_recall, r->worst_bucket_recall,
@@ -2956,9 +2964,12 @@ static void wubu_cli_kv_recall_write_json(const char *path,
             r->heldout_bpc_delta, r->max_bn2,
             (unsigned long long)r->nan_inf,
             r->head_split_ok ? "true" : "false",
+            r->head_split_planted_rejected ? "true" : "false",
             r->corrupt_page_rejected ? "true" : "false",
             r->truncated_page_rejected ? "true" : "false",
             r->always_emit_cheat_rejected ? "true" : "false",
+            r->cheat_flip_false_positive_rate,
+            r->heldout_queries, r->heldout_query_overlap,
             r->elapsed_sec);
     fprintf(f, "}\n");
     fclose(f);
@@ -3067,6 +3078,136 @@ static int wubu_cli_kv_recall_run(const WuBuConfig *geom, const WuBuCliKvRecall 
     fflush(stdout);
     wubu_cli_kv_recall_write_json(o->json_path, &cfg, &rep, full_bpt, paged_bpt,
                                   model_bpt, ok ? 1 : 0);
+    return ok ? 0 : 1;
+}
+
+/* Verifiable tool-use RL (Gate AI) live entry point. */
+static int wubu_cli_os_tool_rl_run(uint64_t seed, uint32_t steps, uint32_t tasks,
+                                   uint32_t episodes, double bn2_max)
+{
+    char ws[WUBU_OS_TOOL_RL_PATH_MAX];
+    snprintf(ws, sizeof(ws), "/tmp/wubu_tool_rl_%ld", (long)getpid());
+    WuBuOsToolRlCfg cfg;
+    wubu_os_tool_rl_default_cfg(&cfg);
+    snprintf(cfg.workspace_root, sizeof(cfg.workspace_root), "%s", ws);
+    if (seed != 0ull) cfg.seed = seed;
+    if (steps > 0u) cfg.grpo_steps = steps;
+    if (tasks > 0u) {
+        cfg.train_tasks = tasks;
+        cfg.held_out_tasks = tasks;
+    }
+    if (episodes > 0u) cfg.eval_episodes = episodes;
+    if (bn2_max > 0.0) cfg.interior_bound = bn2_max;
+
+    WuBuOsToolRlEnv env;
+    int erc = wubu_os_tool_rl_env_init(&env, &cfg);
+    if (erc != WUBU_OS_OK) {
+        fprintf(stderr, "ERROR: wubu_os_tool_rl_env_init failed (rc=%d)\n", erc);
+        return 1;
+    }
+    WuBuOsToolRlPolicy policy;
+    wubu_os_tool_rl_policy_init(&policy);
+    WuBuOsToolRlTrainStats tr;
+    memset(&tr, 0, sizeof(tr));
+    int trc = wubu_os_tool_rl_grpo_train(&env, &policy, &tr);
+    WuBuOsToolRlEvalReport ev;
+    memset(&ev, 0, sizeof(ev));
+    int vrc = (trc == WUBU_OS_OK)
+                  ? wubu_os_tool_rl_evaluate(&env, &policy, &ev)
+                  : WUBU_OS_EINVAL;
+    double succ = ev.held_out_episodes
+                      ? 100.0 * (double)ev.held_out_successes /
+                            (double)ev.held_out_episodes
+                      : 0.0;
+    double ctrl = ev.control_episodes
+                      ? 100.0 * (double)ev.control_successes /
+                            (double)ev.control_episodes
+                      : 0.0;
+    int finite = isfinite(ev.reward_auc) && isfinite(ev.reward_brier) &&
+                 isfinite(ev.max_bn2);
+    int ok = (trc == WUBU_OS_OK && vrc == WUBU_OS_OK && finite &&
+              ev.reward_auc > 0.0 && ev.unsafe_accepted == 0ull);
+    printf("[WuBu OS-TOOL-RL] steps=%u tasks=%u success=%.2f%% control=%.2f%% "
+           "gain=%.2fpp auc=%.4f brier=%.4f unsafe_accepted=%llu bn2=%.4f "
+           "finite=%d ok=%d\n",
+           tr.steps_completed, cfg.held_out_tasks, succ, ctrl, succ - ctrl,
+           ev.reward_auc, ev.reward_brier,
+           (unsigned long long)ev.unsafe_accepted, ev.max_bn2, finite, ok);
+    fflush(stdout);
+    wubu_os_tool_rl_env_destroy(&env);
+    return ok ? 0 : 1;
+}
+
+/* Hyperbolic speech codec + voice turn (Gate AQ) live entry point. */
+static void wubu_cli_speech_tone(double *buffer, uint32_t count, double rate)
+{
+    double pi = acos(-1.0);
+    for (uint32_t index = 0u; index < count; index++) {
+        double t = (double)index / rate;
+        double envelope = 0.55 + 0.25 * sin(2.0 * pi * 3.0 * t);
+        double value = 0.5 * sin(2.0 * pi * 220.0 * t) +
+                       0.3 * sin(2.0 * pi * 440.0 * t + 0.4) +
+                       0.2 * sin(2.0 * pi * 660.0 * t + 1.1);
+        buffer[index] = envelope * value;
+    }
+}
+
+static int wubu_cli_speech_run(uint64_t seed, uint32_t frames, double min_snr_db)
+{
+    WuBuSpeechCfg cfg;
+    wubu_speech_default_cfg(&cfg);
+    if (seed != 0ull) cfg.seed = seed;
+    if (min_snr_db > 0.0) cfg.min_snr_db = min_snr_db;
+    if (frames == 0u) frames = 64u;
+
+    WuBuSpeechStream stream;
+    int irc = wubu_speech_stream_init(&stream, &cfg);
+    if (irc != WUBU_SPEECH_OK) {
+        fprintf(stderr, "ERROR: wubu_speech_stream_init failed (rc=%d)\n", irc);
+        return 1;
+    }
+    uint32_t total = frames * cfg.hop_len;
+    double *signal = (double *)calloc(total, sizeof(double));
+    double *recon = (double *)calloc((size_t)total + cfg.frame_len, sizeof(double));
+    if (!signal || !recon) {
+        fprintf(stderr, "ERROR: speech CLI allocation failed\n");
+        free(signal); free(recon);
+        wubu_speech_stream_destroy(&stream);
+        return 1;
+    }
+    wubu_cli_speech_tone(signal, total, (double)cfg.sample_rate);
+
+    uint32_t out_total = 0u;
+    WuBuSpeechFrameInfo info;
+    memset(&info, 0, sizeof(info));
+    int bad = 0;
+    for (uint32_t pos = 0u; pos < total; pos += cfg.hop_len) {
+        uint32_t got = 0u;
+        int rc = wubu_speech_stream_feed(&stream, signal + pos, cfg.hop_len,
+                                         recon + out_total, cfg.hop_len,
+                                         &got, &info);
+        if (rc != WUBU_SPEECH_OK) { bad = 1; break; }
+        out_total += got;
+    }
+    uint32_t flushed = 0u;
+    if (!bad && wubu_speech_stream_flush(&stream, recon + out_total,
+                                         cfg.frame_len, &flushed, &info) ==
+                     WUBU_SPEECH_OK) {
+        out_total += flushed;
+    }
+    double snr = wubu_speech_snr_db(signal, recon, total);
+    double audio_s = (double)total / (double)cfg.sample_rate;
+    double rtf = audio_s > 0.0 ? stream.process_seconds / audio_s : 0.0;
+    int finite = isfinite(snr) && isfinite(rtf) && isfinite(stream.max_bn2);
+    int ok = (!bad && finite && wubu_speech_snr_ok(&cfg, signal, recon, total) == 1 &&
+              stream.max_bn2 < cfg.max_bn2);
+    printf("[WuBu SPEECH] frames=%u samples=%u snr_db=%.3f max_bn2=%.4f "
+           "rtf=%.4f emitted=%u ok=%d\n",
+           frames, total, snr, stream.max_bn2, rtf, out_total, ok);
+    fflush(stdout);
+    free(signal);
+    free(recon);
+    wubu_speech_stream_destroy(&stream);
     return ok ? 0 : 1;
 }
 
@@ -3413,6 +3554,18 @@ int main(int argc, char **argv)
     bool     wizard_distill   = false;
     WuBuCliWizardDistill wiz_opts;
     memset(&wiz_opts, 0, sizeof(wiz_opts));
+
+    bool     os_tool_rl       = false;
+    uint64_t os_tool_rl_seed  = 0ull;
+    uint32_t os_tool_rl_steps = 0u;
+    uint32_t os_tool_rl_tasks = 0u;
+    uint32_t os_tool_rl_eps   = 0u;
+    double   os_tool_rl_bn2   = 0.0;
+
+    bool     speech           = false;
+    uint64_t speech_seed      = 0ull;
+    uint32_t speech_frames    = 0u;
+    double   speech_snr_min   = 0.0;
 
     int    has_attn_window     = 0;
     int    has_attn_c_init     = 0;
@@ -4495,6 +4648,40 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--wizard-max-sniff-regress-pp") == 0 && i + 1 < argc) {
             wiz_opts.has_max_sniff_regress_pp = 1; wiz_opts.max_sniff_regress_pp = atof(argv[++i]);
         }
+        else if (strcmp(argv[i], "--os-tool-rl") == 0) {
+            os_tool_rl = true;
+        }
+        else if (strcmp(argv[i], "--os-tool-rl-seed") == 0 && i + 1 < argc) {
+            os_tool_rl_seed = (uint64_t)strtoull(argv[++i], NULL, 10);
+        }
+        else if (strcmp(argv[i], "--os-tool-rl-steps") == 0 && i + 1 < argc) {
+            long v = strtol(argv[++i], NULL, 10);
+            if (v > 0) os_tool_rl_steps = (uint32_t)v;
+        }
+        else if (strcmp(argv[i], "--os-tool-rl-tasks") == 0 && i + 1 < argc) {
+            long v = strtol(argv[++i], NULL, 10);
+            if (v > 0) os_tool_rl_tasks = (uint32_t)v;
+        }
+        else if (strcmp(argv[i], "--os-tool-rl-episodes") == 0 && i + 1 < argc) {
+            long v = strtol(argv[++i], NULL, 10);
+            if (v > 0) os_tool_rl_eps = (uint32_t)v;
+        }
+        else if (strcmp(argv[i], "--os-tool-rl-bn2") == 0 && i + 1 < argc) {
+            os_tool_rl_bn2 = atof(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--speech") == 0) {
+            speech = true;
+        }
+        else if (strcmp(argv[i], "--speech-seed") == 0 && i + 1 < argc) {
+            speech_seed = (uint64_t)strtoull(argv[++i], NULL, 10);
+        }
+        else if (strcmp(argv[i], "--speech-frames") == 0 && i + 1 < argc) {
+            long v = strtol(argv[++i], NULL, 10);
+            if (v > 0) speech_frames = (uint32_t)v;
+        }
+        else if (strcmp(argv[i], "--speech-snr-min") == 0 && i + 1 < argc) {
+            speech_snr_min = atof(argv[++i]);
+        }
         else if (strcmp(argv[i], "--quantize-bitball") == 0 && i + 2 < argc) {
             quantize_bitball_in  = argv[++i];
             quantize_bitball_out = argv[++i];
@@ -4799,6 +4986,16 @@ int main(int argc, char **argv)
         wo.has_ctx_len = (ctx_len_cli > 0);
         wo.ctx_len = (ctx_len_cli > 0) ? (uint32_t)ctx_len_cli : 0u;
         return wubu_cli_wizard_distill_run(&wo, seed);
+    }
+
+    if (os_tool_rl) {
+        return wubu_cli_os_tool_rl_run(os_tool_rl_seed, os_tool_rl_steps,
+                                       os_tool_rl_tasks, os_tool_rl_eps,
+                                       os_tool_rl_bn2);
+    }
+
+    if (speech) {
+        return wubu_cli_speech_run(speech_seed, speech_frames, speech_snr_min);
     }
 
     if (kv_recall && !train_path && !stream_stdin && !eval_path && !eval_lp_path &&

@@ -54,6 +54,9 @@ typedef struct {
     double fd_rel_err;
     double max_bn2;
     double rtf;
+    uint32_t codec_bits;
+    double codec_bitrate_kbps;
+    int codec_lossy;
     int vad_triggered;
     uint32_t barge_in_events;
     uint32_t barge_in_latency_frames;
@@ -270,12 +273,23 @@ static int test_streaming_codec(const TestArgs *args, GateMetrics *metrics)
     double snr = wubu_speech_snr_db(signal, recon, total);
     metrics->reconstruction_snr_db = snr;
     metrics->max_bn2 = stream.max_bn2;
+    metrics->codec_bits = cfg.codec_bits;
+    metrics->codec_bitrate_kbps =
+        (double)cfg.codec_bits * (double)cfg.frame_len *
+        ((double)cfg.sample_rate / (double)cfg.hop_len) / 1000.0;
     double audio_seconds = (double)total / (double)cfg.sample_rate;
     double rtf = audio_seconds > 0.0 ? stream.process_seconds / audio_seconds : 0.0;
     metrics->rtf = rtf;
 
     CHECK(isfinite(snr) && snr >= cfg.min_snr_db,
           "reconstruction SNR=%.4f dB >= %.4f dB", snr, cfg.min_snr_db);
+    /* The codec quantizes each DCT coefficient to codec_bits, so the SNR must
+     * be a finite lossy floor rather than an identity round-trip. */
+    CHECK(snr < 80.0, "lossy codec SNR %.4f dB is bounded (< 80 dB)", snr);
+    metrics->codec_lossy = (snr < 80.0 && metrics->codec_bitrate_kbps > 0.0) ? 1 : 0;
+    CHECK(metrics->codec_lossy == 1,
+          "codec is lossy at %.1f kbps (%u bits/coeff)",
+          metrics->codec_bitrate_kbps, cfg.codec_bits);
     CHECK(wubu_speech_snr_ok(&cfg, signal, recon, total) == 1,
           "snr validator accepts clean codec");
     CHECK(isfinite(stream.max_bn2) && stream.max_bn2 < cfg.max_bn2,
@@ -625,6 +639,9 @@ int main(int argc, char **argv)
            "\"fd_rel_err\":%.12e,"
            "\"max_bn2\":%.9f,"
            "\"rtf\":%.9f,"
+           "\"codec_bits\":%u,"
+           "\"codec_bitrate_kbps\":%.9f,"
+           "\"codec_lossy\":%d,"
            "\"vad_triggered\":%d,"
            "\"barge_in_events\":%u,"
            "\"barge_in_latency_frames\":%u,"
@@ -637,7 +654,8 @@ int main(int argc, char **argv)
            "\"finite\":%d}\n",
            (unsigned long long)args.seed, args.frames,
            metrics.reconstruction_snr_db, metrics.fd_rel_err,
-           metrics.max_bn2, metrics.rtf, metrics.vad_triggered,
+           metrics.max_bn2, metrics.rtf, metrics.codec_bits,
+           metrics.codec_bitrate_kbps, metrics.codec_lossy, metrics.vad_triggered,
            metrics.barge_in_events, metrics.barge_in_latency_frames,
            metrics.tool_turns_submitted, metrics.tool_turns_accepted,
            metrics.tool_turns_rejected, metrics.planted_low_snr_rejected,

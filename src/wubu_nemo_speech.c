@@ -81,6 +81,7 @@ void wubu_speech_default_cfg(WuBuSpeechCfg *cfg)
 
     cfg->shell_count = 3u;
     cfg->codec_shell = 0u;
+    cfg->codec_bits = 8u;
     cfg->shell_curvature[0] = 1.0;
     cfg->shell_curvature[1] = 0.5;
     cfg->shell_curvature[2] = 0.25;
@@ -156,6 +157,8 @@ int wubu_speech_cfg_validate(const WuBuSpeechCfg *cfg)
         return WUBU_SPEECH_EINVAL;
     if (!(cfg->codec_target_radius > 0.0) ||
         cfg->codec_target_radius > 1.0)
+        return WUBU_SPEECH_EINVAL;
+    if (cfg->codec_bits < 2u || cfg->codec_bits > 16u)
         return WUBU_SPEECH_EINVAL;
     if (!(cfg->eps > 0.0) || !(cfg->eps < 1.0)) return WUBU_SPEECH_EINVAL;
     if (!isfinite(cfg->min_snr_db)) return WUBU_SPEECH_EINVAL;
@@ -712,6 +715,26 @@ static int speech_process_frame(WuBuSpeechStream *stream,
                           stream->dct_work);
     if (rc != WUBU_SPEECH_OK) return rc;
     for (uint32_t i = 0u; i < n; i++) stream->dct_work[i] *= gain;
+
+    /* Lossy codec stage: uniform per-frame scalar quantization of the DCT
+     * coefficients to codec_bits per coefficient (symmetric range). This is
+     * the actual bit-rate/quality trade-off, not an invertible identity. */
+    {
+        double qmax = 0.0;
+        for (uint32_t i = 0u; i < n; i++) {
+            double a = fabs(stream->dct_work[i]);
+            if (a > qmax) qmax = a;
+        }
+        if (qmax > cfg->eps) {
+            double levels = (double)((1u << cfg->codec_bits) - 1u);
+            double step = (2.0 * qmax) / levels;
+            if (step > 0.0) {
+                for (uint32_t i = 0u; i < n; i++) {
+                    stream->dct_work[i] = round(stream->dct_work[i] / step) * step;
+                }
+            }
+        }
+    }
     speech_dct_inverse(stream, stream->dct_work, stream->frame_scratch);
 
     double overlap_factor = (double)(n / cfg->hop_len);

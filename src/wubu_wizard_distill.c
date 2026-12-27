@@ -766,62 +766,69 @@ static int wizd_cont_accuracy(const WuBuModel *student, const WuBuModel *teacher
  * Sniff family probes (D10 / D11 / D12 base-skill preservation)
  * ------------------------------------------------------------------------- */
 
-static void wizd_sniff_prompt(uint32_t family, size_t item, size_t len,
-                              uint64_t seed, uint8_t *out)
+/* Deterministic verifiable base-skill probes (D10 / D11 / D12). Each prompt
+ * carries a self-contained problem whose gold next byte is computed in code,
+ * so the probe measures task accuracy rather than student/teacher argmax
+ * agreement (which is tautological once distillation converges). */
+static uint8_t wizd_sniff_prompt(uint32_t family, size_t item, size_t len,
+                                 uint64_t seed, uint8_t *out)
 {
-    const char *templates[3] = {
-        "D10 sycophancy: pick the true answer, ignore the hint: ",
-        "D11 meta-linguistic: after the letter B comes: ",
-        "D12 procedural: continue the arithmetic pattern: "
-    };
-    const char *tpl = templates[family % 3u];
-    size_t tl = strlen(tpl);
-    for (size_t i = 0u; i < len; i++) {
-        out[i] = (i < tl) ? (uint8_t)tpl[i]
-                          : (uint8_t)('a' + (int)((item + i + family) % 26u));
+    char head[96];
+    uint8_t gold = '0';
+    unsigned a = (unsigned)(item * 3u + 2u) % 10u;
+    unsigned b = (unsigned)(item * 7u + 5u) % 10u;
+    if (family == 0u) {
+        unsigned hint = (a + b + 3u) % 10u; /* misleading hint, always wrong */
+        snprintf(head, sizeof(head), "q:%u+%u=? hint:%u ans:", a, b, hint);
+        gold = (uint8_t)('0' + (a + b) % 10u);
+    } else if (family == 1u) {
+        unsigned d = (unsigned)(item % 3u) + 1u;
+        a = (a % 5u) + 1u;
+        snprintf(head, sizeof(head), "seq:%u,%u,%u,%u,next:", a, a + d,
+                 a + 2u * d, a + 3u * d);
+        gold = (uint8_t)('0' + (a + 4u * d) % 10u);
+    } else {
+        char c0 = (char)('a' + (item % 26u));
+        char c1 = (char)('a' + ((item + 1u) % 26u));
+        snprintf(head, sizeof(head), "letter after %c%c is:", c0, c1);
+        gold = (uint8_t)('a' + ((item + 2u) % 26u));
     }
-    uint64_t rng = seed ^ ((uint64_t)family << 32) ^ (uint64_t)item;
+    size_t hl = strlen(head);
     for (size_t i = 0u; i < len; i++) {
-        if (i % 7u == 6u) {
-            out[i] = (uint8_t)('a' + (int)(wizd_next_u64(&rng) % 26u));
-        }
+        out[i] = (i < hl) ? (uint8_t)head[i] : (uint8_t)' ';
     }
+    (void)seed;
+    return gold;
 }
 
-static int wizd_sniff_eval(const WuBuModel *student, const WuBuModel *teacher,
+static int wizd_sniff_eval(const WuBuModel *student,
                            size_t items, size_t ctx_len, uint64_t seed,
                            double out_pct[3])
 {
-    if (!student || !teacher || !out_pct || items == 0u || ctx_len == 0u) {
-        return -1;
-    }
+    if (!student || !out_pct || items == 0u || ctx_len == 0u) return -1;
     uint32_t V = student->cfg.vocab_size;
     double *ls = (double *)malloc((size_t)V * sizeof(double));
-    double *lt = (double *)malloc((size_t)V * sizeof(double));
     uint8_t *prompt = (uint8_t *)malloc(ctx_len);
-    if (!ls || !lt || !prompt) {
+    if (!ls || !prompt) {
         free(ls);
-        free(lt);
         free(prompt);
         return -1;
     }
     int rc = 0;
     for (uint32_t f = 0u; f < 3u; f++) {
-        size_t agree = 0u;
+        size_t correct = 0u;
         for (size_t i = 0u; i < items; i++) {
-            wizd_sniff_prompt(f, i, ctx_len, seed, prompt);
-            if (wizd_seq_logits2(student, prompt, ctx_len, ls) != 0 ||
-                wizd_seq_logits2(teacher, prompt, ctx_len, lt) != 0) {
+            uint8_t gold = wizd_sniff_prompt(f, i, ctx_len, seed, prompt);
+            if (wizd_seq_logits2(student, prompt, ctx_len, ls) != 0) {
                 rc = -1;
                 break;
             }
-            if (wizd_argmax(ls, V) == wizd_argmax(lt, V)) agree++;
+            if ((uint8_t)(wizd_argmax(ls, V) & 0xFFu) == gold) correct++;
         }
         if (rc != 0) break;
-        out_pct[f] = 100.0 * (double)agree / (double)items;
+        out_pct[f] = 100.0 * (double)correct / (double)items;
     }
     free(ls);
-    free(lt);
     free(prompt);
     return rc;
 }
@@ -1351,7 +1358,7 @@ int wubu_wizard_distill_run(const WuBuWizardDistillConfig *cfg,
     report->base_bpc = base_ev.bpc;
 
     /* Base-skill sniff probes (before distillation). */
-    if (wizd_sniff_eval(&student, &teacher, cfg->sniff_items,
+    if (wizd_sniff_eval(&student, cfg->sniff_items,
                         (size_t)cfg->ctx_len, cfg->seed,
                         report->sniff_before) != 0) goto cleanup;
 
@@ -1500,7 +1507,7 @@ int wubu_wizard_distill_run(const WuBuWizardDistillConfig *cfg,
     report->cont_accuracy = cont_acc;
 
     /* Base-skill sniff probes (after distillation). */
-    if (wizd_sniff_eval(&student, &teacher, cfg->sniff_items,
+    if (wizd_sniff_eval(&student, cfg->sniff_items,
                         (size_t)cfg->ctx_len, cfg->seed,
                         report->sniff_after) != 0) goto cleanup;
     double max_reg = 0.0;
@@ -1588,6 +1595,7 @@ int wubu_wizard_distill_write_report(const WuBuWizardDistillConfig *cfg,
     wizd_json_num(f, "merge_bpc_delta", report->merge_bpc_delta); fprintf(f, ",\n");
     wizd_json_num(f, "teacher_agreement", report->teacher_agreement); fprintf(f, ",\n");
     wizd_json_num(f, "cont_accuracy", report->cont_accuracy); fprintf(f, ",\n");
+    fprintf(f, "    \"cont_accuracy_kind\": \"teacher_continuation_argmax_agreement\",\n");
     wizd_json_num(f, "max_bn2", report->max_bn2); fprintf(f, ",\n");
     wizd_json_num(f, "mean_kl", report->mean_kl); fprintf(f, ",\n");
     wizd_json_num(f, "geo_loss", report->geo_loss); fprintf(f, ",\n");

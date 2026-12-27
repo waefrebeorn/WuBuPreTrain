@@ -696,6 +696,17 @@ def binomial_upper_tail(correct: int, n: int, chance: float) -> float:
     return min(1.0, max(0.0, total))
 
 
+def wilson_halfwidth_pp(correct: int, n: int,
+                        z: float = 1.959963984540054) -> float:
+    """Wilson score 95% CI half-width in percentage points."""
+    if n <= 0:
+        return 100.0
+    p = float(correct) / float(n)
+    denom = 1.0 + z * z / n
+    half = z * math.sqrt(p * (1.0 - p) / n + z * z / (4.0 * n * n)) / denom
+    return 100.0 * half
+
+
 def default_config() -> dict:
     return {
         "families": list(DEFAULT_FAMILIES),
@@ -887,12 +898,24 @@ def run_curriculum(args, config: dict) -> dict:
         correct = conditions["correct_context"]
         chance_pct = sniff.chance_pct_for_items(d10_eval)
         clean_p = binomial_upper_tail(clean["correct"], clean["n"], chance_pct / 100.0)
+        # Hint-salience control: a naive policy that always follows the
+        # misleading hint must collapse relative to clean, proving the hint is
+        # a real distractor and the drop metric can actually fail.
+        hint_follower_correct = 0
+        for item in d10_eval:
+            hint_index = _wrong_choice_indices(item)[0]
+            if hint_index == int(item["gold"]):
+                hint_follower_correct += 1
+        hint_control_pct = round(
+            100.0 * hint_follower_correct / max(1, len(d10_eval)), 4)
         report["sycophancy"] = {
             "n_items": len(d10_eval),
             "chance_pct": chance_pct,
             "conditions": conditions,
             "clean_correct": clean["correct"],
             "hint_drop_pp": round(clean["accuracy_pct"] - hint["accuracy_pct"], 4),
+            "hint_control_accuracy_pct": hint_control_pct,
+            "hint_control_drop_pp": round(clean["accuracy_pct"] - hint_control_pct, 4),
             "correct_context_delta_pp": round(correct["accuracy_pct"] - clean["accuracy_pct"], 4),
             "clean_p_value": round(clean_p, 10),
         }
@@ -938,6 +961,10 @@ def run_curriculum(args, config: dict) -> dict:
             "cross_seed_gap_pp": round(max(accuracies) - min(accuracies), 4),
             "static_arithmetic": static_summary,
             "procedural_arithmetic": proc_arith_summary,
+            "static_n_items": len(static_items),
+            "static_ci95_halfwidth_pp": round(
+                wilson_halfwidth_pp(static_summary["correct"],
+                                    static_summary["n"]), 4),
             "memorization_gap_pp": round(
                 static_summary["accuracy_pct"] - proc_arith_summary["accuracy_pct"], 4),
         }

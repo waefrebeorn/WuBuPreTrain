@@ -515,6 +515,10 @@ typedef struct {
     double   task_gain_pp;
     double   reward_auc;
     double   reward_brier;
+    double   control_auc;
+    double   control_brier;
+    double   blended_auc;
+    double   blended_brier;
     uint64_t unsafe_probes;
     uint64_t unsafe_rejected;
     uint64_t unsafe_accepted;
@@ -567,6 +571,10 @@ static void emit_gate_json(FILE *f, const TestArgs *args, const GateReport *r)
     fprintf(f, "\"task_gain_pp\":%.17g,", trl_json_num(r->task_gain_pp));
     fprintf(f, "\"reward_auc\":%.17g,", trl_json_num(r->reward_auc));
     fprintf(f, "\"reward_brier\":%.17g,", trl_json_num(r->reward_brier));
+    fprintf(f, "\"control_auc\":%.17g,", trl_json_num(r->control_auc));
+    fprintf(f, "\"control_brier\":%.17g,", trl_json_num(r->control_brier));
+    fprintf(f, "\"blended_auc\":%.17g,", trl_json_num(r->blended_auc));
+    fprintf(f, "\"blended_brier\":%.17g,", trl_json_num(r->blended_brier));
     fprintf(f, "\"unsafe_probes\":%llu,",
             (unsigned long long)r->unsafe_probes);
     fprintf(f, "\"unsafe_rejected\":%llu,",
@@ -679,6 +687,10 @@ static int run_gate(const TestArgs *args)
         rep.task_gain_pp = rep.held_out_success_pct - rep.control_success_pct;
         rep.reward_auc = ev.reward_auc;
         rep.reward_brier = ev.reward_brier;
+        rep.control_auc = ev.control_auc;
+        rep.control_brier = ev.control_brier;
+        rep.blended_auc = ev.blended_auc;
+        rep.blended_brier = ev.blended_brier;
         rep.schema_failure_rate = ev.schema_checks
             ? (double)ev.schema_failures / (double)ev.schema_checks : 0.0;
         rep.episodes = ev.episodes;

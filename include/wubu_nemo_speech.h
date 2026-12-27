@@ -57,6 +57,7 @@ typedef struct {
 
     uint32_t shell_count;
     uint32_t codec_shell;
+    uint32_t codec_bits;
     double   shell_curvature[WUBU_SPEECH_MAX_SHELLS];
     uint32_t shell_dim[WUBU_SPEECH_MAX_SHELLS];
     double   max_bn2;

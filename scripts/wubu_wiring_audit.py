@@ -29,13 +29,9 @@ import sys
 SCHEMA = "wubu.wiring_audit/1"
 
 DEFAULT_GATE_ONLY_MODULES = (
-    "src/wubu_kv_recall.c",
     "src/wubu_aether_sync.c",
     "src/wubu_fastgemm.c",
-    "src/wubu_wizard_distill.c",
     "src/wubu_os_agent.c",
-    "src/wubu_os_tool_rl.c",
-    "src/wubu_nemo_speech.c",
 )
 
 
@@ -152,7 +148,20 @@ def _audit_cli_flags(main_src: str):
         seg = parse_loop[m.end():next_start]
         if idx + 1 < len(matches) and matches[idx + 1].start() < next_start:
             seg = parse_loop[m.end():next_start]
-        assigned = re.findall(r"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*", seg)
+        # Handle both plain locals (`x = ...`) and struct/member targets
+        # (`opts.field = ...`, `opts.donors[opts.n++] = ...`).  Scan every
+        # assignment: take the identifiers between the previous statement
+        # boundary and the `=` sign so subscripts/casts do not hide the target.
+        assigned: list[str] = []
+        for eq in re.finditer(r"(?<![=!<>])=(?!=)", seg):
+            prefix = seg[:eq.start()]
+            stmt_start = max(prefix.rfind(";"), prefix.rfind("{"),
+                             prefix.rfind("}")) + 1
+            lhs = prefix[stmt_start:]
+            ids = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", lhs)
+            for ident in ids:
+                if ident not in ("if", "else", "for", "while", "return"):
+                    assigned.append(ident)
         has_return = "return" in seg
         flags[flag] = assigned + (["<return>"] if has_return else [])
 

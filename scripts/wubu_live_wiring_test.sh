@@ -219,6 +219,26 @@ else
   die "distilled checkpoint failed to evaluate"
 fi
 
+# 4. Verifiable tool-use RL (Gate AI) and hyperbolic speech codec (Gate AQ).
+TOOL_LOG="$WORK/tool_rl.log"
+if "$BIN" --os-tool-rl --os-tool-rl-steps 20 --os-tool-rl-tasks 16 \
+     --os-tool-rl-episodes 32 >"$TOOL_LOG" 2>&1 && \
+   grep -q '\[WuBu OS-TOOL-RL\].*finite=1 ok=1' "$TOOL_LOG"; then
+  pass "os-tool-rl live CLI path ($(grep -o 'success=[0-9.]*%' "$TOOL_LOG" | head -1))"
+else
+  cat "$TOOL_LOG" >&2
+  die "os-tool-rl CLI failed"
+fi
+
+SPEECH_LOG="$WORK/speech.log"
+if "$BIN" --speech --speech-frames 32 >"$SPEECH_LOG" 2>&1 && \
+   grep -q '\[WuBu SPEECH\].*ok=1' "$SPEECH_LOG"; then
+  pass "speech codec live CLI path ($(grep -o 'snr_db=[0-9.]*' "$SPEECH_LOG" | head -1))"
+else
+  cat "$SPEECH_LOG" >&2
+  die "speech CLI failed"
+fi
+
 if [ "${WUBU_LIVE_SAN:-0}" = "1" ]; then
   echo "--- sanitized CLI pass ---"
   SAN_BIN="$ROOT_DIR/wubu_fast_san"

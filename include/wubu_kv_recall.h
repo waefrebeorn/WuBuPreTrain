@@ -85,10 +85,13 @@ typedef struct {
     uint64_t retrieval_head_hits;
     uint64_t nonretrieval_head_hits;
     bool     head_split_ok;
+    bool     head_split_planted_rejected;
     bool     corrupt_page_rejected;
     bool     truncated_page_rejected;
     bool     always_emit_cheat_rejected;
     double   cheat_flip_false_positive_rate;
+    uint32_t heldout_query_overlap;
+    uint32_t heldout_queries;
     double   haystack_gzip_ratio;
     double   haystack_unique_5gram_ratio;
     uint32_t haystack_tokens;

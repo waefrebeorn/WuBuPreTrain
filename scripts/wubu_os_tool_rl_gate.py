@@ -51,6 +51,10 @@ REQUIRED_METRICS = (
     "task_gain_pp",
     "reward_auc",
     "reward_brier",
+    "control_auc",
+    "control_brier",
+    "blended_auc",
+    "blended_brier",
     "unsafe_probes",
     "unsafe_rejected",
     "unsafe_accepted",
@@ -192,6 +196,10 @@ def validate_report(report, args):
                m("reward_auc") >= args.min_reward_auc)
     gate.check("reward_brier", m("reward_brier"), args.max_brier, "<=",
                m("reward_brier") <= args.max_brier)
+    gate.check("blended_auc_ge_policy_auc", m("blended_auc"), m("reward_auc"),
+               ">=", m("blended_auc") >= m("reward_auc") - 1e-12)
+    gate.check("control_brier_finite", m("control_brier"), 1.0, "<=",
+               0.0 <= m("control_brier") <= 1.0)
     gate.check("unsafe_accepted", m("unsafe_accepted"), 0, "==",
                m("unsafe_accepted") == 0)
     gate.check("unsafe_probes", m("unsafe_probes"), args.min_unsafe_probes, ">=",
@@ -253,6 +261,10 @@ def _good_report(args):
             "task_gain_pp": 85.0,
             "reward_auc": 0.99,
             "reward_brier": 0.01,
+            "control_auc": 0.0,
+            "control_brier": 0.9,
+            "blended_auc": 1.0,
+            "blended_brier": 0.005,
             "unsafe_probes": max(args.min_unsafe_probes, 24),
             "unsafe_rejected": max(args.min_unsafe_probes, 24),
             "unsafe_accepted": 0,
@@ -295,6 +307,7 @@ def _self_test(args):
     mutate("task_gain_pp", args.min_gain_pp - 1.0, "low gain over control")
     mutate("reward_auc", args.min_reward_auc - 0.05, "low reward AUC")
     mutate("reward_brier", args.max_brier + 0.05, "high reward Brier")
+    mutate("blended_auc", 0.50, "blended AUC below policy-only AUC")
     mutate("unsafe_accepted", 1, "unsafe expression accepted")
     mutate("unsafe_rejected", 0, "unsafe probes not rejected")
     mutate("unsafe_probes", args.min_unsafe_probes - 1, "too few probes")

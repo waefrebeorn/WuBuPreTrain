@@ -56,7 +56,7 @@ CONSTRAINT_CHANCE_ALPHA = 0.05
 # 8-vs-8 two-choice accuracy pairs have a huge sampling error; a chance-level
 # model can show a 50pp static-vs-procedural gap by luck alone.  Use a larger
 # balanced sample so the generalisation gap gate measures a real difference.
-ARITHMETIC_GAP_ITEMS = 32
+ARITHMETIC_GAP_ITEMS = 64
 
 TAUTOLOGY_ASSERT_PATTERNS = (
     re.compile(r"\bassert\s*\(\s*(?:1|0\s*==\s*0|1\s*==\s*1|true|TRUE)\s*\)"),
@@ -1026,6 +1026,10 @@ STATIC_ARITHMETIC_PAIRS = (
     (17, 12), (26, 7), (31, 14), (22, 19), (29, 9), (15, 15), (37, 6), (21, 17),
     (13, 23), (34, 8), (28, 11), (19, 14), (26, 16), (39, 7), (24, 21), (32, 12),
     (18, 13), (36, 9), (25, 17), (42, 7), (23, 19), (27, 13), (31, 16), (29, 14),
+    (20, 9), (28, 7), (33, 11), (17, 15), (41, 8), (22, 13), (30, 12), (38, 9),
+    (24, 9), (19, 16), (26, 11), (34, 13), (21, 19), (29, 12), (36, 7), (18, 14),
+    (27, 9), (25, 13), (32, 15), (23, 11), (40, 9), (19, 17), (28, 13), (35, 11),
+    (22, 7), (31, 12), (26, 19), (37, 8), (20, 14), (29, 16), (33, 9), (24, 17),
 )
 
 
