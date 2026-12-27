@@ -2422,6 +2422,11 @@ gate_AG() {
     gate_fail AG "Gate AG: KV recall test binary build failed" E_BUILD
     return
   fi
+  if ! python3 tests/test_longctx_live.py >"$log.live" 2>&1; then
+    tail -n 20 "$log.live" >&2
+    gate_fail AG "Gate AG: long-context live runner fixtures failed" E_KV_RECALL
+    return
+  fi
   python3 scripts/wubu_kv_recall_gate.py \
     --binary ./test_kv_recall \
     --json-out "$out" \
