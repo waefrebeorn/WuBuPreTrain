@@ -115,6 +115,7 @@ MANIFEST = {
         "wubu_os_fd_table.h",
         "wubu_os_mediate.h",
         "wubu_os_schedule_restore.h",
+        "wubu_os_task_stop.h",
         "wubu_os_tool_rl.h",
         "wubu_os_versioned_memory.h",
         "wubu_os_trusted_clock.h",
