@@ -102,6 +102,7 @@ MANIFEST = {
         "wubu_opt.h",
         "wubu_os.h",
         "wubu_os_agent.h",
+        "wubu_os_driver_desc.h",
         "wubu_os_fs_journal.h",
         "wubu_os_resume.h",
         "wubu_os_shell.h",
