@@ -54,6 +54,7 @@ The strict regression harness (`STRICT_TIMELESS=1 ./scripts/wubu_regression_eval
 - **`wubuos` Persistent Agentic Filesystem KV-Cache & Tool Use (`Gate AD`)** — [`docs/WUBUOS.md`](docs/WUBUOS.md), [`docs/WUBUOS_AGENT.md`](docs/WUBUOS_AGENT.md): filesystem-backed KV paging and multi-turn agentic tool loop (`src/wubu_os_agent.c`, `wubuos`).
 - **Mother Seed, Scaling, and Standards** — [`docs/DORY2_MOTHER_SEED.md`](docs/DORY2_MOTHER_SEED.md) (NVIDIA Dory2.0 4B CPU shard distillation), [`docs/PHYSICS_BOUNDED_SCALING.md`](docs/PHYSICS_BOUNDED_SCALING.md) (bidirectional live atomic growth & shrinking), [`docs/QWEN_AND_FRONTIER_STANDARDS.md`](docs/QWEN_AND_FRONTIER_STANDARDS.md), [`docs/WUBU_GPU_FULL_SEND.md`](docs/WUBU_GPU_FULL_SEND.md).
 - **Phase 7 Kevin Bacon + Lily Pad Roadmap** — [`research/PHASE7_KEVIN_BACON_LILY_PAD.md`](research/PHASE7_KEVIN_BACON_LILY_PAD.md): 5 active/queued lanes (`AF` skill curriculum, `AG` paged-KV evicted-needle recall, `AH` fastpath kernel fusion, `AI` `wubuos` tool RL, `AJ` wizard teacher distillation).
+- **Phase 8 NVIDIA-NeMo → `~ WuBu ~` Non-Euclidean C11 SLERM Wave** — [`docs/NEMO_WUBU_SLERM_BLUEPRINT.md`](docs/NEMO_WUBU_SLERM_BLUEPRINT.md): ground-up C11 non-Euclidean reimplementation of all 29 active NVIDIA-NeMo blueprints across 5 lanes (`AM` Riemannian Muon/SOAP + Automodel, `AN` Hyperbolic ProRL Gym + Auto-Experimenter, `AO` Hyperbolic Curator/DataDesigner/PGM-SDG/Anonymizer/UserSim, `AP` Geodesic Guardrails/Switchyard/Lens/Evaluator, `AQ` Hyperbolic Speech & Full-Duplex Voice-Agent Ball).
 
 ### Honest Audit Caveats (Tracked for Anti-LARP Hardening)
 We do not paper over weak or unwired gates. Independent red-team audits currently flag:
@@ -99,6 +100,7 @@ Full methodology and tables in [`BENCHMARKS.md`](BENCHMARKS.md).
 | [`docs/WUBU_GPU_FULL_SEND.md`](docs/WUBU_GPU_FULL_SEND.md) | GPU training backend and AetherHub free-pool launch plan |
 | [`docs/HF_PARQUET_MEGA_2000.md`](docs/HF_PARQUET_MEGA_2000.md) | Zero-download Hugging Face Parquet dataset catalog |
 | [`research/PHASE7_KEVIN_BACON_LILY_PAD.md`](research/PHASE7_KEVIN_BACON_LILY_PAD.md) | Phase 7 Kevin Bacon + Lily Pad swarm roadmap |
+| [`docs/NEMO_WUBU_SLERM_BLUEPRINT.md`](docs/NEMO_WUBU_SLERM_BLUEPRINT.md) | Complete 29-repo NVIDIA-NeMo → `~ WuBu ~` non-Euclidean C11 SLERM blueprint (Phase 8 Gates `AM`–`AQ`) |
 
 ---
 

@@ -31,3 +31,8 @@ phase7_l2 | feat/phase7-l2-paged-kv-recall | /workspace/WuBuPreTrain-phase7-l2 |
 phase7_l3 | feat/phase7-l3-fastpath-kernel-fusion | /workspace/WuBuPreTrain-phase7-l3 | research/swarm_wave_prompts/phase7_lane_3_fastpath_kernel_fusion.md
 phase7_l4 | feat/phase7-l4-wubuos-tool-rl | /workspace/WuBuPreTrain-phase7-l4 | research/swarm_wave_prompts/phase7_lane_4_wubuos_tool_rl.md
 phase7_l5 | feat/phase7-l5-wizard-teacher-distill | /workspace/WuBuPreTrain-phase7-l5 | research/swarm_wave_prompts/phase7_lane_5_wizard_teacher_distill.md
+phase8_l1 | feat/phase8-l1-nemo-riemann-opt | /workspace/WuBuPreTrain-phase8-l1 | research/swarm_wave_prompts/phase8_lane_1_nemo_riemann_opt_automodel.md
+phase8_l2 | feat/phase8-l2-nemo-rl-gym | /workspace/WuBuPreTrain-phase8-l2 | research/swarm_wave_prompts/phase8_lane_2_nemo_rl_gym_pro_agent.md
+phase8_l3 | feat/phase8-l3-nemo-curator-sdg | /workspace/WuBuPreTrain-phase8-l3 | research/swarm_wave_prompts/phase8_lane_3_nemo_curator_sdg_privacy.md
+phase8_l4 | feat/phase8-l4-nemo-guard-eval | /workspace/WuBuPreTrain-phase8-l4 | research/swarm_wave_prompts/phase8_lane_4_nemo_guardrails_switchyard_eval.md
+phase8_l5 | feat/phase8-l5-nemo-speech-voice | /workspace/WuBuPreTrain-phase8-l5 | research/swarm_wave_prompts/phase8_lane_5_nemo_speech_voice_ball.md
