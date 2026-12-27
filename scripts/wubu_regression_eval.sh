@@ -134,6 +134,12 @@ CONFIG_SPEC = {
     "gate_ad_max_amplification": {"default": 1.1,  "type": "float", "min": 0.0,   "max": 1000.0},
     "gate_ad_bn2_max":         {"default": 0.80,   "type": "float", "min": 0.000001, "max": 0.999999},
     "gate_ad_seed":            {"default": 42,     "type": "int",   "min": 0,     "max": 2147483647},
+    "gate_am_steps":           {"default": 24,     "type": "int",   "min": 1,     "max": 10000},
+    "gate_am_seed":            {"default": 4242,   "type": "int",   "min": 0,     "max": 2147483647},
+    "gate_am_fd_tol":          {"default": 1e-6,   "type": "float", "min": 0.0,   "max": 1.0},
+    "gate_am_ortho_tol":       {"default": 1e-3,   "type": "float", "min": 0.0,   "max": 1.0},
+    "gate_am_bn2_max":         {"default": 0.85,   "type": "float", "min": 0.000001, "max": 0.999999},
+    "gate_am_min_bpc_drop":    {"default": 0.05,   "type": "float", "min": 0.0,   "max": 100.0},
     "min_test_suites":         {"default": 13,     "type": "int",   "min": 1,     "max": 1000},
     "min_sniff_checks":        {"default": 18,     "type": "int",   "min": 0,     "max": 10000},
     "min_board_checks":        {"default": 5,      "type": "int",   "min": 0,     "max": 10000},
@@ -577,6 +583,12 @@ def cmd_bootstrap(argv):
         "CFG_GATE_AD_MAX_AMPLIFICATION": values["gate_ad_max_amplification"],
         "CFG_GATE_AD_BN2_MAX": values["gate_ad_bn2_max"],
         "CFG_GATE_AD_SEED": values["gate_ad_seed"],
+        "CFG_GATE_AM_STEPS": values["gate_am_steps"],
+        "CFG_GATE_AM_SEED": values["gate_am_seed"],
+        "CFG_GATE_AM_FD_TOL": values["gate_am_fd_tol"],
+        "CFG_GATE_AM_ORTHO_TOL": values["gate_am_ortho_tol"],
+        "CFG_GATE_AM_BN2_MAX": values["gate_am_bn2_max"],
+        "CFG_GATE_AM_MIN_BPC_DROP": values["gate_am_min_bpc_drop"],
         "CFG_MIN_TEST_SUITES": values["min_test_suites"],
         "CFG_MIN_SNIFF_CHECKS": values["min_sniff_checks"],
         "CFG_MIN_BOARD_CHECKS": values["min_board_checks"],
@@ -1157,6 +1169,9 @@ def cmd_self_test(argv):
                  "gate_ad_needle_tokens": 4096, "gate_ad_min_turns": 20,
                  "gate_ad_max_amplification": 2.0, "gate_ad_bn2_max": 0.5,
                  "gate_ad_seed": 7,
+                 "gate_am_steps": 8, "gate_am_seed": 7,
+                 "gate_am_fd_tol": 0.5, "gate_am_ortho_tol": 0.5,
+                 "gate_am_bn2_max": 0.5, "gate_am_min_bpc_drop": 0.1,
                  "min_test_suites": 2, "min_sniff_checks": 1, "min_board_checks": 1,
                  "min_docket_charges": 1, "lexicon_real_min": 0.7, "lexicon_gib_max": 0.6,
                  "lexicon_min_words": 100,
@@ -1824,6 +1839,63 @@ PYAD
   else
     tail -n 40 "$log" >&2
     gate_fail AD "Gate AD: wubuos agentic filesystem KV-cache gate failed" E_WUBUOS_AGENT
+  fi
+}
+
+gate_AM() {
+  exec 8>"$TEST_GATE_LOCK"
+  flock 8
+  gate_begin AM local
+  local log="${GATE_TMP}/nemo_opt.log"
+  local out="${GATE_TMP}/nemo_opt.out"
+  reset_test_scratch
+  make -j"$NPROC" test_nemo_opt >"$log" 2>&1
+  local build_rc=$?
+  if [ "$build_rc" -ne 0 ]; then
+    tail -n 20 "$log" >&2
+    gate_fail AM "Gate AM: nemo_opt test binary build failed" E_BUILD
+    return
+  fi
+  ./test_nemo_opt --steps "$CFG_GATE_AM_STEPS" --seed "$CFG_GATE_AM_SEED" >"$out" 2>>"$log"
+  local rc=$?
+  if [ "$rc" -eq 0 ] && python3 - "$out" "$CFG_GATE_AM_FD_TOL" "$CFG_GATE_AM_ORTHO_TOL" \
+       "$CFG_GATE_AM_BN2_MAX" "$CFG_GATE_AM_MIN_BPC_DROP" <<'PYAM'
+import json, math, sys
+txt = open(sys.argv[1], errors="ignore").read()
+marker = "NEMO_OPT_GATE_JSON "
+payload = None
+for line in txt.splitlines():
+    idx = line.find(marker)
+    if idx >= 0:
+        payload = line[idx + len(marker):].strip()
+        break
+assert payload is not None, "missing NEMO_OPT_GATE_JSON"
+doc = json.loads(payload)
+assert doc.get("schema") == "wubu.nemo_opt_gate/1"
+fd_tol = float(sys.argv[2])
+ortho_tol = float(sys.argv[3])
+bn2_max = float(sys.argv[4])
+min_drop = float(sys.argv[5])
+for key in ("fd_rel_err", "ortho_residual", "muon_init_bpc", "muon_final_bpc",
+            "adam_init_bpc", "adam_final_bpc", "max_bn2", "state_roundtrip_err"):
+    assert math.isfinite(float(doc[key])), key
+assert float(doc["fd_rel_err"]) < fd_tol
+assert float(doc["ortho_residual"]) < ortho_tol
+assert float(doc["max_bn2"]) < bn2_max
+assert float(doc["muon_final_bpc"]) < float(doc["muon_init_bpc"]) - min_drop
+assert float(doc["adam_final_bpc"]) < float(doc["adam_init_bpc"])
+assert int(doc["planted_fixtures_rejected"]) == 1
+assert int(doc["manifest_deterministic"]) == 1
+assert int(doc["muon_skipped_steps"]) == 0
+assert float(doc["state_roundtrip_err"]) == 0.0
+assert int(doc["finite"]) == 1
+PYAM
+  then
+    gate_pass "Gate AM: Riemannian Muon/Newton-Schulz FD < ${CFG_GATE_AM_FD_TOL}, ortho < ${CFG_GATE_AM_ORTHO_TOL}, real-corpus BPC drop >= ${CFG_GATE_AM_MIN_BPC_DROP}, interior closure max_bn2 < ${CFG_GATE_AM_BN2_MAX}, planted failures rejected, Automodel+Run manifest deterministic, .wubu warm-start parity" AM
+  else
+    tail -n 30 "$out" >&2
+    tail -n 20 "$log" >&2
+    gate_fail AM "Gate AM: NeMo SLERM Riemannian Muon / Automodel gate failed" E_NEMO_OPT
   fi
 }
 
@@ -2774,11 +2846,11 @@ PYEOF
 declare -A GATE_DEPS=(
   [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [D16]="F2" [H]="" [M]=""
   [N]="D16" [N0]="" [O]="E" [P]="E F1" [Q]="E" [R]="E" [T]="N" [U]=""
-  [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O" [V]="O" [W]="E" [Y]="E" [Z]="E" [AA]="E" [AB]="E" [AD]="E"
+  [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O" [V]="O" [W]="E" [Y]="E" [Z]="E" [AA]="E" [AB]="E" [AD]="E" [AM]="E"
 )
 
-GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W Y Z AA AB AD)
-SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W Y Z AA AB AD)
+GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W Y Z AA AB AD AM)
+SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W Y Z AA AB AD AM)
 
 deps_done() {
   local id="$1" dep

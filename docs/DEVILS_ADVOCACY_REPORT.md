@@ -85,7 +85,7 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 - **Critic charge:** The scorecard reports accuracy but never measures peak RSS or the retained KV budget on which a fixed-cache claim depends.
 - **Evidence path:** `scripts/eval_scorecard.py`
 - **Defender rebuttal:** eval_scorecard now records peak_rss_mb (VmHWM / ru_maxrss), peak_child_rss_mb and retained_kv_bytes from the checkpoint's self-describing config alongside accuracy.
-- **Rebuttal numbers:** `{"memory_block_present": true, "model_checkpoint_present": true, "peak_rss_recorded": true, "retained_kv_budget_recorded": true, "scorecard_peak_rss_mentions": 4, "sniff_peak_rss_helper": true}`
+- **Rebuttal numbers:** `{"memory_block_present": true, "model_checkpoint_present": false, "peak_rss_recorded": true, "retained_kv_budget_recorded": true, "scorecard_peak_rss_mentions": 4, "sniff_peak_rss_helper": true}`
 - **Judge verdict:** `REBUTTED_WITH_PROOF`
 - **Recommended fix:** None; keep peak RSS and retained KV budget in the scorecard JSON.
 
@@ -121,7 +121,7 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 - **Critic charge:** The C/Python test suites could contain tautological or no-assertion tests that can never fail.
 - **Evidence path:** `tests/`
 - **Defender rebuttal:** The C suites use explicit CHECK macros against computed values and the Python suites use real assertions; the static auditor finds no planted-tautology pattern in the tree.
-- **Rebuttal numbers:** `{"by_rule": {}, "no_assertion_tests": 0, "scanned_files": 51, "tautological_assertions": 0}`
+- **Rebuttal numbers:** `{"by_rule": {}, "no_assertion_tests": 0, "scanned_files": 64, "tautological_assertions": 0}`
 - **Judge verdict:** `REBUTTED_WITH_PROOF`
 - **Recommended fix:** None; keep the honesty auditor in Gate S.
 
