@@ -75,6 +75,7 @@ MANIFEST = {
         "wubu_curriculum.h",
         "wubu_elastic_loop.h",
         "wubu_fastgemm.h",
+        "wubu_fastpath.h",
         "wubu_flex_infer.h",
         "wubu_flex_train.h",
         "wubu_hive.h",
@@ -106,7 +107,7 @@ MANIFEST = {
         "wubu_wizard_train.h",
     ],
     "regression_gates": [
-        "A1", "A2", "AA", "AB", "AC", "AD", "AE", "AG", "B", "C", "D", "D16", "E", "F1", "F2", "G", "H", "I", "J", "K",
+        "A1", "A2", "AA", "AB", "AC", "AD", "AE", "AG", "AH", "B", "C", "D", "D16", "E", "F1", "F2", "G", "H", "I", "J", "K",
         "L", "M", "N", "N0", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z",
     ],
     "safety_gates": [

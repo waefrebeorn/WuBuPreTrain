@@ -1,0 +1,98 @@
+# WuBu Hot-Path Fusion (Gate AH)
+
+`include/wubu_fastpath.h` / `src/wubu_fastpath.c` add a runtime-dispatched
+fused control-path layer on top of the existing kernels. It never
+re-implements quantization or a GEMM: BitBall dispatch calls the packed-weight
+kernel in `wubu_bitball.c` directly, and the RMSNorm/softmax math composes the
+same control operations used by the model hot path.
+
+## Dispatch
+
+Three paths are compiled target-attributed and selected at run time from the
+CPUID + XGETBV probe in `wubu_kernels.c`:
+
+| Path | Enum | Notes |
+| --- | --- | --- |
+| Scalar | `WUBU_FASTPATH_SCALAR` | Portable C11 reference (no-tree-vectorize baseline) |
+| AVX2 | `WUBU_FASTPATH_AVX2` | AVX2 + FMA |
+| AVX-512 | `WUBU_FASTPATH_AVX512` | AVX-512F + FMA |
+| Auto | `WUBU_FASTPATH_AUTO` | Resolves to the best supported path |
+
+`wubu_fastpath_detect_isa()` reports the runtime probe result and
+`wubu_fastpath_active_isa()` reports the path actually used. Forcing an ISA the
+running CPU cannot execute fails closed (`wubu_fastpath_set_forced_isa()`
+returns `-1` and the active ISA is unchanged); ops called with an unsupported
+`WuBuFastPathCfg.isa` return `-1` instead of silently falling back.
+
+## Fused control operations
+
+All tile sizes, clamp bounds, scale steps, block sizes and ISA choices live in
+`WuBuFastPathCfg` (`wubu_fastpath_cfg_default()` derives shape-aware defaults):
+
+- `wubu_fastpath_add_rmsnorm_scale_f32()` — residual-add + clamp + RMSNorm +
+  weight/scale multiply, returning `1/sqrt(mean+eps)` for backward reuse.
+- `wubu_fastpath_rmsnorm_scale_f32()` — the same norm without a residual add.
+- `wubu_fastpath_rmsnorm_bwd_f32()` — matching backward (`dx` + `dw`).
+- `wubu_fastpath_online_softmax_f32()` — blocked online softmax with a running
+  max and rescaling in a single reduction pass, then one normalize pass.
+  Exp/log are evaluated inline (double-precision polynomial range reduction)
+  so the fused hot path performs zero scalar libm exp/log calls.
+- `wubu_fastpath_bitball_gemv_f32()` / `wubu_fastpath_bitball_gemm_f32()` —
+  BitBall int4/int8 fused GEMM dispatch consuming `WuBuBitBallMatrix.packed`
+  directly (no fp32 weight expansion), with the activation width selected by
+  `cfg.act_bits`.
+
+## Model wiring
+
+`WuBuConfig.fastpath` selects the hot-path implementation in
+`src/wubu_model.c`:
+
+- `fastpath = 0`: exact prior scalar hot path (RMSNorm / softmax keep their
+  existing baseline implementations; behaviour is unchanged).
+- `fastpath = 1`: fused runtime dispatch (`WUBU_FASTPATH_AUTO` -> detected ISA);
+  if a fused op rejects its configuration the model falls back to the scalar
+  baseline for that call.
+
+All RMSNorm forward/backward call sites and the CE/softmax hot path consult
+`m->cfg.fastpath` in both modes; the default is `0` so existing checkpoints and
+tests keep their original behavior.
+
+## Gate AH measurement
+
+`tests/test_fastpath.c --gate-bench` emits one JSON document and
+`scripts/wubu_fastpath_gate.py` enforces every numeric threshold:
+
+- scalar-vs-fused parity `<= gate_ah_parity_max_rel` (default `1e-6`) across
+  `>= gate_ah_min_shapes` shapes (default `8`) including odd tails, 0 NaN/Inf;
+- RMSNorm fused speedup `>= gate_ah_min_rmsnorm_speedup` (default `2.0`) and
+  softmax speedup `>= gate_ah_min_softmax_speedup` (default `1.5`) against the
+  scalar baseline measured in the same run;
+- full-model throughput `>= gate_ah_min_toks` (default `12000` tok/s) and
+  `>= gate_ah_min_toks_speedup` (default `1.3`) times the scalar baseline,
+  with held-out BPC delta `<= gate_ah_max_bpc_delta` (default `0.005`);
+- hot-path scalar exp/log calls `== 0` via the runtime counter probe;
+- forced-unsupported ISA rejected;
+- 1-vs-N worker throughput scaling `>= gate_ah_min_worker_scaling`
+  (default `1.5`) with per-core drop `<= gate_ah_max_contention_drop`
+  (default `0.35`).
+
+Every timing uses `CLOCK_PROCESS_CPUTIME_ID`, and the worker scaling test
+launches `N` concurrent processes (each timing itself with process CPU time)
+just like Gate W, so host contention shows up as a per-core drop instead of
+faking a speedup. Any missing or non-finite metric fails the gate closed.
+
+Run the gate directly with `make eval-fastpath`, or as part of the regression
+suite (`STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh`).
+
+## Measured result (single box, AVX-512F+FMA)
+
+Latest local run of `scripts/wubu_fastpath_gate.py` (CPU-only, this build
+box's ISA, not yet red-team audited):
+
+- active ISA: `avx512f_fma`; scalar-vs-fused parity `1.41e-7` across 14 shapes
+- RMSNorm speedup `10.9x`, online softmax speedup `8.5x`, 0 scalar exp/log calls
+- full-model `162,821 tok/s` vs `102,409 tok/s` scalar (`1.59x`), BPC delta
+  `3.3e-9`
+- 4-worker aggregate scaling `3.99x`, per-core drop `0.19%`
+
+Numbers are hardware-specific and will differ on other ISAs.
