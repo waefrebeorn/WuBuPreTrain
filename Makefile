@@ -99,6 +99,7 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_flex_infer.c \
         src/wubu_ball_moe.c \
         src/wubu_bitball.c \
+        src/wubu_fastgemm.c \
         src/wubu_physics_scale.c \
         src/wubu_wizard_shard.c \
         src/wubu_elastic_loop.c \
@@ -121,7 +122,7 @@ TEST_EXTRA_SRCS := src/wubu_ball_moe.c \
                    src/wubu_riemann_opt.c
 
 TEST_SUITES := ball_moe ball_ssm ball_ttc bitball byte_patch curriculum dory_mother_seed \
-               flex_infer flex_train hive_mesh kernels kvfs_pager math_plato_distill mla_canvas \
+               fastgemm flex_infer flex_train hive_mesh kernels kvfs_pager math_plato_distill mla_canvas \
                mtp_spec omni_bridge omni_reason omni_systems omni_unify omni_world physics_scale \
                plato_absorb riemann_opt rlvr_kvfs_tool standards_gate wubu_gpu_backend wubu_os \
                wubu_pretrain
@@ -162,7 +163,7 @@ SERIAL_BATCH   := $(filter $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(T
         san san-all san-strict ubsan tsan eval-regress sniff eval-wubuos demo bench data corpus clean \
         check-headers gate gate-config gate-report gate-manifest gate-replay gate-oracle \
         gate-fuzz gate-artifacts artifact-budget bench-scale scaling-gate make-parallel-runner \
-        eval-live-standards eval-kernel-scaling
+        eval-live-standards eval-kernel-scaling eval-fastgemm
 
 all: wubu_pretrain wubu wubuos $(CORE_TEST_BINS)
 	@set -e; for f in wubu_pretrain wubu wubuos $(CORE_TEST_BINS); do \
@@ -175,6 +176,16 @@ obj/std/%.o: %.c
 
 obj/std/src/wubu_bitball.o: CFLAGS := $(FASTFLG)
 obj/std/tests/test_bitball.o: CFLAGS := $(FASTFLG)
+# Gate AB fastgemm needs the SIMD paths compiled in every variant so parity is
+# exercised under the standard, sanitizer, and UBSan test builds.
+FASTSANFLG   := $(COMMON) -O1 -g -march=native -fsanitize=address,undefined -fno-omit-frame-pointer $(DEPFLG)
+FASTUBSANFLG := $(COMMON) -O1 -g -march=native -fsanitize=undefined -fno-omit-frame-pointer -D__SANITIZE_UNDEFINED__=1 $(DEPFLG)
+obj/std/src/wubu_fastgemm.o: CFLAGS := $(FASTFLG)
+obj/std/tests/test_fastgemm.o: CFLAGS := $(FASTFLG)
+obj/san/src/wubu_fastgemm.o: SANFLG := $(FASTSANFLG)
+obj/san/tests/test_fastgemm.o: SANFLG := $(FASTSANFLG)
+obj/ubsan/src/wubu_fastgemm.o: UBSANFLG := $(FASTUBSANFLG)
+obj/ubsan/tests/test_fastgemm.o: UBSANFLG := $(FASTUBSANFLG)
 # -O3 + -march=native trips a benign may-be-uninitialized false positive in
 # the mesh self-test; keep the mesh unit at -O2+native under -Werror.
 obj/fast/src/wubu_hive_mesh.o: FASTFLG := $(COMMON) -O2 -march=native $(DEPFLG)
@@ -259,6 +270,14 @@ eval-kernel-scaling: test_kernels
 	@mkdir -p $(WUBU_GATE_DIR)
 	python3 scripts/wubu_kernel_scaling_gate.py --binary ./test_kernels \
 	  --json-out $(WUBU_GATE_DIR)/kernel_scaling_gate.json
+
+# Gate AB: hardware-aware fused BitBall GEMM + Flash-Hyperbolic attention.
+# Thresholds live in the gate script and in the regression runner's gate_ab_*
+# config keys; explicit invocation, never part of the default test/san path.
+eval-fastgemm: test_fastgemm
+	@mkdir -p $(WUBU_GATE_DIR)
+	python3 scripts/wubu_fastgemm_gate.py --binary ./test_fastgemm \
+	  --json-out $(WUBU_GATE_DIR)/fastgemm_gate.json
 
 # Keep test artifacts between runs so incremental/cached modes are meaningful.
 .SECONDARY: $(TEST_OBJS) $(TEST_SAN_OBJS) $(TEST_UBSAN_OBJS) $(TEST_TSAN_OBJS) \
