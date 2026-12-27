@@ -35,6 +35,7 @@ DEFAULT_GATE_ONLY_MODULES = (
     "src/wubu_wizard_distill.c",
     "src/wubu_os_agent.c",
     "src/wubu_os_tool_rl.c",
+    "src/wubu_os_restricted_view.c",
     "src/wubu_nemo_speech.c",
 )
 
