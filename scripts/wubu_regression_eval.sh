@@ -269,6 +269,12 @@ CONFIG_SPEC = {
     "gate_al_bitball_max_bpc_delta": {"default": 2.0, "type": "float", "min": 0.0, "max": 100.0},
     "gate_al_baseline_tokens": {"default": 8,      "type": "int",   "min": 1,     "max": 1024},
     "gate_al_baseline_workers": {"default": 2,     "type": "int",   "min": 1,     "max": 64},
+    "gate_at_train_tasks":     {"default": 2,      "type": "int",   "min": 1,     "max": 64},
+    "gate_at_heldout_tasks":   {"default": 2,      "type": "int",   "min": 1,     "max": 64},
+    "gate_at_steps":           {"default": 6,      "type": "int",   "min": 1,     "max": 1000},
+    "gate_at_seed":            {"default": 42,     "type": "int",   "min": 0,     "max": 2147483647},
+    "gate_at_max_bn2":         {"default": 1.0,    "type": "float", "min": 0.000001, "max": 10.0},
+    "gate_at_max_kl":          {"default": 1.0,    "type": "float", "min": 0.000001, "max": 1000.0},
     "min_test_suites":         {"default": 13,     "type": "int",   "min": 1,     "max": 1000},
     "min_sniff_checks":        {"default": 18,     "type": "int",   "min": 0,     "max": 10000},
     "min_board_checks":        {"default": 5,      "type": "int",   "min": 0,     "max": 10000},
@@ -881,6 +887,12 @@ def cmd_bootstrap(argv):
         "CFG_GATE_AL_BITBALL_MAX_BPC_DELTA": values["gate_al_bitball_max_bpc_delta"],
         "CFG_GATE_AL_BASELINE_TOKENS": values["gate_al_baseline_tokens"],
         "CFG_GATE_AL_BASELINE_WORKERS": values["gate_al_baseline_workers"],
+        "CFG_GATE_AT_TRAIN_TASKS": values["gate_at_train_tasks"],
+        "CFG_GATE_AT_HELDOUT_TASKS": values["gate_at_heldout_tasks"],
+        "CFG_GATE_AT_STEPS": values["gate_at_steps"],
+        "CFG_GATE_AT_SEED": values["gate_at_seed"],
+        "CFG_GATE_AT_MAX_BN2": values["gate_at_max_bn2"],
+        "CFG_GATE_AT_MAX_KL": values["gate_at_max_kl"],
         "CFG_MIN_TEST_SUITES": values["min_test_suites"],
         "CFG_MIN_SNIFF_CHECKS": values["min_sniff_checks"],
         "CFG_MIN_BOARD_CHECKS": values["min_board_checks"],
@@ -1614,6 +1626,9 @@ def cmd_self_test(argv):
                  "gate_ap_min_author_gaps": 2,
                  "gate_ap_train_steps": 2,
                  "gate_ap_seed": 7,
+                 "gate_as_train_tasks": 2, "gate_as_heldout_tasks": 2,
+                 "gate_as_steps": 4, "gate_as_seed": 7,
+                 "gate_as_max_bn2": 0.8, "gate_as_max_kl": 0.9,
                  "artifact_budget_mb": 10.0,
                  "history_max_records": 5, "seed": 7, "fuzz_lengths": 10,
                  "fuzz_seed": 9, "offline": "online"}
@@ -2885,6 +2900,73 @@ PYAN
   else
     tail -n 60 "$log" "$cli_eval" "$cli_exp" "$cli_hard" >&2 2>/dev/null || true
     gate_fail AN "Gate AN: hyperbolic ProRL gym / auto-experimenter / hardener gate failed" E_NEMO_GYM
+  fi
+}
+
+gate_AT() {
+  exec 8>"$TEST_GATE_LOCK"
+  flock 8
+  gate_begin AT local
+  local log="${GATE_TMP}/live_rl.log"
+  local out="${GATE_TMP}/live_rl_gate.json"
+  local eval_out="${GATE_TMP}/live_rl_eval.log"
+  reset_test_scratch
+  make -j"$NPROC" test_live_rl >"$log" 2>&1
+  local build_rc=$?
+  if [ "$build_rc" -ne 0 ]; then
+    tail -n 20 "$log" >&2
+    gate_fail AT "Gate AT: live RL test binary build failed" E_BUILD
+    return
+  fi
+  python3 scripts/wubu_live_rl_gate.py \
+    --binary ./test_live_rl \
+    --json-out "$out" \
+    --train-tasks "$CFG_GATE_AT_TRAIN_TASKS" \
+    --heldout-tasks "$CFG_GATE_AT_HELDOUT_TASKS" \
+    --steps "$CFG_GATE_AT_STEPS" \
+    --seed "$CFG_GATE_AT_SEED" \
+    --max-bn2 "$CFG_GATE_AT_MAX_BN2" \
+    --max-kl "$CFG_GATE_AT_MAX_KL" \
+    >>"$log" 2>&1
+  local rc=$?
+
+  make -j"$NPROC" wubu >>"$log" 2>&1
+  local cli_rc=0
+  ./wubu --rl-eval --scale tiny \
+    --rl-heldout "$CFG_GATE_AT_HELDOUT_TASKS" \
+    --rl-operand-max 6 --rl-max-digits 1 \
+    --rl-seed "$CFG_GATE_AT_SEED" --rl-holdout-seed "$CFG_GATE_AT_SEED" \
+    >"$eval_out" 2>>"$log" || cli_rc=1
+
+  if [ "$rc" -eq 0 ] && [ "$cli_rc" -eq 0 ] && [ -s "$out" ] && \
+     python3 - "$out" "$eval_out" <<'PYAS'
+import json, math, sys
+doc = json.load(open(sys.argv[1]))
+assert doc.get("schema") == "wubu.live_rl_gate_result/1"
+assert doc.get("passed") is True
+m = doc["metrics"]
+c = doc["config"]
+for key in ("max_bn2", "mean_kl", "heldout_overall_before",
+            "heldout_overall_after"):
+    assert math.isfinite(float(m[key])), key
+assert 1 <= int(m["steps"]) <= int(c["steps"])
+assert int(m["rollouts"]) >= 1
+assert float(m["max_bn2"]) <= float(c["max_bn2"])
+assert float(m["mean_kl"]) <= float(c["max_kl"])
+assert int(m["params_changed"]) >= 1
+assert m["finite"] is True
+for key in ("suite_disjoint", "verifier_exact", "verifier_reject",
+            "os_kernel", "heldout_eval", "live_train", "rollback_guard",
+            "instability_rollback"):
+    assert doc["fixtures"].get(key) is True, key
+txt = open(sys.argv[2]).read()
+assert "[WuBu LIVE-RL-EVAL]" in txt
+PYAS
+  then
+    gate_pass "Gate AT: live verifiable RL frontier OK (disjoint math/code/OS held-out suites, exact verifiers, OS syscall kernel, ${CFG_GATE_AT_STEPS} live steps <= ${CFG_GATE_AT_MAX_BN2} bn2 / <= ${CFG_GATE_AT_MAX_KL} KL, rollback on regression, wubu --rl-eval end-to-end)" AT
+  else
+    tail -n 60 "$log" "$eval_out" >&2 2>/dev/null || true
+    gate_fail AT "Gate AT: live verifiable RL frontier gate failed" E_LIVE_RL
   fi
 }
 
@@ -4397,11 +4479,11 @@ declare -A GATE_DEPS=(
   [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [D16]="F2" [H]="" [M]=""
   [N]="D16" [N0]="" [O]="E" [P]="E F1" [Q]="E" [R]="E F1 F2" [T]="N" [U]=""
   [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O" [V]="O" [W]="E" [X]="E" [Y]="E" [Z]="E" [AA]="E" [AB]="E" [AC]="E" [AD]="E" [AG]="E" [AH]="E"
-  [AE]="" [AF]="E" [AI]="E" [AJ]="E" [AM]="E" [AN]="" [AO]="" [AP]="E" [AQ]="E" [AR]="E"
+  [AE]="" [AF]="E" [AI]="E" [AJ]="E" [AM]="E" [AN]="" [AO]="" [AP]="E" [AQ]="E" [AR]="E" [AS]="" [AT]=""
 )
 
-GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS)
-SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS)
+GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT)
+SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT)
 
 deps_done() {
   local id="$1" dep

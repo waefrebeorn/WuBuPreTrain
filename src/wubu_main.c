@@ -4,6 +4,7 @@
 #include "wubu_kvfs.h"
 #include "wubu_rlvr.h"
 #include "wubu_hyper_rl.h"
+#include "wubu_live_rl.h"
 #include "wubu_flex_infer.h"
 #include "wubu_bitball.h"
 #include "wubu_ball_moe.h"
@@ -2733,6 +2734,12 @@ static void print_usage(const char *prog)
            "             [--grpo-steps N] [--grpo-lr F] [--grpo-tasks P] [--grpo-epochs E] [--save <out.wubu>]\n", prog);
     printf("  HyperRL:%s [--load <ckpt.wubu>] --hyper-rl [--hyper-rl-steps N] [--hyper-rl-group G]\n"
            "             [--hyper-rl-lr F] [--hyper-rl-heldout N] [--save <out.wubu>]\n", prog);
+    printf("  LiveRL: %s [--load <ckpt.wubu>] --rl-train | --rl-eval [--save <out.wubu>]\n"
+           "             [--rl-steps N] [--rl-group-size G] [--rl-epochs E] [--rl-tasks P] [--rl-heldout H]\n"
+           "             [--rl-lr F] [--rl-beta B] [--rl-clip-eps F] [--rl-dense-weight F]\n"
+           "             [--rl-max-bn2 F] [--rl-max-kl F] [--rl-max-drop-pp F] [--rl-eval-every N]\n"
+           "             [--rl-operand-max M] [--rl-max-digits D] [--rl-domain-mask K]\n"
+           "             [--rl-seed S] [--rl-holdout-seed S] [--rl-report <out.json>]\n", prog);
     printf("  KVFS:   %s --kv-fs-dir <dir> [--kv-fs-tokens N] [--kv-fs-needles N] [--kv-fs-topk K]\n"
            "             [--kvfs-page-tokens N] [--kvfs-ram-pages N]\n", prog);
     printf("  Fastpath: %s --eval <ckpt.wubu> --val <text> --fastpath|--no-fastpath\n"
@@ -4206,9 +4213,6 @@ int main(int argc, char **argv)
     double   os_tool_rl_bn2   = 0.0;
 
     bool     speech           = false;
-    uint64_t speech_seed      = 0ull;
-    uint32_t speech_frames    = 0u;
-    double   speech_snr_min   = 0.0;
 
     int    has_attn_window     = 0;
     int    has_attn_c_init     = 0;
@@ -4348,6 +4352,27 @@ int main(int argc, char **argv)
     uint32_t hyper_rl_group  = 4u;
     double   hyper_rl_lr     = 0.01;
     uint32_t hyper_rl_heldout = 0u;
+    bool     rl_train        = false;
+    bool     rl_eval_only    = false;
+    uint32_t rl_steps        = 0u;
+    uint32_t rl_group_size   = 0u;
+    uint32_t rl_epochs       = 0u;
+    uint32_t rl_tasks        = 0u;
+    uint32_t rl_heldout      = 0u;
+    uint32_t rl_eval_every   = 0u;
+    uint32_t rl_operand_max  = 0u;
+    uint32_t rl_max_digits   = 0u;
+    uint32_t rl_domain_mask  = 0u;
+    uint64_t rl_seed         = 0u;
+    uint64_t rl_holdout_seed = 0u;
+    double   rl_lr           = 0.0;
+    double   rl_beta         = -1.0;
+    double   rl_clip_eps     = -1.0;
+    double   rl_dense_weight = -1.0;
+    double   rl_max_bn2      = 0.0;
+    double   rl_max_kl       = -1.0;
+    double   rl_max_drop     = -1.0;
+    const char *rl_report    = NULL;
     const char *kv_fs_dir    = NULL;
     uint32_t kv_fs_tokens    = 4096u;
     uint32_t kv_fs_needles   = 3u;
@@ -5296,6 +5321,54 @@ int main(int argc, char **argv)
             int v = atoi(argv[++i]);
             if (v > 0) hyper_rl_heldout = (uint32_t)v;
         }
+        else if (strcmp(argv[i], "--rl-train") == 0)                    rl_train     = true;
+        else if (strcmp(argv[i], "--rl-eval") == 0)                     rl_eval_only = true;
+        else if (strcmp(argv[i], "--rl-steps") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v > 0) rl_steps = (uint32_t)v;
+        }
+        else if (strcmp(argv[i], "--rl-group-size") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v > 0) rl_group_size = (uint32_t)v;
+        }
+        else if (strcmp(argv[i], "--rl-epochs") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v > 0) rl_epochs = (uint32_t)v;
+        }
+        else if (strcmp(argv[i], "--rl-tasks") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v > 0) rl_tasks = (uint32_t)v;
+        }
+        else if (strcmp(argv[i], "--rl-heldout") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v > 0) rl_heldout = (uint32_t)v;
+        }
+        else if (strcmp(argv[i], "--rl-eval-every") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v > 0) rl_eval_every = (uint32_t)v;
+        }
+        else if (strcmp(argv[i], "--rl-operand-max") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v > 0) rl_operand_max = (uint32_t)v;
+        }
+        else if (strcmp(argv[i], "--rl-max-digits") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v > 0) rl_max_digits = (uint32_t)v;
+        }
+        else if (strcmp(argv[i], "--rl-domain-mask") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v > 0) rl_domain_mask = (uint32_t)v;
+        }
+        else if (strcmp(argv[i], "--rl-seed") == 0 && i + 1 < argc)      rl_seed         = strtoull(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--rl-holdout-seed") == 0 && i + 1 < argc) rl_holdout_seed = strtoull(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--rl-lr") == 0 && i + 1 < argc)         rl_lr           = atof(argv[++i]);
+        else if (strcmp(argv[i], "--rl-beta") == 0 && i + 1 < argc)       rl_beta         = atof(argv[++i]);
+        else if (strcmp(argv[i], "--rl-clip-eps") == 0 && i + 1 < argc)   rl_clip_eps     = atof(argv[++i]);
+        else if (strcmp(argv[i], "--rl-dense-weight") == 0 && i + 1 < argc) rl_dense_weight = atof(argv[++i]);
+        else if (strcmp(argv[i], "--rl-max-bn2") == 0 && i + 1 < argc)    rl_max_bn2      = atof(argv[++i]);
+        else if (strcmp(argv[i], "--rl-max-kl") == 0 && i + 1 < argc)     rl_max_kl       = atof(argv[++i]);
+        else if (strcmp(argv[i], "--rl-max-drop-pp") == 0 && i + 1 < argc) rl_max_drop    = atof(argv[++i]);
+        else if (strcmp(argv[i], "--rl-report") == 0 && i + 1 < argc)     rl_report       = argv[++i];
         else if (strcmp(argv[i], "--kv-fs-dir") == 0 && i + 1 < argc)    kv_fs_dir    = argv[++i];
         else if (strcmp(argv[i], "--kv-fs-tokens") == 0 && i + 1 < argc) {
             int v = atoi(argv[++i]);
@@ -6981,6 +7054,98 @@ int main(int argc, char **argv)
                                                 save_path, save_explicit, save_opt);
         wubu_free(&hm);
         return hrc;
+    }
+    if (rl_train || rl_eval_only) {
+        WuBuModel m;
+        memset(&m, 0, sizeof(m));
+        if (load_path) {
+            if (load_model_with_attn(&m, load_path, &ao) != 0) {
+                fprintf(stderr, "ERROR: cannot load checkpoint %s for --rl-train\n", load_path);
+                return 1;
+            }
+        } else {
+            WuBuConfig mcfg = wubu_preset(scale);
+            if (wubu_init(&m, &mcfg, seed) != 0) {
+                fprintf(stderr, "ERROR: model init failed for --rl-train\n");
+                return 1;
+            }
+        }
+
+        WuBuLiveRlCfg rcfg;
+        wubu_live_rl_default_cfg(&rcfg);
+        if (rl_steps > 0u) rcfg.steps = rl_steps;
+        if (rl_group_size > 0u) rcfg.group_size = rl_group_size;
+        if (rl_epochs > 0u) rcfg.ppo_epochs = rl_epochs;
+        if (rl_tasks > 0u) rcfg.suite.train_per_domain = rl_tasks;
+        if (rl_heldout > 0u) rcfg.suite.heldout_per_domain = rl_heldout;
+        if (rl_eval_every > 0u) rcfg.eval_every = rl_eval_every;
+        if (rl_operand_max > 0u) rcfg.suite.operand_max = rl_operand_max;
+        if (rl_max_digits > 0u) rcfg.suite.max_digits = rl_max_digits;
+        if (rl_domain_mask > 0u) rcfg.domain_mask = rl_domain_mask;
+        if (rl_seed > 0u) rcfg.seed = rl_seed;
+        if (rl_seed > 0u) rcfg.suite.train_seed = rl_seed ^ 0x9E3779B97F4A7C15ull;
+        if (rl_holdout_seed > 0u) rcfg.suite.heldout_seed = rl_holdout_seed;
+        if (rl_lr > 0.0) rcfg.lr = rl_lr;
+        if (rl_beta >= 0.0) rcfg.beta = rl_beta;
+        if (rl_clip_eps >= 0.0) rcfg.clip_eps = rl_clip_eps;
+        if (rl_dense_weight >= 0.0) rcfg.dense_weight = rl_dense_weight;
+        if (rl_max_bn2 > 0.0) rcfg.max_bn2 = rl_max_bn2;
+        if (rl_max_kl >= 0.0) rcfg.max_kl = rl_max_kl;
+        if (rl_max_drop >= 0.0) rcfg.max_drop_pp = rl_max_drop;
+
+        WuBuLiveRlStats rst;
+        memset(&rst, 0, sizeof(rst));
+        int rc = 0;
+        if (rl_train) {
+            rc = wubu_live_rl_train(&m, &rcfg, &rst);
+            if (rc != WUBU_LIVE_RL_OK) {
+                fprintf(stderr, "ERROR: live RL training failed (rc=%d)\n", rc);
+            } else {
+                printf("[WuBu LIVE-RL] steps=%u tasks=%u rollouts=%u rollbacks=%u "
+                       "heldout %.4f->%.4f (math %.4f->%.4f code %.4f->%.4f os %.4f->%.4f) "
+                       "loss=%.4f kl=%.4f max_kl=%.4f max_bn2=%.4f changed=%llu finite=%d\n",
+                       rst.steps_done, rst.tasks_used, rst.rollouts, rst.rollbacks,
+                       rst.heldout_overall_before, rst.heldout_overall_after,
+                       rst.heldout_before[0], rst.heldout_after[0],
+                       rst.heldout_before[1], rst.heldout_after[1],
+                       rst.heldout_before[2], rst.heldout_after[2],
+                       rst.mean_loss, rst.mean_kl, rst.max_kl, rst.max_bn2,
+                       (unsigned long long)rst.params_changed, rst.finite);
+            }
+        } else {
+            WuBuLiveRlSuite suite;
+            memset(&suite, 0, sizeof(suite));
+            if (wubu_live_rl_suite_build(&rcfg.suite, &suite) != WUBU_LIVE_RL_OK) {
+                fprintf(stderr, "ERROR: cannot build held-out RL suite\n");
+                wubu_free(&m);
+                return 1;
+            }
+            WuBuLiveRlEval ev;
+            rc = wubu_live_rl_evaluate(&m, suite.held, suite.n_held, &ev);
+            if (rc == WUBU_LIVE_RL_OK) {
+                printf("[WuBu LIVE-RL-EVAL] tasks=%zu exact=%zu overall=%.4f "
+                       "math=%.4f code=%.4f os=%.4f finite=%d\n",
+                       ev.n_tasks, ev.n_exact, ev.overall_accuracy,
+                       ev.accuracy[WUBU_LIVE_RL_DOMAIN_MATH],
+                       ev.accuracy[WUBU_LIVE_RL_DOMAIN_CODE],
+                       ev.accuracy[WUBU_LIVE_RL_DOMAIN_OS], ev.finite);
+            }
+            wubu_live_rl_suite_free(&suite);
+        }
+        if (rl_report && rl_train && rc == WUBU_LIVE_RL_OK) {
+            if (wubu_live_rl_write_report(rl_report, &rcfg, &rst) == 0)
+                printf("  wrote RL report: %s\n", rl_report);
+            else
+                fprintf(stderr, "ERROR: cannot write RL report %s\n", rl_report);
+        }
+        if (rl_train && rc == WUBU_LIVE_RL_OK && save_explicit) {
+            if (wubu_live_rl_save_checkpoint(&m, save_path, save_opt) == 0)
+                printf("  saved checkpoint: %s\n", save_path);
+            else
+                fprintf(stderr, "ERROR: cannot save checkpoint %s\n", save_path);
+        }
+        wubu_free(&m);
+        return rc == WUBU_LIVE_RL_OK ? 0 : 1;
     }
 
     if (rlvr_grpo && !train_path && !stream_stdin && !eval_path && !load_path) {

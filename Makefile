@@ -106,6 +106,7 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_kvfs_pager.c \
         src/wubu_kv_recall.c \
         src/wubu_rlvr.c \
+        src/wubu_live_rl.c \
         src/wubu_hyper_rl.c \
         src/wubu_nemo_gym.c \
         src/wubu_aether_sync.c \
@@ -151,7 +152,7 @@ TEST_EXTRA_SRCS := src/wubu_ball_moe.c \
                    src/wubu_nemo_guard_eval.c
 
 TEST_SUITES := aether_sync anti_larp ball_moe ball_ssm ball_ttc bitball byte_patch curriculum dory_mother_seed \
-               fastgemm flex_infer flex_train hive_mesh hyper_rl kernels kv_recall kvfs_pager math_plato_distill mla_canvas \
+               fastgemm flex_infer flex_train hive_mesh hyper_rl kernels kv_recall kvfs_pager live_rl math_plato_distill mla_canvas \
                mtp_spec nemo_data nemo_guard_eval nemo_gym nemo_opt nemo_speech omni_bridge omni_reason omni_systems omni_unify omni_world physics_scale physics_bidir_live \
                plato_absorb riemann_opt rlvr_kvfs_tool standards_gate wizard_distill wizard_train wubu_gpu_backend \
                wubu_os wubu_os_agent wubu_os_tool_rl wubu_pretrain fastpath plumber_e2e
@@ -195,7 +196,7 @@ SERIAL_BATCH   := $(filter $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(T
         showcase showcase-quick \
         check-headers gate gate-config gate-report gate-manifest gate-replay gate-oracle \
         gate-fuzz gate-artifacts artifact-budget bench-scale scaling-gate make-parallel-runner \
-        eval-live-standards eval-kernel-scaling eval-hyper-rl eval-kv-recall eval-fastgemm eval-fastpath \
+        eval-live-standards eval-kernel-scaling eval-hyper-rl eval-live-rl eval-kv-recall eval-fastgemm eval-fastpath \
         eval-wubuos-agent eval-aether-sync eval-wubuos-tool-rl eval-teacher-pool eval-anti-larp
 
 all: wubu_pretrain wubu wubuos wubu_wizard_train $(CORE_TEST_BINS)
@@ -356,6 +357,13 @@ eval-anti-larp: test_anti_larp wubu_fast
 	  --baseline-tokens $(WUBU_AL_BASELINE_TOKENS) \
 	  --baseline-workers $(WUBU_AL_BASELINE_WORKERS) \
 	  --json-out $(WUBU_GATE_DIR)/anti_larp_gate.json
+
+# Gate AT: live verifiable RL post-training (math/code/OS-shell) + rollback.
+# Thresholds live in the gate script and in the regression runner's gate_at_* keys.
+eval-live-rl: test_live_rl
+	@mkdir -p $(WUBU_GATE_DIR)
+	python3 scripts/wubu_live_rl_gate.py --binary ./test_live_rl \
+	  --json-out $(WUBU_GATE_DIR)/live_rl_gate.json
 
 # Gate AB: hardware-aware fused BitBall GEMM + Flash-Hyperbolic attention.
 # Thresholds live in the gate script and in the regression runner's gate_ab_*
