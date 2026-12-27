@@ -6,6 +6,7 @@
  */
 #include "wubu_nemo_gym.h"
 #include "wubu_os.h"
+#include "wubu_os_fs_journal.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -21,6 +22,7 @@ static void print_usage(FILE *f)
         "  wubuos --gym-eval [gym options]\n"
         "  wubuos --auto-experiment [gym options]\n"
         "  wubuos --gym-harden [gym options]\n"
+        "  wubuos --fs-journal [--fs-op OP] [fs-journal options]\n"
         "\n"
         "Options:\n"
         "  --queue-depth N            bounded scheduler queue (power of two)\n"
@@ -77,6 +79,17 @@ static void print_usage(FILE *f)
         "  --gym-tool-timeout-ms N    tool timeout threshold in ms\n"
         "  --gym-harden-episodes N    hardener episodes per perturbation\n"
         "  --gym-seed N               train seed (held-out seed is derived)\n"
+        "  --fs-journal               enable the agent-native filesystem journal\n"
+        "  --fs-op OP                 stage-write | stage-delete | read | snapshot |\n"
+        "                             undo | commit | abort | status | contract\n"
+        "  --fs-root PATH             workspace root for the journal\n"
+        "  --fs-journal-dir PATH      durable journal directory\n"
+        "  --fs-path PATH             workspace-relative path for the operation\n"
+        "  --fs-content STR           bytes to stage for stage-write\n"
+        "  --fs-snapshot N            snapshot id for undo\n"
+        "  --fs-allow PATH            exact allow rule, or prefix if PATH ends in '/'\n"
+        "  --fs-secret-pattern PAT    override secret-path patterns (repeatable)\n"
+        "  --fs-fault-after N         simulate a crash after N commit applies\n"
         "  --help                     show this help\n");
 }
 
@@ -174,6 +187,212 @@ static void json_escape(FILE *f, const char *s)
     }
 }
 
+#define FS_CLI_MAX_RULES 16
+#define FS_CLI_MAX_SECRETS 16
+
+typedef struct {
+    bool enabled;
+    const char *op;
+    const char *root;
+    const char *journal_dir;
+    const char *path;
+    const char *content;
+    uint64_t snapshot_id;
+    uint32_t fault_after;
+    const char *allow[FS_CLI_MAX_RULES];
+    uint32_t allow_count;
+    const char *secret[FS_CLI_MAX_SECRETS];
+    uint32_t secret_count;
+} WuBuOSFsCli;
+
+static void fs_print_stats(FILE *f, const WuBuOSFsJournal *j)
+{
+    WuBuOSFsStats st;
+    wubu_os_fs_journal_stats(j, &st);
+    fprintf(f, "{\"staged_writes\":%llu,\"staged_deletes\":%llu,"
+               "\"commits\":%llu,\"aborts\":%llu,\"undos\":%llu,"
+               "\"snapshots\":%llu,\"denied_accesses\":%llu,"
+               "\"denied_escapes\":%llu,\"redacted_entries\":%llu,"
+               "\"recovered_crashes\":%llu,\"commit_rollbacks\":%llu}",
+            (unsigned long long)st.staged_writes,
+            (unsigned long long)st.staged_deletes,
+            (unsigned long long)st.commits,
+            (unsigned long long)st.aborts,
+            (unsigned long long)st.undos,
+            (unsigned long long)st.snapshots,
+            (unsigned long long)st.denied_accesses,
+            (unsigned long long)st.denied_escapes,
+            (unsigned long long)st.redacted_entries,
+            (unsigned long long)st.recovered_crashes,
+            (unsigned long long)st.commit_rollbacks);
+}
+
+static void fs_print_op(const char *op, int rc, const WuBuOSFsJournal *j)
+{
+    printf("{\"op\":\"%s\",\"ok\":%s,\"rc\":%d,\"stats\":",
+           op, rc == WUBU_OS_FS_OK ? "true" : "false", rc);
+    fs_print_stats(stdout, j);
+    printf("}\n");
+}
+
+static int run_fs_journal_mode(const WuBuOSFsCli *fs)
+{
+    const char *op = fs->op ? fs->op : "contract";
+    if (strcmp(op, "contract") == 0) {
+        WuBuOSFsContractReport rep;
+        int rc = wubu_os_fs_journal_run_contract(fs->root, &rep);
+        double pct = rep.contract_cases_total > 0u
+            ? 100.0 * (double)rep.contract_cases_passed / (double)rep.contract_cases_total
+            : 0.0;
+        printf("{\"schema\":\"wubu.os_fs_journal_contract/1\",\"ok\":%s,"
+               "\"denied_escape_count\":%llu,"
+               "\"undo_mismatch_count\":%llu,"
+               "\"partial_commit_count\":%llu,"
+               "\"secret_redaction_failures\":%llu,"
+               "\"contract_cases_passed\":%llu,"
+               "\"contract_cases_total\":%llu,"
+               "\"contract_cases_pct\":%.1f}\n",
+               (rc == WUBU_OS_FS_OK && rep.all_passed) ? "true" : "false",
+               (unsigned long long)rep.denied_escape_count,
+               (unsigned long long)rep.undo_mismatch_count,
+               (unsigned long long)rep.partial_commit_count,
+               (unsigned long long)rep.secret_redaction_failures,
+               (unsigned long long)rep.contract_cases_passed,
+               (unsigned long long)rep.contract_cases_total, pct);
+        return (rc == WUBU_OS_FS_OK && rep.all_passed) ? 0 : 1;
+    }
+
+    if (!fs->root) {
+        fprintf(stderr, "wubuos: --fs-root is required for --fs-op %s\n", op);
+        return 2;
+    }
+    WuBuOSFsConfig cfg;
+    wubu_os_fs_journal_default_config(&cfg);
+    snprintf(cfg.workspace_root, sizeof(cfg.workspace_root), "%s", fs->root);
+    if (fs->journal_dir) {
+        snprintf(cfg.journal_dir, sizeof(cfg.journal_dir), "%s", fs->journal_dir);
+    } else if (snprintf(cfg.journal_dir, sizeof(cfg.journal_dir),
+                        "%s/.wubuos_journal", fs->root) >= (int)sizeof(cfg.journal_dir)) {
+        fprintf(stderr, "wubuos: journal path too long\n");
+        return 2;
+    }
+    if (fs->secret_count > 0u) {
+        cfg.secret_pattern_count = 0u;
+        for (uint32_t i = 0u;
+             i < fs->secret_count && i < WUBU_OS_FS_MAX_SECRET_PATTERNS; i++) {
+            snprintf(cfg.secret_patterns[cfg.secret_pattern_count],
+                     WUBU_OS_FS_SECRET_MAX, "%s", fs->secret[i]);
+            cfg.secret_pattern_count++;
+        }
+    }
+
+    WuBuOSFsJournal j;
+    int rc = wubu_os_fs_journal_init(&j, &cfg);
+    if (rc != WUBU_OS_FS_OK) {
+        fprintf(stderr, "wubuos: fs journal init failed rc=%d\n", rc);
+        return 3;
+    }
+    for (uint32_t i = 0u; i < fs->allow_count; i++) {
+        const char *pat = fs->allow[i];
+        size_t len = strlen(pat);
+        bool prefix = len > 0u && pat[len - 1u] == '/';
+        char rule_path[WUBU_OS_FS_PATH_MAX];
+        if (len >= sizeof(rule_path)) {
+            rc = WUBU_OS_FS_EBOUND;
+            break;
+        }
+        memcpy(rule_path, pat, len + 1u);
+        if (prefix) rule_path[len - 1u] = '\0';
+        rc = wubu_os_fs_journal_add_rule(&j, rule_path, prefix,
+                                         WUBU_OS_FS_ACCESS_ALL_BITS,
+                                         WUBU_OS_FS_PERM_ALLOW);
+        if (rc != WUBU_OS_FS_OK) break;
+    }
+    if (rc != WUBU_OS_FS_OK) {
+        fprintf(stderr, "wubuos: fs journal rule error rc=%d\n", rc);
+        wubu_os_fs_journal_destroy(&j);
+        return 1;
+    }
+
+    int out_rc = WUBU_OS_FS_EINVAL;
+    if (strcmp(op, "stage-write") == 0) {
+        if (!fs->path || !fs->content) {
+            fprintf(stderr, "wubuos: --fs-path and --fs-content required\n");
+            wubu_os_fs_journal_destroy(&j);
+            return 2;
+        }
+        out_rc = wubu_os_fs_journal_stage_write(&j, fs->path, fs->content,
+                                                strlen(fs->content));
+        fs_print_op(op, out_rc, &j);
+    } else if (strcmp(op, "stage-delete") == 0) {
+        if (!fs->path) {
+            fprintf(stderr, "wubuos: --fs-path required\n");
+            wubu_os_fs_journal_destroy(&j);
+            return 2;
+        }
+        out_rc = wubu_os_fs_journal_stage_delete(&j, fs->path);
+        fs_print_op(op, out_rc, &j);
+    } else if (strcmp(op, "read") == 0) {
+        if (!fs->path) {
+            fprintf(stderr, "wubuos: --fs-path required\n");
+            wubu_os_fs_journal_destroy(&j);
+            return 2;
+        }
+        size_t cap = cfg.max_value_bytes;
+        unsigned char *buf = malloc(cap > 0u ? cap : 1u);
+        if (!buf) {
+            wubu_os_fs_journal_destroy(&j);
+            return 3;
+        }
+        size_t len = 0u;
+        out_rc = wubu_os_fs_journal_view_read(&j, fs->path, buf, cap, &len);
+        bool secret = wubu_os_fs_journal_path_is_secret(&j, fs->path);
+        printf("{\"op\":\"read\",\"ok\":%s,\"rc\":%d,\"bytes\":%zu,\"content\":",
+               out_rc == WUBU_OS_FS_OK ? "true" : "false", out_rc, len);
+        if (out_rc != WUBU_OS_FS_OK) {
+            printf("null");
+        } else if (secret) {
+            printf("\"<redacted>\"");
+        } else {
+            putchar('"');
+            json_escape(stdout, (const char *)buf);
+            putchar('"');
+        }
+        printf(",\"stats\":");
+        fs_print_stats(stdout, &j);
+        printf("}\n");
+        free(buf);
+    } else if (strcmp(op, "snapshot") == 0) {
+        uint64_t id = 0u;
+        const char *label = fs->content ? fs->content : "cli";
+        out_rc = wubu_os_fs_journal_snapshot(&j, label, &id);
+        printf("{\"op\":\"snapshot\",\"ok\":%s,\"rc\":%d,\"snapshot_id\":%llu,"
+               "\"stats\":",
+               out_rc == WUBU_OS_FS_OK ? "true" : "false", out_rc,
+               (unsigned long long)id);
+        fs_print_stats(stdout, &j);
+        printf("}\n");
+    } else if (strcmp(op, "undo") == 0) {
+        out_rc = wubu_os_fs_journal_undo(&j, fs->snapshot_id);
+        fs_print_op(op, out_rc, &j);
+    } else if (strcmp(op, "commit") == 0) {
+        out_rc = wubu_os_fs_journal_commit_ex(&j, fs->fault_after);
+        fs_print_op(op, out_rc, &j);
+    } else if (strcmp(op, "abort") == 0) {
+        out_rc = wubu_os_fs_journal_abort(&j);
+        fs_print_op(op, out_rc, &j);
+    } else if (strcmp(op, "status") == 0) {
+        out_rc = wubu_os_fs_journal_status_json(stdout, &j);
+    } else {
+        fprintf(stderr, "wubuos: unknown --fs-op '%s'\n", op);
+        wubu_os_fs_journal_destroy(&j);
+        return 2;
+    }
+
+    wubu_os_fs_journal_destroy(&j);
+    return out_rc == WUBU_OS_FS_OK ? 0 : 1;
+}
+
 enum {
     GYM_MODE_NONE = 0,
     GYM_MODE_EVAL = 1,
@@ -196,7 +415,8 @@ static void gym_scale_nesting(WuBuNemoGymConfig *gcfg)
 static int parse_cli(int argc, char **argv, WuBuOSConfig *cfg,
                      WuBuNemoGymConfig *gcfg, int *gym_mode,
                      bool *run_smoke, const char **tool_eval,
-                     uint64_t *syscalls, bool *json_out)
+                     uint64_t *syscalls, bool *json_out,
+                     WuBuOSFsCli *fs)
 {
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -324,6 +544,33 @@ static int parse_cli(int argc, char **argv, WuBuOSConfig *cfg,
             gcfg->train_seed = seed;
             gcfg->heldout_seed = seed + 1u;
             gcfg->harden_seed = seed ^ 0x5DEECE66Dull;
+        } else if (strcmp(a, "--fs-journal") == 0) {
+            fs->enabled = true;
+        } else if (strcmp(a, "--fs-op") == 0) {
+            if (i + 1 >= argc) return -1;
+            fs->op = argv[++i];
+        } else if (strcmp(a, "--fs-root") == 0) {
+            if (i + 1 >= argc) return -1;
+            fs->root = argv[++i];
+        } else if (strcmp(a, "--fs-journal-dir") == 0) {
+            if (i + 1 >= argc) return -1;
+            fs->journal_dir = argv[++i];
+        } else if (strcmp(a, "--fs-path") == 0) {
+            if (i + 1 >= argc) return -1;
+            fs->path = argv[++i];
+        } else if (strcmp(a, "--fs-content") == 0) {
+            if (i + 1 >= argc) return -1;
+            fs->content = argv[++i];
+        } else if (strcmp(a, "--fs-snapshot") == 0) {
+            if (i + 1 >= argc || parse_u64(argv[++i], &fs->snapshot_id) != 0) return -1;
+        } else if (strcmp(a, "--fs-fault-after") == 0) {
+            if (i + 1 >= argc || parse_u32(argv[++i], &fs->fault_after) != 0) return -1;
+        } else if (strcmp(a, "--fs-allow") == 0) {
+            if (i + 1 >= argc || fs->allow_count >= FS_CLI_MAX_RULES) return -1;
+            fs->allow[fs->allow_count++] = argv[++i];
+        } else if (strcmp(a, "--fs-secret-pattern") == 0) {
+            if (i + 1 >= argc || fs->secret_count >= FS_CLI_MAX_SECRETS) return -1;
+            fs->secret[fs->secret_count++] = argv[++i];
         } else {
             fprintf(stderr, "wubuos: unknown option '%s'\n", a);
             return -1;
@@ -411,11 +658,17 @@ int main(int argc, char **argv)
     bool json_out = false;
     const char *tool_eval = NULL;
     uint64_t syscalls = 0u;
+    WuBuOSFsCli fs_cli;
+    memset(&fs_cli, 0, sizeof(fs_cli));
 
     if (parse_cli(argc, argv, &cfg, &gcfg, &gym_mode, &run_smoke, &tool_eval,
-                  &syscalls, &json_out) != 0) {
+                  &syscalls, &json_out, &fs_cli) != 0) {
         print_usage(stderr);
         return 2;
+    }
+
+    if (fs_cli.enabled) {
+        return run_fs_journal_mode(&fs_cli);
     }
 
     if (gym_mode != GYM_MODE_NONE) {
