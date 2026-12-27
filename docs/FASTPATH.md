@@ -96,3 +96,15 @@ box's ISA, not yet red-team audited):
 - 4-worker aggregate scaling `3.99x`, per-core drop `0.19%`
 
 Numbers are hardware-specific and will differ on other ISAs.
+
+## Honest caveats
+
+- The speedups are CPU-only and measured on this box's ISA (AVX-512F+FMA);
+  other ISAs will report different numbers (or take the scalar path).
+- It is wired into `src/wubu_model.c` behind `WuBuConfig.fastpath` (default
+  `0`, so existing checkpoints stay on the exact scalar path); there is no CLI
+  switch yet and no trained-checkpoint end-to-end evaluation beyond the
+  full-model timing fixture in `test_fastpath`.
+- Gate AH has not yet received an independent red-team audit.
+- BitBall dispatch reuses the existing `wubu_bitball.c` packed kernels; the
+  gate's model throughput measures the fused control path, not a new GEMM.

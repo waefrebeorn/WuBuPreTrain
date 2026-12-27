@@ -95,8 +95,8 @@ Full methodology and tables in [`BENCHMARKS.md`](BENCHMARKS.md).
   - `bpc_delta = -0.0642` (held-out `1.0508` paged vs `1.1150` resident), `max_bn2 = 0.0311`, `nan_inf = 0`
   - Caveats: synthetic fixtures only (not a trained checkpoint), CPU-only, and not yet red-team audited.
 - **Gate AI — `wubuos` Verifiable Tool-Use RL (synthetic seeded tool tasks, CPU-only, not yet red-team audited)**:
-  - Held-out multi-turn success **`98.0%`** vs `51.0%` uniform control (**+47.0 pp**) after GRPO; checklist AUC **`1.000`**, Brier **`0.000`**
-  - `unsafe_accepted = 0` (all probes rejected), `malformed = 0`, `journal_mismatches = 0`, `determinism_diffs = 0`, `max_bn2 = 0.118`
+  - Held-out multi-turn success **`98.0%`** vs `5.0%` uniform control (**+93.0 pp**) after 300 GRPO steps on 40 held-out tasks; checklist AUC **`1.000`**, Brier **`0.003`**
+  - `unsafe_accepted = 0` (24/24 probes rejected), `malformed = 0`, `journal_mismatches = 0`, `determinism_diffs = 0`, `max_bn2 = 0.002` (2,880 episodes)
   - Caveats: internal planner policy on seeded synthetic tasks (not a live `wubu_fast` checkpoint); not wired into `wubu_main.c`/`wubuos` yet.
 - **Verification**: Strict portable C11 (`-std=c11 -O2 -Wall -Wextra -Werror`) + ASan/UBSan (`make san`: 0 leaks, 0 UB) + **38/38** regression gates in `STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh`.
 
