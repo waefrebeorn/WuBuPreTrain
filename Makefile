@@ -372,6 +372,20 @@ eval-wubuos-tool-rl: test_wubu_os_tool_rl
 	python3 scripts/wubu_os_tool_rl_gate.py --binary ./test_wubu_os_tool_rl \
 	  --json-out $(WUBU_GATE_DIR)/wubuos_tool_rl_gate.json
 
+# Gate AF: verifiable skill-generalization curriculum (D10/D11/D12).
+# Thresholds live in the gate script and in the regression runner's gate_af_* keys.
+.PHONY: eval-skill-curriculum
+eval-skill-curriculum: wubu_fast wubuos_fast gate-config
+	@mkdir -p $(WUBU_GATE_DIR)
+	$(PYTHON) tests/test_skill_curriculum.py
+	$(PYTHON) scripts/wubu_skill_curriculum.py --bin ./wubu_fast \
+	  --wubuos-bin ./wubuos_fast \
+	  --work-dir $(WUBU_GATE_DIR)/skill_curriculum_work \
+	  --out $(WUBU_GATE_DIR)/skill_curriculum_report.json
+	$(PYTHON) scripts/wubu_skill_curriculum_gate.py \
+	  --report $(WUBU_GATE_DIR)/skill_curriculum_report.json \
+	  --out $(WUBU_GATE_DIR)/skill_curriculum_gate.json
+
 # Keep test artifacts between runs so incremental/cached modes are meaningful.
 .SECONDARY: $(TEST_OBJS) $(TEST_SAN_OBJS) $(TEST_UBSAN_OBJS) $(TEST_TSAN_OBJS) \
             $(TEST_BINS) $(TEST_SAN_BINS) $(TEST_UBSAN_BINS) $(TEST_TSAN_BINS)
