@@ -87,6 +87,7 @@ MANIFEST = {
         "wubu_omni_unify.h",
         "wubu_omni_world.h",
         "wubu_opt.h",
+        "wubu_os.h",
         "wubu_physics_scale.h",
         "wubu_plato_absorb.h",
         "wubu_plato_key.h",
@@ -100,7 +101,7 @@ MANIFEST = {
     ],
     "regression_gates": [
         "A1", "A2", "B", "C", "D", "D16", "E", "F1", "F2", "G", "H", "I", "J", "K",
-        "L", "M", "N", "N0", "O", "P", "Q", "R", "S", "T",
+        "L", "M", "N", "N0", "O", "P", "Q", "R", "S", "T", "Y",
     ],
     "safety_gates": [
         {"id": "S1", "kind": "script", "path": "scripts/check_all_headers.sh", "args": ["--json"], "env": {}},

@@ -90,6 +90,11 @@ CONFIG_SPEC = {
     "scaling_gate_steps":      {"default": 2,      "type": "int",   "min": 1,     "max": 1000},
     "scaling_gate_batch":      {"default": 4,      "type": "int",   "min": 1,     "max": 512},
     "scaling_gate_workers":    {"default": 4,      "type": "int",   "min": 1,     "max": 64},
+    "gate_y_min_syscalls":          {"default": 1024, "type": "int",   "min": 1,     "max": 1000000},
+    "gate_y_sched_overhead_max_us": {"default": 50.0, "type": "float", "min": 0.0,   "max": 1000000.0},
+    "gate_y_fairness_max_skew":     {"default": 0.05, "type": "float", "min": 0.0,   "max": 1.0},
+    "gate_y_kv_budget_kb":          {"default": 4096, "type": "int",   "min": 1,     "max": 1048576},
+    "gate_y_tool_reject_rate":      {"default": 1.0,  "type": "float", "min": 0.0,   "max": 1.0},
     "min_test_suites":         {"default": 13,     "type": "int",   "min": 1,     "max": 1000},
     "min_sniff_checks":        {"default": 18,     "type": "int",   "min": 0,     "max": 10000},
     "min_board_checks":        {"default": 5,      "type": "int",   "min": 0,     "max": 10000},
@@ -502,6 +507,11 @@ def cmd_bootstrap(argv):
         "CFG_SEED": values["seed"],
         "CFG_FUZZ_LENGTHS": values["fuzz_lengths"],
         "CFG_FUZZ_SEED": values["fuzz_seed"],
+        "CFG_GATE_Y_MIN_SYSCALLS": values["gate_y_min_syscalls"],
+        "CFG_GATE_Y_SCHED_OVERHEAD_MAX_US": values["gate_y_sched_overhead_max_us"],
+        "CFG_GATE_Y_FAIRNESS_MAX_SKEW": values["gate_y_fairness_max_skew"],
+        "CFG_GATE_Y_KV_BUDGET_KB": values["gate_y_kv_budget_kb"],
+        "CFG_GATE_Y_TOOL_REJECT_RATE": values["gate_y_tool_reject_rate"],
         "CFG_OFFLINE_MODE": values["offline"],
         "CFG_FINGERPRINT": fingerprint,
         "CFG_JSON_PATH": config_path,
@@ -1025,6 +1035,9 @@ def cmd_self_test(argv):
                  "smoke_steps": 3, "smoke_batch": 2, "smoke_workers": 1,
                  "scaling_gate_min_speedup": 1.5, "scaling_gate_steps": 2,
                  "scaling_gate_batch": 2, "scaling_gate_workers": 2,
+                 "gate_y_min_syscalls": 2048, "gate_y_sched_overhead_max_us": 25.0,
+                 "gate_y_fairness_max_skew": 0.10, "gate_y_kv_budget_kb": 1024,
+                 "gate_y_tool_reject_rate": 0.9,
                  "min_test_suites": 2, "min_sniff_checks": 1, "min_board_checks": 1,
                  "min_docket_charges": 1, "lexicon_real_min": 0.7, "lexicon_gib_max": 0.6,
                  "lexicon_min_words": 100,
@@ -1723,7 +1736,7 @@ gate_N() {
   local log="${gate_dir}/compile.log"
   mkdir -p "$moddir" "$gate_dir"
   local n_src
-  n_src="$(ls src/*.c | grep -vE '/(main|wubu_main)\.c$' | wc -l | tr -d ' ')"
+  n_src="$(ls src/*.c | grep -vE '/(main|wubu_main|wubu_os_main)\.c$' | wc -l | tr -d ' ')"
   local src_hash
   src_hash="$( { cat src/*.c include/*.h Makefile 2>/dev/null; gcc -dumpmachine 2>/dev/null; uname -m; } | sha256sum | cut -d' ' -f1 )"
   local cache_root="${WUBU_REG_CACHE_DIR:-${TMPDIR:-/tmp}/wubu_regression_cache}"
@@ -1740,7 +1753,7 @@ gate_N() {
     for src in src/*.c; do
       local base
       base="$(basename "$src" .c)"
-      case "$base" in main|wubu_main) continue ;; esac
+      case "$base" in main|wubu_main|wubu_os_main) continue ;; esac
       local opt_f="-O2"
       case "$src" in *bitball*) opt_f="-O3 -march=native" ;; esac
       if ! gcc -std=c11 $opt_f -Wall -Wextra -Werror -Iinclude -D_POSIX_C_SOURCE=200809L \
@@ -2249,6 +2262,32 @@ gate_U() {
   fi
 }
 
+gate_Y() {
+  gate_begin Y local
+  local build_log="${GATE_TMP}/wubuos_build.log"
+  local log="${GATE_TMP}/wubuos_smoke.log"
+  if (
+    flock 8
+    make -j"$NPROC" wubuos
+  ) 8>"$TEST_GATE_LOCK" >"$build_log" 2>&1; then
+    if WUBU_OS_BIN=./wubuos \
+       WUBU_OS_MIN_SYSCALLS="$CFG_GATE_Y_MIN_SYSCALLS" \
+       WUBU_OS_SCHED_OVERHEAD_MAX_US="$CFG_GATE_Y_SCHED_OVERHEAD_MAX_US" \
+       WUBU_OS_FAIRNESS_MAX_SKEW="$CFG_GATE_Y_FAIRNESS_MAX_SKEW" \
+       WUBU_OS_KV_BUDGET_KB="$CFG_GATE_Y_KV_BUDGET_KB" \
+       WUBU_OS_TOOL_REJECT_RATE="$CFG_GATE_Y_TOOL_REJECT_RATE" \
+       ./scripts/wubu_os_smoke.sh >"$log" 2>&1; then
+      gate_pass "Gate Y: wubuos scheduler/KVFS/tool smoke passed (>= ${CFG_GATE_Y_MIN_SYSCALLS} syscalls, <= ${CFG_GATE_Y_SCHED_OVERHEAD_MAX_US} us, skew <= ${CFG_GATE_Y_FAIRNESS_MAX_SKEW}, KV <= ${CFG_GATE_Y_KV_BUDGET_KB} KB, tool reject >= ${CFG_GATE_Y_TOOL_REJECT_RATE})"
+    else
+      cat "$log" >&2
+      gate_fail Y "Gate Y: wubuos smoke gate failed" E_WUBUOS
+    fi
+  else
+    tail -n 20 "$build_log" >&2
+    gate_fail Y "Gate Y: wubuos build failed" E_BUILD
+  fi
+}
+
 # ---- Scheduler ---------------------------------------------------------------
 
 # The four gates below execute C test binaries that share a single serialized
@@ -2257,11 +2296,11 @@ gate_U() {
 declare -A GATE_DEPS=(
   [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [D16]="F2" [H]="" [M]=""
   [N]="D16" [N0]="" [O]="E" [P]="E F1" [Q]="E" [R]="E" [T]="N" [U]=""
-  [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O"
+  [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O" [Y]="E"
 )
 
-GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U)
-SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S)
+GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U Y)
+SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S Y)
 
 deps_done() {
   local id="$1" dep

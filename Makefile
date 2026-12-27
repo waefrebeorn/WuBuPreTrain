@@ -92,7 +92,9 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_bitball.c \
         src/wubu_physics_scale.c \
         src/wubu_wizard_shard.c \
-        src/wubu_elastic_loop.c
+        src/wubu_elastic_loop.c \
+        src/wubu_hive_mesh.c \
+        src/wubu_os.c
 
 TEST_EXTRA_SRCS := src/wubu_ball_moe.c \
                    src/wubu_ball_ssm.c \
@@ -112,7 +114,8 @@ TEST_EXTRA_SRCS := src/wubu_ball_moe.c \
 TEST_SUITES := ball_moe ball_ssm ball_ttc bitball byte_patch curriculum dory_mother_seed \
                flex_infer flex_train hive_mesh kernels kvfs_pager math_plato_distill mla_canvas \
                omni_bridge omni_reason omni_systems omni_unify omni_world physics_scale \
-               plato_absorb riemann_opt rlvr_kvfs_tool standards_gate wubu_gpu_backend wubu_pretrain
+               plato_absorb riemann_opt rlvr_kvfs_tool standards_gate wubu_gpu_backend wubu_os \
+               wubu_pretrain
 TEST_BINS        := $(addprefix test_,$(TEST_SUITES))
 TEST_SAN_BINS    := $(addsuffix _san,$(TEST_BINS))
 TEST_UBSAN_BINS  := $(addsuffix _ubsan,$(TEST_BINS))
@@ -137,21 +140,22 @@ DEPS := $(OBJ_STD:.o=.d) $(OBJ_FAST:.o=.d) $(OBJ_SAN:.o=.d) $(OBJ_UBSAN:.o=.d) $
         $(OBJ_TEST_EXTRA_UBSAN:.o=.d) $(OBJ_TEST_EXTRA_TSAN:.o=.d) \
         obj/std/src/main.d obj/fast/src/main.d \
         obj/std/src/wubu_main.d obj/fast/src/wubu_main.d \
+        obj/std/src/wubu_os_main.d obj/fast/src/wubu_os_main.d \
         $(TEST_OBJS:.o=.d) $(TEST_SAN_OBJS:.o=.d) \
         $(TEST_UBSAN_OBJS:.o=.d) $(TEST_TSAN_OBJS:.o=.d)
 
 CORE_TEST_BINS := test_wubu_pretrain test_flex_train test_standards_gate test_flex_infer \
-                  test_bitball test_mla_canvas
+                  test_bitball test_mla_canvas test_wubu_os
 PARALLEL_BATCH := $(filter-out $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(TEST_BINS))
 SERIAL_BATCH   := $(filter $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(TEST_BINS))
 
 .PHONY: all fast wubu-model wubu-fast stream test test-all test-parallel test-cached \
-        san san-all san-strict ubsan tsan eval-regress sniff demo bench data corpus clean \
+        san san-all san-strict ubsan tsan eval-regress sniff eval-wubuos demo bench data corpus clean \
         check-headers gate gate-config gate-report gate-manifest gate-replay gate-oracle \
         gate-fuzz gate-artifacts artifact-budget bench-scale scaling-gate make-parallel-runner
 
-all: wubu_pretrain wubu $(CORE_TEST_BINS)
-	@set -e; for f in wubu_pretrain wubu $(CORE_TEST_BINS); do \
+all: wubu_pretrain wubu wubuos $(CORE_TEST_BINS)
+	@set -e; for f in wubu_pretrain wubu wubuos $(CORE_TEST_BINS); do \
 	  test -s "$$f" || { echo "ERROR: missing or empty artifact $$f" >&2; exit 1; }; \
 	done
 
@@ -161,6 +165,9 @@ obj/std/%.o: %.c
 
 obj/std/src/wubu_bitball.o: CFLAGS := $(FASTFLG)
 obj/std/tests/test_bitball.o: CFLAGS := $(FASTFLG)
+# -O3 + -march=native trips a benign may-be-uninitialized false positive in
+# the mesh self-test; keep the mesh unit at -O2+native under -Werror.
+obj/fast/src/wubu_hive_mesh.o: FASTFLG := $(COMMON) -O2 -march=native $(DEPFLG)
 
 obj/fast/%.o: %.c
 	@mkdir -p $(dir $@)
@@ -184,8 +191,8 @@ wubu_pretrain: $(OBJ_STD) obj/std/src/main.o
 wubu_pretrain_fast: $(OBJ_FAST) obj/fast/src/main.o
 	$(CC) $(FASTFLG) $^ -o $@ $(LDFLAGS)
 
-fast: wubu_pretrain_fast wubu_fast
-	@set -e; for f in wubu_pretrain_fast wubu_fast; do \
+fast: wubu_pretrain_fast wubu_fast wubuos_fast
+	@set -e; for f in wubu_pretrain_fast wubu_fast wubuos_fast; do \
 	  test -s "$$f" || { echo "ERROR: missing or empty artifact $$f" >&2; exit 1; }; \
 	done
 
@@ -194,6 +201,15 @@ wubu: $(OBJ_STD) obj/std/src/wubu_main.o
 
 wubu_fast: $(OBJ_FAST) obj/fast/src/wubu_main.o
 	$(CC) $(FASTFLG) $^ -o $@ $(LDFLAGS)
+
+wubuos: $(OBJ_STD) obj/std/src/wubu_os_main.o
+	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
+
+wubuos_fast: $(OBJ_FAST) obj/fast/src/wubu_os_main.o
+	$(CC) $(FASTFLG) $^ -o $@ $(LDFLAGS)
+
+eval-wubuos: wubuos
+	./scripts/wubu_os_smoke.sh ./wubuos
 
 wubu-model: wubu
 wubu-fast: wubu_fast
@@ -424,8 +440,8 @@ bench: wubu_pretrain_fast
 	./wubu_pretrain_fast --bench
 
 clean:
-	rm -rf obj src/*.o tests/*.o wubu_pretrain wubu_pretrain_fast wubu wubu_fast \
-	       $(TEST_BINS) $(TEST_SAN_BINS) $(TEST_UBSAN_BINS) $(TEST_TSAN_BINS) *.ckpt
+	rm -rf obj src/*.o tests/*.o wubu_pretrain wubu_pretrain_fast wubu wubu_fast wubuos \
+	       wubuos_fast $(TEST_BINS) $(TEST_SAN_BINS) $(TEST_UBSAN_BINS) $(TEST_TSAN_BINS) *.ckpt
 
 # ---------------------------------------------------------------------------
 # Gate infrastructure: validated thresholds, deterministic fuzz/oracle checks,
