@@ -195,6 +195,7 @@ typedef struct {
     uint64_t       sampler_rng;         /* W2500-1754: persisted sampler RNG cursor */
     uint64_t       schedule_steps_done; /* W2500-1755: consumed-step LR schedule offset */
     uint32_t       saved_num_workers;   /* W2500-1775: saved worker topology metadata */
+    uint64_t       created_unix;        /* provenance timestamp preserved across reload/resave */
     bool           opt_cold_start;      /* W2500-1758: cold optimizer recovery after state-less load */
     double         best_val_bpc;
     uint64_t       best_val_step;       /* W2500-2267: step stamp for best_val_bpc */

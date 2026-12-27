@@ -8,9 +8,9 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 | Verdict | Count |
 |---|---|
 | CONFIRMED_WEAKNESS | 3 |
-| REBUTTED_WITH_PROOF | 31 |
+| REBUTTED_WITH_PROOF | 42 |
 | NEEDS_STRONGER_GATE | 0 |
-| **Total** | **34** |
+| **Total** | **45** |
 
 ## Docket
 
@@ -50,6 +50,17 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 | D32 | catalog_schema | `REBUTTED_WITH_PROOF` | Mega-catalog entries do not record the text column, so the streamer defaults to 'text' and can silently break on data... |
 | D33 | catalog_tiny | `REBUTTED_WITH_PROOF` | The mega-catalog could include tiny toy datasets (< 10 rows) or duplicate mirror repos in S-tier because row counts a... |
 | D34 | catalog_streaming | `REBUTTED_WITH_PROOF` | Mega-catalog streaming throughput (bytes/sec) and 13-gram decontamination could be claimed without a live measurement. |
+| D35 | phase34_dead_cli | `REBUTTED_WITH_PROOF` | Phase 3/4 CLI flags (ELR/TTC/curriculum/Riemannian, KVFS, MTP, wizard) could be parsed and then ignored. |
+| D36 | phase34_tautology | `REBUTTED_WITH_PROOF` | Phase 3/4 tests could contain tautological or no-op assertions that can never fail. |
+| D37 | phase34_mock_score | `REBUTTED_WITH_PROOF` | Phase 3/4 gate scripts could report mocked scores instead of running a live binary and parsing its measured output. |
+| D38 | phase34_hardcoded | `REBUTTED_WITH_PROOF` | Phase 3/4 modules could bake manifold constants into #define literals instead of config-driven values. |
+| D39 | phase34_version | `REBUTTED_WITH_PROOF` | Phase 3/4 identifiers or filenames could bake version numerals into timeless names. |
+| D40 | wizard_train_gate | `REBUTTED_WITH_PROOF` | wubu_wizard_train could silently accept a no-op student without BPC gain, ball closure, KL, roundtrip or byte-exact r... |
+| D41 | wubuos_gate | `REBUTTED_WITH_PROOF` | wubuos could fail to enforce its bounded queue, KVFS budget or trapped tool syscalls, or fail to reuse the KVFS pager... |
+| D42 | mtp_mla_gate | `REBUTTED_WITH_PROOF` | MTP draft + MLA latent-KV speculative decode could be mocked rather than token-exact with a measured KV compression r... |
+| D43 | sniff_live_gate | `REBUTTED_WITH_PROOF` | The live D10-D12 sniff gates could pass on a skipped or mocked score instead of requiring a live wubu_fast checkpoint. |
+| D44 | runtime_hooks | `REBUTTED_WITH_PROOF` | The Phase 3 runtime hooks (KVFS pager, hive mesh, Plato absorb, curriculum, Riemannian optimizer, ELR, TTC) could be ... |
+| D45 | redteam_selftest | `REBUTTED_WITH_PROOF` | The red-team audit itself could silently stop detecting stubbed flags, dead assertions or mocked scores unless it has... |
 
 ## Charges in detail
 
@@ -85,7 +96,7 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 - **Critic charge:** The scorecard reports accuracy but never measures peak RSS or the retained KV budget on which a fixed-cache claim depends.
 - **Evidence path:** `scripts/eval_scorecard.py`
 - **Defender rebuttal:** eval_scorecard now records peak_rss_mb (VmHWM / ru_maxrss), peak_child_rss_mb and retained_kv_bytes from the checkpoint's self-describing config alongside accuracy.
-- **Rebuttal numbers:** `{"memory_block_present": true, "model_checkpoint_present": true, "peak_rss_recorded": true, "retained_kv_budget_recorded": true, "scorecard_peak_rss_mentions": 4, "sniff_peak_rss_helper": true}`
+- **Rebuttal numbers:** `{"memory_block_present": true, "model_checkpoint_present": false, "peak_rss_recorded": true, "retained_kv_budget_recorded": true, "scorecard_peak_rss_mentions": 4, "sniff_peak_rss_helper": true}`
 - **Judge verdict:** `REBUTTED_WITH_PROOF`
 - **Recommended fix:** None; keep peak RSS and retained KV budget in the scorecard JSON.
 
@@ -121,7 +132,7 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 - **Critic charge:** The C/Python test suites could contain tautological or no-assertion tests that can never fail.
 - **Evidence path:** `tests/`
 - **Defender rebuttal:** The C suites use explicit CHECK macros against computed values and the Python suites use real assertions; the static auditor finds no planted-tautology pattern in the tree.
-- **Rebuttal numbers:** `{"by_rule": {}, "no_assertion_tests": 0, "scanned_files": 51, "tautological_assertions": 0}`
+- **Rebuttal numbers:** `{"by_rule": {}, "no_assertion_tests": 0, "scanned_files": 63, "tautological_assertions": 0}`
 - **Judge verdict:** `REBUTTED_WITH_PROOF`
 - **Recommended fix:** None; keep the honesty auditor in Gate S.
 
@@ -359,6 +370,105 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 - **Judge verdict:** `REBUTTED_WITH_PROOF`
 - **Recommended fix:** None.
 
+### D35 — phase34_dead_cli
+
+- **Critic charge:** Phase 3/4 CLI flags (ELR/TTC/curriculum/Riemannian, KVFS, MTP, wizard) could be parsed and then ignored.
+- **Evidence path:** `src/wubu_main.c`
+- **Defender rebuttal:** Every parsed argv flag in the Phase 3/4 CLI front-ends mutates a variable that is read later in the same file; the audit finds 0 dead flags.
+- **Rebuttal numbers:** `{"dead_cli_flags": 0, "findings": [], "flags_scanned": 3}`
+- **Judge verdict:** `REBUTTED_WITH_PROOF`
+- **Recommended fix:** None; keep the dead-flag scanner in the redteam audit.
+
+### D36 — phase34_tautology
+
+- **Critic charge:** Phase 3/4 tests could contain tautological or no-op assertions that can never fail.
+- **Evidence path:** `tests/test_wizard_train.c`
+- **Defender rebuttal:** No literal-true, self-comparison or no-op assertion was found across the Phase 3/4 C and Python test suites.
+- **Rebuttal numbers:** `{"files_scanned": 7, "findings": [], "tautological_assertions": 0}`
+- **Judge verdict:** `REBUTTED_WITH_PROOF`
+- **Recommended fix:** None; keep mutation-sensitive assertions.
+
+### D37 — phase34_mock_score
+
+- **Critic charge:** Phase 3/4 gate scripts could report mocked scores instead of running a live binary and parsing its measured output.
+- **Evidence path:** `scripts/wubu_wizard_distill_gate.py`
+- **Defender rebuttal:** Every Phase 3/4 gate script invokes the live binary, enforces a numeric threshold, and has a fail-loud exit path; no mocked score paths remain.
+- **Rebuttal numbers:** `{"findings": [], "gates_scanned": 4, "mock_gate_findings": 0}`
+- **Judge verdict:** `REBUTTED_WITH_PROOF`
+- **Recommended fix:** None; keep gates executable on the live binary.
+
+### D38 — phase34_hardcoded
+
+- **Critic charge:** Phase 3/4 modules could bake manifold constants into #define literals instead of config-driven values.
+- **Evidence path:** `src/wubu_wizard_train.c`
+- **Defender rebuttal:** No banned manifold #define exists in the Phase 3/4 sources; all geometry is config/CLI supplied.
+- **Rebuttal numbers:** `{"findings": [], "hardcoded_manifold_defines": 0, "sources_scanned": 15}`
+- **Judge verdict:** `REBUTTED_WITH_PROOF`
+- **Recommended fix:** None; keep the manifold constants in WuBuConfig/CLI.
+
+### D39 — phase34_version
+
+- **Critic charge:** Phase 3/4 identifiers or filenames could bake version numerals into timeless names.
+- **Evidence path:** `include/wubu_wizard_train.h`
+- **Defender rebuttal:** No version-coded symbol or filename exists in the Phase 3/4 modules.
+- **Rebuttal numbers:** `{"findings": [], "sources_scanned": 15, "version_label_hits": 0}`
+- **Judge verdict:** `REBUTTED_WITH_PROOF`
+- **Recommended fix:** None; keep timeless names.
+
+### D40 — wizard_train_gate
+
+- **Critic charge:** wubu_wizard_train could silently accept a no-op student without BPC gain, ball closure, KL, roundtrip or byte-exact reload evidence.
+- **Evidence path:** `tests/test_wizard_train.c`
+- **Defender rebuttal:** tests/test_wizard_train.c asserts the BPC gain over the random-init control, ball closure, KL, roundtrip and byte-exact reload, and includes a negative test where an impossible BPC gate must return nonzero.
+- **Rebuttal numbers:** `{"bpc_gain_asserted": true, "byte_exact_reload_asserted": true, "files_present": true, "gate_reads_live_report": true, "negative_gate_test": true}`
+- **Judge verdict:** `REBUTTED_WITH_PROOF`
+- **Recommended fix:** None.
+
+### D41 — wubuos_gate
+
+- **Critic charge:** wubuos could fail to enforce its bounded queue, KVFS budget or trapped tool syscalls, or fail to reuse the KVFS pager and hive-mesh queue.
+- **Evidence path:** `tests/test_wubu_os.c`
+- **Defender rebuttal:** tests/test_wubu_os.c asserts the queue bound (WUBU_OS_EBOUND), the 1.0 tool reject rate and the retained-KV budget; wubu_os.c drives the hive-mesh MPSC queue and KVFS pager, and Gate Y runs the live smoke script.
+- **Rebuttal numbers:** `{"files_present": true, "hive_mesh_queue_used": true, "kv_budget_enforced": true, "kvfs_pager_used": true, "queue_bound_enforced": true, "smoke_gate_wired": true, "smoke_runs_binary": true, "tool_reject_rate_enforced": true}`
+- **Judge verdict:** `REBUTTED_WITH_PROOF`
+- **Recommended fix:** None.
+
+### D42 — mtp_mla_gate
+
+- **Critic charge:** MTP draft + MLA latent-KV speculative decode could be mocked rather than token-exact with a measured KV compression ratio.
+- **Evidence path:** `tests/test_mtp_spec.c`
+- **Defender rebuttal:** tests/test_mtp_spec.c proves greedy-exact token identity against full decode, counts accepted draft tokens per pass and measures MLA KV compression; Gate Z enforces the thresholds on the live binary.
+- **Rebuttal numbers:** `{"accepted_tokens_asserted": true, "exact_match_asserted": true, "files_present": true, "gate_thresholds_present": true, "gate_wired": true, "mla_kv_compression_asserted": true}`
+- **Judge verdict:** `REBUTTED_WITH_PROOF`
+- **Recommended fix:** None.
+
+### D43 — sniff_live_gate
+
+- **Critic charge:** The live D10-D12 sniff gates could pass on a skipped or mocked score instead of requiring a live wubu_fast checkpoint.
+- **Evidence path:** `scripts/wubu_live_eval_gate.py`
+- **Defender rebuttal:** wubu_sniff_tests.py marks a skipped live gate as live_gate_skipped and fails the report; wubu_live_eval_gate.py rejects any report whose live_model_scored is not true and Gate V runs it on the Gate O checkpoint.
+- **Rebuttal numbers:** `{"files_present": true, "fixtures_cover_thresholds": true, "gate_v_wired": true, "missing_score_fails_closed": true, "require_live_fail_closed": true}`
+- **Judge verdict:** `REBUTTED_WITH_PROOF`
+- **Recommended fix:** None.
+
+### D44 — runtime_hooks
+
+- **Critic charge:** The Phase 3 runtime hooks (KVFS pager, hive mesh, Plato absorb, curriculum, Riemannian optimizer, ELR, TTC) could be no-ops in the live training/inference loop.
+- **Evidence path:** `src/wubu_main.c`
+- **Defender rebuttal:** wubu_main.c calls the ELR, TTC, curriculum and Riemannian runtime, and wubu_os.c drives the KVFS pager and hive-mesh queue; Plato absorb is invoked by the live mother-seed path.
+- **Rebuttal numbers:** `{"curriculum_wired": true, "elr_wired": true, "hive_mesh_wired": true, "kvfs_pager_wired": true, "plato_absorb_wired": true, "riemann_wired": true, "ttc_flag_wired": true}`
+- **Judge verdict:** `REBUTTED_WITH_PROOF`
+- **Recommended fix:** None.
+
+### D45 — redteam_selftest
+
+- **Critic charge:** The red-team audit itself could silently stop detecting stubbed flags, dead assertions or mocked scores unless it has planted-fault tests.
+- **Evidence path:** `tests/test_redteam_phase34.py`
+- **Defender rebuttal:** tests/test_redteam_phase34.py plants one fault of each class (stubbed CLI flag, tautological assertion, mocked gate score, baked manifold define, version label) and asserts every scanner reports it while a clean control stays silent; the board runs the suite in its own self-test.
+- **Rebuttal numbers:** `{"planted_fault_classes": ["stubbed_flag", "dead_assertion", "mock_score", "hardcoded_manifold", "version_label"], "redteam_tests_passed": true, "redteam_tests_present": true}`
+- **Judge verdict:** `REBUTTED_WITH_PROOF`
+- **Recommended fix:** None.
+
 ## Methodology references
 
 - XYEval — sycophancy under plausible wrong user hints: https://arxiv.org/abs/2609.23939 (code: https://github.com/google-deepmind/xyeval)
@@ -372,4 +482,5 @@ python3 scripts/wubu_sniff_tests.py --self-test
 python3 scripts/wubu_sniff_tests.py --audit-repo
 python3 scripts/wubu_sniff_tests.py --bin ./wubu_fast --live-gate --audit-repo
 python3 scripts/wubu_devils_advocate.py --self-test --audit-repo
+python3 tests/test_redteam_phase34.py
 ```

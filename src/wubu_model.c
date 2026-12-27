@@ -11222,7 +11222,7 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
         uint32_t endian_tag = WUBU_CKPT_ENDIAN_MAGIC;
         uint32_t hdr_abi_sz = (uint32_t)sizeof(WuBuSelfDescHeader);
         uint32_t flt_abi_sz = (uint32_t)sizeof(float);
-        uint64_t created_ts = (uint64_t)time(NULL);
+        uint64_t created_ts = m->created_unix ? m->created_unix : (uint64_t)time(NULL);
         char build_id[64];
         snprintf(build_id, sizeof(build_id), "c11-hdr%u-flt%u-mod%zu",
                  hdr_abi_sz, flt_abi_sz, sizeof(WuBuModel));
@@ -11508,6 +11508,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
     uint64_t stored_sampler_rng  = 0ULL;
     uint64_t stored_sched_steps  = 0ULL;
     uint32_t stored_num_workers  = 0u;
+    uint64_t stored_created_unix = 0ULL;
     uint64_t stored_shuffle_seed = 0ULL;
     uint64_t stored_data_fp      = 0ULL;
     uint64_t stored_hive_rounds  = 0ULL;
@@ -11588,6 +11589,8 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
             has_file_bytes = true;
         } else if (vtype == WUBU_KV_U64 && vlen == 8u && MATCH_KEY("sampler_rng")) {
             memcpy(&stored_sampler_rng, vptr, 8u);
+        } else if (vtype == WUBU_KV_U64 && vlen == 8u && MATCH_KEY("created_unix")) {
+            memcpy(&stored_created_unix, vptr, 8u);
         } else if (vtype == WUBU_KV_U64 && vlen == 8u && MATCH_KEY("schedule_steps_done")) {
             memcpy(&stored_sched_steps, vptr, 8u);
         } else if (vtype == WUBU_KV_U64 && vlen == 8u && MATCH_KEY("shuffle_seed")) {
@@ -12003,6 +12006,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
     m->sampler_rng         = stored_sampler_rng;
     m->schedule_steps_done = stored_sched_steps;
     m->saved_num_workers   = stored_num_workers;
+    m->created_unix        = stored_created_unix;
     m->opt_cold_start      = (has_opt_state == 0u);
     m->shuffle_seed        = stored_shuffle_seed;
     m->data_fp             = stored_data_fp;
@@ -12368,6 +12372,7 @@ int wubu_grow_width(WuBuModel *m, uint32_t target_d)
     grown.sampler_rng         = m->sampler_rng;
     grown.schedule_steps_done = m->schedule_steps_done;
     grown.saved_num_workers   = m->saved_num_workers;
+    grown.created_unix        = m->created_unix;
 
     wubu_free(m);
     *m = grown;
@@ -12438,6 +12443,7 @@ int wubu_grow_depth(WuBuModel *m, uint32_t add_layers)
     grown.sampler_rng         = m->sampler_rng;
     grown.schedule_steps_done = m->schedule_steps_done;
     grown.saved_num_workers   = m->saved_num_workers;
+    grown.created_unix        = m->created_unix;
 
     wubu_free(m);
     *m = grown;
