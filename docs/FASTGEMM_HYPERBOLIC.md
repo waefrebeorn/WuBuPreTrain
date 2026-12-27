@@ -112,3 +112,13 @@ Strict failing thresholds (all overridable):
 | shape configurations passing | `>= 6` (tails included) |
 
 Any missing or non-finite metric in the gate JSON fails the gate.
+
+## Red-team caveats
+
+The independent Phase 6 audit ([`research/REDTEAM_PHASE6.md`](../research/REDTEAM_PHASE6.md)) confirmed that Gate AB is still a kernel-only gate:
+
+- `wubu_fastgemm.c` and the Flash-Hyperbolic attention APIs are not wired into the `wubu_fast` runtime;
+- the reported `6.02×` scalar speedup is measured against the `no-tree-vectorize` scalar baseline; removing only that suppression yields a fair `1.34×` speedup, below the gate's `1.5×` threshold;
+- the fast and reference attention score paths call the same score helper, so the score-parity check cannot catch a regression in that helper;
+- the traffic counter covers packed weights and scales only; including the decoded `int8` scratch buffer raises the lower-bound ratio to `0.59375×` fp32 on the gate shape;
+- the ISA check does not require AVX-512 VNNI, so a host with AVX-512 but without VNNI can pass without exercising the claimed VNNI path.

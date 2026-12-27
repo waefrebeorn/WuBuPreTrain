@@ -2800,7 +2800,7 @@ gate_U() {
     rejected="$(python3 -c "import json;d=json.load(open('$out'));print('%d/%d'%(d['malformed_rejected'],d['malformed_total']))")"
     oracle="$(python3 -c "import json;print(json.load(open('$out'))['oracle_cases'])")"
     total="$((checks))"
-    gate_pass "Runner self-test U: passed (boundaries=5, malformed=$rejected, oracle=$oracle cases, fuzz=$CFG_FUZZ_LENGTHS lengths, checks=$total)" U
+    gate_pass "Gate U: runner self-test passed (boundaries=5, malformed=$rejected, oracle=$oracle cases, fuzz=$CFG_FUZZ_LENGTHS lengths, checks=$total)" U
   else
     cat "$log" >&2
     gate_fail U "Gate U: runner self-test failed" E_SELFTEST
@@ -3070,7 +3070,7 @@ PYEOF
 # its own work instead of waiting on another gate's lock hold.
 declare -A GATE_DEPS=(
   [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [D16]="F2" [H]="" [M]=""
-  [N]="D16" [N0]="" [O]="E" [P]="E F1" [Q]="E" [R]="E" [T]="N" [U]=""
+  [N]="D16" [N0]="" [O]="E" [P]="E F1" [Q]="E" [R]="E F1 F2" [T]="N" [U]=""
   [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O" [V]="O" [W]="E" [X]="E" [Y]="E" [Z]="E" [AA]="E" [AB]="E" [AC]="E" [AD]="E"
   [AE]=""
 )

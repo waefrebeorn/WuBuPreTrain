@@ -36,7 +36,9 @@ manifold constants.
    and the distilled student against a random-init control built from the same
    seed and geometry.
 6. **Checkpoint + verification** — `wubu_save` writes the `.wubu` checkpoint;
-   it is reloaded with `wubu_load`, re-saved, and compared byte-for-byte.
+   it is reloaded with `wubu_load`, re-saved, and compared byte-for-byte. The
+   `created_unix` provenance timestamp is preserved across reload and resave,
+   so byte-exact verification is deterministic.
 7. **Safetensors round-trip** — F32/F16/BF16 tensors are written and read back
    with `wubu_shard_write` / `wubu_shard_read_tensor_full`.
 

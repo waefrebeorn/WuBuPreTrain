@@ -142,6 +142,15 @@ configuration:
 * Parameter range observed `[104770, 113986]` (no bound configured).
 * Config reject fixture exits with code 2.
 
+## Red-team caveats
+
+The independent Phase 6 audit ([`research/REDTEAM_PHASE6.md`](../research/REDTEAM_PHASE6.md)) confirmed that Gate AC is deterministic controller validation, not a live Parquet training proof:
+
+- autoscaled training and validation use seeded offline corpora; the Hugging Face Parquet probe runs separately and its result does not feed the policy or BPC calculation;
+- event BPC deltas come from training telemetry, and the shrink recovery compares a degraded corpus with the original corpus rather than a held-out split;
+- the standalone gate parser accepts `--mode fixture` reports without a binary, although the regression runner invokes live mode and requires a build;
+- the runtime-ratio ceiling is intentionally loose because repeated offline runs were noisy (`1.047` to `1.824`), and event validation does not require parameter counts to change in the declared grow/shrink direction.
+
 ## Sources
 
 * GradMax: growing neural networks using gradient information —

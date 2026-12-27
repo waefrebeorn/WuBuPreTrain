@@ -1,6 +1,6 @@
 # WuBuPreTrain — Plato's Key + **WuBu** Base Model (Pure C11)
 
-> **`WuBu` atomic manifold + looped recurrence + self-describing `.wubu` format + 32-gate strict regression harness (`STRICT_TIMELESS=1`).** Our runnable, cluster-resumable, zero-download replay-mixed Parquet-streaming `~ WuBu ~` base model (`659,844` params, 4 atomic golden-ratio shells with `K=4` causal byte-conv, configurable per-shell curvature floors `c_min_l = c_min_base * c_min_ratio^l`, exact Mobius scalar contraction `r (*)c h_{t-1}`, weight-tied looped recurrence `--loops K`, and self-describing KV + named-tensor `.wubu` checkpoints with warm-start partial loading) achieves **`1.9281 BPC` (`PPL 3.81`)** on the local validation corpus, beating both the prior `WuBu` baseline (`1.9478 BPC`) and an exact parameter-matched Euclidean baseline (`1.9439 BPC`), holds provable interior ball closure `max_bn2 = 0.75319 < 0.80` across distinct learned curvatures `[0.0697, 0.1308, 0.1815, 0.2678]`, and runs at **`9,348 tok/s`** on a single CPU core.
+> **`WuBu` atomic manifold + looped recurrence + self-describing `.wubu` format + 35-gate strict regression harness (`STRICT_TIMELESS=1`).** Our runnable, cluster-resumable, zero-download replay-mixed Parquet-streaming `~ WuBu ~` base model (`659,844` params, 4 atomic golden-ratio shells with `K=4` causal byte-conv, configurable per-shell curvature floors `c_min_l = c_min_base * c_min_ratio^l`, exact Mobius scalar contraction `r (*)c h_{t-1}`, weight-tied looped recurrence `--loops K`, and self-describing KV + named-tensor `.wubu` checkpoints with warm-start partial loading) achieves **`1.9281 BPC` (`PPL 3.81`)** on the local validation corpus, beating both the prior `WuBu` baseline (`1.9478 BPC`) and an exact parameter-matched Euclidean baseline (`1.9439 BPC`), holds provable interior ball closure `max_bn2 = 0.75319 < 0.80` across distinct learned curvatures `[0.0697, 0.1308, 0.1815, 0.2678]`, and runs at **`9,348 tok/s`** on a single CPU core.
 >
 > Full spec & 2026 Beat-Qwen -> Beat-E4B Scorecard: **[WUBU_SPEC.md](WUBU_SPEC.md)** · Hugging Face Model Card: **[MODEL_CARD.md](MODEL_CARD.md)** · Benchmarks: **[BENCHMARKS.md](BENCHMARKS.md)**
 
@@ -21,7 +21,7 @@ python3 scripts/stream_parquet.py --dataset HuggingFaceFW/fineweb-edu --config s
 # Live-use + live-adapt interactive REPL:
 ./wubu_fast --load checkpoints/wubu.wubu --live --adapt-steps 3
 
-# Run full strict timeless regression suite (32 gates):
+# Run full strict timeless regression suite (35 gates):
 STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh
 ```
 
@@ -45,22 +45,27 @@ Zero third-party dependencies. Strictly portable `-std=c11 -O2 -Wall -Wextra -We
 
 ---
 
-## Current Subsystem & Regression Status (`main` @ `6e789c8`)
+## Current Subsystem & Regression Status (`merge/p45-p6l35-redteam`)
 
-The strict regression harness (`STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh`) currently runs **32 passing gates** covering timeless naming, zero hardcoded manifold constants, zero-download Parquet streaming, secret scanning, ASan/UBSan cleanliness, SIMD kernel scaling, Devil's Advocacy Board (`Gate S` / `Gate V`), and recent subsystem modules:
+The strict regression harness (`STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh`) currently runs **35 passing gates** covering timeless naming, zero hardcoded manifold constants, zero-download Parquet streaming, secret scanning, ASan/UBSan cleanliness, SIMD kernel scaling, Devil's Advocacy Board (`Gate S` / `Gate V`), and recent subsystem modules:
 
+- **Wizard-Native Distillation (`Gate X`)** — [`docs/WIZARD_TRAIN.md`](docs/WIZARD_TRAIN.md): teacher shard synthesis, Poincaré absorption, hyperbolic distillation, numeric BPC/KL/ball gates, and byte-exact reload with preserved `created_unix` provenance (`src/wubu_wizard_train.c`, `wubu_wizard_train`).
 - **Hyperbolic GRPO / RLVR (`Gate AA`)** — [`docs/HYPER_RL.md`](docs/HYPER_RL.md): Riemannian geodesic reward shaping, weakest-link objective, and on-policy distillation (`src/wubu_hyper_rl.c`).
 - **Fused BitBall GEMM & Flash-Hyperbolic Attention (`Gate AB`)** — [`docs/FASTGEMM_HYPERBOLIC.md`](docs/FASTGEMM_HYPERBOLIC.md): hardware-aware BitBall GEMM + hyperbolic attention microkernels (`src/wubu_fastgemm.c`).
+- **Bidirectional Parquet Autoscaling (`Gate AC`)** — [`docs/PARQUET_AUTOSCALE.md`](docs/PARQUET_AUTOSCALE.md): physics-bounded grow/shrink policy driven by live telemetry (`scripts/wubu_parquet_autoscale.py`).
 - **`wubuos` Persistent Agentic Filesystem KV-Cache & Tool Use (`Gate AD`)** — [`docs/WUBUOS.md`](docs/WUBUOS.md), [`docs/WUBUOS_AGENT.md`](docs/WUBUOS_AGENT.md): filesystem-backed KV paging and multi-turn agentic tool loop (`src/wubu_os_agent.c`, `wubuos`).
+- **Multi-Pool AetherHub Sync & Omni Curation (`Gate AE`)** — [`docs/AETHER_SYNC_OMNI.md`](docs/AETHER_SYNC_OMNI.md): DiLoCo-style multi-pool synchronization, geodesic donor absorption, SemDeDup/quality/SDG curation, and sniff-score deltas (`src/wubu_aether_sync.c`).
 - **Mother Seed, Scaling, and Standards** — [`docs/DORY2_MOTHER_SEED.md`](docs/DORY2_MOTHER_SEED.md) (NVIDIA Dory2.0 4B CPU shard distillation), [`docs/PHYSICS_BOUNDED_SCALING.md`](docs/PHYSICS_BOUNDED_SCALING.md) (bidirectional live atomic growth & shrinking), [`docs/QWEN_AND_FRONTIER_STANDARDS.md`](docs/QWEN_AND_FRONTIER_STANDARDS.md), [`docs/WUBU_GPU_FULL_SEND.md`](docs/WUBU_GPU_FULL_SEND.md).
 - **Phase 7 Kevin Bacon + Lily Pad Roadmap** — [`research/PHASE7_KEVIN_BACON_LILY_PAD.md`](research/PHASE7_KEVIN_BACON_LILY_PAD.md): 5 active/queued lanes (`AF` skill curriculum, `AG` paged-KV evicted-needle recall, `AH` fastpath kernel fusion, `AI` `wubuos` tool RL, `AJ` wizard teacher distillation).
 
 ### Honest Audit Caveats (Tracked for Anti-LARP Hardening)
-We do not paper over weak or unwired gates. Independent red-team audits currently flag:
+We do not paper over weak or unwired gates. Independent red-team audits ([`research/REDTEAM_PHASE6.md`](research/REDTEAM_PHASE6.md)) currently flag:
 - **Live checkpoint (`checkpoints/wubu.wubu`)** still fails Devil's Advocacy Board charges **D10, D11, and D12** (`CONFIRMED_WEAKNESS`); heavy pretraining remains paused while code weaknesses and kernel wiring are fixed first.
-- **Gate AA (`wubu_hyper_rl.c`)** is not yet wired into `wubu_main.c` and currently evaluates in-sample tasks.
-- **Gate AB (`wubu_fastgemm.c`)** is not yet wired into `wubu_main.c` and measured `1.34×` against a fair vectorizable scalar baseline (vs `6.02×` against `-fno-tree-vectorize`).
+- **Gate AA (`wubu_hyper_rl.c`)** is not wired into `wubu_main.c`, scores the same 32 tasks used for training, and defaults the on-policy distillation term off (`distill_weight = 0.0`).
+- **Gate AB (`wubu_fastgemm.c`)** is not wired into `wubu_main.c`; the fair scalar speedup is `1.34×` (below the gate's `1.5×` threshold), the reference attention score helper is shared with the fast path, and decoded-buffer traffic puts total weight-path traffic at `>= 0.59375×` fp32 rather than the packed-only `0.09375×` counter.
+- **Gate AC (`scripts/wubu_parquet_autoscale.py`)** uses deterministic seeded corpora for numeric comparisons, runs the live Parquet probe separately without feeding it into policy updates, derives event BPC deltas from training telemetry, and accepts a binary-free fixture report outside the regression wrapper.
 - **Gate AD (`wubu_os_agent.c`)** is not yet wired into `wubu_main.c`; its 1M-context recall check tests the KVFS pager bench / fresh tiny-model top-k page hit rather than end-to-end generated needle text from a trained checkpoint.
+- **Gate X and Gate AE** pass their deterministic numeric fixtures but have not yet received a separate independent Phase 6 red-team audit or a live cluster/pretraining validation run.
 
 ---
 
@@ -76,7 +81,7 @@ Full methodology and tables in [`BENCHMARKS.md`](BENCHMARKS.md).
 - **Canonical TinyShakespeare (Karpathy `input.txt`, 1,115,394 bytes, 90/10 split, 4-core persistent hive, 12,609 exact params)**:
   - **WuBu `16 × B_c^4` Nested Poincaré SSM**: **`val_loss = 1.9920`**, **`val_BPC = 2.8739`**, **`val_PPL = 7.33`** at **441,483 tok/s** (3.48 s for 1.536M tokens on CPU)
   - Parameter-Matched Euclidean SSM: `val_loss = 1.9972`, `val_BPC = 2.8813`, `val_PPL = 7.37`
-- **Verification**: Strict portable C11 (`-std=c11 -O2 -Wall -Wextra -Werror`) + ASan/UBSan (`make san`: 0 leaks, 0 UB) + **32/32** regression gates in `STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh`.
+- **Verification**: Strict portable C11 (`-std=c11 -O2 -Wall -Wextra -Werror`) + ASan/UBSan (`make san`: 0 leaks, 0 UB) + **35/35** regression gates in `STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh`.
 
 ---
 
@@ -93,6 +98,10 @@ Full methodology and tables in [`BENCHMARKS.md`](BENCHMARKS.md).
 | [`docs/WUBUOS.md`](docs/WUBUOS.md) & [`docs/WUBUOS_AGENT.md`](docs/WUBUOS_AGENT.md) | `wubuos` filesystem-backed KV cache and persistent multi-turn agentic runtime |
 | [`docs/FASTGEMM_HYPERBOLIC.md`](docs/FASTGEMM_HYPERBOLIC.md) | Fused BitBall GEMM + Flash-Hyperbolic attention design and benchmarks |
 | [`docs/HYPER_RL.md`](docs/HYPER_RL.md) | Hyperbolic GRPO / RLVR geodesic reward shaping |
+| [`docs/WIZARD_TRAIN.md`](docs/WIZARD_TRAIN.md) | Wizard-native teacher shard synthesis, Poincaré distillation, and Gate X |
+| [`docs/PARQUET_AUTOSCALE.md`](docs/PARQUET_AUTOSCALE.md) | Physics-bounded bidirectional Parquet autoscaling and Gate AC |
+| [`docs/AETHER_SYNC_OMNI.md`](docs/AETHER_SYNC_OMNI.md) | Multi-pool AetherHub synchronization, Omni curation, and Gate AE |
+| [`research/REDTEAM_PHASE6.md`](research/REDTEAM_PHASE6.md) | Independent Phase 6 audit of Gates AA/AB/AC and remaining caveats |
 | [`docs/DORY2_MOTHER_SEED.md`](docs/DORY2_MOTHER_SEED.md) | NVIDIA Dory2.0 4B mother seed distillation in pure C11 CPU shards |
 | [`docs/PHYSICS_BOUNDED_SCALING.md`](docs/PHYSICS_BOUNDED_SCALING.md) | Bidirectional live atomic growth and shrinking |
 | [`docs/MTP_MLA_SPEC.md`](docs/MTP_MLA_SPEC.md) | Multi-Token Prediction (MTP), Multi-Head Latent Attention (MLA), and CanvasGPT nested balls |

@@ -106,7 +106,7 @@ MANIFEST = {
     ],
     "regression_gates": [
         "A1", "A2", "AA", "AB", "AC", "AD", "AE", "B", "C", "D", "D16", "E", "F1", "F2", "G", "H", "I", "J", "K",
-        "L", "M", "N", "N0", "O", "P", "Q", "R", "S", "T", "V", "W", "X", "Y", "Z",
+        "L", "M", "N", "N0", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z",
     ],
     "safety_gates": [
         {"id": "S1", "kind": "script", "path": "scripts/check_all_headers.sh", "args": ["--json"], "env": {}},
