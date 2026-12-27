@@ -12,6 +12,7 @@
 #include "wubu_curriculum.h"
 #include "wubu_elastic_loop.h"
 #include "wubu_riemann_opt.h"
+#include "wubu_gpu_backend.h"
 /* The live CLI binary links the tested core module translation units directly so
  * --ttc-budget and --curriculum execute the exact same implementations that the
  * unit suites verify (they remain test units in Makefile SRCS-free binaries).
@@ -2450,7 +2451,8 @@ static void print_usage(const char *prog)
            "             [--scale-min-params N] [--scale-max-params N] [--scale-eff-rank-high F]\n"
            "             [--scale-eff-rank-low F] [--scale-bn2-thresh F] [--scale-energy-floor F]\n"
            "             [--scale-max-bpc-delta F] [--ball-lora-rank R] [--ball-lora-alpha A]\n"
-           "             [--elr-one-loop-frac F] [--riemann-opt] [--curriculum]\n", prog);
+           "             [--elr-one-loop-frac F] [--riemann-opt] [--curriculum]\n"
+           "             [--gpu-backend auto|cpu|cuda|rocm] [--gpu-device <idx>]\n", prog);
     printf("  Stream: python3 scripts/stream_parquet.py | %s --stream-stdin [--ring-kb 256]\n"
            "             [--val <val.txt>] [--steps N] [--max-seconds S] [--resume <in.wubu>] [--save <out.wubu>]\n"
            "             [--loops K] [--stoch-loops] [--contrastive-loop gamma]\n", prog);
@@ -2878,6 +2880,9 @@ int main(int argc, char **argv)
     bool   sweep_loops        = false;
     bool   slop_gate          = false;
     const char *physics_scale_mode = "off";
+    const char *gpu_backend_cli = NULL;
+    int    gpu_device_cli = -1;
+    bool   gpu_device_set = false;
     int    scale_check_every = 0;
     long long scale_min_params = 0;
     long long scale_max_params = 0;
@@ -3457,6 +3462,25 @@ int main(int argc, char **argv)
         } else if (strcmp(argv[i], "--scorecard-json") == 0 && i + 1 < argc) {
             scorecard_json_path = argv[++i];
         }
+        else if (strcmp(argv[i], "--gpu-backend") == 0 && i + 1 < argc) {
+            const char *gb = argv[++i];
+            if (strcmp(gb, "auto") != 0 && strcmp(gb, "cpu") != 0 &&
+                strcmp(gb, "cuda") != 0 && strcmp(gb, "rocm") != 0) {
+                fprintf(stderr, "ERROR: --gpu-backend must be auto|cpu|cuda|rocm (got '%s')\n", gb);
+                return 2;
+            }
+            gpu_backend_cli = gb;
+        }
+        else if (strcmp(argv[i], "--gpu-device") == 0 && i + 1 < argc) {
+            char *endp = NULL;
+            long gd = strtol(argv[++i], &endp, 10);
+            if (!endp || *endp != '\0' || gd < 0 || gd > 65535L) {
+                fprintf(stderr, "ERROR: --gpu-device must be an integer in [0, 65535]\n");
+                return 2;
+            }
+            gpu_device_cli = (int)gd;
+            gpu_device_set = true;
+        }
         else if (strcmp(argv[i], "--loop-curv-exp") == 0 && i + 1 < argc) {
             w3.loop_curv_exp = (float)atof(argv[++i]); w3.has_loop_curv_exp = 1;
         }
@@ -3840,6 +3864,74 @@ int main(int argc, char **argv)
         return 2;
     }
     if (kv_fs_dir) kvfs_dir = kv_fs_dir;
+
+    if (gpu_backend_cli || gpu_device_set) {
+        WuBuGpuDeviceInfo gpu_info;
+        memset(&gpu_info, 0, sizeof(gpu_info));
+        if (wubu_gpu_global_init() != 0) {
+            fprintf(stderr, "ERROR: GPU backend initialization failed\n");
+            return 1;
+        }
+        atexit(wubu_gpu_global_shutdown);
+        const char *gpu_req = gpu_backend_cli ? gpu_backend_cli : "auto";
+        int gpu_sel = wubu_gpu_select_backend(gpu_req,
+                                              gpu_device_set ? gpu_device_cli : -1,
+                                              &gpu_info);
+        if (gpu_sel != 0) {
+            const char *reason = (gpu_sel == -1) ? "unknown backend"
+                               : (gpu_sel == -2) ? "backend unavailable in this build/host"
+                               : "device index out of range";
+            fprintf(stderr, "ERROR: --gpu-backend %s --gpu-device %d failed: %s\n",
+                    gpu_req, gpu_device_set ? gpu_device_cli : 0, reason);
+            return 2;
+        }
+        printf("[WuBu GPU] requested=%s backend=%s kind=%d device=%d/%d available=%s "
+               "runtime=%s dlopen=%s name=%s vendor=%s mem=%.2fGiB compute=%d.%d sm=%d probe=%s\n",
+               gpu_req, wubu_gpu_backend_name(gpu_info.kind), (int)gpu_info.kind,
+               gpu_info.device_index, gpu_info.device_count,
+               gpu_info.available ? "yes" : "no",
+               gpu_info.probed_via_runtime ? "yes" : "no",
+               gpu_info.probed_via_dlopen ? "yes" : "no",
+               gpu_info.name[0] ? gpu_info.name : "-",
+               gpu_info.vendor[0] ? gpu_info.vendor : "-",
+               (double)gpu_info.global_mem_bytes / (1024.0 * 1024.0 * 1024.0),
+               gpu_info.compute_major, gpu_info.compute_minor,
+               gpu_info.multiprocessor_count,
+               gpu_info.probe_library[0] ? gpu_info.probe_library : "-");
+        fflush(stdout);
+
+        WuBuConfig gpu_probe_cfg = wubu_preset(scale);
+        if (has_c_min_base && c_min_base > 0.0) gpu_probe_cfg.c_min_base = (float)c_min_base;
+        if (has_c_min_ratio && c_min_ratio > 0.0) gpu_probe_cfg.c_min_ratio = (float)c_min_ratio;
+        double gpu_curv = (gpu_probe_cfg.c_min_base > 0.0f)
+                        ? (double)gpu_probe_cfg.c_min_base : 1.0;
+        WuBuGpuStepConfig gscfg;
+        memset(&gscfg, 0, sizeof(gscfg));
+        gscfg.batch = (batch_size > 0) ? (size_t)batch_size : 1u;
+        gscfg.dim = (gpu_probe_cfg.d_model > 0u) ? (size_t)gpu_probe_cfg.d_model : 1u;
+        gscfg.steps = 4u;
+        gscfg.curvature = (float)gpu_curv;
+        gscfg.max_norm = (float)(0.5 / sqrt(gpu_curv));
+        gscfg.domain_eps = 0.0f;
+        gscfg.rmsnorm_eps = 0.0f;
+        gscfg.lr = (float)lr;
+        gscfg.input_scale = 0.25f;
+        gscfg.block_size = (gpu_probe_cfg.ctx_len > 0u)
+                         ? gpu_probe_cfg.ctx_len : 1u;
+        gscfg.seed = seed;
+        WuBuGpuStepResult gres;
+        int gpu_rc = wubu_gpu_run_step(&gscfg, &gres);
+        printf("[WuBu GPU] dispatch_step steps=%zu loss=%.6f->%.6f grad_norm=%.3e "
+               "max_bn2=%.5f finite=%s decreased=%s\n",
+               gres.steps, gres.initial_loss, gres.final_loss, gres.grad_norm,
+               gres.max_bn2, gres.finite ? "yes" : "no",
+               gres.decreased ? "yes" : "no");
+        fflush(stdout);
+        if (gpu_rc != 0 || !gres.finite || !gres.decreased) {
+            fprintf(stderr, "ERROR: GPU backend dispatch forward/backward step failed\n");
+            return 1;
+        }
+    }
 
     if ((omni_wav_path || omni_rgb_path) && !load_path) {
         fprintf(stderr, "ERROR: --omni-encode-wav/--omni-encode-rgb require --load <ckpt.wubu>\n");
