@@ -91,6 +91,7 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_omni.c \
         src/wubu_kvfs.c \
         src/wubu_kvfs_pager.c \
+        src/wubu_kv_recall.c \
         src/wubu_rlvr.c \
         src/wubu_hyper_rl.c \
         src/wubu_aether_sync.c \
@@ -130,7 +131,7 @@ TEST_EXTRA_SRCS := src/wubu_ball_moe.c \
                    src/wubu_nemo_opt.c
 
 TEST_SUITES := aether_sync ball_moe ball_ssm ball_ttc bitball byte_patch curriculum dory_mother_seed \
-               fastgemm flex_infer flex_train hive_mesh hyper_rl kernels kvfs_pager math_plato_distill mla_canvas \
+               fastgemm flex_infer flex_train hive_mesh hyper_rl kernels kv_recall kvfs_pager math_plato_distill mla_canvas \
                mtp_spec nemo_opt omni_bridge omni_reason omni_systems omni_unify omni_world physics_scale \
                plato_absorb riemann_opt rlvr_kvfs_tool standards_gate wizard_train wubu_gpu_backend \
                wubu_os wubu_os_agent wubu_os_tool_rl wubu_pretrain fastpath
@@ -172,7 +173,7 @@ SERIAL_BATCH   := $(filter $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(T
         demo bench data corpus clean \
         check-headers gate gate-config gate-report gate-manifest gate-replay gate-oracle \
         gate-fuzz gate-artifacts artifact-budget bench-scale scaling-gate make-parallel-runner \
-        eval-live-standards eval-kernel-scaling eval-hyper-rl eval-fastgemm eval-fastpath \
+        eval-live-standards eval-kernel-scaling eval-hyper-rl eval-kv-recall eval-fastgemm eval-fastpath \
         eval-wubuos-agent eval-aether-sync eval-wubuos-tool-rl
 
 all: wubu_pretrain wubu wubuos wubu_wizard_train $(CORE_TEST_BINS)
@@ -356,6 +357,13 @@ eval-aether-sync: test_aether_sync
 	  --max-sniff-regress-pp "$(WUBU_AETHER_SYNC_MAX_SNIFF_REGRESS_PP)" \
 	  --seed "$(WUBU_AETHER_SYNC_SEED)" \
 	  --json-out "$(WUBU_AETHER_SYNC_OUT_JSON)"
+
+# Gate AG: two-regime long-context paged-KV evicted-recall repair.
+# Thresholds live in the gate script and in the regression runner's gate_ag_* keys.
+eval-kv-recall: test_kv_recall
+	@mkdir -p $(WUBU_GATE_DIR)
+	python3 scripts/wubu_kv_recall_gate.py --binary ./test_kv_recall \
+	  --json-out $(WUBU_GATE_DIR)/kv_recall_gate.json
 
 # Gate AI: wubuos verifiable multi-turn tool-use RL + checklist rewards.
 # Thresholds live in the gate script and in the regression runner's gate_ai_* keys.

@@ -173,6 +173,25 @@ CONFIG_SPEC = {
     "gate_ae_min_sdg_rows":    {"default": 64,     "type": "int",   "min": 1,     "max": 100000},
     "gate_ae_min_sniff_gain_pp": {"default": 1.0,  "type": "float", "min": 0.0,   "max": 100.0},
     "gate_ae_max_sniff_regress_pp": {"default": 0.5, "type": "float", "min": 0.0, "max": 100.0},
+    "gate_ag_min_evicted_recall":  {"default": 0.90, "type": "float", "min": 0.0, "max": 1.0},
+    "gate_ag_min_resident_recall": {"default": 0.90, "type": "float", "min": 0.0, "max": 1.0},
+    "gate_ag_needles":             {"default": 9,    "type": "int",   "min": 1,   "max": 1024},
+    "gate_ag_probe_bytes":         {"default": 1048576, "type": "int", "min": 1024, "max": 67108864},
+    "gate_ag_depth_buckets":       {"default": 5,    "type": "int",   "min": 1,   "max": 256},
+    "gate_ag_page_tokens":         {"default": 128,  "type": "int",   "min": 1,   "max": 4096},
+    "gate_ag_window_tokens":       {"default": 256,  "type": "int",   "min": 1,   "max": 65536},
+    "gate_ag_topk_pages":          {"default": 1,    "type": "int",   "min": 1,   "max": 64},
+    "gate_ag_n_heads":             {"default": 4,    "type": "int",   "min": 1,   "max": 64},
+    "gate_ag_retrieval_heads":     {"default": 3,    "type": "int",   "min": 1,   "max": 64},
+    "gate_ag_score_floor":         {"default": 0.02, "type": "float", "min": 0.0, "max": 1.0},
+    "gate_ag_max_depth_gap_pp":    {"default": 10.0, "type": "float", "min": 0.0, "max": 100.0},
+    "gate_ag_min_disk_reads":      {"default": 1,    "type": "int",   "min": 0,   "max": 1000000},
+    "gate_ag_max_kv_bytes_ratio":  {"default": 0.5,  "type": "float", "min": 0.0, "max": 1.0},
+    "gate_ag_max_bpc_delta":       {"default": 0.01, "type": "float", "min": 0.0, "max": 100.0},
+    "gate_ag_bn2_max":             {"default": 0.999, "type": "float", "min": 0.000001, "max": 0.999999},
+    "gate_ag_min_gzip_ratio":      {"default": 0.35, "type": "float", "min": 0.0, "max": 1.0},
+    "gate_ag_min_unique_5gram_ratio": {"default": 0.95, "type": "float", "min": 0.0, "max": 1.0},
+    "gate_ag_seed":                {"default": 42,   "type": "int",   "min": 0,   "max": 2147483647},
     "gate_ah_parity_max_rel":  {"default": 1e-6,  "type": "float", "min": 0.0,    "max": 1.0},
     "gate_ah_min_shapes":      {"default": 8,     "type": "int",   "min": 1,      "max": 100000},
     "gate_ah_min_rmsnorm_speedup": {"default": 2.0, "type": "float", "min": 1.0,  "max": 1000.0},
@@ -698,6 +717,25 @@ def cmd_bootstrap(argv):
         "CFG_GATE_AE_MIN_SDG_ROWS": values["gate_ae_min_sdg_rows"],
         "CFG_GATE_AE_MIN_SNIFF_GAIN_PP": values["gate_ae_min_sniff_gain_pp"],
         "CFG_GATE_AE_MAX_SNIFF_REGRESS_PP": values["gate_ae_max_sniff_regress_pp"],
+        "CFG_GATE_AG_MIN_EVICTED_RECALL": values["gate_ag_min_evicted_recall"],
+        "CFG_GATE_AG_MIN_RESIDENT_RECALL": values["gate_ag_min_resident_recall"],
+        "CFG_GATE_AG_NEEDLES": values["gate_ag_needles"],
+        "CFG_GATE_AG_PROBE_BYTES": values["gate_ag_probe_bytes"],
+        "CFG_GATE_AG_DEPTH_BUCKETS": values["gate_ag_depth_buckets"],
+        "CFG_GATE_AG_PAGE_TOKENS": values["gate_ag_page_tokens"],
+        "CFG_GATE_AG_WINDOW_TOKENS": values["gate_ag_window_tokens"],
+        "CFG_GATE_AG_TOPK_PAGES": values["gate_ag_topk_pages"],
+        "CFG_GATE_AG_N_HEADS": values["gate_ag_n_heads"],
+        "CFG_GATE_AG_RETRIEVAL_HEADS": values["gate_ag_retrieval_heads"],
+        "CFG_GATE_AG_SCORE_FLOOR": values["gate_ag_score_floor"],
+        "CFG_GATE_AG_MAX_DEPTH_GAP_PP": values["gate_ag_max_depth_gap_pp"],
+        "CFG_GATE_AG_MIN_DISK_READS": values["gate_ag_min_disk_reads"],
+        "CFG_GATE_AG_MAX_KV_BYTES_RATIO": values["gate_ag_max_kv_bytes_ratio"],
+        "CFG_GATE_AG_MAX_BPC_DELTA": values["gate_ag_max_bpc_delta"],
+        "CFG_GATE_AG_BN2_MAX": values["gate_ag_bn2_max"],
+        "CFG_GATE_AG_MIN_GZIP_RATIO": values["gate_ag_min_gzip_ratio"],
+        "CFG_GATE_AG_MIN_UNIQUE_5GRAM_RATIO": values["gate_ag_min_unique_5gram_ratio"],
+        "CFG_GATE_AG_SEED": values["gate_ag_seed"],
         "CFG_GATE_AH_PARITY_MAX_REL": values["gate_ah_parity_max_rel"],
         "CFG_GATE_AH_MIN_SHAPES": values["gate_ah_min_shapes"],
         "CFG_GATE_AH_MIN_RMSNORM_SPEEDUP": values["gate_ah_min_rmsnorm_speedup"],
@@ -1342,6 +1380,16 @@ def cmd_self_test(argv):
                  "gate_ae_dedup_max_fpr": 0.5, "gate_ae_min_lowq_rejected_pct": 10.0,
                  "gate_ae_min_highq_retained_pct": 10.0, "gate_ae_min_sdg_rows": 4,
                  "gate_ae_min_sniff_gain_pp": 0.1, "gate_ae_max_sniff_regress_pp": 5.0,
+                 "gate_ag_min_evicted_recall": 0.8, "gate_ag_min_resident_recall": 0.8,
+                 "gate_ag_needles": 4, "gate_ag_probe_bytes": 65536,
+                 "gate_ag_depth_buckets": 2, "gate_ag_page_tokens": 64,
+                 "gate_ag_window_tokens": 128, "gate_ag_topk_pages": 2,
+                 "gate_ag_n_heads": 2, "gate_ag_retrieval_heads": 1,
+                 "gate_ag_score_floor": 0.05, "gate_ag_max_depth_gap_pp": 5.0,
+                 "gate_ag_min_disk_reads": 2, "gate_ag_max_kv_bytes_ratio": 0.4,
+                 "gate_ag_max_bpc_delta": 0.02, "gate_ag_bn2_max": 0.5,
+                 "gate_ag_min_gzip_ratio": 0.4, "gate_ag_min_unique_5gram_ratio": 0.9,
+                 "gate_ag_seed": 11,
                  "gate_ah_parity_max_rel": 2e-6, "gate_ah_min_shapes": 6,
                  "gate_ah_min_rmsnorm_speedup": 3.0, "gate_ah_min_softmax_speedup": 2.0,
                  "gate_ah_min_toks": 5000.0, "gate_ah_min_toks_speedup": 1.5,
@@ -2153,6 +2201,82 @@ PYAE2
   else
     tail -n 60 "$log" "$test_log" "$out" >&2 2>/dev/null || true
     gate_fail AE "Gate AE: AetherHub sync / Omni curation gate failed" E_AETHER_SYNC
+  fi
+}
+
+gate_AG() {
+  exec 8>"$TEST_GATE_LOCK"
+  flock 8
+  gate_begin AG local
+  local log="${GATE_TMP}/kv_recall.log"
+  local out="${GATE_TMP}/kv_recall_gate.json"
+  reset_test_scratch
+  make -j"$NPROC" test_kv_recall >"$log" 2>&1
+  local build_rc=$?
+  if [ "$build_rc" -ne 0 ]; then
+    tail -n 20 "$log" >&2
+    gate_fail AG "Gate AG: KV recall test binary build failed" E_BUILD
+    return
+  fi
+  python3 scripts/wubu_kv_recall_gate.py \
+    --binary ./test_kv_recall \
+    --json-out "$out" \
+    --needles "$CFG_GATE_AG_NEEDLES" \
+    --probe-bytes "$CFG_GATE_AG_PROBE_BYTES" \
+    --depth-buckets "$CFG_GATE_AG_DEPTH_BUCKETS" \
+    --page-tokens "$CFG_GATE_AG_PAGE_TOKENS" \
+    --window-tokens "$CFG_GATE_AG_WINDOW_TOKENS" \
+    --topk-pages "$CFG_GATE_AG_TOPK_PAGES" \
+    --n-heads "$CFG_GATE_AG_N_HEADS" \
+    --retrieval-heads "$CFG_GATE_AG_RETRIEVAL_HEADS" \
+    --score-floor "$CFG_GATE_AG_SCORE_FLOOR" \
+    --max-bn2 "$CFG_GATE_AG_BN2_MAX" \
+    --min-evicted-recall "$CFG_GATE_AG_MIN_EVICTED_RECALL" \
+    --min-resident-recall "$CFG_GATE_AG_MIN_RESIDENT_RECALL" \
+    --max-depth-gap-pp "$CFG_GATE_AG_MAX_DEPTH_GAP_PP" \
+    --min-disk-reads "$CFG_GATE_AG_MIN_DISK_READS" \
+    --max-kv-bytes-ratio "$CFG_GATE_AG_MAX_KV_BYTES_RATIO" \
+    --max-bpc-delta "$CFG_GATE_AG_MAX_BPC_DELTA" \
+    --min-gzip-ratio "$CFG_GATE_AG_MIN_GZIP_RATIO" \
+    --min-unique-5gram-ratio "$CFG_GATE_AG_MIN_UNIQUE_5GRAM_RATIO" \
+    --seed "$CFG_GATE_AG_SEED" \
+    >>"$log" 2>&1
+  local rc=$?
+  if [ "$rc" -eq 0 ] && [ -s "$out" ] && python3 - "$out" <<'PYAG'
+import json, math, sys
+doc = json.load(open(sys.argv[1]))
+assert doc.get("schema") == "wubu.kv_recall_gate_result/1"
+assert doc.get("passed") is True
+m = doc["metrics"]
+c = doc["config"]
+for key in ("evicted_paged_recall", "resident_recall", "depth_gap_pp",
+            "heldout_bpc_delta", "max_bn2", "kv_bytes_ratio",
+            "haystack_gzip_ratio", "haystack_unique_5gram_ratio"):
+    assert math.isfinite(float(m[key])), key
+assert float(m["evicted_paged_recall"]) >= c["min_evicted_recall"]
+assert float(m["resident_recall"]) >= c["min_resident_recall"]
+assert float(m["depth_gap_pp"]) <= c["max_depth_gap_pp"]
+assert int(m["disk_reads"]) >= int(c["min_disk_reads"])
+assert float(m["kv_bytes_ratio"]) <= c["max_kv_bytes_ratio"]
+assert float(m["heldout_bpc_delta"]) <= c["max_bpc_delta"]
+assert float(m["max_bn2"]) <= c["max_bn2"]
+assert int(m["nan_inf"]) == 0
+assert int(m["needles"]) == int(c["needles"])
+assert int(m["probe_bytes"]) >= int(c["probe_bytes"])
+assert int(m["depth_buckets"]) == int(c["depth_buckets"])
+assert int(m["retrieval_heads"]) == int(c["retrieval_heads"])
+assert doc["fixtures"]["corrupt_page_rejected"] is True
+assert doc["fixtures"]["truncated_page_rejected"] is True
+assert doc["fixtures"]["head_split_ok"] is True
+assert doc["fixtures"]["always_emit_cheat_rejected"] is True
+assert doc["fixtures"]["pager_needle_bench_ok"] is True
+assert doc["fixtures"]["finite"] is True
+PYAG
+  then
+    gate_pass "Gate AG: two-regime paged-KV evicted recall OK (evicted >= ${CFG_GATE_AG_MIN_EVICTED_RECALL}, resident >= ${CFG_GATE_AG_MIN_RESIDENT_RECALL}, depth gap <= ${CFG_GATE_AG_MAX_DEPTH_GAP_PP}pp, disk reads >= ${CFG_GATE_AG_MIN_DISK_READS}, kv ratio <= ${CFG_GATE_AG_MAX_KV_BYTES_RATIO}, BPC delta <= ${CFG_GATE_AG_MAX_BPC_DELTA}, bn2 <= ${CFG_GATE_AG_BN2_MAX})" AG
+  else
+    tail -n 40 "$log" >&2
+    gate_fail AG "Gate AG: paged-KV evicted-recall gate failed" E_KV_RECALL
   fi
 }
 
@@ -3449,12 +3573,12 @@ PYEOF
 declare -A GATE_DEPS=(
   [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [D16]="F2" [H]="" [M]=""
   [N]="D16" [N0]="" [O]="E" [P]="E F1" [Q]="E" [R]="E F1 F2" [T]="N" [U]=""
-  [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O" [V]="O" [W]="E" [X]="E" [Y]="E" [Z]="E" [AA]="E" [AB]="E" [AC]="E" [AD]="E"
-  [AE]="" [AF]="E" [AH]="E" [AI]="E" [AM]="E"
+  [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O" [V]="O" [W]="E" [X]="E" [Y]="E" [Z]="E" [AA]="E" [AB]="E" [AC]="E" [AD]="E" [AG]="E" [AH]="E"
+  [AE]="" [AF]="E" [AI]="E" [AM]="E"
 )
 
-GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AH AI AM)
-SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AH AI AM)
+GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AM)
+SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AM)
 
 deps_done() {
   local id="$1" dep
