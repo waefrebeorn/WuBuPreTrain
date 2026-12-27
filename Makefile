@@ -1358,3 +1358,29 @@ eval-autoscale:
 	  --max-params "$(WUBU_AUTOSCALE_MAX_PARAMS)" \
 	  --expected-parquet "$$parquet_expect" \
 	  --out "$(WUBU_AUTOSCALE_GATE_JSON)"
+
+# ---------------------------------------------------------------------------
+# Automated unmodified external frontier benchmark gauntlet (Phase 12 Lane 1).
+# Self-test always runs; the live checkpoint plan runs when a sealed checkpoint
+# is present. Every path and suite list is overridable.
+# ---------------------------------------------------------------------------
+WUBU_FRONTIER_CKPT   ?= checkpoints/wubu.wubu
+WUBU_FRONTIER_OUT    ?= $(WUBU_GATE_DIR)/frontier_gauntlet.json
+WUBU_FRONTIER_SUITES ?= all
+
+.PHONY: eval-frontier-gauntlet
+
+eval-frontier-gauntlet:
+	@$(PYTHON) scripts/wubu_frontier_gauntlet.py --self-test --json >/dev/null
+	@if [ -s "$(WUBU_FRONTIER_CKPT)" ]; then \
+	  suites_arg=""; \
+	  if [ "$(WUBU_FRONTIER_SUITES)" != "all" ]; then \
+	    suites_arg="--suites $(WUBU_FRONTIER_SUITES)"; \
+	  fi; \
+	  $(PYTHON) scripts/wubu_frontier_gauntlet.py \
+	    --checkpoint "$(WUBU_FRONTIER_CKPT)" \
+	    --out "$(WUBU_FRONTIER_OUT)" \
+	    $$suites_arg; \
+	else \
+	  echo "eval-frontier-gauntlet: no checkpoint at $(WUBU_FRONTIER_CKPT); self-test passed"; \
+	fi
