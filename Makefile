@@ -139,6 +139,7 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_os_step_perm.c \
         src/wubu_os_resume.c \
         src/wubu_os_fetched.c \
+        src/wubu_os_versioned_memory.c \
         src/wubu_gpu_backend.c \
         src/wubu_fastpath.c \
         src/wubu_nemo_speech.c \
@@ -167,7 +168,8 @@ TEST_SUITES := aether_sync anti_larp ball_moe ball_ssm ball_ttc bitball byte_pat
                physics_bidir_live plato_absorb riemann_opt rlvr_kvfs_tool standards_gate wizard_distill \
                wizard_geodesic_blend wizard_train wubu_gpu_backend wubu_os wubu_os_agent wubu_os_fs_journal \
                wubu_os_resume wubu_os_tool_rl wubu_os_shell wubu_os_step_perm wubu_pretrain fastpath plumber_e2e \
-               wubu_os_effect_outbox wubu_os_cap_delegate wubu_os_fetched wubu_os_taint_log
+               wubu_os_effect_outbox wubu_os_cap_delegate wubu_os_fetched wubu_os_taint_log \
+               wubu_os_versioned_memory
 TEST_BINS        := $(addprefix test_,$(TEST_SUITES))
 TEST_SAN_BINS    := $(addsuffix _san,$(TEST_BINS))
 TEST_UBSAN_BINS  := $(addsuffix _ubsan,$(TEST_BINS))
@@ -213,9 +215,9 @@ SERIAL_BATCH   := $(filter $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(T
         tsan eval-regress sniff eval-wubuos eval-wizard-train eval-wizard-distill wubu_fast_san demo bench data \
         corpus clean showcase showcase-quick check-headers gate gate-config gate-report gate-manifest gate-replay \
         gate-oracle gate-fuzz gate-artifacts artifact-budget bench-scale scaling-gate make-parallel-runner \
-        eval-live-standards eval-kernel-scaling eval-hyper-rl eval-kv-recall eval-fastgemm eval-fastpath \
-        eval-wubuos-agent eval-aether-sync eval-wubuos-tool-rl eval-teacher-pool eval-wubuos-taint-log \
-        eval-anti-larp
+        eval-live-standards eval-kernel-scaling eval-hyper-rl eval-kv-recall eval-fastgemm eval-fastpath
+eval-wubuos-agent eval-aether-sync eval-wubuos-tool-rl eval-teacher-pool eval-wubuos-taint-log eval-anti-larp \
+        eval-wubuos-versioned-memory
 
 all: wubu_pretrain wubu wubuos wubu_wizard_train $(CORE_TEST_BINS)
 	@set -e; for f in wubu_pretrain wubu wubuos wubu_wizard_train $(CORE_TEST_BINS); do \
@@ -540,26 +542,27 @@ eval-wubuos-step-perm: test_wubu_os_step_perm
 WUBU_OS_SHELL_MIN_CONTRACT_CASES ?= 13
 WUBU_OS_SHELL_MIN_ESCAPE_ATTEMPTS ?= 8
 eval-wubuos-shell: test_wubu_os_shell
-	@mkdir -p $(WUBU_GATE_DIR)
 	python3 scripts/wubu_os_shell_gate.py --binary ./test_wubu_os_shell \
 	  --min-contract-cases $(WUBU_OS_SHELL_MIN_CONTRACT_CASES) \
 	  --min-escape-attempts $(WUBU_OS_SHELL_MIN_ESCAPE_ATTEMPTS) \
 	  --json-out $(WUBU_GATE_DIR)/wubuos_shell_gate.json
-
 # Agent-native filesystem journal: staging, snapshot/undo, crash-atomic commit,
 # fail-closed permission gate, and secret redaction (live wubuos CLI path).
 eval-wubuos-fs-journal: test_wubu_os_fs_journal wubuos_fast
-	@mkdir -p $(WUBU_GATE_DIR)
 	python3 scripts/wubu_os_fs_journal_gate.py \
 	  --binary ./test_wubu_os_fs_journal \
 	  --cli ./wubuos_fast \
 	  --json-out $(WUBU_GATE_DIR)/wubuos_fs_journal_gate.json
-
 # Verified wubuos checkpoint resume + provenance replay export.
 eval-wubuos-resume: test_wubu_os_resume
-	@mkdir -p $(WUBU_GATE_DIR)
 	python3 scripts/wubu_os_resume_gate.py --binary ./test_wubu_os_resume \
 	  --json-out $(WUBU_GATE_DIR)/wubuos_resume_gate.json
+# Versioned memory gate: conditional read-modify-write memory with fail-closed
+# stale-write rejection, one-step rollback and wizard-training traces.
+eval-wubuos-versioned-memory: test_wubu_os_versioned_memory
+	python3 scripts/wubu_os_versioned_memory_gate.py \
+	  --binary ./test_wubu_os_versioned_memory \
+	  --json-out $(WUBU_GATE_DIR)/wubuos_versioned_memory_gate.json
 
 # Gate AR: multi-key teacher/embedding RLHF pool (offline deterministic tests).
 WUBU_TEACHER_POOL_OUT_JSON    ?= $(WUBU_GATE_DIR)/teacher_pool_result.json

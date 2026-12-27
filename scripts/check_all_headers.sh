@@ -111,6 +111,7 @@ MANIFEST = {
         "wubu_os_fetched.h",
         "wubu_os_taint_log.h",
         "wubu_os_tool_rl.h",
+        "wubu_os_versioned_memory.h",
         "wubu_physics_scale.h",
         "wubu_plato_absorb.h",
         "wubu_plato_key.h",
