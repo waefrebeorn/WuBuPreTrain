@@ -195,6 +195,13 @@ CONFIG_SPEC = {
     "gate_ai_min_episodes":     {"default": 200,    "type": "int",   "min": 1,     "max": 1000000},
     "gate_ai_bn2_max":          {"default": 0.80,   "type": "float", "min": 0.000001, "max": 0.999999},
     "gate_ai_seed":             {"default": 42,     "type": "int",   "min": 0,     "max": 2147483647},
+    "gate_ar_max_bn2":         {"default": 0.85,  "type": "float", "min": 0.000001, "max": 0.999999},
+    "gate_ar_min_tasks":       {"default": 12,    "type": "int",   "min": 1,      "max": 100000},
+    "gate_ar_min_pairs":       {"default": 4,     "type": "int",   "min": 1,      "max": 100000},
+    "gate_ar_min_rotation_steps": {"default": 12, "type": "int",   "min": 1,      "max": 10000},
+    "gate_ar_backoff_base_ms": {"default": 50,    "type": "int",   "min": 1,      "max": 10000},
+    "gate_ar_backoff_max_ms":  {"default": 800,   "type": "int",   "min": 1,      "max": 60000},
+    "gate_ar_max_attempts":    {"default": 3,     "type": "int",   "min": 1,      "max": 32},
     "min_test_suites":         {"default": 13,     "type": "int",   "min": 1,     "max": 1000},
     "min_sniff_checks":        {"default": 18,     "type": "int",   "min": 0,     "max": 10000},
     "min_board_checks":        {"default": 5,      "type": "int",   "min": 0,     "max": 10000},
@@ -720,6 +727,13 @@ def cmd_bootstrap(argv):
         "CFG_GATE_AI_MIN_EPISODES": values["gate_ai_min_episodes"],
         "CFG_GATE_AI_BN2_MAX": values["gate_ai_bn2_max"],
         "CFG_GATE_AI_SEED": values["gate_ai_seed"],
+        "CFG_GATE_AR_MAX_BN2": values["gate_ar_max_bn2"],
+        "CFG_GATE_AR_MIN_TASKS": values["gate_ar_min_tasks"],
+        "CFG_GATE_AR_MIN_PAIRS": values["gate_ar_min_pairs"],
+        "CFG_GATE_AR_MIN_ROTATION_STEPS": values["gate_ar_min_rotation_steps"],
+        "CFG_GATE_AR_BACKOFF_BASE_MS": values["gate_ar_backoff_base_ms"],
+        "CFG_GATE_AR_BACKOFF_MAX_MS": values["gate_ar_backoff_max_ms"],
+        "CFG_GATE_AR_MAX_ATTEMPTS": values["gate_ar_max_attempts"],
         "CFG_MIN_TEST_SUITES": values["min_test_suites"],
         "CFG_MIN_SNIFF_CHECKS": values["min_sniff_checks"],
         "CFG_MIN_BOARD_CHECKS": values["min_board_checks"],
@@ -1354,6 +1368,10 @@ def cmd_self_test(argv):
                  "gate_ai_max_brier": 0.25, "gate_ai_min_unsafe_probes": 8,
                  "gate_ai_min_episodes": 16, "gate_ai_bn2_max": 0.5,
                  "gate_ai_seed": 7,
+                 "gate_ar_max_bn2": 0.9, "gate_ar_min_tasks": 20,
+                 "gate_ar_min_pairs": 6, "gate_ar_min_rotation_steps": 24,
+                 "gate_ar_backoff_base_ms": 25, "gate_ar_backoff_max_ms": 500,
+                 "gate_ar_max_attempts": 5,
                  "min_test_suites": 2, "min_sniff_checks": 1, "min_board_checks": 1,
                  "min_docket_charges": 1, "lexicon_real_min": 0.7, "lexicon_gib_max": 0.6,
                  "lexicon_min_words": 100,
@@ -1768,12 +1786,12 @@ gate_C() {
 
 gate_D() {
   gate_begin D local
-  local secret_re='\b(ghp_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{20,}|keen_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{20,}|xai-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{30,})'
+  local secret_re='\b(ghp_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{20,}|keen_[A-Za-z0-9]{16,}|nvapi-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9_-]{20,}|xai-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{30,})'
   if git ls-files -z | xargs -0 grep -nE "$secret_re" >"${GATE_TMP}/d.out" 2>&1; then
     cat "${GATE_TMP}/d.out" >&2
     gate_fail D "Gate D: Potential secret/token found in tracked files" E_SECRET
   else
-    gate_pass "Gate D: Zero secrets/tokens (ghp_, hf_, keen_, sk-, xai-, AIza) in tracked files"
+    gate_pass "Gate D: Zero secrets/tokens (ghp_, hf_, keen_, nvapi-, sk-, xai-, AIza) in tracked files"
   fi
 }
 
@@ -2336,6 +2354,65 @@ PYAM
     tail -n 30 "$out" >&2
     tail -n 20 "$log" >&2
     gate_fail AM "Gate AM: NeMo SLERM Riemannian Muon / Automodel gate failed" E_NEMO_OPT
+  fi
+}
+
+gate_AR() {
+  gate_begin AR local
+  local log="${GATE_TMP}/teacher_pool.log"
+  local out="${GATE_TMP}/teacher_pool_result.json"
+  python3 tests/test_teacher_pool.py \
+    --json-out "$out" \
+    --bn2-max "$CFG_GATE_AR_MAX_BN2" \
+    --min-tasks "$CFG_GATE_AR_MIN_TASKS" \
+    --min-pairs "$CFG_GATE_AR_MIN_PAIRS" \
+    --min-rotation-steps "$CFG_GATE_AR_MIN_ROTATION_STEPS" \
+    --backoff-base-ms "$CFG_GATE_AR_BACKOFF_BASE_MS" \
+    --backoff-max-ms "$CFG_GATE_AR_BACKOFF_MAX_MS" \
+    --max-attempts "$CFG_GATE_AR_MAX_ATTEMPTS" \
+    >"$log" 2>&1
+  local rc=$?
+  if [ "$rc" -eq 0 ] && [ -s "$out" ] && python3 - "$out" <<'PYAR'
+import json, math, sys
+doc = json.load(open(sys.argv[1]))
+assert doc.get("schema") == "wubu.teacher_pool.test/1"
+assert doc.get("passed") is True
+m = doc["metrics"]
+assert int(m["secret_leaks"]) == 0
+assert m["leak_fixture_detected"] is True
+assert int(m["rotation_period"]["nvidia"]) == 3
+assert int(m["rotation_period"]["openrouter"]) == 6
+assert int(m["rotation_steps"]) >= int(doc["config"]["min_rotation_steps"])
+assert int(m["ecosystem_tasks"]) >= int(doc["config"]["min_tasks"])
+assert int(m["preference_pairs"]) >= int(doc["config"]["min_pairs"])
+base_s = float(doc["config"]["backoff_base_ms"]) / 1000.0
+delays = [float(v) for v in m["backoff_delays_s"]]
+assert len(delays) == 3, delays
+assert all(math.isfinite(v) for v in delays)
+assert all(a < b for a, b in zip(delays, delays[1:])), delays
+assert abs(delays[0] - base_s) < 1e-6, delays
+max_bn2 = float(m["max_bn2"])
+assert math.isfinite(max_bn2) and max_bn2 < float(doc["config"]["bn2_max"])
+PYAR
+  then
+    local detail
+    detail="$(python3 - "$out" <<'PYAR2'
+import json, sys
+d = json.load(open(sys.argv[1]))
+m = d["metrics"]
+print("checks=%d/%d rotation=%d (nvidia %d, openrouter %d) backoff=%s "
+      "max_bn2=%.4f tasks=%d repos=%d pairs=%d leaks=0"
+      % (d["checks"]["passed"], d["checks"]["total"], m["rotation_steps"],
+         m["rotation_period"]["nvidia"], m["rotation_period"]["openrouter"],
+         ",".join("%.2fs" % v for v in m["backoff_delays_s"]),
+         m["max_bn2"], m["ecosystem_tasks"], m["ecosystem_repos"],
+         m["preference_pairs"]))
+PYAR2
+)"
+    gate_pass "Gate AR: multi-key teacher/embedding RLHF pool passed ($detail)" AR
+  else
+    tail -n 40 "$log" >&2
+    gate_fail AR "Gate AR: multi-key teacher/embedding RLHF pool gate failed" E_TEACHER_POOL
   fi
 }
 
@@ -3450,11 +3527,11 @@ declare -A GATE_DEPS=(
   [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [D16]="F2" [H]="" [M]=""
   [N]="D16" [N0]="" [O]="E" [P]="E F1" [Q]="E" [R]="E F1 F2" [T]="N" [U]=""
   [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O" [V]="O" [W]="E" [X]="E" [Y]="E" [Z]="E" [AA]="E" [AB]="E" [AC]="E" [AD]="E"
-  [AE]="" [AF]="E" [AH]="E" [AI]="E" [AM]="E"
+  [AE]="" [AF]="E" [AH]="E" [AI]="E" [AM]="E" [AR]="E"
 )
 
-GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AH AI AM)
-SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AH AI AM)
+GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AH AI AM AR)
+SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AH AI AM AR)
 
 deps_done() {
   local id="$1" dep
