@@ -179,6 +179,17 @@ CONFIG_SPEC = {
     "gate_ah_workers":         {"default": 4,     "type": "int",   "min": 1,      "max": 64},
     "gate_ah_trials":          {"default": 2,     "type": "int",   "min": 1,      "max": 32},
     "gate_ah_model_iters":     {"default": 2000,  "type": "int",   "min": 1,      "max": 100000},
+    "gate_aq_frames":          {"default": 128,   "type": "int",   "min": 4,      "max": 4096},
+    "gate_aq_seed":            {"default": 20261227, "type": "int", "min": 0,     "max": 2147483647},
+    "gate_aq_min_snr_db":      {"default": 30.0,  "type": "float", "min": 0.0,    "max": 300.0},
+    "gate_aq_fd_tol":          {"default": 1e-6,  "type": "float", "min": 0.0,    "max": 1.0},
+    "gate_aq_bn2_max":         {"default": 0.85,  "type": "float", "min": 0.000001, "max": 0.999999},
+    "gate_aq_max_rtf":         {"default": 0.10,  "type": "float", "min": 0.0,    "max": 10.0},
+    "gate_aq_vad_attack":      {"default": 2,     "type": "int",   "min": 1,      "max": 64},
+    "gate_aq_vad_hangover":    {"default": 3,     "type": "int",   "min": 1,      "max": 64},
+    "gate_aq_barge_confirm":   {"default": 2,     "type": "int",   "min": 1,      "max": 64},
+    "gate_aq_barge_timeout":   {"default": 6,     "type": "int",   "min": 1,      "max": 128},
+    "gate_aq_min_tool_turns":  {"default": 1,     "type": "int",   "min": 1,      "max": 64},
     "min_test_suites":         {"default": 13,     "type": "int",   "min": 1,     "max": 1000},
     "min_sniff_checks":        {"default": 18,     "type": "int",   "min": 0,     "max": 10000},
     "min_board_checks":        {"default": 5,      "type": "int",   "min": 0,     "max": 10000},
@@ -669,6 +680,17 @@ def cmd_bootstrap(argv):
         "CFG_GATE_AH_WORKERS": values["gate_ah_workers"],
         "CFG_GATE_AH_TRIALS": values["gate_ah_trials"],
         "CFG_GATE_AH_MODEL_ITERS": values["gate_ah_model_iters"],
+        "CFG_GATE_AQ_FRAMES": values["gate_aq_frames"],
+        "CFG_GATE_AQ_SEED": values["gate_aq_seed"],
+        "CFG_GATE_AQ_MIN_SNR_DB": values["gate_aq_min_snr_db"],
+        "CFG_GATE_AQ_FD_TOL": values["gate_aq_fd_tol"],
+        "CFG_GATE_AQ_BN2_MAX": values["gate_aq_bn2_max"],
+        "CFG_GATE_AQ_MAX_RTF": values["gate_aq_max_rtf"],
+        "CFG_GATE_AQ_VAD_ATTACK": values["gate_aq_vad_attack"],
+        "CFG_GATE_AQ_VAD_HANGOVER": values["gate_aq_vad_hangover"],
+        "CFG_GATE_AQ_BARGE_CONFIRM": values["gate_aq_barge_confirm"],
+        "CFG_GATE_AQ_BARGE_TIMEOUT": values["gate_aq_barge_timeout"],
+        "CFG_GATE_AQ_MIN_TOOL_TURNS": values["gate_aq_min_tool_turns"],
         "CFG_MIN_TEST_SUITES": values["min_test_suites"],
         "CFG_MIN_SNIFF_CHECKS": values["min_sniff_checks"],
         "CFG_MIN_BOARD_CHECKS": values["min_board_checks"],
@@ -1275,6 +1297,12 @@ def cmd_self_test(argv):
                  "gate_ah_max_bpc_delta": 0.01, "gate_ah_min_worker_scaling": 1.2,
                  "gate_ah_max_contention_drop": 0.25, "gate_ah_workers": 2,
                  "gate_ah_trials": 1, "gate_ah_model_iters": 100,
+                 "gate_aq_frames": 16, "gate_aq_seed": 7,
+                 "gate_aq_min_snr_db": 20.0, "gate_aq_fd_tol": 1e-5,
+                 "gate_aq_bn2_max": 0.9, "gate_aq_max_rtf": 1.0,
+                 "gate_aq_vad_attack": 2, "gate_aq_vad_hangover": 2,
+                 "gate_aq_barge_confirm": 2, "gate_aq_barge_timeout": 4,
+                 "gate_aq_min_tool_turns": 1,
                  "min_test_suites": 2, "min_sniff_checks": 1, "min_board_checks": 1,
                  "min_docket_charges": 1, "lexicon_real_min": 0.7, "lexicon_gib_max": 0.6,
                  "lexicon_min_words": 100,
@@ -2111,6 +2139,81 @@ PYAH
   else
     tail -n 40 "$log" >&2
     gate_fail AH "Gate AH: hot-path fusion / fastpath throughput gate failed" E_FASTPATH
+  fi
+}
+
+gate_AQ() {
+  exec 8>"$TEST_GATE_LOCK"
+  flock 8
+  gate_begin AQ local
+  local log="${GATE_TMP}/nemo_speech.log"
+  local out="${GATE_TMP}/nemo_speech.out"
+  reset_test_scratch
+  make -j"$NPROC" test_nemo_speech >"$log" 2>&1
+  local build_rc=$?
+  if [ "$build_rc" -ne 0 ]; then
+    tail -n 20 "$log" >&2
+    gate_fail AQ "Gate AQ: nemo_speech test binary build failed" E_BUILD
+    return
+  fi
+  ./test_nemo_speech \
+    --seed "$CFG_GATE_AQ_SEED" \
+    --frames "$CFG_GATE_AQ_FRAMES" \
+    --snr-min "$CFG_GATE_AQ_MIN_SNR_DB" \
+    --fd-tol "$CFG_GATE_AQ_FD_TOL" \
+    --bn2-max "$CFG_GATE_AQ_BN2_MAX" \
+    --max-rtf "$CFG_GATE_AQ_MAX_RTF" \
+    --vad-attack "$CFG_GATE_AQ_VAD_ATTACK" \
+    --vad-hangover "$CFG_GATE_AQ_VAD_HANGOVER" \
+    --barge-confirm "$CFG_GATE_AQ_BARGE_CONFIRM" \
+    --barge-timeout "$CFG_GATE_AQ_BARGE_TIMEOUT" \
+    --min-tool-turns "$CFG_GATE_AQ_MIN_TOOL_TURNS" >"$out" 2>>"$log"
+  local rc=$?
+  if [ "$rc" -eq 0 ] && python3 - "$out" \
+       "$CFG_GATE_AQ_MIN_SNR_DB" "$CFG_GATE_AQ_FD_TOL" "$CFG_GATE_AQ_BN2_MAX" \
+       "$CFG_GATE_AQ_MAX_RTF" "$CFG_GATE_AQ_BARGE_TIMEOUT" \
+       "$CFG_GATE_AQ_MIN_TOOL_TURNS" <<'PYAQ'
+import json, math, sys
+txt = open(sys.argv[1], errors="ignore").read()
+marker = "NEMO_SPEECH_GATE_JSON "
+payload = None
+for line in txt.splitlines():
+    idx = line.find(marker)
+    if idx >= 0:
+        payload = line[idx + len(marker):].strip()
+        break
+assert payload is not None, "missing NEMO_SPEECH_GATE_JSON"
+doc = json.loads(payload)
+min_snr = float(sys.argv[2])
+fd_tol = float(sys.argv[3])
+bn2_max = float(sys.argv[4])
+max_rtf = float(sys.argv[5])
+barge_timeout = int(sys.argv[6])
+min_tool_turns = int(sys.argv[7])
+assert doc.get("schema") == "wubu.nemo_speech_gate/1"
+for key in ("reconstruction_snr_db", "fd_rel_err", "max_bn2", "rtf"):
+    assert math.isfinite(float(doc[key])), key
+assert float(doc["reconstruction_snr_db"]) >= min_snr
+assert float(doc["fd_rel_err"]) < fd_tol
+assert float(doc["max_bn2"]) < bn2_max
+assert float(doc["rtf"]) < max_rtf
+assert int(doc["vad_triggered"]) == 1
+assert int(doc["barge_in_events"]) >= 1
+assert 1 <= int(doc["barge_in_latency_frames"]) <= barge_timeout
+assert int(doc["tool_turns_submitted"]) >= min_tool_turns
+assert int(doc["tool_turns_accepted"]) >= min_tool_turns
+assert int(doc["tool_turns_rejected"]) == 0
+assert int(doc["planted_low_snr_rejected"]) == 1
+assert int(doc["planted_nan_rejected"]) == 1
+assert int(doc["planted_stall_rejected"]) == 1
+assert int(doc["finite"]) == 1
+PYAQ
+  then
+    gate_pass "Gate AQ: hyperbolic acoustic front-end (SNR >= ${CFG_GATE_AQ_MIN_SNR_DB} dB, FD grad < ${CFG_GATE_AQ_FD_TOL}, max_bn2 < ${CFG_GATE_AQ_BN2_MAX}, RTF < ${CFG_GATE_AQ_MAX_RTF}), causal VAD + barge-in, wubuos tool turns, and planted low-SNR/NaN/stall fixtures rejected" AQ
+  else
+    tail -n 30 "$out" >&2
+    tail -n 20 "$log" >&2
+    gate_fail AQ "Gate AQ: NeMo SLERM hyperbolic speech / voice-agent gate failed" E_NEMO_SPEECH
   fi
 }
 
@@ -3158,11 +3261,11 @@ declare -A GATE_DEPS=(
   [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [D16]="F2" [H]="" [M]=""
   [N]="D16" [N0]="" [O]="E" [P]="E F1" [Q]="E" [R]="E F1 F2" [T]="N" [U]=""
   [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O" [V]="O" [W]="E" [X]="E" [Y]="E" [Z]="E" [AA]="E" [AB]="E" [AC]="E" [AD]="E"
-  [AE]="" [AH]="E"
+  [AE]="" [AH]="E" [AQ]=""
 )
 
-GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AH)
-SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AH)
+GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AH AQ)
+SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AH AQ)
 
 deps_done() {
   local id="$1" dep
