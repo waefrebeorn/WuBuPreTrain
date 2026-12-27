@@ -205,6 +205,38 @@ static ParityReport run_parity_shapes(void)
 /* ISA forcing must fail closed                                              */
 /* ------------------------------------------------------------------------- */
 
+/* Planted-failure fixture: invalid/NaN/out-of-range configuration must be
+ * rejected by validation rather than silently producing garbage output. */
+static int check_planted_config_rejected(void)
+{
+    WuBuFastPathCfg base;
+    wubu_fastpath_cfg_default(&base, 32u);
+    int rejected = 0;
+
+    WuBuFastPathCfg bad = base;
+    bad.eps = NAN;
+    if (wubu_fastpath_cfg_validate(&bad) != 0) rejected++;
+    bad = base;
+    bad.clamp_min = 1.0f;
+    bad.clamp_max = 0.0f;
+    if (wubu_fastpath_cfg_validate(&bad) != 0) rejected++;
+    bad = base;
+    bad.scale_step = -1.0f;
+    if (wubu_fastpath_cfg_validate(&bad) != 0) rejected++;
+    bad = base;
+    bad.isa = (WuBuFastPathIsa)99;
+    if (wubu_fastpath_cfg_validate(&bad) != 0) rejected++;
+
+    float x[32], w[32], y[32];
+    for (int i = 0; i < 32; i++) { x[i] = 1.0f; w[i] = 1.0f; y[i] = 0.0f; }
+    bad = base;
+    bad.eps = NAN;
+    if (wubu_fastpath_rmsnorm_scale_f32(&bad, x, w, 1.0f, y, NULL, 1u, 32u) != -1) {
+        return 0;
+    }
+    return rejected == 4;
+}
+
 static int check_forced_unsupported_rejected(int *rejected_out)
 {
     int ok = 1;
@@ -334,6 +366,9 @@ static int unit_tests(void)
     CHECK(check_forced_unsupported_rejected(&rejected),
           "forced unsupported ISA was not rejected (rejected=%d)", rejected);
     printf("forced unsupported ISA rejection: PASS (%d probes)\n", rejected);
+    CHECK(check_planted_config_rejected(),
+          "planted invalid/NaN fastpath configuration was not rejected");
+    printf("planted invalid configuration rejection: PASS\n");
 
     ParityReport rep = run_parity_shapes();
     CHECK(rep.failures == 0 && rep.nonfinite == 0,
@@ -544,6 +579,7 @@ static int gate_bench_mode(int argc, char **argv)
     WuBuFastPathIsa detected = wubu_fastpath_detect_isa();
     int rejected = 0;
     int reject_ok = check_forced_unsupported_rejected(&rejected);
+    int planted_ok = check_planted_config_rejected();
     (void)wubu_fastpath_set_forced_isa(WUBU_FASTPATH_AUTO);
 
     ParityReport rep = run_parity_shapes();
@@ -623,6 +659,7 @@ static int gate_bench_mode(int argc, char **argv)
     printf("FASTPATH_JSON {\"schema\":\"wubu.fastpath_gate_bench/1\","
            "\"detected_isa\":\"%s\",\"active_isa\":\"%s\","
            "\"forced_unsupported_rejected\":%s,"
+           "\"planted_config_rejected\":%s,"
            "\"parity\":{\"shapes\":%zu,\"max_rel_err\":%.12g,\"nonfinite\":%d,\"failures\":%d},"
            "\"rmsnorm\":{\"scalar_us\":%.12g,\"fused_us\":%.12g,\"speedup\":%.12g,\"max_rel_err\":%.12g},"
            "\"softmax\":{\"scalar_us\":%.12g,\"fused_us\":%.12g,\"speedup\":%.12g,\"max_rel_err\":%.12g},"
@@ -635,6 +672,7 @@ static int gate_bench_mode(int argc, char **argv)
            "\"finite\":%s}\n",
            wubu_fastpath_isa_name(detected), wubu_fastpath_isa_name(wubu_fastpath_active_isa()),
            reject_ok ? "true" : "false",
+           planted_ok ? "true" : "false",
            rep.shapes, rep.max_rel, rep.nonfinite, rep.failures,
            rms_sc_us, rms_fu_us, rms_speedup, rms_par,
            sm_sc_us, sm_fu_us, sm_speedup, sm_par,

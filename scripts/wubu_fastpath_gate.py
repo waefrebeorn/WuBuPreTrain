@@ -138,6 +138,11 @@ def measure_bench(gate, binary, args):
     gate.check("forced_unsupported_rejected",
                1 if rec.get("forced_unsupported_rejected") is True else 0, 1, "==",
                rec.get("forced_unsupported_rejected") is True)
+    if rec.get("planted_config_rejected") is not True:
+        gate.fail_harness("planted invalid/NaN configuration was not rejected")
+    gate.check("planted_config_rejected",
+               1 if rec.get("planted_config_rejected") is True else 0, 1, "==",
+               rec.get("planted_config_rejected") is True)
 
     parity = rec.get("parity") or {}
     shapes = parity.get("shapes")

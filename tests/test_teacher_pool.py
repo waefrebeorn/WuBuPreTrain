@@ -206,6 +206,8 @@ def test_planted_leak_fixture():
     })
     detected = POOL.scan_secret_leaks(leaky_artifact, PLANTED_SECRETS)
     assert detected, "planted credential leak must be detected"
+    # Measure the fixture result instead of hardcoding it in the report writer.
+    METRICS["leak_fixture_detected"] = bool(detected)
     raised = False
     try:
         POOL.assert_no_secret_leaks(leaky_artifact, PLANTED_SECRETS, context="planted")
@@ -576,8 +578,6 @@ def main(argv=None) -> int:
                    "failed": len(CHECKS) - passed},
         "failures": failures,
         "metrics": {
-            "secret_leaks": 0 if not failures else 1,
-            "leak_fixture_detected": True,
             "rotation_steps": int(metrics.get("rotation_steps", 0)),
             "rotation_period": {
                 "nvidia": int(metrics.get("nvidia_rotation_period", 0)),
@@ -607,6 +607,17 @@ def main(argv=None) -> int:
     except POOL.SecretLeakError as exc:
         print("FAIL %s" % exc, file=sys.stderr)
         return 1
+    # Measure the final artifact scan instead of assuming zero leaks.
+    final_leaks = POOL.scan_secret_leaks(text, PLANTED_SECRETS)
+    if final_leaks:
+        print("FAIL test result contains %d leak(s)" % len(final_leaks),
+              file=sys.stderr)
+        return 1
+    document["metrics"]["secret_leaks"] = len(final_leaks)
+    document["metrics"]["leak_fixture_detected"] = bool(
+        METRICS.get("leak_fixture_detected", False))
+    text = POOL.redact_text(json.dumps(document, indent=2, sort_keys=True),
+                            PLANTED_SECRETS) + "\n"
     if args.json_out:
         Path(args.json_out).write_text(text, encoding="utf-8")
     print("teacher_pool tests: %d/%d checks passed, thresholds=%s"
