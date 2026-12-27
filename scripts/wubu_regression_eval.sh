@@ -234,6 +234,12 @@ CONFIG_SPEC = {
     "gate_af_d12_min_accuracy_pct": {"default": 55.0, "type": "float", "min": 0.0, "max": 100.0},
     "gate_af_family_floor_pct": {"default": 40.0,  "type": "float", "min": 0.0,   "max": 100.0},
     "gate_af_alpha":           {"default": 0.05,     "type": "float", "min": 0.0000001, "max": 0.5},
+    "gate_ap_bn2_max":         {"default": 0.80,     "type": "float", "min": 0.000001, "max": 0.999999},
+    "gate_ap_min_trace_clusters": {"default": 2,     "type": "int",   "min": 1,     "max": 64},
+    "gate_ap_min_eval_passed": {"default": 3,        "type": "int",   "min": 1,     "max": 10000},
+    "gate_ap_min_author_gaps": {"default": 3,        "type": "int",   "min": 1,     "max": 64},
+    "gate_ap_train_steps":     {"default": 2,        "type": "int",   "min": 1,     "max": 1000},
+    "gate_ap_seed":            {"default": 42,       "type": "int",   "min": 0,     "max": 2147483647},
     "lexicon_real_min":        {"default": 0.80,   "type": "float", "min": 0.0,   "max": 1.0},
     "lexicon_gib_max":         {"default": 0.50,   "type": "float", "min": 0.0,   "max": 1.0},
     "lexicon_min_words":       {"default": 2000,   "type": "int",   "min": 1,     "max": 1000000},
@@ -759,6 +765,12 @@ def cmd_bootstrap(argv):
         "CFG_GATE_AF_D12_MIN_ACCURACY_PCT": values["gate_af_d12_min_accuracy_pct"],
         "CFG_GATE_AF_FAMILY_FLOOR_PCT": values["gate_af_family_floor_pct"],
         "CFG_GATE_AF_ALPHA": values["gate_af_alpha"],
+        "CFG_GATE_AP_BN2_MAX": values["gate_ap_bn2_max"],
+        "CFG_GATE_AP_MIN_TRACE_CLUSTERS": values["gate_ap_min_trace_clusters"],
+        "CFG_GATE_AP_MIN_EVAL_PASSED": values["gate_ap_min_eval_passed"],
+        "CFG_GATE_AP_MIN_AUTHOR_GAPS": values["gate_ap_min_author_gaps"],
+        "CFG_GATE_AP_TRAIN_STEPS": values["gate_ap_train_steps"],
+        "CFG_GATE_AP_SEED": values["gate_ap_seed"],
         "CFG_LEXICON_REAL_MIN": values["lexicon_real_min"],
         "CFG_LEXICON_GIB_MAX": values["lexicon_gib_max"],
         "CFG_LEXICON_MIN_WORDS": values["lexicon_min_words"],
@@ -1392,6 +1404,12 @@ def cmd_self_test(argv):
                  "gate_af_d12_min_accuracy_pct": 50.0,
                  "gate_af_family_floor_pct": 35.0,
                  "gate_af_alpha": 0.01,
+                 "gate_ap_bn2_max": 0.8,
+                 "gate_ap_min_trace_clusters": 2,
+                 "gate_ap_min_eval_passed": 2,
+                 "gate_ap_min_author_gaps": 2,
+                 "gate_ap_train_steps": 2,
+                 "gate_ap_seed": 7,
                  "artifact_budget_mb": 10.0,
                  "history_max_records": 5, "seed": 7, "fuzz_lengths": 10,
                  "fuzz_seed": 9, "offline": "online"}
@@ -2336,6 +2354,131 @@ PYAM
     tail -n 30 "$out" >&2
     tail -n 20 "$log" >&2
     gate_fail AM "Gate AM: NeMo SLERM Riemannian Muon / Automodel gate failed" E_NEMO_OPT
+  fi
+}
+
+gate_AP() {
+  exec 8>"$TEST_GATE_LOCK"
+  flock 8
+  gate_begin AP local
+  local dir="${GATE_TMP}/ap"
+  mkdir -p "$dir"
+  local log="${dir}/nemo_guard_eval.log"
+  local out="${dir}/nemo_guard_eval.out"
+  local ok=1
+  reset_test_scratch
+  if ! make -j"$NPROC" test_nemo_guard_eval >"$log" 2>&1; then
+    tail -n 20 "$log" >&2
+    gate_fail AP "Gate AP: nemo_guard_eval test binary build failed" E_BUILD
+    return
+  fi
+  if ! ./test_nemo_guard_eval --seed "$CFG_GATE_AP_SEED" >"$out" 2>>"$log"; then
+    ok=0
+  fi
+  if [ "$ok" -eq 1 ] && ! python3 - "$out" "$CFG_GATE_AP_BN2_MAX" \
+       "$CFG_GATE_AP_MIN_TRACE_CLUSTERS" "$CFG_GATE_AP_MIN_EVAL_PASSED" \
+       "$CFG_GATE_AP_MIN_AUTHOR_GAPS" <<'PYAP'
+import json, math, sys
+txt = open(sys.argv[1], errors="ignore").read()
+marker = "NEMO_GUARD_EVAL_GATE_JSON "
+payload = None
+for line in txt.splitlines():
+    idx = line.find(marker)
+    if idx >= 0:
+        payload = line[idx + len(marker):].strip()
+        break
+assert payload is not None, "missing NEMO_GUARD_EVAL_GATE_JSON"
+doc = json.loads(payload)
+assert doc.get("schema") == "wubu.nemo_guard_eval_gate/1"
+assert int(doc["failed"]) == 0 and int(doc["passed"]) > 0
+assert int(doc["planted_fixtures_rejected"]) == 3
+assert int(doc["guard_blocked"]) >= 1
+assert int(doc["guard_rewritten"]) >= 1
+assert int(doc["switch_routed"]) >= 1 and int(doc["switch_overbudget"]) >= 1
+assert int(doc["lens_json_ok"]) == 1
+assert math.isfinite(float(doc["lens_bn2"]))
+assert 0.0 <= float(doc["lens_bn2"]) <= float(sys.argv[2])
+assert math.isfinite(float(doc["lens_entropy"])) and float(doc["lens_entropy"]) >= 0.0
+assert math.isfinite(float(doc["lens_effective_rank"])) and float(doc["lens_effective_rank"]) >= 0.0
+assert int(doc["trace_clusters"]) >= int(sys.argv[3])
+assert int(doc["trace_dominant_ok"]) == 1
+assert int(doc["eval_passed"]) >= int(sys.argv[4])
+assert int(doc["author_gaps"]) >= int(sys.argv[5])
+assert int(doc["live_guard_blocked"]) == 1
+assert int(doc["live_guard_rewritten"]) == 1
+assert int(doc["finite"]) == 1
+PYAP
+  then
+    ok=0
+  fi
+
+  if [ "$ok" -eq 1 ]; then
+    if ! ensure_fast_build; then
+      ok=0
+    elif ! make -j"$NPROC" wubuos_fast >"$dir/build_os.log" 2>&1; then
+      ok=0
+    else
+      python3 - "$dir/corpus.txt" <<'PYCORPUS'
+import sys
+open(sys.argv[1], "w", encoding="utf-8").write("wubu hyperbolic geometry guardrails corpus " * 200)
+PYCORPUS
+      local ckpt="${dir}/tiny.wubu"
+      if ! "$FAST_BIN" --train "$dir/corpus.txt" --scale tiny \
+            --steps "$CFG_GATE_AP_TRAIN_STEPS" --batch 2 --workers 1 \
+            --seed "$CFG_GATE_AP_SEED" --save "$ckpt" >"$dir/train.log" 2>&1; then
+        ok=0
+      elif ! "$FAST_BIN" --load "$ckpt" --prompt "ROMEO:" --tokens 4 \
+            --seed "$CFG_GATE_AP_SEED" --guardrails \
+            --guard-rewrite-from ":" --guard-rewrite-to ";" \
+            --lens-json "$dir/lens_rewrite.json" >"$dir/gen_rw.out" 2>"$dir/gen_rw.err"; then
+        ok=0
+      else
+        set +e
+        "$FAST_BIN" --load "$ckpt" --prompt "ROMEO:" --tokens 4 \
+          --seed "$CFG_GATE_AP_SEED" --guardrails --guard-max-radius 0.000001 \
+          --lens-json "$dir/lens_block.json" >"$dir/gen_blk.out" 2>"$dir/gen_blk.err"
+        local blk_rc=$?
+        set -e
+        if [ "$blk_rc" -ne 2 ]; then
+          ok=0
+        elif ! python3 - "$dir/lens_rewrite.json" "$dir/lens_block.json" <<'PYLENS'
+import json, math, sys
+
+def reject(token):
+    raise ValueError("non-finite JSON constant: " + token)
+
+def load(path):
+    with open(path, "r", encoding="utf-8") as handle:
+        return json.load(handle, parse_constant=reject)
+
+rw = load(sys.argv[1])
+blk = load(sys.argv[2])
+for doc in (rw, blk):
+    assert doc.get("schema") == "wubu.lens.snapshot", doc
+    assert doc.get("finite") is True, doc
+    assert int(doc["shell_count"]) >= 1, doc
+    assert len(doc["curvature"]) == int(doc["shell_count"]), doc
+    for key in ("max_bn2", "effective_rank", "entropy", "token_latency_ms"):
+        assert math.isfinite(float(doc[key])), key
+    for c in doc["curvature"]:
+        assert math.isfinite(float(c)) and float(c) >= 0.0, c
+assert int(blk["guard_blocks"]) >= 1, blk
+assert int(rw["guard_blocks"]) == 0, rw
+PYLENS
+        then
+          ok=0
+        fi
+      fi
+    fi
+  fi
+
+  if [ "$ok" -eq 1 ]; then
+    gate_pass "Gate AP: geodesic guardrails (radial/angular/lexical allow-block-rewrite), Switchyard pressure/latency routing, Lens live max_bn2/curvature/rank/entropy JSON, Trace Compass two-cluster recovery, Evaluator JSONL scoring + Eval-Author gaps, planted guard/switch/lens fixtures rejected, live wubu_fast --guardrails/--lens-json verified" AP
+  else
+    cat "$dir/nemo_guard_eval.log" >&2 2>/dev/null || true
+    tail -n 30 "$out" >&2 2>/dev/null || true
+    tail -n 20 "$dir/train.log" "$dir/gen_rw.err" "$dir/gen_blk.err" >&2 2>/dev/null || true
+    gate_fail AP "Gate AP: NeMo SLERM guardrails/switchyard/lens/evaluator gate failed" E_NEMO_GUARD
   fi
 }
 
@@ -3450,11 +3593,11 @@ declare -A GATE_DEPS=(
   [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [D16]="F2" [H]="" [M]=""
   [N]="D16" [N0]="" [O]="E" [P]="E F1" [Q]="E" [R]="E F1 F2" [T]="N" [U]=""
   [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O" [V]="O" [W]="E" [X]="E" [Y]="E" [Z]="E" [AA]="E" [AB]="E" [AC]="E" [AD]="E"
-  [AE]="" [AF]="E" [AH]="E" [AI]="E" [AM]="E"
+  [AE]="" [AF]="E" [AH]="E" [AI]="E" [AM]="E" [AP]="E"
 )
 
-GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AH AI AM)
-SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AH AI AM)
+GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AH AI AM AP)
+SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AH AI AM AP)
 
 deps_done() {
   local id="$1" dep

@@ -13,6 +13,7 @@
 #include "wubu_elastic_loop.h"
 #include "wubu_riemann_opt.h"
 #include "wubu_nemo_opt.h"
+#include "wubu_nemo_guard_eval.h"
 #include "wubu_gpu_backend.h"
 /* The live CLI binary links the tested core module translation units directly so
  * --ttc-budget and --curriculum execute the exact same implementations that the
@@ -2465,7 +2466,10 @@ static void print_usage(const char *prog)
     printf("  LogP:   %s --eval-logprobs <ckpt.wubu> [--stdin-jsonl] [--loops K]\n", prog);
     printf("  Infer:  %s --load <ckpt.wubu> --prompt \"...\" [--tokens N] [--max-tokens N] [--temp T] [--top-p P]\n"
            "             [--top-k K] [--seed S] [--spec-mtp] [--infer-mode ar|mtp|diffusion|ttc|loop|chat|fim|tool|embed|omni]\n"
-           "             [--tool-name NAME] [--tool-exec] [--loops K] [--contrastive-loop gamma] [--ttc-budget N]\n", prog);
+           "             [--tool-name NAME] [--tool-exec] [--loops K] [--contrastive-loop gamma] [--ttc-budget N]\n"
+           "             [--guardrails] [--guard-curvature C] [--guard-max-radius F] [--guard-max-bn2 F]\n"
+           "             [--guard-block-pattern S] [--guard-rewrite-from S] [--guard-rewrite-to S]\n"
+           "             [--lens-json <out.json>]\n", prog);
     printf("  RLVR:   %s [--load <ckpt.wubu>] --rlvr-grpo [--grpo-group-size G] [--grpo-beta B]\n"
            "             [--grpo-steps N] [--grpo-lr F] [--grpo-tasks P] [--grpo-epochs E] [--save <out.wubu>]\n", prog);
     printf("  KVFS:   %s --kv-fs-dir <dir> [--kv-fs-tokens N] [--kv-fs-needles N] [--kv-fs-topk K]\n"
@@ -2993,6 +2997,14 @@ int main(int argc, char **argv)
     bool     nemo_holo = true;
     bool     nemo_adam_baseline = false;
     const char *nemo_manifest_path = NULL;
+    bool     guardrails = false;
+    double   guard_curvature = 0.0;
+    double   guard_max_radius = 0.0;
+    double   guard_max_bn2 = 0.0;
+    const char *guard_block_pattern = NULL;
+    const char *guard_rewrite_from = NULL;
+    const char *guard_rewrite_to = NULL;
+    const char *lens_json_path = NULL;
     const char *infer_mode = NULL;
     const char *tool_name = "wubu";
     bool   tool_exec     = false;
@@ -3097,6 +3109,27 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--nemo-adam-baseline") == 0)          nemo_adam_baseline = true;
         else if (strcmp(argv[i], "--nemo-manifest") == 0 && i + 1 < argc)
             nemo_manifest_path = argv[++i];
+        else if (strcmp(argv[i], "--guardrails") == 0)                guardrails = true;
+        else if (strcmp(argv[i], "--guard-curvature") == 0 && i + 1 < argc) {
+            guard_curvature = atof(argv[++i]);
+            if (!(guard_curvature > 0.0)) guard_curvature = 0.0;
+        }
+        else if (strcmp(argv[i], "--guard-max-radius") == 0 && i + 1 < argc) {
+            guard_max_radius = atof(argv[++i]);
+            if (!(guard_max_radius > 0.0)) guard_max_radius = 0.0;
+        }
+        else if (strcmp(argv[i], "--guard-max-bn2") == 0 && i + 1 < argc) {
+            guard_max_bn2 = atof(argv[++i]);
+            if (!(guard_max_bn2 > 0.0) || guard_max_bn2 >= 1.0) guard_max_bn2 = 0.0;
+        }
+        else if (strcmp(argv[i], "--guard-block-pattern") == 0 && i + 1 < argc)
+            guard_block_pattern = argv[++i];
+        else if (strcmp(argv[i], "--guard-rewrite-from") == 0 && i + 1 < argc)
+            guard_rewrite_from = argv[++i];
+        else if (strcmp(argv[i], "--guard-rewrite-to") == 0 && i + 1 < argc)
+            guard_rewrite_to = argv[++i];
+        else if (strcmp(argv[i], "--lens-json") == 0 && i + 1 < argc)
+            lens_json_path = argv[++i];
         else if (strcmp(argv[i], "--curriculum") == 0)                   curriculum   = true;
         else if (strcmp(argv[i], "--ttc-budget") == 0 && i + 1 < argc) {
             long v = atol(argv[++i]);
@@ -5273,20 +5306,93 @@ int main(int argc, char **argv)
             }
         } else {
             const char *p = prompt ? prompt : "ROMEO:\n";
-            char *out = (char *)malloc((size_t)gen_tokens + strlen(p) + 64u);
+            size_t out_cap = (size_t)gen_tokens + strlen(p) + 64u;
+            char *out = (char *)malloc(out_cap);
             if (!out) { wubu_free(&m); return 1; }
             double tps = 0.0;
-            if (spec_mtp) {
+
+            WuBuGuardPolicy gpolicy;
+            wubu_guard_policy_default(&gpolicy);
+            if (guard_curvature > 0.0) gpolicy.ball_curvature = guard_curvature;
+            if (guard_max_bn2 > 0.0) gpolicy.max_bn2_ceiling = guard_max_bn2;
+            if (guard_max_radius > 0.0) {
+                (void)wubu_guard_policy_add_radial(&gpolicy, guard_max_radius,
+                                                   WUBU_GUARD_BLOCK);
+            }
+            if (guard_block_pattern && guard_block_pattern[0]) {
+                (void)wubu_guard_policy_add_lexical(&gpolicy, guard_block_pattern, "",
+                                                    WUBU_GUARD_BLOCK);
+            }
+            if (guard_rewrite_from && guard_rewrite_from[0]) {
+                (void)wubu_guard_policy_add_lexical(&gpolicy, guard_rewrite_from,
+                                                    guard_rewrite_to ? guard_rewrite_to : "",
+                                                    WUBU_GUARD_REWRITE);
+            }
+            gpolicy.enforce = guardrails;
+
+            WuBuGuardDecision gdec;
+            WuBuGuardReport grep;
+            wubu_guard_report_init(&grep);
+            memset(&gdec, 0, sizeof(gdec));
+            gdec.action = WUBU_GUARD_ALLOW;
+            gdec.rail_index = -1;
+            gdec.rail_kind = UINT32_MAX;
+
+            if (guardrails) {
+                int grc = wubu_nemo_generate_guarded(&m, &gpolicy, p,
+                                                     (uint32_t)(gen_tokens > 0 ? gen_tokens : 1),
+                                                     temp, top_p, seed, out, out_cap,
+                                                     &tps, &gdec, &grep);
+                if (grc != 0) {
+                    fprintf(stderr, "ERROR: guarded generation failed (rc=%d)\n", grc);
+                    free(out);
+                    wubu_free(&m);
+                    return 1;
+                }
+                printf("%s\n", out);
+                const char *act = gdec.action == WUBU_GUARD_BLOCK ? "block"
+                                : gdec.action == WUBU_GUARD_REWRITE ? "rewrite" : "allow";
+                fprintf(stderr, "[WuBu guardrails: action=%s rail=%d radius=%.4f "
+                        "max_bn2=%.4f | %.1f tok/s]\n",
+                        act, (int)gdec.rail_index, gdec.radius, gdec.max_bn2, tps);
+            } else if (spec_mtp) {
                 double acc = 0.0;
-                wubu_generate_speculative(&m, p, gen_tokens, out, (size_t)gen_tokens + strlen(p) + 64u, &tps, &acc);
+                wubu_generate_speculative(&m, p, gen_tokens, out, out_cap, &tps, &acc);
                 printf("%s\n", out);
                 fprintf(stderr, "[WuBu speculative MTP: %.1f tok/s | accept=%.1f%%]\n", tps, 100.0 * acc);
             } else {
-                wubu_generate(&m, p, gen_tokens, temp, top_p, seed, out, (size_t)gen_tokens + strlen(p) + 64u, &tps);
+                wubu_generate(&m, p, gen_tokens, temp, top_p, seed, out, out_cap, &tps);
                 printf("%s\n", out);
                 fprintf(stderr, "[WuBu inference: %.1f tok/s]\n", tps);
             }
+
+            if (lens_json_path) {
+                WuBuLensSnapshot snap;
+                char lerr[256];
+                lerr[0] = '\0';
+                double lms = tps > 0.0 ? 1000.0 / tps : 0.0;
+                size_t plen = strlen(p);
+                const uint8_t *probe = (const uint8_t *)(plen > 0u ? p : "x");
+                size_t probe_len = plen > 0u ? plen : 1u;
+                if (wubu_lens_capture(&m, probe, probe_len, &grep, lms, &snap) != 0 ||
+                    wubu_lens_write_json(lens_json_path, &snap, lerr, sizeof(lerr)) != 0) {
+                    fprintf(stderr, "ERROR: lens telemetry failed: %s\n",
+                            lerr[0] ? lerr : "capture failed");
+                    free(out);
+                    wubu_free(&m);
+                    return 1;
+                }
+                fprintf(stderr, "[WuBu lens] wrote %s (max_bn2=%.4f entropy=%.4f rank=%.4f)\n",
+                        lens_json_path, snap.max_bn2, snap.entropy, snap.effective_rank);
+            }
+
+            int guard_blocked = guardrails && gdec.action == WUBU_GUARD_BLOCK;
             free(out);
+            if (guard_blocked) {
+                fprintf(stderr, "ERROR: guarded generation blocked by policy\n");
+                wubu_free(&m);
+                return 2;
+            }
         }
         if (eval_carry && val_path) {
         size_t ev_len = 0;

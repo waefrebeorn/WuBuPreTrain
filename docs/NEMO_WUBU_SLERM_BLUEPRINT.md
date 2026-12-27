@@ -51,6 +51,8 @@
 | `nemo-compass` | Hyperbolic trace clustering to surface systematic failure modes across thousands of agent rollouts |
 | `Lens` | Real-time manifold telemetry inspector (per-shell curvature, `max_bn2`, effective rank, attention entropy, token latency) |
 
+**Status: landed in Gate `AP`** — [`docs/NEMO_GUARD_SWITCH_EVAL.md`](NEMO_GUARD_SWITCH_EVAL.md) (`include/wubu_nemo_guard_eval.h`, `src/wubu_nemo_guard_eval.c`, `tests/test_nemo_guard_eval.c`). Live wiring: `wubu_fast --guardrails --lens-json`.
+
 ### Lane 5 — Speech & Full-Duplex Voice Agents (`phase8_l5`, Gate `AQ`)
 | NeMo Blueprint (Euclidean) | `~ WuBu ~` Non-Euclidean C11 SLERM Counterpart |
 |---|---|
