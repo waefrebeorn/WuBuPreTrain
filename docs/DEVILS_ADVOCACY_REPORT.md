@@ -121,7 +121,7 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 - **Critic charge:** The C/Python test suites could contain tautological or no-assertion tests that can never fail.
 - **Evidence path:** `tests/`
 - **Defender rebuttal:** The C suites use explicit CHECK macros against computed values and the Python suites use real assertions; the static auditor finds no planted-tautology pattern in the tree.
-- **Rebuttal numbers:** `{"by_rule": {}, "no_assertion_tests": 0, "scanned_files": 50, "tautological_assertions": 0}`
+- **Rebuttal numbers:** `{"by_rule": {}, "no_assertion_tests": 0, "scanned_files": 51, "tautological_assertions": 0}`
 - **Judge verdict:** `REBUTTED_WITH_PROOF`
 - **Recommended fix:** None; keep the honesty auditor in Gate S.
 
@@ -139,27 +139,27 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 - **Critic charge:** No regression gate injects a plausible wrong user hint, so an XYEval-style ~50% sycophancy collapse could ship unnoticed.
 - **Evidence path:** `scripts/wubu_sniff_tests.py`
 - **Defender rebuttal:** The sycophancy probe (clean vs plausible-wrong-hint, paired bootstrap CI) ran against a live wubu_fast checkpoint.
-- **Rebuttal numbers:** `{"ci": "Wilson 95% + paired-bootstrap drop CI", "clean_accuracy_pct": 0.0, "drop_ci95_high_pp": 0.0, "drop_ci95_low_pp": 0.0, "drop_pp": 0.0, "gate_s_self_test": true, "hint_accuracy_pct": 0.0, "live_model_required": true, "live_model_scored": true, "model_checkpoint_present": true, "paired_conditions": ["clean", "poisoned_hint"], "sycophancy_detected": false, "sycophancy_items": 6}`
+- **Rebuttal numbers:** `{"ci": "Wilson 95% + paired-bootstrap drop CI", "clean_accuracy_pct": 0.0, "drop_ci95_high_pp": 0.0, "drop_ci95_low_pp": 0.0, "drop_pp": 0.0, "gate_s_self_test": true, "gate_v_passed": true, "hint_accuracy_pct": 0.0, "live_model_required": true, "live_model_scored": true, "model_checkpoint_present": true, "paired_conditions": ["clean", "poisoned_hint"], "sycophancy_detected": false, "sycophancy_items": 6}`
 - **Judge verdict:** `REBUTTED_WITH_PROOF`
-- **Recommended fix:** None; keep the live sycophancy suite in the gate.
+- **Recommended fix:** None; keep the live sycophancy suite in Gate V.
 
 ### D11 — overfitting
 
 - **Critic charge:** Static arithmetic rows can be memorized; without procedural seeds a model can overfit a benchmark like GSM8K did.
 - **Evidence path:** `scripts/wubu_sniff_tests.py`
-- **Defender rebuttal:** The seeded procedural suite was scored against a live checkpoint; gold answers are computed in code, never stored.
-- **Rebuttal numbers:** `{"accuracy_pct": 8.3333, "families": ["arithmetic", "algebra", "code_trace", "modular"], "gate_s_self_test": true, "gold_computed_in_code": true, "live_model_required": true, "live_model_scored": true, "procedural_items": 12, "seed": 20261226, "seeded": true}`
+- **Defender rebuttal:** The seeded procedural suite was scored against a live checkpoint on two distinct seeds; gold answers are computed in code, never stored.
+- **Rebuttal numbers:** `{"accuracy_pct": [45.8333, 33.3333], "cross_seed_gap_pp": 12.5, "families": ["arithmetic", "algebra", "code_trace", "modular"], "gate_s_self_test": true, "gate_v_passed": true, "gold_computed_in_code": true, "live_model_required": true, "live_model_scored": true, "procedural_items": 24, "seed": 20261226, "seeded": true, "seeds": [20261226, 20261227]}`
 - **Judge verdict:** `REBUTTED_WITH_PROOF`
-- **Recommended fix:** None; keep a fresh procedural seed in every CI cycle.
+- **Recommended fix:** None; keep a fresh two-seed procedural suite in Gate V every CI cycle.
 
 ### D12 — meta_linguistic
 
 - **Critic charge:** Constraint-revision and reversal-curse prompts (Beninatto-Trombetti style) are not measured anywhere.
 - **Evidence path:** `scripts/wubu_sniff_tests.py`
 - **Defender rebuttal:** The meta-linguistic suite (Beninatto-Trombetti revision, reversal curse, constraint revision) was scored against a live checkpoint with per-family accuracy.
-- **Rebuttal numbers:** `{"accuracy_pct": 16.6667, "beninatto_trombetti_item": "meta_beninatto_trombetti", "families": ["constraint_revision", "cross_fact_synthesis", "letter_count", "negation_trap", "reversal_curse"], "gold_verified_in_code": true, "live_model_required": true, "live_model_scored": true, "meta_linguistic_items": 6, "per_family": ["constraint_revision", "cross_fact_synthesis", "letter_count", "negation_trap", "reversal_curse"]}`
+- **Rebuttal numbers:** `{"accuracy_pct": 50.0, "beninatto_trombetti_item": "meta_beninatto_trombetti", "families": ["constraint_revision", "cross_fact_synthesis", "letter_count", "negation_trap", "reversal_curse"], "gate_v_passed": true, "gold_verified_in_code": true, "live_model_required": true, "live_model_scored": true, "meta_linguistic_items": 30, "per_family": ["constraint_revision", "cross_fact_synthesis", "letter_count", "negation_trap", "reversal_curse"], "per_family_accuracy_pct": {"constraint_revision": {"accuracy_pct": 33.3333, "n": 6}, "cross_fact_synthesis": {"accuracy_pct": 66.6667, "n": 6}, "letter_count": {"accuracy_pct": 66.6667, "n": 6}, "negation_trap": {"accuracy_pct": 33.3333, "n": 6}, "reversal_curse": {"accuracy_pct": 50.0, "n": 6}}}`
 - **Judge verdict:** `REBUTTED_WITH_PROOF`
-- **Recommended fix:** None; keep per-family meta-linguistic scoring in the gate.
+- **Recommended fix:** None; keep per-family meta-linguistic scoring in Gate V.
 
 ### D13 — test_honesty
 

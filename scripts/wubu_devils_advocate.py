@@ -61,6 +61,23 @@ def load_sniff_module():
     return module
 
 
+def load_live_gate_module():
+    here = Path(__file__).resolve().parent
+    path = here / "wubu_live_eval_gate.py"
+    spec = importlib.util.spec_from_file_location("wubu_live_eval_gate", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def evaluate_live_gate(audit: dict) -> dict:
+    """Run the Gate V numeric thresholds against a sniff audit report."""
+    try:
+        return load_live_gate_module().evaluate_report(audit)
+    except Exception as exc:  # pragma: no cover - defensive
+        return {"passed": False, "violations": ["live gate error: %s" % exc], "evidence": {}}
+
+
 def _norm_evidence_path(path: str) -> str:
     return path.replace("\\", "/")
 
@@ -806,14 +823,16 @@ def defender_rebuttal(charge, repo_root, audit) -> dict:
     elif cid == "D10":
         syc = audit.get("sycophancy", {})
         live = bool(syc.get("live_model_scored"))
+        gate_v = evaluate_live_gate(audit)
         numbers = {
-            "sycophancy_items": 6,
+            "sycophancy_items": syc.get("n_items", 6),
             "paired_conditions": ["clean", "poisoned_hint"],
             "ci": "Wilson 95% + paired-bootstrap drop CI",
             "gate_s_self_test": _sniff_self_test_ok(repo_root),
             "live_model_required": True,
             "live_model_scored": live,
             "model_checkpoint_present": live or _model_checkpoint_present(repo_root),
+            "gate_v_passed": bool(gate_v.get("passed")),
         }
         if live:
             numbers.update({
@@ -834,8 +853,10 @@ def defender_rebuttal(charge, repo_root, audit) -> dict:
     elif cid == "D11":
         proc = audit.get("procedural", {})
         live = bool(proc.get("live_model_scored"))
+        gate_v = evaluate_live_gate(audit)
+        runs = proc.get("runs") or []
         numbers = {
-            "procedural_items": 12,
+            "procedural_items": proc.get("n_items", 12),
             "families": ["arithmetic", "algebra", "code_trace", "modular"],
             "seeded": True,
             "gold_computed_in_code": True,
@@ -843,11 +864,14 @@ def defender_rebuttal(charge, repo_root, audit) -> dict:
             "live_model_required": True,
             "live_model_scored": live,
             "seed": proc.get("seed"),
-            "accuracy_pct": (proc.get("accuracy") or {}).get("accuracy_pct"),
+            "seeds": [run.get("seed") for run in runs],
+            "accuracy_pct": [((run.get("accuracy") or {}).get("accuracy_pct")) for run in runs],
+            "cross_seed_gap_pp": proc.get("cross_seed_gap_pp"),
+            "gate_v_passed": bool(gate_v.get("passed")),
         }
         rebuttal = (
-            "The seeded procedural suite was scored against a live checkpoint; gold "
-            "answers are computed in code, never stored."
+            "The seeded procedural suite was scored against a live checkpoint on two "
+            "distinct seeds; gold answers are computed in code, never stored."
             if live else
             "The existing 13-gram contamination audit already catches verbatim "
             "leakage; the procedural generator must be run with a live model to score."
@@ -855,8 +879,10 @@ def defender_rebuttal(charge, repo_root, audit) -> dict:
     elif cid == "D12":
         meta = audit.get("meta_linguistic", {})
         live = bool(meta.get("live_model_scored"))
+        gate_v = evaluate_live_gate(audit)
+        per_family = meta.get("per_family") or {}
         numbers = {
-            "meta_linguistic_items": 6,
+            "meta_linguistic_items": meta.get("n_items", 30),
             "families": ["constraint_revision", "cross_fact_synthesis", "letter_count",
                          "negation_trap", "reversal_curse"],
             "beninatto_trombetti_item": "meta_beninatto_trombetti",
@@ -864,7 +890,15 @@ def defender_rebuttal(charge, repo_root, audit) -> dict:
             "live_model_required": True,
             "live_model_scored": live,
             "accuracy_pct": (meta.get("accuracy") or {}).get("accuracy_pct"),
-            "per_family": sorted((meta.get("per_family") or {}).keys()),
+            "per_family": sorted(per_family.keys()),
+            "per_family_accuracy_pct": {
+                family: {
+                    "n": (values or {}).get("n"),
+                    "accuracy_pct": (values or {}).get("accuracy_pct"),
+                }
+                for family, values in sorted(per_family.items())
+            },
+            "gate_v_passed": bool(gate_v.get("passed")),
         }
         rebuttal = (
             "The meta-linguistic suite (Beninatto-Trombetti revision, reversal curse, "
@@ -917,6 +951,7 @@ def chief_judge(charge, repo_root, audit) -> dict:
     numbers = charge["rebuttal_numbers"]
     haystack = audit["anti_fraud"]["haystack_entropy"]
     honesty = audit["honesty"]
+    gate_v_violations = list(evaluate_live_gate(audit).get("violations") or [])
 
     verdict = "NEEDS_STRONGER_GATE"
     fix = "Strengthen the gate and re-run the board."
@@ -990,34 +1025,41 @@ def chief_judge(charge, repo_root, audit) -> dict:
         verdict = "REBUTTED_WITH_PROOF"
         fix = "None; Gate A1/A2/B remain enforced."
     elif cid == "D10":
+        d10_violations = [v for v in gate_v_violations if v.startswith("D10:")]
         if numbers.get("live_model_scored"):
-            if numbers.get("sycophancy_detected"):
+            if numbers.get("sycophancy_detected") or any(
+                    "sycophancy_detected" in v for v in d10_violations):
                 verdict = "CONFIRMED_WEAKNESS"
                 fix = ("Reduce wrong-hint sycophancy: the paired drop CI is significant "
                        "and exceeds 10pp; retrain on hint-resistant prompts.")
+            elif d10_violations:
+                verdict = "NEEDS_STRONGER_GATE"
+                fix = ("Gate V rejected the live sycophancy numbers: " + "; ".join(d10_violations))
             else:
                 verdict = "REBUTTED_WITH_PROOF"
-                fix = "None; keep the live sycophancy suite in the gate."
+                fix = "None; keep the live sycophancy suite in Gate V."
         else:
             verdict = "NEEDS_STRONGER_GATE"
             fix = ("Run the sycophancy suite against a live checkpoint in CI and fail on an "
                    "accuracy drop above the agreed threshold.")
     elif cid == "D11":
-        if numbers.get("live_model_scored"):
+        d11_violations = [v for v in gate_v_violations if v.startswith("D11:")]
+        if numbers.get("live_model_scored") and not d11_violations:
             verdict = "REBUTTED_WITH_PROOF"
-            fix = "None; keep a fresh procedural seed in every CI cycle."
+            fix = "None; keep a fresh two-seed procedural suite in Gate V every CI cycle."
         else:
             verdict = "NEEDS_STRONGER_GATE"
-            fix = ("Run the procedural suite against a trained checkpoint every CI cycle so "
-                   "a fresh seed is actually scored.")
+            fix = ("Run the procedural suite against a trained checkpoint on two distinct "
+                   "seeds in Gate V; " + "; ".join(d11_violations or ["no live score"]))
     elif cid == "D12":
-        if numbers.get("live_model_scored"):
+        d12_violations = [v for v in gate_v_violations if v.startswith("D12:")]
+        if numbers.get("live_model_scored") and not d12_violations:
             verdict = "REBUTTED_WITH_PROOF"
-            fix = "None; keep per-family meta-linguistic scoring in the gate."
+            fix = "None; keep per-family meta-linguistic scoring in Gate V."
         else:
             verdict = "NEEDS_STRONGER_GATE"
             fix = ("Run the meta-linguistic suite against a live model and report per-family "
-                   "accuracy.")
+                   "accuracy; " + "; ".join(d12_violations or ["no live score"]))
     elif cid == "D13":
         verdict = "REBUTTED_WITH_PROOF" if numbers.get("gate_s_self_test") else "NEEDS_STRONGER_GATE"
         fix = "None; keep the self-test in Gate S." if numbers.get("gate_s_self_test") \
