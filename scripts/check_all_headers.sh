@@ -101,6 +101,7 @@ MANIFEST = {
         "wubu_os.h",
         "wubu_os_agent.h",
         "wubu_os_tool_rl.h",
+        "wubu_os_trusted_clock.h",
         "wubu_physics_scale.h",
         "wubu_plato_absorb.h",
         "wubu_plato_key.h",
