@@ -992,3 +992,30 @@ gate: gate-config
 	@$(MAKE) --no-print-directory artifact-budget
 
 -include $(DEPS)
+
+# ---------------------------------------------------------------------------
+# Unified live leaderboard evaluation (Qwen3 / Gemma-4 2026 targets).
+# Appended without touching the existing gate targets; every path is overridable.
+# ---------------------------------------------------------------------------
+WUBU_LEADERBOARD_BIN      ?= ./wubu_fast
+WUBU_LEADERBOARD_CKPT     ?= checkpoints/wubu.wubu
+WUBU_LEADERBOARD_SEED     ?= 20261226
+WUBU_LEADERBOARD_OUT_JSON ?= $(WUBU_GATE_DIR)/leaderboard_scorecard.json
+WUBU_LEADERBOARD_OUT_MD   ?= $(WUBU_GATE_DIR)/leaderboard_scorecard.md
+
+.PHONY: eval-leaderboard
+
+eval-leaderboard:
+	@test -x "$(WUBU_LEADERBOARD_BIN)" || $(MAKE) --no-print-directory wubu-fast
+	@mkdir -p "$(dir $(WUBU_LEADERBOARD_OUT_JSON))" "$(dir $(WUBU_LEADERBOARD_OUT_MD))"
+	@if [ -s "$(WUBU_LEADERBOARD_CKPT)" ]; then \
+	  ckpt_arg="--checkpoint $(WUBU_LEADERBOARD_CKPT)"; \
+	else \
+	  ckpt_arg="--auto-checkpoint"; \
+	fi; \
+	$(PYTHON) scripts/wubu_leaderboard_eval.py \
+	  --bin "$(WUBU_LEADERBOARD_BIN)" $$ckpt_arg \
+	  --targets research/leaderboard_targets.json \
+	  --seed "$(WUBU_LEADERBOARD_SEED)" \
+	  --out-json "$(WUBU_LEADERBOARD_OUT_JSON)" \
+	  --out-md "$(WUBU_LEADERBOARD_OUT_MD)"
