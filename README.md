@@ -158,6 +158,7 @@ make all && make test        # Strict portable C11 build + unit/gradient/benchma
 make san                     # AddressSanitizer + UndefinedBehaviorSanitizer
 make data                    # Fetch Karpathy's canonical tinyshakespeare.txt (gitignored)
 make fast && make bench      # Native AVX2+FMA build + full standard benchmark suite
+make sniff                   # Live Gate S sniff gates for D10/D11/D12 (newest checkpoint, else fresh short run)
 ./wubu_pretrain_fast --demo  # 3 Spaces x 3 Compute Tiers (Tiny 32KB / Mid / 4-Core Hive)
 ```
 
