@@ -150,6 +150,7 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_os_task_stop.c \
         src/wubu_os_perm_monitor.c \
         src/wubu_os_skill_admit.c \
+        src/wubu_os_egress.c \
         src/wubu_gpu_backend.c \
         src/wubu_fastpath.c \
         src/wubu_nemo_speech.c \
@@ -181,7 +182,7 @@ TEST_SUITES := aether_sync anti_larp ball_moe ball_ssm ball_ttc bitball byte_pat
                wubu_os_effect_outbox wubu_os_cap_delegate wubu_os_fetched wubu_os_taint_log \
                wubu_os_versioned_memory wubu_os_note_prov wubu_os_restricted_view wubu_os_fd_table wubu_os_mediate \
                wubu_os_schedule_restore wubu_os_trusted_clock wubu_os_task_stop wubu_os_error_channel \
-               wubu_os_perm_monitor wubu_os_skill_admit
+               wubu_os_perm_monitor wubu_os_skill_admit wubu_os_egress
 TEST_BINS        := $(addprefix test_,$(TEST_SUITES))
 TEST_SAN_BINS    := $(addsuffix _san,$(TEST_BINS))
 TEST_UBSAN_BINS  := $(addsuffix _ubsan,$(TEST_BINS))
@@ -238,13 +239,14 @@ eval-wubuos-agent eval-aether-sync eval-wubuos-tool-rl eval-wubuos-schedule-rest
         eval-anti-larp eval-wubuos-trusted-clock
 eval-wubuos-agent eval-aether-sync eval-wubuos-tool-rl eval-wubuos-task-stop eval-teacher-pool eval-anti-larp \
         eval-wubuos-error-channel
+eval-wubuos-agent eval-aether-sync eval-wubuos-tool-rl eval-wubuos-perm-monitor eval-teacher-pool eval-anti-larp \
+        eval-wubuos-skill-admit
 .PHONY: all fast wubu-model wubu-fast stream test test-all test-parallel test-cached san san-all san-strict ubsan \
         tsan eval-regress sniff eval-wubuos eval-wizard-train eval-wizard-distill wubu_fast_san demo bench data \
         corpus clean showcase showcase-quick check-headers gate gate-config gate-report gate-manifest gate-replay \
         gate-oracle gate-fuzz gate-artifacts artifact-budget bench-scale scaling-gate make-parallel-runner \
-        eval-live-standards eval-kernel-scaling eval-hyper-rl eval-kv-recall eval-fastgemm eval-fastpath
-eval-wubuos-agent eval-aether-sync eval-wubuos-tool-rl eval-wubuos-perm-monitor eval-teacher-pool eval-anti-larp \
-        eval-wubuos-skill-admit
+        eval-live-standards eval-kernel-scaling eval-hyper-rl eval-kv-recall eval-fastgemm eval-fastpath \
+        eval-wubuos-agent eval-aether-sync eval-wubuos-tool-rl eval-wubuos-egress eval-teacher-pool eval-anti-larp
 
 all: wubu_pretrain wubu wubuos wubu_wizard_train wubu_os_view $(CORE_TEST_BINS)
 	@set -e; for f in wubu_pretrain wubu wubuos wubu_wizard_train wubu_os_view $(CORE_TEST_BINS); do \
@@ -695,6 +697,11 @@ eval-wubuos-perm-monitor: test_wubu_os_perm_monitor
 eval-wubuos-skill-admit: test_wubu_os_skill_admit
 	python3 scripts/wubu_os_skill_admit_gate.py --binary ./test_wubu_os_skill_admit \
 	  --json-out $(WUBU_GATE_DIR)/wubuos_skill_admit_gate.json
+# wubuos process-boundary egress policy: one allow-set check shared by native
+# fetch, shell commands and child processes (fail-closed, deterministic trace).
+eval-wubuos-egress: test_wubu_os_egress
+	python3 scripts/wubu_os_egress_gate.py --binary ./test_wubu_os_egress \
+	  --json-out $(WUBU_GATE_DIR)/wubuos_egress_gate.json
 
 # Gate AR: multi-key teacher/embedding RLHF pool (offline deterministic tests).
 WUBU_TEACHER_POOL_OUT_JSON    ?= $(WUBU_GATE_DIR)/teacher_pool_result.json
