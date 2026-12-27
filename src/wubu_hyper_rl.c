@@ -975,3 +975,385 @@ int wubu_hyper_rl_gate_run(const WuBuHyperRlTrainCfg *cfg,
     free(pass_mean); free(pass_worst); free(pass_timing); free(rank);
     return out->finite ? 0 : -1;
 }
+
+/* ==========================================================================
+ * Held-out real-model RLVR training + evaluation
+ * ========================================================================== */
+
+#define HYPER_MODEL_MAX_SPLIT 64u
+#define HYPER_MODEL_DIGITS    10u
+
+void wubu_hyper_rl_model_default_cfg(WuBuHyperRlModelCfg *cfg)
+{
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    wubu_hyper_rl_shape_default_cfg(&cfg->shape);
+    cfg->steps = 8u;
+    cfg->group_size = 4u;
+    cfg->train_tasks = 0u;
+    cfg->heldout_tasks = 0u;
+    cfg->lr = 0.01;
+    cfg->grad_clip = 1.0;
+    cfg->tangent_scale = 0.05;
+    cfg->seed = 0x48595045524D4Full;
+}
+
+static int hyper_model_digit_probs(const float *logits, double *probs,
+                                   double *raw_logits)
+{
+    if (!logits || !probs) return -1;
+    double mx = -1e300;
+    double vals[HYPER_MODEL_DIGITS];
+    for (uint32_t d = 0u; d < HYPER_MODEL_DIGITS; d++) {
+        double v = (double)logits[(unsigned char)('0' + d)];
+        if (!isfinite(v)) return -1;
+        vals[d] = v;
+        if (v > mx) mx = v;
+    }
+    double sum = 0.0;
+    for (uint32_t d = 0u; d < HYPER_MODEL_DIGITS; d++) {
+        double e = exp(vals[d] - mx);
+        probs[d] = e;
+        sum += e;
+    }
+    if (!(sum > 0.0) || !isfinite(sum)) return -1;
+    for (uint32_t d = 0u; d < HYPER_MODEL_DIGITS; d++) {
+        probs[d] /= sum;
+        if (raw_logits) raw_logits[d] = vals[d];
+    }
+    return 0;
+}
+
+static int hyper_model_prompt_logits(const WuBuModel *m, const char *prompt,
+                                     float *logits_out)
+{
+    if (!m || !prompt || !logits_out) return -1;
+    size_t plen = strlen(prompt);
+    if (plen == 0u || plen >= 256u) return -1;
+    uint8_t toks[256];
+    for (size_t i = 0u; i < plen; i++) toks[i] = (uint8_t)prompt[i];
+    uint32_t loops = (m->cfg.n_loops > 0u) ? m->cfg.n_loops : 1u;
+    return wubu_seq_logits(m, toks, plen, loops, logits_out);
+}
+
+static size_t hyper_model_split(uint32_t parity, uint32_t *ids, size_t cap,
+                                uint32_t want)
+{
+    size_t n_tasks = hyper_task_table_count();
+    size_t n = 0u;
+    for (size_t i = 0u; i < n_tasks && n < cap; i++) {
+        if ((i % 2u) != (size_t)parity) continue;
+        if (want > 0u && n >= want) break;
+        ids[n++] = (uint32_t)i;
+    }
+    return n;
+}
+
+static int hyper_model_eval_ids(const WuBuModel *m, const uint32_t *ids, size_t n,
+                                double *out_pass, double *out_mean_reward,
+                                uint64_t *out_forward_passes)
+{
+    if (!m || !ids || n == 0u) return -1;
+    uint32_t correct = 0u;
+    double reward_sum = 0.0;
+    uint64_t fwd = 0u;
+    float logits[WUBU_MODEL_VOCAB];
+    for (size_t i = 0u; i < n; i++) {
+        int64_t expected = 0;
+        const char *prompt = wubu_hyper_rl_task_prompt(ids[i], &expected);
+        if (!prompt || expected < 0 || expected >= (int64_t)HYPER_MODEL_DIGITS) {
+            return -1;
+        }
+        if (hyper_model_prompt_logits(m, prompt, logits) != 0) return -1;
+        fwd++;
+        double probs[HYPER_MODEL_DIGITS];
+        if (hyper_model_digit_probs(logits, probs, NULL) != 0) return -1;
+        uint32_t best = 0u;
+        for (uint32_t d = 1u; d < HYPER_MODEL_DIGITS; d++) {
+            if (probs[d] > probs[best]) best = d;
+        }
+        if ((int64_t)best == expected) correct++;
+        reward_sum += probs[expected];
+    }
+    if (out_pass) *out_pass = (double)correct / (double)n;
+    if (out_mean_reward) *out_mean_reward = reward_sum / (double)n;
+    if (out_forward_passes) *out_forward_passes = fwd;
+    return 0;
+}
+
+static void hyper_model_adamw_step(WuBuModel *m, const double *grad,
+                                   double lr, double grad_clip,
+                                   double *out_gnorm)
+{
+    double gn2 = 0.0;
+    for (size_t i = 0u; i < m->n_params; i++) {
+        double g = isfinite(grad[i]) ? grad[i] : 0.0;
+        gn2 += g * g;
+    }
+    double gnorm = sqrt(gn2);
+    if (out_gnorm) *out_gnorm = gnorm;
+    double scale = 1.0;
+    if (grad_clip > 0.0 && gnorm > grad_clip) scale = grad_clip / gnorm;
+
+    if (!m->opt_m) m->opt_m = (float *)calloc(m->n_params, sizeof(float));
+    if (!m->opt_v) m->opt_v = (float *)calloc(m->n_params, sizeof(float));
+    if (!m->opt_m || !m->opt_v) return;
+
+    m->step += 1u;
+    const double b1 = 0.9, b2 = 0.999, eps = 1e-8;
+    double bc1 = 1.0 - pow(b1, (double)m->step);
+    double bc2 = 1.0 - pow(b2, (double)m->step);
+    if (bc1 < 1e-30) bc1 = 1.0;
+    if (bc2 < 1e-30) bc2 = 1.0;
+    for (size_t i = 0u; i < m->n_params; i++) {
+        double g = (isfinite(grad[i]) ? grad[i] : 0.0) * scale;
+        double mv = b1 * (double)m->opt_m[i] + (1.0 - b1) * g;
+        double vv = b2 * (double)m->opt_v[i] + (1.0 - b2) * g * g;
+        m->opt_m[i] = (float)mv;
+        m->opt_v[i] = (float)vv;
+        double mh = mv / bc1;
+        double vh = vv / bc2;
+        double np = (double)m->params[i] - lr * mh / (sqrt(vh) + eps);
+        if (isfinite(np)) m->params[i] = (float)np;
+    }
+}
+
+int wubu_hyper_rl_model_eval(WuBuModel *m, const uint32_t *task_ids, size_t n,
+                             double *out_pass, double *out_mean_reward,
+                             uint64_t *out_forward_passes)
+{
+    return hyper_model_eval_ids(m, task_ids, n, out_pass, out_mean_reward,
+                                out_forward_passes);
+}
+
+int wubu_hyper_rl_model_train(WuBuModel *m, const WuBuHyperRlModelCfg *cfg,
+                              WuBuHyperRlModelStats *out)
+{
+    if (!m || !cfg || !out) return -1;
+    if (!(cfg->lr > 0.0) || !isfinite(cfg->lr)) return -1;
+    if (cfg->steps == 0u || cfg->group_size < 2u) return -1;
+    if (cfg->shape.latent_dim == 0u || cfg->shape.latent_dim > 64u) return -1;
+    if (cfg->group_size > 64u) return -1;
+
+    memset(out, 0, sizeof(*out));
+    uint32_t train_ids[HYPER_MODEL_MAX_SPLIT];
+    uint32_t held_ids[HYPER_MODEL_MAX_SPLIT];
+    size_t n_train = hyper_model_split(0u, train_ids, HYPER_MODEL_MAX_SPLIT,
+                                       cfg->train_tasks);
+    size_t n_held = hyper_model_split(1u, held_ids, HYPER_MODEL_MAX_SPLIT,
+                                      cfg->heldout_tasks);
+    if (n_train == 0u || n_held == 0u) return -1;
+
+    int disjoint = 1;
+    for (size_t i = 0u; i < n_train && disjoint; i++) {
+        for (size_t j = 0u; j < n_held; j++) {
+            if (train_ids[i] == held_ids[j]) { disjoint = 0; break; }
+        }
+    }
+    if (!disjoint) return -1;
+
+    double train_pass_before = 0.0, held_pass_before = 0.0;
+    double train_reward_before = 0.0, held_reward_before = 0.0;
+    uint64_t fwd = 0u;
+    if (hyper_model_eval_ids(m, train_ids, n_train, &train_pass_before,
+                             &train_reward_before, &fwd) != 0 ||
+        hyper_model_eval_ids(m, held_ids, n_held, &held_pass_before,
+                             &held_reward_before, &fwd) != 0) {
+        return -1;
+    }
+
+    double *ref = (double *)malloc(m->n_params * sizeof(double));
+    double *grad_total = (double *)calloc(m->n_params, sizeof(double));
+    double *grad = (double *)calloc(m->n_params, sizeof(double));
+    double *tangent = (double *)malloc((size_t)cfg->shape.latent_dim * sizeof(double));
+    double *states = (double *)malloc((size_t)cfg->group_size *
+                                      (size_t)cfg->shape.latent_dim * sizeof(double));
+    double *potentials = (double *)malloc((size_t)cfg->group_size * sizeof(double));
+    double *shaped = (double *)malloc((size_t)cfg->group_size * sizeof(double));
+    double *adv = (double *)malloc((size_t)cfg->group_size * sizeof(double));
+    uint32_t *actions = (uint32_t *)malloc((size_t)cfg->group_size * sizeof(uint32_t));
+    int rc = -1;
+    if (!ref || !grad_total || !grad || !tangent || !states ||
+        !potentials || !shaped || !adv || !actions) {
+        goto done;
+    }
+    for (size_t i = 0u; i < m->n_params; i++) ref[i] = (double)m->params[i];
+
+    uint64_t rng = cfg->seed ? cfg->seed : 0x48595045524D4Full;
+    double reward_sum = 0.0, reward_sq = 0.0;
+    uint64_t reward_terms = 0u;
+    double max_bn2 = 0.0, max_adv_std = 0.0;
+    uint32_t steps_done = 0u;
+    int finite = 1;
+    const double eps = cfg->shape.eps > 0.0 ? cfg->shape.eps : 1e-12;
+
+    for (uint32_t s = 0u; s < cfg->steps && finite; s++) {
+        uint32_t tid = train_ids[s % n_train];
+        int64_t expected = 0;
+        const char *prompt = wubu_hyper_rl_task_prompt(tid, &expected);
+        if (!prompt || expected < 0 || expected >= (int64_t)HYPER_MODEL_DIGITS) {
+            finite = 0;
+            break;
+        }
+        float logits[WUBU_MODEL_VOCAB];
+        if (hyper_model_prompt_logits(m, prompt, logits) != 0) { finite = 0; break; }
+        fwd++;
+        double probs[HYPER_MODEL_DIGITS], raw[HYPER_MODEL_DIGITS];
+        if (hyper_model_digit_probs(logits, probs, raw) != 0) { finite = 0; break; }
+
+        size_t G = (size_t)cfg->group_size;
+        for (size_t g = 0u; g < G; g++) {
+            actions[g] = hyper_sample_action(probs, HYPER_MODEL_DIGITS, &rng);
+            potentials[g] = 0.0;
+        }
+
+        /* Lift the digit logits into the Poincare ball and shape the terminal
+         * reward with a geodesic potential toward the correct digit. */
+        for (uint32_t d = 0u; d < cfg->shape.latent_dim; d++) {
+            tangent[d] = (d < HYPER_MODEL_DIGITS)
+                       ? cfg->tangent_scale * raw[(expected < HYPER_MODEL_DIGITS)
+                                                   ? (uint32_t)expected : 0u]
+                       : 0.0;
+        }
+        double target_state[64];
+        if (wubu_hyper_rl_latent_state(&cfg->shape, tangent,
+                                       cfg->shape.latent_dim, target_state, NULL) != 0) {
+            finite = 0;
+            break;
+        }
+        for (uint32_t g = 0u; g < G; g++) {
+            for (uint32_t d = 0u; d < cfg->shape.latent_dim; d++) {
+                tangent[d] = (d < HYPER_MODEL_DIGITS)
+                           ? cfg->tangent_scale * raw[actions[g]]
+                           : 0.0;
+            }
+            if (wubu_hyper_rl_latent_state(&cfg->shape, tangent,
+                                           cfg->shape.latent_dim,
+                                           states + (size_t)g * cfg->shape.latent_dim,
+                                           NULL) != 0) {
+                finite = 0;
+                break;
+            }
+        }
+        if (!finite) break;
+
+        double terminal[64];
+        if (G > 64u) { finite = 0; break; }
+        for (size_t g = 0u; g < G; g++) {
+            terminal[g] = (actions[g] == (uint32_t)expected) ? 1.0 : 0.0;
+        }
+        WuBuHyperRlGroupStats gs;
+        memset(&gs, 0, sizeof(gs));
+        if (wubu_hyper_rl_geodesic_potentials(&cfg->shape, states, G,
+                                              target_state, potentials, &gs) != 0) {
+            finite = 0;
+            break;
+        }
+        if (gs.max_bn2 > max_bn2) max_bn2 = gs.max_bn2;
+        WuBuHyperRlGroupStats os;
+        memset(&os, 0, sizeof(os));
+        if (wubu_hyper_rl_group_objective(&cfg->shape, terminal, potentials, G,
+                                          shaped, adv, &os) != 0) {
+            finite = 0;
+            break;
+        }
+        if (os.max_bn2 > max_bn2) max_bn2 = os.max_bn2;
+        if (os.adv_std > max_adv_std) max_adv_std = os.adv_std;
+        for (size_t g = 0u; g < G; g++) {
+            reward_sum += shaped[g];
+            reward_sq += shaped[g] * shaped[g];
+            reward_terms++;
+        }
+
+        /* Policy-gradient step: ascend on adv * log p(action). */
+        double coef[HYPER_MODEL_DIGITS];
+        for (uint32_t d = 0u; d < HYPER_MODEL_DIGITS; d++) coef[d] = 0.0;
+        for (size_t g = 0u; g < G; g++) {
+            coef[actions[g]] += adv[g] / (double)G;
+        }
+        memset(grad_total, 0, m->n_params * sizeof(double));
+        int any_grad = 0;
+        uint8_t toks[256];
+        size_t plen = strlen(prompt);
+        for (size_t i = 0u; i < plen && i < 250u; i++) toks[i] = (uint8_t)prompt[i];
+        for (uint32_t d = 0u; d < HYPER_MODEL_DIGITS; d++) {
+            if (fabs(coef[d]) < eps) continue;
+            toks[plen] = (uint8_t)('0' + d);
+            memset(grad, 0, m->n_params * sizeof(double));
+            double bn2 = 0.0;
+            (void)wubu_seq_last_token_loss_grad(m, toks, plen + 1u, grad, &bn2);
+            if (bn2 > max_bn2) max_bn2 = bn2;
+            for (size_t k = 0u; k < m->n_params; k++) {
+                if (!isfinite(grad[k])) { finite = 0; break; }
+                grad_total[k] += -coef[d] * grad[k];
+            }
+            if (!finite) break;
+            any_grad = 1;
+        }
+        if (!finite) break;
+        if (any_grad) {
+            double gnorm = 0.0;
+            hyper_model_adamw_step(m, grad_total, cfg->lr, cfg->grad_clip, &gnorm);
+            if (!isfinite(gnorm)) { finite = 0; break; }
+        }
+        for (size_t i = 0u; i < m->n_params; i++) {
+            if (!isfinite(m->params[i])) { finite = 0; break; }
+        }
+        if (!finite) break;
+        steps_done++;
+    }
+
+    double train_pass_after = 0.0, held_pass_after = 0.0;
+    double train_reward_after = 0.0, held_reward_after = 0.0;
+    if (finite) {
+        if (hyper_model_eval_ids(m, train_ids, n_train, &train_pass_after,
+                                 &train_reward_after, &fwd) != 0 ||
+            hyper_model_eval_ids(m, held_ids, n_held, &held_pass_after,
+                                 &held_reward_after, &fwd) != 0) {
+            finite = 0;
+        }
+    }
+
+    uint64_t changed = 0u;
+    for (size_t i = 0u; i < m->n_params; i++) {
+        if (fabs((double)m->params[i] - ref[i]) > 1e-12) changed++;
+    }
+
+    out->train_tasks = (uint32_t)n_train;
+    out->heldout_tasks = (uint32_t)n_held;
+    out->disjoint = disjoint;
+    out->train_pass_before = train_pass_before;
+    out->train_pass_after = train_pass_after;
+    out->heldout_pass_before = held_pass_before;
+    out->heldout_pass_after = held_pass_after;
+    out->heldout_gain_pp = (held_pass_after - held_pass_before) * 100.0;
+    out->heldout_reward_before = held_reward_before;
+    out->heldout_reward_after = held_reward_after;
+    out->group_reward_mean = reward_terms ? (reward_sum / (double)reward_terms) : 0.0;
+    double rmean = out->group_reward_mean;
+    double rvar = reward_terms
+                ? (reward_sq / (double)reward_terms - rmean * rmean) : 0.0;
+    out->group_reward_std = (rvar > 0.0) ? sqrt(rvar) : 0.0;
+    out->max_bn2 = max_bn2;
+    out->max_adv_std = max_adv_std;
+    out->forward_passes = fwd;
+    out->steps_done = steps_done;
+    out->params_changed = changed;
+    out->finite = finite &&
+                  isfinite(out->train_pass_before) &&
+                  isfinite(out->train_pass_after) &&
+                  isfinite(out->heldout_pass_before) &&
+                  isfinite(out->heldout_pass_after) &&
+                  isfinite(out->heldout_gain_pp) &&
+                  isfinite(out->heldout_reward_before) &&
+                  isfinite(out->heldout_reward_after) &&
+                  isfinite(out->group_reward_mean) &&
+                  isfinite(out->group_reward_std) &&
+                  isfinite(out->max_bn2) && isfinite(out->max_adv_std);
+    rc = out->finite ? 0 : -1;
+
+done:
+    free(ref); free(grad_total); free(grad); free(tangent);
+    free(states); free(potentials); free(shaped); free(adv); free(actions);
+    return rc;
+}

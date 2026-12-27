@@ -22,6 +22,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "wubu_model.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -173,6 +175,60 @@ typedef struct {
  * geodesic-shaping + worst-case objective over the synthetic task set. */
 int wubu_hyper_rl_gate_run(const WuBuHyperRlTrainCfg *cfg,
                            WuBuHyperRlGateStats *out);
+
+/* ==========================================================================
+ * Held-out real-model RLVR training + evaluation
+ *
+ * Trains a real WuBuModel with geodesic potential shaping and the weakest-link
+ * objective. The task table is split into a disjoint train split (even task
+ * indices) and held-out split (odd task indices); both are evaluated with a
+ * real forward pass, never in-sample latent proxies.
+ * ========================================================================== */
+
+typedef struct {
+    WuBuHyperRlShapeCfg shape;
+    uint32_t steps;
+    uint32_t group_size;
+    uint32_t train_tasks;     /* 0 = all even-indexed table entries          */
+    uint32_t heldout_tasks;   /* 0 = all odd-indexed table entries           */
+    double   lr;
+    double   grad_clip;
+    double   tangent_scale;   /* logit -> tangent scale for the latent state */
+    uint64_t seed;
+} WuBuHyperRlModelCfg;
+
+typedef struct {
+    uint32_t train_tasks;
+    uint32_t heldout_tasks;
+    int      disjoint;
+    double   train_pass_before;
+    double   train_pass_after;
+    double   heldout_pass_before;
+    double   heldout_pass_after;
+    double   heldout_gain_pp;
+    double   heldout_reward_before;
+    double   heldout_reward_after;
+    double   group_reward_mean;
+    double   group_reward_std;
+    double   max_bn2;
+    double   max_adv_std;
+    uint64_t forward_passes;
+    uint32_t steps_done;
+    uint64_t params_changed;
+    int      finite;
+} WuBuHyperRlModelStats;
+
+void wubu_hyper_rl_model_default_cfg(WuBuHyperRlModelCfg *cfg);
+
+/* Train on the even split and score the disjoint odd split before/after with
+ * real WuBuModel forward passes. Returns 0 on success. */
+int wubu_hyper_rl_model_train(WuBuModel *m, const WuBuHyperRlModelCfg *cfg,
+                              WuBuHyperRlModelStats *out);
+
+/* Forward-pass held-out evaluation only (no weight updates). */
+int wubu_hyper_rl_model_eval(WuBuModel *m, const uint32_t *task_ids, size_t n,
+                             double *out_pass, double *out_mean_reward,
+                             uint64_t *out_forward_passes);
 
 #ifdef __cplusplus
 }
