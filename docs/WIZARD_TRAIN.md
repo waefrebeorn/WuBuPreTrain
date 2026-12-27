@@ -1,0 +1,92 @@
+# Wizard-Native Training Loop
+
+Phase 4 Lane 3 implements a wizard-native distillation loop in pure C11:
+
+- `include/wubu_wizard_train.h` / `src/wubu_wizard_train.c` — the library:
+  teacher shard synthesis, thunk-free safetensors round-trip probe, Poincaré
+  absorption, distillation, BPC evaluation, and hard numeric gates.
+- `src/wubu_wizard_main.c` — the `wubu_wizard_train` CLI front-end.
+- `tests/test_wizard_train.c` — the regression suite (enforces every numeric
+  gate and runs leak-free under ASan/UBSan/LSan).
+- `scripts/wubu_wizard_distill_gate.py` — the end-to-end Gate X driver.
+
+**Timeless + config-driven.** No version suffix appears in any filename,
+binary, struct, function or macro. Every shape, schedule, optimizer value,
+curvature, norm ratio and threshold is supplied through
+`WuBuWizardTrainConfig` (config file or CLI flag); there are no baked-in
+manifold constants.
+
+## The Loop
+
+1. **Deterministic corpus & teacher** — either load the caller's corpus via
+   `--train` / `--val`, or use the built-in deterministic synthesis seeded by
+   `--seed`. A tiny synthetic teacher is trained on the same corpus for
+   `--teacher-steps`.
+2. **Wizard shard load** — the teacher tensor is read through the existing
+   `wubu_wizard_shard` safetensors loader (`wubu_shard_load_header`,
+   `wubu_shard_find`).
+3. **Interior Poincaré absorption** — the shard slice is projected into the
+   student's interior Poincaré ball through
+   `wubu_plato_absorb_mother_seed_slice` (curvature, clamp ratio, power
+   iterations, row window, and seed are all caller supplied).
+4. **Hyperbolic distillation** — the student is trained against the teacher
+   with `wubu_seq_distill_grad` using a warmup+cosine schedule and backtracking
+   AdamW whose commit is rejected if any probe exceeds the ball guard.
+5. **Held-out evaluation** — `wubu_eval_bytes` measures the absorbed student
+   and the distilled student against a random-init control built from the same
+   seed and geometry.
+6. **Checkpoint + verification** — `wubu_save` writes the `.wubu` checkpoint;
+   it is reloaded with `wubu_load`, re-saved, and compared byte-for-byte. The
+   `created_unix` provenance timestamp is preserved across reload and resave,
+   so byte-exact verification is deterministic.
+7. **Safetensors round-trip** — F32/F16/BF16 tensors are written and read back
+   with `wubu_shard_write` / `wubu_shard_read_tensor_full`.
+
+## Hard Numeric Gates (fail loudly)
+
+| Gate | Default | Meaning |
+| --- | --- | --- |
+| `min_bpc_gain` | `0.05` | Held-out `control_bpc - student_bpc` must be `>=` this. |
+| `max_bn2` | `0.80` | Reject if `sqrt(c)·‖x‖²` reaches this at any step; guard margin keeps commit below it. |
+| `max_kl` | `0.10` | Mean teacher/student alignment KL must not exceed this. |
+| `roundtrip_max_err` | `1e-6` | F32 round-trip error must not exceed this; F16/BF16 must be exact. |
+| `nan_inf_count` | `0` | Any NaN/Inf observation aborts the run. |
+| byte-exact reload | required | Distilled checkpoint must reload byte-identically through `wubu_load`. |
+
+Failing any gate makes `wubu_wizard_train_run` return non-zero and the CLI exit
+with status 1; there are no warnings.
+
+## CLI
+
+```sh
+# Synthesize a deterministic teacher shard
+./wubu_wizard_train --make-teacher teacher.safetensors --teacher-dtype f32 \
+    --d-model 32 --layers 2 --heads 4 --d-ff 64 --ctx 16 --teacher-dim 64
+
+# Absorb + distil and emit a JSON report
+./wubu_wizard_train --teacher teacher.safetensors \
+    --teacher-tensor model.embed_tokens.weight \
+    --save student.wubu --report report.json \
+    --steps 200 --seed 42 --curvature 0.5 \
+    --d-model 32 --layers 2 --heads 4 --d-ff 64 --ctx 16 --teacher-dim 64 \
+    --batch 2 --teacher-steps 60 --warmup 10 --lr 0.003 --lr-min 0.001 \
+    --min-bpc-gain 0.05 --bn2-max 0.80 --max-kl 0.10 --roundtrip-max-err 1e-6
+```
+
+All options may also be supplied through `--config key=value` (CLI flags win).
+
+## Gate X
+
+`Makefile` target `eval-wizard-train` (and regression Gate `X`) invoke
+`scripts/wubu_wizard_distill_gate.py`, which:
+
+1. synthesizes a teacher shard with the binary itself,
+2. runs the full absorption + distillation loop,
+3. parses `report.json` while rejecting non-finite JSON constants,
+4. enforces BPC gain, `max_bn2`, alignment KL, round-trip, exactness and
+   byte-exact reload,
+5. verifies the checkpoint with `scripts/wubu_ckpt_tool.py` when present.
+
+Defaults are configurable via `WUBU_WIZARD_MIN_BPC_GAIN`,
+`WUBU_WIZARD_STEPS`, `WUBU_WIZARD_BN2_MAX`, `WUBU_WIZARD_MAX_KL`,
+`WUBU_WIZARD_ROUNDTRIP_MAX_ERR`, and `WUBU_GATE_SEED`.

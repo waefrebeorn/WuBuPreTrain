@@ -64,6 +64,7 @@ STDERR_TAIL_BYTES = 2048
 MANIFEST = {
     "schema": MANIFEST_SCHEMA,
     "headers": [
+        "wubu_aether_sync.h",
         "wubu_ball_attn.h",
         "wubu_ball_moe.h",
         "wubu_ball_ssm.h",
@@ -101,10 +102,11 @@ MANIFEST = {
         "wubu_space.h",
         "wubu_tiling.h",
         "wubu_wizard_shard.h",
+        "wubu_wizard_train.h",
     ],
     "regression_gates": [
-        "A1", "A2", "AA", "AB", "AD", "B", "C", "D", "D16", "E", "F1", "F2", "G", "H", "I", "J", "K",
-        "L", "M", "N", "N0", "O", "P", "Q", "R", "S", "T", "V", "W", "Y", "Z",
+        "A1", "A2", "AA", "AB", "AC", "AD", "AE", "B", "C", "D", "D16", "E", "F1", "F2", "G", "H", "I", "J", "K",
+        "L", "M", "N", "N0", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z",
     ],
     "safety_gates": [
         {"id": "S1", "kind": "script", "path": "scripts/check_all_headers.sh", "args": ["--json"], "env": {}},

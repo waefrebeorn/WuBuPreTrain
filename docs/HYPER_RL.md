@@ -107,6 +107,14 @@ Gate AA thresholds live in the runner config (`gate_aa_*`):
 | `gate_aa_seed` | 42 |
 | `gate_aa_seeds` | 5 |
 
+## Red-team caveats
+
+The independent Phase 6 audit ([`research/REDTEAM_PHASE6.md`](../research/REDTEAM_PHASE6.md)) confirmed three limits that Gate AA does not hide:
+
+- the 32-task arithmetic suite is used for both training and evaluation, so the reported pass gain is in-sample rather than held-out;
+- `wubu_hyper_rl.c` is not called by the `wubu_fast` training runtime;
+- the on-policy distillation term defaults off (`distill_weight = 0.0`, no teacher tensor), so Gate AA does not establish a distillation gain.
+
 ## References
 
 * Latent Poincare shaping for agentic RL (LaPha) — https://arxiv.org/pdf/2602.09375v1

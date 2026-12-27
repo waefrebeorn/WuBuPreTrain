@@ -1,0 +1,242 @@
+{
+  "schema": "wubu.redteam.phase6_findings/1",
+  "audited_main": "8a51424",
+  "audited_branches": {
+    "AA": "feat/phase6-l1-hyperbolic-rlvr-distill@a2cef76",
+    "AB": "feat/phase6-l2-fastgemm-hyperbolic@27d61f7",
+    "AC": "feat/phase6-l3-parquet-autoscale@a83b663"
+  },
+  "findings": [
+    {
+      "id": "AA-1",
+      "gate": "AA",
+      "severity": "high",
+      "status": "CONFIRMED",
+      "title": "Held-out pass gain is computed in-sample",
+      "claimed": "held-out pass gain 38.8 pp",
+      "measured": "38.7827 pp on the same 32 tasks used for training",
+      "evidence": [
+        "src/wubu_hyper_rl.c:614 samples t = step % n_tasks",
+        "src/wubu_hyper_rl.c:709 evaluates the same n_tasks and answers",
+        "AA JSON reports tasks_scored=160 = 5 seeds x 32 tasks"
+      ],
+      "defender_rebuttal": "The arithmetic suite is a deterministic offline harness rather than a general benchmark corpus.",
+      "judgment": "CONFIRMED: the code and docs label the metric held-out, but there is no held-out split.",
+      "proposed_regression_gate": "Split the verifiable task set into disjoint train and eval partitions and score only the eval partition after training; reject reports where train and eval task ids overlap.",
+      "threshold": "eval partition >= 8 unseen tasks, zero train/eval id overlap, and reported gain recomputable from per-task eval scores"
+    },
+    {
+      "id": "AA-2",
+      "gate": "AA",
+      "severity": "high",
+      "status": "CONFIRMED",
+      "title": "Gate AA module is unwired from the training runtime",
+      "claimed": "Riemannian GRPO/RLVR shaping and distillation are part of tracking",
+      "measured": "git grep finds only tests, docs, Makefile, and the gate script; no wubu_fast/wubu_pretrain call site",
+      "evidence": [
+        "git grep -n hyper_rl -- ':!src/wubu_hyper_rl.c' ':!include/wubu_hyper_rl.h' ':!tests/test_hyper_rl.c' ':!scripts/wubu_hyper_rl_gate.py'",
+        "No call site in src/wubu_main.c, src/wubu_model.c, or src/wubu_rlvr.c"
+      ],
+      "defender_rebuttal": "The lane delivered a public module and dedicated tests; integration can be a later lane.",
+      "judgment": "CONFIRMED: the 38.8 pp result measures a standalone latent mean optimizer, not production training.",
+      "proposed_regression_gate": "Require an end-to-end runtime smoke that enables the hyper-RL path through a real CLI/config entry point and verifies its effect on WuBuModel parameters.",
+      "threshold": "one non-test runtime caller plus a smoke run whose recorded gradient/update trace contains a non-zero hyper-RL shaping contribution"
+    },
+    {
+      "id": "AA-3",
+      "gate": "AA",
+      "severity": "medium",
+      "status": "CONFIRMED",
+      "title": "On-policy distillation is not exercised by the gate measurement",
+      "claimed": "Gate AA includes on-policy distillation",
+      "measured": "gate defaults disable it: distill_weight=0.0 and teacher_probs=NULL",
+      "evidence": [
+        "src/wubu_hyper_rl.c:453-456",
+        "tests/test_hyper_rl.c:218-247 calls only the standalone reward helper",
+        "wubu_hyper_rl_gate_run never supplies a teacher tensor"
+      ],
+      "defender_rebuttal": "Distillation is optional and the helper has direct unit coverage.",
+      "judgment": "CONFIRMED: Gate AA has no measured distillation gain and defaults the term off.",
+      "proposed_regression_gate": "Run one gate variant with a non-zero teacher tensor and distill weight, and require a positive differentiable distillation contribution without collapse.",
+      "threshold": "distill_weight > 0, teacher_len = n_tasks * vocab, finite reward delta > 0, collapse_events == 0, and pass gain >= the no-distillation control"
+    },
+    {
+      "id": "AB-1",
+      "gate": "AB",
+      "severity": "high",
+      "status": "CONFIRMED",
+      "title": "Attention score parity compares a kernel to itself",
+      "claimed": "attention score error 0",
+      "measured": "0 even after injecting a +1.0f bias into the shared score helper; the gate still passed",
+      "evidence": [
+        "src/wubu_fastgemm.c:766-795 reference calls fastgemm_hyper_score",
+        "src/wubu_fastgemm.c:725-764 candidate calls the same helper",
+        "Disposable worktree probe: fastgemm_hyper_score returned -temperature*d*d + 1.0f; attn_score_max_err remained 0"
+      ],
+      "defender_rebuttal": "The dense output reference uses an independent softmax path and can catch online-softmax regressions.",
+      "judgment": "CONFIRMED: score parity is vacuous and cannot detect a bug in the shared score primitive.",
+      "proposed_regression_gate": "Compare both score kernels against a separately implemented scalar formula in the test binary, and reject when any non-zero perturbation of the shared helper leaves the parity metric unchanged.",
+      "threshold": "independent-reference score max abs error <= 1e-5; injected +/-1.0f helper bias must produce score error >= 0.5"
+    },
+    {
+      "id": "AB-2",
+      "gate": "AB",
+      "severity": "high",
+      "status": "CONFIRMED",
+      "title": "Scalar speedup baseline is deliberately deoptimized",
+      "claimed": "3-6x scalar GFLOPS on avx512_vnni",
+      "measured": "6.02x against no-tree-vectorize scalar; 1.34x against the same scalar compiled at the same optimization level",
+      "evidence": [
+        "src/wubu_fastgemm.c:386-390 forces optimize(O2, no-tree-vectorize)",
+        "Original gate: 26.366 / 4.380 = 6.020x",
+        "Same source with only that attribute removed: 26.480 / 19.765 = 1.340x, below the 1.5x threshold"
+      ],
+      "defender_rebuttal": "Disabling auto-vectorization isolates the explicit ISA dispatch being measured.",
+      "judgment": "CONFIRMED: the speedup claim is not a fair scalar-baseline comparison.",
+      "proposed_regression_gate": "Benchmark the scalar path compiled with the same optimization and target flags as the fast paths; keep dispatch-isolation timing as a diagnostic only.",
+      "threshold": "fair scalar speedup >= 1.5x and absolute fast-path throughput >= 4.0 GFLOPS"
+    },
+    {
+      "id": "AB-3",
+      "gate": "AB",
+      "severity": "high",
+      "status": "CONFIRMED",
+      "title": "Weight-traffic counter omits the int8 decode buffer",
+      "claimed": "weight traffic ratio 0.09375 <= 0.25",
+      "measured": "at least 311,296 / 524,288 = 0.59375x fp32 once the N*Kpad decode write+read is counted",
+      "evidence": [
+        "src/wubu_fastgemm.c:306-308 returns packed bytes plus scale bytes only",
+        "src/wubu_fastgemm.c:626 allocates int8 wdec of N*Kpad bytes",
+        "src/wubu_fastgemm.c:635 writes and 644-650 reads every wdec byte",
+        "Gate shape: N=256, K=512 gives 131,072-byte wdec; write+read = 262,144 bytes"
+      ],
+      "defender_rebuttal": "The documented counter measures packed-weight reads, not total cache traffic or temporary allocations.",
+      "judgment": "CONFIRMED: the advertised traffic bound excludes a mandatory weight expansion in the hot path.",
+      "proposed_regression_gate": "Count packed reads, scale reads, decode writes, and kernel decode reads in the traffic metric, or remove the per-call expansion.",
+      "threshold": "measured total weight-path bytes <= 0.25 * fp32 weight bytes with zero uncounted temporary weight buffers"
+    },
+    {
+      "id": "AB-4",
+      "gate": "AB",
+      "severity": "high",
+      "status": "CONFIRMED",
+      "title": "Gate AB kernels are unwired from runtime",
+      "claimed": "fused BitBall GEMM and Flash-Hyperbolic attention improve tracking runtime",
+      "measured": "no production caller; only tests/test_fastgemm.c calls the new APIs",
+      "evidence": [
+        "git grep wubu_fastgemm src include finds only the implementation/header",
+        "git grep wubu_fast_hyper_attn finds only the implementation/header and test"
+      ],
+      "defender_rebuttal": "The kernel has a public API and can be integrated after landing.",
+      "judgment": "CONFIRMED: no runtime path demonstrates the claimed speedup or attention behavior.",
+      "proposed_regression_gate": "Require a production integration test proving a config/CLI path selects the fused kernel and changes no outputs beyond tolerance.",
+      "threshold": "at least one non-test caller in src/, selected ISA recorded in telemetry, and end-to-end output parity <= 1e-6"
+    },
+    {
+      "id": "AB-5",
+      "gate": "AB",
+      "severity": "medium",
+      "status": "CONFIRMED",
+      "title": "Gate does not require the claimed avx512_vnni path",
+      "claimed": "3-6x scalar GFLOPS on avx512_vnni",
+      "measured": "gate requires only scalar, avx2, and avx512 paths",
+      "evidence": [
+        "scripts/wubu_fastgemm_gate.py:248-251 checks required = ('scalar', 'avx2', 'avx512')",
+        "isa_paths may contain avx512_vnni but VNNI is not required"
+      ],
+      "defender_rebuttal": "The current host selects avx512_vnni and it is recorded in metrics.",
+      "judgment": "CONFIRMED: an AVX-512 host without VNNI can pass without exercising the claimed path.",
+      "proposed_regression_gate": "Make VNNI an explicit required path when the gate claims VNNI numbers, and fail if the selected active ISA differs from the claimed target.",
+      "threshold": "isa_best == avx512_vnni, isa_active == avx512_vnni, and isa_paths contains all four paths"
+    },
+    {
+      "id": "AC-1",
+      "gate": "AC",
+      "severity": "high",
+      "status": "CONFIRMED",
+      "title": "BPC delta is cross-corpus training telemetry, not held-out BPC",
+      "claimed": "BPC delta -0.349",
+      "measured": "-0.3487 from 5.5636 (degradation corpus) to 5.2149 (original corpus)",
+      "evidence": [
+        "scripts/wubu_parquet_autoscale.py:673-692 records pre/post training telemetry for grow",
+        "scripts/wubu_parquet_autoscale.py:714-733 compares degradation-corpus BPC before with original-corpus BPC after shrink",
+        "Measured report: shrink bpc_before=5.5636, bpc_after=5.2149"
+      ],
+      "defender_rebuttal": "Resuming on the original distribution is intended to demonstrate recovery of the fold.",
+      "judgment": "CONFIRMED: the delta is dominated by a corpus switch and is not a held-out evaluation of the morphism.",
+      "proposed_regression_gate": "Evaluate the same held-out validation split before and immediately after each morphism with weights and data fixed, and require both event directions to report it.",
+      "threshold": "same held-out split and seed for before/after; max positive delta <= 0.02; no corpus identity change between paired samples"
+    },
+    {
+      "id": "AC-2",
+      "gate": "AC",
+      "severity": "high",
+      "status": "CONFIRMED",
+      "title": "Gate AC passes a binary-free synthetic fixture report",
+      "claimed": "live bidirectional Parquet autoscaling gate",
+      "measured": "python3 scripts/wubu_parquet_autoscale.py --mode fixture followed by scripts/wubu_autoscale_gate.py printed passed=True without a binary",
+      "evidence": [
+        "scripts/wubu_parquet_autoscale.py:769-790 builds fixture events and ratio=1.0",
+        "scripts/wubu_autoscale_gate.py:135-150 accepts report.mode without requiring live",
+        "Independent fixture run: passes=True, grows=1, shrinks=1, ratio=1.0"
+      ],
+      "defender_rebuttal": "The regression wrapper always invokes live mode and builds wubu_fast first.",
+      "judgment": "CONFIRMED: the gate artifact itself accepts synthetic data and can pass with no binary.",
+      "proposed_regression_gate": "Reject report.mode == fixture in Gate AC, or require a separate non-gating policy test path.",
+      "threshold": "report.mode == live, source == seeded-corpus or stream_parquet, and binary path recorded in provenance"
+    },
+    {
+      "id": "AC-3",
+      "gate": "AC",
+      "severity": "high",
+      "status": "CONFIRMED",
+      "title": "Parquet provenance is disconnected from the autoscaling loop",
+      "claimed": "live Parquet autoscaling",
+      "measured": "training and validation always use write_seeded_corpus; Parquet is a separate 32 KiB probe and offline runs pass",
+      "evidence": [
+        "scripts/wubu_parquet_autoscale.py:608-614 creates seeded train/val/degrade corpora",
+        "scripts/wubu_parquet_autoscale.py:553-605 runs the Parquet probe independently",
+        "Measured report: provenance parquet=offline, source=seeded-corpus, parquet_probe.status=skipped"
+      ],
+      "defender_rebuttal": "Offline provenance is explicitly reported, and the probe exists for network-capable hosts.",
+      "judgment": "CONFIRMED: the claim of live Parquet autoscaling is not supported by the data path used for policy decisions.",
+      "proposed_regression_gate": "Require the same Parquet stream bytes used for the probe to feed the training and held-out evaluation corpora, and fail online-claim gates when they do not.",
+      "threshold": "provenance.source == stream_parquet, train and eval byte digests match the streamed Parquet slice, and parquet_probe.status == online"
+    },
+    {
+      "id": "AC-4",
+      "gate": "AC",
+      "severity": "medium",
+      "status": "CONFIRMED",
+      "title": "Runtime-ratio gate is noise-dominated",
+      "claimed": "runtime ratio 1.18",
+      "measured": "1.824 on run 1 and 1.047 on run 2 for identical offline settings",
+      "evidence": [
+        "scripts/wubu_parquet_autoscale.py:735-751 times subprocess-based autoscale vs pinned baseline",
+        "scripts/wubu_autoscale_gate.py:238-240 permits ratio <= 3.0",
+        "Independent runs: 1.8239 and 1.0474"
+      ],
+      "defender_rebuttal": "A generous bound avoids flaky performance failures on shared CI machines.",
+      "judgment": "CONFIRMED: with a 0.78 absolute spread and a 3.0 ceiling, this is not a reliable performance gate.",
+      "proposed_regression_gate": "Use repeated interleaved measurements and gate on the median relative overhead with a confidence interval, or compare CPU time rather than process wall time.",
+      "threshold": "median ratio <= 1.25 and spread between runs <= 0.20 after at least 5 interleaved repetitions"
+    },
+    {
+      "id": "AC-5",
+      "gate": "AC",
+      "severity": "medium",
+      "status": "CONFIRMED",
+      "title": "Event gate does not verify parameter direction",
+      "claimed": "grows=1, shrinks=1 mean bidirectional morphisms occurred",
+      "measured": "only event.type is counted; params_before and params_after can be equal and still pass",
+      "evidence": [
+        "scripts/wubu_autoscale_gate.py:89-132 validates finite fields and bounds but not direction",
+        "grow_count/shrink_count count event.type alone at lines 207-212"
+      ],
+      "defender_rebuttal": "The controller derives events from the C binary telemetry, so the event direction is trusted.",
+      "judgment": "CONFIRMED: the gate does not independently prove a grow or shrink actually changed the model.",
+      "proposed_regression_gate": "Require strict parameter-count direction and a non-zero morphism delta, plus matching C telemetry fields for kind/params.",
+      "threshold": "grow: params_after > params_before; shrink: params_after < params_before; both: params_before != params_after"
+    }
+  ]
+}
