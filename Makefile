@@ -105,6 +105,7 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_physics_scale.c \
         src/wubu_wizard_shard.c \
         src/wubu_wizard_train.c \
+        src/wubu_wizard_distill.c \
         src/wubu_elastic_loop.c \
         src/wubu_hive_mesh.c \
         src/wubu_os.c \
@@ -128,7 +129,7 @@ TEST_EXTRA_SRCS := src/wubu_ball_moe.c \
 TEST_SUITES := aether_sync ball_moe ball_ssm ball_ttc bitball byte_patch curriculum dory_mother_seed \
                fastgemm flex_infer flex_train hive_mesh hyper_rl kernels kvfs_pager math_plato_distill mla_canvas \
                mtp_spec omni_bridge omni_reason omni_systems omni_unify omni_world physics_scale \
-               plato_absorb riemann_opt rlvr_kvfs_tool standards_gate wizard_train wubu_gpu_backend \
+               plato_absorb riemann_opt rlvr_kvfs_tool standards_gate wizard_distill wizard_train wubu_gpu_backend \
                wubu_os wubu_os_agent wubu_pretrain
 TEST_BINS        := $(addprefix test_,$(TEST_SUITES))
 TEST_SAN_BINS    := $(addsuffix _san,$(TEST_BINS))
@@ -165,6 +166,7 @@ SERIAL_BATCH   := $(filter $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(T
 
 .PHONY: all fast wubu-model wubu-fast stream test test-all test-parallel test-cached \
         san san-all san-strict ubsan tsan eval-regress sniff eval-wubuos eval-wizard-train \
+        eval-wizard-distill \
         demo bench data corpus clean \
         check-headers gate gate-config gate-report gate-manifest gate-replay gate-oracle \
         gate-fuzz gate-artifacts artifact-budget bench-scale scaling-gate make-parallel-runner \
@@ -572,6 +574,49 @@ eval-wizard-train: wubu_wizard_train
 	  --max-kl $${WUBU_WIZARD_MAX_KL:-0.10} \
 	  --roundtrip-max-err $${WUBU_WIZARD_ROUNDTRIP_MAX_ERR:-1e-6} \
 	  --seed $${WUBU_GATE_SEED:-42}
+
+# Gate AJ: wizard teacher-shard distillation (merge-once-then-distill) +
+# output-quality acceptance. Thresholds are config/CLI overridable.
+WUBU_WIZARD_DISTILL_DONORS            ?= 2
+WUBU_WIZARD_DISTILL_EVAL_TOKENS       ?= 500000
+WUBU_WIZARD_DISTILL_STEPS             ?= 600
+WUBU_WIZARD_DISTILL_TEACHER_STEPS     ?= 120
+WUBU_WIZARD_DISTILL_MIN_BPC_GAIN      ?= 0.01
+WUBU_WIZARD_DISTILL_MAX_BPC_GAP       ?= 0.25
+WUBU_WIZARD_DISTILL_MIN_TEACHER_AGREEMENT ?= 0.50
+WUBU_WIZARD_DISTILL_MIN_CONT_ACCURACY ?= 0.55
+WUBU_WIZARD_DISTILL_MAX_MERGE_BPC_DELTA ?= 0.02
+WUBU_WIZARD_DISTILL_BN2_MAX           ?= 0.80
+WUBU_WIZARD_DISTILL_MAX_SNIFF_REGRESS_PP ?= 0.50
+WUBU_WIZARD_DISTILL_OUT_JSON          ?= $(WUBU_GATE_DIR)/wizard_distill_gate.json
+
+eval-wizard-distill: test_wizard_distill
+	@mkdir -p $(WUBU_GATE_DIR)
+	./test_wizard_distill --gate \
+	  --donors $(WUBU_WIZARD_DISTILL_DONORS) \
+	  --eval-tokens $(WUBU_WIZARD_DISTILL_EVAL_TOKENS) \
+	  --steps $(WUBU_WIZARD_DISTILL_STEPS) \
+	  --teacher-steps $(WUBU_WIZARD_DISTILL_TEACHER_STEPS) \
+	  --min-bpc-gain $(WUBU_WIZARD_DISTILL_MIN_BPC_GAIN) \
+	  --max-bpc-gap $(WUBU_WIZARD_DISTILL_MAX_BPC_GAP) \
+	  --min-teacher-agreement $(WUBU_WIZARD_DISTILL_MIN_TEACHER_AGREEMENT) \
+	  --min-cont-accuracy $(WUBU_WIZARD_DISTILL_MIN_CONT_ACCURACY) \
+	  --max-merge-bpc-delta $(WUBU_WIZARD_DISTILL_MAX_MERGE_BPC_DELTA) \
+	  --bn2-max $(WUBU_WIZARD_DISTILL_BN2_MAX) \
+	  --max-sniff-regress-pp $(WUBU_WIZARD_DISTILL_MAX_SNIFF_REGRESS_PP) \
+	  --seed $(WUBU_GATE_SEED) \
+	  --json-out $(WUBU_WIZARD_DISTILL_OUT_JSON)
+	python3 scripts/wubu_wizard_distill_gate.py \
+	  --report $(WUBU_WIZARD_DISTILL_OUT_JSON) \
+	  --donors $(WUBU_WIZARD_DISTILL_DONORS) \
+	  --eval-tokens $(WUBU_WIZARD_DISTILL_EVAL_TOKENS) \
+	  --min-bpc-gain $(WUBU_WIZARD_DISTILL_MIN_BPC_GAIN) \
+	  --max-bpc-gap $(WUBU_WIZARD_DISTILL_MAX_BPC_GAP) \
+	  --min-teacher-agreement $(WUBU_WIZARD_DISTILL_MIN_TEACHER_AGREEMENT) \
+	  --min-cont-accuracy $(WUBU_WIZARD_DISTILL_MIN_CONT_ACCURACY) \
+	  --max-merge-bpc-delta $(WUBU_WIZARD_DISTILL_MAX_MERGE_BPC_DELTA) \
+	  --bn2-max $(WUBU_WIZARD_DISTILL_BN2_MAX) \
+	  --max-sniff-regress-pp $(WUBU_WIZARD_DISTILL_MAX_SNIFF_REGRESS_PP)
 
 demo: wubu_pretrain
 	./wubu_pretrain --demo
