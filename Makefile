@@ -136,7 +136,8 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_omni_reason.c \
         src/wubu_omni_systems.c \
         src/wubu_omni_unify.c \
-        src/wubu_omni_world.c
+        src/wubu_omni_world.c \
+        src/wubu_cli_wiring.c
 
 TEST_EXTRA_SRCS := src/wubu_ball_moe.c \
                    src/wubu_ball_ssm.c \
@@ -255,8 +256,8 @@ wubu: $(OBJ_STD) obj/std/src/wubu_main.o
 wubu_fast: $(OBJ_FAST) obj/fast/src/wubu_main.o
 	$(CC) $(FASTFLG) $^ -o $@ $(LDFLAGS)
 
-# ASan+UBSan+LSan build of the live CLI for the wired fastpath / KV recall /
-# wizard-distill end-to-end checks (see scripts/wubu_live_wiring_test.sh).
+# ASan+UBSan+LSan builds of the live CLIs for the wired fastpath / KV recall /
+# wizard-distill and Phase 8 live-wiring end-to-end checks.
 wubu_fast_san: $(OBJ_SAN) obj/san/src/wubu_main.o
 	$(CC) $(SANFLG) $^ -o $@ $(LDFLAGS)
 
@@ -265,6 +266,16 @@ wubuos: $(OBJ_STD) obj/std/src/wubu_os_main.o
 
 wubuos_fast: $(OBJ_FAST) obj/fast/src/wubu_os_main.o
 	$(CC) $(FASTFLG) $^ -o $@ $(LDFLAGS)
+
+wubuos_fast_san: $(OBJ_SAN) obj/san/src/wubu_os_main.o
+	$(CC) $(SANFLG) $^ -o $@ $(LDFLAGS)
+
+.PHONY: eval-phase8-wiring san-phase8-wiring
+eval-phase8-wiring: wubu_fast wubuos_fast
+	./scripts/wubu_phase8_live_wiring_test.sh ./wubu_fast ./wubuos_fast
+
+san-phase8-wiring: wubu_fast_san wubuos_fast_san
+	WUBU_LIVE_SAN=1 ./scripts/wubu_phase8_live_wiring_test.sh ./wubu_fast_san ./wubuos_fast_san
 
 eval-wubuos: wubuos
 	./scripts/wubu_os_smoke.sh ./wubuos

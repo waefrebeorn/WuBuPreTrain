@@ -1031,7 +1031,12 @@ int wubu_voice_turn_commit(WuBuVoiceTurn *turn, int64_t *value_out)
     if (!turn) return WUBU_SPEECH_EINVAL;
     if (turn->turn_index >= turn->speech.max_turns) return WUBU_SPEECH_EBOUND;
     char expr[WUBU_SPEECH_MAX_TOOL_EXPR];
-    int brc = wubu_voice_turn_build_expr(turn, expr, sizeof(expr));
+    size_t expr_cap = sizeof(expr);
+    if (turn->os.tool_max_expr_len > 0u &&
+        turn->os.tool_max_expr_len < expr_cap) {
+        expr_cap = turn->os.tool_max_expr_len;
+    }
+    int brc = wubu_voice_turn_build_expr(turn, expr, expr_cap);
     if (brc != WUBU_SPEECH_OK) return brc;
 
     WuBuOSToolResult result;

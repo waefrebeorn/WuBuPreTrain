@@ -16,6 +16,9 @@
 #include "wubu_nemo_opt.h"
 #include "wubu_nemo_guard_eval.h"
 #include "wubu_nemo_data.h"
+#include "wubu_nemo_gym.h"
+#include "wubu_nemo_speech.h"
+#include "wubu_cli_wiring.h"
 #include "wubu_gpu_backend.h"
 #include "wubu_fastpath.h"
 #include "wubu_kv_recall.h"
@@ -2479,9 +2482,15 @@ static void print_usage(const char *prog)
            "             [--nemo-opt] [--nemo-lr F] [--nemo-curvature C] [--nemo-target-bn2 F]\n"
            "             [--nemo-ns-steps N] [--nemo-max-tangent F] [--nemo-margin F] [--nemo-closure F]\n"
            "             [--nemo-no-holo] [--nemo-adam-baseline] [--nemo-manifest <run.json>]\n"
-           "             [--nemo-curate] [--nemo-curate-curvature C] [--nemo-curate-threshold F]\n"
-           "             [--nemo-curate-quality-min F] [--nemo-curate-dim D]\n"
+           "             [--nemo-curate] [--nemo-curator] [--nemo-curate-curvature C] [--nemo-curate-threshold F]\n"
+           "             [--nemo-curate-quality-min F] [--nemo-curate-dim D] [--curator-in P] [--curator-out P]\n"
            "             [--gpu-backend auto|cpu|cuda|rocm] [--gpu-device <idx>]\n", prog);
+    printf("  Phase8: %s --nemo-gym [--gym-mode eval|experiment|harden] [--gym-seed N] [gym knobs]\n"
+           "             [--nemo-guard --guard-text S] [--guard-curvature C] [--guard-max-radius F]\n"
+           "             [--guard-block-pattern S] [--guard-rewrite-from S] [--guard-rewrite-to S]\n"
+           "             [--nemo-speech] [--speech-frames N] [--speech-seed N] [--speech-snr-min F]\n"
+           "             [--nemo-curator --curator-in P --curator-out P]\n"
+           "             [--teacher-pool status|doctor|ecosystem] [--teacher-pool-json <out.json>]\n", prog);
     printf("  Stream: python3 scripts/stream_parquet.py | %s --stream-stdin [--ring-kb 256]\n"
            "             [--val <val.txt>] [--steps N] [--max-seconds S] [--resume <in.wubu>] [--save <out.wubu>]\n"
            "             [--loops K] [--stoch-loops] [--contrastive-loop gamma]\n", prog);
@@ -3914,6 +3923,50 @@ int main(int argc, char **argv)
     double   nemo_curate_threshold = 0.0;
     double   nemo_curate_quality_min = -1.0;
     int      nemo_curate_dim = 0;
+    double   nemo_curate_max_bn2 = 0.0;
+    const char *curator_in = NULL;
+    const char *curator_out = NULL;
+    bool     nemo_curator_cli = false;
+
+    /* Phase 8 live wiring flags (all knobs default to library configs). */
+    bool     nemo_gym = false;
+    const char *gym_mode_name = "eval";
+    double   gym_curvature = 0.0;
+    double   gym_max_bn2 = 0.0;
+    double   gym_potential_scale = 0.0;
+    double   gym_adv_temperature = 0.0;
+    int      gym_train_tasks = 0;
+    int      gym_heldout_tasks = 0;
+    int      gym_rounds = 0;
+    double   gym_step = 0.0;
+    double   gym_alpha = 0.0;
+    double   gym_min_gain = 0.0;
+    int      gym_rollout_turns = 0;
+    int      gym_tool_timeout_ms = 0;
+    int      gym_harden_episodes = 0;
+    uint64_t gym_seed = 0;
+    bool     gym_seed_set = false;
+    bool     nemo_guard = false;
+    const char *guard_text = NULL;
+    bool     nemo_speech = false;
+    uint32_t speech_frames = 64u;
+    uint64_t speech_seed = 0;
+    bool     speech_seed_set = false;
+    double   speech_snr_min = -1.0;
+    double   speech_max_rtf = -1.0;
+    double   speech_max_bn2 = -1.0;
+    uint32_t speech_vad_attack = 0;
+    uint32_t speech_vad_hangover = 0;
+    uint32_t speech_barge_confirm = 0;
+    uint32_t speech_barge_timeout = 0;
+    uint32_t speech_sample_rate = 0;
+    uint32_t speech_frame_len = 0;
+    uint32_t speech_hop_len = 0;
+    const char *teacher_pool_workflow = NULL;
+    const char *teacher_pool_json = NULL;
+    const char *teacher_pool_script = "scripts/wubu_teacher_pool.py";
+    const char *teacher_pool_secrets_file = NULL;
+    bool     teacher_pool_no_secrets_file = false;
     const char *infer_mode = NULL;
     const char *tool_name = "wubu";
     bool   tool_exec     = false;
@@ -4066,6 +4119,88 @@ int main(int argc, char **argv)
                 return 2;
             }
         }
+        else if (strcmp(argv[i], "--nemo-curator") == 0)                nemo_curator_cli = true;
+        else if (strcmp(argv[i], "--nemo-curate-max-bn2") == 0 && i + 1 < argc)
+            nemo_curate_max_bn2 = atof(argv[++i]);
+        else if (strcmp(argv[i], "--curator-in") == 0 && i + 1 < argc)   curator_in = argv[++i];
+        else if (strcmp(argv[i], "--curator-out") == 0 && i + 1 < argc)  curator_out = argv[++i];
+        else if (strcmp(argv[i], "--nemo-gym") == 0)                     nemo_gym = true;
+        else if (strcmp(argv[i], "--gym-mode") == 0 && i + 1 < argc)     gym_mode_name = argv[++i];
+        else if (strcmp(argv[i], "--gym-curvature") == 0 && i + 1 < argc)
+            gym_curvature = atof(argv[++i]);
+        else if (strcmp(argv[i], "--gym-max-bn2") == 0 && i + 1 < argc)
+            gym_max_bn2 = atof(argv[++i]);
+        else if (strcmp(argv[i], "--gym-potential-scale") == 0 && i + 1 < argc)
+            gym_potential_scale = atof(argv[++i]);
+        else if (strcmp(argv[i], "--gym-adv-temperature") == 0 && i + 1 < argc)
+            gym_adv_temperature = atof(argv[++i]);
+        else if (strcmp(argv[i], "--gym-train-tasks") == 0 && i + 1 < argc)
+            gym_train_tasks = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--gym-heldout-tasks") == 0 && i + 1 < argc)
+            gym_heldout_tasks = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--gym-rounds") == 0 && i + 1 < argc)
+            gym_rounds = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--gym-step") == 0 && i + 1 < argc)
+            gym_step = atof(argv[++i]);
+        else if (strcmp(argv[i], "--gym-alpha") == 0 && i + 1 < argc)
+            gym_alpha = atof(argv[++i]);
+        else if (strcmp(argv[i], "--gym-min-gain") == 0 && i + 1 < argc)
+            gym_min_gain = atof(argv[++i]);
+        else if (strcmp(argv[i], "--gym-rollout-turns") == 0 && i + 1 < argc)
+            gym_rollout_turns = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--gym-tool-timeout-ms") == 0 && i + 1 < argc)
+            gym_tool_timeout_ms = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--gym-harden-episodes") == 0 && i + 1 < argc)
+            gym_harden_episodes = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--gym-seed") == 0 && i + 1 < argc) {
+            gym_seed = (uint64_t)strtoull(argv[++i], NULL, 10);
+            gym_seed_set = true;
+        }
+        else if (strcmp(argv[i], "--nemo-guard") == 0)                   nemo_guard = true;
+        else if (strcmp(argv[i], "--guard-text") == 0 && i + 1 < argc)   guard_text = argv[++i];
+        else if (strcmp(argv[i], "--nemo-speech") == 0)                  nemo_speech = true;
+        else if (strcmp(argv[i], "--speech-frames") == 0 && i + 1 < argc) {
+            long v = atol(argv[++i]);
+            if (v < 1 || v > 4096) {
+                fprintf(stderr, "ERROR: --speech-frames %ld out of accepted range [1, 4096]\n", v);
+                return 2;
+            }
+            speech_frames = (uint32_t)v;
+        }
+        else if (strcmp(argv[i], "--speech-seed") == 0 && i + 1 < argc) {
+            speech_seed = (uint64_t)strtoull(argv[++i], NULL, 10);
+            speech_seed_set = true;
+        }
+        else if (strcmp(argv[i], "--speech-snr-min") == 0 && i + 1 < argc)
+            speech_snr_min = atof(argv[++i]);
+        else if (strcmp(argv[i], "--speech-max-rtf") == 0 && i + 1 < argc)
+            speech_max_rtf = atof(argv[++i]);
+        else if (strcmp(argv[i], "--speech-max-bn2") == 0 && i + 1 < argc)
+            speech_max_bn2 = atof(argv[++i]);
+        else if (strcmp(argv[i], "--speech-vad-attack") == 0 && i + 1 < argc)
+            speech_vad_attack = (uint32_t)atoi(argv[++i]);
+        else if (strcmp(argv[i], "--speech-vad-hangover") == 0 && i + 1 < argc)
+            speech_vad_hangover = (uint32_t)atoi(argv[++i]);
+        else if (strcmp(argv[i], "--speech-barge-confirm") == 0 && i + 1 < argc)
+            speech_barge_confirm = (uint32_t)atoi(argv[++i]);
+        else if (strcmp(argv[i], "--speech-barge-timeout") == 0 && i + 1 < argc)
+            speech_barge_timeout = (uint32_t)atoi(argv[++i]);
+        else if (strcmp(argv[i], "--speech-sample-rate") == 0 && i + 1 < argc)
+            speech_sample_rate = (uint32_t)atoi(argv[++i]);
+        else if (strcmp(argv[i], "--speech-frame-len") == 0 && i + 1 < argc)
+            speech_frame_len = (uint32_t)atoi(argv[++i]);
+        else if (strcmp(argv[i], "--speech-hop-len") == 0 && i + 1 < argc)
+            speech_hop_len = (uint32_t)atoi(argv[++i]);
+        else if (strcmp(argv[i], "--teacher-pool") == 0 && i + 1 < argc)
+            teacher_pool_workflow = argv[++i];
+        else if (strcmp(argv[i], "--teacher-pool-json") == 0 && i + 1 < argc)
+            teacher_pool_json = argv[++i];
+        else if (strcmp(argv[i], "--teacher-pool-script") == 0 && i + 1 < argc)
+            teacher_pool_script = argv[++i];
+        else if (strcmp(argv[i], "--teacher-pool-secrets-file") == 0 && i + 1 < argc)
+            teacher_pool_secrets_file = argv[++i];
+        else if (strcmp(argv[i], "--teacher-pool-no-secrets-file") == 0)
+            teacher_pool_no_secrets_file = true;
         else if (strcmp(argv[i], "--curriculum") == 0)                   curriculum   = true;
         else if (strcmp(argv[i], "--ttc-budget") == 0 && i + 1 < argc) {
             long v = atol(argv[++i]);
@@ -5063,6 +5198,123 @@ int main(int argc, char **argv)
         return 2;
     }
     if (kv_fs_dir) kvfs_dir = kv_fs_dir;
+
+    /* ---- Phase 8 NeMo SLERM live CLI modes (shared with wubuos) ---- */
+    if (nemo_gym) {
+        WuBuNemoGymConfig gcfg;
+        wubu_nemo_gym_default_config(&gcfg);
+        if (gym_curvature > 0.0) gcfg.curvature = gym_curvature;
+        if (gym_max_bn2 > 0.0) wubu_cli_gym_apply_max_bn2(&gcfg, gym_max_bn2);
+        if (gym_potential_scale > 0.0) gcfg.potential_scale = gym_potential_scale;
+        if (gym_adv_temperature > 0.0) gcfg.adv_temperature = gym_adv_temperature;
+        if (gym_train_tasks > 0) gcfg.train_tasks = (uint32_t)gym_train_tasks;
+        if (gym_heldout_tasks > 0) gcfg.heldout_tasks = (uint32_t)gym_heldout_tasks;
+        if (gym_rounds > 0) gcfg.experiment_rounds = (uint32_t)gym_rounds;
+        if (gym_step > 0.0) gcfg.experiment_step = gym_step;
+        if (gym_alpha > 0.0) gcfg.significance_alpha = gym_alpha;
+        if (gym_min_gain > 0.0) gcfg.min_gain = gym_min_gain;
+        if (gym_rollout_turns > 0) gcfg.rollout_turns = (uint32_t)gym_rollout_turns;
+        if (gym_tool_timeout_ms > 0) gcfg.tool_timeout_ms = (uint32_t)gym_tool_timeout_ms;
+        if (gym_harden_episodes > 0) gcfg.harden_episodes = (uint32_t)gym_harden_episodes;
+        if (gym_seed_set) {
+            gcfg.train_seed = gym_seed;
+            gcfg.heldout_seed = gym_seed + 1u;
+            gcfg.harden_seed = gym_seed ^ 0x5DEECE66Dull;
+            gcfg.experiment_seed = gym_seed ^ 0x9E3779B97F4A7C15ull;
+        }
+        int gmode = WUBU_CLI_GYM_MODE_EVAL;
+        if (strcmp(gym_mode_name, "experiment") == 0) gmode = WUBU_CLI_GYM_MODE_EXPERIMENT;
+        else if (strcmp(gym_mode_name, "harden") == 0) gmode = WUBU_CLI_GYM_MODE_HARDEN;
+        else if (strcmp(gym_mode_name, "eval") != 0) {
+            fprintf(stderr, "ERROR: --gym-mode must be eval|experiment|harden\n");
+            return 2;
+        }
+        return wubu_cli_run_nemo_gym(&gcfg, gmode, stdout);
+    }
+
+    if (nemo_guard) {
+        WuBuGuardPolicy gpolicy;
+        wubu_guard_policy_default(&gpolicy);
+        if (guard_curvature > 0.0) gpolicy.ball_curvature = guard_curvature;
+        if (guard_max_bn2 > 0.0) gpolicy.max_bn2_ceiling = guard_max_bn2;
+        if (guard_max_radius > 0.0) {
+            (void)wubu_guard_policy_add_radial(&gpolicy, guard_max_radius,
+                                               WUBU_GUARD_BLOCK);
+        }
+        if (guard_block_pattern && guard_block_pattern[0]) {
+            (void)wubu_guard_policy_add_lexical(&gpolicy, guard_block_pattern,
+                                                "", WUBU_GUARD_BLOCK);
+        }
+        if (guard_rewrite_from && guard_rewrite_from[0]) {
+            (void)wubu_guard_policy_add_lexical(&gpolicy, guard_rewrite_from,
+                                                guard_rewrite_to ? guard_rewrite_to : "",
+                                                WUBU_GUARD_REWRITE);
+        }
+        const char *gtext = guard_text ? guard_text : (prompt ? prompt : "");
+        return wubu_cli_run_nemo_guard(&gpolicy, gtext, stdout);
+    }
+
+    if (nemo_speech) {
+        WuBuSpeechCfg scfg;
+        wubu_speech_default_cfg(&scfg);
+        if (speech_seed_set) scfg.seed = speech_seed;
+        if (speech_snr_min >= 0.0) scfg.min_snr_db = speech_snr_min;
+        if (speech_max_rtf >= 0.0) scfg.max_rtf = speech_max_rtf;
+        if (speech_max_bn2 > 0.0) scfg.max_bn2 = speech_max_bn2;
+        if (speech_vad_attack > 0u) scfg.vad_attack_frames = speech_vad_attack;
+        if (speech_vad_hangover > 0u) scfg.vad_hangover_frames = speech_vad_hangover;
+        if (speech_barge_confirm > 0u) scfg.barge_in_confirm_frames = speech_barge_confirm;
+        if (speech_barge_timeout > 0u) scfg.barge_in_timeout_frames = speech_barge_timeout;
+        if (speech_sample_rate > 0u) scfg.sample_rate = speech_sample_rate;
+        if (speech_frame_len > 0u) scfg.frame_len = speech_frame_len;
+        if (speech_hop_len > 0u) scfg.hop_len = speech_hop_len;
+        return wubu_cli_run_nemo_speech(&scfg, speech_frames, stdout);
+    }
+
+    if (nemo_curator_cli) {
+        if (!curator_in && !curator_out) {
+            fprintf(stderr, "ERROR: --nemo-curator requires --curator-in or --curator-out\n");
+            return 2;
+        }
+        WuBuNemoConfig curcfg;
+        wubu_nemo_config_init(&curcfg);
+        if (nemo_curate_curvature > 0.0) curcfg.curvature = nemo_curate_curvature;
+        if (nemo_curate_threshold > 0.0) curcfg.dedup_threshold = nemo_curate_threshold;
+        if (nemo_curate_quality_min >= 0.0) curcfg.quality_min = nemo_curate_quality_min;
+        if (nemo_curate_dim > 0) curcfg.dim = (uint32_t)nemo_curate_dim;
+        if (nemo_curate_max_bn2 > 0.0) curcfg.max_bn2 = nemo_curate_max_bn2;
+        curcfg.seed = seed;
+        FILE *cin = stdin;
+        FILE *cout = stdout;
+        if (curator_in && strcmp(curator_in, "-") != 0) {
+            cin = fopen(curator_in, "r");
+            if (!cin) {
+                fprintf(stderr, "ERROR: cannot open --curator-in %s\n", curator_in);
+                return 1;
+            }
+        }
+        if (curator_out && strcmp(curator_out, "-") != 0) {
+            cout = fopen(curator_out, "w");
+            if (!cout) {
+                fprintf(stderr, "ERROR: cannot open --curator-out %s\n", curator_out);
+                if (cin != stdin) fclose(cin);
+                return 1;
+            }
+        }
+        int crc = wubu_cli_run_nemo_curator(&curcfg, cin, cout, stderr);
+        if (cin != stdin) fclose(cin);
+        if (cout != stdout) fclose(cout);
+        return crc;
+    }
+
+    if (teacher_pool_workflow) {
+        return wubu_cli_run_teacher_pool(teacher_pool_script,
+                                         teacher_pool_workflow,
+                                         teacher_pool_json,
+                                         teacher_pool_secrets_file,
+                                         teacher_pool_no_secrets_file,
+                                         stdout);
+    }
 
     if (gpu_backend_cli || gpu_device_set) {
         WuBuGpuDeviceInfo gpu_info;
