@@ -94,7 +94,8 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_wizard_shard.c \
         src/wubu_elastic_loop.c \
         src/wubu_hive_mesh.c \
-        src/wubu_os.c
+        src/wubu_os.c \
+        src/wubu_gpu_backend.c
 
 TEST_EXTRA_SRCS := src/wubu_ball_moe.c \
                    src/wubu_ball_ssm.c \
@@ -108,8 +109,7 @@ TEST_EXTRA_SRCS := src/wubu_ball_moe.c \
                    src/wubu_omni_systems.c \
                    src/wubu_omni_unify.c \
                    src/wubu_omni_world.c \
-                   src/wubu_riemann_opt.c \
-                   src/wubu_gpu_backend.c
+                   src/wubu_riemann_opt.c
 
 TEST_SUITES := ball_moe ball_ssm ball_ttc bitball byte_patch curriculum dory_mother_seed \
                flex_infer flex_train hive_mesh kernels kvfs_pager math_plato_distill mla_canvas \
