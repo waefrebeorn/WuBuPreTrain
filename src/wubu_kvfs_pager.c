@@ -4002,6 +4002,10 @@ static void pager_bench_emit_json(const WuBuKVFSPagerNeedleReport *rep,
     if (!rep || !t) return;
     double top1 = pager_sanitize_double(rep->top1_rate, 0.0);
     double topk = pager_sanitize_double(rep->topk_rate, 0.0);
+    double bytes_per_token = (rep->haystack_tokens > 0u)
+                                 ? ((double)t->io_write_bytes /
+                                    (double)rep->haystack_tokens)
+                                 : 0.0;
     printf("{\"bench\":\"wubu_kvfs_pager_needle\","
            "\"haystack_tokens\":%u,\"pages\":%u,\"n_queries\":%u,"
            "\"n_needles\":%u,"
@@ -4010,7 +4014,10 @@ static void pager_bench_emit_json(const WuBuKVFSPagerNeedleReport *rep,
            "\"tok_per_sec\":%.9g,\"top1_rate\":%.9g,\"topk_rate\":%.9g,"
            "\"retrieval_recall\":%.9g,\"retrieval_hit_rate\":%.9g,"
            "\"io_read_bytes\":%llu,\"io_write_bytes\":%llu,"
-           "\"io_bytes\":%llu,\"io_amplification\":%.9g,"
+           "\"bytes_per_token\":%.9g,"
+           "\"needle_found\":%s,\"needle_payload_verified\":%s,"
+           "\"io_bytes\":%llu,\"resident_ram_bytes\":%zu,"
+           "\"io_amplification\":%.9g,"
            "\"cache_hit_rate\":%.9g,\"storage_reduction\":%.9g,"
            "\"pages_int4\":%u,\"pages_int8\":%u,\"pages_fp16\":%u,"
            "\"max_landmark_norm2\":%.9g,"
@@ -4032,7 +4039,11 @@ static void pager_bench_emit_json(const WuBuKVFSPagerNeedleReport *rep,
            pager_sanitize_double(t->retrieval_hit_rate, 0.0),
            (unsigned long long)t->io_read_bytes,
            (unsigned long long)t->io_write_bytes,
+           bytes_per_token,
+           rep->needle_found ? "true" : "false",
+           rep->needle_payload_verified ? "true" : "false",
            (unsigned long long)t->io_total_bytes,
+           (size_t)rep->resident_ram_bytes,
            pager_sanitize_double(t->io_amplification, 0.0),
            pager_sanitize_double(t->cache_hit_rate, 0.0),
            pager_sanitize_double(t->storage_reduction, 0.0),

@@ -2,6 +2,8 @@
 #include "wubu_omni.h"
 #include "wubu_plato_key.h"
 #include "wubu_kvfs.h"
+#include "wubu_kvfs_pager.h"
+#include "wubu_kv_recall.h"
 #include "wubu_rlvr.h"
 #include "wubu_flex_infer.h"
 #include "wubu_bitball.h"
@@ -2477,6 +2479,15 @@ static void print_usage(const char *prog)
            "             [--grpo-steps N] [--grpo-lr F] [--grpo-tasks P] [--grpo-epochs E] [--save <out.wubu>]\n", prog);
     printf("  KVFS:   %s --kv-fs-dir <dir> [--kv-fs-tokens N] [--kv-fs-needles N] [--kv-fs-topk K]\n"
            "             [--kvfs-page-tokens N] [--kvfs-ram-pages N]\n", prog);
+    printf("  LongCtx:%s --kv-recall-bench [--kvfs-dir <dir>] [--kv-recall-quant int4|int8|fp16]\n"
+           "             [--kv-recall-probe-bytes N] [--kv-recall-needles N] [--kv-recall-depth-buckets N]\n"
+           "             [--kv-recall-page-tokens N] [--kv-recall-window-tokens N] [--kv-recall-topk-pages N]\n"
+           "             [--kv-recall-heads N] [--kv-recall-retrieval-heads N]\n", prog);
+    printf("  Pager:  %s --kvfs-bench [--kvfs-bench-tokens N] [--kvfs-page-tokens N] [--kvfs-ram-pages N]\n"
+           "             [--kvfs-pager-quant int4|int8|fp16] [--kvfs-bench-needles N] [--kvfs-bench-topk K]\n"
+           "             %s --kvfs-ckpt-pager <ckpt.wubu> [--kvfs-page-tokens N]\n", prog, prog);
+    printf("  Stream: %s --load <ckpt.wubu> --stream-gen [--max-gen N] [--tokens N]\n"
+           "             [--prompt \"...\"] [--temp T] [--top-p P] [--seed S] [--output-ring-slots N]\n", prog);
     printf("  Omni:   %s --load <ckpt.wubu> --omni-encode-wav <in.wav> | --omni-encode-rgb <in.ppm>\n"
            "             [--omni-patch-size P] [--omni-quant-levels Q] [--omni-gen-tokens N] [--omni-min-snr F]\n", prog);
     printf("  BitBall:%s --quantize-bitball <in.wubu> <out.wbb> [--val <val.txt>] [--bitball-encoding base3|two-bit]\n"
@@ -2488,6 +2499,269 @@ static void print_usage(const char *prog)
            "             [--loops K] [--contrastive-loop gamma]\n", prog);
     printf("  Seed:   %s --absorb-mother-seed <slice.safetensors> [--scale tiny|base|cluster]\n"
            "             [--d-model D] [--save <out.wubu>]\n", prog);
+}
+
+/* ── Phase 11 Lane 3: live 1M-context paged-KV and 512K streaming output ── */
+
+static uint32_t wubu_parse_pager_quant(const char *name)
+{
+    if (!name) return WUBU_KVFS_PAGER_QUANT_INT8;
+    if (strcmp(name, "int4") == 0) return WUBU_KVFS_PAGER_QUANT_INT4;
+    if (strcmp(name, "fp16") == 0) return WUBU_KVFS_PAGER_QUANT_FP16;
+    return WUBU_KVFS_PAGER_QUANT_INT8;
+}
+
+static const char *wubu_pager_quant_name(uint32_t quant)
+{
+    switch (quant) {
+        case WUBU_KVFS_PAGER_QUANT_INT4: return "int4";
+        case WUBU_KVFS_PAGER_QUANT_FP16: return "fp16";
+        default:                         return "int8";
+    }
+}
+
+static void wubu_emit_kv_recall_json(FILE *f, const WuBuKvRecallCfg *cfg,
+                                     const WuBuKvRecallReport *rep, bool passed)
+{
+    fprintf(f, "{\n");
+    fprintf(f, "  \"schema\": \"wubu.kv_recall_gate/1\",\n");
+    fprintf(f, "  \"passed\": %s,\n", passed ? "true" : "false");
+    fprintf(f, "  \"config\": {\"needles\": %u, \"probe_bytes\": %u, "
+               "\"depth_buckets\": %u, \"page_tokens\": %u, "
+               "\"window_tokens\": %u, \"topk_pages\": %u, "
+               "\"n_heads\": %u, \"retrieval_heads\": %u, "
+               "\"score_floor\": %.10g, \"max_bn2\": %.10g, "
+               "\"curvature\": %.10g, \"max_depth_gap_pp\": %.10g},\n",
+            cfg->needles, cfg->probe_bytes, cfg->depth_buckets,
+            cfg->page_tokens, cfg->window_tokens, cfg->topk_pages,
+            cfg->n_heads, cfg->retrieval_heads, cfg->score_floor,
+            cfg->max_bn2, cfg->curvature, cfg->max_depth_gap_pp);
+    fprintf(f, "  \"metrics\": {\n");
+    fprintf(f, "    \"evicted_paged_recall\": %.10g,\n", rep->evicted_paged_recall);
+    fprintf(f, "    \"resident_recall\": %.10g,\n", rep->resident_recall);
+    fprintf(f, "    \"best_bucket_recall\": %.10g,\n", rep->best_bucket_recall);
+    fprintf(f, "    \"worst_bucket_recall\": %.10g,\n", rep->worst_bucket_recall);
+    fprintf(f, "    \"depth_gap_pp\": %.10g,\n", rep->depth_gap_pp);
+    fprintf(f, "    \"flip_false_positive_rate\": %.10g,\n", rep->flip_false_positive_rate);
+    fprintf(f, "    \"gate_open_fraction\": %.10g,\n", rep->gate_open_fraction);
+    fprintf(f, "    \"heldout_bpc_resident\": %.10g,\n", rep->heldout_bpc_resident);
+    fprintf(f, "    \"heldout_bpc_paged\": %.10g,\n", rep->heldout_bpc_paged);
+    fprintf(f, "    \"heldout_bpc_delta\": %.10g,\n", rep->heldout_bpc_delta);
+    fprintf(f, "    \"max_bn2\": %.10g,\n", rep->max_bn2);
+    fprintf(f, "    \"nan_inf\": %llu,\n", (unsigned long long)rep->nan_inf);
+    fprintf(f, "    \"disk_reads\": %llu,\n", (unsigned long long)rep->disk_reads);
+    fprintf(f, "    \"page_read_bytes\": %llu,\n", (unsigned long long)rep->page_read_bytes);
+    fprintf(f, "    \"full_kv_bytes\": %llu,\n", (unsigned long long)rep->full_kv_bytes);
+    fprintf(f, "    \"kv_bytes_ratio\": %.10g,\n", rep->kv_bytes_ratio);
+    fprintf(f, "    \"needles\": %u,\n", rep->needles);
+    fprintf(f, "    \"depth_buckets\": %u,\n", rep->depth_buckets);
+    fprintf(f, "    \"retrieval_heads\": %u,\n", rep->retrieval_heads);
+    fprintf(f, "    \"nonretrieval_heads\": %u,\n", rep->nonretrieval_heads);
+    fprintf(f, "    \"retrieval_head_hits\": %llu,\n",
+            (unsigned long long)rep->retrieval_head_hits);
+    fprintf(f, "    \"nonretrieval_head_hits\": %llu,\n",
+            (unsigned long long)rep->nonretrieval_head_hits);
+    fprintf(f, "    \"haystack_gzip_ratio\": %.10g,\n", rep->haystack_gzip_ratio);
+    fprintf(f, "    \"haystack_unique_5gram_ratio\": %.10g,\n",
+            rep->haystack_unique_5gram_ratio);
+    fprintf(f, "    \"haystack_tokens\": %u,\n", rep->haystack_tokens);
+    fprintf(f, "    \"haystack_pages\": %u,\n", rep->haystack_pages);
+    fprintf(f, "    \"probe_bytes\": %u,\n", rep->probe_bytes);
+    fprintf(f, "    \"page_read_errors\": %u,\n", rep->page_read_errors);
+    fprintf(f, "    \"elapsed_sec\": %.10g\n", rep->elapsed_sec);
+    fprintf(f, "  },\n");
+    fprintf(f, "  \"fixtures\": {\n");
+    fprintf(f, "    \"corrupt_page_rejected\": %s,\n",
+            rep->corrupt_page_rejected ? "true" : "false");
+    fprintf(f, "    \"truncated_page_rejected\": %s,\n",
+            rep->truncated_page_rejected ? "true" : "false");
+    fprintf(f, "    \"head_split_ok\": %s,\n", rep->head_split_ok ? "true" : "false");
+    fprintf(f, "    \"always_emit_cheat_rejected\": %s,\n",
+            rep->always_emit_cheat_rejected ? "true" : "false");
+    fprintf(f, "    \"finite\": %s\n", (rep->nan_inf == 0ull) ? "true" : "false");
+    fprintf(f, "  }\n");
+    fprintf(f, "}\n");
+}
+
+static int wubu_run_kv_recall_bench(const WuBuKvRecallCfg *cfg_in)
+{
+    WuBuKvRecallCfg cfg = *cfg_in;
+    if (wubu_kv_recall_validate_config(&cfg) != 0) {
+        fprintf(stderr, "ERROR: invalid --kv-recall-bench configuration\n");
+        return 2;
+    }
+    WuBuKvRecallReport rep;
+    memset(&rep, 0, sizeof(rep));
+    int rc = wubu_kv_recall_run(&cfg, &rep);
+    if (rc != 0) {
+        fprintf(stderr, "ERROR: wubu_kv_recall_run failed (rc=%d)\n", rc);
+        return 1;
+    }
+    bool fixtures_ok = rep.corrupt_page_rejected && rep.truncated_page_rejected &&
+                       rep.head_split_ok && rep.always_emit_cheat_rejected &&
+                       rep.nan_inf == 0u;
+    printf("[WuBu KV-RECALL] evicted=%.4f resident=%.4f depth_gap=%.2fpp "
+           "disk_reads=%llu kv_ratio=%.4f bpc_delta=%.4f max_bn2=%.4f | %.2fs\n",
+           rep.evicted_paged_recall, rep.resident_recall, rep.depth_gap_pp,
+           (unsigned long long)rep.disk_reads, rep.kv_bytes_ratio,
+           rep.heldout_bpc_delta, rep.max_bn2, rep.elapsed_sec);
+    printf("KV_RECALL_GATE_JSON ");
+    wubu_emit_kv_recall_json(stdout, &cfg, &rep, fixtures_ok);
+    return fixtures_ok ? 0 : 1;
+}
+
+static int wubu_run_kvfs_pager_bench(uint32_t haystack_tokens, uint32_t n_needles,
+                                     uint32_t top_k, uint32_t page_tokens,
+                                     uint32_t ram_pages, uint32_t quant_mode,
+                                     const char *dir, uint64_t seed)
+{
+    if (haystack_tokens == 0u || haystack_tokens > WUBU_KVFS_PAGER_MAX_CTX) {
+        fprintf(stderr, "ERROR: --kvfs-bench-tokens must be in [1, %u]\n",
+                (unsigned)WUBU_KVFS_PAGER_MAX_CTX);
+        return 2;
+    }
+    WuBuKVFSPagerConfig pcfg;
+    wubu_kvfs_pager_default_config(&pcfg, 1u, 8u);
+    if (dir && dir[0]) {
+        snprintf(pcfg.dir_path, sizeof(pcfg.dir_path), "%s", dir);
+    } else {
+        snprintf(pcfg.dir_path, sizeof(pcfg.dir_path),
+                 "/tmp/wubu_kvfs_pager_bench_%ld", (long)getpid());
+    }
+    pcfg.page_tokens      = page_tokens ? page_tokens : 256u;
+    pcfg.ram_page_budget  = ram_pages ? ram_pages : 16u;
+    pcfg.quant_mode       = quant_mode;
+    pcfg.top_k            = top_k ? top_k : 4u;
+    pcfg.max_ctx          = haystack_tokens;
+    pcfg.journal_enabled  = true;
+    pcfg.sync_on_write    = false;
+
+    WuBuKVFSPagerNeedleConfig ncfg;
+    memset(&ncfg, 0, sizeof(ncfg));
+    ncfg.haystack_tokens = haystack_tokens;
+    ncfg.n_needles       = n_needles ? n_needles : 1u;
+    ncfg.n_queries       = ncfg.n_needles;
+    ncfg.seed            = seed;
+    ncfg.noise_amplitude = 0.05;
+    ncfg.needle_amplitude = 1.0;
+
+    WuBuKVFSPagerNeedleReport rep;
+    memset(&rep, 0, sizeof(rep));
+    int rc = wubu_kvfs_pager_bench_needle(&pcfg, &ncfg, &rep);
+    if (rc != 0) {
+        fprintf(stderr, "ERROR: wubu_kvfs_pager_bench_needle failed (rc=%d)\n", rc);
+        return 1;
+    }
+    printf("[WuBu KVFS-BENCH] quant=%s page_tokens=%u haystack=%u needles=%u "
+           "top1=%.4f topk=%.4f payload_verified=%d %.2fs\n",
+           wubu_pager_quant_name(quant_mode), pcfg.page_tokens,
+           rep.haystack_tokens, rep.n_needles, rep.top1_rate, rep.topk_rate,
+           rep.needle_payload_verified ? 1 : 0, rep.elapsed_sec);
+    return (rep.needle_payload_verified && rep.topk_hits > 0u) ? 0 : 1;
+}
+
+static int wubu_run_kvfs_pager_ckpt(const char *ckpt_path, uint32_t page_tokens,
+                                    uint32_t ram_pages, uint32_t quant_mode)
+{
+    WuBuKVFSPagerConfig pcfg;
+    wubu_kvfs_pager_default_config(&pcfg, 1u, 8u);
+    snprintf(pcfg.dir_path, sizeof(pcfg.dir_path),
+             "/tmp/wubu_kvfs_pager_ckpt_%ld", (long)getpid());
+    pcfg.page_tokens      = page_tokens ? page_tokens : 256u;
+    pcfg.ram_page_budget  = ram_pages ? ram_pages : 16u;
+    pcfg.quant_mode       = quant_mode;
+    pcfg.sync_on_write    = false;
+    WuBuKVFSPagerRuntimeReport rep;
+    memset(&rep, 0, sizeof(rep));
+    int rc = wubu_kvfs_pager_runtime_hook(ckpt_path, &pcfg, &rep);
+    if (rc != 0) {
+        fprintf(stderr, "ERROR: wubu_kvfs_pager_runtime_hook failed (rc=%d)\n", rc);
+        return 1;
+    }
+    printf("[WuBu KVFS-PAGER-CKPT] layers=%u d_model=%u paged=%u tokens=%u pages=%u "
+           "verified=%u retrieved=%u bytes_written=%llu max_abs_err=%.6g "
+           "roundtrip=%d reopened=%d\n",
+           rep.model_layers, rep.model_d_model, rep.layers_paged, rep.tokens_paged,
+           rep.pages_total, rep.pages_verified, rep.retrieved_pages,
+           (unsigned long long)rep.bytes_written, rep.max_abs_err,
+           rep.roundtrip_ok ? 1 : 0, rep.reopened ? 1 : 0);
+    return rep.roundtrip_ok ? 0 : 1;
+}
+
+typedef struct {
+    WuBuKVFSPager *pager;
+    FILE          *out;
+    uint64_t       emitted;
+    uint64_t       ring_pushed;
+    size_t         pending;
+    bool           write_error;
+} WuBuStreamGenCtx;
+
+static void wubu_stream_gen_emit(uint8_t tok, void *user_ctx)
+{
+    WuBuStreamGenCtx *ctx = (WuBuStreamGenCtx *)user_ctx;
+    if (!ctx) return;
+    if (ctx->out && fputc((int)tok, ctx->out) == EOF) ctx->write_error = true;
+    if (ctx->pager && wubu_kvfs_pager_output_push(ctx->pager, (uint32_t)tok) == 0) {
+        ctx->ring_pushed++;
+    }
+    ctx->emitted++;
+    ctx->pending++;
+    if (ctx->pending >= 256u && ctx->out) {
+        fflush(ctx->out);
+        ctx->pending = 0u;
+    }
+}
+
+static int wubu_run_stream_generate(const WuBuModel *m, const char *prompt,
+                                    uint32_t n_tokens, double temp, double top_p,
+                                    uint64_t seed, uint32_t ring_slots)
+{
+    if (!m || !prompt || n_tokens == 0u) return 2;
+    WuBuKVFSPager pager;
+    bool have_pager = false;
+    WuBuKVFSPagerConfig pcfg;
+    wubu_kvfs_pager_default_config(&pcfg, 1u, 8u);
+    snprintf(pcfg.dir_path, sizeof(pcfg.dir_path),
+             "/tmp/wubu_stream_gen_%ld", (long)getpid());
+    pcfg.max_ctx          = 1024u;
+    pcfg.max_gen          = (n_tokens > WUBU_KVFS_PAGER_MAX_GEN)
+                                ? WUBU_KVFS_PAGER_MAX_GEN : n_tokens;
+    pcfg.page_tokens      = 64u;
+    pcfg.ram_page_budget  = 1u;
+    pcfg.output_ring_slots = ring_slots ? ring_slots : 1024u;
+    pcfg.journal_enabled  = false;
+    pcfg.sync_on_write    = false;
+    if (wubu_kvfs_pager_open(&pager, &pcfg) == 0) have_pager = true;
+
+    WuBuStreamGenCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.out = stdout;
+    ctx.pager = have_pager ? &pager : NULL;
+
+    uint32_t generated = 0u;
+    double tps = 0.0;
+    int rc = wubu_generate_stream(m, prompt, n_tokens, temp, top_p, seed,
+                                  wubu_stream_gen_emit, &ctx, &generated, &tps);
+    if (ctx.out) fflush(ctx.out);
+    uint32_t ring_count = have_pager ? wubu_kvfs_pager_output_ring_count(&pager) : 0u;
+    uint64_t ring_generated = have_pager ? wubu_kvfs_pager_output_generated(&pager) : 0u;
+    if (have_pager) wubu_kvfs_pager_close(&pager);
+    if (ctx.write_error) {
+        fprintf(stderr, "ERROR: stream-gen failed to write output\n");
+        return 1;
+    }
+    if (rc != 0 && generated == 0u) {
+        fprintf(stderr, "ERROR: wubu_generate_stream failed (rc=%d)\n", rc);
+        return 1;
+    }
+    fprintf(stderr, "[WuBu stream-gen] generated=%llu requested=%u ring_pushed=%llu "
+            "ring_count=%u ring_generated=%llu slots=%u %.1f tok/s\n",
+            (unsigned long long)generated, n_tokens,
+            (unsigned long long)ctx.ring_pushed, ring_count,
+            (unsigned long long)ring_generated,
+            have_pager ? pcfg.output_ring_slots : 0u, tps);
+    return (generated == n_tokens) ? 0 : 1;
 }
 
 static void write_scorecard_json(const char *path, const WuBuModel *m,
@@ -2934,6 +3208,26 @@ int main(int argc, char **argv)
     float    w5_lm_out_scale  = 1.0f;
     float    w5_curv_grad_cap = 0.0f;
     float    w5_curv_prior    = 0.0f;
+
+    /* Phase 11 Lane 3: live 1M-context paged-KV + 512K streaming output */
+    bool     kv_recall_bench          = false;
+    uint32_t kv_recall_probe_bytes    = 1048576u;
+    uint32_t kv_recall_needles        = 9u;
+    uint32_t kv_recall_depth_buckets  = 5u;
+    uint32_t kv_recall_page_tokens    = 128u;
+    uint32_t kv_recall_window_tokens  = 256u;
+    uint32_t kv_recall_topk_pages     = 1u;
+    uint32_t kv_recall_n_heads        = 4u;
+    uint32_t kv_recall_retrieval_heads = 3u;
+    uint32_t kv_recall_quant          = WUBU_KVFS_PAGER_QUANT_FP16;
+    bool     kvfs_pager_bench         = false;
+    uint32_t kvfs_bench_tokens        = 4096u;
+    uint32_t kvfs_bench_needles       = 4u;
+    uint32_t kvfs_bench_topk          = 4u;
+    uint32_t kvfs_pager_quant         = WUBU_KVFS_PAGER_QUANT_INT8;
+    const char *kvfs_pager_ckpt       = NULL;
+    bool     stream_gen               = false;
+    uint32_t output_ring_slots        = 1024u;
 
     int    has_attn_window     = 0;
     int    has_attn_c_init     = 0;
@@ -3738,6 +4032,72 @@ int main(int argc, char **argv)
             if (strcmp(qm, "f32") == 0) kvfs_quant_mode = WUBU_KVFS_QUANT_F32;
             else if (strcmp(qm, "fp16") == 0) kvfs_quant_mode = WUBU_KVFS_QUANT_FP16;
             else kvfs_quant_mode = WUBU_KVFS_QUANT_INT8;
+        }
+        else if (strcmp(argv[i], "--kv-recall-bench") == 0) {
+            kv_recall_bench = true;
+        }
+        else if (strcmp(argv[i], "--kv-recall-probe-bytes") == 0 && i + 1 < argc) {
+            long long v = atoll(argv[++i]);
+            if (v > 0) kv_recall_probe_bytes = (uint32_t)v;
+        }
+        else if (strcmp(argv[i], "--kv-recall-needles") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v > 0) kv_recall_needles = (uint32_t)v;
+        }
+        else if (strcmp(argv[i], "--kv-recall-depth-buckets") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v > 0) kv_recall_depth_buckets = (uint32_t)v;
+        }
+        else if (strcmp(argv[i], "--kv-recall-page-tokens") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v > 0) kv_recall_page_tokens = (uint32_t)v;
+        }
+        else if (strcmp(argv[i], "--kv-recall-window-tokens") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v > 0) kv_recall_window_tokens = (uint32_t)v;
+        }
+        else if (strcmp(argv[i], "--kv-recall-topk-pages") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v > 0) kv_recall_topk_pages = (uint32_t)v;
+        }
+        else if (strcmp(argv[i], "--kv-recall-heads") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v > 0) kv_recall_n_heads = (uint32_t)v;
+        }
+        else if (strcmp(argv[i], "--kv-recall-retrieval-heads") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v > 0) kv_recall_retrieval_heads = (uint32_t)v;
+        }
+        else if (strcmp(argv[i], "--kv-recall-quant") == 0 && i + 1 < argc) {
+            kv_recall_quant = wubu_parse_pager_quant(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--kvfs-bench") == 0) {
+            kvfs_pager_bench = true;
+        }
+        else if (strcmp(argv[i], "--kvfs-bench-tokens") == 0 && i + 1 < argc) {
+            long long v = atoll(argv[++i]);
+            if (v > 0) kvfs_bench_tokens = (uint32_t)v;
+        }
+        else if (strcmp(argv[i], "--kvfs-bench-needles") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v > 0) kvfs_bench_needles = (uint32_t)v;
+        }
+        else if (strcmp(argv[i], "--kvfs-bench-topk") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v > 0) kvfs_bench_topk = (uint32_t)v;
+        }
+        else if (strcmp(argv[i], "--kvfs-pager-quant") == 0 && i + 1 < argc) {
+            kvfs_pager_quant = wubu_parse_pager_quant(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--kvfs-ckpt-pager") == 0 && i + 1 < argc) {
+            kvfs_pager_ckpt = argv[++i];
+        }
+        else if (strcmp(argv[i], "--stream-gen") == 0) {
+            stream_gen = true;
+        }
+        else if (strcmp(argv[i], "--output-ring-slots") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v > 0) output_ring_slots = (uint32_t)v;
         }
         else if (strcmp(argv[i], "--max-ctx") == 0 && i + 1 < argc) {
             long long mc = atoll(argv[++i]);
@@ -4972,6 +5332,41 @@ int main(int argc, char **argv)
         return wubu_plato_key_selftest();
     }
 
+    if (kvfs_pager_ckpt && !train_path && !stream_stdin && !eval_path && !load_path) {
+        return wubu_run_kvfs_pager_ckpt(kvfs_pager_ckpt, kvfs_page_tokens,
+                                        kvfs_ram_pages, kvfs_pager_quant);
+    }
+
+    if (kvfs_pager_bench && !train_path && !stream_stdin && !eval_path && !load_path) {
+        return wubu_run_kvfs_pager_bench(kvfs_bench_tokens, kvfs_bench_needles,
+                                         kvfs_bench_topk, kvfs_page_tokens,
+                                         kvfs_ram_pages, kvfs_pager_quant,
+                                         kvfs_dir, seed);
+    }
+
+    if (kv_recall_bench && !train_path && !stream_stdin && !eval_path && !load_path) {
+        WuBuKvRecallCfg rcfg;
+        wubu_kv_recall_default_config(&rcfg, 16u);
+        if (kvfs_dir && kvfs_dir[0]) {
+            snprintf(rcfg.dir_path, sizeof(rcfg.dir_path), "%s", kvfs_dir);
+        } else {
+            snprintf(rcfg.dir_path, sizeof(rcfg.dir_path),
+                     "/tmp/wubu_kv_recall_bench_%ld", (long)getpid());
+        }
+        rcfg.page_tokens      = kv_recall_page_tokens;
+        rcfg.ram_page_budget  = kvfs_ram_pages;
+        rcfg.quant_mode       = kv_recall_quant;
+        rcfg.probe_bytes      = kv_recall_probe_bytes;
+        rcfg.needles          = kv_recall_needles;
+        rcfg.depth_buckets    = kv_recall_depth_buckets;
+        rcfg.window_tokens    = kv_recall_window_tokens;
+        rcfg.topk_pages       = kv_recall_topk_pages;
+        rcfg.n_heads          = kv_recall_n_heads;
+        rcfg.retrieval_heads  = kv_recall_retrieval_heads;
+        rcfg.seed             = (uint64_t)seed;
+        return wubu_run_kv_recall_bench(&rcfg);
+    }
+
     if (kv_fs_dir && !train_path && !stream_stdin && !eval_path && !eval_lp_path &&
         !load_path && eval_needle_len == 0u) {
         WuBuKVFSConfig kcfg;
@@ -5288,6 +5683,17 @@ int main(int argc, char **argv)
         if (has_c_min_base) m.cfg.c_min_base = (float)c_min_base;
         if (has_c_min_ratio) m.cfg.c_min_ratio = (float)c_min_ratio;
         apply_pretrain_overrides(&m.cfg, &pretrain_ov);
+        if (max_ctx_cli > 0u) m.cfg.max_ctx = max_ctx_cli;
+        if (max_gen_cli > 0u) m.cfg.max_gen = max_gen_cli;
+        if (stream_gen) {
+            uint32_t want = (uint32_t)(gen_tokens > 0 ? gen_tokens : 1);
+            if (max_gen_cli > 0u && want > max_gen_cli) want = max_gen_cli;
+            int rc_stream = wubu_run_stream_generate(
+                &m, prompt ? prompt : "ROMEO:\n", want, temp, top_p,
+                seed, output_ring_slots);
+            wubu_free(&m);
+            return rc_stream;
+        }
         if (rlvr_grpo) {
             WuBuRlvrCfg rc_cfg;
             wubu_rlvr_default_cfg(&rc_cfg);

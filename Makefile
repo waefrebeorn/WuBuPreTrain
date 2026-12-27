@@ -180,7 +180,7 @@ SERIAL_BATCH   := $(filter $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(T
         demo bench data corpus clean \
         check-headers gate gate-config gate-report gate-manifest gate-replay gate-oracle \
         gate-fuzz gate-artifacts artifact-budget bench-scale scaling-gate make-parallel-runner \
-        eval-live-standards eval-kernel-scaling eval-hyper-rl eval-kv-recall eval-fastgemm eval-fastpath \
+        eval-live-standards eval-kernel-scaling eval-hyper-rl eval-kv-recall eval-longctx-live eval-fastgemm eval-fastpath \
         eval-wubuos-agent eval-aether-sync eval-wubuos-tool-rl eval-teacher-pool
 
 all: wubu_pretrain wubu wubuos wubu_wizard_train $(CORE_TEST_BINS)
@@ -371,6 +371,12 @@ eval-kv-recall: test_kv_recall
 	@mkdir -p $(WUBU_GATE_DIR)
 	python3 scripts/wubu_kv_recall_gate.py --binary ./test_kv_recall \
 	  --json-out $(WUBU_GATE_DIR)/kv_recall_gate.json
+
+# Phase 11 Lane 3: live 1M-context paged-KV + streaming-output benchmark runner.
+eval-longctx-live: wubu_fast
+	@mkdir -p $(WUBU_GATE_DIR)
+	python3 scripts/wubu_longctx_1m_live.py --bin ./wubu_fast \
+	  --out $(WUBU_GATE_DIR)/longctx_1m_live.json
 
 # Gate AI: wubuos verifiable multi-turn tool-use RL + checklist rewards.
 # Thresholds live in the gate script and in the regression runner's gate_ai_* keys.
