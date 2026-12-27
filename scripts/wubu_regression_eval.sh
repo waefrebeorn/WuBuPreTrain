@@ -3584,7 +3584,7 @@ gate_N() {
   local log="${gate_dir}/compile.log"
   mkdir -p "$moddir" "$gate_dir"
   local n_src
-  n_src="$(ls src/*.c | grep -vE '/(main|wubu_main|wubu_os_main|wubu_wizard_main)\.c$' | wc -l | tr -d ' ')"
+  n_src="$(ls src/*.c | grep -vE '/(main|wubu_main|wubu_os_main|wubu_wizard_main|wubu_os_restricted_view_cli)\.c$' | wc -l | tr -d ' ')"
   local src_hash
   src_hash="$( { cat src/*.c include/*.h Makefile 2>/dev/null; gcc -dumpmachine 2>/dev/null; uname -m; } | sha256sum | cut -d' ' -f1 )"
   local cache_root="${WUBU_REG_CACHE_DIR:-${TMPDIR:-/tmp}/wubu_regression_cache}"
@@ -3601,7 +3601,7 @@ gate_N() {
     for src in src/*.c; do
       local base
       base="$(basename "$src" .c)"
-      case "$base" in main|wubu_main|wubu_os_main|wubu_wizard_main) continue ;; esac
+      case "$base" in main|wubu_main|wubu_os_main|wubu_wizard_main|wubu_os_restricted_view_cli) continue ;; esac
       local opt_f="-O2"
       case "$src" in *bitball*|*fastgemm*) opt_f="-O3 -march=native" ;; esac
       if ! gcc -std=c11 $opt_f -Wall -Wextra -Werror -Iinclude -D_POSIX_C_SOURCE=200809L \

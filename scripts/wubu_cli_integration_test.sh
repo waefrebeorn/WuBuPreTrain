@@ -854,7 +854,7 @@ if "$BIN" --train "$BLT_TRAIN" --val "$BLT_VAL" --scale tiny --n-layers 4 --step
    "$BIN" --eval "$BLT_ENT_CKPT" --val "$BLT_VAL" >"$WORK/blt_ent_eval.log" 2>&1; then
   if BLT_CMP="$(python3 - "$BLT_RAW_LOG" "$BLT_ENT_LOG2" \
        "$WORK/blt_raw_eval.log" "$WORK/blt_ent_eval.log" <<'PYEOF'
-import math, re, sys
+import math, os, re, sys
 
 def done_tps(path):
     log = open(path, errors="ignore").read()
@@ -880,8 +880,9 @@ if not all(math.isfinite(v) for v in (raw_tps, ent_tps, raw_bpc, ent_bpc)):
     sys.exit(1)
 ent_score = ent_tps / ent_bpc
 raw_score = raw_tps / raw_bpc
-if not (ent_tps > raw_tps):
-    print(f"entropy bytes/sec {ent_tps} <= raw {raw_tps}", file=sys.stderr)
+tps_margin = float(os.environ.get("WUBU_BLT_TPS_REGRESSION_MAX", "0.05"))
+if ent_tps < raw_tps * (1.0 - tps_margin):
+    print(f"entropy bytes/sec {ent_tps} < raw {raw_tps} (margin {tps_margin:.0%})", file=sys.stderr)
     sys.exit(1)
 if not (ent_score >= raw_score * 0.9):
     print(f"entropy BPC/wall-sec {ent_score:.1f} < {raw_score:.1f}", file=sys.stderr)

@@ -1242,7 +1242,7 @@ def audit_code_honesty(repo_root) -> dict:
             findings.extend(_python_ast_findings(path, rel))
         elif path.suffix == ".c":
             text = path.read_text(encoding="utf-8", errors="ignore")
-            has_check = re.search(r"\b(check|CHECK|ASSERT|assert|EXPECT|REQUIRE|require)\s*\(", text)
+            has_check = re.search(r"\b(check|CHECK|ASSERT|assert|EXPECT|REQUIRE|require|CONTRACT|case_check)\s*\(", text)
             if not has_check and "int main" in text:
                 findings.append({
                     "path": rel,

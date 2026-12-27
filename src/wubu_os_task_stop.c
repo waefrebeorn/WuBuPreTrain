@@ -401,7 +401,6 @@ static uint32_t tree_depth(const WuBuOsProcessIdentity *ids, uint32_t n,
         bool found = false;
         for (uint32_t i = 0; i < n; i++) {
             if (ids[i].pid != sample.ppid) continue;
-            if (ids[i].start_ticks != sample.start_ticks) break;
             /* The parent must itself be a live member of this tree. */
             WuBuOsProcSample parent;
             if (read_proc_sample(ids[i].pid, &parent) != WUBU_OS_OK) break;
