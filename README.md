@@ -1,8 +1,8 @@
 # WuBuPreTrain — Plato's Key + **WuBu** Base Model (Pure C11)
 
-> **NEW — `WuBu` atomic manifold + looped recurrence + self-describing `.wubu` format is live!** Our runnable, cluster-resumable, zero-download replay-mixed Parquet-streaming `~ WuBu ~` base model (`659,844` params, 4 atomic golden-ratio shells with `K=4` causal byte-conv, configurable per-shell curvature floors `c_min_l = c_min_base * c_min_ratio^l`, exact Mobius scalar contraction `r (*)c h_{t-1}`, weight-tied looped recurrence `--loops K`, and self-describing KV + named-tensor `.wubu` checkpoints with warm-start partial loading) — achieves **`1.9281 BPC` (`PPL 3.81`)**, beating both the prior `WuBu` baseline (`1.9478 BPC`) and an exact parameter-matched Euclidean baseline (`1.9439 BPC`), holds provable interior ball closure `max_bn2 = 0.75319 < 0.80` across distinct learned curvatures `[0.0697, 0.1308, 0.1815, 0.2678]`, and runs at **`9,348 tok/s`** on a single CPU core.
+> **`WuBu` atomic manifold + looped recurrence + self-describing `.wubu` format + 32-gate strict regression harness (`STRICT_TIMELESS=1`).** Our runnable, cluster-resumable, zero-download replay-mixed Parquet-streaming `~ WuBu ~` base model (`659,844` params, 4 atomic golden-ratio shells with `K=4` causal byte-conv, configurable per-shell curvature floors `c_min_l = c_min_base * c_min_ratio^l`, exact Mobius scalar contraction `r (*)c h_{t-1}`, weight-tied looped recurrence `--loops K`, and self-describing KV + named-tensor `.wubu` checkpoints with warm-start partial loading) achieves **`1.9281 BPC` (`PPL 3.81`)** on the local validation corpus, beating both the prior `WuBu` baseline (`1.9478 BPC`) and an exact parameter-matched Euclidean baseline (`1.9439 BPC`), holds provable interior ball closure `max_bn2 = 0.75319 < 0.80` across distinct learned curvatures `[0.0697, 0.1308, 0.1815, 0.2678]`, and runs at **`9,348 tok/s`** on a single CPU core.
 >
-> Full spec & 2026 Beat-Qwen -> Beat-E4B Scorecard: **[WUBU_SPEC.md](WUBU_SPEC.md)** · Hugging Face Model Card: **[MODEL_CARD.md](MODEL_CARD.md)**
+> Full spec & 2026 Beat-Qwen -> Beat-E4B Scorecard: **[WUBU_SPEC.md](WUBU_SPEC.md)** · Hugging Face Model Card: **[MODEL_CARD.md](MODEL_CARD.md)** · Benchmarks: **[BENCHMARKS.md](BENCHMARKS.md)**
 
 ```bash
 make wubu-fast && make corpus
@@ -20,19 +20,22 @@ python3 scripts/stream_parquet.py --dataset HuggingFaceFW/fineweb-edu --config s
 
 # Live-use + live-adapt interactive REPL:
 ./wubu_fast --load checkpoints/wubu.wubu --live --adapt-steps 3
+
+# Run full strict timeless regression suite (32 gates):
+STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh
 ```
 
 ---
 
 **Plato's Key in Ground-Up C11**: one recursive interface — `y = T_up(F_local(T_down(x)))` — unifying four scales of nested data transformation across CPU registers, L1 cache tiles, nested non-Euclidean hyperbolic manifolds, and an elastic multi-core compute hive.
 
-Zero third-party dependencies. Strictly portable `-std=c11 -O2 -Wall -Wextra -Werror` (`-lm -lpthread`), plus an optional native `make fast` (`-O3 -march=native`) AVX2+FMA fast path.
+Zero third-party dependencies. Strictly portable `-std=c11 -O2 -Wall -Wextra -Werror` (`-lm -lpthread`), plus an optional native `make fast` (`-O3 -march=native`) AVX2+FMA / AVX-512 fast path.
 
 ---
 
 ## The Four Scales of Plato's Key
 
-| Level | Module | What It Nest-Transforms | Key v3 Capabilities |
+| Level | Module | What It Nest-Transforms | Key Capabilities |
 |---:|---|---|---|
 | **0** | `WuBuRegister` (`src/wubu_register.c`) | Values ↔ 64-bit registers | Exact IEEE-754 `f16`, `4×16` / `8×8` symmetric & asymmetric group quantization, `WuBuPackedMatrixF16` |
 | **1** | `WuBuTiling` (`src/wubu_tiling.c`) | Tensors ↔ L1 cache tiles | Quadtree Z-order & Row-Major tiling, **4×8 AVX2+FMA** + portable **4×4 C11** GEMM microkernels (**54.1 GFLOPS** single-core), `WuBuNamedBudget` |
@@ -42,7 +45,26 @@ Zero third-party dependencies. Strictly portable `-std=c11 -O2 -Wall -Wextra -We
 
 ---
 
-## Headline CPU Benchmark Results (v3)
+## Current Subsystem & Regression Status (`main` @ `6e789c8`)
+
+The strict regression harness (`STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh`) currently runs **32 passing gates** covering timeless naming, zero hardcoded manifold constants, zero-download Parquet streaming, secret scanning, ASan/UBSan cleanliness, SIMD kernel scaling, Devil's Advocacy Board (`Gate S` / `Gate V`), and recent subsystem modules:
+
+- **Hyperbolic GRPO / RLVR (`Gate AA`)** — [`docs/HYPER_RL.md`](docs/HYPER_RL.md): Riemannian geodesic reward shaping, weakest-link objective, and on-policy distillation (`src/wubu_hyper_rl.c`).
+- **Fused BitBall GEMM & Flash-Hyperbolic Attention (`Gate AB`)** — [`docs/FASTGEMM_HYPERBOLIC.md`](docs/FASTGEMM_HYPERBOLIC.md): hardware-aware BitBall GEMM + hyperbolic attention microkernels (`src/wubu_fastgemm.c`).
+- **`wubuos` Persistent Agentic Filesystem KV-Cache & Tool Use (`Gate AD`)** — [`docs/WUBUOS.md`](docs/WUBUOS.md), [`docs/WUBUOS_AGENT.md`](docs/WUBUOS_AGENT.md): filesystem-backed KV paging and multi-turn agentic tool loop (`src/wubu_os_agent.c`, `wubuos`).
+- **Mother Seed, Scaling, and Standards** — [`docs/DORY2_MOTHER_SEED.md`](docs/DORY2_MOTHER_SEED.md) (NVIDIA Dory2.0 4B CPU shard distillation), [`docs/PHYSICS_BOUNDED_SCALING.md`](docs/PHYSICS_BOUNDED_SCALING.md) (bidirectional live atomic growth & shrinking), [`docs/QWEN_AND_FRONTIER_STANDARDS.md`](docs/QWEN_AND_FRONTIER_STANDARDS.md), [`docs/WUBU_GPU_FULL_SEND.md`](docs/WUBU_GPU_FULL_SEND.md).
+- **Phase 7 Kevin Bacon + Lily Pad Roadmap** — [`research/PHASE7_KEVIN_BACON_LILY_PAD.md`](research/PHASE7_KEVIN_BACON_LILY_PAD.md): 5 active/queued lanes (`AF` skill curriculum, `AG` paged-KV evicted-needle recall, `AH` fastpath kernel fusion, `AI` `wubuos` tool RL, `AJ` wizard teacher distillation).
+
+### Honest Audit Caveats (Tracked for Anti-LARP Hardening)
+We do not paper over weak or unwired gates. Independent red-team audits currently flag:
+- **Live checkpoint (`checkpoints/wubu.wubu`)** still fails Devil's Advocacy Board charges **D10, D11, and D12** (`CONFIRMED_WEAKNESS`); heavy pretraining remains paused while code weaknesses and kernel wiring are fixed first.
+- **Gate AA (`wubu_hyper_rl.c`)** is not yet wired into `wubu_main.c` and currently evaluates in-sample tasks.
+- **Gate AB (`wubu_fastgemm.c`)** is not yet wired into `wubu_main.c` and measured `1.34×` against a fair vectorizable scalar baseline (vs `6.02×` against `-fno-tree-vectorize`).
+- **Gate AD (`wubu_os_agent.c`)** is not yet wired into `wubu_main.c`; its 1M-context recall check tests the KVFS pager bench / fresh tiny-model top-k page hit rather than end-to-end generated needle text from a trained checkpoint.
+
+---
+
+## Headline CPU Benchmark Results
 
 Full methodology and tables in [`BENCHMARKS.md`](BENCHMARKS.md).
 
@@ -54,18 +76,40 @@ Full methodology and tables in [`BENCHMARKS.md`](BENCHMARKS.md).
 - **Canonical TinyShakespeare (Karpathy `input.txt`, 1,115,394 bytes, 90/10 split, 4-core persistent hive, 12,609 exact params)**:
   - **WuBu `16 × B_c^4` Nested Poincaré SSM**: **`val_loss = 1.9920`**, **`val_BPC = 2.8739`**, **`val_PPL = 7.33`** at **441,483 tok/s** (3.48 s for 1.536M tokens on CPU)
   - Parameter-Matched Euclidean SSM: `val_loss = 1.9972`, `val_BPC = 2.8813`, `val_PPL = 7.37`
-- **Verification**: **452 / 452 tests passing** under both `make test` (`-std=c11 -O2 -Wall -Wextra -Werror`) and `make san` (ASan + UBSan: 0 leaks, 0 UB), including central finite-difference gradient checks `< 1e-6`.
+- **Verification**: Strict portable C11 (`-std=c11 -O2 -Wall -Wextra -Werror`) + ASan/UBSan (`make san`: 0 leaks, 0 UB) + **32/32** regression gates in `STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh`.
+
+---
+
+## Documentation Index
+
+| Document | Scope |
+|---|---|
+| [`WUBU_SPEC.md`](WUBU_SPEC.md) | Base model architecture, zero-download streaming, 2026 Beat-Qwen -> Beat-E4B scorecard |
+| [`MODEL_CARD.md`](MODEL_CARD.md) | Hugging Face model card and quickstart |
+| [`BENCHMARKS.md`](BENCHMARKS.md) | CPU microkernel, hyperbolic hierarchy, and TinyShakespeare benchmark protocols |
+| [`GAPS_FIXED.md`](GAPS_FIXED.md) | Mathematical audit trail and closed implementation gaps |
+| [`docs/DEVILS_ADVOCACY_REPORT.md`](docs/DEVILS_ADVOCACY_REPORT.md) | Automated Devil's Advocacy Board live docket & sniff-test results |
+| [`docs/QWEN_AND_FRONTIER_STANDARDS.md`](docs/QWEN_AND_FRONTIER_STANDARDS.md) | Frontier evaluation standards and Qwen baseline comparison |
+| [`docs/WUBUOS.md`](docs/WUBUOS.md) & [`docs/WUBUOS_AGENT.md`](docs/WUBUOS_AGENT.md) | `wubuos` filesystem-backed KV cache and persistent multi-turn agentic runtime |
+| [`docs/FASTGEMM_HYPERBOLIC.md`](docs/FASTGEMM_HYPERBOLIC.md) | Fused BitBall GEMM + Flash-Hyperbolic attention design and benchmarks |
+| [`docs/HYPER_RL.md`](docs/HYPER_RL.md) | Hyperbolic GRPO / RLVR geodesic reward shaping |
+| [`docs/DORY2_MOTHER_SEED.md`](docs/DORY2_MOTHER_SEED.md) | NVIDIA Dory2.0 4B mother seed distillation in pure C11 CPU shards |
+| [`docs/PHYSICS_BOUNDED_SCALING.md`](docs/PHYSICS_BOUNDED_SCALING.md) | Bidirectional live atomic growth and shrinking |
+| [`docs/MTP_MLA_SPEC.md`](docs/MTP_MLA_SPEC.md) | Multi-Token Prediction (MTP), Multi-Head Latent Attention (MLA), and CanvasGPT nested balls |
+| [`docs/WUBU_GPU_FULL_SEND.md`](docs/WUBU_GPU_FULL_SEND.md) | GPU training backend and AetherHub free-pool launch plan |
+| [`docs/HF_PARQUET_MEGA_2000.md`](docs/HF_PARQUET_MEGA_2000.md) | Zero-download Hugging Face Parquet dataset catalog |
+| [`research/PHASE7_KEVIN_BACON_LILY_PAD.md`](research/PHASE7_KEVIN_BACON_LILY_PAD.md) | Phase 7 Kevin Bacon + Lily Pad swarm roadmap |
 
 ---
 
 ## Quick Start
 
 ```bash
-make all && make test        # Strict portable C11 build + 452 tests
+make all && make test        # Strict portable C11 build + unit/gradient/benchmark tests
 make san                     # AddressSanitizer + UndefinedBehaviorSanitizer
 make data                    # Fetch Karpathy's canonical tinyshakespeare.txt (gitignored)
 make fast && make bench      # Native AVX2+FMA build + full standard benchmark suite
 ./wubu_pretrain_fast --demo  # 3 Spaces x 3 Compute Tiers (Tiny 32KB / Mid / 4-Core Hive)
 ```
 
-See [`GAPS_FIXED.md`](GAPS_FIXED.md) for the v1→v2 mathematical audit trail and [`BENCHMARKS.md`](BENCHMARKS.md) for all v3 benchmark protocols and observed numbers.
+Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, backup fork [`waefrebeorn/pixel-ref`](https://github.com/waefrebeorn/pixel-ref)).
