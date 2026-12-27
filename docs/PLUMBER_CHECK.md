@@ -51,6 +51,11 @@ Measured on this branch before and after the Phase 10 plumbing pass:
 Per-binary reachability after the pass: `wubu_fast` 38/46, `wubuos` 21/46,
 `wubu_pretrain` 9/46, `wubu_wizard_train` 17/46 (union = 46/46).
 
+After the Phase 10 Lane 1/5 merge (shared live CLI wiring + unified model
+family), the same audit reports **50 / 50** wired (per-binary: `wubu_fast`
+45/50, `wubuos` 26/50, `wubu_pretrain` 9/50, `wubu_wizard_train` 17/50;
+union = 50/50, 0 unwired).
+
 Modules wired in this pass (all now reachable from a real CLI switch with real
 runtime execution):
 

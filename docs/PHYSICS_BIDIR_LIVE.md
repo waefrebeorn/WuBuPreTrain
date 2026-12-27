@@ -200,7 +200,7 @@ Measured on the same 4-vCPU box:
 | `make -j4 test` | 43/43 suites passed |
 | `make -j4 san` | 43/43 suites passed (ASan + UBSan + LSan, 0 leaks, 0 UB) |
 | `./scripts/check_all_headers.sh --json` | 48/48 headers OK |
-| `STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh` | 46/46 gates passed |
+| `STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh` | 48/48 gates passed |
 
 
 The new suite is `tests/test_physics_bidir_live.c` (also built as

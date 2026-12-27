@@ -4327,7 +4327,7 @@ gate_AF() {
   if [ "$ok" -eq 1 ]; then
     if ! ensure_fast_build; then
       ok=0
-    elif ! make -j"$NPROC" wubuos_fast >"$dir/build.log" 2>&1; then
+    elif ! flock "$TEST_GATE_LOCK" make -j"$NPROC" wubuos_fast >"$dir/build.log" 2>&1; then
       ok=0
     elif ! python3 scripts/wubu_skill_curriculum.py \
          --bin "$FAST_BIN" --wubuos-bin ./wubuos_fast \

@@ -3701,26 +3701,6 @@ static int run_flex_train_mode(uint64_t seed)
     return (rc == 0 && max_bn2 < 0.85) ? 0 : 1;
 }
 
-static int run_hyper_rl_mode(uint64_t seed, uint32_t steps, uint32_t group)
-{
-    WuBuHyperRlTrainCfg cfg;
-    wubu_hyper_rl_train_default_cfg(&cfg);
-    if (steps >= 1u && steps <= 4096u) cfg.steps = steps;
-    if (group >= 2u && group <= 128u) cfg.group_size = group;
-    if (seed != 0u) cfg.seed = seed;
-    WuBuHyperRlGateStats st;
-    memset(&st, 0, sizeof(st));
-    int rc = wubu_hyper_rl_gate_run(&cfg, &st);
-    printf("[WuBu HYPER-RL] steps=%u group=%u pass_before=%.3f pass_after_worst=%.3f "
-           "heldout_gain_pp=%.2f max_bn2=%.4f collapse=%u nonverifiable=%u finite=%d\n",
-           st.steps_completed, cfg.group_size, st.pass_before,
-           st.pass_after_worst, st.held_out_pass_gain_pp, st.max_bn2,
-           st.collapse_events, st.nonverifiable_rewards, st.finite);
-    bool ok = rc == 0 && st.finite != 0 && st.max_bn2 <= cfg.shape.max_bn2 + 1e-9 &&
-              st.collapse_events == 0u && st.nonverifiable_rewards == 0u;
-    return ok ? 0 : 1;
-}
-
 static int run_omni_world_mode(uint64_t seed)
 {
     WuBuWorldCfg cfg;
@@ -6770,9 +6750,6 @@ int main(int argc, char **argv)
     if (aether_sync_cli)     return run_aether_sync_mode(seed);
     if (fastgemm_cli)        return run_fastgemm_mode(seed);
     if (flex_train_cli)      return run_flex_train_mode(seed);
-    if (hyper_rl && !train_path && !stream_stdin && !eval_path && !eval_lp_path &&
-        !load_path && !resume_path)
-        return run_hyper_rl_mode(seed, hyper_rl_steps, hyper_rl_group);
     if (omni_world_cli)      return run_omni_world_mode(seed);
     if (omni_reason_cli)     return run_omni_reason_mode(seed);
     if (omni_systems_cli)    return run_omni_systems_mode(seed);

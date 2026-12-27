@@ -344,5 +344,5 @@ The wiring gate covers each new flag end-to-end, cross-binary parity
 - `--teacher-pool ecosystem` emits the 14 deterministic ecosystem tasks /
   contract bridge to JSONL; the C wrapper does not forward `--tasks-out`,
   `--contracts-out`, or `--train-text`.
-- The live wiring gate is a targeted smoke/parity gate; the full 46-gate
+- The live wiring gate is a targeted smoke/parity gate; the full 48-gate
   regression suite runs on the merge train.
