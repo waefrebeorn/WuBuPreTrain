@@ -120,6 +120,7 @@ MANIFEST = {
         "wubu_os_perm_monitor.h",
         "wubu_os_skill_admit.h",
         "wubu_os_egress.h",
+        "wubu_os_token_quota.h",
         "wubu_os_tool_rl.h",
         "wubu_os_versioned_memory.h",
         "wubu_os_trusted_clock.h",
