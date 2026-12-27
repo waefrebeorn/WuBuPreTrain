@@ -110,6 +110,15 @@ CONFIG_SPEC = {
     "gate_w_workers":          {"default": 4,      "type": "int",   "min": 1,     "max": 64},
     "gate_w_iters_1m":         {"default": 12,     "type": "int",   "min": 1,     "max": 10000},
     "gate_w_iters_8m":         {"default": 3,      "type": "int",   "min": 1,     "max": 10000},
+    "gate_aa_steps":           {"default": 200,    "type": "int",   "min": 1,     "max": 100000},
+    "gate_aa_seeds":           {"default": 5,      "type": "int",   "min": 1,     "max": 64},
+    "gate_aa_seed":            {"default": 42,     "type": "int",   "min": 0,     "max": 2147483647},
+    "gate_aa_min_pass_gain_pp": {"default": 3.0,   "type": "float", "min": 0.0,   "max": 100.0},
+    "gate_aa_bn2_max":         {"default": 0.80,   "type": "float", "min": 0.000001, "max": 0.999999},
+    "gate_aa_max_adv_std":     {"default": 2.0,    "type": "float", "min": 0.0,   "max": 100.0},
+    "gate_aa_max_overhead_pct": {"default": 15.0,  "type": "float", "min": 0.0,   "max": 100000.0},
+    "gate_aa_min_tasks":       {"default": 24,     "type": "int",   "min": 1,     "max": 100000},
+    "gate_aa_min_worst_mode_gain_pp": {"default": 2.0, "type": "float", "min": 0.0, "max": 100.0},
     "min_test_suites":         {"default": 13,     "type": "int",   "min": 1,     "max": 1000},
     "min_sniff_checks":        {"default": 18,     "type": "int",   "min": 0,     "max": 10000},
     "min_board_checks":        {"default": 5,      "type": "int",   "min": 0,     "max": 10000},
@@ -529,6 +538,15 @@ def cmd_bootstrap(argv):
         "CFG_GATE_W_WORKERS": values["gate_w_workers"],
         "CFG_GATE_W_ITERS_1M": values["gate_w_iters_1m"],
         "CFG_GATE_W_ITERS_8M": values["gate_w_iters_8m"],
+        "CFG_GATE_AA_STEPS": values["gate_aa_steps"],
+        "CFG_GATE_AA_SEEDS": values["gate_aa_seeds"],
+        "CFG_GATE_AA_SEED": values["gate_aa_seed"],
+        "CFG_GATE_AA_MIN_PASS_GAIN_PP": values["gate_aa_min_pass_gain_pp"],
+        "CFG_GATE_AA_BN2_MAX": values["gate_aa_bn2_max"],
+        "CFG_GATE_AA_MAX_ADV_STD": values["gate_aa_max_adv_std"],
+        "CFG_GATE_AA_MAX_OVERHEAD_PCT": values["gate_aa_max_overhead_pct"],
+        "CFG_GATE_AA_MIN_TASKS": values["gate_aa_min_tasks"],
+        "CFG_GATE_AA_MIN_WORST_MODE_GAIN_PP": values["gate_aa_min_worst_mode_gain_pp"],
         "CFG_MIN_TEST_SUITES": values["min_test_suites"],
         "CFG_MIN_SNIFF_CHECKS": values["min_sniff_checks"],
         "CFG_MIN_BOARD_CHECKS": values["min_board_checks"],
@@ -1095,6 +1113,10 @@ def cmd_self_test(argv):
                  "gate_w_scalar_transcendental_max_calls": 4,
                  "gate_w_trials": 2, "gate_w_workers": 3,
                  "gate_w_iters_1m": 5, "gate_w_iters_8m": 2,
+                 "gate_aa_steps": 5, "gate_aa_seeds": 2, "gate_aa_seed": 7,
+                 "gate_aa_min_pass_gain_pp": 2.0, "gate_aa_bn2_max": 0.5,
+                 "gate_aa_max_adv_std": 1.5, "gate_aa_max_overhead_pct": 10.0,
+                 "gate_aa_min_tasks": 12, "gate_aa_min_worst_mode_gain_pp": 1.0,
                  "min_test_suites": 2, "min_sniff_checks": 1, "min_board_checks": 1,
                  "min_docket_charges": 1, "lexicon_real_min": 0.7, "lexicon_gib_max": 0.6,
                  "lexicon_min_words": 100,
@@ -1602,6 +1624,57 @@ PYW
   else
     tail -n 40 "$log" >&2
     gate_fail W "Gate W: kernel scaling / SIMD hot-path gate failed" E_KERNEL_SCALING
+  fi
+}
+
+gate_AA() {
+  exec 8>"$TEST_GATE_LOCK"
+  flock 8
+  gate_begin AA local
+  local log="${GATE_TMP}/hyper_rl.log"
+  local out="${GATE_TMP}/hyper_rl_gate.json"
+  reset_test_scratch
+  make -j"$NPROC" test_hyper_rl >"$log" 2>&1
+  local build_rc=$?
+  if [ "$build_rc" -ne 0 ]; then
+    tail -n 20 "$log" >&2
+    gate_fail AA "Gate AA: hyperbolic RL test binary build failed" E_BUILD
+    return
+  fi
+  python3 scripts/wubu_hyper_rl_gate.py \
+    --binary ./test_hyper_rl \
+    --json-out "$out" \
+    --steps "$CFG_GATE_AA_STEPS" \
+    --seeds "$CFG_GATE_AA_SEEDS" \
+    --seed "$CFG_GATE_AA_SEED" \
+    --min-pass-gain-pp "$CFG_GATE_AA_MIN_PASS_GAIN_PP" \
+    --bn2-max "$CFG_GATE_AA_BN2_MAX" \
+    --max-adv-std "$CFG_GATE_AA_MAX_ADV_STD" \
+    --max-overhead-pct "$CFG_GATE_AA_MAX_OVERHEAD_PCT" \
+    --min-tasks "$CFG_GATE_AA_MIN_TASKS" \
+    --min-worst-mode-gain-pp "$CFG_GATE_AA_MIN_WORST_MODE_GAIN_PP" \
+    >>"$log" 2>&1
+  local rc=$?
+  if [ "$rc" -eq 0 ] && [ -s "$out" ] && python3 - "$out" <<'PYAA'
+import json, math, sys
+doc = json.load(open(sys.argv[1]))
+assert doc.get("schema") == "wubu.hyper_rl_gate_result/1"
+assert doc.get("passed") is True
+m = doc["metrics"]
+for key in ("held_out_pass_gain_pp", "worst_mode_gain_pp", "max_bn2",
+            "max_adv_std", "shaping_overhead_pct"):
+    assert math.isfinite(float(m[key])), key
+assert float(m["held_out_pass_gain_pp"]) >= doc["config"]["min_pass_gain_pp"]
+assert float(m["worst_mode_gain_pp"]) >= doc["config"]["min_worst_mode_gain_pp"]
+assert float(m["max_bn2"]) <= doc["config"]["bn2_max"]
+assert float(m["max_adv_std"]) <= doc["config"]["max_adv_std"]
+assert float(m["shaping_overhead_pct"]) <= doc["config"]["max_overhead_pct"]
+PYAA
+  then
+    gate_pass "Gate AA: Riemannian GRPO/RLVR geodesic shaping + weakest-link objective + on-policy distillation OK (pass gain >= ${CFG_GATE_AA_MIN_PASS_GAIN_PP}pp, worst-mode >= ${CFG_GATE_AA_MIN_WORST_MODE_GAIN_PP}pp, bn2 <= ${CFG_GATE_AA_BN2_MAX}, adv_std <= ${CFG_GATE_AA_MAX_ADV_STD}, overhead <= ${CFG_GATE_AA_MAX_OVERHEAD_PCT}%, >= ${CFG_GATE_AA_MIN_TASKS} verifiable tasks)" AA
+  else
+    tail -n 40 "$log" >&2
+    gate_fail AA "Gate AA: hyperbolic GRPO/RLVR reward shaping gate failed" E_HYPER_RL
   fi
 }
 
@@ -2552,11 +2625,11 @@ PYEOF
 declare -A GATE_DEPS=(
   [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [D16]="F2" [H]="" [M]=""
   [N]="D16" [N0]="" [O]="E" [P]="E F1" [Q]="E" [R]="E" [T]="N" [U]=""
-  [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O" [V]="O" [W]="E" [Y]="E" [Z]="E"
+  [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O" [V]="O" [W]="E" [Y]="E" [Z]="E" [AA]="E"
 )
 
-GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W Y Z)
-SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W Y Z)
+GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W Y Z AA)
+SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W Y Z AA)
 
 deps_done() {
   local id="$1" dep
