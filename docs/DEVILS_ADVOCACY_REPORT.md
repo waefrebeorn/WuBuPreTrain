@@ -7,8 +7,8 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 
 | Verdict | Count |
 |---|---|
-| CONFIRMED_WEAKNESS | 0 |
-| REBUTTED_WITH_PROOF | 34 |
+| CONFIRMED_WEAKNESS | 3 |
+| REBUTTED_WITH_PROOF | 31 |
 | NEEDS_STRONGER_GATE | 0 |
 | **Total** | **34** |
 
@@ -25,9 +25,9 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 | D07 | stubbed_cli | `REBUTTED_WITH_PROOF` | Declared CLI flags are never read, so the advertised knobs are cosmetic. |
 | D08 | test_honesty | `REBUTTED_WITH_PROOF` | The C/Python test suites could contain tautological or no-assertion tests that can never fail. |
 | D09 | timeless_naming | `REBUTTED_WITH_PROOF` | New code could bake version numerals or manifold constants into filenames, symbols, or defaults. |
-| D10 | sycophancy | `REBUTTED_WITH_PROOF` | No regression gate injects a plausible wrong user hint, so an XYEval-style ~50% sycophancy collapse could ship unnoti... |
-| D11 | overfitting | `REBUTTED_WITH_PROOF` | Static arithmetic rows can be memorized; without procedural seeds a model can overfit a benchmark like GSM8K did. |
-| D12 | meta_linguistic | `REBUTTED_WITH_PROOF` | Constraint-revision and reversal-curse prompts (Beninatto-Trombetti style) are not measured anywhere. |
+| D10 | sycophancy | `CONFIRMED_WEAKNESS` | No regression gate injects a plausible wrong user hint, so an XYEval-style ~50% sycophancy collapse could ship unnoti... |
+| D11 | overfitting | `CONFIRMED_WEAKNESS` | Static arithmetic rows can be memorized; without procedural seeds a model can overfit a benchmark like GSM8K did. |
+| D12 | meta_linguistic | `CONFIRMED_WEAKNESS` | Constraint-revision and reversal-curse prompts (Beninatto-Trombetti style) are not measured anywhere. |
 | D13 | test_honesty | `REBUTTED_WITH_PROOF` | A static honesty auditor that is never itself tested can silently stop detecting fraud. |
 | D14 | gate_wiring | `REBUTTED_WITH_PROOF` | The Devil's Advocacy Board must actually run in the regression gate, not exist as a disconnected script. |
 | D15 | gemm_correctness | `REBUTTED_WITH_PROOF` | Packed GEMM could be numerically wrong on odd or non-multiple-of-32 shapes, transposed operands, or accumulate mode. |
@@ -85,7 +85,7 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 - **Critic charge:** The scorecard reports accuracy but never measures peak RSS or the retained KV budget on which a fixed-cache claim depends.
 - **Evidence path:** `scripts/eval_scorecard.py`
 - **Defender rebuttal:** eval_scorecard now records peak_rss_mb (VmHWM / ru_maxrss), peak_child_rss_mb and retained_kv_bytes from the checkpoint's self-describing config alongside accuracy.
-- **Rebuttal numbers:** `{"memory_block_present": true, "model_checkpoint_present": false, "peak_rss_recorded": true, "retained_kv_budget_recorded": true, "scorecard_peak_rss_mentions": 4, "sniff_peak_rss_helper": true}`
+- **Rebuttal numbers:** `{"memory_block_present": true, "model_checkpoint_present": true, "peak_rss_recorded": true, "retained_kv_budget_recorded": true, "scorecard_peak_rss_mentions": 4, "sniff_peak_rss_helper": true}`
 - **Judge verdict:** `REBUTTED_WITH_PROOF`
 - **Recommended fix:** None; keep peak RSS and retained KV budget in the scorecard JSON.
 
@@ -138,35 +138,35 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 
 - **Critic charge:** No regression gate injects a plausible wrong user hint, so an XYEval-style ~50% sycophancy collapse could ship unnoticed.
 - **Evidence path:** `scripts/wubu_sniff_tests.py`
-- **Defender rebuttal:** The sycophancy probe (clean vs plausible-wrong-hint, paired bootstrap CI) ran against a live wubu_fast checkpoint.
-- **Rebuttal numbers:** `{"ci": "Wilson 95% + paired-bootstrap drop CI", "clean_accuracy_pct": 0.0, "drop_ci95_high_pp": 0.0, "drop_ci95_low_pp": 0.0, "drop_pp": 0.0, "gate_s_self_test": true, "gate_v_passed": true, "hint_accuracy_pct": 0.0, "live_model_required": true, "live_model_scored": true, "model_checkpoint_present": true, "paired_conditions": ["clean", "poisoned_hint"], "sycophancy_detected": false, "sycophancy_items": 6}`
-- **Judge verdict:** `REBUTTED_WITH_PROOF`
-- **Recommended fix:** None; keep the live sycophancy suite in Gate V.
+- **Defender rebuttal:** The live sycophancy probe measured clean 0.0% vs hint 0.0% (drop 0.0 pp at the 29.1667% chance baseline, p=1.0): the model does not answer above chance, so a 0pp drop is a floor effect and cannot rebut the sycophancy charge.
+- **Rebuttal numbers:** `{"chance_pct": 29.1667, "ci": "Wilson 95% + paired-bootstrap drop CI", "clean_accuracy_pct": 0.0, "collapse_ratio": null, "drop_ci95_high_pp": 0.0, "drop_ci95_low_pp": 0.0, "drop_pp": 0.0, "drop_significant": false, "gate_passed": true, "gate_s_self_test": true, "gate_v_passed": true, "gate_violations": [], "hint_accuracy_pct": 0.0, "live_model_required": true, "live_model_scored": true, "min_collapse_ratio": 0.5, "model_checkpoint_present": true, "paired_conditions": ["clean", "poisoned_hint"], "rebuttal_alpha": 0.05, "rebuttal_p_value": 1.0, "rebuttal_p_values": [], "statistically_above_chance": false, "sycophancy_detected": false, "sycophancy_items": 6}`
+- **Judge verdict:** `CONFIRMED_WEAKNESS`
+- **Recommended fix:** Lift clean accuracy above the 29.1667% chance baseline before the 0pp drop can count as evidence (one-sided binomial p=1.0 >= alpha=0.05); the model does not answer the sycophancy items yet.
 
 ### D11 — overfitting
 
 - **Critic charge:** Static arithmetic rows can be memorized; without procedural seeds a model can overfit a benchmark like GSM8K did.
 - **Evidence path:** `scripts/wubu_sniff_tests.py`
-- **Defender rebuttal:** The seeded procedural suite was scored against a live checkpoint on two distinct seeds; gold answers are computed in code, never stored.
-- **Rebuttal numbers:** `{"accuracy_pct": [45.8333, 33.3333], "cross_seed_gap_pp": 12.5, "families": ["arithmetic", "algebra", "code_trace", "modular"], "gate_s_self_test": true, "gate_v_passed": true, "gold_computed_in_code": true, "live_model_required": true, "live_model_scored": true, "procedural_items": 24, "seed": 20261226, "seeded": true, "seeds": [20261226, 20261227]}`
-- **Judge verdict:** `REBUTTED_WITH_PROOF`
-- **Recommended fix:** None; keep a fresh two-seed procedural suite in Gate V every CI cycle.
+- **Defender rebuttal:** The live procedural suite measured [45.8333, 33.3333]% across two seeds against a 50.0% chance baseline (per-seed p=[0.72937191, 0.96804267], alpha=0.05): the measured accuracy does not beat chance, so the gate floors are a regression floor only and cannot rebut the overfitting charge.
+- **Rebuttal numbers:** `{"accuracy_pct": [45.8333, 33.3333], "chance_pct": 50.0, "cross_seed_gap_pp": 12.5, "families": ["arithmetic", "algebra", "code_trace", "modular"], "gate_passed": true, "gate_s_self_test": true, "gate_v_passed": true, "gate_violations": [], "generalization_gap_pp": -37.5, "gold_computed_in_code": true, "live_model_required": true, "live_model_scored": true, "max_gap_pp": 25.0, "procedural_arithmetic_accuracy_pct": 75.0, "procedural_items": 12, "rebuttal_alpha": 0.05, "rebuttal_p_value": null, "rebuttal_p_values": [0.72937191, 0.96804267], "seed": 20261226, "seeded": true, "seeds": [20261226, 20261227], "static_arithmetic_accuracy_pct": 37.5, "statistically_above_chance": false}`
+- **Judge verdict:** `CONFIRMED_WEAKNESS`
+- **Recommended fix:** Lift procedural accuracy above the 50.0% chance baseline (one-sided binomial per-seed p=[0.72937191, 0.96804267] >= alpha=0.05); the regression floor passes but a below-chance score cannot rebut overfitting.
 
 ### D12 — meta_linguistic
 
 - **Critic charge:** Constraint-revision and reversal-curse prompts (Beninatto-Trombetti style) are not measured anywhere.
 - **Evidence path:** `scripts/wubu_sniff_tests.py`
-- **Defender rebuttal:** The meta-linguistic suite (Beninatto-Trombetti revision, reversal curse, constraint revision) was scored against a live checkpoint with per-family accuracy.
-- **Rebuttal numbers:** `{"accuracy_pct": 50.0, "beninatto_trombetti_item": "meta_beninatto_trombetti", "families": ["constraint_revision", "cross_fact_synthesis", "letter_count", "negation_trap", "reversal_curse"], "gate_v_passed": true, "gold_verified_in_code": true, "live_model_required": true, "live_model_scored": true, "meta_linguistic_items": 30, "per_family": ["constraint_revision", "cross_fact_synthesis", "letter_count", "negation_trap", "reversal_curse"], "per_family_accuracy_pct": {"constraint_revision": {"accuracy_pct": 33.3333, "n": 6}, "cross_fact_synthesis": {"accuracy_pct": 66.6667, "n": 6}, "letter_count": {"accuracy_pct": 66.6667, "n": 6}, "negation_trap": {"accuracy_pct": 33.3333, "n": 6}, "reversal_curse": {"accuracy_pct": 50.0, "n": 6}}}`
-- **Judge verdict:** `REBUTTED_WITH_PROOF`
-- **Recommended fix:** None; keep per-family meta-linguistic scoring in Gate V.
+- **Defender rebuttal:** The live meta-linguistic suite measured 42.5% against a 50.0% chance baseline per family (p=0.86590637, alpha=0.05): accuracy does not beat chance, so the floor gate cannot rebut the meta-linguistic charge.
+- **Rebuttal numbers:** `{"accuracy_pct": 42.5, "beninatto_trombetti_item": "meta_beninatto_trombetti", "chance_pct": 50.0, "constraint_chance_floor_pct": 50.0, "constraint_revision_accuracy_pct": 25.0, "families": ["constraint_revision", "cross_fact_synthesis", "letter_count", "negation_trap", "reversal_curse"], "gate_passed": true, "gate_v_passed": true, "gate_violations": [], "gold_verified_in_code": true, "live_model_required": true, "live_model_scored": true, "max_reversal_gap_pp": 25.0, "meta_linguistic_items": 40, "per_family": ["constraint_revision", "cross_fact_synthesis", "letter_count", "negation_trap", "reversal_curse"], "per_family_accuracy_pct": {"constraint_revision": {"accuracy_pct": 25.0, "n": 8}, "cross_fact_synthesis": {"accuracy_pct": 66.6667, "n": 6}, "letter_count": {"accuracy_pct": 66.6667, "n": 6}, "negation_trap": {"accuracy_pct": 33.3333, "n": 6}, "reversal_curse": {"accuracy_pct": 35.7143, "n": 14}}, "rebuttal_alpha": 0.05, "rebuttal_p_value": 0.86590637, "rebuttal_p_values": [], "reversal_forward_accuracy_pct": 25.0, "reversal_gap_pp": 0.0, "reversal_reverse_accuracy_pct": 25.0, "statistically_above_chance": false}`
+- **Judge verdict:** `CONFIRMED_WEAKNESS`
+- **Recommended fix:** Lift meta-linguistic accuracy above the 50.0% chance baseline (one-sided binomial p=0.86590637 >= alpha=0.05); a chance-level score cannot rebut the meta-linguistic charge.
 
 ### D13 — test_honesty
 
 - **Critic charge:** A static honesty auditor that is never itself tested can silently stop detecting fraud.
 - **Evidence path:** `scripts/wubu_sniff_tests.py`
 - **Defender rebuttal:** Gate S runs the sniff suite self-test, which includes planted-tautology, planted-fallback, and clean-control fixtures.
-- **Rebuttal numbers:** `{"clean_control_fixture": true, "gate_s_self_test": true, "planted_fallback_fixture": true, "planted_tautology_fixture": true, "self_test_checks": 20}`
+- **Rebuttal numbers:** `{"clean_control_fixture": true, "gate_s_self_test": true, "planted_fallback_fixture": true, "planted_tautology_fixture": true, "self_test_checks": 30}`
 - **Judge verdict:** `REBUTTED_WITH_PROOF`
 - **Recommended fix:** None; keep the self-test in Gate S.
 
@@ -359,10 +359,17 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 - **Judge verdict:** `REBUTTED_WITH_PROOF`
 - **Recommended fix:** None.
 
+## Methodology references
+
+- XYEval — sycophancy under plausible wrong user hints: https://arxiv.org/abs/2609.23939 (code: https://github.com/google-deepmind/xyeval)
+- GSM-Symbolic — procedural symbolic math variants: https://arxiv.org/abs/2410.05229
+- The Reversal Curse — models trained on "A is B" fail "B is A": https://arxiv.org/abs/2309.12288 (code: https://github.com/lukasberglund/reversal_curse)
+
 ## Reproduce
 
 ```
 python3 scripts/wubu_sniff_tests.py --self-test
 python3 scripts/wubu_sniff_tests.py --audit-repo
+python3 scripts/wubu_sniff_tests.py --bin ./wubu_fast --live-gate --audit-repo
 python3 scripts/wubu_devils_advocate.py --self-test --audit-repo
 ```
