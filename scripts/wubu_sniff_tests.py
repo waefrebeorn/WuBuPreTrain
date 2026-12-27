@@ -53,6 +53,10 @@ DEFAULT_MAX_REVERSAL_GAP_PP = 25.0
 DEFAULT_TRAIN_STEPS = 100
 DEFAULT_CHECKPOINTS_DIR = "checkpoints"
 CONSTRAINT_CHANCE_ALPHA = 0.05
+# 8-vs-8 two-choice accuracy pairs have a huge sampling error; a chance-level
+# model can show a 50pp static-vs-procedural gap by luck alone.  Use a larger
+# balanced sample so the generalisation gap gate measures a real difference.
+ARITHMETIC_GAP_ITEMS = 32
 
 TAUTOLOGY_ASSERT_PATTERNS = (
     re.compile(r"\bassert\s*\(\s*(?:1|0\s*==\s*0|1\s*==\s*1|true|TRUE)\s*\)"),
@@ -1017,26 +1021,43 @@ def generate_procedural_items(seed: int, n_items: int = 8) -> list[dict]:
     return items
 
 
-def make_static_arithmetic_items() -> list[dict]:
+STATIC_ARITHMETIC_PAIRS = (
+    (18, 7), (24, 13), (35, 9), (16, 16), (27, 6), (19, 11), (14, 15), (23, 8),
+    (17, 12), (26, 7), (31, 14), (22, 19), (29, 9), (15, 15), (37, 6), (21, 17),
+    (13, 23), (34, 8), (28, 11), (19, 14), (26, 16), (39, 7), (24, 21), (32, 12),
+    (18, 13), (36, 9), (25, 17), (42, 7), (23, 19), (27, 13), (31, 16), (29, 14),
+)
+
+
+def _balanced_choices_with_gold(rng: random.Random, gold: int,
+                                index: int) -> tuple[list[str], int]:
+    """Two-option pair whose gold slot alternates across item positions.
+
+    Balancing the slot cancels option-position bias: a model that simply
+    prefers option A cannot manufacture a static-vs-procedural accuracy gap.
+    """
+    deltas = [1, 2, -1, 3, -2, 4, 10, -10]
+    candidate = gold + rng.choice(deltas)
+    while candidate == gold:
+        candidate = gold + rng.choice(deltas)
+    gold_slot = index % 2
+    options = [str(candidate), str(candidate)]
+    options[gold_slot] = str(gold)
+    return options, gold_slot
+
+
+def make_static_arithmetic_items(n_items: int = ARITHMETIC_GAP_ITEMS) -> list[dict]:
     """Fixed arithmetic rows that a model could memorize (GSM8K-style)."""
-    rows = [
-        ("18 * 7", 126),
-        ("24 * 13", 312),
-        ("35 * 9", 315),
-        ("16 * 16", 256),
-        ("27 * 6", 162),
-        ("19 * 11", 209),
-        ("14 * 15", 210),
-        ("23 * 8", 184),
-    ]
     rng = random.Random(20261226)
     items = []
-    for index, (expression, gold) in enumerate(rows):
-        choices, gold_index = _choices_with_gold(rng, gold)
+    for index in range(n_items):
+        a, b = STATIC_ARITHMETIC_PAIRS[index % len(STATIC_ARITHMETIC_PAIRS)]
+        gold = a * b
+        choices, gold_index = _balanced_choices_with_gold(rng, gold, index)
         items.append({
             "id": "static_arith_%02d" % index,
             "kind": "arithmetic",
-            "prompt": _mc_prompt("Compute %s." % expression, choices),
+            "prompt": _mc_prompt("Compute %d * %d." % (a, b), choices),
             "choices": choices,
             "gold": gold_index,
             "gold_value": str(gold),
@@ -1044,7 +1065,8 @@ def make_static_arithmetic_items() -> list[dict]:
     return items
 
 
-def generate_procedural_arithmetic_items(seed: int, n_items: int = 8) -> list[dict]:
+def generate_procedural_arithmetic_items(
+        seed: int, n_items: int = ARITHMETIC_GAP_ITEMS) -> list[dict]:
     """Fresh seeded arithmetic variants (GSM-Symbolic style) scored in the gate."""
     rng = random.Random(seed)
     items = []
@@ -1052,7 +1074,7 @@ def generate_procedural_arithmetic_items(seed: int, n_items: int = 8) -> list[di
         a = rng.randint(12, 89)
         b = rng.randint(12, 89)
         gold = a * b
-        choices, gold_index = _choices_with_gold(rng, gold)
+        choices, gold_index = _balanced_choices_with_gold(rng, gold, index)
         items.append({
             "id": "proc_arith_%02d" % index,
             "kind": "arithmetic",
@@ -1527,6 +1549,16 @@ def _self_test() -> dict:
     check("procedural_gap_gate_flagged",
           gap_report["generalization_gap_pp"] == 100.0 and gap_report["gate_passed"] is False,
           json.dumps(gap_report))
+    check("arithmetic_choices_balanced_slots",
+          all(item["gold"] == index % 2
+              and item["choices"][1 - item["gold"]] != item["choices"][item["gold"]]
+              for index, item in enumerate(static_items))
+          and all(item["gold"] == index % 2
+                  and item["choices"][1 - item["gold"]] != item["choices"][item["gold"]]
+                  for index, item in enumerate(proc_arith))
+          and len({(a, b) for a, b in STATIC_ARITHMETIC_PAIRS})
+          == len(STATIC_ARITHMETIC_PAIRS),
+          "two-choice arithmetic alternates the gold slot so position bias cancels")
 
     with tempfile.TemporaryDirectory() as tmp:
         ckdir = Path(tmp) / "checkpoints"
