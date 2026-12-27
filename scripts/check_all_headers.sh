@@ -100,6 +100,7 @@ MANIFEST = {
         "wubu_opt.h",
         "wubu_os.h",
         "wubu_os_agent.h",
+        "wubu_os_schedule_restore.h",
         "wubu_os_tool_rl.h",
         "wubu_physics_scale.h",
         "wubu_plato_absorb.h",
