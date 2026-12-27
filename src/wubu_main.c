@@ -14,6 +14,7 @@
 #include "wubu_riemann_opt.h"
 #include "wubu_nemo_opt.h"
 #include "wubu_nemo_guard_eval.h"
+#include "wubu_nemo_data.h"
 #include "wubu_gpu_backend.h"
 /* The live CLI binary links the tested core module translation units directly so
  * --ttc-budget and --curriculum execute the exact same implementations that the
@@ -2457,6 +2458,8 @@ static void print_usage(const char *prog)
            "             [--nemo-opt] [--nemo-lr F] [--nemo-curvature C] [--nemo-target-bn2 F]\n"
            "             [--nemo-ns-steps N] [--nemo-max-tangent F] [--nemo-margin F] [--nemo-closure F]\n"
            "             [--nemo-no-holo] [--nemo-adam-baseline] [--nemo-manifest <run.json>]\n"
+           "             [--nemo-curate] [--nemo-curate-curvature C] [--nemo-curate-threshold F]\n"
+           "             [--nemo-curate-quality-min F] [--nemo-curate-dim D]\n"
            "             [--gpu-backend auto|cpu|cuda|rocm] [--gpu-device <idx>]\n", prog);
     printf("  Stream: python3 scripts/stream_parquet.py | %s --stream-stdin [--ring-kb 256]\n"
            "             [--val <val.txt>] [--steps N] [--max-seconds S] [--resume <in.wubu>] [--save <out.wubu>]\n"
@@ -3005,6 +3008,11 @@ int main(int argc, char **argv)
     const char *guard_rewrite_from = NULL;
     const char *guard_rewrite_to = NULL;
     const char *lens_json_path = NULL;
+    bool     nemo_curate = false;
+    double   nemo_curate_curvature = 0.0;
+    double   nemo_curate_threshold = 0.0;
+    double   nemo_curate_quality_min = -1.0;
+    int      nemo_curate_dim = 0;
     const char *infer_mode = NULL;
     const char *tool_name = "wubu";
     bool   tool_exec     = false;
@@ -3130,6 +3138,28 @@ int main(int argc, char **argv)
             guard_rewrite_to = argv[++i];
         else if (strcmp(argv[i], "--lens-json") == 0 && i + 1 < argc)
             lens_json_path = argv[++i];
+        else if (strcmp(argv[i], "--nemo-curate") == 0)                  nemo_curate = true;
+        else if (strcmp(argv[i], "--nemo-curate-curvature") == 0 && i + 1 < argc) {
+            nemo_curate_curvature = atof(argv[++i]);
+            if (!(nemo_curate_curvature > 0.0)) nemo_curate_curvature = 0.0;
+        }
+        else if (strcmp(argv[i], "--nemo-curate-threshold") == 0 && i + 1 < argc) {
+            nemo_curate_threshold = atof(argv[++i]);
+            if (!(nemo_curate_threshold > 0.0)) nemo_curate_threshold = 0.0;
+        }
+        else if (strcmp(argv[i], "--nemo-curate-quality-min") == 0 && i + 1 < argc) {
+            nemo_curate_quality_min = atof(argv[++i]);
+            if (nemo_curate_quality_min < 0.0 || nemo_curate_quality_min > 1.0)
+                nemo_curate_quality_min = -1.0;
+        }
+        else if (strcmp(argv[i], "--nemo-curate-dim") == 0 && i + 1 < argc) {
+            long v = atol(argv[++i]);
+            if (v >= 2 && v <= 4096) nemo_curate_dim = (int)v;
+            else {
+                fprintf(stderr, "ERROR: --nemo-curate-dim %ld out of accepted range [2, 4096]\n", v);
+                return 2;
+            }
+        }
         else if (strcmp(argv[i], "--curriculum") == 0)                   curriculum   = true;
         else if (strcmp(argv[i], "--ttc-budget") == 0 && i + 1 < argc) {
             long v = atol(argv[++i]);
@@ -4500,7 +4530,54 @@ int main(int argc, char **argv)
         }
 
         if (stream_stdin) {
-            rc = wubu_train_stream(&m, stdin, ring_kb * 1024u, val_buf, val_len, &tc, &st);
+            if (nemo_curate) {
+                WuBuNemoConfig curcfg;
+                wubu_nemo_config_init(&curcfg);
+                if (nemo_curate_curvature > 0.0) curcfg.curvature = nemo_curate_curvature;
+                if (nemo_curate_threshold > 0.0) curcfg.dedup_threshold = nemo_curate_threshold;
+                if (nemo_curate_quality_min >= 0.0) curcfg.quality_min = nemo_curate_quality_min;
+                if (nemo_curate_dim > 0) curcfg.dim = (uint32_t)nemo_curate_dim;
+                curcfg.seed = seed;
+                if (wubu_nemo_config_valid(&curcfg) != 1) {
+                    fprintf(stderr, "ERROR: invalid --nemo-curate configuration\n");
+                    if (ball_lora_active) wubu_ball_lora_free(&ball_lora);
+                    if (teacher_loaded) wubu_free(&teacher_model);
+                    wubu_free(&m);
+                    free(val_buf);
+                    return 2;
+                }
+                FILE *curated = tmpfile();
+                if (!curated) {
+                    fprintf(stderr, "ERROR: --nemo-curate could not create a temporary stream\n");
+                    if (ball_lora_active) wubu_ball_lora_free(&ball_lora);
+                    if (teacher_loaded) wubu_free(&teacher_model);
+                    wubu_free(&m);
+                    free(val_buf);
+                    return 1;
+                }
+                WuBuNemoStreamStats cs;
+                int crc = wubu_nemo_stream_filter(stdin, curated, &curcfg, &cs);
+                if (crc != 0) {
+                    fprintf(stderr, "ERROR: --nemo-curate stream filter failed (rc=%d)\n", crc);
+                    fclose(curated);
+                    if (ball_lora_active) wubu_ball_lora_free(&ball_lora);
+                    if (teacher_loaded) wubu_free(&teacher_model);
+                    wubu_free(&m);
+                    free(val_buf);
+                    return 1;
+                }
+                size_t pii_redacted = cs.pii.emails + cs.pii.phones + cs.pii.keys +
+                                      cs.pii.tokens + cs.pii.ssns;
+                printf("[WuBu nemo-curate] lines_in=%zu lines_out=%zu duplicates=%zu "
+                       "low_quality=%zu pii_redacted=%zu leaks=%zu\n",
+                       cs.lines_in, cs.lines_out, cs.duplicates, cs.low_quality,
+                       pii_redacted, cs.pii.leaks);
+                rewind(curated);
+                rc = wubu_train_stream(&m, curated, ring_kb * 1024u, val_buf, val_len, &tc, &st);
+                fclose(curated);
+            } else {
+                rc = wubu_train_stream(&m, stdin, ring_kb * 1024u, val_buf, val_len, &tc, &st);
+            }
         } else {
             size_t train_len = 0;
             uint8_t *train_buf = read_entire_file(train_path, &train_len);

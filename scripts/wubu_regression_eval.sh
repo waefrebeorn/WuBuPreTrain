@@ -156,6 +156,13 @@ CONFIG_SPEC = {
     "gate_am_ortho_tol":       {"default": 1e-3,   "type": "float", "min": 0.0,   "max": 1.0},
     "gate_am_bn2_max":         {"default": 0.85,   "type": "float", "min": 0.000001, "max": 0.999999},
     "gate_am_min_bpc_drop":    {"default": 0.05,   "type": "float", "min": 0.0,   "max": 100.0},
+    "gate_ao_seed":            {"default": 42,     "type": "int",   "min": 0,     "max": 2147483647},
+    "gate_ao_min_dedup_recall":{"default": 0.98,   "type": "float", "min": 0.0,   "max": 1.0},
+    "gate_ao_max_dedup_fpr":   {"default": 0.02,   "type": "float", "min": 0.0,   "max": 1.0},
+    "gate_ao_min_pii_redaction":{"default": 1.0,   "type": "float", "min": 0.0,   "max": 1.0},
+    "gate_ao_min_sdg_diversity":{"default": 0.50,  "type": "float", "min": 0.0,   "max": 1.0},
+    "gate_ao_min_usersim_separation":{"default": 0.25,"type": "float","min": 0.0, "max": 100.0},
+    "gate_ao_max_bn2":         {"default": 0.80,   "type": "float", "min": 0.000001, "max": 0.999999},
     "gate_ae_pools":           {"default": 8,      "type": "int",   "min": 2,     "max": 64},
     "gate_ae_inner_steps":     {"default": 100,    "type": "int",   "min": 1,     "max": 100000},
     "gate_ae_donors":          {"default": 3,      "type": "int",   "min": 1,     "max": 64},
@@ -742,6 +749,13 @@ def cmd_bootstrap(argv):
         "CFG_GATE_AM_ORTHO_TOL": values["gate_am_ortho_tol"],
         "CFG_GATE_AM_BN2_MAX": values["gate_am_bn2_max"],
         "CFG_GATE_AM_MIN_BPC_DROP": values["gate_am_min_bpc_drop"],
+        "CFG_GATE_AO_SEED": values["gate_ao_seed"],
+        "CFG_GATE_AO_MIN_DEDUP_RECALL": values["gate_ao_min_dedup_recall"],
+        "CFG_GATE_AO_MAX_DEDUP_FPR": values["gate_ao_max_dedup_fpr"],
+        "CFG_GATE_AO_MIN_PII_REDACTION": values["gate_ao_min_pii_redaction"],
+        "CFG_GATE_AO_MIN_SDG_DIVERSITY": values["gate_ao_min_sdg_diversity"],
+        "CFG_GATE_AO_MIN_USERSIM_SEPARATION": values["gate_ao_min_usersim_separation"],
+        "CFG_GATE_AO_MAX_BN2": values["gate_ao_max_bn2"],
         "CFG_GATE_AE_POOLS": values["gate_ae_pools"],
         "CFG_GATE_AE_INNER_STEPS": values["gate_ae_inner_steps"],
         "CFG_GATE_AE_DONORS": values["gate_ae_donors"],
@@ -1456,6 +1470,12 @@ def cmd_self_test(argv):
                  "gate_am_steps": 8, "gate_am_seed": 7,
                  "gate_am_fd_tol": 0.5, "gate_am_ortho_tol": 0.5,
                  "gate_am_bn2_max": 0.5, "gate_am_min_bpc_drop": 0.1,
+                 "gate_ao_seed": 7, "gate_ao_min_dedup_recall": 0.90,
+                 "gate_ao_max_dedup_fpr": 0.10,
+                 "gate_ao_min_pii_redaction": 0.99,
+                 "gate_ao_min_sdg_diversity": 0.40,
+                 "gate_ao_min_usersim_separation": 0.20,
+                 "gate_ao_max_bn2": 0.85,
                  "gate_ae_pools": 4, "gate_ae_inner_steps": 8, "gate_ae_donors": 2,
                  "gate_ae_rounds": 2, "gate_ae_seed": 12345,
                  "gate_ae_min_comms_reduction": 2.0, "gate_ae_max_bpc_parity": 0.5,
@@ -2940,6 +2960,81 @@ PYLENS
   fi
 }
 
+gate_AO() {
+  exec 8>"$TEST_GATE_LOCK"
+  flock 8
+  gate_begin AO local
+  local log="${GATE_TMP}/nemo_data.log"
+  local out="${GATE_TMP}/nemo_data.out"
+  reset_test_scratch
+  make -j"$NPROC" test_nemo_data >"$log" 2>&1
+  local build_rc=$?
+  if [ "$build_rc" -ne 0 ]; then
+    tail -n 20 "$log" >&2
+    gate_fail AO "Gate AO: nemo_data test binary build failed" E_BUILD
+    return
+  fi
+  ./test_nemo_data --seed "$CFG_GATE_AO_SEED" >"$out" 2>>"$log"
+  local rc=$?
+  if [ "$rc" -eq 0 ] && python3 - "$out" "$CFG_GATE_AO_MIN_DEDUP_RECALL" \
+       "$CFG_GATE_AO_MAX_DEDUP_FPR" "$CFG_GATE_AO_MIN_PII_REDACTION" \
+       "$CFG_GATE_AO_MIN_SDG_DIVERSITY" "$CFG_GATE_AO_MAX_BN2" \
+       "$CFG_GATE_AO_MIN_USERSIM_SEPARATION" <<'PYAO'
+import json, math, sys
+txt = open(sys.argv[1], errors="ignore").read()
+marker = "NEMO_DATA_GATE_JSON "
+payload = None
+for line in txt.splitlines():
+    idx = line.find(marker)
+    if idx >= 0:
+        payload = line[idx + len(marker):].strip()
+        break
+assert payload is not None, "missing NEMO_DATA_GATE_JSON"
+doc = json.loads(payload)
+assert doc.get("schema") == "wubu.nemo_data_gate/1"
+min_recall = float(sys.argv[2])
+max_fpr = float(sys.argv[3])
+min_pii = float(sys.argv[4])
+min_div = float(sys.argv[5])
+max_bn2 = float(sys.argv[6])
+min_sep = float(sys.argv[7])
+for key in ("dedup_recall", "dedup_fpr", "pii_redaction_rate", "sdg_diversity",
+            "sdg_collapsed_diversity", "dp_max_geodesic_shift", "dp_max_bn2",
+            "usersim_min_separation", "usersim_weight_l1", "stream_lines_in",
+            "stream_lines_out", "stream_duplicates", "stream_low_quality",
+            "max_bn2"):
+    assert math.isfinite(float(doc[key])), key
+assert float(doc["dedup_recall"]) >= min_recall
+assert float(doc["dedup_fpr"]) <= max_fpr
+assert float(doc["pii_redaction_rate"]) >= min_pii
+assert int(doc["pii_leaks"]) == 0
+assert int(doc["pii_categories"]) >= 5
+assert float(doc["sdg_diversity"]) >= min_div
+assert float(doc["sdg_collapsed_diversity"]) < min_div
+assert int(doc["pgm_rows_generated"]) > 0
+assert int(doc["pgm_rows_rejected"]) > 0
+assert float(doc["dp_max_geodesic_shift"]) > 0.0
+assert int(doc["dp_sensitivity_bound_ok"]) == 1
+assert float(doc["dp_max_bn2"]) <= max_bn2
+assert float(doc["usersim_min_separation"]) >= min_sep
+assert float(doc["usersim_weight_l1"]) > 0.0
+assert int(doc["stream_lines_in"]) >= 1
+assert int(doc["stream_lines_out"]) >= 1
+assert int(doc["stream_duplicates"]) >= 1
+assert int(doc["stream_low_quality"]) >= 1
+assert int(doc["planted_fixtures"]) == 7
+assert int(doc["finite"]) == 1
+assert float(doc["max_bn2"]) <= max_bn2
+PYAO
+  then
+    gate_pass "Gate AO: hyperbolic dedup recall >= ${CFG_GATE_AO_MIN_DEDUP_RECALL}, FPR <= ${CFG_GATE_AO_MAX_DEDUP_FPR}, PII redaction >= ${CFG_GATE_AO_MIN_PII_REDACTION} (0 leaks), SDG diversity >= ${CFG_GATE_AO_MIN_SDG_DIVERSITY} (collapsed rejected), DP bounded Riemannian sensitivity, UserSim separation >= ${CFG_GATE_AO_MIN_USERSIM_SEPARATION}, streaming --nemo-curate hook, planted failures rejected, max_bn2 <= ${CFG_GATE_AO_MAX_BN2}" AO
+  else
+    tail -n 30 "$out" >&2
+    tail -n 20 "$log" >&2
+    gate_fail AO "Gate AO: NeMo SLERM hyperbolic data curation/synthesis/privacy gate failed" E_NEMO_DATA
+  fi
+}
+
 gate_E() {
   gate_begin E local
   if ! ensure_fast_build; then
@@ -4112,11 +4207,11 @@ declare -A GATE_DEPS=(
   [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [D16]="F2" [H]="" [M]=""
   [N]="D16" [N0]="" [O]="E" [P]="E F1" [Q]="E" [R]="E F1 F2" [T]="N" [U]=""
   [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O" [V]="O" [W]="E" [X]="E" [Y]="E" [Z]="E" [AA]="E" [AB]="E" [AC]="E" [AD]="E" [AG]="E" [AH]="E"
-  [AE]="" [AF]="E" [AI]="E" [AJ]="E" [AM]="E" [AN]="" [AP]="E" [AQ]="E" [AR]="E"
+  [AE]="" [AF]="E" [AI]="E" [AJ]="E" [AM]="E" [AN]="" [AO]="" [AP]="E" [AQ]="E" [AR]="E"
 )
 
-GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AM AN AP AQ AR)
-SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AM AN AP AQ AR)
+GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AM AN AO AP AQ AR)
+SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AM AN AO AP AQ AR)
 
 deps_done() {
   local id="$1" dep
