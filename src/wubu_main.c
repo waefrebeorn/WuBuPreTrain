@@ -14,6 +14,9 @@
 #include "wubu_riemann_opt.h"
 #include "wubu_nemo_opt.h"
 #include "wubu_gpu_backend.h"
+#include "wubu_fastpath.h"
+#include "wubu_kv_recall.h"
+#include "wubu_wizard_distill.h"
 /* The live CLI binary links the tested core module translation units directly so
  * --ttc-budget and --curriculum execute the exact same implementations that the
  * unit suites verify (they remain test units in Makefile SRCS-free binaries).
@@ -36,6 +39,7 @@
 #include <string.h>
 #include <math.h>
 #include <time.h>
+#include <unistd.h>
 
 static uint8_t *read_entire_file(const char *path, size_t *out_len)
 {
@@ -2470,6 +2474,14 @@ static void print_usage(const char *prog)
            "             [--grpo-steps N] [--grpo-lr F] [--grpo-tasks P] [--grpo-epochs E] [--save <out.wubu>]\n", prog);
     printf("  KVFS:   %s --kv-fs-dir <dir> [--kv-fs-tokens N] [--kv-fs-needles N] [--kv-fs-topk K]\n"
            "             [--kvfs-page-tokens N] [--kvfs-ram-pages N]\n", prog);
+    printf("  Fastpath: %s --eval <ckpt.wubu> --val <text> --fastpath|--no-fastpath\n"
+           "             [--fastpath-parity] [--fastpath-parity-tol F]  (Gate AH live BPC/logit parity)\n", prog);
+    printf("  KVRecall: %s --kv-recall [--kv-recall-tokens N] [--kv-recall-bytes B] [--kv-recall-needles N]\n"
+           "             [--kv-recall-topk K] [--kv-recall-page-tokens N] [--kv-recall-window N]\n"
+           "             [--kv-recall-dir D] [--kv-recall-json OUT.json]  (Gate AG live paged-KV recall)\n", prog);
+    printf("  Wizard:   %s --wizard-distill [--load <ckpt.wubu>] [--train <txt>] [--val <txt>]\n"
+           "             [--wizard-donor <shard>]... | --wizard-export-donors N\n"
+           "             [--wizard-steps N] [--wizard-report OUT.json] [--save <out.wubu>]  (Gate AJ)\n", prog);
     printf("  Omni:   %s --load <ckpt.wubu> --omni-encode-wav <in.wav> | --omni-encode-rgb <in.ppm>\n"
            "             [--omni-patch-size P] [--omni-quant-levels Q] [--omni-gen-tokens N] [--omni-min-snr F]\n", prog);
     printf("  BitBall:%s --quantize-bitball <in.wubu> <out.wbb> [--val <val.txt>] [--bitball-encoding base3|two-bit]\n"
@@ -2741,6 +2753,413 @@ static void wubu_main_elastic_loop_probe(const WuBuModel *m, const uint8_t *data
     wubu_elastic_loop_free(el);
 }
 
+/* ------------------------------------------------------------------------- *
+ * Live CLI wiring helpers: fastpath parity, KV recall, wizard distillation.
+ * ------------------------------------------------------------------------- */
+
+/* Compare fastpath-on vs fastpath-off BPC and final-position logits on real
+ * text. Toggles only WuBuConfig.fastpath (never reloads or mutates weights). */
+static int wubu_cli_fastpath_parity(WuBuModel *m, const char *text_path,
+                                    size_t eval_stride, uint32_t active_loops,
+                                    double tolerance)
+{
+    if (!m || !text_path || !text_path[0]) return -1;
+    size_t len = 0u;
+    uint8_t *buf = read_entire_file(text_path, &len);
+    if (!buf || len < 2u) {
+        free(buf);
+        fprintf(stderr, "ERROR: --fastpath-parity needs readable text >= 2 bytes (%s)\n",
+                text_path ? text_path : "(null)");
+        return -1;
+    }
+
+    uint32_t prev = m->cfg.fastpath;
+    WuBuEvalStats ev_fast;
+    WuBuEvalStats ev_scalar;
+    memset(&ev_fast, 0, sizeof(ev_fast));
+    memset(&ev_scalar, 0, sizeof(ev_scalar));
+
+    m->cfg.fastpath = 1u;
+    int rc_fast = wubu_eval_bytes_ex(m, buf, len, 64, eval_stride, active_loops, &ev_fast);
+    m->cfg.fastpath = 0u;
+    int rc_scalar = wubu_eval_bytes_ex(m, buf, len, 64, eval_stride, active_loops, &ev_scalar);
+
+    uint32_t n_windows = 0u;
+    double max_abs = 0.0;
+    double max_rel = 0.0;
+    size_t ctx = (m->cfg.ctx_len > 0u) ? (size_t)m->cfg.ctx_len : 1u;
+    size_t win = ctx + 1u;
+    if (win > len) win = len;
+    size_t stride = (eval_stride > 0u) ? eval_stride : ctx;
+    if (stride == 0u) stride = 1u;
+    if (win >= 2u) {
+        float flog[WUBU_MODEL_MAX_VOCAB];
+        float slog[WUBU_MODEL_MAX_VOCAB];
+        for (uint32_t w = 0u; w < 8u; w++) {
+            size_t off = (size_t)w * stride;
+            if (off + win > len) break;
+            m->cfg.fastpath = 1u;
+            int r1 = wubu_seq_logits(m, buf + off, win, active_loops, flog);
+            m->cfg.fastpath = 0u;
+            int r2 = wubu_seq_logits(m, buf + off, win, active_loops, slog);
+            if (r1 != 0 || r2 != 0) {
+                fprintf(stderr, "ERROR: --fastpath-parity logits failed at window %u\n", w);
+                break;
+            }
+            uint32_t vocab = m->cfg.vocab_size;
+            for (uint32_t v = 0u; v < vocab; v++) {
+                double a = (double)flog[v];
+                double b = (double)slog[v];
+                if (!isfinite(a) || !isfinite(b)) {
+                    max_abs = INFINITY;
+                    max_rel = INFINITY;
+                    continue;
+                }
+                double diff = fabs(a - b);
+                double denom = fabs(a) > fabs(b) ? fabs(a) : fabs(b);
+                if (denom < 1e-12) denom = 1e-12;
+                if (diff > max_abs) max_abs = diff;
+                if (diff / denom > max_rel) max_rel = diff / denom;
+            }
+            n_windows++;
+        }
+    }
+    m->cfg.fastpath = prev;
+
+    double bpc_delta = fabs(ev_fast.bpc - ev_scalar.bpc);
+    bool finite_ok = isfinite(ev_fast.bpc) && isfinite(ev_scalar.bpc) &&
+                     isfinite(bpc_delta) && isfinite(max_abs) && isfinite(max_rel);
+    bool ok = (rc_fast == 0) && (rc_scalar == 0) && finite_ok &&
+              n_windows > 0u && bpc_delta <= tolerance && max_rel <= tolerance;
+
+    printf("[WuBu FASTPATH-PARITY] isa=%s windows=%u bpc_fast=%.6f bpc_scalar=%.6f "
+           "bpc_delta=%.3e logit_max_abs=%.3e logit_max_rel=%.3e tol=%.3e ok=%d\n",
+           wubu_fastpath_isa_name(wubu_fastpath_active_isa()), n_windows,
+           ev_fast.bpc, ev_scalar.bpc, bpc_delta, max_abs, max_rel,
+           tolerance, ok ? 1 : 0);
+    fflush(stdout);
+    free(buf);
+    return ok ? 0 : 1;
+}
+
+typedef struct {
+    const char *dir;
+    const char *json_path;
+    int      has_tokens;        uint32_t tokens;
+    int      has_bytes;         uint32_t bytes;
+    int      has_needles;       uint32_t needles;
+    int      has_topk;          uint32_t topk;
+    int      has_page_tokens;   uint32_t page_tokens;
+    int      has_window;        uint32_t window_tokens;
+    int      has_heads;         uint32_t heads;
+    int      has_retr_heads;    uint32_t retr_heads;
+    int      has_depth_buckets; uint32_t depth_buckets;
+    int      has_resident;      uint32_t resident_needles;
+    int      has_needle_span;   uint32_t needle_span;
+    int      has_score_floor;   double score_floor;
+    int      has_seed;          uint64_t seed;
+} WuBuCliKvRecall;
+
+static void wubu_cli_kv_recall_write_json(const char *path,
+                                          const WuBuKvRecallCfg *c,
+                                          const WuBuKvRecallReport *r,
+                                          double full_bpt, double paged_bpt,
+                                          double model_bpt, int ok)
+{
+    if (!path || !path[0]) return;
+    FILE *f = fopen(path, "w");
+    if (!f) {
+        fprintf(stderr, "ERROR: cannot write KV recall report %s\n", path);
+        return;
+    }
+    fprintf(f, "{\n");
+    fprintf(f, "  \"schema\": \"wubu.kv_recall.cli/1\",\n");
+    fprintf(f, "  \"ok\": %s,\n", ok ? "true" : "false");
+    fprintf(f, "  \"config\": {\"d_model\": %u, \"n_layers\": %u, \"n_heads\": %u, "
+               "\"retrieval_heads\": %u, \"page_tokens\": %u, \"window_tokens\": %u, "
+               "\"topk_pages\": %u, \"needles\": %u, \"depth_buckets\": %u, "
+               "\"haystack_tokens\": %u, \"probe_bytes\": %u},\n",
+            c->d_model, c->n_layers, c->n_heads, c->retrieval_heads,
+            c->page_tokens, c->window_tokens, c->topk_pages, c->needles,
+            c->depth_buckets, c->haystack_tokens, c->probe_bytes);
+    fprintf(f, "  \"metrics\": {\"evicted_paged_recall\": %.6f, \"resident_recall\": %.6f, "
+               "\"best_bucket_recall\": %.6f, \"worst_bucket_recall\": %.6f, "
+               "\"depth_gap_pp\": %.6f, \"gate_open_fraction\": %.6f, "
+               "\"disk_reads\": %llu, \"page_read_bytes\": %llu, \"full_kv_bytes\": %llu, "
+               "\"kv_bytes_ratio\": %.6f, \"full_bytes_per_token\": %.6f, "
+               "\"paged_bytes_per_token\": %.6f, \"model_kv_bytes_per_token\": %.6f, "
+               "\"heldout_bpc_resident\": %.6f, \"heldout_bpc_paged\": %.6f, "
+               "\"heldout_bpc_delta\": %.6f, \"max_bn2\": %.6f, \"nan_inf\": %llu, "
+               "\"head_split_ok\": %s, \"corrupt_page_rejected\": %s, "
+               "\"truncated_page_rejected\": %s, \"always_emit_cheat_rejected\": %s, "
+               "\"elapsed_sec\": %.6f}\n",
+            r->evicted_paged_recall, r->resident_recall,
+            r->best_bucket_recall, r->worst_bucket_recall,
+            r->depth_gap_pp, r->gate_open_fraction,
+            (unsigned long long)r->disk_reads,
+            (unsigned long long)r->page_read_bytes,
+            (unsigned long long)r->full_kv_bytes,
+            r->kv_bytes_ratio, full_bpt, paged_bpt, model_bpt,
+            r->heldout_bpc_resident, r->heldout_bpc_paged,
+            r->heldout_bpc_delta, r->max_bn2,
+            (unsigned long long)r->nan_inf,
+            r->head_split_ok ? "true" : "false",
+            r->corrupt_page_rejected ? "true" : "false",
+            r->truncated_page_rejected ? "true" : "false",
+            r->always_emit_cheat_rejected ? "true" : "false",
+            r->elapsed_sec);
+    fprintf(f, "}\n");
+    fclose(f);
+}
+
+static int wubu_cli_kv_recall_run(const WuBuConfig *geom, const WuBuCliKvRecall *o)
+{
+    if (!o) return 1;
+    uint32_t d_model = (geom && geom->d_model > 0u) ? geom->d_model : 16u;
+    WuBuKvRecallCfg cfg;
+    wubu_kv_recall_default_config(&cfg, d_model);
+    if (geom) {
+        if (geom->n_layers > 0u) cfg.n_layers = geom->n_layers;
+        if (geom->n_heads > 0u)  cfg.n_heads = geom->n_heads;
+        if (cfg.retrieval_heads > cfg.n_heads) cfg.retrieval_heads = cfg.n_heads;
+        if (cfg.retrieval_heads == 0u) cfg.retrieval_heads = 1u;
+    }
+    if (o->has_heads)         cfg.n_heads = o->heads;
+    if (o->has_retr_heads)    cfg.retrieval_heads = o->retr_heads;
+    if (o->has_page_tokens)   cfg.page_tokens = o->page_tokens;
+    if (o->has_window)        cfg.window_tokens = o->window_tokens;
+    if (o->has_topk)          cfg.topk_pages = o->topk;
+    if (o->has_needles)       cfg.needles = o->needles;
+    if (o->has_depth_buckets) cfg.depth_buckets = o->depth_buckets;
+    if (o->has_resident)      cfg.resident_needles = o->resident_needles;
+    if (o->has_needle_span)   cfg.needle_span = o->needle_span;
+    if (o->has_score_floor)   cfg.score_floor = o->score_floor;
+    if (o->has_seed)          cfg.seed = o->seed;
+    if (cfg.retrieval_heads > cfg.n_heads) cfg.retrieval_heads = cfg.n_heads;
+    if (cfg.retrieval_heads == 0u && cfg.n_heads > 0u) cfg.retrieval_heads = 1u;
+
+    char dirbuf[WUBU_KV_RECALL_PATH_MAX];
+    if (o->dir && o->dir[0]) {
+        snprintf(dirbuf, sizeof(dirbuf), "%s", o->dir);
+    } else {
+        snprintf(dirbuf, sizeof(dirbuf), "/tmp/wubu_kv_recall_%ld", (long)getpid());
+    }
+    snprintf(cfg.dir_path, sizeof(cfg.dir_path), "%s", dirbuf);
+
+    /* Derive a haystack large enough for the request unless the caller pinned
+     * an explicit token count. `probe_bytes` is the full 2*K/V float payload. */
+    uint64_t token_bytes = (uint64_t)cfg.d_model * 2ull * (uint64_t)sizeof(float);
+    if (token_bytes == 0ull) token_bytes = 1ull;
+    if (o->has_tokens) {
+        cfg.haystack_tokens = o->tokens;
+        uint64_t pb = (uint64_t)cfg.haystack_tokens * token_bytes;
+        cfg.probe_bytes = (pb > (uint64_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)pb;
+    } else {
+        if (o->has_bytes) cfg.probe_bytes = o->bytes;
+        uint64_t need_tokens = (uint64_t)cfg.window_tokens +
+                               (uint64_t)cfg.needles * (uint64_t)cfg.page_tokens +
+                               (uint64_t)cfg.page_tokens;
+        uint64_t hay = (uint64_t)cfg.probe_bytes / token_bytes;
+        if (hay < need_tokens) hay = need_tokens;
+        uint64_t max_bytes = (uint64_t)UINT32_MAX / token_bytes;
+        if (hay > max_bytes) hay = max_bytes;
+        if (hay > (uint64_t)WUBU_KVFS_PAGER_MAX_CTX) hay = WUBU_KVFS_PAGER_MAX_CTX;
+        cfg.probe_bytes = (uint32_t)(hay * token_bytes);
+    }
+
+    WuBuKvRecallReport rep;
+    int rc = wubu_kv_recall_run(&cfg, &rep);
+    if (rc != 0) {
+        fprintf(stderr, "ERROR: wubu_kv_recall_run failed (rc=%d)\n", rc);
+        return 1;
+    }
+
+    double haystack_tokens = (rep.haystack_tokens > 0u) ? (double)rep.haystack_tokens : 0.0;
+    double full_bpt = (haystack_tokens > 0.0)
+                    ? (double)rep.full_kv_bytes / haystack_tokens : 0.0;
+    double paged_bpt = (haystack_tokens > 0.0)
+                     ? (double)rep.page_read_bytes / haystack_tokens : 0.0;
+    double model_bpt = 0.0;
+    if (geom) {
+        /* FP16 K+V per layer per token for the loaded architecture. */
+        model_bpt = (double)geom->n_layers * 2.0 * (double)geom->d_model * 2.0;
+    }
+    bool ok = (rep.nan_inf == 0ull) && rep.head_split_ok &&
+              rep.corrupt_page_rejected && rep.truncated_page_rejected &&
+              rep.always_emit_cheat_rejected && rep.page_read_errors == 0u;
+
+    printf("[WuBu KV-RECALL] d_model=%u n_layers=%u n_heads=%u retrieval_heads=%u "
+           "haystack_tokens=%u haystack_pages=%u needles=%u topk_pages=%u page_tokens=%u "
+           "window_tokens=%u evicted_paged_recall=%.4f resident_recall=%.4f depth_gap_pp=%.3f "
+           "gate_open=%.3f disk_reads=%llu page_read_bytes=%llu full_kv_bytes=%llu "
+           "kv_bytes_ratio=%.4f full_bytes_per_token=%.2f paged_bytes_per_token=%.2f "
+           "model_kv_bytes_per_token=%.2f heldout_bpc_resident=%.4f heldout_bpc_paged=%.4f "
+           "heldout_bpc_delta=%.4f max_bn2=%.4f nan_inf=%llu head_split_ok=%d "
+           "corrupt_rejected=%d truncated_rejected=%d cheat_rejected=%d elapsed=%.3fs ok=%d\n",
+           cfg.d_model, cfg.n_layers, cfg.n_heads, cfg.retrieval_heads,
+           rep.haystack_tokens, rep.haystack_pages, cfg.needles, cfg.topk_pages,
+           cfg.page_tokens, cfg.window_tokens,
+           rep.evicted_paged_recall, rep.resident_recall, rep.depth_gap_pp,
+           rep.gate_open_fraction,
+           (unsigned long long)rep.disk_reads,
+           (unsigned long long)rep.page_read_bytes,
+           (unsigned long long)rep.full_kv_bytes,
+           rep.kv_bytes_ratio, full_bpt, paged_bpt, model_bpt,
+           rep.heldout_bpc_resident, rep.heldout_bpc_paged, rep.heldout_bpc_delta,
+           rep.max_bn2, (unsigned long long)rep.nan_inf,
+           rep.head_split_ok ? 1 : 0,
+           rep.corrupt_page_rejected ? 1 : 0,
+           rep.truncated_page_rejected ? 1 : 0,
+           rep.always_emit_cheat_rejected ? 1 : 0,
+           rep.elapsed_sec, ok ? 1 : 0);
+    fflush(stdout);
+    wubu_cli_kv_recall_write_json(o->json_path, &cfg, &rep, full_bpt, paged_bpt,
+                                  model_bpt, ok ? 1 : 0);
+    return ok ? 0 : 1;
+}
+
+typedef struct {
+    const char *load_path;
+    const char *train_path;
+    const char *val_path;
+    const char *save_path;
+    const char *report_path;
+    const char *export_dir;
+    uint32_t    export_donors;
+    const char *donors[8];
+    size_t      n_donors;
+    int         has_d_model;      uint32_t d_model;
+    int         has_n_layers;     uint32_t n_layers;
+    int         has_n_heads;      uint32_t n_heads;
+    int         has_d_ff;         uint32_t d_ff;
+    int         has_ctx_len;      uint32_t ctx_len;
+    int         has_steps;        size_t   steps;
+    int         has_teacher_steps; size_t  teacher_steps;
+    int         has_eval_tokens;  size_t   eval_tokens;
+    int         has_probe_count;  size_t   probe_count;
+    int         has_sniff_items;  size_t   sniff_items;
+    int         has_min_bpc_gain; double   min_bpc_gain;
+    int         has_max_bpc_gap;  double   max_bpc_gap;
+    int         has_min_teacher_agreement; double min_teacher_agreement;
+    int         has_min_cont_accuracy; double min_cont_accuracy;
+    int         has_max_merge_bpc_delta; double max_merge_bpc_delta;
+    int         has_bn2_max;      double   bn2_max;
+    int         has_max_sniff_regress_pp; double max_sniff_regress_pp;
+} WuBuCliWizardDistill;
+
+static int wubu_cli_wizard_distill_run(const WuBuCliWizardDistill *o, uint64_t seed)
+{
+    if (!o) return 1;
+    WuBuWizardDistillConfig cfg;
+    wubu_wizard_distill_default_cfg(&cfg);
+
+    if (o->load_path && o->load_path[0]) {
+        WuBuModel base;
+        memset(&base, 0, sizeof(base));
+        if (wubu_load(&base, o->load_path) != 0) {
+            fprintf(stderr, "ERROR: cannot load wizard student checkpoint %s\n", o->load_path);
+            return 1;
+        }
+        cfg.n_layers = base.cfg.n_layers;
+        cfg.d_model = base.cfg.d_model;
+        cfg.n_heads = base.cfg.n_heads;
+        cfg.d_ff = base.cfg.d_ff;
+        cfg.vocab_size = base.cfg.vocab_size;
+        cfg.ctx_len = base.cfg.ctx_len;
+        wubu_free(&base);
+        cfg.student_init_path = o->load_path;
+    } else {
+        WuBuConfig geom = wubu_preset(WUBU_SCALE_TINY);
+        if (o->has_d_model)  geom.d_model = o->d_model;
+        if (o->has_n_layers) geom.n_layers = o->n_layers;
+        if (o->has_n_heads)  geom.n_heads = o->n_heads;
+        if (o->has_d_ff)     geom.d_ff = o->d_ff;
+        if (o->has_ctx_len)  geom.ctx_len = o->ctx_len;
+        cfg.n_layers = geom.n_layers;
+        cfg.d_model = geom.d_model;
+        cfg.n_heads = geom.n_heads;
+        cfg.d_ff = geom.d_ff;
+        cfg.vocab_size = geom.vocab_size;
+        cfg.ctx_len = geom.ctx_len;
+    }
+    cfg.donor_rows = cfg.vocab_size;
+    cfg.donor_dim = cfg.d_model;
+
+    char auto_donor_paths[8][512];
+    const char *donor_ptrs[8];
+    for (size_t i = 0u; i < 8u; i++) donor_ptrs[i] = NULL;
+    uint32_t n_export = o->export_donors;
+    if (n_export > 8u) n_export = 8u;
+
+    if (o->n_donors > 0u) {
+        if (o->n_donors > 8u) {
+            fprintf(stderr, "ERROR: --wizard-distill accepts at most 8 donors\n");
+            return 1;
+        }
+        for (size_t i = 0u; i < o->n_donors; i++) donor_ptrs[i] = o->donors[i];
+    } else if (n_export > 0u) {
+        const char *dir = (o->export_dir && o->export_dir[0]) ? o->export_dir : "/tmp";
+        for (uint32_t i = 0u; i < n_export; i++) {
+            snprintf(auto_donor_paths[i], sizeof(auto_donor_paths[i]),
+                     "%s/teacher_donor_%u.safetensors", dir, i);
+            if (wubu_wizard_distill_export_teacher_shard(auto_donor_paths[i], &cfg, i,
+                                                         WUBU_SHARD_DTYPE_BF16) != 0) {
+                fprintf(stderr, "ERROR: failed to export teacher donor %u to %s\n",
+                        i, auto_donor_paths[i]);
+                return 1;
+            }
+            donor_ptrs[i] = auto_donor_paths[i];
+        }
+    } else {
+        fprintf(stderr,
+                "ERROR: --wizard-distill requires --wizard-donor <shard> or "
+                "--wizard-export-donors N\n");
+        return 1;
+    }
+    cfg.n_donors = (o->n_donors > 0u) ? o->n_donors : (size_t)n_export;
+    cfg.donor_paths = donor_ptrs;
+
+    cfg.train_path = o->train_path;
+    cfg.val_path = o->val_path;
+    cfg.save_path = o->save_path;
+    cfg.report_path = o->report_path;
+    cfg.seed = seed;
+    if (o->has_steps)               cfg.distill_steps = o->steps;
+    if (o->has_teacher_steps)       cfg.teacher_steps = (uint32_t)o->teacher_steps;
+    if (o->has_eval_tokens)         cfg.eval_tokens = o->eval_tokens;
+    if (o->has_probe_count)         cfg.probe_count = o->probe_count;
+    if (o->has_sniff_items)         cfg.sniff_items = o->sniff_items;
+    if (o->has_min_bpc_gain)        cfg.min_bpc_gain = o->min_bpc_gain;
+    if (o->has_max_bpc_gap)         cfg.max_bpc_gap = o->max_bpc_gap;
+    if (o->has_min_teacher_agreement) cfg.min_teacher_agreement = o->min_teacher_agreement;
+    if (o->has_min_cont_accuracy)   cfg.min_cont_accuracy = o->min_cont_accuracy;
+    if (o->has_max_merge_bpc_delta) cfg.max_merge_bpc_delta = o->max_merge_bpc_delta;
+    if (o->has_bn2_max)             cfg.bn2_max = o->bn2_max;
+    if (o->has_max_sniff_regress_pp) cfg.max_sniff_regress_pp = o->max_sniff_regress_pp;
+
+    WuBuWizardDistillReport rep;
+    memset(&rep, 0, sizeof(rep));
+    int rc = wubu_wizard_distill_run(&cfg, &rep);
+    if (cfg.report_path && cfg.report_path[0]) {
+        if (wubu_wizard_distill_write_report(&cfg, &rep, cfg.report_path) != 0) {
+            fprintf(stderr, "ERROR: failed to write wizard report %s\n", cfg.report_path);
+        }
+    }
+    printf("[WuBu WIZARD-DISTILL] student_init=%s donors=%zu steps=%zu "
+           "base_bpc=%.4f merge_bpc=%.4f student_bpc=%.4f teacher_bpc=%.4f "
+           "bpc_gain=%.4f bpc_gap=%.4f agreement=%.4f cont_acc=%.4f max_bn2=%.4f "
+           "rollback=%d saved=%s ok=%d\n",
+           cfg.student_init_path ? cfg.student_init_path : "none",
+           cfg.n_donors, rep.steps_run,
+           rep.base_bpc, rep.merge_bpc, rep.student_bpc, rep.teacher_bpc,
+           rep.bpc_gain, rep.bpc_gap, rep.teacher_agreement, rep.cont_accuracy,
+           rep.max_bn2, rep.rollback_triggered ? 1 : 0,
+           (cfg.save_path && cfg.save_path[0]) ? cfg.save_path : "none",
+           rc == 0 ? 1 : 0);
+    fflush(stdout);
+    return rc == 0 ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
     const char *train_path   = NULL;
@@ -2927,6 +3346,20 @@ int main(int argc, char **argv)
     float    w5_lm_out_scale  = 1.0f;
     float    w5_curv_grad_cap = 0.0f;
     float    w5_curv_prior    = 0.0f;
+
+    /* Live wiring switches: fastpath parity, KV recall, wizard distillation. */
+    bool     has_fastpath_cli = false;
+    uint32_t fastpath_cli     = 0u;
+    bool     fastpath_parity  = false;
+    double   fastpath_parity_tol = 1e-6;
+
+    bool     kv_recall        = false;
+    WuBuCliKvRecall kv_opts;
+    memset(&kv_opts, 0, sizeof(kv_opts));
+
+    bool     wizard_distill   = false;
+    WuBuCliWizardDistill wiz_opts;
+    memset(&wiz_opts, 0, sizeof(wiz_opts));
 
     int    has_attn_window     = 0;
     int    has_attn_c_init     = 0;
@@ -3792,6 +4225,140 @@ int main(int argc, char **argv)
             int v = atoi(argv[++i]);
             if (v > 0) kv_fs_topk = (uint32_t)v;
         }
+        else if (strcmp(argv[i], "--fastpath") == 0) {
+            has_fastpath_cli = true;
+            fastpath_cli = 1u;
+        }
+        else if (strcmp(argv[i], "--no-fastpath") == 0) {
+            has_fastpath_cli = true;
+            fastpath_cli = 0u;
+        }
+        else if (strcmp(argv[i], "--fastpath-parity") == 0) {
+            fastpath_parity = true;
+        }
+        else if (strcmp(argv[i], "--fastpath-parity-tol") == 0 && i + 1 < argc) {
+            fastpath_parity_tol = atof(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--kv-recall") == 0) {
+            kv_recall = true;
+        }
+        else if (strcmp(argv[i], "--kv-recall-dir") == 0 && i + 1 < argc) {
+            kv_opts.dir = argv[++i];
+        }
+        else if (strcmp(argv[i], "--kv-recall-json") == 0 && i + 1 < argc) {
+            kv_opts.json_path = argv[++i];
+        }
+        else if (strcmp(argv[i], "--kv-recall-tokens") == 0 && i + 1 < argc) {
+            long v = strtol(argv[++i], NULL, 10);
+            if (v > 0 && v <= (long)WUBU_KVFS_PAGER_MAX_CTX) {
+                kv_opts.has_tokens = 1; kv_opts.tokens = (uint32_t)v;
+            }
+        }
+        else if (strcmp(argv[i], "--kv-recall-bytes") == 0 && i + 1 < argc) {
+            long v = strtol(argv[++i], NULL, 10);
+            if (v > 0 && (unsigned long)v <= (unsigned long)UINT32_MAX) {
+                kv_opts.has_bytes = 1; kv_opts.bytes = (uint32_t)v;
+            }
+        }
+        else if (strcmp(argv[i], "--kv-recall-needles") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v > 0) { kv_opts.has_needles = 1; kv_opts.needles = (uint32_t)v; }
+        }
+        else if (strcmp(argv[i], "--kv-recall-topk") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v > 0) { kv_opts.has_topk = 1; kv_opts.topk = (uint32_t)v; }
+        }
+        else if (strcmp(argv[i], "--kv-recall-page-tokens") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v > 0) { kv_opts.has_page_tokens = 1; kv_opts.page_tokens = (uint32_t)v; }
+        }
+        else if (strcmp(argv[i], "--kv-recall-window") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v > 0) { kv_opts.has_window = 1; kv_opts.window_tokens = (uint32_t)v; }
+        }
+        else if (strcmp(argv[i], "--kv-recall-heads") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v > 0) { kv_opts.has_heads = 1; kv_opts.heads = (uint32_t)v; }
+        }
+        else if (strcmp(argv[i], "--kv-recall-retrieval-heads") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v > 0) { kv_opts.has_retr_heads = 1; kv_opts.retr_heads = (uint32_t)v; }
+        }
+        else if (strcmp(argv[i], "--kv-recall-depth-buckets") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v > 0) { kv_opts.has_depth_buckets = 1; kv_opts.depth_buckets = (uint32_t)v; }
+        }
+        else if (strcmp(argv[i], "--kv-recall-resident-needles") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v >= 0) { kv_opts.has_resident = 1; kv_opts.resident_needles = (uint32_t)v; }
+        }
+        else if (strcmp(argv[i], "--kv-recall-needle-span") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v > 0) { kv_opts.has_needle_span = 1; kv_opts.needle_span = (uint32_t)v; }
+        }
+        else if (strcmp(argv[i], "--kv-recall-score-floor") == 0 && i + 1 < argc) {
+            kv_opts.has_score_floor = 1; kv_opts.score_floor = atof(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--kv-recall-seed") == 0 && i + 1 < argc) {
+            kv_opts.has_seed = 1; kv_opts.seed = (uint64_t)strtoull(argv[++i], NULL, 10);
+        }
+        else if (strcmp(argv[i], "--wizard-distill") == 0) {
+            wizard_distill = true;
+        }
+        else if (strcmp(argv[i], "--wizard-donor") == 0 && i + 1 < argc) {
+            if (wiz_opts.n_donors < 8u) wiz_opts.donors[wiz_opts.n_donors++] = argv[++i];
+        }
+        else if (strcmp(argv[i], "--wizard-report") == 0 && i + 1 < argc) {
+            wiz_opts.report_path = argv[++i];
+        }
+        else if (strcmp(argv[i], "--wizard-export-dir") == 0 && i + 1 < argc) {
+            wiz_opts.export_dir = argv[++i];
+        }
+        else if (strcmp(argv[i], "--wizard-export-donors") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v > 0) wiz_opts.export_donors = (uint32_t)v;
+        }
+        else if (strcmp(argv[i], "--wizard-steps") == 0 && i + 1 < argc) {
+            long v = strtol(argv[++i], NULL, 10);
+            if (v > 0) { wiz_opts.has_steps = 1; wiz_opts.steps = (size_t)v; }
+        }
+        else if (strcmp(argv[i], "--wizard-teacher-steps") == 0 && i + 1 < argc) {
+            long v = strtol(argv[++i], NULL, 10);
+            if (v >= 0) { wiz_opts.has_teacher_steps = 1; wiz_opts.teacher_steps = (size_t)v; }
+        }
+        else if (strcmp(argv[i], "--wizard-eval-tokens") == 0 && i + 1 < argc) {
+            long v = strtol(argv[++i], NULL, 10);
+            if (v > 0) { wiz_opts.has_eval_tokens = 1; wiz_opts.eval_tokens = (size_t)v; }
+        }
+        else if (strcmp(argv[i], "--wizard-probe-count") == 0 && i + 1 < argc) {
+            long v = strtol(argv[++i], NULL, 10);
+            if (v > 0) { wiz_opts.has_probe_count = 1; wiz_opts.probe_count = (size_t)v; }
+        }
+        else if (strcmp(argv[i], "--wizard-sniff-items") == 0 && i + 1 < argc) {
+            long v = strtol(argv[++i], NULL, 10);
+            if (v > 0) { wiz_opts.has_sniff_items = 1; wiz_opts.sniff_items = (size_t)v; }
+        }
+        else if (strcmp(argv[i], "--wizard-min-bpc-gain") == 0 && i + 1 < argc) {
+            wiz_opts.has_min_bpc_gain = 1; wiz_opts.min_bpc_gain = atof(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--wizard-max-bpc-gap") == 0 && i + 1 < argc) {
+            wiz_opts.has_max_bpc_gap = 1; wiz_opts.max_bpc_gap = atof(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--wizard-min-teacher-agreement") == 0 && i + 1 < argc) {
+            wiz_opts.has_min_teacher_agreement = 1; wiz_opts.min_teacher_agreement = atof(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--wizard-min-cont-accuracy") == 0 && i + 1 < argc) {
+            wiz_opts.has_min_cont_accuracy = 1; wiz_opts.min_cont_accuracy = atof(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--wizard-max-merge-bpc-delta") == 0 && i + 1 < argc) {
+            wiz_opts.has_max_merge_bpc_delta = 1; wiz_opts.max_merge_bpc_delta = atof(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--wizard-bn2-max") == 0 && i + 1 < argc) {
+            wiz_opts.has_bn2_max = 1; wiz_opts.bn2_max = atof(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--wizard-max-sniff-regress-pp") == 0 && i + 1 < argc) {
+            wiz_opts.has_max_sniff_regress_pp = 1; wiz_opts.max_sniff_regress_pp = atof(argv[++i]);
+        }
         else if (strcmp(argv[i], "--quantize-bitball") == 0 && i + 2 < argc) {
             quantize_bitball_in  = argv[++i];
             quantize_bitball_out = argv[++i];
@@ -4037,6 +4604,47 @@ int main(int argc, char **argv)
     if (scale_min_d_ff > 0) scale_cfg.min_d_ff = (uint32_t)scale_min_d_ff;
     if (scale_cfg.check_every == 0u) scale_cfg.check_every = 50u;
 
+    if (fastpath_parity && !eval_path && !load_path) {
+        fprintf(stderr, "ERROR: --fastpath-parity requires --eval <ckpt.wubu> or --load <ckpt.wubu>\n");
+        return 2;
+    }
+    if (!isfinite(fastpath_parity_tol) || fastpath_parity_tol <= 0.0) {
+        fprintf(stderr, "ERROR: --fastpath-parity-tol must be finite and > 0\n");
+        return 2;
+    }
+
+    if (wizard_distill) {
+        WuBuCliWizardDistill wo = wiz_opts;
+        wo.load_path = load_path ? load_path : resume_path;
+        wo.train_path = train_path;
+        wo.val_path = val_path;
+        wo.save_path = save_explicit ? save_path : NULL;
+        wo.has_d_model = (d_model_cli > 0);
+        wo.d_model = (d_model_cli > 0) ? (uint32_t)d_model_cli : 0u;
+        wo.has_n_layers = (n_layers_cli > 0);
+        wo.n_layers = (n_layers_cli > 0) ? (uint32_t)n_layers_cli : 0u;
+        wo.has_n_heads = (n_heads_cli > 0);
+        wo.n_heads = (n_heads_cli > 0) ? (uint32_t)n_heads_cli : 0u;
+        wo.has_d_ff = has_ff;
+        wo.d_ff = (uint32_t)ff_width;
+        wo.has_ctx_len = (ctx_len_cli > 0);
+        wo.ctx_len = (ctx_len_cli > 0) ? (uint32_t)ctx_len_cli : 0u;
+        return wubu_cli_wizard_distill_run(&wo, seed);
+    }
+
+    if (kv_recall && !train_path && !stream_stdin && !eval_path && !eval_lp_path &&
+        !load_path && eval_needle_len == 0u && !rlvr_grpo && !kv_fs_dir &&
+        !quantize_bitball_in && !eval_bitball_path && !absorb_mother_seed_path &&
+        !zephyr_selftest && !plato_key_selftest && !omni_wav_path && !omni_rgb_path) {
+        WuBuConfig kg = wubu_preset(scale);
+        if (d_model_cli > 0)  kg.d_model  = (uint32_t)d_model_cli;
+        if (n_layers_cli > 0) kg.n_layers = (uint32_t)n_layers_cli;
+        if (n_heads_cli > 0)  kg.n_heads  = (uint32_t)n_heads_cli;
+        if (has_ff)           kg.d_ff     = (uint32_t)ff_width;
+        if (ctx_len_cli > 0)  kg.ctx_len  = (uint32_t)ctx_len_cli;
+        return wubu_cli_kv_recall_run(&kg, &kv_opts);
+    }
+
     if (train_path || stream_stdin) {
         /* W2500-2433: Validate CLI bounds for steps, batch, and workers */
         if (steps < 1) {
@@ -4128,6 +4736,7 @@ int main(int argc, char **argv)
                 }
             }
             apply_pretrain_overrides(&m.cfg, &pretrain_ov);
+            if (has_fastpath_cli) m.cfg.fastpath = fastpath_cli;
             if (mup_base_width) m.cfg.mup_base_width = mup_base_width;
             printf("[WuBu] Resumed %s at step=%llu tokens=%llu best_bpc=%.4f\n",
                    resume_path, (unsigned long long)m.step, (unsigned long long)m.tokens_seen, m.best_val_bpc);
@@ -4221,6 +4830,7 @@ int main(int argc, char **argv)
             apply_wave3_overrides(&cfg, &w3);
             apply_pretrain_overrides(&cfg, &pretrain_ov);
             apply_attn_overrides(&cfg, &ao);
+            if (has_fastpath_cli) cfg.fastpath = fastpath_cli;
             if (wubu_init(&m, &cfg, seed) != 0) {
                 fprintf(stderr, "ERROR: model init failed\n");
                 free(val_buf);
@@ -4787,6 +5397,7 @@ int main(int argc, char **argv)
         if (d_model_cli > 0)  cfg.d_model  = (uint32_t)d_model_cli;
         if (n_layers_cli > 0) cfg.n_layers = (uint32_t)n_layers_cli;
         if (n_heads_cli > 0)  cfg.n_heads  = (uint32_t)n_heads_cli;
+        if (has_fastpath_cli) cfg.fastpath = fastpath_cli;
         if (cfg.n_heads == 0u || (cfg.d_model % cfg.n_heads) != 0u) {
             fprintf(stderr, "ERROR: d_model (%u) must be divisible by n_heads (%u)\n",
                     cfg.d_model, cfg.n_heads);
@@ -4798,6 +5409,7 @@ int main(int argc, char **argv)
                 fprintf(stderr, "ERROR: failed to load %s\n", load_path);
                 return 1;
             }
+            if (has_fastpath_cli) m.cfg.fastpath = fastpath_cli;
         } else if (wubu_init(&m, &cfg, seed) != 0) {
             fprintf(stderr, "ERROR: model init failed for --absorb-mother-seed\n");
             return 1;
@@ -4892,6 +5504,7 @@ int main(int argc, char **argv)
     if (rlvr_grpo && !train_path && !stream_stdin && !eval_path && !load_path) {
         WuBuModel m;
         WuBuConfig cfg = wubu_preset(scale);
+        if (has_fastpath_cli) cfg.fastpath = fastpath_cli;
         if (wubu_init(&m, &cfg, seed) != 0) {
             fprintf(stderr, "ERROR: model init failed for --rlvr-grpo\n");
             return 1;
@@ -4927,6 +5540,7 @@ int main(int argc, char **argv)
     if (eval_needle_len > 0u && !train_path && !eval_path && !load_path) {
         WuBuConfig ncfg = wubu_preset(scale);
         if (max_ctx_cli > 0u) ncfg.max_ctx = max_ctx_cli;
+        if (has_fastpath_cli) ncfg.fastpath = fastpath_cli;
         WuBuModel nm;
         if (wubu_init(&nm, &ncfg, seed) != 0) {
             fprintf(stderr, "ERROR: failed to initialize model for --eval-needle-len\n");
@@ -5004,6 +5618,7 @@ int main(int argc, char **argv)
         if (loops > 0) m.cfg.n_loops = (uint32_t)loops;
         if (has_loop_alpha) m.cfg.loop_alpha = (float)loop_alpha;
         if (has_contrastive) m.cfg.contrastive_gamma = (float)contrastive_gamma;
+        if (has_fastpath_cli) m.cfg.fastpath = fastpath_cli;
         (void)stdin_jsonl;
         int rc = run_eval_logprobs_stdin(&m);
         wubu_free(&m);
@@ -5045,6 +5660,7 @@ int main(int argc, char **argv)
         if (has_c_min_base) m.cfg.c_min_base = (float)c_min_base;
         if (has_c_min_ratio) m.cfg.c_min_ratio = (float)c_min_ratio;
         apply_pretrain_overrides(&m.cfg, &pretrain_ov);
+        if (has_fastpath_cli) m.cfg.fastpath = fastpath_cli;
         printf("[WuBu Eval] %s | mode=%s | params=%zu (%uL, d=%u, H=%u, ff=%u, ctx=%u) | step=%llu tokens=%llu\n",
                eval_path, m.cfg.euclidean_mode ? "EUCLID" : "POINCARE",
                m.n_params, m.cfg.n_layers, m.cfg.d_model, m.cfg.n_heads,
@@ -5060,6 +5676,21 @@ int main(int argc, char **argv)
             if (dR > 32u) dR = 32u;
             printf("  DeltaNet-2 associative memory: rank R=%u/head (DR=%u) | beta_init=%.3f\n",
                    dR, dR * m.cfg.n_heads, (double)m.cfg.delta_beta_init);
+        }
+        if (fastpath_parity) {
+            const char *p_text = (val_path && val_path[0]) ? val_path : train_path;
+            if (!p_text || !p_text[0]) {
+                fprintf(stderr, "ERROR: --fastpath-parity requires --val or --train text\n");
+                wubu_free(&m);
+                return 2;
+            }
+            int prc = wubu_cli_fastpath_parity(&m, p_text, eval_stride,
+                                               (uint32_t)(loops > 0 ? loops : 0),
+                                               fastpath_parity_tol);
+            if (prc != 0) {
+                wubu_free(&m);
+                return 2;
+            }
         }
 
         double overall_bpc = m.best_val_bpc, overall_ppl = 0.0;
@@ -5139,6 +5770,13 @@ int main(int argc, char **argv)
                 return 2;
             }
         }
+        if (kv_recall) {
+            int krc = wubu_cli_kv_recall_run(&m.cfg, &kv_opts);
+            if (krc != 0) {
+                wubu_free(&m);
+                return 1;
+            }
+        }
         wubu_free(&m);
         return 0;
     }
@@ -5178,6 +5816,29 @@ int main(int argc, char **argv)
         if (has_c_min_base) m.cfg.c_min_base = (float)c_min_base;
         if (has_c_min_ratio) m.cfg.c_min_ratio = (float)c_min_ratio;
         apply_pretrain_overrides(&m.cfg, &pretrain_ov);
+        if (has_fastpath_cli) m.cfg.fastpath = fastpath_cli;
+        if (fastpath_parity) {
+            const char *p_text = (val_path && val_path[0]) ? val_path : train_path;
+            if (!p_text || !p_text[0]) {
+                fprintf(stderr, "ERROR: --fastpath-parity requires --val or --train text\n");
+                wubu_free(&m);
+                return 2;
+            }
+            int prc = wubu_cli_fastpath_parity(&m, p_text, eval_stride,
+                                               (uint32_t)(loops > 0 ? loops : 0),
+                                               fastpath_parity_tol);
+            if (prc != 0) {
+                wubu_free(&m);
+                return 2;
+            }
+        }
+        if (kv_recall) {
+            int krc = wubu_cli_kv_recall_run(&m.cfg, &kv_opts);
+            if (krc != 0) {
+                wubu_free(&m);
+                return 1;
+            }
+        }
         if (rlvr_grpo) {
             WuBuRlvrCfg rc_cfg;
             wubu_rlvr_default_cfg(&rc_cfg);

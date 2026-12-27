@@ -114,7 +114,13 @@ variables and the `gate_aj_*` regression configuration keys.
 - Gate AJ runs on CPU with deterministic synthetic corpus and teacher-shard
   fixtures; the reported BPC, agreement, and sniff metrics do not come from a
   trained production checkpoint or real teacher downloads.
-- The module is compiled into the library and exercised by
-  `test_wizard_distill`, but `wubu_wizard_distill` is not yet wired into
-  `wubu_main.c` or the live `wubu_fast` training loop.
+- The module is compiled into the library, exercised by `test_wizard_distill`,
+  and wired into `wubu_fast` via `--wizard-distill`. That switch can
+  warm-start the student from `--load <ckpt.wubu>`, read real `--train` /
+  `--val` corpus files, use `--wizard-donor` shards or export teacher shards
+  with `--wizard-export-donors`, write a JSON report, and apply the same hard
+  numeric gates (see [`docs/LIVE_CLI_WIRING.md`](LIVE_CLI_WIRING.md)).
+- Warm-start smoke runs on tiny checkpoints show the gates failing loudly when
+  the teacher is under-trained; the reported CLI metrics are still from small
+  models and short corpora, not production training.
 - Gate AJ has not yet received an independent red-team audit.
