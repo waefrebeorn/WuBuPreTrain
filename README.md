@@ -45,7 +45,7 @@ Zero third-party dependencies. Strictly portable `-std=c11 -O2 -Wall -Wextra -We
 
 ---
 
-## Current Subsystem & Regression Status (`merge/phase7-l2`)
+## Current Subsystem & Regression Status (`merge/integ-p7p8`)
 
 The strict regression harness (`STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh`) currently runs **40 passing gates** covering timeless naming, zero hardcoded manifold constants, zero-download Parquet streaming, secret scanning, ASan/UBSan cleanliness, SIMD kernel scaling, Devil's Advocacy Board (`Gate S` / `Gate V`), and recent subsystem modules:
 
@@ -60,6 +60,7 @@ The strict regression harness (`STRICT_TIMELESS=1 ./scripts/wubu_regression_eval
 - **`wubuos` Verifiable Tool-Use RL & Checklist Rewards (`Gate AI`)** — [`docs/WUBUOS_TOOL_RL.md`](docs/WUBUOS_TOOL_RL.md): deterministic multi-turn tool-use RL environment, CM2 checklist rewards, exact symbolic verification, and crash-safe trajectory journal (`src/wubu_os_tool_rl.c`, `test_wubu_os_tool_rl`).
 - **Verifiable Skill-Generalization Curriculum (`Gate AF`)** — [`docs/SKILL_CURRICULUM.md`](docs/SKILL_CURRICULUM.md): deterministic D10 sycophancy/selective-trust, D11 procedural anti-memorization, and D12 meta-linguistic curricula driving `wubu_fast` train/eval-logprobs with symbolic reward verification (`scripts/wubu_skill_curriculum.py`, `scripts/wubu_skill_curriculum_gate.py`).
 - **NeMo Riemannian Muon / Automodel Sharding & Run Manifest (`Gate AM`)** — [`docs/NEMO_RIEMANN_OPT.md`](docs/NEMO_RIEMANN_OPT.md): configurable Riemannian Muon with Newton-Schulz polar orthogonalization, deterministic shell sharding, Run manifests, and `.wubu` optimizer warm-start, wired into `wubu_fast` via `--nemo-opt` (`src/wubu_nemo_opt.c`, `include/wubu_nemo_opt.h`).
+- **NeMo Hyperbolic Speech & Full-Duplex Voice-Agent Ball (`Gate AQ`)** — [`docs/NEMO_HYPERBOLIC_SPEECH.md`](docs/NEMO_HYPERBOLIC_SPEECH.md): streaming hyperbolic log-mel acoustic front-end + Poincaré DCT speech codec, causal VAD and barge-in state machine, and acoustic-token-to-`wubuos` tool turns (`src/wubu_nemo_speech.c`, `include/wubu_nemo_speech.h`, `test_nemo_speech`).
 - **Mother Seed, Scaling, and Standards** — [`docs/DORY2_MOTHER_SEED.md`](docs/DORY2_MOTHER_SEED.md) (NVIDIA Dory2.0 4B CPU shard distillation), [`docs/PHYSICS_BOUNDED_SCALING.md`](docs/PHYSICS_BOUNDED_SCALING.md) (bidirectional live atomic growth & shrinking), [`docs/QWEN_AND_FRONTIER_STANDARDS.md`](docs/QWEN_AND_FRONTIER_STANDARDS.md), [`docs/WUBU_GPU_FULL_SEND.md`](docs/WUBU_GPU_FULL_SEND.md).
 - **Phase 7 Kevin Bacon + Lily Pad Roadmap** — [`research/PHASE7_KEVIN_BACON_LILY_PAD.md`](research/PHASE7_KEVIN_BACON_LILY_PAD.md): 5 active/queued lanes (`AF` skill curriculum, `AG` paged-KV evicted-needle recall, `AH` fastpath kernel fusion, `AI` `wubuos` tool RL, `AJ` wizard teacher distillation).
 - **Phase 8 NVIDIA-NeMo → `~ WuBu ~` Non-Euclidean C11 SLERM Wave** — [`docs/NEMO_WUBU_SLERM_BLUEPRINT.md`](docs/NEMO_WUBU_SLERM_BLUEPRINT.md): ground-up C11 non-Euclidean reimplementation of all 29 active NVIDIA-NeMo blueprints across 5 lanes (`AM` Riemannian Muon/SOAP + Automodel, `AN` Hyperbolic ProRL Gym + Auto-Experimenter, `AO` Hyperbolic Curator/DataDesigner/PGM-SDG/Anonymizer/UserSim, `AP` Geodesic Guardrails/Switchyard/Lens/Evaluator, `AQ` Hyperbolic Speech & Full-Duplex Voice-Agent Ball).
@@ -77,6 +78,7 @@ We do not paper over weak or unwired gates. Independent red-team audits ([`resea
 - **Gate AI (`wubu_os_tool_rl.c`)** is compiled into the library and tested by `test_wubu_os_tool_rl`, but is not yet wired into `wubu_main.c` or `wubuos`; the 98.0% held-out score comes from an internal planner policy on seeded synthetic tool tasks (held-out changes the task seed domain), not a live `wubu_fast` checkpoint; `wubu_os_tool_rl_live_grpo_integration` initializes a fresh tiny model (`d_model=32`, 1 layer) and defaults to 1 step; and Gate AI has not yet received an independent red-team audit.
 - **Gate AM (`wubu_nemo_opt.c`)** is wired into `src/wubu_main.c` via `--nemo-opt` in `wubu_fast`, but its head-to-head BPC evidence comes from a tiny 1-layer model over repository Markdown, an AdamW baseline beats Riemannian Muon at 24 steps, and Gate AM has not yet received an independent red-team audit.
 - **Gate AF (`scripts/wubu_skill_curriculum.py`)** is a standalone Python curriculum harness/gate that drives `wubu_fast` `--train` / `--eval-logprobs`; it is not yet wired into live `wubu_fast` training, and has not yet received an independent red-team audit.
+- **Gate AQ (`wubu_nemo_speech.c`)** is compiled into the library and tested by `test_nemo_speech`, but is not yet wired into `wubu_main.c` / `wubu_fast` — its SNR and RTF numbers come from seeded synthetic signals on CPU, voice turns are not yet wired into live chat, and Gate AQ has not yet received an independent red-team audit.
 
 ---
 
@@ -103,7 +105,7 @@ Full methodology and tables in [`BENCHMARKS.md`](BENCHMARKS.md).
   - Held-out multi-turn success **`98.0%`** vs `5.0%` uniform control (**+93.0 pp**) after 300 GRPO steps on 40 held-out tasks; checklist AUC **`1.000`**, Brier **`0.003`**
   - `unsafe_accepted = 0` (24/24 probes rejected), `malformed = 0`, `journal_mismatches = 0`, `determinism_diffs = 0`, `max_bn2 = 0.002` (2,880 episodes)
   - Caveats: internal planner policy on seeded synthetic tasks (not a live `wubu_fast` checkpoint); not wired into `wubu_main.c`/`wubuos` yet.
-- **Verification**: Strict portable C11 (`-std=c11 -O2 -Wall -Wextra -Werror`) + ASan/UBSan (`make san`: 0 leaks, 0 UB) + **40/40** regression gates in `STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh`.
+- **Hyperbolic Speech & Voice-Agent (`Gate AQ`, CPU-only, synthetic signals, not yet red-team audited)**: streaming Poincaré speech codec reconstruction SNR **281.1 dB**, FD gradient error **`2.36e-9`**, interior closure **`max_bn2 = 0.7993 < 0.85`**, real-time factor **`0.021`** over 128 seeded synthetic frames; causal VAD trigger + barge-in at **2 frames** latency; acoustic-token → `wubuos` tool turn accepted (1/1), planted low-SNR/NaN/stall fixtures rejected.
 
 ---
 
@@ -128,6 +130,7 @@ Full methodology and tables in [`BENCHMARKS.md`](BENCHMARKS.md).
 | [`docs/KV_RECALL.md`](docs/KV_RECALL.md) | Two-regime long-context paged-KV evicted recall, two-regime attention composition, and Gate AG |
 | [`docs/SKILL_CURRICULUM.md`](docs/SKILL_CURRICULUM.md) | Verifiable D10/D11/D12 skill-generalization curriculum harness and Gate AF |
 | [`docs/NEMO_RIEMANN_OPT.md`](docs/NEMO_RIEMANN_OPT.md) | NeMo Riemannian Muon / Newton-Schulz optimizer, Automodel sharding, run manifest, `.wubu` warm-start, and Gate AM |
+| [`docs/NEMO_HYPERBOLIC_SPEECH.md`](docs/NEMO_HYPERBOLIC_SPEECH.md) | NeMo hyperbolic speech/voice-agent ball: Poincaré acoustic codec, causal VAD + barge-in, `wubuos` tool turns, and Gate AQ |
 | [`research/REDTEAM_PHASE6.md`](research/REDTEAM_PHASE6.md) | Independent Phase 6 audit of Gates AA/AB/AC and remaining caveats |
 | [`docs/DORY2_MOTHER_SEED.md`](docs/DORY2_MOTHER_SEED.md) | NVIDIA Dory2.0 4B mother seed distillation in pure C11 CPU shards |
 | [`docs/PHYSICS_BOUNDED_SCALING.md`](docs/PHYSICS_BOUNDED_SCALING.md) | Bidirectional live atomic growth and shrinking |
