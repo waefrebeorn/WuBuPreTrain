@@ -130,6 +130,7 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_hive_mesh.c \
         src/wubu_os.c \
         src/wubu_os_agent.c \
+        src/wubu_os_fs_journal.c \
         src/wubu_os_tool_rl.c \
         src/wubu_os_shell.c \
         src/wubu_gpu_backend.c \
@@ -157,7 +158,7 @@ TEST_SUITES := aether_sync anti_larp ball_moe ball_ssm ball_ttc bitball byte_pat
                fastgemm flex_infer flex_train hive_mesh hyper_rl kernels kv_recall kvfs_pager live_rl math_plato_distill mla_canvas \
                mother_seed_live mtp_spec nemo_data nemo_guard_eval nemo_gym nemo_opt nemo_speech omni_bridge omni_reason omni_systems omni_unify omni_world physics_scale physics_bidir_live \
                plato_absorb riemann_opt rlvr_kvfs_tool standards_gate wizard_distill wizard_train wubu_gpu_backend \
-               wubu_os wubu_os_agent wubu_os_tool_rl wubu_os_shell wubu_pretrain fastpath plumber_e2e
+               wubu_os wubu_os_agent wubu_os_fs_journal wubu_os_tool_rl wubu_os_shell wubu_pretrain fastpath plumber_e2e
 TEST_BINS        := $(addprefix test_,$(TEST_SUITES))
 TEST_SAN_BINS    := $(addsuffix _san,$(TEST_BINS))
 TEST_UBSAN_BINS  := $(addsuffix _ubsan,$(TEST_BINS))
@@ -200,7 +201,7 @@ SERIAL_BATCH   := $(filter $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(T
         gate-fuzz gate-artifacts artifact-budget bench-scale scaling-gate make-parallel-runner \
         eval-live-standards eval-kernel-scaling eval-hyper-rl eval-live-rl eval-kv-recall eval-longctx-live eval-fastgemm eval-fastpath \
         eval-wubuos-agent eval-aether-sync eval-wubuos-tool-rl eval-teacher-pool eval-anti-larp eval-dory-live \
-        eval-wubuos-shell
+        eval-wubuos-shell eval-wubuos-fs-journal
 
 all: wubu_pretrain wubu wubuos wubu_wizard_train $(CORE_TEST_BINS)
 	@set -e; for f in wubu_pretrain wubu wubuos wubu_wizard_train $(CORE_TEST_BINS); do \
@@ -456,6 +457,15 @@ eval-wubuos-shell: test_wubu_os_shell
 	  --min-contract-cases $(WUBU_OS_SHELL_MIN_CONTRACT_CASES) \
 	  --min-escape-attempts $(WUBU_OS_SHELL_MIN_ESCAPE_ATTEMPTS) \
 	  --json-out $(WUBU_GATE_DIR)/wubuos_shell_gate.json
+
+# Agent-native filesystem journal: staging, snapshot/undo, crash-atomic commit,
+# fail-closed permission gate, and secret redaction (live wubuos CLI path).
+eval-wubuos-fs-journal: test_wubu_os_fs_journal wubuos_fast
+	@mkdir -p $(WUBU_GATE_DIR)
+	python3 scripts/wubu_os_fs_journal_gate.py \
+	  --binary ./test_wubu_os_fs_journal \
+	  --cli ./wubuos_fast \
+	  --json-out $(WUBU_GATE_DIR)/wubuos_fs_journal_gate.json
 
 # Gate AR: multi-key teacher/embedding RLHF pool (offline deterministic tests).
 WUBU_TEACHER_POOL_OUT_JSON    ?= $(WUBU_GATE_DIR)/teacher_pool_result.json
