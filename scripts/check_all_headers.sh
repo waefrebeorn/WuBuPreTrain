@@ -85,6 +85,7 @@ MANIFEST = {
         "wubu_kvfs.h",
         "wubu_kvfs_pager.h",
         "wubu_model.h",
+        "wubu_nemo_opt.h",
         "wubu_omni.h",
         "wubu_omni_reason.h",
         "wubu_omni_systems.h",
@@ -107,7 +108,7 @@ MANIFEST = {
         "wubu_wizard_train.h",
     ],
     "regression_gates": [
-        "A1", "A2", "AA", "AB", "AC", "AD", "AE", "AH", "AI", "B", "C", "D", "D16", "E", "F1", "F2", "G", "H", "I", "J", "K",
+        "A1", "A2", "AA", "AB", "AC", "AD", "AE", "AH", "AI", "AM", "B", "C", "D", "D16", "E", "F1", "F2", "G", "H", "I", "J", "K",
         "L", "M", "N", "N0", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z",
     ],
     "safety_gates": [

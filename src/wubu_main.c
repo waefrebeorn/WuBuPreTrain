@@ -12,6 +12,7 @@
 #include "wubu_curriculum.h"
 #include "wubu_elastic_loop.h"
 #include "wubu_riemann_opt.h"
+#include "wubu_nemo_opt.h"
 #include "wubu_gpu_backend.h"
 /* The live CLI binary links the tested core module translation units directly so
  * --ttc-budget and --curriculum execute the exact same implementations that the
@@ -2452,6 +2453,9 @@ static void print_usage(const char *prog)
            "             [--scale-eff-rank-low F] [--scale-bn2-thresh F] [--scale-energy-floor F]\n"
            "             [--scale-max-bpc-delta F] [--ball-lora-rank R] [--ball-lora-alpha A]\n"
            "             [--elr-one-loop-frac F] [--riemann-opt] [--curriculum]\n"
+           "             [--nemo-opt] [--nemo-lr F] [--nemo-curvature C] [--nemo-target-bn2 F]\n"
+           "             [--nemo-ns-steps N] [--nemo-max-tangent F] [--nemo-margin F] [--nemo-closure F]\n"
+           "             [--nemo-no-holo] [--nemo-adam-baseline] [--nemo-manifest <run.json>]\n"
            "             [--gpu-backend auto|cpu|cuda|rocm] [--gpu-device <idx>]\n", prog);
     printf("  Stream: python3 scripts/stream_parquet.py | %s --stream-stdin [--ring-kb 256]\n"
            "             [--val <val.txt>] [--steps N] [--max-seconds S] [--resume <in.wubu>] [--save <out.wubu>]\n"
@@ -2978,6 +2982,17 @@ int main(int argc, char **argv)
     double   riem_ki = 0.05;
     double   riem_kd = 0.0;
     double   riem_chi_target = 0.0;
+    bool     nemo_opt = false;
+    double   nemo_lr = 0.0;
+    double   nemo_curvature = 0.0;
+    double   nemo_target_bn2 = 0.20;
+    int      nemo_ns_steps = 0;
+    double   nemo_max_tangent = 0.0;
+    double   nemo_margin = 0.0;
+    double   nemo_closure = 0.0;
+    bool     nemo_holo = true;
+    bool     nemo_adam_baseline = false;
+    const char *nemo_manifest_path = NULL;
     const char *infer_mode = NULL;
     const char *tool_name = "wubu";
     bool   tool_exec     = false;
@@ -3049,6 +3064,39 @@ int main(int argc, char **argv)
             elr_one_loop_frac = v;
         }
         else if (strcmp(argv[i], "--riemann-opt") == 0)                  riemann_opt  = true;
+        else if (strcmp(argv[i], "--nemo-opt") == 0)                    nemo_opt     = true;
+        else if (strcmp(argv[i], "--nemo-lr") == 0 && i + 1 < argc) {
+            nemo_lr = atof(argv[++i]);
+            if (!(nemo_lr > 0.0)) nemo_lr = 0.0;
+        }
+        else if (strcmp(argv[i], "--nemo-curvature") == 0 && i + 1 < argc) {
+            nemo_curvature = atof(argv[++i]);
+            if (!(nemo_curvature > 0.0)) nemo_curvature = 0.0;
+        }
+        else if (strcmp(argv[i], "--nemo-target-bn2") == 0 && i + 1 < argc) {
+            double v = atof(argv[++i]);
+            if (v > 0.0 && v < 1.0) nemo_target_bn2 = v;
+        }
+        else if (strcmp(argv[i], "--nemo-ns-steps") == 0 && i + 1 < argc) {
+            nemo_ns_steps = atoi(argv[++i]);
+            if (nemo_ns_steps < 1) nemo_ns_steps = 1;
+        }
+        else if (strcmp(argv[i], "--nemo-max-tangent") == 0 && i + 1 < argc) {
+            nemo_max_tangent = atof(argv[++i]);
+            if (!(nemo_max_tangent > 0.0)) nemo_max_tangent = 0.0;
+        }
+        else if (strcmp(argv[i], "--nemo-margin") == 0 && i + 1 < argc) {
+            nemo_margin = atof(argv[++i]);
+            if (nemo_margin < 0.0 || nemo_margin >= 1.0) nemo_margin = 0.0;
+        }
+        else if (strcmp(argv[i], "--nemo-closure") == 0 && i + 1 < argc) {
+            nemo_closure = atof(argv[++i]);
+            if (!(nemo_closure > 0.0) || nemo_closure >= 1.0) nemo_closure = 0.0;
+        }
+        else if (strcmp(argv[i], "--nemo-no-holo") == 0)                nemo_holo    = false;
+        else if (strcmp(argv[i], "--nemo-adam-baseline") == 0)          nemo_adam_baseline = true;
+        else if (strcmp(argv[i], "--nemo-manifest") == 0 && i + 1 < argc)
+            nemo_manifest_path = argv[++i];
         else if (strcmp(argv[i], "--curriculum") == 0)                   curriculum   = true;
         else if (strcmp(argv[i], "--ttc-budget") == 0 && i + 1 < argc) {
             long v = atol(argv[++i]);
@@ -4321,6 +4369,103 @@ int main(int argc, char **argv)
                        wubu_ball_lora_params(&ball_lora), lora_alpha);
             }
         }
+        if (nemo_opt) {
+            if (stream_stdin || !train_path) {
+                fprintf(stderr, "ERROR: --nemo-opt requires --train <corpus> (streaming unsupported)\n");
+                if (ball_lora_active) wubu_ball_lora_free(&ball_lora);
+                if (teacher_loaded) wubu_free(&teacher_model);
+                wubu_free(&m);
+                free(val_buf);
+                return 1;
+            }
+            size_t ntrain_len = 0;
+            uint8_t *ntrain_buf = read_entire_file(train_path, &ntrain_len);
+            if (!ntrain_buf) {
+                fprintf(stderr, "ERROR: cannot read %s\n", train_path);
+                if (ball_lora_active) wubu_ball_lora_free(&ball_lora);
+                if (teacher_loaded) wubu_free(&teacher_model);
+                wubu_free(&m);
+                free(val_buf);
+                return 1;
+            }
+            WuBuNemoTrainCfg ncfg;
+            wubu_nemo_train_cfg_default(&ncfg);
+            ncfg.steps = steps;
+            ncfg.batch_size = (batch_size > 0) ? batch_size : ncfg.batch_size;
+            ncfg.eval_batches = 4;
+            ncfg.seed = seed;
+            ncfg.lr_max = (nemo_lr > 0.0) ? nemo_lr : (tc.lr_max * 10.0);
+            ncfg.lr_min = ncfg.lr_max * 0.1;
+            ncfg.weight_decay = tc.weight_decay;
+            ncfg.grad_clip = tc.grad_clip;
+            ncfg.adam_beta1 = 0.9;
+            ncfg.adam_beta2 = 0.95;
+            ncfg.adam_eps = 1e-8;
+            ncfg.curvature = (nemo_curvature > 0.0)
+                ? nemo_curvature
+                : wubu_nemo_derive_curvature(&m, nemo_target_bn2);
+            if (!(ncfg.curvature > 0.0)) ncfg.curvature = 0.02;
+            ncfg.mode = nemo_adam_baseline ? WUBU_NEMO_MODE_ADAM : WUBU_NEMO_MODE_RIEMANN_MUON;
+            wubu_nemo_muon_cfg_default(&ncfg.muon);
+            if (nemo_ns_steps > 0) ncfg.muon.ns_steps = nemo_ns_steps;
+            if (nemo_max_tangent > 0.0) ncfg.muon.max_tangent_norm = nemo_max_tangent;
+            if (nemo_margin > 0.0) ncfg.muon.ball_margin = nemo_margin;
+            if (nemo_closure > 0.0) ncfg.muon.ball_closure_max = nemo_closure;
+            ncfg.muon.use_holo = nemo_holo ? 1 : 0;
+            WuBuNemoTrainStats nst;
+            memset(&nst, 0, sizeof(nst));
+            int nrc = wubu_nemo_train_model(&m, ntrain_buf, ntrain_len,
+                                            val_buf, val_len, &ncfg, &nst);
+            if (nrc == 0) {
+                printf("[WuBu nemo-opt] mode=%s steps=%llu tokens=%llu "
+                       "bpc=%.4f->%.4f max_bn2=%.4f skipped=%d lr=%.3g "
+                       "curvature=%.6g ns_steps=%d\n",
+                       (ncfg.mode == WUBU_NEMO_MODE_ADAM) ? "adam" : "riemann-muon",
+                       (unsigned long long)nst.steps,
+                       (unsigned long long)nst.tokens,
+                       nst.init_bpc, nst.final_bpc, nst.max_bn2,
+                       nst.skipped_steps, ncfg.lr_max, ncfg.curvature,
+                       ncfg.muon.ns_steps);
+                WuBuNemoRunManifest rm;
+                wubu_nemo_run_manifest_clear(&rm);
+                rm.seed = seed;
+                rm.step = nst.steps;
+                rm.total_steps = nst.steps;
+                rm.tokens_seen = nst.tokens;
+                rm.model_fingerprint = wubu_config_fingerprint(&m.cfg);
+                rm.corpus_fingerprint = wubu_nemo_fnv1a64(ntrain_buf, ntrain_len);
+                rm.lr_max = ncfg.lr_max;
+                rm.lr_min = ncfg.lr_min;
+                rm.curvature = ncfg.curvature;
+                rm.batch_size = (uint32_t)ncfg.batch_size;
+                rm.n_shards = 1u;
+                const char *opt_name = (ncfg.mode == WUBU_NEMO_MODE_ADAM)
+                    ? "adam" : "riemann-muon";
+                snprintf(rm.optimizer, sizeof(rm.optimizer), "%s", opt_name);
+                snprintf(rm.scaler, sizeof(rm.scaler), "%s", "none");
+                if (nemo_manifest_path && nemo_manifest_path[0]) {
+                    if (wubu_nemo_run_manifest_write(&rm, nemo_manifest_path) != 0) {
+                        fprintf(stderr, "WARNING: failed to write nemo manifest %s\n",
+                                nemo_manifest_path);
+                    }
+                }
+                if (save_explicit) {
+                    if (wubu_save(&m, save_path, save_opt) != 0) {
+                        fprintf(stderr, "ERROR: failed to save %s\n", save_path);
+                        nrc = 1;
+                    }
+                }
+            } else {
+                fprintf(stderr, "ERROR: nemo-opt training failed (rc=%d)\n", nrc);
+            }
+            free(ntrain_buf);
+            if (ball_lora_active) wubu_ball_lora_free(&ball_lora);
+            if (teacher_loaded) wubu_free(&teacher_model);
+            wubu_free(&m);
+            free(val_buf);
+            return (nrc == 0) ? 0 : 1;
+        }
+
         if (stream_stdin) {
             rc = wubu_train_stream(&m, stdin, ring_kb * 1024u, val_buf, val_len, &tc, &st);
         } else {
