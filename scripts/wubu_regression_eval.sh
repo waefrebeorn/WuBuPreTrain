@@ -90,6 +90,11 @@ CONFIG_SPEC = {
     "scaling_gate_steps":      {"default": 2,      "type": "int",   "min": 1,     "max": 1000},
     "scaling_gate_batch":      {"default": 4,      "type": "int",   "min": 1,     "max": 512},
     "scaling_gate_workers":    {"default": 4,      "type": "int",   "min": 1,     "max": 64},
+    "gate_z_min_accept_tokens": {"default": 1.25,  "type": "float", "min": 0.0,   "max": 64.0},
+    "gate_z_prompt_count":     {"default": 64,     "type": "int",   "min": 1,     "max": 4096},
+    "gate_z_mla_kv_compress_min": {"default": 2.0, "type": "float", "min": 1.0,   "max": 1024.0},
+    "gate_z_bpc_delta_max":    {"default": 0.02,   "type": "float", "min": 0.0,   "max": 10.0},
+    "gate_z_peak_rss_ratio_max": {"default": 0.75, "type": "float", "min": 0.0,   "max": 1.0},
     "min_test_suites":         {"default": 13,     "type": "int",   "min": 1,     "max": 1000},
     "min_sniff_checks":        {"default": 18,     "type": "int",   "min": 0,     "max": 10000},
     "min_board_checks":        {"default": 5,      "type": "int",   "min": 0,     "max": 10000},
@@ -480,6 +485,11 @@ def cmd_bootstrap(argv):
         "CFG_SCALING_GATE_STEPS": values["scaling_gate_steps"],
         "CFG_SCALING_GATE_BATCH": values["scaling_gate_batch"],
         "CFG_SCALING_GATE_WORKERS": values["scaling_gate_workers"],
+        "CFG_GATE_Z_MIN_ACCEPT_TOKENS": values["gate_z_min_accept_tokens"],
+        "CFG_GATE_Z_PROMPT_COUNT": values["gate_z_prompt_count"],
+        "CFG_GATE_Z_MLA_KV_COMPRESS_MIN": values["gate_z_mla_kv_compress_min"],
+        "CFG_GATE_Z_BPC_DELTA_MAX": values["gate_z_bpc_delta_max"],
+        "CFG_GATE_Z_PEAK_RSS_RATIO_MAX": values["gate_z_peak_rss_ratio_max"],
         "CFG_MIN_TEST_SUITES": values["min_test_suites"],
         "CFG_MIN_SNIFF_CHECKS": values["min_sniff_checks"],
         "CFG_MIN_BOARD_CHECKS": values["min_board_checks"],
@@ -1015,6 +1025,9 @@ def cmd_self_test(argv):
                  "smoke_steps": 3, "smoke_batch": 2, "smoke_workers": 1,
                  "scaling_gate_min_speedup": 1.5, "scaling_gate_steps": 2,
                  "scaling_gate_batch": 2, "scaling_gate_workers": 2,
+                 "gate_z_min_accept_tokens": 1.5, "gate_z_prompt_count": 8,
+                 "gate_z_mla_kv_compress_min": 3.0, "gate_z_bpc_delta_max": 0.05,
+                 "gate_z_peak_rss_ratio_max": 0.5,
                  "min_test_suites": 2, "min_sniff_checks": 1, "min_board_checks": 1,
                  "min_docket_charges": 1, "lexicon_real_min": 0.7, "lexicon_gib_max": 0.6,
                  "lexicon_min_words": 100,
@@ -2218,6 +2231,64 @@ gate_U() {
   fi
 }
 
+gate_Z() {
+  gate_begin Z local
+  local dir="${GATE_TMP}/z"
+  local report="${dir}/mtp_spec_gate.json"
+  local log="${dir}/mtp_spec_gate.log"
+  local build_log="${dir}/build.log"
+  mkdir -p "$dir"
+  local ok=1
+  if ! (
+    flock 8
+    make -j"$NPROC" test_mtp_spec
+  ) 8>"$TEST_GATE_LOCK" >"$build_log" 2>&1; then
+    ok=0
+  elif ! python3 scripts/wubu_mtp_spec_gate.py \
+      --bin ./test_mtp_spec --fast-bin "$FAST_BIN" \
+      --min-accept-tokens "$CFG_GATE_Z_MIN_ACCEPT_TOKENS" \
+      --prompt-count "$CFG_GATE_Z_PROMPT_COUNT" \
+      --mla-kv-compress-min "$CFG_GATE_Z_MLA_KV_COMPRESS_MIN" \
+      --bpc-delta-max "$CFG_GATE_Z_BPC_DELTA_MAX" \
+      --peak-rss-ratio-max "$CFG_GATE_Z_PEAK_RSS_RATIO_MAX" \
+      --json-out "$report" >"$log" 2>&1; then
+    ok=0
+  fi
+  if [ "$ok" -eq 1 ] && [ -f "$report" ] && \
+     python3 - "$report" "$CFG_GATE_Z_MIN_ACCEPT_TOKENS" "$CFG_GATE_Z_PROMPT_COUNT" \
+       "$CFG_GATE_Z_MLA_KV_COMPRESS_MIN" "$CFG_GATE_Z_BPC_DELTA_MAX" \
+       "$CFG_GATE_Z_PEAK_RSS_RATIO_MAX" <<'PYZ'
+import json, math, sys
+d = json.load(open(sys.argv[1]))
+assert d.get("passed") is True, "gate report did not pass"
+assert d["exact_match"] >= 1.0 and d["prompts_matched"] == d["prompts"] == int(sys.argv[3])
+assert d["accepted_per_pass"] >= float(sys.argv[2])
+assert d["mla_kv_compression"] >= float(sys.argv[4])
+assert d["heldout_bpc"]["delta"] <= float(sys.argv[5])
+assert d["peak_rss"]["ratio"] <= float(sys.argv[6])
+for v in (d["exact_match"], d["accepted_per_pass"], d["mla_kv_compression"],
+          d["heldout_bpc"]["delta"], d["peak_rss"]["ratio"]):
+    assert math.isfinite(float(v))
+PYZ
+  then
+    local summary
+    summary="$(python3 - "$report" <<'PYZ2'
+import json, sys
+d = json.load(open(sys.argv[1]))
+print("accepted_per_pass=%.3f exact_match=%.4f mla_kv_compression=%.3f "
+      "bpc_delta=%+.4f peak_rss_ratio=%.3f" % (
+          d["accepted_per_pass"], d["exact_match"], d["mla_kv_compression"],
+          d["heldout_bpc"]["delta"], d["peak_rss"]["ratio"]))
+PYZ2
+)" || summary=""
+    gate_pass "Gate Z: MTP draft + MLA latent-KV speculative decode verified ($summary)" Z
+  else
+    tail -n 40 "$log" "$build_log" >&2 2>/dev/null || true
+    [ -f "$report" ] && tail -n 40 "$report" >&2 2>/dev/null || true
+    gate_fail Z "Gate Z: MTP speculative decode / MLA latent-KV gate failed" E_MTP_SPEC
+  fi
+}
+
 # ---- Scheduler ---------------------------------------------------------------
 
 # The four gates below execute C test binaries that share a single serialized
@@ -2226,11 +2297,11 @@ gate_U() {
 declare -A GATE_DEPS=(
   [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [D16]="F2" [H]="" [M]=""
   [N]="D16" [N0]="" [O]="E" [P]="E F1" [Q]="E" [R]="E" [T]="N" [U]=""
-  [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O"
+  [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O" [Z]="E"
 )
 
-GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U)
-SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S)
+GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U Z)
+SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S Z)
 
 deps_done() {
   local id="$1" dep

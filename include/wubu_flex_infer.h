@@ -188,6 +188,117 @@ int wubu_speculative_verify(const float *draft_probs,
                             uint32_t *out_count,
                             WuBuSpecStats *stats);
 
+/*
+ * Greedy-exact verifier over the same row layout.  Each drafted token is
+ * accepted only when it equals the target argmax; the first mismatch emits
+ * the target argmax in its place and stops the chain.  If every drafted token
+ * matches, the bonus target argmax is appended.  The emitted sequence is
+ * token-identical to verifier-only greedy decoding.
+ */
+int wubu_speculative_verify_greedy(const float *draft_probs,
+                                   const float *target_probs,
+                                   uint32_t n_draft,
+                                   uint32_t vocab,
+                                   uint32_t *out_tokens,
+                                   uint32_t out_cap,
+                                   uint32_t *out_count,
+                                   WuBuSpecStats *stats);
+
+/* Maximum number of draft tokens verified in a single MTP speculative pass. */
+#define WUBU_MTP_DRAFT_MAX 16u
+
+/*
+ * MTP draft logits callback: fills ``vocab`` unnormalized logits for the
+ * token following ``ctx_tokens[0..n_ctx)``.  Implementations must be
+ * deterministic.  The MTP draft path turns these logits into per-step draft
+ * distributions and verifies them against the target model.
+ */
+typedef int (*WuBuMtpDraftLogitsFn)(void *ctx,
+                                    const uint32_t *ctx_tokens, uint32_t n_ctx,
+                                    float *logits_out);
+
+/*
+ * MLA latent-KV budget: full multi-head KV stores K and V for every head
+ * (2 * n_heads * d_head elements per token per layer); the latent path stores
+ * the compressed latent plus the decoupled RoPE key
+ * (d_latent + d_rope elements per token per layer).
+ */
+typedef struct {
+    uint32_t n_layers;
+    uint32_t n_heads;
+    uint32_t d_head;
+    uint32_t d_latent;
+    uint32_t d_rope;
+    uint32_t max_seq;
+    uint32_t bytes_per_elem;
+} WuBuMlaKvBudgetConfig;
+
+typedef struct {
+    uint64_t full_bytes_per_token;
+    uint64_t latent_bytes_per_token;
+    uint64_t full_total_bytes;
+    uint64_t latent_total_bytes;
+    uint64_t saved_total_bytes;
+    double   compression_ratio;
+} WuBuMlaKvBudget;
+
+void wubu_mla_kv_budget_config_default(WuBuMlaKvBudgetConfig *cfg);
+int  wubu_mla_kv_budget(const WuBuMlaKvBudgetConfig *cfg, WuBuMlaKvBudget *out);
+
+typedef struct {
+    uint32_t max_new_tokens;
+    uint32_t n_draft;            /* draft tokens per verifier pass */
+    WuBuMtpDraftLogitsFn draft_logits;
+    void    *draft_ctx;
+    uint8_t  greedy;             /* 1 = exact greedy verify (default) */
+    uint8_t  has_stop_token;
+    uint32_t stop_token;
+    /* Optional MLA latent-KV budget tracked alongside decoding. */
+    const WuBuMlaKvBudgetConfig *mla_kv;
+} WuBuMtpSpecConfig;
+
+typedef struct {
+    uint64_t verifier_passes;
+    uint64_t draft_tokens;
+    uint64_t accepted_tokens;
+    uint64_t rejected_tokens;
+    uint64_t emitted_tokens;
+    uint64_t target_calls;
+    double   acceptance_rate;    /* accepted_tokens / draft_tokens */
+    double   accepted_per_pass;  /* accepted_tokens / verifier_passes */
+    double   speedup;            /* emitted_tokens / verifier_passes */
+    uint64_t full_kv_bytes;
+    uint64_t latent_kv_bytes;
+    double   kv_compression_ratio;
+    uint32_t n_processed_tokens;
+} WuBuMtpSpecStats;
+
+void wubu_mtp_spec_config_default(WuBuMtpSpecConfig *cfg);
+
+/* KV cache storage layouts for the full-KV baseline and the MLA latent path. */
+typedef struct {
+    uint32_t n_layers;
+    uint32_t n_heads;
+    uint32_t d_head;
+    uint32_t d_latent;
+    uint32_t d_rope;
+    uint32_t cap_tokens;
+    uint32_t bytes_per_elem;
+    uint8_t  latent_kv;          /* 0 = full K/V, 1 = MLA latent + RoPE */
+} WuBuFlexKvCacheConfig;
+
+typedef struct {
+    uint8_t *storage;
+    size_t   bytes;
+    uint32_t cap_tokens;
+    uint32_t per_token_bytes;
+    uint8_t  latent_kv;
+} WuBuFlexKvCache;
+
+void wubu_flex_kv_cache_config_default(WuBuFlexKvCacheConfig *cfg);
+int  wubu_flex_kv_cache_init(WuBuFlexKvCache *cache, const WuBuFlexKvCacheConfig *cfg);
+void wubu_flex_kv_cache_free(WuBuFlexKvCache *cache);
+
 /* ======================================================================== */
 /* 5. Masked diffusion / rectified-flow parallel canvas unmasking           */
 /* ======================================================================== */
@@ -519,6 +630,19 @@ int wubu_flex_generate(const WuBuFlexModel *model,
                        const WuBuGenConfig *cfg, WuBuFlexRng *rng,
                        uint32_t *out_tokens, uint32_t out_cap,
                        uint32_t *out_len, WuBuGenStats *stats);
+
+/*
+ * MTP speculative decoding: draft ``n_draft`` tokens with ``draft_logits``
+ * (or the target itself when no draft callback is supplied), verify them
+ * against ``target``, and emit the exact target tokens.  In greedy mode the
+ * output is token-identical to verifier-only greedy decoding.
+ */
+int wubu_mtp_spec_decode(const WuBuFlexModel *target,
+                         const uint32_t *prompt, uint32_t prompt_len,
+                         const WuBuMtpSpecConfig *cfg,
+                         WuBuFlexRng *rng,
+                         uint32_t *out_tokens, uint32_t out_cap,
+                         uint32_t *out_len, WuBuMtpSpecStats *stats);
 
 typedef struct {
     uint32_t steps;
