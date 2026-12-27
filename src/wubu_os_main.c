@@ -14,6 +14,8 @@
 #include "wubu_os_tool_rl.h"
 #include "wubu_os_shell.h"
 #include "wubu_os_fs_journal.h"
+#include "wubu_os_step_perm.h"
+#include "wubu_os_resume.h"
 
 #include <errno.h>
 #include <math.h>
@@ -39,6 +41,8 @@ static void print_usage(FILE *f)
         "  wubuos --shell-cmd CMD [shell options]\n"
         "  wubuos --shell-replay [shell options]\n"
         "  wubuos --fs-journal [--fs-op OP] [fs-journal options]\n"
+        "  wubuos --step-perm [--step-perm-steps N] [--step-perm-journal PATH]\n"
+        "  wubuos --resume-demo [--resume-path PATH]\n"
         "\n"
         "Options:\n"
         "  --queue-depth N            bounded scheduler queue (power of two)\n"
@@ -154,6 +158,11 @@ static void print_usage(FILE *f)
         "  --fs-allow PATH            exact allow rule, or prefix if PATH ends in '/'\n"
         "  --fs-secret-pattern PAT    override secret-path patterns (repeatable)\n"
         "  --fs-fault-after N         simulate a crash after N commit applies\n"
+        "  --step-perm                run the step-bounded least-privilege permission demo\n"
+        "  --step-perm-steps N        number of workflow steps in the permission demo\n"
+        "  --step-perm-journal PATH   write the permission decision trace as NDJSON\n"
+        "  --resume-demo              append, seal, verify and replay a demo provenance chain\n"
+        "  --resume-path PATH         checkpoint path for the resume provenance demo\n"
         "  --help                     show this help\n");
 }
 
@@ -268,6 +277,14 @@ typedef struct {
     const char *secret[FS_CLI_MAX_SECRETS];
     uint32_t secret_count;
 } WuBuOSFsCli;
+
+typedef struct {
+    bool step_perm;
+    uint32_t step_perm_steps;
+    const char *step_perm_journal;
+    bool resume_demo;
+    const char *resume_path;
+} WuBuOSTrainCli;
 
 static void fs_print_stats(FILE *f, const WuBuOSFsJournal *j)
 {
@@ -523,6 +540,183 @@ typedef struct {
     bool     teacher_pool_no_secrets_file;
 } Phase8Cli;
 
+static int run_step_perm_mode(uint32_t steps, const char *journal_path)
+{
+    WuBuOSStepPermCfg cfg;
+    wubu_os_step_perm_default_cfg(&cfg);
+    if (steps == 0u) steps = 2u;
+    if (steps > 16u) steps = 16u;
+    if (journal_path && journal_path[0]) {
+        snprintf(cfg.journal_path, sizeof(cfg.journal_path), "%s", journal_path);
+        cfg.journal_enabled = true;
+    }
+    if (wubu_os_step_perm_validate_cfg(&cfg) != WUBU_OS_STEP_PERM_OK) {
+        fprintf(stderr, "wubuos: invalid --step-perm config\n");
+        return 2;
+    }
+    WuBuOSStepPermGrant grants[16];
+    memset(grants, 0, sizeof(grants));
+    for (uint32_t s = 0u; s < steps; s++) {
+        grants[s].step = s;
+        grants[s].resource = s + 1u;
+        grants[s].action = 1u;
+        snprintf(grants[s].label, sizeof(grants[s].label),
+                 "step%u.res%u.act1", s, s + 1u);
+    }
+    WuBuOSStepPermPolicySpec spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.step_count = steps;
+    spec.grants = grants;
+    spec.grant_count = steps;
+
+    WuBuOSStepPermPlan plan;
+    memset(&plan, 0, sizeof(plan));
+    int rc = wubu_os_step_perm_plan_compile(&cfg, &spec, &plan);
+    if (rc != WUBU_OS_STEP_PERM_OK) {
+        fprintf(stderr, "wubuos: step-perm plan compile failed rc=%d\n", rc);
+        return 1;
+    }
+    WuBuOSStepPermEngine engine;
+    memset(&engine, 0, sizeof(engine));
+    rc = wubu_os_step_perm_init(&engine, &plan, &cfg);
+    if (rc != WUBU_OS_STEP_PERM_OK) {
+        fprintf(stderr, "wubuos: step-perm init failed rc=%d\n", rc);
+        wubu_os_step_perm_plan_free(&plan);
+        return 1;
+    }
+
+    uint64_t allowed = 0u, cross_denied = 0u;
+    bool ok = true;
+    for (uint32_t s = 0u; s < steps && ok; s++) {
+        rc = (s == 0u) ? wubu_os_step_perm_begin_step(&engine, 0u)
+                       : wubu_os_step_perm_advance(&engine, s);
+        if (rc != WUBU_OS_STEP_PERM_OK) { ok = false; break; }
+        WuBuOSStepPermDecision dec;
+        memset(&dec, 0, sizeof(dec));
+        if (wubu_os_step_perm_authorize(&engine, s + 1u, 1u, &dec) ==
+            WUBU_OS_STEP_PERM_OK) {
+            allowed++;
+        } else {
+            ok = false;
+        }
+        uint32_t other = (s + 1u < steps) ? (s + 2u) : 1u;
+        if (wubu_os_step_perm_authorize(&engine, other, 1u, &dec) !=
+            WUBU_OS_STEP_PERM_OK) {
+            cross_denied++;
+        } else {
+            ok = false;
+        }
+    }
+    (void)wubu_os_step_perm_end_step(&engine);
+
+    WuBuOSStepPermStats st;
+    memset(&st, 0, sizeof(st));
+    wubu_os_step_perm_stats(&engine, &st);
+    uint64_t digest = wubu_os_step_perm_trace_digest(&engine);
+    printf("{\"mode\":\"step-perm\",\"steps\":%u,\"allowed\":%llu,"
+           "\"cross_step_denied\":%llu,\"denied\":%llu,\"order_violations\":%llu,"
+           "\"trace_digest\":\"%016llx\",\"ok\":%s}\n",
+           steps, (unsigned long long)allowed,
+           (unsigned long long)cross_denied,
+           (unsigned long long)st.denied,
+           (unsigned long long)st.order_violations,
+           (unsigned long long)digest, ok ? "true" : "false");
+    wubu_os_step_perm_destroy(&engine);
+    wubu_os_step_perm_plan_free(&plan);
+    return ok ? 0 : 1;
+}
+
+static int run_resume_mode(const char *path_in)
+{
+    char path[512];
+    char jsonl[520];
+    snprintf(path, sizeof(path), "%s",
+             (path_in && path_in[0]) ? path_in
+                                     : "/tmp/wubuos_resume_demo.wubures");
+    snprintf(jsonl, sizeof(jsonl), "%s.jsonl", path);
+
+    WuBuOSResumeConfig cfg;
+    wubu_os_resume_default_config(&cfg);
+    cfg.owner = "wubuos-cli";
+    cfg.task_id = "cli-resume-demo";
+    cfg.min_step = 0u;
+    cfg.max_step = 16u;
+    cfg.max_records = 16u;
+    cfg.require_sealed = true;
+
+    WuBuOSResumeLog log;
+    memset(&log, 0, sizeof(log));
+    int rc = wubu_os_resume_init(&log, &cfg);
+    if (rc != WUBU_OS_RESUME_OK) {
+        fprintf(stderr, "wubuos: resume init failed rc=%d\n", rc);
+        return 1;
+    }
+    WuBuOSProvenanceRecord rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.step = 1u;
+    rec.kind = WUBU_OS_PROV_TOOL_STEP;
+    rec.outcome = WUBU_OS_PROV_ALLOW;
+    rec.value = 1u;
+    rec.latency_us = 10u;
+    snprintf(rec.tool, sizeof(rec.tool), "shell.exec");
+    snprintf(rec.detail, sizeof(rec.detail), "cli demo tool step");
+    rc = wubu_os_resume_append(&log, &rec);
+    if (rc == WUBU_OS_RESUME_OK) {
+        rec.step = 2u;
+        rec.kind = WUBU_OS_PROV_PERMISSION;
+        rec.outcome = WUBU_OS_PROV_DENY;
+        snprintf(rec.tool, sizeof(rec.tool), "fs.write");
+        snprintf(rec.detail, sizeof(rec.detail), "cli demo permission deny");
+        rc = wubu_os_resume_append(&log, &rec);
+    }
+    if (rc == WUBU_OS_RESUME_OK) rc = wubu_os_resume_save(&log, path);
+    if (rc != WUBU_OS_RESUME_OK) {
+        fprintf(stderr, "wubuos: resume demo build/save failed rc=%d\n", rc);
+        wubu_os_resume_destroy(&log);
+        return 1;
+    }
+
+    WuBuOSResumeConfig vcfg = cfg;
+    vcfg.pin_head = true;
+    vcfg.expected_head_hash = log.head_hash;
+    WuBuOSResumeLog loaded;
+    memset(&loaded, 0, sizeof(loaded));
+    WuBuOSResumeInfo info;
+    memset(&info, 0, sizeof(info));
+    rc = wubu_os_resume_load(&loaded, &vcfg, path, &info);
+    if (rc != WUBU_OS_RESUME_OK) {
+        fprintf(stderr, "wubuos: resume verify failed rc=%d\n", rc);
+        wubu_os_resume_destroy(&loaded);
+        wubu_os_resume_destroy(&log);
+        unlink(path);
+        return 1;
+    }
+    WuBuOSResumeReplayStats rs;
+    memset(&rs, 0, sizeof(rs));
+    int rrc = wubu_os_resume_replay(&loaded, &rs);
+    int erc = wubu_os_resume_export_jsonl(&loaded, jsonl);
+    char hex[WUBU_OS_RESUME_HASH_HEX];
+    wubu_os_resume_hex(info.chain_head, WUBU_OS_RESUME_SHA256_BYTES,
+                       hex, sizeof(hex));
+    bool ok = rrc == WUBU_OS_RESUME_OK && erc == WUBU_OS_RESUME_OK &&
+              rs.records == loaded.record_count && info.record_count >= 1u;
+    printf("{\"mode\":\"resume\",\"records\":%llu,\"step\":%llu,"
+           "\"allow\":%llu,\"deny\":%llu,\"sealed\":%s,\"head\":\"%s\","
+           "\"exported\":%s,\"ok\":%s}\n",
+           (unsigned long long)rs.records,
+           (unsigned long long)rs.last_step,
+           (unsigned long long)rs.allow_count,
+           (unsigned long long)rs.deny_count,
+           info.sealed ? "true" : "false", hex,
+           erc == WUBU_OS_RESUME_OK ? "true" : "false",
+           ok ? "true" : "false");
+    wubu_os_resume_destroy(&loaded);
+    wubu_os_resume_destroy(&log);
+    unlink(path);
+    unlink(jsonl);
+    return ok ? 0 : 1;
+}
+
 static int parse_cli(int argc, char **argv, WuBuOSConfig *cfg,
                      WuBuNemoGymConfig *gcfg, int *gym_mode,
                      bool *run_smoke, const char **tool_eval,
@@ -531,7 +725,8 @@ static int parse_cli(int argc, char **argv, WuBuOSConfig *cfg,
                      uint64_t *syscalls, bool *json_out, Phase8Cli *p8,
                      WuBuOSShellConfig *scfg, int *shell_mode,
                      const char **shell_cmd,
-                     WuBuOSFsCli *fs)
+                     WuBuOSFsCli *fs,
+                     WuBuOSTrainCli *train)
 {
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -829,6 +1024,19 @@ static int parse_cli(int argc, char **argv, WuBuOSConfig *cfg,
         } else if (strcmp(a, "--fs-secret-pattern") == 0) {
             if (i + 1 >= argc || fs->secret_count >= FS_CLI_MAX_SECRETS) return -1;
             fs->secret[fs->secret_count++] = argv[++i];
+        } else if (strcmp(a, "--step-perm") == 0) {
+            train->step_perm = true;
+        } else if (strcmp(a, "--step-perm-steps") == 0) {
+            if (i + 1 >= argc || parse_u32(argv[++i], &train->step_perm_steps) != 0)
+                return -1;
+        } else if (strcmp(a, "--step-perm-journal") == 0) {
+            if (i + 1 >= argc) return -1;
+            train->step_perm_journal = argv[++i];
+        } else if (strcmp(a, "--resume-demo") == 0) {
+            train->resume_demo = true;
+        } else if (strcmp(a, "--resume-path") == 0) {
+            if (i + 1 >= argc) return -1;
+            train->resume_path = argv[++i];
         } else {
             fprintf(stderr, "wubuos: unknown option '%s'\n", a);
             return -1;
@@ -1118,11 +1326,14 @@ int main(int argc, char **argv)
 
     WuBuOSFsCli fs_cli;
     memset(&fs_cli, 0, sizeof(fs_cli));
+    WuBuOSTrainCli train_cli;
+    memset(&train_cli, 0, sizeof(train_cli));
+    train_cli.step_perm_steps = 2u;
 
     if (parse_cli(argc, argv, &cfg, &gcfg, &gym_mode, &run_smoke, &tool_eval,
                   &agent_turn, &run_tool_rl, &run_voice_turn,
                   &syscalls, &json_out, &p8,
-                  &scfg, &shell_mode, &shell_cmd, &fs_cli) != 0) {
+                  &scfg, &shell_mode, &shell_cmd, &fs_cli, &train_cli) != 0) {
         print_usage(stderr);
         return 2;
     }
@@ -1133,6 +1344,13 @@ int main(int argc, char **argv)
     }
     if (fs_cli.enabled) {
         return run_fs_journal_mode(&fs_cli);
+    }
+    if (train_cli.step_perm) {
+        return run_step_perm_mode(train_cli.step_perm_steps,
+                                  train_cli.step_perm_journal);
+    }
+    if (train_cli.resume_demo) {
+        return run_resume_mode(train_cli.resume_path);
     }
 
     if (gym_mode != GYM_MODE_NONE) {

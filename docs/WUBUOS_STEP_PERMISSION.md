@@ -204,9 +204,10 @@ To wire it into the live `wubuos` CLI on the merge train:
   rewrite/roll back torn tails (that belongs to the filesystem-journal lane).
 - **No wildcards by design.** Capabilities are explicit `(resource, action)`
   pairs; broad grants must be enumerated, which can increase plan size.
-- **No live CLI wiring yet.** `src/wubu_os_main.c` is owned by another lane;
-  this lane delivers the library, contract suite, gate, docs and the wiring
-  recipe above.
+- **CLI wiring landed on the merge train.** `wubuos --step-perm [--step-perm-steps N]
+  [--step-perm-journal PATH]` compiles a generated two-step plan, activates each
+  step, authorizes an in-step capability, confirms cross-step denial, and (optionally)
+  writes the NDJSON decision trace.
 - **Not yet independently red-teamed.** The suite covers the required
   contract bars, but no separate adversarial red-team pass has been run on
   this module.

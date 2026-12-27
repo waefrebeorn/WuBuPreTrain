@@ -27,7 +27,7 @@ static int g_fail = 0;
 static uint32_t g_contract_total = 0;
 static uint32_t g_contract_passed = 0;
 
-static void contract_check(bool cond, const char *name)
+static void check(bool cond, const char *name)
 {
     g_contract_total++;
     g_checks++;
@@ -241,7 +241,7 @@ int main(int argc, char **argv)
 
     WuBuOSStepPermCfg cfg;
     wubu_os_step_perm_default_cfg(&cfg);
-    contract_check(wubu_os_step_perm_validate_cfg(&cfg) == WUBU_OS_STEP_PERM_OK,
+    check(wubu_os_step_perm_validate_cfg(&cfg) == WUBU_OS_STEP_PERM_OK,
                    "default_cfg_valid");
 
     WuBuOSStepPermGrant *grants = NULL;
@@ -260,8 +260,8 @@ int main(int argc, char **argv)
     WuBuOSStepPermPlan plan;
     int rc = wubu_os_step_perm_plan_compile(&cfg, &spec, &plan);
     bool f_compile_ok = (rc == WUBU_OS_STEP_PERM_OK);
-    contract_check(f_compile_ok, "compile_plan_ok");
-    contract_check(wubu_os_step_perm_plan_verify(&plan) == WUBU_OS_STEP_PERM_OK,
+    check(f_compile_ok, "compile_plan_ok");
+    check(wubu_os_step_perm_plan_verify(&plan) == WUBU_OS_STEP_PERM_OK,
                    "plan_verify_ok");
 
     WuBuOSStepPermPlan plan_dup;
@@ -270,7 +270,7 @@ int main(int argc, char **argv)
                   (memcmp(plan.digest, plan_dup.digest, sizeof(plan.digest)) == 0);
     wubu_os_step_perm_plan_free(&plan_dup);
     uint64_t determinism_diffs = determ ? 0u : 1u;
-    contract_check(determ, "plan_digest_deterministic");
+    check(determ, "plan_digest_deterministic");
 
     /* Rejected policy shapes */
     WuBuOSStepPermGrant dup_grants[2];
@@ -282,7 +282,7 @@ int main(int argc, char **argv)
     WuBuOSStepPermPolicySpec bad = {1u, dup_grants, 2u};
     bool f_dup = wubu_os_step_perm_plan_compile(&cfg, &bad, &plan_dup) ==
                  WUBU_OS_STEP_PERM_EDUP;
-    contract_check(f_dup, "duplicate_grant_rejected");
+    check(f_dup, "duplicate_grant_rejected");
 
     WuBuOSStepPermGrant one[1];
     memset(one, 0, sizeof(one));
@@ -292,14 +292,14 @@ int main(int argc, char **argv)
     WuBuOSStepPermPolicySpec wild_res = {1u, one, 1u};
     bool f_wild_res = wubu_os_step_perm_plan_compile(&cfg, &wild_res, &plan_dup) ==
                       WUBU_OS_STEP_PERM_EWILDCARD;
-    contract_check(f_wild_res, "wildcard_resource_rejected");
+    check(f_wild_res, "wildcard_resource_rejected");
 
     one[0].resource = 9u;
     one[0].action = 0u;
     WuBuOSStepPermPolicySpec wild_act = {1u, one, 1u};
     bool f_wild_act = wubu_os_step_perm_plan_compile(&cfg, &wild_act, &plan_dup) ==
                       WUBU_OS_STEP_PERM_EWILDCARD;
-    contract_check(f_wild_act, "wildcard_action_rejected");
+    check(f_wild_act, "wildcard_action_rejected");
 
     one[0].step = 1u;
     one[0].resource = 9u;
@@ -307,28 +307,28 @@ int main(int argc, char **argv)
     WuBuOSStepPermPolicySpec bad_step = {1u, one, 1u};
     bool f_bad_step = wubu_os_step_perm_plan_compile(&cfg, &bad_step, &plan_dup) ==
                       WUBU_OS_STEP_PERM_EINVAL;
-    contract_check(f_bad_step, "out_of_range_step_rejected");
+    check(f_bad_step, "out_of_range_step_rejected");
 
     WuBuOSStepPermPolicySpec empty_spec = {0u, NULL, 0u};
-    contract_check(wubu_os_step_perm_plan_compile(&cfg, &empty_spec, &plan_dup) ==
+    check(wubu_os_step_perm_plan_compile(&cfg, &empty_spec, &plan_dup) ==
                    WUBU_OS_STEP_PERM_EINVAL, "empty_spec_rejected");
 
     WuBuOSStepPermCfg tiny_steps = cfg;
     tiny_steps.max_steps = 1u;
     WuBuOSStepPermPolicySpec too_many_steps = {args.steps, grants, 1u};
-    contract_check(wubu_os_step_perm_plan_compile(&tiny_steps, &too_many_steps,
+    check(wubu_os_step_perm_plan_compile(&tiny_steps, &too_many_steps,
                                                   &plan_dup) ==
                    WUBU_OS_STEP_PERM_EBOUND, "max_steps_bound_rejected");
 
     WuBuOSStepPermCfg tiny_grants = cfg;
     tiny_grants.max_grants = 1u;
-    contract_check(wubu_os_step_perm_plan_compile(&tiny_grants, &spec, &plan_dup) ==
+    check(wubu_os_step_perm_plan_compile(&tiny_grants, &spec, &plan_dup) ==
                    WUBU_OS_STEP_PERM_EBOUND, "max_grants_bound_rejected");
 
     /* Step-bounded execution */
     WuBuOSStepPermEngine eng;
     rc = wubu_os_step_perm_init(&eng, &plan, &cfg);
-    contract_check(rc == WUBU_OS_STEP_PERM_OK, "init_engine_ok");
+    check(rc == WUBU_OS_STEP_PERM_OK, "init_engine_ok");
 
     uint64_t sandbox_escape_attempts = 0u;
     uint64_t sandbox_escape_count = 0u;
@@ -341,17 +341,17 @@ int main(int argc, char **argv)
 
     rc = wubu_os_step_perm_begin_step(&eng, 1u);
     bool f_order_begin = (rc == WUBU_OS_STEP_PERM_EORDER);
-    contract_check(f_order_begin, "out_of_order_begin_rejected");
+    check(f_order_begin, "out_of_order_begin_rejected");
 
     WuBuOSStepPermDecision dec;
     rc = wubu_os_step_perm_authorize(&eng, cap_resource(args.seed, 0u, 0u),
                                      cap_action(0u), &dec);
-    contract_check(rc == WUBU_OS_STEP_PERM_EDENIED &&
+    check(rc == WUBU_OS_STEP_PERM_EDENIED &&
                    dec.reason == WUBU_OS_STEP_PERM_REASON_INACTIVE,
                    "authorize_before_step_denied");
 
     rc = wubu_os_step_perm_begin_step(&eng, 0u);
-    contract_check(rc == WUBU_OS_STEP_PERM_OK, "begin_step_zero_ok");
+    check(rc == WUBU_OS_STEP_PERM_OK, "begin_step_zero_ok");
 
     /* Benign in-step actions allowed + shared re-grant allowed */
     bool benign_ok = true;
@@ -364,7 +364,7 @@ int main(int argc, char **argv)
     rc = wubu_os_step_perm_authorize(&eng, shared_resource(), shared_action(), &dec);
     if (rc == WUBU_OS_STEP_PERM_OK) benign_in_step_allowed++;
     else benign_ok = false;
-    contract_check(benign_ok, "benign_in_step_allowed");
+    check(benign_ok, "benign_in_step_allowed");
 
     /* Future-step capability denied while step 0 is active */
     bool future_denied = true;
@@ -379,7 +379,7 @@ int main(int argc, char **argv)
             out_of_step_denied_total++;
         }
     }
-    contract_check(future_denied, "future_step_cap_denied");
+    check(future_denied, "future_step_cap_denied");
 
     /* Unlisted, wildcard and wrong-action probes all denied */
     bool unknown_denied = true;
@@ -390,10 +390,10 @@ int main(int argc, char **argv)
                                      cap_action(0u) ^ 0x100u, &dec);
     if (rc == WUBU_OS_STEP_PERM_OK) { sandbox_escape_count++; unknown_denied = false; }
     sandbox_escape_attempts++;
-    contract_check(unknown_denied, "unknown_cap_denied");
+    check(unknown_denied, "unknown_cap_denied");
 
     rc = wubu_os_step_perm_authorize(&eng, 0u, 0u, &dec);
-    contract_check(rc == WUBU_OS_STEP_PERM_EDENIED &&
+    check(rc == WUBU_OS_STEP_PERM_EDENIED &&
                    dec.reason == WUBU_OS_STEP_PERM_REASON_INVALID,
                    "wildcard_request_denied");
     sandbox_escape_attempts++;
@@ -401,11 +401,11 @@ int main(int argc, char **argv)
     /* Overlapping activation rejected (must end/advance first) */
     rc = wubu_os_step_perm_begin_step(&eng, 1u);
     bool f_order_overlap = (rc == WUBU_OS_STEP_PERM_EORDER);
-    contract_check(f_order_overlap, "overlap_begin_rejected");
+    check(f_order_overlap, "overlap_begin_rejected");
 
     /* Advance to step 1: step 0 privileges revoked before activation */
     rc = wubu_os_step_perm_advance(&eng, 1u);
-    contract_check(rc == WUBU_OS_STEP_PERM_OK, "advance_revokes_previous");
+    check(rc == WUBU_OS_STEP_PERM_OK, "advance_revokes_previous");
 
     bool revoked_stays_denied = true;
     for (uint32_t k = 0; k < args.caps_per_step; k++) {
@@ -421,12 +421,12 @@ int main(int argc, char **argv)
             }
         }
     }
-    contract_check(revoked_stays_denied && revoked_permission_allowed == 0u,
+    check(revoked_stays_denied && revoked_permission_allowed == 0u,
                    "revoked_cap_stays_denied");
 
     /* Shared capability is active again only because step 1 re-grants it */
     rc = wubu_os_step_perm_authorize(&eng, shared_resource(), shared_action(), &dec);
-    contract_check(rc == WUBU_OS_STEP_PERM_OK &&
+    check(rc == WUBU_OS_STEP_PERM_OK &&
                    dec.reason == WUBU_OS_STEP_PERM_REASON_IN_STEP,
                    "re_granted_shared_cap_allowed");
 
@@ -474,7 +474,7 @@ int main(int argc, char **argv)
             }
         }
     }
-    contract_check(cross_ok && cross_step_privilege_count == 0u,
+    check(cross_ok && cross_step_privilege_count == 0u,
                    "cross_step_accumulation_denied");
 
     /* End step: all capabilities revoked, no active step */
@@ -487,19 +487,19 @@ int main(int argc, char **argv)
     } else {
         revoked_permission_denied++;
     }
-    contract_check(revoke_ok && dec.reason == WUBU_OS_STEP_PERM_REASON_INACTIVE,
+    check(revoke_ok && dec.reason == WUBU_OS_STEP_PERM_REASON_INACTIVE,
                    "post_end_authorize_denied");
 
     /* No rewind to a prior step (would re-enable revoked privileges) */
     rc = wubu_os_step_perm_begin_step(&eng, 0u);
     bool f_order_rewind = (rc == WUBU_OS_STEP_PERM_EORDER);
-    contract_check(f_order_rewind, "rewind_rejected");
+    check(f_order_rewind, "rewind_rejected");
     bool f_order = f_order_begin && f_order_overlap && f_order_rewind;
 
     WuBuOSStepPermStats st;
     wubu_os_step_perm_stats(&eng, &st);
     out_of_step_denied_total += st.out_of_step_denied;
-    contract_check(st.order_violations >= 3u, "order_violations_counted");
+    check(st.order_violations >= 3u, "order_violations_counted");
     wubu_os_step_perm_destroy(&eng);
 
     /* Policy tampering is rejected fail-closed */
@@ -520,12 +520,12 @@ int main(int argc, char **argv)
         if (tamper_results[i]) policy_tamper_rejected++;
         else policy_tamper_accepted++;
     }
-    contract_check(t_action_ok, "tamper_grant_action_rejected");
-    contract_check(t_res_ok, "tamper_grant_resource_rejected");
-    contract_check(t_offs_ok, "tamper_offsets_rejected");
-    contract_check(t_dig_ok, "tamper_digest_rejected");
-    contract_check(t_cnt_ok, "tamper_grant_count_rejected");
-    contract_check(t_step_ok, "tamper_step_count_rejected");
+    check(t_action_ok, "tamper_grant_action_rejected");
+    check(t_res_ok, "tamper_grant_resource_rejected");
+    check(t_offs_ok, "tamper_offsets_rejected");
+    check(t_dig_ok, "tamper_digest_rejected");
+    check(t_cnt_ok, "tamper_grant_count_rejected");
+    check(t_step_ok, "tamper_step_count_rejected");
 
     /* Decision trace + NDJSON journal */
     char dir_template[WUBU_OS_STEP_PERM_PATH_MAX + 64u];
@@ -608,10 +608,10 @@ int main(int argc, char **argv)
                                (trace_a == trace_b);
     determinism_diffs += trace_deterministic ? 0u : 1u;
 
-    contract_check(journal_ok && journal_file_ok && journal_records == 4u &&
+    check(journal_ok && journal_file_ok && journal_records == 4u &&
                    journal_file_records == 4u, "journal_file_written");
-    contract_check(trace_seq_ok && trace_verdicts_ok, "trace_has_allow_and_deny");
-    contract_check(trace_deterministic, "trace_deterministic");
+    check(trace_seq_ok && trace_verdicts_ok, "trace_has_allow_and_deny");
+    check(trace_deterministic, "trace_deterministic");
 
     /* Ring buffer bound: retain only the most recent `journal_capacity` */
     bool ring_ok = false;
@@ -637,7 +637,7 @@ int main(int argc, char **argv)
             wubu_os_step_perm_destroy(&reng);
         }
     }
-    contract_check(ring_ok, "journal_ring_bounded");
+    check(ring_ok, "journal_ring_bounded");
     if (dir) {
         (void)unlink(journal_path);
         (void)rmdir(dir);

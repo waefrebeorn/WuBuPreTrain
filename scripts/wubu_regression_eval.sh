@@ -1642,6 +1642,7 @@ def cmd_self_test(argv):
                  "gate_ap_train_steps": 2,
                  "gate_ap_seed": 7,
                  "gate_at_train_tasks": 2, "gate_at_heldout_tasks": 2,
+                 "gate_at_steps": 4, "gate_at_seed": 7,
                  "gate_au_steps": 4, "gate_au_seed": 7,
                  "gate_at_max_bn2": 0.8, "gate_at_max_kl": 0.9,
                  "artifact_budget_mb": 10.0,

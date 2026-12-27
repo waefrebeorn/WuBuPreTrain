@@ -187,10 +187,10 @@ runtime (files intentionally untouched in this lane):
 * **Small-file microbenchmark.** The measured 1.8 KB / 4-record checkpoint is
   a contract fixture, not a production-size provenance log; verify latency is
   reported for the fixture only.
-* **Not yet wired to the live CLI.** This lane leaves `src/wubu_os_main.c`,
-  `src/wubu_os_shell.c`, `src/wubu_os_fs_journal.c` and
-  `src/wubu_os_step_perm.c` untouched; wiring steps are listed above and are
-  expected to land on the merge train.
+* **CLI demo wiring landed on the merge train.** `wubuos --resume-demo [--resume-path PATH]`
+  appends two demo records, seals the checkpoint, verifies it with the pinned head,
+  replays it, exports JSONL, and removes the temporary files. The full runtime
+  wiring steps above remain the template for the live agent loop.
 * **Traces are exported, not trained.** The exporter produces wizard-training
   JSONL; it does not invoke the wizard distillation trainer itself.
 
