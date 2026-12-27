@@ -59,6 +59,7 @@ def probe_stack_buffers(repo: Path) -> dict:
 def probe_gemm(repo: Path) -> dict:
     """GEMM correctness + throughput coverage from the kernel test suite and docs."""
     kernel_test = _read(repo / "tests" / "test_kernels.c")
+    makefile = _read(repo / "Makefile")
     shapes = re.findall(
         r"\{\s*(\d+)u?\s*,\s*(\d+)u?\s*,\s*(\d+)u?\s*\}", kernel_test)[:12]
     shape_list = [[int(a), int(b), int(c)] for a, b, c in shapes]
@@ -80,6 +81,9 @@ def probe_gemm(repo: Path) -> dict:
         "max_benchmarked_dim": max_dim,
         "large_model_shapes_benchmarked": bool(
             re.search(r"\b(1\.2M|8M)\b", docs)),
+        "scaling_gate_target_present": (
+            "scaling-gate:" in makefile and "--scaling-gate" in kernel_test
+            and "Gate D16" in _read(repo / "scripts" / "wubu_regression_eval.sh")),
     }
 
 
@@ -256,6 +260,7 @@ def probe_scalar_hotspots(repo: Path) -> dict:
     """Count scalar transcendental loops vs SIMD kernel calls in the model."""
     model = _read(repo / "src" / "wubu_model.c")
     kernels = _read(repo / "include" / "wubu_kernels.h")
+    kernel_test = _read(repo / "tests" / "test_kernels.c")
     return {
         "exp_calls_in_model": model.count("exp("),
         "log_calls_in_model": model.count("log("),
@@ -264,6 +269,12 @@ def probe_scalar_hotspots(repo: Path) -> dict:
         "rmsnorm_kernel_calls_in_model": model.count("wubu_krmsnorm_f32")
         + model.count("wubu_kfused_rmsnorm"),
         "rmsnorm_kernel_available": "wubu_krmsnorm_f32" in kernels,
+        "softmax_kernel_calls_in_model": model.count("wubu_kfused_softmax_f32")
+        + model.count("wubu_kexp_sum_f32") + model.count("wubu_kmax_f32"),
+        "softmax_kernel_available": "wubu_kfused_softmax_f32" in kernels,
+        "softmax_microbench_present": (
+            "test_softmax_microbench" in kernel_test
+            and "wubu_kfused_softmax_f32" in kernel_test),
     }
 
 

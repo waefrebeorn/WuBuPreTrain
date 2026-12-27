@@ -5191,6 +5191,198 @@ void wubu_kgeglu_f32(const float *gate, const float *up, float *out, size_t n)
     }
 }
 
+/* ========================================================================= */
+/* W2500-2535: fused SIMD exp-sum + row softmax                              */
+/* ========================================================================= */
+
+WUBU_NO_VEC static float k_max_scalar_f32(const float *x, size_t n)
+{
+    float m = -FLT_MAX;
+    for (size_t i = 0; i < n; i++) if (x[i] > m) m = x[i];
+    return m;
+}
+
+WUBU_NO_VEC static double k_exp_sum_scalar(const float *x, float *out, size_t n)
+{
+    double sum = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        float e = (float)exp((double)x[i]);
+        out[i] = e;
+        sum += (double)e;
+    }
+    return sum;
+}
+
+#if WUBU_KERNELS_X86
+/* Double-precision exp evaluated with validated range reduction + degree-11
+ * Taylor polynomial. Using double lanes here keeps softmax probabilities and
+ * their analytic gradients numerically consistent with the scalar oracle. */
+WUBU_TARGET_AVX2 static __m256d k_exp256_pd(__m256d x)
+{
+    const __m256d lo = _mm256_set1_pd(-700.0);
+    const __m256d hi = _mm256_set1_pd(700.0);
+    x = _mm256_min_pd(_mm256_max_pd(x, lo), hi);
+    __m256d n = _mm256_round_pd(
+        _mm256_mul_pd(x, _mm256_set1_pd(1.44269504088896340736)),
+        _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m256d r = _mm256_fnmadd_pd(n, _mm256_set1_pd(0.69314718055994530942), x);
+    __m256d p = _mm256_set1_pd(1.0 / 39916800.0);
+    p = _mm256_fmadd_pd(p, r, _mm256_set1_pd(1.0 / 3628800.0));
+    p = _mm256_fmadd_pd(p, r, _mm256_set1_pd(1.0 / 362880.0));
+    p = _mm256_fmadd_pd(p, r, _mm256_set1_pd(1.0 / 40320.0));
+    p = _mm256_fmadd_pd(p, r, _mm256_set1_pd(1.0 / 5040.0));
+    p = _mm256_fmadd_pd(p, r, _mm256_set1_pd(1.0 / 720.0));
+    p = _mm256_fmadd_pd(p, r, _mm256_set1_pd(1.0 / 120.0));
+    p = _mm256_fmadd_pd(p, r, _mm256_set1_pd(1.0 / 24.0));
+    p = _mm256_fmadd_pd(p, r, _mm256_set1_pd(1.0 / 6.0));
+    p = _mm256_fmadd_pd(p, r, _mm256_set1_pd(0.5));
+    p = _mm256_fmadd_pd(p, r, _mm256_set1_pd(1.0));
+    p = _mm256_fmadd_pd(p, r, _mm256_set1_pd(1.0));
+    __m256i ni = _mm256_cvtepi32_epi64(_mm256_cvtpd_epi32(n));
+    __m256i ex = _mm256_slli_epi64(_mm256_add_epi64(ni, _mm256_set1_epi64x(1023)), 52);
+    return _mm256_mul_pd(p, _mm256_castsi256_pd(ex));
+}
+
+WUBU_TARGET_AVX512 static __m512d k_exp512_pd(__m512d x)
+{
+    x = _mm512_min_pd(_mm512_max_pd(x, _mm512_set1_pd(-700.0)),
+                      _mm512_set1_pd(700.0));
+    __m512d n = _mm512_roundscale_pd(
+        _mm512_mul_pd(x, _mm512_set1_pd(1.44269504088896340736)),
+        _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m512d r = _mm512_fnmadd_pd(n, _mm512_set1_pd(0.69314718055994530942), x);
+    __m512d p = _mm512_set1_pd(1.0 / 39916800.0);
+    p = _mm512_fmadd_pd(p, r, _mm512_set1_pd(1.0 / 3628800.0));
+    p = _mm512_fmadd_pd(p, r, _mm512_set1_pd(1.0 / 362880.0));
+    p = _mm512_fmadd_pd(p, r, _mm512_set1_pd(1.0 / 40320.0));
+    p = _mm512_fmadd_pd(p, r, _mm512_set1_pd(1.0 / 5040.0));
+    p = _mm512_fmadd_pd(p, r, _mm512_set1_pd(1.0 / 720.0));
+    p = _mm512_fmadd_pd(p, r, _mm512_set1_pd(1.0 / 120.0));
+    p = _mm512_fmadd_pd(p, r, _mm512_set1_pd(1.0 / 24.0));
+    p = _mm512_fmadd_pd(p, r, _mm512_set1_pd(1.0 / 6.0));
+    p = _mm512_fmadd_pd(p, r, _mm512_set1_pd(0.5));
+    p = _mm512_fmadd_pd(p, r, _mm512_set1_pd(1.0));
+    p = _mm512_fmadd_pd(p, r, _mm512_set1_pd(1.0));
+    return _mm512_scalef_pd(p, n);
+}
+
+WUBU_TARGET_AVX2 static float k_max_avx2_f32(const float *x, size_t n)
+{
+    __m256 vmax = _mm256_set1_ps(-FLT_MAX);
+    size_t i = 0;
+    for (; i + 7u < n; i += 8u)
+        vmax = _mm256_max_ps(vmax, _mm256_loadu_ps(x + i));
+    float tmp[8];
+    _mm256_storeu_ps(tmp, vmax);
+    float m = -FLT_MAX;
+    for (int k = 0; k < 8; k++) if (tmp[k] > m) m = tmp[k];
+    for (; i < n; i++) if (x[i] > m) m = x[i];
+    return m;
+}
+
+WUBU_TARGET_AVX512 static float k_max_avx512_f32(const float *x, size_t n)
+{
+    __m512 vmax = _mm512_set1_ps(-FLT_MAX);
+    size_t i = 0;
+    for (; i + 15u < n; i += 16u)
+        vmax = _mm512_max_ps(vmax, _mm512_loadu_ps(x + i));
+    float m = _mm512_reduce_max_ps(vmax);
+    for (; i < n; i++) if (x[i] > m) m = x[i];
+    return m;
+}
+
+WUBU_TARGET_AVX2 static double k_exp_sum_avx2(const float *x, float *out, size_t n)
+{
+    double sum = 0.0;
+    size_t i = 0;
+    for (; i + 7u < n; i += 8u) {
+        __m256d a = k_exp256_pd(_mm256_cvtps_pd(_mm_loadu_ps(x + i)));
+        __m256d b = k_exp256_pd(_mm256_cvtps_pd(_mm_loadu_ps(x + i + 4u)));
+        _mm_storeu_ps(out + i, _mm256_cvtpd_ps(a));
+        _mm_storeu_ps(out + i + 4u, _mm256_cvtpd_ps(b));
+        sum += k_hsum256d(a) + k_hsum256d(b);
+    }
+    for (; i < n; i++) {
+        float e = (float)exp((double)x[i]);
+        out[i] = e;
+        sum += (double)e;
+    }
+    return sum;
+}
+
+WUBU_TARGET_AVX512 static double k_exp_sum_avx512(const float *x, float *out, size_t n)
+{
+    __m512d acc = _mm512_setzero_pd();
+    size_t i = 0;
+    for (; i + 15u < n; i += 16u) {
+        __m512d a = k_exp512_pd(_mm512_cvtps_pd(_mm256_loadu_ps(x + i)));
+        __m512d b = k_exp512_pd(_mm512_cvtps_pd(_mm256_loadu_ps(x + i + 8u)));
+        _mm256_storeu_ps(out + i, _mm512_cvtpd_ps(a));
+        _mm256_storeu_ps(out + i + 8u, _mm512_cvtpd_ps(b));
+        acc = _mm512_add_pd(acc, _mm512_add_pd(a, b));
+    }
+    double sum = _mm512_reduce_add_pd(acc);
+    for (; i < n; i++) {
+        float e = (float)exp((double)x[i]);
+        out[i] = e;
+        sum += (double)e;
+    }
+    return sum;
+}
+#endif
+
+static float k_max_f32(const float *x, size_t n)
+{
+#if WUBU_KERNELS_X86
+    switch (k_get_isa()) {
+    case WUBU_KERNEL_ISA_AVX512F: return k_max_avx512_f32(x, n);
+    case WUBU_KERNEL_ISA_AVX2:    return k_max_avx2_f32(x, n);
+    default: break;
+    }
+#endif
+    return k_max_scalar_f32(x, n);
+}
+
+float wubu_kmax_f32(const float *x, size_t n)
+{
+    if (!x || n == 0u) return 0.0f;
+    return k_max_f32(x, n);
+}
+
+double wubu_kexp_sum_f32(const float *x, float *out, size_t n)
+{
+    if (!x || !out || n == 0u) return 0.0;
+#if WUBU_KERNELS_X86
+    switch (k_get_isa()) {
+    case WUBU_KERNEL_ISA_AVX512F: return k_exp_sum_avx512(x, out, n);
+    case WUBU_KERNEL_ISA_AVX2:    return k_exp_sum_avx2(x, out, n);
+    default: break;
+    }
+#endif
+    return k_exp_sum_scalar(x, out, n);
+}
+
+double wubu_kfused_softmax_f32(const float *x, float *out, size_t n)
+{
+    if (!x || !out || n == 0u) return 0.0;
+    float mx = k_max_f32(x, n);
+    if (!isfinite(mx)) {
+        float inv = 1.0f / (float)n;
+        for (size_t i = 0; i < n; i++) out[i] = inv;
+        return 0.0;
+    }
+    for (size_t i = 0; i < n; i++) out[i] = x[i] - mx;
+    double sum = wubu_kexp_sum_f32(out, out, n);
+    if (!(sum > 0.0) || !isfinite(sum)) {
+        float inv = 1.0f / (float)n;
+        for (size_t i = 0; i < n; i++) out[i] = inv;
+        return (double)mx;
+    }
+    float inv = (float)(1.0 / sum);
+    for (size_t i = 0; i < n; i++) out[i] *= inv;
+    return (double)mx + log(sum);
+}
+
 static float k_rms_inv_from_x(const float *x, size_t n, float eps)
 {
     eps = k_eps_floor_f32(eps);

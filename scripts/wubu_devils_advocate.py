@@ -287,7 +287,8 @@ def deep_critic_charges(repo_root, deep) -> list[dict]:
         "None; keep the parity matrix in tests/test_kernels.c." if correct_cover
         else "Extend the GEMM parity matrix to the uncovered mode."))
 
-    large_ok = gm["large_model_shapes_benchmarked"]
+    large_ok = (gm["large_model_shapes_benchmarked"]
+                and gm["scaling_gate_target_present"])
     charges.append(_full_charge(
         "D16", "gemm_scaling",
         "wubu_kfast_gemm_f32 speedups are only measured on small shapes, so a "
@@ -298,13 +299,15 @@ def deep_critic_charges(repo_root, deep) -> list[dict]:
             "max_benchmarked_dim": gm["max_benchmarked_dim"],
             "documented_profile_model": gm["documented_profile_model"],
             "large_model_shapes_benchmarked": gm["large_model_shapes_benchmarked"],
+            "scaling_gate_target_present": gm["scaling_gate_target_present"],
         },
         "The kernel is corrected against a scalar reference at every tested shape and "
         "the 3.48M profile shows packed GEMM at ~61% of samples; absolute throughput is "
-        "recorded in the speedup doc.",
+        "recorded in the speedup doc, and a deterministic 1.2M/8M 1-vs-4-worker scaling "
+        "gate runs explicitly as `make scaling-gate` / Gate D16.",
         "REBUTTED_WITH_PROOF" if large_ok else "NEEDS_STRONGER_GATE",
         "Add a deterministic 1.2M/8M parameter training throughput benchmark (1 vs 4 "
-        "workers) to Gate O." if not large_ok else "None."))
+        "workers) as its own gate." if not large_ok else "None."))
 
     fixed_ok = sb["model_fixed_512_count"] == 0
     charges.append(_full_charge(
@@ -325,6 +328,10 @@ def deep_critic_charges(repo_root, deep) -> list[dict]:
         "None; keep all model scratch dimension-driven." if fixed_ok
         else "Replace the remaining fixed [512] scratch with dimension-sized buffers."))
 
+    simd_ok = (sc["softmax_kernel_calls_in_model"] > 0
+               and sc["rmsnorm_kernel_calls_in_model"] > 0
+               and sc["softmax_kernel_available"]
+               and sc["softmax_microbench_present"])
     charges.append(_full_charge(
         "D18", "scalar_bottleneck",
         "The model core may still contain scalar transcendental loops (softmax, "
@@ -336,13 +343,17 @@ def deep_critic_charges(repo_root, deep) -> list[dict]:
             "gemm_kernel_calls_in_model": sc["gemm_kernel_calls_in_model"],
             "rmsnorm_kernel_calls_in_model": sc["rmsnorm_kernel_calls_in_model"],
             "rmsnorm_kernel_available": sc["rmsnorm_kernel_available"],
+            "softmax_kernel_calls_in_model": sc["softmax_kernel_calls_in_model"],
+            "softmax_kernel_available": sc["softmax_kernel_available"],
+            "softmax_microbench_present": sc["softmax_microbench_present"],
         },
-        "GEMM is offloaded to SIMD kernels and the profile shows GEMM at ~61% of "
-        "samples; the remaining scalar transcendental loops are guard-railed behind "
-        "the -Werror build and measured in the profile.",
-        "NEEDS_STRONGER_GATE",
+        "RMSNorm and the cross-entropy softmax hot path call the runtime-dispatched "
+        "SIMD kernels (wubu_krmsnorm_f32_rrms, wubu_kmax_f32, wubu_kexp_sum_f32), and "
+        "test_kernels.c measures scalar-vs-SIMD speedups with <1e-5 numeric parity.",
+        "REBUTTED_WITH_PROOF" if simd_ok else "NEEDS_STRONGER_GATE",
         "Wire wubu_krmsnorm_f32 / fused softmax kernels into the hot path and add a "
-        "micro-benchmark comparing scalar vs kernel RMSNorm/softmax."))
+        "micro-benchmark comparing scalar vs kernel RMSNorm/softmax."
+        if not simd_ok else "None."))
 
     rep_ok = ps["repeated_cycle_asserted"]
     charges.append(_full_charge(
