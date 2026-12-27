@@ -1,70 +1,49 @@
 # Merge Lane `merge/phase7-l2` — Final Report
 
-## Commits on `merge/phase7-l2` (not pushed; `main` untouched)
+## Result
 
-| Commit | Message |
-|---|---|
-| `4e49c92` | Merge Gate AG paged KV recall (phase7_l2) |
-| `7c0e3bf` | Merge Gate AH fastpath kernel fusion (phase7_l3) |
-| `bf96c54` | Merge Gate AI wubuos tool-use RL environment (phase7_l4) |
-| `0231fdf` | Update README gate counts and honest caveats for Gates AG/AH/AI |
-| `HEAD` | Add final_report.md |
+`merge/phase7-l2` is fast-forwardable onto local `main` (`e194283`, Gate AF):
+`git merge-base --is-ancestor main HEAD` succeeds.
 
-`main` (`5691e68`) is an ancestor of the branch head (clean fast-forward from main).
-The merge was resumed from the in-progress merge of `c5d856c` (Gate AH) and then
-merged `main` (`5691e68`, Gate AI) on top; all four conflict files were resolved
-by strict union.
+- Head SHA: `26dcc4598f9489f33e956dcea5326e9a114509a4`
+- Branch commits added in this pass:
+  - `6035165` — Merge main (Gate AM) into merge/phase7-l2
+  - `26dcc45` — Merge main (Gate AF) into merge/phase7-l2
+
+`main` was at `e5fe3c7` (Gate AM) when the task started, then advanced to
+`e194283` (Gate AF) while gates were running. Both `main` tips were merged in
+strict union so no gate, file, or test from either side was dropped.
 
 ## Conflict resolution (strict union)
 
-- `Makefile` — kept `kv_recall` + `fastpath` + `wubu_os_tool_rl` test suites,
-  and `eval-kv-recall` / `eval-fastpath` / `eval-wubuos-tool-rl` targets.
-- `scripts/wubu_regression_eval.sh` — kept all `gate_ag_*`, `gate_ah_*`,
-  `gate_ai_*` config keys, `gate_AG` / `gate_AH` / `gate_AI` functions, and
-  merged `GATE_DEPS` / `GATE_ORDER` / `SCHEDULE_ORDER` (38 gates, no collisions).
-- `scripts/check_all_headers.sh` — union gate manifest `AG`, `AH`, `AI`
-  (38 regression gates total).
-- `README.md` — union subsystem bullets, docs table, caveats; gate counts
-  updated to 38; Gate AG / AH / AI headline numbers completed with measured values.
+- `Makefile` — kept `kv_recall` and `nemo_opt` test suites plus both sets of eval targets.
+- `scripts/wubu_regression_eval.sh` — kept `gate_AF`, `gate_AG`, `gate_AH`, `gate_AI`,
+  `gate_AM` functions and unioned `GATE_DEPS` / `GATE_ORDER` / `SCHEDULE_ORDER` (40 gates).
+- `scripts/check_all_headers.sh` — union gate manifest `AF`, `AG`, `AH`, `AI`, `AM`.
+- `README.md` — union subsystem bullets, docs table, caveats; gate counts updated to 40.
+- `src/wubu_main.c` — clean auto-merge (Gate AM `--nemo-opt` wiring preserved; no Gate AG wiring existed to conflict).
 
-## Gate verification (this worktree)
+## Gate verification (this worktree, head `26dcc45`)
 
 | Gate | Result |
 |---|---|
 | `make clean && make -j4 all && make -j4 fast` | PASS — 0 warnings (`-Werror`) |
-| `make -j4 test` | PASS — 1450 passed, 0 failed; all suites incl. `test_kv_recall`, `test_fastpath`, `test_wubu_os_tool_rl` |
-| `make -j4 san` (ASan+UBSan+LSan) | PASS — 1450 passed, 0 failed, 0 leaks, 0 UB |
-| `STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh` | PASS — **38 passed, 0 failed** (elapsed 735.0s; digest `03b93b6c2b2e24d51c2a9580b14c00717c52b170488aed0f5930d2b5084170a3`) |
-| `scripts/check_all_headers.sh --json` | PASS — `ok: true`, 42/42 headers, 0 failures |
+| `make -j4 test` | PASS — 37/37 suites (`gate_report_test.json`), 1450 assertions passed, 0 failed |
+| `make -j4 san` (ASan+UBSan+LSan) | PASS — 37/37 suites (`gate_report_san.json`), 1450 assertions passed, 0 findings |
+| `scripts/check_all_headers.sh --json` | PASS — `ok: true`, 43/43 headers, 0 failures |
+| `STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh` | PASS — **40 passed, 0 failed** (elapsed 822.1s, digest `8475b65f1daac5e4a91aeb46459c24fa342d5339b002ef3190cb9605aed2d228`) |
 
-### Measured Gate AG / AH / AI numbers
+## Caveats
 
-- **Gate AG**: `evicted_paged_recall = 1.000`, `resident_recall = 1.000`,
-  `depth_gap_pp = 0.00`, `disk_reads = 19`, `page_read_bytes = 360448`,
-  `kv_bytes_ratio = 0.34375`, `heldout_bpc_resident = 1.1150`,
-  `heldout_bpc_paged = 1.0508`, `heldout_bpc_delta = -0.0642`,
-  `max_bn2 = 0.0311`, `nan_inf = 0`, haystack gzip `0.580`, unique 5-gram `1.000`.
-- **Gate AH** (AVX-512F+FMA box, CPU-only): RMSNorm `10.9x`, online softmax `8.5x`,
-  parity `1.41e-7` over 14 shapes, 0 scalar exp/log on the hot path,
-  full-model `162,821 tok/s` vs `102,409 tok/s` scalar (`1.59x`),
-  BPC delta `3.3e-9`, 4-worker scaling `3.99x` (per-core drop `0.19%`).
-- **Gate AI**: held-out success `98.0%` vs `5.0%` control (`+93.0 pp`) over
-  40 held-out tasks / 300 GRPO steps, AUC `1.000`, Brier `0.003`,
-  `unsafe_accepted = 0` (24/24 rejected), `malformed = 0`,
-  `journal_mismatches = 0`, `determinism_diffs = 0`, `max_bn2 = 0.002`,
-  2,880 episodes.
-
-## Caveats (honest, unchanged)
-
-- Gate AG: deterministic synthetic high-entropy haystack fixtures, CPU-only,
-  not a trained long-context checkpoint; `wubu_kv_recall` is not wired into
-  `wubu_main.c` (KV paging disabled preserves the prior inference path);
-  not yet red-team audited.
-- Gate AH: speedups are CPU-only and hardware-specific (AVX-512F+FMA here);
-  wired behind `WuBuConfig.fastpath` (default `0`) with no CLI switch; not yet
-  red-team audited.
-- Gate AI: internal planner policy on seeded synthetic tool tasks (held-out
-  changes the task seed domain), not a live `wubu_fast` checkpoint; not wired
-  into `wubu_main.c`/`wubuos`; not yet red-team audited.
-- Binaries committed: none (untracked test binaries removed). Not pushed to GitHub;
-  `/workspace/WuBuPreTrain` main untouched.
+- One earlier regression attempt failed Gate F1 on `wubu_qwen_eval.py --self-test`
+  (rc=256) because another agent's regression run in `/workspace/WuBuPreTrain`
+  collided on fixed `/tmp` paths. After that run exited, the rerun passed
+  `test_standards_gate` 38/38 and the full harness 40/40.
+- `main` advanced mid-task; after the final `26dcc45` merge, `main` remains an
+  ancestor of HEAD. If `main` advances again, another union merge is required.
+- Gates remain honest but limited: Gate AM (`wubu_nemo_opt.c`) is wired via
+  `--nemo-opt` with tiny-model BPC evidence and AdamW still beats Riemannian Muon
+  at 24 steps; Gate AG (`wubu_kv_recall.c`) uses synthetic fixtures and is not wired
+  into `wubu_main.c`; Gate AI (`wubu_os_tool_rl.c`) uses seeded synthetic tasks;
+  Gate AF (`scripts/wubu_skill_curriculum.py`) is a standalone Python harness.
+- Nothing was pushed; `/workspace/WuBuPreTrain` (`main`) was not touched.
