@@ -139,7 +139,7 @@ TEST_EXTRA_SRCS := src/wubu_ball_moe.c \
 TEST_SUITES := aether_sync ball_moe ball_ssm ball_ttc bitball byte_patch curriculum dory_mother_seed \
                fastgemm flex_infer flex_train hive_mesh hyper_rl kernels kv_recall kvfs_pager math_plato_distill mla_canvas \
                mtp_spec nemo_data nemo_guard_eval nemo_gym nemo_opt nemo_speech omni_bridge omni_reason omni_systems omni_unify omni_world physics_scale \
-               plato_absorb riemann_opt rlvr_kvfs_tool standards_gate wizard_distill wizard_train wubu_gpu_backend \
+               plato_absorb riemann_opt rlvr_kvfs_tool standards_gate wizard_distill wizard_geodesic_blend wizard_train wubu_gpu_backend \
                wubu_os wubu_os_agent wubu_os_tool_rl wubu_pretrain fastpath
 TEST_BINS        := $(addprefix test_,$(TEST_SUITES))
 TEST_SAN_BINS    := $(addsuffix _san,$(TEST_BINS))
@@ -176,7 +176,7 @@ SERIAL_BATCH   := $(filter $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(T
 
 .PHONY: all fast wubu-model wubu-fast stream test test-all test-parallel test-cached \
         san san-all san-strict ubsan tsan eval-regress sniff eval-wubuos eval-wizard-train \
-        eval-wizard-distill \
+        eval-wizard-distill eval-wizard-blend \
         demo bench data corpus clean \
         check-headers gate gate-config gate-report gate-manifest gate-replay gate-oracle \
         gate-fuzz gate-artifacts artifact-budget bench-scale scaling-gate make-parallel-runner \
@@ -685,6 +685,11 @@ eval-wizard-distill: test_wizard_distill
 	  --max-merge-bpc-delta $(WUBU_WIZARD_DISTILL_MAX_MERGE_BPC_DELTA) \
 	  --bn2-max $(WUBU_WIZARD_DISTILL_BN2_MAX) \
 	  --max-sniff-regress-pp $(WUBU_WIZARD_DISTILL_MAX_SNIFF_REGRESS_PP)
+
+# Phase 12 Lane 4: geodesic multi-teacher teacher-logit blending gate.
+eval-wizard-blend: test_wizard_geodesic_blend wubu_wizard_train
+	python3 scripts/wubu_wizard_geodesic_blend_gate.py \
+	  --bin ./wubu_wizard_train --test-bin ./test_wizard_geodesic_blend
 
 demo: wubu_pretrain
 	./wubu_pretrain --demo

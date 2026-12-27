@@ -509,6 +509,21 @@ double wubu_seq_distill_grad(const WuBuModel *m,
                              float **scratch_buf,
                              size_t *scratch_cap);
 
+/* One distillation sequence against caller-supplied blended teacher logits
+ * ([seq_len x vocab], row-major float).  Reuses the temperature-scaled KL
+ * path so a Poincare-ball teacher blend can drive the student gradient. */
+double wubu_seq_distill_target_grad(const WuBuModel *m,
+                                    const uint8_t *tokens,
+                                    size_t seq_len,
+                                    uint32_t active_loops,
+                                    const float *target_logits,
+                                    double temperature,
+                                    double *grad_accum,
+                                    double *out_max_ball_norm2,
+                                    float **scratch_buf,
+                                    size_t *scratch_cap,
+                                    double *out_kl);
+
 /* Gradient of the single final-position cross-entropy loss:
  *   -log p(tokens[n_tokens-1] | tokens[0..n_tokens-2]).
  * Only the last prediction contributes to grad_accum (useful for RL policy
@@ -525,6 +540,13 @@ int wubu_seq_logits(const WuBuModel *m,
                          size_t seq_len,
                          uint32_t active_loops,
                          float *out_logits_256);
+
+/* Analytic all-position logits [seq_len x vocab] for ensemble distillation. */
+int wubu_seq_logits_all(const WuBuModel *m,
+                        const uint8_t *tokens,
+                        size_t seq_len,
+                        uint32_t active_loops,
+                        float *out_logits_all);
 
 /* Geometric boundary pressure (max c_h ||h||^2 over the hyperbolic state). */
 int wubu_probe_geometric_bn2(const WuBuModel *m,

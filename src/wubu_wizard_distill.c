@@ -10,6 +10,7 @@
 #include "wubu_plato_absorb.h"
 #include "wubu_rlvr.h"
 #include "wubu_opt.h"
+#include "wubu_space.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -136,6 +137,13 @@ void wubu_wizard_distill_default_cfg(WuBuWizardDistillConfig *cfg)
     cfg->geo_weight = 0.05;
     cfg->adv_scale = 0.1;
     cfg->advantage_eps = 1e-8;
+
+    cfg->blend_mode = WUBU_WIZARD_BLEND_GEODESIC;
+    cfg->blend_normalize = 1u;
+    cfg->teacher_ensemble = 1u;
+    cfg->blend_curvature = 0.0;
+    cfg->blend_max_norm_ratio = 0.0;
+    cfg->blend_temperature = 0.0;
     cfg->lr_max = 0.003;
     cfg->lr_min = 0.001;
     cfg->weight_decay = 0.01;
@@ -498,6 +506,224 @@ double wubu_wizard_distill_logit_kl(const WuBuWizardDistillConfig *cfg,
 }
 
 /* ------------------------------------------------------------------------- *
+ * Geodesic / tangent teacher-logit blending (fail closed)
+ * ------------------------------------------------------------------------- */
+
+static int wizd_center_vector(double *v, uint32_t vocab, double eps,
+                              uint32_t normalize, double *out_norm)
+{
+    if (!v || vocab == 0u || !(eps > 0.0)) return -1;
+    double mean = 0.0;
+    for (uint32_t i = 0u; i < vocab; i++) mean += v[i];
+    mean /= (double)vocab;
+    double norm2 = 0.0;
+    for (uint32_t i = 0u; i < vocab; i++) {
+        double c = v[i] - mean;
+        if (!isfinite(c)) return -1;
+        v[i] = c;
+        norm2 += c * c;
+    }
+    double norm = sqrt(norm2);
+    if (out_norm) *out_norm = norm;
+    if (normalize) {
+        if (norm > eps) {
+            double inv = 1.0 / norm;
+            for (uint32_t i = 0u; i < vocab; i++) v[i] *= inv;
+        } else {
+            for (uint32_t i = 0u; i < vocab; i++) v[i] = 0.0;
+        }
+    }
+    return 0;
+}
+
+static int wizd_rescale_norm(double *v, uint32_t vocab, double target_norm,
+                             double eps)
+{
+    if (!v || vocab == 0u) return -1;
+    double n2 = 0.0;
+    for (uint32_t i = 0u; i < vocab; i++) n2 += v[i] * v[i];
+    double n = sqrt(n2);
+    if (!(n > eps) || !(target_norm > 0.0)) return 0;
+    double scale = target_norm / n;
+    if (!isfinite(scale)) return -1;
+    for (uint32_t i = 0u; i < vocab; i++) {
+        v[i] *= scale;
+        if (!isfinite(v[i])) return -1;
+    }
+    return 0;
+}
+
+int wubu_wizard_distill_blend_logits(const WuBuWizardLogitBlendConfig *bcfg,
+                                     const WuBuWizardTeacherLogit *teachers,
+                                     size_t n_teachers,
+                                     uint32_t vocab,
+                                     double *out_logits)
+{
+    if (!bcfg || !teachers || !out_logits || n_teachers == 0u || vocab == 0u)
+        return -1;
+    if (bcfg->mode != WUBU_WIZARD_BLEND_FLAT &&
+        bcfg->mode != WUBU_WIZARD_BLEND_TANGENT &&
+        bcfg->mode != WUBU_WIZARD_BLEND_GEODESIC) return -1;
+    if (!isfinite(bcfg->curvature) || !(bcfg->curvature > 0.0)) return -1;
+    if (!isfinite(bcfg->max_norm_ratio) || !(bcfg->max_norm_ratio > 0.0) ||
+        !(bcfg->max_norm_ratio < 1.0)) return -1;
+    if (!isfinite(bcfg->temperature) || !(bcfg->temperature > 0.0)) return -1;
+    if (!isfinite(bcfg->eps) || !(bcfg->eps > 0.0) || !(bcfg->eps < 1.0))
+        return -1;
+
+    double total_w = 0.0;
+    for (size_t k = 0u; k < n_teachers; k++) {
+        if (!teachers[k].logits) return -1;
+        if (teachers[k].modality != WUBU_WIZARD_MODALITY_LOGITS &&
+            teachers[k].modality != WUBU_WIZARD_MODALITY_PROBS) return -1;
+        if (!isfinite(teachers[k].weight) || !(teachers[k].weight > 0.0))
+            return -1;
+        total_w += teachers[k].weight;
+    }
+    if (!(total_w > 0.0) || !isfinite(total_w)) return -1;
+
+    double *conv = (double *)malloc(n_teachers * (size_t)vocab * sizeof(double));
+    double *acc = (double *)calloc((size_t)vocab, sizeof(double));
+    double *ball = NULL;
+    double *norms = (double *)calloc(n_teachers, sizeof(double));
+    const double **points = NULL;
+    double *mid = NULL;
+    double *tan = NULL;
+    if (!conv || !acc || !norms) {
+        free(conv); free(acc); free(norms);
+        return -1;
+    }
+
+    int rc = 0;
+    for (size_t k = 0u; k < n_teachers; k++) {
+        const double *src = teachers[k].logits;
+        double *dst = conv + k * (size_t)vocab;
+        if (teachers[k].modality == WUBU_WIZARD_MODALITY_LOGITS) {
+            for (uint32_t i = 0u; i < vocab; i++) {
+                if (!isfinite(src[i])) { rc = -1; break; }
+                dst[i] = src[i];
+            }
+        } else {
+            double sum = 0.0;
+            for (uint32_t i = 0u; i < vocab; i++) {
+                if (!isfinite(src[i]) || src[i] < 0.0) { rc = -1; break; }
+                sum += src[i];
+            }
+            if (rc == 0 && (!(sum > 0.0) || !isfinite(sum))) rc = -1;
+            for (uint32_t i = 0u; i < vocab && rc == 0; i++) {
+                double p = src[i] / sum;
+                if (p < bcfg->eps) p = bcfg->eps;
+                dst[i] = log(p);
+                if (!isfinite(dst[i])) rc = -1;
+            }
+        }
+        if (rc != 0) break;
+    }
+    if (rc != 0) goto cleanup;
+
+    if (n_teachers == 1u) {
+        memcpy(out_logits, conv, (size_t)vocab * sizeof(double));
+        goto cleanup;
+    }
+
+    if (bcfg->mode == WUBU_WIZARD_BLEND_FLAT) {
+        for (size_t k = 0u; k < n_teachers; k++) {
+            double w = teachers[k].weight;
+            const double *src = conv + k * (size_t)vocab;
+            for (uint32_t i = 0u; i < vocab; i++) acc[i] += w * src[i];
+        }
+        for (uint32_t i = 0u; i < vocab; i++) {
+            out_logits[i] = acc[i] / total_w;
+            if (!isfinite(out_logits[i])) { rc = -1; break; }
+        }
+        goto cleanup;
+    }
+
+    ball = (double *)malloc(n_teachers * (size_t)vocab * sizeof(double));
+    points = (const double **)malloc(n_teachers * sizeof(double *));
+    mid = (double *)malloc((size_t)vocab * sizeof(double));
+    if (bcfg->mode == WUBU_WIZARD_BLEND_TANGENT)
+        tan = (double *)malloc((size_t)vocab * sizeof(double));
+    if (!ball || !points || !mid ||
+        (bcfg->mode == WUBU_WIZARD_BLEND_TANGENT && !tan)) {
+        rc = -1;
+        goto cleanup;
+    }
+
+    double mean_norm = 0.0;
+    for (size_t k = 0u; k < n_teachers; k++) {
+        double *v = conv + k * (size_t)vocab;
+        double norm = 0.0;
+        if (wizd_center_vector(v, vocab, bcfg->eps, bcfg->normalize,
+                               &norm) != 0) { rc = -1; break; }
+        norms[k] = norm;
+        mean_norm += teachers[k].weight * norm;
+        double *bp = ball + k * (size_t)vocab;
+        if (wubu_absorb_exp0(v, vocab, bcfg->curvature,
+                             bcfg->max_norm_ratio, bcfg->eps, bp) != 0) {
+            rc = -1;
+            break;
+        }
+        points[k] = bp;
+    }
+    if (rc != 0) goto cleanup;
+    if (total_w > 0.0) mean_norm /= total_w;
+
+    if (bcfg->mode == WUBU_WIZARD_BLEND_TANGENT) {
+        for (size_t k = 0u; k < n_teachers; k++) {
+            if (wubu_absorb_log0(ball + k * (size_t)vocab, vocab,
+                                 bcfg->curvature, bcfg->eps, tan) != 0) {
+                rc = -1;
+                break;
+            }
+            double w = teachers[k].weight;
+            for (uint32_t i = 0u; i < vocab; i++) acc[i] += w * tan[i];
+        }
+        if (rc == 0) {
+            for (uint32_t i = 0u; i < vocab; i++) {
+                out_logits[i] = acc[i] / total_w;
+                if (!isfinite(out_logits[i])) { rc = -1; break; }
+            }
+        }
+    } else {
+        double weights_stack[64];
+        double *weights = (n_teachers <= 64u) ? weights_stack
+                                              : (double *)malloc(n_teachers * sizeof(double));
+        if (!weights) rc = -1;
+        if (rc == 0) {
+            for (size_t k = 0u; k < n_teachers; k++) weights[k] = teachers[k].weight;
+            wubu_einstein_midpoint_poincare(bcfg->curvature, points, weights,
+                                            (int)n_teachers, mid, vocab);
+            for (uint32_t i = 0u; i < vocab; i++) {
+                if (!isfinite(mid[i])) { rc = -1; break; }
+            }
+            if (rc == 0 &&
+                wubu_absorb_log0(mid, vocab, bcfg->curvature, bcfg->eps,
+                                 out_logits) != 0) rc = -1;
+            if (rc == 0 && bcfg->normalize)
+                rc = wizd_rescale_norm(out_logits, vocab, mean_norm, bcfg->eps);
+        }
+        if (weights != weights_stack) free(weights);
+    }
+
+    if (rc == 0) {
+        for (uint32_t i = 0u; i < vocab; i++) {
+            if (!isfinite(out_logits[i])) { rc = -1; break; }
+        }
+    }
+
+cleanup:
+    free(conv);
+    free(acc);
+    free(norms);
+    free(ball);
+    free(points);
+    free(mid);
+    free(tan);
+    return rc;
+}
+
+/* ------------------------------------------------------------------------- *
  * Optimizer with interior-ball guard
  * ------------------------------------------------------------------------- */
 
@@ -615,6 +841,65 @@ static uint32_t wizd_argmax(const double *x, uint32_t n)
     return best;
 }
 
+static uint32_t wizd_consensus_argmax(const double *stack, size_t n_teachers,
+                                      uint32_t vocab)
+{
+    if (!stack || n_teachers == 0u || vocab == 0u) return 0u;
+    if (n_teachers > 64u) return 0u;
+    uint32_t tops[64];
+    for (size_t k = 0u; k < n_teachers; k++)
+        tops[k] = wizd_argmax(stack + k * (size_t)vocab, vocab);
+    uint32_t best = tops[0];
+    size_t best_votes = 0u;
+    for (size_t k = 0u; k < n_teachers; k++) {
+        size_t votes = 0u;
+        for (size_t j = 0u; j < n_teachers; j++)
+            if (tops[j] == tops[k]) votes++;
+        if (votes > best_votes) { best_votes = votes; best = tops[k]; }
+    }
+    return best;
+}
+
+static void wizd_teacher_blend_cfg(const WuBuWizardDistillConfig *cfg, double c,
+                                   WuBuWizardLogitBlendConfig *out)
+{
+    out->mode = cfg->blend_mode;
+    out->curvature = (isfinite(cfg->blend_curvature) && cfg->blend_curvature > 0.0)
+                   ? cfg->blend_curvature : c;
+    out->max_norm_ratio = (isfinite(cfg->blend_max_norm_ratio) &&
+                           cfg->blend_max_norm_ratio > 0.0 &&
+                           cfg->blend_max_norm_ratio < 1.0)
+                        ? cfg->blend_max_norm_ratio : cfg->max_norm_ratio;
+    out->temperature = (isfinite(cfg->blend_temperature) &&
+                        cfg->blend_temperature > 0.0)
+                     ? cfg->blend_temperature : cfg->temperature;
+    out->eps = cfg->eps;
+    out->normalize = cfg->blend_normalize;
+}
+
+static int wizd_blend_teacher_logits(const WuBuWizardLogitBlendConfig *bcfg,
+                                     const WuBuModel *const *teachers,
+                                     size_t n_teachers,
+                                     const uint8_t *seq, size_t T,
+                                     uint32_t vocab,
+                                     double *blend_out,
+                                     double *scratch)
+{
+    if (n_teachers == 0u || !teachers) return -1;
+    if (n_teachers == 1u) return wizd_seq_logits2(teachers[0], seq, T, blend_out);
+    if (n_teachers > 64u) return -1;
+    WuBuWizardTeacherLogit views[64];
+    for (size_t k = 0u; k < n_teachers; k++) {
+        double *row = scratch + k * (size_t)vocab;
+        if (wizd_seq_logits2(teachers[k], seq, T, row) != 0) return -1;
+        views[k].logits = row;
+        views[k].weight = 1.0;
+        views[k].modality = WUBU_WIZARD_MODALITY_LOGITS;
+    }
+    return wubu_wizard_distill_blend_logits(bcfg, views, n_teachers, vocab,
+                                            blend_out);
+}
+
 typedef struct {
     double bpc;
     size_t windows;
@@ -663,14 +948,17 @@ typedef struct {
     size_t tokens;
 } WizdEvalPair;
 
-static int wizd_eval_pair(const WuBuModel *student, const WuBuModel *teacher,
+static int wizd_eval_pair(const WuBuModel *student,
+                          const WuBuModel *const *teachers, size_t n_teachers,
+                          const WuBuWizardLogitBlendConfig *bcfg,
                           const uint8_t *data, size_t data_len,
                           size_t eval_tokens, size_t stride_req,
                           WizdEvalPair *out)
 {
-    if (!student || !teacher || !data || !out) return -1;
+    if (!student || !teachers || n_teachers == 0u || !bcfg || !data || !out)
+        return -1;
     memset(out, 0, sizeof(*out));
-    if (student->cfg.vocab_size != teacher->cfg.vocab_size) return -1;
+    if (student->cfg.vocab_size != teachers[0]->cfg.vocab_size) return -1;
     size_t T = (size_t)student->cfg.ctx_len;
     if (T == 0u || data_len <= T) return -1;
     size_t stride = stride_req ? stride_req : T;
@@ -678,7 +966,13 @@ static int wizd_eval_pair(const WuBuModel *student, const WuBuModel *teacher,
     uint32_t V = student->cfg.vocab_size;
     double *ls = (double *)malloc((size_t)V * sizeof(double));
     double *lt = (double *)malloc((size_t)V * sizeof(double));
-    if (!ls || !lt) { free(ls); free(lt); return -1; }
+    double *tbuf = (n_teachers > 1u)
+                  ? (double *)malloc(n_teachers * (size_t)V * sizeof(double))
+                  : NULL;
+    if (!ls || !lt || (n_teachers > 1u && !tbuf)) {
+        free(ls); free(lt); free(tbuf);
+        return -1;
+    }
 
     size_t limit = eval_tokens ? (eval_tokens / stride) : SIZE_MAX;
     if (limit == 0u) limit = 1u;
@@ -687,7 +981,8 @@ static int wizd_eval_pair(const WuBuModel *student, const WuBuModel *teacher,
     int rc = 0;
     for (size_t off = 0u; off + T < data_len && n < limit; off += stride) {
         if (wizd_seq_logits2(student, data + off, T, ls) != 0 ||
-            wizd_seq_logits2(teacher, data + off, T, lt) != 0) {
+            wizd_blend_teacher_logits(bcfg, teachers, n_teachers,
+                                      data + off, T, V, lt, tbuf) != 0) {
             rc = -1;
             break;
         }
@@ -696,11 +991,14 @@ static int wizd_eval_pair(const WuBuModel *student, const WuBuModel *teacher,
         if (!isfinite(ces) || !isfinite(cet)) { rc = -1; break; }
         sum_s += ces;
         sum_t += cet;
-        if (wizd_argmax(ls, V) == wizd_argmax(lt, V)) agree++;
+        if (wizd_argmax(ls, V) ==
+            (n_teachers > 1u ? wizd_consensus_argmax(tbuf, n_teachers, V)
+                             : wizd_argmax(lt, V))) agree++;
         n++;
     }
     free(ls);
     free(lt);
+    free(tbuf);
     if (rc != 0 || n == 0u) return -1;
     out->bpc = sum_s / (double)n;
     out->teacher_bpc = sum_t / (double)n;
@@ -710,7 +1008,9 @@ static int wizd_eval_pair(const WuBuModel *student, const WuBuModel *teacher,
     return 0;
 }
 
-static int wizd_cont_accuracy(const WuBuModel *student, const WuBuModel *teacher,
+static int wizd_cont_accuracy(const WuBuModel *student,
+                              const WuBuModel *const *teachers, size_t n_teachers,
+                              const WuBuWizardLogitBlendConfig *bcfg,
                               const uint8_t *data, size_t data_len,
                               size_t probe_count, uint32_t cont_len,
                               uint64_t seed, double *out_acc,
@@ -718,7 +1018,8 @@ static int wizd_cont_accuracy(const WuBuModel *student, const WuBuModel *teacher
 {
     if (out_acc) *out_acc = 0.0;
     if (out_bytes) *out_bytes = 0u;
-    if (!student || !teacher || !data || !out_acc) return -1;
+    if (!student || !teachers || n_teachers == 0u || !bcfg || !data || !out_acc)
+        return -1;
     size_t T = (size_t)student->cfg.ctx_len;
     if (T == 0u || data_len <= T + 1u || probe_count == 0u || cont_len == 0u) {
         return -1;
@@ -726,8 +1027,14 @@ static int wizd_cont_accuracy(const WuBuModel *student, const WuBuModel *teacher
     uint32_t V = student->cfg.vocab_size;
     double *ls = (double *)malloc((size_t)V * sizeof(double));
     double *lt = (double *)malloc((size_t)V * sizeof(double));
+    double *tbuf = (n_teachers > 1u)
+                  ? (double *)malloc(n_teachers * (size_t)V * sizeof(double))
+                  : NULL;
     uint8_t *seq = (uint8_t *)malloc(T + cont_len + 1u);
-    if (!ls || !lt || !seq) { free(ls); free(lt); free(seq); return -1; }
+    if (!ls || !lt || !seq || (n_teachers > 1u && !tbuf)) {
+        free(ls); free(lt); free(tbuf); free(seq);
+        return -1;
+    }
 
     size_t span = data_len - T - 1u;
     uint64_t rng = seed ? seed : UINT64_C(0x5755425557495A);
@@ -741,7 +1048,8 @@ static int wizd_cont_accuracy(const WuBuModel *student, const WuBuModel *teacher
         size_t len = T;
         for (uint32_t g = 0u; g < cont_len; g++) {
             if (wizd_seq_logits2(student, seq, len, ls) != 0 ||
-                wizd_seq_logits2(teacher, seq, len, lt) != 0) {
+                wizd_blend_teacher_logits(bcfg, teachers, n_teachers,
+                                          seq, len, V, lt, tbuf) != 0) {
                 rc = -1;
                 break;
             }
@@ -755,6 +1063,7 @@ static int wizd_cont_accuracy(const WuBuModel *student, const WuBuModel *teacher
     }
     free(ls);
     free(lt);
+    free(tbuf);
     free(seq);
     if (rc != 0 || total == 0u) return -1;
     *out_acc = (double)matches / (double)total;
@@ -788,20 +1097,27 @@ static void wizd_sniff_prompt(uint32_t family, size_t item, size_t len,
     }
 }
 
-static int wizd_sniff_eval(const WuBuModel *student, const WuBuModel *teacher,
+static int wizd_sniff_eval(const WuBuModel *student,
+                           const WuBuModel *const *teachers, size_t n_teachers,
+                           const WuBuWizardLogitBlendConfig *bcfg,
                            size_t items, size_t ctx_len, uint64_t seed,
                            double out_pct[3])
 {
-    if (!student || !teacher || !out_pct || items == 0u || ctx_len == 0u) {
+    if (!student || !teachers || n_teachers == 0u || !bcfg || !out_pct ||
+        items == 0u || ctx_len == 0u) {
         return -1;
     }
     uint32_t V = student->cfg.vocab_size;
     double *ls = (double *)malloc((size_t)V * sizeof(double));
     double *lt = (double *)malloc((size_t)V * sizeof(double));
+    double *tbuf = (n_teachers > 1u)
+                  ? (double *)malloc(n_teachers * (size_t)V * sizeof(double))
+                  : NULL;
     uint8_t *prompt = (uint8_t *)malloc(ctx_len);
-    if (!ls || !lt || !prompt) {
+    if (!ls || !lt || !prompt || (n_teachers > 1u && !tbuf)) {
         free(ls);
         free(lt);
+        free(tbuf);
         free(prompt);
         return -1;
     }
@@ -811,17 +1127,21 @@ static int wizd_sniff_eval(const WuBuModel *student, const WuBuModel *teacher,
         for (size_t i = 0u; i < items; i++) {
             wizd_sniff_prompt(f, i, ctx_len, seed, prompt);
             if (wizd_seq_logits2(student, prompt, ctx_len, ls) != 0 ||
-                wizd_seq_logits2(teacher, prompt, ctx_len, lt) != 0) {
+                wizd_blend_teacher_logits(bcfg, teachers, n_teachers,
+                                          prompt, ctx_len, V, lt, tbuf) != 0) {
                 rc = -1;
                 break;
             }
-            if (wizd_argmax(ls, V) == wizd_argmax(lt, V)) agree++;
+            if (wizd_argmax(ls, V) ==
+                (n_teachers > 1u ? wizd_consensus_argmax(tbuf, n_teachers, V)
+                                 : wizd_argmax(lt, V))) agree++;
         }
         if (rc != 0) break;
         out_pct[f] = 100.0 * (double)agree / (double)items;
     }
     free(ls);
     free(lt);
+    free(tbuf);
     free(prompt);
     return rc;
 }
@@ -1023,7 +1343,9 @@ static int wizd_final_logits(const WuBuModel *m, const uint8_t *seq, size_t T,
     return wizd_seq_logits2(m, seq, T, out);
 }
 
-static int wizd_distill_loop(WuBuModel *student, const WuBuModel *teacher,
+static int wizd_distill_loop(WuBuModel *student,
+                             const WuBuModel *const *teachers,
+                             size_t n_teachers,
                              const uint8_t *corpus, size_t corpus_len,
                              const double *donor_ball, size_t donor_rows,
                              const WuBuWizardDistillConfig *cfg,
@@ -1036,7 +1358,7 @@ static int wizd_distill_loop(WuBuModel *student, const WuBuModel *teacher,
     if (out_geo_loss) *out_geo_loss = 0.0;
     if (out_max_kl) *out_max_kl = 0.0;
     if (out_last_loss) *out_last_loss = 0.0;
-    if (!student || !teacher || !corpus || !cfg) return -1;
+    if (!student || !teachers || n_teachers == 0u || !corpus || !cfg) return -1;
     if (cfg->distill_steps == 0u || cfg->batch_size == 0u) return -1;
 
     size_t T = (size_t)student->cfg.ctx_len;
@@ -1050,7 +1372,12 @@ static int wizd_distill_loop(WuBuModel *student, const WuBuModel *teacher,
     dcfg.temperature = cfg->temperature;
     dcfg.curvature = c;
     dcfg.infonce = 0.0;
-    if (wubu_model_distill_attach(student, teacher, &dcfg) != 0) return -1;
+    if (n_teachers == 1u &&
+        wubu_model_distill_attach(student, teachers[0], &dcfg) != 0) return -1;
+
+    WuBuWizardLogitBlendConfig bcfg;
+    wizd_teacher_blend_cfg(cfg, c, &bcfg);
+    const bool ensemble = (n_teachers > 1u);
 
     double *grad_kl = (double *)calloc(n, sizeof(double));
     double *grad_geo = (double *)calloc(n, sizeof(double));
@@ -1059,6 +1386,16 @@ static int wizd_distill_loop(WuBuModel *student, const WuBuModel *teacher,
     double *av = (double *)calloc(n, sizeof(double));
     double *ls = (double *)malloc((size_t)V * sizeof(double));
     double *lt = (double *)malloc((size_t)V * sizeof(double));
+    double *lt_stack = ensemble
+                     ? (double *)malloc(n_teachers * T * (size_t)V * sizeof(double))
+                     : NULL;
+    float *zt_one = ensemble
+                  ? (float *)malloc(T * (size_t)V * sizeof(float))
+                  : NULL;
+    float *zt_targets = ensemble
+                      ? (float *)malloc((size_t)cfg->batch_size * T * (size_t)V *
+                                        sizeof(float))
+                      : NULL;
     size_t seq_stride = T + 1u;
     uint8_t *seqs = (uint8_t *)malloc((size_t)cfg->batch_size * seq_stride);
     double *rewards = (double *)malloc((size_t)cfg->batch_size * sizeof(double));
@@ -1068,7 +1405,8 @@ static int wizd_distill_loop(WuBuModel *student, const WuBuModel *teacher,
 
     int rc = 0;
     if (!grad_kl || !grad_geo || !tmp || !am || !av || !ls || !lt ||
-        !seqs || !rewards || !adv) {
+        !seqs || !rewards || !adv ||
+        (ensemble && (!lt_stack || !zt_one || !zt_targets))) {
         rc = -1;
     }
 
@@ -1099,10 +1437,47 @@ static int wizd_distill_loop(WuBuModel *student, const WuBuModel *teacher,
                 rc = -1;
                 break;
             }
-            if (wizd_final_logits(student, seq, T, ls) != 0 ||
-                wizd_final_logits(teacher, seq, T, lt) != 0) {
+            if (wizd_final_logits(student, seq, T, ls) != 0) {
                 rc = -1;
                 break;
+            }
+            if (ensemble) {
+                float *zrow = zt_targets + (size_t)b * T * (size_t)V;
+                for (size_t k = 0u; k < n_teachers && rc == 0; k++) {
+                    if (wubu_seq_logits_all(teachers[k], seq, T,
+                                            wizd_loops(teachers[k]), zt_one) != 0) {
+                        rc = -1;
+                        break;
+                    }
+                    double *dst = lt_stack + k * T * (size_t)V;
+                    for (size_t i = 0u; i < T * (size_t)V; i++) {
+                        if (!isfinite((double)zt_one[i])) { rc = -1; break; }
+                        dst[i] = (double)zt_one[i];
+                    }
+                }
+                for (size_t t = 0u; t < T && rc == 0; t++) {
+                    WuBuWizardTeacherLogit views[64];
+                    for (size_t k = 0u; k < n_teachers; k++) {
+                        views[k].logits = lt_stack + k * T * (size_t)V + t * (size_t)V;
+                        views[k].weight = 1.0;
+                        views[k].modality = WUBU_WIZARD_MODALITY_LOGITS;
+                    }
+                    if (wubu_wizard_distill_blend_logits(&bcfg, views, n_teachers,
+                                                         V, lt) != 0) {
+                        rc = -1;
+                        break;
+                    }
+                    for (uint32_t v = 0u; v < V; v++) {
+                        if (!isfinite(lt[v])) { rc = -1; break; }
+                        zrow[t * (size_t)V + (size_t)v] = (float)lt[v];
+                    }
+                }
+                if (rc != 0) break;
+            } else {
+                if (wizd_final_logits(teachers[0], seq, T, lt) != 0) {
+                    rc = -1;
+                    break;
+                }
             }
             double kl = wubu_wizard_distill_logit_kl(cfg, ls, lt, V);
             if (!(kl >= 0.0)) { rc = -1; break; }
@@ -1127,9 +1502,18 @@ static int wizd_distill_loop(WuBuModel *student, const WuBuModel *teacher,
             const uint8_t *seq = seqs + (size_t)b * seq_stride;
             memset(tmp, 0, n * sizeof(double));
             double bn2 = 0.0;
-            double loss = wubu_seq_distill_grad(student, seq, T, wizd_loops(student),
-                                                tmp, &bn2, 0.0f, &scratch,
-                                                &scratch_cap);
+            double loss = 0.0;
+            if (ensemble) {
+                const float *zrow = zt_targets + (size_t)b * T * (size_t)V;
+                loss = wubu_seq_distill_target_grad(student, seq, T,
+                                                    wizd_loops(student), zrow,
+                                                    cfg->temperature, tmp, &bn2,
+                                                    &scratch, &scratch_cap, NULL);
+            } else {
+                loss = wubu_seq_distill_grad(student, seq, T, wizd_loops(student),
+                                             tmp, &bn2, 0.0f, &scratch,
+                                             &scratch_cap);
+            }
             if (!isfinite(loss) || !isfinite(bn2)) { rc = -1; break; }
             if (bn2 > worst_bn2) worst_bn2 = bn2;
             double weight = 1.0 + cfg->adv_scale * adv[b];
@@ -1209,6 +1593,9 @@ static int wizd_distill_loop(WuBuModel *student, const WuBuModel *teacher,
     free(av);
     free(ls);
     free(lt);
+    free(lt_stack);
+    free(zt_one);
+    free(zt_targets);
     free(seqs);
     free(rewards);
     free(adv);
@@ -1273,18 +1660,29 @@ int wubu_wizard_distill_run(const WuBuWizardDistillConfig *cfg,
     WuBuConfig mcfg;
     if (wubu_wizard_distill_config_to_model(cfg, &mcfg) != 0) return -1;
 
+    size_t n_teachers = cfg->teacher_ensemble ? cfg->teacher_ensemble : 1u;
+    if (n_teachers > 64u) return -1;
+
     uint8_t *train = NULL;
     size_t train_len = 0u;
     uint8_t *val = NULL;
     size_t val_len = 0u;
     WuBuModel student;
     memset(&student, 0, sizeof(student));
-    WuBuModel teacher;
-    memset(&teacher, 0, sizeof(teacher));
-    bool student_live = false, teacher_live = false;
+    WuBuModel *teachers = (WuBuModel *)calloc(n_teachers, sizeof(WuBuModel));
+    bool *teacher_live = (bool *)calloc(n_teachers, sizeof(bool));
+    const WuBuModel **teacher_ptrs =
+        (const WuBuModel **)calloc(n_teachers, sizeof(*teacher_ptrs));
+    bool student_live = false;
     float *pre_merge = NULL;
     double *donor_ball = NULL;
     double *donor_accum = NULL;
+    if (!teachers || !teacher_live || !teacher_ptrs) {
+        free(teachers);
+        free(teacher_live);
+        free(teacher_ptrs);
+        return -1;
+    }
 
     if (cfg->train_path && cfg->train_path[0]) {
         if (wizd_read_file(cfg->train_path, &train, &train_len) != 0) goto cleanup;
@@ -1316,19 +1714,28 @@ int wubu_wizard_distill_run(const WuBuWizardDistillConfig *cfg,
     student_live = true;
     double c = wizd_curvature(&student, cfg);
 
-    if (wubu_init(&teacher, &mcfg, cfg->seed ^ UINT64_C(0x7E57C0DE5EED1234)) != 0) {
-        goto cleanup;
-    }
-    teacher_live = true;
-    double teacher_bn2 = 0.0;
-    if (cfg->teacher_steps > 0u) {
-        if (wizd_train_plain(&teacher, train, train_len, cfg, cfg->teacher_steps,
-                             cfg->teacher_batch, cfg->teacher_lr, c,
-                             &teacher_bn2) != 0) {
-            goto cleanup;
+    for (size_t k = 0u; k < n_teachers; k++) {
+        uint64_t tseed = cfg->seed ^ (UINT64_C(0x7E57C0DE5EED1234) +
+                                      (uint64_t)k * UINT64_C(0x9E3779B97F4A7C15));
+        if (wubu_init(&teachers[k], &mcfg, tseed) != 0) goto cleanup;
+        teacher_live[k] = true;
+        teacher_ptrs[k] = &teachers[k];
+        double teacher_bn2 = 0.0;
+        if (cfg->teacher_steps > 0u) {
+            if (wizd_train_plain(&teachers[k], train, train_len, cfg,
+                                 cfg->teacher_steps, cfg->teacher_batch,
+                                 cfg->teacher_lr, c, &teacher_bn2) != 0) {
+                goto cleanup;
+            }
         }
+        if (!(teacher_bn2 < cfg->bn2_max)) goto cleanup;
     }
-    if (!(teacher_bn2 < cfg->bn2_max)) goto cleanup;
+
+    WuBuWizardLogitBlendConfig bcfg;
+    wizd_teacher_blend_cfg(cfg, c, &bcfg);
+    report->teacher_ensemble = n_teachers;
+    report->blend_mode = cfg->blend_mode;
+    report->blend_normalize = cfg->blend_normalize;
 
     /* Base-model held-out BPC (before any merge). */
     WizdEvalSingle base_ev;
@@ -1338,8 +1745,8 @@ int wubu_wizard_distill_run(const WuBuWizardDistillConfig *cfg,
     report->base_bpc = base_ev.bpc;
 
     /* Base-skill sniff probes (before distillation). */
-    if (wizd_sniff_eval(&student, &teacher, cfg->sniff_items,
-                        (size_t)cfg->ctx_len, cfg->seed,
+    if (wizd_sniff_eval(&student, teacher_ptrs, n_teachers, &bcfg,
+                        cfg->sniff_items, (size_t)cfg->ctx_len, cfg->seed,
                         report->sniff_before) != 0) goto cleanup;
 
     /* Bit-exact pre-merge snapshot. */
@@ -1453,7 +1860,8 @@ int wubu_wizard_distill_run(const WuBuWizardDistillConfig *cfg,
     double last_loss = 0.0;
     const double *geo_target = (report->rollback_triggered ? NULL : donor_accum);
     size_t geo_rows = report->rollback_triggered ? 0u : (size_t)cfg->donor_rows;
-    int drc = wizd_distill_loop(&student, &teacher, train, train_len,
+    int drc = wizd_distill_loop(&student, teacher_ptrs, n_teachers,
+                                train, train_len,
                                 geo_target, geo_rows, cfg, c,
                                 &mean_kl, &geo_loss, &max_kl, &distill_bn2,
                                 &last_loss);
@@ -1469,7 +1877,8 @@ int wubu_wizard_distill_run(const WuBuWizardDistillConfig *cfg,
     /* ---- held-out student/teacher metrics ---- */
     WizdEvalPair pev;
     memset(&pev, 0, sizeof(pev));
-    if (wizd_eval_pair(&student, &teacher, val, val_len, cfg->eval_tokens,
+    if (wizd_eval_pair(&student, teacher_ptrs, n_teachers, &bcfg,
+                       val, val_len, cfg->eval_tokens,
                        cfg->eval_stride, &pev) != 0) goto cleanup;
     report->student_bpc = pev.bpc;
     report->teacher_bpc = pev.teacher_bpc;
@@ -1481,14 +1890,14 @@ int wubu_wizard_distill_run(const WuBuWizardDistillConfig *cfg,
 
     double cont_acc = 0.0;
     size_t cont_bytes = 0u;
-    if (wizd_cont_accuracy(&student, &teacher, val, val_len,
-                           cfg->probe_count, cfg->cont_len, cfg->seed,
-                           &cont_acc, &cont_bytes) != 0) goto cleanup;
+    if (wizd_cont_accuracy(&student, teacher_ptrs, n_teachers, &bcfg,
+                           val, val_len, cfg->probe_count, cfg->cont_len,
+                           cfg->seed, &cont_acc, &cont_bytes) != 0) goto cleanup;
     report->cont_accuracy = cont_acc;
 
     /* Base-skill sniff probes (after distillation). */
-    if (wizd_sniff_eval(&student, &teacher, cfg->sniff_items,
-                        (size_t)cfg->ctx_len, cfg->seed,
+    if (wizd_sniff_eval(&student, teacher_ptrs, n_teachers, &bcfg,
+                        cfg->sniff_items, (size_t)cfg->ctx_len, cfg->seed,
                         report->sniff_after) != 0) goto cleanup;
     double max_reg = 0.0;
     for (uint32_t f = 0u; f < 3u; f++) {
@@ -1504,7 +1913,12 @@ int wubu_wizard_distill_run(const WuBuWizardDistillConfig *cfg,
     wizd_eval_gates(cfg, report);
 
     wubu_free(&student);
-    wubu_free(&teacher);
+    for (size_t k = 0u; k < n_teachers; k++) {
+        if (teacher_live[k]) wubu_free(&teachers[k]);
+    }
+    free(teachers);
+    free(teacher_live);
+    free(teacher_ptrs);
     free(train);
     free(val);
     free(pre_merge);
@@ -1514,7 +1928,12 @@ int wubu_wizard_distill_run(const WuBuWizardDistillConfig *cfg,
 
 cleanup:
     if (student_live) wubu_free(&student);
-    if (teacher_live) wubu_free(&teacher);
+    for (size_t k = 0u; k < n_teachers; k++) {
+        if (teacher_live[k]) wubu_free(&teachers[k]);
+    }
+    free(teachers);
+    free(teacher_live);
+    free(teacher_ptrs);
     free(train);
     free(val);
     free(pre_merge);
@@ -1563,7 +1982,10 @@ int wubu_wizard_distill_write_report(const WuBuWizardDistillConfig *cfg,
     fprintf(f, "    \"min_cont_accuracy\": %.10g,\n", cfg->min_cont_accuracy);
     fprintf(f, "    \"max_merge_bpc_delta\": %.10g,\n", cfg->max_merge_bpc_delta);
     fprintf(f, "    \"bn2_max\": %.10g,\n", cfg->bn2_max);
-    fprintf(f, "    \"max_sniff_regress_pp\": %.10g\n", cfg->max_sniff_regress_pp);
+    fprintf(f, "    \"max_sniff_regress_pp\": %.10g,\n", cfg->max_sniff_regress_pp);
+    fprintf(f, "    \"teacher_ensemble\": %zu,\n", report->teacher_ensemble);
+    fprintf(f, "    \"blend_mode\": %u,\n", report->blend_mode);
+    fprintf(f, "    \"blend_normalize\": %u\n", report->blend_normalize);
     fprintf(f, "  },\n");
     fprintf(f, "  \"metrics\": {\n");
     wizd_json_num(f, "base_bpc", report->base_bpc); fprintf(f, ",\n");
@@ -1587,6 +2009,9 @@ int wubu_wizard_distill_write_report(const WuBuWizardDistillConfig *cfg,
     fprintf(f, "    \"graft_rejected\": %zu,\n", report->graft_rejected);
     fprintf(f, "    \"nan_inf_count\": %llu,\n",
             (unsigned long long)report->nan_inf_count);
+    fprintf(f, "    \"teacher_ensemble\": %zu,\n", report->teacher_ensemble);
+    fprintf(f, "    \"blend_mode\": %u,\n", report->blend_mode);
+    fprintf(f, "    \"blend_normalize\": %u,\n", report->blend_normalize);
     fprintf(f, "    \"rollback_triggered\": %s,\n",
             wizd_bool(report->rollback_triggered));
     fprintf(f, "    \"rollback_restored\": %s,\n",

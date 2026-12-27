@@ -38,6 +38,38 @@
 extern "C" {
 #endif
 
+/* Teacher-logit blending strategy.  FLAT is the historic arithmetic mean;
+ * TANGENT blends the log-mapped ball projections in the tangent space at the
+ * origin; GEODESIC takes the exact Einstein midpoint on the Poincare ball and
+ * maps back through log_0. */
+typedef enum {
+    WUBU_WIZARD_BLEND_FLAT = 0,
+    WUBU_WIZARD_BLEND_TANGENT = 1,
+    WUBU_WIZARD_BLEND_GEODESIC = 2
+} WuBuWizardBlendMode;
+
+/* How a teacher view supplies its logit tensor.  Any other value is rejected
+ * (invalid modality) instead of being silently treated as logits. */
+typedef enum {
+    WUBU_WIZARD_MODALITY_LOGITS = 0,
+    WUBU_WIZARD_MODALITY_PROBS = 1
+} WuBuWizardTeacherModality;
+
+typedef struct {
+    const double *logits;    /* [vocab]; NULL => missing tensor (rejected)  */
+    double        weight;    /* finite, > 0                                 */
+    uint32_t      modality;  /* WuBuWizardTeacherModality                   */
+} WuBuWizardTeacherLogit;
+
+typedef struct {
+    uint32_t mode;             /* WuBuWizardBlendMode                       */
+    double   curvature;        /* > 0                                       */
+    double   max_norm_ratio;   /* interior bound in (0,1)                   */
+    double   temperature;      /* > 0; used for PROBS -> log-prob mapping   */
+    double   eps;              /* numerical stability floor in (0,1)        */
+    uint32_t normalize;        /* 1 => unit-sphere each teacher direction   */
+} WuBuWizardLogitBlendConfig;
+
 typedef struct {
     /* ---- model geometry (0 => preset default) ---- */
     uint32_t n_layers;
@@ -85,6 +117,14 @@ typedef struct {
     double   adam_beta2;
     double   adam_eps;
     size_t   warmup_steps;
+
+    /* ---- multi-teacher geodesic logit blend ---- */
+    uint32_t blend_mode;           /* WuBuWizardBlendMode                    */
+    uint32_t blend_normalize;      /* 1 => unit-sphere teacher directions    */
+    size_t   teacher_ensemble;     /* 0/1 => single teacher; >1 => ensemble  */
+    double   blend_curvature;      /* 0 => derive from geometry curvature    */
+    double   blend_max_norm_ratio; /* 0 => derive from max_norm_ratio        */
+    double   blend_temperature;    /* 0 => derive from temperature           */
 
     /* ---- teacher reference (trained on the same corpus) ---- */
     uint32_t teacher_steps;
@@ -156,6 +196,11 @@ typedef struct {
     size_t   graft_rejected;
     uint64_t nan_inf_count;
 
+    /* Teacher-logit blend telemetry. */
+    size_t   teacher_ensemble;
+    uint32_t blend_mode;
+    uint32_t blend_normalize;
+
     /* Base-skill preservation (D10/D11/D12 sniff families), percent [0,100]. */
     double   sniff_before[3];
     double   sniff_after[3];
@@ -200,6 +245,16 @@ double wubu_wizard_distill_logit_kl(const WuBuWizardDistillConfig *cfg,
                                     const double *student_logits,
                                     const double *teacher_logits,
                                     uint32_t vocab);
+
+/* Blend teacher logits on the Poincare ball (or its tangent space) instead of
+ * taking a flat average.  Fails closed (-1) on missing logit tensors, invalid
+ * modalities, non-positive/non-finite weights, invalid configuration, or any
+ * non-finite logit value.  out_logits must hold vocab doubles. */
+int  wubu_wizard_distill_blend_logits(const WuBuWizardLogitBlendConfig *bcfg,
+                                      const WuBuWizardTeacherLogit *teachers,
+                                      size_t n_teachers,
+                                      uint32_t vocab,
+                                      double *out_logits);
 
 /* Full merge-once-then-distill run with hard numeric gates. Returns 0 only
  * when every gate passes. */
