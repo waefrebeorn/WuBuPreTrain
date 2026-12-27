@@ -755,7 +755,9 @@ else
 fi
 
 # 8. BLT entropy-driven dynamic byte patching: live train/eval/warm-start + wall-clock BPC comparison
-BLT_SECS="${WUBU_BLT_GATE_SECONDS:-6}"
+# 10s budget (env-overridable) so the entropy-patched run reaches a comparable BPC
+# sample window on loaded 4-core CI boxes instead of timing out at one coarse step.
+BLT_SECS="${WUBU_BLT_GATE_SECONDS:-10}"
 BLT_TRAIN="$WORK/blt_train.txt"
 BLT_VAL="$WORK/blt_val.txt"
 python3 - "$BLT_TRAIN" "$BLT_VAL" <<'PYEOF'

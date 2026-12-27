@@ -5,11 +5,16 @@
  * expression) and emits a machine-readable report for the smoke gate.
  */
 #include "wubu_os.h"
+#include "wubu_os_agent.h"
+#include "wubu_os_tool_rl.h"
+#include "wubu_nemo_speech.h"
 
 #include <errno.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static void print_usage(FILE *f)
 {
@@ -55,6 +60,9 @@ static void print_usage(FILE *f)
         "  --kv-journal               enable KVFS page journal\n"
         "  --kv-sync                  fsync on KVFS writes\n"
         "  --no-kv-recover            disable KVFS recovery on open\n"
+        "  --agent-turn EXPR          run one persistent agent turn (authored workspace journal)\n"
+        "  --tool-rl                  run tool-use RL env + GRPO + held-out evaluation\n"
+        "  --voice-turn               run hyperbolic speech stream + voice-agent tool turn\n"
         "  --json                     emit JSON (default for --smoke)\n"
         "  --help                     show this help\n");
 }
@@ -155,6 +163,8 @@ static void json_escape(FILE *f, const char *s)
 
 static int parse_cli(int argc, char **argv, WuBuOSConfig *cfg,
                      bool *run_smoke, const char **tool_eval,
+                     const char **agent_turn, bool *run_tool_rl,
+                     bool *run_voice_turn,
                      uint64_t *syscalls, bool *json_out)
 {
     for (int i = 1; i < argc; i++) {
@@ -175,6 +185,13 @@ static int parse_cli(int argc, char **argv, WuBuOSConfig *cfg,
         } else if (strcmp(a, "--tool-eval") == 0) {
             if (i + 1 >= argc) return -1;
             *tool_eval = argv[++i];
+        } else if (strcmp(a, "--agent-turn") == 0) {
+            if (i + 1 >= argc) return -1;
+            *agent_turn = argv[++i];
+        } else if (strcmp(a, "--tool-rl") == 0) {
+            *run_tool_rl = true;
+        } else if (strcmp(a, "--voice-turn") == 0) {
+            *run_voice_turn = true;
         } else if (strcmp(a, "--queue-depth") == 0) {
             if (i + 1 >= argc || parse_u32(argv[++i], &cfg->queue_depth) != 0) return -1;
         } else if (strcmp(a, "--workers") == 0) {
@@ -252,6 +269,170 @@ static int parse_cli(int argc, char **argv, WuBuOSConfig *cfg,
     return 0;
 }
 
+/* ------------------------------------------------------------------------- */
+/* Phase 10 plumber wiring: persistent agent, tool-use RL, hyperbolic voice. */
+/* ------------------------------------------------------------------------- */
+
+static int run_agent_turn_mode(const WuBuOSConfig *os_cfg, const char *expr)
+{
+    WuBuOSAgentCfg acfg;
+    wubu_os_agent_default_config(&acfg);
+    acfg.os = *os_cfg;
+    acfg.seed = os_cfg->seed;
+    snprintf(acfg.workspace_root, sizeof(acfg.workspace_root),
+             "/tmp/wubuos_agent_turn_%ld", (long)getpid());
+    if (wubu_os_agent_validate_config(&acfg) != WUBU_OS_OK) {
+        fprintf(stderr, "wubuos: invalid --agent-turn config\n");
+        return 2;
+    }
+    WuBuOSAgent agent;
+    int irc = wubu_os_agent_init(&agent, &acfg);
+    if (irc != WUBU_OS_OK) {
+        fprintf(stderr, "wubuos: agent init failed rc=%d\n", irc);
+        return 1;
+    }
+    int arc = wubu_os_agent_continuation_append(&agent, expr, strlen(expr));
+    WuBuOSAgentTurnResult tr;
+    memset(&tr, 0, sizeof(tr));
+    int trc = wubu_os_agent_turn(&agent, expr, &tr);
+    WuBuOSAgentStats st;
+    memset(&st, 0, sizeof(st));
+    wubu_os_agent_stats(&agent, &st);
+    uint8_t digest[WUBU_OS_AGENT_SHA256_BYTES];
+    memset(digest, 0, sizeof(digest));
+    (void)wubu_os_agent_state_digest(&agent, digest);
+    printf("{\"mode\":\"agent-turn\",\"expr\":\"%s\",\"valid\":%s,\"value\":%lld,"
+           "\"turns\":%llu,\"accepted\":%llu,\"rejected\":%llu,"
+           "\"continuation_bytes\":%llu,\"max_bn2\":%.6f,\"state_digest\":\"",
+           expr, tr.tool_valid ? "true" : "false", (long long)tr.value,
+           (unsigned long long)st.turns,
+           (unsigned long long)st.tool_accepted,
+           (unsigned long long)st.tool_rejected,
+           (unsigned long long)st.continuation_bytes_written,
+           st.max_bn2);
+    for (size_t i = 0u; i < sizeof(digest); i++) printf("%02x", digest[i]);
+    printf("\"}\n");
+    bool ok = arc == WUBU_OS_OK && trc == WUBU_OS_OK && tr.tool_valid &&
+              tr.schema_valid && st.max_bn2 <= acfg.interior_bound;
+    wubu_os_agent_destroy(&agent);
+    return ok ? 0 : 1;
+}
+
+static int run_tool_rl_mode(const WuBuOSConfig *os_cfg)
+{
+    WuBuOsToolRlCfg cfg;
+    wubu_os_tool_rl_default_cfg(&cfg);
+    cfg.os = *os_cfg;
+    snprintf(cfg.workspace_root, sizeof(cfg.workspace_root),
+             "/tmp/wubuos_tool_rl_%ld", (long)getpid());
+    cfg.grpo_steps = 12u;
+    cfg.eval_episodes = 16u;
+    cfg.train_tasks = 8u;
+    cfg.held_out_tasks = 8u;
+    cfg.seed = os_cfg->seed;
+    if (wubu_os_tool_rl_validate_cfg(&cfg) != WUBU_OS_OK) {
+        fprintf(stderr, "wubuos: invalid --tool-rl config\n");
+        return 2;
+    }
+    WuBuOsToolRlEnv env;
+    int irc = wubu_os_tool_rl_env_init(&env, &cfg);
+    if (irc != WUBU_OS_OK) {
+        fprintf(stderr, "wubuos: tool-rl env init failed rc=%d\n", irc);
+        return 1;
+    }
+    WuBuOsToolRlPolicy policy;
+    wubu_os_tool_rl_policy_init(&policy);
+    WuBuOsToolRlTrainStats tr;
+    memset(&tr, 0, sizeof(tr));
+    int trc = wubu_os_tool_rl_grpo_train(&env, &policy, &tr);
+    WuBuOsToolRlEvalReport ev;
+    memset(&ev, 0, sizeof(ev));
+    int erc = wubu_os_tool_rl_evaluate(&env, &policy, &ev);
+    uint64_t unsafe_total = 0u, unsafe_rejected = 0u, unsafe_accepted = 0u;
+    int prc = wubu_os_tool_rl_probe_unsafe(&env, cfg.unsafe_probes,
+                                           &unsafe_total, &unsafe_rejected,
+                                           &unsafe_accepted);
+    double bn2 = wubu_os_tool_rl_max_bn2(&env);
+    uint8_t digest[WUBU_OS_TOOL_RL_SHA256_BYTES];
+    memset(digest, 0, sizeof(digest));
+    (void)wubu_os_tool_rl_state_digest(&env, digest);
+    printf("{\"mode\":\"tool-rl\",\"steps\":%u,\"reward_before\":%.4f,"
+           "\"reward_after\":%.4f,\"heldout_successes\":%llu,"
+           "\"heldout_episodes\":%llu,\"unsafe_total\":%llu,"
+           "\"unsafe_rejected\":%llu,\"unsafe_accepted\":%llu,"
+           "\"max_bn2\":%.6f,\"finite\":%d,\"state_digest\":\"",
+           tr.steps_completed, tr.reward_before, tr.reward_after,
+           (unsigned long long)ev.held_out_successes,
+           (unsigned long long)ev.held_out_episodes,
+           (unsigned long long)unsafe_total,
+           (unsigned long long)unsafe_rejected,
+           (unsigned long long)unsafe_accepted, bn2, tr.finite);
+    for (size_t i = 0u; i < sizeof(digest); i++) printf("%02x", digest[i]);
+    printf("\"}\n");
+    bool ok = trc == WUBU_OS_OK && erc == WUBU_OS_OK && prc == WUBU_OS_OK &&
+              tr.finite != 0 && unsafe_accepted == 0u && bn2 <= cfg.interior_bound;
+    wubu_os_tool_rl_env_destroy(&env);
+    return ok ? 0 : 1;
+}
+
+static int run_voice_turn_mode(const WuBuOSConfig *os_cfg)
+{
+    WuBuSpeechCfg scfg;
+    wubu_speech_default_cfg(&scfg);
+    WuBuVoiceTurn turn;
+    int irc = wubu_voice_turn_init(&turn, &scfg, os_cfg);
+    if (irc != WUBU_SPEECH_OK) {
+        fprintf(stderr, "wubuos: voice turn init failed rc=%d\n", irc);
+        return 1;
+    }
+    WuBuSpeechEvent ev = WUBU_SPEECH_EVENT_NONE;
+    WuBuSpeechFrameInfo info;
+    memset(&info, 0, sizeof(info));
+    info.energy = 0.2;
+    info.noise_floor = scfg.vad_energy_floor;
+    info.speech_score = info.energy / (scfg.vad_energy_floor + scfg.eps);
+    info.speech = true;
+    info.token_count = scfg.token_count;
+    for (uint32_t i = 0u; i < info.token_count; i++)
+        info.acoustic_tokens[i] = (5u + i) % scfg.token_levels;
+    int frc = wubu_voice_turn_on_frame(&turn, &info, &ev);
+    if (frc == WUBU_SPEECH_OK) {
+        WuBuSpeechFrameInfo silent = info;
+        silent.energy = 1e-6;
+        silent.speech = false;
+        silent.speech_score = 0.0;
+        silent.token_count = 0u;
+        frc = wubu_voice_turn_on_frame(&turn, &silent, &ev);
+    }
+    char expr[WUBU_SPEECH_MAX_TOOL_EXPR];
+    expr[0] = '\0';
+    int brc = (frc == WUBU_SPEECH_OK) ? wubu_voice_turn_build_expr(&turn, expr, sizeof(expr)) : frc;
+    int64_t value = -1;
+    int crc = (brc == WUBU_SPEECH_OK) ? wubu_voice_turn_commit(&turn, &value) : brc;
+
+    WuBuSpeechStream stream;
+    int src = wubu_speech_stream_init(&stream, &scfg);
+    uint32_t n_rec = 0u;
+    if (src == WUBU_SPEECH_OK) {
+        double in[64], rec[64];
+        for (size_t i = 0u; i < 64u; i++)
+            in[i] = 0.4 * sin(6.28318530717958647692 * 440.0 * (double)i / (double)scfg.sample_rate);
+        WuBuSpeechFrameInfo finfo;
+        memset(&finfo, 0, sizeof(finfo));
+        src = wubu_speech_stream_feed(&stream, in, 64u, rec, 64u, &n_rec, &finfo);
+        wubu_speech_stream_destroy(&stream);
+    }
+    printf("{\"mode\":\"voice-turn\",\"expr\":\"%s\",\"value\":%lld,"
+           "\"tool_submitted\":%u,\"tool_accepted\":%u,\"tool_rejected\":%u,"
+           "\"stream_rc\":%d,\"stream_out\":%u}\n",
+           expr, (long long)value, turn.tool_turns_submitted,
+           turn.tool_turns_accepted, turn.tool_turns_rejected, src, n_rec);
+    bool ok = frc == WUBU_SPEECH_OK && brc == WUBU_SPEECH_OK &&
+              crc == WUBU_SPEECH_OK && turn.tool_turns_accepted >= 1u &&
+              src == WUBU_SPEECH_OK;
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
     WuBuOSConfig cfg;
@@ -259,12 +440,23 @@ int main(int argc, char **argv)
     bool run_smoke = false;
     bool json_out = false;
     const char *tool_eval = NULL;
+    const char *agent_turn = NULL;
+    bool run_tool_rl = false;
+    bool run_voice_turn = false;
     uint64_t syscalls = 0u;
 
-    if (parse_cli(argc, argv, &cfg, &run_smoke, &tool_eval, &syscalls, &json_out) != 0) {
+    if (parse_cli(argc, argv, &cfg, &run_smoke, &tool_eval, &agent_turn,
+                  &run_tool_rl, &run_voice_turn, &syscalls, &json_out) != 0) {
         print_usage(stderr);
         return 2;
     }
+
+    if (agent_turn)
+        return run_agent_turn_mode(&cfg, agent_turn);
+    if (run_tool_rl)
+        return run_tool_rl_mode(&cfg);
+    if (run_voice_turn)
+        return run_voice_turn_mode(&cfg);
 
     if (tool_eval) {
         WuBuOSToolResult tr;

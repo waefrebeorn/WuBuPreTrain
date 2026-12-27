@@ -283,9 +283,9 @@ void wubu_world_gyration(double c, const double *u, const double *v,
                          const double *w, double *out, size_t dim)
 {
     if (!u || !v || !w || !out || dim == 0) return;
-    double *sum_uv = (double *)malloc(dim * sizeof(double));
-    double *v_plus_w = (double *)malloc(dim * sizeof(double));
-    double *inner = (double *)malloc(dim * sizeof(double));
+    double *sum_uv = (double *)calloc(dim, sizeof(double));
+    double *v_plus_w = (double *)calloc(dim, sizeof(double));
+    double *inner = (double *)calloc(dim, sizeof(double));
     if (!sum_uv || !v_plus_w || !inner) {
         free(sum_uv);
         free(v_plus_w);

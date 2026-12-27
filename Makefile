@@ -115,20 +115,20 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_os_tool_rl.c \
         src/wubu_gpu_backend.c \
         src/wubu_fastpath.c \
-        src/wubu_nemo_speech.c
+        src/wubu_nemo_speech.c \
+        src/wubu_flex_train.c \
+        src/wubu_omni_reason.c \
+        src/wubu_omni_systems.c \
+        src/wubu_omni_unify.c \
+        src/wubu_omni_world.c
 
 TEST_EXTRA_SRCS := src/wubu_ball_moe.c \
                    src/wubu_ball_ssm.c \
                    src/wubu_ball_ttc.c \
-  src/wubu_flex_train.c \
   src/wubu_bitball.c \
                    src/wubu_curriculum.c \
                    src/wubu_hive_mesh.c \
                    src/wubu_kernels.c \
-                   src/wubu_omni_reason.c \
-                   src/wubu_omni_systems.c \
-                   src/wubu_omni_unify.c \
-                   src/wubu_omni_world.c \
                    src/wubu_riemann_opt.c \
                    src/wubu_nemo_opt.c
 
@@ -136,7 +136,7 @@ TEST_SUITES := aether_sync ball_moe ball_ssm ball_ttc bitball byte_patch curricu
                fastgemm flex_infer flex_train hive_mesh hyper_rl kernels kv_recall kvfs_pager math_plato_distill mla_canvas \
                mtp_spec nemo_opt nemo_speech omni_bridge omni_reason omni_systems omni_unify omni_world physics_scale \
                plato_absorb riemann_opt rlvr_kvfs_tool standards_gate wizard_distill wizard_train wubu_gpu_backend \
-               wubu_os wubu_os_agent wubu_os_tool_rl wubu_pretrain fastpath
+               wubu_os wubu_os_agent wubu_os_tool_rl wubu_pretrain fastpath plumber_e2e
 TEST_BINS        := $(addprefix test_,$(TEST_SUITES))
 TEST_SAN_BINS    := $(addsuffix _san,$(TEST_BINS))
 TEST_UBSAN_BINS  := $(addsuffix _ubsan,$(TEST_BINS))
@@ -681,6 +681,15 @@ eval-wizard-distill: test_wizard_distill
 	  --max-merge-bpc-delta $(WUBU_WIZARD_DISTILL_MAX_MERGE_BPC_DELTA) \
 	  --bn2-max $(WUBU_WIZARD_DISTILL_BN2_MAX) \
 	  --max-sniff-regress-pp $(WUBU_WIZARD_DISTILL_MAX_SNIFF_REGRESS_PP)
+
+# Gate AS: Phase 10 full-system plumber check. Fails closed when any production
+# src/*.c module is unwired (tests-only / dead) or any CLI flag is parsed but
+# never consumed, and runs the unified end-to-end pipeline test.
+.PHONY: eval-plumber
+eval-plumber: wubu_fast wubuos_fast test_plumber_e2e
+	python3 scripts/wubu_plumber_check.py
+	./scripts/check_all_headers.sh --json
+	./test_plumber_e2e
 
 demo: wubu_pretrain
 	./wubu_pretrain --demo
