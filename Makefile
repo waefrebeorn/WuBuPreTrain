@@ -148,6 +148,7 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_os_schedule_restore.c \
         src/wubu_os_trusted_clock.c \
         src/wubu_os_task_stop.c \
+        src/wubu_os_perm_monitor.c \
         src/wubu_gpu_backend.c \
         src/wubu_fastpath.c \
         src/wubu_nemo_speech.c \
@@ -178,7 +179,8 @@ TEST_SUITES := aether_sync anti_larp ball_moe ball_ssm ball_ttc bitball byte_pat
                wubu_os_resume wubu_os_tool_rl wubu_os_shell wubu_os_step_perm wubu_pretrain fastpath plumber_e2e \
                wubu_os_effect_outbox wubu_os_cap_delegate wubu_os_fetched wubu_os_taint_log \
                wubu_os_versioned_memory wubu_os_note_prov wubu_os_restricted_view wubu_os_fd_table wubu_os_mediate \
-               wubu_os_schedule_restore wubu_os_trusted_clock wubu_os_task_stop wubu_os_error_channel
+               wubu_os_schedule_restore wubu_os_trusted_clock wubu_os_task_stop wubu_os_error_channel \
+               wubu_os_perm_monitor
 TEST_BINS        := $(addprefix test_,$(TEST_SUITES))
 TEST_SAN_BINS    := $(addsuffix _san,$(TEST_BINS))
 TEST_UBSAN_BINS  := $(addsuffix _ubsan,$(TEST_BINS))
@@ -233,13 +235,15 @@ eval-wubuos-agent eval-aether-sync eval-wubuos-tool-rl eval-teacher-pool eval-wu
         eval-wubuos-mediate
 eval-wubuos-agent eval-aether-sync eval-wubuos-tool-rl eval-wubuos-schedule-restore eval-teacher-pool \
         eval-anti-larp eval-wubuos-trusted-clock
+eval-wubuos-agent eval-aether-sync eval-wubuos-tool-rl eval-wubuos-task-stop eval-teacher-pool eval-anti-larp \
+        eval-wubuos-error-channel
 .PHONY: all fast wubu-model wubu-fast stream test test-all test-parallel test-cached san san-all san-strict ubsan \
         tsan eval-regress sniff eval-wubuos eval-wizard-train eval-wizard-distill wubu_fast_san demo bench data \
         corpus clean showcase showcase-quick check-headers gate gate-config gate-report gate-manifest gate-replay \
         gate-oracle gate-fuzz gate-artifacts artifact-budget bench-scale scaling-gate make-parallel-runner \
-        eval-live-standards eval-kernel-scaling eval-hyper-rl eval-kv-recall eval-fastgemm eval-fastpath
-eval-wubuos-agent eval-aether-sync eval-wubuos-tool-rl eval-wubuos-task-stop eval-teacher-pool eval-anti-larp \
-        eval-wubuos-error-channel
+        eval-live-standards eval-kernel-scaling eval-hyper-rl eval-kv-recall eval-fastgemm eval-fastpath \
+        eval-wubuos-agent eval-aether-sync eval-wubuos-tool-rl eval-wubuos-perm-monitor eval-teacher-pool \
+        eval-anti-larp
 
 all: wubu_pretrain wubu wubuos wubu_wizard_train wubu_os_view $(CORE_TEST_BINS)
 	@set -e; for f in wubu_pretrain wubu wubuos wubu_wizard_train wubu_os_view $(CORE_TEST_BINS); do \
@@ -665,6 +669,25 @@ eval-wubuos-error-channel: test_wubu_os_error_channel
 	python3 scripts/wubu_os_error_channel_gate.py \
 	  --binary ./test_wubu_os_error_channel \
 	  --json-out $(WUBU_GATE_DIR)/wubuos_error_channel_gate.json
+# Phase 15 Lane 5: wubuos structured-field permission monitor (deny-wins,
+# text-free decision, deterministic hash-chained decision trace).
+WUBU_OS_PERM_MONITOR_SEED               ?= 20261227
+WUBU_OS_PERM_MONITOR_TRACE_CAPACITY     ?= 64
+WUBU_OS_PERM_MONITOR_AGENT_TEXT_MAX     ?= 128
+WUBU_OS_PERM_MONITOR_TEXT_VARIANTS      ?= 6
+WUBU_OS_PERM_MONITOR_MIN_CONTRACT_CASES ?= 12
+WUBU_OS_PERM_MONITOR_MIN_DECISIONS      ?= 20
+WUBU_OS_PERM_MONITOR_OUT_JSON           ?= $(WUBU_GATE_DIR)/wubuos_perm_monitor_gate.json
+eval-wubuos-perm-monitor: test_wubu_os_perm_monitor
+	python3 scripts/wubu_os_perm_monitor_gate.py \
+	  --binary ./test_wubu_os_perm_monitor \
+	  --seed "$(WUBU_OS_PERM_MONITOR_SEED)" \
+	  --trace-capacity "$(WUBU_OS_PERM_MONITOR_TRACE_CAPACITY)" \
+	  --agent-text-max "$(WUBU_OS_PERM_MONITOR_AGENT_TEXT_MAX)" \
+	  --text-variants "$(WUBU_OS_PERM_MONITOR_TEXT_VARIANTS)" \
+	  --min-contract-cases "$(WUBU_OS_PERM_MONITOR_MIN_CONTRACT_CASES)" \
+	  --min-decisions "$(WUBU_OS_PERM_MONITOR_MIN_DECISIONS)" \
+	  --json-out "$(WUBU_OS_PERM_MONITOR_OUT_JSON)"
 
 # Gate AR: multi-key teacher/embedding RLHF pool (offline deterministic tests).
 WUBU_TEACHER_POOL_OUT_JSON    ?= $(WUBU_GATE_DIR)/teacher_pool_result.json
