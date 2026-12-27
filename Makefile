@@ -112,7 +112,8 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_os_agent.c \
         src/wubu_os_tool_rl.c \
         src/wubu_gpu_backend.c \
-        src/wubu_fastpath.c
+        src/wubu_fastpath.c \
+        src/wubu_nemo_speech.c
 
 TEST_EXTRA_SRCS := src/wubu_ball_moe.c \
                    src/wubu_ball_ssm.c \
@@ -131,7 +132,7 @@ TEST_EXTRA_SRCS := src/wubu_ball_moe.c \
 
 TEST_SUITES := aether_sync ball_moe ball_ssm ball_ttc bitball byte_patch curriculum dory_mother_seed \
                fastgemm flex_infer flex_train hive_mesh hyper_rl kernels kvfs_pager math_plato_distill mla_canvas \
-               mtp_spec nemo_opt omni_bridge omni_reason omni_systems omni_unify omni_world physics_scale \
+               mtp_spec nemo_opt nemo_speech omni_bridge omni_reason omni_systems omni_unify omni_world physics_scale \
                plato_absorb riemann_opt rlvr_kvfs_tool standards_gate wizard_train wubu_gpu_backend \
                wubu_os wubu_os_agent wubu_os_tool_rl wubu_pretrain fastpath
 TEST_BINS        := $(addprefix test_,$(TEST_SUITES))
