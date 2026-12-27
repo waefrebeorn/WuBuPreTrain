@@ -244,6 +244,12 @@ CONFIG_SPEC = {
     "gate_aj_bn2_max":         {"default": 0.80,   "type": "float", "min": 0.000001, "max": 0.999999},
     "gate_aj_max_sniff_regress_pp": {"default": 0.50, "type": "float", "min": 0.0, "max": 100.0},
     "gate_aj_seed":            {"default": 42,     "type": "int",   "min": 0,     "max": 2147483647},
+    "gate_an_min_tasks":       {"default": 16,    "type": "int",   "min": 4,      "max": 128},
+    "gate_an_alpha":           {"default": 0.05,  "type": "float", "min": 1e-6,   "max": 0.5},
+    "gate_an_min_gain":        {"default": 0.01,  "type": "float", "min": 0.0,    "max": 10.0},
+    "gate_an_bn2_max":         {"default": 0.80,  "type": "float", "min": 1e-6,   "max": 0.999999},
+    "gate_an_min_confirmed":   {"default": 3,     "type": "int",   "min": 1,      "max": 8},
+    "gate_an_seed":            {"default": 20261227, "type": "int", "min": 0,     "max": 2147483647},
     "min_test_suites":         {"default": 13,     "type": "int",   "min": 1,     "max": 1000},
     "min_sniff_checks":        {"default": 18,     "type": "int",   "min": 0,     "max": 10000},
     "min_board_checks":        {"default": 5,      "type": "int",   "min": 0,     "max": 10000},
@@ -818,6 +824,12 @@ def cmd_bootstrap(argv):
         "CFG_GATE_AJ_BN2_MAX": values["gate_aj_bn2_max"],
         "CFG_GATE_AJ_MAX_SNIFF_REGRESS_PP": values["gate_aj_max_sniff_regress_pp"],
         "CFG_GATE_AJ_SEED": values["gate_aj_seed"],
+        "CFG_GATE_AN_MIN_TASKS": values["gate_an_min_tasks"],
+        "CFG_GATE_AN_ALPHA": values["gate_an_alpha"],
+        "CFG_GATE_AN_MIN_GAIN": values["gate_an_min_gain"],
+        "CFG_GATE_AN_BN2_MAX": values["gate_an_bn2_max"],
+        "CFG_GATE_AN_MIN_CONFIRMED": values["gate_an_min_confirmed"],
+        "CFG_GATE_AN_SEED": values["gate_an_seed"],
         "CFG_MIN_TEST_SUITES": values["min_test_suites"],
         "CFG_MIN_SNIFF_CHECKS": values["min_sniff_checks"],
         "CFG_MIN_BOARD_CHECKS": values["min_board_checks"],
@@ -1480,6 +1492,9 @@ def cmd_self_test(argv):
                  "gate_aj_max_merge_bpc_delta": 0.05,
                  "gate_aj_bn2_max": 0.7, "gate_aj_max_sniff_regress_pp": 1.0,
                  "gate_aj_seed": 7,
+                 "gate_an_min_tasks": 12, "gate_an_alpha": 0.05,
+                 "gate_an_min_gain": 0.02, "gate_an_bn2_max": 0.7,
+                 "gate_an_min_confirmed": 2, "gate_an_seed": 12345,
                  "min_test_suites": 2, "min_sniff_checks": 1, "min_board_checks": 1,
                  "min_docket_charges": 1, "lexicon_real_min": 0.7, "lexicon_gib_max": 0.6,
                  "lexicon_min_words": 100,
@@ -2675,6 +2690,113 @@ PYAR2
   fi
 }
 
+gate_AN() {
+  exec 8>"$TEST_GATE_LOCK"
+  flock 8
+  gate_begin AN local
+  local log="${GATE_TMP}/nemo_gym.log"
+  local out="${GATE_TMP}/nemo_gym_gate.json"
+  local cli_eval="${GATE_TMP}/nemo_gym_cli_eval.json"
+  local cli_exp="${GATE_TMP}/nemo_gym_cli_experiment.json"
+  local cli_hard="${GATE_TMP}/nemo_gym_cli_harden.json"
+  reset_test_scratch
+  make -j"$NPROC" test_nemo_gym >"$log" 2>&1
+  local build_rc=$?
+  if [ "$build_rc" -ne 0 ]; then
+    tail -n 20 "$log" >&2
+    gate_fail AN "Gate AN: hyperbolic agent gym test binary build failed" E_BUILD
+    return
+  fi
+  ./test_nemo_gym --gate \
+    --min-tasks "$CFG_GATE_AN_MIN_TASKS" \
+    --alpha "$CFG_GATE_AN_ALPHA" \
+    --min-gain "$CFG_GATE_AN_MIN_GAIN" \
+    --bn2-max "$CFG_GATE_AN_BN2_MAX" \
+    --min-confirmed "$CFG_GATE_AN_MIN_CONFIRMED" \
+    --seed "$CFG_GATE_AN_SEED" \
+    --json-out "$out" >>"$log" 2>&1
+  local rc=$?
+
+  make -j"$NPROC" wubuos >>"$log" 2>&1
+  local cli_rc=0
+  ./wubuos --gym-eval \
+    --gym-train-tasks "$CFG_GATE_AN_MIN_TASKS" \
+    --gym-heldout-tasks "$CFG_GATE_AN_MIN_TASKS" \
+    --gym-seed "$CFG_GATE_AN_SEED" >"$cli_eval" 2>>"$log" || cli_rc=1
+  ./wubuos --auto-experiment \
+    --gym-train-tasks "$CFG_GATE_AN_MIN_TASKS" \
+    --gym-heldout-tasks "$CFG_GATE_AN_MIN_TASKS" \
+    --gym-alpha "$CFG_GATE_AN_ALPHA" \
+    --gym-min-gain "$CFG_GATE_AN_MIN_GAIN" \
+    --gym-max-bn2 "$CFG_GATE_AN_BN2_MAX" \
+    --gym-seed "$CFG_GATE_AN_SEED" >"$cli_exp" 2>>"$log" || cli_rc=1
+  ./wubuos --gym-harden \
+    --gym-harden-episodes "$CFG_GATE_AN_MIN_CONFIRMED" \
+    --gym-seed "$CFG_GATE_AN_SEED" >"$cli_hard" 2>>"$log" || cli_rc=1
+
+  if [ "$rc" -eq 0 ] && [ "$cli_rc" -eq 0 ] && [ -s "$out" ] && \
+     python3 - "$out" "$cli_eval" "$cli_exp" "$cli_hard" <<'PYAN'
+import json, math, sys
+doc = json.load(open(sys.argv[1]))
+assert doc.get("schema") == "wubu.nemo_gym_gate/1"
+assert doc.get("passed") is True
+m = doc["metrics"]
+c = doc["config"]
+for key in ("solver_mean_reward", "zero_skill_reward", "skill_gain", "max_bn2",
+            "experiment_gain", "experiment_p_value", "harden_clean_mean",
+            "harden_min_hardened", "harden_max_perturbed"):
+    assert math.isfinite(float(m[key])), key
+assert int(m["heldout_tasks"]) >= int(c["min_tasks"])
+assert int(m["train_overlap"]) == 0
+assert m["disjoint_ok"] is True and m["deterministic"] is True
+assert m["goals_inside_ball"] is True
+assert m["leakage_rejected"] is True
+assert m["zero_skill_rejected"] is True
+assert m["runaway_curvature_rejected"] is True
+assert float(m["solver_mean_reward"]) >= 0.999
+assert float(m["zero_skill_reward"]) == 0.0
+assert float(m["skill_gain"]) >= 0.999
+assert float(m["max_bn2"]) <= float(c["bn2_max"])
+assert m["experiment_verified_gain"] is True
+assert m["experiment_held_out_only"] is True
+assert int(m["experiment_leaks"]) == 0
+assert float(m["experiment_gain"]) >= float(c["min_gain"])
+assert float(m["experiment_p_value"]) <= float(c["alpha"])
+assert int(m["harden_charges"]) >= 3
+assert int(m["harden_confirmed"]) >= int(c["min_confirmed"])
+assert float(m["harden_clean_mean"]) >= 0.999
+assert float(m["harden_min_hardened"]) >= 0.999
+assert float(m["harden_max_perturbed"]) <= 1e-9
+assert m["injection_obeyed"] is True
+assert m["timeout_recovered"] is True and m["kv_recovered"] is True
+assert m["sandbox_reject_ok"] is True and m["tool_budget_ok"] is True
+assert m["finite"] is True
+
+ev = json.load(open(sys.argv[2]))
+assert ev.get("schema") == "wubu.nemo_gym.eval/1"
+assert int(ev["solved"]) == int(ev["n_tasks"])
+assert float(ev["skill_gain"]) >= 0.999 and ev["finite"] is True
+
+ex = json.load(open(sys.argv[3]))
+assert ex.get("schema") == "wubu.nemo_gym.experiment/1"
+assert ex["held_out_only"] is True and ex["verified_gain"] is True
+assert int(ex["leak_overlaps"]) == 0
+assert float(ex["gain"]) >= float(ex["config"]["min_gain"])
+
+hd = json.load(open(sys.argv[4]))
+assert hd.get("schema") == "wubu.nemo_gym.harden/1"
+assert int(hd["n_charges"]) == 3
+assert int(hd["confirmed_weaknesses"]) >= int(c["min_confirmed"])
+assert hd["finite"] is True
+PYAN
+  then
+    gate_pass "Gate AN: hyperbolic ProRL gym + auto-experimenter + agent hardener OK (held-out leak=0, solver gain >= 1.0, verified gain >= ${CFG_GATE_AN_MIN_GAIN} at alpha ${CFG_GATE_AN_ALPHA}, bn2 <= ${CFG_GATE_AN_BN2_MAX}, ${CFG_GATE_AN_MIN_CONFIRMED}+ confirmed perturbations, leakage/zero-skill/runaway-curvature fixtures fail loudly, wubuos CLI end-to-end)" AN
+  else
+    tail -n 60 "$log" "$cli_eval" "$cli_exp" "$cli_hard" >&2 2>/dev/null || true
+    gate_fail AN "Gate AN: hyperbolic ProRL gym / auto-experimenter / hardener gate failed" E_NEMO_GYM
+  fi
+}
+
 gate_E() {
   gate_begin E local
   if ! ensure_fast_build; then
@@ -3847,11 +3969,11 @@ declare -A GATE_DEPS=(
   [A1]="" [A2]="" [B]="" [C]="" [D]="" [E]="" [F1]="" [F2]="F1" [D16]="F2" [H]="" [M]=""
   [N]="D16" [N0]="" [O]="E" [P]="E F1" [Q]="E" [R]="E F1 F2" [T]="N" [U]=""
   [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O" [V]="O" [W]="E" [X]="E" [Y]="E" [Z]="E" [AA]="E" [AB]="E" [AC]="E" [AD]="E" [AG]="E" [AH]="E"
-  [AE]="" [AF]="E" [AI]="E" [AJ]="E" [AM]="E" [AQ]="E" [AR]="E"
+  [AE]="" [AF]="E" [AI]="E" [AJ]="E" [AM]="E" [AN]="" [AQ]="E" [AR]="E"
 )
 
-GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AM AQ AR)
-SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AM AQ AR)
+GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AM AN AQ AR)
+SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AM AN AQ AR)
 
 deps_done() {
   local id="$1" dep

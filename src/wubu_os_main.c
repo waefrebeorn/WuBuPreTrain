@@ -4,6 +4,7 @@
  * Runs a deterministic bounded syscall workload (or a single trapped tool
  * expression) and emits a machine-readable report for the smoke gate.
  */
+#include "wubu_nemo_gym.h"
 #include "wubu_os.h"
 
 #include <errno.h>
@@ -17,6 +18,9 @@ static void print_usage(FILE *f)
         "Usage:\n"
         "  wubuos --smoke [options]\n"
         "  wubuos --tool-eval EXPR [--tool-max-depth N]\n"
+        "  wubuos --gym-eval [gym options]\n"
+        "  wubuos --auto-experiment [gym options]\n"
+        "  wubuos --gym-harden [gym options]\n"
         "\n"
         "Options:\n"
         "  --queue-depth N            bounded scheduler queue (power of two)\n"
@@ -56,6 +60,23 @@ static void print_usage(FILE *f)
         "  --kv-sync                  fsync on KVFS writes\n"
         "  --no-kv-recover            disable KVFS recovery on open\n"
         "  --json                     emit JSON (default for --smoke)\n"
+        "  --gym-eval                 evaluate a solver policy on held-out tasks\n"
+        "  --auto-experiment          held-out ProRL auto-experimenter loop\n"
+        "  --gym-harden               adversarial agent hardener docket\n"
+        "  --gym-curvature F          Poincare curvature for the gym\n"
+        "  --gym-max-bn2 F            interior ball boundary for the gym\n"
+        "  --gym-potential-scale F    geodesic potential / policy radius fraction\n"
+        "  --gym-adv-temperature F    angular fraction of the policy point\n"
+        "  --gym-train-tasks N        train task count (never scored in eval)\n"
+        "  --gym-heldout-tasks N      held-out task count\n"
+        "  --gym-rounds N             auto-experiment mutation rounds\n"
+        "  --gym-step F               auto-experiment mutation step\n"
+        "  --gym-alpha F              sign-test significance alpha\n"
+        "  --gym-min-gain F           minimum accepted gain per experiment\n"
+        "  --gym-rollout-turns N      multi-turn rollout sandbox budget\n"
+        "  --gym-tool-timeout-ms N    tool timeout threshold in ms\n"
+        "  --gym-harden-episodes N    hardener episodes per perturbation\n"
+        "  --gym-seed N               train seed (held-out seed is derived)\n"
         "  --help                     show this help\n");
 }
 
@@ -153,7 +174,27 @@ static void json_escape(FILE *f, const char *s)
     }
 }
 
+enum {
+    GYM_MODE_NONE = 0,
+    GYM_MODE_EVAL = 1,
+    GYM_MODE_EXPERIMENT = 2,
+    GYM_MODE_HARDEN = 3
+};
+
+static void gym_scale_nesting(WuBuNemoGymConfig *gcfg)
+{
+    static const double fractions[WUBU_GYM_NEST_MAX] = {0.25, 0.50, 0.75, 0.90};
+    for (uint32_t i = 0u; i < WUBU_GYM_NEST_MAX; i++) {
+        gcfg->nesting[i] = gcfg->max_bn2 * fractions[i];
+    }
+    if (gcfg->nesting_depth == 0u) gcfg->nesting_depth = 1u;
+    if (gcfg->nesting_depth > WUBU_GYM_NEST_MAX) {
+        gcfg->nesting_depth = WUBU_GYM_NEST_MAX;
+    }
+}
+
 static int parse_cli(int argc, char **argv, WuBuOSConfig *cfg,
+                     WuBuNemoGymConfig *gcfg, int *gym_mode,
                      bool *run_smoke, const char **tool_eval,
                      uint64_t *syscalls, bool *json_out)
 {
@@ -244,6 +285,45 @@ static int parse_cli(int argc, char **argv, WuBuOSConfig *cfg,
             if (i + 1 >= argc || parse_double(argv[++i], &cfg->max_fairness_skew) != 0) return -1;
         } else if (strcmp(a, "--min-tool-reject-rate") == 0) {
             if (i + 1 >= argc || parse_double(argv[++i], &cfg->min_tool_reject_rate) != 0) return -1;
+        } else if (strcmp(a, "--gym-eval") == 0) {
+            *gym_mode = GYM_MODE_EVAL;
+        } else if (strcmp(a, "--auto-experiment") == 0) {
+            *gym_mode = GYM_MODE_EXPERIMENT;
+        } else if (strcmp(a, "--gym-harden") == 0) {
+            *gym_mode = GYM_MODE_HARDEN;
+        } else if (strcmp(a, "--gym-curvature") == 0) {
+            if (i + 1 >= argc || parse_double(argv[++i], &gcfg->curvature) != 0) return -1;
+        } else if (strcmp(a, "--gym-max-bn2") == 0) {
+            if (i + 1 >= argc || parse_double(argv[++i], &gcfg->max_bn2) != 0) return -1;
+            gym_scale_nesting(gcfg);
+        } else if (strcmp(a, "--gym-potential-scale") == 0) {
+            if (i + 1 >= argc || parse_double(argv[++i], &gcfg->potential_scale) != 0) return -1;
+        } else if (strcmp(a, "--gym-adv-temperature") == 0) {
+            if (i + 1 >= argc || parse_double(argv[++i], &gcfg->adv_temperature) != 0) return -1;
+        } else if (strcmp(a, "--gym-train-tasks") == 0) {
+            if (i + 1 >= argc || parse_u32(argv[++i], &gcfg->train_tasks) != 0) return -1;
+        } else if (strcmp(a, "--gym-heldout-tasks") == 0) {
+            if (i + 1 >= argc || parse_u32(argv[++i], &gcfg->heldout_tasks) != 0) return -1;
+        } else if (strcmp(a, "--gym-rounds") == 0) {
+            if (i + 1 >= argc || parse_u32(argv[++i], &gcfg->experiment_rounds) != 0) return -1;
+        } else if (strcmp(a, "--gym-step") == 0) {
+            if (i + 1 >= argc || parse_double(argv[++i], &gcfg->experiment_step) != 0) return -1;
+        } else if (strcmp(a, "--gym-alpha") == 0) {
+            if (i + 1 >= argc || parse_double(argv[++i], &gcfg->significance_alpha) != 0) return -1;
+        } else if (strcmp(a, "--gym-min-gain") == 0) {
+            if (i + 1 >= argc || parse_double(argv[++i], &gcfg->min_gain) != 0) return -1;
+        } else if (strcmp(a, "--gym-rollout-turns") == 0) {
+            if (i + 1 >= argc || parse_u32(argv[++i], &gcfg->rollout_turns) != 0) return -1;
+        } else if (strcmp(a, "--gym-tool-timeout-ms") == 0) {
+            if (i + 1 >= argc || parse_u32(argv[++i], &gcfg->tool_timeout_ms) != 0) return -1;
+        } else if (strcmp(a, "--gym-harden-episodes") == 0) {
+            if (i + 1 >= argc || parse_u32(argv[++i], &gcfg->harden_episodes) != 0) return -1;
+        } else if (strcmp(a, "--gym-seed") == 0) {
+            uint64_t seed = 0u;
+            if (i + 1 >= argc || parse_u64(argv[++i], &seed) != 0) return -1;
+            gcfg->train_seed = seed;
+            gcfg->heldout_seed = seed + 1u;
+            gcfg->harden_seed = seed ^ 0x5DEECE66Dull;
         } else {
             fprintf(stderr, "wubuos: unknown option '%s'\n", a);
             return -1;
@@ -252,18 +332,94 @@ static int parse_cli(int argc, char **argv, WuBuOSConfig *cfg,
     return 0;
 }
 
+static WuBuGymPolicy gym_solver_policy(const WuBuNemoGymConfig *gcfg)
+{
+    WuBuGymPolicy pol;
+    memset(&pol, 0, sizeof(pol));
+    pol.name = "solver";
+    wubu_gym_knobs_from_config(gcfg, &pol.knobs);
+    pol.skill = 1u;
+    pol.resilience = WUBU_GYM_RESILIENT_ALL;
+    pol.perturb = WUBU_GYM_PERTURB_NONE;
+    return pol;
+}
+
+static int run_gym_mode(int gym_mode, const WuBuNemoGymConfig *gcfg)
+{
+    char err[WUBU_GYM_ERRBUF];
+    int rc = wubu_nemo_gym_validate_config(gcfg, err, sizeof(err));
+    if (rc != WUBU_GYM_OK) {
+        fprintf(stderr, "wubuos: invalid gym config: %s\n", err);
+        return 3;
+    }
+
+    WuBuGymTaskSet train, heldout;
+    rc = wubu_gym_task_set_generate(&train, gcfg, gcfg->train_seed, gcfg->train_tasks);
+    if (rc != WUBU_GYM_OK) {
+        fprintf(stderr, "wubuos: train task generation failed rc=%d\n", rc);
+        return 3;
+    }
+    rc = wubu_gym_task_set_generate(&heldout, gcfg, gcfg->heldout_seed,
+                                    gcfg->heldout_tasks);
+    if (rc != WUBU_GYM_OK) {
+        fprintf(stderr, "wubuos: held-out task generation failed rc=%d\n", rc);
+        return 3;
+    }
+    size_t overlap = 0u;
+    rc = wubu_gym_task_sets_disjoint(&train, &heldout, &overlap);
+    if (rc != WUBU_GYM_OK) {
+        fprintf(stderr, "wubuos: gym leakage: %zu overlapping task ids\n", overlap);
+        return 1;
+    }
+
+    WuBuGymKnobs knobs;
+    wubu_gym_knobs_from_config(gcfg, &knobs);
+    switch (gym_mode) {
+    case GYM_MODE_EVAL: {
+        WuBuGymPolicy pol = gym_solver_policy(gcfg);
+        WuBuGymEvalReport rep;
+        rc = wubu_gym_eval_policy(gcfg, &pol, &heldout, NULL, &rep);
+        (void)wubu_gym_write_eval_json(stdout, gcfg, &rep);
+        return rc == WUBU_GYM_OK ? 0 : 1;
+    }
+    case GYM_MODE_EXPERIMENT: {
+        WuBuGymExperimentReport rep;
+        rc = wubu_gym_auto_experiment(gcfg, &train, &heldout, &rep);
+        (void)wubu_gym_write_experiment_json(stdout, gcfg, &rep);
+        return (rc == WUBU_GYM_OK && rep.verified_gain) ? 0 : 1;
+    }
+    case GYM_MODE_HARDEN: {
+        WuBuGymHardenReport rep;
+        rc = wubu_gym_harden(gcfg, &knobs, &rep);
+        (void)wubu_gym_write_harden_json(stdout, &rep);
+        return rc == WUBU_GYM_OK ? 0 : 1;
+    }
+    default:
+        break;
+    }
+    return 2;
+}
+
 int main(int argc, char **argv)
 {
     WuBuOSConfig cfg;
     wubu_os_default_config(&cfg);
+    WuBuNemoGymConfig gcfg;
+    wubu_nemo_gym_default_config(&gcfg);
+    int gym_mode = GYM_MODE_NONE;
     bool run_smoke = false;
     bool json_out = false;
     const char *tool_eval = NULL;
     uint64_t syscalls = 0u;
 
-    if (parse_cli(argc, argv, &cfg, &run_smoke, &tool_eval, &syscalls, &json_out) != 0) {
+    if (parse_cli(argc, argv, &cfg, &gcfg, &gym_mode, &run_smoke, &tool_eval,
+                  &syscalls, &json_out) != 0) {
         print_usage(stderr);
         return 2;
+    }
+
+    if (gym_mode != GYM_MODE_NONE) {
+        return run_gym_mode(gym_mode, &gcfg);
     }
 
     if (tool_eval) {
