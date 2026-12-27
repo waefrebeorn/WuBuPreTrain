@@ -73,6 +73,7 @@ MANIFEST = {
         "wubu_byte_patch.h",
         "wubu_curriculum.h",
         "wubu_elastic_loop.h",
+        "wubu_fastgemm.h",
         "wubu_flex_infer.h",
         "wubu_flex_train.h",
         "wubu_hive.h",
@@ -89,6 +90,7 @@ MANIFEST = {
         "wubu_omni_world.h",
         "wubu_opt.h",
         "wubu_os.h",
+        "wubu_os_agent.h",
         "wubu_physics_scale.h",
         "wubu_plato_absorb.h",
         "wubu_plato_key.h",
@@ -101,7 +103,7 @@ MANIFEST = {
         "wubu_wizard_shard.h",
     ],
     "regression_gates": [
-        "A1", "A2", "AA", "B", "C", "D", "D16", "E", "F1", "F2", "G", "H", "I", "J", "K",
+        "A1", "A2", "AA", "AB", "AD", "B", "C", "D", "D16", "E", "F1", "F2", "G", "H", "I", "J", "K",
         "L", "M", "N", "N0", "O", "P", "Q", "R", "S", "T", "V", "W", "Y", "Z",
     ],
     "safety_gates": [
