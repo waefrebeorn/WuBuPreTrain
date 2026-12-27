@@ -154,3 +154,13 @@ any violated invariant. Planted-failing fixtures that must trip:
 
 `STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh` runs Gate `AO` with
 thresholds read from `CONFIG_SPEC` (`gate_ao_*`).
+
+## Caveats
+
+- Gate AO is wired into `src/wubu_main.c` via `--nemo-curate` on the
+  `wubu_fast --stream-stdin` path; curation spills the filtered stream to a
+  temporary file for `wubu_train_stream`.
+- Dedup, quality, PII redaction, PGM-SDG diversity, DP synthesizer, and UserSim
+  separation metrics come from deterministic internal CPU fixtures; real-corpus
+  curation quality is still pending.
+- Gate AO has not yet received an independent red-team audit.

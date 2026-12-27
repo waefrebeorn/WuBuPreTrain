@@ -142,3 +142,13 @@ make -j4 san
 ./scripts/check_all_headers.sh --json
 STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh
 ```
+
+## Caveats
+
+- Gate AP is wired into `wubu_fast` via `--guardrails` / `--lens-json` only on
+  the single-prompt inference path (not the REPL, streaming, or speculative MTP
+  path).
+- Guardrails / Switchyard / Evaluator / Trace Compass checks are deterministic
+  unit fixtures; the live probe uses a 1-step tiny checkpoint, not the full base
+  model.
+- Gate AP has not yet received an independent red-team audit.

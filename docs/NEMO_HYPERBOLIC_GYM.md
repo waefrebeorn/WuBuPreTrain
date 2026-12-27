@@ -98,3 +98,13 @@ gate report plus the `wubuos` CLI end-to-end, and enforces every threshold from
 the `gate_an_*` config keys (`min_tasks`, `alpha`, `min_gain`, `bn2_max`,
 `min_confirmed`, `seed`). The header/regression manifests in
 `scripts/check_all_headers.sh` include `wubu_nemo_gym.h` and `AN`.
+
+## Caveats
+
+- All Gate AN numbers (held-out solver gain, auto-experiment p-values, hardener
+  confirmed counts) come from seeded synthetic CPU fixtures rather than a live
+  trained checkpoint.
+- The gym is exercised through the `wubuos` CLI (`--gym-eval`,
+  `--auto-experiment`, `--gym-harden`) but is not wired into `wubu_fast`
+  training.
+- Gate AN has not yet received an independent red-team audit.
