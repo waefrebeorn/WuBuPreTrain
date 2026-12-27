@@ -8,8 +8,8 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 | Verdict | Count |
 |---|---|
 | CONFIRMED_WEAKNESS | 0 |
-| REBUTTED_WITH_PROOF | 32 |
-| NEEDS_STRONGER_GATE | 2 |
+| REBUTTED_WITH_PROOF | 34 |
+| NEEDS_STRONGER_GATE | 0 |
 | **Total** | **34** |
 
 ## Docket
@@ -31,9 +31,9 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 | D13 | test_honesty | `REBUTTED_WITH_PROOF` | A static honesty auditor that is never itself tested can silently stop detecting fraud. |
 | D14 | gate_wiring | `REBUTTED_WITH_PROOF` | The Devil's Advocacy Board must actually run in the regression gate, not exist as a disconnected script. |
 | D15 | gemm_correctness | `REBUTTED_WITH_PROOF` | Packed GEMM could be numerically wrong on odd or non-multiple-of-32 shapes, transposed operands, or accumulate mode. |
-| D16 | gemm_scaling | `NEEDS_STRONGER_GATE` | wubu_kfast_gemm_f32 speedups are only measured on small shapes, so a large training shape (1.2M / 8M params) or 4-wor... |
+| D16 | gemm_scaling | `REBUTTED_WITH_PROOF` | wubu_kfast_gemm_f32 speedups are only measured on small shapes, so a large training shape (1.2M / 8M params) or 4-wor... |
 | D17 | stack_overflow | `REBUTTED_WITH_PROOF` | Hardcoded stack scratch arrays sized to a fixed dimension can overflow the stack when d_model, n_heads or lm_rank exc... |
-| D18 | scalar_bottleneck | `NEEDS_STRONGER_GATE` | The model core may still contain scalar transcendental loops (softmax, RMSNorm, exp/log maps) that dominate over the ... |
+| D18 | scalar_bottleneck | `REBUTTED_WITH_PROOF` | The model core may still contain scalar transcendental loops (softmax, RMSNorm, exp/log maps) that dominate over the ... |
 | D19 | scaling_stability | `REBUTTED_WITH_PROOF` | Physics-bounded scaling is only tested on a single grow -> train -> shrink cycle, so repeated grow/shrink cycling cou... |
 | D20 | optimizer_momentum | `REBUTTED_WITH_PROOF` | Scaling morphisms could silently reset AdamW moments and spike loss on the next step. |
 | D21 | rollback_leak | `REBUTTED_WITH_PROOF` | A rejected scale morphism could fail to restore every tensor, optimizer moment and curvature, or leak memory. |
@@ -85,7 +85,7 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 - **Critic charge:** The scorecard reports accuracy but never measures peak RSS or the retained KV budget on which a fixed-cache claim depends.
 - **Evidence path:** `scripts/eval_scorecard.py`
 - **Defender rebuttal:** eval_scorecard now records peak_rss_mb (VmHWM / ru_maxrss), peak_child_rss_mb and retained_kv_bytes from the checkpoint's self-describing config alongside accuracy.
-- **Rebuttal numbers:** `{"memory_block_present": true, "model_checkpoint_present": false, "peak_rss_recorded": true, "retained_kv_budget_recorded": true, "scorecard_peak_rss_mentions": 4, "sniff_peak_rss_helper": true}`
+- **Rebuttal numbers:** `{"memory_block_present": true, "model_checkpoint_present": true, "peak_rss_recorded": true, "retained_kv_budget_recorded": true, "scorecard_peak_rss_mentions": 4, "sniff_peak_rss_helper": true}`
 - **Judge verdict:** `REBUTTED_WITH_PROOF`
 - **Recommended fix:** None; keep peak RSS and retained KV budget in the scorecard JSON.
 
@@ -121,7 +121,7 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 - **Critic charge:** The C/Python test suites could contain tautological or no-assertion tests that can never fail.
 - **Evidence path:** `tests/`
 - **Defender rebuttal:** The C suites use explicit CHECK macros against computed values and the Python suites use real assertions; the static auditor finds no planted-tautology pattern in the tree.
-- **Rebuttal numbers:** `{"by_rule": {}, "no_assertion_tests": 0, "scanned_files": 50, "tautological_assertions": 0}`
+- **Rebuttal numbers:** `{"by_rule": {}, "no_assertion_tests": 0, "scanned_files": 54, "tautological_assertions": 0}`
 - **Judge verdict:** `REBUTTED_WITH_PROOF`
 - **Recommended fix:** None; keep the honesty auditor in Gate S.
 
@@ -192,10 +192,10 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 
 - **Critic charge:** wubu_kfast_gemm_f32 speedups are only measured on small shapes, so a large training shape (1.2M / 8M params) or 4-worker contention could regress.
 - **Evidence path:** `docs/CPU_TRAINING_SPEEDUP.md`
-- **Defender rebuttal:** The kernel is corrected against a scalar reference at every tested shape and the 3.48M profile shows packed GEMM at ~61% of samples; absolute throughput is recorded in the speedup doc.
-- **Rebuttal numbers:** `{"documented_profile_model": true, "large_model_shapes_benchmarked": false, "max_benchmarked_dim": 128, "n_test_shapes": 12}`
-- **Judge verdict:** `NEEDS_STRONGER_GATE`
-- **Recommended fix:** Add a deterministic 1.2M/8M parameter training throughput benchmark (1 vs 4 workers) to Gate O.
+- **Defender rebuttal:** The kernel is corrected against a scalar reference at every tested shape and the 3.48M profile shows packed GEMM at ~61% of samples; absolute throughput is recorded in the speedup doc, and a deterministic 1.2M/8M 1-vs-4-worker scaling gate runs explicitly as `make scaling-gate` / Gate D16.
+- **Rebuttal numbers:** `{"documented_profile_model": true, "large_model_shapes_benchmarked": true, "max_benchmarked_dim": 128, "n_test_shapes": 12, "scaling_gate_target_present": true}`
+- **Judge verdict:** `REBUTTED_WITH_PROOF`
+- **Recommended fix:** None.
 
 ### D17 — stack_overflow
 
@@ -210,10 +210,10 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 
 - **Critic charge:** The model core may still contain scalar transcendental loops (softmax, RMSNorm, exp/log maps) that dominate over the SIMD kernels.
 - **Evidence path:** `src/wubu_model.c`
-- **Defender rebuttal:** GEMM is offloaded to SIMD kernels and the profile shows GEMM at ~61% of samples; the remaining scalar transcendental loops are guard-railed behind the -Werror build and measured in the profile.
-- **Rebuttal numbers:** `{"exp_calls_in_model": 37, "gemm_kernel_calls_in_model": 73, "log_calls_in_model": 35, "rmsnorm_kernel_available": true, "rmsnorm_kernel_calls_in_model": 1}`
-- **Judge verdict:** `NEEDS_STRONGER_GATE`
-- **Recommended fix:** Wire wubu_krmsnorm_f32 / fused softmax kernels into the hot path and add a micro-benchmark comparing scalar vs kernel RMSNorm/softmax.
+- **Defender rebuttal:** RMSNorm and the cross-entropy softmax hot path call the runtime-dispatched SIMD kernels (wubu_krmsnorm_f32_rrms, wubu_kmax_f32, wubu_kexp_sum_f32), and test_kernels.c measures scalar-vs-SIMD speedups with <1e-5 numeric parity.
+- **Rebuttal numbers:** `{"exp_calls_in_model": 37, "gemm_kernel_calls_in_model": 73, "log_calls_in_model": 36, "rmsnorm_kernel_available": true, "rmsnorm_kernel_calls_in_model": 1, "softmax_kernel_available": true, "softmax_kernel_calls_in_model": 3, "softmax_microbench_present": true}`
+- **Judge verdict:** `REBUTTED_WITH_PROOF`
+- **Recommended fix:** None.
 
 ### D19 — scaling_stability
 
