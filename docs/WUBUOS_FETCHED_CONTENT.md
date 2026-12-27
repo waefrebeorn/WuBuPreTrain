@@ -132,6 +132,12 @@ trace sink is wired.  This lane does not serialize traces yet.
 
 ## Merge-train wiring
 
+
+**Merge-train status:** wired into `wubuos` as `--fetched-content` via
+`src/wubu_os_train_wiring.c` and registered as full-regression Gate AX.
+This is a contract-level CLI hook; the module is not yet composed into the
+live agent enforcement path, and its gate numbers remain deterministic
+synthetic-fixture measurements.
 To expose the lifecycle in the live CLI, the merge train should add a small
 dedicated entry (e.g. a `wubuos --fetched-content` subcommand or a dedicated
 `src/wubu_os_main.c` handler) that constructs a `WuBuOSFetchedCfg` from CLI or

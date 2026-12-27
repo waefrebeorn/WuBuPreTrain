@@ -93,6 +93,12 @@ authorized effect, and the hash-chained trace is byte-identical across replay.
 
 ## Honest caveats
 
+**Merge-train status:** wired into `wubuos` as `--error-channel` via
+`src/wubu_os_train_wiring.c` and registered as full-regression Gate BH.
+This is a contract-level CLI hook; the module is not yet composed into the
+live agent enforcement path, and its gate numbers remain deterministic
+synthetic-fixture measurements.
+
 - This lane adds the standalone library, tests, and gate only.  It is **not
   wired into `src/wubu_os_main.c`** (or the running clock / task-stop lanes);
   the merge train must add the small CLI hook.  No live `wubuos` claim is made.

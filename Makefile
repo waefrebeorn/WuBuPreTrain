@@ -142,6 +142,7 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_os_shell.c \
         src/wubu_os_step_perm.c \
         src/wubu_os_resume.c \
+        src/wubu_os_train_wiring.c \
         src/wubu_os_fetched.c \
         src/wubu_os_versioned_memory.c \
         src/wubu_os_note_prov.c \
@@ -225,31 +226,11 @@ SERIAL_BATCH   := $(filter $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(T
         make-parallel-runner eval-live-standards eval-kernel-scaling eval-hyper-rl eval-live-rl eval-kv-recall \
         eval-longctx-live eval-fastgemm eval-fastpath eval-wubuos-agent eval-aether-sync eval-wubuos-tool-rl \
         eval-wubuos-step-perm eval-wubuos-resume eval-teacher-pool eval-anti-larp eval-dory-live eval-wubuos-shell \
-        eval-wubuos-fs-journal eval-effect-outbox eval-wubuos-cap-delegate eval-wubuos-fetched
-eval-wubuos-agent eval-aether-sync eval-wubuos-tool-rl eval-teacher-pool eval-wubuos-taint-log eval-anti-larp \
-        eval-wubuos-versioned-memory
-        tsan eval-regress sniff eval-wubuos eval-wizard-train eval-wizard-distill wubu_fast_san demo bench data \
-        corpus clean showcase showcase-quick check-headers gate gate-config gate-report gate-manifest gate-replay \
-        gate-oracle gate-fuzz gate-artifacts artifact-budget bench-scale scaling-gate make-parallel-runner \
-        eval-live-standards eval-kernel-scaling eval-hyper-rl eval-kv-recall eval-fastgemm eval-fastpath
-eval-wubuos-agent eval-aether-sync eval-wubuos-tool-rl eval-wubuos-note-prov eval-teacher-pool eval-anti-larp \
-        eval-wubuos-restricted-view
-eval-wubuos-agent eval-aether-sync eval-wubuos-tool-rl eval-teacher-pool eval-wubuos-fd-table eval-anti-larp \
-        eval-wubuos-mediate
-eval-wubuos-agent eval-aether-sync eval-wubuos-tool-rl eval-wubuos-schedule-restore eval-teacher-pool \
-        eval-anti-larp eval-wubuos-trusted-clock
-eval-wubuos-agent eval-aether-sync eval-wubuos-tool-rl eval-wubuos-task-stop eval-teacher-pool eval-anti-larp \
-        eval-wubuos-error-channel
-eval-wubuos-agent eval-aether-sync eval-wubuos-tool-rl eval-wubuos-perm-monitor eval-teacher-pool eval-anti-larp \
-        eval-wubuos-skill-admit
-.PHONY: all fast wubu-model wubu-fast stream test test-all test-parallel test-cached san san-all san-strict ubsan \
-        tsan eval-regress sniff eval-wubuos eval-wizard-train eval-wizard-distill wubu_fast_san demo bench data \
-        corpus clean showcase showcase-quick check-headers gate gate-config gate-report gate-manifest gate-replay \
-        gate-oracle gate-fuzz gate-artifacts artifact-budget bench-scale scaling-gate make-parallel-runner \
-        eval-live-standards eval-kernel-scaling eval-hyper-rl eval-kv-recall eval-fastgemm eval-fastpath
-eval-wubuos-agent eval-aether-sync eval-wubuos-tool-rl eval-wubuos-egress eval-teacher-pool eval-anti-larp \
-        eval-wubuos-token-quota
-
+        eval-wubuos-fs-journal eval-effect-outbox eval-wubuos-cap-delegate eval-wubuos-fetched \
+        eval-wubuos-taint-log eval-wubuos-versioned-memory eval-wubuos-note-prov eval-wubuos-restricted-view \
+        eval-wubuos-fd-table eval-wubuos-mediate eval-wubuos-schedule-restore eval-wubuos-trusted-clock \
+        eval-wubuos-task-stop eval-wubuos-error-channel eval-wubuos-perm-monitor eval-wubuos-skill-admit \
+        eval-wubuos-egress eval-wubuos-token-quota
 all: wubu_pretrain wubu wubuos wubu_wizard_train wubu_os_view $(CORE_TEST_BINS)
 	@set -e; for f in wubu_pretrain wubu wubuos wubu_wizard_train wubu_os_view $(CORE_TEST_BINS); do \
 	  test -s "$$f" || { echo "ERROR: missing or empty artifact $$f" >&2; exit 1; }; \

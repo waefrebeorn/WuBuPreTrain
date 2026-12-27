@@ -148,6 +148,12 @@ Contract fixtures exercised by `tests/test_wubu_os_taint_log.c`:
 
 ## Merge-Train Wiring
 
+
+**Merge-train status:** wired into `wubuos` as `--taint-log` via
+`src/wubu_os_train_wiring.c` and registered as full-regression Gate AY.
+This is a contract-level CLI hook; the module is not yet composed into the
+live agent enforcement path, and its gate numbers remain deterministic
+synthetic-fixture measurements.
 This lane is disjoint from `src/wubu_os_main.c`, so it ships as a library plus
 contract gate. The merge train should:
 

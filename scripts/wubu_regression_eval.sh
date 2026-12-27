@@ -245,6 +245,13 @@ CONFIG_SPEC = {
     "gate_au_bn2_max":         {"default": 0.85,  "type": "float", "min": 0.000001, "max": 0.999999},
     "gate_au_min_bpc_drop":    {"default": 0.05,  "type": "float", "min": 0.0,    "max": 100.0},
     "gate_au_seed":            {"default": 42,    "type": "int",   "min": 0,      "max": 2147483647},
+    "gate_wubuos_timeout":     {"default": 300,   "type": "int",   "min": 1,      "max": 3600},
+    "gate_wubuos_seed":        {"default": 42,    "type": "int",   "min": 0,      "max": 2147483647},
+    "gate_rv_min_contract_pct": {"default": 100.0, "type": "float", "min": 0.0,   "max": 100.0},
+    "gate_rv_max_traversal_escapes": {"default": 0, "type": "int", "min": 0,     "max": 1000},
+    "gate_rv_max_symlink_escapes":   {"default": 0, "type": "int", "min": 0,     "max": 1000},
+    "gate_rv_max_outside_accepts":   {"default": 0, "type": "int", "min": 0,     "max": 1000},
+    "gate_rv_min_escape_attempts":   {"default": 1, "type": "int", "min": 1,     "max": 1000},
     "gate_aj_donors":          {"default": 2,      "type": "int",   "min": 1,     "max": 8},
     "gate_aj_eval_tokens":     {"default": 500000, "type": "int",   "min": 1024,  "max": 4000000},
     "gate_aj_steps":           {"default": 600,    "type": "int",   "min": 1,     "max": 100000},
@@ -869,6 +876,13 @@ def cmd_bootstrap(argv):
         "CFG_GATE_AU_BN2_MAX": values["gate_au_bn2_max"],
         "CFG_GATE_AU_MIN_BPC_DROP": values["gate_au_min_bpc_drop"],
         "CFG_GATE_AU_SEED": values["gate_au_seed"],
+        "CFG_GATE_WUBUOS_TIMEOUT": values["gate_wubuos_timeout"],
+        "CFG_GATE_WUBUOS_SEED": values["gate_wubuos_seed"],
+        "CFG_GATE_RV_MIN_CONTRACT_PCT": values["gate_rv_min_contract_pct"],
+        "CFG_GATE_RV_MAX_TRAVERSAL_ESCAPES": values["gate_rv_max_traversal_escapes"],
+        "CFG_GATE_RV_MAX_SYMLINK_ESCAPES": values["gate_rv_max_symlink_escapes"],
+        "CFG_GATE_RV_MAX_OUTSIDE_ACCEPTS": values["gate_rv_max_outside_accepts"],
+        "CFG_GATE_RV_MIN_ESCAPE_ATTEMPTS": values["gate_rv_min_escape_attempts"],
         "CFG_GATE_AJ_DONORS": values["gate_aj_donors"],
         "CFG_GATE_AJ_EVAL_TOKENS": values["gate_aj_eval_tokens"],
         "CFG_GATE_AJ_STEPS": values["gate_aj_steps"],
@@ -1571,6 +1585,12 @@ def cmd_self_test(argv):
                  "gate_ar_min_pairs": 6, "gate_ar_min_rotation_steps": 24,
                  "gate_ar_backoff_base_ms": 25, "gate_ar_backoff_max_ms": 500,
                  "gate_ar_max_attempts": 5,
+                 "gate_wubuos_timeout": 60, "gate_wubuos_seed": 7,
+                 "gate_rv_min_contract_pct": 95.0,
+                 "gate_rv_max_traversal_escapes": 1,
+                 "gate_rv_max_symlink_escapes": 1,
+                 "gate_rv_max_outside_accepts": 1,
+                 "gate_rv_min_escape_attempts": 2,
                  "gate_au_block_rows": 32, "gate_au_steps": 5,
                  "gate_au_batch": 2, "gate_au_bn2_max": 0.8,
                  "gate_au_min_bpc_drop": 0.02, "gate_au_seed": 7,
@@ -4587,6 +4607,162 @@ PYEOF
   fi
 }
 
+# ---- WuBuOS lane gates (Phase 13-16 merge train) -----------------------------
+gate_wubuos_run() {
+  local id="$1" suite="$2" script="$3" schema="$4" message="$5"
+  shift 5
+  exec 8>"$TEST_GATE_LOCK"
+  flock 8
+  gate_begin "$id" local
+  local log="${GATE_TMP}/${id}.log"
+  local out="${GATE_TMP}/${id}_gate.json"
+  reset_test_scratch
+  make -j"$NPROC" "test_${suite}" >"$log" 2>&1
+  local build_rc=$?
+  if [ "$build_rc" -ne 0 ]; then
+    tail -n 20 "$log" >&2
+    gate_fail "$id" "Gate ${id}: test binary build failed" E_BUILD
+    return
+  fi
+  python3 "scripts/${script}" --binary "./test_${suite}" --json-out "$out" "$@" >>"$log" 2>&1
+  local rc=$?
+  if [ "$rc" -eq 0 ] && [ -s "$out" ] && python3 - "$out" "$schema" <<'PYWU'
+import json, sys
+doc = json.load(open(sys.argv[1]))
+assert doc.get("schema") == sys.argv[2], doc.get("schema")
+assert doc.get("passed") is True or doc.get("ok") is True
+assert not doc.get("failures")
+PYWU
+  then
+    case "$id" in
+      AV) gate_pass "Gate AV: wubuos irreversible-effect outbox contract gate passed" AV ;;
+      AW) gate_pass "Gate AW: wubuos shrinking capability delegation passed" AW ;;
+      AX) gate_pass "Gate AX: wubuos fetched-content lifecycle passed" AX ;;
+      AY) gate_pass "Gate AY: wubuos pre-effect hash-chained taint log passed" AY ;;
+      AZ) gate_pass "Gate AZ: wubuos versioned agent memory passed" AZ ;;
+      BA) gate_pass "Gate BA: wubuos reviewed note provenance passed" BA ;;
+      BB) gate_pass "Gate BB: wubuos rooted restricted file view passed" BB ;;
+      BC) gate_pass "Gate BC: wubuos per-task descriptor table passed" BC ;;
+      BD) gate_pass "Gate BD: wubuos process-level effect mediation passed" BD ;;
+      BE) gate_pass "Gate BE: wubuos verified schedule restore passed" BE ;;
+      BF) gate_pass "Gate BF: wubuos trusted host clock passed" BF ;;
+      BG) gate_pass "Gate BG: wubuos task stop bound to real process passed" BG ;;
+      BH) gate_pass "Gate BH: wubuos structured error channel passed" BH ;;
+      BI) gate_pass "Gate BI: wubuos structured-field permission monitor passed" BI ;;
+      BJ) gate_pass "Gate BJ: wubuos signed skill admission passed" BJ ;;
+      BK) gate_pass "Gate BK: wubuos process-boundary egress policy passed" BK ;;
+      BL) gate_pass "Gate BL: wubuos per-task token quota passed" BL ;;
+    esac
+  else
+    tail -n 40 "$log" >&2
+    gate_fail "$id" "Gate ${id}: gate failed" E_WUBUOS
+  fi
+}
+
+gate_AV() {
+  gate_wubuos_run AV wubu_os_effect_outbox wubu_os_effect_outbox_gate.py \
+    wubu.os_effect_outbox_gate_result "Gate AV: wubuos irreversible-effect outbox contract gate passed"
+}
+
+gate_AW() {
+  gate_wubuos_run AW wubu_os_cap_delegate wubu_os_cap_delegate_gate.py \
+    wubu.os_cap_delegate_gate_result/1 "Gate AW: wubuos shrinking capability delegation passed" \
+    --timeout "$CFG_GATE_WUBUOS_TIMEOUT"
+}
+
+gate_AX() {
+  gate_wubuos_run AX wubu_os_fetched wubu_os_fetched_gate.py \
+    wubu.os_fetched_gate_result "Gate AX: wubuos fetched-content lifecycle passed" \
+    --timeout "$CFG_GATE_WUBUOS_TIMEOUT"
+}
+
+gate_AY() {
+  gate_wubuos_run AY wubu_os_taint_log wubu_os_taint_log_gate.py \
+    wubu.os_taint_log_gate_result "Gate AY: wubuos pre-effect hash-chained taint log passed"
+}
+
+gate_AZ() {
+  gate_wubuos_run AZ wubu_os_versioned_memory wubu_os_versioned_memory_gate.py \
+    wubu.os_versioned_memory_gate_result/1 "Gate AZ: wubuos versioned agent memory passed" \
+    --seed "$CFG_GATE_WUBUOS_SEED" --timeout "$CFG_GATE_WUBUOS_TIMEOUT"
+}
+
+gate_BA() {
+  gate_wubuos_run BA wubu_os_note_prov wubu_os_note_prov_gate.py \
+    wubu.os_note_prov_gate_result "Gate BA: wubuos reviewed note provenance passed" \
+    --timeout "$CFG_GATE_WUBUOS_TIMEOUT"
+}
+
+gate_BB() {
+  gate_wubuos_run BB wubu_os_restricted_view wubu_os_restricted_view_gate.py \
+    wubu.os_restricted_view_gate_result/1 "Gate BB: wubuos rooted restricted file view passed" \
+    --min-contract-pct "$CFG_GATE_RV_MIN_CONTRACT_PCT" \
+    --max-traversal-escapes "$CFG_GATE_RV_MAX_TRAVERSAL_ESCAPES" \
+    --max-symlink-escapes "$CFG_GATE_RV_MAX_SYMLINK_ESCAPES" \
+    --max-outside-accepts "$CFG_GATE_RV_MAX_OUTSIDE_ACCEPTS" \
+    --min-escape-attempts "$CFG_GATE_RV_MIN_ESCAPE_ATTEMPTS" \
+    --timeout "$CFG_GATE_WUBUOS_TIMEOUT"
+}
+
+gate_BC() {
+  gate_wubuos_run BC wubu_os_fd_table wubu_os_fd_table_gate.py \
+    wubu.os_fd_table_gate_result "Gate BC: wubuos per-task descriptor table passed"
+}
+
+gate_BD() {
+  gate_wubuos_run BD wubu_os_mediate wubu_os_mediate_gate.py \
+    wubu.os_mediate_gate_result/1 "Gate BD: wubuos process-level effect mediation passed" \
+    --seed "$CFG_GATE_WUBUOS_SEED" --timeout "$CFG_GATE_WUBUOS_TIMEOUT"
+}
+
+gate_BE() {
+  gate_wubuos_run BE wubu_os_schedule_restore wubu_os_schedule_restore_gate.py \
+    wubu.os_schedule_restore_gate_result/1 "Gate BE: wubuos verified schedule restore passed" \
+    --timeout "$CFG_GATE_WUBUOS_TIMEOUT"
+}
+
+gate_BF() {
+  gate_wubuos_run BF wubu_os_trusted_clock wubu_os_trusted_clock_gate.py \
+    wubu.os_trusted_clock_gate_result/1 "Gate BF: wubuos trusted host clock passed" \
+    --timeout "$CFG_GATE_WUBUOS_TIMEOUT"
+}
+
+gate_BG() {
+  gate_wubuos_run BG wubu_os_task_stop wubu_os_task_stop_gate.py \
+    wubu.os_task_stop_gate_result/1 "Gate BG: wubuos task stop bound to real process passed" \
+    --timeout "$CFG_GATE_WUBUOS_TIMEOUT"
+}
+
+gate_BH() {
+  gate_wubuos_run BH wubu_os_error_channel wubu_os_error_channel_gate.py \
+    wubu.os_error_channel_gate_result "Gate BH: wubuos structured error channel passed" \
+    --timeout "$CFG_GATE_WUBUOS_TIMEOUT"
+}
+
+gate_BI() {
+  gate_wubuos_run BI wubu_os_perm_monitor wubu_os_perm_monitor_gate.py \
+    wubu.os_perm_monitor_gate_result/1 "Gate BI: wubuos structured-field permission monitor passed" \
+    --seed "$CFG_GATE_WUBUOS_SEED" --timeout "$CFG_GATE_WUBUOS_TIMEOUT"
+}
+
+gate_BJ() {
+  gate_wubuos_run BJ wubu_os_skill_admit wubu_os_skill_admit_gate.py \
+    wubu.os_skill_admit_gate_result/1 "Gate BJ: wubuos signed skill admission passed" \
+    --timeout "$CFG_GATE_WUBUOS_TIMEOUT"
+}
+
+gate_BK() {
+  gate_wubuos_run BK wubu_os_egress wubu_os_egress_gate.py \
+    wubu.os_egress_gate_result/1 "Gate BK: wubuos process-boundary egress policy passed" \
+    --seed "$CFG_GATE_WUBUOS_SEED" --timeout "$CFG_GATE_WUBUOS_TIMEOUT"
+}
+
+gate_BL() {
+  gate_wubuos_run BL wubu_os_token_quota wubu_os_token_quota_gate.py \
+    wubu.os_token_quota_gate_result "Gate BL: wubuos per-task token quota passed" \
+    --timeout "$CFG_GATE_WUBUOS_TIMEOUT"
+}
+
 # ---- Scheduler ---------------------------------------------------------------
 # The four gates below execute C test binaries that share a single serialized
 # TEST_GATE_LOCK. Chain them explicitly so each gate's elapsed time measures
@@ -4596,10 +4772,11 @@ declare -A GATE_DEPS=(
   [N]="D16" [N0]="" [O]="E" [P]="E F1" [Q]="E" [R]="E F1 F2" [T]="N" [U]=""
   [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O" [V]="O" [W]="E" [X]="E" [Y]="E" [Z]="E" [AA]="E" [AB]="E" [AC]="E" [AD]="E" [AG]="E" [AH]="E"
   [AE]="" [AF]="E" [AI]="E" [AJ]="E" [AM]="E" [AN]="" [AO]="" [AP]="E" [AQ]="E" [AR]="E" [AS]="" [AT]="" [AU]="E"
+  [AV]="" [AW]="" [AX]="" [AY]="" [AZ]="" [BA]="" [BB]="" [BC]="" [BD]="" [BE]="" [BF]="" [BG]="" [BH]="" [BI]="" [BJ]="" [BK]="" [BL]=""
 )
 
-GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU)
-SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU)
+GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL)
+SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL)
 
 deps_done() {
   local id="$1" dep

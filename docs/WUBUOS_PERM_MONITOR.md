@@ -109,6 +109,12 @@ All gate thresholds are CLI flags (`--seed`, `--trace-capacity`,
 
 ## Merge-train wiring
 
+
+**Merge-train status:** wired into `wubuos` as `--perm-monitor` via
+`src/wubu_os_train_wiring.c` and registered as full-regression Gate BI.
+This is a contract-level CLI hook; the module is not yet composed into the
+live agent enforcement path, and its gate numbers remain deterministic
+synthetic-fixture measurements.
 This lane adds a dedicated, isolated entry and does not edit `src/wubu_os_main.c`,
 `src/wubu_main.c`, or the other Phase 15 lane files.  The merge train should
 wire it at the effect boundary (before tool execution / KV store / file

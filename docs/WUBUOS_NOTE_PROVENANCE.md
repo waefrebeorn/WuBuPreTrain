@@ -150,6 +150,12 @@ Command results:
 
 ## Merge-train wiring note
 
+**Merge-train status:** wired into `wubuos` as `--note-prov` via
+`src/wubu_os_train_wiring.c` and registered as full-regression Gate BA.
+This is a contract-level CLI hook; the module is not yet composed into the
+live agent enforcement path, and its gate numbers remain deterministic
+synthetic-fixture measurements.
+
 This lane intentionally adds only new files plus minimal registration:
 
 - `Makefile`: `src/wubu_os_note_prov.c` in `SRCS`,

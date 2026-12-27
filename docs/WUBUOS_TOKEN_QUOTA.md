@@ -57,6 +57,12 @@ ids.
 
 ### Suggested merge-train wiring
 
+**Merge-train status:** wired into `wubuos` as `--token-quota` via
+`src/wubu_os_train_wiring.c` and registered as full-regression Gate BL.
+This is a contract-level CLI hook; the module is not yet composed into the
+live agent enforcement path, and its gate numbers remain deterministic
+synthetic-fixture measurements.
+
 This lane does not touch `src/wubu_os_main.c` or running lanes' files.  To wire
 the ledger into the WuBuOS dispatch path, the merge train should:
 

@@ -100,6 +100,12 @@ when violated (`15 planted failures rejected`).
 
 ## Merge-train wiring
 
+
+**Merge-train status:** wired into `wubuos` as `--egress` via
+`src/wubu_os_train_wiring.c` and registered as full-regression Gate BK.
+This is a contract-level CLI hook; the module is not yet composed into the
+live agent enforcement path, and its gate numbers remain deterministic
+synthetic-fixture measurements.
 The merge train should keep the check at the process boundary so a tool cannot
 bypass it:
 

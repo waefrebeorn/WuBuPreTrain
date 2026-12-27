@@ -101,6 +101,12 @@ passed 50/50 headers plus the combined translation unit.
 
 ## Merge-train wiring
 
+
+**Merge-train status:** wired into `wubuos` as `--vmem` via
+`src/wubu_os_train_wiring.c` and registered as full-regression Gate AZ.
+This is a contract-level CLI hook; the module is not yet composed into the
+live agent enforcement path, and its gate numbers remain deterministic
+synthetic-fixture measurements.
 This branch does not edit `src/wubu_os_main.c` or `src/wubu_main.c`.  The merge
 train should wire the module as a small dedicated CLI entry (for example a
 `--vmem` subcommand that reads a key, performs a conditional update and prints

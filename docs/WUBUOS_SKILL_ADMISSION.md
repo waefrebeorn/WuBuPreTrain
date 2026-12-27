@@ -125,6 +125,12 @@ and deterministic across identical runs.
 
 ## Wiring
 
+**Merge-train status:** wired into `wubuos` as `--skill-admit` via
+`src/wubu_os_train_wiring.c` and registered as full-regression Gate BJ.
+This is a contract-level CLI hook; the module is not yet composed into the
+live agent enforcement path, and its gate numbers remain deterministic
+synthetic-fixture measurements.
+
 The lane adds no CLI flag and does not touch `src/wubu_os_main.c`,
 `src/wubu_main.c`, or running lanes. `wubuos` links
 `src/wubu_os_skill_admit.c` through the shared `SRCS` list. The merge train

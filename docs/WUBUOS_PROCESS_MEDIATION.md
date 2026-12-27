@@ -111,6 +111,12 @@ runs `scripts/wubu_os_mediate_gate.py` (with a `--self-test` mode that plants
 
 ## Merge-train wiring
 
+
+**Merge-train status:** wired into `wubuos` as `--mediate` via
+`src/wubu_os_train_wiring.c` and registered as full-regression Gate BD.
+This is a contract-level CLI hook; the module is not yet composed into the
+live agent enforcement path, and its gate numbers remain deterministic
+synthetic-fixture measurements.
 This lane deliberately does not edit `src/wubu_os_main.c`, `src/wubu_main.c`,
 or the running lanes' files. When the merge train is ready, wire the boundary
 into the `wubuos` task path as follows:

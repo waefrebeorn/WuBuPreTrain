@@ -117,6 +117,12 @@ Measured on the local CPU worktree:
 
 ## Merge-train wiring
 
+
+**Merge-train status:** wired into `wubuos` as `--effect-outbox` via
+`src/wubu_os_train_wiring.c` and registered as full-regression Gate AV.
+This is a contract-level CLI hook; the module is not yet composed into the
+live agent enforcement path, and its gate numbers remain deterministic
+synthetic-fixture measurements.
 This lane intentionally leaves `src/wubu_os_main.c`, `src/wubu_os_fs_journal.c`,
 `src/wubu_os_step_perm.c`, `src/wubu_os_resume.c`, `src/wubu_os_shell.c`, and
 the wizard model/distill files untouched. The merge train should add a small

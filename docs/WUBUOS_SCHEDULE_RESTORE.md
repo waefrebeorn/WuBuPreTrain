@@ -92,6 +92,12 @@ All limits (`max_tasks`, `max_name_bytes`) and the trust key live in
 
 ## Merge-train wiring
 
+
+**Merge-train status:** wired into `wubuos` as `--schedule-restore` via
+`src/wubu_os_train_wiring.c` and registered as full-regression Gate BE.
+This is a contract-level CLI hook; the module is not yet composed into the
+live agent enforcement path, and its gate numbers remain deterministic
+synthetic-fixture measurements.
 This lane does not touch `src/wubu_os_main.c`, `src/wubu_os_resume.c`, or the
 running lanes' files. The merge train can wire the primitive with a small hook:
 

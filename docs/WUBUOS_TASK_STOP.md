@@ -74,6 +74,12 @@ is the decision-time trajectory. The gate writes and validates this JSONL.
 
 ## Merge-train wiring
 
+
+**Merge-train status:** wired into `wubuos` as `--task-stop` via
+`src/wubu_os_train_wiring.c` and registered as full-regression Gate BG.
+This is a contract-level CLI hook; the module is not yet composed into the
+live agent enforcement path, and its gate numbers remain deterministic
+synthetic-fixture measurements.
 This lane deliberately does not edit `src/wubu_os_main.c` or `src/wubu_main.c`.
 The merge train should:
 

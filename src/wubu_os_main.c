@@ -16,6 +16,7 @@
 #include "wubu_os_fs_journal.h"
 #include "wubu_os_step_perm.h"
 #include "wubu_os_resume.h"
+#include "wubu_os_train_wiring.h"
 
 #include <errno.h>
 #include <math.h>
@@ -43,6 +44,11 @@ static void print_usage(FILE *f)
         "  wubuos --fs-journal [--fs-op OP] [fs-journal options]\n"
         "  wubuos --step-perm [--step-perm-steps N] [--step-perm-journal PATH]\n"
         "  wubuos --resume-demo [--resume-path PATH]\n"
+        "  wubuos --effect-outbox | --cap-delegate | --fetched-content | --taint-log\n"
+        "  wubuos --vmem | --note-prov | --fd-table | --mediate | --schedule-restore\n"
+        "  wubuos --trusted-clock | --task-stop | --error-channel | --perm-monitor\n"
+        "  wubuos --skill-admit | --egress | --token-quota\n"
+        "  wubuos --restricted-view [--restricted-root DIR] [--restricted-path PATH]\n"
         "\n"
         "Options:\n"
         "  --queue-depth N            bounded scheduler queue (power of two)\n"
@@ -163,6 +169,25 @@ static void print_usage(FILE *f)
         "  --step-perm-journal PATH   write the permission decision trace as NDJSON\n"
         "  --resume-demo              append, seal, verify and replay a demo provenance chain\n"
         "  --resume-path PATH         checkpoint path for the resume provenance demo\n"
+        "  --effect-outbox            run the irreversible-effect outbox CLI hook\n"
+        "  --cap-delegate             run the shrinking capability delegation hook\n"
+        "  --fetched-content          run the fetched-content lifecycle hook\n"
+        "  --taint-log                run the pre-effect hash-chained taint log hook\n"
+        "  --vmem                     run the versioned-memory hook\n"
+        "  --note-prov                run the reviewed note provenance hook\n"
+        "  --restricted-view          resolve a path through the rooted restricted view\n"
+        "  --restricted-root DIR      allowed root directory for --restricted-view\n"
+        "  --restricted-path PATH     target path resolved by --restricted-view\n"
+        "  --fd-table                 run the per-task descriptor-table hook\n"
+        "  --mediate                  run the process-level effect mediation hook\n"
+        "  --schedule-restore         run the verified schedule-restore hook\n"
+        "  --trusted-clock            run the trusted host clock hook\n"
+        "  --task-stop                run the process-bound task stop hook\n"
+        "  --error-channel            run the structured error channel hook\n"
+        "  --perm-monitor             run the structured-field permission monitor hook\n"
+        "  --skill-admit              run the signed skill admission hook\n"
+        "  --egress                   run the process-boundary egress policy hook\n"
+        "  --token-quota              run the per-task token quota hook\n"
         "  --help                     show this help\n");
 }
 
@@ -284,6 +309,9 @@ typedef struct {
     const char *step_perm_journal;
     bool resume_demo;
     const char *resume_path;
+    WuBuOSTrainMode wiring_mode;
+    const char *restricted_root;
+    const char *restricted_path;
 } WuBuOSTrainCli;
 
 static void fs_print_stats(FILE *f, const WuBuOSFsJournal *j)
@@ -1037,6 +1065,46 @@ static int parse_cli(int argc, char **argv, WuBuOSConfig *cfg,
         } else if (strcmp(a, "--resume-path") == 0) {
             if (i + 1 >= argc) return -1;
             train->resume_path = argv[++i];
+        } else if (strcmp(a, "--effect-outbox") == 0) {
+            train->wiring_mode = WUBU_OS_TRAIN_MODE_EFFECT_OUTBOX;
+        } else if (strcmp(a, "--cap-delegate") == 0) {
+            train->wiring_mode = WUBU_OS_TRAIN_MODE_CAP_DELEGATE;
+        } else if (strcmp(a, "--fetched-content") == 0) {
+            train->wiring_mode = WUBU_OS_TRAIN_MODE_FETCHED_CONTENT;
+        } else if (strcmp(a, "--taint-log") == 0) {
+            train->wiring_mode = WUBU_OS_TRAIN_MODE_TAINT_LOG;
+        } else if (strcmp(a, "--vmem") == 0) {
+            train->wiring_mode = WUBU_OS_TRAIN_MODE_VERSIONED_MEMORY;
+        } else if (strcmp(a, "--note-prov") == 0) {
+            train->wiring_mode = WUBU_OS_TRAIN_MODE_NOTE_PROVENANCE;
+        } else if (strcmp(a, "--restricted-view") == 0) {
+            train->wiring_mode = WUBU_OS_TRAIN_MODE_RESTRICTED_VIEW;
+        } else if (strcmp(a, "--restricted-root") == 0) {
+            if (i + 1 >= argc) return -1;
+            train->restricted_root = argv[++i];
+        } else if (strcmp(a, "--restricted-path") == 0) {
+            if (i + 1 >= argc) return -1;
+            train->restricted_path = argv[++i];
+        } else if (strcmp(a, "--fd-table") == 0) {
+            train->wiring_mode = WUBU_OS_TRAIN_MODE_FD_TABLE;
+        } else if (strcmp(a, "--mediate") == 0) {
+            train->wiring_mode = WUBU_OS_TRAIN_MODE_PROCESS_MEDIATION;
+        } else if (strcmp(a, "--schedule-restore") == 0) {
+            train->wiring_mode = WUBU_OS_TRAIN_MODE_SCHEDULE_RESTORE;
+        } else if (strcmp(a, "--trusted-clock") == 0) {
+            train->wiring_mode = WUBU_OS_TRAIN_MODE_TRUSTED_CLOCK;
+        } else if (strcmp(a, "--task-stop") == 0) {
+            train->wiring_mode = WUBU_OS_TRAIN_MODE_TASK_STOP;
+        } else if (strcmp(a, "--error-channel") == 0) {
+            train->wiring_mode = WUBU_OS_TRAIN_MODE_ERROR_CHANNEL;
+        } else if (strcmp(a, "--perm-monitor") == 0) {
+            train->wiring_mode = WUBU_OS_TRAIN_MODE_PERM_MONITOR;
+        } else if (strcmp(a, "--skill-admit") == 0) {
+            train->wiring_mode = WUBU_OS_TRAIN_MODE_SKILL_ADMIT;
+        } else if (strcmp(a, "--egress") == 0) {
+            train->wiring_mode = WUBU_OS_TRAIN_MODE_EGRESS_POLICY;
+        } else if (strcmp(a, "--token-quota") == 0) {
+            train->wiring_mode = WUBU_OS_TRAIN_MODE_TOKEN_QUOTA;
         } else {
             fprintf(stderr, "wubuos: unknown option '%s'\n", a);
             return -1;
@@ -1351,6 +1419,11 @@ int main(int argc, char **argv)
     }
     if (train_cli.resume_demo) {
         return run_resume_mode(train_cli.resume_path);
+    }
+    if (train_cli.wiring_mode != WUBU_OS_TRAIN_MODE_NONE) {
+        return wubu_os_train_wiring_run(train_cli.wiring_mode,
+                                        train_cli.restricted_root,
+                                        train_cli.restricted_path);
     }
 
     if (gym_mode != GYM_MODE_NONE) {

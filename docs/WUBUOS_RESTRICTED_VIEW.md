@@ -76,6 +76,12 @@ CLI lanes stay untouched:
 
 ### Merge-train wiring
 
+
+**Merge-train status:** wired into `wubuos` as `--restricted-view` via
+`src/wubu_os_train_wiring.c` and registered as full-regression Gate BB.
+This is a contract-level CLI hook; the module is not yet composed into the
+live agent enforcement path, and its gate numbers remain deterministic
+synthetic-fixture measurements.
 The single merge train can fold the same calls into the shared `wubuos` shell:
 
 1. add `--restricted-root DIR` to `src/wubu_os_main.c` (and/or the shell path

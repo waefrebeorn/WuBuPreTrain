@@ -118,6 +118,12 @@ a fresh delegator, duplicate rejection and config validation.
 
 ## Merge-train wiring
 
+
+**Merge-train status:** wired into `wubuos` as `--cap-delegate` via
+`src/wubu_os_train_wiring.c` and registered as full-regression Gate AW.
+This is a contract-level CLI hook; the module is not yet composed into the
+live agent enforcement path, and its gate numbers remain deterministic
+synthetic-fixture measurements.
 No live CLI hook was added and none of the excluded files were edited. The
 merge train can wire it in a dedicated entry point with these calls:
 

@@ -205,6 +205,12 @@ Contract fixtures in `tests/test_wubu_os_fd_table.c`:
 
 ## Merge-Train Wiring
 
+
+**Merge-train status:** wired into `wubuos` as `--fd-table` via
+`src/wubu_os_train_wiring.c` and registered as full-regression Gate BC.
+This is a contract-level CLI hook; the module is not yet composed into the
+live agent enforcement path, and its gate numbers remain deterministic
+synthetic-fixture measurements.
 This lane ships as a library plus contract gate and intentionally does not
 modify `src/wubu_os_main.c`, `src/wubu_main.c`, or any running lane's files.
 The merge train should:
