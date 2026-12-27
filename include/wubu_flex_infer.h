@@ -219,6 +219,10 @@ typedef struct {
     uint32_t step_remaining[WUBU_DIFFUSION_HISTORY_MAX];
     double   step_confidence[WUBU_DIFFUSION_HISTORY_MAX];
     double   step_entropy[WUBU_DIFFUSION_HISTORY_MAX];
+    /* Mean conditional log-likelihood (nats) of the tokens revealed at each
+     * unmask step, scored under the model's own (unit-temperature) softmax. */
+    double   step_cond_loglik[WUBU_DIFFUSION_HISTORY_MAX];
+    double   mean_cond_loglik;
 } WuBuDiffusionStats;
 
 typedef void (*WuBuDiffusionLogitsFn)(const uint32_t *grid, uint32_t n_pos,

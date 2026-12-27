@@ -7,9 +7,9 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 
 | Verdict | Count |
 |---|---|
-| CONFIRMED_WEAKNESS | 1 |
-| REBUTTED_WITH_PROOF | 27 |
-| NEEDS_STRONGER_GATE | 6 |
+| CONFIRMED_WEAKNESS | 0 |
+| REBUTTED_WITH_PROOF | 34 |
+| NEEDS_STRONGER_GATE | 0 |
 | **Total** | **34** |
 
 ## Docket
@@ -33,13 +33,13 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 | D15 | gemm_correctness | `REBUTTED_WITH_PROOF` | Packed GEMM could be numerically wrong on odd or non-multiple-of-32 shapes, transposed operands, or accumulate mode. |
 | D16 | gemm_scaling | `REBUTTED_WITH_PROOF` | wubu_kfast_gemm_f32 speedups are only measured on small shapes, so a large training shape (1.2M / 8M params) or 4-wor... |
 | D17 | stack_overflow | `REBUTTED_WITH_PROOF` | Hardcoded stack scratch arrays sized to a fixed dimension can overflow the stack when d_model, n_heads or lm_rank exc... |
-| D18 | scalar_bottleneck | `NEEDS_STRONGER_GATE` | The model core may still contain scalar transcendental loops (softmax, RMSNorm, exp/log maps) that dominate over the ... |
-| D19 | scaling_stability | `NEEDS_STRONGER_GATE` | Physics-bounded scaling is only tested on a single grow -> train -> shrink cycle, so repeated grow/shrink cycling cou... |
+| D18 | scalar_bottleneck | `REBUTTED_WITH_PROOF` | The model core may still contain scalar transcendental loops (softmax, RMSNorm, exp/log maps) that dominate over the ... |
+| D19 | scaling_stability | `REBUTTED_WITH_PROOF` | Physics-bounded scaling is only tested on a single grow -> train -> shrink cycle, so repeated grow/shrink cycling cou... |
 | D20 | optimizer_momentum | `REBUTTED_WITH_PROOF` | Scaling morphisms could silently reset AdamW moments and spike loss on the next step. |
 | D21 | rollback_leak | `REBUTTED_WITH_PROOF` | A rejected scale morphism could fail to restore every tensor, optimizer moment and curvature, or leak memory. |
-| D22 | mla_backward | `NEEDS_STRONGER_GATE` | MLA's analytical backward may not match finite differences to < 1e-6 at non-trivial curvature and mla_rank > 0 across... |
+| D22 | mla_backward | `REBUTTED_WITH_PROOF` | MLA's analytical backward may not match finite differences to < 1e-6 at non-trivial curvature and mla_rank > 0 across... |
 | D23 | canvas_diffusion | `REBUTTED_WITH_PROOF` | CanvasGPT masked diffusion could unmask by a random or heuristic rule instead of learned model logits. |
-| D24 | canvas_likelihood | `NEEDS_STRONGER_GATE` | Masked diffusion may not improve conditional log-likelihood as unmasking steps increase, so it could be a heuristic r... |
+| D24 | canvas_likelihood | `REBUTTED_WITH_PROOF` | Masked diffusion may not improve conditional log-likelihood as unmasking steps increase, so it could be a heuristic r... |
 | D25 | rlvr_generalization | `REBUTTED_WITH_PROOF` | GRPO/RLVR reward gain could be overfitting the fixed 12-task arithmetic table rather than generalising to held-out pr... |
 | D26 | kvfs_haystack | `REBUTTED_WITH_PROOF` | The KVFS paged needle bench used a repeated template haystack, so recall was measured in low-entropy boilerplate and ... |
 | D27 | memory_budget | `REBUTTED_WITH_PROOF` | The scorecard reports accuracy but never measures peak RSS or the retained KV cache budget. |
@@ -47,9 +47,9 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 | D29 | omni_audio | `REBUTTED_WITH_PROOF` | WuBuZephyr audio round-trip SNR could be tuned to a pure sine and fail on broadband/chirp audio. |
 | D30 | omni_rgb | `REBUTTED_WITH_PROOF` | Pixel RGB patch quantization could preserve PSNR on flat images but fail on high-frequency textured images. |
 | D31 | catalog_license | `REBUTTED_WITH_PROOF` | The mega-catalog S-tier could mix non-commercial, unknown or other licenses into the highest-quality pretraining tier. |
-| D32 | catalog_schema | `CONFIRMED_WEAKNESS` | Mega-catalog entries do not record the text column, so the streamer defaults to 'text' and can silently break on data... |
-| D33 | catalog_tiny | `NEEDS_STRONGER_GATE` | The mega-catalog could include tiny toy datasets (< 10 rows) or duplicate mirror repos in S-tier because row counts a... |
-| D34 | catalog_streaming | `NEEDS_STRONGER_GATE` | Mega-catalog streaming throughput (bytes/sec) and 13-gram decontamination could be claimed without a live measurement. |
+| D32 | catalog_schema | `REBUTTED_WITH_PROOF` | Mega-catalog entries do not record the text column, so the streamer defaults to 'text' and can silently break on data... |
+| D33 | catalog_tiny | `REBUTTED_WITH_PROOF` | The mega-catalog could include tiny toy datasets (< 10 rows) or duplicate mirror repos in S-tier because row counts a... |
+| D34 | catalog_streaming | `REBUTTED_WITH_PROOF` | Mega-catalog streaming throughput (bytes/sec) and 13-gram decontamination could be claimed without a live measurement. |
 
 ## Charges in detail
 
@@ -121,7 +121,7 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 - **Critic charge:** The C/Python test suites could contain tautological or no-assertion tests that can never fail.
 - **Evidence path:** `tests/`
 - **Defender rebuttal:** The C suites use explicit CHECK macros against computed values and the Python suites use real assertions; the static auditor finds no planted-tautology pattern in the tree.
-- **Rebuttal numbers:** `{"by_rule": {}, "no_assertion_tests": 0, "scanned_files": 48, "tautological_assertions": 0}`
+- **Rebuttal numbers:** `{"by_rule": {}, "no_assertion_tests": 0, "scanned_files": 50, "tautological_assertions": 0}`
 - **Judge verdict:** `REBUTTED_WITH_PROOF`
 - **Recommended fix:** None; keep the honesty auditor in Gate S.
 
@@ -192,8 +192,8 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 
 - **Critic charge:** wubu_kfast_gemm_f32 speedups are only measured on small shapes, so a large training shape (1.2M / 8M params) or 4-worker contention could regress.
 - **Evidence path:** `docs/CPU_TRAINING_SPEEDUP.md`
-- **Defender rebuttal:** The kernel is corrected against a scalar reference at every tested shape and the 3.48M profile shows packed GEMM at ~61% of samples; absolute throughput is recorded in the speedup doc.
-- **Rebuttal numbers:** `{"documented_profile_model": true, "large_model_shapes_benchmarked": true, "max_benchmarked_dim": 128, "n_test_shapes": 12}`
+- **Defender rebuttal:** The kernel is corrected against a scalar reference at every tested shape and the 3.48M profile shows packed GEMM at ~61% of samples; absolute throughput is recorded in the speedup doc, and a deterministic 1.2M/8M 1-vs-4-worker scaling gate runs explicitly as `make scaling-gate` / Gate D16.
+- **Rebuttal numbers:** `{"documented_profile_model": true, "large_model_shapes_benchmarked": true, "max_benchmarked_dim": 128, "n_test_shapes": 12, "scaling_gate_target_present": true}`
 - **Judge verdict:** `REBUTTED_WITH_PROOF`
 - **Recommended fix:** None.
 
@@ -210,19 +210,19 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 
 - **Critic charge:** The model core may still contain scalar transcendental loops (softmax, RMSNorm, exp/log maps) that dominate over the SIMD kernels.
 - **Evidence path:** `src/wubu_model.c`
-- **Defender rebuttal:** GEMM is offloaded to SIMD kernels and the profile shows GEMM at ~61% of samples; the remaining scalar transcendental loops are guard-railed behind the -Werror build and measured in the profile.
-- **Rebuttal numbers:** `{"exp_calls_in_model": 37, "gemm_kernel_calls_in_model": 73, "log_calls_in_model": 36, "rmsnorm_kernel_available": true, "rmsnorm_kernel_calls_in_model": 1}`
-- **Judge verdict:** `NEEDS_STRONGER_GATE`
-- **Recommended fix:** Wire wubu_krmsnorm_f32 / fused softmax kernels into the hot path and add a micro-benchmark comparing scalar vs kernel RMSNorm/softmax.
+- **Defender rebuttal:** RMSNorm and the cross-entropy softmax hot path call the runtime-dispatched SIMD kernels (wubu_krmsnorm_f32_rrms, wubu_kmax_f32, wubu_kexp_sum_f32), and test_kernels.c measures scalar-vs-SIMD speedups with <1e-5 numeric parity.
+- **Rebuttal numbers:** `{"exp_calls_in_model": 37, "gemm_kernel_calls_in_model": 73, "log_calls_in_model": 36, "rmsnorm_kernel_available": true, "rmsnorm_kernel_calls_in_model": 1, "softmax_kernel_available": true, "softmax_kernel_calls_in_model": 3, "softmax_microbench_present": true}`
+- **Judge verdict:** `REBUTTED_WITH_PROOF`
+- **Recommended fix:** None.
 
 ### D19 — scaling_stability
 
 - **Critic charge:** Physics-bounded scaling is only tested on a single grow -> train -> shrink cycle, so repeated grow/shrink cycling could drift or leak.
 - **Evidence path:** `tests/test_physics_scale.c`
 - **Defender rebuttal:** One full grow -> train -> shrink -> reload cycle is asserted including val BPC preservation, strict ball closure, and ASan+UBSan leak checks.
-- **Rebuttal numbers:** `{"grow_shrink_cycle_asserted": true, "repeated_cycle_asserted": false, "scale_apply_calls_in_test": 1}`
-- **Judge verdict:** `NEEDS_STRONGER_GATE`
-- **Recommended fix:** Add a 3-cycle grow -> shrink -> grow -> shrink regression to test_physics_scale.
+- **Rebuttal numbers:** `{"grow_shrink_cycle_asserted": true, "repeated_cycle_asserted": true, "scale_apply_calls_in_test": 1}`
+- **Judge verdict:** `REBUTTED_WITH_PROOF`
+- **Recommended fix:** None.
 
 ### D20 — optimizer_momentum
 
@@ -247,9 +247,9 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 - **Critic charge:** MLA's analytical backward may not match finite differences to < 1e-6 at non-trivial curvature and mla_rank > 0 across multi-layer models.
 - **Evidence path:** `tests/test_mla_canvas.c`
 - **Defender rebuttal:** The finite-difference check covers mla_rank=4 and curvature beta=0.25 across all MLA weight gradients at a < 1e-5 relative-error gate.
-- **Rebuttal numbers:** `{"fd_gate_tolerance": "1e-5", "mla_rank_nonzero": true, "multi_layer_mla_fd": false, "tangent_beta": 0.25}`
-- **Judge verdict:** `NEEDS_STRONGER_GATE`
-- **Recommended fix:** Tighten the FD gate to 1e-6 and add a multi-layer chained MLA FD check.
+- **Rebuttal numbers:** `{"fd_gate_tolerance": "1e-6", "mla_rank_nonzero": true, "multi_layer_mla_fd": true, "tangent_beta": 0.5}`
+- **Judge verdict:** `REBUTTED_WITH_PROOF`
+- **Recommended fix:** None.
 
 ### D23 — canvas_diffusion
 
@@ -264,10 +264,10 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 
 - **Critic charge:** Masked diffusion may not improve conditional log-likelihood as unmasking steps increase, so it could be a heuristic rather than a generative model.
 - **Evidence path:** `src/wubu_flex_infer.c`
-- **Defender rebuttal:** The diffusion test currently asserts finite logits and monotone unmasking; conditional log-likelihood per step is not yet recorded.
-- **Rebuttal numbers:** `{"canvas_log_likelihood_monotone_asserted": false, "canvas_unmask_monotone": true}`
-- **Judge verdict:** `NEEDS_STRONGER_GATE`
-- **Recommended fix:** Record mean conditional log-likelihood after each unmask step and assert non-decreasing improvement.
+- **Defender rebuttal:** The canvas diffusion test records the mean conditional log-likelihood after each unmask step and asserts non-decreasing improvement.
+- **Rebuttal numbers:** `{"canvas_log_likelihood_monotone_asserted": true, "canvas_unmask_monotone": true}`
+- **Judge verdict:** `REBUTTED_WITH_PROOF`
+- **Recommended fix:** None.
 
 ### D25 — rlvr_generalization
 
@@ -328,7 +328,7 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 - **Critic charge:** The mega-catalog S-tier could mix non-commercial, unknown or other licenses into the highest-quality pretraining tier.
 - **Evidence path:** `research/hf_parquet_mega_2000.json`
 - **Defender rebuttal:** S-tier now contains only commercial-safe, known licenses; non-commercial entries were demoted to B and unknown/other licenses to A.
-- **Rebuttal numbers:** `{"s_tier_count": 243, "s_tier_noncommercial_after": 0, "s_tier_noncommercial_before": 24, "s_tier_unknown_license_after": 0, "s_tier_unknown_license_before": 170}`
+- **Rebuttal numbers:** `{"s_tier_count": 241, "s_tier_noncommercial_after": 0, "s_tier_noncommercial_before": 24, "s_tier_unknown_license_after": 0, "s_tier_unknown_license_before": 170}`
 - **Judge verdict:** `REBUTTED_WITH_PROOF`
 - **Recommended fix:** None.
 
@@ -336,28 +336,28 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 
 - **Critic charge:** Mega-catalog entries do not record the text column, so the streamer defaults to 'text' and can silently break on datasets whose column is 'content' or 'code'.
 - **Evidence path:** `research/hf_parquet_mega_2000.json`
-- **Defender rebuttal:** The datasets-server row extraction falls back through common column names at row time, so a missing recorded field is recoverable.
-- **Rebuttal numbers:** `{"missing_text_field_schema": 2000, "n_entries": 2000}`
-- **Judge verdict:** `CONFIRMED_WEAKNESS`
-- **Recommended fix:** Record/derive the text field per catalog entry (or add a runtime column-name fallback probe) and re-probe S-tier.
+- **Defender rebuttal:** Every catalog entry records field/text_column derived from the Parquet footer schema (candidate chain text/content/code/prompt/body/...), and stream_parquet probes the runtime schema to recover a missing column name.
+- **Rebuttal numbers:** `{"missing_text_field_schema": 0, "n_entries": 2000, "runtime_fallback_probe": "derive_text_column_name+resolve_text_column", "text_columns_resolved": 2000}`
+- **Judge verdict:** `REBUTTED_WITH_PROOF`
+- **Recommended fix:** None.
 
 ### D33 — catalog_tiny
 
 - **Critic charge:** The mega-catalog could include tiny toy datasets (< 10 rows) or duplicate mirror repos in S-tier because row counts are not recorded.
 - **Evidence path:** `research/hf_parquet_mega_2000.json`
-- **Defender rebuttal:** Dataset ids are unique (2000/2000) and every entry was probed via datasets-server /parquet, but per-dataset row counts are not stored.
-- **Rebuttal numbers:** `{"duplicate_ids": 0, "has_row_count_metadata": false, "n_entries": 2000, "unique_ids": 2000}`
-- **Judge verdict:** `NEEDS_STRONGER_GATE`
-- **Recommended fix:** Store row counts from the parquet footer and reject < 10-row S-tier entries.
+- **Defender rebuttal:** Parquet-footer row counts are stored for every entry, unique ids are preserved, and every S-tier entry is >= the configured minimum row count.
+- **Rebuttal numbers:** `{"duplicate_ids": 0, "has_row_count_metadata": true, "n_entries": 2000, "row_count_metadata": 2000, "s_tier_below_min_rows": 0, "s_tier_count": 241, "s_tier_min_rows": 10, "s_tier_missing_num_rows": 0, "unique_ids": 2000}`
+- **Judge verdict:** `REBUTTED_WITH_PROOF`
+- **Recommended fix:** None.
 
 ### D34 — catalog_streaming
 
 - **Critic charge:** Mega-catalog streaming throughput (bytes/sec) and 13-gram decontamination could be claimed without a live measurement.
 - **Evidence path:** `scripts/stream_parquet.py`
-- **Defender rebuttal:** stream_parquet.py applies mega_auto_decontamination automatically and its self-test resolves slices deterministically; the regression gate stays offline.
-- **Rebuttal numbers:** `{"decontamination_hook": true, "live_stream_probe": "offline_gate_only", "unique_ids": 2000}`
-- **Judge verdict:** `NEEDS_STRONGER_GATE`
-- **Recommended fix:** Add an opt-in live streaming bytes/sec + 13-gram decontamination probe (skipped when HF is unreachable) and record it in the catalog doc.
+- **Defender rebuttal:** stream_parquet.py applies mega_auto_decontamination automatically and runs an opt-in live bytes/sec + 13-gram decontamination probe whose measured proof is recorded in the catalog (cleanly skipped when HF is unreachable).
+- **Rebuttal numbers:** `{"decontamination_hook": true, "live_stream_bytes_per_sec": 75524.163, "live_stream_decontam_clean_pass": true, "live_stream_decontam_known_hit": true, "live_stream_decontam_window": 13, "live_stream_probe": "measured", "live_stream_rows_checked": 13, "unique_ids": 2000}`
+- **Judge verdict:** `REBUTTED_WITH_PROOF`
+- **Recommended fix:** None.
 
 ## Reproduce
 

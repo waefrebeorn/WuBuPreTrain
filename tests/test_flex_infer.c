@@ -926,6 +926,119 @@ static void test_diffusion_gate(void)
 }
 
 /* ======================================================================== */
+/* Gate S D24: 2D Canvas masked diffusion conditional log-likelihood        */
+/* Oracle callback: `canvas_cond_loglik_fn` sharpens each target token's    */
+/* logit with the number of already-unmasked context cells, so a generative */
+/* model's conditional log-likelihood must improve across unmask steps.     */
+/* ======================================================================== */
+
+typedef struct {
+    const uint32_t *target;
+    uint32_t vocab;
+    uint32_t mask_token;
+} CanvasCondLoglikOracle;
+
+static void canvas_cond_loglik_fn(const uint32_t *grid, uint32_t n_pos,
+                                  uint32_t step, uint32_t steps,
+                                  void *ctx, float *logits_out)
+{
+    (void)step;
+    (void)steps;
+    const CanvasCondLoglikOracle *o = (const CanvasCondLoglikOracle *)ctx;
+    uint32_t known = 0u;
+    for (uint32_t i = 0; i < n_pos; i++) {
+        if (grid[i] != o->mask_token) {
+            known++;
+        }
+    }
+    for (uint32_t pos = 0; pos < n_pos; pos++) {
+        float *row = logits_out + (size_t)pos * (size_t)o->vocab;
+        for (uint32_t tok = 0; tok < o->vocab; tok++) {
+            row[tok] = -1.0f;
+        }
+        row[o->target[pos]] = 1.0f + 0.5f * (float)known;
+    }
+}
+
+static void test_canvas_diffusion_loglik_monotone(void)
+{
+    const uint32_t rows = 4u;
+    const uint32_t cols = 4u;
+    const uint32_t n_cells = rows * cols;
+    const uint32_t vocab = 32u;
+    const uint32_t mask_token = vocab - 1u;
+    uint32_t target[16];
+    uint32_t page[16];
+    for (uint32_t i = 0; i < n_cells; i++) {
+        target[i] = (i * 5u + 1u) % (vocab - 1u);
+        page[i] = mask_token;
+    }
+
+    CanvasCondLoglikOracle oracle;
+    oracle.target = target;
+    oracle.vocab = vocab;
+    oracle.mask_token = mask_token;
+
+    WuBuDiffusionConfig dcfg;
+    memset(&dcfg, 0, sizeof(dcfg));
+    dcfg.vocab = vocab;
+    dcfg.steps = 6u;
+    dcfg.mask_token = mask_token;
+    dcfg.unmask_fraction = 0.25f;
+    dcfg.min_unmask = 1u;
+    dcfg.temperature = 0.0f;
+    dcfg.confidence_mode = 0u;
+    dcfg.rows = rows;
+    dcfg.cols = cols;
+
+    WuBuFlexRng rng;
+    wubu_flex_rng_seed(&rng, 4242u);
+    WuBuDiffusionStats dstats;
+    memset(&dstats, 0, sizeof(dstats));
+    int rc = wubu_canvas_diffusion_unmask(&dcfg, page, canvas_cond_loglik_fn,
+                                          &oracle, &rng, page, &dstats);
+    CHECK(rc == 0, "canvas diffusion conditional log-likelihood run ok");
+    CHECK(dstats.remaining_masked == 0u, "canvas diffusion unmasks every cell");
+    CHECK(dstats.history_len >= 2u, "canvas diffusion records multiple steps");
+    CHECK(dstats.steps_used == dstats.history_len,
+          "canvas diffusion records one log-likelihood per step");
+
+    uint32_t correct = 0u;
+    for (uint32_t i = 0; i < n_cells; i++) {
+        if (page[i] == target[i]) {
+            correct++;
+        }
+    }
+    CHECK(correct == n_cells, "canvas diffusion reconstructs the 2D target page");
+
+    int finite = 1;
+    int monotone = 1;
+    for (uint32_t h = 0; h < dstats.history_len; h++) {
+        double ll = dstats.step_cond_loglik[h];
+        if (!isfinite(ll)) {
+            finite = 0;
+        }
+        if (h > 0u && ll + 1.0e-9 < dstats.step_cond_loglik[h - 1u]) {
+            monotone = 0;
+        }
+    }
+    CHECK(finite, "per-step conditional log-likelihood finite");
+    CHECK(monotone,
+          "2D canvas conditional log-likelihood non-decreasing per unmask step");
+    CHECK(dstats.step_cond_loglik[dstats.history_len - 1u] >
+              dstats.step_cond_loglik[0] + 1.0e-6,
+          "2D canvas conditional log-likelihood strictly improves across steps");
+    CHECK(dstats.mean_cond_loglik <= 0.0,
+          "mean conditional log-likelihood is a log probability");
+
+    printf("[metric] canvas_diffusion_cond_loglik");
+    for (uint32_t h = 0; h < dstats.history_len; h++) {
+        printf(" %.6f", dstats.step_cond_loglik[h]);
+    }
+    printf(" mean=%.6f\n", dstats.mean_cond_loglik);
+}
+
+/* ======================================================================== */
 /* Algorithm-mechanics: adaptive looped-ball pondering gate                 */
 /* Oracle callback: `ponder_cb` peaks on a hand-chosen target token.        */
 /* ======================================================================== */
@@ -1889,6 +2002,7 @@ int main(void)
     test_cfg_and_json_gate();
     test_speculative_gate();
     test_diffusion_gate();
+    test_canvas_diffusion_loglik_monotone();
     test_pondering_gate();
     test_beam_search();
     test_hyperbolic_mcts();

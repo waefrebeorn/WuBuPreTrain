@@ -113,18 +113,22 @@ All gates pass in this worktree:
 - `make clean && make -j4 all && make -j4 fast`
 - `make -j4 test` — 1450/1450 checks across all suites
 - `make -j4 san` — ASan + UBSan + LSan clean
-- `STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh` — 21/21 gates
+- `STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh` — all gates pass, 0 failed
 
 ## Large-model throughput scaling gate (D16)
 
-Deterministic in-suite benchmark (`tests/test_kernels.c`, section 12) built from
-two parameter-counted model configs, trained on a fixed 2048-byte corpus with
-batch 4 (256 tok/step) for 2 steps per worker count:
+Deterministic benchmark (`tests/test_kernels.c` `--scaling-gate`, run explicitly
+via `make scaling-gate`; as its own `Gate D16` in the regression eval) built
+from two parameter-counted model configs, trained on a fixed 2048-byte corpus
+with batch 4 (256 tok/step) for 2 steps per worker count. `steps`, `batch`,
+`workers` and the minimum speedup are configuration/CLI hooks, not baked into
+the gate body; the default `make test` / `make san` path runs only a tiny
+deterministic smoke so it stays within budget.
 
 | Model | Parameters | Config | 1 worker | 4 workers | 4/1 scaling |
 |---|---:|---|---:|---:|---:|
-| 1.2M | 1,253,768 | L=8, d=128, H=16, ff=256, ctx=64 | 599.7 tok/s | 816.5 tok/s | **1.36x** |
-| 8M | 7,823,884 | L=12, d=256, H=8, ff=576, ctx=64 | 111.2 tok/s | 163.6 tok/s | **1.47x** |
+| 1.2M | 1,253,768 | L=8, d=128, H=16, ff=256, ctx=64 | 749.0 tok/s | 1117.3 tok/s | **1.49x** |
+| 8M | 7,823,884 | L=12, d=256, H=8, ff=576, ctx=64 | 130.4 tok/s | 209.0 tok/s | **1.60x** |
 
 Both configs verify positive scaling (4-worker throughput above 1-worker) with
 no regression under contention; the test asserts `4-worker >= 1.05x 1-worker`.

@@ -23,6 +23,14 @@ WUBU_GATE_PARALLEL_WORKERS        ?= 4
 # Wall-clock/perf-gated suites must run alone (benchmarks are CPU-noise sensitive).
 WUBU_PARALLEL_SERIAL_SUITES       ?= ball_ssm bitball curriculum flex_infer kernels
 WUBU_GATE_SCALE_MIN_SPEEDUP       ?= 2.0
+# D16 scaling gate lives behind an explicit target so the default test/san path
+# stays within budget; every value is config/CLI-overridable.
+WUBU_SCALING_GATE_MIN_SPEEDUP     ?= 1.05
+WUBU_SCALING_GATE_STEPS           ?= 2
+WUBU_SCALING_GATE_BATCH           ?= 4
+WUBU_SCALING_GATE_WORKERS         ?= 4
+WUBU_SCALING_GATE_TRIALS          ?= 2
+WUBU_SCALING_GATE_MAX_LOAD        ?= 0.25
 WUBU_GATE_JSONL_MAX_RECORDS       ?= 256
 WUBU_PERF_RETRIES                 ?= 2
 WUBU_GATE_DIR                     ?= obj/gate
@@ -134,7 +142,7 @@ SERIAL_BATCH   := $(filter $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(T
 .PHONY: all fast wubu-model wubu-fast stream test test-all test-parallel test-cached \
         san san-all san-strict ubsan tsan eval-regress demo bench data corpus clean \
         check-headers gate gate-config gate-report gate-manifest gate-replay gate-oracle \
-        gate-fuzz gate-artifacts artifact-budget bench-scale make-parallel-runner
+        gate-fuzz gate-artifacts artifact-budget bench-scale scaling-gate make-parallel-runner
 
 all: wubu_pretrain wubu $(CORE_TEST_BINS)
 	@set -e; for f in wubu_pretrain wubu $(CORE_TEST_BINS); do \
@@ -201,6 +209,16 @@ test_%_ubsan: $(OBJ_UBSAN) $(OBJ_TEST_EXTRA_UBSAN) obj/ubsan/tests/test_%.o
 
 test_%_tsan: $(OBJ_TSAN) $(OBJ_TEST_EXTRA_TSAN) obj/tsan/tests/test_%.o
 	$(CC) $(TSANFLG) $^ -o $@ $(LDFLAGS)
+
+# D16 scaling proof: explicitly invoked, never part of the default test/san path.
+scaling-gate: test_kernels
+	WUBU_SCALING_GATE_MIN_SPEEDUP=$(WUBU_SCALING_GATE_MIN_SPEEDUP) \
+	WUBU_SCALING_GATE_STEPS=$(WUBU_SCALING_GATE_STEPS) \
+	WUBU_SCALING_GATE_BATCH=$(WUBU_SCALING_GATE_BATCH) \
+	WUBU_SCALING_GATE_WORKERS=$(WUBU_SCALING_GATE_WORKERS) \
+	WUBU_SCALING_GATE_TRIALS=$(WUBU_SCALING_GATE_TRIALS) \
+	WUBU_SCALING_GATE_MAX_LOAD=$(WUBU_SCALING_GATE_MAX_LOAD) \
+	./test_kernels --scaling-gate
 
 # Keep test artifacts between runs so incremental/cached modes are meaningful.
 .SECONDARY: $(TEST_OBJS) $(TEST_SAN_OBJS) $(TEST_UBSAN_OBJS) $(TEST_TSAN_OBJS) \

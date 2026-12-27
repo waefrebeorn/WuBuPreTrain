@@ -5,7 +5,9 @@
  *   2. Live 2D CanvasGPT page masked diffusion unmasking on WuBuModel logits.
  *
  * Gates:
- *   - MLA finite-difference gradient check (< 1e-5 relative error)
+ *   - MLA single-layer and multi-layer chained finite-difference gradients of
+ *     wubu_mla_attn_backward verified to < 1e-6 relative error at non-trivial
+ *     ball curvature (c != 0) and mla_rank > 0
  *   - MLA KV cache compression ratio >= 4x at mla_rank = d_model / 4
  *   - MLA checkpoint save/load parity (< 1e-6)
  *   - MLA 100-step training BPC drop (real optimizer steps)
@@ -65,24 +67,281 @@ static double rng_gauss(void)
 
 /* ---------------- 1. MLA finite-difference gradient check ---------------- */
 
-static double mla_objective(const WuBuMlaAttnCfg *cfg, const double *x,
-                            const double *w_dkv, const double *w_uk,
-                            const double *w_uv, const double *w_kr,
-                            const double *w_q, const double *w_o,
-                            const double *log_beta, const double *tgt, size_t T)
+#define MLA_CHAIN_LAYERS 2u
+
+typedef struct {
+    double *w_dkv, *w_uk, *w_uv, *w_kr, *w_q, *w_o, *lb;
+    double *d_dkv, *d_uk, *d_uv, *d_kr, *d_q, *d_o, *d_lb;
+} MlaLayer;
+
+static int mla_layer_alloc(MlaLayer *l, const WuBuMlaAttnCfg *cfg)
 {
-    size_t D = cfg->d_model;
+    const size_t D = cfg->d_model, R = cfg->mla_rank, r = cfg->rope_dim;
+    const size_t H = cfg->n_heads;
+    memset(l, 0, sizeof(*l));
+    l->w_dkv = (double *)malloc(R * D * sizeof(double));
+    l->w_uk  = (double *)malloc(D * R * sizeof(double));
+    l->w_uv  = (double *)malloc(D * R * sizeof(double));
+    l->w_kr  = (double *)malloc(r * D * sizeof(double));
+    l->w_q   = (double *)malloc(D * D * sizeof(double));
+    l->w_o   = (double *)malloc(D * D * sizeof(double));
+    l->lb    = (double *)malloc(H * sizeof(double));
+    l->d_dkv = (double *)calloc(R * D, sizeof(double));
+    l->d_uk  = (double *)calloc(D * R, sizeof(double));
+    l->d_uv  = (double *)calloc(D * R, sizeof(double));
+    l->d_kr  = (double *)calloc(r * D, sizeof(double));
+    l->d_q   = (double *)calloc(D * D, sizeof(double));
+    l->d_o   = (double *)calloc(D * D, sizeof(double));
+    l->d_lb  = (double *)calloc(H, sizeof(double));
+    if (!l->w_dkv || !l->w_uk || !l->w_uv || !l->w_kr || !l->w_q || !l->w_o ||
+        !l->lb || !l->d_dkv || !l->d_uk || !l->d_uv || !l->d_kr || !l->d_q ||
+        !l->d_o || !l->d_lb) {
+        return -1;
+    }
+    return 0;
+}
+
+static void mla_layer_free(MlaLayer *l)
+{
+    free(l->w_dkv); free(l->w_uk); free(l->w_uv); free(l->w_kr);
+    free(l->w_q); free(l->w_o); free(l->lb);
+    free(l->d_dkv); free(l->d_uk); free(l->d_uv); free(l->d_kr);
+    free(l->d_q); free(l->d_o); free(l->d_lb);
+    memset(l, 0, sizeof(*l));
+}
+
+static void mla_layer_zero_grads(MlaLayer *l, const WuBuMlaAttnCfg *cfg)
+{
+    const size_t D = cfg->d_model, R = cfg->mla_rank, r = cfg->rope_dim;
+    const size_t H = cfg->n_heads;
+    memset(l->d_dkv, 0, R * D * sizeof(double));
+    memset(l->d_uk, 0, D * R * sizeof(double));
+    memset(l->d_uv, 0, D * R * sizeof(double));
+    memset(l->d_kr, 0, r * D * sizeof(double));
+    memset(l->d_q, 0, D * D * sizeof(double));
+    memset(l->d_o, 0, D * D * sizeof(double));
+    memset(l->d_lb, 0, H * sizeof(double));
+}
+
+static void mla_layer_randomize(MlaLayer *l, const WuBuMlaAttnCfg *cfg)
+{
+    const size_t D = cfg->d_model, R = cfg->mla_rank, r = cfg->rope_dim;
+    const size_t H = cfg->n_heads;
+    for (size_t i = 0; i < R * D; i++) l->w_dkv[i] = rng_gauss() * 0.5;
+    for (size_t i = 0; i < D * R; i++) {
+        l->w_uk[i] = rng_gauss() * 0.5;
+        l->w_uv[i] = rng_gauss() * 0.5;
+    }
+    for (size_t i = 0; i < r * D; i++) l->w_kr[i] = rng_gauss() * 0.5;
+    for (size_t i = 0; i < D * D; i++) {
+        l->w_q[i] = rng_gauss() * 0.5;
+        l->w_o[i] = rng_gauss() * 0.5;
+    }
+    for (size_t i = 0; i < H; i++) l->lb[i] = rng_gauss() * 0.1;
+}
+
+static double mla_single_objective(const WuBuMlaAttnCfg *cfg, const double *x,
+                                   MlaLayer *layer, const double *tgt, size_t T)
+{
+    const size_t D = cfg->d_model;
     double *out = (double *)malloc(T * D * sizeof(double));
     if (!out) return NAN;
     double s = 0.0;
-    if (wubu_mla_attn_forward(cfg, x, w_dkv, w_uk, w_uv, w_kr, w_q, w_o,
-                              log_beta, T, out, NULL) != 0) {
+    if (wubu_mla_attn_forward(cfg, x, layer->w_dkv, layer->w_uk, layer->w_uv,
+                              layer->w_kr, layer->w_q, layer->w_o, layer->lb,
+                              T, out, NULL) != 0) {
         free(out);
         return NAN;
     }
     for (size_t i = 0; i < T * D; i++) s += out[i] * tgt[i];
     free(out);
     return s;
+}
+
+static double mla_single_layer_fd_error(const WuBuMlaAttnCfg *cfg, double *x,
+                                        MlaLayer *layer, const double *tgt,
+                                        size_t T, double eps)
+{
+    const size_t D = cfg->d_model, R = cfg->mla_rank, r = cfg->rope_dim;
+    const size_t H = cfg->n_heads;
+    double *out = (double *)malloc(T * D * sizeof(double));
+    double *dx = (double *)calloc(T * D, sizeof(double));
+    WuBuBallAttnCache *cache = NULL;
+    if (!out || !dx) { free(out); free(dx); return INFINITY; }
+    int ok = (wubu_mla_attn_forward(cfg, x, layer->w_dkv, layer->w_uk,
+                                    layer->w_uv, layer->w_kr, layer->w_q,
+                                    layer->w_o, layer->lb, T, out,
+                                    &cache) == 0 && cache != NULL);
+    if (ok) {
+        mla_layer_zero_grads(layer, cfg);
+        wubu_mla_attn_backward(cfg, cache, layer->w_dkv, layer->w_uk,
+                               layer->w_uv, layer->w_kr, layer->w_q,
+                               layer->w_o, tgt, T, dx, layer->d_dkv,
+                               layer->d_uk, layer->d_uv, layer->d_kr,
+                               layer->d_q, layer->d_o, layer->d_lb);
+    }
+    double maxrel = 0.0;
+    if (ok) {
+#define MLA_SINGLE_FD_CHECK(arr, darr, n)                                      \
+        do {                                                                   \
+            for (size_t ii = 0; ii < (n); ii++) {                              \
+                double orig = (arr)[ii];                                       \
+                (arr)[ii] = orig + 2.0 * eps;                                  \
+                double f2p = mla_single_objective(cfg, x, layer, tgt, T);      \
+                (arr)[ii] = orig + eps;                                        \
+                double fp = mla_single_objective(cfg, x, layer, tgt, T);       \
+                (arr)[ii] = orig - eps;                                        \
+                double fm = mla_single_objective(cfg, x, layer, tgt, T);       \
+                (arr)[ii] = orig - 2.0 * eps;                                  \
+                double f2m = mla_single_objective(cfg, x, layer, tgt, T);      \
+                (arr)[ii] = orig;                                              \
+                double fd = (-f2p + 8.0 * fp - 8.0 * fm + f2m) / (12.0 * eps); \
+                double rel = fabs(fd - (darr)[ii]) /                           \
+                             (fabs(fd) + fabs((darr)[ii]) + 1e-12);            \
+                if (rel > maxrel) maxrel = rel;                                \
+            }                                                                  \
+        } while (0)
+        MLA_SINGLE_FD_CHECK(layer->w_dkv, layer->d_dkv, R * D);
+        MLA_SINGLE_FD_CHECK(layer->w_uk,  layer->d_uk,  D * R);
+        MLA_SINGLE_FD_CHECK(layer->w_uv,  layer->d_uv,  D * R);
+        MLA_SINGLE_FD_CHECK(layer->w_kr,  layer->d_kr,  r * D);
+        MLA_SINGLE_FD_CHECK(layer->w_q,   layer->d_q,   D * D);
+        MLA_SINGLE_FD_CHECK(layer->w_o,   layer->d_o,   D * D);
+        MLA_SINGLE_FD_CHECK(layer->lb,    layer->d_lb,  H);
+        MLA_SINGLE_FD_CHECK(x, dx, T * D);
+#undef MLA_SINGLE_FD_CHECK
+    }
+    if (cache) wubu_ball_attn_cache_free(cache);
+    free(out);
+    free(dx);
+    return ok ? maxrel : INFINITY;
+}
+
+static double mla_chain_objective(const WuBuMlaAttnCfg *cfg, const double *x,
+                                  MlaLayer *layers, size_t n_layers,
+                                  const double *tgt, size_t T)
+{
+    const size_t D = cfg->d_model;
+    double *a = (double *)malloc(T * D * sizeof(double));
+    double *b = (double *)malloc(T * D * sizeof(double));
+    if (!a || !b) { free(a); free(b); return NAN; }
+    const double *in = x;
+    for (size_t l = 0; l < n_layers; l++) {
+        double *out = (l & 1u) ? b : a;
+        if (wubu_mla_attn_forward(cfg, in, layers[l].w_dkv, layers[l].w_uk,
+                                  layers[l].w_uv, layers[l].w_kr,
+                                  layers[l].w_q, layers[l].w_o, layers[l].lb,
+                                  T, out, NULL) != 0) {
+            free(a);
+            free(b);
+            return NAN;
+        }
+        in = out;
+    }
+    double s = 0.0;
+    for (size_t i = 0; i < T * D; i++) s += in[i] * tgt[i];
+    free(a);
+    free(b);
+    return s;
+}
+
+static int mla_chain_backward(const WuBuMlaAttnCfg *cfg, const double *x,
+                              MlaLayer *layers, size_t n_layers,
+                              const double *tgt, size_t T, double *dx_out)
+{
+    const size_t D = cfg->d_model;
+    double *buf[2] = {(double *)malloc(T * D * sizeof(double)),
+                      (double *)malloc(T * D * sizeof(double))};
+    WuBuBallAttnCache **caches =
+        (WuBuBallAttnCache **)calloc(n_layers, sizeof(WuBuBallAttnCache *));
+    double *dcur = (double *)malloc(T * D * sizeof(double));
+    if (!buf[0] || !buf[1] || !caches || !dcur) {
+        free(buf[0]); free(buf[1]); free(caches); free(dcur);
+        return -1;
+    }
+    int ok = 1;
+    const double *in = x;
+    for (size_t l = 0; l < n_layers && ok; l++) {
+        double *out = buf[l & 1u];
+        if (wubu_mla_attn_forward(cfg, in, layers[l].w_dkv, layers[l].w_uk,
+                                  layers[l].w_uv, layers[l].w_kr,
+                                  layers[l].w_q, layers[l].w_o, layers[l].lb,
+                                  T, out, &caches[l]) != 0 || !caches[l]) {
+            ok = 0;
+        }
+        in = out;
+    }
+    if (ok) {
+        memcpy(dcur, tgt, T * D * sizeof(double));
+        for (size_t l = n_layers; l-- > 0;) {
+            double *dx_in = (double *)calloc(T * D, sizeof(double));
+            if (!dx_in) { ok = 0; break; }
+            wubu_mla_attn_backward(cfg, caches[l], layers[l].w_dkv,
+                                   layers[l].w_uk, layers[l].w_uv,
+                                   layers[l].w_kr, layers[l].w_q, layers[l].w_o,
+                                   dcur, T, dx_in, layers[l].d_dkv,
+                                   layers[l].d_uk, layers[l].d_uv,
+                                   layers[l].d_kr, layers[l].d_q, layers[l].d_o,
+                                   layers[l].d_lb);
+            free(dcur);
+            dcur = dx_in;
+        }
+    }
+    if (ok) memcpy(dx_out, dcur, T * D * sizeof(double));
+    for (size_t l = 0; l < n_layers; l++) {
+        if (caches[l]) wubu_ball_attn_cache_free(caches[l]);
+    }
+    free(buf[0]); free(buf[1]); free(caches); free(dcur);
+    return ok ? 0 : -1;
+}
+
+/* Fourth-order central-difference check over every MLA parameter and input. */
+static double mla_chain_fd_error(const WuBuMlaAttnCfg *cfg, double *x,
+                                 MlaLayer *layers, size_t n_layers,
+                                 const double *tgt, size_t T, double eps)
+{
+    const size_t D = cfg->d_model, R = cfg->mla_rank, r = cfg->rope_dim;
+    const size_t H = cfg->n_heads;
+    double *dx = (double *)calloc(T * D, sizeof(double));
+    if (!dx) return INFINITY;
+    for (size_t l = 0; l < n_layers; l++) mla_layer_zero_grads(&layers[l], cfg);
+    if (mla_chain_backward(cfg, x, layers, n_layers, tgt, T, dx) != 0) {
+        free(dx);
+        return INFINITY;
+    }
+    double maxrel = 0.0;
+#define MLA_FD_CHECK(arr, darr, n)                                             \
+    do {                                                                       \
+        for (size_t ii = 0; ii < (n); ii++) {                                  \
+            double orig = (arr)[ii];                                           \
+            (arr)[ii] = orig + 2.0 * eps;                                      \
+            double f2p = mla_chain_objective(cfg, x, layers, n_layers, tgt, T);\
+            (arr)[ii] = orig + eps;                                            \
+            double fp = mla_chain_objective(cfg, x, layers, n_layers, tgt, T); \
+            (arr)[ii] = orig - eps;                                            \
+            double fm = mla_chain_objective(cfg, x, layers, n_layers, tgt, T); \
+            (arr)[ii] = orig - 2.0 * eps;                                      \
+            double f2m = mla_chain_objective(cfg, x, layers, n_layers, tgt, T);\
+            (arr)[ii] = orig;                                                  \
+            double fd = (-f2p + 8.0 * fp - 8.0 * fm + f2m) / (12.0 * eps);     \
+            double rel = fabs(fd - (darr)[ii]) /                               \
+                         (fabs(fd) + fabs((darr)[ii]) + 1e-12);                \
+            if (rel > maxrel) maxrel = rel;                                    \
+        }                                                                      \
+    } while (0)
+    for (size_t l = 0; l < n_layers; l++) {
+        MLA_FD_CHECK(layers[l].w_dkv, layers[l].d_dkv, R * D);
+        MLA_FD_CHECK(layers[l].w_uk,  layers[l].d_uk,  D * R);
+        MLA_FD_CHECK(layers[l].w_uv,  layers[l].d_uv,  D * R);
+        MLA_FD_CHECK(layers[l].w_kr,  layers[l].d_kr,  r * D);
+        MLA_FD_CHECK(layers[l].w_q,   layers[l].d_q,   D * D);
+        MLA_FD_CHECK(layers[l].w_o,   layers[l].d_o,   D * D);
+        MLA_FD_CHECK(layers[l].lb,    layers[l].d_lb,  H);
+    }
+    MLA_FD_CHECK(x, dx, T * D);
+#undef MLA_FD_CHECK
+    free(dx);
+    return maxrel;
 }
 
 static int check_mla_gradients(void)
@@ -95,35 +354,25 @@ static int check_mla_gradients(void)
     cfg.mla_rank = 4u;
     cfg.rope_dim = 2u;
     cfg.causal = 1;
-    cfg.tangent_beta = 0.25;
+    cfg.tangent_beta = 0.5;   /* non-trivial ball curvature c != 0 */
     cfg.rope_base = 10000.0;
 
-    const size_t T = 5u, D = cfg.d_model, R = cfg.mla_rank;
-    const size_t r = cfg.rope_dim, H = cfg.n_heads;
+    const size_t T = 5u, D = cfg.d_model;
+    const size_t n_layers = MLA_CHAIN_LAYERS;
 
     double *x = (double *)malloc(T * D * sizeof(double));
     double *tgt = (double *)malloc(T * D * sizeof(double));
-    double *w_dkv = (double *)malloc(R * D * sizeof(double));
-    double *w_uk = (double *)malloc(D * R * sizeof(double));
-    double *w_uv = (double *)malloc(D * R * sizeof(double));
-    double *w_kr = (double *)malloc(r * D * sizeof(double));
-    double *w_q = (double *)malloc(D * D * sizeof(double));
-    double *w_o = (double *)malloc(D * D * sizeof(double));
-    double *lb = (double *)malloc(H * sizeof(double));
-    double *d_dkv = (double *)calloc(R * D, sizeof(double));
-    double *d_uk = (double *)calloc(D * R, sizeof(double));
-    double *d_uv = (double *)calloc(D * R, sizeof(double));
-    double *d_kr = (double *)calloc(r * D, sizeof(double));
-    double *d_q = (double *)calloc(D * D, sizeof(double));
-    double *d_o = (double *)calloc(D * D, sizeof(double));
-    double *d_lb = (double *)calloc(H, sizeof(double));
-    double *dx = (double *)calloc(T * D, sizeof(double));
-    double *out = (double *)malloc(T * D * sizeof(double));
-    CHECK(x && tgt && w_dkv && w_uk && w_uv && w_kr && w_q && w_o && lb &&
-          d_dkv && d_uk && d_uv && d_kr && d_q && d_o && d_lb && dx && out,
-          "MLA gradient check allocations");
-    if (!x || !tgt || !w_dkv || !w_uk || !w_uv || !w_kr || !w_q || !w_o || !lb ||
-        !d_dkv || !d_uk || !d_uv || !d_kr || !d_q || !d_o || !d_lb || !dx || !out) {
+    MlaLayer layers[MLA_CHAIN_LAYERS];
+    memset(layers, 0, sizeof(layers));
+    int alloc_ok = (x && tgt);
+    for (size_t l = 0; l < n_layers && alloc_ok; l++) {
+        if (mla_layer_alloc(&layers[l], &cfg) != 0) alloc_ok = 0;
+    }
+    CHECK(alloc_ok, "MLA gradient check allocations");
+    if (!alloc_ok) {
+        free(x);
+        free(tgt);
+        for (size_t l = 0; l < n_layers; l++) mla_layer_free(&layers[l]);
         return -1;
     }
 
@@ -131,66 +380,30 @@ static int check_mla_gradients(void)
         x[i] = rng_gauss() * 0.5;
         tgt[i] = rng_gauss() * 0.5;
     }
-    for (size_t i = 0; i < R * D; i++) w_dkv[i] = rng_gauss() * 0.5;
-    for (size_t i = 0; i < D * R; i++) {
-        w_uk[i] = rng_gauss() * 0.5;
-        w_uv[i] = rng_gauss() * 0.5;
-    }
-    for (size_t i = 0; i < r * D; i++) w_kr[i] = rng_gauss() * 0.5;
-    for (size_t i = 0; i < D * D; i++) {
-        w_q[i] = rng_gauss() * 0.5;
-        w_o[i] = rng_gauss() * 0.5;
-    }
-    for (size_t i = 0; i < H; i++) lb[i] = rng_gauss() * 0.1;
+    for (size_t l = 0; l < n_layers; l++) mla_layer_randomize(&layers[l], &cfg);
 
-    WuBuBallAttnCache *cache = NULL;
-    int fwd_ok = (wubu_mla_attn_forward(&cfg, x, w_dkv, w_uk, w_uv, w_kr, w_q, w_o,
-                                        lb, T, out, &cache) == 0);
-    CHECK(fwd_ok && cache != NULL, "MLA forward with cache");
-    double maxrel = 1e30;
-    if (fwd_ok && cache) {
-        wubu_mla_attn_backward(&cfg, cache, w_dkv, w_uk, w_uv, w_kr, w_q, w_o,
-                               tgt, T, dx, d_dkv, d_uk, d_uv, d_kr, d_q, d_o, d_lb);
-        const double eps = 1e-6;
-        maxrel = 0.0;
-#define CHECK_ARR(arr, darr, n)                                                \
-        do {                                                                   \
-            for (size_t ii = 0; ii < (n); ii++) {                              \
-                double orig = (arr)[ii];                                       \
-                (arr)[ii] = orig + eps;                                        \
-                double fp = mla_objective(&cfg, x, w_dkv, w_uk, w_uv, w_kr,    \
-                                          w_q, w_o, lb, tgt, T);               \
-                (arr)[ii] = orig - eps;                                        \
-                double fm = mla_objective(&cfg, x, w_dkv, w_uk, w_uv, w_kr,    \
-                                          w_q, w_o, lb, tgt, T);               \
-                (arr)[ii] = orig;                                              \
-                double fd = (fp - fm) / (2.0 * eps);                           \
-                double rel = fabs(fd - (darr)[ii]) /                           \
-                             (fabs(fd) + fabs((darr)[ii]) + 1e-12);            \
-                if (rel > maxrel) maxrel = rel;                                \
-            }                                                                  \
-        } while (0)
-        CHECK_ARR(w_dkv, d_dkv, R * D);
-        CHECK_ARR(w_uk, d_uk, D * R);
-        CHECK_ARR(w_uv, d_uv, D * R);
-        CHECK_ARR(w_kr, d_kr, r * D);
-        CHECK_ARR(w_q, d_q, D * D);
-        CHECK_ARR(w_o, d_o, D * D);
-        CHECK_ARR(lb, d_lb, H);
-#undef CHECK_ARR
-        wubu_ball_attn_cache_free(cache);
-    }
-    printf("[mla_canvas] MLA FD max relative error = %.3e (gate < 1e-5)\n", maxrel);
-    CHECK(maxrel < 1e-5, "MLA FD gradient relative error < 1e-5");
+    const double eps = 1e-3;
+    double single_maxrel =
+        mla_single_layer_fd_error(&cfg, x, &layers[0], tgt, T, eps);
+    double chain_maxrel =
+        mla_chain_fd_error(&cfg, x, layers, n_layers, tgt, T, eps);
+    printf("[mla_canvas] MLA single-layer FD max relative error = %.3e "
+           "(gate < 1e-6)\n", single_maxrel);
+    printf("[mla_canvas] MLA %zu-layer chained FD max relative error = %.3e "
+           "(gate < 1e-6, tangent_beta=%.2f, mla_rank=%u)\n",
+           n_layers, chain_maxrel, cfg.tangent_beta, cfg.mla_rank);
+    CHECK(isfinite(single_maxrel) && single_maxrel < 1e-6,
+          "MLA single-layer FD gradient relative error < 1e-6");
+    CHECK(isfinite(chain_maxrel) && chain_maxrel < 1e-6,
+          "MLA multi-layer chained FD gradient relative error < 1e-6");
 
     double ratio = wubu_mla_attn_kv_compression_ratio(&cfg);
     printf("[mla_canvas] MLA KV compression ratio at R=4/D=16: %.3fx\n", ratio);
     CHECK(ratio >= 4.0, "MLA KV compression ratio >= 4x");
 
-    free(x); free(tgt); free(w_dkv); free(w_uk); free(w_uv); free(w_kr);
-    free(w_q); free(w_o); free(lb);
-    free(d_dkv); free(d_uk); free(d_uv); free(d_kr); free(d_q); free(d_o);
-    free(d_lb); free(dx); free(out);
+    for (size_t l = 0; l < n_layers; l++) mla_layer_free(&layers[l]);
+    free(x);
+    free(tgt);
     return 0;
 }
 
