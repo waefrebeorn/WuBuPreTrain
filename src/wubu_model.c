@@ -7192,6 +7192,26 @@ int wubu_seq_logits(const WuBuModel *m,
     return 0;
 }
 
+/* All-position logits [seq_len x vocab] for every position in the sequence.
+ * Used by teacher ensembles that need a full per-position logit blend. */
+int wubu_seq_logits_all(const WuBuModel *m, const uint8_t *tokens,
+                        size_t seq_len, uint32_t active_loops,
+                        float *out_logits_all)
+{
+    if (!wubu_model_runtime_valid(m) || !tokens || !out_logits_all || seq_len == 0u)
+        return -1;
+    if (active_loops > WUBU_MODEL_MAX_LOOPS) return -1;
+    const uint32_t k = (active_loops < 1u) ? 1u : active_loops;
+    const double loss = seq_forward_backward_impl(m, tokens, seq_len, k,
+                                                  NULL, 0.0, NULL, NULL, NULL, NULL,
+                                                  false, false, 0.0, false,
+                                                  out_logits_all, NULL, NULL, NULL, 1.0f);
+    if (!isfinite(loss) ||
+        !wubu_float_span_finite(out_logits_all, seq_len * (size_t)m->cfg.vocab_size))
+        return -2;
+    return 0;
+}
+
 /* ======================================================================== *
  * Plato's Key Manifold Distillation ("Manifold Theft")
  *
@@ -7534,6 +7554,82 @@ double wubu_seq_distill_grad(const WuBuModel *m, const uint8_t *tokens, size_t s
 
     free(zs); free(zt); free(hs); free(ht); free(glogit); free(ghid);
     return ds->last_total;
+}
+
+/* Distil one sequence against caller-supplied teacher logits [seq_len x vocab].
+ * Used when a wizard pipeline has already blended several teacher logits on
+ * the Poincare ball; reuses the same temperature-scaled KL path as
+ * wubu_seq_distill_grad without requiring an attached single teacher. */
+double wubu_seq_distill_target_grad(const WuBuModel *m, const uint8_t *tokens,
+                                    size_t seq_len, uint32_t active_loops,
+                                    const float *target_logits, double temperature,
+                                    double *grad_accum, double *out_max_ball_norm2,
+                                    float **scratch_buf, size_t *scratch_cap,
+                                    double *out_kl)
+{
+    if (out_kl) *out_kl = 0.0;
+    if (!m || !tokens || !target_logits || !grad_accum) return -1.0;
+    if (!(temperature > 0.0) || !isfinite(temperature)) return -1.0;
+    if (seq_len == 0u) return -1.0;
+
+    const size_t T = seq_len;
+    const size_t V = (size_t)m->cfg.vocab_size;
+    const size_t D = (size_t)m->cfg.d_model;
+    if (V == 0u || D == 0u) return -1.0;
+    for (size_t i = 0u; i < T * V; i++) {
+        if (!isfinite((double)target_logits[i])) return -1.0;
+    }
+
+    float *zs = (float *)malloc(T * V * sizeof(float));
+    float *glogit = (float *)calloc(T * V, sizeof(float));
+    float *ghid = (float *)calloc(T * D, sizeof(float));
+    if (!zs || !glogit || !ghid) {
+        free(zs); free(glogit); free(ghid);
+        return -1.0;
+    }
+
+    seq_forward_logits_hidden(m, tokens, T, active_loops, zs, NULL);
+
+    WuBuPlatoDistillCfg pcfg;
+    wubu_plato_distill_default_cfg(&pcfg);
+    pcfg.temperature = temperature;
+    pcfg.alpha_repr = 0.0;
+    pcfg.alpha_kl = 1.0;
+    WuBuPlatoTeacherView tv[1];
+    memset(tv, 0, sizeof tv);
+    tv[0].weight = 1.0;
+    tv[0].logits = target_logits;
+    double lkl = 0.0;
+    double total = wubu_plato_distill_loss_grad(&pcfg, T, 0u, (uint32_t)V,
+                                                NULL, zs, tv, 1u,
+                                                NULL, glogit, NULL, &lkl);
+    if (!isfinite(total) || !isfinite(lkl) || total < 0.0) {
+        free(zs);
+        free(glogit);
+        free(ghid);
+        return -1.0;
+    }
+
+    double softcap = (m->cfg.logit_softcap > 0.0f) ? (double)m->cfg.logit_softcap : 0.0;
+    if (softcap > 0.0) {
+        for (size_t i = 0u; i < T * V; i++) {
+            double u = (double)zs[i] / softcap;
+            double jac = 1.0 - u * u;
+            if (jac < 0.0) jac = 0.0;
+            glogit[i] = (float)((double)glogit[i] * jac);
+        }
+    }
+
+    double loss = seq_forward_backward_impl(m, tokens, seq_len, active_loops, grad_accum,
+                                            (double)m->cfg.lambda_conf, out_max_ball_norm2,
+                                            NULL, scratch_buf, scratch_cap,
+                                            true, true, 0.0, false,
+                                            NULL, NULL, glogit, ghid, 0.0f);
+    free(zs);
+    free(glogit);
+    free(ghid);
+    if (out_kl) *out_kl = lkl;
+    return loss;
 }
 
 /* ---------------- Evaluation ---------------- */
