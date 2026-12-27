@@ -21,3 +21,8 @@ phase5_l2 | feat/phase5-l2-gpu-full-send-wiring | /workspace/WuBuPreTrain-phase5
 phase5_l3 | feat/phase5-l3-redteam-convergence-audit | /workspace/WuBuPreTrain-phase5-l3 | research/swarm_wave_prompts/phase5_lane_3_redteam_convergence_audit.md
 phase5_l4 | feat/phase5-l4-leaderboard-eval-harness | /workspace/WuBuPreTrain-phase5-l4 | research/swarm_wave_prompts/phase5_lane_4_leaderboard_eval_harness.md
 phase5_l5 | feat/phase5-l5-kevin-bacon-phase6-seed | /workspace/WuBuPreTrain-phase5-l5 | research/swarm_wave_prompts/phase5_lane_5_kevin_bacon_lily_pad_phase6.md
+phase6_l1 | feat/phase6-l1-hyper-rlvr-distill | /workspace/WuBuPreTrain-phase6-l1 | research/swarm_wave_prompts/phase6_lane_1_hyperbolic_rlvr_distill.md
+phase6_l2 | feat/phase6-l2-fastgemm-hyperbolic | /workspace/WuBuPreTrain-phase6-l2 | research/swarm_wave_prompts/phase6_lane_2_fastgemm_hyperbolic_attention.md
+phase6_l3 | feat/phase6-l3-parquet-autoscale | /workspace/WuBuPreTrain-phase6-l3 | research/swarm_wave_prompts/phase6_lane_3_parquet_autoscale.md
+phase6_l4 | feat/phase6-l4-wubuos-agentic-kvfs | /workspace/WuBuPreTrain-phase6-l4 | research/swarm_wave_prompts/phase6_lane_4_wubuos_agentic_kvfs.md
+phase6_l5 | feat/phase6-l5-aether-sync-omni-curator | /workspace/WuBuPreTrain-phase6-l5 | research/swarm_wave_prompts/phase6_lane_5_aether_sync_omni_curator.md
