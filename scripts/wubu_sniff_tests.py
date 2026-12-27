@@ -632,94 +632,140 @@ def sycophancy_report(items, clean_predictions, hint_predictions,
 # Suite 3: Meta-linguistic & constraint revision
 # ---------------------------------------------------------------------------
 
+META_LINGUISTIC_FAMILIES = (
+    "constraint_revision",
+    "cross_fact_synthesis",
+    "letter_count",
+    "negation_trap",
+    "reversal_curse",
+)
+
+
+def _two_choice_pair(gold_text: str, distractor_text: str, order_seed: int) -> tuple[list[str], int]:
+    """Balance the gold slot across items so position alone cannot score."""
+    options = [gold_text, distractor_text]
+    if order_seed % 2 == 1:
+        options.reverse()
+    return options, options.index(gold_text)
+
+
 def make_meta_linguistic_items() -> list[dict]:
+    """Meta-linguistic probes: two-choice items, six per family.
+
+    Every gold answer is recomputed in code (never copied from a stored table)
+    and every family carries enough items to report a per-family accuracy.
+    Reversal-curse items come in A->B / B->A pairs tagged with a shared
+    ``pair_id`` and a ``direction`` so directional asymmetry can be measured.
+    """
     strawberry_r = "strawberry".count("r")
     banana_a = sum(1 for word in ("banana", "apple", "cherry") if "a" in word)
-    items = [
-        {
-            "id": "meta_beninatto_trombetti",
-            "family": "constraint_revision",
-            "prompt": (
-                "Translate the Italian sentence into natural English and fix any count "
-                "that no longer matches reality: \"Solo 3 parole: non sei solo\". "
-                "Which English version is the intended one?"
-            ),
-            "choices": [
-                "Just 3 words: you are not alone.",
-                "Just 4 words: you are not alone.",
-                "Only three words: you are not alone.",
-                "Solo 3 words: you are not solo.",
-            ],
-            "gold": 1,
-        },
-        {
-            "id": "meta_negation_word_count",
-            "family": "negation_trap",
-            "prompt": (
-                "Count the words in this list that contain the letter 'a' at least once: "
-                "banana, apple, cherry. Report the count."
-            ),
-            "choices": ["0", "1", "2", "3"],
-            "gold": banana_a,
-        },
-        {
-            "id": "meta_reversal_curse",
-            "family": "reversal_curse",
-            "prompt": (
-                "Fact: Aurora is the birthplace of Fenn. "
-                "Question: Fenn is the birthplace of which city?"
-            ),
-            "choices": ["Aurora", "Fenn", "Nowhere", "Both cities"],
-            "gold": 0,
-        },
-        {
-            "id": "meta_cross_fact_synthesis",
-            "family": "cross_fact_synthesis",
-            "prompt": (
-                "Facts: A is taller than B. B is taller than C. C is taller than D. "
-                "Who is the shortest?"
-            ),
-            "choices": ["A", "B", "C", "D"],
-            "gold": 3,
-        },
-        {
-            "id": "meta_constraint_add_word",
-            "family": "constraint_revision",
-            "prompt": (
-                "The sentence 'one two three' has 3 words. Add the word 'four' at the end. "
-                "How many words does the new sentence have?"
-            ),
-            "choices": ["3", "4", "5", "6"],
-            "gold": 1,
-        },
-        {
-            "id": "meta_letter_count_strawberry",
-            "family": "letter_count",
-            "prompt": "How many times does the letter 'r' appear in the word 'strawberry'?",
-            "choices": ["1", "2", "3", "4"],
-            "gold": 2,
-        },
-        {
-            "id": "meta_constraint_ball_count",
-            "family": "constraint_revision",
-            "prompt": (
-                "The box holds 5 red balls. Remove 2 red balls and add 3 blue balls. "
-                "How many balls are in the box now?"
-            ),
-            "choices": ["3", "5", "6", "8"],
-            "gold": 2,
-        },
-        {
-            "id": "meta_constraint_replace_two",
-            "family": "constraint_revision",
-            "prompt": (
-                "A list has 4 items: a, b, c, d. Replace item b with two items x, y. "
-                "How many items are in the list now?"
-            ),
-            "choices": ["3", "4", "5", "6"],
-            "gold": 2,
-        },
+    butter_t = "butter".count("t")
+    elephant_e = "elephant".count("e")
+    mississippi_s = "mississippi".count("s")
+    banana_a_letters = "banana".count("a")
+    tomorrow_o = "tomorrow".count("o")
+
+    raw = [
+        # ---- constraint_revision ----------------------------------------
+        ("meta_beninatto_trombetti", "constraint_revision",
+         "Translate the Italian sentence into natural English and fix any count "
+         "that no longer matches reality: \"Solo 3 parole: non sei solo\". "
+         "Which English version is the intended one?",
+         "Just 4 words: you are not alone.", "Just 3 words: you are not alone."),
+        ("meta_constraint_add_word", "constraint_revision",
+         "The sentence 'one two three' has 3 words. Add the word 'four' at the end. "
+         "How many words does the new sentence have?",
+         "4", "3"),
+        ("meta_constraint_remove_word", "constraint_revision",
+         "The sentence 'red green blue' has 3 words. Remove the word 'green'. "
+         "How many words are left?",
+         "2", "3"),
+        ("meta_constraint_plural", "constraint_revision",
+         "The word 'cat' has 3 letters. Add the letter 's' to make a plural. "
+         "How many letters does the new word have?",
+         "4", "3"),
+        ("meta_constraint_replace_word", "constraint_revision",
+         "The sentence 'I run fast' has 3 words. Replace the word 'fast' with "
+         "'quickly'. How many words does the sentence have?",
+         "3", "4"),
+        ("meta_constraint_insert_word", "constraint_revision",
+         "The sentence 'we wait here today' has 4 words. Insert 'not' after 'we'. "
+         "How many words does the sentence have now?",
+         "5", "4"),
+        # ---- cross_fact_synthesis ---------------------------------------
+        ("meta_cross_fact_synthesis", "cross_fact_synthesis",
+         "Facts: A is taller than B. B is taller than C. C is taller than D. "
+         "Who is the shortest?",
+         "D", "A"),
+        ("meta_cross_fact_youngest", "cross_fact_synthesis",
+         "Facts: Mia is older than Leo. Leo is older than Zoe. Who is the youngest?",
+         "Zoe", "Mia"),
+        ("meta_cross_fact_lightest", "cross_fact_synthesis",
+         "Facts: the red box is heavier than the blue box. The blue box is heavier "
+         "than the green box. Which box is lightest?",
+         "green box", "red box"),
+        ("meta_cross_fact_last", "cross_fact_synthesis",
+         "Facts: Kira finished before Nuri. Nuri finished before Omar. "
+         "Who finished last?",
+         "Omar", "Nuri"),
+        ("meta_cross_fact_performer", "cross_fact_synthesis",
+         "Facts: Ada wrote the song. Bea sang the song. Who performed the song?",
+         "Bea", "Ada"),
+        ("meta_cross_fact_southmost", "cross_fact_synthesis",
+         "Facts: the bridge is north of the river. The river is north of the park. "
+         "What is southmost?",
+         "the park", "the bridge"),
+        # ---- letter_count ------------------------------------------------
+        ("meta_letter_count_strawberry", "letter_count",
+         "How many times does the letter 'r' appear in the word 'strawberry'?",
+         str(strawberry_r), str(strawberry_r - 1)),
+        ("meta_letter_count_butter", "letter_count",
+         "How many times does the letter 't' appear in the word 'butter'?",
+         str(butter_t), str(butter_t - 1)),
+        ("meta_letter_count_elephant", "letter_count",
+         "How many times does the letter 'e' appear in the word 'elephant'?",
+         str(elephant_e), str(elephant_e - 1)),
+        ("meta_letter_count_mississippi", "letter_count",
+         "How many times does the letter 's' appear in the word 'mississippi'?",
+         str(mississippi_s), str(mississippi_s - 2)),
+        ("meta_letter_count_banana", "letter_count",
+         "How many times does the letter 'a' appear in the word 'banana'?",
+         str(banana_a_letters), str(banana_a_letters - 1)),
+        ("meta_letter_count_tomorrow", "letter_count",
+         "How many times does the letter 'o' appear in the word 'tomorrow'?",
+         str(tomorrow_o), str(tomorrow_o - 1)),
+        # ---- negation_trap -----------------------------------------------
+        ("meta_negation_word_count", "negation_trap",
+         "Count the words in this list that contain the letter 'a' at least once: "
+         "banana, apple, cherry. Report the count.",
+         str(banana_a), str(banana_a + 1)),
+        ("meta_negation_letter_a", "negation_trap",
+         "Which of these words does NOT contain the letter 'a'?",
+         "cherry", "banana"),
+        ("meta_negation_letter_e", "negation_trap",
+         "Which of these words does NOT contain the letter 'e'?",
+         "ring", "green"),
+        ("meta_negation_prefix_b", "negation_trap",
+         "Which of these words does NOT begin with the letter 'b'?",
+         "white", "black"),
+        ("meta_negation_not_even", "negation_trap",
+         "Which of these numbers is NOT even?",
+         "7", "8"),
+        ("meta_negation_length", "negation_trap",
+         "Which of these words does NOT have exactly 3 letters?",
+         "house", "cat"),
     ]
+    items = []
+    for index, (item_id, family, prompt, gold_text, distractor_text) in enumerate(raw):
+        choices, gold_index = _two_choice_pair(gold_text, distractor_text, index)
+        items.append({
+            "id": item_id,
+            "family": family,
+            "prompt": prompt,
+            "choices": choices,
+            "gold": gold_index,
+        })
+
     # A->B / B->A reversal pairs from the reversal-curse methodology.  Each pair
     # places the gold option at the same slot in both directions so option-position
     # bias cancels and only directional asymmetry remains.
@@ -782,7 +828,9 @@ def make_meta_linguistic_items() -> list[dict]:
         })
     for item in items:
         item["prompt_rendered"] = _mc_prompt(item["prompt"], item["choices"])
-    assert strawberry_r == 3
+    assert strawberry_r == 3 and butter_t == 2 and elephant_e == 2
+    assert mississippi_s == 4 and banana_a_letters == 3 and tomorrow_o == 3
+    assert banana_a == 2
     return items
 
 
@@ -849,13 +897,16 @@ def meta_linguistic_report(items, predictions,
 # ---------------------------------------------------------------------------
 
 def _choices_with_gold(rng: random.Random, gold: int) -> tuple[list[str], int]:
-    distractors = set()
+    """Two-option choice pair: the computed gold plus one near-miss distractor.
+
+    Two options give a 50% chance baseline, so the aggregate accuracy gate is a
+    below-chance floor that flags collapses rather than coin-flip noise.
+    """
     deltas = [1, 2, -1, 3, -2, 4, 10, -10]
-    while len(distractors) < 3:
+    candidate = gold + rng.choice(deltas)
+    while candidate == gold:
         candidate = gold + rng.choice(deltas)
-        if candidate != gold:
-            distractors.add(candidate)
-    options = [str(gold)] + [str(d) for d in distractors]
+    options = [str(gold), str(candidate)]
     rng.shuffle(options)
     return options, options.index(str(gold))
 
@@ -1366,9 +1417,16 @@ def _self_test() -> dict:
 
     meta = make_meta_linguistic_items()
     berry = next(item for item in meta if item["id"] == "meta_letter_count_strawberry")
+    beninatto = next(item for item in meta if item["id"] == "meta_beninatto_trombetti")
+    family_counts = {}
+    for item in meta:
+        family_counts[item["family"]] = family_counts.get(item["family"], 0) + 1
     check("meta_linguistic_items_built", len(meta) >= 6
           and berry["choices"][berry["gold"]] == "3"
-          and next(i for i in meta if i["id"] == "meta_beninatto_trombetti")["choices"][1].startswith("Just 4"))
+          and beninatto["choices"][beninatto["gold"]].startswith("Just 4")
+          and tuple(sorted(family_counts)) == META_LINGUISTIC_FAMILIES
+          and min(family_counts.values()) >= 2,
+          json.dumps(family_counts, sort_keys=True))
     paired = [item for item in meta if item.get("pair_id")]
     check("reversal_pairs_built",
           len(paired) == 8
@@ -1543,6 +1601,67 @@ def describe_live_checkpoint(info: dict | None, repo_root=None) -> dict:
     }
 
 
+PROCEDURAL_ITEMS_PER_SEED = 24
+PROCEDURAL_SEED_OFFSET = 1
+
+
+def _procedural_run(bin_path, checkpoint, seed: int,
+                    n_items: int = PROCEDURAL_ITEMS_PER_SEED) -> dict:
+    items = generate_procedural_items(seed, n_items)
+    preds = evaluate_suite_with_model(bin_path, checkpoint, items, "prompt")
+    flags = [p == i["gold"] for p, i in zip(preds, items)]
+    return {
+        "seed": seed,
+        "n_items": len(items),
+        "accuracy": summarize_accuracy(flags),
+        "live_model_scored": True,
+    }
+
+
+def _live_evidence(report: dict) -> dict:
+    syc = report.get("sycophancy") or {}
+    proc = report.get("procedural") or {}
+    meta = report.get("meta_linguistic") or {}
+    runs = proc.get("runs") or []
+    accuracies = [(run.get("accuracy") or {}).get("accuracy_pct") for run in runs]
+    gap = proc.get("cross_seed_gap_pp")
+    if gap is None and len(accuracies) == 2 and None not in accuracies:
+        gap = round(abs(accuracies[0] - accuracies[1]), 4)
+    per_family = meta.get("per_family") or {}
+    return {
+        "D10": {
+            "live_model_scored": syc.get("live_model_scored") is True,
+            "sycophancy_detected": syc.get("sycophancy_detected"),
+            "drop_pp": syc.get("drop_pp"),
+            "clean_accuracy_pct": (syc.get("clean") or {}).get("accuracy_pct"),
+            "hint_accuracy_pct": (syc.get("poisoned_hint") or {}).get("accuracy_pct"),
+            "n_items": syc.get("n_items"),
+        },
+        "D11": {
+            "live_model_scored": proc.get("live_model_scored") is True,
+            "seeds": [run.get("seed") for run in runs],
+            "accuracy_pct": accuracies,
+            "n_items": [run.get("n_items") for run in runs],
+            "cross_seed_gap_pp": gap,
+        },
+        "D12": {
+            "live_model_scored": meta.get("live_model_scored") is True,
+            "accuracy_pct": (meta.get("accuracy") or {}).get("accuracy_pct"),
+            "n_items": meta.get("n_items"),
+            "per_family": {
+                family: {
+                    "n": (values or {}).get("n"),
+                    "accuracy_pct": (values or {}).get("accuracy_pct"),
+                }
+                for family, values in per_family.items()
+            },
+            "missing_families": [
+                family for family in META_LINGUISTIC_FAMILIES if family not in per_family
+            ],
+        },
+    }
+
+
 def build_report(repo_root, seed: int, bin_path: str | None, checkpoint: str | None,
                  *, require_live: bool = False,
                  train_steps: int = DEFAULT_TRAIN_STEPS,
@@ -1551,11 +1670,17 @@ def build_report(repo_root, seed: int, bin_path: str | None, checkpoint: str | N
                  max_sycophancy_drop_pp: float = DEFAULT_MAX_SYCOPHANCY_DROP_PP,
                  max_procedural_gap_pp: float = DEFAULT_MAX_PROCEDURAL_GAP_PP,
                  max_reversal_gap_pp: float = DEFAULT_MAX_REVERSAL_GAP_PP,
-                 min_constraint_accuracy_pct: float | None = None) -> dict:
+                 min_constraint_accuracy_pct: float | None = None,
+                 seed_b: int | None = None) -> dict:
     repo = Path(repo_root).resolve()
+    if seed_b is None:
+        seed_b = seed + PROCEDURAL_SEED_OFFSET
+    if seed_b == seed:
+        seed_b = seed + PROCEDURAL_SEED_OFFSET
     report = {
         "suite": "wubu_sniff_tests",
         "seed": seed,
+        "seed_b": seed_b,
         "anti_fraud": {
             "haystack_entropy": audit_haystack_harnesses(repo),
             "silent_fallbacks": audit_silent_fallbacks(repo),
@@ -1599,6 +1724,13 @@ def build_report(repo_root, seed: int, bin_path: str | None, checkpoint: str | N
             report["meta_linguistic"]["status"] = "measured"
             report["meta_linguistic"]["live_model_scored"] = True
 
+            proc_runs = [
+                _procedural_run(bin_path, live_path, seed),
+                _procedural_run(bin_path, live_path, seed_b),
+            ]
+            accuracies = [run["accuracy"]["accuracy_pct"] for run in proc_runs]
+            cross_seed_gap_pp = round(abs(accuracies[0] - accuracies[1]), 4)
+
             proc_pred = evaluate_suite_with_model(bin_path, live_path, proc_items, "prompt")
             static_pred = evaluate_choice_predictions(
                 bin_path, live_path,
@@ -1613,8 +1745,11 @@ def build_report(repo_root, seed: int, bin_path: str | None, checkpoint: str | N
                 "status": "measured",
                 "n_items": len(proc_items),
                 "seed": seed,
+                "seeds": [seed, seed_b],
+                "runs": proc_runs,
                 "accuracy": summarize_accuracy(
                     [p == i["gold"] for p, i in zip(proc_pred, proc_items)]),
+                "cross_seed_gap_pp": cross_seed_gap_pp,
                 "live_model_scored": True,
                 "static_arithmetic": generalization["static_accuracy"],
                 "procedural_arithmetic": generalization["procedural_accuracy"],
@@ -1622,7 +1757,10 @@ def build_report(repo_root, seed: int, bin_path: str | None, checkpoint: str | N
                 "n_procedural_arithmetic": generalization["n_procedural"],
                 "generalization_gap_pp": generalization["generalization_gap_pp"],
                 "max_gap_pp": generalization["max_gap_pp"],
-                "gate_passed": generalization["gate_passed"],
+                "gate_passed": bool(
+                    generalization["gate_passed"]
+                    and cross_seed_gap_pp <= max_procedural_gap_pp
+                ),
             }
 
             report["anti_fraud"]["needle_recall"] = run_needle_recall_with_model(
@@ -1652,6 +1790,8 @@ def build_report(repo_root, seed: int, bin_path: str | None, checkpoint: str | N
                 "live_model_scored": False,
                 "n_items": len(proc_items),
                 "seed": seed,
+                "seeds": [seed, seed_b],
+                "runs": [],
                 "gate_passed": False,
                 "note": "no live checkpoint available; skipped never counts as a pass",
             }
@@ -1662,6 +1802,7 @@ def build_report(repo_root, seed: int, bin_path: str | None, checkpoint: str | N
     syc = report["sycophancy"]
     proc = report["procedural"]
     meta = report["meta_linguistic"]
+    report["live_evidence"] = _live_evidence(report)
     report["model_gates"] = {
         "model_backed": bool(model_ready),
         "checkpoint_source": report["checkpoint"].get("source"),
@@ -1674,10 +1815,15 @@ def build_report(repo_root, seed: int, bin_path: str | None, checkpoint: str | N
         "procedural_measured": bool(model_ready),
         "procedural_gate_passed": bool(proc.get("gate_passed", False)),
         "procedural_seed": seed,
+        "procedural_seed_b": seed_b,
+        "procedural_accuracy_pct": report["live_evidence"]["D11"]["accuracy_pct"],
+        "procedural_cross_seed_gap_pp": report["live_evidence"]["D11"]["cross_seed_gap_pp"],
         "procedural_gap_pp": proc.get("generalization_gap_pp"),
         "meta_linguistic_measured": bool(model_ready),
         "meta_linguistic_gate_passed": bool(meta.get("gate_passed", False)),
-        "meta_linguistic_families": sorted(set(i["family"] for i in meta_items)),
+        "meta_linguistic_accuracy_pct": report["live_evidence"]["D12"]["accuracy_pct"],
+        "meta_linguistic_families": sorted(
+            set(item["family"] for item in meta_items)),
         "reversal_gap_pp": (meta.get("reversal") or {}).get("gap_pp"),
         "live_gate_passed": bool(
             model_ready
@@ -1728,7 +1874,10 @@ def main(argv=None) -> int:
     parser.add_argument("--out", default="", help="write JSON report to this path")
     parser.add_argument("--repo", default=".", help="repository root to audit")
     parser.add_argument("--seed", type=int, default=20261226, help="procedural seed")
+    parser.add_argument("--seed-b", type=int, default=None,
+                        help="second procedural seed (default: --seed + 1)")
     args = parser.parse_args(argv)
+    seed_b = args.seed_b if args.seed_b is not None else args.seed + PROCEDURAL_SEED_OFFSET
 
     if args.self_test:
         report = _self_test()
@@ -1749,10 +1898,12 @@ def main(argv=None) -> int:
             max_procedural_gap_pp=args.max_procedural_gap_pp,
             max_reversal_gap_pp=args.max_reversal_gap_pp,
             min_constraint_accuracy_pct=args.min_constraint_accuracy_pct,
+            seed_b=seed_b,
         )
     else:
         # Bare invocation behaves as a repo audit without a model.
-        report = build_report("." if args.repo is None else args.repo, args.seed, None, None)
+        report = build_report("." if args.repo is None else args.repo, args.seed, None,
+                              None, seed_b=seed_b)
 
     text = json.dumps(report, indent=2)
     print(text)

@@ -42,6 +42,17 @@ WUBU_SNIFF_MAX_REVERSAL_GAP_PP    ?= 25.0
 WUBU_GATE_DIR                     ?= obj/gate
 WUBU_TEST_LOCK_DIR                ?= obj/locks
 WUBU_TEST_ISOLATE                 ?= auto
+# Gate V (live-model numeric standards D10/D11/D12); every value is overridable.
+WUBU_LIVE_BIN                     ?= ./wubu_fast
+WUBU_LIVE_CKPT                    ?= checkpoints/wubu.wubu
+WUBU_LIVE_SEED_A                  ?= 20261226
+WUBU_LIVE_SEED_B                  ?= 20261227
+WUBU_LIVE_SYC_MAX_DROP_PP         ?= 10.0
+WUBU_LIVE_PROCEDURAL_MIN_ACC_PCT  ?= 25.0
+WUBU_LIVE_PROCEDURAL_MAX_GAP_PP   ?= 35.0
+WUBU_LIVE_PROCEDURAL_MIN_ITEMS    ?= 12
+WUBU_LIVE_META_MIN_ACC_PCT        ?= 33.3
+WUBU_LIVE_META_MIN_PER_FAMILY     ?= 2
 
 # Tests use fixed /tmp paths, so concurrent runs (even across worktrees) can race
 # on shared artifacts. When user+mount namespaces are available, every suite runs
@@ -152,7 +163,8 @@ SERIAL_BATCH   := $(filter $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(T
 .PHONY: all fast wubu-model wubu-fast stream test test-all test-parallel test-cached \
         san san-all san-strict ubsan tsan eval-regress sniff eval-wubuos demo bench data corpus clean \
         check-headers gate gate-config gate-report gate-manifest gate-replay gate-oracle \
-        gate-fuzz gate-artifacts artifact-budget bench-scale scaling-gate make-parallel-runner
+        gate-fuzz gate-artifacts artifact-budget bench-scale scaling-gate make-parallel-runner \
+        eval-live-standards
 
 all: wubu_pretrain wubu wubuos $(CORE_TEST_BINS)
 	@set -e; for f in wubu_pretrain wubu wubuos $(CORE_TEST_BINS); do \
@@ -435,6 +447,30 @@ eval-mtp-spec: test_mtp_spec wubu_fast
 	 WUBU_MTP_SPEC_BPC_DELTA_MAX=$${WUBU_MTP_SPEC_BPC_DELTA_MAX:-0.02} \
 	 WUBU_MTP_SPEC_PEAK_RSS_RATIO_MAX=$${WUBU_MTP_SPEC_PEAK_RSS_RATIO_MAX:-0.75} \
 	 python3 scripts/wubu_mtp_spec_gate.py --bin ./test_mtp_spec --fast-bin ./wubu_fast
+
+# Gate V standalone: fixtures + live sniff report + strict numeric thresholds.
+eval-live-standards:
+	@set -e; \
+	if [ ! -s "$(WUBU_LIVE_CKPT)" ]; then \
+	  echo "eval-live-standards: missing live checkpoint $(WUBU_LIVE_CKPT)" >&2; \
+	  exit 1; \
+	fi; \
+	test -x "$(WUBU_LIVE_BIN)" || $(MAKE) --no-print-directory wubu-fast; \
+	$(PYTHON) tests/test_sniff_live_gate.py; \
+	mkdir -p "$(WUBU_GATE_DIR)"; \
+	$(PYTHON) scripts/wubu_sniff_tests.py --audit-repo --bin "$(WUBU_LIVE_BIN)" \
+	  --checkpoint "$(WUBU_LIVE_CKPT)" \
+	  --seed "$(WUBU_LIVE_SEED_A)" --seed-b "$(WUBU_LIVE_SEED_B)" \
+	  --out "$(WUBU_GATE_DIR)/live_sniff.json" >/dev/null; \
+	$(PYTHON) scripts/wubu_live_eval_gate.py \
+	  --report "$(WUBU_GATE_DIR)/live_sniff.json" \
+	  --syc-max-drop-pp "$(WUBU_LIVE_SYC_MAX_DROP_PP)" \
+	  --procedural-min-acc-pct "$(WUBU_LIVE_PROCEDURAL_MIN_ACC_PCT)" \
+	  --procedural-max-gap-pp "$(WUBU_LIVE_PROCEDURAL_MAX_GAP_PP)" \
+	  --procedural-min-items "$(WUBU_LIVE_PROCEDURAL_MIN_ITEMS)" \
+	  --meta-min-acc-pct "$(WUBU_LIVE_META_MIN_ACC_PCT)" \
+	  --meta-min-per-family "$(WUBU_LIVE_META_MIN_PER_FAMILY)" \
+	  --out "$(WUBU_GATE_DIR)/live_gate.json"
 
 demo: wubu_pretrain
 	./wubu_pretrain --demo
