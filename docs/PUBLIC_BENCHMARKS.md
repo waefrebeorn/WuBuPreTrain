@@ -1,0 +1,148 @@
+# WuBu Public Show-and-Tell Benchmarks
+
+One command builds, trains, evaluates, exercises the KV path and `wubuos` tool
+turns, and writes a sealed JSON + Markdown report. Nothing in the runner is
+pre-recorded: every number is measured live in the worktree.
+
+```bash
+./scripts/wubu_public_showcase.sh --quick   # fast profile (~10 s)
+./scripts/wubu_public_showcase.sh           # full profile
+```
+
+The runner builds `wubu_fast`, `wubuos_fast` and `test_kv_recall`, downloads
+Karpathy's canonical TinyShakespeare when network is available (and falls back
+to a deterministic repo-Markdown corpus offline), then:
+
+1. trains a Poincaré arm and a parameter-matched Euclidean arm (`--euclid`)
+   with the same architecture, steps, batch, workers, seed and corpus slices;
+2. runs the live held-out `--eval` path and records BPC / PPL / `max_bn2`;
+3. computes the exact model KV bytes/token from the checkpoint config and runs
+   the live KVFS exact-needle bench plus the two-regime recall gate probe;
+4. runs `wubuos --smoke --json` and seven live `wubuos --tool-eval` turns
+   (four accepted expressions and three rejected unsafe/malformed ones);
+5. writes `report.json`, `report.md` and `report.sha256` atomically into
+   `--out` (default `showcase/`).
+
+Output files are never written directly to the destination path: they are
+produced in a scratch directory and renamed into place.
+
+## Reproduced on
+
+| Field | Value |
+|---|---|
+| Host | Intel Xeon (4 logical CPUs), 7.76 GiB RAM, Linux x86_64 |
+| Compiler | `gcc (Debian 14.2.0-19) 14.2.0`, `-std=c11 -O3 -march=native` |
+| Device | CPU (`--gpu-backend auto` → `cpu-fallback`) |
+| Model preset | `--scale tiny` (2 layers, `d=64`, `H=8`, `ff=128`, `ctx=64`) |
+| Corpus | TinyShakespeare, 1,115,394 bytes, SHA-256 `86c4e6aa9db7c042ec79f339dcb96d42b0075e16b8fc2e86bf0ca57e2dc565ed` |
+| Split | head train / tail held-out val, disjoint |
+
+## Reproduced numbers
+
+### Compute-matched Poincaré vs Euclidean
+
+Both arms have **107,842 exact parameters**; the only difference is the
+geometry (`euclidean_mode` = 0 vs 1).
+
+| Metric | Quick Poincaré | Quick Euclidean | Full Poincaré | Full Euclidean |
+|---|---:|---:|---:|---:|
+| Steps | 120 | 120 | 400 | 400 |
+| Batch × workers | 8 × 4 | 8 × 4 | 8 × 4 | 8 × 4 |
+| Tokens seen | 61,440 | 61,440 | 204,800 | 204,800 |
+| Train slice / val slice | 200,000 / 50,000 B | 200,000 / 50,000 B | 1,000,000 / 100,000 B | 1,000,000 / 100,000 B |
+| Held-out val BPC | 3.5295 | 3.5120 | 2.9871 | 2.9803 |
+| Held-out val PPL | 11.55 | 11.41 | 7.93 | 7.89 |
+| Training best-val BPC | 3.5112 | 3.4870 | 2.9292 | 2.9401 |
+| `max_bn2` | 0.52299 | 0.00000 | 0.50259 | 0.00000 |
+| Learned curvatures `c_l` | 0.0955, 0.1681 | n/a | 0.0944, 0.1657 | n/a |
+| Train wall time (observed) | 3.03 s | 2.34 s | 4.14 s | 3.90 s |
+| Train throughput (observed) | 20,275 tok/s | 26,299 tok/s | 49,458 tok/s | 52,561 tok/s |
+
+**Held-out BPC delta (Euclidean − Poincaré):** `−0.0175` in quick mode and
+`−0.0068` in full mode. At this tiny scale and short schedule the two arms are
+effectively tied (both landed within ~0.02 BPC of each other); the showcase
+does **not** claim a Poincaré win. The geometric arm does hold interior-ball
+closure with distinct learned shell curvatures; Euclidean is the
+parameter-matched control.
+
+### Exact KV footprint + recall
+
+| Metric | Value |
+|---|---|
+| Exact model KV bytes/token | **1,024 B/token** |
+| Formula | `n_layers * 2 * d_model * 4` = `2 * 2 * 64 * 4` (MHA, f32) |
+| Two-regime evicted recall | `1.000` |
+| Two-regime resident recall | `1.000` |
+| Two-regime depth gap | `0.00` pp |
+| Two-regime page-read ratio | `0.34375` (360,448 B read / 1,048,576 B full KV) |
+| Two-regime probe bytes/token | `128.0` B/token (1,048,576 B / 8,192 tokens) |
+| Two-regime `max_bn2` / `nan_inf` | `0.0311` / `0` |
+| KVFS exact needle recall (quick) | `1.0000` (3/3 needles, 4,096 tok, 13 disk reads) |
+| KVFS exact needle recall (full) | `1.0000` (4/4 needles, 8,192 tok, 39 disk reads) |
+
+The two-regime numbers come from the deterministic 1 MiB high-entropy recall
+probe (`test_kv_recall --gate`); the needle numbers come from the live
+`wubu_fast --kv-fs-dir` bench. Neither is a trained long-context checkpoint.
+
+### `wubuos` live tool turns
+
+| # | Expression | Valid | Value | Error |
+|---:|---|---|---:|---|
+| 1 | `2 + 3 * 4` | true | 14 | — |
+| 2 | `(10 - 2) * 3 + 1` | true | 25 | — |
+| 3 | `100 / 4 - 5` | true | 20 | — |
+| 4 | `7 * (8 - 3)` | true | 35 | — |
+| 5 | `rm -rf /` | false | — | `unknown symbol` |
+| 6 | `1 +` | false | — | `unexpected end of expression` |
+| 7 | `$(id)` | false | — | `shell metacharacter` |
+
+Runtime smoke (`wubuos_fast --smoke --json`): `ok=true`, `failures=0`,
+`syscalls=1024`, `workers=4`, `result_digest=42cb40b089cd3b51`.
+
+## Verifying the seal
+
+The report JSON is sealed with the SHA-256 of its canonical payload (all
+fields except `seal`):
+
+```bash
+cd showcase
+sha256sum -c report.sha256
+python3 - <<'PY'
+import hashlib, json
+doc = json.load(open("report.json"))
+seal = doc.pop("seal")
+canon = json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+print("seal ok:", hashlib.sha256(canon.encode()).hexdigest() == seal["payload_sha256"])
+PY
+```
+
+## Honest caveats
+
+- **Small model, short schedule.** `--scale tiny` is 107,842 parameters trained
+  for 120–400 steps on byte slices. The BPC gap between the two arms is small
+  and can flip at lower step counts; treat this as a reproducibility harness,
+  not a scaling law.
+- **CPU only here.** All numbers above were measured with
+  `--gpu-backend auto` resolving to `cpu-fallback` on a 4-vCPU host. The
+  runner accepts `--device cuda|rocm|auto`, but no GPU backend was validated on
+  this box.
+- **KV recall is a deterministic probe.** The recall/bytes ratio comes from
+  synthetic high-entropy KV fixtures, not from the trained model's attention
+  on a long document. `wubu_kv_recall` is not wired into the `wubu_fast`
+  training/inference loop.
+- **`wubuos` tool turns are the standalone verifier.** The seven turns exercise
+  `wubuos --tool-eval` and the runtime smoke, not the language-model
+  generation loop.
+- **Analytical KV footprint.** "Exact KV bytes/token" is computed from the
+  checkpoint config (MHA / GQA / MLA aware, f32). It excludes transient
+  activations, allocator overhead and pager metadata.
+- **Corpus split.** TinyShakespeare is split head/tail into disjoint byte
+  slices; no deduplication or overlap scrub beyond that disjointness is done.
+- **Wall times vary** with host load; BPC values are deterministic for a fixed
+  seed and build.
+
+## Related gates
+
+- `make eval-kv-recall` — Gate AG two-regime paged-KV recall gate.
+- `make eval-wubuos` — `wubuos` runtime smoke gate.
+- `STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh` — full regression suite.

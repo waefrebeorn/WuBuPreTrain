@@ -26,6 +26,9 @@ test_flex_train_san
 # Downloaded benchmark datasets & corpus (reproducible via 'make data' / 'make corpus')
 data/
 
+# Public show-and-tell reports (reproducible via scripts/wubu_public_showcase.sh)
+showcase/
+
 # Trained binary model weights (published to Hugging Face WaefreBeorn/WuBu-v0.01)
 checkpoints/
 
