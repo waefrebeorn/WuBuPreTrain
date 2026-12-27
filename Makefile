@@ -97,6 +97,7 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_kernels.c src/wubu_model.c \
         src/wubu_ball_ssm.c \
         src/wubu_riemann_opt.c \
+        src/wubu_nemo_opt.c \
         src/wubu_byte_patch.c \
         src/wubu_flex_infer.c \
         src/wubu_ball_moe.c \
@@ -109,6 +110,7 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_hive_mesh.c \
         src/wubu_os.c \
         src/wubu_os_agent.c \
+        src/wubu_os_tool_rl.c \
         src/wubu_gpu_backend.c \
         src/wubu_fastpath.c
 
@@ -124,13 +126,14 @@ TEST_EXTRA_SRCS := src/wubu_ball_moe.c \
                    src/wubu_omni_systems.c \
                    src/wubu_omni_unify.c \
                    src/wubu_omni_world.c \
-                   src/wubu_riemann_opt.c
+                   src/wubu_riemann_opt.c \
+                   src/wubu_nemo_opt.c
 
 TEST_SUITES := aether_sync ball_moe ball_ssm ball_ttc bitball byte_patch curriculum dory_mother_seed \
                fastgemm flex_infer flex_train hive_mesh hyper_rl kernels kvfs_pager math_plato_distill mla_canvas \
-               mtp_spec omni_bridge omni_reason omni_systems omni_unify omni_world physics_scale \
+               mtp_spec nemo_opt omni_bridge omni_reason omni_systems omni_unify omni_world physics_scale \
                plato_absorb riemann_opt rlvr_kvfs_tool standards_gate wizard_train wubu_gpu_backend \
-               wubu_os wubu_os_agent wubu_pretrain fastpath
+               wubu_os wubu_os_agent wubu_os_tool_rl wubu_pretrain fastpath
 TEST_BINS        := $(addprefix test_,$(TEST_SUITES))
 TEST_SAN_BINS    := $(addsuffix _san,$(TEST_BINS))
 TEST_UBSAN_BINS  := $(addsuffix _ubsan,$(TEST_BINS))
@@ -170,7 +173,7 @@ SERIAL_BATCH   := $(filter $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(T
         check-headers gate gate-config gate-report gate-manifest gate-replay gate-oracle \
         gate-fuzz gate-artifacts artifact-budget bench-scale scaling-gate make-parallel-runner \
         eval-live-standards eval-kernel-scaling eval-hyper-rl eval-fastgemm eval-fastpath \
-        eval-wubuos-agent eval-aether-sync
+        eval-wubuos-agent eval-aether-sync eval-wubuos-tool-rl
 
 all: wubu_pretrain wubu wubuos wubu_wizard_train $(CORE_TEST_BINS)
 	@set -e; for f in wubu_pretrain wubu wubuos wubu_wizard_train $(CORE_TEST_BINS); do \
@@ -353,6 +356,27 @@ eval-aether-sync: test_aether_sync
 	  --max-sniff-regress-pp "$(WUBU_AETHER_SYNC_MAX_SNIFF_REGRESS_PP)" \
 	  --seed "$(WUBU_AETHER_SYNC_SEED)" \
 	  --json-out "$(WUBU_AETHER_SYNC_OUT_JSON)"
+
+# Gate AI: wubuos verifiable multi-turn tool-use RL + checklist rewards.
+# Thresholds live in the gate script and in the regression runner's gate_ai_* keys.
+eval-wubuos-tool-rl: test_wubu_os_tool_rl
+	@mkdir -p $(WUBU_GATE_DIR)
+	python3 scripts/wubu_os_tool_rl_gate.py --binary ./test_wubu_os_tool_rl \
+	  --json-out $(WUBU_GATE_DIR)/wubuos_tool_rl_gate.json
+
+# Gate AF: verifiable skill-generalization curriculum (D10/D11/D12).
+# Thresholds live in the gate script and in the regression runner's gate_af_* keys.
+.PHONY: eval-skill-curriculum
+eval-skill-curriculum: wubu_fast wubuos_fast gate-config
+	@mkdir -p $(WUBU_GATE_DIR)
+	$(PYTHON) tests/test_skill_curriculum.py
+	$(PYTHON) scripts/wubu_skill_curriculum.py --bin ./wubu_fast \
+	  --wubuos-bin ./wubuos_fast \
+	  --work-dir $(WUBU_GATE_DIR)/skill_curriculum_work \
+	  --out $(WUBU_GATE_DIR)/skill_curriculum_report.json
+	$(PYTHON) scripts/wubu_skill_curriculum_gate.py \
+	  --report $(WUBU_GATE_DIR)/skill_curriculum_report.json \
+	  --out $(WUBU_GATE_DIR)/skill_curriculum_gate.json
 
 # Keep test artifacts between runs so incremental/cached modes are meaningful.
 .SECONDARY: $(TEST_OBJS) $(TEST_SAN_OBJS) $(TEST_UBSAN_OBJS) $(TEST_TSAN_OBJS) \
