@@ -15,6 +15,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/resource.h>
+#endif
 
 #define WUBU_SCALE_EPS 1e-12
 
@@ -1589,6 +1592,10 @@ void wubu_scale_config_default(WuBuScaleConfig *cfg)
     cfg->fisher_low = 0.0;
     cfg->energy_floor = 0.99;
     cfg->max_bpc_delta = 0.01;
+    cfg->logit_parity_tol = 1e-4;
+    cfg->stall_bpc_slope = 1e-4;
+    cfg->stall_curv_vel = 1e-6;
+    cfg->degrade_bpc_slope = 0.0;
     cfg->fold_ridge = 1e-4;
     cfg->redundancy_thresh = 0.50;
     cfg->merge_absorb = 1.0;
@@ -1622,6 +1629,110 @@ size_t wubu_scale_predicted_params(const WuBuModel *m, WuBuScaleDecisionKind kin
             break;
     }
     return wubu_count_params(&c);
+}
+
+double wubu_scale_estimate_flops_per_token(const WuBuConfig *cfg)
+{
+    if (!cfg) return 0.0;
+    const double d = (double)cfg->d_model;
+    const double f = (double)cfg->d_ff;
+    const double v = (double)cfg->vocab_size;
+    const double t = (double)cfg->ctx_len;
+    const double layers = (double)cfg->n_layers;
+    const double loops = (double)(cfg->n_loops ? cfg->n_loops : 1u);
+    /* Per-layer matmul work: gated FFN (gate/up/down) plus attention when on. */
+    const double layer_ffn = 6.0 * d * f;
+    const double layer_attn = (cfg->attn_window > 0u)
+                            ? (4.0 * d * d + 4.0 * t * d) : 0.0;
+    const double forward = 2.0 * v * d + loops * layers * (layer_ffn + layer_attn);
+    /* Training step = forward + backward pass (3x forward MAC count). */
+    return 3.0 * forward;
+}
+
+size_t wubu_process_peak_rss_bytes(void)
+{
+#if defined(__unix__) || defined(__APPLE__)
+    struct rusage ru;
+    memset(&ru, 0, sizeof(ru));
+    if (getrusage(RUSAGE_SELF, &ru) == 0 && ru.ru_maxrss > 0) {
+#if defined(__APPLE__)
+        return (size_t)ru.ru_maxrss;
+#else
+        return (size_t)ru.ru_maxrss * 1024u;
+#endif
+    }
+#endif
+    return 0u;
+}
+
+static void scale_json_escape(FILE *fp, const char *s)
+{
+    fputc('"', fp);
+    for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; p++) {
+        switch (*p) {
+            case '"':  fputs("\\\"", fp); break;
+            case '\\': fputs("\\\\", fp); break;
+            case '\n': fputs("\\n", fp); break;
+            case '\r': fputs("\\r", fp); break;
+            case '\t': fputs("\\t", fp); break;
+            default:
+                if (*p < 0x20u) fprintf(fp, "\\u%04x", (unsigned int)*p);
+                else fputc((int)*p, fp);
+                break;
+        }
+    }
+    fputc('"', fp);
+}
+
+int wubu_scale_write_json(const char *path, const char *mode,
+                          const WuBuScaleSummary *summary,
+                          const WuBuScaleEvent *events, size_t n_events)
+{
+    if (!path || !path[0] || !summary) return -1;
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return -2;
+    const char *mstr = (mode && mode[0]) ? mode : "off";
+    fprintf(fp, "{\n");
+    fprintf(fp, "  \"schema\": \"wubu.physics_scale.live/1\",\n");
+    fprintf(fp, "  \"mode\": ");
+    scale_json_escape(fp, mstr);
+    fprintf(fp, ",\n");
+    fprintf(fp, "  \"params_start\": %zu,\n", summary->params_start);
+    fprintf(fp, "  \"params_final\": %zu,\n", summary->params_final);
+    fprintf(fp, "  \"tokens\": %llu,\n", (unsigned long long)summary->tokens);
+    fprintf(fp, "  \"flops_per_token\": %.6f,\n", summary->flops_per_token);
+    fprintf(fp, "  \"flops_total\": %.6f,\n", summary->flops_total);
+    fprintf(fp, "  \"peak_rss_bytes\": %zu,\n", summary->peak_rss_bytes);
+    fprintf(fp, "  \"max_bn2\": %.6f,\n", summary->max_bn2);
+    fprintf(fp, "  \"max_logit_delta\": %.9e,\n", summary->max_logit_delta);
+    fprintf(fp, "  \"bpc_start\": %.6f,\n", summary->bpc_start);
+    fprintf(fp, "  \"bpc_final\": %.6f,\n", summary->bpc_final);
+    fprintf(fp, "  \"grow_events\": %llu,\n", (unsigned long long)summary->grow_events);
+    fprintf(fp, "  \"shrink_events\": %llu,\n", (unsigned long long)summary->shrink_events);
+    fprintf(fp, "  \"hold_events\": %llu,\n", (unsigned long long)summary->hold_events);
+    fprintf(fp, "  \"rollback_events\": %llu,\n", (unsigned long long)summary->rollback_events);
+    fprintf(fp, "  \"events\": [");
+    for (size_t i = 0; i < n_events; i++) {
+        const WuBuScaleEvent *e = &events[i];
+        fprintf(fp, "%s\n    {\"step\": %llu, \"kind\": ", (i == 0u) ? "" : ",",
+                (unsigned long long)e->step);
+        scale_json_escape(fp, e->kind);
+        fprintf(fp, ", \"params_before\": %zu, \"params_after\": %zu, "
+                    "\"max_logit_delta\": %.9e, \"bpc_before\": %.6f, "
+                    "\"bpc_after\": %.6f, \"max_bn2\": %.6f, "
+                    "\"effective_rank_fraction\": %.6f, \"null_space_ratio\": %.6f, "
+                    "\"fisher_rao_trace\": %.9e, \"entropy\": %.6f, \"loops\": %u, "
+                    "\"reason\": ",
+                e->params_before, e->params_after, e->max_logit_delta,
+                e->bpc_before, e->bpc_after, e->max_bn2,
+                e->effective_rank_fraction, e->null_space_ratio,
+                e->fisher_rao_trace, e->entropy, e->loops);
+        scale_json_escape(fp, e->reason);
+        fputc('}', fp);
+    }
+    fprintf(fp, "%s]\n}\n", (n_events > 0u) ? "\n  " : "");
+    int rc = fclose(fp);
+    return (rc == 0) ? 0 : -3;
 }
 
 static uint32_t scale_round_ffn(uint32_t f)
@@ -1683,9 +1794,16 @@ WuBuScaleDecision wubu_scale_decide(const WuBuModel *m,
     bool sig_fisher_lo = (cfg->fisher_low > 0.0 && tel->fisher_rao_trace <= cfg->fisher_low);
     bool sig_ent_lo = (tel->entropy <= cfg->entropy_low);
     bool sig_redundant = (tel->shell_redundancy >= cfg->redundancy_thresh);
+    bool sig_stall = (cfg->stall_curv_vel > 0.0 &&
+                      fabs(tel->bpc_slope) <= cfg->stall_bpc_slope &&
+                      tel->curvature_velocity >= cfg->stall_curv_vel);
+    bool sig_degrade = (cfg->degrade_bpc_slope > 0.0 &&
+                        tel->bpc_slope >= cfg->degrade_bpc_slope);
 
-    bool want_grow = force_grow || sig_bn2 || sig_rank_hi || sig_fisher_hi || sig_ent_hi;
-    bool want_shrink = force_shrink || sig_rank_lo || sig_fisher_lo || sig_ent_lo || sig_redundant;
+    bool want_grow = force_grow || sig_bn2 || sig_rank_hi || sig_fisher_hi ||
+                     sig_ent_hi || sig_stall;
+    bool want_shrink = force_shrink || sig_rank_lo || sig_fisher_lo || sig_ent_lo ||
+                       sig_redundant || sig_degrade;
 
     int direction = 0; /* +1 grow, -1 shrink */
     if (cfg->mode == WUBU_SCALE_MODE_GROW) direction = 1;
@@ -1721,7 +1839,7 @@ WuBuScaleDecision wubu_scale_decide(const WuBuModel *m,
                                   "boundary pressure high -> nest ball shell");
             }
         }
-        if ((sig_rank_hi || sig_fisher_hi) && room_grow) {
+        if ((sig_rank_hi || sig_fisher_hi || sig_stall) && room_grow) {
             uint32_t step = (cfg->ffn_step > 0u) ? cfg->ffn_step : 8u;
             uint32_t tf = scale_round_ffn(F + step);
             while (tf > F && cfg->max_params > 0u &&
@@ -1733,7 +1851,9 @@ WuBuScaleDecision wubu_scale_decide(const WuBuModel *m,
                                         1.0 - cfg->eff_rank_high)
                     : 0.5;
                 return scale_make(WUBU_SCALE_GROW_FFN, m, cfg, tel, tf, L, K, conf,
-                                  "capacity saturated -> widen FFN");
+                                  (sig_rank_hi || sig_fisher_hi)
+                                  ? "capacity saturated -> widen FFN"
+                                  : "loss-curvature stall -> widen FFN");
             }
         }
         return hold;
@@ -1753,7 +1873,7 @@ WuBuScaleDecision wubu_scale_decide(const WuBuModel *m,
                               "entropy/Fisher low -> relax loop");
         }
     }
-    if (sig_rank_lo && room_shrink && F > min_ff) {
+    if ((sig_rank_lo || sig_degrade) && room_shrink && F > min_ff) {
         uint32_t step = (cfg->ffn_step > 0u) ? cfg->ffn_step : 8u;
         uint32_t tf = (F > step + min_ff) ? (F - step) : min_ff;
         if (tf >= F) tf = (F > min_ff) ? (F - 8u) : F;
@@ -1763,10 +1883,13 @@ WuBuScaleDecision wubu_scale_decide(const WuBuModel *m,
                wubu_scale_predicted_params(m, WUBU_SCALE_SHRINK_FFN, tf, 0u, 0u) < cfg->min_params)
             tf = (tf >= min_ff + 8u) ? (tf - 8u) : tf;
         if (tf < F && tf >= 8u) {
-            double conf = clamp_d((cfg->eff_rank_low - tel->effective_rank_fraction) /
-                                  ((cfg->eff_rank_low > 1e-6) ? cfg->eff_rank_low : 1e-6), 0.0, 1.0);
+            double conf = sig_rank_lo
+                ? clamp_d((cfg->eff_rank_low - tel->effective_rank_fraction) /
+                          ((cfg->eff_rank_low > 1e-6) ? cfg->eff_rank_low : 1e-6), 0.0, 1.0)
+                : 0.5;
             return scale_make(WUBU_SCALE_SHRINK_FFN, m, cfg, tel, tf, L, K, conf,
-                              "low effective rank -> fold FFN");
+                              sig_rank_lo ? "low effective rank -> fold FFN"
+                                          : "loss degradation -> fold FFN");
         }
     }
     if (sig_redundant && L > 1u && room_shrink) {
@@ -1873,6 +1996,24 @@ int wubu_scale_apply(WuBuModel *m, const WuBuScaleDecision *dec,
         snprintf(eff.reason, sizeof(eff.reason), "morphism rejected (rc=%d) -> rollback", rc);
         if (out_effective) *out_effective = eff;
         return 0;
+    }
+    /* Exact growth morphisms must preserve the function; reject any drift. */
+    if (have_val && cfg->logit_parity_tol > 0.0 &&
+        (dec->kind == WUBU_SCALE_GROW_BALL || dec->kind == WUBU_SCALE_GROW_FFN)) {
+        size_t n = min_size(val_len, (size_t)m->cfg.ctx_len);
+        double delta = 0.0;
+        if (n > 0u &&
+            wubu_scale_logits_delta(&snap, m, val_data, n, &delta) == 0 &&
+            delta > cfg->logit_parity_tol) {
+            wubu_free(m);
+            *m = snap;
+            eff.kind = WUBU_SCALE_HOLD;
+            snprintf(eff.reason, sizeof(eff.reason),
+                     "parity guard rejected (delta %.3e > %.3e) -> rollback",
+                     delta, cfg->logit_parity_tol);
+            if (out_effective) *out_effective = eff;
+            return 0;
+        }
     }
     if (have_val && cfg->interior_bound > 0.0)
         (void)wubu_scale_clamp_interior(m, val_data, val_len, cfg->interior_bound);

@@ -60,6 +60,10 @@ typedef struct {
     double   fisher_low;       /* Fisher-Rao gradient floor (shrink) */
     double   energy_floor;     /* spectral energy retention floor for fold (e.g. 0.99) */
     double   max_bpc_delta;    /* max val BPC degradation (auto-rollback guard) */
+    double   logit_parity_tol; /* growth logit parity guard (max_logit_delta) */
+    double   stall_bpc_slope;  /* |BPC slope| <= this with curvature pressure (stall) */
+    double   stall_curv_vel;   /* curvature velocity floor for a loss-curvature stall */
+    double   degrade_bpc_slope;/* BPC slope >= this triggers shrink (0 = off) */
     double   fold_ridge;       /* relative ridge for the least-squares fold */
     double   redundancy_thresh;/* shell redundancy threshold for merge */
     double   merge_absorb;     /* residual absorption scale for shell fusion */
@@ -123,6 +127,42 @@ typedef struct {
     size_t   params_after;
 } WuBuMergeReport;
 
+/* Per-tick record of a live physics-scale actuation. */
+typedef struct {
+    uint64_t step;
+    char     kind[24];
+    size_t   params_before;
+    size_t   params_after;
+    double   max_logit_delta;
+    double   bpc_before;
+    double   bpc_after;
+    double   max_bn2;
+    double   effective_rank_fraction;
+    double   null_space_ratio;
+    double   fisher_rao_trace;
+    double   entropy;
+    uint32_t loops;
+    char     reason[192];
+} WuBuScaleEvent;
+
+/* Summary of a live physics-scale run (written as JSON telemetry). */
+typedef struct {
+    size_t   params_start;
+    size_t   params_final;
+    uint64_t tokens;
+    double   flops_per_token;
+    double   flops_total;
+    size_t   peak_rss_bytes;
+    double   max_bn2;
+    double   max_logit_delta;
+    double   bpc_start;
+    double   bpc_final;
+    uint64_t grow_events;
+    uint64_t shrink_events;
+    uint64_t hold_events;
+    uint64_t rollback_events;
+} WuBuScaleSummary;
+
 /* Global-attention ball-LoRA tangent adapter (compact low-rank adaptation). */
 typedef struct {
     size_t   n_layers;
@@ -152,6 +192,11 @@ int  wubu_scale_apply(WuBuModel *m, const WuBuScaleDecision *dec,
 size_t wubu_scale_predicted_params(const WuBuModel *m, WuBuScaleDecisionKind kind,
                                    uint32_t target_ffn, uint32_t target_layers,
                                    uint32_t target_loops);
+double wubu_scale_estimate_flops_per_token(const WuBuConfig *cfg);
+size_t wubu_process_peak_rss_bytes(void);
+int    wubu_scale_write_json(const char *path, const char *mode,
+                             const WuBuScaleSummary *summary,
+                             const WuBuScaleEvent *events, size_t n_events);
 
 /* ---- Growth morphisms (exact function preservation) ---- */
 int wubu_scale_nest_ball(WuBuModel *m, const WuBuScaleConfig *cfg,
