@@ -43,6 +43,7 @@ void wubu_wizard_trace_default_config(WuBuWizardTraceIngestConfig *cfg)
     cfg->pin_head = false;
     cfg->expected_head_hash = NULL;
     cfg->expected_records = 0u;
+    cfg->outcome_policy = WUBU_WIZARD_TRACE_OUTCOME_KEEP_ALL;
 }
 
 int wubu_wizard_trace_validate_config(const WuBuWizardTraceIngestConfig *cfg)
@@ -51,6 +52,11 @@ int wubu_wizard_trace_validate_config(const WuBuWizardTraceIngestConfig *cfg)
     if (cfg->min_step > cfg->max_step) return WUBU_WIZARD_TRACE_EBOUND;
     if (cfg->max_records == 0u) return WUBU_WIZARD_TRACE_EINVAL;
     if (cfg->pin_head && !cfg->expected_head_hash) {
+        return WUBU_WIZARD_TRACE_EINVAL;
+    }
+    if (cfg->outcome_policy != WUBU_WIZARD_TRACE_OUTCOME_KEEP_ALL &&
+        cfg->outcome_policy != WUBU_WIZARD_TRACE_OUTCOME_ALLOW_ONLY &&
+        cfg->outcome_policy != WUBU_WIZARD_TRACE_OUTCOME_PARTITION) {
         return WUBU_WIZARD_TRACE_EINVAL;
     }
     if (cfg->owner) {
@@ -78,8 +84,39 @@ const char *wubu_wizard_trace_status_name(int status)
     case WUBU_WIZARD_TRACE_ENOMEM:  return "out_of_memory";
     case WUBU_WIZARD_TRACE_EIO:     return "io_error";
     case WUBU_WIZARD_TRACE_ESCHEMA: return "schema_mismatch";
+    case WUBU_WIZARD_TRACE_EEMPTY:  return "empty_result";
     default:                        return "unknown";
     }
+}
+
+const char *wubu_wizard_trace_outcome_policy_name(
+        WuBuWizardTraceOutcomePolicy policy)
+{
+    switch (policy) {
+    case WUBU_WIZARD_TRACE_OUTCOME_KEEP_ALL:   return "keep-all";
+    case WUBU_WIZARD_TRACE_OUTCOME_ALLOW_ONLY: return "allow-only";
+    case WUBU_WIZARD_TRACE_OUTCOME_PARTITION:  return "partition";
+    default:                                   return "unknown";
+    }
+}
+
+int wubu_wizard_trace_outcome_policy_parse(
+        const char *text, WuBuWizardTraceOutcomePolicy *out)
+{
+    if (!text || !out) return WUBU_WIZARD_TRACE_EINVAL;
+    if (strcmp(text, "keep-all") == 0) {
+        *out = WUBU_WIZARD_TRACE_OUTCOME_KEEP_ALL;
+        return WUBU_WIZARD_TRACE_OK;
+    }
+    if (strcmp(text, "allow-only") == 0) {
+        *out = WUBU_WIZARD_TRACE_OUTCOME_ALLOW_ONLY;
+        return WUBU_WIZARD_TRACE_OK;
+    }
+    if (strcmp(text, "partition") == 0) {
+        *out = WUBU_WIZARD_TRACE_OUTCOME_PARTITION;
+        return WUBU_WIZARD_TRACE_OK;
+    }
+    return WUBU_WIZARD_TRACE_EINVAL;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -612,18 +649,77 @@ static int trace_append_record_line(TraceBuf *b, const TraceLine *rec)
 /* Core ingestion                                                            */
 /* ------------------------------------------------------------------------- */
 
-int wubu_wizard_trace_ingest_buffer(const WuBuWizardTraceIngestConfig *cfg,
-                                    const char *jsonl, size_t len,
-                                    uint8_t **corpus_out, size_t *corpus_len,
-                                    WuBuWizardTraceIngestReport *report)
+/* Render one deterministic corpus from already-verified record lines. */
+static int trace_build_corpus(const char *owner_pin, const char *task_pin,
+                              uint64_t record_count,
+                              const TraceBuf *record_block,
+                              const uint8_t chain_head[WUBU_OS_RESUME_SHA256_BYTES],
+                              TraceBuf *out)
+{
+    memset(out, 0, sizeof(*out));
+    int rc = trace_buf_puts(out, WUBU_WIZARD_TRACE_SCHEMA);
+    if (rc == WUBU_WIZARD_TRACE_OK) rc = trace_buf_puts(out, " owner=");
+    if (rc == WUBU_WIZARD_TRACE_OK) rc = trace_buf_append_escaped(out, owner_pin);
+    if (rc == WUBU_WIZARD_TRACE_OK) rc = trace_buf_puts(out, " task=");
+    if (rc == WUBU_WIZARD_TRACE_OK) rc = trace_buf_append_escaped(out, task_pin);
+    if (rc == WUBU_WIZARD_TRACE_OK) rc = trace_buf_puts(out, " records=");
+    if (rc == WUBU_WIZARD_TRACE_OK) rc = trace_buf_append_u64(out, record_count);
+    if (rc == WUBU_WIZARD_TRACE_OK) rc = trace_buf_puts(out, "\n");
+    if (rc == WUBU_WIZARD_TRACE_OK && record_block && record_block->len > 0u) {
+        rc = trace_buf_append(out, record_block->data, record_block->len);
+    }
+    if (rc == WUBU_WIZARD_TRACE_OK) rc = trace_buf_puts(out, "trace_head=");
+    char head_hex[WUBU_OS_RESUME_HASH_HEX];
+    wubu_wizard_trace_format_hex(chain_head, head_hex);
+    if (rc == WUBU_WIZARD_TRACE_OK) rc = trace_buf_puts(out, head_hex);
+    if (rc == WUBU_WIZARD_TRACE_OK) rc = trace_buf_puts(out, "\n");
+    return rc;
+}
+
+typedef struct {
+    TraceBuf full;
+    TraceBuf allow;
+    TraceBuf deny;
+} TraceCorpora;
+
+static void trace_corpora_free(TraceCorpora *c)
+{
+    if (!c) return;
+    free(c->full.data);
+    free(c->allow.data);
+    free(c->deny.data);
+    memset(c, 0, sizeof(*c));
+}
+
+static int trace_digest_buf(const TraceBuf *b,
+                            uint8_t out[WUBU_OS_RESUME_SHA256_BYTES],
+                            size_t *bytes_out)
+{
+    if (wubu_os_resume_sha256(b->data ? b->data : (const uint8_t *)"",
+                              b->len, out) != WUBU_OS_RESUME_OK) {
+        return WUBU_WIZARD_TRACE_EINVAL;
+    }
+    if (bytes_out) *bytes_out = b->len;
+    return WUBU_WIZARD_TRACE_OK;
+}
+
+/*
+ * Verify the entire trace and build all three deterministic corpora (full,
+ * allow-only, deny-only).  Every record is verified before any policy is
+ * applied; a policy can never hide a tampered record.  Emptiness for the
+ * selected policy fails closed with WUBU_WIZARD_TRACE_EEMPTY.
+ */
+static int trace_ingest_core(const WuBuWizardTraceIngestConfig *cfg,
+                             const char *jsonl, size_t len,
+                             TraceCorpora *corpora,
+                             WuBuWizardTraceIngestReport *report)
 {
     WuBuWizardTraceIngestReport local;
     memset(&local, 0, sizeof(local));
     local.status = WUBU_WIZARD_TRACE_EINVAL;
-    if (corpus_out) *corpus_out = NULL;
-    if (corpus_len) *corpus_len = 0u;
+    if (corpora) memset(corpora, 0, sizeof(*corpora));
 
-    if (!cfg || !jsonl || !corpus_out || !corpus_len) {
+    if (!cfg || !jsonl || !corpora) {
         if (report) *report = local;
         return WUBU_WIZARD_TRACE_EINVAL;
     }
@@ -640,7 +736,11 @@ int wubu_wizard_trace_ingest_buffer(const WuBuWizardTraceIngestConfig *cfg,
     }
 
     TraceBuf record_block;
+    TraceBuf allow_block;
+    TraceBuf deny_block;
     memset(&record_block, 0, sizeof(record_block));
+    memset(&allow_block, 0, sizeof(allow_block));
+    memset(&deny_block, 0, sizeof(deny_block));
 
     uint8_t running[WUBU_OS_RESUME_SHA256_BYTES];
     memset(running, 0, sizeof(running));
@@ -742,7 +842,16 @@ int wubu_wizard_trace_ingest_buffer(const WuBuWizardTraceIngestConfig *cfg,
             break;
         }
 
+        /* Record is fully verified: render it into the full block and into
+         * the per-outcome block that matches its verified outcome. */
         int brc = trace_append_record_line(&record_block, &rec);
+        if (brc == WUBU_WIZARD_TRACE_OK) {
+            if (rec.outcome == WUBU_OS_PROV_ALLOW) {
+                brc = trace_append_record_line(&allow_block, &rec);
+            } else {
+                brc = trace_append_record_line(&deny_block, &rec);
+            }
+        }
         if (brc != WUBU_WIZARD_TRACE_OK) {
             rc = brc;
             break;
@@ -778,36 +887,59 @@ int wubu_wizard_trace_ingest_buffer(const WuBuWizardTraceIngestConfig *cfg,
         rc = WUBU_WIZARD_TRACE_ETORN;
     }
 
+    if (rc == WUBU_WIZARD_TRACE_OK) {
+        /* Apply the outcome policy only after the whole chain verified. */
+        switch (cfg->outcome_policy) {
+        case WUBU_WIZARD_TRACE_OUTCOME_KEEP_ALL:
+            local.records_kept = local.accepted;
+            local.records_filtered = 0u;
+            break;
+        case WUBU_WIZARD_TRACE_OUTCOME_ALLOW_ONLY:
+            local.records_kept = local.allow_count;
+            local.records_filtered = local.deny_count;
+            if (local.records_kept == 0u) {
+                rc = WUBU_WIZARD_TRACE_EEMPTY;
+            }
+            break;
+        case WUBU_WIZARD_TRACE_OUTCOME_PARTITION:
+            local.records_kept = local.allow_count;
+            local.records_filtered = local.deny_count;
+            if (local.allow_count == 0u || local.deny_count == 0u) {
+                rc = WUBU_WIZARD_TRACE_EEMPTY;
+            }
+            break;
+        default:
+            rc = WUBU_WIZARD_TRACE_EINVAL;
+            break;
+        }
+    }
+
     if (rc != WUBU_WIZARD_TRACE_OK) {
         local.rejected++;
         local.status = rc;
         free(record_block.data);
+        free(allow_block.data);
+        free(deny_block.data);
         if (report) *report = local;
         return rc;
     }
 
-    /* Build header + record lines + footer into one deterministic corpus. */
-    TraceBuf corpus;
-    memset(&corpus, 0, sizeof(corpus));
-    rc = trace_buf_puts(&corpus, WUBU_WIZARD_TRACE_SCHEMA);
-    if (rc == WUBU_WIZARD_TRACE_OK) rc = trace_buf_puts(&corpus, " owner=");
-    if (rc == WUBU_WIZARD_TRACE_OK) rc = trace_buf_append_escaped(&corpus, owner_pin);
-    if (rc == WUBU_WIZARD_TRACE_OK) rc = trace_buf_puts(&corpus, " task=");
-    if (rc == WUBU_WIZARD_TRACE_OK) rc = trace_buf_append_escaped(&corpus, task_pin);
-    if (rc == WUBU_WIZARD_TRACE_OK) rc = trace_buf_puts(&corpus, " records=");
-    if (rc == WUBU_WIZARD_TRACE_OK) rc = trace_buf_append_u64(&corpus, local.accepted);
-    if (rc == WUBU_WIZARD_TRACE_OK) rc = trace_buf_puts(&corpus, "\n");
-    if (rc == WUBU_WIZARD_TRACE_OK && record_block.len > 0u) {
-        rc = trace_buf_append(&corpus, record_block.data, record_block.len);
+    trace_corpora_free(corpora);
+    rc = trace_build_corpus(owner_pin, task_pin, local.accepted, &record_block,
+                            running, &corpora->full);
+    if (rc == WUBU_WIZARD_TRACE_OK) {
+        rc = trace_build_corpus(owner_pin, task_pin, local.allow_count,
+                                &allow_block, running, &corpora->allow);
     }
-    if (rc == WUBU_WIZARD_TRACE_OK) rc = trace_buf_puts(&corpus, "trace_head=");
-    char head_hex[WUBU_OS_RESUME_HASH_HEX];
-    wubu_wizard_trace_format_hex(running, head_hex);
-    if (rc == WUBU_WIZARD_TRACE_OK) rc = trace_buf_puts(&corpus, head_hex);
-    if (rc == WUBU_WIZARD_TRACE_OK) rc = trace_buf_puts(&corpus, "\n");
+    if (rc == WUBU_WIZARD_TRACE_OK) {
+        rc = trace_build_corpus(owner_pin, task_pin, local.deny_count,
+                                &deny_block, running, &corpora->deny);
+    }
     free(record_block.data);
+    free(allow_block.data);
+    free(deny_block.data);
     if (rc != WUBU_WIZARD_TRACE_OK) {
-        free(corpus.data);
+        trace_corpora_free(corpora);
         local.rejected++;
         local.status = rc;
         if (report) *report = local;
@@ -815,19 +947,106 @@ int wubu_wizard_trace_ingest_buffer(const WuBuWizardTraceIngestConfig *cfg,
     }
 
     memcpy(local.chain_head, running, WUBU_OS_RESUME_SHA256_BYTES);
-    local.corpus_bytes = corpus.len;
-    if (wubu_os_resume_sha256(corpus.data, corpus.len, local.corpus_digest) !=
-        WUBU_OS_RESUME_OK) {
-        free(corpus.data);
+    if (trace_digest_buf(&corpora->full, local.corpus_digest, NULL) !=
+            WUBU_WIZARD_TRACE_OK ||
+        trace_digest_buf(&corpora->allow, local.allow_corpus_digest,
+                         &local.allow_corpus_bytes) != WUBU_WIZARD_TRACE_OK ||
+        trace_digest_buf(&corpora->deny, local.deny_corpus_digest,
+                         &local.deny_corpus_bytes) != WUBU_WIZARD_TRACE_OK) {
+        trace_corpora_free(corpora);
         local.rejected++;
         local.status = WUBU_WIZARD_TRACE_EINVAL;
         if (report) *report = local;
         return local.status;
     }
+    local.corpus_bytes = corpora->full.len;
+    if (cfg->outcome_policy == WUBU_WIZARD_TRACE_OUTCOME_ALLOW_ONLY ||
+        cfg->outcome_policy == WUBU_WIZARD_TRACE_OUTCOME_PARTITION) {
+        memcpy(local.corpus_digest, local.allow_corpus_digest,
+               WUBU_OS_RESUME_SHA256_BYTES);
+        local.corpus_bytes = local.allow_corpus_bytes;
+    }
     local.status = WUBU_WIZARD_TRACE_OK;
+    if (report) *report = local;
+    return WUBU_WIZARD_TRACE_OK;
+}
 
-    *corpus_out = corpus.data;
-    *corpus_len = corpus.len;
+int wubu_wizard_trace_ingest_buffer(const WuBuWizardTraceIngestConfig *cfg,
+                                    const char *jsonl, size_t len,
+                                    uint8_t **corpus_out, size_t *corpus_len,
+                                    WuBuWizardTraceIngestReport *report)
+{
+    if (corpus_out) *corpus_out = NULL;
+    if (corpus_len) *corpus_len = 0u;
+    if (!cfg || !jsonl || !corpus_out || !corpus_len) {
+        WuBuWizardTraceIngestReport local;
+        memset(&local, 0, sizeof(local));
+        local.status = WUBU_WIZARD_TRACE_EINVAL;
+        if (report) *report = local;
+        return WUBU_WIZARD_TRACE_EINVAL;
+    }
+    if (cfg->outcome_policy == WUBU_WIZARD_TRACE_OUTCOME_PARTITION) {
+        WuBuWizardTraceIngestReport local;
+        memset(&local, 0, sizeof(local));
+        local.status = WUBU_WIZARD_TRACE_EINVAL;
+        if (report) *report = local;
+        return WUBU_WIZARD_TRACE_EINVAL;
+    }
+
+    TraceCorpora corpora;
+    WuBuWizardTraceIngestReport local;
+    memset(&local, 0, sizeof(local));
+    int rc = trace_ingest_core(cfg, jsonl, len, &corpora, &local);
+    if (rc != WUBU_WIZARD_TRACE_OK) {
+        if (report) *report = local;
+        return rc;
+    }
+    TraceBuf *chosen = (cfg->outcome_policy == WUBU_WIZARD_TRACE_OUTCOME_ALLOW_ONLY)
+                           ? &corpora.allow : &corpora.full;
+    *corpus_out = chosen->data;
+    *corpus_len = chosen->len;
+    chosen->data = NULL;
+    chosen->len = 0u;
+    trace_corpora_free(&corpora);
+    if (report) *report = local;
+    return WUBU_WIZARD_TRACE_OK;
+}
+
+int wubu_wizard_trace_ingest_partition_buffer(
+        const WuBuWizardTraceIngestConfig *cfg,
+        const char *jsonl, size_t len,
+        uint8_t **allow_out, size_t *allow_len,
+        uint8_t **deny_out, size_t *deny_len,
+        WuBuWizardTraceIngestReport *report)
+{
+    if (allow_out) *allow_out = NULL;
+    if (allow_len) *allow_len = 0u;
+    if (deny_out) *deny_out = NULL;
+    if (deny_len) *deny_len = 0u;
+    WuBuWizardTraceIngestReport local;
+    memset(&local, 0, sizeof(local));
+    if (!cfg || !jsonl || !allow_out || !allow_len || !deny_out || !deny_len ||
+        cfg->outcome_policy != WUBU_WIZARD_TRACE_OUTCOME_PARTITION) {
+        local.status = WUBU_WIZARD_TRACE_EINVAL;
+        if (report) *report = local;
+        return WUBU_WIZARD_TRACE_EINVAL;
+    }
+
+    TraceCorpora corpora;
+    int rc = trace_ingest_core(cfg, jsonl, len, &corpora, &local);
+    if (rc != WUBU_WIZARD_TRACE_OK) {
+        if (report) *report = local;
+        return rc;
+    }
+    *allow_out = corpora.allow.data;
+    *allow_len = corpora.allow.len;
+    *deny_out = corpora.deny.data;
+    *deny_len = corpora.deny.len;
+    corpora.allow.data = NULL;
+    corpora.allow.len = 0u;
+    corpora.deny.data = NULL;
+    corpora.deny.len = 0u;
+    trace_corpora_free(&corpora);
     if (report) *report = local;
     return WUBU_WIZARD_TRACE_OK;
 }
@@ -920,6 +1139,48 @@ int wubu_wizard_trace_ingest_to_file(const WuBuWizardTraceIngestConfig *cfg,
     return rc;
 }
 
+int wubu_wizard_trace_ingest_partition_files(
+        const WuBuWizardTraceIngestConfig *cfg,
+        const char *jsonl_path,
+        const char *allow_path,
+        const char *deny_path,
+        WuBuWizardTraceIngestReport *report)
+{
+    if (!allow_path || allow_path[0] == '\0' ||
+        !deny_path || deny_path[0] == '\0') {
+        return WUBU_WIZARD_TRACE_EINVAL;
+    }
+    char *buf = NULL;
+    size_t len = 0u;
+    int rc = trace_read_file(jsonl_path, &buf, &len);
+    if (rc != WUBU_WIZARD_TRACE_OK) {
+        WuBuWizardTraceIngestReport local;
+        memset(&local, 0, sizeof(local));
+        local.status = rc;
+        local.rejected = 1u;
+        if (report) *report = local;
+        return rc;
+    }
+    uint8_t *allow = NULL;
+    size_t allow_len = 0u;
+    uint8_t *deny = NULL;
+    size_t deny_len = 0u;
+    rc = wubu_wizard_trace_ingest_partition_buffer(cfg, buf, len,
+                                                   &allow, &allow_len,
+                                                   &deny, &deny_len, report);
+    free(buf);
+    if (rc != WUBU_WIZARD_TRACE_OK) return rc;
+    rc = trace_write_file_atomic(allow_path, allow, allow_len);
+    if (rc == WUBU_WIZARD_TRACE_OK) {
+        rc = trace_write_file_atomic(deny_path, deny, deny_len);
+        if (rc != WUBU_WIZARD_TRACE_OK) (void)unlink(allow_path);
+    }
+    free(allow);
+    free(deny);
+    if (rc != WUBU_WIZARD_TRACE_OK && report) report->status = rc;
+    return rc;
+}
+
 void wubu_wizard_trace_free(uint8_t *corpus)
 {
     free(corpus);
@@ -960,14 +1221,77 @@ int wubu_wizard_trace_ingest_cli(const WuBuWizardTraceIngestConfig *cfg,
     if (out) {
         char head_hex[WUBU_OS_RESUME_HASH_HEX];
         char digest_hex[WUBU_OS_RESUME_HASH_HEX];
+        char allow_hex[WUBU_OS_RESUME_HASH_HEX];
+        char deny_hex[WUBU_OS_RESUME_HASH_HEX];
         wubu_wizard_trace_format_hex(rep.chain_head, head_hex);
         wubu_wizard_trace_format_hex(rep.corpus_digest, digest_hex);
+        wubu_wizard_trace_format_hex(rep.allow_corpus_digest, allow_hex);
+        wubu_wizard_trace_format_hex(rep.deny_corpus_digest, deny_hex);
         fprintf(out,
                 "{\"mode\":\"wizard_trace_ingest\",\"status\":%d,"
-                "\"status_name\":\"%s\",\"accepted\":%llu,\"rejected\":%llu,"
+                "\"status_name\":\"%s\",\"policy\":\"%s\","
+                "\"accepted\":%llu,\"rejected\":%llu,"
                 "\"allow\":%llu,\"deny\":%llu,\"tool_step\":%llu,"
                 "\"permission\":%llu,\"last_step\":%llu,"
+                "\"records_kept\":%llu,\"records_filtered\":%llu,"
                 "\"corpus_bytes\":%llu,\"corpus_sha256\":\"%s\","
+                "\"allow_corpus_bytes\":%llu,\"allow_corpus_sha256\":\"%s\","
+                "\"deny_corpus_bytes\":%llu,\"deny_corpus_sha256\":\"%s\","
+                "\"chain_head\":\"%s\",\"corpus_path\":",
+                rc, wubu_wizard_trace_status_name(rc),
+                cfg ? wubu_wizard_trace_outcome_policy_name(cfg->outcome_policy)
+                    : "unknown",
+                (unsigned long long)rep.accepted,
+                (unsigned long long)rep.rejected,
+                (unsigned long long)rep.allow_count,
+                (unsigned long long)rep.deny_count,
+                (unsigned long long)rep.tool_step_count,
+                (unsigned long long)rep.permission_count,
+                (unsigned long long)rep.last_step,
+                (unsigned long long)rep.records_kept,
+                (unsigned long long)rep.records_filtered,
+                (unsigned long long)rep.corpus_bytes,
+                digest_hex,
+                (unsigned long long)rep.allow_corpus_bytes, allow_hex,
+                (unsigned long long)rep.deny_corpus_bytes, deny_hex,
+                head_hex);
+        trace_json_puts(out, corpus_path);
+        fputs(",\"ok\":", out);
+        fputs(rc == WUBU_WIZARD_TRACE_OK ? "true" : "false", out);
+        fputs("}\n", out);
+        fflush(out);
+    }
+    return rc;
+}
+
+int wubu_wizard_trace_ingest_cli_partition(
+        const WuBuWizardTraceIngestConfig *cfg,
+        const char *jsonl_path,
+        const char *allow_path,
+        const char *deny_path,
+        FILE *out)
+{
+    WuBuWizardTraceIngestReport rep;
+    memset(&rep, 0, sizeof(rep));
+    int rc = wubu_wizard_trace_ingest_partition_files(cfg, jsonl_path,
+                                                      allow_path, deny_path, &rep);
+    if (out) {
+        char head_hex[WUBU_OS_RESUME_HASH_HEX];
+        char allow_hex[WUBU_OS_RESUME_HASH_HEX];
+        char deny_hex[WUBU_OS_RESUME_HASH_HEX];
+        wubu_wizard_trace_format_hex(rep.chain_head, head_hex);
+        wubu_wizard_trace_format_hex(rep.allow_corpus_digest, allow_hex);
+        wubu_wizard_trace_format_hex(rep.deny_corpus_digest, deny_hex);
+        fprintf(out,
+                "{\"mode\":\"wizard_trace_ingest_partition\",\"status\":%d,"
+                "\"status_name\":\"%s\",\"policy\":\"partition\","
+                "\"accepted\":%llu,\"rejected\":%llu,"
+                "\"allow\":%llu,\"deny\":%llu,\"tool_step\":%llu,"
+                "\"permission\":%llu,\"last_step\":%llu,"
+                "\"records_kept\":%llu,\"records_filtered\":%llu,"
+                "\"corpus_bytes\":%llu,\"corpus_sha256\":\"%s\","
+                "\"allow_corpus_bytes\":%llu,\"allow_corpus_sha256\":\"%s\","
+                "\"deny_corpus_bytes\":%llu,\"deny_corpus_sha256\":\"%s\","
                 "\"chain_head\":\"%s\",\"corpus_path\":",
                 rc, wubu_wizard_trace_status_name(rc),
                 (unsigned long long)rep.accepted,
@@ -977,9 +1301,17 @@ int wubu_wizard_trace_ingest_cli(const WuBuWizardTraceIngestConfig *cfg,
                 (unsigned long long)rep.tool_step_count,
                 (unsigned long long)rep.permission_count,
                 (unsigned long long)rep.last_step,
-                (unsigned long long)rep.corpus_bytes,
-                digest_hex, head_hex);
-        trace_json_puts(out, corpus_path);
+                (unsigned long long)rep.records_kept,
+                (unsigned long long)rep.records_filtered,
+                (unsigned long long)rep.allow_corpus_bytes, allow_hex,
+                (unsigned long long)rep.allow_corpus_bytes, allow_hex,
+                (unsigned long long)rep.deny_corpus_bytes, deny_hex,
+                head_hex);
+        trace_json_puts(out, allow_path);
+        fputs(",\"allow_corpus_path\":", out);
+        trace_json_puts(out, allow_path);
+        fputs(",\"deny_corpus_path\":", out);
+        trace_json_puts(out, deny_path);
         fputs(",\"ok\":", out);
         fputs(rc == WUBU_WIZARD_TRACE_OK ? "true" : "false", out);
         fputs("}\n", out);

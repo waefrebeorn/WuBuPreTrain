@@ -47,6 +47,16 @@ extern "C" {
 #define WUBU_WIZARD_TRACE_ENOMEM   (-47)
 #define WUBU_WIZARD_TRACE_EIO      (-48)
 #define WUBU_WIZARD_TRACE_ESCHEMA  (-49)
+#define WUBU_WIZARD_TRACE_EEMPTY   (-50)
+
+/* Outcome policy for the derived training corpus.  The trace itself is always
+ * verified in full before any policy is applied; the policy only decides which
+ * verified records are rendered into the derived corpus or corpora. */
+typedef enum {
+    WUBU_WIZARD_TRACE_OUTCOME_KEEP_ALL = 0,
+    WUBU_WIZARD_TRACE_OUTCOME_ALLOW_ONLY,
+    WUBU_WIZARD_TRACE_OUTCOME_PARTITION
+} WuBuWizardTraceOutcomePolicy;
 
 /*
  * Ingest contract.  owner / task_id are optional pins: when empty the first
@@ -58,6 +68,10 @@ extern "C" {
  * supplied from outside the trace; expected_records > 0 enforces the exact
  * record count.  Either pin is what catches a cleanly truncated tail, because
  * a hash chain alone cannot tell that records were removed from the end.
+ *
+ * outcome_policy selects the derived corpus rendering (see the enum above).
+ * No policy filters records before verification, and a policy that would
+ * leave an empty corpus fails closed (WUBU_WIZARD_TRACE_EEMPTY).
  */
 typedef struct {
     const char *owner;
@@ -68,6 +82,7 @@ typedef struct {
     bool     pin_head;
     const uint8_t *expected_head_hash;
     uint64_t expected_records;
+    WuBuWizardTraceOutcomePolicy outcome_policy;
 } WuBuWizardTraceIngestConfig;
 
 typedef struct {
@@ -78,9 +93,15 @@ typedef struct {
     uint64_t tool_step_count;
     uint64_t permission_count;
     uint64_t last_step;
+    uint64_t records_kept;
+    uint64_t records_filtered;
     uint8_t  chain_head[WUBU_OS_RESUME_SHA256_BYTES];
     uint8_t  corpus_digest[WUBU_OS_RESUME_SHA256_BYTES];
     size_t   corpus_bytes;
+    uint8_t  allow_corpus_digest[WUBU_OS_RESUME_SHA256_BYTES];
+    size_t   allow_corpus_bytes;
+    uint8_t  deny_corpus_digest[WUBU_OS_RESUME_SHA256_BYTES];
+    size_t   deny_corpus_bytes;
     int      status;
 } WuBuWizardTraceIngestReport;
 
@@ -111,15 +132,52 @@ int  wubu_wizard_trace_ingest_to_file(const WuBuWizardTraceIngestConfig *cfg,
                                       const char *corpus_path,
                                       WuBuWizardTraceIngestReport *report);
 
+/*
+ * Partition mode: verify the full trace and build the accepted-only and
+ * rejected-only corpora in memory.  Requires outcome_policy == PARTITION and
+ * both outcomes to be present (otherwise WUBU_WIZARD_TRACE_EEMPTY).  The two
+ * corpora are disjoint, deterministic and digest-bound.
+ */
+int  wubu_wizard_trace_ingest_partition_buffer(
+        const WuBuWizardTraceIngestConfig *cfg,
+        const char *jsonl, size_t len,
+        uint8_t **allow_out, size_t *allow_len,
+        uint8_t **deny_out, size_t *deny_len,
+        WuBuWizardTraceIngestReport *report);
+
+/* Verify `jsonl_path` and atomically write both partitioned corpora. */
+int  wubu_wizard_trace_ingest_partition_files(
+        const WuBuWizardTraceIngestConfig *cfg,
+        const char *jsonl_path,
+        const char *allow_path,
+        const char *deny_path,
+        WuBuWizardTraceIngestReport *report);
+
 void wubu_wizard_trace_free(uint8_t *corpus);
 
 /* Verify `jsonl_path`, write the deterministic corpus to `corpus_path`, and
  * emit one canonical JSON summary line to `out` (when non-NULL).  Returns the
- * ingest status (0 on success). */
+ * ingest status (0 on success).  Rejects partition mode (use the partition
+ * CLI entry point, which needs both corpus paths). */
 int  wubu_wizard_trace_ingest_cli(const WuBuWizardTraceIngestConfig *cfg,
                                   const char *jsonl_path,
                                   const char *corpus_path,
                                   FILE *out);
+
+/* Verify `jsonl_path`, write the accepted-only and rejected-only corpora to
+ * `allow_path` / `deny_path`, and emit one canonical JSON summary line. */
+int  wubu_wizard_trace_ingest_cli_partition(
+        const WuBuWizardTraceIngestConfig *cfg,
+        const char *jsonl_path,
+        const char *allow_path,
+        const char *deny_path,
+        FILE *out);
+
+/* Outcome policy name/parse helpers for config-driven CLI wiring. */
+const char *wubu_wizard_trace_outcome_policy_name(
+        WuBuWizardTraceOutcomePolicy policy);
+int  wubu_wizard_trace_outcome_policy_parse(
+        const char *text, WuBuWizardTraceOutcomePolicy *out);
 
 /* Hex helpers for a 32-byte SHA-256 digest (64 hex chars + NUL). */
 int  wubu_wizard_trace_parse_hex(const char *hex,

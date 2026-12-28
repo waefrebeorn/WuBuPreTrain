@@ -61,6 +61,8 @@ static void print_usage(FILE *f)
         "  wubuos --unlink | --mkdir | --truncate | --chmod | --rmdir | --cwd | --umask\n"
         "  wubuos --restricted-view [--restricted-root DIR] [--restricted-path PATH]\n"
         "  wubuos --wizard-trace-ingest PATH [--wizard-trace-out PATH]\n"
+        "          [--wizard-trace-policy keep-all|allow-only|partition]\n"
+        "          [--wizard-trace-deny-out PATH]\n"
         "\n"
         "Options:\n"
         "  --queue-depth N            bounded scheduler queue (power of two)\n"
@@ -348,6 +350,8 @@ typedef struct {
     const char *restricted_path;
     const char *wizard_trace_ingest;
     const char *wizard_trace_out;
+    const char *wizard_trace_deny_out;
+    const char *wizard_trace_policy;
     const char *wizard_trace_owner;
     const char *wizard_trace_task;
     const char *wizard_trace_head;
@@ -901,6 +905,25 @@ static int run_wizard_trace_ingest_mode(const WuBuOSTrainCli *t)
     if (t->wizard_trace_has_expect_records) {
         cfg.expected_records = t->wizard_trace_expect_records;
     }
+    if (t->wizard_trace_policy && t->wizard_trace_policy[0]) {
+        WuBuWizardTraceOutcomePolicy policy;
+        if (wubu_wizard_trace_outcome_policy_parse(t->wizard_trace_policy,
+                                                   &policy) !=
+            WUBU_WIZARD_TRACE_OK) {
+            fprintf(stderr,
+                    "wubuos: --wizard-trace-policy must be "
+                    "keep-all|allow-only|partition\n");
+            return 2;
+        }
+        cfg.outcome_policy = policy;
+    }
+    if (t->wizard_trace_deny_out && t->wizard_trace_deny_out[0] &&
+        cfg.outcome_policy != WUBU_WIZARD_TRACE_OUTCOME_PARTITION) {
+        fprintf(stderr,
+                "wubuos: --wizard-trace-deny-out requires "
+                "--wizard-trace-policy partition\n");
+        return 2;
+    }
     uint8_t pinned[WUBU_OS_RESUME_SHA256_BYTES];
     if (t->wizard_trace_head && t->wizard_trace_head[0]) {
         if (wubu_wizard_trace_parse_hex(t->wizard_trace_head, pinned) !=
@@ -918,7 +941,21 @@ static int run_wizard_trace_ingest_mode(const WuBuOSTrainCli *t)
         snprintf(default_out, sizeof(default_out), "%s.corpus",
                  t->wizard_trace_ingest);
     }
-    int rc = wubu_wizard_trace_ingest_cli(&cfg, t->wizard_trace_ingest, out, stdout);
+    int rc;
+    if (cfg.outcome_policy == WUBU_WIZARD_TRACE_OUTCOME_PARTITION) {
+        if (!t->wizard_trace_deny_out || t->wizard_trace_deny_out[0] == '\0') {
+            fprintf(stderr,
+                    "wubuos: --wizard-trace-policy partition requires "
+                    "--wizard-trace-deny-out\n");
+            return 2;
+        }
+        rc = wubu_wizard_trace_ingest_cli_partition(&cfg, t->wizard_trace_ingest,
+                                                    out, t->wizard_trace_deny_out,
+                                                    stdout);
+    } else {
+        rc = wubu_wizard_trace_ingest_cli(&cfg, t->wizard_trace_ingest, out,
+                                          stdout);
+    }
     if (rc != WUBU_WIZARD_TRACE_OK) {
         fprintf(stderr, "wubuos: wizard trace ingest rejected (%s, rc=%d)\n",
                 wubu_wizard_trace_status_name(rc), rc);
@@ -1488,6 +1525,12 @@ static int parse_cli(int argc, char **argv, WuBuOSConfig *cfg,
         } else if (strcmp(a, "--wizard-trace-out") == 0) {
             if (i + 1 >= argc) return -1;
             train->wizard_trace_out = argv[++i];
+        } else if (strcmp(a, "--wizard-trace-deny-out") == 0) {
+            if (i + 1 >= argc) return -1;
+            train->wizard_trace_deny_out = argv[++i];
+        } else if (strcmp(a, "--wizard-trace-policy") == 0) {
+            if (i + 1 >= argc) return -1;
+            train->wizard_trace_policy = argv[++i];
         } else if (strcmp(a, "--wizard-trace-owner") == 0) {
             if (i + 1 >= argc) return -1;
             train->wizard_trace_owner = argv[++i];
