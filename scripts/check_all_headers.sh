@@ -103,6 +103,7 @@ MANIFEST = {
         "wubu_os.h",
         "wubu_os_agent.h",
         "wubu_os_fs_journal.h",
+        "wubu_os_rename.h",
         "wubu_os_resume.h",
         "wubu_os_shell.h",
         "wubu_os_step_perm.h",
