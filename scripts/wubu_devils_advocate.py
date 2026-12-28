@@ -1165,8 +1165,28 @@ def chief_judge(charge, repo_root, audit) -> dict:
             verdict = "REBUTTED_WITH_PROOF"
             fix = "None; keep the honesty auditor in Gate S."
     elif cid == "D09":
-        verdict = "REBUTTED_WITH_PROOF"
-        fix = "None; Gate A1/A2/B remain enforced."
+        live_gates = {}
+        try:
+            import subprocess as _sp
+            root = str(Path(repo_root))
+            a1 = _sp.run(["grep", "-rnEi", r"v0\.0[2-9]|v0_0[2-9]|v00[2-9]", "src/", "include/", "tests/", "scripts/", "Makefile", "--exclude=wubu_regression_eval.sh"], cwd=root, capture_output=True, text=True)
+            ver_files = _sp.run(["bash", "-c", "find src include tests scripts -maxdepth 2 -type f 2>/dev/null | grep -Ei 'v0*0[0-9]|v0[._]0[0-9]' || true"], cwd=root, capture_output=True, text=True).stdout.strip()
+            ver_syms = _sp.run(["grep", "-rnEi", r"\b(wubu_[v]00[0-9]|WuBu[V]00[0-9]|WUBU_[V]00[0-9]|v[0]0[0-9]|v[0]\.[0][0-9])\b", "src/", "include/", "tests/", "scripts/", "Makefile", ".github/", "AGENTS.md", "--exclude=wubu_regression_eval.sh"], cwd=root, capture_output=True, text=True).stdout.strip()
+            b = _sp.run(["grep", "-rnE", r"^[[:space:]]*#[[:space:]]*define[[:space:]]+WUBU_(TANGENT_BETA|MODEL_LAMBDA_CONF|LAMBDA_CONF|C_MIN_BASE|C_MIN_RATIO|LOOP_ALPHA)\b", "src/", "include/", "tests/"], cwd=root, capture_output=True, text=True)
+            live_gates = {
+                "live_a1_clean": a1.returncode != 0,
+                "live_a2_clean": not ver_files and not ver_syms,
+                "live_b_clean": b.returncode != 0,
+            }
+        except Exception:
+            live_gates = {"live_error": True}
+        numbers.update(live_gates)
+        if all(live_gates.get(k) is True for k in ("live_a1_clean", "live_a2_clean", "live_b_clean")):
+            verdict = "REBUTTED_WITH_PROOF"
+            fix = "None; Gate A1/A2/B live checks clean in this run."
+        else:
+            verdict = "NEEDS_STRONGER_GATE"
+            fix = "Timeless-naming gates A1/A2/B or manifold-define Gate B failed live; enforce before rebutting D09."
     elif cid == "D10":
         if numbers.get("live_model_scored"):
             if numbers.get("sycophancy_detected") or numbers.get("gate_passed") is False:
