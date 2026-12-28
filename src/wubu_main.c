@@ -81,6 +81,98 @@ static uint8_t *read_entire_file(const char *path, size_t *out_len)
     return buf;
 }
 
+static uint8_t *read_stream_all(FILE *fp, size_t *out_len)
+{
+    if (!fp || !out_len) return NULL;
+    size_t cap = 4096u, len = 0u;
+    uint8_t *buf = (uint8_t *)malloc(cap + 1u);
+    if (!buf) return NULL;
+    for (;;) {
+        if (len == cap) {
+            size_t ncap = cap * 2u;
+            uint8_t *nb = (uint8_t *)realloc(buf, ncap + 1u);
+            if (!nb) { free(buf); return NULL; }
+            buf = nb;
+            cap = ncap;
+        }
+        size_t got = fread(buf + len, 1u, cap - len, fp);
+        len += got;
+        if (got == 0u) break;
+    }
+    if (ferror(fp)) { free(buf); return NULL; }
+    buf[len] = 0;
+    *out_len = len;
+    return buf;
+}
+
+/* Read a continual payload/response/canary from a path; "-" means stdin. */
+static uint8_t *read_path_bytes(const char *path, size_t *out_len)
+{
+    if (!path || !out_len) return NULL;
+    if (strcmp(path, "-") == 0) return read_stream_all(stdin, out_len);
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return NULL;
+    uint8_t *buf = read_stream_all(fp, out_len);
+    fclose(fp);
+    return buf;
+}
+
+/* Built-in interaction used when no caller-supplied payload/response/canary
+ * files are given.  The canary is a held-out corpus, not the taught text. */
+static const char *const k_continual_default_payload =
+    "interaction: teach the sequence alpha beta gamma delta alpha beta gamma delta";
+static const char *const k_continual_default_response =
+    "alpha beta gamma delta alpha beta gamma delta alpha beta gamma delta";
+static const uint8_t k_continual_default_canary[] =
+    "held-out canary: alpha beta gamma delta alpha beta gamma delta\n"
+    "held-out canary: gamma delta alpha beta delta gamma beta alpha\n"
+    "held-out canary: alpha gamma beta delta beta delta alpha gamma\n"
+    "held-out canary: delta beta gamma alpha gamma alpha delta beta\n"
+    "held-out canary: alpha beta gamma delta alpha beta gamma delta\n"
+    "held-out canary: beta gamma delta alpha delta alpha gamma beta\n"
+    "held-out canary: gamma beta alpha delta alpha delta beta gamma\n"
+    "held-out canary: delta alpha beta gamma gamma beta alpha delta\n";
+
+/* Load the canary from a path ("-" = stdin) or fall back to the built-in one.
+ * On success *owned is non-NULL only when the buffer was heap-allocated. */
+static int continual_canary_prepare(const char *path, uint8_t **owned,
+                                    const uint8_t **ptr, size_t *len)
+{
+    if (!owned || !ptr || !len) return -1;
+    *owned = NULL;
+    if (path) {
+        size_t n = 0u;
+        uint8_t *buf = read_path_bytes(path, &n);
+        if (!buf) return -1;
+        *owned = buf;
+        *ptr = buf;
+        *len = n;
+        return 0;
+    }
+    *ptr = k_continual_default_canary;
+    *len = sizeof(k_continual_default_canary) - 1u;
+    return 0;
+}
+
+static void print_continual_result(const char *tag,
+                                   const WuBuContinualResult *res)
+{
+    printf("[WuBu %s] admitted=%d committed=%d rolled_back=%d "
+           "target=%.6f->%.6f canary=%.6f->%.6f kl=%.6f max_bn2=%.6f "
+           "params=%zu->%zu grow=%d shrink=%d scale_committed=%d hash=%llu->%llu | %s\n",
+           tag,
+           res->admitted ? 1 : 0, res->committed ? 1 : 0,
+           res->rolled_back ? 1 : 0,
+           res->target_bpc_before, res->target_bpc_after,
+           res->canary_bpc_before, res->canary_bpc_after,
+           res->kl_anchor, res->max_bn2_after,
+           res->params_before, res->params_after,
+           res->scale_grow ? 1 : 0, res->scale_shrink ? 1 : 0,
+           res->scale_committed ? 1 : 0,
+           (unsigned long long)res->state_hash_before,
+           (unsigned long long)res->state_hash_after, res->reason);
+}
+
 typedef struct {
     bool           has_z_loss;
     double         z_loss;
@@ -1066,7 +1158,8 @@ static int run_flex_infer_mode(const WuBuModel *m, const char *mode, const char 
                                const char *tool_name, bool tool_exec,
                                uint32_t canvas_rows, uint32_t canvas_cols,
                                uint32_t diffusion_steps, const char *canvas_mask,
-                               uint32_t ttc_budget)
+                               uint32_t ttc_budget,
+                               char *capture, size_t capture_cap)
 {
     if (!m || !mode || !prompt || max_tokens == 0u) return -1;
     if (strcmp(mode, "tool") == 0 && tool_exec) {
@@ -1120,7 +1213,17 @@ static int run_flex_infer_mode(const WuBuModel *m, const char *mode, const char 
                                 out, max_tokens, &out_len, &gs);
         elapsed = cli_now_sec() - t0;
         entropy_bits = gs.mean_entropy_bits;
-        if (rc == 0) write_generated_bytes(out, out_len);
+        if (rc == 0) {
+            write_generated_bytes(out, out_len);
+            if (capture && capture_cap > 0u) {
+                size_t k = 0u;
+                for (uint32_t i = 0u; i < out_len && k + 1u < capture_cap; i++) {
+                    uint8_t b = (out[i] <= 255u) ? (uint8_t)out[i] : (uint8_t)'?';
+                    capture[k++] = (char)b;
+                }
+                capture[k] = '\0';
+            }
+        }
     } else if (strcmp(mode, "mtp") == 0) {
         size_t cap = plen + (size_t)max_tokens + 64u;
         char *spec = (char *)calloc(cap, 1u);
@@ -2745,7 +2848,11 @@ static void print_usage(const char *prog)
            "             [--rl-operand-max M] [--rl-max-digits D] [--rl-domain-mask K]\n"
            "             [--rl-seed S] [--rl-holdout-seed S] [--rl-report <out.json>]\n", prog);
     printf("  Continual: %s [--load <ckpt.wubu>] --continual-train [--continual-steps N]\n"
-           "             [--continual-report <out.json>]  (interaction-time shadow train + scale gate)\n", prog);
+           "             [--continual-payload <file|->] [--continual-response <file|->]\n"
+           "             [--continual-canary <file|->] [--continual-reward F]\n"
+           "             [--continual-report <out.json>] [--save <out.wubu>]\n"
+           "             (interaction-time shadow train + scale gate; with --interactive\n"
+           "             or --infer-mode chat, each completed turn is offered to the gate)\n", prog);
     printf("  KVFS:   %s --kv-fs-dir <dir> [--kv-fs-tokens N] [--kv-fs-needles N] [--kv-fs-topk K]\n"
            "             [--kvfs-page-tokens N] [--kvfs-ram-pages N]\n", prog);
     printf("  Fastpath: %s --eval <ckpt.wubu> --val <text> --fastpath|--no-fastpath\n"
@@ -4687,6 +4794,11 @@ int main(int argc, char **argv)
     bool         continual_train   = false;
     uint32_t     continual_steps   = 0u;
     const char  *continual_report  = NULL;
+    const char  *continual_payload_path  = NULL;
+    const char  *continual_response_path = NULL;
+    const char  *continual_canary_path   = NULL;
+    double       continual_reward  = 1.0;
+    bool         continual_reward_set = false;
     const char *kv_fs_dir    = NULL;
     uint32_t kv_fs_tokens    = 4096u;
     uint32_t kv_fs_needles   = 3u;
@@ -5766,6 +5878,19 @@ int main(int argc, char **argv)
             if (v > 0) continual_steps = (uint32_t)v;
         }
         else if (strcmp(argv[i], "--continual-report") == 0 && i + 1 < argc) continual_report = argv[++i];
+        else if (strcmp(argv[i], "--continual-payload") == 0 && i + 1 < argc) continual_payload_path = argv[++i];
+        else if (strcmp(argv[i], "--continual-response") == 0 && i + 1 < argc) continual_response_path = argv[++i];
+        else if (strcmp(argv[i], "--continual-canary") == 0 && i + 1 < argc) continual_canary_path = argv[++i];
+        else if (strcmp(argv[i], "--continual-reward") == 0 && i + 1 < argc) {
+            char *endp = NULL;
+            double v = strtod(argv[++i], &endp);
+            if (!endp || *endp != '\0') {
+                fprintf(stderr, "ERROR: invalid --continual-reward value\n");
+                return 1;
+            }
+            continual_reward = v;
+            continual_reward_set = true;
+        }
         else if (strcmp(argv[i], "--kv-fs-dir") == 0 && i + 1 < argc)    kv_fs_dir    = argv[++i];
         else if (strcmp(argv[i], "--kv-fs-tokens") == 0 && i + 1 < argc) {
             int v = atoi(argv[++i]);
@@ -7506,7 +7631,16 @@ int main(int argc, char **argv)
         wubu_free(&hm);
         return hrc;
     }
-    if (continual_train) {
+    if (continual_train && !interactive && !live_mode && !infer_mode) {
+        int stdin_uses = 0;
+        if (continual_payload_path && strcmp(continual_payload_path, "-") == 0) stdin_uses++;
+        if (continual_response_path && strcmp(continual_response_path, "-") == 0) stdin_uses++;
+        if (continual_canary_path && strcmp(continual_canary_path, "-") == 0) stdin_uses++;
+        if (stdin_uses > 1) {
+            fprintf(stderr, "ERROR: at most one of --continual-payload/--continual-response/"
+                            "--continual-canary may read stdin\n");
+            return 1;
+        }
         WuBuModel cm;
         memset(&cm, 0, sizeof(cm));
         if (load_path) {
@@ -7527,51 +7661,82 @@ int main(int argc, char **argv)
         if (continual_steps > 0u) ccfg.adapt_steps = continual_steps;
         WuBuContinualSession sess;
         wubu_continual_session_init(&sess);
-        static const char *const k_payload =
-            "interaction: teach the sequence alpha beta gamma delta alpha beta gamma delta";
-        static const char *const k_response =
-            "alpha beta gamma delta alpha beta gamma delta alpha beta gamma delta";
-        static const uint8_t k_canary[] =
-            "held-out canary: alpha beta gamma delta alpha beta gamma delta\n"
-            "held-out canary: gamma delta alpha beta delta gamma beta alpha\n"
-            "held-out canary: alpha gamma beta delta beta delta alpha gamma\n"
-            "held-out canary: delta beta gamma alpha gamma alpha delta beta\n"
-            "held-out canary: alpha beta gamma delta alpha beta gamma delta\n"
-            "held-out canary: beta gamma delta alpha delta alpha gamma beta\n"
-            "held-out canary: gamma beta alpha delta alpha delta beta gamma\n"
-            "held-out canary: delta alpha beta gamma gamma beta alpha delta\n";
+
+        uint8_t *payload_buf = NULL;
+        uint8_t *response_buf = NULL;
+        uint8_t *canary_owned = NULL;
+        const uint8_t *canary = NULL;
+        size_t canary_len = 0u;
+        const char *payload = k_continual_default_payload;
+        size_t payload_len = strlen(k_continual_default_payload);
+        const char *response = k_continual_default_response;
+        size_t response_len = strlen(k_continual_default_response);
+
+        if (continual_payload_path) {
+            size_t n = 0u;
+            payload_buf = read_path_bytes(continual_payload_path, &n);
+            if (!payload_buf) {
+                fprintf(stderr, "ERROR: cannot read continual payload %s\n",
+                        continual_payload_path);
+                wubu_free(&cm);
+                return 1;
+            }
+            payload = (const char *)payload_buf;
+            payload_len = n;
+            response = "";
+            response_len = 0u;
+        }
+        if (continual_response_path) {
+            size_t n = 0u;
+            response_buf = read_path_bytes(continual_response_path, &n);
+            if (!response_buf) {
+                fprintf(stderr, "ERROR: cannot read continual response %s\n",
+                        continual_response_path);
+                free(payload_buf);
+                wubu_free(&cm);
+                return 1;
+            }
+            response = (const char *)response_buf;
+            response_len = n;
+        }
+        if (continual_canary_prepare(continual_canary_path, &canary_owned,
+                                     &canary, &canary_len) != 0) {
+            fprintf(stderr, "ERROR: cannot read continual canary %s\n",
+                    continual_canary_path ? continual_canary_path : "");
+            free(payload_buf);
+            free(response_buf);
+            wubu_free(&cm);
+            return 1;
+        }
+
+        /* A caller-supplied interaction must supply an explicit verified
+         * reward; without one the admission gate rejects it fail-closed.
+         * The built-in fixture keeps its verified reward. */
+        bool supplied = (continual_payload_path != NULL ||
+                         continual_response_path != NULL);
         WuBuContinualInteraction inter;
         memset(&inter, 0, sizeof(inter));
-        inter.payload = k_payload;
-        inter.payload_len = strlen(k_payload);
-        inter.response = k_response;
-        inter.response_len = strlen(k_response);
-        inter.reward = 1.0;
-        inter.reward_verified = true;
+        inter.payload = payload;
+        inter.payload_len = payload_len;
+        inter.response = response;
+        inter.response_len = response_len;
+        inter.reward = continual_reward_set ? continual_reward : 1.0;
+        inter.reward_verified = continual_reward_set || !supplied;
         inter.interaction_id = 1u;
         WuBuContinualResult res;
         memset(&res, 0, sizeof(res));
         int crc = wubu_continual_interact(&cm, &ccfg, &inter,
-                                          k_canary, sizeof(k_canary) - 1u,
+                                          canary, canary_len,
                                           &sess, &res);
         if (crc != WUBU_CONTINUAL_TRAIN_OK) {
             fprintf(stderr, "ERROR: continual training failed (rc=%d)\n", crc);
+            free(payload_buf);
+            free(response_buf);
+            free(canary_owned);
             wubu_free(&cm);
             return 1;
         }
-        printf("[WuBu continual-train] admitted=%d committed=%d rolled_back=%d "
-               "target=%.6f->%.6f canary=%.6f->%.6f kl=%.6f max_bn2=%.6f "
-               "params=%zu->%zu grow=%d shrink=%d scale_committed=%d hash=%llu->%llu | %s\n",
-               res.admitted ? 1 : 0, res.committed ? 1 : 0,
-               res.rolled_back ? 1 : 0,
-               res.target_bpc_before, res.target_bpc_after,
-               res.canary_bpc_before, res.canary_bpc_after,
-               res.kl_anchor, res.max_bn2_after,
-               res.params_before, res.params_after,
-               res.scale_grow ? 1 : 0, res.scale_shrink ? 1 : 0,
-               res.scale_committed ? 1 : 0,
-               (unsigned long long)res.state_hash_before,
-               (unsigned long long)res.state_hash_after, res.reason);
+        print_continual_result("continual-train", &res);
         if (continual_report) {
             if (wubu_continual_write_report(continual_report, &sess, &res) == 0)
                 printf("  wrote continual report: %s\n", continual_report);
@@ -7582,11 +7747,17 @@ int main(int argc, char **argv)
         if (save_explicit && res.committed) {
             if (wubu_save(&cm, save_path, save_opt) != 0) {
                 fprintf(stderr, "ERROR: cannot save checkpoint %s\n", save_path);
+                free(payload_buf);
+                free(response_buf);
+                free(canary_owned);
                 wubu_free(&cm);
                 return 1;
             }
             printf("  saved checkpoint: %s\n", save_path);
         }
+        free(payload_buf);
+        free(response_buf);
+        free(canary_owned);
         wubu_free(&cm);
         return 0;
     }
@@ -8085,6 +8256,10 @@ int main(int argc, char **argv)
         }
         if (infer_mode) {
             uint32_t mt = (gen_tokens > 0) ? (uint32_t)gen_tokens : 1u;
+            bool continual_chat = continual_train &&
+                                  strcmp(infer_mode, "chat") == 0;
+            char chat_out[4096];
+            chat_out[0] = '\0';
             int rc = run_flex_infer_mode(&m, infer_mode,
                                          prompt ? prompt : "ROMEO:\n",
                                          mt, temp, top_p, top_k,
@@ -8092,15 +8267,84 @@ int main(int argc, char **argv)
                                          seed, tool_name, tool_exec,
                                          canvas_rows_cli, canvas_cols_cli,
                                          diffusion_steps_cli, canvas_mask_cli,
-                                         ttc_budget);
+                                         ttc_budget,
+                                         continual_chat ? chat_out : NULL,
+                                         continual_chat ? sizeof(chat_out) : 0u);
+            if (rc == 0 && continual_chat) {
+                uint8_t *canary_owned = NULL;
+                const uint8_t *canary = NULL;
+                size_t canary_len = 0u;
+                if (continual_canary_prepare(continual_canary_path, &canary_owned,
+                                             &canary, &canary_len) != 0) {
+                    fprintf(stderr, "ERROR: cannot read continual canary %s\n",
+                            continual_canary_path ? continual_canary_path : "");
+                    wubu_free(&m);
+                    return 1;
+                }
+                WuBuContinualCfg ccfg;
+                wubu_continual_train_default_cfg(&ccfg);
+                if (continual_steps > 0u) ccfg.adapt_steps = continual_steps;
+                WuBuContinualSession csess;
+                wubu_continual_session_init(&csess);
+                const char *chat_payload = prompt ? prompt : "ROMEO:\n";
+                WuBuContinualInteraction inter;
+                memset(&inter, 0, sizeof(inter));
+                inter.payload = chat_payload;
+                inter.payload_len = strlen(chat_payload);
+                inter.response = chat_out;
+                inter.response_len = strlen(chat_out);
+                inter.reward = continual_reward_set ? continual_reward : 1.0;
+                inter.reward_verified = continual_reward_set;
+                inter.interaction_id = 1u;
+                WuBuContinualResult res;
+                memset(&res, 0, sizeof(res));
+                int crc = wubu_continual_interact(&m, &ccfg, &inter,
+                                                  canary, canary_len,
+                                                  &csess, &res);
+                if (crc == WUBU_CONTINUAL_TRAIN_OK)
+                    print_continual_result("chat-continual", &res);
+                else
+                    fprintf(stderr, "ERROR: chat continual update failed (rc=%d)\n", crc);
+                free(canary_owned);
+            }
             wubu_free(&m);
             return rc == 0 ? 0 : 1;
         }
         if (live_mode || interactive) {
-            printf("WuBu %s REPL (type text + Enter; commands: /save, Ctrl+D to quit)\n",
-                   live_mode ? "LIVE-USE + LIVE-ADAPT" : "Interactive");
+            WuBuContinualCfg ccfg;
+            WuBuContinualSession csess;
+            uint8_t *canary_owned = NULL;
+            const uint8_t *canary = NULL;
+            size_t canary_len = 0u;
+            bool continual_repl = continual_train;
+            if (continual_repl) {
+                if (continual_canary_path && strcmp(continual_canary_path, "-") == 0) {
+                    fprintf(stderr, "ERROR: --continual-canary - cannot share stdin with --interactive/--live\n");
+                    wubu_free(&m);
+                    return 1;
+                }
+                if (continual_canary_prepare(continual_canary_path, &canary_owned,
+                                             &canary, &canary_len) != 0) {
+                    fprintf(stderr, "ERROR: cannot read continual canary %s\n",
+                            continual_canary_path ? continual_canary_path : "");
+                    wubu_free(&m);
+                    return 1;
+                }
+                wubu_continual_train_default_cfg(&ccfg);
+                if (continual_steps > 0u) ccfg.adapt_steps = continual_steps;
+                wubu_continual_session_init(&csess);
+            }
+            printf("WuBu %s REPL (type text + Enter; commands: /save%s, Ctrl+D to quit)\n",
+                   live_mode ? "LIVE-USE + LIVE-ADAPT" : "Interactive",
+                   continual_repl ? ", /accept [reward]" : "");
             char line[1024];
             char out[4096];
+            char last_payload[1024];
+            char last_response[4096];
+            size_t last_payload_len = 0u;
+            size_t last_response_len = 0u;
+            bool has_last_turn = false;
+            uint64_t turn_id = 0u;
             bool adapted_any = false;
             while (printf("\n> "), fflush(stdout), fgets(line, sizeof(line), stdin)) {
                 size_t l = strlen(line);
@@ -8109,6 +8353,46 @@ int main(int argc, char **argv)
                 if (strcmp(line, "/save") == 0) {
                     const char *dst = (strcmp(save_path, "checkpoints/wubu.wubu") == 0 && load_path) ? load_path : save_path;
                     if (wubu_save(&m, dst, save_opt) == 0) printf("[saved atomically to %s]\n", dst);
+                    continue;
+                }
+                if (continual_repl &&
+                    (strcmp(line, "/accept") == 0 ||
+                     strncmp(line, "/accept ", 8) == 0)) {
+                    if (!has_last_turn) {
+                        printf("[continual: no completed turn held for verification]\n");
+                        continue;
+                    }
+                    double rw = 1.0;
+                    if (line[7] == ' ') {
+                        char *endp = NULL;
+                        double v = strtod(line + 8, &endp);
+                        if (!endp || endp == line + 8 || *endp != '\0') {
+                            printf("[continual: invalid reward '%s']\n", line + 8);
+                            continue;
+                        }
+                        rw = v;
+                    }
+                    WuBuContinualInteraction inter;
+                    memset(&inter, 0, sizeof(inter));
+                    inter.payload = last_payload;
+                    inter.payload_len = last_payload_len;
+                    inter.response = last_response;
+                    inter.response_len = last_response_len;
+                    inter.reward = rw;
+                    inter.reward_verified = true;
+                    inter.interaction_id = ++turn_id;
+                    WuBuContinualResult res;
+                    memset(&res, 0, sizeof(res));
+                    int crc = wubu_continual_interact(&m, &ccfg, &inter,
+                                                      canary, canary_len,
+                                                      &csess, &res);
+                    if (crc == WUBU_CONTINUAL_TRAIN_OK) {
+                        print_continual_result("interactive-continual", &res);
+                        if (res.committed) adapted_any = true;
+                    } else {
+                        fprintf(stderr, "ERROR: interactive continual update failed (rc=%d)\n", crc);
+                    }
+                    has_last_turn = false;
                     continue;
                 }
                 double tps = 0.0;
@@ -8128,8 +8412,44 @@ int main(int argc, char **argv)
                         adapted_any = true;
                     }
                 }
+                if (continual_repl) {
+                    size_t rl = strlen(out);
+                    if (l >= sizeof(last_payload)) l = sizeof(last_payload) - 1u;
+                    if (rl >= sizeof(last_response)) rl = sizeof(last_response) - 1u;
+                    memcpy(last_payload, line, l);
+                    last_payload[l] = '\0';
+                    last_payload_len = l;
+                    memcpy(last_response, out, rl);
+                    last_response[rl] = '\0';
+                    last_response_len = rl;
+                    has_last_turn = true;
+
+                    WuBuContinualInteraction inter;
+                    memset(&inter, 0, sizeof(inter));
+                    inter.payload = last_payload;
+                    inter.payload_len = last_payload_len;
+                    inter.response = last_response;
+                    inter.response_len = last_response_len;
+                    inter.reward = continual_reward_set ? continual_reward : 1.0;
+                    inter.reward_verified = continual_reward_set;
+                    inter.interaction_id = ++turn_id;
+                    WuBuContinualResult res;
+                    memset(&res, 0, sizeof(res));
+                    int crc = wubu_continual_interact(&m, &ccfg, &inter,
+                                                      canary, canary_len,
+                                                      &csess, &res);
+                    if (crc == WUBU_CONTINUAL_TRAIN_OK) {
+                        print_continual_result("interactive-continual", &res);
+                        if (res.committed) adapted_any = true;
+                        if (!inter.reward_verified)
+                            printf("[continual: turn held unverified; type /accept [reward] to offer it to the gate]\n");
+                    } else {
+                        fprintf(stderr, "ERROR: interactive continual update failed (rc=%d)\n", crc);
+                    }
+                }
                 printf("\n");
             }
+            free(canary_owned);
             if (live_mode && adapted_any && save_path) {
                 wubu_save(&m, save_path, save_opt);
                 printf("\n[WuBu --live] Saved adapted checkpoint atomically to %s (step=%llu)\n",
