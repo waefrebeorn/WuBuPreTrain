@@ -711,7 +711,7 @@ void wubu_live_rl_default_cfg(WuBuLiveRlCfg *cfg)
     cfg->ppo_epochs = 2u;
     cfg->eval_every = 8u;
     cfg->domain_mask = (1u << WUBU_LIVE_RL_DOMAINS) - 1u;
-    cfg->lr = 0.05;
+    cfg->lr = 0.0005;
     cfg->beta = 0.02;
     cfg->clip_eps = 0.2;
     cfg->advantage_eps = 1e-6;

@@ -113,6 +113,7 @@ MANIFEST = {
         "wubu_pretrain.h",
         "wubu_register.h",
         "wubu_riemann_opt.h",
+        "wubu_rl_curriculum.h",
         "wubu_rlvr.h",
         "wubu_space.h",
         "wubu_tiling.h",

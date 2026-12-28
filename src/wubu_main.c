@@ -2736,7 +2736,9 @@ static void print_usage(const char *prog)
     printf("  RLVR:   %s [--load <ckpt.wubu>] --rlvr-grpo [--grpo-group-size G] [--grpo-beta B]\n"
            "             [--grpo-steps N] [--grpo-lr F] [--grpo-tasks P] [--grpo-epochs E] [--save <out.wubu>]\n", prog);
     printf("  HyperRL:%s [--load <ckpt.wubu>] --hyper-rl [--hyper-rl-steps N] [--hyper-rl-group G]\n"
-           "             [--hyper-rl-lr F] [--hyper-rl-heldout N] [--save <out.wubu>]\n", prog);
+           "             [--hyper-rl-lr F] [--hyper-rl-heldout N] [--hyper-rl-curriculum d10|d11|d12|all]\n"
+           "             [--hyper-rl-tasks N] [--hyper-rl-kl-beta F] [--hyper-rl-temperature F]\n"
+           "             [--save <out.wubu>]\n", prog);
     printf("  LiveRL: %s [--load <ckpt.wubu>] --rl-train | --rl-eval [--save <out.wubu>]\n"
            "             [--rl-steps N] [--rl-group-size G] [--rl-epochs E] [--rl-tasks P] [--rl-heldout H]\n"
            "             [--rl-lr F] [--rl-beta B] [--rl-clip-eps F] [--rl-dense-weight F]\n"
@@ -3308,6 +3310,8 @@ static void wubu_main_elastic_loop_probe(const WuBuModel *m, const uint8_t *data
 static int wubu_run_hyper_rl_model_stage(WuBuModel *m, uint32_t steps,
                                          uint32_t group, double lr,
                                          uint32_t heldout_tasks,
+                                         uint32_t curriculum, uint32_t train_tasks,
+                                         double kl_beta, double temperature,
                                          const char *save_path,
                                          bool save_explicit, bool save_opt)
 {
@@ -3317,13 +3321,20 @@ static int wubu_run_hyper_rl_model_stage(WuBuModel *m, uint32_t steps,
     hcfg.group_size = group;
     hcfg.lr = lr;
     hcfg.heldout_tasks = heldout_tasks;
+    if (curriculum != 0u) {
+        hcfg.curriculum = curriculum;
+        if (train_tasks > 0u) hcfg.train_tasks = train_tasks;
+        if (kl_beta >= 0.0) hcfg.kl_beta = kl_beta;
+        if (temperature > 0.0) hcfg.temperature = temperature;
+    }
     WuBuHyperRlModelStats hst;
     memset(&hst, 0, sizeof(hst));
     int hrc = wubu_hyper_rl_model_train(m, &hcfg, &hst);
     printf("[WuBu Hyper-RL] train_tasks=%u heldout_tasks=%u disjoint=%d "
            "train_pass=%.4f->%.4f heldout_pass=%.4f->%.4f heldout_gain_pp=%.2f "
            "heldout_reward=%.4f->%.4f steps=%u fwd=%llu changed=%llu "
-           "max_bn2=%.4f max_adv_std=%.4f finite=%d\n",
+           "max_bn2=%.4f max_adv_std=%.4f max_kl=%.4f mean_kl=%.4f "
+           "curriculum=%u finite=%d\n",
            hst.train_tasks, hst.heldout_tasks, hst.disjoint,
            hst.train_pass_before, hst.train_pass_after,
            hst.heldout_pass_before, hst.heldout_pass_after,
@@ -3331,7 +3342,8 @@ static int wubu_run_hyper_rl_model_stage(WuBuModel *m, uint32_t steps,
            hst.heldout_reward_after, hst.steps_done,
            (unsigned long long)hst.forward_passes,
            (unsigned long long)hst.params_changed,
-           hst.max_bn2, hst.max_adv_std, hst.finite);
+           hst.max_bn2, hst.max_adv_std, hst.max_kl, hst.mean_kl,
+           hst.curriculum_family_mask, hst.finite);
     if (hrc == 0 && save_explicit && save_path && save_path[0]) {
         if (wubu_save(m, save_path, save_opt) == 0) {
             printf("  saved checkpoint: %s\n", save_path);
@@ -4658,8 +4670,12 @@ int main(int argc, char **argv)
     bool   hyper_rl          = false;
     uint32_t hyper_rl_steps  = 8u;
     uint32_t hyper_rl_group  = 4u;
-    double   hyper_rl_lr     = 0.01;
+    double   hyper_rl_lr     = 0.0005;
     uint32_t hyper_rl_heldout = 0u;
+    uint32_t hyper_rl_curriculum = 0u;
+    uint32_t hyper_rl_tasks = 0u;
+    double   hyper_rl_kl_beta = -1.0;
+    double   hyper_rl_temperature = 0.0;
     bool     rl_train        = false;
     bool     rl_eval_only    = false;
     uint32_t rl_steps        = 0u;
@@ -5705,6 +5721,27 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--hyper-rl-heldout") == 0 && i + 1 < argc) {
             int v = atoi(argv[++i]);
             if (v > 0) hyper_rl_heldout = (uint32_t)v;
+        }
+        else if (strcmp(argv[i], "--hyper-rl-curriculum") == 0 && i + 1 < argc) {
+            const char *v = argv[++i];
+            if (strcmp(v, "d10") == 0) hyper_rl_curriculum = 1u;
+            else if (strcmp(v, "d11") == 0) hyper_rl_curriculum = 2u;
+            else if (strcmp(v, "d12") == 0) hyper_rl_curriculum = 4u;
+            else if (strcmp(v, "all") == 0) hyper_rl_curriculum = 7u;
+            else {
+                int n = atoi(v);
+                if (n > 0 && n <= 7) hyper_rl_curriculum = (uint32_t)n;
+            }
+        }
+        else if (strcmp(argv[i], "--hyper-rl-tasks") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v > 0) hyper_rl_tasks = (uint32_t)v;
+        }
+        else if (strcmp(argv[i], "--hyper-rl-kl-beta") == 0 && i + 1 < argc) {
+            hyper_rl_kl_beta = atof(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--hyper-rl-temperature") == 0 && i + 1 < argc) {
+            hyper_rl_temperature = atof(argv[++i]);
         }
         else if (strcmp(argv[i], "--rl-train") == 0)                    rl_train     = true;
         else if (strcmp(argv[i], "--rl-eval") == 0)                     rl_eval_only = true;
@@ -7280,6 +7317,8 @@ int main(int argc, char **argv)
         if (rc == 0 && hyper_rl) {
             int hrc = wubu_run_hyper_rl_model_stage(&m, hyper_rl_steps, hyper_rl_group,
                                                     hyper_rl_lr, hyper_rl_heldout,
+                                                    hyper_rl_curriculum, hyper_rl_tasks,
+                                                    hyper_rl_kl_beta, hyper_rl_temperature,
                                                     save_path, save_explicit, save_opt);
             if (hrc != 0) rc = 1;
         }
@@ -7490,6 +7529,8 @@ int main(int argc, char **argv)
         }
         int hrc = wubu_run_hyper_rl_model_stage(&hm, hyper_rl_steps, hyper_rl_group,
                                                 hyper_rl_lr, hyper_rl_heldout,
+                                                hyper_rl_curriculum, hyper_rl_tasks,
+                                                hyper_rl_kl_beta, hyper_rl_temperature,
                                                 save_path, save_explicit, save_opt);
         wubu_free(&hm);
         return hrc;
@@ -7969,6 +8010,8 @@ int main(int argc, char **argv)
         if (hyper_rl) {
             int hrc = wubu_run_hyper_rl_model_stage(&m, hyper_rl_steps, hyper_rl_group,
                                                     hyper_rl_lr, hyper_rl_heldout,
+                                                    hyper_rl_curriculum, hyper_rl_tasks,
+                                                    hyper_rl_kl_beta, hyper_rl_temperature,
                                                     save_path, save_explicit, save_opt);
             wubu_free(&m);
             return hrc;
