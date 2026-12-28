@@ -48,8 +48,10 @@ cd WuBuPreTrain && make wubu-fast
 # 1. Run O(1) recurrent CPU inference (~10,100 tok/s single-core)
 ./wubu_fast --load checkpoints/wubu.wubu --prompt $'ROMEO:\n' --tokens 180 --temp 0.72 --top-p 0.90
 
-# 2. Live-use + live-adapt interactive REPL
-./wubu_fast --load checkpoints/wubu.wubu --live --adapt-steps 3 --save checkpoints/wubu_live.wubu
+# 2. Live-use interactive REPL (read-only by default; training requires --continual-train)
+./wubu_fast --load checkpoints/wubu.wubu --live
+# Gated live continual training:
+./wubu_fast --load checkpoints/wubu.wubu --live --continual-train --save checkpoints/wubu_live.wubu
 
 # 3. Continue pretraining WuBu via ZERO-DOWNLOAD Hugging Face Parquet streaming
 python3 scripts/stream_parquet.py --dataset HuggingFaceFW/fineweb-edu --config sample-10BT \

@@ -985,3 +985,38 @@ int wubu_continual_write_report(const char *path,
     free(tmp);
     return WUBU_CONTINUAL_TRAIN_OK;
 }
+
+WuBuLiveAdaptPolicyDecision
+wubu_live_adapt_policy_decide(const WuBuLiveAdaptPolicyRequest *request)
+{
+    WuBuLiveAdaptPolicyDecision decision;
+    decision.valid = true;
+    decision.mode = WUBU_LIVE_ADAPT_READ_ONLY;
+    decision.error = "";
+    if (!request) {
+        decision.valid = false;
+        decision.error = "live adaptation policy request is NULL";
+        return decision;
+    }
+    if (request->allow_ungated_live_adapt) {
+        if (!request->live_mode) {
+            decision.valid = false;
+            decision.error = "--allow-ungated-live-adapt requires --live";
+            return decision;
+        }
+        if (request->continual_train) {
+            decision.valid = false;
+            decision.error =
+                "--allow-ungated-live-adapt cannot be combined with "
+                "--continual-train";
+            return decision;
+        }
+        decision.mode = WUBU_LIVE_ADAPT_UNGATED_OPT_IN;
+        return decision;
+    }
+    if (request->live_mode && request->continual_train) {
+        decision.mode = WUBU_LIVE_ADAPT_CONTINUAL_GATED;
+        return decision;
+    }
+    return decision;
+}

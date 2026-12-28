@@ -29,7 +29,7 @@ It proves that the entire ~ WuBu ~ philosophy (**Plato's Key**: nested and analo
 
 1. **Zero-Download Parquet Streaming (`--stream-stdin` + `scripts/stream_parquet.py`)**: streams UTF-8 rows from any Hugging Face Parquet dataset (`HuggingFaceFW/fineweb-edu`, `roneneldan/TinyStories`, etc.) into a bounded `WuBuNamedBudget` ring buffer (`256 KB` default). **0 bytes of corpus written to disk.**
 2. **Live Testing During Pretraining (`--live-probes`)**: emits held-out validation BPC/PPL, live probe completions, learned curvatures `c_l`, and live Poincare ball radius `bn2` at every eval tick, with atomic `.tmp -> rename()` checkpoint saves.
-3. **Live-Use + Live-Adapt REPL (`--live`)**: generates `O(1)` continuations at **`~10,100 tok/s`** single-core CPU and runs online adaptation (`--adapt-steps K`) while maintaining `c * ||h||^2 < 1`.
+3. **Live-Use + Live-Adapt REPL (`--live`)**: generates `O(1)` continuations at **`~10,100 tok/s`** single-core CPU and maintains `c * ||h||^2 < 1`. Bare `--live` is read-only by default; weight training requires `--continual-train` (gated shadow/verified-win/rollback) or the explicit `--allow-ungated-live-adapt` legacy opt-in.
 
 ---
 

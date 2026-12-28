@@ -471,6 +471,63 @@ static int fixture_scaling(double *out_max_bn2, double *out_canary_reg,
            canary_reg <= 0.0 && target_reg <= 0.0;
 }
 
+/* The live write barrier: bare --live is read-only, the legacy ungated
+ * adapter requires an explicit opt-in, and contradictory combinations fail
+ * closed. */
+static void fixture_live_adapt_barrier(void)
+{
+    WuBuLiveAdaptPolicyRequest req;
+    WuBuLiveAdaptPolicyDecision dec;
+
+    printf("\n=== Test 5: live adaptation write barrier ===\n");
+
+    memset(&req, 0, sizeof(req));
+    req.live_mode = true;
+    dec = wubu_live_adapt_policy_decide(&req);
+    CHECK(dec.valid && dec.mode == WUBU_LIVE_ADAPT_READ_ONLY,
+          "bare --live is read-only (valid=%d mode=%d)",
+          (int)dec.valid, (int)dec.mode);
+
+    req.continual_train = true;
+    dec = wubu_live_adapt_policy_decide(&req);
+    CHECK(dec.valid && dec.mode == WUBU_LIVE_ADAPT_CONTINUAL_GATED,
+          "--live --continual-train is gate-only (valid=%d mode=%d)",
+          (int)dec.valid, (int)dec.mode);
+
+    req.continual_train = false;
+    req.allow_ungated_live_adapt = true;
+    dec = wubu_live_adapt_policy_decide(&req);
+    CHECK(dec.valid && dec.mode == WUBU_LIVE_ADAPT_UNGATED_OPT_IN,
+          "--live --allow-ungated-live-adapt selects the legacy path "
+          "(valid=%d mode=%d)",
+          (int)dec.valid, (int)dec.mode);
+
+    req.live_mode = false;
+    dec = wubu_live_adapt_policy_decide(&req);
+    CHECK(!dec.valid &&
+          dec.mode == WUBU_LIVE_ADAPT_READ_ONLY &&
+          dec.error[0] != '\0',
+          "opt-in without --live fails closed (%s)", dec.error);
+
+    req.live_mode = true;
+    req.continual_train = true;
+    dec = wubu_live_adapt_policy_decide(&req);
+    CHECK(!dec.valid &&
+          dec.mode == WUBU_LIVE_ADAPT_READ_ONLY &&
+          dec.error[0] != '\0',
+          "opt-in with --continual-train fails closed (%s)", dec.error);
+
+    memset(&req, 0, sizeof(req));
+    dec = wubu_live_adapt_policy_decide(&req);
+    CHECK(dec.valid && dec.mode == WUBU_LIVE_ADAPT_READ_ONLY,
+          "non-live default is read-only (valid=%d mode=%d)",
+          (int)dec.valid, (int)dec.mode);
+
+    dec = wubu_live_adapt_policy_decide(NULL);
+    CHECK(!dec.valid && dec.mode == WUBU_LIVE_ADAPT_READ_ONLY,
+          "NULL policy request fails closed");
+}
+
 static void emit_gate_json(int poison_accept, int rollback_exact,
                            int seed_count, int seed_wins, const SeedWin *seeds,
                            int scale_grow, int scale_shrink,
@@ -532,6 +589,7 @@ int main(int argc, char **argv)
     double scale_target_reg = 0.0;
     int scale_ok = fixture_scaling(&scale_max_bn2, &scale_canary_reg,
                                    &scale_target_reg);
+    fixture_live_adapt_barrier();
 
     if (gate) {
         emit_gate_json(poison_accept, rollback_exact, seed_count, seed_wins,
