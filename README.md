@@ -84,6 +84,20 @@ recall numbers come from deterministic high-entropy probe fixtures, not a
 trained long-context checkpoint, and no GPU backend was validated on the
 measurement host.
 
+**Poincaré ablation red-team (Phase 20 Lane 13, unmerged `c7f4622`).**
+Re-running `c7f4622` confirms its quick/full seed-42 numbers (3.4592 vs 3.5120;
+2.9639 vs 2.9803) and its 5-seed table (seeds 41–45), but the "compute-matched
+win" is **step-matched only**: with the two non-default calibrated flags
+(`--tangent-beta 4.0 --curv-init-frac 0.55`) the Poincaré arm costs 1.29–1.73x
+wall time per token, and the equal-wall-clock Euclidean arm (568 steps vs 400)
+wins at **2.8973 vs 2.9639 BPC**.  Without those flags the default geometry
+Poincaré arm still loses (3.5295 vs 3.5120).  Seed 3 at 400 steps is a loss
+(2.9946 vs 2.9767).  The Euclidean control is verified unmodified (identical
+BPC with and without the geometry flags).  Full numbers and the permanent
+regression (`tests/test_poincare_ablation_redteam.py`,
+`make eval-poincare-redteam`) are in
+[`docs/DEVILS_ADVOCACY_REPORT.md`](docs/DEVILS_ADVOCACY_REPORT.md).
+
 ---
 
 **Plato's Key in Ground-Up C11**: one recursive interface — `y = T_up(F_local(T_down(x)))` — unifying four scales of nested data transformation across CPU registers, L1 cache tiles, nested non-Euclidean hyperbolic manifolds, and an elastic multi-core compute hive.
@@ -232,6 +246,7 @@ We do not paper over weak or unwired gates. Independent red-team audits ([`resea
 - **Gate AQ (`wubu_nemo_speech.c`)** is wired into both `wubu_fast` and `wubuos_fast` via `--nemo-speech` (synthetic tone fixture, no audio file input) and into `wubuos` via `--voice-turn`, but its SNR and RTF numbers come from seeded synthetic signals on CPU, and voice turns are not yet wired into live chat. **Phase 9 red-team verdict: `CONFIRMED_WEAKNESS`** — the 281 dB reconstruction SNR is an invertible DCT round-trip with no quantisation, not a lossy codec, and the module has no validated production `wubu_fast` quality claim.
 - **Gate AP (`wubu_nemo_guard_eval.c`)** is wired into `wubu_fast` via `--guardrails` / `--lens-json` on the single-prompt inference path and via `--nemo-guard` (single-text guardrail evaluation) on both CLIs (not the REPL, streaming, or speculative MTP path); its Guardrails/Evaluator/Trace tests are deterministic unit fixtures, and its live probe uses a 1-step tiny checkpoint rather than the full base model. Gate AP has not yet received an independent red-team audit.
 - **Gate AL (anti-LARP adversary gate)** runs deterministic synthetic corpora and a tiny freshly trained checkpoint on CPU; its GPU-backend model step uses CPU reference kernels on GPU-less hosts, and the D10/D11/D12 honesty lock keeps all three at `CONFIRMED_WEAKNESS` until a real trained checkpoint clears chance on all three. Gate AL has not yet received an independent red-team audit.
+- **Poincaré ablation (`c7f4622`, Phase 20 Lane 1, unmerged)** is a step/token-matched win only, and only with the non-default `--tangent-beta 4.0 --curv-init-frac 0.55` flags passed to the Poincaré arm; at equal wall clock the Euclidean arm wins (568 steps -> 2.8973 BPC vs 2.9639 at 400 steps), the default geometry loses (3.5295 vs 3.5120), and seed 3 at 400 steps is a loss (2.9946 vs 2.9767).  The Euclidean control ignores the geometry flags (identical 3.5120 BPC with/without them).  **Phase 20 Lane 13 red-team verdict: `PARTIAL`** — the reproducibility harness works and the unit test is non-vacuous, but the "compute-matched" and "5/5 seeds" claims are over-claims.  Regression: `tests/test_poincare_ablation_redteam.py`, `make eval-poincare-redteam`, and `test_euclidean_control_geometry_invariance` in `tests/test_wubu_pretrain.c`.
 - **GPU launch readiness ([`docs/GPU_LAUNCH_READINESS.md`](docs/GPU_LAUNCH_READINESS.md))** documents the pre-flight/launch hardening honestly: no provider credentials are configured in-repo, and there is no `Makefile` CUDA/HIP target — the GPU backend falls back to CPU reference kernels on GPU-less hosts.
 - **Phase 9 red-team audit ([`docs/PHASE7_8_REDTEAM_AUDIT.md`](docs/PHASE7_8_REDTEAM_AUDIT.md))** re-measured Gates AF/AG/AH/AI/AJ/AM/AQ/AR and added fail-closed parser tests (`tests/test_redteam_gate_parsers.py`) plus a planted-config check for Gate AH; the weakness verdicts above are preserved rather than rewritten as passes.
 - **Phase 8 live CLI wiring (`eval-phase8-wiring`)** — `62/62` deterministic smoke, cross-binary parity, and planted-failure checks on `wubu_fast` and `wubuos_fast`; fixtures are synthetic (no trained checkpoint, no audio corpus), so this is a wiring gate, not a quality claim (see [`docs/LIVE_CLI_WIRING.md`](docs/LIVE_CLI_WIRING.md)).

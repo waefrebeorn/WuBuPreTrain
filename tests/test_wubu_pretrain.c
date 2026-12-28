@@ -8062,7 +8062,6 @@ static void test_config_fingerprint_legacy_resume(void)
     wubu_free(&m);
 }
 
-
 /* ---------------- Test: Poincare geometric calibration, strict recurrence FD & matched convergence ---------------- */
 
 static double poincare_recurrence_probe(const double *prev, const double *u,
@@ -8249,6 +8248,82 @@ static void test_poincare_calibration_and_convergence(void)
     wubu_free(&mp);
 }
 
+/* ---------------- Test: Euclidean control invariance to geometry-only hyperparameters ----------------
+ * Red-team gate for the Poincare-vs-Euclidean ablation: the Euclidean arm has no
+ * ball geometry, so changing geometric knobs (tangent_beta, c_min_base,
+ * c_min_ratio) must not change its forward/backward result.  The same knobs must
+ * still be live in Poincare mode, otherwise the invariance would be vacuous. */
+static void test_euclidean_control_geometry_invariance(void)
+{
+    printf("\n=== WuBu: Euclidean control invariance to geometry-only hyperparameters ===\n");
+
+    const char *sample = "ROMEO: O true hyperbolic WuBu nesting!\n";
+    size_t slen = strlen(sample) < 16u ? strlen(sample) : 16u;
+
+    WuBuConfig base = wubu_preset(WUBU_SCALE_TINY);
+    base.euclidean_mode = 1u;
+
+    WuBuConfig alt = base;
+    alt.tangent_beta = 4.0f;
+    alt.c_min_base = 0.5f;
+    alt.c_min_ratio = 2.5f;
+
+    WuBuModel m_base, m_alt;
+    CHECK(wubu_init(&m_base, &base, 12345ULL) == 0, "euclid control init");
+    CHECK(wubu_init(&m_alt, &alt, 12345ULL) == 0, "euclid alt-geometry init");
+
+    double *g_base = (double *)calloc(m_base.n_params, sizeof(double));
+    double *g_alt = (double *)calloc(m_alt.n_params, sizeof(double));
+    double bn_base = 0.0, bn_alt = 0.0;
+    double l_base = wubu_seq_forward_backward(&m_base, (const uint8_t *)sample, slen,
+                                              g_base, &bn_base);
+    double l_alt = wubu_seq_forward_backward(&m_alt, (const uint8_t *)sample, slen,
+                                             g_alt, &bn_alt);
+    CHECK(isfinite(l_base) && isfinite(l_alt), "euclid losses finite (%.6f, %.6f)",
+          l_base, l_alt);
+    CHECK(fabs(l_base - l_alt) <= 1e-12, "euclid loss invariant to geometry knobs (d=%.3e)",
+          fabs(l_base - l_alt));
+    CHECK(bn_base == 0.0 && bn_alt == 0.0, "euclid ball occupancy stays 0");
+
+    /* Everything except the curvature slots must be bit-identical. */
+    size_t n_grad_diff = 0u;
+    for (size_t i = 0; i < m_base.n_params; i++) {
+        bool is_curv = false;
+        for (uint32_t l = 0; l < m_base.cfg.n_layers; l++) {
+            size_t layer = m_base.off_layers + (size_t)l * m_base.layer_stride;
+            if (i == layer + m_base.lo_alpha_c) is_curv = true;
+        }
+        if (!is_curv && g_base[i] != g_alt[i]) n_grad_diff++;
+    }
+    CHECK(n_grad_diff == 0u, "euclid non-geometry gradients invariant (%zu diffs)", n_grad_diff);
+
+    free(g_base);
+    free(g_alt);
+    wubu_free(&m_base);
+    wubu_free(&m_alt);
+
+    /* The same knobs must change the Poincare arm, otherwise the check above is vacuous. */
+    WuBuConfig pbase = base;
+    pbase.euclidean_mode = 0u;
+    WuBuConfig palt = alt;
+    palt.euclidean_mode = 0u;
+    WuBuModel mp_base, mp_alt;
+    CHECK(wubu_init(&mp_base, &pbase, 12345ULL) == 0, "poincare base init");
+    CHECK(wubu_init(&mp_alt, &palt, 12345ULL) == 0, "poincare alt-geometry init");
+    double pbn_base = 0.0, pbn_alt = 0.0;
+    double pl_base = wubu_seq_forward_backward(&mp_base, (const uint8_t *)sample, slen,
+                                               NULL, &pbn_base);
+    double pl_alt = wubu_seq_forward_backward(&mp_alt, (const uint8_t *)sample, slen,
+                                              NULL, &pbn_alt);
+    CHECK(isfinite(pl_base) && isfinite(pl_alt), "poincare losses finite");
+    CHECK(fabs(pl_base - pl_alt) > 1e-6, "poincare loss responds to geometry knobs (d=%.3e)",
+          fabs(pl_base - pl_alt));
+    CHECK(pbn_base > 0.0 && pbn_alt > 0.0 && pbn_alt < 0.99,
+          "poincare ball interior closure (bn2 %.6f, %.6f)", pbn_base, pbn_alt);
+    wubu_free(&mp_base);
+    wubu_free(&mp_alt);
+}
+
 int main(void)
 {
     test_level0_register();
@@ -8285,6 +8360,7 @@ int main(void)
     test_sweep1_boundary_stability();
     test_config_fingerprint_legacy_resume();
     test_poincare_calibration_and_convergence();
+    test_euclidean_control_geometry_invariance();
 
     printf("\n=== WuBuPreTrain + WuBu Test Summary: %d passed, %d failed ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

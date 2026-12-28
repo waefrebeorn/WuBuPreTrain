@@ -258,6 +258,7 @@ SERIAL_BATCH   := $(filter $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(T
         make-parallel-runner eval-live-standards eval-kernel-scaling eval-hyper-rl eval-live-rl eval-kv-recall \
         eval-longctx-live eval-fastgemm eval-fastpath eval-wubuos-agent eval-aether-sync eval-wubuos-tool-rl \
         eval-wubuos-step-perm eval-wubuos-resume eval-teacher-pool eval-anti-larp eval-dory-live eval-wubuos-shell \
+        eval-poincare-redteam \
         eval-wubuos-fs-journal eval-effect-outbox eval-wubuos-cap-delegate eval-wubuos-fetched \
         eval-wubuos-taint-log eval-wubuos-versioned-memory eval-wubuos-note-prov eval-wubuos-restricted-view \
         eval-wubuos-fd-table eval-wubuos-mediate eval-wubuos-schedule-restore eval-wubuos-trusted-clock \
@@ -991,6 +992,19 @@ eval-dory-live: wubu_fast test_mother_seed_live
 	  --min-bpc-drop "$(WUBU_DORY_LIVE_MIN_BPC_DROP)" \
 	  --seed "$(WUBU_DORY_LIVE_SEED)" \
 	  --out "$(WUBU_DORY_LIVE_OUT_JSON)"
+
+# Phase 20 Lane 13: Poincare-vs-Euclidean ablation red-team gate.
+# Static honesty contract always; --live re-measures the matched comparison.
+WUBU_POINCARE_REDTEAM_STEPS ?= 120
+WUBU_POINCARE_REDTEAM_SEED  ?= 42
+WUBU_POINCARE_REDTEAM_OUT   ?= $(WUBU_GATE_DIR)/poincare_redteam_gate.json
+.PHONY: eval-poincare-redteam
+eval-poincare-redteam: wubu_fast
+	@mkdir -p $(WUBU_GATE_DIR)
+	$(PYTHON) tests/test_poincare_ablation_redteam.py --live \
+	  --binary ./wubu_fast --steps "$(WUBU_POINCARE_REDTEAM_STEPS)" \
+	  --seed "$(WUBU_POINCARE_REDTEAM_SEED)" \
+	  --json-out "$(WUBU_POINCARE_REDTEAM_OUT)"
 
 # Gate AF: verifiable skill-generalization curriculum (D10/D11/D12).
 # Thresholds live in the gate script and in the regression runner's gate_af_* keys.
