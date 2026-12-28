@@ -106,6 +106,7 @@ MANIFEST = {
         "wubu_os_approval_bind.h",
         "wubu_os_audit_log.h",
         "wubu_os_cap_delegate.h",
+        "wubu_os_chmod.h",
         "wubu_os_config_integrity.h",
         "wubu_os_core_dump.h",
         "wubu_os_create_mode.h",
