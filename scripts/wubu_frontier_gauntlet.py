@@ -1762,6 +1762,12 @@ def validate_report(document: dict, cfg: dict,
                 problems.append("suite %s is missing metric_details" % suite)
                 continue
             for metric, measured in block.get("metrics", {}).items():
+                declared = SUITE_TARGET_METRICS.get(suite)
+                if declared is not None and metric not in declared:
+                    problems.append(
+                        "suite %s metric %s is not a declared metric for that suite"
+                        % (suite, metric)
+                    )
                 detail = details.get(metric)
                 if not isinstance(detail, dict):
                     problems.append("suite %s metric %s has no detail record" % (suite, metric))
@@ -1770,7 +1776,8 @@ def validate_report(document: dict, cfg: dict,
                         float(detail["value"]) - float(measured)) > 1e-4:
                     problems.append("suite %s metric %s detail/value mismatch" % (suite, metric))
                 if detail.get("statistical") is not True:
-                    if detail.get("source") not in NON_STATISTICAL_METRIC_SOURCES:
+                    if (detail.get("source") not in NON_STATISTICAL_METRIC_SOURCES
+                            or metric not in NON_STATISTICAL_METRIC_SOURCES):
                         problems.append(
                             "suite %s metric %s declares statistical=false but its source "
                             "%r is a scored statistical metric" % (suite, metric, detail.get("source"))
@@ -1799,30 +1806,51 @@ def validate_report(document: dict, cfg: dict,
                     problems.append(
                         "suite %s metric %s lacks planted-failure control" % (suite, metric)
                     )
-                elif not isinstance(planted.get("gate_passed"), bool):
+                    continue
+                gate = planted.get("gate_passed")
+                rejected = planted.get("rejected_as_planted")
+                if not isinstance(gate, bool):
                     problems.append(
                         "suite %s metric %s planted-failure gate verdict is missing" % (suite, metric)
                     )
-                elif _is_finite(planted.get("candidate_ci95_lower_pct")):
-                    controls = [
-                        planted.get("random_baseline_pct"),
-                        planted.get("constant_baseline_pct"),
-                    ]
-                    if not all(_is_finite(value) for value in controls):
+                if not isinstance(rejected, bool):
+                    problems.append(
+                        "suite %s metric %s planted-failure rejection verdict is missing"
+                        % (suite, metric)
+                    )
+                elif isinstance(gate, bool) and rejected == gate:
+                    problems.append(
+                        "suite %s metric %s planted-failure gate and rejection verdicts "
+                        "must be complementary" % (suite, metric)
+                    )
+                controls = [
+                    planted.get("random_baseline_pct"),
+                    planted.get("constant_baseline_pct"),
+                ]
+                if not all(_is_finite(value) for value in controls):
+                    problems.append(
+                        "suite %s metric %s planted-failure controls are missing" % (suite, metric)
+                    )
+                    continue
+                lower = planted.get("candidate_ci95_lower_pct")
+                if not _is_finite(lower):
+                    problems.append(
+                        "suite %s metric %s planted-failure lower bound is missing"
+                        % (suite, metric)
+                    )
+                    continue
+                if interval is not None and _is_finite(interval.get("lower_pct")):
+                    if abs(float(lower)
+                           - float(interval["lower_pct"])) > CI_COMPARE_TOLERANCE_PCT:
                         problems.append(
-                            "suite %s metric %s planted-failure controls are missing" % (suite, metric)
+                            "suite %s metric %s planted-failure lower bound disagrees "
+                            "with the Wilson interval" % (suite, metric)
                         )
-                    elif interval is not None and _is_finite(interval.get("lower_pct")):
-                        if abs(float(planted["candidate_ci95_lower_pct"])
-                               - float(interval["lower_pct"])) > CI_COMPARE_TOLERANCE_PCT:
-                            problems.append(
-                                "suite %s metric %s planted-failure lower bound disagrees "
-                                "with the Wilson interval" % (suite, metric)
-                            )
-                    expected = float(planted["candidate_ci95_lower_pct"]) > max(
+                if isinstance(gate, bool):
+                    expected = float(lower) > max(
                         float(controls[0]), float(controls[1])
                     )
-                    if bool(planted["gate_passed"]) != expected:
+                    if gate != expected:
                         problems.append(
                             "suite %s metric %s planted-failure verdict disagrees with controls"
                             % (suite, metric)
