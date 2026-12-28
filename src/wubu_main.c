@@ -7,6 +7,7 @@
 #include "wubu_rlvr.h"
 #include "wubu_hyper_rl.h"
 #include "wubu_live_rl.h"
+#include "wubu_continual_train.h"
 #include "wubu_flex_infer.h"
 #include "wubu_bitball.h"
 #include "wubu_ball_moe.h"
@@ -2745,6 +2746,8 @@ static void print_usage(const char *prog)
            "             [--rl-max-bn2 F] [--rl-max-kl F] [--rl-max-drop-pp F] [--rl-eval-every N]\n"
            "             [--rl-operand-max M] [--rl-max-digits D] [--rl-domain-mask K]\n"
            "             [--rl-seed S] [--rl-holdout-seed S] [--rl-report <out.json>]\n", prog);
+    printf("  Continual: %s [--load <ckpt.wubu>] --continual-train [--continual-steps N]\n"
+           "             [--continual-report <out.json>]  (interaction-time shadow train + scale gate)\n", prog);
     printf("  KVFS:   %s --kv-fs-dir <dir> [--kv-fs-tokens N] [--kv-fs-needles N] [--kv-fs-topk K]\n"
            "             [--kvfs-page-tokens N] [--kvfs-ram-pages N]\n", prog);
     printf("  Fastpath: %s --eval <ckpt.wubu> --val <text> --fastpath|--no-fastpath\n"
@@ -4727,6 +4730,9 @@ int main(int argc, char **argv)
     double   rl_max_kl       = -1.0;
     double   rl_max_drop     = -1.0;
     const char *rl_report    = NULL;
+    bool         continual_train   = false;
+    uint32_t     continual_steps   = 0u;
+    const char  *continual_report  = NULL;
     const char *kv_fs_dir    = NULL;
     uint32_t kv_fs_tokens    = 4096u;
     uint32_t kv_fs_needles   = 3u;
@@ -5852,6 +5858,12 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--rl-max-kl") == 0 && i + 1 < argc)     rl_max_kl       = atof(argv[++i]);
         else if (strcmp(argv[i], "--rl-max-drop-pp") == 0 && i + 1 < argc) rl_max_drop    = atof(argv[++i]);
         else if (strcmp(argv[i], "--rl-report") == 0 && i + 1 < argc)     rl_report       = argv[++i];
+        else if (strcmp(argv[i], "--continual-train") == 0)              continual_train = true;
+        else if (strcmp(argv[i], "--continual-steps") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v > 0) continual_steps = (uint32_t)v;
+        }
+        else if (strcmp(argv[i], "--continual-report") == 0 && i + 1 < argc) continual_report = argv[++i];
         else if (strcmp(argv[i], "--kv-fs-dir") == 0 && i + 1 < argc)    kv_fs_dir    = argv[++i];
         else if (strcmp(argv[i], "--kv-fs-tokens") == 0 && i + 1 < argc) {
             int v = atoi(argv[++i]);
@@ -7615,6 +7627,91 @@ int main(int argc, char **argv)
         wubu_free(&hm);
         return hrc;
     }
+    if (continual_train) {
+        WuBuModel cm;
+        memset(&cm, 0, sizeof(cm));
+        if (load_path) {
+            if (load_model_with_attn(&cm, load_path, &ao) != 0) {
+                fprintf(stderr, "ERROR: cannot load checkpoint %s for --continual-train\n", load_path);
+                return 1;
+            }
+        } else {
+            WuBuConfig mcfg = wubu_preset(scale);
+            if (euclid_mode) mcfg.euclidean_mode = 1u;
+            if (wubu_init(&cm, &mcfg, seed) != 0) {
+                fprintf(stderr, "ERROR: model init failed for --continual-train\n");
+                return 1;
+            }
+        }
+        WuBuContinualCfg ccfg;
+        wubu_continual_train_default_cfg(&ccfg);
+        if (continual_steps > 0u) ccfg.adapt_steps = continual_steps;
+        WuBuContinualSession sess;
+        wubu_continual_session_init(&sess);
+        static const char *const k_payload =
+            "interaction: teach the sequence alpha beta gamma delta alpha beta gamma delta";
+        static const char *const k_response =
+            "alpha beta gamma delta alpha beta gamma delta alpha beta gamma delta";
+        static const uint8_t k_canary[] =
+            "held-out canary: alpha beta gamma delta alpha beta gamma delta\n"
+            "held-out canary: gamma delta alpha beta delta gamma beta alpha\n"
+            "held-out canary: alpha gamma beta delta beta delta alpha gamma\n"
+            "held-out canary: delta beta gamma alpha gamma alpha delta beta\n"
+            "held-out canary: alpha beta gamma delta alpha beta gamma delta\n"
+            "held-out canary: beta gamma delta alpha delta alpha gamma beta\n"
+            "held-out canary: gamma beta alpha delta alpha delta beta gamma\n"
+            "held-out canary: delta alpha beta gamma gamma beta alpha delta\n";
+        WuBuContinualInteraction inter;
+        memset(&inter, 0, sizeof(inter));
+        inter.payload = k_payload;
+        inter.payload_len = strlen(k_payload);
+        inter.response = k_response;
+        inter.response_len = strlen(k_response);
+        inter.reward = 1.0;
+        inter.reward_verified = true;
+        inter.interaction_id = 1u;
+        WuBuContinualResult res;
+        memset(&res, 0, sizeof(res));
+        int crc = wubu_continual_interact(&cm, &ccfg, &inter,
+                                          k_canary, sizeof(k_canary) - 1u,
+                                          &sess, &res);
+        if (crc != WUBU_CONTINUAL_TRAIN_OK) {
+            fprintf(stderr, "ERROR: continual training failed (rc=%d)\n", crc);
+            wubu_free(&cm);
+            return 1;
+        }
+        printf("[WuBu continual-train] admitted=%d committed=%d rolled_back=%d "
+               "target=%.6f->%.6f canary=%.6f->%.6f kl=%.6f max_bn2=%.6f "
+               "params=%zu->%zu grow=%d shrink=%d scale_committed=%d hash=%llu->%llu | %s\n",
+               res.admitted ? 1 : 0, res.committed ? 1 : 0,
+               res.rolled_back ? 1 : 0,
+               res.target_bpc_before, res.target_bpc_after,
+               res.canary_bpc_before, res.canary_bpc_after,
+               res.kl_anchor, res.max_bn2_after,
+               res.params_before, res.params_after,
+               res.scale_grow ? 1 : 0, res.scale_shrink ? 1 : 0,
+               res.scale_committed ? 1 : 0,
+               (unsigned long long)res.state_hash_before,
+               (unsigned long long)res.state_hash_after, res.reason);
+        if (continual_report) {
+            if (wubu_continual_write_report(continual_report, &sess, &res) == 0)
+                printf("  wrote continual report: %s\n", continual_report);
+            else
+                fprintf(stderr, "ERROR: cannot write continual report %s\n",
+                        continual_report);
+        }
+        if (save_explicit && res.committed) {
+            if (wubu_save(&cm, save_path, save_opt) != 0) {
+                fprintf(stderr, "ERROR: cannot save checkpoint %s\n", save_path);
+                wubu_free(&cm);
+                return 1;
+            }
+            printf("  saved checkpoint: %s\n", save_path);
+        }
+        wubu_free(&cm);
+        return 0;
+    }
+
     if (rl_train || rl_eval_only) {
         WuBuModel m;
         memset(&m, 0, sizeof(m));

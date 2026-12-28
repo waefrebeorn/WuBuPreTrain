@@ -111,6 +111,7 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_rlvr.c \
         src/wubu_rl_curriculum.c \
         src/wubu_live_rl.c \
+        src/wubu_continual_train.c \
         src/wubu_hyper_rl.c \
         src/wubu_nemo_gym.c \
         src/wubu_aether_sync.c \
@@ -212,7 +213,7 @@ TEST_EXTRA_SRCS := src/wubu_ball_moe.c \
                    src/wubu_nemo_guard_eval.c
 
 TEST_SUITES := aether_sync anti_larp ball_moe ball_ssm ball_ttc bitball byte_patch curriculum dory_mother_seed \
-               fastgemm flex_infer flex_train frontier_gauntlet_redteam hive_mesh hyper_rl kernels kv_recall kvfs_pager live_rl \
+               fastgemm flex_infer flex_train frontier_gauntlet_redteam hive_mesh hyper_rl kernels kv_recall kvfs_pager live_rl continual_train \
                math_plato_distill mla_canvas mother_seed_live mtp_spec nemo_data nemo_guard_eval nemo_gym nemo_opt \
                nemo_speech omni_bridge omni_reason omni_systems omni_unify omni_world physics_scale \
                physics_bidir_live plato_absorb riemann_opt rlvr_kvfs_tool standards_gate wizard_distill \
@@ -261,7 +262,7 @@ SERIAL_BATCH   := $(filter $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(T
         tsan eval-regress sniff eval-wubuos eval-wizard-train eval-wizard-distill eval-wizard-blend wubu_fast_san \
         demo bench data corpus clean showcase showcase-quick check-headers gate gate-config gate-report \
         gate-manifest gate-replay gate-oracle gate-fuzz gate-artifacts artifact-budget bench-scale scaling-gate \
-        eval-full-devils-advocate make-parallel-runner eval-live-standards eval-kernel-scaling eval-hyper-rl eval-live-rl eval-kv-recall \
+        eval-full-devils-advocate make-parallel-runner eval-live-standards eval-kernel-scaling eval-hyper-rl eval-live-rl eval-continual-train eval-kv-recall \
         eval-longctx-live eval-fastgemm eval-fastpath eval-wubuos-agent eval-aether-sync eval-wubuos-tool-rl \
         eval-wubuos-step-perm eval-wubuos-resume eval-teacher-pool eval-anti-larp eval-dory-live eval-wubuos-shell \
         eval-poincare-redteam eval-gpu-kernel-parity \
@@ -454,6 +455,13 @@ eval-rl-curriculum: test_rl_curriculum
 # Lane 7 red-team: Dory ripper offline self-test must not leave artifacts behind.
 eval-dory-ripper: wubu_fast
 	python3 tests/test_wubu_dory_ripper.py
+
+# Gate AU: interaction-time continual training (fail-closed admission, exact
+# rollback, multi-seed held-out wins, guarded grow/shrink).
+eval-continual-train: test_continual_train
+	@mkdir -p $(WUBU_GATE_DIR)
+	python3 scripts/wubu_continual_train_gate.py --binary ./test_continual_train \
+	  --json-out $(WUBU_GATE_DIR)/continual_train_gate.json
 
 # Gate AB: hardware-aware fused BitBall GEMM + Flash-Hyperbolic attention.
 # Thresholds live in the gate script and in the regression runner's gate_ab_*
