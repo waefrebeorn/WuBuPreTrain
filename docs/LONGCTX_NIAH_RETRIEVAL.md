@@ -1,0 +1,165 @@
+# Long-Context NIAH Retrieval: Paged-KV Retention + Hyperbolic YaRN/NTK Scaling
+
+This lane audits the paged-KV / attention / positional-encoding retrieval path
+for 1M-context needle-in-a-haystack (NIAH) and implements real C11 fixes in
+`wubu_kv_recall` and the `wubu_fast --eval-logprobs` long-context path.
+
+Everything below is config/CLI driven. No version suffix, manifold constant or
+hyperparameter is baked into a symbol, file or format.
+
+## 1. Audit findings (bugs fixed)
+
+| # | Location | Finding | Fix |
+| --- | --- | --- | --- |
+| 1 | `src/wubu_main.c` (`--eval-logprobs`) | The branch loaded the checkpoint with `wubu_load` and silently ignored `--rope-base`, `--rope-scale`, `--rope-yarn-scale`, `--rope-yarn-orig-ctx`, `--ctx-len`, `--max-ctx` and `--attn-window`. The live NIAH measurement therefore could never exercise hyperbolic YaRN/NTK scaling. | The branch now uses `load_model_with_attn(&m, ..., &ao)` and applies the pretrain/rope/context overrides before `run_eval_logprobs_stdin`. Verified: the same prompt changes log-probability when the YaRN flags are supplied. |
+| 2 | `scripts/wubu_longctx_1m_live.py` | The runner never passed any positional-scaling or context override to `wubu_fast`, and needle depths were fixed to `(i+1)/(n+1)` (no explicit 10 % / 50 % / 90 % placement). | Added `--needle-depths`, `--ctx-len`, `--max-ctx`, `--attn-window`, `--rope-base`, `--rope-scale`, `--rope-yarn-scale`, `--rope-yarn-orig-ctx`. They are forwarded to `--eval-logprobs` and recorded under `config.model_overrides`. |
+| 3 | `src/wubu_kv_recall.c` (`wubu_kv_recall_read_page`) | Read bytes were computed as `tokens * d * 2 * sizeof(float)` (FP32) for every quant mode, over-counting INT4/INT8/FP16 pages by 2–8x and making bytes/token metrics wrong. | Byte accounting now reads the exact per-page header (`data_bytes` minus the landmark) through `wubu_kvfs_pager_page_info`. Tests assert equality with the analytic quantization size for INT4/INT8/FP16. |
+| 4 | `src/wubu_kv_recall.c` (attention) | Attention had no positional term at all; at 1M context identical K directions at different depths were indistinguishable. | Added hyperbolic YaRN/NTK-aware rotary frequencies and Poincare geodesic phase (`wubu_kv_recall_rope_frequency`, `wubu_kv_recall_hyperbolic_phase`, `wubu_kv_recall_position_score`) plus a configurable `pos_phase_weight` logit bias. |
+| 5 | `src/wubu_kv_recall.c` (retrieval) | Top-k landmark retrieval alone can miss a high-surprise needle page at depth; the RAM slot cache has no salience preference. | Added salience-preserving retention: high-surprise evicted pages (`salient_pages`) are pinned into the retrieval candidate set, and a per-page `salient_tokens` budget keeps the highest-surprise tokens (plus recency) while reporting exact retained KB/token. |
+| 6 | Tiny checkpoint NIAH structure | `--scale tiny` trains with `ctx_len = 64` and `attn_window = 64`; the live runner probes 2 KiB / 8 KiB haystacks. Without a context override the model can only attend to the last 64 bytes, so distant needles are structurally unreachable. | The runner now exposes the override; the honest result below is still reported as `CONFIRMED_WEAKNESS`. |
+
+## 2. Implementation
+
+### Hyperbolic YaRN / NTK-aware positional scaling
+
+`include/wubu_kv_recall.h` adds config fields `rope_base`, `ntk_scale`,
+`yarn_scale`, `yarn_extrapolation`, `yarn_beta_fast`, `yarn_beta_slow`,
+`yarn_orig_ctx` and `pos_phase_weight` (all validated by
+`wubu_kv_recall_validate_config`).
+
+* The NTK-aware base frequency multiplies each rotary pair by
+  `ntk_scale ** (-2*pair/(dim-2))`.
+* The YaRN ramp uses the caller-supplied fast/slow beta edges: long wavelengths
+  (small `orig_ctx / wavelength`) are interpolated by `yarn_scale`, short
+  wavelengths are extrapolated.
+* Positions are mapped monotonically into the Poincare ball; the radial
+  geodesic coordinate is `atanh(max_bn2 * pos/(pos+orig_ctx)) / sqrt(curvature)`,
+  so the phase stays bounded at 1M context instead of aliasing.
+
+### Salience-preserving paged-KV retention
+
+* `wubu_kv_recall_token_salience` measures per-token surprise as the L2
+  deviation of K from the page centroid plus the V norm.
+* `wubu_kv_recall_retain_tokens` selects the top-`budget` highest-surprise
+  tokens plus `recent` trailing tokens, preserves ascending positional order,
+  and bounds retained bytes.
+* `salient_pages` pins the top-`salient_pages` evicted pages (peak surprise,
+  normalised by the global peak and filtered by `salience_floor`) into the
+  retrieval candidate set. `salient_tokens` bounds the per-page token budget
+  (0 = keep every token).
+
+### CLI wiring
+
+`wubu_fast --kv-recall-bench` accepts
+`--kv-recall-salient-pages`, `--kv-recall-salient-tokens`,
+`--kv-recall-salience-floor`, `--kv-recall-rope-base`,
+`--kv-recall-ntk-scale`, `--kv-recall-yarn-scale`,
+`--kv-recall-yarn-orig-ctx` and `--kv-recall-pos-phase-weight`.
+
+## 3. Tests
+
+`tests/test_kv_recall.c` adds:
+
+* `[Test 2b]` hyperbolic YaRN/NTK scaling: frequency monotonicity, NTK stretch,
+  YaRN interpolation, bounded 1M phase, curvature compression, config rejection.
+* `[Test 2c]` salience retention and exact KV bytes/token: needle selection,
+  sorted order, and exact byte equality with the quantized page header for
+  INT4 / INT8 / FP16.
+* `[Test 2d]` multi-depth needle placement at **10 %, 50 %, 90 %** context with
+  **distractor needles**: target pages retrieved, salient span retained, and
+  attention lands in the target span (never the distractor).
+
+`./test_kv_recall` passes `149` checks and `./test_kv_recall_san` is clean under
+ASan + UBSan + LSan.
+
+## 4. Exact measured metrics
+
+### Gate AG (`./test_kv_recall`, default config: 1 MiB probe, 9 needles)
+
+| Metric | Measured |
+| --- | --- |
+| `evicted_paged_recall` | `1.000` |
+| `resident_recall` | `1.000` |
+| `depth_gap_pp` | `0.00` |
+| `disk_reads` | `22` |
+| `page_read_bytes` / `full_kv_bytes` | `315392` / `1048576` |
+| `kv_bytes_ratio` | `0.30078125` |
+| `paged_kv_bytes_per_token` | `38.5` |
+| `salient_pages_retained` | `1` |
+| `salient_tokens_retained` / `tokens_read` | `5376` / `5376` |
+| `heldout_bpc_resident` -> `heldout_bpc_paged` | `1.09316` -> `1.09679` (`+0.00363`) |
+| `max_bn2` / `nan_inf` | `0.02886` / `0` |
+| fixtures | corrupt/truncated rejected, head split OK, cheat rejected, finite |
+
+Retention ablation (`./wubu_fast --kv-recall-bench --kv-recall-salient-tokens 32`
+with `--kv-recall-pos-phase-weight 0.05 --kv-recall-yarn-scale 4
+--kv-recall-yarn-orig-ctx 256 --kv-recall-ntk-scale 2`):
+
+| Metric | Default | Salience token budget 32 |
+| --- | --- | --- |
+| `evicted_paged_recall` | `1.000` | `1.000` |
+| `paged_kv_bytes_per_token` | `38.5` | `38.5` (pages read) |
+| `retained_kv_bytes_per_token` | `38.5` | **`9.625`** (4x less) |
+| `salient_tokens_retained` | `5376` | `1344` |
+| `positional_scale` | `1` | `4` |
+
+### Live checkpoint NIAH (`scripts/wubu_longctx_1m_live.py`)
+
+Checkpoint: `/tmp/lc_ckpt.wubu` (20-step `--scale tiny` fixture, sha256
+prefix `1a7c845b21482bc7`), CPU only.
+
+Default multi-needle NIAH / RULER:
+
+| Context bytes | Needles | Correct / queries | Accuracy | Chance | p (one-sided) | Status |
+| --- | --- | --- | --- | --- | --- | --- |
+| 2,146 | 2 | 1 / 2 | 50.0% | 25.0% | 0.4375 | CONFIRMED_WEAKNESS |
+| 8,290 | 2 | 1 / 2 | 50.0% | 25.0% | 0.4375 | CONFIRMED_WEAKNESS |
+| **aggregate** | 4 | 2 / 4 | **50.0%** | 25.0% | **0.2617** | **CONFIRMED_WEAKNESS** |
+
+Explicit 10 % / 50 % / 90 % depths (`--needles 3 --needle-depths 0.1,0.5,0.9`):
+
+| Metric | Measured |
+| --- | --- |
+| aggregate | `2 / 6` (`33.33%`), `p = 0.46606445` |
+| status | `CONFIRMED_WEAKNESS` |
+
+With the YaRN/context override on the 2,048-byte probe
+(`--ctx-len 2048 --max-ctx 2048 --rope-yarn-scale 32 --rope-yarn-orig-ctx 64`):
+
+| Metric | Measured |
+| --- | --- |
+| accuracy | `1 / 3` (`33.33%`), `p = 0.578125` |
+| mean margin | `+0.228499` |
+| elapsed | `50.70 s` |
+| status | `CONFIRMED_WEAKNESS` |
+
+KV bytes/token vs. recall curve (1,048,576-token window, 16 needles):
+
+| Quant | Page tokens | Bytes/token | top-1 recall | top-k recall | Payload verified |
+| --- | --- | --- | --- | --- | --- |
+| int4 | 256 | 8.46875 | 1.0 | 1.0 | true |
+| int8 | 256 | 8.50000 | 1.0 | 1.0 | true |
+| fp16 | 256 | 16.53125 | 1.0 | 1.0 | true |
+
+Live Gate AG inside the runner (1 MiB probe):
+
+| Metric | Measured |
+| --- | --- |
+| `evicted_paged_recall` / `resident_recall` | `1.000` / `1.000` |
+| `depth_gap_pp` | `0.00` |
+| `disk_reads` / `kv_bytes_ratio` | `3` / `0.3203125` |
+| `page_read_bytes` | `335872` |
+| `paged_kv_bytes_per_token` | `41.0` |
+| `heldout_bpc_delta` | `-0.00161131` |
+| `max_bn2` | `0.03760` |
+| `salient_pages_retained` | `1` |
+
+### Caveats (honest)
+
+The live checkpoint is a 20-step tiny fixture trained with `ctx_len = 64`,
+not a trained long-context model. Its NIAH accuracy of `50%` (`p = 0.2617`)
+remains `CONFIRMED_WEAKNESS`; the 10/50/90 probe (`33.3%`, `p = 0.466`) and the
+YaRN override probe (`33.3%`, `p = 0.578`) do not clear chance either. The
+paged-KV recall and KV bytes/token numbers come from deterministic synthetic
+fixtures and validate the mechanism, not trained-checkpoint long-context
+quality.

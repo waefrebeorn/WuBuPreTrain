@@ -2761,7 +2761,10 @@ static void print_usage(const char *prog)
     printf("  LongCtx:%s --kv-recall-bench [--kvfs-dir <dir>] [--kv-recall-quant int4|int8|fp16]\n"
            "             [--kv-recall-probe-bytes N] [--kv-recall-needles N] [--kv-recall-depth-buckets N]\n"
            "             [--kv-recall-page-tokens N] [--kv-recall-window-tokens N] [--kv-recall-topk-pages N]\n"
-           "             [--kv-recall-heads N] [--kv-recall-retrieval-heads N]\n", prog);
+           "             [--kv-recall-heads N] [--kv-recall-retrieval-heads N]\n"
+           "             [--kv-recall-salient-pages N] [--kv-recall-salient-tokens N] [--kv-recall-salience-floor F]\n"
+           "             [--kv-recall-rope-base F] [--kv-recall-ntk-scale F] [--kv-recall-yarn-scale F]\n"
+           "             [--kv-recall-yarn-orig-ctx N] [--kv-recall-pos-phase-weight F]\n", prog);
     printf("  Pager:  %s --kvfs-bench [--kvfs-bench-tokens N] [--kvfs-page-tokens N] [--kvfs-ram-pages N]\n"
            "             [--kvfs-pager-quant int4|int8|fp16] [--kvfs-bench-needles N] [--kvfs-bench-topk K]\n"
            "             %s --kvfs-ckpt-pager <ckpt.wubu> [--kvfs-page-tokens N]\n", prog, prog);
@@ -2837,7 +2840,16 @@ static void wubu_emit_kv_recall_json(FILE *f, const WuBuKvRecallCfg *cfg,
     fprintf(f, "    \"disk_reads\": %llu,\n", (unsigned long long)rep->disk_reads);
     fprintf(f, "    \"page_read_bytes\": %llu,\n", (unsigned long long)rep->page_read_bytes);
     fprintf(f, "    \"full_kv_bytes\": %llu,\n", (unsigned long long)rep->full_kv_bytes);
+    fprintf(f, "    \"retained_kv_bytes\": %llu,\n", (unsigned long long)rep->retained_kv_bytes);
     fprintf(f, "    \"kv_bytes_ratio\": %.10g,\n", rep->kv_bytes_ratio);
+    fprintf(f, "    \"paged_kv_bytes_per_token\": %.10g,\n",
+            rep->paged_kv_bytes_per_token);
+    fprintf(f, "    \"retained_kv_bytes_per_token\": %.10g,\n",
+            rep->retained_kv_bytes_per_token);
+    fprintf(f, "    \"positional_scale\": %.10g,\n", rep->positional_scale);
+    fprintf(f, "    \"salient_pages_retained\": %u,\n", rep->salient_pages_retained);
+    fprintf(f, "    \"salient_tokens_retained\": %u,\n", rep->salient_tokens_retained);
+    fprintf(f, "    \"tokens_read\": %u,\n", rep->tokens_read);
     fprintf(f, "    \"needles\": %u,\n", rep->needles);
     fprintf(f, "    \"depth_buckets\": %u,\n", rep->depth_buckets);
     fprintf(f, "    \"retrieval_heads\": %u,\n", rep->retrieval_heads);
@@ -3485,8 +3497,12 @@ static void wubu_cli_kv_recall_write_json(const char *path,
                "\"best_bucket_recall\": %.6f, \"worst_bucket_recall\": %.6f, "
                "\"depth_gap_pp\": %.6f, \"gate_open_fraction\": %.6f, "
                "\"disk_reads\": %llu, \"page_read_bytes\": %llu, \"full_kv_bytes\": %llu, "
+               "\"retained_kv_bytes\": %llu, "
                "\"kv_bytes_ratio\": %.6f, \"full_bytes_per_token\": %.6f, "
                "\"paged_bytes_per_token\": %.6f, \"model_kv_bytes_per_token\": %.6f, "
+               "\"retained_kv_bytes_per_token\": %.6f, \"positional_scale\": %.6f, "
+               "\"salient_pages_retained\": %u, \"salient_tokens_retained\": %u, "
+               "\"tokens_read\": %u, "
                "\"heldout_bpc_resident\": %.6f, \"heldout_bpc_paged\": %.6f, "
                "\"heldout_bpc_delta\": %.6f, \"max_bn2\": %.6f, \"nan_inf\": %llu, "
                "\"head_split_ok\": %s, \"head_split_planted_rejected\": %s, "
@@ -3501,7 +3517,11 @@ static void wubu_cli_kv_recall_write_json(const char *path,
             (unsigned long long)r->disk_reads,
             (unsigned long long)r->page_read_bytes,
             (unsigned long long)r->full_kv_bytes,
+            (unsigned long long)r->retained_kv_bytes,
             r->kv_bytes_ratio, full_bpt, paged_bpt, model_bpt,
+            r->retained_kv_bytes_per_token, r->positional_scale,
+            r->salient_pages_retained, r->salient_tokens_retained,
+            r->tokens_read,
             r->heldout_bpc_resident, r->heldout_bpc_paged,
             r->heldout_bpc_delta, r->max_bn2,
             (unsigned long long)r->nan_inf,
@@ -4525,6 +4545,14 @@ int main(int argc, char **argv)
     uint32_t kv_recall_n_heads        = 4u;
     uint32_t kv_recall_retrieval_heads = 3u;
     uint32_t kv_recall_quant          = WUBU_KVFS_PAGER_QUANT_FP16;
+    int      kv_recall_salient_pages  = -1;
+    int      kv_recall_salient_tokens = -1;
+    int      kv_recall_yarn_orig_ctx  = -1;
+    double   kv_recall_salience_floor = 0.0;
+    double   kv_recall_rope_base      = 0.0;
+    double   kv_recall_ntk_scale      = 0.0;
+    double   kv_recall_yarn_scale     = 0.0;
+    double   kv_recall_pos_phase_weight = 0.0;
     bool     kvfs_pager_bench         = false;
     uint32_t kvfs_bench_tokens        = 4096u;
     uint32_t kvfs_bench_needles       = 4u;
@@ -5576,6 +5604,33 @@ int main(int argc, char **argv)
         }
         else if (strcmp(argv[i], "--kv-recall-quant") == 0 && i + 1 < argc) {
             kv_recall_quant = wubu_parse_pager_quant(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--kv-recall-salient-pages") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v >= 0) kv_recall_salient_pages = v;
+        }
+        else if (strcmp(argv[i], "--kv-recall-salient-tokens") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v >= 0) kv_recall_salient_tokens = v;
+        }
+        else if (strcmp(argv[i], "--kv-recall-salience-floor") == 0 && i + 1 < argc) {
+            kv_recall_salience_floor = atof(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--kv-recall-rope-base") == 0 && i + 1 < argc) {
+            kv_recall_rope_base = atof(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--kv-recall-ntk-scale") == 0 && i + 1 < argc) {
+            kv_recall_ntk_scale = atof(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--kv-recall-yarn-scale") == 0 && i + 1 < argc) {
+            kv_recall_yarn_scale = atof(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--kv-recall-yarn-orig-ctx") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v >= 0) kv_recall_yarn_orig_ctx = v;
+        }
+        else if (strcmp(argv[i], "--kv-recall-pos-phase-weight") == 0 && i + 1 < argc) {
+            kv_recall_pos_phase_weight = atof(argv[++i]);
         }
         else if (strcmp(argv[i], "--kvfs-bench") == 0) {
             kvfs_pager_bench = true;
@@ -7488,6 +7543,22 @@ int main(int argc, char **argv)
         rcfg.topk_pages       = kv_recall_topk_pages;
         rcfg.n_heads          = kv_recall_n_heads;
         rcfg.retrieval_heads  = kv_recall_retrieval_heads;
+        if (kv_recall_salient_pages >= 0)
+            rcfg.salient_pages = (uint32_t)kv_recall_salient_pages;
+        if (kv_recall_salient_tokens >= 0)
+            rcfg.salient_tokens = (uint32_t)kv_recall_salient_tokens;
+        if (kv_recall_salience_floor > 0.0)
+            rcfg.salience_floor = kv_recall_salience_floor;
+        if (kv_recall_rope_base > 0.0)
+            rcfg.rope_base = kv_recall_rope_base;
+        if (kv_recall_ntk_scale > 0.0)
+            rcfg.ntk_scale = kv_recall_ntk_scale;
+        if (kv_recall_yarn_scale > 0.0)
+            rcfg.yarn_scale = kv_recall_yarn_scale;
+        if (kv_recall_yarn_orig_ctx >= 0)
+            rcfg.yarn_orig_ctx = (uint32_t)kv_recall_yarn_orig_ctx;
+        if (kv_recall_pos_phase_weight > 0.0)
+            rcfg.pos_phase_weight = kv_recall_pos_phase_weight;
         rcfg.seed             = (uint64_t)seed;
         return wubu_run_kv_recall_bench(&rcfg);
     }
@@ -7738,10 +7809,21 @@ int main(int argc, char **argv)
 
     if (eval_lp_path) {
         WuBuModel m;
-        if (wubu_load(&m, eval_lp_path) != 0) {
+        if (load_model_with_attn(&m, eval_lp_path, &ao) != 0) {
             fprintf(stderr, "ERROR: cannot load checkpoint %s\n", eval_lp_path);
             return 1;
         }
+        apply_pretrain_overrides(&m.cfg, &pretrain_ov);
+        if (ctx_len_cli > 0) {
+            uint32_t old_ctx = m.cfg.ctx_len;
+            m.cfg.ctx_len = (uint32_t)ctx_len_cli;
+            if (m.cfg.attn_window == 0u || m.cfg.attn_window == old_ctx) {
+                m.cfg.attn_window = m.cfg.ctx_len;
+            }
+        }
+        if (has_yarn_scale) m.cfg.rope_yarn_scale = (float)rope_yarn_scale;
+        if (has_yarn_orig_ctx) m.cfg.rope_yarn_orig_ctx = rope_yarn_orig_ctx;
+        if (max_ctx_cli > 0u) m.cfg.max_ctx = max_ctx_cli;
         if (loops > 0) m.cfg.n_loops = (uint32_t)loops;
         if (has_loop_alpha) m.cfg.loop_alpha = (float)loop_alpha;
         if (has_contrastive) m.cfg.contrastive_gamma = (float)contrastive_gamma;

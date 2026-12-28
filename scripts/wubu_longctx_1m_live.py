@@ -210,19 +210,29 @@ def _random_filler(rng: random.Random, n_bytes: int) -> str:
     return "".join(pieces)[:n_bytes]
 
 
-def build_niah_ruler(context_bytes: int, n_needles: int, seed: int) -> dict:
-    """Build a multi-needle NIAH / RULER-style byte context and its queries."""
+def build_niah_ruler(context_bytes: int, n_needles: int, seed: int,
+                     depths: list[float] | None = None) -> dict:
+    """Build a multi-needle NIAH / RULER-style byte context and its queries.
+
+    ``depths`` optionally overrides the evenly spaced needle depths so callers
+    can probe explicit 10 % / 50 % / 90 % placement.
+    """
     if context_bytes < 256:
         raise ValueError("context_bytes must be >= 256")
     if n_needles < 1:
         raise ValueError("n_needles must be >= 1")
+    if depths is not None and len(depths) != n_needles:
+        raise ValueError("depths must have exactly n_needles entries")
     rng = random.Random(seed ^ 0x4E4941485F52554C)
     base = _random_filler(rng, context_bytes)
     needles = []
     for index in range(n_needles):
         key = "key_%06d" % rng.randint(0, 999999)
         value = "val_%06d" % rng.randint(0, 999999)
-        depth = (index + 1.0) / (n_needles + 1.0)
+        if depths is not None:
+            depth = max(0.0, min(1.0, float(depths[index])))
+        else:
+            depth = (index + 1.0) / (n_needles + 1.0)
         pos = int(len(base) * depth)
         needles.append({"index": index, "key": key, "value": value,
                         "depth": depth, "pos": pos})
@@ -278,7 +288,8 @@ def _parse_logprob_records(stdout: str, expected: int) -> list[dict]:
 
 
 def score_choices(bin_path: Path, checkpoint: Path, groups: list[dict],
-                  timeout: float) -> tuple[list[dict], float]:
+                  timeout: float,
+                  extra_args: list[str] | None = None) -> tuple[list[dict], float]:
     requests = []
     owners = []
     for group_index, group in enumerate(groups):
@@ -290,10 +301,10 @@ def score_choices(bin_path: Path, checkpoint: Path, groups: list[dict],
         json.dumps(request, ensure_ascii=False, allow_nan=False) + "\n"
         for request in requests
     )
-    completed, elapsed = _run(
-        [bin_path, "--eval-logprobs", checkpoint, "--stdin-jsonl"],
-        stdin_text=payload, timeout=timeout,
-    )
+    cmd = [bin_path, "--eval-logprobs", checkpoint, "--stdin-jsonl"]
+    if extra_args:
+        cmd.extend(extra_args)
+    completed, elapsed = _run(cmd, stdin_text=payload, timeout=timeout)
     if completed.returncode != 0:
         raise RuntimeError(
             "wubu_fast --eval-logprobs failed (rc=%d): %s"
@@ -315,15 +326,19 @@ def score_choices(bin_path: Path, checkpoint: Path, groups: list[dict],
 
 def run_checkpoint_niah_ruler(bin_path: Path, checkpoint: Path,
                               context_bytes: list[int], n_needles: int,
-                              seed: int, timeout: float) -> dict:
+                              seed: int, timeout: float,
+                              depths: list[float] | None = None,
+                              extra_args: list[str] | None = None) -> dict:
     per_context = []
     total_correct = 0
     total_queries = 0
     elapsed_total = 0.0
     for index, context_size in enumerate(context_bytes):
-        built = build_niah_ruler(context_size, n_needles, seed + index * 7919)
+        built = build_niah_ruler(context_size, n_needles,
+                                 seed + index * 7919, depths=depths)
         results, elapsed = score_choices(
-            bin_path, checkpoint, built["queries"], timeout=timeout)
+            bin_path, checkpoint, built["queries"], timeout=timeout,
+            extra_args=extra_args)
         elapsed_total += elapsed
         correct = sum(1 for item, result in zip(built["queries"], results)
                       if result["chosen"] == item["gold"])
@@ -624,6 +639,26 @@ def run_sniff_live(repo: Path, bin_path: Path, checkpoint: Path,
 # Report assembly
 # ---------------------------------------------------------------------------
 
+def _model_override_args(args) -> list[str]:
+    """Translate long-context positional-scaling options into wubu_fast flags."""
+    extra = []
+    if getattr(args, "rope_base", 0.0) > 0.0:
+        extra.extend(["--rope-base", repr(float(args.rope_base))])
+    if getattr(args, "rope_scale", 0.0) > 0.0:
+        extra.extend(["--rope-scale", repr(float(args.rope_scale))])
+    if getattr(args, "rope_yarn_scale", 0.0) > 0.0:
+        extra.extend(["--rope-yarn-scale", repr(float(args.rope_yarn_scale))])
+    if getattr(args, "rope_yarn_orig_ctx", 0) > 0:
+        extra.extend(["--rope-yarn-orig-ctx", str(int(args.rope_yarn_orig_ctx))])
+    if getattr(args, "ctx_len", 0) > 0:
+        extra.extend(["--ctx-len", str(int(args.ctx_len))])
+    if getattr(args, "max_ctx", 0) > 0:
+        extra.extend(["--max-ctx", str(int(args.max_ctx))])
+    if getattr(args, "attn_window", 0) > 0:
+        extra.extend(["--attn-window", str(int(args.attn_window))])
+    return extra
+
+
 def build_report(args) -> dict:
     repo = Path(args.repo).resolve()
     bin_path = Path(args.bin)
@@ -638,6 +673,7 @@ def build_report(args) -> dict:
     )
     cleanup_dir = checkpoint_info.get("cleanup_dir") if checkpoint_info else None
     checkpoint_path = Path(checkpoint_info["path"]) if checkpoint_info else None
+    model_overrides = _model_override_args(args)
     try:
         report = {
             "schema": SCHEMA,
@@ -650,6 +686,8 @@ def build_report(args) -> dict:
                 "seed": args.seed,
                 "context_bytes": args.context_bytes,
                 "niah_needles": args.needles,
+                "niah_depths": args.needle_depths,
+                "model_overrides": model_overrides,
                 "curve_haystack_tokens": args.curve_haystack_tokens,
                 "curve_quants": args.curve_quants,
                 "curve_page_tokens": args.curve_page_tokens,
@@ -670,7 +708,8 @@ def build_report(args) -> dict:
         if checkpoint_path and checkpoint_path.is_file():
             report["checkpoint_niah_ruler"] = run_checkpoint_niah_ruler(
                 bin_path, checkpoint_path, args.context_bytes, args.needles,
-                args.seed, args.timeout)
+                args.seed, args.timeout,
+                depths=args.needle_depths, extra_args=model_overrides)
             report["streaming_output"] = run_streaming_output(
                 bin_path, checkpoint_path, args.stream_gen_tokens,
                 args.output_ring_slots, args.stream_prompt, args.seed,
@@ -780,6 +819,10 @@ def _parse_str_list(text: str) -> list[str]:
     return [part.strip() for part in text.split(",") if part.strip()]
 
 
+def _parse_float_list(text: str) -> list[float]:
+    return [float(part) for part in text.split(",") if part.strip()]
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         description="WuBu live 1M-context paged-KV + 512K output benchmark")
@@ -794,6 +837,16 @@ def main(argv=None) -> int:
     parser.add_argument("--context-bytes", type=_parse_int_list,
                         default=_parse_int_list("2048,8192"))
     parser.add_argument("--needles", type=int, default=2)
+    parser.add_argument("--needle-depths", type=_parse_float_list, default=None,
+                        help="comma list of needle depths in [0,1] "
+                             "(e.g. 0.1,0.5,0.9); default is evenly spaced")
+    parser.add_argument("--ctx-len", type=int, default=0)
+    parser.add_argument("--max-ctx", type=int, default=0)
+    parser.add_argument("--attn-window", type=int, default=0)
+    parser.add_argument("--rope-base", type=float, default=0.0)
+    parser.add_argument("--rope-scale", type=float, default=0.0)
+    parser.add_argument("--rope-yarn-scale", type=float, default=0.0)
+    parser.add_argument("--rope-yarn-orig-ctx", type=int, default=0)
     parser.add_argument("--curve-haystack-tokens", type=int, default=1048576)
     parser.add_argument("--curve-quants", type=_parse_str_list,
                         default=_parse_str_list("int4,int8,fp16"))

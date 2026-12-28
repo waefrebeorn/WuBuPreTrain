@@ -181,6 +181,436 @@ static void test_attention(void)
     free(query);
 }
 
+static void test_positional_scaling(void)
+{
+    printf("[Test 2b] hyperbolic YaRN / NTK-aware positional scaling\n");
+    WuBuKvRecallCfg cfg;
+    wubu_kv_recall_default_config(&cfg, 16u);
+    cfg.yarn_orig_ctx = 128u;
+    cfg.yarn_scale = 64.0;
+    cfg.yarn_extrapolation = 1.0;
+    cfg.yarn_beta_fast = 32.0;
+    cfg.yarn_beta_slow = 1.0;
+
+    double f0 = wubu_kv_recall_rope_frequency(&cfg, 0u, 8u);
+    double fmid = wubu_kv_recall_rope_frequency(&cfg, 4u, 8u);
+    double f7 = wubu_kv_recall_rope_frequency(&cfg, 7u, 8u);
+    CHECK(f0 > 0.0 && fmid > 0.0 && f7 > 0.0, "rope frequencies positive");
+    CHECK(f0 > fmid && fmid > f7,
+          "rope frequency decreases with pair index (%.6g > %.6g > %.6g)",
+          f0, fmid, f7);
+    CHECK(wubu_kv_recall_rope_frequency(&cfg, 8u, 8u) < 0.0,
+          "out-of-range pair rejected");
+    CHECK(wubu_kv_recall_effective_yarn_scale(&cfg) == 64.0,
+          "effective YaRN scale reported");
+
+    WuBuKvRecallCfg ntk = cfg;
+    ntk.ntk_scale = 4.0;
+    double nf = wubu_kv_recall_rope_frequency(&ntk, 7u, 8u);
+    CHECK(nf > 0.0 && nf < f7,
+          "NTK-aware scale stretches long wavelengths (%.6g < %.6g)", nf, f7);
+
+    WuBuKvRecallCfg plain = cfg;
+    plain.yarn_scale = 1.0;
+    double pf7 = wubu_kv_recall_rope_frequency(&plain, 7u, 8u);
+    CHECK(f7 < pf7, "YaRN interpolation lowers long-wavelength freq (%.6g < %.6g)",
+          f7, pf7);
+
+    double p_same = wubu_kv_recall_hyperbolic_phase(&cfg, 1000u, 1000u, 0u, 8u);
+    CHECK(fabs(p_same) < 1e-15, "zero relative position yields zero phase");
+    double p_far = wubu_kv_recall_hyperbolic_phase(&cfg, 1000000u, 10u, 0u, 8u);
+    CHECK(isfinite(p_far), "1M-context hyperbolic phase finite");
+    CHECK(fabs(p_far) < 7.0, "hyperbolic geodesic phase is bounded (%.4f)", p_far);
+
+    double score = wubu_kv_recall_position_score(&cfg, 1000000u, 10u, 4u);
+    CHECK(isfinite(score) && score >= -1.0 && score <= 1.0,
+          "position score bounded in [-1, 1] (%.4f)", score);
+
+    WuBuKvRecallCfg shallow = cfg;
+    shallow.curvature = 0.01;
+    WuBuKvRecallCfg deep = cfg;
+    deep.curvature = 1.0;
+    double ps = fabs(wubu_kv_recall_hyperbolic_phase(&shallow, 1000u, 10u,
+                                                     0u, 8u));
+    double pd = fabs(wubu_kv_recall_hyperbolic_phase(&deep, 1000u, 10u,
+                                                     0u, 8u));
+    CHECK(pd < ps, "higher curvature compresses geodesic phase (%.4f < %.4f)",
+          pd, ps);
+
+    WuBuKvRecallCfg bad = cfg;
+    bad.rope_base = 1.0;
+    CHECK(wubu_kv_recall_validate_config(&bad) != 0, "rope_base<=1 rejected");
+    bad = cfg;
+    bad.ntk_scale = 0.5;
+    CHECK(wubu_kv_recall_validate_config(&bad) != 0, "ntk_scale<1 rejected");
+    bad = cfg;
+    bad.yarn_scale = 0.5;
+    CHECK(wubu_kv_recall_validate_config(&bad) != 0, "yarn_scale<1 rejected");
+    bad = cfg;
+    bad.yarn_beta_fast = 0.25;
+    CHECK(wubu_kv_recall_validate_config(&bad) != 0,
+          "yarn_beta_fast<yarn_beta_slow rejected");
+    bad = cfg;
+    bad.pos_phase_weight = 2.0;
+    CHECK(wubu_kv_recall_validate_config(&bad) != 0,
+          "pos_phase_weight out of [0,1] rejected");
+}
+
+static void test_retention_and_exact_bytes(void)
+{
+    printf("[Test 2c] salience-preserving retention + exact KV bytes/token\n");
+    WuBuKvRecallCfg cfg;
+    wubu_kv_recall_default_config(&cfg, 16u);
+    const uint32_t d = cfg.d_model;
+    const uint32_t n = 64u;
+    const uint32_t needle_ids[4] = {5u, 17u, 33u, 60u};
+    float *k = (float *)calloc((size_t)n * d, sizeof(float));
+    float *v = (float *)calloc((size_t)n * d, sizeof(float));
+    if (!k || !v) {
+        free(k);
+        free(v);
+        CHECK(0, "allocation for retention test");
+        return;
+    }
+    for (uint32_t i = 0; i < n * d; i++) {
+        k[i] = 0.05f * sinf((float)i * 0.11f);
+        v[i] = 0.05f * cosf((float)i * 0.13f);
+    }
+    for (uint32_t m = 0; m < 4u; m++) {
+        uint32_t t = needle_ids[m];
+        for (uint32_t j = 0; j < d; j++) {
+            k[t * d + j] = (j % 2u == 0u) ? 1.5f : -1.5f;
+            v[t * d + j] = (j % 2u == 0u) ? -1.5f : 1.5f;
+        }
+    }
+    uint32_t idx[64];
+    uint32_t kept = 0u;
+    int rc = wubu_kv_recall_retain_tokens(k, v, n, d, 4u, 0u, idx, &kept);
+    CHECK(rc == 0 && kept == 4u, "retention returns the budgeted token count");
+    bool all_needle = (kept == 4u);
+    for (uint32_t i = 0; i < kept; i++) {
+        bool found = false;
+        for (uint32_t m = 0; m < 4u; m++) {
+            if (idx[i] == needle_ids[m]) found = true;
+        }
+        if (!found) all_needle = false;
+    }
+    CHECK(all_needle, "salience retention keeps every high-surprise needle token");
+    bool ordered = true;
+    for (uint32_t i = 1u; i < kept; i++) {
+        if (idx[i] <= idx[i - 1u]) ordered = false;
+    }
+    CHECK(ordered, "retained indices are sorted ascending");
+
+    double needle_sal = wubu_kv_recall_token_salience(k + 5u * d, v + 5u * d,
+                                                      NULL, d);
+    double noise_sal = wubu_kv_recall_token_salience(k, v, NULL, d);
+    CHECK(needle_sal > noise_sal,
+          "needle salience exceeds haystack noise (%.3f > %.3f)",
+          needle_sal, noise_sal);
+
+    uint32_t full_kept = 0u;
+    rc = wubu_kv_recall_retain_tokens(k, v, n, d, 0u, 0u, idx, &full_kept);
+    CHECK(rc == 0 && full_kept == n, "budget 0 retains the full page");
+
+    static const uint32_t modes[3] = {
+        WUBU_KVFS_PAGER_QUANT_INT4,
+        WUBU_KVFS_PAGER_QUANT_INT8,
+        WUBU_KVFS_PAGER_QUANT_FP16
+    };
+    const uint64_t elems = (uint64_t)cfg.page_tokens * (uint64_t)d;
+    for (uint32_t m = 0; m < 3u; m++) {
+        char dir[WUBU_KV_RECALL_PATH_MAX];
+        make_test_dir(dir, sizeof(dir), "bytes");
+        WuBuKVFSPagerConfig pcfg;
+        wubu_kvfs_pager_default_config(&pcfg, 1u, d);
+        snprintf(pcfg.dir_path, sizeof(pcfg.dir_path), "%s", dir);
+        pcfg.page_tokens = cfg.page_tokens;
+        pcfg.max_ctx = cfg.page_tokens;
+        pcfg.ram_page_budget = 2u;
+        pcfg.prefetch_depth = 0u;
+        pcfg.quant_mode = modes[m];
+        pcfg.curvature = cfg.curvature;
+        pcfg.max_norm2_ratio = cfg.max_bn2;
+        pcfg.journal_enabled = false;
+        pcfg.sync_on_write = false;
+        pcfg.recover_on_open = false;
+        uint64_t total = elems;
+        float *pk = (float *)calloc((size_t)total, sizeof(float));
+        float *pv = (float *)calloc((size_t)total, sizeof(float));
+        for (uint64_t i = 0; i < total; i++) {
+            pk[i] = (i % 2u == 0u) ? 1.5f : -1.5f;
+            pv[i] = (i % 2u == 0u) ? -1.5f : 1.5f;
+        }
+        WuBuKVFSPager p;
+        int openrc = wubu_kvfs_pager_open(&p, &pcfg);
+        CHECK(openrc == 0, "pager open for byte accounting");
+        if (openrc == 0) {
+            CHECK(wubu_kvfs_pager_append_tokens(&p, 0u, pk, pv,
+                                                cfg.page_tokens, NULL) == 0,
+                  "append page for byte accounting");
+            CHECK(wubu_kvfs_pager_flush(&p) == 0, "flush page for byte accounting");
+            uint64_t reads = 0u, bytes = 0u;
+            uint32_t cnt = 0u;
+            cfg.quant_mode = modes[m];
+            int rdrc = wubu_kv_recall_read_page(&p, 0u, 0u, &cfg, pk, pv,
+                                                &cnt, &reads, &bytes);
+            CHECK(rdrc == 0 && cnt == cfg.page_tokens,
+                  "read page succeeds for mode %u", modes[m]);
+            WuBuKVFSPagerPageInfo info;
+            CHECK(wubu_kvfs_pager_page_info(&p, 0u, 0u, &info) == 0,
+                  "page info available for byte accounting");
+            CHECK(info.quant_mode == modes[m],
+                  "high-range page keeps requested quant mode %u (got %u)",
+                  modes[m], info.quant_mode);
+            uint64_t kv_bytes = (uint64_t)info.data_bytes -
+                                (uint64_t)d * sizeof(float);
+            CHECK(bytes == kv_bytes,
+                  "exact KV bytes computed from page header (%llu == %llu)",
+                  (unsigned long long)bytes,
+                  (unsigned long long)kv_bytes);
+            uint64_t expected = 0ull;
+            if (modes[m] == WUBU_KVFS_PAGER_QUANT_FP16) expected = elems * 4ull;
+            else if (modes[m] == WUBU_KVFS_PAGER_QUANT_INT8) expected = elems * 2ull;
+            else expected = ((elems + 1ull) / 2ull) * 2ull;
+            CHECK(kv_bytes == expected,
+                  "KV bytes per page match quantization (mode %u: %llu == %llu)",
+                  modes[m], (unsigned long long)kv_bytes,
+                  (unsigned long long)expected);
+            double bpt = (double)kv_bytes / (double)cfg.page_tokens;
+            double expect_bpt = (double)expected / (double)cfg.page_tokens;
+            CHECK(fabs(bpt - expect_bpt) < 1e-12,
+                  "exact bytes/token match (%.5f == %.5f)", bpt, expect_bpt);
+            wubu_kvfs_pager_close(&p);
+        }
+        free(pk);
+        free(pv);
+        (void)rm_rf(dir);
+    }
+    free(k);
+    free(v);
+}
+
+static uint32_t recall_fill_noise_uint64(uint64_t *state)
+{
+    uint64_t z = (*state += 0x9E3779B97F4A7C15ull);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    z ^= (z >> 31);
+    return (uint32_t)(z >> 32);
+}
+
+static double recall_unit_val(uint64_t *state)
+{
+    return (double)(recall_fill_noise_uint64(state) >> 8) *
+               (1.0 / 16777216.0) * 2.0 - 1.0;
+}
+
+static void test_multidepth_and_distractors(void)
+{
+    printf("[Test 2d] multi-depth 10/50/90%% retrieval + distractor needles\n");
+    WuBuKvRecallCfg cfg;
+    wubu_kv_recall_default_config(&cfg, 16u);
+    cfg.page_tokens = 64u;
+    cfg.window_tokens = 64u;
+    const uint32_t d = cfg.d_model;
+    const uint32_t h = 1536u;
+    const uint32_t spans = 8u;
+    const uint32_t n_targets = 3u;
+    const uint32_t n_distractors = 2u;
+    const uint32_t total_special = n_targets + n_distractors;
+    const double depths[3] = {0.10, 0.50, 0.90};
+    uint32_t target_pos[3];
+    uint32_t target_page[3];
+    uint32_t distractor_pos[2];
+    float *dirs = (float *)calloc((size_t)(total_special + n_targets + 1u) * d,
+                                  sizeof(float));
+    float *k = (float *)calloc((size_t)h * d, sizeof(float));
+    float *v = (float *)calloc((size_t)h * d, sizeof(float));
+    if (!dirs || !k || !v) {
+        free(dirs);
+        free(k);
+        free(v);
+        CHECK(0, "allocation for multi-depth test");
+        return;
+    }
+    uint64_t rng = 0x12345678ABCDEF01ull;
+    float *u = dirs;
+    float *w = dirs + (size_t)total_special * d;
+    float *q = dirs + (size_t)(total_special + n_targets) * d;
+    for (uint32_t i = 0; i < total_special; i++) {
+        double sn = 0.0;
+        for (uint32_t j = 0; j < d; j++) {
+            double val = recall_unit_val(&rng);
+            u[(size_t)i * d + j] = (float)val;
+            sn += val * val;
+        }
+        double inv = 1.0 / sqrt(sn);
+        for (uint32_t j = 0; j < d; j++) u[(size_t)i * d + j] *= (float)inv;
+    }
+    for (uint32_t i = 0; i < n_targets; i++) {
+        double sn = 0.0;
+        for (uint32_t j = 0; j < d; j++) {
+            double val = recall_unit_val(&rng);
+            w[(size_t)i * d + j] = (float)val;
+            sn += val * val;
+        }
+        double inv = 1.0 / sqrt(sn);
+        for (uint32_t j = 0; j < d; j++) w[(size_t)i * d + j] *= (float)inv;
+    }
+    for (uint32_t t = 0; t < h * d; t++) {
+        k[t] = (float)(0.05 * recall_unit_val(&rng));
+        v[t] = (float)(0.05 * recall_unit_val(&rng));
+    }
+    for (uint32_t i = 0; i < n_targets; i++) {
+        uint32_t pos = (uint32_t)(depths[i] * (double)h);
+        pos = (pos / cfg.page_tokens) * cfg.page_tokens + 8u;
+        if (pos + spans > h) pos = h - spans;
+        target_pos[i] = pos;
+        target_page[i] = pos / cfg.page_tokens;
+        for (uint32_t s = 0; s < spans; s++) {
+            for (uint32_t j = 0; j < d; j++) {
+                k[(size_t)(pos + s) * d + j] =
+                    (float)(1.5 * (double)u[(size_t)i * d + j] +
+                            0.05 * (double)k[(size_t)(pos + s) * d + j]);
+                v[(size_t)(pos + s) * d + j] =
+                    (float)(1.5 * (double)w[(size_t)i * d + j] +
+                            0.05 * (double)v[(size_t)(pos + s) * d + j]);
+            }
+        }
+    }
+    for (uint32_t i = 0; i < n_distractors; i++) {
+        uint32_t pos = (uint32_t)((0.30 + 0.35 * (double)i) * (double)h);
+        pos = (pos / cfg.page_tokens) * cfg.page_tokens + 12u;
+        if (pos + spans > h) pos = h - spans;
+        distractor_pos[i] = pos;
+        uint32_t dir_idx = n_targets + i;
+        for (uint32_t s = 0; s < spans; s++) {
+            for (uint32_t j = 0; j < d; j++) {
+                k[(size_t)(pos + s) * d + j] =
+                    (float)(1.5 * (double)u[(size_t)dir_idx * d + j] +
+                            0.05 * (double)k[(size_t)(pos + s) * d + j]);
+                v[(size_t)(pos + s) * d + j] =
+                    (float)(1.5 * (double)u[(size_t)dir_idx * d + j] +
+                            0.05 * (double)v[(size_t)(pos + s) * d + j]);
+            }
+        }
+    }
+
+    char dir[WUBU_KV_RECALL_PATH_MAX];
+    make_test_dir(dir, sizeof(dir), "multidepth");
+    WuBuKVFSPagerConfig pcfg;
+    wubu_kvfs_pager_default_config(&pcfg, 1u, d);
+    snprintf(pcfg.dir_path, sizeof(pcfg.dir_path), "%s", dir);
+    pcfg.page_tokens = cfg.page_tokens;
+    pcfg.max_ctx = h;
+    pcfg.ram_page_budget = 4u;
+    pcfg.prefetch_depth = 0u;
+    pcfg.quant_mode = WUBU_KVFS_PAGER_QUANT_FP16;
+    pcfg.curvature = cfg.curvature;
+    pcfg.max_norm2_ratio = cfg.max_bn2;
+    pcfg.journal_enabled = false;
+    pcfg.sync_on_write = false;
+    pcfg.recover_on_open = false;
+    WuBuKVFSPager p;
+    CHECK(wubu_kvfs_pager_open(&p, &pcfg) == 0, "multi-depth pager open");
+    CHECK(wubu_kvfs_pager_append_tokens(&p, 0u, k, v, h, NULL) == 0,
+          "multi-depth append");
+    CHECK(wubu_kvfs_pager_index_build(&p, 0u) == 0, "multi-depth index build");
+
+    uint32_t window_start = h - cfg.window_tokens;
+    float *page_k = (float *)calloc((size_t)cfg.page_tokens * d, sizeof(float));
+    float *page_v = (float *)calloc((size_t)cfg.page_tokens * d, sizeof(float));
+    float *att_k = (float *)calloc((size_t)(cfg.window_tokens + cfg.page_tokens) * d,
+                                   sizeof(float));
+    float *att_v = (float *)calloc((size_t)(cfg.window_tokens + cfg.page_tokens) * d,
+                                   sizeof(float));
+    float out_head[16];
+    for (uint32_t t = 0; t < n_targets; t++) {
+        for (uint32_t j = 0; j < d; j++) {
+            q[j] = (float)(1.5 * (double)u[(size_t)t * d + j] +
+                           0.05 * (double)recall_unit_val(&rng));
+        }
+        uint32_t pages[4] = {0u, 0u, 0u, 0u};
+        float dists[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        WuBuKVFSPagerRetrieveResult meta;
+        memset(&meta, 0, sizeof(meta));
+        int rrc = wubu_kvfs_pager_retrieve(&p, 0u, q, 4u, pages, dists, &meta);
+        CHECK(rrc == 0 && meta.returned >= 1u,
+              "multi-depth query %u retrieves pages", t);
+        bool page_found = false;
+        for (uint32_t i = 0; i < meta.returned && i < 4u; i++) {
+            if (pages[i] == target_page[t]) page_found = true;
+        }
+        CHECK(page_found, "target page %u retrieved in top-k", target_page[t]);
+
+        memcpy(att_k, k + (size_t)window_start * d,
+               (size_t)cfg.window_tokens * d * sizeof(float));
+        memcpy(att_v, v + (size_t)window_start * d,
+               (size_t)cfg.window_tokens * d * sizeof(float));
+        uint32_t paged_seen = 0u;
+        for (uint32_t i = 0; i < meta.returned && i < 4u; i++) {
+            if (pages[i] != target_page[t]) continue;
+            uint32_t cnt = 0u;
+            uint64_t reads = 0u, bytes = 0u;
+            int rdrc = wubu_kv_recall_read_page(&p, 0u, pages[i], &cfg,
+                                                page_k, page_v, &cnt,
+                                                &reads, &bytes);
+            CHECK(rdrc == 0 && cnt == cfg.page_tokens,
+                  "multi-depth page read for target %u", t);
+            memcpy(att_k + (size_t)(cfg.window_tokens + paged_seen) * d,
+                   page_k, (size_t)cnt * d * sizeof(float));
+            memcpy(att_v + (size_t)(cfg.window_tokens + paged_seen) * d,
+                   page_v, (size_t)cnt * d * sizeof(float));
+            uint32_t kept = 0u;
+            uint32_t idx[64];
+            int krc = wubu_kv_recall_retain_tokens(
+                page_k, page_v, cnt, d, spans, 0u, idx, &kept);
+            CHECK(krc == 0 && kept == spans,
+                  "per-page salience retains the needle span (%u)", kept);
+            bool span_only = (kept == spans);
+            for (uint32_t s = 0; s < kept; s++) {
+                uint32_t abs_pos = pages[i] * cfg.page_tokens + idx[s];
+                if (abs_pos < target_pos[t] || abs_pos >= target_pos[t] + spans)
+                    span_only = false;
+            }
+            CHECK(span_only, "salient tokens on target page are the needle span");
+            paged_seen += cnt;
+        }
+        uint32_t best = 0u;
+        bool finite = false;
+        int arc = wubu_kv_recall_attention(
+            &cfg, q, att_k, att_v, cfg.window_tokens,
+            att_k + (size_t)cfg.window_tokens * d,
+            att_v + (size_t)cfg.window_tokens * d, paged_seen, 0u,
+            out_head, &best, &finite);
+        CHECK(arc == 0 && finite, "multi-depth attention finite for target %u", t);
+        uint32_t best_pos = (best < cfg.window_tokens)
+                                ? window_start + best
+                                : target_page[t] * cfg.page_tokens +
+                                      (best - cfg.window_tokens);
+        bool in_span = (best_pos >= target_pos[t] &&
+                        best_pos < target_pos[t] + spans);
+        bool in_distractor = false;
+        for (uint32_t i = 0; i < n_distractors; i++) {
+            if (best_pos >= distractor_pos[i] &&
+                best_pos < distractor_pos[i] + spans) in_distractor = true;
+        }
+        CHECK(in_span, "target %u (depth %.2f) recovered at pos %u in span %u..%u",
+              t, depths[t], best_pos, target_pos[t], target_pos[t] + spans);
+        CHECK(!in_distractor, "target %u is not confused with a distractor", t);
+    }
+    wubu_kvfs_pager_close(&p);
+    free(page_k);
+    free(page_v);
+    free(att_k);
+    free(att_v);
+    free(dirs);
+    free(k);
+    free(v);
+    (void)rm_rf(dir);
+}
+
 static void test_page_integrity(void)
 {
     printf("[Test 3] corrupt and truncated pages fail closed\n");
@@ -337,6 +767,19 @@ static void test_benchmark(const WuBuKvRecallCfg *cfg,
           (unsigned long long)rep.disk_reads);
     CHECK(rep.kv_bytes_ratio <= 0.5,
           "paged read bytes <= half of full KV (ratio=%.3f)", rep.kv_bytes_ratio);
+    CHECK(rep.paged_kv_bytes_per_token > 0.0,
+          "measured paged KV bytes/token (%.3f)", rep.paged_kv_bytes_per_token);
+    CHECK(rep.retained_kv_bytes <= rep.page_read_bytes,
+          "salient retained bytes bounded by paged read bytes (%llu <= %llu)",
+          (unsigned long long)rep.retained_kv_bytes,
+          (unsigned long long)rep.page_read_bytes);
+    CHECK(rep.salient_pages_retained <= cfg->salient_pages,
+          "salient page budget respected (%u <= %u)",
+          rep.salient_pages_retained, cfg->salient_pages);
+    CHECK(rep.tokens_read > 0u,
+          "paged tokens read accounted (%u)", rep.tokens_read);
+    CHECK(rep.positional_scale >= 1.0,
+          "effective positional scale reported (%.3f)", rep.positional_scale);
     CHECK(rep.heldout_bpc_delta <= 0.01,
           "held-out BPC delta (%.4f)", rep.heldout_bpc_delta);
     CHECK(rep.max_bn2 <= cfg->max_bn2 + 1e-9,
@@ -405,7 +848,19 @@ static void emit_json(FILE *f, const WuBuKvRecallCfg *cfg,
             (unsigned long long)rep->page_read_bytes);
     fprintf(f, "    \"full_kv_bytes\": %llu,\n",
             (unsigned long long)rep->full_kv_bytes);
+    fprintf(f, "    \"retained_kv_bytes\": %llu,\n",
+            (unsigned long long)rep->retained_kv_bytes);
     fprintf(f, "    \"kv_bytes_ratio\": %.10g,\n", rep->kv_bytes_ratio);
+    fprintf(f, "    \"paged_kv_bytes_per_token\": %.10g,\n",
+            rep->paged_kv_bytes_per_token);
+    fprintf(f, "    \"retained_kv_bytes_per_token\": %.10g,\n",
+            rep->retained_kv_bytes_per_token);
+    fprintf(f, "    \"positional_scale\": %.10g,\n", rep->positional_scale);
+    fprintf(f, "    \"salient_pages_retained\": %u,\n",
+            rep->salient_pages_retained);
+    fprintf(f, "    \"salient_tokens_retained\": %u,\n",
+            rep->salient_tokens_retained);
+    fprintf(f, "    \"tokens_read\": %u,\n", rep->tokens_read);
     fprintf(f, "    \"needles\": %u,\n", rep->needles);
     fprintf(f, "    \"depth_buckets\": %u,\n", rep->depth_buckets);
     fprintf(f, "    \"retrieval_heads\": %u,\n", rep->retrieval_heads);
@@ -491,6 +946,9 @@ int main(int argc, char **argv)
     printf("=== WuBu KV Recall test suite ===\n");
     test_config_and_gate();
     test_attention();
+    test_positional_scaling();
+    test_retention_and_exact_bytes();
+    test_multidepth_and_distractors();
     test_page_integrity();
     bool pager_bench_ok = test_pager_needle_bench();
 
