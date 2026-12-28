@@ -151,6 +151,37 @@ UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
 Result: `RESULT pass=192 fail=0 total=192`, 0 ASan findings, 0 UBSan findings,
 0 leaks.
 
+## Tangent-norm clip parity and gradient fix
+
+`state_clip` is enforced per token inside `ssm_step_core` (`h <- min(1, clip/|h|) h`).
+That divisive radial normalization is not associative, so it cannot be deferred to
+the end of a scanning chunk ([Which Recurrent Normalizations Survive a Parallel
+Scan?](https://lacuna.tiptreesystems.com/hypothesis/which-recurrent-normalizations-survive-a-parallel-scan-1891037b3cd623d0)).
+The chunked scan and the backward replay previously skipped it, so both silently
+diverged from the recurrent path whenever the clip fired.
+
+Before (forced clip, `dim=4`, `tokens=24`, `state_clip=0.5`):
+
+```text
+METRIC clip_parallel_parity_max_abs_before=0.310979
+METRIC clip_final_tangent_norm_before_recurrent=0.5 parallel=2.43401
+METRIC clip_grad_fd_max_abs_before=0.116838
+```
+
+Fix: `ssm_scan_block_sequential_clipped` re-applies the identical per-token clip
+inside the chunked scan, and `wubu_ball_ssm_backward_full` replays the clipped
+trajectory and applies the clip VJP `s * (g - (h.g)/|h|^2 h)`. The affine
+`wubu_ball_ssm_parallel_scan` contract and the unclipped regime are unchanged.
+
+After (`tests/test_ball_ssm_clip.c`, 20 assertions):
+
+```text
+METRIC clip_parallel_parity_max_abs=2.77555756156e-17
+METRIC clip_final_state_parity_max_abs=5.55111512313e-17
+METRIC clip_grad_fd_max_abs=2.82022629262e-11
+METRIC unclipped_parallel_parity_max_abs=6.93889390391e-18
+```
+
 ## Before / after
 
 - Before: the ball-SSM module, its tests, and its documentation did not exist;

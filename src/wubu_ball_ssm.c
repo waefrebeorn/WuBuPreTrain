@@ -466,6 +466,35 @@ static void ssm_scan_block_sequential(SsmIsa isa, double *scan_a,
     ssm_scan_block_sequential_scalar(scan_a, scan_u, carry, block, stride);
 }
 
+/* Per-token norm clip applied inside the chunked scan so the parallel forward
+ * path reproduces the recurrent path exactly once cfg->state_clip fires.  A
+ * per-step divisive normalization is not associative, so it has to be
+ * replicated at every token instead of only once per chunk. */
+static void ssm_scan_block_sequential_clipped(SsmIsa isa,
+                                              const WuBuBallSsmCfg *cfg,
+                                              double *scan_a, double *scan_u,
+                                              double *carry, size_t block,
+                                              size_t stride)
+{
+    for (size_t token = 0; token < block; token++) {
+        double *a_row = scan_a + token * stride;
+        double *u_row = scan_u + token * stride;
+        ssm_scan_block_sequential(isa, a_row, u_row, carry, 1u, stride);
+        double norm2 = 0.0;
+        for (uint32_t index = 0; index < cfg->dim; index++) {
+            norm2 += carry[index] * carry[index];
+        }
+        double norm = sqrt(norm2);
+        if (norm > cfg->state_clip && norm > cfg->eps) {
+            double scale = cfg->state_clip / norm;
+            for (uint32_t index = 0; index < cfg->dim; index++) {
+                carry[index] *= scale;
+                u_row[index] *= scale;
+            }
+        }
+    }
+}
+
 static void ssm_scan_apply_carry(double *a_row, double *u_row,
                                  const double *carry, size_t stride)
 {
@@ -1435,8 +1464,8 @@ int wubu_ball_ssm_forward_parallel(const WuBuBallSsmCfg *cfg,
             }
         }
         if (status == 0) {
-            ssm_scan_block_sequential(isa, scan_a, scan_u, carry, block,
-                                      stride);
+            ssm_scan_block_sequential_clipped(isa, cfg, scan_a, scan_u,
+                                              carry, block, stride);
         }
         if (status == 0 && out) {
             for (size_t token = 0; token < block && status == 0; token++) {
@@ -1524,14 +1553,16 @@ int wubu_ball_ssm_backward_full(const WuBuBallSsmCfg *cfg,
     double *scaled = (double *)calloc(dim, sizeof(double));
     double *ball = (double *)calloc(dim, sizeof(double));
     double *grad_scaled = (double *)calloc(dim, sizeof(double));
+    double *clip_scale = (double *)malloc(tokens * sizeof(double));
     if (!history || !grad_h || !grad_previous || !a || !u ||
         !contraction || !decay || !gate || !scaled || !ball ||
-        !grad_scaled) {
+        !grad_scaled || !clip_scale) {
         free(history); free(grad_h); free(grad_previous);
         free(a); free(u); free(contraction); free(decay); free(gate);
-        free(scaled); free(ball); free(grad_scaled);
+        free(scaled); free(ball); free(grad_scaled); free(clip_scale);
         return -1;
     }
+    for (size_t token = 0; token < tokens; token++) clip_scale[token] = 1.0;
     if (initial_tangent) memcpy(history, initial_tangent, dim * sizeof(double));
 
     int status = 0;
@@ -1540,9 +1571,24 @@ int wubu_ball_ssm_backward_full(const WuBuBallSsmCfg *cfg,
             cfg, params, x + token * dim, a, u,
             contraction, decay, gate);
         if (status != 0) break;
+        double norm2 = 0.0;
         for (size_t index = 0; index < dim; index++) {
-            history[(token + 1u) * dim + index] =
-                a[index] * history[token * dim + index] + u[index];
+            double next = a[index] * history[token * dim + index] + u[index];
+            if (!isfinite(next)) {
+                status = SSM_ERR_NONFINITE;
+                break;
+            }
+            history[(token + 1u) * dim + index] = next;
+            norm2 += next * next;
+        }
+        if (status != 0) break;
+        double norm = sqrt(norm2);
+        if (norm > cfg->state_clip && norm > cfg->eps) {
+            double scale = cfg->state_clip / norm;
+            for (size_t index = 0; index < dim; index++) {
+                history[(token + 1u) * dim + index] *= scale;
+            }
+            clip_scale[token] = scale;
         }
     }
 
@@ -1566,6 +1612,24 @@ int wubu_ball_ssm_backward_full(const WuBuBallSsmCfg *cfg,
         ssm_exp0_vjp(cfg, scaled, grad_scaled, grad_scaled);
         for (size_t index = 0; index < dim; index++) {
             grad_h[index] += grad_scaled[index];
+        }
+        if (clip_scale[token] < 1.0) {
+            /* Reverse the radial clip h <- (clip/|h|) h applied by the
+             * forward step; its VJP is s * (g - (h.g)/|h|^2 * h). */
+            const double *clipped = history + (token + 1u) * dim;
+            double dot_product = 0.0;
+            double squared = 0.0;
+            for (size_t index = 0; index < dim; index++) {
+                dot_product += clipped[index] * grad_h[index];
+                squared += clipped[index] * clipped[index];
+            }
+            if (squared > 0.0) {
+                double projection = dot_product / squared;
+                for (size_t index = 0; index < dim; index++) {
+                    grad_h[index] = clip_scale[token] *
+                        (grad_h[index] - projection * clipped[index]);
+                }
+            }
         }
         status = wubu_ball_ssm_affine_coefficients(
             cfg, params, x + token * dim, a, u,
@@ -1630,7 +1694,7 @@ int wubu_ball_ssm_backward_full(const WuBuBallSsmCfg *cfg,
     }
     free(history); free(grad_h); free(grad_previous);
     free(a); free(u); free(contraction); free(decay); free(gate);
-    free(scaled); free(ball); free(grad_scaled);
+    free(scaled); free(ball); free(grad_scaled); free(clip_scale);
     return status;
 }
 
