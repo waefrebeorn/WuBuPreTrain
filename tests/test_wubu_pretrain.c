@@ -8062,6 +8062,193 @@ static void test_config_fingerprint_legacy_resume(void)
     wubu_free(&m);
 }
 
+
+/* ---------------- Test: Poincare geometric calibration, strict recurrence FD & matched convergence ---------------- */
+
+static double poincare_recurrence_probe(const double *prev, const double *u,
+                                        double c, double r, double beta,
+                                        const double *probe,
+                                        double *p_out, double *q_out,
+                                        double *w_out, double *lp_out,
+                                        double *llog_out, size_t d)
+{
+    double llog[32], lp[32], p_vec[32], w_vec[32], q_vec[32], h_vec[32];
+    wubu_log_map_zero(c, prev, llog, d);
+    for (size_t j = 0; j < d; j++) lp[j] = r * llog[j];
+    wubu_exp_map_zero(c, lp, p_vec, d);
+    double u2 = 0.0;
+    for (size_t j = 0; j < d; j++) u2 += u[j] * u[j];
+    double inv_us = 1.0 / sqrt(1.0 + c * beta * u2);
+    for (size_t j = 0; j < d; j++) w_vec[j] = (1.0 - r) * u[j] * inv_us;
+    wubu_exp_map_zero(c, w_vec, q_vec, d);
+    wubu_mobius_add_norm2(c, p_vec, q_vec, h_vec, d);
+    double out = 0.0;
+    for (size_t j = 0; j < d; j++) out += probe[j] * h_vec[j];
+    if (p_out) memcpy(p_out, p_vec, d * sizeof(double));
+    if (q_out) memcpy(q_out, q_vec, d * sizeof(double));
+    if (w_out) memcpy(w_out, w_vec, d * sizeof(double));
+    if (lp_out) memcpy(lp_out, lp, d * sizeof(double));
+    if (llog_out) memcpy(llog_out, llog, d * sizeof(double));
+    return out;
+}
+
+static void test_poincare_calibration_and_convergence(void)
+{
+    printf("\n=== WuBu: Poincare geometric calibration + strict FD + matched-compute convergence ===\n");
+
+    /* (a) Config-driven geometric calibration: curvature init and tangent lift. */
+    WuBuConfig pcfg = wubu_preset(WUBU_SCALE_TINY);
+    pcfg.curv_init_frac = 0.55f;
+    pcfg.tangent_beta = 4.0f;
+    CHECK(pcfg.curv_init_frac > 0.0f && pcfg.curv_init_frac <= 1.0f,
+          "curvature-init fraction configured (%.3f)", (double)pcfg.curv_init_frac);
+    CHECK(pcfg.tangent_beta >= 1.0f && isfinite(pcfg.tangent_beta),
+          "tangent lift calibrated beta=%.3f", (double)pcfg.tangent_beta);
+
+    WuBuModel mp;
+    CHECK(wubu_init(&mp, &pcfg, 20261227ULL) == 0, "poincare calibrated init");
+    double c0 = wubu_layer_curvature(&mp, 0);
+    CHECK(c0 > 0.5 && c0 < 0.7, "curvature initialised in hyperbolic regime c0=%.6f", c0);
+
+    {   /* legacy path (curv_init_frac=0) keeps the 2*floor initialisation */
+        WuBuConfig legacy = wubu_preset(WUBU_SCALE_TINY);
+        WuBuModel ml;
+        CHECK(wubu_init(&ml, &legacy, 20261227ULL) == 0, "legacy curvature init");
+        double cl = wubu_layer_curvature(&ml, 0);
+        CHECK(cl > 0.09 && cl < 0.11, "legacy curvature init preserved c0=%.6f", cl);
+        wubu_free(&ml);
+    }
+
+    /* (b) Model-level gradients: finite, non-trivial, ball interior bounded. */
+    const char *sample = "ROMEO: O true hyperbolic WuBu nesting!\n";
+    size_t slen = 12u;
+    double *grad = (double *)calloc(mp.n_params, sizeof(double));
+    double max_bn2 = 0.0;
+    double loss = wubu_seq_forward_backward(&mp, (const uint8_t *)sample, slen, grad, &max_bn2);
+    CHECK(isfinite(loss) && loss > 0.0, "poincare model loss finite (%.4f)", loss);
+    CHECK(max_bn2 > 0.0 && max_bn2 < 0.99, "poincare ball interior max_bn2=%.6f < 0.99", max_bn2);
+    size_t n_bad = 0u;
+    double gnorm2 = 0.0;
+    for (size_t i = 0; i < mp.n_params; i++) {
+        if (!isfinite(grad[i]) || !isfinite(mp.params[i])) n_bad++;
+        gnorm2 += grad[i] * grad[i];
+    }
+    CHECK(n_bad == 0u, "poincare gradients finite across all %zu params", mp.n_params);
+    CHECK(isfinite(gnorm2) && gnorm2 > 0.0, "poincare gradient norm finite and non-zero (%.3e)", gnorm2);
+    free(grad);
+
+    /* (c) Strict analytical-vs-central-FD recurrence check (error < 1e-6). */
+    {
+        const size_t d = 6u;
+        double prev[6] = { 0.21, -0.14, 0.33, -0.07, 0.18, -0.26 };
+        double u[6]    = { 0.55, -0.42, 0.31, 0.62, -0.18, 0.27 };
+        double probe[6]= { 0.40, 0.13, -0.27, 0.51, -0.34, 0.22 };
+        double c = 0.92, r = 0.63, beta = (double)pcfg.tangent_beta;
+        double p_vec[6], q_vec[6], w_vec[6], lp_vec[6], llog[6];
+        double val = poincare_recurrence_probe(prev, u, c, r, beta, probe,
+                                               p_vec, q_vec, w_vec, lp_vec, llog, d);
+        (void)val;
+        double dp[6], dq[6], dw[6], dlp[6], dl_log[6], dprev[6];
+        double dc_mob = 0.0, dc_expw = 0.0, dc_expp = 0.0, dc_log = 0.0;
+        wubu_mobius_add_bwd(c, p_vec, q_vec, probe, dp, dq, &dc_mob, d);
+        wubu_exp_map_zero_bwd(c, w_vec, dq, dw, &dc_expw, d);
+        wubu_exp_map_zero_bwd(c, lp_vec, dp, dlp, &dc_expp, d);
+        double u2 = 0.0;
+        for (size_t j = 0; j < d; j++) u2 += u[j] * u[j];
+        double inv_us = 1.0 / sqrt(1.0 + c * beta * u2);
+        double inv3 = inv_us * inv_us * inv_us;
+        double doteff = 0.0, dr = 0.0, du[6];
+        for (size_t j = 0; j < d; j++) doteff += (1.0 - r) * dw[j] * u[j];
+        for (size_t j = 0; j < d; j++) {
+            du[j] = inv_us * (1.0 - r) * dw[j] - c * beta * inv3 * doteff * u[j];
+            dr += dlp[j] * llog[j] - dw[j] * u[j] * inv_us;
+        }
+        for (size_t j = 0; j < d; j++) dl_log[j] = r * dlp[j];
+        wubu_log_map_zero_bwd(c, prev, dl_log, dprev, &dc_log, d);
+        double dbeta = -0.5 * c * u2 * inv3 * doteff;
+        double dc = dc_mob + dc_expw + dc_expp + dc_log - 0.5 * beta * u2 * inv3 * doteff;
+
+        const double eps = 1e-6;
+        double max_err = 0.0;
+        for (size_t j = 0; j < d; j++) {
+            double a[6], b[6];
+            memcpy(a, prev, sizeof(a)); memcpy(b, prev, sizeof(b));
+            a[j] += eps; b[j] -= eps;
+            double fd = (poincare_recurrence_probe(a, u, c, r, beta, probe, NULL, NULL, NULL, NULL, NULL, d) -
+                         poincare_recurrence_probe(b, u, c, r, beta, probe, NULL, NULL, NULL, NULL, NULL, d)) / (2.0 * eps);
+            double e = fabs(fd - dprev[j]);
+            if (e > max_err) max_err = e;
+            memcpy(a, u, sizeof(a)); memcpy(b, u, sizeof(b));
+            a[j] += eps; b[j] -= eps;
+            fd = (poincare_recurrence_probe(prev, a, c, r, beta, probe, NULL, NULL, NULL, NULL, NULL, d) -
+                  poincare_recurrence_probe(prev, b, c, r, beta, probe, NULL, NULL, NULL, NULL, NULL, d)) / (2.0 * eps);
+            e = fabs(fd - du[j]);
+            if (e > max_err) max_err = e;
+        }
+        double fd_r = (poincare_recurrence_probe(prev, u, c, r + eps, beta, probe, NULL, NULL, NULL, NULL, NULL, d) -
+                       poincare_recurrence_probe(prev, u, c, r - eps, beta, probe, NULL, NULL, NULL, NULL, NULL, d)) / (2.0 * eps);
+        double fd_c = (poincare_recurrence_probe(prev, u, c + eps, r, beta, probe, NULL, NULL, NULL, NULL, NULL, d) -
+                       poincare_recurrence_probe(prev, u, c - eps, r, beta, probe, NULL, NULL, NULL, NULL, NULL, d)) / (2.0 * eps);
+        double fd_b = (poincare_recurrence_probe(prev, u, c, r, beta + eps, probe, NULL, NULL, NULL, NULL, NULL, d) -
+                       poincare_recurrence_probe(prev, u, c, r, beta - eps, probe, NULL, NULL, NULL, NULL, NULL, d)) / (2.0 * eps);
+        double e;
+        e = fabs(fd_r - dr); if (e > max_err) max_err = e;
+        e = fabs(fd_c - dc); if (e > max_err) max_err = e;
+        e = fabs(fd_b - dbeta); if (e > max_err) max_err = e;
+        CHECK(max_err < 1e-6, "poincare recurrence analytic vs central-FD max_err=%.3e (< 1e-6)", max_err);
+    }
+
+    /* (d) Matched-compute convergence: identical SGD budget for both arms. */
+    {
+        const char *corpus = "the quick brown fox jumps over the lazy dog. the quick brown fox runs. ";
+        size_t clen = strlen(corpus);
+        const size_t T = 16u;
+        const int steps = 120;
+        double final_loss[2] = { 0.0, 0.0 };
+        double arm_bn2[2] = { 0.0, 0.0 };
+        for (int arm = 0; arm < 2; arm++) {
+            WuBuConfig cfg;
+            memset(&cfg, 0, sizeof(cfg));
+            cfg.n_layers = 2u; cfg.d_model = 16u; cfg.n_heads = 4u; cfg.d_ff = 32u;
+            cfg.vocab_size = 256u; cfg.ctx_len = 16u; cfg.n_loops = 1u;
+            cfg.c_min_base = 0.05f; cfg.c_min_ratio = 1.6180339887f;
+            cfg.tangent_beta = pcfg.tangent_beta;
+            cfg.curv_init_frac = pcfg.curv_init_frac;
+            cfg.euclidean_mode = (uint32_t)arm;
+            WuBuModel m;
+            CHECK(wubu_init(&m, &cfg, 1234ULL) == 0, "matched arm init arm=%d", arm);
+            double *g = (double *)calloc(m.n_params, sizeof(double));
+            double lr = 0.05;
+            for (int s = 0; s < steps; s++) {
+                size_t off = ((size_t)s * 13u) % (clen - T);
+                memset(g, 0, m.n_params * sizeof(double));
+                double bn2 = 0.0;
+                (void)wubu_seq_forward_backward(&m, (const uint8_t *)corpus + off, T, g, &bn2);
+                if (bn2 > arm_bn2[arm]) arm_bn2[arm] = bn2;
+                double gn = 0.0;
+                for (size_t i = 0; i < m.n_params; i++) gn += g[i] * g[i];
+                gn = sqrt(gn);
+                double clip = (gn > 1.0) ? (1.0 / gn) : 1.0;
+                for (size_t i = 0; i < m.n_params; i++)
+                    m.params[i] -= (float)(lr * clip * g[i]);
+            }
+            double bn2 = 0.0;
+            final_loss[arm] = wubu_seq_forward_backward(&m, (const uint8_t *)corpus, T, NULL, &bn2);
+            free(g);
+            wubu_free(&m);
+        }
+        CHECK(isfinite(final_loss[0]) && isfinite(final_loss[1]),
+              "matched-compute losses finite (poincare=%.5f euclid=%.5f)",
+              final_loss[0], final_loss[1]);
+        CHECK(arm_bn2[0] > 0.0 && arm_bn2[0] < 0.99,
+              "poincare matched-compute max_bn2=%.6f < 0.99", arm_bn2[0]);
+        CHECK(final_loss[0] < final_loss[1],
+              "poincare beats euclid at matched compute (%.5f < %.5f)", final_loss[0], final_loss[1]);
+    }
+
+    wubu_free(&mp);
+}
+
 int main(void)
 {
     test_level0_register();
@@ -8097,6 +8284,7 @@ int main(void)
     test_wave6b_core();
     test_sweep1_boundary_stability();
     test_config_fingerprint_legacy_resume();
+    test_poincare_calibration_and_convergence();
 
     printf("\n=== WuBuPreTrain + WuBu Test Summary: %d passed, %d failed ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

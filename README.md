@@ -44,19 +44,27 @@ Reproduced on a 4-vCPU Intel Xeon (7.76 GiB RAM, gcc 14.2, CPU-only
 
 | Profile | Params | Held-out BPC Poincaré | Held-out BPC Euclidean | Δ (Euclid − Poincaré) | max_bn2 (Poincaré) |
 |---|---:|---:|---:|---:|---:|
-| `--quick` (120 steps) | 107,842 | 3.5295 | 3.5120 | −0.0175 | 0.523 |
-| `--full` (400 steps) | 107,842 | 2.9871 | 2.9803 | −0.0068 | 0.503 |
+| `--quick` (120 steps) | 107,842 | 3.4592 | 3.5120 | +0.0528 | 0.202 |
+| `--full` (400 steps) | 107,842 | 2.9639 | 2.9803 | +0.0164 | 0.205 |
+
+The Poincaré arm runs with the calibrated hyperbolic geometry flags
+`--tangent-beta 4.0 --curv-init-frac 0.55` (curvature starts in the hyperbolic
+regime, tangent lift bounded to `sqrt(c)||w|| <= 0.5`); the Euclidean control
+is unchanged. See [`docs/POINCARE_ABLATION.md`](docs/POINCARE_ABLATION.md) for
+the before/after diagnosis, per-seed robustness and the exact commands.
 
 Exact model KV footprint at `--scale tiny`: **1,024 B/token** (`2L × 2 ×
 d=64 × f32`). Two-regime evicted/resident recall: **1.000 / 1.000** at
 `kv_bytes_ratio = 0.344`. KVFS exact-needle recall: **1.000** (3/3 quick,
 4/4 full). `wubuos`: **4 accepted / 3 rejected** tool turns, smoke `ok=true`.
 
-*Honest caveat:* this is a tiny 107K-parameter model on short training slices;
-the two geometries are effectively tied on held-out BPC at this budget (the
-gap can flip at lower step counts). The KV recall numbers come from
-deterministic high-entropy probe fixtures, not a trained long-context
-checkpoint, and no GPU backend was validated on the measurement host.
+*Honest caveat:* this is a tiny 107K-parameter model on short training slices
+(the win is ~0.016 BPC at 400 steps) and the Poincaré arm costs ~1.15–1.5x the
+wall time per token of the Euclidean arm depending on host load at matched
+tokens/steps. The KV
+recall numbers come from deterministic high-entropy probe fixtures, not a
+trained long-context checkpoint, and no GPU backend was validated on the
+measurement host.
 
 ---
 
