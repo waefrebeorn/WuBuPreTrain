@@ -2442,6 +2442,7 @@ static void mesh_test_speculative(int *fails_p)
     }
 
     WuBuMeshSpecTree tree;
+    memset(&tree, 0, sizeof(tree));
     WUBU_MESH_SELFTEST_CHECK(wubu_mesh_spec_tree_init(&tree, 16u, 3u, 2u) == 0);
     WUBU_MESH_SELFTEST_CHECK(
         wubu_mesh_spec_tree_add_node(&tree, UINT32_MAX, 0u, 0.0, 0.0) == 0);
