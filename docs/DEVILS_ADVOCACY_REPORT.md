@@ -484,3 +484,108 @@ python3 scripts/wubu_sniff_tests.py --bin ./wubu_fast --live-gate --audit-repo
 python3 scripts/wubu_devils_advocate.py --self-test --audit-repo
 python3 tests/test_redteam_phase34.py
 ```
+
+---
+
+## Phase 20 Lane 11 — Independent Red-Team of the Unmerged Frontier-Baseline Commit (`b8aecbd`)
+
+Scope: commit `b8aecbd` on `feat/phase20-l9-frontier-gauntlet-baseline`
+(based on `76f736d`), inspected read-only with `git show`. The Lane 9 worktree
+was not edited and the commit was **not merged** (per lane policy). The Lane 9
+untracked artifacts under `obj/gate/frontier_baseline/` were read only to
+cross-check the reported hashes and per-row numbers.
+
+### Confirmed weaknesses (regression tests added; commit still unfixed)
+
+| ID | Finding | Evidence (against b8aecbd) | Regression |
+| --- | --- | --- | --- |
+| RT-L11-1 | the frontier validator never recomputes the Wilson interval from `correct/n`: `validate_report` only checks `0 <= lower <= value <= upper <= 100` and `method == "wilson_score"`. | a report at `value = 50.0` with `ci95 = {correct: 1, n: 8, lower_pct: 0, upper_pct: 99}` yields `validate_report(...) == []` | `test_validator_recomputes_wilson_bounds_from_counts` |
+| RT-L11-2 | `parse_lm_eval_records` copies the random baseline into the "constant-answer" control (`baselines.get(task)` is passed for both), so the two controls collapse to one number and "clear both controls" is one comparison. | `parse_lm_eval_records({"results": {"mmlu_pro": {"acc,none": 0.4, "correct": 40, "n": 100}}}, ["mmlu_pro"])` → `random_baseline_pct = 10.0`, `constant_baseline_pct = 10.0` | `test_lm_eval_constant_control_is_not_a_copy_of_random` |
+| RT-L11-3 | the planted gate is fail-open: an empty `planted_failure: {}` passes `validate_report`, and `"statistical": false` on a passed suite metric removes the CI and planted checks completely (only the `wubuos` smoke record is meant to be non-statistical). | `validate_report` returns `[]` for both crafted documents | `test_validator_rejects_missing_planted_verdict`, `test_validator_rejects_statistical_false_escape_hatch` |
+| RT-L11-4 | Qwen `multipl_e` computes the Wilson interval from the micro denominator `correct/len(items)` while reporting the macro average as `pass_at_1`/`accuracy`; `validate_benchmark_row` never checks that the score lies inside the interval. | 1 pass (python) + 7 fail (java): `pass_at_1 = 50.0`, `correct = 1`, `n = 8`, Wilson CI `[2.2417, 47.0888]` — the score is outside its own CI and the row validates | `test_multipl_e_wilson_denominator_matches_reported_macro_score`, `test_qwen_validator_rejects_score_outside_wilson_interval` |
+| RT-L11-5 | Qwen compact JSONL scorecard rows carry no checkpoint digest (only `artifact` / `artifact_sha256` for the report), so a row cannot be bound to the checkpoint it claims to measure. | row keys have no `checkpoint_sha256` | `test_compact_scorecard_rows_bind_checkpoint_digest` |
+| RT-L11-6 | `replay_manifest` ignores the manifest's checkpoint binding (`checkpoint_sha256`, `checkpoint_manifest`): replay still returns `PASS` after the checkpoint is mutated or deleted; `checkpoint_manifest.unchanged` also defaults to `True` when the report has no checkpoint fields. | replay `PASS` after `ck.write_bytes(b"MUTATED-checkpoint")` | `test_replay_rejects_mutated_checkpoint` |
+
+The regressions live in `tests/test_frontier_gauntlet_redteam.py` (wrapped by
+`tests/test_frontier_gauntlet_redteam.c`, suite `test_frontier_gauntlet_redteam`).
+They are **dormant** on this branch while the Lane 9 hardening is unmerged
+(they `skipTest` with an explicit message) and turn red as soon as the claimed
+hardening is present. To audit an extracted commit:
+
+```bash
+git show b8aecbd:scripts/wubu_frontier_gauntlet.py > /tmp/rt_frontier.py
+git show b8aecbd:scripts/wubu_qwen_eval.py        > /tmp/rt_qwen.py
+WUBU_REDTEAM_FRONTIER_MODULE=/tmp/rt_frontier.py \
+WUBU_REDTEAM_QWEN_MODULE=/tmp/rt_qwen.py \
+  python3 tests/test_frontier_gauntlet_redteam.py
+# -> Ran 8 tests, FAILED (failures=8)
+```
+
+### Test-quality observations (toy / tautological contract tests)
+
+- `tests/test_frontier_gauntlet_contract.py` fabricates an `lm_eval` results
+  block containing `correct` / `n` keys that the real harness does not emit
+  (`lm_eval` `results` blocks hold `acc,none` + `acc_stderr,none`). The
+  "exact Wilson from an executed upstream artifact" path is therefore never
+  exercised against real output; real artifacts parse to `ci95: null`.
+- `test_exact_wilson_bounds_match_both_harnesses` compares the two copies of
+  the same formula (frontier and Qwen) with no independent expected constant,
+  and the frontier self-test's `wilson_interval_exact_bounds` checks only the
+  ordering (`0 < lower < 50 < upper < 100`) rather than the exact interval
+  (`50/100 → [40.3832, 59.6168]`).
+- the "planted" controls are numeric thresholds embedded in the record; no
+  planted policy is ever executed, so the check cannot detect a pipeline that
+  inflates scores.
+- `test_deterministic_jsonl_scorecard` serialises a manually injected record
+  twice and compares the two outputs; it never re-validates the report.
+
+### What was rerun in this worktree
+
+- `WUBU_REDTEAM_FRONTIER_MODULE=... WUBU_REDTEAM_QWEN_MODULE=... python3 tests/test_frontier_gauntlet_redteam.py`
+  → `Ran 8 tests, FAILED (failures=8)`; each failure is one of RT-L11-1..6.
+- `python3 tests/test_frontier_gauntlet_redteam.py` on this branch
+  → `Ran 8 tests, OK (skipped=8)` (Lane 9 not merged).
+- Lane 9 artifacts (read-only): sha256 of `fresh.wubu`
+  `0e85785455ae55f7a5c51d1918e8ba566b3ee75d6b5cc2ece14fb220d4ea929b`,
+  `qwen_baseline.json` `661b4083...`, `qwen_manifest.json` `2b8269d6...`,
+  `qwen_baseline_table.jsonl` `d32e0c41...` and the manifest digest
+  `2f231505...` match `docs/FRONTIER_GAUNTLET_BASELINE.md`; all eight Qwen rows
+  match the published table (MMLU-Pro 0/8, GPQA-Diamond 1/8, AIME24/25 0/8,
+  LiveCodeBench 0/8, RULER 1/2, GSM8K 0/8, IFEval 0/8), and every row's
+  `planted_gate_passed` is `false`.
+- `make -j4 all`, `make -j4 fast` under `-Werror`, `./scripts/check_all_headers.sh`,
+  `python3 scripts/wubu_frontier_gauntlet.py --self-test`,
+  `python3 scripts/wubu_qwen_eval.py --self-test`, and
+  `./test_frontier_gauntlet_redteam` (std + sanitizer build).
+
+### What was not rerun
+
+- No retrain of the 107,842-parameter `wubu_fast` checkpoint and no rerun of the
+  offline Qwen smoke baseline (no checkpoint/corpus exists at `76f736d`; the
+  Lane 9 artifacts were only read).
+- No external harness was installed or run (`lm_eval`, `evalplus`,
+  `livecodebench`, `swebench`, RULER), so no frontier score was measured or
+  contradicted.
+- No full `scripts/wubu_regression_eval.sh` (lane policy).
+
+### Verdicts left unchanged
+
+- **D10 / D11 / D12**: `CONFIRMED_WEAKNESS`.
+- **Long-context NIAH / RULER**: `CONFIRMED_WEAKNESS` (2/4 = 50%, one-sided
+  `p = 0.2617`).
+
+### Sources (keenable)
+
+- NIST/SEMATECH e-Handbook 7.2.4.1 — Wilson confidence interval formula:
+  https://itl.nist.gov/div898/handbook/prc/section2/prc241.htm
+- NIST TN 2119 — Wilson interval behaviour at small `n`:
+  https://nvlpubs.nist.gov/nistpubs/TechnicalNotes/NIST.TN.2119.pdf
+- Benchmark literacy (MMLU-Pro 10-way / GPQA 25% / AIME ~0% chance baselines,
+  AIME small-n caveat):
+  https://livesoftlabs.com/blogs/benchmark-literacy-what-mmlu-pro-gpqa-livecodebench-and-aime-measure
+- `lm-evaluation-harness` AIME tasks (`aime24`, `aime25` exist upstream):
+  https://github.com/EleutherAI/lm-evaluation-harness/blob/main/lm_eval/tasks/aime/README.md
+- `Maxwell-Jia/AIME_2024` (train split, `Problem`/`Solution`/`Answer`):
+  https://huggingface.co/datasets/Maxwell-Jia/AIME_2024
+- `math-ai/aime25` (test split, `problem`/`answer`):
+  https://huggingface.co/datasets/math-ai/aime25
