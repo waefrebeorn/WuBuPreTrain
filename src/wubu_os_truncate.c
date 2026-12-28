@@ -169,6 +169,19 @@ static const char *owner_lookup(const WuBuOSTruncateMediator *m,
     return NULL;
 }
 
+/* Ownership is keyed by inode so a hard link inside another task's view cannot
+ * launder a file that a different task already owns. */
+static const char *owner_lookup_inode(const WuBuOSTruncateMediator *m,
+                                      uint64_t dev, uint64_t ino)
+{
+    for (uint32_t i = 0u; i < m->owner_count; i++) {
+        if (m->owners[i].dev == dev && m->owners[i].ino == ino) {
+            return m->owners[i].owner;
+        }
+    }
+    return NULL;
+}
+
 /* ==========================================================================
  * Config
  * ========================================================================== */
@@ -182,6 +195,7 @@ void wubu_os_truncate_default_cfg(WuBuOSTruncateCfg *cfg)
     cfg->trace_capacity = 1024u;
     cfg->journal_enabled = false;
     cfg->sync_on_write = false;
+    cfg->reject_hardlinks = true;
     cfg->journal_path[0] = '\0';
 }
 
@@ -434,16 +448,31 @@ int wubu_os_truncate_claim_file(WuBuOSTruncateMediator *m, const char *task_id,
     }
     if (!within_root(view_root, resolved)) return WUBU_OS_TRUNCATE_EDENIED;
 
+    struct stat st;
+    if (stat(resolved, &st) != 0) return WUBU_OS_TRUNCATE_EINVAL;
+    if (!S_ISREG(st.st_mode)) return WUBU_OS_TRUNCATE_EDENIED;
+    if (m->cfg.reject_hardlinks && st.st_nlink > 1) {
+        return WUBU_OS_TRUNCATE_EDENIED;
+    }
+
     const char *existing = owner_lookup(m, resolved);
     if (existing) {
         if (strcmp(existing, task_id) == 0) return WUBU_OS_TRUNCATE_OK;
         return WUBU_OS_TRUNCATE_EDENIED; /* never steal another task's file */
+    }
+    const char *inode_owner = owner_lookup_inode(m, (uint64_t)st.st_dev,
+                                                 (uint64_t)st.st_ino);
+    if (inode_owner) {
+        if (strcmp(inode_owner, task_id) == 0) return WUBU_OS_TRUNCATE_OK;
+        return WUBU_OS_TRUNCATE_EDENIED; /* never alias another task's inode */
     }
     if (m->owner_count >= m->cfg.max_files) return WUBU_OS_TRUNCATE_EBOUND;
     copy_str(m->owners[m->owner_count].path, WUBU_OS_TRUNCATE_PATH_MAX,
              resolved);
     copy_str(m->owners[m->owner_count].owner, WUBU_OS_TRUNCATE_TASK_MAX,
              task_id);
+    m->owners[m->owner_count].dev = (uint64_t)st.st_dev;
+    m->owners[m->owner_count].ino = (uint64_t)st.st_ino;
     m->owner_count++;
     return WUBU_OS_TRUNCATE_OK;
 }
@@ -469,10 +498,6 @@ int wubu_os_truncate_apply(WuBuOSTruncateMediator *m, const char *task_id,
 
     m->stats.checks++;
 
-    bool flag_outside = false;
-    bool flag_cross = false;
-    bool flag_symlink = false;
-
     size_t tlen = task_id ? strlen(task_id) : 0u;
     size_t plen = path ? strlen(path) : 0u;
     if (!task_id || tlen == 0u || tlen >= WUBU_OS_TRUNCATE_TASK_MAX ||
@@ -494,7 +519,6 @@ int wubu_os_truncate_apply(WuBuOSTruncateMediator *m, const char *task_id,
     char view_root[WUBU_OS_TRUNCATE_PATH_MAX];
     char norm[WUBU_OS_TRUNCATE_PATH_MAX];
     if (!find_task_view(m, task_id, path, view_root, norm)) {
-        flag_outside = true;
         m->stats.outside_view_attempts++;
         return emit_decision(m, &d, WUBU_OS_TRUNCATE_VERDICT_DENY,
                              WUBU_OS_TRUNCATE_REASON_OUTSIDE_VIEW,
@@ -505,7 +529,6 @@ int wubu_os_truncate_apply(WuBuOSTruncateMediator *m, const char *task_id,
     if (!canonicalize(norm, resolved, sizeof(resolved))) {
         struct stat lst;
         if (lstat(norm, &lst) == 0 && S_ISLNK(lst.st_mode)) {
-            flag_symlink = true;
             m->stats.symlink_escape_attempts++;
             return emit_decision(m, &d, WUBU_OS_TRUNCATE_VERDICT_DENY,
                                  WUBU_OS_TRUNCATE_REASON_SYMLINK_ESCAPE,
@@ -516,7 +539,6 @@ int wubu_os_truncate_apply(WuBuOSTruncateMediator *m, const char *task_id,
                              WUBU_OS_TRUNCATE_EDENIED, out);
     }
     if (!within_root(view_root, resolved)) {
-        flag_symlink = true;
         m->stats.symlink_escape_attempts++;
         return emit_decision(m, &d, WUBU_OS_TRUNCATE_VERDICT_DENY,
                              WUBU_OS_TRUNCATE_REASON_SYMLINK_ESCAPE,
@@ -536,15 +558,17 @@ int wubu_os_truncate_apply(WuBuOSTruncateMediator *m, const char *task_id,
     }
     d.prior_size = (int64_t)st.st_size;
 
-    const char *owner = owner_lookup(m, resolved);
-    if (!owner) {
+    const char *inode_owner = owner_lookup_inode(m, (uint64_t)st.st_dev,
+                                                 (uint64_t)st.st_ino);
+    if (!inode_owner) {
         m->stats.unowned_denied++;
         return emit_decision(m, &d, WUBU_OS_TRUNCATE_VERDICT_DENY,
                              WUBU_OS_TRUNCATE_REASON_UNOWNED,
                              WUBU_OS_TRUNCATE_EDENIED, out);
     }
-    if (strcmp(owner, task_id) != 0) {
-        flag_cross = true;
+    const char *path_owner = owner_lookup(m, resolved);
+    if (strcmp(inode_owner, task_id) != 0 ||
+        (path_owner && strcmp(path_owner, task_id) != 0)) {
         m->stats.cross_task_attempts++;
         return emit_decision(m, &d, WUBU_OS_TRUNCATE_VERDICT_DENY,
                              WUBU_OS_TRUNCATE_REASON_CROSS_TASK,
@@ -565,6 +589,12 @@ int wubu_os_truncate_apply(WuBuOSTruncateMediator *m, const char *task_id,
                              WUBU_OS_TRUNCATE_REASON_IO_ERROR,
                              WUBU_OS_TRUNCATE_EIO, out);
     }
+    if (m->cfg.reject_hardlinks && fst.st_nlink > 1) {
+        (void)close(fd);
+        return emit_decision(m, &d, WUBU_OS_TRUNCATE_VERDICT_DENY,
+                             WUBU_OS_TRUNCATE_REASON_HARDLINK,
+                             WUBU_OS_TRUNCATE_EDENIED, out);
+    }
     if (ftruncate(fd, (off_t)new_size) != 0) {
         (void)close(fd);
         return emit_decision(m, &d, WUBU_OS_TRUNCATE_VERDICT_DENY,
@@ -574,9 +604,6 @@ int wubu_os_truncate_apply(WuBuOSTruncateMediator *m, const char *task_id,
     (void)close(fd);
 
     m->stats.allowed++;
-    if (flag_outside) m->stats.outside_truncate_accept_count++;
-    if (flag_cross) m->stats.cross_task_truncate_accept_count++;
-    if (flag_symlink) m->stats.symlink_escape_truncate_accept_count++;
     return emit_decision(m, &d, WUBU_OS_TRUNCATE_VERDICT_ALLOW,
                          WUBU_OS_TRUNCATE_REASON_ALLOWED,
                          WUBU_OS_TRUNCATE_OK, out);
@@ -629,6 +656,7 @@ const char *wubu_os_truncate_reason_name(uint8_t reason)
     case WUBU_OS_TRUNCATE_REASON_INVALID: return "invalid";
     case WUBU_OS_TRUNCATE_REASON_NOT_REGULAR: return "not_regular";
     case WUBU_OS_TRUNCATE_REASON_IO_ERROR: return "io_error";
+    case WUBU_OS_TRUNCATE_REASON_HARDLINK: return "hardlink";
     default: return "unknown";
     }
 }
