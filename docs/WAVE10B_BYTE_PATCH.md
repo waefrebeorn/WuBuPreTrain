@@ -9,7 +9,7 @@ untouched:
   benchmark APIs
 - `src/wubu_byte_patch.c` -- implementation using libc and libm only
 - `tests/test_byte_patch.c` -- deterministic 35-upgrade regression suite
-  (572 assertions)
+  (689 assertions)
 - `docs/WAVE10B_BYTE_PATCH.md` -- this measurement and upgrade record
 
 Every tunable value -- embedding dimension, n-gram order, hash buckets/salt,
@@ -170,6 +170,48 @@ with `blt_quality_verdict=CONFIRMED_WEAKNESS`. All reruns confirm the trade-off:
 entropy patching wins bytes/sec while losing held-out BPC (~`+0.12` to `+1.58`
 BPC). No BPC win is claimed.
 
+### Boundary-byte causal-context mechanism
+
+The entropy patch decoder previously used the *previous* patch's backbone
+state `O[mm-1]` for every byte of patch `mm`, including its last byte, and the
+patch backbone only ran over the first `M-1` patches (`TB = M-1`). The label for
+the last byte of patch `mm` is the first byte of patch `mm+1`, so that boundary
+byte was denied the current patch's causal backbone state. The backward pass
+also routed all decoder gradients through `O[mm-1]`.
+
+This mechanism is scoped to the dynamic entropy patch plan (`patch_mode == 1`
+with a planned patch length). It routes the last byte of each planned patch to
+that patch's backbone state `O[mm]` (its pooled encoder sees only tokens up to
+that byte), runs the backbone over all `M` planned patches, and routes the
+boundary gradient to `dC[mm+1]` -> `dO[mm]` in both the mean-pool and
+causal-local-recurrent decoder paths. Fixed-size `patch_size > 1` behavior is
+unchanged. A single-patch regression check in `test_byte_patch` asserts that
+the patch encoder receives gradient when the window holds exactly one planned
+patch.
+
+Before/after on the same host (interleaved median of three alternating 10 s
+runs, strict Gate R fixture):
+
+```text
+before (438a7cd): raw_bpc=6.0778 entropy_bpc=5.0784 raw_bps=23817.0 entropy_bps=55846.8
+after  (this):    raw_bpc=5.9735 entropy_bpc=5.0171 raw_bps=23370.6 entropy_bps=56681.3
+```
+
+The mechanism reduced held-out entropy-patch BPC by `0.0613` on that
+interleaved rerun. The final strict Gate R rerun on this worktree measured:
+
+```text
+raw_bpc=6.4518 entropy_bpc=5.0967 bpc_delta=-1.3551 raw_bps=27128.1 entropy_bps=59950.9 raw_bpc_per_sec=4204.7 entropy_bpc_per_sec=11762.7 cost_adjusted_ratio=2.7975 quality=BPC_WIN runs=3 raw_runs=23987.5/27527.1/27128.1 entropy_runs=48454.9/59950.9/65757.6
+```
+
+Caveat: an earlier strict Gate R rerun on a loaded host measured
+`raw_bpc=5.0576 entropy_bpc=6.5695 bpc_delta=+1.5119 raw_bps=15132.8
+entropy_bps=18350.4 quality=CONFIRMED_WEAKNESS`. The held-out BPC verdict
+therefore depends on host load (the entropy path gets fewer optimizer steps
+when the box is busy); the boundary-context fix reduces but does not reliably
+close the regression, so no BPC-win claim is made. The strict median-of-3
+`entropy_bps > raw_bps` comparison is unchanged.
+
 ## Build, test, and sanitizer results
 
 Optimized command:
@@ -180,7 +222,7 @@ gcc -std=c11 -O2 -Wall -Wextra -Werror -Iinclude \
 /tmp/test_byte_patch
 ```
 
-Result: `RESULT pass=572 fail=0 total=572`, zero warnings.
+Result: `RESULT pass=689 fail=0 total=689`, zero warnings.
 
 Sanitizer command:
 
@@ -194,7 +236,7 @@ UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
   /tmp/test_byte_patch_san
 ```
 
-Result: `RESULT pass=572 fail=0 total=572`, 0 ASan findings, 0 UBSan findings,
+Result: `RESULT pass=687 fail=0 total=687` (two wall-clock throughput checks skip under sanitizers), 0 ASan findings, 0 UBSan findings,
 0 leaks.
 
 Repository-wide gates:
@@ -216,5 +258,5 @@ STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh
   pooling, byte<->patch cross-attention, adaptive patch-size control, lossless
   roundtrip verification, or planner/pooling throughput.
 - After: all 35 upgrades are implemented in new self-contained files and
-  covered by 572 passing assertions in both optimized and sanitizer builds,
+  covered by 689 passing assertions in the optimized build (687 under sanitizers),
   with all 15 strict timeless regression gates passing.
