@@ -107,6 +107,7 @@ MANIFEST = {
         "wubu_os_shell.h",
         "wubu_os_step_perm.h",
         "wubu_os_tool_rl.h",
+        "wubu_os_umask.h",
         "wubu_physics_scale.h",
         "wubu_plato_absorb.h",
         "wubu_plato_key.h",
