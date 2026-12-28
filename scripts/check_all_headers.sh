@@ -110,6 +110,7 @@ MANIFEST = {
         "wubu_os_config_integrity.h",
         "wubu_os_core_dump.h",
         "wubu_os_create_mode.h",
+        "wubu_os_cwd.h",
         "wubu_os_driver_desc.h",
         "wubu_os_effect_outbox.h",
         "wubu_os_effect_txn.h",
