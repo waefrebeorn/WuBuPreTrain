@@ -121,6 +121,7 @@ MANIFEST = {
         "wubu_os_fs_journal.h",
         "wubu_os_hardlink.h",
         "wubu_os_mediate.h",
+        "wubu_os_mkdir.h",
         "wubu_os_namespace.h",
         "wubu_os_note_prov.h",
         "wubu_os_path_revalidate.h",
