@@ -122,6 +122,7 @@ MANIFEST = {
         "wubu_os_path_revalidate.h",
         "wubu_os_perm_monitor.h",
         "wubu_os_principal.h",
+        "wubu_os_resolved_egress.h",
         "wubu_os_resource_quota.h",
         "wubu_os_restricted_view.h",
         "wubu_os_resume.h",
