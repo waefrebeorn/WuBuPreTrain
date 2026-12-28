@@ -151,6 +151,7 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_os_env_sanitize.c \
         src/wubu_os_fd_inherit.c \
         src/wubu_os_temp_create.c \
+        src/wubu_os_create_mode.c \
         src/wubu_os_resume.c \
         src/wubu_os_train_wiring.c \
         src/wubu_os_fetched.c \
@@ -200,7 +201,7 @@ TEST_SUITES := aether_sync anti_larp ball_moe ball_ssm ball_ttc bitball byte_pat
                wubu_os_effect_outbox wubu_os_cap_delegate wubu_os_fetched wubu_os_taint_log \
                wubu_os_versioned_memory wubu_os_note_prov wubu_os_restricted_view wubu_os_fd_table wubu_os_mediate \
                wubu_os_schedule_restore wubu_os_trusted_clock wubu_os_task_stop wubu_os_error_channel \
-               wubu_os_perm_monitor wubu_os_skill_admit wubu_os_egress wubu_os_token_quota wubu_os_config_integrity wubu_os_sender_auth wubu_os_effect_txn wubu_os_principal wubu_os_driver_desc wubu_os_schema_contract wubu_os_audit_log wubu_os_secret_isolation wubu_os_approval_bind wubu_os_resource_quota wubu_os_path_revalidate wubu_os_namespace wubu_os_env_sanitize wubu_os_resolved_egress wubu_os_fd_inherit wubu_os_temp_create
+               wubu_os_perm_monitor wubu_os_skill_admit wubu_os_egress wubu_os_token_quota wubu_os_config_integrity wubu_os_sender_auth wubu_os_effect_txn wubu_os_principal wubu_os_driver_desc wubu_os_schema_contract wubu_os_audit_log wubu_os_secret_isolation wubu_os_approval_bind wubu_os_resource_quota wubu_os_path_revalidate wubu_os_namespace wubu_os_env_sanitize wubu_os_resolved_egress wubu_os_fd_inherit wubu_os_temp_create wubu_os_create_mode
 TEST_BINS        := $(addprefix test_,$(TEST_SUITES))
 TEST_SAN_BINS    := $(addsuffix _san,$(TEST_BINS))
 TEST_UBSAN_BINS  := $(addsuffix _ubsan,$(TEST_BINS))
@@ -680,6 +681,10 @@ eval-wubuos-fd-inherit: test_wubu_os_fd_inherit
 eval-wubuos-temp-create: test_wubu_os_temp_create
 	python3 scripts/wubu_os_temp_create_gate.py --binary ./test_wubu_os_temp_create \
 	  --json-out $(WUBU_GATE_DIR)/wubuos_temp_create_gate.json
+# Harness-controlled file-creation mode policy for wubuos agents.
+eval-wubuos-create-mode: test_wubu_os_create_mode
+	python3 scripts/wubu_os_create_mode_gate.py --binary ./test_wubu_os_create_mode \
+	  --json-out $(WUBU_GATE_DIR)/wubuos_create_mode_gate.json
 
 # Gate shell-session: persistent sandboxed shell manager (catalog P0 WUBU-0801..0803).
 WUBU_OS_SHELL_MIN_CONTRACT_CASES ?= 13
