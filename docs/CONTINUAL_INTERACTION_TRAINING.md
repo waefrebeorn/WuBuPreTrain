@@ -57,15 +57,91 @@ For each interaction `wubu_continual_interact()` runs:
    optimizer state and hash bit-for-bit unchanged. `wubu_continual_state_hash()`
    is checked in the gate.
 7. **Dynamic scaling.** After a committed interaction, telemetry is computed
-   and `wubu_scale_decide()` may request grow/shrink. The morphism is applied to
-   a second shadow and must not regress target or canary BPC, must remain
-   finite, and must stay below the same ball ceiling. If it fails, live stays
-   at the last verified state. `wubu_continual_scale()` exposes this same
+   and `wubu_scale_decide()` may request grow/shrink. When
+   `scale_cfg.calibrate` is enabled, the session captures a baseline from the
+   canary probe (`wubu_scale_calibrate()`) and compares live telemetry against
+   that baseline through `wubu_scale_decide_calibrated()`. The morphism is
+   applied to a second shadow and must not regress target or canary BPC, must
+   remain finite, and must stay below the same ball ceiling. If it fails, live
+   stays at the last verified state. `wubu_continual_scale()` exposes this same
    contract for callers that drive scaling directly.
 
 All limits, rates, probe sizes, secret/taint vocabularies and scale thresholds
 live in `WuBuContinualCfg`; `wubu_continual_train_default_cfg()` only supplies
 defaults.
+
+## Baseline-calibrated (loss-adaptive) pressure
+
+Absolute thresholds tuned for one model or vocabulary do not transfer: a
+256-byte vocabulary has a predictive-entropy ceiling of `ln(256) = 5.545` nats,
+so the legacy default `entropy_high = 2.5` nats selects `GROW_LOOP` on a
+neutral tiny model. The calibrated mode replaces those absolutes with margins
+relative to the model's own measured baseline:
+
+- `wubu_scale_calibrate()` captures the caller-supplied probe's
+  `WuBuPhysicsTelemetry` into a `WuBuScaleBaseline` (stored in
+  `WuBuContinualSession`, captured lazily from the canary probe and refreshed
+  every `baseline_refresh_every` observations).
+- `wubu_scale_decide_calibrated()` emits `HOLD` while live telemetry stays
+  within the configured margins and grows/shrinks only when it deviates in the
+  pressure/redundancy direction:
+  - rank: `rank_high_margin`, `rank_low_margin` (fraction of `d_model`);
+  - entropy: `entropy_high_margin`, `entropy_low_margin` (nats);
+  - Fisher: `fisher_high_factor` (> 1) and `fisher_low_factor` (0, 1);
+  - boundary pressure: `bn2_margin`;
+  - sustained loss: LACE-style consecutive observations above
+    `baseline_bpc + bpc_deviation`, requiring `bpc_sustain_count`
+    observations.
+- With `calibrate = false`, `continual_scale_internal` calls the unchanged
+  `wubu_scale_decide()` and all `e7653de` numbers reproduce exactly.
+- Invalid calibration configuration (non-positive margins, non-finite values,
+  `fisher_high_factor <= 1`, `fisher_low_factor` outside (0, 1), zero sustain
+  count/refresh cadence/probe sizes, or `min_params > max_params`) fails closed:
+  validation returns an error and the controller returns `HOLD`.
+
+The LACE, model-growth and SparseGrow work motivates this split: LACE monitors
+the model's own sustained loss deviation and expands capacity online without
+labels, replay buffers or external controllers; functional-capacity analysis
+shows parameter count conflates capacity with effective dimensionality, so the
+controller tracks effective rank as well; SparseGrow shows uncontrolled growth
+induces forgetting, so the existing canary/target/BPC rollback guards are kept
+unchanged rather than loosened.
+
+### Measured before/after (calibrated mode)
+
+Model: fresh `WUBU_SCALE_TINY` (`107,842` params, `ctx_len=32`, seed 42), after
+the built-in verified interaction commits (`target 8.301293 -> 5.259895`,
+`canary 7.989576 -> 7.102252`). Probes are 256 bytes with a 64-byte gradient
+probe. "Pressure" is a deterministic pseudo-random byte probe; "low" is a
+repeat of the learned payload text.
+
+| Probe | `eff_rank_fraction` | `entropy` (nats) | `max_bn2` | `fisher` | `bpc` | decision | params | target/canary BPC delta | scale committed |
+| --- | ---: | ---: | ---: | ---: | ---: | --- | --- | ---: | --- |
+| neutral, calibration off | 0.093513 | 5.375087 | 0.460627 | 1.4019e-04 | 7.172492 | `GROW_LOOP` | 107842 | 0 / 0 | no (`BPC guard rejected 7.1023 -> 7.1384`) |
+| neutral, calibrated (baseline = live) | 0.093513 | 5.375087 | 0.460627 | 1.4019e-04 | 7.172492 | `HOLD` | 107842 | 0 / 0 | no (no attempt) |
+| pressure probe | 0.384505 | 5.413807 | 0.467476 | 9.0703e-05 | 8.179742 | `GROW_FFN` | 107842 -> 113986 | 0 / 0 | yes |
+| low-pressure probe | 0.107940 | 5.373677 | 0.451589 | 1.0531e-04 | 5.933050 | `SHRINK_FFN` | 113986 -> 107842 | 0 / 0 | yes |
+
+The pressure probe crosses `rank_high_margin = 0.05` (Δrank `+0.2910`) and the
+grown FFN is exactly function-preserving, so it passes the existing guards.
+The low probe crosses `fisher_low_factor = 0.85` (ratio `0.751x`) with the
+grown capacity relaxed to zero output, so the fold is exact and passes.
+A separate LACE check with `bpc_deviation = 0.25`, `bpc_sustain_count = 2`
+and the rank/entropy/Fisher/BN2 margins configured out of reach returns `HOLD`
+on the first pressure observation and `GROW_FFN` on the second.
+
+Three-seed calibrated end-to-end results (`params 107842 -> 113986 -> 107842`):
+
+| Seed | baseline rank | pressure rank | low rank | baseline Fisher | low Fisher | grow committed | shrink committed | max_bn2 |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 42 | 0.093513 | 0.384505 | 0.107940 | 1.4019e-04 | 1.0531e-04 | yes | yes | 0.437666 |
+| 43 | 0.100132 | 0.426175 | 0.107029 | 1.3356e-04 | 8.6409e-05 | yes | yes | 0.437666 |
+| 44 | 0.236805 | 0.406309 | 0.227349 | 1.5994e-04 | 9.7858e-05 | yes | yes | 0.473467 |
+
+The calibration-off default path is pinned as a regression: on the neutral
+model it still selects `GROW_LOOP` and rolls back under the existing guard
+(seeds 42/43: BPC guard rejection; seed 44: target/canary verification
+rejection), while the calibrated path returns `HOLD` with zero scale attempts.
 
 ## Runtime wiring
 
@@ -90,7 +166,36 @@ defaults.
 # One-shot chat turn offered to the same gate
 ./wubu_fast --load ckpt.wubu --infer-mode chat --prompt "..." --tokens 16 \
   --continual-train --continual-reward 1.0 --continual-canary /tmp/canary.txt
+
+# Baseline-calibrated (loss-adaptive) pressure mode
+./wubu_fast --scale tiny --continual-train --seed 42 \
+  --continual-scale-calibrate \
+  --continual-report /tmp/continual_calibrated.json
 ```
+
+`--continual-scale-calibrate` enables baseline-calibrated relative decisions in
+the `--continual-train`, `--interactive`/`--live` and `--infer-mode chat`
+paths. The relative margins are CLI-overridable and default to:
+
+```
+--continual-scale-rank-high-margin 0.05
+--continual-scale-rank-low-margin 0.03
+--continual-scale-entropy-high-margin 0.25
+--continual-scale-entropy-low-margin 0.25
+--continual-scale-fisher-high-factor 2.0
+--continual-scale-fisher-low-factor 0.5
+--continual-scale-bn2-margin 0.05
+--continual-scale-bpc-deviation 0.05
+--continual-scale-bpc-sustain 2
+--continual-scale-baseline-refresh 64
+--continual-scale-baseline-probe-bytes 256
+--continual-scale-baseline-grad-bytes 64
+```
+
+Existing `--scale-*` flags (`--scale-eff-rank-high`, `--scale-bn2-thresh`,
+`--scale-ffn-step`, etc.) are forwarded into `WuBuContinualCfg.scale_cfg` on
+every continual path. `--physics-scale off` still disables scaling for those
+paths when given explicitly.
 
 Without `--continual-payload`/`--continual-response`/`--continual-canary` the
 built-in deterministic fixture is still used, preserving the original smoke
@@ -177,27 +282,59 @@ verified win; it does not drop failing seeds.
 
 ## Dynamic grow and shrink
 
-The scale fixture forces `eff_rank_high = 0.0` to exercise rank-saturated grow
-and `eff_rank_low = 1.0` to exercise low-pressure relaxation shrink. After the
-grow commit, newly added FFN capacity is represented as relaxed (zero-output)
-capacity before the shrink decision, matching the low-pressure relaxation case.
-Both morphisms passed the same canary/target/ball contract:
+The calibrated fixture no longer sets absolute thresholds to force a
+decision. It captures the canary baseline on the model's own state, then feeds
+two deterministic probes whose measured telemetry deviates from that baseline:
+
+- **Grow:** a high-entropy/high-rank probe raises `eff_rank_fraction` by
+  `+0.291` (seed 42) and `bpc` by `+1.007`, crossing the configured relative
+  margins. The controller selects `GROW_FFN`, widening `d_ff` 128 -> 144,
+  exactly function-preserving, so the existing canary/target/BPC guards pass.
+- **Shrink:** after the grown capacity is relaxed to zero output, a learned
+  low-pressure probe lowers Fisher to `0.751x` the baseline (seed 42),
+  crossing `fisher_low_factor = 0.85`. The controller selects `SHRINK_FFN`,
+  folding back to 128. Because the removed neurons are exactly zero, the fold
+  is bit-exact and the guard passes.
 
 | Event | Params | d_ff | max_bn2 | Canary BPC change | Target BPC change |
 |---|---:|---:|---:|---:|---:|
-| Grow (`GROW_FFN`) | 107,842 -> 113,986 | 128 -> 144 | 0.447825 | 0.000000 | 0.000000 |
-| Shrink (`SHRINK_FFN`) | 113,986 -> 107,842 | 144 -> 128 | 0.447825 | 0.000000 | 0.000000 |
+| Grow (`GROW_FFN`) | 107,842 -> 113,986 | 128 -> 144 | 0.437666 | 0.000000 | 0.000000 |
+| Shrink (`SHRINK_FFN`) | 113,986 -> 107,842 | 144 -> 128 | 0.437666 | 0.000000 | 0.000000 |
 
 The gate requires `scale_grow_fired = 1`, `scale_shrink_fired = 1`, finite
-state, `max_bn2 < 0.80`, and `scale_canary_regression <= 0.0`.
+state, `max_bn2 < 0.80`, and `scale_canary_regression <= 0.0`; it now also
+requires `calibrated_neutral_hold = 1`, `calibrated_default_grow_loop = 1`,
+`calibrated_disabled_exact = 1`, `calibrated_invalid_margin_rejected = 1`,
+`calibrated_lace_grow_triggered = 1`, and at least three calibrated seeds that
+commit both grow and shrink.
+
+## Report extension
+
+`wubu_continual_write_report()` keeps every existing `session`/`last` field and
+appends a `scale_calibration` object containing the baseline validity and
+observation/sustain counters, the configured relative margins, the captured
+baseline telemetry (`effective_rank_fraction`, `entropy`, `max_bn2`,
+`fisher_rao_trace`, `bpc`, `n_params`, `captured_step`) and the last observed
+live telemetry. The baseline is stored in `WuBuContinualSession`, not in
+caller-managed global state.
+
+## Sources
+
+- LACE: Loss-Adaptive Capacity Expansion for Continual Learning,
+  <https://arxiv.org/abs/2603.28611>
+- What Does Model Growth Really Add? Functional Capacity Beyond Parameter Count,
+  <https://arxiv.org/html/2607.14571v2>
+- SparseGrow: Overcoming Growth-Induced Forgetting in Task-Agnostic Continual
+  Learning, <https://arxiv.org/abs/2408.10566>
 
 ## Verification commands
 
 ```bash
 make -j4 all && make -j4 fast          # 0 warnings under -Werror
 ./scripts/check_all_headers.sh         # 74 headers (includes the new header)
-./test_continual_train                 # 29 checks, 0 failures
+./test_continual_train                 # 48 checks, 0 failures
 ./test_continual_train_san             # ASan + UBSan + LSan, 0 findings
+./test_physics_scale                   # 113 checks, 0 failures
 make eval-continual-train              # Gate CT including planted-failure self-tests
 python3 scripts/wubu_wiring_audit.py   # module reachable, no unwired flags
 python3 scripts/wubu_plumber_check.py  # 75/75 wired
@@ -211,12 +348,20 @@ python3 scripts/wubu_plumber_check.py  # 75/75 wired
 - Three seeds is a smoke-level multi-seed proof, not a statistical claim.
   The gate deliberately fails if any seed misses the win rather than selecting
   successful seeds.
-- The grow/shrink proof forces the decision: the test sets `eff_rank_high = 0.0`
-  to force grow and `eff_rank_low = 1.0` to force shrink, and the grow/shrink
-  canary change on that fixture is `0.000000`. That proves the guarded morphism
-  and rollback contract, not live pressure-driven scaling; do not describe it
-  as live pressure-driven scaling without measuring it without forced
-  thresholds.
+- The calibrated grow/shrink proof uses deterministic synthetic probes whose
+  measured telemetry clearly crosses the configured relative margins, rather
+  than absolute forced thresholds. It proves the relative controller and the
+  guarded morphism contract on those probes; it is not a claim that arbitrary
+  live chat traffic will trigger the correct scale direction.
+- The calibrated shrink path uses a learned low-pressure probe and a configured
+  `fisher_low_factor = 0.85` (default is the more conservative `0.5`); the
+  default margin would HOLD on that probe. The decision is still relative to
+  the model's own baseline, but do not describe the default margins as
+  validated on every workload.
+- The calibrated growth occurs when the live probe deviates from the stored
+  baseline; the baseline refreshes every `baseline_refresh_every` observations
+  (default 64) and the session stores it directly, so no caller-managed global
+  state is involved.
 - The default canary is built from the same `alpha beta gamma delta` token
   vocabulary as the taught sequence (held-out ordering, not a genuinely disjoint
   corpus). Keep that caveat until a disjoint held-out canary is measured.

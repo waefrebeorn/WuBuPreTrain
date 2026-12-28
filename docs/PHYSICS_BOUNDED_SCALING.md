@@ -139,3 +139,88 @@ d_ff=128` after 80 deterministic training steps):
 * **Live telemetry**: effective rank participation ratio `3.8675`
   (fraction `0.0604`), null-space ratio `0.9396`, Fisher-Rao trace
   `4.248e-05`, boundary pressure `0.5370`, `P_eff = 7.73`.
+
+## Baseline-calibrated (loss-adaptive) pressure mode
+
+Absolute thresholds do not transfer across models or vocabularies. The
+controller therefore exposes a reusable baseline calibration API:
+
+```c
+void wubu_scale_baseline_init(WuBuScaleBaseline *baseline);
+int  wubu_scale_config_validate(const WuBuScaleConfig *cfg);
+int  wubu_scale_calibrate(const WuBuModel *m,
+                          const uint8_t *probe, size_t probe_len,
+                          const WuBuScaleConfig *cfg,
+                          WuBuPhysicsTracker *tracker,
+                          WuBuScaleBaseline *out);
+WuBuScaleDecision wubu_scale_decide_calibrated(const WuBuModel *m,
+                                               const WuBuScaleConfig *cfg,
+                                               const WuBuPhysicsTelemetry *tel,
+                                               WuBuScaleBaseline *baseline);
+```
+
+`wubu_scale_calibrate()` captures a caller-supplied probe's
+`WuBuPhysicsTelemetry` as a `WuBuScaleBaseline`. With `cfg.calibrate = true`,
+`wubu_scale_decide_calibrated()` compares live telemetry against that baseline
+and returns `HOLD` unless a relative margin is crossed:
+
+| Config field | Direction | Default |
+| --- | --- | ---: |
+| `rank_high_margin` / `rank_low_margin` | `eff_rank_fraction` ± margin | `0.05` / `0.03` |
+| `entropy_high_margin` / `entropy_low_margin` | entropy ± margin (nats) | `0.25` / `0.25` |
+| `fisher_high_factor` / `fisher_low_factor` | Fisher >= baseline × factor / <= baseline × factor | `2.0` / `0.5` |
+| `bn2_margin` | `max_bn2` + margin | `0.05` |
+| `bpc_deviation` + `bpc_sustain_count` | LACE-style sustained loss deviation | `0.05` / `2` |
+| `baseline_refresh_every` | observations between baseline refreshes | `64` |
+| `baseline_probe_bytes` / `baseline_grad_bytes` | baseline probe sizes | `256` / `64` |
+
+Validation rejects non-finite/negative/zero margins, `fisher_high_factor <= 1`,
+`fisher_low_factor` outside `(0, 1)`, zero sustain count/refresh cadence/probe
+sizes and `min_params > max_params`; `wubu_scale_decide_calibrated()` fails
+closed to `HOLD` and `wubu_scale_calibrate()` returns an error. When
+`calibrate = false`, `wubu_scale_decide()` and the legacy absolute-threshold
+path are untouched and reproduce the `e7653de` measurements exactly.
+
+The continual loop stores the baseline in `WuBuContinualSession` and captures
+it lazily from the canary probe (or a caller-supplied probe when configured),
+refreshing it on the configured cadence. Every existing guard is unchanged:
+the morphism still runs on a shadow, exact growth parity/BPC checks still
+apply, and the canary/target/BPC/ball rollback contract still gates commit.
+
+### Measured reference (seed 42, 107,842-param tiny model)
+
+Probe sizes 256 bytes / 64 gradient bytes; baseline captured from the canary
+after the verified interaction commit (`bpc 7.172492`).
+
+| Probe | `eff_rank_fraction` | `entropy` | `max_bn2` | `fisher` | `bpc` | decision |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| baseline (canary) | 0.093513 | 5.375087 | 0.460627 | 1.4019e-04 | 7.172492 | — |
+| pressure probe (pseudo-random bytes) | 0.384505 | 5.413807 | 0.467476 | 9.0703e-05 | 8.179742 | `GROW_FFN` |
+| low-pressure probe (repeated learned payload) | 0.107940 | 5.373677 | 0.451589 | 1.0531e-04 | 5.933050 | `SHRINK_FFN` (with `fisher_low_factor = 0.85`) |
+
+The calibrated pressure probe grew `107842 -> 113986` and the low-pressure
+probe folded `113986 -> 107842`, both with zero target/canary BPC change and
+`max_bn2 = 0.437666 < 0.80`. With calibration off the same neutral model still
+selects `GROW_LOOP` and rolls back under the existing BPC guard.
+
+### Sources
+
+- LACE: Loss-Adaptive Capacity Expansion for Continual Learning,
+  <https://arxiv.org/abs/2603.28611>
+- What Does Model Growth Really Add? Functional Capacity Beyond Parameter
+  Count, <https://arxiv.org/html/2607.14571v2>
+- SparseGrow: Overcoming Growth-Induced Forgetting in Task-Agnostic Continual
+  Learning, <https://arxiv.org/abs/2408.10566>
+
+### Caveats
+
+- The relative margins are configuration defaults validated on the tiny model
+  and deterministic probes; they are not claimed to be optimal for every
+  workload. The decision is neutral (HOLD) when live telemetry matches the
+  captured baseline, and invalid configuration fails closed.
+- The calibrated growth/shrink reference relies on exact function-preserving
+  growth and exact fold of relaxed (zero-output) capacity. A general fold can
+  still slightly perturb BPC, in which case the unchanged rollback guard
+  rejects it.
+- Growth-induced forgetting is still a risk for any non-exact growth path;
+  SparseGrow's caution is why the canary/target/BPC guards were not relaxed.
