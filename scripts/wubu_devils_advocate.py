@@ -1080,13 +1080,51 @@ def chief_judge(charge, repo_root, audit) -> dict:
             verdict = "REBUTTED_WITH_PROOF"
             fix = "None."
     elif cid == "D03":
-        if numbers.get("resident_recall_bucket_present") and numbers.get("evicted_paged_recall_bucket_present"):
+        live_run = {}
+        try:
+            import subprocess as _sp, tempfile as _tf, json as _js
+            _out = _tf.mktemp(suffix=".json")
+            _r = _sp.run(
+                ["python3", str(Path(repo_root) / "scripts" / "wubu_longctx_1m_live.py"),
+                 "--bin", str(Path(repo_root) / "wubu_fast"),
+                 "--checkpoint", "/tmp/wubu_paged_ckpt.wubu",
+                 "--context-bytes", "2048,8192", "--needles", "2", "--seed", "42",
+                 "--paged-page-bytes", "512", "--paged-resident-frac", "0.25",
+                 "--paged-top-k", "1", "--paged-needle-depths", "0.1,0.9",
+                 "--out", _out],
+                capture_output=True, text=True, timeout=600)
+            if _r.returncode == 0 and Path(_out).is_file():
+                _d = _js.loads(Path(_out).read_text())
+                h = _d.get("checkpoint_niah_paged") or {}
+                split_ok = bool(
+                    h.get("resident_recall") is not None
+                    and h.get("evicted_paged_recall") is not None
+                    and h.get("evicted_reload_confirmed") is True)
+                live_run = {
+                    "live_paged_execution": bool(h.get("paging_executed")),
+                    "live_eviction_and_reload": bool(
+                        h.get("evictions", 0) > 0
+                        and h.get("reloads", 0) > 0
+                        and h.get("evicted_reload_confirmed") is True),
+                    "live_recall_split_by": (
+                        "measured_page_residency" if split_ok else ""),
+                    "live_report_path": _out,
+                }
+        except Exception:
+            live_run = {"live_error": True}
+        numbers.update(live_run)
+        paged_ok = (
+            live_run.get("live_paged_execution") is True
+            and live_run.get("live_eviction_and_reload") is True
+            and live_run.get("live_recall_split_by") == "measured_page_residency"
+        )
+        if paged_ok:
             verdict = "REBUTTED_WITH_PROOF"
             fix = "None; keep the resident/evicted recall buckets in the scorecard and sniff suite."
         else:
             verdict = "NEEDS_STRONGER_GATE"
-            fix = ("Add a paged/evicted depth bucket to the NIAH harness and fail Gate S if "
-                   "resident accuracy collapses vs paged recall or the depth gap exceeds 50pp.")
+            fix = ("Run the live paged NIAH harness and require measured resident/evicted "
+                   "recall with confirmed evicted-page reloads.")
     elif cid == "D04":
         if numbers.get("peak_rss_recorded") and numbers.get("retained_kv_budget_recorded"):
             verdict = "REBUTTED_WITH_PROOF"
