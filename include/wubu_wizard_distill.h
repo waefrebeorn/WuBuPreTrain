@@ -347,6 +347,8 @@ typedef struct {
     double   outcome_weight_min;
     double   outcome_weight_max;
     double   teacher_gate_margin;   /* required oracle-NLL gain to distill a position */
+    uint32_t consensus_samples;     /* k tutor rollouts per question; <2 => gate off */
+    double   consensus_threshold;   /* required modal answer fraction in (0,1]      */
     bool     drift_control;         /* measure the matched zero-kept control run  */
 
     /* ---- geometry (caller supplied) ---- */
@@ -407,6 +409,13 @@ typedef struct {
      * distilled; the rest keep the student's own distribution (zero KL pull). */
     size_t   teacher_gate_positions_kept;
     size_t   teacher_gate_positions_skipped;
+    /* Consensus gate: k independent tutor rollouts from the privileged view
+     * must agree on the modal answer before a question is distilled. */
+    size_t   consensus_questions_total;
+    size_t   consensus_questions_passed;
+    size_t   consensus_questions_rejected;
+    size_t   consensus_positions_passed;
+    size_t   consensus_positions_rejected;
     uint64_t feedback_leak_count;
     bool     feedback_isolated;
     uint64_t student_view_digest;
@@ -454,6 +463,16 @@ int  wubu_wizard_self_teacher_outcome_weight(
 bool wubu_wizard_self_teacher_gate_position(
     const WuBuWizardSelfTeacherConfig *cfg,
     double student_nll, double teacher_nll);
+
+/* Consensus gate over k sampled tutor answers.  A question passes when its
+ * modal answer group covers at least consensus_threshold * consensus_samples
+ * and at least two rollouts agree.  consensus_samples <= 1 disables the gate
+ * (returns true).  answer_lens[i] == 0 marks an invalid/abstaining rollout.
+ * Invalid configuration or non-finite thresholds fail closed (false). */
+bool wubu_wizard_self_teacher_consensus_gate(
+    const WuBuWizardSelfTeacherConfig *cfg,
+    const uint8_t *const *answers, const size_t *answer_lens,
+    size_t n_answers, size_t *out_modal);
 
 /* Full privileged self-teacher run with hard numeric gates.  Returns 0 only
  * when every gate passes (including zero feedback leakage). */

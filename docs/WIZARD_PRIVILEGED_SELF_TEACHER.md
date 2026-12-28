@@ -377,6 +377,107 @@ the seed-42 default result (`+0.00776555372`, of which
 `+0.005406628165` is gate distillation and `+0.002358925555` is drift) are
 unchanged.
 
+## Consensus-gated privileged self-teacher (Phase 21 Lane 3)
+
+Primary sources:
+
+- **GATES** — *Self-Distillation under Privileged Context with Consensus
+  Gating* (arXiv:2602.20574, <https://arxiv.org/abs/2602.20574>): sample `k`
+  tutor rollouts per question, keep a question only when at least `tau` of
+  them agree on the same final answer, and let questions below threshold
+  contribute zero loss.
+- **OPSD** — *On-Policy Self-Distillation* (arXiv:2601.18734,
+  <https://arxiv.org/abs/2601.18734>): a single model is both teacher (with
+  privileged context) and student (question only), and the per-token
+  divergence is minimised along the student's own rollouts. This is the
+  on-policy KL this loop already applies; consensus gating is layered on top
+  of it.
+
+Mechanism in this repo:
+
+- `WuBuWizardSelfTeacherConfig::consensus_samples` (`k`) and
+  `consensus_threshold` (modal fraction in `(0, 1]`) are config/CLI fields
+  (`--consensus-samples`, `--consensus-threshold`). `k < 2` disables the
+  gate. Defaults are `k = 3` and `threshold = 0.5`, i.e. at least 2 of 3
+  tutor rollouts must agree on the same answer.
+- Before an accepted student trajectory is distilled, the frozen teacher
+  samples `k` rollouts from the privileged view
+  (`[marker][feedback][prompt]`), stopping on `outcome_terminator`. Tutor
+  sampling uses its own deterministic RNG stream derived from `seed`, so the
+  student's rollout stream is unchanged. Incomplete or
+  reasoning-only tutor rollouts (cap hit, missing terminator, fewer than
+  `min_outcome_tokens` answer bytes, or all whitespace) abstain.
+- `wubu_wizard_self_teacher_consensus_gate()` passes a question only when the
+  modal answer group covers at least `ceil(threshold * k)` rollouts and at
+  least two rollouts agree; non-finite or out-of-range thresholds fail
+  closed.
+- Questions without consensus keep the student's own target row at every
+  answer position (zero KL pull). Inside a consensus-passed question the
+  existing teacher-quality gate (`teacher_nll + margin < student_nll`) still
+  decides position by position, so the zero-kept control (`--teacher-gate-margin
+  1e9`, `kept = 0`, `mean_kl = 0`) and the `control_bpc` / `drift_gain` /
+  `distill_gain` split are unchanged. `teacher_gate_positions_kept` counts
+  positions that pass both gates, and `kept + skipped == oracle_nll_positions`
+  still holds. The report adds `consensus_questions_total/passed/rejected` and
+  `consensus_positions_passed/rejected`.
+
+CLI example (default gate on; add `--consensus-samples 0` to reproduce L22):
+
+```sh
+./wubu_wizard_train --self-teacher \
+    --steps 40 --batch 8 \
+    --warmup-steps 60 --warmup-lr 0.003 --lr-warmup-steps 4 \
+    --lr 0.00002 --lr-min 0.00002 --temperature 2.0 \
+    --max-trajectory-tokens 4 --min-outcome-tokens 2 --feedback-tokens 3 \
+    --outcome-weight-base 1.0 --outcome-weight-scale 0.5 \
+    --outcome-weight-min 0.0 --outcome-weight-max 2.0 \
+    --teacher-gate-margin 0.0 \
+    --consensus-samples 3 --consensus-threshold 0.5 \
+    --eval-tokens 20000 --seed 42 --report self_teacher_report.json
+```
+
+### Measured before/after (tiny preset, 40 steps, `teacher_gate_margin = 0.0`)
+
+Before = L22 default (single-rollout gate, consensus disabled via
+`--consensus-samples 0`; reproduced bit-for-bit on all five seeds).
+After = consensus gate on (`--consensus-samples 3 --consensus-threshold 0.5`).
+Identical geometry, warmup, steps, held-out window and seeds; no baseline
+was changed.
+
+| seed | arm | baseline_bpc | control_bpc | student_bpc | bpc_gain | drift_gain | distill_gain | consensus q | kept / positions |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 42 | before | `1.133487876` | `1.13112895` | `1.125722322` | `+0.00776555372` | `+0.002358925555` | `+0.005406628165` | — | `114 / 242` |
+| 42 | consensus | `1.133487876` | `1.13112895` | `1.130455344` | `+0.003032532262` | `+0.002358925555` | `+0.0006736067073` | `24 / 78` | `36 / 271` |
+| 43 | before | `1.051631547` | `1.049793868` | `1.053121977` | `-0.001490430028` | `+0.001837679219` | `-0.003328109248` | — | `138 / 284` |
+| 43 | consensus | `1.051631547` | `1.049793868` | `1.050229957` | `+0.001401590046` | `+0.001837679219` | `-0.0004360891727` | `20 / 84` | `30 / 291` |
+| 44 | before | `0.9416795609` | `0.9604680671` | `0.941773023` | `-0.00009346214747` | `-0.01878850623` | `+0.01869504409` | — | `116 / 232` |
+| 44 | consensus | `0.9416795609` | `0.9604680671` | `0.9422329372` | `-0.0005533763655` | `-0.01878850623` | `+0.01823512987` | `27 / 70` | `41 / 249` |
+| 7 | before | `0.9452495576` | `0.9446979478` | `0.9451619714` | `+0.00008758624804` | `+0.0005516098532` | `-0.0004640236052` | — | `82 / 184` |
+| 7 | consensus | `0.9452495576` | `0.9446979478` | `0.9505787495` | `-0.005329191841` | `+0.0005516098532` | `-0.005880801694` | `11 / 52` | `12 / 177` |
+| 99 | before | `1.062549122` | `1.084668604` | `1.061310745` | `+0.001238377308` | `-0.02211948197` | `+0.02335785928` | — | `106 / 224` |
+| 99 | consensus | `1.062549122` | `1.084668604` | `1.06470323` | `-0.002154107729` | `-0.02211948197` | `+0.01996537424` | `22 / 73` | `37 / 250` |
+
+`bpc_gain == drift_gain + distill_gain` holds for every row. `--consensus-samples 0`
+reproduces the L22 before numbers exactly for all five seeds, so the
+single-rollout path and the matched zero-kept control remain compatible.
+
+**CONFIRMED_WEAKNESS (Phase 21 Lane 3):** consensus gating does **not** fix the
+remaining seed losses. Under the default consensus gate, seeds 44
+(`bpc_gain = -0.0005533763655`), 7 (`-0.005329191841`) and 99
+(`-0.002154107729`) regress vs. their matched baselines and return exit
+status 1 under `min_bpc_gain = 0`; seed 44's loss grew from
+`-0.00009346214747` and seeds 7 and 99 flipped from small wins to losses.
+Seed 43's loss is fixed (`-0.001490430028` → `+0.001401590046`) and seed 42
+remains positive but smaller (`+0.00776555372` → `+0.003032532262`). The
+consensus gate also cuts the number of distilled positions (seed 42:
+`36 / 271` vs `114 / 242`), and the agreement signal is weak for this tiny
+byte model because the privileged view is still out of distribution (the
+Lane 8 diagnosis is unchanged): agreement among tutor rollouts does not
+imply the privileged teacher is better than the student. A spot check of
+`k = 4` and `k = 8` at threshold `0.5` on seed 42 gave `+0.001273550389` and
+`-0.006179653457` (both below `k = 3`); no seed sweep was run for those
+settings and they were not adopted.
+
 ## Known weaknesses (unchanged)
 
 - D10/D11/D12 and long-context NIAH `2/4 = 50%`, one-sided `p = 0.2617` remain

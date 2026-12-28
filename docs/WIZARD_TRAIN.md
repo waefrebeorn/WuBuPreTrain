@@ -99,8 +99,13 @@ without an external teacher: a frozen copy of the current policy scores the
 student's rollouts while conditioning on environment feedback that the
 student forward pass never sees, the distillation weight is scaled by a
 measured outcome advantage, and truncated / reasoning-only trajectories are
-rejected and counted. See
+rejected and counted. Consensus gating (`--consensus-samples k`,
+`--consensus-threshold F`; default `k = 3`, `F = 0.5`) requires the tutor's
+`k` privileged rollouts to agree before a question is distilled; questions
+without consensus contribute zero KL. `--consensus-samples 0` disables the
+gate and reproduces the single-rollout L22 path. See
 [`docs/WIZARD_PRIVILEGED_SELF_TEACHER.md`](WIZARD_PRIVILEGED_SELF_TEACHER.md)
 for the API, CLI, invariants, and the exact measured before/after held-out BPC
 (short run: `1.133487876 → 1.125722322`, gain `+0.00776555372` with the
-teacher-quality gate; `feedback_leak_count = 0`).
+teacher-quality gate; `feedback_leak_count = 0`; consensus-gated arm
+`1.133487876 → 1.130455344`, gain `+0.003032532262`).
