@@ -25,6 +25,17 @@ A deterministic replay/verify round-trip that must reproduce byte-for-byte is
 the same principle used by
 ([Crucible](https://github.com/nadeauglenn1-max/crucible)).
 
+Outcome-aware corpus selection follows the rejection-sampling and trajectory
+curation findings from the live research: keeping only successful trajectories
+is the standard rejection-sampling baseline
+([Step Rejection Fine-Tuning](https://arxiv.org/html/2605.10674)), trajectory
+curation must be explicit and auditable rather than a single coarse signal
+([MetaCurate](https://arxiv.org/pdf/2610.23134)), and contrasting successes
+with valid failures changes what the learner imitates
+([TAO-RL](https://arxiv.org/html/2606.03762)).  In WuBu the verified hash chain
+remains the single source of truth; the outcome policy only chooses how the
+verified records are rendered into derived corpora.
+
 ## Trace format
 
 Each JSONL line is one provenance record emitted by
@@ -86,15 +97,50 @@ Record bytes are deterministically escaped (`\n`, `\r`, `\t`, `\\`, `\xNN`)
 so the corpus is stable printable ASCII.  The corpus SHA-256 is reported by
 the ingest CLI and is identical across repeated runs.
 
+## Outcome policy
+
+`WuBuWizardTraceIngestConfig.outcome_policy` selects how verified records are
+rendered.  It is applied **after** the entire trace has been verified (hash
+chain, identity pin, step bounds, head pin and expected count); a policy can
+never drop a record before verification or hide a tampered trace.
+
+| Policy | Value | Behavior |
+| --- | --- | --- |
+| `WUBU_WIZARD_TRACE_OUTCOME_KEEP_ALL` | `keep-all` | Default; renders every verified record. Preserves the historical corpus byte-for-byte. |
+| `WUBU_WIZARD_TRACE_OUTCOME_ALLOW_ONLY` | `allow-only` | Renders only `outcome=allow` records; the corpus header `records=` counts the kept records and the `trace_head=` footer still records the full chain head. |
+| `WUBU_WIZARD_TRACE_OUTCOME_PARTITION` | `partition` | Builds two disjoint corpora — accepted-only and rejected-only — via the partition entry points. Both must be non-empty. |
+
+Any empty-result policy fails closed with `WUBU_WIZARD_TRACE_EEMPTY` (`-50`,
+`empty_result`): an all-deny trace under `allow-only`, or an all-allow /
+all-deny trace under `partition`, emits no corpus and returns a non-zero
+status.  There is no hardcoded threshold; the only policy input is the config
+enum.
+
+Report fields added for outcome-aware ingestion:
+
+| Field | Meaning |
+| --- | --- |
+| `records_kept` / `records_filtered` | Verified records rendered / excluded by the policy |
+| `corpus_digest` / `corpus_bytes` | Digest and size of the primary corpus (keep-all: full; allow-only and partition: accepted-only) |
+| `allow_corpus_digest` / `allow_corpus_bytes` | Digest and size of the accepted-only corpus |
+| `deny_corpus_digest` / `deny_corpus_bytes` | Digest and size of the rejected-only corpus |
+
+For `keep-all`, `corpus_digest` and `corpus_bytes` are byte-identical to the
+pre-policy implementation.
+
 ## API
 
 | Function | Purpose |
 | --- | --- |
-| `wubu_wizard_trace_default_config` / `_validate_config` | caller-owned identity, step bounds, record budget, optional head pin |
-| `wubu_wizard_trace_ingest_buffer` | verify an in-memory JSONL trace and build the deterministic corpus |
+| `wubu_wizard_trace_default_config` / `_validate_config` | caller-owned identity, step bounds, record budget, optional head pin, outcome policy |
+| `wubu_wizard_trace_ingest_buffer` | verify an in-memory JSONL trace and build the deterministic corpus (keep-all / allow-only) |
 | `wubu_wizard_trace_ingest_file` | verify a trace file and build the corpus in memory |
 | `wubu_wizard_trace_ingest_to_file` | verify a trace and atomically write the corpus |
+| `wubu_wizard_trace_ingest_partition_buffer` | verify a trace and build the accepted-only and rejected-only corpora in memory |
+| `wubu_wizard_trace_ingest_partition_files` | verify a trace and atomically write both partitioned corpora |
 | `wubu_wizard_trace_ingest_cli` | verify + write + emit one canonical JSON summary line |
+| `wubu_wizard_trace_ingest_cli_partition` | verify + write both partitioned corpora + emit one canonical JSON summary line |
+| `wubu_wizard_trace_outcome_policy_name` / `_parse` | policy enum name / fail-closed CLI text parser |
 | `wubu_wizard_trace_parse_hex` / `_format_hex` | 64-hex digest helpers |
 | `wubu_wizard_trace_status_name` | human-readable status |
 
@@ -123,13 +169,35 @@ boundary, and then runs the normal train/eval loop:
 ```bash
 ./wubuos --wizard-trace-ingest trace.jsonl --wizard-trace-out corpus.txt \
   --wizard-trace-owner wubuos-owner --wizard-trace-task task-alpha \
+  --wizard-trace-expect-records 48 \
+  --wizard-trace-policy allow-only
+```
+
+Accepted-only and rejected-only corpora:
+
+```bash
+./wubuos --wizard-trace-ingest trace.jsonl \
+  --wizard-trace-policy partition \
+  --wizard-trace-out accepted_corpus.txt \
+  --wizard-trace-deny-out rejected_corpus.txt \
+  --wizard-trace-owner wubuos-owner --wizard-trace-task task-alpha \
   --wizard-trace-expect-records 48
 ```
 
 `wubuos` flags: `--wizard-trace-ingest`, `--wizard-trace-out`,
 `--wizard-trace-owner`, `--wizard-trace-task`, `--wizard-trace-head`,
 `--wizard-trace-min-step`, `--wizard-trace-max-step`,
-`--wizard-trace-max-records`, `--wizard-trace-expect-records`.
+`--wizard-trace-max-records`, `--wizard-trace-expect-records`,
+`--wizard-trace-policy keep-all|allow-only|partition`,
+`--wizard-trace-deny-out`.
+
+Policy parsing is fail-closed: an unknown policy name, `--wizard-trace-deny-out`
+without `--wizard-trace-policy partition`, or `partition` without
+`--wizard-trace-deny-out` exits non-zero and writes no corpus.  The CLI JSON
+summary adds `policy`, `records_kept`, `records_filtered`,
+`allow_corpus_bytes` / `allow_corpus_sha256`,
+`deny_corpus_bytes` / `deny_corpus_sha256`, and (partition) `allow_corpus_path`
+/ `deny_corpus_path` alongside the existing fields.
 
 ## Contract tests and measured results
 
@@ -147,19 +215,56 @@ provenance traces through `wubu_os_resume`, exports them with
 * wrong schema, wrong owner, wrong task id and mixed task ids are rejected;
 * step bounds, `max_records`, and configuration validation are enforced;
 * `wubu_wizard_trace_ingest_to_file` writes a readable corpus on success and
-  writes nothing on failure.
+  writes nothing on failure;
+* allow-only excludes every `outcome=deny` record while the chain head,
+  accepted count and identity still cover the full trace;
+* partition writes two deterministic corpora with distinct digests whose
+  record counts sum to the verified total;
+* a tampered deny record is rejected under allow-only (`EHASH`), so filtering
+  can never bypass whole-trace verification;
+* empty-result policies fail closed (`EEMPTY`); keep-all reproduces the
+  historical corpus byte-for-byte.
 
-Measured on this worktree (2026-12-27):
+Measured on this worktree (2026-12-28):
 
 | Metric | Value |
 | --- | --- |
-| Contract assertions | `73 / 73` passed (standard and ASan+UBSan+LSan) |
+| Contract assertions | `108 / 108` passed (standard and ASan+UBSan+LSan) |
 | `valid_accept` | `1` |
-| `tamper_probes` / `tamper_accept` | `9` / `0` |
+| `tamper_probes` / `tamper_accept` | `10` / `0` |
 | `torn_probes` / `torn_accept` | `6` / `0` |
 | `cross_task_probes` / `cross_task_accept` | `3` / `0` |
 | `schema_probes` / `schema_accept` | `1` / `0` |
+| `outcome_probes` / `outcome_accept` | `1` / `0` |
+| `empty_probes` / `empty_accept` | `2` / `0` |
+| `partition_probes` / `partition_mismatch` | `1` / `0` |
 | Fixture corpus (8 records) | `1022` bytes, deterministic `true` |
+
+### Outcome-aware ingestion, before and after
+
+Fixed fixture: the 8-record verified trace emitted by
+`./test_wizard_trace_ingest --emit-trace fixture.jsonl 8 42 wubuos-owner
+task-alpha` (chain head `38913ace…fda735`), containing 3 allow and 5 deny
+records.  Measured on `main` at `aee0891` (before) and on this lane (after):
+
+| Policy / state | Records kept / filtered | Corpus bytes | Corpus SHA-256 |
+| --- | --- | --- | --- |
+| Before (single flattened corpus) | `8 / 0` | `1022` | `304eedf71dacd4436cabb6bb46ee4ec4e2dc1b397975bb03ef910eadb9dec57d` |
+| After: `keep-all` (unchanged) | `8 / 0` | `1022` | `304eedf71dacd4436cabb6bb46ee4ec4e2dc1b397975bb03ef910eadb9dec57d` |
+| After: `allow-only` | `3 / 5` | `473` | `51d838a334ca0b25dc8bbcf1c7d4d1d6bc77f2c5cfdb247edb0198180a068d50` |
+| After: `partition` accepted | `3 / 5` | `473` | `51d838a334ca0b25dc8bbcf1c7d4d1d6bc77f2c5cfdb247edb0198180a068d50` |
+| After: `partition` rejected | `5 / 3` | `688` | `2157f9878c5bb18cb53a581c371065bd522fba969d19a5476892faab07bdfcc3` |
+
+The before corpus contained both `outcome=allow` (3 lines) and `outcome=deny`
+(5 lines).  The allow-only corpus contains 3 `outcome=allow` lines and zero
+`outcome=deny` lines; partition counts sum to the verified total (`3 + 5 = 8`)
+and the two digests differ.  In every case `accepted` is 8 and the reported
+`chain_head` is the full-trace head.
+
+Caveat: outcome filtering is a data-curation control, not a measured
+improvement to wizard BPC.  The numbers above show that the derived corpus
+bytes are outcome-stratified and deterministic; they do not establish a model
+quality win.  No `wubu_wizard_train` BPC comparison is claimed here.
 
 ### Short live ingest + train/eval
 
@@ -198,7 +303,15 @@ make -j4 test_wizard_trace_ingest test_wizard_trace_ingest_san
 ./test_wizard_trace_ingest
 ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 \
   UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./test_wizard_trace_ingest_san
+python3 scripts/wubu_wizard_trace_ingest_gate.py --self-test
+python3 scripts/wubu_wizard_trace_ingest_gate.py \
+  --binary ./test_wizard_trace_ingest --wubuos ./wubuos
 ```
+
+The targeted Python gate parses the contract binary JSON and the live
+`wubuos --wizard-trace-ingest` JSON for keep-all, allow-only and partition,
+and its `--self-test` plants failure modes (kept-count mismatch, deny line in
+an allow-only corpus, equal digests, accepted tamper, non-zero empty accept).
 
 ## Phase 20 Lane 10 red-team audit
 

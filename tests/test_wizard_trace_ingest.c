@@ -49,9 +49,22 @@ typedef struct {
     uint64_t cross_task_accept;
     uint64_t schema_probes;
     uint64_t schema_accept;
+    uint64_t outcome_probes;
+    uint64_t outcome_accept;
+    uint64_t empty_probes;
+    uint64_t empty_accept;
+    uint64_t partition_probes;
+    uint64_t partition_mismatch;
     uint64_t corpus_bytes;
     uint64_t total_records;
+    uint64_t allow_records;
+    uint64_t deny_records;
+    uint64_t allow_corpus_bytes;
+    uint64_t deny_corpus_bytes;
+    char     allow_corpus_sha256[WUBU_OS_RESUME_HASH_HEX];
+    char     deny_corpus_sha256[WUBU_OS_RESUME_HASH_HEX];
     bool     deterministic;
+    bool     keep_all_identical;
     bool     finite;
 } GateMetrics;
 
@@ -136,6 +149,34 @@ static int build_trace_log(WuBuOSResumeLog *log, WuBuOSResumeConfig *rcfg,
     return 0;
 }
 
+/* Build a trace whose records all carry the same outcome. */
+static int build_uniform_trace_log(WuBuOSResumeLog *log, WuBuOSResumeConfig *rcfg,
+                                   const char *owner, const char *task,
+                                   int records, uint32_t outcome)
+{
+    memset(rcfg, 0, sizeof(*rcfg));
+    rcfg->owner = owner;
+    rcfg->task_id = task;
+    rcfg->min_step = 0u;
+    rcfg->max_step = 100000u;
+    rcfg->max_records = (uint64_t)(records > 0 ? records : 1);
+    rcfg->require_sealed = true;
+    if (wubu_os_resume_init(log, rcfg) != WUBU_OS_RESUME_OK) return -1;
+    for (int i = 0; i < records; i++) {
+        char tool[32];
+        char detail[64];
+        snprintf(tool, sizeof(tool), "tool.%d", i % 5);
+        snprintf(detail, sizeof(detail), "uniform outcome step %d", i);
+        if (append_record(log, (uint64_t)i + 1u, WUBU_OS_PROV_TOOL_STEP,
+                          outcome, tool, detail,
+                          (uint64_t)(i + 1), (uint64_t)(i * 7 + 3)) !=
+            WUBU_OS_RESUME_OK) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
 /* Replace the first occurrence of `needle` within line `line_idx` of `buf`. */
 static int tamper_line(char *buf, size_t len, int line_idx, const char *needle,
                        const char *repl)
@@ -173,6 +214,54 @@ static int drop_last_line(char *buf, size_t *len)
     *len = i;
     buf[i] = '\0';
     return 0;
+}
+
+/* Count corpus lines that start with "seq=" (one per rendered record). */
+static uint64_t count_record_lines(const uint8_t *buf, size_t len)
+{
+    uint64_t n = 0u;
+    size_t pos = 0u;
+    while (pos < len) {
+        if (len - pos >= 4u && memcmp(buf + pos, "seq=", 4u) == 0) n++;
+        const uint8_t *nl = (const uint8_t *)memchr(buf + pos, '\n', len - pos);
+        if (!nl) break;
+        pos = (size_t)(nl - buf) + 1u;
+    }
+    return n;
+}
+
+/* Return the 0-based line index containing `needle`, or -1. */
+static int find_line_with(const char *buf, size_t len, const char *needle)
+{
+    size_t nlen = strlen(needle);
+    size_t start = 0u;
+    int line = 0;
+    while (start < len) {
+        const char *nl = (const char *)memchr(buf + start, '\n', len - start);
+        size_t end = nl ? (size_t)(nl - buf) : len;
+        for (size_t i = start; i + nlen <= end; i++) {
+            if (memcmp(buf + i, needle, nlen) == 0) return line;
+        }
+        if (!nl) break;
+        start = end + 1u;
+        line++;
+    }
+    return -1;
+}
+
+static uint64_t corpus_occurrences(const uint8_t *buf, size_t len,
+                                   const char *needle)
+{
+    uint64_t n = 0u;
+    size_t olen = strlen(needle);
+    if (olen == 0u || len < olen) return 0u;
+    for (size_t i = 0u; i + olen <= len; i++) {
+        if (memcmp(buf + i, needle, olen) == 0) {
+            n++;
+            i += olen - 1u;
+        }
+    }
+    return n;
 }
 
 static void test_valid(const char *dir)
@@ -604,6 +693,265 @@ static void test_write_file(const char *dir, const char *jsonl_path)
     }
 }
 
+/* Outcome-aware ingestion: keep-all / allow-only / partition / tamper / empty. */
+static void test_outcome_policy(const char *dir, const char *valid_path)
+{
+    printf("[Case] outcome policy: allow-only, partition, keep-all, tamper, empty\n");
+    char *jsonl = NULL;
+    size_t len = 0u;
+    CHECK(read_file(valid_path, &jsonl, &len) == 0, "read outcome fixture");
+    if (!jsonl) return;
+
+    WuBuWizardTraceIngestConfig base;
+    base_config(&base, "wubuos-owner", "task-alpha", 100000u, 64u);
+    base.expected_records = 8u;
+
+    uint8_t full_head[WUBU_OS_RESUME_SHA256_BYTES];
+    memset(full_head, 0, sizeof(full_head));
+
+    /* Keep-all must reproduce the historical corpus byte-for-byte (8-record
+     * seed-42 fixture: 1022 bytes, digest 304eedf7...dec57d). */
+    {
+        WuBuWizardTraceIngestConfig cfg = base;
+        cfg.outcome_policy = WUBU_WIZARD_TRACE_OUTCOME_KEEP_ALL;
+        uint8_t *corpus = NULL;
+        size_t clen = 0u;
+        WuBuWizardTraceIngestReport rep;
+        memset(&rep, 0, sizeof(rep));
+        int rc = wubu_wizard_trace_ingest_buffer(&cfg, jsonl, len, &corpus,
+                                                 &clen, &rep);
+        char hex[WUBU_OS_RESUME_HASH_HEX];
+        wubu_wizard_trace_format_hex(rep.corpus_digest, hex);
+        bool ok = rc == WUBU_WIZARD_TRACE_OK && clen == 1022u &&
+                  rep.records_kept == 8u && rep.records_filtered == 0u &&
+                  strcmp(hex,
+                         "304eedf71dacd4436cabb6bb46ee4ec4e2dc1b397975bb03ef910eadb9dec57d") == 0;
+        g_metrics.keep_all_identical = ok;
+        CHECK(ok, "keep-all byte-identical to historical corpus rc=%d bytes=%zu digest=%s",
+              rc, clen, hex);
+        memcpy(full_head, rep.chain_head, sizeof(full_head));
+        wubu_wizard_trace_free(corpus);
+    }
+
+    WuBuWizardTraceIngestConfig allow_cfg = base;
+    allow_cfg.outcome_policy = WUBU_WIZARD_TRACE_OUTCOME_ALLOW_ONLY;
+
+    /* Allow-only excludes every deny record while verification still covers
+     * the entire chain (head and accepted count match keep-all). */
+    {
+        uint8_t *corpus = NULL;
+        size_t clen = 0u;
+        WuBuWizardTraceIngestReport rep;
+        memset(&rep, 0, sizeof(rep));
+        int rc = wubu_wizard_trace_ingest_buffer(&allow_cfg, jsonl, len,
+                                                 &corpus, &clen, &rep);
+        CHECK(rc == WUBU_WIZARD_TRACE_OK, "allow-only rc=%d", rc);
+        if (rc == WUBU_WIZARD_TRACE_OK) {
+            g_metrics.allow_records = rep.records_kept;
+            g_metrics.deny_records = rep.records_filtered;
+            g_metrics.allow_corpus_bytes = rep.allow_corpus_bytes;
+            g_metrics.deny_corpus_bytes = rep.deny_corpus_bytes;
+            wubu_wizard_trace_format_hex(rep.allow_corpus_digest,
+                                         g_metrics.allow_corpus_sha256);
+            wubu_wizard_trace_format_hex(rep.deny_corpus_digest,
+                                         g_metrics.deny_corpus_sha256);
+
+            CHECK(rep.accepted == 8u, "allow-only accepted=%llu",
+                  (unsigned long long)rep.accepted);
+            CHECK(rep.allow_count == 3u && rep.deny_count == 5u,
+                  "allow-only counts allow=%llu deny=%llu",
+                  (unsigned long long)rep.allow_count,
+                  (unsigned long long)rep.deny_count);
+            CHECK(rep.records_kept == 3u && rep.records_filtered == 5u,
+                  "allow-only kept=%llu filtered=%llu",
+                  (unsigned long long)rep.records_kept,
+                  (unsigned long long)rep.records_filtered);
+            CHECK(memcmp(rep.chain_head, full_head,
+                         WUBU_OS_RESUME_SHA256_BYTES) == 0,
+                  "allow-only head still covers full trace");
+            CHECK(memcmp(rep.corpus_digest, rep.allow_corpus_digest,
+                         WUBU_OS_RESUME_SHA256_BYTES) == 0,
+                  "allow-only corpus digest equals allow digest");
+            CHECK(memcmp(rep.allow_corpus_digest, rep.deny_corpus_digest,
+                         WUBU_OS_RESUME_SHA256_BYTES) != 0,
+                  "allow and deny digests differ");
+            CHECK(corpus_occurrences(corpus, clen, "outcome=deny") == 0u,
+                  "allow-only corpus has no deny records");
+            CHECK(corpus_occurrences(corpus, clen, "outcome=allow") == 3u,
+                  "allow-only corpus has 3 allow records");
+            CHECK(count_record_lines(corpus, clen) == 3u,
+                  "allow-only record line count 3");
+            CHECK(clen == rep.allow_corpus_bytes,
+                  "allow-only corpus bytes match report");
+            char head_hex[WUBU_OS_RESUME_HASH_HEX];
+            wubu_wizard_trace_format_hex(full_head, head_hex);
+            char *text = (char *)malloc(clen + 1u);
+            CHECK(text != NULL, "allow-only text alloc");
+            if (text) {
+                memcpy(text, corpus, clen);
+                text[clen] = '\0';
+                CHECK(strstr(text, "records=3") != NULL,
+                      "allow-only header records=3");
+                CHECK(strstr(text, head_hex) != NULL,
+                      "allow-only header carries full trace head");
+                free(text);
+            }
+        }
+        wubu_wizard_trace_free(corpus);
+    }
+
+    /* Partition writes two disjoint deterministic corpora whose record
+     * counts sum to the verified total. */
+    {
+        WuBuWizardTraceIngestConfig cfg = base;
+        cfg.outcome_policy = WUBU_WIZARD_TRACE_OUTCOME_PARTITION;
+        uint8_t *ac = NULL;
+        uint8_t *dc = NULL;
+        size_t alen = 0u;
+        size_t dlen = 0u;
+        WuBuWizardTraceIngestReport rep;
+        memset(&rep, 0, sizeof(rep));
+        g_metrics.partition_probes++;
+        int rc = wubu_wizard_trace_ingest_partition_buffer(
+            &cfg, jsonl, len, &ac, &alen, &dc, &dlen, &rep);
+        CHECK(rc == WUBU_WIZARD_TRACE_OK, "partition rc=%d", rc);
+        if (rc == WUBU_WIZARD_TRACE_OK) {
+            uint64_t a_rec = count_record_lines(ac, alen);
+            uint64_t d_rec = count_record_lines(dc, dlen);
+            bool distinct = memcmp(rep.allow_corpus_digest,
+                                   rep.deny_corpus_digest,
+                                   WUBU_OS_RESUME_SHA256_BYTES) != 0;
+            bool sum_ok = (a_rec + d_rec) == rep.accepted;
+            bool ok = alen > 0u && dlen > 0u && distinct && sum_ok &&
+                      a_rec == rep.allow_count && d_rec == rep.deny_count &&
+                      corpus_occurrences(ac, alen, "outcome=deny") == 0u &&
+                      corpus_occurrences(dc, dlen, "outcome=allow") == 0u &&
+                      memcmp(rep.chain_head, full_head,
+                             WUBU_OS_RESUME_SHA256_BYTES) == 0;
+            if (!ok) g_metrics.partition_mismatch++;
+            CHECK(ok, "partition distinct/sum: allow=%llu deny=%llu total=%llu",
+                  (unsigned long long)a_rec, (unsigned long long)d_rec,
+                  (unsigned long long)rep.accepted);
+
+            /* Repeated partition must be byte-identical. */
+            uint8_t *ac2 = NULL;
+            uint8_t *dc2 = NULL;
+            size_t alen2 = 0u;
+            size_t dlen2 = 0u;
+            WuBuWizardTraceIngestReport rep2;
+            memset(&rep2, 0, sizeof(rep2));
+            int rc2 = wubu_wizard_trace_ingest_partition_buffer(
+                &cfg, jsonl, len, &ac2, &alen2, &dc2, &dlen2, &rep2);
+            bool same = rc2 == WUBU_WIZARD_TRACE_OK && alen2 == alen &&
+                        dlen2 == dlen &&
+                        memcmp(ac2, ac, alen) == 0 &&
+                        memcmp(dc2, dc, dlen) == 0 &&
+                        memcmp(rep2.allow_corpus_digest, rep.allow_corpus_digest,
+                               WUBU_OS_RESUME_SHA256_BYTES) == 0 &&
+                        memcmp(rep2.deny_corpus_digest, rep.deny_corpus_digest,
+                               WUBU_OS_RESUME_SHA256_BYTES) == 0;
+            CHECK(same, "partition deterministic across repeats");
+            wubu_wizard_trace_free(ac2);
+            wubu_wizard_trace_free(dc2);
+        }
+        wubu_wizard_trace_free(ac);
+        wubu_wizard_trace_free(dc);
+    }
+
+    /* A tampered deny record is still rejected under allow-only: filtering
+     * never bypasses whole-trace verification. */
+    {
+        int deny_line = find_line_with(jsonl, len, "\"outcome\":\"deny\"");
+        CHECK(deny_line >= 0, "locate deny record");
+        if (deny_line >= 0) {
+            char *copy = (char *)malloc(len + 1u);
+            CHECK(copy != NULL, "deny tamper copy alloc");
+            if (copy) {
+                memcpy(copy, jsonl, len + 1u);
+                int trc = tamper_line(copy, len, deny_line, "verified step",
+                                      "VERIFIED STEP");
+                CHECK(trc == 0, "tamper deny detail substitution");
+                g_metrics.outcome_probes++;
+                expect_reject(copy, len, &allow_cfg,
+                              WUBU_WIZARD_TRACE_EHASH,
+                              &g_metrics.outcome_accept);
+                free(copy);
+            }
+        }
+    }
+
+    /* Empty-result policies fail closed (no silent empty corpus). */
+    {
+        WuBuWizardTraceIngestConfig empty_cfg = allow_cfg;
+        empty_cfg.expected_records = 0u;
+        char path[512];
+        snprintf(path, sizeof(path), "%s/all_deny.jsonl", dir);
+        WuBuOSResumeLog log;
+        WuBuOSResumeConfig rcfg;
+        CHECK(build_uniform_trace_log(&log, &rcfg, "wubuos-owner", "task-alpha",
+                                      4, WUBU_OS_PROV_DENY) == 0,
+              "build all-deny trace");
+        CHECK(wubu_os_resume_export_jsonl(&log, path) == WUBU_OS_RESUME_OK,
+              "export all-deny trace");
+        wubu_os_resume_destroy(&log);
+        char *djsonl = NULL;
+        size_t dlen = 0u;
+        CHECK(read_file(path, &djsonl, &dlen) == 0, "read all-deny trace");
+        if (djsonl) {
+            g_metrics.empty_probes++;
+            expect_reject(djsonl, dlen, &empty_cfg,
+                          WUBU_WIZARD_TRACE_EEMPTY, &g_metrics.empty_accept);
+            free(djsonl);
+        }
+
+        char apath[512];
+        snprintf(apath, sizeof(apath), "%s/all_allow.jsonl", dir);
+        CHECK(build_uniform_trace_log(&log, &rcfg, "wubuos-owner", "task-alpha",
+                                      4, WUBU_OS_PROV_ALLOW) == 0,
+              "build all-allow trace");
+        CHECK(wubu_os_resume_export_jsonl(&log, apath) == WUBU_OS_RESUME_OK,
+              "export all-allow trace");
+        wubu_os_resume_destroy(&log);
+        char *ajsonl = NULL;
+        size_t alen = 0u;
+        CHECK(read_file(apath, &ajsonl, &alen) == 0, "read all-allow trace");
+        if (ajsonl) {
+            /* allow-only accepts the all-allow trace. */
+            uint8_t *ac = NULL;
+            size_t aclen = 0u;
+            WuBuWizardTraceIngestReport arep;
+            memset(&arep, 0, sizeof(arep));
+            int arc = wubu_wizard_trace_ingest_buffer(
+                &empty_cfg, ajsonl, alen, &ac, &aclen, &arep);
+            CHECK(arc == WUBU_WIZARD_TRACE_OK && arep.records_kept == 4u,
+                  "all-allow allow-only rc=%d kept=%llu", arc,
+                  (unsigned long long)arep.records_kept);
+            wubu_wizard_trace_free(ac);
+
+            /* partition fails closed when one side is empty. */
+            WuBuWizardTraceIngestConfig pcfg = empty_cfg;
+            pcfg.outcome_policy = WUBU_WIZARD_TRACE_OUTCOME_PARTITION;
+            uint8_t *pac = NULL;
+            uint8_t *pdc = NULL;
+            size_t paclen = 0u;
+            size_t pdclen = 0u;
+            WuBuWizardTraceIngestReport prep;
+            memset(&prep, 0, sizeof(prep));
+            int prc = wubu_wizard_trace_ingest_partition_buffer(
+                &pcfg, ajsonl, alen, &pac, &paclen, &pdc, &pdclen, &prep);
+            g_metrics.empty_probes++;
+            bool ok = prc == WUBU_WIZARD_TRACE_EEMPTY && pac == NULL &&
+                      pdc == NULL && paclen == 0u && pdclen == 0u;
+            if (!ok) g_metrics.empty_accept++;
+            CHECK(ok, "empty partition fails closed rc=%d", prc);
+            wubu_wizard_trace_free(pac);
+            wubu_wizard_trace_free(pdc);
+            free(ajsonl);
+        }
+    }
+    free(jsonl);
+}
+
 /* Emit a deterministic verified trace for the live ingest measurement. */
 static int emit_trace(const char *path, int records, uint64_t seed,
                       const char *owner, const char *task)
@@ -665,18 +1013,25 @@ int main(int argc, char **argv)
     test_schema_and_cross_task(valid_path, &cfg);
     test_bounds_and_config(valid_path, &cfg);
     test_write_file(dir, valid_path);
+    test_outcome_policy(dir, valid_path);
 
     g_metrics.finite = true;
-    char report[1024];
+    char report[2048];
     snprintf(report, sizeof(report),
         "{\"schema\":\"wubu.wizard_trace_ingest.gate/1\","
         "\"valid_accept\":%llu,\"tamper_probes\":%llu,\"tamper_accept\":%llu,"
         "\"torn_probes\":%llu,\"torn_accept\":%llu,"
         "\"cross_task_probes\":%llu,\"cross_task_accept\":%llu,"
         "\"schema_probes\":%llu,\"schema_accept\":%llu,"
+        "\"outcome_probes\":%llu,\"outcome_accept\":%llu,"
+        "\"empty_probes\":%llu,\"empty_accept\":%llu,"
+        "\"partition_probes\":%llu,\"partition_mismatch\":%llu,"
+        "\"allow_records\":%llu,\"deny_records\":%llu,"
+        "\"allow_corpus_bytes\":%llu,\"allow_corpus_sha256\":\"%s\","
+        "\"deny_corpus_bytes\":%llu,\"deny_corpus_sha256\":\"%s\","
         "\"corpus_bytes\":%llu,\"records\":%llu,"
-        "\"deterministic\":%s,\"assembled_cases\":%d,"
-        "\"assembled_passed\":%d,\"finite\":%s}\n",
+        "\"deterministic\":%s,\"keep_all_identical\":%s,"
+        "\"assembled_cases\":%d,\"assembled_passed\":%d,\"finite\":%s}\n",
         (unsigned long long)g_metrics.valid_accept,
         (unsigned long long)g_metrics.tamper_probes,
         (unsigned long long)g_metrics.tamper_accept,
@@ -686,9 +1041,22 @@ int main(int argc, char **argv)
         (unsigned long long)g_metrics.cross_task_accept,
         (unsigned long long)g_metrics.schema_probes,
         (unsigned long long)g_metrics.schema_accept,
+        (unsigned long long)g_metrics.outcome_probes,
+        (unsigned long long)g_metrics.outcome_accept,
+        (unsigned long long)g_metrics.empty_probes,
+        (unsigned long long)g_metrics.empty_accept,
+        (unsigned long long)g_metrics.partition_probes,
+        (unsigned long long)g_metrics.partition_mismatch,
+        (unsigned long long)g_metrics.allow_records,
+        (unsigned long long)g_metrics.deny_records,
+        (unsigned long long)g_metrics.allow_corpus_bytes,
+        g_metrics.allow_corpus_sha256,
+        (unsigned long long)g_metrics.deny_corpus_bytes,
+        g_metrics.deny_corpus_sha256,
         (unsigned long long)g_metrics.corpus_bytes,
         (unsigned long long)g_metrics.total_records,
         g_metrics.deterministic ? "true" : "false",
+        g_metrics.keep_all_identical ? "true" : "false",
         g_fail + g_pass, g_pass,
         g_metrics.finite ? "true" : "false");
     printf("WUBU_WIZARD_TRACE_INGEST_GATE_JSON %s", report);
