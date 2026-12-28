@@ -8443,6 +8443,15 @@ int main(int argc, char **argv)
                     print_continual_result("chat-continual", &res);
                 else
                     fprintf(stderr, "ERROR: chat continual update failed (rc=%d)\n", crc);
+                if (crc == WUBU_CONTINUAL_TRAIN_OK && res.committed && save_explicit) {
+                    if (wubu_save(&m, save_path, save_opt) != 0) {
+                        fprintf(stderr, "ERROR: cannot save checkpoint %s\n", save_path);
+                        free(canary_owned);
+                        wubu_free(&m);
+                        return 1;
+                    }
+                    printf("  saved checkpoint: %s\n", save_path);
+                }
                 free(canary_owned);
             }
             wubu_free(&m);
@@ -8473,7 +8482,10 @@ int main(int argc, char **argv)
                 wubu_continual_session_init(&csess);
             }
             printf("WuBu %s REPL (type text + Enter; commands: /save%s, Ctrl+D to quit)\n",
-                   live_mode ? "LIVE-USE + LIVE-ADAPT" : "Interactive",
+                   live_mode
+                       ? (continual_repl ? "LIVE-USE (continual-gated)"
+                                         : "LIVE-USE + LIVE-ADAPT")
+                       : "Interactive",
                    continual_repl ? ", /accept [reward]" : "");
             char line[1024];
             char out[4096];
@@ -8542,7 +8554,7 @@ int main(int argc, char **argv)
                     wubu_generate(&m, line, gen_tokens, temp, top_p, seed++, out, sizeof(out), &tps);
                     printf("%s\n[%.1f tok/s]", out, tps);
                 }
-                if (live_mode && l >= 4u) {
+                if (live_mode && !continual_repl && l >= 4u) {
                     double bpc0 = 0.0, bpc1 = 0.0, bn2 = 0.0;
                     if (wubu_adapt_online(&m, (const uint8_t *)line, l, adapt_steps, adapt_lr, &bpc0, &bpc1, &bn2) == 0) {
                         printf(" [live-adapt %d steps: BPC %.4f -> %.4f | bn2=%.4f | step=%llu]",
