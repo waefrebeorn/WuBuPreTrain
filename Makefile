@@ -139,6 +139,7 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_os_error_channel.c \
         src/wubu_os_token_quota.c \
         src/wubu_os_sender_auth.c \
+        src/wubu_os_effect_txn.c \
         src/wubu_os_tool_rl.c \
         src/wubu_os_shell.c \
         src/wubu_os_step_perm.c \
@@ -186,7 +187,7 @@ TEST_SUITES := aether_sync anti_larp ball_moe ball_ssm ball_ttc bitball byte_pat
                wubu_os_effect_outbox wubu_os_cap_delegate wubu_os_fetched wubu_os_taint_log \
                wubu_os_versioned_memory wubu_os_note_prov wubu_os_restricted_view wubu_os_fd_table wubu_os_mediate \
                wubu_os_schedule_restore wubu_os_trusted_clock wubu_os_task_stop wubu_os_error_channel \
-               wubu_os_perm_monitor wubu_os_skill_admit wubu_os_egress wubu_os_token_quota wubu_os_config_integrity wubu_os_sender_auth
+               wubu_os_perm_monitor wubu_os_skill_admit wubu_os_egress wubu_os_token_quota wubu_os_config_integrity wubu_os_sender_auth wubu_os_effect_txn
 TEST_BINS        := $(addprefix test_,$(TEST_SUITES))
 TEST_SAN_BINS    := $(addsuffix _san,$(TEST_BINS))
 TEST_UBSAN_BINS  := $(addsuffix _ubsan,$(TEST_BINS))
@@ -232,7 +233,7 @@ SERIAL_BATCH   := $(filter $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(T
         eval-wubuos-taint-log eval-wubuos-versioned-memory eval-wubuos-note-prov eval-wubuos-restricted-view \
         eval-wubuos-fd-table eval-wubuos-mediate eval-wubuos-schedule-restore eval-wubuos-trusted-clock \
         eval-wubuos-task-stop eval-wubuos-error-channel eval-wubuos-perm-monitor eval-wubuos-skill-admit \
-        eval-wubuos-egress eval-wubuos-token-quota eval-wubuos-config-integrity eval-wubuos-sender-auth
+        eval-wubuos-egress eval-wubuos-token-quota eval-wubuos-config-integrity eval-wubuos-sender-auth eval-effect-txn
 all: wubu_pretrain wubu wubuos wubu_wizard_train wubu_os_view $(CORE_TEST_BINS)
 	@set -e; for f in wubu_pretrain wubu wubuos wubu_wizard_train wubu_os_view $(CORE_TEST_BINS); do \
 	  test -s "$$f" || { echo "ERROR: missing or empty artifact $$f" >&2; exit 1; }; \
@@ -491,6 +492,25 @@ eval-wubuos-schedule-restore: test_wubu_os_schedule_restore
 	python3 scripts/wubu_os_schedule_restore_gate.py \
 	  --binary ./test_wubu_os_schedule_restore \
 	  --json-out $(WUBU_GATE_DIR)/wubuos_schedule_restore_gate.json
+# wubuos concurrent effect-transaction contract gate (merge-train registered).
+WUBU_EFFECT_TXN_MAX_VIOLATIONS        ?= 0
+WUBU_EFFECT_TXN_MIN_CONTRACT_PCT      ?= 100.0
+WUBU_EFFECT_TXN_MIN_COMMITS           ?= 1
+WUBU_EFFECT_TXN_MIN_CONFLICT_ABORTS   ?= 1
+WUBU_EFFECT_TXN_MIN_ABORTED           ?= 1
+WUBU_EFFECT_TXN_MIN_LOCK_CONTENTIONS  ?= 1
+WUBU_EFFECT_TXN_MIN_WORKERS           ?= 2
+eval-effect-txn: test_wubu_os_effect_txn
+	python3 scripts/wubu_os_effect_txn_gate.py \
+	  --binary ./test_wubu_os_effect_txn \
+	  --max-violations $(WUBU_EFFECT_TXN_MAX_VIOLATIONS) \
+	  --min-contract-percent $(WUBU_EFFECT_TXN_MIN_CONTRACT_PCT) \
+	  --min-commits $(WUBU_EFFECT_TXN_MIN_COMMITS) \
+	  --min-conflict-aborts $(WUBU_EFFECT_TXN_MIN_CONFLICT_ABORTS) \
+	  --min-aborted $(WUBU_EFFECT_TXN_MIN_ABORTED) \
+	  --min-lock-contentions $(WUBU_EFFECT_TXN_MIN_LOCK_CONTENTIONS) \
+	  --min-workers $(WUBU_EFFECT_TXN_MIN_WORKERS) \
+	  --json-out $(WUBU_GATE_DIR)/wubu_os_effect_txn_gate.json
 
 # Gate AE: multi-pool AetherHub sync (Plato's Key absorption) + Omni curation.
 # Every threshold is overridable from the environment or the command line.
