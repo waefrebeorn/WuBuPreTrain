@@ -213,7 +213,7 @@ CONFIG_SPEC = {
     "gate_ah_model_iters":     {"default": 2000,  "type": "int",   "min": 1,      "max": 100000},
     "gate_ai_steps":            {"default": 300,    "type": "int",   "min": 1,     "max": 100000},
     "gate_ai_tasks":            {"default": 40,     "type": "int",   "min": 1,     "max": 10000},
-    "gate_ai_min_task_success_pct": {"default": 60.0, "type": "float", "min": 0.0, "max": 100.0},
+    "gate_ai_min_task_success_pct": {"default": 90.0, "type": "float", "min": 0.0, "max": 100.0},
     "gate_ai_min_gain_pp":      {"default": 10.0,   "type": "float", "min": 0.0,   "max": 100.0},
     "gate_ai_min_reward_auc":   {"default": 0.80,   "type": "float", "min": 0.0,   "max": 1.0},
     "gate_ai_max_brier":        {"default": 0.20,   "type": "float", "min": 0.0,   "max": 1.0},

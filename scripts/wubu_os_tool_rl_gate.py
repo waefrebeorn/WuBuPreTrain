@@ -256,9 +256,9 @@ def _good_report(args):
         "metrics": {
             "steps": args.steps,
             "held_out_tasks": args.tasks,
-            "held_out_task_success_pct": 90.0,
+            "held_out_task_success_pct": 95.0,
             "control_task_success_pct": 5.0,
-            "task_gain_pp": 85.0,
+            "task_gain_pp": 90.0,
             "reward_auc": 0.99,
             "reward_brier": 0.01,
             "control_auc": 0.0,
@@ -348,7 +348,7 @@ def main(argv=None):
     parser.add_argument("--timeout", type=int, default=900)
     parser.add_argument("--steps", type=int, default=300)
     parser.add_argument("--tasks", type=int, default=40)
-    parser.add_argument("--min-task-success-pct", type=float, default=60.0)
+    parser.add_argument("--min-task-success-pct", type=float, default=90.0)
     parser.add_argument("--min-gain-pp", type=float, default=10.0)
     parser.add_argument("--min-reward-auc", type=float, default=0.80)
     parser.add_argument("--max-brier", type=float, default=0.20)

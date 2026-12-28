@@ -24,7 +24,10 @@ re-implemented.
 * **Multi-turn tasks** (`wubu_os_tool_rl_task_generate`): each task has
   `episode_turns` turns, one designated tool per turn, a deterministic pool of
   `candidates_per_turn` candidate expressions (one exact match plus
-  distractors), and an exact final answer (the sum of the turn values).
+  distractors), and an exact final answer (the sum of the turn values).  Each
+  turn renders a task instruction naming the designated tool
+  (`WuBuOsToolRlTurnSpec.instruction`); the expected value, correct candidate
+  index and final answer stay verifier-only and are never read by the policy.
 * **Rollouts** (`wubu_os_tool_rl_rollout`): the planner selects one candidate
   per turn, emits the `{"tool":"...","expr":"...","slot":N}` envelope, submits
   `WUBU_OS_SYSCALL_TOOL_EXEC` through `wubu_os_submit` + `wubu_os_run_pending`,
@@ -64,15 +67,37 @@ rejects reward/verifier disagreement (`WUBU_OS_TOOL_RL_EDISAGREE`).
 
 ## Planner policy and GRPO training
 
-`WuBuOsToolRlPolicy` is a small softmax planner over candidate features
-(`bias`, `exact value match`, `designated tool match`).  A fresh policy is
-uniform (the random/SFT control).  `wubu_os_tool_rl_grpo_train`:
+`WuBuOsToolRlPolicy` is a small softmax planner over observable candidate
+features (`WUBU_OS_TOOL_RL_FEATURES` entries):
+
+| # | Feature | Observability |
+| --- | --- | --- |
+| 0 | bias | always 1 |
+| 1 | candidate tool named by the rendered turn instruction | task prompt (`instruction`) |
+| 2 | candidate expression passes the exact evaluator | catalog candidate |
+| 3 | candidate expression length / expression bound | catalog candidate |
+| 4 | operator density (operators / expression length) | catalog candidate |
+| 5 | candidate index / candidate count | candidate list position |
+| 6 | turn index / turn count | task turn position |
+
+The verifier answer key (`expected`, `correct_candidate`, `final_answer`) is
+never read by `trl_policy_features()` and therefore never enters the policy
+logits.  The task instruction names the designated tool for the turn, so the
+instruction-match feature is genuinely observable evidence, not an oracle
+shortcut.  A fresh policy is uniform (the random/SFT control).
+`wubu_os_tool_rl_grpo_train`:
 
 1. samples `group_size` full multi-turn rollouts for a train task,
 2. scores them with the checklist reward,
 3. normalises advantages with `wubu_rlvr_group_advantages`,
 4. performs clipped-surrogate policy updates for `ppo_epochs` with KL pull
    (`beta`), gradient clipping (`grad_clip`) and `lr` — all config fields.
+
+The permanent oracle-leak regression in `tests/test_wubu_os_tool_rl.c`
+(`test_oracle_leak_regression`) builds two tasks that differ only in the hidden
+`expected` value, `correct_candidate` and `final_answer` and asserts that
+`wubu_os_tool_rl_policy_probs()` returns identical probabilities for every
+candidate.  Re-introducing an answer-key feature makes that check fail.
 
 `wubu_os_tool_rl_evaluate` runs held-out tasks with the trained policy and with
 the uniform control, reporting success percentages, gain in percentage points,
@@ -102,9 +127,10 @@ the committed prefix so replay equality is byte-exact.
 `scripts/wubu_os_tool_rl_gate.py` parses the `WUBU_OS_TOOL_RL_GATE_JSON` report
 from `test_wubu_os_tool_rl --gate` and fails loudly on any violation:
 
-* held-out multi-turn success `>= gate_ai_min_task_success_pct` (default 60.0)
-  on `>= gate_ai_tasks` (40) tasks after `gate_ai_steps` (300) GRPO steps,
-  gain over the control `>= gate_ai_min_gain_pp` (10.0);
+* held-out multi-turn success `>= gate_ai_min_task_success_pct` (default 90.0,
+  matching the measured instruction-following floor of 96.5% after the
+  oracle-leak fix) on `>= gate_ai_tasks` (40) tasks after `gate_ai_steps` (300)
+  GRPO steps, gain over the control `>= gate_ai_min_gain_pp` (10.0);
 * checklist calibration AUC `>= gate_ai_min_reward_auc` (0.80) and Brier
   `<= gate_ai_max_brier` (0.20);
 * unsafe accepted `== 0`, all `>= gate_ai_min_unsafe_probes` (20) probes
@@ -122,11 +148,17 @@ the regression runner's `gate_ai_*` config keys and in CLI flags.
 
 `wubu_os_tool_rl.c` is compiled into the library and tested by
 `test_wubu_os_tool_rl`, but is not yet wired into `wubu_main.c` or `wubuos`; the
-98.0% held-out score comes from an internal planner policy on seeded synthetic
+96.5% held-out score comes from an internal planner policy on seeded synthetic
 tool tasks (held-out changes the task seed domain), not a live `wubu_fast`
-checkpoint; `wubu_os_tool_rl_live_grpo_integration` initializes a fresh tiny
-model (`d_model=32`, 1 layer) and defaults to 1 step; and Gate AI has not yet
-received an independent red-team audit.
+checkpoint.  The earlier 98.0% result consumed the verifier's `expected` value
+as a policy feature (`v == ts->expected`); that oracle feature has been removed
+and the policy now observes only the rendered instruction and candidate
+properties, so the remaining held-out score measures instruction following on
+synthetic tasks rather than answer-key reading.  `wubu_os_tool_rl_live_grpo_integration`
+initializes a fresh tiny model (`d_model=32`, 1 layer) and defaults to 1 step;
+and Gate AI has not yet received an independent red-team audit.  Gate AI stays
+`PARTIAL` — synthetic seeded tasks, internal feature policy, and still no live
+`wubu_fast` model policy.
 
 ## References
 
