@@ -25,6 +25,8 @@ test_wubu_os_resolved_egress
 test_wubu_os_resolved_egress_san
 test_wubu_os_temp_create
 test_wubu_os_temp_create_san
+test_wubu_os_core_dump
+test_wubu_os_core_dump_san
 test_kvfs_pager
 test_kvfs_pager_san
 test_plato_absorb
