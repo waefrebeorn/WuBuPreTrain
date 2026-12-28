@@ -2031,6 +2031,8 @@ void wubu_wizard_self_teacher_default_cfg(WuBuWizardSelfTeacherConfig *cfg)
     cfg->outcome_weight_min = 0.0;
     cfg->outcome_weight_max = 2.0;
     cfg->teacher_gate_margin = 0.0;
+    cfg->consensus_samples = 3u;
+    cfg->consensus_threshold = 0.5;
     cfg->drift_control = true;
 
     cfg->curvature = 0.5;
@@ -2187,6 +2189,46 @@ bool wubu_wizard_self_teacher_gate_position(
     return teacher_nll + cfg->teacher_gate_margin < student_nll;
 }
 
+bool wubu_wizard_self_teacher_consensus_gate(
+    const WuBuWizardSelfTeacherConfig *cfg,
+    const uint8_t *const *answers, const size_t *answer_lens,
+    size_t n_answers, size_t *out_modal)
+{
+    if (out_modal) *out_modal = 0u;
+    if (!cfg) return false;
+    if (cfg->consensus_samples <= 1u) {
+        if (out_modal) *out_modal = n_answers;
+        return true;
+    }
+    if (!isfinite(cfg->consensus_threshold) ||
+        !(cfg->consensus_threshold > 0.0) ||
+        !(cfg->consensus_threshold <= 1.0)) {
+        return false;
+    }
+    if (n_answers != (size_t)cfg->consensus_samples) return false;
+    if (n_answers > 0u && (!answers || !answer_lens)) return false;
+
+    size_t modal = 0u;
+    for (size_t i = 0u; i < n_answers; i++) {
+        size_t li = answer_lens[i];
+        if (li == 0u) continue;
+        if (!answers[i]) return false;
+        size_t count = 0u;
+        for (size_t j = 0u; j < n_answers; j++) {
+            if (answer_lens[j] == li && answers[j] &&
+                memcmp(answers[i], answers[j], li) == 0) {
+                count++;
+            }
+        }
+        if (count > modal) modal = count;
+    }
+    if (out_modal) *out_modal = modal;
+    double need = cfg->consensus_threshold * (double)n_answers;
+    size_t required = (size_t)ceil(need);
+    if (required < 2u) required = 2u;
+    return modal >= required;
+}
+
 static void wizd_mirror_self_teacher_cfg(const WuBuWizardSelfTeacherConfig *src,
                                          WuBuWizardDistillConfig *dst)
 {
@@ -2227,6 +2269,12 @@ int wubu_wizard_self_teacher_run(const WuBuWizardSelfTeacherConfig *cfg,
     if (cfg->min_outcome_tokens > cfg->max_trajectory_tokens) return -1;
     if (cfg->feedback_tokens == 0u) return -1;
     if (cfg->outcome_terminator == cfg->privileged_marker) return -1;
+    if (cfg->consensus_samples > 1u &&
+        (!isfinite(cfg->consensus_threshold) ||
+         !(cfg->consensus_threshold > 0.0) ||
+         !(cfg->consensus_threshold <= 1.0))) {
+        return -1;
+    }
 
     WuBuWizardDistillConfig dcfg;
     wizd_mirror_self_teacher_cfg(cfg, &dcfg);
@@ -2326,16 +2374,29 @@ int wubu_wizard_self_teacher_run(const WuBuWizardSelfTeacherConfig *cfg,
     float *target = (float *)malloc(ctx * (size_t)V * sizeof(float));
     float *scratch = NULL;
     size_t scratch_cap = 0u;
+    const size_t consensus_k = cfg->consensus_samples > 1u
+        ? (size_t)cfg->consensus_samples : 0u;
+    uint8_t *tutor_seq = consensus_k ? (uint8_t *)malloc(ctx + 2u) : NULL;
+    uint8_t *tutor_answers = consensus_k
+        ? (uint8_t *)malloc(consensus_k * max_traj) : NULL;
+    size_t *tutor_lens = consensus_k
+        ? (size_t *)calloc(consensus_k, sizeof(size_t)) : NULL;
+    const uint8_t **tutor_ptrs = consensus_k
+        ? (const uint8_t **)calloc(consensus_k, sizeof(uint8_t *)) : NULL;
+    bool consensus_alloc_ok = !consensus_k ||
+        (tutor_seq && tutor_answers && tutor_lens && tutor_ptrs);
     bool allocated = grad && traj_grad && am && av && scores && adv && weights &&
                      traj_lens && traj_offs && trajs && work_seq && student_seq &&
                      teacher_seq && student_view && teacher_view &&
-                     student_all && teacher_all && target;
+                     student_all && teacher_all && target && consensus_alloc_ok;
     if (!allocated) {
         rc = -1;
         goto cleanup_loop;
     }
 
     uint64_t rng = cfg->seed ^ UINT64_C(0x5D1F7C3A9B204E61);
+    uint64_t consensus_rng = wubu_splitmix64(
+        cfg->seed ^ UINT64_C(0x9C6E3B7A1D5F2048));
     uint64_t adam_t = 0u;
     size_t steps_completed = 0u;
     double kl_sum = 0.0;
@@ -2497,6 +2558,63 @@ int wubu_wizard_self_teacher_run(const WuBuWizardSelfTeacherConfig *cfg,
             size_t TL = 1u + feedback_len + L;
             if (TL > ctx) { rc = -1; break; }
 
+            /* Consensus gate: sample k independent tutor rollouts from the
+             * privileged view and keep the question only when the modal
+             * answer reaches the configured agreement threshold. */
+            bool consensus_ok = true;
+            if (consensus_k > 0u) {
+                size_t prefix_len = 1u + feedback_len + prompt_len;
+                for (size_t r = 0u; r < consensus_k; r++) {
+                    memcpy(tutor_seq, teacher_view, prefix_len);
+                    uint8_t *ans = tutor_answers + r * max_traj;
+                    size_t rlen = 0u;
+                    bool hit_cap = true;
+                    for (size_t g = 0u; g < max_traj; g++) {
+                        uint8_t tok = 0u;
+                        if (wizd_sample_next(&teacher, tutor_seq, prefix_len + g,
+                                             cfg->sample_temperature,
+                                             &consensus_rng, &tok) != 0) {
+                            rc = -1;
+                            break;
+                        }
+                        tutor_seq[prefix_len + g] = tok;
+                        if (tok == cfg->outcome_terminator) {
+                            hit_cap = false;
+                            break;
+                        }
+                        ans[rlen++] = tok;
+                    }
+                    if (rc != 0) break;
+                    tutor_lens[r] = 0u;
+                    tutor_ptrs[r] = ans;
+                    if (hit_cap || rlen < (size_t)cfg->min_outcome_tokens) {
+                        continue;
+                    }
+                    bool all_ws = true;
+                    for (size_t z = 0u; z < rlen; z++) {
+                        uint8_t t = ans[z];
+                        if (t != (uint8_t)' ' && t != (uint8_t)'\n' &&
+                            t != (uint8_t)'\t' && t != (uint8_t)'\r') {
+                            all_ws = false;
+                            break;
+                        }
+                    }
+                    if (!all_ws) tutor_lens[r] = rlen;
+                }
+                if (rc != 0) break;
+                size_t modal = 0u;
+                consensus_ok = wubu_wizard_self_teacher_consensus_gate(
+                    cfg, tutor_ptrs, tutor_lens, consensus_k, &modal);
+                report->consensus_questions_total++;
+                if (consensus_ok) {
+                    report->consensus_questions_passed++;
+                    report->consensus_positions_passed += tlen;
+                } else {
+                    report->consensus_questions_rejected++;
+                    report->consensus_positions_rejected += tlen;
+                }
+            }
+
             if (wubu_seq_logits_all(&student, student_seq, L,
                                     wizd_loops(&student), student_all) != 0) {
                 rc = -1;
@@ -2527,8 +2645,10 @@ int wubu_wizard_self_teacher_run(const WuBuWizardSelfTeacherConfig *cfg,
                     /* Teacher-quality gate: an undisciplined KL target that
                      * pulls toward a privileged distribution which is worse
                      * than the student's on the oracle byte only adds drift.
-                     * Keep the teacher row only where it demonstrably wins. */
-                    if (wubu_wizard_self_teacher_gate_position(cfg, sn, tn)) {
+                     * Keep the teacher row only where it demonstrably wins and
+                     * only when the tutor rollouts agreed on the answer. */
+                    if (consensus_ok &&
+                        wubu_wizard_self_teacher_gate_position(cfg, sn, tn)) {
                         memcpy(row, trow, (size_t)V * sizeof(float));
                         gate_kept++;
                     } else {
@@ -2689,6 +2809,10 @@ cleanup_loop:
     free(teacher_all);
     free(target);
     free(scratch);
+    free(tutor_seq);
+    free(tutor_answers);
+    free(tutor_lens);
+    free(tutor_ptrs);
     goto cleanup;
 
 fail:
@@ -2835,6 +2959,8 @@ int wubu_wizard_self_teacher_write_report(
     fprintf(f, "    \"outcome_weight_min\": %.10g,\n", cfg->outcome_weight_min);
     fprintf(f, "    \"outcome_weight_max\": %.10g,\n", cfg->outcome_weight_max);
     fprintf(f, "    \"teacher_gate_margin\": %.10g,\n", cfg->teacher_gate_margin);
+    fprintf(f, "    \"consensus_samples\": %u,\n", cfg->consensus_samples);
+    fprintf(f, "    \"consensus_threshold\": %.10g,\n", cfg->consensus_threshold);
     fprintf(f, "    \"drift_control\": %s,\n", wizd_bool(cfg->drift_control));
     fprintf(f, "    \"min_bpc_gain\": %.10g,\n", cfg->min_bpc_gain);
     fprintf(f, "    \"bn2_max\": %.10g,\n", cfg->bn2_max);
@@ -2867,6 +2993,16 @@ int wubu_wizard_self_teacher_write_report(
             report->teacher_gate_positions_kept);
     fprintf(f, "    \"teacher_gate_positions_skipped\": %zu,\n",
             report->teacher_gate_positions_skipped);
+    fprintf(f, "    \"consensus_questions_total\": %zu,\n",
+            report->consensus_questions_total);
+    fprintf(f, "    \"consensus_questions_passed\": %zu,\n",
+            report->consensus_questions_passed);
+    fprintf(f, "    \"consensus_questions_rejected\": %zu,\n",
+            report->consensus_questions_rejected);
+    fprintf(f, "    \"consensus_positions_passed\": %zu,\n",
+            report->consensus_positions_passed);
+    fprintf(f, "    \"consensus_positions_rejected\": %zu,\n",
+            report->consensus_positions_rejected);
     fprintf(f, "    \"steps_run\": %zu,\n", report->steps_run);
     fprintf(f, "    \"trajectories_total\": %zu,\n", report->trajectories_total);
     fprintf(f, "    \"trajectories_accepted\": %zu,\n", report->trajectories_accepted);

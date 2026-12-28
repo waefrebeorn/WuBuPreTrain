@@ -46,6 +46,11 @@ static void test_defaults(void)
           cfg.outcome_weight_scale);
     CHECK(cfg.outcome_weight_max >= cfg.outcome_weight_min,
           "default weight bounds ordered");
+    CHECK(cfg.consensus_samples >= 2u, "default consensus_samples=%u",
+          cfg.consensus_samples);
+    CHECK(cfg.consensus_threshold > 0.0 && cfg.consensus_threshold <= 1.0,
+          "default consensus_threshold in (0,1] (%.3f)",
+          cfg.consensus_threshold);
 }
 
 static void test_view_isolation(void)
@@ -267,6 +272,85 @@ static void test_teacher_gate(void)
           "non-finite teacher NLL rejected");
 }
 
+static void test_consensus_gate(void)
+{
+    printf("[10] consensus gate accepts only k-rollout agreement\n");
+    WuBuWizardSelfTeacherConfig cfg;
+    wubu_wizard_self_teacher_default_cfg(&cfg);
+    cfg.consensus_samples = 3u;
+    cfg.consensus_threshold = 0.5;
+
+    const uint8_t a[3] = { 'a', 'b', ' ' };
+    const uint8_t b[3] = { 'x', 'y', ' ' };
+    const uint8_t c[3] = { 'q', 'r', ' ' };
+    const uint8_t *ans_pass[3] = { a, a, b };
+    const size_t len_pass[3] = { 2u, 2u, 2u };
+    const uint8_t *ans_split[3] = { a, b, c };
+    const size_t len_split[3] = { 2u, 2u, 2u };
+    const uint8_t *ans_three[3] = { a, a, a };
+    const uint8_t *ans_bad[3] = { a, a, NULL };
+    const size_t len_bad[3] = { 2u, 2u, 2u };
+    const uint8_t *ans_abstain[3] = { a, b, NULL };
+    const size_t len_abstain[3] = { 2u, 2u, 0u };
+
+    size_t modal = 0u;
+    CHECK(wubu_wizard_self_teacher_consensus_gate(
+              &cfg, ans_pass, len_pass, 3u, &modal) && modal == 2u,
+          "2/3 agreeing answers pass consensus (modal=%zu)", modal);
+    CHECK(wubu_wizard_self_teacher_consensus_gate(
+              &cfg, ans_three, len_pass, 3u, &modal) && modal == 3u,
+          "3/3 agreeing answers pass consensus (modal=%zu)", modal);
+    modal = 99u;
+    CHECK(!wubu_wizard_self_teacher_consensus_gate(
+              &cfg, ans_split, len_split, 3u, &modal) && modal == 1u,
+          "no modal group fails consensus (modal=%zu)", modal);
+    CHECK(!wubu_wizard_self_teacher_consensus_gate(
+              &cfg, ans_abstain, len_abstain, 3u, &modal) && modal == 1u,
+          "abstaining rollouts do not create consensus (modal=%zu)", modal);
+    CHECK(!wubu_wizard_self_teacher_consensus_gate(
+              &cfg, ans_bad, len_bad, 3u, &modal),
+          "explicit NULL answer rejected");
+
+    cfg.consensus_threshold = 0.67;
+    CHECK(!wubu_wizard_self_teacher_consensus_gate(
+              &cfg, ans_pass, len_pass, 3u, &modal),
+          "2/3 below a 0.67 threshold is rejected");
+    CHECK(wubu_wizard_self_teacher_consensus_gate(
+              &cfg, ans_three, len_pass, 3u, &modal),
+          "3/3 passes a 0.67 threshold");
+
+    cfg.consensus_samples = 2u;
+    cfg.consensus_threshold = 0.5;
+    const uint8_t *ans_two[2] = { a, a };
+    const size_t len_two[2] = { 2u, 2u };
+    CHECK(wubu_wizard_self_teacher_consensus_gate(
+              &cfg, ans_two, len_two, 2u, &modal) && modal == 2u,
+          "2/2 agreeing answers pass consensus");
+    const uint8_t *ans_one[2] = { a, b };
+    CHECK(!wubu_wizard_self_teacher_consensus_gate(
+              &cfg, ans_one, len_two, 2u, &modal),
+          "1/2 does not satisfy consensus (needs at least two)");
+
+    cfg.consensus_samples = 0u;
+    CHECK(wubu_wizard_self_teacher_consensus_gate(
+              &cfg, ans_split, len_split, 3u, &modal),
+          "consensus_samples < 2 disables the gate");
+
+    cfg.consensus_samples = 3u;
+    cfg.consensus_threshold = NAN;
+    CHECK(!wubu_wizard_self_teacher_consensus_gate(
+              &cfg, ans_pass, len_pass, 3u, &modal),
+          "non-finite threshold fails closed");
+    cfg.consensus_threshold = 1.5;
+    CHECK(!wubu_wizard_self_teacher_consensus_gate(
+              &cfg, ans_pass, len_pass, 3u, &modal),
+          "threshold above 1 fails closed");
+    cfg.consensus_threshold = 0.5;
+    CHECK(!wubu_wizard_self_teacher_consensus_gate(
+              &cfg, ans_pass, len_pass, 2u, &modal),
+          "answer count must match consensus_samples");
+}
+
 static void test_full_run(const char *tmpdir)
 {
     printf("[6] short privileged self-teacher run\n");
@@ -288,6 +372,9 @@ static void test_full_run(const char *tmpdir)
     cfg.min_outcome_tokens = 2u;
     cfg.feedback_tokens = 3u;
     cfg.seed = 4242u;
+    /* This case exercises the pre-consensus path; the consensus-gated path
+     * has its own coverage in test_consensus_full_run. */
+    cfg.consensus_samples = 0u;
     /* Invariant coverage: record the measured BPC delta without claiming a win. */
     cfg.min_bpc_gain = -1000.0;
 
@@ -480,6 +567,48 @@ static void test_tainted_prompt_aborts(const char *tmpdir)
     remove(tainted_path);
 }
 
+static void test_consensus_full_run(const char *tmpdir)
+{
+    (void)tmpdir;
+    printf("[11] consensus-gated run accounts for passed/rejected questions\n");
+    WuBuWizardSelfTeacherConfig cfg;
+    self_teacher_small_cfg(&cfg);
+    cfg.consensus_samples = 3u;
+    cfg.consensus_threshold = 0.5;
+    cfg.min_bpc_gain = -1000.0;
+
+    WuBuWizardSelfTeacherReport rep;
+    memset(&rep, 0, sizeof(rep));
+    int rc = wubu_wizard_self_teacher_run(&cfg, &rep);
+    printf("    consensus: rc=%d questions=%zu passed=%zu rejected=%zu "
+           "positions_passed=%zu positions_rejected=%zu kept=%zu\n",
+           rc, rep.consensus_questions_total, rep.consensus_questions_passed,
+           rep.consensus_questions_rejected, rep.consensus_positions_passed,
+           rep.consensus_positions_rejected, rep.teacher_gate_positions_kept);
+
+    CHECK(rep.consensus_questions_total == rep.trajectories_accepted,
+          "every accepted trajectory is consensus-evaluated (%zu == %zu)",
+          rep.consensus_questions_total, rep.trajectories_accepted);
+    CHECK(rep.consensus_questions_passed + rep.consensus_questions_rejected ==
+              rep.consensus_questions_total,
+          "passed + rejected == consensus_questions_total");
+    CHECK(rep.consensus_positions_passed + rep.consensus_positions_rejected ==
+              rep.oracle_nll_positions,
+          "consensus position accounting matches oracle positions (%zu + %zu == %zu)",
+          rep.consensus_positions_passed, rep.consensus_positions_rejected,
+          rep.oracle_nll_positions);
+    CHECK(rep.teacher_gate_positions_kept <= rep.consensus_positions_passed,
+          "positions kept are a subset of consensus-passed positions");
+    CHECK(rep.teacher_gate_positions_kept +
+              rep.teacher_gate_positions_skipped == rep.oracle_nll_positions,
+          "kept + skipped still matches oracle positions");
+    if (rep.consensus_questions_passed == 0u) {
+        CHECK(rep.teacher_gate_positions_kept == 0u,
+              "no consensus means zero kept positions");
+        CHECK(rc != 0, "a consensus-gated run with zero kept positions fails closed");
+    }
+}
+
 static void test_gate_fail_closed(const char *tmpdir)
 {
     (void)tmpdir;
@@ -533,6 +662,9 @@ static void test_gate_val_independent(const char *tmpdir)
 
     WuBuWizardSelfTeacherConfig cfg;
     self_teacher_small_cfg(&cfg);
+    /* Gate independence from the held-out corpus does not depend on the
+     * consensus mechanism, so exercise the L22 path deterministically. */
+    cfg.consensus_samples = 0u;
     cfg.min_bpc_gain = -1000.0;
 
     WuBuWizardSelfTeacherReport ra;
@@ -585,6 +717,14 @@ static void test_doc_truthfulness(void)
               "self-teacher doc separates drift from distillation");
         CHECK(strstr(wt_doc, "CONFIRMED_WEAKNESS") != NULL,
               "self-teacher doc records the remaining losses as confirmed");
+        CHECK(strstr(wt_doc, "consensus_threshold") != NULL &&
+                  strstr(wt_doc, "+0.003032532262") != NULL &&
+                  strstr(wt_doc, "-0.005329191841") != NULL &&
+                  strstr(wt_doc, "-0.002154107729") != NULL,
+              "self-teacher doc records exact consensus before/after numbers");
+        CHECK(strstr(wt_doc, "2602.20574") != NULL &&
+                  strstr(wt_doc, "2601.18734") != NULL,
+              "self-teacher doc cites the GATES and OPSD sources");
     }
     if (readme) {
         CHECK(strstr(readme, "-0.001490430") != NULL,
@@ -596,6 +736,10 @@ static void test_doc_truthfulness(void)
         CHECK(strstr(readme, "drift_gain") != NULL &&
                   strstr(readme, "distill_gain") != NULL,
               "README separates drift from distillation");
+        CHECK(strstr(readme, "consensus_threshold") != NULL &&
+                  strstr(readme, "-0.005329191841") != NULL &&
+                  strstr(readme, "-0.002154107729") != NULL,
+              "README records the consensus losses honestly");
     }
     free(wt_doc);
     free(readme);
@@ -618,9 +762,11 @@ int main(void)
     test_trajectory_rejection();
     test_outcome_weight();
     test_teacher_gate();
+    test_consensus_gate();
     test_full_run(tmpdir);
     test_sampled_marker_is_not_a_leak();
     test_tainted_prompt_aborts(tmpdir);
+    test_consensus_full_run(tmpdir);
     test_gate_fail_closed(tmpdir);
     test_gate_val_independent(tmpdir);
     test_doc_truthfulness();
