@@ -217,7 +217,7 @@ TEST_SUITES := aether_sync anti_larp ball_moe ball_ssm ball_ttc bitball byte_pat
                math_plato_distill mla_canvas mother_seed_live mtp_spec nemo_data nemo_guard_eval nemo_gym nemo_opt \
                nemo_speech omni_bridge omni_reason omni_systems omni_unify omni_world physics_scale \
                physics_bidir_live plato_absorb riemann_opt rlvr_kvfs_tool standards_gate wizard_distill \
-               wizard_geodesic_blend wizard_train wubu_gpu_backend wubu_os wubu_os_agent wubu_os_fs_journal \
+               wizard_geodesic_blend wizard_train wubu_gpu_backend wubu_os wubu_os_agent wubu_os_agent_trace wubu_os_fs_journal \
                wubu_os_resume wubu_os_tool_rl wubu_os_shell wubu_os_step_perm wubu_pretrain fastpath plumber_e2e \
                wubu_os_effect_outbox wubu_os_cap_delegate wubu_os_fetched wubu_os_taint_log \
                wubu_os_versioned_memory wubu_os_note_prov wubu_os_restricted_view wubu_os_fd_table wubu_os_mediate \
@@ -263,7 +263,7 @@ SERIAL_BATCH   := $(filter $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(T
         demo bench data corpus clean showcase showcase-quick check-headers gate gate-config gate-report \
         gate-manifest gate-replay gate-oracle gate-fuzz gate-artifacts artifact-budget bench-scale scaling-gate \
         eval-full-devils-advocate make-parallel-runner eval-live-standards eval-kernel-scaling eval-hyper-rl eval-live-rl eval-continual-train eval-kv-recall \
-        eval-longctx-live eval-fastgemm eval-fastpath eval-wubuos-agent eval-aether-sync eval-wubuos-tool-rl \
+        eval-longctx-live eval-fastgemm eval-fastpath eval-wubuos-agent eval-wubuos-agent-trace eval-aether-sync eval-wubuos-tool-rl \
         eval-wubuos-step-perm eval-wubuos-resume eval-teacher-pool eval-anti-larp eval-dory-live eval-wubuos-shell \
         eval-poincare-redteam eval-gpu-kernel-parity \
         eval-wubuos-fs-journal eval-effect-outbox eval-wubuos-cap-delegate eval-wubuos-fetched \
@@ -484,6 +484,14 @@ eval-wubuos-agent: test_wubu_os_agent
 	@mkdir -p $(WUBU_GATE_DIR)
 	python3 scripts/wubu_os_agent_gate.py --binary ./test_wubu_os_agent \
 	  --json-out $(WUBU_GATE_DIR)/wubuos_agent_gate.json
+
+# Phase 21 Lane 23: live agent turns export verified wizard-trainable traces.
+# Thresholds live in the gate script; none are hardcoded in the C test body.
+eval-wubuos-agent-trace: test_wubu_os_agent_trace wubuos
+	@mkdir -p $(WUBU_GATE_DIR)
+	python3 scripts/wubu_os_agent_trace_gate.py \
+	  --binary ./test_wubu_os_agent_trace --cli ./wubuos \
+	  --json-out $(WUBU_GATE_DIR)/wubuos_agent_trace_gate.json
 
 # Phase 13 Lane 4: wubuos fetched-content lifecycle (owner, size, expiry,
 # clear-after-use, fail-closed untrusted-content boundary).

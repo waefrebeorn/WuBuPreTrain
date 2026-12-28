@@ -17,6 +17,8 @@ test_wizard_trace_ingest_san
 test_wizard_distill
 test_wizard_geodesic_blend
 test_wubu_os_resume
+test_wubu_os_agent_trace
+test_wubu_os_agent_trace_san
 test_wubu_os_principal
 test_wubu_os_principal_san
 test_wubu_os_audit_log

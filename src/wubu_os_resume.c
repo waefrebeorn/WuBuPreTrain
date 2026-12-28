@@ -956,3 +956,26 @@ int wubu_os_resume_export_jsonl(const WuBuOSResumeLog *log, const char *path)
     free(tmp);
     return rc;
 }
+
+int wubu_os_resume_export_buffer(const WuBuOSResumeLog *log,
+                                 char **out_buf, size_t *out_len)
+{
+    if (!log || !out_buf || !out_len) return WUBU_OS_RESUME_EINVAL;
+    if (!log->records && log->record_count > 0u) return WUBU_OS_RESUME_EINVAL;
+    *out_buf = NULL;
+    *out_len = 0u;
+
+    char *buf = NULL;
+    size_t len = 0u;
+    FILE *mem = open_memstream(&buf, &len);
+    if (!mem) return WUBU_OS_RESUME_ENOMEM;
+    int rc = wubu_os_resume_export_fp(log, mem);
+    if (fclose(mem) != 0 && rc == WUBU_OS_RESUME_OK) rc = WUBU_OS_RESUME_EIO;
+    if (rc != WUBU_OS_RESUME_OK) {
+        free(buf);
+        return rc;
+    }
+    *out_buf = buf;
+    *out_len = len;
+    return WUBU_OS_RESUME_OK;
+}

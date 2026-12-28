@@ -51,7 +51,8 @@ typedef enum {
     WUBU_OS_AGENT_MUT_APPEND = 1,
     WUBU_OS_AGENT_MUT_REVISE = 2,
     WUBU_OS_AGENT_MUT_TURN   = 3,
-    WUBU_OS_AGENT_MUT_RESET  = 4
+    WUBU_OS_AGENT_MUT_RESET  = 4,
+    WUBU_OS_AGENT_MUT_TURN_TRACE = 5
 } WuBuOSAgentMutation;
 
 typedef struct {
@@ -180,6 +181,48 @@ double wubu_os_agent_max_bn2(const WuBuOSAgent *agent);
 int  wubu_os_agent_state_digest(const WuBuOSAgent *agent,
                                 uint8_t out[WUBU_OS_AGENT_SHA256_BYTES]);
 void wubu_os_agent_stats(const WuBuOSAgent *agent, WuBuOSAgentStats *out);
+
+/*
+ * Wizard-trace export from the agent journal.  The exporter replays the
+ * committed journal prefix and emits canonical `wubu_wizard_trace` JSON Lines
+ * using the exact resume provenance chain construction, so
+ * wubu_wizard_trace_ingest_*() accepts the output with zero rejections.
+ *
+ * owner / task_id identify the trajectory and are mandatory; step bounds and
+ * max_records are supplied by the caller.
+ */
+typedef struct {
+    const char *owner;
+    const char *task_id;
+    uint64_t min_step;
+    uint64_t max_step;
+    uint64_t max_records;
+} WuBuOSAgentTraceConfig;
+
+typedef struct {
+    uint64_t records;
+    uint64_t allow_count;
+    uint64_t deny_count;
+    uint64_t last_step;
+    uint8_t  chain_head[WUBU_OS_AGENT_SHA256_BYTES];
+} WuBuOSAgentTraceStats;
+
+void wubu_os_agent_trace_default_config(WuBuOSAgentTraceConfig *cfg);
+int  wubu_os_agent_trace_validate_config(const WuBuOSAgentTraceConfig *cfg);
+
+/* Export the agent journal to a JSONL file (atomic temp + rename). */
+int  wubu_os_agent_export_wizard_trace(const WuBuOSAgent *agent,
+                                       const WuBuOSAgentTraceConfig *cfg,
+                                       const char *path,
+                                       WuBuOSAgentTraceStats *stats);
+
+/* Export the agent journal to a caller-freed JSONL buffer (NUL-terminated). */
+int  wubu_os_agent_export_wizard_trace_buffer(
+        const WuBuOSAgent *agent,
+        const WuBuOSAgentTraceConfig *cfg,
+        char **out_jsonl,
+        size_t *out_len,
+        WuBuOSAgentTraceStats *stats);
 
 /* Byte-level digest helpers shared by the recovery / gate audit paths. */
 int  wubu_os_agent_sha256(const void *data, size_t len,

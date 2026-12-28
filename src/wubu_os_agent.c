@@ -7,6 +7,7 @@
  * directly.  No pager or ABI logic is forked here.
  */
 #include "wubu_os_agent.h"
+#include "wubu_os_resume.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -16,6 +17,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 /* ------------------------------------------------------------------------- */
@@ -27,6 +29,15 @@
 #define AGENT_REC_MAX_PAYLOAD  (1u << 20)
 #define AGENT_TURN_RECORD_BYTES 24u
 #define AGENT_PATH_EXTRA       16u
+
+/*
+ * Per-turn trace payload: step u64, turn u64, outcome u32, reserved u32,
+ * value u64, latency_us u64, tool[64], detail[192].  The tool/detail bounds
+ * are the resume provenance bounds, not new literals.
+ */
+#define AGENT_TURN_TRACE_RECORD_BYTES \
+    (8u + 8u + 4u + 4u + 8u + 8u + \
+     WUBU_OS_RESUME_TOOL_MAX + WUBU_OS_RESUME_DETAIL_MAX)
 
 static const uint8_t agent_rec_magic[4]    = { 'W', 'A', 'G', 'J' };
 static const uint8_t agent_commit_magic[4] = { 'W', 'A', 'G', 'C' };
@@ -58,6 +69,13 @@ static void agent_put_u64(uint8_t *p, uint64_t v)
 static uint64_t agent_get_u64(const uint8_t *p)
 {
     return (uint64_t)agent_get_u32(p) | ((uint64_t)agent_get_u32(p + 4) << 32);
+}
+
+static uint64_t agent_monotonic_us(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0u;
+    return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)ts.tv_nsec / 1000ull;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -414,6 +432,25 @@ static int agent_state_apply(AgentState *s, uint32_t kind,
         s->rejected   = agent_get_u32(payload + 8u);
         s->last_value = agent_get_u64(payload + 16u);
         return WUBU_OS_OK;
+    case (uint32_t)WUBU_OS_AGENT_MUT_TURN_TRACE: {
+        if (payload_len != AGENT_TURN_TRACE_RECORD_BYTES) {
+            return WUBU_OS_AGENT_ECORRUPT;
+        }
+        uint64_t turn = agent_get_u64(payload + 8u);
+        uint32_t outcome = agent_get_u32(payload + 16u);
+        uint64_t value = agent_get_u64(payload + 24u);
+        if (turn > UINT32_MAX) return WUBU_OS_AGENT_ECORRUPT;
+        s->turn = (uint32_t)turn;
+        if (outcome == WUBU_OS_PROV_ALLOW) {
+            s->accepted++;
+            s->last_value = value;
+        } else if (outcome == WUBU_OS_PROV_DENY) {
+            s->rejected++;
+        } else {
+            return WUBU_OS_AGENT_ECORRUPT;
+        }
+        return WUBU_OS_OK;
+    }
     case (uint32_t)WUBU_OS_AGENT_MUT_RESET:
         if (payload_len != 0u) return WUBU_OS_AGENT_ECORRUPT;
         return WUBU_OS_OK;
@@ -862,6 +899,7 @@ int wubu_os_agent_turn(WuBuOSAgent *a, const char *expr,
     WuBuOSStats before;
     memset(&before, 0, sizeof(before));
     wubu_os_stats(&a->os, &before);
+    uint64_t t0_us = agent_monotonic_us();
 
     WuBuOSSyscall call;
     memset(&call, 0, sizeof(call));
@@ -901,16 +939,35 @@ int wubu_os_agent_turn(WuBuOSAgent *a, const char *expr,
         res.schema_valid = false;
     }
 
+    uint64_t t1_us = agent_monotonic_us();
+    uint64_t latency_us = (t1_us >= t0_us) ? (t1_us - t0_us) : 0u;
+
     uint32_t next_accepted = a->accepted + (os_accepted ? 1u : 0u);
     uint32_t next_rejected = a->rejected + (os_rejected ? 1u : 0u);
-    uint8_t payload[AGENT_TURN_RECORD_BYTES];
+    uint8_t payload[AGENT_TURN_TRACE_RECORD_BYTES];
     memset(payload, 0, sizeof(payload));
-    agent_put_u32(payload, res.turn);
-    agent_put_u32(payload + 4u, next_accepted);
-    agent_put_u32(payload + 8u, next_rejected);
-    agent_put_u64(payload + 16u, res.value);
+    agent_put_u64(payload, (uint64_t)res.turn);
+    agent_put_u64(payload + 8u, (uint64_t)res.turn);
+    agent_put_u32(payload + 16u,
+                  res.tool_valid ? (uint32_t)WUBU_OS_PROV_ALLOW
+                                 : (uint32_t)WUBU_OS_PROV_DENY);
+    agent_put_u32(payload + 20u, 0u);
+    agent_put_u64(payload + 24u, res.value);
+    agent_put_u64(payload + 32u, latency_us);
+    size_t tool_copy = len;
+    if (tool_copy >= (size_t)WUBU_OS_RESUME_TOOL_MAX) {
+        tool_copy = (size_t)WUBU_OS_RESUME_TOOL_MAX - 1u;
+    }
+    if (tool_copy > 0u) memcpy(payload + 40u, expr, tool_copy);
+    size_t err_copy = strlen(res.error);
+    if (err_copy >= (size_t)WUBU_OS_RESUME_DETAIL_MAX) {
+        err_copy = (size_t)WUBU_OS_RESUME_DETAIL_MAX - 1u;
+    }
+    if (err_copy > 0u) {
+        memcpy(payload + 40u + WUBU_OS_RESUME_TOOL_MAX, res.error, err_copy);
+    }
 
-    int jrc = agent_journal_write(a, (uint32_t)WUBU_OS_AGENT_MUT_TURN,
+    int jrc = agent_journal_write(a, (uint32_t)WUBU_OS_AGENT_MUT_TURN_TRACE,
                                   payload, sizeof(payload));
     if (jrc != WUBU_OS_OK) return jrc;
 
@@ -1101,4 +1158,269 @@ void wubu_os_agent_stats(const WuBuOSAgent *a, WuBuOSAgentStats *out)
     *out = a->stats;
     out->max_bn2 = wubu_os_agent_max_bn2(a);
     memcpy(out->state_sha256, a->state_sha256, WUBU_OS_AGENT_SHA256_BYTES);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Wizard-trace export                                                       */
+/* ------------------------------------------------------------------------- */
+
+typedef struct {
+    uint64_t step;
+    uint64_t turn;
+    uint32_t outcome;
+    uint64_t value;
+    uint64_t latency_us;
+    char     tool[WUBU_OS_RESUME_TOOL_MAX];
+    char     detail[WUBU_OS_RESUME_DETAIL_MAX];
+} AgentTurnTraceEvent;
+
+void wubu_os_agent_trace_default_config(WuBuOSAgentTraceConfig *cfg)
+{
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->min_step = 0u;
+    cfg->max_step = UINT64_MAX;
+    cfg->max_records = 1024u;
+}
+
+int wubu_os_agent_trace_validate_config(const WuBuOSAgentTraceConfig *cfg)
+{
+    if (!cfg) return WUBU_OS_EINVAL;
+    if (!cfg->owner || cfg->owner[0] == '\0') return WUBU_OS_EINVAL;
+    if (!cfg->task_id || cfg->task_id[0] == '\0') return WUBU_OS_EINVAL;
+    if (strlen(cfg->owner) >= WUBU_OS_RESUME_OWNER_MAX) return WUBU_OS_EINVAL;
+    if (strlen(cfg->task_id) >= WUBU_OS_RESUME_TASK_MAX) return WUBU_OS_EINVAL;
+    if (cfg->min_step > cfg->max_step) return WUBU_OS_EBOUND;
+    if (cfg->max_records == 0u) return WUBU_OS_EINVAL;
+    return WUBU_OS_OK;
+}
+
+static int agent_collect_turn_traces(const WuBuOSAgent *a,
+                                     const WuBuOSAgentTraceConfig *cfg,
+                                     AgentTurnTraceEvent **out_events,
+                                     size_t *out_count)
+{
+    if (!a || !a->ready || !cfg || !out_events || !out_count) {
+        return WUBU_OS_EINVAL;
+    }
+    *out_events = NULL;
+    *out_count = 0u;
+    if (!a->cfg.journal_enabled) return WUBU_OS_EINVAL;
+
+    int fd = open(a->journal_path, O_RDONLY);
+    if (fd < 0) {
+        if (errno == ENOENT) return WUBU_OS_OK;
+        return WUBU_OS_EIO;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 0) {
+        (void)close(fd);
+        return WUBU_OS_EIO;
+    }
+    uint64_t file_size = (uint64_t)st.st_size;
+    uint64_t off = 0u;
+    size_t count = 0u;
+    size_t cap = 0u;
+    AgentTurnTraceEvent *events = NULL;
+    int rc = WUBU_OS_OK;
+
+    while (off + (uint64_t)AGENT_REC_HDR_BYTES <= file_size) {
+        uint8_t hdr[AGENT_REC_HDR_BYTES];
+        if (agent_read_at(fd, hdr, sizeof(hdr), (off_t)off) != 0) {
+            rc = WUBU_OS_AGENT_ECORRUPT;
+            break;
+        }
+        if (memcmp(hdr, agent_rec_magic, 4u) != 0) {
+            rc = WUBU_OS_AGENT_ECORRUPT;
+            break;
+        }
+        uint32_t kind = (uint32_t)hdr[4];
+        uint32_t payload_len = agent_get_u32(hdr + 6u);
+        uint32_t payload_crc = agent_get_u32(hdr + 10u);
+        if (payload_len > AGENT_REC_MAX_PAYLOAD) {
+            rc = WUBU_OS_AGENT_ECORRUPT;
+            break;
+        }
+        uint64_t rec_total = (uint64_t)AGENT_REC_HDR_BYTES +
+                             (uint64_t)payload_len + (uint64_t)AGENT_REC_TRL_BYTES;
+        if (off + rec_total > file_size) break; /* torn tail stops export */
+
+        uint8_t *pl = (uint8_t *)calloc(payload_len > 0u ? payload_len : 1u, 1u);
+        if (!pl) { rc = WUBU_OS_ENOMEM; break; }
+        uint8_t trl[AGENT_REC_TRL_BYTES];
+        if (agent_read_at(fd, pl, payload_len,
+                          (off_t)(off + AGENT_REC_HDR_BYTES)) != 0 ||
+            agent_read_at(fd, trl, sizeof(trl),
+                          (off_t)(off + AGENT_REC_HDR_BYTES + payload_len)) != 0) {
+            free(pl);
+            rc = WUBU_OS_AGENT_ECORRUPT;
+            break;
+        }
+        if (memcmp(trl, agent_commit_magic, 4u) != 0) {
+            free(pl);
+            break; /* uncommitted trailing record */
+        }
+        uint32_t rec_crc = agent_get_u32(trl + 4u);
+        uint8_t *hb = (uint8_t *)malloc((size_t)AGENT_REC_HDR_BYTES + payload_len);
+        if (!hb) { free(pl); rc = WUBU_OS_ENOMEM; break; }
+        memcpy(hb, hdr, AGENT_REC_HDR_BYTES);
+        if (payload_len > 0u) memcpy(hb + AGENT_REC_HDR_BYTES, pl, payload_len);
+        uint32_t calc = wubu_kvfs_pager_crc32c(
+            hb, (size_t)AGENT_REC_HDR_BYTES + payload_len);
+        free(hb);
+        if (calc != rec_crc ||
+            wubu_kvfs_pager_crc32c(pl, payload_len) != payload_crc) {
+            free(pl);
+            rc = WUBU_OS_AGENT_ECORRUPT;
+            break;
+        }
+        if (kind == (uint32_t)WUBU_OS_AGENT_MUT_TURN_TRACE) {
+            if (payload_len != AGENT_TURN_TRACE_RECORD_BYTES) {
+                free(pl);
+                rc = WUBU_OS_AGENT_ECORRUPT;
+                break;
+            }
+            if ((uint64_t)count >= cfg->max_records) {
+                free(pl);
+                rc = WUBU_OS_EBOUND;
+                break;
+            }
+            if (count == cap) {
+                size_t ncap = cap ? cap * 2u : 8u;
+                AgentTurnTraceEvent *tmp =
+                    (AgentTurnTraceEvent *)realloc(events, ncap * sizeof(*tmp));
+                if (!tmp) { free(pl); rc = WUBU_OS_ENOMEM; break; }
+                events = tmp;
+                cap = ncap;
+            }
+            AgentTurnTraceEvent *ev = &events[count];
+            memset(ev, 0, sizeof(*ev));
+            ev->step = agent_get_u64(pl);
+            ev->turn = agent_get_u64(pl + 8u);
+            ev->outcome = agent_get_u32(pl + 16u);
+            ev->value = agent_get_u64(pl + 24u);
+            ev->latency_us = agent_get_u64(pl + 32u);
+            memcpy(ev->tool, pl + 40u, WUBU_OS_RESUME_TOOL_MAX);
+            memcpy(ev->detail, pl + 40u + WUBU_OS_RESUME_TOOL_MAX,
+                   WUBU_OS_RESUME_DETAIL_MAX);
+            ev->tool[WUBU_OS_RESUME_TOOL_MAX - 1u] = '\0';
+            ev->detail[WUBU_OS_RESUME_DETAIL_MAX - 1u] = '\0';
+            if (ev->outcome != WUBU_OS_PROV_ALLOW &&
+                ev->outcome != WUBU_OS_PROV_DENY) {
+                free(pl);
+                rc = WUBU_OS_AGENT_ECORRUPT;
+                break;
+            }
+            count++;
+        }
+        free(pl);
+        off += rec_total;
+    }
+
+    (void)close(fd);
+    if (rc != WUBU_OS_OK) {
+        free(events);
+        return rc;
+    }
+    *out_events = events;
+    *out_count = count;
+    return WUBU_OS_OK;
+}
+
+static int agent_open_trace_log(const WuBuOSAgent *a,
+                                const WuBuOSAgentTraceConfig *cfg,
+                                WuBuOSResumeLog *log,
+                                WuBuOSAgentTraceStats *stats)
+{
+    int vrc = wubu_os_agent_trace_validate_config(cfg);
+    if (vrc != WUBU_OS_OK) return vrc;
+    if (!a || !a->ready) return WUBU_OS_EINVAL;
+
+    AgentTurnTraceEvent *events = NULL;
+    size_t count = 0u;
+    int rc = agent_collect_turn_traces(a, cfg, &events, &count);
+    if (rc != WUBU_OS_OK) return rc;
+    if (count == 0u) {
+        free(events);
+        return WUBU_OS_AGENT_ENOTFOUND;
+    }
+
+    WuBuOSResumeConfig rcfg;
+    memset(&rcfg, 0, sizeof(rcfg));
+    rcfg.owner = cfg->owner;
+    rcfg.task_id = cfg->task_id;
+    rcfg.min_step = cfg->min_step;
+    rcfg.max_step = cfg->max_step;
+    rcfg.max_records = cfg->max_records;
+    rcfg.require_sealed = false;
+    rcfg.sync_on_write = a->cfg.sync_on_write;
+
+    memset(log, 0, sizeof(*log));
+    rc = wubu_os_resume_init(log, &rcfg);
+    if (rc != WUBU_OS_OK) {
+        free(events);
+        return rc;
+    }
+
+    WuBuOSAgentTraceStats local;
+    memset(&local, 0, sizeof(local));
+    for (size_t i = 0u; i < count; i++) {
+        WuBuOSProvenanceRecord rec;
+        memset(&rec, 0, sizeof(rec));
+        rec.step = events[i].step;
+        rec.kind = WUBU_OS_PROV_TOOL_STEP;
+        rec.outcome = events[i].outcome;
+        rec.value = events[i].value;
+        rec.latency_us = events[i].latency_us;
+        memcpy(rec.tool, events[i].tool, WUBU_OS_RESUME_TOOL_MAX);
+        memcpy(rec.detail, events[i].detail, WUBU_OS_RESUME_DETAIL_MAX);
+        rc = wubu_os_resume_append(log, &rec);
+        if (rc != WUBU_OS_OK) break;
+        local.records++;
+        if (rec.outcome == WUBU_OS_PROV_ALLOW) local.allow_count++;
+        else if (rec.outcome == WUBU_OS_PROV_DENY) local.deny_count++;
+        local.last_step = rec.step;
+    }
+    free(events);
+    if (rc != WUBU_OS_OK) {
+        wubu_os_resume_destroy(log);
+        return rc;
+    }
+    memcpy(local.chain_head, log->head_hash, WUBU_OS_AGENT_SHA256_BYTES);
+    if (stats) *stats = local;
+    return WUBU_OS_OK;
+}
+
+int wubu_os_agent_export_wizard_trace_buffer(
+        const WuBuOSAgent *agent,
+        const WuBuOSAgentTraceConfig *cfg,
+        char **out_jsonl,
+        size_t *out_len,
+        WuBuOSAgentTraceStats *stats)
+{
+    if (!out_jsonl || !out_len) return WUBU_OS_EINVAL;
+    *out_jsonl = NULL;
+    *out_len = 0u;
+    WuBuOSResumeLog log;
+    int rc = agent_open_trace_log(agent, cfg, &log, stats);
+    if (rc != WUBU_OS_OK) return rc;
+    rc = wubu_os_resume_export_buffer(&log, out_jsonl, out_len);
+    wubu_os_resume_destroy(&log);
+    return rc;
+}
+
+int wubu_os_agent_export_wizard_trace(const WuBuOSAgent *agent,
+                                      const WuBuOSAgentTraceConfig *cfg,
+                                      const char *path,
+                                      WuBuOSAgentTraceStats *stats)
+{
+    if (!path || path[0] == '\0') return WUBU_OS_EINVAL;
+    struct stat pst;
+    if (stat(path, &pst) == 0 && S_ISDIR(pst.st_mode)) return WUBU_OS_EINVAL;
+    WuBuOSResumeLog log;
+    int rc = agent_open_trace_log(agent, cfg, &log, stats);
+    if (rc != WUBU_OS_OK) return rc;
+    rc = wubu_os_resume_export_jsonl(&log, path);
+    wubu_os_resume_destroy(&log);
+    return rc;
 }
