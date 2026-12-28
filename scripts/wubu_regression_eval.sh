@@ -66,7 +66,7 @@ SCHEMA_MANIFEST = "wubu.regression.manifest/1"
 SCHEMA_HISTORY = "wubu.regression.history/1"
 SCHEMA_SELFTEST = "wubu.regression.selftest/1"
 
-GATE_STATUSES = ("pass", "fail")
+GATE_STATUSES = ("pass", "fail", "skip")
 GATE_FIELDS = ("id", "status", "rc", "elapsed_s", "budget_s", "mode",
                "checks", "errors", "error_code", "message")
 SEMANTIC_FIELDS = ("id", "status", "rc", "checks", "errors", "error_code")
@@ -1821,6 +1821,7 @@ GATE_MODE="local"
 GATE_T0="0"
 GATE_CHECKS=0
 GATE_ERRORS=0
+GATE_SKIPS=0
 GATE_TMP=""
 
 gate_begin() {
@@ -1869,6 +1870,20 @@ gate_fail() {
   GATE_ERRORS=$((GATE_ERRORS + 1))
   echo "[FAIL] $message" >&2
   gate_emit "$id" "fail" 1 "$message" "$code"
+}
+
+gate_skip() {
+  local message="$1"
+  local id="${2:-}"
+  if [ -z "$id" ]; then
+    id="$(printf '%s\n' "$message" | sed -n 's/^Gate \([A-Za-z0-9][A-Za-z0-9]*\):.*/\1/p')"
+  fi
+  if [ -z "$id" ]; then
+    id="${GATE_ID}"
+  fi
+  GATE_SKIPS=$((GATE_SKIPS + 1))
+  echo "[SKIP] $message"
+  gate_emit "$id" "skip" 0 "$message" "E_SKIP"
 }
 
 # ---- Shared helpers ----------------------------------------------------------
@@ -2011,7 +2026,7 @@ gate_C() {
   local err="${GATE_TMP}/c.err"
   if [ "$NET_MODE" != "online" ]; then
     if python3 -c "import py_compile; py_compile.compile('scripts/stream_parquet.py', doraise=True)"; then
-      gate_pass "Gate C: stream_parquet.py syntax clean (offline mode: network unavailable, live path skipped)"
+      gate_skip "Gate C: stream_parquet.py syntax clean offline; live path skipped (network unavailable)"
     else
       gate_fail C "Gate C: stream_parquet.py syntax check failed (offline mode)" E_SCHEMA
     fi
