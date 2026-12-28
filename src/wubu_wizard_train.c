@@ -91,6 +91,7 @@ void wubu_wizard_train_default_cfg(WuBuWizardTrainConfig *cfg)
     /* Hard gates (failing these is a loud error, never a warning). */
     cfg->min_bpc_gain           = 0.05;
     cfg->min_retention_bpc_gain = 0.0;
+    cfg->min_absorb_bpc_gain    = 0.0;
     cfg->max_bn2                = 0.80;
     cfg->bn2_guard_margin       = 0.08;
     cfg->max_kl                 = 0.10;
@@ -743,6 +744,7 @@ int wubu_wizard_train_run(const WuBuWizardTrainConfig *cfg,
     if (!cfg) return -1;
     if (cfg->steps == 0u || cfg->batch_size == 0u || cfg->steps > 100000u) return -1;
     if (!(cfg->min_bpc_gain >= 0.0) || !(cfg->min_retention_bpc_gain >= 0.0) ||
+        !isfinite(cfg->min_absorb_bpc_gain) ||
         !(cfg->max_bn2 > 0.0) || cfg->max_bn2 >= 1.0) return -1;
     if (!(cfg->max_kl >= 0.0) || !(cfg->roundtrip_max_err >= 0.0)) return -1;
 
@@ -821,6 +823,15 @@ int wubu_wizard_train_run(const WuBuWizardTrainConfig *cfg,
         goto cleanup;
     }
 
+    /* Pre-absorption baseline: evaluate the student as loaded (warm-started
+     * checkpoint or fresh random init) before absorption mutates its weights. */
+    double base_bpc = 0.0;
+    if (wizard_eval_bpc(&student, val, val_len, &base_bpc, NULL) != 0) {
+        wubu_free(&student); wubu_free(&teacher);
+        goto cleanup;
+    }
+    local.base_bpc = base_bpc;
+
     /* 1. Absorb the teacher shard into the student's interior Poincare ball. */
     if (cfg->teacher_path && cfg->teacher_path[0]) {
         if (wubu_wizard_train_absorb(&student, cfg, &local) != 0) {
@@ -845,6 +856,7 @@ int wubu_wizard_train_run(const WuBuWizardTrainConfig *cfg,
         goto cleanup;
     }
     local.absorbed_bpc = absorbed_bpc;
+    local.absorb_bpc_gain = local.base_bpc - local.absorbed_bpc;
 
     /* 2. Starting alignment KL (only meaningful with a teacher). */
     double kl0 = 0.0;
@@ -923,8 +935,10 @@ int wubu_wizard_train_run(const WuBuWizardTrainConfig *cfg,
     wubu_free(&teacher);
 
     /* 7. Hard numeric gates (fail loudly). */
-    bool all_finite = isfinite(local.control_bpc) && isfinite(local.student_bpc) &&
-                      isfinite(local.bpc_gain) && isfinite(local.retention_bpc_gain) &&
+    bool all_finite = isfinite(local.control_bpc) && isfinite(local.base_bpc) &&
+                      isfinite(local.student_bpc) &&
+                      isfinite(local.bpc_gain) && isfinite(local.absorb_bpc_gain) &&
+                      isfinite(local.retention_bpc_gain) &&
                       isfinite(local.max_bn2) &&
                       isfinite(local.mean_kl) && isfinite(local.initial_kl) &&
                       isfinite(local.absorbed_bpc) && isfinite(local.final_train_loss) &&
@@ -933,6 +947,7 @@ int wubu_wizard_train_run(const WuBuWizardTrainConfig *cfg,
     if (local.nan_inf_count != 0u) goto cleanup;
     if (local.max_bn2 >= cfg->max_bn2) goto cleanup;
     if (local.bpc_gain < cfg->min_bpc_gain) goto cleanup;
+    if (local.absorb_bpc_gain < cfg->min_absorb_bpc_gain) goto cleanup;
     if (local.retention_bpc_gain < cfg->min_retention_bpc_gain) goto cleanup;
     if (local.mean_kl > cfg->max_kl) goto cleanup;
     if (local.roundtrip_max_err > cfg->roundtrip_max_err) goto cleanup;

@@ -1386,6 +1386,7 @@ eval-live-standards:
 eval-wizard-train: wubu_wizard_train
 	python3 scripts/wubu_wizard_distill_gate.py --bin ./wubu_wizard_train \
 	  --min-bpc-gain $${WUBU_WIZARD_MIN_BPC_GAIN:-0.05} \
+	  --min-absorb-bpc-gain $${WUBU_WIZARD_MIN_ABSORB_BPC_GAIN:-0.0} \
 	  --min-retention-bpc-gain $${WUBU_WIZARD_MIN_RETENTION_BPC_GAIN:-0.0} \
 	  --steps $${WUBU_WIZARD_STEPS:-200} \
 	  --bn2-max $${WUBU_WIZARD_BN2_MAX:-0.80} \
