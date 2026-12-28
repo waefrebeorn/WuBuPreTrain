@@ -172,6 +172,7 @@ void wubu_wizard_distill_default_cfg(WuBuWizardDistillConfig *cfg)
     cfg->bn2_max = 0.80;
     cfg->max_sniff_regress_pp = 0.5;
     cfg->rollback_bpc_tol = 0.02;
+    cfg->distill_rollback_bpc_tol = cfg->rollback_bpc_tol;
 
     cfg->seed = 42u;
 }
@@ -1659,6 +1660,7 @@ static void wizd_eval_gates(const WuBuWizardDistillConfig *cfg,
     if (!(rep->max_bn2 <= cfg->bn2_max)) ok = false;
     if (!(rep->sniff_max_regress_pp <= cfg->max_sniff_regress_pp)) ok = false;
     if (rep->rollback_bytes_differ != 0u) ok = false;
+    if (rep->distill_rollback_bytes_differ != 0u) ok = false;
     if (!(rep->eval_tokens >= cfg->eval_tokens)) ok = false;
     if (rep->donors_absorbed < cfg->n_donors) ok = false;
     rep->status = ok ? 0 : -1;
@@ -1670,6 +1672,8 @@ int wubu_wizard_distill_run(const WuBuWizardDistillConfig *cfg,
     if (!cfg || !report) return -1;
     memset(report, 0, sizeof(*report));
     report->status = -1;
+    if (!isfinite(cfg->distill_rollback_bpc_tol) ||
+        cfg->distill_rollback_bpc_tol < 0.0) return -1;
     if (cfg->n_donors == 0u || !cfg->donor_paths) return -1;
     for (size_t i = 0u; i < cfg->n_donors; i++) {
         if (!cfg->donor_paths[i] || !cfg->donor_paths[i][0]) return -1;
@@ -1693,6 +1697,7 @@ int wubu_wizard_distill_run(const WuBuWizardDistillConfig *cfg,
         (const WuBuModel **)calloc(n_teachers, sizeof(*teacher_ptrs));
     bool student_live = false;
     float *pre_merge = NULL;
+    float *post_merge = NULL;
     double *donor_ball = NULL;
     double *donor_accum = NULL;
     if (!teachers || !teacher_live || !teacher_ptrs) {
@@ -1886,6 +1891,12 @@ int wubu_wizard_distill_run(const WuBuWizardDistillConfig *cfg,
         report->merge_bpc_delta = merge_bpc - report->base_bpc;
     }
 
+    /* Bit-exact post-merge snapshot: the best state distillation must not
+     * regress past, independent of the pre-merge snapshot above. */
+    post_merge = (float *)malloc(n_params * sizeof(float));
+    if (!post_merge) goto cleanup;
+    memcpy(post_merge, student.params, n_params * sizeof(float));
+
     /* ---- (b)+(c) on-policy logit distillation blended with geodesic term ---- */
     double mean_kl = 0.0, geo_loss = 0.0, max_kl = 0.0, distill_bn2 = 0.0;
     double last_loss = 0.0;
@@ -1930,6 +1941,57 @@ int wubu_wizard_distill_run(const WuBuWizardDistillConfig *cfg,
     if (wizd_sniff_eval(&student, teacher_ptrs, n_teachers, &bcfg,
                         cfg->sniff_items, (size_t)cfg->ctx_len, cfg->seed,
                         report->sniff_after) != 0) goto cleanup;
+
+    /* ---- distillation best-state protection ----
+     * If on-policy distillation regresses held-out BPC past the post-merge
+     * baseline, restore the post-merge snapshot bit-exactly and re-evaluate
+     * every weight-dependent metric so the report describes the student that
+     * is actually kept. */
+    bool distill_rollback = !isfinite(report->student_bpc) ||
+                            (report->student_bpc >
+                             report->merge_bpc + cfg->distill_rollback_bpc_tol);
+    if (distill_rollback) {
+        memcpy(student.params, post_merge, n_params * sizeof(float));
+        size_t bytes = n_params * sizeof(float);
+        const uint8_t *a = (const uint8_t *)student.params;
+        const uint8_t *b = (const uint8_t *)post_merge;
+        uint64_t diffs = 0u;
+        for (size_t i = 0u; i < bytes; i++) {
+            if (a[i] != b[i]) diffs++;
+        }
+        report->distill_rollback_triggered = true;
+        report->distill_rollback_restored = (diffs == 0u);
+        report->distill_rollback_bytes_differ = diffs;
+
+        memset(&pev, 0, sizeof(pev));
+        if (wizd_eval_pair(&student, teacher_ptrs, n_teachers, &bcfg,
+                           val, val_len, cfg->eval_tokens,
+                           cfg->eval_stride, &pev) != 0) goto cleanup;
+        report->student_bpc = pev.bpc;
+        report->teacher_bpc = pev.teacher_bpc;
+        report->teacher_agreement = pev.agreement;
+        report->eval_tokens = pev.tokens;
+        report->eval_windows = pev.windows;
+        report->bpc_gain = report->base_bpc - report->student_bpc;
+        report->bpc_gap = report->student_bpc - report->teacher_bpc;
+
+        cont_acc = 0.0;
+        cont_bytes = 0u;
+        if (wizd_cont_accuracy(&student, teacher_ptrs, n_teachers, &bcfg,
+                               val, val_len, cfg->probe_count, cfg->cont_len,
+                               cfg->seed, &cont_acc, &cont_bytes) != 0) goto cleanup;
+        report->cont_accuracy = cont_acc;
+
+        if (wizd_sniff_eval(&student, teacher_ptrs, n_teachers, &bcfg,
+                            cfg->sniff_items, (size_t)cfg->ctx_len, cfg->seed,
+                            report->sniff_after) != 0) goto cleanup;
+    } else {
+        report->distill_rollback_triggered = false;
+        report->distill_rollback_restored = false;
+        report->distill_rollback_bytes_differ = 0u;
+    }
+    report->distill_bpc_delta = report->student_bpc - report->merge_bpc;
+
     double max_reg = 0.0;
     for (uint32_t f = 0u; f < 3u; f++) {
         double reg = report->sniff_before[f] - report->sniff_after[f];
@@ -1937,11 +1999,12 @@ int wubu_wizard_distill_run(const WuBuWizardDistillConfig *cfg,
     }
     report->sniff_max_regress_pp = max_reg;
 
-    if (cfg->save_path && cfg->save_path[0]) {
+    wizd_eval_gates(cfg, report);
+
+    /* Never persist a checkpoint the numeric gates rejected. */
+    if (report->status == 0 && cfg->save_path && cfg->save_path[0]) {
         if (wubu_save(&student, cfg->save_path, false) != 0) goto cleanup;
     }
-
-    wizd_eval_gates(cfg, report);
 
     wubu_free(&student);
     for (size_t k = 0u; k < n_teachers; k++) {
@@ -1953,6 +2016,7 @@ int wubu_wizard_distill_run(const WuBuWizardDistillConfig *cfg,
     free(train);
     free(val);
     free(pre_merge);
+    free(post_merge);
     free(donor_ball);
     free(donor_accum);
     return report->status == 0 ? 0 : -1;
@@ -1968,6 +2032,7 @@ cleanup:
     free(train);
     free(val);
     free(pre_merge);
+    free(post_merge);
     free(donor_ball);
     free(donor_accum);
     report->status = -1;
@@ -2741,6 +2806,8 @@ int wubu_wizard_distill_write_report(const WuBuWizardDistillConfig *cfg,
     fprintf(f, "    \"max_merge_bpc_delta\": %.10g,\n", cfg->max_merge_bpc_delta);
     fprintf(f, "    \"bn2_max\": %.10g,\n", cfg->bn2_max);
     fprintf(f, "    \"max_sniff_regress_pp\": %.10g,\n", cfg->max_sniff_regress_pp);
+    fprintf(f, "    \"distill_rollback_bpc_tol\": %.10g,\n",
+            cfg->distill_rollback_bpc_tol);
     fprintf(f, "    \"teacher_ensemble\": %zu,\n", report->teacher_ensemble);
     fprintf(f, "    \"blend_mode\": %u,\n", report->blend_mode);
     fprintf(f, "    \"blend_normalize\": %u\n", report->blend_normalize);
@@ -2775,8 +2842,16 @@ int wubu_wizard_distill_write_report(const WuBuWizardDistillConfig *cfg,
             wizd_bool(report->rollback_triggered));
     fprintf(f, "    \"rollback_restored\": %s,\n",
             wizd_bool(report->rollback_restored));
-    fprintf(f, "    \"rollback_bytes_differ\": %llu\n",
+    fprintf(f, "    \"rollback_bytes_differ\": %llu,\n",
             (unsigned long long)report->rollback_bytes_differ);
+    fprintf(f, "    \"distill_rollback_triggered\": %s,\n",
+            wizd_bool(report->distill_rollback_triggered));
+    fprintf(f, "    \"distill_rollback_restored\": %s,\n",
+            wizd_bool(report->distill_rollback_restored));
+    fprintf(f, "    \"distill_rollback_bytes_differ\": %llu,\n",
+            (unsigned long long)report->distill_rollback_bytes_differ);
+    wizd_json_num(f, "distill_bpc_delta", report->distill_bpc_delta);
+    fprintf(f, "\n");
     fprintf(f, "  },\n");
     fprintf(f, "  \"sniff\": {\n");
     fprintf(f, "    \"before\": {\"D10\": %.10g, \"D11\": %.10g, \"D12\": %.10g},\n",
