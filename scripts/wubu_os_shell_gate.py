@@ -49,6 +49,7 @@ REQUIRED_METRICS = (
     "telemetry_events",
     "telemetry_fields_complete",
     "secret_redaction_failures",
+    "exec_denied",
     "finite",
 )
 
@@ -65,6 +66,7 @@ REQUIRED_FIXTURES = (
     "telemetry",
     "secret_redaction",
     "corruption_rejected",
+    "exec_allow_confined",
 )
 
 BOOL_METRICS = ("finite",)
@@ -211,6 +213,10 @@ def validate_report(report, args):
                metrics.get("secret_redaction_failures"), 0, "==",
                present("secret_redaction_failures") and
                val("secret_redaction_failures") == 0)
+    gate.check("exec_denied", metrics.get("exec_denied"),
+               args.min_exec_denied, ">=",
+               present("exec_denied") and
+               val("exec_denied") >= args.min_exec_denied)
     gate.check("finite", metrics.get("finite"), True, "==",
                metrics.get("finite") is True)
 
@@ -259,6 +265,7 @@ def _good_report(args):
             "telemetry_events": 3,
             "telemetry_fields_complete": 1.0,
             "secret_redaction_failures": 0,
+            "exec_denied": 1,
             "finite": True,
         },
         "fixtures": {key: True for key in REQUIRED_FIXTURES},
@@ -295,6 +302,7 @@ def _self_test(args):
     mutate("interrupted_sessions_recovered", 0, "no interrupted recovery")
     mutate("telemetry_fields_complete", 0.99, "incomplete telemetry fields")
     mutate("secret_redaction_failures", 1, "secret redaction failure")
+    mutate("exec_denied", 0, "no exec-allow denial recorded")
     mutate("finite", False, "non-finite")
     mutate("escape_denied", False, "escape fixture failed")
 
@@ -315,7 +323,7 @@ def _self_test(args):
         for failure in failures:
             print("gate-shell self-test FAIL: " + failure, file=sys.stderr)
         return 1
-    print("gate-shell self-test PASS: 14 planted failures rejected")
+    print("gate-shell self-test PASS: 15 planted failures rejected")
     return 0
 
 
@@ -327,6 +335,7 @@ def main(argv=None):
     parser.add_argument("--timeout", type=int, default=300)
     parser.add_argument("--min-contract-cases", type=int, default=13)
     parser.add_argument("--min-escape-attempts", type=int, default=8)
+    parser.add_argument("--min-exec-denied", type=int, default=1)
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args(argv)
 

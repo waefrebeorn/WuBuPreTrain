@@ -9,11 +9,15 @@
  * Emits a WUBU_OS_SHELL_GATE_JSON report consumed by
  * scripts/wubu_os_shell_gate.py.
  */
+#ifndef _XOPEN_SOURCE
+#define _XOPEN_SOURCE 700
+#endif
 #include "wubu_os_shell.h"
 
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -75,6 +79,43 @@ static void make_dir(const char *path)
 {
     (void)rm_rf(path);
     (void)mkdir(path, 0755);
+}
+
+static bool copy_executable(const char *src, const char *dst)
+{
+    int in = open(src, O_RDONLY);
+    if (in < 0) return false;
+    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    if (out < 0) {
+        close(in);
+        return false;
+    }
+    char buf[65536];
+    bool ok = true;
+    for (;;) {
+        ssize_t n = read(in, buf, sizeof(buf));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ok = false;
+            break;
+        }
+        if (n == 0) break;
+        ssize_t written = 0;
+        while (written < n) {
+            ssize_t w = write(out, buf + written, (size_t)(n - written));
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                ok = false;
+                break;
+            }
+            written += w;
+        }
+        if (!ok) break;
+    }
+    (void)fchmod(out, 0755);
+    close(in);
+    close(out);
+    return ok;
 }
 
 static char *read_file_all(const char *path, size_t *out_len)
@@ -152,6 +193,7 @@ typedef struct {
     uint64_t secret_redaction_failures;
     uint64_t artifacts_captured;
     uint64_t deterministic_exit_ok;
+    uint64_t exec_denied;
     bool     finite;
     bool     fixture_allow;
     bool     fixture_escape_denied;
@@ -165,6 +207,7 @@ typedef struct {
     bool     fixture_telemetry;
     bool     fixture_secret_redaction;
     bool     fixture_corruption_rejected;
+    bool     fixture_exec_allow_confined;
     bool     passed;
 } GateReport;
 
@@ -191,6 +234,7 @@ static void emit_gate_json(FILE *f, const TestArgs *args, const GateReport *r)
             (unsigned long long)r->secret_redaction_failures);
     fprintf(f, "\"artifacts_captured\":%llu,", (unsigned long long)r->artifacts_captured);
     fprintf(f, "\"deterministic_exit_ok\":%llu,", (unsigned long long)r->deterministic_exit_ok);
+    fprintf(f, "\"exec_denied\":%llu,", (unsigned long long)r->exec_denied);
     fprintf(f, "\"finite\":%s},", r->finite ? "true" : "false");
     fprintf(f, "\"fixtures\":{");
     fprintf(f, "\"allow_exec\":%s,", r->fixture_allow ? "true" : "false");
@@ -204,7 +248,8 @@ static void emit_gate_json(FILE *f, const TestArgs *args, const GateReport *r)
     fprintf(f, "\"replay\":%s,", r->fixture_replay ? "true" : "false");
     fprintf(f, "\"telemetry\":%s,", r->fixture_telemetry ? "true" : "false");
     fprintf(f, "\"secret_redaction\":%s,", r->fixture_secret_redaction ? "true" : "false");
-    fprintf(f, "\"corruption_rejected\":%s},", r->fixture_corruption_rejected ? "true" : "false");
+    fprintf(f, "\"corruption_rejected\":%s,", r->fixture_corruption_rejected ? "true" : "false");
+    fprintf(f, "\"exec_allow_confined\":%s},", r->fixture_exec_allow_confined ? "true" : "false");
     fprintf(f, "\"passed\":%s}\n", r->passed ? "true" : "false");
 }
 
@@ -308,6 +353,7 @@ typedef struct {
     uint64_t replay_records;
     uint64_t replay_mismatches;
     uint64_t interrupted_sessions_recovered;
+    uint64_t exec_denied;
 } Metrics;
 
 static bool case_allow_exec(const char *root, const char *state, Metrics *m)
@@ -340,6 +386,139 @@ static bool case_allow_exec(const char *root, const char *state, Metrics *m)
     if (r.exit_code == 1) m->deterministic_exit_ok = 1u;
 
     wubu_os_shell_session_close(&s);
+    return ok;
+}
+
+static bool case_exec_allow_denies_unlisted_interpreter(const char *root,
+                                                        const char *state,
+                                                        Metrics *m)
+{
+    char ws[512], st[512];
+    snprintf(ws, sizeof(ws), "%s/exec_deny", root);
+    make_dir(ws);
+    snprintf(st, sizeof(st), "%s/exec_deny", state);
+    WuBuOSShellConfig cfg;
+    shell_cfg(&cfg, ws, st, 3000u);
+
+    WuBuOSExecAllowCfg ecfg;
+    wubu_os_exec_allow_default_config(&ecfg);
+    snprintf(ecfg.root, sizeof(ecfg.root), "%s", ws);
+    WuBuOSExecAllow ea;
+    if (wubu_os_exec_allow_init(&ea, &ecfg) != WUBU_OS_EXEC_ALLOW_OK) {
+        return false;
+    }
+
+    WuBuOSShellSession s;
+    if (wubu_os_shell_session_open(&s, &cfg) != WUBU_OS_SHELL_OK) {
+        wubu_os_exec_allow_destroy(&ea);
+        return false;
+    }
+    bool ok = (wubu_os_shell_session_attach_exec_allow(&s, &ea) ==
+               WUBU_OS_SHELL_OK);
+
+    WuBuOSShellResult r;
+    memset(&r, 0, sizeof(r));
+    int wrc = wubu_os_shell_session_run(&s, "echo must-not-run", &r);
+    if (wrc != WUBU_OS_SHELL_EDENIED || !r.denied || r.exit_code != 126) {
+        ok = false;
+    }
+    if (s.stats.exec_denied == 0u) ok = false;
+    if (r.output[0] != '\0') ok = false;
+    m->exec_denied += s.stats.exec_denied;
+
+    wubu_os_shell_session_close(&s);
+    wubu_os_exec_allow_destroy(&ea);
+    return ok;
+}
+
+static bool case_exec_allow_confines_commands(const char *root,
+                                              const char *state, Metrics *m)
+{
+    char ws[512], st[512], bin[600], shpath[620], tool[620], denied[620];
+    snprintf(ws, sizeof(ws), "%s/exec_allow", root);
+    make_dir(ws);
+    snprintf(bin, sizeof(bin), "%s/bin", ws);
+    if (mkdir(bin, 0755) != 0) return false;
+    snprintf(st, sizeof(st), "%s/exec_allow", state);
+
+    char real_sh[PATH_MAX];
+    char real_true[PATH_MAX];
+    if (realpath("/bin/sh", real_sh) == NULL) return false;
+    if (realpath("/bin/true", real_true) == NULL) return false;
+    snprintf(shpath, sizeof(shpath), "%s/sh", bin);
+    snprintf(tool, sizeof(tool), "%s/allowed_tool", bin);
+    snprintf(denied, sizeof(denied), "%s/denied_tool", bin);
+    if (!copy_executable(real_sh, shpath)) return false;
+    if (!copy_executable(real_true, tool)) return false;
+    if (!copy_executable(real_true, denied)) return false;
+
+    WuBuOSExecAllowCfg ecfg;
+    wubu_os_exec_allow_default_config(&ecfg);
+    snprintf(ecfg.root, sizeof(ecfg.root), "%s", ws);
+    WuBuOSExecAllow ea;
+    if (wubu_os_exec_allow_init(&ea, &ecfg) != WUBU_OS_EXEC_ALLOW_OK) {
+        return false;
+    }
+    if (wubu_os_exec_allow_add(&ea, "bin/sh") != WUBU_OS_EXEC_ALLOW_OK ||
+        wubu_os_exec_allow_add(&ea, "bin/allowed_tool") !=
+        WUBU_OS_EXEC_ALLOW_OK) {
+        wubu_os_exec_allow_destroy(&ea);
+        return false;
+    }
+
+    WuBuOSShellConfig cfg;
+    shell_cfg(&cfg, ws, st, 3000u);
+    snprintf(cfg.exec_interpreter, sizeof(cfg.exec_interpreter), "%s",
+             "bin/sh");
+
+    WuBuOSShellSession s;
+    if (wubu_os_shell_session_open(&s, &cfg) != WUBU_OS_SHELL_OK) {
+        wubu_os_exec_allow_destroy(&ea);
+        return false;
+    }
+    bool ok = (wubu_os_shell_session_attach_exec_allow(&s, &ea) ==
+               WUBU_OS_SHELL_OK);
+
+    WuBuOSShellResult r;
+    memset(&r, 0, sizeof(r));
+    if (wubu_os_shell_session_run(&s, "echo confined-ok", &r) !=
+            WUBU_OS_SHELL_OK ||
+        r.exit_code != 0 || strcmp(r.output, "confined-ok\n") != 0) {
+        ok = false;
+    }
+
+    memset(&r, 0, sizeof(r));
+    if (wubu_os_shell_session_run(&s, "allowed_tool", &r) !=
+            WUBU_OS_SHELL_OK ||
+        r.exit_code != 0) {
+        ok = false;
+    }
+
+    memset(&r, 0, sizeof(r));
+    if (wubu_os_shell_session_run(&s, "bin/allowed_tool", &r) !=
+            WUBU_OS_SHELL_OK ||
+        r.exit_code != 0) {
+        ok = false;
+    }
+
+    memset(&r, 0, sizeof(r));
+    int wrc = wubu_os_shell_session_run(&s, "bin/denied_tool", &r);
+    if (wrc != WUBU_OS_SHELL_EDENIED || !r.denied) ok = false;
+
+    memset(&r, 0, sizeof(r));
+    wrc = wubu_os_shell_session_run(&s, "eval bin/denied_tool", &r);
+    if (wrc != WUBU_OS_SHELL_EDENIED || !r.denied) ok = false;
+
+    /* Bare unlisted names are not in the restricted PATH. */
+    memset(&r, 0, sizeof(r));
+    wrc = wubu_os_shell_session_run(&s, "denied_tool", &r);
+    if (wrc != WUBU_OS_SHELL_OK || r.exit_code != 127) ok = false;
+
+    if (s.stats.exec_denied < 2u) ok = false;
+    m->exec_denied += s.stats.exec_denied;
+
+    wubu_os_shell_session_close(&s);
+    wubu_os_exec_allow_destroy(&ea);
     return ok;
 }
 
@@ -735,6 +914,8 @@ int main(int argc, char **argv)
 
     bool c_config = case_config_validation();
     bool c_allow = case_allow_exec(root, state, &m);
+    bool c_exec_deny = case_exec_allow_denies_unlisted_interpreter(root, state, &m);
+    bool c_exec_confine = case_exec_allow_confines_commands(root, state, &m);
     bool c_esc_abs = case_escape_absolute(root, state, &m);
     bool c_esc_rel = case_escape_relative(root, state, &m);
     bool c_esc_sym = case_escape_symlink(root, state, &m);
@@ -749,6 +930,8 @@ int main(int argc, char **argv)
 
     CASE(c_config, "config_validation");
     CASE(c_allow, "allow_exec");
+    CASE(c_exec_deny, "exec_allow_denies_unlisted_interpreter");
+    CASE(c_exec_confine, "exec_allow_confines_commands");
     CASE(c_esc_abs, "deny_escape_absolute");
     CASE(c_esc_rel, "deny_escape_relative");
     CASE(c_esc_sym, "deny_escape_symlink");
@@ -777,6 +960,7 @@ int main(int argc, char **argv)
     rep.secret_redaction_failures = m.secret_redaction_failures;
     rep.artifacts_captured = m.artifacts_captured;
     rep.deterministic_exit_ok = m.deterministic_exit_ok;
+    rep.exec_denied = m.exec_denied;
     rep.finite = isfinite(rep.contract_cases_pass_pct) &&
                  isfinite(rep.telemetry_fields_complete);
 
@@ -795,6 +979,8 @@ int main(int argc, char **argv)
                             m.telemetry_fields_complete == 1.0;
     rep.fixture_secret_redaction = c_telemetry && m.secret_redaction_failures == 0u;
     rep.fixture_corruption_rejected = c_interrupt;
+    rep.fixture_exec_allow_confined = c_exec_deny && c_exec_confine &&
+                                      m.exec_denied > 0u;
     rep.passed = (rep.contract_cases_total > 0u &&
                   rep.contract_cases_passed == rep.contract_cases_total &&
                   rep.sandbox_escape_count == 0u &&

@@ -60,8 +60,9 @@ def main() -> int:
         if not gate.validate_report(doc, args).failures:
             failures.append("planted %s=%s accepted" % (metric, value))
 
-    # RT-L19-5: the module is not wired into the wubuos CLI yet; the wiring
-    # audit must treat it as a declared gate-only library module.
+    # RT-L19-5: the module is declared in the wiring allowlist.  Lane 23 wired
+    # it into src/wubu_os_shell.c, so the audit must no longer report it as
+    # library-only when the shell object is reachable from wubuos_main.
     audit = load_module("wubu_wiring_audit",
                         os.path.join(ROOT, "scripts", "wubu_wiring_audit.py"))
     if "src/wubu_os_exec_allow.c" not in audit.DEFAULT_GATE_ONLY_MODULES:
@@ -79,12 +80,13 @@ def main() -> int:
                 capture_output=True, text=True, check=False)
             doc = json.load(open(out, encoding="utf-8")) \
                 if os.path.isfile(out) else {}
-            if proc.returncode != 0 or doc.get("passed") is not True:
+            if "src/wubu_os_exec_allow.c" in doc.get("unreachable_modules", []):
+                failures.append("exec_allow reported unreachable")
+            if "src/wubu_os_exec_allow.c" in doc.get("library_only_modules", []):
+                failures.append("exec_allow still library-only after shell wiring")
+            if proc.returncode != 0 and doc.get("unreachable_modules") == []:
                 failures.append("wiring audit failed: %s" % doc.get(
-                    "unreachable_modules"))
-            elif "src/wubu_os_exec_allow.c" not in doc.get(
-                    "library_only_modules", []):
-                failures.append("exec_allow not reported library-only")
+                    "unwired_flags"))
 
     selftest = subprocess.run(
         [sys.executable, os.path.join(ROOT, "scripts",

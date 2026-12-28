@@ -154,6 +154,114 @@ static bool shell_join_path(char *out, size_t cap, const char *base,
     return true;
 }
 
+/* Split an absolute executable path into parent directory and basename. */
+static bool shell_split_exec_path(const char *path, char *dir, size_t dir_cap,
+                                  char *base, size_t base_cap)
+{
+    const char *slash = strrchr(path, '/');
+    if (!slash) return false;
+    size_t dlen = (size_t)(slash - path);
+    size_t blen = strlen(slash + 1);
+    if (dlen == 0u || blen == 0u) return false;
+    if (dlen + 1u > dir_cap || blen + 1u > base_cap) return false;
+    memcpy(dir, path, dlen);
+    dir[dlen] = '\0';
+    memcpy(base, slash + 1, blen + 1u);
+    return true;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Executable allow policy for the shell interpreter                         */
+/* ------------------------------------------------------------------------- */
+
+static int shell_init_implicit_exec(WuBuOSShellSession *s)
+{
+    char canonical[PATH_MAX];
+    if (realpath(s->cfg.exec_interpreter, canonical) == NULL) {
+        return WUBU_OS_SHELL_EINVAL;
+    }
+    char dir[WUBU_OS_SHELL_PATH_MAX];
+    char base[WUBU_OS_SHELL_PATH_MAX];
+    if (!shell_split_exec_path(canonical, dir, sizeof(dir), base, sizeof(base))) {
+        return WUBU_OS_SHELL_EINVAL;
+    }
+    WuBuOSExecAllowCfg ecfg;
+    wubu_os_exec_allow_default_config(&ecfg);
+    size_t dlen = strlen(dir);
+    if (dlen >= sizeof(ecfg.root)) return WUBU_OS_SHELL_EINVAL;
+    memcpy(ecfg.root, dir, dlen + 1u);
+    int rc = wubu_os_exec_allow_init(&s->implicit_exec, &ecfg);
+    if (rc != WUBU_OS_EXEC_ALLOW_OK) return WUBU_OS_SHELL_ESTATE;
+    rc = wubu_os_exec_allow_add(&s->implicit_exec, base);
+    if (rc != WUBU_OS_EXEC_ALLOW_OK) {
+        wubu_os_exec_allow_destroy(&s->implicit_exec);
+        return WUBU_OS_SHELL_ESTATE;
+    }
+    size_t clen = strlen(canonical);
+    if (clen >= sizeof(s->implicit_interpreter)) {
+        wubu_os_exec_allow_destroy(&s->implicit_exec);
+        return WUBU_OS_SHELL_EINVAL;
+    }
+    memcpy(s->implicit_interpreter, canonical, clen + 1u);
+    s->implicit_exec_ready = true;
+    return WUBU_OS_SHELL_OK;
+}
+
+static bool shell_exec_path_clear(const char *dir)
+{
+    DIR *d = opendir(dir);
+    if (!d) return errno == ENOENT;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
+            continue;
+        }
+        char child[WUBU_OS_SHELL_PATH_MAX];
+        if (!shell_join_path(child, sizeof(child), dir, ent->d_name)) continue;
+        (void)unlink(child);
+    }
+    (void)closedir(d);
+    return true;
+}
+
+/* Build a PATH directory containing one basename entry per allow-listed
+ * executable.  The directory lives in host-owned session state (outside the
+ * sandbox) and only ever points at paths the exec-allow policy resolved. */
+static int shell_exec_path_rebuild(WuBuOSShellSession *s)
+{
+    if (!s->exec_allow) return WUBU_OS_SHELL_OK;
+    if (shell_mkdir_p(s->exec_path_dir, 0700) != 0) {
+        return WUBU_OS_SHELL_ESTATE;
+    }
+    (void)shell_exec_path_clear(s->exec_path_dir);
+    for (uint32_t i = 0u; i < s->exec_allow->allow_count; i++) {
+        const char *rel = s->exec_allow->allow[i].path;
+        WuBuOSExecAllowDecision dec;
+        int fd = -1;
+        if (wubu_os_exec_allow_authorize_fd(s->exec_allow, rel, &dec, &fd) !=
+            WUBU_OS_EXEC_ALLOW_OK) {
+            if (fd >= 0) (void)close(fd);
+            continue;
+        }
+        if (fd >= 0) (void)close(fd);
+        const char *base = strrchr(rel, '/');
+        base = base ? base + 1 : rel;
+        if (base[0] == '\0' || strcmp(base, ".") == 0 || strcmp(base, "..") == 0) {
+            continue;
+        }
+        char link_path[WUBU_OS_SHELL_PATH_MAX];
+        if (!shell_join_path(link_path, sizeof(link_path), s->exec_path_dir,
+                             base)) {
+            continue;
+        }
+        struct stat st;
+        if (lstat(link_path, &st) == 0) continue; /* first basename wins */
+        (void)symlink(dec.resolved, link_path);
+    }
+    s->exec_path_ready = true;
+    return WUBU_OS_SHELL_OK;
+}
+
 /* Join cwd_abs + token and lexically collapse . / .. (never resolving symlinks). */
 static bool shell_lexical_join(const char *cwd_abs, const char *token,
                                char *out, size_t cap)
@@ -555,6 +663,98 @@ static bool shell_token_is_pathlike(const char *tok)
     if (strchr(tok, '/') != NULL) return true;
     if (strcmp(tok, ".") == 0 || strcmp(tok, "..") == 0) return true;
     return false;
+}
+
+/* Reject command strings whose command-position path words are not authorized
+ * by the attached exec policy, and shell builtins that can execute arbitrary
+ * commands.  Bare command names are resolved through the restricted PATH
+ * built from the same allow list. */
+static bool shell_exec_allow_validate(WuBuOSShellSession *s, const char *cmd,
+                                      char *reason, size_t reason_cap)
+{
+    const WuBuOSExecAllow *ea = s->exec_allow;
+    if (!ea) return true;
+
+    if (strchr(cmd, '$') || strchr(cmd, '`') || strchr(cmd, '\\')) {
+        snprintf(reason, reason_cap,
+                 "shell expansion unsupported under exec allow");
+        return false;
+    }
+
+    ShellTokens t;
+    shell_tokenize(cmd, &t);
+    if (t.overflow) {
+        snprintf(reason, reason_cap, "command token budget exceeded");
+        return false;
+    }
+
+    static const char *const exec_builtins[] = {
+        "eval", "exec", "command", "builtin", ".", "source"
+    };
+    static const char *const keywords[] = {
+        "if", "then", "else", "elif", "fi", "do", "done", "while", "until",
+        "for", "case", "esac", "{", "}", "!", "(", "time"
+    };
+
+    bool expect_cmd = true;
+    for (uint32_t i = 0u; i < t.count; i++) {
+        if (t.kind[i] == SHELL_TOK_COMPOUND || t.kind[i] == SHELL_TOK_BACKGROUND) {
+            expect_cmd = true;
+            continue;
+        }
+        if (t.kind[i] != SHELL_TOK_WORD || !expect_cmd) continue;
+        const char *tok = t.word[i];
+        const char *eq = strchr(tok, '=');
+        if (eq && eq > tok) continue; /* env assignment; command still due */
+
+        bool is_keyword = false;
+        for (size_t k = 0u; k < sizeof(keywords) / sizeof(keywords[0]); k++) {
+            if (strcmp(tok, keywords[k]) == 0) {
+                is_keyword = true;
+                break;
+            }
+        }
+        if (is_keyword) continue;
+
+        for (size_t k = 0u; k < sizeof(exec_builtins) / sizeof(exec_builtins[0]); k++) {
+            if (strcmp(tok, exec_builtins[k]) == 0) {
+                snprintf(reason, reason_cap,
+                         "shell builtin denied under exec allow: %.40s", tok);
+                return false;
+            }
+        }
+
+        if (shell_token_is_pathlike(tok)) {
+            char normalized[WUBU_OS_SHELL_PATH_MAX];
+            if (!shell_lexical_join(s->cwd_abs, tok, normalized,
+                                    sizeof(normalized))) {
+                snprintf(reason, reason_cap, "exec path cannot be normalized");
+                return false;
+            }
+            const char *root = ea->root_real;
+            size_t rlen = strlen(root);
+            const char *rel = NULL;
+            if (rlen == 1u && root[0] == '/') {
+                if (normalized[0] == '/') rel = normalized + 1;
+            } else if (strncmp(normalized, root, rlen) == 0 &&
+                       normalized[rlen] == '/') {
+                rel = normalized + rlen + 1;
+            }
+            if (rel == NULL || rel[0] == '\0') {
+                snprintf(reason, reason_cap, "exec path outside allow view");
+                return false;
+            }
+            WuBuOSExecAllowDecision dec;
+            if (wubu_os_exec_allow_check(s->exec_allow, rel, &dec) !=
+                WUBU_OS_EXEC_ALLOW_OK) {
+                snprintf(reason, reason_cap, "exec not allowed: %.60s",
+                         dec.reason);
+                return false;
+            }
+        }
+        expect_cmd = false;
+    }
+    return true;
 }
 
 /* Returns true if path is acceptable inside the sandbox (and outside state). */
@@ -1053,6 +1253,8 @@ void wubu_os_shell_default_config(WuBuOSShellConfig *cfg)
     cfg->journal_sync           = false;
     cfg->telemetry_enabled      = true;
     cfg->deny_command_count     = 0u;
+    snprintf(cfg->exec_interpreter, sizeof(cfg->exec_interpreter), "%s",
+             "/bin/sh");
     static const char *const denied[] = {
         "sudo", "su", "chroot", "mount", "umount", "unshare", "nsenter",
         "setpriv", "curl", "wget", "nc", "ssh", "scp", "pkill"
@@ -1094,6 +1296,11 @@ int wubu_os_shell_validate_config(const WuBuOSShellConfig *cfg)
     if (cfg->max_procs == 0u) return WUBU_OS_SHELL_EINVAL;
     if (cfg->max_cpu_seconds == 0u) return WUBU_OS_SHELL_EINVAL;
     if (cfg->deny_command_count > WUBU_OS_SHELL_DENY_MAX) {
+        return WUBU_OS_SHELL_EINVAL;
+    }
+    if (cfg->exec_interpreter[0] == '\0') return WUBU_OS_SHELL_EINVAL;
+    if (memchr(cfg->exec_interpreter, '\0',
+               sizeof(cfg->exec_interpreter)) == NULL) {
         return WUBU_OS_SHELL_EINVAL;
     }
     for (uint32_t i = 0u; i < cfg->deny_command_count; i++) {
@@ -1150,26 +1357,41 @@ static uint64_t shell_reap_group(pid_t pgid, pid_t direct_pid, bool *leftover)
 }
 
 static int shell_exec_command(WuBuOSShellSession *s, const char *cmd,
-                              WuBuOSShellResult *out)
+                              WuBuOSShellResult *out, int interp_fd)
 {
     uint64_t t0 = shell_now_us();
     struct rusage ru0;
     memset(&ru0, 0, sizeof(ru0));
     (void)getrusage(RUSAGE_CHILDREN, &ru0);
 
-    int pfd[2];
-    if (pipe(pfd) != 0) return WUBU_OS_SHELL_ESTATE;
+    if (interp_fd < 0) return WUBU_OS_SHELL_EDENIED;
+    if (s->exec_allow && !s->exec_path_ready) {
+        (void)close(interp_fd);
+        return WUBU_OS_SHELL_EDENIED;
+    }
 
-    char env_path[] = "PATH=/usr/local/bin:/usr/bin:/bin";
+    int pfd[2];
+    if (pipe(pfd) != 0) {
+        (void)close(interp_fd);
+        return WUBU_OS_SHELL_ESTATE;
+    }
+
+    char env_path[WUBU_OS_SHELL_PATH_MAX + 8u];
     char env_home[WUBU_OS_SHELL_PATH_MAX + 8u];
     char env_tmp[WUBU_OS_SHELL_PATH_MAX + 8u];
     char env_lang[] = "LANG=C";
+    if (s->exec_allow && s->exec_path_ready) {
+        snprintf(env_path, sizeof(env_path), "PATH=%s", s->exec_path_dir);
+    } else {
+        snprintf(env_path, sizeof(env_path), "PATH=/usr/local/bin:/usr/bin:/bin");
+    }
     snprintf(env_home, sizeof(env_home), "HOME=%s", s->root_real);
     snprintf(env_tmp, sizeof(env_tmp), "TMPDIR=%s", s->root_real);
     char *const envp[] = { env_path, env_home, env_tmp, env_lang, NULL };
 
     pid_t pid = fork();
     if (pid < 0) {
+        (void)close(interp_fd);
         close(pfd[0]);
         close(pfd[1]);
         return WUBU_OS_SHELL_ESTATE;
@@ -1199,12 +1421,14 @@ static int shell_exec_command(WuBuOSShellSession *s, const char *cmd,
         (void)setrlimit(RLIMIT_CORE, &rl);
 
         if (chdir(s->cwd_abs) != 0) _exit(126);
-        char *const argv[] = { (char *)"/bin/sh", (char *)"-c",
-                               (char *)cmd, NULL };
-        execve("/bin/sh", argv, envp);
+        char *const argv[] = { (char *)s->cfg.exec_interpreter,
+                               (char *)"-c", (char *)cmd, NULL };
+        (void)fcntl(interp_fd, F_SETFD, 0);
+        fexecve(interp_fd, argv, envp);
         _exit(127);
     }
 
+    (void)close(interp_fd);
     (void)setpgid(pid, pid);
     close(pfd[1]);
 
@@ -1444,6 +1668,12 @@ int wubu_os_shell_session_open(WuBuOSShellSession *session,
         return WUBU_OS_SHELL_EINVAL;
     }
     if (shell_mkdir_p(session->artifact_dir, 0700) != 0) return WUBU_OS_SHELL_ESTATE;
+    if (!shell_join_path(session->exec_path_dir, sizeof(session->exec_path_dir),
+                         session->session_dir, "exec-path")) {
+        return WUBU_OS_SHELL_EINVAL;
+    }
+    session->exec_allow = NULL;
+    session->exec_path_ready = false;
 
     /* Become a child subreaper so background descendants reparent to us. */
     (void)prctl(PR_SET_CHILD_SUBREAPER, 1);
@@ -1493,8 +1723,30 @@ int wubu_os_shell_session_open(WuBuOSShellSession *session,
     session->journal_bytes = 0u;
     session->stats.journal_records = session->journal_records;
     session->stats.state_hash = session->state_hash;
+    if (cfg->exec_interpreter[0] == '/') {
+        rc = shell_init_implicit_exec(session);
+        if (rc != WUBU_OS_SHELL_OK) {
+            if (session->telemetry_fd >= 0) {
+                close(session->telemetry_fd);
+                session->telemetry_fd = -1;
+            }
+            close(session->journal_fd);
+            session->journal_fd = -1;
+            return rc;
+        }
+    }
     session->ready = true;
     return WUBU_OS_SHELL_OK;
+}
+
+int wubu_os_shell_session_attach_exec_allow(WuBuOSShellSession *session,
+                                            WuBuOSExecAllow *exec_allow)
+{
+    if (!session || !session->ready) return WUBU_OS_SHELL_ESTATE;
+    session->exec_allow = exec_allow;
+    session->exec_path_ready = false;
+    if (!exec_allow) return WUBU_OS_SHELL_OK;
+    return shell_exec_path_rebuild(session);
 }
 
 int wubu_os_shell_session_cancel(WuBuOSShellSession *session)
@@ -1517,6 +1769,12 @@ int wubu_os_shell_session_close(WuBuOSShellSession *session)
         close(session->telemetry_fd);
         session->telemetry_fd = -1;
     }
+    if (session->implicit_exec_ready) {
+        wubu_os_exec_allow_destroy(&session->implicit_exec);
+        session->implicit_exec_ready = false;
+    }
+    session->exec_allow = NULL;
+    session->exec_path_ready = false;
     session->ready = false;
     return WUBU_OS_SHELL_OK;
 }
@@ -1634,8 +1892,64 @@ int wubu_os_shell_session_run(WuBuOSShellSession *session, const char *command,
         return WUBU_OS_SHELL_OK;
     }
 
-    /* Execute the validated command. */
-    int exec_rc = shell_exec_command(session, command, out);
+    /* Every launch is authorized by the exec-allow module.  With an attached
+     * policy this covers command-position path words and the interpreter;
+     * without one the session uses an implicit single-entry view derived from
+     * the configured interpreter (legacy semantics, still inode-bound). */
+    WuBuOSExecAllow *policy = session->exec_allow;
+    if (policy == NULL && session->implicit_exec_ready) {
+        policy = &session->implicit_exec;
+    }
+    char exec_reason[128];
+    exec_reason[0] = '\0';
+    bool exec_ok = true;
+    if (policy == NULL) {
+        exec_ok = false;
+        snprintf(exec_reason, sizeof(exec_reason), "no executable allow policy");
+    }
+    if (exec_ok && session->exec_allow &&
+        !shell_exec_allow_validate(session, command, exec_reason,
+                                   sizeof(exec_reason))) {
+        exec_ok = false;
+    }
+    if (exec_ok && session->exec_allow && !session->exec_path_ready) {
+        exec_ok = false;
+        snprintf(exec_reason, sizeof(exec_reason),
+                 "exec allow path view unavailable");
+    }
+    int interp_fd = -1;
+    WuBuOSExecAllowDecision idec;
+    if (exec_ok) {
+        const char *interp = (policy == &session->implicit_exec)
+            ? session->implicit_interpreter : session->cfg.exec_interpreter;
+        int irc = wubu_os_exec_allow_authorize_fd(policy, interp, &idec,
+                                                  &interp_fd);
+        if (irc != WUBU_OS_EXEC_ALLOW_OK) {
+            exec_ok = false;
+            snprintf(exec_reason, sizeof(exec_reason),
+                     "interpreter not allowed: %.80s", idec.reason);
+        }
+    }
+    if (!exec_ok) {
+        out->policy = 1;
+        out->denied = true;
+        out->escape_attempt = false;
+        out->exit_code = 126;
+        out->duration_us = 0u;
+        tmpl.action = "deny_exec_allow";
+        uint64_t seq = 0u;
+        int crc = shell_commit_action(session, session->cwd_rel, redacted, 1,
+                                      false, 126, 0, false, false, 0u, &tmpl,
+                                      &seq);
+        out->seq = seq;
+        session->stats.commands++;
+        session->stats.denied++;
+        session->stats.exec_denied++;
+        return (crc == WUBU_OS_SHELL_OK) ? WUBU_OS_SHELL_EDENIED : crc;
+    }
+
+    /* Execute the validated command through the authorized interpreter fd. */
+    int exec_rc = shell_exec_command(session, command, out, interp_fd);
     if (exec_rc != WUBU_OS_SHELL_OK) return exec_rc;
 
     out->policy = 0;
