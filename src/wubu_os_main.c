@@ -21,11 +21,13 @@
 #include "wubu_os_train_wiring.h"
 #include "wubu_wizard_trace_ingest.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static void print_usage(FILE *f)
@@ -98,6 +100,8 @@ static void print_usage(FILE *f)
         "  --kv-sync                  fsync on KVFS writes\n"
         "  --no-kv-recover            disable KVFS recovery on open\n"
         "  --agent-turn EXPR          run one persistent agent turn (authored workspace journal)\n"
+        "  --agent-workspace DIR      replay and continue a persistent agent episode in DIR\n"
+        "  --agent-max-turns N        bounded multi-turn tool budget for the episode\n"
         "  --agent-trace-out PATH     export the agent turn as a verified wizard trace JSONL\n"
         "  --agent-trace-owner ID     owner identity for the exported agent trace\n"
         "  --agent-trace-task ID      task identity for the exported agent trace\n"
@@ -360,6 +364,9 @@ typedef struct {
     const char *agent_trace_out;
     const char *agent_trace_owner;
     const char *agent_trace_task;
+    const char *agent_workspace;
+    uint32_t agent_max_turns;
+    bool agent_has_max_turns;
 } WuBuOSTrainCli;
 
 #define SHELL_CLI_MAX_EXEC_ALLOWS 64u
@@ -1517,6 +1524,14 @@ static int parse_cli(int argc, char **argv, WuBuOSConfig *cfg,
         } else if (strcmp(a, "--agent-trace-task") == 0) {
             if (i + 1 >= argc) return -1;
             train->agent_trace_task = argv[++i];
+        } else if (strcmp(a, "--agent-workspace") == 0) {
+            if (i + 1 >= argc) return -1;
+            train->agent_workspace = argv[++i];
+        } else if (strcmp(a, "--agent-max-turns") == 0) {
+            if (i + 1 >= argc ||
+                parse_u32(argv[++i], &train->agent_max_turns) != 0)
+                return -1;
+            train->agent_has_max_turns = true;
         } else {
             fprintf(stderr, "wubuos: unknown option '%s'\n", a);
             return -1;
@@ -1537,6 +1552,94 @@ static int run_gym_mode(int gym_mode, const WuBuNemoGymConfig *gcfg)
 /* Phase 10 plumber wiring: persistent agent, tool-use RL, hyperbolic voice. */
 /* ------------------------------------------------------------------------- */
 
+static int validate_agent_workspace_path(const char *path)
+{
+    if (!path || path[0] == '\0') return -1;
+    if (strlen(path) >= (size_t)WUBU_OS_AGENT_PATH_MAX) return -1;
+    struct stat st;
+    if (stat(path, &st) == 0) {
+        if (!S_ISDIR(st.st_mode)) return -1;
+    } else if (errno != ENOENT) {
+        return -1;
+    }
+    return 0;
+}
+
+static void remove_agent_workspace_tree(const char *path)
+{
+    struct stat st;
+    if (!path || path[0] == '\0') return;
+    if (lstat(path, &st) != 0) return;
+    if (S_ISDIR(st.st_mode)) {
+        DIR *dir = opendir(path);
+        if (dir) {
+            struct dirent *ent;
+            while ((ent = readdir(dir)) != NULL) {
+                if (strcmp(ent->d_name, ".") == 0 ||
+                    strcmp(ent->d_name, "..") == 0) continue;
+                char child[WUBU_OS_AGENT_PATH_MAX + 256];
+                int n = snprintf(child, sizeof(child), "%s/%s",
+                                 path, ent->d_name);
+                if (n > 0 && (size_t)n < sizeof(child)) {
+                    remove_agent_workspace_tree(child);
+                }
+            }
+            (void)closedir(dir);
+        }
+        (void)rmdir(path);
+    } else {
+        (void)unlink(path);
+    }
+}
+
+static void emit_agent_turn_json(const char *expr,
+                                 const WuBuOSTrainCli *train,
+                                 const char *workspace,
+                                 const WuBuOSAgentTurnResult *tr,
+                                 const WuBuOSAgentStats *st,
+                                 const WuBuOSAgentRecoveryReport *rec,
+                                 uint64_t journal_records,
+                                 bool recovered,
+                                 bool trace_ok,
+                                 const WuBuOSAgentTraceStats *tstats,
+                                 const char *trace_head_hex,
+                                 const uint8_t *digest)
+{
+    printf("{\"mode\":\"agent-turn\",\"expr\":\"%s\",\"valid\":%s,\"value\":%lld,"
+           "\"turns\":%llu,\"accepted\":%llu,\"rejected\":%llu,"
+           "\"continuation_bytes\":%llu,\"max_bn2\":%.6f,\"state_digest\":\"",
+           expr, tr->tool_valid ? "true" : "false", (long long)tr->value,
+           (unsigned long long)st->turns,
+           (unsigned long long)st->tool_accepted,
+           (unsigned long long)st->tool_rejected,
+           (unsigned long long)st->continuation_bytes_written,
+           st->max_bn2);
+    for (size_t i = 0u; i < WUBU_OS_AGENT_SHA256_BYTES; i++)
+        printf("%02x", digest[i]);
+    fputs("\",\"trace_written\":", stdout);
+    fputs(trace_ok ? "true" : "false", stdout);
+    fprintf(stdout, ",\"trace_records\":%llu,\"trace_head\":\"%s\"",
+            (unsigned long long)tstats->records, trace_head_hex);
+    if (train && train->agent_trace_out && train->agent_trace_out[0] != '\0') {
+        fputs(",\"trace_out\":\"", stdout);
+        json_escape(stdout, train->agent_trace_out);
+        fputc('"', stdout);
+    }
+    fprintf(stdout,
+            ",\"recovered\":%s,\"journal_records\":%llu,"
+            "\"journal_replayed\":%llu,\"journal_rollbacks\":%llu,"
+            "\"truncated_bytes\":%llu,\"corruption_detected\":%s,"
+            "\"workspace\":\"",
+            recovered ? "true" : "false",
+            (unsigned long long)journal_records,
+            (unsigned long long)rec->committed_replayed,
+            (unsigned long long)rec->rolled_back,
+            (unsigned long long)rec->truncated_bytes,
+            rec->corruption_detected ? "true" : "false");
+    if (workspace) json_escape(stdout, workspace);
+    fputs("\"}\n", stdout);
+}
+
 static int run_agent_turn_mode(const WuBuOSConfig *os_cfg, const char *expr,
                                const WuBuOSTrainCli *trace_opt)
 {
@@ -1544,22 +1647,94 @@ static int run_agent_turn_mode(const WuBuOSConfig *os_cfg, const char *expr,
     wubu_os_agent_default_config(&acfg);
     acfg.os = *os_cfg;
     acfg.seed = os_cfg->seed;
-    snprintf(acfg.workspace_root, sizeof(acfg.workspace_root),
-             "/tmp/wubuos_agent_turn_%ld", (long)getpid());
+
+    const char *explicit_workspace = NULL;
+    if (trace_opt && trace_opt->agent_workspace) {
+        if (trace_opt->agent_workspace[0] == '\0') {
+            fprintf(stderr, "wubuos: empty --agent-workspace path\n");
+            return 2;
+        }
+        if (validate_agent_workspace_path(trace_opt->agent_workspace) != 0) {
+            fprintf(stderr, "wubuos: invalid --agent-workspace path '%s'\n",
+                    trace_opt->agent_workspace);
+            return 2;
+        }
+        explicit_workspace = trace_opt->agent_workspace;
+    }
+    if (trace_opt && trace_opt->agent_has_max_turns) {
+        acfg.max_turns = trace_opt->agent_max_turns;
+    }
+
+    char temp_workspace[WUBU_OS_AGENT_PATH_MAX];
+    memset(temp_workspace, 0, sizeof(temp_workspace));
+    if (explicit_workspace) {
+        snprintf(acfg.workspace_root, sizeof(acfg.workspace_root), "%s",
+                 explicit_workspace);
+    } else {
+        snprintf(temp_workspace, sizeof(temp_workspace),
+                 "/tmp/wubuos_agent_turn_XXXXXX");
+        if (!mkdtemp(temp_workspace)) {
+            fprintf(stderr, "wubuos: cannot create temporary agent workspace\n");
+            return 1;
+        }
+        snprintf(acfg.workspace_root, sizeof(acfg.workspace_root), "%s",
+                 temp_workspace);
+    }
+
     if (wubu_os_agent_validate_config(&acfg) != WUBU_OS_OK) {
         fprintf(stderr, "wubuos: invalid --agent-turn config\n");
+        if (temp_workspace[0] != '\0')
+            remove_agent_workspace_tree(temp_workspace);
         return 2;
     }
+
     WuBuOSAgent agent;
     int irc = wubu_os_agent_init(&agent, &acfg);
     if (irc != WUBU_OS_OK) {
         fprintf(stderr, "wubuos: agent init failed rc=%d\n", irc);
+        if (temp_workspace[0] != '\0')
+            remove_agent_workspace_tree(temp_workspace);
         return 1;
     }
-    int arc = wubu_os_agent_continuation_append(&agent, expr, strlen(expr));
+
+    WuBuOSAgentRecoveryReport rec;
+    memset(&rec, 0, sizeof(rec));
+    int recovery_rc = WUBU_OS_OK;
+    if (explicit_workspace) {
+        recovery_rc = wubu_os_agent_recover(&agent, &rec);
+        if (recovery_rc != WUBU_OS_OK || rec.corruption_detected) {
+            WuBuOSAgentStats cst;
+            memset(&cst, 0, sizeof(cst));
+            wubu_os_agent_stats(&agent, &cst);
+            uint8_t cdigest[WUBU_OS_AGENT_SHA256_BYTES];
+            memset(cdigest, 0, sizeof(cdigest));
+            (void)wubu_os_agent_state_digest(&agent, cdigest);
+            WuBuOSAgentTurnResult empty_tr;
+            memset(&empty_tr, 0, sizeof(empty_tr));
+            WuBuOSAgentTraceStats empty_ts;
+            memset(&empty_ts, 0, sizeof(empty_ts));
+            emit_agent_turn_json(expr, trace_opt, acfg.workspace_root,
+                                 &empty_tr, &cst, &rec,
+                                 rec.committed_replayed + cst.journal_records,
+                                 false, false, &empty_ts, "", cdigest);
+            fprintf(stderr,
+                    "wubuos: agent journal recovery failed rc=%d corruption=%d\n",
+                    recovery_rc, rec.corruption_detected ? 1 : 0);
+            wubu_os_agent_destroy(&agent);
+            return 1;
+        }
+    }
+
     WuBuOSAgentTurnResult tr;
     memset(&tr, 0, sizeof(tr));
-    int trc = wubu_os_agent_turn(&agent, expr, &tr);
+    int arc = WUBU_OS_OK;
+    int trc = WUBU_OS_OK;
+    if (agent.turn >= acfg.max_turns) {
+        trc = WUBU_OS_EBOUND;
+    } else {
+        arc = wubu_os_agent_continuation_append(&agent, expr, strlen(expr));
+        trc = wubu_os_agent_turn(&agent, expr, &tr);
+    }
 
     bool trace_ok = true;
     WuBuOSAgentTraceStats tstats;
@@ -1595,30 +1770,17 @@ static int run_agent_turn_mode(const WuBuOSConfig *os_cfg, const char *expr,
     uint8_t digest[WUBU_OS_AGENT_SHA256_BYTES];
     memset(digest, 0, sizeof(digest));
     (void)wubu_os_agent_state_digest(&agent, digest);
-    printf("{\"mode\":\"agent-turn\",\"expr\":\"%s\",\"valid\":%s,\"value\":%lld,"
-           "\"turns\":%llu,\"accepted\":%llu,\"rejected\":%llu,"
-           "\"continuation_bytes\":%llu,\"max_bn2\":%.6f,\"state_digest\":\"",
-           expr, tr.tool_valid ? "true" : "false", (long long)tr.value,
-           (unsigned long long)st.turns,
-           (unsigned long long)st.tool_accepted,
-           (unsigned long long)st.tool_rejected,
-           (unsigned long long)st.continuation_bytes_written,
-           st.max_bn2);
-    for (size_t i = 0u; i < sizeof(digest); i++) printf("%02x", digest[i]);
-    fputs("\",\"trace_written\":", stdout);
-    fputs(trace_ok ? "true" : "false", stdout);
-    fprintf(stdout, ",\"trace_records\":%llu,\"trace_head\":\"%s\"",
-            (unsigned long long)tstats.records, trace_head_hex);
-    if (trace_opt && trace_opt->agent_trace_out &&
-        trace_opt->agent_trace_out[0] != '\0') {
-        fputs(",\"trace_out\":\"", stdout);
-        json_escape(stdout, trace_opt->agent_trace_out);
-        fputc('"', stdout);
-    }
-    fputs("}\n", stdout);
+    uint64_t journal_records = rec.committed_replayed + st.journal_records;
+    bool recovered = (explicit_workspace != NULL) ? st.recovered : false;
+    emit_agent_turn_json(expr, trace_opt, acfg.workspace_root, &tr, &st, &rec,
+                         journal_records, recovered, trace_ok, &tstats,
+                         trace_head_hex, digest);
     bool ok = arc == WUBU_OS_OK && trc == WUBU_OS_OK && tr.tool_valid &&
-              tr.schema_valid && st.max_bn2 <= acfg.interior_bound && trace_ok;
+              tr.schema_valid && st.max_bn2 <= acfg.interior_bound && trace_ok &&
+              recovery_rc == WUBU_OS_OK && !rec.corruption_detected;
     wubu_os_agent_destroy(&agent);
+    if (temp_workspace[0] != '\0')
+        remove_agent_workspace_tree(temp_workspace);
     return ok ? 0 : 1;
 }
 
