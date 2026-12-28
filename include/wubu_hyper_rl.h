@@ -195,6 +195,18 @@ typedef struct {
     double   grad_clip;
     double   tangent_scale;   /* logit -> tangent scale for the latent state */
     uint64_t seed;
+    /* Procedural curriculum source.  Bitmask of WUBU_RL_CURRICULUM_* family
+     * bits; 0 keeps the static 32-task table.  Seeds are split so held-out
+     * prompts never appear in training. */
+    uint32_t curriculum;
+    uint32_t curriculum_value_max;
+    uint64_t train_seed;      /* 0 => derived from seed                      */
+    uint64_t heldout_seed;    /* 0 => derived from seed with split tag       */
+    double   kl_beta;         /* KL anchor coefficient to the frozen ref     */
+    double   temperature;     /* rollout softmax temperature (<=0 => 1)      */
+    double   adam_beta1;
+    double   adam_beta2;
+    double   adam_eps;
 } WuBuHyperRlModelCfg;
 
 typedef struct {
@@ -212,6 +224,9 @@ typedef struct {
     double   group_reward_std;
     double   max_bn2;
     double   max_adv_std;
+    double   max_kl;
+    double   mean_kl;
+    uint32_t curriculum_family_mask;
     uint64_t forward_passes;
     uint32_t steps_done;
     uint64_t params_changed;
