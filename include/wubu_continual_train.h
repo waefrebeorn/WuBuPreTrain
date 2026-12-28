@@ -101,6 +101,7 @@ typedef struct {
     bool     scale_shrink;
     bool     scale_committed;
     bool     scale_rolled_back;
+    bool     scale_locality_ok;
     double   target_bpc_before;
     double   target_bpc_after;
     double   canary_bpc_before;

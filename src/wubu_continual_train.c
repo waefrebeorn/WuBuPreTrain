@@ -518,6 +518,7 @@ static int continual_scale_internal(WuBuModel *m,
         return WUBU_CONTINUAL_TRAIN_ERR_ARG;
     if (cfg->scale_cfg.mode == WUBU_SCALE_MODE_OFF) return WUBU_CONTINUAL_TRAIN_OK;
 
+    out->scale_locality_ok = false;
     bool locality_active = (locality != NULL);
     if (!isfinite(out->target_bpc_after) || !isfinite(out->canary_bpc_after)) {
         double t = 0.0, c = 0.0, cbn2 = 0.0;
@@ -545,7 +546,6 @@ static int continual_scale_internal(WuBuModel *m,
                 out->max_bn2_after = lbn2;
         }
         scale_locality_before = out->locality_bpc_after;
-        out->locality_ok = true;
     }
 
     WuBuPhysicsTelemetry tel;
@@ -560,6 +560,8 @@ static int continual_scale_internal(WuBuModel *m,
     if (dec.kind == WUBU_SCALE_HOLD) return WUBU_CONTINUAL_TRAIN_OK;
 
     out->scale_attempted = true;
+    if (!locality_active)
+        out->scale_locality_ok = true;
     WuBuModel scale_shadow;
     memset(&scale_shadow, 0, sizeof(scale_shadow));
     if (wubu_model_snapshot_alloc(&scale_shadow, m) != 0) {
@@ -654,7 +656,7 @@ static int continual_scale_internal(WuBuModel *m,
         if (locality_active) {
             out->locality_bpc_after = scale_locality_after;
             out->locality_evaluated = true;
-            out->locality_ok = isfinite(scale_locality_after) &&
+            out->scale_locality_ok = isfinite(scale_locality_after) &&
                 scale_locality_after <=
                     scale_locality_before + cfg->max_locality_regression;
         }
@@ -665,7 +667,7 @@ static int continual_scale_internal(WuBuModel *m,
         out->weight_drift = 0u;
     } else {
         if (locality_active)
-            out->locality_ok = isfinite(scale_locality_after) &&
+            out->scale_locality_ok = isfinite(scale_locality_after) &&
                 scale_locality_after <=
                     scale_locality_before + cfg->max_locality_regression;
         wubu_model_snapshot_free(&scale_shadow);
@@ -1109,6 +1111,7 @@ int wubu_continual_write_report(const char *path,
             "\"params_after\":%zu,\"state_hash_before\":%llu,"
             "\"state_hash_after\":%llu,\"scale_grow\":%s,"
             "\"scale_shrink\":%s,\"scale_committed\":%s,"
+            "\"scale_rolled_back\":%s,\"scale_locality_ok\":%s,"
             "\"scale_locality_bpc_before\":%s,"
             "\"scale_locality_bpc_after\":%s,\"reason\":\"%s\"}}\n",
             (unsigned long long)session->admitted,
@@ -1133,6 +1136,8 @@ int wubu_continual_write_report(const char *path,
             last->scale_grow ? "true" : "false",
             last->scale_shrink ? "true" : "false",
             last->scale_committed ? "true" : "false",
+            last->scale_rolled_back ? "true" : "false",
+            last->scale_locality_ok ? "true" : "false",
             sloc_before, sloc_after,
             last->reason);
     if (fclose(fp) != 0) { remove(tmp); free(tmp); return WUBU_CONTINUAL_TRAIN_ERR_ARG; }
