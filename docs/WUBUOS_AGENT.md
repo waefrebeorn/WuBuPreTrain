@@ -153,6 +153,83 @@ journal are byte-identical.
 After replay the continuation file is rewritten atomically (temp file + rename)
 to exactly the replayed bytes, so no torn page survives.
 
+## Episode-persistent, recoverable CLI sessions
+
+`wubuos --agent-turn` is no longer forced to be a throwaway process.  Two
+config-driven flags expose the library's episode-persistent session:
+
+```bash
+./wubuos_fast --agent-turn '2+3' --agent-workspace /tmp/episode \
+  --agent-max-turns 2 --agent-trace-out trace.jsonl
+```
+
+- `--agent-workspace DIR` - validated path (empty, too-long and non-directory
+  paths fail closed).  When set, `DIR` becomes
+  `WuBuOSAgentCfg.workspace_root`, `wubu_os_agent_init()` opens the workspace
+  journal and `wubu_os_agent_recover()` replays the committed prefix so
+  `turn`, `accepted`, `rejected`, `last_value` and the continuation bytes
+  continue from the previous process.  When unset the one-shot behavior is
+  kept, but the temporary `/tmp/wubuos_agent_turn_*` workspace is removed on
+  exit so runs no longer leak directories.
+- `--agent-max-turns N` - persists the bounded `WuBuOSAgentCfg.max_turns`
+  budget with the episode (turns are replayed before the check), so a new
+  process fails closed (`WUBU_OS_EBOUND`, non-zero exit) once the budget is
+  exhausted, before appending to the continuation.
+- Recovery is fail-closed: a committed record with a bad CRC sets
+  `corruption_detected` and returns non-zero without rewriting the
+  continuation; a torn tail is truncated to the last committed record and
+  reported via `journal_rollbacks` / `truncated_bytes`, never silently.
+- The JSON line adds `recovered`, `journal_records` (committed journal
+  records), `journal_replayed`, `journal_rollbacks`, `truncated_bytes`,
+  `corruption_detected` and `workspace`.  The existing `valid`, `value`,
+  `turns`, `accepted`, `rejected`, `continuation_bytes`, `max_bn2`,
+  `state_digest` and `trace_*` fields keep their names and semantics.
+- `--agent-trace-out` on a persistent workspace exports every committed turn
+  in the journal (not just the current invocation), so the recovered chain is
+  wizard-trainable with zero ingest rejections.
+
+Caveat: the journal, recovery and exported trace cover the symbolic tool turns
+only (expression, allow/deny outcome, value, latency, bounded detail).  They
+do not contain model reasoning text or tool stdout/stderr bodies.
+
+### Measured before and after
+
+Before this lane (`8c514ab`) two independent
+`wubuos_fast --agent-turn "2+3"` processes both reported
+`"turns":1,"accepted":1,"rejected":0` with
+`state_digest 17bf8bbfe3597df3220aec16f61429bbfbd760995238965f0d76b2322d25cfa9`,
+and each left a new `/tmp/wubuos_agent_turn_<pid>` directory behind (12 had
+accumulated before the run, 14 after two invocations).
+
+After, with one shared `--agent-workspace`:
+
+```sh
+ws=$(mktemp -d)
+./wubuos_fast --agent-turn '2+3' --agent-workspace "$ws" --agent-max-turns 2 --agent-trace-out "$ws/trace.jsonl"
+./wubuos_fast --agent-turn '2+3' --agent-workspace "$ws" --agent-max-turns 2 --agent-trace-out "$ws/trace.jsonl"
+./wubuos_fast --agent-turn '2+3' --agent-workspace "$ws" --agent-max-turns 2
+```
+
+| Call | Exit | `turns` | `accepted` | `state_digest` | `journal_records` | `journal_replayed` | `trace_records` |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | 0 | 1 | 1 | `17bf8bbf…25cfa9` | 2 | 0 | 1 |
+| 2 | 0 | 2 | 2 | `be5165b0…f2dc51` | 4 | 2 | 2 |
+| 3 (`--agent-max-turns 2`) | 1 | 2 | 2 | `be5165b0…f2dc51` | 4 | 4 | 0 |
+
+The continuation on disk is `2+3` (3 bytes) after call 1, `2+32+3` (6 bytes)
+after call 2, and unchanged after the rejected call 3.  The two-turn trace
+exported on call 2 ingests with `accepted/rejected 2/0` (`chain_head
+201cb93dfc019195920d068cad64e7e402583d36dca0791e5a8fa5bae5d960f5`,
+`corpus_sha256 5fc4755a6be338bce9ebeb2b3f44d0820f9ec6a584ddb952c0f50f1bbc2f5950`).
+(`recovered` is `true` on an explicit workspace once the recovery pass has
+applied; `journal_replayed` distinguishes a fresh episode (`0`) from a resumed
+one.)
+
+Gate: `make eval-wubuos-agent-session` (`test_wubu_os_agent_session` +
+`scripts/wubu_os_agent_session_gate.py`), which also fails closed on a
+tampered journal, rolls back a torn tail exactly, and proves one-shot
+temporary-workspace cleanup.
+
 ## Long-context needle recall and interior closure
 
 `wubu_os_agent_eval_needle` runs `wubu_kvfs_pager_bench_needle` on the agent's

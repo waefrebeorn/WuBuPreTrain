@@ -75,6 +75,15 @@ tool turns, not model reasoning text.  Legacy 24-byte
 `WUBU_OS_AGENT_MUT_TURN` journals still replay for recovery but carry no trace
 payload, so exporting them fails closed with `WUBU_OS_AGENT_ENOTFOUND`.
 
+When `--agent-workspace DIR` is used, the agent recovers the committed journal
+before the current turn and the exporter replays the whole journal, so a
+persistent episode's trace includes every recovered and current committed turn
+(not just the current invocation).  Measured on this worktree (2026-12-28):
+two `wubuos_fast --agent-turn '2+3' --agent-workspace "$ws" --agent-max-turns 2`
+invocations produced a 2-turn trace (`trace_records 2`, `journal_replayed 2`);
+`--wizard-trace-ingest` accepted both records with zero rejections
+(`chain_head 201cb93d…d960f5`, `corpus_sha256 5fc4755a…c2f5950`).
+
 Measured on this worktree (2026-12-28): a 3-turn live agent journal exported
 `3` records (`2` allow, `1` deny), `wubu_wizard_trace_ingest_buffer` reported
 `accepted/rejected 3/0`, chain head `22d4e161…03f3e0ee`, corpus SHA-256

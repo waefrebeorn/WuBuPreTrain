@@ -688,6 +688,12 @@ int wubu_os_agent_recover(WuBuOSAgent *a, WuBuOSAgentRecoveryReport *out)
     int wrc = agent_write_continuation_file(a);
     if (wrc != WUBU_OS_OK) return wrc;
 
+    a->stats.turns = (uint64_t)a->turn;
+    a->stats.tool_submitted = (uint64_t)a->turn;
+    a->stats.tool_accepted = (uint64_t)a->accepted;
+    a->stats.tool_rejected = (uint64_t)a->rejected;
+    a->stats.last_value = a->last_value;
+
     agent_digest_state(a, a->state_sha256);
     memcpy(a->stats.state_sha256, a->state_sha256, WUBU_OS_AGENT_SHA256_BYTES);
     a->journal_seq = committed;
