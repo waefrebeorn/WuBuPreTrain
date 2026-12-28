@@ -166,12 +166,13 @@ Still open / requires operator action:
 - **Provider auth is unconfigured** (`modelscope`, `radeon`, `kaggle`, `colab`
   all report `unconfigured`). `launch --live` will refuse until at least one
   pool is authenticated.
-- **No GPU execution target in the Makefile.** `src/wubu_gpu_kernels.cu` /
-  `.hip` and `scripts/build_wubu_gpu.sh` exist, but `remote_bootstrap.sh` finds
-  no `wubu_gpu` / `wubu_cuda` / `wubu_rocm` target, so `wubu_fast` currently
-  runs its CPU path on the free nodes. Live GPU pretraining is therefore
-  launch-ready for the CPU path only; a CUDA/HIP/Triton build target is a
-  follow-up.
+- **GPU capability is a standalone backend build, not a GPU-wired `wubu_fast`.**
+  `make wubu_gpu` (auto-detects `nvcc`/`hipcc`, CPU fallback) builds
+  `libwubu_gpu.a` + `test_wubu_gpu_backend` and `remote_bootstrap.sh` now finds
+  it, but the CLI binary is still compiled without `WUBU_USE_CUDA`/`WUBU_USE_HIP`,
+  so `wubu_fast --gpu-backend auto` resolves to `cpu-fallback` on the node.
+  Wiring the device TU into the CLI is a follow-up; no live GPU run has been
+  performed. See [`docs/GPU_AND_DORY_READINESS.md`](GPU_AND_DORY_READINESS.md).
 - **No Triton kernels** exist in this tree; the comparison scripts depend only
   on `wubu_fast` inference/training.
 - **Validation stamp** is written only after `preflight --run-gate` passes for

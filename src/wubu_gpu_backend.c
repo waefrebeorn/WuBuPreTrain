@@ -1227,6 +1227,7 @@ done:
  * Real WuBuModel forward/backward training step (main-loop dispatch path)
  * ========================================================================== */
 
+#if !defined(WUBU_GPU_STANDALONE)
 static double gpu_model_adamw_step(WuBuModel *m, const double *grad,
                                    double lr, double grad_clip)
 {
@@ -1261,6 +1262,9 @@ static double gpu_model_adamw_step(WuBuModel *m, const double *grad,
     return gnorm;
 }
 
+/* Production CLI path: runs a real WuBuModel forward/backward step through the
+ * model's own sequence path. Omitted from the standalone `libwubu_gpu.a` build
+ * (scripts/build_wubu_gpu.sh) because that library links without wubu_model.c. */
 int wubu_gpu_model_train_step(WuBuModel *m, const uint8_t *tokens,
                               size_t n_tokens, size_t seq_len,
                               double lr, double grad_clip,
@@ -1311,3 +1315,4 @@ done:
     free(grad);
     return rc;
 }
+#endif /* !WUBU_GPU_STANDALONE */

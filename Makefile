@@ -67,6 +67,8 @@ WUBU_AL_ABLATION_STEPS            ?= 3
 WUBU_AL_BITBALL_MAX_BPC_DELTA     ?= 2.0
 WUBU_AL_BASELINE_TOKENS           ?= 8
 WUBU_AL_BASELINE_WORKERS          ?= 2
+# GPU backend build mode (auto-detects nvcc/hipcc, cpu fallback); see scripts/build_wubu_gpu.sh.
+WUBU_GPU_MODE                     ?= auto
 
 # Tests use fixed /tmp paths, so concurrent runs (even across worktrees) can race
 # on shared artifacts. When user+mount namespaces are available, every suite runs
@@ -194,7 +196,7 @@ CORE_TEST_BINS := test_wubu_pretrain test_flex_train test_standards_gate test_fl
 PARALLEL_BATCH := $(filter-out $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(TEST_BINS))
 SERIAL_BATCH   := $(filter $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(TEST_BINS))
 
-.PHONY: all fast wubu-model wubu-fast stream test test-all test-parallel test-cached \
+.PHONY: all fast wubu-model wubu-fast wubu_gpu stream test test-all test-parallel test-cached \
         san san-all san-strict ubsan tsan eval-regress sniff eval-wubuos eval-wizard-train \
         eval-wizard-distill eval-wizard-blend wubu_fast_san \
         demo bench data corpus clean \
@@ -262,6 +264,11 @@ wubu: $(OBJ_STD) obj/std/src/wubu_main.o
 
 wubu_fast: $(OBJ_FAST) obj/fast/src/wubu_main.o
 	$(CC) $(FASTFLG) $^ -o $@ $(LDFLAGS)
+
+# GPU backend library + kernel parity harness. Auto-detects nvcc/hipcc and
+# falls back to the pure C11 CPU build when no GPU SDK is present.
+wubu_gpu:
+	./scripts/build_wubu_gpu.sh --mode "$(WUBU_GPU_MODE)"
 
 # ASan+UBSan+LSan builds of the live CLIs for the wired fastpath / KV recall /
 # wizard-distill and Phase 8 live-wiring end-to-end checks.

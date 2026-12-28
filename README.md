@@ -25,6 +25,24 @@ python3 scripts/stream_parquet.py --dataset HuggingFaceFW/fineweb-edu --config s
 STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh
 ```
 
+### GPU / AetherHub & Dory2.0 4B streaming readiness
+
+```bash
+make -j4 wubu_fast && make wubu_gpu                  # auto: cuda/hip if SDK present, else cpu fallback
+./scripts/check_all_headers.sh                      # public-header isolation gate
+./scripts/wubu_gpu_full_send.sh --dry-run           # 5-pool manifest + validation-stamp gate + secret scan
+python3 scripts/wubu_aether_sync_gate.py --self-test
+python3 scripts/wubu_dory_live_graft.py --self-test
+python3 scripts/wubu_dory_ripper.py --offline-self-test
+```
+
+Verified offline on CPU. Live GPU dispatch still requires a free pool to be
+authenticated through the isolated AetherHub CLI
+(`/workspace/.venvs/wubu-gpu/bin/aetherhub doctor --json`; the wheel exposes a
+CLI, not an importable `aetherhub` module). Exact verified commands, build
+fixes, checkpoint round-trip evidence, and honest readiness status:
+[`docs/GPU_AND_DORY_READINESS.md`](docs/GPU_AND_DORY_READINESS.md).
+
 ---
 
 ## Show-and-Tell: One Command, Live Numbers
@@ -82,6 +100,7 @@ Zero third-party dependencies. Strictly portable `-std=c11 -O2 -Wall -Wextra -We
 
 The strict regression harness (`STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh`) currently runs **50 passing gates** covering timeless naming, zero hardcoded manifold constants, zero-download Parquet streaming, secret scanning, ASan/UBSan cleanliness, SIMD kernel scaling, Devil's Advocacy Board (`Gate S` / `Gate V`), and recent subsystem modules:
 - **Live Streaming Dory2.0 Mother-Seed Geodesic Grafting (`Gate AU`)** — [`docs/DORY_MOTHER_SEED_LIVE.md`](docs/DORY_MOTHER_SEED_LIVE.md): bounded-memory safetensors row-block streaming, Plato's Key absorption into live `.wubu` checkpoints, geodesic teacher-pool ball-row grafting, verified BPC drop and interior closure `max_bn2 < 0.85`, zero secret leaks (`src/wubu_mother_seed_live.c`, `scripts/wubu_dory_live_graft.py`, `test_mother_seed_live`, `eval-dory-live`). Measured on the deterministic tiny fixture: C driver streams 4 blocks, control BPC `0.9706 -> 0.8246` (drop `0.1460`), `max_bn2 = 0.7225`; Python end-to-end self-test drop `0.3496`; the 64-row live Dory2.0 HTTP-Range probe records a smaller drop (`0.018`) and proves streaming/closure only — these are synthetic-fixture numbers, not a full-scale model-quality claim.
+- **GPU / AetherHub & Dory2.0 4B Streaming Readiness (Phase 20 Lane 2)** — [`docs/GPU_AND_DORY_READINESS.md`](docs/GPU_AND_DORY_READINESS.md): `make wubu_gpu` standalone backend build (auto CPU fallback, CUDA/HIP when the SDK exists), 5-pool AetherHub failover + validation-stamp gate, Dory2.0 HTTP-Range streaming + checkpoint round-trip to C11 CPU `wubu_fast`. Offline gates all pass; **no live GPU run has been performed** and provider auth is still unconfigured.
 
 - **Wizard-Native Distillation (`Gate X`)** — [`docs/WIZARD_TRAIN.md`](docs/WIZARD_TRAIN.md): teacher shard synthesis, Poincaré absorption, hyperbolic distillation, numeric BPC/KL/ball gates, and byte-exact reload with preserved `created_unix` provenance (`src/wubu_wizard_train.c`, `wubu_wizard_train`).
 - **Hyperbolic GRPO / RLVR (`Gate AA`)** — [`docs/HYPER_RL.md`](docs/HYPER_RL.md): Riemannian geodesic reward shaping, weakest-link objective, and on-policy distillation (`src/wubu_hyper_rl.c`).

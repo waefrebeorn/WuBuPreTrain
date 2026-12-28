@@ -321,6 +321,77 @@ def _self_test_evaluator(sync_metrics: dict, curation_report: dict, cfg: dict):
     return failures
 
 
+def _builtin_self_test(cfg: dict) -> dict:
+    """Offline evaluator contract test that needs no C binary or curator."""
+    sync_valid = {
+        "pools": cfg["pools"],
+        "inner_steps": cfg["inner_steps"],
+        "comms_reduction": max(cfg["min_comms_reduction"] * 2.0, 1.0),
+        "diloco_bytes_per_token": 0.0,
+        "sync_bytes_per_token": 0.0,
+        "diloco_bpc": 0.0,
+        "sync_bpc": 0.0,
+        "bpc_parity": 0.0,
+        "equal_speed_bpc": 0.0,
+        "hetero_bpc": 0.0,
+        "hetero_gap": 0.0,
+        "absorb_bpc_before": 0.0,
+        "absorb_bpc_after": 0.0,
+        "absorb_bpc_delta": 0.0,
+        "absorb_max_bn2": 0.0,
+        "absorb_donors": cfg["donors"],
+        "dropped_rounds": 1,
+        "resumed_pools": 1,
+        "stalled_rounds": 0,
+        "max_bn2": 0.0,
+        "finite": True,
+    }
+    curation_valid = {
+        "schema": CURATION_SCHEMA,
+        "metrics": {
+            "dedup": {
+                "removed_pct": cfg["min_dedup_removed_pct"] + 1.0,
+                "recall": min(1.0, cfg["dedup_min_recall"] + 0.05),
+                "false_positive_rate": 0.0,
+            },
+            "classifier": {
+                "lowq_rejected_pct": min(100.0, cfg["min_lowq_rejected_pct"]),
+                "highq_retained_pct": min(100.0, cfg["min_highq_retained_pct"]),
+            },
+            "multimodal": {"ok": True},
+            "sdg": {
+                "rows": max(cfg["min_sdg_rows"], 1),
+                "duplicate_prompts": 0,
+                "invalid_verifications": 0,
+            },
+            "sniff": {"deltas_pp": {
+                "D10": cfg["min_sniff_gain_pp"] + 0.5,
+                "D11": cfg["min_sniff_gain_pp"] + 0.5,
+                "D12": cfg["min_sniff_gain_pp"] + 0.5,
+            }},
+        },
+        "multimodal_payload": {
+            "images": [{"aesthetic_score": 0.5}],
+            "videos": [{"scene_segments": 1, "boundaries": [0.0, 1.0]}],
+            "audios": [{"snr_db": 10.0, "speaker_count": 1}],
+        },
+    }
+    failures = list(_evaluate_sync(sync_valid, cfg))
+    failures += list(_evaluate_curation(curation_valid, cfg))
+    failures += _self_test_evaluator(sync_valid, curation_valid, cfg)
+    try:
+        _strict_loads('{"value": NaN}')
+        failures.append("non-finite JSON constant was accepted")
+    except ValueError:
+        pass
+    return {
+        "schema": "wubu.aether_sync.self_test/1",
+        "passed": not failures,
+        "failures": failures,
+        "config": cfg,
+    }
+
+
 def _git_commit(root: Path):
     try:
         proc = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root,
@@ -476,6 +547,8 @@ def parse_args(argv=None):
     p.add_argument("--state-dir", default="")
     p.add_argument("--timeout", type=int, default=300)
     p.add_argument("--json-out", default="")
+    p.add_argument("--self-test", action="store_true",
+                   help="run the offline evaluator/planted-failure contract test")
     return p.parse_args(argv)
 
 
@@ -504,6 +577,15 @@ def main(argv=None):
         "min_sniff_gain_pp": args.min_sniff_gain_pp,
         "max_sniff_regress_pp": args.max_sniff_regress_pp,
     }
+    if args.self_test:
+        result = _builtin_self_test(cfg)
+        text = json.dumps(result, indent=2, sort_keys=True) + "\n"
+        if args.json_out:
+            Path(args.json_out).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.json_out).write_text(text, encoding="utf-8")
+        else:
+            sys.stdout.write(text)
+        return 0 if result["passed"] else 1
     violations = []
     checks = []
     sync_report = None

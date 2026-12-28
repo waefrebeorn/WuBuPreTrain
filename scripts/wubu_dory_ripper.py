@@ -135,8 +135,20 @@ def bf16_stats(raw: bytes):
     }
 
 
+def ensure_parent_dir(path: str) -> str:
+    """Create the parent directory for ``path``; return the directory created."""
+    parent = os.path.dirname(os.path.abspath(path))
+    if not parent:
+        return ""
+    if os.path.isdir(parent):
+        return ""
+    os.makedirs(parent, exist_ok=True)
+    return parent
+
+
 def write_slice_safetensors(path: str, name: str, dtype: str,
                             shape, raw: bytes) -> None:
+    ensure_parent_dir(path)
     meta = {name: {"dtype": dtype, "shape": list(shape),
                    "data_offsets": [0, len(raw)]}}
     hdr = json.dumps(meta, separators=(",", ":")).encode("utf-8")
@@ -202,7 +214,10 @@ def generate_synthetic_bf16(rows: int, cols: int) -> bytes:
 def cmd_offline_self_test(wubu_bin: str, scale: str, out_path: str) -> int:
     baseline_kb = peak_rss_kb()
     tmpdir = tempfile.mkdtemp(prefix="wubu_dory_self_")
+    out_preexisting = os.path.exists(out_path)
+    created_parent = ""
     try:
+        created_parent = ensure_parent_dir(out_path)
         shard_path = os.path.join(tmpdir, "synthetic.safetensors")
         rows, cols = 64, 96
         raw = generate_synthetic_bf16(rows, cols)
@@ -245,12 +260,16 @@ def cmd_offline_self_test(wubu_bin: str, scale: str, out_path: str) -> int:
               f"delta_rss_kb={max(0, peak_rss_kb() - baseline_kb)} status=PASS")
         return 0
     finally:
-        for p in (out_path,):
-            if os.path.exists(p):
-                try:
-                    os.remove(p)
-                except OSError:
-                    pass
+        if not out_preexisting and os.path.exists(out_path):
+            try:
+                os.remove(out_path)
+            except OSError:
+                pass
+        if created_parent:
+            try:
+                os.rmdir(created_parent)
+            except OSError:
+                pass
         try:
             for name in os.listdir(tmpdir):
                 os.remove(os.path.join(tmpdir, name))
@@ -314,6 +333,7 @@ def cmd_live_probe(repo: str, revision: str, wubu_bin: str, scale: str,
     slice_path = os.path.join(tmpdir, "slice.safetensors")
     try:
         write_slice_safetensors(slice_path, target, dtype, sliced_shape, raw)
+        ensure_parent_dir(out_path)
         res = run_absorb(wubu_bin, slice_path, out_path, scale)
         os.remove(slice_path)
         if res.returncode != 0:
