@@ -36,6 +36,7 @@ DEFAULT_GATE_ONLY_MODULES = (
     "src/wubu_os_exec_allow.c",
     "src/wubu_os_note_prov.c",
     "src/wubu_os_restricted_view.c",
+    "src/wubu_os_proc_group.c",
 )
 
 
