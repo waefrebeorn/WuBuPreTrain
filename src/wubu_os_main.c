@@ -170,6 +170,8 @@ static void print_usage(FILE *f)
         "  --seccomp-default-action A errno | kill_process | kill_thread | trap | allow\n"
         "  --seccomp-errno N          errno returned by ERRNO denials\n"
         "  --no-seccomp-baseline      omit the FILE/PROCESS/IO allow baseline\n"
+        "  --shell-unconfined         legacy compat: allow host PATH when no\n"
+        "                             exec-allow policy is attached (NOT confined)\n"
         "  --fs-journal               enable the agent-native filesystem journal\n"
         "  --fs-op OP                 stage-write | stage-delete | read | snapshot |\n"
         "                             undo | commit | abort | status | contract\n"
@@ -1175,6 +1177,8 @@ static int parse_cli(int argc, char **argv, WuBuOSConfig *cfg,
             scfg->journal_sync = true;
         } else if (strcmp(a, "--shell-no-telemetry") == 0) {
             scfg->telemetry_enabled = false;
+        } else if (strcmp(a, "--shell-unconfined") == 0) {
+            scfg->allow_unconfined_exec = true;
         } else if (strcmp(a, "--shell-deny-cmd") == 0) {
             if (i + 1 >= argc) return -1;
             if (scfg->deny_command_count >= WUBU_OS_SHELL_DENY_MAX) return -1;

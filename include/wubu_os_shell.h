@@ -72,6 +72,12 @@ typedef struct {
     bool     allow_background;       /* allow & background jobs (then reap) */
     bool     allow_compound;         /* allow ; && || | chains              */
     bool     allow_redirect;         /* allow < > redirections inside root  */
+    /* Legacy compatibility opt-in, NOT confined.  When no exec-allow policy
+     * is attached, the default is to fail closed (every action is denied).
+     * Setting this true restores the pre-fail-closed contract: the implicit
+     * interpreter-only view authorizes the launch and the child resolves
+     * commands from the ordinary host PATH.  Documented as not confined. */
+    bool     allow_unconfined_exec;
     bool     journal_sync;           /* fsync journal/telemetry writes      */
     bool     telemetry_enabled;      /* NDJSON action + resource telemetry  */
     char     deny_commands[WUBU_OS_SHELL_DENY_MAX][WUBU_OS_SHELL_DENY_LEN];

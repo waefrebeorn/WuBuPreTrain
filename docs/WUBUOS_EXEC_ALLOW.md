@@ -137,17 +137,19 @@ train is still responsible for the CLI flags):
   * the child `PATH` is restricted to a host-owned directory of symlinks
     named for the allow-listed entries' basenames, so a bare unlisted command
     is not resolvable (exit 127);
-  * `eval`, `exec`, `command`, `builtin`, `.`, `source` and shell expansion
-    (`$`, backticks, backslash) are refused because a static check cannot see
-    through them.
+  * `eval`, `exec`, `command`, `builtin`, `.`, `source`, deferred-execution
+    builtins (`trap`, `alias`, `unalias`, `enable`, `fc`, `function`), function
+    bodies and re-entry into the configured interpreter (`sh -c`) plus shell
+    expansion (`$`, backticks, backslash) are refused because a static check
+    cannot see through them.
 * Fail closed: an attached policy whose allow list excludes the interpreter,
-  or an unreachable exec-view directory, denies the action with
-  `WUBU_OS_SHELL_EDENIED`, exit code 126, `stats.exec_denied++`, and a journal
-  record; nothing is forked.
-* Legacy callers that attach no policy keep their existing shell behavior
-  because the implicit policy authorizes exactly the configured interpreter
-  inode and the existing shell policy (path confinement, deny list,
-  capabilities, timeout/cancel/orphan reaping) is unchanged.
+  an unreachable exec-view directory, or a session with no attached policy
+  (default) denies the action with `WUBU_OS_SHELL_EDENIED`, exit code 126,
+  `stats.exec_denied++`, and a journal record; nothing is forked.
+* Legacy callers that want the pre-fail-closed contract must explicitly opt in
+  with `WuBuOSShellConfig.allow_unconfined_exec` / `--shell-unconfined`, which
+  restores the implicit interpreter-only launch plus host `PATH` and is
+  documented as **not confined**.
 
 Measured after the fix with the same empty-allow policy attached:
 
@@ -226,9 +228,9 @@ wubu_os_shell_session_run("echo ...")      -> rc=-1 (EDENIED), exit=126,
                                               denied=1, exec_denied=1, output=""
 make -j4 fast                              # pass, -Werror, 0 warnings
 make -j4 test_wubu_os_shell && ./test_wubu_os_shell
-                                           # 15/15 cases, 0 failed,
-                                           # exec_denied=3, exec_allow_confined=true
-make eval-wubuos-shell                     # gate-shell PASS (15/15, exec_denied>=1)
+                                           # 17/17 cases, 0 failed,
+                                           # exec_denied=8, exec_allow_confined=true
+make eval-wubuos-shell                     # gate-shell PASS (17/17, exec_denied>=1)
 ./scripts/wubu_os_shell_gate.py --self-test
                                            # 15 planted failures rejected
 make -j4 test_wubu_os_shell_san && ./test_wubu_os_shell_san
@@ -236,12 +238,65 @@ make -j4 test_wubu_os_shell_san && ./test_wubu_os_shell_san
 ./scripts/check_all_headers.sh             # 74/74 standalone + combined TU PASS
 make -j4 test_wubu_os_exec_allow && ./test_wubu_os_exec_allow --gate
                                            # 320 checks passed, 0 failed (28/28)
-./wubuos_fast --shell-cmd 'echo ...'       # legacy implicit-policy path works
+./wubuos_fast --shell-unconfined --shell-cmd 'echo ...'  # explicit legacy path
 ```
 
 Lan 23 also verified that `src/wubu_os_shell.c` has no raw `execve(` call and
 that `wubu_os_exec_allow.c` is now reachable from the production object graph
 (`library_only_modules` no longer lists it).
+
+### Lane 5 deferred-execution bypass and fail-closed default (this worktree)
+
+An independent rerun on the Lane 23 commit attached an exec-allow policy that
+allowed only `bin/sh`, then ran the shell session API directly:
+
+```
+eval echo hi                          -> rc=-1 denied=1 exit=126
+trap 'echo pwned > <marker>' EXIT     -> rc=0  denied=0 exit=0
+# after the session closed, <marker> existed and contained "pwned"
+```
+
+`shell_exec_allow_validate()` only denied `eval`/`exec`/`command`/`builtin`/
+`.`/`source`, and the tokenizer hides a quoted payload, so `trap` (and function
+bodies / re-entrant `sh -c`) could schedule shell code that wrote outside the
+sandbox.  Separately, a session with no attached policy used the implicit
+interpreter-only view for the launch but still handed the child the ordinary
+host `PATH` — confirmed directly (`true` -> rc=0; `command -v sleep` ->
+`/usr/bin/sleep`).
+
+Lane 5 closes both:
+
+* `shell_exec_allow_validate()` now denies deferred-execution builtins
+  (`trap`, `alias`, `unalias`, `enable`, `fc`, `function`), tracks
+  command-position words correctly through keywords, redirects and function
+  bodies (`f() { ...; }`), and refuses re-entry into the configured interpreter
+  (`sh -c '...'`), so a quoted payload cannot write outside the sandbox.
+* An unattached session now fails closed (`WUBU_OS_SHELL_EDENIED`,
+  `exec_denied++`, exit 126) instead of falling back to the host `PATH`.  The
+  pre-fail-closed contract remains only as the explicit, documented-as-NOT-
+  confined compatibility path (`WuBuOSShellConfig.allow_unconfined_exec` /
+  `wubuos --shell-unconfined`).
+
+Measured after the fix, with the same policy attached (`bin/sh` only):
+
+```
+eval echo hi                          -> rc=-1 denied=1 exit=126
+trap 'echo pwned > <marker>' EXIT     -> rc=-1 denied=1 exit=126  (marker absent)
+trap "<payload>" EXIT                 -> rc=-1 denied=1 exit=126  (marker absent)
+f() { eval '<payload>'; }; f          -> rc=-1 denied=1 exit=126  (marker absent)
+sh -c '<payload>'                     -> rc=-1 denied=1 exit=126  (marker absent)
+# unattached session (default config):
+echo must-not-run                     -> rc=-1 denied=1 exit=126  (exec_denied++)
+# explicit compatibility path (allow_unconfined_exec=true):
+echo legacy-unconfined                -> rc=0  exit=0
+```
+
+Regression wiring: `tests/test_wubu_os_shell.c` gains
+`exec_allow_denies_deferred_builtins` and `unattached_fails_closed`
+(15/15 -> 17/17 cases), and the Makefile shell gate now requires
+`WUBU_OS_SHELL_MIN_CONTRACT_CASES ?= 17`.  The `wubuos` CLI still cannot attach
+`--exec-root`/`--exec-allow`; `--shell-unconfined` only restores the
+unconfined legacy path.
 
 Gate report (`obj/gate/wubuos_exec_allow_gate.json`):
 
@@ -367,19 +422,23 @@ determinism across two independent views, and real `spawn()` confinement
   itself calls `execve`.
 * A shell interpreter authorized by the policy is still an interpreter: an
   allow-listed shell or allow-listed tool can itself issue `execve(2)` to
-  launch programs that are not on the allow list.  Lane 23 narrows the shell
+  launch programs that are not on the allow list.  Lane 23/5 narrow the shell
   path (command-position path words are checked, bare names resolve only
   through an allow-list-only `PATH` directory, and `eval`/`exec`/`command`/
-  `builtin`/`.`/`source` plus shell expansion are refused when a policy is
+  `builtin`/`.`/`source` plus deferred-execution builtins (`trap`, `alias`,
+  `unalias`, `enable`, `fc`, `function`), function bodies, re-entry into the
+  configured interpreter and shell expansion are refused when a policy is
   attached), but a seccomp/LSM/Landlock profile is still required for a hard
   boundary.  Compound, background, and redirect behavior stays available and
   executes through the allow-listed interpreter.
-* In legacy mode (no attached policy) the implicit single-entry policy
-  authorizes only the configured interpreter (`exec_interpreter`, default
-  `/bin/sh`), which preserves the existing shell contract but does not confine
-  the commands that interpreter runs beyond the shell's existing path policy
-  and deny list.  Attach a `WuBuOSExecAllow` policy to obtain the stronger
-  confinement.
+* Without an attached policy the session fails closed (denied with
+  `exec_denied++`, exit 126) instead of falling back to the host `PATH`.  The
+  pre-fail-closed legacy contract is only reachable through the explicit
+  `allow_unconfined_exec` / `--shell-unconfined` compatibility flag, where the
+  implicit single-entry policy authorizes only the configured interpreter
+  (`exec_interpreter`, default `/bin/sh`) and the child keeps the host `PATH`;
+  that path is documented as **not confined**.  Attach a `WuBuOSExecAllow`
+  policy to obtain the stronger confinement.
 * The restricted `PATH` directory is built from allow-list basenames; two
   allow entries with the same basename are ambiguous and the first entry
   wins.  It lives under the host-owned session state directory (outside the

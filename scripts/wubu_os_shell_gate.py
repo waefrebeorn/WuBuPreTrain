@@ -333,7 +333,7 @@ def main(argv=None):
     parser.add_argument("--binary", default="./test_wubu_os_shell")
     parser.add_argument("--json-out", default="")
     parser.add_argument("--timeout", type=int, default=300)
-    parser.add_argument("--min-contract-cases", type=int, default=13)
+    parser.add_argument("--min-contract-cases", type=int, default=17)
     parser.add_argument("--min-escape-attempts", type=int, default=8)
     parser.add_argument("--min-exec-denied", type=int, default=1)
     parser.add_argument("--self-test", action="store_true")
