@@ -729,6 +729,8 @@ static void self_teacher_print_usage(FILE *out)
         "  --outcome-weight-base F --outcome-weight-scale F\n"
         "  --outcome-weight-min F --outcome-weight-max F --advantage-eps F\n"
         "  --teacher-gate-margin F   required oracle-NLL gain to distill a position\n"
+        "  --teacher-gate-compatibility 0|1  also require the teacher KL step to reduce oracle CE\n"
+        "  --distill-empty-step-noop 0|1     skip the student update when no target was kept\n"
         "  --consensus-samples N      tutor rollouts per question (k; <2 disables)\n"
         "  --consensus-threshold F    required modal answer fraction in (0,1]\n"
         "  --teacher-adapt-steps N    privileged teacher adaptation updates per step\n"
@@ -895,6 +897,14 @@ static int self_teacher_set_kv(WuBuWizardSelfTeacherConfig *cfg,
     if (strcmp(key, "teacher_gate_margin") == 0) {
         if (parse_double(val, &d) != 0) return -1;
         cfg->teacher_gate_margin = d; return 0;
+    }
+    if (strcmp(key, "teacher_gate_compatibility") == 0) {
+        if (parse_u64(val, &u) != 0) return -1;
+        cfg->teacher_gate_compatibility = (uint32_t)(u != 0u); return 0;
+    }
+    if (strcmp(key, "distill_empty_step_noop") == 0) {
+        if (parse_u64(val, &u) != 0) return -1;
+        cfg->distill_empty_step_noop = (uint32_t)(u != 0u); return 0;
     }
     if (strcmp(key, "consensus_samples") == 0) {
         if (parse_u64(val, &u) != 0) return -1;
