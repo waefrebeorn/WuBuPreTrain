@@ -113,6 +113,7 @@ MANIFEST = {
         "wubu_os_egress.h",
         "wubu_os_env_sanitize.h",
         "wubu_os_error_channel.h",
+        "wubu_os_fd_inherit.h",
         "wubu_os_fd_table.h",
         "wubu_os_fetched.h",
         "wubu_os_fs_journal.h",
