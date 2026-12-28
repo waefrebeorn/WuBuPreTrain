@@ -25,6 +25,7 @@ import os
 import re
 import subprocess
 import sys
+from pathlib import Path
 
 SCHEMA = "wubu.wiring_audit/1"
 
@@ -106,6 +107,68 @@ def _reachability(root: str, obj_dir: str, srcs: list[str]):
     return {src for src in objs if src in srcs}, reach, missing_objects
 
 
+def _strip_c_comments_and_strings(text: str) -> str:
+    """Blank comments and string/char literals, preserving line structure."""
+    out = []
+    index = 0
+    state = "code"
+    length = len(text)
+    while index < length:
+        char = text[index]
+        nxt = text[index + 1] if index + 1 < length else ""
+        if state == "code":
+            if char == "/" and nxt == "/":
+                out.extend((" ", " "))
+                index += 2
+                state = "line_comment"
+            elif char == "/" and nxt == "*":
+                out.extend((" ", " "))
+                index += 2
+                state = "block_comment"
+            elif char == '"':
+                out.append(" ")
+                index += 1
+                state = "string"
+            elif char == "'":
+                out.append(" ")
+                index += 1
+                state = "char"
+            else:
+                out.append(char)
+                index += 1
+        elif state == "line_comment":
+            if char == "\n":
+                out.append("\n")
+                state = "code"
+            else:
+                out.append(" ")
+            index += 1
+        elif state == "block_comment":
+            if char == "*" and nxt == "/":
+                out.extend((" ", " "))
+                index += 2
+                state = "code"
+            else:
+                out.append("\n" if char == "\n" else " ")
+                index += 1
+        else:
+            if char == "\\" and index + 1 < length:
+                out.extend((" ", "\n" if text[index + 1] == "\n" else " "))
+                index += 2
+            elif (state == "string" and char == '"') or (state == "char" and char == "'"):
+                out.append(" ")
+                index += 1
+                state = "code"
+            else:
+                out.append("\n" if char == "\n" else " ")
+                index += 1
+    return "".join(out)
+
+
+def _has_c_call(text: str, symbol: str) -> bool:
+    return bool(re.search(r"\b%s\s*\(" % re.escape(symbol), text))
+
+
 def _find_block(text: str, open_index: int) -> int:
     depth = 0
     for j in range(open_index, len(text)):
@@ -121,7 +184,7 @@ def _find_block(text: str, open_index: int) -> int:
 def _audit_cli_flags(main_src: str):
     """Return (flags_total, unwired) for flags parsed by the CLI."""
     try:
-        src = open(main_src, "r", encoding="utf-8").read()
+        src = Path(main_src).read_text(encoding="utf-8")
     except OSError:
         return 0, ["<unreadable wubu_main.c>"]
     try:
@@ -139,6 +202,8 @@ def _audit_cli_flags(main_src: str):
         u_open = rest.index("{", usage_m.start())
         u_close = _find_block(rest, u_open)
         rest = rest[:usage_m.start()] + rest[u_close + 1:]
+    # Comments and literals must not make a dead flag look consumed.
+    rest = _strip_c_comments_and_strings(rest)
 
     flags: dict[str, list[str]] = {}
     matches = list(re.finditer(r'strcmp\(argv\[i\], "(--[a-z0-9-]+)"\)', parse_loop))
@@ -168,16 +233,30 @@ def _audit_cli_flags(main_src: str):
         has_return = "return" in seg
         flags[flag] = assigned + (["<return>"] if has_return else [])
 
+    def _read_outside_declaration(name: str) -> bool:
+        decl = re.compile(
+            r"\b(?:(?:static|const)\s+)*(?:char\s*\*|double|float|long|int|"
+            r"unsigned(?:\s+\w+)?|uint\w*|int\w*|size_t|bool)\s+%s\b"
+            r"(?:\s*\[[^\]]*\])?\s*(?:=[^;]*)?;" % re.escape(name))
+        cleaned = decl.sub("", rest)
+        return bool(re.search(r"\b%s\b" % re.escape(name), cleaned))
+
+    c_type_words = {
+        "char", "double", "float", "long", "int", "unsigned", "short",
+        "uint8_t", "uint16_t", "uint32_t", "uint64_t", "int8_t", "int16_t",
+        "int32_t", "int64_t", "size_t", "bool", "const", "static",
+    }
     unwired: list[str] = []
     for flag, names in flags.items():
-        candidates = [n for n in names if n not in ("argc", "i", "<return>")]
+        candidates = [n for n in names
+                      if n not in ("argc", "i", "<return>") and n not in c_type_words]
         if not candidates:
             # Terminal flags (e.g. --help) that return directly are wired.
             if "<return>" in names:
                 continue
             unwired.append(flag)
             continue
-        if not any(re.search(r"\b%s\b" % re.escape(v), rest) for v in candidates):
+        if not any(_read_outside_declaration(v) for v in candidates):
             unwired.append(flag)
     return len(flags), unwired
 
@@ -193,7 +272,7 @@ def main(argv=None) -> int:
 
     root = os.path.abspath(args.root)
     makefile = os.path.join(root, "Makefile")
-    srcs = _parse_srcs(open(makefile, "r", encoding="utf-8").read())
+    srcs = _parse_srcs(Path(makefile).read_text(encoding="utf-8"))
     allow = set(args.allow_library_only) if args.allow_library_only is not None \
         else set(DEFAULT_GATE_ONLY_MODULES)
 
@@ -203,11 +282,12 @@ def main(argv=None) -> int:
 
     main_path = os.path.join(root, "src", "wubu_main.c")
     flags_total, unwired_flags = _audit_cli_flags(main_path)
-    main_text = open(main_path, "r", encoding="utf-8").read()
-    gpu_real_wired = "wubu_gpu_model_train_step" in main_text
-    gpu_probe_only = ("wubu_gpu_run_step" in main_text)
-    hyper_real_wired = "wubu_hyper_rl_model_train" in main_text
-    hyper_probe_only = ("wubu_hyper_rl_gate_run" in main_text)
+    main_text = _strip_c_comments_and_strings(
+        Path(main_path).read_text(encoding="utf-8"))
+    gpu_real_wired = _has_c_call(main_text, "wubu_gpu_model_train_step")
+    gpu_probe_only = _has_c_call(main_text, "wubu_gpu_run_step")
+    hyper_real_wired = _has_c_call(main_text, "wubu_hyper_rl_model_train")
+    hyper_probe_only = _has_c_call(main_text, "wubu_hyper_rl_gate_run")
 
     passed = (
         not missing
