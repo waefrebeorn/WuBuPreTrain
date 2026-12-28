@@ -198,6 +198,10 @@ def evaluate_report(report, min_seeds, max_bn2, max_canary_regression,
     if fixtures.get("locality_committed") != 1:
         failures.append("locality_committed=%r (must be 1)" %
                         (fixtures.get("locality_committed"),))
+    if fixtures.get("scale_rollback_locality") != 1:
+        failures.append("scale_rollback_locality=%r (must be 1)" %
+                        (fixtures.get("scale_rollback_locality"),))
+
     if fixtures.get("default_locality_disjoint") != 1:
         failures.append("default_locality_disjoint=%r (must be 1)" %
                         (fixtures.get("default_locality_disjoint"),))
@@ -301,6 +305,7 @@ def _valid_report(seed_base=42):
             "scale_canary_regression": 0.0,
             "scale_target_regression": 0.0,
             "scale_locality_regression": 0.0,
+            "scale_rollback_locality": 1,
             "locality_blocked": 1,
             "locality_committed": 1,
             "default_locality_disjoint": 1,
@@ -368,6 +373,8 @@ def planted_failure_self_tests(min_seeds, max_bn2, max_canary_reg,
             "canary regression")
     mutated(lambda r: r["fixtures"].__setitem__("scale_locality_regression", 0.01),
             "scale locality regression")
+    mutated(lambda r: r["fixtures"].__setitem__("scale_rollback_locality", 0),
+            "scale rollback clobbered interaction locality")
     mutated(lambda r: r["fixtures"].__setitem__("locality_blocked", 0),
             "locality gate did not block")
     mutated(lambda r: r["fixtures"].__setitem__("locality_committed", 0),

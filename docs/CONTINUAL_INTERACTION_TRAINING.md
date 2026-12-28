@@ -69,7 +69,11 @@ For each interaction `wubu_continual_interact()` runs:
    applied to a second shadow and must not regress target, taught canary or
    locality BPC, must remain finite, and must stay below the same ball ceiling.
    If it fails, live stays at the last verified state. `wubu_continual_scale()`
-   exposes this same contract for callers that drive scaling directly.
+   exposes this same contract for callers that drive scaling directly. The scale
+   step's own locality verdict is reported in `scale_locality_ok` and never
+   overwrites the interaction commit's `locality_ok`: a committed interaction
+   whose scale attempt rolls back still reports `committed=true`,
+   `locality_ok=true` and `scale_rolled_back=true`.
 
 All limits, rates, probe sizes, secret/taint vocabularies and scale thresholds
 live in `WuBuContinualCfg`; `wubu_continual_train_default_cfg()` only supplies
@@ -318,13 +322,14 @@ qwerty rows and punctuation) can show the opposite sign on the same update:
 | Locality canary | Target BPC | Taught canary BPC | Locality BPC | Verdict | State hash |
 |---|---|---:|---:|---|---|
 | Built-in disjoint (`qwerty`/digits/punctuation) | `8.203195 -> 5.510485` | `8.090128 -> 6.549105` | `8.178244 -> 7.930484` | `committed=1`, `locality_ok=1` | `17542434574857470564 -> 4980847304792880600` |
-| Regressing digits corpus (`0123456789` repeated) | `8.203195 -> 5.510485` | `8.090128 -> 6.549105` | `8.189601 -> 8.238028` | `committed=0 rolled_back=1`, `locality_ok=0` (`rollback: locality BPC regressed`) | `17542434574857470564 -> 17542434574857470564` |
+| Regressing digits-only corpus (220 bytes, 20 `0123456789` groups) | `8.203195 -> 5.510485` | `8.090128 -> 6.549105` | `8.105606 -> 8.105974` | `committed=0 rolled_back=1`, `locality_ok=0` (`rollback: locality BPC regressed`) | `17542434574857470564 -> 17542434574857470564` |
 
 The locality canary is optional (`NULL` disables the gate). The result struct
 and JSON report carry `locality_bpc_before`, `locality_bpc_after`,
-`locality_evaluated`, `locality_ok`, and the scale-path counterparts.
-`wubu_continual_write_report()` preserves the existing fields and adds these
-ones.
+`locality_evaluated`, `locality_ok`, and the scale-path counterparts
+(`scale_locality_bpc_before`, `scale_locality_bpc_after`,
+`scale_locality_ok`). `wubu_continual_write_report()` preserves the existing
+fields and adds these ones.
 
 ### Live interaction measurements
 
@@ -452,7 +457,7 @@ caller-managed global state.
 ```bash
 make -j4 all && make -j4 fast          # 0 warnings under -Werror
 ./scripts/check_all_headers.sh         # 74 headers (includes the new header)
-./test_continual_train                 # 87 checks, 0 failures
+./test_continual_train                 # 93 checks, 0 failures
 ./test_continual_train_san             # ASan + UBSan + LSan, 0 findings
 ./test_physics_scale                   # 113 checks, 0 failures
 make eval-continual-train              # Gate CT including planted-failure self-tests

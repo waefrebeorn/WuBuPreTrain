@@ -180,7 +180,8 @@ static void print_continual_result(const char *tag,
     printf("[WuBu %s] admitted=%d committed=%d rolled_back=%d "
            "target=%.6f->%.6f canary=%.6f->%.6f locality=%.6f->%.6f "
            "locality_evaluated=%d locality_ok=%d kl=%.6f max_bn2=%.6f "
-           "params=%zu->%zu grow=%d shrink=%d scale_committed=%d hash=%llu->%llu | %s\n",
+           "params=%zu->%zu grow=%d shrink=%d scale_committed=%d "
+           "scale_rolled_back=%d scale_locality_ok=%d hash=%llu->%llu | %s\n",
            tag,
            res->admitted ? 1 : 0, res->committed ? 1 : 0,
            res->rolled_back ? 1 : 0,
@@ -192,6 +193,8 @@ static void print_continual_result(const char *tag,
            res->params_before, res->params_after,
            res->scale_grow ? 1 : 0, res->scale_shrink ? 1 : 0,
            res->scale_committed ? 1 : 0,
+           res->scale_rolled_back ? 1 : 0,
+           res->scale_locality_ok ? 1 : 0,
            (unsigned long long)res->state_hash_before,
            (unsigned long long)res->state_hash_after, res->reason);
 }

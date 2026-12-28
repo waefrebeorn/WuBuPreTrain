@@ -1152,6 +1152,73 @@ static int fixture_locality_cfg(void)
     return wubu_continual_train_validate_cfg(&cfg) == WUBU_CONTINUAL_TRAIN_ERR_ARG;
 }
 
+static void force_grow_loop_config(WuBuContinualCfg *cfg)
+{
+    wubu_continual_train_default_cfg(cfg);
+    cfg->scale_enabled = true;
+    cfg->scale_cfg.mode = WUBU_SCALE_MODE_AUTO;
+    cfg->scale_cfg.eff_rank_high = 2.0;
+    cfg->scale_cfg.eff_rank_low = -1.0;
+    cfg->scale_cfg.bn2_thresh = 2.0;
+    cfg->scale_cfg.entropy_high = 0.0;    /* always high: force loop grow */
+    cfg->scale_cfg.entropy_low = -1e9;
+    cfg->scale_cfg.fisher_high = 0.0;
+    cfg->scale_cfg.fisher_low = 0.0;
+    cfg->scale_cfg.redundancy_thresh = 2.0;
+    cfg->scale_cfg.stall_curv_vel = 0.0;
+    cfg->scale_cfg.stall_bpc_slope = 0.0;
+    cfg->scale_cfg.degrade_bpc_slope = 0.0;
+    cfg->scale_cfg.max_loops = 2u;
+    cfg->scale_cfg.ball_step = 1u;
+    cfg->adapt_steps = 2u;
+    cfg->lr = 0.004;
+    cfg->kl_anchor = 0.5;
+    cfg->scale_telemetry_bytes = 256u;
+    cfg->scale_grad_bytes = 64u;
+}
+
+static int fixture_scale_rollback_locality(void)
+{
+    printf("\n=== Test 8: scale rollback preserves interaction locality_ok ===\n");
+    WuBuModel m;
+    init_tiny(&m, 42u);
+    WuBuContinualCfg cfg;
+    force_grow_loop_config(&cfg);
+    WuBuContinualInteraction inter;
+    clean_interaction(&inter);
+    size_t locality_len = 0u;
+    const uint8_t *locality =
+        wubu_continual_default_locality_canary(&locality_len);
+    WuBuContinualSession sess;
+    wubu_continual_session_init(&sess);
+    WuBuContinualResult res;
+    memset(&res, 0, sizeof(res));
+    int rc = wubu_continual_interact(&m, &cfg, &inter,
+                                     (const uint8_t *)k_canary_text,
+                                     strlen(k_canary_text),
+                                     locality, locality_len, &sess, &res);
+    printf("    scale_reason: %s\n", res.scale_reason);
+    CHECK(rc == WUBU_CONTINUAL_TRAIN_OK, "scale-rollback interact rc=0");
+    CHECK(res.committed && !res.rolled_back,
+          "interaction committed before scale attempt (%s)", res.reason);
+    CHECK(res.locality_evaluated && res.locality_ok,
+          "interaction locality gate stayed true after scale rollback "
+          "(%.6f -> %.6f)",
+          res.locality_bpc_before, res.locality_bpc_after);
+    CHECK(res.scale_attempted,
+          "subsequent scale attempt fired (%s)", res.scale_reason);
+    CHECK(res.scale_rolled_back && !res.scale_committed,
+          "scale rollback recorded without reverting the interaction (%s)",
+          res.scale_reason);
+    CHECK(res.state_hash_before != res.state_hash_after,
+          "interaction state hash advanced while scale rolled back");
+    wubu_free(&m);
+    return rc == WUBU_CONTINUAL_TRAIN_OK && res.committed && !res.rolled_back &&
+           res.locality_evaluated && res.locality_ok &&
+           res.scale_attempted && res.scale_rolled_back &&
+           !res.scale_committed;
+}
+
 static void emit_gate_json(int poison_accept, int rollback_exact,
                            int seed_count, int seed_wins, const SeedWin *seeds,
                            int scale_grow, int scale_shrink,
@@ -1159,6 +1226,7 @@ static void emit_gate_json(int poison_accept, int rollback_exact,
                            double scale_target_reg, double scale_locality_reg,
                            int locality_blocked, int locality_committed,
                            int default_disjoint, int invalid_locality_rejected,
+                           int scale_rollback_locality,
                            const CalRegression *reg,
                            const CalSeed *cal_seeds, int cal_seed_count,
                            int cal_seed_pass, int invalid_ok, int lace_ok)
@@ -1173,6 +1241,7 @@ static void emit_gate_json(int poison_accept, int rollback_exact,
            "\"scale_max_bn2\":%.9f,\"scale_canary_regression\":%.9f,"
            "\"scale_target_regression\":%.9f,"
            "\"scale_locality_regression\":%.9f,"
+           "\"scale_rollback_locality\":%d,"
            "\"locality_blocked\":%d,\"locality_committed\":%d,"
            "\"default_locality_disjoint\":%d,"
            "\"invalid_locality_rejected\":%d,"
@@ -1189,10 +1258,11 @@ static void emit_gate_json(int poison_accept, int rollback_exact,
            "\"finite\":%d},\"seeds\":[",
            poison_accept, rollback_exact, seed_count, seed_wins,
            scale_grow, scale_shrink, scale_max_bn2, scale_canary_reg,
-           scale_target_reg, scale_locality_reg, locality_blocked,
-           locality_committed, default_disjoint, invalid_locality_rejected,
-           neutral_hold, default_grow_loop, reg->disabled_exact, invalid_ok,
-           lace_ok, cal_seed_count, cal_seed_pass, scale_max_bn2,
+           scale_target_reg, scale_locality_reg, scale_rollback_locality,
+           locality_blocked, locality_committed, default_disjoint,
+           invalid_locality_rejected, neutral_hold, default_grow_loop,
+           reg->disabled_exact, invalid_ok, lace_ok,
+           cal_seed_count, cal_seed_pass, scale_max_bn2,
            scale_canary_reg, scale_target_reg,
            (g_fail == 0) ? 1 : 0);
     for (int i = 0; i < seed_count; i++) {
@@ -1271,6 +1341,7 @@ int main(int argc, char **argv)
     int locality_gate_ok = fixture_locality_gate();
     int default_disjoint = fixture_locality_default();
     int invalid_locality_rejected = fixture_locality_cfg();
+    int scale_rollback_locality = fixture_scale_rollback_locality();
 
     fixture_live_adapt_barrier();
 
@@ -1303,8 +1374,9 @@ int main(int argc, char **argv)
         emit_gate_json(poison_accept, rollback_exact, seed_count, seed_wins,
                        seeds, cal_grow_all ? 1 : 0, cal_shrink_all ? 1 : 0,
                        scale_max_bn2, scale_canary_reg, scale_target_reg,
-                       scale_locality_reg, locality_gate_ok ? 1 : 0,
-                       locality_gate_ok ? 1 : 0, default_disjoint ? 1 : 0,
+                       scale_locality_reg, scale_rollback_locality ? 1 : 0,
+                       locality_gate_ok ? 1 : 0, locality_gate_ok ? 1 : 0,
+                       default_disjoint ? 1 : 0,
                        invalid_locality_rejected ? 1 : 0,
                        &reg, cal_seeds, cal_seed_count, cal_seed_pass,
                        invalid_ok ? 1 : 0, lace_ok ? 1 : 0);
