@@ -32,9 +32,10 @@ manifold constants.
 4. **Hyperbolic distillation** — the student is trained against the teacher
    with `wubu_seq_distill_grad` using a warmup+cosine schedule and backtracking
    AdamW whose commit is rejected if any probe exceeds the ball guard.
-5. **Held-out evaluation** — `wubu_eval_bytes` measures the absorbed student
-   and the distilled student against a random-init control built from the same
-   seed and geometry.
+5. **Held-out evaluation** — `wubu_eval_bytes` measures the absorbed
+   (pre-distillation) student, the distilled student, and a random-init control
+   built from the same seed and geometry. The absorbed-student BPC is kept as
+   the retention baseline for the fail-closed gate below.
 6. **Checkpoint + verification** — `wubu_save` writes the `.wubu` checkpoint;
    it is reloaded with `wubu_load`, re-saved, and compared byte-for-byte. The
    `created_unix` provenance timestamp is preserved across reload and resave,
@@ -47,6 +48,7 @@ manifold constants.
 | Gate | Default | Meaning |
 | --- | --- | --- |
 | `min_bpc_gain` | `0.05` | Held-out `control_bpc - student_bpc` must be `>=` this. |
+| `min_retention_bpc_gain` | `0.0` | Held-out `absorbed_bpc - student_bpc` must be `>=` this; prevents a warm-started (or absorbed) student from regressing. |
 | `max_bn2` | `0.80` | Reject if `sqrt(c)·‖x‖²` reaches this at any step; guard margin keeps commit below it. |
 | `max_kl` | `0.10` | Mean teacher/student alignment KL must not exceed this. |
 | `roundtrip_max_err` | `1e-6` | F32 round-trip error must not exceed this; F16/BF16 must be exact. |
@@ -70,10 +72,12 @@ with status 1; there are no warnings.
     --steps 200 --seed 42 --curvature 0.5 \
     --d-model 32 --layers 2 --heads 4 --d-ff 64 --ctx 16 --teacher-dim 64 \
     --batch 2 --teacher-steps 60 --warmup 10 --lr 0.003 --lr-min 0.001 \
-    --min-bpc-gain 0.05 --bn2-max 0.80 --max-kl 0.10 --roundtrip-max-err 1e-6
+    --min-bpc-gain 0.05 --min-retention-bpc-gain 0.0 \
+    --bn2-max 0.80 --max-kl 0.10 --roundtrip-max-err 1e-6
 ```
 
 All options may also be supplied through `--config key=value` (CLI flags win).
+`--min-retention-bpc-gain F` maps to the config key `min_retention_bpc_gain`.
 
 ## Gate X
 
@@ -83,13 +87,75 @@ All options may also be supplied through `--config key=value` (CLI flags win).
 1. synthesizes a teacher shard with the binary itself,
 2. runs the full absorption + distillation loop,
 3. parses `report.json` while rejecting non-finite JSON constants,
-4. enforces BPC gain, `max_bn2`, alignment KL, round-trip, exactness and
-   byte-exact reload,
+4. enforces BPC gain, retention BPC gain, `max_bn2`, alignment KL, round-trip,
+   exactness and byte-exact reload,
 5. verifies the checkpoint with `scripts/wubu_ckpt_tool.py` when present.
 
+The gate also requires the `retention_bpc_gain` and `min_retention_bpc_gain`
+report fields and rejects any report where
+`retention_bpc_gain != absorbed_bpc - student_bpc` or falls below the requested
+threshold. `python3 scripts/wubu_wizard_distill_gate.py --self-test` proves the
+validator rejects a planted regression report (`retention_bpc_gain = -4.6587`
+with a passing random-init `bpc_gain`) and accepts a valid report.
+
 Defaults are configurable via `WUBU_WIZARD_MIN_BPC_GAIN`,
-`WUBU_WIZARD_STEPS`, `WUBU_WIZARD_BN2_MAX`, `WUBU_WIZARD_MAX_KL`,
+`WUBU_WIZARD_MIN_RETENTION_BPC_GAIN`, `WUBU_WIZARD_STEPS`,
+`WUBU_WIZARD_BN2_MAX`, `WUBU_WIZARD_MAX_KL`,
 `WUBU_WIZARD_ROUNDTRIP_MAX_ERR`, and `WUBU_GATE_SEED`.
+
+## Warm-Start Retention Gate
+
+The original gate compared a distillation run only against a random-init
+control, so a warm-started student (`--warm-start`) could be destroyed and the
+run still exited 0. The retention gate adds a second, fail-closed comparison
+against the measured pre-distillation student:
+
+```
+retention_bpc_gain = absorbed_bpc - student_bpc
+```
+
+`absorbed_bpc` is measured on the post-absorb / pre-distillation student, for
+both warm-started and cold-started runs. The run returns `status = 0` only when
+the existing `min_bpc_gain` gate **and**
+`retention_bpc_gain >= min_retention_bpc_gain` both pass. The random-init
+`bpc_gain` metric and gate are unchanged.
+
+Measured on a tiny-preset checkpoint (`base.wubu` saved from a 20-step run at
+the gate geometry, seed 42) using the reproduction command:
+
+```sh
+./wubu_wizard_train --teacher teacher.safetensors \
+  --warm-start base.wubu --report ws.json \
+  --steps 1 --batch 2 --teacher-steps 10 --warmup 1 \
+  --lr 0.05 --lr-min 0.05 --seed 42 --max-kl 100
+```
+
+| State | `absorbed_bpc` | `student_bpc` | `control_bpc` | `bpc_gain` | `retention_bpc_gain` | Result |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Before (no retention gate) | `5.5871045` | `6.69929109` | `8.24698236` | `1.54769126` | — | exit `0`, `status: 0` |
+| After (same command) | `5.5871045` | `6.69929109` | `8.24698236` | `1.54769126` | `-1.11218659` | exit `1`, `status: -1` |
+
+The random-init gate alone still passes (`bpc_gain = 1.5477 >= 0.05`), so only
+the retention gate rejects the destroyed model. A gentle warm-start step on the
+same checkpoint (`--lr 0.002 --lr-min 0.002`, other flags unchanged) retains and
+improves: `absorbed_bpc = 5.5871045 → student_bpc = 5.5418032`,
+`retention_bpc_gain = +0.0453012978`, `bpc_gain = 2.70517915`, exit `0`.
+
+Default gate result is unchanged: `make eval-wizard-train` still passes 200
+steps with `control_bpc = 8.12571062`, `absorbed_bpc = 8.08350409`,
+`student_bpc = 3.3519013`, `bpc_gain = 4.77380933`,
+`retention_bpc_gain = 4.7316`, `max_bn2 = 0.5828`, `mean_kl = 0.0384`.
+
+**Caveat:** the retention baseline is the post-absorb, pre-distillation student,
+not the original raw base checkpoint before absorption. A regression introduced
+by absorption itself would not be caught by this gate; the gate exists to stop
+distillation from destroying what the loaded/warm-started model had after
+absorption.
+
+The Lane 16/21 self-teacher paths (`--self-teacher`) are unchanged by this
+gate; their documented seed losses in
+[`docs/WIZARD_PRIVILEGED_SELF_TEACHER.md`](WIZARD_PRIVILEGED_SELF_TEACHER.md)
+remain `CONFIRMED_WEAKNESS`.
 
 ## Privileged Self-Teacher (`--self-teacher`)
 
