@@ -161,6 +161,15 @@ static void print_usage(FILE *f)
         "  --shell-journal-sync       fsync every journal/telemetry write\n"
         "  --shell-no-telemetry       disable NDJSON telemetry events\n"
         "  --shell-deny-cmd NAME      add a command name to the deny list\n"
+        "  --exec-root PATH           exec-allow confined view root (merge-train hook)\n"
+        "  --exec-allow REL           repeatable exec-allow entry inside --exec-root\n"
+        "  --exec-interpreter PATH    in-view allow-listed shell interpreter\n"
+        "  --seccomp                  install default-deny seccomp-BPF in shell children\n"
+        "  --seccomp-allow NAME       repeatable allow-list syscall name\n"
+        "  --seccomp-deny NAME        repeatable deny-list syscall name\n"
+        "  --seccomp-default-action A errno | kill_process | kill_thread | trap | allow\n"
+        "  --seccomp-errno N          errno returned by ERRNO denials\n"
+        "  --no-seccomp-baseline      omit the FILE/PROCESS/IO allow baseline\n"
         "  --fs-journal               enable the agent-native filesystem journal\n"
         "  --fs-op OP                 stage-write | stage-delete | read | snapshot |\n"
         "                             undo | commit | abort | status | contract\n"
@@ -336,6 +345,90 @@ typedef struct {
     bool wizard_trace_has_max_records;
     bool wizard_trace_has_expect_records;
 } WuBuOSTrainCli;
+
+#define SHELL_CLI_MAX_EXEC_ALLOWS 64u
+
+typedef struct {
+    const char *exec_root;
+    const char *exec_interpreter;
+    char exec_allows[SHELL_CLI_MAX_EXEC_ALLOWS][WUBU_OS_SHELL_PATH_MAX];
+    uint32_t exec_allow_count;
+    char seccomp_allows[WUBU_OS_SECCOMP_MAX_ALLOW][WUBU_OS_SECCOMP_NAME_MAX];
+    uint32_t seccomp_allow_count;
+    char seccomp_denies[WUBU_OS_SECCOMP_MAX_DENY][WUBU_OS_SECCOMP_NAME_MAX];
+    uint32_t seccomp_deny_count;
+    bool seccomp_requested;
+    bool seccomp_no_baseline;
+    bool seccomp_default_action_set;
+    uint32_t seccomp_default_action;
+    bool seccomp_errno_set;
+    uint32_t seccomp_errno;
+} WuBuOSShellConfinementCli;
+
+static int parse_seccomp_action_name(const char *name, uint32_t *out)
+{
+    if (!name || !out) return -1;
+    if (strcmp(name, "allow") == 0) { *out = WUBU_OS_SECCOMP_ACTION_ALLOW; return 0; }
+    if (strcmp(name, "errno") == 0) { *out = WUBU_OS_SECCOMP_ACTION_ERRNO; return 0; }
+    if (strcmp(name, "kill_process") == 0) {
+        *out = WUBU_OS_SECCOMP_ACTION_KILL_PROCESS;
+        return 0;
+    }
+    if (strcmp(name, "kill_thread") == 0) {
+        *out = WUBU_OS_SECCOMP_ACTION_KILL_THREAD;
+        return 0;
+    }
+    if (strcmp(name, "trap") == 0) { *out = WUBU_OS_SECCOMP_ACTION_TRAP; return 0; }
+    return -1;
+}
+
+static int shell_build_exec_policy(const WuBuOSShellConfinementCli *conf,
+                                   WuBuOSExecAllow *exec)
+{
+    WuBuOSExecAllowCfg ecfg;
+    wubu_os_exec_allow_default_config(&ecfg);
+    if (strlen(conf->exec_root) >= sizeof(ecfg.root)) return -1;
+    snprintf(ecfg.root, sizeof(ecfg.root), "%s", conf->exec_root);
+    if (wubu_os_exec_allow_init(exec, &ecfg) != WUBU_OS_EXEC_ALLOW_OK) return -1;
+    for (uint32_t i = 0u; i < conf->exec_allow_count; i++) {
+        if (wubu_os_exec_allow_add(exec, conf->exec_allows[i]) !=
+                WUBU_OS_EXEC_ALLOW_OK) {
+            wubu_os_exec_allow_destroy(exec);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int shell_build_seccomp_policy(const WuBuOSShellConfinementCli *conf,
+                                      WuBuOSSeccompPolicy *policy)
+{
+    WuBuOSSeccompCfg cfg;
+    wubu_os_seccomp_default_config(&cfg);
+    if (conf->seccomp_no_baseline) {
+        cfg.include_file = false;
+        cfg.include_process = false;
+        cfg.include_io = false;
+    }
+    if (conf->seccomp_default_action_set) {
+        cfg.default_action = conf->seccomp_default_action;
+    }
+    if (conf->seccomp_errno_set) cfg.deny_errno = conf->seccomp_errno;
+    if (wubu_os_seccomp_init(policy, &cfg) != WUBU_OS_SECCOMP_OK) return -1;
+    for (uint32_t i = 0u; i < conf->seccomp_allow_count; i++) {
+        if (wubu_os_seccomp_allow_name(policy, conf->seccomp_allows[i]) !=
+                WUBU_OS_SECCOMP_OK) {
+            return -1;
+        }
+    }
+    for (uint32_t i = 0u; i < conf->seccomp_deny_count; i++) {
+        if (wubu_os_seccomp_deny_name(policy, conf->seccomp_denies[i]) !=
+                WUBU_OS_SECCOMP_OK) {
+            return -1;
+        }
+    }
+    return 0;
+}
 
 static void fs_print_stats(FILE *f, const WuBuOSFsJournal *j)
 {
@@ -815,6 +908,7 @@ static int parse_cli(int argc, char **argv, WuBuOSConfig *cfg,
                      uint64_t *syscalls, bool *json_out, Phase8Cli *p8,
                      WuBuOSShellConfig *scfg, int *shell_mode,
                      const char **shell_cmd,
+                     WuBuOSShellConfinementCli *shell_conf,
                      WuBuOSFsCli *fs,
                      WuBuOSTrainCli *train)
 {
@@ -1087,6 +1181,57 @@ static int parse_cli(int argc, char **argv, WuBuOSConfig *cfg,
             snprintf(scfg->deny_commands[scfg->deny_command_count],
                      WUBU_OS_SHELL_DENY_LEN, "%s", argv[++i]);
             scfg->deny_command_count++;
+        } else if (strcmp(a, "--exec-root") == 0) {
+            if (i + 1 >= argc) return -1;
+            shell_conf->exec_root = argv[++i];
+        } else if (strcmp(a, "--exec-allow") == 0) {
+            if (i + 1 >= argc ||
+                shell_conf->exec_allow_count >= SHELL_CLI_MAX_EXEC_ALLOWS) {
+                return -1;
+            }
+            snprintf(shell_conf->exec_allows[shell_conf->exec_allow_count++],
+                     WUBU_OS_SHELL_PATH_MAX, "%s", argv[++i]);
+        } else if (strcmp(a, "--exec-interpreter") == 0) {
+            if (i + 1 >= argc) return -1;
+            shell_conf->exec_interpreter = argv[++i];
+        } else if (strcmp(a, "--seccomp") == 0) {
+            shell_conf->seccomp_requested = true;
+        } else if (strcmp(a, "--seccomp-allow") == 0) {
+            if (i + 1 >= argc ||
+                shell_conf->seccomp_allow_count >= WUBU_OS_SECCOMP_MAX_ALLOW) {
+                return -1;
+            }
+            shell_conf->seccomp_requested = true;
+            snprintf(shell_conf->seccomp_allows[
+                         shell_conf->seccomp_allow_count++],
+                     WUBU_OS_SECCOMP_NAME_MAX, "%s", argv[++i]);
+        } else if (strcmp(a, "--seccomp-deny") == 0) {
+            if (i + 1 >= argc ||
+                shell_conf->seccomp_deny_count >= WUBU_OS_SECCOMP_MAX_DENY) {
+                return -1;
+            }
+            shell_conf->seccomp_requested = true;
+            snprintf(shell_conf->seccomp_denies[
+                         shell_conf->seccomp_deny_count++],
+                     WUBU_OS_SECCOMP_NAME_MAX, "%s", argv[++i]);
+        } else if (strcmp(a, "--seccomp-default-action") == 0) {
+            if (i + 1 >= argc ||
+                parse_seccomp_action_name(argv[++i],
+                    &shell_conf->seccomp_default_action) != 0) {
+                return -1;
+            }
+            shell_conf->seccomp_requested = true;
+            shell_conf->seccomp_default_action_set = true;
+        } else if (strcmp(a, "--seccomp-errno") == 0) {
+            if (i + 1 >= argc ||
+                parse_u32(argv[++i], &shell_conf->seccomp_errno) != 0) {
+                return -1;
+            }
+            shell_conf->seccomp_requested = true;
+            shell_conf->seccomp_errno_set = true;
+        } else if (strcmp(a, "--no-seccomp-baseline") == 0) {
+            shell_conf->seccomp_requested = true;
+            shell_conf->seccomp_no_baseline = true;
         } else if (strcmp(a, "--fs-journal") == 0) {
             fs->enabled = true;
         } else if (strcmp(a, "--fs-op") == 0) {
@@ -1408,18 +1553,57 @@ static int run_voice_turn_mode(const WuBuOSConfig *os_cfg)
 }
 
 static int run_shell_mode(int shell_mode, const WuBuOSShellConfig *scfg,
-                          const char *cmd)
+                          const char *cmd,
+                          const WuBuOSShellConfinementCli *conf)
 {
     int vrc = wubu_os_shell_validate_config(scfg);
     if (vrc != WUBU_OS_SHELL_OK) {
         fprintf(stderr, "wubuos: invalid shell config rc=%d\n", vrc);
         return 3;
     }
+    WuBuOSExecAllow exec_allow;
+    bool exec_ready = false;
+    if (conf->exec_root) {
+        if (shell_build_exec_policy(conf, &exec_allow) != 0) {
+            fprintf(stderr, "wubuos: invalid exec-allow policy\n");
+            return 3;
+        }
+        exec_ready = true;
+    }
+    WuBuOSSeccompPolicy seccomp;
+    bool seccomp_ready = false;
+    if (conf->seccomp_requested) {
+        if (shell_build_seccomp_policy(conf, &seccomp) != 0) {
+            if (exec_ready) wubu_os_exec_allow_destroy(&exec_allow);
+            fprintf(stderr, "wubuos: invalid seccomp policy\n");
+            return 3;
+        }
+        seccomp_ready = true;
+    }
     WuBuOSShellSession session;
     int rc = wubu_os_shell_session_open(&session, scfg);
     if (rc != WUBU_OS_SHELL_OK) {
+        if (exec_ready) wubu_os_exec_allow_destroy(&exec_allow);
         fprintf(stderr, "wubuos: shell session open failed rc=%d\n", rc);
         return 3;
+    }
+    if (exec_ready) {
+        rc = wubu_os_shell_session_attach_exec_allow(&session, &exec_allow);
+        if (rc != WUBU_OS_SHELL_OK) {
+            (void)wubu_os_shell_session_close(&session);
+            wubu_os_exec_allow_destroy(&exec_allow);
+            fprintf(stderr, "wubuos: exec-allow attach failed rc=%d\n", rc);
+            return 3;
+        }
+    }
+    if (seccomp_ready) {
+        rc = wubu_os_shell_session_attach_seccomp(&session, &seccomp);
+        if (rc != WUBU_OS_SHELL_OK) {
+            (void)wubu_os_shell_session_close(&session);
+            if (exec_ready) wubu_os_exec_allow_destroy(&exec_allow);
+            fprintf(stderr, "wubuos: seccomp attach failed rc=%d\n", rc);
+            return 3;
+        }
     }
 
     if (shell_mode == SHELL_MODE_REPLAY) {
@@ -1442,6 +1626,7 @@ static int run_shell_mode(int shell_mode, const WuBuOSShellConfig *scfg,
                (unsigned long long)rep.state_hash);
         printf("}\n");
         (void)wubu_os_shell_session_close(&session);
+        if (exec_ready) wubu_os_exec_allow_destroy(&exec_allow);
         return (rc == WUBU_OS_SHELL_OK && rep.ok) ? 0 : 1;
     }
 
@@ -1483,6 +1668,7 @@ static int run_shell_mode(int shell_mode, const WuBuOSShellConfig *scfg,
     printf("\"\n}\n");
 
     (void)wubu_os_shell_session_close(&session);
+    if (exec_ready) wubu_os_exec_allow_destroy(&exec_allow);
     if (rc == WUBU_OS_SHELL_OK && res.exit_code == 0) return 0;
     return 1;
 }
@@ -1495,6 +1681,8 @@ int main(int argc, char **argv)
     wubu_nemo_gym_default_config(&gcfg);
     WuBuOSShellConfig scfg;
     wubu_os_shell_default_config(&scfg);
+    WuBuOSShellConfinementCli shell_cli;
+    memset(&shell_cli, 0, sizeof(shell_cli));
     int gym_mode = GYM_MODE_NONE;
     int shell_mode = SHELL_MODE_NONE;
     bool run_smoke = false;
@@ -1523,14 +1711,19 @@ int main(int argc, char **argv)
     if (parse_cli(argc, argv, &cfg, &gcfg, &gym_mode, &run_smoke, &tool_eval,
                   &agent_turn, &run_tool_rl, &run_voice_turn,
                   &syscalls, &json_out, &p8,
-                  &scfg, &shell_mode, &shell_cmd, &fs_cli, &train_cli) != 0) {
+                  &scfg, &shell_mode, &shell_cmd, &shell_cli,
+                  &fs_cli, &train_cli) != 0) {
         print_usage(stderr);
         return 2;
+    }
+    if (shell_cli.exec_interpreter) {
+        snprintf(scfg.exec_interpreter, sizeof(scfg.exec_interpreter), "%s",
+                 shell_cli.exec_interpreter);
     }
 
     if (shell_mode != SHELL_MODE_NONE) {
         return run_shell_mode(shell_mode, &scfg,
-                              shell_cmd ? shell_cmd : "");
+                              shell_cmd ? shell_cmd : "", &shell_cli);
     }
     if (fs_cli.enabled) {
         return run_fs_journal_mode(&fs_cli);

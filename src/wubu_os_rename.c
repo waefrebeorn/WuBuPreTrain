@@ -155,6 +155,22 @@ static bool identity_matches(const WuBuOSRenameIdentity *id,
            id->ctime_ns == ctime_ns;
 }
 
+/* renameat2(RENAME_EXCHANGE) legitimately updates the moved inode's ctime,
+ * so the post-swap check must compare the stable identity fields only. */
+static bool identity_matches_swapped(const WuBuOSRenameIdentity *id,
+                                     const struct stat *st)
+{
+    if (!id || !id->present) return false;
+    uint64_t size = st->st_size > 0 ? (uint64_t)st->st_size : 0u;
+    uint64_t mtime_ns = (uint64_t)st->st_mtim.tv_sec * 1000000000ULL +
+                        (uint64_t)st->st_mtim.tv_nsec;
+    return id->dev == (uint64_t)st->st_dev &&
+           id->ino == (uint64_t)st->st_ino &&
+           id->mode == (uint32_t)st->st_mode &&
+           id->size == size &&
+           id->mtime_ns == mtime_ns;
+}
+
 /*
  * Canonicalise the existing parent directory with realpath(), attach the
  * literal leaf and capture the leaf's identity with lstat() (never following
@@ -1006,7 +1022,7 @@ int wubu_os_rename_commit(WuBuOSRenameEngine *engine,
     /* After the exchange, the displaced destination is at ticket->src. */
     struct stat swapped;
     bool swapped_match = (lstat(ticket->src, &swapped) == 0) &&
-                         identity_matches(&ticket->dst_identity, &swapped);
+                         identity_matches_swapped(&ticket->dst_identity, &swapped);
     if (!swapped_match) {
         (void)rename_at2(ticket->src, ticket->dst, RENAME_EXCHANGE);
         engine->stats.replaced_destination_attempts++;

@@ -222,8 +222,12 @@ make test_wubu_os_shell_san && ./test_wubu_os_shell_san
   only allow-listed basenames, and `eval`/`exec`/`command`/`builtin`/`.`/
   `source` plus shell expansion are refused. Without an attached policy the
   implicit policy authorizes only the configured interpreter inode (legacy
-  behavior). The `wubuos` CLI flags that configure a policy are merge-train
-  work (`docs/WUBUOS_EXEC_ALLOW.md`).
+  behavior). The merge train wires `--exec-root` / `--exec-allow` /
+  `--exec-interpreter`, `--seccomp*`, and the seccomp-before-fexecve hook into
+  the `wubuos` CLI (`src/wubu_os_main.c`, `src/wubu_os_shell.c`; Gates
+  `CW`/`CX`/`CY`). **Residual:** a quoted `trap '...' EXIT` payload still runs
+  at shell exit and can write outside the sandbox; the fail-closed fix is on
+  `phase21_l5` and is not in this train.
 * **Tokenizer is not a full POSIX shell parser.** It handles quoting and common
   operators (`;`, `&&`, `||`, `|`, `&`, redirections) and rejects `$`,
   backtick and backslash unless `allow_env_expansion` is enabled. Path tokens

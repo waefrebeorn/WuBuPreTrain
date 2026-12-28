@@ -167,16 +167,17 @@ now requires `exec_denied >= 1` and the `exec_allow_confined` fixture.
 
 ## Merge-train wiring
 
-No live `wubuos` CLI hook is added in this lane (`src/wubu_os_main.c` and
-`src/wubu_main.c` are intentionally untouched), so the shell confinement path
-is still library-only from the CLI.  The merge train can wire it as follows:
+The merge train wired the CLI and shell attach path: `src/wubu_os_main.c`
+accepts `--exec-root DIR`, repeatable `--exec-allow REL`, and
+`--exec-interpreter PATH`.  It builds a `WuBuOSExecAllow` from
+`--exec-root`, adds each `--exec-allow` entry, applies `--exec-interpreter`
+to `WuBuOSShellConfig.exec_interpreter`, and calls
+`wubu_os_shell_session_attach_exec_allow()` after
+`wubu_os_shell_session_open()` (destroying the policy after session close).
+The role of each step below is retained for reference:
 
-1. Add `--exec-root DIR` and repeatable `--exec-allow REL` flags to
-   `src/wubu_os_main.c`.  Create a `WuBuOSExecAllow` from `--exec-root`, add
-   each `--exec-allow` entry, and call
-   `wubu_os_shell_session_attach_exec_allow(&session, &exec)` after
-   `wubu_os_shell_session_open()` (and destroy the policy after
-   `wubu_os_shell_session_close()`).
+1. Add the flags as described above and create the `WuBuOSExecAllow` policy.
+   (Done in the merge train; Gate `CW`.)
 2. When an allow policy is attached, set `WuBuOSShellConfig.exec_interpreter`
    to an in-view, allow-listed shell interpreter (for example a copy or
    hard link at `bin/sh` under the exec root, configured as `bin/sh`).  The
@@ -186,12 +187,14 @@ is still library-only from the CLI.  The merge train can wire it as follows:
    `authorize_fd` + `fexecve`) so the check sits at the process boundary
    rather than in one tool; keep the existing cwd, umask, and restricted-view
    handling separate.
-4. `src/wubu_os_exec_allow.c` is now reachable from `src/wubu_os_shell.c` in
-   the production object graph; the `wubu_wiring_audit.py` allowlist entry is
-   kept as a safety net.  Add a `gate_wubuos_run` entry in
-   `scripts/wubu_regression_eval.sh` and the matching gate id to
-   `MANIFEST["regression_gates"]` in `scripts/check_all_headers.sh`.
-5. Fold `eval-wubuos-exec-allow` and `eval-wubuos-shell` into `eval-regress`.
+4. `src/wubu_os_exec_allow.c` is reachable from `src/wubu_os_shell.c` in the
+   production object graph; the `wubu_wiring_audit.py` allowlist entry is
+   kept as a safety net.  The merge train added Gate `CW`
+   (`gate_wubuos_run CW`) to `scripts/wubu_regression_eval.sh` and the
+   matching gate id to `MANIFEST["regression_gates"]` in
+   `scripts/check_all_headers.sh`.
+5. `eval-wubuos-exec-allow` and `eval-wubuos-shell` are folded into
+   `eval-regress` via Gates `CW` and `CX`.
 
 ## Measured results (this worktree)
 
@@ -355,13 +358,13 @@ determinism across two independent views, and real `spawn()` confinement
   `O_CLOEXEC` preserved for an ELF binary. The kernel hands the interpreter
   `/dev/fd/N`, so the descriptor is inherited by the interpreter (the same
   trade-off documented in `execveat(2)`).
-* No live `wubuos` CLI hook is added here; the merge train must wire
-  `--exec-root` / `--exec-allow` and the shell attach call (steps above)
-  before claiming end-to-end child-exec confinement.  The shell module now
-  routes its own interpreter launch through this module, but the CLI still
-  cannot configure an allow policy.  `src/wubu_os_exec_allow.c` is registered
-  as gate-only in `scripts/wubu_wiring_audit.py` as a safety net and is now
-  reachable from `src/wubu_os_shell.c` in the production object graph.
+* The merge train wired `--exec-root` / `--exec-allow` / `--exec-interpreter`
+  and the shell attach call (above).  **Residual:** a quoted `trap '...' EXIT`
+  payload was reproduced running at shell exit and writing outside the
+  sandbox; the fail-closed fix is still running on `phase21_l5` and is **not**
+  in this train.  Do not claim the shell is fully confined.  A seccomp/LSM/
+  Landlock boundary is still required against an allow-listed interpreter that
+  itself calls `execve`.
 * A shell interpreter authorized by the policy is still an interpreter: an
   allow-listed shell or allow-listed tool can itself issue `execve(2)` to
   launch programs that are not on the allow list.  Lane 23 narrows the shell

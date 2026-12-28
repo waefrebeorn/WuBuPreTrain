@@ -1133,3 +1133,27 @@ exact derivative of `tanh`, not of the approximation.
 
 - **D10 / D11 / D12**: `CONFIRMED_WEAKNESS`.
 - **Long-context NIAH**: `2/4 = 50%`, `p = 0.2617` — `CONFIRMED_WEAKNESS`.
+
+---
+
+## Phase 21 Merge-Train Addendum — CLI wiring and residual shell weakness
+
+The single merge train closed the Lane 19 RT-L19-6 CLI gap without changing
+the red-team findings:
+
+- `src/wubu_os_main.c` now accepts `--exec-root DIR`, repeatable
+  `--exec-allow REL`, `--exec-interpreter PATH`, and the `--seccomp*` flags.
+  It builds `WuBuOSExecAllow` and `WuBuOSSeccompPolicy`, attaches them to the
+  shell session, and calls `wubu_os_shell_session_attach_exec_allow()`.
+- `src/wubu_os_shell.c` installs the seccomp filter immediately before
+  `fexecve()` and fails closed (`_exit(126)`) on install failure.
+- `scripts/wubu_regression_eval.sh` adds Gates `CW` (exec-allow), `CX` (shell
+  session) and `CY` (seccomp) and the matching ids in
+  `scripts/check_all_headers.sh`; the suite is now **106 gates**.
+
+**Residual still open (not fixed in this train):** a quoted
+`trap 'echo pwned > /tmp/...' EXIT` payload was reproduced running at shell
+exit and writing outside the sandbox.  The fail-closed fix is still running on
+`phase21_l5` and is not merged.  The merge train must not claim that the shell
+is fully confined; seccomp-BPF filters syscalls but does not make a general
+allow-listed interpreter safe, and the Lane 23 `trap` parser gap remains.

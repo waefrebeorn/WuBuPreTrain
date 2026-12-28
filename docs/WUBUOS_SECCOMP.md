@@ -140,25 +140,24 @@ current spawn path.
 `make eval-wubuos-seccomp` passes with the same numbers and emits
 `obj/gate/wubuos_seccomp_gate.json`.
 
-## Live CLI wiring (merge-train work, not changed here)
+## Live CLI wiring (wired by the merge train)
 
-This lane does not edit `src/wubu_os_main.c` or `src/wubu_main.c`. To wire the
-boundary into the live `wubuos` task path:
+The module itself does not edit `src/wubu_os_main.c`.  The merge train wired
+the boundary into the live `wubuos` shell child path:
 
-1. Build a `WuBuOSSeccompCfg` / `WuBuOSSeccompPolicy` from CLI flags
-   (`--seccomp-allow NAME`, `--seccomp-deny NAME`, `--seccomp-default-action`,
-   `--seccomp-errno`, `--no-seccomp-baseline`, …). Use
-   `wubu_os_seccomp_name_to_nr()` for names.
-2. In the child path immediately before `execve()` (for example in
-   `shell_exec_command()` after the existing `setpgid`, rlimits and cwd setup,
-   and before `execve("/bin/sh", ...)`), call
-   `wubu_os_seccomp_install(&policy)`. Treat any non-zero return as a hard
-   failure (`_exit(126)`), never as a fallback to an unfiltered exec.
-3. Do not duplicate the separate process-group/signal, exec-allow-list, umask,
-   or cwd-confine lanes; this module is the syscall surface only.
-4. If a child is started with `fork()` + `execve()` directly (outside the shell
-   session), call `wubu_os_seccomp_install()` there as well. A thin reference
-   caller, `wubu_os_seccomp_spawn()`, is provided for testing and future wiring.
+1. `wubuos` accepts `--seccomp`, repeatable `--seccomp-allow NAME`,
+   repeatable `--seccomp-deny NAME`, `--seccomp-default-action ACTION`,
+   `--seccomp-errno N`, and `--no-seccomp-baseline`.  It builds a
+   `WuBuOSSeccompPolicy` and attaches it with
+   `wubu_os_shell_session_attach_seccomp()`.
+2. In `shell_exec_command()` the child installs the filter immediately before
+   `fexecve()`; a non-zero return exits with `_exit(126)` and never falls
+   back to an unfiltered exec.
+3. Process-group/signal, exec-allow-list, umask, and cwd-confine lanes remain
+   separate modules.)
+4. Gate `CY` (`gate_wubuos_run CY`) runs the seccomp contract suite in
+   `scripts/wubu_regression_eval.sh` and is registered in
+   `MANIFEST["regression_gates"]` in `scripts/check_all_headers.sh`.
 
 ## Honest caveats
 
@@ -183,8 +182,11 @@ boundary into the live `wubuos` task path:
   before the filter). The seccomp layer makes the denial deterministic and
   independent of the host's capability/namespace policy rather than relying on
   it.
-- **No live CLI hook in this lane.** `wubuos` does not install the filter yet;
-  the merge train must add the child-before-exec hook described above.
+- **The shell is not fully confined.** The merge train wires the filter into
+  the `wubuos` shell child path before `fexecve()`, but the Lane 23 quoted
+  `trap '...' EXIT` payload residual (executes at shell exit and writes
+  outside the sandbox) is still open; the fix is on `phase21_l5` and is not in
+  this train.
 - **Network is default-denied by omission.** The FILE / PROCESS / IO baseline
   does not include socket syscalls. This is deliberate for the syscall boundary,
   but the separate egress allow-list policy is still required for any intended

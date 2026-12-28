@@ -8093,7 +8093,7 @@ static double poincare_recurrence_probe(const double *prev, const double *u,
 
 static void test_poincare_calibration_and_convergence(void)
 {
-    printf("\n=== WuBu: Poincare geometric calibration + strict FD + matched-compute convergence ===\n");
+    printf("\n=== WuBu: Poincare geometric calibration + strict FD + matched-step convergence ===\n");
 
     /* (a) Config-driven geometric calibration: curvature init and tangent lift. */
     WuBuConfig pcfg = wubu_preset(WUBU_SCALE_TINY);
@@ -8197,7 +8197,7 @@ static void test_poincare_calibration_and_convergence(void)
         CHECK(max_err < 1e-6, "poincare recurrence analytic vs central-FD max_err=%.3e (< 1e-6)", max_err);
     }
 
-    /* (d) Matched-compute convergence: identical SGD budget for both arms. */
+    /* (d) Matched-step convergence: identical SGD budget for both arms. */
     {
         const char *corpus = "the quick brown fox jumps over the lazy dog. the quick brown fox runs. ";
         size_t clen = strlen(corpus);
@@ -8237,10 +8237,10 @@ static void test_poincare_calibration_and_convergence(void)
             wubu_free(&m);
         }
         CHECK(isfinite(final_loss[0]) && isfinite(final_loss[1]),
-              "matched-compute losses finite (poincare=%.5f euclid=%.5f)",
+              "matched-step losses finite (poincare=%.5f euclid=%.5f)",
               final_loss[0], final_loss[1]);
         CHECK(arm_bn2[0] > 0.0 && arm_bn2[0] < 0.99,
-              "poincare matched-compute max_bn2=%.6f < 0.99", arm_bn2[0]);
+              "poincare matched-step max_bn2=%.6f < 0.99", arm_bn2[0]);
         CHECK(final_loss[0] < final_loss[1],
               "poincare beats euclid at matched compute (%.5f < %.5f)", final_loss[0], final_loss[1]);
     }

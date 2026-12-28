@@ -1,7 +1,13 @@
-# Poincaré vs Euclidean: compute-matched BPC ablation
+# Poincaré vs Euclidean: step/token-matched BPC ablation
 
 Diagnosis, fix and measured before/after numbers for the `wubu_fast` showcase
 Poincaré arm (`--scale tiny`, 107,842 params, TinyShakespeare, CPU).
+
+**Honesty caveat (Phase 20 Lane 13/20):** this is a **step/token-matched**
+comparison, not compute-matched and not an equal-wall-clock win.  At equal wall
+clock the Euclidean arm wins — 537 steps = 2.9110 BPC vs calibrated Poincaré
+2.9702, and 568 steps = 2.8973 vs default geometry 2.9871.  The calibrated
+Poincaré arm also costs ~1.3–1.6x wall time per token.
 
 ## Reproduction
 
@@ -96,7 +102,9 @@ Per-seed robustness (full profile, 400 steps, `--seed N`):
 | 44 | 2.9455 | 2.9575 | +0.0120 |
 | 45 | 2.9617 | 2.9788 | +0.0171 |
 
-5/5 seeds win; mean Δ = +0.0144 BPC.
+Seeds 41-45 all win (5/5 seeds win; mean Δ = +0.0144 BPC), but this is **not**
+a universal seed claim: at 400 steps seed 3 is a loss (Poincaré 2.9946 vs
+Euclidean 2.9767, Δ -0.0179).
 
 ## Tests
 
@@ -107,15 +115,17 @@ Per-seed robustness (full profile, 400 steps, `--seed N`):
 * finite gradients over all parameters, ball interior `max_bn2 < 0.99`;
 * strict analytical-vs-central-FD check on the gated Poincaré recurrence step
   (`max_err ≈ 3e-11 < 1e-6`, verified for `prev`, `u`, `r`, `c`, `beta`);
-* matched-compute convergence: identical SGD budget for both arms, Poincaré
-  reaches lower loss.
+* matched-step convergence: identical SGD budget for both arms, Poincaré
+  reaches lower loss at matched steps (not at matched wall clock).
 
 ## Honest caveats
 
 * The comparison is matched on architecture, tokens, steps, batch, workers and
-  seed — not on wall seconds. The Poincaré recurrence is ~1.15–1.5x slower per
-  token on this host (double-precision `atanh`/`tanh` per head), and that
-  overhead is reported by the showcase (`Train tok/s`, `Eval tok/s`).
+  seed — not on FLOPs or wall seconds. The Poincaré recurrence is ~1.3–1.6x
+  slower per token on this host (double-precision `atanh`/`tanh` per head), and
+  at equal wall clock the Euclidean arm wins (537 steps -> 2.9110 BPC vs 2.9702;
+  568 steps -> 2.8973 vs 2.9871).  Wall time (not just tok/s) is reported by
+  the showcase.
 * `--scale tiny` is a 107K-parameter model trained for 120–400 steps on byte
   slices; the margin is small (0.016 BPC at 400 steps) and this is a
   reproducibility harness, not a scaling law.

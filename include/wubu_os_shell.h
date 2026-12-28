@@ -27,6 +27,7 @@
 #include <stdint.h>
 
 #include "wubu_os_exec_allow.h"
+#include "wubu_os_seccomp.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -164,6 +165,9 @@ typedef struct {
     bool     implicit_exec_ready;
     char     exec_path_dir[WUBU_OS_SHELL_PATH_MAX];
     bool     exec_path_ready;
+    /* Optional caller-owned seccomp policy.  When attached, the child
+     * installs it immediately before fexecve; an install failure is fatal. */
+    const WuBuOSSeccompPolicy *seccomp_policy;
     WuBuOSShellStats stats;
 } WuBuOSShellSession;
 
@@ -177,6 +181,11 @@ int  wubu_os_shell_session_open(WuBuOSShellSession *session,
  * module and command-position path words must be allow-listed. */
 int  wubu_os_shell_session_attach_exec_allow(WuBuOSShellSession *session,
                                              WuBuOSExecAllow *exec_allow);
+/* Attach (or clear with NULL) a caller-owned seccomp-BPF policy.  When
+ * attached, every child installs the filter immediately before fexecve and
+ * fails closed if installation fails. */
+int  wubu_os_shell_session_attach_seccomp(WuBuOSShellSession *session,
+                                          const WuBuOSSeccompPolicy *policy);
 int  wubu_os_shell_session_cancel(WuBuOSShellSession *session);
 int  wubu_os_shell_session_close(WuBuOSShellSession *session);
 

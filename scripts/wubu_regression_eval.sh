@@ -4564,6 +4564,29 @@ gate_CV() {
     --timeout "$CFG_GATE_WUBUOS_TIMEOUT"
 }
 
+gate_CW() {
+  gate_wubuos_run CW wubu_os_exec_allow wubu_os_exec_allow_gate.py \
+    wubu.os_exec_allow_gate_result/1 "Gate CW: wubuos executable launch confinement passed" \
+    --timeout "$CFG_GATE_WUBUOS_TIMEOUT" --min-contract-pct 100.0 \
+    --max-outside-accepts 0 --max-symlink-escapes 0 --max-traversal-escapes 0 \
+    --max-not-allowlisted-accepts 0 --max-non-exec-accepts 0 \
+    --max-interpreter-accepts 0 --max-trace-diffs 0 --min-escape-attempts 1 \
+    --min-spawned 1 --min-opened-fds 1
+}
+
+gate_CX() {
+  gate_wubuos_run CX wubu_os_shell wubu_os_shell_gate.py \
+    "wubu.os_shell_gate_result/1" "Gate CX: wubuos shell session confinement passed" \
+    --timeout "$CFG_GATE_WUBUOS_TIMEOUT" --min-contract-cases 13 \
+    --min-escape-attempts 8 --min-exec-denied 1
+}
+
+gate_CY() {
+  gate_wubuos_run CY wubu_os_seccomp wubu_os_seccomp_gate.py \
+    wubu.os_seccomp_gate_result "Gate CY: wubuos seccomp-BPF syscall boundary passed" \
+    --min-contract-cases 20 --denied-max 0 --min-filters 1
+}
+
 # ---- Scheduler ---------------------------------------------------------------
 
 gate_AL() {
@@ -4967,6 +4990,9 @@ PYWU
       CL) gate_pass "Gate CL: wubuos rmdir mediation passed" CL ;;
       CM) gate_pass "Gate CM: wubuos working-directory confinement passed" CM ;;
       CV) gate_pass "Gate CV: wubuos creation-mode umask ceiling passed" CV ;;
+      CW) gate_pass "Gate CW: wubuos executable launch confinement passed" CW ;;
+      CX) gate_pass "Gate CX: wubuos shell session confinement passed" CX ;;
+      CY) gate_pass "Gate CY: wubuos seccomp-BPF syscall boundary passed" CY ;;
     esac
   else
     tail -n 40 "$log" >&2
@@ -5087,11 +5113,11 @@ declare -A GATE_DEPS=(
   [N]="D16" [N0]="" [O]="E" [P]="E F1" [Q]="E" [R]="E F1 F2" [T]="N" [U]=""
   [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O" [V]="O" [W]="E" [X]="E" [Y]="E" [Z]="E" [AA]="E" [AB]="E" [AC]="E" [AD]="E" [AG]="E" [AH]="E"
   [AE]="" [AF]="E" [AI]="E" [AJ]="E" [AM]="E" [AN]="" [AO]="" [AP]="E" [AQ]="E" [AR]="E" [AS]="" [AT]="" [AU]="E"
-  [AV]="" [AW]="" [AX]="" [AY]="" [AZ]="" [BA]="" [BB]="" [BC]="" [BD]="" [BE]="" [BF]="" [BG]="" [BH]="" [BI]="" [BJ]="" [BK]="" [BL]="" [BM]="" [BN]="" [BO]="" [BP]="" [BQ]="" [BR]="" [BS]="" [BT]="" [BU]="" [BV]="" [BW]="" [BX]="" [BY]="" [BZ]="" [CA]="" [CB]="" [CC]="" [CD]="" [CE]="" [CF]="" [CG]="" [CH]="" [CI]="" [CJ]="" [CK]="" [CL]="" [CM]="" [CN]="" [CO]="" [CP]="" [CQ]="" [CR]="" [CS]="" [CT]="" [CU]="" [CV]=""
+  [AV]="" [AW]="" [AX]="" [AY]="" [AZ]="" [BA]="" [BB]="" [BC]="" [BD]="" [BE]="" [BF]="" [BG]="" [BH]="" [BI]="" [BJ]="" [BK]="" [BL]="" [BM]="" [BN]="" [BO]="" [BP]="" [BQ]="" [BR]="" [BS]="" [BT]="" [BU]="" [BV]="" [BW]="" [BX]="" [BY]="" [BZ]="" [CA]="" [CB]="" [CC]="" [CD]="" [CE]="" [CF]="" [CG]="" [CH]="" [CI]="" [CJ]="" [CK]="" [CL]="" [CM]="" [CN]="" [CO]="" [CP]="" [CQ]="" [CR]="" [CS]="" [CT]="" [CU]="" [CV]="" [CW]="" [CX]="" [CY]=""
 )
 
-GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV)
-SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV)
+GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY)
+SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY)
 
 deps_done() {
   local id="$1" dep

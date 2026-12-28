@@ -1421,6 +1421,10 @@ static int shell_exec_command(WuBuOSShellSession *s, const char *cmd,
         (void)setrlimit(RLIMIT_CORE, &rl);
 
         if (chdir(s->cwd_abs) != 0) _exit(126);
+        if (s->seccomp_policy &&
+            wubu_os_seccomp_install(s->seccomp_policy) != WUBU_OS_SECCOMP_OK) {
+            _exit(126);
+        }
         char *const argv[] = { (char *)s->cfg.exec_interpreter,
                                (char *)"-c", (char *)cmd, NULL };
         (void)fcntl(interp_fd, F_SETFD, 0);
@@ -1749,6 +1753,14 @@ int wubu_os_shell_session_attach_exec_allow(WuBuOSShellSession *session,
     return shell_exec_path_rebuild(session);
 }
 
+int wubu_os_shell_session_attach_seccomp(WuBuOSShellSession *session,
+                                         const WuBuOSSeccompPolicy *policy)
+{
+    if (!session || !session->ready) return WUBU_OS_SHELL_ESTATE;
+    session->seccomp_policy = policy;
+    return WUBU_OS_SHELL_OK;
+}
+
 int wubu_os_shell_session_cancel(WuBuOSShellSession *session)
 {
     if (!session) return WUBU_OS_SHELL_EINVAL;
@@ -1774,6 +1786,7 @@ int wubu_os_shell_session_close(WuBuOSShellSession *session)
         session->implicit_exec_ready = false;
     }
     session->exec_allow = NULL;
+    session->seccomp_policy = NULL;
     session->exec_path_ready = false;
     session->ready = false;
     return WUBU_OS_SHELL_OK;

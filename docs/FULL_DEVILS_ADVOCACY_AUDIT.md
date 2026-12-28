@@ -419,7 +419,12 @@ The lane documentation calls this "legacy semantics" (`docs/WUBUOS_EXEC_ALLOW.md
 and the merge-train section admits the CLI has no `--exec-root` /
 `--exec-allow` flags (`:170-179`). That is a real gap if `wubuos` is described
 as fail-closed confinement: the default `wubuos --shell-cmd` path is not
-confined by the allowlist.
+confined by the allowlist.  **Merge-train update:** `wubuos` now accepts
+`--exec-root` / `--exec-allow` / `--exec-interpreter` and `--seccomp*` and
+attaches them to the shell session (Gates `CW`/`CX`/`CY`), so an invoked policy
+is live from the CLI; without those flags the legacy implicit policy still
+applies, and the quoted `trap '...' EXIT` bypass remains open (fix is on
+`phase21_l5`, not in this train).
 
 ### HIGH — General-purpose allowlisted interpreters remain arbitrary execution
 
