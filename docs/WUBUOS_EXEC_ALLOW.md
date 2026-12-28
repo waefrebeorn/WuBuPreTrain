@@ -11,6 +11,16 @@ does **not** re-implement cwd confinement, the umask ceiling, path
 revalidation, namespaces, or the rooted restricted file view
 (`wubu_os_restricted_view`).
 
+The persistent shell session manager (`include/wubu_os_shell.h` +
+`src/wubu_os_shell.c`) now routes every interpreter launch through this
+module.  Phase 20 Lane 23 replaced the raw `execve("/bin/sh")` at the shell
+handler with an authorized-descriptor `fexecve()` launch and added an optional
+attached allow policy that also gates command-position executable paths and
+restricts the child `PATH`.  The `wubuos` CLI still has no
+`--exec-root` / `--exec-allow` flags (see [Merge-train wiring](#merge-train-wiring)),
+so end-to-end CLI confinement remains library-only until the merge train wires
+the flags.
+
 ## Contract
 
 | Request | Outcome |
@@ -91,27 +101,97 @@ so two independent instances fed the same request sequence produce the same
 digest. Allowed and denied decisions are therefore directly consumable as
 wizard-training supervision.
 
+## Shell session confinement (Lane 23)
+
+Before Lane 23, `src/wubu_os_shell.c` called `execve("/bin/sh", ...)` directly
+and never consulted `wubu_os_exec_allow`.  Measured on the pre-fix tree with a
+policy whose allow list was empty (`allow_count=0`):
+
+```
+exec_allow_check(/bin/sh) = -3 (EOUTSIDE, allowed=0)
+wubu_os_shell_session_run("echo shell-still-execs-bin-sh")
+  -> rc=0 denied=0 exit=0 output="shell-still-execs-bin-sh\n"
+```
+
+The shell handler had zero references to `wubu_os_exec_allow` and one raw
+`execve("/bin/sh", ...)` call.  A shell launch therefore bypassed the allow
+list entirely.
+
+Lane 23 closes that path inside the shell and exec-allow modules (the merge
+train is still responsible for the CLI flags):
+
+* `WuBuOSShellConfig` carries the configurable interpreter path
+  (`exec_interpreter`, default `/bin/sh`); nothing is compiled in.
+* `wubu_os_shell_session_open` derives an owned, single-entry implicit
+  `WuBuOSExecAllow` view from the canonical interpreter path.  Every launch
+  authorizes that interpreter with `wubu_os_exec_allow_authorize_fd()` and
+  starts it with `fexecve()` on the authorized descriptor; there is no raw
+  `execve()` call left in `src/wubu_os_shell.c`.
+* `wubu_os_shell_session_attach_exec_allow(session, exec)` accepts a
+  caller-owned `WuBuOSExecAllow` policy.  With a policy attached:
+  * the configured interpreter must be in the policy's allow list
+    (`exec_interpreter` may be an absolute in-view path or a path relative to
+    the policy root);
+  * every command-position path-like word is authorized against the policy
+    before the shell forks and a denial is journaled as `deny_exec_allow`;
+  * the child `PATH` is restricted to a host-owned directory of symlinks
+    named for the allow-listed entries' basenames, so a bare unlisted command
+    is not resolvable (exit 127);
+  * `eval`, `exec`, `command`, `builtin`, `.`, `source` and shell expansion
+    (`$`, backticks, backslash) are refused because a static check cannot see
+    through them.
+* Fail closed: an attached policy whose allow list excludes the interpreter,
+  or an unreachable exec-view directory, denies the action with
+  `WUBU_OS_SHELL_EDENIED`, exit code 126, `stats.exec_denied++`, and a journal
+  record; nothing is forked.
+* Legacy callers that attach no policy keep their existing shell behavior
+  because the implicit policy authorizes exactly the configured interpreter
+  inode and the existing shell policy (path confinement, deny list,
+  capabilities, timeout/cancel/orphan reaping) is unchanged.
+
+Measured after the fix with the same empty-allow policy attached:
+
+```
+exec_allow_check(/bin/sh) = -3 (EOUTSIDE, allowed=0)
+wubu_os_shell_session_run("echo shell-still-execs-bin-sh")
+  -> rc=-1 (EDENIED) denied=1 exit=126 exec_denied=1 output=""
+```
+
+The new contract cases `exec_allow_denies_unlisted_interpreter` and
+`exec_allow_confines_commands` cover: an attached policy without the
+interpreter (denied), an in-view allow-listed interpreter with a working
+`echo`, an allow-listed tool resolved through the restricted `PATH`, an
+allow-listed tool by relative path, an unlisted path word (denied), an
+`eval` attempt (denied), and an unlisted bare name (exit 127).  The shell gate
+now requires `exec_denied >= 1` and the `exec_allow_confined` fixture.
+
 ## Merge-train wiring
 
 No live `wubuos` CLI hook is added in this lane (`src/wubu_os_main.c` and
-`src/wubu_main.c` are intentionally untouched). The merge train can wire the
-module as follows:
+`src/wubu_main.c` are intentionally untouched), so the shell confinement path
+is still library-only from the CLI.  The merge train can wire it as follows:
 
 1. Add `--exec-root DIR` and repeatable `--exec-allow REL` flags to
-   `src/wubu_os_main.c` (and/or the shell path handler in
-   `src/wubu_os_shell.c`), hold a `WuBuOSExecAllow` in the session state, and
-   add each allow entry at session start.
-2. Route every child-exec site through `wubu_os_exec_allow_spawn` (or
+   `src/wubu_os_main.c`.  Create a `WuBuOSExecAllow` from `--exec-root`, add
+   each `--exec-allow` entry, and call
+   `wubu_os_shell_session_attach_exec_allow(&session, &exec)` after
+   `wubu_os_shell_session_open()` (and destroy the policy after
+   `wubu_os_shell_session_close()`).
+2. When an allow policy is attached, set `WuBuOSShellConfig.exec_interpreter`
+   to an in-view, allow-listed shell interpreter (for example a copy or
+   hard link at `bin/sh` under the exec root, configured as `bin/sh`).  The
+   module refuses a symlink interpreter and refuses to launch if the
+   interpreter is not allow-listed.
+3. Route any other child-exec site through `wubu_os_exec_allow_spawn` (or
    `authorize_fd` + `fexecve`) so the check sits at the process boundary
    rather than in one tool; keep the existing cwd, umask, and restricted-view
    handling separate.
-3. Register the module as a gate-only module in
-   `scripts/wubu_wiring_audit.py` (already done by the Lane 19 red-team so the
-   Gate AL wiring audit passes while the module is unwired), then add a
-   `gate_wubuos_run` entry in `scripts/wubu_regression_eval.sh` and the
-   matching gate id to `MANIFEST["regression_gates"]` in
-   `scripts/check_all_headers.sh`.
-4. Fold `eval-wubuos-exec-allow` into `eval-regress`.
+4. `src/wubu_os_exec_allow.c` is now reachable from `src/wubu_os_shell.c` in
+   the production object graph; the `wubu_wiring_audit.py` allowlist entry is
+   kept as a safety net.  Add a `gate_wubuos_run` entry in
+   `scripts/wubu_regression_eval.sh` and the matching gate id to
+   `MANIFEST["regression_gates"]` in `scripts/check_all_headers.sh`.
+5. Fold `eval-wubuos-exec-allow` and `eval-wubuos-shell` into `eval-regress`.
 
 ## Measured results (this worktree)
 
@@ -131,6 +211,34 @@ make -j4 test_wubu_os_exec_allow_san          # ASan+UBSan+LSan pass, 0 leaks
 python3 scripts/wubu_wiring_audit.py --root . --obj-dir obj/fast
                                               # passed=true, 0 unreachable
 ```
+
+### Lane 23 shell confinement (this worktree)
+
+```
+# pre-fix measurement (empty allow list; /bin/sh denied EOUTSIDE by the module)
+wubu_os_exec_allow_check("/bin/sh")        -> -3 (EOUTSIDE)
+wubu_os_shell_session_run("echo ...")      -> rc=0, exit=0, output emitted
+# post-fix measurement (same policy attached to the session)
+wubu_os_shell_session_run("echo ...")      -> rc=-1 (EDENIED), exit=126,
+                                              denied=1, exec_denied=1, output=""
+make -j4 fast                              # pass, -Werror, 0 warnings
+make -j4 test_wubu_os_shell && ./test_wubu_os_shell
+                                           # 15/15 cases, 0 failed,
+                                           # exec_denied=3, exec_allow_confined=true
+make eval-wubuos-shell                     # gate-shell PASS (15/15, exec_denied>=1)
+./scripts/wubu_os_shell_gate.py --self-test
+                                           # 15 planted failures rejected
+make -j4 test_wubu_os_shell_san && ./test_wubu_os_shell_san
+                                           # ASan+UBSan+LSan PASS, 0 leaks
+./scripts/check_all_headers.sh             # 74/74 standalone + combined TU PASS
+make -j4 test_wubu_os_exec_allow && ./test_wubu_os_exec_allow --gate
+                                           # 320 checks passed, 0 failed (28/28)
+./wubuos_fast --shell-cmd 'echo ...'       # legacy implicit-policy path works
+```
+
+Lan 23 also verified that `src/wubu_os_shell.c` has no raw `execve(` call and
+that `wubu_os_exec_allow.c` is now reachable from the production object graph
+(`library_only_modules` no longer lists it).
 
 Gate report (`obj/gate/wubuos_exec_allow_gate.json`):
 
@@ -248,10 +356,31 @@ determinism across two independent views, and real `spawn()` confinement
   `/dev/fd/N`, so the descriptor is inherited by the interpreter (the same
   trade-off documented in `execveat(2)`).
 * No live `wubuos` CLI hook is added here; the merge train must wire
-  `--exec-root` / `--exec-allow` (steps above) before claiming end-to-end
-  child-exec confinement. The module is registered as gate-only in
-  `scripts/wubu_wiring_audit.py` so Gate AL records that gap instead of
-  failing on an unreachable `SRCS` module.
+  `--exec-root` / `--exec-allow` and the shell attach call (steps above)
+  before claiming end-to-end child-exec confinement.  The shell module now
+  routes its own interpreter launch through this module, but the CLI still
+  cannot configure an allow policy.  `src/wubu_os_exec_allow.c` is registered
+  as gate-only in `scripts/wubu_wiring_audit.py` as a safety net and is now
+  reachable from `src/wubu_os_shell.c` in the production object graph.
+* A shell interpreter authorized by the policy is still an interpreter: an
+  allow-listed shell or allow-listed tool can itself issue `execve(2)` to
+  launch programs that are not on the allow list.  Lane 23 narrows the shell
+  path (command-position path words are checked, bare names resolve only
+  through an allow-list-only `PATH` directory, and `eval`/`exec`/`command`/
+  `builtin`/`.`/`source` plus shell expansion are refused when a policy is
+  attached), but a seccomp/LSM/Landlock profile is still required for a hard
+  boundary.  Compound, background, and redirect behavior stays available and
+  executes through the allow-listed interpreter.
+* In legacy mode (no attached policy) the implicit single-entry policy
+  authorizes only the configured interpreter (`exec_interpreter`, default
+  `/bin/sh`), which preserves the existing shell contract but does not confine
+  the commands that interpreter runs beyond the shell's existing path policy
+  and deny list.  Attach a `WuBuOSExecAllow` policy to obtain the stronger
+  confinement.
+* The restricted `PATH` directory is built from allow-list basenames; two
+  allow entries with the same basename are ambiguous and the first entry
+  wins.  It lives under the host-owned session state directory (outside the
+  sandbox) and contains symlinks only to paths the policy resolved.
 * Gate numbers are deterministic synthetic-fixture measurements, not a live
   agent-session measurement. Trace digests include the requested path strings,
   so absolute-path fixtures make the digest PID-dependent across runs;

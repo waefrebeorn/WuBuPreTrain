@@ -81,9 +81,13 @@ expansion capability) also returns `WUBU_OS_SHELL_EDENIED` with deterministic
 
 ## Process lifecycle, orphans and cancellation
 
-* Each command runs under `/bin/sh -c` in its own process group
-  (`setpgid`), with `PR_SET_PDEATHSIG(SIGKILL)` and a sanitised environment
-  (`PATH`, `HOME`/`TMPDIR` inside the sandbox, `LANG=C`; no inherited secrets).
+* Each command runs under the configured interpreter
+  (`WuBuOSShellConfig.exec_interpreter`, default `/bin/sh`) with `-c`, in its
+  own process group (`setpgid`), with `PR_SET_PDEATHSIG(SIGKILL)` and a
+  sanitised environment (`PATH`, `HOME`/`TMPDIR` inside the sandbox, `LANG=C`;
+  no inherited secrets).  The interpreter is authorized through
+  `wubu_os_exec_allow` and started with `fexecve()` on the authorized
+  descriptor.
 * The manager becomes a child subreaper (`PR_SET_CHILD_SUBREAPER`). When the
   direct shell exits — normally, on timeout, or on cancellation — the manager
   sends `SIGKILL` to the whole process group and reaps every reparented
@@ -204,13 +208,22 @@ make test_wubu_os_shell_san && ./test_wubu_os_shell_san
 
 * **Policy-level sandbox, not kernel confinement.** This manager validates
   commands and paths (literal paths, lexical traversal, `realpath` symlink
-  resolution) before spawning `/bin/sh -c`. It does **not** create Linux
-  namespaces, `chroot`, seccomp filters or cgroups, because those require
-  privileges and are outside the pure-C11 `wubuos` substrate. A command that
-  constructs a host path at runtime (e.g. via an interpreter) or writes through
-  a denylisted-adjacent binary is still constrained only by the OS process
+  resolution), authorizes the interpreter through `wubu_os_exec_allow`, and
+  spawns it via `fexecve()`.  It does **not** create Linux namespaces,
+  `chroot`, seccomp filters or cgroups, because those require privileges and
+  are outside the pure-C11 `wubuos` substrate. A command that constructs a
+  host path at runtime (e.g. via an interpreter) or writes through a
+  denylisted-adjacent binary is still constrained only by the OS process
   credentials. For hostile workloads, run `wubuos` inside a container / mount +
   PID namespace in addition to this policy.
+* **Attached exec-allow policy.** `wubu_os_shell_session_attach_exec_allow()`
+  optionally applies a `WuBuOSExecAllow` policy: the interpreter and every
+  command-position path word must be allow-listed, the child `PATH` contains
+  only allow-listed basenames, and `eval`/`exec`/`command`/`builtin`/`.`/
+  `source` plus shell expansion are refused. Without an attached policy the
+  implicit policy authorizes only the configured interpreter inode (legacy
+  behavior). The `wubuos` CLI flags that configure a policy are merge-train
+  work (`docs/WUBUOS_EXEC_ALLOW.md`).
 * **Tokenizer is not a full POSIX shell parser.** It handles quoting and common
   operators (`;`, `&&`, `||`, `|`, `&`, redirections) and rejects `$`,
   backtick and backslash unless `allow_env_expansion` is enabled. Path tokens

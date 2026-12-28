@@ -535,6 +535,18 @@ path.
   library-only; this lane did not edit `src/wubu_os_main.c`. The merge train
   must wire the child-exec site before any end-to-end confinement claim.
 
+  **Lane 23 update:** `src/wubu_os_shell.c` no longer calls raw
+  `execve("/bin/sh")`.  The interpreter is authorized through
+  `wubu_os_exec_allow_authorize_fd()` and launched with `fexecve()` on the
+  authorized descriptor; an optional `wubu_os_shell_session_attach_exec_allow()`
+  policy also gates command-position path words and restricts the child `PATH`
+  to allow-listed basenames.  Measured before/after on the same empty-allow
+  policy: pre-fix `shell_run=0 exit=0` (bypass), post-fix `EDENIED exit=126
+  exec_denied=1`.  The residual is now narrowed to the unwired CLI flags in
+  `src/wubu_os_main.c` (and `src/wubu_cli_wiring.c`'s `execvp`), so
+  end-to-end `wubuos` CLI confinement remains `CONFIRMED_WEAKNESS` until the
+  merge train wires `--exec-root` / `--exec-allow` and the shell attach call.
+
 ### Re-run in this worktree
 
 - `make -j4 test_wubu_os_exec_allow && ./test_wubu_os_exec_allow --gate` →

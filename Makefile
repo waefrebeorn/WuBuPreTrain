@@ -590,12 +590,14 @@ eval-wubuos-step-perm: test_wubu_os_step_perm
 	  --json-out $(WUBU_GATE_DIR)/wubuos_step_perm_gate.json
 
 # Gate shell-session: persistent sandboxed shell manager (catalog P0 WUBU-0801..0803).
-WUBU_OS_SHELL_MIN_CONTRACT_CASES ?= 13
+WUBU_OS_SHELL_MIN_CONTRACT_CASES ?= 15
 WUBU_OS_SHELL_MIN_ESCAPE_ATTEMPTS ?= 8
+WUBU_OS_SHELL_MIN_EXEC_DENIED ?= 1
 eval-wubuos-shell: test_wubu_os_shell
 	python3 scripts/wubu_os_shell_gate.py --binary ./test_wubu_os_shell \
 	  --min-contract-cases $(WUBU_OS_SHELL_MIN_CONTRACT_CASES) \
 	  --min-escape-attempts $(WUBU_OS_SHELL_MIN_ESCAPE_ATTEMPTS) \
+	  --min-exec-denied $(WUBU_OS_SHELL_MIN_EXEC_DENIED) \
 	  --json-out $(WUBU_GATE_DIR)/wubuos_shell_gate.json
 # Agent-native filesystem journal: staging, snapshot/undo, crash-atomic commit,
 # fail-closed permission gate, and secret redaction (live wubuos CLI path).

@@ -11,6 +11,12 @@
  *
  * Every resource limit, capability flag and deny-list entry is carried by
  * WuBuOSShellConfig; nothing is compiled into the module.
+ *
+ * The interpreter launch itself is never a raw execve(): the configured
+ * interpreter is authorized through wubu_os_exec_allow and executed with
+ * fexecve() on the authorized descriptor.  A caller can attach a
+ * WuBuOSExecAllow policy to additionally confine command-position exec paths
+ * and restrict the child PATH to allow-listed basenames.
  */
 #ifndef WUBU_OS_SHELL_H
 #define WUBU_OS_SHELL_H
@@ -19,6 +25,8 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+
+#include "wubu_os_exec_allow.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -67,6 +75,10 @@ typedef struct {
     bool     telemetry_enabled;      /* NDJSON action + resource telemetry  */
     char     deny_commands[WUBU_OS_SHELL_DENY_MAX][WUBU_OS_SHELL_DENY_LEN];
     uint32_t deny_command_count;
+    /* Interpreter launched for each action.  Absolute paths work on their
+     * own; a path relative to an attached exec-allow view is resolved
+     * against that view. */
+    char     exec_interpreter[WUBU_OS_SHELL_PATH_MAX];
 } WuBuOSShellConfig;
 
 typedef struct {
@@ -93,6 +105,7 @@ typedef struct {
     uint64_t commands;
     uint64_t allowed;
     uint64_t denied;
+    uint64_t exec_denied;
     uint64_t sandbox_escapes;
     uint64_t timeouts;
     uint64_t cancellations;
@@ -142,6 +155,15 @@ typedef struct {
     bool     recovered;
     _Atomic int cancel_requested;
     bool     ready;
+    /* Optional caller-owned exec-allow policy.  When attached, the shell
+     * interpreter and every path-like command word must be authorized by it,
+     * and the child PATH is restricted to allow-listed basenames. */
+    WuBuOSExecAllow *exec_allow;
+    WuBuOSExecAllow  implicit_exec;
+    char     implicit_interpreter[WUBU_OS_SHELL_PATH_MAX];
+    bool     implicit_exec_ready;
+    char     exec_path_dir[WUBU_OS_SHELL_PATH_MAX];
+    bool     exec_path_ready;
     WuBuOSShellStats stats;
 } WuBuOSShellSession;
 
@@ -150,6 +172,11 @@ int  wubu_os_shell_validate_config(const WuBuOSShellConfig *cfg);
 
 int  wubu_os_shell_session_open(WuBuOSShellSession *session,
                                 const WuBuOSShellConfig *cfg);
+/* Attach (or clear with NULL) a caller-owned executable allow policy.
+ * When attached, shell interpreter launches are authorized through the
+ * module and command-position path words must be allow-listed. */
+int  wubu_os_shell_session_attach_exec_allow(WuBuOSShellSession *session,
+                                             WuBuOSExecAllow *exec_allow);
 int  wubu_os_shell_session_cancel(WuBuOSShellSession *session);
 int  wubu_os_shell_session_close(WuBuOSShellSession *session);
 
