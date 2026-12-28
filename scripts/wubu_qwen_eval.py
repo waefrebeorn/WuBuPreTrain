@@ -176,6 +176,8 @@ TASK_SPECS = {
     "gpqa_diamond": {"setting": "5-shot CoT", "kind": "mc", "ref": "gpqa_diamond"},
     "gsm8k": {"setting": "4-shot CoT", "kind": "cot", "ref": "gsm8k"},
     "math": {"setting": "4-shot CoT", "kind": "cot", "ref": "math"},
+    "aime24": {"setting": "30-problem AIME 2024, exact integer", "kind": "cot", "ref": "aime24"},
+    "aime25": {"setting": "30-problem AIME 2025, exact integer", "kind": "cot", "ref": "aime25"},
     "mmmlu": {"setting": "5-shot", "kind": "mc", "ref": "mmmlu"},
     "multi_if": {"setting": "multilingual constraints", "kind": "ifeval", "ref": "multi_if"},
     "polymath": {"setting": "4-shot CoT", "kind": "cot", "ref": "polymath"},
@@ -212,6 +214,8 @@ DEFAULT_TASKS = (
     "gpqa_diamond",
     "gsm8k",
     "math",
+    "aime24",
+    "aime25",
     "mmmlu",
     "multi_if",
     "polymath",
@@ -231,7 +235,10 @@ DEFAULT_TASKS = (
 FAST_TASKS = (
     "mmlu",
     "mmlu_pro",
+    "gpqa_diamond",
     "gsm8k",
+    "aime24",
+    "aime25",
     "arc_challenge",
     "humaneval",
     "ifeval",
@@ -275,17 +282,59 @@ def normalize_text(text):
     return re.sub(r"\s+", " ", str(text).lower()).strip()
 
 
-def wilson_ci95(correct, n):
-    """Half-width (percentage points) of the Wilson 95% confidence interval."""
+def wilson_ci95_bounds(correct, n):
+    """Exact Wilson 95% interval in percentage points for a binomial count."""
     if n <= 0:
-        return 0.0
+        return {"lower": 0.0, "upper": 0.0, "half_width": 0.0,
+                "method": "wilson_score"}
     p = max(0.0, min(1.0, float(correct) / float(n)))
     denom = 1.0 + (Z95 * Z95) / n
     centre = (p + (Z95 * Z95) / (2.0 * n)) / denom
     spread = (Z95 * math.sqrt((p * (1.0 - p) + (Z95 * Z95) / (4.0 * n)) / n)) / denom
-    centre = max(0.0, min(1.0, centre))
-    half = min(spread, centre, 1.0 - centre)
-    return 100.0 * half
+    lower = 100.0 * max(0.0, centre - spread)
+    upper = 100.0 * min(1.0, centre + spread)
+    return {
+        "lower": lower,
+        "upper": upper,
+        "half_width": 100.0 * spread,
+        "method": "wilson_score",
+    }
+
+
+def wilson_ci95(correct, n):
+    """Half-width (percentage points) of the Wilson 95% confidence interval."""
+    return wilson_ci95_bounds(correct, n)["half_width"]
+
+
+def planted_failure_check(correct, n, random_baseline_pct, constant_baseline_pct,
+                          alpha=0.05):
+    """Fail closed when a candidate is statistically indistinguishable from a
+    random or constant-answer baseline.
+
+    A candidate passes only when the lower edge of its Wilson interval is
+    strictly above both baseline percentages. Equality or overlap is rejected,
+    which prevents a planted random/constant policy from passing by accident.
+    """
+    bounds = wilson_ci95_bounds(correct, n)
+    random_pct = float(random_baseline_pct)
+    constant_pct = float(constant_baseline_pct)
+    ceiling = max(random_pct, constant_pct)
+    return {
+        "schema": "wubu.planted_failure/1",
+        "candidate_correct": int(correct),
+        "candidate_n": int(n),
+        "candidate_score_pct": round(100.0 * float(correct) / max(1, int(n)), 4),
+        "candidate_ci95_lower_pct": round(bounds["lower"], 4),
+        "candidate_ci95_upper_pct": round(bounds["upper"], 4),
+        "random_baseline_pct": round(random_pct, 4),
+        "constant_baseline_pct": round(constant_pct, 4),
+        "alpha": float(alpha),
+        "gate_passed": bool(bounds["lower"] > ceiling),
+        "rejected_as_planted": bool(bounds["lower"] <= ceiling),
+        "reason": ("candidate Wilson lower bound clears both controls"
+                   if bounds["lower"] > ceiling else
+                   "candidate cannot be distinguished from random/constant baseline"),
+    }
 
 
 def atomic_write_json(path, payload):
@@ -682,6 +731,52 @@ def validate_benchmark_row(task, row, config, path=None):
                 raise AuditError("WUBU_E_METRIC_NONFINITE",
                                  path + ".ci95_half_width",
                                  "ci95 half-width outside [0, 50]: %r" % (ci,))
+            for field in ("ci95_lower_pct", "ci95_upper_pct"):
+                if field not in row:
+                    raise AuditError("WUBU_E_SCHEMA_MISSING_KEY",
+                                     path + "." + field,
+                                     "missing exact Wilson bound")
+                bound = row.get(field)
+                if not _finite_number(bound) or not 0.0 <= float(bound) <= 100.0:
+                    raise AuditError("WUBU_E_METRIC_NONFINITE",
+                                     path + "." + field,
+                                     "Wilson bound outside [0, 100]: %r" % (bound,))
+            correct = row.get("correct")
+            if not _is_int(correct) or correct < 0 or correct > n:
+                raise AuditError("WUBU_E_METRIC_NONFINITE", path + ".correct",
+                                 "correct must be an integer in [0, n], got %r"
+                                 % (correct,))
+            expected_bounds = wilson_ci95_bounds(correct, n)
+            tolerance = max(config.qwen_eval_oracle_tolerance, 1e-4)
+            for field, key in (("ci95_lower_pct", "lower"),
+                               ("ci95_upper_pct", "upper")):
+                if abs(float(row[field]) - expected_bounds[key]) > tolerance:
+                    raise AuditError("WUBU_E_HASH_MISMATCH",
+                                     path + "." + field,
+                                     "recorded %r != exact Wilson %r"
+                                     % (row[field], expected_bounds[key]))
+            planted = row.get("planted_failure")
+            if not isinstance(planted, dict):
+                raise AuditError("WUBU_E_SCHEMA_MISSING_KEY",
+                                 path + ".planted_failure",
+                                 "missing planted-failure control")
+            if not isinstance(planted.get("gate_passed"), bool):
+                raise AuditError("WUBU_E_SCHEMA_MISSING_KEY",
+                                 path + ".planted_failure.gate_passed",
+                                 "planted-failure gate must report a boolean")
+            random_pct = planted.get("random_baseline_pct")
+            constant_pct = planted.get("constant_baseline_pct")
+            if not _finite_number(random_pct) or not _finite_number(constant_pct):
+                raise AuditError("WUBU_E_METRIC_NONFINITE",
+                                 path + ".planted_failure",
+                                 "planted baselines must be finite")
+            expected_planted = planted_failure_check(
+                correct, n, random_pct, constant_pct, planted.get("alpha", 0.05)
+            )
+            if planted["gate_passed"] != expected_planted["gate_passed"]:
+                raise AuditError("WUBU_E_HASH_MISMATCH",
+                                 path + ".planted_failure.gate_passed",
+                                 "reported planted-failure verdict disagrees with controls")
             gap = row.get("gap_pp")
             reference = row.get("reference")
             if gap is not None:
@@ -943,6 +1038,17 @@ def oracle_check_report(report, config):
                                  "benchmarks.%s.ci95_half_width" % task,
                                  "oracle CI drift %.6g > %.6g"
                                  % (error, tolerance))
+            for field in ("ci95_lower_pct", "ci95_upper_pct"):
+                if field in row and _finite_number(row[field]):
+                    expected = wilson_ci95_bounds(row["correct"], row["n"])
+                    key = "lower" if field.endswith("_lower_pct") else "upper"
+                    error = _relative_error(row[field], expected[key])
+                    max_relative_error = max(max_relative_error, error)
+                    numeric_checks += 1
+                    if error > max(tolerance, 1e-6):
+                        raise AuditError("WUBU_E_HASH_MISMATCH",
+                                         "benchmarks.%s.%s" % (task, field),
+                                         "oracle Wilson bound drift %.6g" % error)
 
     report_contamination = report.get("contamination", {})
     for key, total in contamination_totals.items():
@@ -1015,9 +1121,16 @@ def compact_record(task, row):
         "benchmark": task,
         "score": round(float(score), 4) if _finite_number(score) else None,
         "ci95": round(float(ci), 4) if _finite_number(ci) else None,
+        "ci95_lower_pct": (round(float(row["ci95_lower_pct"]), 4)
+                           if _finite_number(row.get("ci95_lower_pct")) else None),
+        "ci95_upper_pct": (round(float(row["ci95_upper_pct"]), 4)
+                           if _finite_number(row.get("ci95_upper_pct")) else None),
         "ref_qwen3": reference.get("Qwen3-0.6B-Base"),
         "gap_pp": gap.get("Qwen3-0.6B-Base"),
         "n": row.get("n") if _is_int(row.get("n")) else 0,
+        "planted_gate_passed": bool(
+            (row.get("planted_failure") or {}).get("gate_passed", False)
+        ),
         "source": source,
         "json_path": "benchmarks." + str(task),
     }
@@ -1033,9 +1146,10 @@ def serialize_compact_rows(records):
 
 def render_compact_records(report, artifact_path, artifact_sha):
     records = []
+    artifact_abs = os.path.abspath(str(artifact_path))
     for task in sorted(report.get("benchmarks", {})):
         record = compact_record(task, report["benchmarks"][task])
-        record["artifact"] = str(artifact_path)
+        record["artifact"] = artifact_abs
         record["artifact_sha256"] = artifact_sha
         records.append(record)
     records.sort(key=lambda record: (record["table"], record["benchmark"]))
@@ -1136,7 +1250,7 @@ def emit_render_outputs(report, report_bytes, out_path, config):
         cache_store(config.qwen_eval_cache_dir, key, records,
                     hashlib.sha256(serialize_compact_rows(records)).hexdigest())
     for record in records:
-        record["artifact"] = str(out_path)
+        record["artifact"] = os.path.abspath(str(out_path))
         record["artifact_sha256"] = artifact_sha
     jsonl_bytes = serialize_compact_rows(records)
     digest = hashlib.sha256(jsonl_bytes).hexdigest()
@@ -1190,6 +1304,9 @@ def build_manifest(report, report_path, report_sha, compact_path, compact_sha,
     binary_sha = sha256_file(args.bin) if os.path.exists(args.bin) else ""
     checkpoint_sha = (sha256_file(args.checkpoint)
                       if args.checkpoint and os.path.exists(args.checkpoint) else "")
+    model = report.get("model", {}) if isinstance(report.get("model"), dict) else {}
+    report_abs = os.path.abspath(str(report_path))
+    compact_abs = os.path.abspath(str(compact_path))
     manifest = {
         "schema": MANIFEST_SCHEMA,
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -1197,12 +1314,21 @@ def build_manifest(report, report_path, report_sha, compact_path, compact_sha,
         "source_tree_sha256": _git_field(["rev-parse", "HEAD^{tree}"]),
         "binary_sha256": binary_sha,
         "checkpoint_sha256": checkpoint_sha,
+        "checkpoint_manifest": {
+            "schema": "wubu.checkpoint.seal/1",
+            "path": str(args.checkpoint or ""),
+            "sha256": checkpoint_sha,
+            "sha256_before": model.get("checkpoint_sha256_before", checkpoint_sha),
+            "sha256_after": model.get("checkpoint_sha256_after", checkpoint_sha),
+            "unchanged": bool(model.get("checkpoint_unchanged", True)),
+            "sealed_copy": False,
+        },
         "seeds": seeds,
         "config_fingerprint": config.fingerprint(),
         "config": config.as_dict(),
-        "artifact_map": {"report": str(report_path), "compact": str(compact_path)},
-        "artifact_sha256": {str(report_path): report_sha,
-                            str(compact_path): compact_sha},
+        "artifact_map": {"report": report_abs, "compact": compact_abs},
+        "artifact_sha256": {report_abs: report_sha,
+                            compact_abs: compact_sha},
         "output_digest": digest,
         "gate_results": {"build": "not_run", "test": "not_run",
                          "san": "not_run", "regression": "not_run"},
@@ -1360,7 +1486,14 @@ def synthetic_report(tasks=None, source="offline", n=8):
     for index, task in enumerate(tasks):
         correct = (index * 3) % (n + 1)
         score = round(100.0 * correct / n, 4)
+        bounds = wilson_ci95_bounds(correct, n)
         block = reference_block(task)
+        if TASK_SPECS[task]["kind"] == "mc":
+            random_baseline = 25.0
+            constant_baseline = 25.0
+        else:
+            random_baseline = 0.0
+            constant_baseline = 0.0
         row = {
             "n": n,
             "source": source,
@@ -1369,7 +1502,13 @@ def synthetic_report(tasks=None, source="offline", n=8):
             "kind": TASK_SPECS[task]["kind"],
             "correct": correct,
             "accuracy": score,
-            "ci95_half_width": round(wilson_ci95(correct, n), 4),
+            "ci95_half_width": round(bounds["half_width"], 4),
+            "ci95_lower_pct": round(bounds["lower"], 4),
+            "ci95_upper_pct": round(bounds["upper"], 4),
+            "ci95_method": bounds["method"],
+            "planted_failure": planted_failure_check(
+                correct, n, random_baseline, constant_baseline
+            ),
             "reference": block,
             "gap_pp": {key: gap_vs_reference(score, block[key])
                        for key in REFERENCE_KEYS},
@@ -2192,7 +2331,8 @@ def _offline_arc_challenge_items(n, seed=144):
                   "What is the speed in meters per second?" % (distance, time_s))
         gold = round(speed, 2)
         choices = [gold, round(gold * 2.0, 2), round(gold / 2.0, 2), round(gold + 1.0, 2)]
-        items.append(_mc(prompt, choices, 0))
+        rng.shuffle(choices)
+        items.append(_mc(prompt, choices, choices.index(gold)))
     return items
 
 
@@ -2248,7 +2388,8 @@ def _offline_bbh_items(n, seed=166):
                 dedup.append(choice)
         while len(dedup) < 4:
             dedup.append(max(dedup) + 1)
-        items.append(_mc(prompt, dedup, 0))
+        rng.shuffle(dedup)
+        items.append(_mc(prompt, dedup, dedup.index(value)))
     return items
 
 
@@ -2337,6 +2478,26 @@ def _offline_math_items(n, seed=188):
     return items
 
 
+def _offline_aime_items(n, seed):
+    """Deterministic integer-answer math item generator.
+
+    These are explicitly offline smoke items and never presented as official
+    AIME problems. Official AIME runs come from the configured HF rows source.
+    """
+    rng = random.Random(seed)
+    items = []
+    for index in range(n):
+        base = rng.randint(2, 20)
+        multiplier = rng.randint(2, 15)
+        offset = rng.randint(0, 999)
+        answer = (base * multiplier + offset) % 1000
+        prompt = ("Compute the remainder when %d*(%d) + %d is divided by 1000. "
+                  "Show your reasoning and end with '#### <answer>'."
+                  % (base, multiplier, offset))
+        items.append({"kind": "cot", "prompt": prompt, "gold": str(answer)})
+    return items
+
+
 def _offline_supergpqa_items(n, seed=199):
     rng = random.Random(seed)
     items = []
@@ -2353,7 +2514,8 @@ def _offline_supergpqa_items(n, seed=199):
                 dedup.append(choice)
         while len(dedup) < 4:
             dedup.append(max(dedup) + 1)
-        items.append(_mc(prompt, dedup, 0))
+        rng.shuffle(dedup)
+        items.append(_mc(prompt, dedup, dedup.index(force)))
     return items
 
 
@@ -2373,7 +2535,8 @@ def _offline_gpqa_items(n, seed=211):
                 dedup.append(choice)
         while len(dedup) < 4:
             dedup.append(max(dedup) + 1)
-        items.append(_mc(prompt, dedup, 0))
+        rng.shuffle(dedup)
+        items.append(_mc(prompt, dedup, dedup.index(moles)))
     return items
 
 
@@ -3387,6 +3550,8 @@ LIVE_SOURCES = {
     "gpqa_diamond": ("Idavidrein/gpqa", "gpqa_diamond", "train"),
     "gsm8k": ("openai/gsm8k", "main", "test"),
     "math": ("HuggingFaceH4/MATH-500", "default", "test"),
+    "aime24": ("Maxwell-Jia/AIME_2024", "default", "train"),
+    "aime25": ("math-ai/aime25", "default", "test"),
     "humaneval": ("openai/openai_humaneval", "default", "test"),
     "multipl_e": (
         "nuprl/MultiPL-E",
@@ -3483,14 +3648,19 @@ def _convert_live_row(task, row):
         rng = random.Random(hashlib.sha256(question.encode("utf-8")).hexdigest())
         rng.shuffle(choices)
         return _mc(question, choices, choices.index(correct))
-    if task in ("gsm8k", "math"):
-        question = row.get("question") or row.get("problem") or ""
-        solution = row.get("answer") or row.get("solution") or ""
-        match = re.search(r"####\s*([-+]?\d+(?:\.\d+)?)", solution)
+    if task in ("gsm8k", "math", "aime24", "aime25"):
+        question = (row.get("question") or row.get("problem")
+                    or row.get("Problem") or "")
+        solution = (row.get("answer") or row.get("solution")
+                    or row.get("Answer") or "")
+        match = re.search(r"####\s*([-+]?\d+(?:\.\d+)?)", str(solution))
         if match:
             gold = match.group(1)
+        elif task in ("aime24", "aime25") and re.search(r"[-+]?\d+(?:\.\d+)?",
+                                                         str(solution)):
+            gold = re.search(r"[-+]?\d+(?:\.\d+)?", str(solution)).group(0)
         else:
-            gold = extract_final_number(solution)
+            gold = extract_final_number(str(solution))
             gold = str(gold) if gold is not None else None
         if gold is None:
             return None
@@ -3684,6 +3854,10 @@ def load_offline_items(task, n, args):
         return _offline_gsm8k_items(n, seed=seed)
     if task == "math":
         return _offline_math_items(n, seed=seed)
+    if task == "aime24":
+        return _offline_aime_items(n, seed=seed)
+    if task == "aime25":
+        return _offline_aime_items(n, seed=seed + 1)
     if task == "mmmlu":
         return _offline_mmmlu_items(n, seed=seed)
     if task == "multi_if":
@@ -3911,6 +4085,16 @@ def self_test(config=None):
     _assert(abs(wilson_ci95(100, 200) - 6.86) < 0.05, "wilson CI95 for 100/200 expected ~6.86")
     _assert(wilson_ci95(200, 200) < 1.0, "wilson CI95 for 200/200 must stay below 1pp")
     _assert(wilson_ci95(0, 0) == 0.0, "wilson CI95 for empty sample must be zero")
+    bounds = wilson_ci95_bounds(50, 200)
+    _assert(bounds["lower"] < 25.0 < bounds["upper"] and
+            abs((bounds["upper"] - bounds["lower"]) / 2.0 - half) < 1e-9,
+            "exact Wilson bounds must reproduce the closed-form half-width")
+    planted = planted_failure_check(25, 100, 25.0, 25.0)
+    _assert(not planted["gate_passed"] and planted["rejected_as_planted"],
+            "planted random/constant baseline must be rejected")
+    strong = planted_failure_check(75, 100, 25.0, 25.0)
+    _assert(strong["gate_passed"] and not strong["rejected_as_planted"],
+            "strong candidate above both baselines must pass")
     report["wilson"] = "PASS"
 
     # Contamination: exact + 13-gram + MinHash LSH.
@@ -4008,8 +4192,9 @@ def self_test(config=None):
     # Offline generator volume: default n >= 200.
     for task in ("mmlu", "mmlu_pro", "mmlu_redux", "arc_challenge", "hellaswag",
                  "bbh", "supergpqa", "gpqa_diamond", "gsm8k", "math",
-                 "mmmlu", "multi_if", "polymath", "humaneval", "multipl_e",
-                 "mbpp", "crux_o", "mgsm", "include", "ifeval", "bfcl_v3"):
+                 "aime24", "aime25", "mmmlu", "multi_if", "polymath", "humaneval",
+                 "multipl_e", "mbpp", "crux_o", "mgsm", "include", "ifeval",
+                 "bfcl_v3"):
         generated = load_offline_items(task, 200, argparse.Namespace(ruler_context_bytes=2048))
         _assert(len(generated) == 200, "%s offline generator returned %d != 200"
                 % (task, len(generated)))
@@ -4065,6 +4250,9 @@ def self_test(config=None):
     _assert(_convert_live_row("mgsm", {
         "question": "Q?", "answer_number": 42, "answer": "#### 42",
     })["gold"] == "42", "MGSM live row conversion failed")
+    _assert(_convert_live_row("aime24", {
+        "Problem": "Compute 6*7.", "Answer": "42",
+    })["gold"] == "42", "AIME live row conversion failed")
     include_row = _convert_live_row("include", {
         "question": "Q?", "option_a": "A", "option_b": "B",
         "option_c": "C", "option_d": "D", "answer": 2,
@@ -4453,6 +4641,25 @@ def evaluate_task(task, args, n_samples, auditor):
         result["ci95_half_width"] = round(wilson_ci95(scored["correct"], scored["n"]), 4)
         result["context_bytes"] = args.ruler_context_bytes
         result["needles"] = args.ruler_needles
+    if _is_int(result.get("correct")):
+        bounds = wilson_ci95_bounds(result["correct"], len(items))
+        result["ci95_lower_pct"] = round(bounds["lower"], 4)
+        result["ci95_upper_pct"] = round(bounds["upper"], 4)
+        result["ci95_half_width"] = round(bounds["half_width"], 4)
+        result["ci95_method"] = bounds["method"]
+        if kind in ("mc", "ruler"):
+            random_baseline = 100.0 * sum(
+                1.0 / max(1, len(item.get("choices", []))) for item in items
+            ) / max(1, len(items))
+            constant_baseline = 100.0 * sum(
+                1 for item in items if item.get("gold") == 0
+            ) / max(1, len(items))
+        else:
+            random_baseline = 0.0
+            constant_baseline = 0.0
+        result["planted_failure"] = planted_failure_check(
+            result["correct"], len(items), random_baseline, constant_baseline
+        )
     if spec["ref"] is not None:
         block = reference_block(task)
         result["reference"] = block
@@ -4477,6 +4684,7 @@ def run_evaluation(args):
         raise EvalError("checkpoint not found: %s" % args.checkpoint)
     if not (os.path.exists(args.bin) or args.bin == "wubu_fast"):
         raise EvalError("model binary not found: %s" % args.bin)
+    checkpoint_sha_before = sha256_file(args.checkpoint)
 
     tasks = list(FAST_TASKS) if args.fast else list(DEFAULT_TASKS)
     if args.tasks:
@@ -4507,6 +4715,7 @@ def run_evaluation(args):
         "model": {
             "checkpoint": args.checkpoint,
             "binary": args.bin,
+            "checkpoint_sha256_before": checkpoint_sha_before,
             "omni_checkpoint": args.omni_checkpoint,
         },
         "reference": {
@@ -4600,6 +4809,12 @@ def run_evaluation(args):
             % len(provenance["offline"]["tasks"]),
         )
     report["provenance"] = provenance
+    checkpoint_sha_after = sha256_file(args.checkpoint)
+    if checkpoint_sha_after != checkpoint_sha_before:
+        raise AuditError("WUBU_E_HASH_MISMATCH", args.checkpoint,
+                         "checkpoint changed during evaluation")
+    report["model"]["checkpoint_sha256_after"] = checkpoint_sha_after
+    report["model"]["checkpoint_unchanged"] = True
     report["config"] = {"fingerprint": config.fingerprint(),
                         "values": config.as_dict()}
     validate_report(report, config, args.out)
