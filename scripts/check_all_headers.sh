@@ -105,6 +105,7 @@ MANIFEST = {
         "wubu_os_agent.h",
         "wubu_os_cap_delegate.h",
         "wubu_os_config_integrity.h",
+        "wubu_os_driver_desc.h",
         "wubu_os_effect_outbox.h",
         "wubu_os_effect_txn.h",
         "wubu_os_egress.h",
