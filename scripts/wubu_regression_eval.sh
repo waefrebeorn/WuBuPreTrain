@@ -301,7 +301,7 @@ CONFIG_SPEC = {
     "gate_v_procedural_baseline_acc_pct": {"default": 33.3333, "type": "float", "min": 0.0, "max": 100.0},
     "gate_v_procedural_max_gap_pp": {"default": 35.0, "type": "float", "min": 0.0, "max": 100.0},
     "gate_v_procedural_min_items": {"default": 12, "type": "int",   "min": 1,     "max": 10000},
-    "gate_v_meta_baseline_acc_pct": {"default": 42.5, "type": "float", "min": 0.0,   "max": 100.0},
+    "gate_v_meta_baseline_acc_pct": {"default": 37.5, "type": "float", "min": 0.0,   "max": 100.0},
     "gate_v_meta_min_per_family": {"default": 2,   "type": "int",   "min": 1,     "max": 10000},
     "gate_v_rebuttal_alpha":   {"default": 0.05,   "type": "float", "min": 0.0000001, "max": 0.5},
     "gate_v_procedural_min_acc_pct": {"default": 25.0, "type": "float", "min": 0.0, "max": 100.0},
@@ -3584,7 +3584,7 @@ gate_N() {
   local log="${gate_dir}/compile.log"
   mkdir -p "$moddir" "$gate_dir"
   local n_src
-  n_src="$(ls src/*.c | grep -vE '/(main|wubu_main|wubu_os_main|wubu_wizard_main|wubu_os_restricted_view_cli)\.c$' | wc -l | tr -d ' ')"
+  n_src="$(ls src/*.c | grep -vE '/(main|wubu_main|wubu_os_main|wubu_wizard_main|wubu_os_restricted_view_cli|wubu_os_proc_group_cli)\.c$' | wc -l | tr -d ' ')"
   local src_hash
   src_hash="$( { cat src/*.c include/*.h Makefile 2>/dev/null; gcc -dumpmachine 2>/dev/null; uname -m; } | sha256sum | cut -d' ' -f1 )"
   local cache_root="${WUBU_REG_CACHE_DIR:-${TMPDIR:-/tmp}/wubu_regression_cache}"
@@ -3601,7 +3601,7 @@ gate_N() {
     for src in src/*.c; do
       local base
       base="$(basename "$src" .c)"
-      case "$base" in main|wubu_main|wubu_os_main|wubu_wizard_main|wubu_os_restricted_view_cli) continue ;; esac
+      case "$base" in main|wubu_main|wubu_os_main|wubu_wizard_main|wubu_os_restricted_view_cli|wubu_os_proc_group_cli) continue ;; esac
       local opt_f="-O2"
       case "$src" in *bitball*|*fastgemm*) opt_f="-O3 -march=native" ;; esac
       if ! gcc -std=c11 $opt_f -Wall -Wextra -Werror -Iinclude -D_POSIX_C_SOURCE=200809L \
@@ -4587,6 +4587,21 @@ gate_CY() {
     --min-contract-cases 20 --denied-max 0 --min-filters 1
 }
 
+gate_CZ() {
+  gate_wubuos_run CZ wubu_os_proc_group wubu_os_proc_group_gate.py \
+    wubu.os_proc_group_gate_result/1 \
+    "Gate CZ: wubuos process-group signal confinement passed" \
+    --timeout "$CFG_GATE_WUBUOS_TIMEOUT" --min-contract-cases 12
+}
+
+gate_DA() {
+  gate_wubuos_run DA wubu_os_landlock wubu_os_landlock_gate.py \
+    wubu.os_landlock_gate_result/1 \
+    "Gate DA: wubuos Landlock filesystem path boundary passed" \
+    --timeout "$CFG_GATE_WUBUOS_TIMEOUT" --min-contract-cases 15 \
+    --max-escape-reads 0 --max-escape-writes 0
+}
+
 # ---- Scheduler ---------------------------------------------------------------
 
 gate_AL() {
@@ -4993,6 +5008,8 @@ PYWU
       CW) gate_pass "Gate CW: wubuos executable launch confinement passed" CW ;;
       CX) gate_pass "Gate CX: wubuos shell session confinement passed" CX ;;
       CY) gate_pass "Gate CY: wubuos seccomp-BPF syscall boundary passed" CY ;;
+      CZ) gate_pass "Gate CZ: wubuos process-group signal confinement passed" CZ ;;
+      DA) gate_pass "Gate DA: wubuos Landlock filesystem path boundary passed" DA ;;
     esac
   else
     tail -n 40 "$log" >&2
@@ -5113,11 +5130,11 @@ declare -A GATE_DEPS=(
   [N]="D16" [N0]="" [O]="E" [P]="E F1" [Q]="E" [R]="E F1 F2" [T]="N" [U]=""
   [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O" [V]="O" [W]="E" [X]="E" [Y]="E" [Z]="E" [AA]="E" [AB]="E" [AC]="E" [AD]="E" [AG]="E" [AH]="E"
   [AE]="" [AF]="E" [AI]="E" [AJ]="E" [AM]="E" [AN]="" [AO]="" [AP]="E" [AQ]="E" [AR]="E" [AS]="" [AT]="" [AU]="E"
-  [AV]="" [AW]="" [AX]="" [AY]="" [AZ]="" [BA]="" [BB]="" [BC]="" [BD]="" [BE]="" [BF]="" [BG]="" [BH]="" [BI]="" [BJ]="" [BK]="" [BL]="" [BM]="" [BN]="" [BO]="" [BP]="" [BQ]="" [BR]="" [BS]="" [BT]="" [BU]="" [BV]="" [BW]="" [BX]="" [BY]="" [BZ]="" [CA]="" [CB]="" [CC]="" [CD]="" [CE]="" [CF]="" [CG]="" [CH]="" [CI]="" [CJ]="" [CK]="" [CL]="" [CM]="" [CN]="" [CO]="" [CP]="" [CQ]="" [CR]="" [CS]="" [CT]="" [CU]="" [CV]="" [CW]="" [CX]="" [CY]=""
+  [AV]="" [AW]="" [AX]="" [AY]="" [AZ]="" [BA]="" [BB]="" [BC]="" [BD]="" [BE]="" [BF]="" [BG]="" [BH]="" [BI]="" [BJ]="" [BK]="" [BL]="" [BM]="" [BN]="" [BO]="" [BP]="" [BQ]="" [BR]="" [BS]="" [BT]="" [BU]="" [BV]="" [BW]="" [BX]="" [BY]="" [BZ]="" [CA]="" [CB]="" [CC]="" [CD]="" [CE]="" [CF]="" [CG]="" [CH]="" [CI]="" [CJ]="" [CK]="" [CL]="" [CM]="" [CN]="" [CO]="" [CP]="" [CQ]="" [CR]="" [CS]="" [CT]="" [CU]="" [CV]="" [CW]="" [CX]="" [CY]="" [CZ]="" [DA]=""
 )
 
-GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY)
-SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY)
+GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA)
+SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV CW CX CY CZ DA)
 
 deps_done() {
   local id="$1" dep

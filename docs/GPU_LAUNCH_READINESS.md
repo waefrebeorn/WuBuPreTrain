@@ -175,6 +175,15 @@ Still open / requires operator action:
   performed. See [`docs/GPU_AND_DORY_READINESS.md`](GPU_AND_DORY_READINESS.md).
 - **No Triton kernels** exist in this tree; the comparison scripts depend only
   on `wubu_fast` inference/training.
+- **Device math is host-parity gated, but still uncompiled for CUDA/HIP.**
+  `src/wubu_gpu_kernel_math.h` is shared by `wubu_gpu_kernels.cu` and `.hip` and
+  is gated against the CPU reference by `test_wubu_gpu_kernel_parity` /
+  `make eval-gpu-kernel-parity` (71 cases, `worst_max_abs=9.537e-07`,
+  `worst_snr=129.27 dB`; gates `<1e-6` and `>=60 dB`). No `nvcc`/`hipcc` was
+  available on this host, so the device launchers were not compiled and no
+  device launch occurred. See [`docs/GPU_KERNEL_PARITY.md`](GPU_KERNEL_PARITY.md).
+  The GPU model train step's AdamW (`beta2=0.999`, no weight decay/Muon) is a
+  `CONFIRMED_WEAKNESS` against the production optimizer (`beta2=0.95`).
 - **Validation stamp** is written only after `preflight --run-gate` passes for
   the current commit; `launch --live` enforces it.
 - The `checkpoints/wubu.wubu` artifact is gitignored and not part of the

@@ -11,6 +11,8 @@
 #include "wubu_cli_wiring.h"
 #include "wubu_os.h"
 #include "wubu_os_agent.h"
+#include "wubu_os_landlock.h"
+#include "wubu_os_proc_group.h"
 #include "wubu_os_tool_rl.h"
 #include "wubu_os_shell.h"
 #include "wubu_os_fs_journal.h"
@@ -170,6 +172,14 @@ static void print_usage(FILE *f)
         "  --seccomp-default-action A errno | kill_process | kill_thread | trap | allow\n"
         "  --seccomp-errno N          errno returned by ERRNO denials\n"
         "  --no-seccomp-baseline      omit the FILE/PROCESS/IO allow baseline\n"
+        "  --landlock-root P[:rw][:exec]\n"
+        "                             repeatable Landlock anchor root for shell\n"
+        "                             children (fail closed if unsupported)\n"
+        "  --proc-group               enroll shell child process groups and route\n"
+        "                             manager cleanup signals through the module\n"
+        "  --proc-group-task N        task id used with --proc-group (default 1)\n"
+        "  --shell-unconfined         legacy compat: allow host PATH when no\n"
+        "                             exec-allow policy is attached (NOT confined)\n"
         "  --fs-journal               enable the agent-native filesystem journal\n"
         "  --fs-op OP                 stage-write | stage-delete | read | snapshot |\n"
         "                             undo | commit | abort | status | contract\n"
@@ -347,6 +357,12 @@ typedef struct {
 } WuBuOSTrainCli;
 
 #define SHELL_CLI_MAX_EXEC_ALLOWS 64u
+#define SHELL_CLI_MAX_LANDLOCK_ROOTS 32u
+
+typedef struct {
+    char path[WUBU_OS_LANDLOCK_PATH_MAX];
+    uint32_t access;
+} WuBuOSLandlockCliRoot;
 
 typedef struct {
     const char *exec_root;
@@ -363,6 +379,10 @@ typedef struct {
     uint32_t seccomp_default_action;
     bool seccomp_errno_set;
     uint32_t seccomp_errno;
+    WuBuOSLandlockCliRoot landlock_roots[SHELL_CLI_MAX_LANDLOCK_ROOTS];
+    uint32_t landlock_root_count;
+    bool proc_group_enabled;
+    uint64_t proc_group_task_id;
 } WuBuOSShellConfinementCli;
 
 static int parse_seccomp_action_name(const char *name, uint32_t *out)
@@ -398,6 +418,91 @@ static int shell_build_exec_policy(const WuBuOSShellConfinementCli *conf,
         }
     }
     return 0;
+}
+
+static int parse_landlock_root_spec(const char *spec,
+                                    WuBuOSLandlockCliRoot *out)
+{
+    if (!spec || !*spec || !out) return -1;
+    const char *colon = strchr(spec, ':');
+    size_t plen = colon ? (size_t)(colon - spec) : strlen(spec);
+    if (plen == 0u || plen >= sizeof(out->path) || spec[0] != '/') return -1;
+    memcpy(out->path, spec, plen);
+    out->path[plen] = '\0';
+    out->access = 0u;
+    if (!colon) {
+        out->access = WUBU_OS_LANDLOCK_ACCESS_READ;
+        return 0;
+    }
+    const char *p = colon + 1;
+    while (*p) {
+        const char *end = strchr(p, ':');
+        size_t tlen = end ? (size_t)(end - p) : strlen(p);
+        if (tlen == 0u) return -1;
+#define LANDLOCK_TOK(s) (tlen == sizeof(s) - 1u && memcmp(p, (s), tlen) == 0)
+        if (LANDLOCK_TOK("ro") || LANDLOCK_TOK("r") ||
+            LANDLOCK_TOK("read")) {
+            out->access |= WUBU_OS_LANDLOCK_ACCESS_READ;
+        } else if (LANDLOCK_TOK("rw")) {
+            out->access |= WUBU_OS_LANDLOCK_ACCESS_READ |
+                           WUBU_OS_LANDLOCK_ACCESS_WRITE;
+        } else if (LANDLOCK_TOK("w") || LANDLOCK_TOK("write")) {
+            out->access |= WUBU_OS_LANDLOCK_ACCESS_WRITE;
+        } else if (LANDLOCK_TOK("x") || LANDLOCK_TOK("exec") ||
+                   LANDLOCK_TOK("execute")) {
+            out->access |= WUBU_OS_LANDLOCK_ACCESS_EXECUTE;
+        } else if (LANDLOCK_TOK("all")) {
+            out->access |= WUBU_OS_LANDLOCK_ACCESS_READ |
+                           WUBU_OS_LANDLOCK_ACCESS_WRITE |
+                           WUBU_OS_LANDLOCK_ACCESS_EXECUTE;
+        } else {
+            return -1;
+        }
+#undef LANDLOCK_TOK
+        if (!end) break;
+        p = end + 1;
+    }
+    if (out->access == 0u) out->access = WUBU_OS_LANDLOCK_ACCESS_READ;
+    return 0;
+}
+
+static int shell_build_landlock_domain(const WuBuOSShellConfinementCli *conf,
+                                       WuBuOSLandlockDomain *domain)
+{
+    WuBuOSLandlockCfg cfg;
+    wubu_os_landlock_default_config(&cfg);
+    if (conf->landlock_root_count > cfg.max_roots) {
+        cfg.max_roots = conf->landlock_root_count;
+    }
+    if (wubu_os_landlock_init(domain, &cfg) != WUBU_OS_LANDLOCK_OK) return -1;
+    for (uint32_t i = 0u; i < conf->landlock_root_count; i++) {
+        if (wubu_os_landlock_add_root(domain, conf->landlock_roots[i].path,
+                                      conf->landlock_roots[i].access) !=
+            WUBU_OS_LANDLOCK_OK) {
+            wubu_os_landlock_destroy(domain);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int shell_build_proc_group(WuBuOSProcGroup *group)
+{
+    WuBuOSProcGroupCfg cfg;
+    wubu_os_proc_group_default_config(&cfg);
+    return wubu_os_proc_group_init(group, &cfg) == WUBU_OS_PROC_GROUP_OK ? 0 : -1;
+}
+
+static void shell_release_cli_confinement(WuBuOSExecAllow *exec_allow,
+                                          bool exec_ready,
+                                          WuBuOSLandlockDomain *landlock,
+                                          bool landlock_ready,
+                                          WuBuOSProcGroup *proc_group,
+                                          bool proc_group_ready)
+{
+    if (exec_ready) wubu_os_exec_allow_destroy(exec_allow);
+    if (landlock_ready) wubu_os_landlock_destroy(landlock);
+    if (proc_group_ready) wubu_os_proc_group_destroy(proc_group);
 }
 
 static int shell_build_seccomp_policy(const WuBuOSShellConfinementCli *conf,
@@ -1175,6 +1280,8 @@ static int parse_cli(int argc, char **argv, WuBuOSConfig *cfg,
             scfg->journal_sync = true;
         } else if (strcmp(a, "--shell-no-telemetry") == 0) {
             scfg->telemetry_enabled = false;
+        } else if (strcmp(a, "--shell-unconfined") == 0) {
+            scfg->allow_unconfined_exec = true;
         } else if (strcmp(a, "--shell-deny-cmd") == 0) {
             if (i + 1 >= argc) return -1;
             if (scfg->deny_command_count >= WUBU_OS_SHELL_DENY_MAX) return -1;
@@ -1232,6 +1339,29 @@ static int parse_cli(int argc, char **argv, WuBuOSConfig *cfg,
         } else if (strcmp(a, "--no-seccomp-baseline") == 0) {
             shell_conf->seccomp_requested = true;
             shell_conf->seccomp_no_baseline = true;
+        } else if (strcmp(a, "--landlock-root") == 0) {
+            if (i + 1 >= argc ||
+                shell_conf->landlock_root_count >= SHELL_CLI_MAX_LANDLOCK_ROOTS ||
+                parse_landlock_root_spec(
+                    argv[++i],
+                    &shell_conf->landlock_roots[
+                        shell_conf->landlock_root_count]) != 0) {
+                return -1;
+            }
+            shell_conf->landlock_root_count++;
+        } else if (strcmp(a, "--proc-group") == 0) {
+            shell_conf->proc_group_enabled = true;
+            if (shell_conf->proc_group_task_id == 0u) {
+                shell_conf->proc_group_task_id = 1u;
+            }
+        } else if (strcmp(a, "--proc-group-task") == 0) {
+            if (i + 1 >= argc ||
+                parse_u64(argv[++i],
+                    &shell_conf->proc_group_task_id) != 0 ||
+                shell_conf->proc_group_task_id == 0u) {
+                return -1;
+            }
+            shell_conf->proc_group_enabled = true;
         } else if (strcmp(a, "--fs-journal") == 0) {
             fs->enabled = true;
         } else if (strcmp(a, "--fs-op") == 0) {
@@ -1563,6 +1693,13 @@ static int run_shell_mode(int shell_mode, const WuBuOSShellConfig *scfg,
     }
     WuBuOSExecAllow exec_allow;
     bool exec_ready = false;
+    WuBuOSLandlockDomain landlock;
+    bool landlock_ready = false;
+    WuBuOSProcGroup proc_group;
+    bool proc_group_ready = false;
+    WuBuOSSeccompPolicy seccomp;
+    bool seccomp_ready = false;
+
     if (conf->exec_root) {
         if (shell_build_exec_policy(conf, &exec_allow) != 0) {
             fprintf(stderr, "wubuos: invalid exec-allow policy\n");
@@ -1570,11 +1707,31 @@ static int run_shell_mode(int shell_mode, const WuBuOSShellConfig *scfg,
         }
         exec_ready = true;
     }
-    WuBuOSSeccompPolicy seccomp;
-    bool seccomp_ready = false;
+    if (conf->landlock_root_count > 0u) {
+        if (shell_build_landlock_domain(conf, &landlock) != 0) {
+            shell_release_cli_confinement(&exec_allow, exec_ready,
+                                          &landlock, false,
+                                          &proc_group, false);
+            fprintf(stderr, "wubuos: invalid landlock roots\n");
+            return 3;
+        }
+        landlock_ready = true;
+    }
+    if (conf->proc_group_enabled) {
+        if (shell_build_proc_group(&proc_group) != 0) {
+            shell_release_cli_confinement(&exec_allow, exec_ready,
+                                          &landlock, landlock_ready,
+                                          &proc_group, false);
+            fprintf(stderr, "wubuos: invalid proc-group config\n");
+            return 3;
+        }
+        proc_group_ready = true;
+    }
     if (conf->seccomp_requested) {
         if (shell_build_seccomp_policy(conf, &seccomp) != 0) {
-            if (exec_ready) wubu_os_exec_allow_destroy(&exec_allow);
+            shell_release_cli_confinement(&exec_allow, exec_ready,
+                                          &landlock, landlock_ready,
+                                          &proc_group, proc_group_ready);
             fprintf(stderr, "wubuos: invalid seccomp policy\n");
             return 3;
         }
@@ -1583,7 +1740,9 @@ static int run_shell_mode(int shell_mode, const WuBuOSShellConfig *scfg,
     WuBuOSShellSession session;
     int rc = wubu_os_shell_session_open(&session, scfg);
     if (rc != WUBU_OS_SHELL_OK) {
-        if (exec_ready) wubu_os_exec_allow_destroy(&exec_allow);
+        shell_release_cli_confinement(&exec_allow, exec_ready,
+                                      &landlock, landlock_ready,
+                                      &proc_group, proc_group_ready);
         fprintf(stderr, "wubuos: shell session open failed rc=%d\n", rc);
         return 3;
     }
@@ -1591,7 +1750,9 @@ static int run_shell_mode(int shell_mode, const WuBuOSShellConfig *scfg,
         rc = wubu_os_shell_session_attach_exec_allow(&session, &exec_allow);
         if (rc != WUBU_OS_SHELL_OK) {
             (void)wubu_os_shell_session_close(&session);
-            wubu_os_exec_allow_destroy(&exec_allow);
+            shell_release_cli_confinement(&exec_allow, exec_ready,
+                                          &landlock, landlock_ready,
+                                          &proc_group, proc_group_ready);
             fprintf(stderr, "wubuos: exec-allow attach failed rc=%d\n", rc);
             return 3;
         }
@@ -1600,8 +1761,33 @@ static int run_shell_mode(int shell_mode, const WuBuOSShellConfig *scfg,
         rc = wubu_os_shell_session_attach_seccomp(&session, &seccomp);
         if (rc != WUBU_OS_SHELL_OK) {
             (void)wubu_os_shell_session_close(&session);
-            if (exec_ready) wubu_os_exec_allow_destroy(&exec_allow);
+            shell_release_cli_confinement(&exec_allow, exec_ready,
+                                          &landlock, landlock_ready,
+                                          &proc_group, proc_group_ready);
             fprintf(stderr, "wubuos: seccomp attach failed rc=%d\n", rc);
+            return 3;
+        }
+    }
+    if (landlock_ready) {
+        rc = wubu_os_shell_session_attach_landlock(&session, &landlock);
+        if (rc != WUBU_OS_SHELL_OK) {
+            (void)wubu_os_shell_session_close(&session);
+            shell_release_cli_confinement(&exec_allow, exec_ready,
+                                          &landlock, landlock_ready,
+                                          &proc_group, proc_group_ready);
+            fprintf(stderr, "wubuos: landlock attach failed rc=%d\n", rc);
+            return 3;
+        }
+    }
+    if (proc_group_ready) {
+        rc = wubu_os_shell_session_attach_proc_group(
+            &session, &proc_group, conf->proc_group_task_id);
+        if (rc != WUBU_OS_SHELL_OK) {
+            (void)wubu_os_shell_session_close(&session);
+            shell_release_cli_confinement(&exec_allow, exec_ready,
+                                          &landlock, landlock_ready,
+                                          &proc_group, proc_group_ready);
+            fprintf(stderr, "wubuos: proc-group attach failed rc=%d\n", rc);
             return 3;
         }
     }
@@ -1626,7 +1812,9 @@ static int run_shell_mode(int shell_mode, const WuBuOSShellConfig *scfg,
                (unsigned long long)rep.state_hash);
         printf("}\n");
         (void)wubu_os_shell_session_close(&session);
-        if (exec_ready) wubu_os_exec_allow_destroy(&exec_allow);
+        shell_release_cli_confinement(&exec_allow, exec_ready,
+                                      &landlock, landlock_ready,
+                                      &proc_group, proc_group_ready);
         return (rc == WUBU_OS_SHELL_OK && rep.ok) ? 0 : 1;
     }
 
@@ -1660,6 +1848,9 @@ static int run_shell_mode(int shell_mode, const WuBuOSShellConfig *scfg,
            (unsigned long long)st.sandbox_escapes);
     printf("  \"journal_records\": %llu,\n", (unsigned long long)st.journal_records);
     printf("  \"telemetry_events\": %llu,\n", (unsigned long long)st.telemetry_events);
+    printf("  \"landlock_roots\": %u,\n", conf->landlock_root_count);
+    printf("  \"proc_group\": %s,\n",
+           conf->proc_group_enabled ? "true" : "false");
     printf("  \"artifact_path\": \"");
     json_escape(stdout, res.artifact_path);
     printf("\",\n");
@@ -1668,7 +1859,9 @@ static int run_shell_mode(int shell_mode, const WuBuOSShellConfig *scfg,
     printf("\"\n}\n");
 
     (void)wubu_os_shell_session_close(&session);
-    if (exec_ready) wubu_os_exec_allow_destroy(&exec_allow);
+    shell_release_cli_confinement(&exec_allow, exec_ready,
+                                  &landlock, landlock_ready,
+                                  &proc_group, proc_group_ready);
     if (rc == WUBU_OS_SHELL_OK && res.exit_code == 0) return 0;
     return 1;
 }

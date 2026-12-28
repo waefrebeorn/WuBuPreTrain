@@ -46,6 +46,11 @@ static void test_defaults(void)
           cfg.outcome_weight_scale);
     CHECK(cfg.outcome_weight_max >= cfg.outcome_weight_min,
           "default weight bounds ordered");
+    CHECK(cfg.consensus_samples >= 2u, "default consensus_samples=%u",
+          cfg.consensus_samples);
+    CHECK(cfg.consensus_threshold > 0.0 && cfg.consensus_threshold <= 1.0,
+          "default consensus_threshold in (0,1] (%.3f)",
+          cfg.consensus_threshold);
 }
 
 static void test_view_isolation(void)
@@ -267,6 +272,85 @@ static void test_teacher_gate(void)
           "non-finite teacher NLL rejected");
 }
 
+static void test_consensus_gate(void)
+{
+    printf("[10] consensus gate accepts only k-rollout agreement\n");
+    WuBuWizardSelfTeacherConfig cfg;
+    wubu_wizard_self_teacher_default_cfg(&cfg);
+    cfg.consensus_samples = 3u;
+    cfg.consensus_threshold = 0.5;
+
+    const uint8_t a[3] = { 'a', 'b', ' ' };
+    const uint8_t b[3] = { 'x', 'y', ' ' };
+    const uint8_t c[3] = { 'q', 'r', ' ' };
+    const uint8_t *ans_pass[3] = { a, a, b };
+    const size_t len_pass[3] = { 2u, 2u, 2u };
+    const uint8_t *ans_split[3] = { a, b, c };
+    const size_t len_split[3] = { 2u, 2u, 2u };
+    const uint8_t *ans_three[3] = { a, a, a };
+    const uint8_t *ans_bad[3] = { a, a, NULL };
+    const size_t len_bad[3] = { 2u, 2u, 2u };
+    const uint8_t *ans_abstain[3] = { a, b, NULL };
+    const size_t len_abstain[3] = { 2u, 2u, 0u };
+
+    size_t modal = 0u;
+    CHECK(wubu_wizard_self_teacher_consensus_gate(
+              &cfg, ans_pass, len_pass, 3u, &modal) && modal == 2u,
+          "2/3 agreeing answers pass consensus (modal=%zu)", modal);
+    CHECK(wubu_wizard_self_teacher_consensus_gate(
+              &cfg, ans_three, len_pass, 3u, &modal) && modal == 3u,
+          "3/3 agreeing answers pass consensus (modal=%zu)", modal);
+    modal = 99u;
+    CHECK(!wubu_wizard_self_teacher_consensus_gate(
+              &cfg, ans_split, len_split, 3u, &modal) && modal == 1u,
+          "no modal group fails consensus (modal=%zu)", modal);
+    CHECK(!wubu_wizard_self_teacher_consensus_gate(
+              &cfg, ans_abstain, len_abstain, 3u, &modal) && modal == 1u,
+          "abstaining rollouts do not create consensus (modal=%zu)", modal);
+    CHECK(!wubu_wizard_self_teacher_consensus_gate(
+              &cfg, ans_bad, len_bad, 3u, &modal),
+          "explicit NULL answer rejected");
+
+    cfg.consensus_threshold = 0.67;
+    CHECK(!wubu_wizard_self_teacher_consensus_gate(
+              &cfg, ans_pass, len_pass, 3u, &modal),
+          "2/3 below a 0.67 threshold is rejected");
+    CHECK(wubu_wizard_self_teacher_consensus_gate(
+              &cfg, ans_three, len_pass, 3u, &modal),
+          "3/3 passes a 0.67 threshold");
+
+    cfg.consensus_samples = 2u;
+    cfg.consensus_threshold = 0.5;
+    const uint8_t *ans_two[2] = { a, a };
+    const size_t len_two[2] = { 2u, 2u };
+    CHECK(wubu_wizard_self_teacher_consensus_gate(
+              &cfg, ans_two, len_two, 2u, &modal) && modal == 2u,
+          "2/2 agreeing answers pass consensus");
+    const uint8_t *ans_one[2] = { a, b };
+    CHECK(!wubu_wizard_self_teacher_consensus_gate(
+              &cfg, ans_one, len_two, 2u, &modal),
+          "1/2 does not satisfy consensus (needs at least two)");
+
+    cfg.consensus_samples = 0u;
+    CHECK(wubu_wizard_self_teacher_consensus_gate(
+              &cfg, ans_split, len_split, 3u, &modal),
+          "consensus_samples < 2 disables the gate");
+
+    cfg.consensus_samples = 3u;
+    cfg.consensus_threshold = NAN;
+    CHECK(!wubu_wizard_self_teacher_consensus_gate(
+              &cfg, ans_pass, len_pass, 3u, &modal),
+          "non-finite threshold fails closed");
+    cfg.consensus_threshold = 1.5;
+    CHECK(!wubu_wizard_self_teacher_consensus_gate(
+              &cfg, ans_pass, len_pass, 3u, &modal),
+          "threshold above 1 fails closed");
+    cfg.consensus_threshold = 0.5;
+    CHECK(!wubu_wizard_self_teacher_consensus_gate(
+              &cfg, ans_pass, len_pass, 2u, &modal),
+          "answer count must match consensus_samples");
+}
+
 static void test_full_run(const char *tmpdir)
 {
     printf("[6] short privileged self-teacher run\n");
@@ -288,6 +372,9 @@ static void test_full_run(const char *tmpdir)
     cfg.min_outcome_tokens = 2u;
     cfg.feedback_tokens = 3u;
     cfg.seed = 4242u;
+    /* This case exercises the pre-consensus path; the consensus-gated path
+     * has its own coverage in test_consensus_full_run. */
+    cfg.consensus_samples = 0u;
     /* Invariant coverage: record the measured BPC delta without claiming a win. */
     cfg.min_bpc_gain = -1000.0;
 
@@ -395,6 +482,8 @@ static void test_sampled_marker_is_not_a_leak(void)
     cfg.seed = 42u;
     /* Invariant coverage: record the measured BPC delta, no win claimed. */
     cfg.min_bpc_gain = -1000.0;
+    /* This test covers feedback-marker isolation, not the consensus gate. */
+    cfg.consensus_samples = 0u;
 
     WuBuWizardSelfTeacherReport rep;
     memset(&rep, 0, sizeof(rep));
@@ -480,6 +569,48 @@ static void test_tainted_prompt_aborts(const char *tmpdir)
     remove(tainted_path);
 }
 
+static void test_consensus_full_run(const char *tmpdir)
+{
+    (void)tmpdir;
+    printf("[11] consensus-gated run accounts for passed/rejected questions\n");
+    WuBuWizardSelfTeacherConfig cfg;
+    self_teacher_small_cfg(&cfg);
+    cfg.consensus_samples = 3u;
+    cfg.consensus_threshold = 0.5;
+    cfg.min_bpc_gain = -1000.0;
+
+    WuBuWizardSelfTeacherReport rep;
+    memset(&rep, 0, sizeof(rep));
+    int rc = wubu_wizard_self_teacher_run(&cfg, &rep);
+    printf("    consensus: rc=%d questions=%zu passed=%zu rejected=%zu "
+           "positions_passed=%zu positions_rejected=%zu kept=%zu\n",
+           rc, rep.consensus_questions_total, rep.consensus_questions_passed,
+           rep.consensus_questions_rejected, rep.consensus_positions_passed,
+           rep.consensus_positions_rejected, rep.teacher_gate_positions_kept);
+
+    CHECK(rep.consensus_questions_total == rep.trajectories_accepted,
+          "every accepted trajectory is consensus-evaluated (%zu == %zu)",
+          rep.consensus_questions_total, rep.trajectories_accepted);
+    CHECK(rep.consensus_questions_passed + rep.consensus_questions_rejected ==
+              rep.consensus_questions_total,
+          "passed + rejected == consensus_questions_total");
+    CHECK(rep.consensus_positions_passed + rep.consensus_positions_rejected ==
+              rep.oracle_nll_positions,
+          "consensus position accounting matches oracle positions (%zu + %zu == %zu)",
+          rep.consensus_positions_passed, rep.consensus_positions_rejected,
+          rep.oracle_nll_positions);
+    CHECK(rep.teacher_gate_positions_kept <= rep.consensus_positions_passed,
+          "positions kept are a subset of consensus-passed positions");
+    CHECK(rep.teacher_gate_positions_kept +
+              rep.teacher_gate_positions_skipped == rep.oracle_nll_positions,
+          "kept + skipped still matches oracle positions");
+    if (rep.consensus_questions_passed == 0u) {
+        CHECK(rep.teacher_gate_positions_kept == 0u,
+              "no consensus means zero kept positions");
+        CHECK(rc != 0, "a consensus-gated run with zero kept positions fails closed");
+    }
+}
+
 static void test_gate_fail_closed(const char *tmpdir)
 {
     (void)tmpdir;
@@ -533,6 +664,9 @@ static void test_gate_val_independent(const char *tmpdir)
 
     WuBuWizardSelfTeacherConfig cfg;
     self_teacher_small_cfg(&cfg);
+    /* Gate independence from the held-out corpus does not depend on the
+     * consensus mechanism, so exercise the L22 path deterministically. */
+    cfg.consensus_samples = 0u;
     cfg.min_bpc_gain = -1000.0;
 
     WuBuWizardSelfTeacherReport ra;
@@ -564,6 +698,372 @@ static void test_gate_val_independent(const char *tmpdir)
     remove(val_b);
 }
 
+static void test_teacher_adapt_disabled(void)
+{
+    printf("[12] privileged teacher adaptation disabled is a no-op\n");
+    WuBuWizardSelfTeacherConfig cfg;
+    self_teacher_small_cfg(&cfg);
+    CHECK(cfg.teacher_adapt_steps == 0u,
+          "default teacher_adapt_steps is opt-in (%u)", cfg.teacher_adapt_steps);
+    CHECK(cfg.teacher_adapt_lr > 0.0 && isfinite(cfg.teacher_adapt_lr),
+          "default teacher_adapt_lr valid (%.4g)", cfg.teacher_adapt_lr);
+    CHECK(cfg.teacher_adapt_kl_weight >= 0.0 &&
+          isfinite(cfg.teacher_adapt_kl_weight),
+          "default teacher_adapt_kl_weight valid (%.4g)",
+          cfg.teacher_adapt_kl_weight);
+
+    WuBuWizardDistillConfig dcfg;
+    wubu_wizard_distill_default_cfg(&dcfg);
+    dcfg.n_layers = cfg.n_layers;
+    dcfg.d_model = cfg.d_model;
+    dcfg.n_heads = cfg.n_heads;
+    dcfg.d_ff = cfg.d_ff;
+    dcfg.vocab_size = cfg.vocab_size;
+    dcfg.ctx_len = cfg.ctx_len;
+    WuBuConfig mcfg;
+    CHECK(wubu_wizard_distill_config_to_model(&dcfg, &mcfg) == 0,
+          "small model config builds");
+    WuBuModel student;
+    WuBuModel teacher;
+    memset(&student, 0, sizeof(student));
+    memset(&teacher, 0, sizeof(teacher));
+    CHECK(wubu_init(&student, &mcfg, cfg.seed) == 0, "student init");
+    CHECK(wubu_init(&teacher, &mcfg, cfg.seed) == 0, "teacher init");
+    memcpy(teacher.params, student.params, student.n_params * sizeof(float));
+
+    float *snap = (float *)malloc(student.n_params * sizeof(float));
+    CHECK(snap != NULL, "snapshot allocated");
+    if (snap) {
+        memcpy(snap, teacher.params, student.n_params * sizeof(float));
+        uint8_t *corpus = (uint8_t *)malloc(4096u);
+        CHECK(corpus != NULL, "corpus allocated");
+        if (corpus) {
+            for (size_t i = 0u; i < 4096u; i++) {
+                corpus[i] = (uint8_t)('a' + (i * 7u) % 26u);
+            }
+            WuBuWizardTeacherAdaptReport rep;
+            uint64_t rng = 123456789u;
+            int rc = wubu_wizard_teacher_adapt(&cfg, &teacher, &student,
+                                               corpus, 4096u, 8u, 4u, 4u,
+                                               &rng, &rep);
+            CHECK(rc == 0, "disabled adaptation returns 0 (rc=%d)", rc);
+            CHECK(rep.attempted_updates == 0u && rep.accepted_updates == 0u &&
+                  rep.rejected_updates == 0u,
+                  "disabled adaptation attempts no updates");
+            CHECK(!rep.accepted, "disabled adaptation reports not accepted");
+            CHECK(memcmp(teacher.params, snap,
+                         student.n_params * sizeof(float)) == 0,
+                  "disabled adaptation leaves the teacher untouched");
+            CHECK(rng == 123456789u,
+                  "disabled adaptation consumes no RNG state");
+            free(corpus);
+        }
+        free(snap);
+    }
+    wubu_free(&student);
+    wubu_free(&teacher);
+}
+
+static void test_teacher_adapt_accept_and_isolation(void)
+{
+    printf("[13] privileged teacher adaptation lowers NLL, keeps student frozen, is deterministic\n");
+    WuBuWizardSelfTeacherConfig cfg;
+    self_teacher_small_cfg(&cfg);
+    cfg.teacher_adapt_steps = 2u;
+    cfg.teacher_adapt_lr = 3.0e-4;
+    cfg.teacher_adapt_kl_weight = 1.0;
+
+    WuBuWizardDistillConfig dcfg;
+    wubu_wizard_distill_default_cfg(&dcfg);
+    dcfg.n_layers = cfg.n_layers;
+    dcfg.d_model = cfg.d_model;
+    dcfg.n_heads = cfg.n_heads;
+    dcfg.d_ff = cfg.d_ff;
+    dcfg.vocab_size = cfg.vocab_size;
+    dcfg.ctx_len = cfg.ctx_len;
+    WuBuConfig mcfg;
+    CHECK(wubu_wizard_distill_config_to_model(&dcfg, &mcfg) == 0,
+          "small model config builds");
+
+    WuBuModel student;
+    WuBuModel teacher;
+    memset(&student, 0, sizeof(student));
+    memset(&teacher, 0, sizeof(teacher));
+    CHECK(wubu_init(&student, &mcfg, cfg.seed) == 0, "student init");
+    CHECK(wubu_init(&teacher, &mcfg, cfg.seed) == 0, "teacher init");
+    memcpy(teacher.params, student.params, student.n_params * sizeof(float));
+
+    const size_t n = student.n_params;
+    float *student_snap = (float *)malloc(n * sizeof(float));
+    float *teacher_snap = (float *)malloc(n * sizeof(float));
+    float *teacher_run2 = (float *)malloc(n * sizeof(float));
+    uint8_t *corpus = (uint8_t *)malloc(4096u);
+    CHECK(student_snap && teacher_snap && teacher_run2 && corpus,
+          "test buffers allocated");
+    if (student_snap && teacher_snap && teacher_run2 && corpus) {
+        memcpy(student_snap, student.params, n * sizeof(float));
+        memcpy(teacher_snap, teacher.params, n * sizeof(float));
+        for (size_t i = 0u; i < 4096u; i++) {
+            corpus[i] = (uint8_t)('a' + (i * 7u) % 26u);
+        }
+
+        WuBuWizardTeacherAdaptReport rep;
+        uint64_t rng = 424242u;
+        int rc = wubu_wizard_teacher_adapt(&cfg, &teacher, &student,
+                                           corpus, 4096u, 8u, 4u, 4u,
+                                           &rng, &rep);
+        CHECK(rc == 0, "adaptation returns 0 (rc=%d)", rc);
+        CHECK(rep.attempted_updates == cfg.teacher_adapt_steps,
+              "attempted updates = teacher_adapt_steps (%zu)",
+              rep.attempted_updates);
+        CHECK(rep.accepted_updates + rep.rejected_updates ==
+                  rep.attempted_updates,
+              "accepted + rejected == attempted");
+        CHECK(rep.accepted, "adaptation accepted (nll %.6f -> %.6f)",
+              rep.nll_before, rep.nll_after);
+        CHECK(isfinite(rep.nll_before) && isfinite(rep.nll_after) &&
+                  rep.nll_after < rep.nll_before,
+              "privileged oracle NLL strictly improved");
+        CHECK(memcmp(student.params, student_snap, n * sizeof(float)) == 0,
+              "frozen student snapshot was never modified");
+        CHECK(memcmp(teacher.params, teacher_snap, n * sizeof(float)) != 0,
+              "adapted teacher params changed");
+        CHECK(rng != 424242u, "adaptation consumed its own RNG stream");
+
+        memcpy(teacher_run2, teacher.params, n * sizeof(float));
+        memcpy(teacher.params, teacher_snap, n * sizeof(float));
+        WuBuWizardTeacherAdaptReport rep2;
+        uint64_t rng2 = 424242u;
+        rc = wubu_wizard_teacher_adapt(&cfg, &teacher, &student,
+                                       corpus, 4096u, 8u, 4u, 4u,
+                                       &rng2, &rep2);
+        CHECK(rc == 0 && rep2.accepted == rep.accepted &&
+                  rep2.nll_before == rep.nll_before &&
+                  rep2.nll_after == rep.nll_after,
+              "same RNG stream reproduces the same acceptance and NLLs");
+        CHECK(memcmp(teacher.params, teacher_run2, n * sizeof(float)) == 0,
+              "same RNG stream reproduces the adapted teacher exactly");
+    }
+    free(student_snap);
+    free(teacher_snap);
+    free(teacher_run2);
+    free(corpus);
+    wubu_free(&student);
+    wubu_free(&teacher);
+}
+
+static void test_teacher_adapt_rollback(void)
+{
+    printf("[14] teacher adaptation rolls back on bound violation / no improvement\n");
+    WuBuWizardSelfTeacherConfig cfg;
+    self_teacher_small_cfg(&cfg);
+    cfg.teacher_adapt_steps = 2u;
+    cfg.teacher_adapt_kl_weight = 1.0;
+
+    WuBuWizardDistillConfig dcfg;
+    wubu_wizard_distill_default_cfg(&dcfg);
+    dcfg.n_layers = cfg.n_layers;
+    dcfg.d_model = cfg.d_model;
+    dcfg.n_heads = cfg.n_heads;
+    dcfg.d_ff = cfg.d_ff;
+    dcfg.vocab_size = cfg.vocab_size;
+    dcfg.ctx_len = cfg.ctx_len;
+    WuBuConfig mcfg;
+    CHECK(wubu_wizard_distill_config_to_model(&dcfg, &mcfg) == 0,
+          "small model config builds");
+
+    WuBuModel student;
+    WuBuModel teacher;
+    memset(&student, 0, sizeof(student));
+    memset(&teacher, 0, sizeof(teacher));
+    CHECK(wubu_init(&student, &mcfg, cfg.seed) == 0, "student init");
+    CHECK(wubu_init(&teacher, &mcfg, cfg.seed) == 0, "teacher init");
+    memcpy(teacher.params, student.params, student.n_params * sizeof(float));
+    const size_t n = student.n_params;
+    float *snap = (float *)malloc(n * sizeof(float));
+    uint8_t *corpus = (uint8_t *)malloc(4096u);
+    CHECK(snap && corpus, "rollback buffers allocated");
+    if (snap && corpus) {
+        memcpy(snap, teacher.params, n * sizeof(float));
+        for (size_t i = 0u; i < 4096u; i++) {
+            corpus[i] = (uint8_t)('a' + (i * 5u) % 26u);
+        }
+
+        /* Ball-guard violation: a huge step pushes the embedding off the ball
+         * and the optimizer reverts it; the whole adaptation must be rejected. */
+        cfg.teacher_adapt_lr = 1.0e3;
+        WuBuWizardTeacherAdaptReport rep;
+        uint64_t rng = 7u;
+        int rc = wubu_wizard_teacher_adapt(&cfg, &teacher, &student,
+                                           corpus, 4096u, 8u, 4u, 4u,
+                                           &rng, &rep);
+        CHECK(rc == 0, "bound-violating adaptation still returns 0");
+        CHECK(!rep.accepted, "bound-violating adaptation is rejected");
+        CHECK(rep.accepted_updates == 0u &&
+              rep.rejected_updates == rep.attempted_updates &&
+              rep.attempted_updates >= 1u &&
+              rep.attempted_updates <= cfg.teacher_adapt_steps,
+              "all attempted updates counted as rejected (%zu of %u)",
+              rep.attempted_updates, cfg.teacher_adapt_steps);
+        CHECK(memcmp(teacher.params, snap, n * sizeof(float)) == 0,
+              "teacher snapshot restored bit-for-bit after bound violation");
+        CHECK(rep.nll_after == rep.nll_before,
+              "rejected adaptation reports the restored NLL");
+
+        /* No-improvement path: a step too small to change any float32 param
+         * cannot lower the NLL, so the snapshot is restored. */
+        memset(&rep, 0, sizeof(rep));
+        cfg.teacher_adapt_lr = 1.0e-30;
+        cfg.teacher_adapt_steps = 1u;
+        rng = 7u;
+        rc = wubu_wizard_teacher_adapt(&cfg, &teacher, &student,
+                                       corpus, 4096u, 8u, 4u, 4u,
+                                       &rng, &rep);
+        CHECK(rc == 0, "no-improvement adaptation returns 0");
+        CHECK(!rep.accepted, "non-improving adaptation is rejected");
+        CHECK(rep.nll_after == rep.nll_before,
+              "non-improving adaptation leaves nll_after == nll_before");
+        CHECK(memcmp(teacher.params, snap, n * sizeof(float)) == 0,
+              "teacher snapshot restored bit-for-bit after no improvement");
+    }
+    free(snap);
+    free(corpus);
+    wubu_free(&student);
+    wubu_free(&teacher);
+}
+
+static void test_teacher_adapt_invalid_config(void)
+{
+    printf("[15] teacher adaptation rejects invalid configuration\n");
+    WuBuWizardSelfTeacherConfig cfg;
+    self_teacher_small_cfg(&cfg);
+    cfg.min_bpc_gain = -1000.0;
+
+    WuBuWizardSelfTeacherReport rep;
+    memset(&rep, 0, sizeof(rep));
+    cfg.teacher_adapt_steps = 1u;
+    cfg.teacher_adapt_lr = 0.0;
+    CHECK(wubu_wizard_self_teacher_run(&cfg, &rep) != 0,
+          "zero teacher_adapt_lr rejected");
+
+    cfg.teacher_adapt_lr = -1.0e-4;
+    CHECK(wubu_wizard_self_teacher_run(&cfg, &rep) != 0,
+          "negative teacher_adapt_lr rejected");
+
+    cfg.teacher_adapt_lr = NAN;
+    CHECK(wubu_wizard_self_teacher_run(&cfg, &rep) != 0,
+          "NaN teacher_adapt_lr rejected");
+
+    cfg.teacher_adapt_lr = 1.0e-4;
+    cfg.teacher_adapt_kl_weight = -0.1;
+    CHECK(wubu_wizard_self_teacher_run(&cfg, &rep) != 0,
+          "negative teacher_adapt_kl_weight rejected");
+
+    cfg.teacher_adapt_kl_weight = NAN;
+    CHECK(wubu_wizard_self_teacher_run(&cfg, &rep) != 0,
+          "NaN teacher_adapt_kl_weight rejected");
+
+    cfg.teacher_adapt_kl_weight = 1.0;
+    cfg.feedback_tokens = cfg.max_trajectory_tokens + 1u;
+    CHECK(wubu_wizard_self_teacher_run(&cfg, &rep) != 0,
+          "feedback longer than the oracle window rejected");
+
+    /* The routine itself also rejects invalid learning-rate/weight values. */
+    cfg.feedback_tokens = 3u;
+    cfg.teacher_adapt_lr = 0.0;
+    WuBuWizardDistillConfig dcfg;
+    wubu_wizard_distill_default_cfg(&dcfg);
+    dcfg.n_layers = cfg.n_layers;
+    dcfg.d_model = cfg.d_model;
+    dcfg.n_heads = cfg.n_heads;
+    dcfg.d_ff = cfg.d_ff;
+    dcfg.vocab_size = cfg.vocab_size;
+    dcfg.ctx_len = cfg.ctx_len;
+    WuBuConfig mcfg;
+    int rc = wubu_wizard_distill_config_to_model(&dcfg, &mcfg);
+    if (rc == 0) {
+        WuBuModel student;
+        WuBuModel teacher;
+        memset(&student, 0, sizeof(student));
+        memset(&teacher, 0, sizeof(teacher));
+        if (wubu_init(&student, &mcfg, cfg.seed) == 0 &&
+            wubu_init(&teacher, &mcfg, cfg.seed) == 0) {
+            uint8_t corpus[512];
+            memset(corpus, 'q', sizeof(corpus));
+            WuBuWizardTeacherAdaptReport arep;
+            uint64_t rng = 1u;
+            CHECK(wubu_wizard_teacher_adapt(&cfg, &teacher, &student,
+                                            corpus, sizeof(corpus), 8u, 4u,
+                                            2u, &rng, &arep) != 0,
+                  "routine rejects invalid teacher_adapt_lr");
+        }
+        wubu_free(&student);
+        wubu_free(&teacher);
+    }
+}
+
+static void test_teacher_adapt_full_run(void)
+{
+    printf("[16] adapted full run is deterministic and leak-free\n");
+    WuBuWizardSelfTeacherConfig base;
+    self_teacher_small_cfg(&base);
+    base.consensus_samples = 0u;
+    base.min_bpc_gain = -1000.0;
+
+    WuBuWizardSelfTeacherReport no_adapt;
+    memset(&no_adapt, 0, sizeof(no_adapt));
+    int rc_no = wubu_wizard_self_teacher_run(&base, &no_adapt);
+    CHECK(rc_no == 0, "baseline run completes (rc=%d)", rc_no);
+    CHECK(!no_adapt.teacher_adapt_ran &&
+          no_adapt.teacher_adapt_updates_attempted == 0u,
+          "teacher_adapt_steps=0 reports no adaptation");
+
+    WuBuWizardSelfTeacherConfig cfg = base;
+    cfg.teacher_adapt_steps = 1u;
+    cfg.teacher_adapt_lr = 3.0e-4;
+    cfg.teacher_adapt_kl_weight = 1.0;
+
+    WuBuWizardSelfTeacherReport a;
+    WuBuWizardSelfTeacherReport b;
+    memset(&a, 0, sizeof(a));
+    memset(&b, 0, sizeof(b));
+    int rc_a = wubu_wizard_self_teacher_run(&cfg, &a);
+    int rc_b = wubu_wizard_self_teacher_run(&cfg, &b);
+    printf("    adapted: rc=%d bpc_gain=%.6f adapt calls=%zu accepted=%zu "
+           "attempted=%zu nll %.6f -> %.6f\n",
+           rc_a, a.bpc_gain, a.teacher_adapt_calls,
+           a.teacher_adapt_calls_accepted,
+           a.teacher_adapt_updates_attempted,
+           a.teacher_adapt_nll_before, a.teacher_adapt_nll_after);
+
+    CHECK(rc_a == 0 && rc_b == 0, "both adapted runs complete (%d/%d)",
+          rc_a, rc_b);
+    CHECK(a.teacher_adapt_ran && a.teacher_adapt_calls == cfg.distill_steps,
+          "adaptation ran on every self-teacher step (%zu)",
+          a.teacher_adapt_calls);
+    CHECK(a.teacher_adapt_updates_attempted ==
+              cfg.distill_steps * (size_t)cfg.teacher_adapt_steps,
+          "attempted updates match steps*teacher_adapt_steps");
+    CHECK(a.teacher_adapt_updates_accepted +
+              a.teacher_adapt_updates_rejected ==
+              a.teacher_adapt_updates_attempted,
+          "accepted + rejected == attempted");
+    CHECK(isfinite(a.teacher_adapt_nll_before) &&
+          isfinite(a.teacher_adapt_nll_after),
+          "adaptation NLL diagnostics finite");
+    CHECK(a.feedback_leak_count == 0u && a.feedback_isolated,
+          "zero feedback leaks with adaptation enabled");
+    CHECK(a.student_view_digest == no_adapt.student_view_digest &&
+              a.teacher_view_digest == no_adapt.teacher_view_digest,
+          "adaptation does not perturb the student rollout stream "
+          "(digests match the no-adaptation run)");
+    CHECK(a.bpc_gain == b.bpc_gain && a.student_bpc == b.student_bpc &&
+              a.teacher_adapt_nll_before == b.teacher_adapt_nll_before &&
+              a.teacher_adapt_nll_after == b.teacher_adapt_nll_after &&
+              a.teacher_adapt_calls_accepted == b.teacher_adapt_calls_accepted,
+          "adapted full run is bit-for-bit deterministic");
+}
+
 static void test_doc_truthfulness(void)
 {
     printf("[9] seed-sweep docs record the remaining baseline losses\n");
@@ -585,6 +1085,25 @@ static void test_doc_truthfulness(void)
               "self-teacher doc separates drift from distillation");
         CHECK(strstr(wt_doc, "CONFIRMED_WEAKNESS") != NULL,
               "self-teacher doc records the remaining losses as confirmed");
+        CHECK(strstr(wt_doc, "consensus_threshold") != NULL &&
+                  strstr(wt_doc, "+0.003032532262") != NULL &&
+                  strstr(wt_doc, "-0.005329191841") != NULL &&
+                  strstr(wt_doc, "-0.002154107729") != NULL,
+              "self-teacher doc records exact consensus before/after numbers");
+        CHECK(strstr(wt_doc, "2602.20574") != NULL &&
+                  strstr(wt_doc, "2601.18734") != NULL,
+              "self-teacher doc cites the GATES and OPSD sources");
+        CHECK(strstr(wt_doc, "teacher_adapt_steps") != NULL &&
+                  strstr(wt_doc, "teacher_adapt_kl_weight") != NULL &&
+                  strstr(wt_doc, "+0.00619722746") != NULL &&
+                  strstr(wt_doc, "+0.001360536827") != NULL,
+              "self-teacher doc records the teacher-adaptation config and numbers");
+        CHECK(strstr(wt_doc, "2602.04942") != NULL &&
+                  strstr(wt_doc, "2608.08726") != NULL,
+              "self-teacher doc cites the pi-Distill and PAST sources");
+        CHECK(strstr(wt_doc, "not** a default win") != NULL ||
+                  strstr(wt_doc, "CONFIRMED_WEAKNESS (Phase 21 Lane 16)") != NULL,
+              "self-teacher doc marks adaptation as a confirmed weakness");
     }
     if (readme) {
         CHECK(strstr(readme, "-0.001490430") != NULL,
@@ -596,6 +1115,14 @@ static void test_doc_truthfulness(void)
         CHECK(strstr(readme, "drift_gain") != NULL &&
                   strstr(readme, "distill_gain") != NULL,
               "README separates drift from distillation");
+        CHECK(strstr(readme, "consensus_threshold") != NULL &&
+                  strstr(readme, "-0.005329191841") != NULL &&
+                  strstr(readme, "-0.002154107729") != NULL,
+              "README records the consensus losses honestly");
+        CHECK(strstr(readme, "teacher_adapt_steps") != NULL &&
+                  strstr(readme, "+0.00619722746") != NULL &&
+                  strstr(readme, "+0.001360536827") != NULL,
+              "README records the teacher-adaptation sweep honestly");
     }
     free(wt_doc);
     free(readme);
@@ -618,11 +1145,18 @@ int main(void)
     test_trajectory_rejection();
     test_outcome_weight();
     test_teacher_gate();
+    test_consensus_gate();
     test_full_run(tmpdir);
     test_sampled_marker_is_not_a_leak();
     test_tainted_prompt_aborts(tmpdir);
+    test_consensus_full_run(tmpdir);
     test_gate_fail_closed(tmpdir);
     test_gate_val_independent(tmpdir);
+    test_teacher_adapt_disabled();
+    test_teacher_adapt_accept_and_isolation();
+    test_teacher_adapt_rollback();
+    test_teacher_adapt_invalid_config();
+    test_teacher_adapt_full_run();
     test_doc_truthfulness();
 
     char rm[600];

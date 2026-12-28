@@ -30,18 +30,26 @@ it through the CLI and verifies the bounded ring in `streaming_output`.
 1. **`checkpoint_niah_ruler`** — builds multi-needle NIAH / RULER-style byte
    haystacks, scores each needle's 4-way query with a real `.wubu` checkpoint
    through `wubu_fast --eval-logprobs`, and tests accuracy against the 25%
-   chance baseline with a one-sided binomial test.
-2. **`paged_kv_curve`** — sweeps `--kvfs-pager-quant` (int4/int8/fp16) and page
+   chance baseline with a one-sided binomial test.  This is the unpaged probe:
+   it feeds the whole prompt and never evicts or reloads a page.
+2. **`checkpoint_niah_paged`** — the paged execution harness.  The haystack is
+   split into `--paged-page-bytes` pages written to disk with CRC32 headers,
+   only a pinned resident tail stays in RAM (`--paged-resident-frac`), and the
+   rest are evicted.  Evicted needles are scored only after their page is
+   retrieved and re-read from disk (`reloads`, `disk_reads`).  The report splits
+   `resident_recall` from `evicted_paged_recall` and fails if paging never
+   executed.  See [`LONGCTX_NIAH_RETRIEVAL.md`](LONGCTX_NIAH_RETRIEVAL.md) §5.
+3. **`paged_kv_curve`** — sweeps `--kvfs-pager-quant` (int4/int8/fp16) and page
    size at the full 1,048,576-token window. Each point reports measured
    `bytes_per_token` (pager bytes written / haystack tokens), `top1_recall`,
    `topk_recall` and payload verification. This is the KV bytes/token vs. recall
    curve generator.
-3. **`gate_ag`** — runs the live `--kv-recall-bench` and embeds the exact Gate AG
+4. **`gate_ag`** — runs the live `--kv-recall-bench` and embeds the exact Gate AG
    report (metrics + fixtures).
-4. **`streaming_output`** — runs `--stream-gen` against the same checkpoint and
+5. **`streaming_output`** — runs `--stream-gen` against the same checkpoint and
    checks the emitted byte count and bounded ring (`ring_count <= ring_slots`,
    `ring_generated == requested`).
-5. **`sniff`** (optional, `--with-sniff`) — runs the live D10/D11/D12 Gate S
+6. **`sniff`** (optional, `--with-sniff`) — runs the live D10/D11/D12 Gate S
    sniff suite on the same checkpoint. Each charge stays `CONFIRMED_WEAKNESS`
    unless the real checkpoint clears chance at `p < 0.05`.
 
@@ -72,7 +80,30 @@ trained for a deterministic fixture, not a production model.
 | **aggregate** | 4 | 2 / 4 | 50.0% | 25.0% | 0.2617 | **CONFIRMED_WEAKNESS** |
 
 Unless a real trained checkpoint clears chance at `p < 0.05`, the long-context
-recall claim is reported as `CONFIRMED_WEAKNESS` — never as a pass.
+recall claim is reported as `CONFIRMED_WEAKNESS` — never as a pass. This
+section is the unpaged probe (full prompt through `--eval-logprobs`); the
+previous `eval_scorecard` "evicted_paged" bucket was only a depth label and has
+been removed.
+
+### Paged NIAH execution harness (real checkpoint, real eviction + reload)
+
+`--context-bytes 2048,8192 --needles 2 --paged-needle-depths 0.1,0.9
+--paged-page-bytes 512 --paged-resident-frac 0.25 --paged-top-k 1`, with the
+working-set override `--ctx-len 3840 --max-ctx 3840 --attn-window 3840`:
+
+| Metric | Measured |
+| --- | --- |
+| pages written | 22 |
+| evictions | 15 |
+| reloads / disk_reads | 2 / 2 |
+| bytes written / read | 10,612 / 1,040 |
+| retrieval_hits / evicted | 2 / 2 |
+| evicted_reload_confirmed | 2 / 2 |
+| `resident_recall` | 0 / 2 (`0.0%`, `p = 1.0`) |
+| `evicted_paged_recall` | 0 / 2 (`0.0%`, `p = 1.0`) |
+| overall | 0 / 4 (`0.0%`, `p = 1.0`) |
+| `paging_executed` | true |
+| status | `CONFIRMED_WEAKNESS` |
 
 ### KV bytes/token vs. recall curve (1,048,576-token window, 16 needles)
 

@@ -891,6 +891,11 @@ static void self_teacher_print_usage(FILE *out)
         "  --outcome-weight-base F --outcome-weight-scale F\n"
         "  --outcome-weight-min F --outcome-weight-max F --advantage-eps F\n"
         "  --teacher-gate-margin F   required oracle-NLL gain to distill a position\n"
+        "  --consensus-samples N      tutor rollouts per question (k; <2 disables)\n"
+        "  --consensus-threshold F    required modal answer fraction in (0,1]\n"
+        "  --teacher-adapt-steps N    privileged teacher adaptation updates per step\n"
+        "  --teacher-adapt-lr F       teacher adaptation learning rate\n"
+        "  --teacher-adapt-kl-weight F  teacher proximity KL toward frozen student\n"
         "  --drift-control 0|1        measure the matched zero-kept control run\n"
         "  --layers N --d-model N --heads N --d-ff N --vocab N --ctx N\n"
         "  --corpus-bytes N --eval-tokens N --eval-stride N\n"
@@ -1052,6 +1057,26 @@ static int self_teacher_set_kv(WuBuWizardSelfTeacherConfig *cfg,
     if (strcmp(key, "teacher_gate_margin") == 0) {
         if (parse_double(val, &d) != 0) return -1;
         cfg->teacher_gate_margin = d; return 0;
+    }
+    if (strcmp(key, "consensus_samples") == 0) {
+        if (parse_u64(val, &u) != 0) return -1;
+        cfg->consensus_samples = (uint32_t)u; return 0;
+    }
+    if (strcmp(key, "consensus_threshold") == 0) {
+        if (parse_double(val, &d) != 0) return -1;
+        cfg->consensus_threshold = d; return 0;
+    }
+    if (strcmp(key, "teacher_adapt_steps") == 0) {
+        if (parse_u64(val, &u) != 0) return -1;
+        cfg->teacher_adapt_steps = (uint32_t)u; return 0;
+    }
+    if (strcmp(key, "teacher_adapt_lr") == 0) {
+        if (parse_double(val, &d) != 0) return -1;
+        cfg->teacher_adapt_lr = d; return 0;
+    }
+    if (strcmp(key, "teacher_adapt_kl_weight") == 0) {
+        if (parse_double(val, &d) != 0) return -1;
+        cfg->teacher_adapt_kl_weight = d; return 0;
     }
     if (strcmp(key, "drift_control") == 0) {
         if (parse_u64(val, &u) != 0) return -1;

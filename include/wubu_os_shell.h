@@ -27,6 +27,8 @@
 #include <stdint.h>
 
 #include "wubu_os_exec_allow.h"
+#include "wubu_os_landlock.h"
+#include "wubu_os_proc_group.h"
 #include "wubu_os_seccomp.h"
 
 #ifdef __cplusplus
@@ -72,6 +74,12 @@ typedef struct {
     bool     allow_background;       /* allow & background jobs (then reap) */
     bool     allow_compound;         /* allow ; && || | chains              */
     bool     allow_redirect;         /* allow < > redirections inside root  */
+    /* Legacy compatibility opt-in, NOT confined.  When no exec-allow policy
+     * is attached, the default is to fail closed (every action is denied).
+     * Setting this true restores the pre-fail-closed contract: the implicit
+     * interpreter-only view authorizes the launch and the child resolves
+     * commands from the ordinary host PATH.  Documented as not confined. */
+    bool     allow_unconfined_exec;
     bool     journal_sync;           /* fsync journal/telemetry writes      */
     bool     telemetry_enabled;      /* NDJSON action + resource telemetry  */
     char     deny_commands[WUBU_OS_SHELL_DENY_MAX][WUBU_OS_SHELL_DENY_LEN];
@@ -168,6 +176,14 @@ typedef struct {
     /* Optional caller-owned seccomp policy.  When attached, the child
      * installs it immediately before fexecve; an install failure is fatal. */
     const WuBuOSSeccompPolicy *seccomp_policy;
+    /* Optional caller-owned Landlock domain.  When attached, the child
+     * enforces it after chdir and before fexecve; failure refuses to exec. */
+    WuBuOSLandlockDomain *landlock_domain;
+    /* Optional caller-owned process-group confinement table.  When attached,
+     * each command child is enrolled as a task and manager cleanup signals
+     * route through wubu_os_proc_group_killpg(). */
+    WuBuOSProcGroup *proc_group;
+    uint64_t proc_group_task_id;
     WuBuOSShellStats stats;
 } WuBuOSShellSession;
 
@@ -186,6 +202,17 @@ int  wubu_os_shell_session_attach_exec_allow(WuBuOSShellSession *session,
  * fails closed if installation fails. */
 int  wubu_os_shell_session_attach_seccomp(WuBuOSShellSession *session,
                                           const WuBuOSSeccompPolicy *policy);
+/* Attach (or clear with NULL) a caller-owned Landlock domain.  When attached,
+ * every child enforces it before fexecve and fails closed on any error. */
+int  wubu_os_shell_session_attach_landlock(WuBuOSShellSession *session,
+                                           WuBuOSLandlockDomain *domain);
+/* Attach (or clear with NULL) a caller-owned process-group confinement table
+ * and task id.  When attached, each spawned command's process group is
+ * enrolled before execution and released after reaping; manager cleanup
+ * signals are checked and routed through the module. */
+int  wubu_os_shell_session_attach_proc_group(WuBuOSShellSession *session,
+                                             WuBuOSProcGroup *group,
+                                             uint64_t task_id);
 int  wubu_os_shell_session_cancel(WuBuOSShellSession *session);
 int  wubu_os_shell_session_close(WuBuOSShellSession *session);
 

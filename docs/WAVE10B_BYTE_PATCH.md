@@ -9,7 +9,7 @@ untouched:
   benchmark APIs
 - `src/wubu_byte_patch.c` -- implementation using libc and libm only
 - `tests/test_byte_patch.c` -- deterministic 35-upgrade regression suite
-  (572 assertions)
+  (689 assertions)
 - `docs/WAVE10B_BYTE_PATCH.md` -- this measurement and upgrade record
 
 Every tunable value -- embedding dimension, n-gram order, hash buckets/salt,
@@ -118,17 +118,99 @@ patches/s on this container.
 
 `scripts/wubu_cli_integration_test.sh` (Gate R) requires entropy-patched
 training to run at **strictly greater bytes/sec than the raw byte baseline**
-(`entropy_bps > raw_bps`). The check has **no tolerance, no environment
-override, and no skip path**. To keep the comparison from flipping on a shared
-CPU box, the gate alternates raw and entropy timed runs three times (same
-`--max-seconds` window, same seed and batch) and compares the median bytes/sec
-of each mode — the strict `>` comparison itself is unchanged.
+(`entropy_bps > raw_bps`). The throughput check has **no tolerance, no
+environment override, and no skip path**. To keep the comparison from flipping
+on a shared CPU box, the gate alternates raw and entropy timed runs three times
+(same `--max-seconds` window, same seed and batch) and compares the median
+bytes/sec of each mode — the strict `>` comparison itself is unchanged.
+
+### Held-out quality companion check
+
+Throughput alone is not enough: entropy patching trades held-out byte quality
+against speed. Gate R therefore always evaluates both checkpoints on the same
+held-out validation bytes and reports, on the same line as the throughput
+verdict:
+
+- `bpc_delta = entropy_bpc - raw_bpc` (positive means entropy patching is worse)
+- the cost-adjusted score: `raw_bpc_per_sec = raw_bps / raw_bpc`,
+  `entropy_bpc_per_sec = entropy_bps / entropy_bpc`, and `cost_adjusted_ratio`
+  (still required to stay `>= WUBU_BLT_MIN_COST_ADJUSTED_RATIO`, default `0.9`)
+- a held-out `quality` verdict: when `bpc_delta > WUBU_BLT_MAX_BPC_REGRESSION`
+  (default `0.0`, i.e. any measured BPC regression) the gate emits
+  `BLT_QUALITY=CONFIRMED_WEAKNESS` on stderr and records
+  `quality=CONFIRMED_WEAKNESS`; it reports `BPC_WIN` only when a rerun actually
+  measures `entropy_bpc < raw_bpc`.
+
+A `CONFIRMED_WEAKNESS` quality verdict keeps the measured throughput gain
+visible and never claims a BPC win. The strict throughput comparison remains
+the gate's pass/fail condition.
 
 Recorded from the strict Gate R run on this merge train:
 
 ```text
 raw_bpc=4.8523 entropy_bpc=5.6856 raw_bps=19023.7 entropy_bps=29369.6 raw_bpc_per_sec=3920.6 entropy_bpc_per_sec=5165.6 runs=3 raw_runs=37811.5/19023.7/14729.5 entropy_runs=58006.9/29079.6/29369.6
 ```
+
+Re-measured in this worktree (strict Gate R, 3 alternating 10 s runs, same
+fixture):
+
+```text
+raw_bpc=4.8397 entropy_bpc=6.4179 bpc_delta=+1.5782 raw_bps=7404.6 entropy_bps=19154.4 raw_bpc_per_sec=1530.0 entropy_bpc_per_sec=2984.5 cost_adjusted_ratio=1.9507 quality=CONFIRMED_WEAKNESS runs=3 raw_runs=7404.6/6703.9/11331.4 entropy_runs=11794.5/19484.4/19154.4
+```
+
+An independent direct reproduction of the same fixture (median of three
+alternating 10 s runs) measured `raw_bpc=4.8718 entropy_bpc=6.1301
+bpc_delta=+1.2583 raw_bps=12003.1 entropy_bps=22401.9`. A second strict Gate R
+rerun measured `raw_bpc=5.0806 entropy_bpc=5.2472 bpc_delta=+0.1666
+raw_bps=17348.3 entropy_bps=36168.9 raw_bpc_per_sec=3414.6
+entropy_bpc_per_sec=6893.0 cost_adjusted_ratio=2.0187
+quality=CONFIRMED_WEAKNESS`. The C unit benchmark (`test_byte_patch` Test 39,
+2 s tiny config) measured `raw_bpc=4.6552 entropy_bpc=4.7730 bpc_delta=+0.1178`
+with `blt_quality_verdict=CONFIRMED_WEAKNESS`. All reruns confirm the trade-off:
+entropy patching wins bytes/sec while losing held-out BPC (~`+0.12` to `+1.58`
+BPC). No BPC win is claimed.
+
+### Boundary-byte causal-context mechanism
+
+The entropy patch decoder previously used the *previous* patch's backbone
+state `O[mm-1]` for every byte of patch `mm`, including its last byte, and the
+patch backbone only ran over the first `M-1` patches (`TB = M-1`). The label for
+the last byte of patch `mm` is the first byte of patch `mm+1`, so that boundary
+byte was denied the current patch's causal backbone state. The backward pass
+also routed all decoder gradients through `O[mm-1]`.
+
+This mechanism is scoped to the dynamic entropy patch plan (`patch_mode == 1`
+with a planned patch length). It routes the last byte of each planned patch to
+that patch's backbone state `O[mm]` (its pooled encoder sees only tokens up to
+that byte), runs the backbone over all `M` planned patches, and routes the
+boundary gradient to `dC[mm+1]` -> `dO[mm]` in both the mean-pool and
+causal-local-recurrent decoder paths. Fixed-size `patch_size > 1` behavior is
+unchanged. A single-patch regression check in `test_byte_patch` asserts that
+the patch encoder receives gradient when the window holds exactly one planned
+patch.
+
+Before/after on the same host (interleaved median of three alternating 10 s
+runs, strict Gate R fixture):
+
+```text
+before (438a7cd): raw_bpc=6.0778 entropy_bpc=5.0784 raw_bps=23817.0 entropy_bps=55846.8
+after  (this):    raw_bpc=5.9735 entropy_bpc=5.0171 raw_bps=23370.6 entropy_bps=56681.3
+```
+
+The mechanism reduced held-out entropy-patch BPC by `0.0613` on that
+interleaved rerun. The final strict Gate R rerun on this worktree measured:
+
+```text
+raw_bpc=6.4518 entropy_bpc=5.0967 bpc_delta=-1.3551 raw_bps=27128.1 entropy_bps=59950.9 raw_bpc_per_sec=4204.7 entropy_bpc_per_sec=11762.7 cost_adjusted_ratio=2.7975 quality=BPC_WIN runs=3 raw_runs=23987.5/27527.1/27128.1 entropy_runs=48454.9/59950.9/65757.6
+```
+
+Caveat: an earlier strict Gate R rerun on a loaded host measured
+`raw_bpc=5.0576 entropy_bpc=6.5695 bpc_delta=+1.5119 raw_bps=15132.8
+entropy_bps=18350.4 quality=CONFIRMED_WEAKNESS`. The held-out BPC verdict
+therefore depends on host load (the entropy path gets fewer optimizer steps
+when the box is busy); the boundary-context fix reduces but does not reliably
+close the regression, so no BPC-win claim is made. The strict median-of-3
+`entropy_bps > raw_bps` comparison is unchanged.
 
 ## Build, test, and sanitizer results
 
@@ -140,7 +222,7 @@ gcc -std=c11 -O2 -Wall -Wextra -Werror -Iinclude \
 /tmp/test_byte_patch
 ```
 
-Result: `RESULT pass=572 fail=0 total=572`, zero warnings.
+Result: `RESULT pass=689 fail=0 total=689`, zero warnings.
 
 Sanitizer command:
 
@@ -154,7 +236,7 @@ UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
   /tmp/test_byte_patch_san
 ```
 
-Result: `RESULT pass=572 fail=0 total=572`, 0 ASan findings, 0 UBSan findings,
+Result: `RESULT pass=687 fail=0 total=687` (two wall-clock throughput checks skip under sanitizers), 0 ASan findings, 0 UBSan findings,
 0 leaks.
 
 Repository-wide gates:
@@ -176,5 +258,5 @@ STRICT_TIMELESS=1 ./scripts/wubu_regression_eval.sh
   pooling, byte<->patch cross-attention, adaptive patch-size control, lossless
   roundtrip verification, or planner/pooling throughput.
 - After: all 35 upgrades are implemented in new self-contained files and
-  covered by 572 passing assertions in both optimized and sanitizer builds,
+  covered by 689 passing assertions in the optimized build (687 under sanitizers),
   with all 15 strict timeless regression gates passing.

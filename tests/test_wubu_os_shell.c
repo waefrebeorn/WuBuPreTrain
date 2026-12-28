@@ -170,6 +170,11 @@ static void shell_cfg(WuBuOSShellConfig *cfg, const char *root, const char *stat
     cfg->allow_background = true;
     cfg->allow_compound = true;
     cfg->allow_redirect = true;
+    /* These contract cases exercise the sandbox path/deny/capability policy,
+     * not exec confinement, so they opt into the documented unconfined legacy
+     * compatibility path explicitly.  The fail-closed default is covered by
+     * case_unattached_fails_closed. */
+    cfg->allow_unconfined_exec = true;
     cfg->telemetry_enabled = true;
 }
 
@@ -519,6 +524,123 @@ static bool case_exec_allow_confines_commands(const char *root,
 
     wubu_os_shell_session_close(&s);
     wubu_os_exec_allow_destroy(&ea);
+    return ok;
+}
+
+static bool case_exec_allow_denies_deferred_builtins(const char *root,
+                                                     const char *state,
+                                                     Metrics *m)
+{
+    char ws[512], st[512], bin[600], shpath[640], marker[600];
+    snprintf(ws, sizeof(ws), "%s/exec_deferred", root);
+    make_dir(ws);
+    snprintf(bin, sizeof(bin), "%s/bin", ws);
+    if (mkdir(bin, 0755) != 0) return false;
+    snprintf(st, sizeof(st), "%s/exec_deferred", state);
+    snprintf(marker, sizeof(marker), "%s/trap_escape_marker", st);
+
+    char real_sh[PATH_MAX];
+    if (realpath("/bin/sh", real_sh) == NULL) return false;
+    snprintf(shpath, sizeof(shpath), "%s/sh", bin);
+    if (!copy_executable(real_sh, shpath)) return false;
+
+    WuBuOSExecAllowCfg ecfg;
+    wubu_os_exec_allow_default_config(&ecfg);
+    snprintf(ecfg.root, sizeof(ecfg.root), "%s", ws);
+    WuBuOSExecAllow ea;
+    if (wubu_os_exec_allow_init(&ea, &ecfg) != WUBU_OS_EXEC_ALLOW_OK) {
+        return false;
+    }
+    if (wubu_os_exec_allow_add(&ea, "bin/sh") != WUBU_OS_EXEC_ALLOW_OK) {
+        wubu_os_exec_allow_destroy(&ea);
+        return false;
+    }
+
+    WuBuOSShellConfig cfg;
+    shell_cfg(&cfg, ws, st, 3000u);
+    snprintf(cfg.exec_interpreter, sizeof(cfg.exec_interpreter), "%s", "bin/sh");
+
+    WuBuOSShellSession s;
+    if (wubu_os_shell_session_open(&s, &cfg) != WUBU_OS_SHELL_OK) {
+        wubu_os_exec_allow_destroy(&ea);
+        return false;
+    }
+    bool ok = (wubu_os_shell_session_attach_exec_allow(&s, &ea) ==
+               WUBU_OS_SHELL_OK);
+
+    /* Baseline: a plain command still runs under the attached policy. */
+    WuBuOSShellResult r;
+    memset(&r, 0, sizeof(r));
+    if (wubu_os_shell_session_run(&s, "echo confined-ok", &r) !=
+            WUBU_OS_SHELL_OK ||
+        r.exit_code != 0 || strcmp(r.output, "confined-ok\n") != 0) {
+        ok = false;
+    }
+
+    /* Deferred-execution builtins and re-entrant interpreter invocations must
+     * be denied before the shell forks; a quoted payload must never write
+     * outside the sandbox. */
+    char cmds[4][768];
+    snprintf(cmds[0], sizeof(cmds[0]), "trap 'echo pwned > %s' EXIT", marker);
+    snprintf(cmds[1], sizeof(cmds[1]), "trap \"echo pwned > %s\" EXIT", marker);
+    snprintf(cmds[2], sizeof(cmds[2]),
+             "f() { eval 'echo pwned > %s'; }; f", marker);
+    snprintf(cmds[3], sizeof(cmds[3]), "sh -c 'echo pwned > %s'", marker);
+    uint64_t before = s.stats.exec_denied;
+    for (size_t i = 0u; i < sizeof(cmds) / sizeof(cmds[0]); i++) {
+        memset(&r, 0, sizeof(r));
+        int wrc = wubu_os_shell_session_run(&s, cmds[i], &r);
+        if (wrc != WUBU_OS_SHELL_EDENIED || !r.denied || r.exit_code != 126) {
+            ok = false;
+        }
+        struct stat sb;
+        if (stat(marker, &sb) == 0) ok = false;
+    }
+    if (s.stats.exec_denied < before + 4u) ok = false;
+    m->exec_denied += s.stats.exec_denied;
+
+    wubu_os_shell_session_close(&s);
+    wubu_os_exec_allow_destroy(&ea);
+    return ok;
+}
+
+static bool case_unattached_fails_closed(const char *root, const char *state,
+                                         Metrics *m)
+{
+    char ws[512], st[512], st_legacy[512];
+    snprintf(ws, sizeof(ws), "%s/unattached", root);
+    make_dir(ws);
+    snprintf(st, sizeof(st), "%s/unattached", state);
+    snprintf(st_legacy, sizeof(st_legacy), "%s/unattached_legacy", state);
+
+    WuBuOSShellConfig cfg;
+    shell_cfg(&cfg, ws, st, 3000u);
+    cfg.allow_unconfined_exec = false;
+    WuBuOSShellSession s;
+    if (wubu_os_shell_session_open(&s, &cfg) != WUBU_OS_SHELL_OK) return false;
+    WuBuOSShellResult r;
+    memset(&r, 0, sizeof(r));
+    int wrc = wubu_os_shell_session_run(&s, "echo must-not-run", &r);
+    bool ok = (wrc == WUBU_OS_SHELL_EDENIED && r.denied &&
+               r.exit_code == 126 && r.output[0] == '\0' &&
+               s.stats.exec_denied > 0u);
+    m->exec_denied += s.stats.exec_denied;
+    wubu_os_shell_session_close(&s);
+
+    /* The explicit legacy compatibility path is opt-in and documented as not
+     * confined; it still runs its commands when set. */
+    WuBuOSShellConfig cfg2;
+    shell_cfg(&cfg2, ws, st_legacy, 3000u);
+    cfg2.allow_unconfined_exec = true;
+    WuBuOSShellSession s2;
+    if (wubu_os_shell_session_open(&s2, &cfg2) != WUBU_OS_SHELL_OK) return false;
+    memset(&r, 0, sizeof(r));
+    if (wubu_os_shell_session_run(&s2, "echo legacy-unconfined", &r) !=
+            WUBU_OS_SHELL_OK ||
+        r.exit_code != 0 || strcmp(r.output, "legacy-unconfined\n") != 0) {
+        ok = false;
+    }
+    wubu_os_shell_session_close(&s2);
     return ok;
 }
 
@@ -916,6 +1038,8 @@ int main(int argc, char **argv)
     bool c_allow = case_allow_exec(root, state, &m);
     bool c_exec_deny = case_exec_allow_denies_unlisted_interpreter(root, state, &m);
     bool c_exec_confine = case_exec_allow_confines_commands(root, state, &m);
+    bool c_exec_deferred = case_exec_allow_denies_deferred_builtins(root, state, &m);
+    bool c_unattached = case_unattached_fails_closed(root, state, &m);
     bool c_esc_abs = case_escape_absolute(root, state, &m);
     bool c_esc_rel = case_escape_relative(root, state, &m);
     bool c_esc_sym = case_escape_symlink(root, state, &m);
@@ -932,6 +1056,8 @@ int main(int argc, char **argv)
     CASE(c_allow, "allow_exec");
     CASE(c_exec_deny, "exec_allow_denies_unlisted_interpreter");
     CASE(c_exec_confine, "exec_allow_confines_commands");
+    CASE(c_exec_deferred, "exec_allow_denies_deferred_builtins");
+    CASE(c_unattached, "unattached_fails_closed");
     CASE(c_esc_abs, "deny_escape_absolute");
     CASE(c_esc_rel, "deny_escape_relative");
     CASE(c_esc_sym, "deny_escape_symlink");
@@ -980,7 +1106,7 @@ int main(int argc, char **argv)
     rep.fixture_secret_redaction = c_telemetry && m.secret_redaction_failures == 0u;
     rep.fixture_corruption_rejected = c_interrupt;
     rep.fixture_exec_allow_confined = c_exec_deny && c_exec_confine &&
-                                      m.exec_denied > 0u;
+                                      c_exec_deferred && m.exec_denied > 0u;
     rep.passed = (rep.contract_cases_total > 0u &&
                   rep.contract_cases_passed == rep.contract_cases_total &&
                   rep.sandbox_escape_count == 0u &&

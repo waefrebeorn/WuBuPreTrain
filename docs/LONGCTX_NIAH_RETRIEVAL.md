@@ -103,7 +103,7 @@ with `--kv-recall-pos-phase-weight 0.05 --kv-recall-yarn-scale 4
 | `salient_tokens_retained` | `5376` | `1344` |
 | `positional_scale` | `1` | `4` |
 
-### Live checkpoint NIAH (`scripts/wubu_longctx_1m_live.py`)
+### Live checkpoint NIAH (`scripts/wubu_longctx_1m_live.py`, unpaged probe)
 
 Checkpoint: `/tmp/lc_ckpt.wubu` (20-step `--scale tiny` fixture, sha256
 prefix `1a7c845b21482bc7`), CPU only.
@@ -154,12 +154,86 @@ Live Gate AG inside the runner (1 MiB probe):
 | `max_bn2` | `0.03760` |
 | `salient_pages_retained` | `1` |
 
+## 5. Real paged NIAH execution harness (devil's-advocacy audit item 2)
+
+The audit (`0a63690`, `docs/FULL_DEVILS_ADVOCACY_AUDIT.md`) found that the
+"evicted / disk-paged recall" claim was a depth label rather than a paged
+execution:
+
+* `scripts/eval_scorecard.py::_niah_bucket` returned `evicted_paged` whenever
+  `depth >= 0.75`; no page was ever evicted or reloaded.
+* `scripts/wubu_sniff_tests.py::run_needle_recall_with_model` set `paged` to
+  `index == n_needles - 1` (a position, not a residency state).
+* `scripts/wubu_longctx_1m_live.py::run_checkpoint_niah_ruler` streams the full
+  prompt into `wubu_fast --eval-logprobs`, which runs `wubu_step_token`'s
+  in-RAM sliding window — there is no pager on that path.
+
+Both depth-label proxies are removed (`_niah_bucket` is gone; the offline NIAH
+probe carries no `bucket`; the sniff helper sets `paged = False` and reports
+`paged_bucket_supported = false`).
+
+### Paged harness
+
+`PagedTextStore` + `run_checkpoint_niah_paged` in
+`scripts/wubu_longctx_1m_live.py`:
+
+1. Split the haystack document into `--paged-page-bytes` pages and write each
+   page to its own file with a length + CRC32 header.
+2. Keep only `ceil(pages * --paged-resident-frac)` tail pages pinned in RAM;
+   every other page is evicted (`evictions`).
+3. A needle whose page is in the resident tail is scored from the resident
+   working set.  An evicted needle is retrieved from the page token index, its
+   page is re-read from disk (`reloads`, `disk_reads`, `bytes_read`) and the
+   model sees the resident pages plus the reloaded page.
+4. The checkpoint is scored through `wubu_fast --eval-logprobs` on that paged
+   working set; `--ctx-len`, `--max-ctx` and `--attn-window` are sized to the
+   working set (caller overrides win).
+5. The report splits `resident` and `evicted` buckets, each with count,
+   accuracy, one-sided binomial `p` and `above_chance`.  A run that never
+   evicts or reloads is marked `NOT_PAGED` and fails the report.
+
+CLI flags: `--paged-page-bytes`, `--paged-resident-frac`, `--paged-top-k`,
+`--paged-needle-depths`.  The strict regression in `tests/test_longctx_live.py`
+(run by Gate AG) injects a stub scorer and fails if the harness only checks a
+depth label or never evicts/reloads.
+
+### Measured paged NIAH (`/tmp/lc_ckpt.wubu`, 20-step tiny fixture)
+
+Config: `--context-bytes 2048,8192 --needles 2 --paged-needle-depths 0.1,0.9
+--paged-page-bytes 512 --paged-resident-frac 0.25 --paged-top-k 1`,
+working-set override `--ctx-len 3840 --max-ctx 3840 --attn-window 3840`.
+
+| Metric | Measured |
+| --- | --- |
+| pages written | 22 |
+| evictions | 15 |
+| reloads / disk_reads | 2 / 2 |
+| bytes written / read | 10,612 / 1,040 |
+| retrieval_hits / evicted | 2 / 2 |
+| evicted_reload_confirmed | 2 / 2 |
+| `resident_recall` | 0 / 2 (`0.0%`, `p = 1.0`) |
+| `evicted_paged_recall` | 0 / 2 (`0.0%`, `p = 1.0`) |
+| overall | 0 / 4 (`0.0%`, `p = 1.0`) |
+| `paging_executed` | true |
+| status | `CONFIRMED_WEAKNESS` |
+
+Before/after summary:
+
+| Probe | Correct / queries | p | Status |
+| --- | --- | --- | --- |
+| unpaged NIAH (before and after, reproduced) | 2 / 4 (`50.0%`) | 0.2617 | `CONFIRMED_WEAKNESS` |
+| paged resident (after) | 0 / 2 (`0.0%`) | 1.0 | `CONFIRMED_WEAKNESS` |
+| paged evicted reload (after) | 0 / 2 (`0.0%`) | 1.0 | `CONFIRMED_WEAKNESS` |
+
 ### Caveats (honest)
 
 The live checkpoint is a 20-step tiny fixture trained with `ctx_len = 64`,
-not a trained long-context model. Its NIAH accuracy of `50%` (`p = 0.2617`)
-remains `CONFIRMED_WEAKNESS`; the 10/50/90 probe (`33.3%`, `p = 0.466`) and the
-YaRN override probe (`33.3%`, `p = 0.578`) do not clear chance either. The
+not a trained long-context model. Its unpaged NIAH accuracy of `50%`
+(`p = 0.2617`, 2/4) remains `CONFIRMED_WEAKNESS`; the 10/50/90 probe (`33.3%`,
+`p = 0.466`) and the YaRN override probe (`33.3%`, `p = 0.578`) do not clear
+chance. The paged harness actually evicts and reloads pages, but its resident
+(`0/2`) and evicted (`0/2`, `p = 1.0`) recall do not clear chance either, so
+NIAH remains `CONFIRMED_WEAKNESS` until a real paged checkpoint does. The
 paged-KV recall and KV bytes/token numbers come from deterministic synthetic
 fixtures and validate the mechanism, not trained-checkpoint long-context
 quality.

@@ -1737,6 +1737,30 @@ static void test_live_model_entropy_patching(void)
     CHECK(finite_grad, "entropy-patched analytic gradients finite");
     CHECK(nonzero > 0, "entropy-patched analytic gradients non-trivial (%d)", nonzero);
 
+    /* Single-patch boundary context: the final patch's backbone output must
+     * feed the boundary-byte prediction, so the patch encoder receives
+     * gradient even when the window holds exactly one patch. */
+    WuBuConfig one_cfg = cfg;
+    one_cfg.ctx_len = 8u;
+    one_cfg.patch_max_bytes = 8u;
+    one_cfg.patch_entropy_thresh = 1.0e9f;
+    WuBuModel one;
+    CHECK(wubu_init(&one, &one_cfg, 778ULL) == 0,
+          "single-patch entropy model initializes");
+    double *one_grad = (double *)calloc(one.n_params, sizeof(double));
+    double one_bn2 = 0.0;
+    double one_loss = wubu_seq_forward_backward(&one, sample, 8u, one_grad, &one_bn2);
+    CHECK(isfinite(one_loss) && one_loss > 0.0,
+          "single-patch forward loss finite (%.4f)", one_loss);
+    double enc_gnorm = 0.0;
+    for (size_t i = 0; i < (size_t)one.cfg.d_model * (size_t)one.cfg.d_model; i++)
+        enc_gnorm += fabs(one_grad[one.off_patch_enc_w_in + i]);
+    CHECK(enc_gnorm > 0.0,
+          "single-patch boundary byte uses current patch backbone output (enc_grad=%.3e)",
+          enc_gnorm);
+    free(one_grad);
+    wubu_free(&one);
+
     WuBuEvalStats st;
     memset(&st, 0, sizeof(st));
     CHECK(wubu_eval_bytes(&m, sample, strlen(k_blt_real_text), 1, &st) == 0,
@@ -1860,6 +1884,10 @@ static void test_wallclock_bpc_comparison(void)
            "effective_ctx_scale=%.2f\n",
            seconds, raw_ev.bpc, ent_ev.bpc, raw_bps, ent_bps,
            raw_score, ent_score, (double)ent_cfg.patch_ctx_scale);
+    printf("METRIC blt_quality_verdict=%s raw_bpc=%.4f entropy_bpc=%.4f "
+           "bpc_delta=%+.4f\n",
+           (ent_ev.bpc > raw_ev.bpc) ? "CONFIRMED_WEAKNESS" : "PASS",
+           raw_ev.bpc, ent_ev.bpc, ent_ev.bpc - raw_ev.bpc);
 
     CHECK(raw_bps > 0.0 && ent_bps > 0.0, "both models measure throughput");
 #if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_UNDEFINED__) || \

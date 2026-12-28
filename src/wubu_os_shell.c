@@ -666,8 +666,10 @@ static bool shell_token_is_pathlike(const char *tok)
 }
 
 /* Reject command strings whose command-position path words are not authorized
- * by the attached exec policy, and shell builtins that can execute arbitrary
- * commands.  Bare command names are resolved through the restricted PATH
+ * by the attached exec policy, shell builtins that can execute or defer
+ * execution of arbitrary quoted payloads, and re-entry into the configured
+ * shell interpreter (a quoted `-c` payload would otherwise hide from this
+ * static scan).  Bare command names are resolved through the restricted PATH
  * built from the same allow list. */
 static bool shell_exec_allow_validate(WuBuOSShellSession *s, const char *cmd,
                                       char *reason, size_t reason_cap)
@@ -688,33 +690,54 @@ static bool shell_exec_allow_validate(WuBuOSShellSession *s, const char *cmd,
         return false;
     }
 
+    /* Builtins that execute code immediately (eval/exec/command/builtin/./source)
+     * or defer it to a quoted payload (trap, alias, functions). */
     static const char *const exec_builtins[] = {
-        "eval", "exec", "command", "builtin", ".", "source"
+        "eval", "exec", "command", "builtin", ".", "source",
+        "trap", "alias", "unalias", "enable", "fc", "function"
     };
-    static const char *const keywords[] = {
-        "if", "then", "else", "elif", "fi", "do", "done", "while", "until",
-        "for", "case", "esac", "{", "}", "!", "(", "time"
+    static const char *const prefix_keywords[] = {
+        "if", "then", "else", "elif", "do", "while", "until",
+        "for", "case", "{", "}", "!", "(", ")", "time"
     };
 
+    const char *interp_base = strrchr(s->cfg.exec_interpreter, '/');
+    interp_base = interp_base ? interp_base + 1 : s->cfg.exec_interpreter;
+
     bool expect_cmd = true;
+    bool skip_redirect_target = false;
     for (uint32_t i = 0u; i < t.count; i++) {
         if (t.kind[i] == SHELL_TOK_COMPOUND || t.kind[i] == SHELL_TOK_BACKGROUND) {
             expect_cmd = true;
+            skip_redirect_target = false;
             continue;
         }
-        if (t.kind[i] != SHELL_TOK_WORD || !expect_cmd) continue;
+        if (t.kind[i] == SHELL_TOK_REDIRECT) {
+            if (expect_cmd) skip_redirect_target = true;
+            continue;
+        }
+        if (t.kind[i] != SHELL_TOK_WORD) continue;
+        if (skip_redirect_target) {
+            skip_redirect_target = false;
+            continue;
+        }
         const char *tok = t.word[i];
-        const char *eq = strchr(tok, '=');
-        if (eq && eq > tok) continue; /* env assignment; command still due */
 
-        bool is_keyword = false;
-        for (size_t k = 0u; k < sizeof(keywords) / sizeof(keywords[0]); k++) {
-            if (strcmp(tok, keywords[k]) == 0) {
-                is_keyword = true;
+        bool is_prefix = false;
+        for (size_t k = 0u;
+             k < sizeof(prefix_keywords) / sizeof(prefix_keywords[0]); k++) {
+            if (strcmp(tok, prefix_keywords[k]) == 0) {
+                is_prefix = true;
                 break;
             }
         }
-        if (is_keyword) continue;
+        if (is_prefix) {
+            expect_cmd = true;
+            continue;
+        }
+        if (!expect_cmd) continue;
+        const char *eq = strchr(tok, '=');
+        if (eq && eq > tok) continue; /* env assignment; command still due */
 
         for (size_t k = 0u; k < sizeof(exec_builtins) / sizeof(exec_builtins[0]); k++) {
             if (strcmp(tok, exec_builtins[k]) == 0) {
@@ -722,6 +745,23 @@ static bool shell_exec_allow_validate(WuBuOSShellSession *s, const char *cmd,
                          "shell builtin denied under exec allow: %.40s", tok);
                 return false;
             }
+        }
+
+        /* Function definition `name() { ...; }`: the body starts a fresh
+         * command sequence, so keep validating words inside it. */
+        size_t tlen = strlen(tok);
+        if (tlen >= 3u && strcmp(tok + tlen - 2u, "()") == 0) {
+            expect_cmd = true;
+            continue;
+        }
+
+        const char *base = strrchr(tok, '/');
+        base = base ? base + 1 : tok;
+        if (interp_base[0] != '\0' && strcmp(base, interp_base) == 0) {
+            snprintf(reason, reason_cap,
+                     "re-entrant shell interpreter denied under exec allow: %.40s",
+                     tok);
+            return false;
         }
 
         if (shell_token_is_pathlike(tok)) {
@@ -1250,6 +1290,7 @@ void wubu_os_shell_default_config(WuBuOSShellConfig *cfg)
     cfg->allow_background       = true;
     cfg->allow_compound         = true;
     cfg->allow_redirect         = true;
+    cfg->allow_unconfined_exec  = false;
     cfg->journal_sync           = false;
     cfg->telemetry_enabled      = true;
     cfg->deny_command_count     = 0u;
@@ -1321,13 +1362,29 @@ static uint64_t shell_rusage_cpu_us(const struct rusage *ru)
     return sec * 1000000ull + usec;
 }
 
+/* Signal the command process group.  When a process-group confinement table
+ * is attached, the signal is checked and routed through the module so a denied
+ * request never reaches kill(2). */
+static void shell_signal_group(WuBuOSShellSession *s, pid_t pgid, int sig)
+{
+    if (pgid <= 0) return;
+    if (s->proc_group) {
+        WuBuOSProcGroupDecision decision;
+        (void)wubu_os_proc_group_killpg(s->proc_group, s->proc_group_task_id,
+                                        (int32_t)pgid, sig, &decision);
+        return;
+    }
+    (void)kill(-pgid, sig);
+}
+
 /* Kill the whole process group and reap every descendant reparented to us. */
-static uint64_t shell_reap_group(pid_t pgid, pid_t direct_pid, bool *leftover)
+static uint64_t shell_reap_group(WuBuOSShellSession *s, pid_t pgid,
+                                 pid_t direct_pid, bool *leftover)
 {
     uint64_t reaped = 0u;
 
     for (int attempt = 0; attempt < 400; attempt++) {
-        if (pgid > 0) (void)kill(-pgid, SIGKILL);
+        if (pgid > 0) shell_signal_group(s, pgid, SIGKILL);
         bool any = false;
         for (;;) {
             int st = 0;
@@ -1383,6 +1440,8 @@ static int shell_exec_command(WuBuOSShellSession *s, const char *cmd,
     if (s->exec_allow && s->exec_path_ready) {
         snprintf(env_path, sizeof(env_path), "PATH=%s", s->exec_path_dir);
     } else {
+        /* Only the explicit legacy compatibility mode (allow_unconfined_exec)
+         * reaches this branch; it is documented as not confined. */
         snprintf(env_path, sizeof(env_path), "PATH=/usr/local/bin:/usr/bin:/bin");
     }
     snprintf(env_home, sizeof(env_home), "HOME=%s", s->root_real);
@@ -1421,6 +1480,13 @@ static int shell_exec_command(WuBuOSShellSession *s, const char *cmd,
         (void)setrlimit(RLIMIT_CORE, &rl);
 
         if (chdir(s->cwd_abs) != 0) _exit(126);
+        if (s->landlock_domain) {
+            WuBuOSLandlockReport lrep;
+            if (wubu_os_landlock_enforce(s->landlock_domain, &lrep) !=
+                WUBU_OS_LANDLOCK_OK) {
+                _exit(126);
+            }
+        }
         if (s->seccomp_policy &&
             wubu_os_seccomp_install(s->seccomp_policy) != WUBU_OS_SECCOMP_OK) {
             _exit(126);
@@ -1437,11 +1503,26 @@ static int shell_exec_command(WuBuOSShellSession *s, const char *cmd,
     close(pfd[1]);
 
     pid_t pgid = pid;
+    if (s->proc_group) {
+        if (wubu_os_proc_group_enroll_task(s->proc_group,
+                                           s->proc_group_task_id,
+                                           (int32_t)pgid) !=
+            WUBU_OS_PROC_GROUP_OK) {
+            (void)kill(-pgid, SIGKILL);
+            (void)waitpid(pid, NULL, 0);
+            close(pfd[0]);
+            return WUBU_OS_SHELL_ESTATE;
+        }
+    }
     char *capture = (char *)malloc(s->cfg.max_output_bytes);
     if (!capture) {
-        (void)kill(-pgid, SIGKILL);
+        shell_signal_group(s, pgid, SIGKILL);
         (void)waitpid(pid, NULL, 0);
         close(pfd[0]);
+        if (s->proc_group) {
+            (void)wubu_os_proc_group_release_task(s->proc_group,
+                                                  s->proc_group_task_id);
+        }
         return WUBU_OS_SHELL_ESTATE;
     }
     size_t cap = s->cfg.max_output_bytes;
@@ -1464,7 +1545,7 @@ static int shell_exec_command(WuBuOSShellSession *s, const char *cmd,
                 if (!killed) {
                     /* Owner exited: terminate background descendants so the
                      * output pipe closes and no orphan survives the command. */
-                    (void)kill(-pgid, SIGKILL);
+                    shell_signal_group(s, pgid, SIGKILL);
                     killed = true;
                 }
                 drain_deadline = shell_now_us() + 500000ull;
@@ -1474,14 +1555,14 @@ static int shell_exec_command(WuBuOSShellSession *s, const char *cmd,
             if (__atomic_load_n(&s->cancel_requested, __ATOMIC_RELAXED)) {
                 cancelled = true;
                 if (!killed) {
-                    (void)kill(-pgid, SIGKILL);
+                    shell_signal_group(s, pgid, SIGKILL);
                     killed = true;
                     drain_deadline = shell_now_us() + 500000ull;
                 }
             } else if (shell_now_us() >= deadline) {
                 timed_out = true;
                 if (!killed) {
-                    (void)kill(-pgid, SIGKILL);
+                    shell_signal_group(s, pgid, SIGKILL);
                     killed = true;
                     drain_deadline = shell_now_us() + 500000ull;
                 }
@@ -1542,7 +1623,11 @@ static int shell_exec_command(WuBuOSShellSession *s, const char *cmd,
     close(pfd[0]);
 
     bool leftover = false;
-    uint64_t orphans = shell_reap_group(pgid, pid, &leftover);
+    uint64_t orphans = shell_reap_group(s, pgid, pid, &leftover);
+    if (s->proc_group) {
+        (void)wubu_os_proc_group_release_task(s->proc_group,
+                                              s->proc_group_task_id);
+    }
     s->stats.orphan_reaped += orphans;
     if (leftover) s->stats.orphan_process_count++;
 
@@ -1761,6 +1846,24 @@ int wubu_os_shell_session_attach_seccomp(WuBuOSShellSession *session,
     return WUBU_OS_SHELL_OK;
 }
 
+int wubu_os_shell_session_attach_landlock(WuBuOSShellSession *session,
+                                          WuBuOSLandlockDomain *domain)
+{
+    if (!session || !session->ready) return WUBU_OS_SHELL_ESTATE;
+    session->landlock_domain = domain;
+    return WUBU_OS_SHELL_OK;
+}
+
+int wubu_os_shell_session_attach_proc_group(WuBuOSShellSession *session,
+                                            WuBuOSProcGroup *group,
+                                            uint64_t task_id)
+{
+    if (!session || !session->ready) return WUBU_OS_SHELL_ESTATE;
+    session->proc_group = group;
+    session->proc_group_task_id = task_id;
+    return WUBU_OS_SHELL_OK;
+}
+
 int wubu_os_shell_session_cancel(WuBuOSShellSession *session)
 {
     if (!session) return WUBU_OS_SHELL_EINVAL;
@@ -1787,6 +1890,9 @@ int wubu_os_shell_session_close(WuBuOSShellSession *session)
     }
     session->exec_allow = NULL;
     session->seccomp_policy = NULL;
+    session->landlock_domain = NULL;
+    session->proc_group = NULL;
+    session->proc_group_task_id = 0u;
     session->exec_path_ready = false;
     session->ready = false;
     return WUBU_OS_SHELL_OK;
@@ -1905,12 +2011,15 @@ int wubu_os_shell_session_run(WuBuOSShellSession *session, const char *command,
         return WUBU_OS_SHELL_OK;
     }
 
-    /* Every launch is authorized by the exec-allow module.  With an attached
-     * policy this covers command-position path words and the interpreter;
-     * without one the session uses an implicit single-entry view derived from
-     * the configured interpreter (legacy semantics, still inode-bound). */
+    /* Every launch is authorized by the exec-allow module.  An attached
+     * policy confines command-position paths and the interpreter.  Without an
+     * attached policy the default is fail closed; the legacy unconfined host
+     * PATH compatibility path is only reachable when the caller explicitly
+     * opts in via cfg.allow_unconfined_exec (documented as not confined). */
     WuBuOSExecAllow *policy = session->exec_allow;
-    if (policy == NULL && session->implicit_exec_ready) {
+    bool unconfined_legacy = (policy == NULL &&
+                              session->cfg.allow_unconfined_exec);
+    if (unconfined_legacy && session->implicit_exec_ready) {
         policy = &session->implicit_exec;
     }
     char exec_reason[128];
@@ -1918,7 +2027,10 @@ int wubu_os_shell_session_run(WuBuOSShellSession *session, const char *command,
     bool exec_ok = true;
     if (policy == NULL) {
         exec_ok = false;
-        snprintf(exec_reason, sizeof(exec_reason), "no executable allow policy");
+        snprintf(exec_reason, sizeof(exec_reason),
+                 unconfined_legacy
+                     ? "no executable allow policy"
+                     : "no executable allow policy attached (fail closed)");
     }
     if (exec_ok && session->exec_allow &&
         !shell_exec_allow_validate(session, command, exec_reason,

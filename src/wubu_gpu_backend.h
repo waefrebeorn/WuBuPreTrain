@@ -128,7 +128,9 @@ typedef struct WuBuGpuStepResult {
 /* Real WuBuModel forward/backward training step executed through the active
  * dispatch backend. The synthetic `wubu_gpu_run_step` probe above is kept for
  * the standalone backend parity suite only; the production CLI drives this
- * path instead. Every numeric knob is caller supplied (model config + CLI). */
+ * path instead. Every numeric knob is caller supplied (model config + CLI);
+ * adamw_cfg supplies the shared production AdamW hyperparameters and a NULL
+ * pointer selects wubu_adamw_config_default(). */
 typedef struct {
     size_t   seq_len;
     double   loss_before;
@@ -142,6 +144,7 @@ typedef struct {
 int wubu_gpu_model_train_step(WuBuModel *m, const uint8_t *tokens,
                               size_t n_tokens, size_t seq_len,
                               double lr, double grad_clip,
+                              const WuBuAdamWConfig *adamw_cfg,
                               WuBuGpuModelStepResult *out);
 
 /* Detection and lifecycle. */

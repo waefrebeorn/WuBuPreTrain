@@ -1228,37 +1228,56 @@ done:
  * ========================================================================== */
 
 #if !defined(WUBU_GPU_STANDALONE)
-static double gpu_model_adamw_step(WuBuModel *m, const double *grad,
-                                   double lr, double grad_clip)
+static double gpu_model_optimizer_step(WuBuModel *m, const double *grad,
+                                       double lr, double grad_clip,
+                                       const WuBuAdamWConfig *adamw_cfg)
 {
+    WuBuAdamWConfig cfg = adamw_cfg ? *adamw_cfg : wubu_adamw_config_default();
+
     double gn2 = 0.0;
+    int grads_finite = 1;
     for (size_t i = 0u; i < m->n_params; i++) {
-        double g = isfinite(grad[i]) ? grad[i] : 0.0;
-        gn2 += g * g;
+        if (!isfinite(grad[i])) { grads_finite = 0; break; }
+        gn2 += grad[i] * grad[i];
     }
+    if (!grads_finite) return NAN;
     double gnorm = sqrt(gn2);
-    double scale = 1.0;
-    if (grad_clip > 0.0 && gnorm > grad_clip) scale = grad_clip / gnorm;
+    double clip_scale = 1.0;
+    if (grad_clip > 0.0 && gnorm > grad_clip) clip_scale = grad_clip / gnorm;
 
     if (!m->opt_m) m->opt_m = (float *)calloc(m->n_params, sizeof(float));
     if (!m->opt_v) m->opt_v = (float *)calloc(m->n_params, sizeof(float));
     if (!m->opt_m || !m->opt_v) return gnorm;
 
     m->step += 1u;
-    const double b1 = 0.9, b2 = 0.999, eps = 1e-8;
-    double bc1 = 1.0 - pow(b1, (double)m->step);
-    double bc2 = 1.0 - pow(b2, (double)m->step);
-    if (bc1 < 1e-30) bc1 = 1.0;
-    if (bc2 < 1e-30) bc2 = 1.0;
-    for (size_t i = 0u; i < m->n_params; i++) {
-        double g = (isfinite(grad[i]) ? grad[i] : 0.0) * scale;
-        double mv = b1 * (double)m->opt_m[i] + (1.0 - b1) * g;
-        double vv = b2 * (double)m->opt_v[i] + (1.0 - b2) * g * g;
-        m->opt_m[i] = (float)mv;
-        m->opt_v[i] = (float)vv;
-        double np = (double)m->params[i] - lr * (mv / bc1) / (sqrt(vv / bc2) + eps);
-        if (isfinite(np)) m->params[i] = (float)np;
+
+    const WuBuOptType opt = (WuBuOptType)m->cfg.opt_type;
+    const bool use_muon = (opt == WUBU_OPT_MUON);
+    const bool use_riem_muon = (opt == WUBU_OPT_RIEMANN_MUON);
+    const bool muon_active = use_muon || use_riem_muon;
+
+    /* muP width-ratio factor (W2500-0529, W2500-0669). */
+    const uint32_t mup_w0 = m->cfg.mup_base_width;
+    const double mup_width_scale = (mup_w0 > 0u && m->cfg.d_model > 0u)
+                                   ? ((double)mup_w0 / (double)m->cfg.d_model)
+                                   : 1.0;
+
+    if (muon_active) {
+        WuBuMuonConfig muon_cfg = wubu_muon_config_default(&m->cfg);
+        if (use_muon) {
+            wubu_model_muon_update(m, grad, lr, clip_scale, cfg.weight_decay, &muon_cfg);
+        }
+        if (use_riem_muon) {
+            wubu_model_riem_muon_update(m, grad, lr, clip_scale, &muon_cfg);
+        }
     }
+
+    /* Same bias-corrected moments and decoupled weight decay as the production
+     * CPU training loop, over the same parameter segments. The Muon paths
+     * orthogonalize the hidden matrices above and skip them here. */
+    wubu_model_adamw_update(m, grad, lr, clip_scale, &cfg,
+                            muon_active, use_riem_muon,
+                            mup_width_scale, 1.0, false);
     return gnorm;
 }
 
@@ -1268,6 +1287,7 @@ static double gpu_model_adamw_step(WuBuModel *m, const double *grad,
 int wubu_gpu_model_train_step(WuBuModel *m, const uint8_t *tokens,
                               size_t n_tokens, size_t seq_len,
                               double lr, double grad_clip,
+                              const WuBuAdamWConfig *adamw_cfg,
                               WuBuGpuModelStepResult *out)
 {
     if (!m || !tokens || !out) return -1;
@@ -1287,7 +1307,7 @@ int wubu_gpu_model_train_step(WuBuModel *m, const uint8_t *tokens,
     int rc = -1;
     if (!isfinite(loss_before) || !isfinite(bn2)) goto done;
     double max_bn2 = bn2;
-    double gnorm = gpu_model_adamw_step(m, grad, lr, grad_clip);
+    double gnorm = gpu_model_optimizer_step(m, grad, lr, grad_clip, adamw_cfg);
     if (!isfinite(gnorm)) goto done;
 
     int finite = 1;

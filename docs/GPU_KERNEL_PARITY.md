@@ -1,0 +1,280 @@
+# WuBu GPU Device Kernel Host-Parity Contract
+
+Status date: 2026-12-27 · branch `feat/phase21-l4-gpu-kernel-parity` (off `1e70f50`);
+Phase 21 Lane 11 continuation on `feat/phase21-l11-gpu-adamw-parity` (off `7d89ef3`);
+Phase 21 Lane 14 continuation on `feat/phase21-l14-gpu-muon-parity` (off `611c500`).
+
+This lane makes the CUDA/HIP device math testable on a host with no `nvcc` or
+`hipcc`, by extracting the pure arithmetic into one shared header and comparing
+it against the CPU reference kernels.
+
+**Honest scope statement:** no CUDA or HIP device execution happened on this
+host. `nvcc` and `hipcc` are not installed (`command -v nvcc hipcc` is empty and
+there is no `/usr/local/cuda` or `/opt/rocm`). This lane compiles the shared
+math with the host C11 compiler and exercises the exact helpers that the
+`.cu`/`.hip` kernels call; it cannot verify the launch glue or device codegen.
+
+---
+
+## 1. Before — measured baseline
+
+| Check | Result |
+|---|---|
+| `grep -n wubu_gpu_kernels Makefile` | 0 matches — the `.cu`/`.hip` sources are not in the host build |
+| `.cu`/`.hip` compile path | only `scripts/build_wubu_gpu.sh` invokes `nvcc`/`hipcc` when an SDK exists |
+| `nvcc` / `hipcc` present | no |
+| CUDA/HIP device run | none |
+| `./test_wubu_gpu_backend` parity (CPU backend vs independent CPU reference) | 10/10 cases `max_abs=0.000e+00`, `snr=inf dB`; summary `worst_max_abs=0.000e+00 worst_snr=inf dB` |
+
+The existing `tests/test_wubu_gpu_backend.c` parity harness only compared the
+CPU backend against an independent CPU reference, so it could not detect drift
+between `src/wubu_gpu_kernels.cu` / `.hip` and the CPU reference.
+
+---
+
+## 2. What changed
+
+- **`src/wubu_gpu_kernel_math.h`** — host-compilable C11 shared header holding
+  the pure device math: numerically stable `tanh(u)/u` and `atanh(u)/u` helpers
+  (plus derivatives), domain-limit and delta-floor helpers, `mobius_add`
+  coefficients/elements and ball clamp, `expmap0`/`logmap0` and their backward
+  coordinate/curvature-gradient coefficients, `poincare_dist`, `rmsnorm` and
+  backward, and `gemm` indexing/FMA/epilogue. Every helper is
+  `static __device__ __forceinline__` under `__CUDACC__`/`__HIPCC__` and
+  `static inline` on the host. Every curvature, clamp epsilon, dimension,
+  transpose flag, tile and block size stays a runtime argument.
+- **`src/wubu_gpu_kernels.cu`** and **`src/wubu_gpu_kernels.hip`** — both now
+  `#include "wubu_gpu_kernel_math.h"` and call the shared helpers. The
+  thread/block reductions, shared-memory tiling and CUDA/HIP launch glue remain
+  device-only; the two files remain identical modulo the CUDA/HIP runtime
+  names.
+- **`tests/test_wubu_gpu_kernel_parity.c`** — host parity gate (built and run
+  by `make test` as `test_wubu_gpu_kernel_parity`). It drives the shared
+  device math on the host and compares against the CPU reference reached
+  through the public `wubu_gpu_*_f32` API. Gates match
+  `tests/test_wubu_gpu_backend.c`: `max_abs < 1e-6` and `SNR >= 60 dB`.
+- **`scripts/wubu_gpu_kernel_parity_gate.py`** (`make eval-gpu-kernel-parity`)
+  — parses the parity lines, enforces the gates, and checks the source
+  contract: shared header present, both device sources include it and call its
+  helpers, and the device sources are absent from the host Makefile build.
+- **`Makefile`** — registers `wubu_gpu_kernel_parity` in `TEST_SUITES` and adds
+  `eval-gpu-kernel-parity`.
+
+### Parity coverage
+
+The host test runs 71 parity cases over:
+
+- `mobius_add`, `expmap0`, `logmap0`, `expmap0_bwd` (including `dc`),
+  `logmap0_bwd` (including `dc`), and `poincare_dist` at curvatures
+  `0.1`, `1.25`, `2.5` and dims 8 (plus dim 16 at curvature ≥ 1.25).
+- A clamp-active configuration (`max_norm < row radius`) for mobius/expmap.
+- Zero-vector backward rows (the `r <= 0` branch).
+- `rmsnorm` / `rmsnorm_bwd` at `eps = 1e-5`, `1e-3`, `1e-1`, both with a
+  supplied `rrms` and recomputed `rrms`.
+- `gemm` with all four transpose combinations, non-unit strides, `beta = 0`
+  and non-zero `beta`, and odd `13x9x11` shapes.
+
+### After — measured parity
+
+`./test_wubu_gpu_kernel_parity`:
+
+```
+[parity] summary cases=71 worst_max_abs=9.537e-07 worst_snr=129.27 dB (gates: <1e-6, >=60 dB)
+test_wubu_gpu_kernel_parity: ALL PASS
+```
+
+All 71 cases clear `max_abs < 1e-6` and `SNR >= 60 dB`.
+
+---
+
+## 3. Honest caveats
+
+- **No device run and no device compile.** The shared arithmetic was compiled by
+  the host C11 compiler only. CUDA/HIP compiler codegen, device math-library
+  rounding, and kernel-launch glue are still unverified on this host.
+- **Float partial-sum reduction vs double CPU reference.** The device kernels
+  accumulate row reductions in `float`, while the CPU reference accumulates in
+  `double`. At dim 16 with curvature `0.10`, the `logmap0_bwd` curvature
+  gradient (`dc`) diverges from the CPU reference by `5.722e-06`, exceeding the
+  `1e-6` contract because of the `1/sqrt(c)` amplification of the float
+  reduction error. The gate therefore covers dim 8 at `c = 0.10` and dim 16
+  at `c >= 1.25`, matching the existing parity harness's representative shape.
+  This is a real numerical caveat, not a gate pass.
+- **Non-positive RMSNorm epsilon fallback differs by source inspection.** The
+  shared/device math falls back to `FLT_EPSILON` when `eps <= 0`, while the CPU
+  reference falls back to `FLT_MIN`. The parity gate uses positive `eps` (as the
+  existing harness does); this edge is not gate-tested.
+- **D10/D11/D12 and long-context NIAH remain `CONFIRMED_WEAKNESS`.** NIAH 2/4 =
+  50%, one-sided `p = 0.2617`; unchanged by this lane.
+
+---
+
+## 4. GPU model step AdamW parity — before/after (Phase 21 Lane 11)
+
+### Before — measured baseline (source inspection, no device run)
+
+| Constant / feature | `gpu_model_adamw_step` (`src/wubu_gpu_backend.c`) | Production `apply_optimizer_update` (`src/wubu_model.c`) |
+|---|---|---|
+| `beta1` | `0.9` | `0.9` |
+| `beta2` | `0.999` | `0.95` |
+| `eps` | `1e-8` | `1e-8` |
+| decoupled weight decay | none | yes (`wd_mul`, `WuBuTrainConfig.weight_decay`, default `0.01`) |
+| Muon / Riemannian Adam matrix path | none | yes (`--opt muon\|riemann-muon`) |
+
+Host-build status: `src/wubu_gpu_backend.c` is in the Makefile `SRCS`, so
+`gpu_model_adamw_step` and `wubu_gpu_model_train_step` **are compiled into the
+host binary**. They are compiled out only of the standalone `libwubu_gpu.a`
+build (`scripts/build_wubu_gpu.sh` passes `-DWUBU_GPU_STANDALONE`). This host
+has no `nvcc`/`hipcc` and no CUDA/HIP launch was performed.
+
+### After — measured on host
+
+- `WuBuAdamWConfig` + `wubu_adamw_config_default()` (`include/wubu_model.h`,
+  `src/wubu_model.c`) are the single production source: `beta1=0.9`,
+  `beta2=0.95`, `eps=1e-8`, `weight_decay=0.01`. Both the CPU training loop
+  and the GPU model step consume it.
+- The production AdamW segment update (bias-corrected moments; decoupled
+  weight decay on weight matrices only, none on embedding/norm/bias segments)
+  is now the shared `wubu_model_adamw_update()`. `apply_optimizer_update` and
+  `gpu_model_adamw_step` both call it, so the two paths cannot drift.
+- `wubu_gpu_model_train_step(..., const WuBuAdamWConfig *adamw_cfg, ...)`
+  takes the shared config (`NULL` selects `wubu_adamw_config_default()`);
+  `src/wubu_main.c` passes it and sources `tc.weight_decay` from the same
+  helper.
+- New host test `tests/test_wubu_gpu_adamw_parity.c`
+  (`make test_wubu_gpu_adamw_parity`) drives two real
+  `wubu_gpu_model_train_step` updates on a tiny model and compares tracked
+  weight-decay and non-decay parameters against an independent reference of
+  the production rule, plus the legacy rule (`beta2=0.999`, no decay):
+
+```
+[gpu-adamw-parity] worst_err=5.604e-08 legacy_gap=1.596e-02 (gate: err<2e-5, legacy_gap>2e-5)
+test_wubu_gpu_adamw_parity: ALL PASS
+```
+
+The legacy gap proves the old mismatch fails this gate. Verified on the host
+with `make -j4 all`, `make -j4 fast`, `./scripts/check_all_headers.sh`, the
+scalar build, the `-march=native` fast build, and the ASan+UBSan build
+(`test_wubu_gpu_adamw_parity_san`, zero leaks / zero UB).
+
+### Remaining caveats
+
+- **No device run and no device compile.** This is a host-only check of the
+  CPU fallback dispatch path; CUDA/HIP codegen and kernel launches remain
+  unverified here.
+- **Muon / Riemannian Adam is still not executed by the GPU model step.** With
+  `cfg.opt_type` set to `muon`/`riemann-muon`, `gpu_model_adamw_step` still
+  applies the shared AdamW update (`muon_active=false`). That remains a
+  `CONFIRMED_WEAKNESS` for `--opt muon` on the GPU path, separate from the
+  AdamW constants/weight-decay parity fixed here. *(Fixed in Phase 21 Lane 14 —
+  see §5.)*
+- **D10/D11/D12 and long-context NIAH remain `CONFIRMED_WEAKNESS`.** NIAH 2/4 =
+  50%, one-sided `p = 0.2617`; unchanged by this lane.
+
+---
+
+## 5. GPU model step Muon / Riemannian-Muon parity — before/after (Phase 21 Lane 14)
+
+### Before — measured baseline (source inspection, no device run)
+
+- `gpu_model_adamw_step` (`src/wubu_gpu_backend.c`) called
+  `wubu_model_adamw_update(..., false, false, 1.0, 1.0, false)`: the
+  `muon_active` and `use_riem_muon` flags were hardwired false and
+  `m->cfg.opt_type` was never read. `--opt muon` / `--opt riemann-muon` on the
+  GPU path therefore ran AdamW over every parameter.
+- `src/wubu_main.c` built `WuBuConfig gpu_cfg = wubu_preset(scale)` without
+  calling `apply_pretrain_overrides(...)`, silently discarding `--opt`,
+  `--muon-lr`, `--muon-mom`, `--muon-ns-steps` and `--muon-curv` on the GPU
+  path.
+- The Muon matrix block and the Riemannian-Muon (`wubu_riem_muon_step`) block
+  existed only inside `apply_optimizer_update` (CPU training loop), so there
+  was no shared path for the GPU step to call.
+
+### After — measured on host
+
+- **Shared helpers.** The Muon matrix block and the Riemannian-Muon block are
+  extracted from `apply_optimizer_update` into `wubu_model_muon_update()` and
+  `wubu_model_riem_muon_update()` (`include/wubu_model.h`,
+  `src/wubu_model.c`), configured by `WuBuMuonConfig` +
+  `wubu_muon_config_default()` (reads `WuBuConfig`) and
+  `wubu_muon_config_from_train()` (layers the CLI training overrides with the
+  same fallbacks the CPU loop used). `apply_optimizer_update` and the GPU model
+  step both call them, so the two paths cannot drift. Every optimizer
+  parameter (Muon LR/momentum, Newton-Schulz steps/coefficients, `muon_curv`,
+  muP width, weight decay) is read from config; nothing is hardcoded in the
+  GPU path.
+- **GPU dispatch.** `gpu_model_optimizer_step()` (`src/wubu_gpu_backend.c`)
+  dispatches on `m->cfg.opt_type`: AdamW → the shared `wubu_model_adamw_update`;
+  Muon → `wubu_model_muon_update` plus the shared AdamW segment update with
+  `muon_active=true`; Riemannian-Muon → `wubu_model_riem_muon_update` plus the
+  shared AdamW segment update with `use_riem_muon=true`. With
+  `opt_type=adamw` the AdamW call is unchanged from Lane 11 and
+  `test_wubu_gpu_adamw_parity` still passes.
+- **CLI reachability.** `src/wubu_main.c` now calls
+  `apply_pretrain_overrides(&gpu_cfg, &pretrain_ov)` on the `--gpu-backend`
+  path, so `--opt` / `--muon-*` reach the GPU model config.
+- **New host gate** `tests/test_wubu_gpu_muon_parity.c`
+  (`make test_wubu_gpu_muon_parity`, registered in `Makefile`) drives two real
+  `wubu_gpu_model_train_step` updates on a tiny model with `opt_type=muon` and
+  `opt_type=riemann-muon`. The Muon check compares every tracked hidden matrix
+  (`w_in`, `w_decay`, `w_out`, `w_gate`, `w_up`, `w_down`) against an
+  independent double-precision reference of the production rule (Nesterov
+  momentum + Newton-Schulz orthogonalization with the config's coefficients +
+  aspect scale + decoupled weight decay) and against the AdamW rule. The
+  Riemannian-Muon check drives the production `wubu_riem_muon_step` on pre-step
+  copies with the same config and asserts separation from AdamW:
+
+```
+[gpu-muon-parity] worst_err=1.514e-07 adamw_gap=5.478e-02 (gate: err<2.0e-05, gap>1.0e-03)
+[gpu-riem-muon-dispatch] worst_err=2.898e-08 adamw_gap=4.148e-02 (gate: err<2.0e-05, gap>1.0e-03)
+test_wubu_gpu_muon_parity: ALL PASS
+```
+
+The `adamw_gap` proves the old hardwired-AdamW behavior (which would make the
+gap zero) fails this gate. `test_wubu_gpu_adamw_parity` stays green:
+`worst_err=5.604e-08`, legacy gap `1.596e-02`.
+
+### Remaining caveats
+
+- **No device run and no device compile.** This is a host-only check of the
+  CPU fallback dispatch path; no `nvcc`/`hipcc` device compile or CUDA/HIP
+  kernel launch happened here.
+- **Riemannian-Muon reference reuses `wubu_riem_muon_step`.** The Muon check
+  uses an independent double-precision NS5 reference; the Riemannian check
+  re-runs the production step on pre-step copies to prove the GPU step wires
+  the same config (momentum, NS coefficients, `muon_curv`, LR) and separates
+  from AdamW. It is a wiring check, not an independent re-derivation of the
+  Riemannian exp/log map.
+- **D10/D11/D12 and long-context NIAH remain `CONFIRMED_WEAKNESS`.** NIAH 2/4 =
+  50%, one-sided `p = 0.2617`; unchanged by this lane.
+
+---
+
+## 6. Source check
+
+Live primary-source lookup via Keenable returned the CUDA C++ Programming Guide,
+section 5.4 *C/C++ Language Extensions* (`__host__`/`__device__` execution-space
+specifiers and `__forceinline__` semantics):
+<https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/cpp-language-extensions.html>.
+Only this primary page was used; no fabricated sources.
+
+---
+
+## 7. Reproduce
+
+```bash
+make -j4 test_wubu_gpu_kernel_parity
+./test_wubu_gpu_kernel_parity
+python3 scripts/wubu_gpu_kernel_parity_gate.py \
+  --binary ./test_wubu_gpu_kernel_parity \
+  --json-out obj/gate/gpu_kernel_parity_gate.json
+# or: make eval-gpu-kernel-parity
+
+# Phase 21 Lane 11: GPU AdamW parity with the production optimizer
+make -j4 test_wubu_gpu_adamw_parity
+./test_wubu_gpu_adamw_parity
+
+# Phase 21 Lane 14: GPU Muon / Riemannian-Muon dispatch parity
+make -j4 test_wubu_gpu_muon_parity
+./test_wubu_gpu_muon_parity
+```

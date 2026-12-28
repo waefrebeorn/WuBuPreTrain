@@ -34,7 +34,8 @@ WUBU_SCALING_GATE_MAX_LOAD        ?= 0.25
 WUBU_GATE_JSONL_MAX_RECORDS       ?= 256
 WUBU_PERF_RETRIES                 ?= 2
 WUBU_SNIFF_SEED                   ?= 20261226
-WUBU_SNIFF_TRAIN_STEPS            ?= 100
+WUBU_SNIFF_TRAIN_STEPS            ?= 1000
+WUBU_SNIFF_TRAIN_ITEMS            ?= 120
 WUBU_SNIFF_MIN_COLLAPSE_RATIO     ?= 0.50
 WUBU_SNIFF_MAX_DROP_PP            ?= 10.0
 WUBU_SNIFF_MAX_PROCEDURAL_GAP_PP  ?= 25.0
@@ -110,6 +111,7 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_rlvr.c \
         src/wubu_rl_curriculum.c \
         src/wubu_live_rl.c \
+        src/wubu_continual_train.c \
         src/wubu_hyper_rl.c \
         src/wubu_nemo_gym.c \
         src/wubu_aether_sync.c \
@@ -187,6 +189,8 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_os_unlink.c \
         src/wubu_os_rmdir.c \
         src/wubu_os_cwd.c \
+        src/wubu_os_proc_group.c \
+        src/wubu_os_landlock.c \
         src/wubu_gpu_backend.c \
         src/wubu_fastpath.c \
         src/wubu_nemo_speech.c \
@@ -209,7 +213,7 @@ TEST_EXTRA_SRCS := src/wubu_ball_moe.c \
                    src/wubu_nemo_guard_eval.c
 
 TEST_SUITES := aether_sync anti_larp ball_moe ball_ssm ball_ttc bitball byte_patch curriculum dory_mother_seed \
-               fastgemm flex_infer flex_train frontier_gauntlet_redteam hive_mesh hyper_rl kernels kv_recall kvfs_pager live_rl \
+               fastgemm flex_infer flex_train frontier_gauntlet_redteam hive_mesh hyper_rl kernels kv_recall kvfs_pager live_rl continual_train \
                math_plato_distill mla_canvas mother_seed_live mtp_spec nemo_data nemo_guard_eval nemo_gym nemo_opt \
                nemo_speech omni_bridge omni_reason omni_systems omni_unify omni_world physics_scale \
                physics_bidir_live plato_absorb riemann_opt rlvr_kvfs_tool standards_gate wizard_distill \
@@ -218,7 +222,7 @@ TEST_SUITES := aether_sync anti_larp ball_moe ball_ssm ball_ttc bitball byte_pat
                wubu_os_effect_outbox wubu_os_cap_delegate wubu_os_fetched wubu_os_taint_log \
                wubu_os_versioned_memory wubu_os_note_prov wubu_os_restricted_view wubu_os_fd_table wubu_os_mediate \
                wubu_os_schedule_restore wubu_os_trusted_clock wubu_os_task_stop wubu_os_error_channel \
-               wubu_os_perm_monitor wubu_os_skill_admit wubu_os_egress wubu_os_seccomp wubu_os_exec_allow wubu_os_token_quota wubu_os_config_integrity wubu_os_sender_auth wubu_os_effect_txn wubu_os_principal wubu_os_driver_desc wubu_os_schema_contract wubu_os_audit_log wubu_os_secret_isolation wubu_os_approval_bind wubu_os_resource_quota wubu_os_path_revalidate wubu_os_namespace wubu_os_env_sanitize wubu_os_resolved_egress wubu_os_fd_inherit wubu_os_temp_create wubu_os_create_mode wubu_os_hardlink wubu_os_core_dump wubu_os_symlink wubu_os_rename wubu_os_unlink wubu_os_mkdir wubu_os_truncate wubu_os_chmod wubu_os_rmdir wubu_os_cwd rl_curriculum wizard_self_teacher wizard_trace_ingest frontier_gauntlet wubu_os_umask
+               wubu_os_perm_monitor wubu_os_skill_admit wubu_os_egress wubu_os_seccomp wubu_os_exec_allow wubu_os_token_quota wubu_os_config_integrity wubu_os_sender_auth wubu_os_effect_txn wubu_os_principal wubu_os_driver_desc wubu_os_schema_contract wubu_os_audit_log wubu_os_secret_isolation wubu_os_approval_bind wubu_os_resource_quota wubu_os_path_revalidate wubu_os_namespace wubu_os_env_sanitize wubu_os_resolved_egress wubu_os_fd_inherit wubu_os_temp_create wubu_os_create_mode wubu_os_hardlink wubu_os_core_dump wubu_os_symlink wubu_os_rename wubu_os_unlink wubu_os_mkdir wubu_os_truncate wubu_os_chmod wubu_os_rmdir wubu_os_cwd rl_curriculum wizard_self_teacher wizard_trace_ingest frontier_gauntlet wubu_os_umask wubu_os_proc_group wubu_os_landlock wubu_gpu_kernel_parity wubu_gpu_adamw_parity wubu_gpu_muon_parity
 TEST_BINS        := $(addprefix test_,$(TEST_SUITES))
 TEST_SAN_BINS    := $(addsuffix _san,$(TEST_BINS))
 TEST_UBSAN_BINS  := $(addsuffix _ubsan,$(TEST_BINS))
@@ -245,6 +249,7 @@ DEPS := $(OBJ_STD:.o=.d) $(OBJ_FAST:.o=.d) $(OBJ_SAN:.o=.d) $(OBJ_UBSAN:.o=.d) $
         obj/std/src/wubu_main.d obj/fast/src/wubu_main.d \
         obj/std/src/wubu_os_main.d obj/fast/src/wubu_os_main.d \
         obj/std/src/wubu_os_restricted_view_cli.d \
+        obj/std/src/wubu_os_proc_group_cli.d \
         $(TEST_OBJS:.o=.d) $(TEST_SAN_OBJS:.o=.d) \
         $(TEST_UBSAN_OBJS:.o=.d) $(TEST_TSAN_OBJS:.o=.d)
 
@@ -257,17 +262,17 @@ SERIAL_BATCH   := $(filter $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(T
         tsan eval-regress sniff eval-wubuos eval-wizard-train eval-wizard-distill eval-wizard-blend wubu_fast_san \
         demo bench data corpus clean showcase showcase-quick check-headers gate gate-config gate-report \
         gate-manifest gate-replay gate-oracle gate-fuzz gate-artifacts artifact-budget bench-scale scaling-gate \
-        eval-full-devils-advocate make-parallel-runner eval-live-standards eval-kernel-scaling eval-hyper-rl eval-live-rl eval-kv-recall \
+        eval-full-devils-advocate make-parallel-runner eval-live-standards eval-kernel-scaling eval-hyper-rl eval-live-rl eval-continual-train eval-kv-recall \
         eval-longctx-live eval-fastgemm eval-fastpath eval-wubuos-agent eval-aether-sync eval-wubuos-tool-rl \
         eval-wubuos-step-perm eval-wubuos-resume eval-teacher-pool eval-anti-larp eval-dory-live eval-wubuos-shell \
-        eval-poincare-redteam \
+        eval-poincare-redteam eval-gpu-kernel-parity \
         eval-wubuos-fs-journal eval-effect-outbox eval-wubuos-cap-delegate eval-wubuos-fetched \
         eval-wubuos-taint-log eval-wubuos-versioned-memory eval-wubuos-note-prov eval-wubuos-restricted-view \
         eval-wubuos-fd-table eval-wubuos-mediate eval-wubuos-schedule-restore eval-wubuos-trusted-clock \
         eval-wubuos-task-stop eval-wubuos-error-channel eval-wubuos-perm-monitor eval-wubuos-skill-admit \
-        eval-wubuos-egress eval-wubuos-seccomp eval-wubuos-exec-allow eval-wubuos-token-quota eval-wubuos-config-integrity eval-wubuos-sender-auth eval-effect-txn eval-wubuos-principal eval-wubuos-driver-desc eval-wubuos-schema-contract eval-wubuos-audit-log eval-wubuos-secret-isolation eval-wubuos-approval-bind eval-wubuos-resource-quota eval-wubuos-path-revalidate eval-wubuos-namespace eval-wubuos-env-sanitize eval-wubuos-resolved-egress eval-wubuos-fd-inherit eval-wubuos-temp-create eval-wubuos-hardlink eval-wubuos-core-dump eval-wubuos-rename eval-wubuos-unlink eval-wubuos-mkdir eval-wubuos-truncate eval-wubuos-chmod eval-wubuos-rmdir eval-wubuos-cwd wubu_gpu eval-rl-curriculum eval-dory-ripper eval-wubuos-umask
-all: wubu_pretrain wubu wubuos wubu_wizard_train wubu_os_view $(CORE_TEST_BINS)
-	@set -e; for f in wubu_pretrain wubu wubuos wubu_wizard_train wubu_os_view $(CORE_TEST_BINS); do \
+        eval-wubuos-egress eval-wubuos-seccomp eval-wubuos-exec-allow eval-wubuos-token-quota eval-wubuos-config-integrity eval-wubuos-sender-auth eval-effect-txn eval-wubuos-principal eval-wubuos-driver-desc eval-wubuos-schema-contract eval-wubuos-audit-log eval-wubuos-secret-isolation eval-wubuos-approval-bind eval-wubuos-resource-quota eval-wubuos-path-revalidate eval-wubuos-namespace eval-wubuos-env-sanitize eval-wubuos-resolved-egress eval-wubuos-fd-inherit eval-wubuos-temp-create eval-wubuos-hardlink eval-wubuos-core-dump eval-wubuos-rename eval-wubuos-unlink eval-wubuos-mkdir eval-wubuos-truncate eval-wubuos-chmod eval-wubuos-rmdir eval-wubuos-cwd wubu_gpu eval-rl-curriculum eval-dory-ripper eval-wubuos-umask eval-wubuos-proc-group eval-wubuos-landlock
+all: wubu_pretrain wubu wubuos wubu_wizard_train wubu_os_view wubu_os_proc_group_cli $(CORE_TEST_BINS)
+	@set -e; for f in wubu_pretrain wubu wubuos wubu_wizard_train wubu_os_view wubu_os_proc_group_cli $(CORE_TEST_BINS); do \
 	  test -s "$$f" || { echo "ERROR: missing or empty artifact $$f" >&2; exit 1; }; \
 	done
 
@@ -359,6 +364,9 @@ wubu_wizard_train: $(OBJ_STD) obj/std/src/wubu_wizard_main.o
 wubu_os_view: $(OBJ_STD) obj/std/src/wubu_os_restricted_view_cli.o
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
+wubu_os_proc_group_cli: $(OBJ_STD) obj/std/src/wubu_os_proc_group_cli.o
+	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
+
 wubu-model: wubu
 wubu-fast: wubu_fast
 
@@ -447,6 +455,13 @@ eval-rl-curriculum: test_rl_curriculum
 # Lane 7 red-team: Dory ripper offline self-test must not leave artifacts behind.
 eval-dory-ripper: wubu_fast
 	python3 tests/test_wubu_dory_ripper.py
+
+# Gate AU: interaction-time continual training (fail-closed admission, exact
+# rollback, multi-seed held-out wins, guarded grow/shrink).
+eval-continual-train: test_continual_train
+	@mkdir -p $(WUBU_GATE_DIR)
+	python3 scripts/wubu_continual_train_gate.py --binary ./test_continual_train \
+	  --json-out $(WUBU_GATE_DIR)/continual_train_gate.json
 
 # Gate AB: hardware-aware fused BitBall GEMM + Flash-Hyperbolic attention.
 # Thresholds live in the gate script and in the regression runner's gate_ab_*
@@ -666,6 +681,15 @@ eval-wubuos-principal: test_wubu_os_principal
 	@mkdir -p $(WUBU_GATE_DIR)
 	python3 scripts/wubu_os_principal_gate.py --binary ./test_wubu_os_principal \
 	  --json-out $(WUBU_GATE_DIR)/wubuos_principal_gate.json
+
+# Host parity gate for the pure device math shared by the CUDA/HIP kernels.
+# Does not launch a GPU kernel; compares src/wubu_gpu_kernel_math.h against the
+# CPU reference in src/wubu_gpu_backend.c (max_abs < 1e-6, SNR >= 60 dB).
+eval-gpu-kernel-parity: test_wubu_gpu_kernel_parity
+	@mkdir -p $(WUBU_GATE_DIR)
+	python3 scripts/wubu_gpu_kernel_parity_gate.py \
+	  --binary ./test_wubu_gpu_kernel_parity \
+	  --json-out $(WUBU_GATE_DIR)/gpu_kernel_parity_gate.json
 # Fail-closed admission for tool/MCP driver descriptions (OWASP MCP03).
 eval-wubuos-driver-desc: test_wubu_os_driver_desc
 	python3 scripts/wubu_os_driver_desc_gate.py --binary ./test_wubu_os_driver_desc \
@@ -767,7 +791,7 @@ eval-wubuos-umask: test_wubu_os_umask
 	  --json-out $(WUBU_GATE_DIR)/wubuos_umask_gate.json
 
 # Gate shell-session: persistent sandboxed shell manager (catalog P0 WUBU-0801..0803).
-WUBU_OS_SHELL_MIN_CONTRACT_CASES ?= 15
+WUBU_OS_SHELL_MIN_CONTRACT_CASES ?= 17
 WUBU_OS_SHELL_MIN_ESCAPE_ATTEMPTS ?= 8
 WUBU_OS_SHELL_MIN_EXEC_DENIED ?= 1
 eval-wubuos-shell: test_wubu_os_shell
@@ -990,6 +1014,43 @@ eval-wubuos-cwd: test_wubu_os_cwd
 	@mkdir -p $(WUBU_GATE_DIR)
 	python3 scripts/wubu_os_cwd_gate.py --binary ./test_wubu_os_cwd \
 	  --json-out $(WUBU_GATE_DIR)/wubuos_cwd_gate.json
+
+# wubuos process-group signal confinement: an agent child signals only its own
+# task process group, joins only that group, and kill(-1) fails closed.
+# Thresholds live in variables; none is hardcoded in the recipe.
+WUBU_PG_MIN_CONTRACT_CASES      ?= 12
+WUBU_PG_MAX_BROADCAST_ACCEPTS   ?= 0
+WUBU_PG_MAX_PROTECTED_ACCEPTS   ?= 0
+WUBU_PG_MAX_FOREIGN_TARGET      ?= 0
+WUBU_PG_MAX_FOREIGN_GROUP       ?= 0
+WUBU_PG_MAX_FOREIGN_GROUP_JOIN  ?= 0
+WUBU_PG_MAX_GROUP_ESCAPE        ?= 0
+WUBU_PG_MAX_TRACE_DIFFS         ?= 0
+eval-wubuos-proc-group: test_wubu_os_proc_group
+	@mkdir -p $(WUBU_GATE_DIR)
+	python3 scripts/wubu_os_proc_group_gate.py \
+	  --binary ./test_wubu_os_proc_group \
+	  --min-contract-cases $(WUBU_PG_MIN_CONTRACT_CASES) \
+	  --broadcast-max $(WUBU_PG_MAX_BROADCAST_ACCEPTS) \
+	  --protected-max $(WUBU_PG_MAX_PROTECTED_ACCEPTS) \
+	  --foreign-target-max $(WUBU_PG_MAX_FOREIGN_TARGET) \
+	  --foreign-group-max $(WUBU_PG_MAX_FOREIGN_GROUP) \
+	  --foreign-group-join-max $(WUBU_PG_MAX_FOREIGN_GROUP_JOIN) \
+	  --group-escape-max $(WUBU_PG_MAX_GROUP_ESCAPE) \
+	  --max-trace-diffs $(WUBU_PG_MAX_TRACE_DIFFS) \
+	  --json-out $(WUBU_GATE_DIR)/wubuos_proc_group_gate.json
+
+# Phase 21 Lane 2: wubuos kernel-enforced Landlock filesystem path boundary.
+# Anchors and access rights come from the caller; thresholds live in the gate script.
+WUBU_OS_LANDLOCK_MIN_CONTRACT_CASES ?= 15
+WUBU_OS_LANDLOCK_MAX_ESCAPE_READS   ?= 0
+WUBU_OS_LANDLOCK_MAX_ESCAPE_WRITES  ?= 0
+eval-wubuos-landlock: test_wubu_os_landlock
+	python3 scripts/wubu_os_landlock_gate.py --binary ./test_wubu_os_landlock \
+	  --min-contract-cases "$(WUBU_OS_LANDLOCK_MIN_CONTRACT_CASES)" \
+	  --max-escape-reads "$(WUBU_OS_LANDLOCK_MAX_ESCAPE_READS)" \
+	  --max-escape-writes "$(WUBU_OS_LANDLOCK_MAX_ESCAPE_WRITES)" \
+	  --json-out $(WUBU_GATE_DIR)/wubuos_landlock_gate.json
 
 # Gate AR: multi-key teacher/embedding RLHF pool (offline deterministic tests).
 WUBU_TEACHER_POOL_OUT_JSON    ?= $(WUBU_GATE_DIR)/teacher_pool_result.json
@@ -1245,6 +1306,7 @@ sniff: wubu_fast
 	@mkdir -p $(WUBU_GATE_DIR)
 	python3 scripts/wubu_sniff_tests.py --bin ./wubu_fast --live-gate --audit-repo \
 	  --seed $(WUBU_SNIFF_SEED) --train-steps $(WUBU_SNIFF_TRAIN_STEPS) \
+	  --train-items $(WUBU_SNIFF_TRAIN_ITEMS) \
 	  --min-sycophancy-collapse-ratio $(WUBU_SNIFF_MIN_COLLAPSE_RATIO) \
 	  --max-sycophancy-drop-pp $(WUBU_SNIFF_MAX_DROP_PP) \
 	  --max-procedural-gap-pp $(WUBU_SNIFF_MAX_PROCEDURAL_GAP_PP) \
@@ -1380,7 +1442,7 @@ showcase-quick:
 
 clean:
 	rm -rf obj src/*.o tests/*.o wubu_pretrain wubu_pretrain_fast wubu wubu_fast wubuos \
-	       wubuos_fast wubu_wizard_train wubu_os_view $(TEST_BINS) $(TEST_SAN_BINS) $(TEST_UBSAN_BINS) \
+	       wubuos_fast wubu_wizard_train wubu_os_view wubu_os_proc_group_cli $(TEST_BINS) $(TEST_SAN_BINS) $(TEST_UBSAN_BINS) \
 	       $(TEST_TSAN_BINS) *.ckpt
 
 # ---------------------------------------------------------------------------

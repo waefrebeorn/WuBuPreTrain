@@ -592,13 +592,18 @@ def generate_meta_items(seed: int, n_items: int, difficulty: dict,
     return items
 
 
-def _verify_item_reward(oracle: SymEvalOracle, item: dict) -> None:
+def _verify_item_reward(oracle: SymEvalOracle | None, item: dict) -> None:
     """Verify every item's reward through ``wubu_sym_eval``.
 
     Arithmetic families also recompute the gold value from their expression.
     Categorical families verify the exact-match residual reward
     ``1-min(1,abs(candidate-gold))`` for both the gold and a wrong choice.
+    Passing ``oracle=None`` is allowed only for callers that need the
+    procedural prompt corpus without replaying it through ``wubu_sym_eval``;
+    the gold values themselves are still computed in code.
     """
+    if oracle is None:
+        return
     verify_expr = item.get("verify_expr")
     if verify_expr is not None and "gold_value" in item:
         oracle.verify_expression(verify_expr, int(item["gold_value"]))

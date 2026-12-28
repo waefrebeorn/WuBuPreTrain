@@ -15,53 +15,7 @@
 #include <string.h>
 
 #include "wubu_gpu_backend.h"
-
-/* ------------------------------------------------------------------------- */
-/* Numerically stable double precision helpers                                */
-/* ------------------------------------------------------------------------- */
-
-static __device__ __forceinline__ double d_tanh_over_u(double u)
-{
-    double u2 = u * u;
-    if (u2 < 1e-8) return 1.0 - u2 / 3.0;
-    return tanh(u) / u;
-}
-
-static __device__ __forceinline__ double d_tanh_over_u_deriv(double u)
-{
-    double u2 = u * u;
-    if (u2 < 1e-8) return -2.0 * u / 3.0;
-    double th = tanh(u);
-    return (u * (1.0 - th * th) - th) / u2;
-}
-
-static __device__ __forceinline__ double d_atanh_over_u(double u)
-{
-    double u2 = u * u;
-    if (u2 < 1e-8) return 1.0 + u2 / 3.0;
-    return atanh(u) / u;
-}
-
-static __device__ __forceinline__ double d_atanh_over_u_deriv(double u)
-{
-    double u2 = u * u;
-    if (u2 < 1e-8) return 2.0 * u / 3.0;
-    double a = atanh(u);
-    return (u / (1.0 - u2) - a) / u2;
-}
-
-static __device__ __forceinline__ double d_domain_limit(float domain_eps)
-{
-    double eps = (domain_eps > 0.0f) ? (double)domain_eps : (double)FLT_EPSILON;
-    double lim = 1.0 - eps;
-    if (!(lim < 1.0)) lim = 1.0 - (double)FLT_EPSILON;
-    return lim;
-}
-
-static __device__ __forceinline__ double d_delta_floor(double v)
-{
-    return (v > 0.0) ? v : (double)FLT_MIN;
-}
+#include "wubu_gpu_kernel_math.h"
 
 /* Warp free block-wide sum reduction that works for any block size. */
 static __device__ __forceinline__ float wubu_block_sum(float val, float *smem,
@@ -107,25 +61,19 @@ __global__ void wubu_mobius_add_kernel(const float *u, const float *v, float *ou
     float vv = wubu_block_sum(l_vv, smem, tid, nt);
     float uv = wubu_block_sum(l_uv, smem, tid, nt);
 
-    double dc = (double)c_in;
-    double A = 1.0 + 2.0 * dc * (double)uv + dc * (double)vv;
-    double B = 1.0 - dc * (double)uu;
-    double D = 1.0 + 2.0 * dc * (double)uv + dc * dc * (double)uu * (double)vv;
-    if (!(D > 0.0)) D = (double)FLT_MIN;
-    double ca = A / D;
-    double cb = B / D;
+    double ca, cb;
+    wubu_kmath_mobius_coeff(c_in, uu, vv, uv, &ca, &cb);
 
     float l_n2 = 0.0f;
     for (size_t i = (size_t)tid; i < dim; i += (size_t)nt) {
-        float x = (float)(ca * (double)ur[i] + cb * (double)vr[i]);
+        float x = wubu_kmath_mobius_elem(ca, cb, ur[i], vr[i]);
         orow[i] = x;
         l_n2 += x * x;
     }
     if (clamp) {
         float n2 = wubu_block_sum(l_n2, smem, tid, nt);
-        float lim2 = max_norm * max_norm;
-        if (n2 > lim2 && n2 > 0.0f) {
-            float scale = max_norm / sqrtf(n2);
+        float scale = wubu_kmath_ball_clamp_scale(n2, max_norm);
+        if (scale != 1.0f) {
             for (size_t i = (size_t)tid; i < dim; i += (size_t)nt) {
                 orow[i] *= scale;
             }
@@ -149,22 +97,18 @@ __global__ void wubu_expmap0_kernel(const float *v, float *out, size_t dim,
         l_n2 += x * x;
     }
     float n2 = wubu_block_sum(l_n2, smem, tid, nt);
-    double r = sqrt((double)(n2 > 0.0f ? n2 : 0.0f));
-    double sc = sqrt((double)c_in);
-    double factor = d_tanh_over_u(sc * r);
-    float f = (float)factor;
+    float f = wubu_kmath_expmap0_scale(c_in, n2);
 
     float l_out2 = 0.0f;
     for (size_t i = (size_t)tid; i < dim; i += (size_t)nt) {
-        float x = f * vr[i];
+        float x = wubu_kmath_expmap_elem(f, vr[i]);
         orow[i] = x;
         l_out2 += x * x;
     }
     if (clamp) {
         float total = wubu_block_sum(l_out2, smem, tid, nt);
-        float lim2 = max_norm * max_norm;
-        if (total > lim2 && total > 0.0f) {
-            float scale = max_norm / sqrtf(total);
+        float scale = wubu_kmath_ball_clamp_scale(total, max_norm);
+        if (scale != 1.0f) {
             for (size_t i = (size_t)tid; i < dim; i += (size_t)nt) {
                 orow[i] *= scale;
             }
@@ -188,14 +132,9 @@ __global__ void wubu_logmap0_kernel(const float *y, float *out, size_t dim,
         l_n2 += x * x;
     }
     float n2 = wubu_block_sum(l_n2, smem, tid, nt);
-    double sc = sqrt((double)c_in);
-    double u = sc * sqrt((double)(n2 > 0.0f ? n2 : 0.0f));
-    double lim = d_domain_limit(domain_eps);
-    if (u > lim) u = lim;
-    double factor = d_atanh_over_u(u);
-    float f = (float)factor;
+    float f = wubu_kmath_logmap0_scale(c_in, n2, domain_eps);
     for (size_t i = (size_t)tid; i < dim; i += (size_t)nt) {
-        orow[i] = f * yr[i];
+        orow[i] = wubu_kmath_expmap_elem(f, yr[i]);
     }
 }
 
@@ -220,20 +159,10 @@ __global__ void wubu_expmap0_bwd_kernel(const float *v, const float *dy, float *
     float n2 = wubu_block_sum(l_n2, smem, tid, nt);
     float dot = wubu_block_sum(l_dot, smem, tid, nt);
 
-    double r = sqrt((double)(n2 > 0.0f ? n2 : 0.0f));
-    double sc = sqrt((double)c_in);
-    if (r <= 0.0) {
-        for (size_t i = (size_t)tid; i < dim; i += (size_t)nt) dvr[i] = dyr[i];
-        if (dc_out != nullptr && tid == 0) dc_out[row] = 0.0f;
-        return;
-    }
-    double u = sc * r;
-    double g = d_tanh_over_u(u);
-    double gp = d_tanh_over_u_deriv(u);
-    double coef = gp * (sc / r) * (double)dot;
-    double dcv = gp * (r / (2.0 * sc)) * (double)dot;
+    double g, coef, dcv;
+    wubu_kmath_expmap0_bwd_coeff(c_in, n2, dot, &g, &coef, &dcv);
     for (size_t i = (size_t)tid; i < dim; i += (size_t)nt) {
-        dvr[i] = (float)(g * (double)dyr[i] + coef * (double)vr[i]);
+        dvr[i] = wubu_kmath_bwd_elem(g, coef, dyr[i], vr[i]);
     }
     if (dc_out != nullptr && tid == 0) dc_out[row] = (float)dcv;
 }
@@ -260,22 +189,10 @@ __global__ void wubu_logmap0_bwd_kernel(const float *y, const float *dy, float *
     float n2 = wubu_block_sum(l_n2, smem, tid, nt);
     float dot = wubu_block_sum(l_dot, smem, tid, nt);
 
-    double r = sqrt((double)(n2 > 0.0f ? n2 : 0.0f));
-    double sc = sqrt((double)c_in);
-    if (r <= 0.0) {
-        for (size_t i = (size_t)tid; i < dim; i += (size_t)nt) outr[i] = dyr[i];
-        if (dc_out != nullptr && tid == 0) dc_out[row] = 0.0f;
-        return;
-    }
-    double u = sc * r;
-    double lim = d_domain_limit(domain_eps);
-    if (u > lim) u = lim;
-    double h = d_atanh_over_u(u);
-    double hp = d_atanh_over_u_deriv(u);
-    double coef = hp * (sc / r) * (double)dot;
-    double dcv = hp * (r / (2.0 * sc)) * (double)dot;
+    double h, coef, dcv;
+    wubu_kmath_logmap0_bwd_coeff(c_in, n2, dot, domain_eps, &h, &coef, &dcv);
     for (size_t i = (size_t)tid; i < dim; i += (size_t)nt) {
-        outr[i] = (float)(h * (double)dyr[i] + coef * (double)yr[i]);
+        outr[i] = wubu_kmath_bwd_elem(h, coef, dyr[i], yr[i]);
     }
     if (dc_out != nullptr && tid == 0) dc_out[row] = (float)dcv;
 }
@@ -304,12 +221,7 @@ __global__ void wubu_poincare_dist_kernel(const float *x, const float *y, float 
     float d2 = wubu_block_sum(l_d2, smem, tid, nt);
 
     if (tid == 0) {
-        double dc = (double)c_in;
-        double A = d_delta_floor(1.0 - dc * (double)xx);
-        double B = d_delta_floor(1.0 - dc * (double)yy);
-        double delta = 2.0 * dc * (double)d2 / (A * B);
-        double dist = 2.0 * asinh(sqrt(0.5 * delta)) / sqrt(dc);
-        out[row] = (float)dist;
+        out[row] = wubu_kmath_poincare_dist(c_in, xx, yy, d2);
     }
 }
 
@@ -329,14 +241,10 @@ __global__ void wubu_rmsnorm_kernel(const float *x, const float *weight, float *
         l_ss += v * v;
     }
     float ss = wubu_block_sum(l_ss, smem, tid, nt);
-    double e = (eps > 0.0f) ? (double)eps : (double)FLT_EPSILON;
-    double mean = (double)ss / (double)dim + e;
-    if (!(mean > 0.0)) mean = (double)FLT_MIN;
-    double r = 1.0 / sqrt(mean);
-    if (rrms_out != nullptr && tid == 0) rrms_out[row] = (float)r;
-    float rf = (float)r;
+    float r = wubu_kmath_rmsnorm_inv_rms(ss, dim, eps);
+    if (rrms_out != nullptr && tid == 0) rrms_out[row] = r;
     for (size_t i = (size_t)tid; i < dim; i += (size_t)nt) {
-        orow[i] = xr[i] * rf * weight[i];
+        orow[i] = wubu_kmath_rmsnorm_elem(xr[i], r, weight[i]);
     }
 }
 
@@ -362,10 +270,7 @@ __global__ void wubu_rmsnorm_bwd_kernel(const float *x, const float *weight,
             l_ss += v * v;
         }
         float ss = wubu_block_sum(l_ss, smem, tid, nt);
-        double e = (eps > 0.0f) ? (double)eps : (double)FLT_EPSILON;
-        double mean = (double)ss / (double)dim + e;
-        if (!(mean > 0.0)) mean = (double)FLT_MIN;
-        r = 1.0 / sqrt(mean);
+        r = wubu_kmath_rmsnorm_inv_rms_d(ss, dim, eps);
     }
 
     float l_dot = 0.0f;
@@ -373,13 +278,11 @@ __global__ void wubu_rmsnorm_bwd_kernel(const float *x, const float *weight,
         l_dot += dyr[i] * weight[i] * xr[i];
     }
     float dot = wubu_block_sum(l_dot, smem, tid, nt);
-    double scf = r * r * (double)dot / (double)dim;
+    double scf = wubu_kmath_rmsnorm_bwd_scf(r, dot, dim);
     for (size_t i = (size_t)tid; i < dim; i += (size_t)nt) {
-        double xv = (double)xr[i];
-        double g = (double)dyr[i];
-        dxr[i] = (float)(r * (g * (double)weight[i] - xv * scf));
+        dxr[i] = wubu_kmath_rmsnorm_bwd_dx(r, dyr[i], weight[i], xr[i], scf);
         if (dw != nullptr) {
-            atomicAdd(&dw[i], (float)(g * xv * r));
+            atomicAdd(&dw[i], wubu_kmath_rmsnorm_bwd_dw(dyr[i], xr[i], r));
         }
     }
 }
@@ -410,7 +313,7 @@ __global__ void wubu_gemm_kernel(const float *A, const float *B, float *C,
             size_t gk = k0 + (size_t)tk;
             float val = 0.0f;
             if (gr < M && gk < K) {
-                val = transA ? A[gk * lda + gr] : A[gr * lda + gk];
+                val = A[wubu_kmath_gemm_a_index(gr, gk, transA, lda)];
             }
             As[idx] = val;
         }
@@ -421,22 +324,21 @@ __global__ void wubu_gemm_kernel(const float *A, const float *B, float *C,
             size_t gc = col0 + (size_t)tc;
             float val = 0.0f;
             if (gk < K && gc < N) {
-                val = transB ? B[gc * ldb + gk] : B[gk * ldb + gc];
+                val = B[wubu_kmath_gemm_b_index(gc, gk, transB, ldb)];
             }
             Bs[idx] = val;
         }
         __syncthreads();
         for (int k = 0; k < TK; k++) {
-            acc += As[ty * TK + k] * Bs[k * TN + tx];
+            acc = wubu_kmath_gemm_fma(acc, As[ty * TK + k], Bs[k * TN + tx]);
         }
         __syncthreads();
     }
     size_t gr = row0 + (size_t)ty;
     size_t gc = col0 + (size_t)tx;
     if (gr < M && gc < N) {
-        float outv = alpha * acc;
-        if (beta != 0.0f) outv += beta * C[gr * ldc + gc];
-        C[gr * ldc + gc] = outv;
+        C[gr * ldc + gc] = wubu_kmath_gemm_epilogue(alpha, acc, beta,
+                                                    C[gr * ldc + gc]);
     }
 }
 

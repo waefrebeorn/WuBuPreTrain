@@ -1148,12 +1148,21 @@ the red-team findings:
 - `src/wubu_os_shell.c` installs the seccomp filter immediately before
   `fexecve()` and fails closed (`_exit(126)`) on install failure.
 - `scripts/wubu_regression_eval.sh` adds Gates `CW` (exec-allow), `CX` (shell
-  session) and `CY` (seccomp) and the matching ids in
-  `scripts/check_all_headers.sh`; the suite is now **106 gates**.
+  session), `CY` (seccomp), `CZ` (process-group confinement) and `DA`
+  (Landlock filesystem boundary) and the matching ids in
+  `scripts/check_all_headers.sh`; the suite is now **108 gates**.
+- `src/wubu_os_main.c` also accepts repeatable
+  `--landlock-root PATH[:ro|rw][:exec]` anchors and `--proc-group
+  [--proc-group-task N]`; `src/wubu_os_shell.c` enforces the Landlock domain
+  after `chdir()` and before `fexecve()` (fail-closed exit 126) and routes
+  manager cleanup signals through `wubu_os_proc_group_killpg()`.
 
-**Residual still open (not fixed in this train):** a quoted
-`trap 'echo pwned > /tmp/...' EXIT` payload was reproduced running at shell
-exit and writing outside the sandbox.  The fail-closed fix is committed on
-`phase21_l5` (`2cd86f1`) and is not merged.  The merge train must not claim that the shell
-is fully confined; seccomp-BPF filters syscalls but does not make a general
-allow-listed interpreter safe, and the Lane 23 `trap` parser gap remains.
+**Residual re-verified on this merge train (now closed by Phase 21 Lane 5):**
+the quoted `trap 'echo pwned > /tmp/...' EXIT` payload was re-run through the
+live `wubuos` CLI with an attached exec-allow policy; the action is denied
+before fork (`exit_code=126`) and the outside marker file is not created. The
+shell still does not make a general allow-listed interpreter safe: an
+allow-listed interpreter can `execve` internally, seccomp-BPF filters syscalls
+without pointer/path inspection, and the proc-group hook does not intercept
+interpreter-internal `kill` builtins; a kernel filesystem boundary
+(`--landlock-root`) or container is still required for a hard boundary.
