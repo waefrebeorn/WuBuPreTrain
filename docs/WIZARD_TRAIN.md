@@ -109,3 +109,17 @@ for the API, CLI, invariants, and the exact measured before/after held-out BPC
 (short run: `1.133487876 → 1.125722322`, gain `+0.00776555372` with the
 teacher-quality gate; `feedback_leak_count = 0`; consensus-gated arm
 `1.133487876 → 1.130455344`, gain `+0.003032532262`).
+
+Privileged teacher adaptation is opt-in (`--teacher-adapt-steps N`,
+`--teacher-adapt-lr F`, `--teacher-adapt-kl-weight F`; default `0` = off).
+When enabled, the frozen teacher copy gets `N` AdamW updates per step on the
+oracle continuation under the `[marker][feedback][prompt]` view, regularized
+toward the frozen student with the proximity KL; a fail-closed acceptance
+check restores the snapshot unless the privileged oracle NLL strictly
+improves. It uses its own RNG stream and never updates the student.
+`--teacher-adapt-steps 0` reproduces the consensus path exactly. The measured
+five-seed sweep with `--teacher-adapt-steps 2 --teacher-adapt-lr 0.0003
+--teacher-adapt-kl-weight 1.0` is mixed (seed 43 `+0.001402 → +0.006197`,
+seed 42 `+0.003033 → +0.001361`) and is recorded as a `CONFIRMED_WEAKNESS` in
+[`docs/WIZARD_PRIVILEGED_SELF_TEACHER.md`](WIZARD_PRIVILEGED_SELF_TEACHER.md);
+it is not a default win.

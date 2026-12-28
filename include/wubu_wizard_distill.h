@@ -351,6 +351,15 @@ typedef struct {
     double   consensus_threshold;   /* required modal answer fraction in (0,1]      */
     bool     drift_control;         /* measure the matched zero-kept control run  */
 
+    /* ---- privileged teacher adaptation (0 steps => disabled) ---- */
+    /* Before each self-teacher step the frozen teacher copy is trained on the
+     * oracle continuation under the privileged view, regularized toward the
+     * frozen student snapshot, then kept only when its privileged oracle NLL
+     * improves.  teacher_adapt_steps = 0 keeps the legacy code path exactly. */
+    uint32_t teacher_adapt_steps;    /* adaptation updates per self-teacher step  */
+    double   teacher_adapt_lr;       /* adaptation step size (> 0 when enabled)   */
+    double   teacher_adapt_kl_weight;/* proximity KL weight toward frozen student */
+
     /* ---- geometry (caller supplied) ---- */
     double   curvature;
     double   max_norm_ratio;
@@ -416,6 +425,15 @@ typedef struct {
     size_t   consensus_questions_rejected;
     size_t   consensus_positions_passed;
     size_t   consensus_positions_rejected;
+    /* Privileged teacher adaptation telemetry (teacher_adapt_steps > 0). */
+    bool     teacher_adapt_ran;
+    size_t   teacher_adapt_calls;               /* adaptation calls attempted  */
+    size_t   teacher_adapt_calls_accepted;      /* calls kept (NLL improved)   */
+    size_t   teacher_adapt_updates_attempted;   /* gradient updates attempted  */
+    size_t   teacher_adapt_updates_accepted;    /* gradient updates kept       */
+    size_t   teacher_adapt_updates_rejected;    /* gradient updates rolled back */
+    double   teacher_adapt_nll_before;          /* mean pre-adaptation oracle NLL */
+    double   teacher_adapt_nll_after;           /* mean post-adaptation oracle NLL */
     uint64_t feedback_leak_count;
     bool     feedback_isolated;
     uint64_t student_view_digest;
@@ -473,6 +491,44 @@ bool wubu_wizard_self_teacher_consensus_gate(
     const WuBuWizardSelfTeacherConfig *cfg,
     const uint8_t *const *answers, const size_t *answer_lens,
     size_t n_answers, size_t *out_modal);
+
+/* Acceptance accounting for one privileged teacher-adaptation call. */
+typedef struct {
+    size_t   attempted_updates;   /* gradient updates attempted               */
+    size_t   accepted_updates;    /* gradient updates kept                    */
+    size_t   rejected_updates;    /* gradient updates rolled back             */
+    double   nll_before;          /* privileged oracle NLL before adaptation  */
+    double   nll_after;           /* privileged oracle NLL after adaptation   */
+    bool     accepted;            /* false => snapshot restored               */
+} WuBuWizardTeacherAdaptReport;
+
+/* Adapt a frozen-copy privileged teacher for one self-teacher step.
+ *
+ * Samples `n_samples` prompt/oracle pairs from `corpus`, builds the privileged
+ * teacher view [marker][feedback][prompt][oracle], and runs
+ * cfg->teacher_adapt_steps gradient updates on `teacher` only:
+ *     loss = CE(teacher, oracle continuation)
+ *          + teacher_adapt_kl_weight * KL(frozen_student || teacher)
+ * The frozen student snapshot is never written to.  The adaptation RNG stream
+ * is owned by the caller (`rng_state`) so it cannot perturb student rollout or
+ * consensus randomness.
+ *
+ * Fail closed: the teacher is snapshotted before the updates.  When the
+ * privileged oracle NLL does not strictly improve, any value is non-finite, or
+ * the interior-ball bound (bn2_max) is violated, the snapshot is restored and
+ * report->accepted is false.  `teacher_adapt_steps == 0` is a no-op.
+ *
+ * `prompt_len` + `oracle_len` + 1 + feedback_tokens must fit in ctx_len.
+ * Returns 0 on success (acceptance is reported, not a return code), -1 on
+ * invalid configuration or allocation/forward failure. */
+int  wubu_wizard_teacher_adapt(const WuBuWizardSelfTeacherConfig *cfg,
+                               WuBuModel *teacher,
+                               const WuBuModel *frozen_student,
+                               const uint8_t *corpus, size_t corpus_len,
+                               size_t prompt_len, size_t oracle_len,
+                               size_t n_samples,
+                               uint64_t *rng_state,
+                               WuBuWizardTeacherAdaptReport *report);
 
 /* Full privileged self-teacher run with hard numeric gates.  Returns 0 only
  * when every gate passes (including zero feedback leakage). */
