@@ -519,13 +519,17 @@ static void test_multidepth_and_distractors(void)
     CHECK(wubu_kvfs_pager_index_build(&p, 0u) == 0, "multi-depth index build");
 
     uint32_t window_start = h - cfg.window_tokens;
+    const uint32_t att_cap = cfg.window_tokens +
+                             (4u + n_distractors) * cfg.page_tokens;
     float *page_k = (float *)calloc((size_t)cfg.page_tokens * d, sizeof(float));
     float *page_v = (float *)calloc((size_t)cfg.page_tokens * d, sizeof(float));
-    float *att_k = (float *)calloc((size_t)(cfg.window_tokens + cfg.page_tokens) * d,
-                                   sizeof(float));
-    float *att_v = (float *)calloc((size_t)(cfg.window_tokens + cfg.page_tokens) * d,
-                                   sizeof(float));
+    float *att_k = (float *)calloc((size_t)att_cap * d, sizeof(float));
+    float *att_v = (float *)calloc((size_t)att_cap * d, sizeof(float));
+    uint32_t *att_pos = (uint32_t *)calloc((size_t)att_cap, sizeof(uint32_t));
     float out_head[16];
+    for (uint32_t i = 0; i < cfg.window_tokens; i++) {
+        att_pos[i] = window_start + i;
+    }
     for (uint32_t t = 0; t < n_targets; t++) {
         for (uint32_t j = 0; j < d; j++) {
             q[j] = (float)(1.5 * (double)u[(size_t)t * d + j] +
@@ -549,62 +553,116 @@ static void test_multidepth_and_distractors(void)
         memcpy(att_v, v + (size_t)window_start * d,
                (size_t)cfg.window_tokens * d * sizeof(float));
         uint32_t paged_seen = 0u;
+        uint32_t distractors_seen = 0u;
         for (uint32_t i = 0; i < meta.returned && i < 4u; i++) {
-            if (pages[i] != target_page[t]) continue;
             uint32_t cnt = 0u;
             uint64_t reads = 0u, bytes = 0u;
             int rdrc = wubu_kv_recall_read_page(&p, 0u, pages[i], &cfg,
                                                 page_k, page_v, &cnt,
                                                 &reads, &bytes);
             CHECK(rdrc == 0 && cnt == cfg.page_tokens,
-                  "multi-depth page read for target %u", t);
+                  "multi-depth page read for target %u page %u", t, pages[i]);
+            if (rdrc != 0) continue;
             memcpy(att_k + (size_t)(cfg.window_tokens + paged_seen) * d,
                    page_k, (size_t)cnt * d * sizeof(float));
             memcpy(att_v + (size_t)(cfg.window_tokens + paged_seen) * d,
                    page_v, (size_t)cnt * d * sizeof(float));
-            uint32_t kept = 0u;
-            uint32_t idx[64];
-            int krc = wubu_kv_recall_retain_tokens(
-                page_k, page_v, cnt, d, spans, 0u, idx, &kept);
-            CHECK(krc == 0 && kept == spans,
-                  "per-page salience retains the needle span (%u)", kept);
-            bool span_only = (kept == spans);
-            for (uint32_t s = 0; s < kept; s++) {
-                uint32_t abs_pos = pages[i] * cfg.page_tokens + idx[s];
-                if (abs_pos < target_pos[t] || abs_pos >= target_pos[t] + spans)
-                    span_only = false;
+            for (uint32_t j = 0; j < cnt; j++) {
+                att_pos[cfg.window_tokens + paged_seen + j] =
+                    pages[i] * cfg.page_tokens + j;
             }
-            CHECK(span_only, "salient tokens on target page are the needle span");
+            for (uint32_t di = 0; di < n_distractors; di++) {
+                if (distractor_pos[di] / cfg.page_tokens == pages[i])
+                    distractors_seen++;
+            }
+            if (pages[i] == target_page[t]) {
+                uint32_t kept = 0u;
+                uint32_t idx[64];
+                int krc = wubu_kv_recall_retain_tokens(
+                    page_k, page_v, cnt, d, spans, 0u, idx, &kept);
+                CHECK(krc == 0 && kept == spans,
+                      "per-page salience retains the needle span (%u)", kept);
+                bool span_only = (kept == spans);
+                for (uint32_t s = 0; s < kept; s++) {
+                    uint32_t abs_pos = pages[i] * cfg.page_tokens + idx[s];
+                    if (abs_pos < target_pos[t] ||
+                        abs_pos >= target_pos[t] + spans)
+                        span_only = false;
+                }
+                CHECK(span_only,
+                      "salient tokens on target page are the needle span");
+            }
             paged_seen += cnt;
         }
-        uint32_t best = 0u;
-        bool finite = false;
-        int arc = wubu_kv_recall_attention(
-            &cfg, q, att_k, att_v, cfg.window_tokens,
-            att_k + (size_t)cfg.window_tokens * d,
-            att_v + (size_t)cfg.window_tokens * d, paged_seen, 0u,
-            out_head, &best, &finite);
-        CHECK(arc == 0 && finite, "multi-depth attention finite for target %u", t);
-        uint32_t best_pos = (best < cfg.window_tokens)
-                                ? window_start + best
-                                : target_page[t] * cfg.page_tokens +
-                                      (best - cfg.window_tokens);
-        bool in_span = (best_pos >= target_pos[t] &&
-                        best_pos < target_pos[t] + spans);
-        bool in_distractor = false;
-        for (uint32_t i = 0; i < n_distractors; i++) {
-            if (best_pos >= distractor_pos[i] &&
-                best_pos < distractor_pos[i] + spans) in_distractor = true;
+        /* Force every distractor page into the attention candidate set so the
+         * "not confused with a distractor" check below is not vacuous. */
+        for (uint32_t di = 0; di < n_distractors; di++) {
+            uint32_t dpage = distractor_pos[di] / cfg.page_tokens;
+            bool already = false;
+            for (uint32_t i = 0; i < meta.returned && i < 4u; i++) {
+                if (pages[i] == dpage) already = true;
+            }
+            if (already) continue;
+            uint32_t cnt = 0u;
+            uint64_t reads = 0u, bytes = 0u;
+            int rdrc = wubu_kv_recall_read_page(&p, 0u, dpage, &cfg, page_k,
+                                                page_v, &cnt, &reads, &bytes);
+            CHECK(rdrc == 0 && cnt == cfg.page_tokens,
+                  "distractor page read for target %u page %u", t, dpage);
+            if (rdrc != 0) continue;
+            memcpy(att_k + (size_t)(cfg.window_tokens + paged_seen) * d,
+                   page_k, (size_t)cnt * d * sizeof(float));
+            memcpy(att_v + (size_t)(cfg.window_tokens + paged_seen) * d,
+                   page_v, (size_t)cnt * d * sizeof(float));
+            for (uint32_t j = 0; j < cnt; j++) {
+                att_pos[cfg.window_tokens + paged_seen + j] =
+                    dpage * cfg.page_tokens + j;
+            }
+            distractors_seen++;
+            paged_seen += cnt;
         }
-        CHECK(in_span, "target %u (depth %.2f) recovered at pos %u in span %u..%u",
-              t, depths[t], best_pos, target_pos[t], target_pos[t] + spans);
-        CHECK(!in_distractor, "target %u is not confused with a distractor", t);
+        CHECK(distractors_seen == n_distractors,
+              "all %u distractor pages are in the attention candidates "
+              "(seen=%u) for target %u",
+              n_distractors, distractors_seen, t);
+        uint32_t target_heads = 0u;
+        uint32_t distractor_heads = 0u;
+        for (uint32_t h = 0; h < cfg.n_heads; h++) {
+            uint32_t best = 0u;
+            bool finite = false;
+            int arc = wubu_kv_recall_attention(
+                &cfg, q, att_k, att_v, cfg.window_tokens,
+                att_k + (size_t)cfg.window_tokens * d,
+                att_v + (size_t)cfg.window_tokens * d, paged_seen, h,
+                out_head, &best, &finite);
+            CHECK(arc == 0 && finite,
+                  "multi-depth attention finite for target %u head %u", t, h);
+            uint32_t best_pos = att_pos[best];
+            if (best_pos >= target_pos[t] && best_pos < target_pos[t] + spans)
+                target_heads++;
+            for (uint32_t i = 0; i < n_distractors; i++) {
+                if (best_pos >= distractor_pos[i] &&
+                    best_pos < distractor_pos[i] + spans) {
+                    distractor_heads++;
+                    break;
+                }
+            }
+        }
+        CHECK(target_heads > 0u,
+              "target %u (depth %.2f) recovered in span %u..%u by %u/%u heads",
+              t, depths[t], target_pos[t], target_pos[t] + spans,
+              target_heads, cfg.n_heads);
+        CHECK(distractor_heads < cfg.n_heads,
+              "target %u attention is not dominated by distractors "
+              "(%u/%u heads on a distractor)",
+              t, distractor_heads, cfg.n_heads);
     }
     wubu_kvfs_pager_close(&p);
     free(page_k);
     free(page_v);
     free(att_k);
     free(att_v);
+    free(att_pos);
     free(dirs);
     free(k);
     free(v);

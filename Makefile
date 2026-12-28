@@ -204,7 +204,7 @@ SERIAL_BATCH   := $(filter $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(T
         showcase showcase-quick \
         check-headers gate gate-config gate-report gate-manifest gate-replay gate-oracle \
         gate-fuzz gate-artifacts artifact-budget bench-scale scaling-gate make-parallel-runner \
-        eval-live-standards eval-kernel-scaling eval-hyper-rl eval-live-rl eval-rl-curriculum eval-kv-recall eval-longctx-live eval-fastgemm eval-fastpath \
+        eval-live-standards eval-kernel-scaling eval-hyper-rl eval-live-rl eval-rl-curriculum eval-dory-ripper eval-kv-recall eval-longctx-live eval-fastgemm eval-fastpath \
         eval-wubuos-agent eval-aether-sync eval-wubuos-tool-rl eval-wubuos-step-perm eval-wubuos-resume eval-teacher-pool eval-anti-larp eval-dory-live \
         eval-wubuos-shell eval-wubuos-fs-journal
 
@@ -382,6 +382,10 @@ eval-live-rl: test_live_rl
 # D10/D11/D12 procedural curriculum contract: C11 generator == Python mirror.
 eval-rl-curriculum: test_rl_curriculum
 	python3 tests/test_rl_curriculum.py
+
+# Lane 7 red-team: Dory ripper offline self-test must not leave artifacts behind.
+eval-dory-ripper: wubu_fast
+	python3 tests/test_wubu_dory_ripper.py
 
 # Gate AB: hardware-aware fused BitBall GEMM + Flash-Hyperbolic attention.
 # Thresholds live in the gate script and in the regression runner's gate_ab_*
