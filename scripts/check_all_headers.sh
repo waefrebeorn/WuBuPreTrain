@@ -136,6 +136,7 @@ MANIFEST = {
         "wubu_os_step_perm.h",
         "wubu_os_taint_log.h",
         "wubu_os_task_stop.h",
+        "wubu_os_temp_create.h",
         "wubu_os_token_quota.h",
         "wubu_os_tool_rl.h",
         "wubu_os_train_wiring.h",
