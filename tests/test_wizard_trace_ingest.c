@@ -6,7 +6,8 @@
  *   - a valid wubu_wizard_trace JSONL export is accepted and converted into a
  *     deterministic, non-empty training corpus
  *   - repeated ingest reproduces the corpus byte-for-byte
- *   - tampered detail / hash / seq / step / schema / duplicate or unknown key
+ *   - tampered detail / hash / prev_hash / seq / step / schema / duplicate or
+ *     unknown key
  *     records are rejected fail-closed (no corpus emitted)
  *   - a torn tail (missing newline, empty file) is rejected
  *   - a cleanly truncated tail is caught by a pinned head or expected count
@@ -353,6 +354,33 @@ static void test_tamper(const char *path, const WuBuWizardTraceIngestConfig *cfg
                           &g_metrics.tamper_accept);
         }
         free(copy);
+    }
+
+    /* prev_hash tamper: break the backward chain link on record 2 while the
+     * record's own declared hash stays untouched. */
+    char *copy3 = (char *)malloc(len + 1u);
+    CHECK(copy3 != NULL, "prev_hash copy alloc");
+    if (copy3) {
+        memcpy(copy3, jsonl, len + 1u);
+        size_t start = 0u;
+        int line = 0;
+        while (line < 2) {
+            char *nl = (char *)memchr(copy3 + start, '\n', len - start);
+            if (!nl) break;
+            start = (size_t)(nl - copy3) + 1u;
+            line++;
+        }
+        char *pp = strstr(copy3 + start, "\"prev_hash\":\"");
+        CHECK(pp != NULL, "locate prev_hash field");
+        if (pp) {
+            char *d = pp + strlen("\"prev_hash\":\"");
+            char got = d[0];
+            d[0] = (got == '0') ? '1' : '0';
+            g_metrics.tamper_probes++;
+            expect_reject(copy3, len, cfg, WUBU_WIZARD_TRACE_EHASH,
+                          &g_metrics.tamper_accept);
+        }
+        free(copy3);
     }
 
     /* Duplicate a key on line 0. */

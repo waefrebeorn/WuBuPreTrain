@@ -10,6 +10,9 @@
  *     (ignoring the advantage would make the weights collapse)
  *   - a short full run reports finite before/after held-out BPC, zero
  *     feedback leakage, and passes the interior-ball guard
+ *   - a byte that the student sampled itself is not a privileged-feedback
+ *     leak (the marker is a legal vocabulary symbol), while a marker that
+ *     really sits in the externally supplied prompt is a leak and aborts
  */
 #include "wubu_wizard_distill.h"
 
@@ -257,6 +260,123 @@ static void test_full_run(const char *tmpdir)
     remove(ckpt);
 }
 
+/* The privileged marker is a legal vocabulary symbol.  A run in which the
+ * student samples that byte itself must not be reported as a
+ * privileged-feedback leak and must not abort: the leak guard has to look at
+ * the externally supplied student view, not at the model's own trajectory.
+ * (Published geometry: the guard used to abort this exact run at step 10.) */
+static void test_sampled_marker_is_not_a_leak(void)
+{
+    printf("[6] a self-sampled marker byte is not a feedback leak\n");
+    WuBuWizardSelfTeacherConfig cfg;
+    wubu_wizard_self_teacher_default_cfg(&cfg);
+    cfg.n_layers = 2u;
+    cfg.d_model = 32u;
+    cfg.n_heads = 4u;
+    cfg.d_ff = 64u;
+    cfg.vocab_size = 256u;
+    cfg.ctx_len = 16u;
+    cfg.corpus_bytes = 8192u;
+    cfg.eval_tokens = 512u;
+    cfg.ce_warmup_steps = 60u;
+    cfg.lr_warmup_steps = 4u;
+    cfg.distill_steps = 12u;
+    cfg.batch_size = 8u;
+    cfg.max_trajectory_tokens = 4u;
+    cfg.min_outcome_tokens = 2u;
+    cfg.feedback_tokens = 3u;
+    cfg.warmup_lr = 0.003;
+    cfg.lr_max = 0.00002;
+    cfg.lr_min = 0.00002;
+    cfg.temperature = 2.0;
+    cfg.seed = 42u;
+    /* Invariant coverage: record the measured BPC delta, no win claimed. */
+    cfg.min_bpc_gain = -1000.0;
+
+    WuBuWizardSelfTeacherReport rep;
+    memset(&rep, 0, sizeof(rep));
+    int rc = wubu_wizard_self_teacher_run(&cfg, &rep);
+    printf("    measured: steps_run=%zu accepted=%zu truncated=%zu "
+           "reasoning_only=%zu leak=%llu isolated=%d\n",
+           rep.steps_run, rep.trajectories_accepted, rep.truncated_rejected,
+           rep.reasoning_only_rejected,
+           (unsigned long long)rep.feedback_leak_count,
+           rep.feedback_isolated ? 1 : 0);
+    CHECK(rc == 0, "self-teacher run returns 0 (status=%d)", rep.status);
+    CHECK(rep.feedback_leak_count == 0u,
+          "self-sampled marker byte is not counted as a leak (%llu)",
+          (unsigned long long)rep.feedback_leak_count);
+    CHECK(rep.feedback_isolated, "feedback_isolated remains true");
+    CHECK(rep.steps_run == cfg.distill_steps,
+          "all self-teacher steps ran (%zu/%zu)", rep.steps_run,
+          cfg.distill_steps);
+    CHECK(rep.trajectories_accepted > 0u, "trajectories accepted");
+}
+
+/* A prompt that really carries the privileged marker is a leak: the run must
+ * fail closed, report the leak and stop before the step budget is spent. */
+static void test_tainted_prompt_aborts(const char *tmpdir)
+{
+    printf("[7] a prompt carrying the privileged marker aborts as a leak\n");
+    char tainted_path[512];
+    snprintf(tainted_path, sizeof(tainted_path), "%s/tainted_train_%ld.bin",
+             tmpdir, (long)getpid());
+    size_t tainted_len = 8192u;
+    uint8_t *tainted = (uint8_t *)malloc(tainted_len);
+    CHECK(tainted != NULL, "tainted corpus alloc");
+    if (!tainted) return;
+    for (size_t i = 0u; i < tainted_len; i++) {
+        tainted[i] = (i % 2u) ? 0x1Fu : (uint8_t)'a';
+    }
+    FILE *fp = fopen(tainted_path, "wb");
+    CHECK(fp != NULL, "tainted corpus open");
+    if (!fp) { free(tainted); return; }
+    CHECK(fwrite(tainted, 1u, tainted_len, fp) == tainted_len,
+          "tainted corpus write");
+    fclose(fp);
+    free(tainted);
+
+    WuBuWizardSelfTeacherConfig cfg;
+    wubu_wizard_self_teacher_default_cfg(&cfg);
+    cfg.n_layers = 2u;
+    cfg.d_model = 32u;
+    cfg.n_heads = 4u;
+    cfg.d_ff = 64u;
+    cfg.vocab_size = 256u;
+    cfg.ctx_len = 16u;
+    cfg.eval_tokens = 512u;
+    cfg.ce_warmup_steps = 0u;
+    cfg.lr_warmup_steps = 1u;
+    cfg.distill_steps = 8u;
+    cfg.batch_size = 8u;
+    cfg.max_trajectory_tokens = 4u;
+    cfg.min_outcome_tokens = 2u;
+    cfg.feedback_tokens = 3u;
+    cfg.lr_max = 0.001;
+    cfg.lr_min = 0.001;
+    cfg.temperature = 2.0;
+    cfg.seed = 5u;
+    cfg.train_path = tainted_path;
+    cfg.min_bpc_gain = -1000.0;
+
+    WuBuWizardSelfTeacherReport rep;
+    memset(&rep, 0, sizeof(rep));
+    int rc = wubu_wizard_self_teacher_run(&cfg, &rep);
+    printf("    measured: steps_run=%zu accepted=%zu leak=%llu isolated=%d\n",
+           rep.steps_run, rep.trajectories_accepted,
+           (unsigned long long)rep.feedback_leak_count,
+           rep.feedback_isolated ? 1 : 0);
+    CHECK(rc != 0, "tainted run fails closed (rc=%d)", rc);
+    CHECK(rep.feedback_leak_count > 0u,
+          "marker in the student view is counted as a leak (%llu)",
+          (unsigned long long)rep.feedback_leak_count);
+    CHECK(!rep.feedback_isolated, "feedback_isolated is false");
+    CHECK(rep.steps_run < cfg.distill_steps,
+          "leak aborts before the step budget (%zu/%zu)", rep.steps_run,
+          cfg.distill_steps);
+    remove(tainted_path);
+}
+
 int main(void)
 {
     char tmpdir[256];
@@ -274,6 +394,8 @@ int main(void)
     test_trajectory_rejection();
     test_outcome_weight();
     test_full_run(tmpdir);
+    test_sampled_marker_is_not_a_leak();
+    test_tainted_prompt_aborts(tmpdir);
 
     char rm[600];
     snprintf(rm, sizeof(rm), "rm -rf %s", tmpdir);

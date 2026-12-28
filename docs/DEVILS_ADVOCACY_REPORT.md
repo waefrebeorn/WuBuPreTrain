@@ -484,3 +484,73 @@ python3 scripts/wubu_sniff_tests.py --bin ./wubu_fast --live-gate --audit-repo
 python3 scripts/wubu_devils_advocate.py --self-test --audit-repo
 python3 tests/test_redteam_phase34.py
 ```
+
+---
+
+## Phase 20 Lane 10 — Independent Red-Team of Finished Wizard Lanes 5 / 6
+
+Scope: `feb5f7b` (wizard privileged self-teacher + outcome-calibrated
+distillation) and `872e41a` (verified wizard-trace ingestion into the training
+corpus).  Both commits were merged into the red-team branch (L5 clean; L6 had
+a one-line `TEST_SUITES` conflict, resolved by keeping both suites) so every
+claim could be re-measured against real code.  Neither source worktree was
+edited and `main` was not touched.
+
+### Confirmed weaknesses (fixed, with strict regressions)
+
+| Lane | Finding | Regression |
+| --- | --- | --- |
+| L5 | **False-positive privileged-feedback leak.** `wubu_wizard_self_teacher_run()` scanned the whole student sequence (prompt **plus** the model-sampled trajectory) for `privileged_marker` and aborted the run. The marker byte (`0x1F`) is an ordinary vocabulary symbol, so the documented geometry (`d_model=32 heads=4 d_ff=64 ctx=16`, seed 42) made the student sample it at step 10: `feedback_leak_count = 1`, `feedback_isolated = false`, `steps_run = 10/40`, `status = -1`. That makes the published `feedback_leak_count = 0` non-reproducible and turns the leak gate into a coin flip on the model's vocabulary. The guard now scans only the externally supplied student view (the prompt); a marker that really sits in the prompt still fails closed. | New `tests/test_wizard_self_teacher.c` `[6]` runs the `32/4/64/16` geometry for 12 steps and requires `feedback_leak_count == 0`, `feedback_isolated == true`, `steps_run == 12`; `[7]` feeds a marker-tainted training corpus (seed 5) and requires `rc != 0`, `feedback_leak_count > 0`, `feedback_isolated == false`, `steps_run < distill_steps`. Before the fix `[6]` failed 3 assertions (`leak=1`, `isolated=0`, `steps_run=10/12`); suite `47 → 59` checks. |
+| L5 | **Published geometry does not reproduce the published numbers.** The lane doc stated `d_model=32 layers=2 heads=4 d_ff=64 ctx=16 vocab=256`, but at that geometry the run gives `initial_bpc 8.023666561`, `baseline_bpc 3.178983156` (and aborts via the false leak above). The published table (`initial 8.187802776`, `baseline 1.133487876`, `student 1.145275215`, gain `-0.01178733888`, `75/160/85` rollouts, `outcome_weight_mean 1.000723937`, `max_bn2 0.511959195`, `mean_kl 0.001336779338`) reproduces exactly with the `WUBU_SCALE_TINY` preset (`d_model=64 heads=8 d_ff=128 ctx=64`, `vocab=256`). | Doc corrected in `docs/WIZARD_PRIVILEGED_SELF_TEACHER.md`; the re-run is recorded there and in the lane's README bullet. |
+| L6 | **Hygiene: new test binaries were not ignored.** `872e41a` added `wizard_trace_ingest` to `TEST_SUITES` without the matching `.gitignore` entries, so `make test` left `test_wizard_trace_ingest` / `_san` untracked in the worktree. | `.gitignore` entries added. |
+
+### Claims that were re-measured and held
+
+- **L5 published self-teacher run**: `./wubu_wizard_train --self-teacher`
+  with the tiny-preset geometry and the documented flags reproduced every
+  number in the table above byte-for-byte (`320` rollouts, `75` accepted,
+  `160` truncated, `85` reasoning-only, `feedback_leak_count = 0`,
+  `outcome_weight_mean 1.000723937`, min `0`, max `1.866025404`).
+- **L5 CLI wiring**: `--self-teacher` dispatch, `--config key=value` and the
+  `--outcome-*`, `--privileged-marker`, `--min-bpc-gain`, `--report` flags all
+  reach `wubu_wizard_self_teacher_run`; the gate exits `1` after writing the
+  report on a miss, `0` when met.  `test_wizard_self_teacher` `47/47` (now
+  `59/59`) and `_san` clean under ASan+UBSan+LSan.
+- **L6 ingest + CLIs**: 48-record trace from `test_wizard_trace_ingest
+  --emit-trace` → `wubuos --wizard-trace-ingest` → `accepted/rejected 48/0`,
+  corpus `5626` bytes, `corpus_sha256 b7d4646b…06cce7`,
+  `chain_head c064bc3c…c2afe6`, 80/20 split `4507 / 1119` bytes.  Tampered
+  hash / `prev_hash` / `owner` / `task` / step-bound / count → `-42/-43/-44/
+  -45/-46`, `rc=1`, no corpus written, for both `wubuos` and `wubu_wizard_train
+  --trace`.  Every `--trace-*` / `--wizard-trace-*` flag was exercised and is
+  wired (including `--trace-head` matching vs. mismatching).
+- **L6 training path**: the documented 80-step run reproduced
+  `control_bpc 8.20166992`, `absorbed_bpc 8.22317581`, `student_bpc 1.51064065`,
+  `bpc_gain 6.69102927`, `max_bn2 0.644901142`, `mean_kl 0.00948277549`;
+  repeat run was byte-identical for corpus and report.
+- **L6 tamper fuzz**: a standalone ASan fuzzer applied 200,000 random mutations
+  to a valid 48-record trace (byte flips, deletions, line duplications, swaps,
+  truncations) → `0` accepted.  `test_wizard_trace_ingest` `73/73` (standard
+  and ASan+UBSan+LSan).
+- **Build/headers**: `make clean && make -j4 all && make -j4 fast` clean under
+  `-Werror`; `./scripts/check_all_headers.sh` → 56 headers, 50 regression
+  gates, 8 safety gates pass.
+
+### What was not rerun
+
+- **No full `scripts/wubu_regression_eval.sh`** (prohibited for this lane);
+  `make -j4 test` was not run in full — only the two lane suites were rebuilt
+  and run (standard + sanitizer), per the targeted-check rule for this lane.
+- **No live GPU run** and no trained-checkpoint re-measurement; the lane-5
+  run is the tiny CPU preset and the lane-6 corpus is a 48-record synthetic
+  provenance fixture with a same-generator held-out split.
+- **No change to the L5 BPC regression itself** — `phase20_l8` owns that
+  diagnosis; this audit only verified the reported numbers reproduce and that
+  the leak gate behaves correctly.
+- Not re-audited here: the `wubu_os_resume` provenance module itself (already
+  audited by its own lane).
+
+### Verdicts left unchanged
+
+- **D10 / D11 / D12**: `CONFIRMED_WEAKNESS`.
+- **Long-context NIAH `2/4 = 50%` (`p = 0.2617`)**: `CONFIRMED_WEAKNESS`.
