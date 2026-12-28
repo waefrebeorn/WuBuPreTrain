@@ -841,20 +841,37 @@ fi
 
 BLT_RAW_CKPT="$WORK/blt_raw.wubu"
 BLT_ENT_CKPT="$WORK/blt_ent_timed.wubu"
-BLT_RAW_LOG="$WORK/blt_raw_timed.log"
-BLT_ENT_LOG2="$WORK/blt_ent_timed.log"
-if "$BIN" --train "$BLT_TRAIN" --val "$BLT_VAL" --scale tiny --n-layers 4 --steps 100000 \
-      --max-seconds "$BLT_SECS" --batch 4 --workers 2 --seed 42 \
-      --save "$BLT_RAW_CKPT" >"$BLT_RAW_LOG" 2>&1 && \
-   "$BIN" --train "$BLT_TRAIN" --val "$BLT_VAL" --scale tiny --n-layers 4 --steps 100000 \
-      --max-seconds "$BLT_SECS" --batch 4 --workers 2 --seed 42 \
-      --patch-mode entropy --patch-max-bytes 16 --patch-entropy-thresh 3.5 \
-      --patch-ctx-scale 4 --save "$BLT_ENT_CKPT" >"$BLT_ENT_LOG2" 2>&1 && \
+# The comparison stays strict (entropy bytes/sec must be strictly greater than
+# raw bytes/sec, with no tolerance or skip) and only the measurement is
+# stabilized: alternate raw and entropy runs three times and compare the median
+# throughput of each mode so transient host load cannot flip the verdict.
+BLT_TIMED_RUNS=3
+BLT_RAW_LOGS=()
+BLT_ENT_LOGS=()
+BLT_TIMED_OK=1
+for blt_run in $(seq 1 "$BLT_TIMED_RUNS"); do
+  blt_raw_log="$WORK/blt_raw_timed_${blt_run}.log"
+  blt_ent_log="$WORK/blt_ent_timed_${blt_run}.log"
+  if "$BIN" --train "$BLT_TRAIN" --val "$BLT_VAL" --scale tiny --n-layers 4 --steps 100000 \
+        --max-seconds "$BLT_SECS" --batch 4 --workers 2 --seed 42 \
+        --save "$BLT_RAW_CKPT" >"$blt_raw_log" 2>&1 && \
+     "$BIN" --train "$BLT_TRAIN" --val "$BLT_VAL" --scale tiny --n-layers 4 --steps 100000 \
+        --max-seconds "$BLT_SECS" --batch 4 --workers 2 --seed 42 \
+        --patch-mode entropy --patch-max-bytes 16 --patch-entropy-thresh 3.5 \
+        --patch-ctx-scale 4 --save "$BLT_ENT_CKPT" >"$blt_ent_log" 2>&1; then
+    BLT_RAW_LOGS+=("$blt_raw_log")
+    BLT_ENT_LOGS+=("$blt_ent_log")
+  else
+    BLT_TIMED_OK=0
+    break
+  fi
+done
+if [ "$BLT_TIMED_OK" -eq 1 ] && \
    "$BIN" --eval "$BLT_RAW_CKPT" --val "$BLT_VAL" >"$WORK/blt_raw_eval.log" 2>&1 && \
    "$BIN" --eval "$BLT_ENT_CKPT" --val "$BLT_VAL" >"$WORK/blt_ent_eval.log" 2>&1; then
-  if BLT_CMP="$(python3 - "$BLT_RAW_LOG" "$BLT_ENT_LOG2" \
+  if BLT_CMP="$(python3 - "$BLT_TIMED_RUNS" "${BLT_RAW_LOGS[@]}" "${BLT_ENT_LOGS[@]}" \
        "$WORK/blt_raw_eval.log" "$WORK/blt_ent_eval.log" <<'PYEOF'
-import math, os, re, sys
+import math, re, statistics, sys
 
 def done_tps(path):
     log = open(path, errors="ignore").read()
@@ -868,37 +885,51 @@ def eval_bpc(path):
     m = re.search(r"OVERALL val \([^)]*\): loss=([0-9.]+)\s+BPC=([0-9.]+)", log)
     return float(m.group(2)) if m else None
 
-raw_tps = done_tps(sys.argv[1])
-ent_tps = done_tps(sys.argv[2])
-raw_bpc = eval_bpc(sys.argv[3])
-ent_bpc = eval_bpc(sys.argv[4])
-if None in (raw_tps, ent_tps, raw_bpc, ent_bpc):
+runs = int(sys.argv[1])
+raw_logs = sys.argv[2:2 + runs]
+ent_logs = sys.argv[2 + runs:2 + 2 * runs]
+raw_eval_path = sys.argv[2 + 2 * runs]
+ent_eval_path = sys.argv[3 + 2 * runs]
+
+raw_samples = [done_tps(p) for p in raw_logs]
+ent_samples = [done_tps(p) for p in ent_logs]
+raw_bpc = eval_bpc(raw_eval_path)
+ent_bpc = eval_bpc(ent_eval_path)
+if None in (*raw_samples, *ent_samples, raw_bpc, ent_bpc):
     print("missing timed BLT comparison metrics", file=sys.stderr)
     sys.exit(1)
-if not all(math.isfinite(v) for v in (raw_tps, ent_tps, raw_bpc, ent_bpc)):
+if not all(math.isfinite(v) for v in (*raw_samples, *ent_samples, raw_bpc, ent_bpc)):
     print("non-finite BLT comparison metrics", file=sys.stderr)
     sys.exit(1)
+raw_tps = statistics.median(raw_samples)
+ent_tps = statistics.median(ent_samples)
 ent_score = ent_tps / ent_bpc
 raw_score = raw_tps / raw_bpc
-tps_margin = float(os.environ.get("WUBU_BLT_TPS_REGRESSION_MAX", "0.05"))
-if ent_tps < raw_tps * (1.0 - tps_margin):
-    print(f"entropy bytes/sec {ent_tps} < raw {raw_tps} (margin {tps_margin:.0%})", file=sys.stderr)
+if not (ent_tps > raw_tps):
+    print(f"entropy bytes/sec {ent_tps:.1f} <= raw {raw_tps:.1f} "
+          f"(raw_runs={raw_samples} entropy_runs={ent_samples})", file=sys.stderr)
     sys.exit(1)
 if not (ent_score >= raw_score * 0.9):
     print(f"entropy BPC/wall-sec {ent_score:.1f} < {raw_score:.1f}", file=sys.stderr)
     sys.exit(1)
 print(f"raw_bpc={raw_bpc:.4f} entropy_bpc={ent_bpc:.4f} "
       f"raw_bps={raw_tps:.1f} entropy_bps={ent_tps:.1f} "
-      f"raw_bpc_per_sec={raw_score:.1f} entropy_bpc_per_sec={ent_score:.1f}")
+      f"raw_bpc_per_sec={raw_score:.1f} entropy_bpc_per_sec={ent_score:.1f} "
+      f"runs={runs} raw_runs={'/'.join(f'{v:.1f}' for v in raw_samples)} "
+      f"entropy_runs={'/'.join(f'{v:.1f}' for v in ent_samples)}")
 PYEOF
   )"; then
     pass "wall-clock BPC comparison: entropy patching beats raw baseline ($BLT_CMP)"
   else
-    cat "$BLT_RAW_LOG" "$BLT_ENT_LOG2" >&2
+    for blt_log in "${BLT_RAW_LOGS[@]}" "${BLT_ENT_LOGS[@]}"; do
+      cat "$blt_log" >&2 2>/dev/null || true
+    done
     fail "wall-clock BPC comparison thresholds"
   fi
 else
-  cat "$BLT_RAW_LOG" "$BLT_ENT_LOG2" >&2 2>/dev/null || true
+  for blt_log in "${BLT_RAW_LOGS[@]}" "${BLT_ENT_LOGS[@]}"; do
+    cat "$blt_log" >&2 2>/dev/null || true
+  done
   fail "wall-clock BPC comparison runs failed"
 fi
 

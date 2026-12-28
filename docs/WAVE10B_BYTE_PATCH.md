@@ -114,6 +114,22 @@ METRIC benchmark_bytes=4096 benchmark_patches=120 elapsed_s=0.007351000 bytes_pe
 Three consecutive runs measured `517K`-`557K bytes/s` and `15.1K`-`16.3K
 patches/s on this container.
 
+## Gate R wall-clock comparison (strict)
+
+`scripts/wubu_cli_integration_test.sh` (Gate R) requires entropy-patched
+training to run at **strictly greater bytes/sec than the raw byte baseline**
+(`entropy_bps > raw_bps`). The check has **no tolerance, no environment
+override, and no skip path**. To keep the comparison from flipping on a shared
+CPU box, the gate alternates raw and entropy timed runs three times (same
+`--max-seconds` window, same seed and batch) and compares the median bytes/sec
+of each mode — the strict `>` comparison itself is unchanged.
+
+Recorded from the strict Gate R run on this merge train:
+
+```text
+raw_bpc=4.8523 entropy_bpc=5.6856 raw_bps=19023.7 entropy_bps=29369.6 raw_bpc_per_sec=3920.6 entropy_bpc_per_sec=5165.6 runs=3 raw_runs=37811.5/19023.7/14729.5 entropy_runs=58006.9/29079.6/29369.6
+```
+
 ## Build, test, and sanitizer results
 
 Optimized command:
