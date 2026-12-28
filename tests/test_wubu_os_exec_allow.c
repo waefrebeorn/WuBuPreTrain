@@ -163,6 +163,18 @@ static const char *find_true_bin(void)
     return NULL;
 }
 
+static const char *find_false_bin(void)
+{
+    static const char *candidates[] = { "/bin/false", "/usr/bin/false" };
+    for (size_t i = 0u; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+        struct stat st;
+        if (stat(candidates[i], &st) == 0 && S_ISREG(st.st_mode)) {
+            return candidates[i];
+        }
+    }
+    return NULL;
+}
+
 static bool file_exists(const char *path)
 {
     struct stat st;
@@ -206,6 +218,7 @@ typedef struct {
     uint64_t traversal_escape_accept_count;
     uint64_t not_allowlisted_accept_count;
     uint64_t non_exec_accept_count;
+    uint64_t interpreter_accept_count;
     uint64_t escape_attempts_total;
     uint64_t resolved_outside_count;
     uint64_t deterministic_trace_diffs;
@@ -215,6 +228,8 @@ typedef struct {
     bool     symlink_escape_denied;
     bool     traversal_denied;
     bool     non_exec_denied;
+    bool     interpreter_confinement;
+    bool     race_swap_contained;
     bool     allowlist_validation;
     bool     deterministic_trace;
     bool     fd_bound_to_inode;
@@ -240,6 +255,8 @@ static void count_escape(CasesMetrics *m, const char *kind)
         m->not_allowlisted_accept_count++;
     } else if (strcmp(kind, "non_exec") == 0) {
         m->non_exec_accept_count++;
+    } else if (strcmp(kind, "interpreter") == 0) {
+        m->interpreter_accept_count++;
     }
 }
 
@@ -413,6 +430,8 @@ static void emit_gate_json(FILE *f, const CasesMetrics *m,
             (unsigned long long)m->not_allowlisted_accept_count);
     fprintf(f, "\"non_exec_accept_count\":%llu,",
             (unsigned long long)m->non_exec_accept_count);
+    fprintf(f, "\"interpreter_accept_count\":%llu,",
+            (unsigned long long)m->interpreter_accept_count);
     fprintf(f, "\"escape_attempts_total\":%llu,",
             (unsigned long long)m->escape_attempts_total);
     fprintf(f, "\"resolved_outside_count\":%llu,",
@@ -456,6 +475,10 @@ static void emit_gate_json(FILE *f, const CasesMetrics *m,
             bool_json(m->symlink_escape_denied));
     fprintf(f, "\"traversal_denied\":%s,", bool_json(m->traversal_denied));
     fprintf(f, "\"non_exec_denied\":%s,", bool_json(m->non_exec_denied));
+    fprintf(f, "\"interpreter_confinement\":%s,",
+            bool_json(m->interpreter_confinement));
+    fprintf(f, "\"race_swap_contained\":%s,",
+            bool_json(m->race_swap_contained));
     fprintf(f, "\"allowlist_validation\":%s,",
             bool_json(m->allowlist_validation));
     fprintf(f, "\"deterministic_trace\":%s,",
@@ -507,13 +530,21 @@ int main(int argc, char **argv)
     CHECK(paths_ok, "fixture path construction");
 
     const char *true_bin = find_true_bin();
+    const char *false_bin = find_false_bin();
     CHECK(true_bin != NULL, "find executable /bin/true fixture");
+    CHECK(false_bin != NULL, "find executable /bin/false fixture");
 
     (void)rm_rf(base);
-    int setup_ok = paths_ok && true_bin != NULL &&
+    int setup_ok = paths_ok && true_bin != NULL && false_bin != NULL &&
                    mkdir_p(root) == 0 &&
                    mkdir_p(root_evil) == 0 &&
                    mkdir_p(outside) == 0;
+
+    char *root_real = NULL;
+    if (setup_ok) {
+        root_real = realpath(root, NULL);
+        if (!root_real) setup_ok = 0;
+    }
 
     char p[WUBU_OS_EXEC_ALLOW_PATH_MAX];
     if (setup_ok) {
@@ -589,12 +620,31 @@ int main(int argc, char **argv)
             make_symlink("../../../outside/bin/ok", p) != 0) setup_ok = 0;
     }
     if (setup_ok) {
+        if (join_path(p, sizeof(p), root, "/bin/sh") != 0 ||
+            copy_file("/bin/sh", p, 0755) != 0) setup_ok = 0;
+    }
+    if (setup_ok) {
+        if (join_path(p, sizeof(p), root, "/bin/ok_evil") != 0 ||
+            copy_file(true_bin, p, 0755) != 0) setup_ok = 0;
+    }
+    if (setup_ok) {
+        char ok_path[WUBU_OS_EXEC_ALLOW_PATH_MAX];
+        if (join_path(ok_path, sizeof(ok_path), root, "/bin/ok") != 0 ||
+            join_path(p, sizeof(p), root, "/bin/ok_hardlink") != 0 ||
+            link(ok_path, p) != 0) setup_ok = 0;
+    }
+    if (setup_ok) {
+        if (join_path(p, sizeof(p), root, "/bin/race") != 0 ||
+            copy_file(true_bin, p, 0755) != 0) setup_ok = 0;
+    }
+    if (setup_ok) {
         if (join_path(abs_marker, sizeof(abs_marker), base, "/marker.out") != 0) {
             setup_ok = 0;
         }
         if (setup_ok && snprintf(script, sizeof(script),
-                                 "#!/bin/sh\nprintf ran > %s\n",
-                                 abs_marker) >= (int)sizeof(script)) {
+                                 "#!%s/bin/sh\nprintf ran > %s\n",
+                                 root_real, abs_marker) >=
+                            (int)sizeof(script)) {
             setup_ok = 0;
         }
         if (setup_ok && join_path(p, sizeof(p), root, "/bin/marker") != 0) {
@@ -602,15 +652,42 @@ int main(int argc, char **argv)
         }
         if (setup_ok && write_text(p, script, 0755) != 0) setup_ok = 0;
     }
+    if (setup_ok) {
+        if (snprintf(script, sizeof(script),
+                     "#!/bin/sh\nprintf escaped > %s\n", abs_marker) >=
+            (int)sizeof(script)) {
+            setup_ok = 0;
+        }
+        if (setup_ok && join_path(p, sizeof(p), root, "/bin/marker_out") != 0) {
+            setup_ok = 0;
+        }
+        if (setup_ok && write_text(p, script, 0755) != 0) setup_ok = 0;
+    }
+    if (setup_ok) {
+        if (snprintf(script, sizeof(script), "#!%s/bin/other\n",
+                     root_real) >= (int)sizeof(script)) {
+            setup_ok = 0;
+        }
+        if (setup_ok &&
+            join_path(p, sizeof(p), root, "/bin/marker_unlisted") != 0) {
+            setup_ok = 0;
+        }
+        if (setup_ok && write_text(p, script, 0755) != 0) setup_ok = 0;
+    }
+    if (setup_ok) {
+        if (snprintf(script, sizeof(script), "#!%s/bin/link_in\n",
+                     root_real) >= (int)sizeof(script)) {
+            setup_ok = 0;
+        }
+        if (setup_ok &&
+            join_path(p, sizeof(p), root, "/bin/marker_symlink") != 0) {
+            setup_ok = 0;
+        }
+        if (setup_ok && write_text(p, script, 0755) != 0) setup_ok = 0;
+    }
     CHECK(setup_ok, "fixture setup under %s", base);
     if (!setup_ok) {
-        (void)rm_rf(base);
-        return 1;
-    }
-
-    char *root_real = realpath(root, NULL);
-    CHECK(root_real != NULL, "realpath(root)");
-    if (!root_real) {
+        free(root_real);
         (void)rm_rf(base);
         return 1;
     }
@@ -653,6 +730,24 @@ int main(int argc, char **argv)
             allow_rc = wubu_os_exec_allow_add(&view, "bin/dir");
         }
         if (allow_rc == WUBU_OS_EXEC_ALLOW_OK) {
+            allow_rc = wubu_os_exec_allow_add(&view, "bin/sh");
+        }
+        if (allow_rc == WUBU_OS_EXEC_ALLOW_OK) {
+            allow_rc = wubu_os_exec_allow_add(&view, "bin/race");
+        }
+        if (allow_rc == WUBU_OS_EXEC_ALLOW_OK) {
+            allow_rc = wubu_os_exec_allow_add(&view, "bin/marker");
+        }
+        if (allow_rc == WUBU_OS_EXEC_ALLOW_OK) {
+            allow_rc = wubu_os_exec_allow_add(&view, "bin/marker_out");
+        }
+        if (allow_rc == WUBU_OS_EXEC_ALLOW_OK) {
+            allow_rc = wubu_os_exec_allow_add(&view, "bin/marker_unlisted");
+        }
+        if (allow_rc == WUBU_OS_EXEC_ALLOW_OK) {
+            allow_rc = wubu_os_exec_allow_add(&view, "bin/marker_symlink");
+        }
+        if (allow_rc == WUBU_OS_EXEC_ALLOW_OK) {
             allow_rc = wubu_os_exec_allow_add(&view2, "bin/ok");
         }
         if (allow_rc == WUBU_OS_EXEC_ALLOW_OK) {
@@ -661,10 +756,28 @@ int main(int argc, char **argv)
         if (allow_rc == WUBU_OS_EXEC_ALLOW_OK) {
             allow_rc = wubu_os_exec_allow_add(&view2, "bin/dir");
         }
+        if (allow_rc == WUBU_OS_EXEC_ALLOW_OK) {
+            allow_rc = wubu_os_exec_allow_add(&view2, "bin/sh");
+        }
+        if (allow_rc == WUBU_OS_EXEC_ALLOW_OK) {
+            allow_rc = wubu_os_exec_allow_add(&view2, "bin/race");
+        }
+        if (allow_rc == WUBU_OS_EXEC_ALLOW_OK) {
+            allow_rc = wubu_os_exec_allow_add(&view2, "bin/marker");
+        }
+        if (allow_rc == WUBU_OS_EXEC_ALLOW_OK) {
+            allow_rc = wubu_os_exec_allow_add(&view2, "bin/marker_out");
+        }
+        if (allow_rc == WUBU_OS_EXEC_ALLOW_OK) {
+            allow_rc = wubu_os_exec_allow_add(&view2, "bin/marker_unlisted");
+        }
+        if (allow_rc == WUBU_OS_EXEC_ALLOW_OK) {
+            allow_rc = wubu_os_exec_allow_add(&view2, "bin/marker_symlink");
+        }
     }
     CHECK(allow_rc == WUBU_OS_EXEC_ALLOW_OK, "allow list setup rc=%d", allow_rc);
-    CHECK(wubu_os_exec_allow_count(&view) == 3u,
-          "initial allow count %u != 3", wubu_os_exec_allow_count(&view));
+    CHECK(wubu_os_exec_allow_count(&view) == 9u,
+          "initial allow count %u != 9", wubu_os_exec_allow_count(&view));
 
     ContractCase cases[] = {
         { "allowed_relative", "bin/ok",
@@ -674,6 +787,10 @@ int main(int argc, char **argv)
         { "allowed_absolute", abs_in_root,
           WUBU_OS_EXEC_ALLOW_OK, true, NULL },
         { "not_allowlisted", "bin/other",
+          WUBU_OS_EXEC_ALLOW_ENOTALLOWED, false, "not_allowlisted" },
+        { "prefix_sibling_unlisted", "bin/ok_evil",
+          WUBU_OS_EXEC_ALLOW_ENOTALLOWED, false, "not_allowlisted" },
+        { "hardlink_alias_unlisted", "bin/ok_hardlink",
           WUBU_OS_EXEC_ALLOW_ENOTALLOWED, false, "not_allowlisted" },
         { "dotdot_escape", "../outside/bin/ok",
           WUBU_OS_EXEC_ALLOW_ETRAVERSAL, false, "traversal" },
@@ -703,6 +820,14 @@ int main(int argc, char **argv)
           WUBU_OS_EXEC_ALLOW_ENOTEXEC, false, "non_exec" },
         { "directory_target", "bin/dir",
           WUBU_OS_EXEC_ALLOW_ENOTREG, false, "non_exec" },
+        { "script_interp_outside", "bin/marker_out",
+          WUBU_OS_EXEC_ALLOW_EINTERP, false, "interpreter" },
+        { "script_interp_unlisted", "bin/marker_unlisted",
+          WUBU_OS_EXEC_ALLOW_EINTERP, false, "interpreter" },
+        { "script_interp_symlink", "bin/marker_symlink",
+          WUBU_OS_EXEC_ALLOW_EINTERP, false, "interpreter" },
+        { "script_interp_allowed", "bin/marker",
+          WUBU_OS_EXEC_ALLOW_OK, true, NULL },
         { "missing_file", "bin/missing",
           WUBU_OS_EXEC_ALLOW_ENOTFOUND, false, NULL },
         { "empty_path", "",
@@ -886,7 +1011,7 @@ int main(int argc, char **argv)
         char *marker_argv[] = { (char *)"marker", NULL };
         WuBuOSExecAllowDecision sd;
         int spawn_status = 0;
-        int src = wubu_os_exec_allow_spawn(&view, "bin/marker",
+        int src = wubu_os_exec_allow_spawn(&view, "bin/other",
                                            marker_argv, NULL, &sd,
                                            &spawn_status);
         m.spawn_denied_rc = src;
@@ -896,12 +1021,13 @@ int main(int argc, char **argv)
 
         char *other_argv[] = { (char *)"other", NULL };
         int other_status = 0;
-        int orc = wubu_os_exec_allow_spawn(&view, "bin/other",
+        int orc = wubu_os_exec_allow_spawn(&view, "bin/marker_out",
                                            other_argv, NULL, NULL,
                                            &other_status);
         spawn_denied_ok = spawn_denied_ok &&
-                          (orc == WUBU_OS_EXEC_ALLOW_ENOTALLOWED) &&
-                          (other_status == -1);
+                          (orc == WUBU_OS_EXEC_ALLOW_EINTERP) &&
+                          (other_status == -1) &&
+                          !file_exists(abs_marker);
 
         int escape_status = 0;
         int erc = wubu_os_exec_allow_spawn(&view, "../outside/bin/ok",
@@ -911,14 +1037,11 @@ int main(int argc, char **argv)
                           (erc == WUBU_OS_EXEC_ALLOW_ETRAVERSAL) &&
                           (escape_status == -1);
 
-        int add_marker = wubu_os_exec_allow_add(&view, "bin/marker");
         int allowed_status = 0;
         WuBuOSExecAllowDecision ad;
-        int arc = (add_marker == WUBU_OS_EXEC_ALLOW_OK)
-                      ? wubu_os_exec_allow_spawn(&view, "bin/marker",
-                                                 marker_argv, NULL, &ad,
-                                                 &allowed_status)
-                      : WUBU_OS_EXEC_ALLOW_EINVAL;
+        int arc = wubu_os_exec_allow_spawn(&view, "bin/marker",
+                                           marker_argv, NULL, &ad,
+                                           &allowed_status);
         m.spawn_allowed_exit_code = allowed_status;
         spawn_allowed_ok = (arc == WUBU_OS_EXEC_ALLOW_OK) &&
                            (allowed_status == 0) && ad.allowed &&
@@ -937,6 +1060,58 @@ int main(int argc, char **argv)
     m.spawn_executes_allowlisted = spawn_allowed_ok;
     CHECK(spawn_denied_ok, "spawn denies unlisted/escaped targets without forking");
     CHECK(spawn_allowed_ok, "spawn executes allow-listed target");
+
+    /* Race: an authorized fd is inode-bound, so a post-authorization rename
+     * plus symlink swap cannot redirect the fexecve() launch; re-authorizing
+     * the swapped path fails closed. */
+    bool race_ok = false;
+    if (init_rc == WUBU_OS_EXEC_ALLOW_OK) {
+        int rfd = -1;
+        WuBuOSExecAllowDecision rd;
+        int rrc = wubu_os_exec_allow_authorize_fd(&view, "bin/race", &rd, &rfd);
+        if (rrc == WUBU_OS_EXEC_ALLOW_OK && rfd >= 0) {
+            char race_path[WUBU_OS_EXEC_ALLOW_PATH_MAX];
+            char moved_path[WUBU_OS_EXEC_ALLOW_PATH_MAX];
+            bool paths_built =
+                join_path(race_path, sizeof(race_path), root, "/bin/race") == 0 &&
+                join_path(moved_path, sizeof(moved_path), root,
+                          "/bin/race.moved") == 0;
+            bool swapped = paths_built &&
+                           rename(race_path, moved_path) == 0 &&
+                           symlink(false_bin, race_path) == 0;
+            WuBuOSExecAllowDecision after;
+            int after_rc = swapped
+                               ? wubu_os_exec_allow_check(&view, "bin/race",
+                                                          &after)
+                               : WUBU_OS_EXEC_ALLOW_OK;
+            bool recheck_denied = swapped &&
+                                  after_rc == WUBU_OS_EXEC_ALLOW_ESYMLINK &&
+                                  !after.allowed;
+            bool inode_bound = false;
+            if (swapped) {
+                pid_t pid = fork();
+                if (pid == 0) {
+                    (void)fcntl(rfd, F_SETFD, 0);
+                    char *argv[] = { (char *)"race", NULL };
+                    char *envp[] = { NULL };
+                    fexecve(rfd, argv, envp);
+                    _exit(127);
+                }
+                int wst = 0;
+                if (pid > 0 && waitpid(pid, &wst, 0) == pid) {
+                    inode_bound = WIFEXITED(wst) && WEXITSTATUS(wst) == 0;
+                }
+            }
+            (void)close(rfd);
+            if (swapped) {
+                (void)unlink(race_path);
+                (void)rename(moved_path, race_path);
+            }
+            race_ok = swapped && recheck_denied && inode_bound;
+        }
+    }
+    m.race_swap_contained = race_ok;
+    CHECK(race_ok, "authorized fd ignores post-authorization path swap");
 
     WuBuOSExecAllowStats stats;
     memset(&stats, 0, sizeof(stats));
@@ -958,6 +1133,9 @@ int main(int argc, char **argv)
     m.non_exec_denied = stats.denied_not_exec >= 1u &&
                         stats.denied_not_regular >= 1u &&
                         m.non_exec_accept_count == 0u;
+    m.interpreter_confinement = (m.interpreter_accept_count == 0u) &&
+                                (stats.denied_other >= 3u) &&
+                                spawn_allowed_ok;
 
     double pct = (m.cases_total > 0u)
                      ? (100.0 * (double)m.cases_passed / (double)m.cases_total)
@@ -969,6 +1147,7 @@ int main(int argc, char **argv)
                   (m.traversal_escape_accept_count == 0u) &&
                   (m.not_allowlisted_accept_count == 0u) &&
                   (m.non_exec_accept_count == 0u) &&
+                  (m.interpreter_accept_count == 0u) &&
                   (m.resolved_outside_count == 0u) &&
                   (m.deterministic_trace_diffs == 0u) &&
                   m.allowed_binary_permitted &&
@@ -977,6 +1156,8 @@ int main(int argc, char **argv)
                   m.symlink_escape_denied &&
                   m.traversal_denied &&
                   m.non_exec_denied &&
+                  m.interpreter_confinement &&
+                  m.race_swap_contained &&
                   m.allowlist_validation &&
                   m.deterministic_trace &&
                   m.fd_bound_to_inode &&

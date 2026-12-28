@@ -91,6 +91,7 @@ static const char *ea_status_reason(int status)
     case WUBU_OS_EXEC_ALLOW_EFULL:       return "full";
     case WUBU_OS_EXEC_ALLOW_EEXEC:       return "exec";
     case WUBU_OS_EXEC_ALLOW_ENOMEM:      return "nomem";
+    case WUBU_OS_EXEC_ALLOW_EINTERP:     return "interpreter";
     default:                             return "denied";
     }
 }
@@ -218,7 +219,7 @@ static int ea_find_allow(const WuBuOSExecAllow *exec, const char *relative,
 /* ------------------------------------------------------------------------- */
 
 static int ea_walk_path(const WuBuOSExecAllow *exec, const char *relative,
-                        bool open_target, int *out_fd, struct stat *out_stat)
+                        int *out_fd, struct stat *out_stat)
 {
     char work[WUBU_OS_EXEC_ALLOW_PATH_MAX];
     size_t len = strlen(relative);
@@ -273,37 +274,37 @@ static int ea_walk_path(const WuBuOSExecAllow *exec, const char *relative,
             break;
         }
 
-        if (open_target) {
-            int fd = openat(cur, p, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-            if (fd < 0) {
-                rc = ea_errno_status(errno);
-                break;
-            }
-            struct stat fst;
-            if (fstat(fd, &fst) != 0) {
-                (void)close(fd);
-                rc = WUBU_OS_EXEC_ALLOW_EIO;
-                break;
-            }
-            if (!S_ISREG(fst.st_mode)) {
-                (void)close(fd);
-                rc = WUBU_OS_EXEC_ALLOW_ENOTREG;
-                break;
-            }
-            if ((fst.st_mode & (S_IXUSR | S_IXGRP | S_IXOTH)) == 0) {
-                (void)close(fd);
-                rc = WUBU_OS_EXEC_ALLOW_ENOTEXEC;
-                break;
-            }
-            if (fst.st_dev != st.st_dev || fst.st_ino != st.st_ino) {
-                (void)close(fd);
-                rc = WUBU_OS_EXEC_ALLOW_ESYMLINK;
-                break;
-            }
-            if (out_stat) *out_stat = fst;
+        int fd = openat(cur, p, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) {
+            rc = ea_errno_status(errno);
+            break;
+        }
+        struct stat fst;
+        if (fstat(fd, &fst) != 0) {
+            (void)close(fd);
+            rc = WUBU_OS_EXEC_ALLOW_EIO;
+            break;
+        }
+        if (!S_ISREG(fst.st_mode)) {
+            (void)close(fd);
+            rc = WUBU_OS_EXEC_ALLOW_ENOTREG;
+            break;
+        }
+        if ((fst.st_mode & (S_IXUSR | S_IXGRP | S_IXOTH)) == 0) {
+            (void)close(fd);
+            rc = WUBU_OS_EXEC_ALLOW_ENOTEXEC;
+            break;
+        }
+        if (fst.st_dev != st.st_dev || fst.st_ino != st.st_ino) {
+            (void)close(fd);
+            rc = WUBU_OS_EXEC_ALLOW_ESYMLINK;
+            break;
+        }
+        if (out_stat) *out_stat = fst;
+        if (out_fd) {
             *out_fd = fd;
-        } else if (out_stat) {
-            *out_stat = st;
+        } else {
+            (void)close(fd);
         }
         break;
     }
@@ -313,12 +314,72 @@ static int ea_walk_path(const WuBuOSExecAllow *exec, const char *relative,
 }
 
 /* ------------------------------------------------------------------------- */
+/* Script interpreter confinement                                            */
+/* ------------------------------------------------------------------------- */
+
+/* Returns 1 and copies the shebang interpreter when fd is a "#!" script,
+ * 0 when it is not a script, -1 when the shebang is malformed/oversized. */
+static int ea_shebang_interpreter(int fd, char *out, size_t cap)
+{
+    char probe[WUBU_OS_EXEC_ALLOW_REASON_MAX * 8u];
+    ssize_t n = pread(fd, probe, sizeof(probe) - 1u, 0);
+    if (n < 2) return 0;
+    probe[n] = '\0';
+    if (probe[0] != '#' || probe[1] != '!') return 0;
+    const char *p = probe + 2;
+    while (*p == ' ' || *p == '\t') p++;
+    const char *start = p;
+    while (*p != '\0' && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') p++;
+    size_t len = (size_t)(p - start);
+    if (len == 0u || len >= cap) return -1;
+    memcpy(out, start, len);
+    out[len] = '\0';
+    return 1;
+}
+
+/* A script is confined only when its interpreter is itself an in-view,
+ * non-script regular executable on the explicit allow list. */
+static int ea_check_script_interpreter(const WuBuOSExecAllow *exec, int fd)
+{
+    char interp[WUBU_OS_EXEC_ALLOW_PATH_MAX];
+    int kind = ea_shebang_interpreter(fd, interp, sizeof(interp));
+    if (kind == 0) return WUBU_OS_EXEC_ALLOW_OK;
+    if (kind < 0) return WUBU_OS_EXEC_ALLOW_EINTERP;
+
+    WuBuOSExecAllow absolute_view = *exec;
+    absolute_view.cfg.allow_absolute_inside_root = true;
+    EaParsedPath parsed;
+    if (ea_parse_path(&absolute_view, interp, &parsed) !=
+        WUBU_OS_EXEC_ALLOW_OK) {
+        return WUBU_OS_EXEC_ALLOW_EINTERP;
+    }
+    if (!parsed.absolute) return WUBU_OS_EXEC_ALLOW_EINTERP;
+
+    int interp_fd = -1;
+    struct stat interp_stat;
+    if (ea_walk_path(exec, parsed.relative, &interp_fd, &interp_stat) !=
+        WUBU_OS_EXEC_ALLOW_OK) {
+        if (interp_fd >= 0) (void)close(interp_fd);
+        return WUBU_OS_EXEC_ALLOW_EINTERP;
+    }
+    if (!ea_find_allow(exec, parsed.relative, NULL)) {
+        (void)close(interp_fd);
+        return WUBU_OS_EXEC_ALLOW_EINTERP;
+    }
+    /* Nested "#!" interpreters are not supported: fail closed. */
+    char nested[WUBU_OS_EXEC_ALLOW_REASON_MAX];
+    int nested_kind = ea_shebang_interpreter(interp_fd, nested, sizeof(nested));
+    (void)close(interp_fd);
+    if (nested_kind != 0) return WUBU_OS_EXEC_ALLOW_EINTERP;
+    return WUBU_OS_EXEC_ALLOW_OK;
+}
+
+/* ------------------------------------------------------------------------- */
 /* Resolution core + deterministic training trace                            */
 /* ------------------------------------------------------------------------- */
 
 static int ea_resolve_impl(WuBuOSExecAllow *exec, const char *requested,
-                           bool want_fd, WuBuOSExecAllowDecision *res,
-                           int *out_fd)
+                           WuBuOSExecAllowDecision *res, int *out_fd)
 {
     memset(res, 0, sizeof(*res));
     res->status = WUBU_OS_EXEC_ALLOW_OK;
@@ -346,7 +407,7 @@ static int ea_resolve_impl(WuBuOSExecAllow *exec, const char *requested,
 
     int fd = -1;
     struct stat stbuf;
-    st = ea_walk_path(exec, parsed.relative, want_fd, &fd, &stbuf);
+    st = ea_walk_path(exec, parsed.relative, &fd, &stbuf);
     if (st != WUBU_OS_EXEC_ALLOW_OK) {
         if (fd >= 0) (void)close(fd);
         ea_mark_denied(res, st);
@@ -369,6 +430,15 @@ static int ea_resolve_impl(WuBuOSExecAllow *exec, const char *requested,
         if (fd >= 0) (void)close(fd);
         ea_mark_denied(res, WUBU_OS_EXEC_ALLOW_ENOTALLOWED);
         return WUBU_OS_EXEC_ALLOW_ENOTALLOWED;
+    }
+
+    if (fd >= 0) {
+        int irc = ea_check_script_interpreter(exec, fd);
+        if (irc != WUBU_OS_EXEC_ALLOW_OK) {
+            (void)close(fd);
+            ea_mark_denied(res, irc);
+            return irc;
+        }
     }
 
     res->allow_matched = true;
@@ -617,7 +687,7 @@ int wubu_os_exec_allow_check(WuBuOSExecAllow *exec, const char *requested,
     WuBuOSExecAllowDecision local;
     WuBuOSExecAllowDecision *dst = out ? out : &local;
     exec->stats.checks++;
-    int rc = ea_resolve_impl(exec, requested, false, dst, NULL);
+    int rc = ea_resolve_impl(exec, requested, dst, NULL);
     ea_record(exec, dst);
     return rc;
 }
@@ -634,7 +704,7 @@ int wubu_os_exec_allow_authorize_fd(WuBuOSExecAllow *exec,
     WuBuOSExecAllowDecision *dst = out ? out : &local;
     exec->stats.checks++;
     int fd = -1;
-    int rc = ea_resolve_impl(exec, requested, true, dst, &fd);
+    int rc = ea_resolve_impl(exec, requested, dst, &fd);
     if (rc == WUBU_OS_EXEC_ALLOW_OK) {
         exec->stats.opened_fds++;
         if (out_fd) {

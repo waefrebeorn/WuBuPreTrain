@@ -695,10 +695,14 @@ WUBU_EA_MAX_SYMLINK_ESCAPES    ?= 0
 WUBU_EA_MAX_TRAVERSAL_ESCAPES  ?= 0
 WUBU_EA_MAX_NOT_ALLOWLISTED    ?= 0
 WUBU_EA_MAX_NON_EXEC_ACCEPTS   ?= 0
+WUBU_EA_MAX_INTERPRETER_ACCEPTS ?= 0
 WUBU_EA_MAX_TRACE_DIFFS        ?= 0
 WUBU_EA_MIN_ESCAPE_ATTEMPTS    ?= 1
+WUBU_EA_MIN_SPAWNED            ?= 1
+WUBU_EA_MIN_OPENED_FDS         ?= 1
 eval-wubuos-exec-allow: test_wubu_os_exec_allow
 	@mkdir -p $(WUBU_GATE_DIR)
+	python3 tests/test_wubu_os_exec_allow_redteam.py
 	python3 scripts/wubu_os_exec_allow_gate.py \
 	  --binary ./test_wubu_os_exec_allow \
 	  --min-contract-pct $(WUBU_EA_MIN_CONTRACT_PCT) \
@@ -707,8 +711,11 @@ eval-wubuos-exec-allow: test_wubu_os_exec_allow
 	  --max-traversal-escapes $(WUBU_EA_MAX_TRAVERSAL_ESCAPES) \
 	  --max-not-allowlisted-accepts $(WUBU_EA_MAX_NOT_ALLOWLISTED) \
 	  --max-non-exec-accepts $(WUBU_EA_MAX_NON_EXEC_ACCEPTS) \
+	  --max-interpreter-accepts $(WUBU_EA_MAX_INTERPRETER_ACCEPTS) \
 	  --max-trace-diffs $(WUBU_EA_MAX_TRACE_DIFFS) \
 	  --min-escape-attempts $(WUBU_EA_MIN_ESCAPE_ATTEMPTS) \
+	  --min-spawned $(WUBU_EA_MIN_SPAWNED) \
+	  --min-opened-fds $(WUBU_EA_MIN_OPENED_FDS) \
 	  --json-out $(WUBU_GATE_DIR)/wubuos_exec_allow_gate.json
 # Gate: wubuos per-task token quota (bounded budget, billed compute,
 eval-wubuos-token-quota: test_wubu_os_token_quota

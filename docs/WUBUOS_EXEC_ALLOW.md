@@ -3,6 +3,9 @@
 `include/wubu_os_exec_allow.h` + `src/wubu_os_exec_allow.c` confine a `wubuos`
 agent child to executing only an executable that is **both** inside its
 anchored allowed view **and** on an explicit caller-supplied allow list.
+A `#!` script is confined as well: the interpreter named on its shebang line
+must itself be an in-view, non-script regular executable on the same allow
+list, otherwise the launch is denied `EINTERP`.
 It is a standalone C11 library module (plus `fexecve()` launch helper) and
 does **not** re-implement cwd confinement, the umask ceiling, path
 revalidation, namespaces, or the rooted restricted file view
@@ -21,6 +24,10 @@ revalidation, namespaces, or the rooted restricted file view
 | any symlink component (relative escape, absolute escape, directory escape, nested, or in-view link) | denied `ESYMLINK` |
 | non-regular target (directory, FIFO, …) | denied `ENOTREG` |
 | regular file without any execute bit (e.g. mode `0644`, even if allow-listed) | denied `ENOTEXEC` |
+| `#!` script whose interpreter is outside the view, not allow-listed, a symlink, or itself a script | denied `EINTERP` |
+| `#!` script whose interpreter is an in-view allow-listed non-script regular executable | allowed (script + interpreter both confined) |
+| in-view executable whose name is a prefix sibling of an allow entry (`bin/ok_evil` vs `bin/ok`) | denied `ENOTALLOWED` (exact match, never prefix) |
+| hard-link alias of an allow-listed inode under a different path (`bin/ok_hardlink`) | denied `ENOTALLOWED` (path policy, not inode identity) |
 | missing component / non-directory parent / empty or `.` request | denied (`ENOTFOUND` / `ENOTDIR` / `EINVAL`) |
 | allow entry with `..`, empty path, or absolute path outside the view | rejected on `add` |
 | allow-list full | denied `EFULL` |
@@ -51,7 +58,9 @@ an entry added through `wubu_os_exec_allow_add` from the caller's policy.
   idempotent; relative entries are normalized; absolute entries must be
   inside the view)
 * `wubu_os_exec_allow_count`
-* `wubu_os_exec_allow_check` — pure authorization decision (no target fd)
+* `wubu_os_exec_allow_check` — authorization decision without returning the
+  target fd (it briefly opens the authorized inode to run the same script
+  interpreter check, so `check` and `authorize_fd` always agree)
 * `wubu_os_exec_allow_authorize_fd` — same checks plus an
   `O_NOFOLLOW | O_CLOEXEC` open of the authorized inode. On success it returns
   the fd for the caller's `fexecve()`/`execveat()`, so the kernel never
@@ -97,8 +106,9 @@ module as follows:
    rather than in one tool; keep the existing cwd, umask, and restricted-view
    handling separate.
 3. Register the module as a gate-only module in
-   `scripts/wubu_wiring_audit.py` (or wire it into a production path), then
-   add a `gate_wubuos_run` entry in `scripts/wubu_regression_eval.sh` and the
+   `scripts/wubu_wiring_audit.py` (already done by the Lane 19 red-team so the
+   Gate AL wiring audit passes while the module is unwired), then add a
+   `gate_wubuos_run` entry in `scripts/wubu_regression_eval.sh` and the
    matching gate id to `MANIFEST["regression_gates"]` in
    `scripts/check_all_headers.sh`.
 4. Fold `eval-wubuos-exec-allow` into `eval-regress`.
@@ -110,41 +120,50 @@ single merge train.
 
 ```
 make clean && make -j4 all && make -j4 fast   # pass, -Werror, 0 warnings
-./test_wubu_os_exec_allow --gate              # 255 checks passed, 0 failed
-make eval-wubuos-exec-allow                   # gate-ea PASS
+./test_wubu_os_exec_allow --gate              # 320 checks passed, 0 failed
+make eval-wubuos-exec-allow                   # gate-ea PASS (28/28 contract)
 ./scripts/wubu_os_exec_allow_gate.py --self-test
-                                              # 40 planted failures rejected
+                                              # 46 planted failures rejected
+python3 tests/test_wubu_os_exec_allow_redteam.py
+                                              # PASS
 make -j4 test_wubu_os_exec_allow_san          # ASan+UBSan+LSan pass, 0 leaks
 ./scripts/check_all_headers.sh --json         # headers_ok=74/74, combined_tu_ok=true
+python3 scripts/wubu_wiring_audit.py --root . --obj-dir obj/fast
+                                              # passed=true, 0 unreachable
 ```
 
 Gate report (`obj/gate/wubuos_exec_allow_gate.json`):
 
 | Metric | Value | Bar |
 | --- | --- | --- |
-| `contract_cases_passed` / `_total` | `22 / 22` (`100.0%`) | `100%` |
+| `contract_cases_passed` / `_total` | `28 / 28` (`100.0%`) | `100%` |
 | `outside_view_accept_count` | `0` | `== 0` |
 | `symlink_escape_accept_count` | `0` | `== 0` |
 | `traversal_escape_accept_count` | `0` | `== 0` |
 | `not_allowlisted_accept_count` | `0` | `== 0` |
 | `non_exec_accept_count` | `0` | `== 0` |
+| `interpreter_accept_count` | `0` | `== 0` |
 | `resolved_outside_count` | `0` | `== 0` |
-| `escape_attempts_total` | `15` | `>= 1` |
-| `allowed_count` / `denied_count` | `11` / `60` | — |
-| `denied_not_allowlisted` / `denied_symlink` | `5` / `15` | — |
+| `escape_attempts_total` | `20` | `>= 1` |
+| `allowed_count` / `denied_count` | `15` / `76` | — |
+| `denied_not_allowlisted` / `denied_symlink` | `10` / `16` | — |
 | `denied_outside` / `denied_traversal` | `9` / `13` | — |
 | `denied_not_exec` / `denied_not_regular` | `3` / `3` | — |
-| `opened_fds` / `spawned` | `5` / `2` | — |
-| `trace_records` / `trace_dropped` | `71` / `0` | — |
+| `opened_fds` / `spawned` | `7` / `2` | `>= 1` |
+| `trace_records` / `trace_dropped` | `91` / `0` | — |
 | `deterministic_trace_diffs` | `0` | `== 0` |
 
 Contract fixtures cover: relative / normalized / absolute in-view allow-listed
-executables, in-view binary absent from the allow list, relative and nested
-`..` traversal, sibling traversal, `/bin/sh`, outside binary, prefix-confusable
+executables, in-view binary absent from the allow list, in-view prefix-sibling
+executable and hard-link alias (both denied), relative and nested `..`
+traversal, sibling traversal, `/bin/sh`, outside binary, prefix-confusable
 sibling root, absolute-prefix `..`, relative / absolute / directory / nested /
 in-view symlinks, non-executable regular file, directory target, missing file,
-empty path, `.`, non-directory parent, allow-list validation and capacity,
-config validation, bounded trace capacity, descriptor inode binding, trace
+empty path, `.`, non-directory parent, script interpreter outside the view /
+unlisted / symlinked / allow-listed, allow-list validation and capacity,
+config validation, bounded trace capacity, descriptor inode binding, a
+post-authorization rename + symlink swap (the authorized fd still launches the
+original inode; re-authorizing the swapped path fails closed), trace
 determinism across two independent views, and real `spawn()` confinement
 (unlisted script never runs; allow-listed script runs and exits 0).
 
@@ -177,6 +196,23 @@ determinism across two independent views, and real `spawn()` confinement
 * *261004_exec-carriers* — https://lambdabetaeta.github.io/ral/wiki/decisions/261004_exec-carriers
   — a user-writable symlink to a system binary must not be trusted, since its
   owner can repoint it; carrier trust is about the resolved object.
+* `execveat(2)` manual — https://man7.org/linux/man-pages/man2/execveat.2.html
+  — `AT_EMPTY_PATH` executes the exact file descriptor (no pathname
+  re-resolution); a `#!` script requires the descriptor not be `O_CLOEXEC`
+  and is passed to the interpreter as `/dev/fd/N`, and the interpreter itself
+  is opened by ordinary path resolution — which is why the module checks the
+  script's interpreter path against the same allow list.
+* `exec(3p)` manual — https://man7.org/linux/man-pages/man3/exec.3p.html —
+  `fexecve()` exists so a file verified on its descriptor is not exchanged
+  for another between the check and the execution.
+* *execveat(2): execute a binary you already have open* —
+  https://rodhat.com/tips/2026-10-20-execveat-execute-by-fd — documents the
+  check-then-open TOCTOU gap in pathname-based exec and why the open
+  descriptor is the verified handle.
+* *execveat Binds Program Execution to an Open File Reference* —
+  https://nalar.dev/execveat-binds-program-execution-to-an-open-file-reference
+  — notes the `#!` close-on-exec/ENOENT trade-off: clearing `FD_CLOEXEC`
+  makes the script readable by the interpreter but leaks the descriptor.
 
 ## Honest caveats
 
@@ -191,7 +227,16 @@ determinism across two independent views, and real `spawn()` confinement
   with kernel-enforced containment.
 * `authorize_fd` re-opens the target with `O_RDONLY | O_NOFOLLOW | O_CLOEXEC`;
   an execute-only file (mode `0111` with no read bit) is therefore denied
-  `EACCES` even if it is on the allow list. This is fail-closed.
+  `EACCES` even if it is on the allow list. `check()` performs the same open
+  to run the script interpreter check, so it denies execute-only targets too.
+  This is fail-closed.
+* A `#!` script is only allowed when its interpreter line names an absolute
+  path inside the view that resolves (through the same `O_NOFOLLOW` walk) to a
+  non-script, allow-listed regular executable. The interpreter path is parsed
+  from the first line of the already-authorized descriptor, and a nested `#!`
+  interpreter is rejected (`EINTERP`). Shebang arguments (e.g.
+  `/usr/bin/env python3`) are not examined; the named interpreter itself must
+  be in-view and allow-listed.
 * Hard links inside the view share the target inode. If an inode is reachable
   through an allow-listed path, another in-view hard link to the same inode
   would fail the exact-path allow-list check (denied); the inverse — a
@@ -199,10 +244,14 @@ determinism across two independent views, and real `spawn()` confinement
   should treat allow entries as path policy, not inode identity.
 * The `spawn` helper clears `FD_CLOEXEC` in the child so `#!` interpreters can
   read the authorized script; use `authorize_fd` directly if the caller wants
-  `O_CLOEXEC` preserved for an ELF binary.
+  `O_CLOEXEC` preserved for an ELF binary. The kernel hands the interpreter
+  `/dev/fd/N`, so the descriptor is inherited by the interpreter (the same
+  trade-off documented in `execveat(2)`).
 * No live `wubuos` CLI hook is added here; the merge train must wire
   `--exec-root` / `--exec-allow` (steps above) before claiming end-to-end
-  child-exec confinement.
+  child-exec confinement. The module is registered as gate-only in
+  `scripts/wubu_wiring_audit.py` so Gate AL records that gap instead of
+  failing on an unreachable `SRCS` module.
 * Gate numbers are deterministic synthetic-fixture measurements, not a live
   agent-session measurement. Trace digests include the requested path strings,
   so absolute-path fixtures make the digest PID-dependent across runs;
