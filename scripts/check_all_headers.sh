@@ -113,6 +113,7 @@ MANIFEST = {
         "wubu_os_mediate.h",
         "wubu_os_note_prov.h",
         "wubu_os_perm_monitor.h",
+        "wubu_os_proc_group.h",
         "wubu_os_restricted_view.h",
         "wubu_os_resume.h",
         "wubu_os_schedule_restore.h",

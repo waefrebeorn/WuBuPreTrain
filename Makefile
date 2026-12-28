@@ -153,6 +153,7 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_os_perm_monitor.c \
         src/wubu_os_skill_admit.c \
         src/wubu_os_egress.c \
+        src/wubu_os_proc_group.c \
         src/wubu_gpu_backend.c \
         src/wubu_fastpath.c \
         src/wubu_nemo_speech.c \
@@ -184,7 +185,7 @@ TEST_SUITES := aether_sync anti_larp ball_moe ball_ssm ball_ttc bitball byte_pat
                wubu_os_effect_outbox wubu_os_cap_delegate wubu_os_fetched wubu_os_taint_log \
                wubu_os_versioned_memory wubu_os_note_prov wubu_os_restricted_view wubu_os_fd_table wubu_os_mediate \
                wubu_os_schedule_restore wubu_os_trusted_clock wubu_os_task_stop wubu_os_error_channel \
-               wubu_os_perm_monitor wubu_os_skill_admit wubu_os_egress wubu_os_token_quota
+               wubu_os_perm_monitor wubu_os_skill_admit wubu_os_egress wubu_os_token_quota wubu_os_proc_group
 TEST_BINS        := $(addprefix test_,$(TEST_SUITES))
 TEST_SAN_BINS    := $(addsuffix _san,$(TEST_BINS))
 TEST_UBSAN_BINS  := $(addsuffix _ubsan,$(TEST_BINS))
@@ -211,6 +212,7 @@ DEPS := $(OBJ_STD:.o=.d) $(OBJ_FAST:.o=.d) $(OBJ_SAN:.o=.d) $(OBJ_UBSAN:.o=.d) $
         obj/std/src/wubu_main.d obj/fast/src/wubu_main.d \
         obj/std/src/wubu_os_main.d obj/fast/src/wubu_os_main.d \
         obj/std/src/wubu_os_restricted_view_cli.d \
+        obj/std/src/wubu_os_proc_group_cli.d \
         $(TEST_OBJS:.o=.d) $(TEST_SAN_OBJS:.o=.d) \
         $(TEST_UBSAN_OBJS:.o=.d) $(TEST_TSAN_OBJS:.o=.d)
 
@@ -230,9 +232,9 @@ SERIAL_BATCH   := $(filter $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(T
         eval-wubuos-taint-log eval-wubuos-versioned-memory eval-wubuos-note-prov eval-wubuos-restricted-view \
         eval-wubuos-fd-table eval-wubuos-mediate eval-wubuos-schedule-restore eval-wubuos-trusted-clock \
         eval-wubuos-task-stop eval-wubuos-error-channel eval-wubuos-perm-monitor eval-wubuos-skill-admit \
-        eval-wubuos-egress eval-wubuos-token-quota
-all: wubu_pretrain wubu wubuos wubu_wizard_train wubu_os_view $(CORE_TEST_BINS)
-	@set -e; for f in wubu_pretrain wubu wubuos wubu_wizard_train wubu_os_view $(CORE_TEST_BINS); do \
+        eval-wubuos-egress eval-wubuos-token-quota eval-wubuos-proc-group
+all: wubu_pretrain wubu wubuos wubu_wizard_train wubu_os_view wubu_os_proc_group_cli $(CORE_TEST_BINS)
+	@set -e; for f in wubu_pretrain wubu wubuos wubu_wizard_train wubu_os_view wubu_os_proc_group_cli $(CORE_TEST_BINS); do \
 	  test -s "$$f" || { echo "ERROR: missing or empty artifact $$f" >&2; exit 1; }; \
 	done
 
@@ -317,6 +319,9 @@ wubu_wizard_train: $(OBJ_STD) obj/std/src/wubu_wizard_main.o
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
 wubu_os_view: $(OBJ_STD) obj/std/src/wubu_os_restricted_view_cli.o
+	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
+
+wubu_os_proc_group_cli: $(OBJ_STD) obj/std/src/wubu_os_proc_group_cli.o
 	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
 
 wubu-model: wubu
@@ -690,6 +695,30 @@ eval-wubuos-token-quota: test_wubu_os_token_quota
 	python3 scripts/wubu_os_token_quota_gate.py \
 	  --binary ./test_wubu_os_token_quota \
 	  --json-out $(WUBU_GATE_DIR)/wubuos_token_quota_gate.json
+# wubuos process-group signal confinement: an agent child signals only its own
+# task process group, joins only that group, and kill(-1) fails closed.
+# Thresholds live in variables; none is hardcoded in the recipe.
+WUBU_PG_MIN_CONTRACT_CASES      ?= 12
+WUBU_PG_MAX_BROADCAST_ACCEPTS   ?= 0
+WUBU_PG_MAX_PROTECTED_ACCEPTS   ?= 0
+WUBU_PG_MAX_FOREIGN_TARGET      ?= 0
+WUBU_PG_MAX_FOREIGN_GROUP       ?= 0
+WUBU_PG_MAX_FOREIGN_GROUP_JOIN  ?= 0
+WUBU_PG_MAX_GROUP_ESCAPE        ?= 0
+WUBU_PG_MAX_TRACE_DIFFS         ?= 0
+eval-wubuos-proc-group: test_wubu_os_proc_group
+	@mkdir -p $(WUBU_GATE_DIR)
+	python3 scripts/wubu_os_proc_group_gate.py \
+	  --binary ./test_wubu_os_proc_group \
+	  --min-contract-cases $(WUBU_PG_MIN_CONTRACT_CASES) \
+	  --broadcast-max $(WUBU_PG_MAX_BROADCAST_ACCEPTS) \
+	  --protected-max $(WUBU_PG_MAX_PROTECTED_ACCEPTS) \
+	  --foreign-target-max $(WUBU_PG_MAX_FOREIGN_TARGET) \
+	  --foreign-group-max $(WUBU_PG_MAX_FOREIGN_GROUP) \
+	  --foreign-group-join-max $(WUBU_PG_MAX_FOREIGN_GROUP_JOIN) \
+	  --group-escape-max $(WUBU_PG_MAX_GROUP_ESCAPE) \
+	  --max-trace-diffs $(WUBU_PG_MAX_TRACE_DIFFS) \
+	  --json-out $(WUBU_GATE_DIR)/wubuos_proc_group_gate.json
 
 # Gate AR: multi-key teacher/embedding RLHF pool (offline deterministic tests).
 WUBU_TEACHER_POOL_OUT_JSON    ?= $(WUBU_GATE_DIR)/teacher_pool_result.json
@@ -1060,7 +1089,7 @@ showcase-quick:
 
 clean:
 	rm -rf obj src/*.o tests/*.o wubu_pretrain wubu_pretrain_fast wubu wubu_fast wubuos \
-	       wubuos_fast wubu_wizard_train wubu_os_view $(TEST_BINS) $(TEST_SAN_BINS) $(TEST_UBSAN_BINS) \
+	       wubuos_fast wubu_wizard_train wubu_os_view wubu_os_proc_group_cli $(TEST_BINS) $(TEST_SAN_BINS) $(TEST_UBSAN_BINS) \
 	       $(TEST_TSAN_BINS) *.ckpt
 
 # ---------------------------------------------------------------------------

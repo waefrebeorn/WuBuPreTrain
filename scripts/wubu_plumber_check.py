@@ -33,6 +33,7 @@ ENTRY_MODULES = {
     "src/main.c": "wubu_pretrain",
     "src/wubu_wizard_main.c": "wubu_wizard_train",
     "src/wubu_os_restricted_view_cli.c": "wubu_os_view",
+    "src/wubu_os_proc_group_cli.c": "wubu_os_proc_group_cli",
 }
 
 
