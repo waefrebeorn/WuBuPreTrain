@@ -123,6 +123,7 @@ MANIFEST = {
         "wubu_os_fetched.h",
         "wubu_os_fs_journal.h",
         "wubu_os_hardlink.h",
+        "wubu_os_landlock.h",
         "wubu_os_mediate.h",
         "wubu_os_mkdir.h",
         "wubu_os_namespace.h",
