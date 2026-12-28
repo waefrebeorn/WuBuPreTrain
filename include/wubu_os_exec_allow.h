@@ -14,6 +14,12 @@
  * (stricter than containment), matching the fail-closed design of the rooted
  * restricted view.
  *
+ * A "#!" script is only authorized when its interpreter path is itself inside
+ * the anchored view, resolves to a non-script regular executable, and is on
+ * the explicit allow list; otherwise the launch is denied EINTERP.  Otherwise
+ * allowing one script would silently allow an arbitrary out-of-view
+ * interpreter (for example /bin/sh) to be executed by the kernel.
+ *
  * Every allowed/denied decision is recorded as a deterministic hash-chained
  * training trace.  The launch helper authorizes the exact open file descriptor
  * and executes it with fexecve() so the kernel does not re-resolve a path that
@@ -58,6 +64,7 @@ extern "C" {
 #define WUBU_OS_EXEC_ALLOW_EFULL        (-14)
 #define WUBU_OS_EXEC_ALLOW_EEXEC        (-15)
 #define WUBU_OS_EXEC_ALLOW_ENOMEM       (-16)
+#define WUBU_OS_EXEC_ALLOW_EINTERP      (-17)
 
 typedef struct {
     char     root[WUBU_OS_EXEC_ALLOW_PATH_MAX]; /* allowed view root         */
@@ -147,9 +154,10 @@ void wubu_os_exec_allow_destroy(WuBuOSExecAllow *exec);
 int  wubu_os_exec_allow_add(WuBuOSExecAllow *exec, const char *path);
 uint32_t wubu_os_exec_allow_count(const WuBuOSExecAllow *exec);
 
-/* Pure authorization decision: validates view containment, regular-file and
- * execute-bit requirements, then requires an exact allow-list match.  Records
- * one training trace. */
+/* Authorization decision: validates view containment, regular-file and
+ * execute-bit requirements, an exact allow-list match, and (for a "#!" script)
+ * that the interpreter is an in-view, allow-listed, non-script regular
+ * executable.  Records one training trace. */
 int  wubu_os_exec_allow_check(WuBuOSExecAllow *exec, const char *requested,
                               WuBuOSExecAllowDecision *out);
 

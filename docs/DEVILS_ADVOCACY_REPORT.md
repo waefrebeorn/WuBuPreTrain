@@ -968,6 +968,79 @@ reports and rerun. The Phase 20 Lane 15 worktree was not edited.
   definitions were audited from the in-repo formula and existing Lane 11
   sources; no source was fabricated.
 
+---
+
+## Phase 20 Lane 19 — Independent Red-Team of Lane 16 Executable Launch Confinement
+
+Scope: `feat/phase20-l19-redteam-exec-allow`, branched from the finished
+Lane 16 commit `7c0011a` on `feat/phase20-l16-wubuos-exec-allow`. The Lane 16
+self-report was not trusted: `git show 7c0011a` was audited directly, the
+module was probed with crafted paths and a real post-authorization
+rename/symlink swap, and the gate was probed with planted `spawned=0`
+reports. The phase20-l16 worktree was not edited. Live `keenable` research
+covered `execveat(2)` / `fexecve(3)` semantics and the script-interpreter
+path.
+
+### What held up
+
+- **Anchored directory-fd walk.** `fstatat(AT_SYMLINK_NOFOLLOW)` +
+  `openat(O_DIRECTORY|O_NOFOLLOW)` intermediates + final
+  `openat(O_NOFOLLOW)` with an inode re-check. All symlink, `..`, outside-view
+  and prefix-confusable probes were denied.
+- **Exact allow-list.** The match is `strcmp`, not a prefix. The new
+  `bin/ok_evil` (prefix sibling) and `bin/ok_hardlink` (same inode, different
+  path) regressions are denied `ENOTALLOWED`.
+- **Descriptor-bound launch.** After `authorize_fd("bin/race")`, the path was
+  renamed away and replaced by a symlink to `/bin/false`; `fexecve(fd)` still
+  ran the authorized `/bin/true` copy (exit 0), and a fresh `check` of the
+  swapped path denied `ESYMLINK`. The check-to-exec path is inode-bound.
+- **Real spawn.** The suite forks/fexecve's an allow-listed script and an ELF
+  copy of `/bin/true`; the report shows `spawned=2`.
+
+### Confirmed weaknesses (closed on this branch)
+
+| ID | Confirmed issue on `7c0011a` | Evidence | Lane 19 fix |
+| --- | --- | --- | --- |
+| RT-L19-1 | A `#!` script's interpreter runs outside the confinement. Allow-listed `bin/marker` with `#!/bin/sh` was authorized and spawned; the kernel executes `/bin/sh` (outside the view, not allow-listed). The contract claim "an agent child execs only an allow-listed in-view executable" was false for scripts. | Old suite allowed + spawned `bin/marker` (`#!/bin/sh`); the interpreter path was never inspected. | New `WUBU_OS_EXEC_ALLOW_EINTERP`: read the shebang from the opened fd; the interpreter must be absolute-inside-root, pass the same `O_NOFOLLOW` walk to a non-script regular executable, and be on the allow list. Nested `#!` is rejected. New cases: `script_interp_outside`, `script_interp_unlisted`, `script_interp_symlink` (denied) and `script_interp_allowed` (in-view allow-listed `bin/sh` copy runs). |
+| RT-L19-2 | No regression exercised the check→use window, so a path-based launch would have passed the old suite. | Old tests only compared the fd inode to the path before any swap. | `race_swap_contained`: authorize fd, rename the target away, symlink `/bin/false` over the path, `fexecve(fd)` still runs the original (exit 0), and re-check denies `ESYMLINK`. |
+| RT-L19-3 | Prefix confusion inside the view and inode-identity confusion were untested. | Old suite had only the absolute sibling-root probe. | `prefix_sibling_unlisted` (`bin/ok_evil`) and `hardlink_alias_unlisted` (`bin/ok_hardlink`) both denied `ENOTALLOWED`. |
+| RT-L19-4 | The gate trusted a never-spawn report: a planted report with `spawned=0` and `spawn_executes_allowlisted=true` validated; `spawned`/`opened_fds` had no threshold. | Mutating `spawned` to 0 (and `opened_fds` to 0) produced no gate failures. | Gate now requires `spawned >= --min-spawned` (default 1) and `opened_fds >= --min-opened-fds` (default 1); `--max-interpreter-accepts` defaults to 0. Self-test grows 40 → 46 (zero-spawn, zero-fd, interpreter accept, new fixtures). |
+| RT-L19-5 | The new `SRCS` module was not registered with the wiring audit, so Gate AL's `wubu_wiring_audit.py` failed on the post-Lane-16 tree. | `python3 scripts/wubu_wiring_audit.py --root . --obj-dir obj/fast` → rc=1, `unreachable_modules=["src/wubu_os_exec_allow.c"]` (all other 72 reachable). | Added the module to `DEFAULT_GATE_ONLY_MODULES`; the audit now passes and lists it `library_only_modules`. `tests/test_wubu_os_exec_allow_redteam.py` pins the registration and runs the audit. |
+
+### Residual (documented, not fixed here)
+
+- **RT-L19-6 — `CONFIRMED_WEAKNESS`: live CLI exec path is unconfined.**
+  `src/wubu_os_shell.c` (`execve("/bin/sh", ...)` at the shell handler) and
+  `src/wubu_cli_wiring.c` (`execvp`) never call this module, and
+  `src/wubu_os_main.c` has no `--exec-root` / `--exec-allow` flags
+  (`rg wubu_os_exec_allow src/` matches only the module's own file). Lane 16's
+  doc already discloses "No live `wubuos` CLI hook", and the module is
+  library-only; this lane did not edit `src/wubu_os_main.c`. The merge train
+  must wire the child-exec site before any end-to-end confinement claim.
+
+### Re-run in this worktree
+
+- `make -j4 test_wubu_os_exec_allow && ./test_wubu_os_exec_allow --gate` →
+  **320 checks passed, 0 failed**; contract **28/28**.
+- `make eval-wubuos-exec-allow` → **gate-ea PASS**;
+  `wubu_os_exec_allow_gate.py --self-test` → **46 planted failures rejected**;
+  `tests/test_wubu_os_exec_allow_redteam.py` → **PASS**.
+- `make -j4 test_wubu_os_exec_allow_san` → ASan+UBSan+LSan **PASS**, 0 leaks.
+- `./scripts/check_all_headers.sh --json` → `headers_ok=74/74`,
+  `combined_tu_ok=true`.
+- `make -j4 fast` → pass under `-Werror`, 0 warnings.
+- `python3 scripts/wubu_wiring_audit.py --root . --obj-dir obj/fast` →
+  `passed=true`, 0 unreachable, `library_only_modules=["src/wubu_os_exec_allow.c"]`.
+
+### What was not rerun
+
+- No `scripts/wubu_regression_eval.sh` (forbidden by the lane), no full
+  `make test`, no full `make san`.
+- No full `make clean && make -j4 all && make -j4 fast`; the fast build and
+  the targeted test/san targets were compiled under `-Werror`.
+- No live `wubuos --shell-cmd` confinement measurement (the path is still
+  unwired, RT-L19-6).
+
 ### Verdicts left unchanged
 
 - **D10 / D11 / D12**: `CONFIRMED_WEAKNESS`.

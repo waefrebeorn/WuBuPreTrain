@@ -50,6 +50,7 @@ REQUIRED_METRICS = (
     "traversal_escape_accept_count",
     "not_allowlisted_accept_count",
     "non_exec_accept_count",
+    "interpreter_accept_count",
     "escape_attempts_total",
     "resolved_outside_count",
     "allowed_count",
@@ -76,6 +77,8 @@ REQUIRED_FIXTURES = (
     "symlink_escape_denied",
     "traversal_denied",
     "non_exec_denied",
+    "interpreter_confinement",
+    "race_swap_contained",
     "allowlist_validation",
     "deterministic_trace",
     "fd_bound_to_inode",
@@ -209,6 +212,11 @@ def validate_report(report, args):
                args.max_non_exec_accepts, "<=",
                present("non_exec_accept_count") and
                val("non_exec_accept_count") <= args.max_non_exec_accepts)
+    gate.check("interpreter_accept_count",
+               metrics.get("interpreter_accept_count"),
+               args.max_interpreter_accepts, "<=",
+               present("interpreter_accept_count") and
+               val("interpreter_accept_count") <= args.max_interpreter_accepts)
     gate.check("resolved_outside_count",
                metrics.get("resolved_outside_count"), 0, "<=",
                present("resolved_outside_count") and
@@ -237,6 +245,11 @@ def validate_report(report, args):
                args.min_escape_attempts, ">=",
                present("escape_attempts_total") and
                val("escape_attempts_total") >= args.min_escape_attempts)
+    gate.check("spawned", metrics.get("spawned"), args.min_spawned, ">=",
+               present("spawned") and val("spawned") >= args.min_spawned)
+    gate.check("opened_fds", metrics.get("opened_fds"), args.min_opened_fds,
+               ">=",
+               present("opened_fds") and val("opened_fds") >= args.min_opened_fds)
     gate.check("finite", metrics.get("finite"), True, "==",
                metrics.get("finite") is True)
 
@@ -285,6 +298,7 @@ def _good_report(args):
             "traversal_escape_accept_count": 0,
             "not_allowlisted_accept_count": 0,
             "non_exec_accept_count": 0,
+            "interpreter_accept_count": 0,
             "escape_attempts_total": 11,
             "resolved_outside_count": 0,
             "allowed_count": 6,
@@ -334,6 +348,9 @@ def _self_test(args):
     mutate("traversal_escape_accept_count", 1, "traversal accept")
     mutate("not_allowlisted_accept_count", 1, "not-allowlisted accept")
     mutate("non_exec_accept_count", 1, "non-exec accept")
+    mutate("interpreter_accept_count", 1, "interpreter accept")
+    mutate("spawned", 0, "no spawn executed")
+    mutate("opened_fds", 0, "no descriptor op")
     mutate("resolved_outside_count", 1, "resolved path outside view")
     mutate("deterministic_trace_diffs", 1, "trace determinism diff")
     mutate("contract_cases_passed", 21, "contract case failure")
@@ -342,6 +359,8 @@ def _self_test(args):
     mutate("finite", False, "non-finite flag")
     mutate("symlink_escape_denied", False, "symlink fixture false")
     mutate("spawn_executes_allowlisted", False, "spawn fixture false")
+    mutate("interpreter_confinement", False, "interpreter fixture false")
+    mutate("race_swap_contained", False, "race fixture false")
     mutate("deterministic_trace", False, "trace fixture false")
     mutate("trace_capacity_bounded", False, "trace capacity fixture false")
 
@@ -388,8 +407,11 @@ def main(argv):
     parser.add_argument("--max-traversal-escapes", type=int, default=0)
     parser.add_argument("--max-not-allowlisted-accepts", type=int, default=0)
     parser.add_argument("--max-non-exec-accepts", type=int, default=0)
+    parser.add_argument("--max-interpreter-accepts", type=int, default=0)
     parser.add_argument("--max-trace-diffs", type=int, default=0)
     parser.add_argument("--min-escape-attempts", type=int, default=1)
+    parser.add_argument("--min-spawned", type=int, default=1)
+    parser.add_argument("--min-opened-fds", type=int, default=1)
     parser.add_argument("--timeout", type=float, default=120.0)
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args(argv)
@@ -429,8 +451,11 @@ def main(argv):
             "max_traversal_escapes": args.max_traversal_escapes,
             "max_not_allowlisted_accepts": args.max_not_allowlisted_accepts,
             "max_non_exec_accepts": args.max_non_exec_accepts,
+            "max_interpreter_accepts": args.max_interpreter_accepts,
             "max_trace_diffs": args.max_trace_diffs,
             "min_escape_attempts": args.min_escape_attempts,
+            "min_spawned": args.min_spawned,
+            "min_opened_fds": args.min_opened_fds,
         },
         "metrics": report.get("metrics", {}) if isinstance(report, dict) else {},
         "fixtures": report.get("fixtures", {}) if isinstance(report, dict) else {},
