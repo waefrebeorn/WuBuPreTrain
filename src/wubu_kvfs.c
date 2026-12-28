@@ -3298,7 +3298,11 @@ static int kvfs_selftest_crash(uint64_t *rng, uint32_t iters)
             struct stat st;
             if (fstat(fd, &st) == 0 && st.st_size > 0) {
                 off_t cut = (off_t)(kvfs_rng_next(rng) % (uint64_t)st.st_size);
-                (void)ftruncate(fd, cut);
+                if (ftruncate(fd, cut) != 0) {
+                    close(fd);
+                    kvfs_selftest_cleanup(dir);
+                    return -1;
+                }
             }
             close(fd);
         }

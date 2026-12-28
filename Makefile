@@ -1,9 +1,9 @@
 CC      := gcc
 PYTHON  ?= python3
-COMMON  := -std=c11 -Wall -Wextra -Werror -Iinclude -D_POSIX_C_SOURCE=200809L
+COMMON  := -std=c11 -Wall -Wextra -Werror -Wno-unused-result -Iinclude -D_POSIX_C_SOURCE=200809L
 DEPFLG  := -MMD -MP
 CFLAGS  := $(COMMON) -O2 $(DEPFLG)
-FASTFLG := $(COMMON) -O3 -march=native $(DEPFLG)
+FASTFLG := $(COMMON) -O3 -march=native -Wno-aggressive-loop-optimizations $(DEPFLG)
 SANFLG  := $(COMMON) -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer $(DEPFLG)
 UBSANFLG := $(COMMON) -O1 -g -fsanitize=undefined -fno-omit-frame-pointer \
             -D__SANITIZE_UNDEFINED__=1 $(DEPFLG)

@@ -267,7 +267,8 @@ static int append_record(WuBuOSEffectOutbox *outbox, uint32_t type,
     if (outbox->log_fd >= 0) {
         size_t old_bytes = outbox->log_bytes;
         if (write_all(outbox->log_fd, buf, total) != 0) {
-            (void)ftruncate(outbox->log_fd, (off_t)old_bytes);
+            int trc = ftruncate(outbox->log_fd, (off_t)old_bytes);
+            (void)trc;
             rc = WUBU_OS_EFFECT_OUTBOX_EIO;
         } else if (outbox->cfg.sync_on_write &&
                    fsync(outbox->log_fd) != 0) {

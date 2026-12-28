@@ -4773,6 +4773,7 @@ int wubu_sft_pack_batch(const WuBuSftPackCfg *cfg, const uint32_t *tokens,
     size_t total = n_rows * row_width;
     if (n_rows > 0 && total / n_rows != row_width) return kFlexErrArgs;
     if (cfg->max_tokens > 0 && total > cfg->max_tokens) return kFlexErrCap;
+    if (n_rows >= (SIZE_MAX / sizeof(size_t)) - 1u) return kFlexErrAlloc;
     out->row_offsets = (size_t *)calloc(n_rows + 1, sizeof(size_t));
     if (!out->row_offsets) return kFlexErrAlloc;
     out->n_rows = n_rows;

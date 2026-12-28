@@ -717,7 +717,7 @@ static int run_gate_mode(const GateArgs *ga)
     if (!ga->work_dir || !ga->work_dir[0]) {
         char rm[600];
         snprintf(rm, sizeof(rm), "rm -rf %s", dir);
-        (void)system(rm);
+        if (system(rm) == 0) {}
     }
     return (rc == 0 && fixtures_ok) ? 0 : 1;
 }
@@ -827,7 +827,7 @@ int main(int argc, char **argv)
 
     char rm[512];
     snprintf(rm, sizeof(rm), "rm -rf %s", tmpdir);
-    (void)system(rm);
+    if (system(rm) == 0) {}
 
     printf("test_wizard_distill: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

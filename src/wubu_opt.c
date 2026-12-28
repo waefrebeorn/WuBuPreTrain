@@ -143,24 +143,24 @@ WUBU_OPT_TARGET_AVX2
 static void opt_scale_avx2(double *x, size_t d, double s)
 {
     __m256d v = _mm256_set1_pd(s);
-    size_t i = 0u;
-    for (; i + 4u <= d; i += 4u) {
+    size_t main = d & ~(size_t)3u;
+    for (size_t i = 0u; i < main; i += 4u) {
         __m256d xv = _mm256_loadu_pd(x + i);
         _mm256_storeu_pd(x + i, _mm256_mul_pd(xv, v));
     }
-    for (; i < d; i++) x[i] *= s;
+    for (size_t i = main; i < d; i++) x[i] *= s;
 }
 
 WUBU_OPT_TARGET_AVX512
 static void opt_scale_avx512(double *x, size_t d, double s)
 {
     __m512d v = _mm512_set1_pd(s);
-    size_t i = 0u;
-    for (; i + 8u <= d; i += 8u) {
+    size_t main = d & ~(size_t)7u;
+    for (size_t i = 0u; i < main; i += 8u) {
         __m512d xv = _mm512_loadu_pd(x + i);
         _mm512_storeu_pd(x + i, _mm512_mul_pd(xv, v));
     }
-    for (; i < d; i++) x[i] *= s;
+    for (size_t i = main; i < d; i++) x[i] *= s;
 }
 #endif
 

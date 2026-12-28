@@ -494,9 +494,9 @@ void wubu_world_transport_cross(double c_child, double radius_scale,
                                 const double *x, double *out, size_t dim)
 {
     if (!x || !out || dim == 0) return;
-    double *tangent = (double *)malloc(dim * sizeof(double));
-    double *rotated = (double *)malloc(dim * sizeof(double));
-    double *lifted = (double *)malloc(dim * sizeof(double));
+    double *tangent = (double *)calloc(dim, sizeof(double));
+    double *rotated = (double *)calloc(dim, sizeof(double));
+    double *lifted = (double *)calloc(dim, sizeof(double));
     if (!tangent || !rotated || !lifted) {
         free(tangent);
         free(rotated);

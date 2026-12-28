@@ -609,7 +609,7 @@ int main(void)
 
     char rm[512];
     snprintf(rm, sizeof(rm), "rm -rf %s", tmpdir);
-    (void)system(rm);
+    if (system(rm) == 0) {}
 
     printf("test_wizard_train: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

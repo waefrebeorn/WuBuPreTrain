@@ -613,6 +613,6 @@ int main(int argc, char **argv)
 
     char rm[512];
     snprintf(rm, sizeof(rm), "rm -rf %s", dir);
-    (void)system(rm);
+    if (system(rm) == 0) {}
     return g_fail == 0 ? 0 : 1;
 }

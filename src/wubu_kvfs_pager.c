@@ -3300,7 +3300,8 @@ int wubu_kvfs_pager_compact(WuBuKVFSPager *p)
     uint64_t removed = 0u;
     (void)pager_remove_tmp_files(p->cfg.dir_path, &removed);
     if (p->journal_fd >= 0) {
-        (void)ftruncate(p->journal_fd, 0);
+        int trc = ftruncate(p->journal_fd, 0);
+        (void)trc;
         (void)fsync(p->journal_fd);
     }
 

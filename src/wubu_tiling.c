@@ -1678,10 +1678,6 @@ void wubu_gemv_16row_f32(const float *W, const float *x, float *y,
     for (; r + 16u <= rows; r += 16u) {
         /* Two 8-row passes over L1-resident x block keep all 16 YMM regs busy without spilling */
         for (size_t half = 0u; half < 16u; half += 8u) {
-            __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
-            __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
-            __m256 a4 = _mm256_setzero_ps(), a5 = _mm256_setzero_ps();
-            __m256 a6 = _mm256_setzero_ps(), a7 = _mm256_setzero_ps();
             const float *w0 = W + (r + half + 0u) * cols;
             const float *w1 = W + (r + half + 1u) * cols;
             const float *w2 = W + (r + half + 2u) * cols;

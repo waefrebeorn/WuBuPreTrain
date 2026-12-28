@@ -852,7 +852,8 @@ int wubu_os_mkdir_run_contract(const char *base_dir,
     (void)join_path(link_inner, sizeof(link_inner), view, "link_inner");
     (void)join_path(journal_path, sizeof(journal_path), root, "trace.ndjson");
     (void)join_path(sg_parent, sizeof(sg_parent), view, "sg_parent");
-    (void)symlink(outside, link_escape);
+    int sym_rc_a = symlink(outside, link_escape);
+    (void)sym_rc_a;
 
     WuBuOSMkdirConfig cfg;
     wubu_os_mkdir_default_cfg(&cfg);
@@ -923,7 +924,8 @@ int wubu_os_mkdir_run_contract(const char *base_dir,
                    "dotdot_component_denied");
 
     (void)join_path(link_inner, sizeof(link_inner), view, "link_inner");
-    (void)symlink("workspace", link_inner);
+    int sym_rc_b = symlink("workspace", link_inner);
+    (void)sym_rc_b;
     rc = wubu_os_mkdir(&policy, "link_inner/child", 0750u, &actual);
     CONTRACT_CHECK(&state, rc == WUBU_OS_MKDIR_ESYMLINK,
                    "internal_symlink_denied");

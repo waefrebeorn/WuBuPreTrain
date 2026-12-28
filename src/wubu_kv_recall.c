@@ -1214,7 +1214,8 @@ static void recall_fixture_corrupt_byte(const char *dir, uint32_t page_idx)
         off_t off = 92;
         if (pread(fd, &byte, 1u, off) == 1) {
             byte ^= 0x5Au;
-            (void)pwrite(fd, &byte, 1u, off);
+            ssize_t pwc = pwrite(fd, &byte, 1u, off);
+            (void)pwc;
         }
     }
     (void)close(fd);
@@ -1226,7 +1227,8 @@ static void recall_fixture_truncate(const char *dir, uint32_t page_idx)
     recall_page_path(dir, page_idx, path, sizeof(path));
     int fd = open(path, O_RDWR);
     if (fd < 0) return;
-    (void)ftruncate(fd, 88);
+    int trc = ftruncate(fd, 88);
+    (void)trc;
     (void)close(fd);
 }
 

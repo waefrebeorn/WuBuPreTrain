@@ -4730,7 +4730,8 @@ WUBU_TARGET_AVX2 static void k_rms_swiglu_avx2_fn(float inv_rms, const float *x,
                                                  float *out, size_t n)
 {
     size_t i = 0;
-    for (; i + 7u < n; i += 8u) {
+    size_t main = n & ~(size_t)7u;
+    for (; i < main; i += 8u) {
         __m256 g = _mm256_loadu_ps(gate + i);
         __m256 e = k_exp_avx2(_mm256_sub_ps(_mm256_setzero_ps(), g));
         __m256 silu = _mm256_div_ps(g, _mm256_add_ps(_mm256_set1_ps(1.0f), e));

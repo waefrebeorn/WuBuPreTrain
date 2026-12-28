@@ -1542,7 +1542,8 @@ int wubu_os_fs_journal_run_contract(const char *workspace_root,
     (void)fs_join(root, "link_out.txt", link_path, sizeof(link_path));
     (void)fs_join(root, "safe.txt", safe_path, sizeof(safe_path));
     (void)unlink(link_path);
-    (void)symlink(outside, link_path);
+    int sym_rc = symlink(outside, link_path);
+    (void)sym_rc;
 
     const char *original = "original";
     (void)fs_write_file_raw(safe_path, original, strlen(original));

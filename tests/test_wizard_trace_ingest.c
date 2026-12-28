@@ -1065,6 +1065,6 @@ int main(int argc, char **argv)
     /* Best-effort cleanup of the temp fixture files. */
     char cmd[600];
     snprintf(cmd, sizeof(cmd), "rm -rf %s", dir);
-    (void)system(cmd);
+    if (system(cmd) == 0) {}
     return g_fail == 0 ? 0 : 1;
 }

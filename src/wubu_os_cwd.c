@@ -819,8 +819,9 @@ int wubu_os_cwd_run_contract(const char *workspace_root,
     }
     FILE *nf = fopen(not_a_dir, "w");
     if (nf) fclose(nf);
-    (void)symlink(outside, link_out);
-    (void)symlink(alpha, link_in);
+    int sym_rc_a = symlink(outside, link_out);
+    int sym_rc_b = symlink(alpha, link_in);
+    (void)sym_rc_a; (void)sym_rc_b;
 
     WuBuOSCwdCfg cfg;
     wubu_os_cwd_default_config(&cfg);
