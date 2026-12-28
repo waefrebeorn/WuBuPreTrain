@@ -34,7 +34,8 @@ extern "C" {
 #define WUBU_OS_TOOL_RL_MAX_CANDIDATES 8u
 #define WUBU_OS_TOOL_RL_MAX_CATALOG    64u
 #define WUBU_OS_TOOL_RL_MAX_CRITERIA   128u
-#define WUBU_OS_TOOL_RL_FEATURES       3u
+#define WUBU_OS_TOOL_RL_FEATURES       7u
+#define WUBU_OS_TOOL_RL_INSTR_MAX      128u
 #define WUBU_OS_TOOL_RL_SHA256_BYTES   32u
 
 /* Environment-layer status codes (negative, disjoint from kernel codes). */
@@ -110,6 +111,7 @@ typedef struct {
     uint32_t n_candidates;
     uint32_t correct_candidate;
     uint32_t candidates[WUBU_OS_TOOL_RL_MAX_CANDIDATES];
+    char     instruction[WUBU_OS_TOOL_RL_INSTR_MAX];     /* rendered task prompt     */
 } WuBuOsToolRlTurnSpec;
 
 typedef struct {
@@ -208,6 +210,18 @@ typedef struct {
 
 /* ==========================================================================
  * Planner policy and training telemetry
+ *
+ * The policy sees observable task evidence only.  Its feature vector has
+ * WUBU_OS_TOOL_RL_FEATURES entries:
+ *   [0] bias
+ *   [1] candidate tool is named by the rendered turn instruction
+ *   [2] candidate expression passes the exact evaluator
+ *   [3] candidate expression length / WUBU_OS_TOOL_RL_EXPR_MAX
+ *   [4] candidate expression operator density (operators / expression length)
+ *   [5] candidate index / candidate count
+ *   [6] turn index / turn count
+ * The verifier answer key (`expected`, `correct_candidate`, `final_answer`) is
+ * never read by the feature extractor or the policy.
  * ========================================================================== */
 
 typedef struct {

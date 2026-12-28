@@ -377,6 +377,24 @@ static int trl_eval_exact(const char *expr, int64_t *out)
     return 0;
 }
 
+/* True when `name` appears as a whole token inside the rendered instruction.
+ * This is the observable link between the task prompt and a candidate tool;
+ * it never consults the verifier answer key. */
+static bool trl_instruction_names(const char *instruction, const char *name)
+{
+    if (!instruction || !name || name[0] == '\0') return false;
+    size_t nlen = strlen(name);
+    const char *p = instruction;
+    while ((p = strstr(p, name)) != NULL) {
+        bool left_ok = (p == instruction) ||
+                       !isalnum((unsigned char)p[-1]);
+        bool right_ok = !isalnum((unsigned char)p[nlen]);
+        if (left_ok && right_ok) return true;
+        p += nlen;
+    }
+    return false;
+}
+
 static int trl_catalog_expr(int op, uint32_t a, uint32_t b, uint32_t c,
                             char *out, size_t cap)
 {
@@ -528,6 +546,9 @@ int wubu_os_tool_rl_task_generate(const WuBuOsToolRlCfg *cfg,
                 break;
             }
         }
+        snprintf(ts->instruction, sizeof(ts->instruction),
+                 "turn %u slot %u: call tool %s", t, ts->slot,
+                 cat->tools[ts->tool_idx].name);
         final_sum += ts->expected;
     }
     out->final_answer = final_sum;
@@ -559,6 +580,11 @@ int wubu_os_tool_rl_task_verify(const WuBuOsToolCatalog *cat,
             return WUBU_OS_TOOL_RL_EFORMAT;
         }
         if (ts->candidates[ts->correct_candidate] != ts->tool_idx) {
+            return WUBU_OS_TOOL_RL_EFORMAT;
+        }
+        if (ts->instruction[0] == '\0' ||
+            !trl_instruction_names(ts->instruction,
+                                   cat->tools[ts->tool_idx].name)) {
             return WUBU_OS_TOOL_RL_EFORMAT;
         }
         for (uint32_t c = 0u; c < ts->n_candidates; c++) {
@@ -1240,6 +1266,19 @@ void wubu_os_tool_rl_policy_init(WuBuOsToolRlPolicy *p)
     memset(p, 0, sizeof(*p));
 }
 
+static double trl_expr_op_density(const char *expr, size_t len)
+{
+    if (!expr || len == 0u) return 0.0;
+    size_t ops = 0u;
+    for (size_t i = 0u; i < len; i++) {
+        switch (expr[i]) {
+        case '+': case '-': case '*': case '/': case ',': ops++; break;
+        default: break;
+        }
+    }
+    return (double)ops / (double)len;
+}
+
 static void trl_policy_features(const WuBuOsToolCatalog *cat,
                                 const WuBuOsToolRlTask *task, uint32_t turn,
                                 uint32_t cand_idx,
@@ -1251,12 +1290,18 @@ static void trl_policy_features(const WuBuOsToolCatalog *cat,
     if (cand_idx >= ts->n_candidates) return;
     uint32_t tidx = ts->candidates[cand_idx];
     if (tidx >= cat->count) return;
-    f[0] = 1.0;
+    const WuBuOsToolSpec *tool = &cat->tools[tidx];
+    size_t len = strlen(tool->expr);
     int64_t v = 0;
-    if (trl_eval_exact(cat->tools[tidx].expr, &v) == 0) {
-        f[1] = (v == ts->expected) ? 1.0 : 0.0;
-    }
-    f[2] = (tidx == ts->tool_idx) ? 1.0 : 0.0;
+    bool eval_ok = (trl_eval_exact(tool->expr, &v) == 0);
+    (void)v;
+    f[0] = 1.0;
+    f[1] = trl_instruction_names(ts->instruction, tool->name) ? 1.0 : 0.0;
+    f[2] = (eval_ok && tool->verified) ? 1.0 : 0.0;
+    f[3] = (double)len / (double)WUBU_OS_TOOL_RL_EXPR_MAX;
+    f[4] = trl_expr_op_density(tool->expr, len);
+    f[5] = (double)cand_idx / (double)ts->n_candidates;
+    f[6] = (double)turn / (double)task->n_turns;
 }
 
 int wubu_os_tool_rl_policy_probs(const WuBuOsToolRlCfg *cfg,

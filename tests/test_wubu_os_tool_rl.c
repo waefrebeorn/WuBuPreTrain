@@ -14,6 +14,8 @@
  *   - GRPO policy training via wubu_rlvr_group_advantages, held-out success
  *     vs random control, calibration AUC/Brier, determinism, max_bn2,
  *     live WuBuModel integration via wubu_rlvr_grpo_train
+ *   - oracle-leak regression: policy probabilities are unchanged when the
+ *     hidden expected value / correct candidate index changes
  *
  * Emits a WUBU_OS_TOOL_RL_GATE_JSON report consumed by
  * scripts/wubu_os_tool_rl_gate.py.
@@ -286,15 +288,15 @@ static void test_checklist_and_verifier(void)
     CHECK(wubu_os_tool_rl_env_init(&env, &cfg) == WUBU_OS_OK, "env init checklist");
     const WuBuOsToolRlTask *task = &env.held_tasks[0];
 
-    WuBuOsToolRlPolicy oracle;
-    wubu_os_tool_rl_policy_init(&oracle);
-    oracle.w[1] = 50.0;
+    WuBuOsToolRlPolicy instructed;
+    wubu_os_tool_rl_policy_init(&instructed);
+    instructed.w[1] = 50.0;
 
     WuBuOsToolRlTrajectory good;
-    CHECK(wubu_os_tool_rl_rollout(&env, task, &oracle, cfg.seed ^ 11ull,
+    CHECK(wubu_os_tool_rl_rollout(&env, task, &instructed, cfg.seed ^ 11ull,
                                   &good, false) == WUBU_OS_OK,
-          "oracle rollout");
-    CHECK(good.success, "oracle rollout succeeds");
+          "instruction-following rollout");
+    CHECK(good.success, "instruction-following rollout succeeds");
     CHECK(good.checklist.count == task->n_turns * 7u + 1u,
           "checklist criterion count %u", good.checklist.count);
     CHECK(good.checklist.delayed_total > 0u, "delayed criteria present");
@@ -363,11 +365,11 @@ static int journal_fixture(uint64_t *out_committed, uint64_t *out_mismatches,
 
     WuBuOsToolRlEnv env;
     if (wubu_os_tool_rl_env_init(&env, &cfg) != WUBU_OS_OK) return -1;
-    WuBuOsToolRlPolicy oracle;
-    wubu_os_tool_rl_policy_init(&oracle);
-    oracle.w[1] = 50.0;
+    WuBuOsToolRlPolicy instructed;
+    wubu_os_tool_rl_policy_init(&instructed);
+    instructed.w[1] = 50.0;
     WuBuOsToolRlTrajectory trj;
-    if (wubu_os_tool_rl_rollout(&env, &env.held_tasks[0], &oracle,
+    if (wubu_os_tool_rl_rollout(&env, &env.held_tasks[0], &instructed,
                                 cfg.seed ^ 0x55ull, &trj, true) != WUBU_OS_OK) {
         wubu_os_tool_rl_env_destroy(&env);
         return -1;
@@ -455,6 +457,60 @@ static void test_journal(void)
     CHECK(corrupt_rejected, "committed-record corruption rejected");
 }
 
+static void test_oracle_leak_regression(void)
+{
+    printf("[Test 8] oracle-leak regression: policy probs ignore answer key\n");
+    WuBuOsToolRlCfg cfg;
+    wubu_os_tool_rl_default_cfg(&cfg);
+    WuBuOsToolCatalog cat;
+    CHECK(wubu_os_tool_rl_catalog_build(&cfg, &cat) == WUBU_OS_OK,
+          "catalog build for leak regression");
+    WuBuOsToolRlTask task, leaked;
+    CHECK(wubu_os_tool_rl_task_generate(&cfg, &cat, cfg.seed, 9u, false,
+                                        &task) == WUBU_OS_OK,
+          "task generate for leak regression");
+    leaked = task;
+    for (uint32_t t = 0u; t < leaked.n_turns; t++) {
+        WuBuOsToolRlTurnSpec *lt = &leaked.turns[t];
+        lt->expected = task.turns[t].expected + 17;
+        lt->correct_candidate =
+            (task.turns[t].correct_candidate + 1u) %
+            task.turns[t].n_candidates;
+    }
+    leaked.final_answer = task.final_answer + 17 * (int64_t)task.n_turns;
+
+    WuBuOsToolRlPolicy policy;
+    wubu_os_tool_rl_policy_init(&policy);
+    for (uint32_t k = 0u; k < WUBU_OS_TOOL_RL_FEATURES; k++) {
+        policy.w[k] = 0.25 * (double)(k + 1u);
+    }
+
+    bool identical = true;
+    uint32_t compared = 0u;
+    for (uint32_t t = 0u; t < task.n_turns; t++) {
+        double a[WUBU_OS_TOOL_RL_MAX_CANDIDATES];
+        double b[WUBU_OS_TOOL_RL_MAX_CANDIDATES];
+        memset(a, 0, sizeof(a));
+        memset(b, 0, sizeof(b));
+        int arc = wubu_os_tool_rl_policy_probs(&cfg, &cat, &task, t,
+                                               &policy, a);
+        int brc = wubu_os_tool_rl_policy_probs(&cfg, &cat, &leaked, t,
+                                               &policy, b);
+        if (arc != WUBU_OS_OK || brc != WUBU_OS_OK) {
+            identical = false;
+            break;
+        }
+        for (uint32_t c = 0u; c < task.turns[t].n_candidates; c++) {
+            if (a[c] != b[c]) identical = false;
+            compared++;
+        }
+    }
+    CHECK(identical,
+          "policy probs unchanged when expected/correct_candidate change (%u)",
+          compared);
+    CHECK(compared > 0u, "candidate probability comparisons exercised");
+}
+
 static void test_small_training(void)
 {
     printf("[Test 7] GRPO tool-use policy training + held-out calibration\n");
@@ -490,8 +546,8 @@ static void test_small_training(void)
                         (double)ev.control_episodes : 0.0;
     printf("   trained success=%.2f%% control=%.2f%% auc=%.4f brier=%.4f\n",
            succ, ctrl, ev.reward_auc, ev.reward_brier);
-    CHECK(succ >= 60.0, "small held-out success >= 60%% (%.2f%%)", succ);
-    CHECK(succ - ctrl >= 10.0, "small gain over control >= 10pp (%.2f)",
+    CHECK(succ >= 85.0, "small held-out success >= 85%% (%.2f%%)", succ);
+    CHECK(succ - ctrl >= 80.0, "small gain over control >= 80pp (%.2f)",
           succ - ctrl);
     CHECK(ev.reward_auc >= 0.80, "small reward AUC >= 0.80 (%.4f)",
           ev.reward_auc);
@@ -699,11 +755,11 @@ static int run_gate(const TestArgs *args)
         rep.trajectory_digest = ev.trajectory_digest;
 
         /* checklist backfill + verifier disagreement fixtures via live rollout */
-        WuBuOsToolRlPolicy oracle;
-        wubu_os_tool_rl_policy_init(&oracle);
-        oracle.w[1] = 50.0;
+        WuBuOsToolRlPolicy instructed;
+        wubu_os_tool_rl_policy_init(&instructed);
+        instructed.w[1] = 50.0;
         WuBuOsToolRlTrajectory orc, bad;
-        int orc_rc = wubu_os_tool_rl_rollout(&env, &env.held_tasks[0], &oracle,
+        int orc_rc = wubu_os_tool_rl_rollout(&env, &env.held_tasks[0], &instructed,
                                              args->seed ^ 0x0CC1ull, &orc, false);
         WuBuOsToolRlPolicy neg;
         wubu_os_tool_rl_policy_init(&neg);
@@ -870,7 +926,7 @@ int main(int argc, char **argv)
     args.tasks = 40u;
     args.min_episodes = 200u;
     args.min_unsafe_probes = 20u;
-    args.min_task_success_pct = 60.0;
+    args.min_task_success_pct = 90.0;
     args.min_gain_pp = 10.0;
     args.min_reward_auc = 0.80;
     args.max_brier = 0.20;
@@ -921,6 +977,7 @@ int main(int argc, char **argv)
     test_checklist_and_verifier();
     test_journal();
     test_small_training();
+    test_oracle_leak_regression();
     printf("wubuos_tool_rl tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
