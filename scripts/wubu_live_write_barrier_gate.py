@@ -59,17 +59,18 @@ def _sanitizer_hit(text: str):
 
 
 def _parse_continual(output: str):
-    match = re.search(
+    matches = re.findall(
         r"\[WuBu interactive-continual\][^\n]*?"
         r"admitted=(\d+) committed=(\d+) rolled_back=(\d+)",
         output,
     )
-    if not match:
+    if not matches:
         return None
+    admitted, committed, rolled_back = matches[-1]
     return {
-        "admitted": int(match.group(1)),
-        "committed": int(match.group(2)),
-        "rolled_back": int(match.group(3)),
+        "admitted": int(admitted),
+        "committed": int(committed),
+        "rolled_back": int(rolled_back),
     }
 
 
@@ -159,6 +160,20 @@ def evaluate_report(report) -> list:
     if committed.get("checkpoint", {}).get("changed") is not True:
         failures.append("gated committed turn did not write a changed checkpoint")
 
+    save_fail = cases.get("save_failure", {})
+    if save_fail.get("rc") == 0:
+        failures.append("save-failure path exited rc=0")
+    if save_fail.get("live_adapt_seen") is not False:
+        failures.append("save-failure path printed [live-adapt]")
+    if save_fail.get("continual", {}).get("committed") != 1:
+        failures.append("save-failure path did not reach the committed exit save")
+    if save_fail.get("error_on_stderr") is not True:
+        failures.append("save-failure path printed no error on stderr")
+    if save_fail.get("saved_marker_on_stdout") is not False:
+        failures.append("save-failure path printed 'Saved adapted checkpoint'")
+    if save_fail.get("file_created") is not False:
+        failures.append("save-failure path created a checkpoint file")
+
     contradictions = cases.get("contradictions", {})
     for name, key in (("opt_in_without_live", "--live"),
                       ("opt_in_with_continual", "--continual-train")):
@@ -209,6 +224,14 @@ def _valid_report():
                 "continual": {"committed": 1},
                 "checkpoint": {"changed": True},
             },
+            "save_failure": {
+                "rc": 1,
+                "live_adapt_seen": False,
+                "continual": {"committed": 1},
+                "error_on_stderr": True,
+                "saved_marker_on_stdout": False,
+                "file_created": False,
+            },
             "contradictions": {
                 "opt_in_without_live": {
                     "rc": 2, "error_seen": True,
@@ -253,6 +276,14 @@ def planted_failure_self_tests() -> list:
         "gated reject wrote checkpoint")
     mutated(lambda r: r["cases"]["gated_committed"]["continual"].__setitem__(
         "committed", 0), "gated commit missing")
+    mutated(lambda r: r["cases"]["save_failure"].__setitem__(
+        "rc", 0), "save failure exited 0")
+    mutated(lambda r: r["cases"]["save_failure"].__setitem__(
+        "saved_marker_on_stdout", True), "save failure printed saved marker")
+    mutated(lambda r: r["cases"]["save_failure"].__setitem__(
+        "error_on_stderr", False), "save failure printed no stderr error")
+    mutated(lambda r: r["cases"]["save_failure"].__setitem__(
+        "file_created", True), "save failure created checkpoint")
     mutated(lambda r: r["cases"]["contradictions"]["opt_in_without_live"].__setitem__(
         "rc", 0), "contradiction accepted")
     mutated(lambda r: r["cases"]["usage"].__setitem__(
@@ -388,6 +419,25 @@ def main(argv=None) -> int:
             "checkpoint": _check_checkpoint(out_ok, ckpt_hash, True),
         }
 
+        # 4b. Committed live exit save must fail closed when the parent dir is
+        #     missing: non-zero exit, stderr error, no success line, no file.
+        bad_parent = os.path.join(work_dir, "missing_parent")
+        out_bad = os.path.join(bad_parent, "out.wubu")
+        rc, o, e = _run(
+            args.binary,
+            ["--load", ckpt, "--live", "--continual-train", "--temp", "0",
+             "--tokens", "8", "--save", out_bad],
+            PROBE + "\n/accept 1.0\n", args.timeout)
+        note_sanitizer("save_failure", combined(o, e))
+        cases["save_failure"] = {
+            "rc": rc,
+            "live_adapt_seen": LIVE_ADAPT_MARKER in combined(o, e),
+            "continual": _parse_continual(combined(o, e)) or {},
+            "error_on_stderr": "ERROR: failed to save adapted checkpoint" in e,
+            "saved_marker_on_stdout": SAVE_MARKER in o,
+            "file_created": os.path.exists(out_bad),
+        }
+
         # 5. Contradictory flag combinations fail closed.
         rc1, o1, e1 = _run(
             args.binary,
@@ -483,7 +533,8 @@ def main(argv=None) -> int:
 
     if report["passed"]:
         print("gate-lw PASS: bare_live_read_only=1 legacy_opt_in_changed=1 "
-              "gated_rejected=1 gated_committed=1 contradictions_fail_closed=1")
+              "gated_rejected=1 gated_committed=1 save_failure_fail_closed=1 "
+              "contradictions_fail_closed=1")
         return 0
     for failure in failures:
         print("gate-lw FAIL: " + failure, file=sys.stderr)

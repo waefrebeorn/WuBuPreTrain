@@ -8396,7 +8396,14 @@ int main(int argc, char **argv)
                 if (l == 0) continue;
                 if (strcmp(line, "/save") == 0) {
                     const char *dst = (strcmp(save_path, "checkpoints/wubu.wubu") == 0 && load_path) ? load_path : save_path;
-                    if (wubu_save(&m, dst, save_opt) == 0) printf("[saved atomically to %s]\n", dst);
+                    if (wubu_save(&m, dst, save_opt) == 0 &&
+                        access(dst, F_OK) == 0) {
+                        printf("[saved atomically to %s]\n", dst);
+                    } else {
+                        fprintf(stderr,
+                                "ERROR: failed to save adapted checkpoint to %s\n",
+                                dst);
+                    }
                     continue;
                 }
                 if (continual_repl &&
@@ -8496,7 +8503,14 @@ int main(int argc, char **argv)
             free(canary_owned);
             if (live_mode && adapted_any &&
                 live_adapt_decision.mode != WUBU_LIVE_ADAPT_READ_ONLY && save_path) {
-                wubu_save(&m, save_path, save_opt);
+                if (wubu_save(&m, save_path, save_opt) != 0 ||
+                    access(save_path, F_OK) != 0) {
+                    fprintf(stderr,
+                            "ERROR: failed to save adapted checkpoint to %s\n",
+                            save_path);
+                    wubu_free(&m);
+                    return 1;
+                }
                 printf("\n[WuBu --live] Saved adapted checkpoint atomically to %s (step=%llu)\n",
                        save_path, (unsigned long long)m.step);
             }
