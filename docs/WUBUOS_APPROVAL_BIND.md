@@ -228,6 +228,30 @@ The gate's own planted-failure self-test (`--self-test`) rejects inflated
 accept counts, zero attempt counts, incomplete case coverage, zero digests,
 nondeterminism and failed fixtures.
 
+## Composition at the shell effect boundary
+
+Phase 21 Lane 32 composes this commit-boundary predicate into the persistent
+shell session manager. `wubu_os_shell_session_attach_approval(session,
+WuBuOSApprovalEngine *engine, const WuBuOSShellApprovalConfig *cfg)` installs
+a caller-owned classifier, approver identity, policy digest and optional
+validity-window bound. In `wubu_os_shell_session_run()`, after the lexical and
+exec-allow checks and before `shell_exec_command()`, a command the classifier
+marks irreversible gets a canonical effect descriptor from
+`wubu_os_shell_build_effect()` (command, resolved cwd, configured interpreter,
+task id; content-derived `effect_id`) and is passed to
+`wubu_os_approval_commit()` against that exact SHA-256 effect digest. Missing,
+mismatched, expired, reused, tampered or caller-config-mismatched approvals
+deny with `deny_approval`, increment `WuBuOSShellStats.approval_denied`,
+return `WUBU_OS_SHELL_EAPPROVAL` and never launch the interpreter.
+
+Measured on this lane: an unapproved irreversible command was denied
+(`rc=-9`, `approval_checked=1 approval_denied=1 allowed=0`); after issuing an
+approval for the exact `wubu_os_shell_build_effect()` descriptor it ran
+(`rc=0`, `approval_checked=2 approval_denied=1 allowed=1`). The `wubuos
+--shell-cmd` CLI path does not attach the gate, so its behavior is unchanged
+(no attachments = historical behavior). This is userspace policy composition,
+not kernel enforcement.
+
 ## Honest caveats
 
 - **Symmetric key.** The approver authority and the commit engine share the
@@ -255,10 +279,12 @@ nondeterminism and failed fixtures.
 - **Trace chain is FNV-1a, not a cryptographic audit log.** It is intended for
   determinism and wizard-training signals; tamper-evident audit storage is a
   separate lane.
-- **Not wired into a live CLI.** This lane adds a dedicated library and gate.
-  The merge train should wire `wubu_os_approval_commit` into the existing
-  irreversible-effect release path and expose config/CLI for the HMAC key,
-  validity window and replay capacity.
+- **Not wired into the live `wubuos --shell-cmd` CLI.** This lane adds the
+  library plus gate, and Phase 21 Lane 32 composes the predicate into
+  `wubu_os_shell_session_run()` through an opt-in attach API. The merge train
+  still needs to wire `wubu_os_approval_commit` into the irreversible-effect
+  release path and expose config/CLI for the HMAC key, validity window and
+  replay capacity.
 - **No formal verification.** The design transfers the effect-binding,
   single-use and validity-window properties from the cited literature; this
   worktree provides contract tests and a planted-failure gate, not a Tamarin

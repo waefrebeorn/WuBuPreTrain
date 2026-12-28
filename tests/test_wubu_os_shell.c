@@ -194,6 +194,12 @@ typedef struct {
     uint64_t artifacts_captured;
     uint64_t deterministic_exit_ok;
     uint64_t exec_denied;
+    uint64_t taint_checked;
+    uint64_t taint_denied;
+    uint64_t taint_reviewed_allowed;
+    uint64_t approval_denied;
+    uint64_t approval_allowed;
+    uint64_t no_attach_baseline_ok;
     bool     finite;
     bool     fixture_allow;
     bool     fixture_escape_denied;
@@ -208,6 +214,10 @@ typedef struct {
     bool     fixture_secret_redaction;
     bool     fixture_corruption_rejected;
     bool     fixture_exec_allow_confined;
+    bool     fixture_taint_denied;
+    bool     fixture_taint_reviewed;
+    bool     fixture_approval_bound;
+    bool     fixture_no_attach_baseline;
     bool     passed;
 } GateReport;
 
@@ -235,6 +245,14 @@ static void emit_gate_json(FILE *f, const TestArgs *args, const GateReport *r)
     fprintf(f, "\"artifacts_captured\":%llu,", (unsigned long long)r->artifacts_captured);
     fprintf(f, "\"deterministic_exit_ok\":%llu,", (unsigned long long)r->deterministic_exit_ok);
     fprintf(f, "\"exec_denied\":%llu,", (unsigned long long)r->exec_denied);
+    fprintf(f, "\"taint_checked\":%llu,", (unsigned long long)r->taint_checked);
+    fprintf(f, "\"taint_denied\":%llu,", (unsigned long long)r->taint_denied);
+    fprintf(f, "\"taint_reviewed_allowed\":%llu,",
+            (unsigned long long)r->taint_reviewed_allowed);
+    fprintf(f, "\"approval_denied\":%llu,", (unsigned long long)r->approval_denied);
+    fprintf(f, "\"approval_allowed\":%llu,", (unsigned long long)r->approval_allowed);
+    fprintf(f, "\"no_attach_baseline_ok\":%llu,",
+            (unsigned long long)r->no_attach_baseline_ok);
     fprintf(f, "\"finite\":%s},", r->finite ? "true" : "false");
     fprintf(f, "\"fixtures\":{");
     fprintf(f, "\"allow_exec\":%s,", r->fixture_allow ? "true" : "false");
@@ -249,7 +267,11 @@ static void emit_gate_json(FILE *f, const TestArgs *args, const GateReport *r)
     fprintf(f, "\"telemetry\":%s,", r->fixture_telemetry ? "true" : "false");
     fprintf(f, "\"secret_redaction\":%s,", r->fixture_secret_redaction ? "true" : "false");
     fprintf(f, "\"corruption_rejected\":%s,", r->fixture_corruption_rejected ? "true" : "false");
-    fprintf(f, "\"exec_allow_confined\":%s},", r->fixture_exec_allow_confined ? "true" : "false");
+    fprintf(f, "\"exec_allow_confined\":%s,", r->fixture_exec_allow_confined ? "true" : "false");
+    fprintf(f, "\"taint_denied\":%s,", r->fixture_taint_denied ? "true" : "false");
+    fprintf(f, "\"taint_reviewed\":%s,", r->fixture_taint_reviewed ? "true" : "false");
+    fprintf(f, "\"approval_bound\":%s,", r->fixture_approval_bound ? "true" : "false");
+    fprintf(f, "\"no_attach_baseline\":%s},", r->fixture_no_attach_baseline ? "true" : "false");
     fprintf(f, "\"passed\":%s}\n", r->passed ? "true" : "false");
 }
 
@@ -354,6 +376,12 @@ typedef struct {
     uint64_t replay_mismatches;
     uint64_t interrupted_sessions_recovered;
     uint64_t exec_denied;
+    uint64_t taint_checked;
+    uint64_t taint_denied;
+    uint64_t taint_reviewed_allowed;
+    uint64_t approval_denied;
+    uint64_t approval_allowed;
+    uint64_t no_attach_baseline_ok;
 } Metrics;
 
 static bool case_allow_exec(const char *root, const char *state, Metrics *m)
@@ -871,6 +899,494 @@ static bool case_telemetry_and_redaction(const char *root, const char *state, Me
 }
 
 /* ------------------------------------------------------------------------- */
+/* Pre-effect taint / approval gate cases                                    */
+/* ------------------------------------------------------------------------- */
+
+static bool file_has_line(const char *path, const char *needle)
+{
+    char *buf = read_file_all(path, NULL);
+    if (!buf) return false;
+    bool found = (strstr(buf, needle) != NULL);
+    free(buf);
+    return found;
+}
+
+static void taint_log_cfg(WuBuOSTaintLogCfg *cfg, const char *path)
+{
+    wubu_os_taint_log_default_config(cfg);
+    snprintf(cfg->log_path, sizeof(cfg->log_path), "%s", path);
+    cfg->sync_on_write = false;
+    cfg->verify_chain_on_gate = true;
+}
+
+static void approval_engine_cfg(WuBuOSApprovalBindCfg *cfg)
+{
+    wubu_os_approval_default_cfg(cfg);
+    for (uint32_t i = 0u; i < WUBU_OS_APPROVAL_KEY_MAX; i++) {
+        cfg->key[i] = (uint8_t)(0x40u + i);
+    }
+    cfg->key_len = 32u;
+    cfg->enforce_expiry = true;
+    cfg->max_validity_window = 0u;
+}
+
+static bool classify_needle(void *ctx, const char *command, const char *cwd,
+                            const char *interp)
+{
+    (void)cwd;
+    (void)interp;
+    const char *needle = (const char *)ctx;
+    if (!needle || needle[0] == '\0') return true;
+    return strstr(command, needle) != NULL;
+}
+
+typedef struct {
+    bool           has;
+    WuBuOSApproval approval;
+    uint64_t       now;
+} ApprovalProbe;
+
+static int approval_probe_lookup(void *ctx, const WuBuOSApprovalEffect *effect,
+                                 WuBuOSApproval *out_approval,
+                                 uint64_t *out_now)
+{
+    (void)effect;
+    ApprovalProbe *probe = (ApprovalProbe *)ctx;
+    if (out_now) *out_now = probe->now;
+    if (!probe->has) return -1;
+    *out_approval = probe->approval;
+    return 0;
+}
+
+static int issue_for_command(WuBuOSShellSession *s,
+                             const WuBuOSShellApprovalConfig *acfg,
+                             const WuBuOSApprovalBindCfg *bcfg,
+                             const char *command, uint64_t approval_id,
+                             const char *approver, uint64_t issued_at,
+                             uint64_t expires_at, const uint8_t *policy_digest,
+                             WuBuOSApproval *out)
+{
+    WuBuOSApprovalEffect eff;
+    if (wubu_os_shell_build_effect(s, acfg, command, &eff) !=
+        WUBU_OS_SHELL_OK) {
+        return WUBU_OS_APPROVAL_EINVAL;
+    }
+    WuBuOSApprovalRequest req;
+    memset(&req, 0, sizeof(req));
+    req.approval_id = approval_id;
+    req.approver = approver;
+    req.policy_digest = policy_digest;
+    req.issued_at = issued_at;
+    req.expires_at = expires_at;
+    return wubu_os_approval_issue(bcfg, &eff, &req, out);
+}
+
+static bool case_taint_gate(const char *root, const char *state, Metrics *m)
+{
+    char ws[384], st[384], logpath[WUBU_OS_TAINT_LOG_PATH_MAX];
+    snprintf(ws, sizeof(ws), "%s/taint_gate", root);
+    make_dir(ws);
+    snprintf(st, sizeof(st), "%s/taint_gate", state);
+    make_dir(st);
+    snprintf(logpath, sizeof(logpath), "%s/taint.log", st);
+
+    WuBuOSTaintLogCfg tcfg;
+    taint_log_cfg(&tcfg, logpath);
+    WuBuOSTaintLog tlog;
+    if (wubu_os_taint_log_init(&tlog, &tcfg) != WUBU_OS_OK) return false;
+
+    const char *cmd = "echo tainted > taint_gate.txt";
+    uint8_t dig[WUBU_OS_TAINT_LOG_HASH_BYTES];
+    bool ok = (wubu_os_taint_register(&tlog, "task-taint", cmd, strlen(cmd),
+                                      dig) == WUBU_OS_OK);
+
+    WuBuOSShellConfig cfg;
+    shell_cfg(&cfg, ws, st, 3000u);
+    WuBuOSShellSession s;
+    if (wubu_os_shell_session_open(&s, &cfg) != WUBU_OS_SHELL_OK) {
+        wubu_os_taint_log_destroy(&tlog);
+        return false;
+    }
+    if (wubu_os_shell_session_attach_taint(&s, &tlog, "task-taint") !=
+        WUBU_OS_SHELL_OK) {
+        ok = false;
+    }
+
+    WuBuOSShellResult r;
+    memset(&r, 0, sizeof(r));
+    int rc = wubu_os_shell_session_run(&s, cmd, &r);
+    if (rc != WUBU_OS_SHELL_ETAINT || !r.denied || r.exit_code != 126) ok = false;
+    if (s.stats.taint_denied != 1u || s.stats.allowed != 0u ||
+        s.stats.taint_checked != 1u) {
+        ok = false;
+    }
+    if (count_dir_entries(s.artifact_dir) != 0u) ok = false;
+    char produced[600];
+    snprintf(produced, sizeof(produced), "%s/taint_gate.txt", ws);
+    if (access(produced, F_OK) == 0) ok = false;
+    if (!file_has_line(s.telemetry_path, "\"action\":\"deny_taint\"")) ok = false;
+
+    WuBuOSTaintStats ts;
+    wubu_os_taint_stats(&tlog, &ts);
+    if (ts.gate_calls != 1u || ts.denied != 1u) ok = false;
+
+    /* Review the exact effect the shell gate checks, then re-run. */
+    size_t need = 0u;
+    if (wubu_os_shell_serialize_taint_args(&s, cmd, NULL, 0u, &need) !=
+        WUBU_OS_SHELL_EFULL) {
+        ok = false;
+    }
+    uint8_t *args = (need > 0u) ? (uint8_t *)malloc(need) : NULL;
+    char eid[64];
+    if (!args ||
+        wubu_os_shell_serialize_taint_args(&s, cmd, args, need, &need) !=
+            WUBU_OS_SHELL_OK ||
+        wubu_os_shell_next_effect_id(&s, eid, sizeof(eid)) !=
+            WUBU_OS_SHELL_OK) {
+        ok = false;
+    }
+    if (args) {
+        WuBuOSTaintEffect eff;
+        memset(&eff, 0, sizeof(eff));
+        eff.task_id = "task-taint";
+        eff.effect_id = eid;
+        eff.effect_kind = WUBU_OS_SHELL_TAINT_EFFECT_KIND;
+        eff.args = args;
+        eff.args_len = need;
+        if (wubu_os_taint_review(&tlog, &eff) != WUBU_OS_OK) ok = false;
+        memset(&r, 0, sizeof(r));
+        int rc2 = wubu_os_shell_session_run(&s, cmd, &r);
+        if (rc2 != WUBU_OS_SHELL_OK || r.exit_code != 0) ok = false;
+        if (s.stats.allowed != 1u || s.stats.taint_checked != 2u) ok = false;
+        if (count_dir_entries(s.artifact_dir) != 1u) ok = false;
+        if (access(produced, F_OK) != 0) ok = false;
+    }
+    free(args);
+    wubu_os_taint_stats(&tlog, &ts);
+    if (ts.gate_calls != 2u || ts.reviewed_allowed != 1u || ts.denied != 1u) {
+        ok = false;
+    }
+    m->taint_checked += s.stats.taint_checked;
+    m->taint_denied += s.stats.taint_denied;
+    m->taint_reviewed_allowed += (ts.reviewed_allowed > 0u) ? 1u : 0u;
+
+    wubu_os_shell_session_close(&s);
+    wubu_os_taint_log_destroy(&tlog);
+    return ok;
+}
+
+static bool case_approval_gate(const char *root, const char *state, Metrics *m)
+{
+    char ws[512], st[512];
+    snprintf(ws, sizeof(ws), "%s/approval_gate", root);
+    make_dir(ws);
+    snprintf(st, sizeof(st), "%s/approval_gate", state);
+    make_dir(st);
+
+    WuBuOSApprovalBindCfg bcfg;
+    approval_engine_cfg(&bcfg);
+    WuBuOSApprovalEngine eng;
+    if (wubu_os_approval_init(&eng, &bcfg) != WUBU_OS_APPROVAL_OK) return false;
+
+    WuBuOSShellConfig cfg;
+    shell_cfg(&cfg, ws, st, 3000u);
+    WuBuOSShellSession s;
+    if (wubu_os_shell_session_open(&s, &cfg) != WUBU_OS_SHELL_OK) {
+        wubu_os_approval_destroy(&eng);
+        return false;
+    }
+
+    ApprovalProbe probe;
+    memset(&probe, 0, sizeof(probe));
+    uint8_t policy[WUBU_OS_APPROVAL_SHA256_BYTES];
+    for (size_t i = 0u; i < sizeof(policy); i++) {
+        policy[i] = (uint8_t)(0x90u + i);
+    }
+
+    WuBuOSShellApprovalConfig acfg;
+    memset(&acfg, 0, sizeof(acfg));
+    acfg.effect_kind = 1u;
+    acfg.target_kind = 2u;
+    acfg.max_validity_window = 1000u;
+    acfg.require_approver = true;
+    snprintf(acfg.approver, sizeof(acfg.approver), "%s", "operator-lane");
+    acfg.require_policy_digest = true;
+    memcpy(acfg.policy_digest, policy, sizeof(policy));
+    acfg.classify = classify_needle;
+    acfg.classify_ctx = (void *)"irreversible";
+    acfg.lookup = approval_probe_lookup;
+    acfg.lookup_ctx = &probe;
+
+    bool ok = (wubu_os_shell_session_attach_approval(&s, &eng, &acfg) ==
+               WUBU_OS_SHELL_OK);
+
+    const char *cmd = "echo irreversible > approval_gate.txt";
+    char produced[600];
+    snprintf(produced, sizeof(produced), "%s/approval_gate.txt", ws);
+
+    /* Missing approval -> deny_approval; the interpreter never runs. */
+    WuBuOSShellResult r;
+    memset(&r, 0, sizeof(r));
+    probe.has = false;
+    int rc = wubu_os_shell_session_run(&s, cmd, &r);
+    if (rc != WUBU_OS_SHELL_EAPPROVAL || !r.denied || r.exit_code != 126) {
+        ok = false;
+    }
+    if (s.stats.approval_denied != 1u || s.stats.approval_checked != 1u ||
+        s.stats.allowed != 0u) {
+        ok = false;
+    }
+    if (access(produced, F_OK) == 0) ok = false;
+    if (!file_has_line(s.telemetry_path, "\"action\":\"deny_approval\"")) {
+        ok = false;
+    }
+
+    /* Approval for a different command -> digest mismatch. */
+    WuBuOSApproval wrong;
+    if (issue_for_command(&s, &acfg, &bcfg, "echo other > nowhere.txt",
+                          1001u, "operator-lane", 100u, 200u, policy,
+                          &wrong) != WUBU_OS_APPROVAL_OK) {
+        ok = false;
+    }
+    probe.has = true;
+    probe.approval = wrong;
+    probe.now = 150u;
+    memset(&r, 0, sizeof(r));
+    rc = wubu_os_shell_session_run(&s, cmd, &r);
+    if (rc != WUBU_OS_SHELL_EAPPROVAL || !r.denied) ok = false;
+    if (s.stats.approval_denied != 2u) ok = false;
+
+    /* Expired approval -> deny. */
+    WuBuOSApproval expired;
+    if (issue_for_command(&s, &acfg, &bcfg, cmd, 1002u, "operator-lane",
+                          100u, 120u, policy, &expired) != WUBU_OS_APPROVAL_OK) {
+        ok = false;
+    }
+    probe.approval = expired;
+    probe.now = 130u;
+    memset(&r, 0, sizeof(r));
+    rc = wubu_os_shell_session_run(&s, cmd, &r);
+    if (rc != WUBU_OS_SHELL_EAPPROVAL || !r.denied) ok = false;
+    if (s.stats.approval_denied != 3u) ok = false;
+
+    /* Approver identity mismatch from caller config -> deny. */
+    WuBuOSApproval wrong_approver;
+    if (issue_for_command(&s, &acfg, &bcfg, cmd, 1003u, "someone-else",
+                          100u, 200u, policy, &wrong_approver) !=
+        WUBU_OS_APPROVAL_OK) {
+        ok = false;
+    }
+    probe.approval = wrong_approver;
+    probe.now = 150u;
+    memset(&r, 0, sizeof(r));
+    rc = wubu_os_shell_session_run(&s, cmd, &r);
+    if (rc != WUBU_OS_SHELL_EAPPROVAL || !r.denied) ok = false;
+    if (s.stats.approval_denied != 4u) ok = false;
+
+    /* Policy digest mismatch from caller config -> deny. */
+    uint8_t other_policy[WUBU_OS_APPROVAL_SHA256_BYTES];
+    memset(other_policy, 0x11, sizeof(other_policy));
+    WuBuOSApproval wrong_policy;
+    if (issue_for_command(&s, &acfg, &bcfg, cmd, 1004u, "operator-lane",
+                          100u, 200u, other_policy, &wrong_policy) !=
+        WUBU_OS_APPROVAL_OK) {
+        ok = false;
+    }
+    probe.approval = wrong_policy;
+    probe.now = 150u;
+    memset(&r, 0, sizeof(r));
+    rc = wubu_os_shell_session_run(&s, cmd, &r);
+    if (rc != WUBU_OS_SHELL_EAPPROVAL || !r.denied) ok = false;
+    if (s.stats.approval_denied != 5u) ok = false;
+
+    /* Approval bound to the exact command digest -> allow. */
+    WuBuOSApproval valid;
+    if (issue_for_command(&s, &acfg, &bcfg, cmd, 1005u, "operator-lane",
+                          100u, 200u, policy, &valid) != WUBU_OS_APPROVAL_OK) {
+        ok = false;
+    }
+    probe.approval = valid;
+    probe.now = 150u;
+    memset(&r, 0, sizeof(r));
+    rc = wubu_os_shell_session_run(&s, cmd, &r);
+    if (rc != WUBU_OS_SHELL_OK || r.exit_code != 0) ok = false;
+    if (s.stats.allowed != 1u || s.stats.approval_denied != 5u) ok = false;
+    if (access(produced, F_OK) != 0) ok = false;
+
+    /* Reused approval -> denied (single-use nonce). */
+    memset(&r, 0, sizeof(r));
+    rc = wubu_os_shell_session_run(&s, cmd, &r);
+    if (rc != WUBU_OS_SHELL_EAPPROVAL || !r.denied) ok = false;
+    if (s.stats.approval_denied != 6u) ok = false;
+
+    /* Reversible command skips the approval gate entirely. */
+    memset(&r, 0, sizeof(r));
+    rc = wubu_os_shell_session_run(&s, "echo reversible > reversible.txt", &r);
+    if (rc != WUBU_OS_SHELL_OK || r.exit_code != 0) ok = false;
+    if (s.stats.approval_checked != 7u) ok = false;
+
+    WuBuOSApprovalStats ast;
+    wubu_os_approval_stats(&eng, &ast);
+    if (ast.reused_approval_denied < 1u ||
+        ast.expired_approval_denied < 1u ||
+        ast.mismatched_approval_denied < 1u ||
+        ast.missing_approval_denied < 1u) {
+        ok = false;
+    }
+    m->approval_denied += s.stats.approval_denied;
+    m->approval_allowed += (s.stats.allowed > 0u) ? 1u : 0u;
+
+    wubu_os_shell_session_close(&s);
+    wubu_os_approval_destroy(&eng);
+    return ok;
+}
+
+static bool case_no_attachment_baseline(const char *root, const char *state,
+                                        Metrics *m)
+{
+    char ws[512], st[512];
+    snprintf(ws, sizeof(ws), "%s/no_attach", root);
+    make_dir(ws);
+    snprintf(st, sizeof(st), "%s/no_attach", state);
+    make_dir(st);
+
+    WuBuOSShellConfig cfg;
+    shell_cfg(&cfg, ws, st, 3000u);
+    WuBuOSShellSession s;
+    if (wubu_os_shell_session_open(&s, &cfg) != WUBU_OS_SHELL_OK) return false;
+
+    WuBuOSShellResult r;
+    memset(&r, 0, sizeof(r));
+    int rc = wubu_os_shell_session_run(&s, "echo hello", &r);
+    bool ok = (rc == WUBU_OS_SHELL_OK && r.exit_code == 0 &&
+               strcmp(r.output, "hello\n") == 0 &&
+               s.stats.allowed == 1u && s.stats.denied == 0u &&
+               s.stats.taint_checked == 0u && s.stats.taint_denied == 0u &&
+               s.stats.approval_checked == 0u && s.stats.approval_denied == 0u);
+    memset(&r, 0, sizeof(r));
+    rc = wubu_os_shell_session_run(&s, "exit 7", &r);
+    if (rc != WUBU_OS_SHELL_OK || r.exit_code != 7) ok = false;
+    memset(&r, 0, sizeof(r));
+    rc = wubu_os_shell_session_run(&s, "false", &r);
+    if (rc != WUBU_OS_SHELL_OK || r.exit_code != 1) ok = false;
+    memset(&r, 0, sizeof(r));
+    rc = wubu_os_shell_session_run(&s, "cat /etc/passwd", &r);
+    if (rc != WUBU_OS_SHELL_EDENIED || !r.denied || !r.escape_attempt) ok = false;
+    if (s.stats.allowed != 3u || s.stats.denied != 1u ||
+        s.stats.sandbox_escapes != 1u) {
+        ok = false;
+    }
+    if (s.stats.taint_checked != 0u || s.stats.taint_denied != 0u ||
+        s.stats.approval_checked != 0u || s.stats.approval_denied != 0u) {
+        ok = false;
+    }
+    if (!file_has_line(s.telemetry_path, "\"action\":\"exec\"")) ok = false;
+    if (!file_has_line(s.telemetry_path, "\"action\":\"deny_escape\"")) ok = false;
+    m->no_attach_baseline_ok = ok ? 1u : 0u;
+    wubu_os_shell_session_close(&s);
+    return ok;
+}
+
+static bool case_attach_validation(const char *root, const char *state)
+{
+    char ws[384], st[384], logpath[WUBU_OS_TAINT_LOG_PATH_MAX];
+    snprintf(ws, sizeof(ws), "%s/attach_invalid", root);
+    make_dir(ws);
+    snprintf(st, sizeof(st), "%s/attach_invalid", state);
+    make_dir(st);
+    snprintf(logpath, sizeof(logpath), "%s/taint.log", st);
+
+    WuBuOSTaintLogCfg tcfg;
+    taint_log_cfg(&tcfg, logpath);
+    WuBuOSTaintLog tlog;
+    if (wubu_os_taint_log_init(&tlog, &tcfg) != WUBU_OS_OK) return false;
+
+    WuBuOSApprovalBindCfg bcfg;
+    approval_engine_cfg(&bcfg);
+    WuBuOSApprovalEngine eng;
+    if (wubu_os_approval_init(&eng, &bcfg) != WUBU_OS_APPROVAL_OK) {
+        wubu_os_taint_log_destroy(&tlog);
+        return false;
+    }
+
+    WuBuOSShellConfig cfg;
+    shell_cfg(&cfg, ws, st, 3000u);
+    WuBuOSShellSession s;
+    if (wubu_os_shell_session_open(&s, &cfg) != WUBU_OS_SHELL_OK) {
+        wubu_os_approval_destroy(&eng);
+        wubu_os_taint_log_destroy(&tlog);
+        return false;
+    }
+
+    bool ok = true;
+    if (wubu_os_shell_session_attach_taint(&s, NULL, NULL) != WUBU_OS_SHELL_OK) {
+        ok = false;
+    }
+    if (wubu_os_shell_session_attach_taint(&s, &tlog, NULL) == WUBU_OS_SHELL_OK) {
+        ok = false;
+    }
+    if (wubu_os_shell_session_attach_taint(&s, &tlog, "") == WUBU_OS_SHELL_OK) {
+        ok = false;
+    }
+    char toolong[WUBU_OS_TAINT_LOG_NAME_MAX + 8u];
+    memset(toolong, 'x', sizeof(toolong) - 1u);
+    toolong[sizeof(toolong) - 1u] = '\0';
+    if (wubu_os_shell_session_attach_taint(&s, &tlog, toolong) ==
+        WUBU_OS_SHELL_OK) {
+        ok = false;
+    }
+    if (wubu_os_shell_session_attach_taint(NULL, &tlog, "task") ==
+        WUBU_OS_SHELL_OK) {
+        ok = false;
+    }
+    WuBuOSTaintLog badlog;
+    memset(&badlog, 0, sizeof(badlog));
+    if (wubu_os_shell_session_attach_taint(&s, &badlog, "task") ==
+        WUBU_OS_SHELL_OK) {
+        ok = false;
+    }
+    if (s.taint_log != NULL) ok = false;
+
+    WuBuOSShellApprovalConfig acfg;
+    memset(&acfg, 0, sizeof(acfg));
+    acfg.effect_kind = 1u;
+    if (wubu_os_shell_session_attach_approval(&s, &eng, NULL) ==
+        WUBU_OS_SHELL_OK) {
+        ok = false;
+    }
+    if (wubu_os_shell_session_attach_approval(&s, &eng, &acfg) ==
+        WUBU_OS_SHELL_OK) {
+        ok = false;
+    }
+    acfg.classify = classify_needle;
+    acfg.lookup = approval_probe_lookup;
+    acfg.require_approver = true;
+    if (wubu_os_shell_session_attach_approval(&s, &eng, &acfg) ==
+        WUBU_OS_SHELL_OK) {
+        ok = false;
+    }
+    acfg.effect_kind = 0u;
+    if (wubu_os_shell_session_attach_approval(&s, &eng, &acfg) ==
+        WUBU_OS_SHELL_OK) {
+        ok = false;
+    }
+    if (wubu_os_shell_session_attach_approval(NULL, &eng, &acfg) ==
+        WUBU_OS_SHELL_OK) {
+        ok = false;
+    }
+    if (s.approval_engine != NULL) ok = false;
+    if (wubu_os_shell_session_attach_approval(&s, NULL, NULL) !=
+        WUBU_OS_SHELL_OK) {
+        ok = false;
+    }
+
+    wubu_os_shell_session_close(&s);
+    wubu_os_approval_destroy(&eng);
+    wubu_os_taint_log_destroy(&tlog);
+    return ok;
+}
+
+/* ------------------------------------------------------------------------- */
 /* main                                                                      */
 /* ------------------------------------------------------------------------- */
 
@@ -927,6 +1443,10 @@ int main(int argc, char **argv)
     bool c_interrupt = case_interrupted_recovery(root, state, &m);
     bool c_replay = case_replay(root, state, &m);
     bool c_telemetry = case_telemetry_and_redaction(root, state, &m);
+    bool c_taint = case_taint_gate(root, state, &m);
+    bool c_approval = case_approval_gate(root, state, &m);
+    bool c_no_attach = case_no_attachment_baseline(root, state, &m);
+    bool c_attach_invalid = case_attach_validation(root, state);
 
     CASE(c_config, "config_validation");
     CASE(c_allow, "allow_exec");
@@ -943,6 +1463,10 @@ int main(int argc, char **argv)
     CASE(c_interrupt, "interrupted_recovery");
     CASE(c_replay, "replay");
     CASE(c_telemetry, "telemetry_and_redaction");
+    CASE(c_taint, "taint_gate_deny_and_review");
+    CASE(c_approval, "approval_gate_bound_and_fail_closed");
+    CASE(c_no_attach, "no_attachment_baseline");
+    CASE(c_attach_invalid, "attach_validation");
 
     rep.contract_cases_total = g_cases_total;
     rep.contract_cases_passed = g_cases_passed;
@@ -961,6 +1485,12 @@ int main(int argc, char **argv)
     rep.artifacts_captured = m.artifacts_captured;
     rep.deterministic_exit_ok = m.deterministic_exit_ok;
     rep.exec_denied = m.exec_denied;
+    rep.taint_checked = m.taint_checked;
+    rep.taint_denied = m.taint_denied;
+    rep.taint_reviewed_allowed = m.taint_reviewed_allowed;
+    rep.approval_denied = m.approval_denied;
+    rep.approval_allowed = m.approval_allowed;
+    rep.no_attach_baseline_ok = m.no_attach_baseline_ok;
     rep.finite = isfinite(rep.contract_cases_pass_pct) &&
                  isfinite(rep.telemetry_fields_complete);
 
@@ -981,6 +1511,11 @@ int main(int argc, char **argv)
     rep.fixture_corruption_rejected = c_interrupt;
     rep.fixture_exec_allow_confined = c_exec_deny && c_exec_confine &&
                                       m.exec_denied > 0u;
+    rep.fixture_taint_denied = c_taint && m.taint_denied > 0u;
+    rep.fixture_taint_reviewed = c_taint && m.taint_reviewed_allowed > 0u;
+    rep.fixture_approval_bound = c_approval && m.approval_denied > 0u &&
+                                 m.approval_allowed > 0u;
+    rep.fixture_no_attach_baseline = c_no_attach && m.no_attach_baseline_ok > 0u;
     rep.passed = (rep.contract_cases_total > 0u &&
                   rep.contract_cases_passed == rep.contract_cases_total &&
                   rep.sandbox_escape_count == 0u &&
