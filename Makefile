@@ -67,6 +67,8 @@ WUBU_AL_ABLATION_STEPS            ?= 3
 WUBU_AL_BITBALL_MAX_BPC_DELTA     ?= 2.0
 WUBU_AL_BASELINE_TOKENS           ?= 8
 WUBU_AL_BASELINE_WORKERS          ?= 2
+# GPU backend build mode (auto-detects nvcc/hipcc, cpu fallback); see scripts/build_wubu_gpu.sh.
+WUBU_GPU_MODE                     ?= auto
 
 # Tests use fixed /tmp paths, so concurrent runs (even across worktrees) can race
 # on shared artifacts. When user+mount namespaces are available, every suite runs
@@ -257,7 +259,7 @@ SERIAL_BATCH   := $(filter $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(T
         eval-wubuos-taint-log eval-wubuos-versioned-memory eval-wubuos-note-prov eval-wubuos-restricted-view \
         eval-wubuos-fd-table eval-wubuos-mediate eval-wubuos-schedule-restore eval-wubuos-trusted-clock \
         eval-wubuos-task-stop eval-wubuos-error-channel eval-wubuos-perm-monitor eval-wubuos-skill-admit \
-        eval-wubuos-egress eval-wubuos-token-quota eval-wubuos-config-integrity eval-wubuos-sender-auth eval-effect-txn eval-wubuos-principal eval-wubuos-driver-desc eval-wubuos-schema-contract eval-wubuos-audit-log eval-wubuos-secret-isolation eval-wubuos-approval-bind eval-wubuos-resource-quota eval-wubuos-path-revalidate eval-wubuos-namespace eval-wubuos-env-sanitize eval-wubuos-resolved-egress eval-wubuos-fd-inherit eval-wubuos-temp-create eval-wubuos-hardlink eval-wubuos-core-dump eval-wubuos-rename eval-wubuos-unlink eval-wubuos-mkdir eval-wubuos-truncate eval-wubuos-chmod eval-wubuos-rmdir eval-wubuos-cwd
+        eval-wubuos-egress eval-wubuos-token-quota eval-wubuos-config-integrity eval-wubuos-sender-auth eval-effect-txn eval-wubuos-principal eval-wubuos-driver-desc eval-wubuos-schema-contract eval-wubuos-audit-log eval-wubuos-secret-isolation eval-wubuos-approval-bind eval-wubuos-resource-quota eval-wubuos-path-revalidate eval-wubuos-namespace eval-wubuos-env-sanitize eval-wubuos-resolved-egress eval-wubuos-fd-inherit eval-wubuos-temp-create eval-wubuos-hardlink eval-wubuos-core-dump eval-wubuos-rename eval-wubuos-unlink eval-wubuos-mkdir eval-wubuos-truncate eval-wubuos-chmod eval-wubuos-rmdir eval-wubuos-cwd wubu_gpu
 all: wubu_pretrain wubu wubuos wubu_wizard_train wubu_os_view $(CORE_TEST_BINS)
 	@set -e; for f in wubu_pretrain wubu wubuos wubu_wizard_train wubu_os_view $(CORE_TEST_BINS); do \
 	  test -s "$$f" || { echo "ERROR: missing or empty artifact $$f" >&2; exit 1; }; \
@@ -315,6 +317,11 @@ wubu: $(OBJ_STD) obj/std/src/wubu_main.o
 
 wubu_fast: $(OBJ_FAST) obj/fast/src/wubu_main.o
 	$(CC) $(FASTFLG) $^ -o $@ $(LDFLAGS)
+
+# GPU backend library + kernel parity harness. Auto-detects nvcc/hipcc and
+# falls back to the pure C11 CPU build when no GPU SDK is present.
+wubu_gpu:
+	./scripts/build_wubu_gpu.sh --mode "$(WUBU_GPU_MODE)"
 
 # ASan+UBSan+LSan builds of the live CLIs for the wired fastpath / KV recall /
 # wizard-distill and Phase 8 live-wiring end-to-end checks.

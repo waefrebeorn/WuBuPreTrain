@@ -96,7 +96,7 @@ fi
 
 echo "[wubu-gpu] mode=$MODE san=$SAN compiler=$CC_BIN"
 
-"$CC_BIN" "${COMMON_C[@]}" "${OPT_C[@]}" "${BACKEND_DEFS[@]}" \
+"$CC_BIN" "${COMMON_C[@]}" "${OPT_C[@]}" "${BACKEND_DEFS[@]}" -DWUBU_GPU_STANDALONE \
   -c src/wubu_gpu_backend.c -o "$OBJ_DIR/wubu_gpu_backend.o"
 
 "$CC_BIN" "${COMMON_C[@]}" "${OPT_C[@]}" \
