@@ -146,6 +146,7 @@ MANIFEST = {
         "wubu_os_token_quota.h",
         "wubu_os_tool_rl.h",
         "wubu_os_train_wiring.h",
+        "wubu_os_truncate.h",
         "wubu_os_trusted_clock.h",
         "wubu_os_unlink.h",
         "wubu_os_versioned_memory.h",
