@@ -74,6 +74,7 @@ typedef struct {
     /* Hard numeric gates. */
     double   min_bpc_gain;
     double   min_retention_bpc_gain; /* absorbed_bpc - student_bpc floor */
+    double   min_absorb_bpc_gain;    /* base_bpc - absorbed_bpc floor */
     double   max_bn2;
     double   bn2_guard_margin;   /* guard stays this far below max_bn2 */
     double   max_kl;
@@ -95,9 +96,11 @@ typedef struct {
     /* Loop + evaluation. */
     size_t   steps_run;
     double   control_bpc;
+    double   base_bpc;           /* held-out BPC after init/warm-start, pre-absorb */
     double   absorbed_bpc;
     double   student_bpc;
     double   bpc_gain;
+    double   absorb_bpc_gain;    /* base_bpc - absorbed_bpc */
     double   retention_bpc_gain; /* absorbed_bpc - student_bpc */
     double   initial_kl;
     double   mean_kl;

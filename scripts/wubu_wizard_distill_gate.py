@@ -8,6 +8,9 @@ Two fail-closed modes share this script:
     unless every strict numeric gate passes:
 
       - held-out student BPC gain >= --min-bpc-gain over the random-init control
+      - absorption BPC gain (base_bpc - absorbed_bpc) >=
+        --min-absorb-bpc-gain, so teacher absorption itself cannot silently
+        regress the loaded/warm-started student before distillation even runs
       - retention BPC gain (absorbed_bpc - student_bpc) >=
         --min-retention-bpc-gain, so a warm-started student cannot regress
         relative to the pre-distillation model
@@ -104,7 +107,8 @@ def validate_train_report(report, args) -> list[str]:
         problems.append("report status is not 0: %r" % (report.get("status"),))
 
     required = (
-        "control_bpc", "absorbed_bpc", "student_bpc", "bpc_gain",
+        "control_bpc", "base_bpc", "absorbed_bpc", "student_bpc", "bpc_gain",
+        "absorb_bpc_gain", "min_absorb_bpc_gain",
         "retention_bpc_gain", "min_retention_bpc_gain", "max_bn2",
         "absorb_max_bn2", "mean_kl", "initial_kl", "roundtrip_max_err",
         "nan_inf_count",
@@ -122,9 +126,12 @@ def validate_train_report(report, args) -> list[str]:
         return problems
 
     control_bpc = values["control_bpc"]
+    base_bpc = values["base_bpc"]
     absorbed_bpc = values["absorbed_bpc"]
     student_bpc = values["student_bpc"]
     bpc_gain = values["bpc_gain"]
+    absorb_gain = values["absorb_bpc_gain"]
+    absorb_min = values["min_absorb_bpc_gain"]
     retention_gain = values["retention_bpc_gain"]
     retention_min = values["min_retention_bpc_gain"]
     max_bn2 = values["max_bn2"]
@@ -138,6 +145,14 @@ def validate_train_report(report, args) -> list[str]:
         problems.append(
             "bpc_gain %.10g != control_bpc - student_bpc (%.10g)"
             % (bpc_gain, control_bpc - student_bpc))
+    if not _close_enough(absorb_gain, base_bpc - absorbed_bpc):
+        problems.append(
+            "absorb_bpc_gain %.10g != base_bpc - absorbed_bpc (%.10g)"
+            % (absorb_gain, base_bpc - absorbed_bpc))
+    if not _close_enough(absorb_min, float(args.min_absorb_bpc_gain)):
+        problems.append(
+            "min_absorb_bpc_gain %.10g disagrees with gate threshold %.10g"
+            % (absorb_min, float(args.min_absorb_bpc_gain)))
     if not _close_enough(retention_gain, absorbed_bpc - student_bpc):
         problems.append(
             "retention_bpc_gain %.10g != absorbed_bpc - student_bpc (%.10g)"
@@ -156,6 +171,10 @@ def validate_train_report(report, args) -> list[str]:
         problems.append(
             "bpc_gain %.6f < %.6f (control=%.6f student=%.6f)"
             % (bpc_gain, args.min_bpc_gain, control_bpc, student_bpc))
+    if absorb_gain < args.min_absorb_bpc_gain:
+        problems.append(
+            "absorb_bpc_gain %.6f < %.6f (base=%.6f absorbed=%.6f)"
+            % (absorb_gain, args.min_absorb_bpc_gain, base_bpc, absorbed_bpc))
     if retention_gain < args.min_retention_bpc_gain:
         problems.append(
             "retention_bpc_gain %.6f < %.6f (absorbed=%.6f student=%.6f)"
@@ -175,14 +194,18 @@ def validate_train_report(report, args) -> list[str]:
 
 
 def self_test_train_report(args) -> int:
-    """Prove the Gate X validator accepts a passing report and rejects a
-    planted retention regression that still clears the random-init BPC gate."""
+    """Prove the Gate X validator accepts a passing report and rejects planted
+    absorption and retention regressions that still clear the random-init BPC
+    gate."""
     valid = {
         "status": 0,
         "control_bpc": 8.0,
+        "base_bpc": 6.0,
         "absorbed_bpc": 5.0,
         "student_bpc": 4.0,
         "bpc_gain": 4.0,
+        "absorb_bpc_gain": 1.0,
+        "min_absorb_bpc_gain": float(args.min_absorb_bpc_gain),
         "retention_bpc_gain": 1.0,
         "min_retention_bpc_gain": float(args.min_retention_bpc_gain),
         "max_bn2": 0.5,
@@ -204,6 +227,12 @@ def self_test_train_report(args) -> int:
                for p in validate_train_report(missing, args)):
         fail("self-test: missing retention_bpc_gain was accepted")
 
+    missing_absorb = dict(valid)
+    missing_absorb.pop("absorb_bpc_gain")
+    if not any("absorb_bpc_gain" in p
+               for p in validate_train_report(missing_absorb, args)):
+        fail("self-test: missing absorb_bpc_gain was accepted")
+
     regressed = dict(valid)
     regressed.update({
         "control_bpc": 8.24698236,
@@ -216,9 +245,30 @@ def self_test_train_report(args) -> int:
     if not any("retention_bpc_gain" in p for p in regressed_problems):
         fail("self-test: planted retention regression was accepted")
 
-    print("PASS wizard_distill_gate[self-test]: planted retention regression "
-          "rejected (retention_gain=%.6f < %.6f), passing fixture accepted" %
-          (regressed["retention_bpc_gain"], args.min_retention_bpc_gain))
+    # Absorption regression: passes bpc_gain and retention, but the loaded
+    # student regressed on the way into absorption.
+    absorb_regressed = dict(valid)
+    absorb_regressed.update({
+        "base_bpc": 5.5,
+        "absorbed_bpc": 5.6,
+        "student_bpc": 4.0,
+        "bpc_gain": 8.0 - 4.0,
+        "absorb_bpc_gain": 5.5 - 5.6,
+        "retention_bpc_gain": 5.6 - 4.0,
+    })
+    absorb_problems = validate_train_report(absorb_regressed, args)
+    if not any("absorb_bpc_gain" in p for p in absorb_problems):
+        fail("self-test: planted absorption regression was accepted")
+    if any(p.startswith("bpc_gain ") or p.startswith("retention_bpc_gain ")
+           for p in absorb_problems):
+        fail("self-test: absorption regression fixture did not isolate the "
+             "absorption gate: %s" % absorb_problems)
+
+    print("PASS wizard_distill_gate[self-test]: planted absorption regression "
+          "(absorb_gain=%.6f < %.6f) and retention regression "
+          "(retention_gain=%.6f < %.6f) rejected, passing fixture accepted" %
+          (absorb_regressed["absorb_bpc_gain"], args.min_absorb_bpc_gain,
+           regressed["retention_bpc_gain"], args.min_retention_bpc_gain))
     return 0
 
 
@@ -387,6 +437,7 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--curvature", type=float, default=0.5)
     ap.add_argument("--min-bpc-gain", type=float, default=None)
+    ap.add_argument("--min-absorb-bpc-gain", type=float, default=0.0)
     ap.add_argument("--min-retention-bpc-gain", type=float, default=0.0)
     ap.add_argument("--bn2-max", type=float, default=None)
     ap.add_argument("--max-kl", type=float, default=0.10)
@@ -458,6 +509,7 @@ def main() -> int:
             "--batch", "2", "--teacher-steps", "60", "--warmup", "10",
             "--lr", "0.003", "--lr-min", "0.001",
             "--min-bpc-gain", repr(args.min_bpc_gain),
+            "--min-absorb-bpc-gain", repr(args.min_absorb_bpc_gain),
             "--min-retention-bpc-gain", repr(args.min_retention_bpc_gain),
             "--bn2-max", repr(args.bn2_max),
             "--max-kl", repr(args.max_kl),
@@ -481,9 +533,12 @@ def main() -> int:
             fail(problems[0])
 
         control_bpc = finite(report.get("control_bpc"), "control_bpc")
+        base_bpc = finite(report.get("base_bpc"), "base_bpc")
         absorbed_bpc = finite(report.get("absorbed_bpc"), "absorbed_bpc")
         student_bpc = finite(report.get("student_bpc"), "student_bpc")
         bpc_gain = finite(report.get("bpc_gain"), "bpc_gain")
+        absorb_gain = finite(report.get("absorb_bpc_gain"),
+                             "absorb_bpc_gain")
         retention_gain = finite(report.get("retention_bpc_gain"),
                                 "retention_bpc_gain")
         max_bn2 = finite(report.get("max_bn2"), "max_bn2")
@@ -502,11 +557,12 @@ def main() -> int:
                 fail("wubu_ckpt_tool.py verify failed: %s" %
                      (vp.stderr or vp.stdout).strip())
 
-        print("PASS wizard_distill_gate: steps=%d control_bpc=%.4f absorbed_bpc=%.4f "
-              "student_bpc=%.4f gain=%.4f retention_gain=%.4f max_bn2=%.4f "
+        print("PASS wizard_distill_gate: steps=%d control_bpc=%.4f "
+              "base_bpc=%.4f absorbed_bpc=%.4f student_bpc=%.4f "
+              "gain=%.4f absorb_gain=%.4f retention_gain=%.4f max_bn2=%.4f "
               "mean_kl=%.4f roundtrip_err=%.2e byte_exact_reload=true" %
-              (args.steps, control_bpc, absorbed_bpc, student_bpc, bpc_gain,
-               retention_gain, max_bn2, mean_kl, rt_err))
+              (args.steps, control_bpc, base_bpc, absorbed_bpc, student_bpc,
+               bpc_gain, absorb_gain, retention_gain, max_bn2, mean_kl, rt_err))
         return 0
     finally:
         if created:

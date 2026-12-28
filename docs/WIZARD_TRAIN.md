@@ -32,10 +32,13 @@ manifold constants.
 4. **Hyperbolic distillation** — the student is trained against the teacher
    with `wubu_seq_distill_grad` using a warmup+cosine schedule and backtracking
    AdamW whose commit is rejected if any probe exceeds the ball guard.
-5. **Held-out evaluation** — `wubu_eval_bytes` measures the absorbed
-   (pre-distillation) student, the distilled student, and a random-init control
-   built from the same seed and geometry. The absorbed-student BPC is kept as
-   the retention baseline for the fail-closed gate below.
+5. **Held-out evaluation** — `wubu_eval_bytes` measures the student right
+   after init/`--warm-start` loading (the pre-absorption `base_bpc`), the
+   absorbed (pre-distillation) student (`absorbed_bpc`), the distilled student
+   (`student_bpc`), and a random-init control built from the same seed and
+   geometry. Both the absorption delta (`base_bpc - absorbed_bpc`) and the
+   retention delta (`absorbed_bpc - student_bpc`) are kept as fail-closed
+   baselines for the gates below.
 6. **Checkpoint + verification** — `wubu_save` writes the `.wubu` checkpoint;
    it is reloaded with `wubu_load`, re-saved, and compared byte-for-byte. The
    `created_unix` provenance timestamp is preserved across reload and resave,
@@ -48,7 +51,8 @@ manifold constants.
 | Gate | Default | Meaning |
 | --- | --- | --- |
 | `min_bpc_gain` | `0.05` | Held-out `control_bpc - student_bpc` must be `>=` this. |
-| `min_retention_bpc_gain` | `0.0` | Held-out `absorbed_bpc - student_bpc` must be `>=` this; prevents a warm-started (or absorbed) student from regressing. |
+| `min_absorb_bpc_gain` | `0.0` | Held-out `base_bpc - absorbed_bpc` must be `>=` this; prevents teacher absorption itself from silently regressing the loaded/warm-started student. A negative value deliberately relaxes it for accepted drift. |
+| `min_retention_bpc_gain` | `0.0` | Held-out `absorbed_bpc - student_bpc` must be `>=` this; prevents a warm-started (or absorbed) student from regressing during distillation. |
 | `max_bn2` | `0.80` | Reject if `sqrt(c)·‖x‖²` reaches this at any step; guard margin keeps commit below it. |
 | `max_kl` | `0.10` | Mean teacher/student alignment KL must not exceed this. |
 | `roundtrip_max_err` | `1e-6` | F32 round-trip error must not exceed this; F16/BF16 must be exact. |
@@ -72,12 +76,13 @@ with status 1; there are no warnings.
     --steps 200 --seed 42 --curvature 0.5 \
     --d-model 32 --layers 2 --heads 4 --d-ff 64 --ctx 16 --teacher-dim 64 \
     --batch 2 --teacher-steps 60 --warmup 10 --lr 0.003 --lr-min 0.001 \
-    --min-bpc-gain 0.05 --min-retention-bpc-gain 0.0 \
+    --min-bpc-gain 0.05 --min-absorb-bpc-gain 0.0 --min-retention-bpc-gain 0.0 \
     --bn2-max 0.80 --max-kl 0.10 --roundtrip-max-err 1e-6
 ```
 
 All options may also be supplied through `--config key=value` (CLI flags win).
-`--min-retention-bpc-gain F` maps to the config key `min_retention_bpc_gain`.
+`--min-absorb-bpc-gain F` maps to the config key `min_absorb_bpc_gain` and
+`--min-retention-bpc-gain F` maps to `min_retention_bpc_gain`.
 
 ## Gate X
 
@@ -87,20 +92,27 @@ All options may also be supplied through `--config key=value` (CLI flags win).
 1. synthesizes a teacher shard with the binary itself,
 2. runs the full absorption + distillation loop,
 3. parses `report.json` while rejecting non-finite JSON constants,
-4. enforces BPC gain, retention BPC gain, `max_bn2`, alignment KL, round-trip,
-   exactness and byte-exact reload,
+4. enforces BPC gain, absorption BPC gain, retention BPC gain, `max_bn2`,
+   alignment KL, round-trip, exactness and byte-exact reload,
 5. verifies the checkpoint with `scripts/wubu_ckpt_tool.py` when present.
 
-The gate also requires the `retention_bpc_gain` and `min_retention_bpc_gain`
+The gate also requires the `base_bpc`, `absorb_bpc_gain`,
+`min_absorb_bpc_gain`, `retention_bpc_gain` and `min_retention_bpc_gain`
 report fields and rejects any report where
-`retention_bpc_gain != absorbed_bpc - student_bpc` or falls below the requested
-threshold. `python3 scripts/wubu_wizard_distill_gate.py --self-test` proves the
-validator rejects a planted regression report (`retention_bpc_gain = -4.6587`
-with a passing random-init `bpc_gain`) and accepts a valid report.
+`absorb_bpc_gain != base_bpc - absorbed_bpc`,
+`absorb_bpc_gain < min_absorb_bpc_gain`,
+`retention_bpc_gain != absorbed_bpc - student_bpc`, or
+`retention_bpc_gain < min_retention_bpc_gain`. `python3
+scripts/wubu_wizard_distill_gate.py --self-test` proves the validator rejects a
+planted absorption regression
+(`absorb_bpc_gain = -0.1` while `bpc_gain` and `retention_bpc_gain` pass) and a
+planted retention regression
+(`retention_bpc_gain = -4.6587` with a passing random-init `bpc_gain`), and
+accepts a valid report.
 
 Defaults are configurable via `WUBU_WIZARD_MIN_BPC_GAIN`,
-`WUBU_WIZARD_MIN_RETENTION_BPC_GAIN`, `WUBU_WIZARD_STEPS`,
-`WUBU_WIZARD_BN2_MAX`, `WUBU_WIZARD_MAX_KL`,
+`WUBU_WIZARD_MIN_ABSORB_BPC_GAIN`, `WUBU_WIZARD_MIN_RETENTION_BPC_GAIN`,
+`WUBU_WIZARD_STEPS`, `WUBU_WIZARD_BN2_MAX`, `WUBU_WIZARD_MAX_KL`,
 `WUBU_WIZARD_ROUNDTRIP_MAX_ERR`, and `WUBU_GATE_SEED`.
 
 ## Warm-Start Retention Gate
@@ -142,18 +154,80 @@ improves: `absorbed_bpc = 5.5871045 → student_bpc = 5.5418032`,
 `retention_bpc_gain = +0.0453012978`, `bpc_gain = 2.70517915`, exit `0`.
 
 Default gate result is unchanged: `make eval-wizard-train` still passes 200
-steps with `control_bpc = 8.12571062`, `absorbed_bpc = 8.08350409`,
-`student_bpc = 3.3519013`, `bpc_gain = 4.77380933`,
+steps with `control_bpc = 8.12571062`, `base_bpc = 8.12571062`,
+`absorbed_bpc = 8.08350409`, `student_bpc = 3.3519013`,
+`bpc_gain = 4.77380933`, `absorb_bpc_gain = +0.04220653`,
 `retention_bpc_gain = 4.7316`, `max_bn2 = 0.5828`, `mean_kl = 0.0384`.
 
 **Caveat:** the retention baseline is the post-absorb, pre-distillation student,
-not the original raw base checkpoint before absorption. A regression introduced
-by absorption itself would not be caught by this gate; the gate exists to stop
-distillation from destroying what the loaded/warm-started model had after
-absorption.
+not the original raw base checkpoint before absorption. Absorption-side
+regressions are now caught separately by the absorption baseline gate below;
+the retention gate exists to stop distillation from destroying what the
+loaded/warm-started model had after absorption.
 
-The Lane 16/21 self-teacher paths (`--self-teacher`) are unchanged by this
-gate; their documented seed losses in
+## Absorption Baseline Gate
+
+Teacher absorption runs immediately after init/`--warm-start`, so a hold-out
+measured only after absorption could not see knowledge lost on the way in.
+Phase 21 Lane 27 records the loaded student's held-out BPC right after
+init/warm-start and before `wubu_wizard_train_absorb()`:
+
+```
+base_bpc         = held-out BPC of the loaded (or random-init) student
+absor_bpc_gain   = base_bpc - absorbed_bpc
+```
+
+`absorb_bpc_gain < min_absorb_bpc_gain` (default `0.0`, config/CLI
+`--min-absorb-bpc-gain`, JSON `min_absorb_bpc_gain`) fails the run separately
+from `min_bpc_gain` and `min_retention_bpc_gain`. NaN/Inf margins are rejected.
+A negative threshold deliberately accepts absorption drift for a warm-start;
+nothing is hardcoded.
+
+Five-seed measurement using the gate geometry and one seed-42 teacher shard
+(`--d-model 32 --layers 2 --heads 4 --d-ff 64 --ctx 16 --teacher-dim 64
+--batch 2 --teacher-steps 60 --warmup 10 --lr 0.003 --lr-min 0.001`), per
+student seed `S`: train 20 steps and save, then `--warm-start` the saved
+checkpoint with `--steps 1` (same teacher and seed):
+
+```sh
+./wubu_wizard_train --make-teacher teacher.safetensors --seed 42 \
+    --d-model 32 --layers 2 --heads 4 --d-ff 64 --ctx 16 --teacher-dim 64
+for S in 42 43 44 7 99; do
+  ./wubu_wizard_train --teacher teacher.safetensors --save base_$S.wubu \
+      --steps 20 --seed $S --batch 2 --teacher-steps 60 --warmup 10 \
+      --lr 0.003 --lr-min 0.001 --d-model 32 --layers 2 --heads 4 \
+      --d-ff 64 --ctx 16 --teacher-dim 64
+  ./wubu_wizard_train --teacher teacher.safetensors \
+      --warm-start base_$S.wubu --steps 1 --seed $S --batch 2 \
+      --teacher-steps 60 --warmup 10 --lr 0.003 --lr-min 0.001 \
+      --d-model 32 --layers 2 --heads 4 --d-ff 64 --ctx 16 --teacher-dim 64
+done
+```
+
+| seed | `base_bpc` (pre-absorb) | `absorbed_bpc` (post-absorb) | `absorb_bpc_gain` | Before | After (`min_absorb_bpc_gain = 0.0`) |
+| ---: | ---: | ---: | ---: | --- | --- |
+| 42 | `5.613963` | `5.626137` | `-0.012174` | exit `0`, `status: 0` | exit `1`, `status: -1` |
+| 43 | `5.382477` | `5.391427` | `-0.008950` | exit `0`, `status: 0` | exit `1`, `status: -1` |
+| 44 | `5.532330` | `5.540265` | `-0.007935` | exit `0`, `status: 0` | exit `1`, `status: -1` |
+| 7 | `5.343375` | `5.347634` | `-0.004259` | exit `0`, `status: 0` | exit `1`, `status: -1` |
+| 99 | `5.559392` | `5.570272` | `-0.010880` | exit `0`, `status: 0` | exit `1`, `status: -1` |
+
+In all five runs `bpc_gain` (e.g. seed 42 `2.664525`) and
+`retention_bpc_gain` (seed 42 `+0.164952`) still pass, so the absorption gate
+is the only gate rejecting the run. The same seed-42 warm-start still passes
+when the drift is explicitly accepted
+(`--min-absorb-bpc-gain -0.02 --max-kl 100`); a random-init warm-start whose
+absorption improves the loaded student passes at the default `0.0`.
+
+**Honest caveat:** `base_bpc` is measured on the same held-out corpus at the
+same geometry as `absorbed_bpc` (not a second independent dataset). It detects
+score regression across the absorption step under that measurement, not
+generalization to unseen data distributions.
+
+The Lane 24 retention gate remains exactly `absorbed_bpc - student_bpc`. The
+Lane 16/21 self-teacher paths (`--self-teacher`) and their seed losses are
+untouched by this gate (owned by the separate self-teacher lane); those
+documented losses in
 [`docs/WIZARD_PRIVILEGED_SELF_TEACHER.md`](WIZARD_PRIVILEGED_SELF_TEACHER.md)
 remain `CONFIRMED_WEAKNESS`.
 
