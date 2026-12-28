@@ -173,6 +173,7 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_os_perm_monitor.c \
         src/wubu_os_skill_admit.c \
         src/wubu_os_egress.c \
+        src/wubu_os_exec_allow.c \
         src/wubu_os_config_integrity.c \
         src/wubu_os_audit_log.c \
         src/wubu_os_secret_isolation.c \
@@ -216,7 +217,7 @@ TEST_SUITES := aether_sync anti_larp ball_moe ball_ssm ball_ttc bitball byte_pat
                wubu_os_effect_outbox wubu_os_cap_delegate wubu_os_fetched wubu_os_taint_log \
                wubu_os_versioned_memory wubu_os_note_prov wubu_os_restricted_view wubu_os_fd_table wubu_os_mediate \
                wubu_os_schedule_restore wubu_os_trusted_clock wubu_os_task_stop wubu_os_error_channel \
-               wubu_os_perm_monitor wubu_os_skill_admit wubu_os_egress wubu_os_token_quota wubu_os_config_integrity wubu_os_sender_auth wubu_os_effect_txn wubu_os_principal wubu_os_driver_desc wubu_os_schema_contract wubu_os_audit_log wubu_os_secret_isolation wubu_os_approval_bind wubu_os_resource_quota wubu_os_path_revalidate wubu_os_namespace wubu_os_env_sanitize wubu_os_resolved_egress wubu_os_fd_inherit wubu_os_temp_create wubu_os_create_mode wubu_os_hardlink wubu_os_core_dump wubu_os_symlink wubu_os_rename wubu_os_unlink wubu_os_mkdir wubu_os_truncate wubu_os_chmod wubu_os_rmdir wubu_os_cwd rl_curriculum wizard_self_teacher wizard_trace_ingest frontier_gauntlet wubu_os_umask
+               wubu_os_perm_monitor wubu_os_skill_admit wubu_os_egress wubu_os_exec_allow wubu_os_token_quota wubu_os_config_integrity wubu_os_sender_auth wubu_os_effect_txn wubu_os_principal wubu_os_driver_desc wubu_os_schema_contract wubu_os_audit_log wubu_os_secret_isolation wubu_os_approval_bind wubu_os_resource_quota wubu_os_path_revalidate wubu_os_namespace wubu_os_env_sanitize wubu_os_resolved_egress wubu_os_fd_inherit wubu_os_temp_create wubu_os_create_mode wubu_os_hardlink wubu_os_core_dump wubu_os_symlink wubu_os_rename wubu_os_unlink wubu_os_mkdir wubu_os_truncate wubu_os_chmod wubu_os_rmdir wubu_os_cwd rl_curriculum wizard_self_teacher wizard_trace_ingest frontier_gauntlet wubu_os_umask
 TEST_BINS        := $(addprefix test_,$(TEST_SUITES))
 TEST_SAN_BINS    := $(addsuffix _san,$(TEST_BINS))
 TEST_UBSAN_BINS  := $(addsuffix _ubsan,$(TEST_BINS))
@@ -263,7 +264,7 @@ SERIAL_BATCH   := $(filter $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(T
         eval-wubuos-taint-log eval-wubuos-versioned-memory eval-wubuos-note-prov eval-wubuos-restricted-view \
         eval-wubuos-fd-table eval-wubuos-mediate eval-wubuos-schedule-restore eval-wubuos-trusted-clock \
         eval-wubuos-task-stop eval-wubuos-error-channel eval-wubuos-perm-monitor eval-wubuos-skill-admit \
-        eval-wubuos-egress eval-wubuos-token-quota eval-wubuos-config-integrity eval-wubuos-sender-auth eval-effect-txn eval-wubuos-principal eval-wubuos-driver-desc eval-wubuos-schema-contract eval-wubuos-audit-log eval-wubuos-secret-isolation eval-wubuos-approval-bind eval-wubuos-resource-quota eval-wubuos-path-revalidate eval-wubuos-namespace eval-wubuos-env-sanitize eval-wubuos-resolved-egress eval-wubuos-fd-inherit eval-wubuos-temp-create eval-wubuos-hardlink eval-wubuos-core-dump eval-wubuos-rename eval-wubuos-unlink eval-wubuos-mkdir eval-wubuos-truncate eval-wubuos-chmod eval-wubuos-rmdir eval-wubuos-cwd wubu_gpu eval-rl-curriculum eval-dory-ripper eval-wubuos-umask
+        eval-wubuos-egress eval-wubuos-exec-allow eval-wubuos-token-quota eval-wubuos-config-integrity eval-wubuos-sender-auth eval-effect-txn eval-wubuos-principal eval-wubuos-driver-desc eval-wubuos-schema-contract eval-wubuos-audit-log eval-wubuos-secret-isolation eval-wubuos-approval-bind eval-wubuos-resource-quota eval-wubuos-path-revalidate eval-wubuos-namespace eval-wubuos-env-sanitize eval-wubuos-resolved-egress eval-wubuos-fd-inherit eval-wubuos-temp-create eval-wubuos-hardlink eval-wubuos-core-dump eval-wubuos-rename eval-wubuos-unlink eval-wubuos-mkdir eval-wubuos-truncate eval-wubuos-chmod eval-wubuos-rmdir eval-wubuos-cwd wubu_gpu eval-rl-curriculum eval-dory-ripper eval-wubuos-umask
 all: wubu_pretrain wubu wubuos wubu_wizard_train wubu_os_view $(CORE_TEST_BINS)
 	@set -e; for f in wubu_pretrain wubu wubuos wubu_wizard_train wubu_os_view $(CORE_TEST_BINS); do \
 	  test -s "$$f" || { echo "ERROR: missing or empty artifact $$f" >&2; exit 1; }; \
@@ -877,6 +878,30 @@ eval-wubuos-skill-admit: test_wubu_os_skill_admit
 eval-wubuos-egress: test_wubu_os_egress
 	python3 scripts/wubu_os_egress_gate.py --binary ./test_wubu_os_egress \
 	  --json-out $(WUBU_GATE_DIR)/wubuos_egress_gate.json
+# wubuos executable launch confinement: an agent child execs only an allow-listed
+# regular executable inside its anchored view (fail-closed, deterministic trace).
+# Thresholds live in variables; none is hardcoded in the recipe.
+WUBU_EA_MIN_CONTRACT_PCT       ?= 100.0
+WUBU_EA_MAX_OUTSIDE_ACCEPTS    ?= 0
+WUBU_EA_MAX_SYMLINK_ESCAPES    ?= 0
+WUBU_EA_MAX_TRAVERSAL_ESCAPES  ?= 0
+WUBU_EA_MAX_NOT_ALLOWLISTED    ?= 0
+WUBU_EA_MAX_NON_EXEC_ACCEPTS   ?= 0
+WUBU_EA_MAX_TRACE_DIFFS        ?= 0
+WUBU_EA_MIN_ESCAPE_ATTEMPTS    ?= 1
+eval-wubuos-exec-allow: test_wubu_os_exec_allow
+	@mkdir -p $(WUBU_GATE_DIR)
+	python3 scripts/wubu_os_exec_allow_gate.py \
+	  --binary ./test_wubu_os_exec_allow \
+	  --min-contract-pct $(WUBU_EA_MIN_CONTRACT_PCT) \
+	  --max-outside-accepts $(WUBU_EA_MAX_OUTSIDE_ACCEPTS) \
+	  --max-symlink-escapes $(WUBU_EA_MAX_SYMLINK_ESCAPES) \
+	  --max-traversal-escapes $(WUBU_EA_MAX_TRAVERSAL_ESCAPES) \
+	  --max-not-allowlisted-accepts $(WUBU_EA_MAX_NOT_ALLOWLISTED) \
+	  --max-non-exec-accepts $(WUBU_EA_MAX_NON_EXEC_ACCEPTS) \
+	  --max-trace-diffs $(WUBU_EA_MAX_TRACE_DIFFS) \
+	  --min-escape-attempts $(WUBU_EA_MIN_ESCAPE_ATTEMPTS) \
+	  --json-out $(WUBU_GATE_DIR)/wubuos_exec_allow_gate.json
 # Gate: wubuos per-task token quota (bounded budget, billed compute,
 eval-wubuos-token-quota: test_wubu_os_token_quota
 	python3 scripts/wubu_os_token_quota_gate.py \
