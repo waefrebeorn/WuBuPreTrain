@@ -213,18 +213,79 @@ make eval-wubuos-agent
 Honest caveat: tamper evidence depends on the recorder keeping the authority
 key and the out-of-workspace log/anchor outside the agent's reach, and on the
 caller pinning the recovered count/head.  The composition is in the library
-agent boundary; the one-shot `wubuos --agent-turn` CLI path does not expose
-these audit config fields yet.
+agent boundary and is now exposed by the one-shot `wubuos --agent-turn` CLI
+(see below).
+
+## One-shot `wubuos --agent-turn` audit CLI
+
+Phase 21 Lane 34 wires the composition into `src/wubu_os_main.c`.  With no
+audit flag, audit stays disabled and no audit files are written.  The optional
+flags are:
+
+* `--agent-audit-log PATH` -- recorder-owned append-only audit log (enables
+  auditing); `--agent-audit-anchor PATH` is required with it.
+* `--agent-audit-key PATH` -- recorder-only authority key, raw 32 bytes or 64
+  lowercase/uppercase hex characters; must exist and must live outside the
+  agent workspace.
+* `--agent-audit-recorder ID`, `--agent-audit-agent ID`,
+  `--agent-audit-principal ID` -- header identities required by
+  `wubu_os_audit_validate_config()`.
+* `--agent-audit-kind N` -- non-zero event kind (required when audit is on);
+  `--agent-audit-target N` -- event target id (default `0`).
+* `--agent-audit-max-records N` -- record bound passed to the config;
+  `--agent-audit-sync` -- fsync each append.
+* `--agent-audit-pin HEAD_HEX` and `--agent-audit-pin-records N` -- external
+  expected chain head (64 hex) and record count.  Both must be supplied
+  together; a half-supplied pin or malformed hex is rejected.
+
+The CLI validates the config through `wubu_os_agent_validate_config()` (which
+calls `wubu_os_audit_validate_config()` with `agent_root = workspace_root`)
+and rejects a key that resolves inside the workspace.  When a persistent
+workspace is used, recovery verifies the chain and the CLI additionally
+requires `recovery.audit_records == expected_count` and
+`recovery.audit_head == expected_head_hash` before appending the next turn.
+On a pin mismatch no turn is executed, the log and workspace are left
+unchanged, the JSON reports `audit_verified:false` and `audit_pin_ok:false`,
+and the process exits non-zero.  After the turn the chain is re-verified.
+
+The `--agent-turn` JSON adds `audit_enabled`, `audit_verified`,
+`audit_records`, `audit_head` (lowercase hex), `audit_appended`,
+`audit_pin_checked` and `audit_pin_ok`.  The authority key is never emitted.
+
+Measured on this worktree (2026-12-28):
+
+| Measurement | Before (`13a78ee`) | After |
+| --- | --- | --- |
+| `audit_*` fields in `wubuos --agent-turn` JSON | `0` | 7 fields |
+| audited turn 1 | no audit files | `audit_records=1`, head `3cadaa99…341b8b`, `audit_verified=true` |
+| audited turn 2 with approved pin | not possible | `audit_records=2`, head `5406bd29…306567`, `audit_pin_checked=true`, `audit_pin_ok=true` |
+| wrong head pin | not possible | exit `1`, `audit_verified=false`, `audit_pin_ok=false`, `audit_appended=0`, turns unchanged |
+| audit log/anchor/key inside workspace | n/a | rejected before the turn |
+
+Reproduce with:
+
+```sh
+python3 scripts/wubu_os_agent_cli_audit_gate.py --cli ./wubuos
+python3 scripts/wubu_os_agent_cli_audit_gate.py --self-test
+make eval-wubuos-agent-audit
+```
+
+Honest caveat: this is userspace tamper-evidence, not a kernel boundary.
+The authority key must stay outside the agent's write authority, the pin must
+come from an independent channel (not from the log or from a response the
+agent can write), and a same-user process that holds the key can still forge
+records.
 
 ## Merge-train wiring
 
-This lane intentionally does not edit `src/wubu_os_main.c`, `src/wubu_main.c`
-or any running lane.  The merge train should wire the recorder as follows:
+The one-shot CLI now constructs the recorder config from the flags above.
+Remaining integration work for a caller embedding the agent module directly
+is:
 
-1. At wubuos startup, build `WuBuOSAuditConfig` with recorder-owned
-   `log_path`/`anchor_path` outside the agent's workspace root, the recorder
-   and agent identities, the authorizing principal, and a 32-byte authority
-   key loaded from the host secret store (not from agent-readable config).
+1. Build `WuBuOSAuditConfig` with recorder-owned `log_path`/`anchor_path`
+   outside the agent's workspace root, the recorder and agent identities, the
+   authorizing principal, and a 32-byte authority key loaded from the host
+   secret store (not from agent-readable config).
 2. Call `wubu_os_audit_init`; abort the run if it returns non-zero (fail
    closed).
 3. After every mediated decision (tool step, permission verdict, egress
@@ -235,7 +296,8 @@ or any running lane.  The merge train should wire the recorder as follows:
    policy engine.
 5. At step boundaries or shutdown, call `wubu_os_audit_verify`; on failure,
    halt and surface the error.  For a stronger guarantee, pin
-   `expected_head_hash` from a protected receipt.
+   `expected_head_hash` from a protected receipt (as `--agent-audit-pin` /
+   `--agent-audit-pin-records` do for the one-shot CLI).
 6. Optionally add a small `--audit-log-demo` entry alongside the existing
    `--resume-demo`/`--step-perm` demos, plus a regression-gate id in
    `scripts/check_all_headers.sh`'s manifest, and run

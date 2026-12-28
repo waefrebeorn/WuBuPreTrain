@@ -263,7 +263,7 @@ SERIAL_BATCH   := $(filter $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(T
         demo bench data corpus clean showcase showcase-quick check-headers gate gate-config gate-report \
         gate-manifest gate-replay gate-oracle gate-fuzz gate-artifacts artifact-budget bench-scale scaling-gate \
         eval-full-devils-advocate make-parallel-runner eval-live-standards eval-kernel-scaling eval-hyper-rl eval-live-rl eval-continual-train eval-kv-recall \
-        eval-longctx-live eval-fastgemm eval-fastpath eval-wubuos-agent eval-wubuos-agent-session eval-wubuos-agent-trace eval-aether-sync eval-wubuos-tool-rl \
+        eval-longctx-live eval-fastgemm eval-fastpath eval-wubuos-agent eval-wubuos-agent-session eval-wubuos-agent-trace eval-wubuos-agent-audit eval-aether-sync eval-wubuos-tool-rl \
         eval-wubuos-step-perm eval-wubuos-resume eval-teacher-pool eval-anti-larp eval-dory-live eval-wubuos-shell \
         eval-poincare-redteam eval-gpu-kernel-parity \
         eval-wubuos-fs-journal eval-effect-outbox eval-wubuos-cap-delegate eval-wubuos-fetched \
@@ -493,6 +493,12 @@ eval-wubuos-agent-session: test_wubu_os_agent_session wubuos_fast
 	python3 scripts/wubu_os_agent_session_gate.py \
 	  --binary ./test_wubu_os_agent_session --cli ./wubuos_fast \
 	  --json-out $(WUBU_GATE_DIR)/wubuos_agent_session_gate.json
+
+# Phase 21 Lane 34: one-shot wubuos --agent-turn audit chain + external pin.
+eval-wubuos-agent-audit: wubuos
+	@mkdir -p $(WUBU_GATE_DIR)
+	python3 scripts/wubu_os_agent_cli_audit_gate.py --cli ./wubuos \
+	  --json-out $(WUBU_GATE_DIR)/wubuos_agent_cli_audit_gate.json
 
 # Phase 13 Lane 4: wubuos fetched-content lifecycle (owner, size, expiry,
 # clear-after-use, fail-closed untrusted-content boundary).

@@ -257,10 +257,108 @@ WUBU_OS_AGENT_AUDIT_SUMMARY records=3 head=1fa214092abf9aa11d93297a7687d23ac7414
 
 Honest caveat: turns become tamper-evident only when the caller enables the
 audit config, keeps the authority key and `agent_root`-outside log/anchor
-storage in recorder hands, and pins the recovered count/head.  The one-shot
-`wubuos --agent-turn` CLI path does not construct an audit config yet, so it
-remains audit-disabled; this lane wires the library boundary and recovery
-contract, not every `wubuos` CLI path.
+storage in recorder hands, and pins the recovered count/head.  The library
+boundary above is now wired into the one-shot `wubuos --agent-turn` CLI; see
+the next section for the flags, pin contract and measurements.
+
+## One-shot CLI audit chain and external pin
+
+`wubuos --agent-turn` now constructs the recorder-owned `WuBuOSAuditConfig`
+from CLI flags and passes it to `wubu_os_agent_validate_config()`,
+`wubu_os_agent_init()`, `wubu_os_agent_recover()` and
+`wubu_os_agent_turn()`.  With no audit flags supplied, audit stays disabled,
+no audit files are created, and the existing JSON fields keep their names and
+semantics.
+
+| Flag | Meaning |
+| --- | --- |
+| `--agent-audit-log PATH` | recorder-owned append-only audit log; enables auditing |
+| `--agent-audit-anchor PATH` | recorder-owned count/head anchor (required with the log) |
+| `--agent-audit-key PATH` | recorder-only 32 raw bytes or 64 hex chars; must stay outside the agent workspace |
+| `--agent-audit-recorder ID` / `--agent-audit-agent ID` / `--agent-audit-principal ID` | audit header identities |
+| `--agent-audit-kind N` | non-zero event kind (required when audit is on) |
+| `--agent-audit-target N` | event target id (default `0`) |
+| `--agent-audit-max-records N` | audit record bound passed to the config |
+| `--agent-audit-sync` | fsync each audit append |
+| `--agent-audit-pin HEAD_HEX` / `--agent-audit-pin-records N` | external expected chain head (64 hex) and record count; both or neither |
+
+Config construction fails closed: a missing or unreadable key, a wrong key
+length or invalid hex, a log/anchor/key inside the agent workspace (including
+the temporary `/tmp/wubuos_agent_turn_*` workspace when `--agent-workspace` is
+omitted), a zero/unknown event kind, an out-of-range `max_records`, a
+malformed pin, or a half-supplied pin all exit non-zero before any turn is
+executed.  Pin fields are validated through
+`wubu_os_audit_validate_config()` on a pin-enabled copy of the audit config,
+so the library's `expected_count <= max_records` bound is enforced.  No audit
+state is constructed when `--agent-audit-log` is absent.
+
+When a persistent workspace is used, recovery runs as before and the audit
+chain is verified.  If a pin was supplied, the CLI requires
+`recovery.audit_records == expected_count` and
+`recovery.audit_head == expected_head_hash` before the next turn is appended.
+A mismatch leaves the log, anchor and workspace unchanged, reports
+`audit_verified:false` and `audit_pin_ok:false`, and exits non-zero.  After
+the turn the chain is re-verified and any chain-verification failure, audit
+append failure or pin failure exits non-zero.  The authority key is never
+printed in JSON or persisted inside the workspace.
+
+The JSON line adds `audit_enabled`, `audit_verified`, `audit_records`,
+`audit_head` (lowercase hex), `audit_appended`, `audit_pin_checked` and
+`audit_pin_ok`.  `audit_pin_ok` is `true` only when a supplied pin was checked
+and matched.
+
+### Measured before and after
+
+Before on `13a78ee`:
+
+```sh
+ws=$(mktemp -d)
+./wubuos --agent-turn '2+3' --agent-workspace "$ws"
+```
+
+The emitted JSON had no `audit_*` fields (`"recovered":true,"journal_records":2,…`)
+and the library default left `audit_enabled == false`.
+
+After, with one persistent workspace, a recorder key outside it, and the audit
+chain enabled:
+
+```sh
+ws=$(mktemp -d)
+./wubuos --agent-turn '2+3' --agent-workspace "$ws" \
+  --agent-audit-log /tmp/recorder/audit.log \
+  --agent-audit-anchor /tmp/recorder/audit.anchor \
+  --agent-audit-key /tmp/recorder/key.hex \
+  --agent-audit-recorder wubuos-recorder \
+  --agent-audit-agent wubuos-agent \
+  --agent-audit-principal wubuos-principal \
+  --agent-audit-kind 7 --agent-audit-target 9
+# run 2 repeats run 1 with:
+#   --agent-audit-sync --agent-audit-pin <head1> --agent-audit-pin-records 1
+# run 3 repeats run 1 with:
+#   --agent-audit-pin ffff...ffff --agent-audit-pin-records 2
+```
+
+| Run | Exit | `audit_records` | `audit_head` | `audit_verified` | `audit_appended` | `audit_pin_checked` / `audit_pin_ok` |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 (enable) | 0 | 1 | `3cadaa99…341b8b` | true | 1 | false / false |
+| 2 (approved pin) | 0 | 2 | `5406bd29…306567` | true | 1 | true / true |
+| 3 (wrong head pin) | 1 | 2 | `5406bd29…306567` (unchanged) | false | 0 | true / false |
+
+Run 1 produced head
+`3cadaa994e9acee72c48d19be7c4dc837ba920a9d3dea2b4b9ed6b7c1e341b8b`; run 2
+extended the chain to
+`5406bd29860f6a29e039653bdf9d5e9526e6eb99af7621e09c58cdd3b8306567`.  Run 3
+executed no new turn and left the log, anchor and workspace unchanged.
+Reproduce with `python3 scripts/wubu_os_agent_cli_audit_gate.py --cli ./wubuos`
+and `make eval-wubuos-agent-audit`.
+
+Honest caveat: this is userspace tamper-evidence, not a kernel security
+boundary.  The authority key must stay outside the agent's write authority,
+the expected head/count pin must come from an independent channel (not from
+the audit log or an API response that the agent can write), and a same-user
+process holding the key can still forge records.  The pin only proves the
+recovered head/count matches what the verifier previously trusted; it does not
+attest to the truth of the recorded decisions.
 
 ## Episode-persistent, recoverable CLI sessions
 

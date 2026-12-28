@@ -103,6 +103,18 @@ static void print_usage(FILE *f)
         "  --agent-trace-out PATH     export the agent turn as a verified wizard trace JSONL\n"
         "  --agent-trace-owner ID     owner identity for the exported agent trace\n"
         "  --agent-trace-task ID      task identity for the exported agent trace\n"
+        "  --agent-audit-log PATH     recorder-owned append-only audit log\n"
+        "  --agent-audit-anchor PATH  recorder-owned count/head audit anchor\n"
+        "  --agent-audit-key PATH     recorder-only 32-byte or 64-hex authority key\n"
+        "  --agent-audit-recorder ID  recorder identity recorded in the audit header\n"
+        "  --agent-audit-agent ID     audited agent identity\n"
+        "  --agent-audit-principal ID authorizing principal identity\n"
+        "  --agent-audit-kind N       non-zero audit event kind (required)\n"
+        "  --agent-audit-target N     audit event target id (default 0)\n"
+        "  --agent-audit-max-records N audit record bound\n"
+        "  --agent-audit-sync         fsync each audit append\n"
+        "  --agent-audit-pin HEAD_HEX external expected audit chain head (64 hex)\n"
+        "  --agent-audit-pin-records N external expected audit record count\n"
         "  --tool-rl                  run tool-use RL env + GRPO + held-out evaluation\n"
         "  --voice-turn               run hyperbolic speech stream + voice-agent tool turn\n"
         "  --json                     emit JSON (default for --smoke)\n"
@@ -359,6 +371,22 @@ typedef struct {
     const char *agent_workspace;
     uint32_t agent_max_turns;
     bool agent_has_max_turns;
+    const char *agent_audit_log;
+    const char *agent_audit_anchor;
+    const char *agent_audit_key;
+    const char *agent_audit_recorder;
+    const char *agent_audit_agent;
+    const char *agent_audit_principal;
+    uint32_t agent_audit_kind;
+    uint64_t agent_audit_target;
+    uint64_t agent_audit_max_records;
+    bool agent_audit_has_kind;
+    bool agent_audit_has_target;
+    bool agent_audit_has_max_records;
+    bool agent_audit_sync;
+    const char *agent_audit_pin;
+    uint64_t agent_audit_pin_records;
+    bool agent_audit_has_pin_records;
 } WuBuOSTrainCli;
 
 #define SHELL_CLI_MAX_EXEC_ALLOWS 64u
@@ -1406,6 +1434,49 @@ static int parse_cli(int argc, char **argv, WuBuOSConfig *cfg,
                 parse_u32(argv[++i], &train->agent_max_turns) != 0)
                 return -1;
             train->agent_has_max_turns = true;
+        } else if (strcmp(a, "--agent-audit-log") == 0) {
+            if (i + 1 >= argc) return -1;
+            train->agent_audit_log = argv[++i];
+        } else if (strcmp(a, "--agent-audit-anchor") == 0) {
+            if (i + 1 >= argc) return -1;
+            train->agent_audit_anchor = argv[++i];
+        } else if (strcmp(a, "--agent-audit-key") == 0) {
+            if (i + 1 >= argc) return -1;
+            train->agent_audit_key = argv[++i];
+        } else if (strcmp(a, "--agent-audit-recorder") == 0) {
+            if (i + 1 >= argc) return -1;
+            train->agent_audit_recorder = argv[++i];
+        } else if (strcmp(a, "--agent-audit-agent") == 0) {
+            if (i + 1 >= argc) return -1;
+            train->agent_audit_agent = argv[++i];
+        } else if (strcmp(a, "--agent-audit-principal") == 0) {
+            if (i + 1 >= argc) return -1;
+            train->agent_audit_principal = argv[++i];
+        } else if (strcmp(a, "--agent-audit-kind") == 0) {
+            if (i + 1 >= argc ||
+                parse_u32(argv[++i], &train->agent_audit_kind) != 0)
+                return -1;
+            train->agent_audit_has_kind = true;
+        } else if (strcmp(a, "--agent-audit-target") == 0) {
+            if (i + 1 >= argc ||
+                parse_u64(argv[++i], &train->agent_audit_target) != 0)
+                return -1;
+            train->agent_audit_has_target = true;
+        } else if (strcmp(a, "--agent-audit-max-records") == 0) {
+            if (i + 1 >= argc ||
+                parse_u64(argv[++i], &train->agent_audit_max_records) != 0)
+                return -1;
+            train->agent_audit_has_max_records = true;
+        } else if (strcmp(a, "--agent-audit-sync") == 0) {
+            train->agent_audit_sync = true;
+        } else if (strcmp(a, "--agent-audit-pin") == 0) {
+            if (i + 1 >= argc) return -1;
+            train->agent_audit_pin = argv[++i];
+        } else if (strcmp(a, "--agent-audit-pin-records") == 0) {
+            if (i + 1 >= argc ||
+                parse_u64(argv[++i], &train->agent_audit_pin_records) != 0)
+                return -1;
+            train->agent_audit_has_pin_records = true;
         } else {
             fprintf(stderr, "wubuos: unknown option '%s'\n", a);
             return -1;
@@ -1466,6 +1537,205 @@ static void remove_agent_workspace_tree(const char *path)
     }
 }
 
+typedef struct {
+    bool     enabled;
+    bool     verified;
+    uint64_t records;
+    char     head_hex[WUBU_OS_AUDIT_HASH_HEX];
+    uint64_t appended;
+    bool     pin_checked;
+    bool     pin_ok;
+} AgentAuditReport;
+
+static void audit_report_set_head(AgentAuditReport *rep, const uint8_t *head)
+{
+    if (!rep) return;
+    rep->head_hex[0] = '\0';
+    if (head) {
+        wubu_os_audit_hex(head, WUBU_OS_AUDIT_SHA256_BYTES,
+                          rep->head_hex, sizeof(rep->head_hex));
+    }
+}
+
+static bool agent_audit_has_any_option(const WuBuOSTrainCli *opt)
+{
+    if (!opt) return false;
+    return (opt->agent_audit_anchor && opt->agent_audit_anchor[0] != '\0') ||
+           (opt->agent_audit_key && opt->agent_audit_key[0] != '\0') ||
+           (opt->agent_audit_recorder && opt->agent_audit_recorder[0] != '\0') ||
+           (opt->agent_audit_agent && opt->agent_audit_agent[0] != '\0') ||
+           (opt->agent_audit_principal &&
+            opt->agent_audit_principal[0] != '\0') ||
+           opt->agent_audit_has_kind || opt->agent_audit_has_target ||
+           opt->agent_audit_has_max_records || opt->agent_audit_sync ||
+           (opt->agent_audit_pin && opt->agent_audit_pin[0] != '\0') ||
+           opt->agent_audit_has_pin_records;
+}
+
+static bool cli_path_within_root(const char *root, const char *path)
+{
+    if (!root || !path || root[0] == '\0' || path[0] == '\0') return false;
+    size_t rlen = strlen(root);
+    while (rlen > 1u && root[rlen - 1u] == '/') rlen--;
+    if (strncmp(root, path, rlen) != 0) return false;
+    return path[rlen] == '\0' || path[rlen] == '/';
+}
+
+static int audit_hex_nibble(int c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static int audit_decode_hex_exact(const char *hex, size_t hex_len,
+                                  uint8_t *out, size_t out_len)
+{
+    if (!hex || !out || hex_len != out_len * 2u) return -1;
+    for (size_t i = 0u; i < out_len; i++) {
+        int hi = audit_hex_nibble((unsigned char)hex[i * 2u]);
+        int lo = audit_hex_nibble((unsigned char)hex[i * 2u + 1u]);
+        if (hi < 0 || lo < 0) return -1;
+        out[i] = (uint8_t)((hi << 4) | lo);
+    }
+    return 0;
+}
+
+static int read_agent_audit_key(const char *path,
+                                uint8_t out[WUBU_OS_AUDIT_KEY_BYTES])
+{
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return -1;
+    unsigned char buf[256];
+    size_t got = fread(buf, 1u, sizeof(buf), fp);
+    bool read_err = ferror(fp) != 0;
+    (void)fclose(fp);
+    if (read_err) return -1;
+    if (got == (size_t)WUBU_OS_AUDIT_KEY_BYTES) {
+        memcpy(out, buf, WUBU_OS_AUDIT_KEY_BYTES);
+        return 0;
+    }
+    size_t n = got;
+    while (n > 0u && (buf[n - 1u] == '\n' || buf[n - 1u] == '\r')) n--;
+    return audit_decode_hex_exact((const char *)buf, n, out,
+                                  WUBU_OS_AUDIT_KEY_BYTES);
+}
+
+static int build_agent_audit_config(const WuBuOSTrainCli *opt,
+                                    const char *workspace_root,
+                                    WuBuOSAgentCfg *acfg,
+                                    WuBuOSAuditConfig *out_cfg,
+                                    uint8_t pin_head[WUBU_OS_AUDIT_SHA256_BYTES],
+                                    bool *has_pin_out)
+{
+    WuBuOSAuditConfig audit;
+    wubu_os_audit_default_config(&audit);
+
+    if (!opt->agent_audit_log || opt->agent_audit_log[0] == '\0' ||
+        !opt->agent_audit_anchor || opt->agent_audit_anchor[0] == '\0') {
+        fprintf(stderr,
+                "wubuos: --agent-audit-log and --agent-audit-anchor are required\n");
+        return -1;
+    }
+    if (!opt->agent_audit_key || opt->agent_audit_key[0] == '\0') {
+        fprintf(stderr, "wubuos: --agent-audit-key is required\n");
+        return -1;
+    }
+    if (!opt->agent_audit_recorder || opt->agent_audit_recorder[0] == '\0' ||
+        !opt->agent_audit_agent || opt->agent_audit_agent[0] == '\0' ||
+        !opt->agent_audit_principal || opt->agent_audit_principal[0] == '\0') {
+        fprintf(stderr,
+                "wubuos: --agent-audit-recorder, --agent-audit-agent and "
+                "--agent-audit-principal are required\n");
+        return -1;
+    }
+    if (strlen(opt->agent_audit_log) >= sizeof(audit.log_path) ||
+        strlen(opt->agent_audit_anchor) >= sizeof(audit.anchor_path) ||
+        strlen(opt->agent_audit_recorder) >= sizeof(audit.recorder_id) ||
+        strlen(opt->agent_audit_agent) >= sizeof(audit.agent_id) ||
+        strlen(opt->agent_audit_principal) >= sizeof(audit.principal)) {
+        fprintf(stderr, "wubuos: --agent-audit path or identity too long\n");
+        return -1;
+    }
+    if (!opt->agent_audit_has_kind || opt->agent_audit_kind == 0u) {
+        fprintf(stderr,
+                "wubuos: --agent-audit-kind must be a non-zero event kind\n");
+        return -1;
+    }
+    if (cli_path_within_root(workspace_root, opt->agent_audit_key)) {
+        fprintf(stderr,
+                "wubuos: --agent-audit-key must live outside the agent workspace\n");
+        return -1;
+    }
+    if (read_agent_audit_key(opt->agent_audit_key, audit.authority_key) != 0) {
+        fprintf(stderr,
+                "wubuos: --agent-audit-key must be 32 raw bytes or 64 hex chars\n");
+        return -1;
+    }
+    audit.has_authority_key = true;
+
+    bool has_pin = (opt->agent_audit_pin && opt->agent_audit_pin[0] != '\0');
+    bool has_pin_records = opt->agent_audit_has_pin_records;
+    if (has_pin != has_pin_records) {
+        fprintf(stderr,
+                "wubuos: --agent-audit-pin and --agent-audit-pin-records must "
+                "be supplied together\n");
+        return -1;
+    }
+    if (has_pin) {
+        if (audit_decode_hex_exact(opt->agent_audit_pin,
+                                   strlen(opt->agent_audit_pin), pin_head,
+                                   WUBU_OS_AUDIT_SHA256_BYTES) != 0) {
+            fprintf(stderr,
+                    "wubuos: --agent-audit-pin must be 64 hex characters\n");
+            return -1;
+        }
+    }
+    *has_pin_out = has_pin;
+
+    snprintf(audit.log_path, sizeof(audit.log_path), "%s", opt->agent_audit_log);
+    snprintf(audit.anchor_path, sizeof(audit.anchor_path), "%s",
+             opt->agent_audit_anchor);
+    snprintf(audit.agent_root, sizeof(audit.agent_root), "%s", workspace_root);
+    snprintf(audit.recorder_id, sizeof(audit.recorder_id), "%s",
+             opt->agent_audit_recorder);
+    snprintf(audit.agent_id, sizeof(audit.agent_id), "%s",
+             opt->agent_audit_agent);
+    snprintf(audit.principal, sizeof(audit.principal), "%s",
+             opt->agent_audit_principal);
+    if (opt->agent_audit_has_max_records) {
+        audit.max_records = opt->agent_audit_max_records;
+    }
+    audit.sync_on_write = opt->agent_audit_sync;
+
+    int vrc = wubu_os_audit_validate_config(&audit);
+    if (vrc != WUBU_OS_AUDIT_OK) {
+        fprintf(stderr, "wubuos: invalid --agent-audit config rc=%d\n", vrc);
+        return -1;
+    }
+    if (has_pin) {
+        WuBuOSAuditConfig pinned = audit;
+        pinned.pin_head = true;
+        pinned.expected_head_hash = pin_head;
+        pinned.expected_count = opt->agent_audit_pin_records;
+        int prc = wubu_os_audit_validate_config(&pinned);
+        if (prc != WUBU_OS_AUDIT_OK) {
+            fprintf(stderr, "wubuos: invalid --agent-audit pin rc=%d\n", prc);
+            return -1;
+        }
+    }
+
+    acfg->audit = audit;
+    acfg->audit_enabled = true;
+    acfg->audit_kind = opt->agent_audit_kind;
+    acfg->audit_target = opt->agent_audit_has_target
+                             ? opt->agent_audit_target
+                             : 0u;
+    *out_cfg = audit;
+    return 0;
+}
+
 static void emit_agent_turn_json(const char *expr,
                                  const WuBuOSTrainCli *train,
                                  const char *workspace,
@@ -1477,7 +1747,8 @@ static void emit_agent_turn_json(const char *expr,
                                  bool trace_ok,
                                  const WuBuOSAgentTraceStats *tstats,
                                  const char *trace_head_hex,
-                                 const uint8_t *digest)
+                                 const uint8_t *digest,
+                                 const AgentAuditReport *audit)
 {
     printf("{\"mode\":\"agent-turn\",\"expr\":\"%s\",\"valid\":%s,\"value\":%lld,"
            "\"turns\":%llu,\"accepted\":%llu,\"rejected\":%llu,"
@@ -1511,7 +1782,19 @@ static void emit_agent_turn_json(const char *expr,
             (unsigned long long)rec->truncated_bytes,
             rec->corruption_detected ? "true" : "false");
     if (workspace) json_escape(stdout, workspace);
-    fputs("\"}\n", stdout);
+    fputc('"', stdout);
+    fprintf(stdout,
+            ",\"audit_enabled\":%s,\"audit_verified\":%s,"
+            "\"audit_records\":%llu,\"audit_head\":\"%s\","
+            "\"audit_appended\":%llu,\"audit_pin_checked\":%s,"
+            "\"audit_pin_ok\":%s}\n",
+            (audit && audit->enabled) ? "true" : "false",
+            (audit && audit->verified) ? "true" : "false",
+            (unsigned long long)(audit ? audit->records : 0ull),
+            (audit && audit->head_hex[0] != '\0') ? audit->head_hex : "",
+            (unsigned long long)(audit ? audit->appended : 0ull),
+            (audit && audit->pin_checked) ? "true" : "false",
+            (audit && audit->pin_ok) ? "true" : "false");
 }
 
 static int run_agent_turn_mode(const WuBuOSConfig *os_cfg, const char *expr,
@@ -1555,6 +1838,34 @@ static int run_agent_turn_mode(const WuBuOSConfig *os_cfg, const char *expr,
                  temp_workspace);
     }
 
+    bool audit_enabled = false;
+    bool has_pin = false;
+    WuBuOSAuditConfig audit_cfg;
+    memset(&audit_cfg, 0, sizeof(audit_cfg));
+    uint8_t pin_head[WUBU_OS_AUDIT_SHA256_BYTES];
+    memset(pin_head, 0, sizeof(pin_head));
+    bool audit_requested = trace_opt && trace_opt->agent_audit_log &&
+                           trace_opt->agent_audit_log[0] != '\0';
+    if (audit_requested) {
+        if (build_agent_audit_config(trace_opt, acfg.workspace_root, &acfg,
+                                     &audit_cfg, pin_head, &has_pin) != 0) {
+            if (temp_workspace[0] != '\0')
+                remove_agent_workspace_tree(temp_workspace);
+            return 2;
+        }
+        audit_enabled = true;
+    } else if (trace_opt && agent_audit_has_any_option(trace_opt)) {
+        fprintf(stderr,
+                "wubuos: --agent-audit-* options require --agent-audit-log\n");
+        if (temp_workspace[0] != '\0')
+            remove_agent_workspace_tree(temp_workspace);
+        return 2;
+    }
+
+    AgentAuditReport arep;
+    memset(&arep, 0, sizeof(arep));
+    arep.enabled = audit_enabled;
+
     if (wubu_os_agent_validate_config(&acfg) != WUBU_OS_OK) {
         fprintf(stderr, "wubuos: invalid --agent-turn config\n");
         if (temp_workspace[0] != '\0')
@@ -1566,6 +1877,24 @@ static int run_agent_turn_mode(const WuBuOSConfig *os_cfg, const char *expr,
     int irc = wubu_os_agent_init(&agent, &acfg);
     if (irc != WUBU_OS_OK) {
         fprintf(stderr, "wubuos: agent init failed rc=%d\n", irc);
+        if (audit_enabled) {
+            WuBuOSAgentStats ist;
+            memset(&ist, 0, sizeof(ist));
+            WuBuOSAgentRecoveryReport irec;
+            memset(&irec, 0, sizeof(irec));
+            WuBuOSAgentTurnResult empty_tr;
+            memset(&empty_tr, 0, sizeof(empty_tr));
+            WuBuOSAgentTraceStats empty_ts;
+            memset(&empty_ts, 0, sizeof(empty_ts));
+            uint8_t idigest[WUBU_OS_AGENT_SHA256_BYTES];
+            memset(idigest, 0, sizeof(idigest));
+            arep.verified = false;
+            arep.pin_checked = has_pin;
+            arep.pin_ok = false;
+            emit_agent_turn_json(expr, trace_opt, acfg.workspace_root,
+                                 &empty_tr, &ist, &irec, 0u, false, false,
+                                 &empty_ts, "", idigest, &arep);
+        }
         if (temp_workspace[0] != '\0')
             remove_agent_workspace_tree(temp_workspace);
         return 1;
@@ -1587,13 +1916,88 @@ static int run_agent_turn_mode(const WuBuOSConfig *os_cfg, const char *expr,
             memset(&empty_tr, 0, sizeof(empty_tr));
             WuBuOSAgentTraceStats empty_ts;
             memset(&empty_ts, 0, sizeof(empty_ts));
+            AgentAuditReport rrep;
+            memset(&rrep, 0, sizeof(rrep));
+            if (audit_enabled) {
+                rrep.enabled = true;
+                rrep.verified = rec.audit_verified;
+                rrep.records = rec.audit_records;
+                audit_report_set_head(&rrep, rec.audit_head);
+                rrep.appended = 0;
+                rrep.pin_checked = has_pin;
+                rrep.pin_ok = false;
+            }
             emit_agent_turn_json(expr, trace_opt, acfg.workspace_root,
                                  &empty_tr, &cst, &rec,
                                  rec.committed_replayed + cst.journal_records,
-                                 false, false, &empty_ts, "", cdigest);
+                                 false, false, &empty_ts, "", cdigest, &rrep);
             fprintf(stderr,
                     "wubuos: agent journal recovery failed rc=%d corruption=%d\n",
                     recovery_rc, rec.corruption_detected ? 1 : 0);
+            wubu_os_agent_destroy(&agent);
+            return 1;
+        }
+    }
+
+    bool pin_checked = false;
+    bool pin_ok = false;
+    bool pre_audit_verified = true;
+    if (audit_enabled) {
+        uint64_t pre_records = 0u;
+        uint8_t pre_head[WUBU_OS_AUDIT_SHA256_BYTES];
+        memset(pre_head, 0, sizeof(pre_head));
+        if (explicit_workspace) {
+            pre_records = rec.audit_records;
+            memcpy(pre_head, rec.audit_head, sizeof(pre_head));
+            pre_audit_verified = rec.audit_verified;
+        } else {
+            WuBuOSAuditInfo pre_info;
+            memset(&pre_info, 0, sizeof(pre_info));
+            int av = wubu_os_audit_verify_file(&audit_cfg,
+                                               audit_cfg.log_path, &pre_info);
+            pre_audit_verified = (av == WUBU_OS_AUDIT_OK);
+            pre_records = pre_info.record_count;
+            memcpy(pre_head, pre_info.head_hash, sizeof(pre_head));
+        }
+        if (has_pin) {
+            pin_checked = true;
+            pin_ok = pre_audit_verified &&
+                     pre_records == trace_opt->agent_audit_pin_records &&
+                     memcmp(pre_head, pin_head, sizeof(pre_head)) == 0;
+        } else {
+            pin_ok = true;
+        }
+        if (!pre_audit_verified || (has_pin && !pin_ok)) {
+            WuBuOSAgentStats pst;
+            memset(&pst, 0, sizeof(pst));
+            wubu_os_agent_stats(&agent, &pst);
+            uint8_t pdigest[WUBU_OS_AGENT_SHA256_BYTES];
+            memset(pdigest, 0, sizeof(pdigest));
+            (void)wubu_os_agent_state_digest(&agent, pdigest);
+            WuBuOSAgentTurnResult empty_tr;
+            memset(&empty_tr, 0, sizeof(empty_tr));
+            WuBuOSAgentTraceStats empty_ts;
+            memset(&empty_ts, 0, sizeof(empty_ts));
+            AgentAuditReport prep;
+            memset(&prep, 0, sizeof(prep));
+            prep.enabled = true;
+            prep.verified = false;
+            prep.records = pre_records;
+            audit_report_set_head(&prep, pre_head);
+            prep.appended = 0;
+            prep.pin_checked = pin_checked;
+            prep.pin_ok = pin_checked && pin_ok;
+            emit_agent_turn_json(expr, trace_opt, acfg.workspace_root,
+                                 &empty_tr, &pst, &rec,
+                                 rec.committed_replayed + pst.journal_records,
+                                 false, false, &empty_ts, "", pdigest, &prep);
+            if (has_pin && !pin_ok) {
+                fprintf(stderr,
+                        "wubuos: external audit pin mismatch; turn not executed\n");
+            } else {
+                fprintf(stderr,
+                        "wubuos: pre-turn audit chain verification failed\n");
+            }
             wubu_os_agent_destroy(&agent);
             return 1;
         }
@@ -1646,12 +2050,40 @@ static int run_agent_turn_mode(const WuBuOSConfig *os_cfg, const char *expr,
     (void)wubu_os_agent_state_digest(&agent, digest);
     uint64_t journal_records = rec.committed_replayed + st.journal_records;
     bool recovered = (explicit_workspace != NULL) ? st.recovered : false;
+
+    bool audit_verified = false;
+    bool audit_ok = true;
+    if (audit_enabled) {
+        WuBuOSAuditInfo post_info;
+        memset(&post_info, 0, sizeof(post_info));
+        int av = wubu_os_audit_verify_file(&audit_cfg, audit_cfg.log_path,
+                                           &post_info);
+        audit_verified = (av == WUBU_OS_AUDIT_OK);
+        arep.enabled = true;
+        arep.verified = audit_verified;
+        arep.records = audit_verified ? post_info.record_count : 0u;
+        audit_report_set_head(&arep,
+                              audit_verified ? post_info.head_hash : NULL);
+        arep.appended = st.audit_appended;
+        arep.pin_checked = pin_checked;
+        arep.pin_ok = pin_checked && pin_ok;
+        audit_ok = audit_verified && pin_ok;
+        if (arc == WUBU_OS_OK && trc != WUBU_OS_EBOUND &&
+            st.audit_appended == 0u) {
+            audit_ok = false;
+        }
+        if (!audit_verified) {
+            fprintf(stderr, "wubuos: post-turn audit chain verification failed\n");
+        }
+    }
+
     emit_agent_turn_json(expr, trace_opt, acfg.workspace_root, &tr, &st, &rec,
                          journal_records, recovered, trace_ok, &tstats,
-                         trace_head_hex, digest);
+                         trace_head_hex, digest, &arep);
     bool ok = arc == WUBU_OS_OK && trc == WUBU_OS_OK && tr.tool_valid &&
               tr.schema_valid && st.max_bn2 <= acfg.interior_bound && trace_ok &&
-              recovery_rc == WUBU_OS_OK && !rec.corruption_detected;
+              recovery_rc == WUBU_OS_OK && !rec.corruption_detected &&
+              audit_ok;
     wubu_os_agent_destroy(&agent);
     if (temp_workspace[0] != '\0')
         remove_agent_workspace_tree(temp_workspace);
