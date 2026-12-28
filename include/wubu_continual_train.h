@@ -1,0 +1,181 @@
+/*
+ * wubu_continual_train.h -- Interaction-time continual training for ~ WuBu ~.
+ *
+ * One interaction is admitted only when it is textually valid, carries no
+ * tainted/external instruction or credential prefix, and has an explicitly
+ * verified reward.  The update runs on a full shadow copy with KL-anchor
+ * regularisation, Riemannian interior-ball checks and finite-value checks.
+ * The shadow replaces the live model only when the target interaction improves
+ * and the held-out canary BPC does not regress.  Any failure returns the live
+ * model bit-for-bit unchanged.  Dynamic grow/shrink requests from
+ * wubu_physics_scale use the same shadow-verify-or-rollback contract.
+ *
+ * Every bound, rate, threshold and probe length is supplied by the
+ * caller-owned WuBuContinualCfg; nothing is compiled into the module.
+ */
+#ifndef WUBU_CONTINUAL_TRAIN_H
+#define WUBU_CONTINUAL_TRAIN_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "wubu_model.h"
+#include "wubu_physics_scale.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define WUBU_CONTINUAL_TRAIN_OK         0
+#define WUBU_CONTINUAL_TRAIN_ERR_ARG   (-1)
+#define WUBU_CONTINUAL_TRAIN_ERR_NOMEM (-2)
+#define WUBU_CONTINUAL_TRAIN_ERR_EVAL  (-3)
+
+#define WUBU_CONTINUAL_TRAIN_REASON_MAX 192u
+
+/* The interaction supplied by the runtime.  A trusted caller sets
+ * reward_verified only after an exact verifier / user confirmation has
+ * succeeded; the module never trusts an unverified scalar. */
+typedef struct {
+    const char *payload;
+    size_t      payload_len;
+    const char *response;
+    size_t      response_len;
+    bool        externally_sourced;
+    bool        tainted;
+    bool        reward_verified;
+    double      reward;
+    uint64_t    interaction_id;
+} WuBuContinualInteraction;
+
+typedef struct {
+    /* Admission / fail-closed safety gate. */
+    size_t min_payload_bytes;
+    size_t max_payload_bytes;
+    size_t max_response_bytes;
+    bool   allow_empty_response;
+    const char *const *secret_prefixes;
+    size_t n_secret_prefixes;
+    const char *const *taint_markers;
+    size_t n_taint_markers;
+    double reward_min;
+    double reward_max;
+
+    /* Transactional shadow update. */
+    uint32_t adapt_steps;
+    double   lr;
+    double   adam_beta1;
+    double   adam_beta2;
+    double   adam_eps;
+    double   kl_anchor;
+    double   kl_temperature;
+    double   grad_clip;
+    double   max_param_delta;
+    double   max_kl;
+    double   min_target_gain;
+    double   max_canary_regression;
+    double   max_bn2_ceiling;
+    size_t   max_seq_tokens;
+
+    /* Dynamic physics scaling. */
+    bool              scale_enabled;
+    WuBuScaleConfig   scale_cfg;
+    double            max_scale_target_regression;
+    size_t            scale_telemetry_bytes;
+    size_t            scale_grad_bytes;
+} WuBuContinualCfg;
+
+typedef struct {
+    bool     admitted;
+    bool     committed;
+    bool     rolled_back;
+    bool     rejected_untrusted;
+    bool     rejected_secret;
+    bool     rejected_malformed;
+    bool     rejected_reward;
+    bool     scale_attempted;
+    bool     scale_grow;
+    bool     scale_shrink;
+    bool     scale_committed;
+    bool     scale_rolled_back;
+    double   target_bpc_before;
+    double   target_bpc_after;
+    double   canary_bpc_before;
+    double   canary_bpc_after;
+    double   kl_anchor;
+    double   max_bn2_before;
+    double   max_bn2_after;
+    double   scale_target_bpc_before;
+    double   scale_target_bpc_after;
+    double   scale_canary_bpc_before;
+    double   scale_canary_bpc_after;
+    double   scale_max_bn2_after;
+    size_t   params_before;
+    size_t   params_after;
+    uint64_t state_hash_before;
+    uint64_t state_hash_after;
+    uint64_t weight_drift;
+    char     reason[WUBU_CONTINUAL_TRAIN_REASON_MAX];
+    char     scale_reason[WUBU_CONTINUAL_TRAIN_REASON_MAX];
+} WuBuContinualResult;
+
+typedef struct {
+    WuBuPhysicsTracker scale_tracker;
+    uint64_t admitted;
+    uint64_t rejected;
+    uint64_t committed;
+    uint64_t rolled_back;
+    uint64_t scale_grows;
+    uint64_t scale_shrinks;
+    uint64_t scale_rollbacks;
+    uint64_t rejected_untrusted;
+    uint64_t rejected_secret;
+    uint64_t rejected_malformed;
+    uint64_t rejected_reward;
+} WuBuContinualSession;
+
+void wubu_continual_train_default_cfg(WuBuContinualCfg *cfg);
+int  wubu_continual_train_validate_cfg(const WuBuContinualCfg *cfg);
+void wubu_continual_session_init(WuBuContinualSession *session);
+
+/* Admission gate.  Returns 1 when the interaction may touch a shadow update,
+ * 0 when it must be rejected; reason and category flags describe the result. */
+int wubu_continual_admit(const WuBuContinualCfg *cfg,
+                         const WuBuContinualInteraction *interaction,
+                         char *reason, size_t reason_cap,
+                         bool *out_untrusted, bool *out_secret,
+                         bool *out_malformed, bool *out_reward);
+
+/* Process one interaction.  On failure or a non-win, live `m` is left
+ * bit-for-bit unchanged and `out->rolled_back` is true. */
+int wubu_continual_interact(WuBuModel *m,
+                            const WuBuContinualCfg *cfg,
+                            const WuBuContinualInteraction *interaction,
+                            const uint8_t *canary, size_t canary_len,
+                            WuBuContinualSession *session,
+                            WuBuContinualResult *out);
+
+/* Run one physics-scale grow/shrink decision with the same
+ * admission + shadow-verify-or-rollback contract.  This is the
+ * primitive wubu_continual_interact() calls after a committed update. */
+int wubu_continual_scale(WuBuModel *m,
+                         const WuBuContinualCfg *cfg,
+                         const WuBuContinualInteraction *interaction,
+                         const uint8_t *canary, size_t canary_len,
+                         WuBuContinualSession *session,
+                         WuBuContinualResult *out);
+
+/* Deterministic hash over live weights, optimizer state and step counter. */
+uint64_t wubu_continual_state_hash(const WuBuModel *m);
+
+/* Atomic JSON report writer (temporary file + rename). */
+int wubu_continual_write_report(const char *path,
+                                const WuBuContinualSession *session,
+                                const WuBuContinualResult *last);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* WUBU_CONTINUAL_TRAIN_H */

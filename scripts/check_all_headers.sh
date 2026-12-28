@@ -74,6 +74,7 @@ MANIFEST = {
         "wubu_bitball.h",
         "wubu_byte_patch.h",
         "wubu_cli_wiring.h",
+        "wubu_continual_train.h",
         "wubu_curriculum.h",
         "wubu_elastic_loop.h",
         "wubu_fastgemm.h",
