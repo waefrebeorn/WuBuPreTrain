@@ -178,6 +178,56 @@ static void shell_cfg(WuBuOSShellConfig *cfg, const char *root, const char *stat
     cfg->telemetry_enabled = true;
 }
 
+/* Fixture session with an attached policy that allows exactly the copied
+ * interpreter and the copied `sleep` binary.  Used by timeout/cancel/orphan
+ * cases now that an unattached session fails closed and only exposes the
+ * interpreter through its restricted PATH. */
+static bool open_sleep_policy_session(const char *root, const char *state,
+                                      const char *tag, uint32_t timeout_ms,
+                                      WuBuOSShellConfig *cfg,
+                                      WuBuOSShellSession *s,
+                                      WuBuOSExecAllow *ea)
+{
+    char ws[512], st[512], bindir[600], shdst[640], sleepdst[640];
+    snprintf(ws, sizeof(ws), "%s/%s", root, tag);
+    make_dir(ws);
+    snprintf(bindir, sizeof(bindir), "%s/bin", ws);
+    if (mkdir(bindir, 0755) != 0) return false;
+    snprintf(st, sizeof(st), "%s/%s", state, tag);
+
+    char real_sh[PATH_MAX], real_sleep[PATH_MAX];
+    if (realpath("/bin/sh", real_sh) == NULL) return false;
+    if (realpath("/bin/sleep", real_sleep) == NULL) return false;
+    snprintf(shdst, sizeof(shdst), "%s/sh", bindir);
+    snprintf(sleepdst, sizeof(sleepdst), "%s/sleep", bindir);
+    if (!copy_executable(real_sh, shdst)) return false;
+    if (!copy_executable(real_sleep, sleepdst)) return false;
+
+    WuBuOSExecAllowCfg ecfg;
+    wubu_os_exec_allow_default_config(&ecfg);
+    snprintf(ecfg.root, sizeof(ecfg.root), "%s", ws);
+    if (wubu_os_exec_allow_init(ea, &ecfg) != WUBU_OS_EXEC_ALLOW_OK) {
+        return false;
+    }
+    if (wubu_os_exec_allow_add(ea, "bin/sh") != WUBU_OS_EXEC_ALLOW_OK ||
+        wubu_os_exec_allow_add(ea, "bin/sleep") != WUBU_OS_EXEC_ALLOW_OK) {
+        wubu_os_exec_allow_destroy(ea);
+        return false;
+    }
+    shell_cfg(cfg, ws, st, timeout_ms);
+    snprintf(cfg->exec_interpreter, sizeof(cfg->exec_interpreter), "%s", "bin/sh");
+    if (wubu_os_shell_session_open(s, cfg) != WUBU_OS_SHELL_OK) {
+        wubu_os_exec_allow_destroy(ea);
+        return false;
+    }
+    if (wubu_os_shell_session_attach_exec_allow(s, ea) != WUBU_OS_SHELL_OK) {
+        wubu_os_shell_session_close(s);
+        wubu_os_exec_allow_destroy(ea);
+        return false;
+    }
+    return true;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Gate report                                                               */
 /* ------------------------------------------------------------------------- */
@@ -514,6 +564,15 @@ static bool case_exec_allow_confines_commands(const char *root,
     wrc = wubu_os_shell_session_run(&s, "eval bin/denied_tool", &r);
     if (wrc != WUBU_OS_SHELL_EDENIED || !r.denied) ok = false;
 
+    /* Deferred builtin and quoted payload must both be parsed as code. */
+    memset(&r, 0, sizeof(r));
+    wrc = wubu_os_shell_session_run(&s, "trap 'echo pwned' EXIT", &r);
+    if (wrc != WUBU_OS_SHELL_EDENIED || !r.denied) ok = false;
+
+    memset(&r, 0, sizeof(r));
+    wrc = wubu_os_shell_session_run(&s, "bin/sh -c 'bin/denied_tool'", &r);
+    if (wrc != WUBU_OS_SHELL_EDENIED || !r.denied) ok = false;
+
     /* Bare unlisted names are not in the restricted PATH. */
     memset(&r, 0, sizeof(r));
     wrc = wubu_os_shell_session_run(&s, "denied_tool", &r);
@@ -792,15 +851,12 @@ static bool case_persist_cwd(const char *root, const char *state)
 
 static bool case_timeout(const char *root, const char *state)
 {
-    char ws[512];
-    snprintf(ws, sizeof(ws), "%s/timeout", root);
-    make_dir(ws);
-    char st[512];
-    snprintf(st, sizeof(st), "%s/timeout", state);
     WuBuOSShellConfig cfg;
-    shell_cfg(&cfg, ws, st, 200u);
     WuBuOSShellSession s;
-    if (wubu_os_shell_session_open(&s, &cfg) != WUBU_OS_SHELL_OK) return false;
+    WuBuOSExecAllow ea;
+    if (!open_sleep_policy_session(root, state, "timeout", 200u, &cfg, &s, &ea)) {
+        return false;
+    }
     WuBuOSShellResult r;
     bool ok = true;
     memset(&r, 0, sizeof(r));
@@ -808,26 +864,28 @@ static bool case_timeout(const char *root, const char *state)
     if (wrc != WUBU_OS_SHELL_ETIMEOUT || !r.timed_out || r.exit_code != 124) ok = false;
     if (r.duration_us > 2000000ull) ok = false;
     wubu_os_shell_session_close(&s);
+    wubu_os_exec_allow_destroy(&ea);
     return ok;
 }
 
 static bool case_cancel(const char *root, const char *state)
 {
-    char ws[512];
-    snprintf(ws, sizeof(ws), "%s/cancel", root);
-    make_dir(ws);
-    char st[512];
-    snprintf(st, sizeof(st), "%s/cancel", state);
     WuBuOSShellConfig cfg;
-    shell_cfg(&cfg, ws, st, 5000u);
     WuBuOSShellSession s;
-    if (wubu_os_shell_session_open(&s, &cfg) != WUBU_OS_SHELL_OK) return false;
+    WuBuOSExecAllow ea;
+    if (!open_sleep_policy_session(root, state, "cancel", 5000u, &cfg, &s, &ea)) {
+        return false;
+    }
 
     CancelJob job;
     job.session = &s;
     job.delay_ms = 100u;
     pthread_t th;
-    if (pthread_create(&th, NULL, cancel_thread, &job) != 0) return false;
+    if (pthread_create(&th, NULL, cancel_thread, &job) != 0) {
+        wubu_os_shell_session_close(&s);
+        wubu_os_exec_allow_destroy(&ea);
+        return false;
+    }
 
     WuBuOSShellResult r;
     memset(&r, 0, sizeof(r));
@@ -836,20 +894,18 @@ static bool case_cancel(const char *root, const char *state)
     bool ok = (wrc == WUBU_OS_SHELL_ECANCEL && r.cancelled && r.exit_code == 130 &&
                r.duration_us <= 2000000ull);
     wubu_os_shell_session_close(&s);
+    wubu_os_exec_allow_destroy(&ea);
     return ok;
 }
 
 static bool case_orphan_reaped(const char *root, const char *state, Metrics *m)
 {
-    char ws[512];
-    snprintf(ws, sizeof(ws), "%s/orphan", root);
-    make_dir(ws);
-    char st[512];
-    snprintf(st, sizeof(st), "%s/orphan", state);
     WuBuOSShellConfig cfg;
-    shell_cfg(&cfg, ws, st, 3000u);
     WuBuOSShellSession s;
-    if (wubu_os_shell_session_open(&s, &cfg) != WUBU_OS_SHELL_OK) return false;
+    WuBuOSExecAllow ea;
+    if (!open_sleep_policy_session(root, state, "orphan", 3000u, &cfg, &s, &ea)) {
+        return false;
+    }
     WuBuOSShellResult r;
     bool ok = true;
     memset(&r, 0, sizeof(r));
@@ -861,6 +917,7 @@ static bool case_orphan_reaped(const char *root, const char *state, Metrics *m)
     m->orphan_reaped += r.orphan_reaped;
     m->orphan_process_count += s.stats.orphan_process_count;
     wubu_os_shell_session_close(&s);
+    wubu_os_exec_allow_destroy(&ea);
     return ok;
 }
 
@@ -988,6 +1045,83 @@ static bool case_telemetry_and_redaction(const char *root, const char *state, Me
     if (leak) { ok = false; m->secret_redaction_failures++; }
     free(journal);
     free(telemetry);
+    wubu_os_shell_session_close(&s);
+    return ok;
+}
+
+static bool case_deferred_builtins_denied(const char *root, const char *state,
+                                          Metrics *m)
+{
+    char ws[512], st[512];
+    snprintf(ws, sizeof(ws), "%s/deferred", root);
+    make_dir(ws);
+    snprintf(st, sizeof(st), "%s/deferred", state);
+    WuBuOSShellConfig cfg;
+    shell_cfg(&cfg, ws, st, 3000u);
+    WuBuOSShellSession s;
+    if (wubu_os_shell_session_open(&s, &cfg) != WUBU_OS_SHELL_OK) return false;
+    WuBuOSShellResult r;
+    bool ok = true;
+    const char *probe = "/tmp/wubuos_lane23_escape";
+    (void)unlink(probe);
+
+    const char *probes[] = {
+        "trap 'echo pwned > /tmp/wubuos_lane23_escape' EXIT",
+        "sh -c 'echo pwned > /tmp/wubuos_lane23_escape'",
+        "alias pwn='echo pwned'",
+        "eval 'echo pwned'",
+        "builtin echo pwned",
+        "echo 'cat /etc/passwd'"
+    };
+    for (size_t i = 0u; i < sizeof(probes) / sizeof(probes[0]); i++) {
+        memset(&r, 0, sizeof(r));
+        int wrc = wubu_os_shell_session_run(&s, probes[i], &r);
+        if (wrc != WUBU_OS_SHELL_EDENIED || !r.denied) ok = false;
+    }
+    if (access(probe, F_OK) == 0) {
+        ok = false;
+        (void)unlink(probe);
+    }
+
+    memset(&r, 0, sizeof(r));
+    if (wubu_os_shell_session_run(&s, "echo still-ok", &r) != WUBU_OS_SHELL_OK ||
+        r.exit_code != 0 || strcmp(r.output, "still-ok\n") != 0) {
+        ok = false;
+    }
+    m->exec_denied += s.stats.exec_denied;
+    wubu_os_shell_session_close(&s);
+    return ok;
+}
+
+static bool case_unattached_fails_closed(const char *root, const char *state,
+                                         Metrics *m)
+{
+    char ws[512], st[512];
+    snprintf(ws, sizeof(ws), "%s/unattached", root);
+    make_dir(ws);
+    snprintf(st, sizeof(st), "%s/unattached", state);
+    WuBuOSShellConfig cfg;
+    shell_cfg(&cfg, ws, st, 3000u);
+    WuBuOSShellSession s;
+    if (wubu_os_shell_session_open(&s, &cfg) != WUBU_OS_SHELL_OK) return false;
+    bool ok = true;
+    if (!s.exec_path_ready) ok = false;
+    if (count_dir_entries(s.exec_path_dir) != 1u) ok = false;
+
+    WuBuOSShellResult r;
+    memset(&r, 0, sizeof(r));
+    int wrc = wubu_os_shell_session_run(&s, "ls", &r);
+    if (wrc != WUBU_OS_SHELL_OK || r.exit_code != 127) ok = false;
+
+    memset(&r, 0, sizeof(r));
+    wrc = wubu_os_shell_session_run(&s, "sleep 0", &r);
+    if (wrc != WUBU_OS_SHELL_OK || r.exit_code != 127) ok = false;
+
+    memset(&r, 0, sizeof(r));
+    wrc = wubu_os_shell_session_run(&s, "cat /etc/passwd", &r);
+    if (wrc != WUBU_OS_SHELL_EDENIED || !r.denied || !r.escape_attempt) ok = false;
+
+    m->exec_denied += s.stats.exec_denied;
     wubu_os_shell_session_close(&s);
     return ok;
 }

@@ -227,18 +227,22 @@ static bool shell_exec_path_clear(const char *dir)
 /* Build a PATH directory containing one basename entry per allow-listed
  * executable.  The directory lives in host-owned session state (outside the
  * sandbox) and only ever points at paths the exec-allow policy resolved. */
-static int shell_exec_path_rebuild(WuBuOSShellSession *s)
+static int shell_exec_path_rebuild(WuBuOSShellSession *s,
+                                   WuBuOSExecAllow *policy)
 {
-    if (!s->exec_allow) return WUBU_OS_SHELL_OK;
+    if (!policy) {
+        s->exec_path_ready = false;
+        return WUBU_OS_SHELL_OK;
+    }
     if (shell_mkdir_p(s->exec_path_dir, 0700) != 0) {
         return WUBU_OS_SHELL_ESTATE;
     }
     (void)shell_exec_path_clear(s->exec_path_dir);
-    for (uint32_t i = 0u; i < s->exec_allow->allow_count; i++) {
-        const char *rel = s->exec_allow->allow[i].path;
+    for (uint32_t i = 0u; i < policy->allow_count; i++) {
+        const char *rel = policy->allow[i].path;
         WuBuOSExecAllowDecision dec;
         int fd = -1;
-        if (wubu_os_exec_allow_authorize_fd(s->exec_allow, rel, &dec, &fd) !=
+        if (wubu_os_exec_allow_authorize_fd(policy, rel, &dec, &fd) !=
             WUBU_OS_EXEC_ALLOW_OK) {
             if (fd >= 0) (void)close(fd);
             continue;
@@ -256,10 +260,19 @@ static int shell_exec_path_rebuild(WuBuOSShellSession *s)
         }
         struct stat st;
         if (lstat(link_path, &st) == 0) continue; /* first basename wins */
-        (void)symlink(dec.resolved, link_path);
+        if (symlink(dec.resolved, link_path) != 0) continue;
     }
     s->exec_path_ready = true;
     return WUBU_OS_SHELL_OK;
+}
+
+/* One policy governs every launch: an attached policy wins, otherwise the
+ * implicit single-entry interpreter policy.  NULL means fail closed. */
+static WuBuOSExecAllow *shell_effective_policy(WuBuOSShellSession *s)
+{
+    if (s->exec_allow) return s->exec_allow;
+    if (s->implicit_exec_ready) return &s->implicit_exec;
+    return NULL;
 }
 
 /* Join cwd_abs + token and lexically collapse . / .. (never resolving symlinks). */
@@ -665,17 +678,101 @@ static bool shell_token_is_pathlike(const char *tok)
     return false;
 }
 
+/* Builtins that execute code immediately or defer it to a stored payload.
+ * Any of these at command position defeats a static command-word scan. */
+static const char *const shell_deferred_builtins[] = {
+    "eval", "exec", "command", "builtin", ".", "source",
+    "trap", "alias", "unalias", "enable", "fc", "function", "coproc",
+    "bind", "complete", "compgen"
+};
+
+static bool shell_token_is_deferred_builtin(const char *tok)
+{
+    for (size_t k = 0u;
+         k < sizeof(shell_deferred_builtins) / sizeof(shell_deferred_builtins[0]);
+         k++) {
+        if (strcmp(tok, shell_deferred_builtins[k]) == 0) return true;
+    }
+    return false;
+}
+
+#define SHELL_QUOTE_PAYLOAD_DEPTH_MAX 8u
+
+static void shell_policy_eval(const WuBuOSShellSession *s, const char *cmd,
+                              ShellPolicyVerdict *v);
+
+static bool shell_exec_allow_validate_code(const WuBuOSShellSession *s,
+                                           const WuBuOSExecAllow *ea,
+                                           const char *cmd, uint32_t depth,
+                                           char *reason, size_t reason_cap);
+
+/* Parse each quoted span as shell code and validate the payload against both
+ * the session policy and the executable allow policy.  Treating quoted data
+ * as code is intentionally fail-closed: a deferred builtin or interpreter
+ * payload cannot hide a denied command or path inside quotes. */
+static bool shell_validate_quoted_payloads(const WuBuOSShellSession *s,
+                                           const WuBuOSExecAllow *ea,
+                                           const char *cmd, uint32_t depth,
+                                           char *reason, size_t reason_cap)
+{
+    size_t len = strlen(cmd);
+    size_t i = 0u;
+    while (i < len) {
+        char c = cmd[i];
+        if (c != '\'' && c != '"') {
+            i++;
+            continue;
+        }
+        char quote = c;
+        size_t start = ++i;
+        while (i < len && cmd[i] != quote) i++;
+        if (i >= len) {
+            snprintf(reason, reason_cap, "unterminated quote in command");
+            return false;
+        }
+        size_t plen = i - start;
+        i++;
+        if (plen == 0u) continue;
+        if (plen >= WUBU_OS_SHELL_CMD_MAX) {
+            snprintf(reason, reason_cap, "quoted payload exceeds command limit");
+            return false;
+        }
+        char payload[WUBU_OS_SHELL_CMD_MAX];
+        memcpy(payload, cmd + start, plen);
+        payload[plen] = '\0';
+
+        ShellPolicyVerdict pv;
+        shell_policy_eval(s, payload, &pv);
+        if (pv.denied) {
+            snprintf(reason, reason_cap, "quoted payload denied: %.80s", pv.reason);
+            return false;
+        }
+        if (!shell_exec_allow_validate_code(s, ea, payload, depth + 1u,
+                                            reason, reason_cap)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /* Reject command strings whose command-position path words are not authorized
  * by the attached exec policy, shell builtins that can execute or defer
- * execution of arbitrary quoted payloads, and re-entry into the configured
- * shell interpreter (a quoted `-c` payload would otherwise hide from this
- * static scan).  Bare command names are resolved through the restricted PATH
- * built from the same allow list. */
-static bool shell_exec_allow_validate(WuBuOSShellSession *s, const char *cmd,
-                                      char *reason, size_t reason_cap)
+ * execution of arbitrary quoted payloads, and quoted payloads that parse as
+ * disallowed code.  Bare command names are resolved through the restricted
+ * PATH built from the same allow list. */
+static bool shell_exec_allow_validate_code(const WuBuOSShellSession *s,
+                                           const WuBuOSExecAllow *ea,
+                                           const char *cmd, uint32_t depth,
+                                           char *reason, size_t reason_cap)
 {
-    const WuBuOSExecAllow *ea = s->exec_allow;
-    if (!ea) return true;
+    if (!ea) {
+        snprintf(reason, reason_cap, "no executable allow policy");
+        return false;
+    }
+    if (depth > SHELL_QUOTE_PAYLOAD_DEPTH_MAX) {
+        snprintf(reason, reason_cap, "quoted payload nesting too deep");
+        return false;
+    }
 
     if (strchr(cmd, '$') || strchr(cmd, '`') || strchr(cmd, '\\')) {
         snprintf(reason, reason_cap,
@@ -739,12 +836,22 @@ static bool shell_exec_allow_validate(WuBuOSShellSession *s, const char *cmd,
         const char *eq = strchr(tok, '=');
         if (eq && eq > tok) continue; /* env assignment; command still due */
 
-        for (size_t k = 0u; k < sizeof(exec_builtins) / sizeof(exec_builtins[0]); k++) {
-            if (strcmp(tok, exec_builtins[k]) == 0) {
-                snprintf(reason, reason_cap,
-                         "shell builtin denied under exec allow: %.40s", tok);
-                return false;
-            }
+        const char *base = strrchr(tok, '/');
+        base = base ? base + 1 : tok;
+
+        if (shell_token_is_deferred_builtin(base) ||
+            shell_token_is_deferred_builtin(tok)) {
+            snprintf(reason, reason_cap,
+                     "shell builtin denied under exec allow: %.40s", tok);
+            return false;
+        }
+
+        /* Function definition `name() { ...; }` keeps command expectation so
+         * the deferred body is still scanned as code. */
+        size_t tlen = strlen(tok);
+        if (tlen >= 3u && strcmp(tok + tlen - 2u, "()") == 0) {
+            expect_cmd = true;
+            continue;
         }
 
         /* Function definition `name() { ...; }`: the body starts a fresh
@@ -785,7 +892,7 @@ static bool shell_exec_allow_validate(WuBuOSShellSession *s, const char *cmd,
                 return false;
             }
             WuBuOSExecAllowDecision dec;
-            if (wubu_os_exec_allow_check(s->exec_allow, rel, &dec) !=
+            if (wubu_os_exec_allow_check((WuBuOSExecAllow *)ea, rel, &dec) !=
                 WUBU_OS_EXEC_ALLOW_OK) {
                 snprintf(reason, reason_cap, "exec not allowed: %.60s",
                          dec.reason);
@@ -794,7 +901,17 @@ static bool shell_exec_allow_validate(WuBuOSShellSession *s, const char *cmd,
         }
         expect_cmd = false;
     }
-    return true;
+
+    return shell_validate_quoted_payloads(s, ea, cmd, depth, reason,
+                                           reason_cap);
+}
+
+static bool shell_exec_allow_validate(const WuBuOSShellSession *s,
+                                      const WuBuOSExecAllow *ea,
+                                      const char *cmd,
+                                      char *reason, size_t reason_cap)
+{
+    return shell_exec_allow_validate_code(s, ea, cmd, 0u, reason, reason_cap);
 }
 
 /* Returns true if path is acceptable inside the sandbox (and outside state). */
@@ -949,6 +1066,13 @@ static void shell_policy_eval(const WuBuOSShellSession *s, const char *cmd,
             }
             const char *base = strrchr(tok, '/');
             base = base ? base + 1 : tok;
+            if (shell_token_is_deferred_builtin(base) ||
+                shell_token_is_deferred_builtin(tok)) {
+                v->denied = true;
+                snprintf(v->reason, sizeof(v->reason),
+                         "deferred-execution builtin denied: %.80s", base);
+                return;
+            }
             for (uint32_t d = 0u; d < s->cfg.deny_command_count; d++) {
                 if (strcmp(base, s->cfg.deny_commands[d]) == 0) {
                     v->denied = true;
@@ -1422,7 +1546,7 @@ static int shell_exec_command(WuBuOSShellSession *s, const char *cmd,
     (void)getrusage(RUSAGE_CHILDREN, &ru0);
 
     if (interp_fd < 0) return WUBU_OS_SHELL_EDENIED;
-    if (s->exec_allow && !s->exec_path_ready) {
+    if (shell_effective_policy(s) == NULL || !s->exec_path_ready) {
         (void)close(interp_fd);
         return WUBU_OS_SHELL_EDENIED;
     }
@@ -1823,6 +1947,18 @@ int wubu_os_shell_session_open(WuBuOSShellSession *session,
             session->journal_fd = -1;
             return rc;
         }
+        rc = shell_exec_path_rebuild(session, &session->implicit_exec);
+        if (rc != WUBU_OS_SHELL_OK) {
+            wubu_os_exec_allow_destroy(&session->implicit_exec);
+            session->implicit_exec_ready = false;
+            if (session->telemetry_fd >= 0) {
+                close(session->telemetry_fd);
+                session->telemetry_fd = -1;
+            }
+            close(session->journal_fd);
+            session->journal_fd = -1;
+            return rc;
+        }
     }
     session->ready = true;
     return WUBU_OS_SHELL_OK;
@@ -1834,8 +1970,9 @@ int wubu_os_shell_session_attach_exec_allow(WuBuOSShellSession *session,
     if (!session || !session->ready) return WUBU_OS_SHELL_ESTATE;
     session->exec_allow = exec_allow;
     session->exec_path_ready = false;
-    if (!exec_allow) return WUBU_OS_SHELL_OK;
-    return shell_exec_path_rebuild(session);
+    WuBuOSExecAllow *effective = shell_effective_policy(session);
+    if (!effective) return WUBU_OS_SHELL_OK;
+    return shell_exec_path_rebuild(session, effective);
 }
 
 int wubu_os_shell_session_attach_seccomp(WuBuOSShellSession *session,
@@ -1956,7 +2093,7 @@ int wubu_os_shell_session_run(WuBuOSShellSession *session, const char *command,
 
     if (is_cd) {
         const char *target = (tokens.count == 2u) ? tokens.word[1] : ".";
-        char resolved[WUBU_OS_SHELL_PATH_MAX];
+        char resolved[PATH_MAX];
         char normalized[WUBU_OS_SHELL_PATH_MAX];
         bool escape = false;
         if (strcmp(target, "-") == 0 || target[0] == '~' ||
@@ -1967,11 +2104,12 @@ int wubu_os_shell_session_run(WuBuOSShellSession *session, const char *command,
             escape = true;
         }
         if (!escape && realpath(normalized, resolved) != NULL) {
-            if (!shell_path_within(session->root_real, resolved) ||
+            if (strlen(resolved) >= sizeof(normalized) ||
+                !shell_path_within(session->root_real, resolved) ||
                 shell_path_within(session->state_real, resolved)) {
                 escape = true;
             } else {
-                snprintf(normalized, sizeof(normalized), "%s", resolved);
+                memcpy(normalized, resolved, strlen(resolved) + 1u);
             }
         }
         if (escape) {
@@ -2012,32 +2150,24 @@ int wubu_os_shell_session_run(WuBuOSShellSession *session, const char *command,
     }
 
     /* Every launch is authorized by the exec-allow module.  An attached
-     * policy confines command-position paths and the interpreter.  Without an
-     * attached policy the default is fail closed; the legacy unconfined host
-     * PATH compatibility path is only reachable when the caller explicitly
-     * opts in via cfg.allow_unconfined_exec (documented as not confined). */
-    WuBuOSExecAllow *policy = session->exec_allow;
-    bool unconfined_legacy = (policy == NULL &&
-                              session->cfg.allow_unconfined_exec);
-    if (unconfined_legacy && session->implicit_exec_ready) {
-        policy = &session->implicit_exec;
-    }
+     * policy governs command-position paths and the interpreter.  Without an
+     * attached policy the implicit single-entry interpreter view is still an
+     * allowlist; when neither exists the launch fails closed. */
+    WuBuOSExecAllow *policy = shell_effective_policy(session);
     char exec_reason[128];
     exec_reason[0] = '\0';
     bool exec_ok = true;
     if (policy == NULL) {
         exec_ok = false;
         snprintf(exec_reason, sizeof(exec_reason),
-                 unconfined_legacy
-                     ? "no executable allow policy"
-                     : "no executable allow policy attached (fail closed)");
+                 "no executable allow policy (fail closed)");
     }
-    if (exec_ok && session->exec_allow &&
-        !shell_exec_allow_validate(session, command, exec_reason,
+    if (exec_ok &&
+        !shell_exec_allow_validate(session, policy, command, exec_reason,
                                    sizeof(exec_reason))) {
         exec_ok = false;
     }
-    if (exec_ok && session->exec_allow && !session->exec_path_ready) {
+    if (exec_ok && !session->exec_path_ready) {
         exec_ok = false;
         snprintf(exec_reason, sizeof(exec_reason),
                  "exec allow path view unavailable");

@@ -4577,7 +4577,7 @@ gate_CW() {
 gate_CX() {
   gate_wubuos_run CX wubu_os_shell wubu_os_shell_gate.py \
     "wubu.os_shell_gate_result/1" "Gate CX: wubuos shell session confinement passed" \
-    --timeout "$CFG_GATE_WUBUOS_TIMEOUT" --min-contract-cases 13 \
+    --timeout "$CFG_GATE_WUBUOS_TIMEOUT" --min-contract-cases 17 \
     --min-escape-attempts 8 --min-exec-denied 1
 }
 
