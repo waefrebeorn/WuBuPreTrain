@@ -354,6 +354,26 @@ class SniffFallbackCurriculumTests(unittest.TestCase):
         self.assertFalse(clearance["all_clear"])
         self.assertFalse(any(clearance["by_suite"].values()))
 
+    def test_chance_level_report_stays_uncleared_for_larger_alpha(self):
+        report = {
+            "sycophancy": {"clean": {"correct": 2, "n": 6}, "chance_pct": 29.1667},
+            "procedural": {
+                "runs": [
+                    {"accuracy": {"correct": 13, "n": 24}, "chance_pct": 50.0},
+                    {"accuracy": {"correct": 12, "n": 24}, "chance_pct": 50.0},
+                ],
+                "chance_pct": 50.0,
+            },
+            "meta_linguistic": {
+                "accuracy": {"correct": 16, "n": 40}, "chance_pct": 50.0},
+        }
+        for alpha in (0.99, 1.0, 2.0, float("inf")):
+            clearance = self.sniff.report_chance_clearance(report, alpha=alpha)
+            self.assertFalse(clearance["all_clear"], alpha)
+            self.assertFalse(any(clearance["by_suite"].values()), alpha)
+            self.assertEqual(clearance["alpha"], self.sniff.CHANCE_CLEARANCE_ALPHA)
+            self.assertTrue(clearance["alpha_clamped"])
+
 
 if __name__ == "__main__":
     unittest.main()
