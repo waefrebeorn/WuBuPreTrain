@@ -422,11 +422,12 @@ int wubu_os_kv_store(WuBuOS *os, uint32_t layer, uint64_t salt, uint64_t *out_po
         os->scratch_v[j] = (float)(0.35 * cos(x * 1.1));
     }
     uint64_t pos = 0u;
+    uint64_t crc_before = os->pager_crc_seen;
     int rc = wubu_kvfs_pager_append_token(&os->pager, layer,
                                           os->scratch_k, os->scratch_v, &pos);
     if (rc != 0) {
         os_refresh_kv_stats(os);
-        return (os->stats.kv_crc_errors > 0u) ? WUBU_OS_ECRC : WUBU_OS_EIO;
+        return (os->pager_crc_seen > crc_before) ? WUBU_OS_ECRC : WUBU_OS_EIO;
     }
     os->stats.kv_stores++;
     if (out_pos) *out_pos = pos;
@@ -444,11 +445,12 @@ int wubu_os_kv_fetch(WuBuOS *os, uint32_t layer, uint32_t page_idx,
     if (!os || !os->ready) return WUBU_OS_EINVAL;
     if (layer >= os->cfg.kv_layers) return WUBU_OS_EINVAL;
     uint32_t count = 0u;
+    uint64_t crc_before = os->pager_crc_seen;
     int rc = wubu_kvfs_pager_read_page(&os->pager, layer, page_idx,
                                        os->scratch_page_k, os->scratch_page_v, &count);
     os_refresh_kv_stats(os);
     if (rc != 0) {
-        return (os->stats.kv_crc_errors > 0u) ? WUBU_OS_ECRC : WUBU_OS_EIO;
+        return (os->pager_crc_seen > crc_before) ? WUBU_OS_ECRC : WUBU_OS_EIO;
     }
     os->stats.kv_fetches++;
     uint64_t h = 1469598103934665603ull;
@@ -468,25 +470,69 @@ int wubu_os_kv_fetch(WuBuOS *os, uint32_t layer, uint32_t page_idx,
  * Bounded deterministic scheduler
  * ------------------------------------------------------------------------- */
 
+static uint64_t os_avalanche_mix(uint64_t x)
+{
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdull;
+    x ^= x >> 33;
+    x *= 0xc4ceb9fe1a85ec53ull;
+    x ^= x >> 33;
+    return x;
+}
+
+static uint32_t os_least_loaded_worker(const WuBuOS *os)
+{
+    uint32_t w = os->cfg.workers;
+    uint32_t best = 0u;
+    for (uint32_t i = 1u; i < w; i++) {
+        if (os->worker_counts[i] < os->worker_counts[best]) best = i;
+    }
+    return best;
+}
+
+static uint64_t os_affinity_key(const WuBuOSSyscall *call)
+{
+    uint64_t h = 1469598103934665603ull;
+    h = os_digest_mix(h, (uint64_t)call->op);
+    h = os_digest_mix(h, (uint64_t)call->arg_a);
+    h = os_digest_mix(h, (uint64_t)call->arg_b);
+    h = os_digest_mix(h, call->arg_u64);
+    h = os_digest_mix(h, (uint64_t)call->expr_len);
+    if (call->expr) {
+        for (size_t i = 0u; i < call->expr_len; i++) {
+            h = os_digest_mix(h, (uint64_t)(unsigned char)call->expr[i]);
+        }
+    }
+    return os_avalanche_mix(h);
+}
+
+static uint32_t os_affinity_select(WuBuOS *os, uint32_t preferred,
+                                   uint64_t total_next)
+{
+    uint32_t w = os->cfg.workers;
+    uint64_t mx = 0u;
+    uint64_t mn = UINT64_MAX;
+    for (uint32_t i = 0u; i < w; i++) {
+        uint64_t c = os->worker_counts[i] + (i == preferred ? 1u : 0u);
+        if (c > mx) mx = c;
+        if (c < mn) mn = c;
+    }
+    double skew = (total_next > 0u) ? (double)(mx - mn) / (double)total_next : 0.0;
+    if (skew <= os->cfg.max_fairness_skew) return preferred;
+    return os_least_loaded_worker(os);
+}
+
 static uint32_t os_select_worker(WuBuOS *os, const WuBuOSSyscall *call,
                                  uint64_t seq)
 {
     uint32_t w = os->cfg.workers;
     if (w <= 1u) return 0u;
     switch (os->cfg.policy) {
-    case WUBU_OS_POLICY_LEAST_LOADED: {
-        uint32_t best = 0u;
-        for (uint32_t i = 1u; i < w; i++) {
-            if (os->worker_counts[i] < os->worker_counts[best]) best = i;
-        }
-        return best;
-    }
+    case WUBU_OS_POLICY_LEAST_LOADED:
+        return os_least_loaded_worker(os);
     case WUBU_OS_POLICY_AFFINITY: {
-        uint64_t h = 1469598103934665603ull;
-        h = os_digest_mix(h, (uint64_t)call->op);
-        h = os_digest_mix(h, (uint64_t)call->arg_a);
-        h = os_digest_mix(h, (uint64_t)call->arg_b);
-        return (uint32_t)(h % (uint64_t)w);
+        uint32_t preferred = (uint32_t)(os_affinity_key(call) % (uint64_t)w);
+        return os_affinity_select(os, preferred, seq + 1u);
     }
     case WUBU_OS_POLICY_ROUND_ROBIN:
     default:
