@@ -180,6 +180,7 @@ typedef struct {
     float    ssm_curvature; /* 0 => reuse the layer's Poincare curvature */
     float    muon_curv;     /* Riemannian weight-ball curvature (0 => derived) */
     uint32_t fastpath;      /* 0 = scalar baseline hot path, 1 = fused fastpath dispatch */
+    float    curv_init_frac; /* curvature init as a fraction of the bounded upper limit (0 = legacy 2*floor) */
 } WuBuConfig;
 
 typedef struct {

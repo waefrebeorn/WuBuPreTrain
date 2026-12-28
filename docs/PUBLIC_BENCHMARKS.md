@@ -42,7 +42,9 @@ produced in a scratch directory and renamed into place.
 ### Compute-matched Poincaré vs Euclidean
 
 Both arms have **107,842 exact parameters**; the only difference is the
-geometry (`euclidean_mode` = 0 vs 1).
+geometry (`euclidean_mode` = 0 vs 1). The Poincaré arm runs with the calibrated
+hyperbolic geometry flags `--tangent-beta 4.0 --curv-init-frac 0.55`; the
+Euclidean control is unchanged (those flags have no effect on it).
 
 | Metric | Quick Poincaré | Quick Euclidean | Full Poincaré | Full Euclidean |
 |---|---:|---:|---:|---:|
@@ -50,19 +52,21 @@ geometry (`euclidean_mode` = 0 vs 1).
 | Batch × workers | 8 × 4 | 8 × 4 | 8 × 4 | 8 × 4 |
 | Tokens seen | 61,440 | 61,440 | 204,800 | 204,800 |
 | Train slice / val slice | 200,000 / 50,000 B | 200,000 / 50,000 B | 1,000,000 / 100,000 B | 1,000,000 / 100,000 B |
-| Held-out val BPC | 3.5295 | 3.5120 | 2.9871 | 2.9803 |
-| Held-out val PPL | 11.55 | 11.41 | 7.93 | 7.89 |
-| Training best-val BPC | 3.5112 | 3.4870 | 2.9292 | 2.9401 |
-| `max_bn2` | 0.52299 | 0.00000 | 0.50259 | 0.00000 |
-| Learned curvatures `c_l` | 0.0955, 0.1681 | n/a | 0.0944, 0.1657 | n/a |
-| Train wall time (observed) | 3.03 s | 2.34 s | 4.14 s | 3.90 s |
-| Train throughput (observed) | 20,275 tok/s | 26,299 tok/s | 49,458 tok/s | 52,561 tok/s |
+| Held-out val BPC | 3.4592 | 3.5120 | 2.9639 | 2.9803 |
+| Held-out val PPL | 11.00 | 11.41 | 7.80 | 7.89 |
+| Training best-val BPC | 3.4379 | 3.4870 | 2.9146 | 2.9401 |
+| `max_bn2` | 0.20166 | 0.00000 | 0.20547 | 0.00000 |
+| Learned curvatures `c_l` | 0.5950, 0.9276 | n/a | 0.6070, 0.8593 | n/a |
+| Train wall time (observed) | 2.48 s | 2.06 s | 5.38 s | 4.65 s |
+| Train throughput (observed) | 24,784 tok/s | 29,892 tok/s | 38,069 tok/s | 43,998 tok/s |
 
-**Held-out BPC delta (Euclidean − Poincaré):** `−0.0175` in quick mode and
-`−0.0068` in full mode. At this tiny scale and short schedule the two arms are
-effectively tied (both landed within ~0.02 BPC of each other); the showcase
-does **not** claim a Poincaré win. The geometric arm does hold interior-ball
-closure with distinct learned shell curvatures; Euclidean is the
+**Held-out BPC delta (Euclidean − Poincaré):** `+0.0528` in quick mode and
+`+0.0164` in full mode (positive = Poincaré wins). The previous defaults
+(`tangent_beta = 0.55`, curvature initialised at the `2·c_min_base` floor) lost
+by `−0.0175` / `−0.0068`; see
+[`docs/POINCARE_ABLATION.md`](POINCARE_ABLATION.md) for the diagnosis and the
+full before/after measurements. The geometric arm holds interior-ball closure
+(`max_bn2 ≈ 0.20`) with distinct learned shell curvatures; Euclidean is the
 parameter-matched control.
 
 ### Exact KV footprint + recall
@@ -119,9 +123,14 @@ PY
 ## Honest caveats
 
 - **Small model, short schedule.** `--scale tiny` is 107,842 parameters trained
-  for 120–400 steps on byte slices. The BPC gap between the two arms is small
-  and can flip at lower step counts; treat this as a reproducibility harness,
-  not a scaling law.
+  for 120–400 steps on byte slices. The Poincaré win is ~0.016 BPC at 400 steps
+  and ~0.053 BPC at 120 steps (5/5 seeds at 400 steps, see
+  `docs/POINCARE_ABLATION.md`); treat this as a reproducibility harness, not a
+  scaling law.
+- **Wall-clock cost.** The Poincaré recurrence is slower per token than the
+  matched Euclidean arm (about 1.15–1.5x wall time depending on host load); the
+  comparison is matched on architecture, tokens, steps and seed, not on wall
+  seconds.
 - **CPU only here.** All numbers above were measured with
   `--gpu-backend auto` resolving to `cpu-fallback` on a 4-vCPU host. The
   runner accepts `--device cuda|rocm|auto`, but no GPU backend was validated on

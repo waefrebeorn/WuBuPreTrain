@@ -345,7 +345,15 @@ run_arm() {
   fi
 }
 
-run_arm poincare
+# Calibrated hyperbolic geometry (config-driven, CLI-overridable):
+#   --curv-init-frac 0.55  initialises curvature inside the hyperbolic regime
+#                          (c0 ~ 0.55, c1 ~ 0.89) instead of the near-Euclidean
+#                          default floor (c ~ 0.10)
+#   --tangent-beta 4.0     bounds the tangent lift to sqrt(c)||w|| <= 0.5 so the
+#                          exp map stays in its linear regime (no boundary saturation)
+# The Euclidean arm ignores these geometric parameters (it has no ball geometry).
+POINCARE_GEOM_ARGS="--tangent-beta 4.0 --curv-init-frac 0.55"
+run_arm poincare $POINCARE_GEOM_ARGS
 run_arm euclid --euclid
 
 # ---------------------------------------------------------------------------

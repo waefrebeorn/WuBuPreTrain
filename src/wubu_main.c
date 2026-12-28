@@ -2669,7 +2669,7 @@ static void print_usage(const char *prog)
            "             [--d-model D] [--n-layers L] [--n-heads H] [--ctx-len C] [--ff N]\n"
            "             [--steps N] [--max-seconds S] [--batch B] [--workers W] [--lr LR]\n"
            "             [--loops K] [--loop-alpha A] [--stoch-loops] [--contrastive-loop gamma]\n"
-           "             [--lambda-conf F] [--tangent-beta F] [--c-min-base F] [--c-min-ratio F]\n"
+           "             [--lambda-conf F] [--tangent-beta F] [--c-min-base F] [--c-min-ratio F] [--curv-init-frac F]\n"
 "             [--mtp-steps K] [--mtp-depth K] [--mtp-weight F] [--ngram-buckets N] [--patch-size P] [--patch-entropy-thresh F]\n"
 "             [--patch-mode fixed|entropy] [--patch-max-bytes N] [--patch-ctx-scale F]\n"
 "             [--delta-mem] [--delta-rank R] [--delta-beta-init F]\n"
@@ -4309,6 +4309,8 @@ int main(int argc, char **argv)
     double c_min_base         = 0.05;
     bool   has_c_min_ratio    = false;
     double c_min_ratio        = 1.6180339887498948482;
+    bool   has_curv_init_frac = false;
+    double curv_init_frac     = 0.0;
     bool   has_mtp_steps      = false;
     int    mtp_steps          = 1;
     bool   has_mtp_depth      = false;
@@ -4965,6 +4967,10 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--c-min-ratio") == 0 && i + 1 < argc) {
             c_min_ratio = atof(argv[++i]);
             has_c_min_ratio = true;
+        }
+        else if (strcmp(argv[i], "--curv-init-frac") == 0 && i + 1 < argc) {
+            curv_init_frac = atof(argv[++i]);
+            has_curv_init_frac = true;
         }
         else if (strcmp(argv[i], "--mtp-steps") == 0 && i + 1 < argc) {
             mtp_steps = atoi(argv[++i]);
@@ -6197,6 +6203,7 @@ int main(int argc, char **argv)
         WuBuConfig gpu_cfg = wubu_preset(scale);
         if (has_c_min_base && c_min_base > 0.0) gpu_cfg.c_min_base = (float)c_min_base;
         if (has_c_min_ratio && c_min_ratio > 0.0) gpu_cfg.c_min_ratio = (float)c_min_ratio;
+        if (has_curv_init_frac && curv_init_frac >= 0.0) gpu_cfg.curv_init_frac = (float)curv_init_frac;
         if (euclid_mode) gpu_cfg.euclidean_mode = 1u;
         WuBuModel gpu_model;
         if (wubu_init(&gpu_model, &gpu_cfg, seed) != 0) {
@@ -6425,6 +6432,7 @@ int main(int argc, char **argv)
             if (has_tangent_beta) m.cfg.tangent_beta = (float)tangent_beta;
             if (has_c_min_base) m.cfg.c_min_base = (float)c_min_base;
             if (has_c_min_ratio) m.cfg.c_min_ratio = (float)c_min_ratio;
+            if (has_curv_init_frac) m.cfg.curv_init_frac = (float)curv_init_frac;
             if (has_logit_softcap) m.cfg.logit_softcap = (float)logit_softcap;
             if (has_yarn_scale) m.cfg.rope_yarn_scale = (float)rope_yarn_scale;
             if (has_yarn_orig_ctx) m.cfg.rope_yarn_orig_ctx = rope_yarn_orig_ctx;
@@ -6501,6 +6509,7 @@ int main(int argc, char **argv)
             if (has_tangent_beta) cfg.tangent_beta = (float)tangent_beta;
             if (has_c_min_base) cfg.c_min_base = (float)c_min_base;
             if (has_c_min_ratio) cfg.c_min_ratio = (float)c_min_ratio;
+            if (has_curv_init_frac) cfg.curv_init_frac = (float)curv_init_frac;
             if (has_mtp_steps) cfg.mtp_steps = (uint32_t)mtp_steps;
             if (has_mtp_depth) {
                 if (mtp_depth <= 0) cfg.mtp_steps = 1u;
@@ -7746,6 +7755,7 @@ int main(int argc, char **argv)
         if (has_tangent_beta) m.cfg.tangent_beta = (float)tangent_beta;
         if (has_c_min_base) m.cfg.c_min_base = (float)c_min_base;
         if (has_c_min_ratio) m.cfg.c_min_ratio = (float)c_min_ratio;
+        if (has_curv_init_frac) m.cfg.curv_init_frac = (float)curv_init_frac;
         apply_pretrain_overrides(&m.cfg, &pretrain_ov);
         if (has_fastpath_cli) m.cfg.fastpath = fastpath_cli;
         printf("[WuBu Eval] %s | mode=%s | params=%zu (%uL, d=%u, H=%u, ff=%u, ctx=%u) | step=%llu tokens=%llu\n",
@@ -7903,6 +7913,7 @@ int main(int argc, char **argv)
         if (has_tangent_beta) m.cfg.tangent_beta = (float)tangent_beta;
         if (has_c_min_base) m.cfg.c_min_base = (float)c_min_base;
         if (has_c_min_ratio) m.cfg.c_min_ratio = (float)c_min_ratio;
+        if (has_curv_init_frac) m.cfg.curv_init_frac = (float)curv_init_frac;
         apply_pretrain_overrides(&m.cfg, &pretrain_ov);
         if (has_fastpath_cli) m.cfg.fastpath = fastpath_cli;
         if (fastpath_parity) {

@@ -203,7 +203,8 @@ static bool wubu_config_scalars_finite(const WuBuConfig *cfg)
            isfinite(cfg->attn_tangent_beta) && isfinite(cfg->attn_nest_decay) &&
            isfinite(cfg->z_loss) && isfinite(cfg->rope_base) && isfinite(cfg->ctx_scale) &&
            isfinite(cfg->logit_softcap) && isfinite(cfg->gyro_norm_clip) &&
-           isfinite(cfg->loop_curv_exp) && isfinite(cfg->conf_readout_exp);
+           isfinite(cfg->loop_curv_exp) && isfinite(cfg->conf_readout_exp) &&
+           isfinite(cfg->curv_init_frac);
 }
 
 static bool wubu_model_params_finite(const WuBuModel *m)
@@ -1949,6 +1950,7 @@ WuBuConfig wubu_preset(WuBuScalePreset preset)
     c.tangent_beta = 0.55f;
     c.c_min_base = 0.05f;
     c.c_min_ratio = (float)WUBU_PHI;
+    c.curv_init_frac = 0.0f;
     c.mtp_steps = 1u;
     c.mtp_weight = 0.3f;
     c.patch_size = 1u;
@@ -2525,7 +2527,15 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
             for (size_t h = 0; h < (size_t)cfg->n_heads; h++) lp[m->lo_delta_be + h] = -1.5f;
         }
         double c_init = 2.0 * layer_curvature_floor(&m->cfg, l);
-        double a_target = alpha_layer_target[p];
+        if (cfg->curv_init_frac > 0.0f) {
+            double frac = (double)cfg->curv_init_frac;
+            if (frac > 1.0) frac = 1.0;
+            c_init = frac * pow(effective_c_min_ratio(&m->cfg), (double)l);
+            c_init = wubu_bounded_curvature(&m->cfg, c_init, l);
+        }
+        double a_target = (cfg->curv_init_frac > 0.0f)
+                        ? alpha_from_curvature_layer(&m->cfg, c_init, l)
+                        : alpha_layer_target[p];
         double a_raw = a_target;
         if (cfg->curv_delta_res != 0u) a_raw = a_target - (p > 0 ? alpha_layer_target[p - 1] : 0.0);
         alpha_c[0] = (float)a_raw;
@@ -2545,6 +2555,7 @@ int wubu_init(WuBuModel *m, const WuBuConfig *cfg, uint64_t seed)
             for (size_t h = 0; h < H; h++) {
                 double frac = (H > 1u) ? ((double)h / (double)(H - 1u)) : 0.5;
                 double ch_init = c_init * (0.75 + 0.5 * frac);
+                ch_init = wubu_bounded_curvature(&m->cfg, ch_init, l);
                 double h_target = alpha_from_curvature_layer(&m->cfg, ch_init, l);
                 double h_raw = h_target;
                 if (cfg->curv_delta_res != 0u) h_raw = h_target - prev_head_target[h];
@@ -11264,6 +11275,7 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     err |= bb_append_kv(&payload, "lambda_conf",       WUBU_KV_F32, &m->cfg.lambda_conf,     4u, &n_kv);
     err |= bb_append_kv(&payload, "tangent_beta",      WUBU_KV_F32, &m->cfg.tangent_beta,    4u, &n_kv);
     err |= bb_append_kv(&payload, "c_min_base",        WUBU_KV_F32, &m->cfg.c_min_base,      4u, &n_kv);
+    err |= bb_append_kv(&payload, "curv_init_frac",   WUBU_KV_F32, &m->cfg.curv_init_frac, 4u, &n_kv);
     err |= bb_append_kv(&payload, "c_min_ratio",       WUBU_KV_F32, &m->cfg.c_min_ratio,     4u, &n_kv);
     err |= bb_append_kv(&payload, "attn_window",       WUBU_KV_U32, &m->cfg.attn_window,     4u, &n_kv);
     err |= bb_append_kv(&payload, "attn_c_init",       WUBU_KV_F32, &m->cfg.attn_c_init,     4u, &n_kv);
@@ -11891,6 +11903,7 @@ static int wubu_load_from_buffer(WuBuModel *m, const char *path_label,
                 else if (MATCH_KEY("lambda_conf"))       cfg.lambda_conf       = f;
                 else if (MATCH_KEY("tangent_beta"))      cfg.tangent_beta      = f;
                 else if (MATCH_KEY("c_min_base"))        cfg.c_min_base        = f;
+                else if (MATCH_KEY("curv_init_frac"))    cfg.curv_init_frac    = f;
                 else if (MATCH_KEY("c_min_ratio"))       cfg.c_min_ratio       = f;
             else if (MATCH_KEY("mtp_weight"))           cfg.mtp_weight           = f;
             else if (MATCH_KEY("patch_entropy_thresh")) cfg.patch_entropy_thresh = f;
