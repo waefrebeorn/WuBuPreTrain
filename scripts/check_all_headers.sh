@@ -116,6 +116,7 @@ MANIFEST = {
         "wubu_os_fetched.h",
         "wubu_os_fs_journal.h",
         "wubu_os_mediate.h",
+        "wubu_os_namespace.h",
         "wubu_os_note_prov.h",
         "wubu_os_path_revalidate.h",
         "wubu_os_perm_monitor.h",
