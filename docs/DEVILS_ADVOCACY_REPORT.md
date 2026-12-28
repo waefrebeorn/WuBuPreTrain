@@ -491,9 +491,12 @@ Confirmed weaknesses:
   oracle answer byte, not the on-policy token the student predicts.  It does
   not read the held-out corpus (replacing `--val` leaves kept/skipped at
   `114`/`128`), so this is not an evaluation-answer leak.
-- **Weight-decay drift inside the gain.**  With an unreachable margin
-  (`kept = 0`, `mean_kl = 0`) the 40-step AdamW loop alone gains
-  `+0.002358926` on seed 42; only `+0.005406628` is gate distillation.
+- **Non-distillation drift inside the gain.**  With an unreachable margin
+  (`kept = 0`, `mean_kl = 0`) the 40-step optimizer loop moves seed 42 by
+  `+0.002358926` (weight decay plus the `lambda_conf` ball-confinement
+  regularizer); only `+0.005406628` is gate distillation.  Lane 22 split the
+  report into `drift_gain` and `distill_gain`, and measured the
+  weight-decay-only drift with `lambda_conf = 0` at `-1.525006654e-05`.
 - **Part-tautological tests.**  `test_teacher_gate` only checked the
   standalone predicate and `kept + skipped == oracle_nll_positions` holds by
   construction.  Lane 18 adds fail-closed, val-independence and

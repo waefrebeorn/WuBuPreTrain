@@ -347,6 +347,7 @@ typedef struct {
     double   outcome_weight_min;
     double   outcome_weight_max;
     double   teacher_gate_margin;   /* required oracle-NLL gain to distill a position */
+    bool     drift_control;         /* measure the matched zero-kept control run  */
 
     /* ---- geometry (caller supplied) ---- */
     double   curvature;
@@ -368,6 +369,18 @@ typedef struct {
     double   baseline_bpc;           /* after warmup, before self-teacher       */
     double   student_bpc;            /* after privileged self-teacher           */
     double   bpc_gain;               /* baseline_bpc - student_bpc              */
+    /* Matched zero-kept control: identical warmup and optimizer schedule with
+     * the teacher gate suppressed (kept == 0), so every target row is the
+     * student's own distribution (mean KL 0).  It isolates the non-distillation
+     * drift (AdamW weight decay + the curvature regularizer inside the
+     * distillation gradient) from the gate-distillation contribution:
+     *   drift_gain   = baseline_bpc - control_bpc
+     *   distill_gain = control_bpc  - student_bpc
+     *   bpc_gain     = drift_gain + distill_gain                              */
+    double   control_bpc;            /* zero-kept control student BPC           */
+    double   drift_gain;             /* baseline_bpc - control_bpc              */
+    double   distill_gain;           /* control_bpc - student_bpc               */
+    bool     drift_control_ran;      /* zero-kept control actually measured     */
     double   mean_kl;                /* mean weighted teacher/student KL        */
     double   max_bn2;
     size_t   steps_run;

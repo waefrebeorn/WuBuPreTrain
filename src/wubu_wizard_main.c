@@ -891,6 +891,7 @@ static void self_teacher_print_usage(FILE *out)
         "  --outcome-weight-base F --outcome-weight-scale F\n"
         "  --outcome-weight-min F --outcome-weight-max F --advantage-eps F\n"
         "  --teacher-gate-margin F   required oracle-NLL gain to distill a position\n"
+        "  --drift-control 0|1        measure the matched zero-kept control run\n"
         "  --layers N --d-model N --heads N --d-ff N --vocab N --ctx N\n"
         "  --corpus-bytes N --eval-tokens N --eval-stride N\n"
         "  --lr F --lr-min F --wd F --grad-clip F\n"
@@ -1051,6 +1052,10 @@ static int self_teacher_set_kv(WuBuWizardSelfTeacherConfig *cfg,
     if (strcmp(key, "teacher_gate_margin") == 0) {
         if (parse_double(val, &d) != 0) return -1;
         cfg->teacher_gate_margin = d; return 0;
+    }
+    if (strcmp(key, "drift_control") == 0) {
+        if (parse_u64(val, &u) != 0) return -1;
+        cfg->drift_control = (u != 0u); return 0;
     }
     if (strcmp(key, "curvature") == 0) {
         if (parse_double(val, &d) != 0) return -1;

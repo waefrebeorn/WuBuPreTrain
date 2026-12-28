@@ -2031,6 +2031,7 @@ void wubu_wizard_self_teacher_default_cfg(WuBuWizardSelfTeacherConfig *cfg)
     cfg->outcome_weight_min = 0.0;
     cfg->outcome_weight_max = 2.0;
     cfg->teacher_gate_margin = 0.0;
+    cfg->drift_control = true;
 
     cfg->curvature = 0.5;
     cfg->max_norm_ratio = 0.40;
@@ -2607,11 +2608,44 @@ int wubu_wizard_self_teacher_run(const WuBuWizardSelfTeacherConfig *cfg,
         if (wubu_save(&student, cfg->save_path, false) != 0) rc = -1;
     }
 
+    /* Matched zero-kept control: rerun the exact warmup + optimizer schedule
+     * with the teacher gate suppressed (an unreachable margin keeps no
+     * position, so every target row is the student's own distribution and
+     * mean KL is 0).  Comparing it with the baseline and with the gated run
+     * separates non-distillation drift from gate distillation instead of
+     * folding both into one bpc_gain number. */
+    if (cfg->drift_control && rc == 0) {
+        double control_bpc = NAN;
+        if (report->teacher_gate_positions_kept == 0u) {
+            control_bpc = report->student_bpc;
+        } else {
+            WuBuWizardSelfTeacherConfig ccfg = *cfg;
+            ccfg.drift_control = false;
+            ccfg.teacher_gate_margin = 1.0e9;
+            ccfg.min_bpc_gain = -1.0e300;
+            ccfg.save_path = NULL;
+            WuBuWizardSelfTeacherReport control;
+            memset(&control, 0, sizeof(control));
+            (void)wubu_wizard_self_teacher_run(&ccfg, &control);
+            control_bpc = control.student_bpc;
+        }
+        if (isfinite(control_bpc)) {
+            report->control_bpc = control_bpc;
+            report->drift_gain = report->baseline_bpc - control_bpc;
+            report->distill_gain = control_bpc - report->student_bpc;
+            report->drift_control_ran = true;
+        }
+    }
+
     bool ok = rc == 0 &&
               isfinite(report->initial_bpc) &&
               isfinite(report->baseline_bpc) &&
               isfinite(report->student_bpc) &&
               isfinite(report->bpc_gain) &&
+              (!cfg->drift_control ||
+               (report->drift_control_ran && isfinite(report->control_bpc) &&
+                isfinite(report->drift_gain) &&
+                isfinite(report->distill_gain))) &&
               isfinite(report->mean_kl) &&
               isfinite(report->max_bn2) &&
               isfinite(report->outcome_weight_mean) &&
@@ -2801,6 +2835,7 @@ int wubu_wizard_self_teacher_write_report(
     fprintf(f, "    \"outcome_weight_min\": %.10g,\n", cfg->outcome_weight_min);
     fprintf(f, "    \"outcome_weight_max\": %.10g,\n", cfg->outcome_weight_max);
     fprintf(f, "    \"teacher_gate_margin\": %.10g,\n", cfg->teacher_gate_margin);
+    fprintf(f, "    \"drift_control\": %s,\n", wizd_bool(cfg->drift_control));
     fprintf(f, "    \"min_bpc_gain\": %.10g,\n", cfg->min_bpc_gain);
     fprintf(f, "    \"bn2_max\": %.10g,\n", cfg->bn2_max);
     fprintf(f, "    \"eval_tokens\": %zu,\n", cfg->eval_tokens);
@@ -2811,6 +2846,11 @@ int wubu_wizard_self_teacher_write_report(
     wizd_json_num(f, "baseline_bpc", report->baseline_bpc); fprintf(f, ",\n");
     wizd_json_num(f, "student_bpc", report->student_bpc); fprintf(f, ",\n");
     wizd_json_num(f, "bpc_gain", report->bpc_gain); fprintf(f, ",\n");
+    wizd_json_num(f, "control_bpc", report->control_bpc); fprintf(f, ",\n");
+    wizd_json_num(f, "drift_gain", report->drift_gain); fprintf(f, ",\n");
+    wizd_json_num(f, "distill_gain", report->distill_gain); fprintf(f, ",\n");
+    fprintf(f, "    \"drift_control_ran\": %s,\n",
+            wizd_bool(report->drift_control_ran));
     wizd_json_num(f, "mean_kl", report->mean_kl); fprintf(f, ",\n");
     wizd_json_num(f, "max_bn2", report->max_bn2); fprintf(f, ",\n");
     wizd_json_num(f, "outcome_score_mean", report->outcome_score_mean); fprintf(f, ",\n");
