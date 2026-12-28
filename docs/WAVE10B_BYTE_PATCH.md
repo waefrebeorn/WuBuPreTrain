@@ -154,7 +154,26 @@ steps=... tokens=...`, `ctx=`, `tok/step`) and eval logs. Gate R now:
   `BLT_QUALITY=UNMATCHED` and never lets it claim `BPC_WIN`; the matched rerun
   fails closed (`--require-budget-match`) if parity is violated;
 - keeps `BLT_QUALITY=CONFIRMED_WEAKNESS` for a measured BPC regression
-  (`WUBU_BLT_MAX_BPC_REGRESSION`, default `0.0`).
+  (`WUBU_BLT_MAX_BPC_REGRESSION`, default `0.0`);
+- validates `WUBU_BLT_MAX_BPC_REGRESSION` (and the CLI value) fail-closed:
+  NaN, Inf, and negative values are rejected as `BLT_BUDGET_ERROR` with exit
+  code `4` instead of silently disabling the regression threshold;
+- adds an explicit `--strict-quality` flag for enforcement runs. In default
+  mode (Gate R) the helper still reports `CONFIRMED_WEAKNESS` as a companion
+  verdict and exits `0`, so strict throughput + quality reporting stay
+  compatible. With `--strict-quality` any matched-budget BPC regression
+  (`CONFIRMED_WEAKNESS` or `BPC_REGRESSION_WITHIN_TOLERANCE`) or an
+  unmatched budget exits `5`.
+
+Exit-code contract for `wubu_blt_budget_gate.py compare`:
+
+| Code | Meaning |
+| --- | --- |
+| `0` | pass (default mode reports `CONFIRMED_WEAKNESS` without failing) |
+| `2` | budget `UNMATCHED` with `--require-budget-match` |
+| `3` | throughput failure with `--enforce-throughput` |
+| `4` | input/parse/validation error (includes NaN/Inf/negative thresholds) |
+| `5` | `--strict-quality`: measured BPC regression or `UNMATCHED` budget |
 
 #### Measured before (28829d6, old Gate R BLT section)
 
@@ -210,6 +229,41 @@ strict throughput check, which stays `entropy_bps > raw_bps` with no tolerance.
 Bytes/sec and held-out BPC are different axes: the throughput gain is measured
 with 10 s wall-clock runs while the quality claim requires matched
 steps/tokens/window.
+
+#### Lane 25b host re-measurement (exact)
+
+Independent rerun on this 4-core host after `make -j4 fast`, same Gate R
+fixture and parameters (`--scale tiny --n-layers 4 --batch 4 --workers 2`,
+raw `--ctx-len 256`; entropy `--patch-mode entropy --patch-max-bytes 16
+--patch-entropy-thresh 3.5 --patch-ctx-scale 4`, effective window 256 on both
+sides):
+
+```text
+timed (3 alternating 10 s runs, ctx=256 both, throughput gate):
+  raw     steps=117/125/123 (365)  tokens=119808/128000/125952 (373760)
+          bps=10993.2/11707.3/11967.3 (median 11707.3)
+  entropy steps=161/181/226 (568)  tokens=164864/185344/231424 (581632)
+          bps=15392.5/17776.3/22069.8 (median 17776.3)
+  tokens_ratio=1.5562  raw_bpc=7.3435  entropy_bpc=6.1989  bpc_delta=-1.1446
+  cost_adjusted_ratio=1.7988  quality=UNMATCHED (wall-clock budgets differ)
+
+matched-budget quality rerun (fixed 100 steps, seeds 42/43/44, ctx=256 both):
+  raw     steps=100/100/100  tokens=102400/102400/102400  bpcs=5.3646/5.0087/5.0362
+          tps=7848.2/6616.3/10316.5 (median 7848.2)
+  entropy steps=100/100/100  tokens=102400/102400/102400  bpcs=4.7056/4.8303/4.8281
+          tps=9980.7/11313.7/11701.6 (median 11313.7)
+  totals  steps 300 vs 300, tokens 307200 vs 307200, tokens_ratio=1.0000
+  effective windows 256 vs 256  budget=MATCHED
+  mean raw_bpc=5.1365  entropy_bpc=4.7880  bpc_delta=-0.3485
+  cost_adjusted_ratio=1.5465  quality=BPC_WIN (passes --strict-quality)
+```
+
+Honest verdict on this host: the strict throughput gate passes
+(`entropy_bps=17776.3 > raw_bps=11707.3`) while the wall-clock quality
+verdict is `UNMATCHED` (the entropy run consumed `1.5562x` the bytes in the
+same wall-clock window). At matched budgets (equal window, 100 steps, 3 seeds)
+the entropy path measured `-0.3485` BPC, so `BPC_WIN` is measured, not
+assumed. The same matched comparison also passes `--strict-quality` (exit 0).
 
 The C unit benchmark (`test_byte_patch` Test 39) is also budget-matched: the
 raw control derives its window from the entropy config and both modes run the

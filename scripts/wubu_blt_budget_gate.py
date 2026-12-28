@@ -14,10 +14,20 @@ token budgets differ beyond the configured tolerances the verdict is
 ``UNMATCHED`` and a BPC win can never be claimed.  Every threshold is
 configurable via CLI or environment.
 
-The ``--self-test`` mode proves the three regression invariants:
+The ``--self-test`` mode proves the regression invariants:
   1. the historical mismatched raw window (64 vs 256 bytes) is detected;
   2. a matched raw control (identical window, steps and tokens) passes;
-  3. a lower entropy BPC cannot bypass byte/step parity to claim BPC_WIN.
+  3. a lower entropy BPC cannot bypass byte/step parity to claim BPC_WIN;
+  4. ``--strict-quality`` fails closed on a matched-budget CONFIRMED_WEAKNESS
+     or unmatched budget, and invalid (NaN/Inf/negative) max_bpc_regression
+     values are rejected instead of silently disabling the threshold.
+
+Exit-code contract for ``compare``:
+  0  pass (default mode reports CONFIRMED_WEAKNESS without failing)
+  2  budget UNMATCHED with ``--require-budget-match``
+  3  throughput failure with ``--enforce-throughput``
+  4  input/parse/validation error (including non-finite/negative thresholds)
+  5  ``--strict-quality``: any measured BPC regression or UNMATCHED budget
 """
 
 from __future__ import annotations
@@ -35,6 +45,7 @@ EXIT_OK = 0
 EXIT_UNMATCHED = 2
 EXIT_THROUGHPUT = 3
 EXIT_INPUT = 4
+EXIT_QUALITY = 5
 
 _HEADER_CTX_RE = re.compile(r"Training[^\n]*?ctx=(\d+)\)")
 _HEADER_TOKSTEP_RE = re.compile(r"\((\d+) tok/step\)")
@@ -99,6 +110,20 @@ def _rel_diff(left: float, right: float) -> float:
     return abs(left - right) / scale
 
 
+def _validate_tolerance(name: str, value: float) -> float:
+    if not (math.isfinite(value) and value >= 0.0):
+        raise ValueError(f"invalid {name}={value} (must be finite and >= 0)")
+    return value
+
+
+def _validate_max_bpc_regression(value: float) -> float:
+    if not (math.isfinite(value) and value >= 0.0):
+        raise ValueError(
+            f"invalid max_bpc_regression={value} (must be finite and >= 0)"
+        )
+    return value
+
+
 def budget_pairs(
     raw_stats: list[dict],
     ent_stats: list[dict],
@@ -107,6 +132,9 @@ def budget_pairs(
     step_tolerance: float,
 ) -> tuple[bool, list[dict]]:
     """Compare each raw/entropy run pair; all pairs must match."""
+    _validate_tolerance("ctx_tolerance", ctx_tolerance)
+    _validate_tolerance("token_tolerance", token_tolerance)
+    _validate_tolerance("step_tolerance", step_tolerance)
     if len(raw_stats) != len(ent_stats):
         raise ValueError("raw and entropy run counts differ")
     pairs = []
@@ -141,6 +169,9 @@ def quality_verdict(
     max_bpc_regression: float,
 ) -> str:
     """Budget-aware quality verdict; unmatched can never claim BPC_WIN."""
+    _validate_max_bpc_regression(max_bpc_regression)
+    if not (math.isfinite(raw_bpc) and math.isfinite(ent_bpc)):
+        raise ValueError(f"invalid BPC values raw={raw_bpc} entropy={ent_bpc}")
     if not matched:
         return "UNMATCHED"
     delta = ent_bpc - raw_bpc
@@ -286,6 +317,26 @@ def format_report(report: dict, label: str) -> str:
     )
 
 
+def quality_exit_code(
+    report: dict,
+    require_budget_match: bool,
+    strict_quality: bool,
+) -> tuple[int, str]:
+    """Map a BLT report to the documented compare exit-code contract."""
+    if not report["throughput_ok"]:
+        return EXIT_THROUGHPUT, "throughput"
+    verdict = report["quality"]
+    if verdict == "UNMATCHED":
+        if require_budget_match:
+            return EXIT_UNMATCHED, "budget_mismatch"
+        if strict_quality:
+            return EXIT_QUALITY, "strict_quality_unmatched"
+        return EXIT_OK, ""
+    if strict_quality and verdict not in ("BPC_WIN", "BPC_EQUAL"):
+        return EXIT_QUALITY, "strict_quality_regression"
+    return EXIT_OK, ""
+
+
 def run_compare(args: argparse.Namespace) -> int:
     try:
         raw_stats = [parse_train_log(Path(p).read_text(errors="ignore")) for p in args.raw_train]
@@ -336,10 +387,20 @@ def run_compare(args: argparse.Namespace) -> int:
         Path(args.json_out).write_text(json.dumps(report, indent=2))
     if not report["throughput_ok"]:
         print(f"BLT_THROUGHPUT_FAIL {report['throughput_error']}", file=sys.stderr)
-        return EXIT_THROUGHPUT
-    if verdict == "UNMATCHED" and args.require_budget_match:
-        return EXIT_UNMATCHED
-    return EXIT_OK
+    code, reason = quality_exit_code(
+        report,
+        require_budget_match=args.require_budget_match,
+        strict_quality=args.strict_quality,
+    )
+    if code == EXIT_QUALITY:
+        print(
+            f"BLT_QUALITY_STRICT_FAIL label={args.label} quality={verdict} "
+            f"bpc_delta={report['bpc_delta']:+.4f} "
+            f"(max_bpc_regression={report['max_bpc_regression']:.4f} "
+            f"reason={reason})",
+            file=sys.stderr,
+        )
+    return code
 
 
 def run_parse_ctx(args: argparse.Namespace) -> int:
@@ -369,6 +430,23 @@ def _fixture_eval(bpc: float) -> str:
 def self_test() -> int:
     """Prove mismatched budgets are detected and can never become BPC_WIN."""
     failures: list[str] = []
+    checks = 0
+
+    def expect(condition: bool, message: str) -> None:
+        nonlocal checks
+        checks += 1
+        if not condition:
+            failures.append(message)
+
+    def expect_value_error(fn, message: str) -> None:
+        nonlocal checks
+        checks += 1
+        try:
+            fn()
+        except ValueError:
+            return
+        failures.append(message)
+
     tol_ctx = 0.0
     tol_token = 0.01
     tol_step = 0.0
@@ -377,40 +455,100 @@ def self_test() -> int:
     raw_old = parse_train_log(_fixture_log(64, 1565, 400640, 10.0, 40064.0))
     ent_old = parse_train_log(_fixture_log(256, 713, 730112, 10.0, 73011.2))
     matched_old, _ = budget_pairs([raw_old], [ent_old], tol_ctx, tol_token, tol_step)
-    if matched_old:
-        failures.append("old 64-vs-256 mismatch was not detected")
-    if quality_verdict(4.8397, 6.4179, matched_old, 0.0) != "UNMATCHED":
-        failures.append("mismatched budget did not yield UNMATCHED quality")
+    expect(not matched_old, "old 64-vs-256 mismatch was not detected")
+    expect(
+        quality_verdict(4.8397, 6.4179, matched_old, 0.0) == "UNMATCHED",
+        "mismatched budget did not yield UNMATCHED quality",
+    )
 
     # 2. Matched raw control: same effective window, steps and tokens.
     raw_matched = parse_train_log(_fixture_log(256, 100, 102400, 4.0, 25600.0))
     ent_matched = parse_train_log(_fixture_log(256, 100, 102400, 3.0, 34133.3))
     matched_ok, _ = budget_pairs([raw_matched], [ent_matched], tol_ctx, tol_token, tol_step)
-    if not matched_ok:
-        failures.append("matched raw control did not pass the budget check")
+    expect(matched_ok, "matched raw control did not pass the budget check")
 
     # 3. A quality claim cannot bypass byte/step parity: entropy BPC lower but
     #    raw steps/tokens differ -> still UNMATCHED, never BPC_WIN.
     raw_parity_bad = parse_train_log(_fixture_log(256, 1565, 400640, 10.0, 40064.0))
     ent_parity_bad = parse_train_log(_fixture_log(256, 713, 730112, 10.0, 73011.2))
     matched_bad, _ = budget_pairs([raw_parity_bad], [ent_parity_bad], tol_ctx, tol_token, tol_step)
-    if matched_bad:
-        failures.append("step/token parity mismatch was not detected")
-    if quality_verdict(5.5000, 4.0000, matched_bad, 0.0) != "UNMATCHED":
-        failures.append("lower entropy BPC bypassed byte/step parity")
+    expect(not matched_bad, "step/token parity mismatch was not detected")
+    expect(
+        quality_verdict(5.5000, 4.0000, matched_bad, 0.0) == "UNMATCHED",
+        "lower entropy BPC bypassed byte/step parity",
+    )
 
     # 4. Matched budget with a real BPC win yields BPC_WIN; a regression yields
     #    CONFIRMED_WEAKNESS.
-    if quality_verdict(5.0000, 4.5000, matched_ok, 0.0) != "BPC_WIN":
-        failures.append("matched budget with lower entropy BPC did not yield BPC_WIN")
-    if quality_verdict(4.5000, 5.0000, matched_ok, 0.0) != "CONFIRMED_WEAKNESS":
-        failures.append("matched budget with higher entropy BPC did not yield CONFIRMED_WEAKNESS")
+    expect(
+        quality_verdict(5.0000, 4.5000, matched_ok, 0.0) == "BPC_WIN",
+        "matched budget with lower entropy BPC did not yield BPC_WIN",
+    )
+    expect(
+        quality_verdict(4.5000, 5.0000, matched_ok, 0.0) == "CONFIRMED_WEAKNESS",
+        "matched budget with higher entropy BPC did not yield CONFIRMED_WEAKNESS",
+    )
+
+    # 5. Default mode reports CONFIRMED_WEAKNESS without failing; strict mode
+    #    fails closed (non-zero) on the same matched-budget regression.
+    weak_report = {
+        "throughput_ok": True,
+        "quality": "CONFIRMED_WEAKNESS",
+        "bpc_delta": 0.5,
+        "max_bpc_regression": 0.0,
+    }
+    win_report = {
+        "throughput_ok": True,
+        "quality": "BPC_WIN",
+        "bpc_delta": -0.5,
+        "max_bpc_regression": 0.0,
+    }
+    unmatched_report = {
+        "throughput_ok": True,
+        "quality": "UNMATCHED",
+        "bpc_delta": 0.0,
+        "max_bpc_regression": 0.0,
+    }
+    expect(
+        quality_exit_code(weak_report, False, False)[0] == EXIT_OK,
+        "default mode did not stay compatible with companion-verdict reporting",
+    )
+    expect(
+        quality_exit_code(weak_report, False, True)[0] == EXIT_QUALITY,
+        "strict quality did not fail closed on matched CONFIRMED_WEAKNESS",
+    )
+    expect(
+        quality_exit_code(win_report, False, True)[0] == EXIT_OK,
+        "strict quality rejected a measured matched-budget BPC_WIN",
+    )
+    expect(
+        quality_exit_code(unmatched_report, True, True)[0] == EXIT_UNMATCHED,
+        "require-budget-match did not keep its UNMATCHED exit code",
+    )
+    expect(
+        quality_exit_code(unmatched_report, False, True)[0] == EXIT_QUALITY,
+        "strict quality did not fail closed on an unmatched budget",
+    )
+
+    # 6. Fail-closed threshold validation: NaN/Inf/negative must raise.
+    expect_value_error(
+        lambda: quality_verdict(5.0, 4.0, True, float("nan")),
+        "NaN max_bpc_regression was accepted",
+    )
+    expect_value_error(
+        lambda: quality_verdict(5.0, 4.0, True, float("inf")),
+        "Inf max_bpc_regression was accepted",
+    )
+    expect_value_error(
+        lambda: quality_verdict(5.0, 4.0, True, -0.1),
+        "negative max_bpc_regression was accepted",
+    )
 
     if failures:
         for failure in failures:
             print(f"BLT_BUDGET_SELFTEST_FAIL {failure}", file=sys.stderr)
         return 1
-    print("BLT_BUDGET_SELFTEST pass=4/4")
+    print(f"BLT_BUDGET_SELFTEST pass={checks}/{checks}")
     return 0
 
 
@@ -446,6 +584,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     compare.add_argument("--enforce-throughput", action="store_true")
     compare.add_argument("--require-budget-match", action="store_true")
+    compare.add_argument(
+        "--strict-quality", action="store_true",
+        help="exit non-zero on any measured BPC regression or unmatched budget",
+    )
     compare.add_argument("--json-out", default="")
 
     parse_ctx = sub.add_parser("parse-ctx", help="print the effective byte window from a training log")
@@ -457,8 +599,12 @@ def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv and argv[0] == "--self-test":
         return self_test()
-    parser = build_parser()
-    args = parser.parse_args(argv)
+    try:
+        parser = build_parser()
+        args = parser.parse_args(argv)
+    except ValueError as exc:
+        print(f"BLT_BUDGET_ERROR {exc}", file=sys.stderr)
+        return EXIT_INPUT
     if args.command == "compare":
         return run_compare(args)
     if args.command == "parse-ctx":
