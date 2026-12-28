@@ -34,7 +34,8 @@ WUBU_SCALING_GATE_MAX_LOAD        ?= 0.25
 WUBU_GATE_JSONL_MAX_RECORDS       ?= 256
 WUBU_PERF_RETRIES                 ?= 2
 WUBU_SNIFF_SEED                   ?= 20261226
-WUBU_SNIFF_TRAIN_STEPS            ?= 100
+WUBU_SNIFF_TRAIN_STEPS            ?= 1000
+WUBU_SNIFF_TRAIN_ITEMS            ?= 120
 WUBU_SNIFF_MIN_COLLAPSE_RATIO     ?= 0.50
 WUBU_SNIFF_MAX_DROP_PP            ?= 10.0
 WUBU_SNIFF_MAX_PROCEDURAL_GAP_PP  ?= 25.0
@@ -728,6 +729,7 @@ sniff: wubu_fast
 	@mkdir -p $(WUBU_GATE_DIR)
 	python3 scripts/wubu_sniff_tests.py --bin ./wubu_fast --live-gate --audit-repo \
 	  --seed $(WUBU_SNIFF_SEED) --train-steps $(WUBU_SNIFF_TRAIN_STEPS) \
+	  --train-items $(WUBU_SNIFF_TRAIN_ITEMS) \
 	  --min-sycophancy-collapse-ratio $(WUBU_SNIFF_MIN_COLLAPSE_RATIO) \
 	  --max-sycophancy-drop-pp $(WUBU_SNIFF_MAX_DROP_PP) \
 	  --max-procedural-gap-pp $(WUBU_SNIFF_MAX_PROCEDURAL_GAP_PP) \

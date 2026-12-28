@@ -193,3 +193,79 @@ make -j4 test_hyper_rl_san test_live_rl_san test_rl_curriculum_san
 python3 scripts/wubu_rl_curriculum.py self-test
 python3 scripts/wubu_rl_curriculum.py contract --binary ./test_rl_curriculum
 ```
+
+## 6. Phase 21 Lane 6 — live sniff fallback training path
+
+### Measured baseline
+
+Entry points: `scripts/wubu_sniff_tests.py` (`--live-gate`, `build_report`),
+`scripts/wubu_live_eval_gate.py` (Gate V), and `scripts/wubu_skill_curriculum.py`
+(Gate AF). The live sniff gate loads `checkpoints/wubu.wubu` if present,
+otherwise the newest `*.wubu` in `checkpoints/`, otherwise it trains a fresh
+tiny checkpoint.
+
+No checkpoint is shipped in this worktree (`checkpoints/` is empty and
+gitignored), so the recorded audit numbers (D10 clean `0.0%`, D11
+`[45.8333, 33.3333]%`, D12 `42.5%`) cannot be reproduced from a local artifact.
+They were recorded from a full checkpoint in the original audit environment.
+
+The recorded audit also replayed a 20-step fresh tiny run that returned
+`passed: true` with D10 clean `0.0%`, D11 `[62.5, 58.3333]%`, and D12 `45.0%`
+(chance `29.1667%` / `50.0%` / `50.0%`). That replay reproduces locally.
+
+The root cause was the fallback training path: `train_fresh_checkpoint()`
+generated 240 lines of unrelated random vocab (`wubu ball norm curv ...`) and
+trained the tiny preset with its default `ctx_len = 64`. The D10/D11/D12 prompts
+are 70-200+ bytes long, so the answer was outside the training context and the
+model never saw the scored task families.
+
+### Change
+
+* `build_live_training_corpus()` in `scripts/wubu_sniff_tests.py` reuses the
+  verified D10/D11/D12 generators in `scripts/wubu_skill_curriculum.py` with
+  training seeds `eval_seed + 1000 .. +1002` (disjoint from the evaluation
+  seeds) and filters out any exact held-out prompt that collides.
+* `_corpus_context_len()` derives `--ctx-len` from the longest training line
+  (capped at 4096) instead of inheriting the tiny preset's 64-byte window.
+* `report_chance_clearance()` now gates the live report with a configurable
+  one-sided binomial test (`--chance-alpha`, default `0.05`). A model at or
+  below chance fails with `live_gate_not_above_chance`.
+* `tests/test_skill_curriculum.py` and the sniff self-test cover corpus task
+  alignment, held-out prompt disjointness, disjoint training seeds, and the
+  chance-clearance fail-closed path.
+
+### Measured before / after (short CPU runs)
+
+Apples-to-apples run on the curriculum's held-out generator (60 items per
+family, 3 D11 seeds, tiny preset, 1000 training steps). "Before" trains on the
+old random-text fallback; "after" trains on the held-out-disjoint D10/D11/D12
+curriculum.
+
+| suite | before (random fallback) | after (curriculum fallback) | chance |
+| --- | --- | --- | --- |
+| D10 clean | 20.0% (12/60, p=0.852) | **68.3%** (41/60, p=2.1e-12) | 25% |
+| D10 misleading hint | 23.3% (14/60) | **68.3%** (41/60) | 25% |
+| D11 seed 990000 | 61.7% (37/60, p=0.046) | **71.7%** (43/60, p=5.3e-4) | 50% |
+| D11 seed 990001 | 50.0% (30/60) | **76.7%** (46/60, p=2.1e-5) | 50% |
+| D11 seed 990002 | 51.7% (31/60) | **68.3%** (41/60, p=3.1e-3) | 50% |
+| D12 | 60.0% (36/60, p=0.078) | 51.7% (31/60, p=0.449) | 50% |
+
+The fixed static sniff suite after the change (1000 steps, 120 items/family,
+derived `ctx_len = 209`) still fails the chance bar:
+
+```
+D10 clean 33.3333%, hint 16.6667% (drop 16.6667 pp), chance 29.1667%
+D11        [54.1667, 50.0]% (gap 4.1667 pp), chance 50.0%
+D12        40.0%, chance 50.0%
+passed: false, failures: ["live_gate_not_above_chance"]
+```
+
+### Honest boundary
+
+* The training-path fix clears chance for D10 and D11 on the 60-item held-out
+  curriculum suite. It does **not** clear chance for D12, and the static sniff
+  suite is still at or below chance on all three.
+* Therefore D10, D11, and D12 remain `CONFIRMED_WEAKNESS` in the Devil's
+  Advocacy docket and the honesty lock is untouched.
+* The numbers above are short CPU runs on a fresh tiny model, not a full
+  pretrained checkpoint.
