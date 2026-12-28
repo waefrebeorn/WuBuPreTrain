@@ -2030,6 +2030,7 @@ void wubu_wizard_self_teacher_default_cfg(WuBuWizardSelfTeacherConfig *cfg)
     cfg->outcome_weight_scale = 0.5;
     cfg->outcome_weight_min = 0.0;
     cfg->outcome_weight_max = 2.0;
+    cfg->teacher_gate_margin = 0.0;
 
     cfg->curvature = 0.5;
     cfg->max_norm_ratio = 0.40;
@@ -2170,6 +2171,19 @@ int wubu_wizard_self_teacher_outcome_weight(
     if (w > cfg->outcome_weight_max) w = cfg->outcome_weight_max;
     *out_weight = w;
     return 0;
+}
+
+bool wubu_wizard_self_teacher_gate_position(
+    const WuBuWizardSelfTeacherConfig *cfg,
+    double student_nll, double teacher_nll)
+{
+    if (!cfg) return false;
+    if (!isfinite(student_nll) || !isfinite(teacher_nll)) return false;
+    if (!isfinite(cfg->teacher_gate_margin) ||
+        cfg->teacher_gate_margin < 0.0) {
+        return false;
+    }
+    return teacher_nll + cfg->teacher_gate_margin < student_nll;
 }
 
 static void wizd_mirror_self_teacher_cfg(const WuBuWizardSelfTeacherConfig *src,
@@ -2333,6 +2347,8 @@ int wubu_wizard_self_teacher_run(const WuBuWizardSelfTeacherConfig *cfg,
     double student_oracle_nll_sum = 0.0;
     double teacher_oracle_nll_sum = 0.0;
     size_t oracle_nll_count = 0u;
+    size_t gate_kept = 0u;
+    size_t gate_skipped = 0u;
     bool views_checked = false;
 
     for (size_t s = 0u; s < cfg->distill_steps && rc == 0; s++) {
@@ -2491,30 +2507,32 @@ int wubu_wizard_self_teacher_run(const WuBuWizardSelfTeacherConfig *cfg,
             }
             for (size_t j = 0u; j < L; j++) {
                 float *row = target + j * (size_t)V;
+                const float *srow = student_all + j * (size_t)V;
                 if (j + 1u < prompt_len || j + 1u >= L) {
-                    memcpy(row, student_all + j * (size_t)V,
-                           (size_t)V * sizeof(float));
+                    memcpy(row, srow, (size_t)V * sizeof(float));
                 } else {
                     size_t tj = 1u + feedback_len + j;
-                    memcpy(row, teacher_all + tj * (size_t)V,
-                           (size_t)V * sizeof(float));
-                }
-            }
-            /* Diagnostic: compare the privileged teacher's oracle-byte
-             * negative log-likelihood with the student's own at the distilled
-             * positions.  A teacher that is not better than the student turns
-             * the KL target into an adverse direction. */
-            for (size_t j = prompt_len - 1u; j + 1u < L; j++) {
-                uint8_t oracle_byte = oracle[j + 1u - prompt_len];
-                size_t tj = 1u + feedback_len + j;
-                double sn = wizd_row_nll_nats(student_all + j * (size_t)V, V,
-                                              oracle_byte);
-                double tn = wizd_row_nll_nats(teacher_all + tj * (size_t)V, V,
-                                              oracle_byte);
-                if (isfinite(sn) && isfinite(tn)) {
-                    student_oracle_nll_sum += sn;
-                    teacher_oracle_nll_sum += tn;
-                    oracle_nll_count++;
+                    const float *trow = teacher_all + tj * (size_t)V;
+                    uint8_t oracle_byte = oracle[j + 1u - prompt_len];
+                    double sn = wizd_row_nll_nats(srow, V, oracle_byte);
+                    double tn = wizd_row_nll_nats(trow, V, oracle_byte);
+                    bool finite_nll = isfinite(sn) && isfinite(tn);
+                    if (finite_nll) {
+                        student_oracle_nll_sum += sn;
+                        teacher_oracle_nll_sum += tn;
+                        oracle_nll_count++;
+                    }
+                    /* Teacher-quality gate: an undisciplined KL target that
+                     * pulls toward a privileged distribution which is worse
+                     * than the student's on the oracle byte only adds drift.
+                     * Keep the teacher row only where it demonstrably wins. */
+                    if (wubu_wizard_self_teacher_gate_position(cfg, sn, tn)) {
+                        memcpy(row, trow, (size_t)V * sizeof(float));
+                        gate_kept++;
+                    } else {
+                        memcpy(row, srow, (size_t)V * sizeof(float));
+                        if (finite_nll) gate_skipped++;
+                    }
                 }
             }
             double bn2 = 0.0;
@@ -2568,6 +2586,8 @@ int wubu_wizard_self_teacher_run(const WuBuWizardSelfTeacherConfig *cfg,
     report->teacher_oracle_nll = oracle_nll_count
         ? teacher_oracle_nll_sum / (double)oracle_nll_count : 0.0;
     report->oracle_nll_positions = oracle_nll_count;
+    report->teacher_gate_positions_kept = gate_kept;
+    report->teacher_gate_positions_skipped = gate_skipped;
     report->max_bn2 = worst_bn2;
     report->feedback_isolated = (views_checked && report->feedback_leak_count == 0u);
 
@@ -2604,6 +2624,11 @@ int wubu_wizard_self_teacher_run(const WuBuWizardSelfTeacherConfig *cfg,
               report->trajectories_accepted > 0u &&
               report->trajectories_accepted + report->truncated_rejected +
                   report->reasoning_only_rejected == report->trajectories_total &&
+              report->oracle_nll_positions > 0u &&
+              report->teacher_gate_positions_kept +
+                  report->teacher_gate_positions_skipped ==
+                  report->oracle_nll_positions &&
+              report->teacher_gate_positions_kept > 0u &&
               report->max_bn2 <= cfg->bn2_max &&
               report->bpc_gain >= cfg->min_bpc_gain;
     report->status = ok ? 0 : -1;
@@ -2774,6 +2799,7 @@ int wubu_wizard_self_teacher_write_report(
     fprintf(f, "    \"outcome_weight_scale\": %.10g,\n", cfg->outcome_weight_scale);
     fprintf(f, "    \"outcome_weight_min\": %.10g,\n", cfg->outcome_weight_min);
     fprintf(f, "    \"outcome_weight_max\": %.10g,\n", cfg->outcome_weight_max);
+    fprintf(f, "    \"teacher_gate_margin\": %.10g,\n", cfg->teacher_gate_margin);
     fprintf(f, "    \"min_bpc_gain\": %.10g,\n", cfg->min_bpc_gain);
     fprintf(f, "    \"bn2_max\": %.10g,\n", cfg->bn2_max);
     fprintf(f, "    \"eval_tokens\": %zu,\n", cfg->eval_tokens);
@@ -2796,6 +2822,10 @@ int wubu_wizard_self_teacher_write_report(
     wizd_json_num(f, "student_oracle_nll", report->student_oracle_nll); fprintf(f, ",\n");
     wizd_json_num(f, "teacher_oracle_nll", report->teacher_oracle_nll); fprintf(f, ",\n");
     fprintf(f, "    \"oracle_nll_positions\": %zu,\n", report->oracle_nll_positions);
+    fprintf(f, "    \"teacher_gate_positions_kept\": %zu,\n",
+            report->teacher_gate_positions_kept);
+    fprintf(f, "    \"teacher_gate_positions_skipped\": %zu,\n",
+            report->teacher_gate_positions_skipped);
     fprintf(f, "    \"steps_run\": %zu,\n", report->steps_run);
     fprintf(f, "    \"trajectories_total\": %zu,\n", report->trajectories_total);
     fprintf(f, "    \"trajectories_accepted\": %zu,\n", report->trajectories_accepted);

@@ -102,5 +102,5 @@ measured outcome advantage, and truncated / reasoning-only trajectories are
 rejected and counted. See
 [`docs/WIZARD_PRIVILEGED_SELF_TEACHER.md`](WIZARD_PRIVILEGED_SELF_TEACHER.md)
 for the API, CLI, invariants, and the exact measured before/after held-out BPC
-(short run: `1.133487876 → 1.145275215`, gain `-0.01178733888` — no win
-claimed; `feedback_leak_count = 0`).
+(short run: `1.133487876 → 1.125722322`, gain `+0.00776555372` with the
+teacher-quality gate; `feedback_leak_count = 0`).
