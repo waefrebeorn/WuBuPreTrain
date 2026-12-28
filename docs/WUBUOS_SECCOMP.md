@@ -183,10 +183,10 @@ the boundary into the live `wubuos` shell child path:
   independent of the host's capability/namespace policy rather than relying on
   it.
 - **The shell is not fully confined.** The merge train wires the filter into
-  the `wubuos` shell child path before `fexecve()`, but the Lane 23 quoted
-  `trap '...' EXIT` payload residual (executes at shell exit and writes
-  outside the sandbox) is still open; the fix is on `phase21_l5` and is not in
-  this train.
+  the `wubuos` shell child path before `fexecve()`, and Phase 21 Lane 5 (merged
+  in this train) closes the quoted `trap '...' EXIT` deferred-execution
+  bypass in the shell policy. This seccomp layer does not replace that policy,
+  and an allow-listed interpreter can still perform in-process operations.
 - **Network is default-denied by omission.** The FILE / PROCESS / IO baseline
   does not include socket syscalls. This is deliberate for the syscall boundary,
   but the separate egress allow-list policy is still required for any intended

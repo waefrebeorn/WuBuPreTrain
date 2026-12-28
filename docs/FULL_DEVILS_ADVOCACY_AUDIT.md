@@ -422,9 +422,9 @@ as fail-closed confinement: the default `wubuos --shell-cmd` path is not
 confined by the allowlist.  **Merge-train update:** `wubuos` now accepts
 `--exec-root` / `--exec-allow` / `--exec-interpreter` and `--seccomp*` and
 attaches them to the shell session (Gates `CW`/`CX`/`CY`), so an invoked policy
-is live from the CLI; without those flags the legacy implicit policy still
-applies, and the quoted `trap '...' EXIT` bypass remains open (fix is on
-`phase21_l5`, not in this train).
+is live from the CLI. Phase 21 Lane 5 (merged in this train) closes the quoted
+`trap '...' EXIT` bypass and makes unattached sessions fail closed; the legacy
+implicit policy now requires explicit `--shell-unconfined`.
 
 ### HIGH — General-purpose allowlisted interpreters remain arbitrary execution
 
@@ -470,7 +470,8 @@ accuracy, not by number of new files.
    provenance, and shell confinement at the actual tool/effect boundary.
 4. **Close Lane 23 before merging:** deny `trap`/deferred-execution builtins,
    parse quoted payloads as code, and make the unattached policy fail closed
-   rather than falling back to the full PATH.
+   rather than falling back to the full PATH. *(Resolved by Phase 21 Lane 5,
+   merged in this train.)*
 5. **Build a real GPU path.** Add a Makefile CUDA/HIP target that compiles
    `wubu_gpu_kernels.cu/.hip`, authenticate at least one AetherHub provider,
    and record a measured GPU step with BPC and tok/s. Current CPU fallback is

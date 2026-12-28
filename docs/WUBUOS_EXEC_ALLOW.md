@@ -414,12 +414,13 @@ determinism across two independent views, and real `spawn()` confinement
   `/dev/fd/N`, so the descriptor is inherited by the interpreter (the same
   trade-off documented in `execveat(2)`).
 * The merge train wired `--exec-root` / `--exec-allow` / `--exec-interpreter`
-  and the shell attach call (above).  **Residual:** a quoted `trap '...' EXIT`
-  payload was reproduced running at shell exit and writing outside the
-  sandbox; the fail-closed fix is committed on `phase21_l5` (`2cd86f1`) and is **not**
-  in this train.  Do not claim the shell is fully confined.  A seccomp/LSM/
-  Landlock boundary is still required against an allow-listed interpreter that
-  itself calls `execve`.
+  and the shell attach call (above).  **Resolved by Phase 21 Lane 5 (merged in
+  this train):** the quoted `trap '...' EXIT` payload bypass is denied under an
+  attached policy and unattached sessions now fail closed rather than falling
+  back to the host `PATH` (the legacy path requires explicit
+  `--shell-unconfined`).  Do not claim the shell is fully confined: an
+  allow-listed interpreter can still `execve` internally, so a seccomp/LSM/
+  Landlock boundary is still required for a hard boundary.
 * A shell interpreter authorized by the policy is still an interpreter: an
   allow-listed shell or allow-listed tool can itself issue `execve(2)` to
   launch programs that are not on the allow list.  Lane 23/5 narrow the shell
