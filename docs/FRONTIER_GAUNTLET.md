@@ -33,12 +33,18 @@ predictions JSONL (`--swebench-predictions`); the runner never fabricates
 patches.
 
 Every scored metric carries exact Wilson 95% lower/upper bounds and a
-fail-closed planted-failure check. A candidate passes only when its Wilson
-lower bound is strictly above both the random and constant-answer controls;
-matching or overlapping either baseline is rejected. Missing exact `correct/n`
-counts from an executed upstream artifact fail validation rather than producing
-an approximate interval. A deterministic JSONL scorecard is written beside the
-report (override with `--scorecard-jsonl`).
+fail-closed planted-failure check. The validator recomputes the interval from
+its own `correct/n` counts and rejects bounds that do not match, so a
+fabricated interval cannot be certified. A candidate passes only when its
+Wilson lower bound is strictly above both the random and constant-answer
+controls; matching or overlapping either baseline is rejected (for `lm_eval`
+rows the constant-answer control is the one-sided 95% Wilson upper limit of the
+balanced-key expectation `n / choices` when the answer key is not exposed).
+A scored metric must declare `statistical: true` and carry a boolean
+planted-failure verdict; only the local `wubuos` smoke gate is exempt. Missing
+exact `correct/n` counts from an executed upstream artifact fail validation
+rather than producing an approximate interval. A deterministic JSONL scorecard
+is written beside the report (override with `--scorecard-jsonl`).
 
 ## 2. Published targets and honest nulls
 

@@ -79,6 +79,8 @@ SUITES = ("lm_eval", "evalplus", "ruler", "livecodebench", "swebench", "wubuos")
 
 WILSON_Z95 = 1.959963984540054
 PLANTED_ALPHA = 0.05
+CI_COMPARE_TOLERANCE_PCT = 0.01
+NON_STATISTICAL_METRIC_SOURCES = ("wubuos_smoke",)
 
 REQUIRED_TARGET_MODELS = (
     "Qwen2.5-0.5B",
@@ -299,6 +301,23 @@ def wilson_ci95(correct: int, n: int, z: float = WILSON_Z95) -> dict:
         "upper_pct": round(100.0 * min(1.0, centre + spread), 4),
         "half_width_pp": round(100.0 * spread, 4),
     }
+
+
+def constant_answer_baseline_pct(random_baseline_pct: float, n: int) -> float:
+    """Conservative constant-answer control for an upstream lm_eval row.
+
+    A policy that always emits the same option letter scores the answer-key
+    majority-class rate.  Upstream ``lm_eval`` result files do not expose the
+    answer key, so the control is the one-sided 95% Wilson upper limit of the
+    balanced-key expectation ``n / choices`` at the observed sample size.  It is
+    never below the random control and tightens as ``n`` grows.
+    """
+    random_pct = float(random_baseline_pct)
+    if random_pct <= 0.0 or n <= 0:
+        return round(max(0.0, random_pct), 4)
+    expected = float(n) / (100.0 / random_pct)
+    upper = wilson_ci95(int(math.ceil(expected)), int(n))["upper_pct"]
+    return round(max(random_pct, upper), 4)
 
 
 def metric_record(value: float, correct: int, n: int, random_baseline_pct: float,
@@ -1137,9 +1156,14 @@ def parse_lm_eval_records(document, tasks) -> dict:
         exact = round(100.0 * correct / total, 4)
         if abs(exact - percent) > 1e-4:
             percent = exact
+        random_baseline = float(baselines.get(task, 0.0))
+        explicit_constant = block.get("constant_baseline_pct")
+        if _is_finite(explicit_constant):
+            constant_baseline = float(explicit_constant)
+        else:
+            constant_baseline = constant_answer_baseline_pct(random_baseline, total)
         records[target] = metric_record(
-            percent, correct, total, baselines.get(task, 0.0),
-            baselines.get(task, 0.0), "lm_eval"
+            percent, correct, total, random_baseline, constant_baseline, "lm_eval"
         )
     return records
 
@@ -1642,6 +1666,42 @@ def build_manifest(cfg: dict, sealed: dict, sealed_verification: dict, targets_p
     return manifest
 
 
+def validate_wilson_detail(suite: str, metric: str, detail: dict) -> list[str]:
+    """Recompute the Wilson interval from its own correct/n counts.
+
+    The validator never trusts a recorded interval: a fabricated ``[0, 99]``
+    bound around ``1/8`` is rejected even when it is ordered around the score.
+    """
+    interval = detail.get("ci95")
+    if not isinstance(interval, dict):
+        return []
+    correct = interval.get("correct")
+    n = interval.get("n")
+    if (isinstance(correct, bool) or isinstance(n, bool)
+            or not isinstance(correct, int) or not isinstance(n, int)
+            or n <= 0 or correct < 0 or correct > n):
+        return ["suite %s metric %s Wilson interval lacks valid correct/n counts"
+                % (suite, metric)]
+    expected = wilson_ci95(correct, n)
+    problems = []
+    for field in ("lower_pct", "upper_pct", "score_pct"):
+        recorded = interval.get(field)
+        if (not _is_finite(recorded)
+                or abs(float(recorded) - expected[field]) > CI_COMPARE_TOLERANCE_PCT):
+            problems.append(
+                "suite %s metric %s Wilson %s %r does not match correct/n %d/%d (exact %r)"
+                % (suite, metric, field, recorded, correct, n, expected[field])
+            )
+    value = detail.get("value")
+    if (_is_finite(value)
+            and abs(float(value) - expected["score_pct"]) > CI_COMPARE_TOLERANCE_PCT):
+        problems.append(
+            "suite %s metric %s value %r is not the exact correct/n score %r"
+            % (suite, metric, value, expected["score_pct"])
+        )
+    return problems
+
+
 def validate_report(document: dict, cfg: dict,
                     check_validation_block: bool = True) -> list[str]:
     problems = []
@@ -1709,44 +1769,64 @@ def validate_report(document: dict, cfg: dict,
                 if not _is_finite(detail.get("value")) or abs(
                         float(detail["value"]) - float(measured)) > 1e-4:
                     problems.append("suite %s metric %s detail/value mismatch" % (suite, metric))
-                if detail.get("statistical") is True:
-                    interval = detail.get("ci95")
-                    if isinstance(interval, dict):
-                        lower = interval.get("lower_pct")
-                        upper = interval.get("upper_pct")
-                        if not (_is_finite(lower) and _is_finite(upper)
-                                and 0.0 <= float(lower) <= float(measured) <= float(upper) <= 100.0):
-                            problems.append(
-                                "suite %s metric %s has invalid Wilson bounds" % (suite, metric)
-                            )
-                        if interval.get("method") != "wilson_score":
-                            problems.append(
-                                "suite %s metric %s uses non-Wilson interval" % (suite, metric)
-                            )
-                    elif status == "passed":
+                if detail.get("statistical") is not True:
+                    if detail.get("source") not in NON_STATISTICAL_METRIC_SOURCES:
                         problems.append(
-                            "suite %s metric %s lacks exact Wilson bounds" % (suite, metric)
+                            "suite %s metric %s declares statistical=false but its source "
+                            "%r is a scored statistical metric" % (suite, metric, detail.get("source"))
                         )
-                    planted = detail.get("planted_failure")
-                    if not isinstance(planted, dict):
+                    continue
+                interval = detail.get("ci95")
+                if isinstance(interval, dict):
+                    lower = interval.get("lower_pct")
+                    upper = interval.get("upper_pct")
+                    if not (_is_finite(lower) and _is_finite(upper)
+                            and 0.0 <= float(lower) <= float(measured) <= float(upper) <= 100.0):
                         problems.append(
-                            "suite %s metric %s lacks planted-failure control" % (suite, metric)
+                            "suite %s metric %s has invalid Wilson bounds" % (suite, metric)
                         )
-                    elif isinstance(planted.get("gate_passed"), bool) and _is_finite(
-                            planted.get("candidate_ci95_lower_pct")):
-                        controls = [
-                            planted.get("random_baseline_pct"),
-                            planted.get("constant_baseline_pct"),
-                        ]
-                        if all(_is_finite(value) for value in controls):
-                            expected = float(planted["candidate_ci95_lower_pct"]) > max(
-                                float(controls[0]), float(controls[1])
+                    if interval.get("method") != "wilson_score":
+                        problems.append(
+                            "suite %s metric %s uses non-Wilson interval" % (suite, metric)
+                        )
+                    problems.extend(validate_wilson_detail(suite, metric, detail))
+                elif status == "passed":
+                    problems.append(
+                        "suite %s metric %s lacks exact Wilson bounds" % (suite, metric)
+                    )
+                planted = detail.get("planted_failure")
+                if not isinstance(planted, dict):
+                    problems.append(
+                        "suite %s metric %s lacks planted-failure control" % (suite, metric)
+                    )
+                elif not isinstance(planted.get("gate_passed"), bool):
+                    problems.append(
+                        "suite %s metric %s planted-failure gate verdict is missing" % (suite, metric)
+                    )
+                elif _is_finite(planted.get("candidate_ci95_lower_pct")):
+                    controls = [
+                        planted.get("random_baseline_pct"),
+                        planted.get("constant_baseline_pct"),
+                    ]
+                    if not all(_is_finite(value) for value in controls):
+                        problems.append(
+                            "suite %s metric %s planted-failure controls are missing" % (suite, metric)
+                        )
+                    elif interval is not None and _is_finite(interval.get("lower_pct")):
+                        if abs(float(planted["candidate_ci95_lower_pct"])
+                               - float(interval["lower_pct"])) > CI_COMPARE_TOLERANCE_PCT:
+                            problems.append(
+                                "suite %s metric %s planted-failure lower bound disagrees "
+                                "with the Wilson interval" % (suite, metric)
                             )
-                            if bool(planted["gate_passed"]) != expected:
-                                problems.append(
-                                    "suite %s metric %s planted-failure verdict disagrees with controls"
-                                    % (suite, metric)
-                                )
+                    expected = float(planted["candidate_ci95_lower_pct"]) > max(
+                        float(controls[0]), float(controls[1])
+                    )
+                    if bool(planted["gate_passed"]) != expected:
+                        problems.append(
+                            "suite %s metric %s planted-failure verdict disagrees with controls"
+                            % (suite, metric)
+                        )
     if document.get("executed") is True:
         for suite in cfg["suites"]:
             block = suites.get(suite) if isinstance(suites, dict) else None

@@ -284,6 +284,11 @@ class QwenRedTeamScorecard(unittest.TestCase):
 
     def test_qwen_validator_rejects_score_outside_wilson_interval(self):
         row = _qwen_multipl_e_row()
+        micro = QWEN.wilson_ci95_bounds(row["correct"], row["n"])
+        row["ci95_lower_pct"] = micro["lower"]
+        row["ci95_upper_pct"] = micro["upper"]
+        row["ci95_half_width"] = micro["half_width"]
+        row["ci95_method"] = micro["method"]
         try:
             QWEN.validate_benchmark_row("multipl_e", row, QWEN.QwenEvalConfig())
         except QWEN.AuditError:

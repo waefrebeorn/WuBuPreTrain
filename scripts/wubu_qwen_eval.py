@@ -45,6 +45,7 @@ import random
 import re
 import shlex
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -282,15 +283,15 @@ def normalize_text(text):
     return re.sub(r"\s+", " ", str(text).lower()).strip()
 
 
-def wilson_ci95_bounds(correct, n):
+def wilson_ci95_bounds(correct, n, z=Z95):
     """Exact Wilson 95% interval in percentage points for a binomial count."""
     if n <= 0:
         return {"lower": 0.0, "upper": 0.0, "half_width": 0.0,
                 "method": "wilson_score"}
     p = max(0.0, min(1.0, float(correct) / float(n)))
-    denom = 1.0 + (Z95 * Z95) / n
-    centre = (p + (Z95 * Z95) / (2.0 * n)) / denom
-    spread = (Z95 * math.sqrt((p * (1.0 - p) + (Z95 * Z95) / (4.0 * n)) / n)) / denom
+    denom = 1.0 + (z * z) / n
+    centre = (p + (z * z) / (2.0 * n)) / denom
+    spread = (z * math.sqrt((p * (1.0 - p) + (z * z) / (4.0 * n)) / n)) / denom
     lower = 100.0 * max(0.0, centre - spread)
     upper = 100.0 * min(1.0, centre + spread)
     return {
@@ -306,24 +307,63 @@ def wilson_ci95(correct, n):
     return wilson_ci95_bounds(correct, n)["half_width"]
 
 
+def macro_wilson_bounds(language_counts, alpha=0.05):
+    """Simultaneous Wilson bounds for a macro average over language counts.
+
+    ``language_counts`` is a sequence of ``(correct, n)`` pairs, one per
+    language. Each language rate gets a Bonferroni-corrected Wilson interval
+    (``z`` at ``1 - alpha / (2 * languages)``); the macro average then lies
+    inside ``[mean(lower_l), mean(upper_l)]`` with probability at least
+    ``1 - alpha``. The reported macro score is the mean of the per-language
+    point rates, so it is always the centre of this aggregate interval.
+    """
+    counts = [(int(correct), int(n)) for correct, n in language_counts]
+    languages = len(counts)
+    if languages == 0:
+        return {"lower": 0.0, "upper": 0.0, "half_width": 0.0,
+                "method": "wilson_score_macro", "languages": 0}
+    z = statistics.NormalDist().inv_cdf(1.0 - float(alpha) / (2.0 * languages))
+    lower = 0.0
+    upper = 0.0
+    for correct, n in counts:
+        bounds = wilson_ci95_bounds(correct, n, z=z)
+        lower += bounds["lower"]
+        upper += bounds["upper"]
+    lower /= languages
+    upper /= languages
+    return {
+        "lower": lower,
+        "upper": upper,
+        "half_width": (upper - lower) / 2.0,
+        "method": "wilson_score_macro",
+        "languages": languages,
+    }
+
+
 def planted_failure_check(correct, n, random_baseline_pct, constant_baseline_pct,
-                          alpha=0.05):
+                          alpha=0.05, bounds=None, score_pct=None):
     """Fail closed when a candidate is statistically indistinguishable from a
     random or constant-answer baseline.
 
     A candidate passes only when the lower edge of its Wilson interval is
     strictly above both baseline percentages. Equality or overlap is rejected,
     which prevents a planted random/constant policy from passing by accident.
+    Aggregated metrics (``multipl_e`` macro average) pass their own bounds so
+    the verdict is computed against the interval that matches the reported
+    score instead of a mismatched micro denominator.
     """
-    bounds = wilson_ci95_bounds(correct, n)
+    if bounds is None:
+        bounds = wilson_ci95_bounds(correct, n)
     random_pct = float(random_baseline_pct)
     constant_pct = float(constant_baseline_pct)
     ceiling = max(random_pct, constant_pct)
+    if score_pct is None:
+        score_pct = 100.0 * float(correct) / max(1, int(n))
     return {
         "schema": "wubu.planted_failure/1",
         "candidate_correct": int(correct),
         "candidate_n": int(n),
-        "candidate_score_pct": round(100.0 * float(correct) / max(1, int(n)), 4),
+        "candidate_score_pct": round(float(score_pct), 4),
         "candidate_ci95_lower_pct": round(bounds["lower"], 4),
         "candidate_ci95_upper_pct": round(bounds["upper"], 4),
         "random_baseline_pct": round(random_pct, 4),
@@ -746,7 +786,26 @@ def validate_benchmark_row(task, row, config, path=None):
                 raise AuditError("WUBU_E_METRIC_NONFINITE", path + ".correct",
                                  "correct must be an integer in [0, n], got %r"
                                  % (correct,))
-            expected_bounds = wilson_ci95_bounds(correct, n)
+            language_counts = row.get("language_counts")
+            if isinstance(language_counts, dict) and language_counts:
+                counts = []
+                for language in sorted(language_counts):
+                    stats = language_counts[language]
+                    if not isinstance(stats, dict):
+                        raise AuditError("WUBU_E_SCHEMA_MISSING_KEY",
+                                         "%s.language_counts.%s" % (path, language),
+                                         "language count must be an object")
+                    lang_correct = stats.get("correct")
+                    lang_n = stats.get("n")
+                    if (not _is_int(lang_correct) or not _is_int(lang_n)
+                            or lang_n <= 0 or not 0 <= lang_correct <= lang_n):
+                        raise AuditError("WUBU_E_METRIC_NONFINITE",
+                                         "%s.language_counts.%s" % (path, language),
+                                         "language count must satisfy 0 <= correct <= n")
+                    counts.append((lang_correct, lang_n))
+                expected_bounds = macro_wilson_bounds(counts)
+            else:
+                expected_bounds = wilson_ci95_bounds(correct, n)
             tolerance = max(config.qwen_eval_oracle_tolerance, 1e-4)
             for field, key in (("ci95_lower_pct", "lower"),
                                ("ci95_upper_pct", "upper")):
@@ -755,6 +814,13 @@ def validate_benchmark_row(task, row, config, path=None):
                                      path + "." + field,
                                      "recorded %r != exact Wilson %r"
                                      % (row[field], expected_bounds[key]))
+            if not (float(row["ci95_lower_pct"]) - tolerance <= float(score)
+                    <= float(row["ci95_upper_pct"]) + tolerance):
+                raise AuditError("WUBU_E_HASH_MISMATCH", path + ".accuracy",
+                                 "reported score %r lies outside its own "
+                                 "Wilson interval [%r, %r]"
+                                 % (score, row["ci95_lower_pct"],
+                                    row["ci95_upper_pct"]))
             planted = row.get("planted_failure")
             if not isinstance(planted, dict):
                 raise AuditError("WUBU_E_SCHEMA_MISSING_KEY",
@@ -771,7 +837,8 @@ def validate_benchmark_row(task, row, config, path=None):
                                  path + ".planted_failure",
                                  "planted baselines must be finite")
             expected_planted = planted_failure_check(
-                correct, n, random_pct, constant_pct, planted.get("alpha", 0.05)
+                correct, n, random_pct, constant_pct, planted.get("alpha", 0.05),
+                bounds=expected_bounds, score_pct=score,
             )
             if planted["gate_passed"] != expected_planted["gate_passed"]:
                 raise AuditError("WUBU_E_HASH_MISMATCH",
@@ -1028,7 +1095,32 @@ def oracle_check_report(report, config):
                                      "oracle gap drift %.6g > %.6g"
                                      % (error, tolerance))
         ci = row.get("ci95_half_width")
-        if _finite_number(ci) and _is_int(row.get("n")) and _is_int(row.get("correct")):
+        language_counts = row.get("language_counts")
+        macro_counts = []
+        if isinstance(language_counts, dict) and language_counts:
+            for language in sorted(language_counts):
+                stats = language_counts[language]
+                if (isinstance(stats, dict) and _is_int(stats.get("correct"))
+                        and _is_int(stats.get("n"))):
+                    macro_counts.append((stats["correct"], stats["n"]))
+        if isinstance(language_counts, dict) and language_counts:
+            if len(macro_counts) != len(language_counts):
+                raise AuditError("WUBU_E_HASH_MISMATCH",
+                                 "benchmarks.%s.language_counts" % task,
+                                 "oracle rejected malformed language counts")
+            expected_macro = macro_wilson_bounds(macro_counts)
+            for field, key in (("ci95_half_width", "half_width"),
+                               ("ci95_lower_pct", "lower"),
+                               ("ci95_upper_pct", "upper")):
+                if field in row and _finite_number(row[field]):
+                    error = _relative_error(row[field], expected_macro[key])
+                    max_relative_error = max(max_relative_error, error)
+                    numeric_checks += 1
+                    if error > max(tolerance, 1e-6):
+                        raise AuditError("WUBU_E_HASH_MISMATCH",
+                                         "benchmarks.%s.%s" % (task, field),
+                                         "oracle macro Wilson drift %.6g" % error)
+        elif _finite_number(ci) and _is_int(row.get("n")) and _is_int(row.get("correct")):
             oracle_ci = 100.0 * wilson_ci95_oracle(row["correct"], row["n"])
             error = _relative_error(ci, oracle_ci)
             max_relative_error = max(max_relative_error, error)
@@ -1103,7 +1195,17 @@ def oracle_check_report(report, config):
 # Compact machine-readable rows with stable digest
 # ---------------------------------------------------------------------------
 
-def compact_record(task, row):
+def report_checkpoint_digest(report):
+    """Checkpoint SHA-256 recorded in the report's model block."""
+    model = report.get("model") if isinstance(report.get("model"), dict) else {}
+    for key in ("checkpoint_sha256_before", "checkpoint_sha256"):
+        value = model.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return ""
+
+
+def compact_record(task, row, checkpoint_sha256=""):
     source = canonical_source(row.get("source"))
     if source is None:
         raise AuditError("WUBU_E_SOURCE_UNLABELED",
@@ -1131,6 +1233,7 @@ def compact_record(task, row):
         "planted_gate_passed": bool(
             (row.get("planted_failure") or {}).get("gate_passed", False)
         ),
+        "checkpoint_sha256": checkpoint_sha256 or None,
         "source": source,
         "json_path": "benchmarks." + str(task),
     }
@@ -1147,8 +1250,9 @@ def serialize_compact_rows(records):
 def render_compact_records(report, artifact_path, artifact_sha):
     records = []
     artifact_abs = os.path.abspath(str(artifact_path))
+    checkpoint_sha = report_checkpoint_digest(report)
     for task in sorted(report.get("benchmarks", {})):
-        record = compact_record(task, report["benchmarks"][task])
+        record = compact_record(task, report["benchmarks"][task], checkpoint_sha)
         record["artifact"] = artifact_abs
         record["artifact_sha256"] = artifact_sha
         records.append(record)
@@ -1161,17 +1265,19 @@ def render_compact_records(report, artifact_path, artifact_sha):
 # ---------------------------------------------------------------------------
 
 def _row_render_job(job):
-    task, row, config_dict, repeats = job
+    task, row, config_dict, repeats, checkpoint_sha256 = job
     config = QwenEvalConfig(**config_dict)
     for _ in range(max(1, int(repeats))):
         validate_benchmark_row(task, row, config)
-    return task, compact_record(task, row)
+    return task, compact_record(task, row, checkpoint_sha256)
 
 
 def render_records_parallel(report, config, workers=None, repeats=1):
     workers = config.qwen_eval_workers if workers is None else int(workers)
     tasks = sorted(report.get("benchmarks", {}))
-    jobs = [(task, report["benchmarks"][task], config.as_dict(), int(repeats))
+    checkpoint_sha = report_checkpoint_digest(report)
+    jobs = [(task, report["benchmarks"][task], config.as_dict(), int(repeats),
+             checkpoint_sha)
             for task in tasks]
     if workers <= 1 or len(jobs) <= 1:
         results = [_row_render_job(job) for job in jobs]
@@ -1186,13 +1292,15 @@ def render_records_parallel(report, config, workers=None, repeats=1):
     return [record for _task, record in results]
 
 
-def render_cache_key(artifact_bytes, config):
+def render_cache_key(artifact_bytes, config, checkpoint_sha256=""):
     digest = hashlib.sha256()
     digest.update(artifact_bytes)
     digest.update(b"|")
     digest.update(config.fingerprint().encode("utf-8"))
     digest.update(b"|")
     digest.update(COMPACT_ROW_SCHEMA.encode("utf-8"))
+    digest.update(b"|")
+    digest.update(str(checkpoint_sha256 or "").encode("utf-8"))
     return digest.hexdigest()
 
 
@@ -1240,7 +1348,8 @@ def cache_store(cache_dir, key, records, digest):
 def emit_render_outputs(report, report_bytes, out_path, config):
     """Render compact rows (parallel + cached) with deterministic ordering."""
     artifact_sha = hashlib.sha256(report_bytes).hexdigest()
-    key = render_cache_key(report_bytes, config)
+    checkpoint_sha = report_checkpoint_digest(report)
+    key = render_cache_key(report_bytes, config, checkpoint_sha)
     cached = cache_load(config.qwen_eval_cache_dir, key)
     cache_hit = cached is not None
     if cache_hit:
@@ -1252,6 +1361,7 @@ def emit_render_outputs(report, report_bytes, out_path, config):
     for record in records:
         record["artifact"] = os.path.abspath(str(out_path))
         record["artifact_sha256"] = artifact_sha
+        record["checkpoint_sha256"] = checkpoint_sha or None
     jsonl_bytes = serialize_compact_rows(records)
     digest = hashlib.sha256(jsonl_bytes).hexdigest()
     return records, jsonl_bytes, digest, cache_hit
@@ -1305,6 +1415,11 @@ def build_manifest(report, report_path, report_sha, compact_path, compact_sha,
     checkpoint_sha = (sha256_file(args.checkpoint)
                       if args.checkpoint and os.path.exists(args.checkpoint) else "")
     model = report.get("model", {}) if isinstance(report.get("model"), dict) else {}
+    sha_before = model.get("checkpoint_sha256_before", checkpoint_sha)
+    sha_after = model.get("checkpoint_sha256_after", checkpoint_sha)
+    checkpoint_unchanged = bool(
+        model.get("checkpoint_unchanged", sha_before == sha_after)
+    )
     report_abs = os.path.abspath(str(report_path))
     compact_abs = os.path.abspath(str(compact_path))
     manifest = {
@@ -1318,9 +1433,9 @@ def build_manifest(report, report_path, report_sha, compact_path, compact_sha,
             "schema": "wubu.checkpoint.seal/1",
             "path": str(args.checkpoint or ""),
             "sha256": checkpoint_sha,
-            "sha256_before": model.get("checkpoint_sha256_before", checkpoint_sha),
-            "sha256_after": model.get("checkpoint_sha256_after", checkpoint_sha),
-            "unchanged": bool(model.get("checkpoint_unchanged", True)),
+            "sha256_before": sha_before,
+            "sha256_after": sha_after,
+            "unchanged": checkpoint_unchanged,
             "sealed_copy": False,
         },
         "seeds": seeds,
@@ -1376,6 +1491,48 @@ def check_manifest_freshness(manifest, config, now=None):
     return True
 
 
+def verify_checkpoint_binding(manifest, report):
+    """Fail closed when the manifest's checkpoint binding is missing or drifted."""
+    recorded = manifest.get("checkpoint_sha256")
+    if not (isinstance(recorded, str) and len(recorded) == 64
+            and all(ch in "0123456789abcdef" for ch in recorded)):
+        raise AuditError("WUBU_E_SCHEMA_MISSING_KEY",
+                         "manifest.checkpoint_sha256",
+                         "manifest has no 64-hex checkpoint digest binding")
+    binding = manifest.get("checkpoint_manifest")
+    if not isinstance(binding, dict):
+        raise AuditError("WUBU_E_SCHEMA_MISSING_KEY",
+                         "manifest.checkpoint_manifest",
+                         "manifest checkpoint binding missing")
+    if binding.get("sha256") != recorded:
+        raise AuditError("WUBU_E_HASH_MISMATCH",
+                         "manifest.checkpoint_manifest.sha256",
+                         "checkpoint binding digest differs from checkpoint_sha256")
+    if binding.get("unchanged") is not True:
+        raise AuditError("WUBU_E_HASH_MISMATCH",
+                         "manifest.checkpoint_manifest.unchanged",
+                         "checkpoint was not verified unchanged during evaluation")
+    model = report.get("model") if isinstance(report.get("model"), dict) else {}
+    for key in ("checkpoint_sha256_before", "checkpoint_sha256_after"):
+        value = model.get(key)
+        if isinstance(value, str) and value and value != recorded:
+            raise AuditError("WUBU_E_HASH_MISMATCH", "report.model." + key,
+                             "report checkpoint digest %s differs from manifest %s"
+                             % (value, recorded))
+    path = binding.get("path")
+    if not isinstance(path, str) or not path:
+        raise AuditError("WUBU_E_SCHEMA_MISSING_KEY",
+                         "manifest.checkpoint_manifest.path",
+                         "manifest checkpoint path missing")
+    if not os.path.exists(path):
+        raise AuditError("WUBU_E_ARTIFACT_MISSING", path, "bound checkpoint missing")
+    actual = sha256_file(path)
+    if actual != recorded:
+        raise AuditError("WUBU_E_HASH_MISMATCH", path,
+                         "bound checkpoint mutated: %s != %s" % (actual, recorded))
+    return recorded
+
+
 def replay_manifest(manifest_path, config):
     if not os.path.exists(manifest_path):
         raise AuditError("WUBU_E_ARTIFACT_MISSING", manifest_path,
@@ -1404,6 +1561,7 @@ def replay_manifest(manifest_path, config):
                          "missing artifact map entries")
     report_raw = Path(report_path).read_bytes()
     report = validate_artifact_bytes(report_raw, stored, report_path)
+    verify_checkpoint_binding(manifest, report)
     report_sha = _sha256_bytes(report_raw)
     records = render_compact_records(report, report_path, report_sha)
     rebuilt = serialize_compact_rows(records)
@@ -4365,6 +4523,14 @@ def self_test(config=None):
     report["config_thresholds"] = "PASS"
 
     with tempfile.TemporaryDirectory(prefix="wubu_audit_selftest_") as tmpdir:
+        selftest_checkpoint = os.path.join(tmpdir, "selftest.wubu")
+        with open(selftest_checkpoint, "wb") as handle:
+            handle.write(b"WUBU-QWEN-SELFTEST-CHECKPOINT")
+        selftest_checkpoint_sha = sha256_file(selftest_checkpoint)
+        synthetic["model"]["checkpoint"] = selftest_checkpoint
+        synthetic["model"]["checkpoint_sha256_before"] = selftest_checkpoint_sha
+        synthetic["model"]["checkpoint_sha256_after"] = selftest_checkpoint_sha
+        synthetic["model"]["checkpoint_unchanged"] = True
         sized = dict(synthetic)
         sized["provenance"] = provenance
         sized["config"] = {"fingerprint": config.fingerprint(),
@@ -4423,7 +4589,8 @@ def self_test(config=None):
         manifest = build_manifest(
             synthetic, report_path, hashlib.sha256(report_bytes).hexdigest(),
             compact_path, hashlib.sha256(jsonl_bytes).hexdigest(),
-            digest, argparse.Namespace(bin="wubu_fast", checkpoint=""),
+            digest, argparse.Namespace(bin="wubu_fast",
+                                       checkpoint=selftest_checkpoint),
             cache_config, ["wubu_qwen_eval.py", "--self-test"])
         atomic_write_json(manifest_path, manifest)
         replay = replay_manifest(manifest_path, cache_config)
@@ -4554,13 +4721,17 @@ def evaluate_task(task, args, n_samples, auditor):
             language: round(100.0 * stats["passed"] / max(1, stats["n"]), 4)
             for language, stats in sorted(per_language.items())
         }
+        language_counts = {
+            language: {"correct": stats["passed"], "n": stats["n"]}
+            for language, stats in sorted(per_language.items())
+        }
         macro = sum(language_rates.values()) / max(1, len(language_rates))
         result["language_pass_at_1"] = language_rates
+        result["language_counts"] = language_counts
         result["languages"] = sorted(per_language)
         result["pass_at_1"] = round(macro, 4)
         result["accuracy"] = result["pass_at_1"]
         result["correct"] = passed
-        result["ci95_half_width"] = round(wilson_ci95(passed, len(items)), 4)
         result["sample_failures"] = failures
     elif kind == "code_output":
         correct = 0
@@ -4642,7 +4813,14 @@ def evaluate_task(task, args, n_samples, auditor):
         result["context_bytes"] = args.ruler_context_bytes
         result["needles"] = args.ruler_needles
     if _is_int(result.get("correct")):
-        bounds = wilson_ci95_bounds(result["correct"], len(items))
+        language_counts = result.get("language_counts")
+        if kind == "multipl_e" and isinstance(language_counts, dict) and language_counts:
+            bounds = macro_wilson_bounds(
+                [(stats["correct"], stats["n"])
+                 for _language, stats in sorted(language_counts.items())]
+            )
+        else:
+            bounds = wilson_ci95_bounds(result["correct"], len(items))
         result["ci95_lower_pct"] = round(bounds["lower"], 4)
         result["ci95_upper_pct"] = round(bounds["upper"], 4)
         result["ci95_half_width"] = round(bounds["half_width"], 4)
@@ -4657,8 +4835,12 @@ def evaluate_task(task, args, n_samples, auditor):
         else:
             random_baseline = 0.0
             constant_baseline = 0.0
+        score_pct = result.get("accuracy")
+        if score_pct is None:
+            score_pct = result.get("pass_at_1")
         result["planted_failure"] = planted_failure_check(
-            result["correct"], len(items), random_baseline, constant_baseline
+            result["correct"], len(items), random_baseline, constant_baseline,
+            bounds=bounds, score_pct=score_pct,
         )
     if spec["ref"] is not None:
         block = reference_block(task)
