@@ -312,6 +312,17 @@ static void test_full_run(const char *tmpdir)
     CHECK(isfinite(rep.initial_bpc) && isfinite(rep.baseline_bpc) &&
           isfinite(rep.student_bpc) && isfinite(rep.bpc_gain),
           "BPC metrics finite");
+    CHECK(rep.drift_control_ran, "matched zero-kept control was measured");
+    CHECK(isfinite(rep.control_bpc) && isfinite(rep.drift_gain) &&
+          isfinite(rep.distill_gain),
+          "control_bpc / drift_gain / distill_gain finite");
+    CHECK(fabs((rep.drift_gain + rep.distill_gain) - rep.bpc_gain) < 1e-9,
+          "bpc_gain splits into drift + distillation "
+          "(%.9f + %.9f == %.9f)",
+          rep.drift_gain, rep.distill_gain, rep.bpc_gain);
+    CHECK(fabs((rep.baseline_bpc - rep.control_bpc) - rep.drift_gain) < 1e-9 &&
+          fabs((rep.control_bpc - rep.student_bpc) - rep.distill_gain) < 1e-9,
+          "drift/distillation gains follow their control definitions");
     CHECK(isfinite(rep.mean_kl) && isfinite(rep.max_bn2),
           "KL / ball metrics finite");
     CHECK(isfinite(rep.student_oracle_nll) && isfinite(rep.teacher_oracle_nll) &&
@@ -390,6 +401,10 @@ static void test_gate_fail_closed(const char *tmpdir)
     CHECK(isfinite(rep.bpc_gain),
           "zero-kept control still reports a finite BPC gain (%.6f)",
           rep.bpc_gain);
+    CHECK(rep.drift_control_ran && rep.control_bpc == rep.student_bpc &&
+          rep.distill_gain == 0.0 && rep.drift_gain == rep.bpc_gain,
+          "a zero-kept run attributes the whole delta to drift "
+          "(drift=%.6f distill=%.6f)", rep.drift_gain, rep.distill_gain);
 }
 
 static void test_gate_val_independent(const char *tmpdir)
@@ -453,6 +468,11 @@ static void test_doc_truthfulness(void)
               "self-teacher doc makes no 'every seed' overclaim");
         CHECK(strstr(wt_doc, "zero-kept") != NULL,
               "self-teacher doc records the zero-kept control");
+        CHECK(strstr(wt_doc, "drift_gain") != NULL &&
+                  strstr(wt_doc, "distill_gain") != NULL,
+              "self-teacher doc separates drift from distillation");
+        CHECK(strstr(wt_doc, "CONFIRMED_WEAKNESS") != NULL,
+              "self-teacher doc records the remaining losses as confirmed");
     }
     if (readme) {
         CHECK(strstr(readme, "-0.001490430") != NULL,
@@ -461,6 +481,9 @@ static void test_doc_truthfulness(void)
               "README records the seed-44 baseline loss");
         CHECK(strstr(readme, "every seed") == NULL,
               "README makes no 'every seed' overclaim");
+        CHECK(strstr(readme, "drift_gain") != NULL &&
+                  strstr(readme, "distill_gain") != NULL,
+              "README separates drift from distillation");
     }
     free(wt_doc);
     free(readme);

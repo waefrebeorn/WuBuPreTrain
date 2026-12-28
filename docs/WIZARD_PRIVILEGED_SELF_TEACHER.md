@@ -306,6 +306,77 @@ Confirmed weaknesses:
    tests for fail-closed zero-kept behaviour, zero-KL skipped rows,
    held-out-corpus independence, and the doc truthfulness above.
 
+## Drift/distillation separation and remaining seed losses (Phase 20 Lane 22)
+
+Lane 18 folded the non-distillation drift into the single `bpc_gain` number.
+The report now measures both components explicitly by rerunning the exact
+same CE warmup and optimizer schedule with the teacher gate suppressed (an
+unreachable `teacher_gate_margin`, so `kept = 0`, `skipped == oracle
+positions`, `mean_kl = 0`) and publishing the new metrics:
+
+| report field | definition |
+| --- | --- |
+| `control_bpc` | BPC of the matched zero-kept control run |
+| `drift_gain` | `baseline_bpc - control_bpc` (non-distillation drift) |
+| `distill_gain` | `control_bpc - student_bpc` (gate distillation) |
+| `drift_control_ran` | whether the control loop was actually measured |
+
+`bpc_gain == drift_gain + distill_gain` by construction, and a run that
+already keeps zero positions reuses itself as its own control. The control is
+on by default (`cfg->drift_control`, CLI `--drift-control 0|1`).
+
+Measured before any behaviour change (40 steps, `teacher_gate_margin = 0.0`,
+identical geometry/warmup/held-out window, tiny preset):
+
+| seed | baseline_bpc | control_bpc | student_bpc | bpc_gain | drift_gain | distill_gain | kept / positions |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 42 | `1.133487876` | `1.131128950` | `1.125722322` | `+0.00776555372` | `+0.002358925555` | `+0.005406628165` | `114 / 242` |
+| 43 | `1.051631547` | `1.049793868` | `1.053121977` | `-0.001490430028` | `+0.001837679219` | `-0.003328109248` | `138 / 284` |
+| 44 | `0.9416795609` | `0.9604680671` | `0.941773023` | `-0.00009346214747` | `-0.01878850623` | `+0.01869504409` | `116 / 232` |
+| 7 | `0.9452495576` | `0.9446979478` | `0.9451619714` | `+0.00008758624804` | `+0.0005516098532` | `-0.0004640236052` | `82 / 184` |
+| 99 | `1.062549122` | `1.084668604` | `1.061310745` | `+0.001238377308` | `-0.02211948197` | `+0.02335785928` | `106 / 224` |
+
+The two remaining baseline losses have opposite causes: seed 43 loses because
+gate distillation itself is negative (`distill_gain = -0.003328109248`) while
+drift happens to offset part of it, whereas seed 44 gains `+0.01869504409`
+from distillation but loses `-0.01878850623` to drift.
+
+A follow-up diagnostic corrects the Lane 18 label "weight-decay drift": with
+`student.cfg.lambda_conf` zeroed for the distillation gradient only (baseline
+unchanged at `1.133487876`), the 40-step zero-kept control moves seed-42 BPC to
+`1.133503126` (`bpc_gain = -1.525006654e-05`). The observed zero-kept drift is
+therefore dominated by the `lambda_conf` ball-confinement gradient that
+`wubu_seq_distill_target_grad` applies over every position, not by AdamW
+weight decay alone. The reported field is named `drift_gain` for that reason.
+
+Attempts to remove the remaining seed-43/44 losses with a real C11 change
+(same geometry, same baseline, no gate loosening and no seed-specific
+tuning):
+
+| change | 42 | 43 | 44 | 7 | 99 | verdict |
+| --- | --- | --- | --- | --- | --- | --- |
+| none (current default) | `+0.007766` | `-0.001490` | `-0.000093` | `+0.000088` | `+0.001238` | 2 losses |
+| pure-KL gradient (no `lambda_conf`) | `+0.004789` | `-0.003779` | `+0.001858` | `-0.001063` | `+0.001240` | fixes 44, breaks 7, deepens 43 |
+| `teacher_gate_margin = 0.005` | `+0.008365` | `-0.001414` | `+0.000793` | `-0.000374` | `+0.000100` | breaks 7 |
+| `teacher_gate_margin = 0.01` | `+0.005849` | `+0.000321` | `+0.000635` | `-0.000542` | `-0.001271` | breaks 7 and 99 |
+| `teacher_gate_margin = 0.02` | `+0.008750` | `-0.001338` | `-0.000314` | `-0.000796` | `-0.000636` | breaks 44, 7, 99 |
+| gate on the on-policy token | `-0.008331` | `-0.003293` | `-0.001084` | `-0.001140` | `+0.001785` | worse on four seeds |
+| gate also requires teacher top-1 == oracle | `-0.000114` | `-0.001784` | `+0.003231` | `+0.004316` | `+0.002572` | breaks 42 and 43 |
+| gate also requires on-oracle student prefix | `-0.010351` | `-0.001591` | `+0.001880` | `+0.004287` | `+0.002320` | breaks 42 and 43 |
+
+None of these is a fix: they trade one seed's loss for another's and were
+rejected rather than tuned to the measured seeds.
+
+**CONFIRMED_WEAKNESS (Phase 20 Lane 22):** at the zero-margin default, seeds
+43 (`bpc_gain = -0.001490430028`) and 44 (`bpc_gain = -0.00009346214747`)
+still regress vs. their matched baseline and return exit status 1 under
+`min_bpc_gain = 0`. Seed 7 is net positive (`+0.00008758624804`) but its
+distillation component is negative (`-0.0004640236052`). No seed-sweep claim
+of universal improvement is made. 120/200-step seed-42 monotonic gains and
+the seed-42 default result (`+0.00776555372`, of which
+`+0.005406628165` is gate distillation and `+0.002358925555` is drift) are
+unchanged.
+
 ## Known weaknesses (unchanged)
 
 - D10/D11/D12 and long-context NIAH `2/4 = 50%`, one-sided `p = 0.2617` remain
