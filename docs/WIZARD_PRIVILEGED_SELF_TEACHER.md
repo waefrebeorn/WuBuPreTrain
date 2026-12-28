@@ -22,9 +22,11 @@ baked into the code.
      feedback is the held-out environment oracle continuation.
    The builder fails closed and reports `WUBU_WIZARD_FEEDBACK_LEAK_OVERLAP`
    (shared storage) or `WUBU_WIZARD_FEEDBACK_LEAK_CONTENT` (marker/feedback
-   visible in the student bytes). The run increments `feedback_leak_count` and
-   aborts if the student sequence ever contains the marker, so leakage is a
-   hard gate failure, not a warning. `report.student_view_digest` and
+   visible in the student bytes). The run increments `feedback_leak_count`
+   and aborts if the student-visible prompt prefix ever contains the marker,
+   so leakage is a hard gate failure, not a warning. (The trajectory suffix is
+   the student's own sample and may legitimately equal the marker byte, so it
+   is not scanned as a leak.) `report.student_view_digest` and
    `report.teacher_view_digest` record the two views.
 2. **Outcome-calibrated weight.**
    Each accepted rollout is scored against the oracle continuation
@@ -82,13 +84,18 @@ after the report is written.
   distinct view digests, accounted accept/reject totals, varying weights when
   advantages vary, `max_bn2 <= bn2_max`, and zero NaN/Inf.
 
-## Measured live comparison (CPU, tiny geometry, seed 42)
+## Measured live comparison (CPU, tiny preset, seed 42)
 
-Geometry: `d_model=32 layers=2 heads=4 d_ff=64 ctx=16 vocab=256`,
-`eval_tokens=20000`, `curvature=0.5`.
+Geometry: `WuBuWizardSelfTeacherConfig` defaults from `WUBU_SCALE_TINY`
+(`n_layers=2 d_model=64 n_heads=8 d_ff=128 ctx_len=64 vocab=256`),
+`eval_tokens=20000`, `curvature=0.5`, synthetic same-generator train/val.
+(The `test_wizard_self_teacher` unit suite uses a smaller `d_model=32`
+`ctx=16` geometry; the live numbers below are the preset defaults.)
 
-Existing wizard baseline (`wubu_wizard_train --teacher ...`, 200 steps, batch 2,
-teacher_steps 60, warmup 10, lr 0.003 / 0.001):
+Unrelated, non-matched baseline (`wubu_wizard_train --teacher ...`, 200 steps,
+batch 2, teacher_steps 60, warmup 10, lr 0.003 / 0.001): it starts from a
+different BPC and a different recipe, so its gain is listed for reference only
+and is never treated as a matched comparison.
 
 | metric | value |
 | --- | --- |
@@ -98,8 +105,19 @@ teacher_steps 60, warmup 10, lr 0.003 / 0.001):
 | bpc_gain | `4.77380933` |
 | max_bn2 | `0.582775884` |
 
-Privileged self-teacher (`wubu_wizard_train --self-teacher`, 40 steps, batch 8,
-CE warmup 60 @ lr 0.003, self-teacher lr 0.00002, temperature 2.0):
+Matched before/after (same seed, same geometry, same held-out window; the
+`baseline_bpc` is measured immediately before the self-teacher loop starts):
+
+```sh
+./wubu_wizard_train --self-teacher \
+    --steps 40 --batch 8 \
+    --warmup-steps 60 --warmup-lr 0.003 --lr-warmup-steps 4 \
+    --lr 0.00002 --lr-min 0.00002 --temperature 2.0 \
+    --max-trajectory-tokens 4 --min-outcome-tokens 2 --feedback-tokens 3 \
+    --outcome-weight-base 1.0 --outcome-weight-scale 0.5 \
+    --outcome-weight-min 0.0 --outcome-weight-max 2.0 \
+    --eval-tokens 20000 --seed 42 --report self_teacher_report.json
+```
 
 | metric | value |
 | --- | --- |
@@ -111,17 +129,52 @@ CE warmup 60 @ lr 0.003, self-teacher lr 0.00002, temperature 2.0):
 | trajectories_accepted | `75` |
 | truncated_rejected | `160` |
 | reasoning_only_rejected | `85` |
+| outcome_score_mean | `0.06` |
 | outcome_weight_mean / min / max | `1.000723937` / `0` / `1.866025404` |
 | mean_kl | `0.001336779338` |
+| student_oracle_nll / teacher_oracle_nll | `1.570008446` / `1.590609069` (259 positions) |
 | max_bn2 | `0.511959195` |
 | feedback_leak_count | `0` |
 | student_view_digest / teacher_view_digest | `cbea935b2cfe69b8` / `d7b278cf335cf9c7` |
 
-**Verdict (honest):** in this short live run the privileged self-teacher does
-**not** beat the before baseline on held-out BPC — it regresses by
-`0.0118` BPC. The mechanism (isolated privileged view, outcome-calibrated
-weight, truncated/reasoning-only rejection) is implemented and passes its
-hard invariants, but no win is claimed for the distillation outcome here.
+## Diagnosis of the held-out BPC regression (Phase 20 Lane 8)
+
+Each hypothesis was measured against the same seed/geometry before any code
+change:
+
+| hypothesis | measurement | verdict |
+| --- | --- | --- |
+| sign error in the distillation gradient | finite-difference check on `wubu_seq_distill_target_grad`: a `-1e-6*g` step lowers KL `0.147949079 → 0.147947211`; `+1e-6*g` raises it `0.147950928` | ruled out |
+| learning rate | seed-42 sweep `1e-6` `-0.000606967`, `5e-6` `-0.003493161`, `2e-5` `-0.011787339`, `1e-4` `-0.314376655` | scales with lr; sign never flips |
+| outcome-weight scale | uniform weights (`--outcome-weight-scale 0`): `-0.007360340`; all-zero weight (Adam/weight-decay only): `-0.000015` | not the cause |
+| rejected-trajectory starvation | `--max-trajectory-tokens 8`: `175/320` accepted, `-0.001725382`; `--sample-temperature 0.5`: `96` accepted, `-0.018042273` | not the cause |
+| teacher refresh | frozen teacher at CE-warmup: seeds 42/43/44/7/99 `-0.004673657` / `-0.005885307` / `-0.002264889` / `-0.005092144` / `-0.000922933`; refreshed teacher `-0.011787339` / `-0.010071068` / `-0.003422388` / `-0.004605598` / `-0.001050712` | compounds drift; freezing still regresses |
+| seed noise | seeds 42/43/44/7/99 gains `-0.011787339` / `-0.010071068` / `-0.003422388` / `-0.004605598` / `-0.001050712` | systematic, not noise |
+
+Root cause: the privileged view does not produce a better teacher on this
+checkpoint.  Across the 259 distilled answer positions of the seed-42 run the
+teacher conditioned on `[marker][feedback][prompt]` has a mean oracle-byte NLL
+of `1.590609069` nats vs the student's own `1.570008446` nats (teacher better
+on 141/259 positions = 54.4%).  The tiny CE-warmed byte model never learned to
+condition on an out-of-distribution 4-byte prefix, so `KL(teacher || student)`
+pulls the held-out distribution away from its optimum.  Longer runs make this
+monotonically worse (`120` steps `-0.0781`, `200` steps `-0.1461`), and
+temperature does not move the optimum (the KL minimum is the teacher's own
+distribution: `T=1` `-0.017117`, `T=4` `-0.011622`, `T=8` `-0.014295`).
+
+A separate C11 defect was found while diagnosing: the marker-leak guard scanned
+the whole student sequence (prompt + sampled trajectory), so a student sample
+that happened to emit the marker byte was counted as privileged-feedback
+leakage and aborted the run (reproducible with `--max-trajectory-tokens 12`,
+`feedback_leak_count = 1`).  The guard now scans only the student-visible
+prompt prefix; the isolation invariant is unchanged.
+
+**Verdict (honest):** in the matched short run the privileged self-teacher
+still does **not** beat the before baseline on held-out BPC — it regresses by
+`0.01178733888` BPC (`1.133487876 → 1.145275215`).  The mechanism (isolated
+privileged view, outcome-calibrated weight, truncated/reasoning-only
+rejection) is implemented and passes its hard invariants, but no win is
+claimed for the distillation outcome here.
 
 ## Known weaknesses (unchanged)
 

@@ -381,6 +381,13 @@ typedef struct {
     double   outcome_weight_mean;
     double   outcome_weight_min;
     double   outcome_weight_max;
+    /* Mean natural-log NLL of the oracle next byte over the distilled answer
+     * positions, under the student's own logits and under the privileged
+     * teacher's logits.  teacher_oracle_nll >= student_oracle_nll means the
+     * privileged view is not a better teacher for this checkpoint. */
+    double   student_oracle_nll;
+    double   teacher_oracle_nll;
+    size_t   oracle_nll_positions;
     uint64_t feedback_leak_count;
     bool     feedback_isolated;
     uint64_t student_view_digest;
