@@ -396,6 +396,17 @@ typedef struct {
     uint64_t       shuffle_seed;     /* W2500-1757: data-order permutation seed */
 } WuBuTrainConfig;
 
+/* Shared AdamW hyperparameters for the production CPU optimizer and the GPU
+ * model step. Every field is config/CLI supplied; wubu_adamw_config_default()
+ * returns the production training-loop defaults so no caller bakes in its own
+ * optimizer literals. */
+typedef struct {
+    double beta1;         /* first-moment decay */
+    double beta2;         /* second-moment decay */
+    double eps;           /* denominator epsilon */
+    double weight_decay;  /* decoupled weight-decay coefficient (<=0 disables) */
+} WuBuAdamWConfig;
+
 typedef struct {
     uint64_t steps_done;
     uint64_t total_tokens;
@@ -599,6 +610,20 @@ int    wubu_slop_verdict(const WuBuModel *m, const uint8_t *buf, size_t len,
 void wubu_install_signal_handlers(void);
 void wubu_request_stop(void);
 bool wubu_stop_requested(void);
+
+/* Production AdamW hyperparameter defaults (beta1/beta2/eps/weight_decay) used
+ * by both the CPU training loop and the GPU model step. */
+WuBuAdamWConfig wubu_adamw_config_default(void);
+
+/* Apply the production AdamW update over the model's parameter-segment layout:
+ * bias-corrected moments plus decoupled weight decay on weight matrices, with
+ * no decay on embedding, norm and bias segments. Shared by the CPU training
+ * loop and the GPU model step so the two cannot drift apart. */
+void wubu_model_adamw_update(WuBuModel *m, const double *grad, double lr,
+                             double clip_scale, const WuBuAdamWConfig *cfg,
+                             bool muon_active, bool use_riem_muon,
+                             double mup_width_scale, double curv_lr_scale,
+                             bool riem_adam);
 
 int wubu_train(WuBuModel *m,
                     const uint8_t *train_data, size_t train_len,

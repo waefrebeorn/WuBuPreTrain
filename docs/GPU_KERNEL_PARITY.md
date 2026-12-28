@@ -1,6 +1,7 @@
 # WuBu GPU Device Kernel Host-Parity Contract
 
-Status date: 2026-12-27 · branch `feat/phase21-l4-gpu-kernel-parity` (off `1e70f50`)
+Status date: 2026-12-27 · branch `feat/phase21-l4-gpu-kernel-parity` (off `1e70f50`);
+Phase 21 Lane 11 continuation on `feat/phase21-l11-gpu-adamw-parity` (off `7d89ef3`).
 
 This lane makes the CUDA/HIP device math testable on a host with no `nvcc` or
 `hipcc`, by extracting the pure arithmetic into one shared header and comparing
@@ -107,22 +108,66 @@ All 71 cases clear `max_abs < 1e-6` and `SNR >= 60 dB`.
 
 ---
 
-## 4. CONFIRMED_WEAKNESS — GPU model step AdamW constants differ from production
+## 4. GPU model step AdamW parity — before/after (Phase 21 Lane 11)
 
-Measured by source inspection, not silently changed in this lane:
+### Before — measured baseline (source inspection, no device run)
 
 | Constant / feature | `gpu_model_adamw_step` (`src/wubu_gpu_backend.c`) | Production `apply_optimizer_update` (`src/wubu_model.c`) |
 |---|---|---|
 | `beta1` | `0.9` | `0.9` |
 | `beta2` | `0.999` | `0.95` |
 | `eps` | `1e-8` | `1e-8` |
-| decoupled weight decay | none | yes (`wd_mul`) |
-| Muon / Riemannian Adam matrix path | none | yes |
+| decoupled weight decay | none | yes (`wd_mul`, `WuBuTrainConfig.weight_decay`, default `0.01`) |
+| Muon / Riemannian Adam matrix path | none | yes (`--opt muon\|riemann-muon`) |
 
-**Status: `CONFIRMED_WEAKNESS`.** `wubu_gpu_model_train_step` is a plain Adam
-step with `beta2 = 0.999`; it does not match the production optimizer's
-`beta2 = 0.95`, decoupled weight decay, or Muon/Riemannian updates. The
-training path was intentionally left unchanged in this lane.
+Host-build status: `src/wubu_gpu_backend.c` is in the Makefile `SRCS`, so
+`gpu_model_adamw_step` and `wubu_gpu_model_train_step` **are compiled into the
+host binary**. They are compiled out only of the standalone `libwubu_gpu.a`
+build (`scripts/build_wubu_gpu.sh` passes `-DWUBU_GPU_STANDALONE`). This host
+has no `nvcc`/`hipcc` and no CUDA/HIP launch was performed.
+
+### After — measured on host
+
+- `WuBuAdamWConfig` + `wubu_adamw_config_default()` (`include/wubu_model.h`,
+  `src/wubu_model.c`) are the single production source: `beta1=0.9`,
+  `beta2=0.95`, `eps=1e-8`, `weight_decay=0.01`. Both the CPU training loop
+  and the GPU model step consume it.
+- The production AdamW segment update (bias-corrected moments; decoupled
+  weight decay on weight matrices only, none on embedding/norm/bias segments)
+  is now the shared `wubu_model_adamw_update()`. `apply_optimizer_update` and
+  `gpu_model_adamw_step` both call it, so the two paths cannot drift.
+- `wubu_gpu_model_train_step(..., const WuBuAdamWConfig *adamw_cfg, ...)`
+  takes the shared config (`NULL` selects `wubu_adamw_config_default()`);
+  `src/wubu_main.c` passes it and sources `tc.weight_decay` from the same
+  helper.
+- New host test `tests/test_wubu_gpu_adamw_parity.c`
+  (`make test_wubu_gpu_adamw_parity`) drives two real
+  `wubu_gpu_model_train_step` updates on a tiny model and compares tracked
+  weight-decay and non-decay parameters against an independent reference of
+  the production rule, plus the legacy rule (`beta2=0.999`, no decay):
+
+```
+[gpu-adamw-parity] worst_err=5.604e-08 legacy_gap=1.596e-02 (gate: err<2e-5, legacy_gap>2e-5)
+test_wubu_gpu_adamw_parity: ALL PASS
+```
+
+The legacy gap proves the old mismatch fails this gate. Verified on the host
+with `make -j4 all`, `make -j4 fast`, `./scripts/check_all_headers.sh`, the
+scalar build, the `-march=native` fast build, and the ASan+UBSan build
+(`test_wubu_gpu_adamw_parity_san`, zero leaks / zero UB).
+
+### Remaining caveats
+
+- **No device run and no device compile.** This is a host-only check of the
+  CPU fallback dispatch path; CUDA/HIP codegen and kernel launches remain
+  unverified here.
+- **Muon / Riemannian Adam is still not executed by the GPU model step.** With
+  `cfg.opt_type` set to `muon`/`riemann-muon`, `gpu_model_adamw_step` still
+  applies the shared AdamW update (`muon_active=false`). That remains a
+  `CONFIRMED_WEAKNESS` for `--opt muon` on the GPU path, separate from the
+  AdamW constants/weight-decay parity fixed here.
+- **D10/D11/D12 and long-context NIAH remain `CONFIRMED_WEAKNESS`.** NIAH 2/4 =
+  50%, one-sided `p = 0.2617`; unchanged by this lane.
 
 ---
 
@@ -145,4 +190,8 @@ python3 scripts/wubu_gpu_kernel_parity_gate.py \
   --binary ./test_wubu_gpu_kernel_parity \
   --json-out obj/gate/gpu_kernel_parity_gate.json
 # or: make eval-gpu-kernel-parity
+
+# Phase 21 Lane 11: GPU AdamW parity with the production optimizer
+make -j4 test_wubu_gpu_adamw_parity
+./test_wubu_gpu_adamw_parity
 ```

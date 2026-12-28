@@ -163,6 +163,7 @@ TEST_SUITES := aether_sync anti_larp ball_moe ball_ssm ball_ttc bitball byte_pat
                mother_seed_live mtp_spec nemo_data nemo_guard_eval nemo_gym nemo_opt nemo_speech omni_bridge omni_reason omni_systems omni_unify omni_world physics_scale physics_bidir_live \
                plato_absorb riemann_opt rlvr_kvfs_tool standards_gate wizard_distill wizard_geodesic_blend wizard_train wubu_gpu_backend \
                wubu_gpu_kernel_parity \
+               wubu_gpu_adamw_parity \
                wubu_os wubu_os_agent wubu_os_fs_journal wubu_os_resume wubu_os_tool_rl wubu_os_shell wubu_os_step_perm wubu_pretrain fastpath plumber_e2e
 TEST_BINS        := $(addprefix test_,$(TEST_SUITES))
 TEST_SAN_BINS    := $(addsuffix _san,$(TEST_BINS))
