@@ -199,3 +199,22 @@ make -j4 test_wizard_trace_ingest test_wizard_trace_ingest_san
 ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 \
   UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./test_wizard_trace_ingest_san
 ```
+
+## Phase 20 Lane 10 red-team audit
+
+- Re-ran the 48-record ingest through `wubuos --wizard-trace-ingest` and
+  `wubu_wizard_train --trace`: `accepted/rejected 48/0`, corpus `5626` bytes,
+  `corpus_sha256 = b7d4646b…06cce7`, `chain_head = c064bc3c…c2afe6`, split
+  `4507 / 1119`, and the 80-step train run reproduced `control_bpc 8.2017`,
+  `student_bpc 1.5106`, `bpc_gain 6.6910`, `max_bn2 0.6449`; a repeat run was
+  byte-identical for both corpus and report.
+- Tampering a hash digit, a `prev_hash` digit, or any of the 13 keys was
+  rejected with `hash_mismatch` (`rc=-42`) / `bad_format` with no corpus file;
+  all `--trace-*` / `--wizard-trace-*` flags were confirmed wired (wrong
+  owner/task → `-43`/`-44`, step bound / max-records → `-45`, wrong count →
+  `-46`).  A 200,000-mutation fuzz of a valid trace produced zero accepted
+  traces.
+- Hygiene fix: the new `test_wizard_trace_ingest` / `_san` binaries were added
+  to `.gitignore` (the lane added the suites to `TEST_SUITES` without the
+  ignore entries).
+- No accepted tampered trace and no unwired CLI path was found.

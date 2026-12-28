@@ -2462,10 +2462,11 @@ int wubu_wizard_self_teacher_run(const WuBuWizardSelfTeacherConfig *cfg,
             }
             memcpy(student_seq, student_view, prompt_len);
             memcpy(student_seq + prompt_len, traj, tlen);
-            /* Guard: the prompt bytes handed to the student forward pass must
-             * never contain the privileged marker.  The trajectory suffix is
-             * the student's own sample and may legitimately equal the marker
-             * byte, so only the prompt prefix is scanned here. */
+            /* Guard: the externally supplied bytes of the student view (the
+             * prompt) must never contain the privileged marker.  The bytes
+             * after it are sampled by the student itself and the marker is an
+             * ordinary vocabulary symbol, so a coincidental match there is
+             * not a privileged-feedback leak. */
             for (size_t i = 0u; i < prompt_len; i++) {
                 if (student_seq[i] == cfg->privileged_marker) {
                     report->feedback_leak_count++;

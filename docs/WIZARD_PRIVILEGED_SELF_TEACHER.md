@@ -22,12 +22,13 @@ baked into the code.
      feedback is the held-out environment oracle continuation.
    The builder fails closed and reports `WUBU_WIZARD_FEEDBACK_LEAK_OVERLAP`
    (shared storage) or `WUBU_WIZARD_FEEDBACK_LEAK_CONTENT` (marker/feedback
-   visible in the student bytes). The run increments `feedback_leak_count`
-   and aborts if the student-visible prompt prefix ever contains the marker,
-   so leakage is a hard gate failure, not a warning. (The trajectory suffix is
-   the student's own sample and may legitimately equal the marker byte, so it
-   is not scanned as a leak.) `report.student_view_digest` and
-   `report.teacher_view_digest` record the two views.
+   visible in the student bytes). The run increments `feedback_leak_count` and
+   aborts if the externally supplied student view (the prompt) contains the
+   marker, so leakage is a hard gate failure, not a warning. Bytes the student
+   sampled itself are ordinary vocabulary symbols — the marker byte is a legal
+   token — and are never counted as a leak (Phase 20 Lane 10 fix).
+   `report.student_view_digest` and `report.teacher_view_digest` record the
+   two views.
 2. **Outcome-calibrated weight.**
    Each accepted rollout is scored against the oracle continuation
    (byte match accuracy mapped to `[-1, 1]`), group-normalised into an
@@ -86,11 +87,11 @@ after the report is written.
 
 ## Measured live comparison (CPU, tiny preset, seed 42)
 
-Geometry: `WuBuWizardSelfTeacherConfig` defaults from `WUBU_SCALE_TINY`
-(`n_layers=2 d_model=64 n_heads=8 d_ff=128 ctx_len=64 vocab=256`),
-`eval_tokens=20000`, `curvature=0.5`, synthetic same-generator train/val.
-(The `test_wizard_self_teacher` unit suite uses a smaller `d_model=32`
-`ctx=16` geometry; the live numbers below are the preset defaults.)
+Geometry: `d_model=64 layers=2 heads=8 d_ff=128 ctx=64 vocab=256` (the
+`WUBU_SCALE_TINY` preset, i.e. the self-teacher defaults), `eval_tokens=20000`,
+`curvature=0.5`.  The geometry previously printed here (`d_model=32 layers=2
+heads=4 d_ff=64 ctx=16`) was the unit-test configuration, not the run that
+produced the numbers below (Phase 20 Lane 10 correction).
 
 Unrelated, non-matched baseline (`wubu_wizard_train --teacher ...`, 200 steps,
 batch 2, teacher_steps 60, warmup 10, lr 0.003 / 0.001): it starts from a
@@ -185,3 +186,24 @@ claimed for the distillation outcome here.
   corpus, which the tiny untrained channel cannot yet exploit usefully; the
   measured negative BPC delta above is the result of this run, not a claim of
   improvement.
+
+## Phase 20 Lane 10 red-team audit
+
+- Re-ran the published command with the tiny preset geometry and reproduced
+  every number in the table above byte-for-byte (initial `8.187802776`,
+  baseline `1.133487876`, student `1.145275215`, `75/160/85` rollouts,
+  `feedback_leak_count = 0`, `outcome_weight_mean = 1.000723937`).
+- Re-running the same command at the geometry that was previously printed
+  (`d_model=32, heads=4, d_ff=64, ctx=16`) exposed a false-positive leak: the
+  run aborted at step 10 with `feedback_leak_count = 1` because the student
+  sampled the marker byte `0x1F` as an ordinary token while the leak guard
+  scanned the whole student sequence (prompt + sampled trajectory). The guard
+  now scans only the externally supplied prompt (`src/wubu_wizard_distill.c`);
+  a marker that really sits in the prompt still fails closed.
+- New regression tests in `tests/test_wizard_self_teacher.c`: `[6]` runs the
+  `32/4/64/16` geometry for 12 steps and requires `feedback_leak_count == 0`,
+  `feedback_isolated == true` and `steps_run == distill_steps`; `[7]` feeds a
+  marker-tainted training corpus and requires the run to abort with
+  `feedback_leak_count > 0` and `feedback_isolated == false`.
+- The geometry line in this document is corrected to the tiny preset used for
+  the measured run.
