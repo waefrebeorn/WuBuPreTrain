@@ -118,17 +118,57 @@ patches/s on this container.
 
 `scripts/wubu_cli_integration_test.sh` (Gate R) requires entropy-patched
 training to run at **strictly greater bytes/sec than the raw byte baseline**
-(`entropy_bps > raw_bps`). The check has **no tolerance, no environment
-override, and no skip path**. To keep the comparison from flipping on a shared
-CPU box, the gate alternates raw and entropy timed runs three times (same
-`--max-seconds` window, same seed and batch) and compares the median bytes/sec
-of each mode — the strict `>` comparison itself is unchanged.
+(`entropy_bps > raw_bps`). The throughput check has **no tolerance, no
+environment override, and no skip path**. To keep the comparison from flipping
+on a shared CPU box, the gate alternates raw and entropy timed runs three times
+(same `--max-seconds` window, same seed and batch) and compares the median
+bytes/sec of each mode — the strict `>` comparison itself is unchanged.
+
+### Held-out quality companion check
+
+Throughput alone is not enough: entropy patching trades held-out byte quality
+against speed. Gate R therefore always evaluates both checkpoints on the same
+held-out validation bytes and reports, on the same line as the throughput
+verdict:
+
+- `bpc_delta = entropy_bpc - raw_bpc` (positive means entropy patching is worse)
+- the cost-adjusted score: `raw_bpc_per_sec = raw_bps / raw_bpc`,
+  `entropy_bpc_per_sec = entropy_bps / entropy_bpc`, and `cost_adjusted_ratio`
+  (still required to stay `>= WUBU_BLT_MIN_COST_ADJUSTED_RATIO`, default `0.9`)
+- a held-out `quality` verdict: when `bpc_delta > WUBU_BLT_MAX_BPC_REGRESSION`
+  (default `0.0`, i.e. any measured BPC regression) the gate emits
+  `BLT_QUALITY=CONFIRMED_WEAKNESS` on stderr and records
+  `quality=CONFIRMED_WEAKNESS`; it reports `BPC_WIN` only when a rerun actually
+  measures `entropy_bpc < raw_bpc`.
+
+A `CONFIRMED_WEAKNESS` quality verdict keeps the measured throughput gain
+visible and never claims a BPC win. The strict throughput comparison remains
+the gate's pass/fail condition.
 
 Recorded from the strict Gate R run on this merge train:
 
 ```text
 raw_bpc=4.8523 entropy_bpc=5.6856 raw_bps=19023.7 entropy_bps=29369.6 raw_bpc_per_sec=3920.6 entropy_bpc_per_sec=5165.6 runs=3 raw_runs=37811.5/19023.7/14729.5 entropy_runs=58006.9/29079.6/29369.6
 ```
+
+Re-measured in this worktree (strict Gate R, 3 alternating 10 s runs, same
+fixture):
+
+```text
+raw_bpc=4.8397 entropy_bpc=6.4179 bpc_delta=+1.5782 raw_bps=7404.6 entropy_bps=19154.4 raw_bpc_per_sec=1530.0 entropy_bpc_per_sec=2984.5 cost_adjusted_ratio=1.9507 quality=CONFIRMED_WEAKNESS runs=3 raw_runs=7404.6/6703.9/11331.4 entropy_runs=11794.5/19484.4/19154.4
+```
+
+An independent direct reproduction of the same fixture (median of three
+alternating 10 s runs) measured `raw_bpc=4.8718 entropy_bpc=6.1301
+bpc_delta=+1.2583 raw_bps=12003.1 entropy_bps=22401.9`. A second strict Gate R
+rerun measured `raw_bpc=5.0806 entropy_bpc=5.2472 bpc_delta=+0.1666
+raw_bps=17348.3 entropy_bps=36168.9 raw_bpc_per_sec=3414.6
+entropy_bpc_per_sec=6893.0 cost_adjusted_ratio=2.0187
+quality=CONFIRMED_WEAKNESS`. The C unit benchmark (`test_byte_patch` Test 39,
+2 s tiny config) measured `raw_bpc=4.6552 entropy_bpc=4.7730 bpc_delta=+0.1178`
+with `blt_quality_verdict=CONFIRMED_WEAKNESS`. All reruns confirm the trade-off:
+entropy patching wins bytes/sec while losing held-out BPC (~`+0.12` to `+1.58`
+BPC). No BPC win is claimed.
 
 ## Build, test, and sanitizer results
 

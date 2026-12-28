@@ -1860,6 +1860,10 @@ static void test_wallclock_bpc_comparison(void)
            "effective_ctx_scale=%.2f\n",
            seconds, raw_ev.bpc, ent_ev.bpc, raw_bps, ent_bps,
            raw_score, ent_score, (double)ent_cfg.patch_ctx_scale);
+    printf("METRIC blt_quality_verdict=%s raw_bpc=%.4f entropy_bpc=%.4f "
+           "bpc_delta=%+.4f\n",
+           (ent_ev.bpc > raw_ev.bpc) ? "CONFIRMED_WEAKNESS" : "PASS",
+           raw_ev.bpc, ent_ev.bpc, ent_ev.bpc - raw_ev.bpc);
 
     CHECK(raw_bps > 0.0 && ent_bps > 0.0, "both models measure throughput");
 #if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_UNDEFINED__) || \

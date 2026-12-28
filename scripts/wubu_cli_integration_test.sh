@@ -754,7 +754,7 @@ else
   fail "hybrid Ball-SSM training/eval exited non-zero"
 fi
 
-# 8. BLT entropy-driven dynamic byte patching: live train/eval/warm-start + wall-clock BPC comparison
+# 8. BLT entropy-driven dynamic byte patching: live train/eval/warm-start + wall-clock BPC comparison with held-out quality companion check
 # 10s budget (env-overridable) so the entropy-patched run reaches a comparable BPC
 # sample window on loaded 4-core CI boxes instead of timing out at one coarse step.
 BLT_SECS="${WUBU_BLT_GATE_SECONDS:-10}"
@@ -845,6 +845,10 @@ BLT_ENT_CKPT="$WORK/blt_ent_timed.wubu"
 # raw bytes/sec, with no tolerance or skip) and only the measurement is
 # stabilized: alternate raw and entropy runs three times and compare the median
 # throughput of each mode so transient host load cannot flip the verdict.
+# A quality companion check always reports the held-out BPC delta and the
+# cost-adjusted (BPC-per-wall-second) ratio, and emits CONFIRMED_WEAKNESS when
+# entropy BPC is higher than raw BPC instead of hiding a quality regression
+# behind the throughput gain.
 BLT_TIMED_RUNS=3
 BLT_RAW_LOGS=()
 BLT_ENT_LOGS=()
@@ -871,7 +875,7 @@ if [ "$BLT_TIMED_OK" -eq 1 ] && \
    "$BIN" --eval "$BLT_ENT_CKPT" --val "$BLT_VAL" >"$WORK/blt_ent_eval.log" 2>&1; then
   if BLT_CMP="$(python3 - "$BLT_TIMED_RUNS" "${BLT_RAW_LOGS[@]}" "${BLT_ENT_LOGS[@]}" \
        "$WORK/blt_raw_eval.log" "$WORK/blt_ent_eval.log" <<'PYEOF'
-import math, re, statistics, sys
+import math, os, re, statistics, sys
 
 def done_tps(path):
     log = open(path, errors="ignore").read()
@@ -905,21 +909,40 @@ raw_tps = statistics.median(raw_samples)
 ent_tps = statistics.median(ent_samples)
 ent_score = ent_tps / ent_bpc
 raw_score = raw_tps / raw_bpc
+bpc_delta = ent_bpc - raw_bpc
+cost_adjusted_ratio = (ent_score / raw_score) if raw_score > 0.0 else 0.0
+min_cost_adjusted_ratio = float(os.environ.get("WUBU_BLT_MIN_COST_ADJUSTED_RATIO", "0.9"))
+max_bpc_regression = float(os.environ.get("WUBU_BLT_MAX_BPC_REGRESSION", "0.0"))
 if not (ent_tps > raw_tps):
     print(f"entropy bytes/sec {ent_tps:.1f} <= raw {raw_tps:.1f} "
           f"(raw_runs={raw_samples} entropy_runs={ent_samples})", file=sys.stderr)
     sys.exit(1)
-if not (ent_score >= raw_score * 0.9):
-    print(f"entropy BPC/wall-sec {ent_score:.1f} < {raw_score:.1f}", file=sys.stderr)
+if not (ent_score >= raw_score * min_cost_adjusted_ratio):
+    print(f"entropy BPC/wall-sec {ent_score:.1f} < {raw_score:.1f} "
+          f"(cost_adjusted_ratio={cost_adjusted_ratio:.4f} < "
+          f"{min_cost_adjusted_ratio:.4f})", file=sys.stderr)
     sys.exit(1)
-print(f"raw_bpc={raw_bpc:.4f} entropy_bpc={ent_bpc:.4f} "
+if bpc_delta > max_bpc_regression:
+    quality = "CONFIRMED_WEAKNESS"
+    print(f"BLT_QUALITY=CONFIRMED_WEAKNESS entropy_bpc={ent_bpc:.4f} > "
+          f"raw_bpc={raw_bpc:.4f} bpc_delta={bpc_delta:+.4f} "
+          f"(max_bpc_regression={max_bpc_regression:.4f}); throughput gain is real "
+          f"but held-out quality regressed", file=sys.stderr)
+elif bpc_delta < 0.0:
+    quality = "BPC_WIN"
+elif bpc_delta > 0.0:
+    quality = "BPC_REGRESSION_WITHIN_TOLERANCE"
+else:
+    quality = "BPC_EQUAL"
+print(f"raw_bpc={raw_bpc:.4f} entropy_bpc={ent_bpc:.4f} bpc_delta={bpc_delta:+.4f} "
       f"raw_bps={raw_tps:.1f} entropy_bps={ent_tps:.1f} "
       f"raw_bpc_per_sec={raw_score:.1f} entropy_bpc_per_sec={ent_score:.1f} "
+      f"cost_adjusted_ratio={cost_adjusted_ratio:.4f} quality={quality} "
       f"runs={runs} raw_runs={'/'.join(f'{v:.1f}' for v in raw_samples)} "
       f"entropy_runs={'/'.join(f'{v:.1f}' for v in ent_samples)}")
 PYEOF
   )"; then
-    pass "wall-clock BPC comparison: entropy patching beats raw baseline ($BLT_CMP)"
+    pass "wall-clock BLT gate: entropy bytes/sec strictly greater than raw; held-out quality companion verdict reported ($BLT_CMP)"
   else
     for blt_log in "${BLT_RAW_LOGS[@]}" "${BLT_ENT_LOGS[@]}"; do
       cat "$blt_log" >&2 2>/dev/null || true
