@@ -3,8 +3,9 @@
 `WuBuContinualTrain` (`include/wubu_continual_train.h`,
 `src/wubu_continual_train.c`) adds a transactional per-interaction training
 loop for `~ WuBu ~`. Every turn is admitted fail-closed, applied to a full shadow
-copy, checked against a held-out canary, and committed only when the target
-interaction improves and the canary does not regress. Dynamic grow/shrink
+copy, checked against a taught held-out canary and a disjoint locality canary,
+and committed only when the target interaction improves, the taught canary
+does not regress, and the locality canary does not regress. Dynamic grow/shrink
 requests from `wubu_physics_scale` use the same shadow-verify-or-rollback
 contract.
 
@@ -48,20 +49,24 @@ For each interaction `wubu_continual_interact()` runs:
 4. **Interior and stability checks.** Every step is finite and
    `max_bn2 < cfg.max_bn2_ceiling` (default `< 0.80`). The final KL against the
    anchor must be `<= cfg.max_kl`.
-5. **Verified-win gate.** The target interaction BPC must improve by more than
-   `cfg.min_target_gain`, and the held-out canary BPC may regress by no more
-   than `cfg.max_canary_regression` (default `0.0`). Only then is the shadow
-   swapped into the live model.
-6. **Exact rollback.** Any admission reject, non-win, KL/ball violation, or
-   allocation/evaluation failure frees the shadow and leaves the live weights,
-   optimizer state and hash bit-for-bit unchanged. `wubu_continual_state_hash()`
-   is checked in the gate.
+5. **Verified-win gate.** Acquisition, retention and locality are scored
+   separately. The target interaction BPC must improve by more than
+   `cfg.min_target_gain`; the held-out taught canary BPC may regress by no more
+   than `cfg.max_canary_regression` (default `0.0`); and the optional disjoint
+   locality canary BPC may regress by no more than
+   `cfg.max_locality_regression` (default `0.0`). Only then is the shadow
+   swapped into the live model. Passing `NULL` for the locality canary disables
+   the locality gate and preserves the single-canary contract.
+6. **Exact rollback.** Any admission reject, non-win, locality regression,
+   KL/ball violation, or allocation/evaluation failure frees the shadow and
+   leaves the live weights, optimizer state and hash bit-for-bit unchanged.
+   `wubu_continual_state_hash()` is checked in the gate.
 7. **Dynamic scaling.** After a committed interaction, telemetry is computed
    and `wubu_scale_decide()` may request grow/shrink. The morphism is applied to
-   a second shadow and must not regress target or canary BPC, must remain
-   finite, and must stay below the same ball ceiling. If it fails, live stays
-   at the last verified state. `wubu_continual_scale()` exposes this same
-   contract for callers that drive scaling directly.
+   a second shadow and must not regress target, taught canary or locality BPC,
+   must remain finite, and must stay below the same ball ceiling. If it fails,
+   live stays at the last verified state. `wubu_continual_scale()` exposes this
+   same contract for callers that drive scaling directly.
 
 All limits, rates, probe sizes, secret/taint vocabularies and scale thresholds
 live in `WuBuContinualCfg`; `wubu_continual_train_default_cfg()` only supplies
@@ -80,25 +85,33 @@ defaults.
   --continual-payload /tmp/payload.txt \
   --continual-response /tmp/response.txt \
   --continual-canary /tmp/canary.txt \
+  --continual-locality-canary /tmp/locality.txt \
   --continual-reward 1.0
 
 # Interactive REPL: every completed turn is offered to the gate; /accept [reward]
 # explicitly verifies the held turn
 ./wubu_fast --load ckpt.wubu --interactive --continual-train \
-  --continual-canary /tmp/canary.txt
+  --continual-canary /tmp/canary.txt \
+  --continual-locality-canary /tmp/locality.txt
 
 # One-shot chat turn offered to the same gate
 ./wubu_fast --load ckpt.wubu --infer-mode chat --prompt "..." --tokens 16 \
-  --continual-train --continual-reward 1.0 --continual-canary /tmp/canary.txt
+  --continual-train --continual-reward 1.0 --continual-canary /tmp/canary.txt \
+  --continual-locality-canary /tmp/locality.txt
 ```
 
 Without `--continual-payload`/`--continual-response`/`--continual-canary` the
 built-in deterministic fixture is still used, preserving the original smoke
-command. When any of the three files (or `-` for stdin) is supplied, the
-interaction is still fail-closed: an explicit `--continual-reward` is required
-for `reward_verified = true`. At most one of payload/response/canary may read
-stdin, and `--continual-canary -` cannot share stdin with `--interactive` /
-`--live`.
+command. The built-in taught canary is a permutation corpus over the same
+`alpha beta gamma delta` vocabulary. When no `--continual-locality-canary` file
+is supplied, a built-in locality corpus of digits, qwerty rows and punctuation
+is used; it contains no `alpha`/`beta`/`gamma`/`delta` token, so the default
+smoke path exercises the locality gate. When any of the payload/response/canary
+files (or `-` for stdin) is supplied, the interaction is still fail-closed: an
+explicit `--continual-reward` is required for `reward_verified = true`. At most
+one of payload/response/canary/locality-canary may read stdin, and
+`--continual-canary -` / `--continual-locality-canary -` cannot share stdin
+with `--interactive` / `--live`.
 
 `--interactive` (and `--live`) with `--continual-train` offers each completed
 turn to `wubu_continual_interact()`. With `--continual-reward` the turn is
@@ -132,16 +145,35 @@ Measured CLI smoke (`--scale tiny`, 107,842 parameters, seed 42):
 | Metric | Before | After |
 |---|---:|---:|
 | Target interaction BPC | 8.203195 | 5.510485 |
-| Held-out canary BPC | 8.090128 | 6.549105 |
+| Held-out taught canary BPC (same vocabulary) | 8.090128 | 6.549105 |
+| Disjoint locality canary BPC (built-in) | 8.178244 | 7.930484 |
 | KL anchor | — | 0.237950 |
 | max_bn2 | 0.389412 | 0.464441 |
-| State hash | unchanged on rejected turns | committed on a verified win |
+| State hash | `17542434574857470564` | `4980847304792880600` |
+| Verdict | — | `committed=1`, `locality_ok=1` |
 
 `--continual-payload -` (stdin) and file-supplied payload/response/canary
 produce the identical measured numbers as the built-in fixture
 (`target 8.203195 -> 5.510485`, `canary 8.090128 -> 6.549105`,
-`kl 0.237950`, `max_bn2 0.464441`, hash
+`locality 8.178244 -> 7.930484`, `kl 0.237950`, `max_bn2 0.464441`, hash
 `17542434574857470564 -> 4980847304792880600`).
+
+### Acquisition, retention and locality measured separately
+
+The taught canary shares the `alpha beta gamma delta` vocabulary, so its gain
+is largely vocabulary overlap. A genuinely disjoint locality corpus (digits,
+qwerty rows and punctuation) can show the opposite sign on the same update:
+
+| Locality canary | Target BPC | Taught canary BPC | Locality BPC | Verdict | State hash |
+|---|---|---:|---:|---|---|
+| Built-in disjoint (`qwerty`/digits/punctuation) | `8.203195 -> 5.510485` | `8.090128 -> 6.549105` | `8.178244 -> 7.930484` | `committed=1`, `locality_ok=1` | `17542434574857470564 -> 4980847304792880600` |
+| Regressing digits corpus (`0123456789` repeated) | `8.203195 -> 5.510485` | `8.090128 -> 6.549105` | `8.189601 -> 8.238028` | `committed=0 rolled_back=1`, `locality_ok=0` (`rollback: locality BPC regressed`) | `17542434574857470564 -> 17542434574857470564` |
+
+The locality canary is optional (`NULL` disables the gate). The result struct
+and JSON report carry `locality_bpc_before`, `locality_bpc_after`,
+`locality_evaluated`, `locality_ok`, and the scale-path counterparts.
+`wubu_continual_write_report()` preserves the existing fields and adds these
+ones.
 
 ### Live interaction measurements
 
@@ -171,14 +203,15 @@ persisted by `--save`.
 
 `test_continual_train` runs a clean helpful interaction against three freshly
 initialised `WUBU_SCALE_TINY` models (`ctx_len = 32`). The interaction teaches a
-repeating four-token pattern; the held-out canary is a separate pattern corpus
-with the same distribution. All three seeds produced a verified commit:
+repeating four-token pattern; the held-out taught canary is a separate pattern
+corpus with the same distribution, and the locality canary is the built-in
+disjoint corpus. All three seeds produced a verified commit:
 
-| Seed | Committed | Target BPC before | Target BPC after | Canary BPC before | Canary BPC after | KL anchor | max_bn2 |
-|---:|---:|---:|---:|---:|---:|---:|---:|
-| 42 | 1 | 8.301293 | 5.259895 | 7.989576 | 7.102252 | 0.270066 | 0.460627 |
-| 43 | 1 | 8.057994 | 5.454991 | 8.039112 | 7.192728 | 0.180971 | 0.454963 |
-| 44 | 1 | 8.217672 | 5.334744 | 8.108593 | 7.606659 | 0.182166 | 0.521216 |
+| Seed | Committed | Target BPC before | Target BPC after | Taught canary before | Taught canary after | Locality before | Locality after | KL anchor | max_bn2 |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 42 | 1 | 8.301293 | 5.259895 | 7.989576 | 7.102252 | 8.170057 | 7.889532 | 0.270066 | 0.460627 |
+| 43 | 1 | 8.057994 | 5.454991 | 8.039112 | 7.192728 | 8.104877 | 7.801110 | 0.180971 | 0.454963 |
+| 44 | 1 | 8.217672 | 5.334744 | 8.108593 | 7.606659 | 8.079646 | 8.015678 | 0.182166 | 0.521216 |
 
 `clean_win_seed_count = 3`, `clean_win_pass_count = 3`. The gate fails loudly
 and emits `CONFIRMED_WEAKNESS` if any requested seed fails to produce a
@@ -196,6 +229,17 @@ verified win; it does not drop failing seeds.
   bit-identical to the pre-turn snapshot.
 - Non-win, KL-limit and ball-ceiling failures exercise the same exact-rollback
   path.
+- `locality_blocked = 1`: a disjoint digits-only locality canary regressed
+  (`8.106947 -> 8.159632`) even though the target improved
+  (`8.301293 -> 5.259895`). The commit was blocked with reason
+  `rollback: locality BPC regressed` and the state hash stayed bit-identical.
+- `locality_committed = 1`: the same seed and interaction with the built-in
+  disjoint locality canary (`8.170057 -> 7.889532`) committed.
+- `default_locality_disjoint = 1`: the built-in locality corpus contains no
+  `alpha`/`beta`/`gamma`/`delta` token.
+- `invalid_locality_rejected = 1`: negative, NaN and infinite
+  `max_locality_regression` budgets are rejected by
+  `wubu_continual_train_validate_cfg()`.
 
 ## Dynamic grow and shrink
 
@@ -205,20 +249,21 @@ grow commit, newly added FFN capacity is represented as relaxed (zero-output)
 capacity before the shrink decision, matching the low-pressure relaxation case.
 Both morphisms passed the same canary/target/ball contract:
 
-| Event | Params | d_ff | max_bn2 | Canary BPC change | Target BPC change |
-|---|---:|---:|---:|---:|---:|
-| Grow (`GROW_FFN`) | 107,842 -> 113,986 | 128 -> 144 | 0.447825 | 0.000000 | 0.000000 |
-| Shrink (`SHRINK_FFN`) | 113,986 -> 107,842 | 144 -> 128 | 0.447825 | 0.000000 | 0.000000 |
+| Event | Params | d_ff | max_bn2 | Taught canary change | Locality change | Target BPC change |
+|---|---:|---:|---:|---:|---:|---:|
+| Grow (`GROW_FFN`) | 107,842 -> 113,986 | 128 -> 144 | 0.447825 | 0.000000 | 0.000000 | 0.000000 |
+| Shrink (`SHRINK_FFN`) | 113,986 -> 107,842 | 144 -> 128 | 0.447825 | 0.000000 | 0.000000 | 0.000000 |
 
 The gate requires `scale_grow_fired = 1`, `scale_shrink_fired = 1`, finite
-state, `max_bn2 < 0.80`, and `scale_canary_regression <= 0.0`.
+state, `max_bn2 < 0.80`, `scale_canary_regression <= 0.0` and
+`scale_locality_regression <= 0.0`.
 
 ## Verification commands
 
 ```bash
 make -j4 all && make -j4 fast          # 0 warnings under -Werror
 ./scripts/check_all_headers.sh         # 74 headers (includes the new header)
-./test_continual_train                 # 29 checks, 0 failures
+./test_continual_train                 # 53 checks, 0 failures
 ./test_continual_train_san             # ASan + UBSan + LSan, 0 findings
 make eval-continual-train              # Gate CT including planted-failure self-tests
 python3 scripts/wubu_wiring_audit.py   # module reachable, no unwired flags
@@ -239,9 +284,12 @@ python3 scripts/wubu_plumber_check.py  # 75/75 wired
   and rollback contract, not live pressure-driven scaling; do not describe it
   as live pressure-driven scaling without measuring it without forced
   thresholds.
-- The default canary is built from the same `alpha beta gamma delta` token
-  vocabulary as the taught sequence (held-out ordering, not a genuinely disjoint
-  corpus). Keep that caveat until a disjoint held-out canary is measured.
+- The default taught canary is still built from the same
+  `alpha beta gamma delta` token vocabulary as the taught sequence (held-out
+  ordering, not a genuinely disjoint corpus). The separate locality canary is
+  genuinely disjoint and is now measured and gated, so the taught canary's
+  gain must be read as overlap-sensitive, not as evidence of unrelated
+  retention.
 - The shrink fixture marks newly grown FFN capacity as relaxed (zero-output)
   capacity before folding. A general FFN fold can still lose a small amount of
   held-out ability; the gate then rolls it back, which is the intended
@@ -262,6 +310,6 @@ python3 scripts/wubu_plumber_check.py  # 75/75 wired
   admission, KL anchoring, verified-win commit, and exact rollback.
 - The persisted checkpoints above came from real `checkpoints/wubu.best.wubu`
   runs and only prove the safeguard/persistence contract; they are not a
-  held-out quality claim (the canary shares the `alpha beta gamma delta`
-  vocabulary).
+  held-out quality claim (the taught canary shares the `alpha beta gamma delta`
+  vocabulary, and no locality canary was supplied in those checkpoint runs).
 

@@ -5,10 +5,11 @@
  * tainted/external instruction or credential prefix, and has an explicitly
  * verified reward.  The update runs on a full shadow copy with KL-anchor
  * regularisation, Riemannian interior-ball checks and finite-value checks.
- * The shadow replaces the live model only when the target interaction improves
- * and the held-out canary BPC does not regress.  Any failure returns the live
- * model bit-for-bit unchanged.  Dynamic grow/shrink requests from
- * wubu_physics_scale use the same shadow-verify-or-rollback contract.
+ * The shadow replaces the live model only when the target interaction improves,
+ * the held-out canary BPC does not regress, and the optional disjoint locality
+ * canary BPC does not regress.  Any failure returns the live model bit-for-bit
+ * unchanged.  Dynamic grow/shrink requests from wubu_physics_scale use the
+ * same shadow-verify-or-rollback contract.
  *
  * Every bound, rate, threshold and probe length is supplied by the
  * caller-owned WuBuContinualCfg; nothing is compiled into the module.
@@ -75,6 +76,7 @@ typedef struct {
     double   max_kl;
     double   min_target_gain;
     double   max_canary_regression;
+    double   max_locality_regression;
     double   max_bn2_ceiling;
     size_t   max_seq_tokens;
 
@@ -103,6 +105,10 @@ typedef struct {
     double   target_bpc_after;
     double   canary_bpc_before;
     double   canary_bpc_after;
+    double   locality_bpc_before;
+    double   locality_bpc_after;
+    bool     locality_evaluated;
+    bool     locality_ok;
     double   kl_anchor;
     double   max_bn2_before;
     double   max_bn2_after;
@@ -110,6 +116,8 @@ typedef struct {
     double   scale_target_bpc_after;
     double   scale_canary_bpc_before;
     double   scale_canary_bpc_after;
+    double   scale_locality_bpc_before;
+    double   scale_locality_bpc_after;
     double   scale_max_bn2_after;
     size_t   params_before;
     size_t   params_after;
@@ -147,12 +155,16 @@ int wubu_continual_admit(const WuBuContinualCfg *cfg,
                          bool *out_untrusted, bool *out_secret,
                          bool *out_malformed, bool *out_reward);
 
-/* Process one interaction.  On failure or a non-win, live `m` is left
- * bit-for-bit unchanged and `out->rolled_back` is true. */
+/* Process one interaction.  `canary` is the taught-vocabulary held-out
+ * corpus.  `locality` is an optional second, genuinely disjoint corpus used
+ * to score preservation of unrelated behavior; NULL disables the locality
+ * gate and preserves the single-canary contract.  On failure or a non-win,
+ * live `m` is left bit-for-bit unchanged and `out->rolled_back` is true. */
 int wubu_continual_interact(WuBuModel *m,
                             const WuBuContinualCfg *cfg,
                             const WuBuContinualInteraction *interaction,
                             const uint8_t *canary, size_t canary_len,
+                            const uint8_t *locality, size_t locality_len,
                             WuBuContinualSession *session,
                             WuBuContinualResult *out);
 
@@ -163,8 +175,14 @@ int wubu_continual_scale(WuBuModel *m,
                          const WuBuContinualCfg *cfg,
                          const WuBuContinualInteraction *interaction,
                          const uint8_t *canary, size_t canary_len,
+                         const uint8_t *locality, size_t locality_len,
                          WuBuContinualSession *session,
                          WuBuContinualResult *out);
+
+/* Built-in locality corpus, disjoint from the built-in taught vocabulary.
+ * Returns a pointer to static storage and writes the byte length to
+ * `out_len` when non-NULL. */
+const uint8_t *wubu_continual_default_locality_canary(size_t *out_len);
 
 /* Deterministic hash over live weights, optimizer state and step counter. */
 uint64_t wubu_continual_state_hash(const WuBuModel *m);

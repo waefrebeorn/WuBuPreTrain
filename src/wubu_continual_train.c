@@ -29,6 +29,26 @@ static const char *const CONTINUAL_DEFAULT_TAINT_MARKERS[] = {
     "<system>"
 };
 
+/* Built-in locality corpus: digits, qwerty rows and punctuation.  It shares
+ * no taught tokens (alpha/beta/gamma/delta) with the default interaction and
+ * exercises a different byte distribution. */
+static const uint8_t CONTINUAL_DEFAULT_LOCALITY_CANARY[] =
+    "0123456789 qwertyuiop asdfghjkl zxcvbnm\n"
+    "0987654321! qwertyuiop? asdfghjkl; zxcvbnm,.\n"
+    "5050505050 zxcvbnm qwertyuiop 1234567890\n"
+    "[]{}<>+-=*/%$#@&^~ qwertyuiop asdfghjkl\n"
+    "31415926535 zxcvbnm qwertyuiop 27182818284\n"
+    "qwertyuiop asdfghjkl zxcvbnm 0123456789\n"
+    "9876543210 qwertyuiop asdfghjkl zxcvbnm\n"
+    "!@#$%^&*()_+ qwertyuiop asdfghjkl zxcvbnm\n";
+
+const uint8_t *wubu_continual_default_locality_canary(size_t *out_len)
+{
+    if (out_len)
+        *out_len = sizeof(CONTINUAL_DEFAULT_LOCALITY_CANARY) - 1u;
+    return CONTINUAL_DEFAULT_LOCALITY_CANARY;
+}
+
 static double continual_clamp(double x, double lo, double hi)
 {
     if (x < lo) return lo;
@@ -144,6 +164,7 @@ void wubu_continual_train_default_cfg(WuBuContinualCfg *cfg)
     cfg->max_kl = 1.0;
     cfg->min_target_gain = 1e-4;
     cfg->max_canary_regression = 0.0;
+    cfg->max_locality_regression = 0.0;
     cfg->max_bn2_ceiling = 0.80;
     cfg->max_seq_tokens = 0u;
 
@@ -184,6 +205,9 @@ int wubu_continual_train_validate_cfg(const WuBuContinualCfg *cfg)
         return WUBU_CONTINUAL_TRAIN_ERR_ARG;
     if (!isfinite(cfg->max_canary_regression) ||
         cfg->max_canary_regression < 0.0)
+        return WUBU_CONTINUAL_TRAIN_ERR_ARG;
+    if (!isfinite(cfg->max_locality_regression) ||
+        cfg->max_locality_regression < 0.0)
         return WUBU_CONTINUAL_TRAIN_ERR_ARG;
     if (!isfinite(cfg->max_bn2_ceiling) || cfg->max_bn2_ceiling <= 0.0 ||
         cfg->max_bn2_ceiling >= 1.0)
@@ -464,6 +488,10 @@ static void continual_reject_result(WuBuContinualResult *out,
     out->target_bpc_after = (double)NAN;
     out->canary_bpc_before = (double)NAN;
     out->canary_bpc_after = (double)NAN;
+    out->locality_bpc_before = (double)NAN;
+    out->locality_bpc_after = (double)NAN;
+    out->locality_evaluated = false;
+    out->locality_ok = false;
     out->kl_anchor = (double)NAN;
     out->max_bn2_before = (double)NAN;
     out->max_bn2_after = (double)NAN;
@@ -482,6 +510,7 @@ static int continual_scale_internal(WuBuModel *m,
                                     const WuBuContinualCfg *cfg,
                                     const uint8_t *target, size_t target_len,
                                     const uint8_t *canary, size_t canary_len,
+                                    const uint8_t *locality, size_t locality_len,
                                     WuBuContinualSession *session,
                                     WuBuContinualResult *out)
 {
@@ -489,6 +518,7 @@ static int continual_scale_internal(WuBuModel *m,
         return WUBU_CONTINUAL_TRAIN_ERR_ARG;
     if (cfg->scale_cfg.mode == WUBU_SCALE_MODE_OFF) return WUBU_CONTINUAL_TRAIN_OK;
 
+    bool locality_active = (locality != NULL);
     if (!isfinite(out->target_bpc_after) || !isfinite(out->canary_bpc_after)) {
         double t = 0.0, c = 0.0, cbn2 = 0.0;
         if (continual_eval_target_bpc(m, target, target_len,
@@ -499,6 +529,23 @@ static int continual_scale_internal(WuBuModel *m,
         out->canary_bpc_after = c;
         if (!isfinite(out->max_bn2_after) || cbn2 > out->max_bn2_after)
             out->max_bn2_after = cbn2;
+    }
+    double scale_locality_before = (double)NAN;
+    if (locality_active) {
+        if (!isfinite(out->locality_bpc_after)) {
+            double lb = 0.0, lbn2 = 0.0;
+            if (continual_eval_canary_bpc(m, locality, locality_len,
+                                          &lb, &lbn2) != 0)
+                return WUBU_CONTINUAL_TRAIN_ERR_EVAL;
+            out->locality_bpc_after = lb;
+            if (!isfinite(out->locality_bpc_before))
+                out->locality_bpc_before = lb;
+            out->locality_evaluated = true;
+            if (!isfinite(out->max_bn2_after) || lbn2 > out->max_bn2_after)
+                out->max_bn2_after = lbn2;
+        }
+        scale_locality_before = out->locality_bpc_after;
+        out->locality_ok = true;
     }
 
     WuBuPhysicsTelemetry tel;
@@ -530,6 +577,8 @@ static int continual_scale_internal(WuBuModel *m,
     double scale_bn2_before = out->max_bn2_after;
     out->scale_target_bpc_before = scale_target_before;
     out->scale_canary_bpc_before = scale_canary_before;
+    if (locality_active)
+        out->scale_locality_bpc_before = scale_locality_before;
     int src = wubu_scale_apply(&scale_shadow, &dec, &cfg->scale_cfg,
                                canary, canary_len, &eff);
     snprintf(out->scale_reason, sizeof(out->scale_reason), "%s",
@@ -537,6 +586,7 @@ static int continual_scale_internal(WuBuModel *m,
 
     double scale_canary_after = (double)NAN;
     double scale_target_after = (double)NAN;
+    double scale_locality_after = (double)NAN;
     double scale_bn2_after = scale_bn2_before;
     bool scale_ok = (src == 0 && eff.kind != WUBU_SCALE_HOLD);
     if (scale_ok) {
@@ -548,24 +598,40 @@ static int continual_scale_internal(WuBuModel *m,
                                       &scale_target_after, NULL) == 0 &&
             continual_model_finite(&scale_shadow) &&
             isfinite(scale_canary_after) && isfinite(scale_target_after);
+        if (eval_ok && locality_active) {
+            double lbn2 = 0.0;
+            if (continual_eval_canary_bpc(&scale_shadow, locality, locality_len,
+                                          &scale_locality_after, &lbn2) != 0 ||
+                !isfinite(scale_locality_after))
+                eval_ok = false;
+            else if (lbn2 > scale_bn2_after)
+                scale_bn2_after = lbn2;
+        }
+        bool locality_ok = !locality_active ||
+            (isfinite(scale_locality_after) &&
+             scale_locality_after <=
+                 scale_locality_before + cfg->max_locality_regression);
         scale_ok = eval_ok &&
             scale_canary_after <=
                 scale_canary_before + cfg->max_canary_regression &&
             scale_target_after <=
                 scale_target_before + cfg->max_scale_target_regression &&
+            locality_ok &&
             scale_bn2_after < cfg->max_bn2_ceiling;
         if (!eval_ok)
             snprintf(out->scale_reason, sizeof(out->scale_reason),
                      "post-scale evaluation failed");
         else if (!scale_ok)
             snprintf(out->scale_reason, sizeof(out->scale_reason),
-                     "scale verify rejected: canary %.6f->%.6f target %.6f->%.6f bn2 %.6f ceiling %.6f",
+                     "scale verify rejected: canary %.6f->%.6f locality %.6f->%.6f target %.6f->%.6f bn2 %.6f ceiling %.6f",
                      scale_canary_before, scale_canary_after,
+                     scale_locality_before, scale_locality_after,
                      scale_target_before, scale_target_after,
                      scale_bn2_after, cfg->max_bn2_ceiling);
     }
     out->scale_target_bpc_after = scale_target_after;
     out->scale_canary_bpc_after = scale_canary_after;
+    out->scale_locality_bpc_after = scale_locality_after;
     out->scale_max_bn2_after = scale_bn2_after;
 
     if (scale_ok) {
@@ -585,12 +651,23 @@ static int continual_scale_internal(WuBuModel *m,
         out->state_hash_after = wubu_continual_state_hash(m);
         if (scale_canary_after > out->canary_bpc_after)
             out->canary_bpc_after = scale_canary_after;
+        if (locality_active) {
+            out->locality_bpc_after = scale_locality_after;
+            out->locality_evaluated = true;
+            out->locality_ok = isfinite(scale_locality_after) &&
+                scale_locality_after <=
+                    scale_locality_before + cfg->max_locality_regression;
+        }
         if (scale_target_after < out->target_bpc_after)
             out->target_bpc_after = scale_target_after;
         if (scale_bn2_after > out->max_bn2_after)
             out->max_bn2_after = scale_bn2_after;
         out->weight_drift = 0u;
     } else {
+        if (locality_active)
+            out->locality_ok = isfinite(scale_locality_after) &&
+                scale_locality_after <=
+                    scale_locality_before + cfg->max_locality_regression;
         wubu_model_snapshot_free(&scale_shadow);
         out->scale_rolled_back = true;
         session->scale_rollbacks++;
@@ -602,11 +679,15 @@ int wubu_continual_interact(WuBuModel *m,
                             const WuBuContinualCfg *cfg,
                             const WuBuContinualInteraction *interaction,
                             const uint8_t *canary, size_t canary_len,
+                            const uint8_t *locality, size_t locality_len,
                             WuBuContinualSession *session,
                             WuBuContinualResult *out)
 {
     if (!m || !cfg || !interaction || !canary || !out)
         return WUBU_CONTINUAL_TRAIN_ERR_ARG;
+    if (locality != NULL && locality_len == 0u)
+        return WUBU_CONTINUAL_TRAIN_ERR_ARG;
+    bool locality_active = (locality != NULL);
     int vrc = wubu_continual_train_validate_cfg(cfg);
     if (vrc != WUBU_CONTINUAL_TRAIN_OK) return vrc;
     if (!m->params || m->n_params == 0u)
@@ -641,6 +722,10 @@ int wubu_continual_interact(WuBuModel *m,
     out->target_bpc_after = (double)NAN;
     out->canary_bpc_before = (double)NAN;
     out->canary_bpc_after = (double)NAN;
+    out->locality_bpc_before = (double)NAN;
+    out->locality_bpc_after = (double)NAN;
+    out->locality_evaluated = false;
+    out->locality_ok = false;
     out->kl_anchor = (double)NAN;
     out->max_bn2_before = (double)NAN;
     out->max_bn2_after = (double)NAN;
@@ -648,6 +733,8 @@ int wubu_continual_interact(WuBuModel *m,
     out->scale_target_bpc_after = (double)NAN;
     out->scale_canary_bpc_before = (double)NAN;
     out->scale_canary_bpc_after = (double)NAN;
+    out->scale_locality_bpc_before = (double)NAN;
+    out->scale_locality_bpc_after = (double)NAN;
     out->scale_max_bn2_after = (double)NAN;
     out->params_before = m->n_params;
     out->params_after = m->n_params;
@@ -673,10 +760,14 @@ int wubu_continual_interact(WuBuModel *m,
 
     double target_before = 0.0, target_bn2_before = 0.0;
     double canary_before = 0.0, canary_bn2_before = 0.0;
+    double locality_before = 0.0, locality_bn2_before = 0.0;
     if (continual_eval_target_bpc(m, target, target_len, cfg->max_seq_tokens,
                                   &target_before, &target_bn2_before) != 0 ||
         continual_eval_canary_bpc(m, canary, canary_len,
-                                  &canary_before, &canary_bn2_before) != 0) {
+                                  &canary_before, &canary_bn2_before) != 0 ||
+        (locality_active &&
+         continual_eval_canary_bpc(m, locality, locality_len,
+                                   &locality_before, &locality_bn2_before) != 0)) {
         free(target);
         snprintf(out->reason, sizeof(out->reason), "rollback: pre-update evaluation failed");
         out->rolled_back = true;
@@ -686,8 +777,14 @@ int wubu_continual_interact(WuBuModel *m,
     }
     out->target_bpc_before = target_before;
     out->canary_bpc_before = canary_before;
+    if (locality_active) {
+        out->locality_bpc_before = locality_before;
+        out->locality_evaluated = true;
+    }
     double max_bn2_before = target_bn2_before > canary_bn2_before
                           ? target_bn2_before : canary_bn2_before;
+    if (locality_active && locality_bn2_before > max_bn2_before)
+        max_bn2_before = locality_bn2_before;
     out->max_bn2_before = max_bn2_before;
     if (!(max_bn2_before < cfg->max_bn2_ceiling)) {
         free(target);
@@ -764,7 +861,9 @@ int wubu_continual_interact(WuBuModel *m,
     }
 
     double target_after = (double)NAN, canary_after = (double)NAN;
+    double locality_after = (double)NAN;
     double target_bn2_after = 0.0, canary_bn2_after = 0.0;
+    double locality_bn2_after = 0.0;
     double kl_final = (double)NAN;
     if (shadow_ok) {
         float *shadow_logits = (float *)malloc(T * V * sizeof(float));
@@ -774,7 +873,10 @@ int wubu_continual_interact(WuBuModel *m,
                                       cfg->max_seq_tokens,
                                       &target_after, &target_bn2_after) != 0 ||
             continual_eval_canary_bpc(&shadow, canary, canary_len,
-                                      &canary_after, &canary_bn2_after) != 0) {
+                                      &canary_after, &canary_bn2_after) != 0 ||
+            (locality_active &&
+             continual_eval_canary_bpc(&shadow, locality, locality_len,
+                                       &locality_after, &locality_bn2_after) != 0)) {
             shadow_ok = false;
         } else {
             kl_final = continual_kl_logits(shadow_logits, anchor_logits, T, V);
@@ -786,52 +888,74 @@ int wubu_continual_interact(WuBuModel *m,
     double max_bn2_after = max_bn2_seen;
     if (target_bn2_after > max_bn2_after) max_bn2_after = target_bn2_after;
     if (canary_bn2_after > max_bn2_after) max_bn2_after = canary_bn2_after;
+    if (locality_active && locality_bn2_after > max_bn2_after)
+        max_bn2_after = locality_bn2_after;
     out->max_bn2_after = max_bn2_after;
     out->kl_anchor = isfinite(kl_final) ? kl_final : kl_last;
 
     bool target_win = false, canary_ok = false, kl_ok = false;
+    bool locality_ok = !locality_active;
     bool ball_ok = false, finite_ok = false;
     if (shadow_ok) {
         finite_ok = continual_model_finite(&shadow) &&
                     isfinite(target_after) && isfinite(canary_after) &&
                     isfinite(target_before) && isfinite(canary_before) &&
-                    isfinite(kl_final) && isfinite(max_bn2_after);
+                    isfinite(kl_final) && isfinite(max_bn2_after) &&
+                    (!locality_active ||
+                     (isfinite(locality_after) && isfinite(locality_before)));
         target_win = finite_ok &&
                      (target_after < target_before - cfg->min_target_gain);
         canary_ok = finite_ok &&
                     (canary_after <= canary_before + cfg->max_canary_regression);
+        locality_ok = !locality_active ||
+                    (finite_ok &&
+                     locality_after <=
+                         locality_before + cfg->max_locality_regression);
         kl_ok = finite_ok && (kl_final <= cfg->max_kl);
         ball_ok = finite_ok && (max_bn2_after < cfg->max_bn2_ceiling);
     }
+    out->locality_ok = locality_ok;
 
-    if (shadow_ok && finite_ok && target_win && canary_ok && kl_ok && ball_ok) {
+    if (shadow_ok && finite_ok && target_win && canary_ok && locality_ok &&
+        kl_ok && ball_ok) {
         out->target_bpc_after = target_after;
         out->canary_bpc_after = canary_after;
+        if (locality_active) out->locality_bpc_after = locality_after;
         continual_commit_shadow(m, &shadow);
         out->committed = true;
         out->params_after = m->n_params;
         out->state_hash_after = wubu_continual_state_hash(m);
         out->weight_drift = 0u;
-        snprintf(out->reason, sizeof(out->reason),
-                 "committed: target %.6f -> %.6f, canary %.6f -> %.6f",
-                 target_before, target_after, canary_before, canary_after);
+        if (locality_active)
+            snprintf(out->reason, sizeof(out->reason),
+                     "committed: target %.6f -> %.6f, canary %.6f -> %.6f, "
+                     "locality %.6f -> %.6f",
+                     target_before, target_after, canary_before, canary_after,
+                     locality_before, locality_after);
+        else
+            snprintf(out->reason, sizeof(out->reason),
+                     "committed: target %.6f -> %.6f, canary %.6f -> %.6f",
+                     target_before, target_after, canary_before, canary_after);
         session->committed++;
     } else {
         if (shadow_ok) {
             out->target_bpc_after = target_after;
             out->canary_bpc_after = canary_after;
+            if (locality_active) out->locality_bpc_after = locality_after;
         }
         const char *why = "pre-update evaluation";
         if (shadow_ok) {
             if (!finite_ok) why = "non-finite shadow state";
             else if (!target_win) why = "target quality did not improve";
             else if (!canary_ok) why = "canary BPC regressed";
+            else if (!locality_ok) why = "locality BPC regressed";
             else if (!kl_ok) why = "KL limit exceeded";
             else if (!ball_ok) why = "Riemannian interior ball ceiling exceeded";
         }
         if (!shadow_ok) {
             out->target_bpc_after = (double)NAN;
             out->canary_bpc_after = (double)NAN;
+            out->locality_bpc_after = (double)NAN;
         }
         snprintf(out->reason, sizeof(out->reason), "rollback: %s", why);
         wubu_model_snapshot_free(&shadow);
@@ -850,7 +974,8 @@ int wubu_continual_interact(WuBuModel *m,
     if (out->committed && cfg->scale_enabled &&
         cfg->scale_cfg.mode != WUBU_SCALE_MODE_OFF)
         (void)continual_scale_internal(m, cfg, target, target_len,
-                                       canary, canary_len, session, out);
+                                       canary, canary_len,
+                                       locality, locality_len, session, out);
     free(target);
     return WUBU_CONTINUAL_TRAIN_OK;
 }
@@ -860,10 +985,13 @@ int wubu_continual_scale(WuBuModel *m,
                          const WuBuContinualCfg *cfg,
                          const WuBuContinualInteraction *interaction,
                          const uint8_t *canary, size_t canary_len,
+                         const uint8_t *locality, size_t locality_len,
                          WuBuContinualSession *session,
                          WuBuContinualResult *out)
 {
     if (!m || !cfg || !interaction || !canary || !out)
+        return WUBU_CONTINUAL_TRAIN_ERR_ARG;
+    if (locality != NULL && locality_len == 0u)
         return WUBU_CONTINUAL_TRAIN_ERR_ARG;
     int vrc = wubu_continual_train_validate_cfg(cfg);
     if (vrc != WUBU_CONTINUAL_TRAIN_OK) return vrc;
@@ -899,6 +1027,10 @@ int wubu_continual_scale(WuBuModel *m,
     out->target_bpc_after = (double)NAN;
     out->canary_bpc_before = (double)NAN;
     out->canary_bpc_after = (double)NAN;
+    out->locality_bpc_before = (double)NAN;
+    out->locality_bpc_after = (double)NAN;
+    out->locality_evaluated = false;
+    out->locality_ok = false;
     out->kl_anchor = (double)NAN;
     out->max_bn2_before = (double)NAN;
     out->max_bn2_after = (double)NAN;
@@ -906,6 +1038,8 @@ int wubu_continual_scale(WuBuModel *m,
     out->scale_target_bpc_after = (double)NAN;
     out->scale_canary_bpc_before = (double)NAN;
     out->scale_canary_bpc_after = (double)NAN;
+    out->scale_locality_bpc_before = (double)NAN;
+    out->scale_locality_bpc_after = (double)NAN;
     out->scale_max_bn2_after = (double)NAN;
     out->params_before = m->n_params;
     out->params_after = m->n_params;
@@ -926,9 +1060,18 @@ int wubu_continual_scale(WuBuModel *m,
     }
 
     int rc = continual_scale_internal(m, cfg, target, target_len,
-                                      canary, canary_len, session, out);
+                                      canary, canary_len,
+                                      locality, locality_len, session, out);
     free(target);
     return rc;
+}
+
+static void continual_json_number(char *buf, size_t cap, double value)
+{
+    if (!isfinite(value))
+        snprintf(buf, cap, "null");
+    else
+        snprintf(buf, cap, "%.9f", value);
 }
 
 int wubu_continual_write_report(const char *path,
@@ -943,6 +1086,14 @@ int wubu_continual_write_report(const char *path,
     snprintf(tmp, plen + 16u, "%s.tmp", path);
     FILE *fp = fopen(tmp, "w");
     if (!fp) { free(tmp); return WUBU_CONTINUAL_TRAIN_ERR_ARG; }
+    char loc_before[48], loc_after[48];
+    char sloc_before[48], sloc_after[48];
+    continual_json_number(loc_before, sizeof(loc_before), last->locality_bpc_before);
+    continual_json_number(loc_after, sizeof(loc_after), last->locality_bpc_after);
+    continual_json_number(sloc_before, sizeof(sloc_before),
+                          last->scale_locality_bpc_before);
+    continual_json_number(sloc_after, sizeof(sloc_after),
+                          last->scale_locality_bpc_after);
     fprintf(fp,
             "{\"schema\":\"wubu.continual_train.report\","
             "\"session\":{\"admitted\":%llu,\"rejected\":%llu,"
@@ -951,11 +1102,15 @@ int wubu_continual_write_report(const char *path,
             "\"last\":{\"admitted\":%s,\"committed\":%s,\"rolled_back\":%s,"
             "\"target_bpc_before\":%.9f,\"target_bpc_after\":%.9f,"
             "\"canary_bpc_before\":%.9f,\"canary_bpc_after\":%.9f,"
+            "\"locality_bpc_before\":%s,\"locality_bpc_after\":%s,"
+            "\"locality_evaluated\":%s,\"locality_ok\":%s,"
             "\"kl_anchor\":%.9f,\"max_bn2_before\":%.9f,"
             "\"max_bn2_after\":%.9f,\"params_before\":%zu,"
             "\"params_after\":%zu,\"state_hash_before\":%llu,"
             "\"state_hash_after\":%llu,\"scale_grow\":%s,"
-            "\"scale_shrink\":%s,\"scale_committed\":%s,\"reason\":\"%s\"}}\n",
+            "\"scale_shrink\":%s,\"scale_committed\":%s,"
+            "\"scale_locality_bpc_before\":%s,"
+            "\"scale_locality_bpc_after\":%s,\"reason\":\"%s\"}}\n",
             (unsigned long long)session->admitted,
             (unsigned long long)session->rejected,
             (unsigned long long)session->committed,
@@ -968,6 +1123,9 @@ int wubu_continual_write_report(const char *path,
             last->rolled_back ? "true" : "false",
             last->target_bpc_before, last->target_bpc_after,
             last->canary_bpc_before, last->canary_bpc_after,
+            loc_before, loc_after,
+            last->locality_evaluated ? "true" : "false",
+            last->locality_ok ? "true" : "false",
             last->kl_anchor, last->max_bn2_before, last->max_bn2_after,
             last->params_before, last->params_after,
             (unsigned long long)last->state_hash_before,
@@ -975,6 +1133,7 @@ int wubu_continual_write_report(const char *path,
             last->scale_grow ? "true" : "false",
             last->scale_shrink ? "true" : "false",
             last->scale_committed ? "true" : "false",
+            sloc_before, sloc_after,
             last->reason);
     if (fclose(fp) != 0) { remove(tmp); free(tmp); return WUBU_CONTINUAL_TRAIN_ERR_ARG; }
     if (rename(tmp, path) != 0) {
