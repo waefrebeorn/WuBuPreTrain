@@ -105,7 +105,7 @@ echo "[wubu-gpu] mode=$MODE san=$SAN compiler=$CC_BIN"
 DEVICE_OBJ=""
 if [ "$MODE" = "cuda" ]; then
   nvcc -std=c++17 -O3 -Xcompiler -Wall,-Wextra,-Werror \
-    -DWUBU_USE_CUDA -Iinclude -Isrc \
+    -DWUBU_USE_CUDA -Iinclude -Isrc -arch=compute_80 -code=compute_80 \
     -c src/wubu_gpu_kernels.cu -o "$OBJ_DIR/wubu_gpu_kernels.o"
   DEVICE_OBJ="$OBJ_DIR/wubu_gpu_kernels.o"
 elif [ "$MODE" = "hip" ]; then

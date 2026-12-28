@@ -1087,9 +1087,9 @@ int wubu_gpu_run_step(const WuBuGpuStepConfig *cfg, WuBuGpuStepResult *out)
     rcfg.block_size = cfg->block_size;
 
     WuBuGpuGemmConfig gcfg;
-    gcfg.tile_m = cfg->block_size;
-    gcfg.tile_n = cfg->block_size;
-    gcfg.tile_k = cfg->block_size;
+    gcfg.tile_m = cfg->block_size <= 32u ? cfg->block_size : 32u;
+    gcfg.tile_n = cfg->block_size <= 32u ? cfg->block_size : 32u;
+    gcfg.tile_k = cfg->block_size <= 32u ? cfg->block_size : 32u;
 
     double initial_loss = 0.0;
     double final_loss = 0.0;

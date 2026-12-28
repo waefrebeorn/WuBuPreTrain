@@ -389,7 +389,7 @@ extern "C" int wubu_cuda_describe_device(int index, WuBuGpuDeviceInfo *info)
     cudaDeviceProp prop;
     memset(&prop, 0, sizeof(prop));
     if (cudaGetDeviceProperties(&prop, index) != cudaSuccess) return -1;
-    snprintf(info->name, sizeof(info->name), "%s", prop.name);
+    snprintf(info->name, sizeof(info->name), "%.127s", prop.name);
     snprintf(info->vendor, sizeof(info->vendor), "%s", "nvidia");
     info->global_mem_bytes = (size_t)prop.totalGlobalMem;
     info->compute_major = prop.major;
