@@ -985,11 +985,6 @@ def _make_haystack_text(target_bytes, seed):
     return " ".join(parts)[:target_bytes]
 
 
-def _niah_bucket(depth):
-    """Resident window covers the first 75% of the haystack; deeper pages are paged out."""
-    return "evicted_paged" if float(depth) >= 0.75 else "resident"
-
-
 def _offline_niah_single_items(probe_bytes=512, depths=(0.1, 0.5, 0.9)):
     needles = [
         ("ALPHA-7391", "BETA-2048", "GAMMA-5519", "DELTA-9920"),
@@ -1006,7 +1001,10 @@ def _offline_niah_single_items(probe_bytes=512, depths=(0.1, 0.5, 0.9)):
         prompt = doc + "\nQuestion: What is the secret launch code for sector %d?\nAnswer:" % (idx + 1)
         item = _mc_item(prompt, [gold_code, d1, d2, d3], 0)
         item["depth"] = float(depth)
-        item["bucket"] = _niah_bucket(depth)
+        # This probe feeds the full document to wubu_fast --eval-logprobs and
+        # never evicts or reloads a page, so it carries no paged bucket.  Real
+        # resident-vs-evicted recall is measured by the paged NIAH harness in
+        # scripts/wubu_longctx_1m_live.py.
         items.append(item)
     return items
 
@@ -4314,7 +4312,15 @@ def _run_self_test():
     shallow_probe = _offline_niah_single_items(probe_bytes=512, depths=(0.2, 0.4, 0.6))
     assert deep_probe[0]["prompt"].index("PASSKEY") != shallow_probe[0]["prompt"].index("PASSKEY"), \
         "--niah-depths did not change needle placement"
-    assert deep_probe[2]["bucket"] == "evicted_paged" and deep_probe[0]["bucket"] == "resident"
+    # The unpaged probe must not invent resident/evicted buckets from a depth
+    # label; paged recall comes from the live paged NIAH harness.
+    assert all("bucket" not in item for item in deep_probe)
+    aggregate = _aggregate_outcomes([
+        {"correct_norm": True, "correct_raw": True, "random_baseline": 25.0,
+         "canonical_bpc": None, "bucket": item.get("bucket")}
+        for item in deep_probe
+    ])
+    assert "resident_recall" not in aggregate and "evicted_paged_recall" not in aggregate
     multi3 = _offline_niah_multi_items(probe_bytes=256, n_needles=3)
     multi6 = _offline_niah_multi_items(probe_bytes=256, n_needles=6)
     assert "sum of all 3 needle" in multi3[0]["prompt"]

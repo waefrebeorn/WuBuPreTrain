@@ -7,18 +7,25 @@ This runner evaluates the long-context path of ``wubu_fast`` end to end:
      real ``.wubu`` checkpoint through ``wubu_fast --eval-logprobs``.  Each
      haystack plants several needles at different depths and each needle gets a
      4-way query; accuracy is compared against the 25% chance baseline with a
-     one-sided binomial test.
-  2. ``paged_kv_curve`` -- the WuBuKVFS pager needle benchmark swept over
+     one-sided binomial test.  This path feeds the full prompt to the model and
+     never evicts or reloads a page, so it is reported as ``unpaged``.
+  2. ``checkpoint_niah_paged`` -- the paged execution harness.  The haystack is
+     split into byte pages written to disk, only a resident tail stays in RAM,
+     and the remaining pages are evicted.  Evicted needles are scored only after
+     their page has been retrieved and re-read from disk.  The report splits
+     ``resident_recall`` from ``evicted_paged_recall`` and counts every
+     eviction/reload so a depth label can never stand in for real paging.
+  3. ``paged_kv_curve`` -- the WuBuKVFS pager needle benchmark swept over
      quantization modes and page sizes up to the full 1,048,576-token window.
      Every point records measured ``bytes_per_token`` (page bytes written /
      haystack tokens) and top-1 / top-k recall so the KV bytes/token vs recall
      curve is generated from measured data.
-  3. ``gate_ag`` -- the live two-regime paged-KV recall benchmark
+  4. ``gate_ag`` -- the live two-regime paged-KV recall benchmark
      (``wubu_fast --kv-recall-bench``), exactly the Gate AG report schema.
-  4. ``streaming_output`` -- ``wubu_fast --stream-gen`` bounded-ring streaming
+  5. ``streaming_output`` -- ``wubu_fast --stream-gen`` bounded-ring streaming
      generation.  Up to 524,288 output tokens can be requested; emission is
      streamed with a bounded output ring.
-  5. ``sniff`` -- the live D10/D11/D12 sniff suite (Gate S) on the same real
+  6. ``sniff`` -- the live D10/D11/D12 sniff suite (Gate S) on the same real
      checkpoint.  Each charge stays ``CONFIRMED_WEAKNESS`` until that real
      checkpoint clears chance at p < 0.05.
 
@@ -37,11 +44,15 @@ import json
 import math
 import os
 import random
+import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+import zlib
+from collections import OrderedDict
 from pathlib import Path
 
 SCHEMA = "wubu.longctx_1m_live/1"
@@ -242,6 +253,9 @@ def build_niah_ruler(context_bytes: int, n_needles: int, seed: int,
         sentence = " The archive %s holds secret %s. " % (needle["key"], needle["value"])
         document = document[:needle["pos"]] + sentence + document[needle["pos"]:]
 
+    for needle in needles:
+        needle["doc_pos"] = document.find(needle["key"])
+
     values = [needle["value"] for needle in needles]
     queries = []
     for needle in needles:
@@ -264,7 +278,8 @@ def build_niah_ruler(context_bytes: int, n_needles: int, seed: int,
             "gold": choices.index(needle["value"]),
             "gold_value": needle["value"],
         })
-    return {"context_bytes": len(document), "needles": needles, "queries": queries}
+    return {"context_bytes": len(document), "document": document,
+            "needles": needles, "queries": queries}
 
 
 def _parse_logprob_records(stdout: str, expected: int) -> list[dict]:
@@ -372,6 +387,320 @@ def run_checkpoint_niah_ruler(bin_path: Path, checkpoint: Path,
         "alpha": ALPHA,
         "above_chance_at_alpha": bool(above_chance),
         "status": ("LIVE_ABOVE_CHANCE" if above_chance else "CONFIRMED_WEAKNESS"),
+        "per_context": per_context,
+        "elapsed_s": round(elapsed_total, 4),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Paged execution harness: real disk pages, eviction, reload, two regimes
+# ---------------------------------------------------------------------------
+
+_PAGE_HEADER = "<II"
+_PAGE_HEADER_BYTES = struct.calcsize(_PAGE_HEADER)
+_PAGE_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
+
+
+def _page_tokens(text: str) -> set[str]:
+    return set(_PAGE_TOKEN_RE.findall(text.lower()))
+
+
+class PagedTextStore:
+    """Disk-backed byte-page store with CRC32 integrity and LRU eviction.
+
+    Every haystack page is written to its own file (length + CRC32 header +
+    payload).  At most ``resident_pages`` payloads live in RAM; writing beyond
+    the budget evicts the least-recently-used page and counts the eviction.
+    Reading an evicted page re-opens the file, verifies the CRC and increments
+    ``reloads`` / ``disk_reads`` / ``bytes_read`` before pinning it back in RAM.
+    """
+
+    def __init__(self, directory, page_bytes: int, resident_pages: int,
+                 pinned_ids=None):
+        self.directory = Path(directory)
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.page_bytes = int(page_bytes)
+        self.resident_pages = max(1, int(resident_pages))
+        self.pinned_ids: set[int] = {int(pid) for pid in (pinned_ids or ())}
+        self._resident: OrderedDict[int, str] = OrderedDict()
+        self._tokens: dict[int, set[str]] = {}
+        self.pages_written = 0
+        self.evictions = 0
+        self.reloads = 0
+        self.disk_reads = 0
+        self.bytes_written = 0
+        self.bytes_read = 0
+        self.crc_failures = 0
+
+    def _path(self, page_id: int):
+        return self.directory / ("page_%08d.bin" % int(page_id))
+
+    def _pin(self, page_id: int, text: str) -> None:
+        self._resident[page_id] = text
+        self._resident.move_to_end(page_id)
+        while len(self._resident) > self.resident_pages:
+            victim = None
+            for candidate in self._resident:
+                if candidate not in self.pinned_ids:
+                    victim = candidate
+                    break
+            if victim is None:
+                break
+            del self._resident[victim]
+            self.evictions += 1
+
+    def write(self, page_id: int, text: str) -> None:
+        payload = text.encode("utf-8")
+        header = struct.pack(_PAGE_HEADER, len(payload),
+                             zlib.crc32(payload) & 0xFFFFFFFF)
+        blob = header + payload
+        self._path(page_id).write_bytes(blob)
+        self.bytes_written += len(blob)
+        self.pages_written += 1
+        self._tokens[int(page_id)] = _page_tokens(text)
+        self._pin(int(page_id), text)
+
+    def is_resident(self, page_id: int) -> bool:
+        return int(page_id) in self._resident
+
+    def resident_ids(self) -> list[int]:
+        return sorted(self._resident)
+
+    def read(self, page_id: int):
+        """Return ``(text, reloaded_from_disk)`` for ``page_id``."""
+        page_id = int(page_id)
+        if page_id in self._resident:
+            self._resident.move_to_end(page_id)
+            return self._resident[page_id], False
+        blob = self._path(page_id).read_bytes()
+        self.disk_reads += 1
+        self.bytes_read += len(blob)
+        if len(blob) < _PAGE_HEADER_BYTES:
+            self.crc_failures += 1
+            raise ValueError("page %d truncated" % page_id)
+        length, crc = struct.unpack(_PAGE_HEADER, blob[:_PAGE_HEADER_BYTES])
+        payload = blob[_PAGE_HEADER_BYTES:]
+        if len(payload) != length or (zlib.crc32(payload) & 0xFFFFFFFF) != crc:
+            self.crc_failures += 1
+            raise ValueError("page %d failed CRC32 check" % page_id)
+        text = payload.decode("utf-8")
+        self.reloads += 1
+        self._pin(page_id, text)
+        return text, True
+
+    def retrieve(self, query: str, top_k: int) -> list[int]:
+        wanted = _page_tokens(query)
+        if not wanted or top_k <= 0:
+            return []
+        scored = []
+        for page_id, tokens in self._tokens.items():
+            overlap = len(wanted & tokens)
+            if overlap > 0:
+                scored.append((-overlap, page_id))
+        scored.sort()
+        return [page_id for _neg, page_id in scored[:int(top_k)]]
+
+
+def _bucket_accuracy(correct: int, total: int, chance: float) -> dict:
+    p_value = binomial_upper_tail(correct, total, chance) if total else None
+    return {
+        "correct": int(correct),
+        "n": int(total),
+        "accuracy_pct": _pct(correct, total),
+        "p_value": None if p_value is None else round(p_value, 8),
+        "above_chance": bool(p_value is not None and p_value < ALPHA),
+    }
+
+
+def run_checkpoint_niah_paged(bin_path: Path, checkpoint: Path,
+                              context_bytes: list[int], n_needles: int,
+                              seed: int, timeout: float,
+                              page_bytes: int = 512,
+                              resident_frac: float = 0.25,
+                              top_k: int = 1,
+                              depths: list[float] | None = None,
+                              extra_args: list[str] | None = None,
+                              scorer=None) -> dict:
+    """Score NIAH through a real disk page store that evicts and reloads pages.
+
+    The haystack document is split into ``page_bytes`` pages written to disk.
+    Only ``ceil(pages * resident_frac)`` tail pages stay in RAM.  A resident
+    needle is scored from the resident working set; an evicted needle is
+    retrieved from the page index, re-read from disk (``reloads`` /
+    ``disk_reads``) and scored from the resident pages plus the reloaded page.
+    ``scorer`` defaults to :func:`score_choices`; tests inject a stub.
+    """
+    if page_bytes < 1:
+        raise ValueError("page_bytes must be >= 1")
+    if not 0.0 < float(resident_frac) <= 1.0:
+        raise ValueError("resident_frac must lie in (0, 1]")
+    if top_k < 1:
+        raise ValueError("top_k must be >= 1")
+    if depths is None:
+        depths = [(i + 1.0) / (n_needles + 1.0) for i in range(n_needles)]
+
+    def _run_scorer(groups):
+        if scorer is not None:
+            return scorer(groups)
+        return score_choices(bin_path, checkpoint, groups,
+                             timeout=timeout, extra_args=extra_args)
+
+    chance = CHANCE_FOUR_CHOICE_PCT / 100.0
+    totals = {
+        "resident_correct": 0, "resident_total": 0,
+        "evicted_correct": 0, "evicted_total": 0,
+        "pages_written": 0, "evictions": 0, "reloads": 0,
+        "disk_reads": 0, "bytes_written": 0, "bytes_read": 0,
+        "evicted_reloaded_confirmed": 0, "retrieval_hits": 0,
+    }
+    per_context = []
+    elapsed_total = 0.0
+    work_root = tempfile.mkdtemp(prefix="wubu_paged_niah_")
+    try:
+        for index, context_size in enumerate(context_bytes):
+            built = build_niah_ruler(context_size, n_needles,
+                                     seed + index * 7919, depths=depths)
+            document = built["document"]
+            pages = [document[start:start + page_bytes]
+                     for start in range(0, len(document), page_bytes)]
+            resident_pages = max(1, int(math.ceil(len(pages) * resident_frac)))
+            store = PagedTextStore(Path(work_root) / ("ctx_%d" % index),
+                                   page_bytes, resident_pages)
+            for page_id, text in enumerate(pages):
+                store.write(page_id, text)
+            evictions_after_fill = store.evictions
+            resident_tail = store.resident_ids()
+            store.pinned_ids = set(resident_tail)
+            store.resident_pages = resident_pages + top_k
+            resident_prefix = "".join(store.read(pid)[0] for pid in resident_tail)
+
+            groups = []
+            records = []
+            for needle, query in zip(built["needles"], built["queries"]):
+                needle_page = needle["doc_pos"] // page_bytes
+                was_resident = needle_page in resident_tail
+                retrieved_pages = []
+                reloaded_page_ids = []
+                tail = ("\nQuestion: What is the secret for archive %s?\nAnswer:"
+                        % needle["key"])
+                if was_resident:
+                    regime = "resident"
+                    prompt = resident_prefix + tail
+                    needle_reloaded = False
+                else:
+                    regime = "evicted"
+                    retrieved_pages = store.retrieve(needle["key"], top_k)
+                    reloaded_parts = []
+                    for pid in retrieved_pages:
+                        text, from_disk = store.read(pid)
+                        reloaded_parts.append(text)
+                        if from_disk:
+                            reloaded_page_ids.append(pid)
+                    prompt = resident_prefix + "".join(reloaded_parts) + tail
+                    needle_reloaded = needle_page in reloaded_page_ids
+                groups.append({
+                    "prompt": prompt,
+                    "choices": query["choices"],
+                    "gold": query["gold"],
+                })
+                records.append({
+                    "key": needle["key"],
+                    "depth": needle["depth"],
+                    "needle_page": needle_page,
+                    "regime": regime,
+                    "resident_at_query": was_resident,
+                    "retrieved_pages": retrieved_pages,
+                    "reloaded_pages": reloaded_page_ids,
+                    "needle_reloaded_from_disk": needle_reloaded,
+                    "prompt_bytes": len(prompt),
+                })
+
+            results, elapsed = _run_scorer(groups)
+            elapsed_total += elapsed
+            for record, query, result in zip(records, built["queries"], results):
+                record["correct"] = bool(result["chosen"] == query["gold"])
+                record["margin"] = round(float(result["margin"]), 6)
+                if record["regime"] == "resident":
+                    totals["resident_total"] += 1
+                    totals["resident_correct"] += int(record["correct"])
+                else:
+                    totals["evicted_total"] += 1
+                    totals["evicted_correct"] += int(record["correct"])
+                    totals["evicted_reloaded_confirmed"] += int(
+                        record["needle_reloaded_from_disk"])
+                    totals["retrieval_hits"] += int(
+                        record["needle_page"] in record["retrieved_pages"])
+
+            totals["pages_written"] += store.pages_written
+            totals["evictions"] += store.evictions
+            totals["reloads"] += store.reloads
+            totals["disk_reads"] += store.disk_reads
+            totals["bytes_written"] += store.bytes_written
+            totals["bytes_read"] += store.bytes_read
+
+            context_resident = [r for r in records if r["regime"] == "resident"]
+            context_evicted = [r for r in records if r["regime"] == "evicted"]
+            per_context.append({
+                "context_bytes": built["context_bytes"],
+                "pages": len(pages),
+                "resident_pages": resident_pages,
+                "page_bytes": page_bytes,
+                "evictions": store.evictions,
+                "evictions_after_fill": evictions_after_fill,
+                "reloads": store.reloads,
+                "disk_reads": store.disk_reads,
+                "resident_correct": sum(1 for r in context_resident if r["correct"]),
+                "resident_total": len(context_resident),
+                "evicted_correct": sum(1 for r in context_evicted if r["correct"]),
+                "evicted_total": len(context_evicted),
+                "queries": records,
+            })
+    finally:
+        shutil.rmtree(work_root, ignore_errors=True)
+
+    resident = _bucket_accuracy(totals["resident_correct"],
+                                totals["resident_total"], chance)
+    evicted = _bucket_accuracy(totals["evicted_correct"],
+                               totals["evicted_total"], chance)
+    overall = _bucket_accuracy(
+        totals["resident_correct"] + totals["evicted_correct"],
+        totals["resident_total"] + totals["evicted_total"], chance)
+    paging_executed = bool(totals["evictions"] > 0 and totals["reloads"] > 0)
+    evicted_reload_confirmed = bool(
+        totals["evicted_total"] > 0
+        and totals["evicted_reloaded_confirmed"] == totals["evicted_total"])
+    if not paging_executed:
+        status = "NOT_PAGED"
+    elif evicted["above_chance"]:
+        status = "LIVE_ABOVE_CHANCE"
+    else:
+        status = "CONFIRMED_WEAKNESS"
+
+    return {
+        "schema": "wubu.paged_niah/1",
+        "live_model_scored": True,
+        "chance_pct": CHANCE_FOUR_CHOICE_PCT,
+        "alpha": ALPHA,
+        "page_bytes": int(page_bytes),
+        "resident_frac": float(resident_frac),
+        "top_k": int(top_k),
+        "depths": [float(depth) for depth in depths],
+        "resident_recall": resident["accuracy_pct"],
+        "evicted_paged_recall": evicted["accuracy_pct"],
+        "resident": resident,
+        "evicted": evicted,
+        "overall": overall,
+        "pages_written": int(totals["pages_written"]),
+        "evictions": int(totals["evictions"]),
+        "reloads": int(totals["reloads"]),
+        "disk_reads": int(totals["disk_reads"]),
+        "bytes_written": int(totals["bytes_written"]),
+        "bytes_read": int(totals["bytes_read"]),
+        "evicted_reloaded_confirmed": int(totals["evicted_reloaded_confirmed"]),
+        "retrieval_hits": int(totals["retrieval_hits"]),
+        "paging_executed": paging_executed,
+        "evicted_reload_confirmed": evicted_reload_confirmed,
+        "status": status,
         "per_context": per_context,
         "elapsed_s": round(elapsed_total, 4),
     }
@@ -659,6 +988,25 @@ def _model_override_args(args) -> list[str]:
     return extra
 
 
+def _paged_window_args(args) -> list[str]:
+    """Attention/context override covering the paged working set.
+
+    The paged harness feeds the resident pages plus the reloaded page into the
+    model.  Unless the caller already supplied an override, the context and
+    attention window are sized to that working set so a tiny checkpoint is not
+    limited by its training-time ``ctx_len``.
+    """
+    if args.attn_window > 0 or args.ctx_len > 0 or args.max_ctx > 0:
+        return []
+    page_bytes = max(1, int(args.paged_page_bytes))
+    widest = max(args.context_bytes) if args.context_bytes else 2048
+    pages = (widest + page_bytes - 1) // page_bytes + 2
+    resident = max(1, int(math.ceil(pages * float(args.paged_resident_frac))))
+    window = (resident + int(args.paged_top_k) + 1) * page_bytes + 256
+    return ["--ctx-len", str(window), "--max-ctx", str(window),
+            "--attn-window", str(window)]
+
+
 def build_report(args) -> dict:
     repo = Path(args.repo).resolve()
     bin_path = Path(args.bin)
@@ -687,6 +1035,10 @@ def build_report(args) -> dict:
                 "context_bytes": args.context_bytes,
                 "niah_needles": args.needles,
                 "niah_depths": args.needle_depths,
+                "paged_page_bytes": args.paged_page_bytes,
+                "paged_resident_frac": args.paged_resident_frac,
+                "paged_top_k": args.paged_top_k,
+                "paged_needle_depths": args.paged_needle_depths,
                 "model_overrides": model_overrides,
                 "curve_haystack_tokens": args.curve_haystack_tokens,
                 "curve_quants": args.curve_quants,
@@ -697,6 +1049,7 @@ def build_report(args) -> dict:
                 "alpha": ALPHA,
             },
             "checkpoint_niah_ruler": None,
+            "checkpoint_niah_paged": None,
             "paged_kv_curve": None,
             "gate_ag": None,
             "streaming_output": None,
@@ -710,6 +1063,14 @@ def build_report(args) -> dict:
                 bin_path, checkpoint_path, args.context_bytes, args.needles,
                 args.seed, args.timeout,
                 depths=args.needle_depths, extra_args=model_overrides)
+            report["checkpoint_niah_paged"] = run_checkpoint_niah_paged(
+                bin_path, checkpoint_path, args.context_bytes, args.needles,
+                args.seed, args.timeout,
+                page_bytes=args.paged_page_bytes,
+                resident_frac=args.paged_resident_frac,
+                top_k=args.paged_top_k,
+                depths=args.paged_needle_depths,
+                extra_args=model_overrides + _paged_window_args(args))
             report["streaming_output"] = run_streaming_output(
                 bin_path, checkpoint_path, args.stream_gen_tokens,
                 args.output_ring_slots, args.stream_prompt, args.seed,
@@ -729,15 +1090,31 @@ def build_report(args) -> dict:
                 repo, bin_path, checkpoint_path, args.seed)
 
         niah = report.get("checkpoint_niah_ruler")
+        paged = report.get("checkpoint_niah_paged")
         if niah is None:
             report["honesty"]["long_context"] = "NOT_MEASURED_NO_CHECKPOINT"
+        elif paged is not None and paged.get("status") == "NOT_PAGED":
+            report["honesty"]["long_context"] = "NOT_PAGED"
+        elif paged is not None and paged.get("status") != "LIVE_ABOVE_CHANCE":
+            report["honesty"]["long_context"] = "CONFIRMED_WEAKNESS"
         elif niah["above_chance_at_alpha"]:
             report["honesty"]["long_context"] = "LIVE_ABOVE_CHANCE"
         else:
             report["honesty"]["long_context"] = "CONFIRMED_WEAKNESS"
         report["honesty"]["long_context_rule"] = (
-            "Long-context recall is marked CONFIRMED_WEAKNESS until a real "
-            "trained checkpoint beats chance at p < 0.05.")
+            "Long-context recall is marked CONFIRMED_WEAKNESS until the paged "
+            "harness (real page eviction + reload) and the unpaged probe both "
+            "beat chance at p < 0.05.")
+        report["honesty"]["long_context_paging"] = (
+            None if paged is None else {
+                "paging_executed": paged["paging_executed"],
+                "evictions": paged["evictions"],
+                "reloads": paged["reloads"],
+                "note": ("resident_recall / evicted_paged_recall are counted "
+                         "after real page eviction and disk reload; the NIAH "
+                         "runner no longer derives paged buckets from depth."),
+            }
+        )
         report["honesty"]["paged_kv_is_synthetic"] = True
         report["honesty"]["paged_kv_note"] = (
             "paged_kv_curve / gate_ag are deterministic synthetic KV fixtures "
@@ -752,6 +1129,11 @@ def build_report(args) -> dict:
 
         if niah is not None and not niah["above_chance_at_alpha"]:
             report["warnings"].append("niah_ruler_below_chance")
+        if paged is not None:
+            if not paged.get("paging_executed"):
+                report["failures"].append("paged_niah_did_not_evict_and_reload")
+            if not paged.get("evicted_reload_confirmed"):
+                report["failures"].append("paged_niah_evicted_page_not_reloaded")
         if not report["paged_kv_curve"]["all_points_verified"]:
             report["failures"].append("paged_kv_curve_not_verified")
         if not report["gate_ag"].get("fixtures", {}).get("finite", False):
@@ -795,11 +1177,41 @@ def _self_test() -> dict:
         check("niah_keys_unique_%s" % needle["key"],
               sum(1 for other in built_a["needles"]
                   if other["key"] == needle["key"]) == 1)
+    check("niah_doc_positions",
+          all(0 <= needle["doc_pos"] < len(built_a["document"])
+              and built_a["document"][needle["doc_pos"]:].startswith(needle["key"])
+              for needle in built_a["needles"]))
     for query in built_a["queries"]:
         check("niah_choices_unique_%s" % query["key"],
               len(set(query["choices"])) == 4)
         check("niah_prompt_contains_key_%s" % query["key"],
               query["key"] in query["prompt"])
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        store = PagedTextStore(Path(tmpdir), page_bytes=64, resident_pages=2)
+        for page_id in range(6):
+            store.write(page_id, "page%d unique_token_%d " % (page_id, page_id))
+        check("paged_write_count", store.pages_written == 6, str(store.pages_written))
+        check("paged_evictions", store.evictions == 4, str(store.evictions))
+        check("paged_resident_tail", store.resident_ids() == [4, 5],
+              str(store.resident_ids()))
+        text, from_disk = store.read(0)
+        check("paged_reload_from_disk", from_disk and store.reloads == 1
+              and store.disk_reads == 1, str((from_disk, store.reloads)))
+        check("paged_reload_payload", text.startswith("page0 "), text)
+        check("paged_retrieve_hit", store.retrieve("unique_token_3", 1) == [3],
+              str(store.retrieve("unique_token_3", 1)))
+        page_one = Path(tmpdir) / "page_00000001.bin"
+        blob = bytearray(page_one.read_bytes())
+        blob[-1] ^= 0xFF
+        page_one.write_bytes(bytes(blob))
+        try:
+            store.read(1)
+        except ValueError:
+            check("paged_crc_rejected", store.crc_failures == 1,
+                  str(store.crc_failures))
+        else:
+            check("paged_crc_rejected", False, "tampered page accepted")
 
     failure = [item for item in checks if not item["passed"]]
     return {"suite": "wubu_longctx_1m_live_self_test", "checks": checks,
@@ -840,6 +1252,16 @@ def main(argv=None) -> int:
     parser.add_argument("--needle-depths", type=_parse_float_list, default=None,
                         help="comma list of needle depths in [0,1] "
                              "(e.g. 0.1,0.5,0.9); default is evenly spaced")
+    parser.add_argument("--paged-page-bytes", type=int, default=512,
+                        help="bytes per haystack page in the paged NIAH harness")
+    parser.add_argument("--paged-resident-frac", type=float, default=0.25,
+                        help="fraction of pages kept resident (rest evicted)")
+    parser.add_argument("--paged-top-k", type=int, default=1,
+                        help="pages retrieved and reloaded per evicted needle")
+    parser.add_argument("--paged-needle-depths", type=_parse_float_list,
+                        default=_parse_float_list("0.1,0.9"),
+                        help="needle depths for the paged harness "
+                             "(one entry per --needles)")
     parser.add_argument("--ctx-len", type=int, default=0)
     parser.add_argument("--max-ctx", type=int, default=0)
     parser.add_argument("--attn-window", type=int, default=0)

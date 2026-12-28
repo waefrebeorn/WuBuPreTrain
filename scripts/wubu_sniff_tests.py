@@ -1498,7 +1498,8 @@ def run_needle_recall_with_model(bin_path, checkpoint, seed: int, n_needles: int
 
     ``--eval-logprobs`` has no KV pager, so this probe must not invent an
     "evicted" bucket by relabeling its deepest needle.  Evicted-page recall is
-    measured by the live KVRecall/KVFS benchmarks, not by this helper.
+    measured by the live paged NIAH harness (``scripts/wubu_longctx_1m_live.py``)
+    and the Gate AG KV-recall benchmark, not by this helper.
     """
     rng = random.Random(seed)
     alphabet = "abcdefghijklmnopqrstuvwxyz"
