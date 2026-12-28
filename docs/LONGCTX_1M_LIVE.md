@@ -95,11 +95,22 @@ imply trained-checkpoint recall.
 | evicted_paged_recall | 1.000 |
 | resident_recall | 1.000 |
 | depth_gap_pp | 0.00 |
-| disk_reads | 2 |
-| kv_bytes_ratio | 0.34375 |
-| heldout_bpc_delta | -0.08006 |
+| disk_reads | 3 |
+| page_read_bytes / full_kv_bytes | 335872 / 1048576 |
+| kv_bytes_ratio | 0.3203125 |
+| paged_kv_bytes_per_token | 41.0 |
+| retained_kv_bytes_per_token | 41.0 |
+| salient_pages_retained | 1 |
+| heldout_bpc_delta | -0.00161 |
 | max_bn2 | 0.03760 |
 | fixtures | corrupt/truncated page rejected, head split OK, cheat rejected, finite |
+
+The recall module now exposes hyperbolic YaRN/NTK positional scaling plus
+salience-preserving page/token retention; see
+[`docs/LONGCTX_NIAH_RETRIEVAL.md`](LONGCTX_NIAH_RETRIEVAL.md) for the exact
+retention ablation (`retained_kv_bytes_per_token` `38.5 -> 9.625` at a
+32-token/page budget with recall held at 1.000) and the audit of the
+`--eval-logprobs` context/positional-override bug that was fixed.
 
 ### 512K streaming output
 

@@ -141,6 +141,23 @@ void wubu_kv_recall_default_config(WuBuKvRecallCfg *cfg, uint32_t d_model)
     cfg->answer_match_floor = 0.8;
     cfg->bpc_sigma = 0.75;
     cfg->max_depth_gap_pp = 10.0;
+    /* Hyperbolic YaRN / NTK-aware positional scaling defaults.  Positional
+     * phase weighting is opt-in through pos_phase_weight so synthetic
+     * similarity fixtures are not perturbed unless a caller enables it. */
+    cfg->rope_base = 10000.0;
+    cfg->ntk_scale = 1.0;
+    cfg->yarn_scale = 1.0;
+    cfg->yarn_extrapolation = 1.0;
+    cfg->yarn_beta_fast = 32.0;
+    cfg->yarn_beta_slow = 1.0;
+    cfg->yarn_orig_ctx = 0u;
+    cfg->pos_phase_weight = 0.0;
+    /* Salience-preserving retention defaults: pin the single most surprising
+     * evicted page and keep every token inside it unless a tighter token
+     * budget is configured. */
+    cfg->salient_pages = 1u;
+    cfg->salient_tokens = 0u;
+    cfg->salience_floor = 0.0;
 }
 
 int wubu_kv_recall_validate_config(const WuBuKvRecallCfg *cfg)
@@ -174,6 +191,18 @@ int wubu_kv_recall_validate_config(const WuBuKvRecallCfg *cfg)
     if (!isfinite(cfg->bpc_sigma) || !(cfg->bpc_sigma > 0.0)) return -1;
     if (!isfinite(cfg->max_depth_gap_pp) || cfg->max_depth_gap_pp < 0.0) return -1;
     if (cfg->index_fanout < 2u || cfg->search_beam == 0u) return -1;
+    if (!isfinite(cfg->rope_base) || !(cfg->rope_base > 1.0)) return -1;
+    if (!isfinite(cfg->ntk_scale) || !(cfg->ntk_scale >= 1.0)) return -1;
+    if (!isfinite(cfg->yarn_scale) || !(cfg->yarn_scale >= 1.0)) return -1;
+    if (!isfinite(cfg->yarn_extrapolation) || cfg->yarn_extrapolation < 0.0 ||
+        cfg->yarn_extrapolation > 1.0) return -1;
+    if (!isfinite(cfg->yarn_beta_slow) || cfg->yarn_beta_slow < 0.0) return -1;
+    if (!isfinite(cfg->yarn_beta_fast) ||
+        cfg->yarn_beta_fast < cfg->yarn_beta_slow) return -1;
+    if (!isfinite(cfg->pos_phase_weight) || cfg->pos_phase_weight < 0.0 ||
+        cfg->pos_phase_weight > 1.0) return -1;
+    if (!isfinite(cfg->salience_floor) || cfg->salience_floor < 0.0 ||
+        cfg->salience_floor > 1.0) return -1;
     return 0;
 }
 
@@ -218,12 +247,227 @@ bool wubu_kv_recall_depth_flip_guard(const WuBuKvRecallCfg *cfg,
 }
 
 /* ---------------------------------------------------------------------- */
+/* Hyperbolic YaRN / NTK-aware positional scaling                          */
+/* ---------------------------------------------------------------------- */
+
+double wubu_kv_recall_effective_yarn_scale(const WuBuKvRecallCfg *cfg)
+{
+    if (!cfg) return 1.0;
+    double ys = (isfinite(cfg->yarn_scale) && cfg->yarn_scale > 1.0)
+                    ? cfg->yarn_scale : 1.0;
+    if (!isfinite(ys) || ys < 1.0) ys = 1.0;
+    return ys;
+}
+
+/* Base NTK-aware frequency for a rotary dimension pair.  The YaRN ramp
+ * interpolates long wavelengths (small `yarn_orig_ctx / wavelength`) and
+ * extrapolates the short wavelengths, exactly following the YaRN definition
+ * with every threshold supplied through WuBuKvRecallCfg. */
+double wubu_kv_recall_rope_frequency(const WuBuKvRecallCfg *cfg,
+                                     uint32_t pair, uint32_t pairs)
+{
+    if (!cfg || pairs == 0u || pair >= pairs) return -1.0;
+    if (!isfinite(cfg->rope_base) || !(cfg->rope_base > 1.0)) return -1.0;
+    double dimension = 2.0 * (double)pairs;
+    double base = pow(cfg->rope_base, -2.0 * (double)pair / dimension);
+    if (!isfinite(base) || !(base > 0.0)) return -1.0;
+
+    double exponent = (pairs > 1u) ? (2.0 * (double)pair / (dimension - 2.0))
+                                   : 0.0;
+    double ntk = (cfg->ntk_scale > 1.0)
+                     ? base * pow(cfg->ntk_scale, -exponent)
+                     : base;
+    if (!isfinite(ntk) || !(ntk > 0.0)) ntk = base;
+
+    double ys = wubu_kv_recall_effective_yarn_scale(cfg);
+    if (ys <= 1.0 || cfg->yarn_orig_ctx == 0u) return ntk;
+
+    double wavelength = 2.0 * RECALL_PI / base;
+    double ratio = (double)cfg->yarn_orig_ctx / wavelength;
+    double span = cfg->yarn_beta_fast - cfg->yarn_beta_slow;
+    double gamma = (span > 0.0)
+                       ? (ratio - cfg->yarn_beta_slow) / span : 1.0;
+    if (gamma < 0.0) gamma = 0.0;
+    if (gamma > 1.0) gamma = 1.0;
+    double ramp = gamma * cfg->yarn_extrapolation;
+    double interpolated = ntk / ys;
+    double freq = interpolated * (1.0 - ramp) + ntk * ramp;
+    if (!isfinite(freq) || !(freq > 0.0)) return ntk;
+    return freq;
+}
+
+/* Radial Poincare coordinate of a context position.  Positions are mapped
+ * monotonically into the ball interior so the geodesic radial distance grows
+ * logarithmically instead of linearly, which is what keeps the rotary phase
+ * bounded at 1M context without collapsing local resolution. */
+static double recall_hyperbolic_rho(const WuBuKvRecallCfg *cfg, uint64_t pos)
+{
+    double c = (isfinite(cfg->curvature) && cfg->curvature > 1e-12)
+                   ? cfg->curvature : 1e-12;
+    double sqrt_c = sqrt(c);
+    if (!(sqrt_c > 0.0) || !isfinite(sqrt_c)) sqrt_c = 1.0;
+    double orig = (cfg->yarn_orig_ctx > 0u) ? (double)cfg->yarn_orig_ctx
+                                             : (double)(cfg->window_tokens > 0u
+                                                            ? cfg->window_tokens
+                                                            : 1u);
+    double u = (double)pos / ((double)pos + orig);
+    if (!isfinite(u) || u < 0.0) u = 0.0;
+    if (u > 1.0) u = 1.0;
+    double cap = (isfinite(cfg->max_bn2) && cfg->max_bn2 > 0.0 &&
+                  cfg->max_bn2 < 1.0) ? cfg->max_bn2 : (1.0 - 1e-3);
+    double rad = cap * u;
+    if (rad >= 1.0) rad = 1.0 - 1e-3;
+    double rho = atanh(rad) / sqrt_c;
+    if (!isfinite(rho) || rho < 0.0) rho = 0.0;
+    return rho;
+}
+
+double wubu_kv_recall_hyperbolic_phase(const WuBuKvRecallCfg *cfg,
+                                       uint64_t query_pos, uint64_t key_pos,
+                                       uint32_t pair, uint32_t pairs)
+{
+    double freq = wubu_kv_recall_rope_frequency(cfg, pair, pairs);
+    if (!(freq > 0.0)) return 0.0;
+    double rq = recall_hyperbolic_rho(cfg, query_pos);
+    double rk = recall_hyperbolic_rho(cfg, key_pos);
+    double phase = (rq - rk) * freq;
+    if (!isfinite(phase)) return 0.0;
+    return phase;
+}
+
+double wubu_kv_recall_position_score(const WuBuKvRecallCfg *cfg,
+                                     uint64_t query_pos, uint64_t key_pos,
+                                     uint32_t head_dim)
+{
+    if (!cfg || head_dim < 2u) return 0.0;
+    uint32_t pairs = head_dim / 2u;
+    double sum = 0.0;
+    for (uint32_t j = 0; j < pairs; j++) {
+        double phase = wubu_kv_recall_hyperbolic_phase(cfg, query_pos,
+                                                       key_pos, j, pairs);
+        sum += cos(phase);
+    }
+    double score = sum / (double)pairs;
+    if (!isfinite(score)) return 0.0;
+    if (score > 1.0) score = 1.0;
+    if (score < -1.0) score = -1.0;
+    return score;
+}
+
+/* ---------------------------------------------------------------------- */
+/* Salience-preserving paged-KV retention                                  */
+/* ---------------------------------------------------------------------- */
+
+double wubu_kv_recall_token_salience(const float *k, const float *v,
+                                     const float *centroid, uint32_t d)
+{
+    if (!k || !v || d == 0u) return 0.0;
+    double dk = 0.0;
+    double nv = 0.0;
+    for (uint32_t j = 0; j < d; j++) {
+        double kj = (double)k[j];
+        double cj = centroid ? (double)centroid[j] : 0.0;
+        double diff = kj - cj;
+        dk += diff * diff;
+        nv += (double)v[j] * (double)v[j];
+    }
+    double s = sqrt(dk) + sqrt(nv);
+    if (!isfinite(s) || s < 0.0) return 0.0;
+    return s;
+}
+
+typedef struct {
+    double   score;
+    uint32_t idx;
+} RecallSaliencePair;
+
+static int recall_cmp_salience_desc(const void *a, const void *b)
+{
+    const RecallSaliencePair *x = (const RecallSaliencePair *)a;
+    const RecallSaliencePair *y = (const RecallSaliencePair *)b;
+    if (x->score < y->score) return 1;
+    if (x->score > y->score) return -1;
+    return (x->idx > y->idx) - (x->idx < y->idx);
+}
+
+static int recall_cmp_u32_asc(const void *a, const void *b)
+{
+    uint32_t x = *(const uint32_t *)a;
+    uint32_t y = *(const uint32_t *)b;
+    return (x > y) - (x < y);
+}
+
+int wubu_kv_recall_retain_tokens(const float *k, const float *v,
+                                 uint32_t n_tokens, uint32_t d,
+                                 uint32_t budget, uint32_t recent,
+                                 uint32_t *out_indices,
+                                 uint32_t *out_retained_count)
+{
+    if (!out_retained_count) return -1;
+    *out_retained_count = 0u;
+    if (!k || !v || n_tokens == 0u || d == 0u) return -1;
+    if (budget == 0u || budget >= n_tokens) {
+        for (uint32_t i = 0; i < n_tokens; i++) {
+            if (out_indices) out_indices[i] = i;
+        }
+        *out_retained_count = n_tokens;
+        return 0;
+    }
+    float *centroid = (float *)calloc(d, sizeof(float));
+    RecallSaliencePair *pairs = (RecallSaliencePair *)calloc(
+        n_tokens, sizeof(RecallSaliencePair));
+    uint8_t *keep = (uint8_t *)calloc(n_tokens, sizeof(uint8_t));
+    uint32_t *selected = (uint32_t *)calloc(n_tokens, sizeof(uint32_t));
+    if (!centroid || !pairs || !keep || !selected) {
+        free(centroid);
+        free(pairs);
+        free(keep);
+        free(selected);
+        return -2;
+    }
+    for (uint32_t i = 0; i < n_tokens; i++) {
+        for (uint32_t j = 0; j < d; j++) {
+            centroid[j] += k[(size_t)i * d + j];
+        }
+    }
+    double inv_n = 1.0 / (double)n_tokens;
+    for (uint32_t j = 0; j < d; j++) {
+        centroid[j] = (float)((double)centroid[j] * inv_n);
+    }
+    for (uint32_t i = 0; i < n_tokens; i++) {
+        pairs[i].idx = i;
+        pairs[i].score = wubu_kv_recall_token_salience(
+            k + (size_t)i * d, v + (size_t)i * d, centroid, d);
+    }
+    qsort(pairs, n_tokens, sizeof(RecallSaliencePair),
+          recall_cmp_salience_desc);
+    for (uint32_t i = 0; i < budget; i++) keep[pairs[i].idx] = 1u;
+    uint32_t tail = (recent < n_tokens) ? recent : n_tokens;
+    for (uint32_t i = 0; i < tail; i++) keep[n_tokens - 1u - i] = 1u;
+    uint32_t count = 0u;
+    for (uint32_t i = 0; i < n_tokens; i++) {
+        if (keep[i]) selected[count++] = i;
+    }
+    qsort(selected, count, sizeof(uint32_t), recall_cmp_u32_asc);
+    if (out_indices) {
+        for (uint32_t i = 0; i < count; i++) out_indices[i] = selected[i];
+    }
+    *out_retained_count = count;
+    free(centroid);
+    free(pairs);
+    free(keep);
+    free(selected);
+    return 0;
+}
+
+/* ---------------------------------------------------------------------- */
 /* Per-head attention over a contiguous KV candidate set                   */
 /* ---------------------------------------------------------------------- */
 
 static void recall_attend_arrays(const float *query, uint32_t head,
                                  uint32_t head_dim, uint32_t d_model,
                                  const float *k, const float *v, uint32_t n,
+                                 const double *logit_bias,
                                  double *logits, float *out_head,
                                  uint32_t *out_best_index, bool *out_finite)
 {
@@ -239,6 +483,7 @@ static void recall_attend_arrays(const float *query, uint32_t head,
             dot += (double)query[off + j] * (double)ki[j];
         }
         double l = dot * inv_sqrt;
+        if (logit_bias) l += logit_bias[i];
         if (!isfinite(l)) {
             finite = false;
             l = 0.0;
@@ -329,8 +574,8 @@ int wubu_kv_recall_attention(const WuBuKvRecallCfg *cfg, const float *query,
     }
     uint32_t best = 0u;
     bool finite = true;
-    recall_attend_arrays(query, head, hd, d, k, v, total, logits, out_head,
-                         &best, &finite);
+    recall_attend_arrays(query, head, hd, d, k, v, total, NULL, logits,
+                         out_head, &best, &finite);
     if (out_best_pos) *out_best_pos = best;
     if (out_finite) *out_finite = finite;
     free(k);
@@ -362,7 +607,20 @@ int wubu_kv_recall_read_page(WuBuKVFSPager *pager, uint32_t layer,
     *out_count = cnt;
     if (io_disk_reads && !resident) (*io_disk_reads)++;
     if (io_bytes) {
-        *io_bytes += (uint64_t)elems * 2u * sizeof(float);
+        /* Exact quantized K/V byte accounting from the page header.  The old
+         * FP32 estimate over-counted INT4/INT8/FP16 pages by 2-8x and could
+         * not distinguish quant modes. */
+        WuBuKVFSPagerPageInfo info;
+        memset(&info, 0, sizeof(info));
+        uint64_t kv_bytes = 0ull;
+        if (wubu_kvfs_pager_page_info(pager, layer, page_idx, &info) == 0 &&
+            info.data_bytes >= (uint32_t)(cfg->d_model * sizeof(float))) {
+            kv_bytes = (uint64_t)info.data_bytes -
+                       (uint64_t)cfg->d_model * sizeof(float);
+        } else {
+            kv_bytes = (uint64_t)elems * 2u * sizeof(float);
+        }
+        *io_bytes += kv_bytes;
     }
     return 0;
 }
@@ -394,6 +652,15 @@ typedef struct {
     float *paged_out;
     uint32_t *retr_pages;
     float *retr_dists;
+    uint32_t *salient_pages;
+    uint32_t n_salient;
+    uint32_t salient_used;
+    double *pos_bias;
+    uint32_t *retained_idx;
+    uint32_t retained_cap;
+    uint64_t tokens_read;
+    uint64_t retained_tokens;
+    uint64_t retained_kv_bytes;
     uint64_t disk_reads;
     uint64_t page_read_bytes;
     uint64_t page_read_errors;
@@ -443,7 +710,11 @@ static int recall_ctx_open(RecallCtx *ctx, const WuBuKvRecallCfg *cfg,
     ctx->window_count = window_count;
     ctx->window_start = window_start;
     ctx->total_tokens = total_tokens;
-    ctx->cand_cap = cfg->window_tokens + cfg->topk_pages * cfg->page_tokens;
+    uint64_t cand_cap64 = (uint64_t)cfg->window_tokens +
+                          (uint64_t)(cfg->topk_pages + cfg->salient_pages) *
+                              (uint64_t)cfg->page_tokens;
+    if (cand_cap64 > UINT32_MAX) return -1;
+    ctx->cand_cap = (uint32_t)cand_cap64;
     if (ctx->cand_cap < window_count) ctx->cand_cap = window_count;
     if (ctx->cand_cap > 0u) {
         size_t cap = (size_t)ctx->cand_cap * cfg->d_model;
@@ -460,16 +731,25 @@ static int recall_ctx_open(RecallCtx *ctx, const WuBuKvRecallCfg *cfg,
         ctx->cand_v = (float *)calloc(cap, sizeof(float));
         ctx->cand_pos = (uint32_t *)calloc(ctx->cand_cap, sizeof(uint32_t));
         ctx->logits = (double *)calloc(ctx->cand_cap, sizeof(double));
+        ctx->pos_bias = (double *)calloc(ctx->cand_cap, sizeof(double));
         ctx->local_out = (float *)calloc(ctx->head_dim, sizeof(float));
         ctx->paged_out = (float *)calloc(ctx->head_dim, sizeof(float));
         ctx->retr_pages = (uint32_t *)calloc(cfg->topk_pages,
                                              sizeof(uint32_t));
         ctx->retr_dists = (float *)calloc(cfg->topk_pages, sizeof(float));
+        ctx->retained_cap = cfg->page_tokens;
+        ctx->retained_idx = (uint32_t *)calloc(cfg->page_tokens,
+                                               sizeof(uint32_t));
+        if (cfg->salient_pages > 0u) {
+            ctx->salient_pages = (uint32_t *)calloc(cfg->salient_pages,
+                                                    sizeof(uint32_t));
+        }
     }
     if (!ctx->window_k || !ctx->window_v || !ctx->page_k || !ctx->page_v ||
         !ctx->cand_k || !ctx->cand_v || !ctx->cand_pos || !ctx->logits ||
-        !ctx->local_out || !ctx->paged_out || !ctx->retr_pages ||
-        !ctx->retr_dists) {
+        !ctx->pos_bias || !ctx->local_out || !ctx->paged_out ||
+        !ctx->retr_pages || !ctx->retr_dists || !ctx->retained_idx ||
+        (cfg->salient_pages > 0u && !ctx->salient_pages)) {
         return -1;
     }
     WuBuKVFSPagerConfig pcfg;
@@ -498,7 +778,90 @@ static void recall_ctx_close(RecallCtx *ctx)
     free(ctx->paged_out);
     free(ctx->retr_pages);
     free(ctx->retr_dists);
+    free(ctx->salient_pages);
+    free(ctx->pos_bias);
+    free(ctx->retained_idx);
     memset(ctx, 0, sizeof(*ctx));
+}
+
+typedef struct {
+    double   score;
+    uint32_t page;
+} RecallPageSalience;
+
+static int recall_cmp_page_salience_desc(const void *a, const void *b)
+{
+    const RecallPageSalience *x = (const RecallPageSalience *)a;
+    const RecallPageSalience *y = (const RecallPageSalience *)b;
+    if (x->score < y->score) return 1;
+    if (x->score > y->score) return -1;
+    return (x->page > y->page) - (x->page < y->page);
+}
+
+/* Rank evicted pages by peak per-token surprise and pin the highest-scoring
+ * ones behind the query-key gate.  This keeps rare/high-surprise needle pages
+ * reachable even when the hierarchical landmark search misses them. */
+static void recall_build_salient_pages(RecallCtx *ctx, const float *k_all,
+                                       const float *v_all, uint32_t n_tokens,
+                                       uint32_t n_evict_pages)
+{
+    if (!ctx || !k_all || !v_all || ctx->cfg.salient_pages == 0u ||
+        n_evict_pages == 0u || n_tokens == 0u) {
+        return;
+    }
+    uint32_t d = ctx->d_model;
+    uint32_t pt = ctx->cfg.page_tokens;
+    RecallPageSalience *scores = (RecallPageSalience *)calloc(
+        n_evict_pages, sizeof(RecallPageSalience));
+    float *centroid = (float *)calloc(d, sizeof(float));
+    if (!scores || !centroid) {
+        free(scores);
+        free(centroid);
+        return;
+    }
+    double global_max = 0.0;
+    for (uint32_t p = 0; p < n_evict_pages; p++) {
+        uint32_t start = p * pt;
+        if (start >= n_tokens) break;
+        uint32_t count = n_tokens - start;
+        if (count > pt) count = pt;
+        memset(centroid, 0, (size_t)d * sizeof(float));
+        for (uint32_t i = 0; i < count; i++) {
+            for (uint32_t j = 0; j < d; j++) {
+                centroid[j] += k_all[(size_t)(start + i) * d + j];
+            }
+        }
+        double inv = 1.0 / (double)count;
+        for (uint32_t j = 0; j < d; j++) {
+            centroid[j] = (float)((double)centroid[j] * inv);
+        }
+        double peak = 0.0;
+        for (uint32_t i = 0; i < count; i++) {
+            double s = wubu_kv_recall_token_salience(
+                k_all + (size_t)(start + i) * d,
+                v_all + (size_t)(start + i) * d, centroid, d);
+            if (s > peak) peak = s;
+        }
+        scores[p].page = p;
+        scores[p].score = peak;
+        if (peak > global_max) global_max = peak;
+    }
+    if (global_max > 0.0) {
+        for (uint32_t p = 0; p < n_evict_pages; p++) {
+            scores[p].score /= global_max;
+        }
+        qsort(scores, n_evict_pages, sizeof(RecallPageSalience),
+              recall_cmp_page_salience_desc);
+        uint32_t n = 0u;
+        for (uint32_t i = 0; i < n_evict_pages && n < ctx->cfg.salient_pages;
+             i++) {
+            if (scores[i].score < ctx->cfg.salience_floor) break;
+            ctx->salient_pages[n++] = scores[i].page;
+        }
+        ctx->n_salient = n;
+    }
+    free(scores);
+    free(centroid);
 }
 
 static int recall_query(RecallCtx *ctx, const float *query, bool local_only,
@@ -553,8 +916,27 @@ static int recall_query(RecallCtx *ctx, const float *query, bool local_only,
     }
 
     if (!local_only && *out_gate_open) {
-        for (uint32_t p = 0; p < n_retr; p++) {
-            uint32_t page = ctx->retr_pages[p];
+        uint32_t page_cap = n_retr + ctx->n_salient;
+        uint32_t *pages = (page_cap > 0u)
+                              ? (uint32_t *)malloc((size_t)page_cap *
+                                                   sizeof(uint32_t))
+                              : NULL;
+        uint32_t np = 0u;
+        if (pages) {
+            for (uint32_t p = 0; p < n_retr; p++) pages[np++] = ctx->retr_pages[p];
+            for (uint32_t s = 0; s < ctx->n_salient; s++) {
+                bool dup = false;
+                for (uint32_t p = 0; p < np; p++) {
+                    if (pages[p] == ctx->salient_pages[s]) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) pages[np++] = ctx->salient_pages[s];
+            }
+        }
+        for (uint32_t p = 0; p < np; p++) {
+            uint32_t page = pages[p];
             uint32_t cnt = 0u;
             uint64_t reads_before = ctx->disk_reads;
             uint64_t bytes_before = ctx->page_read_bytes;
@@ -569,19 +951,48 @@ static int recall_query(RecallCtx *ctx, const float *query, bool local_only,
                 ctx->page_read_errors++;
                 continue;
             }
-            if (n_cands + cnt > ctx->cand_cap) continue;
-            for (uint32_t j = 0; j < cnt; j++) {
+            uint64_t page_bytes = ctx->page_read_bytes - bytes_before;
+            ctx->tokens_read += cnt;
+            uint32_t keep_count = cnt;
+            const uint32_t *keep_idx = NULL;
+            if (ctx->cfg.salient_tokens > 0u &&
+                ctx->cfg.salient_tokens < cnt) {
+                uint32_t kept = 0u;
+                if (wubu_kv_recall_retain_tokens(
+                        ctx->page_k, ctx->page_v, cnt, d,
+                        ctx->cfg.salient_tokens, 0u, ctx->retained_idx,
+                        &kept) == 0 && kept > 0u) {
+                    keep_count = kept;
+                    keep_idx = ctx->retained_idx;
+                }
+            }
+            ctx->retained_tokens += keep_count;
+            ctx->retained_kv_bytes += (cnt > 0u)
+                ? (page_bytes * (uint64_t)keep_count) / (uint64_t)cnt : 0ull;
+            for (uint32_t k = 0; k < keep_count; k++) {
+                uint32_t j = keep_idx ? keep_idx[k] : k;
                 uint32_t pos = page * ctx->cfg.page_tokens + j;
                 if (pos >= ctx->window_start && pos < ctx->total_tokens) continue;
+                if (n_cands >= ctx->cand_cap) break;
                 memcpy(ctx->cand_k + (size_t)n_cands * d,
                        ctx->page_k + (size_t)j * d, (size_t)d * sizeof(float));
                 memcpy(ctx->cand_v + (size_t)n_cands * d,
                        ctx->page_v + (size_t)j * d, (size_t)d * sizeof(float));
                 ctx->cand_pos[n_cands] = pos;
                 n_cands++;
-                if (n_cands >= ctx->cand_cap) break;
             }
             (*out_pages_read)++;
+        }
+        free(pages);
+    }
+
+    for (uint32_t i = 0; i < n_cands; i++) {
+        if (ctx->cfg.pos_phase_weight > 0.0) {
+            double ps = wubu_kv_recall_position_score(
+                &ctx->cfg, ctx->total_tokens, ctx->cand_pos[i], hd);
+            ctx->pos_bias[i] = ctx->cfg.pos_phase_weight * ps;
+        } else {
+            ctx->pos_bias[i] = 0.0;
         }
     }
 
@@ -589,16 +1000,16 @@ static int recall_query(RecallCtx *ctx, const float *query, bool local_only,
         uint32_t local_best = 0u;
         bool local_finite = true;
         recall_attend_arrays(query, h, hd, d, ctx->cand_k, ctx->cand_v,
-                             ctx->window_count, ctx->logits, ctx->local_out,
-                             &local_best, &local_finite);
+                             ctx->window_count, ctx->pos_bias, ctx->logits,
+                             ctx->local_out, &local_best, &local_finite);
         if (!local_finite) ctx->nan_inf++;
         uint32_t best_pos = ctx->cand_pos[local_best];
         if (h < nret && *out_gate_open && n_cands > ctx->window_count) {
             uint32_t paged_best = 0u;
             bool paged_finite = true;
             recall_attend_arrays(query, h, hd, d, ctx->cand_k, ctx->cand_v,
-                                 n_cands, ctx->logits, ctx->paged_out,
-                                 &paged_best, &paged_finite);
+                                 n_cands, ctx->pos_bias, ctx->logits,
+                                 ctx->paged_out, &paged_best, &paged_finite);
             if (!paged_finite) ctx->nan_inf++;
             double w = ctx->cfg.blend_weight;
             for (uint32_t j = 0; j < hd; j++) {
@@ -1030,6 +1441,7 @@ int wubu_kv_recall_run(const WuBuKvRecallCfg *cfg, WuBuKvRecallReport *out)
         rc = -4;
         goto cleanup_arrays;
     }
+    recall_build_salient_pages(&ctx, k_all, v_all, H, evict_pages);
 
     out->haystack_tokens = H;
     out->haystack_pages = pages;
@@ -1254,12 +1666,21 @@ int wubu_kv_recall_run(const WuBuKvRecallCfg *cfg, WuBuKvRecallReport *out)
     out->nan_inf = ctx.nan_inf;
     out->disk_reads = ctx.disk_reads;
     out->page_read_bytes = ctx.page_read_bytes;
+    out->retained_kv_bytes = ctx.retained_kv_bytes;
     out->page_read_errors = (uint32_t)ctx.page_read_errors;
+    out->tokens_read = (uint32_t)ctx.tokens_read;
+    out->salient_pages_retained = ctx.n_salient;
+    out->salient_tokens_retained = (uint32_t)ctx.retained_tokens;
+    out->positional_scale = wubu_kv_recall_effective_yarn_scale(cfg);
     out->full_kv_bytes = (uint64_t)H * token_bytes;
     out->kv_bytes_ratio = (out->full_kv_bytes > 0ull)
                               ? (double)out->page_read_bytes /
                                     (double)out->full_kv_bytes
                               : 0.0;
+    out->paged_kv_bytes_per_token =
+        (H > 0u) ? (double)out->page_read_bytes / (double)H : 0.0;
+    out->retained_kv_bytes_per_token =
+        (H > 0u) ? (double)out->retained_kv_bytes / (double)H : 0.0;
     out->max_bn2 = ctx.max_bn2;
 
     /* Always-emit cheat policy: a query-independent policy that emits the

@@ -59,6 +59,25 @@ typedef struct {
     double   answer_match_floor;
     double   bpc_sigma;
     double   max_depth_gap_pp;
+
+    /* Hyperbolic YaRN / NTK-aware positional scaling.  All fields are
+     * config/CLI driven; rope_base <= 0 disables rotary phase weighting and
+     * yarn_scale / ntk_scale <= 1 leave the base frequency unscaled. */
+    double   rope_base;
+    double   ntk_scale;
+    double   yarn_scale;
+    double   yarn_extrapolation;
+    double   yarn_beta_fast;
+    double   yarn_beta_slow;
+    uint32_t yarn_orig_ctx;
+    double   pos_phase_weight;
+
+    /* Salience-preserving paged-KV retention.  salient_pages pins the
+     * high-surprise pages into the retrieval candidate set; salient_tokens
+     * bounds per-page token retention (0 = retain every token). */
+    uint32_t salient_pages;
+    uint32_t salient_tokens;
+    double   salience_floor;
 } WuBuKvRecallCfg;
 
 typedef struct {
@@ -77,7 +96,14 @@ typedef struct {
     uint64_t disk_reads;
     uint64_t page_read_bytes;
     uint64_t full_kv_bytes;
+    uint64_t retained_kv_bytes;
     double   kv_bytes_ratio;
+    double   paged_kv_bytes_per_token;
+    double   retained_kv_bytes_per_token;
+    double   positional_scale;
+    uint32_t salient_pages_retained;
+    uint32_t salient_tokens_retained;
+    uint32_t tokens_read;
     uint32_t needles;
     uint32_t depth_buckets;
     uint32_t retrieval_heads;
@@ -140,5 +166,40 @@ int  wubu_kv_recall_attention(const WuBuKvRecallCfg *cfg, const float *query,
 /* Small pure helpers shared with the gate harness. */
 bool wubu_kv_recall_cosine(const float *a, const float *b, uint32_t n,
                            double *out);
+
+/* Hyperbolic YaRN / NTK-aware positional scaling.
+ *
+ * wubu_kv_recall_rope_frequency mixes the NTK-aware base boost with the YaRN
+ * interpolation ramp (long wavelengths interpolated by yarn_scale, short
+ * wavelengths extrapolated) and returns the frequency for dimension pair
+ * `pair` out of `pairs`.  wubu_kv_recall_hyperbolic_phase maps the two
+ * positions into the Poincare ball, takes the geodesic radial distance, and
+ * returns the resulting rotary phase.  wubu_kv_recall_position_score averages
+ * the phase alignment across pairs so callers can fold it into attention
+ * logits. */
+double wubu_kv_recall_rope_frequency(const WuBuKvRecallCfg *cfg,
+                                     uint32_t pair, uint32_t pairs);
+double wubu_kv_recall_hyperbolic_phase(const WuBuKvRecallCfg *cfg,
+                                       uint64_t query_pos, uint64_t key_pos,
+                                       uint32_t pair, uint32_t pairs);
+double wubu_kv_recall_position_score(const WuBuKvRecallCfg *cfg,
+                                     uint64_t query_pos, uint64_t key_pos,
+                                     uint32_t head_dim);
+double wubu_kv_recall_effective_yarn_scale(const WuBuKvRecallCfg *cfg);
+
+/* Salience-preserving paged-KV retention.
+ *
+ * Per-token surprise is the L2 deviation of K from the page centroid plus
+ * the V norm.  wubu_kv_recall_retain_tokens selects up to `budget` highest
+ * surprise tokens plus the `recent` most recent tokens, writes their indices
+ * (sorted ascending, so positional order is preserved) and reports the exact
+ * retained K+V bytes for the caller's quantization. */
+double wubu_kv_recall_token_salience(const float *k, const float *v,
+                                     const float *centroid, uint32_t d);
+int    wubu_kv_recall_retain_tokens(const float *k, const float *v,
+                                    uint32_t n_tokens, uint32_t d,
+                                    uint32_t budget, uint32_t recent,
+                                    uint32_t *out_indices,
+                                    uint32_t *out_retained_count);
 
 #endif /* WUBU_KV_RECALL_H */
