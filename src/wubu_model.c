@@ -5250,6 +5250,7 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                 const double tangent_beta = (m->cfg.adaptive_tangent_beta != 0u)
                     ? (0.05 + 1.95 * sigmoid_d((double)lp[m->lo_tangent_beta_raw]))
                     : (double)m->cfg.tangent_beta;
+                const double ball_limit = wubu_ball_norm_limit(&m->cfg);
                 for (size_t h = 0; h < H; h++) {
                     const bool euc_head = (m->cfg.product_head_split > 0u && h < (size_t)m->cfg.product_head_split);
                     const double c_h = euc_head ? 1e-9 : ((m->cfg.per_head_curv != 0u)
@@ -5259,46 +5260,79 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                         : c);
                     const double sqrt_c_h = (m->cfg.per_head_curv != 0u) ? sqrt(c_h) : sqrt_c;
                     const size_t base = h * DH;
-                    double p_vec[DH], w_vec[DH], q_vec[DH], h_vec[DH];
+                    double p_vec[DH], q_vec[DH];
                     double r_sum = 0.0, pn2 = 0.0, u_n2 = 0.0;
-                    for (size_t j = 0; j < DH; j++) {
-                        double aj = (double)at[base + j];
-                        double uj = (double)ut[base + j];
-                        r_sum += aj;
-                        u_n2  += uj * uj;
-                        if (prev_t) {
+                    if (prev_t) {
+                        for (size_t j = 0; j < DH; j++) {
+                            r_sum += (double)at[base + j];
+                            double uj = (double)ut[base + j];
+                            u_n2  += uj * uj;
                             double pv = (double)prev_t[base + j];
                             pn2 += pv * pv;
                         }
+                    } else {
+                        for (size_t j = 0; j < DH; j++) {
+                            r_sum += (double)at[base + j];
+                            double uj = (double)ut[base + j];
+                            u_n2  += uj * uj;
+                        }
                     }
-                    double r = r_sum * inv_dh;
-                    if (prev_t && pn2 > 0.0) {
+                    const double r = r_sum * inv_dh;
+                    const bool uses_prev = (prev_t != NULL && pn2 > 0.0);
+                    double lam = 0.0;
+                    if (uses_prev) {
                         double s = sqrt_c_h * sqrt(pn2);
                         if (s > 1.0 - 1e-7) s = 1.0 - 1e-7;
-                        double lam = (s >= 1e-6) ? (tanh(r * atanh(s)) / s)
-                                                 : (r + (r * (1.0 - r * r) / 3.0) * (s * s));
-                        for (size_t j = 0; j < DH; j++) p_vec[j] = lam * (double)prev_t[base + j];
-                    } else {
-                        for (size_t j = 0; j < DH; j++) p_vec[j] = 0.0;
+                        lam = (s >= 1e-6) ? (tanh(r * atanh(s)) / s)
+                                          : (r + (r * (1.0 - r * r) / 3.0) * (s * s));
                     }
                     double inv_us = 1.0 / sqrt(1.0 + c_h * tangent_beta * u_n2);
                     double one_m_r = 1.0 - r;
+                    double w_n2 = 0.0;
                     for (size_t j = 0; j < DH; j++) {
-                        w_vec[j] = one_m_r * ((double)ut[base + j] * inv_us);
+                        p_vec[j] = uses_prev ? (lam * (double)prev_t[base + j]) : 0.0;
+                        double wj = one_m_r * ((double)ut[base + j] * inv_us);
+                        q_vec[j] = wj;
+                        w_n2 += wj * wj;
                     }
-                    fast_exp_map_zero_sc(sqrt_c_h, w_vec, q_vec, DH);
-                    double hn2 = 0.0;
+                    if (w_n2 >= 1e-24) {
+                        double sn = sqrt_c_h * sqrt(w_n2);
+                        double factor = tanh(sn) / sn;
+                        for (size_t j = 0; j < DH; j++) q_vec[j] *= factor;
+                    }
                     if (gyro_clip_on) {
-                        double u_clip[DH];
+                        double u_clip[DH], h_vec[DH];
                         wubu_gyro_norm_clip(c_h, (double)m->cfg.gyro_norm_clip, q_vec, u_clip, DH);
-                        hn2 = wubu_mobius_add_norm2(c_h, p_vec, u_clip, h_vec, DH);
+                        wubu_mobius_add_norm2(c_h, p_vec, u_clip, h_vec, DH);
+                        for (size_t j = 0; j < DH; j++) ht[base + j] = (float)h_vec[j];
                     } else {
-                        fast_mobius_add(c_h, p_vec, q_vec, h_vec, DH);
-                        for (size_t j = 0; j < DH; j++) hn2 += h_vec[j] * h_vec[j];
+                        double uu = 0.0, vv = 0.0, uv = 0.0;
+                        for (size_t j = 0; j < DH; j++) {
+                            double pj = p_vec[j], qj = q_vec[j];
+                            uu += pj * pj;
+                            vv += qj * qj;
+                            uv += pj * qj;
+                        }
+                        double A  = 1.0 + 2.0 * c_h * uv + c_h * vv;
+                        double B  = 1.0 - c_h * uu;
+                        double Dm = 1.0 + 2.0 * c_h * uv + c_h * c_h * uu * vv;
+                        if (fabs(Dm) < 1e-15) Dm = 1e-15;
+                        double invD = 1.0 / Dm;
+                        double Ad = A * invD, Bd = B * invD;
+                        for (size_t j = 0; j < DH; j++)
+                            ht[base + j] = (float)(Ad * p_vec[j] + Bd * q_vec[j]);
                     }
-                    for (size_t j = 0; j < DH; j++) ht[base + j] = (float)h_vec[j];
-                    (void)hn2;
-                    double hn2_r = wubu_compact_head_ball_f32(ht + base, DH, &m->cfg, c_h);
+                    double hn2_r = 0.0;
+                    for (size_t j = 0; j < DH; j++) {
+                        double hv = (double)ht[base + j];
+                        hn2_r += hv * hv;
+                    }
+                    if (c_h > 0.0 && c_h * hn2_r > ball_limit) {
+                        double scale = sqrt(ball_limit / (c_h * hn2_r));
+                        for (size_t j = 0; j < DH; j++)
+                            ht[base + j] = (float)((double)ht[base + j] * scale);
+                        hn2_r *= scale * scale;
+                    }
                     double bn2 = c_h * hn2_r;
                     if (bn2 > max_bn2) max_bn2 = bn2;
                     if (w_conf > 0.0) {
@@ -5311,7 +5345,8 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                         if (u < 1e-6) u = 1e-6;
                         f *= pow(1.0 / u, (double)m->cfg.conf_readout_exp);
                     }
-                    wubu_head_scale_f32(yt + base, ht + base, f, DH);
+                    for (size_t j = 0; j < DH; j++)
+                        yt[base + j] = (float)(f * (double)ht[base + j]);
                 }
             }
         }
@@ -6674,8 +6709,12 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                             (uint32_t)l)
                         : c);
                     const size_t base = h * DH;
-                    double hn2 = wubu_head_norm2_f32(ht + base, DH);
-                    double dot_hy = wubu_head_dot_f32(dyt + base, ht + base, DH);
+                    double hn2 = 0.0, dot_hy = 0.0;
+                    for (size_t j = 0; j < DH; j++) {
+                        double hv = (double)ht[base + j];
+                        hn2 += hv * hv;
+                        dot_hy += (double)dyt[base + j] * hv;
+                    }
                     double wscale = 1.0, dscale = 0.0;
                     if (readout_exp_on) {
                         double u = 1.0 - c_h * hn2;
@@ -6695,8 +6734,9 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                         d_c_h[h] += w_conf * hn2 / denom;
                         reg_h_coeff = 2.0 * w_conf * c_h / denom;
                     }
-                    wubu_head_axpy_f32(dyt + base, dyt + base, ht + base,
-                                       g, 2.0 * Acoef * dot_hy + reg_h_coeff, DH);
+                    double hcoef = 2.0 * Acoef * dot_hy + reg_h_coeff;
+                    for (size_t j = 0; j < DH; j++)
+                        dyt[base + j] = (float)(g * (double)dyt[base + j] + hcoef * (double)ht[base + j]);
                 }
             }
         }
@@ -6760,7 +6800,8 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                     }
                     double r = r_sum * inv_dh;
                     double s = 0.0, lam = 0.0, rho = 0.0, th = 0.0;
-                    if (prev_t && pn2 > 0.0) {
+                    const bool uses_prev = (prev_t != NULL && pn2 > 0.0);
+                    if (uses_prev) {
                         s = sqrt_c_h * sqrt(pn2);
                         if (s > 1.0 - 1e-7) s = 1.0 - 1e-7;
                         if (s >= 1e-6) {
@@ -6776,25 +6817,82 @@ static double seq_forward_backward_impl(const WuBuModel *m,
                     }
                     double inv_us = 1.0 / sqrt(1.0 + c_h * tangent_beta * u_n2);
                     double one_m_r = 1.0 - r;
+                    double w_n2 = 0.0;
                     for (size_t j = 0; j < DH; j++) {
-                        w_vec[j] = one_m_r * ((double)ut[base + j] * inv_us);
+                        double wj = one_m_r * ((double)ut[base + j] * inv_us);
+                        w_vec[j] = wj;
+                        w_n2 += wj * wj;
                     }
-                    fast_exp_map_zero_sc(sqrt_c_h, w_vec, q_vec, DH);
+                    if (w_n2 >= 1e-24) {
+                        double sn = sqrt_c_h * sqrt(w_n2);
+                        double factor = tanh(sn) / sn;
+                        for (size_t j = 0; j < DH; j++) q_vec[j] = factor * w_vec[j];
+                    } else {
+                        memcpy(q_vec, w_vec, DH * sizeof(double));
+                    }
                     double dc_mob = 0.0, dc_exp = 0.0;
-                    double dq_exp_in[DH];
                     if (gyro_clip_on) {
                         double u_clip[DH], dq_clip[DH];
+                        double dq_exp_in[DH];
                         wubu_gyro_norm_clip(c_h, (double)m->cfg.gyro_norm_clip, q_vec, u_clip, DH);
                         fast_mobius_add_bwd(c_h, p_vec, u_clip, dht, dp_vec, dq_clip, &dc_mob, DH);
                         double dc_clip = 0.0;
                         wubu_gyro_norm_clip_bwd(c_h, (double)m->cfg.gyro_norm_clip, q_vec, dq_clip, dq_vec, &dc_clip, DH);
                         dc_mob += dc_clip;
                         for (size_t j = 0; j < DH; j++) dq_exp_in[j] = dq_vec[j];
+                        fast_exp_map_zero_bwd_sc(sqrt_c_h, w_vec, dq_exp_in, dw_vec, &dc_exp, DH);
                     } else {
-                        fast_mobius_add_bwd(c_h, p_vec, q_vec, dht, dp_vec, dq_vec, &dc_mob, DH);
-                        for (size_t j = 0; j < DH; j++) dq_exp_in[j] = dq_vec[j];
+                        double uu = 0.0, vv = 0.0, uv = 0.0;
+                        double gu_dot = 0.0, gv_dot = 0.0;
+                        for (size_t j = 0; j < DH; j++) {
+                            double pj = p_vec[j], qj = q_vec[j];
+                            uu += pj * pj;
+                            vv += qj * qj;
+                            uv += pj * qj;
+                            gu_dot += dht[j] * pj;
+                            gv_dot += dht[j] * qj;
+                        }
+                        double c2 = c_h * c_h;
+                        double A  = 1.0 + 2.0 * c_h * uv + c_h * vv;
+                        double B  = 1.0 - c_h * uu;
+                        double Dm = 1.0 + 2.0 * c_h * uv + c2 * uu * vv;
+                        if (fabs(Dm) < 1e-15) Dm = 1e-15;
+                        double invD = 1.0 / Dm;
+                        double gu = gu_dot * invD;
+                        double gv = gv_dot * invD;
+                        double gy = (A * gu + B * gv) * invD;
+                        double dA = gu, dB = gv, dD = -gy;
+                        double duu = -c_h * dB + c2 * vv * dD;
+                        double dvv =  c_h * dA + c2 * uu * dD;
+                        double duv = 2.0 * c_h * dA + 2.0 * c_h * dD;
+                        double two_duu = 2.0 * duu;
+                        double two_dvv = 2.0 * dvv;
+                        for (size_t j = 0; j < DH; j++) {
+                            double gi = dht[j] * invD;
+                            dp_vec[j] = A * gi + two_duu * p_vec[j] + duv * q_vec[j];
+                            dq_vec[j] = B * gi + two_dvv * q_vec[j] + duv * p_vec[j];
+                        }
+                        dc_mob = (2.0 * uv + vv) * dA - uu * dB + (2.0 * uv + 2.0 * c_h * uu * vv) * dD;
+
+                        double dot = 0.0;
+                        for (size_t j = 0; j < DH; j++) dot += dq_vec[j] * w_vec[j];
+                        double wr = sqrt(w_n2);
+                        if (wr < 1e-8) {
+                            for (size_t j = 0; j < DH; j++) dw_vec[j] = dq_vec[j];
+                            dc_exp = 0.0;
+                        } else {
+                            double u  = sqrt_c_h * wr;
+                            double th2 = tanh(u);
+                            double inv_u = 1.0 / u;
+                            double g = th2 * inv_u;
+                            double sech2 = 1.0 - th2 * th2;
+                            double gp = (u * sech2 - th2) * (inv_u * inv_u);
+                            double coef = (gp * sqrt_c_h / wr) * dot;
+                            for (size_t j = 0; j < DH; j++)
+                                dw_vec[j] = g * dq_vec[j] + coef * w_vec[j];
+                            dc_exp = gp * (wr / (2.0 * sqrt_c_h)) * dot;
+                        }
                     }
-                    fast_exp_map_zero_bwd_sc(sqrt_c_h, w_vec, dq_exp_in, dw_vec, &dc_exp, DH);
                     d_c_h[h] += dc_mob + dc_exp;
 
                     /* Backward through Mobius scalar multiplication p = r (*)c prev_t */
