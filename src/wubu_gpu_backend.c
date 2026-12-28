@@ -1228,9 +1228,9 @@ done:
  * ========================================================================== */
 
 #if !defined(WUBU_GPU_STANDALONE)
-static double gpu_model_adamw_step(WuBuModel *m, const double *grad,
-                                   double lr, double grad_clip,
-                                   const WuBuAdamWConfig *adamw_cfg)
+static double gpu_model_optimizer_step(WuBuModel *m, const double *grad,
+                                       double lr, double grad_clip,
+                                       const WuBuAdamWConfig *adamw_cfg)
 {
     WuBuAdamWConfig cfg = adamw_cfg ? *adamw_cfg : wubu_adamw_config_default();
 
@@ -1250,10 +1250,34 @@ static double gpu_model_adamw_step(WuBuModel *m, const double *grad,
     if (!m->opt_m || !m->opt_v) return gnorm;
 
     m->step += 1u;
+
+    const WuBuOptType opt = (WuBuOptType)m->cfg.opt_type;
+    const bool use_muon = (opt == WUBU_OPT_MUON);
+    const bool use_riem_muon = (opt == WUBU_OPT_RIEMANN_MUON);
+    const bool muon_active = use_muon || use_riem_muon;
+
+    /* muP width-ratio factor (W2500-0529, W2500-0669). */
+    const uint32_t mup_w0 = m->cfg.mup_base_width;
+    const double mup_width_scale = (mup_w0 > 0u && m->cfg.d_model > 0u)
+                                   ? ((double)mup_w0 / (double)m->cfg.d_model)
+                                   : 1.0;
+
+    if (muon_active) {
+        WuBuMuonConfig muon_cfg = wubu_muon_config_default(&m->cfg);
+        if (use_muon) {
+            wubu_model_muon_update(m, grad, lr, clip_scale, cfg.weight_decay, &muon_cfg);
+        }
+        if (use_riem_muon) {
+            wubu_model_riem_muon_update(m, grad, lr, clip_scale, &muon_cfg);
+        }
+    }
+
     /* Same bias-corrected moments and decoupled weight decay as the production
-     * CPU training loop, over the same parameter segments. */
+     * CPU training loop, over the same parameter segments. The Muon paths
+     * orthogonalize the hidden matrices above and skip them here. */
     wubu_model_adamw_update(m, grad, lr, clip_scale, &cfg,
-                            false, false, 1.0, 1.0, false);
+                            muon_active, use_riem_muon,
+                            mup_width_scale, 1.0, false);
     return gnorm;
 }
 
@@ -1283,7 +1307,7 @@ int wubu_gpu_model_train_step(WuBuModel *m, const uint8_t *tokens,
     int rc = -1;
     if (!isfinite(loss_before) || !isfinite(bn2)) goto done;
     double max_bn2 = bn2;
-    double gnorm = gpu_model_adamw_step(m, grad, lr, grad_clip, adamw_cfg);
+    double gnorm = gpu_model_optimizer_step(m, grad, lr, grad_clip, adamw_cfg);
     if (!isfinite(gnorm)) goto done;
 
     int finite = 1;

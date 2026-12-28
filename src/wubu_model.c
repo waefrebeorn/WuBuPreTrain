@@ -8082,7 +8082,7 @@ WuBuAdamWConfig wubu_adamw_config_default(void)
 }
 
 /* Production AdamW update over the model's parameter-segment layout. Shared by
- * apply_optimizer_update (CPU training loop) and gpu_model_adamw_step (GPU
+ * apply_optimizer_update (CPU training loop) and gpu_model_optimizer_step (GPU
  * dispatch path) so both apply the same bias correction and decoupled weight
  * decay to the same parameter segments. */
 void wubu_model_adamw_update(WuBuModel *m, const double *grad, double lr,
@@ -8296,6 +8296,240 @@ void wubu_model_adamw_update(WuBuModel *m, const double *grad, double lr,
     }
 }
 
+/* ==========================================================================
+ * Shared Muon / Riemannian-Muon optimizers (CPU training loop + GPU step)
+ * ========================================================================== */
+
+WuBuMuonConfig wubu_muon_config_default(const WuBuConfig *cfg)
+{
+    WuBuMuonConfig c;
+    memset(&c, 0, sizeof(c));
+    if (!cfg) return c;
+    c.muon_lr = (double)cfg->muon_lr;
+    c.muon_beta = (double)cfg->muon_beta;
+    c.ns_steps = (int)cfg->ns_steps;
+    c.ns_a = (double)cfg->ns_a;
+    c.ns_b = (double)cfg->ns_b;
+    c.ns_c = (double)cfg->ns_c;
+    c.mup_base_width = cfg->mup_base_width;
+    return c;
+}
+
+WuBuMuonConfig wubu_muon_config_from_train(const WuBuConfig *cfg,
+                                           const WuBuTrainConfig *tcfg)
+{
+    WuBuMuonConfig c = wubu_muon_config_default(cfg);
+    if (!tcfg) return c;
+    if (tcfg->muon_lr > 0.0) c.muon_lr = tcfg->muon_lr;
+    if (tcfg->muon_beta >= 0.0 && tcfg->muon_beta < 1.0) c.muon_beta = tcfg->muon_beta;
+    if (tcfg->ns_steps > 0) c.ns_steps = tcfg->ns_steps;
+    if (tcfg->ns_a != 0.0) c.ns_a = tcfg->ns_a;
+    if (tcfg->ns_b != 0.0) c.ns_b = tcfg->ns_b;
+    if (tcfg->ns_c != 0.0) c.ns_c = tcfg->ns_c;
+    c.muon_mom_warmup = tcfg->muon_mom_warmup;
+    c.muon_rms_match = tcfg->muon_rms_match;
+    c.muon_polar_express = tcfg->muon_polar_express;
+    c.cautious_opt = tcfg->cautious_opt;
+    c.normuon = tcfg->normuon;
+    c.muon_gram_ns = tcfg->muon_gram_ns;
+    c.muon_soft_alpha = tcfg->muon_soft_alpha;
+    c.muon_aspect_scale = tcfg->muon_aspect_scale;
+    c.lr_max = tcfg->lr_max;
+    if (tcfg->mup_base_width > 0u) c.mup_base_width = tcfg->mup_base_width;
+    return c;
+}
+
+static double muon_width_scale(const WuBuModel *m, const WuBuMuonConfig *cfg)
+{
+    const uint32_t mup_w0 = cfg->mup_base_width;
+    return (mup_w0 > 0u && m->cfg.d_model > 0u)
+           ? ((double)mup_w0 / (double)m->cfg.d_model) : 1.0;
+}
+
+/* Production Muon update over the six hidden 2D matrices per layer: Nesterov
+ * momentum followed by Newton-Schulz orthogonalization plus decoupled weight
+ * decay. Shared by apply_optimizer_update and the GPU model step. */
+void wubu_model_muon_update(WuBuModel *m, const double *grad, double lr,
+                            double clip_scale, double weight_decay,
+                            const WuBuMuonConfig *cfg)
+{
+    if (!m || !grad || !cfg) return;
+    const size_t L_phys = wubu_phys_layers(&m->cfg);
+    const double mup_width_scale = muon_width_scale(m, cfg);
+    double muon_lr = cfg->muon_lr;
+    double muon_beta = cfg->muon_beta;
+    /* Muon momentum warmup ramp 0.85 -> muon_beta (W2500-0508) */
+    if (cfg->muon_mom_warmup > 0 && m->step <= (uint64_t)cfg->muon_mom_warmup) {
+        double frac = (double)m->step / (double)cfg->muon_mom_warmup;
+        double b_start = (muon_beta > 0.85) ? 0.85 : (muon_beta * 0.9);
+        muon_beta = b_start + frac * (muon_beta - b_start);
+    }
+    int ns_steps = cfg->ns_steps;
+    double ns_a = cfg->ns_a;
+    double ns_b = cfg->ns_b;
+    double ns_c = cfg->ns_c;
+    const bool rms_match     = cfg->muon_rms_match;
+    const bool polar_express = cfg->muon_polar_express;
+    const bool cautious_opt  = cfg->cautious_opt;
+    const bool normuon       = cfg->normuon;
+    const bool aspect_scale  = cfg->muon_aspect_scale;
+    const double soft_alpha  = (cfg->muon_soft_alpha > 0.0 && cfg->muon_soft_alpha < 1.0)
+                               ? cfg->muon_soft_alpha : 0.0;
+
+    if (!m->opt_muon) m->opt_muon = (float *)calloc(m->n_params, sizeof(float));
+    if (m->opt_muon) {
+        const double step_muon_lr = muon_lr * mup_width_scale
+                                  * ((cfg->lr_max > 0.0) ? (lr / cfg->lr_max) : 1.0);
+        const size_t D = m->cfg.d_model;
+        const size_t F = m->cfg.d_ff;
+        const size_t max_elems = (D * D > F * D) ? (D * D) : (F * D);
+        float *Gscr = (float *)malloc(max_elems * sizeof(float));
+        float *Gmom = (soft_alpha > 0.0) ? (float *)malloc(max_elems * sizeof(float)) : NULL;
+        if (Gscr) {
+            for (size_t l = 0; l < L_phys; l++) {
+                for (int k = 0; k < 6; k++) {
+                    size_t off = muon_matrix_offset(m, l, k);
+                    size_t rows = 0, cols = 0;
+                    muon_matrix_dims(m, k, &rows, &cols);
+                    size_t n = rows * cols;
+                    double mom_n2 = 0.0;
+                    for (size_t i = 0; i < n; i++) {
+                        double g   = grad[off + i] * clip_scale;
+                        double buf = muon_beta * (double)m->opt_muon[off + i] + g;
+                        m->opt_muon[off + i] = (float)buf;
+                        float nest = (float)(g + muon_beta * buf);
+                        Gscr[i] = nest;
+                        if (Gmom) {
+                            Gmom[i] = nest;
+                            mom_n2 += (double)nest * (double)nest;
+                        }
+                    }
+                    const bool gram_ns = (cfg->muon_gram_ns && rows != cols);
+                    int ns_rc = polar_express
+                        ? wubu_newton_schulz_polar_express(Gscr, rows, cols, ns_steps, 1e-7)
+                        : (gram_ns
+                            ? wubu_newton_schulz_gram(Gscr, rows, cols, ns_steps, ns_a, ns_b, ns_c, 1e-7)
+                            : wubu_newton_schulz5(Gscr, rows, cols, ns_steps, ns_a, ns_b, ns_c, 1e-7));
+                    if (ns_rc == 0) {
+                        /* Soft-Muon blend of NS output with normalized Nesterov momentum (W2500-0512) */
+                        if (Gmom && soft_alpha > 0.0 && mom_n2 > 1e-24) {
+                            double ns_n2 = 0.0;
+                            for (size_t i = 0; i < n; i++) ns_n2 += (double)Gscr[i] * (double)Gscr[i];
+                            double ratio = sqrt((ns_n2 + 1e-12) / (mom_n2 + 1e-12));
+                            float w_ns  = (float)(1.0 - soft_alpha);
+                            float w_mom = (float)(soft_alpha * ratio);
+                            for (size_t i = 0; i < n; i++) {
+                                Gscr[i] = w_ns * Gscr[i] + w_mom * Gmom[i];
+                            }
+                        }
+                        /* NorMuon per-row EMA variance normalization (W2500-0514) using opt_v[off..off+rows) */
+                        if (normuon && m->opt_v) {
+                            wubu_normuon_row_normalize(Gscr, m->opt_v + off, rows, cols, 0.95, 1e-8);
+                        }
+                        /* Cautious sign-agreement mask (W2500-0515) */
+                        if (cautious_opt) {
+                            wubu_cautious_mask_apply(Gscr, grad + off, n);
+                        }
+                        /* Match Muon update RMS to AdamW (W2500-0511) or rectangular aspect scale (W2500-0509) */
+                        double shape_scale;
+                        if (rms_match && !aspect_scale) {
+                            shape_scale = 0.2 * sqrt((double)(rows > cols ? rows : cols));
+                        } else {
+                            shape_scale = sqrt(fmax(1.0, (double)rows / (double)cols));
+                        }
+                        double scale = step_muon_lr * shape_scale;
+                        for (size_t i = 0; i < n; i++) {
+                            double p = (double)m->params[off + i];
+                            if (weight_decay > 0.0) p *= (1.0 - lr * weight_decay);
+                            p -= scale * (double)Gscr[i];
+                            m->params[off + i] = (float)p;
+                        }
+                    }
+                }
+            }
+            free(Gmom);
+            free(Gscr);
+        }
+    }
+}
+
+/* Production Riemannian-Muon (iMuon-style spectral-norm LMO) step over the
+ * per-layer matrix parameters. Shared by apply_optimizer_update and the GPU
+ * model step. */
+void wubu_model_riem_muon_update(WuBuModel *m, const double *grad, double lr,
+                                 double clip_scale, const WuBuMuonConfig *cfg)
+{
+    if (!m || !grad || !cfg) return;
+    const size_t L_phys = wubu_phys_layers(&m->cfg);
+    const double mup_width_scale = muon_width_scale(m, cfg);
+    double muon_lr = cfg->muon_lr;
+    double muon_beta = cfg->muon_beta;
+    int ns_steps = cfg->ns_steps;
+    double ns_a = cfg->ns_a;
+    double ns_b = cfg->ns_b;
+    double ns_c = cfg->ns_c;
+    double c_weight = (m->cfg.muon_curv > 0.0f) ? (double)m->cfg.muon_curv
+                                                : (1.0 / (8.0 * (double)m->cfg.d_model));
+    const double lr_ratio = (cfg->lr_max > 0.0) ? (lr / cfg->lr_max) : 1.0;
+    const double step_muon_lr = muon_lr * mup_width_scale * lr_ratio;
+    const size_t D = m->cfg.d_model;
+    const size_t F = m->cfg.d_ff;
+    const bool attn_muon = (m->cfg.attn_window > 0u && m->lo_w_q != SIZE_MAX);
+    const int n_mats = attn_muon ? 10 : 6;
+    size_t max_elems = (D * D > F * D) ? (D * D) : (F * D);
+    double *rbuf = (double *)malloc(3u * max_elems * sizeof(double));
+    if (!m->opt_muon) m->opt_muon = (float *)calloc(m->n_params, sizeof(float));
+    if (rbuf && m->opt_muon) {
+        double *Xbuf = rbuf;
+        double *Gbuf = rbuf + max_elems;
+        double *Mbuf = rbuf + 2u * max_elems;
+        for (size_t l = 0; l < L_phys; l++) {
+            for (int k = 0; k < n_mats; k++) {
+                size_t off = 0, rows = 0, cols = 0;
+                if (k < 6) {
+                    off = muon_matrix_offset(m, l, k);
+                    muon_matrix_dims(m, k, &rows, &cols);
+                } else {
+                    const size_t base = m->off_layers + l * m->layer_stride;
+                    off = base + ((k == 6) ? m->lo_w_q : (k == 7) ? m->lo_w_k
+                                     : (k == 8) ? m->lo_w_v : m->lo_w_o);
+                    rows = D; cols = D;
+                }
+                const size_t n = rows * cols;
+                for (size_t i = 0; i < n; i++) {
+                    Xbuf[i] = (double)m->params[off + i];
+                    Gbuf[i] = grad[off + i] * clip_scale;
+                    Mbuf[i] = (double)m->opt_muon[off + i];
+                }
+                WuBuRiemMuon st;
+                memset(&st, 0, sizeof(st));
+                st.rows = rows;
+                st.cols = cols;
+                st.n = n;
+                st.beta1 = muon_beta;
+                st.eps = 1e-8;
+                st.max_tangent_norm = 1.0;
+                st.ball_margin = 1e-6;
+                st.spectral_scale = 1.0;
+                st.ns.steps = ns_steps;
+                st.ns.a = ns_a;
+                st.ns.b = ns_b;
+                st.ns.c = ns_c;
+                st.ns.eps = 1e-7;
+                st.mom = Mbuf;
+                st.t = m->step;
+                if (wubu_riem_muon_step(&st, c_weight, Xbuf, Gbuf, step_muon_lr) == 0) {
+                    for (size_t i = 0; i < n; i++) {
+                        m->params[off + i] = (float)Xbuf[i];
+                        m->opt_muon[off + i] = (float)Mbuf[i];
+                    }
+                }
+            }
+        }
+    }
+    free(rbuf);
+}
+
 static double apply_optimizer_update(WuBuModel *m, double *grad, WuBuHoloGrad *holo_c,
                                      WuBuZClipState *zclip_st,
                                      double lr, double weight_decay, double grad_clip,
@@ -8375,173 +8609,14 @@ static double apply_optimizer_update(WuBuModel *m, double *grad, WuBuHoloGrad *h
                                    ? ((double)mup_w0 / (double)m->cfg.d_model)
                                    : 1.0;
 
-    if (use_muon) {
-        double muon_lr = (tcfg && tcfg->muon_lr > 0.0) ? tcfg->muon_lr : (double)m->cfg.muon_lr;
-        double muon_beta = (tcfg && tcfg->muon_beta >= 0.0 && tcfg->muon_beta < 1.0)
-                           ? tcfg->muon_beta : (double)m->cfg.muon_beta;
-        /* Muon momentum warmup ramp 0.85 -> muon_beta (W2500-0508) */
-        if (tcfg && tcfg->muon_mom_warmup > 0 && m->step <= (uint64_t)tcfg->muon_mom_warmup) {
-            double frac = (double)m->step / (double)tcfg->muon_mom_warmup;
-            double b_start = (muon_beta > 0.85) ? 0.85 : (muon_beta * 0.9);
-            muon_beta = b_start + frac * (muon_beta - b_start);
+    if (muon_active) {
+        WuBuMuonConfig muon_cfg = wubu_muon_config_from_train(&m->cfg, tcfg);
+        if (use_muon) {
+            wubu_model_muon_update(m, grad, lr, clip_scale, weight_decay, &muon_cfg);
         }
-        int ns_steps = (tcfg && tcfg->ns_steps > 0) ? tcfg->ns_steps : (int)m->cfg.ns_steps;
-        double ns_a = (tcfg && tcfg->ns_a != 0.0) ? tcfg->ns_a : (double)m->cfg.ns_a;
-        double ns_b = (tcfg && tcfg->ns_b != 0.0) ? tcfg->ns_b : (double)m->cfg.ns_b;
-        double ns_c = (tcfg && tcfg->ns_c != 0.0) ? tcfg->ns_c : (double)m->cfg.ns_c;
-        const bool rms_match     = (tcfg && tcfg->muon_rms_match);
-        const bool polar_express = (tcfg && tcfg->muon_polar_express);
-        const bool cautious_opt  = (tcfg && tcfg->cautious_opt);
-        const bool normuon       = (tcfg && tcfg->normuon);
-        const bool aspect_scale  = (tcfg && tcfg->muon_aspect_scale);
-        const double soft_alpha  = (tcfg && tcfg->muon_soft_alpha > 0.0 && tcfg->muon_soft_alpha < 1.0)
-                                   ? tcfg->muon_soft_alpha : 0.0;
-
-        if (!m->opt_muon) m->opt_muon = (float *)calloc(m->n_params, sizeof(float));
-        if (m->opt_muon) {
-            const double step_muon_lr = muon_lr * mup_width_scale
-                                      * ((tcfg && tcfg->lr_max > 0.0) ? (lr / tcfg->lr_max) : 1.0);
-            const size_t D = m->cfg.d_model;
-            const size_t F = m->cfg.d_ff;
-            const size_t max_elems = (D * D > F * D) ? (D * D) : (F * D);
-            float *Gscr = (float *)malloc(max_elems * sizeof(float));
-            float *Gmom = (soft_alpha > 0.0) ? (float *)malloc(max_elems * sizeof(float)) : NULL;
-            if (Gscr) {
-                for (size_t l = 0; l < L_phys; l++) {
-                    for (int k = 0; k < 6; k++) {
-                        size_t off = muon_matrix_offset(m, l, k);
-                        size_t rows = 0, cols = 0;
-                        muon_matrix_dims(m, k, &rows, &cols);
-                        size_t n = rows * cols;
-                        double mom_n2 = 0.0;
-                        for (size_t i = 0; i < n; i++) {
-                            double g   = grad[off + i] * clip_scale;
-                            double buf = muon_beta * (double)m->opt_muon[off + i] + g;
-                            m->opt_muon[off + i] = (float)buf;
-                            float nest = (float)(g + muon_beta * buf);
-                            Gscr[i] = nest;
-                            if (Gmom) {
-                                Gmom[i] = nest;
-                                mom_n2 += (double)nest * (double)nest;
-                            }
-                        }
-                        const bool gram_ns = (tcfg && tcfg->muon_gram_ns && rows != cols);
-                        int ns_rc = polar_express
-                            ? wubu_newton_schulz_polar_express(Gscr, rows, cols, ns_steps, 1e-7)
-                            : (gram_ns
-                                ? wubu_newton_schulz_gram(Gscr, rows, cols, ns_steps, ns_a, ns_b, ns_c, 1e-7)
-                                : wubu_newton_schulz5(Gscr, rows, cols, ns_steps, ns_a, ns_b, ns_c, 1e-7));
-                        if (ns_rc == 0) {
-                            /* Soft-Muon blend of NS output with normalized Nesterov momentum (W2500-0512) */
-                            if (Gmom && soft_alpha > 0.0 && mom_n2 > 1e-24) {
-                                double ns_n2 = 0.0;
-                                for (size_t i = 0; i < n; i++) ns_n2 += (double)Gscr[i] * (double)Gscr[i];
-                                double ratio = sqrt((ns_n2 + 1e-12) / (mom_n2 + 1e-12));
-                                float w_ns  = (float)(1.0 - soft_alpha);
-                                float w_mom = (float)(soft_alpha * ratio);
-                                for (size_t i = 0; i < n; i++) {
-                                    Gscr[i] = w_ns * Gscr[i] + w_mom * Gmom[i];
-                                }
-                            }
-                            /* NorMuon per-row EMA variance normalization (W2500-0514) using opt_v[off..off+rows) */
-                            if (normuon && m->opt_v) {
-                                wubu_normuon_row_normalize(Gscr, m->opt_v + off, rows, cols, 0.95, 1e-8);
-                            }
-                            /* Cautious sign-agreement mask (W2500-0515) */
-                            if (cautious_opt) {
-                                wubu_cautious_mask_apply(Gscr, grad + off, n);
-                            }
-                            /* Match Muon update RMS to AdamW (W2500-0511) or rectangular aspect scale (W2500-0509) */
-                            double shape_scale;
-                            if (rms_match && !aspect_scale) {
-                                shape_scale = 0.2 * sqrt((double)(rows > cols ? rows : cols));
-                            } else {
-                                shape_scale = sqrt(fmax(1.0, (double)rows / (double)cols));
-                            }
-                            double scale = step_muon_lr * shape_scale;
-                            for (size_t i = 0; i < n; i++) {
-                                double p = (double)m->params[off + i];
-                                if (weight_decay > 0.0) p *= (1.0 - lr * weight_decay);
-                                p -= scale * (double)Gscr[i];
-                                m->params[off + i] = (float)p;
-                            }
-                        }
-                    }
-                }
-                free(Gmom);
-                free(Gscr);
-            }
+        if (use_riem_muon) {
+            wubu_model_riem_muon_update(m, grad, lr, clip_scale, &muon_cfg);
         }
-    }
-
-    if (use_riem_muon) {
-        double muon_lr = (tcfg && tcfg->muon_lr > 0.0) ? tcfg->muon_lr : (double)m->cfg.muon_lr;
-        double muon_beta = (tcfg && tcfg->muon_beta >= 0.0 && tcfg->muon_beta < 1.0)
-                           ? tcfg->muon_beta : (double)m->cfg.muon_beta;
-        int ns_steps = (tcfg && tcfg->ns_steps > 0) ? tcfg->ns_steps : (int)m->cfg.ns_steps;
-        double ns_a = (tcfg && tcfg->ns_a != 0.0) ? tcfg->ns_a : (double)m->cfg.ns_a;
-        double ns_b = (tcfg && tcfg->ns_b != 0.0) ? tcfg->ns_b : (double)m->cfg.ns_b;
-        double ns_c = (tcfg && tcfg->ns_c != 0.0) ? tcfg->ns_c : (double)m->cfg.ns_c;
-        double c_weight = (m->cfg.muon_curv > 0.0f) ? (double)m->cfg.muon_curv
-                                                    : (1.0 / (8.0 * (double)m->cfg.d_model));
-        const double lr_ratio = (tcfg && tcfg->lr_max > 0.0) ? (lr / tcfg->lr_max) : 1.0;
-        const double step_muon_lr = muon_lr * mup_width_scale * lr_ratio;
-        const size_t D = m->cfg.d_model;
-        const size_t F = m->cfg.d_ff;
-        const bool attn_muon = (m->cfg.attn_window > 0u && m->lo_w_q != SIZE_MAX);
-        const int n_mats = attn_muon ? 10 : 6;
-        size_t max_elems = (D * D > F * D) ? (D * D) : (F * D);
-        double *rbuf = (double *)malloc(3u * max_elems * sizeof(double));
-        if (!m->opt_muon) m->opt_muon = (float *)calloc(m->n_params, sizeof(float));
-        if (rbuf && m->opt_muon) {
-            double *Xbuf = rbuf;
-            double *Gbuf = rbuf + max_elems;
-            double *Mbuf = rbuf + 2u * max_elems;
-            for (size_t l = 0; l < L_phys; l++) {
-                for (int k = 0; k < n_mats; k++) {
-                    size_t off = 0, rows = 0, cols = 0;
-                    if (k < 6) {
-                        off = muon_matrix_offset(m, l, k);
-                        muon_matrix_dims(m, k, &rows, &cols);
-                    } else {
-                        const size_t base = m->off_layers + l * m->layer_stride;
-                        off = base + ((k == 6) ? m->lo_w_q : (k == 7) ? m->lo_w_k
-                                         : (k == 8) ? m->lo_w_v : m->lo_w_o);
-                        rows = D; cols = D;
-                    }
-                    const size_t n = rows * cols;
-                    for (size_t i = 0; i < n; i++) {
-                        Xbuf[i] = (double)m->params[off + i];
-                        Gbuf[i] = grad[off + i] * clip_scale;
-                        Mbuf[i] = (double)m->opt_muon[off + i];
-                    }
-                    WuBuRiemMuon st;
-                    memset(&st, 0, sizeof(st));
-                    st.rows = rows;
-                    st.cols = cols;
-                    st.n = n;
-                    st.beta1 = muon_beta;
-                    st.eps = 1e-8;
-                    st.max_tangent_norm = 1.0;
-                    st.ball_margin = 1e-6;
-                    st.spectral_scale = 1.0;
-                    st.ns.steps = ns_steps;
-                    st.ns.a = ns_a;
-                    st.ns.b = ns_b;
-                    st.ns.c = ns_c;
-                    st.ns.eps = 1e-7;
-                    st.mom = Mbuf;
-                    st.t = m->step;
-                    if (wubu_riem_muon_step(&st, c_weight, Xbuf, Gbuf, step_muon_lr) == 0) {
-                        for (size_t i = 0; i < n; i++) {
-                            m->params[off + i] = (float)Xbuf[i];
-                            m->opt_muon[off + i] = (float)Mbuf[i];
-                        }
-                    }
-                }
-            }
-        }
-        free(rbuf);
     }
 
     /* Decoupled curvature LR multiplier (W2500-0546) */

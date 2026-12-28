@@ -407,6 +407,29 @@ typedef struct {
     double weight_decay;  /* decoupled weight-decay coefficient (<=0 disables) */
 } WuBuAdamWConfig;
 
+/* Muon / Riemannian-Muon hyperparameters shared by the CPU training loop and
+ * the GPU model step. Every field is config/CLI supplied; the constructors
+ * below read the model config (and optional training config overrides) so no
+ * caller bakes in its own optimizer literals. */
+typedef struct {
+    double   muon_lr;           /* orthogonalized update LR */
+    double   muon_beta;         /* Nesterov momentum decay in [0,1) */
+    int      ns_steps;          /* Newton-Schulz iterations */
+    double   ns_a;              /* Newton-Schulz quintic coefficient a */
+    double   ns_b;              /* Newton-Schulz quintic coefficient b */
+    double   ns_c;              /* Newton-Schulz quintic coefficient c */
+    int      muon_mom_warmup;   /* momentum warmup ramp steps (<=0 disables) */
+    bool     muon_rms_match;    /* match Muon update RMS to AdamW */
+    bool     muon_polar_express;/* per-step Polar Express NS coefficients */
+    bool     cautious_opt;      /* cautious sign-agreement mask */
+    bool     normuon;           /* NorMuon per-row variance normalization */
+    bool     muon_gram_ns;      /* Gram Newton-Schulz for rectangular matrices */
+    double   muon_soft_alpha;   /* soft-Muon blend weight in (0,1), 0 disables */
+    bool     muon_aspect_scale; /* rectangular aspect scale sqrt(max(1,rows/cols)) */
+    double   lr_max;            /* schedule peak LR for Muon LR ratio (<=0 => 1.0) */
+    uint32_t mup_base_width;    /* muP base width for width-ratio LR transfer */
+} WuBuMuonConfig;
+
 typedef struct {
     uint64_t steps_done;
     uint64_t total_tokens;
@@ -624,6 +647,23 @@ void wubu_model_adamw_update(WuBuModel *m, const double *grad, double lr,
                              bool muon_active, bool use_riem_muon,
                              double mup_width_scale, double curv_lr_scale,
                              bool riem_adam);
+
+/* Muon / Riemannian-Muon hyperparameter constructors. The defaults read from
+ * the model config only; the *_from_train variant layers the CLI training
+ * overrides on top with the same fallbacks the CPU loop used. */
+WuBuMuonConfig wubu_muon_config_default(const WuBuConfig *cfg);
+WuBuMuonConfig wubu_muon_config_from_train(const WuBuConfig *cfg,
+                                           const WuBuTrainConfig *tcfg);
+
+/* Shared Muon matrix update (Nesterov momentum + Newton-Schulz
+ * orthogonalization) over the hidden 2D matrices, and the Riemannian-Muon
+ * spectral-norm step over the layer matrices. Both are called by the CPU
+ * training loop and the GPU model step so the two cannot drift. */
+void wubu_model_muon_update(WuBuModel *m, const double *grad, double lr,
+                            double clip_scale, double weight_decay,
+                            const WuBuMuonConfig *cfg);
+void wubu_model_riem_muon_update(WuBuModel *m, const double *grad, double lr,
+                                 double clip_scale, const WuBuMuonConfig *cfg);
 
 int wubu_train(WuBuModel *m,
                     const uint8_t *train_data, size_t train_len,

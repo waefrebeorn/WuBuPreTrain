@@ -1,7 +1,8 @@
 # WuBu GPU Device Kernel Host-Parity Contract
 
 Status date: 2026-12-27 · branch `feat/phase21-l4-gpu-kernel-parity` (off `1e70f50`);
-Phase 21 Lane 11 continuation on `feat/phase21-l11-gpu-adamw-parity` (off `7d89ef3`).
+Phase 21 Lane 11 continuation on `feat/phase21-l11-gpu-adamw-parity` (off `7d89ef3`);
+Phase 21 Lane 14 continuation on `feat/phase21-l14-gpu-muon-parity` (off `611c500`).
 
 This lane makes the CUDA/HIP device math testable on a host with no `nvcc` or
 `hipcc`, by extracting the pure arithmetic into one shared header and comparing
@@ -165,13 +166,91 @@ scalar build, the `-march=native` fast build, and the ASan+UBSan build
   `cfg.opt_type` set to `muon`/`riemann-muon`, `gpu_model_adamw_step` still
   applies the shared AdamW update (`muon_active=false`). That remains a
   `CONFIRMED_WEAKNESS` for `--opt muon` on the GPU path, separate from the
-  AdamW constants/weight-decay parity fixed here.
+  AdamW constants/weight-decay parity fixed here. *(Fixed in Phase 21 Lane 14 —
+  see §5.)*
 - **D10/D11/D12 and long-context NIAH remain `CONFIRMED_WEAKNESS`.** NIAH 2/4 =
   50%, one-sided `p = 0.2617`; unchanged by this lane.
 
 ---
 
-## 5. Source check
+## 5. GPU model step Muon / Riemannian-Muon parity — before/after (Phase 21 Lane 14)
+
+### Before — measured baseline (source inspection, no device run)
+
+- `gpu_model_adamw_step` (`src/wubu_gpu_backend.c`) called
+  `wubu_model_adamw_update(..., false, false, 1.0, 1.0, false)`: the
+  `muon_active` and `use_riem_muon` flags were hardwired false and
+  `m->cfg.opt_type` was never read. `--opt muon` / `--opt riemann-muon` on the
+  GPU path therefore ran AdamW over every parameter.
+- `src/wubu_main.c` built `WuBuConfig gpu_cfg = wubu_preset(scale)` without
+  calling `apply_pretrain_overrides(...)`, silently discarding `--opt`,
+  `--muon-lr`, `--muon-mom`, `--muon-ns-steps` and `--muon-curv` on the GPU
+  path.
+- The Muon matrix block and the Riemannian-Muon (`wubu_riem_muon_step`) block
+  existed only inside `apply_optimizer_update` (CPU training loop), so there
+  was no shared path for the GPU step to call.
+
+### After — measured on host
+
+- **Shared helpers.** The Muon matrix block and the Riemannian-Muon block are
+  extracted from `apply_optimizer_update` into `wubu_model_muon_update()` and
+  `wubu_model_riem_muon_update()` (`include/wubu_model.h`,
+  `src/wubu_model.c`), configured by `WuBuMuonConfig` +
+  `wubu_muon_config_default()` (reads `WuBuConfig`) and
+  `wubu_muon_config_from_train()` (layers the CLI training overrides with the
+  same fallbacks the CPU loop used). `apply_optimizer_update` and the GPU model
+  step both call them, so the two paths cannot drift. Every optimizer
+  parameter (Muon LR/momentum, Newton-Schulz steps/coefficients, `muon_curv`,
+  muP width, weight decay) is read from config; nothing is hardcoded in the
+  GPU path.
+- **GPU dispatch.** `gpu_model_optimizer_step()` (`src/wubu_gpu_backend.c`)
+  dispatches on `m->cfg.opt_type`: AdamW → the shared `wubu_model_adamw_update`;
+  Muon → `wubu_model_muon_update` plus the shared AdamW segment update with
+  `muon_active=true`; Riemannian-Muon → `wubu_model_riem_muon_update` plus the
+  shared AdamW segment update with `use_riem_muon=true`. With
+  `opt_type=adamw` the AdamW call is unchanged from Lane 11 and
+  `test_wubu_gpu_adamw_parity` still passes.
+- **CLI reachability.** `src/wubu_main.c` now calls
+  `apply_pretrain_overrides(&gpu_cfg, &pretrain_ov)` on the `--gpu-backend`
+  path, so `--opt` / `--muon-*` reach the GPU model config.
+- **New host gate** `tests/test_wubu_gpu_muon_parity.c`
+  (`make test_wubu_gpu_muon_parity`, registered in `Makefile`) drives two real
+  `wubu_gpu_model_train_step` updates on a tiny model with `opt_type=muon` and
+  `opt_type=riemann-muon`. The Muon check compares every tracked hidden matrix
+  (`w_in`, `w_decay`, `w_out`, `w_gate`, `w_up`, `w_down`) against an
+  independent double-precision reference of the production rule (Nesterov
+  momentum + Newton-Schulz orthogonalization with the config's coefficients +
+  aspect scale + decoupled weight decay) and against the AdamW rule. The
+  Riemannian-Muon check drives the production `wubu_riem_muon_step` on pre-step
+  copies with the same config and asserts separation from AdamW:
+
+```
+[gpu-muon-parity] worst_err=1.514e-07 adamw_gap=5.478e-02 (gate: err<2.0e-05, gap>1.0e-03)
+[gpu-riem-muon-dispatch] worst_err=2.898e-08 adamw_gap=4.148e-02 (gate: err<2.0e-05, gap>1.0e-03)
+test_wubu_gpu_muon_parity: ALL PASS
+```
+
+The `adamw_gap` proves the old hardwired-AdamW behavior (which would make the
+gap zero) fails this gate. `test_wubu_gpu_adamw_parity` stays green:
+`worst_err=5.604e-08`, legacy gap `1.596e-02`.
+
+### Remaining caveats
+
+- **No device run and no device compile.** This is a host-only check of the
+  CPU fallback dispatch path; no `nvcc`/`hipcc` device compile or CUDA/HIP
+  kernel launch happened here.
+- **Riemannian-Muon reference reuses `wubu_riem_muon_step`.** The Muon check
+  uses an independent double-precision NS5 reference; the Riemannian check
+  re-runs the production step on pre-step copies to prove the GPU step wires
+  the same config (momentum, NS coefficients, `muon_curv`, LR) and separates
+  from AdamW. It is a wiring check, not an independent re-derivation of the
+  Riemannian exp/log map.
+- **D10/D11/D12 and long-context NIAH remain `CONFIRMED_WEAKNESS`.** NIAH 2/4 =
+  50%, one-sided `p = 0.2617`; unchanged by this lane.
+
+---
+
+## 6. Source check
 
 Live primary-source lookup via Keenable returned the CUDA C++ Programming Guide,
 section 5.4 *C/C++ Language Extensions* (`__host__`/`__device__` execution-space
@@ -181,7 +260,7 @@ Only this primary page was used; no fabricated sources.
 
 ---
 
-## 6. Reproduce
+## 7. Reproduce
 
 ```bash
 make -j4 test_wubu_gpu_kernel_parity
@@ -194,4 +273,8 @@ python3 scripts/wubu_gpu_kernel_parity_gate.py \
 # Phase 21 Lane 11: GPU AdamW parity with the production optimizer
 make -j4 test_wubu_gpu_adamw_parity
 ./test_wubu_gpu_adamw_parity
+
+# Phase 21 Lane 14: GPU Muon / Riemannian-Muon dispatch parity
+make -j4 test_wubu_gpu_muon_parity
+./test_wubu_gpu_muon_parity
 ```
