@@ -137,6 +137,7 @@ MANIFEST = {
         "wubu_os_shell.h",
         "wubu_os_skill_admit.h",
         "wubu_os_step_perm.h",
+        "wubu_os_symlink.h",
         "wubu_os_taint_log.h",
         "wubu_os_task_stop.h",
         "wubu_os_temp_create.h",
