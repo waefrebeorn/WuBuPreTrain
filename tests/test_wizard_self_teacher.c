@@ -181,9 +181,41 @@ static void test_outcome_weight(void)
           "outcome score bounded in [-1,1] (%.4f)", score);
 }
 
+static void test_teacher_gate(void)
+{
+    printf("[5] teacher-quality gate accepts only verified teacher wins\n");
+    WuBuWizardSelfTeacherConfig cfg;
+    wubu_wizard_self_teacher_default_cfg(&cfg);
+    CHECK(cfg.teacher_gate_margin == 0.0,
+          "default teacher_gate_margin collapses to strict improvement (%.4f)",
+          cfg.teacher_gate_margin);
+
+    CHECK(wubu_wizard_self_teacher_gate_position(&cfg, 1.5, 1.4),
+          "teacher beating the student on the oracle byte is distilled");
+    CHECK(!wubu_wizard_self_teacher_gate_position(&cfg, 1.4, 1.5),
+          "teacher worse than the student is not distilled");
+    CHECK(!wubu_wizard_self_teacher_gate_position(&cfg, 1.5, 1.5),
+          "a tie is not distilled");
+
+    cfg.teacher_gate_margin = 0.25;
+    CHECK(!wubu_wizard_self_teacher_gate_position(&cfg, 1.5, 1.4),
+          "an improvement inside the gate margin is skipped");
+    CHECK(wubu_wizard_self_teacher_gate_position(&cfg, 1.5, 1.1),
+          "an improvement beyond the gate margin is distilled");
+
+    cfg.teacher_gate_margin = -0.1;
+    CHECK(!wubu_wizard_self_teacher_gate_position(&cfg, 1.5, 1.4),
+          "negative gate margin rejected");
+    cfg.teacher_gate_margin = 0.0;
+    CHECK(!wubu_wizard_self_teacher_gate_position(&cfg, NAN, 1.0),
+          "non-finite student NLL rejected");
+    CHECK(!wubu_wizard_self_teacher_gate_position(&cfg, 1.0, NAN),
+          "non-finite teacher NLL rejected");
+}
+
 static void test_full_run(const char *tmpdir)
 {
-    printf("[5] short privileged self-teacher run\n");
+    printf("[6] short privileged self-teacher run\n");
     WuBuWizardSelfTeacherConfig cfg;
     wubu_wizard_self_teacher_default_cfg(&cfg);
     cfg.n_layers = 2u;
@@ -234,6 +266,11 @@ static void test_full_run(const char *tmpdir)
           "(student=%.4f teacher=%.4f positions=%zu)",
           rep.student_oracle_nll, rep.teacher_oracle_nll,
           rep.oracle_nll_positions);
+    CHECK(rep.teacher_gate_positions_kept +
+              rep.teacher_gate_positions_skipped == rep.oracle_nll_positions,
+          "teacher-gate kept+skipped == oracle positions (%zu + %zu == %zu)",
+          rep.teacher_gate_positions_kept,
+          rep.teacher_gate_positions_skipped, rep.oracle_nll_positions);
     CHECK(rep.feedback_leak_count == 0u, "zero feedback leaks (%llu)",
           (unsigned long long)rep.feedback_leak_count);
     CHECK(rep.feedback_isolated, "feedback_isolated flag set");
@@ -399,6 +436,7 @@ int main(void)
     test_view_isolation();
     test_trajectory_rejection();
     test_outcome_weight();
+    test_teacher_gate();
     test_full_run(tmpdir);
     test_sampled_marker_is_not_a_leak();
     test_tainted_prompt_aborts(tmpdir);

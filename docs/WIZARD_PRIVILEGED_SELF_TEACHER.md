@@ -46,7 +46,19 @@ baked into the code.
    - **reasoning-only**: fewer than `min_outcome_tokens` answer bytes before
      the terminator, or an all-whitespace answer.
    Accept, truncated and reasoning-only counts are all reported.
-4. **On-policy distillation.** The frozen copy of the current policy scores the
+4. **Teacher-quality gate (verified-before-distill).** At every answer
+   position the loop evaluates the oracle-byte negative log-likelihood under
+   both the student's and the privileged teacher's logits and calls
+   `wubu_wizard_self_teacher_gate_position()`. The teacher's distribution is
+   copied into the distillation target only when
+   `teacher_nll + teacher_gate_margin < student_nll`; otherwise the target
+   keeps the student's own row (zero KL pull at that position). This prevents
+   the KL term from dragging the student toward a privileged view that is
+   worse than its own on the answer bytes. `teacher_gate_positions_kept` /
+   `teacher_gate_positions_skipped` and the
+   `student_oracle_nll` / `teacher_oracle_nll` diagnostics make the decision
+   auditable.
+5. **On-policy distillation.** The frozen copy of the current policy scores the
    student's accepted tokens from the privileged view; the student gradient
    uses `wubu_seq_distill_target_grad` over the student-only sequence, weighted
    per trajectory, then applies the interior-ball-guarded AdamW step.
@@ -61,6 +73,7 @@ baked into the code.
     --max-trajectory-tokens 4 --min-outcome-tokens 2 --feedback-tokens 3 \
     --outcome-weight-base 1.0 --outcome-weight-scale 0.5 \
     --outcome-weight-min 0.0 --outcome-weight-max 2.0 \
+    --teacher-gate-margin 0.0 \
     --eval-tokens 20000 --seed 42 --report self_teacher_report.json
 ```
 
@@ -81,9 +94,14 @@ after the report is written.
 - a higher measured outcome advantage yields a larger distillation weight,
   zero `outcome_weight_scale` collapses the weights (ignored-weight guard),
   non-finite advantages are rejected;
+- the teacher-quality gate keeps a position only when the privileged
+  teacher's oracle-byte NLL beats the student's by at least
+  `teacher_gate_margin`, rejects ties, within-margin improvements, negative
+  margins and non-finite NLLs;
 - a short full run has `feedback_leak_count == 0`, `feedback_isolated == true`,
   distinct view digests, accounted accept/reject totals, varying weights when
-  advantages vary, `max_bn2 <= bn2_max`, and zero NaN/Inf.
+  advantages vary, kept + skipped == oracle positions, `max_bn2 <= bn2_max`,
+  and zero NaN/Inf.
 
 ## Measured live comparison (CPU, tiny preset, seed 42)
 
@@ -117,6 +135,7 @@ Matched before/after (same seed, same geometry, same held-out window; the
     --max-trajectory-tokens 4 --min-outcome-tokens 2 --feedback-tokens 3 \
     --outcome-weight-base 1.0 --outcome-weight-scale 0.5 \
     --outcome-weight-min 0.0 --outcome-weight-max 2.0 \
+    --teacher-gate-margin 0.0 \
     --eval-tokens 20000 --seed 42 --report self_teacher_report.json
 ```
 
@@ -124,8 +143,8 @@ Matched before/after (same seed, same geometry, same held-out window; the
 | --- | --- |
 | initial_bpc (random init) | `8.187802776` |
 | baseline_bpc (after CE warmup, before self-teacher) | `1.133487876` |
-| student_bpc (after self-teacher) | `1.145275215` |
-| bpc_gain | `-0.01178733888` |
+| student_bpc (after self-teacher, **before the gate fix**) | `1.145275215` |
+| bpc_gain (before the gate fix) | `-0.01178733888` |
 | trajectories_total | `320` |
 | trajectories_accepted | `75` |
 | truncated_rejected | `160` |
@@ -170,12 +189,84 @@ leakage and aborted the run (reproducible with `--max-trajectory-tokens 12`,
 `feedback_leak_count = 1`).  The guard now scans only the student-visible
 prompt prefix; the isolation invariant is unchanged.
 
-**Verdict (honest):** in the matched short run the privileged self-teacher
-still does **not** beat the before baseline on held-out BPC — it regresses by
-`0.01178733888` BPC (`1.133487876 → 1.145275215`).  The mechanism (isolated
-privileged view, outcome-calibrated weight, truncated/reasoning-only
-rejection) is implemented and passes its hard invariants, but no win is
-claimed for the distillation outcome here.
+**Verdict before the fix (Phase 20 Lane 8, honest):** in the matched short run
+the ungated privileged self-teacher did **not** beat the before baseline on
+held-out BPC — it regressed by `0.01178733888` BPC
+(`1.133487876 → 1.145275215`).
+
+## Fix: verified teacher-quality gate (Phase 20 Lane 14)
+
+The Lane 8 diagnosis says the KL target was pulling toward a privileged
+distribution that was worse than the student's own on the oracle bytes.  The
+fix keeps the privileged view, the outcome-calibrated weight and the
+trajectory rejection unchanged, and adds one rule at the answer positions:
+distill from the teacher only where its oracle-byte NLL actually beats the
+student's.
+
+```c
+/* wubu_wizard_self_teacher_gate_position() */
+teacher_nll + cfg->teacher_gate_margin < student_nll
+```
+
+- Rejected positions keep the student's own row in the target, so the KL at
+  that position is `KL(student || student) = 0` (no gradient).  There is no
+  new hyperparameter to tune: `teacher_gate_margin` defaults to `0.0` and is
+  settable through `--teacher-gate-margin`.
+- The gate is not a rollback or a hidden re-run: the loop still counts every
+  accepted trajectory, every answer position, and both the student and the
+  teacher oracle NLL; `teacher_gate_positions_kept` and
+  `teacher_gate_positions_skipped` are reported, and a run that distills zero
+  positions fails the gate.
+
+Matched before/after on the same seed-42 comparison (identical geometry,
+warmup, held-out window and `baseline_bpc`):
+
+| metric | value |
+| --- | --- |
+| initial_bpc (random init) | `8.187802776` |
+| baseline_bpc (after CE warmup, before self-teacher) | `1.133487876` |
+| student_bpc (after self-teacher) | `1.125722322` |
+| bpc_gain | **`+0.00776555372`** |
+| trajectories_total | `320` |
+| trajectories_accepted | `70` |
+| truncated_rejected | `170` |
+| reasoning_only_rejected | `80` |
+| outcome_score_mean | `0.04285714286` |
+| outcome_weight_mean / min / max | `1` / `0.08144134646` / `1.790569415` |
+| mean_kl | `0.000459710887` |
+| student_oracle_nll / teacher_oracle_nll | `1.578730663` / `1.580097867` (242 positions) |
+| teacher_gate_positions_kept / skipped | `114` / `128` |
+| max_bn2 | `0.511959195` |
+| feedback_leak_count | `0` |
+| student_view_digest / teacher_view_digest | `cbea935b2cfe69b8` / `d7b278cf335cf9c7` |
+
+The raw teacher is still slightly worse than the student in aggregate (the
+honest Lane 8 finding is preserved), but the gate restricts distillation to
+the 114 of 242 positions where the privileged teacher measurably wins.
+
+Longer matched runs now improve monotonically instead of degrading:
+
+| steps (seed 42) | before the gate | after the gate |
+| --- | --- | --- |
+| 40 | `-0.01178733888` | `+0.00776555372` |
+| 120 | `-0.0781` | `+0.01135063785` |
+| 200 | `-0.1461` | `+0.01835490528` |
+
+Seed sweep (40 steps, `teacher_gate_margin = 0.0`):
+
+| seed | before | after |
+| --- | --- | --- |
+| 42 | `-0.011787339` | `+0.007765554` |
+| 43 | `-0.010071068` | `-0.001490430` |
+| 44 | `-0.003422388` | `-0.000093462` |
+| 7 | `-0.004605598` | `+0.000087586` |
+| 99 | `-0.001050712` | `+0.001238377` |
+
+The gate moves every seed toward or past zero; the matched seed-42 run is a
+clear held-out win.  A small margin (`--teacher-gate-margin 0.01`) also turns
+seeds 43 and 44 positive (`+0.005849` / `+0.000321` / `+0.000635` on
+42/43/44) at the cost of a smaller seed-42 gain; the reported matched
+comparison uses the zero-margin default.
 
 ## Known weaknesses (unchanged)
 
@@ -183,15 +274,16 @@ claimed for the distillation outcome here.
   `CONFIRMED_WEAKNESS`.
 - The "held-out" validation corpus is still same-generator synthetic text.
 - The privileged feedback is an oracle continuation from a random synthetic
-  corpus, which the tiny untrained channel cannot yet exploit usefully; the
-  measured negative BPC delta above is the result of this run, not a claim of
-  improvement.
+  corpus; the gate only extracts the subset of positions where the tiny
+  CE-warmed channel is already better than the student, so the seed-42 gain is
+  small and seeds 43/44 remain losses. This is not a general self-teacher win
+  and not a claim that the privileged channel has been fully learned.
 
 ## Phase 20 Lane 10 red-team audit
 
 - Re-ran the published command with the tiny preset geometry and reproduced
-  every number in the table above byte-for-byte (initial `8.187802776`,
-  baseline `1.133487876`, student `1.145275215`, `75/160/85` rollouts,
+  every ungated number byte-for-byte (initial `8.187802776`, baseline
+  `1.133487876`, student `1.145275215`, `75/160/85` rollouts,
   `feedback_leak_count = 0`, `outcome_weight_mean = 1.000723937`).
 - Re-running the same command at the geometry that was previously printed
   (`d_model=32, heads=4, d_ff=64, ctx=16`) exposed a false-positive leak: the

@@ -346,6 +346,7 @@ typedef struct {
     double   outcome_weight_scale;
     double   outcome_weight_min;
     double   outcome_weight_max;
+    double   teacher_gate_margin;   /* required oracle-NLL gain to distill a position */
 
     /* ---- geometry (caller supplied) ---- */
     double   curvature;
@@ -388,6 +389,11 @@ typedef struct {
     double   student_oracle_nll;
     double   teacher_oracle_nll;
     size_t   oracle_nll_positions;
+    /* Teacher-quality gate: answer positions where the privileged teacher's
+     * oracle-byte NLL beat the student's by at least teacher_gate_margin are
+     * distilled; the rest keep the student's own distribution (zero KL pull). */
+    size_t   teacher_gate_positions_kept;
+    size_t   teacher_gate_positions_skipped;
     uint64_t feedback_leak_count;
     bool     feedback_isolated;
     uint64_t student_view_digest;
@@ -428,6 +434,13 @@ double wubu_wizard_self_teacher_outcome_score(const uint8_t *trajectory,
 int  wubu_wizard_self_teacher_outcome_weight(
     const WuBuWizardSelfTeacherConfig *cfg,
     double advantage, double *out_weight);
+
+/* Teacher-quality gate for one answer position.  Returns true only when the
+ * privileged teacher's oracle-byte NLL beats the student's by at least
+ * cfg->teacher_gate_margin.  Non-finite inputs are rejected (false). */
+bool wubu_wizard_self_teacher_gate_position(
+    const WuBuWizardSelfTeacherConfig *cfg,
+    double student_nll, double teacher_nll);
 
 /* Full privileged self-teacher run with hard numeric gates.  Returns 0 only
  * when every gate passes (including zero feedback leakage). */
