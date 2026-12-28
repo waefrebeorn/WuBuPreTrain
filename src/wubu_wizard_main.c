@@ -6,12 +6,163 @@
  */
 #include "wubu_wizard_train.h"
 #include "wubu_wizard_distill.h"
+#include "wubu_wizard_trace_ingest.h"
 
 #include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+
+typedef struct {
+    const char *path;
+    const char *out_path;
+    const char *val_out;
+    const char *owner;
+    const char *task;
+    const char *head_hex;
+    uint64_t min_step;
+    uint64_t max_step;
+    uint64_t max_records;
+    uint64_t expected_records;
+    double   val_frac;
+    bool     has_min_step;
+    bool     has_max_step;
+    bool     has_max_records;
+    bool     has_expected_records;
+} WizardTraceCliOptions;
+
+static void wizard_trace_cli_default(WizardTraceCliOptions *o)
+{
+    if (!o) return;
+    memset(o, 0, sizeof(*o));
+    o->min_step = 0u;
+    o->max_step = UINT64_MAX;
+    o->max_records = 1024u;
+    o->val_frac = 0.2;
+}
+
+static int wizard_write_all(const char *path, const uint8_t *buf, size_t len)
+{
+    if (!path || path[0] == '\0') return -1;
+    size_t plen = strlen(path);
+    char *tmp = (char *)malloc(plen + 32u);
+    if (!tmp) return -1;
+    snprintf(tmp, plen + 32u, "%s.tmp.%ld", path, (long)getpid());
+    FILE *fp = fopen(tmp, "wb");
+    if (!fp) { free(tmp); return -1; }
+    size_t put = len ? fwrite(buf, 1u, len, fp) : 0u;
+    bool ok = (put == len);
+    if (fflush(fp) != 0) ok = false;
+    if (fclose(fp) != 0) ok = false;
+    int rc = ok ? 0 : -1;
+    if (rc == 0 && rename(tmp, path) != 0) rc = -1;
+    if (rc != 0) (void)unlink(tmp);
+    free(tmp);
+    return rc;
+}
+
+/* Split the ingested corpus into a deterministic train/held-out pair at a
+ * newline boundary. `frac` is the held-out fraction. */
+static int wizard_split_corpus(const char *path, const char *val_path, double frac)
+{
+    if (!path || !val_path || !(frac > 0.0 && frac < 1.0)) return -1;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return -1;
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return -1; }
+    long sz = ftell(fp);
+    if (sz <= 0) { fclose(fp); return -1; }
+    if (fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); return -1; }
+    size_t len = (size_t)sz;
+    uint8_t *buf = (uint8_t *)malloc(len);
+    if (!buf) { fclose(fp); return -1; }
+    if (fread(buf, 1u, len, fp) != len) { fclose(fp); free(buf); return -1; }
+    fclose(fp);
+
+    size_t nlines = 0u;
+    for (size_t i = 0u; i < len; i++) {
+        if (buf[i] == '\n') nlines++;
+    }
+    if (nlines < 2u) { free(buf); return -1; }
+    size_t val_lines = (size_t)floor((double)nlines * frac);
+    if (val_lines < 1u) val_lines = 1u;
+    if (val_lines >= nlines) val_lines = nlines - 1u;
+    size_t cut_line = nlines - val_lines;
+
+    size_t off = 0u;
+    size_t line = 0u;
+    while (line < cut_line && off < len) {
+        const uint8_t *nl = (const uint8_t *)memchr(buf + off, '\n', len - off);
+        if (!nl) break;
+        off = (size_t)(nl - buf) + 1u;
+        line++;
+    }
+    if (off == 0u || off >= len) { free(buf); return -1; }
+
+    int rc = wizard_write_all(path, buf, off);
+    if (rc == 0) rc = wizard_write_all(val_path, buf + off, len - off);
+    free(buf);
+    return rc;
+}
+
+/* Ingest a verified trace, write the corpus, optionally split a held-out
+ * validation corpus, and point the trainer config at them. */
+static int wizard_apply_trace_cli(const WizardTraceCliOptions *o,
+                                  WuBuWizardTrainConfig *cfg)
+{
+    if (!o || !o->path || !cfg) return 0;
+    WuBuWizardTraceIngestConfig icfg;
+    wubu_wizard_trace_default_config(&icfg);
+    icfg.owner = o->owner;
+    icfg.task_id = o->task;
+    if (o->has_min_step) icfg.min_step = o->min_step;
+    if (o->has_max_step) icfg.max_step = o->max_step;
+    if (o->has_max_records) icfg.max_records = o->max_records;
+    if (o->has_expected_records) icfg.expected_records = o->expected_records;
+
+    uint8_t pinned[WUBU_OS_RESUME_SHA256_BYTES];
+    if (o->head_hex) {
+        if (wubu_wizard_trace_parse_hex(o->head_hex, pinned) != WUBU_WIZARD_TRACE_OK) {
+            fprintf(stderr, "wubu_wizard_train: --trace-head must be 64 hex chars\n");
+            return 2;
+        }
+        icfg.pin_head = true;
+        icfg.expected_head_hash = pinned;
+    }
+
+    static char default_out[1024];
+    const char *out_path = o->out_path;
+    if (!out_path || out_path[0] == '\0') {
+        snprintf(default_out, sizeof(default_out), "%s.corpus", o->path);
+        out_path = default_out;
+    }
+    int rc = wubu_wizard_trace_ingest_cli(&icfg, o->path, out_path, stdout);
+    if (rc != WUBU_WIZARD_TRACE_OK) {
+        fprintf(stderr, "wubu_wizard_train: trace ingest rejected (%s, rc=%d)\n",
+                wubu_wizard_trace_status_name(rc), rc);
+        return 1;
+    }
+    cfg->train_path = out_path;
+    if (o->val_out && o->val_out[0]) {
+        double frac = o->val_frac;
+        if (wizard_split_corpus(out_path, o->val_out, frac) != 0) {
+            fprintf(stderr, "wubu_wizard_train: failed to split held-out corpus %s\n",
+                    o->val_out);
+            return 1;
+        }
+        if (!cfg->val_path || cfg->val_path[0] == '\0') {
+            cfg->val_path = o->val_out;
+        }
+        fputs("{\"mode\":\"wizard_trace_split\",\"train_path\":", stdout);
+        fputc('"', stdout); fputs(out_path, stdout); fputc('"', stdout);
+        fputs(",\"val_path\":", stdout);
+        fputc('"', stdout); fputs(o->val_out, stdout); fputc('"', stdout);
+        printf(",\"val_frac\":%.6f}\n", frac);
+        fflush(stdout);
+    }
+    return 0;
+}
 
 static void wizard_print_usage(FILE *out)
 {
@@ -23,6 +174,17 @@ static void wizard_print_usage(FILE *out)
         "  --make-teacher PATH         write a deterministic synthetic shard and exit\n"
         "  --train PATH                training corpus (default: deterministic synthesis)\n"
         "  --val PATH                  held-out corpus (default: deterministic synthesis)\n"
+        "  --trace PATH                verified wubu_wizard_trace JSONL to ingest\n"
+        "  --trace-out PATH            deterministic training corpus output\n"
+        "  --trace-val-out PATH        held-out split corpus output\n"
+        "  --trace-val-frac F          held-out split fraction in (0,1)\n"
+        "  --trace-owner NAME          expected trace owner\n"
+        "  --trace-task ID             expected trace task id\n"
+        "  --trace-min-step N          minimum allowed record step\n"
+        "  --trace-max-step N          maximum allowed record step\n"
+        "  --trace-max-records N       maximum allowed record count\n"
+        "  --trace-expect-records N    require exactly N trace records\n"
+        "  --trace-head HEX            pinned 64-hex chain head\n"
         "  --warm-start PATH           optional student checkpoint to warm-start\n"
         "  --save PATH                 distilled student checkpoint output\n"
         "  --report PATH               write the JSON report to PATH\n"
@@ -719,6 +881,8 @@ int main(int argc, char **argv)
 
     WuBuWizardTrainConfig cfg;
     wubu_wizard_train_default_cfg(&cfg);
+    WizardTraceCliOptions tcli;
+    wizard_trace_cli_default(&tcli);
 
     static char string_store[65536];
     size_t store_used = 0u;
@@ -799,6 +963,36 @@ int main(int argc, char **argv)
             continue;
         }
         if (strcmp(key, "report") == 0) { report_path = val; continue; }
+        if (strcmp(key, "trace") == 0) { tcli.path = val; continue; }
+        if (strcmp(key, "trace_out") == 0) { tcli.out_path = val; continue; }
+        if (strcmp(key, "trace_val_out") == 0) { tcli.val_out = val; continue; }
+        if (strcmp(key, "trace_owner") == 0) { tcli.owner = val; continue; }
+        if (strcmp(key, "trace_task") == 0) { tcli.task = val; continue; }
+        if (strcmp(key, "trace_head") == 0) { tcli.head_hex = val; continue; }
+        if (strcmp(key, "trace_min_step") == 0) {
+            if (parse_u64(val, &tcli.min_step) != 0) return 2;
+            tcli.has_min_step = true;
+            continue;
+        }
+        if (strcmp(key, "trace_max_step") == 0) {
+            if (parse_u64(val, &tcli.max_step) != 0) return 2;
+            tcli.has_max_step = true;
+            continue;
+        }
+        if (strcmp(key, "trace_max_records") == 0) {
+            if (parse_u64(val, &tcli.max_records) != 0) return 2;
+            tcli.has_max_records = true;
+            continue;
+        }
+        if (strcmp(key, "trace_expect_records") == 0) {
+            if (parse_u64(val, &tcli.expected_records) != 0) return 2;
+            tcli.has_expected_records = true;
+            continue;
+        }
+        if (strcmp(key, "trace_val_frac") == 0) {
+            if (parse_double(val, &tcli.val_frac) != 0) return 2;
+            continue;
+        }
 
         /* Copy string value for persistent pointer storage. */
         size_t need = strlen(val) + 1u;
@@ -824,6 +1018,11 @@ int main(int argc, char **argv)
         }
         printf("wrote synthetic teacher shard %s\n", make_teacher);
         return 0;
+    }
+
+    if (tcli.path) {
+        int trc = wizard_apply_trace_cli(&tcli, &cfg);
+        if (trc != 0) return trc;
     }
 
     if (!cfg.teacher_path || !cfg.teacher_path[0]) {
