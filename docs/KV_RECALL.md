@@ -37,6 +37,33 @@ Every parameter is a `WuBuKvRecallCfg` field supplied by the caller:
 `depth_buckets`, plus span/query/noise/BPC knobs. Nothing is a compile-time
 manifold constant or hyperparameter.
 
+## Hyperbolic YaRN/NTK scaling and salience-preserving retention
+
+Three additional config groups are fully caller-supplied:
+
+* **Positional scaling** — `rope_base`, `ntk_scale`, `yarn_scale`,
+  `yarn_extrapolation`, `yarn_beta_fast`, `yarn_beta_slow`, `yarn_orig_ctx`,
+  `pos_phase_weight`. `wubu_kv_recall_rope_frequency` mixes the NTK-aware base
+  boost with the YaRN interpolation ramp; `wubu_kv_recall_hyperbolic_phase`
+  maps positions into the Poincaré ball so the relative phase stays bounded at
+  1M context; `wubu_kv_recall_position_score` folds the pair-averaged phase into
+  the attention logits (weighted by `pos_phase_weight`).
+* **Salience-preserving retention** — `salient_pages` pins the top high-surprise
+  evicted pages (peak per-token surprise, normalised by the global peak and
+  filtered by `salience_floor`) into the retrieval candidate set;
+  `salient_tokens` bounds the per-page token budget. `wubu_kv_recall_retain_tokens`
+  selects the highest-surprise tokens plus recency, preserving positional order.
+* **Exact byte accounting** — `wubu_kv_recall_read_page` reports exact
+  quantized K+V bytes from the page header (`data_bytes` minus the landmark)
+  rather than an FP32 estimate, so `paged_kv_bytes_per_token` /
+  `retained_kv_bytes_per_token` are exact for INT4/INT8/FP16.
+
+Measured retention ablation on the default 1 MiB Gate AG probe:
+`--kv-recall-salient-tokens 32` cuts `retained_kv_bytes_per_token` from `38.5`
+to `9.625` while `evicted_paged_recall` stays `1.000`. See
+[`docs/LONGCTX_NIAH_RETRIEVAL.md`](LONGCTX_NIAH_RETRIEVAL.md) for the full
+audit and 10%/50%/90% multi-depth + distractor test results.
+
 ## Benchmark and planted fixtures
 
 `wubu_kv_recall_run` streams a deterministic high-entropy haystack (random
@@ -97,12 +124,13 @@ Thresholds live in `CONFIG_SPEC` (`gate_ag_*`) and are passed through
 | `evicted_paged_recall` | `1.000` |
 | `resident_recall` | `1.000` |
 | `depth_gap_pp` | `0.00` |
-| `disk_reads` | `19` |
-| `page_read_bytes` / `kv_bytes_ratio` | `360448` bytes / `0.34375` (vs `1048576` resident KV bytes) |
-| `heldout_bpc_resident` -> `heldout_bpc_paged` | `1.1150` -> `1.0508` (`heldout_bpc_delta = -0.0642`) |
-| `max_bn2` / `nan_inf` | `0.0311` / `0` |
+| `disk_reads` | `22` |
+| `page_read_bytes` / `kv_bytes_ratio` | `315392` bytes / `0.30078125` (exact quantized bytes vs `1048576` FP32 resident KV bytes) |
+| `paged_kv_bytes_per_token` | `38.5` (`9.625` with `--kv-recall-salient-tokens 32`, recall held at `1.000`) |
+| `heldout_bpc_resident` -> `heldout_bpc_paged` | `1.09316` -> `1.09679` (`heldout_bpc_delta = +0.00363`) |
+| `max_bn2` / `nan_inf` | `0.02886` / `0` |
 | `haystack_gzip_ratio` / `haystack_unique_5gram_ratio` | `0.580` / `1.000` |
-| `test_kv_recall` suite | `66 passed, 0 failed` (also clean under `make san`) |
+| `test_kv_recall` suite | `149 passed, 0 failed` (also clean under `make san`) |
 
 Caveats: these numbers come from the deterministic synthetic haystack
 fixtures above (not a trained checkpoint), were measured CPU-only, and the
