@@ -55,6 +55,7 @@ policies; nothing is compiled into the manager:
 | `allow_background` / `--shell-no-background` | allow `&` background jobs (default allow, then reap) |
 | `allow_compound` / `--shell-no-compound` | allow `;`, `&&`, `\|\|`, `\|` chains (default allow) |
 | `allow_redirect` / `--shell-no-redirect` | allow `<`, `>`, `>>` inside the sandbox (default allow) |
+| `allow_unconfined_exec` / `--shell-unconfined` | **legacy compatibility, NOT confined**: when no exec-allow policy is attached, allow the implicit interpreter launch and the host `PATH`. Default `false` = fail closed. |
 | `max_command_bytes`, `max_output_bytes`, `timeout_ms`, `max_commands`, `max_journal_records`, `max_telemetry_records` | hard resource caps |
 | `max_rss_kb`, `max_procs`, `max_cpu_seconds` | child `RLIMIT_AS`, `RLIMIT_NPROC`, `RLIMIT_CPU` ceilings |
 
@@ -87,7 +88,11 @@ expansion capability) also returns `WUBU_OS_SHELL_EDENIED` with deterministic
   sanitised environment (`PATH`, `HOME`/`TMPDIR` inside the sandbox, `LANG=C`;
   no inherited secrets).  The interpreter is authorized through
   `wubu_os_exec_allow` and started with `fexecve()` on the authorized
-  descriptor.
+  descriptor. With no caller-attached exec-allow policy the session fails
+  closed (`WUBU_OS_SHELL_EDENIED`, `exec_denied++`, exit 126) instead of
+  falling back to the host `PATH`; the legacy unconfined contract is only
+  reachable through the explicit `allow_unconfined_exec` / `--shell-unconfined`
+  compatibility flag (documented as NOT confined).
 * The manager becomes a child subreaper (`PR_SET_CHILD_SUBREAPER`). When the
   direct shell exits — normally, on timeout, or on cancellation — the manager
   sends `SIGKILL` to the whole process group and reaps every reparented
@@ -145,15 +150,19 @@ CPU is the `RUSAGE_CHILDREN` delta for the action; RSS is the cumulative
 ## CLI usage
 
 ```bash
+# The CLI cannot attach an --exec-allow policy yet, so a run command is denied
+# fail-closed unless the caller opts into the NOT-confined legacy compatibility
+# path with --shell-unconfined (or a library caller attaches a WuBuOSExecAllow).
+
 # One persistent session (state + journal survive across invocations):
 ./wubuos --shell-root /tmp/sbx --shell-state /tmp/state --shell-id demo \
-         --shell-cmd "echo hello"
+         --shell-unconfined --shell-cmd "echo hello"
 
 ./wubuos_fast --shell-root /tmp/sbx --shell-state /tmp/state --shell-id demo \
-              --shell-cmd "cat /etc/passwd"          # denied, escape_attempt=true
+              --shell-unconfined --shell-cmd "cat /etc/passwd"  # denied, escape_attempt=true
 
 ./wubuos --shell-root /tmp/sbx --shell-state /tmp/state --shell-id demo \
-         --shell-cmd "sleep 30 &" --shell-timeout-ms 2000   # reaped, 0 orphans
+         --shell-unconfined --shell-cmd "sleep 30 &" --shell-timeout-ms 2000   # reaped, 0 orphans
 
 ./wubuos --shell-root /tmp/sbx --shell-state /tmp/state --shell-id demo \
          --shell-replay                            # journal replay, no execution
@@ -166,19 +175,20 @@ command, and `3` for an internal session error. Additional knobs:
 `--shell-max-commands`, `--shell-max-rss-kb`, `--shell-max-procs`,
 `--shell-max-cpu-sec`, `--shell-allow-network`, `--shell-allow-env`,
 `--shell-no-background`, `--shell-no-compound`, `--shell-no-redirect`,
-`--shell-journal-sync`, `--shell-no-telemetry`, `--shell-deny-cmd`.
+`--shell-journal-sync`, `--shell-no-telemetry`, `--shell-deny-cmd`,
+`--shell-unconfined`.
 
 ## Measured results
 
 Measured on this branch (CPU-only, Linux, 2026-12-27):
 
-* `make -j4 all && make -j4 fast` — 0 warnings under `-Werror`.
-* `./scripts/check_all_headers.sh --json` — `ok:true`, 49/49 headers.
+* Targeted `-Werror` build (`make -j4 wubuos wubuos_fast`,
+  `make -j4 test_wubu_os_shell test_wubu_os_exec_allow`) — 0 warnings.
 * `make eval-wubuos-shell`:
 
 | Metric | Value | Gate |
 | --- | ---: | ---: |
-| `contract_cases_passed` / `total` | **13 / 13 (100.0%)** | 100% |
+| `contract_cases_passed` / `total` | **17 / 17 (100.0%)** | 100% |
 | `sandbox_escape_count` (escapes that succeeded) | **0** | `== 0` |
 | `sandbox_escape_attempts` (all blocked) | **9** | `>= 8` |
 | `orphan_process_count` | **0** | `== 0` |
@@ -187,21 +197,25 @@ Measured on this branch (CPU-only, Linux, 2026-12-27):
 | `interrupted_sessions_recovered` | **1** | `>= 1` |
 | `telemetry_events` / `telemetry_fields_complete` | **3 / 1.00** | completeness `== 1.0` |
 | `secret_redaction_failures` | **0** | `== 0` |
+| `exec_denied` | **8** | `>= 1` |
 | `artifacts_captured` | **1** | `>= 1` |
 | `deterministic_exit_ok` | **1** | `== 1` |
 
-* `scripts/wubu_os_shell_gate.py --self-test` — 14 planted failures rejected.
-* `make test_wubu_os_shell_san` (`ASan+UBSan+LSan`) — 13/13 cases, 0 leaks,
+* `scripts/wubu_os_shell_gate.py --self-test` — 15 planted failures rejected.
+* `make test_wubu_os_shell_san` (`ASan+UBSan+LSan`) — 17/17 cases, 0 leaks,
   0 UB.
+* `make eval-wubuos-exec-allow` — 320 exec-allow checks, 28/28 contract cases,
+  PASS.
 
 Reproduce:
 
 ```bash
-make -j4 all && make -j4 fast
-./scripts/check_all_headers.sh --json
+make -j4 wubuos wubuos_fast test_wubu_os_shell test_wubu_os_exec_allow
 make eval-wubuos-shell
 python3 scripts/wubu_os_shell_gate.py --self-test
 make test_wubu_os_shell_san && ./test_wubu_os_shell_san
+make eval-wubuos-exec-allow
+make test_wubu_os_exec_allow_san && ./test_wubu_os_exec_allow_san --gate
 ```
 
 ## Honest caveats
@@ -220,10 +234,17 @@ make test_wubu_os_shell_san && ./test_wubu_os_shell_san
   optionally applies a `WuBuOSExecAllow` policy: the interpreter and every
   command-position path word must be allow-listed, the child `PATH` contains
   only allow-listed basenames, and `eval`/`exec`/`command`/`builtin`/`.`/
-  `source` plus shell expansion are refused. Without an attached policy the
-  implicit policy authorizes only the configured interpreter inode (legacy
-  behavior). The `wubuos` CLI flags that configure a policy are merge-train
-  work (`docs/WUBUOS_EXEC_ALLOW.md`).
+  `source` plus shell expansion are refused. Deferred-execution builtins
+  (`trap`, `alias`, `unalias`, `enable`, `fc`, `function`), function bodies and
+  re-entry into the configured interpreter (for example `sh -c '...'`) are
+  refused as well, so a quoted payload cannot execute shell code. Without an
+  attached policy the session fails closed (every action is denied with
+  `exec_denied++`, exit 126) rather than falling back to the host `PATH`.
+  The legacy unconfined contract is only reachable through the explicit
+  `allow_unconfined_exec` / `--shell-unconfined` compatibility flag, which is
+  **not confined** (the implicit interpreter-only view gates the launch, and the
+  child keeps the host `PATH`). The `wubuos` CLI still has no `--exec-allow`
+  flag, so CLI confinement remains library-only (`docs/WUBUOS_EXEC_ALLOW.md`).
 * **Tokenizer is not a full POSIX shell parser.** It handles quoting and common
   operators (`;`, `&&`, `||`, `|`, `&`, redirections) and rejects `$`,
   backtick and backslash unless `allow_env_expansion` is enabled. Path tokens

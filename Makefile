@@ -590,7 +590,7 @@ eval-wubuos-step-perm: test_wubu_os_step_perm
 	  --json-out $(WUBU_GATE_DIR)/wubuos_step_perm_gate.json
 
 # Gate shell-session: persistent sandboxed shell manager (catalog P0 WUBU-0801..0803).
-WUBU_OS_SHELL_MIN_CONTRACT_CASES ?= 15
+WUBU_OS_SHELL_MIN_CONTRACT_CASES ?= 17
 WUBU_OS_SHELL_MIN_ESCAPE_ATTEMPTS ?= 8
 WUBU_OS_SHELL_MIN_EXEC_DENIED ?= 1
 eval-wubuos-shell: test_wubu_os_shell
