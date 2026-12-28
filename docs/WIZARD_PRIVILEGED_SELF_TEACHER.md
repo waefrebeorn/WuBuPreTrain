@@ -262,11 +262,50 @@ Seed sweep (40 steps, `teacher_gate_margin = 0.0`):
 | 7 | `-0.004605598` | `+0.000087586` |
 | 99 | `-0.001050712` | `+0.001238377` |
 
-The gate moves every seed toward or past zero; the matched seed-42 run is a
-clear held-out win.  A small margin (`--teacher-gate-margin 0.01`) also turns
-seeds 43 and 44 positive (`+0.005849` / `+0.000321` / `+0.000635` on
-42/43/44) at the cost of a smaller seed-42 gain; the reported matched
-comparison uses the zero-margin default.
+The gate moves each seed's 40-step gain up relative to the ungated run, but
+that is not the same as beating the baseline: seeds 43 (`-0.001490430`) and 44
+(`-0.000093462`) still regress vs. baseline at the zero-margin default and
+return exit status 1 under `min_bpc_gain = 0`; only seeds 42, 7 and 99 beat
+baseline.  A small margin (`--teacher-gate-margin 0.01`) also turns seeds 43
+and 44 positive (`+0.005849` / `+0.000321` / `+0.000635` on 42/43/44) at the
+cost of a smaller seed-42 gain; the reported matched comparison uses the
+zero-margin default.
+
+## Independent red-team of the teacher-quality gate (Phase 20 Lane 18)
+
+Re-measured `a154e20` on the tiny preset (seed 42, 40 steps): the matched
+seed-42 numbers reproduce exactly (`baseline_bpc = 1.133487876`,
+`student_bpc = 1.125722322`, `bpc_gain = +0.00776555372`,
+`teacher_gate_positions_kept = 114`, `skipped = 128` of `242` oracle
+positions, `feedback_leak_count = 0`).  120 steps (`+0.01135063785`) and
+200 steps (`+0.01835490528`) also reproduce.
+
+Confirmed weaknesses:
+
+1. **"Improved vs. ungated" hides a remaining baseline loss.**  The 40-step
+   seed sweep is not a universal win: seed 43 gains `-0.001490430` and seed
+   44 gains `-0.000093462` vs. baseline (both exit status 1 under the default
+   `min_bpc_gain = 0`).
+2. **The gate is answer-conditioned on training labels.**  It selects a
+   position from `oracle[j + 1 - prompt_len]` (the training ground-truth
+   answer byte) rather than the on-policy token
+   `traj[j + 1 - prompt_len]` the student actually predicts there.  It never
+   reads the held-out validation corpus: replacing `--val` leaves
+   `teacher_gate_positions_kept` / `skipped` unchanged at `114` / `128`
+   (`feedback_leak_count = 0`), so this is label-conditioned training, not an
+   evaluation-answer leak.
+3. **The reported gain includes weight-decay drift.**  With an unreachable
+   `teacher_gate_margin` (`kept = 0`, `skipped = 263`, `mean_kl = 0`, exit
+   status 1) the 40-step AdamW loop alone moves seed-42 BPC from
+   `1.133487876` to `1.131128950` (`bpc_gain = +0.002358926`).  Only
+   `+0.005406628` of the seed-42 gain is gate distillation.  The zero-kept
+   control on seeds 43/44/7/99 was `+0.001837679` / `-0.018788506` /
+   `+0.000551610` / `-0.022119482`.
+4. **The original tests were partly tautological.**  `test_teacher_gate` only
+   exercised the standalone predicate, and `kept + skipped ==
+   oracle_nll_positions` holds by construction.  Lane 18 adds regression
+   tests for fail-closed zero-kept behaviour, zero-KL skipped rows,
+   held-out-corpus independence, and the doc truthfulness above.
 
 ## Known weaknesses (unchanged)
 

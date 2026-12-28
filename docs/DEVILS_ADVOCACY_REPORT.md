@@ -469,6 +469,39 @@ See `docs/DEVILS_ADVOCACY_CORPUS.md` for the community failure modes behind each
 - **Judge verdict:** `REBUTTED_WITH_PROOF`
 - **Recommended fix:** None.
 
+## Phase 20 Lane 18 — self-teacher quality gate red-team addendum
+
+Independently re-measured `a154e20` on the tiny preset (seed 42, 40 steps):
+
+| metric | value |
+| --- | --- |
+| baseline_bpc | `1.133487876` |
+| student_bpc | `1.125722322` |
+| bpc_gain | `+0.00776555372` |
+| teacher_gate_positions_kept / skipped | `114` / `128` (242 oracle positions) |
+| feedback_leak_count | `0` |
+| zero-kept control (`teacher_gate_margin = 1e9`) | `+0.002358926`, `mean_kl = 0`, exit 1 |
+
+Confirmed weaknesses:
+
+- **Seed-sweep overclaim.** Seeds 43 and 44 still regress vs. baseline
+  (`-0.001490430` and `-0.000093462`, exit status 1); "improved vs. ungated"
+  hides a remaining baseline loss.
+- **Answer-conditioned gate.** The gate selects positions from the training
+  oracle answer byte, not the on-policy token the student predicts.  It does
+  not read the held-out corpus (replacing `--val` leaves kept/skipped at
+  `114`/`128`), so this is not an evaluation-answer leak.
+- **Weight-decay drift inside the gain.**  With an unreachable margin
+  (`kept = 0`, `mean_kl = 0`) the 40-step AdamW loop alone gains
+  `+0.002358926` on seed 42; only `+0.005406628` is gate distillation.
+- **Part-tautological tests.**  `test_teacher_gate` only checked the
+  standalone predicate and `kept + skipped == oracle_nll_positions` holds by
+  construction.  Lane 18 adds fail-closed, val-independence and
+  doc-truthfulness regression tests.
+
+D10/D11/D12 and long-context NIAH `2/4 = 50%` (`p = 0.2617`) remain
+`CONFIRMED_WEAKNESS`.
+
 ## Methodology references
 
 - XYEval — sycophancy under plausible wrong user hints: https://arxiv.org/abs/2609.23939 (code: https://github.com/google-deepmind/xyeval)
