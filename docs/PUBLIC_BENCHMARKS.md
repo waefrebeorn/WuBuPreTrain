@@ -39,10 +39,12 @@ produced in a scratch directory and renamed into place.
 
 ## Reproduced numbers
 
-### Compute-matched Poincaré vs Euclidean
+### Step-matched Poincaré vs Euclidean
 
 Both arms have **107,842 exact parameters**; the only difference is the
-geometry (`euclidean_mode` = 0 vs 1).
+geometry (`euclidean_mode` = 0 vs 1).  These are **step-matched** numbers
+(same steps and tokens), not compute-matched; the equal-wall-clock comparison
+is measured separately below.
 
 | Metric | Quick Poincaré | Quick Euclidean | Full Poincaré | Full Euclidean |
 |---|---:|---:|---:|---:|
@@ -64,6 +66,29 @@ effectively tied (both landed within ~0.02 BPC of each other); the showcase
 does **not** claim a Poincaré win. The geometric arm does hold interior-ball
 closure with distinct learned shell curvatures; Euclidean is the
 parameter-matched control.
+
+### Equal-wall-clock Poincaré vs Euclidean (Phase 20 Lane 20)
+
+Step-matched rows above are not comparable in compute: the Poincaré recurrence
+costs more per token. The Poincaré arm runs 400 steps and the Euclidean arm is
+given the wall-clock budget it needs to spend the same number of seconds
+(steps scaled by the measured wall ratio). Medians over 5 interleaved runs on
+the same corpus (the 4-vCPU host was also running other work, so wall time is
+noisy; the CPU-time ratio is given alongside):
+
+| Poincaré arm (400 steps) | Wall ratio | Equal-wall Euclid steps | Euclid BPC | Poincaré BPC | Winner |
+|---|---:|---:|---:|---:|---|
+| `--tangent-beta 4.0` | 1.342x | 537 | **2.9110** | 2.9702 | Euclidean by 0.0592 |
+| default geometry | 1.420x | 568 | **2.8973** | 2.9871 | Euclidean by 0.0898 |
+
+The CPU-time ratio is 1.452x (1.483x default) → 581 (593) Euclidean steps →
+2.8955 BPC.  The Euclidean control is not handicapped (it ignores the geometry
+flags) and no steps are skipped on either side.  **Verdict: Poincaré still
+loses at equal wall clock** even after the C11 speed-up recorded in
+[`docs/DEVILS_ADVOCACY_REPORT.md`](DEVILS_ADVOCACY_REPORT.md) (`wubu_model.c`
+recurrence loop fusion + removal of per-op SIMD dispatch: Poincaré CPU
+4.79 s vs 5.20 s per 400 steps, 1.58x → 1.48x overhead, BPC/`max_bn2`/
+curvature unchanged).
 
 ### Exact KV footprint + recall
 

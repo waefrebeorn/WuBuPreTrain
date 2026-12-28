@@ -553,3 +553,71 @@ calibrated curvature is `c = [0.550, 0.890]` and `max_bn2` stays at ~0.20
 
 - **D10 / D11 / D12**: `CONFIRMED_WEAKNESS`.
 - **Long-context NIAH**: `2/4 = 50%`, `p = 0.2617` — `CONFIRMED_WEAKNESS`.
+
+## Phase 20 Lane 20 — Equal-Wall-Clock Poincaré Comparison
+
+This branch is the Lane 13 red-team branch (the unmerged `c7f4622` calibrated
+geometry is **not** present here), so the calibrated `--curv-init-frac` flag
+does not exist and the default poincaré arm is the showcase geometry.  All
+numbers below are from this lane's own runs on the full TinyShakespeare split
+(`--scale tiny`, 107,842 params, `--batch 8 --workers 4 --seed 42`, 400 steps
+= 204,800 tokens; train 1,000,000 B / val 100,000 B; CPU `--gpu-backend auto`
+→ `cpu-fallback`).  Host load was ~6-7 (another worktree was running tests), so
+wall time is noisy and the process CPU time is reported alongside.
+
+### Step-matched measurements (400 steps, seed 42)
+
+| Arm | Held-out BPC | `max_bn2` | Learned `c_l` | tok/s | Wall (median) | CPU time (median) |
+|---|---:|---:|---|---:|---:|---:|
+| Poincaré default geometry | **2.9871** | 0.50259 | 0.0944, 0.1657 | 53,971 | 3.82 s | 4.79 s |
+| Poincaré `--tangent-beta 4.0` | **2.9702** | 0.18841 | 0.1150, 0.1716 | 57,101 | 3.61 s | 4.69 s |
+| Euclidean `--euclid` | **2.9803** | 0.00000 | 0.1000, 0.1618 | 76,648 | 2.69 s | 3.23 s |
+
+So the default-geometry Poincaré arm loses even at matched steps (−0.0068
+BPC), while `--tangent-beta 4.0` wins the step-matched comparison by +0.0101
+BPC.  Neither is compute-matched.
+
+### Equal-wall-clock comparison
+
+The Euclidean arm is given the wall-clock budget implied by the measured
+Poincaré/Euclidean wall ratio (steps scaled by the ratio; Euclidean is
+unmodified):
+
+| Poincaré arm | Step-matched BPC | Wall ratio | Equal-wall Euclid steps | Equal-wall Euclid BPC | Result |
+|---|---:|---:|---:|---:|---|
+| `--tangent-beta 4.0` | 2.9702 | 1.342x | 537 | **2.9110** | Euclidean wins by 0.0592 |
+| default geometry | 2.9871 | 1.420x | 568 | **2.8973** | Euclidean wins by 0.0898 |
+
+Using process CPU time instead of wall time gives the same outcome: ratio
+1.452x → 581 Euclidean steps → 2.8955 BPC.  **Poincaré still loses at equal
+wall clock**; the loss is recorded rather than relabelled.
+
+### C11 Poincaré speed-up (measured before → after)
+
+The recurrence (`src/wubu_model.c`) previously called the generic `wubu_vec_*`
+/ `wubu_head_*` helpers for every per-head dot/norm/lin step; each call
+re-dispatched the runtime SIMD rank.  The fix fuses the per-head scalar gate
+statistics, the Möbius add/norm, the ball compaction and the readout scale
+into direct loops, keeping the same double-precision math.
+
+| Arm | CPU before | CPU after | Change |
+|---|---:|---:|---:|
+| Poincaré default | 5.20 s | 4.79 s | −7.9% |
+| Poincaré `--tangent-beta 4.0` | 5.23 s | 4.69 s | −10.3% |
+| Euclidean `--euclid` | 3.30 s | 3.23 s | unchanged (noise) |
+
+CPU-time overhead ratio: **1.58x → 1.48x** (default) and **1.58x → 1.45x**
+(`--tangent-beta 4.0`).  BPC, `max_bn2` and learned curvatures are identical
+to 4+ decimals before/after, and `test_wubu_pretrain` passes 1461/1461.
+
+A faster variant that also swapped the recurrence's `tanh`/`atanh` for the
+float fast kernels (`wubu_kfast_tanh_f32`/`wubu_kfast_atanh_f32`) cut another
+~5% CPU but was **rejected**: it perturbed the tight finite-difference
+gradient regressions (combined MTP+patch FD `max_rel` 4.1e-4 vs 1e-4 limit,
+DeltaNet state-clip 2.7e-3 vs 1e-4), because the analytic backward uses the
+exact derivative of `tanh`, not of the approximation.
+
+### Verdicts left unchanged
+
+- **D10 / D11 / D12**: `CONFIRMED_WEAKNESS`.
+- **Long-context NIAH**: `2/4 = 50%`, `p = 0.2617` — `CONFIRMED_WEAKNESS`.

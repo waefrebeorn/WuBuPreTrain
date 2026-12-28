@@ -185,12 +185,35 @@ def audit_static(audit: Audit, root: Path) -> dict:
                     "legacy branch does not claim a Poincare win"
                     if not win_claim else "legacy branch claims an unbacked Poincare win")
 
+    # 3. The equal-wall-clock comparison is recorded with its outcome, so a
+    #    step-matched number can never stand in for a compute-matched claim.
+    bench_text = _read(root, "docs/PUBLIC_BENCHMARKS.md")
+    report_text = _read(root, "docs/DEVILS_ADVOCACY_REPORT.md")
+    eq_text = (bench_text + "\n" + report_text).lower()
+    has_equal_wall = ("equal-wall-clock" in eq_text or "equal wall clock" in eq_text)
+    records_outcome = any(tok in eq_text for tok in
+                          ("still loses", "euclidean wins", "loses at equal"))
+    audit.check("equal_wall_clock_comparison_recorded",
+                has_equal_wall and records_outcome,
+                "docs record an equal-wall-clock comparison and its outcome"
+                if (has_equal_wall and records_outcome)
+                else "docs omit the equal-wall-clock comparison outcome")
+
     return {"calibrated_feature_present": calibrated,
             "showcase_geom_args": m.group(1) if m else "",
             "readme_win_claim": win_claim}
 
 
 def _build_fallback_corpus(root: Path, work: Path) -> Path:
+    """Offline corpus for the live ablation.
+
+    Documentation is edited by these lanes, so a docs-derived corpus shifts
+    every time a lane updates it.  Prefer a stable committed text artefact so
+    the live regression measures the model, not the doc diff.
+    """
+    stable = root / "research" / "WUBU_1500_IMPROVEMENTS.md"
+    if stable.is_file() and stable.stat().st_size >= 64:
+        return stable
     out = work / "corpus.txt"
     files = [root / name for name in
              ("README.md", "BENCHMARKS.md", "MODEL_CARD.md", "WUBU_SPEC.md")]
