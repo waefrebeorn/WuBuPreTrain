@@ -28,12 +28,14 @@ from __future__ import annotations
 import argparse
 import ast
 import importlib.util
+import io
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tokenize
 from pathlib import Path
 
 VERDICTS = ("CONFIRMED_WEAKNESS", "REBUTTED_WITH_PROOF", "NEEDS_STRONGER_GATE")
@@ -1637,6 +1639,23 @@ def scan_tautological_assertions(repo_root, files=None) -> list[dict]:
     return findings
 
 
+def _strip_python_comments_and_strings(text: str) -> str:
+    """Return token text with comments/code literals removed for static scans."""
+    try:
+        tokens = tokenize.generate_tokens(io.StringIO(text).readline)
+        kept = []
+        for token in tokens:
+            if token.type in (tokenize.COMMENT, tokenize.STRING):
+                continue
+            if token.type in (tokenize.NL, tokenize.NEWLINE):
+                kept.append("\n")
+            else:
+                kept.append(token.string)
+        return " ".join(kept)
+    except (tokenize.TokenError, IndentationError):
+        return text
+
+
 def _python_gate_findings(text: str, rel: str) -> list[dict]:
     findings = []
     try:
@@ -1648,9 +1667,11 @@ def _python_gate_findings(text: str, rel: str) -> list[dict]:
             "rule": "gate_unparseable",
             "snippet": "syntax error",
         }]
+    executable = _strip_python_comments_and_strings(text)
     runs_binary = bool(re.search(r"\bsubprocess\s*\.\s*(?:run|Popen|call|"
-                                 r"check_call|check_output)\b", text))
-    if not runs_binary and re.search(r"\bos\.(?:system|popen|execv\w*)\b", text):
+                                 r"check_call|check_output)\b", executable))
+    if not runs_binary and re.search(r"\bos\s*\.\s*(?:system|popen|execv\w*)\b",
+                                     executable):
         runs_binary = True
     has_threshold = any(
         isinstance(node, ast.Compare) and any(
@@ -1658,15 +1679,15 @@ def _python_gate_findings(text: str, rel: str) -> list[dict]:
         for node in ast.walk(tree)
     )
     reads_report = bool(
-        re.search(r"args\.(?:report|sniff_report|json_report)\b", text)
-        and "json.load" in text
+        re.search(r"args\s*\.\s*(?:report|sniff_report|json_report)\b", executable)
+        and re.search(r"json\s*\.\s*loads?\b", executable)
     )
     has_fail_path = bool(
-        re.search(r"\bSystemExit\s*\(\s*[1-9]", text)
-        or re.search(r"\bsys\.exit\s*\(\s*[1-9]", text)
-        or re.search(r"\breturn\s+[1-9]\b", text)
-        or re.search(r"\belse\s+[1-9]\b", text)
-        or re.search(r"\bfail\s*\(", text)
+        re.search(r"\bSystemExit\s*\(\s*[1-9]", executable)
+        or re.search(r"\bsys\s*\.\s*exit\s*\(\s*[1-9]", executable)
+        or re.search(r"\breturn\s+[1-9]\b", executable)
+        or re.search(r"\belse\s+[1-9]\b", executable)
+        or re.search(r"\bfail\s*\(", executable)
     )
     if not runs_binary and not reads_report:
         findings.append({
@@ -2114,15 +2135,21 @@ def phase34_critic_charges(repo_root, phase34) -> list[dict]:
 
 _REPORT_CHARGE_RE = re.compile(r"^###\s+(D\d+)\b", re.M)
 _REPORT_TOTAL_RE = re.compile(r"\|\s*\*\*Total\*\*\s*\|\s*\*\*(\d+)\*\*\s*\|")
+_REPORT_VERDICT_ROW_RE = re.compile(
+    r"^\|\s*(D\d+)\s*\|[^|]*\|\s*`?([A-Z_]+)`?\s*\|", re.M)
 
 
 def report_charge_ids(report_text: str) -> list[str]:
     return _REPORT_CHARGE_RE.findall(report_text)
 
 
+def report_charge_verdicts(report_text: str) -> dict[str, str]:
+    return {cid: verdict for cid, verdict in _REPORT_VERDICT_ROW_RE.findall(report_text)}
+
+
 def report_matches_docket(repo_root, report_path: str | None = None,
                           docket_path: str | None = None) -> dict:
-    """Strict numeric check: report charge rows == docket charge count."""
+    """Strict check: IDs, counts, and every verdict must match the docket."""
     root = Path(repo_root)
     report_file = root / (report_path or DEFAULT_REPORT)
     docket_file = root / (docket_path or DEFAULT_DOCKET)
@@ -2132,12 +2159,21 @@ def report_matches_docket(repo_root, report_path: str | None = None,
     except ValueError:
         docket = {}
     report_ids = report_charge_ids(report_text)
+    report_verdicts = report_charge_verdicts(report_text)
     docket_ids = [c.get("id") for c in docket.get("charges", [])]
+    docket_verdicts = {c.get("id"): c.get("judge_verdict")
+                       for c in docket.get("charges", [])}
     total_match = _REPORT_TOTAL_RE.search(report_text)
     report_total = int(total_match.group(1)) if total_match else None
+    verdict_mismatches = [
+        "%s:%s!=%s" % (cid, report_verdicts.get(cid), docket_verdicts.get(cid))
+        for cid in docket_ids
+        if report_verdicts.get(cid) != docket_verdicts.get(cid)
+    ]
     in_sync = bool(
         docket.get("n_charges") == len(docket_ids) == len(report_ids) == report_total
         and report_ids == docket_ids
+        and not verdict_mismatches
     )
     return {
         "in_sync": in_sync,
@@ -2147,6 +2183,7 @@ def report_matches_docket(repo_root, report_path: str | None = None,
         "report_total_row": report_total,
         "missing_in_report": [cid for cid in docket_ids if cid not in report_ids],
         "extra_in_report": [cid for cid in report_ids if cid not in docket_ids],
+        "verdict_mismatches": verdict_mismatches,
     }
 
 

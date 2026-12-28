@@ -223,7 +223,7 @@ SERIAL_BATCH   := $(filter $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(T
         tsan eval-regress sniff eval-wubuos eval-wizard-train eval-wizard-distill eval-wizard-blend wubu_fast_san \
         demo bench data corpus clean showcase showcase-quick check-headers gate gate-config gate-report \
         gate-manifest gate-replay gate-oracle gate-fuzz gate-artifacts artifact-budget bench-scale scaling-gate \
-        make-parallel-runner eval-live-standards eval-kernel-scaling eval-hyper-rl eval-live-rl eval-kv-recall \
+        eval-full-devils-advocate make-parallel-runner eval-live-standards eval-kernel-scaling eval-hyper-rl eval-live-rl eval-kv-recall \
         eval-longctx-live eval-fastgemm eval-fastpath eval-wubuos-agent eval-aether-sync eval-wubuos-tool-rl \
         eval-wubuos-step-perm eval-wubuos-resume eval-teacher-pool eval-anti-larp eval-dory-live eval-wubuos-shell \
         eval-wubuos-fs-journal eval-effect-outbox eval-wubuos-cap-delegate eval-wubuos-fetched \
@@ -937,6 +937,13 @@ sniff: wubu_fast
 	  --max-procedural-gap-pp $(WUBU_SNIFF_MAX_PROCEDURAL_GAP_PP) \
 	  --max-reversal-gap-pp $(WUBU_SNIFF_MAX_REVERSAL_GAP_PP) \
 	  --out $(WUBU_GATE_DIR)/sniff_live.json
+
+# Whole-repo Devil's Advocacy audit: scanner fail-closed regressions plus the
+# strict wiring and honesty scans over the current tree.
+eval-full-devils-advocate: fast wubu_wizard_train
+	$(PYTHON) tests/test_full_devils_advocate.py -v
+	$(PYTHON) scripts/wubu_wiring_audit.py --root . --obj-dir obj/fast
+	$(PYTHON) scripts/wubu_sniff_tests.py --audit-repo >/dev/null
 
 # Phase 4 Lane 5: MTP draft + MLA latent-KV speculative decode gate.
 .PHONY: eval-mtp-spec
