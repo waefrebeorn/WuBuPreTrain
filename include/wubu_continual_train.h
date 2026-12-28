@@ -121,7 +121,13 @@ typedef struct {
 } WuBuContinualResult;
 
 typedef struct {
-    WuBuPhysicsTracker scale_tracker;
+    WuBuPhysicsTracker   scale_tracker;
+    WuBuScaleBaseline    scale_baseline;
+    WuBuPhysicsTelemetry scale_live_telemetry;
+    WuBuScaleConfig      scale_effective_cfg;
+    uint64_t             scale_observations;
+    bool                 scale_live_telemetry_valid;
+    bool                 scale_config_valid;
     uint64_t admitted;
     uint64_t rejected;
     uint64_t committed;

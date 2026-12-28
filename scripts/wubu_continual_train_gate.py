@@ -109,6 +109,65 @@ def evaluate_report(report, min_seeds, max_bn2, max_canary_regression):
         failures.append("scale_shrink_fired=%r (must be 1)" %
                         (fixtures.get("scale_shrink_fired"),))
 
+    for key in ("calibrated_neutral_hold",
+                "calibrated_default_grow_loop",
+                "calibrated_disabled_exact",
+                "calibrated_invalid_margin_rejected",
+                "calibrated_lace_grow_triggered"):
+        if fixtures.get(key) != 1:
+            failures.append("%s=%r (must be 1)" % (key, fixtures.get(key)))
+
+    cal_seed_count = fixtures.get("calibrated_seed_count")
+    cal_seed_pass = fixtures.get("calibrated_seed_pass_count")
+    if not isinstance(cal_seed_count, int) or cal_seed_count < min_seeds:
+        failures.append("calibrated_seed_count=%r (must be >= %d)" %
+                        (cal_seed_count, min_seeds))
+    if cal_seed_count != cal_seed_pass:
+        failures.append("calibrated_seed_pass_count=%r != calibrated_seed_count=%r" %
+                        (cal_seed_pass, cal_seed_count))
+
+    cal_bn2 = num("calibrated_scale_max_bn2")
+    if (not _is_finite_number(fixtures.get("calibrated_scale_max_bn2")) or
+            cal_bn2 >= max_bn2):
+        failures.append("calibrated_scale_max_bn2=%r (must be < %.6f)" %
+                        (fixtures.get("calibrated_scale_max_bn2"), max_bn2))
+
+    cal_canary_reg = num("calibrated_scale_canary_regression")
+    if (not _is_finite_number(fixtures.get("calibrated_scale_canary_regression")) or
+            cal_canary_reg > max_canary_regression):
+        failures.append("calibrated_scale_canary_regression=%r (must be <= %.6f)" %
+                        (fixtures.get("calibrated_scale_canary_regression"),
+                         max_canary_regression))
+
+    cal_target_reg = num("calibrated_scale_target_regression")
+    if (not _is_finite_number(fixtures.get("calibrated_scale_target_regression")) or
+            cal_target_reg > 0.0):
+        failures.append("calibrated_scale_target_regression=%r (must be <= 0)" %
+                        (fixtures.get("calibrated_scale_target_regression"),))
+
+    cal_seeds = report.get("calibrated_seeds")
+    if not isinstance(cal_seeds, list) or len(cal_seeds) < min_seeds:
+        failures.append("calibrated seed table missing or shorter than %d" % min_seeds)
+    else:
+        for item in cal_seeds:
+            if not isinstance(item, dict):
+                failures.append("malformed calibrated seed entry")
+                continue
+            tag = "calibrated seed %r" % (item.get("seed"),)
+            if (item.get("ok") != 1 or item.get("grow_committed") != 1 or
+                    item.get("shrink_committed") != 1):
+                weakness = True
+                failures.append("CONFIRMED_WEAKNESS: %s did not commit calibrated grow+shrink" % tag)
+                continue
+            for key in ("baseline_rank", "pressure_rank", "low_rank",
+                        "baseline_fisher", "pressure_fisher", "low_fisher",
+                        "baseline_bpc", "pressure_bpc", "low_bpc", "max_bn2"):
+                if not _is_finite_number(item.get(key)):
+                    failures.append("%s non-finite %s=%r" % (tag, key, item.get(key)))
+            if _is_finite_number(item.get("max_bn2")) and \
+                    float(item["max_bn2"]) >= max_bn2:
+                failures.append("%s max_bn2 >= %.6f" % (tag, max_bn2))
+
     scale_bn2 = num("scale_max_bn2")
     if not _is_finite_number(fixtures.get("scale_max_bn2")) or scale_bn2 >= max_bn2:
         failures.append("scale_max_bn2=%r (must be < %.6f)" %
@@ -177,6 +236,27 @@ def _valid_report(seed_base=42):
             "kl": 0.2,
             "max_bn2": 0.5,
         })
+    cal_seeds = []
+    for offset in range(3):
+        cal_seeds.append({
+            "seed": seed_base + offset,
+            "ok": 1,
+            "baseline_rank": 0.1,
+            "pressure_rank": 0.4,
+            "low_rank": 0.11,
+            "baseline_fisher": 1e-4,
+            "pressure_fisher": 9e-5,
+            "low_fisher": 8e-5,
+            "baseline_bpc": 7.0,
+            "pressure_bpc": 8.0,
+            "low_bpc": 6.0,
+            "max_bn2": 0.5,
+            "params_before": 107842,
+            "params_grow": 113986,
+            "params_shrink": 107842,
+            "grow_committed": 1,
+            "shrink_committed": 1,
+        })
     return {
         "schema": SCHEMA,
         "fixtures": {
@@ -189,9 +269,20 @@ def _valid_report(seed_base=42):
             "scale_max_bn2": 0.5,
             "scale_canary_regression": 0.0,
             "scale_target_regression": 0.0,
+            "calibrated_neutral_hold": 1,
+            "calibrated_default_grow_loop": 1,
+            "calibrated_disabled_exact": 1,
+            "calibrated_invalid_margin_rejected": 1,
+            "calibrated_lace_grow_triggered": 1,
+            "calibrated_seed_count": 3,
+            "calibrated_seed_pass_count": 3,
+            "calibrated_scale_max_bn2": 0.5,
+            "calibrated_scale_canary_regression": 0.0,
+            "calibrated_scale_target_regression": 0.0,
             "finite": 1,
         },
         "seeds": seeds,
+        "calibrated_seeds": cal_seeds,
     }
 
 
@@ -219,6 +310,20 @@ def planted_failure_self_tests(min_seeds, max_bn2, max_canary_reg):
             "missing grow")
     mutated(lambda r: r["fixtures"].__setitem__("scale_shrink_fired", 0),
             "missing shrink")
+    mutated(lambda r: r["fixtures"].__setitem__("calibrated_neutral_hold", 0),
+            "calibrated neutral false positive")
+    mutated(lambda r: r["fixtures"].__setitem__("calibrated_default_grow_loop", 0),
+            "default GROW_LOOP regression missing")
+    mutated(lambda r: r["fixtures"].__setitem__("calibrated_disabled_exact", 0),
+            "calibration-off reproduction broke")
+    mutated(lambda r: r["fixtures"].__setitem__("calibrated_invalid_margin_rejected", 0),
+            "invalid margin accepted")
+    mutated(lambda r: r["fixtures"].__setitem__("calibrated_lace_grow_triggered", 0),
+            "LACE sustained-loss trigger missing")
+    mutated(lambda r: r["fixtures"].__setitem__("calibrated_seed_count", 2),
+            "too few calibrated seeds")
+    mutated(lambda r: r["calibrated_seeds"][0].__setitem__("grow_committed", 0),
+            "calibrated seed grow missing")
     mutated(lambda r: r["fixtures"].__setitem__("scale_max_bn2", max_bn2 + 0.01),
             "ball ceiling breach")
     mutated(lambda r: r["fixtures"].__setitem__("scale_canary_regression", 0.01),

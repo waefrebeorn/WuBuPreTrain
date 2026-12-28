@@ -1059,20 +1059,62 @@ int wubu_scale_fold_ffn(WuBuModel *m, uint32_t new_d_ff,
             wubu_free(&built); return -7;
         }
         for (uint32_t k = 0; k < new_d_ff; k++) keep[k] = imp[k].idx;
-
-        float *w_new = (float *)calloc((size_t)new_d_ff * D, sizeof(float));
-        if (!w_new) {
-            free(imp); free(keep); scale_free_calib(cal, m->cfg.n_layers);
-            wubu_free(&built); return -7;
+        /* Keep surviving neurons in canonical ascending order so a fold that
+         * removes only relaxed (zero) neurons is bit-for-bit exact. */
+        for (uint32_t a = 1u; a < new_d_ff; a++) {
+            uint32_t v = keep[a];
+            uint32_t b = a;
+            while (b > 0u && keep[b - 1u] > v) {
+                keep[b] = keep[b - 1u];
+                b--;
+            }
+            keep[b] = v;
         }
+
+        /* If the discarded neurons are exactly zero (relaxed capacity), the
+         * kept columns already represent the function bit-for-bit; skip the
+         * ridge refit so the fold is exact rather than approximate. */
+        bool removed_zero = true;
+        {
+            const size_t base_l = m->off_layers + l * m->layer_stride;
+            const float *g_l = m->params + base_l + m->lo_w_gate;
+            const float *u_l = m->params + base_l + m->lo_w_up;
+            const float *v_l = m->params + base_l + m->lo_w_down;
+            for (uint32_t k = new_d_ff; k < F0 && removed_zero; k++) {
+                uint32_t s = imp[k].idx;
+                for (size_t i = 0; i < D; i++) {
+                    if (g_l[(size_t)s * D + i] != 0.0f ||
+                        u_l[(size_t)s * D + i] != 0.0f) {
+                        removed_zero = false;
+                        break;
+                    }
+                }
+                if (!removed_zero) break;
+                for (size_t d = 0; d < D; d++) {
+                    if (v_l[d * F0 + s] != 0.0f) {
+                        removed_zero = false;
+                        break;
+                    }
+                }
+            }
+        }
+
+        float *w_new = NULL;
         double ret_l = 1.0, e0_l = 0.0, e1_l = 0.0;
-        int frc = scale_ls_fit_down(m, l, &cal[l], keep, new_d_ff, ridge,
-                                    w_new, &ret_l, &e0_l, &e1_l);
-        if (frc != 0) {
-            free(imp); free(keep); free(w_new);
-            scale_free_calib(cal, m->cfg.n_layers);
-            wubu_free(&built);
-            return -8;
+        if (!removed_zero) {
+            w_new = (float *)calloc((size_t)new_d_ff * D, sizeof(float));
+            if (!w_new) {
+                free(imp); free(keep); scale_free_calib(cal, m->cfg.n_layers);
+                wubu_free(&built); return -7;
+            }
+            int frc = scale_ls_fit_down(m, l, &cal[l], keep, new_d_ff, ridge,
+                                        w_new, &ret_l, &e0_l, &e1_l);
+            if (frc != 0) {
+                free(imp); free(keep); free(w_new);
+                scale_free_calib(cal, m->cfg.n_layers);
+                wubu_free(&built);
+                return -8;
+            }
         }
 
         ScaleFfnPlan plan;
@@ -1086,9 +1128,11 @@ int wubu_scale_fold_ffn(WuBuModel *m, uint32_t new_d_ff,
             scale_copy_layer(built.opt_m, &built, m->opt_m, m, l, l, &plan);
             scale_copy_layer(built.opt_v, &built, m->opt_v, m, l, l, &plan);
         }
-        const size_t db = built.off_layers + l * built.layer_stride;
-        memcpy(built.params + db + built.lo_w_down, w_new,
-               (size_t)new_d_ff * D * sizeof(float));
+        if (w_new) {
+            const size_t db = built.off_layers + l * built.layer_stride;
+            memcpy(built.params + db + built.lo_w_down, w_new,
+                   (size_t)new_d_ff * D * sizeof(float));
+        }
 
         e_before += e0_l;
         e_after += e1_l;
@@ -1139,6 +1183,17 @@ int wubu_scale_prune_ffn_naive(WuBuModel *m, uint32_t new_d_ff)
         scale_layer_importance(m, l, NULL, imp);
         qsort(imp, F0, sizeof(ScaleImpEntry), scale_cmp_imp_desc);
         for (uint32_t k = 0; k < new_d_ff; k++) keep[k] = imp[k].idx;
+        /* Keep surviving neurons in canonical ascending order so a fold that
+         * removes only relaxed (zero) neurons is bit-for-bit exact. */
+        for (uint32_t a = 1u; a < new_d_ff; a++) {
+            uint32_t v = keep[a];
+            uint32_t b = a;
+            while (b > 0u && keep[b - 1u] > v) {
+                keep[b] = keep[b - 1u];
+                b--;
+            }
+            keep[b] = v;
+        }
         ScaleFfnPlan plan;
         memset(&plan, 0, sizeof(plan));
         plan.mode = 2;
@@ -1606,6 +1661,77 @@ void wubu_scale_config_default(WuBuScaleConfig *cfg)
     cfg->min_d_ff = 0u;
     cfg->ball_step = 1u;
     cfg->max_loops = WUBU_MODEL_MAX_LOOPS;
+    cfg->calibrate = false;
+    cfg->rank_high_margin = 0.05;
+    cfg->rank_low_margin = 0.03;
+    cfg->entropy_high_margin = 0.25;
+    cfg->entropy_low_margin = 0.25;
+    cfg->fisher_high_factor = 2.0;
+    cfg->fisher_low_factor = 0.5;
+    cfg->bn2_margin = 0.05;
+    cfg->bpc_deviation = 0.05;
+    cfg->bpc_sustain_count = 2u;
+    cfg->baseline_refresh_every = 64u;
+    cfg->baseline_probe_bytes = 256u;
+    cfg->baseline_grad_bytes = 64u;
+}
+
+void wubu_scale_baseline_init(WuBuScaleBaseline *baseline)
+{
+    if (!baseline) return;
+    memset(baseline, 0, sizeof(*baseline));
+}
+
+int wubu_scale_config_validate(const WuBuScaleConfig *cfg)
+{
+    if (!cfg) return -1;
+    if (cfg->min_params > 0u && cfg->max_params > 0u &&
+        cfg->min_params > cfg->max_params) return -1;
+    if (!cfg->calibrate) return 0;
+    if (!isfinite(cfg->rank_high_margin) || cfg->rank_high_margin <= 0.0) return -1;
+    if (!isfinite(cfg->rank_low_margin) || cfg->rank_low_margin <= 0.0) return -1;
+    if (!isfinite(cfg->entropy_high_margin) || cfg->entropy_high_margin <= 0.0) return -1;
+    if (!isfinite(cfg->entropy_low_margin) || cfg->entropy_low_margin <= 0.0) return -1;
+    if (!isfinite(cfg->fisher_high_factor) || cfg->fisher_high_factor <= 1.0) return -1;
+    if (!isfinite(cfg->fisher_low_factor) || cfg->fisher_low_factor <= 0.0 ||
+        cfg->fisher_low_factor >= 1.0) return -1;
+    if (!isfinite(cfg->bn2_margin) || cfg->bn2_margin <= 0.0) return -1;
+    if (!isfinite(cfg->bpc_deviation) || cfg->bpc_deviation <= 0.0) return -1;
+    if (cfg->bpc_sustain_count == 0u) return -1;
+    if (cfg->baseline_refresh_every == 0u) return -1;
+    if (cfg->baseline_probe_bytes == 0u) return -1;
+    if (cfg->baseline_grad_bytes < 2u) return -1;
+    return 0;
+}
+
+int wubu_scale_calibrate(const WuBuModel *m,
+                         const uint8_t *probe, size_t probe_len,
+                         const WuBuScaleConfig *cfg,
+                         WuBuPhysicsTracker *tracker,
+                         WuBuScaleBaseline *out)
+{
+    if (!m || !probe || probe_len == 0u || !cfg || !out) return -1;
+    if (wubu_scale_config_validate(cfg) != 0) return -2;
+    WuBuPhysicsTracker local;
+    if (!tracker) {
+        wubu_physics_tracker_init(&local);
+        tracker = &local;
+    }
+    WuBuScaleBaseline tmp;
+    wubu_scale_baseline_init(&tmp);
+    size_t pbytes = (cfg->baseline_probe_bytes > 0u)
+                  ? cfg->baseline_probe_bytes : probe_len;
+    size_t gbytes = (cfg->baseline_grad_bytes > 0u)
+                  ? cfg->baseline_grad_bytes : pbytes;
+    if (wubu_physics_telemetry(m, probe, probe_len, pbytes, gbytes,
+                               tracker, &tmp.tel) != 0)
+        return -3;
+    tmp.valid = true;
+    tmp.captured_step = m->step;
+    tmp.observations = 0u;
+    tmp.bpc_sustain = 0u;
+    *out = tmp;
+    return 0;
 }
 
 size_t wubu_scale_predicted_params(const WuBuModel *m, WuBuScaleDecisionKind kind,
@@ -1903,6 +2029,163 @@ WuBuScaleDecision wubu_scale_decide(const WuBuModel *m,
             return scale_make(WUBU_SCALE_SHRINK_BALL, m, cfg, tel, 0u, tl, K,
                               clamp_d(tel->shell_redundancy, 0.0, 1.0),
                               "redundant shell -> fuse ball");
+        }
+    }
+    return hold;
+}
+
+static double scale_rel_confidence(double dev, double margin)
+{
+    if (!isfinite(dev) || !isfinite(margin) || margin <= 1e-12) return 0.0;
+    return clamp_d((dev - margin) / margin, 0.0, 1.0);
+}
+
+WuBuScaleDecision wubu_scale_decide_calibrated(const WuBuModel *m,
+                                               const WuBuScaleConfig *cfg,
+                                               const WuBuPhysicsTelemetry *tel,
+                                               WuBuScaleBaseline *baseline)
+{
+    if (!m || !cfg || !tel) {
+        WuBuScaleDecision hold;
+        memset(&hold, 0, sizeof(hold));
+        hold.kind = WUBU_SCALE_HOLD;
+        snprintf(hold.reason, sizeof(hold.reason), "hold: invalid calibrated inputs");
+        return hold;
+    }
+    if (!cfg->calibrate)
+        return wubu_scale_decide(m, cfg, tel);
+
+    WuBuScaleDecision hold = scale_make(WUBU_SCALE_HOLD, m, cfg, tel,
+                                        0u, 0u, 0u, 0.0,
+                                        "hold: calibrated pressure neutral");
+    if (cfg->mode == WUBU_SCALE_MODE_OFF) return hold;
+    if (wubu_scale_config_validate(cfg) != 0)
+        return scale_make(WUBU_SCALE_HOLD, m, cfg, tel, 0u, 0u, 0u, 0.0,
+                          "hold: invalid calibration configuration");
+    if (!baseline || !baseline->valid)
+        return scale_make(WUBU_SCALE_HOLD, m, cfg, tel, 0u, 0u, 0u, 0.0,
+                          "hold: calibration baseline unavailable");
+
+    const WuBuPhysicsTelemetry *b = &baseline->tel;
+    const uint32_t L = m->cfg.n_layers;
+    const uint32_t F = m->cfg.d_ff;
+    const uint32_t K = m->cfg.n_loops ? m->cfg.n_loops : 1u;
+    const uint32_t min_ff = (cfg->min_d_ff > 0u) ? cfg->min_d_ff : 8u;
+
+    bool room_grow = (cfg->max_params == 0u || m->n_params < cfg->max_params);
+    bool room_shrink = (cfg->min_params == 0u || m->n_params > cfg->min_params);
+    bool force_grow = (cfg->min_params > 0u && m->n_params < cfg->min_params);
+    bool force_shrink = (cfg->max_params > 0u && m->n_params > cfg->max_params);
+
+    if (tel->bpc >= b->bpc + cfg->bpc_deviation) {
+        if (baseline->bpc_sustain < UINT32_MAX) baseline->bpc_sustain++;
+    } else {
+        baseline->bpc_sustain = 0u;
+    }
+    if (baseline->observations < UINT64_MAX) baseline->observations++;
+
+    const double rank_dev_hi = tel->effective_rank_fraction - b->effective_rank_fraction;
+    const double rank_dev_lo = b->effective_rank_fraction - tel->effective_rank_fraction;
+    const double ent_dev_hi = tel->entropy - b->entropy;
+    const double ent_dev_lo = b->entropy - tel->entropy;
+    const double bn2_dev = tel->max_bn2 - b->max_bn2;
+
+    bool sig_rank_hi = rank_dev_hi >= cfg->rank_high_margin;
+    bool sig_rank_lo = rank_dev_lo >= cfg->rank_low_margin;
+    bool sig_ent_hi = ent_dev_hi >= cfg->entropy_high_margin;
+    bool sig_ent_lo = ent_dev_lo >= cfg->entropy_low_margin;
+    bool sig_bn2 = bn2_dev >= cfg->bn2_margin;
+    bool sig_fisher_hi = (b->fisher_rao_trace > 0.0)
+        ? (tel->fisher_rao_trace >= b->fisher_rao_trace * cfg->fisher_high_factor)
+        : (tel->fisher_rao_trace > 0.0);
+    bool sig_fisher_lo = (b->fisher_rao_trace > 0.0) &&
+        (tel->fisher_rao_trace <= b->fisher_rao_trace * cfg->fisher_low_factor);
+    bool sig_loss = (baseline->bpc_sustain >= cfg->bpc_sustain_count);
+
+    bool want_grow = force_grow || sig_bn2 || sig_rank_hi || sig_fisher_hi ||
+                     sig_ent_hi || sig_loss;
+    bool want_shrink = force_shrink || sig_rank_lo || sig_fisher_lo ||
+                       sig_ent_lo;
+
+    int direction = 0;
+    if (cfg->mode == WUBU_SCALE_MODE_GROW) direction = 1;
+    else if (cfg->mode == WUBU_SCALE_MODE_SHRINK) direction = -1;
+    else {
+        if (force_shrink) direction = -1;
+        else if (force_grow) direction = 1;
+        else if (want_grow) direction = 1;
+        else if (want_shrink) direction = -1;
+    }
+    if (direction == 0) return hold;
+
+    /* ---- GROW ---- */
+    if (direction > 0) {
+        if (sig_ent_hi && K < cfg->max_loops && K < WUBU_MODEL_MAX_LOOPS) {
+            uint32_t tl = K + 1u;
+            if (tl > cfg->max_loops) tl = cfg->max_loops;
+            if (cfg->max_params == 0u ||
+                wubu_scale_predicted_params(m, WUBU_SCALE_GROW_LOOP, 0u, 0u, tl) <= cfg->max_params) {
+                return scale_make(WUBU_SCALE_GROW_LOOP, m, cfg, tel, 0u, L, tl,
+                                  scale_rel_confidence(ent_dev_hi, cfg->entropy_high_margin),
+                                  "calibrated entropy high vs baseline -> spin loop");
+            }
+        }
+        if (sig_bn2 && L < WUBU_MODEL_MAX_LAYERS) {
+            uint32_t tl = L + ((cfg->ball_step > 0u) ? cfg->ball_step : 1u);
+            if (tl > WUBU_MODEL_MAX_LAYERS) tl = WUBU_MODEL_MAX_LAYERS;
+            size_t pa = wubu_scale_predicted_params(m, WUBU_SCALE_GROW_BALL, 0u, tl, 0u);
+            if (cfg->max_params == 0u || pa <= cfg->max_params) {
+                return scale_make(WUBU_SCALE_GROW_BALL, m, cfg, tel, 0u, tl, K,
+                                  scale_rel_confidence(bn2_dev, cfg->bn2_margin),
+                                  "calibrated boundary pressure high vs baseline -> nest ball shell");
+            }
+        }
+        if ((sig_rank_hi || sig_fisher_hi || sig_loss) && room_grow) {
+            uint32_t step = (cfg->ffn_step > 0u) ? cfg->ffn_step : 8u;
+            uint32_t tf = scale_round_ffn(F + step);
+            while (tf > F && cfg->max_params > 0u &&
+                   wubu_scale_predicted_params(m, WUBU_SCALE_GROW_FFN, tf, 0u, 0u) > cfg->max_params)
+                tf = (tf >= F + 8u) ? (tf - 8u) : F;
+            if (tf > F) {
+                double conf = sig_rank_hi
+                    ? scale_rel_confidence(rank_dev_hi, cfg->rank_high_margin)
+                    : (sig_loss && !sig_fisher_hi ? 1.0 : 0.5);
+                return scale_make(WUBU_SCALE_GROW_FFN, m, cfg, tel, tf, L, K, conf,
+                                  (sig_rank_hi || sig_fisher_hi)
+                                  ? "calibrated capacity pressure vs baseline -> widen FFN"
+                                  : "calibrated sustained loss deviation -> widen FFN");
+            }
+        }
+        return hold;
+    }
+
+    /* ---- SHRINK ---- */
+    if ((sig_ent_lo || sig_fisher_lo) && K > 1u) {
+        uint32_t tl = K - 1u;
+        if (cfg->min_params == 0u ||
+            wubu_scale_predicted_params(m, WUBU_SCALE_SHRINK_LOOP, 0u, 0u, tl) >= cfg->min_params) {
+            double conf = sig_ent_lo
+                ? scale_rel_confidence(ent_dev_lo, cfg->entropy_low_margin) : 0.5;
+            return scale_make(WUBU_SCALE_SHRINK_LOOP, m, cfg, tel, 0u, L, tl, conf,
+                              "calibrated entropy/Fisher low vs baseline -> relax loop");
+        }
+    }
+    if ((sig_rank_lo || sig_fisher_lo) && room_shrink && F > min_ff) {
+        uint32_t step = (cfg->ffn_step > 0u) ? cfg->ffn_step : 8u;
+        uint32_t tf = (F > step + min_ff) ? (F - step) : min_ff;
+        if (tf >= F) tf = (F > min_ff) ? (F - 8u) : F;
+        if ((tf % 8u) != 0u) tf = (tf / 8u) * 8u;
+        if (tf < min_ff) tf = min_ff;
+        while (tf > min_ff && cfg->min_params > 0u &&
+               wubu_scale_predicted_params(m, WUBU_SCALE_SHRINK_FFN, tf, 0u, 0u) < cfg->min_params)
+            tf = (tf >= min_ff + 8u) ? (tf - 8u) : tf;
+        if (tf < F && tf >= 8u) {
+            double conf = sig_rank_lo
+                ? scale_rel_confidence(rank_dev_lo, cfg->rank_low_margin) : 0.5;
+            return scale_make(WUBU_SCALE_SHRINK_FFN, m, cfg, tel, tf, L, K, conf,
+                              sig_rank_lo
+                              ? "calibrated low effective rank vs baseline -> fold FFN"
+                              : "calibrated low Fisher pressure vs baseline -> fold FFN");
         }
     }
     return hold;

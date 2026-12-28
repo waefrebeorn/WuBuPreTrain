@@ -74,6 +74,19 @@ typedef struct {
     uint32_t min_d_ff;         /* FFN width floor (0 = d_model) */
     uint32_t ball_step;        /* layers per grow/shrink event */
     uint32_t max_loops;        /* loop ceiling for spinning atomics */
+    bool     calibrate;        /* enable baseline-calibrated relative decisions */
+    double   rank_high_margin;        /* eff_rank_fraction above baseline (grow) */
+    double   rank_low_margin;         /* eff_rank_fraction below baseline (shrink) */
+    double   entropy_high_margin;     /* entropy above baseline (grow) */
+    double   entropy_low_margin;      /* entropy below baseline (shrink) */
+    double   fisher_high_factor;      /* Fisher >= baseline * factor (grow) */
+    double   fisher_low_factor;       /* Fisher <= baseline * factor (shrink) */
+    double   bn2_margin;              /* max_bn2 above baseline (grow) */
+    double   bpc_deviation;           /* sustained BPC deviation above baseline */
+    uint32_t bpc_sustain_count;       /* consecutive observations required */
+    uint32_t baseline_refresh_every;  /* observations between baseline refreshes */
+    size_t   baseline_probe_bytes;    /* probe bytes for baseline capture */
+    size_t   baseline_grad_bytes;     /* gradient bytes for baseline capture */
 } WuBuScaleConfig;
 
 typedef struct {
@@ -100,6 +113,17 @@ typedef struct {
     uint32_t n_curv;
     double   prev_curv[WUBU_MODEL_MAX_LAYERS];
 } WuBuPhysicsTracker;
+
+/* Captured baseline telemetry for loss-adaptive relative pressure decisions.
+ * The decision path compares live telemetry against these values plus the
+ * configured relative margins instead of absolute thresholds. */
+typedef struct {
+    bool                 valid;
+    uint64_t             captured_step;
+    uint64_t             observations;
+    uint32_t             bpc_sustain;
+    WuBuPhysicsTelemetry tel;
+} WuBuScaleBaseline;
 
 typedef struct {
     WuBuScaleDecisionKind kind;
@@ -237,9 +261,20 @@ int  wubu_physics_telemetry(const WuBuModel *m,
                             WuBuPhysicsTracker *tracker,
                             WuBuPhysicsTelemetry *out);
 void wubu_scale_config_default(WuBuScaleConfig *cfg);
+int  wubu_scale_config_validate(const WuBuScaleConfig *cfg);
+void wubu_scale_baseline_init(WuBuScaleBaseline *baseline);
+int  wubu_scale_calibrate(const WuBuModel *m,
+                          const uint8_t *probe, size_t probe_len,
+                          const WuBuScaleConfig *cfg,
+                          WuBuPhysicsTracker *tracker,
+                          WuBuScaleBaseline *out);
 WuBuScaleDecision wubu_scale_decide(const WuBuModel *m,
                                     const WuBuScaleConfig *cfg,
                                     const WuBuPhysicsTelemetry *tel);
+WuBuScaleDecision wubu_scale_decide_calibrated(const WuBuModel *m,
+                                               const WuBuScaleConfig *cfg,
+                                               const WuBuPhysicsTelemetry *tel,
+                                               WuBuScaleBaseline *baseline);
 int  wubu_scale_apply(WuBuModel *m, const WuBuScaleDecision *dec,
                       const WuBuScaleConfig *cfg,
                       const uint8_t *val_data, size_t val_len,

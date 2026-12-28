@@ -173,6 +173,19 @@ static void print_continual_result(const char *tag,
            (unsigned long long)res->state_hash_after, res->reason);
 }
 
+/* Forward the --scale-* CLI configuration to the interaction-time continual
+ * loop.  Continual scaling keeps its AUTO default unless --physics-scale was
+ * given explicitly, so calibration-off runs reproduce the recorded behaviour. */
+static void continual_apply_scale_cfg(WuBuContinualCfg *ccfg,
+                                      const WuBuScaleConfig *scale_cfg,
+                                      bool scale_mode_explicit)
+{
+    if (!ccfg || !scale_cfg) return;
+    WuBuScaleMode default_mode = ccfg->scale_cfg.mode;
+    ccfg->scale_cfg = *scale_cfg;
+    if (!scale_mode_explicit) ccfg->scale_cfg.mode = default_mode;
+}
+
 typedef struct {
     bool           has_z_loss;
     double         z_loss;
@@ -2853,6 +2866,13 @@ static void print_usage(const char *prog)
            "             [--continual-payload <file|->] [--continual-response <file|->]\n"
            "             [--continual-canary <file|->] [--continual-reward F]\n"
            "             [--continual-report <out.json>] [--save <out.wubu>]\n"
+           "             [--continual-scale-calibrate] [--continual-scale-rank-high-margin F]\n"
+           "             [--continual-scale-rank-low-margin F] [--continual-scale-entropy-high-margin F]\n"
+           "             [--continual-scale-entropy-low-margin F] [--continual-scale-fisher-high-factor F]\n"
+           "             [--continual-scale-fisher-low-factor F] [--continual-scale-bn2-margin F]\n"
+           "             [--continual-scale-bpc-deviation F] [--continual-scale-bpc-sustain N]\n"
+           "             [--continual-scale-baseline-refresh N] [--continual-scale-baseline-probe-bytes N]\n"
+           "             [--continual-scale-baseline-grad-bytes N]  (forwards --scale-* settings)\n"
            "             (interaction-time shadow train + scale gate; with --interactive\n"
            "             or --infer-mode chat, each completed turn is offered to the gate)\n", prog);
     printf("  KVFS:   %s --kv-fs-dir <dir> [--kv-fs-tokens N] [--kv-fs-needles N] [--kv-fs-topk K]\n"
@@ -4845,6 +4865,20 @@ int main(int argc, char **argv)
     const char  *continual_canary_path   = NULL;
     double       continual_reward  = 1.0;
     bool         continual_reward_set = false;
+    bool         physics_scale_set = false;
+    bool         continual_scale_calibrate = false;
+    double       continual_rank_high_margin = -1.0;
+    double       continual_rank_low_margin = -1.0;
+    double       continual_entropy_high_margin = -1.0;
+    double       continual_entropy_low_margin = -1.0;
+    double       continual_fisher_high_factor = -1.0;
+    double       continual_fisher_low_factor = -1.0;
+    double       continual_bn2_margin = -1.0;
+    double       continual_bpc_deviation = -1.0;
+    int          continual_bpc_sustain = -1;
+    int          continual_baseline_refresh = -1;
+    long long    continual_baseline_probe_bytes = -1;
+    long long    continual_baseline_grad_bytes = -1;
     const char *kv_fs_dir    = NULL;
     uint32_t kv_fs_tokens    = 4096u;
     uint32_t kv_fs_needles   = 3u;
@@ -5456,6 +5490,7 @@ int main(int argc, char **argv)
             slop_gate = true;
         } else if (strcmp(argv[i], "--physics-scale") == 0 && i + 1 < argc) {
             physics_scale_mode = argv[++i];
+            physics_scale_set = true;
         } else if (strcmp(argv[i], "--scale-check-every") == 0 && i + 1 < argc) {
             scale_check_every = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--scale-min-params") == 0 && i + 1 < argc) {
@@ -5988,6 +6023,45 @@ int main(int argc, char **argv)
             }
             continual_reward = v;
             continual_reward_set = true;
+        }
+        else if (strcmp(argv[i], "--continual-scale-calibrate") == 0) {
+            continual_scale_calibrate = true;
+        }
+        else if (strcmp(argv[i], "--continual-scale-rank-high-margin") == 0 && i + 1 < argc) {
+            continual_rank_high_margin = atof(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--continual-scale-rank-low-margin") == 0 && i + 1 < argc) {
+            continual_rank_low_margin = atof(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--continual-scale-entropy-high-margin") == 0 && i + 1 < argc) {
+            continual_entropy_high_margin = atof(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--continual-scale-entropy-low-margin") == 0 && i + 1 < argc) {
+            continual_entropy_low_margin = atof(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--continual-scale-fisher-high-factor") == 0 && i + 1 < argc) {
+            continual_fisher_high_factor = atof(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--continual-scale-fisher-low-factor") == 0 && i + 1 < argc) {
+            continual_fisher_low_factor = atof(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--continual-scale-bn2-margin") == 0 && i + 1 < argc) {
+            continual_bn2_margin = atof(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--continual-scale-bpc-deviation") == 0 && i + 1 < argc) {
+            continual_bpc_deviation = atof(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--continual-scale-bpc-sustain") == 0 && i + 1 < argc) {
+            continual_bpc_sustain = atoi(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--continual-scale-baseline-refresh") == 0 && i + 1 < argc) {
+            continual_baseline_refresh = atoi(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--continual-scale-baseline-probe-bytes") == 0 && i + 1 < argc) {
+            continual_baseline_probe_bytes = atoll(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--continual-scale-baseline-grad-bytes") == 0 && i + 1 < argc) {
+            continual_baseline_grad_bytes = atoll(argv[++i]);
         }
         else if (strcmp(argv[i], "--kv-fs-dir") == 0 && i + 1 < argc)    kv_fs_dir    = argv[++i];
         else if (strcmp(argv[i], "--kv-fs-tokens") == 0 && i + 1 < argc) {
@@ -6550,6 +6624,31 @@ int main(int argc, char **argv)
     if (family_tolerance >= 0.0) scale_cfg.target_tolerance = family_tolerance;
     if (family_parity_tol >= 0.0) scale_cfg.parity_tolerance = family_parity_tol;
     if (scale_cfg.check_every == 0u) scale_cfg.check_every = 50u;
+    if (continual_scale_calibrate) scale_cfg.calibrate = true;
+    if (continual_rank_high_margin >= 0.0)
+        scale_cfg.rank_high_margin = continual_rank_high_margin;
+    if (continual_rank_low_margin >= 0.0)
+        scale_cfg.rank_low_margin = continual_rank_low_margin;
+    if (continual_entropy_high_margin >= 0.0)
+        scale_cfg.entropy_high_margin = continual_entropy_high_margin;
+    if (continual_entropy_low_margin >= 0.0)
+        scale_cfg.entropy_low_margin = continual_entropy_low_margin;
+    if (continual_fisher_high_factor >= 0.0)
+        scale_cfg.fisher_high_factor = continual_fisher_high_factor;
+    if (continual_fisher_low_factor >= 0.0)
+        scale_cfg.fisher_low_factor = continual_fisher_low_factor;
+    if (continual_bn2_margin >= 0.0)
+        scale_cfg.bn2_margin = continual_bn2_margin;
+    if (continual_bpc_deviation >= 0.0)
+        scale_cfg.bpc_deviation = continual_bpc_deviation;
+    if (continual_bpc_sustain >= 0)
+        scale_cfg.bpc_sustain_count = (uint32_t)continual_bpc_sustain;
+    if (continual_baseline_refresh >= 0)
+        scale_cfg.baseline_refresh_every = (uint32_t)continual_baseline_refresh;
+    if (continual_baseline_probe_bytes >= 0)
+        scale_cfg.baseline_probe_bytes = (size_t)continual_baseline_probe_bytes;
+    if (continual_baseline_grad_bytes >= 0)
+        scale_cfg.baseline_grad_bytes = (size_t)continual_baseline_grad_bytes;
 
     if (fastpath_parity && !eval_path && !load_path) {
         fprintf(stderr, "ERROR: --fastpath-parity requires --eval <ckpt.wubu> or --load <ckpt.wubu>\n");
@@ -7781,6 +7880,7 @@ int main(int argc, char **argv)
         }
         WuBuContinualCfg ccfg;
         wubu_continual_train_default_cfg(&ccfg);
+        continual_apply_scale_cfg(&ccfg, &scale_cfg, physics_scale_set);
         if (continual_steps > 0u) ccfg.adapt_steps = continual_steps;
         WuBuContinualSession sess;
         wubu_continual_session_init(&sess);
@@ -8421,6 +8521,7 @@ int main(int argc, char **argv)
                 }
                 WuBuContinualCfg ccfg;
                 wubu_continual_train_default_cfg(&ccfg);
+                continual_apply_scale_cfg(&ccfg, &scale_cfg, physics_scale_set);
                 if (continual_steps > 0u) ccfg.adapt_steps = continual_steps;
                 WuBuContinualSession csess;
                 wubu_continual_session_init(&csess);
@@ -8478,6 +8579,7 @@ int main(int argc, char **argv)
                     return 1;
                 }
                 wubu_continual_train_default_cfg(&ccfg);
+                continual_apply_scale_cfg(&ccfg, &scale_cfg, physics_scale_set);
                 if (continual_steps > 0u) ccfg.adapt_steps = continual_steps;
                 wubu_continual_session_init(&csess);
             }

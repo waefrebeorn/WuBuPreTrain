@@ -197,6 +197,9 @@ int wubu_continual_train_validate_cfg(const WuBuContinualCfg *cfg)
         cfg->scale_cfg.mode != WUBU_SCALE_MODE_GROW &&
         cfg->scale_cfg.mode != WUBU_SCALE_MODE_SHRINK)
         return WUBU_CONTINUAL_TRAIN_ERR_ARG;
+    if (cfg->scale_enabled && cfg->scale_cfg.mode != WUBU_SCALE_MODE_OFF &&
+        wubu_scale_config_validate(&cfg->scale_cfg) != 0)
+        return WUBU_CONTINUAL_TRAIN_ERR_ARG;
     return WUBU_CONTINUAL_TRAIN_OK;
 }
 
@@ -205,6 +208,7 @@ void wubu_continual_session_init(WuBuContinualSession *session)
     if (!session) return;
     memset(session, 0, sizeof(*session));
     wubu_physics_tracker_init(&session->scale_tracker);
+    wubu_scale_baseline_init(&session->scale_baseline);
 }
 
 int wubu_continual_admit(const WuBuContinualCfg *cfg,
@@ -501,15 +505,46 @@ static int continual_scale_internal(WuBuModel *m,
             out->max_bn2_after = cbn2;
     }
 
+    const WuBuScaleConfig *scfg = &cfg->scale_cfg;
+    const bool calibrated = scfg->calibrate;
+    size_t telemetry_bytes = cfg->scale_telemetry_bytes;
+    size_t grad_bytes = cfg->scale_grad_bytes;
+    if (calibrated) {
+        if (scfg->baseline_probe_bytes > 0u)
+            telemetry_bytes = scfg->baseline_probe_bytes;
+        if (scfg->baseline_grad_bytes > 0u)
+            grad_bytes = scfg->baseline_grad_bytes;
+        bool refresh = !session->scale_baseline.valid;
+        if (!refresh && scfg->baseline_refresh_every > 0u &&
+            session->scale_observations >= (uint64_t)scfg->baseline_refresh_every)
+            refresh = true;
+        if (refresh) {
+            WuBuPhysicsTracker cal_tracker;
+            wubu_physics_tracker_init(&cal_tracker);
+            if (wubu_scale_calibrate(m, canary, canary_len, scfg,
+                                     &cal_tracker,
+                                     &session->scale_baseline) != 0)
+                session->scale_baseline.valid = false;
+            session->scale_observations = 0u;
+        }
+    }
+
     WuBuPhysicsTelemetry tel;
     memset(&tel, 0, sizeof(tel));
     if (wubu_physics_telemetry(m, canary, canary_len,
-                               cfg->scale_telemetry_bytes,
-                               cfg->scale_grad_bytes,
+                               telemetry_bytes, grad_bytes,
                                &session->scale_tracker, &tel) != 0)
         return WUBU_CONTINUAL_TRAIN_OK;
+    session->scale_live_telemetry = tel;
+    session->scale_live_telemetry_valid = true;
+    session->scale_effective_cfg = *scfg;
+    session->scale_config_valid = true;
 
-    WuBuScaleDecision dec = wubu_scale_decide(m, &cfg->scale_cfg, &tel);
+    WuBuScaleDecision dec = calibrated
+        ? wubu_scale_decide_calibrated(m, scfg, &tel, &session->scale_baseline)
+        : wubu_scale_decide(m, scfg, &tel);
+    if (calibrated && session->scale_observations < UINT64_MAX)
+        session->scale_observations++;
     if (dec.kind == WUBU_SCALE_HOLD) return WUBU_CONTINUAL_TRAIN_OK;
 
     out->scale_attempted = true;
@@ -943,6 +978,9 @@ int wubu_continual_write_report(const char *path,
     snprintf(tmp, plen + 16u, "%s.tmp", path);
     FILE *fp = fopen(tmp, "w");
     if (!fp) { free(tmp); return WUBU_CONTINUAL_TRAIN_ERR_ARG; }
+    const WuBuScaleConfig *sc = &session->scale_effective_cfg;
+    const WuBuPhysicsTelemetry *bt = &session->scale_baseline.tel;
+    const WuBuPhysicsTelemetry *lt = &session->scale_live_telemetry;
     fprintf(fp,
             "{\"schema\":\"wubu.continual_train.report\","
             "\"session\":{\"admitted\":%llu,\"rejected\":%llu,"
@@ -955,7 +993,21 @@ int wubu_continual_write_report(const char *path,
             "\"max_bn2_after\":%.9f,\"params_before\":%zu,"
             "\"params_after\":%zu,\"state_hash_before\":%llu,"
             "\"state_hash_after\":%llu,\"scale_grow\":%s,"
-            "\"scale_shrink\":%s,\"scale_committed\":%s,\"reason\":\"%s\"}}\n",
+            "\"scale_shrink\":%s,\"scale_committed\":%s,\"reason\":\"%s\"},"
+            "\"scale_calibration\":{\"calibrate\":%s,\"config_valid\":%s,"
+            "\"baseline_valid\":%s,\"observations\":%llu,\"bpc_sustain\":%u,"
+            "\"margins\":{\"rank_high_margin\":%.9f,\"rank_low_margin\":%.9f,"
+            "\"entropy_high_margin\":%.9f,\"entropy_low_margin\":%.9f,"
+            "\"fisher_high_factor\":%.9f,\"fisher_low_factor\":%.9f,"
+            "\"bn2_margin\":%.9f,\"bpc_deviation\":%.9f,"
+            "\"bpc_sustain_count\":%u,\"baseline_refresh_every\":%u,"
+            "\"baseline_probe_bytes\":%zu,\"baseline_grad_bytes\":%zu},"
+            "\"baseline\":{\"effective_rank_fraction\":%.9f,"
+            "\"entropy\":%.9f,\"max_bn2\":%.9f,\"fisher_rao_trace\":%.9e,"
+            "\"bpc\":%.9f,\"n_params\":%zu,\"captured_step\":%llu},"
+            "\"live\":{\"effective_rank_fraction\":%.9f,"
+            "\"entropy\":%.9f,\"max_bn2\":%.9f,\"fisher_rao_trace\":%.9e,"
+            "\"bpc\":%.9f,\"n_params\":%zu,\"valid\":%s}}}\n",
             (unsigned long long)session->admitted,
             (unsigned long long)session->rejected,
             (unsigned long long)session->committed,
@@ -975,7 +1027,24 @@ int wubu_continual_write_report(const char *path,
             last->scale_grow ? "true" : "false",
             last->scale_shrink ? "true" : "false",
             last->scale_committed ? "true" : "false",
-            last->reason);
+            last->reason,
+            sc->calibrate ? "true" : "false",
+            session->scale_config_valid ? "true" : "false",
+            session->scale_baseline.valid ? "true" : "false",
+            (unsigned long long)session->scale_baseline.observations,
+            session->scale_baseline.bpc_sustain,
+            sc->rank_high_margin, sc->rank_low_margin,
+            sc->entropy_high_margin, sc->entropy_low_margin,
+            sc->fisher_high_factor, sc->fisher_low_factor,
+            sc->bn2_margin, sc->bpc_deviation,
+            sc->bpc_sustain_count, sc->baseline_refresh_every,
+            sc->baseline_probe_bytes, sc->baseline_grad_bytes,
+            bt->effective_rank_fraction, bt->entropy, bt->max_bn2,
+            bt->fisher_rao_trace, bt->bpc, bt->n_params,
+            (unsigned long long)session->scale_baseline.captured_step,
+            lt->effective_rank_fraction, lt->entropy, lt->max_bn2,
+            lt->fisher_rao_trace, lt->bpc, lt->n_params,
+            session->scale_live_telemetry_valid ? "true" : "false");
     if (fclose(fp) != 0) { remove(tmp); free(tmp); return WUBU_CONTINUAL_TRAIN_ERR_ARG; }
     if (rename(tmp, path) != 0) {
         remove(tmp);

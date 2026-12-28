@@ -348,144 +348,478 @@ static void zero_added_neurons(WuBuModel *m, uint32_t old_ff, uint32_t new_ff)
     }
 }
 
-static void force_grow_config(WuBuContinualCfg *cfg)
+static void build_pressure_probe(uint8_t *buf, size_t n)
 {
-    wubu_continual_train_default_cfg(cfg);
-    cfg->scale_enabled = true;
-    cfg->scale_cfg.mode = WUBU_SCALE_MODE_AUTO;
-    cfg->scale_cfg.eff_rank_high = 0.0;   /* always saturated for the test */
-    cfg->scale_cfg.eff_rank_low = -1.0;
-    cfg->scale_cfg.bn2_thresh = 2.0;
-    cfg->scale_cfg.entropy_high = 1e9;
-    cfg->scale_cfg.entropy_low = -1e9;
-    cfg->scale_cfg.fisher_high = 0.0;
-    cfg->scale_cfg.fisher_low = 0.0;
-    cfg->scale_cfg.redundancy_thresh = 2.0;
-    cfg->scale_cfg.stall_curv_vel = 0.0;
-    cfg->scale_cfg.stall_bpc_slope = 0.0;
-    cfg->scale_cfg.degrade_bpc_slope = 0.0;
-    cfg->scale_cfg.ffn_step = 16u;
-    cfg->scale_cfg.max_bpc_delta = 0.05;
-    cfg->scale_cfg.logit_parity_tol = 1e-4;
-    cfg->scale_cfg.interior_bound = 0.80;
-    cfg->adapt_steps = 2u;
-    cfg->lr = 0.004;
-    cfg->kl_anchor = 0.5;
-    cfg->scale_telemetry_bytes = 256u;
-    cfg->scale_grad_bytes = 64u;
+    uint64_t st = 0x9e3779b97f4a7c15ULL;
+    for (size_t i = 0; i < n; i++) {
+        st ^= st << 13;
+        st ^= st >> 7;
+        st ^= st << 17;
+        buf[i] = (uint8_t)(st & 0xFFu);
+    }
 }
 
-static void force_shrink_config(WuBuContinualCfg *cfg, uint32_t min_ff)
+static void build_low_pressure_probe(uint8_t *buf, size_t n)
 {
-    wubu_continual_train_default_cfg(cfg);
-    cfg->scale_enabled = true;
-    cfg->scale_cfg.mode = WUBU_SCALE_MODE_SHRINK;
-    cfg->scale_cfg.eff_rank_low = 1.0;    /* always low-pressure for the test */
-    cfg->scale_cfg.ffn_step = 16u;
-    cfg->scale_cfg.min_d_ff = min_ff;
-    cfg->scale_cfg.energy_floor = 0.90;
-    cfg->scale_cfg.fold_ridge = 1e-12;
-    cfg->scale_cfg.max_bpc_delta = 0.05;
-    cfg->scale_cfg.interior_bound = 0.80;
-    cfg->adapt_steps = 1u;
-    cfg->lr = 0.00001;
-    cfg->kl_anchor = 0.5;
-    cfg->min_target_gain = 0.0;
-    cfg->scale_telemetry_bytes = 256u;
-    cfg->scale_grad_bytes = 64u;
+    const size_t len = strlen(k_clean_payload);
+    for (size_t i = 0; i < n; i++)
+        buf[i] = (uint8_t)k_clean_payload[i % len];
 }
 
-static int fixture_scaling(double *out_max_bn2, double *out_canary_reg,
-                          double *out_target_reg)
+static double max_d(double a, double b) { return (a > b) ? a : b; }
+
+typedef struct {
+    int disabled_exact;
+    int classic_grow_loop;
+    int calibrated_hold;
+    int full_default_grow_loop;
+    int full_calibrated_hold;
+} CalRegression;
+
+static int fixture_calibrated_regression(CalRegression *out)
 {
-    printf("\n=== Test 4: dynamic grow + shrink with canary/ball gate ===\n");
+    printf("\n=== Test 4: calibration-off reproduction + calibrated neutral HOLD ===\n");
+    memset(out, 0, sizeof(*out));
     WuBuModel m;
-    init_tiny(&m, 303u);
+    init_tiny(&m, 42u);
+    WuBuContinualCfg cfg;
+    wubu_continual_train_default_cfg(&cfg);
+    cfg.scale_enabled = false;
+    WuBuContinualInteraction inter;
+    clean_interaction(&inter);
+    WuBuContinualSession sess;
+    wubu_continual_session_init(&sess);
+    WuBuContinualResult res;
+    memset(&res, 0, sizeof(res));
+    int rc = wubu_continual_interact(&m, &cfg, &inter,
+                                     (const uint8_t *)k_canary_text,
+                                     strlen(k_canary_text), &sess, &res);
+    double t0 = res.target_bpc_before, t1 = res.target_bpc_after;
+    double c0 = res.canary_bpc_before, c1 = res.canary_bpc_after;
+    int exact = rc == WUBU_CONTINUAL_TRAIN_OK && res.committed &&
+                fabs(t0 - 8.301293) < 1e-5 &&
+                fabs(t1 - 5.259895) < 1e-5 &&
+                fabs(c0 - 7.989576) < 1e-5 &&
+                fabs(c1 - 7.102252) < 1e-5;
+    CHECK(exact,
+          "calibration-off reproduces e7653de: target %.6f->%.6f canary %.6f->%.6f",
+          t0, t1, c0, c1);
+
+    WuBuPhysicsTelemetry tel;
+    WuBuPhysicsTracker tr;
+    wubu_physics_tracker_init(&tr);
+    wubu_physics_telemetry(&m, (const uint8_t *)k_canary_text,
+                           strlen(k_canary_text), 256u, 64u, &tr, &tel);
+
+    WuBuScaleConfig classic;
+    wubu_scale_config_default(&classic);
+    classic.mode = WUBU_SCALE_MODE_AUTO;
+    WuBuScaleDecision d_classic = wubu_scale_decide(&m, &classic, &tel);
+    CHECK(d_classic.kind == WUBU_SCALE_GROW_LOOP,
+          "calibration-off default selects GROW_LOOP on neutral tiny model (kind=%d, %s)",
+          (int)d_classic.kind, d_classic.reason);
+
+    WuBuScaleConfig cal;
+    wubu_scale_config_default(&cal);
+    cal.mode = WUBU_SCALE_MODE_AUTO;
+    cal.calibrate = true;
+    WuBuScaleBaseline base;
+    wubu_scale_baseline_init(&base);
+    WuBuPhysicsTracker cal_tr;
+    wubu_physics_tracker_init(&cal_tr);
+    int crc = wubu_scale_calibrate(&m, (const uint8_t *)k_canary_text,
+                                   strlen(k_canary_text), &cal, &cal_tr, &base);
+    WuBuScaleDecision d_cal =
+        wubu_scale_decide_calibrated(&m, &cal, &tel, &base);
+    CHECK(crc == 0 && base.valid && d_cal.kind == WUBU_SCALE_HOLD,
+          "calibrated AUTO returns HOLD on neutral model (kind=%d, %s)",
+          (int)d_cal.kind, d_cal.reason);
+    CHECK(fabs(tel.effective_rank_fraction - 0.093513) < 1e-3 &&
+          fabs(tel.entropy - 5.375087) < 1e-2 &&
+          fabs(tel.max_bn2 - 0.460627) < 1e-2 &&
+          fabs(tel.bpc - 7.172492) < 1e-2,
+          "neutral telemetry reproduced: eff_rank=%.6f entropy=%.6f bn2=%.6f bpc=%.6f",
+          tel.effective_rank_fraction, tel.entropy, tel.max_bn2, tel.bpc);
+
+    /* Full interaction path with calibration off: false-positive GROW_LOOP
+       attempt, rejected by the existing BPC guard. */
+    WuBuModel m2;
+    init_tiny(&m2, 42u);
+    const size_t params2 = m2.n_params;
+    WuBuContinualCfg cfg2;
+    wubu_continual_train_default_cfg(&cfg2);
+    WuBuContinualSession sess2;
+    wubu_continual_session_init(&sess2);
+    WuBuContinualResult res2;
+    memset(&res2, 0, sizeof(res2));
+    rc = wubu_continual_interact(&m2, &cfg2, &inter,
+                                 (const uint8_t *)k_canary_text,
+                                 strlen(k_canary_text), &sess2, &res2);
+    int default_fp = rc == WUBU_CONTINUAL_TRAIN_OK && res2.committed &&
+                     res2.scale_attempted && !res2.scale_committed &&
+                     res2.scale_rolled_back && m2.n_params == params2 &&
+                     strstr(res2.scale_reason, "BPC guard rejected") != NULL;
+    CHECK(default_fp,
+          "calibration-off full path false-positive GROW_LOOP rolled back (%s)",
+          res2.scale_reason);
+
+    /* Full interaction path with calibration on: baseline captured, HOLD. */
+    WuBuModel m3;
+    init_tiny(&m3, 42u);
+    WuBuContinualCfg cfg3;
+    wubu_continual_train_default_cfg(&cfg3);
+    cfg3.scale_cfg.calibrate = true;
+    WuBuContinualSession sess3;
+    wubu_continual_session_init(&sess3);
+    WuBuContinualResult res3;
+    memset(&res3, 0, sizeof(res3));
+    rc = wubu_continual_interact(&m3, &cfg3, &inter,
+                                 (const uint8_t *)k_canary_text,
+                                 strlen(k_canary_text), &sess3, &res3);
+    int calibrated_hold = rc == WUBU_CONTINUAL_TRAIN_OK && res3.committed &&
+                          !res3.scale_attempted && !res3.scale_committed &&
+                          res3.params_after == res3.params_before &&
+                          sess3.scale_baseline.valid;
+    CHECK(calibrated_hold,
+          "calibrated full path HOLDs on neutral model (attempted=%d baseline=%d)",
+          res3.scale_attempted, sess3.scale_baseline.valid);
+
+    out->disabled_exact = exact;
+    out->classic_grow_loop = d_classic.kind == WUBU_SCALE_GROW_LOOP;
+    out->calibrated_hold = (crc == 0 && base.valid && d_cal.kind == WUBU_SCALE_HOLD);
+    out->full_default_grow_loop = default_fp;
+    out->full_calibrated_hold = calibrated_hold;
+
+    wubu_free(&m);
+    wubu_free(&m2);
+    wubu_free(&m3);
+    return exact && out->classic_grow_loop && out->calibrated_hold &&
+           default_fp && calibrated_hold;
+}
+
+typedef struct {
+    uint64_t seed;
+    int baseline_hold;
+    int grow_committed;
+    int shrink_committed;
+    int ok;
+    size_t params_before;
+    size_t params_grow;
+    size_t params_shrink;
+    double base_rank, pressure_rank, low_rank;
+    double base_ent, pressure_ent, low_ent;
+    double base_bn2, pressure_bn2, low_bn2;
+    double base_fisher, pressure_fisher, low_fisher;
+    double base_bpc, pressure_bpc, low_bpc;
+    double grow_canary_reg, grow_target_reg;
+    double shrink_canary_reg, shrink_target_reg;
+    double max_bn2;
+    char grow_reason[WUBU_CONTINUAL_TRAIN_REASON_MAX];
+    char shrink_reason[WUBU_CONTINUAL_TRAIN_REASON_MAX];
+} CalSeed;
+
+static int fixture_calibrated_grow_shrink(CalSeed *out, int n_seeds,
+                                          double *out_max_bn2,
+                                          double *out_canary_reg,
+                                          double *out_target_reg)
+{
+    printf("\n=== Test 5: calibrated relative-pressure grow + shrink (%d seeds) ===\n",
+           n_seeds);
+    uint8_t pressure[256], low[256];
+    build_pressure_probe(pressure, sizeof(pressure));
+    build_low_pressure_probe(low, sizeof(low));
+    double worst_bn2 = 0.0, worst_canary = 0.0, worst_target = 0.0;
+    int all_ok = 1;
+
+    for (int i = 0; i < n_seeds; i++) {
+        uint64_t seed = 42u + (uint64_t)i;
+        CalSeed *cs = &out[i];
+        memset(cs, 0, sizeof(*cs));
+        cs->seed = seed;
+
+        WuBuModel m;
+        init_tiny(&m, seed);
+        cs->params_before = m.n_params;
+        const uint32_t ff0 = m.cfg.d_ff;
+
+        WuBuContinualCfg cfg;
+        wubu_continual_train_default_cfg(&cfg);
+        cfg.scale_cfg.calibrate = true;
+        cfg.scale_cfg.fisher_low_factor = 0.85;
+        cfg.scale_cfg.fold_ridge = 1e-12;
+        cfg.scale_cfg.energy_floor = 0.90;
+
+        WuBuContinualInteraction inter;
+        clean_interaction(&inter);
+        WuBuContinualSession sess;
+        wubu_continual_session_init(&sess);
+        WuBuContinualResult res;
+        memset(&res, 0, sizeof(res));
+
+        /* 1) Commit the interaction.  The first scale observation captures the
+           canary baseline lazily; live telemetry equals it -> HOLD. */
+        int rc = wubu_continual_interact(&m, &cfg, &inter,
+                                         (const uint8_t *)k_canary_text,
+                                         strlen(k_canary_text), &sess, &res);
+        cs->baseline_hold = rc == WUBU_CONTINUAL_TRAIN_OK &&
+                            res.committed && sess.scale_baseline.valid &&
+                            !res.scale_attempted;
+        cs->base_rank = sess.scale_baseline.tel.effective_rank_fraction;
+        cs->base_ent = sess.scale_baseline.tel.entropy;
+        cs->base_bn2 = sess.scale_baseline.tel.max_bn2;
+        cs->base_fisher = sess.scale_baseline.tel.fisher_rao_trace;
+        cs->base_bpc = sess.scale_baseline.tel.bpc;
+
+        /* 2) Deterministic high-rank/high-loss probe -> calibrated GROW_FFN. */
+        memset(&res, 0, sizeof(res));
+        rc = wubu_continual_scale(&m, &cfg, &inter, pressure, sizeof(pressure),
+                                  &sess, &res);
+        cs->pressure_rank = sess.scale_live_telemetry.effective_rank_fraction;
+        cs->pressure_ent = sess.scale_live_telemetry.entropy;
+        cs->pressure_bn2 = sess.scale_live_telemetry.max_bn2;
+        cs->pressure_fisher = sess.scale_live_telemetry.fisher_rao_trace;
+        cs->pressure_bpc = sess.scale_live_telemetry.bpc;
+        cs->params_grow = m.n_params;
+        cs->grow_committed = res.scale_committed && res.scale_grow;
+        snprintf(cs->grow_reason, sizeof(cs->grow_reason), "%s", res.scale_reason);
+        cs->grow_canary_reg = res.scale_canary_bpc_after -
+                              res.scale_canary_bpc_before;
+        cs->grow_target_reg = res.scale_target_bpc_after -
+                              res.scale_target_bpc_before;
+        worst_bn2 = max_d(worst_bn2, res.scale_max_bn2_after);
+
+        /* 3) Newly grown capacity is relaxed (zero output); a learned
+           low-Fisher probe then drives calibrated SHRINK_FFN. */
+        zero_added_neurons(&m, ff0, m.cfg.d_ff);
+        memset(&res, 0, sizeof(res));
+        rc = wubu_continual_scale(&m, &cfg, &inter, low, sizeof(low),
+                                  &sess, &res);
+        cs->low_rank = sess.scale_live_telemetry.effective_rank_fraction;
+        cs->low_ent = sess.scale_live_telemetry.entropy;
+        cs->low_bn2 = sess.scale_live_telemetry.max_bn2;
+        cs->low_fisher = sess.scale_live_telemetry.fisher_rao_trace;
+        cs->low_bpc = sess.scale_live_telemetry.bpc;
+        cs->params_shrink = m.n_params;
+        cs->shrink_committed = res.scale_committed && res.scale_shrink;
+        snprintf(cs->shrink_reason, sizeof(cs->shrink_reason), "%s",
+                 res.scale_reason);
+        cs->shrink_canary_reg = res.scale_canary_bpc_after -
+                                res.scale_canary_bpc_before;
+        cs->shrink_target_reg = res.scale_target_bpc_after -
+                                res.scale_target_bpc_before;
+        worst_bn2 = max_d(worst_bn2, res.scale_max_bn2_after);
+        worst_canary = max_d(worst_canary, cs->grow_canary_reg);
+        worst_canary = max_d(worst_canary, cs->shrink_canary_reg);
+        worst_target = max_d(worst_target, cs->grow_target_reg);
+        worst_target = max_d(worst_target, cs->shrink_target_reg);
+        cs->max_bn2 = worst_bn2;
+
+        cs->ok = cs->baseline_hold && cs->grow_committed &&
+                 cs->shrink_committed && cs->params_grow > cs->params_before &&
+                 cs->params_shrink == cs->params_before &&
+                 cs->grow_canary_reg <= 0.0 && cs->grow_target_reg <= 0.0 &&
+                 cs->shrink_canary_reg <= 0.0 && cs->shrink_target_reg <= 0.0 &&
+                 worst_bn2 < 0.80;
+
+        printf("  seed=%llu base(rank=%.6f ent=%.6f bn2=%.6f fisher=%.4e bpc=%.6f)\n",
+               (unsigned long long)seed, cs->base_rank, cs->base_ent,
+               cs->base_bn2, cs->base_fisher, cs->base_bpc);
+        printf("    pressure(rank=%.6f ent=%.6f bn2=%.6f fisher=%.4e bpc=%.6f) -> %s %zu->%zu [%s]\n",
+               cs->pressure_rank, cs->pressure_ent, cs->pressure_bn2,
+               cs->pressure_fisher, cs->pressure_bpc,
+               cs->grow_committed ? "GROW" : "HOLD", cs->params_before,
+               cs->params_grow, cs->grow_reason);
+        printf("    low(rank=%.6f ent=%.6f bn2=%.6f fisher=%.4e bpc=%.6f) -> %s %zu->%zu [%s]\n",
+               cs->low_rank, cs->low_ent, cs->low_bn2, cs->low_fisher,
+               cs->low_bpc, cs->shrink_committed ? "SHRINK" : "HOLD",
+               cs->params_grow, cs->params_shrink, cs->shrink_reason);
+
+        CHECK(cs->baseline_hold,
+              "seed %llu calibrated neutral -> HOLD (baseline captured)",
+              (unsigned long long)seed);
+        CHECK(cs->grow_committed,
+              "seed %llu pressure probe -> calibrated GROW committed (%zu -> %zu)",
+              (unsigned long long)seed, cs->params_before, cs->params_grow);
+        CHECK(cs->shrink_committed,
+              "seed %llu low-pressure probe -> calibrated SHRINK committed (%zu -> %zu)",
+              (unsigned long long)seed, cs->params_grow, cs->params_shrink);
+        CHECK(cs->grow_canary_reg <= 0.0 && cs->grow_target_reg <= 0.0 &&
+              cs->shrink_canary_reg <= 0.0 && cs->shrink_target_reg <= 0.0,
+              "seed %llu calibrated scale honoured canary/target guards",
+              (unsigned long long)seed);
+        CHECK(worst_bn2 < 0.80,
+              "seed %llu calibrated scale stayed inside ball (max_bn2=%.6f)",
+              (unsigned long long)seed, worst_bn2);
+        all_ok &= cs->ok;
+        wubu_free(&m);
+    }
+    if (out_max_bn2) *out_max_bn2 = worst_bn2;
+    if (out_canary_reg) *out_canary_reg = worst_canary;
+    if (out_target_reg) *out_target_reg = worst_target;
+    return all_ok;
+}
+
+static int fixture_calibrated_lace(void)
+{
+    printf("\n=== Test 6: calibrated LACE sustained loss-deviation trigger ===\n");
+    uint8_t pressure[256];
+    build_pressure_probe(pressure, sizeof(pressure));
+
+    WuBuModel m;
+    init_tiny(&m, 42u);
     const size_t params0 = m.n_params;
-    const uint32_t ff0 = m.cfg.d_ff;
+
+    WuBuContinualCfg cfg;
+    wubu_continual_train_default_cfg(&cfg);
+    cfg.scale_cfg.calibrate = true;
+    /* Isolate the sustained-loss (LACE) trigger from the rank/Fisher/entropy
+       margins by configuring those margins out of reach. */
+    cfg.scale_cfg.rank_high_margin = 10.0;
+    cfg.scale_cfg.rank_low_margin = 10.0;
+    cfg.scale_cfg.entropy_high_margin = 100.0;
+    cfg.scale_cfg.entropy_low_margin = 100.0;
+    cfg.scale_cfg.fisher_high_factor = 1e9;
+    cfg.scale_cfg.fisher_low_factor = 1e-9;
+    cfg.scale_cfg.bn2_margin = 10.0;
+    cfg.scale_cfg.bpc_deviation = 0.25;
+    cfg.scale_cfg.bpc_sustain_count = 2u;
 
     WuBuContinualInteraction inter;
     clean_interaction(&inter);
     WuBuContinualSession sess;
     wubu_continual_session_init(&sess);
     WuBuContinualResult res;
+    memset(&res, 0, sizeof(res));
 
-    WuBuContinualCfg gcfg;
-    force_grow_config(&gcfg);
-    gcfg.scale_cfg.max_params = params0 + 2000000u;
-    gcfg.scale_cfg.min_params = params0 / 2u;
-
-    int rc = wubu_continual_interact(&m, &gcfg, &inter,
+    int rc = wubu_continual_interact(&m, &cfg, &inter,
                                      (const uint8_t *)k_canary_text,
                                      strlen(k_canary_text), &sess, &res);
-    int grow_fired = res.scale_committed && res.scale_grow && m.n_params > params0;
-    double max_bn2_seen = res.scale_max_bn2_after;
-    double canary_reg = res.scale_canary_bpc_after - res.scale_canary_bpc_before;
-    double target_reg = res.scale_target_bpc_after - res.scale_target_bpc_before;
-    CHECK(rc == WUBU_CONTINUAL_TRAIN_OK && res.committed,
-          "grow interaction committed (%s)", res.reason);
-    CHECK(grow_fired, "GROW fired: params %zu -> %zu, d_ff %u -> %u, max_bn2=%.6f",
-          params0, m.n_params, ff0, m.cfg.d_ff, res.max_bn2_after);
-    CHECK(res.max_bn2_after < 0.80, "grow interior closure max_bn2=%.6f < 0.80",
-          res.max_bn2_after);
-    CHECK(res.scale_canary_bpc_after <= res.scale_canary_bpc_before,
-          "grow canary did not regress (%.6f -> %.6f)",
-          res.scale_canary_bpc_before, res.scale_canary_bpc_after);
+    int base_ok = rc == WUBU_CONTINUAL_TRAIN_OK && res.committed &&
+                  sess.scale_baseline.valid && !res.scale_attempted;
 
-    const uint32_t ff_grown = m.cfg.d_ff;
-    const size_t params_grown = m.n_params;
-    /* Low-pressure relaxation: the newly added capacity has relaxed to zero. */
-    zero_added_neurons(&m, ff0, ff_grown);
-    WuBuContinualCfg scfg;
-    force_shrink_config(&scfg, ff0);
-    scfg.scale_cfg.min_params = params0 / 2u;
-    scfg.scale_cfg.max_params = params_grown + 2000000u;
-
+    /* First pressure observation: below the 2-observation sustain bar. */
     memset(&res, 0, sizeof(res));
-    rc = wubu_continual_scale(&m, &scfg, &inter,
-                              (const uint8_t *)k_canary_text,
-                              strlen(k_canary_text), &sess, &res);
-    int shrink_fired = res.scale_committed && res.scale_shrink && m.n_params < params_grown;
-    if (res.scale_max_bn2_after > max_bn2_seen) max_bn2_seen = res.scale_max_bn2_after;
-    double c2 = res.scale_canary_bpc_after - res.scale_canary_bpc_before;
-    double t2 = res.scale_target_bpc_after - res.scale_target_bpc_before;
-    if (c2 > canary_reg) canary_reg = c2;
-    if (t2 > target_reg) target_reg = t2;
-    CHECK(rc == WUBU_CONTINUAL_TRAIN_OK && res.scale_attempted,
-          "shrink decision attempted (%s)", res.scale_reason);
-    CHECK(shrink_fired,
-          "SHRINK fired: params %zu -> %zu, d_ff %u -> %u, max_bn2=%.6f",
-          params_grown, m.n_params, ff_grown, m.cfg.d_ff, res.max_bn2_after);
-    printf("    scale_reason: %s\n", res.scale_reason);
-    CHECK(res.max_bn2_after < 0.80, "shrink interior closure max_bn2=%.6f < 0.80",
-          res.max_bn2_after);
-    CHECK(res.scale_canary_bpc_after <= res.scale_canary_bpc_before,
-          "shrink canary did not regress (%.6f -> %.6f)",
-          res.scale_canary_bpc_before, res.scale_canary_bpc_after);
+    rc = wubu_continual_scale(&m, &cfg, &inter, pressure, sizeof(pressure),
+                              &sess, &res);
+    uint32_t sustain_first = sess.scale_baseline.bpc_sustain;
+    int first_hold = rc == WUBU_CONTINUAL_TRAIN_OK && !res.scale_attempted &&
+                     sustain_first == 1u;
 
-    if (out_max_bn2) *out_max_bn2 = max_bn2_seen;
-    if (out_canary_reg) *out_canary_reg = canary_reg;
-    if (out_target_reg) *out_target_reg = target_reg;
+    /* Second consecutive observation: sustained deviation -> GROW_FFN. */
+    memset(&res, 0, sizeof(res));
+    rc = wubu_continual_scale(&m, &cfg, &inter, pressure, sizeof(pressure),
+                              &sess, &res);
+    int second_grow = rc == WUBU_CONTINUAL_TRAIN_OK && res.scale_attempted &&
+                      res.scale_grow && res.scale_committed &&
+                      m.n_params > params0;
+
+    CHECK(base_ok, "LACE baseline captured and neutral HOLD");
+    CHECK(first_hold,
+          "LACE first loss deviation HOLDs (sustain=%u < %u)",
+          sustain_first, cfg.scale_cfg.bpc_sustain_count);
+    CHECK(second_grow,
+          "LACE second consecutive deviation triggers GROW_FFN (%s)",
+          res.scale_reason);
+
     wubu_free(&m);
-    return grow_fired && shrink_fired && max_bn2_seen < 0.80 &&
-           canary_reg <= 0.0 && target_reg <= 0.0;
+    return base_ok && first_hold && second_grow;
+}
+
+static int fixture_invalid_calibration(void)
+{
+    printf("\n=== Test 7: invalid calibration margins fail closed ===\n");
+    WuBuModel m;
+    init_tiny(&m, 42u);
+    WuBuScaleConfig base;
+    wubu_scale_config_default(&base);
+    base.mode = WUBU_SCALE_MODE_AUTO;
+    base.calibrate = true;
+    WuBuScaleBaseline b;
+    int rejected = 0, total = 0;
+    for (int k = 0; k < 12; k++) {
+        WuBuScaleConfig bad = base;
+        switch (k) {
+            case 0: bad.rank_high_margin = -0.01; break;
+            case 1: bad.rank_low_margin = 0.0; break;
+            case 2: bad.entropy_high_margin = -1.0; break;
+            case 3: bad.entropy_low_margin = 0.0; break;
+            case 4: bad.fisher_high_factor = 1.0; break;
+            case 5: bad.fisher_low_factor = 1.0; break;
+            case 6: bad.bn2_margin = 0.0; break;
+            case 7: bad.bpc_deviation = 0.0; break;
+            case 8: bad.bpc_sustain_count = 0u; break;
+            case 9: bad.baseline_refresh_every = 0u; break;
+            case 10: bad.baseline_probe_bytes = 0u; break;
+            case 11: bad.baseline_grad_bytes = 1u; break;
+        }
+        total++;
+        int v = wubu_scale_config_validate(&bad);
+        int c = wubu_scale_calibrate(&m, (const uint8_t *)k_canary_text,
+                                     strlen(k_canary_text), &bad, NULL, &b);
+        if (v != 0 && c != 0) rejected++;
+    }
+    WuBuContinualCfg ccfg;
+    wubu_continual_train_default_cfg(&ccfg);
+    ccfg.scale_cfg.calibrate = true;
+    ccfg.scale_cfg.rank_high_margin = -0.01;
+    int cfg_rejected =
+        wubu_continual_train_validate_cfg(&ccfg) != WUBU_CONTINUAL_TRAIN_OK;
+
+    WuBuPhysicsTelemetry tel;
+    WuBuPhysicsTracker tr;
+    wubu_physics_tracker_init(&tr);
+    wubu_physics_telemetry(&m, (const uint8_t *)k_canary_text,
+                           strlen(k_canary_text), 256u, 64u, &tr, &tel);
+    WuBuScaleConfig bad = base;
+    bad.rank_high_margin = -0.01;
+    WuBuScaleDecision d = wubu_scale_decide_calibrated(&m, &bad, &tel, &b);
+
+    CHECK(rejected == total,
+          "invalid calibration values rejected (%d/%d)", rejected, total);
+    CHECK(cfg_rejected, "continual cfg rejects invalid calibration margins");
+    CHECK(d.kind == WUBU_SCALE_HOLD,
+          "invalid calibration fails closed to HOLD (%s)", d.reason);
+
+    wubu_free(&m);
+    return rejected == total && cfg_rejected && d.kind == WUBU_SCALE_HOLD;
 }
 
 static void emit_gate_json(int poison_accept, int rollback_exact,
                            int seed_count, int seed_wins, const SeedWin *seeds,
                            int scale_grow, int scale_shrink,
                            double scale_max_bn2, double scale_canary_reg,
-                           double scale_target_reg)
+                           double scale_target_reg,
+                           const CalRegression *reg,
+                           const CalSeed *cal_seeds, int cal_seed_count,
+                           int cal_seed_pass, int invalid_ok, int lace_ok)
 {
+    int neutral_hold = (reg->calibrated_hold && reg->full_calibrated_hold) ? 1 : 0;
+    int default_grow_loop = (reg->classic_grow_loop &&
+                             reg->full_default_grow_loop) ? 1 : 0;
     printf("CONTINUAL_TRAIN_GATE_JSON {\"schema\":\"wubu.continual_train.gate\","
            "\"fixtures\":{\"poison_accept\":%d,\"rollback_exact\":%d,"
            "\"clean_win_seed_count\":%d,\"clean_win_pass_count\":%d,"
            "\"scale_grow_fired\":%d,\"scale_shrink_fired\":%d,"
            "\"scale_max_bn2\":%.9f,\"scale_canary_regression\":%.9f,"
-           "\"scale_target_regression\":%.9f,\"finite\":%d},\"seeds\":[",
+           "\"scale_target_regression\":%.9f,"
+           "\"calibrated_neutral_hold\":%d,"
+           "\"calibrated_default_grow_loop\":%d,"
+           "\"calibrated_disabled_exact\":%d,"
+           "\"calibrated_invalid_margin_rejected\":%d,"
+           "\"calibrated_lace_grow_triggered\":%d,"
+           "\"calibrated_seed_count\":%d,"
+           "\"calibrated_seed_pass_count\":%d,"
+           "\"calibrated_scale_max_bn2\":%.9f,"
+           "\"calibrated_scale_canary_regression\":%.9f,"
+           "\"calibrated_scale_target_regression\":%.9f,"
+           "\"finite\":%d},\"seeds\":[",
            poison_accept, rollback_exact, seed_count, seed_wins,
            scale_grow, scale_shrink, scale_max_bn2, scale_canary_reg,
-           scale_target_reg, (g_fail == 0) ? 1 : 0);
+           scale_target_reg, neutral_hold, default_grow_loop,
+           reg->disabled_exact, invalid_ok, lace_ok,
+           cal_seed_count, cal_seed_pass, scale_max_bn2,
+           scale_canary_reg, scale_target_reg,
+           (g_fail == 0) ? 1 : 0);
     for (int i = 0; i < seed_count; i++) {
         printf("%s{\"seed\":%llu,\"committed\":%d,\"win\":%d,"
                "\"target_before\":%.9f,\"target_after\":%.9f,"
@@ -496,6 +830,30 @@ static void emit_gate_json(int poison_accept, int rollback_exact,
                seeds[i].win, seeds[i].target_before, seeds[i].target_after,
                seeds[i].canary_before, seeds[i].canary_after,
                seeds[i].kl, seeds[i].max_bn2);
+    }
+    printf("],\"calibrated_seeds\":[");
+    for (int i = 0; i < cal_seed_count; i++) {
+        const CalSeed *cs = &cal_seeds[i];
+        printf("%s{\"seed\":%llu,\"ok\":%d,\"baseline_rank\":%.9f,"
+               "\"pressure_rank\":%.9f,\"low_rank\":%.9f,"
+               "\"baseline_entropy\":%.9f,\"pressure_entropy\":%.9f,"
+               "\"low_entropy\":%.9f,\"baseline_bn2\":%.9f,"
+               "\"pressure_bn2\":%.9f,\"low_bn2\":%.9f,"
+               "\"baseline_fisher\":%.9e,\"pressure_fisher\":%.9e,"
+               "\"low_fisher\":%.9e,\"baseline_bpc\":%.9f,"
+               "\"pressure_bpc\":%.9f,\"low_bpc\":%.9f,"
+               "\"params_before\":%zu,\"params_grow\":%zu,"
+               "\"params_shrink\":%zu,\"grow_committed\":%d,"
+               "\"shrink_committed\":%d,\"max_bn2\":%.9f}",
+               i ? "," : "",
+               (unsigned long long)cs->seed, cs->ok,
+               cs->base_rank, cs->pressure_rank, cs->low_rank,
+               cs->base_ent, cs->pressure_ent, cs->low_ent,
+               cs->base_bn2, cs->pressure_bn2, cs->low_bn2,
+               cs->base_fisher, cs->pressure_fisher, cs->low_fisher,
+               cs->base_bpc, cs->pressure_bpc, cs->low_bpc,
+               cs->params_before, cs->params_grow, cs->params_shrink,
+               cs->grow_committed, cs->shrink_committed, cs->max_bn2);
     }
     printf("]}\n");
 }
@@ -525,18 +883,36 @@ int main(int argc, char **argv)
     }
     (void)multi_ok;
 
-    /* Scale fixture reports the two committed events and their ball/regression
-     * observations through dedicated fields gathered below. */
-    double scale_max_bn2 = 0.0;
-    double scale_canary_reg = 0.0;
-    double scale_target_reg = 0.0;
-    int scale_ok = fixture_scaling(&scale_max_bn2, &scale_canary_reg,
-                                   &scale_target_reg);
+    CalRegression reg;
+    memset(&reg, 0, sizeof(reg));
+    int reg_ok = fixture_calibrated_regression(&reg);
+    (void)reg_ok;
+    int invalid_ok = fixture_invalid_calibration();
+    int lace_ok = fixture_calibrated_lace();
+
+    CalSeed cal_seeds[3];
+    double cal_max_bn2 = 0.0;
+    double cal_canary_reg = 0.0;
+    double cal_target_reg = 0.0;
+    int cal_seed_count = 3;
+    int cal_all_ok = fixture_calibrated_grow_shrink(
+        cal_seeds, cal_seed_count, &cal_max_bn2, &cal_canary_reg,
+        &cal_target_reg);
+    (void)cal_all_ok;
+    int cal_seed_pass = 0;
+    int cal_grow_all = 1, cal_shrink_all = 1;
+    for (int i = 0; i < cal_seed_count; i++) {
+        if (cal_seeds[i].ok) cal_seed_pass++;
+        if (!cal_seeds[i].grow_committed) cal_grow_all = 0;
+        if (!cal_seeds[i].shrink_committed) cal_shrink_all = 0;
+    }
 
     if (gate) {
         emit_gate_json(poison_accept, rollback_exact, seed_count, seed_wins,
-                       seeds, scale_ok ? 1 : 0, scale_ok ? 1 : 0,
-                       scale_max_bn2, scale_canary_reg, scale_target_reg);
+                       seeds, cal_grow_all ? 1 : 0, cal_shrink_all ? 1 : 0,
+                       cal_max_bn2, cal_canary_reg, cal_target_reg,
+                       &reg, cal_seeds, cal_seed_count, cal_seed_pass,
+                       invalid_ok ? 1 : 0, lace_ok ? 1 : 0);
     }
 
     printf("\n[CONTINUAL_TRAIN] pass=%d fail=%d\n", g_pass, g_fail);
