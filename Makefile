@@ -160,6 +160,7 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_os_create_mode.c \
         src/wubu_os_truncate.c \
         src/wubu_os_chmod.c \
+        src/wubu_os_umask.c \
         src/wubu_os_resume.c \
         src/wubu_os_train_wiring.c \
         src/wubu_os_fetched.c \
@@ -215,7 +216,7 @@ TEST_SUITES := aether_sync anti_larp ball_moe ball_ssm ball_ttc bitball byte_pat
                wubu_os_effect_outbox wubu_os_cap_delegate wubu_os_fetched wubu_os_taint_log \
                wubu_os_versioned_memory wubu_os_note_prov wubu_os_restricted_view wubu_os_fd_table wubu_os_mediate \
                wubu_os_schedule_restore wubu_os_trusted_clock wubu_os_task_stop wubu_os_error_channel \
-               wubu_os_perm_monitor wubu_os_skill_admit wubu_os_egress wubu_os_token_quota wubu_os_config_integrity wubu_os_sender_auth wubu_os_effect_txn wubu_os_principal wubu_os_driver_desc wubu_os_schema_contract wubu_os_audit_log wubu_os_secret_isolation wubu_os_approval_bind wubu_os_resource_quota wubu_os_path_revalidate wubu_os_namespace wubu_os_env_sanitize wubu_os_resolved_egress wubu_os_fd_inherit wubu_os_temp_create wubu_os_create_mode wubu_os_hardlink wubu_os_core_dump wubu_os_symlink wubu_os_rename wubu_os_unlink wubu_os_mkdir wubu_os_truncate wubu_os_chmod wubu_os_rmdir wubu_os_cwd rl_curriculum wizard_self_teacher wizard_trace_ingest frontier_gauntlet
+               wubu_os_perm_monitor wubu_os_skill_admit wubu_os_egress wubu_os_token_quota wubu_os_config_integrity wubu_os_sender_auth wubu_os_effect_txn wubu_os_principal wubu_os_driver_desc wubu_os_schema_contract wubu_os_audit_log wubu_os_secret_isolation wubu_os_approval_bind wubu_os_resource_quota wubu_os_path_revalidate wubu_os_namespace wubu_os_env_sanitize wubu_os_resolved_egress wubu_os_fd_inherit wubu_os_temp_create wubu_os_create_mode wubu_os_hardlink wubu_os_core_dump wubu_os_symlink wubu_os_rename wubu_os_unlink wubu_os_mkdir wubu_os_truncate wubu_os_chmod wubu_os_rmdir wubu_os_cwd rl_curriculum wizard_self_teacher wizard_trace_ingest frontier_gauntlet wubu_os_umask
 TEST_BINS        := $(addprefix test_,$(TEST_SUITES))
 TEST_SAN_BINS    := $(addsuffix _san,$(TEST_BINS))
 TEST_UBSAN_BINS  := $(addsuffix _ubsan,$(TEST_BINS))
@@ -261,7 +262,7 @@ SERIAL_BATCH   := $(filter $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(T
         eval-wubuos-taint-log eval-wubuos-versioned-memory eval-wubuos-note-prov eval-wubuos-restricted-view \
         eval-wubuos-fd-table eval-wubuos-mediate eval-wubuos-schedule-restore eval-wubuos-trusted-clock \
         eval-wubuos-task-stop eval-wubuos-error-channel eval-wubuos-perm-monitor eval-wubuos-skill-admit \
-        eval-wubuos-egress eval-wubuos-token-quota eval-wubuos-config-integrity eval-wubuos-sender-auth eval-effect-txn eval-wubuos-principal eval-wubuos-driver-desc eval-wubuos-schema-contract eval-wubuos-audit-log eval-wubuos-secret-isolation eval-wubuos-approval-bind eval-wubuos-resource-quota eval-wubuos-path-revalidate eval-wubuos-namespace eval-wubuos-env-sanitize eval-wubuos-resolved-egress eval-wubuos-fd-inherit eval-wubuos-temp-create eval-wubuos-hardlink eval-wubuos-core-dump eval-wubuos-rename eval-wubuos-unlink eval-wubuos-mkdir eval-wubuos-truncate eval-wubuos-chmod eval-wubuos-rmdir eval-wubuos-cwd wubu_gpu eval-rl-curriculum eval-dory-ripper
+        eval-wubuos-egress eval-wubuos-token-quota eval-wubuos-config-integrity eval-wubuos-sender-auth eval-effect-txn eval-wubuos-principal eval-wubuos-driver-desc eval-wubuos-schema-contract eval-wubuos-audit-log eval-wubuos-secret-isolation eval-wubuos-approval-bind eval-wubuos-resource-quota eval-wubuos-path-revalidate eval-wubuos-namespace eval-wubuos-env-sanitize eval-wubuos-resolved-egress eval-wubuos-fd-inherit eval-wubuos-temp-create eval-wubuos-hardlink eval-wubuos-core-dump eval-wubuos-rename eval-wubuos-unlink eval-wubuos-mkdir eval-wubuos-truncate eval-wubuos-chmod eval-wubuos-rmdir eval-wubuos-cwd wubu_gpu eval-rl-curriculum eval-dory-ripper eval-wubuos-umask
 all: wubu_pretrain wubu wubuos wubu_wizard_train wubu_os_view $(CORE_TEST_BINS)
 	@set -e; for f in wubu_pretrain wubu wubuos wubu_wizard_train wubu_os_view $(CORE_TEST_BINS); do \
 	  test -s "$$f" || { echo "ERROR: missing or empty artifact $$f" >&2; exit 1; }; \
@@ -749,6 +750,18 @@ eval-wubuos-truncate: test_wubu_os_truncate
 eval-wubuos-chmod: test_wubu_os_chmod
 	python3 scripts/wubu_os_chmod_gate.py --binary ./test_wubu_os_chmod \
 	  --json-out $(WUBU_GATE_DIR)/wubuos_chmod_gate.json
+# Creation-mode ceiling with task umask applied (wubuos umask policy).
+WUBU_OS_UMASK_MIN_CONTRACT_CASES ?= 40
+WUBU_OS_UMASK_MIN_VIOLATION_ATTEMPTS ?= 8
+WUBU_OS_UMASK_MIN_SPECIAL_ATTEMPTS ?= 3
+WUBU_OS_UMASK_MIN_RANGE_ATTEMPTS ?= 4
+eval-wubuos-umask: test_wubu_os_umask
+	python3 scripts/wubu_os_umask_gate.py --binary ./test_wubu_os_umask \
+	  --min-contract-cases $(WUBU_OS_UMASK_MIN_CONTRACT_CASES) \
+	  --min-violation-attempts $(WUBU_OS_UMASK_MIN_VIOLATION_ATTEMPTS) \
+	  --min-special-attempts $(WUBU_OS_UMASK_MIN_SPECIAL_ATTEMPTS) \
+	  --min-range-attempts $(WUBU_OS_UMASK_MIN_RANGE_ATTEMPTS) \
+	  --json-out $(WUBU_GATE_DIR)/wubuos_umask_gate.json
 
 # Gate shell-session: persistent sandboxed shell manager (catalog P0 WUBU-0801..0803).
 WUBU_OS_SHELL_MIN_CONTRACT_CASES ?= 13
