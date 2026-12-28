@@ -830,6 +830,23 @@ static double wizd_ce_bits(const double *logits, uint32_t vocab, uint8_t target)
     return ce / WIZD_LN2;
 }
 
+/* Natural-log negative log-likelihood of one target byte under a logit row.
+ * Used by the self-teacher diagnostic to compare the privileged teacher's
+ * oracle prediction with the student's own. */
+static double wizd_row_nll_nats(const float *row, uint32_t vocab, uint8_t target)
+{
+    if (!row || vocab == 0u || target >= vocab) return NAN;
+    double mx = -HUGE_VAL;
+    for (uint32_t v = 0u; v < vocab; v++) {
+        if (!isfinite((double)row[v])) return NAN;
+        if ((double)row[v] > mx) mx = (double)row[v];
+    }
+    double sum = 0.0;
+    for (uint32_t v = 0u; v < vocab; v++) sum += exp((double)row[v] - mx);
+    double nll = mx + log(sum) - (double)row[target];
+    return isfinite(nll) ? nll : NAN;
+}
+
 static uint32_t wizd_argmax(const double *x, uint32_t n)
 {
     if (!x || n == 0u) return 0u;
@@ -2313,6 +2330,9 @@ int wubu_wizard_self_teacher_run(const WuBuWizardSelfTeacherConfig *cfg,
     double w_sum = 0.0;
     double adv_min = 0.0, adv_max = 0.0, w_min = 0.0, w_max = 0.0;
     size_t adv_count = 0u, w_count = 0u;
+    double student_oracle_nll_sum = 0.0;
+    double teacher_oracle_nll_sum = 0.0;
+    size_t oracle_nll_count = 0u;
     bool views_checked = false;
 
     for (size_t s = 0u; s < cfg->distill_steps && rc == 0; s++) {
@@ -2442,9 +2462,11 @@ int wubu_wizard_self_teacher_run(const WuBuWizardSelfTeacherConfig *cfg,
             }
             memcpy(student_seq, student_view, prompt_len);
             memcpy(student_seq + prompt_len, traj, tlen);
-            /* Guard: the exact bytes handed to the student forward pass must
-             * never contain the privileged marker. */
-            for (size_t i = 0u; i < L; i++) {
+            /* Guard: the prompt bytes handed to the student forward pass must
+             * never contain the privileged marker.  The trajectory suffix is
+             * the student's own sample and may legitimately equal the marker
+             * byte, so only the prompt prefix is scanned here. */
+            for (size_t i = 0u; i < prompt_len; i++) {
                 if (student_seq[i] == cfg->privileged_marker) {
                     report->feedback_leak_count++;
                     rc = -1;
@@ -2476,6 +2498,23 @@ int wubu_wizard_self_teacher_run(const WuBuWizardSelfTeacherConfig *cfg,
                     size_t tj = 1u + feedback_len + j;
                     memcpy(row, teacher_all + tj * (size_t)V,
                            (size_t)V * sizeof(float));
+                }
+            }
+            /* Diagnostic: compare the privileged teacher's oracle-byte
+             * negative log-likelihood with the student's own at the distilled
+             * positions.  A teacher that is not better than the student turns
+             * the KL target into an adverse direction. */
+            for (size_t j = prompt_len - 1u; j + 1u < L; j++) {
+                uint8_t oracle_byte = oracle[j + 1u - prompt_len];
+                size_t tj = 1u + feedback_len + j;
+                double sn = wizd_row_nll_nats(student_all + j * (size_t)V, V,
+                                              oracle_byte);
+                double tn = wizd_row_nll_nats(teacher_all + tj * (size_t)V, V,
+                                              oracle_byte);
+                if (isfinite(sn) && isfinite(tn)) {
+                    student_oracle_nll_sum += sn;
+                    teacher_oracle_nll_sum += tn;
+                    oracle_nll_count++;
                 }
             }
             double bn2 = 0.0;
@@ -2524,6 +2563,11 @@ int wubu_wizard_self_teacher_run(const WuBuWizardSelfTeacherConfig *cfg,
     report->outcome_weight_mean = w_count ? w_sum / (double)w_count : 0.0;
     report->outcome_weight_min = w_count ? w_min : 0.0;
     report->outcome_weight_max = w_count ? w_max : 0.0;
+    report->student_oracle_nll = oracle_nll_count
+        ? student_oracle_nll_sum / (double)oracle_nll_count : 0.0;
+    report->teacher_oracle_nll = oracle_nll_count
+        ? teacher_oracle_nll_sum / (double)oracle_nll_count : 0.0;
+    report->oracle_nll_positions = oracle_nll_count;
     report->max_bn2 = worst_bn2;
     report->feedback_isolated = (views_checked && report->feedback_leak_count == 0u);
 
@@ -2552,6 +2596,8 @@ int wubu_wizard_self_teacher_run(const WuBuWizardSelfTeacherConfig *cfg,
               isfinite(report->outcome_weight_mean) &&
               isfinite(report->outcome_weight_min) &&
               isfinite(report->outcome_weight_max) &&
+              isfinite(report->student_oracle_nll) &&
+              isfinite(report->teacher_oracle_nll) &&
               report->nan_inf_count == 0u &&
               report->feedback_leak_count == 0u &&
               report->feedback_isolated &&
@@ -2747,6 +2793,9 @@ int wubu_wizard_self_teacher_write_report(
     wizd_json_num(f, "outcome_weight_mean", report->outcome_weight_mean); fprintf(f, ",\n");
     wizd_json_num(f, "outcome_weight_min", report->outcome_weight_min); fprintf(f, ",\n");
     wizd_json_num(f, "outcome_weight_max", report->outcome_weight_max); fprintf(f, ",\n");
+    wizd_json_num(f, "student_oracle_nll", report->student_oracle_nll); fprintf(f, ",\n");
+    wizd_json_num(f, "teacher_oracle_nll", report->teacher_oracle_nll); fprintf(f, ",\n");
+    fprintf(f, "    \"oracle_nll_positions\": %zu,\n", report->oracle_nll_positions);
     fprintf(f, "    \"steps_run\": %zu,\n", report->steps_run);
     fprintf(f, "    \"trajectories_total\": %zu,\n", report->trajectories_total);
     fprintf(f, "    \"trajectories_accepted\": %zu,\n", report->trajectories_accepted);

@@ -225,6 +225,12 @@ static void test_full_run(const char *tmpdir)
           "BPC metrics finite");
     CHECK(isfinite(rep.mean_kl) && isfinite(rep.max_bn2),
           "KL / ball metrics finite");
+    CHECK(isfinite(rep.student_oracle_nll) && isfinite(rep.teacher_oracle_nll) &&
+          rep.oracle_nll_positions > 0u,
+          "teacher/student oracle NLL diagnostics recorded "
+          "(student=%.4f teacher=%.4f positions=%zu)",
+          rep.student_oracle_nll, rep.teacher_oracle_nll,
+          rep.oracle_nll_positions);
     CHECK(rep.feedback_leak_count == 0u, "zero feedback leaks (%llu)",
           (unsigned long long)rep.feedback_leak_count);
     CHECK(rep.feedback_isolated, "feedback_isolated flag set");
