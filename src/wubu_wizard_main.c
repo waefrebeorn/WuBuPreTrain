@@ -711,9 +711,325 @@ static int distill_main(int argc, char **argv)
     return 0;
 }
 
+static void self_teacher_print_usage(FILE *out)
+{
+    fprintf(out,
+        "Usage: wubu_wizard_train --self-teacher [options]\n"
+        "  --warmup-steps N           plain CE warmup before the self-teacher loop\n"
+        "  --warmup-lr F              LR for the CE warmup (0 => lr)\n"
+        "  --lr-warmup-steps N        LR warmup over the self-teacher steps\n"
+        "  --steps N                  privileged self-teacher steps\n"
+        "  --batch N                  rollouts per step\n"
+        "  --max-trajectory-tokens N  cap; reaching it without terminator rejects\n"
+        "  --min-outcome-tokens N     answer bytes required before the terminator\n"
+        "  --feedback-tokens N        privileged feedback span (teacher only)\n"
+        "  --outcome-terminator C     byte that closes a complete answer\n"
+        "  --privileged-marker C      teacher-view prefix marker\n"
+        "  --sample-temperature F --temperature F\n"
+        "  --outcome-weight-base F --outcome-weight-scale F\n"
+        "  --outcome-weight-min F --outcome-weight-max F --advantage-eps F\n"
+        "  --layers N --d-model N --heads N --d-ff N --vocab N --ctx N\n"
+        "  --corpus-bytes N --eval-tokens N --eval-stride N\n"
+        "  --lr F --lr-min F --wd F --grad-clip F\n"
+        "  --curvature F --max-norm-ratio F --eps F\n"
+        "  --min-bpc-gain F --bn2-max F --seed N\n"
+        "  --train PATH --val PATH --save PATH --report PATH --config PATH\n"
+        "  --help\n");
+}
+
+static int parse_byte_value(const char *s, uint8_t *out)
+{
+    if (!s || !out || !s[0]) return -1;
+    if (s[1] == '\0') { *out = (uint8_t)s[0]; return 0; }
+    uint64_t u = 0u;
+    if (parse_u64(s, &u) != 0 || u > 255u) return -1;
+    *out = (uint8_t)u;
+    return 0;
+}
+
+static int self_teacher_set_kv(WuBuWizardSelfTeacherConfig *cfg,
+                               const char *key, const char *val,
+                               char *store, size_t store_cap,
+                               size_t *store_used)
+{
+    uint64_t u = 0u;
+    double d = 0.0;
+    if (strcmp(key, "train") == 0 || strcmp(key, "train_path") == 0 ||
+        strcmp(key, "val") == 0 || strcmp(key, "val_path") == 0 ||
+        strcmp(key, "save") == 0 || strcmp(key, "save_path") == 0) {
+        size_t need = strlen(val) + 1u;
+        if (*store_used + need > store_cap) return -1;
+        char *copy = store + *store_used;
+        memcpy(copy, val, need);
+        *store_used += need;
+        if (strncmp(key, "train", 5) == 0) cfg->train_path = copy;
+        else if (strncmp(key, "val", 3) == 0) cfg->val_path = copy;
+        else cfg->save_path = copy;
+        return 0;
+    }
+    if (strcmp(key, "layers") == 0 || strcmp(key, "n_layers") == 0) {
+        if (parse_u64(val, &u) != 0) return -1;
+        cfg->n_layers = (uint32_t)u; return 0;
+    }
+    if (strcmp(key, "d_model") == 0) {
+        if (parse_u64(val, &u) != 0) return -1;
+        cfg->d_model = (uint32_t)u; return 0;
+    }
+    if (strcmp(key, "heads") == 0 || strcmp(key, "n_heads") == 0) {
+        if (parse_u64(val, &u) != 0) return -1;
+        cfg->n_heads = (uint32_t)u; return 0;
+    }
+    if (strcmp(key, "d_ff") == 0) {
+        if (parse_u64(val, &u) != 0) return -1;
+        cfg->d_ff = (uint32_t)u; return 0;
+    }
+    if (strcmp(key, "vocab") == 0 || strcmp(key, "vocab_size") == 0) {
+        if (parse_u64(val, &u) != 0) return -1;
+        cfg->vocab_size = (uint32_t)u; return 0;
+    }
+    if (strcmp(key, "ctx") == 0 || strcmp(key, "ctx_len") == 0) {
+        if (parse_u64(val, &u) != 0) return -1;
+        cfg->ctx_len = (uint32_t)u; return 0;
+    }
+    if (strcmp(key, "corpus_bytes") == 0) {
+        if (parse_u64(val, &u) != 0) return -1;
+        cfg->corpus_bytes = (size_t)u; return 0;
+    }
+    if (strcmp(key, "eval_tokens") == 0) {
+        if (parse_u64(val, &u) != 0) return -1;
+        cfg->eval_tokens = (size_t)u; return 0;
+    }
+    if (strcmp(key, "eval_stride") == 0) {
+        if (parse_u64(val, &u) != 0) return -1;
+        cfg->eval_stride = (size_t)u; return 0;
+    }
+    if (strcmp(key, "warmup_steps") == 0 || strcmp(key, "ce_warmup_steps") == 0) {
+        if (parse_u64(val, &u) != 0) return -1;
+        cfg->ce_warmup_steps = (size_t)u; return 0;
+    }
+    if (strcmp(key, "lr_warmup_steps") == 0) {
+        if (parse_u64(val, &u) != 0) return -1;
+        cfg->lr_warmup_steps = (size_t)u; return 0;
+    }
+    if (strcmp(key, "steps") == 0 || strcmp(key, "distill_steps") == 0) {
+        if (parse_u64(val, &u) != 0) return -1;
+        cfg->distill_steps = (size_t)u; return 0;
+    }
+    if (strcmp(key, "batch") == 0 || strcmp(key, "batch_size") == 0) {
+        if (parse_u64(val, &u) != 0) return -1;
+        cfg->batch_size = (uint32_t)u; return 0;
+    }
+    if (strcmp(key, "max_trajectory_tokens") == 0) {
+        if (parse_u64(val, &u) != 0) return -1;
+        cfg->max_trajectory_tokens = (uint32_t)u; return 0;
+    }
+    if (strcmp(key, "min_outcome_tokens") == 0) {
+        if (parse_u64(val, &u) != 0) return -1;
+        cfg->min_outcome_tokens = (uint32_t)u; return 0;
+    }
+    if (strcmp(key, "feedback_tokens") == 0) {
+        if (parse_u64(val, &u) != 0) return -1;
+        cfg->feedback_tokens = (uint32_t)u; return 0;
+    }
+    if (strcmp(key, "outcome_terminator") == 0) {
+        return parse_byte_value(val, &cfg->outcome_terminator);
+    }
+    if (strcmp(key, "privileged_marker") == 0) {
+        return parse_byte_value(val, &cfg->privileged_marker);
+    }
+    if (strcmp(key, "sample_temperature") == 0) {
+        if (parse_double(val, &d) != 0) return -1;
+        cfg->sample_temperature = d; return 0;
+    }
+    if (strcmp(key, "temperature") == 0) {
+        if (parse_double(val, &d) != 0) return -1;
+        cfg->temperature = d; return 0;
+    }
+    if (strcmp(key, "lr") == 0 || strcmp(key, "lr_max") == 0) {
+        if (parse_double(val, &d) != 0) return -1;
+        cfg->lr_max = d; return 0;
+    }
+    if (strcmp(key, "warmup_lr") == 0) {
+        if (parse_double(val, &d) != 0) return -1;
+        cfg->warmup_lr = d; return 0;
+    }
+    if (strcmp(key, "lr_min") == 0) {
+        if (parse_double(val, &d) != 0) return -1;
+        cfg->lr_min = d; return 0;
+    }
+    if (strcmp(key, "weight_decay") == 0 || strcmp(key, "wd") == 0) {
+        if (parse_double(val, &d) != 0) return -1;
+        cfg->weight_decay = d; return 0;
+    }
+    if (strcmp(key, "grad_clip") == 0) {
+        if (parse_double(val, &d) != 0) return -1;
+        cfg->grad_clip = d; return 0;
+    }
+    if (strcmp(key, "advantage_eps") == 0) {
+        if (parse_double(val, &d) != 0) return -1;
+        cfg->advantage_eps = d; return 0;
+    }
+    if (strcmp(key, "outcome_weight_base") == 0) {
+        if (parse_double(val, &d) != 0) return -1;
+        cfg->outcome_weight_base = d; return 0;
+    }
+    if (strcmp(key, "outcome_weight_scale") == 0) {
+        if (parse_double(val, &d) != 0) return -1;
+        cfg->outcome_weight_scale = d; return 0;
+    }
+    if (strcmp(key, "outcome_weight_min") == 0) {
+        if (parse_double(val, &d) != 0) return -1;
+        cfg->outcome_weight_min = d; return 0;
+    }
+    if (strcmp(key, "outcome_weight_max") == 0) {
+        if (parse_double(val, &d) != 0) return -1;
+        cfg->outcome_weight_max = d; return 0;
+    }
+    if (strcmp(key, "curvature") == 0) {
+        if (parse_double(val, &d) != 0) return -1;
+        cfg->curvature = d; return 0;
+    }
+    if (strcmp(key, "max_norm_ratio") == 0) {
+        if (parse_double(val, &d) != 0) return -1;
+        cfg->max_norm_ratio = d; return 0;
+    }
+    if (strcmp(key, "eps") == 0) {
+        if (parse_double(val, &d) != 0) return -1;
+        cfg->eps = d; return 0;
+    }
+    if (strcmp(key, "min_bpc_gain") == 0) {
+        if (parse_double(val, &d) != 0) return -1;
+        cfg->min_bpc_gain = d; return 0;
+    }
+    if (strcmp(key, "bn2_max") == 0) {
+        if (parse_double(val, &d) != 0) return -1;
+        cfg->bn2_max = d; return 0;
+    }
+    if (strcmp(key, "seed") == 0) {
+        if (parse_u64(val, &u) != 0) return -1;
+        cfg->seed = u; return 0;
+    }
+    return -1;
+}
+
+static int self_teacher_main(int argc, char **argv)
+{
+    WuBuWizardSelfTeacherConfig cfg;
+    wubu_wizard_self_teacher_default_cfg(&cfg);
+    static char store[65536];
+    size_t store_used = 0u;
+    const char *report_path = NULL;
+    const char *config_path = NULL;
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
+            config_path = argv[i + 1];
+        } else if (strncmp(argv[i], "--config=", 9) == 0) {
+            config_path = argv[i] + 9;
+        }
+    }
+    if (config_path) {
+        FILE *fp = fopen(config_path, "r");
+        if (!fp) {
+            fprintf(stderr, "wubu_wizard_train: cannot open config %s\n",
+                    config_path);
+            return 2;
+        }
+        char line[512];
+        while (fgets(line, sizeof(line), fp)) {
+            char *p = line;
+            while (*p == ' ' || *p == '\t') p++;
+            if (*p == '#' || *p == '\n' || *p == '\0' || *p == '\r') continue;
+            char *eq = strchr(p, '=');
+            if (!eq) continue;
+            *eq = '\0';
+            char *val = eq + 1;
+            while (*val == ' ' || *val == '\t') val++;
+            char *end = val + strlen(val);
+            while (end > val && (end[-1] == '\n' || end[-1] == '\r' ||
+                                 end[-1] == ' ' || end[-1] == '\t')) *--end = '\0';
+            char *kend = p + strlen(p);
+            while (kend > p && (kend[-1] == ' ' || kend[-1] == '\t')) *--kend = '\0';
+            if (self_teacher_set_kv(&cfg, p, val, store, sizeof(store),
+                                    &store_used) != 0) {
+                fprintf(stderr, "wubu_wizard_train: bad config key %s\n", p);
+                fclose(fp);
+                return 2;
+            }
+        }
+        fclose(fp);
+    }
+
+    for (int i = 1; i < argc; i++) {
+        const char *arg = argv[i];
+        if (strcmp(arg, "--help") == 0 || strcmp(arg, "-h") == 0) {
+            self_teacher_print_usage(stdout);
+            return 0;
+        }
+        if (strcmp(arg, "--self-teacher") == 0) continue;
+        if (strcmp(arg, "--config") == 0) { i++; continue; }
+        if (strncmp(arg, "--config=", 9) == 0) continue;
+
+        char keybuf[128];
+        const char *val = NULL;
+        if (strncmp(arg, "--", 2) != 0) {
+            fprintf(stderr, "wubu_wizard_train: unexpected argument: %s\n", arg);
+            return 2;
+        }
+        const char *eq = strchr(arg + 2, '=');
+        if (eq) {
+            size_t klen = (size_t)(eq - (arg + 2));
+            if (klen >= sizeof(keybuf)) klen = sizeof(keybuf) - 1u;
+            memcpy(keybuf, arg + 2, klen);
+            keybuf[klen] = '\0';
+            val = eq + 1;
+        } else {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "wubu_wizard_train: missing value for %s\n", arg);
+                return 2;
+            }
+            size_t klen = strlen(arg + 2);
+            if (klen >= sizeof(keybuf)) klen = sizeof(keybuf) - 1u;
+            memcpy(keybuf, arg + 2, klen);
+            keybuf[klen] = '\0';
+            val = argv[++i];
+        }
+        for (size_t k = 0u; keybuf[k]; k++) {
+            if (keybuf[k] == '-') keybuf[k] = '_';
+        }
+        if (strcmp(keybuf, "report") == 0) { report_path = val; continue; }
+        if (self_teacher_set_kv(&cfg, keybuf, val, store, sizeof(store),
+                                &store_used) != 0) {
+            fprintf(stderr, "wubu_wizard_train: unknown or invalid option --%s\n",
+                    keybuf);
+            return 2;
+        }
+    }
+
+    WuBuWizardSelfTeacherReport report;
+    int rc = wubu_wizard_self_teacher_run(&cfg, &report);
+    if (wubu_wizard_self_teacher_write_report(&cfg, &report, report_path) != 0) {
+        fprintf(stderr, "wubu_wizard_train: failed to write self-teacher report\n");
+        return 1;
+    }
+    if (rc != 0) {
+        fprintf(stderr,
+                "wubu_wizard_train: SELF-TEACHER GATE FAILED status=%d "
+                "baseline_bpc=%.6f student_bpc=%.6f gain=%.6f "
+                "accepted=%zu truncated=%zu reasoning_only=%zu leak=%llu\n",
+                report.status, report.baseline_bpc, report.student_bpc,
+                report.bpc_gain, report.trajectories_accepted,
+                report.truncated_rejected, report.reasoning_only_rejected,
+                (unsigned long long)report.feedback_leak_count);
+        return 1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--self-teacher") == 0) return self_teacher_main(argc, argv);
         if (strcmp(argv[i], "--distill") == 0) return distill_main(argc, argv);
     }
 
