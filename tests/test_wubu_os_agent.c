@@ -803,6 +803,483 @@ static bool run_schema_fixture(void)
 }
 
 /* ------------------------------------------------------------------------- */
+/* Recorder-authored audit chain at the agent turn boundary                  */
+/* ------------------------------------------------------------------------- */
+
+typedef struct {
+    bool     verdicts_ok;
+    bool     recovery_ok;
+    bool     head_stable;
+    bool     tamper_rejected;
+    bool     truncation_rejected;
+    bool     reorder_rejected;
+    bool     count_mismatch_rejected;
+    bool     path_guard_rejected;
+    bool     disabled_ok;
+    uint64_t audit_records;
+    uint8_t  audit_head[WUBU_OS_AGENT_SHA256_BYTES];
+} AuditMetrics;
+
+static void make_audit_dirs(char *ws, size_t ws_cap, char *adir,
+                            size_t adir_cap, const char *tag)
+{
+    char wtag[128];
+    char atag[128];
+    snprintf(wtag, sizeof(wtag), "%s_ws", tag);
+    snprintf(atag, sizeof(atag), "%s_audit", tag);
+    make_workspace(ws, ws_cap, wtag);
+    make_workspace(adir, adir_cap, atag);
+}
+
+static void enable_audit(WuBuOSAgentCfg *cfg, const char *adir)
+{
+    wubu_os_audit_default_config(&cfg->audit);
+    cfg->audit_enabled = true;
+    snprintf(cfg->audit.log_path, sizeof(cfg->audit.log_path),
+             "%s/audit.log", adir);
+    snprintf(cfg->audit.anchor_path, sizeof(cfg->audit.anchor_path),
+             "%s/audit.anchor", adir);
+    snprintf(cfg->audit.recorder_id, sizeof(cfg->audit.recorder_id),
+             "wubuos-recorder");
+    snprintf(cfg->audit.agent_id, sizeof(cfg->audit.agent_id), "wubuos-agent");
+    snprintf(cfg->audit.principal, sizeof(cfg->audit.principal),
+             "wubuos-principal");
+    for (size_t i = 0u; i < sizeof(cfg->audit.authority_key); i++) {
+        cfg->audit.authority_key[i] = (uint8_t)(0x5Au ^ (uint8_t)i);
+    }
+    cfg->audit.has_authority_key = true;
+    cfg->audit.max_records = 64u;
+    cfg->audit.sync_on_write = false;
+    cfg->audit_kind = 1u;
+    cfg->audit_target = 0x1133ull;
+}
+
+static bool run_audit_turns(WuBuOSAgent *a)
+{
+    WuBuOSAgentTurnResult tr;
+    memset(&tr, 0, sizeof(tr));
+    int rc0 = wubu_os_agent_turn(a, "2+3*4", &tr);
+    int rc1 = wubu_os_agent_turn(a, "1; rm -rf /", &tr);
+    int rc2 = wubu_os_agent_turn(a, "(7-2)*6", &tr);
+    return rc0 == WUBU_OS_OK && rc1 == WUBU_OS_EUNSAFE && rc2 == WUBU_OS_OK;
+}
+
+static bool run_audit_verdicts(AuditMetrics *am)
+{
+    char ws[512];
+    char adir[512];
+    make_audit_dirs(ws, sizeof(ws), adir, sizeof(adir), "audit_verdict");
+    WuBuOSAgentCfg cfg;
+    agent_cfg(&cfg, ws, 8u);
+    enable_audit(&cfg, adir);
+
+    WuBuOSAgent a;
+    int irc = wubu_os_agent_init(&a, &cfg);
+    CHECK(irc == WUBU_OS_OK, "audit verdict fixture init rc=%d", irc);
+    if (irc != WUBU_OS_OK) {
+        (void)rm_rf(ws);
+        (void)rm_rf(adir);
+        return false;
+    }
+
+    bool ok = run_audit_turns(&a);
+
+    WuBuOSAuditInfo info;
+    memset(&info, 0, sizeof(info));
+    int av = wubu_os_audit_verify(&a.audit, &info);
+    WuBuOSAuditRecord r0;
+    WuBuOSAuditRecord r1;
+    WuBuOSAuditRecord r2;
+    memset(&r0, 0, sizeof(r0));
+    memset(&r1, 0, sizeof(r1));
+    memset(&r2, 0, sizeof(r2));
+    if (av == WUBU_OS_AUDIT_OK && info.record_count == 3u) {
+        (void)wubu_os_audit_read_record(&a.audit, 0u, &r0);
+        (void)wubu_os_audit_read_record(&a.audit, 1u, &r1);
+        (void)wubu_os_audit_read_record(&a.audit, 2u, &r2);
+        ok = ok &&
+             r0.verdict == WUBU_OS_AUDIT_VERDICT_ALLOW &&
+             r1.verdict == WUBU_OS_AUDIT_VERDICT_DENY &&
+             r2.verdict == WUBU_OS_AUDIT_VERDICT_ALLOW &&
+             r0.tick == 1u && r1.tick == 2u && r2.tick == 3u &&
+             r0.kind == cfg.audit_kind && r0.target == cfg.audit_target &&
+             r1.kind == cfg.audit_kind && r1.target == cfg.audit_target &&
+             strcmp(r0.actor, cfg.audit.agent_id) == 0 &&
+             strcmp(r0.tool, "2+3*4") == 0 &&
+             strstr(r0.detail, "value=14") != NULL &&
+             strstr(r1.detail, "error=") != NULL;
+    } else {
+        ok = false;
+    }
+    WuBuOSAgentStats st;
+    wubu_os_agent_stats(&a, &st);
+    ok = ok && st.audit_records == 3u && st.audit_appended == 3u &&
+         st.audit_verified;
+    CHECK(ok, "audit verdicts record allow/deny/allow (records=%llu verified=%d)",
+          (unsigned long long)info.record_count, av == WUBU_OS_AUDIT_OK);
+    am->audit_records = info.record_count;
+    if (av == WUBU_OS_AUDIT_OK) {
+        memcpy(am->audit_head, info.head_hash, WUBU_OS_AGENT_SHA256_BYTES);
+    }
+    wubu_os_agent_destroy(&a);
+    (void)rm_rf(ws);
+    (void)rm_rf(adir);
+    return ok;
+}
+
+static bool run_audit_recovery(AuditMetrics *am)
+{
+    char ws[512];
+    char adir[512];
+    make_audit_dirs(ws, sizeof(ws), adir, sizeof(adir), "audit_recover");
+    WuBuOSAgentCfg cfg;
+    agent_cfg(&cfg, ws, 8u);
+    enable_audit(&cfg, adir);
+
+    WuBuOSAgent a;
+    int irc = wubu_os_agent_init(&a, &cfg);
+    CHECK(irc == WUBU_OS_OK, "audit recovery fixture init rc=%d", irc);
+    if (irc != WUBU_OS_OK) {
+        (void)rm_rf(ws);
+        (void)rm_rf(adir);
+        return false;
+    }
+    bool ok = run_audit_turns(&a);
+    uint8_t digest_before[WUBU_OS_AGENT_SHA256_BYTES];
+    (void)wubu_os_agent_state_digest(&a, digest_before);
+    wubu_os_agent_destroy(&a);
+
+    WuBuOSAgentRecoveryReport rep1;
+    memset(&rep1, 0, sizeof(rep1));
+    int irc1 = wubu_os_agent_init(&a, &cfg);
+    int rrc1 = (irc1 == WUBU_OS_OK) ? wubu_os_agent_recover(&a, &rep1) : irc1;
+    uint8_t digest1[WUBU_OS_AGENT_SHA256_BYTES];
+    memset(digest1, 0, sizeof(digest1));
+    if (rrc1 == WUBU_OS_OK) (void)wubu_os_agent_state_digest(&a, digest1);
+    WuBuOSAgentStats st1;
+    memset(&st1, 0, sizeof(st1));
+    if (irc1 == WUBU_OS_OK) wubu_os_agent_stats(&a, &st1);
+    if (irc1 == WUBU_OS_OK) wubu_os_agent_destroy(&a);
+
+    WuBuOSAgentRecoveryReport rep2;
+    memset(&rep2, 0, sizeof(rep2));
+    int irc2 = wubu_os_agent_init(&a, &cfg);
+    int rrc2 = (irc2 == WUBU_OS_OK) ? wubu_os_agent_recover(&a, &rep2) : irc2;
+    uint8_t digest2[WUBU_OS_AGENT_SHA256_BYTES];
+    memset(digest2, 0, sizeof(digest2));
+    if (rrc2 == WUBU_OS_OK) (void)wubu_os_agent_state_digest(&a, digest2);
+    if (irc2 == WUBU_OS_OK) wubu_os_agent_destroy(&a);
+
+    bool head_matches_prior =
+        memcmp(rep1.audit_head, rep2.audit_head,
+               WUBU_OS_AGENT_SHA256_BYTES) == 0;
+    bool head_matches_verdicts =
+        memcmp(rep1.audit_head, am->audit_head,
+               WUBU_OS_AGENT_SHA256_BYTES) == 0;
+    ok = ok && irc1 == WUBU_OS_OK && irc2 == WUBU_OS_OK &&
+         rrc1 == WUBU_OS_OK && rrc2 == WUBU_OS_OK &&
+         rep1.committed_replayed == 3u && rep2.committed_replayed == 3u &&
+         rep1.audit_verified && rep2.audit_verified &&
+         rep1.audit_records == 3u && rep2.audit_records == 3u &&
+         head_matches_prior && head_matches_verdicts &&
+         st1.audit_records == 3u && st1.audit_verified &&
+         memcmp(digest_before, digest1,
+                WUBU_OS_AGENT_SHA256_BYTES) == 0 &&
+         memcmp(digest1, digest2, WUBU_OS_AGENT_SHA256_BYTES) == 0;
+    CHECK(ok, "audit recovery verifies chain and stable head (rc=%d/%d, records=%llu)",
+          rrc1, rrc2, (unsigned long long)rep1.audit_records);
+    am->head_stable = head_matches_prior && head_matches_verdicts;
+
+    WuBuOSAgentCfg pinned = cfg;
+    pinned.audit.pin_head = true;
+    pinned.audit.expected_count = rep1.audit_records;
+    pinned.audit.expected_head_hash = rep1.audit_head;
+    int irc3 = wubu_os_agent_init(&a, &pinned);
+    bool pin_ok = (irc3 == WUBU_OS_OK);
+    if (pin_ok) wubu_os_agent_destroy(&a);
+
+    WuBuOSAgentCfg pinned_bad = cfg;
+    pinned_bad.audit.pin_head = true;
+    pinned_bad.audit.expected_count = rep1.audit_records + 1u;
+    pinned_bad.audit.expected_head_hash = rep1.audit_head;
+    int irc4 = wubu_os_agent_init(&a, &pinned_bad);
+    bool pin_reject = (irc4 != WUBU_OS_OK);
+    CHECK(pin_ok && pin_reject,
+          "audit external count/head pin accepted (%d) and mismatch rejected (%d)",
+          irc3, irc4);
+    ok = ok && pin_ok && pin_reject;
+
+    (void)rm_rf(ws);
+    (void)rm_rf(adir);
+    return ok;
+}
+
+typedef enum {
+    AUDIT_TAMPER_BITFLIP = 1,
+    AUDIT_TAMPER_TRUNCATE = 2,
+    AUDIT_TAMPER_REORDER = 3
+} AuditTamperKind;
+
+static bool audit_flip_byte(const char *path, off_t off)
+{
+    int fd = open(path, O_RDWR);
+    if (fd < 0) return false;
+    uint8_t value = 0u;
+    bool ok = pread(fd, &value, 1u, off) == 1;
+    if (ok) {
+        value ^= 0x5Au;
+        ok = pwrite(fd, &value, 1u, off) == 1;
+    }
+    (void)close(fd);
+    return ok;
+}
+
+static bool audit_swap_records(const char *path)
+{
+    uint8_t first[WUBU_OS_AUDIT_RECORD_BYTES];
+    uint8_t second[WUBU_OS_AUDIT_RECORD_BYTES];
+    off_t base = (off_t)WUBU_OS_AUDIT_HEADER_BYTES;
+    int fd = open(path, O_RDWR);
+    if (fd < 0) return false;
+    bool ok = pread(fd, first, sizeof(first), base) == (ssize_t)sizeof(first) &&
+              pread(fd, second, sizeof(second),
+                    base + (off_t)WUBU_OS_AUDIT_RECORD_BYTES) ==
+                  (ssize_t)sizeof(second);
+    if (ok) {
+        ok = pwrite(fd, second, sizeof(second), base) ==
+                 (ssize_t)sizeof(second) &&
+             pwrite(fd, first, sizeof(first),
+                    base + (off_t)WUBU_OS_AUDIT_RECORD_BYTES) ==
+                 (ssize_t)sizeof(first);
+    }
+    (void)close(fd);
+    return ok;
+}
+
+static bool audit_truncate_tail(const char *path)
+{
+    int fd = open(path, O_RDWR);
+    if (fd < 0) return false;
+    off_t cut = (off_t)(WUBU_OS_AUDIT_HEADER_BYTES +
+                        WUBU_OS_AUDIT_RECORD_BYTES);
+    bool ok = ftruncate(fd, cut) == 0;
+    (void)close(fd);
+    return ok;
+}
+
+static bool run_audit_tamper(AuditTamperKind kind, const char *tag)
+{
+    char ws[512];
+    char adir[512];
+    make_audit_dirs(ws, sizeof(ws), adir, sizeof(adir), tag);
+    WuBuOSAgentCfg cfg;
+    agent_cfg(&cfg, ws, 8u);
+    enable_audit(&cfg, adir);
+
+    WuBuOSAgent a;
+    int irc = wubu_os_agent_init(&a, &cfg);
+    CHECK(irc == WUBU_OS_OK, "audit %s fixture init rc=%d", tag, irc);
+    if (irc != WUBU_OS_OK) {
+        (void)rm_rf(ws);
+        (void)rm_rf(adir);
+        return false;
+    }
+    bool ok = run_audit_turns(&a);
+    wubu_os_agent_destroy(&a);
+
+    irc = wubu_os_agent_init(&a, &cfg);
+    bool tampered = false;
+    if (irc == WUBU_OS_OK) {
+        if (kind == AUDIT_TAMPER_BITFLIP) {
+            tampered = audit_flip_byte(
+                cfg.audit.log_path,
+                (off_t)(WUBU_OS_AUDIT_HEADER_BYTES +
+                        WUBU_OS_AUDIT_RECORD_BYTES + 20u));
+        } else if (kind == AUDIT_TAMPER_TRUNCATE) {
+            tampered = audit_truncate_tail(cfg.audit.log_path);
+        } else {
+            tampered = audit_swap_records(cfg.audit.log_path);
+        }
+    }
+    WuBuOSAgentRecoveryReport rep;
+    memset(&rep, 0, sizeof(rep));
+    int rrc = (irc == WUBU_OS_OK) ? wubu_os_agent_recover(&a, &rep) : irc;
+    bool rejected = tampered && rrc == WUBU_OS_AGENT_EAUDIT &&
+                    !rep.audit_verified && !rep.applied;
+    CHECK(rejected, "audit %s rejected at recovery (rc=%d, tampered=%d)",
+          tag, rrc, tampered ? 1 : 0);
+    if (irc == WUBU_OS_OK) wubu_os_agent_destroy(&a);
+    (void)rm_rf(ws);
+    (void)rm_rf(adir);
+    return ok && rejected;
+}
+
+static bool run_audit_count_mismatch(void)
+{
+    char ws[512];
+    char adir[512];
+    make_audit_dirs(ws, sizeof(ws), adir, sizeof(adir), "audit_count");
+    WuBuOSAgentCfg cfg;
+    agent_cfg(&cfg, ws, 8u);
+    enable_audit(&cfg, adir);
+
+    WuBuOSAgent a;
+    int irc = wubu_os_agent_init(&a, &cfg);
+    CHECK(irc == WUBU_OS_OK, "audit count fixture init rc=%d", irc);
+    if (irc != WUBU_OS_OK) {
+        (void)rm_rf(ws);
+        (void)rm_rf(adir);
+        return false;
+    }
+    bool ok = run_audit_turns(&a);
+    wubu_os_agent_destroy(&a);
+
+    WuBuOSAuditConfig acfg = cfg.audit;
+    snprintf(acfg.agent_root, sizeof(acfg.agent_root), "%s", ws);
+    WuBuOSAuditLog log;
+    memset(&log, 0, sizeof(log));
+    int lrc = wubu_os_audit_init(&log, &acfg);
+    WuBuOSAuditEvent ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.tick = 4u;
+    ev.kind = cfg.audit_kind;
+    ev.verdict = WUBU_OS_AUDIT_VERDICT_ALLOW;
+    ev.target = cfg.audit_target;
+    snprintf(ev.tool, sizeof(ev.tool), "extra");
+    snprintf(ev.detail, sizeof(ev.detail), "extra");
+    int arc = (lrc == WUBU_OS_AUDIT_OK)
+                  ? wubu_os_audit_append(&log, &ev)
+                  : lrc;
+    if (lrc == WUBU_OS_AUDIT_OK) wubu_os_audit_destroy(&log);
+
+    WuBuOSAgentRecoveryReport rep;
+    memset(&rep, 0, sizeof(rep));
+    irc = wubu_os_agent_init(&a, &cfg);
+    int rrc = (irc == WUBU_OS_OK)
+                  ? wubu_os_agent_recover(&a, &rep)
+                  : irc;
+    bool rejected = lrc == WUBU_OS_AUDIT_OK && arc == WUBU_OS_AUDIT_OK &&
+                    irc == WUBU_OS_OK &&
+                    rrc == WUBU_OS_AGENT_EAUDIT &&
+                    !rep.audit_verified && rep.audit_records == 4u &&
+                    !rep.applied;
+    CHECK(rejected, "audit anchor count %llu vs replayed 3 fails closed (rc=%d)",
+          (unsigned long long)rep.audit_records, rrc);
+    if (irc == WUBU_OS_OK) wubu_os_agent_destroy(&a);
+    (void)rm_rf(ws);
+    (void)rm_rf(adir);
+    return ok && rejected;
+}
+
+static bool run_audit_path_guard(void)
+{
+    char ws[256];
+    char adir[512];
+    make_audit_dirs(ws, sizeof(ws), adir, sizeof(adir), "audit_guard");
+    WuBuOSAgentCfg cfg;
+    agent_cfg(&cfg, ws, 4u);
+    enable_audit(&cfg, adir);
+
+    WuBuOSAgentCfg bad = cfg;
+    snprintf(bad.audit.log_path, sizeof(bad.audit.log_path), "%s/audit.log",
+             ws);
+    bool log_inside = wubu_os_agent_validate_config(&bad) != WUBU_OS_OK;
+    WuBuOSAgent a;
+    int log_irc = wubu_os_agent_init(&a, &bad);
+    bool log_init = log_irc != WUBU_OS_OK;
+    if (!log_init) wubu_os_agent_destroy(&a);
+
+    bad = cfg;
+    snprintf(bad.audit.anchor_path, sizeof(bad.audit.anchor_path),
+             "%s/audit.anchor", ws);
+    bool anchor_inside = wubu_os_agent_validate_config(&bad) != WUBU_OS_OK;
+
+    bad = cfg;
+    bad.audit.has_authority_key = false;
+    bool no_key = wubu_os_agent_validate_config(&bad) != WUBU_OS_OK;
+
+    bad = cfg;
+    bad.audit.max_records = 0u;
+    bool bad_bound = wubu_os_agent_validate_config(&bad) != WUBU_OS_OK;
+
+    bad = cfg;
+    bad.audit_kind = 0u;
+    bool no_kind = wubu_os_agent_validate_config(&bad) != WUBU_OS_OK;
+
+    bool ok = log_inside && log_init && anchor_inside && no_key &&
+              bad_bound && no_kind;
+    CHECK(ok,
+          "audit path/key/bound guard (log=%d init=%d anchor=%d key=%d bound=%d kind=%d)",
+          log_inside ? 1 : 0, log_init ? 1 : 0, anchor_inside ? 1 : 0,
+          no_key ? 1 : 0, bad_bound ? 1 : 0, no_kind ? 1 : 0);
+    (void)rm_rf(ws);
+    (void)rm_rf(adir);
+    return ok;
+}
+
+static bool run_audit_disabled(void)
+{
+    char ws_a[512];
+    char adir_a[512];
+    char ws_b[512];
+    char adir_b[512];
+    make_audit_dirs(ws_a, sizeof(ws_a), adir_a, sizeof(adir_a),
+                    "audit_disabled");
+    make_audit_dirs(ws_b, sizeof(ws_b), adir_b, sizeof(adir_b),
+                    "audit_plain");
+
+    WuBuOSAgentCfg cfg_a;
+    agent_cfg(&cfg_a, ws_a, 8u);
+    enable_audit(&cfg_a, adir_a);
+    cfg_a.audit_enabled = false;
+    WuBuOSAgentCfg cfg_b;
+    agent_cfg(&cfg_b, ws_b, 8u);
+
+    WuBuOSAgent a;
+    WuBuOSAgent b;
+    bool ok = true;
+    int irc_a = wubu_os_agent_init(&a, &cfg_a);
+    int irc_b = wubu_os_agent_init(&b, &cfg_b);
+    if (irc_a == WUBU_OS_OK && irc_b == WUBU_OS_OK) {
+        ok = run_audit_turns(&a) && run_audit_turns(&b);
+        WuBuOSAgentStats sa;
+        WuBuOSAgentStats sb;
+        wubu_os_agent_stats(&a, &sa);
+        wubu_os_agent_stats(&b, &sb);
+        ok = ok &&
+             memcmp(sa.state_sha256, sb.state_sha256,
+                    WUBU_OS_AGENT_SHA256_BYTES) == 0 &&
+             sa.audit_records == 0u && sa.audit_appended == 0u &&
+             !sa.audit_verified && !sb.audit_verified;
+        wubu_os_agent_destroy(&a);
+        wubu_os_agent_destroy(&b);
+
+        WuBuOSAgentRecoveryReport rep;
+        memset(&rep, 0, sizeof(rep));
+        int rrc = wubu_os_agent_init(&a, &cfg_a);
+        if (rrc == WUBU_OS_OK) {
+            rrc = wubu_os_agent_recover(&a, &rep);
+            wubu_os_agent_destroy(&a);
+        }
+        ok = ok && rrc == WUBU_OS_OK && !rep.audit_verified &&
+             rep.audit_records == 0u && rep.audit_head[0] == 0u;
+        ok = ok && access(cfg_a.audit.log_path, F_OK) != 0 &&
+             access(cfg_a.audit.anchor_path, F_OK) != 0;
+    } else {
+        ok = false;
+        if (irc_a == WUBU_OS_OK) wubu_os_agent_destroy(&a);
+        if (irc_b == WUBU_OS_OK) wubu_os_agent_destroy(&b);
+    }
+    CHECK(ok, "audit-disabled config keeps historical behavior (rc=%d/%d)",
+          irc_a, irc_b);
+    (void)rm_rf(ws_a);
+    (void)rm_rf(adir_a);
+    (void)rm_rf(ws_b);
+    (void)rm_rf(adir_b);
+    return ok;
+}
+
+/* ------------------------------------------------------------------------- */
 /* Long-context needle recall                                                */
 /* ------------------------------------------------------------------------- */
 
@@ -907,6 +1384,17 @@ typedef struct {
     uint64_t recovery_torn_reads;
     uint64_t recovery_committed_replayed;
     bool     corruption_rejected;
+    uint64_t audit_records;
+    bool     audit_verdicts;
+    bool     audit_recovery;
+    bool     audit_head_stable;
+    bool     audit_tamper_rejected;
+    bool     audit_truncation_rejected;
+    bool     audit_reorder_rejected;
+    bool     audit_count_mismatch_rejected;
+    bool     audit_path_guard_rejected;
+    bool     audit_disabled_ok;
+    char     audit_head[65];
     double   max_bn2;
     bool     finite;
     bool     fixture_continuation_roundtrip;
@@ -916,6 +1404,12 @@ typedef struct {
     bool     fixture_storage_amplification;
     bool     fixture_crash_recovery;
     bool     fixture_corruption_rejected;
+    bool     fixture_audit_verdicts;
+    bool     fixture_audit_recovery;
+    bool     fixture_audit_tamper_rejected;
+    bool     fixture_audit_count_mismatch_rejected;
+    bool     fixture_audit_path_guard;
+    bool     fixture_audit_disabled;
     bool     fixture_planted_rejections;
     bool     fixture_schema_zero_failures;
     bool     passed;
@@ -951,6 +1445,19 @@ static void emit_gate_json(FILE *f, const TestArgs *args, const GateReport *r)
     fprintf(f, "\"recovery_committed_replayed\":%llu,",
             (unsigned long long)r->recovery_committed_replayed);
     fprintf(f, "\"corruption_rejected\":%s,", r->corruption_rejected ? "true" : "false");
+    fprintf(f, "\"audit_records\":%llu,", (unsigned long long)r->audit_records);
+    fprintf(f, "\"audit_verdicts\":%s,", r->audit_verdicts ? "true" : "false");
+    fprintf(f, "\"audit_recovery\":%s,", r->audit_recovery ? "true" : "false");
+    fprintf(f, "\"audit_head_stable\":%s,", r->audit_head_stable ? "true" : "false");
+    fprintf(f, "\"audit_tamper_rejected\":%s,", r->audit_tamper_rejected ? "true" : "false");
+    fprintf(f, "\"audit_truncation_rejected\":%s,", r->audit_truncation_rejected ? "true" : "false");
+    fprintf(f, "\"audit_reorder_rejected\":%s,", r->audit_reorder_rejected ? "true" : "false");
+    fprintf(f, "\"audit_count_mismatch_rejected\":%s,",
+            r->audit_count_mismatch_rejected ? "true" : "false");
+    fprintf(f, "\"audit_path_guard_rejected\":%s,",
+            r->audit_path_guard_rejected ? "true" : "false");
+    fprintf(f, "\"audit_disabled_ok\":%s,", r->audit_disabled_ok ? "true" : "false");
+    fprintf(f, "\"audit_head\":\"%s\",", r->audit_head);
     fprintf(f, "\"max_bn2\":%.17g,", r->max_bn2);
     fprintf(f, "\"finite\":%s},", r->finite ? "true" : "false");
     fprintf(f, "\"fixtures\":{");
@@ -961,6 +1468,14 @@ static void emit_gate_json(FILE *f, const TestArgs *args, const GateReport *r)
     fprintf(f, "\"storage_amplification\":%s,", r->fixture_storage_amplification ? "true" : "false");
     fprintf(f, "\"crash_recovery\":%s,", r->fixture_crash_recovery ? "true" : "false");
     fprintf(f, "\"corruption_rejected\":%s,", r->fixture_corruption_rejected ? "true" : "false");
+    fprintf(f, "\"audit_verdicts\":%s,", r->fixture_audit_verdicts ? "true" : "false");
+    fprintf(f, "\"audit_recovery\":%s,", r->fixture_audit_recovery ? "true" : "false");
+    fprintf(f, "\"audit_tamper_rejected\":%s,",
+            r->fixture_audit_tamper_rejected ? "true" : "false");
+    fprintf(f, "\"audit_count_mismatch_rejected\":%s,",
+            r->fixture_audit_count_mismatch_rejected ? "true" : "false");
+    fprintf(f, "\"audit_path_guard\":%s,", r->fixture_audit_path_guard ? "true" : "false");
+    fprintf(f, "\"audit_disabled\":%s,", r->fixture_audit_disabled ? "true" : "false");
     fprintf(f, "\"planted_rejections\":%s,", r->fixture_planted_rejections ? "true" : "false");
     fprintf(f, "\"schema_zero_failures\":%s},", r->fixture_schema_zero_failures ? "true" : "false");
     fprintf(f, "\"passed\":%s}\n", r->passed ? "true" : "false");
@@ -1095,6 +1610,43 @@ int main(int argc, char **argv)
     rep.corruption_rejected = run_corruption_fixture();
     bool schema_caught = run_schema_fixture();
 
+    /* --- recorder-authored audit chain at the live agent boundary --- */
+    AuditMetrics am;
+    memset(&am, 0, sizeof(am));
+    am.verdicts_ok = run_audit_verdicts(&am);
+    am.recovery_ok = run_audit_recovery(&am);
+    am.tamper_rejected = run_audit_tamper(AUDIT_TAMPER_BITFLIP, "bitflip");
+    am.truncation_rejected =
+        run_audit_tamper(AUDIT_TAMPER_TRUNCATE, "truncate");
+    am.reorder_rejected = run_audit_tamper(AUDIT_TAMPER_REORDER, "reorder");
+    am.count_mismatch_rejected = run_audit_count_mismatch();
+    am.path_guard_rejected = run_audit_path_guard();
+    am.disabled_ok = run_audit_disabled();
+    rep.audit_records = am.audit_records;
+    rep.audit_verdicts = am.verdicts_ok;
+    rep.audit_recovery = am.recovery_ok;
+    rep.audit_head_stable = am.head_stable;
+    rep.audit_tamper_rejected = am.tamper_rejected;
+    rep.audit_truncation_rejected = am.truncation_rejected;
+    rep.audit_reorder_rejected = am.reorder_rejected;
+    rep.audit_count_mismatch_rejected = am.count_mismatch_rejected;
+    rep.audit_path_guard_rejected = am.path_guard_rejected;
+    rep.audit_disabled_ok = am.disabled_ok;
+    sha_hex(am.audit_head, rep.audit_head);
+    printf("WUBU_OS_AGENT_AUDIT_SUMMARY records=%llu head=%s "
+           "verdicts=%d clean_recovery=%d head_stable=%d "
+           "tamper_rejected=%d truncate_rejected=%d reorder_rejected=%d "
+           "count_mismatch_rejected=%d path_guard_rejected=%d disabled_ok=%d\n",
+           (unsigned long long)rep.audit_records, rep.audit_head,
+           rep.audit_verdicts ? 1 : 0, rep.audit_recovery ? 1 : 0,
+           rep.audit_head_stable ? 1 : 0,
+           rep.audit_tamper_rejected ? 1 : 0,
+           rep.audit_truncation_rejected ? 1 : 0,
+           rep.audit_reorder_rejected ? 1 : 0,
+           rep.audit_count_mismatch_rejected ? 1 : 0,
+           rep.audit_path_guard_rejected ? 1 : 0,
+           rep.audit_disabled_ok ? 1 : 0);
+
     /* --- long-context needle recall --- */
     {
         char ws[512];
@@ -1139,6 +1691,13 @@ int main(int argc, char **argv)
                                  (rep.recovery_torn_reads == 0u) &&
                                  (rep.recovery_committed_replayed > 0u);
     rep.fixture_corruption_rejected = rep.corruption_rejected;
+    rep.fixture_audit_verdicts = am.verdicts_ok;
+    rep.fixture_audit_recovery = am.recovery_ok && am.head_stable;
+    rep.fixture_audit_tamper_rejected =
+        am.tamper_rejected && am.truncation_rejected && am.reorder_rejected;
+    rep.fixture_audit_count_mismatch_rejected = am.count_mismatch_rejected;
+    rep.fixture_audit_path_guard = am.path_guard_rejected;
+    rep.fixture_audit_disabled = am.disabled_ok;
     rep.fixture_planted_rejections = schema_caught && rep.corruption_rejected;
     rep.fixture_schema_zero_failures = (tm.schema_failures == 0u) &&
                                        (tm.schema_failure_rate <= 0.0);
@@ -1149,6 +1708,12 @@ int main(int argc, char **argv)
                  rep.fixture_storage_amplification &&
                  rep.fixture_crash_recovery &&
                  rep.fixture_corruption_rejected &&
+                 rep.fixture_audit_verdicts &&
+                 rep.fixture_audit_recovery &&
+                 rep.fixture_audit_tamper_rejected &&
+                 rep.fixture_audit_count_mismatch_rejected &&
+                 rep.fixture_audit_path_guard &&
+                 rep.fixture_audit_disabled &&
                  rep.fixture_planted_rejections &&
                  rep.fixture_schema_zero_failures &&
                  (rep.max_bn2 <= args.bn2_max) && rep.finite;

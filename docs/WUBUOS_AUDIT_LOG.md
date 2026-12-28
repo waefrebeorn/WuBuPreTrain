@@ -161,6 +161,61 @@ self-consistent rehash and anchor; agent-appended fabricated record; middle
 record deletion; record reordering; tail and mid-record truncation; and an
 append attempted after the agent has written directly to the log.
 
+## Composition with the WuBuOS agent turn boundary
+
+`WuBuOSAgentCfg` now carries an opt-in `audit_enabled` flag plus a
+`WuBuOSAuditConfig` (`audit`), `audit_kind` and `audit_target`.  The agent owns
+the `WuBuOSAuditLog` storage and lifetime (`WuBuOSAgent.audit`), and the
+default config stays audit-disabled.
+
+When enabled:
+
+1. `wubu_os_agent_validate_config()` / `wubu_os_agent_init()` reuse
+   `wubu_os_audit_validate_config()` with `agent_root` bound to
+   `workspace_root`, so a log or anchor inside the agent's writable root is
+   rejected (`EUNAUTH`), as are a missing authority key and an out-of-bounds
+   `max_records`.
+2. Every committed `wubu_os_agent_turn()` appends one recorder-authored event
+   through `wubu_os_audit_append()` (never the `_append_agent()` path) with
+   `tick = turn`, verdict `allow`/`deny` from the kernel accept/reject
+   outcome, the bounded tool expression, a bounded turn detail, and the
+   configured `audit_kind` / `audit_target`.
+3. `wubu_os_agent_recover()` verifies the chain with `wubu_os_audit_verify()`
+   and requires the audit record count to equal the replayed committed turns.
+   Any chain failure or count mismatch returns the distinct
+   `WUBU_OS_AGENT_EAUDIT` error with `audit_verified == false` and
+   `applied == false`; the journal is not accepted and the continuation is not
+   rewritten.  Success exposes `audit_records`, `audit_head` and
+   `audit_verified` in `WuBuOSAgentRecoveryReport` (and matching
+   `WuBuOSAgentStats` fields) so callers can pin the head externally.
+
+Measured on this worktree (2026-12-28) with the three-turn
+allow/deny/allow session in `tests/test_wubu_os_agent.c`:
+
+| Measurement | Before (`aad213e`) | After |
+| --- | --- | --- |
+| audit appends in `src/wubu_os_agent.c` | `0` | `1` per committed turn |
+| audit records after 3 turns | `0` (no audit fields in gate JSON) | `3` |
+| audit chain head | n/a | `1fa214092abf9aa11d93297a7687d23ac74147e7a903c93d35df73a1cca70afe` |
+| clean recovery (twice, pinned) | journal CRC only | `audit_verified=1`, head stable, pin accepted and mismatch rejected |
+| rewritten / truncated / reordered audit | n/a (no chain) | `WUBU_OS_AGENT_EAUDIT`, `audit_verified=0`, `applied=0` |
+| anchor count vs replayed turns mismatch | n/a | `WUBU_OS_AGENT_EAUDIT` |
+| audit log/anchor inside workspace | n/a | rejected at init (`EUNAUTH`) |
+| audit disabled | historical behavior | no audit files, zero audit stats, same state digest |
+
+Reproduce with:
+
+```sh
+./test_wubu_os_agent | grep WUBU_OS_AGENT_AUDIT_SUMMARY
+make eval-wubuos-agent
+```
+
+Honest caveat: tamper evidence depends on the recorder keeping the authority
+key and the out-of-workspace log/anchor outside the agent's reach, and on the
+caller pinning the recovered count/head.  The composition is in the library
+agent boundary; the one-shot `wubuos --agent-turn` CLI path does not expose
+these audit config fields yet.
+
 ## Merge-train wiring
 
 This lane intentionally does not edit `src/wubu_os_main.c`, `src/wubu_main.c`
