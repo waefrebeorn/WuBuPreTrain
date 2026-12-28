@@ -8,6 +8,9 @@ Two fail-closed modes share this script:
     unless every strict numeric gate passes:
 
       - held-out student BPC gain >= --min-bpc-gain over the random-init control
+      - retention BPC gain (absorbed_bpc - student_bpc) >=
+        --min-retention-bpc-gain, so a warm-started student cannot regress
+        relative to the pre-distillation model
       - max_bn2 < --bn2-max at every step and zero NaN/Inf
       - mean teacher/student alignment KL <= --max-kl
       - safetensors BF16/F16/F32 round-trip error <= --roundtrip-max-err
@@ -79,6 +82,144 @@ def report_metric(doc: dict, section: str, key: str) -> float:
 
 def _close_enough(a: float, b: float, tol: float = 1e-6) -> bool:
     return abs(a - b) <= tol * max(1.0, abs(a), abs(b))
+
+
+def _finite_problem(value, name: str, problems: list) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        problems.append("%s is not a number: %r" % (name, value))
+        return None
+    out = float(value)
+    if not math.isfinite(out):
+        problems.append("%s is not finite: %r" % (name, value))
+        return None
+    return out
+
+
+def validate_train_report(report, args) -> list[str]:
+    """Return every Gate X violation for a parsed train report (empty == pass)."""
+    problems: list[str] = []
+    if not isinstance(report, dict):
+        return ["report root is not a JSON object"]
+    if report.get("status") != 0:
+        problems.append("report status is not 0: %r" % (report.get("status"),))
+
+    required = (
+        "control_bpc", "absorbed_bpc", "student_bpc", "bpc_gain",
+        "retention_bpc_gain", "min_retention_bpc_gain", "max_bn2",
+        "absorb_max_bn2", "mean_kl", "initial_kl", "roundtrip_max_err",
+        "nan_inf_count",
+    )
+    values = {}
+    for key in required:
+        if key not in report:
+            problems.append("report is missing %s" % key)
+            continue
+        value = _finite_problem(report[key], key, problems)
+        if value is not None:
+            values[key] = value
+
+    if problems:
+        return problems
+
+    control_bpc = values["control_bpc"]
+    absorbed_bpc = values["absorbed_bpc"]
+    student_bpc = values["student_bpc"]
+    bpc_gain = values["bpc_gain"]
+    retention_gain = values["retention_bpc_gain"]
+    retention_min = values["min_retention_bpc_gain"]
+    max_bn2 = values["max_bn2"]
+    absorb_bn2 = values["absorb_max_bn2"]
+    mean_kl = values["mean_kl"]
+    initial_kl = values["initial_kl"]
+    rt_err = values["roundtrip_max_err"]
+    nan_inf = values["nan_inf_count"]
+
+    if not _close_enough(bpc_gain, control_bpc - student_bpc):
+        problems.append(
+            "bpc_gain %.10g != control_bpc - student_bpc (%.10g)"
+            % (bpc_gain, control_bpc - student_bpc))
+    if not _close_enough(retention_gain, absorbed_bpc - student_bpc):
+        problems.append(
+            "retention_bpc_gain %.10g != absorbed_bpc - student_bpc (%.10g)"
+            % (retention_gain, absorbed_bpc - student_bpc))
+    if not _close_enough(retention_min, float(args.min_retention_bpc_gain)):
+        problems.append(
+            "min_retention_bpc_gain %.10g disagrees with gate threshold %.10g"
+            % (retention_min, float(args.min_retention_bpc_gain)))
+    if nan_inf != 0.0:
+        problems.append("non-finite events observed: nan_inf_count=%r" % nan_inf)
+    if max_bn2 >= args.bn2_max:
+        problems.append("max_bn2 %.6f >= %.6f" % (max_bn2, args.bn2_max))
+    if absorb_bn2 >= args.bn2_max:
+        problems.append("absorb_max_bn2 %.6f >= %.6f" % (absorb_bn2, args.bn2_max))
+    if bpc_gain < args.min_bpc_gain:
+        problems.append(
+            "bpc_gain %.6f < %.6f (control=%.6f student=%.6f)"
+            % (bpc_gain, args.min_bpc_gain, control_bpc, student_bpc))
+    if retention_gain < args.min_retention_bpc_gain:
+        problems.append(
+            "retention_bpc_gain %.6f < %.6f (absorbed=%.6f student=%.6f)"
+            % (retention_gain, args.min_retention_bpc_gain,
+               absorbed_bpc, student_bpc))
+    if mean_kl > args.max_kl:
+        problems.append("mean alignment KL %.6f > %.6f (initial=%.6f)"
+                        % (mean_kl, args.max_kl, initial_kl))
+    if rt_err > args.roundtrip_max_err:
+        problems.append("roundtrip error %.3e > %.3e"
+                        % (rt_err, args.roundtrip_max_err))
+    if report.get("roundtrip_exact") is not True:
+        problems.append("BF16/F16 round-trip was not exact")
+    if report.get("byte_exact_reload") is not True:
+        problems.append("distilled checkpoint did not reload byte-exactly")
+    return problems
+
+
+def self_test_train_report(args) -> int:
+    """Prove the Gate X validator accepts a passing report and rejects a
+    planted retention regression that still clears the random-init BPC gate."""
+    valid = {
+        "status": 0,
+        "control_bpc": 8.0,
+        "absorbed_bpc": 5.0,
+        "student_bpc": 4.0,
+        "bpc_gain": 4.0,
+        "retention_bpc_gain": 1.0,
+        "min_retention_bpc_gain": float(args.min_retention_bpc_gain),
+        "max_bn2": 0.5,
+        "absorb_max_bn2": 0.4,
+        "mean_kl": 0.05,
+        "initial_kl": 0.06,
+        "roundtrip_max_err": 0.0,
+        "nan_inf_count": 0.0,
+        "roundtrip_exact": True,
+        "byte_exact_reload": True,
+    }
+    base_problems = validate_train_report(valid, args)
+    if base_problems:
+        fail("self-test: valid fixture rejected: %s" % base_problems[0])
+
+    missing = dict(valid)
+    missing.pop("retention_bpc_gain")
+    if not any("retention_bpc_gain" in p
+               for p in validate_train_report(missing, args)):
+        fail("self-test: missing retention_bpc_gain was accepted")
+
+    regressed = dict(valid)
+    regressed.update({
+        "control_bpc": 8.24698236,
+        "absorbed_bpc": 2.61285854,
+        "student_bpc": 7.27152401,
+        "bpc_gain": 8.24698236 - 7.27152401,
+        "retention_bpc_gain": 2.61285854 - 7.27152401,
+    })
+    regressed_problems = validate_train_report(regressed, args)
+    if not any("retention_bpc_gain" in p for p in regressed_problems):
+        fail("self-test: planted retention regression was accepted")
+
+    print("PASS wizard_distill_gate[self-test]: planted retention regression "
+          "rejected (retention_gain=%.6f < %.6f), passing fixture accepted" %
+          (regressed["retention_bpc_gain"], args.min_retention_bpc_gain))
+    return 0
 
 
 def validate_report_mode(args) -> int:
@@ -246,10 +387,13 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--curvature", type=float, default=0.5)
     ap.add_argument("--min-bpc-gain", type=float, default=None)
+    ap.add_argument("--min-retention-bpc-gain", type=float, default=0.0)
     ap.add_argument("--bn2-max", type=float, default=None)
     ap.add_argument("--max-kl", type=float, default=0.10)
     ap.add_argument("--roundtrip-max-err", type=float, default=1e-6)
     ap.add_argument("--teacher-dtype", choices=("f32", "f16", "bf16"), default="f32")
+    ap.add_argument("--self-test", action="store_true",
+                    help="planted-failure self-test for the Gate X report validator")
     # Gate AJ: validate the JSON report emitted by `test_wizard_distill --gate`.
     ap.add_argument("--report", default=None)
     ap.add_argument("--donors", type=int, default=2)
@@ -260,6 +404,15 @@ def main() -> int:
     ap.add_argument("--max-merge-bpc-delta", type=float, default=0.02)
     ap.add_argument("--max-sniff-regress-pp", type=float, default=0.50)
     args = ap.parse_args()
+
+    if args.self_test:
+        if args.min_bpc_gain is None:
+            args.min_bpc_gain = 0.05
+        if args.bn2_max is None:
+            args.bn2_max = 0.80
+        if args.min_retention_bpc_gain < 0.0:
+            fail("--min-retention-bpc-gain must be >= 0")
+        return self_test_train_report(args)
 
     if args.report is not None:
         return validate_report_mode(args)
@@ -305,6 +458,7 @@ def main() -> int:
             "--batch", "2", "--teacher-steps", "60", "--warmup", "10",
             "--lr", "0.003", "--lr-min", "0.001",
             "--min-bpc-gain", repr(args.min_bpc_gain),
+            "--min-retention-bpc-gain", repr(args.min_retention_bpc_gain),
             "--bn2-max", repr(args.bn2_max),
             "--max-kl", repr(args.max_kl),
             "--roundtrip-max-err", repr(args.roundtrip_max_err),
@@ -322,37 +476,20 @@ def main() -> int:
         except (OSError, ValueError) as exc:
             fail("invalid report JSON: %s" % exc)
 
-        if report.get("status") != 0:
-            fail("report status is not 0: %r" % (report.get("status"),))
+        problems = validate_train_report(report, args)
+        if problems:
+            fail(problems[0])
 
         control_bpc = finite(report.get("control_bpc"), "control_bpc")
+        absorbed_bpc = finite(report.get("absorbed_bpc"), "absorbed_bpc")
         student_bpc = finite(report.get("student_bpc"), "student_bpc")
         bpc_gain = finite(report.get("bpc_gain"), "bpc_gain")
+        retention_gain = finite(report.get("retention_bpc_gain"),
+                                "retention_bpc_gain")
         max_bn2 = finite(report.get("max_bn2"), "max_bn2")
-        absorb_bn2 = finite(report.get("absorb_max_bn2"), "absorb_max_bn2")
         mean_kl = finite(report.get("mean_kl"), "mean_kl")
-        initial_kl = finite(report.get("initial_kl"), "initial_kl")
         rt_err = finite(report.get("roundtrip_max_err"), "roundtrip_max_err")
-        nan_inf = finite(report.get("nan_inf_count"), "nan_inf_count")
 
-        if nan_inf != 0.0:
-            fail("non-finite events observed: nan_inf_count=%r" % nan_inf)
-        if max_bn2 >= args.bn2_max:
-            fail("max_bn2 %.6f >= %.6f" % (max_bn2, args.bn2_max))
-        if absorb_bn2 >= args.bn2_max:
-            fail("absorb_max_bn2 %.6f >= %.6f" % (absorb_bn2, args.bn2_max))
-        if bpc_gain < args.min_bpc_gain:
-            fail("bpc_gain %.6f < %.6f (control=%.6f student=%.6f)" %
-                 (bpc_gain, args.min_bpc_gain, control_bpc, student_bpc))
-        if mean_kl > args.max_kl:
-            fail("mean alignment KL %.6f > %.6f (initial=%.6f)" %
-                 (mean_kl, args.max_kl, initial_kl))
-        if rt_err > args.roundtrip_max_err:
-            fail("roundtrip error %.3e > %.3e" % (rt_err, args.roundtrip_max_err))
-        if report.get("roundtrip_exact") is not True:
-            fail("BF16/F16 round-trip was not exact")
-        if report.get("byte_exact_reload") is not True:
-            fail("distilled checkpoint did not reload byte-exactly")
         if not os.path.isfile(ckpt_path) or os.path.getsize(ckpt_path) <= 0:
             fail("checkpoint missing or empty: %s" % ckpt_path)
 
@@ -365,10 +502,11 @@ def main() -> int:
                 fail("wubu_ckpt_tool.py verify failed: %s" %
                      (vp.stderr or vp.stdout).strip())
 
-        print("PASS wizard_distill_gate: steps=%d control_bpc=%.4f student_bpc=%.4f "
-              "gain=%.4f max_bn2=%.4f mean_kl=%.4f roundtrip_err=%.2e "
-              "byte_exact_reload=true" %
-              (args.steps, control_bpc, student_bpc, bpc_gain, max_bn2, mean_kl, rt_err))
+        print("PASS wizard_distill_gate: steps=%d control_bpc=%.4f absorbed_bpc=%.4f "
+              "student_bpc=%.4f gain=%.4f retention_gain=%.4f max_bn2=%.4f "
+              "mean_kl=%.4f roundtrip_err=%.2e byte_exact_reload=true" %
+              (args.steps, control_bpc, absorbed_bpc, student_bpc, bpc_gain,
+               retention_gain, max_bn2, mean_kl, rt_err))
         return 0
     finally:
         if created:

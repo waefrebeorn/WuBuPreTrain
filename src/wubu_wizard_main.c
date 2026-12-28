@@ -196,7 +196,7 @@ static void wizard_print_usage(FILE *out)
         "  --curvature F --max-norm-ratio F --eps F\n"
         "  --power-iters N --max-rows N --target-row-offset N\n"
         "  --temperature F --alpha-kl F --alpha-repr F --probe-count N\n"
-        "  --min-bpc-gain F --bn2-max F --max-kl F --roundtrip-max-err F\n"
+        "  --min-bpc-gain F --min-retention-bpc-gain F --bn2-max F --max-kl F --roundtrip-max-err F\n"
         "  --help\n");
 }
 
@@ -352,6 +352,10 @@ static int set_cfg_kv(WuBuWizardTrainConfig *cfg, const char *key, const char *v
         if (parse_double(val, &d) != 0) return -1;
         cfg->min_bpc_gain = d; return 0;
     }
+    if (strcmp(key, "min_retention_bpc_gain") == 0) {
+        if (parse_double(val, &d) != 0) return -1;
+        cfg->min_retention_bpc_gain = d; return 0;
+    }
     if (strcmp(key, "max_bn2") == 0 || strcmp(key, "bn2_max") == 0) {
         if (parse_double(val, &d) != 0) return -1;
         cfg->max_bn2 = d; return 0;
@@ -429,11 +433,13 @@ static int write_report_json(const char *path, const WuBuWizardTrainConfig *cfg,
         "\"absorb_max_bn2\":%.9g,\"absorb_mean_norm\":%.9g,"
         "\"steps_run\":%llu,\"control_bpc\":%.9g,\"absorbed_bpc\":%.9g,"
         "\"student_bpc\":%.9g,\"bpc_gain\":%.9g,"
+        "\"retention_bpc_gain\":%.9g,"
         "\"initial_kl\":%.9g,\"mean_kl\":%.9g,\"max_bn2\":%.9g,"
         "\"final_train_loss\":%.9g,\"roundtrip_max_err\":%.9g,"
         "\"roundtrip_exact\":%s,\"byte_exact_reload\":%s,"
         "\"reloaded_params\":%llu,\"nan_inf_count\":%llu,"
-        "\"min_bpc_gain\":%.9g,\"bn2_max\":%.9g,\"max_kl\":%.9g,"
+        "\"min_bpc_gain\":%.9g,\"min_retention_bpc_gain\":%.9g,"
+        "\"bn2_max\":%.9g,\"max_kl\":%.9g,"
         "\"roundtrip_max_err_gate\":%.9g}\n",
         r->status, r->curvature,
         (unsigned long long)r->rows_absorbed,
@@ -441,13 +447,15 @@ static int write_report_json(const char *path, const WuBuWizardTrainConfig *cfg,
         r->absorb_max_bn2, r->absorb_mean_norm,
         (unsigned long long)r->steps_run, r->control_bpc, r->absorbed_bpc,
         r->student_bpc, r->bpc_gain,
+        r->retention_bpc_gain,
         r->initial_kl, r->mean_kl, r->max_bn2,
         r->final_train_loss, r->roundtrip_max_err,
         r->roundtrip_exact ? "true" : "false",
         r->byte_exact_reload ? "true" : "false",
         (unsigned long long)r->reloaded_params,
         (unsigned long long)r->nan_inf_count,
-        cfg->min_bpc_gain, cfg->max_bn2, cfg->max_kl, cfg->roundtrip_max_err);
+        cfg->min_bpc_gain, cfg->min_retention_bpc_gain,
+        cfg->max_bn2, cfg->max_kl, cfg->roundtrip_max_err);
     if (fp != stdout) fclose(fp);
     return 0;
 }
@@ -1412,10 +1420,13 @@ int main(int argc, char **argv)
     if (rc != 0) {
         fprintf(stderr,
                 "wubu_wizard_train: HARD GATE FAILED "
-                "(bpc_gain=%.6f min=%.6f max_bn2=%.6f gate=%.6f "
+                "(bpc_gain=%.6f min=%.6f retention_gain=%.6f retention_min=%.6f "
+                "max_bn2=%.6f gate=%.6f "
                 "mean_kl=%.6f gate=%.6f roundtrip_err=%.3e gate=%.3e "
                 "byte_exact_reload=%s)\n",
-                report.bpc_gain, cfg.min_bpc_gain, report.max_bn2, cfg.max_bn2,
+                report.bpc_gain, cfg.min_bpc_gain,
+                report.retention_bpc_gain, cfg.min_retention_bpc_gain,
+                report.max_bn2, cfg.max_bn2,
                 report.mean_kl, cfg.max_kl, report.roundtrip_max_err,
                 cfg.roundtrip_max_err,
                 report.byte_exact_reload ? "true" : "false");

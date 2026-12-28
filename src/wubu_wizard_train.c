@@ -89,11 +89,12 @@ void wubu_wizard_train_default_cfg(WuBuWizardTrainConfig *cfg)
     cfg->probe_count        = 8u;
 
     /* Hard gates (failing these is a loud error, never a warning). */
-    cfg->min_bpc_gain       = 0.05;
-    cfg->max_bn2            = 0.80;
-    cfg->bn2_guard_margin   = 0.08;
-    cfg->max_kl             = 0.10;
-    cfg->roundtrip_max_err  = 1e-6;
+    cfg->min_bpc_gain           = 0.05;
+    cfg->min_retention_bpc_gain = 0.0;
+    cfg->max_bn2                = 0.80;
+    cfg->bn2_guard_margin       = 0.08;
+    cfg->max_kl                 = 0.10;
+    cfg->roundtrip_max_err      = 1e-6;
 }
 
 int wubu_wizard_train_config_to_model(const WuBuWizardTrainConfig *cfg,
@@ -741,7 +742,8 @@ int wubu_wizard_train_run(const WuBuWizardTrainConfig *cfg,
     local.status = -1;
     if (!cfg) return -1;
     if (cfg->steps == 0u || cfg->batch_size == 0u || cfg->steps > 100000u) return -1;
-    if (!(cfg->min_bpc_gain >= 0.0) || !(cfg->max_bn2 > 0.0) || cfg->max_bn2 >= 1.0) return -1;
+    if (!(cfg->min_bpc_gain >= 0.0) || !(cfg->min_retention_bpc_gain >= 0.0) ||
+        !(cfg->max_bn2 > 0.0) || cfg->max_bn2 >= 1.0) return -1;
     if (!(cfg->max_kl >= 0.0) || !(cfg->roundtrip_max_err >= 0.0)) return -1;
 
     WuBuConfig scfg;
@@ -880,6 +882,7 @@ int wubu_wizard_train_run(const WuBuWizardTrainConfig *cfg,
     }
     local.student_bpc = student_bpc;
     local.bpc_gain = local.control_bpc - student_bpc;
+    local.retention_bpc_gain = local.absorbed_bpc - student_bpc;
 
     double kl_final = 0.0;
     if (wizard_measure_alignment_kl(&student, &teacher, cfg, val, val_len, &kl_final) != 0) {
@@ -921,7 +924,8 @@ int wubu_wizard_train_run(const WuBuWizardTrainConfig *cfg,
 
     /* 7. Hard numeric gates (fail loudly). */
     bool all_finite = isfinite(local.control_bpc) && isfinite(local.student_bpc) &&
-                      isfinite(local.bpc_gain) && isfinite(local.max_bn2) &&
+                      isfinite(local.bpc_gain) && isfinite(local.retention_bpc_gain) &&
+                      isfinite(local.max_bn2) &&
                       isfinite(local.mean_kl) && isfinite(local.initial_kl) &&
                       isfinite(local.absorbed_bpc) && isfinite(local.final_train_loss) &&
                       isfinite(local.roundtrip_max_err);
@@ -929,6 +933,7 @@ int wubu_wizard_train_run(const WuBuWizardTrainConfig *cfg,
     if (local.nan_inf_count != 0u) goto cleanup;
     if (local.max_bn2 >= cfg->max_bn2) goto cleanup;
     if (local.bpc_gain < cfg->min_bpc_gain) goto cleanup;
+    if (local.retention_bpc_gain < cfg->min_retention_bpc_gain) goto cleanup;
     if (local.mean_kl > cfg->max_kl) goto cleanup;
     if (local.roundtrip_max_err > cfg->roundtrip_max_err) goto cleanup;
     if (!local.roundtrip_exact) goto cleanup;
