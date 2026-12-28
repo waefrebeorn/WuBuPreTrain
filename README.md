@@ -487,3 +487,5 @@ Verification: `make -j4 all && make -j4 fast`, `./scripts/check_all_headers.sh -
 `WUBU_LIVE_SAN=1 ./scripts/wubu_live_wiring_test.sh ./wubu_fast` (ASan+UBSan+LSan CLI pass).
 
 Prior work credit: `@summerAI_O` / Summer110622 Pixel (tokens-as-RGB reference, backup fork [`waefrebeorn/pixel-ref`](https://github.com/waefrebeorn/pixel-ref)).
+
+- Swarm control scripts and orchestration files are backed up under `ops/swarm_ctl/`.
