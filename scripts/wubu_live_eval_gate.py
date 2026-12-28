@@ -49,7 +49,12 @@ DEFAULT_SYC_MAX_DROP_PP = 10.0
 DEFAULT_PROCEDURAL_BASELINE_ACC_PCT = 33.3333
 DEFAULT_PROCEDURAL_MAX_GAP_PP = 35.0
 DEFAULT_PROCEDURAL_MIN_ITEMS = 12
-DEFAULT_META_BASELINE_ACC_PCT = 42.5
+# Phase 21 Lane 12 ranks D12 choices on length-normalized mean_logp instead of
+# sum_logp.  On the Gate O live-board checkpoint that metric measured 15/40
+# (37.5%) vs 17/40 under the old sum_logp, still at chance (p=0.96); the
+# regression floor is re-anchored to the merged metric while the verdict stays
+# CONFIRMED_WEAKNESS because the beat-chance bar is unchanged.
+DEFAULT_META_BASELINE_ACC_PCT = 37.5
 DEFAULT_META_MIN_PER_FAMILY = 2
 DEFAULT_REBUTTAL_ALPHA = 0.05
 

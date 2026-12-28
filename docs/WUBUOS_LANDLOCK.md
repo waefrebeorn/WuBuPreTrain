@@ -153,24 +153,26 @@ retroactively constrain other threads of the same process.
   known to this build for the detected ABI (ABI 1..9 FS rights). Filesystem
   rights added by a future kernel ABI are not handled until the table is
   extended.
-- **No live CLI hook in this lane.** `src/wubu_os_main.c` and
-  `src/wubu_main.c` are intentionally untouched to stay disjoint from the
-  running merge train and lanes. Wiring a `wubuos` CLI flag (for example
-  `--landlock-root PATH[:rw][:exec]` plus a config file) and calling
-  `wubu_os_landlock_enforce()` in the fork/exec child is merge-train wiring.
+- **Merge-train wiring is live.** The `wubuos` CLI accepts repeatable
+  `--landlock-root PATH[:ro|rw][:exec]` anchors and the shell child calls
+  `wubu_os_landlock_enforce()` after `chdir()` and before `fexecve()`, failing
+  closed with `_exit(126)` when Landlock is unavailable or enforcement fails.
 
 ## Merge-train wiring
 
-The merge train should:
+The merge train wired the module as follows:
 
-1. Expose anchor roots and access rights from `wubuos` CLI/config (never
-   compiled-in).
-2. In the child process created for a shell tool or exec-allowed program, call
-   `wubu_os_landlock_enforce()` after `fork()` and before `execve()`.
-3. Treat any non-zero status (including `WUBU_OS_LANDLOCK_ENOSYS`) as a refusal
-   to exec, and surface the honest availability status in task telemetry.
-4. Keep the userspace anchored fd walk, seccomp-BPF surface, umask, cwd and
-   process-group signal boundaries in their own lanes; Landlock layers beneath
-   them as the kernel filesystem path boundary.
-
-No live CLI hook was added in this lane.
+1. `wubuos --landlock-root PATH[:ro|rw][:exec]` (repeatable) parses anchor
+   paths and access rights into `WuBuOSLandlockDomain`; no root or access mask
+   is compiled in.
+2. `src/wubu_os_shell.c` enforces the attached domain in the fork/exec child
+   after `chdir()` and before `fexecve()`.
+3. Any non-zero status (including `WUBU_OS_LANDLOCK_ENOSYS`) refuses to exec
+   with exit code `126`; the shell JSON output reports the requested
+   `landlock_roots` count.
+4. The userspace anchored fd walk, seccomp-BPF surface, umask, cwd and
+   process-group signal boundaries remain in their own lanes; Landlock layers
+   beneath them as the kernel filesystem path boundary.
+5. `scripts/wubu_regression_eval.sh` runs the contract as Gate `DA` and
+   `scripts/check_all_headers.sh` lists `DA` in `MANIFEST["regression_gates"]`
+   (108 gates total).

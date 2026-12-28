@@ -482,6 +482,8 @@ static void test_sampled_marker_is_not_a_leak(void)
     cfg.seed = 42u;
     /* Invariant coverage: record the measured BPC delta, no win claimed. */
     cfg.min_bpc_gain = -1000.0;
+    /* This test covers feedback-marker isolation, not the consensus gate. */
+    cfg.consensus_samples = 0u;
 
     WuBuWizardSelfTeacherReport rep;
     memset(&rep, 0, sizeof(rep));

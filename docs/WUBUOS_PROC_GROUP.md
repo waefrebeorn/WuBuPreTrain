@@ -118,10 +118,24 @@ the same request sequence therefore produce the same digest; a different
 
 ## Merge-train wiring
 
-No `wubuos` CLI flag is added in this lane (`src/wubu_os_main.c` and
-`src/wubu_main.c` are intentionally untouched). A dedicated entry
-`src/wubu_os_proc_group_cli.c` (built as `wubu_os_proc_group_cli`) exercises
-the module from the command line and emits one JSON decision per request:
+The merge train wired the module into the live `wubuos` shell path:
+
+1. `wubuos --proc-group [--proc-group-task N]` builds a `WuBuOSProcGroup` and
+   attaches it to the shell session (`WuBuOSShellSession` / `wubu_os_shell_session_attach_proc_group`).
+2. `src/wubu_os_shell.c` establishes each command child's process group with
+   `setpgid(child, child)` and enrolls `(task_id, child_pid)` before execution;
+   the task is released after reaping.
+3. Manager cleanup signals (timeout, cancellation, owner exit and orphan
+   reaping) route through `wubu_os_proc_group_killpg()`, so a denied request
+   never reaches `kill(2)`.
+4. `scripts/wubu_regression_eval.sh` runs the contract as Gate `CZ` and
+   `scripts/check_all_headers.sh` lists `CZ` in `MANIFEST["regression_gates"]`
+   (108 gates total).
+
+**Honest scope:** shell-internal `kill` builtins executed inside an
+allow-listed interpreter are not intercepted by this C hook; the module
+governs the spawn/cleanup boundary and every direct call to its API. The
+standalone CLI entry remains available for request-level checks:
 
 ```
 wubu_os_proc_group_cli --task 101:1000 --member 101:1001 --task 202:2000 \
@@ -131,23 +145,14 @@ wubu_os_proc_group_cli --task 101:1000 --member 101:1001 --task 202:2000 \
 The entry is registered as its own `ENTRY_MODULES` root in
 `scripts/wubu_plumber_check.py`, and the module is listed in
 `DEFAULT_GATE_ONLY_MODULES` in `scripts/wubu_wiring_audit.py` (the same pattern
-used by `wubu_os_restricted_view`). The merge train can wire the module as
-follows:
+used by `wubu_os_restricted_view`).
 
-1. Establish each task's process group at spawn (`setpgid(child, child)`) and
-   enroll `(task_id, child_pid)` in the confinement table held by the session.
-2. Register every forked descendant's pid with
-   `wubu_os_proc_group_add_member` and remove it when reaped. A descendant that
-   calls `setsid()` must be reported as an escape to the process-mediation
-   layer rather than silently accepted.
-3. Route every agent-initiated `kill`, `killpg` and `setpgid` through
-   `wubu_os_proc_group_signal` / `_killpg` / `_setpgid`; a denied call never
-   reaches the kernel.
-4. Append the trace entries to the wizard-training JSONL and add a
-   `gate_wubuos_run` entry in `scripts/wubu_regression_eval.sh` plus the
-   matching gate id to `MANIFEST["regression_gates"]` in
-   `scripts/check_all_headers.sh`.
-5. Fold `eval-wubuos-proc-group` into `eval-regress`.
+**Still open for a future lane:** registering every forked descendant pid with
+`wubu_os_proc_group_add_member` as it is discovered, routing agent-initiated
+`kill`/`killpg`/`setpgid` requests that happen inside a shell interpreter
+through the module, reporting `setsid()` escapes to process mediation, and
+appending the trace entries to the wizard-training JSONL. Gate `CZ` covers the
+module contract, not those interpreter-internal paths.
 
 ## Measured results (this worktree)
 

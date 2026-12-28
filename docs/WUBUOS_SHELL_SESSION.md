@@ -245,7 +245,15 @@ make test_wubu_os_exec_allow_san && ./test_wubu_os_exec_allow_san --gate
   **not confined** (the implicit interpreter-only view gates the launch, and the
   child keeps the host `PATH`). The merge train wires `--exec-root` /
   `--exec-allow` / `--exec-interpreter` and `--seccomp*` into the `wubuos` CLI
-  (`src/wubu_os_main.c`, `src/wubu_os_shell.c`; Gates `CW`/`CX`/`CY`).
+  (`src/wubu_os_main.c`, `src/wubu_os_shell.c`; Gates `CW`/`CX`/`CY`). It also
+  wires repeatable `--landlock-root PATH[:ro|rw][:exec]` anchors into the shell
+  child (enforced after `chdir` and before `fexecve`, fail-closed exit 126;
+  Gate `DA`) and `--proc-group [--proc-group-task N]`, which enrolls each
+  command child's process group before execution and routes manager cleanup
+  signals through `wubu_os_proc_group_killpg()` (Gate `CZ`; shell-internal
+  `kill` builtins remain outside this hook). The quoted `trap '...' EXIT`
+  bypass was re-verified on this merge train: the CLI denies the action with
+  `exit_code=126` and does not create the outside marker file.
 * **Tokenizer is not a full POSIX shell parser.** It handles quoting and common
   operators (`;`, `&&`, `||`, `|`, `&`, redirections) and rejects `$`,
   backtick and backslash unless `allow_env_expansion` is enabled. Path tokens

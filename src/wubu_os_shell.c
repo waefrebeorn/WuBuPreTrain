@@ -1362,13 +1362,29 @@ static uint64_t shell_rusage_cpu_us(const struct rusage *ru)
     return sec * 1000000ull + usec;
 }
 
+/* Signal the command process group.  When a process-group confinement table
+ * is attached, the signal is checked and routed through the module so a denied
+ * request never reaches kill(2). */
+static void shell_signal_group(WuBuOSShellSession *s, pid_t pgid, int sig)
+{
+    if (pgid <= 0) return;
+    if (s->proc_group) {
+        WuBuOSProcGroupDecision decision;
+        (void)wubu_os_proc_group_killpg(s->proc_group, s->proc_group_task_id,
+                                        (int32_t)pgid, sig, &decision);
+        return;
+    }
+    (void)kill(-pgid, sig);
+}
+
 /* Kill the whole process group and reap every descendant reparented to us. */
-static uint64_t shell_reap_group(pid_t pgid, pid_t direct_pid, bool *leftover)
+static uint64_t shell_reap_group(WuBuOSShellSession *s, pid_t pgid,
+                                 pid_t direct_pid, bool *leftover)
 {
     uint64_t reaped = 0u;
 
     for (int attempt = 0; attempt < 400; attempt++) {
-        if (pgid > 0) (void)kill(-pgid, SIGKILL);
+        if (pgid > 0) shell_signal_group(s, pgid, SIGKILL);
         bool any = false;
         for (;;) {
             int st = 0;
@@ -1464,6 +1480,13 @@ static int shell_exec_command(WuBuOSShellSession *s, const char *cmd,
         (void)setrlimit(RLIMIT_CORE, &rl);
 
         if (chdir(s->cwd_abs) != 0) _exit(126);
+        if (s->landlock_domain) {
+            WuBuOSLandlockReport lrep;
+            if (wubu_os_landlock_enforce(s->landlock_domain, &lrep) !=
+                WUBU_OS_LANDLOCK_OK) {
+                _exit(126);
+            }
+        }
         if (s->seccomp_policy &&
             wubu_os_seccomp_install(s->seccomp_policy) != WUBU_OS_SECCOMP_OK) {
             _exit(126);
@@ -1480,11 +1503,26 @@ static int shell_exec_command(WuBuOSShellSession *s, const char *cmd,
     close(pfd[1]);
 
     pid_t pgid = pid;
+    if (s->proc_group) {
+        if (wubu_os_proc_group_enroll_task(s->proc_group,
+                                           s->proc_group_task_id,
+                                           (int32_t)pgid) !=
+            WUBU_OS_PROC_GROUP_OK) {
+            (void)kill(-pgid, SIGKILL);
+            (void)waitpid(pid, NULL, 0);
+            close(pfd[0]);
+            return WUBU_OS_SHELL_ESTATE;
+        }
+    }
     char *capture = (char *)malloc(s->cfg.max_output_bytes);
     if (!capture) {
-        (void)kill(-pgid, SIGKILL);
+        shell_signal_group(s, pgid, SIGKILL);
         (void)waitpid(pid, NULL, 0);
         close(pfd[0]);
+        if (s->proc_group) {
+            (void)wubu_os_proc_group_release_task(s->proc_group,
+                                                  s->proc_group_task_id);
+        }
         return WUBU_OS_SHELL_ESTATE;
     }
     size_t cap = s->cfg.max_output_bytes;
@@ -1507,7 +1545,7 @@ static int shell_exec_command(WuBuOSShellSession *s, const char *cmd,
                 if (!killed) {
                     /* Owner exited: terminate background descendants so the
                      * output pipe closes and no orphan survives the command. */
-                    (void)kill(-pgid, SIGKILL);
+                    shell_signal_group(s, pgid, SIGKILL);
                     killed = true;
                 }
                 drain_deadline = shell_now_us() + 500000ull;
@@ -1517,14 +1555,14 @@ static int shell_exec_command(WuBuOSShellSession *s, const char *cmd,
             if (__atomic_load_n(&s->cancel_requested, __ATOMIC_RELAXED)) {
                 cancelled = true;
                 if (!killed) {
-                    (void)kill(-pgid, SIGKILL);
+                    shell_signal_group(s, pgid, SIGKILL);
                     killed = true;
                     drain_deadline = shell_now_us() + 500000ull;
                 }
             } else if (shell_now_us() >= deadline) {
                 timed_out = true;
                 if (!killed) {
-                    (void)kill(-pgid, SIGKILL);
+                    shell_signal_group(s, pgid, SIGKILL);
                     killed = true;
                     drain_deadline = shell_now_us() + 500000ull;
                 }
@@ -1585,7 +1623,11 @@ static int shell_exec_command(WuBuOSShellSession *s, const char *cmd,
     close(pfd[0]);
 
     bool leftover = false;
-    uint64_t orphans = shell_reap_group(pgid, pid, &leftover);
+    uint64_t orphans = shell_reap_group(s, pgid, pid, &leftover);
+    if (s->proc_group) {
+        (void)wubu_os_proc_group_release_task(s->proc_group,
+                                              s->proc_group_task_id);
+    }
     s->stats.orphan_reaped += orphans;
     if (leftover) s->stats.orphan_process_count++;
 
@@ -1804,6 +1846,24 @@ int wubu_os_shell_session_attach_seccomp(WuBuOSShellSession *session,
     return WUBU_OS_SHELL_OK;
 }
 
+int wubu_os_shell_session_attach_landlock(WuBuOSShellSession *session,
+                                          WuBuOSLandlockDomain *domain)
+{
+    if (!session || !session->ready) return WUBU_OS_SHELL_ESTATE;
+    session->landlock_domain = domain;
+    return WUBU_OS_SHELL_OK;
+}
+
+int wubu_os_shell_session_attach_proc_group(WuBuOSShellSession *session,
+                                            WuBuOSProcGroup *group,
+                                            uint64_t task_id)
+{
+    if (!session || !session->ready) return WUBU_OS_SHELL_ESTATE;
+    session->proc_group = group;
+    session->proc_group_task_id = task_id;
+    return WUBU_OS_SHELL_OK;
+}
+
 int wubu_os_shell_session_cancel(WuBuOSShellSession *session)
 {
     if (!session) return WUBU_OS_SHELL_EINVAL;
@@ -1830,6 +1890,9 @@ int wubu_os_shell_session_close(WuBuOSShellSession *session)
     }
     session->exec_allow = NULL;
     session->seccomp_policy = NULL;
+    session->landlock_domain = NULL;
+    session->proc_group = NULL;
+    session->proc_group_task_id = 0u;
     session->exec_path_ready = false;
     session->ready = false;
     return WUBU_OS_SHELL_OK;
