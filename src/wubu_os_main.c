@@ -16,6 +16,7 @@
 #include "wubu_os_fs_journal.h"
 #include "wubu_os_step_perm.h"
 #include "wubu_os_resume.h"
+#include "wubu_wizard_trace_ingest.h"
 
 #include <errno.h>
 #include <math.h>
@@ -43,6 +44,7 @@ static void print_usage(FILE *f)
         "  wubuos --fs-journal [--fs-op OP] [fs-journal options]\n"
         "  wubuos --step-perm [--step-perm-steps N] [--step-perm-journal PATH]\n"
         "  wubuos --resume-demo [--resume-path PATH]\n"
+        "  wubuos --wizard-trace-ingest PATH [--wizard-trace-out PATH]\n"
         "\n"
         "Options:\n"
         "  --queue-depth N            bounded scheduler queue (power of two)\n"
@@ -284,6 +286,21 @@ typedef struct {
     const char *step_perm_journal;
     bool resume_demo;
     const char *resume_path;
+    const char *wizard_trace_ingest;
+    const char *wizard_trace_out;
+    const char *wizard_trace_owner;
+    const char *wizard_trace_task;
+    const char *wizard_trace_head;
+    uint64_t wizard_trace_min_step;
+    uint64_t wizard_trace_max_step;
+    uint64_t wizard_trace_max_records;
+    uint64_t wizard_trace_expect_records;
+    bool wizard_trace_has_owner;
+    bool wizard_trace_has_task;
+    bool wizard_trace_has_min_step;
+    bool wizard_trace_has_max_step;
+    bool wizard_trace_has_max_records;
+    bool wizard_trace_has_expect_records;
 } WuBuOSTrainCli;
 
 static void fs_print_stats(FILE *f, const WuBuOSFsJournal *j)
@@ -624,6 +641,45 @@ static int run_step_perm_mode(uint32_t steps, const char *journal_path)
     wubu_os_step_perm_destroy(&engine);
     wubu_os_step_perm_plan_free(&plan);
     return ok ? 0 : 1;
+}
+
+static int run_wizard_trace_ingest_mode(const WuBuOSTrainCli *t)
+{
+    if (!t || !t->wizard_trace_ingest || t->wizard_trace_ingest[0] == '\0') return 2;
+    WuBuWizardTraceIngestConfig cfg;
+    wubu_wizard_trace_default_config(&cfg);
+    if (t->wizard_trace_has_owner) cfg.owner = t->wizard_trace_owner;
+    if (t->wizard_trace_has_task) cfg.task_id = t->wizard_trace_task;
+    if (t->wizard_trace_has_min_step) cfg.min_step = t->wizard_trace_min_step;
+    if (t->wizard_trace_has_max_step) cfg.max_step = t->wizard_trace_max_step;
+    if (t->wizard_trace_has_max_records) cfg.max_records = t->wizard_trace_max_records;
+    if (t->wizard_trace_has_expect_records) {
+        cfg.expected_records = t->wizard_trace_expect_records;
+    }
+    uint8_t pinned[WUBU_OS_RESUME_SHA256_BYTES];
+    if (t->wizard_trace_head && t->wizard_trace_head[0]) {
+        if (wubu_wizard_trace_parse_hex(t->wizard_trace_head, pinned) !=
+            WUBU_WIZARD_TRACE_OK) {
+            fprintf(stderr, "wubuos: --wizard-trace-head must be 64 hex chars\n");
+            return 2;
+        }
+        cfg.pin_head = true;
+        cfg.expected_head_hash = pinned;
+    }
+    char default_out[600];
+    const char *out = (t->wizard_trace_out && t->wizard_trace_out[0])
+                          ? t->wizard_trace_out : default_out;
+    if (!t->wizard_trace_out || t->wizard_trace_out[0] == '\0') {
+        snprintf(default_out, sizeof(default_out), "%s.corpus",
+                 t->wizard_trace_ingest);
+    }
+    int rc = wubu_wizard_trace_ingest_cli(&cfg, t->wizard_trace_ingest, out, stdout);
+    if (rc != WUBU_WIZARD_TRACE_OK) {
+        fprintf(stderr, "wubuos: wizard trace ingest rejected (%s, rc=%d)\n",
+                wubu_wizard_trace_status_name(rc), rc);
+        return 1;
+    }
+    return 0;
 }
 
 static int run_resume_mode(const char *path_in)
@@ -1037,6 +1093,39 @@ static int parse_cli(int argc, char **argv, WuBuOSConfig *cfg,
         } else if (strcmp(a, "--resume-path") == 0) {
             if (i + 1 >= argc) return -1;
             train->resume_path = argv[++i];
+        } else if (strcmp(a, "--wizard-trace-ingest") == 0) {
+            if (i + 1 >= argc) return -1;
+            train->wizard_trace_ingest = argv[++i];
+        } else if (strcmp(a, "--wizard-trace-out") == 0) {
+            if (i + 1 >= argc) return -1;
+            train->wizard_trace_out = argv[++i];
+        } else if (strcmp(a, "--wizard-trace-owner") == 0) {
+            if (i + 1 >= argc) return -1;
+            train->wizard_trace_owner = argv[++i];
+            train->wizard_trace_has_owner = true;
+        } else if (strcmp(a, "--wizard-trace-task") == 0) {
+            if (i + 1 >= argc) return -1;
+            train->wizard_trace_task = argv[++i];
+            train->wizard_trace_has_task = true;
+        } else if (strcmp(a, "--wizard-trace-head") == 0) {
+            if (i + 1 >= argc) return -1;
+            train->wizard_trace_head = argv[++i];
+        } else if (strcmp(a, "--wizard-trace-min-step") == 0) {
+            if (i + 1 >= argc || parse_u64(argv[++i], &train->wizard_trace_min_step) != 0)
+                return -1;
+            train->wizard_trace_has_min_step = true;
+        } else if (strcmp(a, "--wizard-trace-max-step") == 0) {
+            if (i + 1 >= argc || parse_u64(argv[++i], &train->wizard_trace_max_step) != 0)
+                return -1;
+            train->wizard_trace_has_max_step = true;
+        } else if (strcmp(a, "--wizard-trace-max-records") == 0) {
+            if (i + 1 >= argc || parse_u64(argv[++i], &train->wizard_trace_max_records) != 0)
+                return -1;
+            train->wizard_trace_has_max_records = true;
+        } else if (strcmp(a, "--wizard-trace-expect-records") == 0) {
+            if (i + 1 >= argc || parse_u64(argv[++i], &train->wizard_trace_expect_records) != 0)
+                return -1;
+            train->wizard_trace_has_expect_records = true;
         } else {
             fprintf(stderr, "wubuos: unknown option '%s'\n", a);
             return -1;
@@ -1351,6 +1440,9 @@ int main(int argc, char **argv)
     }
     if (train_cli.resume_demo) {
         return run_resume_mode(train_cli.resume_path);
+    }
+    if (train_cli.wizard_trace_ingest) {
+        return run_wizard_trace_ingest_mode(&train_cli);
     }
 
     if (gym_mode != GYM_MODE_NONE) {

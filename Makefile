@@ -125,6 +125,7 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_wizard_shard.c \
         src/wubu_wizard_train.c \
         src/wubu_wizard_distill.c \
+        src/wubu_wizard_trace_ingest.c \
         src/wubu_mother_seed_live.c \
         src/wubu_elastic_loop.c \
         src/wubu_hive_mesh.c \
@@ -159,7 +160,7 @@ TEST_EXTRA_SRCS := src/wubu_ball_moe.c \
 TEST_SUITES := aether_sync anti_larp ball_moe ball_ssm ball_ttc bitball byte_patch curriculum dory_mother_seed \
                fastgemm flex_infer flex_train hive_mesh hyper_rl kernels kv_recall kvfs_pager live_rl math_plato_distill mla_canvas \
                mother_seed_live mtp_spec nemo_data nemo_guard_eval nemo_gym nemo_opt nemo_speech omni_bridge omni_reason omni_systems omni_unify omni_world physics_scale physics_bidir_live \
-               plato_absorb riemann_opt rlvr_kvfs_tool standards_gate wizard_distill wizard_geodesic_blend wizard_self_teacher wizard_train wubu_gpu_backend \
+               plato_absorb riemann_opt rlvr_kvfs_tool standards_gate wizard_distill wizard_geodesic_blend wizard_self_teacher wizard_train wizard_trace_ingest wubu_gpu_backend \
                wubu_os wubu_os_agent wubu_os_fs_journal wubu_os_resume wubu_os_tool_rl wubu_os_shell wubu_os_step_perm wubu_pretrain fastpath plumber_e2e
 TEST_BINS        := $(addprefix test_,$(TEST_SUITES))
 TEST_SAN_BINS    := $(addsuffix _san,$(TEST_BINS))

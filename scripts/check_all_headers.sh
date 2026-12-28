@@ -118,6 +118,7 @@ MANIFEST = {
         "wubu_tiling.h",
         "wubu_wizard_distill.h",
         "wubu_wizard_shard.h",
+        "wubu_wizard_trace_ingest.h",
         "wubu_wizard_train.h",
     ],
     "regression_gates": [
