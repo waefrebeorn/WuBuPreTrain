@@ -116,6 +116,7 @@ MANIFEST = {
         "wubu_os_restricted_view.h",
         "wubu_os_resume.h",
         "wubu_os_schedule_restore.h",
+        "wubu_os_seccomp.h",
         "wubu_os_shell.h",
         "wubu_os_skill_admit.h",
         "wubu_os_step_perm.h",
