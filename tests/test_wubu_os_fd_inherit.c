@@ -344,14 +344,14 @@ int main(int argc, char **argv)
         const WuBuOSFdInheritDecision *d = &plan_main.decisions[i];
         if ((int)d->fd == report_pipe[1]) {
             d_allow_ok = (d->action == WUBU_OS_FD_ACTION_ALLOW) &&
-                         (d->reason == WUBU_OS_FD_REASON_PASSED) &&
+                         (d->reason == WUBU_OS_FD_INHERIT_REASON_PASSED) &&
                          (d->owner_task == args.task_id);
         } else if ((int)d->fd == fd_secret) {
             d_secret_ok = (d->action == WUBU_OS_FD_ACTION_CLOSE) &&
-                          (d->reason == WUBU_OS_FD_REASON_UNLISTED);
+                          (d->reason == WUBU_OS_FD_INHERIT_REASON_UNLISTED);
         } else if ((int)d->fd == fd_other) {
             d_other_ok = (d->action == WUBU_OS_FD_ACTION_CLOSE) &&
-                         (d->reason == WUBU_OS_FD_REASON_CROSS_TASK);
+                         (d->reason == WUBU_OS_FD_INHERIT_REASON_CROSS_TASK);
         }
     }
     check(d_allow_ok && d_secret_ok && d_other_ok,
@@ -572,7 +572,7 @@ int main(int argc, char **argv)
             wubu_os_fd_inherit_trace_get(&eng_leak, i);
         if (t && t->stage == WUBU_OS_FD_STAGE_VERIFY &&
             t->action == WUBU_OS_FD_ACTION_DENY &&
-            t->reason == WUBU_OS_FD_REASON_LEAK) {
+            t->reason == WUBU_OS_FD_INHERIT_REASON_LEAK) {
             verify_leak_trace = true;
         }
     }

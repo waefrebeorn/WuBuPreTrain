@@ -49,6 +49,12 @@ static void print_usage(FILE *f)
         "  wubuos --vmem | --note-prov | --fd-table | --mediate | --schedule-restore\n"
         "  wubuos --trusted-clock | --task-stop | --error-channel | --perm-monitor\n"
         "  wubuos --skill-admit | --egress | --token-quota\n"
+        "  wubuos --config-integrity | --sender-auth | --effect-txn | --principal\n"
+        "  wubuos --driver-desc | --schema-contract | --audit-log | --secret-isolation\n"
+        "  wubuos --approval-bind | --resource-quota | --path-revalidate | --namespace\n"
+        "  wubuos --env-sanitize | --resolved-egress | --fd-inherit | --temp-create\n"
+        "  wubuos --create-mode | --hardlink | --core-dump | --symlink | --rename\n"
+        "  wubuos --unlink | --mkdir | --truncate | --chmod | --rmdir | --cwd | --umask\n"
         "  wubuos --restricted-view [--restricted-root DIR] [--restricted-path PATH]\n"
         "  wubuos --wizard-trace-ingest PATH [--wizard-trace-out PATH]\n"
         "\n"
@@ -1159,8 +1165,35 @@ static int parse_cli(int argc, char **argv, WuBuOSConfig *cfg,
             train->wiring_mode = WUBU_OS_TRAIN_MODE_SKILL_ADMIT;
         } else if (strcmp(a, "--egress") == 0) {
             train->wiring_mode = WUBU_OS_TRAIN_MODE_EGRESS_POLICY;
-        } else if (strcmp(a, "--token-quota") == 0) {
-            train->wiring_mode = WUBU_OS_TRAIN_MODE_TOKEN_QUOTA;
+        } else if (strcmp(a, "--config-integrity") == 0) {
+            train->wiring_mode = WUBU_OS_TRAIN_MODE_CONFIG_INTEGRITY;        } else if (strcmp(a, "--sender-auth") == 0) {
+            train->wiring_mode = WUBU_OS_TRAIN_MODE_SENDER_AUTH;        } else if (strcmp(a, "--effect-txn") == 0) {
+            train->wiring_mode = WUBU_OS_TRAIN_MODE_EFFECT_TXN;        } else if (strcmp(a, "--principal") == 0) {
+            train->wiring_mode = WUBU_OS_TRAIN_MODE_PRINCIPAL;        } else if (strcmp(a, "--driver-desc") == 0) {
+            train->wiring_mode = WUBU_OS_TRAIN_MODE_DRIVER_DESC;        } else if (strcmp(a, "--schema-contract") == 0) {
+            train->wiring_mode = WUBU_OS_TRAIN_MODE_SCHEMA_CONTRACT;        } else if (strcmp(a, "--audit-log") == 0) {
+            train->wiring_mode = WUBU_OS_TRAIN_MODE_AUDIT_LOG;        } else if (strcmp(a, "--secret-isolation") == 0) {
+            train->wiring_mode = WUBU_OS_TRAIN_MODE_SECRET_ISOLATION;        } else if (strcmp(a, "--approval-bind") == 0) {
+            train->wiring_mode = WUBU_OS_TRAIN_MODE_APPROVAL_BIND;        } else if (strcmp(a, "--resource-quota") == 0) {
+            train->wiring_mode = WUBU_OS_TRAIN_MODE_RESOURCE_QUOTA;        } else if (strcmp(a, "--path-revalidate") == 0) {
+            train->wiring_mode = WUBU_OS_TRAIN_MODE_PATH_REVALIDATE;        } else if (strcmp(a, "--namespace") == 0) {
+            train->wiring_mode = WUBU_OS_TRAIN_MODE_NAMESPACE;        } else if (strcmp(a, "--env-sanitize") == 0) {
+            train->wiring_mode = WUBU_OS_TRAIN_MODE_ENV_SANITIZE;        } else if (strcmp(a, "--resolved-egress") == 0) {
+            train->wiring_mode = WUBU_OS_TRAIN_MODE_RESOLVED_EGRESS;        } else if (strcmp(a, "--fd-inherit") == 0) {
+            train->wiring_mode = WUBU_OS_TRAIN_MODE_FD_INHERIT;        } else if (strcmp(a, "--temp-create") == 0) {
+            train->wiring_mode = WUBU_OS_TRAIN_MODE_TEMP_CREATE;        } else if (strcmp(a, "--create-mode") == 0) {
+            train->wiring_mode = WUBU_OS_TRAIN_MODE_CREATE_MODE;        } else if (strcmp(a, "--hardlink") == 0) {
+            train->wiring_mode = WUBU_OS_TRAIN_MODE_HARDLINK;        } else if (strcmp(a, "--core-dump") == 0) {
+            train->wiring_mode = WUBU_OS_TRAIN_MODE_CORE_DUMP;        } else if (strcmp(a, "--symlink") == 0) {
+            train->wiring_mode = WUBU_OS_TRAIN_MODE_SYMLINK;        } else if (strcmp(a, "--rename") == 0) {
+            train->wiring_mode = WUBU_OS_TRAIN_MODE_RENAME;        } else if (strcmp(a, "--unlink") == 0) {
+            train->wiring_mode = WUBU_OS_TRAIN_MODE_UNLINK;        } else if (strcmp(a, "--mkdir") == 0) {
+            train->wiring_mode = WUBU_OS_TRAIN_MODE_MKDIR;        } else if (strcmp(a, "--truncate") == 0) {
+            train->wiring_mode = WUBU_OS_TRAIN_MODE_TRUNCATE;        } else if (strcmp(a, "--chmod") == 0) {
+            train->wiring_mode = WUBU_OS_TRAIN_MODE_CHMOD;        } else if (strcmp(a, "--rmdir") == 0) {
+            train->wiring_mode = WUBU_OS_TRAIN_MODE_RMDIR;        } else if (strcmp(a, "--cwd") == 0) {
+            train->wiring_mode = WUBU_OS_TRAIN_MODE_CWD;        } else if (strcmp(a, "--umask") == 0) {
+            train->wiring_mode = WUBU_OS_TRAIN_MODE_UMASK;
         } else if (strcmp(a, "--wizard-trace-ingest") == 0) {
             if (i + 1 >= argc) return -1;
             train->wizard_trace_ingest = argv[++i];

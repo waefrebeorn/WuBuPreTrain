@@ -111,12 +111,12 @@ const char *wubu_os_fd_inherit_action_name(uint8_t action)
 const char *wubu_os_fd_inherit_reason_name(uint8_t reason)
 {
     switch (reason) {
-    case WUBU_OS_FD_REASON_PASSED:       return "passed";
-    case WUBU_OS_FD_REASON_UNLISTED:     return "unlisted";
-    case WUBU_OS_FD_REASON_CROSS_TASK:   return "cross_task";
-    case WUBU_OS_FD_REASON_CLOSE_FAILED: return "close_failed";
-    case WUBU_OS_FD_REASON_LEAK:         return "leak";
-    case WUBU_OS_FD_REASON_INVALID:      return "invalid";
+    case WUBU_OS_FD_INHERIT_REASON_PASSED:       return "passed";
+    case WUBU_OS_FD_INHERIT_REASON_UNLISTED:     return "unlisted";
+    case WUBU_OS_FD_INHERIT_REASON_CROSS_TASK:   return "cross_task";
+    case WUBU_OS_FD_INHERIT_REASON_CLOSE_FAILED: return "close_failed";
+    case WUBU_OS_FD_INHERIT_REASON_LEAK:         return "leak";
+    case WUBU_OS_FD_INHERIT_REASON_INVALID:      return "invalid";
     default: return "unknown";
     }
 }
@@ -382,14 +382,14 @@ int wubu_os_fd_inherit_plan_compile(WuBuOSFdInheritEngine *engine,
         engine->stats.fail_closed++;
         trace_append(engine, UINT32_MAX, spec->task_id,
                      WUBU_OS_FD_STAGE_PLAN, WUBU_OS_FD_ACTION_DENY,
-                     WUBU_OS_FD_REASON_INVALID);
+                     WUBU_OS_FD_INHERIT_REASON_INVALID);
         return WUBU_OS_FD_INHERIT_EDENIED;
     }
     if (spec->pass_count > cfg->max_pass_fds) {
         engine->stats.fail_closed++;
         trace_append(engine, UINT32_MAX, spec->task_id,
                      WUBU_OS_FD_STAGE_PLAN, WUBU_OS_FD_ACTION_DENY,
-                     WUBU_OS_FD_REASON_INVALID);
+                     WUBU_OS_FD_INHERIT_REASON_INVALID);
         return WUBU_OS_FD_INHERIT_EBOUND;
     }
     if (spec->pass_count > 0u && !spec->pass) {
@@ -424,7 +424,7 @@ int wubu_os_fd_inherit_plan_compile(WuBuOSFdInheritEngine *engine,
             engine->stats.fail_closed++;
             trace_append(engine, fd_to_u32(p->fd), p->owner_task,
                          WUBU_OS_FD_STAGE_PLAN, WUBU_OS_FD_ACTION_DENY,
-                         WUBU_OS_FD_REASON_CROSS_TASK);
+                         WUBU_OS_FD_INHERIT_REASON_CROSS_TASK);
             wubu_os_fd_inherit_plan_free(out);
             return WUBU_OS_FD_INHERIT_EDENIED;
         }
@@ -445,7 +445,7 @@ int wubu_os_fd_inherit_plan_compile(WuBuOSFdInheritEngine *engine,
                     trace_append(engine, fd_to_u32(p->fd),
                                  spec->open[k].owner_task,
                                  WUBU_OS_FD_STAGE_PLAN, WUBU_OS_FD_ACTION_DENY,
-                                 WUBU_OS_FD_REASON_CROSS_TASK);
+                                 WUBU_OS_FD_INHERIT_REASON_CROSS_TASK);
                     wubu_os_fd_inherit_plan_free(out);
                     return WUBU_OS_FD_INHERIT_EDENIED;
                 }
@@ -455,7 +455,7 @@ int wubu_os_fd_inherit_plan_compile(WuBuOSFdInheritEngine *engine,
                 engine->stats.fail_closed++;
                 trace_append(engine, fd_to_u32(p->fd), p->owner_task,
                              WUBU_OS_FD_STAGE_PLAN, WUBU_OS_FD_ACTION_DENY,
-                             WUBU_OS_FD_REASON_INVALID);
+                             WUBU_OS_FD_INHERIT_REASON_INVALID);
                 wubu_os_fd_inherit_plan_free(out);
                 return WUBU_OS_FD_INHERIT_EMISSING;
             }
@@ -488,14 +488,14 @@ int wubu_os_fd_inherit_plan_compile(WuBuOSFdInheritEngine *engine,
             }
             if (in_pass) {
                 d.action = WUBU_OS_FD_ACTION_ALLOW;
-                d.reason = WUBU_OS_FD_REASON_PASSED;
+                d.reason = WUBU_OS_FD_INHERIT_REASON_PASSED;
                 out->allowed_count++;
                 engine->stats.allowed++;
             } else {
                 d.action = WUBU_OS_FD_ACTION_CLOSE;
                 d.reason = (o->owner_task != spec->task_id)
-                               ? WUBU_OS_FD_REASON_CROSS_TASK
-                               : WUBU_OS_FD_REASON_UNLISTED;
+                               ? WUBU_OS_FD_INHERIT_REASON_CROSS_TASK
+                               : WUBU_OS_FD_INHERIT_REASON_UNLISTED;
                 out->close_count++;
                 engine->stats.forbidden_attempts++;
                 if (o->owner_task != spec->task_id) {
@@ -558,7 +558,7 @@ int wubu_os_fd_inherit_enforce_inventory(WuBuOSFdInheritEngine *engine,
     }
     if (plan->task_id != engine->cfg.task_id) {
         fail_deny(engine, -1, plan->task_id, WUBU_OS_FD_STAGE_ENFORCE,
-                  WUBU_OS_FD_REASON_CROSS_TASK);
+                  WUBU_OS_FD_INHERIT_REASON_CROSS_TASK);
         return WUBU_OS_FD_INHERIT_EDENIED;
     }
     engine->stats.checks++;
@@ -570,7 +570,7 @@ int wubu_os_fd_inherit_enforce_inventory(WuBuOSFdInheritEngine *engine,
             clear_cloexec(fd);
             trace_append(engine, d->fd, d->owner_task,
                          WUBU_OS_FD_STAGE_ENFORCE, WUBU_OS_FD_ACTION_ALLOW,
-                         WUBU_OS_FD_REASON_PASSED);
+                         WUBU_OS_FD_INHERIT_REASON_PASSED);
             continue;
         }
         if (d->action != WUBU_OS_FD_ACTION_CLOSE) {
@@ -588,7 +588,7 @@ int wubu_os_fd_inherit_enforce_inventory(WuBuOSFdInheritEngine *engine,
             engine->stats.leak_detected++;
             engine->stats.denied++;
             fail_deny(engine, fd, d->owner_task, WUBU_OS_FD_STAGE_VERIFY,
-                      WUBU_OS_FD_REASON_LEAK);
+                      WUBU_OS_FD_INHERIT_REASON_LEAK);
             return WUBU_OS_FD_INHERIT_ELEAK;
         }
         engine->stats.closed++;
@@ -656,7 +656,7 @@ static int enforce_process_impl(WuBuOSFdInheritEngine *engine,
     }
     if (plan->task_id != engine->cfg.task_id) {
         fail_deny(engine, -1, plan->task_id, WUBU_OS_FD_STAGE_ENFORCE,
-                  WUBU_OS_FD_REASON_CROSS_TASK);
+                  WUBU_OS_FD_INHERIT_REASON_CROSS_TASK);
         return WUBU_OS_FD_INHERIT_EDENIED;
     }
     engine->stats.checks++;
@@ -669,7 +669,7 @@ static int enforce_process_impl(WuBuOSFdInheritEngine *engine,
     if (rc != WUBU_OS_FD_INHERIT_OK) {
         free(fds);
         fail_deny(engine, -1, engine->cfg.task_id, WUBU_OS_FD_STAGE_ENFORCE,
-                  WUBU_OS_FD_REASON_INVALID);
+                  WUBU_OS_FD_INHERIT_REASON_INVALID);
         return rc;
     }
 
@@ -682,20 +682,20 @@ static int enforce_process_impl(WuBuOSFdInheritEngine *engine,
             clear_cloexec(fd);
             trace_append(engine, fd_to_u32(fd), owner,
                          WUBU_OS_FD_STAGE_ENFORCE, WUBU_OS_FD_ACTION_ALLOW,
-                         WUBU_OS_FD_REASON_PASSED);
+                         WUBU_OS_FD_INHERIT_REASON_PASSED);
             engine->stats.allowed++;
             continue;
         }
-        uint8_t reason = (d && d->reason == WUBU_OS_FD_REASON_CROSS_TASK)
-                             ? WUBU_OS_FD_REASON_CROSS_TASK
-                             : WUBU_OS_FD_REASON_UNLISTED;
+        uint8_t reason = (d && d->reason == WUBU_OS_FD_INHERIT_REASON_CROSS_TASK)
+                             ? WUBU_OS_FD_INHERIT_REASON_CROSS_TASK
+                             : WUBU_OS_FD_INHERIT_REASON_UNLISTED;
         if (fd_close_now(fd, &engine->cfg) < 0) {
             engine->stats.close_failures++;
         }
         trace_append(engine, fd_to_u32(fd), owner, WUBU_OS_FD_STAGE_ENFORCE,
                      WUBU_OS_FD_ACTION_CLOSE, reason);
         engine->stats.forbidden_attempts++;
-        if (reason == WUBU_OS_FD_REASON_CROSS_TASK) {
+        if (reason == WUBU_OS_FD_INHERIT_REASON_CROSS_TASK) {
             engine->stats.cross_task_attempts++;
         }
         if (fd_probe(fd, &engine->cfg) > 0) {
@@ -703,7 +703,7 @@ static int enforce_process_impl(WuBuOSFdInheritEngine *engine,
             engine->stats.denied++;
             free(fds);
             fail_deny(engine, fd, owner, WUBU_OS_FD_STAGE_VERIFY,
-                      WUBU_OS_FD_REASON_LEAK);
+                      WUBU_OS_FD_INHERIT_REASON_LEAK);
             return WUBU_OS_FD_INHERIT_ELEAK;
         }
         engine->stats.closed++;
@@ -745,14 +745,14 @@ int wubu_os_fd_inherit_spawn(WuBuOSFdInheritEngine *engine,
     }
     if (plan->task_id != engine->cfg.task_id) {
         fail_deny(engine, -1, plan->task_id, WUBU_OS_FD_STAGE_SPAWN,
-                  WUBU_OS_FD_REASON_CROSS_TASK);
+                  WUBU_OS_FD_INHERIT_REASON_CROSS_TASK);
         return WUBU_OS_FD_INHERIT_EDENIED;
     }
 
     int pfd[2] = { -1, -1 };
     if (make_status_pipe(pfd) != 0) {
         fail_deny(engine, -1, engine->cfg.task_id, WUBU_OS_FD_STAGE_SPAWN,
-                  WUBU_OS_FD_REASON_INVALID);
+                  WUBU_OS_FD_INHERIT_REASON_INVALID);
         return WUBU_OS_FD_INHERIT_ESYS;
     }
 
@@ -761,7 +761,7 @@ int wubu_os_fd_inherit_spawn(WuBuOSFdInheritEngine *engine,
         (void)close(pfd[0]);
         (void)close(pfd[1]);
         fail_deny(engine, -1, engine->cfg.task_id, WUBU_OS_FD_STAGE_SPAWN,
-                  WUBU_OS_FD_REASON_INVALID);
+                  WUBU_OS_FD_INHERIT_REASON_INVALID);
         return WUBU_OS_FD_INHERIT_ESYS;
     }
     if (pid == 0) {
@@ -790,7 +790,7 @@ int wubu_os_fd_inherit_spawn(WuBuOSFdInheritEngine *engine,
     if (out_status) *out_status = status;
     if (waited < 0) {
         fail_deny(engine, -1, engine->cfg.task_id, WUBU_OS_FD_STAGE_SPAWN,
-                  WUBU_OS_FD_REASON_INVALID);
+                  WUBU_OS_FD_INHERIT_REASON_INVALID);
         return WUBU_OS_FD_INHERIT_ESYS;
     }
     if (got > 0) {
@@ -798,7 +798,7 @@ int wubu_os_fd_inherit_spawn(WuBuOSFdInheritEngine *engine,
         engine->stats.fail_closed++;
         trace_append(engine, UINT32_MAX, engine->cfg.task_id,
                      WUBU_OS_FD_STAGE_SPAWN, WUBU_OS_FD_ACTION_DENY,
-                     WUBU_OS_FD_REASON_LEAK);
+                     WUBU_OS_FD_INHERIT_REASON_LEAK);
         return (child_rc < 0) ? child_rc : WUBU_OS_FD_INHERIT_ECHILD;
     }
     /* EOF on the CLOEXEC status pipe means execve() closed it: the new
@@ -806,6 +806,6 @@ int wubu_os_fd_inherit_spawn(WuBuOSFdInheritEngine *engine,
     engine->stats.spawns++;
     trace_append(engine, UINT32_MAX, engine->cfg.task_id,
                  WUBU_OS_FD_STAGE_SPAWN, WUBU_OS_FD_ACTION_ALLOW,
-                 WUBU_OS_FD_REASON_PASSED);
+                 WUBU_OS_FD_INHERIT_REASON_PASSED);
     return WUBU_OS_FD_INHERIT_OK;
 }

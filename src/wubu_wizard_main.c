@@ -1122,13 +1122,17 @@ static int self_teacher_main(int argc, char **argv)
         fclose(fp);
     }
 
+    uint32_t self_teacher_flags = 0u;
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
         if (strcmp(arg, "--help") == 0 || strcmp(arg, "-h") == 0) {
             self_teacher_print_usage(stdout);
             return 0;
         }
-        if (strcmp(arg, "--self-teacher") == 0) continue;
+        if (strcmp(arg, "--self-teacher") == 0) {
+            self_teacher_flags++;
+            continue;
+        }
         if (strcmp(arg, "--config") == 0) { i++; continue; }
         if (strncmp(arg, "--config=", 9) == 0) continue;
 
@@ -1168,6 +1172,11 @@ static int self_teacher_main(int argc, char **argv)
         }
     }
 
+    if (self_teacher_flags > 1u) {
+        fprintf(stderr, "wubu_wizard_train: duplicate --self-teacher flag\n");
+        return 2;
+    }
+
     WuBuWizardSelfTeacherReport report;
     int rc = wubu_wizard_self_teacher_run(&cfg, &report);
     if (wubu_wizard_self_teacher_write_report(&cfg, &report, report_path) != 0) {
@@ -1190,10 +1199,13 @@ static int self_teacher_main(int argc, char **argv)
 
 int main(int argc, char **argv)
 {
+    int cli_mode = 0;
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--self-teacher") == 0) return self_teacher_main(argc, argv);
-        if (strcmp(argv[i], "--distill") == 0) return distill_main(argc, argv);
+        if (strcmp(argv[i], "--self-teacher") == 0) { cli_mode = 1; break; }
+        if (strcmp(argv[i], "--distill") == 0) { cli_mode = 2; break; }
     }
+    if (cli_mode == 1) return self_teacher_main(argc, argv);
+    if (cli_mode == 2) return distill_main(argc, argv);
 
     WuBuWizardTrainConfig cfg;
     wubu_wizard_train_default_cfg(&cfg);

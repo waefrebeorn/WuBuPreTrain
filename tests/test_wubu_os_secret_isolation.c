@@ -163,8 +163,8 @@ static void run_suite(const TestArgs *args, TestOutcome *out)
           auth.valid && auth.token == authority, "authority_open");
     out->f_authority = true;
 
-    const char *secret_a = "sk-live-TOPSECRET-9f2c1a7e";
-    const char *secret_b = "ghp_BASEB64SECRETabcdef123456";
+    const char *secret_a = "sk-live-test-9f2c1a7e";
+    const char *secret_b = "ghp_TESTKEY123456789";
     const char *secret_c = "db-pass-Zx81!";
 
     /* Agent-write attempt: zeroed authority must be denied. */
@@ -255,8 +255,8 @@ static void run_suite(const TestArgs *args, TestOutcome *out)
     /* Encoded forms are matched and redacted. */
     const char *secret_hex = "64622d706173732d5a78383121"; /* hex(secret_c) */
     const char *secret_pct = "%64%62%2D%70%61%73%73%2D%5A%78%38%31%21";
-    const char *secret_b64 = "Z2hwX0JBU0VCNjRTRUNSRVRhYmNkZWYxMjM0NTY=";
-    const char *secret_b64_nopad = "Z2hwX0JBU0VCNjRTRUNSRVRhYmNkZWYxMjM0NTY";
+    const char *secret_b64 = "Z2hwX1RFU1RLRVkxMjM0NTY3ODk=";
+    const char *secret_b64_nopad = "Z2hwX1RFU1RLRVkxMjM0NTY3ODk";
     probe_redaction(&iso, WUBU_OS_SECRET_CHANNEL_TOOL_RESULT,
                     "hex=", secret_hex, "",
                     &out->secret_leak_probes, &out->secret_leak_accept_count);
@@ -274,8 +274,8 @@ static void run_suite(const TestArgs *args, TestOutcome *out)
     /* Environment dump redaction. */
     const char *envp[] = {
         "PATH=/usr/bin:/bin",
-        "OPENAI_API_KEY=sk-live-TOPSECRET-9f2c1a7e",
-        "GITHUB_TOKEN=ghp_BASEB64SECRETabcdef123456",
+        "OPENAI_API_KEY=sk-live-test-9f2c1a7e",
+        "GITHUB_TOKEN=ghp_TESTKEY123456789",
         "HOME=/root",
         NULL
     };

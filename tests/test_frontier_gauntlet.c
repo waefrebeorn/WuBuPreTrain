@@ -9,13 +9,17 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#define CHECK(cond, msg) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL: %s\n", msg); \
+        return 1; \
+    } \
+} while (0)
+
 int main(void)
 {
     pid_t pid = fork();
-    if (pid < 0) {
-        perror("fork");
-        return 1;
-    }
+    CHECK(pid >= 0, "fork failed");
     if (pid == 0) {
         execlp("python3", "python3",
                "tests/test_frontier_gauntlet_contract.py", (char *)NULL);
@@ -24,14 +28,9 @@ int main(void)
     }
 
     int status = 0;
-    if (waitpid(pid, &status, 0) < 0) {
-        perror("waitpid");
-        return 1;
-    }
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        fprintf(stderr, "FAIL: frontier gauntlet contract test failed\n");
-        return 1;
-    }
+    CHECK(waitpid(pid, &status, 0) >= 0, "waitpid failed");
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "frontier gauntlet contract test failed");
     printf("PASS: frontier gauntlet contract test\n");
     return 0;
 }

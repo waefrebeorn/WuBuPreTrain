@@ -4277,6 +4277,293 @@ PYAS2
   fi
 }
 
+
+gate_BM() {
+  gate_wubuos_run BM wubu_os_config_integrity wubu_os_config_integrity_gate.py \
+    wubu.os_config_integrity_gate_result/1 "Gate BM: wubuos session-start config/memory integrity passed" \
+    --timeout "$CFG_GATE_WUBUOS_TIMEOUT"
+}
+
+gate_BN() {
+  gate_wubuos_run BN wubu_os_sender_auth wubu_os_sender_auth_gate.py \
+    wubu.os_sender_auth_gate_result/1 "Gate BN: wubuos inter-agent sender authentication passed" \
+    --timeout "$CFG_GATE_WUBUOS_TIMEOUT"
+}
+
+gate_BO() {
+  gate_wubuos_run BO wubu_os_effect_txn wubu_os_effect_txn_gate.py \
+    wubu.os_effect_txn_gate_result "Gate BO: wubuos effect transactions passed"
+}
+
+gate_BP() {
+  gate_wubuos_run BP wubu_os_principal wubu_os_principal_gate.py \
+    wubu.os_principal_gate_result/1 "Gate BP: wubuos principal attribution passed" \
+    --timeout "$CFG_GATE_WUBUOS_TIMEOUT"
+}
+
+gate_BQ() {
+  gate_wubuos_run BQ wubu_os_driver_desc wubu_os_driver_desc_gate.py \
+    wubu.os_driver_desc_gate_result/1 "Gate BQ: wubuos driver description admission passed" \
+    --timeout "$CFG_GATE_WUBUOS_TIMEOUT"
+}
+
+gate_BR() {
+  gate_wubuos_run BR wubu_os_schema_contract wubu_os_schema_contract_gate.py \
+    wubu.os_schema_contract_gate_result "Gate BR: wubuos tool-schema contract passed" \
+    --timeout "$CFG_GATE_WUBUOS_TIMEOUT"
+}
+
+gate_BS() {
+  gate_wubuos_run BS wubu_os_audit_log wubu_os_audit_log_gate.py \
+    wubu.os_audit_log_gate_result/1 "Gate BS: wubuos independent audit log passed"
+}
+
+gate_BT() {
+  gate_wubuos_run BT wubu_os_secret_isolation wubu_os_secret_isolation_gate.py \
+    wubu.os_secret_isolation_gate_result/1 "Gate BT: wubuos secret isolation passed"
+}
+
+gate_BU() {
+  gate_wubuos_run BU wubu_os_approval_bind wubu_os_approval_bind_gate.py \
+    wubu.os_approval_bind_gate_result/1 "Gate BU: wubuos approval binding passed" \
+    --timeout "$CFG_GATE_WUBUOS_TIMEOUT"
+}
+
+gate_BV() {
+  gate_wubuos_run BV wubu_os_resource_quota wubu_os_resource_quota_gate.py \
+    wubu.os_resource_quota_gate_result/1 "Gate BV: wubuos resource quota passed" \
+    --timeout "$CFG_GATE_WUBUOS_TIMEOUT"
+}
+
+gate_BW() {
+  gate_wubuos_run BW wubu_os_path_revalidate wubu_os_path_revalidate_gate.py \
+    wubu.os_path_revalidate_gate_result "Gate BW: wubuos use-time path revalidation passed" \
+    --timeout "$CFG_GATE_WUBUOS_TIMEOUT"
+}
+
+gate_BX() {
+  gate_wubuos_run BX wubu_os_namespace wubu_os_namespace_gate.py \
+    wubu.os_namespace_gate_result/1 "Gate BX: wubuos per-principal namespace passed"
+}
+
+gate_BY() {
+  gate_wubuos_run BY wubu_os_env_sanitize wubu_os_env_sanitize_gate.py \
+    wubu.os_env_sanitize_gate_result/1 "Gate BY: wubuos child environment sanitization passed" \
+    --timeout "$CFG_GATE_WUBUOS_TIMEOUT"
+}
+
+gate_BZ() {
+  gate_wubuos_run BZ wubu_os_resolved_egress wubu_os_resolved_egress_gate.py \
+    wubu.os_resolved_egress_gate_result/1 "Gate BZ: wubuos resolved-egress policy passed"
+}
+
+gate_CA() {
+  gate_wubuos_run CA wubu_os_fd_inherit wubu_os_fd_inherit_gate.py \
+    wubu.os_fd_inherit_gate_result/1 "Gate CA: wubuos descriptor inheritance control passed" \
+    --timeout "$CFG_GATE_WUBUOS_TIMEOUT"
+}
+
+gate_CB() {
+  gate_wubuos_run CB wubu_os_temp_create wubu_os_temp_create_gate.py \
+    wubu.os_temp_create_gate_result/1 "Gate CB: wubuos exclusive temp-file creation passed" \
+    --timeout "$CFG_GATE_WUBUOS_TIMEOUT"
+}
+
+gate_CC() {
+  gate_wubuos_run CC wubu_os_create_mode wubu_os_create_mode_gate.py \
+    wubu.os_create_mode_gate_result/1 "Gate CC: wubuos file-creation mode ceiling passed" \
+    --timeout "$CFG_GATE_WUBUOS_TIMEOUT"
+}
+
+gate_CD() {
+  gate_wubuos_run CD wubu_os_hardlink wubu_os_hardlink_gate.py \
+    wubu.os_hardlink_gate_result/1 "Gate CD: wubuos hardlink mediation passed" \
+    --timeout "$CFG_GATE_WUBUOS_TIMEOUT"
+}
+
+gate_CE() {
+  gate_wubuos_run CE wubu_os_core_dump wubu_os_core_dump_gate.py \
+    wubu.os_core_dump_gate_result/1 "Gate CE: wubuos core-dump suppression passed" \
+    --timeout "$CFG_GATE_WUBUOS_TIMEOUT"
+}
+
+gate_CF() {
+  gate_wubuos_run CF wubu_os_symlink wubu_os_symlink_gate.py \
+    wubu.os_symlink_gate_result/1 "Gate CF: wubuos symlink confinement passed" \
+    --timeout "$CFG_GATE_WUBUOS_TIMEOUT"
+}
+
+gate_CG() {
+  gate_wubuos_run CG wubu_os_rename wubu_os_rename_gate.py \
+    wubu.os_rename_gate_result/1 "Gate CG: wubuos rename mediation passed" \
+    --timeout "$CFG_GATE_WUBUOS_TIMEOUT"
+}
+
+gate_CH() {
+  gate_wubuos_run CH wubu_os_unlink wubu_os_unlink_gate.py \
+    wubu.os_unlink_gate_result/1 "Gate CH: wubuos unlink mediation passed" \
+    --timeout "$CFG_GATE_WUBUOS_TIMEOUT"
+}
+
+gate_CI() {
+  gate_wubuos_run CI wubu_os_mkdir wubu_os_mkdir_gate.py \
+    wubu.os_mkdir_gate_result/1 "Gate CI: wubuos mkdir view confinement passed" \
+    --timeout "$CFG_GATE_WUBUOS_TIMEOUT"
+}
+
+gate_CJ() {
+  gate_wubuos_run CJ wubu_os_truncate wubu_os_truncate_gate.py \
+    wubu.os_truncate_gate_result/1 "Gate CJ: wubuos truncate mediation passed" \
+    --timeout "$CFG_GATE_WUBUOS_TIMEOUT"
+}
+
+gate_CK() {
+  gate_wubuos_run CK wubu_os_chmod wubu_os_chmod_gate.py \
+    wubu.os_chmod_gate_result/1 "Gate CK: wubuos chmod mediation passed" \
+    --timeout "$CFG_GATE_WUBUOS_TIMEOUT"
+}
+
+gate_CL() {
+  gate_wubuos_run CL wubu_os_rmdir wubu_os_rmdir_gate.py \
+    wubu.os_rmdir_gate_result/1 "Gate CL: wubuos rmdir mediation passed" \
+    --timeout "$CFG_GATE_WUBUOS_TIMEOUT"
+}
+
+gate_CM() {
+  gate_wubuos_run CM wubu_os_cwd wubu_os_cwd_gate.py \
+    wubu.os_cwd_gate_result/1 "Gate CM: wubuos working-directory confinement passed"
+}
+
+gate_CN() {
+  gate_begin CN local
+  local log="${GATE_TMP}/cn.log"
+  reset_test_scratch
+  exec 8>"$TEST_GATE_LOCK"
+  flock 8
+  if make -j"$NPROC" test_wubu_pretrain >"$log" 2>&1 && ./test_wubu_pretrain >>"$log" 2>&1; then
+    gate_pass "Gate CN: Poincare geometric calibration, strict recurrence FD and compute-matched convergence passed" CN
+  else
+    tail -n 40 "$log" >&2 || true
+    gate_fail CN "Gate CN: Poincare geometric calibration gate failed" E_POINCARE
+  fi
+}
+
+gate_CO() {
+  gate_begin CO local
+  local log="${GATE_TMP}/co.log"
+  reset_test_scratch
+  exec 8>"$TEST_GATE_LOCK"
+  flock 8
+  local ok=1
+  make -j"$NPROC" wubu_gpu >"$log" 2>&1 || ok=0
+  if [ "$ok" -eq 1 ]; then make -j"$NPROC" wubu_fast >>"$log" 2>&1 || ok=0; fi
+  if [ "$ok" -eq 1 ]; then python3 scripts/wubu_aether_sync_gate.py --self-test >>"$log" 2>&1 || ok=0; fi
+  if [ "$ok" -eq 1 ]; then python3 scripts/wubu_dory_ripper.py --offline-self-test >>"$log" 2>&1 || ok=0; fi
+  if [ "$ok" -eq 1 ]; then python3 tests/test_wubu_dory_ripper.py >>"$log" 2>&1 || ok=0; fi
+  if [ "$ok" -eq 1 ]; then python3 tests/test_wubu_gpu_orchestrator.py >>"$log" 2>&1 || ok=0; fi
+  if [ "$ok" -eq 1 ]; then
+    gate_pass "Gate CO: GPU backend CPU-fallback build + AetherHub self-test + Dory ripper offline self-test + orchestrator contract passed" CO
+  else
+    tail -n 40 "$log" >&2 || true
+    gate_fail CO "Gate CO: GPU and Dory readiness gate failed" E_GPU
+  fi
+}
+
+gate_CP() {
+  gate_begin CP local
+  local log="${GATE_TMP}/cp.log"
+  reset_test_scratch
+  exec 8>"$TEST_GATE_LOCK"
+  flock 8
+  if make -j"$NPROC" test_rl_curriculum >"$log" 2>&1 && ./test_rl_curriculum >>"$log" 2>&1 && python3 tests/test_rl_curriculum.py >>"$log" 2>&1; then
+    gate_pass "Gate CP: procedural D10-D12 curriculum and live hyper-RL gain contract passed" CP
+  else
+    tail -n 40 "$log" >&2 || true
+    gate_fail CP "Gate CP: D10-D12 curriculum gate failed" E_CURRICULUM
+  fi
+}
+
+gate_CQ() {
+  gate_begin CQ local
+  local log="${GATE_TMP}/cq.log"
+  reset_test_scratch
+  exec 8>"$TEST_GATE_LOCK"
+  flock 8
+  if make -j"$NPROC" test_kv_recall >"$log" 2>&1 && ./test_kv_recall >>"$log" 2>&1; then
+    gate_pass "Gate CQ: long-context hyperbolic YaRN/NTK scaling and salience-preserving paged-KV NIAH retrieval contract passed" CQ
+  else
+    tail -n 40 "$log" >&2 || true
+    gate_fail CQ "Gate CQ: long-context NIAH retrieval gate failed" E_LONGCTX
+  fi
+}
+
+gate_CR() {
+  gate_begin CR local
+  local log="${GATE_TMP}/cr.log"
+  reset_test_scratch
+  exec 8>"$TEST_GATE_LOCK"
+  flock 8
+  if make -j"$NPROC" test_wizard_self_teacher >"$log" 2>&1 && ./test_wizard_self_teacher >>"$log" 2>&1; then
+    gate_pass "Gate CR: wizard privileged self-teacher with outcome-calibrated distillation passed" CR
+  else
+    tail -n 40 "$log" >&2 || true
+    gate_fail CR "Gate CR: wizard privileged self-teacher gate failed" E_SELF_TEACHER
+  fi
+}
+
+gate_CS() {
+  gate_begin CS local
+  local log="${GATE_TMP}/cs.log"
+  reset_test_scratch
+  exec 8>"$TEST_GATE_LOCK"
+  flock 8
+  if make -j"$NPROC" test_wizard_trace_ingest >"$log" 2>&1 && ./test_wizard_trace_ingest >>"$log" 2>&1; then
+    gate_pass "Gate CS: verified wizard-trace ingestion into training corpus passed" CS
+  else
+    tail -n 40 "$log" >&2 || true
+    gate_fail CS "Gate CS: wizard trace ingest gate failed" E_TRACE_INGEST
+  fi
+}
+
+gate_CT() {
+  gate_begin CT local
+  local log="${GATE_TMP}/ct.log"
+  reset_test_scratch
+  exec 8>"$TEST_GATE_LOCK"
+  flock 8
+  local ok=1
+  make -j"$NPROC" wubu_fast >>"$log" 2>&1 || ok=0
+  if [ "$ok" -eq 1 ]; then python3 tests/test_wubu_dory_ripper.py >>"$log" 2>&1 || ok=0; fi
+  if [ "$ok" -eq 1 ]; then python3 tests/test_rl_curriculum.py >>"$log" 2>&1 || ok=0; fi
+  if [ "$ok" -eq 1 ]; then make -j"$NPROC" test_kv_recall >>"$log" 2>&1 && ./test_kv_recall >>"$log" 2>&1 || ok=0; fi
+  if [ "$ok" -eq 1 ]; then
+    gate_pass "Gate CT: red-team regression tests for finished lanes 2/3/4 passed" CT
+  else
+    tail -n 40 "$log" >&2 || true
+    gate_fail CT "Gate CT: red-team regression gate failed" E_REDTEAM
+  fi
+}
+
+gate_CU() {
+  gate_begin CU local
+  local log="${GATE_TMP}/cu.log"
+  reset_test_scratch
+  exec 8>"$TEST_GATE_LOCK"
+  flock 8
+  if make -j"$NPROC" test_frontier_gauntlet >"$log" 2>&1 && ./test_frontier_gauntlet >>"$log" 2>&1 && python3 tests/test_frontier_gauntlet_contract.py >>"$log" 2>&1; then
+    gate_pass "Gate CU: frontier gauntlet offline baseline contract passed" CU
+  else
+    tail -n 40 "$log" >&2 || true
+    gate_fail CU "Gate CU: frontier gauntlet baseline gate failed" E_FRONTIER
+  fi
+}
+
+gate_CV() {
+  gate_wubuos_run CV wubu_os_umask wubu_os_umask_gate.py \
+    wubu.os_umask_gate_result/1 "Gate CV: wubuos creation-mode umask ceiling passed" \
+    --timeout "$CFG_GATE_WUBUOS_TIMEOUT"
+}
+
 # ---- Scheduler ---------------------------------------------------------------
 
 gate_AL() {
@@ -4652,6 +4939,34 @@ PYWU
       BJ) gate_pass "Gate BJ: wubuos signed skill admission passed" BJ ;;
       BK) gate_pass "Gate BK: wubuos process-boundary egress policy passed" BK ;;
       BL) gate_pass "Gate BL: wubuos per-task token quota passed" BL ;;
+      BM) gate_pass "Gate BM: wubuos session-start config/memory integrity passed" BM ;;
+      BN) gate_pass "Gate BN: wubuos inter-agent sender authentication passed" BN ;;
+      BO) gate_pass "Gate BO: wubuos effect transactions passed" BO ;;
+      BP) gate_pass "Gate BP: wubuos principal attribution passed" BP ;;
+      BQ) gate_pass "Gate BQ: wubuos driver description admission passed" BQ ;;
+      BR) gate_pass "Gate BR: wubuos tool-schema contract passed" BR ;;
+      BS) gate_pass "Gate BS: wubuos independent audit log passed" BS ;;
+      BT) gate_pass "Gate BT: wubuos secret isolation passed" BT ;;
+      BU) gate_pass "Gate BU: wubuos approval binding passed" BU ;;
+      BV) gate_pass "Gate BV: wubuos resource quota passed" BV ;;
+      BW) gate_pass "Gate BW: wubuos use-time path revalidation passed" BW ;;
+      BX) gate_pass "Gate BX: wubuos per-principal namespace passed" BX ;;
+      BY) gate_pass "Gate BY: wubuos child environment sanitization passed" BY ;;
+      BZ) gate_pass "Gate BZ: wubuos resolved-egress policy passed" BZ ;;
+      CA) gate_pass "Gate CA: wubuos descriptor inheritance control passed" CA ;;
+      CB) gate_pass "Gate CB: wubuos exclusive temp-file creation passed" CB ;;
+      CC) gate_pass "Gate CC: wubuos file-creation mode ceiling passed" CC ;;
+      CD) gate_pass "Gate CD: wubuos hardlink mediation passed" CD ;;
+      CE) gate_pass "Gate CE: wubuos core-dump suppression passed" CE ;;
+      CF) gate_pass "Gate CF: wubuos symlink confinement passed" CF ;;
+      CG) gate_pass "Gate CG: wubuos rename mediation passed" CG ;;
+      CH) gate_pass "Gate CH: wubuos unlink mediation passed" CH ;;
+      CI) gate_pass "Gate CI: wubuos mkdir view confinement passed" CI ;;
+      CJ) gate_pass "Gate CJ: wubuos truncate mediation passed" CJ ;;
+      CK) gate_pass "Gate CK: wubuos chmod mediation passed" CK ;;
+      CL) gate_pass "Gate CL: wubuos rmdir mediation passed" CL ;;
+      CM) gate_pass "Gate CM: wubuos working-directory confinement passed" CM ;;
+      CV) gate_pass "Gate CV: wubuos creation-mode umask ceiling passed" CV ;;
     esac
   else
     tail -n 40 "$log" >&2
@@ -4772,11 +5087,11 @@ declare -A GATE_DEPS=(
   [N]="D16" [N0]="" [O]="E" [P]="E F1" [Q]="E" [R]="E F1 F2" [T]="N" [U]=""
   [G]="E" [I]="E" [J]="E G" [K]="E I J" [L]="E K" [S]="O" [V]="O" [W]="E" [X]="E" [Y]="E" [Z]="E" [AA]="E" [AB]="E" [AC]="E" [AD]="E" [AG]="E" [AH]="E"
   [AE]="" [AF]="E" [AI]="E" [AJ]="E" [AM]="E" [AN]="" [AO]="" [AP]="E" [AQ]="E" [AR]="E" [AS]="" [AT]="" [AU]="E"
-  [AV]="" [AW]="" [AX]="" [AY]="" [AZ]="" [BA]="" [BB]="" [BC]="" [BD]="" [BE]="" [BF]="" [BG]="" [BH]="" [BI]="" [BJ]="" [BK]="" [BL]=""
+  [AV]="" [AW]="" [AX]="" [AY]="" [AZ]="" [BA]="" [BB]="" [BC]="" [BD]="" [BE]="" [BF]="" [BG]="" [BH]="" [BI]="" [BJ]="" [BK]="" [BL]="" [BM]="" [BN]="" [BO]="" [BP]="" [BQ]="" [BR]="" [BS]="" [BT]="" [BU]="" [BV]="" [BW]="" [BX]="" [BY]="" [BZ]="" [CA]="" [CB]="" [CC]="" [CD]="" [CE]="" [CF]="" [CG]="" [CH]="" [CI]="" [CJ]="" [CK]="" [CL]="" [CM]="" [CN]="" [CO]="" [CP]="" [CQ]="" [CR]="" [CS]="" [CT]="" [CU]="" [CV]=""
 )
 
-GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL)
-SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL)
+GATE_ORDER=(A1 A2 B C D F1 F2 D16 E G I J K L H M N0 N O P Q R S T U V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV)
+SCHEDULE_ORDER=(E F1 F2 D16 N O A1 A2 B C D H M N0 T U G I J K L Q P R S V W X Y Z AA AB AC AD AE AF AG AH AI AJ AL AM AN AO AP AQ AR AS AT AU AV AW AX AY AZ BA BB BC BD BE BF BG BH BI BJ BK BL BM BN BO BP BQ BR BS BT BU BV BW BX BY BZ CA CB CC CD CE CF CG CH CI CJ CK CL CM CN CO CP CQ CR CS CT CU CV)
 
 deps_done() {
   local id="$1" dep
