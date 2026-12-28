@@ -1293,7 +1293,13 @@ def evaluate_suite_with_model(bin_path, checkpoint, items, prompt_key: str) -> l
 
 def run_needle_recall_with_model(bin_path, checkpoint, seed: int, n_needles: int = 9,
                                  target_bytes: int = 2048) -> dict:
-    """Place passkeys at uniform depths; also probe a paged/evicted position."""
+    """Place passkeys at uniform depths.
+
+    ``--eval-logprobs`` has no KV pager, so this probe must not invent an
+    "evicted" bucket by relabeling its deepest needle.  Evicted-page recall is
+    measured by the live paged NIAH harness (``scripts/wubu_longctx_1m_live.py``)
+    and the Gate AG KV-recall benchmark, not by this helper.
+    """
     rng = random.Random(seed)
     alphabet = "abcdefghijklmnopqrstuvwxyz"
     records = []
@@ -1320,13 +1326,18 @@ def run_needle_recall_with_model(bin_path, checkpoint, seed: int, n_needles: int
         records.append({
             "index": index,
             "depth": depth,
-            "paged": index == n_needles - 1,
+            "paged": False,
             "gold": gold_index,
         })
     predictions = evaluate_choice_predictions(bin_path, checkpoint, prompt_choices)
     for record, prediction in zip(records, predictions):
         record["correct"] = prediction == record["gold"]
-    return needle_recall_report(records)
+    report = needle_recall_report(records)
+    report["paged_bucket_supported"] = False
+    report["note"] = (
+        "eval-logprobs has no KV pager; no record is labeled evicted/paged"
+    )
+    return report
 
 
 # ---------------------------------------------------------------------------
