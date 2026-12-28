@@ -9,6 +9,7 @@ Covers the three historical failure modes:
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import tempfile
@@ -47,7 +48,7 @@ class BltBudgetGateTest(unittest.TestCase):
     def test_self_test_passes(self) -> None:
         completed = self._run_helper("--self-test")
         self.assertEqual(completed.returncode, 0, completed.stderr)
-        self.assertIn("BLT_BUDGET_SELFTEST pass=4/4", completed.stdout)
+        self.assertIn("BLT_BUDGET_SELFTEST pass=15/15", completed.stdout)
 
     def test_old_mismatched_window_is_detected(self) -> None:
         raw = gate.parse_train_log(_train_log(64, 1565, 400640, 10.0, 40064.0))
@@ -126,6 +127,130 @@ class BltBudgetGateTest(unittest.TestCase):
             self.assertEqual(completed.returncode, 0, completed.stderr)
             self.assertIn("quality=CONFIRMED_WEAKNESS", completed.stdout)
             self.assertIn("BLT_QUALITY=CONFIRMED_WEAKNESS", completed.stderr)
+
+    def _write_case(
+        self,
+        tmp: str,
+        *,
+        raw_ctx: int = 256,
+        raw_steps: int = 100,
+        raw_tokens: int = 102400,
+        ent_ctx: int = 256,
+        ent_steps: int = 100,
+        ent_tokens: int = 102400,
+        raw_bpc: float = 5.0,
+        ent_bpc: float = 4.5,
+    ) -> tuple[Path, Path, Path, Path]:
+        raw_train = Path(tmp) / "raw.log"
+        ent_train = Path(tmp) / "ent.log"
+        raw_eval = Path(tmp) / "raw.eval"
+        ent_eval = Path(tmp) / "ent.eval"
+        raw_train.write_text(_train_log(raw_ctx, raw_steps, raw_tokens, 4.0, 25600.0))
+        ent_train.write_text(_train_log(ent_ctx, ent_steps, ent_tokens, 3.0, 34133.3))
+        raw_eval.write_text(_eval_log(raw_bpc))
+        ent_eval.write_text(_eval_log(ent_bpc))
+        return raw_train, ent_train, raw_eval, ent_eval
+
+    def _compare(
+        self,
+        raw_train: Path,
+        ent_train: Path,
+        raw_eval: Path,
+        ent_eval: Path,
+        *extra: str,
+        env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess:
+        run_env = dict(os.environ)
+        if env:
+            run_env.update(env)
+        return subprocess.run(
+            [
+                sys.executable, str(HELPER), "compare",
+                "--raw-train", str(raw_train), "--ent-train", str(ent_train),
+                "--raw-eval", str(raw_eval), "--ent-eval", str(ent_eval),
+                *extra,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=run_env,
+        )
+
+    def test_strict_quality_fails_matched_negative_bpc_gain(self) -> None:
+        # Planted matched-budget regression: entropy BPC is worse (positive delta).
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = self._write_case(tmp, raw_bpc=5.0, ent_bpc=5.5)
+            default = self._compare(*paths, "--require-budget-match")
+            self.assertEqual(default.returncode, 0, default.stderr)
+            self.assertIn("quality=CONFIRMED_WEAKNESS", default.stdout)
+            self.assertIn("BLT_QUALITY=CONFIRMED_WEAKNESS", default.stderr)
+
+            strict = self._compare(*paths, "--require-budget-match", "--strict-quality")
+            self.assertEqual(strict.returncode, gate.EXIT_QUALITY, strict.stderr)
+            self.assertIn("quality=CONFIRMED_WEAKNESS", strict.stdout)
+            self.assertIn("BLT_QUALITY_STRICT_FAIL", strict.stderr)
+
+    def test_strict_quality_passes_matched_bpc_win(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = self._write_case(tmp, raw_bpc=5.0, ent_bpc=4.5)
+            strict = self._compare(*paths, "--require-budget-match", "--strict-quality")
+            self.assertEqual(strict.returncode, 0, strict.stderr)
+            self.assertIn("quality=BPC_WIN", strict.stdout)
+
+    def test_strict_quality_fails_regression_within_tolerance(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = self._write_case(tmp, raw_bpc=5.0, ent_bpc=5.2)
+            default = self._compare(
+                *paths, "--require-budget-match", "--max-bpc-regression", "0.5"
+            )
+            self.assertEqual(default.returncode, 0, default.stderr)
+            self.assertIn("quality=BPC_REGRESSION_WITHIN_TOLERANCE", default.stdout)
+
+            strict = self._compare(
+                *paths, "--require-budget-match", "--strict-quality",
+                "--max-bpc-regression", "0.5",
+            )
+            self.assertEqual(strict.returncode, gate.EXIT_QUALITY, strict.stderr)
+            self.assertIn("BLT_QUALITY_STRICT_FAIL", strict.stderr)
+
+    def test_strict_quality_fails_unmatched_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = self._write_case(
+                tmp, raw_steps=1565, raw_tokens=400640, ent_steps=713, ent_tokens=730112,
+                raw_bpc=5.5, ent_bpc=4.0,
+            )
+            strict = self._compare(*paths, "--strict-quality")
+            self.assertEqual(strict.returncode, gate.EXIT_QUALITY, strict.stderr)
+            self.assertIn("quality=UNMATCHED", strict.stdout)
+            self.assertIn("BLT_QUALITY_STRICT_FAIL", strict.stderr)
+
+            strict_parity = self._compare(
+                *paths, "--require-budget-match", "--strict-quality"
+            )
+            self.assertEqual(strict_parity.returncode, gate.EXIT_UNMATCHED, strict_parity.stderr)
+            self.assertIn("quality=UNMATCHED", strict_parity.stdout)
+
+    def test_max_bpc_regression_env_rejects_nan_inf_negative(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = self._write_case(tmp, raw_bpc=5.0, ent_bpc=4.5)
+            for bad in ("nan", "inf", "-0.1", "-inf"):
+                with self.subTest(env_value=bad):
+                    completed = self._compare(
+                        *paths,
+                        "--require-budget-match",
+                        env={"WUBU_BLT_MAX_BPC_REGRESSION": bad},
+                    )
+                    self.assertEqual(completed.returncode, gate.EXIT_INPUT, completed.stderr)
+                    self.assertIn("BLT_BUDGET_ERROR", completed.stderr)
+                    self.assertNotIn("quality=BPC_WIN", completed.stdout)
+
+                    cli = self._compare(
+                        *paths,
+                        "--require-budget-match",
+                        f"--max-bpc-regression={bad}",
+                    )
+                    self.assertEqual(cli.returncode, gate.EXIT_INPUT, cli.stderr)
+                    self.assertIn("BLT_BUDGET_ERROR", cli.stderr)
 
     def test_parse_ctx_reads_effective_window(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
