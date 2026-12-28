@@ -159,6 +159,7 @@ SRCS := src/wubu_plato_key.c \
         src/wubu_os_skill_admit.c \
         src/wubu_os_egress.c \
         src/wubu_os_config_integrity.c \
+        src/wubu_os_audit_log.c \
         src/wubu_gpu_backend.c \
         src/wubu_fastpath.c \
         src/wubu_nemo_speech.c \
@@ -190,7 +191,7 @@ TEST_SUITES := aether_sync anti_larp ball_moe ball_ssm ball_ttc bitball byte_pat
                wubu_os_effect_outbox wubu_os_cap_delegate wubu_os_fetched wubu_os_taint_log \
                wubu_os_versioned_memory wubu_os_note_prov wubu_os_restricted_view wubu_os_fd_table wubu_os_mediate \
                wubu_os_schedule_restore wubu_os_trusted_clock wubu_os_task_stop wubu_os_error_channel \
-               wubu_os_perm_monitor wubu_os_skill_admit wubu_os_egress wubu_os_token_quota wubu_os_config_integrity wubu_os_sender_auth wubu_os_effect_txn wubu_os_principal wubu_os_driver_desc wubu_os_schema_contract
+               wubu_os_perm_monitor wubu_os_skill_admit wubu_os_egress wubu_os_token_quota wubu_os_config_integrity wubu_os_sender_auth wubu_os_effect_txn wubu_os_principal wubu_os_driver_desc wubu_os_schema_contract wubu_os_audit_log
 TEST_BINS        := $(addprefix test_,$(TEST_SUITES))
 TEST_SAN_BINS    := $(addsuffix _san,$(TEST_BINS))
 TEST_UBSAN_BINS  := $(addsuffix _ubsan,$(TEST_BINS))
@@ -236,7 +237,7 @@ SERIAL_BATCH   := $(filter $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(T
         eval-wubuos-taint-log eval-wubuos-versioned-memory eval-wubuos-note-prov eval-wubuos-restricted-view \
         eval-wubuos-fd-table eval-wubuos-mediate eval-wubuos-schedule-restore eval-wubuos-trusted-clock \
         eval-wubuos-task-stop eval-wubuos-error-channel eval-wubuos-perm-monitor eval-wubuos-skill-admit \
-        eval-wubuos-egress eval-wubuos-token-quota eval-wubuos-config-integrity eval-wubuos-sender-auth eval-effect-txn eval-wubuos-principal eval-wubuos-driver-desc eval-wubuos-schema-contract
+        eval-wubuos-egress eval-wubuos-token-quota eval-wubuos-config-integrity eval-wubuos-sender-auth eval-effect-txn eval-wubuos-principal eval-wubuos-driver-desc eval-wubuos-schema-contract eval-wubuos-audit-log
 all: wubu_pretrain wubu wubuos wubu_wizard_train wubu_os_view $(CORE_TEST_BINS)
 	@set -e; for f in wubu_pretrain wubu wubuos wubu_wizard_train wubu_os_view $(CORE_TEST_BINS); do \
 	  test -s "$$f" || { echo "ERROR: missing or empty artifact $$f" >&2; exit 1; }; \
@@ -755,6 +756,14 @@ eval-wubuos-config-integrity: test_wubu_os_config_integrity
 	python3 scripts/wubu_os_config_integrity_gate.py \
 	  --binary ./test_wubu_os_config_integrity \
 	  --json-out $(WUBU_GATE_DIR)/wubuos_config_integrity_gate.json
+
+# Independent wubuos audit log: recorder-authored keyed hash chain + trusted
+# count/head anchor (agent-authored/rewritten records fail closed).
+eval-wubuos-audit-log: test_wubu_os_audit_log
+	@mkdir -p $(WUBU_GATE_DIR)
+	python3 scripts/wubu_os_audit_log_gate.py \
+	  --binary ./test_wubu_os_audit_log \
+	  --json-out $(WUBU_GATE_DIR)/wubuos_audit_log_gate.json
 
 # Gate AR: multi-key teacher/embedding RLHF pool (offline deterministic tests).
 WUBU_TEACHER_POOL_OUT_JSON    ?= $(WUBU_GATE_DIR)/teacher_pool_result.json
