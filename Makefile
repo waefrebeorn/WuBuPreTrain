@@ -463,6 +463,13 @@ eval-continual-train: test_continual_train
 	python3 scripts/wubu_continual_train_gate.py --binary ./test_continual_train \
 	  --json-out $(WUBU_GATE_DIR)/continual_train_gate.json
 
+# Gate LW: fail-closed write barrier for bare --live (read-only default,
+# explicit legacy opt-in, gated turns unchanged, contradictions fail closed).
+eval-live-write-barrier: wubu_fast
+	@mkdir -p $(WUBU_GATE_DIR)
+	python3 scripts/wubu_live_write_barrier_gate.py --binary ./wubu_fast \
+	  --json-out $(WUBU_GATE_DIR)/live_write_barrier_gate.json
+
 # Gate AB: hardware-aware fused BitBall GEMM + Flash-Hyperbolic attention.
 # Thresholds live in the gate script and in the regression runner's gate_ab_*
 # config keys; explicit invocation, never part of the default test/san path.

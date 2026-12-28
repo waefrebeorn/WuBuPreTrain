@@ -2873,8 +2873,8 @@ static void print_usage(const char *prog)
            "             [--continual-scale-bpc-deviation F] [--continual-scale-bpc-sustain N]\n"
            "             [--continual-scale-baseline-refresh N] [--continual-scale-baseline-probe-bytes N]\n"
            "             [--continual-scale-baseline-grad-bytes N]  (forwards --scale-* settings)\n"
-           "             (interaction-time shadow train + scale gate; with --interactive\n"
-           "             or --infer-mode chat, each completed turn is offered to the gate)\n", prog);
+           "             (interaction-time shadow train + scale gate; with --interactive,\n"
+           "             --live or --infer-mode chat, each completed turn is offered to the gate)\n", prog);
     printf("  KVFS:   %s --kv-fs-dir <dir> [--kv-fs-tokens N] [--kv-fs-needles N] [--kv-fs-topk K]\n"
            "             [--kvfs-page-tokens N] [--kvfs-ram-pages N]\n", prog);
     printf("  Fastpath: %s --eval <ckpt.wubu> --val <text> --fastpath|--no-fastpath\n"
@@ -2907,8 +2907,11 @@ static void print_usage(const char *prog)
            "             %s --eval-bitball <out.wbb> [--val <val.txt>] [--bitball-repeats N] [--bitball-batch N]\n", prog, prog);
     printf("  MoE:    %s --load <ckpt.wubu> --moe-experts E [--moe-topk K] [--moe-hidden H] [--moe-steps N]\n"
            "             [--moe-reps N] [--moe-bias-rate R]\n", prog);
-    printf("  Live:   %s --load <ckpt.wubu> --live [--adapt-steps 3] [--adapt-lr 1e-3] [--save <out.wubu>]\n"
-           "             [--loops K] [--contrastive-loop gamma]\n", prog);
+    printf("  Live:   %s --load <ckpt.wubu> --live [--save <out.wubu>]\n"
+           "             [--loops K] [--contrastive-loop gamma]\n"
+           "             (read-only by default; weight training requires --continual-train;\n"
+           "             --allow-ungated-live-adapt opts into the legacy UNGATED adapter,\n"
+           "             [--adapt-steps N] [--adapt-lr F], incompatible with --continual-train)\n", prog);
     printf("  Seed:   %s --absorb-mother-seed <slice.safetensors> [--scale tiny|base|cluster]\n"
            "             [--d-model D] [--save <out.wubu>]\n", prog);
     printf("  Plumb:  %s --kv-recall | --hyper-rl | --wizard-distill | --flex-train |\n"
@@ -4448,7 +4451,11 @@ int main(int argc, char **argv)
     bool        stream_stdin = false;
     bool        interactive  = false;
     bool        live_mode    = false;
+    bool        allow_ungated_live_adapt = false;
     bool        live_probes  = false;
+    WuBuLiveAdaptPolicyDecision live_adapt_decision = {
+        true, WUBU_LIVE_ADAPT_READ_ONLY, ""
+    };
     bool        save_opt     = false;
     bool        euclid_mode  = false;
     bool        stoch_loops  = false;
@@ -4916,6 +4923,7 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc)       prompt       = argv[++i];
         else if (strcmp(argv[i], "--interactive") == 0)                  interactive  = true;
         else if (strcmp(argv[i], "--live") == 0)                         live_mode    = true;
+        else if (strcmp(argv[i], "--allow-ungated-live-adapt") == 0)     allow_ungated_live_adapt = true;
         else if (strcmp(argv[i], "--live-probes") == 0)                  live_probes  = true;
         else if (strcmp(argv[i], "--save-opt") == 0)                     save_opt     = true;
         else if (strcmp(argv[i], "--euclid") == 0)                       euclid_mode  = true;
@@ -6309,6 +6317,17 @@ int main(int argc, char **argv)
     }
     if (!isfinite(adapt_lr) || adapt_lr < 0.0) {
         fprintf(stderr, "ERROR: --adapt-lr must be finite and >= 0\n");
+        return 2;
+    }
+    {
+        WuBuLiveAdaptPolicyRequest lareq;
+        lareq.live_mode = live_mode;
+        lareq.continual_train = continual_train;
+        lareq.allow_ungated_live_adapt = allow_ungated_live_adapt;
+        live_adapt_decision = wubu_live_adapt_policy_decide(&lareq);
+    }
+    if (!live_adapt_decision.valid) {
+        fprintf(stderr, "ERROR: %s\n", live_adapt_decision.error);
         return 2;
     }
     if (dist_world < 1 || dist_world > 1024) {
@@ -8583,11 +8602,24 @@ int main(int argc, char **argv)
                 if (continual_steps > 0u) ccfg.adapt_steps = continual_steps;
                 wubu_continual_session_init(&csess);
             }
+            if (live_adapt_decision.mode == WUBU_LIVE_ADAPT_UNGATED_OPT_IN) {
+                fprintf(stderr,
+                        "WARNING: --allow-ungated-live-adapt: bare --live adaptation is\n"
+                        "         UNGATED (no admission gate, KL anchor, verified-win check,\n"
+                        "         or exact rollback) and is NOT safeguarded continual training.\n"
+                        "         Use --live --continual-train for the gated path.\n");
+            }
+            const char *live_banner = "Interactive";
+            if (live_mode) {
+                if (live_adapt_decision.mode == WUBU_LIVE_ADAPT_CONTINUAL_GATED)
+                    live_banner = "LIVE-USE (continual-gated)";
+                else if (live_adapt_decision.mode == WUBU_LIVE_ADAPT_UNGATED_OPT_IN)
+                    live_banner = "LIVE-USE + LIVE-ADAPT (UNGATED)";
+                else
+                    live_banner = "LIVE-USE (read-only; training requires --continual-train)";
+            }
             printf("WuBu %s REPL (type text + Enter; commands: /save%s, Ctrl+D to quit)\n",
-                   live_mode
-                       ? (continual_repl ? "LIVE-USE (continual-gated)"
-                                         : "LIVE-USE + LIVE-ADAPT")
-                       : "Interactive",
+                   live_banner,
                    continual_repl ? ", /accept [reward]" : "");
             char line[1024];
             char out[4096];
@@ -8656,7 +8688,7 @@ int main(int argc, char **argv)
                     wubu_generate(&m, line, gen_tokens, temp, top_p, seed++, out, sizeof(out), &tps);
                     printf("%s\n[%.1f tok/s]", out, tps);
                 }
-                if (live_mode && !continual_repl && l >= 4u) {
+                if (live_adapt_decision.mode == WUBU_LIVE_ADAPT_UNGATED_OPT_IN && l >= 4u) {
                     double bpc0 = 0.0, bpc1 = 0.0, bn2 = 0.0;
                     if (wubu_adapt_online(&m, (const uint8_t *)line, l, adapt_steps, adapt_lr, &bpc0, &bpc1, &bn2) == 0) {
                         printf(" [live-adapt %d steps: BPC %.4f -> %.4f | bn2=%.4f | step=%llu]",
@@ -8702,7 +8734,8 @@ int main(int argc, char **argv)
                 printf("\n");
             }
             free(canary_owned);
-            if (live_mode && adapted_any && save_path) {
+            if (live_mode && adapted_any &&
+                live_adapt_decision.mode != WUBU_LIVE_ADAPT_READ_ONLY && save_path) {
                 wubu_save(&m, save_path, save_opt);
                 printf("\n[WuBu --live] Saved adapted checkpoint atomically to %s (step=%llu)\n",
                        save_path, (unsigned long long)m.step);

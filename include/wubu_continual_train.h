@@ -180,6 +180,31 @@ int wubu_continual_write_report(const char *path,
                                 const WuBuContinualSession *session,
                                 const WuBuContinualResult *last);
 
+/* Write-barrier policy for the REPL `--live` mode.  Bare `--live` is
+ * read-only; the legacy ungated wubu_adapt_online() path is reachable only
+ * through an explicit opt-in, and never together with the continual gate.
+ * This is the single choke point the CLI and its regression tests consult. */
+typedef enum {
+    WUBU_LIVE_ADAPT_READ_ONLY = 0,
+    WUBU_LIVE_ADAPT_CONTINUAL_GATED = 1,
+    WUBU_LIVE_ADAPT_UNGATED_OPT_IN = 2
+} WuBuLiveAdaptMode;
+
+typedef struct {
+    bool live_mode;
+    bool continual_train;
+    bool allow_ungated_live_adapt;
+} WuBuLiveAdaptPolicyRequest;
+
+typedef struct {
+    bool              valid;
+    WuBuLiveAdaptMode mode;
+    const char       *error;
+} WuBuLiveAdaptPolicyDecision;
+
+WuBuLiveAdaptPolicyDecision
+wubu_live_adapt_policy_decide(const WuBuLiveAdaptPolicyRequest *request);
+
 #ifdef __cplusplus
 }
 #endif

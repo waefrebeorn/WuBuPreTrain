@@ -222,15 +222,61 @@ flags issues`.
   turn goes through admission, the shadow update, the verified-win gate and
   exact rollback; only a committed turn can advance the live state or be
   saved. The REPL banner reads `LIVE-USE (continual-gated)`.
-- `--live` **without** `--continual-train` still uses the legacy
-  `wubu_adapt_online()` path (printed as `[live-adapt ...]`). That path has no
-  admission gate, KL anchor, verified-win commit, or exact rollback and must
-  not be described as safeguarded continual training.
+- **Bare `--live` without the gate is read-only by default.** Without
+  `--continual-train`, a live turn never calls `wubu_adapt_online()`, never
+  mutates live weights, and never auto-saves adapted weights (`--save` writes
+  nothing). The REPL banner reads
+  `LIVE-USE (read-only; training requires --continual-train)`.
+- The legacy ungated `wubu_adapt_online()` path is reachable only through the
+  explicit `--allow-ungated-live-adapt` opt-in. That flag requires `--live`,
+  cannot be combined with `--continual-train` (both combinations exit `2` with
+  a clear error), and prints a prominent `WARNING` that the path has no
+  admission gate, KL anchor, verified-win commit, or exact rollback and is not
+  safeguarded continual training. The banner reads
+  `LIVE-USE + LIVE-ADAPT (UNGATED)`.
+- The write-barrier decision lives in one choke point,
+  `wubu_live_adapt_policy_decide()` (`include/wubu_continual_train.h`), which
+  the CLI and `test_continual_train` both consult. A bare `--live` run can
+  therefore never reach `wubu_adapt_online()`.
 - One-shot `--infer-mode chat --continual-train` persists a committed turn when
   `--save` is given, and only then: a rejected or rolled-back turn writes no
   checkpoint.
 - The REPL `/save` command still writes the current in-memory model, and a
   committed `/accept [reward]` turn is visible to it.
+
+### Bare `--live` write barrier measurements
+
+Same checkpoint (`/workspace/WuBuPreTrain/checkpoints/wubu.best.wubu`, SHA-256
+`e3629435607d3f076350da0514a4ddc3f53c7addffa324b7507645ab3da11fc1`) and same
+2-step probe for every row:
+
+```bash
+printf 'teach the sequence alpha beta gamma delta\n' | \
+  ./wubu_fast --load <ckpt> --live [flags] --adapt-steps 2 --adapt-lr 1e-3 \
+  --tokens 8 --save /tmp/wubu_live_probe.wubu
+```
+
+| Configuration | `[live-adapt]` | Output checkpoint SHA-256 | Behaviour |
+|---|---|---|---|
+| **Before fix** — bare `--live` (at `360200a`) | `[live-adapt 2 steps: BPC 2.8031 -> 2.0128 \| bn2=0.7631 \| step=34090]` | `eb36845514ed36817d168cc8dcdd1be82af5f413a75f47a5dced7161350f2650` (changed) | ungated online adaptation, auto-saved |
+| **After fix** — bare `--live` (default) | absent | no file written (input remains `e3629435...`) | read-only; no weight mutation, no auto-save |
+| **After fix** — `--live --allow-ungated-live-adapt` | `[live-adapt 2 steps: BPC 2.8031 -> 2.0128 \| bn2=0.7631 \| step=34090]` | `eb36845514ed36817d168cc8dcdd1be82af5f413a75f47a5dced7161350f2650` (changed) | legacy ungated path preserved, warning printed |
+| `--live --continual-train` (unverified turn) | absent | no file written | gate rejects (`admitted=0 committed=0`), exact rollback |
+| `--live --continual-train --continual-reward 1.0` | absent | saved changed checkpoint | committed through the gate only: `target 3.283637 -> 1.407121`, `canary 3.859933 -> 2.354363` |
+| `--live --continual-train --allow-ungated-live-adapt` | — | — | exit `2`: `ERROR: --allow-ungated-live-adapt cannot be combined with --continual-train` |
+| `--allow-ungated-live-adapt` without `--live` | — | — | exit `2`: `ERROR: --allow-ungated-live-adapt requires --live` |
+
+The `eval-live-write-barrier` gate repeats the same barrier on a deterministic
+8-step `WUBU_SCALE_TINY` fixture (`seed 42`, probe `alpha beta gamma delta `,
+`--temp 0`):
+
+| Case | Result |
+|---|---|
+| Bare `--live --save` | no `[live-adapt]`, no file written, banner read-only |
+| `--live --allow-ungated-live-adapt --save` | `[live-adapt]` present, warning present, checkpoint changed |
+| `--live --continual-train --save` (unverified) | `admitted=0 committed=0`, no file written |
+| `--live --continual-train --continual-reward 1.0 --save` | committed only through the gate: `target 4.013393 -> 2.997422`, `canary 4.831335 -> 4.410238`, checkpoint changed |
+| Contradictory flag combinations | both exit `2` with a clear error (fail closed) |
 
 Measured CLI smoke (`--scale tiny`, 107,842 parameters, seed 42):
 
@@ -265,7 +311,7 @@ produce the identical measured numbers as the built-in fixture
 | `--live --continual-train` rejected turn + `--save` (real checkpoint) | **before:** `[live-adapt 3 steps: BPC 2.8031 -> 1.6813 | bn2=0.7631 | step=34091]` ran before the gate rejected, saved SHA-256 `07b087f0...`; **after:** no `[live-adapt]`, no weight change, saved file bit-identical to input `e3629435607d3f076350da0514a4ddc3f53c7addffa324b7507645ab3da11fc1` |
 | `--live --continual-train --continual-reward 1.0` committed turn | committed only through the gate: `target 2.967101 -> 1.271692`, `canary 3.859933 -> 2.401280`, saved SHA-256 `3b63cf22...` |
 | `--interactive --continual-train` `/accept 1.0` + `/save` | committed `target 2.967101 -> 1.271692`, `canary 3.859933 -> 2.401280`, hash `6701461340578697938 -> 18071983177271418067`; `/save` wrote SHA-256 `3d96bd7f...` |
-| `--live` **without** `--continual-train` (legacy path) | still prints `[live-adapt 3 steps: BPC 2.8031 -> 1.6813 | bn2=0.7631 | step=34091]` and saves SHA-256 `07b087f0...` — ungated, not safeguarded continual training |
+| `--live` **without** `--continual-train` (default) | read-only: no `[live-adapt]`, no weight change, no file written; `--allow-ungated-live-adapt` restores `[live-adapt 2 steps: BPC 2.8031 -> 2.0128 | bn2=0.7631 | step=34090]` and SHA-256 `eb368455...` (ungated, not safeguarded continual training) |
 
 The chat/interactive hooks are wired to the same transactional path as the CLI
 fixture. A completed turn is only committed when it is explicitly verified and
@@ -358,6 +404,7 @@ make -j4 all && make -j4 fast          # 0 warnings under -Werror
 ./test_continual_train_san             # ASan + UBSan + LSan, 0 findings
 ./test_physics_scale                   # 113 checks, 0 failures
 make eval-continual-train              # Gate CT including planted-failure self-tests
+make eval-live-write-barrier           # Gate LW: bare --live read-only barrier
 python3 scripts/wubu_wiring_audit.py   # module reachable, no unwired flags
 python3 scripts/wubu_plumber_check.py  # 75/75 wired
 ```
@@ -402,9 +449,10 @@ python3 scripts/wubu_plumber_check.py  # 75/75 wired
   `canary 3.859933 -> 2.401280`). Do not claim every interaction trains the
   model; commits depend on the gate.
 - `--live --continual-train` skips the legacy `wubu_adapt_online()` path
-  entirely, while `--live` alone still exercises it. Bare `--live` is not
-  safeguarded continual training and its persisted weight updates are outside
-  admission, KL anchoring, verified-win commit, and exact rollback.
+  entirely. Bare `--live` is read-only by default; the legacy ungated adapter
+  is reachable only via the explicit `--allow-ungated-live-adapt` opt-in and
+  is not safeguarded continual training (no admission, KL anchoring,
+  verified-win commit, or exact rollback).
 - The persisted checkpoints above came from real `checkpoints/wubu.best.wubu`
   runs and only prove the safeguard/persistence contract; they are not a
   held-out quality claim (the canary shares the `alpha beta gamma delta`
