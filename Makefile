@@ -259,7 +259,7 @@ PARALLEL_BATCH := $(filter-out $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES))
 SERIAL_BATCH   := $(filter $(addprefix test_,$(WUBU_PARALLEL_SERIAL_SUITES)),$(TEST_BINS))
 
 .PHONY: all fast wubu-model wubu-fast stream test test-all test-parallel test-cached san san-all san-strict ubsan \
-        tsan eval-regress sniff eval-wubuos eval-wizard-train eval-wizard-distill eval-wizard-blend wubu_fast_san \
+        tsan eval-regress test-blt-budget sniff eval-wubuos eval-wizard-train eval-wizard-distill eval-wizard-blend wubu_fast_san \
         demo bench data corpus clean showcase showcase-quick check-headers gate gate-config gate-report \
         gate-manifest gate-replay gate-oracle gate-fuzz gate-artifacts artifact-budget bench-scale scaling-gate \
         eval-full-devils-advocate make-parallel-runner eval-live-standards eval-kernel-scaling eval-hyper-rl eval-live-rl eval-continual-train eval-kv-recall \
@@ -1301,6 +1301,11 @@ tsan: gate-config $(TEST_TSAN_BINS)
 
 eval-regress:
 	./scripts/wubu_regression_eval.sh
+
+# Compute-matched BLT budget gate regression (mismatched windows/steps never claim BPC_WIN).
+test-blt-budget:
+	python3 scripts/wubu_blt_budget_gate.py --self-test
+	python3 tests/test_blt_budget_gate.py
 
 sniff: wubu_fast
 	@mkdir -p $(WUBU_GATE_DIR)

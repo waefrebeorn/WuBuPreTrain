@@ -754,7 +754,20 @@ else
   fail "hybrid Ball-SSM training/eval exited non-zero"
 fi
 
-# 8. BLT entropy-driven dynamic byte patching: live train/eval/warm-start + wall-clock BPC comparison with held-out quality companion check
+# 8. BLT entropy-driven dynamic byte patching: live train/eval/warm-start + compute-matched
+# wall-clock BPC comparison with budget-aware held-out quality companion check
+#
+# The quality companion is budget-aware (scripts/wubu_blt_budget_gate.py):
+#   * the raw control is given the same effective byte window as the entropy run
+#     (derived from the entropy training log, not hardcoded);
+#   * the timed throughput gate keeps its strict median-of-3 entropy_bps > raw_bps
+#     comparison, but wall-clock runs consume different step/token budgets and are
+#     therefore reported as UNMATCHED rather than claiming a BPC win;
+#   * a deterministic matched-budget rerun (fixed steps, same effective window and
+#     seed pairs) decides the held-out BPC verdict; BPC_WIN is only claimed when
+#     the matched runs actually measure lower entropy BPC, otherwise the verdict
+#     stays CONFIRMED_WEAKNESS.
+python3 scripts/wubu_blt_budget_gate.py --self-test
 # 10s budget (env-overridable) so the entropy-patched run reaches a comparable BPC
 # sample window on loaded 4-core CI boxes instead of timing out at one coarse step.
 BLT_SECS="${WUBU_BLT_GATE_SECONDS:-10}"
@@ -793,8 +806,11 @@ BLT_TRAIN_LOG="$WORK/blt_train.log"
 if "$BIN" --train "$BLT_TRAIN" --val "$BLT_VAL" --scale tiny --steps 12 --batch 4 --workers 2 \
      --seed 42 --patch-mode entropy --patch-max-bytes 16 --patch-entropy-thresh 3.5 \
      --patch-ctx-scale 4 --save "$BLT_CKPT" >"$BLT_TRAIN_LOG" 2>&1 && [ -s "$BLT_CKPT" ]; then
-  if grep -q "ctx=256" "$BLT_TRAIN_LOG" && grep -q "tok/step" "$BLT_TRAIN_LOG"; then
-    pass "patch-mode entropy expanded effective byte context 4x (ctx=256, 1024 bytes/step)"
+  if BLT_EFF_CTX="$(python3 scripts/wubu_blt_budget_gate.py parse-ctx "$BLT_TRAIN_LOG")" && \
+     [ -n "$BLT_EFF_CTX" ] && [ "$BLT_EFF_CTX" -gt 1 ] && \
+     grep -q "ctx=$BLT_EFF_CTX" "$BLT_TRAIN_LOG" && \
+     grep -q "($((BLT_EFF_CTX * 4)) tok/step)" "$BLT_TRAIN_LOG"; then
+    pass "patch-mode entropy expanded effective byte context (ctx=$BLT_EFF_CTX, $((BLT_EFF_CTX * 4)) bytes/step)"
   else
     fail "patch-mode entropy did not expand effective byte context"
   fi
@@ -832,8 +848,8 @@ fi
 BLT_RESUME_LOG="$WORK/blt_resume.log"
 if "$BIN" --train "$BLT_TRAIN" --val "$BLT_VAL" --resume "$BLT_CKPT" --steps 2 \
      --batch 4 --workers 2 --seed 42 --save "$WORK/blt_resumed.wubu" \
-     >"$BLT_RESUME_LOG" 2>&1 && grep -q "ctx=256" "$BLT_RESUME_LOG"; then
-  pass "entropy patch config + weights persist in .wubu (warm-start resume kept ctx=256)"
+     >"$BLT_RESUME_LOG" 2>&1 && grep -q "ctx=$BLT_EFF_CTX" "$BLT_RESUME_LOG"; then
+  pass "entropy patch config + weights persist in .wubu (warm-start resume kept ctx=$BLT_EFF_CTX)"
 else
   cat "$BLT_RESUME_LOG" >&2
   fail "entropy patch config/weights warm-start persistence"
@@ -841,14 +857,16 @@ fi
 
 BLT_RAW_CKPT="$WORK/blt_raw.wubu"
 BLT_ENT_CKPT="$WORK/blt_ent_timed.wubu"
-# The comparison stays strict (entropy bytes/sec must be strictly greater than
-# raw bytes/sec, with no tolerance or skip) and only the measurement is
-# stabilized: alternate raw and entropy runs three times and compare the median
-# throughput of each mode so transient host load cannot flip the verdict.
-# A quality companion check always reports the held-out BPC delta and the
-# cost-adjusted (BPC-per-wall-second) ratio, and emits CONFIRMED_WEAKNESS when
-# entropy BPC is higher than raw BPC instead of hiding a quality regression
-# behind the throughput gain.
+# The throughput comparison stays strict (entropy bytes/sec must be strictly
+# greater than raw bytes/sec, with no tolerance or skip) and only the
+# measurement is stabilized: alternate raw and entropy runs three times and
+# compare the median throughput of each mode.
+#
+# The raw control now runs with the same effective byte window as the entropy
+# path (--ctx-len derived from the entropy training log), so neither side gets a
+# free context advantage. Wall-clock runs still consume different step/token
+# budgets; the budget-aware helper therefore reports the timed quality verdict
+# as UNMATCHED instead of claiming a BPC win from an unmatched comparison.
 BLT_TIMED_RUNS=3
 BLT_RAW_LOGS=()
 BLT_ENT_LOGS=()
@@ -858,6 +876,7 @@ for blt_run in $(seq 1 "$BLT_TIMED_RUNS"); do
   blt_ent_log="$WORK/blt_ent_timed_${blt_run}.log"
   if "$BIN" --train "$BLT_TRAIN" --val "$BLT_VAL" --scale tiny --n-layers 4 --steps 100000 \
         --max-seconds "$BLT_SECS" --batch 4 --workers 2 --seed 42 \
+        --ctx-len "$BLT_EFF_CTX" \
         --save "$BLT_RAW_CKPT" >"$blt_raw_log" 2>&1 && \
      "$BIN" --train "$BLT_TRAIN" --val "$BLT_VAL" --scale tiny --n-layers 4 --steps 100000 \
         --max-seconds "$BLT_SECS" --batch 4 --workers 2 --seed 42 \
@@ -873,76 +892,11 @@ done
 if [ "$BLT_TIMED_OK" -eq 1 ] && \
    "$BIN" --eval "$BLT_RAW_CKPT" --val "$BLT_VAL" >"$WORK/blt_raw_eval.log" 2>&1 && \
    "$BIN" --eval "$BLT_ENT_CKPT" --val "$BLT_VAL" >"$WORK/blt_ent_eval.log" 2>&1; then
-  if BLT_CMP="$(python3 - "$BLT_TIMED_RUNS" "${BLT_RAW_LOGS[@]}" "${BLT_ENT_LOGS[@]}" \
-       "$WORK/blt_raw_eval.log" "$WORK/blt_ent_eval.log" <<'PYEOF'
-import math, os, re, statistics, sys
-
-def done_tps(path):
-    log = open(path, errors="ignore").read()
-    m = re.search(r"Done!.*\(([0-9.]+) tok/s\)", log)
-    if not m:
-        return None
-    return float(m.group(1))
-
-def eval_bpc(path):
-    log = open(path, errors="ignore").read()
-    m = re.search(r"OVERALL val \([^)]*\): loss=([0-9.]+)\s+BPC=([0-9.]+)", log)
-    return float(m.group(2)) if m else None
-
-runs = int(sys.argv[1])
-raw_logs = sys.argv[2:2 + runs]
-ent_logs = sys.argv[2 + runs:2 + 2 * runs]
-raw_eval_path = sys.argv[2 + 2 * runs]
-ent_eval_path = sys.argv[3 + 2 * runs]
-
-raw_samples = [done_tps(p) for p in raw_logs]
-ent_samples = [done_tps(p) for p in ent_logs]
-raw_bpc = eval_bpc(raw_eval_path)
-ent_bpc = eval_bpc(ent_eval_path)
-if None in (*raw_samples, *ent_samples, raw_bpc, ent_bpc):
-    print("missing timed BLT comparison metrics", file=sys.stderr)
-    sys.exit(1)
-if not all(math.isfinite(v) for v in (*raw_samples, *ent_samples, raw_bpc, ent_bpc)):
-    print("non-finite BLT comparison metrics", file=sys.stderr)
-    sys.exit(1)
-raw_tps = statistics.median(raw_samples)
-ent_tps = statistics.median(ent_samples)
-ent_score = ent_tps / ent_bpc
-raw_score = raw_tps / raw_bpc
-bpc_delta = ent_bpc - raw_bpc
-cost_adjusted_ratio = (ent_score / raw_score) if raw_score > 0.0 else 0.0
-min_cost_adjusted_ratio = float(os.environ.get("WUBU_BLT_MIN_COST_ADJUSTED_RATIO", "0.9"))
-max_bpc_regression = float(os.environ.get("WUBU_BLT_MAX_BPC_REGRESSION", "0.0"))
-if not (ent_tps > raw_tps):
-    print(f"entropy bytes/sec {ent_tps:.1f} <= raw {raw_tps:.1f} "
-          f"(raw_runs={raw_samples} entropy_runs={ent_samples})", file=sys.stderr)
-    sys.exit(1)
-if not (ent_score >= raw_score * min_cost_adjusted_ratio):
-    print(f"entropy BPC/wall-sec {ent_score:.1f} < {raw_score:.1f} "
-          f"(cost_adjusted_ratio={cost_adjusted_ratio:.4f} < "
-          f"{min_cost_adjusted_ratio:.4f})", file=sys.stderr)
-    sys.exit(1)
-if bpc_delta > max_bpc_regression:
-    quality = "CONFIRMED_WEAKNESS"
-    print(f"BLT_QUALITY=CONFIRMED_WEAKNESS entropy_bpc={ent_bpc:.4f} > "
-          f"raw_bpc={raw_bpc:.4f} bpc_delta={bpc_delta:+.4f} "
-          f"(max_bpc_regression={max_bpc_regression:.4f}); throughput gain is real "
-          f"but held-out quality regressed", file=sys.stderr)
-elif bpc_delta < 0.0:
-    quality = "BPC_WIN"
-elif bpc_delta > 0.0:
-    quality = "BPC_REGRESSION_WITHIN_TOLERANCE"
-else:
-    quality = "BPC_EQUAL"
-print(f"raw_bpc={raw_bpc:.4f} entropy_bpc={ent_bpc:.4f} bpc_delta={bpc_delta:+.4f} "
-      f"raw_bps={raw_tps:.1f} entropy_bps={ent_tps:.1f} "
-      f"raw_bpc_per_sec={raw_score:.1f} entropy_bpc_per_sec={ent_score:.1f} "
-      f"cost_adjusted_ratio={cost_adjusted_ratio:.4f} quality={quality} "
-      f"runs={runs} raw_runs={'/'.join(f'{v:.1f}' for v in raw_samples)} "
-      f"entropy_runs={'/'.join(f'{v:.1f}' for v in ent_samples)}")
-PYEOF
-  )"; then
-    pass "wall-clock BLT gate: entropy bytes/sec strictly greater than raw; held-out quality companion verdict reported ($BLT_CMP)"
+  if BLT_CMP="$(python3 scripts/wubu_blt_budget_gate.py compare --label timed \
+       --raw-train "${BLT_RAW_LOGS[@]}" --ent-train "${BLT_ENT_LOGS[@]}" \
+       --raw-eval "$WORK/blt_raw_eval.log" --ent-eval "$WORK/blt_ent_eval.log" \
+       --enforce-throughput --json-out "$WORK/blt_timed_report.json")"; then
+    pass "wall-clock BLT gate: entropy bytes/sec strictly greater than raw; budget-aware quality verdict reported ($BLT_CMP)"
   else
     for blt_log in "${BLT_RAW_LOGS[@]}" "${BLT_ENT_LOGS[@]}"; do
       cat "$blt_log" >&2 2>/dev/null || true
@@ -954,6 +908,64 @@ else
     cat "$blt_log" >&2 2>/dev/null || true
   done
   fail "wall-clock BPC comparison runs failed"
+fi
+
+# Deterministic matched-budget quality rerun: fixed steps and identical effective
+# byte window for both modes, alternating with seed pairs. This is the only
+# comparison allowed to decide the held-out quality verdict, so a wall-clock or
+# window mismatch cannot manufacture a BPC win.
+BLT_MATCHED_STEPS="${WUBU_BLT_MATCHED_STEPS:-100}"
+BLT_MATCHED_RUNS="${WUBU_BLT_MATCHED_RUNS:-3}"
+BLT_MATCHED_SEED_BASE="${WUBU_BLT_MATCHED_SEED_BASE:-42}"
+BLT_MATCHED_RAW_LOGS=()
+BLT_MATCHED_ENT_LOGS=()
+BLT_MATCHED_RAW_EVALS=()
+BLT_MATCHED_ENT_EVALS=()
+BLT_MATCHED_OK=1
+for blt_k in $(seq 0 $((BLT_MATCHED_RUNS - 1))); do
+  blt_seed=$((BLT_MATCHED_SEED_BASE + blt_k))
+  blt_m_raw_log="$WORK/blt_matched_raw_${blt_k}.log"
+  blt_m_ent_log="$WORK/blt_matched_ent_${blt_k}.log"
+  blt_m_raw_ckpt="$WORK/blt_matched_raw_${blt_k}.wubu"
+  blt_m_ent_ckpt="$WORK/blt_matched_ent_${blt_k}.wubu"
+  blt_m_raw_eval="$WORK/blt_matched_raw_${blt_k}.eval"
+  blt_m_ent_eval="$WORK/blt_matched_ent_${blt_k}.eval"
+  if "$BIN" --train "$BLT_TRAIN" --val "$BLT_VAL" --scale tiny --n-layers 4 \
+        --steps "$BLT_MATCHED_STEPS" --batch 4 --workers 2 --seed "$blt_seed" \
+        --ctx-len "$BLT_EFF_CTX" --save "$blt_m_raw_ckpt" >"$blt_m_raw_log" 2>&1 && \
+     "$BIN" --train "$BLT_TRAIN" --val "$BLT_VAL" --scale tiny --n-layers 4 \
+        --steps "$BLT_MATCHED_STEPS" --batch 4 --workers 2 --seed "$blt_seed" \
+        --patch-mode entropy --patch-max-bytes 16 --patch-entropy-thresh 3.5 \
+        --patch-ctx-scale 4 --save "$blt_m_ent_ckpt" >"$blt_m_ent_log" 2>&1 && \
+     "$BIN" --eval "$blt_m_raw_ckpt" --val "$BLT_VAL" >"$blt_m_raw_eval" 2>&1 && \
+     "$BIN" --eval "$blt_m_ent_ckpt" --val "$BLT_VAL" >"$blt_m_ent_eval" 2>&1; then
+    BLT_MATCHED_RAW_LOGS+=("$blt_m_raw_log")
+    BLT_MATCHED_ENT_LOGS+=("$blt_m_ent_log")
+    BLT_MATCHED_RAW_EVALS+=("$blt_m_raw_eval")
+    BLT_MATCHED_ENT_EVALS+=("$blt_m_ent_eval")
+  else
+    BLT_MATCHED_OK=0
+    break
+  fi
+done
+if [ "$BLT_MATCHED_OK" -eq 1 ]; then
+  if BLT_MATCHED_CMP="$(python3 scripts/wubu_blt_budget_gate.py compare --label matched \
+       --require-budget-match \
+       --raw-train "${BLT_MATCHED_RAW_LOGS[@]}" --ent-train "${BLT_MATCHED_ENT_LOGS[@]}" \
+       --raw-eval "${BLT_MATCHED_RAW_EVALS[@]}" --ent-eval "${BLT_MATCHED_ENT_EVALS[@]}" \
+       --json-out "$WORK/blt_matched_report.json")"; then
+    pass "matched-budget BLT quality rerun (steps/tokens/window parity enforced): $BLT_MATCHED_CMP"
+  else
+    for blt_log in "${BLT_MATCHED_RAW_LOGS[@]}" "${BLT_MATCHED_ENT_LOGS[@]}"; do
+      cat "$blt_log" >&2 2>/dev/null || true
+    done
+    fail "matched-budget BLT quality budget parity"
+  fi
+else
+  for blt_log in "${BLT_MATCHED_RAW_LOGS[@]}" "${BLT_MATCHED_ENT_LOGS[@]}"; do
+    cat "$blt_log" >&2 2>/dev/null || true
+  done
+  fail "matched-budget BLT quality runs failed"
 fi
 
 # 9. Live CLI wiring: fastpath parity, paged-KV recall, wizard distillation

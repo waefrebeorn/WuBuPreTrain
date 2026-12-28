@@ -1784,10 +1784,10 @@ static void test_live_model_entropy_patching(void)
 
 static void test_wallclock_bpc_comparison(void)
 {
-    printf("[Test 39] Wall-clock BPC comparison: entropy patching vs raw byte baseline\n");
-    const char *env = getenv("WUBU_BLT_BENCH_SECONDS");
-    double seconds = env ? atof(env) : 2.0;
-    if (!(seconds > 0.0) || seconds > 3600.0) seconds = 2.0;
+    printf("[Test 39] Matched-budget BPC comparison: entropy patching vs raw byte baseline\n");
+    const char *env = getenv("WUBU_BLT_BENCH_STEPS");
+    unsigned long steps = env ? strtoul(env, NULL, 10) : 60ul;
+    if (steps < 1ul || steps > 100000ul) steps = 60ul;
 
     char *train = (char *)malloc(65536);
     char *val = (char *)malloc(16384);
@@ -1820,12 +1820,18 @@ static void test_wallclock_bpc_comparison(void)
     base.d_ff = 128u;
     base.ctx_len = 64u;
 
-    WuBuConfig raw_cfg = base;
     WuBuConfig ent_cfg = base;
     ent_cfg.patch_mode = 1u;
     ent_cfg.patch_max_bytes = 16u;
     ent_cfg.patch_entropy_thresh = 3.5f;
     ent_cfg.patch_ctx_scale = 4.0f;
+
+    /* Raw control uses the entropy path's effective byte window (derived from
+     * its config, not hardcoded) so the budget comparison is fair. */
+    unsigned int ent_eff_ctx = (unsigned int)((double)ent_cfg.ctx_len *
+                                              (double)ent_cfg.patch_ctx_scale + 0.5);
+    WuBuConfig raw_cfg = base;
+    raw_cfg.ctx_len = ent_eff_ctx;
 
     WuBuModel raw_model, ent_model;
     int raw_ok = (wubu_init(&raw_model, &raw_cfg, 4242ULL) == 0);
@@ -1841,8 +1847,8 @@ static void test_wallclock_bpc_comparison(void)
 
     WuBuTrainConfig tc;
     memset(&tc, 0, sizeof(tc));
-    tc.steps = 100000;
-    tc.max_seconds = seconds;
+    tc.steps = (uint32_t)steps;
+    tc.max_seconds = 0.0;
     tc.batch_size = 4;
     tc.num_workers = 2;
     tc.lr_max = 3e-3;
@@ -1878,15 +1884,27 @@ static void test_wallclock_bpc_comparison(void)
         ? (double)es.total_tokens / es.elapsed_sec : 0.0;
     double raw_score = (raw_ev.bpc > 1e-9) ? raw_bps / raw_ev.bpc : 0.0;
     double ent_score = (ent_ev.bpc > 1e-9) ? ent_bps / ent_ev.bpc : 0.0;
-    printf("METRIC blt_wallclock_seconds=%.2f raw_bpc=%.4f entropy_bpc=%.4f "
+    int budget_matched = (raw_cfg.ctx_len == ent_eff_ctx) &&
+                         (rs.steps_done == es.steps_done) &&
+                         (rs.total_tokens == es.total_tokens);
+    printf("METRIC blt_matched_steps=%lu raw_steps=%llu entropy_steps=%llu "
+           "raw_tokens=%llu entropy_tokens=%llu "
+           "raw_effective_ctx=%u entropy_effective_ctx=%u "
+           "raw_bpc=%.4f entropy_bpc=%.4f "
            "raw_bytes_per_sec=%.1f entropy_bytes_per_sec=%.1f "
            "raw_bpc_per_sec=%.1f entropy_bpc_per_sec=%.1f "
-           "effective_ctx_scale=%.2f\n",
-           seconds, raw_ev.bpc, ent_ev.bpc, raw_bps, ent_bps,
-           raw_score, ent_score, (double)ent_cfg.patch_ctx_scale);
+           "budget_matched=%d effective_ctx_scale=%.2f\n",
+           steps,
+           (unsigned long long)rs.steps_done, (unsigned long long)es.steps_done,
+           (unsigned long long)rs.total_tokens, (unsigned long long)es.total_tokens,
+           raw_cfg.ctx_len, ent_eff_ctx,
+           raw_ev.bpc, ent_ev.bpc, raw_bps, ent_bps,
+           raw_score, ent_score, budget_matched,
+           (double)ent_cfg.patch_ctx_scale);
     printf("METRIC blt_quality_verdict=%s raw_bpc=%.4f entropy_bpc=%.4f "
            "bpc_delta=%+.4f\n",
-           (ent_ev.bpc > raw_ev.bpc) ? "CONFIRMED_WEAKNESS" : "PASS",
+           (!budget_matched || ent_ev.bpc > raw_ev.bpc)
+               ? "CONFIRMED_WEAKNESS" : "PASS",
            raw_ev.bpc, ent_ev.bpc, ent_ev.bpc - raw_ev.bpc);
 
     CHECK(raw_bps > 0.0 && ent_bps > 0.0, "both models measure throughput");
