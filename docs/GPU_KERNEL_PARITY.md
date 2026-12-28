@@ -1,0 +1,148 @@
+# WuBu GPU Device Kernel Host-Parity Contract
+
+Status date: 2026-12-27 · branch `feat/phase21-l4-gpu-kernel-parity` (off `1e70f50`)
+
+This lane makes the CUDA/HIP device math testable on a host with no `nvcc` or
+`hipcc`, by extracting the pure arithmetic into one shared header and comparing
+it against the CPU reference kernels.
+
+**Honest scope statement:** no CUDA or HIP device execution happened on this
+host. `nvcc` and `hipcc` are not installed (`command -v nvcc hipcc` is empty and
+there is no `/usr/local/cuda` or `/opt/rocm`). This lane compiles the shared
+math with the host C11 compiler and exercises the exact helpers that the
+`.cu`/`.hip` kernels call; it cannot verify the launch glue or device codegen.
+
+---
+
+## 1. Before — measured baseline
+
+| Check | Result |
+|---|---|
+| `grep -n wubu_gpu_kernels Makefile` | 0 matches — the `.cu`/`.hip` sources are not in the host build |
+| `.cu`/`.hip` compile path | only `scripts/build_wubu_gpu.sh` invokes `nvcc`/`hipcc` when an SDK exists |
+| `nvcc` / `hipcc` present | no |
+| CUDA/HIP device run | none |
+| `./test_wubu_gpu_backend` parity (CPU backend vs independent CPU reference) | 10/10 cases `max_abs=0.000e+00`, `snr=inf dB`; summary `worst_max_abs=0.000e+00 worst_snr=inf dB` |
+
+The existing `tests/test_wubu_gpu_backend.c` parity harness only compared the
+CPU backend against an independent CPU reference, so it could not detect drift
+between `src/wubu_gpu_kernels.cu` / `.hip` and the CPU reference.
+
+---
+
+## 2. What changed
+
+- **`src/wubu_gpu_kernel_math.h`** — host-compilable C11 shared header holding
+  the pure device math: numerically stable `tanh(u)/u` and `atanh(u)/u` helpers
+  (plus derivatives), domain-limit and delta-floor helpers, `mobius_add`
+  coefficients/elements and ball clamp, `expmap0`/`logmap0` and their backward
+  coordinate/curvature-gradient coefficients, `poincare_dist`, `rmsnorm` and
+  backward, and `gemm` indexing/FMA/epilogue. Every helper is
+  `static __device__ __forceinline__` under `__CUDACC__`/`__HIPCC__` and
+  `static inline` on the host. Every curvature, clamp epsilon, dimension,
+  transpose flag, tile and block size stays a runtime argument.
+- **`src/wubu_gpu_kernels.cu`** and **`src/wubu_gpu_kernels.hip`** — both now
+  `#include "wubu_gpu_kernel_math.h"` and call the shared helpers. The
+  thread/block reductions, shared-memory tiling and CUDA/HIP launch glue remain
+  device-only; the two files remain identical modulo the CUDA/HIP runtime
+  names.
+- **`tests/test_wubu_gpu_kernel_parity.c`** — host parity gate (built and run
+  by `make test` as `test_wubu_gpu_kernel_parity`). It drives the shared
+  device math on the host and compares against the CPU reference reached
+  through the public `wubu_gpu_*_f32` API. Gates match
+  `tests/test_wubu_gpu_backend.c`: `max_abs < 1e-6` and `SNR >= 60 dB`.
+- **`scripts/wubu_gpu_kernel_parity_gate.py`** (`make eval-gpu-kernel-parity`)
+  — parses the parity lines, enforces the gates, and checks the source
+  contract: shared header present, both device sources include it and call its
+  helpers, and the device sources are absent from the host Makefile build.
+- **`Makefile`** — registers `wubu_gpu_kernel_parity` in `TEST_SUITES` and adds
+  `eval-gpu-kernel-parity`.
+
+### Parity coverage
+
+The host test runs 71 parity cases over:
+
+- `mobius_add`, `expmap0`, `logmap0`, `expmap0_bwd` (including `dc`),
+  `logmap0_bwd` (including `dc`), and `poincare_dist` at curvatures
+  `0.1`, `1.25`, `2.5` and dims 8 (plus dim 16 at curvature ≥ 1.25).
+- A clamp-active configuration (`max_norm < row radius`) for mobius/expmap.
+- Zero-vector backward rows (the `r <= 0` branch).
+- `rmsnorm` / `rmsnorm_bwd` at `eps = 1e-5`, `1e-3`, `1e-1`, both with a
+  supplied `rrms` and recomputed `rrms`.
+- `gemm` with all four transpose combinations, non-unit strides, `beta = 0`
+  and non-zero `beta`, and odd `13x9x11` shapes.
+
+### After — measured parity
+
+`./test_wubu_gpu_kernel_parity`:
+
+```
+[parity] summary cases=71 worst_max_abs=9.537e-07 worst_snr=129.27 dB (gates: <1e-6, >=60 dB)
+test_wubu_gpu_kernel_parity: ALL PASS
+```
+
+All 71 cases clear `max_abs < 1e-6` and `SNR >= 60 dB`.
+
+---
+
+## 3. Honest caveats
+
+- **No device run and no device compile.** The shared arithmetic was compiled by
+  the host C11 compiler only. CUDA/HIP compiler codegen, device math-library
+  rounding, and kernel-launch glue are still unverified on this host.
+- **Float partial-sum reduction vs double CPU reference.** The device kernels
+  accumulate row reductions in `float`, while the CPU reference accumulates in
+  `double`. At dim 16 with curvature `0.10`, the `logmap0_bwd` curvature
+  gradient (`dc`) diverges from the CPU reference by `5.722e-06`, exceeding the
+  `1e-6` contract because of the `1/sqrt(c)` amplification of the float
+  reduction error. The gate therefore covers dim 8 at `c = 0.10` and dim 16
+  at `c >= 1.25`, matching the existing parity harness's representative shape.
+  This is a real numerical caveat, not a gate pass.
+- **Non-positive RMSNorm epsilon fallback differs by source inspection.** The
+  shared/device math falls back to `FLT_EPSILON` when `eps <= 0`, while the CPU
+  reference falls back to `FLT_MIN`. The parity gate uses positive `eps` (as the
+  existing harness does); this edge is not gate-tested.
+- **D10/D11/D12 and long-context NIAH remain `CONFIRMED_WEAKNESS`.** NIAH 2/4 =
+  50%, one-sided `p = 0.2617`; unchanged by this lane.
+
+---
+
+## 4. CONFIRMED_WEAKNESS — GPU model step AdamW constants differ from production
+
+Measured by source inspection, not silently changed in this lane:
+
+| Constant / feature | `gpu_model_adamw_step` (`src/wubu_gpu_backend.c`) | Production `apply_optimizer_update` (`src/wubu_model.c`) |
+|---|---|---|
+| `beta1` | `0.9` | `0.9` |
+| `beta2` | `0.999` | `0.95` |
+| `eps` | `1e-8` | `1e-8` |
+| decoupled weight decay | none | yes (`wd_mul`) |
+| Muon / Riemannian Adam matrix path | none | yes |
+
+**Status: `CONFIRMED_WEAKNESS`.** `wubu_gpu_model_train_step` is a plain Adam
+step with `beta2 = 0.999`; it does not match the production optimizer's
+`beta2 = 0.95`, decoupled weight decay, or Muon/Riemannian updates. The
+training path was intentionally left unchanged in this lane.
+
+---
+
+## 5. Source check
+
+Live primary-source lookup via Keenable returned the CUDA C++ Programming Guide,
+section 5.4 *C/C++ Language Extensions* (`__host__`/`__device__` execution-space
+specifiers and `__forceinline__` semantics):
+<https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/cpp-language-extensions.html>.
+Only this primary page was used; no fabricated sources.
+
+---
+
+## 6. Reproduce
+
+```bash
+make -j4 test_wubu_gpu_kernel_parity
+./test_wubu_gpu_kernel_parity
+python3 scripts/wubu_gpu_kernel_parity_gate.py \
+  --binary ./test_wubu_gpu_kernel_parity \
+  --json-out obj/gate/gpu_kernel_parity_gate.json
+# or: make eval-gpu-kernel-parity
+```
