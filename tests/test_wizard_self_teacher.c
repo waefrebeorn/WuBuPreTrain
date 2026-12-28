@@ -178,6 +178,63 @@ static void test_outcome_weight(void)
           "outcome score bounded in [-1,1] (%.4f)", score);
 }
 
+static void self_teacher_small_cfg(WuBuWizardSelfTeacherConfig *cfg)
+{
+    wubu_wizard_self_teacher_default_cfg(cfg);
+    cfg->n_layers = 2u;
+    cfg->d_model = 32u;
+    cfg->n_heads = 4u;
+    cfg->d_ff = 64u;
+    cfg->vocab_size = 256u;
+    cfg->ctx_len = 16u;
+    cfg->corpus_bytes = 4096u;
+    cfg->eval_tokens = 1024u;
+    cfg->ce_warmup_steps = 60u;
+    cfg->lr_warmup_steps = 2u;
+    cfg->distill_steps = 12u;
+    cfg->batch_size = 4u;
+    cfg->max_trajectory_tokens = 4u;
+    cfg->min_outcome_tokens = 2u;
+    cfg->feedback_tokens = 3u;
+    cfg->seed = 4242u;
+    cfg->min_bpc_gain = -1000.0;
+}
+
+static int write_pattern_file(const char *path, const char *pattern,
+                              size_t total)
+{
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return -1;
+    size_t plen = strlen(pattern);
+    size_t written = 0u;
+    while (written < total) {
+        size_t chunk = total - written < plen ? total - written : plen;
+        if (fwrite(pattern, 1u, chunk, fp) != chunk) {
+            fclose(fp);
+            return -1;
+        }
+        written += chunk;
+    }
+    fclose(fp);
+    return 0;
+}
+
+static char *read_whole_file(const char *path)
+{
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return NULL;
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return NULL; }
+    long sz = ftell(fp);
+    if (sz < 0) { fclose(fp); return NULL; }
+    if (fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); return NULL; }
+    char *buf = (char *)malloc((size_t)sz + 1u);
+    if (!buf) { fclose(fp); return NULL; }
+    size_t got = fread(buf, 1u, (size_t)sz, fp);
+    fclose(fp);
+    buf[got] = '\0';
+    return buf;
+}
+
 static void test_teacher_gate(void)
 {
     printf("[5] teacher-quality gate accepts only verified teacher wins\n");
@@ -300,6 +357,115 @@ static void test_full_run(const char *tmpdir)
     remove(ckpt);
 }
 
+static void test_gate_fail_closed(const char *tmpdir)
+{
+    (void)tmpdir;
+    printf("[7] unreachable gate margin fails closed (zero kept, zero KL)\n");
+    WuBuWizardSelfTeacherConfig cfg;
+    self_teacher_small_cfg(&cfg);
+    cfg.teacher_gate_margin = 1.0e9;
+
+    WuBuWizardSelfTeacherReport rep;
+    memset(&rep, 0, sizeof(rep));
+    int rc = wubu_wizard_self_teacher_run(&cfg, &rep);
+
+    printf("    zero-kept control: baseline_bpc=%.6f student_bpc=%.6f "
+           "bpc_gain=%.6f kept=%zu skipped=%zu mean_kl=%.6g\n",
+           rep.baseline_bpc, rep.student_bpc, rep.bpc_gain,
+           rep.teacher_gate_positions_kept,
+           rep.teacher_gate_positions_skipped, rep.mean_kl);
+
+    CHECK(rc != 0 && rep.status != 0,
+          "run fails when the gate keeps zero positions (rc=%d status=%d)",
+          rc, rep.status);
+    CHECK(rep.teacher_gate_positions_kept == 0u,
+          "unreachable margin keeps zero positions (%zu)",
+          rep.teacher_gate_positions_kept);
+    CHECK(rep.oracle_nll_positions > 0u &&
+              rep.teacher_gate_positions_skipped == rep.oracle_nll_positions,
+          "all oracle positions skipped (%zu == %zu)",
+          rep.teacher_gate_positions_skipped, rep.oracle_nll_positions);
+    CHECK(fabs(rep.mean_kl) < 1e-9,
+          "skipped positions contribute zero KL (mean_kl=%.6g)", rep.mean_kl);
+    CHECK(isfinite(rep.bpc_gain),
+          "zero-kept control still reports a finite BPC gain (%.6f)",
+          rep.bpc_gain);
+}
+
+static void test_gate_val_independent(const char *tmpdir)
+{
+    printf("[8] gate decisions never read the held-out validation corpus\n");
+    char val_a[512];
+    char val_b[512];
+    snprintf(val_a, sizeof(val_a), "%s/val_a.bin", tmpdir);
+    snprintf(val_b, sizeof(val_b), "%s/val_b.bin", tmpdir);
+    const char *text_a = "wubu ball curve tangent loop plato key distill ";
+    const char *text_b = "manifold geodesic token batch seed student teacher shard ";
+    CHECK(write_pattern_file(val_a, text_a, 4096u) == 0, "wrote val_a.bin");
+    CHECK(write_pattern_file(val_b, text_b, 4096u) == 0, "wrote val_b.bin");
+
+    WuBuWizardSelfTeacherConfig cfg;
+    self_teacher_small_cfg(&cfg);
+    cfg.min_bpc_gain = -1000.0;
+
+    WuBuWizardSelfTeacherReport ra;
+    WuBuWizardSelfTeacherReport rb;
+    memset(&ra, 0, sizeof(ra));
+    memset(&rb, 0, sizeof(rb));
+    cfg.val_path = val_a;
+    int rc_a = wubu_wizard_self_teacher_run(&cfg, &ra);
+    cfg.val_path = val_b;
+    int rc_b = wubu_wizard_self_teacher_run(&cfg, &rb);
+
+    CHECK(rc_a == 0 && rc_b == 0, "both validation corpora complete (rc=%d/%d)",
+          rc_a, rc_b);
+    CHECK(ra.teacher_gate_positions_kept == rb.teacher_gate_positions_kept &&
+              ra.teacher_gate_positions_skipped == rb.teacher_gate_positions_skipped,
+          "gate counts independent of held-out corpus (kept %zu/%zu skipped %zu/%zu)",
+          ra.teacher_gate_positions_kept, rb.teacher_gate_positions_kept,
+          ra.teacher_gate_positions_skipped, rb.teacher_gate_positions_skipped);
+    CHECK(ra.oracle_nll_positions == rb.oracle_nll_positions &&
+              ra.student_oracle_nll == rb.student_oracle_nll &&
+              ra.teacher_oracle_nll == rb.teacher_oracle_nll,
+          "oracle NLL diagnostics independent of held-out corpus");
+    CHECK(fabs(ra.baseline_bpc - rb.baseline_bpc) > 1e-9,
+          "the held-out corpora actually differ (%.6f vs %.6f)",
+          ra.baseline_bpc, rb.baseline_bpc);
+    CHECK(ra.feedback_leak_count == 0u && rb.feedback_leak_count == 0u,
+          "zero feedback leaks on both corpora");
+    remove(val_a);
+    remove(val_b);
+}
+
+static void test_doc_truthfulness(void)
+{
+    printf("[9] seed-sweep docs record the remaining baseline losses\n");
+    char *wt_doc = read_whole_file("docs/WIZARD_PRIVILEGED_SELF_TEACHER.md");
+    char *readme = read_whole_file("README.md");
+    CHECK(wt_doc != NULL, "docs/WIZARD_PRIVILEGED_SELF_TEACHER.md readable");
+    CHECK(readme != NULL, "README.md readable");
+    if (wt_doc) {
+        CHECK(strstr(wt_doc, "-0.001490430") != NULL,
+              "self-teacher doc records the seed-43 baseline loss");
+        CHECK(strstr(wt_doc, "-0.000093462") != NULL,
+              "self-teacher doc records the seed-44 baseline loss");
+        CHECK(strstr(wt_doc, "every seed") == NULL,
+              "self-teacher doc makes no 'every seed' overclaim");
+        CHECK(strstr(wt_doc, "zero-kept") != NULL,
+              "self-teacher doc records the zero-kept control");
+    }
+    if (readme) {
+        CHECK(strstr(readme, "-0.001490430") != NULL,
+              "README records the seed-43 baseline loss");
+        CHECK(strstr(readme, "-0.000093462") != NULL,
+              "README records the seed-44 baseline loss");
+        CHECK(strstr(readme, "every seed") == NULL,
+              "README makes no 'every seed' overclaim");
+    }
+    free(wt_doc);
+    free(readme);
+}
+
 int main(void)
 {
     char tmpdir[256];
@@ -318,6 +484,9 @@ int main(void)
     test_outcome_weight();
     test_teacher_gate();
     test_full_run(tmpdir);
+    test_gate_fail_closed(tmpdir);
+    test_gate_val_independent(tmpdir);
+    test_doc_truthfulness();
 
     char rm[600];
     snprintf(rm, sizeof(rm), "rm -rf %s", tmpdir);
