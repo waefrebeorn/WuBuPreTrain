@@ -103,6 +103,7 @@ MANIFEST = {
         "wubu_opt.h",
         "wubu_os.h",
         "wubu_os_agent.h",
+        "wubu_os_approval_bind.h",
         "wubu_os_audit_log.h",
         "wubu_os_cap_delegate.h",
         "wubu_os_config_integrity.h",

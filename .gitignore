@@ -17,6 +17,8 @@ test_wubu_os_principal
 test_wubu_os_principal_san
 test_wubu_os_audit_log
 test_wubu_os_audit_log_san
+test_wubu_os_approval_bind
+test_wubu_os_approval_bind_san
 test_kvfs_pager
 test_kvfs_pager_san
 test_plato_absorb
