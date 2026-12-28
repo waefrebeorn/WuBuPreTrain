@@ -267,6 +267,7 @@ We do not paper over weak or unwired gates. Independent red-team audits ([`resea
 - **Wizard geodesic teacher-logit blending (`wubu_wizard_distill.c`, `wubu_wizard_train --distill`)** is validated on deterministic fixture teachers and logits; it has not been run against real multi-teacher checkpoints, and it has not yet received an independent red-team audit.
 - **Wizard-trace ingestion (`wubu_wizard_trace_ingest.c`, `wubu_wizard_train --trace`, `wubuos --wizard-trace-ingest`)** fail-closes on tampered/torn/truncated/wrong-schema/cross-task traces and re-derives the resume provenance hash chain before emitting a corpus. The measured `bpc_gain 6.6910` (`8.2017 -> 1.5106`) comes from a 48-record synthetic trace fixture with a same-generator 80/20 held-out split and an 80-step tiny-model run; it proves the path is live, not general model quality, and the module has not yet received an independent red-team audit.
 - **External frontier gauntlet (`scripts/wubu_frontier_gauntlet.py`, `make eval-frontier-gauntlet`)** is a self-testing harness that only runs the live checkpoint plan when a sealed checkpoint is present; no live frontier-model quality result is claimed in this tree.
+- **External frontier gauntlet (`scripts/wubu_frontier_gauntlet.py`, `make eval-frontier-gauntlet`)** seals the checkpoint, records SHA-256 provenance plus exact Wilson 95% bounds and planted random/constant controls, and writes a deterministic JSONL scorecard. External harnesses are not installed in this tree; the measured tiny-checkpoint Qwen-standard smoke baseline (all rows rejected by the planted gate, no frontier score claimed) is recorded in [`docs/FRONTIER_GAUNTLET_BASELINE.md`](docs/FRONTIER_GAUNTLET_BASELINE.md). D10/D11/D12 and NIAH remain `CONFIRMED_WEAKNESS`.
 
 ---
 
@@ -369,6 +370,7 @@ Full methodology and tables in [`BENCHMARKS.md`](BENCHMARKS.md).
 | [`docs/LIVE_RL_FRONTIER.md`](docs/LIVE_RL_FRONTIER.md) | Live verifiable reasoning & OS-agent RL frontier (`Gate AT`, `--rl-train` / `--rl-eval`) |
 | [`docs/DORY_MOTHER_SEED_LIVE.md`](docs/DORY_MOTHER_SEED_LIVE.md) | Live streaming Dory2.0 mother-seed geodesic graft + teacher-pool bridge (`Gate AU`, `--graft-mother-seed`) |
 | [`docs/FRONTIER_GAUNTLET.md`](docs/FRONTIER_GAUNTLET.md) | Automated unmodified external frontier benchmark gauntlet (`make eval-frontier-gauntlet`) |
+| [`docs/FRONTIER_GAUNTLET_BASELINE.md`](docs/FRONTIER_GAUNTLET_BASELINE.md) | Honest tiny-checkpoint baseline, Wilson bounds, planted-failure controls, and sealed manifests |
 | [`docs/WIZARD_GEODESIC_BLEND.md`](docs/WIZARD_GEODESIC_BLEND.md) | Geodesic multi-teacher teacher-logit blending in `wubu_wizard_train --distill` (`eval-wizard-blend`) |
 | [`docs/WIZARD_PRIVILEGED_SELF_TEACHER.md`](docs/WIZARD_PRIVILEGED_SELF_TEACHER.md) | Privileged self-teacher, outcome-calibrated on-policy distillation, truncated-trajectory rejection, leak invariants (`wubu_wizard_train --self-teacher`) |
 | [`docs/PLUMBER_CHECK.md`](docs/PLUMBER_CHECK.md) | Fail-closed full-system plumber wiring audit and unified end-to-end gate (`Gate AS`) |

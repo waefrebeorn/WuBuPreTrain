@@ -77,6 +77,9 @@ DEFAULT_ENDPOINT = "http://127.0.0.1:8000/v1/completions"
 
 SUITES = ("lm_eval", "evalplus", "ruler", "livecodebench", "swebench", "wubuos")
 
+WILSON_Z95 = 1.959963984540054
+PLANTED_ALPHA = 0.05
+
 REQUIRED_TARGET_MODELS = (
     "Qwen2.5-0.5B",
     "Qwen3-0.6B",
@@ -84,7 +87,9 @@ REQUIRED_TARGET_MODELS = (
     "Claude-Opus-5.5",
 )
 
-DEFAULT_LM_EVAL_TASKS = "mmlu,mmlu_pro,gsm8k,arc_challenge,hellaswag,gpqa_diamond"
+DEFAULT_LM_EVAL_TASKS = (
+    "mmlu,mmlu_pro,gsm8k,arc_challenge,hellaswag,gpqa_diamond,aime24,aime25"
+)
 DEFAULT_EVALPLUS_DATASETS = "humaneval,mbpp"
 DEFAULT_RULER_TASKS = (
     "niah_single_1,niah_single_2,niah_single_3,niah_multikey_1,niah_multikey_2,"
@@ -108,7 +113,8 @@ EXIT_CONFIG = 16
 
 SUITE_TARGET_METRICS = {
     "lm_eval": (
-        "mmlu", "mmlu_pro", "gsm8k", "arc_challenge", "hellaswag", "gpqa_diamond",
+        "mmlu", "mmlu_pro", "gsm8k", "arc_challenge", "hellaswag",
+        "gpqa_diamond", "aime24", "aime25",
     ),
     "evalplus": ("humaneval_plus", "mbpp_plus"),
     "ruler": ("ruler_1m",),
@@ -124,6 +130,19 @@ LM_EVAL_TARGET_MAP = {
     "arc_challenge": "arc_challenge",
     "hellaswag": "hellaswag",
     "gpqa_diamond": "gpqa_diamond",
+    "aime24": "aime24",
+    "aime25": "aime25",
+}
+
+LM_EVAL_RANDOM_BASELINE_PCT = {
+    "mmlu": 25.0,
+    "mmlu_pro": 10.0,
+    "arc_challenge": 25.0,
+    "hellaswag": 25.0,
+    "gpqa_diamond": 25.0,
+    "gsm8k": 0.0,
+    "aime24": 0.0,
+    "aime25": 0.0,
 }
 
 ARTIFACT_BUDGET_BYTES = 64 * 1024 * 1024
@@ -255,6 +274,69 @@ def _parse_int_csv(value: str, field: str) -> list[int]:
     return out
 
 
+def wilson_ci95(correct: int, n: int, z: float = WILSON_Z95) -> dict:
+    """Exact Wilson score 95% interval in percentage points."""
+    correct = int(correct)
+    n = int(n)
+    if n <= 0 or correct < 0 or correct > n:
+        raise GauntletError(
+            EXIT_MALFORMED,
+            "Wilson interval requires 0 <= correct <= n and n > 0, got %d/%d"
+            % (correct, n),
+        )
+    p = float(correct) / float(n)
+    denom = 1.0 + (z * z) / float(n)
+    centre = (p + (z * z) / (2.0 * float(n))) / denom
+    spread = (z * math.sqrt((p * (1.0 - p) + (z * z) / (4.0 * float(n)))
+                            / float(n))) / denom
+    return {
+        "method": "wilson_score",
+        "confidence": 0.95,
+        "correct": correct,
+        "n": n,
+        "score_pct": round(100.0 * p, 4),
+        "lower_pct": round(100.0 * max(0.0, centre - spread), 4),
+        "upper_pct": round(100.0 * min(1.0, centre + spread), 4),
+        "half_width_pp": round(100.0 * spread, 4),
+    }
+
+
+def metric_record(value: float, correct: int, n: int, random_baseline_pct: float,
+                  constant_baseline_pct: float, source: str,
+                  statistical: bool = True) -> dict:
+    """Build a fail-closed score record with exact Wilson bounds and controls."""
+    if not _is_finite(value):
+        raise GauntletError(EXIT_MALFORMED, "metric value must be finite")
+    record = {
+        "value": round(float(value), 4),
+        "source": source,
+        "statistical": bool(statistical),
+    }
+    if not statistical:
+        record["planted_failure"] = {
+            "gate_passed": None,
+            "rejected_as_planted": None,
+            "reason": "non-statistical smoke gate",
+        }
+        return record
+    interval = wilson_ci95(correct, n)
+    record["ci95"] = interval
+    ceiling = max(float(random_baseline_pct), float(constant_baseline_pct))
+    record["planted_failure"] = {
+        "schema": "wubu.planted_failure/1",
+        "random_baseline_pct": round(float(random_baseline_pct), 4),
+        "constant_baseline_pct": round(float(constant_baseline_pct), 4),
+        "alpha": PLANTED_ALPHA,
+        "candidate_ci95_lower_pct": interval["lower_pct"],
+        "gate_passed": bool(interval["lower_pct"] > ceiling),
+        "rejected_as_planted": bool(interval["lower_pct"] <= ceiling),
+        "reason": ("candidate Wilson lower bound clears both controls"
+                   if interval["lower_pct"] > ceiling else
+                   "candidate cannot be distinguished from random/constant baseline"),
+    }
+    return record
+
+
 # ---------------------------------------------------------------------------
 # Published targets
 # ---------------------------------------------------------------------------
@@ -346,6 +428,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--wubuos-bin", default="./wubuos", help="wubuos binary")
     parser.add_argument("--targets", default=DEFAULT_TARGETS, help="published targets JSON")
     parser.add_argument("-o", "--out", default=DEFAULT_OUT, help="report JSON path (atomic write)")
+    parser.add_argument("--scorecard-jsonl", default="",
+                        help="deterministic JSONL scorecard path (default: sibling of --out)")
     parser.add_argument("--execute", action="store_true",
                         help="run the upstream harness commands (default: plan + provenance only)")
     parser.add_argument("--suites", default=",".join(SUITES), help="comma-separated suite list")
@@ -409,6 +493,7 @@ def normalize_config(args) -> dict:
         "wubuos_bin": str(args.wubuos_bin),
         "targets": str(args.targets),
         "out": str(args.out),
+        "scorecard_jsonl": str(args.scorecard_jsonl),
         "execute": bool(args.execute),
         "suites": suites,
         "seed": int(args.seed),
@@ -507,6 +592,8 @@ def seal_checkpoint(source_path: Path, scratch_dir: Path) -> dict:
     source_sha = _sha256_file(source_path)
     scratch_dir.mkdir(parents=True, exist_ok=True)
     copy_path = scratch_dir / "sealed_checkpoint.wubu"
+    if copy_path.exists():
+        copy_path.unlink()
     shutil.copyfile(source_path, copy_path)
     os.chmod(copy_path, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
     copy_sha = _sha256_file(copy_path)
@@ -798,6 +885,11 @@ def build_plan(cfg: dict, checkpoint_sha: str) -> dict:
                 "target_metrics": [
                     _lm_eval_target_metric(task) for task in cfg["lm_eval_tasks"]
                 ],
+                "random_baseline_pct": {
+                    task: LM_EVAL_RANDOM_BASELINE_PCT.get(task, 0.0)
+                    for task in cfg["lm_eval_tasks"]
+                },
+                "scoring": "unmodified upstream lm_eval task default",
             }
 
         elif suite == "evalplus":
@@ -945,6 +1037,33 @@ def _iter_json_docs(root: Path):
         yield path, document
 
 
+def _exact_count_pair(block, value=None):
+    """Return (correct, n) only when the upstream artifact states both."""
+    if not isinstance(block, dict):
+        return None
+    correct = None
+    total = None
+    for key in ("correct", "num_correct", "n_correct"):
+        if isinstance(block.get(key), int) and not isinstance(block.get(key), bool):
+            correct = block[key]
+            break
+    for key in ("n", "total", "num_samples", "sample_count", "samples"):
+        if isinstance(block.get(key), int) and not isinstance(block.get(key), bool):
+            total = block[key]
+            break
+    if correct is not None and total is not None and total > 0 and 0 <= correct <= total:
+        return correct, total
+    samples = block.get("samples")
+    if isinstance(samples, list) and samples:
+        flags = []
+        for sample in samples:
+            if isinstance(sample, dict) and isinstance(sample.get("correct"), bool):
+                flags.append(sample["correct"])
+        if len(flags) == len(samples):
+            return sum(1 for flag in flags if flag), len(flags)
+    return None
+
+
 def _find_key_numeric(document, keys):
     if isinstance(document, dict):
         for key in keys:
@@ -967,13 +1086,18 @@ def _to_percent(value: float) -> float:
     return float(value) * 100.0 if 0.0 <= float(value) <= 1.0 else float(value)
 
 
-def parse_lm_eval_document(document, tasks) -> dict:
+def parse_lm_eval_records(document, tasks) -> dict:
     if not isinstance(document, dict):
         return {}
     results = document.get("results")
     if not isinstance(results, dict):
         return {}
-    metrics = {}
+    records = {}
+    baselines = {}
+    for task in tasks:
+        baselines[task] = LM_EVAL_RANDOM_BASELINE_PCT.get(
+            _lm_eval_target_metric(task) or task, 0.0
+        )
     for task in tasks:
         block = results.get(task)
         if not isinstance(block, dict):
@@ -998,11 +1122,37 @@ def parse_lm_eval_document(document, tasks) -> dict:
         if value is None:
             continue
         target = _lm_eval_target_metric(task) or task
-        metrics[target] = round(_to_percent(value), 4)
-    return metrics
+        percent = round(_to_percent(value), 4)
+        counts = _exact_count_pair(block)
+        if counts is None:
+            records[target] = {
+                "value": percent,
+                "source": "lm_eval",
+                "statistical": True,
+                "ci95": None,
+                "ci95_status": "upstream artifact did not expose exact correct/n counts",
+            }
+            continue
+        correct, total = counts
+        exact = round(100.0 * correct / total, 4)
+        if abs(exact - percent) > 1e-4:
+            percent = exact
+        records[target] = metric_record(
+            percent, correct, total, baselines.get(task, 0.0),
+            baselines.get(task, 0.0), "lm_eval"
+        )
+    return records
 
 
-def parse_evalplus_stdout(stdout: str, dataset: str) -> dict:
+def parse_lm_eval_document(document, tasks) -> dict:
+    return {
+        key: record["value"]
+        for key, record in parse_lm_eval_records(document, tasks).items()
+        if _is_finite(record.get("value"))
+    }
+
+
+def parse_evalplus_records(stdout: str, dataset: str) -> dict:
     value = None
     for pattern in (
         r"Base\s*\+\s*Extra\s*\{[^{}]*?['\"]pass@1['\"]\s*:\s*([-0-9.eE+]+)",
@@ -1016,74 +1166,178 @@ def parse_evalplus_stdout(stdout: str, dataset: str) -> dict:
     if value is None:
         return {}
     metric = {"humaneval": "humaneval_plus", "mbpp": "mbpp_plus"}.get(dataset, dataset)
-    return {metric: round(_to_percent(value), 4)}
+    return {
+        metric: {
+            "value": round(_to_percent(value), 4),
+            "source": "evalplus",
+            "statistical": True,
+            "ci95": None,
+            "ci95_status": "evalplus stdout does not expose exact correct/n counts",
+        }
+    }
 
 
-def parse_ruler_directory(root: Path) -> dict:
+def parse_evalplus_stdout(stdout: str, dataset: str) -> dict:
+    return {
+        key: record["value"]
+        for key, record in parse_evalplus_records(stdout, dataset).items()
+    }
+
+
+def parse_ruler_records(root: Path) -> dict:
     for _path, document in _iter_json_docs(root):
         if not isinstance(document, dict):
             continue
         tasks = document.get("tasks")
         if isinstance(tasks, dict):
             values = []
+            pairs = []
             for entry in tasks.values():
-                value = entry.get("score") if isinstance(entry, dict) else entry
-                if _is_finite(value):
-                    values.append(_to_percent(float(value)))
+                if isinstance(entry, dict):
+                    value = entry.get("score")
+                    count = _exact_count_pair(entry, value)
+                    if _is_finite(value):
+                        values.append(_to_percent(float(value)))
+                    if count is not None and _is_finite(value):
+                        pairs.append(count)
+                elif _is_finite(entry):
+                    values.append(_to_percent(float(entry)))
+            if pairs and len(pairs) == len(values) and sum(n for _c, n in pairs) > 0:
+                total = sum(n for _c, n in pairs)
+                correct = sum(c for c, _n in pairs)
+                return {"ruler_1m": metric_record(
+                    100.0 * correct / total, correct, total, 0.0, 0.0, "ruler"
+                )}
             if values:
-                return {"ruler_1m": round(sum(values) / len(values), 4)}
+                return {"ruler_1m": {
+                    "value": round(sum(values) / len(values), 4),
+                    "source": "ruler",
+                    "statistical": True,
+                    "ci95": None,
+                    "ci95_status": "RULER task artifact did not expose exact counts",
+                }}
         for key in ("ruler_1m", "average", "average_score", "avg"):
             value = document.get(key)
             if _is_finite(value):
-                return {"ruler_1m": round(_to_percent(float(value)), 4)}
+                return {"ruler_1m": {
+                    "value": round(_to_percent(float(value)), 4),
+                    "source": "ruler",
+                    "statistical": True,
+                    "ci95": None,
+                    "ci95_status": "RULER summary did not expose exact correct/n counts",
+                }}
         found = _find_key_numeric(document, ("ruler_1m",))
         if found is not None:
-            return {"ruler_1m": round(_to_percent(found), 4)}
+            return {"ruler_1m": {
+                "value": round(_to_percent(found), 4),
+                "source": "ruler",
+                "statistical": True,
+                "ci95": None,
+                "ci95_status": "RULER summary did not expose exact correct/n counts",
+            }}
+    return {}
+
+
+def parse_ruler_directory(root: Path) -> dict:
+    return {
+        key: record["value"]
+        for key, record in parse_ruler_records(root).items()
+        if _is_finite(record.get("value"))
+    }
+
+
+def parse_livecodebench_records(root: Path) -> dict:
+    for _path, document in _iter_json_docs(root):
+        if not isinstance(document, dict):
+            continue
+        counts = _exact_count_pair(document, None)
+        found = _find_key_numeric(document, ("pass@1", "pass_at_1", "pass@5", "pass@10"))
+        if found is not None:
+            if counts is not None:
+                correct, total = counts
+                return {"livecodebench_v6": metric_record(
+                    100.0 * correct / total, correct, total, 0.0, 0.0,
+                    "livecodebench"
+                )}
+            return {"livecodebench_v6": {
+                "value": round(_to_percent(found), 4),
+                "source": "livecodebench",
+                "statistical": True,
+                "ci95": None,
+                "ci95_status": "LiveCodeBench artifact did not expose exact counts",
+            }}
     return {}
 
 
 def parse_livecodebench_directory(root: Path) -> dict:
-    for _path, document in _iter_json_docs(root):
-        found = _find_key_numeric(document, ("pass@1", "pass_at_1", "pass@5", "pass@10"))
-        if found is not None:
-            return {"livecodebench_v6": round(_to_percent(found), 4)}
-    return {}
+    return {
+        key: record["value"]
+        for key, record in parse_livecodebench_records(root).items()
+        if _is_finite(record.get("value"))
+    }
 
 
-def parse_swebench_directory(root: Path) -> dict:
+def parse_swebench_records(root: Path) -> dict:
     for _path, document in _iter_json_docs(root):
         if not isinstance(document, dict):
             continue
         resolved = document.get("resolved_instances")
         total = document.get("total_instances")
         if _is_finite(resolved) and _is_finite(total) and float(total) > 0.0:
-            return {"swebench_verified": round(100.0 * float(resolved) / float(total), 4)}
+            return {"swebench_verified": metric_record(
+                100.0 * float(resolved) / float(total), int(resolved), int(total),
+                0.0, 0.0, "swebench"
+            )}
         found = _find_key_numeric(document, ("swebench_verified", "resolved_pct"))
         if found is not None:
-            return {"swebench_verified": round(_to_percent(found), 4)}
+            return {"swebench_verified": {
+                "value": round(_to_percent(found), 4),
+                "source": "swebench",
+                "statistical": True,
+                "ci95": None,
+                "ci95_status": "SWE-bench summary did not expose resolved/total counts",
+            }}
     return {}
 
 
-def parse_step_metrics(step: dict, stdout: str, artifact_root: Path) -> dict:
+def parse_swebench_directory(root: Path) -> dict:
+    return {
+        key: record["value"]
+        for key, record in parse_swebench_records(root).items()
+        if _is_finite(record.get("value"))
+    }
+
+
+def parse_step_records(step: dict, stdout: str, artifact_root: Path) -> dict:
     parser = step.get("parser")
     cwd = Path(step.get("cwd", ""))
     if parser == "lm_eval_results_json":
         for produced in step.get("produces", []):
             path = _resolve_repo_path(produced)
             if path.is_file():
-                return parse_lm_eval_document(_load_json(path), step.get("tasks", []))
+                return parse_lm_eval_records(_load_json(path), step.get("tasks", []))
         return {}
     if parser == "evalplus_stdout":
-        return parse_evalplus_stdout(stdout, step.get("dataset", ""))
+        return parse_evalplus_records(stdout, step.get("dataset", ""))
     if parser == "ruler_json":
-        return parse_ruler_directory(cwd)
+        return parse_ruler_records(cwd)
     if parser == "livecodebench_json":
-        return parse_livecodebench_directory(cwd)
+        return parse_livecodebench_records(cwd)
     if parser == "swebench_json":
-        return parse_swebench_directory(cwd)
+        return parse_swebench_records(cwd)
     if parser == "wubuos_exit":
-        return {"wubuos_smoke": 100.0}
+        return {"wubuos_smoke": metric_record(
+            100.0, 0, 0, 0.0, 0.0, "wubuos_smoke", statistical=False
+        )}
     return {}
+
+
+def parse_step_metrics(step: dict, stdout: str, artifact_root: Path) -> dict:
+    return {
+        key: record["value"]
+        for key, record in parse_step_records(step, stdout, artifact_root).items()
+        if _is_finite(record.get("value"))
+    }
 
 
 def collect_artifacts(root: Path) -> list[dict]:
@@ -1136,6 +1390,7 @@ def execute_suite(suite: str, suite_plan: dict, cfg: dict,
         "status": "planned",
         "steps": [],
         "metrics": {},
+        "metric_details": {},
         "error": None,
     }
     if not harness.get("available"):
@@ -1199,7 +1454,11 @@ def execute_suite(suite: str, suite_plan: dict, cfg: dict,
                 step["id"], proc.returncode, _tail(proc.stderr or proc.stdout, 240)
             )
             return result
-        result["metrics"].update(parse_step_metrics(step, proc.stdout, artifact_root))
+        step_records = parse_step_records(step, proc.stdout, artifact_root)
+        for name, record in step_records.items():
+            result["metric_details"][name] = record
+            if _is_finite(record.get("value")):
+                result["metrics"][name] = record["value"]
 
     result["status"] = "passed"
     return result
@@ -1244,6 +1503,64 @@ def build_comparison(metrics: dict, targets: dict) -> dict:
             }
         comparison[model_name] = per_model
     return comparison
+
+
+SCORECARD_ROW_SCHEMA = "wubu.frontier.scorecard.row/1"
+
+
+def build_scorecard_records(document: dict) -> list[dict]:
+    """Build deterministic, manifest-bound scorecard rows (no timestamps)."""
+    checkpoint_sha = (document.get("checkpoint") or {}).get("sha256")
+    manifest_sha = (document.get("manifest") or {}).get("manifest_sha256")
+    rows = []
+    for suite in sorted(document.get("suites", {})):
+        block = document["suites"][suite]
+        details = block.get("metric_details") or {}
+        metrics = sorted(block.get("metrics", {}))
+        if not metrics:
+            rows.append({
+                "schema": SCORECARD_ROW_SCHEMA,
+                "suite": suite,
+                "metric": None,
+                "status": block.get("status"),
+                "score_pct": None,
+                "ci95_lower_pct": None,
+                "ci95_upper_pct": None,
+                "n": 0,
+                "correct": 0,
+                "planted_gate_passed": None,
+                "checkpoint_sha256": checkpoint_sha,
+                "manifest_sha256": manifest_sha,
+            })
+            continue
+        for metric in metrics:
+            detail = details.get(metric, {})
+            ci = detail.get("ci95") or {}
+            planted = detail.get("planted_failure") or {}
+            interval = ci if isinstance(ci, dict) else {}
+            rows.append({
+                "schema": SCORECARD_ROW_SCHEMA,
+                "suite": suite,
+                "metric": metric,
+                "status": block.get("status"),
+                "score_pct": detail.get("value", block["metrics"][metric]),
+                "ci95_lower_pct": interval.get("lower_pct"),
+                "ci95_upper_pct": interval.get("upper_pct"),
+                "n": interval.get("n", 0),
+                "correct": interval.get("correct", 0),
+                "planted_gate_passed": planted.get("gate_passed"),
+                "checkpoint_sha256": checkpoint_sha,
+                "manifest_sha256": manifest_sha,
+            })
+    rows.sort(key=lambda row: (row["suite"], row["metric"] or ""))
+    return rows
+
+
+def serialize_scorecard_jsonl(document: dict) -> bytes:
+    records = build_scorecard_records(document)
+    lines = [json.dumps(row, sort_keys=True, separators=(",", ":"),
+                        ensure_ascii=True, allow_nan=False) for row in records]
+    return ("\n".join(lines) + ("\n" if lines else "")).encode("utf-8")
 
 
 # ---------------------------------------------------------------------------
@@ -1315,6 +1632,7 @@ def build_manifest(cfg: dict, sealed: dict, sealed_verification: dict, targets_p
             suite: {
                 "status": block.get("status"),
                 "metrics": block.get("metrics", {}),
+                "metric_details": block.get("metric_details", {}),
                 "step_exit_codes": [step.get("exit_code") for step in block.get("steps", [])],
             }
             for suite, block in suite_results.items()
@@ -1361,6 +1679,8 @@ def validate_report(document: dict, cfg: dict,
             problems.append("report.manifest.manifest_sha256 does not match the manifest payload")
         if manifest.get("checkpoint", {}).get("sha256") != (checkpoint or {}).get("sha256"):
             problems.append("manifest checkpoint digest differs from report checkpoint digest")
+        if manifest.get("checkpoint", {}).get("verification", {}).get("unchanged") is not True:
+            problems.append("manifest checkpoint verification is not sealed and unchanged")
         if manifest.get("plan_sha256") != (plan or {}).get("plan_sha256"):
             problems.append("manifest plan digest differs from report plan digest")
         if document.get("manifest_sha256") != manifest.get("manifest_sha256"):
@@ -1377,6 +1697,56 @@ def validate_report(document: dict, cfg: dict,
             status = block.get("status")
             if status not in ("planned", "passed", "failed", "missing_harness"):
                 problems.append("suite %s has invalid status %r" % (suite, status))
+            details = block.get("metric_details")
+            if not isinstance(details, dict):
+                problems.append("suite %s is missing metric_details" % suite)
+                continue
+            for metric, measured in block.get("metrics", {}).items():
+                detail = details.get(metric)
+                if not isinstance(detail, dict):
+                    problems.append("suite %s metric %s has no detail record" % (suite, metric))
+                    continue
+                if not _is_finite(detail.get("value")) or abs(
+                        float(detail["value"]) - float(measured)) > 1e-4:
+                    problems.append("suite %s metric %s detail/value mismatch" % (suite, metric))
+                if detail.get("statistical") is True:
+                    interval = detail.get("ci95")
+                    if isinstance(interval, dict):
+                        lower = interval.get("lower_pct")
+                        upper = interval.get("upper_pct")
+                        if not (_is_finite(lower) and _is_finite(upper)
+                                and 0.0 <= float(lower) <= float(measured) <= float(upper) <= 100.0):
+                            problems.append(
+                                "suite %s metric %s has invalid Wilson bounds" % (suite, metric)
+                            )
+                        if interval.get("method") != "wilson_score":
+                            problems.append(
+                                "suite %s metric %s uses non-Wilson interval" % (suite, metric)
+                            )
+                    elif status == "passed":
+                        problems.append(
+                            "suite %s metric %s lacks exact Wilson bounds" % (suite, metric)
+                        )
+                    planted = detail.get("planted_failure")
+                    if not isinstance(planted, dict):
+                        problems.append(
+                            "suite %s metric %s lacks planted-failure control" % (suite, metric)
+                        )
+                    elif isinstance(planted.get("gate_passed"), bool) and _is_finite(
+                            planted.get("candidate_ci95_lower_pct")):
+                        controls = [
+                            planted.get("random_baseline_pct"),
+                            planted.get("constant_baseline_pct"),
+                        ]
+                        if all(_is_finite(value) for value in controls):
+                            expected = float(planted["candidate_ci95_lower_pct"]) > max(
+                                float(controls[0]), float(controls[1])
+                            )
+                            if bool(planted["gate_passed"]) != expected:
+                                problems.append(
+                                    "suite %s metric %s planted-failure verdict disagrees with controls"
+                                    % (suite, metric)
+                                )
     if document.get("executed") is True:
         for suite in cfg["suites"]:
             block = suites.get(suite) if isinstance(suites, dict) else None
@@ -1387,6 +1757,13 @@ def validate_report(document: dict, cfg: dict,
                 )
     if document.get("targets", {}).get("sha256") != document.get("targets_sha256"):
         problems.append("targets digest mismatch")
+    scorecard = document.get("scorecard")
+    if isinstance(scorecard, dict):
+        rebuilt = serialize_scorecard_jsonl(document)
+        if scorecard.get("sha256") != _sha256_bytes(rebuilt):
+            problems.append("report.scorecard.sha256 does not match deterministic JSONL")
+        if scorecard.get("rows") != len(build_scorecard_records(document)):
+            problems.append("report.scorecard.rows does not match deterministic JSONL")
     if check_validation_block:
         validation = document.get("validation")
         if not isinstance(validation, dict):
@@ -1427,6 +1804,7 @@ def run_live(cfg: dict, targets_path: Path) -> dict:
                     "status": "failed",
                     "steps": suite_results[suite].get("steps", []),
                     "metrics": suite_results[suite].get("metrics", {}),
+                    "metric_details": suite_results[suite].get("metric_details", {}),
                     "error": exc.message,
                 }
                 suite_artifacts[suite] = []
@@ -1436,6 +1814,7 @@ def run_live(cfg: dict, targets_path: Path) -> dict:
                 "status": "planned",
                 "steps": [],
                 "metrics": {},
+                "metric_details": {},
                 "error": None,
             }
             suite_artifacts[suite] = []
@@ -1489,6 +1868,12 @@ def run_live(cfg: dict, targets_path: Path) -> dict:
         "manifest": manifest,
         "manifest_sha256": manifest["manifest_sha256"],
     }
+    scorecard_bytes = serialize_scorecard_jsonl(document)
+    document["scorecard"] = {
+        "schema": SCORECARD_ROW_SCHEMA,
+        "rows": len(build_scorecard_records(document)),
+        "sha256": _sha256_bytes(scorecard_bytes),
+    }
     problems = validate_report(document, cfg, check_validation_block=False)
     document["validation"] = {"passed": not problems, "problems": problems}
     return document
@@ -1535,6 +1920,18 @@ def run_self_test() -> dict:
         left = _sha256_text(_canonical({"b": [1, 2], "a": {"y": 2, "x": 1}}))
         right = _sha256_text(_canonical({"a": {"x": 1, "y": 2}, "b": [1, 2]}))
         check("digest_canonical_order_independent", left == right)
+        interval = wilson_ci95(50, 100)
+        check("wilson_interval_exact_bounds",
+              interval["method"] == "wilson_score"
+              and 0.0 < interval["lower_pct"] < 50.0 < interval["upper_pct"] < 100.0
+              and interval["half_width_pp"] > 0.0)
+        random_planted = metric_record(25.0, 25, 100, 25.0, 25.0, "selftest")
+        check("planted_random_constant_rejected",
+              random_planted["planted_failure"]["gate_passed"] is False
+              and random_planted["planted_failure"]["rejected_as_planted"] is True)
+        strong_candidate = metric_record(75.0, 75, 100, 25.0, 25.0, "selftest")
+        check("planted_strong_candidate_passes",
+              strong_candidate["planted_failure"]["gate_passed"] is True)
         try:
             json.loads('{"x": NaN}', parse_constant=_reject_constant)
             rejected = False
@@ -1640,6 +2037,12 @@ def run_self_test() -> dict:
         swe_args = full_plan["suites"][4]["steps"][0]["argv"]
         check("swebench_verified_dataset",
               "SWE-bench/SWE-bench_Verified" in swe_args)
+        check("lm_eval_includes_aime24_and_aime25",
+              "aime24" in full_cfg["lm_eval_tasks"]
+              and "aime25" in full_cfg["lm_eval_tasks"])
+        check("lm_eval_includes_mmlu_pro_and_gpqa_diamond",
+              "mmlu_pro" in full_cfg["lm_eval_tasks"]
+              and "gpqa_diamond" in full_cfg["lm_eval_tasks"])
 
         # 5. atomic -o write: a failed run must not touch an existing report
         sentinel = "sentinel-report\n"
@@ -1670,6 +2073,10 @@ def run_self_test() -> dict:
               sealed["sealed_copy_sha256"] == sealed["sha256"])
         check("sealed_copy_verification_ok",
               verify_sealed(sealed)["unchanged"] is True)
+        resealed = seal_checkpoint(checkpoint, tmp / "sealed")
+        check("sealed_copy_reseal_idempotent",
+              resealed["sha256"] == sealed["sha256"]
+              and verify_sealed(resealed)["unchanged"] is True)
         original_bytes = checkpoint.read_bytes()
         checkpoint.write_bytes(b"mutated" + original_bytes)
         mutated_detected = False
@@ -1723,6 +2130,25 @@ def run_self_test() -> dict:
               reloaded["manifest"]["manifest_sha256"] == reloaded["manifest_sha256"])
         check("live_report_valid", reloaded["validation"]["passed"] is True,
               "; ".join(reloaded["validation"]["problems"][:3]))
+        scorecard_a = serialize_scorecard_jsonl(reloaded)
+        scorecard_b = serialize_scorecard_jsonl(reloaded)
+        scorecard_rows = [json.loads(line) for line in scorecard_a.decode("utf-8").splitlines()]
+        check("scorecard_jsonl_deterministic",
+              scorecard_a == scorecard_b and scorecard_rows)
+        check("scorecard_jsonl_bound_to_checkpoint_and_manifest",
+              all(row.get("checkpoint_sha256") == reloaded["checkpoint"]["sha256"]
+                  and row.get("manifest_sha256") == reloaded["manifest_sha256"]
+                  for row in scorecard_rows))
+        check("scorecard_digest_matches",
+              hashlib.sha256(scorecard_a).hexdigest() == reloaded["scorecard"]["sha256"])
+        tampered = json.loads(json.dumps(reloaded))
+        tampered["manifest"]["checkpoint"]["sha256"] = "0" * 64
+        tampered["manifest"].pop("manifest_sha256")
+        tampered["manifest"]["manifest_sha256"] = _sha256_text(_canonical(tampered["manifest"]))
+        tampered["manifest_sha256"] = tampered["manifest"]["manifest_sha256"]
+        tampered_problems = validate_report(tampered, live_cfg, check_validation_block=False)
+        check("tampered_checkpoint_manifest_rejected",
+              any("manifest checkpoint digest" in item for item in tampered_problems))
         check("plan_only_does_not_execute",
               run_live(normalize_config(parser.parse_args([
                   "--checkpoint", str(live_ckpt),
@@ -1802,8 +2228,14 @@ def main(argv=None) -> int:
         return exc.code
 
     out_path = _resolve_repo_path(cfg["out"])
+    scorecard_path = (
+        _resolve_repo_path(cfg["scorecard_jsonl"])
+        if cfg["scorecard_jsonl"] else out_path.with_suffix(".jsonl")
+    )
     if document["validation"]["passed"]:
         _atomic_write_text(out_path, json.dumps(document, indent=2, sort_keys=True) + "\n")
+        scorecard_bytes = serialize_scorecard_jsonl(document)
+        _atomic_write_text(scorecard_path, scorecard_bytes.decode("utf-8"))
     else:
         for problem in document["validation"]["problems"]:
             sys.stderr.write("frontier-gauntlet VALIDATION: %s\n" % problem)
@@ -1812,13 +2244,14 @@ def main(argv=None) -> int:
         _emit(document, compact=True)
     else:
         print(
-            "frontier-gauntlet: %s suites=%d executed=%s manifest=%s out=%s"
+            "frontier-gauntlet: %s suites=%d executed=%s manifest=%s out=%s scorecard=%s"
             % (
                 "PASS" if document["validation"]["passed"] else "FAIL",
                 len(document["suites"]),
                 str(document["executed"]).lower(),
                 document["manifest"]["manifest_sha256"],
                 out_path,
+                scorecard_path,
             )
         )
     if not document["validation"]["passed"]:

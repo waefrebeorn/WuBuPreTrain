@@ -12,7 +12,7 @@ quiz generator — and emits a SHA-256 provenance manifest for every score.
 
 | Suite | Upstream harness (unmodified) | Entrypoint recorded in the plan | Protocol |
 |---|---|---|---|
-| `lm_eval` | [huggingface/lm-evaluation-harness](https://github.com/EleutherAI/lm-evaluation-harness) | `lm_eval --model local-completions` | MMLU, MMLU-Pro, GSM8K, ARC-C, HellaSwag, GPQA-Diamond (task list configurable) |
+| `lm_eval` | [huggingface/lm-evaluation-harness](https://github.com/EleutherAI/lm-evaluation-harness) | `lm_eval --model local-completions` | MMLU, MMLU-Pro, GSM8K, ARC-C, HellaSwag, GPQA-Diamond, AIME 2024/2025 (task list configurable) |
 | `evalplus` | [evalplus/evalplus](https://github.com/evalplus/evalplus) | `evalplus.evaluate --backend openai --greedy` | HumanEval+ and MBPP+ pass@1 |
 | `ruler` | [NVIDIA/RULER](https://github.com/NVIDIA/RULER) | `bash <ruler-root>/run.sh <model> synthetic` | 13 RULER tasks at 1M context (context list configurable; default ends at 1000000 tokens) |
 | `livecodebench` | [LiveCodeBench/LiveCodeBench](https://github.com/LiveCodeBench/LiveCodeBench) | `python -m lcb_runner.runner.main --evaluate --release_version release_v2` | LiveCodeBench pass@1 |
@@ -31,6 +31,14 @@ OpenAI-compatible completions endpoint (`--endpoint`, default
 `http://127.0.0.1:8000/v1/completions`). SWE-bench requires an agent
 predictions JSONL (`--swebench-predictions`); the runner never fabricates
 patches.
+
+Every scored metric carries exact Wilson 95% lower/upper bounds and a
+fail-closed planted-failure check. A candidate passes only when its Wilson
+lower bound is strictly above both the random and constant-answer controls;
+matching or overlapping either baseline is rejected. Missing exact `correct/n`
+counts from an executed upstream artifact fail validation rather than producing
+an approximate interval. A deterministic JSONL scorecard is written beside the
+report (override with `--scorecard-jsonl`).
 
 ## 2. Published targets and honest nulls
 
@@ -155,6 +163,9 @@ Upstream prerequisites for `--execute`:
 `--self-test` runs deterministically offline and verifies:
 
 - canonical JSON/digest behaviour and rejection of non-finite JSON;
+- exact Wilson 95% lower/upper intervals and rejection of planted random and
+  constant-answer baselines;
+- deterministic JSONL scorecard rendering bound to the checkpoint and manifest;
 - the published targets document plus malformed fixtures (missing schema,
   unknown source, null without note, missing required model, non-finite value);
 - config range/duplicate/unknown checks;
@@ -175,5 +186,7 @@ Upstream prerequisites for `--execute`:
 ```bash
 make clean && make -j4 all && make -j4 fast
 python3 scripts/wubu_frontier_gauntlet.py --self-test
+python3 tests/test_frontier_gauntlet_contract.py
+make -j4 test_frontier_gauntlet && ./test_frontier_gauntlet
 ./scripts/check_all_headers.sh --json
 ```
