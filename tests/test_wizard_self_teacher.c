@@ -51,6 +51,9 @@ static void test_defaults(void)
     CHECK(cfg.consensus_threshold > 0.0 && cfg.consensus_threshold <= 1.0,
           "default consensus_threshold in (0,1] (%.3f)",
           cfg.consensus_threshold);
+    CHECK(cfg.teacher_gate_compatibility == 0u &&
+              cfg.distill_empty_step_noop == 0u,
+          "new gates default off to preserve the Lane 16 default path");
 }
 
 static void test_view_isolation(void)
@@ -1064,6 +1067,101 @@ static void test_teacher_adapt_full_run(void)
           "adapted full run is bit-for-bit deterministic");
 }
 
+static void test_target_compatible(void)
+{
+    printf("[17] teacher target compatibility requires KL step to reduce oracle CE\n");
+    float student[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float good[4] = {0.0f, 1.7f, 0.0f, 0.0f};
+    float bad[4] = {0.6f, -0.9f, 0.0f, 0.0f};
+    float nanv[4] = {0.0f, NAN, 0.0f, 0.0f};
+    CHECK(wubu_wizard_self_teacher_target_compatible(student, good, 4u, 1u, 1.0),
+          "teacher mass on the oracle byte is compatible");
+    CHECK(!wubu_wizard_self_teacher_target_compatible(student, bad, 4u, 1u, 1.0),
+          "teacher mass away from the oracle byte is rejected");
+    CHECK(!wubu_wizard_self_teacher_target_compatible(student, nanv, 4u, 1u, 1.0),
+          "non-finite teacher logits fail closed");
+    CHECK(!wubu_wizard_self_teacher_target_compatible(student, good, 4u, 1u, 0.0),
+          "zero temperature fails closed");
+    CHECK(!wubu_wizard_self_teacher_target_compatible(NULL, good, 4u, 1u, 1.0),
+          "NULL student logits fail closed");
+    CHECK(!wubu_wizard_self_teacher_target_compatible(student, good, 4u, 9u, 1.0),
+          "out-of-vocabulary oracle byte fails closed");
+}
+
+static void test_empty_step_noop(char *tmpdir)
+{
+    printf("[18] empty-step no-op makes the zero-kept control a true no-op\n");
+    WuBuWizardSelfTeacherConfig cfg;
+    self_teacher_small_cfg(&cfg);
+    cfg.teacher_gate_margin = 1.0e9;
+    cfg.distill_empty_step_noop = 1u;
+    cfg.min_bpc_gain = -1000.0;
+    cfg.save_path = NULL;
+    (void)tmpdir;
+
+    WuBuWizardSelfTeacherReport rep;
+    memset(&rep, 0, sizeof(rep));
+    int rc = wubu_wizard_self_teacher_run(&cfg, &rep);
+    printf("    noop: rc=%d baseline=%.6f student=%.6f bpc_gain=%.6g "
+           "drift=%.6g distill=%.6g skipped=%zu\n",
+           rc, rep.baseline_bpc, rep.student_bpc, rep.bpc_gain,
+           rep.drift_gain, rep.distill_gain,
+           rep.distill_steps_skipped_empty);
+
+    CHECK(rep.teacher_gate_positions_kept == 0u,
+          "unreachable margin still keeps zero positions");
+    CHECK(rep.distill_steps_skipped_empty > 0u &&
+              rep.distill_steps_skipped_empty <= rep.steps_run,
+          "empty steps are skipped (%zu of %zu)",
+          rep.distill_steps_skipped_empty, rep.steps_run);
+    CHECK(rep.student_bpc == rep.baseline_bpc,
+          "the student is bit-identical to the baseline when nothing was kept");
+    CHECK(rep.bpc_gain == 0.0 && rep.drift_gain == 0.0 &&
+              rep.distill_gain == 0.0,
+          "zero-kept no-op reports exact zero drift and gain "
+          "(gain=%.6g drift=%.6g distill=%.6g)",
+          rep.bpc_gain, rep.drift_gain, rep.distill_gain);
+    CHECK(rc != 0, "a zero-kept run still fails the self-teacher gate");
+
+    /* Default (flag off) retains the legacy non-distillation drift path. */
+    WuBuWizardSelfTeacherConfig legacy = cfg;
+    legacy.distill_empty_step_noop = 0u;
+    WuBuWizardSelfTeacherReport lrep;
+    memset(&lrep, 0, sizeof(lrep));
+    (void)wubu_wizard_self_teacher_run(&legacy, &lrep);
+    CHECK(lrep.distill_steps_skipped_empty == 0u,
+          "legacy path does not report skipped empty steps");
+    CHECK(lrep.student_bpc != lrep.baseline_bpc,
+          "legacy zero-kept path still drifts the student "
+          "(student=%.6f baseline=%.6f)",
+          lrep.student_bpc, lrep.baseline_bpc);
+}
+
+static void test_compat_full_run(void)
+{
+    printf("[19] compatibility-gated run stays finite and accounted\n");
+    WuBuWizardSelfTeacherConfig cfg;
+    self_teacher_small_cfg(&cfg);
+    cfg.teacher_gate_compatibility = 1u;
+    cfg.min_bpc_gain = -1000.0;
+
+    WuBuWizardSelfTeacherReport rep;
+    memset(&rep, 0, sizeof(rep));
+    int rc = wubu_wizard_self_teacher_run(&cfg, &rep);
+    printf("    compat: rc=%d kept=%zu/%zu gain=%.6g\n",
+           rc, rep.teacher_gate_positions_kept,
+           rep.oracle_nll_positions, rep.bpc_gain);
+    CHECK((rc == 0 && rep.teacher_gate_positions_kept > 0u) ||
+              (rc != 0 && rep.teacher_gate_positions_kept == 0u),
+          "run is consistent with the kept count (rc=%d kept=%zu)",
+          rc, rep.teacher_gate_positions_kept);
+    CHECK(rep.teacher_gate_positions_kept +
+              rep.teacher_gate_positions_skipped == rep.oracle_nll_positions,
+          "compatibility gate preserves kept+skipped accounting");
+    CHECK(isfinite(rep.bpc_gain) && rep.feedback_leak_count == 0u,
+          "compatibility-gated run is finite and leak-free");
+}
+
 static void test_doc_truthfulness(void)
 {
     printf("[9] seed-sweep docs record the remaining baseline losses\n");
@@ -1104,6 +1202,14 @@ static void test_doc_truthfulness(void)
         CHECK(strstr(wt_doc, "not** a default win") != NULL ||
                   strstr(wt_doc, "CONFIRMED_WEAKNESS (Phase 21 Lane 16)") != NULL,
               "self-teacher doc marks adaptation as a confirmed weakness");
+        CHECK(strstr(wt_doc, "teacher_gate_compatibility") != NULL &&
+                  strstr(wt_doc, "distill_empty_step_noop") != NULL &&
+                  strstr(wt_doc, "+0.0070202611") != NULL &&
+                  strstr(wt_doc, "-0.0008304083") != NULL &&
+                  strstr(wt_doc, "2611.13680") != NULL &&
+                  strstr(wt_doc, "2611.36826") != NULL &&
+                  strstr(wt_doc, "CONFIRMED_WEAKNESS (Phase 21 Lane 21)") != NULL,
+              "self-teacher doc records the Lane 21 fix, sources and seed-7 loss");
     }
     if (readme) {
         CHECK(strstr(readme, "-0.001490430") != NULL,
@@ -1123,6 +1229,11 @@ static void test_doc_truthfulness(void)
                   strstr(readme, "+0.00619722746") != NULL &&
                   strstr(readme, "+0.001360536827") != NULL,
               "README records the teacher-adaptation sweep honestly");
+        CHECK(strstr(readme, "teacher-gate-compatibility") != NULL &&
+                  strstr(readme, "distill-empty-step-noop") != NULL &&
+                  strstr(readme, "+0.0070202611") != NULL &&
+                  strstr(readme, "-0.0008304083") != NULL,
+              "README records the Lane 21 compatibility fix and seed-7 loss");
     }
     free(wt_doc);
     free(readme);
@@ -1157,6 +1268,9 @@ int main(void)
     test_teacher_adapt_rollback();
     test_teacher_adapt_invalid_config();
     test_teacher_adapt_full_run();
+    test_target_compatible();
+    test_empty_step_noop(tmpdir);
+    test_compat_full_run();
     test_doc_truthfulness();
 
     char rm[600];

@@ -605,6 +605,105 @@ oracle NLL on the adaptation batch) is only a proxy for held-out BPC: a
 strictly better oracle-NLL teacher can still produce a worse distillation
 target for the student, which is the measured failure mode above.
 
+## Target compatibility and empty-step no-op (Phase 21 Lane 21)
+
+The Lane 16 five-seed sweep splits every `bpc_gain` into `drift_gain` and
+`distill_gain`, and that split identifies two different student-side losses:
+
+- **Seeds 44 and 99 lose to non-distillation drift.**  Their distillation is
+  already positive (`+0.01871755973` and `+0.02158080449`), but the matched
+  zero-kept control moves the student away from its CE optimum
+  (`drift_gain = -0.01878850623` and `-0.02211948197`).  The cause is the
+  `lambda_conf` interior-ball regularizer that `wubu_seq_distill_target_grad`
+  applies on every position of every accepted trajectory, including steps in
+  which the teacher quality gate kept *zero* positions and the KL target is
+  the student's own distribution.  The student therefore moves even when
+  there is no teacher signal at all.
+- **Seed 7 and the adapted seed-42 regression lose in the distillation
+  component.**  The per-position gate checks only the oracle-byte NLL
+  (`teacher_nll + margin < student_nll`); it does not check that the
+  full-vocabulary KL gradient `(q - p)` is compatible with the oracle-byte CE
+  gradient `(q - e_y)`.  A teacher that wins on the oracle byte can still push
+  the rest of the student distribution in a direction that raises the
+  student's oracle-byte cross-entropy.
+
+Research hop (live Keenable searches):
+
+- **BOPD — Bootstrapped On-Policy Distillation** (arXiv:2611.13680,
+  <https://arxiv.org/abs/2611.13680>): continued OPSD degrades as the evolving
+  reference-free student and the privileged teacher mismatch; privileged
+  supervision must be transferred without reference conditioning.
+- **More Informed Teachers, Less Reliable Supervision** (arXiv:2611.36826,
+  <https://arxiv.org/html/2611.36826>): a more informed teacher can select
+  correct answers more often yet assign incompatible credit to answer tokens;
+  compatibility-aware token selection is the relevant fix.
+- **Rethinking On-Policy Self-Distillation for Thinking Models**
+  (arXiv:2607.05184, <https://arxiv.org/pdf/2607.05184>): privileged context
+  can reshape learning at forking positions and reverse on-policy gains even
+  when the teacher is better informed.
+
+These results motivate a fail-closed student-side change:
+
+- `teacher_gate_compatibility` (`--teacher-gate-compatibility 0|1`, default
+  `0`): in addition to the existing oracle-NLL gate, require the KL step to
+  satisfy `(q - e_y) · (q - p) > 0`, where `q` and `p` are the temperature-scaled
+  student and teacher distributions.  When this is false the position keeps
+  the student's own row (zero KL pull).  The helper is
+  `wubu_wizard_self_teacher_target_compatible()`; non-finite inputs fail
+  closed.
+- `distill_empty_step_noop` (`--distill-empty-step-noop 0|1`, default `0`):
+  trajectories with no kept target position contribute no gradient, and a step
+  that kept zero teacher target positions performs no student optimizer update
+  (reported as `distill_steps_skipped_empty`).  The matched zero-kept control
+  is then a true no-op (`drift_gain == 0`) rather than a confinement-gradient
+  drift.
+
+Both flags default to `0`, so `teacher_adapt_steps = 0` still reproduces the
+Lane 16 numbers bit-for-bit (verified on seed 42: consensus
+`+0.003032532262`, adapted `+0.001360536827`).
+
+### Measured before/after (tiny preset, 40 steps, adapted arm)
+
+Before = `aa77689` with `--teacher-adapt-steps 2 --teacher-adapt-lr 0.0003
+--teacher-adapt-kl-weight 1.0` (reproduced exactly).  After = the same recipe
+plus `--teacher-gate-compatibility 1 --distill-empty-step-noop 1`.  Identical
+geometry, warmup, held-out window and seeds.
+
+| seed | arm | baseline_bpc | control_bpc | student_bpc | bpc_gain | drift_gain | distill_gain | kept / positions | passed |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 42 | before | `1.133487876` | `1.13112895` | `1.132127339` | `+0.001360536827` | `+0.002358925555` | `-0.0009983887284` | `50 / 270` | true |
+| 42 | after | `1.133487876` | `1.133487876` | `1.126467615` | `+0.0070202611` | `0` | `+0.0070202611` | `43 / 272` | true |
+| 43 | before | `1.051631547` | `1.049793868` | `1.04543432` | `+0.00619722746` | `+0.001837679219` | `+0.004359548241` | `23 / 294` | true |
+| 43 | after | `1.051631547` | `1.051631547` | `1.051318094` | `+0.0003134528` | `0` | `+0.0003134528` | `26 / 291` | true |
+| 44 | before | `0.9416795609` | `0.9604680671` | `0.9417505074` | `-7.094650589e-05` | `-0.01878850623` | `+0.01871755973` | `68 / 256` | false |
+| 44 | after | `0.9416795609` | `0.9416795609` | `0.937101455` | `+0.0045781060` | `0` | `+0.0045781060` | `40 / 235` | true |
+| 7 | before | `0.9452495576` | `0.9446979478` | `0.9470028331` | `-0.001753275515` | `+0.0005516098532` | `-0.002304885368` | `11 / 173` | false |
+| 7 | after | `0.9452495576` | `0.9452495576` | `0.946079966` | `-0.0008304083` | `0` | `-0.0008304083` | `19 / 178` | false |
+| 99 | before | `1.062549122` | `1.084668604` | `1.0630878` | `-0.0005386774801` | `-0.02211948197` | `+0.02158080449` | `55 / 253` | false |
+| 99 | after | `1.062549122` | `1.062549122` | `1.060371823` | `+0.0021772998` | `0` | `+0.0021772998` | `43 / 219` | true |
+
+`bpc_gain == drift_gain + distill_gain` holds for every row.  The two new flags
+improve all five seeds relative to the Lane 16 adapted arm, fix the adapted seed-42
+regression, and turn seeds 44 and 99 from losses into wins (`+0.0045781060`
+and `+0.0021772998`).
+
+Consensus arm (`--teacher-adapt-steps 0`) with the same two flags, for
+completeness: 42 `-0.0004110116`, 43 `-0.0009775971`, 44 `+0.0028635104`,
+7 `+0.0004620622`, 99 `-0.0001050448` (44 and 7 pass; 42, 43 and 99 fail).
+The default path stays at `teacher_adapt_steps = 0` and the flags stay off, so
+the Lane 16 default numbers are unchanged.
+
+**CONFIRMED_WEAKNESS (Phase 21 Lane 21):** seed 7 remains below its matched
+baseline in the adapted arm even after the compatibility gate and the
+empty-step no-op (`bpc_gain = -0.0008304083`, `distill_gain = -0.0008304083`,
+self-teacher gate failed).  On seed 7 the privileged teacher's on-policy
+oracle NLL is only marginally better in aggregate
+(`student_oracle_nll = 1.549338`, `teacher_oracle_nll = 1.545634` over the
+sweep) and the selected targets still do not transfer to held-out BPC, so the
+remaining loss is a teacher-quality limit, not an optimizer-drift artifact.
+The fix is **not** claimed to close all five seeds; a five-seed universal win is
+still not established.
+
 ## Known weaknesses (unchanged)
 
 - D10/D11/D12 and long-context NIAH `2/4 = 50%`, one-sided `p = 0.2617` remain

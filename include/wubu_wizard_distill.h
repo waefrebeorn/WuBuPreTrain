@@ -347,6 +347,8 @@ typedef struct {
     double   outcome_weight_min;
     double   outcome_weight_max;
     double   teacher_gate_margin;   /* required oracle-NLL gain to distill a position */
+    uint32_t teacher_gate_compatibility; /* also require KL grad compatible with oracle CE */
+    uint32_t distill_empty_step_noop;    /* skip student update when no target was kept    */
     uint32_t consensus_samples;     /* k tutor rollouts per question; <2 => gate off */
     double   consensus_threshold;   /* required modal answer fraction in (0,1]      */
     bool     drift_control;         /* measure the matched zero-kept control run  */
@@ -418,6 +420,9 @@ typedef struct {
      * distilled; the rest keep the student's own distribution (zero KL pull). */
     size_t   teacher_gate_positions_kept;
     size_t   teacher_gate_positions_skipped;
+    /* Empty-step fail-closed accounting: optimizer steps skipped because no
+     * teacher target position was kept (distill_empty_step_noop enabled). */
+    size_t   distill_steps_skipped_empty;
     /* Consensus gate: k independent tutor rollouts from the privileged view
      * must agree on the modal answer before a question is distilled. */
     size_t   consensus_questions_total;
@@ -481,6 +486,16 @@ int  wubu_wizard_self_teacher_outcome_weight(
 bool wubu_wizard_self_teacher_gate_position(
     const WuBuWizardSelfTeacherConfig *cfg,
     double student_nll, double teacher_nll);
+
+/* Target-compatibility gate for one answer position.  The student update is
+ * the temperature-scaled KL gradient (q - p) over the full vocabulary.  This
+ * returns true only when that gradient has a positive inner product with the
+ * oracle-byte cross-entropy gradient (q - e_y), i.e. when one gradient step
+ * toward the teacher cannot increase the student's oracle-byte loss.  Any
+ * non-finite input fails closed (false). */
+bool wubu_wizard_self_teacher_target_compatible(
+    const float *student_logits, const float *teacher_logits,
+    uint32_t vocab_size, uint8_t oracle_byte, double temperature);
 
 /* Consensus gate over k sampled tutor answers.  A question passes when its
  * modal answer group covers at least consensus_threshold * consensus_samples

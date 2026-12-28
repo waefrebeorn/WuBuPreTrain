@@ -2033,6 +2033,8 @@ void wubu_wizard_self_teacher_default_cfg(WuBuWizardSelfTeacherConfig *cfg)
     cfg->outcome_weight_min = 0.0;
     cfg->outcome_weight_max = 2.0;
     cfg->teacher_gate_margin = 0.0;
+    cfg->teacher_gate_compatibility = 0u;
+    cfg->distill_empty_step_noop = 0u;
     cfg->consensus_samples = 3u;
     cfg->consensus_threshold = 0.5;
     cfg->drift_control = true;
@@ -2192,6 +2194,40 @@ bool wubu_wizard_self_teacher_gate_position(
         return false;
     }
     return teacher_nll + cfg->teacher_gate_margin < student_nll;
+}
+
+bool wubu_wizard_self_teacher_target_compatible(
+    const float *student_logits, const float *teacher_logits,
+    uint32_t vocab_size, uint8_t oracle_byte, double temperature)
+{
+    if (!student_logits || !teacher_logits || vocab_size == 0u) return false;
+    if (!isfinite(temperature) || !(temperature > 0.0)) return false;
+    if ((size_t)oracle_byte >= (size_t)vocab_size) return false;
+    const double invT = 1.0 / temperature;
+    double max_s = (double)student_logits[0] * invT;
+    double max_t = (double)teacher_logits[0] * invT;
+    for (uint32_t v = 0u; v < vocab_size; v++) {
+        double s = (double)student_logits[v] * invT;
+        double t = (double)teacher_logits[v] * invT;
+        if (!isfinite(s) || !isfinite(t)) return false;
+        if (s > max_s) max_s = s;
+        if (t > max_t) max_t = t;
+    }
+    double sum_s = 0.0, sum_t = 0.0;
+    for (uint32_t v = 0u; v < vocab_size; v++) {
+        sum_s += exp((double)student_logits[v] * invT - max_s);
+        sum_t += exp((double)teacher_logits[v] * invT - max_t);
+    }
+    if (!isfinite(sum_s) || !isfinite(sum_t) ||
+        !(sum_s > 0.0) || !(sum_t > 0.0)) return false;
+    double dot = 0.0;
+    for (uint32_t v = 0u; v < vocab_size; v++) {
+        double q = exp((double)student_logits[v] * invT - max_s) / sum_s;
+        double p = exp((double)teacher_logits[v] * invT - max_t) / sum_t;
+        double ce = q - ((v == (uint32_t)oracle_byte) ? 1.0 : 0.0);
+        dot += ce * (q - p);
+    }
+    return isfinite(dot) && dot > 0.0;
 }
 
 bool wubu_wizard_self_teacher_consensus_gate(
@@ -2539,6 +2575,8 @@ int wubu_wizard_self_teacher_run(const WuBuWizardSelfTeacherConfig *cfg,
     if (cfg->min_outcome_tokens > cfg->max_trajectory_tokens) return -1;
     if (cfg->feedback_tokens == 0u) return -1;
     if (cfg->outcome_terminator == cfg->privileged_marker) return -1;
+    if (cfg->teacher_gate_compatibility > 1u ||
+        cfg->distill_empty_step_noop > 1u) return -1;
     if (cfg->consensus_samples > 1u &&
         (!isfinite(cfg->consensus_threshold) ||
          !(cfg->consensus_threshold > 0.0) ||
@@ -2818,6 +2856,7 @@ int wubu_wizard_self_teacher_run(const WuBuWizardSelfTeacherConfig *cfg,
         if (rc != 0) break;
 
         double step_bn2 = 0.0;
+        size_t step_kept = 0u;
         for (size_t k = 0u; k < accepted && rc == 0; k++) {
             const uint8_t *prompt = train + traj_offs[k];
             const uint8_t *oracle = prompt + prompt_len;
@@ -2933,6 +2972,7 @@ int wubu_wizard_self_teacher_run(const WuBuWizardSelfTeacherConfig *cfg,
                 rc = -1;
                 break;
             }
+            size_t traj_kept = 0u;
             for (size_t j = 0u; j < L; j++) {
                 float *row = target + j * (size_t)V;
                 const float *srow = student_all + j * (size_t)V;
@@ -2954,17 +2994,28 @@ int wubu_wizard_self_teacher_run(const WuBuWizardSelfTeacherConfig *cfg,
                      * pulls toward a privileged distribution which is worse
                      * than the student's on the oracle byte only adds drift.
                      * Keep the teacher row only where it demonstrably wins and
-                     * only when the tutor rollouts agreed on the answer. */
-                    if (consensus_ok &&
+                     * only when the tutor rollouts agreed on the answer.  The
+                     * optional compatibility gate additionally requires the
+                     * full-vocabulary KL step to reduce the oracle-byte CE. */
+                    bool compat_ok = true;
+                    if (cfg->teacher_gate_compatibility != 0u) {
+                        compat_ok = finite_nll &&
+                            wubu_wizard_self_teacher_target_compatible(
+                                srow, trow, V, oracle_byte, cfg->temperature);
+                    }
+                    if (consensus_ok && compat_ok &&
                         wubu_wizard_self_teacher_gate_position(cfg, sn, tn)) {
                         memcpy(row, trow, (size_t)V * sizeof(float));
                         gate_kept++;
+                        traj_kept++;
                     } else {
                         memcpy(row, srow, (size_t)V * sizeof(float));
                         if (finite_nll) gate_skipped++;
                     }
                 }
             }
+            if (cfg->distill_empty_step_noop != 0u && traj_kept == 0u) continue;
+            step_kept += traj_kept;
             double bn2 = 0.0;
             double kl = 0.0;
             memset(traj_grad, 0, n * sizeof(double));
@@ -2982,6 +3033,10 @@ int wubu_wizard_self_teacher_run(const WuBuWizardSelfTeacherConfig *cfg,
             kl_count++;
         }
         if (rc != 0) break;
+        if (cfg->distill_empty_step_noop != 0u && step_kept == 0u) {
+            report->distill_steps_skipped_empty++;
+            continue;
+        }
 
         double inv = 1.0 / (double)accepted;
         for (size_t i = 0u; i < n; i++) grad[i] *= inv;
@@ -3278,6 +3333,10 @@ int wubu_wizard_self_teacher_write_report(
     fprintf(f, "    \"outcome_weight_min\": %.10g,\n", cfg->outcome_weight_min);
     fprintf(f, "    \"outcome_weight_max\": %.10g,\n", cfg->outcome_weight_max);
     fprintf(f, "    \"teacher_gate_margin\": %.10g,\n", cfg->teacher_gate_margin);
+    fprintf(f, "    \"teacher_gate_compatibility\": %u,\n",
+            cfg->teacher_gate_compatibility);
+    fprintf(f, "    \"distill_empty_step_noop\": %u,\n",
+            cfg->distill_empty_step_noop);
     fprintf(f, "    \"consensus_samples\": %u,\n", cfg->consensus_samples);
     fprintf(f, "    \"consensus_threshold\": %.10g,\n", cfg->consensus_threshold);
     fprintf(f, "    \"teacher_adapt_steps\": %u,\n", cfg->teacher_adapt_steps);
@@ -3316,6 +3375,8 @@ int wubu_wizard_self_teacher_write_report(
             report->teacher_gate_positions_kept);
     fprintf(f, "    \"teacher_gate_positions_skipped\": %zu,\n",
             report->teacher_gate_positions_skipped);
+    fprintf(f, "    \"distill_steps_skipped_empty\": %zu,\n",
+            report->distill_steps_skipped_empty);
     fprintf(f, "    \"consensus_questions_total\": %zu,\n",
             report->consensus_questions_total);
     fprintf(f, "    \"consensus_questions_passed\": %zu,\n",
