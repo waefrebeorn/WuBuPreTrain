@@ -264,18 +264,18 @@ __global__ void wubu_rmsnorm_bwd_kernel(const float *x, const float *weight,
     if (rrms != nullptr) {
         r = (double)rrms[row];
     } else {
-        float l_ss = 0.0f;
+        double l_ss = 0.0;
         for (size_t i = (size_t)tid; i < dim; i += (size_t)nt) {
-            float v = xr[i];
+            double v = (double)xr[i];
             l_ss += v * v;
         }
         float ss = wubu_block_sum(l_ss, smem, tid, nt);
         r = wubu_kmath_rmsnorm_inv_rms_d(ss, dim, eps);
     }
 
-    float l_dot = 0.0f;
+    double l_dot = 0.0;
     for (size_t i = (size_t)tid; i < dim; i += (size_t)nt) {
-        l_dot += dyr[i] * weight[i] * xr[i];
+        l_dot += (double)dyr[i] * (double)weight[i] * (double)xr[i];
     }
     float dot = wubu_block_sum(l_dot, smem, tid, nt);
     double scf = wubu_kmath_rmsnorm_bwd_scf(r, dot, dim);
@@ -637,7 +637,7 @@ extern "C" int wubu_cuda_rmsnorm_bwd_f32(const WuBuGpuRmsNormConfig *cfg,
     if (dw) {
         if (cuda_alloc_h2d(&d_dw, dw, dim) != 0) goto cleanup;
     }
-    wubu_rmsnorm_bwd_kernel<<<(unsigned int)batch, threads, (size_t)threads * sizeof(float)>>>(
+    wubu_rmsnorm_bwd_kernel<<<(unsigned int)batch, threads, (size_t)threads * sizeof(double)>>>(
         d_x, d_w, d_rr, d_dy, d_dx, d_dw, dim, cfg->eps);
     if (cudaDeviceSynchronize() != cudaSuccess) goto cleanup;
     if (cuda_copy_d2h(dx, d_dx, n) != 0) goto cleanup;
