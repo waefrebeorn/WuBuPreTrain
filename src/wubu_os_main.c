@@ -96,6 +96,9 @@ static void print_usage(FILE *f)
         "  --kv-sync                  fsync on KVFS writes\n"
         "  --no-kv-recover            disable KVFS recovery on open\n"
         "  --agent-turn EXPR          run one persistent agent turn (authored workspace journal)\n"
+        "  --agent-trace-out PATH     export the agent turn as a verified wizard trace JSONL\n"
+        "  --agent-trace-owner ID     owner identity for the exported agent trace\n"
+        "  --agent-trace-task ID      task identity for the exported agent trace\n"
         "  --tool-rl                  run tool-use RL env + GRPO + held-out evaluation\n"
         "  --voice-turn               run hyperbolic speech stream + voice-agent tool turn\n"
         "  --json                     emit JSON (default for --smoke)\n"
@@ -346,6 +349,9 @@ typedef struct {
     bool wizard_trace_has_max_step;
     bool wizard_trace_has_max_records;
     bool wizard_trace_has_expect_records;
+    const char *agent_trace_out;
+    const char *agent_trace_owner;
+    const char *agent_trace_task;
 } WuBuOSTrainCli;
 
 #define SHELL_CLI_MAX_EXEC_ALLOWS 64u
@@ -1376,6 +1382,15 @@ static int parse_cli(int argc, char **argv, WuBuOSConfig *cfg,
             if (i + 1 >= argc || parse_u64(argv[++i], &train->wizard_trace_expect_records) != 0)
                 return -1;
             train->wizard_trace_has_expect_records = true;
+        } else if (strcmp(a, "--agent-trace-out") == 0) {
+            if (i + 1 >= argc) return -1;
+            train->agent_trace_out = argv[++i];
+        } else if (strcmp(a, "--agent-trace-owner") == 0) {
+            if (i + 1 >= argc) return -1;
+            train->agent_trace_owner = argv[++i];
+        } else if (strcmp(a, "--agent-trace-task") == 0) {
+            if (i + 1 >= argc) return -1;
+            train->agent_trace_task = argv[++i];
         } else {
             fprintf(stderr, "wubuos: unknown option '%s'\n", a);
             return -1;
@@ -1396,7 +1411,8 @@ static int run_gym_mode(int gym_mode, const WuBuNemoGymConfig *gcfg)
 /* Phase 10 plumber wiring: persistent agent, tool-use RL, hyperbolic voice. */
 /* ------------------------------------------------------------------------- */
 
-static int run_agent_turn_mode(const WuBuOSConfig *os_cfg, const char *expr)
+static int run_agent_turn_mode(const WuBuOSConfig *os_cfg, const char *expr,
+                               const WuBuOSTrainCli *trace_opt)
 {
     WuBuOSAgentCfg acfg;
     wubu_os_agent_default_config(&acfg);
@@ -1418,6 +1434,35 @@ static int run_agent_turn_mode(const WuBuOSConfig *os_cfg, const char *expr)
     WuBuOSAgentTurnResult tr;
     memset(&tr, 0, sizeof(tr));
     int trc = wubu_os_agent_turn(&agent, expr, &tr);
+
+    bool trace_ok = true;
+    WuBuOSAgentTraceStats tstats;
+    memset(&tstats, 0, sizeof(tstats));
+    char trace_head_hex[WUBU_OS_RESUME_HASH_HEX];
+    trace_head_hex[0] = '\0';
+    if (trace_opt && trace_opt->agent_trace_out &&
+        trace_opt->agent_trace_out[0] != '\0') {
+        WuBuOSAgentTraceConfig tcfg;
+        wubu_os_agent_trace_default_config(&tcfg);
+        tcfg.owner = (trace_opt->agent_trace_owner &&
+                      trace_opt->agent_trace_owner[0] != '\0')
+                         ? trace_opt->agent_trace_owner
+                         : "wubuos-cli";
+        tcfg.task_id = (trace_opt->agent_trace_task &&
+                        trace_opt->agent_trace_task[0] != '\0')
+                           ? trace_opt->agent_trace_task
+                           : "agent-turn";
+        int erc2 = wubu_os_agent_export_wizard_trace(
+            &agent, &tcfg, trace_opt->agent_trace_out, &tstats);
+        if (erc2 != WUBU_OS_OK) {
+            fprintf(stderr, "wubuos: agent trace export failed (%d)\n", erc2);
+            trace_ok = false;
+        } else {
+            wubu_os_resume_hex(tstats.chain_head, WUBU_OS_RESUME_SHA256_BYTES,
+                               trace_head_hex, sizeof(trace_head_hex));
+        }
+    }
+
     WuBuOSAgentStats st;
     memset(&st, 0, sizeof(st));
     wubu_os_agent_stats(&agent, &st);
@@ -1434,9 +1479,19 @@ static int run_agent_turn_mode(const WuBuOSConfig *os_cfg, const char *expr)
            (unsigned long long)st.continuation_bytes_written,
            st.max_bn2);
     for (size_t i = 0u; i < sizeof(digest); i++) printf("%02x", digest[i]);
-    printf("\"}\n");
+    fputs("\",\"trace_written\":", stdout);
+    fputs(trace_ok ? "true" : "false", stdout);
+    fprintf(stdout, ",\"trace_records\":%llu,\"trace_head\":\"%s\"",
+            (unsigned long long)tstats.records, trace_head_hex);
+    if (trace_opt && trace_opt->agent_trace_out &&
+        trace_opt->agent_trace_out[0] != '\0') {
+        fputs(",\"trace_out\":\"", stdout);
+        json_escape(stdout, trace_opt->agent_trace_out);
+        fputc('"', stdout);
+    }
+    fputs("}\n", stdout);
     bool ok = arc == WUBU_OS_OK && trc == WUBU_OS_OK && tr.tool_valid &&
-              tr.schema_valid && st.max_bn2 <= acfg.interior_bound;
+              tr.schema_valid && st.max_bn2 <= acfg.interior_bound && trace_ok;
     wubu_os_agent_destroy(&agent);
     return ok ? 0 : 1;
 }
@@ -1753,7 +1808,7 @@ int main(int argc, char **argv)
     }
 
     if (agent_turn)
-        return run_agent_turn_mode(&cfg, agent_turn);
+        return run_agent_turn_mode(&cfg, agent_turn, &train_cli);
     if (run_tool_rl)
         return run_tool_rl_mode(&cfg);
     if (run_voice_turn)

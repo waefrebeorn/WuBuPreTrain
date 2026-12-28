@@ -165,6 +165,8 @@ int  wubu_os_resume_replay(const WuBuOSResumeLog *log,
                            WuBuOSResumeReplayStats *stats);
 int  wubu_os_resume_export_jsonl(const WuBuOSResumeLog *log, const char *path);
 int  wubu_os_resume_export_fp(const WuBuOSResumeLog *log, FILE *fp);
+int  wubu_os_resume_export_buffer(const WuBuOSResumeLog *log,
+                                  char **out_buf, size_t *out_len);
 
 int  wubu_os_resume_sha256(const void *data, size_t len,
                            uint8_t out[WUBU_OS_RESUME_SHA256_BYTES]);

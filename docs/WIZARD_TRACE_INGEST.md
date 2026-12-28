@@ -48,6 +48,41 @@ The first record's `prev_hash` must be 32 zero bytes and every later record's
 or pointer value in the export, so re-ingesting the same trace reproduces the
 corpus byte-for-byte.
 
+## Live agent-turn provenance
+
+`wubu_os_agent` now journals a bounded `WUBU_OS_AGENT_MUT_TURN_TRACE` record
+per real `wubu_os_agent_turn()` and exports it through
+`wubu_os_agent_export_wizard_trace()` / `_buffer()` with the exact same
+`wubu.os.resume.record` chain construction.  `body` reuses
+`WUBU_OS_RESUME_TOOL_MAX` and `WUBU_OS_RESUME_DETAIL_MAX`; the record carries
+step, turn, allow/deny outcome (from `res.tool_valid`), value, monotonic
+`latency_us` and the bounded tool expression.
+
+The live `wubuos` CLI writes the trace before destroying the turn workspace:
+
+```bash
+./wubuos --agent-turn '2+3*4' --agent-trace-out trace.jsonl \
+  --agent-trace-owner wubuos-cli --agent-trace-task agent-turn
+./wubuos --wizard-trace-ingest trace.jsonl --wizard-trace-out corpus.txt \
+  --wizard-trace-owner wubuos-cli --wizard-trace-task agent-turn
+```
+
+`--agent-trace-owner` / `--agent-trace-task` are optional (defaults
+`wubuos-cli` / `agent-turn`).  A rejected tool expression still exports a
+`deny` record, and empty or over-long expressions are truncated and escaped so
+the JSONL stays valid.  The exported trace covers only the agent's symbolic
+tool turns, not model reasoning text.  Legacy 24-byte
+`WUBU_OS_AGENT_MUT_TURN` journals still replay for recovery but carry no trace
+payload, so exporting them fails closed with `WUBU_OS_AGENT_ENOTFOUND`.
+
+Measured on this worktree (2026-12-28): a 3-turn live agent journal exported
+`3` records (`2` allow, `1` deny), `wubu_wizard_trace_ingest_buffer` reported
+`accepted/rejected 3/0`, chain head `22d4e161…03f3e0ee`, corpus SHA-256
+`0961723e…f77f1086`, and repeated buffer/file exports were byte-identical.  A
+single live CLI turn produced `accepted/rejected 1/0`, chain head
+`baf2a205…23b4f5`, corpus SHA-256 `ef82e5ab…9362496` (`220` bytes).  Before
+this lane (`b1874d6`) an agent turn produced `0` trace files.
+
 ## Fail-closed verification order
 
 `wubu_wizard_trace_ingest_buffer` rejects (with a negative status code and no
@@ -199,6 +234,20 @@ make -j4 test_wizard_trace_ingest test_wizard_trace_ingest_san
 ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 \
   UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./test_wizard_trace_ingest_san
 ```
+
+## Agent-turn export contract tests
+
+`tests/test_wubu_os_agent_trace.c` + `scripts/wubu_os_agent_trace_gate.py`
+(`make eval-wubuos-agent-trace`) prove the live producer side: an agent
+journal produced by `wubu_os_agent_turn()` exports a trace that
+`wubu_wizard_trace_ingest_buffer()` accepts (`accepted > 0`, `rejected == 0`)
+with a byte-identical corpus across repeated exports; tampered, truncated and
+broken-chain traces are rejected with no corpus; legacy 24-byte
+`WUBU_OS_AGENT_MUT_TURN` journals still replay and recover identically; a
+rejected expression exports `deny`; and empty/over-long expressions stay
+bounded and escaped.  The Python gate also drives the live `wubuos` CLI end to
+end (`--agent-turn … --agent-trace-out`, `--wizard-trace-ingest`, missing
+trace, unwritable path).
 
 ## Phase 20 Lane 10 red-team audit
 

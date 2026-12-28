@@ -67,6 +67,78 @@ rejected before execution and counted in `tool_rejected` (the agent also
 records the `wubu_os_tool_audit` malformed-corpus rejections).  Any mismatch
 between the kernel verdict and the evaluator verdict is a schema failure.
 
+## Verified wizard-trace export from live agent turns
+
+Each `wubu_os_agent_turn` now appends a `WUBU_OS_AGENT_MUT_TURN_TRACE` journal
+record carrying the bounded turn provenance: `step`, `turn`, allow/deny
+outcome (from `res.tool_valid`), tool value, monotonic `latency_us`, the tool
+expression (`WUBU_OS_RESUME_TOOL_MAX` bytes) and the evaluator detail/error
+(`WUBU_OS_RESUME_DETAIL_MAX` bytes).  The old 24-byte
+`WUBU_OS_AGENT_MUT_TURN` record is still accepted by replay, so journals
+written before this change recover bit-identically; new journals replay the
+trace record by incrementing the accepted/rejected counters from the recorded
+outcome.
+
+`wubu_os_agent_export_wizard_trace()` (file) and
+`wubu_os_agent_export_wizard_trace_buffer()` (memory) replay the committed
+journal prefix and emit canonical `wubu_wizard_trace` JSON Lines using the
+resume chain construction:
+
+```
+hash = SHA-256("wubu.os.resume.record" || prev_hash || body)
+body = LE u64 seq || LE u64 step || LE u32 kind || LE u32 outcome ||
+       LE u64 value || LE u64 latency_us || tool[64] || detail[192]
+```
+
+The chain, escaping and identity (owner / task id) reuse the resume/trace
+schema helpers, so `wubu_wizard_trace_ingest_file()` / `_buffer()` accept the
+export with zero rejections.  Paths are validated and the file export is
+atomic (temp + rename); a missing/unreadable journal record, empty journal,
+out-of-bounds step or unusable path fails closed.
+
+`wubuos` wires this into the live one-turn path:
+
+```bash
+./wubuos --agent-turn '2+3*4' \
+  --agent-trace-out trace.jsonl \
+  --agent-trace-owner wubuos-cli --agent-trace-task agent-turn
+
+./wubuos --wizard-trace-ingest trace.jsonl --wizard-trace-out corpus.txt \
+  --wizard-trace-owner wubuos-cli --wizard-trace-task agent-turn
+```
+
+`--agent-trace-owner` and `--agent-trace-task` default to `wubuos-cli` and
+`agent-turn`.  The trace is exported before the temporary agent workspace is
+destroyed, and the CLI exits non-zero (with `trace_written: false`) if the
+trace cannot be written.
+
+Honest caveat: this export captures only the agent's symbolic tool turns
+(expression, allow/deny outcome, value, latency).  It does not contain model
+reasoning text or tool stdout/stderr bodies; those are not recorded by the
+agent journal.
+
+Measured on this worktree (2026-12-28) with
+`./test_wubu_os_agent_trace --gate`:
+
+| Metric | Value |
+| --- | --- |
+| Agent turns exported / accepted / rejected | `3` / `3` / `0` (`2` allow, `1` deny) |
+| Chain head | `22d4e161…03f3e0ee` |
+| Corpus SHA-256 | `0961723e…f77f1086` |
+| Deterministic buffer + file export | `true` |
+| Tampered / truncated / broken-chain / clean-drop rejected | `true` / `true` / `true` / `true` |
+| Legacy 24-byte journal replay + reset | `true` / `true` (no trace records) |
+
+Live CLI one-turn measurement (`./wubuos --agent-turn '2+3*4' --agent-trace-out
+…` then `--wizard-trace-ingest`): `trace_records 1`, `accepted/rejected 1/0`,
+`chain_head baf2a205…23b4f5`, `corpus_sha256 ef82e5ab…9362496`, corpus `220`
+bytes.  Before this lane (`b1874d6`) an agent turn produced `0` trace files;
+after, the same command produces a verified trace consumed by
+`wubu_wizard_trace_ingest` with no rejections.  `latency_us` is a monotonic
+clock measurement, so the chain head of two separate live runs is only
+reproducible when the measured latency matches; repeated exports of the same
+journal are byte-identical.
+
 ## Crash-safe journal replay
 
 `wubu_os_agent_recover` scans the journal from offset 0:
@@ -107,3 +179,15 @@ haystack length (default `1048576`).  `wubu_os_agent_max_bn2` surveys
   failure rate and 0 unsafe expressions accepted, storage amplification
   `<= gate_ad_max_amplification`, exact crash recovery, corruption rejected and
   `max_bn2 <= gate_ad_bn2_max`.
+
+## Agent trace export gate
+
+* `tests/test_wubu_os_agent_trace.c` - C contract suite: live
+  journal -> trace -> ingest round trip, repeated-export determinism,
+  tampered/truncated/broken-chain rejection, legacy 24-byte `MUT_TURN` replay,
+  new-format recovery, deny outcome, and empty/over-long escaping.
+* `scripts/wubu_os_agent_trace_gate.py` - strict validator for the C
+  `WUBU_OS_AGENT_TRACE_GATE_JSON` report plus end-to-end `wubuos` CLI checks
+  (valid turn, rejected turn, missing trace, unwritable path; `--self-test`
+  plants 25 failing reports).
+* `make eval-wubuos-agent-trace` - runs the gate directly.
