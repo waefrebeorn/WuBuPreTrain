@@ -227,12 +227,14 @@ model never saw the scored task families.
   seeds) and filters out any exact held-out prompt that collides.
 * `_corpus_context_len()` derives `--ctx-len` from the longest training line
   (capped at 4096) instead of inheriting the tiny preset's 64-byte window.
-* `report_chance_clearance()` now gates the live report with a configurable
-  one-sided binomial test (`--chance-alpha`, default `0.05`). A model at or
-  below chance fails with `live_gate_not_above_chance`.
+* `report_chance_clearance()` gates the live report with a one-sided binomial
+  test (`--chance-alpha`, default `0.05`). The alpha is fail-closed and clamped
+  at `0.05`: a larger request is recorded as `alpha_clamped: true` with
+  effective `alpha: 0.05`, and a model at or below chance fails with
+  `live_gate_not_above_chance`.
 * `tests/test_skill_curriculum.py` and the sniff self-test cover corpus task
   alignment, held-out prompt disjointness, disjoint training seeds, and the
-  chance-clearance fail-closed path.
+  chance-clearance fail-closed path, including an alpha-clamp regression.
 
 ### Measured before / after (short CPU runs)
 
@@ -259,6 +261,30 @@ D11        [54.1667, 50.0]% (gap 4.1667 pp), chance 50.0%
 D12        40.0%, chance 50.0%
 passed: false, failures: ["live_gate_not_above_chance"]
 ```
+
+### Chance-alpha fail-closed (Phase 21 Lane 13)
+
+Before the clamp, `report_chance_clearance()` accepted any caller-supplied
+`--chance-alpha`. On the saved static sniff counts (D10 clean `2/6` at
+`29.1667%` chance, `p = 0.5616425`; D11 `13/24` and `12/24` at `50%` chance,
+`p = 0.41940987` and `p = 0.58059013`; D12 `16/40` at `50%` chance,
+`p = 0.92307003`) the chance-level report returned:
+
+| requested alpha | before | after (clamped) |
+| --- | --- | --- |
+| `0.05` | `all_clear: false` | `all_clear: false, alpha: 0.05` |
+| `0.99` | `all_clear: true` | `all_clear: false, alpha: 0.05, alpha_clamped: true` |
+| `1.0` | `all_clear: true` | `all_clear: false, alpha: 0.05, alpha_clamped: true` |
+| `2.0` | `all_clear: true` | `all_clear: false, alpha: 0.05, alpha_clamped: true` |
+
+`--chance-alpha` values above `0.05` (and non-finite values) are now clamped to
+`0.05` with a stderr note; negative values clamp to `0`. Per-suite `gate_passed`
+fields remain the regression-floor result only. A consumer audit found no
+reader treats them as an overall pass: `wubu_leaderboard_eval.py` uses the
+overall `passed` field, `wubu_longctx_1m_live.py` uses
+`model_gates.live_gate_passed`, and `wubu_devils_advocate.py` recomputes the
+Gate V regression floor plus the chance-aware rebuttal. D10/D11/D12 stay
+`CONFIRMED_WEAKNESS`.
 
 ### Honest boundary
 

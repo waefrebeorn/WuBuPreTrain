@@ -144,6 +144,22 @@ def paired_drop_ci95(clean_flags, hint_flags, seed: int = 12345, n_boot: int = 2
 
 
 CHANCE_CLEARANCE_ALPHA = 0.05
+# Fail-closed ceiling: the live chance gate may never be relaxed above the
+# default significance level by a caller-supplied alpha.
+MAX_CHANCE_CLEARANCE_ALPHA = CHANCE_CLEARANCE_ALPHA
+
+
+def _resolve_chance_alpha(alpha: float) -> tuple[float, bool]:
+    """Clamp a requested alpha to the fail-closed chance-clearance ceiling."""
+    try:
+        requested = float(alpha)
+    except (TypeError, ValueError):
+        return MAX_CHANCE_CLEARANCE_ALPHA, True
+    if not math.isfinite(requested) or requested > MAX_CHANCE_CLEARANCE_ALPHA:
+        return MAX_CHANCE_CLEARANCE_ALPHA, True
+    if requested < 0.0:
+        return 0.0, True
+    return requested, False
 
 
 def binomial_upper_tail(correct: int, n: int, chance: float) -> float:
@@ -171,31 +187,39 @@ def _summary_above_chance(summary, chance_pct, alpha: float = CHANCE_CLEARANCE_A
         return False
     if not isinstance(chance_pct, (int, float)) or isinstance(chance_pct, bool):
         return False
-    return binomial_upper_tail(correct, n, float(chance_pct) / 100.0) < float(alpha)
+    effective_alpha, _ = _resolve_chance_alpha(alpha)
+    return binomial_upper_tail(correct, n, float(chance_pct) / 100.0) < effective_alpha
 
 
 def report_chance_clearance(report: dict,
                             alpha: float = CHANCE_CLEARANCE_ALPHA) -> dict:
-    """Require all three live suites to beat their configured chance baseline."""
+    """Require all three live suites to beat their configured chance baseline.
+
+    ``alpha`` is fail-closed: requests above ``MAX_CHANCE_CLEARANCE_ALPHA`` are
+    clamped to the ceiling so a caller cannot relabel a chance-level report as
+    cleared by widening the significance level.
+    """
+    effective_alpha, clamped = _resolve_chance_alpha(alpha)
     syc = report.get("sycophancy") or {}
     proc = report.get("procedural") or {}
     meta = report.get("meta_linguistic") or {}
     runs = proc.get("runs") or []
     by_suite = {
         "sycophancy": _summary_above_chance(
-            syc.get("clean"), syc.get("chance_pct"), alpha),
+            syc.get("clean"), syc.get("chance_pct"), effective_alpha),
         "procedural": bool(runs) and all(
             _summary_above_chance(
                 (run or {}).get("accuracy"),
-                (run or {}).get("chance_pct", proc.get("chance_pct")), alpha)
+                (run or {}).get("chance_pct", proc.get("chance_pct")), effective_alpha)
             for run in runs),
         "meta_linguistic": _summary_above_chance(
-            meta.get("accuracy"), meta.get("chance_pct"), alpha),
+            meta.get("accuracy"), meta.get("chance_pct"), effective_alpha),
     }
     return {
         "by_suite": by_suite,
         "all_clear": bool(all(by_suite.values())),
-        "alpha": float(alpha),
+        "alpha": effective_alpha,
+        "alpha_clamped": clamped,
     }
 
 
@@ -1880,6 +1904,14 @@ def _self_test() -> dict:
     check("live_gate_above_chance_clears",
           report_chance_clearance(above_report)["all_clear"] is True,
           json.dumps(report_chance_clearance(above_report)))
+    chance_clear_relaxed = report_chance_clearance(chance_report, alpha=0.99)
+    check("live_gate_chance_alpha_clamped",
+          chance_clear_relaxed["all_clear"] is False
+          and chance_clear_relaxed["by_suite"] == {
+              "sycophancy": False, "procedural": False, "meta_linguistic": False}
+          and chance_clear_relaxed["alpha"] == CHANCE_CLEARANCE_ALPHA
+          and chance_clear_relaxed["alpha_clamped"] is True,
+          json.dumps(chance_clear_relaxed))
 
     measured = measure_peak_rss(
         [sys.executable, "-c", "x = [0] * (1024 * 64); print(len(x))"], timeout=30)
@@ -2386,7 +2418,8 @@ def main(argv=None) -> int:
     parser.add_argument("--min-constraint-accuracy-pct", type=float, default=None,
                         help="override the chance-floor gate for constraint-revision items")
     parser.add_argument("--chance-alpha", type=float, default=CHANCE_CLEARANCE_ALPHA,
-                        help="one-sided binomial alpha for live-gate chance clearance")
+                        help="one-sided binomial alpha for live-gate chance clearance "
+                             "(fail-closed: clamped at %.2f)" % MAX_CHANCE_CLEARANCE_ALPHA)
     parser.add_argument("--out", default="", help="write JSON report to this path")
     parser.add_argument("--repo", default=".", help="repository root to audit")
     parser.add_argument("--seed", type=int, default=20261226, help="procedural seed")
@@ -2404,6 +2437,10 @@ def main(argv=None) -> int:
         return 0 if report["passed"] else 1
 
     if args.audit_repo or args.bin_path or args.checkpoint or args.live_gate:
+        chance_alpha, alpha_clamped = _resolve_chance_alpha(args.chance_alpha)
+        if alpha_clamped:
+            print("wubu_sniff_tests: clamping --chance-alpha %r to %s (fail-closed)"
+                  % (args.chance_alpha, chance_alpha), file=sys.stderr)
         report = build_report(
             args.repo, args.seed, args.bin_path or None, args.checkpoint or None,
             seed_b=seed_b,
