@@ -72,6 +72,7 @@ REQUIRED_FIXTURES = (
     "artifact_after_launch_rejected",
     "preexisting_artifact_not_flagged",
     "unrelated_file_ignored",
+    "child_cwd_artifact_rejected",
     "trace_ordered",
     "trace_deterministic",
     "trace_ring_bounded",
