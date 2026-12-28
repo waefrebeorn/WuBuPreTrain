@@ -1153,7 +1153,7 @@ the red-team findings:
 
 **Residual still open (not fixed in this train):** a quoted
 `trap 'echo pwned > /tmp/...' EXIT` payload was reproduced running at shell
-exit and writing outside the sandbox.  The fail-closed fix is still running on
-`phase21_l5` and is not merged.  The merge train must not claim that the shell
+exit and writing outside the sandbox.  The fail-closed fix is committed on
+`phase21_l5` (`2cd86f1`) and is not merged.  The merge train must not claim that the shell
 is fully confined; seccomp-BPF filters syscalls but does not make a general
 allow-listed interpreter safe, and the Lane 23 `trap` parser gap remains.

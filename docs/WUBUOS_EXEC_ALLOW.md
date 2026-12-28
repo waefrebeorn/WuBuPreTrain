@@ -361,7 +361,7 @@ determinism across two independent views, and real `spawn()` confinement
 * The merge train wired `--exec-root` / `--exec-allow` / `--exec-interpreter`
   and the shell attach call (above).  **Residual:** a quoted `trap '...' EXIT`
   payload was reproduced running at shell exit and writing outside the
-  sandbox; the fail-closed fix is still running on `phase21_l5` and is **not**
+  sandbox; the fail-closed fix is committed on `phase21_l5` (`2cd86f1`) and is **not**
   in this train.  Do not claim the shell is fully confined.  A seccomp/LSM/
   Landlock boundary is still required against an allow-listed interpreter that
   itself calls `execve`.
