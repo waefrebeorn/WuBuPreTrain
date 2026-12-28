@@ -133,6 +133,7 @@ MANIFEST = {
         "wubu_os_resource_quota.h",
         "wubu_os_restricted_view.h",
         "wubu_os_resume.h",
+        "wubu_os_rmdir.h",
         "wubu_os_schedule_restore.h",
         "wubu_os_schema_contract.h",
         "wubu_os_secret_isolation.h",
