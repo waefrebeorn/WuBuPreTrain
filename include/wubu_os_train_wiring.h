@@ -9,6 +9,8 @@
 #ifndef WUBU_OS_TRAIN_WIRING_H
 #define WUBU_OS_TRAIN_WIRING_H
 
+#include <stdint.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -67,6 +69,10 @@ typedef enum {
  * other mode ignores the extra arguments.  Returns 0 when the demo succeeds. */
 int wubu_os_train_wiring_run(WuBuOSTrainMode mode,
                              const char *root, const char *path);
+
+/* Trusted-clock wiring with an explicit wall/monotonic skew tolerance.
+ * A tolerance <= 0 leaves the paired monotonic sideband disabled. */
+int wubu_os_train_wiring_run_trusted_clock(int64_t max_wall_mono_skew_ns);
 
 const char *wubu_os_train_wiring_mode_name(WuBuOSTrainMode mode);
 
