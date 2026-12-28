@@ -337,6 +337,30 @@ class SniffFallbackCurriculumTests(unittest.TestCase):
             seed = self.sniff._curriculum_train_seed(20261226, offset)
             self.assertNotIn(seed, held_out)
 
+    def test_choice_scoring_normalizes_by_option_length(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = Path(tmp) / "stub_wubu_fast"
+            stub.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "for line in sys.stdin:\n"
+                "    if not line.strip():\n"
+                "        continue\n"
+                "    record = json.loads(line)\n"
+                "    longer = record['continuation'].strip() == 'longer'\n"
+                "    print(json.dumps({\n"
+                "        'sum_logp': -3.0 if longer else -1.5,\n"
+                "        'mean_logp': -0.25 if longer else -0.75,\n"
+                "        'n_bytes': 7 if longer else 4,\n"
+                "        'is_greedy': False,\n"
+                "    }))\n",
+                encoding="utf-8",
+            )
+            stub.chmod(0o755)
+            predictions = self.sniff.evaluate_choice_predictions(
+                str(stub), "fixture.wubu", [("question", ["short", "longer"])])
+        self.assertEqual(predictions, [1])
+
     def test_chance_level_report_does_not_clear(self):
         report = {
             "sycophancy": {"clean": {"correct": 0, "n": 6}, "chance_pct": 29.1667},

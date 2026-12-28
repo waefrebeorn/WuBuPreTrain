@@ -548,7 +548,17 @@ def _mc_prompt(prompt: str, choices: list[str]) -> str:
 
 
 def evaluate_choice_predictions(bin_path, checkpoint, prompt_choices) -> list[int]:
-    """Score each option with wubu_fast --eval-logprobs and return argmax indices."""
+    """Score each option with wubu_fast --eval-logprobs and return argmax indices.
+
+    Choices are ranked on the length-normalized ``mean_logp`` (the same primary
+    key ``scripts/wubu_leaderboard_eval.py`` uses).  ``sum_logp`` accumulates
+    one penalty per byte, so a longer option is penalized purely for being
+    longer; D12 meta-linguistic items routinely offer options of unequal length
+    (e.g. ``Unknown`` vs ``Uriah Hawthorne``).  Ranking on the sum therefore
+    turns the score into a length prior rather than a reasoning signal.  The
+    sum is kept only as a fallback for older ``--eval-logprobs`` outputs that
+    do not emit ``mean_logp``.
+    """
     requests = []
     for prompt, choices in prompt_choices:
         for choice in choices:
@@ -572,10 +582,10 @@ def evaluate_choice_predictions(bin_path, checkpoint, prompt_choices) -> list[in
     for line in lines:
         record = json.loads(line)
         total = -float("inf")
-        if "sum_logp" in record:
-            total = float(record["sum_logp"])
-        elif "mean_logp" in record:
+        if "mean_logp" in record:
             total = float(record["mean_logp"])
+        elif "sum_logp" in record:
+            total = float(record["sum_logp"])
         scores.append(total)
     predictions = []
     offset = 0
