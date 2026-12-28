@@ -10,6 +10,7 @@ Owned files:
 | `include/wubu_nemo_opt.h` | Public API: Riemannian Muon config/state, Automodel sharding, Run manifest, `.wubu` named-tensor optimizer state, training driver |
 | `src/wubu_nemo_opt.c` | Implementation (C11, no manifold constants) |
 | `tests/test_nemo_opt.c` | Gate AM anti-LARP tests |
+| `tests/test_nemo_opt_ns_scale.c` | Strict Newton-Schulz scale-invariance regression (default `ns_eps`) |
 | `docs/NEMO_RIEMANN_OPT.md` | This document |
 
 Wired anchors: `Makefile` (`nemo_opt` suite + `src/wubu_nemo_opt.c` in `wubu` /
@@ -58,6 +59,26 @@ default) because it converges to the exact polar factor. The Muon quintic
 *approximate* polar map (it does not reduce `‖UᵀU − I‖_F` below `1e-3` under
 repeated composition); any caller that needs strict orthogonality should use the
 cubic coefficients or more iterations.
+
+### Newton-Schulz epsilon and scale invariance
+
+`ns_eps` is a **pure divide-by-zero floor**, not a normalizer term. The prelude
+normalizes an input with `‖G‖_F > ns_eps` by its exact Frobenius norm
+(`1/‖G‖_F`), so the polar map is scale-invariant: `NS(s·G) == NS(G)` for any
+`s > 0`. Inputs with `‖G‖_F <= ns_eps` are a documented no-op (returned
+unchanged) rather than a silently non-orthogonal matrix. The default
+`ns_eps = 1e-15` matches the fix for
+[NeMo Emerging-Optimizers #229](https://github.com/NVIDIA-NeMo/Emerging-Optimizers/issues/229)
+(the old `1e-7` default plus a `1/(‖G‖_F + eps)` denominator pushed small-norm
+blocks out of the iteration's tuned singularity band and silently cancelled
+their orthogonalization).
+
+Regression: `./test_nemo_opt_ns_scale` (Makefile suite `nemo_opt_ns_scale`)
+requires `‖UᵀU − I‖_F < 1e-6` and a scale-invariant polar factor
+(`max|NS(s·G) − NS(G)| < 1e-9`) for input norms `1 .. 1e-12`, plus Muon-step
+invariance under positive gradient rescaling. Measured on this host: worst
+residual `9.32e-16` (was `2.83`), worst polar-factor diff `7.77e-16` (was
+`0.659`), Muon step diff `1.14e-15` (was `1.50e-2`).
 
 ## 2. Automodel atomic shell sharding & Run manifest
 
@@ -115,8 +136,8 @@ trajectory. A flipped payload byte fails the checksum (fixture-tested).
 | Metric | Value |
 |---|---|
 | Finite-difference transport/retraction rel err | `1.677318e-11` |
-| Newton-Schulz `‖UᵀU − I‖_F` (12×12, 16 iters, cubic) | `9.928233e-16` |
-| Muon quadratic loss (200 steps) | `0.357418 -> 0.009071` |
+| Newton-Schulz `‖UᵀU − I‖_F` (12×12, 16 iters, cubic) | `1.031443e-15` |
+| Muon quadratic loss (200 steps) | `0.357418 -> 0.007367` |
 | Muon quadratic `max_bn2` | `0.024156` |
 | Real-corpus BPC (Riemannian Muon, 24 steps / 768 tokens) | `8.077721 -> 5.458451` |
 | Real-corpus BPC (compute-matched AdamW baseline) | `8.077721 -> 5.408413` |

@@ -45,7 +45,7 @@ typedef struct {
     double ns_a;                 /* Newton-Schulz quintic coefficients    */
     double ns_b;
     double ns_c;
-    double ns_eps;               /* Newton-Schulz Frobenius epsilon       */
+    double ns_eps;               /* Newton-Schulz Frobenius floor (guard)  */
     int    use_holo;             /* apply WuBuHoloGrad winding split      */
     double holo_winding_keep;    /* winding retention in [0, 1] (1=exact) */
     double weight_decay;         /* decoupled geodesic weight decay       */
