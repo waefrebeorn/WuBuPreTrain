@@ -273,6 +273,14 @@ def generate(seed: int, n_items: int, family_mask: int = 7, value_max: int = 9,
             if exclude_prompts and any(p["prompt"] in exclude_prompts for p in pair):
                 continue
             items.extend(pair)
+    if len(items) < n_items:
+        # The C11 generator returns -1 when the finite prompt space cannot
+        # satisfy the request; mirror that fail-closed behaviour instead of
+        # silently emitting a truncated curriculum.
+        raise ValueError(
+            "curriculum generator exhausted: requested %d items, produced %d "
+            "(value_max=%d family_mask=%d)" % (n_items, len(items),
+                                               value_max, family_mask))
     for idx, item in enumerate(items):
         item["index"] = idx
         item["seed"] = seed

@@ -215,6 +215,8 @@ def cmd_offline_self_test(wubu_bin: str, scale: str, out_path: str) -> int:
     baseline_kb = peak_rss_kb()
     tmpdir = tempfile.mkdtemp(prefix="wubu_dory_self_")
     out_preexisting = os.path.exists(out_path)
+    journal_path = out_path + ".journal"
+    journal_preexisting = os.path.exists(journal_path)
     created_parent = ""
     try:
         created_parent = ensure_parent_dir(out_path)
@@ -260,11 +262,13 @@ def cmd_offline_self_test(wubu_bin: str, scale: str, out_path: str) -> int:
               f"delta_rss_kb={max(0, peak_rss_kb() - baseline_kb)} status=PASS")
         return 0
     finally:
-        if not out_preexisting and os.path.exists(out_path):
-            try:
-                os.remove(out_path)
-            except OSError:
-                pass
+        for p, pre in ((out_path, out_preexisting),
+                       (journal_path, journal_preexisting)):
+            if not pre and os.path.exists(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
         if created_parent:
             try:
                 os.rmdir(created_parent)

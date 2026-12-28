@@ -484,3 +484,61 @@ python3 scripts/wubu_sniff_tests.py --bin ./wubu_fast --live-gate --audit-repo
 python3 scripts/wubu_devils_advocate.py --self-test --audit-repo
 python3 tests/test_redteam_phase34.py
 ```
+
+---
+
+## Phase 20 Lane 7 — Independent Red-Team of Finished Lanes 2 / 3 / 4
+
+Scope: `1e70f50` (GPU build, AetherHub sync gate, Dory ripper), `f708eb4`
+(hyper-RL gain + D10/D11/D12 procedural curriculum), `a4d3616` (long-context
+NIAH / hyperbolic YaRN–NTK / salience retention).  The three commits were
+merged into the red-team branch (clean, no conflicts) so every claim could be
+re-measured against real code; the three source worktrees were never edited.
+
+### Confirmed weaknesses (each fixed, with a strict regression)
+
+| Lane | Finding | Regression |
+| --- | --- | --- |
+| L4 | `tests/test_kv_recall.c` `[Test 2d]` claimed "attention lands in the target span (never the distractor)", but copied only the target page into the attention candidate arrays (`if (pages[i] != target_page[t]) continue;`), so distractors were never candidates. Re-including them shows head 0's argmax is a distractor for target 0 at 10% depth (`pos 972`), while heads 1–3 still recover the target (`pos 140/139/142`). | `[Test 2d]` now forces every distractor page into the attention candidates (`distractors_seen == n_distractors`) and asserts the target is recovered by ≥1 head and is not dominated by distractors. `./test_kv_recall` 149 → 174 checks. |
+| L3 | `scripts/wubu_rl_curriculum.py::generate()` silently returned a truncated list when the finite prompt space could not satisfy `n_items` (e.g. `--value-max 1 --families 1 --n-items 32` → 14 items, exit 0); the C11 generator returns `-1` and writes nothing. | Python mirror now raises `ValueError` ("curriculum generator exhausted") like C; `tests/test_rl_curriculum.py` adds an exhaustion contract for both generators. |
+| L2 | `scripts/wubu_dory_ripper.py --offline-self-test` left the `<out>.journal` sidecar it created (and therefore the created parent directory) behind: with the default `--out` it left `checkpoints/dory_mother_seed.wubu.journal` + `checkpoints/`. | self-test now removes the journal sidecar it created (pre-existing outputs untouched); new `tests/test_wubu_dory_ripper.py` asserts zero leftovers and preservation of a pre-existing output. |
+
+### Claims that were re-measured and held
+
+- **L3 held-out gain**: `./wubu_fast --hyper-rl --hyper-rl-curriculum d11
+  --hyper-rl-tasks 32 --hyper-rl-heldout 64 --hyper-rl-steps 2000 --seed S`
+  reproduced the published table exactly for S = 1/2/3 (held-out
+  `0.1094→0.2344`, `0.1250→0.2656`, `0.0938→0.2344`; mean **+13.54 pp**).
+  Static-table control seed 1 (200 steps) → `0.00 pp`; `--rl-train --rl-steps 8
+  --rl-seed 1` → `steps=8 rollbacks=0`.
+- **L4 Gate AG + retention ablation**: `./wubu_fast --kv-recall-bench` →
+  `evicted_paged_recall=1.0`, `kv_bytes_ratio=0.30078125`,
+  `paged_kv_bytes_per_token=38.5`, `salient_pages_retained=1`,
+  `tokens_read=5376`.  With `--kv-recall-salient-tokens 32` plus the documented
+  positional flags → `retained_kv_bytes_per_token=9.625` at recall `1.000`.
+- **L4 `--eval-logprobs` override fix**: on a fresh tiny checkpoint the same
+  prompt's `sum_logp` changes when `--rope-yarn-scale 32 --rope-yarn-orig-ctx 8
+  --ctx-len 512 --max-ctx 512` (and again with `--rope-base/--rope-scale`) are
+  supplied, so the overrides are applied.
+- **L2 offline gates**: `make wubu_gpu` (CPU fallback) runs the parity harness
+  (`worst_max_abs=0.0`); `python3 scripts/wubu_aether_sync_gate.py --self-test`
+  → `passed: true`; `python3 scripts/wubu_dory_ripper.py --offline-self-test`
+  → `status=PASS`; `./scripts/check_all_headers.sh` → 56 headers pass;
+  `make -j4 all fast` clean under `-Werror`.
+
+### What was not rerun
+
+- **No live GPU run** — this host has no `nvcc`/`hipcc` and no authenticated
+  AetherHub pool.  The lane's own "no live GPU run" disclosure is accurate.
+- **No trained-checkpoint NIAH rerun** — no trained long-context checkpoint is
+  present in this worktree, so the lane's `2/4 = 50%` (`p = 0.2617`) and
+  10/50/90 `2/6` (`p = 0.466`) figures were not re-measured.
+- No network Dory HTTP-Range probe, and no run of the full
+  `scripts/wubu_regression_eval.sh` (prohibited for this lane).
+
+### Verdicts left unchanged
+
+- **D10 / D11 / D12**: `CONFIRMED_WEAKNESS`.  A fresh model's `+13.54 pp` D11
+  held-out gain does not clear the board, and no real trained checkpoint has
+  cleared all three at `p < 0.05`.
+- **Long-context NIAH**: `CONFIRMED_WEAKNESS`.
