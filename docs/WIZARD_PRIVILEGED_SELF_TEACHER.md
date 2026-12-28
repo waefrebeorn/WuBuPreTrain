@@ -478,6 +478,132 @@ imply the privileged teacher is better than the student. A spot check of
 `-0.006179653457` (both below `k = 3`); no seed sweep was run for those
 settings and they were not adopted.
 
+## Privileged teacher adaptation (Phase 21 Lane 16)
+
+The Lane 3 consensus gate fixes the *selection* of teacher targets but not the
+teacher itself: the privileged teacher is a fresh copy of the student that was
+only ever trained with plain CE on unprivileged text, so the
+`[marker][feedback][prompt]` view is out of distribution.  Lane 16 teaches the
+privileged copy how to use its privileged view before the consensus/quality
+gates see it.
+
+Primary sources:
+
+- **π-Distill — Privileged Information Distillation for Language Models**
+  (arXiv:2602.04942, <https://arxiv.org/abs/2602.04942>): a non-frontier model
+  cannot reliably use privileged information and must explicitly learn to do
+  so, while controlling the teacher–student distribution gap.
+- **PAST — Privileged Adaptation from Complete Student Trajectories for
+  On-Policy Self-Distillation** (arXiv:2608.08726,
+  <https://arxiv.org/abs/2608.08726>): adapt the privileged teacher while
+  regularizing it toward the frozen student, then freeze the adapted teacher
+  and distill onto the student's own prefixes.
+- **GATES — Self-Distillation under Privileged Context with Consensus Gating**
+  (arXiv:2602.20574, <https://arxiv.org/abs/2602.20574>): the existing
+  consensus gate; it is kept unchanged.
+
+Mechanism in this repo:
+
+- Config/CLI: `teacher_adapt_steps` (`--teacher-adapt-steps`, default `0` =
+  feature off), `teacher_adapt_lr` (`--teacher-adapt-lr`, default `3e-4`) and
+  `teacher_adapt_kl_weight` (`--teacher-adapt-kl-weight`, default `1.0`).  All
+  three are `key=value` config keys too.
+- `wubu_wizard_teacher_adapt()` is called once per self-teacher step, after the
+  frozen teacher copy is taken (`teacher.params = student.params`) and before
+  any student/teacher target rows are built.  It runs `teacher_adapt_steps`
+  AdamW updates (`wizd_adam_step`, including the interior-ball guard) on the
+  **teacher only**; the frozen student snapshot is passed as `const` and is
+  never written.
+- Each update draws a deterministic adaptation batch from the training corpus
+  with its own RNG stream (`splitmix64(seed ^ constant)`), builds the
+  privileged view `[marker][feedback][prompt]` and appends the oracle
+  continuation, then minimizes
+
+  ```
+  CE(teacher, oracle continuation)
+      + teacher_adapt_kl_weight * KL(frozen_student || teacher)
+  ```
+
+  The proximity term is the PAST/π-Distill anchor toward the frozen student.
+  The student-distillation confinement term (`lambda_conf`) is not part of
+  this teacher objective and is zeroed for the adaptation gradient; the
+  interior-ball (`bn2_max`) guard still applies to every optimizer step.
+- Fail-closed acceptance: the teacher parameters are snapshotted before the
+  updates.  After the `teacher_adapt_steps` updates the privileged oracle NLL
+  is re-measured on the same adaptation batch.  The adaptation is kept only
+  when the NLL strictly improved, every value is finite, and the interior-ball
+  bound holds; otherwise the snapshot is restored bit-for-bit.  The report
+  records `teacher_adapt_calls` / `_calls_accepted`,
+  `teacher_adapt_updates_attempted` / `_accepted` / `_rejected` and
+  `teacher_adapt_nll_before` / `_after`.
+- Determinism and isolation: the adaptation RNG stream is independent of the
+  student rollout stream and the consensus tutor stream, so the student's
+  rollouts, the consensus decisions and the view digests are bit-for-bit
+  unchanged for a given seed (`test_teacher_adapt_full_run` checks this).
+  `teacher_adapt_steps = 0` skips the code path entirely and reproduces
+  `cf5421a` exactly on all five seeds (and with `--consensus-samples 0`).
+
+CLI example (adaptation on):
+
+```sh
+./wubu_wizard_train --self-teacher \
+    --steps 40 --batch 8 \
+    --warmup-steps 60 --warmup-lr 0.003 --lr-warmup-steps 4 \
+    --lr 0.00002 --lr-min 0.00002 --temperature 2.0 \
+    --max-trajectory-tokens 4 --min-outcome-tokens 2 --feedback-tokens 3 \
+    --outcome-weight-base 1.0 --outcome-weight-scale 0.5 \
+    --outcome-weight-min 0.0 --outcome-weight-max 2.0 \
+    --teacher-gate-margin 0.0 \
+    --consensus-samples 3 --consensus-threshold 0.5 \
+    --teacher-adapt-steps 2 --teacher-adapt-lr 0.0003 \
+    --teacher-adapt-kl-weight 1.0 \
+    --eval-tokens 20000 --seed 42 --report self_teacher_report.json
+```
+
+### Measured five-seed sweep (tiny preset, 40 steps, `teacher_gate_margin = 0.0`)
+
+Before = Lane 3 consensus arm (`--teacher-adapt-steps 0`, reproduced exactly).
+After = consensus arm + privileged teacher adaptation with
+`--teacher-adapt-steps 2 --teacher-adapt-lr 0.0003 --teacher-adapt-kl-weight
+1.0`.  Identical geometry, warmup, steps, held-out window and seeds; every
+adaptation call was accepted on all five seeds (40/40 calls, 80/80 updates).
+
+| seed | arm | baseline_bpc | control_bpc | student_bpc | bpc_gain | drift_gain | distill_gain | consensus q | kept / positions | student / teacher oracle NLL |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 42 | before | `1.133487876` | `1.13112895` | `1.130455344` | `+0.003032532262` | `+0.002358925555` | `+0.0006736067073` | `24 / 78` | `36 / 271` | `1.699506338` / `1.729114698` |
+| 42 | adapted | `1.133487876` | `1.13112895` | `1.132127339` | `+0.001360536827` | `+0.002358925555` | `-0.0009983887284` | `25 / 78` | `50 / 270` | `1.469560922` / `1.476221576` |
+| 43 | before | `1.051631547` | `1.049793868` | `1.050229957` | `+0.001401590046` | `+0.001837679219` | `-0.0004360891727` | `20 / 84` | `30 / 291` | `1.587868673` / `1.594728278` |
+| 43 | adapted | `1.051631547` | `1.049793868` | `1.04543432` | `+0.00619722746` | `+0.001837679219` | `+0.004359548241` | `16 / 85` | `23 / 294` | `1.578725086` / `1.573484384` |
+| 44 | before | `0.9416795609` | `0.9604680671` | `0.9422329372` | `-0.0005533763655` | `-0.01878850623` | `+0.01823512987` | `27 / 70` | `41 / 249` | `1.406300143` / `1.397445126` |
+| 44 | adapted | `0.9416795609` | `0.9604680671` | `0.9417505074` | `-7.094650589e-05` | `-0.01878850623` | `+0.01871755973` | `28 / 72` | `68 / 256` | `1.450504396` / `1.457643828` |
+| 7 | before | `0.9452495576` | `0.9446979478` | `0.9505787495` | `-0.005329191841` | `+0.0005516098532` | `-0.005880801694` | `11 / 52` | `12 / 177` | `1.468796493` / `1.489390099` |
+| 7 | adapted | `0.9452495576` | `0.9446979478` | `0.9470028331` | `-0.001753275515` | `+0.0005516098532` | `-0.002304885368` | `8 / 51` | `11 / 173` | `1.575839878` / `1.593676125` |
+| 99 | before | `1.062549122` | `1.084668604` | `1.06470323` | `-0.002154107729` | `-0.02211948197` | `+0.01996537424` | `22 / 73` | `37 / 250` | `1.442233911` / `1.438734128` |
+| 99 | adapted | `1.062549122` | `1.084668604` | `1.0630878` | `-0.0005386774801` | `-0.02211948197` | `+0.02158080449` | `28 / 73` | `55 / 253` | `1.424147359` / `1.42656163` |
+
+Adaptation acceptance (`teacher_adapt_nll_before → _after`, all 40/40 calls and
+80/80 updates accepted): seed 42 `0.6764392179 → 0.5846243109`, 43
+`0.7768909936 → 0.678291385`, 44 `0.6368040212 → 0.5545522941`, 7
+`0.6835212827 → 0.595328381`, 99 `0.7267910662 → 0.6165536196`.  The adapted
+teacher's privileged oracle NLL improved in every call, and `bpc_gain ==
+drift_gain + distill_gain` for every row.
+
+**CONFIRMED_WEAKNESS (Phase 21 Lane 16):** privileged teacher adaptation is
+**not** a default win.  With the opt-in configuration above, relative to the
+Lane 3 consensus arm, adaptation helps four of five seeds (43 `+0.001402 →
++0.006197`, 44 `-0.000553 → -0.000071`, 7 `-0.005329 → -0.001753`, 99
+`-0.002154 → -0.000539`) but *degrades* seed 42 (`+0.003033 → +0.001361`,
+distillation gain `-0.000998`).  Seeds 44, 7 and 99 still lose to their
+matched baselines and exit 1 at `min_bpc_gain = 0`; only seeds 42 and 43 beat
+their baselines.  A single-update variant (`--teacher-adapt-steps 1`) was also
+mixed (seed 42 `+0.002733`, 43 `+0.000144`, 44 `+0.001429`, 7 `-0.004286`,
+99 `-0.003221`) and no setting was found that wins on all five seeds.  The
+feature therefore stays **opt-in** (`teacher_adapt_steps = 0` by default) and
+no default win is claimed.  The adaptation acceptance criterion (privileged
+oracle NLL on the adaptation batch) is only a proxy for held-out BPC: a
+strictly better oracle-NLL teacher can still produce a worse distillation
+target for the student, which is the measured failure mode above.
+
 ## Known weaknesses (unchanged)
 
 - D10/D11/D12 and long-context NIAH `2/4 = 50%`, one-sided `p = 0.2617` remain

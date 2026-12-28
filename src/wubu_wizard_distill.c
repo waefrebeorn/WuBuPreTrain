@@ -19,6 +19,8 @@
 #include <string.h>
 
 static const double WIZD_LN2 = 0.69314718055994530942;
+/* Target-logit offset whose softmax is a Dirac at the oracle byte. */
+static const float WIZD_ADAPT_DIRAC_LOGIT = 1000.0f;
 
 /* ------------------------------------------------------------------------- *
  * Small numeric / RNG helpers
@@ -2034,6 +2036,9 @@ void wubu_wizard_self_teacher_default_cfg(WuBuWizardSelfTeacherConfig *cfg)
     cfg->consensus_samples = 3u;
     cfg->consensus_threshold = 0.5;
     cfg->drift_control = true;
+    cfg->teacher_adapt_steps = 0u;
+    cfg->teacher_adapt_lr = 3.0e-4;
+    cfg->teacher_adapt_kl_weight = 1.0;
 
     cfg->curvature = 0.5;
     cfg->max_norm_ratio = 0.40;
@@ -2229,6 +2234,271 @@ bool wubu_wizard_self_teacher_consensus_gate(
     return modal >= required;
 }
 
+static double wizd_self_teacher_curvature(
+    const WuBuModel *m, const WuBuWizardSelfTeacherConfig *cfg)
+{
+    if (cfg && isfinite(cfg->curvature) && cfg->curvature > 0.0) {
+        return cfg->curvature;
+    }
+    if (m) {
+        double c = wubu_layer_curvature(m, 0u);
+        if (isfinite(c) && c > 0.0) return c;
+    }
+    return 1.0;
+}
+
+/* Mean natural-log NLL of the oracle continuation bytes under the teacher,
+ * scored at the answer rows of the privileged adaptation sequences. */
+static int wizd_adapt_eval_nll(WuBuModel *teacher,
+                               const uint8_t *seqs, size_t seq_stride,
+                               size_t seq_len, size_t prefix_len,
+                               size_t oracle_len, size_t n_samples,
+                               float *logits, double *out_nll)
+{
+    if (!teacher || !seqs || !logits || !out_nll) return -1;
+    if (seq_len == 0u || n_samples == 0u) return -1;
+    if (prefix_len == 0u || prefix_len > seq_len) return -1;
+    if (oracle_len == 0u || prefix_len + oracle_len > seq_len) return -1;
+    const uint32_t V = teacher->cfg.vocab_size;
+    if (V == 0u) return -1;
+    double sum = 0.0;
+    size_t count = 0u;
+    for (size_t i = 0u; i < n_samples; i++) {
+        const uint8_t *seq = seqs + i * seq_stride;
+        const uint8_t *oracle = seq + prefix_len;
+        if (wubu_seq_logits_all(teacher, seq, seq_len, wizd_loops(teacher),
+                                logits) != 0) {
+            return -1;
+        }
+        for (size_t o = 0u; o < oracle_len; o++) {
+            size_t row_index = prefix_len - 1u + o;
+            const float *row = logits + row_index * (size_t)V;
+            double nll = wizd_row_nll_nats(row, V, oracle[o]);
+            if (!isfinite(nll)) return -1;
+            sum += nll;
+            count++;
+        }
+    }
+    if (count == 0u) return -1;
+    double mean = sum / (double)count;
+    if (!isfinite(mean)) return -1;
+    *out_nll = mean;
+    return 0;
+}
+
+int wubu_wizard_teacher_adapt(const WuBuWizardSelfTeacherConfig *cfg,
+                              WuBuModel *teacher,
+                              const WuBuModel *frozen_student,
+                              const uint8_t *corpus, size_t corpus_len,
+                              size_t prompt_len, size_t oracle_len,
+                              size_t n_samples,
+                              uint64_t *rng_state,
+                              WuBuWizardTeacherAdaptReport *report)
+{
+    if (!report) return -1;
+    memset(report, 0, sizeof(*report));
+    if (!cfg) return -1;
+    if (cfg->teacher_adapt_steps == 0u) return 0;
+    if (!teacher || !frozen_student || !corpus || !rng_state) return -1;
+    if (n_samples == 0u) return -1;
+    if (!isfinite(cfg->teacher_adapt_lr) || !(cfg->teacher_adapt_lr > 0.0)) {
+        return -1;
+    }
+    if (!isfinite(cfg->teacher_adapt_kl_weight) ||
+        cfg->teacher_adapt_kl_weight < 0.0) {
+        return -1;
+    }
+    if (teacher->n_params == 0u || !teacher->params) return -1;
+    if (frozen_student->n_params != teacher->n_params ||
+        !frozen_student->params) {
+        return -1;
+    }
+    if (teacher->cfg.vocab_size == 0u || teacher->cfg.ctx_len == 0u) return -1;
+
+    const size_t feedback_len = (size_t)cfg->feedback_tokens;
+    if (feedback_len == 0u || oracle_len < feedback_len) return -1;
+    const size_t prefix_len = 1u + feedback_len + prompt_len;
+    const size_t seq_len = prefix_len + oracle_len;
+    if (seq_len > (size_t)teacher->cfg.ctx_len) return -1;
+    if (corpus_len <= prompt_len + oracle_len) return -1;
+
+    const size_t n = teacher->n_params;
+    const size_t V = (size_t)teacher->cfg.vocab_size;
+    /* One trailing byte: the CE path reads tokens[seq_len] even when the CE
+     * gradient is scaled to zero. */
+    const size_t seq_stride = seq_len + 1u;
+    const size_t n_seq_elems = n_samples * seq_stride;
+    const size_t n_logit_elems = seq_len * V;
+    const size_t n_frozen_elems = n_samples * n_logit_elems;
+
+    uint8_t *seqs = (uint8_t *)malloc(n_seq_elems);
+    float *logits = (float *)malloc(n_logit_elems * sizeof(float));
+    float *frozen_all = (float *)malloc(n_frozen_elems * sizeof(float));
+    float *target = (float *)malloc(n_logit_elems * sizeof(float));
+    double *g_ce = (double *)calloc(n, sizeof(double));
+    double *g_prox = (double *)calloc(n, sizeof(double));
+    double *g_sum = (double *)calloc(n, sizeof(double));
+    double *am = (double *)calloc(n, sizeof(double));
+    double *av = (double *)calloc(n, sizeof(double));
+    float *snap = (float *)malloc(n * sizeof(float));
+    float *scratch = NULL;
+    size_t scratch_cap = 0u;
+    bool allocated = seqs && logits && frozen_all && target && g_ce && g_prox &&
+                     g_sum && am && av && snap;
+    if (!allocated) {
+        free(seqs); free(logits); free(frozen_all); free(target);
+        free(g_ce); free(g_prox); free(g_sum); free(am); free(av); free(snap);
+        return -1;
+    }
+
+    uint64_t rng = *rng_state;
+    size_t max_off = corpus_len - prompt_len - oracle_len - 1u;
+    for (size_t i = 0u; i < n_samples; i++) {
+        size_t off = (size_t)(wizd_next_u64(&rng) % (uint64_t)(max_off + 1u));
+        const uint8_t *prompt = corpus + off;
+        const uint8_t *oracle = prompt + prompt_len;
+        uint8_t *seq = seqs + i * seq_stride;
+        seq[0] = cfg->privileged_marker;
+        memcpy(seq + 1u, oracle, feedback_len);
+        memcpy(seq + 1u + feedback_len, prompt, prompt_len);
+        memcpy(seq + prefix_len, oracle, oracle_len);
+        seq[seq_len] = 0u;
+    }
+    *rng_state = rng;
+
+    int rc = 0;
+    for (size_t i = 0u; i < n_samples && rc == 0; i++) {
+        if (wubu_seq_logits_all(frozen_student, seqs + i * seq_stride, seq_len,
+                                wizd_loops(frozen_student),
+                                frozen_all + i * n_logit_elems) != 0) {
+            rc = -1;
+        }
+    }
+    double nll_before = NAN;
+    if (rc == 0 &&
+        wizd_adapt_eval_nll(teacher, seqs, seq_stride, seq_len, prefix_len,
+                            oracle_len, n_samples, logits, &nll_before) != 0) {
+        rc = -1;
+    }
+    if (rc != 0) {
+        free(seqs); free(logits); free(frozen_all); free(target);
+        free(g_ce); free(g_prox); free(g_sum); free(am); free(av); free(snap);
+        free(scratch);
+        return -1;
+    }
+    report->nll_before = nll_before;
+    report->nll_after = nll_before;
+
+    memcpy(snap, teacher->params, n * sizeof(float));
+    const double c = wizd_self_teacher_curvature(teacher, cfg);
+    uint64_t adam_t = 0u;
+    bool numeric_error = false;
+    size_t applied = 0u;
+
+    for (size_t u = 0u; u < (size_t)cfg->teacher_adapt_steps; u++) {
+        report->attempted_updates++;
+        memset(g_ce, 0, n * sizeof(double));
+        memset(g_prox, 0, n * sizeof(double));
+        double step_bn2 = 0.0;
+        for (size_t i = 0u; i < n_samples && !numeric_error; i++) {
+            const uint8_t *seq = seqs + i * seq_stride;
+            const uint8_t *oracle = seq + prefix_len;
+            if (wubu_seq_logits_all(teacher, seq, seq_len, wizd_loops(teacher),
+                                    logits) != 0) {
+                numeric_error = true;
+                break;
+            }
+            for (size_t r = 0u; r < seq_len; r++) {
+                float *row = target + r * V;
+                const float *lrow = logits + r * V;
+                if (r + 1u >= prefix_len && r + 1u < seq_len) {
+                    size_t o = r + 1u - prefix_len;
+                    memset(row, 0, V * sizeof(float));
+                    row[oracle[o]] = WIZD_ADAPT_DIRAC_LOGIT;
+                } else {
+                    memcpy(row, lrow, V * sizeof(float));
+                }
+            }
+            double bn2 = 0.0;
+            double kl = 0.0;
+            /* The confinement regularizer is part of the student distillation
+             * gradient, but it is not part of the teacher's oracle objective;
+             * keeping it here would pull the teacher off the oracle optimum.
+             * The interior-ball guard in wizd_adam_step still applies. */
+            WuBuModel gview = *teacher;
+            gview.cfg.lambda_conf = 0.0f;
+            double lce = wubu_seq_distill_target_grad(
+                &gview, seq, seq_len, wizd_loops(teacher), target, 1.0,
+                g_ce, &bn2, &scratch, &scratch_cap, &kl);
+            if (!isfinite(lce) || !isfinite(bn2) || !isfinite(kl)) {
+                numeric_error = true;
+                break;
+            }
+            if (bn2 > step_bn2) step_bn2 = bn2;
+            double lprox = wubu_seq_distill_target_grad(
+                &gview, seq, seq_len, wizd_loops(teacher),
+                frozen_all + i * n_logit_elems, 1.0, g_prox, &bn2,
+                &scratch, &scratch_cap, &kl);
+            if (!isfinite(lprox) || !isfinite(bn2) || !isfinite(kl)) {
+                numeric_error = true;
+                break;
+            }
+            if (bn2 > step_bn2) step_bn2 = bn2;
+        }
+        if (numeric_error) break;
+        const double inv = 1.0 / (double)n_samples;
+        for (size_t j = 0u; j < n; j++) {
+            g_sum[j] = (g_ce[j] + cfg->teacher_adapt_kl_weight * g_prox[j]) * inv;
+        }
+        double bn2_after = 0.0;
+        int arc = wizd_adam_step(teacher, g_sum, am, av, &adam_t,
+                                 cfg->teacher_adapt_lr,
+                                 cfg->adam_beta1, cfg->adam_beta2,
+                                 cfg->adam_eps, cfg->weight_decay,
+                                 cfg->grad_clip, c, cfg->bn2_max, &bn2_after);
+        if (arc != 0) {
+            /* -1 = non-finite error, 1 = interior-ball guard reverted. */
+            numeric_error = true;
+            break;
+        }
+        if (bn2_after > step_bn2) step_bn2 = bn2_after;
+        applied++;
+    }
+
+    bool accepted = false;
+    double nll_after = nll_before;
+    if (!numeric_error && applied == (size_t)cfg->teacher_adapt_steps) {
+        if (wizd_adapt_eval_nll(teacher, seqs, seq_stride, seq_len, prefix_len,
+                                oracle_len, n_samples, logits, &nll_after) == 0 &&
+            isfinite(nll_after) && nll_after < nll_before) {
+            bool params_finite = true;
+            for (size_t j = 0u; j < n; j++) {
+                if (!isfinite((double)teacher->params[j])) {
+                    params_finite = false;
+                    break;
+                }
+            }
+            double emb_bn2 = wizd_embedding_max_bn2(teacher, c);
+            if (params_finite && emb_bn2 >= 0.0 && emb_bn2 < cfg->bn2_max) {
+                accepted = true;
+            }
+        }
+    }
+    if (!accepted) {
+        memcpy(teacher->params, snap, n * sizeof(float));
+        nll_after = nll_before;
+    }
+    report->nll_after = nll_after;
+    report->accepted = accepted;
+    report->accepted_updates = accepted ? report->attempted_updates : 0u;
+    report->rejected_updates = report->attempted_updates - report->accepted_updates;
+
+    free(seqs); free(logits); free(frozen_all); free(target);
+    free(g_ce); free(g_prox); free(g_sum); free(am); free(av); free(snap);
+    free(scratch);
+    return 0;
+}
+
 static void wizd_mirror_self_teacher_cfg(const WuBuWizardSelfTeacherConfig *src,
                                          WuBuWizardDistillConfig *dst)
 {
@@ -2274,6 +2544,19 @@ int wubu_wizard_self_teacher_run(const WuBuWizardSelfTeacherConfig *cfg,
          !(cfg->consensus_threshold > 0.0) ||
          !(cfg->consensus_threshold <= 1.0))) {
         return -1;
+    }
+    if (cfg->teacher_adapt_steps > 0u) {
+        if (!isfinite(cfg->teacher_adapt_lr) ||
+            !(cfg->teacher_adapt_lr > 0.0)) {
+            return -1;
+        }
+        if (!isfinite(cfg->teacher_adapt_kl_weight) ||
+            cfg->teacher_adapt_kl_weight < 0.0) {
+            return -1;
+        }
+        if ((size_t)cfg->feedback_tokens > (size_t)cfg->max_trajectory_tokens) {
+            return -1;
+        }
     }
 
     WuBuWizardDistillConfig dcfg;
@@ -2397,10 +2680,15 @@ int wubu_wizard_self_teacher_run(const WuBuWizardSelfTeacherConfig *cfg,
     uint64_t rng = cfg->seed ^ UINT64_C(0x5D1F7C3A9B204E61);
     uint64_t consensus_rng = wubu_splitmix64(
         cfg->seed ^ UINT64_C(0x9C6E3B7A1D5F2048));
+    uint64_t adapt_rng = wubu_splitmix64(
+        cfg->seed ^ UINT64_C(0x3E7A1C5B9D204F86));
     uint64_t adam_t = 0u;
     size_t steps_completed = 0u;
     double kl_sum = 0.0;
     size_t kl_count = 0u;
+    double adapt_nll_before_sum = 0.0;
+    double adapt_nll_after_sum = 0.0;
+    size_t adapt_nll_calls = 0u;
     double score_sum = 0.0;
     double adv_sum = 0.0;
     double w_sum = 0.0;
@@ -2417,6 +2705,26 @@ int wubu_wizard_self_teacher_run(const WuBuWizardSelfTeacherConfig *cfg,
         steps_completed++;
         memset(grad, 0, n * sizeof(double));
         memcpy(teacher.params, student.params, n * sizeof(float));
+
+        /* Privileged teacher adaptation runs on the frozen teacher copy only,
+         * using its own deterministic RNG stream, before any target rows are
+         * constructed.  The student snapshot is read-only here. */
+        if (cfg->teacher_adapt_steps > 0u) {
+            WuBuWizardTeacherAdaptReport ar;
+            int arc = wubu_wizard_teacher_adapt(
+                cfg, &teacher, &student, train, train_len, prompt_len,
+                max_traj, cfg->batch_size, &adapt_rng, &ar);
+            if (arc != 0) { rc = -1; break; }
+            report->teacher_adapt_ran = true;
+            report->teacher_adapt_calls++;
+            if (ar.accepted) report->teacher_adapt_calls_accepted++;
+            report->teacher_adapt_updates_attempted += ar.attempted_updates;
+            report->teacher_adapt_updates_accepted += ar.accepted_updates;
+            report->teacher_adapt_updates_rejected += ar.rejected_updates;
+            adapt_nll_before_sum += ar.nll_before;
+            adapt_nll_after_sum += ar.nll_after;
+            adapt_nll_calls++;
+        }
 
         size_t accepted = 0u;
         for (uint32_t b = 0u; b < cfg->batch_size; b++) {
@@ -2709,6 +3017,10 @@ int wubu_wizard_self_teacher_run(const WuBuWizardSelfTeacherConfig *cfg,
     report->oracle_nll_positions = oracle_nll_count;
     report->teacher_gate_positions_kept = gate_kept;
     report->teacher_gate_positions_skipped = gate_skipped;
+    report->teacher_adapt_nll_before = adapt_nll_calls
+        ? adapt_nll_before_sum / (double)adapt_nll_calls : 0.0;
+    report->teacher_adapt_nll_after = adapt_nll_calls
+        ? adapt_nll_after_sum / (double)adapt_nll_calls : 0.0;
     report->max_bn2 = worst_bn2;
     report->feedback_isolated = (views_checked && report->feedback_leak_count == 0u);
 
@@ -2783,6 +3095,13 @@ int wubu_wizard_self_teacher_run(const WuBuWizardSelfTeacherConfig *cfg,
                   report->teacher_gate_positions_skipped ==
                   report->oracle_nll_positions &&
               report->teacher_gate_positions_kept > 0u &&
+              report->teacher_adapt_updates_attempted ==
+                  report->teacher_adapt_updates_accepted +
+                  report->teacher_adapt_updates_rejected &&
+              (cfg->teacher_adapt_steps == 0u ||
+               (report->teacher_adapt_ran &&
+                isfinite(report->teacher_adapt_nll_before) &&
+                isfinite(report->teacher_adapt_nll_after))) &&
               report->max_bn2 <= cfg->bn2_max &&
               report->bpc_gain >= cfg->min_bpc_gain;
     report->status = ok ? 0 : -1;
@@ -2960,6 +3279,10 @@ int wubu_wizard_self_teacher_write_report(
     fprintf(f, "    \"teacher_gate_margin\": %.10g,\n", cfg->teacher_gate_margin);
     fprintf(f, "    \"consensus_samples\": %u,\n", cfg->consensus_samples);
     fprintf(f, "    \"consensus_threshold\": %.10g,\n", cfg->consensus_threshold);
+    fprintf(f, "    \"teacher_adapt_steps\": %u,\n", cfg->teacher_adapt_steps);
+    fprintf(f, "    \"teacher_adapt_lr\": %.10g,\n", cfg->teacher_adapt_lr);
+    fprintf(f, "    \"teacher_adapt_kl_weight\": %.10g,\n",
+            cfg->teacher_adapt_kl_weight);
     fprintf(f, "    \"drift_control\": %s,\n", wizd_bool(cfg->drift_control));
     fprintf(f, "    \"min_bpc_gain\": %.10g,\n", cfg->min_bpc_gain);
     fprintf(f, "    \"bn2_max\": %.10g,\n", cfg->bn2_max);
@@ -3002,6 +3325,24 @@ int wubu_wizard_self_teacher_write_report(
             report->consensus_positions_passed);
     fprintf(f, "    \"consensus_positions_rejected\": %zu,\n",
             report->consensus_positions_rejected);
+    fprintf(f, "    \"teacher_adapt_ran\": %s,\n",
+            wizd_bool(report->teacher_adapt_ran));
+    fprintf(f, "    \"teacher_adapt_calls\": %zu,\n",
+            report->teacher_adapt_calls);
+    fprintf(f, "    \"teacher_adapt_calls_accepted\": %zu,\n",
+            report->teacher_adapt_calls_accepted);
+    fprintf(f, "    \"teacher_adapt_updates_attempted\": %zu,\n",
+            report->teacher_adapt_updates_attempted);
+    fprintf(f, "    \"teacher_adapt_updates_accepted\": %zu,\n",
+            report->teacher_adapt_updates_accepted);
+    fprintf(f, "    \"teacher_adapt_updates_rejected\": %zu,\n",
+            report->teacher_adapt_updates_rejected);
+    wizd_json_num(f, "teacher_adapt_nll_before",
+                  report->teacher_adapt_nll_before);
+    fprintf(f, ",\n");
+    wizd_json_num(f, "teacher_adapt_nll_after",
+                  report->teacher_adapt_nll_after);
+    fprintf(f, ",\n");
     fprintf(f, "    \"steps_run\": %zu,\n", report->steps_run);
     fprintf(f, "    \"trajectories_total\": %zu,\n", report->trajectories_total);
     fprintf(f, "    \"trajectories_accepted\": %zu,\n", report->trajectories_accepted);
