@@ -19,6 +19,8 @@ test_wubu_os_audit_log
 test_wubu_os_audit_log_san
 test_wubu_os_approval_bind
 test_wubu_os_approval_bind_san
+test_wubu_os_path_revalidate
+test_wubu_os_path_revalidate_san
 test_kvfs_pager
 test_kvfs_pager_san
 test_plato_absorb
