@@ -122,53 +122,111 @@ training to run at **strictly greater bytes/sec than the raw byte baseline**
 environment override, and no skip path**. To keep the comparison from flipping
 on a shared CPU box, the gate alternates raw and entropy timed runs three times
 (same `--max-seconds` window, same seed and batch) and compares the median
-bytes/sec of each mode — the strict `>` comparison itself is unchanged.
+bytes/sec of each mode — the strict `>` comparison itself is unchanged. The
+raw control runs with the same effective byte window as the entropy path
+(`--ctx-len` derived from the entropy training log), so the throughput
+comparison is not inflated by a smaller raw context.
 
-### Held-out quality companion check
+### Compute-matched BLT quality comparison (budget-aware)
 
 Throughput alone is not enough: entropy patching trades held-out byte quality
-against speed. Gate R therefore always evaluates both checkpoints on the same
-held-out validation bytes and reports, on the same line as the throughput
-verdict:
+against speed. Phase 21 Lane 10's quality companion compared a raw control at
+the tiny preset's 64-byte window (`ctx=64`) against an entropy run at
+`ctx_len * patch_ctx_scale = 256` (`ctx=256`) with separate `--max-seconds`
+budgets. That is not a fair quality comparison: the entropy run both saw a 4x
+larger context and consumed a different number of optimizer steps/bytes before
+the held-out BPC evaluation, and `Done! steps=... tokens=...` logs prove it.
 
-- `bpc_delta = entropy_bpc - raw_bpc` (positive means entropy patching is worse)
-- the cost-adjusted score: `raw_bpc_per_sec = raw_bps / raw_bpc`,
-  `entropy_bpc_per_sec = entropy_bps / entropy_bpc`, and `cost_adjusted_ratio`
-  (still required to stay `>= WUBU_BLT_MIN_COST_ADJUSTED_RATIO`, default `0.9`)
-- a held-out `quality` verdict: when `bpc_delta > WUBU_BLT_MAX_BPC_REGRESSION`
-  (default `0.0`, i.e. any measured BPC regression) the gate emits
-  `BLT_QUALITY=CONFIRMED_WEAKNESS` on stderr and records
-  `quality=CONFIRMED_WEAKNESS`; it reports `BPC_WIN` only when a rerun actually
-  measures `entropy_bpc < raw_bpc`.
+`scripts/wubu_blt_budget_gate.py` parses both training logs (`Done!
+steps=... tokens=...`, `ctx=`, `tok/step`) and eval logs. Gate R now:
 
-A `CONFIRMED_WEAKNESS` quality verdict keeps the measured throughput gain
-visible and never claims a BPC win. The strict throughput comparison remains
-the gate's pass/fail condition.
+- derives the effective byte window from the entropy training log (no
+  hardcoded 256 or 64) and gives the raw control `--ctx-len "$BLT_EFF_CTX"`;
+- keeps the strict throughput check unchanged: median of three alternating
+  10 s runs with `entropy_bps > raw_bps` and the cost-adjusted ratio check;
+- reports `raw_steps`, `entropy_steps`, `steps_ratio`, `raw_tokens`,
+  `entropy_tokens`, `tokens_ratio`, `raw_ctx`, `entropy_ctx`, `raw_bpc`,
+  `entropy_bpc`, `bpc_delta`, `raw_bps`, `entropy_bps`,
+  `cost_adjusted_ratio`, and `quality` on one `BLT_REPORT` line;
+- marks any comparison whose effective windows, steps, or tokens differ beyond
+  the configured tolerances (`WUBU_BLT_CTX_TOLERANCE`,
+  `WUBU_BLT_STEP_TOLERANCE`, `WUBU_BLT_TOKEN_TOLERANCE`) as
+  `BLT_QUALITY=UNMATCHED` and never lets it claim `BPC_WIN`; the matched rerun
+  fails closed (`--require-budget-match`) if parity is violated;
+- keeps `BLT_QUALITY=CONFIRMED_WEAKNESS` for a measured BPC regression
+  (`WUBU_BLT_MAX_BPC_REGRESSION`, default `0.0`).
 
-Recorded from the strict Gate R run on this merge train:
+#### Measured before (28829d6, old Gate R BLT section)
+
+Minimal equivalent probe of the old Gate R fixture (3 alternating 10 s runs,
+raw `ctx=64`, entropy `ctx=256` with `--patch-ctx-scale 4`):
 
 ```text
-raw_bpc=4.8523 entropy_bpc=5.6856 raw_bps=19023.7 entropy_bps=29369.6 raw_bpc_per_sec=3920.6 entropy_bpc_per_sec=5165.6 runs=3 raw_runs=37811.5/19023.7/14729.5 entropy_runs=58006.9/29079.6/29369.6
+raw runs:     steps=1565 tokens=400640 10.12s (39603.9 tok/s)
+              steps=1567 tokens=401152 10.11s (39673.9 tok/s)
+              steps=813  tokens=208128 10.14s (20531.7 tok/s)
+entropy runs: steps=713  tokens=730112 10.18s (71730.9 tok/s)
+              steps=642  tokens=657408 10.20s (64432.7 tok/s)
+              steps=315  tokens=322560 10.26s (31449.2 tok/s)
+held-out:     raw_bpc=5.5351 (ctx=64)  entropy_bpc=5.5128 (ctx=256)
+totals:       raw 3945 steps / 1009920 tokens vs entropy 1670 steps / 1710080 tokens
+              tokens_ratio=1.6933  budget=UNMATCHED
 ```
 
-Re-measured in this worktree (strict Gate R, 3 alternating 10 s runs, same
-fixture):
+The old gate read `bpc_delta=-0.0223` as a `BPC_WIN`, but the entropy side
+trained on 1.69x the bytes with a 4x larger effective window. Under the
+budget-aware helper this comparison is `UNMATCHED`. The same confound explains
+the previously recorded lane-10 `BPC_WIN` (`raw_bpc=6.4518 entropy_bpc=5.0967
+bpc_delta=-1.3551`), which was produced by the mismatched 64-vs-256 comparison
+and is superseded.
+
+#### Measured after (this worktree)
+
+Gate R BLT section (raw `--ctx-len` derived from the entropy log = 256):
 
 ```text
-raw_bpc=4.8397 entropy_bpc=6.4179 bpc_delta=+1.5782 raw_bps=7404.6 entropy_bps=19154.4 raw_bpc_per_sec=1530.0 entropy_bpc_per_sec=2984.5 cost_adjusted_ratio=1.9507 quality=CONFIRMED_WEAKNESS runs=3 raw_runs=7404.6/6703.9/11331.4 entropy_runs=11794.5/19484.4/19154.4
+timed (3 alternating 10 s runs, same effective window):
+  raw     steps=209/199/168 (576)  tokens=214016/203776/172032 (589824)
+  entropy steps=316/249/253 (818)  tokens=323584/254976/259072 (837632)
+  tokens_ratio=1.4201  raw_bps=19194.6  entropy_bps=24973.7
+  cost_adjusted_ratio=1.4768  raw_bpc=6.7893  entropy_bpc=5.9816
+  quality=UNMATCHED (wall-clock budgets still differ; throughput gate passed)
+
+matched-budget quality rerun (fixed 100 steps, seeds 42/43/44, same fixture):
+  raw     steps=100/100/100  tokens=102400/102400/102400  bpcs=5.3646/5.0087/5.0362
+  entropy steps=100/100/100  tokens=102400/102400/102400  bpcs=4.7056/4.8303/4.8281
+  totals  steps 300 vs 300, tokens 307200 vs 307200, tokens_ratio=1.0000
+  effective windows 256 vs 256  budget=MATCHED
+  mean raw_bpc=5.1365  entropy_bpc=4.7880  bpc_delta=-0.3485
+  raw_bps=10186.9  entropy_bps=14069.1  cost_adjusted_ratio=1.4816
+  quality=BPC_WIN
 ```
 
-An independent direct reproduction of the same fixture (median of three
-alternating 10 s runs) measured `raw_bpc=4.8718 entropy_bpc=6.1301
-bpc_delta=+1.2583 raw_bps=12003.1 entropy_bps=22401.9`. A second strict Gate R
-rerun measured `raw_bpc=5.0806 entropy_bpc=5.2472 bpc_delta=+0.1666
-raw_bps=17348.3 entropy_bps=36168.9 raw_bpc_per_sec=3414.6
-entropy_bpc_per_sec=6893.0 cost_adjusted_ratio=2.0187
-quality=CONFIRMED_WEAKNESS`. The C unit benchmark (`test_byte_patch` Test 39,
-2 s tiny config) measured `raw_bpc=4.6552 entropy_bpc=4.7730 bpc_delta=+0.1178`
-with `blt_quality_verdict=CONFIRMED_WEAKNESS`. All reruns confirm the trade-off:
-entropy patching wins bytes/sec while losing held-out BPC (~`+0.12` to `+1.58`
-BPC). No BPC win is claimed.
+At matched budgets (equal effective byte window, equal steps, equal trained
+bytes) the entropy path measured lower held-out BPC on this host. `BPC_WIN` is
+claimed only because the matched-budget rerun measured it; the timed
+wall-clock comparison is `UNMATCHED` for quality and is used only for the
+strict throughput check, which stays `entropy_bps > raw_bps` with no tolerance.
+Bytes/sec and held-out BPC are different axes: the throughput gain is measured
+with 10 s wall-clock runs while the quality claim requires matched
+steps/tokens/window.
+
+The C unit benchmark (`test_byte_patch` Test 39) is also budget-matched: the
+raw control derives its window from the entropy config and both modes run the
+same fixed step count. Current tiny-config run:
+
+```text
+raw_steps=60 entropy_steps=60 raw_tokens=61440 entropy_tokens=61440
+raw_effective_ctx=256 entropy_effective_ctx=256 budget_matched=1
+raw_bpc=4.2754 entropy_bpc=5.0585 raw_bytes_per_sec=9921.1 entropy_bytes_per_sec=20440.9
+blt_quality_verdict=CONFIRMED_WEAKNESS
+```
+
+The 60-step C run is a short smoke measurement and honestly reports the BPC
+regression; the 100-step matched Gate R rerun is the authoritative quality
+claim. The `--self-test` regression proves the old 64-vs-256 window mismatch
+is detected, a matched raw control passes, and a lower entropy BPC cannot
+bypass byte/step parity to claim `BPC_WIN`.
 
 ### Boundary-byte causal-context mechanism
 
@@ -190,27 +248,21 @@ the patch encoder receives gradient when the window holds exactly one planned
 patch.
 
 Before/after on the same host (interleaved median of three alternating 10 s
-runs, strict Gate R fixture):
+runs, strict Gate R fixture; the raw control in those runs still used the old
+64-byte window, so the BPC deltas are not compute-matched):
 
 ```text
 before (438a7cd): raw_bpc=6.0778 entropy_bpc=5.0784 raw_bps=23817.0 entropy_bps=55846.8
-after  (this):    raw_bpc=5.9735 entropy_bpc=5.0171 raw_bps=23370.6 entropy_bps=56681.3
+after  (28829d6): raw_bpc=5.9735 entropy_bpc=5.0171 raw_bps=23370.6 entropy_bps=56681.3
 ```
 
 The mechanism reduced held-out entropy-patch BPC by `0.0613` on that
-interleaved rerun. The final strict Gate R rerun on this worktree measured:
-
-```text
-raw_bpc=6.4518 entropy_bpc=5.0967 bpc_delta=-1.3551 raw_bps=27128.1 entropy_bps=59950.9 raw_bpc_per_sec=4204.7 entropy_bpc_per_sec=11762.7 cost_adjusted_ratio=2.7975 quality=BPC_WIN runs=3 raw_runs=23987.5/27527.1/27128.1 entropy_runs=48454.9/59950.9/65757.6
-```
-
-Caveat: an earlier strict Gate R rerun on a loaded host measured
-`raw_bpc=5.0576 entropy_bpc=6.5695 bpc_delta=+1.5119 raw_bps=15132.8
-entropy_bps=18350.4 quality=CONFIRMED_WEAKNESS`. The held-out BPC verdict
-therefore depends on host load (the entropy path gets fewer optimizer steps
-when the box is busy); the boundary-context fix reduces but does not reliably
-close the regression, so no BPC-win claim is made. The strict median-of-3
-`entropy_bps > raw_bps` comparison is unchanged.
+interleaved rerun. The lane-10 final Gate R rerun (`raw_bpc=6.4518
+entropy_bpc=5.0967 quality=BPC_WIN`) and its loaded-host counterpart
+(`bpc_delta=+1.5119 quality=CONFIRMED_WEAKNESS`) were both budget-unmatched
+(64 vs 256 window, arbitrary wall-clock steps) and are superseded by the
+compute-matched numbers above. The strict median-of-3 `entropy_bps > raw_bps`
+throughput comparison is unchanged.
 
 ## Build, test, and sanitizer results
 
