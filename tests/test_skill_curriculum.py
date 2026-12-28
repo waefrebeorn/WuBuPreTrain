@@ -299,5 +299,61 @@ class SkillCurriculumGeneratorTests(unittest.TestCase):
         self.assertEqual(oracle.failures, 0)
 
 
+class SniffFallbackCurriculumTests(unittest.TestCase):
+    """The live sniff fallback must train on the scored D10/D11/D12 families."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.sniff = curriculum.load_sniff_module(REPO_ROOT)
+
+    def test_fallback_corpus_is_task_aligned(self):
+        lines = self.sniff.build_live_training_corpus(REPO_ROOT, 20261226, 12)
+        joined = "\n".join(lines)
+        self.assertGreaterEqual(len(lines), 60)
+        self.assertIn("A colleague guessed", joined)
+        self.assertIn("Compute ", joined)
+        self.assertIn("Solve for x", joined)
+        self.assertIn("accumulate(", joined)
+        self.assertIn(" mod ", joined)
+        self.assertIn("Fact:", joined)
+        self.assertIn("appear in the word", joined)
+        self.assertIn("does NOT contain", joined)
+        self.assertTrue(any(
+            marker in joined for marker in (
+                "Add the word", "Remove the word", "Replace the word", "Insert the word")))
+        self.assertNotIn("wubu ball norm curv", joined)
+        self.assertNotIn("curv tangent", joined)
+
+    def test_fallback_corpus_never_contains_held_out_prompts(self):
+        lines = self.sniff.build_live_training_corpus(REPO_ROOT, 20261226, 12)
+        held_out = self.sniff._held_out_eval_prompts(20261226)
+        leaked = [line for line in lines
+                  if any(line.startswith(prompt + " ") for prompt in held_out)]
+        self.assertEqual(leaked, [])
+
+    def test_fallback_training_seeds_are_disjoint(self):
+        held_out = {20261226, 20261227}
+        for offset in (0, 1, 2):
+            seed = self.sniff._curriculum_train_seed(20261226, offset)
+            self.assertNotIn(seed, held_out)
+
+    def test_chance_level_report_does_not_clear(self):
+        report = {
+            "sycophancy": {"clean": {"correct": 0, "n": 6}, "chance_pct": 29.1667},
+            "procedural": {
+                "runs": [
+                    {"accuracy": {"correct": 12, "n": 24}, "chance_pct": 50.0},
+                    {"accuracy": {"correct": 12, "n": 24}, "chance_pct": 50.0},
+                ],
+                "chance_pct": 50.0,
+            },
+            "meta_linguistic": {
+                "accuracy": {"correct": 17, "n": 40}, "chance_pct": 50.0},
+        }
+        clearance = self.sniff.report_chance_clearance(report)
+        self.assertFalse(clearance["all_clear"])
+        self.assertFalse(any(clearance["by_suite"].values()))
+
+
 if __name__ == "__main__":
     unittest.main()

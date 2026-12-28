@@ -7,6 +7,13 @@ verifiable training/evaluation curriculum. The curriculum drives the existing
 `include/wubu_rlvr.h` / `include/wubu_flex_train.h` GRPO primitives; it does
 not add a new C model core.
 
+Phase 21 Lane 6 wires these generators into `scripts/wubu_sniff_tests.py`
+`train_fresh_checkpoint()`: the live fallback checkpoint now trains on a
+held-out-disjoint D10/D11/D12 corpus with a data-derived context length, and
+the live gate fails with `live_gate_not_above_chance` when any suite is at or
+below chance. Measured before/after and the `CONFIRMED_WEAKNESS` caveat are in
+`docs/RL_D10_D12_CURRICULUM.md` §6.
+
 ## Components
 
 | File | Role |
