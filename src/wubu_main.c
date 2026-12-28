@@ -6344,10 +6344,11 @@ int main(int argc, char **argv)
             gpu_ntok = need;
         }
         if (gpu_seq + 1u > gpu_ntok) gpu_seq = gpu_ntok - 1u;
+        WuBuAdamWConfig gpu_adamw = wubu_adamw_config_default();
         WuBuGpuModelStepResult gmres;
         int gpu_rc = wubu_gpu_model_train_step(&gpu_model, gpu_tokens, gpu_ntok,
                                                gpu_seq, lr > 0.0 ? lr : 1e-3,
-                                               gpu_grad_clip, &gmres);
+                                               gpu_grad_clip, &gpu_adamw, &gmres);
         printf("[WuBu GPU] model_step seq=%zu loss=%.6f->%.6f grad_norm=%.3e "
                "max_bn2=%.5f finite=%s decreased=%s tokens=%zu\n",
                gmres.seq_len, gmres.loss_before, gmres.loss_after, gmres.grad_norm,
@@ -6744,7 +6745,7 @@ int main(int argc, char **argv)
         tc.lr_max         = lr;
         tc.lr_min         = lr * 0.08;
         tc.warmup_steps   = (steps >= 40) ? (steps / 12) : 2;
-        tc.weight_decay   = 0.01;
+        tc.weight_decay   = wubu_adamw_config_default().weight_decay;
         tc.grad_clip      = 1.0;
         tc.hclip_riem     = 2.0;
         tc.eval_every     = (steps >= 100) ? (steps / 10) : 10;

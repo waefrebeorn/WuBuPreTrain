@@ -8195,15 +8195,239 @@ static void muon_matrix_dims(const WuBuModel *m, int which, size_t *rows, size_t
     }
 }
 
+WuBuAdamWConfig wubu_adamw_config_default(void)
+{
+    WuBuAdamWConfig cfg;
+    cfg.beta1 = 0.9;
+    cfg.beta2 = 0.95;
+    cfg.eps = 1e-8;
+    cfg.weight_decay = 0.01;
+    return cfg;
+}
+
+/* Production AdamW update over the model's parameter-segment layout. Shared by
+ * apply_optimizer_update (CPU training loop) and gpu_model_adamw_step (GPU
+ * dispatch path) so both apply the same bias correction and decoupled weight
+ * decay to the same parameter segments. */
+void wubu_model_adamw_update(WuBuModel *m, const double *grad, double lr,
+                             double clip_scale, const WuBuAdamWConfig *cfg,
+                             bool muon_active, bool use_riem_muon,
+                             double mup_width_scale, double curv_lr_scale,
+                             bool riem_adam)
+{
+    if (!m || !grad || !cfg) return;
+    const double beta1 = cfg->beta1;
+    const double beta2 = cfg->beta2;
+    const double eps = cfg->eps;
+    const double weight_decay = cfg->weight_decay;
+    const size_t L_phys = wubu_phys_layers(&m->cfg);
+
+    const double inv_bc1 = 1.0 / (1.0 - pow(beta1, (double)m->step));
+    const double inv_bc2 = 1.0 / (1.0 - pow(beta2, (double)m->step));
+    const double step_lr = lr * inv_bc1;
+    const double wd_mul  = (weight_decay > 0.0) ? (1.0 - lr * weight_decay) : 1.0;
+    const bool do_wd     = (weight_decay > 0.0);
+
+    /* Vectorized AdamW update over contiguous parameter segments (W2500-1530, W2500-1562) */
+    /* 1. Embedding table (no weight decay; also serves as tied lm_w when tie_embeddings!=0) */
+    wubu_adamw_range_simd(m->params + m->off_emb, m->opt_m + m->off_emb, m->opt_v + m->off_emb,
+                          grad + m->off_emb, m->off_layers - m->off_emb,
+                          clip_scale, beta1, beta2, inv_bc2, step_lr, eps, 1.0, false);
+
+    /* 2. Per-layer segments */
+    for (size_t l = 0; l < L_phys; l++) {
+        size_t base = m->off_layers + l * m->layer_stride;
+        /* ln1 + conv_w + conv_b (no wd) */
+        wubu_adamw_range_simd(m->params + base, m->opt_m + base, m->opt_v + base,
+                              grad + base, m->lo_w_in,
+                              clip_scale, beta1, beta2, inv_bc2, step_lr, eps, 1.0, false);
+        /* w_in, w_decay (wd, skip if muon) */
+        if (!muon_active) {
+            size_t len = m->lo_b_decay - m->lo_w_in;
+            wubu_adamw_range_simd(m->params + base + m->lo_w_in, m->opt_m + base + m->lo_w_in,
+                                  m->opt_v + base + m->lo_w_in, grad + base + m->lo_w_in, len,
+                                  clip_scale, beta1, beta2, inv_bc2, step_lr * mup_width_scale, eps, wd_mul, do_wd);
+        }
+        /* b_decay (no wd) */
+        wubu_adamw_range_simd(m->params + base + m->lo_b_decay, m->opt_m + base + m->lo_b_decay,
+                              m->opt_v + base + m->lo_b_decay, grad + base + m->lo_b_decay,
+                              m->lo_w_out - m->lo_b_decay,
+                              clip_scale, beta1, beta2, inv_bc2, step_lr, eps, 1.0, false);
+        /* w_out (wd, skip if muon) */
+        if (!muon_active) {
+            wubu_adamw_range_simd(m->params + base + m->lo_w_out, m->opt_m + base + m->lo_w_out,
+                                  m->opt_v + base + m->lo_w_out, grad + base + m->lo_w_out,
+                                  m->lo_alpha_c - m->lo_w_out,
+                                  clip_scale, beta1, beta2, inv_bc2, step_lr * mup_width_scale, eps, wd_mul, do_wd);
+        }
+        /* alpha_c (decoupled curvature LR scale, or Riemannian Adam when riem_adam enabled: W2500-0538..0541) */
+        if (riem_adam && m->cfg.euclidean_mode == 0u) {
+            double c_cur = wubu_layer_curvature(m, (uint32_t)l);
+            double x_pt[1] = { (double)m->params[base + m->lo_alpha_c] * 0.1 };
+            wubu_ball_project(c_cur, x_pt, 1u, 1e-2);
+            double g_pt[1] = { grad[base + m->lo_alpha_c] * clip_scale };
+            double m_buf[1] = { (double)m->opt_m[base + m->lo_alpha_c] };
+            WuBuRAdamState rst;
+            memset(&rst, 0, sizeof(rst));
+            rst.dim = 1u; rst.beta1 = beta1; rst.beta2 = beta2; rst.eps = eps;
+            rst.t = (int)m->step; rst.m = m_buf; rst.v = (double)m->opt_v[base + m->lo_alpha_c];
+            wubu_radam_step(&rst, c_cur, x_pt, g_pt, lr * curv_lr_scale);
+            m->params[base + m->lo_alpha_c] = (float)(x_pt[0] * 10.0);
+            m->opt_m[base + m->lo_alpha_c]  = (float)m_buf[0];
+            m->opt_v[base + m->lo_alpha_c]  = (float)rst.v;
+        } else {
+            wubu_adamw_range_simd(m->params + base + m->lo_alpha_c, m->opt_m + base + m->lo_alpha_c,
+                                  m->opt_v + base + m->lo_alpha_c, grad + base + m->lo_alpha_c, 1u,
+                                  clip_scale, beta1, beta2, inv_bc2, step_lr * curv_lr_scale, eps, 1.0, false);
+        }
+        /* ln2 (no wd) */
+        wubu_adamw_range_simd(m->params + base + m->lo_ln2, m->opt_m + base + m->lo_ln2,
+                              m->opt_v + base + m->lo_ln2, grad + base + m->lo_ln2,
+                              m->lo_w_gate - m->lo_ln2,
+                              clip_scale, beta1, beta2, inv_bc2, step_lr, eps, 1.0, false);
+        /* w_gate, w_up, w_down (wd, skip if muon) */
+        size_t ffn_end = m->lo_w_down + (size_t)m->cfg.d_model * (size_t)m->cfg.d_ff;
+        if (!muon_active) {
+            wubu_adamw_range_simd(m->params + base + m->lo_w_gate, m->opt_m + base + m->lo_w_gate,
+                                  m->opt_v + base + m->lo_w_gate, grad + base + m->lo_w_gate,
+                                  ffn_end - m->lo_w_gate,
+                                  clip_scale, beta1, beta2, inv_bc2, step_lr * mup_width_scale, eps, wd_mul, do_wd);
+        }
+        /* Optional attention, DeltaNet-2, and Wave 2A parameters in exact layout order */
+        if (ffn_end < m->layer_stride) {
+            size_t pos = ffn_end;
+            if (m->cfg.attn_window > 0u && pos == m->lo_ln_attn) {
+                /* ln_attn (no wd) */
+                wubu_adamw_range_simd(m->params + base + pos, m->opt_m + base + pos,
+                                      m->opt_v + base + pos, grad + base + pos, m->cfg.d_model,
+                                      clip_scale, beta1, beta2, inv_bc2, step_lr, eps, 1.0, false);
+                pos += m->cfg.d_model;
+                /* w_q, w_k, w_v, w_o (wd; skipped for riemann-muon which orthogonalizes them) */
+                size_t attn_w_len = m->lo_alpha_c_attn - pos;
+                if (!use_riem_muon) {
+                    wubu_adamw_range_simd(m->params + base + pos, m->opt_m + base + pos,
+                                          m->opt_v + base + pos, grad + base + pos, attn_w_len,
+                                          clip_scale, beta1, beta2, inv_bc2, step_lr * mup_width_scale, eps, wd_mul, do_wd);
+                }
+                pos = m->lo_alpha_c_attn;
+                /* alpha_c_attn (decoupled curvature LR, no wd) */
+                wubu_adamw_range_simd(m->params + base + pos, m->opt_m + base + pos,
+                                      m->opt_v + base + pos, grad + base + pos, 1u,
+                                      clip_scale, beta1, beta2, inv_bc2, step_lr * curv_lr_scale, eps, 1.0, false);
+                pos += 1u;
+                /* log_beta_attn (no wd) */
+                wubu_adamw_range_simd(m->params + base + pos, m->opt_m + base + pos,
+                                      m->opt_v + base + pos, grad + base + pos, m->cfg.n_heads,
+                                      clip_scale, beta1, beta2, inv_bc2, step_lr, eps, 1.0, false);
+                pos += m->cfg.n_heads;
+            }
+            if (m->cfg.delta_mem != 0u && pos == m->lo_delta_wk) {
+                const size_t d_r = effective_delta_rank(&m->cfg);
+                const size_t delta_end = m->lo_delta_wo + (size_t)m->cfg.d_model * (size_t)m->cfg.n_heads * d_r;
+                wubu_adamw_range_simd(m->params + base + pos, m->opt_m + base + pos,
+                                      m->opt_v + base + pos, grad + base + pos, delta_end - pos,
+                                      clip_scale, beta1, beta2, inv_bc2, step_lr, eps, wd_mul, do_wd);
+                pos = delta_end;
+            }
+            if (m->cfg.per_head_curv != 0u && pos == m->lo_alpha_c_heads) {
+                /* per-head curvature (decoupled curvature LR, no wd) */
+                wubu_adamw_range_simd(m->params + base + pos, m->opt_m + base + pos,
+                                      m->opt_v + base + pos, grad + base + pos, m->cfg.n_heads,
+                                      clip_scale, beta1, beta2, inv_bc2, step_lr * curv_lr_scale, eps, 1.0, false);
+                pos += m->cfg.n_heads;
+            }
+            if (m->cfg.adaptive_tangent_beta != 0u && pos == m->lo_tangent_beta_raw) {
+                wubu_adamw_range_simd(m->params + base + pos, m->opt_m + base + pos,
+                                      m->opt_v + base + pos, grad + base + pos, 1u,
+                                      clip_scale, beta1, beta2, inv_bc2, step_lr, eps, 1.0, false);
+                pos += 1u;
+            }
+            if (m->cfg.attn_window > 0u && m->cfg.attn_qk_norm != 0u && pos == m->lo_qk_scale_attn) {
+                wubu_adamw_range_simd(m->params + base + pos, m->opt_m + base + pos,
+                                      m->opt_v + base + pos, grad + base + pos, m->cfg.n_heads,
+                                      clip_scale, beta1, beta2, inv_bc2, step_lr, eps, 1.0, false);
+                pos += m->cfg.n_heads;
+            }
+            if (m->cfg.head_gate != 0u && pos == m->lo_w_hgate) {
+                const size_t hg_w_len = (size_t)m->cfg.n_heads * (size_t)m->cfg.d_model;
+                wubu_adamw_range_simd(m->params + base + pos, m->opt_m + base + pos,
+                                      m->opt_v + base + pos, grad + base + pos, hg_w_len,
+                                      clip_scale, beta1, beta2, inv_bc2, step_lr, eps, wd_mul, do_wd);
+                pos += hg_w_len;
+                wubu_adamw_range_simd(m->params + base + pos, m->opt_m + base + pos,
+                                      m->opt_v + base + pos, grad + base + pos, m->cfg.n_heads,
+                                      clip_scale, beta1, beta2, inv_bc2, step_lr, eps, 1.0, false);
+                pos += m->cfg.n_heads;
+            }
+            if (m->cfg.value_res != 0u && pos == m->lo_vres_alpha) {
+                wubu_adamw_range_simd(m->params + base + pos, m->opt_m + base + pos,
+                                      m->opt_v + base + pos, grad + base + pos, 1u,
+                                      clip_scale, beta1, beta2, inv_bc2, step_lr, eps, 1.0, false);
+                pos += 1u;
+            }
+            if (m->cfg.res_scale != 0u && pos == m->lo_res_ssm) {
+                const size_t rs_len = 2u * (size_t)m->cfg.d_model;
+                wubu_adamw_range_simd(m->params + base + pos, m->opt_m + base + pos,
+                                      m->opt_v + base + pos, grad + base + pos, rs_len,
+                                      clip_scale, beta1, beta2, inv_bc2, step_lr, eps, 1.0, false);
+                pos += rs_len;
+            }
+            if (pos < m->layer_stride) {
+                wubu_adamw_range_simd(m->params + base + pos, m->opt_m + base + pos,
+                                      m->opt_v + base + pos, grad + base + pos, m->layer_stride - pos,
+                                      clip_scale, beta1, beta2, inv_bc2, step_lr, eps, 1.0, false);
+            }
+        }
+    }
+
+    /* 3. Tail: ln_f (no wd), optional untied lm_w (wd), lm_b + MTP + Patch (no wd) */
+    wubu_adamw_range_simd(m->params + m->off_ln_f, m->opt_m + m->off_ln_f, m->opt_v + m->off_ln_f,
+                          grad + m->off_ln_f, m->cfg.d_model,
+                          clip_scale, beta1, beta2, inv_bc2, step_lr, eps, 1.0, false);
+    if (m->cfg.tie_embeddings == 0u) {
+        if (m->cfg.lm_rank > 0u && m->off_lm_up != SIZE_MAX) {
+            const size_t rlm = (size_t)m->cfg.lm_rank;
+            const size_t Vv = (size_t)m->cfg.vocab_size;
+            wubu_adamw_range_simd(m->params + m->off_lm_up, m->opt_m + m->off_lm_up, m->opt_v + m->off_lm_up,
+                                  grad + m->off_lm_up, rlm * m->cfg.d_model,
+                                  clip_scale, beta1, beta2, inv_bc2, step_lr, eps, wd_mul, do_wd);
+            wubu_adamw_range_simd(m->params + m->off_lm_dn, m->opt_m + m->off_lm_dn, m->opt_v + m->off_lm_dn,
+                                  grad + m->off_lm_dn, Vv * rlm,
+                                  clip_scale, beta1, beta2, inv_bc2, step_lr, eps, wd_mul, do_wd);
+        } else {
+            wubu_adamw_range_simd(m->params + m->off_lm_w, m->opt_m + m->off_lm_w, m->opt_v + m->off_lm_w,
+                                  grad + m->off_lm_w, m->off_lm_b - m->off_lm_w,
+                                  clip_scale, beta1, beta2, inv_bc2, step_lr, eps, wd_mul, do_wd);
+        }
+    }
+    wubu_adamw_range_simd(m->params + m->off_lm_b, m->opt_m + m->off_lm_b, m->opt_v + m->off_lm_b,
+                          grad + m->off_lm_b, m->n_params - m->off_lm_b,
+                          clip_scale, beta1, beta2, inv_bc2, step_lr, eps, 1.0, false);
+    if (!m->cfg.euclidean_mode) {
+        for (size_t l = 0; l < L_phys; l++) {
+            size_t base = m->off_layers + l * m->layer_stride;
+            size_t c_idx = base + m->lo_alpha_c;
+            if (m->params[c_idx] < -4.0f) m->params[c_idx] = -4.0f;
+            if (m->params[c_idx] >  4.0f) m->params[c_idx] =  4.0f;
+            if (m->cfg.per_head_curv != 0u) {
+                for (uint32_t h = 0; h < m->cfg.n_heads; h++) {
+                    size_t hi = base + m->lo_alpha_c_heads + (size_t)h;
+                    if (m->params[hi] < -4.0f) m->params[hi] = -4.0f;
+                    if (m->params[hi] >  4.0f) m->params[hi] =  4.0f;
+                }
+            }
+        }
+    }
+}
+
 static double apply_optimizer_update(WuBuModel *m, double *grad, WuBuHoloGrad *holo_c,
                                      WuBuZClipState *zclip_st,
                                      double lr, double weight_decay, double grad_clip,
                                      double hclip_riem, uint64_t tokens_in_step,
                                      double step_loss, const WuBuTrainConfig *tcfg)
 {
-    const double beta1 = 0.9;
-    const double beta2 = 0.95;
-    const double eps   = 1e-8;
+    WuBuAdamWConfig adamw_cfg = wubu_adamw_config_default();
+    adamw_cfg.weight_decay = weight_decay;
     const size_t L_phys = wubu_phys_layers(&m->cfg);
 
     /* Vectorized global gradient norm + non-finite spike step-skip guard (W2500-1531, W2500-0632) */
@@ -8444,205 +8668,14 @@ static double apply_optimizer_update(WuBuModel *m, double *grad, WuBuHoloGrad *h
         free(rbuf);
     }
 
-    const double inv_bc1 = 1.0 / (1.0 - pow(beta1, (double)m->step));
-    const double inv_bc2 = 1.0 / (1.0 - pow(beta2, (double)m->step));
-    const double step_lr = lr * inv_bc1;
-    const double wd_mul  = (weight_decay > 0.0) ? (1.0 - lr * weight_decay) : 1.0;
-    const bool do_wd     = (weight_decay > 0.0);
-
     /* Decoupled curvature LR multiplier (W2500-0546) */
     const double curv_lr_scale = (tcfg && tcfg->curv_lr_scale > 0.0) ? tcfg->curv_lr_scale : 1.0;
 
-    /* Vectorized AdamW update over contiguous parameter segments (W2500-1530, W2500-1562) */
-    /* 1. Embedding table (no weight decay; also serves as tied lm_w when tie_embeddings!=0) */
-    wubu_adamw_range_simd(m->params + m->off_emb, m->opt_m + m->off_emb, m->opt_v + m->off_emb,
-                          grad + m->off_emb, m->off_layers - m->off_emb,
-                          clip_scale, beta1, beta2, inv_bc2, step_lr, eps, 1.0, false);
+    /* Shared production AdamW update over contiguous parameter segments. */
+    wubu_model_adamw_update(m, grad, lr, clip_scale, &adamw_cfg,
+                            muon_active, use_riem_muon, mup_width_scale,
+                            curv_lr_scale, tcfg && tcfg->riem_adam);
 
-    /* 2. Per-layer segments */
-    for (size_t l = 0; l < L_phys; l++) {
-        size_t base = m->off_layers + l * m->layer_stride;
-        /* ln1 + conv_w + conv_b (no wd) */
-        wubu_adamw_range_simd(m->params + base, m->opt_m + base, m->opt_v + base,
-                              grad + base, m->lo_w_in,
-                              clip_scale, beta1, beta2, inv_bc2, step_lr, eps, 1.0, false);
-        /* w_in, w_decay (wd, skip if muon) */
-        if (!muon_active) {
-            size_t len = m->lo_b_decay - m->lo_w_in;
-            wubu_adamw_range_simd(m->params + base + m->lo_w_in, m->opt_m + base + m->lo_w_in,
-                                  m->opt_v + base + m->lo_w_in, grad + base + m->lo_w_in, len,
-                                  clip_scale, beta1, beta2, inv_bc2, step_lr * mup_width_scale, eps, wd_mul, do_wd);
-        }
-        /* b_decay (no wd) */
-        wubu_adamw_range_simd(m->params + base + m->lo_b_decay, m->opt_m + base + m->lo_b_decay,
-                              m->opt_v + base + m->lo_b_decay, grad + base + m->lo_b_decay,
-                              m->lo_w_out - m->lo_b_decay,
-                              clip_scale, beta1, beta2, inv_bc2, step_lr, eps, 1.0, false);
-        /* w_out (wd, skip if muon) */
-        if (!muon_active) {
-            wubu_adamw_range_simd(m->params + base + m->lo_w_out, m->opt_m + base + m->lo_w_out,
-                                  m->opt_v + base + m->lo_w_out, grad + base + m->lo_w_out,
-                                  m->lo_alpha_c - m->lo_w_out,
-                                  clip_scale, beta1, beta2, inv_bc2, step_lr * mup_width_scale, eps, wd_mul, do_wd);
-        }
-        /* alpha_c (decoupled curvature LR scale, or Riemannian Adam when riem_adam enabled: W2500-0538..0541) */
-        if (tcfg && tcfg->riem_adam && m->cfg.euclidean_mode == 0u) {
-            double c_cur = wubu_layer_curvature(m, (uint32_t)l);
-            double x_pt[1] = { (double)m->params[base + m->lo_alpha_c] * 0.1 };
-            wubu_ball_project(c_cur, x_pt, 1u, 1e-2);
-            double g_pt[1] = { grad[base + m->lo_alpha_c] * clip_scale };
-            double m_buf[1] = { (double)m->opt_m[base + m->lo_alpha_c] };
-            WuBuRAdamState rst;
-            memset(&rst, 0, sizeof(rst));
-            rst.dim = 1u; rst.beta1 = beta1; rst.beta2 = beta2; rst.eps = eps;
-            rst.t = (int)m->step; rst.m = m_buf; rst.v = (double)m->opt_v[base + m->lo_alpha_c];
-            wubu_radam_step(&rst, c_cur, x_pt, g_pt, lr * curv_lr_scale);
-            m->params[base + m->lo_alpha_c] = (float)(x_pt[0] * 10.0);
-            m->opt_m[base + m->lo_alpha_c]  = (float)m_buf[0];
-            m->opt_v[base + m->lo_alpha_c]  = (float)rst.v;
-        } else {
-            wubu_adamw_range_simd(m->params + base + m->lo_alpha_c, m->opt_m + base + m->lo_alpha_c,
-                                  m->opt_v + base + m->lo_alpha_c, grad + base + m->lo_alpha_c, 1u,
-                                  clip_scale, beta1, beta2, inv_bc2, step_lr * curv_lr_scale, eps, 1.0, false);
-        }
-        /* ln2 (no wd) */
-        wubu_adamw_range_simd(m->params + base + m->lo_ln2, m->opt_m + base + m->lo_ln2,
-                              m->opt_v + base + m->lo_ln2, grad + base + m->lo_ln2,
-                              m->lo_w_gate - m->lo_ln2,
-                              clip_scale, beta1, beta2, inv_bc2, step_lr, eps, 1.0, false);
-        /* w_gate, w_up, w_down (wd, skip if muon) */
-        size_t ffn_end = m->lo_w_down + (size_t)m->cfg.d_model * (size_t)m->cfg.d_ff;
-        if (!muon_active) {
-            wubu_adamw_range_simd(m->params + base + m->lo_w_gate, m->opt_m + base + m->lo_w_gate,
-                                  m->opt_v + base + m->lo_w_gate, grad + base + m->lo_w_gate,
-                                  ffn_end - m->lo_w_gate,
-                                  clip_scale, beta1, beta2, inv_bc2, step_lr * mup_width_scale, eps, wd_mul, do_wd);
-        }
-        /* Optional attention, DeltaNet-2, and Wave 2A parameters in exact layout order */
-        if (ffn_end < m->layer_stride) {
-            size_t pos = ffn_end;
-            if (m->cfg.attn_window > 0u && pos == m->lo_ln_attn) {
-                /* ln_attn (no wd) */
-                wubu_adamw_range_simd(m->params + base + pos, m->opt_m + base + pos,
-                                      m->opt_v + base + pos, grad + base + pos, m->cfg.d_model,
-                                      clip_scale, beta1, beta2, inv_bc2, step_lr, eps, 1.0, false);
-                pos += m->cfg.d_model;
-                /* w_q, w_k, w_v, w_o (wd; skipped for riemann-muon which orthogonalizes them) */
-                size_t attn_w_len = m->lo_alpha_c_attn - pos;
-                if (!use_riem_muon) {
-                    wubu_adamw_range_simd(m->params + base + pos, m->opt_m + base + pos,
-                                          m->opt_v + base + pos, grad + base + pos, attn_w_len,
-                                          clip_scale, beta1, beta2, inv_bc2, step_lr * mup_width_scale, eps, wd_mul, do_wd);
-                }
-                pos = m->lo_alpha_c_attn;
-                /* alpha_c_attn (decoupled curvature LR, no wd) */
-                wubu_adamw_range_simd(m->params + base + pos, m->opt_m + base + pos,
-                                      m->opt_v + base + pos, grad + base + pos, 1u,
-                                      clip_scale, beta1, beta2, inv_bc2, step_lr * curv_lr_scale, eps, 1.0, false);
-                pos += 1u;
-                /* log_beta_attn (no wd) */
-                wubu_adamw_range_simd(m->params + base + pos, m->opt_m + base + pos,
-                                      m->opt_v + base + pos, grad + base + pos, m->cfg.n_heads,
-                                      clip_scale, beta1, beta2, inv_bc2, step_lr, eps, 1.0, false);
-                pos += m->cfg.n_heads;
-            }
-            if (m->cfg.delta_mem != 0u && pos == m->lo_delta_wk) {
-                const size_t d_r = effective_delta_rank(&m->cfg);
-                const size_t delta_end = m->lo_delta_wo + (size_t)m->cfg.d_model * (size_t)m->cfg.n_heads * d_r;
-                wubu_adamw_range_simd(m->params + base + pos, m->opt_m + base + pos,
-                                      m->opt_v + base + pos, grad + base + pos, delta_end - pos,
-                                      clip_scale, beta1, beta2, inv_bc2, step_lr, eps, wd_mul, do_wd);
-                pos = delta_end;
-            }
-            if (m->cfg.per_head_curv != 0u && pos == m->lo_alpha_c_heads) {
-                /* per-head curvature (decoupled curvature LR, no wd) */
-                wubu_adamw_range_simd(m->params + base + pos, m->opt_m + base + pos,
-                                      m->opt_v + base + pos, grad + base + pos, m->cfg.n_heads,
-                                      clip_scale, beta1, beta2, inv_bc2, step_lr * curv_lr_scale, eps, 1.0, false);
-                pos += m->cfg.n_heads;
-            }
-            if (m->cfg.adaptive_tangent_beta != 0u && pos == m->lo_tangent_beta_raw) {
-                wubu_adamw_range_simd(m->params + base + pos, m->opt_m + base + pos,
-                                      m->opt_v + base + pos, grad + base + pos, 1u,
-                                      clip_scale, beta1, beta2, inv_bc2, step_lr, eps, 1.0, false);
-                pos += 1u;
-            }
-            if (m->cfg.attn_window > 0u && m->cfg.attn_qk_norm != 0u && pos == m->lo_qk_scale_attn) {
-                wubu_adamw_range_simd(m->params + base + pos, m->opt_m + base + pos,
-                                      m->opt_v + base + pos, grad + base + pos, m->cfg.n_heads,
-                                      clip_scale, beta1, beta2, inv_bc2, step_lr, eps, 1.0, false);
-                pos += m->cfg.n_heads;
-            }
-            if (m->cfg.head_gate != 0u && pos == m->lo_w_hgate) {
-                const size_t hg_w_len = (size_t)m->cfg.n_heads * (size_t)m->cfg.d_model;
-                wubu_adamw_range_simd(m->params + base + pos, m->opt_m + base + pos,
-                                      m->opt_v + base + pos, grad + base + pos, hg_w_len,
-                                      clip_scale, beta1, beta2, inv_bc2, step_lr, eps, wd_mul, do_wd);
-                pos += hg_w_len;
-                wubu_adamw_range_simd(m->params + base + pos, m->opt_m + base + pos,
-                                      m->opt_v + base + pos, grad + base + pos, m->cfg.n_heads,
-                                      clip_scale, beta1, beta2, inv_bc2, step_lr, eps, 1.0, false);
-                pos += m->cfg.n_heads;
-            }
-            if (m->cfg.value_res != 0u && pos == m->lo_vres_alpha) {
-                wubu_adamw_range_simd(m->params + base + pos, m->opt_m + base + pos,
-                                      m->opt_v + base + pos, grad + base + pos, 1u,
-                                      clip_scale, beta1, beta2, inv_bc2, step_lr, eps, 1.0, false);
-                pos += 1u;
-            }
-            if (m->cfg.res_scale != 0u && pos == m->lo_res_ssm) {
-                const size_t rs_len = 2u * (size_t)m->cfg.d_model;
-                wubu_adamw_range_simd(m->params + base + pos, m->opt_m + base + pos,
-                                      m->opt_v + base + pos, grad + base + pos, rs_len,
-                                      clip_scale, beta1, beta2, inv_bc2, step_lr, eps, 1.0, false);
-                pos += rs_len;
-            }
-            if (pos < m->layer_stride) {
-                wubu_adamw_range_simd(m->params + base + pos, m->opt_m + base + pos,
-                                      m->opt_v + base + pos, grad + base + pos, m->layer_stride - pos,
-                                      clip_scale, beta1, beta2, inv_bc2, step_lr, eps, 1.0, false);
-            }
-        }
-    }
-
-    /* 3. Tail: ln_f (no wd), optional untied lm_w (wd), lm_b + MTP + Patch (no wd) */
-    wubu_adamw_range_simd(m->params + m->off_ln_f, m->opt_m + m->off_ln_f, m->opt_v + m->off_ln_f,
-                          grad + m->off_ln_f, m->cfg.d_model,
-                          clip_scale, beta1, beta2, inv_bc2, step_lr, eps, 1.0, false);
-    if (m->cfg.tie_embeddings == 0u) {
-        if (m->cfg.lm_rank > 0u && m->off_lm_up != SIZE_MAX) {
-            const size_t rlm = (size_t)m->cfg.lm_rank;
-            const size_t Vv = (size_t)m->cfg.vocab_size;
-            wubu_adamw_range_simd(m->params + m->off_lm_up, m->opt_m + m->off_lm_up, m->opt_v + m->off_lm_up,
-                                  grad + m->off_lm_up, rlm * m->cfg.d_model,
-                                  clip_scale, beta1, beta2, inv_bc2, step_lr, eps, wd_mul, do_wd);
-            wubu_adamw_range_simd(m->params + m->off_lm_dn, m->opt_m + m->off_lm_dn, m->opt_v + m->off_lm_dn,
-                                  grad + m->off_lm_dn, Vv * rlm,
-                                  clip_scale, beta1, beta2, inv_bc2, step_lr, eps, wd_mul, do_wd);
-        } else {
-            wubu_adamw_range_simd(m->params + m->off_lm_w, m->opt_m + m->off_lm_w, m->opt_v + m->off_lm_w,
-                                  grad + m->off_lm_w, m->off_lm_b - m->off_lm_w,
-                                  clip_scale, beta1, beta2, inv_bc2, step_lr, eps, wd_mul, do_wd);
-        }
-    }
-    wubu_adamw_range_simd(m->params + m->off_lm_b, m->opt_m + m->off_lm_b, m->opt_v + m->off_lm_b,
-                          grad + m->off_lm_b, m->n_params - m->off_lm_b,
-                          clip_scale, beta1, beta2, inv_bc2, step_lr, eps, 1.0, false);
-    if (!m->cfg.euclidean_mode) {
-        for (size_t l = 0; l < L_phys; l++) {
-            size_t base = m->off_layers + l * m->layer_stride;
-            size_t c_idx = base + m->lo_alpha_c;
-            if (m->params[c_idx] < -4.0f) m->params[c_idx] = -4.0f;
-            if (m->params[c_idx] >  4.0f) m->params[c_idx] =  4.0f;
-            if (m->cfg.per_head_curv != 0u) {
-                for (uint32_t h = 0; h < m->cfg.n_heads; h++) {
-                    size_t hi = base + m->lo_alpha_c_heads + (size_t)h;
-                    if (m->params[hi] < -4.0f) m->params[hi] = -4.0f;
-                    if (m->params[hi] >  4.0f) m->params[hi] =  4.0f;
-                }
-            }
-        }
-    }
     /* Norm-aware MuonIO row-RMS clipping on embeddings and lm_head (W2500-0519) */
     if (tcfg && tcfg->muon_io_clip > 0.0) {
         wubu_muon_io_scale(m->params + m->off_emb, m->cfg.vocab_size, m->cfg.d_model, tcfg->muon_io_clip);

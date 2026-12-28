@@ -236,7 +236,7 @@ static void anti_test_gpu_model_step(const AntiCfg *cfg, AntiResults *res)
     WuBuGpuModelStepResult gr;
     memset(&gr, 0, sizeof(gr));
     int rc = wubu_gpu_model_train_step(&m, tokens, n_tokens,
-                                       (size_t)m.cfg.ctx_len, 0.01, 1.0, &gr);
+                                       (size_t)m.cfg.ctx_len, 0.01, 1.0, NULL, &gr);
     res->gpu = gr;
     res->gpu_ok = (rc == 0 && gr.finite);
     CHECK(rc == 0 && gr.finite, "GPU backend real model step is finite");
@@ -247,7 +247,7 @@ static void anti_test_gpu_model_step(const AntiCfg *cfg, AntiResults *res)
 
     WuBuGpuModelStepResult shortr;
     memset(&shortr, 0, sizeof(shortr));
-    if (wubu_gpu_model_train_step(&m, tokens, 4u, 16u, 0.01, 1.0, &shortr) != 0) {
+    if (wubu_gpu_model_train_step(&m, tokens, 4u, 16u, 0.01, 1.0, NULL, &shortr) != 0) {
         res->short_seq_rejected = 1;
     }
     CHECK(res->short_seq_rejected == 1,
