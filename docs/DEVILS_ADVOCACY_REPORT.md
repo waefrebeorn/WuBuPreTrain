@@ -688,3 +688,66 @@ rejected) is unchanged and still fails on `b8aecbd`.
 - **D10 / D11 / D12**: `CONFIRMED_WEAKNESS`.
 - **Long-context NIAH / RULER**: `CONFIRMED_WEAKNESS` (2/4 = 50%, one-sided
   `p = 0.2617`).
+
+---
+
+## Phase 20 Lane 17 — Independent Red-Team of Lane 15 Frontier Fixes
+
+Scope: `feat/phase20-l17-redteam-frontier-fixes`, branched from the finished
+Lane 15 commit `b7dd60d` on `feat/phase20-l15-frontier-gauntlet-fixes`.
+The Lane 15 self-report was not trusted: the six `RT-L11-1..6` fixes were
+audited directly against `git show b7dd60d`, then probed with planted bad
+reports and rerun. The Phase 20 Lane 15 worktree was not edited.
+
+### What held up
+
+- **Lane 9 content was preserved.** Comparing the function inventory of
+  `b8aecbd` with `b7dd60d` showed zero removed definitions in
+  `scripts/wubu_frontier_gauntlet.py` and `scripts/wubu_qwen_eval.py`; only
+  additions (`constant_answer_baseline_pct`, `validate_wilson_detail`,
+  `macro_wilson_bounds`, `report_checkpoint_digest`,
+  `verify_checkpoint_binding`).
+- **RT-L11-1** (`validate_wilson_detail` recomputation from `correct/n`) and
+  **RT-L11-2** (`constant_answer_baseline_pct` distinct from random) reject the
+  planted fixtures they target.
+- **RT-L11-5 / RT-L11-6**: compact Qwen rows carry `checkpoint_sha256`; replay
+  rejects a mutated or deleted checkpoint (`WUBU_E_HASH_MISMATCH` /
+  `WUBU_E_ARTIFACT_MISSING`), and rejects a manifest whose
+  `checkpoint_sha256` was tampered with.
+
+### Confirmed residual weaknesses (closed on this branch)
+
+| ID | Confirmed fail-open on `b7dd60d` | Evidence | Lane 17 fix |
+| --- | --- | --- | --- |
+| RT-L17-1 | Frontier planted gate fails open when `candidate_ci95_lower_pct` is omitted: a detail with `planted_failure: {"gate_passed": true}` validated with no problems even with random/constant controls set to 99/99. `rejected_as_planted` was never validated, so a missing or contradictory rejection verdict passed. | `validate_report(...) -> []` for `{"gate_passed": true}` and for `{"gate_passed": true, "random_baseline_pct": 99.0, "constant_baseline_pct": 99.0}`. | `validate_report` now requires boolean `gate_passed` and `rejected_as_planted` (complementary), finite random/constant controls, and a finite `candidate_ci95_lower_pct` matching the Wilson lower bound for every scored metric. |
+| RT-L17-2 | The `statistical: false` escape hatch was still open through the `source` label: a scored metric could set `source: "wubuos_smoke"` and skip all CI/planted checks. | Detail `{statistical: false, source: "wubuos_smoke"}` on metric `mmlu_pro` validated with `[]`. | `validate_report` now checks suite-metric membership (`SUITE_TARGET_METRICS`) and requires the *metric name and source* to both be the non-statistical smoke gate. |
+| RT-L17-3 | Qwen `multipl_e` validator accepted a row with no `language_counts`, falling back to a micro Wilson interval; it also accepted `language_counts` whose macro mean disagreed with the reported score. | Dropping `language_counts` and using micro-consistent `4/8` counts validated; inconsistent per-language counts validated. | `validate_benchmark_row` now requires non-empty `language_counts` for `multipl_e`, verifies per-language counts sum to `correct/n`, and requires the reported score to equal the per-language macro mean. |
+| RT-L17-4 | The Lane 15 alignment of `test_qwen_validator_rejects_score_outside_wilson_interval` (writing micro bounds into the fixed macro row) weakened the R4 regression: rejection came from the bounds-vs-counts mismatch, so the test could not detect removal of the score-inside-interval check. | Simulating removal of the score-inside-interval check left the old test passing; the tightened test fails against that mutant and against `b8aecbd`. | The test now keeps bounds consistent with counts and moves only the score outside the interval, asserting the `outside its own Wilson interval` rejection; separate tests pin missing `language_counts` and macro-mean mismatch. |
+
+### Re-run in this worktree
+
+- `python3 tests/test_frontier_gauntlet_redteam.py` → before new regressions,
+  8/8 PASS; with the Lane 17 regressions, **13/13 PASS**.
+- Pointed at the unfixed `b7dd60d` blobs (`WUBU_REDTEAM_FRONTIER_MODULE` /
+  `WUBU_REDTEAM_QWEN_MODULE`): **5 failures** (the new RT-L17 regressions),
+  confirming they fail on the bad behavior.
+- `python3 tests/test_frontier_gauntlet_contract.py` → **5/5 PASS**.
+- `python3 scripts/wubu_frontier_gauntlet.py --self-test` → **44/44 PASS**.
+- `python3 scripts/wubu_qwen_eval.py --self-test` → **PASS**.
+
+### What was not rerun
+
+- No `scripts/wubu_regression_eval.sh` (forbidden by the lane),
+  `make test`, or `make san`.
+- No installed frontier harness (`lm_eval`, `evalplus`, `livecodebench`,
+  `swebench`, RULER) and no frontier score; the offline smoke numbers are not
+  benchmark results.
+- No additional live web research was required: the Wilson and planted-control
+  definitions were audited from the in-repo formula and existing Lane 11
+  sources; no source was fabricated.
+
+### Verdicts left unchanged
+
+- **D10 / D11 / D12**: `CONFIRMED_WEAKNESS`.
+- **Long-context NIAH / RULER**: `CONFIRMED_WEAKNESS` (2/4 = 50%, one-sided
+  `p = 0.2617`).

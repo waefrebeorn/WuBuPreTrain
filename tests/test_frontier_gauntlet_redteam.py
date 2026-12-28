@@ -151,6 +151,21 @@ def _wilson_detail(**overrides) -> dict:
     return detail
 
 
+def _exact_wilson_detail(planted=None) -> dict:
+    interval = GAUNTLET.wilson_ci95(1, 8)
+    if planted is None:
+        planted = GAUNTLET.metric_record(
+            interval["score_pct"], 1, 8, 10.0, 25.0, "lm_eval"
+        )["planted_failure"]
+    return {
+        "value": interval["score_pct"],
+        "source": "lm_eval",
+        "statistical": True,
+        "ci95": interval,
+        "planted_failure": planted,
+    }
+
+
 class FrontierWilsonValidationRedTeam(unittest.TestCase):
     def setUp(self):
         if not _frontier_hardening_present():
@@ -215,6 +230,55 @@ class FrontierWilsonValidationRedTeam(unittest.TestCase):
                 for problem in problems),
             "validator accepted statistical=false to bypass the CI/planted gate: %r"
             % (problems,),
+        )
+
+    def test_validator_rejects_planted_gate_without_controls(self):
+        cfg, report = _frontier_live_report(self.tmp)
+        detail = _exact_wilson_detail(planted={"gate_passed": True})
+        tampered = _rewrite_suite_metric(
+            report, "mmlu_pro", detail["value"], detail
+        )
+        problems = GAUNTLET.validate_report(
+            tampered, cfg, check_validation_block=False
+        )
+        self.assertTrue(
+            any("controls are missing" in problem for problem in problems),
+            "validator accepted a planted gate with no random/constant controls: %r"
+            % (problems,),
+        )
+
+    def test_validator_rejects_planted_gate_without_rejection_verdict(self):
+        cfg, report = _frontier_live_report(self.tmp)
+        planted = dict(_exact_wilson_detail()["planted_failure"])
+        planted.pop("rejected_as_planted", None)
+        detail = _exact_wilson_detail(planted=planted)
+        tampered = _rewrite_suite_metric(
+            report, "mmlu_pro", detail["value"], detail
+        )
+        problems = GAUNTLET.validate_report(
+            tampered, cfg, check_validation_block=False
+        )
+        self.assertTrue(
+            any("rejection verdict is missing" in problem for problem in problems),
+            "validator accepted a planted gate without its rejection verdict: %r"
+            % (problems,),
+        )
+
+    def test_validator_rejects_non_smoke_metric_relabeled_as_smoke(self):
+        cfg, report = _frontier_live_report(self.tmp)
+        detail = _exact_wilson_detail()
+        detail["statistical"] = False
+        detail["source"] = "wubuos_smoke"
+        tampered = _rewrite_suite_metric(
+            report, "mmlu_pro", detail["value"], detail
+        )
+        problems = GAUNTLET.validate_report(
+            tampered, cfg, check_validation_block=False
+        )
+        self.assertTrue(
+            any("statistical=false" in problem for problem in problems),
+            "validator accepted statistical=false on a scored metric relabeled "
+            "as a smoke source: %r" % (problems,),
         )
 
 
@@ -284,16 +348,70 @@ class QwenRedTeamScorecard(unittest.TestCase):
 
     def test_qwen_validator_rejects_score_outside_wilson_interval(self):
         row = _qwen_multipl_e_row()
-        micro = QWEN.wilson_ci95_bounds(row["correct"], row["n"])
+        row["kind"] = "mc"
+        row.pop("language_counts", None)
+        row.pop("language_pass_at_1", None)
+        row.pop("languages", None)
+        row["correct"] = 4
+        row["n"] = 8
+        row["pass_at_1"] = 50.0
+        micro = QWEN.wilson_ci95_bounds(4, 8)
         row["ci95_lower_pct"] = micro["lower"]
         row["ci95_upper_pct"] = micro["upper"]
         row["ci95_half_width"] = micro["half_width"]
         row["ci95_method"] = micro["method"]
-        try:
+        row["planted_failure"] = QWEN.planted_failure_check(
+            4, 8, 0.0, 0.0, bounds=micro, score_pct=50.0
+        )
+        row["accuracy"] = 99.0
+        with self.assertRaises(QWEN.AuditError) as raised:
+            QWEN.validate_benchmark_row("mmlu_pro", row, QWEN.QwenEvalConfig())
+        self.assertIn("outside its own Wilson interval", str(raised.exception))
+
+    def test_multipl_e_requires_language_counts(self):
+        row = _qwen_multipl_e_row()
+        row.pop("language_counts", None)
+        row.pop("language_pass_at_1", None)
+        row.pop("languages", None)
+        row["correct"] = 4
+        row["n"] = 8
+        row["pass_at_1"] = 50.0
+        row["accuracy"] = 50.0
+        micro = QWEN.wilson_ci95_bounds(4, 8)
+        row["ci95_lower_pct"] = micro["lower"]
+        row["ci95_upper_pct"] = micro["upper"]
+        row["ci95_half_width"] = micro["half_width"]
+        row["ci95_method"] = micro["method"]
+        row["planted_failure"] = QWEN.planted_failure_check(
+            4, 8, 0.0, 0.0, bounds=micro, score_pct=50.0
+        )
+        with self.assertRaises(QWEN.AuditError) as raised:
             QWEN.validate_benchmark_row("multipl_e", row, QWEN.QwenEvalConfig())
-        except QWEN.AuditError:
-            return
-        self.fail("validate_benchmark_row accepted a score outside its Wilson interval")
+        self.assertIn("language counts", str(raised.exception))
+
+    def test_multipl_e_rejects_score_not_equal_to_macro_mean(self):
+        row = _qwen_multipl_e_row()
+        row["language_counts"] = {
+            "python": {"correct": 4, "n": 8},
+            "java": {"correct": 4, "n": 8},
+        }
+        row["language_pass_at_1"] = {"python": 50.0, "java": 50.0}
+        row["correct"] = 8
+        row["n"] = 16
+        row["pass_at_1"] = 60.0
+        row["accuracy"] = 60.0
+        row.pop("gap_pp", None)
+        macro = QWEN.macro_wilson_bounds([(4, 8), (4, 8)])
+        row["ci95_lower_pct"] = macro["lower"]
+        row["ci95_upper_pct"] = macro["upper"]
+        row["ci95_half_width"] = macro["half_width"]
+        row["ci95_method"] = macro["method"]
+        row["planted_failure"] = QWEN.planted_failure_check(
+            8, 16, 0.0, 0.0, bounds=macro, score_pct=60.0
+        )
+        with self.assertRaises(QWEN.AuditError) as raised:
+            QWEN.validate_benchmark_row("multipl_e", row, QWEN.QwenEvalConfig())
+        self.assertIn("macro mean", str(raised.exception))
 
     def test_compact_scorecard_rows_bind_checkpoint_digest(self):
         report = QWEN.synthetic_report(tasks=["mmlu_pro"], n=8)

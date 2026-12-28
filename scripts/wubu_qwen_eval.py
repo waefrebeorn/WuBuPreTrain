@@ -787,8 +787,18 @@ def validate_benchmark_row(task, row, config, path=None):
                                  "correct must be an integer in [0, n], got %r"
                                  % (correct,))
             language_counts = row.get("language_counts")
+            tolerance = max(config.qwen_eval_oracle_tolerance, 1e-4)
+            if task == "multipl_e" and not (
+                    isinstance(language_counts, dict) and language_counts):
+                raise AuditError("WUBU_E_SCHEMA_MISSING_KEY",
+                                 path + ".language_counts",
+                                 "multipl_e row must carry per-language counts "
+                                 "for the macro Wilson interval")
             if isinstance(language_counts, dict) and language_counts:
                 counts = []
+                total_correct = 0
+                total_n = 0
+                rate_sum = 0.0
                 for language in sorted(language_counts):
                     stats = language_counts[language]
                     if not isinstance(stats, dict):
@@ -803,10 +813,21 @@ def validate_benchmark_row(task, row, config, path=None):
                                          "%s.language_counts.%s" % (path, language),
                                          "language count must satisfy 0 <= correct <= n")
                     counts.append((lang_correct, lang_n))
+                    total_correct += lang_correct
+                    total_n += lang_n
+                    rate_sum += 100.0 * float(lang_correct) / float(lang_n)
+                if total_correct != correct or total_n != n:
+                    raise AuditError("WUBU_E_METRIC_NONFINITE",
+                                     path + ".language_counts",
+                                     "per-language counts must sum to correct/n")
+                macro_mean = rate_sum / float(len(counts))
+                if abs(float(score) - macro_mean) > tolerance:
+                    raise AuditError("WUBU_E_HASH_MISMATCH", path + ".accuracy",
+                                     "reported score %r is not the per-language "
+                                     "macro mean %r" % (score, macro_mean))
                 expected_bounds = macro_wilson_bounds(counts)
             else:
                 expected_bounds = wilson_ci95_bounds(correct, n)
-            tolerance = max(config.qwen_eval_oracle_tolerance, 1e-4)
             for field, key in (("ci95_lower_pct", "lower"),
                                ("ci95_upper_pct", "upper")):
                 if abs(float(row[field]) - expected_bounds[key]) > tolerance:
@@ -1684,6 +1705,10 @@ def synthetic_report(tasks=None, source="offline", n=8):
             row["sample_failures"] = [
                 {"task_id": "synthetic_%d" % index,
                  "error": "AssertionError: synthetic failure fixture"}]
+        if TASK_SPECS[task]["kind"] == "multipl_e":
+            row["pass_at_1"] = score
+            row["language_counts"] = {
+                "synthetic": {"correct": correct, "n": n}}
         rows[task] = row
     return {
         "harness": "wubu_qwen_eval",
