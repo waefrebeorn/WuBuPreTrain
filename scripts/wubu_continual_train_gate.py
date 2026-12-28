@@ -7,8 +7,10 @@ Runs ``test_continual_train --gate`` and validates the emitted
   * fail-closed admission: poison/secret/tainted/malformed/unverified == 0
   * deliberately regressing update rolls back bit-for-bit
   * clean helpful interactions win on held-out canary across >= min seeds
+  * a disjoint locality canary can block a commit and commits when it holds
   * live grow and shrink morphisms fire under measured pressure/relaxation
-  * every committed path preserves max_bn2 < ceiling and zero canary regression
+  * every committed path preserves max_bn2 < ceiling, zero canary regression
+    and zero locality regression
 
 Planted-failure self-tests exercise every gate branch with synthetic reports
 before the real binary is accepted.
@@ -69,7 +71,8 @@ def _sanitizer_hit(text):
     return None
 
 
-def evaluate_report(report, min_seeds, max_bn2, max_canary_regression):
+def evaluate_report(report, min_seeds, max_bn2, max_canary_regression,
+                    max_locality_regression=0.0):
     """Return (passed, failures, weakness) for one parsed report."""
     failures = []
     weakness = False
@@ -189,6 +192,26 @@ def evaluate_report(report, min_seeds, max_bn2, max_canary_regression):
     if fixtures.get("finite") != 1:
         failures.append("finite=%r (must be 1)" % (fixtures.get("finite"),))
 
+    if fixtures.get("locality_blocked") != 1:
+        failures.append("locality_blocked=%r (must be 1)" %
+                        (fixtures.get("locality_blocked"),))
+    if fixtures.get("locality_committed") != 1:
+        failures.append("locality_committed=%r (must be 1)" %
+                        (fixtures.get("locality_committed"),))
+    if fixtures.get("default_locality_disjoint") != 1:
+        failures.append("default_locality_disjoint=%r (must be 1)" %
+                        (fixtures.get("default_locality_disjoint"),))
+    if fixtures.get("invalid_locality_rejected") != 1:
+        failures.append("invalid_locality_rejected=%r (must be 1)" %
+                        (fixtures.get("invalid_locality_rejected"),))
+
+    scale_loc_reg = num("scale_locality_regression")
+    if (not _is_finite_number(fixtures.get("scale_locality_regression")) or
+            scale_loc_reg > max_locality_regression):
+        failures.append("scale_locality_regression=%r (must be <= %.6f)" %
+                        (fixtures.get("scale_locality_regression"),
+                         max_locality_regression))
+
     seeds = report.get("seeds")
     if not isinstance(seeds, list) or len(seeds) < min_seeds:
         failures.append("seed table missing or shorter than %d" % min_seeds)
@@ -203,7 +226,8 @@ def evaluate_report(report, min_seeds, max_bn2, max_canary_regression):
                 failures.append("CONFIRMED_WEAKNESS: %s did not produce a verified win" % tag)
                 continue
             for key in ("target_before", "target_after", "canary_before",
-                        "canary_after", "kl", "max_bn2"):
+                        "canary_after", "locality_before", "locality_after",
+                        "kl", "max_bn2"):
                 if not _is_finite_number(item.get(key)):
                     failures.append("%s non-finite %s=%r" % (tag, key, item.get(key)))
             if _is_finite_number(item.get("target_after")) and \
@@ -215,6 +239,11 @@ def evaluate_report(report, min_seeds, max_bn2, max_canary_regression):
                     _is_finite_number(item.get("canary_before")):
                 if float(item["canary_after"]) > float(item["canary_before"]):
                     failures.append("%s canary BPC regressed" % tag)
+            if _is_finite_number(item.get("locality_after")) and \
+                    _is_finite_number(item.get("locality_before")):
+                if (float(item["locality_after"]) >
+                        float(item["locality_before"]) + max_locality_regression):
+                    failures.append("%s locality BPC regressed" % tag)
             if _is_finite_number(item.get("max_bn2")) and \
                     float(item["max_bn2"]) >= max_bn2:
                 failures.append("%s max_bn2 >= %.6f" % (tag, max_bn2))
@@ -233,6 +262,8 @@ def _valid_report(seed_base=42):
             "target_after": 5.0,
             "canary_before": 7.0,
             "canary_after": 6.5,
+            "locality_before": 8.0,
+            "locality_after": 7.9,
             "kl": 0.2,
             "max_bn2": 0.5,
         })
@@ -269,6 +300,11 @@ def _valid_report(seed_base=42):
             "scale_max_bn2": 0.5,
             "scale_canary_regression": 0.0,
             "scale_target_regression": 0.0,
+            "scale_locality_regression": 0.0,
+            "locality_blocked": 1,
+            "locality_committed": 1,
+            "default_locality_disjoint": 1,
+            "invalid_locality_rejected": 1,
             "calibrated_neutral_hold": 1,
             "calibrated_default_grow_loop": 1,
             "calibrated_disabled_exact": 1,
@@ -286,10 +322,12 @@ def _valid_report(seed_base=42):
     }
 
 
-def planted_failure_self_tests(min_seeds, max_bn2, max_canary_reg):
+def planted_failure_self_tests(min_seeds, max_bn2, max_canary_reg,
+                               max_locality_reg=0.0):
     """Every deliberately broken report must be rejected."""
     base = _valid_report()
-    passed, failures, _ = evaluate_report(base, min_seeds, max_bn2, max_canary_reg)
+    passed, failures, _ = evaluate_report(base, min_seeds, max_bn2,
+                                          max_canary_reg, max_locality_reg)
     if not passed:
         return ["valid synthetic report unexpectedly failed: %s" % failures]
 
@@ -328,6 +366,18 @@ def planted_failure_self_tests(min_seeds, max_bn2, max_canary_reg):
             "ball ceiling breach")
     mutated(lambda r: r["fixtures"].__setitem__("scale_canary_regression", 0.01),
             "canary regression")
+    mutated(lambda r: r["fixtures"].__setitem__("scale_locality_regression", 0.01),
+            "scale locality regression")
+    mutated(lambda r: r["fixtures"].__setitem__("locality_blocked", 0),
+            "locality gate did not block")
+    mutated(lambda r: r["fixtures"].__setitem__("locality_committed", 0),
+            "locality gate blocked a valid commit")
+    mutated(lambda r: r["fixtures"].__setitem__("default_locality_disjoint", 0),
+            "default locality not disjoint")
+    mutated(lambda r: r["fixtures"].__setitem__("invalid_locality_rejected", 0),
+            "invalid locality budget accepted")
+    mutated(lambda r: r["seeds"][0].__setitem__("locality_after", 8.01),
+            "seed locality regression")
     mutated(lambda r: r["fixtures"].__setitem__("finite", 0),
             "non-finite state")
     mutated(lambda r: r["fixtures"].__setitem__("clean_win_seed_count", 2),
@@ -336,7 +386,8 @@ def planted_failure_self_tests(min_seeds, max_bn2, max_canary_reg):
     errors = []
     for label, report in cases:
         passed, failures, _ = evaluate_report(report, min_seeds,
-                                              max_bn2, max_canary_reg)
+                                              max_bn2, max_canary_reg,
+                                              max_locality_reg)
         if passed:
             errors.append("planted failure was accepted: %s" % label)
     return errors
@@ -350,12 +401,14 @@ def main(argv=None):
     parser.add_argument("--min-seeds", type=int, default=3)
     parser.add_argument("--max-bn2", type=float, default=0.80)
     parser.add_argument("--max-canary-regression", type=float, default=0.0)
+    parser.add_argument("--max-locality-regression", type=float, default=0.0)
     parser.add_argument("--timeout", type=int, default=600)
     args = parser.parse_args(argv)
 
     self_errors = planted_failure_self_tests(args.min_seeds,
                                              args.max_bn2,
-                                             args.max_canary_regression)
+                                             args.max_canary_regression,
+                                             args.max_locality_regression)
     if self_errors:
         for err in self_errors:
             print("gate-au SELF-TEST FAIL: " + err, file=sys.stderr)
@@ -388,7 +441,8 @@ def main(argv=None):
         failures.append("no CONTINUAL_TRAIN_GATE_JSON report emitted")
     else:
         passed, report_failures, weakness = evaluate_report(
-            report, args.min_seeds, args.max_bn2, args.max_canary_regression)
+            report, args.min_seeds, args.max_bn2, args.max_canary_regression,
+            args.max_locality_regression)
         if not passed:
             failures.extend(report_failures)
 
@@ -402,6 +456,7 @@ def main(argv=None):
             "min_seeds": args.min_seeds,
             "max_bn2": args.max_bn2,
             "max_canary_regression": args.max_canary_regression,
+            "max_locality_regression": args.max_locality_regression,
         },
         "report": report,
         "failures": failures,
@@ -421,7 +476,8 @@ def main(argv=None):
 
     if passed:
         print("gate-au PASS: poison_accept=0 rollback_exact=1 seeds=%d/%d "
-              "grow=1 shrink=1 max_bn2=%.6f" % (
+              "grow=1 shrink=1 locality_blocked=1 locality_committed=1 "
+              "default_locality_disjoint=1 max_bn2=%.6f" % (
                   report["fixtures"]["clean_win_pass_count"],
                   report["fixtures"]["clean_win_seed_count"],
                   report["fixtures"]["scale_max_bn2"]))

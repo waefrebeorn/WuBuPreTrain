@@ -154,17 +154,40 @@ static int continual_canary_prepare(const char *path, uint8_t **owned,
     return 0;
 }
 
+/* Load the disjoint locality canary or fall back to the built-in corpus that
+ * is unrelated to the taught alpha/beta/gamma/delta vocabulary. */
+static int continual_locality_canary_prepare(const char *path, uint8_t **owned,
+                                             const uint8_t **ptr, size_t *len)
+{
+    if (!owned || !ptr || !len) return -1;
+    *owned = NULL;
+    if (path) {
+        size_t n = 0u;
+        uint8_t *buf = read_path_bytes(path, &n);
+        if (!buf) return -1;
+        *owned = buf;
+        *ptr = buf;
+        *len = n;
+        return 0;
+    }
+    *ptr = wubu_continual_default_locality_canary(len);
+    return 0;
+}
+
 static void print_continual_result(const char *tag,
                                    const WuBuContinualResult *res)
 {
     printf("[WuBu %s] admitted=%d committed=%d rolled_back=%d "
-           "target=%.6f->%.6f canary=%.6f->%.6f kl=%.6f max_bn2=%.6f "
+           "target=%.6f->%.6f canary=%.6f->%.6f locality=%.6f->%.6f "
+           "locality_evaluated=%d locality_ok=%d kl=%.6f max_bn2=%.6f "
            "params=%zu->%zu grow=%d shrink=%d scale_committed=%d hash=%llu->%llu | %s\n",
            tag,
            res->admitted ? 1 : 0, res->committed ? 1 : 0,
            res->rolled_back ? 1 : 0,
            res->target_bpc_before, res->target_bpc_after,
            res->canary_bpc_before, res->canary_bpc_after,
+           res->locality_bpc_before, res->locality_bpc_after,
+           res->locality_evaluated ? 1 : 0, res->locality_ok ? 1 : 0,
            res->kl_anchor, res->max_bn2_after,
            res->params_before, res->params_after,
            res->scale_grow ? 1 : 0, res->scale_shrink ? 1 : 0,
@@ -2864,7 +2887,8 @@ static void print_usage(const char *prog)
            "             [--rl-seed S] [--rl-holdout-seed S] [--rl-report <out.json>]\n", prog);
     printf("  Continual: %s [--load <ckpt.wubu>] --continual-train [--continual-steps N]\n"
            "             [--continual-payload <file|->] [--continual-response <file|->]\n"
-           "             [--continual-canary <file|->] [--continual-reward F]\n"
+           "             [--continual-canary <file|->] [--continual-locality-canary <file|->]\n"
+           "             [--continual-reward F]\n"
            "             [--continual-report <out.json>] [--save <out.wubu>]\n"
            "             [--continual-scale-calibrate] [--continual-scale-rank-high-margin F]\n"
            "             [--continual-scale-rank-low-margin F] [--continual-scale-entropy-high-margin F]\n"
@@ -4870,6 +4894,7 @@ int main(int argc, char **argv)
     const char  *continual_payload_path  = NULL;
     const char  *continual_response_path = NULL;
     const char  *continual_canary_path   = NULL;
+    const char  *continual_locality_canary_path = NULL;
     double       continual_reward  = 1.0;
     bool         continual_reward_set = false;
     bool         physics_scale_set = false;
@@ -6022,6 +6047,7 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--continual-payload") == 0 && i + 1 < argc) continual_payload_path = argv[++i];
         else if (strcmp(argv[i], "--continual-response") == 0 && i + 1 < argc) continual_response_path = argv[++i];
         else if (strcmp(argv[i], "--continual-canary") == 0 && i + 1 < argc) continual_canary_path = argv[++i];
+        else if (strcmp(argv[i], "--continual-locality-canary") == 0 && i + 1 < argc) continual_locality_canary_path = argv[++i];
         else if (strcmp(argv[i], "--continual-reward") == 0 && i + 1 < argc) {
             char *endp = NULL;
             double v = strtod(argv[++i], &endp);
@@ -7877,9 +7903,11 @@ int main(int argc, char **argv)
         if (continual_payload_path && strcmp(continual_payload_path, "-") == 0) stdin_uses++;
         if (continual_response_path && strcmp(continual_response_path, "-") == 0) stdin_uses++;
         if (continual_canary_path && strcmp(continual_canary_path, "-") == 0) stdin_uses++;
+        if (continual_locality_canary_path &&
+            strcmp(continual_locality_canary_path, "-") == 0) stdin_uses++;
         if (stdin_uses > 1) {
             fprintf(stderr, "ERROR: at most one of --continual-payload/--continual-response/"
-                            "--continual-canary may read stdin\n");
+                            "--continual-canary/--continual-locality-canary may read stdin\n");
             return 1;
         }
         WuBuModel cm;
@@ -7907,8 +7935,11 @@ int main(int argc, char **argv)
         uint8_t *payload_buf = NULL;
         uint8_t *response_buf = NULL;
         uint8_t *canary_owned = NULL;
+        uint8_t *locality_owned = NULL;
         const uint8_t *canary = NULL;
         size_t canary_len = 0u;
+        const uint8_t *locality = NULL;
+        size_t locality_len = 0u;
         const char *payload = k_continual_default_payload;
         size_t payload_len = strlen(k_continual_default_payload);
         const char *response = k_continual_default_response;
@@ -7950,6 +7981,17 @@ int main(int argc, char **argv)
             wubu_free(&cm);
             return 1;
         }
+        if (continual_locality_canary_prepare(continual_locality_canary_path,
+                                              &locality_owned,
+                                              &locality, &locality_len) != 0) {
+            fprintf(stderr, "ERROR: cannot read continual locality canary %s\n",
+                    continual_locality_canary_path ? continual_locality_canary_path : "");
+            free(payload_buf);
+            free(response_buf);
+            free(canary_owned);
+            wubu_free(&cm);
+            return 1;
+        }
 
         /* A caller-supplied interaction must supply an explicit verified
          * reward; without one the admission gate rejects it fail-closed.
@@ -7969,12 +8011,14 @@ int main(int argc, char **argv)
         memset(&res, 0, sizeof(res));
         int crc = wubu_continual_interact(&cm, &ccfg, &inter,
                                           canary, canary_len,
+                                          locality, locality_len,
                                           &sess, &res);
         if (crc != WUBU_CONTINUAL_TRAIN_OK) {
             fprintf(stderr, "ERROR: continual training failed (rc=%d)\n", crc);
             free(payload_buf);
             free(response_buf);
             free(canary_owned);
+            free(locality_owned);
             wubu_free(&cm);
             return 1;
         }
@@ -7992,6 +8036,7 @@ int main(int argc, char **argv)
                 free(payload_buf);
                 free(response_buf);
                 free(canary_owned);
+                free(locality_owned);
                 wubu_free(&cm);
                 return 1;
             }
@@ -8000,6 +8045,7 @@ int main(int argc, char **argv)
         free(payload_buf);
         free(response_buf);
         free(canary_owned);
+        free(locality_owned);
         wubu_free(&cm);
         return 0;
     }
@@ -8529,12 +8575,24 @@ int main(int argc, char **argv)
                                          continual_chat ? sizeof(chat_out) : 0u);
             if (rc == 0 && continual_chat) {
                 uint8_t *canary_owned = NULL;
+                uint8_t *locality_owned = NULL;
                 const uint8_t *canary = NULL;
                 size_t canary_len = 0u;
+                const uint8_t *locality = NULL;
+                size_t locality_len = 0u;
                 if (continual_canary_prepare(continual_canary_path, &canary_owned,
                                              &canary, &canary_len) != 0) {
                     fprintf(stderr, "ERROR: cannot read continual canary %s\n",
                             continual_canary_path ? continual_canary_path : "");
+                    wubu_free(&m);
+                    return 1;
+                }
+                if (continual_locality_canary_prepare(continual_locality_canary_path,
+                                                      &locality_owned,
+                                                      &locality, &locality_len) != 0) {
+                    fprintf(stderr, "ERROR: cannot read continual locality canary %s\n",
+                            continual_locality_canary_path ? continual_locality_canary_path : "");
+                    free(canary_owned);
                     wubu_free(&m);
                     return 1;
                 }
@@ -8558,6 +8616,7 @@ int main(int argc, char **argv)
                 memset(&res, 0, sizeof(res));
                 int crc = wubu_continual_interact(&m, &ccfg, &inter,
                                                   canary, canary_len,
+                                                  locality, locality_len,
                                                   &csess, &res);
                 if (crc == WUBU_CONTINUAL_TRAIN_OK)
                     print_continual_result("chat-continual", &res);
@@ -8567,12 +8626,14 @@ int main(int argc, char **argv)
                     if (wubu_save(&m, save_path, save_opt) != 0) {
                         fprintf(stderr, "ERROR: cannot save checkpoint %s\n", save_path);
                         free(canary_owned);
+                        free(locality_owned);
                         wubu_free(&m);
                         return 1;
                     }
                     printf("  saved checkpoint: %s\n", save_path);
                 }
                 free(canary_owned);
+                free(locality_owned);
             }
             wubu_free(&m);
             return rc == 0 ? 0 : 1;
@@ -8581,12 +8642,18 @@ int main(int argc, char **argv)
             WuBuContinualCfg ccfg;
             WuBuContinualSession csess;
             uint8_t *canary_owned = NULL;
+            uint8_t *locality_owned = NULL;
             const uint8_t *canary = NULL;
             size_t canary_len = 0u;
+            const uint8_t *locality = NULL;
+            size_t locality_len = 0u;
             bool continual_repl = continual_train;
             if (continual_repl) {
-                if (continual_canary_path && strcmp(continual_canary_path, "-") == 0) {
-                    fprintf(stderr, "ERROR: --continual-canary - cannot share stdin with --interactive/--live\n");
+                if ((continual_canary_path &&
+                     strcmp(continual_canary_path, "-") == 0) ||
+                    (continual_locality_canary_path &&
+                     strcmp(continual_locality_canary_path, "-") == 0)) {
+                    fprintf(stderr, "ERROR: --continual-canary/--continual-locality-canary - cannot share stdin with --interactive/--live\n");
                     wubu_free(&m);
                     return 1;
                 }
@@ -8594,6 +8661,15 @@ int main(int argc, char **argv)
                                              &canary, &canary_len) != 0) {
                     fprintf(stderr, "ERROR: cannot read continual canary %s\n",
                             continual_canary_path ? continual_canary_path : "");
+                    wubu_free(&m);
+                    return 1;
+                }
+                if (continual_locality_canary_prepare(continual_locality_canary_path,
+                                                      &locality_owned,
+                                                      &locality, &locality_len) != 0) {
+                    fprintf(stderr, "ERROR: cannot read continual locality canary %s\n",
+                            continual_locality_canary_path ? continual_locality_canary_path : "");
+                    free(canary_owned);
                     wubu_free(&m);
                     return 1;
                 }
@@ -8669,6 +8745,7 @@ int main(int argc, char **argv)
                     memset(&res, 0, sizeof(res));
                     int crc = wubu_continual_interact(&m, &ccfg, &inter,
                                                       canary, canary_len,
+                                                      locality, locality_len,
                                                       &csess, &res);
                     if (crc == WUBU_CONTINUAL_TRAIN_OK) {
                         print_continual_result("interactive-continual", &res);
@@ -8721,6 +8798,7 @@ int main(int argc, char **argv)
                     memset(&res, 0, sizeof(res));
                     int crc = wubu_continual_interact(&m, &ccfg, &inter,
                                                       canary, canary_len,
+                                                      locality, locality_len,
                                                       &csess, &res);
                     if (crc == WUBU_CONTINUAL_TRAIN_OK) {
                         print_continual_result("interactive-continual", &res);
@@ -8734,6 +8812,7 @@ int main(int argc, char **argv)
                 printf("\n");
             }
             free(canary_owned);
+            free(locality_owned);
             if (live_mode && adapted_any &&
                 live_adapt_decision.mode != WUBU_LIVE_ADAPT_READ_ONLY && save_path) {
                 wubu_save(&m, save_path, save_opt);
