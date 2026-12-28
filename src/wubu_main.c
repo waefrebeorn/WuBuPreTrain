@@ -6309,6 +6309,7 @@ int main(int argc, char **argv)
         if (has_c_min_ratio && c_min_ratio > 0.0) gpu_cfg.c_min_ratio = (float)c_min_ratio;
         if (has_curv_init_frac && curv_init_frac >= 0.0) gpu_cfg.curv_init_frac = (float)curv_init_frac;
         if (euclid_mode) gpu_cfg.euclidean_mode = 1u;
+        apply_pretrain_overrides(&gpu_cfg, &pretrain_ov);
         WuBuModel gpu_model;
         if (wubu_init(&gpu_model, &gpu_cfg, seed) != 0) {
             fprintf(stderr, "ERROR: GPU training-step model init failed\n");
