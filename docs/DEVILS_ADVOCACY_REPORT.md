@@ -589,3 +589,102 @@ WUBU_REDTEAM_QWEN_MODULE=/tmp/rt_qwen.py \
   https://huggingface.co/datasets/Maxwell-Jia/AIME_2024
 - `math-ai/aime25` (test split, `problem`/`answer`):
   https://huggingface.co/datasets/math-ai/aime25
+
+---
+
+## Phase 20 Lane 15 — Frontier Gauntlet Fail-Closed Fixes (Closes RT-L11-1..6)
+
+Scope: `feat/phase20-l15-frontier-gauntlet-fixes`, branched from Lane 11
+(`245e91e`). The Lane 9 hardening (`b8aecbd`) was applied and its six
+confirmed fail-open behaviours were fixed in place. No frontier score is
+claimed and the offline smoke baseline is still near zero.
+
+### What changed for each confirmed weakness
+
+| ID | Weakness (b8aecbd) | Fix (Lane 15) | Post-fix evidence |
+| --- | --- | --- | --- |
+| RT-L11-1 | `validate_report` accepted any ordered `[0, 99]` interval around `1/8`. | `validate_wilson_detail` recomputes `wilson_ci95(correct, n)` and compares `lower_pct`, `upper_pct`, `score_pct` (0.01 pp tolerance) and the reported value. | `50.0` with `{correct: 1, n: 8, lower: 0, upper: 99}` → `Wilson lower_pct 0.0 does not match correct/n 1/8 (exact 2.2417)`, `upper_pct 99.0 ... (exact 47.0888)`, `value 50.0 is not the exact correct/n score 12.5`. |
+| RT-L11-2 | `parse_lm_eval_records` passed `baselines[task]` for both controls. | `constant_answer_baseline_pct` derives the constant-answer control as the one-sided 95% Wilson upper limit of the balanced-key expectation `n / choices` (explicit `constant_baseline_pct` in the result block overrides). | `mmlu_pro` 40/100 → random `10.0`, constant `17.4366` (was `10.0`/`10.0`); `mmlu` constant `34.3045`. |
+| RT-L11-3 | empty `planted_failure: {}` passed; `statistical: false` skipped the CI/planted checks. | A scored metric must declare `statistical: true` (only `NON_STATISTICAL_METRIC_SOURCES = ("wubuos_smoke",)` may opt out) and must carry a boolean `planted_failure.gate_passed` whose verdict is recomputed from the controls and matches the Wilson lower bound. | `planted_failure: {}` → `planted-failure gate verdict is missing`; `statistical: false` with source `lm_eval` → `declares statistical=false but its source 'lm_eval' is a scored statistical metric`. |
+| RT-L11-4 | Qwen `multipl_e` reported macro `pass_at_1`/`accuracy` against a micro `wilson_ci95(passed, len(items))`; validator never checked the score against its interval. | `evaluate_task` records per-language `language_counts`, computes `macro_wilson_bounds` (per-language Wilson at the Bonferroni `z` for `alpha / (2 * languages)`, bounds averaged), sets `ci95_method = wilson_score_macro`, and feeds those bounds to `planted_failure_check`. `validate_benchmark_row` and `oracle_check_report` recompute macro bounds from `language_counts` and reject any score outside its own interval. | 1 python pass + 7 java fails → `pass_at_1 = 50.0`, `correct = 1`, `n = 8`, macro CI `[8.3003, 70.8913]` (micro CI would be `[2.2417, 47.0888]`); a row with the micro CI is rejected with `WUBU_E_HASH_MISMATCH`. |
+| RT-L11-5 | Qwen compact JSONL rows carried no checkpoint digest. | `compact_record` emits `checkpoint_sha256` from `report.model.checkpoint_sha256_before` (or `checkpoint_sha256`); the digest is part of the render cache key and is re-applied to cached rows. | `synthetic_report` + `model.checkpoint_sha256_before = "a"*64` → every row has `checkpoint_sha256 == "a"*64`. |
+| RT-L11-6 | `replay_manifest` ignored the manifest checkpoint binding. | `verify_checkpoint_binding` requires a 64-hex `checkpoint_sha256` matching `checkpoint_manifest.sha256`, `unchanged == true`, report `before`/`after` digests agreeing, and the bound file still hashing to the recorded digest. `build_manifest` defaults `unchanged` to `sha256_before == sha256_after` instead of `True`. | replay `PASS` before mutation; `AuditError` after `ck.wubu` is mutated (also if deleted). |
+
+### Red-team re-run (all eight now fail closed)
+
+```text
+# current tree
+python3 tests/test_frontier_gauntlet_redteam.py
+# -> Ran 8 tests ... OK   (8/8 fail closed)
+
+# same tests pointed at the unfixed b8aecbd blobs
+git show b8aecbd:scripts/wubu_frontier_gauntlet.py > /tmp/rt_frontier.py
+git show b8aecbd:scripts/wubu_qwen_eval.py        > /tmp/rt_qwen.py
+WUBU_REDTEAM_FRONTIER_MODULE=/tmp/rt_frontier.py \
+WUBU_REDTEAM_QWEN_MODULE=/tmp/rt_qwen.py \
+  python3 tests/test_frontier_gauntlet_redteam.py
+# -> Ran 8 tests ... FAILED (failures=8)
+```
+
+Seven of the eight red-team tests were red on `b8aecbd` and are now green:
+`test_validator_recomputes_wilson_bounds_from_counts`,
+`test_lm_eval_constant_control_is_not_a_copy_of_random`,
+`test_validator_rejects_missing_planted_verdict`,
+`test_validator_rejects_statistical_false_escape_hatch`,
+`test_multipl_e_wilson_denominator_matches_reported_macro_score`,
+`test_compact_scorecard_rows_bind_checkpoint_digest`,
+`test_replay_rejects_mutated_checkpoint`.
+
+One fixture had to be made consistent with the fixed evaluator:
+`test_qwen_validator_rejects_score_outside_wilson_interval` previously passed
+the unfixed evaluator row (whose interval did not contain its macro score).
+With the evaluator fixed, that row is coherent, so the test now rebuilds the
+buggy row by writing the micro Wilson bounds into it before asserting the
+validator rejects it. The assertion (a score outside its recorded interval is
+rejected) is unchanged and still fails on `b8aecbd`.
+
+### Statistical definitions used
+
+- Macro Wilson interval: per-language Wilson score bounds computed at
+  `z = Phi^-1(1 - alpha / (2 * languages))` (Bonferroni across languages);
+  the macro average lies in `[mean(lower_l), mean(upper_l)]` with coverage at
+  least `1 - alpha`. The same Wilson score formula as NIST/SEMATECH 7.2.4.1
+  (cited in the Lane 11 section) is used for each language.
+- Constant-answer control: a policy that always emits one option scores the
+  answer-key majority class rate. Upstream `lm_eval` result files do not expose
+  the answer key, so the control is the one-sided 95% Wilson upper limit of the
+  balanced-key expectation `n / choices` at the observed sample size (never
+  below the random control; tightens as `n` grows).
+
+### Fast feature verification run in this worktree
+
+- `make clean && make -j4 all && make -j4 fast` → clean, `-Werror`, 0 warnings.
+- `./scripts/check_all_headers.sh` → 55 headers PASS (summary digest
+  `284090e68e57df5b3e236f3c5ec788ced54998341db59bfd9ba8c746e519fcae`).
+- `python3 tests/test_frontier_gauntlet_contract.py` → 5/5 PASS.
+- `python3 tests/test_frontier_gauntlet_redteam.py` → 8/8 PASS.
+- `make -j4 test_frontier_gauntlet test_frontier_gauntlet_redteam` and both
+  C wrappers (`./test_frontier_gauntlet`, `./test_frontier_gauntlet_redteam`)
+  → PASS.
+- `python3 scripts/wubu_frontier_gauntlet.py --self-test` → 44/44 checks PASS.
+- `python3 scripts/wubu_qwen_eval.py --self-test` → PASS (all checks).
+- End-to-end offline smoke with a freshly trained 5-step tiny checkpoint
+  (`--fast --tasks multipl_e,mmlu_pro --n-samples 8`): both rows validate
+  (`--validate-report` PASS), manifest replay PASS, and the `multipl_e` row
+  reports `ci95_method = wilson_score_macro` with per-language counts
+  (8 languages, 0/8 passes, macro CI `[0.0, 88.2031]`, planted gate `false`).
+  This is a plumbing fixture, not a benchmark result.
+
+### What was not rerun
+
+- No `scripts/wubu_regression_eval.sh`, `make test`, or `make san` (lane
+  policy: fast feature verification only).
+- No frontier score: `lm_eval`, `evalplus`, `livecodebench`, `swebench`, and
+  RULER are not installed, and the offline smoke baseline is not a frontier
+  win.
+
+### Verdicts left unchanged
+
+- **D10 / D11 / D12**: `CONFIRMED_WEAKNESS`.
+- **Long-context NIAH / RULER**: `CONFIRMED_WEAKNESS` (2/4 = 50%, one-sided
+  `p = 0.2617`).
