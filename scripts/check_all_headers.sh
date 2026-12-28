@@ -111,6 +111,7 @@ MANIFEST = {
         "wubu_os_effect_outbox.h",
         "wubu_os_effect_txn.h",
         "wubu_os_egress.h",
+        "wubu_os_env_sanitize.h",
         "wubu_os_error_channel.h",
         "wubu_os_fd_table.h",
         "wubu_os_fetched.h",
