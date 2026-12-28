@@ -15,6 +15,14 @@
  *   2. Provenance replay export: the verified records are serialised as
  *      canonical JSON Lines wizard-training traces, byte-identical across
  *      repeated exports and reloads.
+ *   3. Keyed checkpoint authentication: when the caller supplies a non-empty
+ *      auth_key, the manifest digest is HMAC-SHA256 (RFC 2104) under that key
+ *      instead of a plain SHA-256, so an attacker who rewrites the whole file
+ *      cannot re-seal it without the key.  Keyless checkpoints keep the plain
+ *      SHA-256 manifest.
+ *   4. Rollback floor: min_head_step bounds the checkpoint head on its own,
+ *      separately from min_step (which bounds every historical record), so a
+ *      stale but still self-consistent checkpoint can be refused on resume.
  *
  * Every bound and identity is supplied by WuBuOSResumeConfig; nothing about a
  * task (owner, task id, step range, record budget) is compiled into the
@@ -67,21 +75,36 @@ typedef enum {
  * The step interval [min_step, max_step] bounds every record step and the
  * checkpoint head step.  max_records bounds the provenance chain length.
  *
+ * min_head_step is an optional rollback floor: the checkpoint head step must
+ * be at least this value.  It is separate from min_step because min_step also
+ * bounds historical records in the chain, while min_head_step only bounds the
+ * head, so a caller that knows the last observed step can refuse a stale but
+ * otherwise valid checkpoint.
+ *
  * pin_head is optional: when true the caller supplies a trusted 32-byte chain
  * head from outside the checkpoint (for example a protected receipt or CI
  * artifact).  A hash chain alone detects edits, but an attacker who can
  * rewrite the whole file can also recompute a self-consistent chain; pinning
  * the head is what authenticates history.
+ *
+ * auth_key is optional: when non-NULL and auth_key_len is non-zero, save
+ * writes an HMAC-SHA256 manifest under that key and load requires the same
+ * key.  The key bytes are referenced, not copied, and must outlive the log
+ * and any save/load call that uses the config.  Checkpoints written with and
+ * without a key are not interchangeable (mode mismatch fails closed).
  */
 typedef struct {
     const char *owner;
     const char *task_id;
     uint64_t min_step;
     uint64_t max_step;
+    uint64_t min_head_step;
     uint64_t max_records;
     bool     require_sealed;
     bool     pin_head;
     const uint8_t *expected_head_hash; /* 32 bytes when pin_head is true */
+    const uint8_t *auth_key;           /* optional HMAC-SHA256 key          */
+    size_t        auth_key_len;
     bool     sync_on_write;
 } WuBuOSResumeConfig;
 
@@ -110,6 +133,7 @@ typedef struct {
     uint64_t max_step;
     uint64_t max_records;
     bool     sealed;
+    bool     keyed;
     char     owner[WUBU_OS_RESUME_OWNER_MAX];
     char     task_id[WUBU_OS_RESUME_TASK_MAX];
     uint8_t  chain_head[WUBU_OS_RESUME_SHA256_BYTES];
@@ -128,6 +152,8 @@ typedef struct {
     bool     require_sealed;
     bool     pin_head;
     uint8_t  expected_head_hash[WUBU_OS_RESUME_SHA256_BYTES];
+    const uint8_t *auth_key;
+    size_t   auth_key_len;
     bool     sync_on_write;
     uint8_t  head_hash[WUBU_OS_RESUME_SHA256_BYTES];
     WuBuOSProvenanceRecord *records;
