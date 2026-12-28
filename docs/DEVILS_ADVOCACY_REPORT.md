@@ -484,3 +484,72 @@ python3 scripts/wubu_sniff_tests.py --bin ./wubu_fast --live-gate --audit-repo
 python3 scripts/wubu_devils_advocate.py --self-test --audit-repo
 python3 tests/test_redteam_phase34.py
 ```
+
+---
+
+## Phase 20 Lane 13 — Independent Red-Team of the Poincare Ablation Fix (c7f4622)
+
+Scope: unmerged commit `c7f4622` on `feat/phase20-l1-poincare-ablation-fix`
+(parent `76f736d`).  The commit was inspected with `git show` and re-measured
+from a read-only `git archive` snapshot in `/tmp`; the `phase20-l1` worktree
+was never edited and the commit was never merged.  Host: 4-vCPU CPU-only
+(`--gpu-backend auto` -> `cpu-fallback`), `--scale tiny` (107,842 params),
+TinyShakespeare split exactly as `scripts/wubu_public_showcase.sh`
+(`--quick`: 200,000 B train / 50,000 B val; `--full`: 1,000,000 B / 100,000 B).
+
+### What was rerun (all numbers are from this lane's own runs)
+
+| Run | Arm | Steps / tokens | BPC (eval) | PPL | max_bn2 | Learned `c_l` | Reported train time / tok/s |
+|---|---|---:|---:|---:|---:|---|---|
+| quick | Poincaré `--tangent-beta 4.0 --curv-init-frac 0.55` | 120 / 61,440 | **3.4592** | 11.00 | 0.20166 | 0.5950, 0.9276 | 1.45 s / 42,376 |
+| quick | Euclidean (`--euclid`) | 120 / 61,440 | 3.5120 | 11.41 | 0.00000 | n/a (0.1000, 0.1618) | 1.67 s / 36,724 |
+| full | Poincaré calibrated | 400 / 204,800 | **2.9639** | 7.80 | 0.20547 | 0.6070, 0.8593 | 5.16 s / 39,663 |
+| full | Euclidean | 400 / 204,800 | 2.9803 | 7.89 | 0.00000 | n/a (0.1000, 0.1618) | 3.91 s / 52,349 |
+
+The published quick and full seed-42 numbers reproduce exactly.  Initial
+calibrated curvature is `c = [0.550, 0.890]` and `max_bn2` stays at ~0.20
+(no boundary compaction; the 0.99 limit is never approached).
+
+### Confirmed weaknesses
+
+| # | Weakness | Evidence | Regression |
+|---|---|---|---|
+| 1 | **Not compute-matched.** The comparison matches steps/tokens (and params), not FLOPs or wall time.  The Poincaré recurrence is slower per token. | 3x repeated 400-step timing: Poincaré median 4.59 s (44,885 tok/s) vs Euclidean median 3.25 s (63,795 tok/s) = **1.42x** (range 1.29-1.73x); equal-wall-clock Euclidean at **568 steps** = **2.8973 BPC** vs Poincaré 400-step 2.9639, i.e. Euclidean wins by **0.0666 BPC** (and wins on seeds 0/1/2/3: 2.9148/2.8921/2.8868/2.8808).  The same flip appears at quick budget: Euclidean 175 steps = 3.4103 vs Poincaré 120 steps = 3.4592. | `tests/test_poincare_ablation_redteam.py` fails if the docs call the ablation compute-matched without a wall/FLOP-matched win, and live mode records the wall ratio and the equal-wall-clock arm. |
+| 2 | **Seed cherry-pick / over-generalised robustness.** Seeds 41-45 reproduce exactly (5/5, mean +0.0144), but seed 3 at 400 steps is a loss. | full profile, seed 3: Poincaré 2.9946 vs Euclidean 2.9767 -> delta **-0.0179** (Euclidean wins).  Across seeds 0-10: 10/11 win, mean +0.0294, median +0.0314. | Static gate fails a universal "N/N seeds win" claim unless the seed-3 counterexample is disclosed; live mode re-measures seeds 0 and 3. |
+| 3 | **Win depends on showcase-only non-default flags.** | Default geometry Poincaré (no flags) quick = 3.5295 vs Euclidean 3.5120 -> **-0.0175** (loses); the +0.0528/-0.0164 wins need `--tangent-beta 4.0 --curv-init-frac 0.55`, passed only to the Poincaré arm by the showcase script. | Static gate requires the docs to name the flags; live gate asserts default-geometry Poincaré <= calibrated Poincaré. |
+| 4 | **The new unit test is not tautological, but its "matched-compute" check is a fixed-seed outcome oracle on a local re-implementation.** | `tests/test_wubu_pretrain.c::test_poincare_calibration_and_convergence` runs a 2L/d=16 model at seed 1234 with identical SGD steps and asserts `final_loss[0] < final_loss[1]`; the FD probe re-implements the recurrence (`wubu_log_map_zero`/`wubu_exp_map_zero`/`wubu_mobius_add_norm2`) instead of calling the production forward (`fast_exp_map_zero_sc`/`fast_mobius_add` + tanh scaling). | Static gate rejects calling an equal-step SGD check "matched-compute"; added `test_euclidean_control_geometry_invariance` (Euclidean arm output/gradient invariance to `tangent_beta`/`c_min_base`/`c_min_ratio`, with a Poincaré liveness control). |
+| 5 | **Wall-time overhead is understated.** | Docs claim 1.15-1.5x; measured 1.42x median (1.29-1.73x under load). | Recorded here and in README; live gate asserts Poincaré wall time > Euclidean. |
+
+### What was verified as fair
+
+- **Euclidean control untouched.** Euclidean eval BPC is identical with and
+  without the geometry flags (3.5120 / 3.5120), and still 3.5120 with
+  `--c-min-base 0.5 --c-min-ratio 2.5`; `max_bn2` stays 0.  The flags only
+  change the inert `alpha_c` initial values in Euclidean mode.
+- **Ablation numbers reproduce.** Quick/full seed-42 and the 5-seed table
+  reproduce to 4 decimals.
+- **Unit test is not vacuous.** `test_wubu_pretrain` reports 1466 passed, 0
+  failed on `c7f4622`; the new checks can fail (the static red-team gate fails
+  on `c7f4622`'s own docs).
+
+### Regression added on this branch
+
+- `tests/test_poincare_ablation_redteam.py` (static honesty contract + optional
+  `--live` ablation re-measurement), wired as `make eval-poincare-redteam`.
+  Running it against the `c7f4622` snapshot fails on
+  `no_unqualified_compute_matched_claim` and
+  `seed_robustness_discloses_counterexample`; on this branch it passes.
+- `test_euclidean_control_geometry_invariance` in `tests/test_wubu_pretrain.c`.
+
+### What was not rerun
+
+- No full `scripts/wubu_regression_eval.sh` run (prohibited for this lane).
+- No GPU backend (CPU-only host) and no trained long-context checkpoint.
+- No merge of `c7f4622`; the `phase20-l1` worktree was not edited.
+- No live web research was required; no Riemannian-optimization references
+  were cited or fabricated.
+
+### Verdicts left unchanged
+
+- **D10 / D11 / D12**: `CONFIRMED_WEAKNESS`.
+- **Long-context NIAH**: `2/4 = 50%`, `p = 0.2617` — `CONFIRMED_WEAKNESS`.
