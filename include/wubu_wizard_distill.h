@@ -275,6 +275,164 @@ int  wubu_wizard_distill_write_report(const WuBuWizardDistillConfig *cfg,
                                       const WuBuWizardDistillReport *report,
                                       const char *path);
 
+/* ======================================================================== *
+ * Privileged self-teacher + environment-calibrated on-policy distillation.
+ *
+ * A frozen copy of the current policy scores the student's own rollout while
+ * conditioning on privileged feedback (environment oracle) that the student
+ * forward pass never sees.  Each accepted trajectory's distillation weight is
+ * scaled by a measured outcome advantage (byte-match environment score), not
+ * by the likelihood shift induced by the privileged context.  Trajectories
+ * that hit the token budget (truncated) or that carry no outcome bytes
+ * (reasoning-only) are rejected before entering the distillation batch.
+ *
+ * All geometry, schedule, weight and gate values come from the caller-owned
+ * WuBuWizardSelfTeacherConfig; nothing is hardcoded.
+ * ======================================================================== */
+
+typedef enum {
+    WUBU_WIZARD_TRAJECTORY_ACCEPTED = 0,
+    WUBU_WIZARD_TRAJECTORY_TRUNCATED = 1,
+    WUBU_WIZARD_TRAJECTORY_REASONING_ONLY = 2,
+    WUBU_WIZARD_TRAJECTORY_INVALID = 3
+} WuBuWizardTrajectoryVerdict;
+
+typedef enum {
+    WUBU_WIZARD_FEEDBACK_ISOLATED = 0,
+    WUBU_WIZARD_FEEDBACK_LEAK_OVERLAP = 1,
+    WUBU_WIZARD_FEEDBACK_LEAK_CONTENT = 2
+} WuBuWizardFeedbackIsolation;
+
+typedef struct {
+    /* ---- model geometry (0 => preset default) ---- */
+    uint32_t n_layers;
+    uint32_t d_model;
+    uint32_t n_heads;
+    uint32_t d_ff;
+    uint32_t vocab_size;
+    uint32_t ctx_len;
+
+    /* ---- corpus / held-out evaluation ---- */
+    size_t   corpus_bytes;
+    size_t   eval_tokens;
+    size_t   eval_stride;
+    const char *train_path;
+    const char *val_path;
+
+    /* ---- privileged self-teacher loop ---- */
+    size_t   ce_warmup_steps;       /* plain CE warmup before self-teacher loop  */
+    size_t   lr_warmup_steps;       /* LR warmup over the self-teacher steps     */
+    size_t   distill_steps;         /* privileged self-teacher KL steps          */
+    uint32_t batch_size;            /* rollouts sampled per step                 */
+    uint32_t max_trajectory_tokens; /* cap; hitting it without terminator rejects */
+    uint32_t min_outcome_tokens;    /* answer bytes required before terminator   */
+    uint32_t feedback_tokens;       /* privileged feedback span (teacher only)   */
+    uint8_t  outcome_terminator;    /* byte that closes a complete answer        */
+    uint8_t  privileged_marker;     /* teacher-view prefix marker (never student)*/
+
+    /* ---- optimization ---- */
+    double   sample_temperature;
+    double   temperature;
+    double   warmup_lr;             /* CE warmup LR (0 => lr_max)               */
+    double   lr_max;
+    double   lr_min;
+    double   weight_decay;
+    double   grad_clip;
+    double   adam_beta1;
+    double   adam_beta2;
+    double   adam_eps;
+    double   advantage_eps;
+    double   outcome_weight_base;
+    double   outcome_weight_scale;
+    double   outcome_weight_min;
+    double   outcome_weight_max;
+
+    /* ---- geometry (caller supplied) ---- */
+    double   curvature;
+    double   max_norm_ratio;
+    double   eps;
+
+    /* ---- hard numeric gates ---- */
+    double   min_bpc_gain;
+    double   bn2_max;
+
+    /* ---- determinism + optional outputs ---- */
+    uint64_t seed;
+    const char *save_path;
+    const char *report_path;
+} WuBuWizardSelfTeacherConfig;
+
+typedef struct {
+    double   initial_bpc;            /* random-init student                     */
+    double   baseline_bpc;           /* after warmup, before self-teacher       */
+    double   student_bpc;            /* after privileged self-teacher           */
+    double   bpc_gain;               /* baseline_bpc - student_bpc              */
+    double   mean_kl;                /* mean weighted teacher/student KL        */
+    double   max_bn2;
+    size_t   steps_run;
+    size_t   trajectories_total;
+    size_t   trajectories_accepted;
+    size_t   truncated_rejected;
+    size_t   reasoning_only_rejected;
+    double   outcome_score_mean;
+    double   outcome_advantage_mean;
+    double   outcome_advantage_min;
+    double   outcome_advantage_max;
+    double   outcome_weight_mean;
+    double   outcome_weight_min;
+    double   outcome_weight_max;
+    uint64_t feedback_leak_count;
+    bool     feedback_isolated;
+    uint64_t student_view_digest;
+    uint64_t teacher_view_digest;
+    uint64_t nan_inf_count;
+    int      status;
+} WuBuWizardSelfTeacherReport;
+
+void wubu_wizard_self_teacher_default_cfg(WuBuWizardSelfTeacherConfig *cfg);
+
+/* Build the student-visible view (prompt only) and the privileged teacher view
+ * (marker + feedback + prompt).  Reports WUBU_WIZARD_FEEDBACK_LEAK_OVERLAP if
+ * the two output buffers overlap and WUBU_WIZARD_FEEDBACK_LEAK_CONTENT if the
+ * marker/feedback leaks into the student-visible bytes. */
+int  wubu_wizard_self_teacher_build_views(
+    const WuBuWizardSelfTeacherConfig *cfg,
+    const uint8_t *prompt, size_t prompt_len,
+    const uint8_t *feedback, size_t feedback_len,
+    uint8_t *student_view, size_t student_cap, size_t *out_student_len,
+    uint8_t *teacher_view, size_t teacher_cap, size_t *out_teacher_len,
+    uint64_t *out_student_digest, uint64_t *out_teacher_digest,
+    WuBuWizardFeedbackIsolation *out_isolation);
+
+/* Classify one student trajectory.  Truncated (length cap) and reasoning-only
+ * (no outcome bytes before the terminator) trajectories are rejected. */
+WuBuWizardTrajectoryVerdict
+wubu_wizard_self_teacher_classify_trajectory(
+    const WuBuWizardSelfTeacherConfig *cfg,
+    const uint8_t *trajectory, size_t len, bool hit_length_cap);
+
+/* Environment outcome score in [-1, 1] from byte accuracy against the oracle. */
+double wubu_wizard_self_teacher_outcome_score(const uint8_t *trajectory,
+                                              size_t len,
+                                              const uint8_t *oracle,
+                                              size_t oracle_len);
+
+/* Distillation weight from the measured outcome advantage (clamped). */
+int  wubu_wizard_self_teacher_outcome_weight(
+    const WuBuWizardSelfTeacherConfig *cfg,
+    double advantage, double *out_weight);
+
+/* Full privileged self-teacher run with hard numeric gates.  Returns 0 only
+ * when every gate passes (including zero feedback leakage). */
+int  wubu_wizard_self_teacher_run(const WuBuWizardSelfTeacherConfig *cfg,
+                                  WuBuWizardSelfTeacherReport *report);
+
+/* Write the JSON report (schema wubu.wizard_self_teacher.report/1). */
+int  wubu_wizard_self_teacher_write_report(
+    const WuBuWizardSelfTeacherConfig *cfg,
+    const WuBuWizardSelfTeacherReport *report,
+    const char *path);
+
 #ifdef __cplusplus
 }
 #endif

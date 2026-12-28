@@ -1,0 +1,134 @@
+# Wizard Privileged Self-Teacher and Environment-Calibrated Distillation
+
+Phase 20 Lane 5 adds a privileged self-teacher to the wizard-native training
+loop: the current policy scores the student's own rollouts while conditioning
+on privileged environment feedback that the student forward pass never sees.
+The distillation weight is driven by a **measured outcome advantage** (byte
+match against the environment oracle), not by the likelihood shift induced by
+the privileged context. Truncated and reasoning-only trajectories are dropped
+before they enter the distillation batch.
+
+Everything is config/CLI driven via `WuBuWizardSelfTeacherConfig`
+(`include/wubu_wizard_distill.h`); no manifold constant or hyperparameter is
+baked into the code.
+
+## Mechanism
+
+1. **Privileged teacher view (isolated).**
+   `wubu_wizard_self_teacher_build_views()` builds two non-aliasing buffers:
+   - `student_view` = the prompt only (the exact bytes handed to the student
+     forward pass),
+   - `teacher_view` = `[privileged_marker][feedback bytes][prompt]`, where the
+     feedback is the held-out environment oracle continuation.
+   The builder fails closed and reports `WUBU_WIZARD_FEEDBACK_LEAK_OVERLAP`
+   (shared storage) or `WUBU_WIZARD_FEEDBACK_LEAK_CONTENT` (marker/feedback
+   visible in the student bytes). The run increments `feedback_leak_count` and
+   aborts if the student sequence ever contains the marker, so leakage is a
+   hard gate failure, not a warning. `report.student_view_digest` and
+   `report.teacher_view_digest` record the two views.
+2. **Outcome-calibrated weight.**
+   Each accepted rollout is scored against the oracle continuation
+   (byte match accuracy mapped to `[-1, 1]`), group-normalised into an
+   advantage (GRPO-style mean/std, `advantage_eps` floor), and mapped to a
+   distillation weight `clamp(base + scale * advantage, min, max)` by
+   `wubu_wizard_self_teacher_outcome_weight()`. The loop records the mean,
+   min and max weight (`outcome_weight_*`) and the mean/min/max advantage
+   (`outcome_advantage_*`). The teacher's likelihood shift never enters the
+   weight.
+3. **Trajectory rejection.**
+   The student samples up to `max_trajectory_tokens` bytes and stops when it
+   emits `outcome_terminator`. `wubu_wizard_self_teacher_classify_trajectory()`
+   rejects:
+   - **truncated**: the token cap was reached without the terminator,
+   - **reasoning-only**: fewer than `min_outcome_tokens` answer bytes before
+     the terminator, or an all-whitespace answer.
+   Accept, truncated and reasoning-only counts are all reported.
+4. **On-policy distillation.** The frozen copy of the current policy scores the
+   student's accepted tokens from the privileged view; the student gradient
+   uses `wubu_seq_distill_target_grad` over the student-only sequence, weighted
+   per trajectory, then applies the interior-ball-guarded AdamW step.
+
+## CLI
+
+```sh
+./wubu_wizard_train --self-teacher \
+    --steps 40 --batch 8 \
+    --warmup-steps 60 --warmup-lr 0.003 --lr-warmup-steps 4 \
+    --lr 0.00002 --lr-min 0.00002 --temperature 2.0 \
+    --max-trajectory-tokens 4 --min-outcome-tokens 2 --feedback-tokens 3 \
+    --outcome-weight-base 1.0 --outcome-weight-scale 0.5 \
+    --outcome-weight-min 0.0 --outcome-weight-max 2.0 \
+    --eval-tokens 20000 --seed 42 --report self_teacher_report.json
+```
+
+All options are also accepted as `key=value` via `--config`. The report uses
+schema `wubu.wizard_self_teacher.report/1`. A gate miss (including
+`feedback_leak_count != 0` or `bpc_gain < min_bpc_gain`) returns exit status 1
+after the report is written.
+
+## Unit + sanitizer test
+
+`tests/test_wizard_self_teacher.c` (built as `test_wizard_self_teacher` and
+`test_wizard_self_teacher_san`) asserts:
+
+- an isolated pair yields a prompt-only student view with no marker/feedback;
+  shared storage and marker-tainted prompts are flagged as leaks;
+- a complete trajectory is accepted while length-cap, missing-terminator and
+  whitespace-only trajectories are rejected;
+- a higher measured outcome advantage yields a larger distillation weight,
+  zero `outcome_weight_scale` collapses the weights (ignored-weight guard),
+  non-finite advantages are rejected;
+- a short full run has `feedback_leak_count == 0`, `feedback_isolated == true`,
+  distinct view digests, accounted accept/reject totals, varying weights when
+  advantages vary, `max_bn2 <= bn2_max`, and zero NaN/Inf.
+
+## Measured live comparison (CPU, tiny geometry, seed 42)
+
+Geometry: `d_model=32 layers=2 heads=4 d_ff=64 ctx=16 vocab=256`,
+`eval_tokens=20000`, `curvature=0.5`.
+
+Existing wizard baseline (`wubu_wizard_train --teacher ...`, 200 steps, batch 2,
+teacher_steps 60, warmup 10, lr 0.003 / 0.001):
+
+| metric | value |
+| --- | --- |
+| control_bpc | `8.12571062` |
+| absorbed_bpc | `8.08350409` |
+| student_bpc | `3.3519013` |
+| bpc_gain | `4.77380933` |
+| max_bn2 | `0.582775884` |
+
+Privileged self-teacher (`wubu_wizard_train --self-teacher`, 40 steps, batch 8,
+CE warmup 60 @ lr 0.003, self-teacher lr 0.00002, temperature 2.0):
+
+| metric | value |
+| --- | --- |
+| initial_bpc (random init) | `8.187802776` |
+| baseline_bpc (after CE warmup, before self-teacher) | `1.133487876` |
+| student_bpc (after self-teacher) | `1.145275215` |
+| bpc_gain | `-0.01178733888` |
+| trajectories_total | `320` |
+| trajectories_accepted | `75` |
+| truncated_rejected | `160` |
+| reasoning_only_rejected | `85` |
+| outcome_weight_mean / min / max | `1.000723937` / `0` / `1.866025404` |
+| mean_kl | `0.001336779338` |
+| max_bn2 | `0.511959195` |
+| feedback_leak_count | `0` |
+| student_view_digest / teacher_view_digest | `cbea935b2cfe69b8` / `d7b278cf335cf9c7` |
+
+**Verdict (honest):** in this short live run the privileged self-teacher does
+**not** beat the before baseline on held-out BPC — it regresses by
+`0.0118` BPC. The mechanism (isolated privileged view, outcome-calibrated
+weight, truncated/reasoning-only rejection) is implemented and passes its
+hard invariants, but no win is claimed for the distillation outcome here.
+
+## Known weaknesses (unchanged)
+
+- D10/D11/D12 and long-context NIAH `2/4 = 50%`, one-sided `p = 0.2617` remain
+  `CONFIRMED_WEAKNESS`.
+- The "held-out" validation corpus is still same-generator synthetic text.
+- The privileged feedback is an oracle continuation from a random synthetic
+  corpus, which the tiny untrained channel cannot yet exploit usefully; the
+  measured negative BPC delta above is the result of this run, not a claim of
+  improvement.

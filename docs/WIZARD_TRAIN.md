@@ -90,3 +90,17 @@ All options may also be supplied through `--config key=value` (CLI flags win).
 Defaults are configurable via `WUBU_WIZARD_MIN_BPC_GAIN`,
 `WUBU_WIZARD_STEPS`, `WUBU_WIZARD_BN2_MAX`, `WUBU_WIZARD_MAX_KL`,
 `WUBU_WIZARD_ROUNDTRIP_MAX_ERR`, and `WUBU_GATE_SEED`.
+
+## Privileged Self-Teacher (`--self-teacher`)
+
+The same binary also exposes a privileged self-teacher mode
+(`./wubu_wizard_train --self-teacher ...`) that keeps improving the policy
+without an external teacher: a frozen copy of the current policy scores the
+student's rollouts while conditioning on environment feedback that the
+student forward pass never sees, the distillation weight is scaled by a
+measured outcome advantage, and truncated / reasoning-only trajectories are
+rejected and counted. See
+[`docs/WIZARD_PRIVILEGED_SELF_TEACHER.md`](WIZARD_PRIVILEGED_SELF_TEACHER.md)
+for the API, CLI, invariants, and the exact measured before/after held-out BPC
+(short run: `1.133487876 → 1.145275215`, gain `-0.01178733888` — no win
+claimed; `feedback_leak_count = 0`).

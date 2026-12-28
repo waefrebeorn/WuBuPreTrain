@@ -1958,6 +1958,644 @@ cleanup:
 }
 
 /* ------------------------------------------------------------------------- *
+ * Privileged self-teacher + environment-calibrated on-policy distillation
+ * ------------------------------------------------------------------------- */
+
+static uint64_t wizd_fnv1a(const uint8_t *data, size_t len)
+{
+    uint64_t h = UINT64_C(0xCBF29CE484222325);
+    if (!data) return 0u;
+    for (size_t i = 0u; i < len; i++) {
+        h ^= (uint64_t)data[i];
+        h *= UINT64_C(0x100000001B3);
+    }
+    return h;
+}
+
+void wubu_wizard_self_teacher_default_cfg(WuBuWizardSelfTeacherConfig *cfg)
+{
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    WuBuConfig preset = wubu_preset(WUBU_SCALE_TINY);
+    cfg->n_layers = preset.n_layers;
+    cfg->d_model = preset.d_model;
+    cfg->n_heads = preset.n_heads;
+    cfg->d_ff = preset.d_ff;
+    cfg->vocab_size = preset.vocab_size;
+    cfg->ctx_len = preset.ctx_len;
+
+    cfg->corpus_bytes = 8192u;
+    cfg->eval_tokens = 20000u;
+    cfg->eval_stride = 0u;
+
+    cfg->ce_warmup_steps = 60u;
+    cfg->lr_warmup_steps = 4u;
+    cfg->distill_steps = 60u;
+    cfg->batch_size = 4u;
+    cfg->max_trajectory_tokens = 4u;
+    cfg->min_outcome_tokens = 2u;
+    cfg->feedback_tokens = 3u;
+    cfg->outcome_terminator = (uint8_t)' ';
+    cfg->privileged_marker = (uint8_t)0x1F;
+
+    cfg->sample_temperature = 1.0;
+    cfg->temperature = 2.0;
+    cfg->warmup_lr = 0.0;
+    cfg->lr_max = 0.003;
+    cfg->lr_min = 0.001;
+    cfg->weight_decay = 0.01;
+    cfg->grad_clip = 1.0;
+    cfg->adam_beta1 = 0.9;
+    cfg->adam_beta2 = 0.999;
+    cfg->adam_eps = 1e-8;
+    cfg->advantage_eps = 1e-8;
+    cfg->outcome_weight_base = 1.0;
+    cfg->outcome_weight_scale = 0.5;
+    cfg->outcome_weight_min = 0.0;
+    cfg->outcome_weight_max = 2.0;
+
+    cfg->curvature = 0.5;
+    cfg->max_norm_ratio = 0.40;
+    cfg->eps = 1e-12;
+
+    cfg->min_bpc_gain = 0.0;
+    cfg->bn2_max = 0.80;
+    cfg->seed = 42u;
+}
+
+int wubu_wizard_self_teacher_build_views(
+    const WuBuWizardSelfTeacherConfig *cfg,
+    const uint8_t *prompt, size_t prompt_len,
+    const uint8_t *feedback, size_t feedback_len,
+    uint8_t *student_view, size_t student_cap, size_t *out_student_len,
+    uint8_t *teacher_view, size_t teacher_cap, size_t *out_teacher_len,
+    uint64_t *out_student_digest, uint64_t *out_teacher_digest,
+    WuBuWizardFeedbackIsolation *out_isolation)
+{
+    if (out_student_len) *out_student_len = 0u;
+    if (out_teacher_len) *out_teacher_len = 0u;
+    if (out_student_digest) *out_student_digest = 0u;
+    if (out_teacher_digest) *out_teacher_digest = 0u;
+    if (out_isolation) *out_isolation = WUBU_WIZARD_FEEDBACK_ISOLATED;
+    if (!cfg || !prompt || !feedback || !student_view || !teacher_view) return -1;
+    if (prompt_len == 0u || feedback_len == 0u) return -1;
+    if (prompt_len > student_cap) return -1;
+    if (1u + feedback_len + prompt_len > teacher_cap) return -1;
+
+    /* Fail closed: never allow the student view and the privileged teacher
+     * view to alias the same storage. */
+    uintptr_t s0 = (uintptr_t)student_view;
+    uintptr_t s1 = s0 + student_cap;
+    uintptr_t t0 = (uintptr_t)teacher_view;
+    uintptr_t t1 = t0 + teacher_cap;
+    if (s0 < t1 && t0 < s1) {
+        if (out_isolation) *out_isolation = WUBU_WIZARD_FEEDBACK_LEAK_OVERLAP;
+        return 0;
+    }
+
+    memcpy(student_view, prompt, prompt_len);
+    teacher_view[0] = cfg->privileged_marker;
+    memcpy(teacher_view + 1u, feedback, feedback_len);
+    memcpy(teacher_view + 1u + feedback_len, prompt, prompt_len);
+
+    /* Student-visible bytes must never contain the privileged marker or the
+     * marker+feedback prefix that identifies the teacher context. */
+    bool leaked = false;
+    for (size_t i = 0u; i < prompt_len; i++) {
+        if (student_view[i] == cfg->privileged_marker) leaked = true;
+    }
+    if (!leaked && prompt_len >= 1u + feedback_len) {
+        for (size_t i = 0u; i + 1u + feedback_len <= prompt_len; i++) {
+            if (student_view[i] == cfg->privileged_marker &&
+                memcmp(student_view + i + 1u, feedback, feedback_len) == 0) {
+                leaked = true;
+                break;
+            }
+        }
+    }
+    if (leaked) {
+        if (out_isolation) *out_isolation = WUBU_WIZARD_FEEDBACK_LEAK_CONTENT;
+    }
+
+    if (out_student_len) *out_student_len = prompt_len;
+    if (out_teacher_len) *out_teacher_len = 1u + feedback_len + prompt_len;
+    if (out_student_digest) *out_student_digest = wizd_fnv1a(student_view, prompt_len);
+    if (out_teacher_digest) {
+        *out_teacher_digest = wizd_fnv1a(teacher_view, 1u + feedback_len + prompt_len);
+    }
+    return 0;
+}
+
+WuBuWizardTrajectoryVerdict
+wubu_wizard_self_teacher_classify_trajectory(
+    const WuBuWizardSelfTeacherConfig *cfg,
+    const uint8_t *trajectory, size_t len, bool hit_length_cap)
+{
+    if (!cfg || (!trajectory && len > 0u)) return WUBU_WIZARD_TRAJECTORY_INVALID;
+    if (cfg->max_trajectory_tokens == 0u) return WUBU_WIZARD_TRAJECTORY_INVALID;
+    if (hit_length_cap) return WUBU_WIZARD_TRAJECTORY_TRUNCATED;
+    if (len == 0u || len > (size_t)cfg->max_trajectory_tokens) {
+        return WUBU_WIZARD_TRAJECTORY_TRUNCATED;
+    }
+    if (trajectory[len - 1u] != cfg->outcome_terminator) {
+        return WUBU_WIZARD_TRAJECTORY_TRUNCATED;
+    }
+    size_t answer_len = len - 1u;
+    if (answer_len < (size_t)cfg->min_outcome_tokens) {
+        return WUBU_WIZARD_TRAJECTORY_REASONING_ONLY;
+    }
+    bool all_whitespace = true;
+    for (size_t i = 0u; i < answer_len; i++) {
+        uint8_t t = trajectory[i];
+        if (t != (uint8_t)' ' && t != (uint8_t)'\n' &&
+            t != (uint8_t)'\t' && t != (uint8_t)'\r') {
+            all_whitespace = false;
+            break;
+        }
+    }
+    if (all_whitespace) return WUBU_WIZARD_TRAJECTORY_REASONING_ONLY;
+    return WUBU_WIZARD_TRAJECTORY_ACCEPTED;
+}
+
+double wubu_wizard_self_teacher_outcome_score(const uint8_t *trajectory,
+                                              size_t len,
+                                              const uint8_t *oracle,
+                                              size_t oracle_len)
+{
+    if (!trajectory || !oracle || len == 0u || oracle_len == 0u) return NAN;
+    size_t cmp = len < oracle_len ? len : oracle_len;
+    size_t match = 0u;
+    for (size_t i = 0u; i < cmp; i++) {
+        if (trajectory[i] == oracle[i]) match++;
+    }
+    size_t denom = len > oracle_len ? len : oracle_len;
+    double acc = (double)match / (double)denom;
+    double score = 2.0 * acc - 1.0;
+    return isfinite(score) ? score : NAN;
+}
+
+int wubu_wizard_self_teacher_outcome_weight(
+    const WuBuWizardSelfTeacherConfig *cfg,
+    double advantage, double *out_weight)
+{
+    if (!cfg || !out_weight) return -1;
+    if (!isfinite(advantage) || !isfinite(cfg->outcome_weight_base) ||
+        !isfinite(cfg->outcome_weight_scale) ||
+        !isfinite(cfg->outcome_weight_min) ||
+        !isfinite(cfg->outcome_weight_max)) {
+        return -1;
+    }
+    if (cfg->outcome_weight_min < 0.0 ||
+        cfg->outcome_weight_max < cfg->outcome_weight_min) return -1;
+    double w = cfg->outcome_weight_base + cfg->outcome_weight_scale * advantage;
+    if (!isfinite(w)) return -1;
+    if (w < cfg->outcome_weight_min) w = cfg->outcome_weight_min;
+    if (w > cfg->outcome_weight_max) w = cfg->outcome_weight_max;
+    *out_weight = w;
+    return 0;
+}
+
+static void wizd_mirror_self_teacher_cfg(const WuBuWizardSelfTeacherConfig *src,
+                                         WuBuWizardDistillConfig *dst)
+{
+    wubu_wizard_distill_default_cfg(dst);
+    if (src->n_layers) dst->n_layers = src->n_layers;
+    if (src->d_model) dst->d_model = src->d_model;
+    if (src->n_heads) dst->n_heads = src->n_heads;
+    if (src->d_ff) dst->d_ff = src->d_ff;
+    if (src->vocab_size) dst->vocab_size = src->vocab_size;
+    if (src->ctx_len) dst->ctx_len = src->ctx_len;
+    dst->curvature = src->curvature;
+    dst->max_norm_ratio = src->max_norm_ratio;
+    dst->eps = src->eps;
+    dst->bn2_max = src->bn2_max;
+    dst->weight_decay = src->weight_decay;
+    dst->grad_clip = src->grad_clip;
+    dst->adam_beta1 = src->adam_beta1;
+    dst->adam_beta2 = src->adam_beta2;
+    dst->adam_eps = src->adam_eps;
+    dst->warmup_steps = src->ce_warmup_steps;
+    dst->train_path = src->train_path;
+    dst->val_path = src->val_path;
+    dst->corpus_bytes = src->corpus_bytes;
+    dst->eval_tokens = src->eval_tokens;
+    dst->eval_stride = src->eval_stride;
+    dst->seed = src->seed;
+}
+
+int wubu_wizard_self_teacher_run(const WuBuWizardSelfTeacherConfig *cfg,
+                                 WuBuWizardSelfTeacherReport *report)
+{
+    if (!cfg || !report) return -1;
+    memset(report, 0, sizeof(*report));
+    report->status = -1;
+
+    if (cfg->batch_size == 0u || cfg->distill_steps == 0u) return -1;
+    if (cfg->max_trajectory_tokens < 2u) return -1;
+    if (cfg->min_outcome_tokens > cfg->max_trajectory_tokens) return -1;
+    if (cfg->feedback_tokens == 0u) return -1;
+    if (cfg->outcome_terminator == cfg->privileged_marker) return -1;
+
+    WuBuWizardDistillConfig dcfg;
+    wizd_mirror_self_teacher_cfg(cfg, &dcfg);
+    WuBuConfig mcfg;
+    if (wubu_wizard_distill_config_to_model(&dcfg, &mcfg) != 0) return -1;
+
+    const size_t ctx = (size_t)mcfg.ctx_len;
+    const size_t feedback_len = (size_t)cfg->feedback_tokens;
+    const size_t max_traj = (size_t)cfg->max_trajectory_tokens;
+    if (feedback_len + 1u + max_traj + 2u > ctx) return -1;
+    const size_t prompt_len = ctx - feedback_len - 1u - max_traj;
+    if (prompt_len < 1u) return -1;
+
+    uint8_t *train = NULL;
+    size_t train_len = 0u;
+    uint8_t *val = NULL;
+    size_t val_len = 0u;
+    WuBuModel student;
+    WuBuModel teacher;
+    memset(&student, 0, sizeof(student));
+    memset(&teacher, 0, sizeof(teacher));
+    bool student_live = false;
+    bool teacher_live = false;
+    int rc = 0;
+
+    if (cfg->train_path && cfg->train_path[0]) {
+        if (wizd_read_file(cfg->train_path, &train, &train_len) != 0) goto fail;
+    } else {
+        train_len = cfg->corpus_bytes ? cfg->corpus_bytes : 4096u;
+        train = (uint8_t *)malloc(train_len);
+        if (!train) goto fail;
+        wizd_fill_corpus(train, train_len,
+                         cfg->seed ^ UINT64_C(0xA1B2C3D4E5F60718));
+    }
+    if (cfg->val_path && cfg->val_path[0]) {
+        if (wizd_read_file(cfg->val_path, &val, &val_len) != 0) goto fail;
+    } else {
+        val_len = (cfg->eval_tokens ? cfg->eval_tokens : 4096u) + ctx + 2u;
+        val = (uint8_t *)malloc(val_len);
+        if (!val) goto fail;
+        wizd_fill_corpus(val, val_len,
+                         cfg->seed ^ UINT64_C(0x0F1E2D3C4B5A6978));
+    }
+    if (train_len <= prompt_len + max_traj + 1u || val_len <= ctx + 1u) {
+        goto fail;
+    }
+
+    if (wubu_init(&student, &mcfg, cfg->seed) != 0) goto fail;
+    student_live = true;
+    if (wubu_init(&teacher, &mcfg, cfg->seed ^ UINT64_C(0x5E1F7EAC4B1D9023)) != 0) {
+        goto fail;
+    }
+    teacher_live = true;
+    double c = wizd_curvature(&student, &dcfg);
+
+    WizdEvalSingle ev;
+    memset(&ev, 0, sizeof(ev));
+    if (wizd_eval_single(&student, val, val_len, cfg->eval_tokens,
+                         cfg->eval_stride, &ev) != 0) goto fail;
+    report->initial_bpc = ev.bpc;
+
+    double worst_bn2 = 0.0;
+    if (cfg->ce_warmup_steps > 0u) {
+        double warm_bn2 = 0.0;
+        if (wizd_train_plain(&student, train, train_len, &dcfg,
+                             (uint32_t)cfg->ce_warmup_steps, cfg->batch_size,
+                             cfg->warmup_lr > 0.0 ? cfg->warmup_lr : cfg->lr_max,
+                             c, &warm_bn2) != 0) goto fail;
+        if (warm_bn2 > worst_bn2) worst_bn2 = warm_bn2;
+    }
+
+    memset(&ev, 0, sizeof(ev));
+    if (wizd_eval_single(&student, val, val_len, cfg->eval_tokens,
+                         cfg->eval_stride, &ev) != 0) goto fail;
+    report->baseline_bpc = ev.bpc;
+
+    const size_t n = student.n_params;
+    const uint32_t V = student.cfg.vocab_size;
+    const size_t traj_stride = max_traj + 1u;
+    double *grad = (double *)calloc(n, sizeof(double));
+    double *traj_grad = (double *)calloc(n, sizeof(double));
+    double *am = (double *)calloc(n, sizeof(double));
+    double *av = (double *)calloc(n, sizeof(double));
+    double *scores = (double *)calloc(cfg->batch_size, sizeof(double));
+    double *adv = (double *)calloc(cfg->batch_size, sizeof(double));
+    double *weights = (double *)calloc(cfg->batch_size, sizeof(double));
+    size_t *traj_lens = (size_t *)calloc(cfg->batch_size, sizeof(size_t));
+    size_t *traj_offs = (size_t *)calloc(cfg->batch_size, sizeof(size_t));
+    uint8_t *trajs = (uint8_t *)malloc((size_t)cfg->batch_size * traj_stride);
+    uint8_t *work_seq = (uint8_t *)malloc(ctx + 2u);
+    uint8_t *student_seq = (uint8_t *)malloc(ctx + 2u);
+    uint8_t *teacher_seq = (uint8_t *)malloc(ctx + 2u);
+    uint8_t *student_view = (uint8_t *)malloc(ctx + 2u);
+    uint8_t *teacher_view = (uint8_t *)malloc(ctx + 2u + feedback_len);
+    float *student_all = (float *)malloc(ctx * (size_t)V * sizeof(float));
+    float *teacher_all = (float *)malloc(ctx * (size_t)V * sizeof(float));
+    float *target = (float *)malloc(ctx * (size_t)V * sizeof(float));
+    float *scratch = NULL;
+    size_t scratch_cap = 0u;
+    bool allocated = grad && traj_grad && am && av && scores && adv && weights &&
+                     traj_lens && traj_offs && trajs && work_seq && student_seq &&
+                     teacher_seq && student_view && teacher_view &&
+                     student_all && teacher_all && target;
+    if (!allocated) {
+        rc = -1;
+        goto cleanup_loop;
+    }
+
+    uint64_t rng = cfg->seed ^ UINT64_C(0x5D1F7C3A9B204E61);
+    uint64_t adam_t = 0u;
+    size_t steps_completed = 0u;
+    double kl_sum = 0.0;
+    size_t kl_count = 0u;
+    double score_sum = 0.0;
+    double adv_sum = 0.0;
+    double w_sum = 0.0;
+    double adv_min = 0.0, adv_max = 0.0, w_min = 0.0, w_max = 0.0;
+    size_t adv_count = 0u, w_count = 0u;
+    bool views_checked = false;
+
+    for (size_t s = 0u; s < cfg->distill_steps && rc == 0; s++) {
+        steps_completed++;
+        memset(grad, 0, n * sizeof(double));
+        memcpy(teacher.params, student.params, n * sizeof(float));
+
+        size_t accepted = 0u;
+        for (uint32_t b = 0u; b < cfg->batch_size; b++) {
+            report->trajectories_total++;
+            size_t max_off = train_len - prompt_len - max_traj - 1u;
+            size_t off = (size_t)(wizd_next_u64(&rng) % (uint64_t)(max_off + 1u));
+            const uint8_t *prompt = train + off;
+            const uint8_t *oracle = train + off + prompt_len;
+
+            memcpy(work_seq, prompt, prompt_len);
+            uint8_t *traj = trajs + (size_t)b * traj_stride;
+            size_t tlen = 0u;
+            bool hit_cap = true;
+            for (size_t g = 0u; g < max_traj; g++) {
+                uint8_t tok = 0u;
+                if (wizd_sample_next(&student, work_seq, prompt_len + g,
+                                     cfg->sample_temperature, &rng, &tok) != 0) {
+                    rc = -1;
+                    break;
+                }
+                work_seq[prompt_len + g] = tok;
+                traj[tlen++] = tok;
+                if (tok == cfg->outcome_terminator) {
+                    hit_cap = false;
+                    break;
+                }
+            }
+            if (rc != 0) break;
+
+            WuBuWizardTrajectoryVerdict v =
+                wubu_wizard_self_teacher_classify_trajectory(cfg, traj, tlen,
+                                                             hit_cap);
+            if (v == WUBU_WIZARD_TRAJECTORY_TRUNCATED) {
+                report->truncated_rejected++;
+                continue;
+            }
+            if (v != WUBU_WIZARD_TRAJECTORY_ACCEPTED) {
+                report->reasoning_only_rejected++;
+                continue;
+            }
+            double sc = wubu_wizard_self_teacher_outcome_score(
+                traj, tlen, oracle, max_traj);
+            if (!isfinite(sc)) { rc = -1; break; }
+            scores[accepted] = sc;
+            traj_lens[accepted] = tlen;
+            traj_offs[accepted] = off;
+            memcpy(trajs + accepted * traj_stride, traj, tlen);
+            accepted++;
+            report->trajectories_accepted++;
+        }
+        if (rc != 0) break;
+        if (accepted == 0u) continue;
+
+        double mean = 0.0;
+        for (size_t i = 0u; i < accepted; i++) mean += scores[i];
+        mean /= (double)accepted;
+        double var = 0.0;
+        for (size_t i = 0u; i < accepted; i++) {
+            double d = scores[i] - mean;
+            var += d * d;
+        }
+        var /= (double)accepted;
+        double stdv = sqrt(var);
+        if (!(stdv >= cfg->advantage_eps)) stdv = cfg->advantage_eps;
+        for (size_t i = 0u; i < accepted; i++) {
+            adv[i] = (accepted > 1u) ? (scores[i] - mean) / stdv : 0.0;
+            double w = 0.0;
+            if (wubu_wizard_self_teacher_outcome_weight(cfg, adv[i], &w) != 0) {
+                rc = -1;
+                break;
+            }
+            weights[i] = w;
+            score_sum += scores[i];
+            adv_sum += adv[i];
+            w_sum += w;
+            if (adv_count == 0u) {
+                adv_min = adv_max = adv[i];
+            } else {
+                if (adv[i] < adv_min) adv_min = adv[i];
+                if (adv[i] > adv_max) adv_max = adv[i];
+            }
+            adv_count++;
+            if (w_count == 0u) {
+                w_min = w_max = w;
+            } else {
+                if (w < w_min) w_min = w;
+                if (w > w_max) w_max = w;
+            }
+            w_count++;
+        }
+        if (rc != 0) break;
+
+        double step_bn2 = 0.0;
+        for (size_t k = 0u; k < accepted && rc == 0; k++) {
+            const uint8_t *prompt = train + traj_offs[k];
+            const uint8_t *oracle = prompt + prompt_len;
+            const uint8_t *traj = trajs + k * traj_stride;
+            size_t tlen = traj_lens[k];
+            size_t L = prompt_len + tlen;
+
+            WuBuWizardFeedbackIsolation iso = WUBU_WIZARD_FEEDBACK_ISOLATED;
+            uint64_t sd = 0u, td = 0u;
+            size_t sv_len = 0u, tv_len = 0u;
+            if (wubu_wizard_self_teacher_build_views(
+                    cfg, prompt, prompt_len, oracle, feedback_len,
+                    student_view, ctx + 2u, &sv_len,
+                    teacher_view, ctx + 2u + feedback_len, &tv_len,
+                    &sd, &td, &iso) != 0) {
+                rc = -1;
+                break;
+            }
+            if (!views_checked) {
+                report->student_view_digest = sd;
+                report->teacher_view_digest = td;
+                views_checked = true;
+            }
+            if (iso != WUBU_WIZARD_FEEDBACK_ISOLATED) {
+                report->feedback_leak_count++;
+                rc = -1;
+                break;
+            }
+            memcpy(student_seq, student_view, prompt_len);
+            memcpy(student_seq + prompt_len, traj, tlen);
+            /* Guard: the exact bytes handed to the student forward pass must
+             * never contain the privileged marker. */
+            for (size_t i = 0u; i < L; i++) {
+                if (student_seq[i] == cfg->privileged_marker) {
+                    report->feedback_leak_count++;
+                    rc = -1;
+                    break;
+                }
+            }
+            if (rc != 0) break;
+            memcpy(teacher_seq, teacher_view, 1u + feedback_len + prompt_len);
+            memcpy(teacher_seq + 1u + feedback_len + prompt_len, traj, tlen);
+            size_t TL = 1u + feedback_len + L;
+            if (TL > ctx) { rc = -1; break; }
+
+            if (wubu_seq_logits_all(&student, student_seq, L,
+                                    wizd_loops(&student), student_all) != 0) {
+                rc = -1;
+                break;
+            }
+            if (wubu_seq_logits_all(&teacher, teacher_seq, TL,
+                                    wizd_loops(&teacher), teacher_all) != 0) {
+                rc = -1;
+                break;
+            }
+            for (size_t j = 0u; j < L; j++) {
+                float *row = target + j * (size_t)V;
+                if (j + 1u < prompt_len || j + 1u >= L) {
+                    memcpy(row, student_all + j * (size_t)V,
+                           (size_t)V * sizeof(float));
+                } else {
+                    size_t tj = 1u + feedback_len + j;
+                    memcpy(row, teacher_all + tj * (size_t)V,
+                           (size_t)V * sizeof(float));
+                }
+            }
+            double bn2 = 0.0;
+            double kl = 0.0;
+            memset(traj_grad, 0, n * sizeof(double));
+            double loss = wubu_seq_distill_target_grad(
+                &student, student_seq, L, wizd_loops(&student), target,
+                cfg->temperature, traj_grad, &bn2, &scratch, &scratch_cap, &kl);
+            if (!isfinite(loss) || !isfinite(bn2) || !isfinite(kl)) {
+                report->nan_inf_count++;
+                rc = -1;
+                break;
+            }
+            if (bn2 > step_bn2) step_bn2 = bn2;
+            for (size_t i = 0u; i < n; i++) grad[i] += weights[k] * traj_grad[i];
+            kl_sum += kl;
+            kl_count++;
+        }
+        if (rc != 0) break;
+
+        double inv = 1.0 / (double)accepted;
+        for (size_t i = 0u; i < n; i++) grad[i] *= inv;
+        double lr = wubu_lr_warmup_cosine((int)s, (int)cfg->lr_warmup_steps,
+                                          (int)cfg->distill_steps,
+                                          cfg->lr_max, cfg->lr_min);
+        double bn2_after = 0.0;
+        int s_rc = wizd_adam_step(&student, grad, am, av, &adam_t, lr,
+                                  cfg->adam_beta1, cfg->adam_beta2,
+                                  cfg->adam_eps, cfg->weight_decay,
+                                  cfg->grad_clip, c, cfg->bn2_max,
+                                  &bn2_after);
+        if (s_rc < 0) { rc = -1; break; }
+        if (bn2_after > step_bn2) step_bn2 = bn2_after;
+        double emb_bn2 = wizd_embedding_max_bn2(&student, c);
+        if (!(emb_bn2 >= 0.0) || !(emb_bn2 < cfg->bn2_max)) { rc = -1; break; }
+        if (emb_bn2 > step_bn2) step_bn2 = emb_bn2;
+        if (step_bn2 > worst_bn2) worst_bn2 = step_bn2;
+    }
+
+    report->steps_run = steps_completed;
+    report->mean_kl = kl_count ? kl_sum / (double)kl_count : 0.0;
+    report->outcome_score_mean = adv_count ? score_sum / (double)adv_count : 0.0;
+    report->outcome_advantage_mean = adv_count ? adv_sum / (double)adv_count : 0.0;
+    report->outcome_advantage_min = adv_count ? adv_min : 0.0;
+    report->outcome_advantage_max = adv_count ? adv_max : 0.0;
+    report->outcome_weight_mean = w_count ? w_sum / (double)w_count : 0.0;
+    report->outcome_weight_min = w_count ? w_min : 0.0;
+    report->outcome_weight_max = w_count ? w_max : 0.0;
+    report->max_bn2 = worst_bn2;
+    report->feedback_isolated = (views_checked && report->feedback_leak_count == 0u);
+
+    if (rc == 0) {
+        memset(&ev, 0, sizeof(ev));
+        if (wizd_eval_single(&student, val, val_len, cfg->eval_tokens,
+                             cfg->eval_stride, &ev) != 0) {
+            rc = -1;
+        } else {
+            report->student_bpc = ev.bpc;
+            report->bpc_gain = report->baseline_bpc - report->student_bpc;
+        }
+    }
+
+    if (rc == 0 && cfg->save_path && cfg->save_path[0]) {
+        if (wubu_save(&student, cfg->save_path, false) != 0) rc = -1;
+    }
+
+    bool ok = rc == 0 &&
+              isfinite(report->initial_bpc) &&
+              isfinite(report->baseline_bpc) &&
+              isfinite(report->student_bpc) &&
+              isfinite(report->bpc_gain) &&
+              isfinite(report->mean_kl) &&
+              isfinite(report->max_bn2) &&
+              isfinite(report->outcome_weight_mean) &&
+              isfinite(report->outcome_weight_min) &&
+              isfinite(report->outcome_weight_max) &&
+              report->nan_inf_count == 0u &&
+              report->feedback_leak_count == 0u &&
+              report->feedback_isolated &&
+              report->trajectories_accepted > 0u &&
+              report->trajectories_accepted + report->truncated_rejected +
+                  report->reasoning_only_rejected == report->trajectories_total &&
+              report->max_bn2 <= cfg->bn2_max &&
+              report->bpc_gain >= cfg->min_bpc_gain;
+    report->status = ok ? 0 : -1;
+    rc = ok ? 0 : -1;
+
+cleanup_loop:
+    free(grad);
+    free(traj_grad);
+    free(am);
+    free(av);
+    free(scores);
+    free(adv);
+    free(weights);
+    free(traj_lens);
+    free(traj_offs);
+    free(trajs);
+    free(work_seq);
+    free(student_seq);
+    free(teacher_seq);
+    free(student_view);
+    free(teacher_view);
+    free(student_all);
+    free(teacher_all);
+    free(target);
+    free(scratch);
+    goto cleanup;
+
+fail:
+    rc = -1;
+cleanup:
+    if (student_live) wubu_free(&student);
+    if (teacher_live) wubu_free(&teacher);
+    free(train);
+    free(val);
+    return rc;
+}
+
+/* ------------------------------------------------------------------------- *
  * JSON report
  * ------------------------------------------------------------------------- */
 
@@ -2058,6 +2696,73 @@ int wubu_wizard_distill_write_report(const WuBuWizardDistillConfig *cfg,
             wizd_bool(fx->poisoned_rollback_restored));
     fprintf(f, "    \"poisoned_rollback_bytes_differ\": %llu\n",
             (unsigned long long)fx->poisoned_rollback_bytes_differ);
+    fprintf(f, "  }\n");
+    fprintf(f, "}\n");
+
+    if (f != stdout && fclose(f) != 0) return -1;
+    return 0;
+}
+
+int wubu_wizard_self_teacher_write_report(
+    const WuBuWizardSelfTeacherConfig *cfg,
+    const WuBuWizardSelfTeacherReport *report,
+    const char *path)
+{
+    if (!cfg || !report) return -1;
+    FILE *f = path && path[0] ? fopen(path, "w") : stdout;
+    if (!f) return -1;
+
+    fprintf(f, "{\n");
+    fprintf(f, "  \"schema\": \"wubu.wizard_self_teacher.report/1\",\n");
+    fprintf(f, "  \"passed\": %s,\n", wizd_bool(report->status == 0));
+    fprintf(f, "  \"config\": {\n");
+    fprintf(f, "    \"distill_steps\": %zu,\n", cfg->distill_steps);
+    fprintf(f, "    \"ce_warmup_steps\": %zu,\n", cfg->ce_warmup_steps);
+    fprintf(f, "    \"lr_warmup_steps\": %zu,\n", cfg->lr_warmup_steps);
+    fprintf(f, "    \"batch_size\": %u,\n", cfg->batch_size);
+    fprintf(f, "    \"max_trajectory_tokens\": %u,\n", cfg->max_trajectory_tokens);
+    fprintf(f, "    \"min_outcome_tokens\": %u,\n", cfg->min_outcome_tokens);
+    fprintf(f, "    \"feedback_tokens\": %u,\n", cfg->feedback_tokens);
+    fprintf(f, "    \"warmup_lr\": %.10g,\n", cfg->warmup_lr);
+    fprintf(f, "    \"outcome_weight_base\": %.10g,\n", cfg->outcome_weight_base);
+    fprintf(f, "    \"outcome_weight_scale\": %.10g,\n", cfg->outcome_weight_scale);
+    fprintf(f, "    \"outcome_weight_min\": %.10g,\n", cfg->outcome_weight_min);
+    fprintf(f, "    \"outcome_weight_max\": %.10g,\n", cfg->outcome_weight_max);
+    fprintf(f, "    \"min_bpc_gain\": %.10g,\n", cfg->min_bpc_gain);
+    fprintf(f, "    \"bn2_max\": %.10g,\n", cfg->bn2_max);
+    fprintf(f, "    \"eval_tokens\": %zu,\n", cfg->eval_tokens);
+    fprintf(f, "    \"seed\": %llu\n", (unsigned long long)cfg->seed);
+    fprintf(f, "  },\n");
+    fprintf(f, "  \"metrics\": {\n");
+    wizd_json_num(f, "initial_bpc", report->initial_bpc); fprintf(f, ",\n");
+    wizd_json_num(f, "baseline_bpc", report->baseline_bpc); fprintf(f, ",\n");
+    wizd_json_num(f, "student_bpc", report->student_bpc); fprintf(f, ",\n");
+    wizd_json_num(f, "bpc_gain", report->bpc_gain); fprintf(f, ",\n");
+    wizd_json_num(f, "mean_kl", report->mean_kl); fprintf(f, ",\n");
+    wizd_json_num(f, "max_bn2", report->max_bn2); fprintf(f, ",\n");
+    wizd_json_num(f, "outcome_score_mean", report->outcome_score_mean); fprintf(f, ",\n");
+    wizd_json_num(f, "outcome_advantage_mean", report->outcome_advantage_mean); fprintf(f, ",\n");
+    wizd_json_num(f, "outcome_advantage_min", report->outcome_advantage_min); fprintf(f, ",\n");
+    wizd_json_num(f, "outcome_advantage_max", report->outcome_advantage_max); fprintf(f, ",\n");
+    wizd_json_num(f, "outcome_weight_mean", report->outcome_weight_mean); fprintf(f, ",\n");
+    wizd_json_num(f, "outcome_weight_min", report->outcome_weight_min); fprintf(f, ",\n");
+    wizd_json_num(f, "outcome_weight_max", report->outcome_weight_max); fprintf(f, ",\n");
+    fprintf(f, "    \"steps_run\": %zu,\n", report->steps_run);
+    fprintf(f, "    \"trajectories_total\": %zu,\n", report->trajectories_total);
+    fprintf(f, "    \"trajectories_accepted\": %zu,\n", report->trajectories_accepted);
+    fprintf(f, "    \"truncated_rejected\": %zu,\n", report->truncated_rejected);
+    fprintf(f, "    \"reasoning_only_rejected\": %zu,\n",
+            report->reasoning_only_rejected);
+    fprintf(f, "    \"feedback_leak_count\": %llu,\n",
+            (unsigned long long)report->feedback_leak_count);
+    fprintf(f, "    \"feedback_isolated\": %s,\n",
+            wizd_bool(report->feedback_isolated));
+    fprintf(f, "    \"student_view_digest\": \"%016llx\",\n",
+            (unsigned long long)report->student_view_digest);
+    fprintf(f, "    \"teacher_view_digest\": \"%016llx\",\n",
+            (unsigned long long)report->teacher_view_digest);
+    fprintf(f, "    \"nan_inf_count\": %llu\n",
+            (unsigned long long)report->nan_inf_count);
     fprintf(f, "  }\n");
     fprintf(f, "}\n");
 
