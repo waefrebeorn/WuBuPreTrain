@@ -48,9 +48,18 @@ The module builds directly on existing primitives:
 4. **Blended objective** — the geodesic weight-space term (`geo_weight`) and
    the logit KL term (`kl_weight`) are combined per step, with warmup+cosine
    learning rate and a ball-interior guard on every Adam commit.
-5. **Rollback path** — the pre-merge weights are snapshotted bit-exactly; if
-   held-out BPC regresses past `rollback_bpc_tol`, the snapshot is restored and
-   verified to differ by `0` bytes.
+5. **Rollback paths** — two independent bit-exact snapshots protect the best
+   measured state. The pre-merge weights are snapshotted before donor
+   grafting; if held-out BPC regresses past `rollback_bpc_tol`, the snapshot
+   is restored and verified to differ by `0` bytes (`rollback_triggered`,
+   `rollback_restored`, `rollback_bytes_differ`). The post-merge weights are
+   snapshotted immediately after that decision and immediately before
+   on-policy distillation; if the final held-out `student_bpc` regresses past
+   `merge_bpc + distill_rollback_bpc_tol`, the post-merge snapshot is restored
+   bit-exactly and every weight-dependent metric is re-evaluated
+   (`distill_rollback_triggered`, `distill_rollback_restored`,
+   `distill_rollback_bytes_differ`, `distill_bpc_delta`). A gate-failing run
+   never writes `--save`.
 6. **Held-out evaluation** — held-out BPC (base/merge/student/teacher), BPC
    gain and gap, teacher/student top-1 agreement over `eval_tokens`, and
    continuation byte accuracy over `probe_count` probes.
@@ -64,10 +73,25 @@ The module builds directly on existing primitives:
 | `min_teacher_agreement` | `0.50` | Top-1 agreement on held-out tokens. |
 | `min_cont_accuracy` | `0.55` | Continuation byte accuracy. |
 | `max_merge_bpc_delta` | `0.02` | Held-out BPC delta after absorbing donors. |
+| `distill_rollback_bpc_tol` | `rollback_bpc_tol` | Post-merge distillation regression bound (finite, non-negative). |
 | `bn2_max` | `0.80` | Interior ball guard on every step. |
 | `max_sniff_regress_pp` | `0.50` | D10/D11/D12 base-skill regression cap. |
-| rollback | `0` bytes | Rollback must restore weights bit-exactly. |
+| rollback | `0` bytes | Both rollback paths must restore weights bit-exactly. |
 | `nan_inf_count` | `0` | Any NaN/Inf observation aborts the run. |
+
+`distill_rollback_bpc_tol` defaults to the existing `rollback_bpc_tol`
+behaviour; `--wizard-distill-rollback-tol F` overrides it from the CLI. NaN,
+infinite or negative values are rejected before any work starts.
+
+Report fields added for post-merge protection:
+
+- `distill_rollback_triggered` — true when distillation regressed past
+  `merge_bpc + distill_rollback_bpc_tol`.
+- `distill_rollback_restored` — true when the post-merge snapshot was
+  restored bit-exactly (`distill_rollback_bytes_differ == 0`).
+- `distill_rollback_bytes_differ` — byte differences between the restored
+  student and the post-merge snapshot (`0` proves bit-exact).
+- `distill_bpc_delta` — `student_bpc - merge_bpc` after any restoration.
 
 Failing any gate makes `wubu_wizard_distill_run` return non-zero and
 `test_wizard_distill --gate` exit with status 1; there are no warnings.
@@ -81,6 +105,12 @@ Failing any gate makes `wubu_wizard_distill_run` return non-zero and
 - Missing shard-file rejection.
 - NaN teacher-logit rejection.
 - A poisoned-shard rollback fixture (bit-exact restoration).
+- A planted warm-start distillation regression (untrained teacher, zero
+  tolerance) that triggers the post-merge rollback, restores bit-exactly
+  (`distill_rollback_bytes_differ == 0`), and reports `student_bpc == merge_bpc`.
+- An improving run that does not trigger the distillation rollback.
+- Invalid NaN and negative `distill_rollback_bpc_tol` rejection.
+- A gate-failing run that neither creates nor overwrites the `--save` target.
 - A held-out teacher/student agreement check and the full numeric gate pass.
 
 ## Gate AJ
@@ -107,7 +137,50 @@ metrics, inconsistent cross-field metrics, threshold violations, failed
 fixtures, and non-bit-exact rollback reports.
 
 All thresholds are overridable through the `WUBU_WIZARD_DISTILL_*` Makefile
-variables and the `gate_aj_*` regression configuration keys.
+variables and the `gate_aj_*` regression configuration keys. The validator also
+runs a planted-regression self-test:
+
+```sh
+python3 scripts/wubu_wizard_distill_gate.py --self-test
+```
+
+It rejects a synthetic old-style report where distillation moved `student_bpc`
+from `2.0109` to `4.4133` without a rollback, and accepts the restored report
+where `student_bpc == merge_bpc`.
+
+## Measured warm-start regression (before / after)
+
+Tiny `d_model=64` checkpoint trained 40 steps on a 67,600-byte corpus,
+1 exported donor, `wizard_steps=60`, `wizard_teacher_steps=20`, real
+`wubu_fast` on CPU.
+
+Before (`aee0891`, `rollback_bpc_tol` only covered the merge step):
+
+```sh
+./wubu_fast --wizard-distill --load warm.wubu \
+  --train corpus.txt --val corpus.txt \
+  --wizard-export-donors 1 --wizard-export-dir "$WORK" \
+  --wizard-steps 60 --wizard-teacher-steps 20 \
+  --wizard-report report.json --save out.wubu
+```
+
+`base_bpc = 2.0814`, `merge_bpc = 2.0822`, `student_bpc = 4.4728`,
+`distill_rollback_triggered = false`, `ok=0`; the student checkpoint was
+written even though the gates rejected it.
+
+After (this worktree, same command with the default
+`distill_rollback_bpc_tol = 0.02`):
+
+`base_bpc = 2.0814`, `merge_bpc = 2.0822`, `student_bpc = 2.0822`,
+`distill_rollback_triggered = true`, `distill_rollback_restored = true`,
+`distill_rollback_bytes_differ = 0`, `distill_bpc_delta = 0.0`, `ok=0` (the
+teacher is still worse than the warm-started student, so the genuine
+`min_bpc_gain`/agreement/continuation gates reject), and `--save` is not
+written because the gates failed.
+
+Running the same recipe with `--wizard-distill-rollback-tol 1000` (rollback
+effectively disabled) reproduces the raw regression in this worktree:
+`merge_bpc = 2.0822 -> student_bpc = 4.4728`, `distill_bpc_delta = +2.3905`.
 
 ## Honest caveats
 
@@ -123,4 +196,10 @@ variables and the `gate_aj_*` regression configuration keys.
 - Warm-start smoke runs on tiny checkpoints show the gates failing loudly when
   the teacher is under-trained; the reported CLI metrics are still from small
   models and short corpora, not production training.
+- The distillation rollback protects the *post-merge* student on the held-out
+  dataset the run evaluated. It does not protect a held-out dataset that
+  neither the merge nor distillation saw, and it cannot recover a student that
+  was already worse than its `--load` checkpoint before the merge.
+- The self-teacher seed losses and the absorption baseline are separate
+  paths (`phase21_l21`, `phase21_l27`) and are not fixed by this rollback.
 - Gate AJ has not yet received an independent red-team audit.

@@ -166,30 +166,48 @@ trains and exports `N` teacher embedding shards into `--wizard-export-dir`
 copied into the wizard config and the teacher is built on the same
 architecture. Without `--load`, the student starts from the deterministic
 preset init. `--save <out.wubu>` writes the post-distillation student only when
-explicitly passed.
+the run passes every numeric gate; a rejected run neither creates nor
+overwrites the target.
 
 Additional overrides: `--wizard-steps`, `--wizard-teacher-steps`,
-`--wizard-eval-tokens`, `--wizard-probe-count`, `--wizard-sniff-items`, and
-the numeric gates `--wizard-min-bpc-gain`, `--wizard-max-bpc-gap`,
+`--wizard-eval-tokens`, `--wizard-probe-count`, `--wizard-sniff-items`,
+`--wizard-distill-rollback-tol`, and the numeric gates
+`--wizard-min-bpc-gain`, `--wizard-max-bpc-gap`,
 `--wizard-min-teacher-agreement`, `--wizard-min-cont-accuracy`,
 `--wizard-max-merge-bpc-delta`, `--wizard-bn2-max`,
 `--wizard-max-sniff-regress-pp`.
 
+Post-merge distillation protection. After the merge rollback decision and
+before on-policy distillation, the student is snapshotted bit-exactly. If the
+final held-out `student_bpc` regresses past `merge_bpc +
+distill_rollback_bpc_tol` (default `rollback_bpc_tol`, CLI
+`--wizard-distill-rollback-tol F`), the post-merge snapshot is restored and
+re-evaluated. The JSON report adds `distill_rollback_triggered`,
+`distill_rollback_restored`, `distill_rollback_bytes_differ` (`0` proves
+bit-exact), and `distill_bpc_delta = student_bpc - merge_bpc`. NaN, infinite
+or negative tolerances are rejected.
+
 Measured live runs (tiny `d_model=64` checkpoint, 67,600-byte corpus, real
 `wubu_fast`, CPU):
 
-| Run | base BPC | student BPC | teacher BPC | gain | gap | agreement | cont acc | result |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 2-step ckpt, 1 donor, 2 steps, 1 teacher step, gates relaxed | 7.1936 | 6.8278 | 6.7294 | 0.3658 | 0.0985 | 0.5625 | 0.1875 | `ok=1` (smoke) |
-| 40-step ckpt, 1 donor, 60 steps, 20 teacher steps | 2.0109 | 4.4133 | 4.2747 | -2.4024 | 0.1385 | 0.8125 | 0.5312 | `ok=0` (Gate rejects) |
-| 40-step ckpt, 1 donor, 40 steps, 80 teacher steps | 2.0109 | 0.6808 | 0.3766 | 1.3300 | 0.3042 | 0.9375 | 0.9062 | `ok=0` (gap gate) |
+| Run | base BPC | merge BPC | student BPC | teacher BPC | distill rollback | result |
+| --- | ---: | ---: | ---: | ---: | --- | --- |
+| 40-step ckpt, 1 donor, 60 steps, 20 teacher steps (before, `aee0891`) | 2.0814 | 2.0822 | 4.4728 | 4.3625 | n/a | `ok=0`, bad weights still saved |
+| same run, rollback disabled (`--wizard-distill-rollback-tol 1000`) | 2.0814 | 2.0822 | 4.4728 | 4.3625 | `triggered=false`, `distill_bpc_delta=+2.3905` | `ok=0`, `--save` not written |
+| same run, default `distill_rollback_bpc_tol=0.02` | 2.0814 | 2.0822 | 2.0822 | 4.3625 | `triggered=true`, `restored=true`, `bytes_differ=0`, `delta=0.0` | `ok=0` (genuine teacher/skill gates), `--save` not written |
+| 40-step ckpt, 1 donor, 40 steps, 80 teacher steps | 2.0814 | 2.0822 | 0.6679 | 0.3689 | `triggered=false`, `distill_bpc_delta=-1.4144` | `ok=0` (`max_bpc_gap = 0.2990 > 0.25`) |
+| 2-step ckpt, 1 donor, 2 steps, 1 teacher step, gates relaxed | 1.7183 | 1.7216 | 1.7216 | 7.6432 | `triggered=true`, `restored=true` | `ok=1` (smoke), checkpoint written |
 
 The second and third rows are the honest caveat: warm-starting a student that
 is already better than a short teacher causes the distillation objective to
-move BPC in the wrong direction, and the built-in numeric gates correctly
-report failure (`ok=0`, non-zero exit). Raising `--wizard-max-bpc-gap` (e.g.
-to `0.35`) makes the third row pass all remaining gates; the defaults are
-intentionally left at the Gate AJ values.
+move BPC in the wrong direction, so the post-merge rollback restores the
+student instead of keeping the regression. `ok=0` remains whenever a genuine
+gate fails (under-trained teacher, `max_bpc_gap`, etc.). Raising
+`--wizard-max-bpc-gap` (e.g. to `0.35`) clears that gap for the improving
+row; the defaults are intentionally left at the Gate AJ values. The rollback
+protects the *post-merge* student on the held-out dataset the run evaluated;
+it does not protect a held-out dataset that neither the merge nor distillation
+saw.
 
 Honest caveats:
 
@@ -200,6 +218,9 @@ Honest caveats:
   corpus; they demonstrate the wiring, not production quality.
 - `--wizard-distill` runs the same hard numeric gates as Gate AJ, so a CLI
   invocation can exit non-zero even though the pipeline ran correctly.
+- The post-merge distillation rollback protects the *post-merge* student on
+  the held-out dataset the run evaluated. It does not protect a held-out
+  dataset that neither the merge nor distillation saw.
 - Gate AJ has still not received an independent red-team audit.
 
 ## 4. Tool-use RL (`--os-tool-rl`) and speech codec (`--speech`)

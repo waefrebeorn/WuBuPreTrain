@@ -296,7 +296,8 @@ def validate_report_mode(args) -> int:
         "max_bn2", "mean_kl", "geo_loss", "final_train_loss", "eval_tokens",
         "eval_windows", "steps_run", "donors_absorbed", "graft_accepted",
         "graft_rejected", "nan_inf_count", "rollback_restored",
-        "rollback_bytes_differ",
+        "rollback_bytes_differ", "distill_bpc_delta",
+        "distill_rollback_bytes_differ", "distill_rollback_restored",
     )
     m = {}
     for key in required_metrics:
@@ -305,21 +306,24 @@ def validate_report_mode(args) -> int:
         value = metrics[key]
         if key in ("eval_tokens", "eval_windows", "steps_run",
                    "donors_absorbed", "graft_accepted", "graft_rejected",
-                   "nan_inf_count", "rollback_bytes_differ"):
+                   "nan_inf_count", "rollback_bytes_differ",
+                   "distill_rollback_bytes_differ"):
             if isinstance(value, bool) or not isinstance(value, int):
                 fail("metrics.%s is not an integer: %r" % (key, value))
             m[key] = value
-        elif key == "rollback_restored":
+        elif key in ("rollback_restored", "distill_rollback_restored"):
             if not isinstance(value, bool):
-                fail("metrics.rollback_restored is not a boolean: %r" % (value,))
+                fail("metrics.%s is not a boolean: %r" % (key, value))
             m[key] = value
         else:
             m[key] = finite(value, "metrics." + key)
 
-    if metrics.get("rollback_triggered") is None:
-        fail("report is missing metrics.rollback_triggered")
-    if not isinstance(metrics["rollback_triggered"], bool):
-        fail("metrics.rollback_triggered is not a boolean")
+    for key in ("rollback_triggered", "distill_rollback_triggered"):
+        if metrics.get(key) is None:
+            fail("report is missing metrics.%s" % (key,))
+        if not isinstance(metrics[key], bool):
+            fail("metrics.%s is not a boolean" % (key,))
+        m[key] = metrics[key]
 
     # The report's own config block must agree with the caller's thresholds.
     cfg_defaults = {
@@ -341,6 +345,13 @@ def validate_report_mode(args) -> int:
             fail("report config %s=%.10g disagrees with gate threshold %.10g"
                  % (key, got, float(expected)))
 
+    if "distill_rollback_bpc_tol" not in cfg:
+        fail("report config is missing 'distill_rollback_bpc_tol'")
+    distill_tol = finite(cfg["distill_rollback_bpc_tol"],
+                         "config.distill_rollback_bpc_tol")
+    if distill_tol < 0.0:
+        fail("config.distill_rollback_bpc_tol is negative: %r" % (distill_tol,))
+
     # Cross-field consistency: a lie in one metric must not buy a false pass.
     if not _close_enough(m["bpc_gain"], m["base_bpc"] - m["student_bpc"]):
         fail("bpc_gain %.10g != base_bpc - student_bpc (%.10g)"
@@ -353,6 +364,27 @@ def validate_report_mode(args) -> int:
     if not _close_enough(m["merge_bpc_delta"], expected_delta):
         fail("merge_bpc_delta %.10g != %.10g"
              % (m["merge_bpc_delta"], expected_delta))
+
+    # Distillation rollback consistency: a warm-started student that regressed
+    # past its post-merge baseline must have been restored bit-exactly.
+    if not _close_enough(m["distill_bpc_delta"],
+                         m["student_bpc"] - m["merge_bpc"]):
+        fail("distill_bpc_delta %.10g != student_bpc - merge_bpc (%.10g)"
+             % (m["distill_bpc_delta"], m["student_bpc"] - m["merge_bpc"]))
+    if m["distill_rollback_restored"]:
+        if not _close_enough(m["student_bpc"], m["merge_bpc"]):
+            fail("distill_rollback_restored=true but student_bpc %.10g != "
+                 "merge_bpc %.10g" % (m["student_bpc"], m["merge_bpc"]))
+    elif m["distill_rollback_triggered"]:
+        fail("distill_rollback_triggered=true but "
+             "distill_rollback_restored=false")
+    if m["distill_rollback_bytes_differ"] != 0:
+        fail("distillation rollback differed by %d bytes"
+             % m["distill_rollback_bytes_differ"])
+    if m["student_bpc"] > m["merge_bpc"] + distill_tol + 1e-9:
+        fail("student_bpc %.10g regressed past merge_bpc %.10g + "
+             "distill_rollback_bpc_tol %.10g"
+             % (m["student_bpc"], m["merge_bpc"], distill_tol))
 
     # Hard numeric thresholds (strict; never warn).
     if m["bpc_gain"] < args.min_bpc_gain:
@@ -429,6 +461,125 @@ def validate_report_mode(args) -> int:
     return 0
 
 
+def _synthetic_report(base_bpc, merge_bpc, student_bpc, teacher_bpc,
+                      distill_triggered, distill_restored,
+                      distill_delta=None, distill_bytes_differ=0):
+    if distill_delta is None:
+        distill_delta = student_bpc - merge_bpc
+    return {
+        "schema": "wubu.wizard_distill.report/1",
+        "passed": True,
+        "config": {
+            "n_donors": 2,
+            "eval_tokens": 500000,
+            "min_bpc_gain": 0.01,
+            "max_bpc_gap": 0.25,
+            "min_teacher_agreement": 0.50,
+            "min_cont_accuracy": 0.55,
+            "max_merge_bpc_delta": 0.02,
+            "bn2_max": 0.80,
+            "max_sniff_regress_pp": 0.50,
+            "distill_rollback_bpc_tol": 0.02,
+        },
+        "metrics": {
+            "base_bpc": base_bpc,
+            "merge_bpc": merge_bpc,
+            "student_bpc": student_bpc,
+            "teacher_bpc": teacher_bpc,
+            "bpc_gain": base_bpc - student_bpc,
+            "bpc_gap": student_bpc - teacher_bpc,
+            "merge_bpc_delta": merge_bpc - base_bpc,
+            "teacher_agreement": 0.75,
+            "cont_accuracy": 0.80,
+            "max_bn2": 0.5,
+            "mean_kl": 0.1,
+            "geo_loss": 0.01,
+            "final_train_loss": 0.1,
+            "eval_tokens": 500000,
+            "eval_windows": 1000,
+            "steps_run": 600,
+            "donors_absorbed": 2,
+            "graft_accepted": 2,
+            "graft_rejected": 0,
+            "nan_inf_count": 0,
+            "rollback_triggered": False,
+            "rollback_restored": True,
+            "rollback_bytes_differ": 0,
+            "distill_rollback_triggered": distill_triggered,
+            "distill_rollback_restored": distill_restored,
+            "distill_rollback_bytes_differ": distill_bytes_differ,
+            "distill_bpc_delta": distill_delta,
+        },
+        "sniff": {
+            "before": {"D10": 50.0, "D11": 50.0, "D12": 50.0},
+            "after": {"D10": 50.0, "D11": 50.0, "D12": 50.0},
+            "max_regress_pp": 0.0,
+        },
+        "fixtures": {
+            "bf16_roundtrip_ok": True,
+            "f16_roundtrip_ok": True,
+            "wrong_shape_rejected": True,
+            "nan_logit_rejected": True,
+            "missing_shard_rejected": True,
+            "poisoned_rollback_triggered": True,
+            "poisoned_rollback_restored": True,
+            "poisoned_rollback_bytes_differ": 0,
+        },
+    }
+
+
+def _self_test_args():
+    return argparse.Namespace(
+        donors=2, eval_tokens=500000, min_bpc_gain=0.01, max_bpc_gap=0.25,
+        min_teacher_agreement=0.50, min_cont_accuracy=0.55,
+        max_merge_bpc_delta=0.02, bn2_max=0.80, max_sniff_regress_pp=0.50,
+    )
+
+
+def _validate_synthetic(doc) -> int:
+    handle = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False,
+                                         encoding="utf-8")
+    try:
+        json.dump(doc, handle)
+        handle.close()
+        ns = _self_test_args()
+        ns.report = handle.name
+        with open(os.devnull, "w", encoding="utf-8") as sink:
+            old_out, old_err = sys.stdout, sys.stderr
+            sys.stdout, sys.stderr = sink, sink
+            try:
+                return validate_report_mode(ns)
+            except SystemExit:
+                return 1
+            finally:
+                sys.stdout, sys.stderr = old_out, old_err
+    finally:
+        try:
+            os.unlink(handle.name)
+        except OSError:
+            pass
+
+
+def run_self_test() -> int:
+    healthy = _synthetic_report(3.0, 2.8, 2.5, 2.3, False, False)
+    if _validate_synthetic(healthy) != 0:
+        fail("self-test: healthy improving report was rejected")
+    old_regression = _synthetic_report(4.8, 2.0109, 4.4133, 4.30,
+                                       False, False)
+    if _validate_synthetic(old_regression) == 0:
+        fail("self-test: old unrolled-back 4.4133 regression was accepted")
+    restored = _synthetic_report(4.8, 2.0109, 2.0109, 1.9, True, True)
+    if _validate_synthetic(restored) != 0:
+        fail("self-test: restored report was rejected")
+    lying = _synthetic_report(4.8, 2.0109, 2.2, 1.9, True, True)
+    if _validate_synthetic(lying) == 0:
+        fail("self-test: report claiming restoration with a different BPC "
+             "was accepted")
+    print("PASS wizard_distill_gate[self-test]: planted 4.4133 regression "
+          "rejected; restored report accepted")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Wizard-native distillation gate")
     ap.add_argument("--bin", default="./wubu_wizard_train")
@@ -444,7 +595,7 @@ def main() -> int:
     ap.add_argument("--roundtrip-max-err", type=float, default=1e-6)
     ap.add_argument("--teacher-dtype", choices=("f32", "f16", "bf16"), default="f32")
     ap.add_argument("--self-test", action="store_true",
-                    help="planted-failure self-test for the Gate X report validator")
+                    help="planted-failure self-test for the Gate X report validator and Gate AJ rollback reports")
     # Gate AJ: validate the JSON report emitted by `test_wizard_distill --gate`.
     ap.add_argument("--report", default=None)
     ap.add_argument("--donors", type=int, default=2)
@@ -463,7 +614,10 @@ def main() -> int:
             args.bn2_max = 0.80
         if args.min_retention_bpc_gain < 0.0:
             fail("--min-retention-bpc-gain must be >= 0")
-        return self_test_train_report(args)
+        rc = self_test_train_report(args)
+        if rc != 0:
+            return rc
+        return run_self_test()
 
     if args.report is not None:
         return validate_report_mode(args)

@@ -402,10 +402,182 @@ static void test_full_recipe(const char *dir, WuBuWizardDistillConfig *cfg)
     CHECK(rep.rollback_bytes_differ == 0u,
           "rollback telemetry bit-exact (%llu differ)",
           (unsigned long long)rep.rollback_bytes_differ);
+    CHECK(rep.distill_rollback_bytes_differ == 0u,
+          "distill rollback telemetry bit-exact (%llu differ)",
+          (unsigned long long)rep.distill_rollback_bytes_differ);
+    CHECK(!rep.distill_rollback_triggered,
+          "improving run does not trigger distillation rollback");
+    CHECK(fabs(rep.distill_bpc_delta -
+               (rep.student_bpc - rep.merge_bpc)) < 1e-12,
+          "distill_bpc_delta %.6f == student_bpc - merge_bpc (%.6f)",
+          rep.distill_bpc_delta, rep.student_bpc - rep.merge_bpc);
     CHECK(rep.nan_inf_count == 0u, "zero NaN/Inf events");
 
     free_donors(cfg, paths);
     cfg->donor_paths = NULL;
+}
+
+/* ------------------------------------------------------------------------- *
+ * Warm-start distillation rollback tests
+ * ------------------------------------------------------------------------- */
+
+static void test_distill_rollback_planted(const char *dir,
+                                          const WuBuWizardDistillConfig *base)
+{
+    printf("[4] planted warm-start distillation regression rolls back bit-exactly\n");
+    WuBuWizardDistillConfig cfg = *base;
+    cfg.n_donors = 1u;
+    cfg.distill_steps = 120u;
+    cfg.teacher_steps = 0u;
+    cfg.eval_tokens = 2048u;
+    cfg.sniff_items = 4u;
+    cfg.probe_count = 2u;
+    cfg.cont_len = 2u;
+    cfg.graft_steps = 2u;
+    cfg.distill_rollback_bpc_tol = 0.0;
+    cfg.min_bpc_gain = -1.0e9;
+    cfg.max_bpc_gap = 1.0e9;
+    cfg.min_teacher_agreement = 0.0;
+    cfg.min_cont_accuracy = 0.0;
+    cfg.max_merge_bpc_delta = 1.0e9;
+    cfg.max_sniff_regress_pp = 1.0e9;
+    cfg.lr_max = 0.05;
+    cfg.lr_min = 0.05;
+
+    char init_path[512];
+    snprintf(init_path, sizeof(init_path), "%s/distill_warm_%ld.wubu", dir,
+             (long)getpid());
+    remove(init_path);
+
+    WuBuConfig mcfg;
+    WuBuModel warm;
+    memset(&warm, 0, sizeof(warm));
+    CHECK(wubu_wizard_distill_config_to_model(&cfg, &mcfg) == 0,
+          "planted: config maps to model config");
+    bool warm_ok = wubu_init(&warm, &mcfg, cfg.seed) == 0 &&
+                   wubu_save(&warm, init_path, false) == 0;
+    wubu_free(&warm);
+    CHECK(warm_ok, "planted: warm-start checkpoint written");
+    if (!warm_ok) return;
+    cfg.student_init_path = init_path;
+
+    char *paths[8];
+    memset(paths, 0, sizeof(paths));
+    if (write_donors(dir, &cfg, paths) != 0) {
+        CHECK(0, "planted: synthesize donor shard");
+        remove(init_path);
+        return;
+    }
+    cfg.donor_paths = (const char *const *)paths;
+
+    WuBuWizardDistillReport rep;
+    memset(&rep, 0, sizeof(rep));
+    (void)wubu_wizard_distill_run(&cfg, &rep);
+
+    CHECK(rep.distill_rollback_triggered,
+          "planted regression triggered distillation rollback");
+    CHECK(rep.distill_rollback_restored,
+          "planted rollback restored post-merge weights");
+    CHECK(rep.distill_rollback_bytes_differ == 0u,
+          "planted rollback bytes_differ=%llu",
+          (unsigned long long)rep.distill_rollback_bytes_differ);
+    CHECK(rep.student_bpc == rep.merge_bpc,
+          "planted restored student_bpc %.6f == merge_bpc %.6f",
+          rep.student_bpc, rep.merge_bpc);
+    CHECK(rep.distill_bpc_delta == 0.0,
+          "planted distill_bpc_delta %.6f == 0", rep.distill_bpc_delta);
+
+    free_donors(&cfg, paths);
+    cfg.donor_paths = NULL;
+    remove(init_path);
+}
+
+static void test_distill_tol_validation(const WuBuWizardDistillConfig *base)
+{
+    printf("[5] invalid distill_rollback_bpc_tol rejected\n");
+    const char *paths[1] = { "/nonexistent/wubu_distill_unused.safetensors" };
+    WuBuWizardDistillConfig cfg = *base;
+    cfg.n_donors = 1u;
+    cfg.donor_paths = paths;
+
+    WuBuWizardDistillReport rep;
+    memset(&rep, 0, sizeof(rep));
+    cfg.distill_rollback_bpc_tol = (double)NAN;
+    int rc_nan = wubu_wizard_distill_run(&cfg, &rep);
+    CHECK(rc_nan != 0 && rep.status == -1,
+          "NaN distill_rollback_bpc_tol rejected");
+
+    memset(&rep, 0, sizeof(rep));
+    cfg.distill_rollback_bpc_tol = -0.01;
+    int rc_neg = wubu_wizard_distill_run(&cfg, &rep);
+    CHECK(rc_neg != 0 && rep.status == -1,
+          "negative distill_rollback_bpc_tol rejected");
+}
+
+static void test_rejected_run_no_save(const char *dir,
+                                      const WuBuWizardDistillConfig *base)
+{
+    printf("[6] gate-failing run neither creates nor overwrites --save\n");
+    WuBuWizardDistillConfig cfg = *base;
+    cfg.n_donors = 1u;
+    cfg.distill_steps = 8u;
+    cfg.teacher_steps = 4u;
+    cfg.eval_tokens = 512u;
+    cfg.sniff_items = 4u;
+    cfg.probe_count = 2u;
+    cfg.cont_len = 2u;
+    cfg.graft_steps = 2u;
+    cfg.min_bpc_gain = 1.0e9;
+
+    char *paths[8];
+    memset(paths, 0, sizeof(paths));
+    if (write_donors(dir, &cfg, paths) != 0) {
+        CHECK(0, "save-reject: synthesize donor shard");
+        return;
+    }
+    cfg.donor_paths = (const char *const *)paths;
+
+    char save_new[512], save_existing[512];
+    snprintf(save_new, sizeof(save_new), "%s/distill_rejected_new_%ld.wubu",
+             dir, (long)getpid());
+    snprintf(save_existing, sizeof(save_existing),
+             "%s/distill_rejected_existing_%ld.wubu", dir, (long)getpid());
+    remove(save_new);
+    remove(save_existing);
+
+    WuBuWizardDistillReport rep;
+    memset(&rep, 0, sizeof(rep));
+    cfg.save_path = save_new;
+    int rc_new = wubu_wizard_distill_run(&cfg, &rep);
+    CHECK(rc_new != 0, "gate-failing run returns non-zero");
+    CHECK(access(save_new, F_OK) != 0,
+          "rejected run did not create --save target");
+
+    const char *sentinel = "sentinel-checkpoint-bytes";
+    FILE *f = fopen(save_existing, "wb");
+    if (f) {
+        (void)fwrite(sentinel, 1u, strlen(sentinel), f);
+        fclose(f);
+    }
+    memset(&rep, 0, sizeof(rep));
+    cfg.save_path = save_existing;
+    int rc_existing = wubu_wizard_distill_run(&cfg, &rep);
+    CHECK(rc_existing != 0, "gate-failing overwrite run returns non-zero");
+
+    char buf[64];
+    memset(buf, 0, sizeof(buf));
+    size_t got = 0u;
+    f = fopen(save_existing, "rb");
+    if (f) {
+        got = fread(buf, 1u, sizeof(buf) - 1u, f);
+        fclose(f);
+    }
+    CHECK(got == strlen(sentinel) &&
+          memcmp(buf, sentinel, strlen(sentinel)) == 0,
+          "rejected run did not overwrite existing --save target");
+    remove(save_existing);
+    free_donors(&cfg, paths);
+    cfg.donor_paths = NULL;
 }
 
 /* ------------------------------------------------------------------------- *
@@ -649,6 +821,9 @@ int main(int argc, char **argv)
     test_roundtrip_and_rejections(tmpdir, &base);
     test_poison_rollback(tmpdir, &base);
     test_full_recipe(tmpdir, &base);
+    test_distill_rollback_planted(tmpdir, &base);
+    test_distill_tol_validation(&base);
+    test_rejected_run_no_save(tmpdir, &base);
 
     char rm[512];
     snprintf(rm, sizeof(rm), "rm -rf %s", tmpdir);

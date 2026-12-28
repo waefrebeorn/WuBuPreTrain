@@ -2911,7 +2911,8 @@ static void print_usage(const char *prog)
            "             [--kv-recall-dir D] [--kv-recall-json OUT.json]  (Gate AG live paged-KV recall)\n", prog);
     printf("  Wizard:   %s --wizard-distill [--load <ckpt.wubu>] [--train <txt>] [--val <txt>]\n"
            "             [--wizard-donor <shard>]... | --wizard-export-donors N\n"
-           "             [--wizard-steps N] [--wizard-report OUT.json] [--save <out.wubu>]  (Gate AJ)\n", prog);
+           "             [--wizard-steps N] [--wizard-distill-rollback-tol F]\n"
+           "             [--wizard-report OUT.json] [--save <out.wubu>]  (Gate AJ)\n", prog);
     printf("  ToolRL:   %s --os-tool-rl [--os-tool-rl-steps N] [--os-tool-rl-tasks N]\n"
            "             [--os-tool-rl-episodes N] [--os-tool-rl-bn2 F]  (Gate AI)\n", prog);
     printf("  Speech:   %s --speech [--speech-frames N] [--speech-snr-min F]  (Gate AQ)\n", prog);
@@ -3960,6 +3961,7 @@ typedef struct {
     int         has_max_merge_bpc_delta; double max_merge_bpc_delta;
     int         has_bn2_max;      double   bn2_max;
     int         has_max_sniff_regress_pp; double max_sniff_regress_pp;
+    int         has_distill_rollback_tol; double distill_rollback_tol;
 } WuBuCliWizardDistill;
 
 static int wubu_cli_wizard_distill_run(const WuBuCliWizardDistill *o, uint64_t seed)
@@ -4051,6 +4053,7 @@ static int wubu_cli_wizard_distill_run(const WuBuCliWizardDistill *o, uint64_t s
     if (o->has_max_merge_bpc_delta) cfg.max_merge_bpc_delta = o->max_merge_bpc_delta;
     if (o->has_bn2_max)             cfg.bn2_max = o->bn2_max;
     if (o->has_max_sniff_regress_pp) cfg.max_sniff_regress_pp = o->max_sniff_regress_pp;
+    if (o->has_distill_rollback_tol) cfg.distill_rollback_bpc_tol = o->distill_rollback_tol;
 
     WuBuWizardDistillReport rep;
     memset(&rep, 0, sizeof(rep));
@@ -4063,13 +4066,14 @@ static int wubu_cli_wizard_distill_run(const WuBuCliWizardDistill *o, uint64_t s
     printf("[WuBu WIZARD-DISTILL] student_init=%s donors=%zu steps=%zu "
            "base_bpc=%.4f merge_bpc=%.4f student_bpc=%.4f teacher_bpc=%.4f "
            "bpc_gain=%.4f bpc_gap=%.4f agreement=%.4f cont_acc=%.4f max_bn2=%.4f "
-           "rollback=%d saved=%s ok=%d\n",
+           "rollback=%d distill_rollback=%d distill_bpc_delta=%.4f saved=%s ok=%d\n",
            cfg.student_init_path ? cfg.student_init_path : "none",
            cfg.n_donors, rep.steps_run,
            rep.base_bpc, rep.merge_bpc, rep.student_bpc, rep.teacher_bpc,
            rep.bpc_gain, rep.bpc_gap, rep.teacher_agreement, rep.cont_accuracy,
            rep.max_bn2, rep.rollback_triggered ? 1 : 0,
-           (cfg.save_path && cfg.save_path[0]) ? cfg.save_path : "none",
+           rep.distill_rollback_triggered ? 1 : 0, rep.distill_bpc_delta,
+           (rc == 0 && cfg.save_path && cfg.save_path[0]) ? cfg.save_path : "none",
            rc == 0 ? 1 : 0);
     fflush(stdout);
     return rc == 0 ? 0 : 1;
@@ -6226,6 +6230,9 @@ int main(int argc, char **argv)
         }
         else if (strcmp(argv[i], "--wizard-max-sniff-regress-pp") == 0 && i + 1 < argc) {
             wiz_opts.has_max_sniff_regress_pp = 1; wiz_opts.max_sniff_regress_pp = atof(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--wizard-distill-rollback-tol") == 0 && i + 1 < argc) {
+            wiz_opts.has_distill_rollback_tol = 1; wiz_opts.distill_rollback_tol = atof(argv[++i]);
         }
         else if (strcmp(argv[i], "--os-tool-rl") == 0) {
             os_tool_rl = true;

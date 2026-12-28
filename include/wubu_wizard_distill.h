@@ -150,6 +150,7 @@ typedef struct {
     double bn2_max;
     double max_sniff_regress_pp;
     double rollback_bpc_tol;      /* regression bound that triggers rollback    */
+    double distill_rollback_bpc_tol; /* post-merge distillation regression bound */
 
     /* ---- determinism + optional outputs ---- */
     uint64_t seed;
@@ -211,6 +212,12 @@ typedef struct {
     bool     rollback_triggered;
     bool     rollback_restored;
     uint64_t rollback_bytes_differ;
+
+    /* Distillation rollback telemetry (post-merge best-state protection). */
+    bool     distill_rollback_triggered;
+    bool     distill_rollback_restored;
+    uint64_t distill_rollback_bytes_differ;
+    double   distill_bpc_delta;   /* student_bpc - merge_bpc                    */
 
     WuBuWizardDistillFixtures fixtures;
 
