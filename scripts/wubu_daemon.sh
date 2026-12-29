@@ -8,6 +8,8 @@
 set -euo pipefail
 
 REPO_DIR="${WUBU_REPO_DIR:-/workspace/WuBuPreTrain}"
+REPO_DIR="${REPO_DIR%/}"
+[ -n "$REPO_DIR" ] || REPO_DIR="/"
 CKPT="$REPO_DIR/checkpoints/wubu.wubu"
 BEST_CKPT="$REPO_DIR/checkpoints/wubu.best.wubu"
 BEST_MANIFEST="$REPO_DIR/checkpoints/wubu.best.manifest.json"
@@ -64,8 +66,45 @@ cleanup() {
 trap cleanup EXIT INT TERM
 write_pidfile
 
+proc_cmdline() {
+  local pid="$1"
+  if [ -r "/proc/$pid/cmdline" ]; then
+    tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true
+  fi
+}
+
+kill_repo_streamers() {
+  # Scope the sweep to this REPO_DIR so a live daemon in another worktree is
+  # never killed by this one.
+  local pid cmd
+  for pid in $(pgrep -f "scripts/stream_parquet.py" 2>/dev/null || true); do
+    [ "$pid" = "$$" ] && continue
+    cmd="$(proc_cmdline "$pid")"
+    case "$cmd" in
+      *"$REPO_DIR/scripts/stream_parquet.py"*) kill -TERM "$pid" 2>/dev/null || true ;;
+    esac
+  done
+}
+
+wubu_fast_running_in_repo() {
+  # Only a manual wubu_fast from THIS repo should make the daemon yield; a run
+  # in another worktree must not stall training here.
+  local want pid exe cmd
+  want="$(readlink -f "$REPO_DIR/wubu_fast" 2>/dev/null || printf '%s' "$REPO_DIR/wubu_fast")"
+  for pid in $(pgrep -x wubu_fast 2>/dev/null || true); do
+    [ "$pid" = "$$" ] && continue
+    exe="$(readlink -f "/proc/$pid/exe" 2>/dev/null || true)"
+    [ -n "$exe" ] && [ "$exe" = "$want" ] && return 0
+    cmd="$(proc_cmdline "$pid")"
+    case "$cmd" in
+      "$REPO_DIR/wubu_fast"*|*"$REPO_DIR/wubu_fast "*) return 0 ;;
+    esac
+  done
+  return 1
+}
+
 sweep_stale() {
-  pkill -TERM -f "scripts/stream_parquet.py" 2>/dev/null || true
+  kill_repo_streamers
   reap_children
 }
 
@@ -307,6 +346,23 @@ print(0)
 PYEOF
 }
 
+get_resumed_cycle() {
+  python3 - "$REPO_DIR/checkpoints/loop_state.json" << 'PYEOF'
+import json, sys, os
+path = sys.argv[1]
+try:
+    if os.path.exists(path):
+        with open(path) as f:
+            data = json.load(f)
+        if isinstance(data, dict) and data.get("cycle") is not None:
+            print(max(0, int(data["cycle"])))
+            sys.exit(0)
+except Exception:
+    pass
+print(0)
+PYEOF
+}
+
 write_sitrep_and_protect_best() {
   local status="$1"
   local eval_out="$2"
@@ -317,11 +373,14 @@ write_sitrep_and_protect_best() {
   local replay_ratio="$7"
   local note="$8"
   local rb_delta="${9:-0.75}"
-  python3 - "$SITREP_JSON" "$LOG_MD" "$EVAL_HIST_JSONL" "$CKPT" "$BEST_CKPT" "$BEST_MANIFEST" "$REPO_DIR/scripts/wubu_ckpt_tool.py" "$status" "$cycle" "$offset" "$dataset" "$replay_ratio" "$note" "$$" "$rb_delta" << 'PYEOF' "$eval_out" "$fw_eval_out"
+  local best_eval_out="${10:-}"
+  local best_fw_eval_out="${11:-}"
+  python3 - "$SITREP_JSON" "$LOG_MD" "$EVAL_HIST_JSONL" "$CKPT" "$BEST_CKPT" "$BEST_MANIFEST" "$REPO_DIR/scripts/wubu_ckpt_tool.py" "$status" "$cycle" "$offset" "$dataset" "$replay_ratio" "$note" "$$" "$rb_delta" << 'PYEOF' "$eval_out" "$fw_eval_out" "$best_eval_out" "$best_fw_eval_out"
 import json, math, re, sys, os, shutil, subprocess, datetime
 
 (sitrep_path, log_md, eval_hist_path, ckpt_path, best_ckpt_path, best_manifest_path, ckpt_tool,
- status, cycle, offset, dataset, replay_ratio, note, pid, rb_delta, eval_out, fw_eval_out) = sys.argv[1:18]
+ status, cycle, offset, dataset, replay_ratio, note, pid, rb_delta, eval_out, fw_eval_out,
+ best_eval_out, best_fw_eval_out) = sys.argv[1:20]
 now = datetime.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
 rb_delta_f = float(rb_delta)
 
@@ -333,6 +392,8 @@ step     = grab(eval_out, r"step=(\d+)")
 tokens   = grab(eval_out, r"tokens=(\d+)")
 val_bpc  = grab(eval_out, r"OVERALL val[^\n]*BPC=([0-9]+\.[0-9]+)")
 fw_bpc   = grab(fw_eval_out, r"OVERALL val[^\n]*BPC=([0-9]+\.[0-9]+)")
+best_val_anchor = grab(best_eval_out, r"OVERALL val[^\n]*BPC=([0-9]+\.[0-9]+)")
+best_fw_anchor = grab(best_fw_eval_out, r"OVERALL val[^\n]*BPC=([0-9]+\.[0-9]+)")
 max_bn2  = grab(eval_out, r"max_bn2=([0-9]+\.[0-9]+)")
 tok_s    = grab(eval_out, r"([0-9]+(?:\.[0-9]+)?)\s*tok/s")
 curv     = grab(eval_out, r"Learned curvatures c_l:\s*(\[[^\]]+\])")
@@ -345,7 +406,23 @@ if os.path.exists(sitrep_path):
     except Exception:
         prev = {}
 
-best_bpc = prev.get("best_val_bpc")
+def as_float(value):
+    try:
+        f = float(value)
+        return f if math.isfinite(f) else None
+    except (TypeError, ValueError):
+        return None
+
+# Anchor the incumbent best on a fresh measurement at startup. A persisted
+# best_val_bpc can outlive the checkpoint it described (missing wubu.best.wubu),
+# which would otherwise block every genuinely better checkpoint forever.
+if status == "starting":
+    best_bpc = as_float(best_val_anchor)
+    best_fw_bpc = as_float(best_fw_anchor)
+else:
+    best_bpc = as_float(prev.get("best_val_bpc"))
+    best_fw_bpc = as_float(prev.get("best_fineweb_val_bpc"))
+
 rollback_count = int(prev.get("rollback_count") or 0)
 rolled_back = False
 best_updated = False
@@ -357,23 +434,20 @@ if status == "healthy" and os.path.exists(ckpt_path) and os.path.exists(ckpt_too
     ckpt_healthy = (chk.returncode == 0)
 
 # W2500-1786: Auto-rollback on NaN/unhealthy checkpoint or sharp BPC spike
-vb = float(val_bpc) if val_bpc is not None else None
+vb = as_float(val_bpc)
+fb = as_float(fw_bpc)
 prev_val_bpc = prev.get("val_bpc")
 prev_fw_bpc = prev.get("fineweb_val_bpc")
 if vb is None and status == "healthy":
     # Telemetry hygiene: a healthy cycle must never log null val_bpc.
-    try:
-        vb = float(prev_val_bpc) if prev_val_bpc is not None else None
-    except (TypeError, ValueError):
-        vb = None
+    vb = as_float(prev_val_bpc)
 spike = (
     status == "healthy"
     and best_bpc is not None
     and (
         not ckpt_healthy
         or vb is None
-        or not math.isfinite(vb)
-        or (vb > float(best_bpc) + rb_delta_f)
+        or (vb > best_bpc + rb_delta_f)
     )
 )
 if spike and os.path.exists(best_ckpt_path):
@@ -384,46 +458,50 @@ if spike and os.path.exists(best_ckpt_path):
     rolled_back = True
     status = "auto_rollback"
     note = f"{note} [AUTO-ROLLBACK to best_bpc={float(best_bpc):.4f} after spike/unhealthy val_bpc={vb}]"
-elif vb is not None and math.isfinite(vb) and ckpt_healthy:
-    if best_bpc is None or vb < float(best_bpc) or not os.path.exists(best_ckpt_path):
-        if best_bpc is None or vb < float(best_bpc):
-            best_bpc = vb
-        if os.path.exists(ckpt_path):
-            # W2500-2399 & W2500-2478: Gate promotion on eval gate + checkpoint verify + slop floor
-            eval_gate_ok = True
-            if os.path.exists(ckpt_tool):
-                vr = subprocess.run([sys.executable, ckpt_tool, "verify", ckpt_path], capture_output=True, text=True, timeout=30)
-                if vr.returncode != 0:
-                    eval_gate_ok = False
-                    note = f"{note} [PROMOTION HELD: ckpt verify failed]"
-            if eval_gate_ok and max_bn2 is not None and float(max_bn2) >= 0.99:
+elif (status == "healthy" and vb is not None and ckpt_healthy
+      and os.path.exists(ckpt_path)
+      and (best_bpc is None or vb < best_bpc or not os.path.exists(best_ckpt_path))):
+    # Promotion is only allowed on a healthy cycle whose FineWeb BPC does not
+    # regress relative to the incumbent best checkpoint.
+    promote = True
+    if fb is None:
+        promote = False
+        note = f"{note} [PROMOTION HELD: fineweb BPC unavailable]"
+    elif best_fw_bpc is not None and fb > best_fw_bpc:
+        promote = False
+        note = f"{note} [PROMOTION HELD: fineweb BPC regressed {fb:.4f} > best {best_fw_bpc:.4f}]"
+    if promote:
+        # W2500-2399 & W2500-2478: Gate promotion on eval gate + checkpoint verify + slop floor
+        eval_gate_ok = True
+        if os.path.exists(ckpt_tool):
+            vr = subprocess.run([sys.executable, ckpt_tool, "verify", ckpt_path], capture_output=True, text=True, timeout=30)
+            if vr.returncode != 0:
                 eval_gate_ok = False
-                note = f"{note} [PROMOTION HELD: max_bn2={max_bn2} >= 0.99]"
-            slop_ok = eval_gate_ok
-            wubu_bin = os.path.join(os.path.dirname(os.path.dirname(ckpt_path)) or ".", "wubu_fast")
-            if slop_ok and os.path.isfile(wubu_bin) and os.access(wubu_bin, os.X_OK):
-                sr = subprocess.run([wubu_bin, "--eval", ckpt_path, "--slop-gate"], capture_output=True, text=True, timeout=30)
-                if sr.returncode == 2:
-                    slop_ok = False
-                    note = f"{note} [PROMOTION HELD: slop_gate failed]"
-            if slop_ok:
-                tmp_best = best_ckpt_path + ".tmp"
-                shutil.copy2(ckpt_path, tmp_best)
-                os.replace(tmp_best, best_ckpt_path)
-                best_updated = True
-                # W2500-2378: Seal best checkpoint with atomic SHA-256 manifest
-                if os.path.exists(ckpt_tool):
-                    subprocess.run(
-                        [sys.executable, ckpt_tool, "manifest", best_ckpt_path, "--write", best_manifest_path],
-                        capture_output=True,
-                        text=True,
-                    )
-
-best_fw_bpc = prev.get("best_fineweb_val_bpc")
-if fw_bpc is not None:
-    fb = float(fw_bpc)
-    if best_fw_bpc is None or fb < float(best_fw_bpc):
-        best_fw_bpc = fb
+                note = f"{note} [PROMOTION HELD: ckpt verify failed]"
+        if eval_gate_ok and max_bn2 is not None and float(max_bn2) >= 0.99:
+            eval_gate_ok = False
+            note = f"{note} [PROMOTION HELD: max_bn2={max_bn2} >= 0.99]"
+        slop_ok = eval_gate_ok
+        wubu_bin = os.path.join(os.path.dirname(os.path.dirname(ckpt_path)) or ".", "wubu_fast")
+        if slop_ok and os.path.isfile(wubu_bin) and os.access(wubu_bin, os.X_OK):
+            sr = subprocess.run([wubu_bin, "--eval", ckpt_path, "--slop-gate"], capture_output=True, text=True, timeout=30)
+            if sr.returncode == 2:
+                slop_ok = False
+                note = f"{note} [PROMOTION HELD: slop_gate failed]"
+        if slop_ok:
+            tmp_best = best_ckpt_path + ".tmp"
+            shutil.copy2(ckpt_path, tmp_best)
+            os.replace(tmp_best, best_ckpt_path)
+            best_updated = True
+            best_bpc = vb
+            best_fw_bpc = fb
+            # W2500-2378: Seal best checkpoint with atomic SHA-256 manifest
+            if os.path.exists(ckpt_tool):
+                subprocess.run(
+                    [sys.executable, ckpt_tool, "manifest", best_ckpt_path, "--write", best_manifest_path],
+                    capture_output=True,
+                    text=True,
+                )
 
 parquet_offsets = {}
 offsets_path = os.path.join(os.path.dirname(sitrep_path) or ".", "parquet_offsets.json")
@@ -453,7 +531,7 @@ data = {
     "tokens_seen": int(tokens) if tokens else prev.get("tokens_seen"),
     "val_bpc": vb if (vb is not None and not rolled_back) else prev.get("val_bpc"),
     "best_val_bpc": best_bpc,
-    "fineweb_val_bpc": float(fw_bpc) if fw_bpc else prev.get("fineweb_val_bpc"),
+    "fineweb_val_bpc": fb if fb is not None else prev.get("fineweb_val_bpc"),
     "best_fineweb_val_bpc": best_fw_bpc,
     "best_ckpt_protected": os.path.exists(best_ckpt_path),
     "best_manifest_sealed": os.path.exists(best_manifest_path),
@@ -495,7 +573,7 @@ if eval_out:
         "tokens_seen": data["tokens_seen"],
         "val_bpc": vb if vb is not None else prev_val_bpc,
         "best_val_bpc": best_bpc,
-        "fineweb_val_bpc": float(fw_bpc) if fw_bpc else prev_fw_bpc,
+        "fineweb_val_bpc": fb if fb is not None else prev_fw_bpc,
         "max_bn2": data["max_bn2"],
         "rolled_back": rolled_back,
     }
@@ -509,14 +587,19 @@ PYEOF
 
 ensure_fw_val
 
+cycle=$(get_resumed_cycle)
+
 if [ -x "$REPO_DIR/wubu_fast" ] && [ -f "$CKPT" ]; then
   init_eval=$("$REPO_DIR/wubu_fast" --eval "$CKPT" --val "$VAL_FILE" 2>&1 || true)
   init_fw_eval=""
   [ -s "$FW_VAL_FILE" ] && init_fw_eval=$("$REPO_DIR/wubu_fast" --eval "$CKPT" --val "$FW_VAL_FILE" 2>&1 || true)
-  write_sitrep_and_protect_best "starting" "$init_eval" "$init_fw_eval" "0" "$(get_offset)" "baseline" "0.50" "baseline eval recorded" "0.75"
+  init_best_eval=""
+  [ -f "$BEST_CKPT" ] && init_best_eval=$("$REPO_DIR/wubu_fast" --eval "$BEST_CKPT" --val "$VAL_FILE" 2>&1 || true)
+  init_best_fw_eval=""
+  [ -f "$BEST_CKPT" ] && [ -s "$FW_VAL_FILE" ] && init_best_fw_eval=$("$REPO_DIR/wubu_fast" --eval "$BEST_CKPT" --val "$FW_VAL_FILE" 2>&1 || true)
+  write_sitrep_and_protect_best "starting" "$init_eval" "$init_fw_eval" "$cycle" "$(get_offset)" "baseline" "0.50" "baseline eval recorded" "0.75" "$init_best_eval" "$init_best_fw_eval"
 fi
 
-cycle=0
 lr_damp_factor="1.0"
 stream_retry_streak=0
 retry_sleep=0
@@ -535,7 +618,7 @@ while true; do
     sleep 60
     continue
   fi
-  if pgrep -x wubu_fast >/dev/null 2>&1; then
+  if wubu_fast_running_in_repo; then
     write_sitrep_and_protect_best "yielding_to_manual_run" "" "" "$cycle" "$(get_offset)" "none" "0.50" "manual wubu_fast active" "0.75"
     sleep 30
     continue
