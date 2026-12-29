@@ -215,6 +215,7 @@ TEST_SUITES := aether_sync anti_larp ball_moe ball_ssm ball_ttc bitball byte_pat
                physics_bidir_live plato_absorb riemann_opt rlvr_kvfs_tool standards_gate wizard_distill \
                wizard_geodesic_blend wizard_train wubu_gpu_backend wubu_os wubu_os_agent wubu_os_fs_journal \
                wubu_os_resume wubu_os_tool_rl wubu_os_shell wubu_os_step_perm wubu_pretrain fastpath plumber_e2e \
+               wubu_distill_threadsafe \
                wubu_os_effect_outbox wubu_os_cap_delegate wubu_os_fetched wubu_os_taint_log \
                wubu_os_versioned_memory wubu_os_note_prov wubu_os_restricted_view wubu_os_fd_table wubu_os_mediate \
                wubu_os_schedule_restore wubu_os_trusted_clock wubu_os_task_stop wubu_os_error_channel \
@@ -1214,9 +1215,9 @@ ubsan: gate-config $(TEST_UBSAN_BINS)
 	  WUBU_EXPECTED_SUITES=$(words $(TEST_SUITES)) WUBU_REPORT_KNOWN_DEFECTS=
 
 # Full ThreadSanitizer coverage over every test suite.
-# Known race in wubu_seq_distill_grad (src/wubu_model.c, owned by another lane);
-# reported through the gate JSON instead of silently dropped.
-WUBU_TSAN_KNOWN_DEFECTS ?= math_plato_distill
+# No known defects: the wubu_seq_distill_grad shared-state race is fixed
+# (snapshot + mutex-committed projection update and telemetry).
+WUBU_TSAN_KNOWN_DEFECTS ?=
 tsan: gate-config $(TEST_TSAN_BINS)
 	@mkdir -p $(WUBU_GATE_DIR)/logs/tsan $(WUBU_TEST_LOCK_DIR)
 	@set -e; : > $(WUBU_GATE_DIR)/results_tsan.tsv; \
