@@ -120,30 +120,38 @@ and a later open of the same task id starts from zero.
 reason, over/exhausted masks, and four-element `requested` / `usage_before` /
 `usage_after` / `budgets` arrays. Each record is folded into an FNV-1a chain
 (`chain_digest`); no pointer, clock, or address is included, so two engines
-running the same request sequence produce byte-identical digests. The in-memory
-ring is bounded by `cfg.trace_capacity`, and an optional NDJSON journal writes
-one JSON object per decision (with `fsync` when `cfg.sync_on_write` is set).
+running the same request sequence produce byte-identical digests. The digest
+through each decision is stored in that record's `chain_digest` field (and in
+the returned decision), so a retained trace can be verified record-by-record
+with `wubu_os_resource_quota_chain_digest()`; the engine-wide head is
+`wubu_os_resource_quota_trace_digest()`. The in-memory ring is bounded by
+`cfg.trace_capacity`, and an optional NDJSON journal writes one JSON object per
+decision (with `fsync` when `cfg.sync_on_write` is set). A journal write
+failure is never silent: allows, refusals and unknown-task decisions still
+return their decision but the call surfaces `WUBU_OS_RESOURCE_QUOTA_EJOURNAL`
+and increments `journal_write_failures`.
 
 ## Contract and measured results
 
 Measured in this worktree on the standard, sanitizer, and UBSan builds:
 
-- `make -j4 test_wubu_os_resource_quota` — **78/78 contract cases passed**;
+- `make -j4 test_wubu_os_resource_quota` — **89/89 contract cases passed**;
   `over_budget_accepts=0`, `partial_debits=0`, `sticky_violations=0`,
   `determinism_diffs=0`.
-- `make -j4 test_wubu_os_resource_quota_san` (ASan+UBSan+LSan) — clean,
-  **0 leaks, 0 UB**, 78/78 cases passed; `--gate` run also clean.
-- `make -j4 test_wubu_os_resource_quota_ubsan` — clean, 78/78 cases passed.
+- Standalone ASan+UBSan+LSan build of this test and module — clean,
+  **0 leaks, 0 UB**, 89/89 cases passed.
+- Standalone UBSan build of this test and module — clean, 89/89 cases passed.
 - `make -j4 eval-wubuos-resource-quota` — gate PASS
-  (`obj/gate/wubuos_resource_quota_gate.json`): `contract_cases_passed=78/78`,
+  (`obj/gate/wubuos_resource_quota_gate.json`): `contract_cases_passed=89/89`,
   `over_budget_accept_count=0`, `partial_debit_on_refusal_count=0`,
   `sticky_violation_count=0`, `determinism_diffs=0`, `reset_recovery_count=2`,
-  one refusal probe per resource kind, `journal_records=3`,
-  `journal_file_records=3`.
-- `python3 scripts/wubu_os_resource_quota_gate.py --self-test` — **17/17
+  `chain_records_with_digest=4/4`, `chain_link_mismatches=0`,
+  `journal_failure_surfaced=3`, one refusal probe per resource kind,
+  `journal_records=3`, `journal_file_records=3`.
+- `python3 scripts/wubu_os_resource_quota_gate.py --self-test` — **22/22
   planted failures rejected**.
 - `make -j4 all && make -j4 fast` — clean under `-Werror`.
-- `./scripts/check_all_headers.sh --json` — **56/56 headers ok**, combined TU
+- `./scripts/check_all_headers.sh --json` — **105/105 headers ok**, combined TU
   ok (manifest updated for the new public header).
 
 Numeric bars required by the lane:
@@ -152,7 +160,9 @@ Numeric bars required by the lane:
 | --- | --- | --- |
 | `over_budget_accept_count` | `== 0` | `0` |
 | `partial_debit_on_refusal_count` | `== 0` | `0` |
-| `contract_cases_passed` | `== total` (100%) | `78/78 = 100%` |
+| `chain_link_mismatches` | `== 0` | `0` |
+| `journal_failure_surfaced` | `>= 3` | `3` |
+| `contract_cases_passed` | `== total` (100%) | `89/89 = 100%` |
 
 ## Repository wiring
 
