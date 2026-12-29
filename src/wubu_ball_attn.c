@@ -3271,6 +3271,96 @@ static int wba_st_boundaries(void)
     return fails;
 }
 
+/* ---------------- Incremental cache boundary / lifecycle coverage ---------- */
+static int wba_st_step_lifecycle(void)
+{
+    int fails = 0;
+    WbaRng rng = { 0x0c0ffee123456789ULL };
+    const size_t DHs[] = { 1u, 2u, 3u, 5u, 7u };
+    const size_t Hs[]  = { 1u, 2u, 3u, 8u };
+    for (size_t li = 0; li < 60u; li++) {
+        size_t DH = DHs[li % 5u];
+        size_t H  = Hs[(li / 5u) % 4u];
+        size_t D  = DH * H;
+        size_t W  = 1u + ((li * 3u) % 9u);
+        size_t T  = li % 7u;
+        WuBuBallAttnCfg cfg = wba_test_cfg(D, H, DH, W, (int)(li % 4u == 0u));
+        WuBuBallAttnSlotState st;
+        memset(&st, 0, sizeof(st));
+        if (wubu_ball_attn_slot_init(&st, &cfg) != 0) { fails++; continue; }
+        float *x = (float *)malloc((T ? T : 1u) * D * sizeof(float));
+        float *ln = (float *)malloc(D * sizeof(float));
+        float *wq = (float *)malloc(D * D * sizeof(float));
+        float *wk = (float *)malloc(D * D * sizeof(float));
+        float *wv = (float *)malloc(D * D * sizeof(float));
+        float *wo = (float *)malloc(D * D * sizeof(float));
+        float *lb = (float *)malloc(H * sizeof(float));
+        float *out = (float *)malloc(D * sizeof(float));
+        float alpha = 0.0f;
+        if (!x || !ln || !wq || !wk || !wv || !wo || !lb || !out) {
+            free(x); free(ln); free(wq); free(wk); free(wv); free(wo);
+            free(lb); free(out);
+            wubu_ball_attn_slot_free(&st);
+            fails++;
+            continue;
+        }
+        for (size_t i = 0; i < T * D; i++) x[i] = 0.4f * (float)wba_rng_sym(&rng);
+        for (size_t i = 0; i < D; i++) ln[i] = 1.0f;
+        for (size_t i = 0; i < D * D; i++) {
+            wq[i] = 0.12f * (float)wba_rng_sym(&rng);
+            wk[i] = 0.12f * (float)wba_rng_sym(&rng);
+            wv[i] = 0.12f * (float)wba_rng_sym(&rng);
+            wo[i] = 0.12f * (float)wba_rng_sym(&rng);
+        }
+        for (size_t h = 0; h < H; h++) lb[h] = 0.0f;
+        for (size_t t = 0; t < T; t++) {
+            double bn2 = 0.0;
+            int rc = wubu_ball_attn_step(&cfg, &st, x + t * D, ln, wq, wk, wv, wo,
+                                         &alpha, lb, out, &bn2);
+            WBA_ST_CHECK(rc == 0);
+            if (rc == 0) {
+                WBA_ST_CHECK(wba_finite_f32(out, D));
+                WBA_ST_CHECK(isfinite(bn2) && bn2 <= 0.999);
+            }
+        }
+        WBA_ST_CHECK(st.count == (uint32_t)T);
+        /* Compaction keeps the live prefix and never reports more than W. */
+        int live = wubu_ball_attn_slot_compact(&st, &cfg);
+        WBA_ST_CHECK(live >= 0);
+        WBA_ST_CHECK((size_t)live == (T < W ? T : W));
+        WBA_ST_CHECK((size_t)st.count == (T < W ? T : W));
+        /* Explicit reset schedule: period 0 is a no-op; every k*period resets. */
+        WBA_ST_CHECK(wubu_ball_attn_slot_reset_schedule(&st, &cfg, 3u, 0u) == 0);
+        int did_reset = wubu_ball_attn_slot_reset_schedule(&st, &cfg, 6u, 3u);
+        WBA_ST_CHECK(did_reset == 1);
+        WBA_ST_CHECK(st.count == 0u && st.nest_count == 0u);
+        WBA_ST_CHECK(wubu_ball_attn_slot_reset_schedule(&st, &cfg, 7u, 3u) == 0);
+        WBA_ST_CHECK(wubu_ball_attn_slot_reset_schedule(&st, &cfg, 9u, 3u) == 1);
+        wubu_ball_attn_slot_free(&st);
+        free(x); free(ln); free(wq); free(wk); free(wv); free(wo);
+        free(lb); free(out);
+    }
+    /* Deterministic error codes for malformed incremental inputs. */
+    {
+        WuBuBallAttnCfg cfg = wba_test_cfg(8u, 2u, 4u, 4u, 0);
+        WuBuBallAttnSlotState st;
+        WBA_ST_CHECK(wubu_ball_attn_slot_init(NULL, &cfg) != 0);
+        WBA_ST_CHECK(wubu_ball_attn_slot_init(&st, NULL) != 0);
+        WBA_ST_CHECK(wubu_ball_attn_slot_init(&st, &cfg) == 0);
+        float buf[8] = { 0 }, lb[2] = { 0 }, alpha = 0.0f;
+        WBA_ST_CHECK(wubu_ball_attn_step(NULL, &st, buf, buf, buf, buf, buf, buf,
+                                         &alpha, lb, buf, NULL) == WBA_ERR_INVALID);
+        WBA_ST_CHECK(wubu_ball_attn_step(&cfg, NULL, buf, buf, buf, buf, buf, buf,
+                                         &alpha, lb, buf, NULL) == WBA_ERR_INVALID);
+        WBA_ST_CHECK(wubu_ball_attn_step(&cfg, &st, NULL, buf, buf, buf, buf, buf,
+                                         &alpha, lb, buf, NULL) == WBA_ERR_INVALID);
+        WBA_ST_CHECK(wubu_ball_attn_slot_reset_schedule(NULL, &cfg, 0u, 1u) == WBA_ERR_INVALID);
+        WBA_ST_CHECK(wubu_ball_attn_slot_compact(NULL, &cfg) == WBA_ERR_INVALID);
+        wubu_ball_attn_slot_free(&st);
+    }
+    return fails;
+}
+
 /* ---------------- Extreme curvature / scale finite guards ---------------- */
 static int wba_st_guards(void)
 {
@@ -3279,7 +3369,7 @@ static int wba_st_guards(void)
     const double cmin_arr[] = { 1e-12, 1e-6, 1.0, 1e4 };
     const double cmax_arr[] = { 1e-9, 1e-3, 1e3, 1e9 };
     const float scales[] = { 1e-12f, 1.0f, 1e6f, 1e18f };
-    for (size_t i = 0; i < 200u; i++) {
+    for (size_t i = 0; i < 10000u; i++) {
         size_t DH = 1u + (i % 8u);
         size_t H = 1u + (i % 4u);
         size_t D = DH * H;
@@ -3868,6 +3958,9 @@ int wubu_ball_attn_self_test(void)
     int total = 0;
     int part = wba_st_boundaries();
     if (part) fprintf(stderr, "[wubu_ball_attn_self_test] boundaries: %d\n", part);
+    total += part;
+    part = wba_st_step_lifecycle();
+    if (part) fprintf(stderr, "[wubu_ball_attn_self_test] step lifecycle: %d\n", part);
     total += part;
     part = wba_st_guards();
     if (part) fprintf(stderr, "[wubu_ball_attn_self_test] guards: %d\n", part);

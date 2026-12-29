@@ -2831,7 +2831,7 @@ static void print_usage(const char *prog)
            "             [--muon-curv C] [--ssm-layers <mask|ratio>] [--ssm-curvature C]\n"
            "             [--muon-ns-steps N] [--muon-mom-warmup N] [--muon-rms-match] [--mup-base-width D]\n"
            "             [--zclip-z Z] [--zclip-ema A] [--curv-lr-scale F]\n"
-           "             [--grad-accum N] [--accum-steps N] [--async-step] [--schedule cosine|wsd|1sqrt] [--wsd-decay-frac F]\n"
+           "             [--grad-accum N] [--accum-steps N] [--async-step] [--sphere-layers] [--sphere-layers-sync] [--schedule cosine|wsd|1sqrt] [--wsd-decay-frac F]\n"
            "             [--rope-base F] [--rope-scale F] [--rope-yarn-scale S] [--rope-yarn-orig-ctx N]\n"
            "             [--delta-state-clip F] [--doc-reset-byte B]\n"
            "             [--loop-curv-exp F] [--conf-readout-exp F] [--curv-delta-res] [--gyro-norm-clip F]\n"
@@ -4775,6 +4775,8 @@ int main(int argc, char **argv)
     int        grad_accum      = 1;
     int         accum_steps = 0;
     bool       async_step_cli = false;
+    bool       sphere_layers_cli = false;
+    bool       sphere_layers_sync_cli = false;
     const char *eval_history_path = NULL;
     int        dist_rank       = 0;
     int        dist_world      = 1;
@@ -5938,6 +5940,13 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--async-step") == 0) {
             async_step_cli = true;
         }
+        else if (strcmp(argv[i], "--sphere-layers") == 0) {
+            sphere_layers_cli = true;
+        }
+        else if (strcmp(argv[i], "--sphere-layers-sync") == 0) {
+            sphere_layers_cli = true;
+            sphere_layers_sync_cli = true;
+        }
         else if (strcmp(argv[i], "--eval-history") == 0 && i + 1 < argc) {
             eval_history_path = argv[++i];
         }
@@ -7088,6 +7097,8 @@ int main(int argc, char **argv)
         tc.grad_accum     = grad_accum;
         tc.accum_steps    = accum_steps;
         tc.async_step     = async_step_cli;
+        tc.sphere_layers  = sphere_layers_cli;
+        tc.sphere_sync    = sphere_layers_sync_cli;
         tc.eval_history_path = eval_history_path;
         {
             char cfg_err[256];
@@ -7707,6 +7718,16 @@ int main(int argc, char **argv)
             printf("  final_train=%.4f | best_val=%.4f (%.4f BPC, PPL %.2f) | final_val=%.4f (%.4f BPC, PPL %.2f)\n",
                    st.final_train_loss, st.best_val_loss, st.best_val_bpc, st.best_val_ppl,
                    st.final_val_loss, st.final_val_bpc, st.final_val_ppl);
+            if (st.sphere_steps > 0u) {
+                printf("  sphere_layers=%u steps=%llu final_loss=%.8f max_bn2=%.6f per_layer=[",
+                       (unsigned)WUBU_MAX_SHELLS,
+                       (unsigned long long)st.sphere_steps,
+                       st.sphere_final_loss, st.sphere_max_bn2);
+                for (uint32_t l = 0u; l < WUBU_MAX_SHELLS; ++l) {
+                    printf("%s%.8f", l ? "," : "", st.sphere_layer_loss[l]);
+                }
+                printf("]\n");
+            }
             printf("  saved checkpoint (atomic): %s\n", save_path);
         }
         if (rc == 0 && hyper_rl) {

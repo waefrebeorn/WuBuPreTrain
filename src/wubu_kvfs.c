@@ -875,21 +875,15 @@ static int kvfs_wal_stage_page(KvfsContext *ctx, uint32_t layer, uint32_t page_i
     return KVFS_OK;
 }
 
-/* Batched fsync: one fsync for the pending WAL payloads, one directory sync
- * for the atomic page renames, and one fsync for the commit markers. */
+/* Batched fsync: the staged payload records and their commit markers are
+ * written to the journal and made durable with a single fsync. Every replay
+ * re-validates the payload CRC before honoring a marker, so a torn payload
+ * whose marker did survive is discarded rather than applied. Page files are
+ * synced (along with the directory) only when the journal is rotated and the
+ * journal stops being the sole durable copy. */
 static int kvfs_wal_commit_batch(KvfsContext *ctx)
 {
     if (!ctx || ctx->batch_count == 0u) return KVFS_OK;
-    if (ctx->journal_fd >= 0) {
-        if (fsync(ctx->journal_fd) != 0) return KVFS_EJOURNAL;
-    }
-    if (ctx->owner && ctx->owner->cfg.dir_path[0]) {
-        int dfd = open(ctx->owner->cfg.dir_path, O_RDONLY | O_DIRECTORY);
-        if (dfd >= 0) {
-            (void)fsync(dfd);
-            close(dfd);
-        }
-    }
     if (ctx->journal_fd >= 0) {
         for (uint32_t i = 0; i < ctx->batch_count; i++) {
             uint8_t cmt[KVFS_WAL_COMMIT_BYTES];
@@ -1952,6 +1946,9 @@ int wubu_kvfs_open(WuBuKVFS *fs, const WuBuKVFSConfig *cfg)
         wubu_kvfs_close(fs);
         return KVFS_EIO;
     }
+    /* Make the journal's directory entry durable once up front so batched
+     * commits only need to fsync the journal itself. */
+    kvfs_fsync_dir(fs->cfg.dir_path);
     if (kvfs_wal_replay(fs, ctx) != KVFS_OK) {
         wubu_kvfs_close(fs);
         return KVFS_EIO;
@@ -3954,6 +3951,24 @@ int wubu_kvfs_selftest(uint64_t seed, uint32_t iterations)
                "episodic=controller+oracle+fuzz flush<=10ms PASS\n");
     } else {
         fprintf(stderr, "[WuBu KVFS self-test] FAILED (rc=%d)\n", rc);
+    }
+    return rc;
+}
+
+/* Fast deterministic regression fixture for the episodic memory primitives
+ * (controller, brute-force oracle, malformed-input corpus). Runs well inside
+ * the two-second gate budget and is safe to invoke from the regression eval. */
+int wubu_kvfs_episodic_fixture(uint64_t seed)
+{
+    uint64_t rng = seed ? seed : 0x9E3779B97F4A7C15ull;
+    int rc = kvfs_selftest_episodic(&rng, 64u);
+    if (rc == 0) rc = kvfs_selftest_episodic_oracle(&rng, 32u);
+    if (rc == 0) rc = kvfs_selftest_episodic_fuzz(&rng, 32u);
+    if (rc == 0) {
+        printf("[WuBu KVFS episodic fixture] controller=ok oracle=multi-seed "
+               "fuzz=deterministic PASS\n");
+    } else {
+        fprintf(stderr, "[WuBu KVFS episodic fixture] FAILED (rc=%d)\n", rc);
     }
     return rc;
 }

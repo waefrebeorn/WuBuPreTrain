@@ -13,6 +13,19 @@
 #define BP_X86_DISPATCH 0
 #endif
 
+static int bp_isa_level(void)
+{
+#if BP_X86_DISPATCH
+    __builtin_cpu_init();
+    if (__builtin_cpu_supports("avx512f") &&
+        __builtin_cpu_supports("avx512dq")) {
+        return 2;
+    }
+    if (__builtin_cpu_supports("avx2")) return 1;
+#endif
+    return 0;
+}
+
 static int bp_finite_array(const double *values, size_t count)
 {
     if (!values) return 0;
@@ -46,9 +59,10 @@ static inline double bp_fast_log2(double value)
 
 static inline double bp_log2_one_plus(double x)
 {
-    double polynomial = x * (1.0 + x * (-0.5 + x * (1.0 / 3.0 +
-                        x * (-0.25 + x * (0.2 + x * (-1.0 / 6.0))))));
-    return polynomial * 1.4426950408889634;
+    double polynomial = x * (1.4426950408889634 +
+                        x * (-0.7213475204444817 +
+                        x * 0.4808983469629878));
+    return polynomial;
 }
 
 static double bp_norm(const double *values, uint32_t dim)
@@ -263,13 +277,9 @@ static double bp_conditional_row_entropy_avx2(const uint32_t *row,
 static double bp_reduce_sum(const double *values, size_t count)
 {
 #if BP_X86_DISPATCH
-    __builtin_cpu_init();
-    if (__builtin_cpu_supports("avx512f")) {
-        return bp_reduce_sum_avx512(values, count);
-    }
-    if (__builtin_cpu_supports("avx2")) {
-        return bp_reduce_sum_avx2(values, count);
-    }
+    int level = bp_isa_level();
+    if (level == 2) return bp_reduce_sum_avx512(values, count);
+    if (level == 1) return bp_reduce_sum_avx2(values, count);
 #endif
     return bp_reduce_sum_scalar(values, count);
 }
@@ -277,19 +287,112 @@ static double bp_reduce_sum(const double *values, size_t count)
 static double bp_reduce_sumsq(const double *values, size_t count)
 {
 #if BP_X86_DISPATCH
-    __builtin_cpu_init();
-    if (__builtin_cpu_supports("avx512f")) {
-        return bp_reduce_sumsq_avx512(values, count);
-    }
-    if (__builtin_cpu_supports("avx2")) {
-        return bp_reduce_sumsq_avx2(values, count);
-    }
+    int level = bp_isa_level();
+    if (level == 2) return bp_reduce_sumsq_avx512(values, count);
+    if (level == 1) return bp_reduce_sumsq_avx2(values, count);
 #endif
     double sum = 0.0;
     for (size_t index = 0; index < count; index++) {
         sum += values[index] * values[index];
     }
     return sum;
+}
+
+static void bp_jump_stats_scalar(const double *entropy, size_t len,
+                                 double *out_sum, double *out_sumsq)
+{
+    double sum = 0.0;
+    double sumsq = 0.0;
+    for (size_t index = 1u; index < len; index++) {
+        double delta = entropy[index] - entropy[index - 1u];
+        if (delta < 0.0) delta = 0.0;
+        sum += delta;
+        sumsq += delta * delta;
+    }
+    *out_sum = sum;
+    *out_sumsq = sumsq;
+}
+
+#if BP_X86_DISPATCH
+__attribute__((target("avx2")))
+static void bp_jump_stats_avx2(const double *entropy, size_t len,
+                               double *out_sum, double *out_sumsq)
+{
+    __m256d sum_lane = _mm256_setzero_pd();
+    __m256d sumsq_lane = _mm256_setzero_pd();
+    __m256d zero = _mm256_setzero_pd();
+    size_t index = 1u;
+    for (; index + 4u <= len; index += 4u) {
+        __m256d current = _mm256_loadu_pd(entropy + index);
+        __m256d previous = _mm256_loadu_pd(entropy + index - 1u);
+        __m256d delta = _mm256_max_pd(_mm256_sub_pd(current, previous), zero);
+        sum_lane = _mm256_add_pd(sum_lane, delta);
+        sumsq_lane = _mm256_add_pd(sumsq_lane, _mm256_mul_pd(delta, delta));
+    }
+    double sums[4];
+    double sumsqs[4];
+    _mm256_storeu_pd(sums, sum_lane);
+    _mm256_storeu_pd(sumsqs, sumsq_lane);
+    double sum = (sums[0] + sums[1]) + (sums[2] + sums[3]);
+    double sumsq = (sumsqs[0] + sumsqs[1]) + (sumsqs[2] + sumsqs[3]);
+    for (; index < len; index++) {
+        double delta = entropy[index] - entropy[index - 1u];
+        if (delta < 0.0) delta = 0.0;
+        sum += delta;
+        sumsq += delta * delta;
+    }
+    *out_sum = sum;
+    *out_sumsq = sumsq;
+}
+
+__attribute__((target("avx512f")))
+static void bp_jump_stats_avx512(const double *entropy, size_t len,
+                                 double *out_sum, double *out_sumsq)
+{
+    __m512d sum_lane = _mm512_setzero_pd();
+    __m512d sumsq_lane = _mm512_setzero_pd();
+    __m512d zero = _mm512_setzero_pd();
+    size_t index = 1u;
+    for (; index + 8u <= len; index += 8u) {
+        __m512d current = _mm512_loadu_pd(entropy + index);
+        __m512d previous = _mm512_loadu_pd(entropy + index - 1u);
+        __m512d delta = _mm512_max_pd(_mm512_sub_pd(current, previous), zero);
+        sum_lane = _mm512_add_pd(sum_lane, delta);
+        sumsq_lane = _mm512_fmadd_pd(delta, delta, sumsq_lane);
+    }
+    double sum = _mm512_reduce_add_pd(sum_lane);
+    double sumsq = _mm512_reduce_add_pd(sumsq_lane);
+    for (; index < len; index++) {
+        double delta = entropy[index] - entropy[index - 1u];
+        if (delta < 0.0) delta = 0.0;
+        sum += delta;
+        sumsq += delta * delta;
+    }
+    *out_sum = sum;
+    *out_sumsq = sumsq;
+}
+#endif
+
+static void bp_jump_stats(const double *entropy, size_t len,
+                          double *out_sum, double *out_sumsq)
+{
+    if (len < 2u) {
+        *out_sum = 0.0;
+        *out_sumsq = 0.0;
+        return;
+    }
+#if BP_X86_DISPATCH
+    int level = bp_isa_level();
+    if (level == 2) {
+        bp_jump_stats_avx512(entropy, len, out_sum, out_sumsq);
+        return;
+    }
+    if (level == 1) {
+        bp_jump_stats_avx2(entropy, len, out_sum, out_sumsq);
+        return;
+    }
+#endif
+    bp_jump_stats_scalar(entropy, len, out_sum, out_sumsq);
 }
 
 static size_t bp_block_bytes(const WuBuBytePatchCfg *cfg)
@@ -423,60 +526,6 @@ static int bp_valid_utf8(const uint8_t *data, size_t len)
         index += (size_t)need;
     }
     return 1;
-}
-
-typedef struct {
-    uint64_t counts[256];
-    double terms[256];
-    double log2_counts[256];
-    uint64_t total;
-    double log2_total;
-    double sum_clogc;
-} BpEntropyScan;
-
-static void bp_entropy_scan_init(BpEntropyScan *scan)
-{
-    memset(scan, 0, sizeof(*scan));
-}
-
-static double bp_entropy_scan_step(BpEntropyScan *scan, uint8_t byte)
-{
-    uint64_t old_count = scan->counts[byte];
-    uint64_t next_count = old_count + 1u;
-    double next_log2_count;
-    if (old_count == 0u) {
-        next_log2_count = 0.0;
-    } else if (old_count < 64u) {
-        next_log2_count = log2((double)next_count);
-    } else {
-        next_log2_count = scan->log2_counts[byte] +
-                          bp_log2_one_plus(1.0 / (double)old_count);
-    }
-    double next_term = (double)next_count * next_log2_count;
-    scan->sum_clogc += next_term - scan->terms[byte];
-    scan->terms[byte] = next_term;
-    scan->log2_counts[byte] = next_log2_count;
-    scan->counts[byte] = next_count;
-
-    uint64_t old_total = scan->total;
-    uint64_t next_total = old_total + 1u;
-    double next_log2_total;
-    if (old_total == 0u) {
-        next_log2_total = 0.0;
-    } else if (old_total < 64u) {
-        next_log2_total = log2((double)next_total);
-    } else {
-        next_log2_total = scan->log2_total +
-                          bp_log2_one_plus(1.0 / (double)old_total);
-    }
-    scan->total = next_total;
-    scan->log2_total = next_log2_total;
-
-    double entropy = next_log2_total -
-                     scan->sum_clogc / (double)next_total;
-    if (!isfinite(entropy) || entropy < 0.0) entropy = 0.0;
-    if (entropy > 8.0) entropy = 8.0;
-    return entropy;
 }
 
 static uint64_t bp_hash_bytes(const uint8_t *data, size_t len)
@@ -652,18 +701,68 @@ int wubu_byte_patch_entropy_series(const WuBuBytePatchCfg *cfg,
     if (!cfg || (len > 0u && !data)) return -1;
     if (wubu_byte_patch_cfg_validate(cfg) != 0) return -1;
     if (len > 0u && !out_entropy) return -1;
-    BpEntropyScan scan;
-    bp_entropy_scan_init(&scan);
+    if (len == 0u) return 0;
+
+    double log2_int[257];
+    log2_int[0] = 0.0;
+    for (uint32_t value = 1u; value <= 256u; value++) {
+        log2_int[value] = log2((double)value);
+    }
+    uint64_t counts[256];
+    double terms[256];
+    double log2_counts[256];
+    memset(counts, 0, sizeof(counts));
+    memset(terms, 0, sizeof(terms));
+    memset(log2_counts, 0, sizeof(log2_counts));
+    uint64_t total = 0u;
+    double log2_total = 0.0;
+    double sum_clogc = 0.0;
+    const double eps = cfg->eps;
+
     for (size_t index = 0; index < len; index++) {
+        uint8_t byte = data[index];
         if (out_surprise) {
-            double denominator = (double)scan.total + 256.0 * cfg->eps;
-            double probability =
-                ((double)scan.counts[data[index]] + cfg->eps) / denominator;
+            double denominator = (double)total + 256.0 * eps;
+            double probability = ((double)counts[byte] + eps) / denominator;
             double surprise = -bp_fast_log2(probability);
             if (!isfinite(surprise) || surprise < 0.0) surprise = 0.0;
             out_surprise[index] = surprise;
         }
-        out_entropy[index] = bp_entropy_scan_step(&scan, data[index]);
+        uint64_t old_count = counts[byte];
+        uint64_t next_count = old_count + 1u;
+        double next_log2_count;
+        if (old_count == 0u) {
+            next_log2_count = 0.0;
+        } else if (old_count < 256u) {
+            next_log2_count = log2_int[next_count];
+        } else {
+            next_log2_count = log2_counts[byte] +
+                              bp_log2_one_plus(1.0 / (double)old_count);
+        }
+        double next_term = (double)next_count * next_log2_count;
+        sum_clogc += next_term - terms[byte];
+        terms[byte] = next_term;
+        log2_counts[byte] = next_log2_count;
+        counts[byte] = next_count;
+
+        uint64_t old_total = total;
+        uint64_t next_total = old_total + 1u;
+        double next_log2_total;
+        if (old_total == 0u) {
+            next_log2_total = 0.0;
+        } else if (old_total < 256u) {
+            next_log2_total = log2_int[next_total];
+        } else {
+            next_log2_total = log2_total +
+                              bp_log2_one_plus(1.0 / (double)old_total);
+        }
+        total = next_total;
+        log2_total = next_log2_total;
+
+        double entropy = next_log2_total - sum_clogc / (double)next_total;
+        if (!isfinite(entropy) || entropy < 0.0) entropy = 0.0;
+        if (entropy > 8.0) entropy = 8.0;
+        out_entropy[index] = entropy;
     }
     return 0;
 }
@@ -672,6 +771,25 @@ static double bp_jump_value(const double *entropy, size_t index)
 {
     double delta = entropy[index] - entropy[index - 1u];
     return delta > 0.0 ? delta : 0.0;
+}
+
+static double bp_jump_threshold(const WuBuBytePatchCfg *cfg,
+                                const double *entropy, size_t len)
+{
+    if (!cfg || !entropy || len < 3u) return cfg ? cfg->entropy_jump_min_bits : 0.0;
+    double sum = 0.0;
+    double sumsq = 0.0;
+    bp_jump_stats(entropy, len, &sum, &sumsq);
+    double count = (double)(len - 1u);
+    double mean = sum / count;
+    double variance = sumsq / count - mean * mean;
+    if (!(variance >= 0.0) || !isfinite(variance)) variance = 0.0;
+    double stddev = sqrt(variance);
+    double threshold = mean + cfg->entropy_jump_sigma * stddev;
+    if (!isfinite(threshold) || threshold < cfg->entropy_jump_min_bits) {
+        threshold = cfg->entropy_jump_min_bits;
+    }
+    return threshold;
 }
 
 static int bp_global_boundaries_from_entropy(const WuBuBytePatchCfg *cfg,
@@ -683,38 +801,9 @@ static int bp_global_boundaries_from_entropy(const WuBuBytePatchCfg *cfg,
     if (!cfg || !entropy || !out_count) return -1;
     if (capacity > 0u && !out_positions) return -1;
     *out_count = 0u;
-    if (len < 3u) return 0u;
+    if (len < 3u) return 0;
 
-    size_t jump_count = len - 1u;
-    double block[256];
-    double sum = 0.0;
-    for (size_t start = 1u; start < len; start += 256u) {
-        size_t chunk = len - start;
-        if (chunk > 256u) chunk = 256u;
-        for (size_t offset = 0u; offset < chunk; offset++) {
-            block[offset] = bp_jump_value(entropy, start + offset);
-        }
-        sum += bp_reduce_sum(block, chunk);
-    }
-    double mean = sum / (double)jump_count;
-    double variance = 0.0;
-    for (size_t start = 1u; start < len; start += 256u) {
-        size_t chunk = len - start;
-        if (chunk > 256u) chunk = 256u;
-        for (size_t offset = 0u; offset < chunk; offset++) {
-            double delta = bp_jump_value(entropy, start + offset) - mean;
-            block[offset] = delta;
-        }
-        variance += bp_reduce_sumsq(block, chunk);
-    }
-    variance /= (double)jump_count;
-    if (!(variance >= 0.0) || !isfinite(variance)) variance = 0.0;
-    double stddev = sqrt(variance);
-    double threshold = mean + cfg->entropy_jump_sigma * stddev;
-    if (!isfinite(threshold) || threshold < cfg->entropy_jump_min_bits) {
-        threshold = cfg->entropy_jump_min_bits;
-    }
-
+    double threshold = bp_jump_threshold(cfg, entropy, len);
     size_t found = 0u;
     for (size_t index = 1u; index + 1u < len; index++) {
         double jump = bp_jump_value(entropy, index);
@@ -727,6 +816,38 @@ static int bp_global_boundaries_from_entropy(const WuBuBytePatchCfg *cfg,
     }
     *out_count = found;
     if (found > capacity) return -1;
+    return 0;
+}
+
+static int bp_monotonic_filter_stream(const WuBuBytePatchCfg *cfg,
+                                      const double *entropy, size_t len,
+                                      double threshold,
+                                      uint32_t *out_positions,
+                                      size_t capacity, size_t *out_count)
+{
+    if (!cfg || !entropy || !out_count) return -1;
+    if (capacity > 0u && !out_positions) return -1;
+    *out_count = 0u;
+    if (len < 3u) return 0;
+    if (threshold < cfg->entropy_jump_min_bits) {
+        threshold = cfg->entropy_jump_min_bits;
+    }
+    size_t accepted = 0u;
+    uint32_t last = 0u;
+    size_t min_length = (size_t)cfg->min_patch_bytes;
+    for (size_t index = 1u; index + 1u < len; index++) {
+        double jump = bp_jump_value(entropy, index);
+        if (jump < threshold) continue;
+        uint32_t position = (uint32_t)(index + 1u);
+        if (position == 0u || (size_t)position >= len) continue;
+        if (accepted > 0u && position - last < cfg->min_patch_bytes) continue;
+        if (len - (size_t)position < min_length) continue;
+        if (accepted < capacity) out_positions[accepted] = position;
+        last = position;
+        accepted++;
+    }
+    *out_count = accepted;
+    if (accepted > capacity) return -1;
     return 0;
 }
 
@@ -900,27 +1021,28 @@ int wubu_byte_patch_entropy_conditional_series(
 
 typedef struct {
     double *entropy;
-    uint32_t *candidates;
     uint32_t *monotonic;
     size_t len;
 } BpPlanWorkspace;
 
-static int bp_workspace_init(BpPlanWorkspace *workspace, size_t len)
+static int bp_workspace_init(BpPlanWorkspace *workspace, size_t len,
+                             size_t index_arrays)
 {
     memset(workspace, 0, sizeof(*workspace));
     if (len == 0u) return 0;
     if (len > SIZE_MAX / sizeof(double)) return -1;
     if (len > SIZE_MAX / sizeof(uint32_t)) return -1;
+    if (index_arrays > 2u) return -1;
     size_t entropy_bytes = len * sizeof(double);
     size_t index_bytes = len * sizeof(uint32_t);
-    if (index_bytes > SIZE_MAX / 2u) return -1;
-    if (entropy_bytes > SIZE_MAX - 2u * index_bytes) return -1;
-    unsigned char *raw = (unsigned char *)malloc(entropy_bytes +
-                                                 2u * index_bytes);
+    if (index_arrays > 0u && index_bytes > SIZE_MAX / index_arrays) return -1;
+    size_t extra_bytes = index_arrays * index_bytes;
+    if (entropy_bytes > SIZE_MAX - extra_bytes) return -1;
+    unsigned char *raw = (unsigned char *)malloc(entropy_bytes + extra_bytes);
     if (!raw) return -1;
     workspace->entropy = (double *)raw;
-    workspace->candidates = (uint32_t *)(raw + entropy_bytes);
-    workspace->monotonic = (uint32_t *)(raw + entropy_bytes + index_bytes);
+    workspace->monotonic = index_arrays > 0u
+        ? (uint32_t *)(raw + entropy_bytes) : NULL;
     workspace->len = len;
     return 0;
 }
@@ -1024,7 +1146,7 @@ int wubu_byte_patch_plan_build_entropy(const WuBuBytePatchCfg *cfg,
         return -1;
     }
     BpPlanWorkspace workspace;
-    if (bp_workspace_init(&workspace, len) != 0) return -1;
+    if (bp_workspace_init(&workspace, len, 0u) != 0) return -1;
     WuBuBytePatchPlan pending;
     wubu_byte_patch_plan_init(&pending);
     int status = -1;
@@ -1372,7 +1494,7 @@ int wubu_byte_patch_plan_build(const WuBuBytePatchCfg *cfg,
     }
 
     BpPlanWorkspace workspace;
-    if (bp_workspace_init(&workspace, len) != 0) return -1;
+    if (bp_workspace_init(&workspace, len, 1u) != 0) return -1;
     WuBuBytePatchPlan pending;
     wubu_byte_patch_plan_init(&pending);
     int status = -1;
@@ -1382,32 +1504,15 @@ int wubu_byte_patch_plan_build(const WuBuBytePatchCfg *cfg,
         !bp_finite_array(workspace.entropy, len)) {
         goto done;
     }
-    size_t candidate_count = 0u;
-    if (bp_global_boundaries_from_entropy(cfg, workspace.entropy, len,
-                                          workspace.candidates, len,
-                                          &candidate_count) != 0) {
-        goto done;
-    }
+    double jump_threshold = bp_jump_threshold(cfg, workspace.entropy, len);
     size_t monotonic_count = 0u;
-    if (wubu_byte_patch_entropy_monotonic_boundaries(
-            cfg, workspace.candidates, candidate_count, len,
-            workspace.monotonic, len, &monotonic_count) != 0) {
+    if (bp_monotonic_filter_stream(cfg, workspace.entropy, len,
+                                   jump_threshold, workspace.monotonic, len,
+                                   &monotonic_count) != 0) {
         goto done;
     }
 
-    double global_entropy = 0.0;
-    {
-        double block[256];
-        for (size_t start = 0u; start < len; start += 256u) {
-            size_t chunk = len - start;
-            if (chunk > 256u) chunk = 256u;
-            for (size_t offset = 0u; offset < chunk; offset++) {
-                block[offset] = workspace.entropy[start + offset];
-            }
-            global_entropy += bp_reduce_sum(block, chunk);
-        }
-    }
-    global_entropy /= (double)len;
+    double global_entropy = bp_reduce_sum(workspace.entropy, len) / (double)len;
     if (!isfinite(global_entropy)) goto done;
 
     WuBuBytePatchController controller;
@@ -1701,11 +1806,8 @@ int wubu_byte_patch_hash_embedding(const WuBuByteHashEmbedder *embedder,
         return 0;
     }
     double inverse = 1.0 / maximum;
-    double sum = 0.0;
-    for (uint32_t index = 0u; index < cfg->dim; index++) {
-        double scaled = row[index] * weight * inverse;
-        sum += scaled * scaled;
-    }
+    double scaled_weight = weight * inverse;
+    double sum = bp_reduce_sumsq(row, cfg->dim) * scaled_weight * scaled_weight;
     double norm = maximum * sqrt(sum);
     if (!isfinite(norm)) return -1;
     if (norm <= cfg->eps) {

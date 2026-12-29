@@ -24,6 +24,7 @@
 
 #include "wubu_ball_attn.h"
 #include "wubu_opt.h"
+#include "wubu_sphere_layers.h"
 
 #define WUBU_MAGIC      "WUBUWUBU"
 #define WUBU_MODEL_CONV_K     4u
@@ -394,6 +395,8 @@ typedef struct {
     int            mtp_warmup_steps; /* Linearly ramp effective mtp_weight 0->cfg.mtp_weight */
     int            accum_steps;      /* W2500-1802: explicit micro-step count (overrides grad_accum if >1) */
     bool           async_step;       /* constant one-step delayed gradient pipeline (PipeDream-2BW style) */
+    bool           sphere_layers;    /* per-layer sphere-stack learning over WUBU_MAX_SHELLS layers */
+    bool           sphere_sync;      /* sync ablation for the sphere-stack per-layer merge */
     const char    *eval_history_path;/* W2500-2273: optional JSONL path for per-tick eval history */
     uint64_t       shuffle_seed;     /* W2500-1757: data-order permutation seed */
 } WuBuTrainConfig;
@@ -451,6 +454,10 @@ typedef struct {
     double   last_grad_norm;
     uint64_t escaped_ball_alarms;    /* W2500-2348: count of max_bn2 > 1.0 alarms */
     bool     stopped_by_signal;      /* W2500-1769: true if SIGTERM/SIGINT drained loop cleanly */
+    uint64_t sphere_steps;           /* sphere-stack per-layer merge steps completed */
+    double   sphere_final_loss;      /* final per-layer sphere merge loss */
+    double   sphere_max_bn2;         /* max squared norm seen by the sphere stack */
+    double   sphere_layer_loss[WUBU_SPHERE_MAX_LAYERS];
 } WuBuTrainStats;
 
 #define WUBU_EVAL_ERR_TOO_SHORT (-2)

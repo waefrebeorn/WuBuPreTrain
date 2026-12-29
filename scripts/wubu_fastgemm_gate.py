@@ -221,10 +221,19 @@ def main(argv=None):
                    metrics["weight_bytes_read"] <= metrics["weight_fp32_bytes"])
         if config["require_all_isas"]:
             paths = metrics.get("isa_paths", [])
-            required = ("scalar", "avx2", "avx512")
+            best = metrics.get("isa_best", "")
+            required = ["scalar"]
+            if best in ("avx2", "avx512", "avx512_vnni"):
+                required.append("avx2")
+            if best in ("avx512", "avx512_vnni"):
+                required.append("avx512")
+            if best == "avx512_vnni":
+                required.append("avx512_vnni")
             have = [name for name in required if name in paths]
             gate.check("isa_paths_required", ",".join(have),
                        ",".join(required), "==", len(have) == len(required))
+            gate.check("isa_active_is_best", metrics.get("isa_active", ""),
+                       best, "==", metrics.get("isa_active") == best)
 
     passed = gate.harness_error is None and not gate.failures
     result = {

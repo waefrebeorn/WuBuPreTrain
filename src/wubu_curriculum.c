@@ -580,6 +580,35 @@ static uint32_t count_unique_tokens(const uint8_t *data, size_t len,
     return count;
 }
 
+static bool quality_config_valid(const WuBuQualityConfig *cfg)
+{
+    if (!cfg) return false;
+    if (cfg->min_doc_bytes > cfg->max_doc_bytes) return false;
+    if (!isfinite(cfg->min_entropy_bits) || !isfinite(cfg->max_entropy_bits) ||
+        !isfinite(cfg->max_line_repeat_ratio) ||
+        !isfinite(cfg->min_bigram_perplexity) ||
+        !isfinite(cfg->max_bigram_perplexity) ||
+        !isfinite(cfg->bigram_smoothing) ||
+        !isfinite(cfg->anneal_strictness)) {
+        return false;
+    }
+    if (cfg->min_entropy_bits < 0.0 || cfg->min_entropy_bits > 8.0 ||
+        cfg->max_entropy_bits < 0.0 || cfg->max_entropy_bits > 8.0 ||
+        cfg->min_entropy_bits > cfg->max_entropy_bits) {
+        return false;
+    }
+    if (cfg->max_line_repeat_ratio < 0.0 ||
+        cfg->max_line_repeat_ratio > 1.0) {
+        return false;
+    }
+    if (cfg->min_bigram_perplexity < 0.0 ||
+        cfg->max_bigram_perplexity < cfg->min_bigram_perplexity) {
+        return false;
+    }
+    if (cfg->bigram_smoothing < 0.0 || cfg->anneal_strictness < 0.0) return false;
+    return true;
+}
+
 void wubu_quality_evaluate(const WuBuByteBigramModel *bigram,
                            const WuBuQualityConfig *cfg,
                            bool anneal_mode,
@@ -593,12 +622,7 @@ void wubu_quality_evaluate(const WuBuByteBigramModel *bigram,
         out->reason = WUBU_QUALITY_ARG;
         return;
     }
-    if (!isfinite(cfg->min_entropy_bits) || !isfinite(cfg->max_entropy_bits) ||
-        !isfinite(cfg->max_line_repeat_ratio) ||
-        !isfinite(cfg->min_bigram_perplexity) ||
-        !isfinite(cfg->max_bigram_perplexity) ||
-        !isfinite(cfg->bigram_smoothing) ||
-        !isfinite(cfg->anneal_strictness)) {
+    if (!quality_config_valid(cfg)) {
         out->accepted = false;
         out->reason = WUBU_QUALITY_ARG;
         return;
@@ -838,6 +862,10 @@ int wubu_dedup_init(WuBuDedupFilter *f, const WuBuDedupConfig *cfg)
          lsh_slots * (size_t)f->lsh_rows > SIZE_MAX / sizeof(uint64_t))) {
         goto fail;
     }
+    if ((uint64_t)f->cm_depth * (uint64_t)f->cm_width >
+        (uint64_t)(SIZE_MAX / sizeof(uint16_t))) {
+        goto fail;
+    }
     f->lsh_sigs = (uint64_t *)calloc(lsh_slots * (size_t)f->lsh_rows,
                                      sizeof(uint64_t));
     f->cm_sketch = (uint16_t *)calloc((size_t)f->cm_depth * f->cm_width,
@@ -1007,6 +1035,18 @@ static void dedup_lsh_insert(WuBuDedupFilter *f, const uint64_t *sig,
     }
 }
 
+static int dedup_block_count(size_t len, size_t chunk, size_t *out)
+{
+    if (!out || chunk == 0u) return -1;
+    if (len == 0u) {
+        *out = 1u;
+        return 0;
+    }
+    if (len > SIZE_MAX - (chunk - 1u)) return -1;
+    *out = (len + chunk - 1u) / chunk;
+    return 0;
+}
+
 static int dedup_prepare_scratch(WuBuDedupFilter *f, size_t doc_len)
 {
     if (doc_len == SIZE_MAX) return -1;
@@ -1018,8 +1058,8 @@ static int dedup_prepare_scratch(WuBuDedupFilter *f, size_t doc_len)
         f->norm_cap = want;
     }
     size_t chunk = f->cfg.chunk_bytes ? f->cfg.chunk_bytes : 1u;
-    size_t blocks = (doc_len + chunk - 1u) / chunk;
-    if (blocks == 0u) blocks = 1u;
+    size_t blocks = 0u;
+    if (dedup_block_count(doc_len, chunk, &blocks) != 0) return -1;
     if (blocks > SIZE_MAX / sizeof(uint64_t)) return -1;
     uint64_t *bh = (uint64_t *)realloc(f->block_hashes,
                                        blocks * sizeof(uint64_t));
@@ -1032,7 +1072,9 @@ uint32_t wubu_dedup_check(WuBuDedupFilter *f, const uint8_t *doc, size_t len)
 {
     if (!f || !doc || len == 0) return WUBU_DEDUP_REJECT_ARG;
     if (!isfinite(f->cfg.max_dup_fraction) ||
-        !isfinite(f->cfg.jaccard_threshold)) {
+        !isfinite(f->cfg.jaccard_threshold) ||
+        f->cfg.max_dup_fraction < 0.0 || f->cfg.max_dup_fraction > 1.0 ||
+        f->cfg.jaccard_threshold < 0.0 || f->cfg.jaccard_threshold > 1.0) {
         return WUBU_DEDUP_REJECT_ARG;
     }
     f->docs_seen++;
@@ -1067,7 +1109,11 @@ uint32_t wubu_dedup_check(WuBuDedupFilter *f, const uint8_t *doc, size_t len)
 
     /* W2500-0829 / W2500-0838 / W2500-0849: block-level Bloom, open table, CM. */
     size_t chunk = f->cfg.chunk_bytes ? f->cfg.chunk_bytes : 1u;
-    size_t nblocks = (nlen + chunk - 1u) / chunk;
+    size_t nblocks = 0u;
+    if (dedup_block_count(nlen, chunk, &nblocks) != 0) {
+        f->docs_rejected++;
+        return WUBU_DEDUP_REJECT_ARG;
+    }
     uint64_t bloom_hits = 0;
     uint64_t open_hits = 0;
     for (size_t b = 0; b < nblocks; b++) {
@@ -1133,7 +1179,10 @@ uint32_t wubu_dedup_check_page(WuBuDedupFilter *f, const uint8_t *page, size_t l
                                double page_threshold)
 {
     if (!f || !page || len == 0) return WUBU_DEDUP_REJECT_ARG;
-    if (!isfinite(f->cfg.max_dup_fraction)) return WUBU_DEDUP_REJECT_ARG;
+    if (!isfinite(f->cfg.max_dup_fraction) ||
+        f->cfg.max_dup_fraction < 0.0 || f->cfg.max_dup_fraction > 1.0) {
+        return WUBU_DEDUP_REJECT_ARG;
+    }
     if (!isfinite(page_threshold) || page_threshold <= 0.0)
         page_threshold = f->cfg.max_dup_fraction;
     if (page_threshold > 1.0) page_threshold = 1.0;
@@ -1144,8 +1193,10 @@ uint32_t wubu_dedup_check_page(WuBuDedupFilter *f, const uint8_t *page, size_t l
                                                  f->norm_cap);
     if (nlen == 0) return WUBU_DEDUP_REJECT_ARG;
     size_t chunk = f->cfg.chunk_bytes ? f->cfg.chunk_bytes : 1u;
-    size_t nblocks = (nlen + chunk - 1u) / chunk;
-    if (nblocks == 0u) nblocks = 1u;
+    size_t nblocks = 0u;
+    if (dedup_block_count(nlen, chunk, &nblocks) != 0) {
+        return WUBU_DEDUP_REJECT_ARG;
+    }
     uint64_t hits = 0;
     for (size_t b = 0; b < nblocks; b++) {
         size_t off = b * chunk;
@@ -1221,6 +1272,8 @@ uint64_t wubu_dedup_state_hash(const WuBuDedupFilter *f)
     hash_u64(&st, f->bytes_accepted);
     hash_u64(&st, f->exact_count);
     hash_u64(&st, f->open_count);
+    hash_u64(&st, f->bloom_probes);
+    hash_u64(&st, f->bloom_hits);
     wubu_xxh64_update(&st, f->exact_used, f->exact_cap);
     wubu_xxh64_update(&st, f->exact_keys, (size_t)f->exact_cap * sizeof(uint64_t));
     wubu_xxh64_update(&st, f->bloom, f->bloom_words * sizeof(uint64_t));
@@ -1312,7 +1365,9 @@ int wubu_dedup_save(const WuBuDedupFilter *f, const char *path)
 {
     if (!f || !path) return -1;
     if (!isfinite(f->cfg.jaccard_threshold) ||
-        !isfinite(f->cfg.max_dup_fraction)) {
+        !isfinite(f->cfg.max_dup_fraction) ||
+        f->cfg.jaccard_threshold < 0.0 || f->cfg.jaccard_threshold > 1.0 ||
+        f->cfg.max_dup_fraction < 0.0 || f->cfg.max_dup_fraction > 1.0) {
         return -1;
     }
     size_t sizes[8];
@@ -1384,7 +1439,9 @@ int wubu_dedup_load(WuBuDedupFilter *f, const char *path)
 {
     if (!f || !path) return -1;
     if (!isfinite(f->cfg.jaccard_threshold) ||
-        !isfinite(f->cfg.max_dup_fraction)) {
+        !isfinite(f->cfg.max_dup_fraction) ||
+        f->cfg.jaccard_threshold < 0.0 || f->cfg.jaccard_threshold > 1.0 ||
+        f->cfg.max_dup_fraction < 0.0 || f->cfg.max_dup_fraction > 1.0) {
         return -1;
     }
     size_t sizes[8];
@@ -1437,7 +1494,8 @@ int wubu_dedup_load(WuBuDedupFilter *f, const char *path)
     }
     if (h.exact_count > h.exact_cap || h.open_count > h.open_cap ||
         h.docs_accepted > h.docs_seen || h.docs_rejected > h.docs_seen ||
-        h.bytes_accepted > h.bytes_seen) {
+        h.docs_rejected > h.docs_seen - h.docs_accepted ||
+        h.bytes_accepted > h.bytes_seen || h.bloom_hits > h.bloom_probes) {
         free(buf);
         return -5;
     }
@@ -1448,17 +1506,52 @@ int wubu_dedup_load(WuBuDedupFilter *f, const char *path)
         wubu_crc32(&hz, sizeof(hz)), buf + sizeof(hz), payload);
     if (crc_actual != h.crc32) { free(buf); return -7; }
 
+    size_t offsets[8];
+    size_t off = 0u;
+    for (int i = 0; i < 8; i++) {
+        offsets[i] = off;
+        off += sizes[i];
+    }
+
+    const unsigned char *payload_ptr = buf + sizeof(h);
+    WuBuDedupFilter staged = *f;
+    staged.exact_keys = (uint64_t *)(void *)(payload_ptr + offsets[0]);
+    staged.exact_used = (uint8_t *)(void *)(payload_ptr + offsets[1]);
+    staged.bloom = (uint64_t *)(void *)(payload_ptr + offsets[2]);
+    staged.lsh_counts = (uint32_t *)(void *)(payload_ptr + offsets[3]);
+    staged.lsh_sigs = (uint64_t *)(void *)(payload_ptr + offsets[4]);
+    staged.open_keys = (uint64_t *)(void *)(payload_ptr + offsets[5]);
+    staged.open_used = (uint8_t *)(void *)(payload_ptr + offsets[6]);
+    staged.cm_sketch = (uint16_t *)(void *)(payload_ptr + offsets[7]);
+    staged.exact_count = h.exact_count;
+    staged.open_count = h.open_count;
+    staged.docs_seen = h.docs_seen;
+    staged.docs_accepted = h.docs_accepted;
+    staged.docs_rejected = h.docs_rejected;
+    staged.reject_exact = h.reject_exact;
+    staged.reject_bloom = h.reject_bloom;
+    staged.reject_minhash = h.reject_minhash;
+    staged.reject_countmin = h.reject_countmin;
+    staged.reject_fraction = h.reject_fraction;
+    staged.page_skips = h.page_skips;
+    staged.bytes_seen = h.bytes_seen;
+    staged.bytes_accepted = h.bytes_accepted;
+    staged.bloom_probes = h.bloom_probes;
+    staged.bloom_hits = h.bloom_hits;
+    if (wubu_dedup_state_hash(&staged) != h.state_hash) {
+        free(buf);
+        return -8;
+    }
+
     void *ptrs[8] = {
         f->exact_keys, f->exact_used, f->bloom, f->lsh_counts,
         f->lsh_sigs, f->open_keys, f->open_used, f->cm_sketch
     };
-    size_t off = sizeof(h);
     for (int i = 0; i < 8; i++) {
         if (sizes[i] > 0) {
             if (!ptrs[i]) { free(buf); return -1; }
-            memcpy(ptrs[i], buf + off, sizes[i]);
+            memcpy(ptrs[i], payload_ptr + offsets[i], sizes[i]);
         }
-        off += sizes[i];
     }
     free(buf);
 
@@ -1477,8 +1570,6 @@ int wubu_dedup_load(WuBuDedupFilter *f, const char *path)
     f->bytes_accepted = h.bytes_accepted;
     f->bloom_probes = h.bloom_probes;
     f->bloom_hits = h.bloom_hits;
-    uint64_t actual = wubu_dedup_state_hash(f);
-    if (actual != h.state_hash) return -8;
     return 0;
 }
 
@@ -3469,6 +3560,25 @@ static void st_suite_boundaries(WuBuCurriculumSelfTest *st)
                           &rep);
     st_check(st, !rep.accepted && rep.reason == WUBU_QUALITY_ARG,
              "quality rejects non-finite config");
+    WuBuQualityConfig qrange = qcfg;
+    qrange.max_line_repeat_ratio = 1.5;
+    wubu_quality_evaluate(&model, &qrange, false, (const uint8_t *)"hello", 5u,
+                          &rep);
+    st_check(st, !rep.accepted && rep.reason == WUBU_QUALITY_ARG,
+             "quality rejects out-of-range repeat ratio");
+    qrange = qcfg;
+    qrange.min_bigram_perplexity = 2.0;
+    qrange.max_bigram_perplexity = 1.0;
+    wubu_quality_evaluate(&model, &qrange, false, (const uint8_t *)"hello", 5u,
+                          &rep);
+    st_check(st, !rep.accepted && rep.reason == WUBU_QUALITY_ARG,
+             "quality rejects inverted perplexity bounds");
+    wubu_quality_evaluate(&model, &qcfg, false, (const uint8_t *)"", 0u, &rep);
+    st_check(st, !rep.accepted && rep.reason == WUBU_QUALITY_ARG,
+             "quality empty row rejected");
+    wubu_quality_evaluate(&model, &qcfg, false, &one, 1u, &rep);
+    st_check(st, !rep.accepted && rep.reason == WUBU_QUALITY_TOO_SHORT,
+             "quality singleton row rejected");
     wubu_quality_evaluate(&model, &qcfg, false, (const uint8_t *)"tiny", 4u,
                           &rep);
     st_check(st, !rep.accepted && rep.reason == WUBU_QUALITY_TOO_SHORT,
@@ -3562,7 +3672,51 @@ static void st_suite_boundaries(WuBuCurriculumSelfTest *st)
     st_check(st, wubu_dedup_check_page(&f, (const uint8_t *)"alpha beta", 10u,
                                        NAN) == WUBU_DEDUP_ACCEPT,
              "dedup page NaN threshold fallback");
+    st_check(st, wubu_dedup_check_page(&f, &one, 0u, 0.5) ==
+             WUBU_DEDUP_REJECT_ARG, "dedup page empty row");
     wubu_dedup_destroy(&f);
+
+    /* Capacity-limit and unaligned-chunk boundary exercise. */
+    WuBuDedupConfig capcfg = small;
+    capcfg.exact_window_log2 = 4u;
+    capcfg.lsh_buckets_log2 = 4u;
+    capcfg.lsh_bucket_cap = 1u;
+    capcfg.countmin_max_count = 100000u;
+    capcfg.chunk_bytes = 16u;
+    capcfg.jaccard_threshold = 1.0;
+    capcfg.max_dup_fraction = 1.0;
+    WuBuDedupFilter capf;
+    st_check(st, wubu_dedup_init(&capf, &capcfg) == 0,
+             "dedup capacity boundary init");
+    bool cap_accept = true;
+    char capdoc[80];
+    WuBuRng caprng;
+    wubu_rng_seed(&caprng, 0xc0ffeeULL);
+    for (uint32_t i = 0; i < 64u; i++) {
+        size_t n = 48u + (size_t)(i % 17u);
+        for (size_t j = 0; j < n; j++) {
+            capdoc[j] = (char)('a' + wubu_rng_bounded(&caprng, 26u));
+        }
+        if (wubu_dedup_check(&capf, (const uint8_t *)capdoc, n) !=
+            WUBU_DEDUP_ACCEPT) {
+            cap_accept = false;
+        }
+    }
+    st_check(st, cap_accept, "dedup capacity eviction accepts unique rows");
+    bool chunk_decisions = true;
+    for (size_t len = 1u; len <= 33u; len++) {
+        uint8_t chunkbuf[33];
+        for (size_t i = 0; i < len; i++) {
+            chunkbuf[i] = (uint8_t)('a' + ((i * 7u + len) % 26u));
+        }
+        uint32_t p = wubu_dedup_check_page(&capf, chunkbuf, len, 0.5);
+        if (p != WUBU_DEDUP_ACCEPT && p != WUBU_DEDUP_REJECT_PAGE &&
+            p != WUBU_DEDUP_REJECT_ARG) {
+            chunk_decisions = false;
+        }
+    }
+    st_check(st, chunk_decisions, "dedup unaligned chunk boundary codes");
+    wubu_dedup_destroy(&capf);
 }
 
 static void st_suite_oracles(WuBuCurriculumSelfTest *st)
@@ -3573,6 +3727,53 @@ static void st_suite_oracles(WuBuCurriculumSelfTest *st)
     st_make_text(train, sizeof(train), 11u, 1800u);
     size_t tlen = strlen(train);
     wubu_bigram_train(&model, (const uint8_t *)train, tlen);
+
+    /* Cross-language golden vectors (computed by an independent Python
+     * implementation of the same byte formulas). */
+    WuBuByteBigramModel init_model;
+    wubu_bigram_init(&init_model);
+    const uint8_t *golden_doc =
+        (const uint8_t *)"the quick brown fox jumps over the lazy dog";
+    size_t golden_len = strlen((const char *)golden_doc);
+    st_check(st, fabs(wubu_byte_entropy_bits(golden_doc, golden_len) -
+                      4.385453417442482) < 1e-12,
+             "entropy golden fixture");
+    st_check(st, fabs(wubu_bigram_cross_entropy(
+                          &init_model, (const uint8_t *)"abab", 4u, 0.1) -
+                      8.0) < 1e-12,
+             "bigram CE golden fixture");
+    const uint64_t golden_sig[16] = {
+        0x03fbba4d274f16b6ULL, 0x0543b31c61f014baULL,
+        0x029155c826c62d7dULL, 0x04f970e5ff50aac5ULL,
+        0x0f45e7e7914cf1e9ULL, 0x046010d64f8593a2ULL,
+        0x02da2f3ddea1136eULL, 0x0bc98125d406d101ULL,
+        0x0d87fe86102e995fULL, 0x054f8f9f35f41b30ULL,
+        0x0bcbfb5014d3f3aeULL, 0x0a111823fd802e5dULL,
+        0x0236ec94c8dc59acULL, 0x06838eed22999b5aULL,
+        0x06ddc502cc019eb6ULL, 0x088fd6f914c8142dULL
+    };
+    WuBuDedupConfig gdcfg;
+    wubu_dedup_config_default(&gdcfg);
+    gdcfg.minhash_rows = 16u;
+    gdcfg.minhash_bands = 4u;
+    gdcfg.shingle_bytes = 5u;
+    uint64_t golden_got[16];
+    wubu_dedup_minhash(&gdcfg, golden_doc, golden_len, golden_got);
+    st_check(st, memcmp(golden_got, golden_sig, sizeof(golden_sig)) == 0,
+             "minhash golden signature fixture");
+    WuBuQualityConfig gqcfg;
+    wubu_quality_config_default(&gqcfg);
+    const uint8_t *golden_quality =
+        (const uint8_t *)("alpha beta gamma delta epsilon zeta theta "
+                          "lambda sigma omega stream curriculum");
+    WuBuQualityReport greport;
+    wubu_quality_evaluate(&init_model, &gqcfg, false, golden_quality,
+                          strlen((const char *)golden_quality), &greport);
+    st_check(st, greport.accepted && greport.reason == WUBU_QUALITY_OK &&
+                     greport.unique_bytes == 19u &&
+                     greport.unique_tokens == 12u &&
+                     fabs(greport.entropy_bits - 3.870578038872094) < 1e-12,
+             "quality golden report fixture");
 
     /* Entropy and bigram CE differential oracles over varied lengths. */
     char doc[1024];
@@ -3799,6 +4000,28 @@ static void st_suite_persistence(WuBuCurriculumSelfTest *st)
                 raw[8] ^= 0x01u;
             }
 
+            /* Header state-hash corruption with a valid CRC must fail
+             * atomically and leave the live filter untouched. */
+            if (flen >= sizeof(WuBuDedupHeader)) {
+                WuBuDedupHeader badh;
+                memcpy(&badh, raw, sizeof(badh));
+                badh.state_hash ^= 1ULL;
+                badh.crc32 = 0u;
+                memcpy(raw, &badh, sizeof(badh));
+                badh.crc32 = wubu_crc32(raw, flen);
+                memcpy(raw, &badh, sizeof(badh));
+                st_check(st, st_write_file(cpath, raw, flen) == 0,
+                         "persist write stale state hash");
+                st_check(st, wubu_dedup_init(&g, &cfg) == 0,
+                         "persist init g7");
+                uint64_t before = wubu_dedup_state_hash(&g);
+                st_check(st, wubu_dedup_load(&g, cpath) == -8,
+                         "persist rejects state-hash mismatch");
+                st_check(st, wubu_dedup_state_hash(&g) == before,
+                         "failed load leaves live state untouched");
+                wubu_dedup_destroy(&g);
+            }
+
             /* Empty file. */
             remove(cpath);
             st_check(st, st_write_file(cpath, "", 0u) == 0,
@@ -3867,6 +4090,34 @@ static void st_suite_fuzz(WuBuCurriculumSelfTest *st)
     st_check(st, finite_ok, "fuzz outputs remain finite");
     st_check(st, deterministic_ok, "fuzz outputs deterministic");
 
+    bool malformed_admitted = false;
+    bool arg_decisions_valid = true;
+    for (uint32_t iter = 0u; iter < 10000u; iter++) {
+        size_t len = (size_t)wubu_rng_bounded(&rng, 512u);
+        for (size_t i = 0; i < len; i++) {
+            uint32_t r = wubu_rng_bounded(&rng, 256u);
+            buf[i] = (uint8_t)((r < 220u) ? (' ' + (r % 95u)) : r);
+        }
+        if ((iter & 1u) != 0u && len > 0u) {
+            buf[wubu_rng_bounded(&rng, (uint32_t)len)] = 0xffu;
+        }
+        WuBuQualityReport rep;
+        wubu_quality_evaluate(&model, &qcfg, (iter % 3u) == 0u,
+                              buf, len, &rep);
+        bool valid_utf8 = wubu_utf8_valid(buf, len);
+        if (!valid_utf8 && !rep.accepted) {
+            /* expected */
+        } else if (!valid_utf8 && rep.accepted) {
+            malformed_admitted = true;
+        }
+        if (rep.reason > WUBU_QUALITY_ARG) arg_decisions_valid = false;
+        if (rep.accepted && rep.reason != WUBU_QUALITY_OK) {
+            arg_decisions_valid = false;
+        }
+    }
+    st_check(st, !malformed_admitted, "fuzz rejects 10000 malformed rows");
+    st_check(st, arg_decisions_valid, "fuzz quality reasons in range");
+
     /* Dedup filter fuzz over a subset of lengths. */
     WuBuDedupFilter f;
     WuBuDedupConfig small = dcfg;
@@ -3882,6 +4133,7 @@ static void st_suite_fuzz(WuBuCurriculumSelfTest *st)
     small.chunk_bytes = 16u;
     st_check(st, wubu_dedup_init(&f, &small) == 0, "fuzz dedup init");
     bool decisions_valid = true;
+    bool dedup_malformed_admitted = false;
     for (size_t len = 0u; len <= 256u; len += 5u) {
         for (size_t i = 0; i < len; i++) {
             buf[i] = (uint8_t)wubu_rng_bounded(&rng, 256u);
@@ -3894,7 +4146,30 @@ static void st_suite_fuzz(WuBuCurriculumSelfTest *st)
             decisions_valid = false;
         }
     }
+    for (uint32_t iter = 0u; iter < 10000u; iter++) {
+        size_t len = (size_t)wubu_rng_bounded(&rng, 257u);
+        for (size_t i = 0; i < len; i++) {
+            uint32_t r = wubu_rng_bounded(&rng, 256u);
+            buf[i] = (uint8_t)((r < 220u) ? (' ' + (r % 95u)) : r);
+        }
+        if ((iter & 1u) != 0u && len > 0u) {
+            buf[wubu_rng_bounded(&rng, (uint32_t)len)] = 0xfeu;
+        }
+        bool valid_utf8 = wubu_utf8_valid(buf, len);
+        uint32_t d = wubu_dedup_check(&f, buf, len);
+        if (d > WUBU_DEDUP_REJECT_ARG) decisions_valid = false;
+        if (!valid_utf8 && d == WUBU_DEDUP_ACCEPT) {
+            dedup_malformed_admitted = true;
+        }
+        uint32_t p = wubu_dedup_check_page(&f, buf, len, 0.5);
+        if (p != WUBU_DEDUP_ACCEPT && p != WUBU_DEDUP_REJECT_PAGE &&
+            p != WUBU_DEDUP_REJECT_ARG) {
+            decisions_valid = false;
+        }
+    }
     st_check(st, decisions_valid, "fuzz dedup decision codes valid");
+    st_check(st, !dedup_malformed_admitted,
+             "fuzz dedup rejects 10000 malformed rows");
     wubu_dedup_destroy(&f);
 }
 

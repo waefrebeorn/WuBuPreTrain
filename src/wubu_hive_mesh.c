@@ -5,9 +5,11 @@
 
 #include <math.h>
 #include <float.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <limits.h>
+#include <time.h>
 
 #define WUBU_MESH_FNV_OFFSET UINT64_C(1469598103934665603)
 #define WUBU_MESH_FNV_PRIME  UINT64_C(1099511628211)
@@ -2101,6 +2103,352 @@ static int mesh_rollout_drain_aggregate(WuBuMeshRolloutQueue *q,
 }
 
 /* ------------------------------------------------------------------------- *
+ * Batched / parallel rollout group accumulation with shared prompt state.
+ *
+ * Internal to this translation unit. Every group member references the same
+ * prompt view (no per-member prompt copy), stages its contribution into one
+ * bounded reusable workspace, and the final reduction walks the slots in fixed
+ * index order so the parallel (multi-worker) and sequential paths are
+ * bit-identical. Rewards are finite-clamped and the group mean/std use an
+ * epsilon floor; per-member KL terms are clamped before weighting.
+ * ------------------------------------------------------------------------- */
+
+#define WUBU_MESH_ROLLOUT_THREADS 4u
+#define WUBU_MESH_PARALLEL_MIN_EDGE (64u * 64u)
+
+typedef struct {
+    const double *prompt;      /* shared prompt vector, referenced not copied */
+    uint32_t      prompt_dim;
+    uint64_t      epoch;
+} WuBuMeshPromptView;
+
+typedef struct {
+    double reward_clamp;       /* finite reward bound supplied by the caller */
+    double kl_clamp;           /* per-member KL trust-region bound           */
+} WuBuMeshRolloutLimits;
+
+typedef struct {
+    double  *scaled;           /* cap_workers * cap_dim staged contributions */
+    double  *adv;              /* cap_workers group advantages               */
+    uint32_t cap_workers;
+    uint32_t cap_dim;
+} WuBuMeshRolloutWorkspace;
+
+static int mesh_rollout_workspace_init(WuBuMeshRolloutWorkspace *ws,
+                                       uint32_t max_workers, uint32_t dim)
+{
+    if (!ws || max_workers == 0u || dim == 0u) return -1;
+    memset(ws, 0, sizeof(*ws));
+    if ((size_t)max_workers > SIZE_MAX / (size_t)dim / sizeof(double))
+        return -1;
+    ws->scaled = (double *)malloc((size_t)max_workers * (size_t)dim *
+                                  sizeof(double));
+    ws->adv = (double *)malloc((size_t)max_workers * sizeof(double));
+    if (!ws->scaled || !ws->adv) {
+        free(ws->scaled);
+        free(ws->adv);
+        memset(ws, 0, sizeof(*ws));
+        return -1;
+    }
+    ws->cap_workers = max_workers;
+    ws->cap_dim = dim;
+    return 0;
+}
+
+static void mesh_rollout_workspace_destroy(WuBuMeshRolloutWorkspace *ws)
+{
+    if (!ws) return;
+    free(ws->scaled);
+    free(ws->adv);
+    memset(ws, 0, sizeof(*ws));
+}
+
+static double mesh_reward_clamp(double r, double clamp)
+{
+    if (!mesh_finite(r)) return 0.0;
+    if (r > clamp) return clamp;
+    if (r < -clamp) return -clamp;
+    return r;
+}
+
+static double mesh_kl_clamp(double logp, double ref_logp, double kl_max)
+{
+    if (!mesh_finite(logp) || !mesh_finite(ref_logp)) return kl_max;
+    double diff = logp - ref_logp;
+    if (diff > kl_max) diff = kl_max;
+    if (diff < -kl_max) diff = -kl_max;
+    double kl = exp(diff) - 1.0 - diff;
+    if (!mesh_finite(kl) || kl < 0.0) return kl_max;
+    if (kl > kl_max) return kl_max;
+    return kl;
+}
+
+static int mesh_group_advantages(const double *rewards, uint32_t n,
+                                 double eps, double reward_clamp,
+                                 double *out_adv)
+{
+    if (!rewards || !out_adv || n == 0u) return -1;
+    if (!mesh_finite(eps) || eps <= 0.0) return -1;
+    if (!mesh_finite(reward_clamp) || reward_clamp <= 0.0) return -1;
+    double sum = 0.0;
+    for (uint32_t i = 0u; i < n; i++) {
+        double r = mesh_reward_clamp(rewards[i], reward_clamp);
+        out_adv[i] = r;
+        sum += r;
+    }
+    double mean = sum / (double)n;
+    double var = 0.0;
+    for (uint32_t i = 0u; i < n; i++) {
+        double d = out_adv[i] - mean;
+        var += d * d;
+    }
+    double stdev = sqrt(var / (double)n);
+    if (!mesh_finite(stdev) || stdev < eps) stdev = eps;
+    for (uint32_t i = 0u; i < n; i++) {
+        double a = (out_adv[i] - mean) / stdev;
+        if (!mesh_finite(a)) a = 0.0;
+        if (a > reward_clamp) a = reward_clamp;
+        if (a < -reward_clamp) a = -reward_clamp;
+        out_adv[i] = a;
+    }
+    return 0;
+}
+
+typedef struct {
+    const double *grads;
+    const double *adv;
+    const double *prompt;
+    double       *scaled;
+    double        kl_max;
+    uint32_t      dim;
+    uint32_t      begin;
+    uint32_t      end;
+} WuBuMeshRolloutWorker;
+
+static void *mesh_rollout_worker_main(void *arg)
+{
+    WuBuMeshRolloutWorker *w = (WuBuMeshRolloutWorker *)arg;
+    for (uint32_t i = w->begin; i < w->end; i++) {
+        const double *row = w->grads + (size_t)i * (size_t)w->dim;
+        double *dst = w->scaled + (size_t)i * (size_t)w->dim;
+        double kl_sum = 0.0;
+        for (uint32_t j = 0u; j < w->dim; j++) {
+            kl_sum += mesh_kl_clamp(row[j], w->prompt[j], w->kl_max);
+        }
+        double kl = kl_sum / (double)w->dim;
+        if (!mesh_finite(kl) || kl < 0.0) kl = w->kl_max;
+        if (kl > w->kl_max) kl = w->kl_max;
+        double scale = w->adv[i] / (1.0 + kl);
+        if (!mesh_finite(scale)) scale = 0.0;
+        for (uint32_t j = 0u; j < w->dim; j++) {
+            double v = scale * row[j];
+            dst[j] = mesh_finite(v) ? v : 0.0;
+        }
+    }
+    return NULL;
+}
+
+/* Persistent 4-thread helper pool. Spawning threads per call costs more than
+ * the accumulation itself, so the pool is created once and shut down via
+ * atexit; if the pool cannot be created the caller falls back to inline work
+ * with a bit-identical result. */
+
+typedef struct {
+    pthread_mutex_t        mu;
+    pthread_cond_t         work_cv;
+    pthread_cond_t         done_cv;
+    pthread_t              threads[WUBU_MESH_ROLLOUT_THREADS];
+    uint32_t               tids[WUBU_MESH_ROLLOUT_THREADS];
+    uint32_t               n_threads;
+    uint32_t               started;
+    uint32_t               generation;
+    uint32_t               pending;
+    uint32_t               job_count;
+    WuBuMeshRolloutWorker *jobs;
+    bool                   ready;
+    bool                   shutdown;
+} WuBuMeshRolloutPool;
+
+static WuBuMeshRolloutPool g_rollout_pool;
+static pthread_once_t g_rollout_pool_once = PTHREAD_ONCE_INIT;
+
+static void *mesh_rollout_pool_worker_main(void *arg)
+{
+    uint32_t tid = *(const uint32_t *)arg;
+    WuBuMeshRolloutPool *pool = &g_rollout_pool;
+    pthread_mutex_lock(&pool->mu);
+    uint32_t seen = UINT32_MAX;
+    for (;;) {
+        while (!pool->shutdown && pool->generation == seen) {
+            pthread_cond_wait(&pool->work_cv, &pool->mu);
+        }
+        if (pool->shutdown) break;
+        seen = pool->generation;
+        WuBuMeshRolloutWorker job;
+        bool has = (tid < pool->job_count);
+        if (has) job = pool->jobs[tid];
+        pthread_mutex_unlock(&pool->mu);
+        if (has) (void)mesh_rollout_worker_main(&job);
+        pthread_mutex_lock(&pool->mu);
+        if (has && pool->pending > 0u) pool->pending--;
+        if (has && pool->pending == 0u) pthread_cond_signal(&pool->done_cv);
+    }
+    pthread_mutex_unlock(&pool->mu);
+    return NULL;
+}
+
+static void mesh_rollout_pool_shutdown(void)
+{
+    WuBuMeshRolloutPool *pool = &g_rollout_pool;
+    if (pool->started == 0u) return;
+    pthread_mutex_lock(&pool->mu);
+    pool->shutdown = true;
+    pthread_cond_broadcast(&pool->work_cv);
+    pthread_mutex_unlock(&pool->mu);
+    for (uint32_t i = 0u; i < pool->started; i++) {
+        (void)pthread_join(pool->threads[i], NULL);
+    }
+    pool->started = 0u;
+    pool->ready = false;
+}
+
+static void mesh_rollout_pool_init_once(void)
+{
+    WuBuMeshRolloutPool *pool = &g_rollout_pool;
+    if (pthread_mutex_init(&pool->mu, NULL) != 0) return;
+    if (pthread_cond_init(&pool->work_cv, NULL) != 0) {
+        pthread_mutex_destroy(&pool->mu);
+        return;
+    }
+    if (pthread_cond_init(&pool->done_cv, NULL) != 0) {
+        pthread_cond_destroy(&pool->work_cv);
+        pthread_mutex_destroy(&pool->mu);
+        return;
+    }
+    pool->n_threads = WUBU_MESH_ROLLOUT_THREADS;
+    for (uint32_t i = 0u; i < pool->n_threads; i++) {
+        pool->tids[i] = i;
+        if (pthread_create(&pool->threads[i], NULL,
+                           mesh_rollout_pool_worker_main,
+                           &pool->tids[i]) != 0)
+            break;
+        pool->started++;
+    }
+    if (pool->started == 0u) {
+        pthread_cond_destroy(&pool->done_cv);
+        pthread_cond_destroy(&pool->work_cv);
+        pthread_mutex_destroy(&pool->mu);
+        return;
+    }
+    (void)atexit(mesh_rollout_pool_shutdown);
+    pool->ready = true;
+}
+
+static bool mesh_rollout_pool_dispatch(WuBuMeshRolloutWorker *jobs,
+                                       uint32_t n_jobs)
+{
+    if (!jobs || n_jobs == 0u || n_jobs > WUBU_MESH_ROLLOUT_THREADS)
+        return false;
+    (void)pthread_once(&g_rollout_pool_once, mesh_rollout_pool_init_once);
+    WuBuMeshRolloutPool *pool = &g_rollout_pool;
+    if (!pool->ready || pool->shutdown || n_jobs > pool->started)
+        return false;
+    pthread_mutex_lock(&pool->mu);
+    pool->jobs = jobs;
+    pool->job_count = n_jobs;
+    pool->pending = n_jobs;
+    pool->generation++;
+    pthread_cond_broadcast(&pool->work_cv);
+    while (pool->pending > 0u) {
+        pthread_cond_wait(&pool->done_cv, &pool->mu);
+    }
+    pthread_mutex_unlock(&pool->mu);
+    return true;
+}
+
+static int mesh_rollout_accumulate(const WuBuMeshPromptView *prompt,
+                                   const double *grads, const double *rewards,
+                                   uint32_t n_workers, uint32_t dim,
+                                   const WuBuMeshConfig *cfg,
+                                   WuBuMeshRolloutWorkspace *ws,
+                                   const WuBuMeshRolloutLimits *limits,
+                                   double *out_grad, uint32_t n_threads,
+                                   uint32_t *out_threads_used)
+{
+    if (!prompt || !prompt->prompt || prompt->prompt_dim != dim ||
+        prompt->epoch == 0u || !grads || !rewards || !out_grad || !ws ||
+        !limits || !cfg)
+        return -1;
+    if (!mesh_finite(limits->kl_clamp) || limits->kl_clamp <= 0.0 ||
+        !mesh_finite(limits->reward_clamp) || limits->reward_clamp <= 0.0)
+        return -1;
+    if (n_workers == 0u || dim == 0u || n_workers > ws->cap_workers ||
+        dim > ws->cap_dim)
+        return -1;
+    if (wubu_mesh_config_validate(cfg) != 0) return -1;
+    if (!mesh_all_finite(prompt->prompt, dim)) return -1;
+    if (!mesh_matrix_finite(grads, n_workers, dim)) return -1;
+    if (mesh_group_advantages(rewards, n_workers, cfg->eps,
+                              limits->reward_clamp, ws->adv) != 0)
+        return -1;
+
+    if (n_threads == 0u) n_threads = 1u;
+    if (n_threads > WUBU_MESH_ROLLOUT_THREADS)
+        n_threads = WUBU_MESH_ROLLOUT_THREADS;
+    if ((uint64_t)n_workers * (uint64_t)dim < WUBU_MESH_PARALLEL_MIN_EDGE)
+        n_threads = 1u;
+    if (n_threads > n_workers) n_threads = n_workers;
+
+    WuBuMeshRolloutWorker args[WUBU_MESH_ROLLOUT_THREADS];
+    uint32_t used = 1u;
+    if (n_threads <= 1u) {
+        args[0].grads = grads;
+        args[0].adv = ws->adv;
+        args[0].prompt = prompt->prompt;
+        args[0].scaled = ws->scaled;
+        args[0].kl_max = limits->kl_clamp;
+        args[0].dim = dim;
+        args[0].begin = 0u;
+        args[0].end = n_workers;
+        (void)mesh_rollout_worker_main(&args[0]);
+    } else {
+        for (uint32_t t = 0u; t < n_threads; t++) {
+            args[t].grads = grads;
+            args[t].adv = ws->adv;
+            args[t].prompt = prompt->prompt;
+            args[t].scaled = ws->scaled;
+            args[t].kl_max = limits->kl_clamp;
+            args[t].dim = dim;
+            args[t].begin = (uint32_t)(((uint64_t)n_workers * t) / n_threads);
+            args[t].end = (uint32_t)(((uint64_t)n_workers * (t + 1u)) /
+                                     n_threads);
+        }
+        if (mesh_rollout_pool_dispatch(args, n_threads)) {
+            used = n_threads;
+        } else {
+            for (uint32_t t = 0u; t < n_threads; t++) {
+                (void)mesh_rollout_worker_main(&args[t]);
+            }
+            used = 1u;
+        }
+    }
+
+    for (uint32_t j = 0u; j < dim; j++) out_grad[j] = 0.0;
+    for (uint32_t i = 0u; i < n_workers; i++) {
+        const double *src = ws->scaled + (size_t)i * (size_t)dim;
+        for (uint32_t j = 0u; j < dim; j++) out_grad[j] += src[j];
+    }
+    double inv = 1.0 / (double)n_workers;
+    for (uint32_t j = 0u; j < dim; j++) out_grad[j] *= inv;
+    if (!mesh_all_finite(out_grad, dim)) {
+        memset(out_grad, 0, (size_t)dim * sizeof(double));
+        return -1;
+    }
+    if (out_threads_used) *out_threads_used = used;
+    return 0;
+}
+
+/* ------------------------------------------------------------------------- *
  * In-file deterministic oracle self-test
  *
  * Lives in this translation unit so the lane's gate can validate boundaries,
@@ -2503,6 +2851,190 @@ static void mesh_test_speculative(int *fails_p)
     *fails_p += fails;
 }
 
+static double mesh_test_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec * 1e-6;
+}
+
+static double mesh_test_ref_kl(const double *row, const double *prompt,
+                               uint32_t dim, double kl_max)
+{
+    double kl_sum = 0.0;
+    for (uint32_t j = 0u; j < dim; j++) {
+        double diff = row[j] - prompt[j];
+        if (diff > kl_max) diff = kl_max;
+        if (diff < -kl_max) diff = -kl_max;
+        double kl = exp(diff) - 1.0 - diff;
+        if (kl > kl_max) kl = kl_max;
+        kl_sum += kl;
+    }
+    return kl_sum / (double)dim;
+}
+
+static void mesh_test_rollout_parallel(int *fails_p)
+{
+    int fails = 0;
+    WuBuMeshConfig cfg;
+    mesh_test_config(&cfg);
+    WuBuMeshRolloutLimits limits = {1.0e6, 20.0};
+
+    WuBuMeshRolloutWorkspace ws;
+    WUBU_MESH_SELFTEST_CHECK(mesh_rollout_workspace_init(&ws, 0u, 4u) == -1);
+    WUBU_MESH_SELFTEST_CHECK(mesh_rollout_workspace_init(&ws, 3u, 0u) == -1);
+    WUBU_MESH_SELFTEST_CHECK(mesh_rollout_workspace_init(&ws, 8u, 4096u) == 0);
+
+    uint64_t rng = UINT64_C(0x0f1e2d3c4b5a6978);
+    uint32_t nonfinite = 0u;
+    for (uint32_t t = 0u; t < 1000u; t++) {
+        uint32_t n = 1u + (uint32_t)(mesh_test_rng(&rng) % 8u);
+        uint32_t dim = 1u + (uint32_t)(mesh_test_rng(&rng) % 64u);
+        double prompt[64], grads[8 * 64], rewards[8];
+        double got_seq[64], got_par[64], ref[64];
+        for (uint32_t j = 0u; j < dim; j++) {
+            prompt[j] = mesh_test_unit(&rng) * 2.0 - 1.0;
+        }
+        for (uint32_t i = 0u; i < n; i++) {
+            rewards[i] = (mesh_test_unit(&rng) * 2.0 - 1.0) * 10.0;
+            for (uint32_t j = 0u; j < dim; j++) {
+                grads[i * dim + j] = mesh_test_unit(&rng) * 2.0 - 1.0;
+            }
+        }
+        if ((t % 37u) == 0u) rewards[0] = NAN;
+        if ((t % 53u) == 0u) rewards[n - 1u] = INFINITY;
+        if ((t % 71u) == 0u) rewards[n - 1u] = -INFINITY;
+        if ((t % 89u) == 0u) rewards[0] = 1e308;
+        double rclamp[8];
+        double sum = 0.0;
+        for (uint32_t i = 0u; i < n; i++) {
+            rclamp[i] = mesh_reward_clamp(rewards[i], limits.reward_clamp);
+            sum += rclamp[i];
+        }
+        double mean = sum / (double)n;
+        double var = 0.0;
+        for (uint32_t i = 0u; i < n; i++) {
+            double d = rclamp[i] - mean;
+            var += d * d;
+        }
+        double sd = sqrt(var / (double)n);
+        if (sd < cfg.eps) sd = cfg.eps;
+        for (uint32_t j = 0u; j < dim; j++) ref[j] = 0.0;
+        for (uint32_t i = 0u; i < n; i++) {
+            double adv = (rclamp[i] - mean) / sd;
+            double kl = mesh_test_ref_kl(grads + (size_t)i * dim, prompt, dim,
+                                        limits.kl_clamp);
+            double scale = adv / (1.0 + kl);
+            for (uint32_t j = 0u; j < dim; j++) {
+                ref[j] += scale * grads[i * dim + j];
+            }
+        }
+        for (uint32_t j = 0u; j < dim; j++) ref[j] /= (double)n;
+
+        WuBuMeshPromptView pv = {prompt, dim, 1u};
+        uint32_t used_seq = 0u, used_par = 0u;
+        int rc1 = mesh_rollout_accumulate(&pv, grads, rewards, n, dim, &cfg,
+                                          &ws, &limits, got_seq, 1u, &used_seq);
+        int rc2 = mesh_rollout_accumulate(&pv, grads, rewards, n, dim, &cfg,
+                                          &ws, &limits, got_par, 4u, &used_par);
+        if (rc1 != 0 || rc2 != 0) {
+            fails++;
+            continue;
+        }
+        if (!mesh_all_finite(got_seq, dim) || !mesh_all_finite(got_par, dim)) {
+            nonfinite++;
+            continue;
+        }
+        for (uint32_t j = 0u; j < dim; j++) {
+            if (fabs(got_seq[j] - ref[j]) > 1e-12 + 1e-10 * fabs(ref[j])) {
+                fails++;
+                break;
+            }
+            if (got_seq[j] != got_par[j]) {
+                fails++;
+                break;
+            }
+        }
+    }
+    WUBU_MESH_SELFTEST_CHECK(nonfinite == 0u);
+
+    double prompt[4096], grads[8 * 4096], rewards[8];
+    double out[4096];
+    for (uint32_t j = 0u; j < 4096u; j++) {
+        prompt[j] = mesh_test_unit(&rng) * 2.0 - 1.0;
+    }
+    for (uint32_t i = 0u; i < 8u; i++) {
+        rewards[i] = (mesh_test_unit(&rng) * 2.0 - 1.0);
+        for (uint32_t j = 0u; j < 4096u; j++) {
+            grads[i * 4096u + j] = mesh_test_unit(&rng) * 2.0 - 1.0;
+        }
+    }
+    rewards[0] = NAN;
+    rewards[7] = INFINITY;
+    WuBuMeshPromptView pv = {prompt, 4096u, 1u};
+    uint32_t used_seq = 0u, used_par = 0u;
+    WUBU_MESH_SELFTEST_CHECK(
+        mesh_rollout_accumulate(&pv, grads, rewards, 8u, 4096u, &cfg, &ws,
+                                &limits, out, 1u, &used_seq) == 0);
+    WUBU_MESH_SELFTEST_CHECK(used_seq == 1u);
+    double seq_snapshot[4096];
+    memcpy(seq_snapshot, out, sizeof(seq_snapshot));
+    WUBU_MESH_SELFTEST_CHECK(
+        mesh_rollout_accumulate(&pv, grads, rewards, 8u, 4096u, &cfg, &ws,
+                                &limits, out, 4u, &used_par) == 0);
+    WUBU_MESH_SELFTEST_CHECK(used_par == 4u);
+    for (uint32_t j = 0u; j < 4096u; j++) {
+        WUBU_MESH_SELFTEST_CHECK(out[j] == seq_snapshot[j]);
+    }
+
+    double all_same[8];
+    for (uint32_t i = 0u; i < 8u; i++) all_same[i] = 3.0;
+    WUBU_MESH_SELFTEST_CHECK(
+        mesh_rollout_accumulate(&pv, grads, all_same, 8u, 4096u, &cfg, &ws,
+                                &limits, out, 1u, &used_seq) == 0);
+    for (uint32_t j = 0u; j < 4096u; j++) {
+        WUBU_MESH_SELFTEST_CHECK(out[j] == 0.0);
+    }
+
+    WuBuMeshPromptView bad = {prompt, 4096u, 0u};
+    WUBU_MESH_SELFTEST_CHECK(
+        mesh_rollout_accumulate(&bad, grads, rewards, 8u, 4096u, &cfg, &ws,
+                                &limits, out, 1u, &used_seq) == -1);
+    WUBU_MESH_SELFTEST_CHECK(
+        mesh_rollout_accumulate(&pv, grads, rewards, 9u, 4096u, &cfg, &ws,
+                                &limits, out, 1u, &used_seq) == -1);
+    prompt[0] = NAN;
+    WUBU_MESH_SELFTEST_CHECK(
+        mesh_rollout_accumulate(&pv, grads, rewards, 8u, 4096u, &cfg, &ws,
+                                &limits, out, 1u, &used_seq) == -1);
+    prompt[0] = 0.0;
+    grads[0] = INFINITY;
+    WUBU_MESH_SELFTEST_CHECK(
+        mesh_rollout_accumulate(&pv, grads, rewards, 8u, 4096u, &cfg, &ws,
+                                &limits, out, 1u, &used_seq) == -1);
+    grads[0] = 0.0;
+
+    double t0 = mesh_test_now_ms();
+    for (uint32_t r = 0u; r < 200u; r++) {
+        (void)mesh_rollout_accumulate(&pv, grads, rewards, 8u, 4096u, &cfg,
+                                      &ws, &limits, out, 1u, NULL);
+    }
+    double t_seq = mesh_test_now_ms() - t0;
+    double t1 = mesh_test_now_ms();
+    for (uint32_t r = 0u; r < 200u; r++) {
+        (void)mesh_rollout_accumulate(&pv, grads, rewards, 8u, 4096u, &cfg,
+                                      &ws, &limits, out, 4u, NULL);
+    }
+    double t_par = mesh_test_now_ms() - t1;
+    WUBU_MESH_SELFTEST_CHECK(mesh_finite(t_seq) && t_seq >= 0.0);
+    WUBU_MESH_SELFTEST_CHECK(mesh_finite(t_par) && t_par >= 0.0);
+    printf("BENCH rollout-accum: n=8 dim=4096 iters=200 seq=%.3fms par4=%.3fms"
+           " speedup=%.2fx\n", t_seq, t_par, (t_par > 0.0) ? t_seq / t_par : 0.0);
+
+    mesh_rollout_workspace_destroy(&ws);
+    *fails_p += fails;
+}
+
 static void mesh_test_fuzz(int *fails_p)
 {
     int fails = 0;
@@ -2601,6 +3133,7 @@ int wubu_mesh_self_test(void)
     mesh_test_boundaries(&fails);
     mesh_test_oracles(&fails);
     mesh_test_speculative(&fails);
+    mesh_test_rollout_parallel(&fails);
     mesh_test_fuzz(&fails);
     return fails;
 }

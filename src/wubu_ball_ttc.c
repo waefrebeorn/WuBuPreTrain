@@ -79,6 +79,22 @@ static double ttc_reward_clamp(double value)
     return 0.0;
 }
 
+static uint32_t ttc_available_workers(void)
+{
+    long online = sysconf(_SC_NPROCESSORS_ONLN);
+    if (online <= 1) return 1u;
+    return online > 64 ? 64u : (uint32_t)online;
+}
+
+static uint32_t ttc_choose_workers(uint32_t items, uint32_t minimum_per_worker)
+{
+    if (items == 0u || minimum_per_worker == 0u) return 1u;
+    uint32_t available = ttc_available_workers();
+    if (available <= 1u) return 1u;
+    if ((uint64_t)items < (uint64_t)available * minimum_per_worker) return 1u;
+    return available < items ? available : items;
+}
+
 static double ttc_quantization_step(const WuBuBallTtcCfg *cfg)
 {
     double step = sqrt(cfg->eps);
@@ -791,26 +807,21 @@ static void *ttc_verifier_grad_thread(void *arg)
     return NULL;
 }
 
-static int ttc_verifier_grad_batch(const WuBuBallTtcCfg *cfg,
-                                   const double *candidates,
-                                   const double *target, uint32_t count,
-                                   double *grad_sum_out)
+static int ttc_verifier_grad_batch_workers(const WuBuBallTtcCfg *cfg,
+                                           const double *candidates,
+                                           const double *target, uint32_t count,
+                                           double *grad_sum_out,
+                                           uint32_t worker_count)
 {
     if (!cfg || !candidates || !target || !grad_sum_out || count == 0u ||
         wubu_ball_ttc_cfg_validate(cfg) != 0 ||
         !ttc_finite(target, cfg->dim)) return -1;
+    if (worker_count == 0u) worker_count = 1u;
+    if (worker_count > count) worker_count = count;
+    if (worker_count > 64u) worker_count = 64u;
     size_t dim = (size_t)cfg->dim;
     double *grads = (double *)calloc((size_t)count * dim, sizeof(double));
     if (!grads) return -1;
-    uint32_t worker_count = 1u;
-    long online = sysconf(_SC_NPROCESSORS_ONLN);
-    if (online > 1) {
-        uint32_t available = online > 64 ? 64u : (uint32_t)online;
-        if (available > 1u && count >= available * 2u) {
-            worker_count = available;
-            if (worker_count > count) worker_count = count;
-        }
-    }
     int status = 0;
     if (worker_count <= 1u) {
         for (uint32_t index = 0u; index < count && status == 0; index++) {
@@ -866,6 +877,109 @@ static int ttc_verifier_grad_batch(const WuBuBallTtcCfg *cfg,
     return status;
 }
 
+static int ttc_verifier_grad_batch(const WuBuBallTtcCfg *cfg,
+                                   const double *candidates,
+                                   const double *target, uint32_t count,
+                                   double *grad_sum_out)
+{
+    return ttc_verifier_grad_batch_workers(
+        cfg, candidates, target, count, grad_sum_out,
+        ttc_choose_workers(count, 2u));
+}
+
+typedef struct {
+    const WuBuBallTtcCfg *cfg;
+    const double *candidates;
+    const double *target;
+    double *rewards;
+    uint32_t begin;
+    uint32_t end;
+    int status;
+} TtcBestOfNWorker;
+
+static void ttc_best_of_n_slice(TtcBestOfNWorker *worker)
+{
+    size_t dim = (size_t)worker->cfg->dim;
+    int status = 0;
+    for (uint32_t index = worker->begin;
+         index < worker->end && status == 0; index++) {
+        const double *candidate = worker->candidates + (size_t)index * dim;
+        if (!ttc_candidate_valid(worker->cfg, candidate, worker->target)) {
+            status = -1;
+            break;
+        }
+        double reward = wubu_ball_ttc_verifier_score(
+            worker->cfg, candidate, worker->target);
+        if (!isfinite(reward)) {
+            status = -1;
+            break;
+        }
+        worker->rewards[index] = ttc_reward_clamp(reward);
+    }
+    worker->status = status;
+}
+
+static void *ttc_best_of_n_thread(void *arg)
+{
+    ttc_best_of_n_slice((TtcBestOfNWorker *)arg);
+    return NULL;
+}
+
+static int ttc_best_of_n_rewards(const WuBuBallTtcCfg *cfg,
+                                 const double *candidates, uint32_t count,
+                                 const double *target, double *rewards,
+                                 uint32_t worker_count)
+{
+    if (!cfg || !candidates || !target || !rewards || count == 0u) return -1;
+    if (worker_count == 0u) worker_count = 1u;
+    if (worker_count > count) worker_count = count;
+    if (worker_count > 64u) worker_count = 64u;
+    if (worker_count <= 1u) {
+        TtcBestOfNWorker worker;
+        memset(&worker, 0, sizeof(worker));
+        worker.cfg = cfg;
+        worker.candidates = candidates;
+        worker.target = target;
+        worker.rewards = rewards;
+        worker.begin = 0u;
+        worker.end = count;
+        ttc_best_of_n_slice(&worker);
+        return worker.status;
+    }
+    TtcBestOfNWorker workers[64];
+    pthread_t threads[64];
+    uint8_t created[64];
+    memset(workers, 0, sizeof(workers));
+    memset(created, 0, sizeof(created));
+    for (uint32_t worker_index = 0u; worker_index < worker_count; worker_index++) {
+        workers[worker_index].cfg = cfg;
+        workers[worker_index].candidates = candidates;
+        workers[worker_index].target = target;
+        workers[worker_index].rewards = rewards;
+        workers[worker_index].begin = (uint32_t)(
+            ((uint64_t)count * worker_index) / worker_count);
+        workers[worker_index].end = (uint32_t)(
+            ((uint64_t)count * (worker_index + 1u)) / worker_count);
+        if (pthread_create(&threads[worker_index], NULL,
+                           ttc_best_of_n_thread,
+                           &workers[worker_index]) == 0) {
+            created[worker_index] = 1u;
+        } else {
+            ttc_best_of_n_slice(&workers[worker_index]);
+        }
+    }
+    for (uint32_t worker_index = 0u; worker_index < worker_count; worker_index++) {
+        if (created[worker_index]) {
+            (void)pthread_join(threads[worker_index], NULL);
+        }
+    }
+    int status = 0;
+    for (uint32_t worker_index = 0u; worker_index < worker_count; worker_index++) {
+        if (workers[worker_index].status != 0) status = -1;
+    }
+    return status;
+}
+
 int wubu_ball_ttc_best_of_n(const WuBuBallTtcCfg *cfg,
                             const double *candidates, uint32_t count,
                             const double *target, uint32_t *best_index,
@@ -882,25 +996,19 @@ int wubu_ball_ttc_best_of_n(const WuBuBallTtcCfg *cfg,
         if (best_reward) *best_reward = ttc_reward_clamp(reward);
         return 0;
     }
-    double *workspace = (double *)calloc((size_t)count * 2u, sizeof(double));
-    if (!workspace) return -1;
+    enum { TTC_SMALL_GROUP = 64u };
+    double stack_workspace[TTC_SMALL_GROUP * 2u];
+    double *workspace = stack_workspace;
+    double *heap_workspace = NULL;
+    if (count > TTC_SMALL_GROUP) {
+        heap_workspace = (double *)calloc((size_t)count * 2u, sizeof(double));
+        if (!heap_workspace) return -1;
+        workspace = heap_workspace;
+    }
     double *rewards = workspace;
     double *advantages = workspace + (size_t)count;
-    int status = 0;
-    for (uint32_t index = 0u; index < count; index++) {
-        const double *candidate =
-            candidates + (size_t)index * cfg->dim;
-        if (!ttc_candidate_valid(cfg, candidate, target)) {
-            status = -1;
-            break;
-        }
-        double reward = wubu_ball_ttc_verifier_score(cfg, candidate, target);
-        if (!isfinite(reward)) {
-            status = -1;
-            break;
-        }
-        rewards[index] = ttc_reward_clamp(reward);
-    }
+    int status = ttc_best_of_n_rewards(cfg, candidates, count, target, rewards,
+                                       ttc_choose_workers(count, 2u));
     if (status == 0) {
         double scale = 1.0;
         double mean = 0.0;
@@ -927,7 +1035,7 @@ int wubu_ball_ttc_best_of_n(const WuBuBallTtcCfg *cfg,
             if (best_reward) *best_reward = rewards[chosen];
         }
     }
-    free(workspace);
+    free(heap_workspace);
     return status;
 }
 
@@ -1133,6 +1241,24 @@ static double ttc_agreement(const WuBuBallTtcCfg *cfg, const double *points,
     return agreement;
 }
 
+static int ttc_consensus_vote_weights(const WuBuBallTtcCfg *cfg,
+                                      const double *points,
+                                      const double *weights, uint32_t count,
+                                      const double *consensus,
+                                      double *vote_weights)
+{
+    size_t dim = (size_t)cfg->dim;
+    for (uint32_t index = 0u; index < count; index++) {
+        double distance = wubu_ball_ttc_geodesic_distance(
+            cfg, points + (size_t)index * dim, consensus);
+        if (!(distance >= 0.0) || !isfinite(distance)) distance = 0.0;
+        double diversity = 1.0 + cfg->consensus_geo_weight *
+                           distance / (1.0 + distance);
+        vote_weights[index] = weights[index] * diversity;
+    }
+    return 0;
+}
+
 int wubu_ball_ttc_consensus_choice(const WuBuBallTtcCfg *cfg,
                                    const double *points,
                                    const uint32_t *labels,
@@ -1144,9 +1270,16 @@ int wubu_ball_ttc_consensus_choice(const WuBuBallTtcCfg *cfg,
     if (!cfg || !points || !labels || count == 0u ||
         wubu_ball_ttc_cfg_validate(cfg) != 0) return -1;
     size_t dim = (size_t)cfg->dim;
-    double *workspace =
-        (double *)calloc(dim + (size_t)count * 2u, sizeof(double));
-    if (!workspace) return -1;
+    enum { TTC_CONSENSUS_SMALL = 256u };
+    double stack_workspace[TTC_CONSENSUS_SMALL];
+    double *workspace = stack_workspace;
+    double *heap_workspace = NULL;
+    if (dim + (size_t)count * 2u > TTC_CONSENSUS_SMALL) {
+        heap_workspace =
+            (double *)calloc(dim + (size_t)count * 2u, sizeof(double));
+        if (!heap_workspace) return -1;
+        workspace = heap_workspace;
+    }
     double *consensus = workspace;
     double *weights = workspace + dim;
     double *vote_weights = workspace + dim + count;
@@ -1169,14 +1302,8 @@ int wubu_ball_ttc_consensus_choice(const WuBuBallTtcCfg *cfg,
     uint32_t winner = 0u;
     double share = 0.0;
     if (status == 0) {
-        for (uint32_t index = 0u; index < count; index++) {
-            double distance = wubu_ball_ttc_geodesic_distance(
-                cfg, points + (size_t)index * dim, consensus);
-            if (!(distance >= 0.0) || !isfinite(distance)) distance = 0.0;
-            double diversity = 1.0 + cfg->consensus_geo_weight *
-                               distance / (1.0 + distance);
-            vote_weights[index] = weights[index] * diversity;
-        }
+        (void)ttc_consensus_vote_weights(
+            cfg, points, weights, count, consensus, vote_weights);
         status = wubu_ball_ttc_majority_vote(
             labels, vote_weights, count, max_label + 1u, &winner, &share);
     }
@@ -1187,7 +1314,7 @@ int wubu_ball_ttc_consensus_choice(const WuBuBallTtcCfg *cfg,
         if (label_out) *label_out = winner;
         if (agreement_out) *agreement_out = agreement;
     }
-    free(workspace);
+    free(heap_workspace);
     return status;
 }
 
@@ -1810,10 +1937,11 @@ static void *ttc_rollout_thread(void *arg)
     return NULL;
 }
 
-int wubu_ball_ttc_rollout_batch(const WuBuBallTtcCfg *cfg,
-                                const double *start_point, uint64_t seed,
-                                uint32_t rollouts, const double *target,
-                                double *points_out, double *rewards_out)
+static int ttc_rollout_batch_workers(const WuBuBallTtcCfg *cfg,
+                                     const double *start_point, uint64_t seed,
+                                     uint32_t rollouts, const double *target,
+                                     double *points_out, double *rewards_out,
+                                     uint32_t worker_count)
 {
     if (!cfg || !rollouts || !target || !points_out || !rewards_out ||
         !isfinite(cfg->rollout_scale)) return -1;
@@ -1826,15 +1954,9 @@ int wubu_ball_ttc_rollout_batch(const WuBuBallTtcCfg *cfg,
         prefix_depth = 1u;
         group_size = cfg->branching_factor;
     }
-    uint32_t worker_count = 1u;
-    long online = sysconf(_SC_NPROCESSORS_ONLN);
-    if (online > 1) {
-        uint32_t available = online > 64 ? 64u : (uint32_t)online;
-        if (available > 1u && rollouts >= available * 2u) {
-            worker_count = available;
-            if (worker_count > rollouts) worker_count = rollouts;
-        }
-    }
+    if (worker_count == 0u) worker_count = 1u;
+    if (worker_count > rollouts) worker_count = rollouts;
+    if (worker_count > 64u) worker_count = 64u;
     if (worker_count <= 1u) {
         TtcRolloutWorker worker;
         memset(&worker, 0, sizeof(worker));
@@ -1885,6 +2007,16 @@ int wubu_ball_ttc_rollout_batch(const WuBuBallTtcCfg *cfg,
         if (workers[worker_index].status != 0) status = -1;
     }
     return status;
+}
+
+int wubu_ball_ttc_rollout_batch(const WuBuBallTtcCfg *cfg,
+                                const double *start_point, uint64_t seed,
+                                uint32_t rollouts, const double *target,
+                                double *points_out, double *rewards_out)
+{
+    return ttc_rollout_batch_workers(
+        cfg, start_point, seed, rollouts, target, points_out, rewards_out,
+        ttc_choose_workers(rollouts, 2u));
 }
 
 int wubu_ball_ttc_refine(const WuBuBallTtcCfg *cfg,
@@ -2096,14 +2228,8 @@ int wubu_ball_ttc_self_consistency(const WuBuBallTtcCfg *cfg,
     uint32_t winner = 0u;
     double share = 0.0;
     if (status == 0) {
-        for (uint32_t index = 0u; index < count; index++) {
-            double distance = wubu_ball_ttc_geodesic_distance(
-                cfg, shells->points + (size_t)index * cfg->dim, consensus);
-            if (!(distance >= 0.0) || !isfinite(distance)) distance = 0.0;
-            double diversity = 1.0 + cfg->consensus_geo_weight *
-                               distance / (1.0 + distance);
-            vote_weights[index] = weights[index] * diversity;
-        }
+        (void)ttc_consensus_vote_weights(
+            cfg, shells->points, weights, count, consensus, vote_weights);
         status = wubu_ball_ttc_majority_vote(
             shells->labels, vote_weights, count, max_label + 1u,
             &winner, &share);
@@ -2869,7 +2995,7 @@ static int ttc_self_test_rollout_and_refine_oracles(void)
 
     double reference[4];
     double reference_next[4];
-    double reference_tangent[4];
+    double reference_tangent[4] = {0.0};
     uint64_t group_seed = 23u;
     memcpy(reference, start, sizeof(reference));
     wubu_ball_ttc_seed_child(&cfg, group_seed, 0u, 0u, reference_tangent);
@@ -3283,16 +3409,381 @@ static int ttc_self_test_boundary_length_sweep(void)
     return 0;
 }
 
+static int ttc_reference_majority(const uint32_t *labels,
+                                  const double *weights, uint32_t count,
+                                  uint32_t num_labels, uint32_t *label_out,
+                                  double *share_out)
+{
+    if (!labels || !weights || !label_out || count == 0u || num_labels == 0u) {
+        return -1;
+    }
+    double total = 0.0;
+    for (uint32_t index = 0u; index < count; index++) {
+        if (labels[index] >= num_labels) return -1;
+        if (!isfinite(weights[index]) || weights[index] < 0.0) return -1;
+        total += weights[index];
+    }
+    if (!(total > 0.0)) return -1;
+    double *sums = (double *)calloc(num_labels, sizeof(double));
+    if (!sums) return -1;
+    for (uint32_t index = 0u; index < count; index++) {
+        sums[labels[index]] += weights[index];
+    }
+    uint32_t winner = 0u;
+    double best = sums[0];
+    for (uint32_t label = 1u; label < num_labels; label++) {
+        if (sums[label] > best) {
+            best = sums[label];
+            winner = label;
+        }
+    }
+    *label_out = winner;
+    if (share_out) *share_out = best / total;
+    free(sums);
+    return 0;
+}
+
+static int ttc_self_test_consensus_reference(void)
+{
+    WuBuBallTtcCfg cfg;
+    wubu_ball_ttc_default_cfg(&cfg, 3u);
+    cfg.consensus_max_iters = 128u;
+    cfg.consensus_tolerance = 1e-12;
+    cfg.consensus_geo_weight = 0.0;
+
+    const double weight_choices[4] = {1.0, 2.0, 4.0, 8.0};
+    uint64_t rng = 0x51ED270B7A1C3D4FULL;
+    uint32_t labels[8];
+    double weights[8];
+    for (uint32_t trial = 0u; trial < 64u; trial++) {
+        rng = ttc_mix(rng + (uint64_t)trial * 3u);
+        uint32_t count = 1u + (trial % 8u);
+        uint32_t num_labels = 2u + (trial % 5u);
+        for (uint32_t index = 0u; index < count; index++) {
+            rng = ttc_mix(rng + (uint64_t)index * 17u + trial);
+            labels[index] = (uint32_t)(rng % (uint64_t)num_labels);
+            rng = ttc_mix(rng + (uint64_t)index * 29u + trial);
+            weights[index] = weight_choices[rng % 4u];
+        }
+        if (trial % 5u == 0u && count >= 2u) {
+            labels[1] = labels[0];
+            weights[1] = weights[0];
+        }
+        uint32_t actual = 999u;
+        uint32_t expected = 999u;
+        double actual_share = -1.0;
+        double expected_share = -1.0;
+        if (wubu_ball_ttc_majority_vote(
+                labels, weights, count, num_labels,
+                &actual, &actual_share) != 0 ||
+            ttc_reference_majority(
+                labels, weights, count, num_labels,
+                &expected, &expected_share) != 0 ||
+            actual != expected ||
+            fabs(actual_share - expected_share) > 1e-12) {
+            return -1;
+        }
+        uint32_t repeat = 999u;
+        if (wubu_ball_ttc_majority_vote(
+                labels, weights, count, num_labels, &repeat, NULL) != 0 ||
+            repeat != actual) {
+            return -1;
+        }
+    }
+
+    uint32_t tie_labels[4] = {2u, 1u, 3u, 0u};
+    double tie_weights[4] = {2.0, 2.0, 2.0, 2.0};
+    uint32_t tied = 999u;
+    if (wubu_ball_ttc_majority_vote(
+            tie_labels, tie_weights, 4u, 4u, &tied, NULL) != 0 ||
+        tied != 0u) {
+        return -1;
+    }
+
+    double points[4u * 3u] = {
+        0.02, -0.01, 0.0,
+        0.05, 0.02, 0.01,
+        -0.03, 0.04, -0.02,
+        0.01, 0.01, 0.03
+    };
+    uint32_t pooled_labels[4] = {0u, 0u, 1u, 1u};
+    double equal_confidences[4] = {0.5, 0.5, 0.5, 0.5};
+    double consensus[3];
+    double reference[3];
+    uint32_t chosen = 999u;
+    double agreement = -1.0;
+    if (wubu_ball_ttc_consensus_choice(
+            &cfg, points, pooled_labels, equal_confidences, 4u,
+            consensus, &chosen, &agreement) != 0 ||
+        ttc_reference_frechet_mean(
+            &cfg, points, NULL, 4u, reference) != 0) {
+        return -1;
+    }
+    for (uint32_t axis = 0u; axis < 3u; axis++) {
+        if (fabs(consensus[axis] - reference[axis]) > 1e-4) return -1;
+    }
+    uint32_t expected_pooled = 999u;
+    if (ttc_reference_majority(
+            pooled_labels, equal_confidences, 4u, 2u,
+            &expected_pooled, NULL) != 0 ||
+        chosen != expected_pooled) {
+        return -1;
+    }
+
+    double low_points[5u * 3u] = {0.0};
+    uint32_t weighted_labels[5] = {0u, 0u, 0u, 1u, 1u};
+    double low_confidences[5] = {0.05, 0.05, 0.05, 0.99, 0.99};
+    double equal_confidence[5] = {0.5, 0.5, 0.5, 0.5, 0.5};
+    uint32_t dominated = 999u;
+    uint32_t weighted = 999u;
+    if (wubu_ball_ttc_consensus_choice(
+            &cfg, low_points, weighted_labels, equal_confidence, 5u,
+            consensus, &dominated, &agreement) != 0 ||
+        wubu_ball_ttc_consensus_choice(
+            &cfg, low_points, weighted_labels, low_confidences, 5u,
+            consensus, &weighted, &agreement) != 0) {
+        return -1;
+    }
+    if (dominated != 0u || weighted != 1u) return -1;
+
+    WuBuBallTtcCfg diversity_cfg = cfg;
+    diversity_cfg.consensus_geo_weight = 0.8;
+    double spread_points[4u * 3u] = {
+        -0.10, 0.0, 0.0,
+        -0.10, 0.0, 0.0,
+        -0.10, 0.0, 0.0,
+        0.20, 0.0, 0.0
+    };
+    double diversity_consensus[3];
+    if (wubu_ball_ttc_geodesic_consensus(
+            &cfg, spread_points, NULL, 4u, consensus) != 0 ||
+        wubu_ball_ttc_geodesic_consensus(
+            &diversity_cfg, spread_points, NULL, 4u,
+            diversity_consensus) != 0) {
+        return -1;
+    }
+    double shift = fabs(diversity_consensus[0] - consensus[0]) +
+                   fabs(diversity_consensus[1] - consensus[1]) +
+                   fabs(diversity_consensus[2] - consensus[2]);
+    if (!(shift > 1e-9)) return -1;
+    return 0;
+}
+
+static int ttc_self_test_mcts_transposition_budget(void)
+{
+    WuBuBallTtcCfg cfg;
+    wubu_ball_ttc_default_cfg(&cfg, 3u);
+    cfg.max_nodes = 64u;
+    cfg.max_depth = 3u;
+    cfg.max_children = 8u;
+    cfg.branching_factor = 4u;
+
+    WuBuBallTtcTree tree;
+    if (wubu_ball_ttc_tree_init(&cfg, &tree, NULL) != 0) return -1;
+    double tangents[8u * 3u] = {
+        0.06, 0.00, 0.00,
+        0.06, 0.00, 0.00,
+        0.06, 0.00, 0.00,
+        -0.05, 0.02, 0.00,
+        -0.05, 0.02, 0.00,
+        0.00, 0.06, 0.00,
+        0.00, 0.06, 0.00,
+        0.00, 0.00, 0.06
+    };
+    uint32_t raw_count = 8u;
+    if (wubu_ball_ttc_expand(
+            &cfg, &tree, 0, tangents, NULL, raw_count) != 0 ||
+        tree.nodes[0].child_count != 4u ||
+        tree.count != 5u) {
+        wubu_ball_ttc_tree_free(&tree);
+        return -1;
+    }
+    uint32_t unique_count = tree.nodes[0].child_count;
+    if ((uint64_t)unique_count * 4u > (uint64_t)raw_count * 3u) {
+        wubu_ball_ttc_tree_free(&tree);
+        return -1;
+    }
+    for (uint32_t left = 0u; left < tree.count; left++) {
+        const double *left_point = wubu_ball_ttc_node_point(&tree, left);
+        for (uint32_t right = left + 1u; right < tree.count; right++) {
+            if (ttc_point_quantized_equal(
+                    &cfg, left_point,
+                    wubu_ball_ttc_node_point(&tree, right))) {
+                wubu_ball_ttc_tree_free(&tree);
+                return -1;
+            }
+        }
+    }
+    uint32_t nodes_after_first = tree.count;
+    if (wubu_ball_ttc_expand(
+            &cfg, &tree, 0, tangents, NULL, 4u) != 0 ||
+        tree.count != nodes_after_first) {
+        wubu_ball_ttc_tree_free(&tree);
+        return -1;
+    }
+    wubu_ball_ttc_tree_free(&tree);
+    return 0;
+}
+
+static int ttc_self_test_worker_invariance(void)
+{
+    WuBuBallTtcCfg cfg;
+    wubu_ball_ttc_default_cfg(&cfg, 4u);
+    cfg.rollout_depth = 3u;
+    cfg.branching_factor = 2u;
+    cfg.max_children = 4u;
+    double start[4] = {0.02, -0.01, 0.03, 0.0};
+    double target[4] = {0.14, -0.09, 0.06, 0.02};
+    uint32_t rollouts = 16u;
+    double points_reference[16u * 4u];
+    double rewards_reference[16];
+    if (ttc_rollout_batch_workers(
+            &cfg, start, 77u, rollouts, target,
+            points_reference, rewards_reference, 1u) != 0) {
+        return -1;
+    }
+    const uint32_t worker_counts[3] = {2u, 4u, 8u};
+    for (uint32_t index = 0u; index < 3u; index++) {
+        double points[16u * 4u];
+        double rewards[16];
+        if (ttc_rollout_batch_workers(
+                &cfg, start, 77u, rollouts, target,
+                points, rewards, worker_counts[index]) != 0 ||
+            memcmp(points, points_reference, sizeof(points)) != 0 ||
+            memcmp(rewards, rewards_reference, sizeof(rewards)) != 0) {
+            return -1;
+        }
+    }
+
+    double candidates[64u * 4u];
+    for (uint32_t index = 0u; index < 64u; index++) {
+        for (uint32_t axis = 0u; axis < 4u; axis++) {
+            uint64_t bits = ttc_mix(
+                0xAB12u + (uint64_t)index * 11u + axis);
+            candidates[(size_t)index * 4u + axis] =
+                0.10 * ttc_unit_signed(bits);
+        }
+    }
+    double grad_reference[4];
+    if (ttc_verifier_grad_batch_workers(
+            &cfg, candidates, target, 64u, grad_reference, 1u) != 0) {
+        return -1;
+    }
+    const uint32_t grad_workers[3] = {2u, 4u, 8u};
+    for (uint32_t index = 0u; index < 3u; index++) {
+        double grad[4];
+        if (ttc_verifier_grad_batch_workers(
+                &cfg, candidates, target, 64u, grad,
+                grad_workers[index]) != 0) {
+            return -1;
+        }
+        for (uint32_t axis = 0u; axis < 4u; axis++) {
+            if (fabs(grad[axis] - grad_reference[axis]) > 1e-15) return -1;
+        }
+    }
+
+    uint32_t best_serial = 999u;
+    uint32_t best_parallel = 999u;
+    double reward_serial = -1.0;
+    double reward_parallel = -1.0;
+    if (wubu_ball_ttc_best_of_n(
+            &cfg, candidates, 64u, target,
+            &best_serial, &reward_serial) != 0 ||
+        wubu_ball_ttc_best_of_n(
+            &cfg, candidates, 64u, target,
+            &best_parallel, &reward_parallel) != 0 ||
+        best_serial != best_parallel ||
+        reward_serial != reward_parallel) {
+        return -1;
+    }
+    return 0;
+}
+
+static int ttc_self_test_malformed_inputs(void)
+{
+    WuBuBallTtcCfg cfg;
+    wubu_ball_ttc_default_cfg(&cfg, 3u);
+    uint32_t labels[2] = {0u, 1u};
+    double weights[2] = {1.0, 1.0};
+    uint32_t label = 0u;
+    double share = 0.0;
+    if (wubu_ball_ttc_majority_vote(NULL, NULL, 1u, 2u, &label, &share) == 0 ||
+        wubu_ball_ttc_majority_vote(labels, NULL, 1u, 0u, &label, &share) == 0 ||
+        wubu_ball_ttc_majority_vote(labels, weights, 0u, 2u, &label, &share) == 0 ||
+        wubu_ball_ttc_majority_vote(labels, weights, 2u, 2u, NULL, &share) == 0) {
+        return -1;
+    }
+    double points[2u * 3u] = {0.01, 0.0, 0.0, 0.02, 0.0, 0.0};
+    double consensus[3];
+    if (wubu_ball_ttc_geodesic_consensus(
+            &cfg, NULL, NULL, 2u, consensus) == 0 ||
+        wubu_ball_ttc_geodesic_consensus(
+            &cfg, points, NULL, 0u, consensus) == 0 ||
+        wubu_ball_ttc_geodesic_consensus(
+            &cfg, points, NULL, 2u, NULL) == 0) {
+        return -1;
+    }
+    uint32_t bad_labels[2] = {0u, UINT32_MAX};
+    double confidences[2] = {0.5, 0.5};
+    if (wubu_ball_ttc_consensus_choice(
+            &cfg, points, bad_labels, confidences, 2u,
+            consensus, &label, &share) == 0) {
+        return -1;
+    }
+    double nan_points[2u * 3u] = {0.01, NAN, 0.0, 0.02, 0.0, 0.0};
+    if (wubu_ball_ttc_consensus_choice(
+            &cfg, nan_points, labels, confidences, 2u,
+            consensus, &label, &share) == 0) {
+        return -1;
+    }
+    WuBuBallTtcTree tree;
+    if (wubu_ball_ttc_tree_init(&cfg, &tree, NULL) != 0) return -1;
+    double tangents[3u * 3u] = {0.05, 0.0, 0.0, 0.06, 0.0, 0.0, 0.07, 0.0, 0.0};
+    if (wubu_ball_ttc_expand(&cfg, &tree, 0, NULL, NULL, 3u) == 0 ||
+        wubu_ball_ttc_expand(&cfg, &tree, 0, tangents, NULL, 0u) == 0 ||
+        wubu_ball_ttc_expand(&cfg, &tree, -1, tangents, NULL, 3u) == 0) {
+        wubu_ball_ttc_tree_free(&tree);
+        return -1;
+    }
+    if (wubu_ball_ttc_expand(&cfg, &tree, 0, tangents, NULL, 3u) != 0) {
+        wubu_ball_ttc_tree_free(&tree);
+        return -1;
+    }
+    if (wubu_ball_ttc_ucb1_score(&cfg, &tree, 0, 999) >= 0.0 ||
+        wubu_ball_ttc_ucb1_score(&cfg, NULL, 0, 1) >= 0.0) {
+        wubu_ball_ttc_tree_free(&tree);
+        return -1;
+    }
+    double target[3] = {0.02, 0.0, 0.0};
+    WuBuBallTtcSearchReport report;
+    if (wubu_ball_ttc_search(&cfg, &tree, 0u, target, &report) == 0 ||
+        wubu_ball_ttc_search(&cfg, &tree, 4u, NULL, &report) == 0) {
+        wubu_ball_ttc_tree_free(&tree);
+        return -1;
+    }
+    double nan_target[3] = {NAN, 0.0, 0.0};
+    if (wubu_ball_ttc_search(&cfg, &tree, 4u, nan_target, &report) == 0) {
+        wubu_ball_ttc_tree_free(&tree);
+        return -1;
+    }
+    wubu_ball_ttc_tree_free(&tree);
+    return 0;
+}
+
 int wubu_ball_ttc_self_test(void)
 {
     if (ttc_self_test_verifier_oracles() != 0) return -1;
     if (ttc_self_test_best_of_n_ties() != 0) return -1;
     if (ttc_self_test_boundary_shapes() != 0) return -1;
     if (ttc_self_test_consensus_oracles() != 0) return -1;
+    if (ttc_self_test_consensus_reference() != 0) return -1;
     if (ttc_self_test_mcts_oracles() != 0) return -1;
+    if (ttc_self_test_mcts_transposition_budget() != 0) return -1;
     if (ttc_self_test_rollout_and_refine_oracles() != 0) return -1;
+    if (ttc_self_test_worker_invariance() != 0) return -1;
     if (ttc_self_test_best_of_n_oracles() != 0) return -1;
     if (ttc_self_test_fuzz_corpus() != 0) return -1;
+    if (ttc_self_test_malformed_inputs() != 0) return -1;
     if (ttc_self_test_reward_distribution_fuzz() != 0) return -1;
     if (ttc_self_test_boundary_length_sweep() != 0) return -1;
     return 0;

@@ -177,6 +177,72 @@ static void riem_axpy_avx512(double *out, const double *x, double a, size_t d)
     }
     for (; i < d; i++) out[i] += a * x[i];
 }
+
+__attribute__((target("avx2,fma")))
+static void riem_lincomb_avx2(double *out, const double *u, double a,
+                              const double *v, double b, size_t d)
+{
+    __m256d va = _mm256_set1_pd(a);
+    __m256d vb = _mm256_set1_pd(b);
+    size_t i = 0;
+    for (; i + 3u < d; i += 4u) {
+        __m256d uv = _mm256_loadu_pd(u + i);
+        __m256d vv = _mm256_loadu_pd(v + i);
+        __m256d r = _mm256_fmadd_pd(va, uv, _mm256_mul_pd(vb, vv));
+        _mm256_storeu_pd(out + i, r);
+    }
+    for (; i < d; i++) out[i] = a * u[i] + b * v[i];
+}
+
+__attribute__((target("avx512f,fma")))
+static void riem_lincomb_avx512(double *out, const double *u, double a,
+                                const double *v, double b, size_t d)
+{
+    __m512d va = _mm512_set1_pd(a);
+    __m512d vb = _mm512_set1_pd(b);
+    size_t i = 0;
+    for (; i + 7u < d; i += 8u) {
+        __m512d uv = _mm512_loadu_pd(u + i);
+        __m512d vv = _mm512_loadu_pd(v + i);
+        __m512d r = _mm512_fmadd_pd(va, uv, _mm512_mul_pd(vb, vv));
+        _mm512_storeu_pd(out + i, r);
+    }
+    for (; i < d; i++) out[i] = a * u[i] + b * v[i];
+}
+
+__attribute__((target("avx2,fma")))
+static void riem_axpy3_avx2(double *out, const double *w, const double *u,
+                            double a, const double *v, double b, size_t d)
+{
+    __m256d va = _mm256_set1_pd(a);
+    __m256d vb = _mm256_set1_pd(b);
+    size_t i = 0;
+    for (; i + 3u < d; i += 4u) {
+        __m256d wv = _mm256_loadu_pd(w + i);
+        __m256d uv = _mm256_loadu_pd(u + i);
+        __m256d vv = _mm256_loadu_pd(v + i);
+        __m256d r = _mm256_fmadd_pd(va, uv, _mm256_fmadd_pd(vb, vv, wv));
+        _mm256_storeu_pd(out + i, r);
+    }
+    for (; i < d; i++) out[i] = w[i] + a * u[i] + b * v[i];
+}
+
+__attribute__((target("avx512f,fma")))
+static void riem_axpy3_avx512(double *out, const double *w, const double *u,
+                              double a, const double *v, double b, size_t d)
+{
+    __m512d va = _mm512_set1_pd(a);
+    __m512d vb = _mm512_set1_pd(b);
+    size_t i = 0;
+    for (; i + 7u < d; i += 8u) {
+        __m512d wv = _mm512_loadu_pd(w + i);
+        __m512d uv = _mm512_loadu_pd(u + i);
+        __m512d vv = _mm512_loadu_pd(v + i);
+        __m512d r = _mm512_fmadd_pd(va, uv, _mm512_fmadd_pd(vb, vv, wv));
+        _mm512_storeu_pd(out + i, r);
+    }
+    for (; i < d; i++) out[i] = w[i] + a * u[i] + b * v[i];
+}
 #endif /* RIEM_X86_DISPATCH */
 
 static double riem_norm2(const double *x, size_t d)
@@ -258,6 +324,42 @@ static void riem_axpy_vec(double *out, const double *x, double a, size_t d)
     riem_axpy_scalar(out, x, a, d);
 }
 
+static void riem_lincomb_vec(double *out, const double *u, double a,
+                             const double *v, double b, size_t d)
+{
+    int lvl = riem_isa_level();
+#if RIEM_X86_DISPATCH
+    if (lvl >= RIEM_ISA_AVX512 && d >= 8u) {
+        riem_lincomb_avx512(out, u, a, v, b, d);
+        return;
+    }
+    if (lvl >= RIEM_ISA_AVX2 && d >= 4u) {
+        riem_lincomb_avx2(out, u, a, v, b, d);
+        return;
+    }
+#endif
+    (void)lvl;
+    for (size_t i = 0; i < d; i++) out[i] = a * u[i] + b * v[i];
+}
+
+static void riem_axpy3_vec(double *out, const double *w, const double *u,
+                           double a, const double *v, double b, size_t d)
+{
+    int lvl = riem_isa_level();
+#if RIEM_X86_DISPATCH
+    if (lvl >= RIEM_ISA_AVX512 && d >= 8u) {
+        riem_axpy3_avx512(out, w, u, a, v, b, d);
+        return;
+    }
+    if (lvl >= RIEM_ISA_AVX2 && d >= 4u) {
+        riem_axpy3_avx2(out, w, u, a, v, b, d);
+        return;
+    }
+#endif
+    (void)lvl;
+    for (size_t i = 0; i < d; i++) out[i] = w[i] + a * u[i] + b * v[i];
+}
+
 /* ======================================================================== */
 /* Bounded 64-byte-aligned per-thread scratch arena                          */
 /* ======================================================================== */
@@ -267,7 +369,11 @@ typedef struct {
     size_t used;
 } RiemArena;
 
+#define RIEM_ARENA_MAX_DEPTH 16
+
 static _Thread_local RiemArena g_riem_arena = { NULL, 0u, 0u };
+static _Thread_local size_t g_riem_arena_marks[RIEM_ARENA_MAX_DEPTH];
+static _Thread_local int g_riem_arena_depth = 0;
 static _Thread_local int g_riem_arena_registered = 0;
 
 static void riem_arena_release(void)
@@ -276,32 +382,93 @@ static void riem_arena_release(void)
     g_riem_arena.base = NULL;
     g_riem_arena.cap = 0u;
     g_riem_arena.used = 0u;
+    g_riem_arena_depth = 0;
 }
 
 static int riem_arena_begin(size_t bytes)
 {
-    if (bytes < 4096u) bytes = 4096u;
-    if (bytes > g_riem_arena.cap) {
-        void *p = NULL;
-        if (posix_memalign(&p, 64u, bytes) != 0 || !p) return -1;
-        free(g_riem_arena.base);
-        g_riem_arena.base = (unsigned char *)p;
-        g_riem_arena.cap = bytes;
+    if (g_riem_arena_depth < 0 || g_riem_arena_depth >= RIEM_ARENA_MAX_DEPTH)
+        return -1;
+    if (g_riem_arena_depth == 0) {
+        if (bytes < 4096u) bytes = 4096u;
+        if (bytes > g_riem_arena.cap) {
+            void *p = NULL;
+            if (posix_memalign(&p, 64u, bytes) != 0 || !p) return -1;
+            free(g_riem_arena.base);
+            g_riem_arena.base = (unsigned char *)p;
+            g_riem_arena.cap = bytes;
+        }
+        if (!g_riem_arena_registered) {
+            atexit(riem_arena_release);
+            g_riem_arena_registered = 1;
+        }
+        g_riem_arena.used = 0u;
+    } else {
+        size_t off = (g_riem_arena.used + 63u) & ~(size_t)63u;
+        if (off < g_riem_arena.used || off > g_riem_arena.cap ||
+            bytes > g_riem_arena.cap - off)
+            return -1;
     }
-    if (!g_riem_arena_registered) {
-        atexit(riem_arena_release);
-        g_riem_arena_registered = 1;
-    }
-    g_riem_arena.used = 0u;
+    g_riem_arena_marks[g_riem_arena_depth] = g_riem_arena.used;
+    g_riem_arena_depth++;
     return 0;
 }
+
+static void riem_arena_end(void)
+{
+    if (g_riem_arena_depth <= 0) return;
+    g_riem_arena_depth--;
+    g_riem_arena.used = g_riem_arena_marks[g_riem_arena_depth];
+}
+
+static void riem_arena_scope_cleanup(int *entered)
+{
+    if (entered && *entered) riem_arena_end();
+}
+
+#define RIEM_ARENA_SCOPE(name) \
+    int name __attribute__((cleanup(riem_arena_scope_cleanup))) = 0
 
 static void *riem_arena_take(size_t bytes)
 {
     size_t off = (g_riem_arena.used + 63u) & ~(size_t)63u;
+    if (off < g_riem_arena.used) return NULL;
     if (off > g_riem_arena.cap || bytes > g_riem_arena.cap - off) return NULL;
     g_riem_arena.used = off + bytes;
     return g_riem_arena.base + off;
+}
+
+#define RIEM_HEAP_POOL_MAX 8u
+typedef struct {
+    double *slots[RIEM_HEAP_POOL_MAX];
+    size_t count;
+} RiemHeapPool;
+
+static void riem_heap_pool_cleanup(RiemHeapPool *pool)
+{
+    if (!pool) return;
+    for (size_t i = 0; i < pool->count; i++) free(pool->slots[i]);
+    pool->count = 0u;
+}
+
+static double *riem_heap_pool_add(RiemHeapPool *pool, size_t bytes)
+{
+    if (!pool || pool->count >= RIEM_HEAP_POOL_MAX) return NULL;
+    double *p = (double *)malloc(bytes);
+    if (!p) return NULL;
+    pool->slots[pool->count++] = p;
+    return p;
+}
+
+#define RIEM_HEAP_POOL(name) \
+    RiemHeapPool name __attribute__((cleanup(riem_heap_pool_cleanup))) = { { NULL }, 0u }
+
+static double *riem_scratch_take(int from_arena, RiemHeapPool *pool, size_t bytes)
+{
+    double *p = NULL;
+    if (from_arena) p = (double *)riem_arena_take(bytes);
+    if (!p) p = riem_heap_pool_add(pool, bytes);
+    return p;
 }
 
 /* ======================================================================== */
@@ -404,7 +571,10 @@ void wubu_riem_project(double c, double *x, size_t d, double margin)
     double nrm = riem_norm_finite(x, d);
     if (nrm > limit && nrm > 0.0) {
         double s = limit / nrm;
-        for (size_t i = 0; i < d; i++) x[i] *= s;
+        for (size_t b = 0; b < d; b += RIEM_BLOCK) {
+            size_t n = d - b < RIEM_BLOCK ? d - b : RIEM_BLOCK;
+            riem_scale_vec(x + b, x + b, s, n);
+        }
     }
 }
 
@@ -420,7 +590,7 @@ static void riem_mobius_add(double c, const double *u, const double *v, double *
     double invD = 1.0 / D;
     double aD = A * invD;
     double bD = B * invD;
-    for (size_t i = 0; i < d; i++) out[i] = aD * u[i] + bD * v[i];
+    riem_lincomb_vec(out, u, aD, v, bD, d);
 }
 
 static void riem_exp_zero(double c, const double *v, double *out, size_t d)
@@ -436,7 +606,10 @@ static void riem_exp_zero(double c, const double *v, double *out, size_t d)
         return;
     }
     double factor = riem_tanh_over_u(sc * nv);
-    for (size_t i = 0; i < d; i++) out[i] = factor * v[i];
+    for (size_t b = 0; b < d; b += RIEM_BLOCK) {
+        size_t n = d - b < RIEM_BLOCK ? d - b : RIEM_BLOCK;
+        riem_scale_vec(v + b, out + b, factor, n);
+    }
 }
 
 static void riem_log_zero(double c, const double *y, double *out, size_t d)
@@ -454,7 +627,10 @@ static void riem_log_zero(double c, const double *y, double *out, size_t d)
     double arg = sc * ny;
     if (arg >= 1.0 - 1e-12) arg = 1.0 - 1e-12;
     double factor = riem_atanh_over_u(arg);
-    for (size_t i = 0; i < d; i++) out[i] = factor * y[i];
+    for (size_t b = 0; b < d; b += RIEM_BLOCK) {
+        size_t n = d - b < RIEM_BLOCK ? d - b : RIEM_BLOCK;
+        riem_scale_vec(y + b, out + b, factor, n);
+    }
 }
 
 void wubu_riem_exp_map(double c, const double *x, const double *v, double *out, size_t d)
@@ -492,13 +668,29 @@ void wubu_riem_exp_map(double c, const double *x, const double *v, double *out, 
         coeff = isfinite(denom) && denom > 0.0 ? tanh(u) / denom : 0.0;
     }
     if (!isfinite(coeff)) coeff = 0.0;
-    double stack_second[RIEM_STACK_CAP];
-    double *second = (d <= RIEM_STACK_CAP) ? stack_second
-                                           : (double *)malloc(d * sizeof(double));
-    if (!second) return;
-    for (size_t i = 0; i < d; i++) second[i] = coeff * v[i];
+    _Alignas(64) double stack_second[RIEM_STACK_CAP];
+    RIEM_ARENA_SCOPE(arena_guard);
+    double *second = stack_second;
+    int second_heap = 0;
+    if (d > RIEM_STACK_CAP) {
+        size_t bytes = d * sizeof(double);
+        second = NULL;
+        if (riem_arena_begin(bytes) == 0) {
+            arena_guard = 1;
+            second = (double *)riem_arena_take(bytes);
+        }
+        if (!second) {
+            second = (double *)malloc(bytes);
+            second_heap = 1;
+        }
+        if (!second) return;
+    }
+    for (size_t b = 0; b < d; b += RIEM_BLOCK) {
+        size_t n = d - b < RIEM_BLOCK ? d - b : RIEM_BLOCK;
+        riem_scale_vec(v + b, second + b, coeff, n);
+    }
     riem_mobius_add(c, x, second, out, d);
-    if (second != stack_second) free(second);
+    if (second_heap) free(second);
     if (!riem_finite_vec(out, d)) memcpy(out, x, d * sizeof(double));
 }
 
@@ -515,15 +707,29 @@ void wubu_riem_log_map(double c, const double *x, const double *y, double *out, 
         return;
     }
     if (!riem_capacity_ok(d, sizeof(double))) return;
-    double stack_nx[RIEM_STACK_CAP], stack_u[RIEM_STACK_CAP];
-    double *neg_x = (d <= RIEM_STACK_CAP) ? stack_nx : (double *)malloc(d * sizeof(double));
-    double *u = (d <= RIEM_STACK_CAP) ? stack_u : (double *)malloc(d * sizeof(double));
-    if (!neg_x || !u) {
-        if (neg_x != stack_nx) free(neg_x);
-        if (u != stack_u) free(u);
-        memset(out, 0, d * sizeof(double));
-        return;
+    _Alignas(64) double stack_buf[2u * RIEM_STACK_CAP];
+    RIEM_ARENA_SCOPE(arena_guard);
+    double *buf = stack_buf;
+    int buf_heap = 0;
+    if (d > RIEM_STACK_CAP) {
+        if (!riem_capacity_ok(d, 2u * sizeof(double))) return;
+        size_t bytes = 2u * d * sizeof(double);
+        buf = NULL;
+        if (riem_arena_begin(bytes) == 0) {
+            arena_guard = 1;
+            buf = (double *)riem_arena_take(bytes);
+        }
+        if (!buf) {
+            buf = (double *)malloc(bytes);
+            buf_heap = 1;
+        }
+        if (!buf) {
+            memset(out, 0, d * sizeof(double));
+            return;
+        }
     }
+    double *neg_x = buf;
+    double *u = buf + d;
     for (size_t i = 0; i < d; i++) neg_x[i] = -x[i];
     riem_mobius_add(c, neg_x, y, u, d);
     double nu = riem_norm_finite(u, d);
@@ -538,8 +744,7 @@ void wubu_riem_log_map(double c, const double *x, const double *y, double *out, 
         if (!isfinite(coeff)) coeff = 0.0;
         for (size_t i = 0; i < d; i++) out[i] = riem_clamp_finite(coeff * u[i]);
     }
-    if (neg_x != stack_nx) free(neg_x);
-    if (u != stack_u) free(u);
+    if (buf_heap) free(buf);
 }
 
 static void riem_gyration(double c, const double *u, const double *v, const double *w,
@@ -556,7 +761,7 @@ static void riem_gyration(double c, const double *u, const double *v, const doub
     double D = 1.0 + 2.0 * c * uv + c2 * uu * vv;
     if (D < 1e-12) D = 1e-12;
     double invD = 2.0 / D;
-    for (size_t i = 0; i < d; i++) out[i] = w[i] + invD * (A * u[i] + B * v[i]);
+    riem_axpy3_vec(out, w, u, invD * A, v, invD * B, d);
 }
 
 void wubu_riem_parallel_transport(double c, const double *x, const double *y,
@@ -573,15 +778,29 @@ void wubu_riem_parallel_transport(double c, const double *x, const double *y,
         return;
     }
     if (!riem_capacity_ok(d, sizeof(double))) return;
-    double stack_nx[RIEM_STACK_CAP], stack_gyr[RIEM_STACK_CAP];
-    double *neg_x = (d <= RIEM_STACK_CAP) ? stack_nx : (double *)malloc(d * sizeof(double));
-    double *gyr = (d <= RIEM_STACK_CAP) ? stack_gyr : (double *)malloc(d * sizeof(double));
-    if (!neg_x || !gyr) {
-        if (neg_x != stack_nx) free(neg_x);
-        if (gyr != stack_gyr) free(gyr);
-        memset(out, 0, d * sizeof(double));
-        return;
+    _Alignas(64) double stack_buf[2u * RIEM_STACK_CAP];
+    RIEM_ARENA_SCOPE(arena_guard);
+    double *buf = stack_buf;
+    int buf_heap = 0;
+    if (d > RIEM_STACK_CAP) {
+        if (!riem_capacity_ok(d, 2u * sizeof(double))) return;
+        size_t bytes = 2u * d * sizeof(double);
+        buf = NULL;
+        if (riem_arena_begin(bytes) == 0) {
+            arena_guard = 1;
+            buf = (double *)riem_arena_take(bytes);
+        }
+        if (!buf) {
+            buf = (double *)malloc(bytes);
+            buf_heap = 1;
+        }
+        if (!buf) {
+            memset(out, 0, d * sizeof(double));
+            return;
+        }
     }
+    double *neg_x = buf;
+    double *gyr = buf + d;
     for (size_t i = 0; i < d; i++) neg_x[i] = -x[i];
     riem_gyration(c, y, neg_x, v, gyr, d);
     double lam_x = wubu_riem_conformal(c, x, d);
@@ -593,8 +812,7 @@ void wubu_riem_parallel_transport(double c, const double *x, const double *y,
         if (!isfinite(ratio)) ratio = 0.0;
         for (size_t i = 0; i < d; i++) out[i] = riem_clamp_finite(ratio * gyr[i]);
     }
-    if (neg_x != stack_nx) free(neg_x);
-    if (gyr != stack_gyr) free(gyr);
+    if (buf_heap) free(buf);
 }
 
 double wubu_riem_distance(double c, const double *x, const double *y, size_t d)
@@ -652,8 +870,25 @@ double wubu_riem_einstein_midpoint(double c, const double *const *points,
                                    double *out, size_t d)
 {
     if (!points || !out || n_points == 0u || d == 0u) return 0.0;
-    double *k_acc = (double *)calloc(d, sizeof(double));
-    if (!k_acc) return 0.0;
+    _Alignas(64) double stack_k[RIEM_STACK_CAP];
+    RIEM_ARENA_SCOPE(arena_guard);
+    double *k_acc = stack_k;
+    int k_heap = 0;
+    if (d > RIEM_STACK_CAP) {
+        if (!riem_capacity_ok(d, sizeof(double))) return 0.0;
+        size_t bytes = d * sizeof(double);
+        k_acc = NULL;
+        if (riem_arena_begin(bytes) == 0) {
+            arena_guard = 1;
+            k_acc = (double *)riem_arena_take(bytes);
+        }
+        if (!k_acc) {
+            k_acc = (double *)malloc(bytes);
+            k_heap = 1;
+        }
+        if (!k_acc) return 0.0;
+    }
+    memset(k_acc, 0, d * sizeof(double));
     double denom = 0.0;
     for (size_t p = 0; p < n_points; p++) {
         const double *x = points[p];
@@ -669,14 +904,15 @@ double wubu_riem_einstein_midpoint(double c, const double *const *points,
         for (size_t i = 0; i < d; i++) k_acc[i] += wg * (pk_scale * x[i]);
     }
     if (fabs(denom) < 1e-15) denom = 1e-15;
-    for (size_t i = 0; i < d; i++) k_acc[i] /= denom;
+    double inv_denom = 1.0 / denom;
+    for (size_t i = 0; i < d; i++) k_acc[i] *= inv_denom;
     double kk = riem_norm2(k_acc, d);
     double inside = 1.0 - c * kk;
     if (inside < 1e-15) inside = 1e-15;
     double kp_scale = 1.0 / (1.0 + sqrt(inside));
     for (size_t i = 0; i < d; i++) out[i] = kp_scale * k_acc[i];
     wubu_riem_project(c, out, d, 1e-12);
-    free(k_acc);
+    if (k_heap) free(k_acc);
     return 0.0;
 }
 
@@ -735,6 +971,8 @@ void wubu_riem_adam_destroy(WuBuRiemAdam *st)
     memset(st, 0, sizeof(*st));
 }
 
+/* Metric-aware geodesic decay with exact projection back into the ball.
+ * Uses 64-byte-aligned bounded arena scratch (no per-call heap allocation). */
 void wubu_riem_decoupled_weight_decay(double c, double *x, size_t d, double lr, double wd)
 {
     if (!x || d == 0u || !isfinite(c) || c <= 0.0) return;
@@ -747,18 +985,34 @@ void wubu_riem_decoupled_weight_decay(double c, double *x, size_t d, double lr, 
     double keep = 1.0 - lr * wd;
     if (!(keep > 0.0) || !isfinite(keep)) keep = 0.0;
     if (keep > 1.0) keep = 1.0;
-    double stack_v[RIEM_STACK_CAP];
-    double *v = (d <= RIEM_STACK_CAP) ? stack_v : (double *)malloc(d * sizeof(double));
-    if (!v) return;
+    _Alignas(64) double stack_v[RIEM_STACK_CAP];
+    RIEM_ARENA_SCOPE(arena_guard);
+    double *v = stack_v;
+    int v_heap = 0;
+    if (d > RIEM_STACK_CAP) {
+        size_t bytes = d * sizeof(double);
+        v = NULL;
+        if (riem_arena_begin(bytes) == 0) {
+            arena_guard = 1;
+            v = (double *)riem_arena_take(bytes);
+        }
+        if (!v) {
+            v = (double *)malloc(bytes);
+            v_heap = 1;
+        }
+        if (!v) return;
+    }
     riem_log_zero(c, x, v, d);
     for (size_t i = 0; i < d; i++) v[i] = riem_clamp_finite(v[i] * keep);
     riem_exp_zero(c, v, x, d);
     double margin = (c > 0.0) ? 1e-6 : 0.0;
     wubu_riem_project(c, x, d, margin);
     if (!riem_finite_vec(x, d)) memset(x, 0, d * sizeof(double));
-    if (v != stack_v) free(v);
+    if (v_heap) free(v);
 }
 
+/* Blocked AVX2/AVX-512 reduction with scalar oracle for the conformal
+ * Riemannian gradient; conformal scaling uses aligned bounded scratch. */
 double wubu_riem_riemannian_grad(double c, const double *x, const double *euc_grad,
                                  double *g_riem, size_t d)
 {
@@ -788,6 +1042,8 @@ double wubu_riem_riemannian_grad(double c, const double *x, const double *euc_gr
     return isfinite(tn) ? tn : DBL_MAX;
 }
 
+/* Single-pass metric-aware tangent clip: exact conformal scaling with blocked
+ * AVX2/AVX-512 norm reduction and scalar oracle fallback. */
 double wubu_riem_clip_tangent(double c, const double *x, double *g_riem,
                               size_t d, double max_norm)
 {
@@ -815,6 +1071,8 @@ double wubu_riem_clip_tangent(double c, const double *x, double *g_riem,
     return tn;
 }
 
+/* Curvature rebind: exact conformal parallel transport of first/second moments
+ * across nested balls, with range/type guards and no allocation. */
 int wubu_riem_adam_rebind_curvature(WuBuRiemAdam *st, double c_new)
 {
     if (!st || !isfinite(c_new) || !(c_new > 0.0)) return -1;
@@ -1020,9 +1278,12 @@ static void riem_adam_apply(const double *g, double *m, double *v_root,
                            beta1, beta2, eps, bc1, bc2, lr, use_amsgrad);
 }
 
+/* Hot path: fused AVX2/AVX-512 moment kernel with scalar oracle, blocked
+ * reductions and 64-byte-aligned bounded scratch (no per-step heap allocation). */
 int wubu_riem_adam_step(WuBuRiemAdam *st, double c, double *x,
                         const double *euc_grad, double lr)
 {
+    RIEM_ARENA_SCOPE(arena_guard);
     if (!st || !x || !euc_grad || !isfinite(lr) || !(lr > 0.0)) return -1;
     if (!isfinite(c) || !(c > 0.0)) return -1;
     size_t d = st->dim;
@@ -1045,10 +1306,10 @@ int wubu_riem_adam_step(WuBuRiemAdam *st, double c, double *x,
         if (rc != 0) return rc;
     }
 
-    double stack_old[RIEM_STACK_CAP], stack_gr[RIEM_STACK_CAP];
-    double stack_step[RIEM_STACK_CAP], stack_mnew[RIEM_STACK_CAP];
-    double stack_vnew[RIEM_STACK_CAP], stack_xnew[RIEM_STACK_CAP];
-    double stack_vpre[RIEM_STACK_CAP];
+    _Alignas(64) double stack_old[RIEM_STACK_CAP], stack_gr[RIEM_STACK_CAP];
+    _Alignas(64) double stack_step[RIEM_STACK_CAP], stack_mnew[RIEM_STACK_CAP];
+    _Alignas(64) double stack_vnew[RIEM_STACK_CAP], stack_xnew[RIEM_STACK_CAP];
+    _Alignas(64) double stack_vpre[RIEM_STACK_CAP];
     const int on_stack = (d <= RIEM_STACK_CAP);
     double *buf = NULL;
     int buf_heap = 0;
@@ -1062,12 +1323,14 @@ int wubu_riem_adam_step(WuBuRiemAdam *st, double c, double *x,
         x_new = stack_xnew;
         v_pre = stack_vpre;
     } else {
-        if (!riem_capacity_ok(d, 7u * sizeof(double))) return -1;
-        size_t bytes = 7u * d * sizeof(double);
-        if (riem_arena_begin(bytes) == 0)
-            buf = (double *)riem_arena_take(bytes);
+        if (!riem_capacity_ok(d, 9u * sizeof(double))) return -1;
+        size_t bytes = 9u * d * sizeof(double);
+        if (riem_arena_begin(bytes) == 0) {
+            arena_guard = 1;
+            buf = (double *)riem_arena_take(7u * d * sizeof(double));
+        }
         if (!buf) {
-            buf = (double *)malloc(bytes);
+            buf = (double *)malloc(7u * d * sizeof(double));
             buf_heap = 1;
         }
         if (!buf) return -2;
@@ -1231,8 +1494,24 @@ int wubu_riem_newton_schulz(double *G, size_t rows, size_t cols, const WuBuNsCfg
     size_t buf_doubles = 2u * mn + 3u * mm;
     if (!riem_capacity_ok(buf_doubles, sizeof(double))) return -1;
 
-    double *buf = (double *)malloc(buf_doubles * sizeof(double));
-    if (!buf) return -2;
+    RIEM_ARENA_SCOPE(arena_guard);
+    _Alignas(64) double stack_buf[1024u];
+    double *buf = NULL;
+    int buf_heap = 0;
+    if (buf_doubles <= 1024u) {
+        buf = stack_buf;
+    } else {
+        size_t bytes = buf_doubles * sizeof(double);
+        if (riem_arena_begin(bytes) == 0) {
+            arena_guard = 1;
+            buf = (double *)riem_arena_take(bytes);
+        }
+        if (!buf) {
+            buf = (double *)malloc(bytes);
+            buf_heap = 1;
+        }
+        if (!buf) return -2;
+    }
     double *X = buf;
     double *Xn = X + mn;
     double *A = Xn + mn;
@@ -1276,7 +1555,7 @@ int wubu_riem_newton_schulz(double *G, size_t rows, size_t cols, const WuBuNsCfg
     }
 
     if (!riem_finite_vec(X, mn)) {
-        free(buf);
+        if (buf_heap) free(buf);
         return -3;
     }
     if (transposed) {
@@ -1286,7 +1565,7 @@ int wubu_riem_newton_schulz(double *G, size_t rows, size_t cols, const WuBuNsCfg
     } else {
         memcpy(G, X, mn * sizeof(double));
     }
-    free(buf);
+    if (buf_heap) free(buf);
     return 0;
 }
 
@@ -1318,13 +1597,29 @@ double wubu_riem_spectral_norm(const double *G, size_t rows, size_t cols, int it
     size_t mn = rows * cols;
     if (!riem_finite_vec(G, mn)) return 0.0;
     if (iters <= 0) iters = 1;
-    double *u = (double *)malloc(rows * sizeof(double));
-    double *v = (double *)malloc(cols * sizeof(double));
-    if (!u || !v) {
-        free(u);
-        free(v);
-        return 0.0;
+    if (rows > SIZE_MAX - cols) return 0.0;
+    size_t total = rows + cols;
+    RIEM_ARENA_SCOPE(arena_guard);
+    _Alignas(64) double stack_buf[1024u];
+    double *buf = NULL;
+    int buf_heap = 0;
+    if (total <= 1024u) {
+        buf = stack_buf;
+    } else {
+        if (!riem_capacity_ok(total, sizeof(double))) return 0.0;
+        size_t bytes = total * sizeof(double);
+        if (riem_arena_begin(bytes) == 0) {
+            arena_guard = 1;
+            buf = (double *)riem_arena_take(bytes);
+        }
+        if (!buf) {
+            buf = (double *)malloc(bytes);
+            buf_heap = 1;
+        }
+        if (!buf) return 0.0;
     }
+    double *u = buf;
+    double *v = buf + rows;
     for (size_t j = 0; j < cols; j++) v[j] = 1.0 / (double)(j + 1u);
     double vn = riem_norm_finite(v, cols);
     if (vn > 0.0) for (size_t j = 0; j < cols; j++) v[j] /= vn;
@@ -1359,14 +1654,16 @@ double wubu_riem_spectral_norm(const double *G, size_t rows, size_t cols, int it
         for (size_t j = 0; j < cols; j++) v[j] /= vnorm;
         sigma = vnorm;
     }
-    free(u);
-    free(v);
+    if (buf_heap) free(buf);
     return isfinite(sigma) ? sigma : DBL_MAX;
 }
 
+/* Metric-aware Muon step: transport to the origin, orthogonalize, transport
+ * back; AVX2/AVX-512 blocked matrix kernels + 64-byte-aligned arena scratch. */
 int wubu_riem_muon_step(WuBuRiemMuon *st, double c, double *X,
                         const double *euc_grad, double lr)
 {
+    RIEM_ARENA_SCOPE(arena_guard);
     if (!st || !X || !euc_grad || !isfinite(lr) || !(lr > 0.0)) return -1;
     if (!isfinite(c) || !(c > 0.0)) return -1;
     if (st->rows == 0u || st->cols == 0u || st->rows > SIZE_MAX / st->cols) return -1;
@@ -1380,19 +1677,27 @@ int wubu_riem_muon_step(WuBuRiemMuon *st, double c, double *X,
     if (!riem_finite_vec(X, n) || !riem_finite_vec(euc_grad, n) ||
         !riem_finite_vec(st->mom, n)) return -3;
 
-    double stack_buf[7u * RIEM_STACK_CAP];
+    _Alignas(64) double stack_buf[7u * RIEM_STACK_CAP];
     const int on_stack = (n <= RIEM_STACK_CAP);
     double *buf = NULL;
     int buf_heap = 0;
     if (on_stack) {
         buf = stack_buf;
     } else {
-        if (!riem_capacity_ok(n, 7u * sizeof(double))) return -1;
-        size_t bytes = 7u * n * sizeof(double);
-        if (riem_arena_begin(bytes) == 0)
-            buf = (double *)riem_arena_take(bytes);
+        if (!riem_capacity_ok(n, 9u * sizeof(double))) return -1;
+        size_t min_dim = st->rows < st->cols ? st->rows : st->cols;
+        if (min_dim > SIZE_MAX / min_dim) return -1;
+        size_t mm = min_dim * min_dim;
+        if (9u * n > SIZE_MAX - 3u * mm) return -1;
+        size_t total_doubles = 9u * n + 3u * mm;
+        if (!riem_capacity_ok(total_doubles, sizeof(double))) return -1;
+        size_t bytes = total_doubles * sizeof(double);
+        if (riem_arena_begin(bytes) == 0) {
+            arena_guard = 1;
+            buf = (double *)riem_arena_take(7u * n * sizeof(double));
+        }
         if (!buf) {
-            buf = (double *)malloc(bytes);
+            buf = (double *)malloc(7u * n * sizeof(double));
             buf_heap = 1;
         }
         if (!buf) return -2;
@@ -1582,6 +1887,8 @@ void wubu_riem_soap_cfg_default(WuBuRiemSoapCfg *cfg)
     cfg->eig_max_sweeps = 12;
 }
 
+/* Warm-started Jacobi eigensolver: early-exit adaptive sweeps, canonical
+ * eigenpair ordering, AVX2/AVX-512 row rotations and bounded aligned scratch. */
 static int riem_jacobi_eigh_impl(const double *A, double *V, double *w, size_t n,
                                  int max_sweeps, int warm_start)
 {
@@ -1594,21 +1901,36 @@ static int riem_jacobi_eigh_impl(const double *A, double *V, double *w, size_t n
         w[0] = A[0];
         return 0;
     }
-    double *M = (double *)malloc(n * n * sizeof(double));
-    if (!M) return -2;
-    if (warm_start) {
-        if (!riem_finite_vec(V, n * n)) {
-            free(M);
-            return -3;
+    size_t nn = n * n;
+    size_t need = warm_start ? 2u * nn : nn;
+    RIEM_ARENA_SCOPE(arena_guard);
+    _Alignas(64) double stack_buf[1024u];
+    double *buf = NULL;
+    int buf_heap = 0;
+    if (need <= 1024u) {
+        buf = stack_buf;
+    } else {
+        if (!riem_capacity_ok(need, sizeof(double))) return -1;
+        size_t bytes = need * sizeof(double);
+        if (riem_arena_begin(bytes) == 0) {
+            arena_guard = 1;
+            buf = (double *)riem_arena_take(bytes);
         }
-        double *AV = (double *)malloc(n * n * sizeof(double));
-        if (!AV) {
-            free(M);
-            return -2;
+        if (!buf) {
+            buf = (double *)malloc(bytes);
+            buf_heap = 1;
+        }
+        if (!buf) return -2;
+    }
+    double *M = buf;
+    double *AV = warm_start ? buf + nn : NULL;
+    if (warm_start) {
+        if (!riem_finite_vec(V, nn)) {
+            if (buf_heap) free(buf);
+            return -3;
         }
         riem_mat_mul(A, V, n, n, n, AV);
         riem_mat_atb(V, AV, n, n, n, M);
-        free(AV);
         for (size_t i = 0; i < n; i++)
             for (size_t j = i + 1u; j < n; j++) {
                 double avg = 0.5 * (M[i * n + j] + M[j * n + i]);
@@ -1631,7 +1953,7 @@ static int riem_jacobi_eigh_impl(const double *A, double *V, double *w, size_t n
     }
     if (!(scale > 0.0)) {
         for (size_t i = 0; i < n; i++) w[i] = M[i * n + i];
-        free(M);
+        if (buf_heap) free(buf);
         return 0;
     }
     double tol = 1e-13 * scale;
@@ -1705,7 +2027,7 @@ static int riem_jacobi_eigh_impl(const double *A, double *V, double *w, size_t n
             for (size_t k = 0; k < n; k++) V[k * n + i] = -V[k * n + i];
         }
     }
-    free(M);
+    if (buf_heap) free(buf);
     return 0;
 }
 
@@ -1798,6 +2120,8 @@ static void soap_rotate_back(const double *QL, const double *QR, size_t rows, si
     riem_mat_abt(amb, QR, rows, cols, cols, out);
 }
 
+/* SOAP step: warm eigenbasis transport through the tangent frame, adaptive
+ * sweep convergence, aligned tiled scratch and AVX2/AVX-512 matrix kernels. */
 int wubu_riem_soap_step(WuBuRiemSoap *st, double c, double *X,
                         const double *euc_grad, double lr)
 {
@@ -1824,21 +2148,23 @@ int wubu_riem_soap_step(WuBuRiemSoap *st, double c, double *X,
         !riem_finite_vec(st->wL, rows) || !riem_finite_vec(st->wR, cols) ||
         !riem_finite_vec(st->m_rot, n) || !riem_finite_vec(st->v_root, n)) return -3;
 
-    double stack_buf[6u * RIEM_STACK_CAP];
+    RIEM_ARENA_SCOPE(arena_guard);
+    RIEM_HEAP_POOL(heap_pool);
+    size_t rr = rows * rows;
+    size_t cc = cols * cols;
+    if (rr > SIZE_MAX - cc) return -1;
+    size_t mats = rr + cc;
+    if (mats > (SIZE_MAX - 8u * n) / 4u) return -1;
+    size_t arena_doubles = 8u * n + 4u * mats;
+    if (!riem_capacity_ok(arena_doubles, sizeof(double))) return -1;
+    if (riem_arena_begin(arena_doubles * sizeof(double)) == 0) arena_guard = 1;
+
+    _Alignas(64) double stack_buf[6u * RIEM_STACK_CAP];
     const int on_stack = (n <= RIEM_STACK_CAP);
-    double *small = NULL;
-    int small_heap = 0;
-    if (on_stack) {
-        small = stack_buf;
-    } else {
+    double *small = stack_buf;
+    if (!on_stack) {
         if (!riem_capacity_ok(n, 6u * sizeof(double))) return -1;
-        size_t bytes = 6u * n * sizeof(double);
-        if (riem_arena_begin(bytes) == 0)
-            small = (double *)riem_arena_take(bytes);
-        if (!small) {
-            small = (double *)malloc(bytes);
-            small_heap = 1;
-        }
+        small = riem_scratch_take(arena_guard, &heap_pool, 6u * n * sizeof(double));
         if (!small) return -2;
     }
     double *x_old = small;
@@ -1848,14 +2174,9 @@ int wubu_riem_soap_step(WuBuRiemSoap *st, double c, double *X,
     double *U = Y + n;
     double *x_new = U + n;
 
-    double *GGt = (double *)malloc(rows * rows * sizeof(double));
-    double *GtG = (double *)malloc(cols * cols * sizeof(double));
-    if (!GGt || !GtG) {
-        free(GGt);
-        free(GtG);
-        if (small_heap) free(small);
-        return -2;
-    }
+    double *GGt = riem_scratch_take(arena_guard, &heap_pool, rr * sizeof(double));
+    double *GtG = riem_scratch_take(arena_guard, &heap_pool, cc * sizeof(double));
+    if (!GGt || !GtG) return -2;
 
     memcpy(x_old, X, n * sizeof(double));
     double margin = st->cfg.ball_margin;
@@ -1868,11 +2189,8 @@ int wubu_riem_soap_step(WuBuRiemSoap *st, double c, double *X,
     double fd = st->cfg.factor_decay;
     riem_mat_abt(g_riem, g_riem, rows, cols, rows, GGt);
     riem_mat_atb(g_riem, g_riem, cols, rows, cols, GtG);
-    if (!riem_finite_vec(GGt, rows * rows) || !riem_finite_vec(GtG, cols * cols)) {
-        free(GGt); free(GtG);
-        if (small_heap) free(small);
+    if (!riem_finite_vec(GGt, rows * rows) || !riem_finite_vec(GtG, cols * cols))
         return -3;
-    }
     for (size_t i = 0; i < rows * rows; i++)
         st->L[i] = fd * st->L[i] + (1.0 - fd) * GGt[i];
     for (size_t i = 0; i < cols * cols; i++)
@@ -1885,28 +2203,18 @@ int wubu_riem_soap_step(WuBuRiemSoap *st, double c, double *X,
         double *oldQL = NULL;
         double *oldQR = NULL;
         if (st->eig_ready) {
-            oldQL = (double *)malloc(rows * rows * sizeof(double));
-            oldQR = (double *)malloc(cols * cols * sizeof(double));
-            if (!oldQL || !oldQR) {
-                free(oldQL); free(oldQR);
-                free(GGt); free(GtG);
-                if (small_heap) free(small);
-                return -2;
-            }
-            memcpy(oldQL, st->QL, rows * rows * sizeof(double));
-            memcpy(oldQR, st->QR, cols * cols * sizeof(double));
+            oldQL = riem_scratch_take(arena_guard, &heap_pool, rr * sizeof(double));
+            oldQR = riem_scratch_take(arena_guard, &heap_pool, cc * sizeof(double));
+            if (!oldQL || !oldQR) return -2;
+            memcpy(oldQL, st->QL, rr * sizeof(double));
+            memcpy(oldQR, st->QR, cc * sizeof(double));
         }
         int rc = riem_jacobi_eigh_warm(st->L, st->QL, st->wL, rows,
                                        st->cfg.eig_max_sweeps);
         if (rc == 0)
             rc = riem_jacobi_eigh_warm(st->R, st->QR, st->wR, cols,
                                        st->cfg.eig_max_sweeps);
-        if (rc != 0) {
-            free(oldQL); free(oldQR);
-            free(GGt); free(GtG);
-            if (small_heap) free(small);
-            return rc;
-        }
+        if (rc != 0) return rc;
         if (oldQL && oldQR) {
             /* Rebase first moment into the refreshed eigenbasis. */
             soap_rotate_back(oldQL, oldQR, rows, cols, st->m_rot, st->amb, st->tmp);
@@ -1914,13 +2222,8 @@ int wubu_riem_soap_step(WuBuRiemSoap *st, double c, double *X,
             soap_rotate_back(oldQL, oldQR, rows, cols, st->v_root, st->amb, st->tmp);
             soap_rotate(st->QL, st->QR, rows, cols, st->tmp, st->amb, st->v_root);
         }
-        free(oldQL);
-        free(oldQR);
-        if (!riem_finite_vec(st->m_rot, n) || !riem_finite_vec(st->v_root, n)) {
-            free(GGt); free(GtG);
-            if (small_heap) free(small);
+        if (!riem_finite_vec(st->m_rot, n) || !riem_finite_vec(st->v_root, n))
             return -3;
-        }
         st->eig_ready = 1;
     }
 
@@ -1964,11 +2267,7 @@ int wubu_riem_soap_step(WuBuRiemSoap *st, double c, double *X,
 
     wubu_riem_exp_map(c, x_old, U, x_new, n);
     wubu_riem_project(c, x_new, n, margin);
-    if (!riem_finite_vec(x_new, n)) {
-        free(GGt); free(GtG);
-        if (small_heap) free(small);
-        return -3;
-    }
+    if (!riem_finite_vec(x_new, n)) return -3;
 
     /* Parallel transport of the SOAP moments into T_X B_c^n. */
     soap_rotate_back(st->QL, st->QR, rows, cols, st->m_rot, st->amb, st->tmp);
@@ -1978,18 +2277,15 @@ int wubu_riem_soap_step(WuBuRiemSoap *st, double c, double *X,
     soap_rotate_back(st->QL, st->QR, rows, cols, st->v_root, st->amb, st->tmp);
     wubu_riem_parallel_transport(c, x_old, x_new, st->tmp, Y, n);
     soap_rotate(st->QL, st->QR, rows, cols, Y, st->amb, st->v_root);
-    if (!riem_finite_vec(st->m_rot, n) || !riem_finite_vec(st->v_root, n)) {
-        free(GGt); free(GtG);
-        if (small_heap) free(small);
+    if (!riem_finite_vec(st->m_rot, n) || !riem_finite_vec(st->v_root, n))
         return -3;
-    }
 
     memcpy(X, x_new, n * sizeof(double));
-    free(GGt); free(GtG);
-    if (small_heap) free(small);
     return 0;
 }
 
+/* Transport an orthonormal tangent frame; blocked AVX2/AVX-512 reductions with
+ * scalar oracle and bounded aligned scratch. */
 int wubu_riem_transport_frame(double c, const double *x_old, const double *x_new,
                               double *frame, size_t n_basis, size_t d)
 {
@@ -2000,16 +2296,20 @@ int wubu_riem_transport_frame(double c, const double *x_old, const double *x_new
     if (!isfinite(c) || !riem_finite_vec(x_old, d) || !riem_finite_vec(x_new, d))
         return -3;
     if (!riem_finite_vec(frame, n_basis * d)) return -3;
-    double stack_tmp[RIEM_STACK_CAP];
+    RIEM_ARENA_SCOPE(arena_guard);
+    _Alignas(64) double stack_tmp[RIEM_STACK_CAP];
     double *tmp = stack_tmp;
     int tmp_heap = 0;
     if (d > RIEM_STACK_CAP) {
-        size_t bytes = d * sizeof(double);
+        if (!riem_capacity_ok(d, 3u * sizeof(double))) return -1;
+        size_t bytes = 3u * d * sizeof(double);
         tmp = NULL;
-        if (riem_arena_begin(bytes) == 0)
-            tmp = (double *)riem_arena_take(bytes);
+        if (riem_arena_begin(bytes) == 0) {
+            arena_guard = 1;
+            tmp = (double *)riem_arena_take(d * sizeof(double));
+        }
         if (!tmp) {
-            tmp = (double *)malloc(bytes);
+            tmp = (double *)malloc(d * sizeof(double));
             tmp_heap = 1;
         }
         if (!tmp) return -2;
