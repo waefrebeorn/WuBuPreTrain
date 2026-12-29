@@ -27,6 +27,9 @@ Every bound, budget and interior-ball limit lives in `WuBuOSAgentCfg`:
 | `continuation_max_bytes` | hard cap on the continuation buffer |
 | `needle_count` | distinct needles in the long-context recall probe |
 | `journal_enabled` / `sync_on_write` | atomic state journal controls |
+| `audit_enabled` | opt-in recorder-authored audit chain (disabled by default) |
+| `audit` | `WuBuOSAuditConfig` recorder paths, identities, authority key, `max_records`, optional head pin |
+| `audit_kind` / `audit_target` | event category and target for each recorded turn (caller-supplied) |
 | `os` | embedded `WuBuOSConfig` (KV dir is derived from the workspace) |
 
 ## Filesystem-as-memory across context resets (CAMG pattern)
@@ -152,6 +155,112 @@ journal are byte-identical.
 
 After replay the continuation file is rewritten atomically (temp file + rename)
 to exactly the replayed bytes, so no torn page survives.
+
+## Recorder-authored audit chain at the live agent boundary
+
+`WuBuOSAgentCfg.audit_enabled` composes the independent audit module
+(`include/wubu_os_audit_log.h`) into the live turn and recovery paths.  It is
+**disabled by default**; with `audit_enabled == false` the agent behaves
+bit-identically to the pre-audit layer (the audit config is stored but never
+opened, and no audit artifacts are created).
+
+### Fail-closed configuration (`wubu_os_agent_init`)
+
+When `audit_enabled` is true, `wubu_os_agent_validate_config()` calls the
+module's own `wubu_os_audit_validate_config()` with `agent_root` bound to
+`workspace_root` (the agent's writable root) and rejects at init if any of the
+following fails:
+
+* `log_path` / `anchor_path` are empty, identical, or fall inside
+  `workspace_root` (`WUBU_OS_AUDIT_EUNAUTH`);
+* the authority key is absent (`has_authority_key == false`);
+* `max_records` is zero or above the module's cap (`WUBU_OS_AUDIT_EBOUND`);
+* `audit_kind` is zero (the audit event kind must be supplied by config).
+
+`wubu_os_agent_init()` then opens (or verifies an existing) recorder log with
+`wubu_os_audit_init()`; any verification error aborts init fail closed.
+
+### One recorder-authored event per turn
+
+After `wubu_os_agent_turn()` has the kernel verdict and commits the turn
+journal record, it appends exactly one event through `wubu_os_audit_append()`
+(the recorder path, never `wubu_os_audit_append_agent()`):
+
+| Field | Value |
+| --- | --- |
+| `tick` | deterministic turn number (`res.turn`) |
+| `kind` | `cfg.audit_kind` |
+| `verdict` | `ALLOW` when the kernel accepted the turn, `DENY` when rejected |
+| `target` | `cfg.audit_target` |
+| `tool` | the turn expression, truncated to `WUBU_OS_AUDIT_TOOL_MAX` |
+| `detail` | bounded `turn=… value=…` (accepted) or `turn=… error=…` (rejected) |
+
+The full expression is never copied into `detail`, and the module's own
+`tool`/`detail` bounds are respected.  `WuBuOSAgentStats` exposes
+`audit_records`, `audit_appended`, `audit_head` and `audit_verified`.
+
+### Recovery contract (`wubu_os_agent_recover`)
+
+Recovery still replays the committed journal prefix first, then verifies the
+audit chain with `wubu_os_audit_verify()` before rolling back a torn tail or
+rewriting the continuation file.  The recovered audit record count must equal
+the number of replayed committed turns (`state.turn`):
+
+* audit verify failure (bit-flip, rewrite, truncation, reordering, deleted
+  record, anchor mismatch) -> `WUBU_OS_AGENT_EAUDIT`, `audit_verified == false`,
+  `applied == false`; the journal is not accepted and the continuation is not
+  rewritten;
+* a valid chain whose record count disagrees with the replayed turns ->
+  `WUBU_OS_AGENT_EAUDIT` (a count mismatch is a hard failure, never a warning);
+* success -> `WuBuOSAgentRecoveryReport` carries `audit_records`,
+  `audit_head` (SHA-256 chain head) and `audit_verified == true`, so a caller
+  can pin them outside the agent.  Setting `cfg.audit.pin_head`,
+  `expected_count` and `expected_head_hash` enforces the pin at init/verify,
+  and a pin mismatch fails closed.
+
+### Measured before and after
+
+Before this lane (`aad213e`):
+
+```sh
+git show aad213e:src/wubu_os_agent.c | grep -c wubu_os_audit_append   # 0
+./test_wubu_os_agent --json-out /tmp/before_agent_gate.json
+```
+
+The gate report had no audit fields at all (`audit_records` / `audit_head`
+absent).  Recovery verified only per-record CRC32C and commit trailers; a
+rewritten, internally consistent journal was accepted.  No audit record could
+be produced or pinned.
+
+After, with a three-turn session (allow, deny, allow) and two recoveries:
+
+```sh
+./test_wubu_os_agent | grep WUBU_OS_AGENT_AUDIT_SUMMARY
+```
+
+```
+WUBU_OS_AGENT_AUDIT_SUMMARY records=3 head=1fa214092abf9aa11d93297a7687d23ac74147e7a903c93d35df73a1cca70afe verdicts=1 clean_recovery=1 head_stable=1 tamper_rejected=1 truncate_rejected=1 reorder_rejected=1 count_mismatch_rejected=1 path_guard_rejected=1 disabled_ok=1
+```
+
+* Audit record count: `3`; chain head
+  `1fa214092abf9aa11d93297a7687d23ac74147e7a903c93d35df73a1cca70afe`.
+* Clean recovery: `audit_verified == true`, `committed_replayed == 3`, the head
+  is identical across two recoveries, and an external count/head pin is
+  accepted while a mismatched pin is rejected at init.
+* Tampered recovery: a bit-flipped audit record, a truncated audit log, a
+  reordered pair of records, and an anchor count larger than the replayed
+  turns all return `WUBU_OS_AGENT_EAUDIT` with `audit_verified == false`.
+* Audit log or anchor placed inside `workspace_root` is rejected at init;
+  `audit_enabled == false` leaves stats at zero, creates no audit files, and
+  matches the historical state digest.
+* `make eval-wubuos-agent` passes with `audit_records=3` and the same head.
+
+Honest caveat: turns become tamper-evident only when the caller enables the
+audit config, keeps the authority key and `agent_root`-outside log/anchor
+storage in recorder hands, and pins the recovered count/head.  The one-shot
+`wubuos --agent-turn` CLI path does not construct an audit config yet, so it
+remains audit-disabled; this lane wires the library boundary and recovery
+contract, not every `wubuos` CLI path.
 
 ## Episode-persistent, recoverable CLI sessions
 
