@@ -68,11 +68,31 @@ venv_cli_ok = venv_cli.is_file() and os.access(venv_cli, os.X_OK)
 adapter = orchestrator.AetherHubAdapter(orchestrator.discover_aetherhub())
 binary_ok = bool(adapter.available and adapter.binary)
 version = adapter.version() if binary_ok else None
-cli_ok = record(
-    "aetherhub_cli",
-    bool(venv_cli_ok and binary_ok and version),
-    f"venv_cli={venv_cli} executable={venv_cli_ok} binary={adapter.binary} version={version}",
+explicit_venv = "WUBU_GPU_VENV" in os.environ or "AETHERHUB_BIN" in os.environ
+cli_detail = (
+    f"venv_cli={venv_cli} executable={venv_cli_ok} "
+    f"binary={adapter.binary} version={version}"
 )
+if (venv_cli_ok and binary_ok) or (binary_ok and version and not explicit_venv):
+    cli_ok = record("aetherhub_cli", bool(binary_ok and version), cli_detail)
+    aether_scope = "live"
+elif explicit_venv or expected_venv.is_dir() or venv_cli.exists():
+    # An isolated venv was configured or exists but is broken: fail loudly.
+    cli_ok = record("aetherhub_cli", False, cli_detail)
+    aether_scope = "live"
+else:
+    # CPU-only host without the external AetherHub install: report honestly
+    # and keep the hermetic self-check green (same scope as Gate T).
+    cli_ok = False
+    aether_scope = "hermetic"
+    checks.append(
+        {
+            "name": "aetherhub_cli",
+            "ok": False,
+            "required": False,
+            "detail": f"{cli_detail} (hermetic: external CLI not installed on this host)",
+        }
+    )
 
 # 2. Target free-GPU pool manifest.
 expected_pools = (
@@ -212,6 +232,8 @@ payload = {
     "launch_readiness": launch_readiness,
     "aetherhub": {
         "ok": cli_ok,
+        "scope": aether_scope,
+        "required": aether_scope != "hermetic",
         "venv_dir": str(expected_venv),
         "venv_cli": str(venv_cli),
         "venv_cli_ok": venv_cli_ok,
