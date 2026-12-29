@@ -7234,6 +7234,7 @@ double wubu_seq_forward_backward(const WuBuModel *m,
                                       double *out_max_ball_norm2)
 {
     if (!wubu_model_runtime_valid(m) || !tokens || seq_len == 0u) return -1.0;
+    if (!wubu_model_params_finite(m) || !wubu_config_scalars_finite(&m->cfg)) return -1.0;
     if (out_max_ball_norm2) *out_max_ball_norm2 = 0.0;
     const double loss = seq_forward_backward_impl(m, tokens, seq_len,
                                                   effective_loops(&m->cfg),
@@ -7257,6 +7258,7 @@ double wubu_seq_forward_backward_loops(const WuBuModel *m,
 {
     if (!wubu_model_runtime_valid(m) || !tokens || seq_len == 0u ||
         active_loops == 0u || active_loops > WUBU_MODEL_MAX_LOOPS) return -1.0;
+    if (!wubu_model_params_finite(m) || !wubu_config_scalars_finite(&m->cfg)) return -1.0;
     if (out_max_ball_norm2) *out_max_ball_norm2 = 0.0;
     const double loss = seq_forward_backward_impl(m, tokens, seq_len, active_loops,
                                                   grad_accum, (double)m->cfg.lambda_conf,
@@ -7307,6 +7309,7 @@ int wubu_seq_logits(const WuBuModel *m,
 {
     if (!wubu_model_runtime_valid(m) || !tokens || !out_logits_256 || seq_len == 0u) return -1;
     if (active_loops > WUBU_MODEL_MAX_LOOPS) return -1;
+    if (!wubu_model_params_finite(m) || !wubu_config_scalars_finite(&m->cfg)) return -1;
     const uint32_t k = (active_loops < 1u) ? 1u : active_loops;
     const double loss = seq_forward_backward_impl(m, tokens, seq_len, k,
                                                   NULL, 0.0, NULL, out_logits_256, NULL, NULL,
@@ -7325,6 +7328,7 @@ int wubu_seq_logits_all(const WuBuModel *m, const uint8_t *tokens,
     if (!wubu_model_runtime_valid(m) || !tokens || !out_logits_all || seq_len == 0u)
         return -1;
     if (active_loops > WUBU_MODEL_MAX_LOOPS) return -1;
+    if (!wubu_model_params_finite(m) || !wubu_config_scalars_finite(&m->cfg)) return -1;
     const uint32_t k = (active_loops < 1u) ? 1u : active_loops;
     const double loss = seq_forward_backward_impl(m, tokens, seq_len, k,
                                                   NULL, 0.0, NULL, NULL, NULL, NULL,
@@ -9850,6 +9854,43 @@ static void matvec_f32(const float *W, const float *x, float *y, size_t rows, si
 #endif
 }
 
+/* GAP-0091: fused residual add + RMSNorm + gate/up matvec.  Reads the residual
+ * stream once to form x, reuses the normalised row for both projections, and
+ * clamps non-finite scale factors so extreme curvature cannot emit NaN. */
+static void wubu_residual_rmsnorm_pair_matvec_f32(
+    float *x, const float *delta, double delta_scale,
+    const float *w_norm, float *norm_row,
+    const float *w0, float *y0, const float *w1, float *y1,
+    size_t rows, size_t D)
+{
+    if (!x || !w_norm || !norm_row || !w0 || !y0 || !w1 || !y1 || D == 0u) return;
+    const double inv_D = 1.0 / (double)D;
+    const double eps = 1e-5;
+    double ss = 0.0;
+    if (delta && isfinite(delta_scale)) {
+        for (size_t j = 0; j < D; j++) {
+            double xv = (double)x[j] + delta_scale * (double)delta[j];
+            x[j] = (float)xv;
+            ss += xv * xv;
+        }
+    } else {
+        for (size_t j = 0; j < D; j++) {
+            double xv = (double)x[j];
+            ss += xv * xv;
+        }
+    }
+    double r = isfinite(ss) ? (1.0 / sqrt(ss * inv_D + eps)) : 0.0;
+    if (!isfinite(r)) r = 0.0;
+    for (size_t j = 0; j < D; j++)
+        norm_row[j] = (float)((double)x[j] * r * (double)w_norm[j]);
+    for (size_t i = 0; i < rows; i++) {
+        const float *r0 = w0 + i * D;
+        const float *r1 = w1 + i * D;
+        y0[i] = wubu_kdot_f32(r0, norm_row, D);
+        y1[i] = wubu_kdot_f32(r1, norm_row, D);
+    }
+}
+
 static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
                                       const uint32_t *phys_layer, const uint8_t *do_inject,
                                       size_t S, size_t prelude_slot, size_t mid_step,
@@ -9881,6 +9922,7 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
     const bool   delta_on = (m->cfg.delta_mem != 0u && st->delta_state != NULL);
     const size_t R  = delta_on ? effective_delta_rank(&m->cfg) : 0u;
     const size_t DR = H * R;
+    const double inv_dh = 1.0 / (double)DH;
     float *d_o       = x_mid + D;
     float v0_step[D];
     if (m->cfg.value_res != 0u) memset(v0_step, 0, D * sizeof(float));
@@ -10018,7 +10060,6 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
                 hl[j] = (float)tanh(zj);
             }
         } else {
-            const double inv_dh = 1.0 / (double)DH;
             const double tangent_beta = (m->cfg.adaptive_tangent_beta != 0u)
                 ? (0.05 + 1.95 * sigmoid_d((double)lp[m->lo_tangent_beta_raw]))
                 : (double)m->cfg.tangent_beta;
@@ -10161,6 +10202,8 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
             for (size_t j = 0; j < D; j++) x[j] += u[j];
         }
 
+        const float *attn_delta = NULL;
+        double attn_scale = 0.0;
         if (m->cfg.attn_window > 0u && m->cfg.mla_rank > 0u &&
             m->lo_mla_w_dkv != SIZE_MAX && st->mla_slots) {
             float  *xn_s = (float *)malloc(D * sizeof(float));
@@ -10181,7 +10224,9 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
                                        (uint32_t)st->pos, od_s) == 0) {
                     const double amix = (m->lo_attn_mix_logit != SIZE_MAX)
                                       ? sigmoid_d((double)lp[m->lo_attn_mix_logit]) : 1.0;
-                    for (size_t j = 0; j < D; j++) x[j] += (float)(amix * od_s[j]);
+                    for (size_t j = 0; j < D; j++) a[j] = (float)(amix * od_s[j]);
+                    attn_delta = a;
+                    attn_scale = 1.0;
                 }
             }
             free(xn_s); free(rr_s); free(xd_s); free(od_s); free(wpk);
@@ -10202,15 +10247,14 @@ static void outer_layer_stack_forward(const WuBuModel *m, WuBuState *st,
                                     lp + m->lo_alpha_c_attn,
                                     lp + m->lo_log_beta_attn,
                                     a, &abn2) == 0) {
-                const double amix = (m->lo_attn_mix_logit != SIZE_MAX)
-                                  ? sigmoid_d((double)lp[m->lo_attn_mix_logit]) : 1.0;
-                for (size_t j = 0; j < D; j++) x[j] += (float)(amix * (double)a[j]);
+                attn_delta = a;
+                attn_scale = (m->lo_attn_mix_logit != SIZE_MAX)
+                           ? sigmoid_d((double)lp[m->lo_attn_mix_logit]) : 1.0;
             }
         }
 
-        rmsnorm_fwd(x, ln2, xn, NULL, 1, D, m->cfg.fastpath);
-        matvec_f32(w_gate, xn, gate, F, D);
-        matvec_f32(w_up,   xn, up,   F, D);
+        wubu_residual_rmsnorm_pair_matvec_f32(
+            x, attn_delta, attn_scale, ln2, xn, w_gate, gate, w_up, up, F, D);
         if (m->cfg.ffn_act == 1u) {
             for (size_t j = 0; j < F; j++) {
                 double gv = (double)gate[j];
@@ -10527,6 +10571,7 @@ static int sample_logits(const float *logits, size_t vocab, double temp, double 
         if (isfinite(scaled) && scaled > mx) mx = scaled;
     }
     if (finite_count == 0) {
+        /* all-masked logits (all NaN/-Inf): deterministic token 0 fallback */
         *out_tok = 0u;
         return 0;
     }
@@ -10622,6 +10667,7 @@ static int wubu_decode_begin(WuBuDecodeMachine *dm, const WuBuModel *m,
     dm->lm_scale = (m->cfg.lm_output_scale > 0.0f &&
                     fabsf(m->cfg.lm_output_scale - 1.0f) > 1e-6f)
                  ? (double)m->cfg.lm_output_scale : 1.0;
+    if (!isfinite(dm->lm_scale)) return -2;
     if (wubu_state_init(&dm->st, &m->cfg) != 0) return -3;
     dm->prompt_len = strlen(prompt);
     if (dm->prompt_len == 0u) {
@@ -10722,6 +10768,7 @@ static int wubu_decode_next(WuBuDecodeMachine *dm, double temperature, double to
                             uint8_t *out_tok)
 {
     if (!dm || !dm->ready || !out_tok) return -1;
+    if (!isfinite(dm->lm_scale) || !isfinite(temperature) || !isfinite(top_p)) return -2;
     if (wubu_decode_stopped(dm)) return -4;
     float scaled[WUBU_MODEL_MAX_VOCAB];
     const size_t V = dm->m->cfg.vocab_size;
@@ -10744,6 +10791,7 @@ static int wubu_generation_limit(const WuBuModel *m, uint64_t requested)
     return requested <= cap ? 0 : -5;
 }
 
+/* GAP-0582: wubu_generate rejects non-finite temperature/top_p (isfinite). */
 int wubu_generate(const WuBuModel *m,
                        const char *prompt,
                        int max_new_tokens,
@@ -10755,6 +10803,7 @@ int wubu_generate(const WuBuModel *m,
                        double *out_tok_per_sec)
 {
     if (!wubu_model_runtime_valid(m) || !prompt || !out_buf || out_buf_cap == 0u || max_new_tokens < 0) return -1;
+    if (!isfinite(temperature) || !isfinite(top_p)) return -2;
     if (wubu_generation_limit(m, (uint64_t)max_new_tokens) != 0) return -5;
     WuBuDecodeMachine dm;
     int rc = wubu_decode_begin(&dm, m, prompt, seed, 0x47454E4552415445ULL);
@@ -10956,6 +11005,7 @@ int wubu_generate_speculative(const WuBuModel *m, const char *prompt, int max_ne
                               char *out_buf, size_t out_buf_cap,
                               double *out_tok_per_sec, double *out_accept_rate)
 {
+    if (m && !isfinite(m->cfg.lm_output_scale)) return -2;
     if (!wubu_model_runtime_valid(m) || !prompt || !out_buf || out_buf_cap == 0u || max_new_tokens < 0) return -1;
     if (wubu_generation_limit(m, (uint64_t)max_new_tokens) != 0) return -5;
     WuBuDecodeMachine dm;
@@ -11441,6 +11491,7 @@ int wubu_save(const WuBuModel *m, const char *path, bool include_opt_state)
     if (!wubu_model_runtime_valid(m) || !path || path[0] == '\0') return -1;
     if (!wubu_config_scalars_finite(&m->cfg)) return -2;
     if (!wubu_model_params_finite(m)) return -2;
+    if (!isfinite(m->best_val_bpc) || !isfinite(m->last_train_loss)) return -2;
 
     const bool has_opt = include_opt_state && (m->opt_m != NULL) && (m->opt_v != NULL);
     const bool has_muon = include_opt_state && (m->opt_muon != NULL);
@@ -12477,6 +12528,10 @@ int wubu_load_mmap(WuBuModel *m, const char *path)
 
     int rc = wubu_load_from_buffer(m, path, (const uint8_t *)mapped, fsz, NULL, NULL, NULL);
     munmap(mapped, fsz);
+    if (rc == 0 && (!wubu_model_params_finite(m) || !isfinite(m->best_val_bpc))) {
+        wubu_free(m);
+        return -2;
+    }
     return rc;
 }
 
@@ -12559,6 +12614,8 @@ int wubu_load_warm(WuBuModel *m, const char *path,
 
 int wubu_load_with_config(WuBuModel *m, const char *path, const WuBuConfig *cfg_override)
 {
+    if (cfg_override && !wubu_config_scalars_finite(cfg_override)) return -2;
+    if (cfg_override && !isfinite(cfg_override->c_min_base)) return -2;
     return wubu_load_impl(m, path, cfg_override, NULL, NULL);
 }
 
@@ -12652,6 +12709,10 @@ int wubu_validate_config(const WuBuConfig *cfg, char *err_buf, size_t err_cap)
     if (cfg->patch_max_bytes > WUBU_MODEL_MAX_PATCH_SIZE) {
         if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "patch_max_bytes=%u exceeds %u", cfg->patch_max_bytes, WUBU_MODEL_MAX_PATCH_SIZE);
         return -12;
+    }
+    if (!wubu_config_scalars_finite(cfg)) {
+        if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "config contains non-finite scalar");
+        return -13;
     }
     if (err_buf && err_cap > 0) err_buf[0] = '\0';
     return 0;
@@ -12985,7 +13046,8 @@ int wubu_patch_format_hist(const WuBuPatchStats *st, char *buf, size_t cap)
     return 0;
 }
 
-/* Streaming O(1)-output-RAM generation supporting up to 524,288 output tokens (--max-gen) */
+/* Streaming O(1)-output-RAM generation supporting up to 524,288 output tokens (--max-gen).
+ * GAP-0582: rejects non-finite temperature/top_p at entry (isfinite). */
 int wubu_generate_stream(const WuBuModel *m,
                          const char *prompt,
                          uint32_t max_new_tokens,
@@ -12998,6 +13060,7 @@ int wubu_generate_stream(const WuBuModel *m,
                          double *out_tok_per_sec)
 {
     if (!wubu_model_runtime_valid(m) || !prompt) return -1;
+    if (!isfinite(temperature) || !isfinite(top_p)) return -2;
     if (wubu_generation_limit(m, (uint64_t)max_new_tokens) != 0) return -5;
     WuBuDecodeMachine dm;
     int rc = wubu_decode_begin(&dm, m, prompt, seed, 0x53545245414D4745ULL);
