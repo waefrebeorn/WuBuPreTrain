@@ -104,6 +104,13 @@ float  wubu_knorm2_f32(const float *x, size_t n);                      /* W2500-
 void   wubu_kdot3_f32(const float *u, const float *v, size_t n,
                       float *uu, float *vv, float *uv);
 
+/* Fused attention-score normalization: one sweep computes *out_dot = <a,b>,
+ * updates y <- y + alpha*x in place (finite-clamped) and accumulates
+ * *out_norm2 = ||y||^2. Either output pointer may be NULL. */
+void   wubu_kdot_axpy_norm_f32(float alpha, const float *a, const float *b,
+                               const float *x, float *y, size_t n,
+                               float *out_dot, float *out_norm2);
+
 /* ------------------------------------------------------------------------- */
 /* W2500-2506 .. W2500-2518: hyperbolic Mobius / exp / log / transport       */
 /* ------------------------------------------------------------------------- */
@@ -115,6 +122,12 @@ void   wubu_kmobius_add_f32(float c, const float *u, const float *v,
 /* Fused Mobius addition returning ||out||^2 in the same pass. (W2500-2507) */
 float  wubu_kmobius_add_norm2_f32(float c, const float *u, const float *v,
                                   float *out, size_t d);
+
+/* Single-pass fused Mobius add + norm2 + exp_0: derives the conformal
+ * coefficients and ||u (+)_c v||^2 in registers, then writes
+ * out = exp_0^c(u (+)_c v) and returns the final (ball-clamped) squared norm. */
+float  wubu_kmobius_add_norm2_exp_f32(float c, const float *u, const float *v,
+                                      float *out, size_t d);
 
 /* Exponential map at the origin: out = exp_0^c(v). (W2500-2508) */
 void   wubu_kexp_map_zero_f32(float c, const float *v, float *out, size_t d);
@@ -163,6 +176,15 @@ typedef struct {
     int8_t   qs[WUBU_QK32];
 } WuBuBlockQ8_0;
 
+/* Q8_0 block pre-packed for VNNI width-4 dot products: the 32 signed weights
+ * are stored as 8 width-4 words, alongside their signed sum (for the
+ * unsigned-activation offset correction) and the fp16 block scale. */
+typedef struct {
+    int32_t  q[8];
+    int32_t  wsum;
+    uint16_t d;
+} WuBuBlockQ8Vnni4;
+
 /* Q4_K: fp16 d/dmin + 12 packed 6-bit scales/mins + 128 packed nibbles (156 bytes). */
 typedef struct {
     uint16_t d;
@@ -199,6 +221,16 @@ int wubu_kmatvec_q4_k(const WuBuBlockQ4_K *W, const float *x, float *y,
                       size_t rows, size_t cols, bool accumulate);             /* W2500-2525 */
 int wubu_kmatvec_fp16(const WuBuBlockFP16 *W, const float *x, float *y,
                       size_t rows, size_t cols, bool accumulate);             /* W2500-2529 */
+
+/* VNNI4 pre-packed Q8_0: pack once, then run the integer-accumulator dot
+ * kernel (VPDPBUSD on AVX-512 VNNI, exact i16 widening on AVX2, scalar i32
+ * fallback). n is the element count and must be a multiple of WUBU_QK32. */
+int   wubu_kpack_q8_0_vnni4(const WuBuBlockQ8_0 *src, WuBuBlockQ8Vnni4 *dst,
+                            size_t n);
+float wubu_kdot_q8_0_vnni4(const WuBuBlockQ8Vnni4 *W, const float *x, size_t n);
+int   wubu_kmatvec_q8_0_vnni4(const WuBuBlockQ8Vnni4 *W, const float *x,
+                              float *y, size_t rows, size_t cols,
+                              bool accumulate);
 
 /* Dispatched float32 Mobius matvec reference used to validate quantized paths. */
 void wubu_kmobius_matvec_f32(float c, const float *M, const float *x,
@@ -246,6 +278,15 @@ int  wubu_kmatmul_f32(size_t M, size_t N, size_t K,
                       const float *A, bool trans_a,
                       const float *B, bool trans_b,
                       float *C, bool accumulate);
+
+/* int8 GEMM micro-kernel: C[M][N] = (accumulate ? C : 0) + A(M x K, unsigned
+ * u8, row-major lda) * BT(N x K, signed s8, row-major ldb)^T. Selects an
+ * AVX-512 VNNI VPDPBUSD micro-kernel, an AVX2 exact widening kernel, or the
+ * scalar int32 reference at runtime. Returns 0 or -1 on invalid shape. */
+int  wubu_kint8_gemm_f32(size_t M, size_t N, size_t K,
+                         const uint8_t *A, size_t lda,
+                         const int8_t *BT, size_t ldb,
+                         int32_t *C, bool accumulate);
 
 /* Same tiled GEMM with fused bias addition (applied once after accumulation). */
 int  wubu_kgemm_bias_f32(size_t M, size_t N, size_t K,
@@ -310,6 +351,16 @@ void wubu_kgeglu_f32(const float *gate, const float *up, float *out, size_t n);
 void wubu_kfused_rmsnorm_swiglu_f32(const float *x, const float *weight,
                                     const float *gate, const float *up,
                                     float *out, size_t n, float eps);       /* W2500-2531 */
+/* Fused RMSNorm-SwiGLU forward that returns the saved reciprocal RMS for the
+ * backward pass, avoiding a second reduction over x. */
+float wubu_kfused_rmsnorm_swiglu_f32_rrms(const float *x, const float *weight,
+                                          const float *gate, const float *up,
+                                          float *out, size_t n, float eps);
+void wubu_kfused_rmsnorm_swiglu_bwd_f32(const float *x, const float *weight,
+                                        const float *gate, const float *up,
+                                        const float *dm, float rrms,
+                                        float *dgate, float *dup,
+                                        float *dx, float *dweight, size_t n);
 void wubu_kfused_rmsnorm_geglu_f32(const float *x, const float *weight,
                                    const float *gate, const float *up,
                                    float *out, size_t n, float eps);        /* W2500-2531 */
