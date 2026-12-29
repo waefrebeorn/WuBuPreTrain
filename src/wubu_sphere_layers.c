@@ -87,6 +87,7 @@ void wubu_sphere_stack_default_cfg(WuBuSphereStackCfg *cfg, uint32_t dim,
     cfg->shell_beta = 6.0;
     cfg->encode_gain = 0.25;
     cfg->async_lr = 0.20;
+    cfg->async_ef = 1.0;
 }
 
 int wubu_sphere_stack_init(WuBuSphereStack *stack,
@@ -113,6 +114,7 @@ int wubu_sphere_stack_init(WuBuSphereStack *stack,
     if (!(stack->cfg.shell_beta > 0.0)) stack->cfg.shell_beta = 6.0;
     if (!(stack->cfg.encode_gain > 0.0)) stack->cfg.encode_gain = 0.25;
     if (!(stack->cfg.async_lr > 0.0)) stack->cfg.async_lr = 0.20;
+    if (!(stack->cfg.async_ef > 0.0)) stack->cfg.async_ef = 1.0;
 
     uint64_t rng = seed ? seed : 0x9E3779B97F4A7C15ULL;
     for (uint32_t l = 0; l < stack->cfg.n_layers; ++l) {
@@ -320,9 +322,17 @@ static int sphere_merge_impl(WuBuSphereStack *stack,
         total += loss;
 
         /* PipeDream-2BW one-step delay: apply the gradient from the previous
-         * snapshot, then refill the pending slot with the current gradient. */
+         * snapshot, then refill the pending slot with the current gradient.
+         * Error Feedback (arXiv:2606.30634 eq. 1) adds the stale-gradient
+         * residual u_{t-1} - u_{t-2} from the persistent error buffer before
+         * the delay slots shift, so the applied update is 2u_{t-1} - u_{t-2}. */
         if (async) {
-            stack->learn_r2[l] -= stack->cfg.async_lr * stack->grad_delay[l];
+            double stale = stack->grad_delay[l];
+            stack->grad_error[l] = stale - stack->grad_applied[l];
+            double corrected =
+                stale + stack->cfg.async_ef * stack->grad_error[l];
+            stack->learn_r2[l] -= stack->cfg.async_lr * corrected;
+            stack->grad_applied[l] = stale;
             stack->grad_delay[l] = stack->grad_pending[l];
             stack->grad_pending[l] = grad;
         } else {

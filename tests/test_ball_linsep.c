@@ -610,6 +610,170 @@ cleanup:
     free(enc_train); free(enc_test);
 }
 
+static void test_sphere_layers_chain(void)
+{
+    printf("[Test 4] WuBu sphere-layers nesting chain at WUBU_MAX_SHELLS=%u layers\n",
+           (unsigned)WUBU_MAX_SHELLS);
+    enum { N_SHELLS = WUBU_MAX_SHELLS, N_PER = 48u, MERGE_STEPS = 6 };
+
+    size_t dims[N_SHELLS];
+    for (size_t i = 0u; i < (size_t)N_SHELLS; ++i) dims[i] = DIM;
+    WuBuNestingChain chain;
+    memset(&chain, 0, sizeof(chain));
+    CHECK(wubu_chain_init_golden(&chain, dims, (size_t)N_SHELLS) == 0,
+          "WUBU_MAX_SHELLS nesting chain init");
+    CHECK(chain.num_shells == (size_t)N_SHELLS,
+          "nesting chain shell count == WUBU_MAX_SHELLS (%zu)", chain.num_shells);
+
+    WuBuSphereStack async_stack, sync_stack, delay_stack;
+    CHECK(wubu_sphere_stack_init_from_chain(&async_stack, &chain, DIM, 0.80,
+                                           0x5EEDCAFEULL) == 0,
+          "sphere stack init from WUBU_MAX_SHELLS chain");
+    CHECK(wubu_sphere_stack_init_from_chain(&sync_stack, &chain, DIM, 0.80,
+                                           0x5EEDCAFEULL) == 0,
+          "sphere stack sync init from WUBU_MAX_SHELLS chain");
+    CHECK(wubu_sphere_stack_init_from_chain(&delay_stack, &chain, DIM, 0.80,
+                                           0x5EEDCAFEULL) == 0,
+          "sphere stack plain-delay baseline init from chain");
+    CHECK(async_stack.cfg.n_layers == (uint32_t)N_SHELLS,
+          "stack layer count == WUBU_MAX_SHELLS (%u)",
+          async_stack.cfg.n_layers);
+
+    size_t n_total = (size_t)N_SHELLS * (size_t)N_PER;
+    double *sx = (double *)calloc(n_total * DIM, sizeof(double));
+    int *sy = (int *)calloc(n_total, sizeof(int));
+    double *enc = (double *)calloc(n_total * DIM, sizeof(double));
+    if (!sx || !sy || !enc) {
+        CHECK(0, "chain shell allocation");
+        free(sx); free(sy); free(enc);
+        return;
+    }
+
+    g_rng = 0x8E117E5ULL;
+    size_t row = 0u;
+    for (size_t shell = 0u; shell < (size_t)N_SHELLS; ++shell) {
+        double radius = sqrt(async_stack.cfg.shell_r2[shell]);
+        for (size_t s = 0u; s < (size_t)N_PER; ++s) {
+            double x[DIM];
+            do {
+                for (size_t i = 0u; i < DIM; ++i) x[i] = next_uniform_signed();
+                normalize_vector(x, DIM);
+            } while (wubu_vec_norm_sq(x, DIM) < 1e-12);
+            for (size_t i = 0u; i < DIM; ++i) x[i] *= radius;
+            memcpy(sx + row * DIM, x, sizeof(x));
+            sy[row] = (int)shell;
+            row++;
+        }
+    }
+
+    double enc_max_bn2 = 0.0;
+    double enc_sum[N_SHELLS];
+    memset(enc_sum, 0, sizeof(enc_sum));
+    for (size_t s = 0u; s < n_total; ++s) {
+        double act[N_SHELLS];
+        CHECK(wubu_sphere_stack_encode(&async_stack, sx + s * DIM,
+                                       enc + s * DIM, act) == 0,
+              "encode nested shell sample %zu", s);
+        double r2 = wubu_vec_norm_sq(enc + s * DIM, DIM);
+        if (r2 > enc_max_bn2) enc_max_bn2 = r2;
+        enc_sum[sy[s]] += r2;
+    }
+    CHECK(enc_max_bn2 < 0.80,
+          "WUBU_MAX_SHELLS encoded intermediates inside closure (%.6f)",
+          enc_max_bn2);
+
+    double obs_r2[N_SHELLS];
+    for (size_t l = 0u; l < (size_t)N_SHELLS; ++l) {
+        obs_r2[l] = enc_sum[l] / (double)N_PER;
+        /* Shared under-estimated start so both stacks must learn the shells. */
+        async_stack.learn_r2[l] = 0.25 * async_stack.cfg.shell_r2[l];
+        sync_stack.learn_r2[l] = 0.25 * sync_stack.cfg.shell_r2[l];
+        delay_stack.learn_r2[l] = 0.25 * delay_stack.cfg.shell_r2[l];
+    }
+    async_stack.cfg.async_lr = 0.05;
+    sync_stack.cfg.async_lr = 0.05;
+    delay_stack.cfg.async_lr = 0.05;
+    delay_stack.cfg.async_ef = 0.0; /* plain one-step delay, no Error Feedback */
+    CHECK(wubu_sphere_stack_observe(&async_stack, obs_r2) == 0,
+          "async stack observe nested shell radii");
+    CHECK(wubu_sphere_stack_observe(&sync_stack, obs_r2) == 0,
+          "sync stack observe nested shell radii");
+    CHECK(wubu_sphere_stack_observe(&delay_stack, obs_r2) == 0,
+          "plain-delay stack observe nested shell radii");
+
+    double initial_total = 0.0;
+    for (size_t l = 0u; l < (size_t)N_SHELLS; ++l) {
+        double g = obs_r2[l] - async_stack.learn_r2[l];
+        initial_total += 0.5 * g * g;
+    }
+
+    WuBuSphereStepReport arep, srep, drep;
+    double async_max_bn2 = enc_max_bn2, sync_max_bn2 = enc_max_bn2;
+    double delay_max_bn2 = enc_max_bn2;
+    double start_learn[N_SHELLS];
+    for (size_t l = 0u; l < (size_t)N_SHELLS; ++l) start_learn[l] = async_stack.learn_r2[l];
+    for (size_t step = 0u; step < (size_t)MERGE_STEPS; ++step) {
+        CHECK(wubu_sphere_stack_async_merge(&async_stack, &arep) == 0,
+              "async EF merge step %zu", step);
+        CHECK(wubu_sphere_stack_sync_merge(&sync_stack, &srep) == 0,
+              "sync merge step %zu", step);
+        CHECK(wubu_sphere_stack_async_merge(&delay_stack, &drep) == 0,
+              "plain-delay merge step %zu", step);
+        if (arep.max_bn2 > async_max_bn2) async_max_bn2 = arep.max_bn2;
+        if (srep.max_bn2 > sync_max_bn2) sync_max_bn2 = srep.max_bn2;
+        if (drep.max_bn2 > delay_max_bn2) delay_max_bn2 = drep.max_bn2;
+        if (step == 0u) {
+            int deferred = 1;
+            for (size_t l = 0u; l < (size_t)N_SHELLS; ++l) {
+                if (fabs(async_stack.learn_r2[l] - start_learn[l]) > 1e-12) deferred = 0;
+            }
+            CHECK(deferred == 1, "async merge step 0 defers all layer updates");
+        }
+    }
+
+    double async_total = arep.total_loss;
+    double sync_total = srep.total_loss;
+    double delay_total = drep.total_loss;
+    printf("  chain merge: init_loss=%.8f steps=%u async_ef_loss=%.8f "
+           "delay_loss=%.8f sync_loss=%.8f ef_delta_vs_sync=%.8f "
+           "delay_delta_vs_sync=%.8f async_max_bn2=%.6f sync_max_bn2=%.6f\n",
+           initial_total, (unsigned)MERGE_STEPS, async_total, delay_total,
+           sync_total, async_total - sync_total, delay_total - sync_total,
+           async_max_bn2, sync_max_bn2);
+    for (size_t l = 0u; l < (size_t)N_SHELLS; ++l) {
+        printf("  layer %zu: async_ef_loss=%.8f sync_loss=%.8f delta=%.8f\n",
+               l, arep.layer_loss[l], srep.layer_loss[l],
+               arep.layer_loss[l] - srep.layer_loss[l]);
+        printf("METRIC sphere_chain_async_layer_%zu_loss=%.8f\n", l,
+               arep.layer_loss[l]);
+        printf("METRIC sphere_chain_sync_layer_%zu_loss=%.8f\n", l,
+               srep.layer_loss[l]);
+    }
+    printf("METRIC sphere_chain_async_loss=%.8f\n", async_total);
+    printf("METRIC sphere_chain_delay_loss=%.8f\n", delay_total);
+    printf("METRIC sphere_chain_sync_loss=%.8f\n", sync_total);
+    printf("METRIC sphere_chain_loss_delta=%.8f\n", async_total - sync_total);
+    printf("METRIC sphere_chain_delay_loss_delta=%.8f\n", delay_total - sync_total);
+    printf("METRIC sphere_chain_async_max_bn2=%.6f\n", async_max_bn2);
+    printf("METRIC sphere_chain_delay_max_bn2=%.6f\n", delay_max_bn2);
+    printf("METRIC sphere_chain_sync_max_bn2=%.6f\n", sync_max_bn2);
+
+    CHECK(async_total <= sync_total + 0.02,
+          "Error Feedback async loss within 0.02 of sync (%.8f vs %.8f)",
+          async_total, sync_total);
+    CHECK(async_total < delay_total,
+          "Error Feedback improves over plain one-step delay (%.8f < %.8f)",
+          async_total, delay_total);
+    CHECK(async_total < initial_total,
+          "async EF merge reduces layer loss (%.8f -> %.8f)",
+          initial_total, async_total);
+    CHECK(async_max_bn2 < 0.80 && sync_max_bn2 < 0.80 && delay_max_bn2 < 0.80,
+          "all chain merge intermediates inside closure (%.6f, %.6f, %.6f)",
+          async_max_bn2, sync_max_bn2, delay_max_bn2);
+
+    free(sx); free(sy); free(enc);
+}
+
 static void test_edge_cases(void)
 {
     printf("[Test 2] validator and boundary-shape checks\n");
@@ -645,6 +809,7 @@ int main(void)
     test_recognizer();
     test_edge_cases();
     test_sphere_layers();
+    test_sphere_layers_chain();
     printf("\nball_linsep: pass=%d fail=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

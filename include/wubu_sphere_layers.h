@@ -19,7 +19,12 @@
  * Per-layer async learning mirrors the bounded one-step delayed gradient
  * pipeline (PipeDream-2BW, arXiv:2606.30634, commit ecdfc19): layer updates
  * use the previous step's gradient while the next forward pass is computed,
- * so layers overlap without a barrier.  wubu_sphere_stack_init_from_chain()
+ * so layers overlap without a barrier.  The delayed merge applies the
+ * optimizer-agnostic Error Feedback correction of arXiv:2606.30634 eq. (1):
+ * a persistent stale-gradient error buffer accumulates the residual
+ * u_{t-1} - u_{t-2} and adds it to the delayed update, giving
+ * x_{t+1} = x_t - 2 u_{t-1} + u_{t-2}.
+ * wubu_sphere_stack_init_from_chain()
  * runs the nesting chain at WUBU_MAX_SHELLS shells (one shell == one layer)
  * and wubu_sphere_stack_{async,sync}_merge() learn the per-layer shell radii
  * from observed layer statistics inside the same ball closure.
@@ -53,6 +58,7 @@ typedef struct {
     double   shell_beta;        /* shell activation sharpness */
     double   encode_gain;       /* per-layer rotation gain for encoding */
     double   async_lr;          /* one-step delayed per-layer learning rate */
+    double   async_ef;          /* Error Feedback coefficient for delayed merge */
 } WuBuSphereStackCfg;
 
 typedef struct {
@@ -63,6 +69,8 @@ typedef struct {
     double est_r2[WUBU_SPHERE_MAX_LAYERS];
     double grad_pending[WUBU_SPHERE_MAX_LAYERS];
     double grad_delay[WUBU_SPHERE_MAX_LAYERS];
+    double grad_applied[WUBU_SPHERE_MAX_LAYERS]; /* last applied merge gradient */
+    double grad_error[WUBU_SPHERE_MAX_LAYERS];   /* EF stale-gradient error buffer */
     double obs_r2[WUBU_SPHERE_MAX_LAYERS];   /* observed per-layer squared radius */
     double learn_r2[WUBU_SPHERE_MAX_LAYERS]; /* merged learned shell squared radius */
     uint64_t layer_steps[WUBU_SPHERE_MAX_LAYERS];
