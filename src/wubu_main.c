@@ -3428,11 +3428,12 @@ static int wubu_main_riem_step(WuBuMainRiemState *rs, WuBuModel *m,
 
 static void wubu_main_elastic_loop_probe(const WuBuModel *m, const uint8_t *data,
                                          size_t data_len, uint32_t n_loops,
-                                         uint64_t seed)
+                                         double one_loop_frac, uint64_t seed)
 {
     if (!m || !data || data_len == 0u || m->cfg.d_model == 0u) return;
     WuBuElasticLoopCfg ecfg;
     wubu_elastic_loop_default_cfg(&ecfg);
+    wubu_elastic_loop_set_one_loop_frac(&ecfg, one_loop_frac);
     ecfg.d_model = m->cfg.d_model;
     ecfg.d_ff = (m->cfg.d_ff > 0u) ? m->cfg.d_ff : ecfg.d_ff;
     ecfg.n_loops = (n_loops > 0u) ? n_loops : ecfg.n_loops;
@@ -3447,6 +3448,11 @@ static void wubu_main_elastic_loop_probe(const WuBuModel *m, const uint8_t *data
     if (curv > 0.0 && isfinite(curv)) ecfg.curvature = curv;
     WuBuElasticLoop *el = wubu_elastic_loop_new(&ecfg, seed ? seed : 1u);
     if (!el) return;
+    WuBuElasticLoopPick pick = wubu_elastic_schedule_pick(
+        0u, 0u, 0u, 1u, ecfg.n_loops, one_loop_frac, seed ? seed : 1u);
+    uint32_t probe_loops = pick.loops;
+    if (probe_loops == 0u) probe_loops = 1u;
+    double expected_loops = wubu_elastic_expected_loops(ecfg.n_loops, one_loop_frac);
     uint32_t T = (uint32_t)(data_len < 8u ? data_len : 8u);
     if (m->cfg.ctx_len > 0u && T > m->cfg.ctx_len) T = m->cfg.ctx_len;
     if (T == 0u) { wubu_elastic_loop_free(el); return; }
@@ -3467,12 +3473,15 @@ static void wubu_main_elastic_loop_probe(const WuBuModel *m, const uint8_t *data
     }
     WuBuElasticLoopStats estats;
     memset(&estats, 0, sizeof(estats));
-    if (wubu_elastic_loop_forward(el, x, T, ecfg.n_loops, WUBU_KV_CACHE_LAST,
+    if (wubu_elastic_loop_forward(el, x, T, probe_loops, WUBU_KV_CACHE_LAST,
                                   out, &estats) == 0) {
-        printf("[WuBu elastic-loop] d=%u loops=%u T=%u kv_last=%zu kv_reduction=%.2fx "
+        printf("[WuBu elastic-loop] d=%u loops=%u sched_loops=%u forced_one=%d "
+               "expected_loops=%.2f T=%u kv_last=%zu kv_reduction=%.2fx "
                "max_bn2=%.5f adapter_norm=%.4f\n",
-               ecfg.d_model, estats.n_loops, T, estats.kv_last_elems,
-               estats.kv_reduction, estats.max_bn2, estats.adapter_norm);
+               ecfg.d_model, estats.n_loops, probe_loops,
+               pick.forced_one_loop ? 1 : 0, expected_loops, T,
+               estats.kv_last_elems, estats.kv_reduction,
+               estats.max_bn2, estats.adapter_norm);
         fflush(stdout);
     }
     free(x);
@@ -6795,6 +6804,13 @@ int main(int argc, char **argv)
             fprintf(stderr, "ERROR: --workers %d out of accepted range [1, 64]\n", workers);
             return 2;
         }
+        /* ELR mixed-depth scheduling needs a recurrent loop depth > 1; without
+         * this the flag would silently be a no-op on the default --loops 1. */
+        if (elr_one_loop_frac > 0.0 && loops < 2) {
+            loops = 2;
+            printf("[WuBu elr] --elr-one-loop-frac enables elastic recurrence; "
+                   "defaulting --loops %d\n", loops);
+        }
         /* W2500-2446: Warn when train and val files are byte-identical */
         if (train_path && val_path) {
             size_t tlen_chk = 0u, vlen_chk = 0u;
@@ -7364,7 +7380,8 @@ int main(int argc, char **argv)
                 }
                 if (elr_active) {
                     wubu_main_elastic_loop_probe(&m, train_buf, train_len,
-                                                 base_loops, seed);
+                                                 base_loops, elr_one_loop_frac,
+                                                 seed);
                     printf("[WuBu elr] one_loop_frac=%.3f one_loop_steps=%llu/%d "
                            "max_loops=%u\n", elr_one_loop_frac,
                            (unsigned long long)target_one_loop, steps, base_loops);
@@ -7374,6 +7391,7 @@ int main(int argc, char **argv)
                 int remaining = steps;
                 uint64_t total_steps = 0u, total_tokens = 0u;
                 double total_elapsed = 0.0;
+                double max_bn2_all = 0.0;
                 uint32_t basin_cursor = 0u;
                 while (remaining > 0 && rc == 0) {
                     int chunk = chunk_steps;
@@ -7420,6 +7438,8 @@ int main(int argc, char **argv)
                     total_elapsed += cst.elapsed_sec;
                     remaining -= chunk;
                     if (one_loop) one_loop_done += (uint64_t)chunk;
+                    if (cst.max_ball_norm2 > max_bn2_all)
+                        max_bn2_all = cst.max_ball_norm2;
                     st = cst;
 
                     double progress = (steps > 0)
@@ -7480,6 +7500,12 @@ int main(int argc, char **argv)
                            (unsigned long long)(total_steps - one_loop_done));
                     fflush(stdout);
                 }
+                st.max_ball_norm2 = max_bn2_all;
+                printf("[WuBu runtime-core] steps=%llu max_bn2=%.5f "
+                       "best_val_bpc=%.4f final_val_bpc=%.4f\n",
+                       (unsigned long long)total_steps, max_bn2_all,
+                       st.best_val_bpc, st.final_val_bpc);
+                fflush(stdout);
                 st.steps_done = total_steps;
                 st.total_tokens = total_tokens;
                 st.elapsed_sec = total_elapsed;
