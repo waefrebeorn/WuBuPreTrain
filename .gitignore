@@ -33,6 +33,8 @@ test_wubu_os_core_dump
 test_wubu_os_core_dump_san
 test_wubu_os_rename
 test_wubu_os_rename_san
+test_wubu_os_rmdir_identity
+test_wubu_os_rmdir_identity_san
 test_wubu_os_mkdir
 test_wubu_os_mkdir_san
 test_kvfs_pager

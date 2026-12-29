@@ -7,7 +7,10 @@
  *   3. the directory is empty at removal time.
  *
  * Every other request fails closed (outside view, cross-task, unowned,
- * non-empty, symlink escape, missing, or IO error).  Confinement is
+ * non-empty, symlink escape, missing, or IO error).  Ownership binds the
+ * registered canonical path to the observed (st_dev, st_ino) identity, so a
+ * directory substituted at the same path after registration fails closed with
+ * WUBU_OS_RMDIR_EIDENTITY instead of being removed.  Confinement is
  * descriptor-based: the view root is opened once, every path component is
  * traversed with openat(O_NOFOLLOW), and the final removal is a single
  * unlinkat(AT_REMOVEDIR) on the parent descriptor.  The kernel therefore
@@ -50,6 +53,7 @@ extern "C" {
 #define WUBU_OS_RMDIR_ESYMLINK  (-47)
 #define WUBU_OS_RMDIR_EBOUND    (-48)
 #define WUBU_OS_RMDIR_EIO       (-49)
+#define WUBU_OS_RMDIR_EIDENTITY (-50)
 
 typedef enum {
     WUBU_OS_RMDIR_VERDICT_DENY  = 0,
@@ -67,7 +71,8 @@ typedef enum {
     WUBU_OS_RMDIR_REASON_SYMLINK       = 7,
     WUBU_OS_RMDIR_REASON_INVALID       = 8,
     WUBU_OS_RMDIR_REASON_BOUND         = 9,
-    WUBU_OS_RMDIR_REASON_IO            = 10
+    WUBU_OS_RMDIR_REASON_IO            = 10,
+    WUBU_OS_RMDIR_REASON_IDENTITY_CHANGED = 11
 } WuBuOSRmdirReason;
 
 typedef struct {
@@ -82,6 +87,8 @@ typedef struct {
 typedef struct {
     char task_id[WUBU_OS_RMDIR_TASK_MAX];
     char path[WUBU_OS_RMDIR_PATH_MAX];
+    uint64_t dev;
+    uint64_t ino;
 } WuBuOSRmdirOwnedDir;
 
 typedef struct {
