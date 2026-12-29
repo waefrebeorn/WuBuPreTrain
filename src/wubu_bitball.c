@@ -56,6 +56,13 @@ static void *bitball_aligned_alloc(size_t alignment, size_t size)
     return aligned_alloc(alignment, rounded);
 }
 
+/* Round a byte count up to a 64-byte cache-line boundary so carved scratch
+ * regions stay aligned without per-buffer over-allocation. */
+static size_t bitball_align64(size_t size)
+{
+    return (size + 63u) & ~(size_t)63u;
+}
+
 static int bitball_encoding_valid(WuBuBitBallEncoding encoding)
 {
     return encoding == WUBU_BITBALL_PACK_TWO_BIT ||
@@ -285,6 +292,153 @@ double wubu_bitball_absmean(const double *values, size_t count)
     }
 #endif
     return bitball_clamped_absmean(values, count, INFINITY);
+}
+
+#if defined(WUBU_BITBALL_X86_SIMD)
+/* Scale a contiguous group of ternary codes into double precision. The
+ * kernel is intentionally width-generic: callers pass the exact in-group
+ * slice so boundary groups need no masking. */
+WUBU_BITBALL_TARGET_AVX2
+static void bitball_dequant_group_avx2(const int8_t *trits, size_t width,
+                                       double scale, double *out)
+{
+    const __m256d sv = _mm256_set1_pd(scale);
+    size_t index = 0u;
+    for (; index + 8u <= width; index += 8u) {
+        __m128i bytes =
+            _mm_loadl_epi64((const __m128i *)(const void *)(trits + index));
+        __m256i ints = _mm256_cvtepi8_epi32(bytes);
+        __m256d lo = _mm256_cvtepi32_pd(_mm256_castsi256_si128(ints));
+        __m256d hi = _mm256_cvtepi32_pd(_mm256_extracti128_si256(ints, 1));
+        _mm256_storeu_pd(out + index, _mm256_mul_pd(lo, sv));
+        _mm256_storeu_pd(out + index + 4u, _mm256_mul_pd(hi, sv));
+    }
+    for (; index < width; index++) {
+        out[index] = (double)trits[index] * scale;
+    }
+}
+
+WUBU_BITBALL_TARGET_AVX2
+static size_t bitball_expected_trit_mismatch_avx2(const int8_t *trits,
+                                                  const double *shadow,
+                                                  size_t width,
+                                                  double threshold)
+{
+    const __m256d th = _mm256_set1_pd(threshold);
+    const __m256d nth = _mm256_set1_pd(-threshold);
+    size_t mismatches = 0u;
+    size_t index = 0u;
+    for (; index + 4u <= width; index += 4u) {
+        __m256d value = _mm256_loadu_pd(shadow + index);
+        int positive =
+            _mm256_movemask_pd(_mm256_cmp_pd(value, th, _CMP_GT_OQ));
+        int negative =
+            _mm256_movemask_pd(_mm256_cmp_pd(value, nth, _CMP_LT_OQ));
+        for (int lane = 0; lane < 4; lane++) {
+            int8_t expected = 0;
+            if (positive & (1 << lane)) {
+                expected = 1;
+            } else if (negative & (1 << lane)) {
+                expected = -1;
+            }
+            if (trits[index + (size_t)lane] != expected) mismatches++;
+        }
+    }
+    for (; index < width; index++) {
+        int8_t expected = bitball_trit_from_value(shadow[index], threshold);
+        if (trits[index] != expected) mismatches++;
+    }
+    return mismatches;
+}
+
+WUBU_BITBALL_TARGET_AVX2
+static double bitball_shell_absmax_avx2(const double *values, size_t count)
+{
+    __m256d acc = _mm256_setzero_pd();
+    const __m256d sign_mask = _mm256_set1_pd(-0.0);
+    size_t index = 0u;
+    for (; index + 4u <= count; index += 4u) {
+        __m256d value = _mm256_loadu_pd(values + index);
+        acc = _mm256_max_pd(acc, _mm256_andnot_pd(sign_mask, value));
+    }
+    double lanes[4];
+    _mm256_storeu_pd(lanes, acc);
+    double maximum = lanes[0];
+    for (int lane = 1; lane < 4; lane++) {
+        if (lanes[lane] > maximum) maximum = lanes[lane];
+    }
+    for (; index < count; index++) {
+        double magnitude = fabs(values[index]);
+        if (magnitude > maximum) maximum = magnitude;
+    }
+    return maximum;
+}
+#endif
+
+static double bitball_shell_absmax(const double *values, size_t count)
+{
+    if (!values || count == 0u) return 0.0;
+#if defined(WUBU_BITBALL_X86_SIMD)
+    if (count >= 4u && bitball_runtime_has_avx2()) {
+        return bitball_shell_absmax_avx2(values, count);
+    }
+#endif
+    double maximum = 0.0;
+    for (size_t index = 0; index < count; index++) {
+        double magnitude = fabs(values[index]);
+        if (magnitude > maximum) maximum = magnitude;
+    }
+    return maximum;
+}
+
+#if defined(WUBU_BITBALL_X86_SIMD)
+WUBU_BITBALL_TARGET_AVX2
+static void bitball_scale_inplace_avx2(double *values, size_t count,
+                                       double factor)
+{
+    const __m256d fv = _mm256_set1_pd(factor);
+    size_t index = 0u;
+    for (; index + 4u <= count; index += 4u) {
+        __m256d value = _mm256_loadu_pd(values + index);
+        _mm256_storeu_pd(values + index, _mm256_mul_pd(value, fv));
+    }
+    for (; index < count; index++) values[index] *= factor;
+}
+
+WUBU_BITBALL_TARGET_AVX2
+static double bitball_scaled_norm_avx2(const double *values, size_t count,
+                                       double max_abs)
+{
+    const __m256d inv = _mm256_set1_pd(1.0 / max_abs);
+    __m256d acc = _mm256_setzero_pd();
+    size_t index = 0u;
+    for (; index + 4u <= count; index += 4u) {
+        __m256d scaled =
+            _mm256_mul_pd(_mm256_loadu_pd(values + index), inv);
+        acc = _mm256_fmadd_pd(scaled, scaled, acc);
+    }
+    double lanes[4];
+    _mm256_storeu_pd(lanes, acc);
+    double sum = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+    double inv_scalar = 1.0 / max_abs;
+    for (; index < count; index++) {
+        double scaled = values[index] * inv_scalar;
+        sum += scaled * scaled;
+    }
+    double norm = max_abs * sqrt(sum);
+    return isfinite(norm) ? norm : INFINITY;
+}
+#endif
+
+static void bitball_scale_inplace(double *values, size_t count, double factor)
+{
+#if defined(WUBU_BITBALL_X86_SIMD)
+    if (count >= 4u && bitball_runtime_has_avx2()) {
+        bitball_scale_inplace_avx2(values, count, factor);
+        return;
+    }
+#endif
+    for (size_t index = 0; index < count; index++) values[index] *= factor;
 }
 
 /* Fraction of exact zeros in a tensor; used to pick the cheaper packing mode. */
@@ -683,13 +837,19 @@ int wubu_bitball_matrix_init(WuBuBitBallMatrix *matrix,
                           (size_t)matrix->packed_row_bytes;
     if (cells == 0u || packed_count == 0u || scale_count == 0u) return -1;
 
-    matrix->packed = (uint8_t *)calloc(packed_count, sizeof(uint8_t));
-    matrix->scales = (double *)calloc(scale_count, sizeof(double));
-    matrix->shadow = (double *)calloc(cells, sizeof(double));
+    matrix->packed = (uint8_t *)bitball_aligned_alloc(64u,
+                                                      packed_count);
+    matrix->scales = (double *)bitball_aligned_alloc(64u,
+                                                     scale_count * sizeof(double));
+    matrix->shadow = (double *)bitball_aligned_alloc(64u,
+                                                     cells * sizeof(double));
     if (!matrix->packed || !matrix->scales || !matrix->shadow) {
         wubu_bitball_matrix_free(matrix);
         return -1;
     }
+    memset(matrix->packed, 0, packed_count);
+    memset(matrix->scales, 0, scale_count * sizeof(double));
+    memset(matrix->shadow, 0, cells * sizeof(double));
     return 0;
 }
 
@@ -709,13 +869,13 @@ int wubu_bitball_matrix_quantize(WuBuBitBallMatrix *matrix,
     size_t cells = (size_t)matrix->rows * (size_t)matrix->cols;
     if (!bitball_finite_array(weights, cells)) return -1;
 
-    int8_t *trits = (int8_t *)malloc((size_t)matrix->cols * sizeof(int8_t));
-    uint8_t *row_packed = (uint8_t *)malloc(matrix->packed_row_bytes);
-    if (!trits || !row_packed) {
-        free(trits);
-        free(row_packed);
-        return -1;
-    }
+    size_t trits_bytes = bitball_align64((size_t)matrix->cols);
+    size_t packed_bytes = bitball_align64(matrix->packed_row_bytes);
+    uint8_t *scratch =
+        (uint8_t *)bitball_aligned_alloc(64u, trits_bytes + packed_bytes);
+    if (!scratch) return -1;
+    int8_t *trits = (int8_t *)scratch;
+    uint8_t *row_packed = scratch + trits_bytes;
 
     const WuBuBitBallCfg *cfg = &matrix->cfg;
     size_t factor = (size_t)matrix->group_size;
@@ -732,18 +892,13 @@ int wubu_bitball_matrix_quantize(WuBuBitBallMatrix *matrix,
             if (end > matrix->cols) end = matrix->cols;
             size_t width = end - start;
             if (width == 0u) {
-                free(trits);
-                free(row_packed);
+                free(scratch);
                 return -1;
             }
-            double inv = 1.0 / (double)width;
-            double sum = 0.0;
-            for (size_t col = start; col < end; col++) {
-                sum += fabs(matrix->shadow[row_offset + col]) * inv;
-            }
+            double sum = wubu_bitball_absmean(
+                matrix->shadow + row_offset + start, width);
             if (!isfinite(sum)) {
-                free(trits);
-                free(row_packed);
+                free(scratch);
                 return -1;
             }
             double scale = bitball_clamp(sum, cfg->scale_min, cfg->scale_max);
@@ -769,14 +924,12 @@ int wubu_bitball_matrix_quantize(WuBuBitBallMatrix *matrix,
                                              &written);
         }
         if (status != 0 || written != matrix->packed_row_bytes) {
-            free(trits);
-            free(row_packed);
+            free(scratch);
             return -1;
         }
         bitball_scatter_row_bytes(matrix, row, row_packed);
     }
-    free(trits);
-    free(row_packed);
+    free(scratch);
     return 0;
 }
 
@@ -784,13 +937,16 @@ int wubu_bitball_matrix_dequantize(const WuBuBitBallMatrix *matrix,
                                    double *out)
 {
     if (!bitball_matrix_valid(matrix) || !out) return -1;
-    int8_t *trits = (int8_t *)malloc((size_t)matrix->cols * sizeof(int8_t));
-    uint8_t *row_bytes = (uint8_t *)malloc(matrix->packed_row_bytes);
-    if (!trits || !row_bytes) {
-        free(trits);
-        free(row_bytes);
-        return -1;
-    }
+    size_t trits_bytes = bitball_align64((size_t)matrix->cols);
+    size_t packed_bytes = bitball_align64(matrix->packed_row_bytes);
+    uint8_t *scratch =
+        (uint8_t *)bitball_aligned_alloc(64u, trits_bytes + packed_bytes);
+    if (!scratch) return -1;
+    int8_t *trits = (int8_t *)scratch;
+    uint8_t *row_bytes = scratch + trits_bytes;
+#if defined(WUBU_BITBALL_X86_SIMD)
+    int use_avx2 = bitball_runtime_has_avx2();
+#endif
     for (size_t row = 0; row < matrix->rows; row++) {
         bitball_gather_row_bytes(matrix, row, row_bytes);
         int status;
@@ -802,24 +958,35 @@ int wubu_bitball_matrix_dequantize(const WuBuBitBallMatrix *matrix,
                                                trits);
         }
         if (status != 0) {
-            free(trits);
-            free(row_bytes);
+            free(scratch);
             return -1;
         }
-        for (size_t col = 0; col < matrix->cols; col++) {
-            size_t group = col / matrix->group_size;
+        size_t row_offset = row * (size_t)matrix->cols;
+        size_t col = 0u;
+        for (size_t group = 0; group < matrix->groups; group++) {
+            size_t end = col + (size_t)matrix->group_size;
+            if (end > matrix->cols) end = matrix->cols;
             double scale = matrix->scales[row * matrix->groups + group];
             if (!isfinite(scale)) {
-                free(trits);
-                free(row_bytes);
+                free(scratch);
                 return -1;
             }
-            out[row * (size_t)matrix->cols + col] =
-                (double)trits[col] * scale;
+            size_t width = end - col;
+            double *dest = out + row_offset + col;
+#if defined(WUBU_BITBALL_X86_SIMD)
+            if (use_avx2 && width >= 8u) {
+                bitball_dequant_group_avx2(trits + col, width, scale, dest);
+            } else
+#endif
+            {
+                for (size_t offset = 0u; offset < width; offset++) {
+                    dest[offset] = (double)trits[col + offset] * scale;
+                }
+            }
+            col = end;
         }
     }
-    free(trits);
-    free(row_bytes);
+    free(scratch);
     return 0;
 }
 
@@ -828,13 +995,16 @@ int wubu_bitball_matrix_verify(const WuBuBitBallMatrix *matrix,
 {
     if (!bitball_matrix_valid(matrix) || !mismatches) return -1;
     *mismatches = 0u;
-    int8_t *trits = (int8_t *)malloc((size_t)matrix->cols * sizeof(int8_t));
-    uint8_t *row_bytes = (uint8_t *)malloc(matrix->packed_row_bytes);
-    if (!trits || !row_bytes) {
-        free(trits);
-        free(row_bytes);
-        return -1;
-    }
+    size_t trits_bytes = bitball_align64((size_t)matrix->cols);
+    size_t packed_bytes = bitball_align64(matrix->packed_row_bytes);
+    uint8_t *scratch =
+        (uint8_t *)bitball_aligned_alloc(64u, trits_bytes + packed_bytes);
+    if (!scratch) return -1;
+    int8_t *trits = (int8_t *)scratch;
+    uint8_t *row_bytes = scratch + trits_bytes;
+#if defined(WUBU_BITBALL_X86_SIMD)
+    int use_avx2 = bitball_runtime_has_avx2();
+#endif
 
     const WuBuBitBallCfg *cfg = &matrix->cfg;
     for (size_t row = 0; row < matrix->rows; row++) {
@@ -849,8 +1019,7 @@ int wubu_bitball_matrix_verify(const WuBuBitBallMatrix *matrix,
                                                trits);
         }
         if (status != 0) {
-            free(trits);
-            free(row_bytes);
+            free(scratch);
             return -1;
         }
         for (size_t group = 0; group < matrix->groups; group++) {
@@ -863,17 +1032,26 @@ int wubu_bitball_matrix_verify(const WuBuBitBallMatrix *matrix,
             size_t start = group * (size_t)matrix->group_size;
             size_t end = start + matrix->group_size;
             if (end > matrix->cols) end = matrix->cols;
+            size_t width = end - start;
             double threshold = cfg->threshold_ratio * scale;
             if (!isfinite(threshold)) threshold = DBL_MAX;
-            for (size_t col = start; col < end; col++) {
-                int8_t expected = bitball_trit_from_value(
-                    matrix->shadow[row_offset + col], threshold);
-                if (trits[col] != expected) (*mismatches)++;
+#if defined(WUBU_BITBALL_X86_SIMD)
+            if (use_avx2 && width >= 4u) {
+                *mismatches += bitball_expected_trit_mismatch_avx2(
+                    trits + start, matrix->shadow + row_offset + start,
+                    width, threshold);
+            } else
+#endif
+            {
+                for (size_t col = start; col < end; col++) {
+                    int8_t expected = bitball_trit_from_value(
+                        matrix->shadow[row_offset + col], threshold);
+                    if (trits[col] != expected) (*mismatches)++;
+                }
             }
         }
     }
-    free(trits);
-    free(row_bytes);
+    free(scratch);
     return 0;
 }
 
@@ -889,13 +1067,13 @@ double wubu_bitball_matrix_relative_error(const WuBuBitBallMatrix *matrix,
         if (magnitude > max_abs) max_abs = magnitude;
     }
     double inv_reference = max_abs > 0.0 ? 1.0 / max_abs : 0.0;
-    int8_t *trits = (int8_t *)malloc((size_t)matrix->cols * sizeof(int8_t));
-    uint8_t *row_bytes = (uint8_t *)malloc(matrix->packed_row_bytes);
-    if (!trits || !row_bytes) {
-        free(trits);
-        free(row_bytes);
-        return -1.0;
-    }
+    size_t trits_bytes = bitball_align64((size_t)matrix->cols);
+    size_t packed_bytes = bitball_align64(matrix->packed_row_bytes);
+    uint8_t *scratch =
+        (uint8_t *)bitball_aligned_alloc(64u, trits_bytes + packed_bytes);
+    if (!scratch) return -1.0;
+    int8_t *trits = (int8_t *)scratch;
+    uint8_t *row_bytes = scratch + trits_bytes;
     double error = 0.0;
     double reference = 0.0;
     for (size_t row = 0; row < matrix->rows; row++) {
@@ -909,8 +1087,7 @@ double wubu_bitball_matrix_relative_error(const WuBuBitBallMatrix *matrix,
                                                trits);
         }
         if (status != 0) {
-            free(trits);
-            free(row_bytes);
+            free(scratch);
             return -1.0;
         }
         for (size_t col = 0; col < matrix->cols; col++) {
@@ -925,8 +1102,7 @@ double wubu_bitball_matrix_relative_error(const WuBuBitBallMatrix *matrix,
             reference += original * original;
         }
     }
-    free(trits);
-    free(row_bytes);
+    free(scratch);
     if (!isfinite(error) || !isfinite(reference)) return -1.0;
     if (reference <= 0.0) return error > 0.0 ? 1.0 : 0.0;
     return sqrt(error / reference);
@@ -944,13 +1120,13 @@ double wubu_bitball_matrix_snr_db(const WuBuBitBallMatrix *matrix,
 double wubu_bitball_matrix_zero_ratio(const WuBuBitBallMatrix *matrix)
 {
     if (!bitball_matrix_valid(matrix)) return -1.0;
-    int8_t *trits = (int8_t *)malloc((size_t)matrix->cols * sizeof(int8_t));
-    uint8_t *row_bytes = (uint8_t *)malloc(matrix->packed_row_bytes);
-    if (!trits || !row_bytes) {
-        free(trits);
-        free(row_bytes);
-        return -1.0;
-    }
+    size_t trits_bytes = bitball_align64((size_t)matrix->cols);
+    size_t packed_bytes = bitball_align64(matrix->packed_row_bytes);
+    uint8_t *scratch =
+        (uint8_t *)bitball_aligned_alloc(64u, trits_bytes + packed_bytes);
+    if (!scratch) return -1.0;
+    int8_t *trits = (int8_t *)scratch;
+    uint8_t *row_bytes = scratch + trits_bytes;
     size_t zeros = 0u;
     size_t total = (size_t)matrix->rows * (size_t)matrix->cols;
     for (size_t row = 0; row < matrix->rows; row++) {
@@ -964,16 +1140,14 @@ double wubu_bitball_matrix_zero_ratio(const WuBuBitBallMatrix *matrix)
                                                trits);
         }
         if (status != 0) {
-            free(trits);
-            free(row_bytes);
+            free(scratch);
             return -1.0;
         }
         for (size_t col = 0; col < matrix->cols; col++) {
             if (trits[col] == 0) zeros++;
         }
     }
-    free(trits);
-    free(row_bytes);
+    free(scratch);
     return (double)zeros / (double)total;
 }
 
@@ -1012,13 +1186,13 @@ int wubu_bitball_matrix_group_error_budget(const WuBuBitBallMatrix *matrix,
     if (!isfinite(budget) || budget < 0.0) return -1;
     size_t cells = (size_t)matrix->rows * (size_t)matrix->cols;
     if (!bitball_finite_array(weights, cells)) return -1;
-    int8_t *trits = (int8_t *)malloc((size_t)matrix->cols * sizeof(int8_t));
-    uint8_t *row_bytes = (uint8_t *)malloc(matrix->packed_row_bytes);
-    if (!trits || !row_bytes) {
-        free(trits);
-        free(row_bytes);
-        return -1;
-    }
+    size_t trits_bytes = bitball_align64((size_t)matrix->cols);
+    size_t packed_bytes = bitball_align64(matrix->packed_row_bytes);
+    uint8_t *scratch =
+        (uint8_t *)bitball_aligned_alloc(64u, trits_bytes + packed_bytes);
+    if (!scratch) return -1;
+    int8_t *trits = (int8_t *)scratch;
+    uint8_t *row_bytes = scratch + trits_bytes;
     size_t count = 0u;
     double worst = 0.0;
     int status = 0;
@@ -1065,8 +1239,7 @@ int wubu_bitball_matrix_group_error_budget(const WuBuBitBallMatrix *matrix,
             if (relative > budget) count++;
         }
     }
-    free(trits);
-    free(row_bytes);
+    free(scratch);
     if (status == 0) {
         *violations = count;
         if (max_relative_error) *max_relative_error = worst;
@@ -1090,25 +1263,23 @@ int wubu_bitball_matrix_calibrate(WuBuBitBallMatrix *matrix,
         return -1;
     }
     const WuBuBitBallCfg *cfg = &matrix->cfg;
-    double *group_scales =
-        (double *)malloc((size_t)matrix->groups * sizeof(double));
-    int8_t *trits = (int8_t *)malloc(cols * sizeof(int8_t));
-    uint8_t *row_packed = (uint8_t *)malloc(matrix->packed_row_bytes);
-    if (!group_scales || !trits || !row_packed) {
-        free(group_scales);
-        free(trits);
-        free(row_packed);
-        return -1;
-    }
+    size_t scales_bytes =
+        bitball_align64((size_t)matrix->groups * sizeof(double));
+    size_t trits_bytes = bitball_align64(cols);
+    size_t packed_bytes = bitball_align64(matrix->packed_row_bytes);
+    uint8_t *scratch = (uint8_t *)bitball_aligned_alloc(
+        64u, scales_bytes + trits_bytes + packed_bytes);
+    if (!scratch) return -1;
+    double *group_scales = (double *)scratch;
+    int8_t *trits = (int8_t *)(scratch + scales_bytes);
+    uint8_t *row_packed = scratch + scales_bytes + trits_bytes;
     for (size_t group = 0; group < matrix->groups; group++) {
         size_t start = group * (size_t)matrix->group_size;
         size_t end = start + matrix->group_size;
         if (end > cols) end = cols;
         size_t width = end - start;
         if (width == 0u) {
-            free(group_scales);
-            free(trits);
-            free(row_packed);
+            free(scratch);
             return -1;
         }
         double total = 0.0;
@@ -1124,9 +1295,7 @@ int wubu_bitball_matrix_calibrate(WuBuBitBallMatrix *matrix,
         }
         double scale = total / (double)calib_rows;
         if (!isfinite(scale)) {
-            free(group_scales);
-            free(trits);
-            free(row_packed);
+            free(scratch);
             return -1;
         }
         group_scales[group] =
@@ -1167,16 +1336,12 @@ int wubu_bitball_matrix_calibrate(WuBuBitBallMatrix *matrix,
                                              &written);
         }
         if (status != 0 || written != matrix->packed_row_bytes) {
-            free(group_scales);
-            free(trits);
-            free(row_packed);
+            free(scratch);
             return -1;
         }
         bitball_scatter_row_bytes(matrix, row, row_packed);
     }
-    free(group_scales);
-    free(trits);
-    free(row_packed);
+    free(scratch);
     return 0;
 }
 
@@ -1212,9 +1377,10 @@ static size_t bitball_byte_width(WuBuBitBallEncoding encoding)
     return encoding == WUBU_BITBALL_PACK_TWO_BIT ? 4u : 5u;
 }
 
-#if defined(__AVX2__)
-static void bitball_lut_expand_level(double *table, size_t power,
-                                     double digit, int base)
+#if defined(WUBU_BITBALL_X86_SIMD)
+WUBU_BITBALL_TARGET_AVX2
+static void bitball_lut_expand_level_avx2(double *table, size_t power,
+                                          double digit, int base)
 {
     __m256d dv = _mm256_set1_pd(digit);
     size_t index = 0u;
@@ -1236,9 +1402,10 @@ static void bitball_lut_expand_level(double *table, size_t power,
         if (base == 4) table[index + 3u * power] = 0.0;
     }
 }
-#else
-static void bitball_lut_expand_level(double *table, size_t power,
-                                     double digit, int base)
+#endif
+
+static void bitball_lut_expand_level_scalar(double *table, size_t power,
+                                            double digit, int base)
 {
     for (size_t index = 0; index < power; index++) {
         double value = table[index];
@@ -1248,7 +1415,18 @@ static void bitball_lut_expand_level(double *table, size_t power,
         if (base == 4) table[index + 3u * power] = 0.0;
     }
 }
+
+static void bitball_lut_expand_level(double *table, size_t power,
+                                     double digit, int base)
+{
+#if defined(WUBU_BITBALL_X86_SIMD)
+    if (bitball_runtime_has_avx2() && power >= 4u) {
+        bitball_lut_expand_level_avx2(table, power, digit, base);
+        return;
+    }
 #endif
+    bitball_lut_expand_level_scalar(table, power, digit, base);
+}
 
 static size_t bitball_group_blocks(const WuBuBitBallMatrix *matrix,
                                    size_t group, BitBallLutBlock *blocks,
@@ -1277,6 +1455,56 @@ static size_t bitball_group_blocks(const WuBuBitBallMatrix *matrix,
     }
     return count;
 }
+
+#if defined(WUBU_BITBALL_X86_SIMD)
+WUBU_BITBALL_TARGET_AVX512VBMI
+static size_t bitball_lut_gemv_rows_avx512(
+    const uint8_t *const *q,
+    const double (*tables)[BITBALL_LUT_TABLE_STRIDE],
+    size_t len, double *acc, size_t rows, size_t row)
+{
+    for (; row + 8u <= rows; row += 8u) {
+        __m512d vacc = _mm512_loadu_pd(acc + row);
+        for (size_t i = 0; i < len; i++) {
+            uint64_t raw;
+            memcpy(&raw, q[i] + row, sizeof raw);
+            __m128i bytes = _mm_cvtsi64_si128((long long)raw);
+            __m512i idx = _mm512_cvtepu8_epi64(bytes);
+            __m512d vals = _mm512_i64gather_pd(idx, tables[i], 8);
+            vacc = _mm512_add_pd(vacc, vals);
+        }
+        _mm512_storeu_pd(acc + row, vacc);
+    }
+    return row;
+}
+
+WUBU_BITBALL_TARGET_AVX2
+static size_t bitball_lut_gemv_rows_avx2(
+    const uint8_t *const *q,
+    const double (*tables)[BITBALL_LUT_TABLE_STRIDE],
+    size_t len, double *acc, size_t rows, size_t row)
+{
+    for (; row + 8u <= rows; row += 8u) {
+        __m256d vacc0 = _mm256_loadu_pd(acc + row);
+        __m256d vacc1 = _mm256_loadu_pd(acc + row + 4u);
+        for (size_t i = 0; i < len; i++) {
+            uint64_t raw;
+            memcpy(&raw, q[i] + row, sizeof raw);
+            __m128i idx0 = _mm_cvtepu8_epi32(
+                _mm_cvtsi32_si128((int)(uint32_t)raw));
+            __m128i idx1 = _mm_cvtepu8_epi32(
+                _mm_cvtsi32_si128((int)(uint32_t)(raw >> 32)));
+            vacc0 = _mm256_add_pd(
+                vacc0, _mm256_i32gather_pd(tables[i], idx0, 8));
+            vacc1 = _mm256_add_pd(
+                vacc1, _mm256_i32gather_pd(tables[i], idx1, 8));
+        }
+        _mm256_storeu_pd(acc + row, vacc0);
+        _mm256_storeu_pd(acc + row + 4u, vacc1);
+    }
+    return row;
+}
+#endif
 
 static void bitball_gemv_tile(const WuBuBitBallMatrix *matrix,
                               const double *x, const BitBallLutBlock *tile,
@@ -1331,46 +1559,12 @@ static void bitball_gemv_tile(const WuBuBitBallMatrix *matrix,
         q[i] = matrix->packed + byte_col * rows;
     }
     size_t row = 0u;
-#if defined(__AVX512F__)
-    for (; row + 8u <= rows; row += 8u) {
-        __m512d vacc = _mm512_loadu_pd(acc + row);
-        for (size_t i = 0; i < len; i++) {
-            uint64_t raw;
-            memcpy(&raw, q[i] + row, sizeof raw);
-            __m128i bytes = _mm_cvtsi64_si128((long long)raw);
-            __m512i idx = _mm512_cvtepu8_epi64(bytes);
-            __m512d vals = _mm512_i64gather_pd(idx, tables[i], 8);
-            vacc = _mm512_add_pd(vacc, vals);
-        }
-        _mm512_storeu_pd(acc + row, vacc);
+#if defined(WUBU_BITBALL_X86_SIMD)
+    if (bitball_runtime_has_avx512vbmi()) {
+        row = bitball_lut_gemv_rows_avx512(q, tables, len, acc, rows, row);
+    } else if (bitball_runtime_has_avx2()) {
+        row = bitball_lut_gemv_rows_avx2(q, tables, len, acc, rows, row);
     }
-#endif
-#if defined(__AVX2__)
-#define BITBALL_LUT_AVX2_ROWS(LIMIT)                                          \
-    for (; row + 8u <= rows; row += 8u) {                                     \
-        __m256d vacc0 = _mm256_loadu_pd(acc + row);                           \
-        __m256d vacc1 = _mm256_loadu_pd(acc + row + 4u);                      \
-        for (size_t i = 0; i < (LIMIT); i++) {                                \
-            uint64_t raw;                                                     \
-            memcpy(&raw, q[i] + row, sizeof raw);                             \
-            __m128i idx0 = _mm_cvtepu8_epi32(                                 \
-                _mm_cvtsi32_si128((int)(uint32_t)raw));                       \
-            __m128i idx1 = _mm_cvtepu8_epi32(                                 \
-                _mm_cvtsi32_si128((int)(uint32_t)(raw >> 32)));               \
-            vacc0 = _mm256_add_pd(                                            \
-                vacc0, _mm256_i32gather_pd(tables[i], idx0, 8));              \
-            vacc1 = _mm256_add_pd(                                            \
-                vacc1, _mm256_i32gather_pd(tables[i], idx1, 8));              \
-        }                                                                     \
-        _mm256_storeu_pd(acc + row, vacc0);                                   \
-        _mm256_storeu_pd(acc + row + 4u, vacc1);                              \
-    }
-    if (len == BITBALL_LUT_TILE_BLOCKS) {
-        BITBALL_LUT_AVX2_ROWS(BITBALL_LUT_TILE_BLOCKS)
-    } else {
-        BITBALL_LUT_AVX2_ROWS(len)
-    }
-#undef BITBALL_LUT_AVX2_ROWS
 #endif
     for (; row + 8u <= rows; row += 8u) {
         double a0 = acc[row];
@@ -1513,19 +1707,16 @@ int wubu_bitball_gemv_lut(const WuBuBitBallMatrix *matrix,
         return bitball_gemv_lut_prepared(matrix, x, y, stack_blocks,
                                          BITBALL_LUT_STACK_BLOCKS, stack_acc);
     }
-    BitBallLutBlock *blocks =
-        (BitBallLutBlock *)bitball_aligned_alloc(64u,
-                                                 capacity * sizeof(*blocks));
-    double *acc = (double *)bitball_aligned_alloc(64u,
-                                                  rows * sizeof(double));
-    if (!blocks || !acc) {
-        free(blocks);
-        free(acc);
-        return -1;
-    }
+    size_t blocks_bytes =
+        bitball_align64(capacity * sizeof(BitBallLutBlock));
+    size_t acc_bytes = bitball_align64(rows * sizeof(double));
+    uint8_t *scratch =
+        (uint8_t *)bitball_aligned_alloc(64u, blocks_bytes + acc_bytes);
+    if (!scratch) return -1;
+    BitBallLutBlock *blocks = (BitBallLutBlock *)scratch;
+    double *acc = (double *)(scratch + blocks_bytes);
     int status = bitball_gemv_lut_prepared(matrix, x, y, blocks, capacity, acc);
-    free(blocks);
-    free(acc);
+    free(scratch);
     return status;
 }
 
@@ -1552,16 +1743,14 @@ int wubu_bitball_gemm_lut(const WuBuBitBallMatrix *matrix,
     }
     const size_t rows = (size_t)matrix->rows;
     const size_t capacity = (size_t)matrix->cols + 2u;
-    BitBallLutBlock *blocks =
-        (BitBallLutBlock *)bitball_aligned_alloc(64u,
-                                                 capacity * sizeof(*blocks));
-    double *acc = (double *)bitball_aligned_alloc(64u,
-                                                  rows * sizeof(double));
-    if (!blocks || !acc) {
-        free(blocks);
-        free(acc);
-        return -1;
-    }
+    size_t blocks_bytes =
+        bitball_align64(capacity * sizeof(BitBallLutBlock));
+    size_t acc_bytes = bitball_align64(rows * sizeof(double));
+    uint8_t *scratch =
+        (uint8_t *)bitball_aligned_alloc(64u, blocks_bytes + acc_bytes);
+    if (!scratch) return -1;
+    BitBallLutBlock *blocks = (BitBallLutBlock *)scratch;
+    double *acc = (double *)(scratch + blocks_bytes);
     int status = 0;
     for (uint32_t token = 0; token < batch; token++) {
         const double *x = x_batch + (size_t)token * matrix->cols;
@@ -1572,8 +1761,7 @@ int wubu_bitball_gemm_lut(const WuBuBitBallMatrix *matrix,
             break;
         }
     }
-    free(blocks);
-    free(acc);
+    free(scratch);
     return status;
 }
 
@@ -1588,11 +1776,8 @@ static int bitball_activation_roundtrip(const double *x, uint32_t count,
     for (uint32_t start = 0u; start < count; start += shell_size) {
         uint32_t end = start + shell_size;
         if (end > count) end = count;
-        double absmax = 0.0;
-        for (uint32_t index = start; index < end; index++) {
-            double magnitude = fabs(x[index]);
-            if (magnitude > absmax) absmax = magnitude;
-        }
+        double absmax =
+            bitball_shell_absmax(x + start, (size_t)(end - start));
         double scale = absmax > 0.0 ? absmax / qmax : 0.0;
         if (!isfinite(scale)) return -1;
         for (uint32_t index = start; index < end; index++) {
@@ -1610,12 +1795,23 @@ static int bitball_activation_roundtrip(const double *x, uint32_t count,
     return 0;
 }
 
+#define BITBALL_ACT_STACK_COLS 4096u
+
 int wubu_bitball_gemv_lut_act(const WuBuBitBallMatrix *matrix,
                               const double *x, uint32_t act_bits,
                               uint32_t act_shell_size, double *y)
 {
     if (!bitball_matrix_valid(matrix) || !x || !y) return -1;
-    double *x_quant = (double *)malloc((size_t)matrix->cols * sizeof(double));
+    size_t cols = (size_t)matrix->cols;
+    if (cols <= BITBALL_ACT_STACK_COLS) {
+        double x_quant[BITBALL_ACT_STACK_COLS];
+        int status = bitball_activation_roundtrip(x, matrix->cols, act_bits,
+                                                  act_shell_size, x_quant);
+        if (status == 0) status = wubu_bitball_gemv_lut(matrix, x_quant, y);
+        return status;
+    }
+    double *x_quant = (double *)bitball_aligned_alloc(
+        64u, cols * sizeof(double));
     if (!x_quant) return -1;
     int status = bitball_activation_roundtrip(x, matrix->cols, act_bits,
                                               act_shell_size, x_quant);
@@ -1623,6 +1819,45 @@ int wubu_bitball_gemv_lut_act(const WuBuBitBallMatrix *matrix,
     free(x_quant);
     return status;
 }
+
+#if defined(WUBU_BITBALL_X86_SIMD)
+/* STE shadow-gradient and per-group scale-gradient kernel. Unpacked trits
+ * are shared across the row so the vector path never re-reads bitfields. */
+WUBU_BITBALL_TARGET_AVX2
+static double bitball_ste_group_avx2(const int8_t *trits, const double *x,
+                                     double gy, double bound,
+                                     double *out, size_t width)
+{
+    const __m256d gyv = _mm256_set1_pd(gy);
+    const __m256d bv = _mm256_set1_pd(bound);
+    const __m256d nbv = _mm256_set1_pd(-bound);
+    __m256d acc = _mm256_setzero_pd();
+    size_t index = 0u;
+    for (; index + 4u <= width; index += 4u) {
+        int32_t raw = 0;
+        memcpy(&raw, trits + index, sizeof raw);
+        __m128i bytes = _mm_cvtsi32_si128(raw);
+        __m256i ints = _mm256_cvtepi8_epi32(bytes);
+        __m256d tv = _mm256_cvtepi32_pd(_mm256_castsi256_si128(ints));
+        __m256d xv = _mm256_loadu_pd(x + index);
+        __m256d g = _mm256_mul_pd(gyv, xv);
+        __m256d sg = _mm256_min_pd(_mm256_max_pd(g, nbv), bv);
+        _mm256_storeu_pd(out + index, sg);
+        __m256d term = _mm256_mul_pd(tv, g);
+        term = _mm256_min_pd(_mm256_max_pd(term, nbv), bv);
+        acc = _mm256_add_pd(acc, term);
+    }
+    double lanes[4];
+    _mm256_storeu_pd(lanes, acc);
+    double total = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+    for (; index < width; index++) {
+        double g = gy * x[index];
+        out[index] = bitball_clamp(g, -bound, bound);
+        total += bitball_clamp((double)trits[index] * g, -bound, bound);
+    }
+    return total;
+}
+#endif
 
 int wubu_bitball_ste_grad(const WuBuBitBallMatrix *matrix,
                           const double *x, const double *grad_y,
@@ -1637,32 +1872,69 @@ int wubu_bitball_ste_grad(const WuBuBitBallMatrix *matrix,
         grad_bound = matrix->cfg.weight_clip / matrix->cfg.shadow_lr;
         if (!isfinite(grad_bound)) grad_bound = DBL_MAX;
     }
+    size_t trits_bytes = bitball_align64((size_t)matrix->cols);
+    size_t packed_bytes = bitball_align64(matrix->packed_row_bytes);
+    uint8_t *scratch =
+        (uint8_t *)bitball_aligned_alloc(64u, trits_bytes + packed_bytes);
+    if (!scratch) return -1;
+    int8_t *trits = (int8_t *)scratch;
+    uint8_t *row_bytes = scratch + trits_bytes;
+#if defined(WUBU_BITBALL_X86_SIMD)
+    int use_avx2 = bitball_runtime_has_avx2();
+#endif
     for (size_t row = 0; row < matrix->rows; row++) {
         size_t row_offset = row * (size_t)matrix->cols;
+        bitball_gather_row_bytes(matrix, row, row_bytes);
+        int unpack_status;
+        if (matrix->encoding == WUBU_BITBALL_PACK_TWO_BIT) {
+            unpack_status = wubu_bitball_unpack_two_bit(row_bytes,
+                                                        matrix->cols, trits);
+        } else {
+            unpack_status = wubu_bitball_unpack_base3(row_bytes,
+                                                      matrix->cols, trits);
+        }
+        if (unpack_status != 0) {
+            free(scratch);
+            return -1;
+        }
         for (size_t group = 0; group < matrix->groups; group++) {
             size_t start = group * (size_t)matrix->group_size;
             size_t end = start + matrix->group_size;
             if (end > matrix->cols) end = matrix->cols;
+            size_t width = end - start;
             double scale_grad = 0.0;
-            for (size_t col = start; col < end; col++) {
-                int8_t trit = 0;
-                if (bitball_row_trit(matrix, row, col, &trit) != 0) return -1;
-                double shadow_grad = grad_y[row] * x[col];
-                double scale_term = grad_y[row] * (double)trit * x[col];
-                if (!isfinite(shadow_grad) || !isfinite(scale_term)) {
-                    return -1;
+#if defined(WUBU_BITBALL_X86_SIMD)
+            if (use_avx2 && width >= 4u) {
+                scale_grad = bitball_ste_group_avx2(
+                    trits + start, x + start, grad_y[row], grad_bound,
+                    grad_shadow + row_offset + start, width);
+            } else
+#endif
+            {
+                for (size_t col = start; col < end; col++) {
+                    double shadow_grad = grad_y[row] * x[col];
+                    double scale_term =
+                        grad_y[row] * (double)trits[col] * x[col];
+                    if (!isfinite(shadow_grad) || !isfinite(scale_term)) {
+                        free(scratch);
+                        return -1;
+                    }
+                    shadow_grad = bitball_clamp(shadow_grad, -grad_bound,
+                                                grad_bound);
+                    scale_term = bitball_clamp(scale_term, -grad_bound,
+                                               grad_bound);
+                    grad_shadow[row_offset + col] = shadow_grad;
+                    scale_grad += scale_term;
                 }
-                shadow_grad = bitball_clamp(shadow_grad, -grad_bound,
-                                            grad_bound);
-                scale_term = bitball_clamp(scale_term, -grad_bound,
-                                           grad_bound);
-                grad_shadow[row_offset + col] = shadow_grad;
-                scale_grad += scale_term;
-                if (!isfinite(scale_grad)) return -1;
+            }
+            if (!isfinite(scale_grad)) {
+                free(scratch);
+                return -1;
             }
             grad_scales[row * matrix->groups + group] = scale_grad;
         }
     }
+    free(scratch);
     return 0;
 }
 
@@ -1674,12 +1946,13 @@ int wubu_bitball_ste_enabled(const WuBuBitBallCfg *cfg, uint64_t step)
 
 static double bitball_scaled_norm(const double *values, size_t count)
 {
-    double max_abs = 0.0;
-    for (size_t index = 0; index < count; index++) {
-        double magnitude = fabs(values[index]);
-        if (magnitude > max_abs) max_abs = magnitude;
-    }
+    double max_abs = bitball_shell_absmax(values, count);
     if (max_abs == 0.0) return 0.0;
+#if defined(WUBU_BITBALL_X86_SIMD)
+    if (count >= 4u && bitball_runtime_has_avx2()) {
+        return bitball_scaled_norm_avx2(values, count, max_abs);
+    }
+#endif
     double inv = 1.0 / max_abs;
     double sum = 0.0;
     for (size_t index = 0; index < count; index++) {
@@ -1710,9 +1983,7 @@ int wubu_bitball_riemannian_retract(double *weights, size_t count,
     double norm = bitball_scaled_norm(weights, count);
     if (norm > radius_max) {
         double shrink = radius_max / norm;
-        for (size_t index = 0; index < count; index++) {
-            weights[index] *= shrink;
-        }
+        bitball_scale_inplace(weights, count, shrink);
         norm = radius_max;
     }
     double norm2 = norm * norm;
@@ -1751,15 +2022,11 @@ int wubu_bitball_riemannian_retract(double *weights, size_t count,
         }
     }
     if (!isfinite(exp_factor)) exp_factor = 0.0;
-    for (size_t index = 0; index < count; index++) {
-        weights[index] *= exp_factor;
-    }
+    bitball_scale_inplace(weights, count, exp_factor);
     double output_norm = bitball_scaled_norm(weights, count);
     if (output_norm > radius_max) {
         double shrink = radius_max / output_norm;
-        for (size_t index = 0; index < count; index++) {
-            weights[index] *= shrink;
-        }
+        bitball_scale_inplace(weights, count, shrink);
     }
     for (size_t index = 0; index < count; index++) {
         if (!isfinite(weights[index])) return -1;
@@ -1795,44 +2062,54 @@ int wubu_bitball_qat_step(WuBuBitBallMatrix *matrix, const double *x,
 
     size_t cells = (size_t)matrix->rows * (size_t)matrix->cols;
     size_t scale_count = (size_t)matrix->rows * (size_t)matrix->groups;
-    double *grad_shadow = (double *)malloc(cells * sizeof(double));
-    double *grad_scales = (double *)malloc(scale_count * sizeof(double));
-    double *row = (double *)calloc((size_t)matrix->cols, sizeof(double));
-    double *row_grad = (double *)calloc((size_t)matrix->cols, sizeof(double));
-    int8_t *trits = (int8_t *)malloc((size_t)matrix->cols * sizeof(int8_t));
-    if (!grad_shadow || !grad_scales || !row || !row_grad || !trits) {
-        free(grad_shadow);
-        free(grad_scales);
-        free(row);
-        free(row_grad);
-        free(trits);
-        return -1;
-    }
+    size_t grad_shadow_bytes = bitball_align64(cells * sizeof(double));
+    size_t grad_scales_bytes = bitball_align64(scale_count * sizeof(double));
+    size_t row_bytes = bitball_align64((size_t)matrix->cols * sizeof(double));
+    size_t row_grad_bytes =
+        bitball_align64((size_t)matrix->cols * sizeof(double));
+    size_t trits_bytes = bitball_align64((size_t)matrix->cols);
+    size_t packed_bytes = bitball_align64(matrix->packed_row_bytes);
+    uint8_t *scratch = (uint8_t *)bitball_aligned_alloc(
+        64u, grad_shadow_bytes + grad_scales_bytes + row_bytes +
+                 row_grad_bytes + trits_bytes + packed_bytes);
+    if (!scratch) return -1;
+    uint8_t *cursor = scratch;
+    double *grad_shadow = (double *)cursor;
+    cursor += grad_shadow_bytes;
+    double *grad_scales = (double *)cursor;
+    cursor += grad_scales_bytes;
+    double *row = (double *)cursor;
+    cursor += row_bytes;
+    double *row_grad = (double *)cursor;
+    cursor += row_grad_bytes;
+    int8_t *trits = (int8_t *)cursor;
+    cursor += trits_bytes;
+    uint8_t *row_packed = cursor;
     if (wubu_bitball_ste_grad(matrix, x, grad_y, grad_shadow,
                               grad_scales) != 0) {
-        free(grad_shadow);
-        free(grad_scales);
-        free(row);
-        free(row_grad);
-        free(trits);
+        free(scratch);
         return -1;
     }
 
     for (size_t row_index = 0; row_index < matrix->rows; row_index++) {
         size_t row_offset = row_index * (size_t)matrix->cols;
+        bitball_gather_row_bytes(matrix, row_index, row_packed);
+        int unpack_status;
+        if (matrix->encoding == WUBU_BITBALL_PACK_TWO_BIT) {
+            unpack_status = wubu_bitball_unpack_two_bit(row_packed,
+                                                        matrix->cols, trits);
+        } else {
+            unpack_status = wubu_bitball_unpack_base3(row_packed,
+                                                      matrix->cols, trits);
+        }
+        if (unpack_status != 0) {
+            free(scratch);
+            return -1;
+        }
         for (size_t col = 0; col < matrix->cols; col++) {
-            int8_t trit = 0;
-            if (bitball_row_trit(matrix, row_index, col, &trit) != 0) {
-                free(grad_shadow);
-                free(grad_scales);
-                free(row);
-                free(row_grad);
-                free(trits);
-                return -1;
-            }
             size_t group = col / matrix->group_size;
             double scale = matrix->scales[row_index * matrix->groups + group];
-            double target = (double)trit * scale;
+            double target = (double)trits[col] * scale;
             row[col] = matrix->shadow[row_offset + col];
             row_grad[col] = grad_shadow[row_offset + col] +
                             cfg->weight_decay * (row[col] - target);
@@ -1841,11 +2118,7 @@ int wubu_bitball_qat_step(WuBuBitBallMatrix *matrix, const double *x,
                                             effective_lr, cfg->curvature,
                                             cfg->max_norm_ratio,
                                             cfg->rie_eps) != 0) {
-            free(grad_shadow);
-            free(grad_scales);
-            free(row);
-            free(row_grad);
-            free(trits);
+            free(scratch);
             return -1;
         }
         for (size_t col = 0; col < matrix->cols; col++) {
@@ -1867,15 +2140,6 @@ int wubu_bitball_qat_step(WuBuBitBallMatrix *matrix, const double *x,
                                               cfg->scale_max);
     }
 
-    uint8_t *row_packed = (uint8_t *)malloc(matrix->packed_row_bytes);
-    if (!row_packed) {
-        free(grad_shadow);
-        free(grad_scales);
-        free(row);
-        free(row_grad);
-        free(trits);
-        return -1;
-    }
     for (size_t row_index = 0; row_index < matrix->rows; row_index++) {
         size_t row_offset = row_index * (size_t)matrix->cols;
         for (size_t col = 0; col < matrix->cols; col++) {
@@ -1900,23 +2164,12 @@ int wubu_bitball_qat_step(WuBuBitBallMatrix *matrix, const double *x,
                                              &written);
         }
         if (status != 0 || written != matrix->packed_row_bytes) {
-            free(row_packed);
-            free(grad_shadow);
-            free(grad_scales);
-            free(row);
-            free(row_grad);
-            free(trits);
+            free(scratch);
             return -1;
         }
         bitball_scatter_row_bytes(matrix, row_index, row_packed);
     }
-    free(row_packed);
-
-    free(grad_shadow);
-    free(grad_scales);
-    free(row);
-    free(row_grad);
-    free(trits);
+    free(scratch);
     return 0;
 }
 
@@ -2009,11 +2262,8 @@ int wubu_bitball_act_quantize(WuBuBitBallActSet *set, const double *values)
         uint32_t start = shell * set->shell_size;
         uint32_t end = start + set->shell_size;
         if (end > set->count) end = set->count;
-        double absmax = 0.0;
-        for (uint32_t index = start; index < end; index++) {
-            double magnitude = fabs(values[index]);
-            if (magnitude > absmax) absmax = magnitude;
-        }
+        double absmax =
+            bitball_shell_absmax(values + start, (size_t)(end - start));
         double scale = absmax > 0.0 ? absmax / qmax : 0.0;
         if (!isfinite(scale)) return -1;
         set->scales[shell] = scale;
@@ -2035,11 +2285,26 @@ int wubu_bitball_act_quantize(WuBuBitBallActSet *set, const double *values)
 int wubu_bitball_act_dequantize(const WuBuBitBallActSet *set, double *values)
 {
     if (!set || !set->scales || !set->codes || !values) return -1;
-    for (uint32_t index = 0; index < set->count; index++) {
-        uint32_t shell = index / set->shell_size;
+#if defined(WUBU_BITBALL_X86_SIMD)
+    int use_avx2 = bitball_runtime_has_avx2();
+#endif
+    for (uint32_t shell = 0; shell < set->shells; shell++) {
+        uint32_t start = shell * set->shell_size;
+        uint32_t end = start + set->shell_size;
+        if (end > set->count) end = set->count;
         double scale = set->scales[shell];
         if (!isfinite(scale)) return -1;
-        values[index] = (double)set->codes[index] * scale;
+        size_t width = (size_t)(end - start);
+#if defined(WUBU_BITBALL_X86_SIMD)
+        if (use_avx2 && width >= 8u) {
+            bitball_dequant_group_avx2(set->codes + start, width, scale,
+                                       values + start);
+            continue;
+        }
+#endif
+        for (uint32_t index = start; index < end; index++) {
+            values[index] = (double)set->codes[index] * scale;
+        }
     }
     return 0;
 }

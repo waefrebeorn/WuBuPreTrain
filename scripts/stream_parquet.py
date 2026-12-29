@@ -2246,7 +2246,7 @@ class TemplateTextbookGenerator:
 class ParquetSource:
     """One weighted Parquet source with its own cursor and cached API page."""
 
-    def __init__(self, spec: dict) -> None:
+    def __init__(self, spec: dict, prefetch_pages: int = 0) -> None:
         self.key = source_key(spec)
         self.dataset = spec["dataset"]
         self.config = spec["config"]
@@ -2265,6 +2265,9 @@ class ParquetSource:
         self.config_blender = MultiConfigBlender(spec["configs"]) if spec.get("configs") else None
         self.field_probed = False
         self.field_probe_changed = False
+        self.prefetch_pages = max(0, int(prefetch_pages))
+        self._prefetch_future = None
+        self.prefetch_submitted = 0
 
     def probe_field_from_rows(self, rows: list) -> str:
         if self.field_probed or not isinstance(rows, list):
@@ -2287,46 +2290,82 @@ class ParquetSource:
             self.field_probe_changed = True
         return self.field
 
+    def _fetch_rows_page(self, offset: int, batch_rows: int):
+        base_params = {
+            "dataset": self.dataset,
+            "config": self.config_blender.pick_config() if self.config_blender else self.config,
+            "split": self.split,
+            "offset": offset,
+            "length": batch_rows,
+        }
+        payload = None
+        if self.where and self.filter_supported:
+            f_params = dict(base_params)
+            f_params["where"] = self.where
+            try:
+                payload = fetch_json_with_backoff(f"{HF_FILTER_URL}?{urllib.parse.urlencode(f_params)}")
+            except Exception as exc:
+                sys.stderr.write(
+                    f"[stream_parquet] filter endpoint unavailable for {self.key}: "
+                    f"{exc}; falling back to /rows\n")
+                self.filter_supported = False
+        if payload is None:
+            payload = fetch_json_with_backoff(f"{HF_ROWS_URL}?{urllib.parse.urlencode(base_params)}")
+        if not isinstance(payload, dict):
+            raise ValueError(f"malformed rows response for {self.key}: expected object")
+        rows = payload.get("rows", [])
+        if not isinstance(rows, list):
+            raise ValueError(f"malformed rows response for {self.key}: 'rows' is not a list")
+        for row_item in rows:
+            if not isinstance(row_item, dict):
+                raise ValueError(f"malformed row entry for {self.key}: expected object")
+        return rows
+
+    def _schedule_prefetch(self, offset: int, batch_rows: int) -> None:
+        if self.prefetch_pages < 2 or self._prefetch_future is not None:
+            return
+        try:
+            pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            self._prefetch_future = (pool, pool.submit(self._fetch_rows_page, offset, batch_rows))
+            self.prefetch_submitted += 1
+        except Exception:
+            self._prefetch_future = None
+
+    def close_prefetch(self) -> None:
+        pending, self._prefetch_future = self._prefetch_future, None
+        if pending is None:
+            return
+        pool, _future = pending
+        try:
+            pool.shutdown(wait=False)
+        except Exception:
+            pass
+
     def next_row(self, batch_rows: int, val_guard: ValidationOffsetGuard = None):
         if self.exhausted:
             return None
         if val_guard is not None:
             self.cursor = val_guard.guard_cursor(self.cursor)
         while self.index >= len(self.rows):
-            base_params = {
-                "dataset": self.dataset,
-                "config": self.config_blender.pick_config() if self.config_blender else self.config,
-                "split": self.split,
-                "offset": self.cursor,
-                "length": batch_rows,
-            }
-            payload = None
-            if self.where and self.filter_supported:
-                f_params = dict(base_params)
-                f_params["where"] = self.where
+            rows = None
+            pending, self._prefetch_future = self._prefetch_future, None
+            if pending is not None:
+                pool, future = pending
                 try:
-                    payload = fetch_json_with_backoff(f"{HF_FILTER_URL}?{urllib.parse.urlencode(f_params)}")
-                except Exception as exc:
-                    sys.stderr.write(
-                        f"[stream_parquet] filter endpoint unavailable for {self.key}: "
-                        f"{exc}; falling back to /rows\n")
-                    self.filter_supported = False
-            if payload is None:
-                payload = fetch_json_with_backoff(f"{HF_ROWS_URL}?{urllib.parse.urlencode(base_params)}")
-            if not isinstance(payload, dict):
-                raise ValueError(f"malformed rows response for {self.key}: expected object")
-            rows = payload.get("rows", [])
-            if not isinstance(rows, list):
-                raise ValueError(f"malformed rows response for {self.key}: 'rows' is not a list")
-            for row_item in rows:
-                if not isinstance(row_item, dict):
-                    raise ValueError(f"malformed row entry for {self.key}: expected object")
+                    rows = future.result()
+                finally:
+                    pool.shutdown(wait=False)
+            else:
+                rows = self._fetch_rows_page(self.cursor, batch_rows)
             if not rows:
                 self.exhausted = True
+                self.close_prefetch()
                 return None
             self.rows = rows
             self.index = 0
             self.probe_field_from_rows(rows)
+            if val_guard is None:
+                self._schedule_prefetch(self.cursor + len(rows), batch_rows)
         item = self.rows[self.index]
         self.index += 1
         self.cursor += 1
@@ -2414,13 +2453,17 @@ def stream_weighted_sources(sources: list, batch_rows: int, max_bytes: int, seed
                             shard_stats: dict = None,
                             avoid_row_repeats: bool = False,
                             replay_scheduler=None,
-                            source_retries: int = 3) -> int:
+                            source_retries: int = 3,
+                            decode_workers: int = 1) -> int:
     if not sources:
         return 1
     active = [i for i, src in enumerate(sources) if src.weight > 0.0 and not src.exhausted]
     if not active:
         return 1
     max_source_retries = max(0, int(finite_float(source_retries, 0.0) or 0.0))
+    decoder = (BatchedRowDecoder(workers=max(2, int(decode_workers)))
+               if int(finite_float(decode_workers, 1.0) or 1.0) > 1 else None)
+    decoded_pages: dict[str, tuple[int, list]] = {}
     failure_counts: dict[int, int] = {}
     rng = random.Random(seed)
     drr = DeficitRoundRobinScheduler(sources) if scheduler_mode == "drr" else None
@@ -2529,11 +2572,27 @@ def stream_weighted_sources(sources: list, batch_rows: int, max_bytes: int, seed
                 filtered["duplicate_row"] += 1
                 continue
             cycle_seen.add(row_key)
-        text = resolve_text_field(row, src.field)
+        pre_decoded = None
+        if decoder is not None:
+            page_rows = getattr(src, "rows", None)
+            if isinstance(page_rows, list) and page_rows:
+                page_token = id(page_rows)
+                cached = decoded_pages.get(src.key)
+                if cached is None or cached[0] != page_token:
+                    payload_rows = [it.get("row") if isinstance(it, dict) else None
+                                    for it in page_rows]
+                    cached = (page_token, decoder.decode_batch(
+                        payload_rows, field=src.field,
+                        norm_mode=getattr(src, "norm_mode", "")))
+                    decoded_pages[src.key] = cached
+                page_index = int(getattr(src, "index", 0)) - 1
+                if 0 <= page_index < len(cached[1]):
+                    pre_decoded = cached[1][page_index][0]
+        text = pre_decoded if pre_decoded is not None else resolve_text_field(row, src.field)
         if not text:
             filtered["empty_text"] += 1
             continue
-        if getattr(src, "norm_mode", ""):
+        if pre_decoded is None and getattr(src, "norm_mode", ""):
             text = normalize_field_text(text, src.norm_mode)
         if entropy_floor > 0.0 and not row_passes_min_entropy(text, entropy_floor):
             filtered["low_entropy"] += 1
@@ -7129,6 +7188,7 @@ def run_quality_memory_audit() -> dict:
 
 
 def run_self_test() -> int:
+    global fetch_json_with_backoff
     # 1. QualityFilter (W2500-0852)
     qf = QualityFilter(min_bytes=40)
     good = "Hyperbolic geometry embeds hierarchical trees with exponentially lower distortion than Euclidean space."
@@ -7372,6 +7432,52 @@ def run_self_test() -> int:
     got_pages = list(bpq)
     bpq.close()
     assert got_pages == [[1, 2], [3, 4], [5]]
+
+    # GAP-0315/0325/0345/0355: parallel decode + page prefetch wiring (byte-identical)
+    par_rows = [{"row_idx": i, "row": {"text": f"parallel decode row {i} " + "x" * (20 + (i % 7))}}
+                for i in range(40)]
+    seq_src = _make_mock_source("parmock", par_rows)
+    par_src = _make_mock_source("parmock", par_rows)
+    seq_buf, par_buf = io.BytesIO(), io.BytesIO()
+    assert stream_weighted_sources(
+        [seq_src], 8, 0, seed=11, replay_buf=None, replay_ratio=0.0,
+        out_stream=seq_buf, offsets_state={}, offsets_path="") == 0
+    assert stream_weighted_sources(
+        [par_src], 8, 0, seed=11, replay_buf=None, replay_ratio=0.0,
+        out_stream=par_buf, offsets_state={}, offsets_path="",
+        decode_workers=2) == 0
+    assert seq_buf.getvalue() == par_buf.getvalue()
+
+    orig_fetch = fetch_json_with_backoff
+    fetch_log = []
+
+    def _fake_page_fetch(url):
+        fetch_log.append(url)
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+        off = int(query["offset"][0])
+        length = int(query["length"][0])
+        if off >= 12:
+            return {"rows": []}
+        return {"rows": [
+            {"row_idx": off + i, "row": {"text": f"prefetch row {off + i} payload " + "p" * 24}}
+            for i in range(min(length, 12 - off))
+        ]}
+
+    try:
+        fetch_json_with_backoff = _fake_page_fetch
+        pf_src = ParquetSource(normalize_source(
+            {"dataset": "pf", "config": "c", "split": "train", "weight": 1.0}), prefetch_pages=2)
+        seen_idx = []
+        while True:
+            item = pf_src.next_row(4)
+            if item is None:
+                break
+            seen_idx.append(item["row_idx"])
+        assert seen_idx == list(range(12))
+        assert pf_src.prefetch_submitted >= 1
+        pf_src.close_prefetch()
+    finally:
+        fetch_json_with_backoff = orig_fetch
 
     # W2500-0763, 0769, 0771: BrokenPipeSafeWriter + newline-aligned padding + flush cadence
     sink = io.BytesIO()
@@ -7713,6 +7819,10 @@ def main() -> int:
                     help="Cooldown seconds before retrying a rate-limited/failed basin")
     ap.add_argument("--source-retries", type=int, default=3,
                     help="Retry attempts per source before permanently dropping it from the mix")
+    ap.add_argument("--decode-workers", type=int, default=1,
+                    help="Parallel row decode workers per fetched page (deterministic merge order)")
+    ap.add_argument("--prefetch-pages", type=int, default=0,
+                    help="Prefetch this many Parquet pages ahead on a bounded worker thread")
     ap.add_argument("--min-byte-entropy", type=float, default=0.0,
                     help="W2500-0770: drop rows whose UTF-8 byte Shannon entropy is below this threshold")
     ap.add_argument("--flush-bytes", type=int, default=0,
@@ -7828,7 +7938,7 @@ def main() -> int:
         return 0
 
     offsets_state = load_offsets(args.offsets_file)
-    sources = [ParquetSource(spec) for spec in source_specs]
+    sources = [ParquetSource(spec, prefetch_pages=args.prefetch_pages) for spec in source_specs]
     apply_dynamic_weights(sources)
     for src in sources:
         if src.key in offsets_state:
@@ -7904,6 +8014,7 @@ def main() -> int:
             decontam=decontam,
             shard_stats=shard_stats,
             source_retries=args.source_retries,
+            decode_workers=args.decode_workers,
         )
     except BrokenPipeError:
         silence_broken_stdout()

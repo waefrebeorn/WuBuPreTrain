@@ -101,6 +101,29 @@ DEFAULT_MAX_TENSORS = 100000
 DEFAULT_MAX_ELEMENTS = 1 << 31
 BITBALL_SCHEMA = "wubu.bitball.bundle"
 
+# Byte -> trit lookup tables keep bundle verification linear in bytes rather
+# than re-deriving base-3 digits per element. Two-bit code 3 is reserved and
+# maps to the sentinel value 2 so the unpacker can reject it.
+BITBALL_TWO_BIT_DECODE = tuple(
+    tuple(
+        2 if ((byte >> (2 * slot)) & 3) == 3 else ((byte >> (2 * slot)) & 3) - 1
+        for slot in range(4)
+    )
+    for byte in range(256)
+)
+BITBALL_BASE3_DECODE = tuple(
+    tuple(((byte // (3 ** slot)) % 3) - 1 for slot in range(5))
+    for byte in range(256)
+)
+
+
+def bitball_f64_bytes(values) -> bytes:
+    """Pack a double sequence as little-endian bytes without *args blowup."""
+    buf = array.array("d", values)
+    if sys.byteorder != "little":
+        buf.byteswap()
+    return buf.tobytes()
+
 
 class CkptError(ValueError):
     """Deterministic, structured checkpoint tool error."""
@@ -1131,22 +1154,32 @@ def bitball_unpack_trits(packed: bytes, count: int, encoding: int) -> list:
             "E_TRUNCATED",
             f"packed trits truncated: need {needed} bytes, have {len(packed)}",
         )
-    trits = [0] * count
     if encoding == BITBALL_ENCODING_TWO_BIT:
-        for index in range(count):
-            code = (packed[index // 4] >> (2 * (index % 4))) & 3
-            if code == 3:
+        trits = []
+        full = count // 4
+        for byte_index in range(full):
+            quad = BITBALL_TWO_BIT_DECODE[packed[byte_index]]
+            if 2 in quad:
                 raise CkptError(
-                    "E_TRIT", f"reserved two-bit code at index {index}"
+                    "E_TRIT",
+                    f"reserved two-bit code at index {byte_index * 4}",
                 )
-            trits[index] = code - 1
+            trits.extend(quad)
+        remaining = count - full * 4
+        if remaining:
+            quad = BITBALL_TWO_BIT_DECODE[packed[full]]
+            for offset in range(remaining):
+                if quad[offset] == 2:
+                    raise CkptError(
+                        "E_TRIT",
+                        f"reserved two-bit code at index {full * 4 + offset}",
+                    )
+                trits.append(quad[offset])
         return trits
-    for index in range(count):
-        code = packed[index // 5]
-        power = 1
-        for _ in range(index % 5):
-            power *= 3
-        trits[index] = (code // power) % 3 - 1
+    trits = []
+    for byte_index in range(needed):
+        trits.extend(BITBALL_BASE3_DECODE[packed[byte_index]])
+    del trits[count:]
     return trits
 
 
@@ -1210,12 +1243,23 @@ def bitball_quantize_values(values, encoding: int, group_size: int,
 def bitball_dequantize_trits(packed: bytes, scales: list, n_elems: int,
                              group_size: int, encoding: int) -> tuple:
     trits = bitball_unpack_trits(packed, n_elems, encoding)
-    output = [0.0] * n_elems
-    for index, trit in enumerate(trits):
-        scale = scales[index // group_size]
+    groups = (n_elems + group_size - 1) // group_size
+    if len(scales) < groups:
+        raise CkptError(
+            "E_TRUNCATED",
+            f"scale table has {len(scales)} groups, need {groups}",
+        )
+    output = []
+    for group_index in range(groups):
+        scale = scales[group_index]
         if not math.isfinite(scale):
             raise CkptError("E_NONFINITE", "non-finite group scale")
-        output[index] = float(trit) * scale
+        start = group_index * group_size
+        end = min(start + group_size, n_elems)
+        if scale == 0.0:
+            output.extend([0.0] * (end - start))
+        else:
+            output.extend(float(trit) * scale for trit in trits[start:end])
     return trits, output
 
 
@@ -1416,7 +1460,7 @@ def cmd_bitball_export(args) -> int:
             )
             packed = quantized["packed"]
             scales = quantized["scales"]
-            scales_bytes = struct.pack(f"<{len(scales)}d", *scales)
+            scales_bytes = bitball_f64_bytes(scales)
             trits, reconstructed = bitball_dequantize_trits(
                 packed, scales, n_elems, group_size, encoding
             )
@@ -1435,7 +1479,7 @@ def cmd_bitball_export(args) -> int:
             payload += packed
             scales_offset = len(payload)
             payload += scales_bytes
-            dequant_bytes = struct.pack(f"<{n_elems}d", *reconstructed)
+            dequant_bytes = bitball_f64_bytes(reconstructed)
             entry = {
                 "name": name,
                 "n_elems": n_elems,
@@ -1565,7 +1609,7 @@ def _read_bitball_bundle(path: str, sign_key: str) -> tuple:
         raise CkptError("E_BUNDLE_MANIFEST", "bundle tensor count mismatch")
     if manifest.get("encoding") != BITBALL_ENCODING_NAMES[encoding]:
         raise CkptError("E_BUNDLE_MANIFEST", "bundle encoding mismatch")
-    payload = raw[BITBALL_HEADER_SIZE + manifest_len:]
+    payload = memoryview(raw)[BITBALL_HEADER_SIZE + manifest_len:]
     layout = bitball_bundle_layout(payload, manifest)
     for item in layout["slices"]:
         if item["entry"]["encoding"] != encoding:
@@ -1595,7 +1639,7 @@ def cmd_bitball_verify(args) -> int:
                 item["packed"], item["scales"], entry["n_elems"],
                 entry["group_size"], entry["encoding"],
             )
-            dequant_bytes = struct.pack(f"<{entry['n_elems']}d", *reconstructed)
+            dequant_bytes = bitball_f64_bytes(reconstructed)
             if hashlib.sha256(dequant_bytes).hexdigest() != entry.get("dequant_sha256"):
                 raise CkptError(
                     "E_TENSOR_MANIFEST",
@@ -1671,7 +1715,7 @@ def cmd_bitball_import(args) -> int:
                     "E_ROUNDTRIP",
                     f"{entry['name']} fails pack/unpack conversion equivalence",
                 )
-            dequant_bytes = struct.pack(f"<{entry['n_elems']}d", *reconstructed)
+            dequant_bytes = bitball_f64_bytes(reconstructed)
             if hashlib.sha256(dequant_bytes).hexdigest() != entry.get("dequant_sha256"):
                 raise CkptError(
                     "E_TENSOR_MANIFEST",

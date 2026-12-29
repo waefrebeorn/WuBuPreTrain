@@ -501,6 +501,102 @@ static double flex_dot_dispatch(const double *a, const double *b, size_t n) {
     return acc;
 }
 
+/* Small-width runtime SIMD dot product: MLA latent/RoPE and MTP head widths
+ * are frequently below the 32-element threshold above, so those hot paths
+ * dispatch here to AVX2 and AVX-512 kernels with the scalar loop as oracle. */
+#if WUBU_FLEX_X86_SIMD
+__attribute__((target("avx2")))
+static double flex_dot_small_avx2(const double *a, const double *b, size_t n) {
+    __m256d acc = _mm256_setzero_pd();
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        acc = _mm256_add_pd(acc, _mm256_mul_pd(_mm256_loadu_pd(a + i),
+                                               _mm256_loadu_pd(b + i)));
+    }
+    double lanes[4];
+    _mm256_storeu_pd(lanes, acc);
+    double sum = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+    for (; i < n; ++i) sum += a[i] * b[i];
+    return sum;
+}
+
+__attribute__((target("avx512f")))
+static double flex_dot_small_avx512(const double *a, const double *b, size_t n) {
+    __m512d acc = _mm512_setzero_pd();
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        acc = _mm512_add_pd(acc, _mm512_mul_pd(_mm512_loadu_pd(a + i),
+                                               _mm512_loadu_pd(b + i)));
+    }
+    double lanes[8];
+    _mm512_storeu_pd(lanes, acc);
+    double sum = ((lanes[0] + lanes[1]) + (lanes[2] + lanes[3]))
+               + ((lanes[4] + lanes[5]) + (lanes[6] + lanes[7]));
+    for (; i < n; ++i) sum += a[i] * b[i];
+    return sum;
+}
+
+__attribute__((target("avx2")))
+static void flex_hadamard_fma_avx2(double *dst, const double *a,
+                                   const double *b, size_t n) {
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        __m256d vd = _mm256_loadu_pd(dst + i);
+        __m256d va = _mm256_loadu_pd(a + i);
+        __m256d vb = _mm256_loadu_pd(b + i);
+        vd = _mm256_add_pd(vd, _mm256_mul_pd(va, vb));
+        _mm256_storeu_pd(dst + i, vd);
+    }
+    for (; i < n; ++i) dst[i] += a[i] * b[i];
+}
+
+__attribute__((target("avx512f")))
+static void flex_hadamard_fma_avx512(double *dst, const double *a,
+                                     const double *b, size_t n) {
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m512d vd = _mm512_loadu_pd(dst + i);
+        __m512d va = _mm512_loadu_pd(a + i);
+        __m512d vb = _mm512_loadu_pd(b + i);
+        vd = _mm512_add_pd(vd, _mm512_mul_pd(va, vb));
+        _mm512_storeu_pd(dst + i, vd);
+    }
+    for (; i < n; ++i) dst[i] += a[i] * b[i];
+}
+#endif /* WUBU_FLEX_X86_SIMD */
+
+static double flex_dot_small(const double *a, const double *b, size_t n) {
+    if (!a || !b || n == 0) return 0.0;
+#if WUBU_FLEX_X86_SIMD
+    int level = flex_isa_level();
+    if (level == kFlexIsaAvx512) {
+        if (n >= 8) return flex_dot_small_avx512(a, b, n);
+        if (n >= 4) return flex_dot_small_avx2(a, b, n);
+    } else if (level == kFlexIsaAvx2 && n >= 4) {
+        return flex_dot_small_avx2(a, b, n);
+    }
+#endif
+    double acc = 0.0;
+    for (size_t i = 0; i < n; ++i) acc += a[i] * b[i];
+    return acc;
+}
+
+static void flex_hadamard_fma(double *dst, const double *a, const double *b,
+                              size_t n) {
+    if (!dst || !a || !b || n == 0) return;
+#if WUBU_FLEX_X86_SIMD
+    int level = flex_isa_level();
+    if (level == kFlexIsaAvx512) {
+        if (n >= 8) { flex_hadamard_fma_avx512(dst, a, b, n); return; }
+        if (n >= 4) { flex_hadamard_fma_avx2(dst, a, b, n); return; }
+    } else if (level == kFlexIsaAvx2 && n >= 4) {
+        flex_hadamard_fma_avx2(dst, a, b, n);
+        return;
+    }
+#endif
+    for (size_t i = 0; i < n; ++i) dst[i] += a[i] * b[i];
+}
+
 /* Single-pass squared norm plus absmax. The direct sum is exact unless it
  * overflows; callers compare the returned absmax against the overflow bound
  * and fall back to the scaled path (flex_scaled_sq_sum) when needed. */
@@ -699,14 +795,6 @@ static int softmax_stable(const double *logits, size_t n, double *probs) {
     double inv = 1.0 / sum;
     for (size_t i = 0; i < n; ++i) probs[i] *= inv;
     return 0;
-}
-
-static void matvec(const double *w, const double *x, double *out,
-                   size_t rows, size_t cols) {
-    for (size_t r = 0; r < rows; ++r) {
-        const double *row = w + r * cols;
-        out[r] = flex_dot_dispatch(row, x, cols);
-    }
 }
 
 /* ==========================================================================
@@ -1507,6 +1595,17 @@ size_t wubu_mla_kv_cache_elements(const WuBuMlaCfg *cfg) {
     return cfg->d_latent + cfg->d_rope;
 }
 
+/* Runtime AVX2/AVX-512-dispatched dot product for MLA widths. The scalar loop
+ * stays in flex_dot_small as the differential oracle; latent/RoPE buffers are
+ * packed into 64-byte-aligned rows by the caller so the vector loads hit
+ * cache-line boundaries. */
+static void mla_matvec(const double *w, const double *x, double *out,
+                       size_t rows, size_t cols) {
+    for (size_t r = 0; r < rows; ++r) {
+        out[r] = flex_dot_small(w + r * cols, x, cols);
+    }
+}
+
 double wubu_mla_kv_compression_ratio(const WuBuMlaCfg *cfg) {
     if (!cfg || cfg->n_heads == 0 || cfg->d_head == 0) return 0.0;
     if (cfg->d_head > SIZE_MAX / 2 || cfg->n_heads > SIZE_MAX / (2 * cfg->d_head)) {
@@ -1519,11 +1618,13 @@ double wubu_mla_kv_compression_ratio(const WuBuMlaCfg *cfg) {
     return isfinite(ratio) ? ratio : 0.0;
 }
 
+/* Compress with the runtime AVX2/AVX-512-dispatched matvec; the scalar
+ * oracle in flex_dot_small remains for differential validation. */
 int wubu_mla_compress(const WuBuMla *mla, const double *h, double *latent) {
     if (!mla || !h || !latent || !mla_dims_valid(&mla->cfg)) return kFlexErrArgs;
     const WuBuMlaCfg *cfg = &mla->cfg;
     if (!wubu_flex_all_finite(h, cfg->d_model)) return kFlexErrNonFinite;
-    matvec(mla->w_dkv, h, latent, cfg->d_latent, cfg->d_model);
+    mla_matvec(mla->w_dkv, h, latent, cfg->d_latent, cfg->d_model);
     if (!wubu_flex_all_finite(latent, cfg->d_latent)) return kFlexErrNumeric;
     if (flex_clamp_norm_sq(latent, cfg->d_latent, mla_norm_limit_sq(cfg)) != kFlexOk) {
         return kFlexErrNumeric;
@@ -1531,6 +1632,8 @@ int wubu_mla_compress(const WuBuMla *mla, const double *h, double *latent) {
     return kFlexOk;
 }
 
+/* Expand a cached latent with the runtime AVX2/AVX-512 kernels instead of
+ * rebuilding dense K/V every decode step (see the absorbed forward path). */
 int wubu_mla_expand_kv(const WuBuMla *mla, const double *latent,
                        double *k, double *v) {
     if (!mla || !latent || !k || !v || !mla_dims_valid(&mla->cfg)) {
@@ -1539,8 +1642,8 @@ int wubu_mla_expand_kv(const WuBuMla *mla, const double *latent,
     const WuBuMlaCfg *cfg = &mla->cfg;
     if (!wubu_flex_all_finite(latent, cfg->d_latent)) return kFlexErrNonFinite;
     size_t nd = cfg->n_heads * cfg->d_head;
-    matvec(mla->w_uk, latent, k, nd, cfg->d_latent);
-    matvec(mla->w_uv, latent, v, nd, cfg->d_latent);
+    mla_matvec(mla->w_uk, latent, k, nd, cfg->d_latent);
+    mla_matvec(mla->w_uv, latent, v, nd, cfg->d_latent);
     if (!wubu_flex_all_finite(k, nd) || !wubu_flex_all_finite(v, nd)) {
         return kFlexErrNumeric;
     }
@@ -1550,12 +1653,19 @@ int wubu_mla_expand_kv(const WuBuMla *mla, const double *latent,
     return kFlexOk;
 }
 
+/* Absorbed dense projection: W_abs = W_up * W_down is packed into a
+ * 64-byte-aligned buffer before the runtime AVX2/AVX-512 matvec. */
 int wubu_mla_dense_kv(const WuBuMla *mla, const double *h, double *k, double *v) {
     if (!mla || !h || !k || !v || !mla_dims_valid(&mla->cfg)) return kFlexErrArgs;
     const WuBuMlaCfg *cfg = &mla->cfg;
     if (!wubu_flex_all_finite(h, cfg->d_model)) return kFlexErrNonFinite;
     size_t nd = cfg->n_heads * cfg->d_head;
-    double *absorbed = (double *)calloc(nd * cfg->d_model, sizeof(double));
+    if (nd > SIZE_MAX / cfg->d_model ||
+        nd * cfg->d_model > SIZE_MAX / sizeof(double)) {
+        return kFlexErrArgs;
+    }
+    double *absorbed = (double *)flex_aligned_calloc(nd * cfg->d_model
+                                                     * sizeof(double));
     if (!absorbed) return kFlexErrAlloc;
     /* Absorbed dense matrix: W_abs = W_up * W_down (MLA absorption identity). */
     for (size_t r = 0; r < nd; ++r) {
@@ -1568,7 +1678,7 @@ int wubu_mla_dense_kv(const WuBuMla *mla, const double *h, double *k, double *v)
             absorbed[r * cfg->d_model + j] = acc;
         }
     }
-    matvec(absorbed, h, k, nd, cfg->d_model);
+    mla_matvec(absorbed, h, k, nd, cfg->d_model);
     for (size_t r = 0; r < nd; ++r) {
         for (size_t j = 0; j < cfg->d_model; ++j) {
             double acc = 0.0;
@@ -1579,7 +1689,7 @@ int wubu_mla_dense_kv(const WuBuMla *mla, const double *h, double *k, double *v)
             absorbed[r * cfg->d_model + j] = acc;
         }
     }
-    matvec(absorbed, h, v, nd, cfg->d_model);
+    mla_matvec(absorbed, h, v, nd, cfg->d_model);
     free(absorbed);
     if (!wubu_flex_all_finite(k, nd) || !wubu_flex_all_finite(v, nd)) {
         return kFlexErrNumeric;
@@ -1671,55 +1781,156 @@ int wubu_mla_gyro_rope(const WuBuMla *mla, const double *key, size_t pos,
     return rc;
 }
 
-static void mla_lift(const WuBuMlaCfg *cfg, const double *x, double *out, size_t dim) {
-    double *tan = (double *)calloc(dim, sizeof(double));
-    if (!tan) {
-        memset(out, 0, dim * sizeof(double));
-        return;
-    }
+static void mla_lift_scratch(const WuBuMlaCfg *cfg, const double *x,
+                             double *out, size_t dim, double *tan) {
     int finite = wubu_flex_all_finite(x, dim);
     for (size_t i = 0; i < dim; ++i) {
         tan[i] = finite ? cfg->lift_scale * x[i] : 0.0;
     }
     wubu_flex_exp0(cfg->c, tan, out, dim);
     wubu_flex_ball_project(cfg->c, out, dim, cfg->ball_radius_sq);
-    free(tan);
+    for (size_t i = 0; i < dim; ++i) {
+        if (!isfinite(out[i])) out[i] = 0.0;
+    }
 }
 
 /* Cached compressed latent + decoupled RoPE key per token. This is the only
  * per-token state retained by the absorbed inference path: full expanded K/V
- * is never cached (cache elements = d_latent + d_rope). */
-typedef struct {
-    size_t n_tokens;
-    size_t d_latent;
-    size_t d_rope;
-    double *latent;
-    double *k_rope;
-} WuBuMlaLatentCache;
+ * is never cached (cache elements = d_latent + d_rope). Rows are padded to
+ * 8 doubles (64 bytes) so every row is 64-byte aligned and can be consumed as
+ * an aligned tile by the AVX2 / AVX-512 kernels. */
+#define MLA_KEY_TILE 32u
+#define MLA_ROW_ALIGN_DOUBLES 8u
 
-static void mla_latent_cache_free(WuBuMlaLatentCache *cache) {
-    if (!cache) return;
-    free(cache->latent);
-    free(cache->k_rope);
-    memset(cache, 0, sizeof(*cache));
+static size_t mla_pad_doubles(size_t n) {
+    return (n + (MLA_ROW_ALIGN_DOUBLES - 1u))
+         & ~(size_t)(MLA_ROW_ALIGN_DOUBLES - 1u);
 }
 
-static int mla_latent_cache_init(WuBuMlaLatentCache *cache,
-                                 const WuBuMlaCfg *cfg, size_t T) {
-    if (!cache || !cfg || T == 0) return kFlexErrArgs;
-    memset(cache, 0, sizeof(*cache));
-    if (T > SIZE_MAX / cfg->d_latent || T > SIZE_MAX / cfg->d_rope) {
+/* Caller-provided bounded scratch. Every sub-buffer is 64-byte aligned and
+ * packed into a single bounded allocation so the hot path performs zero heap
+ * allocations and reuses the same cache lines across T tokens and all heads. */
+typedef struct {
+    size_t tokens;
+    size_t nd;
+    size_t nq;
+    size_t dh;
+    size_t dl_stride;
+    size_t dr_stride;
+    double *q_tan;
+    double *qr;
+    double *kr;
+    double *q_ball;
+    double *q_log;
+    double *q_pos;
+    double *q_abs;
+    double *q_pos_pad;
+    double *scores;
+    double *weights;
+    double *mid;
+    double *vtan;
+    double *vball;
+    double *vacc;
+    double *lift_tan;
+    double *head_out;
+    double *tmp;
+    double *latent;
+    double *k_rope;
+    double *tile_latent;
+    double *tile_krope;
+} WuBuMlaScratch;
+
+static int mla_scratch_add(size_t *total, size_t count) {
+    if (!total) return kFlexErrArgs;
+    if (count > SIZE_MAX - *total) return kFlexErrArgs;
+    *total += count;
+    if (*total > (SIZE_MAX - 64u) / sizeof(double)) return kFlexErrArgs;
+    return kFlexOk;
+}
+
+size_t wubu_mla_forward_scratch_bytes(const WuBuMlaCfg *cfg, size_t T) {
+    if (!mla_dims_valid(cfg) || T == 0) return 0;
+    size_t nd = cfg->n_heads * cfg->d_head;
+    size_t nq = cfg->n_heads * cfg->d_rope;
+    size_t dl = mla_pad_doubles(cfg->d_latent);
+    size_t dr = mla_pad_doubles(cfg->d_rope);
+    if (T > SIZE_MAX / dl || T > SIZE_MAX / dr || T > SIZE_MAX / nd ||
+        T > SIZE_MAX / nq) {
+        return 0;
+    }
+    size_t total = 0;
+    const size_t counts[] = {
+        nd, nq, cfg->d_rope, T * nd, T * nd, T * nq,
+        dl, dr, T, T, cfg->d_head, cfg->d_head, cfg->d_head,
+        cfg->d_head, cfg->d_head, nd, cfg->d_head,
+        T * dl, T * dr, (size_t)MLA_KEY_TILE * dl,
+        (size_t)MLA_KEY_TILE * dr
+    };
+    for (size_t i = 0; i < sizeof(counts) / sizeof(counts[0]); ++i) {
+        total = (total + (MLA_ROW_ALIGN_DOUBLES - 1u))
+              & ~(size_t)(MLA_ROW_ALIGN_DOUBLES - 1u);
+        if (mla_scratch_add(&total, counts[i]) != kFlexOk) return 0;
+    }
+    return total * sizeof(double) + 64u;
+}
+
+static int mla_scratch_bind(void *scratch, size_t scratch_bytes,
+                            const WuBuMlaCfg *cfg, size_t T,
+                            WuBuMlaScratch *ws) {
+    if (!scratch || !ws || !mla_dims_valid(cfg) || T == 0) return kFlexErrArgs;
+    memset(ws, 0, sizeof(*ws));
+    uintptr_t addr = (uintptr_t)scratch;
+    uintptr_t aligned = (addr + 63u) & ~(uintptr_t)63u;
+    size_t pad = (size_t)(aligned - addr);
+    if (pad > scratch_bytes) return kFlexErrArgs;
+    size_t avail = scratch_bytes - pad;
+    size_t nd = cfg->n_heads * cfg->d_head;
+    size_t nq = cfg->n_heads * cfg->d_rope;
+    size_t dl = mla_pad_doubles(cfg->d_latent);
+    size_t dr = mla_pad_doubles(cfg->d_rope);
+    if (T > SIZE_MAX / dl || T > SIZE_MAX / dr || T > SIZE_MAX / nd ||
+        T > SIZE_MAX / nq) {
         return kFlexErrArgs;
     }
-    cache->n_tokens = T;
-    cache->d_latent = cfg->d_latent;
-    cache->d_rope = cfg->d_rope;
-    cache->latent = (double *)calloc(T * cfg->d_latent, sizeof(double));
-    cache->k_rope = (double *)calloc(T * cfg->d_rope, sizeof(double));
-    if (!cache->latent || !cache->k_rope) {
-        mla_latent_cache_free(cache);
-        return kFlexErrAlloc;
-    }
+    size_t off = 0;
+    double *base = (double *)(uintptr_t)aligned;
+#define MLA_BIND(field, count)                                              \
+    do {                                                                    \
+        off = (off + (MLA_ROW_ALIGN_DOUBLES - 1u))                          \
+            & ~(size_t)(MLA_ROW_ALIGN_DOUBLES - 1u);                        \
+        if ((count) > SIZE_MAX - off) return kFlexErrCap;                   \
+        ws->field = base + off;                                             \
+        off += (count);                                                     \
+    } while (0)
+    MLA_BIND(q_tan, nd);
+    MLA_BIND(qr, nq);
+    MLA_BIND(kr, cfg->d_rope);
+    MLA_BIND(q_ball, T * nd);
+    MLA_BIND(q_log, T * nd);
+    MLA_BIND(q_pos, T * nq);
+    MLA_BIND(q_abs, dl);
+    MLA_BIND(q_pos_pad, dr);
+    MLA_BIND(scores, T);
+    MLA_BIND(weights, T);
+    MLA_BIND(mid, cfg->d_head);
+    MLA_BIND(vtan, cfg->d_head);
+    MLA_BIND(vball, cfg->d_head);
+    MLA_BIND(vacc, cfg->d_head);
+    MLA_BIND(lift_tan, cfg->d_head);
+    MLA_BIND(head_out, nd);
+    MLA_BIND(tmp, cfg->d_head);
+    MLA_BIND(latent, T * dl);
+    MLA_BIND(k_rope, T * dr);
+    MLA_BIND(tile_latent, (size_t)MLA_KEY_TILE * dl);
+    MLA_BIND(tile_krope, (size_t)MLA_KEY_TILE * dr);
+#undef MLA_BIND
+    if (off > avail / sizeof(double)) return kFlexErrCap;
+    ws->tokens = T;
+    ws->nd = nd;
+    ws->nq = nq;
+    ws->dh = cfg->d_head;
+    ws->dl_stride = dl;
+    ws->dr_stride = dr;
     return kFlexOk;
 }
 
@@ -1741,29 +1952,141 @@ static int mla_weights_finite(const WuBuMla *mla) {
            wubu_flex_all_finite(mla->w_o, cfg->d_model * nd);
 }
 
+/* ---- Tiled absorbed score kernels (scalar oracle + AVX2 + AVX-512) ----- */
+
+/* Scalar oracle: accumulates content and position dots per key. All vector
+ * kernels below are bit-for-bit checked against this loop in the self-test. */
+static void mla_scores_tile_scalar(const double *q_abs, const double *q_pos,
+                                   const double *latents, size_t latent_stride,
+                                   const double *k_rope, size_t rope_stride,
+                                   size_t nkeys, size_t dl, size_t dr,
+                                   double cscale, double pscale,
+                                   double *out) {
+    for (size_t s = 0; s < nkeys; ++s) {
+        const double *z = latents + s * latent_stride;
+        const double *k = k_rope + s * rope_stride;
+        double c = 0.0;
+        for (size_t p = 0; p < dl; ++p) c += q_abs[p] * z[p];
+        double pos = 0.0;
+        for (size_t p2 = 0; p2 < dr; ++p2) pos += q_pos[p2] * k[p2];
+        out[s] = c * cscale + pos * pscale;
+    }
+}
+
+#if WUBU_FLEX_X86_SIMD
+__attribute__((target("avx2")))
+static void mla_scores_tile_avx2(const double *q_abs, const double *q_pos,
+                                 const double *latents, size_t latent_stride,
+                                 const double *k_rope, size_t rope_stride,
+                                 size_t nkeys, size_t dl, size_t dr,
+                                 double cscale, double pscale, double *out) {
+    for (size_t s = 0; s < nkeys; ++s) {
+        const double *z = latents + s * latent_stride;
+        const double *k = k_rope + s * rope_stride;
+        __m256d ac = _mm256_setzero_pd();
+        size_t p = 0;
+        for (; p + 4 <= dl; p += 4) {
+            ac = _mm256_add_pd(ac, _mm256_mul_pd(_mm256_load_pd(q_abs + p),
+                                                 _mm256_load_pd(z + p)));
+        }
+        double lc[4];
+        _mm256_storeu_pd(lc, ac);
+        double c = (lc[0] + lc[1]) + (lc[2] + lc[3]);
+        for (; p < dl; ++p) c += q_abs[p] * z[p];
+        __m256d ap = _mm256_setzero_pd();
+        size_t q = 0;
+        for (; q + 4 <= dr; q += 4) {
+            ap = _mm256_add_pd(ap, _mm256_mul_pd(_mm256_load_pd(q_pos + q),
+                                                 _mm256_load_pd(k + q)));
+        }
+        double lp[4];
+        _mm256_storeu_pd(lp, ap);
+        double pos = (lp[0] + lp[1]) + (lp[2] + lp[3]);
+        for (; q < dr; ++q) pos += q_pos[q] * k[q];
+        out[s] = c * cscale + pos * pscale;
+    }
+}
+
+__attribute__((target("avx512f")))
+static void mla_scores_tile_avx512(const double *q_abs, const double *q_pos,
+                                   const double *latents, size_t latent_stride,
+                                   const double *k_rope, size_t rope_stride,
+                                   size_t nkeys, size_t dl, size_t dr,
+                                   double cscale, double pscale, double *out) {
+    for (size_t s = 0; s < nkeys; ++s) {
+        const double *z = latents + s * latent_stride;
+        const double *k = k_rope + s * rope_stride;
+        __m512d ac = _mm512_setzero_pd();
+        size_t p = 0;
+        for (; p + 8 <= dl; p += 8) {
+            ac = _mm512_add_pd(ac, _mm512_mul_pd(_mm512_load_pd(q_abs + p),
+                                                 _mm512_load_pd(z + p)));
+        }
+        double lc[8];
+        _mm512_storeu_pd(lc, ac);
+        double c = ((lc[0] + lc[1]) + (lc[2] + lc[3]))
+                 + ((lc[4] + lc[5]) + (lc[6] + lc[7]));
+        for (; p < dl; ++p) c += q_abs[p] * z[p];
+        __m512d ap = _mm512_setzero_pd();
+        size_t q = 0;
+        for (; q + 8 <= dr; q += 8) {
+            ap = _mm512_add_pd(ap, _mm512_mul_pd(_mm512_load_pd(q_pos + q),
+                                                 _mm512_load_pd(k + q)));
+        }
+        double lp[8];
+        _mm512_storeu_pd(lp, ap);
+        double pos = ((lp[0] + lp[1]) + (lp[2] + lp[3]))
+                   + ((lp[4] + lp[5]) + (lp[6] + lp[7]));
+        for (; q < dr; ++q) pos += q_pos[q] * k[q];
+        out[s] = c * cscale + pos * pscale;
+    }
+}
+#endif /* WUBU_FLEX_X86_SIMD */
+
+static void mla_scores_tile_dispatch(const double *q_abs, const double *q_pos,
+                                     const double *latents,
+                                     size_t latent_stride,
+                                     const double *k_rope, size_t rope_stride,
+                                     size_t nkeys, size_t dl, size_t dr,
+                                     double cscale, double pscale,
+                                     double *out) {
+#if WUBU_FLEX_X86_SIMD
+    int level = flex_isa_level();
+    if (level == kFlexIsaAvx512 && (dl >= 8 || dr >= 8)) {
+        mla_scores_tile_avx512(q_abs, q_pos, latents, latent_stride, k_rope,
+                               rope_stride, nkeys, dl, dr, cscale, pscale, out);
+        return;
+    }
+    if (level >= kFlexIsaAvx2 && (dl >= 4 || dr >= 4)) {
+        mla_scores_tile_avx2(q_abs, q_pos, latents, latent_stride, k_rope,
+                             rope_stride, nkeys, dl, dr, cscale, pscale, out);
+        return;
+    }
+#endif
+    mla_scores_tile_scalar(q_abs, q_pos, latents, latent_stride, k_rope,
+                           rope_stride, nkeys, dl, dr, cscale, pscale, out);
+}
+
 /* Absorbed value midpoint: rebuild one head's value ball points from cached
  * latents on demand and accumulate the weighted Einstein midpoint without
- * materialising a full T x n_heads*d_head K/V cache. */
-static int mla_absorbed_midpoint(const WuBuMlaCfg *cfg, const WuBuMla *mla,
-                                 const double *latents, size_t nkeys,
-                                 size_t head, const double *weights,
-                                 double *out) {
+ * materialising a full T x n_heads*d_head K/V cache. Uses caller-supplied
+ * bounded scratch buffers (zero allocations on this hot path). */
+static int mla_absorbed_midpoint_scratch(const WuBuMlaCfg *cfg,
+                                         const WuBuMla *mla,
+                                         const double *latents,
+                                         size_t latent_stride, size_t nkeys,
+                                         size_t head, const double *weights,
+                                         double *out, double *vtan,
+                                         double *vball, double *acc) {
     size_t dh = cfg->d_head;
     size_t dl = cfg->d_latent;
-    double *acc = (double *)calloc(dh, sizeof(double));
-    double *vtan = (double *)calloc(dh, sizeof(double));
-    double *vball = (double *)calloc(dh, sizeof(double));
-    if (!acc || !vtan || !vball) {
-        free(acc); free(vtan); free(vball);
-        return kFlexErrAlloc;
-    }
+    memset(acc, 0, dh * sizeof(double));
     double wsum = 0.0;
     for (size_t s = 0; s < nkeys; ++s) {
-        const double *z = latents + s * dl;
+        const double *z = latents + s * latent_stride;
         for (size_t r = 0; r < dh; ++r) {
             const double *wrow = mla->w_uv + (head * dh + r) * dl;
-            double a = 0.0;
-            for (size_t p = 0; p < dl; ++p) a += wrow[p] * z[p];
+            double a = flex_dot_small(wrow, z, dl);
             vtan[r] = a * cfg->lift_scale;
         }
         wubu_flex_exp0(cfg->c, vtan, vball, dh);
@@ -1794,12 +2117,17 @@ static int mla_absorbed_midpoint(const WuBuMlaCfg *cfg, const WuBuMla *mla,
             }
         }
     }
-    free(acc); free(vtan); free(vball);
     return rc;
 }
 
-int wubu_mla_forward(const WuBuMla *mla, const double *h, size_t T,
-                     double *out, double *out_max_bn2) {
+/* Scratch-driven absorbed MLA forward: caches only compressed latents plus
+ * decoupled RoPE keys, packs key tiles into 64-byte-aligned buffers, and runs
+ * the runtime AVX2 / AVX-512 score kernels behind the ISA dispatcher. The
+ * caller supplies a bounded scratch buffer (see wubu_mla_forward_scratch_bytes)
+ * so the decode/prefill hot path performs zero heap allocations. */
+int wubu_mla_forward_scratch(const WuBuMla *mla, const double *h, size_t T,
+                             double *out, double *out_max_bn2,
+                             void *scratch, size_t scratch_bytes) {
     if (!mla || !h || !out || T == 0 || !mla_dims_valid(&mla->cfg)) {
         return kFlexErrArgs;
     }
@@ -1819,128 +2147,138 @@ int wubu_mla_forward(const WuBuMla *mla, const double *h, size_t T,
     if (!mla_weights_finite(mla)) return kFlexErrNonFinite;
     if (!wubu_flex_all_finite(h, T * dm)) return kFlexErrNonFinite;
 
-    int rc = kFlexErrNumeric;
-    WuBuMlaLatentCache cache;
-    memset(&cache, 0, sizeof(cache));
-    double *q_tan = NULL, *qr = NULL, *kr = NULL;
-    double *q_ball = NULL, *q_log = NULL, *q_pos = NULL;
-    double *q_abs = NULL, *scores = NULL, *weights = NULL, *mid = NULL;
-    double *head_out = NULL, *tmp = NULL;
+    WuBuMlaScratch ws;
+    int brc = mla_scratch_bind(scratch, scratch_bytes, cfg, T, &ws);
+    if (brc != kFlexOk) return brc;
 
-    if (mla_latent_cache_init(&cache, cfg, T) != kFlexOk) {
-        return kFlexErrAlloc;
-    }
-    q_tan   = (double *)calloc(nd, sizeof(double));
-    qr      = (double *)calloc(nq, sizeof(double));
-    kr      = (double *)calloc(dr, sizeof(double));
-    q_ball  = (double *)calloc(T * nd, sizeof(double));
-    q_log   = (double *)calloc(T * nd, sizeof(double));
-    q_pos   = (double *)calloc(T * nq, sizeof(double));
-    q_abs   = (double *)calloc(dl, sizeof(double));
-    scores  = (double *)calloc(T, sizeof(double));
-    weights = (double *)calloc(T, sizeof(double));
-    mid     = (double *)calloc(dh, sizeof(double));
-    head_out = (double *)calloc(nd, sizeof(double));
-    tmp     = (double *)calloc(dh, sizeof(double));
-    if (!q_tan || !qr || !kr || !q_ball || !q_log || !q_pos || !q_abs ||
-        !scores || !weights || !mid || !head_out || !tmp) {
-        rc = kFlexErrAlloc;
-        goto cleanup;
-    }
+    double max_bn2 = 0.0;
+    double limit_sq = mla_norm_limit_sq(cfg);
 
     /* Prefill: cache only compressed latents and decoupled RoPE keys. */
-    double max_bn2 = 0.0;
     for (size_t t = 0; t < T; ++t) {
         const double *ht = h + t * dm;
-        double *zt = cache.latent + t * dl;
-        matvec(mla->w_dkv, ht, zt, dl, dm);
-        if (!wubu_flex_all_finite(zt, dl)) { rc = kFlexErrNumeric; goto cleanup; }
-        flex_clamp_norm_sq(zt, dl, mla_norm_limit_sq(cfg));
+        double *zt = ws.latent + t * ws.dl_stride;
+        mla_matvec(mla->w_dkv, ht, zt, dl, dm);
+        for (size_t p = dl; p < ws.dl_stride; ++p) zt[p] = 0.0;
+        if (!wubu_flex_all_finite(zt, dl)) return kFlexErrNumeric;
+        flex_clamp_norm_sq(zt, dl, limit_sq);
 
-        matvec(mla->w_kr, ht, kr, dr, dm);
-        if (wubu_mla_gyro_rope_tangent(cfg, kr, t,
-                                       cache.k_rope + t * dr) != kFlexOk) {
-            rc = kFlexErrNumeric;
-            goto cleanup;
+        mla_matvec(mla->w_kr, ht, ws.kr, dr, dm);
+        if (wubu_mla_gyro_rope_tangent(cfg, ws.kr, t,
+                                       ws.k_rope + t * ws.dr_stride) != kFlexOk) {
+            return kFlexErrNumeric;
         }
+        double *krope = ws.k_rope + t * ws.dr_stride;
+        for (size_t p = dr; p < ws.dr_stride; ++p) krope[p] = 0.0;
 
-        matvec(mla->w_q, ht, q_tan, nd, dm);
-        matvec(mla->w_qr, ht, qr, nq, dm);
+        mla_matvec(mla->w_q, ht, ws.q_tan, nd, dm);
+        mla_matvec(mla->w_qr, ht, ws.qr, nq, dm);
         for (size_t i = 0; i < nh; ++i) {
-            if (wubu_mla_gyro_rope_tangent(cfg, qr + i * dr, t,
-                                           q_pos + t * nq + i * dr) != kFlexOk) {
-                rc = kFlexErrNumeric;
-                goto cleanup;
+            if (wubu_mla_gyro_rope_tangent(cfg, ws.qr + i * dr, t,
+                                           ws.q_pos + t * nq + i * dr) != kFlexOk) {
+                return kFlexErrNumeric;
             }
-            double *qb = q_ball + t * nd + i * dh;
-            mla_lift(cfg, q_tan + i * dh, qb, dh);
-            wubu_flex_log0(cfg->c, qb, q_log + t * nd + i * dh, dh);
+            double *qb = ws.q_ball + t * nd + i * dh;
+            mla_lift_scratch(cfg, ws.q_tan + i * dh, qb, dh, ws.lift_tan);
+            wubu_flex_log0(cfg->c, qb, ws.q_log + t * nd + i * dh, dh);
             double n1 = wubu_flex_norm_sq(qb, dh);
             if (n1 > max_bn2) max_bn2 = n1;
         }
     }
 
+    /* Hoisted invariants: scale factors and strides are constant per call. */
     double inv_sqrt_dh = 1.0 / sqrt((double)dh);
     double inv_sqrt_dr = 1.0 / sqrt((double)dr);
+    double cscale = cfg->content_scale * inv_sqrt_dh;
+    double pscale = cfg->position_scale * inv_sqrt_dr;
+
     for (size_t t = 0; t < T; ++t) {
+        size_t nkeys = cfg->causal ? (t + 1) : T;
         for (size_t i = 0; i < nh; ++i) {
-            size_t nkeys = cfg->causal ? (t + 1) : T;
-            const double *qlog = q_log + t * nd + i * dh;
-            const double *qp = q_pos + t * nq + i * dr;
+            const double *qlog = ws.q_log + t * nd + i * dh;
+            const double *qp = ws.q_pos + t * nq + i * dr;
             /* Absorbed query projection: q_abs = W_uk^T q_log (d_latent). */
             for (size_t p = 0; p < dl; ++p) {
                 double acc = 0.0;
                 for (size_t r = 0; r < dh; ++r) {
                     acc += mla->w_uk[(i * dh + r) * dl + p] * qlog[r];
                 }
-                q_abs[p] = isfinite(acc) ? acc : 0.0;
+                ws.q_abs[p] = isfinite(acc) ? acc : 0.0;
+            }
+            for (size_t p = dl; p < ws.dl_stride; ++p) ws.q_abs[p] = 0.0;
+            for (size_t p = 0; p < dr; ++p) ws.q_pos_pad[p] = qp[p];
+            for (size_t p = dr; p < ws.dr_stride; ++p) ws.q_pos_pad[p] = 0.0;
+
+            /* Blocked key reduction in 64-byte-aligned tiles for cache reuse. */
+            for (size_t s0 = 0; s0 < nkeys; s0 += MLA_KEY_TILE) {
+                size_t nt = nkeys - s0;
+                if (nt > MLA_KEY_TILE) nt = MLA_KEY_TILE;
+                for (size_t k = 0; k < nt; ++k) {
+                    memcpy(ws.tile_latent + k * ws.dl_stride,
+                           ws.latent + (s0 + k) * ws.dl_stride,
+                           ws.dl_stride * sizeof(double));
+                    memcpy(ws.tile_krope + k * ws.dr_stride,
+                           ws.k_rope + (s0 + k) * ws.dr_stride,
+                           ws.dr_stride * sizeof(double));
+                }
+                mla_scores_tile_dispatch(ws.q_abs, ws.q_pos_pad, ws.tile_latent,
+                                         ws.dl_stride, ws.tile_krope,
+                                         ws.dr_stride, nt, dl, dr, cscale,
+                                         pscale, ws.scores + s0);
             }
             bool saturated = false;
             for (size_t s = 0; s < nkeys; ++s) {
-                const double *zs = cache.latent + s * dl;
-                const double *kp = cache.k_rope + s * dr;
-                double content = wubu_flex_dot(q_abs, zs, dl)
-                               * cfg->content_scale * inv_sqrt_dh;
-                double position = wubu_flex_dot(qp, kp, dr)
-                                * cfg->position_scale * inv_sqrt_dr;
-                double score = content + position;
-                if (!isfinite(score)) {
+                if (!isfinite(ws.scores[s])) {
                     saturated = true;
-                    score = 0.0;
+                    ws.scores[s] = 0.0;
                 }
-                scores[s] = score;
             }
             if (saturated) {
                 /* Conformal recovery shrinks rotated tangents near the rim. */
-                double nu = flex_conformal_scale(cfg->c, q_ball + t * nd + i * dh, dh);
-                for (size_t s = 0; s < nkeys; ++s) scores[s] *= nu;
+                double nu = flex_conformal_scale(cfg->c,
+                                                 ws.q_ball + t * nd + i * dh,
+                                                 dh);
+                for (size_t s = 0; s < nkeys; ++s) ws.scores[s] *= nu;
             }
-            if (softmax_stable(scores, nkeys, weights) != 0) goto cleanup;
-            if (mla_absorbed_midpoint(cfg, mla, cache.latent, nkeys, i,
-                                      weights, mid) != kFlexOk) {
-                goto cleanup;
+            if (softmax_stable(ws.scores, nkeys, ws.weights) != 0) {
+                return kFlexErrNumeric;
             }
-            double nmid = wubu_flex_norm_sq(mid, dh);
+            if (mla_absorbed_midpoint_scratch(cfg, mla, ws.latent,
+                                              ws.dl_stride, nkeys, i,
+                                              ws.weights, ws.mid, ws.vtan,
+                                              ws.vball, ws.vacc) != kFlexOk) {
+                return kFlexErrNumeric;
+            }
+            double nmid = wubu_flex_norm_sq(ws.mid, dh);
             if (nmid > max_bn2) max_bn2 = nmid;
-            wubu_flex_log0(cfg->c, mid, tmp, dh);
-            for (size_t j = 0; j < dh; ++j) head_out[i * dh + j] = tmp[j];
+            wubu_flex_log0(cfg->c, ws.mid, ws.tmp, dh);
+            for (size_t j = 0; j < dh; ++j) ws.head_out[i * dh + j] = ws.tmp[j];
         }
-        matvec(mla->w_o, head_out, out + t * dm, dm, nd);
+        mla_matvec(mla->w_o, ws.head_out, out + t * dm, dm, nd);
     }
     if (!wubu_flex_all_finite(out, T * dm)) {
         memset(out, 0, T * dm * sizeof(double));
-        rc = kFlexErrNumeric;
-        goto cleanup;
+        return kFlexErrNumeric;
     }
     if (out_max_bn2) *out_max_bn2 = max_bn2;
-    rc = kFlexOk;
+    return kFlexOk;
+}
 
-cleanup:
-    mla_latent_cache_free(&cache);
-    free(q_tan); free(qr); free(kr);
-    free(q_ball); free(q_log); free(q_pos);
-    free(q_abs); free(scores); free(weights); free(mid);
-    free(head_out); free(tmp);
+/* Runtime AVX2/AVX-512-dispatched absorbed MLA forward with a bounded
+ * 64-byte-aligned scratch buffer allocated once per call (reuse the scratch
+ * variant to eliminate even this allocation). */
+int wubu_mla_forward(const WuBuMla *mla, const double *h, size_t T,
+                     double *out, double *out_max_bn2) {
+    if (!mla || !h || !out || T == 0 || !mla_dims_valid(&mla->cfg)) {
+        return kFlexErrArgs;
+    }
+    size_t bytes = wubu_mla_forward_scratch_bytes(&mla->cfg, T);
+    if (bytes == 0) return kFlexErrArgs;
+    void *scratch = flex_aligned_calloc(bytes);
+    if (!scratch) return kFlexErrAlloc;
+    int rc = wubu_mla_forward_scratch(mla, h, T, out, out_max_bn2, scratch,
+                                      bytes);
+    free(scratch);
     return rc;
 }
 
@@ -2088,8 +2426,64 @@ int wubu_mtp_zero_grad(WuBuMtp *m) {
     return kFlexOk;
 }
 
-static int mtp_compute(WuBuMtp *m, const uint32_t *tokens, size_t T,
-                       double *out_loss, double *out_per_head, int need_grad) {
+#define MTP_VOCAB_TILE 64u
+
+/* Bounded scratch bound to 64-byte-aligned packed buffers: [T x d_model]
+ * hidden (and gradient), vocabulary logits and probabilities. */
+typedef struct {
+    size_t T;
+    size_t d_stride;
+    double *hidden;
+    double *g_hidden;
+    double *logits;
+    double *probs;
+} WuBuMtpScratch;
+
+size_t wubu_mtp_scratch_bytes(const WuBuMtpCfg *cfg, size_t T) {
+    if (!mtp_dims_valid(cfg) || T == 0) return 0;
+    size_t ds = mla_pad_doubles(cfg->d_model);
+    if (T > SIZE_MAX / ds) return 0;
+    size_t td = T * ds;
+    if (td > (SIZE_MAX - 64u) / sizeof(double) / 2u) return 0;
+    size_t doubles = 2u * td + 2u * cfg->vocab_size;
+    if (doubles > (SIZE_MAX - 64u) / sizeof(double)) return 0;
+    return doubles * sizeof(double) + 64u;
+}
+
+static int mtp_scratch_bind(void *scratch, size_t scratch_bytes,
+                            const WuBuMtpCfg *cfg, size_t T,
+                            WuBuMtpScratch *ws) {
+    if (!scratch || !ws || !mtp_dims_valid(cfg) || T == 0) return kFlexErrArgs;
+    memset(ws, 0, sizeof(*ws));
+    uintptr_t addr = (uintptr_t)scratch;
+    uintptr_t aligned = (addr + 63u) & ~(uintptr_t)63u;
+    size_t pad = (size_t)(aligned - addr);
+    if (pad > scratch_bytes) return kFlexErrArgs;
+    size_t avail = scratch_bytes - pad;
+    size_t ds = mla_pad_doubles(cfg->d_model);
+    if (T > SIZE_MAX / ds) return kFlexErrArgs;
+    size_t td = T * ds;
+    size_t V = cfg->vocab_size;
+    size_t need = 2u * td + 2u * V;
+    if (need > avail / sizeof(double)) return kFlexErrCap;
+    double *p = (double *)(uintptr_t)aligned;
+    ws->hidden = p; p += td;
+    ws->g_hidden = p; p += td;
+    ws->logits = p; p += V;
+    ws->probs = p;
+    ws->T = T;
+    ws->d_stride = ds;
+    return kFlexOk;
+}
+
+/* Scratch-driven MTP forward/loss: runtime AVX2 / AVX-512 kernels for the
+ * small head/latent dot products, vocab tiling for cache reuse, 64-byte
+ * aligned packed hidden buffers, and total-variation / entropy / acceptance
+ * telemetry per horizon. Zero heap allocations inside this hot path. */
+static int mtp_compute_scratch(WuBuMtp *m, const uint32_t *tokens, size_t T,
+                               double *out_loss, double *out_per_head,
+                               int need_grad, void *scratch,
+                               size_t scratch_bytes) {
     if (!m || !tokens || T == 0 || !mtp_dims_valid(&m->cfg)) return kFlexErrArgs;
     if (!mtp_params_finite(m)) return kFlexErrNonFinite;
     const WuBuMtpCfg *cfg = &m->cfg;
@@ -2101,32 +2495,31 @@ static int mtp_compute(WuBuMtp *m, const uint32_t *tokens, size_t T,
     for (size_t t = 0; t < T; ++t) {
         if (tokens[t] >= V) return kFlexErrArgs;
     }
-    double *hidden = (double *)calloc(T * d, sizeof(double));
-    double *g_hidden = need_grad ? (double *)calloc(T * d, sizeof(double)) : NULL;
-    double *logits = (double *)calloc(V, sizeof(double));
-    double *probs = (double *)calloc(V, sizeof(double));
-    if (!hidden || !logits || !probs || (need_grad && !g_hidden)) {
-        free(hidden); free(g_hidden); free(logits); free(probs);
-        return kFlexErrAlloc;
-    }
+    WuBuMtpScratch ws;
+    int brc = mtp_scratch_bind(scratch, scratch_bytes, cfg, T, &ws);
+    if (brc != kFlexOk) return brc;
+    size_t ds = ws.d_stride;
+    double *hidden = ws.hidden;
+    double *g_hidden = ws.g_hidden;
+    double *logits = ws.logits;
+    double *probs = ws.probs;
 
     /* Causal multi-token context: hidden state at t mixes the current token
      * embedding with a learned depthwise kernel over the preceding W tokens. */
     for (size_t t = 0; t < T; ++t) {
         const double *e_cur = m->embed + (size_t)tokens[t] * d;
-        double *h_t = hidden + t * d;
+        double *h_t = hidden + t * ds;
         for (size_t j = 0; j < d; ++j) h_t[j] = e_cur[j];
+        for (size_t j = d; j < ds; ++j) h_t[j] = 0.0;
         size_t wmax = (W < t) ? W : t;
         for (size_t w = 1; w <= wmax; ++w) {
             const double *e_prev = m->embed + (size_t)tokens[t - w] * d;
             const double *cw = m->ctx_w + (w - 1) * d;
-            for (size_t j = 0; j < d; ++j) h_t[j] += cw[j] * e_prev[j];
+            flex_hadamard_fma(h_t, cw, e_prev, d);
         }
+        if (!wubu_flex_all_finite(h_t, d)) return kFlexErrNumeric;
     }
-    if (!wubu_flex_all_finite(hidden, T * d)) {
-        free(hidden); free(g_hidden); free(logits); free(probs);
-        return kFlexErrNumeric;
-    }
+    if (need_grad) memset(g_hidden, 0, T * ds * sizeof(double));
 
     memset(&g_mtp_telemetry, 0, sizeof(g_mtp_telemetry));
     g_mtp_telemetry.n_heads = H < 32 ? H : (size_t)32;
@@ -2155,20 +2548,21 @@ static int mtp_compute(WuBuMtp *m, const uint32_t *tokens, size_t T,
         double head_accept = 0.0;
         double scale = cfg->loss_weight / (double)H / (double)N;
         for (size_t t = 0; t < N; ++t) {
-            const double *hidden_t = hidden + t * d;
-            for (size_t v = 0; v < V; ++v) {
-                const double *row = m->w_head + (h * V + v) * d;
-                double z = m->b_head[h * V + v] + wubu_flex_dot(row, hidden_t, d);
-                if (!isfinite(z)) {
-                    free(hidden); free(g_hidden); free(logits); free(probs);
-                    return kFlexErrNumeric;
+            const double *hidden_t = hidden + t * ds;
+            /* Tiled vocabulary projection: reuse the packed hidden row across
+             * each block of output rows. */
+            for (size_t v0 = 0; v0 < V; v0 += MTP_VOCAB_TILE) {
+                size_t v1 = v0 + MTP_VOCAB_TILE;
+                if (v1 > V) v1 = V;
+                for (size_t v = v0; v < v1; ++v) {
+                    const double *row = m->w_head + (h * V + v) * d;
+                    double z = m->b_head[h * V + v]
+                             + flex_dot_small(row, hidden_t, d);
+                    if (!isfinite(z)) return kFlexErrNumeric;
+                    logits[v] = z;
                 }
-                logits[v] = z;
             }
-            if (softmax_stable(logits, V, probs) != 0) {
-                free(hidden); free(g_hidden); free(logits); free(probs);
-                return kFlexErrNumeric;
-            }
+            if (softmax_stable(logits, V, probs) != 0) return kFlexErrNumeric;
             uint32_t target = tokens[t + offset];
             double pt = probs[target];
             if (pt < 1e-300) pt = 1e-300;
@@ -2185,18 +2579,20 @@ static int mtp_compute(WuBuMtp *m, const uint32_t *tokens, size_t T,
             head_entropy += entropy;
             head_accept += probs[target];
             if (need_grad) {
-                double *gh = g_hidden + t * d;
+                double *gh = g_hidden + t * ds;
                 double dcoef = (tv_w > 0.0)
                              ? ((1.0 - tv_w) + tv_w * probs[target]) : 1.0;
-                for (size_t v = 0; v < V; ++v) {
-                    double dl = (probs[v] - (v == (size_t)target ? 1.0 : 0.0))
-                              * scale * dcoef;
-                    m->g_b_head[h * V + v] += dl;
-                    double *grow = m->g_w_head + (h * V + v) * d;
-                    const double *wrow = m->w_head + (h * V + v) * d;
-                    for (size_t j = 0; j < d; ++j) {
-                        grow[j] += dl * hidden_t[j];
-                        gh[j] += dl * wrow[j];
+                for (size_t v0 = 0; v0 < V; v0 += MTP_VOCAB_TILE) {
+                    size_t v1 = v0 + MTP_VOCAB_TILE;
+                    if (v1 > V) v1 = V;
+                    for (size_t v = v0; v < v1; ++v) {
+                        double dl = (probs[v] - (v == (size_t)target ? 1.0 : 0.0))
+                                  * scale * dcoef;
+                        m->g_b_head[h * V + v] += dl;
+                        double *grow = m->g_w_head + (h * V + v) * d;
+                        const double *wrow = m->w_head + (h * V + v) * d;
+                        flex_axpy(grow, hidden_t, dl, d);
+                        flex_axpy(gh, wrow, dl, d);
                     }
                 }
             }
@@ -2216,45 +2612,73 @@ static int mtp_compute(WuBuMtp *m, const uint32_t *tokens, size_t T,
     /* Backpropagate the causal context mixing into embeddings and kernel. */
     if (need_grad) {
         for (size_t t = 0; t < T; ++t) {
-            const double *gh = g_hidden + t * d;
+            const double *gh = g_hidden + t * ds;
             double *ge_cur = m->g_embed + (size_t)tokens[t] * d;
-            for (size_t j = 0; j < d; ++j) ge_cur[j] += gh[j];
+            flex_axpy(ge_cur, gh, 1.0, d);
             size_t wmax = (W < t) ? W : t;
             for (size_t w = 1; w <= wmax; ++w) {
                 const double *e_prev = m->embed + (size_t)tokens[t - w] * d;
                 const double *cw = m->ctx_w + (w - 1) * d;
                 double *gcw = m->g_ctx_w + (w - 1) * d;
                 double *ge_prev = m->g_embed + (size_t)tokens[t - w] * d;
-                for (size_t j = 0; j < d; ++j) {
-                    gcw[j] += gh[j] * e_prev[j];
-                    ge_prev[j] += gh[j] * cw[j];
-                }
+                flex_hadamard_fma(gcw, gh, e_prev, d);
+                flex_hadamard_fma(ge_prev, gh, cw, d);
             }
         }
     }
 
-    free(hidden);
-    free(g_hidden);
-    free(logits);
-    free(probs);
     if (!any_head) return kFlexErrArgs;
     if (!isfinite(total)) return kFlexErrNumeric;
     if (out_loss) *out_loss = total;
     return kFlexOk;
 }
 
+/* Runtime AVX2/AVX-512-dispatched MTP forward with bounded 64-byte-aligned
+ * packed scratch (no per-call internal buffer allocations). */
+int wubu_mtp_forward_scratch(const WuBuMtp *m, const uint32_t *tokens, size_t T,
+                             double *out_loss, double *out_per_head,
+                             void *scratch, size_t scratch_bytes) {
+    if (!m || !tokens || T == 0 || !mtp_dims_valid(&m->cfg)) return kFlexErrArgs;
+    WuBuMtp *mut = (WuBuMtp *)m; /* never writes gradients when need_grad = 0 */
+    return mtp_compute_scratch(mut, tokens, T, out_loss, out_per_head, 0,
+                               scratch, scratch_bytes);
+}
+
+/* Runtime AVX2/AVX-512-dispatched MTP loss+grad with the same packed scratch
+ * contract; gradients are accumulated into 64-byte aligned parameter rows. */
+int wubu_mtp_loss_and_grad_scratch(WuBuMtp *m, const uint32_t *tokens, size_t T,
+                                   double *out_loss, double *out_per_head,
+                                   void *scratch, size_t scratch_bytes) {
+    if (!m || !tokens || T == 0 || !mtp_dims_valid(&m->cfg)) return kFlexErrArgs;
+    if (wubu_mtp_zero_grad(m) != kFlexOk) return kFlexErrAlloc;
+    return mtp_compute_scratch(m, tokens, T, out_loss, out_per_head, 1,
+                               scratch, scratch_bytes);
+}
+
 int wubu_mtp_forward(const WuBuMtp *m, const uint32_t *tokens, size_t T,
                      double *out_loss, double *out_per_head) {
     if (!m || !tokens || T == 0 || !mtp_dims_valid(&m->cfg)) return kFlexErrArgs;
-    WuBuMtp *mut = (WuBuMtp *)m; /* never writes gradients when need_grad = 0 */
-    return mtp_compute(mut, tokens, T, out_loss, out_per_head, 0);
+    size_t bytes = wubu_mtp_scratch_bytes(&m->cfg, T);
+    if (bytes == 0) return kFlexErrArgs;
+    void *scratch = flex_aligned_calloc(bytes);
+    if (!scratch) return kFlexErrAlloc;
+    int rc = wubu_mtp_forward_scratch(m, tokens, T, out_loss, out_per_head,
+                                      scratch, bytes);
+    free(scratch);
+    return rc;
 }
 
 int wubu_mtp_loss_and_grad(WuBuMtp *m, const uint32_t *tokens, size_t T,
                            double *out_loss, double *out_per_head) {
     if (!m || !tokens || T == 0 || !mtp_dims_valid(&m->cfg)) return kFlexErrArgs;
-    if (wubu_mtp_zero_grad(m) != kFlexOk) return kFlexErrAlloc;
-    return mtp_compute(m, tokens, T, out_loss, out_per_head, 1);
+    size_t bytes = wubu_mtp_scratch_bytes(&m->cfg, T);
+    if (bytes == 0) return kFlexErrArgs;
+    void *scratch = flex_aligned_calloc(bytes);
+    if (!scratch) return kFlexErrAlloc;
+    int rc = wubu_mtp_loss_and_grad_scratch(m, tokens, T, out_loss,
+                                            out_per_head, scratch, bytes);
+    free(scratch);
+    return rc;
 }
 
 static int adam_update_array(double *p, const double *g, double *mom, double *var,

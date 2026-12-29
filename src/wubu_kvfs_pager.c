@@ -560,6 +560,120 @@ double wubu_kvfs_pager_poincare_dist(const float *a, const float *b,
 }
 
 /* Per-page int8 quantized landmark distance (quantized key cache). */
+/* SIMD terms for the quantized landmark cache (int8 keys + per-page scale).
+ * Mirrors the float/int8 layout so a full dequantize pass is avoided. */
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
+__attribute__((target("avx2,fma")))
+static bool pager_quant_terms_avx2(const float *a, const int8_t *bq, float bscale,
+                                   uint32_t d, double *sa, double *sb, double *sd)
+{
+    const __m256d vbs = _mm256_set1_pd((double)bscale);
+    double sq_a = 0.0, sq_b = 0.0, sq_diff = 0.0;
+    uint32_t base = 0u;
+    for (; base + 1024u <= d; base += 1024u) {
+        __m256d av = _mm256_setzero_pd();
+        __m256d bv = _mm256_setzero_pd();
+        __m256d dv = _mm256_setzero_pd();
+        uint32_t end = base + 1024u;
+        uint32_t i = base;
+        for (; i + 4u <= end; i += 4u) {
+            uint32_t w;
+            memcpy(&w, bq + i, 4u);
+            __m256d xa = _mm256_cvtps_pd(_mm_loadu_ps(a + i));
+            __m256d xb = _mm256_mul_pd(_mm256_cvtepi32_pd(
+                _mm_cvtepi8_epi32(_mm_cvtsi32_si128((int)w))), vbs);
+            __m256d df = _mm256_sub_pd(xa, xb);
+            av = _mm256_fmadd_pd(xa, xa, av);
+            bv = _mm256_fmadd_pd(xb, xb, bv);
+            dv = _mm256_fmadd_pd(df, df, dv);
+        }
+        double ta[4], tb[4], td[4];
+        _mm256_storeu_pd(ta, av);
+        _mm256_storeu_pd(tb, bv);
+        _mm256_storeu_pd(td, dv);
+        for (int k = 0; k < 4; k++) {
+            sq_a += ta[k];
+            sq_b += tb[k];
+            sq_diff += td[k];
+        }
+        for (; i < end; i++) {
+            double xa = (double)a[i];
+            double xb = (double)bq[i] * (double)bscale;
+            double df = xa - xb;
+            sq_a += xa * xa;
+            sq_b += xb * xb;
+            sq_diff += df * df;
+        }
+    }
+    for (uint32_t i = base; i < d; i++) {
+        double xa = (double)a[i];
+        double xb = (double)bq[i] * (double)bscale;
+        double df = xa - xb;
+        sq_a += xa * xa;
+        sq_b += xb * xb;
+        sq_diff += df * df;
+    }
+    if (!isfinite(sq_a) || !isfinite(sq_b) || !isfinite(sq_diff)) return false;
+    *sa = sq_a; *sb = sq_b; *sd = sq_diff;
+    return true;
+}
+
+__attribute__((target("avx512f")))
+static bool pager_quant_terms_avx512(const float *a, const int8_t *bq, float bscale,
+                                     uint32_t d, double *sa, double *sb, double *sd)
+{
+    const __m512d vbs = _mm512_set1_pd((double)bscale);
+    double sq_a = 0.0, sq_b = 0.0, sq_diff = 0.0;
+    uint32_t base = 0u;
+    for (; base + 2048u <= d; base += 2048u) {
+        __m512d av = _mm512_setzero_pd();
+        __m512d bv = _mm512_setzero_pd();
+        __m512d dv = _mm512_setzero_pd();
+        uint32_t end = base + 2048u;
+        uint32_t i = base;
+        for (; i + 8u <= end; i += 8u) {
+            __m256 xa = _mm256_loadu_ps(a + i);
+            __m128i qb = _mm_loadl_epi64((const __m128i *)(bq + i));
+            __m512d xad = _mm512_cvtps_pd(xa);
+            __m512d xbd = _mm512_mul_pd(_mm512_cvtepi32_pd(
+                _mm256_cvtepi8_epi32(qb)), vbs);
+            __m512d df = _mm512_sub_pd(xad, xbd);
+            av = _mm512_fmadd_pd(xad, xad, av);
+            bv = _mm512_fmadd_pd(xbd, xbd, bv);
+            dv = _mm512_fmadd_pd(df, df, dv);
+        }
+        double ta[8], tb[8], td[8];
+        _mm512_storeu_pd(ta, av);
+        _mm512_storeu_pd(tb, bv);
+        _mm512_storeu_pd(td, dv);
+        for (int k = 0; k < 8; k++) {
+            sq_a += ta[k];
+            sq_b += tb[k];
+            sq_diff += td[k];
+        }
+        for (; i < end; i++) {
+            double xa = (double)a[i];
+            double xb = (double)bq[i] * (double)bscale;
+            double df = xa - xb;
+            sq_a += xa * xa;
+            sq_b += xb * xb;
+            sq_diff += df * df;
+        }
+    }
+    for (uint32_t i = base; i < d; i++) {
+        double xa = (double)a[i];
+        double xb = (double)bq[i] * (double)bscale;
+        double df = xa - xb;
+        sq_a += xa * xa;
+        sq_b += xb * xb;
+        sq_diff += df * df;
+    }
+    if (!isfinite(sq_a) || !isfinite(sq_b) || !isfinite(sq_diff)) return false;
+    *sa = sq_a; *sb = sq_b; *sd = sq_diff;
+    return true;
+}
+#endif
+
 static double pager_poincare_dist_q(const float *a, const int8_t *bq, float bscale,
                                      uint32_t d, double c)
 {
@@ -567,13 +681,34 @@ static double pager_poincare_dist_q(const float *a, const int8_t *bq, float bsca
     if (!isfinite(c) || c <= 1e-8) c = 1e-8;
     long double c_eff = (long double)c;
     long double sq_a = 0.0L, sq_b = 0.0L, sq_diff = 0.0L;
-    for (uint32_t i = 0; i < d; i++) {
-        long double xa = (long double)a[i];
-        long double xb = (long double)bq[i] * (long double)bscale;
-        long double df = xa - xb;
-        sq_a += xa * xa;
-        sq_b += xb * xb;
-        sq_diff += df * df;
+    bool simd_done = false;
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
+    if (d >= 16u) {
+        double da = 0.0, db = 0.0, dd = 0.0;
+        int isa = pager_poincare_isa();
+        if (isa >= 3 &&
+            pager_quant_terms_avx512(a, bq, bscale, d, &da, &db, &dd)) {
+            simd_done = true;
+        } else if (isa >= 2 &&
+                   pager_quant_terms_avx2(a, bq, bscale, d, &da, &db, &dd)) {
+            simd_done = true;
+        }
+        if (simd_done) {
+            sq_a = (long double)da;
+            sq_b = (long double)db;
+            sq_diff = (long double)dd;
+        }
+    }
+#endif
+    if (!simd_done) {
+        for (uint32_t i = 0; i < d; i++) {
+            long double xa = (long double)a[i];
+            long double xb = (long double)bq[i] * (long double)bscale;
+            long double df = xa - xb;
+            sq_a += xa * xa;
+            sq_b += xb * xb;
+            sq_diff += df * df;
+        }
     }
     long double da = 1.0L - c_eff * sq_a;
     long double db = 1.0L - c_eff * sq_b;
@@ -715,6 +850,274 @@ static uint32_t pager_quant_mode_for_budget(const WuBuKVFSPagerConfig *cfg,
     return WUBU_KVFS_PAGER_QUANT_FP16;
 }
 
+/* ---------------- SIMD tensor codec kernels ----------------
+ * Runtime-dispatched AVX2 / AVX-512 quantization kernels with a scalar
+ * oracle fallback.  All arithmetic mirrors the scalar path bit-for-bit
+ * (double-precision scale/offset) so the independent reference codec and
+ * the oracle probes remain exact.  Loops are tiled into cache-sized blocks. */
+#define PAGER_CODEC_BLOCK 512u
+
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
+
+static int pager_codec_isa(void)
+{
+    static _Atomic int cached = 0;
+    int isa = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (isa != 0) return isa;
+    __builtin_cpu_init();
+    isa = 1;
+    if (__builtin_cpu_supports("avx512f")) {
+        isa = 3;
+    } else if (__builtin_cpu_supports("avx2")) {
+        isa = 2;
+    }
+    atomic_store_explicit(&cached, isa, memory_order_relaxed);
+    return isa;
+}
+
+__attribute__((target("avx2")))
+static void pager_quant_i32_avx2(const float *src, size_t n, double mn,
+                                 double base, double levels, int32_t *out)
+{
+    const __m256d vmn = _mm256_set1_pd(mn);
+    const __m256d vbase = _mm256_set1_pd(base);
+    const __m256d vzero = _mm256_setzero_pd();
+    const __m256d vlev = _mm256_set1_pd(levels);
+    const __m256d vhalf = _mm256_set1_pd(0.5);
+    size_t i = 0u;
+    for (; i + 4u <= n; i += 4u) {
+        __m256d xd = _mm256_cvtps_pd(_mm_loadu_ps(src + i));
+        __m256d rf = _mm256_div_pd(_mm256_sub_pd(xd, vmn), vbase);
+        rf = _mm256_max_pd(rf, vzero);
+        rf = _mm256_min_pd(rf, vlev);
+        __m256d q = _mm256_floor_pd(_mm256_add_pd(rf, vhalf));
+        __m128i qi = _mm256_cvttpd_epi32(q);
+        _mm_storeu_si128((__m128i *)(out + i), qi);
+    }
+    for (; i < n; i++) {
+        double rf = ((double)src[i] - mn) / base;
+        if (rf < 0.0) rf = 0.0;
+        if (rf > levels) rf = levels;
+        out[i] = (int32_t)llround(rf);
+    }
+}
+
+__attribute__((target("avx512f")))
+static void pager_quant_i32_avx512(const float *src, size_t n, double mn,
+                                   double base, double levels, int32_t *out)
+{
+    const __m512d vmn = _mm512_set1_pd(mn);
+    const __m512d vbase = _mm512_set1_pd(base);
+    const __m512d vzero = _mm512_setzero_pd();
+    const __m512d vlev = _mm512_set1_pd(levels);
+    const __m512d vhalf = _mm512_set1_pd(0.5);
+    size_t i = 0u;
+    for (; i + 8u <= n; i += 8u) {
+        __m512d xd = _mm512_cvtps_pd(_mm256_loadu_ps(src + i));
+        __m512d rf = _mm512_div_pd(_mm512_sub_pd(xd, vmn), vbase);
+        rf = _mm512_max_pd(rf, vzero);
+        rf = _mm512_min_pd(rf, vlev);
+        __m512d q = _mm512_floor_pd(_mm512_add_pd(rf, vhalf));
+        __m256i qi = _mm512_cvttpd_epi32(q);
+        _mm256_storeu_si256((__m256i *)(out + i), qi);
+    }
+    for (; i < n; i++) {
+        double rf = ((double)src[i] - mn) / base;
+        if (rf < 0.0) rf = 0.0;
+        if (rf > levels) rf = levels;
+        out[i] = (int32_t)llround(rf);
+    }
+}
+
+__attribute__((target("avx2")))
+static bool pager_dequant_i32_avx2(const int32_t *q, size_t n, double mn,
+                                   double eff, float *dst)
+{
+    const __m256d vmn = _mm256_set1_pd(mn);
+    const __m256d veff = _mm256_set1_pd(eff);
+    size_t i = 0u;
+    bool ok = true;
+    for (; i + 4u <= n; i += 4u) {
+        __m256d qd = _mm256_cvtepi32_pd(_mm_loadu_si128((const __m128i *)(q + i)));
+        __m256d v = _mm256_add_pd(vmn, _mm256_mul_pd(qd, veff));
+        if (_mm256_movemask_pd(_mm256_cmp_pd(v, v, _CMP_ORD_Q)) != 0xF) {
+            for (size_t k = 0; k < 4u; k++) {
+                double sv = mn + (double)q[i + k] * eff;
+                if (!isfinite(sv)) sv = (sv < 0.0) ? -(double)FLT_MAX
+                                                   : (double)FLT_MAX;
+                dst[i + k] = (float)sv;
+            }
+            continue;
+        }
+        _mm_storeu_ps(dst + i, _mm256_cvtpd_ps(v));
+    }
+    for (; i < n; i++) {
+        double v = mn + (double)q[i] * eff;
+        if (!isfinite(v)) v = (v < 0.0) ? -(double)FLT_MAX : (double)FLT_MAX;
+        dst[i] = (float)v;
+    }
+    return ok;
+}
+
+__attribute__((target("avx512f")))
+static bool pager_dequant_i32_avx512(const int32_t *q, size_t n, double mn,
+                                     double eff, float *dst)
+{
+    const __m512d vmn = _mm512_set1_pd(mn);
+    const __m512d veff = _mm512_set1_pd(eff);
+    size_t i = 0u;
+    for (; i + 8u <= n; i += 8u) {
+        __m512d qd = _mm512_cvtepi32_pd(_mm256_loadu_si256(
+            (const __m256i *)(q + i)));
+        __m512d v = _mm512_add_pd(vmn, _mm512_mul_pd(qd, veff));
+        if (_mm512_cmp_pd_mask(v, v, _CMP_ORD_Q) != 0xFF) {
+            for (size_t k = 0; k < 8u; k++) {
+                double sv = mn + (double)q[i + k] * eff;
+                if (!isfinite(sv)) sv = (sv < 0.0) ? -(double)FLT_MAX
+                                                   : (double)FLT_MAX;
+                dst[i + k] = (float)sv;
+            }
+            continue;
+        }
+        _mm256_storeu_ps(dst + i, _mm512_cvtpd_ps(v));
+    }
+    for (; i < n; i++) {
+        double v = mn + (double)q[i] * eff;
+        if (!isfinite(v)) v = (v < 0.0) ? -(double)FLT_MAX : (double)FLT_MAX;
+        dst[i] = (float)v;
+    }
+    return true;
+}
+
+__attribute__((target("avx2")))
+static bool pager_dequant_i8_avx2(const uint8_t *src, size_t n, double mn,
+                                  double eff, float *dst)
+{
+    const __m256d vmn = _mm256_set1_pd(mn);
+    const __m256d veff = _mm256_set1_pd(eff);
+    size_t i = 0u;
+    for (; i + 4u <= n; i += 4u) {
+        uint32_t w;
+        memcpy(&w, src + i, 4u);
+        __m128i q32 = _mm_cvtepu8_epi32(_mm_cvtsi32_si128((int)w));
+        __m256d qd = _mm256_cvtepi32_pd(q32);
+        __m256d v = _mm256_add_pd(vmn, _mm256_mul_pd(qd, veff));
+        if (_mm256_movemask_pd(_mm256_cmp_pd(v, v, _CMP_ORD_Q)) != 0xF) {
+            for (size_t k = 0; k < 4u; k++) {
+                double sv = mn + (double)src[i + k] * eff;
+                if (!isfinite(sv)) sv = (sv < 0.0) ? -(double)FLT_MAX
+                                                   : (double)FLT_MAX;
+                dst[i + k] = (float)sv;
+            }
+            continue;
+        }
+        _mm_storeu_ps(dst + i, _mm256_cvtpd_ps(v));
+    }
+    for (; i < n; i++) {
+        double v = mn + (double)src[i] * eff;
+        if (!isfinite(v)) v = (v < 0.0) ? -(double)FLT_MAX : (double)FLT_MAX;
+        dst[i] = (float)v;
+    }
+    return true;
+}
+
+__attribute__((target("avx512f")))
+static bool pager_dequant_i8_avx512(const uint8_t *src, size_t n, double mn,
+                                    double eff, float *dst)
+{
+    const __m512d vmn = _mm512_set1_pd(mn);
+    const __m512d veff = _mm512_set1_pd(eff);
+    size_t i = 0u;
+    for (; i + 8u <= n; i += 8u) {
+        __m128i qb = _mm_loadl_epi64((const __m128i *)(src + i));
+        __m512d qd = _mm512_cvtepi32_pd(_mm256_cvtepu8_epi32(qb));
+        __m512d v = _mm512_add_pd(vmn, _mm512_mul_pd(qd, veff));
+        if (_mm512_cmp_pd_mask(v, v, _CMP_ORD_Q) != 0xFF) {
+            for (size_t k = 0; k < 8u; k++) {
+                double sv = mn + (double)src[i + k] * eff;
+                if (!isfinite(sv)) sv = (sv < 0.0) ? -(double)FLT_MAX
+                                                   : (double)FLT_MAX;
+                dst[i + k] = (float)sv;
+            }
+            continue;
+        }
+        _mm256_storeu_ps(dst + i, _mm512_cvtpd_ps(v));
+    }
+    for (; i < n; i++) {
+        double v = mn + (double)src[i] * eff;
+        if (!isfinite(v)) v = (v < 0.0) ? -(double)FLT_MAX : (double)FLT_MAX;
+        dst[i] = (float)v;
+    }
+    return true;
+}
+
+#endif /* x86 SIMD */
+
+static void pager_quant_i32_block(int isa, const float *src, size_t n,
+                                  float mn, double base, double levels,
+                                  int32_t *out)
+{
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
+    if (isa >= 3) {
+        pager_quant_i32_avx512(src, n, (double)mn, base, levels, out);
+        return;
+    }
+    if (isa >= 2) {
+        pager_quant_i32_avx2(src, n, (double)mn, base, levels, out);
+        return;
+    }
+#endif
+    (void)isa;
+    for (size_t i = 0u; i < n; i++) {
+        double rf = ((double)src[i] - (double)mn) / base;
+        if (rf < 0.0) rf = 0.0;
+        if (rf > levels) rf = levels;
+        out[i] = (int32_t)llround(rf);
+    }
+}
+
+static void pager_dequant_i8_block(int isa, const uint8_t *src, size_t n,
+                                   float mn, double eff, float *dst)
+{
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
+    if (isa >= 3) {
+        pager_dequant_i8_avx512(src, n, (double)mn, eff, dst);
+        return;
+    }
+    if (isa >= 2) {
+        pager_dequant_i8_avx2(src, n, (double)mn, eff, dst);
+        return;
+    }
+#endif
+    (void)isa;
+    for (size_t i = 0u; i < n; i++) {
+        double v = (double)mn + (double)src[i] * eff;
+        if (!isfinite(v)) v = (v < 0.0) ? -(double)FLT_MAX : (double)FLT_MAX;
+        dst[i] = (float)v;
+    }
+}
+
+static void pager_dequant_i32_block(int isa, const int32_t *q, size_t n,
+                                    float mn, double eff, float *dst)
+{
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
+    if (isa >= 3) {
+        pager_dequant_i32_avx512(q, n, (double)mn, eff, dst);
+        return;
+    }
+    if (isa >= 2) {
+        pager_dequant_i32_avx2(q, n, (double)mn, eff, dst);
+        return;
+    }
+#endif
+    (void)isa;
+    for (size_t i = 0u; i < n; i++) {
+        double v = (double)mn + (double)q[i] * eff;
+        if (!isfinite(v)) v = (v < 0.0) ? -(double)FLT_MAX : (double)FLT_MAX;
+        dst[i] = (float)v;
+    }
+}
+
 static int pager_encode_tensor(const float *src, size_t n, uint32_t quant_mode,
                                double curv_scale, float *out_min, float *out_scale,
                                uint8_t *dst)
@@ -769,30 +1172,40 @@ static int pager_encode_tensor(const float *src, size_t n, uint32_t quant_mode,
     if (scale_out > (double)FLT_MAX) scale_out = (double)FLT_MAX;
     *out_min = mn;
     *out_scale = (float)scale_out;
+    int isa = 0;
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
+    isa = pager_codec_isa();
+#endif
     if (quant_mode == WUBU_KVFS_PAGER_QUANT_INT8) {
-        for (size_t i = 0; i < n; i++) {
-            uint32_t q = 0u;
-            if (base > 0.0) {
-                double rf = ((double)src[i] - (double)mn) / base;
-                if (rf < 0.0) rf = 0.0;
-                if (rf > levels) rf = levels;
-                q = (uint32_t)llround(rf);
+        if (base > 0.0) {
+            int32_t qbuf[PAGER_CODEC_BLOCK];
+            for (size_t done = 0u; done < n; ) {
+                size_t blk = n - done;
+                if (blk > PAGER_CODEC_BLOCK) blk = PAGER_CODEC_BLOCK;
+                pager_quant_i32_block(isa, src + done, blk, mn, base, levels, qbuf);
+                for (size_t k = 0u; k < blk; k++) {
+                    dst[done + k] = (uint8_t)qbuf[k];
+                }
+                done += blk;
             }
-            dst[i] = (uint8_t)q;
         }
     } else {
-        for (size_t i = 0; i < n; i++) {
-            uint32_t q = 0u;
-            if (base > 0.0) {
-                double rf = ((double)src[i] - (double)mn) / base;
-                if (rf < 0.0) rf = 0.0;
-                if (rf > levels) rf = levels;
-                q = (uint32_t)llround(rf);
-            }
-            if ((i & 1u) == 0u) {
-                dst[i / 2u] = (uint8_t)((dst[i / 2u] & 0xF0u) | (q & 0x0Fu));
-            } else {
-                dst[i / 2u] = (uint8_t)((dst[i / 2u] & 0x0Fu) | ((q & 0x0Fu) << 4));
+        if (base > 0.0) {
+            int32_t qbuf[PAGER_CODEC_BLOCK];
+            for (size_t done = 0u; done < n; ) {
+                size_t blk = n - done;
+                if (blk > PAGER_CODEC_BLOCK) blk = PAGER_CODEC_BLOCK;
+                pager_quant_i32_block(isa, src + done, blk, mn, base, levels, qbuf);
+                for (size_t k = 0u; k < blk; k++) {
+                    size_t gi = done + k;
+                    uint32_t q = (uint32_t)qbuf[k] & 0x0Fu;
+                    if ((gi & 1u) == 0u) {
+                        dst[gi / 2u] = (uint8_t)((dst[gi / 2u] & 0xF0u) | q);
+                    } else {
+                        dst[gi / 2u] = (uint8_t)((dst[gi / 2u] & 0x0Fu) | (q << 4));
+                    }
+                }
+                done += blk;
             }
         }
     }
@@ -819,19 +1232,30 @@ static int pager_decode_tensor(const uint8_t *src, size_t n, uint32_t quant_mode
     }
     double eff = (double)scale * (double)curv_scale;
     if (!isfinite(eff)) return PAGER_ECORRUPT;
+    int isa = 0;
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
+    isa = pager_codec_isa();
+#endif
     if (quant_mode == WUBU_KVFS_PAGER_QUANT_INT8) {
-        for (size_t i = 0; i < n; i++) {
-            double v = (double)mn + (double)src[i] * eff;
-            if (!isfinite(v)) v = (v < 0.0) ? -(double)FLT_MAX : (double)FLT_MAX;
-            dst[i] = (float)v;
+        for (size_t done = 0u; done < n; ) {
+            size_t blk = n - done;
+            if (blk > PAGER_CODEC_BLOCK) blk = PAGER_CODEC_BLOCK;
+            pager_dequant_i8_block(isa, src + done, blk, mn, eff, dst + done);
+            done += blk;
         }
     } else {
-        for (size_t i = 0; i < n; i++) {
-            uint32_t q = (i & 1u) ? (uint32_t)((src[i / 2u] >> 4) & 0x0Fu)
-                                  : (uint32_t)(src[i / 2u] & 0x0Fu);
-            double v = (double)mn + (double)q * eff;
-            if (!isfinite(v)) v = (v < 0.0) ? -(double)FLT_MAX : (double)FLT_MAX;
-            dst[i] = (float)v;
+        int32_t qbuf[PAGER_CODEC_BLOCK];
+        for (size_t done = 0u; done < n; ) {
+            size_t blk = n - done;
+            if (blk > PAGER_CODEC_BLOCK) blk = PAGER_CODEC_BLOCK;
+            for (size_t k = 0u; k < blk; k++) {
+                size_t gi = done + k;
+                qbuf[k] = (int32_t)((gi & 1u)
+                    ? ((src[gi / 2u] >> 4) & 0x0Fu)
+                    : (src[gi / 2u] & 0x0Fu));
+            }
+            pager_dequant_i32_block(isa, qbuf, blk, mn, eff, dst + done);
+            done += blk;
         }
     }
     return PAGER_OK;
