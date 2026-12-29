@@ -98,6 +98,135 @@ int wubu_vision_pixel_shuffle(const float *feat, uint32_t in_h, uint32_t in_w,
 /* Output pixel height/width produced by a decoder config (0 on invalid). */
 uint32_t wubu_vision_patch_decode_side(const WuBuVisionPatchDecoderCfg *cfg);
 
+/* =========================================================================
+ * OMNI-020: Transfusion-compatible Rectified-Flow velocity head
+ * =========================================================================
+ * Rectified-Flow velocity objective:
+ *     L = E_{t,x0,x1} || v_theta(x_t, t, c) - (x1 - x0) ||^2
+ *     x_t = (1 - t) x0 + t x1,   x0 ~ N(0,I),   x1 ~ data
+ * The velocity trunk is a stack of AdaLN-Zero blocks (DiT, arXiv:2212.09748)
+ * modulated by sinusoidal time features plus an optional class/label or WuBu
+ * model hidden vector.  Every AdaLN shift/scale/gate projection is zero
+ * initialized so the block starts as the identity map (stable training).
+ * Sampling integrates the probability-flow ODE with configurable Euler or
+ * Heun steps (SiT, arXiv:2401.08740; GAF, arXiv:2511.22693; SC-Flow,
+ * arXiv:2607.12171).  The same head synthesizes RGB images (encoded with the
+ * committed Zephyr PNG codec) and decodable WuBuZephyr audio tiles.
+ */
+
+typedef enum {
+    WUBU_RECTIFIED_FLOW_EULER = 0,
+    WUBU_RECTIFIED_FLOW_HEUN  = 1
+} WuBuRectifiedFlowIntegrator;
+
+typedef struct {
+    uint32_t dim;          /* state dimension (H*W*3 pixels, or tile pixels)  */
+    uint32_t hidden;       /* AdaLN-Zero trunk width (default 64)             */
+    uint32_t n_blocks;     /* number of AdaLN-Zero blocks (1..16)             */
+    uint32_t cond_dim;     /* external condition/label embedding width        */
+    uint32_t n_freq;       /* sinusoidal timestep frequencies (default 8)     */
+    uint32_t steps;        /* default ODE steps (default 50, max 4096)        */
+    uint32_t integrator;   /* default 0=Euler, 1=Heun                         */
+    uint32_t image_h;      /* image height for synth_png (0 => sqrt(dim/3))   */
+    uint32_t image_w;      /* image width  for synth_png                      */
+    float    t_min;        /* ODE flow start time (default 0.0)               */
+    float    t_max;        /* ODE flow end time (default 1.0)                 */
+    float    train_t_max;  /* training upper bound (default 0.95)             */
+    float    lr;           /* SGD learning rate for flow fitting (default 1e-2)*/
+    float    weight_decay; /* decoupled SGD weight decay (default 0.0)        */
+    float    grad_clip;    /* global L2 grad-norm cap (0 disables, default 1) */
+    uint64_t seed;         /* deterministic init/seed (0 => fixed default)    */
+} WuBuRectifiedFlowCfg;
+
+typedef struct {
+    WuBuRectifiedFlowCfg cfg;
+    size_t n_params;
+    float *params;
+    size_t off_cond_w1, off_cond_b1;
+    size_t off_cond_w2, off_cond_b2;
+    size_t off_in_w,    off_in_b;
+    size_t off_blocks,  block_stride;
+    size_t off_out_ada_w, off_out_ada_b;
+    size_t off_out_w,   off_out_b;
+    size_t off_skip_w;
+} WuBuRectifiedFlowHead;
+
+void wubu_rectified_flow_default_cfg(WuBuRectifiedFlowCfg *cfg, uint32_t dim,
+                                     uint32_t hidden, uint32_t cond_dim);
+int  wubu_rectified_flow_head_init(WuBuRectifiedFlowHead *head,
+                                   const WuBuRectifiedFlowCfg *cfg);
+void wubu_rectified_flow_head_free(WuBuRectifiedFlowHead *head);
+
+/* Forward velocity v_theta(x_t, t, cond) -> v_out[dim].  cond may be NULL
+ * when cfg.cond_dim == 0.  Returns 0 on success, -1 on invalid/non-finite. */
+int wubu_rectified_flow_velocity(const WuBuRectifiedFlowHead *head,
+                                 const float *x_t, double t,
+                                 const float *cond, float *v_out);
+
+/* Rectified-Flow loss L = ||v - (x1 - x0)||^2 with optional gradients wrt
+ * x0, x1, cond and a full parameter gradient (overwritten when non-NULL).
+ * Returns NAN on invalid or non-finite inputs. */
+double wubu_rectified_flow_loss_grad(const WuBuRectifiedFlowHead *head,
+                                     const float *x0, const float *x1,
+                                     double t, const float *cond,
+                                     float *d_x0, float *d_x1, float *d_cond,
+                                     float *grad_params);
+
+/* Deterministic one-step SGD update on a sampled x0 ~ N(0,I), t ~ U. */
+int wubu_rectified_flow_train_step(WuBuRectifiedFlowHead *head,
+                                   const float *x1, const float *cond,
+                                   uint64_t *rng, double *loss_out);
+
+/* Fit a fixed target/condition pair for n_steps Rectified-Flow steps. */
+int wubu_rectified_flow_fit(WuBuRectifiedFlowHead *head,
+                            const float *x1, const float *cond,
+                            uint32_t n_steps, uint64_t seed, double *loss_out);
+
+/* Integrate the probability-flow ODE from x_init at t_min to t_max using
+ * Euler (0) or Heun (1).  n_steps == 0 uses cfg.steps, which defaults to 50.
+ * Returns 0 on success, -1 on invalid input or non-finite trajectory. */
+int wubu_rectified_flow_sample(const WuBuRectifiedFlowHead *head,
+                               const float *x_init, const float *cond,
+                               uint32_t n_steps, uint32_t integrator,
+                               float *x_out);
+
+/* Sample and clamp to [0,1] RGB float [dim] where dim == H*W*3 (cfg dims). */
+int wubu_rectified_flow_synth_rgb(const WuBuRectifiedFlowHead *head,
+                                  const float *x_init, const float *cond,
+                                  uint32_t n_steps, uint32_t integrator,
+                                  float *rgb_out);
+
+/* Sample an RGB image and encode it losslessly as PNG via the committed
+ * Zephyr PNG encoder.  Returns 0 / -1. */
+int wubu_rectified_flow_synth_png(const WuBuRectifiedFlowHead *head,
+                                  const float *x_init, const float *cond,
+                                  uint32_t n_steps, uint32_t integrator,
+                                  uint8_t *png_out, size_t png_cap,
+                                  size_t *png_len);
+
+/* Synthesize a decodable WuBuZephyr tile.  Two Rectified-Flow target modes
+ * are accepted: a continuous PCM waveform (dim == expected sample count),
+ * which the committed STFT codec packs into a tile, or a direct tile pixel
+ * field (dim == res*res*3), whose valid ZS header/peak bar is stamped before
+ * decoding.  Output PCM is finite-checked.  Returns 0 / -1. */
+int wubu_rectified_flow_synth_zephyr_tile(const WuBuRectifiedFlowHead *head,
+                                          const float *x_init, const float *cond,
+                                          uint32_t n_steps, uint32_t integrator,
+                                          uint32_t tile_res,
+                                          uint32_t sample_rate,
+                                          uint32_t duration_ms,
+                                          uint8_t *tile_rgb8_out,
+                                          float *pcm_out, size_t pcm_cap,
+                                          size_t *pcm_written);
+
+/* Decode -> re-encode -> decode a WuBuZephyr tile and report waveform SNR.
+ * Returns 0 on success, -1 on invalid input or non-finite values. */
+int wubu_rectified_flow_zephyr_roundtrip_snr(const uint8_t *tile_rgb8,
+                                             uint32_t tile_res,
+                                             uint32_t sample_rate,
+                                             uint32_t duration_ms,
+                                             double *snr_db_out);
+
 #ifdef __cplusplus
 }
 #endif
