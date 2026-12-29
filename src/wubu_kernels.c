@@ -4262,6 +4262,33 @@ static void k_fast_gemm_scalar_rows(const float *A, size_t lda,
     }
 }
 
+#if WUBU_KERNELS_X86
+static void k_fast_pack_b_panel(const float *B, size_t N, size_t K,
+                                size_t j0, size_t nc, size_t NR,
+                                bool trans_b, float *dst)
+{
+    if (trans_b) {
+        size_t jb = 0;
+        for (; jb + 8u <= nc; jb += 8u) {
+            size_t kb = 0;
+            for (; kb + 8u <= K; kb += 8u) {
+                k_transpose8x8_avx2(B + (j0 + jb) * K + kb, K,
+                                    dst + kb * NR + jb, NR);
+            }
+            for (; kb < K; kb++)
+                for (size_t j = 0; j < 8u; j++)
+                    dst[kb * NR + jb + j] = B[(j0 + jb + j) * K + kb];
+        }
+        for (; jb < nc; jb++)
+            for (size_t k = 0; k < K; k++)
+                dst[k * NR + jb] = B[(j0 + jb) * K + k];
+    } else {
+        for (size_t k = 0; k < K; k++)
+            memcpy(dst + k * NR, B + k * N + j0, nc * sizeof(float));
+    }
+}
+#endif
+
 int wubu_kfast_gemm_f32(size_t M, size_t N, size_t K,
                         const float *A, bool trans_a,
                         const float *B, bool trans_b,
@@ -4291,108 +4318,151 @@ int wubu_kfast_gemm_f32(size_t M, size_t N, size_t K,
         const size_t MR = (isa == WUBU_KERNEL_ISA_AVX512F) ? 12u : 6u;
         size_t nb_total = (N + NR - 1u) / NR;
         if (nb_total > SIZE_MAX / NR || nb_total * NR > SIZE_MAX / K) return -1;
-        size_t npad = nb_total * NR;
-        size_t b_floats = K * npad;
-        float *Bwork = k_fast_gemm_tls;
-        bool heap_b = false;
-        if (b_floats > K_FAST_GEMM_TLS_FLOATS) {
-            Bwork = (float *)malloc(b_floats * sizeof(float));
-            if (!Bwork) return -2;
-            heap_b = true;
-        }
-
-        for (size_t nb = 0; nb < nb_total; nb++) {
-            size_t j0 = nb * NR;
-            size_t nc = (j0 + NR <= N) ? NR : (N - j0);
-            float *dst = Bwork + nb * K * NR;
-            if (trans_b) {
-                size_t jb = 0;
-                for (; jb + 8u <= nc; jb += 8u) {
-                    size_t kb = 0;
-                    for (; kb + 8u <= K; kb += 8u) {
-                        k_transpose8x8_avx2(B + (j0 + jb) * K + kb, K,
-                                            dst + kb * NR + jb, NR);
-                    }
-                    for (; kb < K; kb++)
-                        for (size_t j = 0; j < 8u; j++) dst[kb * NR + jb + j] = B[(j0 + jb + j) * K + kb];
-                }
-                for (; jb < nc; jb++)
-                    for (size_t k = 0; k < K; k++) dst[k * NR + jb] = B[(j0 + jb) * K + k];
-            } else {
-                for (size_t k = 0; k < K; k++) {
-                    memcpy(dst + k * NR, B + k * N + j0, nc * sizeof(float));
-                }
+        if (trans_a) {
+            size_t npad = nb_total * NR;
+            size_t b_floats = K * npad;
+            float *Bwork = k_fast_gemm_tls;
+            bool heap_b = false;
+            if (b_floats > K_FAST_GEMM_TLS_FLOATS) {
+                Bwork = (float *)malloc(b_floats * sizeof(float));
+                if (!Bwork) return -2;
+                heap_b = true;
             }
-            const float *Bp = dst;
-            if (trans_a) {
+            for (size_t nb = 0; nb < nb_total; nb++) {
+                size_t j0 = nb * NR;
+                size_t nc = (j0 + NR <= N) ? NR : (N - j0);
+                k_fast_pack_b_panel(B, N, K, j0, nc, NR, trans_b,
+                                    Bwork + nb * K * NR);
+            }
+            for (size_t nb = 0; nb < nb_total; nb++) {
+                size_t j0 = nb * NR;
+                size_t nc = (j0 + NR <= N) ? NR : (N - j0);
+                const float *Bp = Bwork + nb * K * NR;
                 if (isa == WUBU_KERNEL_ISA_AVX512F) {
                     k_gemm_panel_avx512(A, true, Bp, NR, C + j0, N, M, nc, K, accumulate);
                 } else {
                     k_gemm_panel_avx2(A, true, Bp, NR, C + j0, N, M, nc, K, accumulate);
                 }
-                continue;
             }
+            if (heap_b) free(Bwork);
+        } else {
+            /* Block N panels so the A row block is reused across several B
+             * panels while the packed B group stays resident in L2/L3. Packing
+             * only the active group (instead of the whole B matrix) keeps the
+             * panel buffer bounded and avoids a DRAM-sized packed copy. The
+             * previous N-panel-outer order re-read the entire A matrix once per
+             * panel, which turned large shapes into a shared-cache/memory
+             * bandwidth bottleneck under concurrent workers. */
+            const size_t nb_group = 8u;
             const float *Ause = A;
-            size_t i0 = 0;
-            if (isa == WUBU_KERNEL_ISA_AVX512F) {
-                for (; i0 + MR <= M; i0 += MR) {
-                    if (nc == 32u) {
-                        k_fast_micro_12x32_avx512(Ause + i0 * K, K, Bp, NR,
-                                                  C + i0 * N + j0, N, K, accumulate);
-                    } else {
-                        k_fast_gemm_scalar_rows(Ause + i0 * K, K, Bp, NR,
-                                                C + i0 * N + j0, N, MR, nc, K, accumulate);
-                    }
+            size_t gmax_panels = (nb_total < nb_group) ? nb_total : nb_group;
+            size_t gmax_floats = K * NR * gmax_panels;
+            float *Gbuf = k_fast_gemm_tls;
+            bool heap_g = false;
+            if (gmax_floats > K_FAST_GEMM_TLS_FLOATS) {
+                Gbuf = (float *)malloc(gmax_floats * sizeof(float));
+                if (!Gbuf) return -2;
+                heap_g = true;
+            }
+            for (size_t nb0 = 0; nb0 < nb_total; nb0 += nb_group) {
+                size_t nb_end = (nb0 + nb_group < nb_total) ? (nb0 + nb_group) : nb_total;
+                for (size_t nb = nb0; nb < nb_end; nb++) {
+                    size_t j0 = nb * NR;
+                    size_t nc = (j0 + NR <= N) ? NR : (N - j0);
+                    k_fast_pack_b_panel(B, N, K, j0, nc, NR, trans_b,
+                                        Gbuf + (nb - nb0) * K * NR);
                 }
-                for (; i0 + 4u <= M; i0 += 4u) {
-                    if (nc == 32u) {
-                        k_fast_micro_4x32_avx512(Ause + i0 * K, K, Bp, NR,
-                                                 C + i0 * N + j0, N, K, accumulate);
-                    } else {
-                        k_fast_gemm_scalar_rows(Ause + i0 * K, K, Bp, NR,
-                                                C + i0 * N + j0, N, 4u, nc, K, accumulate);
+                size_t i0 = 0;
+                if (isa == WUBU_KERNEL_ISA_AVX512F) {
+                    for (; i0 + MR <= M; i0 += MR) {
+                        for (size_t nb = nb0; nb < nb_end; nb++) {
+                            size_t j0 = nb * NR;
+                            size_t nc = (j0 + NR <= N) ? NR : (N - j0);
+                            const float *Bp = Gbuf + (nb - nb0) * K * NR;
+                            if (nc == 32u) {
+                                k_fast_micro_12x32_avx512(Ause + i0 * K, K, Bp, NR,
+                                                          C + i0 * N + j0, N, K, accumulate);
+                            } else {
+                                k_fast_gemm_scalar_rows(Ause + i0 * K, K, Bp, NR,
+                                                        C + i0 * N + j0, N, MR, nc, K, accumulate);
+                            }
+                        }
                     }
-                }
-                for (; i0 < M; i0++) {
-                    if (nc == 32u) {
-                        k_fast_micro_1x32_avx512(Ause + i0 * K, Bp, NR,
-                                                 C + i0 * N + j0, K, accumulate);
-                    } else {
-                        k_fast_gemm_scalar_rows(Ause + i0 * K, K, Bp, NR,
-                                                C + i0 * N + j0, N, 1u, nc, K, accumulate);
+                    for (; i0 + 4u <= M; i0 += 4u) {
+                        for (size_t nb = nb0; nb < nb_end; nb++) {
+                            size_t j0 = nb * NR;
+                            size_t nc = (j0 + NR <= N) ? NR : (N - j0);
+                            const float *Bp = Gbuf + (nb - nb0) * K * NR;
+                            if (nc == 32u) {
+                                k_fast_micro_4x32_avx512(Ause + i0 * K, K, Bp, NR,
+                                                         C + i0 * N + j0, N, K, accumulate);
+                            } else {
+                                k_fast_gemm_scalar_rows(Ause + i0 * K, K, Bp, NR,
+                                                        C + i0 * N + j0, N, 4u, nc, K, accumulate);
+                            }
+                        }
                     }
-                }
-            } else {
-                for (; i0 + MR <= M; i0 += MR) {
-                    if (nc == 16u) {
-                        k_fast_micro_6x16_avx2(Ause + i0 * K, K, Bp, NR,
-                                               C + i0 * N + j0, N, K, accumulate);
-                    } else {
-                        k_fast_gemm_scalar_rows(Ause + i0 * K, K, Bp, NR,
-                                                C + i0 * N + j0, N, MR, nc, K, accumulate);
+                    for (; i0 < M; i0++) {
+                        for (size_t nb = nb0; nb < nb_end; nb++) {
+                            size_t j0 = nb * NR;
+                            size_t nc = (j0 + NR <= N) ? NR : (N - j0);
+                            const float *Bp = Gbuf + (nb - nb0) * K * NR;
+                            if (nc == 32u) {
+                                k_fast_micro_1x32_avx512(Ause + i0 * K, Bp, NR,
+                                                         C + i0 * N + j0, K, accumulate);
+                            } else {
+                                k_fast_gemm_scalar_rows(Ause + i0 * K, K, Bp, NR,
+                                                        C + i0 * N + j0, N, 1u, nc, K, accumulate);
+                            }
+                        }
                     }
-                }
-                for (; i0 + 4u <= M; i0 += 4u) {
-                    if (nc == 16u) {
-                        k_fast_micro_4x16_avx2(Ause + i0 * K, K, Bp, NR,
-                                               C + i0 * N + j0, N, K, accumulate);
-                    } else {
-                        k_fast_gemm_scalar_rows(Ause + i0 * K, K, Bp, NR,
-                                                C + i0 * N + j0, N, 4u, nc, K, accumulate);
+                } else {
+                    for (; i0 + MR <= M; i0 += MR) {
+                        for (size_t nb = nb0; nb < nb_end; nb++) {
+                            size_t j0 = nb * NR;
+                            size_t nc = (j0 + NR <= N) ? NR : (N - j0);
+                            const float *Bp = Gbuf + (nb - nb0) * K * NR;
+                            if (nc == 16u) {
+                                k_fast_micro_6x16_avx2(Ause + i0 * K, K, Bp, NR,
+                                                       C + i0 * N + j0, N, K, accumulate);
+                            } else {
+                                k_fast_gemm_scalar_rows(Ause + i0 * K, K, Bp, NR,
+                                                        C + i0 * N + j0, N, MR, nc, K, accumulate);
+                            }
+                        }
                     }
-                }
-                for (; i0 < M; i0++) {
-                    if (nc == 16u) {
-                        k_fast_micro_1x16_avx2(Ause + i0 * K, Bp, NR,
-                                               C + i0 * N + j0, K, accumulate);
-                    } else {
-                        k_fast_gemm_scalar_rows(Ause + i0 * K, K, Bp, NR,
-                                                C + i0 * N + j0, N, 1u, nc, K, accumulate);
+                    for (; i0 + 4u <= M; i0 += 4u) {
+                        for (size_t nb = nb0; nb < nb_end; nb++) {
+                            size_t j0 = nb * NR;
+                            size_t nc = (j0 + NR <= N) ? NR : (N - j0);
+                            const float *Bp = Gbuf + (nb - nb0) * K * NR;
+                            if (nc == 16u) {
+                                k_fast_micro_4x16_avx2(Ause + i0 * K, K, Bp, NR,
+                                                       C + i0 * N + j0, N, K, accumulate);
+                            } else {
+                                k_fast_gemm_scalar_rows(Ause + i0 * K, K, Bp, NR,
+                                                        C + i0 * N + j0, N, 4u, nc, K, accumulate);
+                            }
+                        }
+                    }
+                    for (; i0 < M; i0++) {
+                        for (size_t nb = nb0; nb < nb_end; nb++) {
+                            size_t j0 = nb * NR;
+                            size_t nc = (j0 + NR <= N) ? NR : (N - j0);
+                            const float *Bp = Gbuf + (nb - nb0) * K * NR;
+                            if (nc == 16u) {
+                                k_fast_micro_1x16_avx2(Ause + i0 * K, Bp, NR,
+                                                       C + i0 * N + j0, K, accumulate);
+                            } else {
+                                k_fast_gemm_scalar_rows(Ause + i0 * K, K, Bp, NR,
+                                                        C + i0 * N + j0, N, 1u, nc, K, accumulate);
+                            }
+                        }
                     }
                 }
             }
+            if (heap_g) free(Gbuf);
         }
-        if (heap_b) free(Bwork);
         for (size_t i = 0; i < M * N; i++) {
             if (!isfinite(C[i])) C[i] = k_clamp_finite_f32(C[i]);
         }

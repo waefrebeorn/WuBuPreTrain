@@ -167,9 +167,14 @@ and `max_abs_diff < 1e-5` numeric parity against the scalar reference.
   concurrent workers. Per-worker throughput uses
   `CLOCK_THREAD_CPUTIME_ID`, so unrelated OS preemption on a shared box cannot
   corrupt the scaling ratio, while shared cache/bandwidth contention still
-  shows up as a per-core drop. A deterministic sample is also compared against
-  a double-precision dot oracle and every 4-worker checksum must match the
-  1-worker result.
+  shows up as a per-core drop. Every process is pinned to a distinct physical
+  core (preferring one frequency tier and calibrated to avoid a transiently
+  busy core), and each concurrent worker is compared against a 1-worker
+  baseline on the same core. The contention check normalizes by the observed
+  core clock (`cpu_mhz` reported by the benchmark), so single-core turbo and
+  all-core AVX license changes are not misreported as contention. A
+  deterministic sample is also compared against a double-precision dot oracle
+  and every 4-worker checksum must match the 1-worker result.
 - D18 — runtime-dispatched `wubu_krmsnorm_f32` / softmax kernels versus their
   forced-scalar reference (speedup + max relative parity error), plus a
   steady-state model forward whose wired RMSNorm/softmax scalar libm `exp`/`log`
@@ -186,6 +191,22 @@ and `max_abs_diff < 1e-5` numeric parity against the scalar reference.
 | RMSNorm SIMD speedup / max rel err | scalar `expf` loop | **5.2x** / **1.6e-7** | `>= 1.5x`, `<= 1e-5` |
 | Softmax SIMD speedup / max rel err | scalar `expf` loop | **4.5x** / **4.6e-7** | `>= 1.5x`, `<= 1e-5` |
 | Wired hot-path scalar exp/log calls (benchmark forward) | **261** (256 `expf` + 1 `exp` + 4 `log`) | **4** (4 `log`, 0 `expf`/`exp`) | `<= 5` |
+
+### Re-validation on the current AVX2-only host
+
+Re-run on the available 16-core Intel i7-14650HX (AVX2 + FMA, no AVX-512F):
+
+| Metric | Measured | Gate |
+|---|---:|---:|
+| 1.2M GEMM 4-worker speedup | **3.7x** (118 -> 425 aggregate GF/s) | `>= 1.5x` |
+| 8M GEMM 4-worker speedup | **3.8x** (97 -> 370 aggregate GF/s) | `>= 2.0x` |
+| Clock-normalized 4-worker per-core drop (1.2M / 8M) | **0.0-1.9%** | `<= 10%` |
+| RMSNorm SIMD speedup / max rel err | **3.8x** / **1.6e-7** | `>= 1.5x`, `<= 1e-5` |
+| Softmax SIMD speedup / max rel err | **2.2x** / **4.6e-7** | `>= 1.5x`, `<= 1e-5` |
+| Wired hot-path scalar exp/log calls | **4** | `<= 5` |
+
+The GEMM packing loop now blocks N panels and reuses the A row block across
+the group, avoiding the previous whole-A re-read per N panel on large shapes.
 
 Hot-path (D18) wiring in `src/wubu_model.c` / `src/wubu_kernels.c`:
 

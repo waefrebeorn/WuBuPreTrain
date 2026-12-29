@@ -7,6 +7,7 @@
  * blocked tiled GEMM, fused RMSNorm+SwiGLU/GeGLU, and rational fast-math
  * approximations with measured ULP/relative error bounds.
  */
+#define _GNU_SOURCE
 #define _POSIX_C_SOURCE 200809L
 
 #include "wubu_kernels.h"
@@ -20,6 +21,9 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sched.h>
+#endif
 
 static int g_checks = 0;
 static int g_failures = 0;
@@ -2014,6 +2018,29 @@ static double bench_monotonic_s(void)
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
+/* Observed clock of the CPU currently running this thread, in MHz.
+ * Used by the scaling gate to separate core-clock changes (single-core turbo /
+ * all-core AVX license) from real per-core contention. Returns 0 if the
+ * platform does not expose cpufreq. */
+static double bench_cpu_mhz(void)
+{
+#if defined(__linux__)
+    int cpu = sched_getcpu();
+    if (cpu < 0) return 0.0;
+    char path[128];
+    snprintf(path, sizeof(path),
+             "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_cur_freq", cpu);
+    FILE *f = fopen(path, "r");
+    if (!f) return 0.0;
+    long khz = 0;
+    if (fscanf(f, "%ld", &khz) != 1) khz = 0;
+    fclose(f);
+    return (double)khz / 1000.0;
+#else
+    return 0.0;
+#endif
+}
+
 static int kernel_gemm_bench_mode(const char *shape, int iters)
 {
     size_t M = 0u, N = 0u, K = 0u;
@@ -2060,12 +2087,16 @@ static int kernel_gemm_bench_mode(const char *shape, int iters)
     }
 
     struct timespec c0, c1;
+    double mhz0 = bench_cpu_mhz();
     double t0 = bench_monotonic_s();
     clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c0);
     for (int it = 0; it < iters; it++)
         (void)wubu_kfast_gemm_f32(M, N, K, A, false, B, true, C, false);
     clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c1);
     double wall = bench_monotonic_s() - t0;
+    double mhz1 = bench_cpu_mhz();
+    double mhz = (mhz0 > 0.0 && mhz1 > 0.0) ? 0.5 * (mhz0 + mhz1)
+               : (mhz0 > 0.0 ? mhz0 : mhz1);
     double cpu = (double)(c1.tv_sec - c0.tv_sec) + (double)(c1.tv_nsec - c0.tv_nsec) * 1e-9;
     if (!(wall > 0.0) || !isfinite(wall)) wall = 1e-9;
     if (!(cpu > 0.0) || !isfinite(cpu)) cpu = 1e-9;
@@ -2079,10 +2110,10 @@ static int kernel_gemm_bench_mode(const char *shape, int iters)
     printf("KERNEL_GEMM_JSON {\"schema\":\"wubu_kernel_gemm_bench\",\"shape\":\"%s\","
            "\"M\":%zu,\"N\":%zu,\"K\":%zu,\"weights\":%zu,\"iters\":%d,"
            "\"elapsed_s\":%.12g,\"cpu_s\":%.12g,\"gflops\":%.12g,"
-           "\"wall_gflops\":%.12g,\"max_rel_err\":%.12g,"
+           "\"wall_gflops\":%.12g,\"cpu_mhz\":%.12g,\"max_rel_err\":%.12g,"
            "\"checksum\":%.17g,\"finite\":%s}\n",
            shape, M, N, K, K * N, iters, wall, cpu, gflops,
-           wall_gflops, max_rel, checksum, finite ? "true" : "false");
+           wall_gflops, mhz, max_rel, checksum, finite ? "true" : "false");
 
     free(A); free(B); free(C);
     return (finite && isfinite(gflops) && isfinite(wall_gflops) && isfinite(max_rel)) ? 0 : 1;

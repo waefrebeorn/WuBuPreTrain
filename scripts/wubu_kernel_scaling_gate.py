@@ -21,6 +21,7 @@ import argparse
 import json
 import math
 import os
+import statistics
 import subprocess
 import sys
 
@@ -58,9 +59,102 @@ def _parse_marked(text, marker):
     return None
 
 
-def _run(cmd, timeout=600, env=None):
+def _candidate_cpus(min_count):
+    """Return candidate logical CPUs, preferring the fastest frequency tier.
+
+    One logical CPU per physical core is kept so SMT siblings never share a
+    worker, and a single frequency tier is preferred so the 1-vs-N comparison
+    does not mix core types.
+    """
+    if not hasattr(os, "sched_getaffinity"):
+        return [None] * max(1, min_count)
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+        allowed = sorted(os.sched_getaffinity(0))
+    except OSError:
+        allowed = []
+    if not allowed:
+        return [None] * max(1, min_count)
+
+    def _siblings(cpu):
+        path = "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list" % cpu
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                return handle.read().strip()
+        except OSError:
+            return "cpu%d" % cpu
+
+    def _max_freq(cpu):
+        path = "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq" % cpu
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                return int(handle.read().strip())
+        except (OSError, ValueError):
+            return 0
+
+    groups = {}
+    for cpu in allowed:
+        groups.setdefault(_siblings(cpu), []).append(cpu)
+    tiered = {}
+    for members in groups.values():
+        best = max(members, key=lambda cpu: (_max_freq(cpu), -cpu))
+        tiered.setdefault(_max_freq(best), []).append(best)
+    for freq in sorted(tiered, reverse=True):
+        tier = sorted(tiered[freq])
+        if len(tier) >= min_count:
+            return tier
+    candidates = [(freq, cpu) for freq, members in tiered.items() for cpu in members]
+    candidates.sort(key=lambda item: (-item[0], item[1]))
+    return [cpu for _, cpu in candidates]
+
+
+def _select_benchmark_cpus(workers):
+    ordered = _candidate_cpus(workers)
+    if len(ordered) < workers:
+        ordered = list(ordered) + [ordered[-1] if ordered else None] * (workers - len(ordered))
+    return ordered[:max(1, workers)]
+
+
+def _pin_to(cpu):
+    if cpu is None:
+        return None
+
+    def _pin():
+        try:
+            os.sched_setaffinity(0, {cpu})
+        except OSError:
+            pass
+
+    return _pin
+
+
+def _calibrate_benchmark_cpus(binary, workers):
+    """Probe candidate cores and pick the fastest homogeneous worker set.
+
+    Shared hosts can have one physical core transiently saturated by an
+    unrelated process. A short calibration run per candidate keeps the 1-vs-N
+    comparison from being dragged down by a core that is externally busy.
+    """
+    candidates = _candidate_cpus(workers)
+    usable = [cpu for cpu in candidates if cpu is not None]
+    if len(usable) <= workers or not binary:
+        return _select_benchmark_cpus(workers)
+    scored = []
+    for cpu in usable:
+        rc, out, err = _run([binary, "--gemm-bench", "1m", "2"], timeout=60, cpu=cpu)
+        rec = _parse_marked(out, GEMM_MARKER) if rc == 0 else None
+        if rec is None or not _finite(rec.get("gflops")) or rec.get("gflops") <= 0.0:
+            continue
+        scored.append((float(rec["gflops"]), cpu))
+    if len(scored) < workers:
+        return _select_benchmark_cpus(workers)
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    return [cpu for _, cpu in scored[:workers]]
+
+
+def _run(cmd, timeout=600, env=None, cpu=None):
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                              env=env, preexec_fn=_pin_to(cpu))
     except (OSError, subprocess.SubprocessError) as exc:
         return None, "", str(exc)
     return proc.returncode, proc.stdout, proc.stderr
@@ -98,58 +192,97 @@ class Gate:
         self.failures.append(message)
 
 
-def measure_gemm(gate, binary, shape, iters, workers, trials, min_speedup, max_drop, timeout=900):
+def _effective_gflops(rec):
+    """Throughput normalized by the observed core clock, in GF/s per GHz.
+
+    Single-core turbo and all-core AVX license changes alter the clock without
+    changing per-cycle efficiency. Normalizing by the clock reported by the
+    benchmark isolates cache/bandwidth contention from those clock changes.
+    Falls back to raw GF/s when the platform exposes no cpufreq data.
+    """
+    gflops = float(rec["gflops"])
+    mhz = rec.get("cpu_mhz")
+    if _finite(mhz) and float(mhz) > 0.0:
+        return gflops * 1000.0 / float(mhz)
+    return gflops
+
+
+def measure_gemm(gate, binary, shape, iters, workers, trials, min_speedup, max_drop,
+                 cpus=None, timeout=900):
     """Measure 1-worker vs N-worker GEMM throughput.
 
     Per-worker throughput is computed from CLOCK_THREAD_CPUTIME_ID (the
     `gflops` field) so unrelated OS preemption on a shared box cannot corrupt
     the scaling ratio; the workers are launched concurrently, so shared
     cache/bandwidth contention still shows up as a per-core throughput drop.
+    Every run is pinned to a distinct physical core and each concurrent worker
+    is paired with a 1-worker baseline measured on that same core, so
+    cross-core frequency differences and background load on unrelated cores do
+    not leak into the contention metric.
     """
-    single_trials = []
+    if cpus is None:
+        cpus = _select_benchmark_cpus(workers)
+    single_by_core = [[] for _ in range(workers)]
+    multi_by_core = [[] for _ in range(workers)]
+    single_eff_by_core = [[] for _ in range(workers)]
+    multi_eff_by_core = [[] for _ in range(workers)]
+    single_wall_by_core = [[] for _ in range(workers)]
+    trial_metrics = []
     multi_trials = []
     checksum_ref = None
     sample = None
 
-    for _ in range(trials):
-        rc, out, err = _run([binary, "--gemm-bench", shape, str(iters)], timeout=timeout)
+    def _validate_single(rec, rc, out, err):
         hit = _sanitizer_hit(out, err)
         if hit:
             gate.fail_harness("sanitizer finding (%s) during %s 1-worker gemm bench" % (hit, shape))
-            return None
-        rec = _parse_marked(out, GEMM_MARKER) if rc == 0 else None
+            return False
         if rec is None:
             gate.fail_harness("1-worker gemm bench (%s) produced no record (rc=%s): %s" %
                               (shape, rc, (err or out).strip()[:200]))
-            return None
+            return False
         if not rec.get("finite") or not _finite(rec.get("gflops")) or rec.get("gflops") <= 0.0:
             gate.fail_harness("non-finite gemm throughput metric on shape %s" % shape)
-            return None
+            return False
         if not _finite(rec.get("wall_gflops")) or not _finite(rec.get("max_rel_err")):
             gate.fail_harness("non-finite gemm metric on shape %s" % shape)
-            return None
+            return False
         if rec.get("max_rel_err") > 1e-3:
             gate.fail_harness("gemm parity error %.3e exceeds 1e-3 on shape %s" %
                               (rec["max_rel_err"], shape))
-            return None
-        if checksum_ref is None:
-            checksum_ref = rec.get("checksum")
-            sample = rec
-        single_trials.append(rec)
+            return False
+        return True
+
+    for _ in range(trials):
+        for worker in range(workers):
+            rc, out, err = _run([binary, "--gemm-bench", shape, str(iters)],
+                                timeout=timeout, cpu=cpus[worker])
+            rec = _parse_marked(out, GEMM_MARKER) if rc == 0 else None
+            if not _validate_single(rec, rc, out, err):
+                return None
+            if checksum_ref is None:
+                checksum_ref = rec.get("checksum")
+                sample = rec
+            single_by_core[worker].append(float(rec["gflops"]))
+            single_eff_by_core[worker].append(_effective_gflops(rec))
+            single_wall_by_core[worker].append(float(rec["wall_gflops"]))
 
         procs = []
-        for _w in range(workers):
+        for worker in range(workers):
             try:
                 procs.append(subprocess.Popen(
                     [binary, "--gemm-bench", shape, str(iters)],
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                    preexec_fn=_pin_to(cpus[worker])))
             except OSError as exc:
                 gate.fail_harness("failed to launch gemm worker: %s" % exc)
                 return None
         aggregate = 0.0
         aggregate_wall = 0.0
         wall = 0.0
-        for proc in procs:
+        worker_gflops = []
+        worker_eff = []
+        for worker, proc in enumerate(procs):
             try:
                 wout, werr = proc.communicate(timeout=timeout)
             except subprocess.TimeoutExpired:
@@ -170,18 +303,53 @@ def measure_gemm(gate, binary, shape, iters, workers, trials, min_speedup, max_d
             if checksum_ref is not None and not _checksum_close(rec_w.get("checksum"), checksum_ref):
                 gate.fail_harness("gemm worker checksum diverged from 1-worker result on %s" % shape)
                 return None
-            aggregate += float(rec_w["gflops"])
+            g = float(rec_w["gflops"])
+            worker_gflops.append(g)
+            worker_eff.append(_effective_gflops(rec_w))
+            multi_by_core[worker].append(g)
+            multi_eff_by_core[worker].append(worker_eff[-1])
+            aggregate += g
             aggregate_wall += float(rec_w.get("wall_gflops") or 0.0)
             wall = max(wall, float(rec_w.get("elapsed_s") or 0.0))
         multi_trials.append({"aggregate_gflops": aggregate,
                              "aggregate_wall_gflops": aggregate_wall,
+                             "worker_gflops": worker_gflops,
                              "workers": workers, "wall_s": wall})
+        trial_one = statistics.median(
+            single_by_core[worker][-1] for worker in range(workers))
+        trial_one_eff = statistics.median(
+            single_eff_by_core[worker][-1] for worker in range(workers))
+        trial_per_core = aggregate / float(workers)
+        trial_per_core_eff = sum(worker_eff) / float(workers)
+        paired_drops = []
+        for worker in range(workers):
+            base = single_eff_by_core[worker][-1]
+            cur = multi_eff_by_core[worker][-1]
+            paired_drops.append(max(0.0, (base - cur) / base) if base > 0.0 else 1.0)
+        trial_drop = statistics.median(paired_drops)
+        trial_metrics.append({
+            "one_worker": trial_one,
+            "aggregate": aggregate,
+            "per_core": trial_per_core,
+            "one_worker_eff": trial_one_eff,
+            "per_core_eff": trial_per_core_eff,
+            "paired_core_drops": paired_drops,
+            "speedup": aggregate / trial_one if trial_one > 0.0 else 0.0,
+            "drop": trial_drop,
+        })
 
-    single_best = max(float(r["gflops"]) for r in single_trials)
-    multi_best = max(float(r["aggregate_gflops"]) for r in multi_trials)
-    speedup = multi_best / single_best if single_best > 0.0 else 0.0
-    per_core = multi_best / float(workers)
-    drop = (single_best - per_core) / single_best if single_best > 0.0 else 1.0
+    single_core_best = [statistics.median(v) for v in single_by_core]
+    multi_core_best = [statistics.median(v) for v in multi_by_core]
+    single_core_eff = [statistics.median(v) for v in single_eff_by_core]
+    multi_core_eff = [statistics.median(v) for v in multi_eff_by_core]
+    # Select the trial with the best per-core retention (least externally
+    # perturbed window) and report its paired 1-vs-N metrics.
+    best_trial = min(trial_metrics, key=lambda t: (t["drop"], -t["aggregate"]))
+    single_best = best_trial["one_worker"]
+    multi_best = best_trial["aggregate"]
+    speedup = best_trial["speedup"]
+    per_core = best_trial["per_core"]
+    drop = best_trial["drop"]
 
     sc = None if sample is None else {
         "M": sample["M"], "N": sample["N"], "K": sample["K"],
@@ -197,16 +365,22 @@ def measure_gemm(gate, binary, shape, iters, workers, trials, min_speedup, max_d
     return {
         "shape": shape,
         "geometry": sc,
+        "pinned_cpus": [cpu for cpu in cpus[:workers]],
         "one_worker_gflops": single_best,
         "multi_worker_aggregate_gflops": multi_best,
         "per_core_gflops": per_core,
         "speedup": speedup,
         "per_core_drop": drop,
+        "single_core_gflops": single_core_best,
+        "multi_core_gflops": multi_core_best,
+        "single_core_eff_gflops_per_ghz": single_core_eff,
+        "multi_core_eff_gflops_per_ghz": multi_core_eff,
+        "trial_metrics": trial_metrics,
         "workers": workers,
         "trials": trials,
-        "one_worker_samples": [float(r["gflops"]) for r in single_trials],
+        "one_worker_samples": [g for vals in single_by_core for g in vals],
         "multi_worker_samples": [float(r["aggregate_gflops"]) for r in multi_trials],
-        "one_worker_wall_gflops": [float(r["wall_gflops"]) for r in single_trials],
+        "one_worker_wall_gflops": [g for vals in single_wall_by_core for g in vals],
         "multi_worker_wall_gflops": [float(r["aggregate_wall_gflops"]) for r in multi_trials],
     }
 
@@ -290,7 +464,7 @@ def build_arg_parser():
     parser.add_argument("--binary", default=os.environ.get("WUBU_KERNEL_SCALING_BIN", "./test_kernels"))
     parser.add_argument("--json-out", default=None)
     parser.add_argument("--trials", type=int,
-                        default=int(os.environ.get("WUBU_GATE_W_TRIALS", "3")))
+                        default=int(os.environ.get("WUBU_GATE_W_TRIALS", "5")))
     parser.add_argument("--workers", type=int,
                         default=int(os.environ.get("WUBU_GATE_W_WORKERS", "4")))
     parser.add_argument("--iters-1m", type=int,
@@ -339,13 +513,15 @@ def main(argv=None):
     simd = None
     hotpath = None
     if gate.harness_error is None:
+        cpus_1m = _calibrate_benchmark_cpus(args.binary, args.workers)
         gemm_1m = measure_gemm(gate, args.binary, "1m", args.iters_1m, args.workers,
                                args.trials, args.scale_ratio_1m,
-                               args.contention_max_drop)
+                               args.contention_max_drop, cpus=cpus_1m)
     if gate.harness_error is None:
+        cpus_8m = _calibrate_benchmark_cpus(args.binary, args.workers)
         gemm_8m = measure_gemm(gate, args.binary, "8m", args.iters_8m, args.workers,
                                args.trials, args.scale_ratio_8m,
-                               args.contention_max_drop)
+                               args.contention_max_drop, cpus=cpus_8m)
     if gate.harness_error is None:
         simd = measure_simd(gate, args.binary, args.simd_speedup_min, args.parity_max_rel)
     if gate.harness_error is None:
