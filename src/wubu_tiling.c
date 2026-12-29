@@ -14,6 +14,19 @@
 #define WUBU_HAS_X86_INTRINSICS 1
 #endif
 
+/* Runtime-dispatched SIMD: on x86-64/GCC the AVX2 and AVX-512F kernels are
+ * always compiled with explicit target attributes so a baseline (-O2) build
+ * still reaches them through CPUID + XCR0 dispatch instead of silently
+ * falling back to the scalar path. */
+#if defined(__x86_64__) && defined(__GNUC__)
+#define WUBU_TARGET_AVX2   __attribute__((target("avx2,fma")))
+#define WUBU_TARGET_AVX512 __attribute__((target("avx512f")))
+#define WUBU_HAS_RUNTIME_SIMD 1
+#else
+#define WUBU_TARGET_AVX2
+#define WUBU_TARGET_AVX512
+#endif
+
 WuBuSimdCaps wubu_simd_detect(void)
 {
     WuBuSimdCaps caps;
@@ -59,6 +72,19 @@ const char *wubu_simd_active_kernel(void)
 #else
     return "scalar_c11";
 #endif
+}
+
+/* Thread-local cache of the CPUID/XCR0 probe so per-call dispatch is a
+ * predictable branch instead of a CPUID instruction. */
+static WuBuSimdCaps wubu_simd_cached(void)
+{
+    static _Thread_local WuBuSimdCaps caps;
+    static _Thread_local int ready = 0;
+    if (!ready) {
+        caps = wubu_simd_detect();
+        ready = 1;
+    }
+    return caps;
 }
 
 void *wubu_aligned_alloc(size_t alignment, size_t size)
@@ -347,9 +373,9 @@ bool wubu_simd_runtime_avx512f(void)
 #endif
 }
 
-#if defined(__AVX2__) && defined(__FMA__)
+#if defined(WUBU_HAS_RUNTIME_SIMD)
 /* W2500-1516: Fast permute + shuffle horizontal sum for __m256 */
-static inline float wubu_hsum256_ps(__m256 v)
+WUBU_TARGET_AVX2 static inline float wubu_hsum256_ps(__m256 v)
 {
     __m128 lo = _mm256_castps256_ps128(v);
     __m128 hi = _mm256_extractf128_ps(v, 1);
@@ -371,6 +397,23 @@ static size_t wubu_gemv_kblock(size_t cols)
     kb &= ~(size_t)15u;
     if (cols > 0u && kb > cols) kb = cols;
     return kb;
+}
+
+/* Cache-derived GEMV row block: how many weight rows fit in half of L1d
+ * once the x block is resident. Used to pick a register-blocked kernel width
+ * instead of always blocking 8/12/16 rows regardless of cache pressure. */
+static size_t wubu_gemv_row_block(size_t cols)
+{
+    size_t l1 = wubu_cache_bytes(1);
+    size_t row_bytes = (cols > 0u) ? cols * sizeof(float) : sizeof(float);
+    if (row_bytes == 0u) row_bytes = sizeof(float);
+    size_t rows_fit = (l1 / 2u) / row_bytes;
+    if (rows_fit >= 16u) return 16u;
+    if (rows_fit >= 12u) return 12u;
+    if (rows_fit >= 8u) return 8u;
+    if (rows_fit >= 4u) return 4u;
+    if (rows_fit >= 2u) return 2u;
+    return 1u;
 }
 
 static inline float wubu_gemv_finish(float s, float prev, bool accumulate, float bound)
