@@ -215,6 +215,118 @@ def verify_manifest_signature(payload: dict, key: str) -> bool:
     return hmac.compare_digest(signature, sign_manifest(payload, key))
 
 
+# ---------------------------------------------------------------------------
+# Compact machine-readable output schemas and stable summary digests
+# ---------------------------------------------------------------------------
+
+OUTPUT_SCHEMAS = {
+    "wubu.checkpoint.inspect": (
+        "schema", "path", "healthy", "n_tensors", "total_elems",
+        "sha256", "tensor_manifest_sha256", "summary_digest",
+    ),
+    "wubu.checkpoint.inspect_compact": (
+        "schema", "path", "healthy", "n_tensors", "total_elems",
+        "sha256", "summary_digest",
+    ),
+    "wubu.checkpoint.verify": (
+        "schema", "path", "healthy", "checksum_ok", "n_tensors",
+        "sha256", "tensor_manifest_sha256", "summary_digest",
+    ),
+    "wubu.checkpoint.verify_compact": (
+        "schema", "path", "healthy", "checksum_ok", "sha256",
+        "summary_digest",
+    ),
+    "wubu.checkpoint.certificate": (
+        "schema", "checkpoint", "file_size", "sha256", "tensors",
+        "healthy", "summary_digest",
+    ),
+    "wubu.checkpoint.manifest": (
+        "schema", "checkpoint", "file_size", "sha256", "n_tensors",
+        "tensor_manifest_sha256", "summary_digest",
+    ),
+    "wubu.checkpoint.overlap": (
+        "schema", "train", "val", "passed", "summary_digest",
+    ),
+    "wubu.bitball.export": (
+        "schema", "ok", "bundle", "n_tensors", "total_elems",
+        "tensor_manifest_sha256", "config_fingerprint", "summary_digest",
+    ),
+    "wubu.bitball.verify": (
+        "schema", "ok", "bundle", "n_tensors", "tensor_manifest_sha256",
+        "config_fingerprint", "summary_digest",
+    ),
+    "wubu.bitball.import": (
+        "schema", "ok", "bundle", "n_tensors", "roundtrip_equivalence",
+        "max_relative_error", "summary_digest",
+    ),
+}
+
+
+def validate_structured_output(payload: dict, schema: str) -> dict:
+    """Validate that a machine-readable payload satisfies its schema."""
+    required = OUTPUT_SCHEMAS.get(schema)
+    if required is None:
+        raise CkptError("E_SCHEMA", f"unknown output schema {schema!r}")
+    if not isinstance(payload, dict):
+        raise CkptError("E_SCHEMA", "structured output is not a JSON object")
+    missing = [field for field in required if field not in payload]
+    if missing:
+        raise CkptError(
+            "E_SCHEMA",
+            f"schema {schema} missing fields: {','.join(missing)}",
+        )
+    if payload.get("schema") != schema:
+        raise CkptError("E_SCHEMA", f"schema mismatch for {schema}")
+    return payload
+
+
+def summary_body(payload: dict) -> dict:
+    return {
+        key: value for key, value in payload.items()
+        if key not in ("summary_digest", "signature")
+    }
+
+
+def compute_summary_digest(payload: dict) -> str:
+    """Stable SHA-256 digest over the canonical payload body."""
+    text = canonical_json(summary_body(payload)).encode("utf-8")
+    return hashlib.sha256(text).hexdigest()
+
+
+def attach_summary_digest(payload: dict) -> dict:
+    payload.pop("summary_digest", None)
+    payload["summary_digest"] = compute_summary_digest(payload)
+    return payload
+
+
+def verify_summary_digest(payload: dict) -> bool:
+    stored = payload.get("summary_digest")
+    if not isinstance(stored, str) or len(stored) != 64:
+        return False
+    return hmac.compare_digest(stored, compute_summary_digest(payload))
+
+
+def emit_machine_output(payload: dict, args, schema: str,
+                        compact_payload: dict = None) -> int:
+    """Validate schema, attach a stable digest and emit compact JSON/JSONL."""
+    compact = bool(getattr(args, "compact", False)) and compact_payload is not None
+    if compact:
+        target = compact_payload
+        schema = schema + "_compact"
+        if "schema" in target:
+            target["schema"] = schema
+    else:
+        target = payload
+    attach_summary_digest(target)
+    validate_structured_output(target, schema)
+    if getattr(args, "jsonl", False):
+        sys.stdout.write(canonical_json(target) + "\n")
+        return 0
+    emit_json(target, args)
+    return 0
+
+
+
 def metric_finite_errors(info: dict) -> list:
     """Return structured errors for any non-finite header metric or KV value."""
     errors = []
@@ -932,10 +1044,24 @@ def cmd_inspect(args) -> int:
             sys.stderr.write(f"[ckpt_tool] FAIL {args.checkpoint}: {exc.message}\n")
         return exit_code_for(exc.code)
     info = strip_private_checkpoint_info(info)
-    if args.json:
+    if args.json or getattr(args, "jsonl", False):
         if not args.tensors:
             info["tensors_count"] = len(info.pop("tensors"))
-        emit_json(info, args)
+        info["schema"] = "wubu.checkpoint.inspect"
+        compact = {
+            "schema": "wubu.checkpoint.inspect",
+            "path": info.get("path"),
+            "healthy": info.get("healthy"),
+            "n_tensors": info.get("n_tensors"),
+            "total_elems": info.get("total_elems"),
+            "sha256": info.get("sha256"),
+            "tensor_manifest_sha256": info.get("tensor_manifest_sha256"),
+        }
+        try:
+            emit_machine_output(info, args, "wubu.checkpoint.inspect", compact)
+        except CkptError as exc:
+            print(canonical_json(error_payload(exc.code, exc.message)))
+            return exit_code_for(exc.code)
         return 0 if info["healthy"] else _first_error_code(info)
 
     print(f"=== WuBu Checkpoint: {info['path']} ===")
@@ -993,6 +1119,7 @@ def build_certificate(info: dict, sign_key: str) -> dict:
         ],
         "healthy": bool(info.get("healthy")),
     }
+    attach_summary_digest(body)
     body["signature"] = sign_manifest(body, sign_key)
     return body
 
@@ -1012,6 +1139,8 @@ def verify_certificate(path: str, info: dict, sign_key: str) -> tuple:
         return False, "E_SCHEMA", "certificate schema mismatch"
     if not verify_manifest_signature(certificate, sign_key):
         return False, "E_SIGNATURE", "certificate signature mismatch"
+    if not verify_summary_digest(certificate):
+        return False, "E_INTEGRITY", "certificate summary digest mismatch"
     if certificate.get("sha256") != info.get("sha256"):
         return False, "E_INTEGRITY", "checkpoint sha256 mismatch"
     if certificate.get("file_size") != info.get("file_size"):
@@ -1068,6 +1197,7 @@ def cmd_verify(args) -> int:
         if not args.json:
             print(f"[ckpt_tool] wrote certificate {args.certificate} ({cert_bytes} bytes)")
     summary = {
+        "schema": "wubu.checkpoint.verify",
         "path": info["path"],
         "healthy": healthy_all,
         "checksum_ok": info["checksum_ok"],
@@ -1092,10 +1222,22 @@ def cmd_verify(args) -> int:
         "artifact_budget_bytes": budget,
         "errors": info["errors"] + ([certificate_error] if certificate_error else []),
     }
-    if args.json:
-        artifact = emit_json(summary, args)
-        if artifact:
-            sys.stderr.write(f"[ckpt_tool] report_bytes={artifact}\n")
+    if args.json or getattr(args, "jsonl", False):
+        compact = {
+            "schema": "wubu.checkpoint.verify",
+            "path": summary["path"],
+            "healthy": summary["healthy"],
+            "checksum_ok": summary["checksum_ok"],
+            "sha256": summary["sha256"],
+        }
+        try:
+            emit_machine_output(summary, args, "wubu.checkpoint.verify", compact)
+        except CkptError as exc:
+            print(canonical_json(error_payload(exc.code, exc.message)))
+            return exit_code_for(exc.code)
+        sys.stderr.write(
+            f"[ckpt_tool] report_bytes={len(canonical_json(summary).encode('utf-8'))}\n"
+        )
     else:
         status = "OK" if healthy_all else "FAIL"
         print(
@@ -1322,6 +1464,8 @@ def cmd_manifest(args) -> int:
             "tensor_manifest_sha256": info["tensor_manifest_sha256"],
             "healthy": True,
         }
+        attach_summary_digest(manifest)
+        validate_structured_output(manifest, "wubu.checkpoint.manifest")
         manifest["signature"] = sign_manifest(manifest, sign_key)
         manifest_bytes = atomic_write_json(args.write, manifest, max_bytes=budget)
         print(f"[ckpt_tool] sealed manifest {args.write} ({manifest_bytes} bytes, "
@@ -1346,8 +1490,12 @@ def cmd_manifest(args) -> int:
         signature_ok = True
         if "signature" in m:
             signature_ok = verify_manifest_signature(m, sign_key)
+        schema_ok = m.get("schema") == "wubu.checkpoint.manifest"
+        digest_ok = verify_summary_digest(m)
         ok = (
             info["healthy"]
+            and schema_ok
+            and digest_ok
             and signature_ok
             and m.get("sha256") == info["sha256"]
             and m.get("fnv1a") == info["fnv1a_stored"]
@@ -1357,7 +1505,14 @@ def cmd_manifest(args) -> int:
         if ok:
             print(f"[ckpt_tool] manifest VERIFIED: {args.checkpoint} matches {args.verify}")
             return 0
-        code = "E_SIGNATURE" if not signature_ok else "E_INTEGRITY"
+        if not schema_ok:
+            code = "E_SCHEMA"
+        elif not digest_ok:
+            code = "E_INTEGRITY"
+        elif not signature_ok:
+            code = "E_SIGNATURE"
+        else:
+            code = "E_INTEGRITY"
         sys.stderr.write(
             f"[ckpt_tool] {code}: manifest MISMATCH for {args.checkpoint} vs {args.verify}\n"
         )
@@ -1391,6 +1546,7 @@ def cmd_overlap(args) -> int:
     ratio = (len(inter) / len(va)) if va else 0.0
     passed = ratio <= args.max_overlap_ratio
     res = {
+        "schema": "wubu.checkpoint.overlap",
         "train": args.train,
         "val": args.val,
         "ngram_bytes": args.ngram,
@@ -1401,8 +1557,19 @@ def cmd_overlap(args) -> int:
         "max_overlap_ratio": args.max_overlap_ratio,
         "passed": passed,
     }
-    if args.json:
-        print(json.dumps(res, indent=2))
+    if args.json or getattr(args, "jsonl", False):
+        compact = {
+            "schema": "wubu.checkpoint.overlap",
+            "train": args.train,
+            "val": args.val,
+            "passed": passed,
+            "val_overlap_ratio": round(ratio, 6),
+        }
+        try:
+            emit_machine_output(res, args, "wubu.checkpoint.overlap", compact)
+        except CkptError as exc:
+            print(canonical_json(error_payload(exc.code, exc.message)))
+            return exit_code_for(exc.code)
     else:
         status = "PASS" if passed else "FAIL"
         print(
@@ -1466,6 +1633,77 @@ def bitball_encoding_from_name(name: str) -> int:
             f"unsupported encoding {name!r} (expected two-bit or base3)",
         )
     return BITBALL_NAME_TO_ENCODING[key]
+
+
+def bitball_zero_density(values) -> float:
+    count = len(values)
+    if count == 0:
+        return 0.0
+    zeros = sum(1 for value in values if float(value) == 0.0)
+    return zeros / float(count)
+
+
+def bitball_select_encoding(values, name: str,
+                            zero_density_threshold: float) -> int:
+    """Select two-bit or base3 from observed zero density (config-driven)."""
+    if not math.isfinite(zero_density_threshold) or not (
+        0.0 <= zero_density_threshold <= 1.0
+    ):
+        raise CkptError("E_SCHEMA", "zero_density_threshold must be in [0, 1]")
+    if str(name).strip().lower() == "auto":
+        density = bitball_zero_density(values)
+        return (
+            BITBALL_ENCODING_BASE3
+            if density >= zero_density_threshold
+            else BITBALL_ENCODING_TWO_BIT
+        )
+    return bitball_encoding_from_name(name)
+
+
+def bitball_config_fingerprint(encoding: int, group_size: int,
+                               threshold_ratio: float, weight_clip: float,
+                               scale_min: float, scale_max: float,
+                               zero_density_threshold: float) -> str:
+    """Stable fingerprint over every BitBall conversion threshold."""
+    payload = {
+        "encoding": BITBALL_ENCODING_NAMES.get(encoding, str(encoding)),
+        "group_size": int(group_size),
+        "threshold_ratio": float(threshold_ratio),
+        "weight_clip": float(weight_clip),
+        "scale_min": float(scale_min),
+        "scale_max": float(scale_max),
+        "zero_density_threshold": float(zero_density_threshold),
+    }
+    return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
+
+
+def bitball_validate_thresholds(group_size: int, threshold_ratio: float,
+                                weight_clip: float, scale_min: float,
+                                scale_max: float,
+                                zero_density_threshold: float) -> None:
+    """Range-validate every BitBall threshold mirrored from WuBuConfig.
+
+    Each value arrives through its CLI override (--group-size,
+    --threshold-ratio, --weight-clip, --scale-min, --scale-max,
+    --zero-density-threshold), is validated here, and is folded into the
+    deterministic config fingerprint carried by export/verify/import.
+    """
+    if not isinstance(group_size, int) or group_size < 0:
+        raise CkptError("E_SCHEMA", "group_size must be a non-negative int")
+    if not math.isfinite(threshold_ratio) or threshold_ratio < 0.0:
+        raise CkptError("E_SCHEMA", "threshold_ratio must be finite and >= 0")
+    if not math.isfinite(weight_clip) or weight_clip < 0.0:
+        raise CkptError("E_SCHEMA", "weight_clip must be finite and >= 0")
+    if not math.isfinite(scale_min) or scale_min <= 0.0:
+        raise CkptError("E_SCHEMA", "scale_min must be finite and > 0")
+    if not math.isfinite(scale_max) or scale_max < scale_min:
+        raise CkptError("E_SCHEMA", "scale_max must be finite and >= scale_min")
+    if not math.isfinite(zero_density_threshold) or not (
+        0.0 <= zero_density_threshold <= 1.0
+    ):
+        raise CkptError(
+            "E_SCHEMA", "zero_density_threshold must be within [0, 1]"
+        )
 
 
 def bitball_packed_bytes(encoding: int, count: int) -> int:
@@ -1776,7 +2014,17 @@ def write_binary_atomic(path: str, data: bytes) -> None:
 def cmd_bitball_export(args) -> int:
     sign_key = args.sign_key or DEFAULT_SIGN_KEY
     try:
-        encoding = bitball_encoding_from_name(args.encoding)
+        zero_density_threshold = float(
+            getattr(args, "zero_density_threshold", 0.5)
+        )
+        bitball_validate_thresholds(
+            args.group_size, args.threshold_ratio, args.weight_clip,
+            args.scale_min, args.scale_max, zero_density_threshold,
+        )
+        if str(args.encoding).strip().lower() != "auto":
+            encoding = bitball_encoding_from_name(args.encoding)
+        else:
+            encoding = BITBALL_ENCODING_BASE3
         info = parse_wubu_checkpoint(args.checkpoint, load_tensor_data=True)
         if not info["healthy"]:
             raise CkptError(
@@ -1788,6 +2036,24 @@ def cmd_bitball_export(args) -> int:
                 f"tensor count {info['n_tensors']} exceeds limit {args.max_tensors}",
             )
         arrays = info["_arrays"]
+        if str(args.encoding).strip().lower() == "auto":
+            total_values = 0
+            total_zeros = 0
+            for values in arrays.values():
+                total_values += len(values)
+                total_zeros += sum(1 for value in values if float(value) == 0.0)
+            density = (
+                total_zeros / float(total_values) if total_values else 0.0
+            )
+            encoding = (
+                BITBALL_ENCODING_BASE3
+                if density >= zero_density_threshold
+                else BITBALL_ENCODING_TWO_BIT
+            )
+        config_fingerprint = bitball_config_fingerprint(
+            encoding, args.group_size, args.threshold_ratio, args.weight_clip,
+            args.scale_min, args.scale_max, zero_density_threshold,
+        )
         payload = bytearray()
         manifest_tensors = []
         detailed = []
@@ -1871,8 +2137,11 @@ def cmd_bitball_export(args) -> int:
             "encoding": BITBALL_ENCODING_NAMES[encoding],
             "group_size": args.group_size,
             "threshold_ratio": args.threshold_ratio,
+            "weight_clip": args.weight_clip,
             "scale_min": args.scale_min,
             "scale_max": args.scale_max,
+            "zero_density_threshold": zero_density_threshold,
+            "config_fingerprint": config_fingerprint,
             "n_tensors": len(manifest_tensors),
             "total_elems": total_elems,
             "total_packed_bytes": sum(t["packed_len"] for t in manifest_tensors),
@@ -1882,6 +2151,7 @@ def cmd_bitball_export(args) -> int:
             {"name": t["name"], "sha256": t["packed_sha256"]}
             for t in manifest_tensors
         ])
+        attach_summary_digest(manifest)
         manifest["signature"] = sign_manifest(manifest, sign_key)
         manifest_bytes = canonical_json(manifest).encode("utf-8")
         header = struct.pack(
@@ -1903,12 +2173,15 @@ def cmd_bitball_export(args) -> int:
             "n_tensors": len(manifest_tensors),
             "total_elems": total_elems,
             "tensor_manifest_sha256": manifest["tensor_manifest_sha256"],
+            "config_fingerprint": config_fingerprint,
             "signature": manifest["signature"],
             "tensors": detailed,
         }
+        attach_summary_digest(certificate)
         if args.certificate:
             atomic_write_json(args.certificate, certificate)
         result = {
+            "schema": "wubu.bitball.export",
             "ok": True,
             "bundle": args.out,
             "n_tensors": len(manifest_tensors),
@@ -1916,10 +2189,16 @@ def cmd_bitball_export(args) -> int:
             "encoding": BITBALL_ENCODING_NAMES[encoding],
             "bundle_bytes": len(body),
             "tensor_manifest_sha256": manifest["tensor_manifest_sha256"],
+            "config_fingerprint": config_fingerprint,
             "signature": manifest["signature"],
         }
-        if args.json:
-            print(canonical_json(result))
+        if args.json or getattr(args, "jsonl", False):
+            attach_summary_digest(result)
+            validate_structured_output(result, "wubu.bitball.export")
+            if getattr(args, "jsonl", False):
+                sys.stdout.write(canonical_json(result) + "\n")
+            else:
+                print(canonical_json(result))
         else:
             print(
                 f"[ckpt_tool] exported {len(manifest_tensors)} tensors "
@@ -1961,6 +2240,22 @@ def _read_bitball_bundle(path: str, sign_key: str) -> tuple:
     manifest = bitball_read_manifest(
         raw[BITBALL_HEADER_SIZE:BITBALL_HEADER_SIZE + manifest_len], sign_key
     )
+    if "summary_digest" in manifest and not verify_summary_digest(manifest):
+        raise CkptError("E_INTEGRITY", "bundle manifest summary digest mismatch")
+    if "config_fingerprint" in manifest:
+        expected_fp = bitball_config_fingerprint(
+            encoding,
+            int(manifest.get("group_size", 0)),
+            float(manifest.get("threshold_ratio", 0.0)),
+            float(manifest.get("weight_clip", 0.0)),
+            float(manifest.get("scale_min", 0.0)),
+            float(manifest.get("scale_max", 0.0)),
+            float(manifest.get("zero_density_threshold", 0.5)),
+        )
+        if expected_fp != manifest.get("config_fingerprint"):
+            raise CkptError(
+                "E_BUNDLE_MANIFEST", "bundle config fingerprint mismatch"
+            )
     if manifest.get("n_tensors") != n_tensors:
         raise CkptError("E_BUNDLE_MANIFEST", "bundle tensor count mismatch")
     if manifest.get("encoding") != BITBALL_ENCODING_NAMES[encoding]:
@@ -2020,16 +2315,23 @@ def cmd_bitball_verify(args) -> int:
         if digest != manifest.get("tensor_manifest_sha256"):
             raise CkptError("E_BUNDLE_MANIFEST", "tensor manifest digest mismatch")
         result = {
+            "schema": "wubu.bitball.verify",
             "ok": True,
             "bundle": args.bundle,
             "n_tensors": len(verified),
             "encoding": manifest["encoding"],
             "bundle_sha256": hashlib.sha256(bundle["raw"]).hexdigest(),
             "tensor_manifest_sha256": digest,
+            "config_fingerprint": manifest.get("config_fingerprint"),
             "signature": manifest["signature"],
         }
-        if args.json:
-            print(canonical_json(result))
+        if args.json or getattr(args, "jsonl", False):
+            attach_summary_digest(result)
+            validate_structured_output(result, "wubu.bitball.verify")
+            if getattr(args, "jsonl", False):
+                sys.stdout.write(canonical_json(result) + "\n")
+            else:
+                print(canonical_json(result))
         else:
             print(
                 f"[ckpt_tool] bundle VERIFIED: {args.bundle} "
@@ -2115,6 +2417,7 @@ def cmd_bitball_import(args) -> int:
                 "dequant_sha256": entry["dequant_sha256"],
             })
         result = {
+            "schema": "wubu.bitball.import",
             "ok": True,
             "bundle": args.bundle,
             "n_tensors": len(reports),
@@ -2123,10 +2426,15 @@ def cmd_bitball_import(args) -> int:
             "roundtrip_equivalence": True,
             "tensors": reports,
         }
+        attach_summary_digest(result)
+        validate_structured_output(result, "wubu.bitball.import")
         if args.out:
             atomic_write_json(args.out, result)
-        if args.json:
-            print(canonical_json(result))
+        if args.json or getattr(args, "jsonl", False):
+            if getattr(args, "jsonl", False):
+                sys.stdout.write(canonical_json(result) + "\n")
+            else:
+                print(canonical_json(result))
         else:
             print(
                 f"[ckpt_tool] imported {len(reports)} tensors "
@@ -2683,6 +2991,39 @@ def run_ckpt_self_test() -> int:
     assert not is_canonical_tensor_order(["tok.emb", "head.lm_w"])
     assert format_tensor_shape_kv("layer.0.w_in", [64, 64]) == "tensor.layer.0.w_in.shape=[64,64]"
     assert DTYPE_TAGS[0] == "f32" and DTYPE_TAGS[1] == "f16"
+    # Compact machine-readable schema validation and stable summary digest.
+    schema_payload = {
+        "schema": "wubu.checkpoint.overlap",
+        "train": "a", "val": "b", "passed": True,
+    }
+    attach_summary_digest(schema_payload)
+    assert verify_summary_digest(schema_payload)
+    validate_structured_output(schema_payload, "wubu.checkpoint.overlap")
+    digest_once = schema_payload["summary_digest"]
+    attach_summary_digest(schema_payload)
+    assert schema_payload["summary_digest"] == digest_once
+    schema_payload["passed"] = False
+    assert not verify_summary_digest(schema_payload)
+    try:
+        validate_structured_output(
+            {"schema": "wubu.checkpoint.inspect"}, "wubu.checkpoint.inspect"
+        )
+        raise AssertionError("incomplete schema accepted")
+    except CkptError as exc:
+        assert exc.code == "E_SCHEMA"
+    # BitBall threshold config fingerprint and zero-density encode selection.
+    fp = bitball_config_fingerprint(
+        BITBALL_ENCODING_BASE3, 4, 0.7, 1.0, 1e-6, 1e6, 0.5
+    )
+    assert fp == bitball_config_fingerprint(
+        BITBALL_ENCODING_BASE3, 4, 0.7, 1.0, 1e-6, 1e6, 0.5
+    )
+    assert bitball_select_encoding(
+        [0.0, 0.0, 1.0], "auto", 0.5
+    ) == BITBALL_ENCODING_BASE3
+    assert bitball_select_encoding(
+        [1.0, 2.0, 3.0], "auto", 0.5
+    ) == BITBALL_ENCODING_TWO_BIT
     boundary_cases = bitball_boundary_self_check()
     with tempfile.TemporaryDirectory(prefix="wubu_ckpt_selftest_") as workdir:
         checkpoint_stats = _selftest_checkpoint_oracles(workdir)
@@ -2963,11 +3304,15 @@ def main(argv=None) -> int:
     p_ins.add_argument("--max-artifact-bytes", type=int, default=DEFAULT_MAX_ARTIFACT_BYTES)
     p_ins.add_argument("--json-out", default=None, help="Write bounded JSON report to a file")
     p_ins.add_argument("--json", action="store_true")
+    p_ins.add_argument("--jsonl", action="store_true", help="Emit one compact JSON line")
+    p_ins.add_argument("--compact", action="store_true", help="Emit minimal schema-valid summary")
     p_ins.set_defaults(func=cmd_inspect)
 
     p_ver = sub.add_parser("verify", help="Verify checksum, payload guards, and zero NaN/Inf tensors")
     p_ver.add_argument("checkpoint")
     p_ver.add_argument("--json", action="store_true")
+    p_ver.add_argument("--jsonl", action="store_true", help="Emit one compact JSON line")
+    p_ver.add_argument("--compact", action="store_true", help="Emit minimal schema-valid summary")
     p_ver.add_argument("--workers", type=int, default=1, help="Parallel tensor-hash workers")
     p_ver.add_argument("--cache", default=None, help="Per-tensor SHA-256 cache path")
     p_ver.add_argument("--max-artifact-bytes", type=int, default=DEFAULT_MAX_ARTIFACT_BYTES)
@@ -3004,6 +3349,7 @@ def main(argv=None) -> int:
     p_man.add_argument("--cache", default=None, help="Per-tensor SHA-256 cache path")
     p_man.add_argument("--max-artifact-bytes", type=int, default=DEFAULT_MAX_ARTIFACT_BYTES)
     p_man.add_argument("--sign-key", default=None, help="HMAC key used to sign/verify manifests")
+    p_man.add_argument("--json", action="store_true")
     p_man.set_defaults(func=cmd_manifest)
 
     p_ov = sub.add_parser("overlap", help="Detect train/val data overlap via n-gram hash intersection")
@@ -3014,6 +3360,8 @@ def main(argv=None) -> int:
     p_ov.add_argument("--max-hashes", type=int, default=200000)
     p_ov.add_argument("--max-overlap-ratio", type=float, default=0.05)
     p_ov.add_argument("--json", action="store_true")
+    p_ov.add_argument("--jsonl", action="store_true", help="Emit one compact JSON line")
+    p_ov.add_argument("--compact", action="store_true", help="Emit minimal schema-valid summary")
     p_ov.set_defaults(func=cmd_overlap)
 
     p_pr = sub.add_parser("prune", help="W2500-1774: Keep newest K checkpoints by step and prune older ones")
@@ -3040,7 +3388,10 @@ def main(argv=None) -> int:
     p_be.add_argument("--max-tensors", type=int, default=DEFAULT_MAX_TENSORS)
     p_be.add_argument("--max-elements", type=int, default=DEFAULT_MAX_ELEMENTS)
     p_be.add_argument("--max-relative-error", type=float, default=None)
+    p_be.add_argument("--zero-density-threshold", type=float, default=0.5,
+                      help="Zero-density threshold for --encoding auto")
     p_be.add_argument("--json", action="store_true")
+    p_be.add_argument("--jsonl", action="store_true", help="Emit one compact JSON line")
     p_be.set_defaults(func=cmd_bitball_export)
 
     p_bi = sub.add_parser("bitball-import", help="Import a BitBall bundle and verify roundtrip equivalence")
@@ -3050,12 +3401,14 @@ def main(argv=None) -> int:
     p_bi.add_argument("--max-relative-error", type=float, default=None)
     p_bi.add_argument("--sign-key", default=None)
     p_bi.add_argument("--json", action="store_true")
+    p_bi.add_argument("--jsonl", action="store_true", help="Emit one compact JSON line")
     p_bi.set_defaults(func=cmd_bitball_import)
 
     p_bv = sub.add_parser("bitball-verify", help="Verify BitBall bundle signature, hashes and manifest")
     p_bv.add_argument("bundle")
     p_bv.add_argument("--sign-key", default=None)
     p_bv.add_argument("--json", action="store_true")
+    p_bv.add_argument("--jsonl", action="store_true", help="Emit one compact JSON line")
     p_bv.set_defaults(func=cmd_bitball_verify)
 
     p_oi = sub.add_parser("omni-inspect", help="OMNI-110: Inspect a modality-tagged WUBUOMNI bundle")
