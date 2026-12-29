@@ -93,6 +93,35 @@ int  wubu_ball_attn_step(const WuBuBallAttnCfg *cfg,
                          const float *alpha_c, const float *log_beta,
                          float *out, double *out_max_bn2);
 
+int  wubu_ball_attn_slot_compact(WuBuBallAttnSlotState *st,
+                                 const WuBuBallAttnCfg *cfg);
+int  wubu_ball_attn_slot_reset_schedule(WuBuBallAttnSlotState *st,
+                                        const WuBuBallAttnCfg *cfg,
+                                        uint32_t step_index,
+                                        uint32_t reset_period);
+int  wubu_ball_attn_curvature_schedule(const WuBuBallAttnCfg *cfg,
+                                       const float *alpha_c,
+                                       const float *alpha_c_heads,
+                                       size_t n_heads, uint32_t step_index,
+                                       uint32_t reset_period, double *c_out);
+int  wubu_ball_attn_step_scheduled(const WuBuBallAttnCfg *cfg,
+                                   WuBuBallAttnSlotState *st,
+                                   const float *alpha_c_heads,
+                                   uint32_t step_index, uint32_t reset_period,
+                                   const float *x, const float *ln_w,
+                                   const float *w_q, const float *w_k,
+                                   const float *w_v, const float *w_o,
+                                   const float *log_beta,
+                                   float *out, double *out_max_bn2);
+int  wubu_ball_attn_forward_heads(const WuBuBallAttnCfg *cfg,
+                                  const float *alpha_c_heads,
+                                  const float *x, const float *ln_w,
+                                  const float *w_q, const float *w_k,
+                                  const float *w_v, const float *w_o,
+                                  const float *log_beta,
+                                  size_t T, float *out, double *out_max_bn2,
+                                  WuBuBallAttnCache **out_cache);
+
 /* =====================================================================
  * Multi-Head Latent Attention (MLA) with compressed KV cache.
  *
@@ -179,5 +208,27 @@ int  wubu_ball_attn_forward_masked(const WuBuBallAttnCfg *cfg,
                                    const float *alpha_c, const float *log_beta,
                                    const uint8_t *attn_mask,
                                    size_t T, float *out, double *out_max_bn2);
+int  wubu_ball_attn_forward_masked_cached(const WuBuBallAttnCfg *cfg,
+                                          const float *x, const float *ln_w,
+                                          const float *w_q, const float *w_k,
+                                          const float *w_v, const float *w_o,
+                                          const float *alpha_c,
+                                          const float *log_beta,
+                                          const uint8_t *attn_mask,
+                                          size_t T, float *out,
+                                          double *out_max_bn2,
+                                          WuBuBallAttnCache **out_cache);
+void wubu_ball_attn_backward_masked(const WuBuBallAttnCfg *cfg,
+                                    const WuBuBallAttnCache *cache,
+                                    const uint8_t *attn_mask,
+                                    const float *d_out, size_t T,
+                                    float *dx_acc,
+                                    const float *w_q, const float *w_k,
+                                    const float *w_v, const float *w_o,
+                                    double *d_ln_w,
+                                    double *d_w_q, double *d_w_k,
+                                    double *d_w_v, double *d_w_o,
+                                    double *d_alpha_c, double *d_log_beta);
+int  wubu_ball_attn_self_test(void);
 
 #endif /* WUBU_BALL_ATTN_H */

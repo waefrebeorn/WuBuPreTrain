@@ -1481,10 +1481,10 @@ static void wba_backward_core(const WuBuBallAttnCfg *cfg,
                     nslots = 0;
                     for (size_t s = 0; s < T; s++) {
                         if (!mrow[s]) continue;
-                        kp[nslots] = cache->k + s * D + h * DH;
-                        vp[nslots] = cache->v + s * D + h * DH;
-                        dkp[nslots] = dk + s * D + h * DH;
-                        dvp[nslots] = dv + s * D + h * DH;
+                        kp[nslots] = cache->k + s * D + kh * DH;
+                        vp[nslots] = cache->v + s * D + kh * DH;
+                        dkp[nslots] = dk + s * D + kh * DH;
+                        dvp[nslots] = dv + s * D + kh * DH;
                         nslots++;
                     }
                 }
@@ -1810,7 +1810,7 @@ static int wba_step_core(const WuBuBallAttnCfg *cfg,
         return WBA_ERR_INVALID;
     }
     if (!isfinite(cfg->tangent_beta) || !isfinite(cfg->nest_decay) ||
-        !isfinite(cfg->score_softcap)) {
+        !isfinite(cfg->score_softcap) || !isfinite(cfg->mix_scale)) {
         return WBA_ERR_NONFINITE;
     }
     if (st->count == UINT32_MAX) return WBA_ERR_CAPACITY;
@@ -2072,6 +2072,10 @@ static int wba_step_core(const WuBuBallAttnCfg *cfg,
 
     for (size_t j = 0; j < D; j++) otmp[j] = (float)yh[j];
     wba_matvec(w_o, otmp, out, D, D);
+    if (cfg->mix_scale > 0.0) {
+        float ms = (float)cfg->mix_scale;
+        for (size_t j = 0; j < D; j++) out[j] *= ms;
+    }
     if (!wba_finite_f32(out, D)) return WBA_ERR_NONFINITE;
 
     st->count = t + 1u;
@@ -2151,7 +2155,8 @@ static int wba_masked_forward_core(const WuBuBallAttnCfg *cfg,
         H > WUBU_BALL_ATTN_MAX_HEADS || ct->n_heads != H || DH * H != D) {
         return WBA_ERR_INVALID;
     }
-    if (!isfinite(cfg->tangent_beta) || !isfinite(cfg->score_softcap)) return WBA_ERR_NONFINITE;
+    if (!isfinite(cfg->tangent_beta) || !isfinite(cfg->score_softcap) ||
+        !isfinite(cfg->mix_scale)) return WBA_ERR_NONFINITE;
     if (T > SIZE_MAX / D || (T * D) > SIZE_MAX / (sizeof(double) * 8u)) return WBA_ERR_CAPACITY;
     memset(out, 0, T * D * sizeof(float));
     if (!wba_finite_f32(x, T * D) || !wba_finite_f32(ln_w, D) ||
@@ -2216,6 +2221,8 @@ static int wba_masked_forward_core(const WuBuBallAttnCfg *cfg,
     size_t scratch = TD * (5u * sizeof(float) + 3u * sizeof(double)) +
                      T * (2u * sizeof(double) + sizeof(void *)) + 4096u;
     if (cfg->qk_norm) scratch += TD * 2u * sizeof(float) + T * H * 2u * sizeof(float);
+    const bool masked_diff = (cfg->attn_diff != 0 && (H % 2u) == 0u);
+    if (masked_diff) scratch += TD * sizeof(float);
     if (wba_arena_begin(scratch) != WBA_OK) {
         wubu_ball_attn_cache_free(cache);
         return WBA_ERR_ALLOC;
@@ -2239,8 +2246,11 @@ static int wba_masked_forward_core(const WuBuBallAttnCfg *cfg,
         rrms_q = (float *)wba_arena_take(T * H * sizeof(float));
         rrms_k = (float *)wba_arena_take(T * H * sizeof(float));
     }
+    float *y_raw = NULL;
+    if (masked_diff) y_raw = (float *)wba_arena_take(TD * sizeof(float));
     if (!xn || !Uq || !Uk || !Uv || !q || !k || !v || !y || !scores ||
-        !pw || !vp || (cfg->qk_norm && (!Uq_raw || !Uk_raw || !rrms_q || !rrms_k))) {
+        !pw || !vp || (cfg->qk_norm && (!Uq_raw || !Uk_raw || !rrms_q || !rrms_k)) ||
+        (masked_diff && !y_raw)) {
         wubu_ball_attn_cache_free(cache);
         return WBA_ERR_ALLOC;
     }
@@ -2350,13 +2360,14 @@ static int wba_masked_forward_core(const WuBuBallAttnCfg *cfg,
                 const double beta_h = exp((double)((log_beta[h] > WBA_LOG_BETA_LIMIT) ? WBA_LOG_BETA_LIMIT :
                                          ((log_beta[h] < -WBA_LOG_BETA_LIMIT) ? -WBA_LOG_BETA_LIMIT : log_beta[h])));
                 const double *qt = q + t * D + h * DH;
+                const size_t kh = wba_kv_head(cfg, h);
                 size_t n_allowed = 0u;
                 double mx = -1e30;
                 for (size_t s = 0; s < T; s++) {
                     bool allow = mrow ? (mrow[s] != 0u) : (s <= t);
                     if (!allow) continue;
-                    const double *ks = k + s * D + h * DH;
-                    const double *vs = v + s * D + h * DH;
+                    const double *ks = k + s * D + kh * DH;
+                    const double *vs = v + s * D + kh * DH;
                     double sc;
                     if (euc) {
                         sc = beta_h * wba_dot(qt, ks, DH) * inv_sqD;
@@ -2416,11 +2427,40 @@ static int wba_masked_forward_core(const WuBuBallAttnCfg *cfg,
             }
         }
     }
+    if (masked_diff) {
+        memcpy(y_raw, y, TD * sizeof(float));
+        for (size_t g = 0; g < H / 2u; g++) {
+            double raw = cfg->diff_lambda ? (double)cfg->diff_lambda[g] : -1.4;
+            double lam = 1.0 / (1.0 + exp(-raw));
+            for (size_t t = 0; t < T; t++) {
+                size_t b1 = t * D + (2u * g) * DH;
+                size_t b2 = t * D + (2u * g + 1u) * DH;
+                for (size_t j = 0; j < DH; j++) {
+                    double y1 = (double)y_raw[b1 + j];
+                    double y2 = (double)y_raw[b2 + j];
+                    y[b1 + j] = (float)(y1 - lam * y2);
+                    y[b2 + j] = (float)(y2 - lam * y1);
+                }
+            }
+        }
+        if (cache) {
+            cache->y_raw = (float *)malloc(TD * sizeof(float));
+            if (!cache->y_raw) {
+                wubu_ball_attn_cache_free(cache);
+                return WBA_ERR_ALLOC;
+            }
+            memcpy(cache->y_raw, y_raw, TD * sizeof(float));
+        }
+    }
     if (cache) memcpy(cache->y, y, TD * sizeof(float));
 
     if (wba_gemm(T, D, D, y, false, w_o, true, out, false, &tcfg, NULL) != 0) {
         wubu_ball_attn_cache_free(cache);
         return WBA_ERR_INVALID;
+    }
+    if (cfg->mix_scale > 0.0) {
+        float ms = (float)cfg->mix_scale;
+        for (size_t i = 0; i < TD; i++) out[i] *= ms;
     }
     if (!wba_finite_f32(out, TD)) {
         wubu_ball_attn_cache_free(cache);
