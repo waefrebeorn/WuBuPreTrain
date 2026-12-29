@@ -254,15 +254,19 @@ static int observe_path(const char *path, uint64_t max_digest_bytes,
         obs->link_target[n] = '\0';
     }
 
-    char resolved[WUBU_OS_PATH_REVALIDATE_PATH_MAX];
-    if (realpath(path, resolved) == NULL) {
+    char *res = realpath(path, NULL);
+    if (res == NULL) {
         if (errno == ENOENT || errno == ENOTDIR) {
             return WUBU_OS_PATH_REVALIDATE_ENOENT;
         }
         return WUBU_OS_PATH_REVALIDATE_EIO;
     }
-    if (!copy_string(obs->resolved_path, sizeof(obs->resolved_path),
-                     resolved)) {
+    bool too_long = strlen(res) >= sizeof(obs->resolved_path);
+    bool copied = !too_long &&
+                  copy_string(obs->resolved_path, sizeof(obs->resolved_path),
+                              res);
+    free(res);
+    if (!copied) {
         return WUBU_OS_PATH_REVALIDATE_EINVAL;
     }
 
