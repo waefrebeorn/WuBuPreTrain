@@ -39,6 +39,7 @@ extern "C" {
 #define WUBU_OS_VMEM_ENOMEM       (-45)
 #define WUBU_OS_VMEM_ENOHISTORY   (-46)
 #define WUBU_OS_VMEM_EBUFFER      (-47)
+#define WUBU_OS_VMEM_ECORRUPT     (-48)
 
 #define WUBU_OS_VMEM_DIGEST_BYTES 32u
 #define WUBU_OS_VMEM_KEY_MAX      128u
@@ -92,7 +93,8 @@ typedef enum {
     WUBU_OS_VMEM_REASON_FULL       = 5,
     WUBU_OS_VMEM_REASON_BOUND      = 6,
     WUBU_OS_VMEM_REASON_BUFFER     = 7,
-    WUBU_OS_VMEM_REASON_NOMEM      = 8
+    WUBU_OS_VMEM_REASON_NOMEM      = 8,
+    WUBU_OS_VMEM_REASON_CORRUPT    = 9
 } WuBuOsVmemReason;
 
 typedef struct {
@@ -163,7 +165,10 @@ int  wubu_os_vmem_write(WuBuOsVersionedMemory *m, const char *key,
 
 /* Roll back the most recent commit for a key.  The caller must present the
  * record's current version; the restored bytes are committed under a fresh
- * monotonic version (so pre-rollback stale writes stay rejected). */
+ * monotonic version (so pre-rollback stale writes stay rejected).  The popped
+ * snapshot is reopened and its SHA-256 digest checked before anything is
+ * mutated; a corrupt snapshot fails closed with WUBU_OS_VMEM_ECORRUPT and
+ * leaves the committed bytes and version untouched. */
 int  wubu_os_vmem_rollback(WuBuOsVersionedMemory *m, const char *key,
                            uint64_t expected_version, uint64_t *out_version);
 
