@@ -28,6 +28,7 @@ Two fail-closed modes share this script:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -35,6 +36,26 @@ import shutil
 import subprocess
 import sys
 import tempfile
+
+DIGEST_HEX_CHARS = 64
+ZERO_DIGEST = "0" * DIGEST_HEX_CHARS
+TRAIN_RECEIPT_DIGEST_KEYS = (
+    "train_sha256", "val_sha256", "teacher_sha256", "warm_start_sha256",
+    "checkpoint_sha256", "config_sha256",
+)
+
+
+def is_hex_digest(value) -> bool:
+    return (isinstance(value, str) and len(value) == DIGEST_HEX_CHARS and
+            all(c in "0123456789abcdef" for c in value))
+
+
+def sha256_file(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def fail(message: str) -> "NoReturn":
@@ -190,6 +211,53 @@ def validate_train_report(report, args) -> list[str]:
         problems.append("BF16/F16 round-trip was not exact")
     if report.get("byte_exact_reload") is not True:
         problems.append("distilled checkpoint did not reload byte-exactly")
+
+    # Training receipt fields: exact input digests, config digest and the
+    # verified trace head. The Gate X run uses synthetic corpora, so their
+    # digests must be the explicit zero sentinel and both flags must be true.
+    for key in TRAIN_RECEIPT_DIGEST_KEYS:
+        if key not in report:
+            problems.append("report is missing %s" % key)
+        elif not is_hex_digest(report[key]):
+            problems.append(
+                "report %s is not a lowercase SHA-256 hex digest: %r"
+                % (key, report[key]))
+    if report.get("config_sha256") == ZERO_DIGEST:
+        problems.append("report config_sha256 is the zero sentinel")
+    if "trace_head" not in report:
+        problems.append("report is missing trace_head")
+    elif report["trace_head"] != "" and not is_hex_digest(report["trace_head"]):
+        problems.append(
+            "report trace_head is neither empty nor a lowercase SHA-256 "
+            "hex digest: %r" % (report["trace_head"],))
+    for key in ("train_synthetic", "val_synthetic"):
+        if not isinstance(report.get(key), bool):
+            problems.append("report %s is not a boolean" % key)
+    if report.get("train_synthetic") is not True:
+        problems.append("gate run trains on a synthetic corpus; "
+                        "train_synthetic must be true")
+    if report.get("val_synthetic") is not True:
+        problems.append("gate run validates on a synthetic corpus; "
+                        "val_synthetic must be true")
+    if report.get("train_sha256") not in (None, ZERO_DIGEST):
+        problems.append(
+            "synthetic training corpus must carry the zero train_sha256 digest")
+    if report.get("val_sha256") not in (None, ZERO_DIGEST):
+        problems.append(
+            "synthetic validation corpus must carry the zero val_sha256 digest")
+
+    expected_teacher = getattr(args, "expect_teacher_sha256", None)
+    if expected_teacher is not None and \
+            report.get("teacher_sha256") != expected_teacher:
+        problems.append(
+            "teacher_sha256 %r != teacher shard digest %r"
+            % (report.get("teacher_sha256"), expected_teacher))
+    expected_checkpoint = getattr(args, "expect_checkpoint_sha256", None)
+    if expected_checkpoint is not None and \
+            report.get("checkpoint_sha256") != expected_checkpoint:
+        problems.append(
+            "checkpoint_sha256 %r != checkpoint file digest %r"
+            % (report.get("checkpoint_sha256"), expected_checkpoint))
     return problems
 
 
@@ -217,6 +285,23 @@ def self_test_train_report(args) -> int:
         "roundtrip_exact": True,
         "byte_exact_reload": True,
     }
+    teacher_digest = hashlib.sha256(b"wubu-gate-self-test-teacher").hexdigest()
+    checkpoint_digest = hashlib.sha256(
+        b"wubu-gate-self-test-checkpoint").hexdigest()
+    args.expect_teacher_sha256 = teacher_digest
+    args.expect_checkpoint_sha256 = checkpoint_digest
+    valid.update({
+        "train_synthetic": True,
+        "val_synthetic": True,
+        "train_sha256": ZERO_DIGEST,
+        "val_sha256": ZERO_DIGEST,
+        "teacher_sha256": teacher_digest,
+        "warm_start_sha256": ZERO_DIGEST,
+        "checkpoint_sha256": checkpoint_digest,
+        "config_sha256": hashlib.sha256(
+            b"wubu-gate-self-test-config").hexdigest(),
+        "trace_head": "",
+    })
     base_problems = validate_train_report(valid, args)
     if base_problems:
         fail("self-test: valid fixture rejected: %s" % base_problems[0])
@@ -264,9 +349,33 @@ def self_test_train_report(args) -> int:
         fail("self-test: absorption regression fixture did not isolate the "
              "absorption gate: %s" % absorb_problems)
 
+    # Planted tampered corpus: the synthetic corpus zero sentinel was replaced
+    # by a digest, so the receipt no longer matches the corpus actually used.
+    tampered_corpus = dict(valid)
+    tampered_corpus["train_sha256"] = "f" * DIGEST_HEX_CHARS
+    corpus_problems = validate_train_report(tampered_corpus, args)
+    if not any("train_sha256" in p for p in corpus_problems):
+        fail("self-test: planted tampered corpus digest was accepted")
+
+    # Planted changed checkpoint digest: the receipt names a different
+    # checkpoint file digest than the one measured on disk.
+    changed_checkpoint = dict(valid)
+    changed_checkpoint["checkpoint_sha256"] = ZERO_DIGEST
+    checkpoint_problems = validate_train_report(changed_checkpoint, args)
+    if not any("checkpoint_sha256" in p for p in checkpoint_problems):
+        fail("self-test: planted changed checkpoint digest was accepted")
+
+    # Planted malformed trace head (not a lowercase SHA-256 digest).
+    bad_trace = dict(valid)
+    bad_trace["trace_head"] = "not-a-digest"
+    if not any("trace_head" in p for p in validate_train_report(bad_trace, args)):
+        fail("self-test: malformed trace head was accepted")
+
     print("PASS wizard_distill_gate[self-test]: planted absorption regression "
           "(absorb_gain=%.6f < %.6f) and retention regression "
-          "(retention_gain=%.6f < %.6f) rejected, passing fixture accepted" %
+          "(retention_gain=%.6f < %.6f) rejected, passing fixture accepted; "
+          "planted tampered corpus digest and changed checkpoint digest "
+          "rejected" %
           (absorb_regressed["absorb_bpc_gain"], args.min_absorb_bpc_gain,
            regressed["retention_bpc_gain"], args.min_retention_bpc_gain))
     return 0
@@ -483,6 +592,24 @@ def main() -> int:
     teacher_path = os.path.join(work, "teacher.safetensors")
     ckpt_path = os.path.join(work, "student.wubu")
     report_path = os.path.join(work, "report.json")
+    receipt_path = os.path.join(work, "receipt.json")
+    trace_head = hashlib.sha256(b"wubu_wizard_gate_trace").hexdigest()
+    common_flags = [
+        "--teacher", teacher_path,
+        "--steps", str(args.steps),
+        "--seed", str(args.seed),
+        "--curvature", repr(args.curvature),
+        "--d-model", "32", "--layers", "2", "--heads", "4",
+        "--d-ff", "64", "--ctx", "16", "--teacher-dim", "64",
+        "--batch", "2", "--teacher-steps", "60", "--warmup", "10",
+        "--lr", "0.003", "--lr-min", "0.001",
+        "--min-bpc-gain", repr(args.min_bpc_gain),
+        "--min-absorb-bpc-gain", repr(args.min_absorb_bpc_gain),
+        "--min-retention-bpc-gain", repr(args.min_retention_bpc_gain),
+        "--bn2-max", repr(args.bn2_max),
+        "--max-kl", repr(args.max_kl),
+        "--roundtrip-max-err", repr(args.roundtrip_max_err),
+    ]
     try:
         mk = run([
             exe, "--make-teacher", teacher_path,
@@ -495,25 +622,12 @@ def main() -> int:
             fail("teacher shard synthesis failed (rc=%d): %s" %
                  (mk.returncode, (mk.stderr or mk.stdout).strip()))
 
-        tr = run([
-            exe,
-            "--teacher", teacher_path,
+        tr = run([exe] + common_flags + [
             "--teacher-tensor", "model.embed_tokens.weight",
             "--save", ckpt_path,
             "--report", report_path,
-            "--steps", str(args.steps),
-            "--seed", str(args.seed),
-            "--curvature", repr(args.curvature),
-            "--d-model", "32", "--layers", "2", "--heads", "4",
-            "--d-ff", "64", "--ctx", "16", "--teacher-dim", "64",
-            "--batch", "2", "--teacher-steps", "60", "--warmup", "10",
-            "--lr", "0.003", "--lr-min", "0.001",
-            "--min-bpc-gain", repr(args.min_bpc_gain),
-            "--min-absorb-bpc-gain", repr(args.min_absorb_bpc_gain),
-            "--min-retention-bpc-gain", repr(args.min_retention_bpc_gain),
-            "--bn2-max", repr(args.bn2_max),
-            "--max-kl", repr(args.max_kl),
-            "--roundtrip-max-err", repr(args.roundtrip_max_err),
+            "--receipt", receipt_path,
+            "--trace-head", trace_head,
         ], os.path.join(work, "train.log"))
         if tr.returncode != 0:
             fail("wizard train run failed (rc=%d): %s" %
@@ -527,6 +641,11 @@ def main() -> int:
                     ValueError("non-finite JSON constant: " + t)))
         except (OSError, ValueError) as exc:
             fail("invalid report JSON: %s" % exc)
+
+        if not os.path.isfile(ckpt_path) or os.path.getsize(ckpt_path) <= 0:
+            fail("checkpoint missing or empty: %s" % ckpt_path)
+        args.expect_teacher_sha256 = sha256_file(teacher_path)
+        args.expect_checkpoint_sha256 = sha256_file(ckpt_path)
 
         problems = validate_train_report(report, args)
         if problems:
@@ -557,12 +676,52 @@ def main() -> int:
                 fail("wubu_ckpt_tool.py verify failed: %s" %
                      (vp.stderr or vp.stdout).strip())
 
+        # Receipt verification: the binary must recompute every digest from
+        # the files on disk and print MATCH for the untouched artifacts.
+        if not os.path.isfile(receipt_path):
+            fail("missing training receipt: %s" % receipt_path)
+        with open(receipt_path, "r", encoding="utf-8") as handle:
+            receipt = json.load(handle, parse_constant=lambda t: (_ for _ in ()).throw(
+                ValueError("non-finite JSON constant: " + t)))
+        if receipt.get("schema") != "wubu_wizard_train":
+            fail("unexpected receipt schema: %r" % (receipt.get("schema"),))
+        if receipt.get("checkpoint_sha256") != args.expect_checkpoint_sha256:
+            fail("receipt checkpoint_sha256 disagrees with the checkpoint file")
+        if receipt.get("trace_head") != trace_head:
+            fail("receipt trace_head disagrees with the verified trace head")
+
+        verify_cmd = [exe, "--verify-receipt", receipt_path] + common_flags + [
+            "--save", ckpt_path,
+            "--trace-head", trace_head,
+        ]
+        vr = run(verify_cmd, os.path.join(work, "verify_receipt.log"))
+        if vr.returncode != 0:
+            fail("receipt verification failed (rc=%d): %s" %
+                 (vr.returncode, (vr.stderr or vr.stdout).strip()))
+
+        # Planted tampered checkpoint: verification must fail closed.
+        tampered_path = ckpt_path + ".tampered"
+        with open(ckpt_path, "rb") as src:
+            raw = bytearray(src.read())
+        raw[len(raw) // 2] ^= 0x01
+        with open(tampered_path, "wb") as dst:
+            dst.write(raw)
+        tv = run([exe, "--verify-receipt", receipt_path] + common_flags + [
+            "--save", tampered_path,
+            "--trace-head", trace_head,
+        ], os.path.join(work, "verify_tampered.log"))
+        if tv.returncode == 0:
+            fail("receipt gate accepted a tampered checkpoint file")
+        os.remove(tampered_path)
+
         print("PASS wizard_distill_gate: steps=%d control_bpc=%.4f "
               "base_bpc=%.4f absorbed_bpc=%.4f student_bpc=%.4f "
               "gain=%.4f absorb_gain=%.4f retention_gain=%.4f max_bn2=%.4f "
-              "mean_kl=%.4f roundtrip_err=%.2e byte_exact_reload=true" %
+              "mean_kl=%.4f roundtrip_err=%.2e byte_exact_reload=true "
+              "receipt=MATCH checkpoint_sha256=%s" %
               (args.steps, control_bpc, base_bpc, absorbed_bpc, student_bpc,
-               bpc_gain, absorb_gain, retention_gain, max_bn2, mean_kl, rt_err))
+               bpc_gain, absorb_gain, retention_gain, max_bn2, mean_kl, rt_err,
+               args.expect_checkpoint_sha256[:16]))
         return 0
     finally:
         if created:
