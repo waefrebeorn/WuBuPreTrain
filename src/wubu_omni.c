@@ -167,11 +167,13 @@ typedef struct {
     float    movie_block_thresh;     /* per-block change threshold         */
     double   fsq_clamp_margin;       /* FSQ input clamp headroom           */
     double   fsq_temperature_min;    /* annealed temperature floor         */
+    double   zephyr_env_floor;       /* ISTFT window-sum floor             */
+    double   tmrope_theta_default;   /* fallback rotary theta base         */
 } WuBuOmniEdgeThresholds;
 
 static WuBuOmniEdgeThresholds omni_edge_thresholds = {
     1e-9, 1e-20, 10u, 8u, 4096u, 1e12, 1.0,
-    8u, 0.25f, 0.05f, 8.0, 0.0
+    8u, 0.25f, 0.05f, 8.0, 0.0, 1e-10, 10000.0
 };
 
 void wubu_omni_edge_cfg_default(WuBuOmniEdgeThresholds *cfg)
@@ -189,6 +191,8 @@ void wubu_omni_edge_cfg_default(WuBuOmniEdgeThresholds *cfg)
     cfg->movie_block_thresh = 0.05f;
     cfg->fsq_clamp_margin = 8.0;
     cfg->fsq_temperature_min = 0.0;
+    cfg->zephyr_env_floor = 1e-10;
+    cfg->tmrope_theta_default = 10000.0;
 }
 
 int wubu_omni_edge_cfg_validate(WuBuOmniEdgeThresholds *cfg)
@@ -209,8 +213,9 @@ int wubu_omni_edge_cfg_validate(WuBuOmniEdgeThresholds *cfg)
     if (!isfinite(cfg->tmrope_scale_limit) || cfg->tmrope_scale_limit <= 0.0)
         return -1;
     if (cfg->tmrope_scale_limit > 1e15) cfg->tmrope_scale_limit = 1e15;
-    if (!isfinite(cfg->tmrope_theta_min) || cfg->tmrope_theta_min <= 1.0)
+    if (!isfinite(cfg->tmrope_theta_min) || cfg->tmrope_theta_min < 1.0)
         return -1;
+    if (cfg->tmrope_theta_min > 1e12) cfg->tmrope_theta_min = 1e12;
     if (cfg->movie_keyframe_interval < 1u) return -1;
     if (cfg->movie_keyframe_interval > 64u) cfg->movie_keyframe_interval = 64u;
     if (!isfinite(cfg->movie_keyframe_thresh)) return -1;
@@ -223,6 +228,11 @@ int wubu_omni_edge_cfg_validate(WuBuOmniEdgeThresholds *cfg)
     if (!isfinite(cfg->fsq_temperature_min) || cfg->fsq_temperature_min < 0.0)
         return -1;
     if (cfg->fsq_temperature_min > 1.0) cfg->fsq_temperature_min = 1.0;
+    if (!isfinite(cfg->zephyr_env_floor) || cfg->zephyr_env_floor < 0.0)
+        return -1;
+    if (cfg->zephyr_env_floor > 1e-2) cfg->zephyr_env_floor = 1e-2;
+    if (!isfinite(cfg->tmrope_theta_default) ||
+        cfg->tmrope_theta_default < 1.0) return -1;
     return 0;
 }
 
@@ -255,6 +265,10 @@ uint64_t wubu_omni_edge_cfg_fingerprint(const WuBuOmniEdgeThresholds *cfg)
     h = omni_checksum_bytes(h, &cfg->fsq_clamp_margin, sizeof(cfg->fsq_clamp_margin));
     h = omni_checksum_bytes(h, &cfg->fsq_temperature_min,
                             sizeof(cfg->fsq_temperature_min));
+    h = omni_checksum_bytes(h, &cfg->zephyr_env_floor,
+                            sizeof(cfg->zephyr_env_floor));
+    h = omni_checksum_bytes(h, &cfg->tmrope_theta_default,
+                            sizeof(cfg->tmrope_theta_default));
     return h;
 }
 
@@ -299,6 +313,10 @@ int wubu_omni_edge_cfg_parse_cli(WuBuOmniEdgeThresholds *cfg,
             cfg->fsq_clamp_margin = strtod(val, &end);
         else if (strcmp(name, "--omni-edge-fsq-temp-min") == 0)
             cfg->fsq_temperature_min = strtod(val, &end);
+        else if (strcmp(name, "--omni-edge-zephyr-env-floor") == 0)
+            cfg->zephyr_env_floor = strtod(val, &end);
+        else if (strcmp(name, "--omni-edge-tmrope-theta-default") == 0)
+            cfg->tmrope_theta_default = strtod(val, &end);
         else
             return -1;
         if (!end || *end != '\0') return -1;
@@ -415,7 +433,8 @@ int wubu_omni_q8_pack(const int8_t *q, const float *scales, uint32_t rows,
     memcpy(out + 0u, &magic, 4u);
     memcpy(out + 4u, &rows, 4u);
     memcpy(out + 8u, &cols, 4u);
-    memcpy(out + 12u, &cols, 0u); /* reserved header slot */
+    uint32_t reserved = 0u;
+    memcpy(out + 12u, &reserved, 4u);
     size_t payload = (size_t)rows * (size_t)cols;
     uint64_t h = 0xcbf29ce484222325ULL;
     memcpy(out + 16u, scales, (size_t)rows * sizeof(float));
@@ -847,7 +866,7 @@ void wubu_omni_patch_pos_embed(uint32_t y, uint32_t x, uint32_t grid_h,
 void wubu_omni_tmrope_default_cfg(WuBuOmniTMRoPECfg *cfg)
 {
     if (!cfg) return;
-    cfg->theta_base = 10000.0;
+    cfg->theta_base = omni_edge_thresholds.tmrope_theta_default;
     cfg->scale_t = 1.0;
     cfg->scale_y = 1.0;
     cfg->scale_x = 1.0;
@@ -1029,7 +1048,7 @@ void wubu_omni_tmrope_apply(const WuBuOmniTMRoPECfg *cfg, const WuBuOmniCoord *c
     if (!isfinite(cfg->theta_base) || !isfinite(cfg->scale_t) ||
         !isfinite(cfg->scale_y) || !isfinite(cfg->scale_x)) {
         WuBuOmniTMRoPECfg safe = *cfg;
-        if (!isfinite(safe.theta_base)) safe.theta_base = 10000.0;
+        if (!isfinite(safe.theta_base)) safe.theta_base = omni_edge_thresholds.tmrope_theta_default;
         if (!isfinite(safe.scale_t)) safe.scale_t = 1.0;
         if (!isfinite(safe.scale_y)) safe.scale_y = 1.0;
         if (!isfinite(safe.scale_x)) safe.scale_x = 1.0;
@@ -1042,7 +1061,7 @@ void wubu_omni_tmrope_apply(const WuBuOmniTMRoPECfg *cfg, const WuBuOmniCoord *c
     uint32_t pt = 0u, py = 0u, px = 0u;
     tmrope_resolve_pairs(cfg, head_dim, &pt, &py, &px);
     double tb = (isfinite(cfg->theta_base) && cfg->theta_base > 1.0)
-                    ? cfg->theta_base : 10000.0;
+                    ? cfg->theta_base : omni_edge_thresholds.tmrope_theta_default;
     double st = tmrope_safe_scale(cfg->scale_t);
     double sy = tmrope_safe_scale(cfg->scale_y);
     double sx = tmrope_safe_scale(cfg->scale_x);
@@ -1060,7 +1079,7 @@ void wubu_omni_tmrope_backward(const WuBuOmniTMRoPECfg *cfg, const WuBuOmniCoord
     if (!isfinite(cfg->theta_base) || !isfinite(cfg->scale_t) ||
         !isfinite(cfg->scale_y) || !isfinite(cfg->scale_x)) {
         WuBuOmniTMRoPECfg safe = *cfg;
-        if (!isfinite(safe.theta_base)) safe.theta_base = 10000.0;
+        if (!isfinite(safe.theta_base)) safe.theta_base = omni_edge_thresholds.tmrope_theta_default;
         if (!isfinite(safe.scale_t)) safe.scale_t = 1.0;
         if (!isfinite(safe.scale_y)) safe.scale_y = 1.0;
         if (!isfinite(safe.scale_x)) safe.scale_x = 1.0;
@@ -1073,7 +1092,7 @@ void wubu_omni_tmrope_backward(const WuBuOmniTMRoPECfg *cfg, const WuBuOmniCoord
     uint32_t pt = 0u, py = 0u, px = 0u;
     tmrope_resolve_pairs(cfg, head_dim, &pt, &py, &px);
     double tb = (isfinite(cfg->theta_base) && cfg->theta_base > 1.0)
-                    ? cfg->theta_base : 10000.0;
+                    ? cfg->theta_base : omni_edge_thresholds.tmrope_theta_default;
     double st = tmrope_safe_scale(cfg->scale_t);
     double sy = tmrope_safe_scale(cfg->scale_y);
     double sx = tmrope_safe_scale(cfg->scale_x);
@@ -2829,7 +2848,7 @@ int wubu_zephyr_encode_rgb_scratch(const WuBuZephyrCfg *cfg,
         if (a > peak) peak = a;
     }
     float stored_peak = peak;
-    if (peak < 1e-9f) peak = 1.0f;
+    if ((double)peak < omni_edge_thresholds.zephyr_peak_floor) peak = 1.0f;
     float inv_peak = 1.0f / peak;
     for (size_t i = 0; i < target_len; i++) pcm[i] *= inv_peak;
 
@@ -2863,11 +2882,13 @@ int wubu_zephyr_encode_rgb_scratch(const WuBuZephyrCfg *cfg,
     for (size_t c = 0u; c < sizeof(k_ladder) / sizeof(k_ladder[0]); c++) {
         uint32_t mb = k_ladder[c][0];
         uint32_t pb = k_ladder[c][1];
+        if (mb > omni_edge_thresholds.zephyr_max_mag_bits ||
+            pb > omni_edge_thresholds.zephyr_max_phase_bits) continue;
         double lm = (double)((1u << mb) - 1u);
         uint64_t bits = fixed_bits + (uint64_t)frames * (uint64_t)bins;
         for (uint32_t f = 0u; f < frames; f++) {
             double fm = (double)fmax[f];
-            if (!(fm > 1e-20)) continue;
+            if (!(fm > omni_edge_thresholds.zephyr_mag_floor)) continue;
             for (uint32_t b = 0u; b < bins; b++) {
                 float m = mag[(size_t)f * bins + b];
                 long q = lround((double)m / fm * lm);
@@ -2905,7 +2926,8 @@ int wubu_zephyr_encode_rgb_scratch(const WuBuZephyrCfg *cfg,
         double fm = (double)fmax[f];
         for (uint32_t b = 0u; b < bins; b++) {
             size_t o = (size_t)f * bins + b;
-            long q = (fm > 1e-20) ? lround((double)mag[o] / fm * lm) : 0L;
+            long q = (fm > omni_edge_thresholds.zephyr_mag_floor)
+                         ? lround((double)mag[o] / fm * lm) : 0L;
             if (q <= 0L) {
                 zephyr_bw_put(&bw, 0u, 1u);
                 continue;
@@ -2946,8 +2968,47 @@ int wubu_zephyr_encode_rgb(const WuBuZephyrCfg *cfg,
                            const float *samples, size_t n_samples,
                            uint8_t *rgb_out)
 {
+    /* WuBuConfig companion thresholds (CLI --omni-edge-zephyr-*) and the
+     * quantized q8 tile container variant below share this f32 canonical path. */
     return wubu_zephyr_encode_rgb_scratch(cfg, samples, n_samples, rgb_out,
                                           NULL, 0u);
+}
+
+/* Compact q8 edge variant: encode once, then store the full RGB tile as
+ * per-row int8 values (exact uint8 <-> int8 offset mapping, row scale = 1.0)
+ * so the bitstream survives bit-exactly while the container stays 1 byte per
+ * channel instead of the 4-byte f32 tile. */
+int wubu_zephyr_encode_rgb_q8(const WuBuZephyrCfg *cfg,
+                              const float *samples, size_t n_samples,
+                              int8_t *q_out, float *scales_out,
+                              uint32_t *rows_out, uint32_t *cols_out,
+                              double *rel_error_out)
+{
+    if (!zephyr_cfg_valid(cfg) || !q_out || !scales_out || !rows_out || !cols_out)
+        return -1;
+    const uint32_t res = cfg->res;
+    size_t tile_bytes = (size_t)res * (size_t)res * 3u;
+    uint8_t *tile = (uint8_t *)zephyr_aligned_alloc_bytes(tile_bytes);
+    if (!tile) return -1;
+    int rc = wubu_zephyr_encode_rgb(cfg, samples, n_samples, tile);
+    if (rc != 0) {
+        free(tile);
+        return rc;
+    }
+    uint32_t rows = res;
+    uint32_t cols = res * 3u;
+    for (uint32_t r = 0u; r < rows; r++) {
+        const uint8_t *src = tile + (size_t)r * cols;
+        int8_t *dst = q_out + (size_t)r * cols;
+        for (uint32_t c = 0u; c < cols; c++)
+            dst[c] = (int8_t)((int)src[c] - 128);
+        scales_out[r] = 1.0f;
+    }
+    *rows_out = rows;
+    *cols_out = cols;
+    if (rel_error_out) *rel_error_out = 0.0;
+    free(tile);
+    return 0;
 }
 
 static int zephyr_copy_active_prefix(const uint8_t *rgb, uint32_t res,
@@ -3060,8 +3121,8 @@ int wubu_zephyr_decode_rgb_scratch(const WuBuZephyrCfg *cfg,
     uint32_t phase_bits = buf[21];
     uint32_t stored_ck = zephyr_stream_get_u32(buf + 24u);
     if (zephyr_stream_checksum(buf, active_bytes, 24u) != stored_ck) goto done;
-    if (mag_bits < 1u || mag_bits > 15u) goto done;
-    if (phase_bits < 1u || phase_bits > 12u) goto done;
+    if (mag_bits < 1u || mag_bits > omni_edge_thresholds.zephyr_max_mag_bits) goto done;
+    if (phase_bits < 1u || phase_bits > omni_edge_thresholds.zephyr_max_phase_bits) goto done;
     if (!(peak >= 0.0f) || !isfinite(peak)) goto done;
 
     zephyr_hann(win, n_fft);
@@ -3107,7 +3168,8 @@ int wubu_zephyr_decode_rgb_scratch(const WuBuZephyrCfg *cfg,
     }
 
     for (size_t i = 0u; i < target_len_s; i++) {
-        if (env[i] > 1e-10f && isfinite(env[i])) pcm[i] /= env[i];
+        if ((double)env[i] > omni_edge_thresholds.zephyr_env_floor && isfinite(env[i]))
+            pcm[i] /= env[i];
         if (!isfinite(pcm[i])) pcm[i] = 0.0f;
     }
     size_t write_n = n_out < target_len_s ? n_out : target_len_s;
@@ -3138,8 +3200,41 @@ int wubu_zephyr_decode_rgb(const WuBuZephyrCfg *cfg,
                            float *samples_out, size_t n_out,
                            size_t *out_written)
 {
+    /* WuBuConfig companion thresholds (CLI --omni-edge-zephyr-*) gate the
+     * bit-depth and magnitude limits; the q8 decode variant below reuses it. */
     return wubu_zephyr_decode_rgb_scratch(cfg, rgb, samples_out, n_out,
                                           out_written, NULL, 0u);
+}
+
+/* Decode the compact per-row int8 (q8) Zephyr tile produced by
+ * wubu_zephyr_encode_rgb_q8 back into PCM samples. */
+int wubu_zephyr_decode_rgb_q8(const WuBuZephyrCfg *cfg,
+                              const int8_t *q_in, const float *scales,
+                              uint32_t rows, uint32_t cols,
+                              float *samples_out, size_t n_out,
+                              size_t *out_written)
+{
+    if (out_written) *out_written = 0u;
+    if (!zephyr_cfg_valid(cfg) || !q_in || !scales || !samples_out ||
+        n_out == 0u) return -1;
+    const uint32_t res = cfg->res;
+    if (rows != res || cols != res * 3u) return -1;
+    size_t tile_bytes = (size_t)res * (size_t)res * 3u;
+    uint8_t *tile = (uint8_t *)zephyr_aligned_alloc_bytes(tile_bytes);
+    if (!tile) return -1;
+    for (uint32_t r = 0u; r < rows; r++) {
+        uint8_t *dst = tile + (size_t)r * cols;
+        const int8_t *src = q_in + (size_t)r * cols;
+        for (uint32_t c = 0u; c < cols; c++) {
+            int v = (int)src[c] + 128;
+            if (v < 0) v = 0;
+            if (v > 255) v = 255;
+            dst[c] = (uint8_t)v;
+        }
+    }
+    int rc = wubu_zephyr_decode_rgb(cfg, tile, samples_out, n_out, out_written);
+    free(tile);
+    return rc;
 }
 
 double wubu_zephyr_snr_db(const float *ref, const float *rec, size_t n)
@@ -4238,6 +4333,8 @@ static void omni_log0(double c, uint32_t dim, const float *x, float *v_out)
 #define OMNI_MOVIE_RING_FRAMES  4u
 #define OMNI_MOVIE_KEYFRAME_INTERVAL 8u
 #define OMNI_MOVIE_TILE_FLOATS  1024u
+#define OMNI_MOVIE_MAX_CHAIN_DEPTH 32u
+#define OMNI_MOVIE_SIM_STREAK   2u
 
 typedef struct {
     bool     valid;
@@ -4247,8 +4344,9 @@ typedef struct {
     uint8_t  is_delta;
     uint8_t *rgb8;          /* keyframe: full RGB8 canvas (F bytes)      */
     uint32_t *delta_idx;    /* delta frame: changed pixel offsets        */
-    uint8_t *delta_val;     /* delta frame: replacement channel bytes    */
+    uint8_t *delta_val;     /* delta frame: XOR residual channel bytes   */
     uint32_t n_delta;
+    uint32_t delta_cap;
     size_t   alloc_bytes;
 } OmniMovieFrameSlot;
 
@@ -4262,6 +4360,9 @@ typedef struct {
     uint32_t              count;
     uint64_t              sequence;
     uint32_t              since_keyframe;
+    uint32_t              low_sim_streak;
+    uint8_t              *scratch_quant;  /* F bytes, 64-byte aligned */
+    uint8_t              *scratch_prev;   /* F bytes, 64-byte aligned */
     OmniMovieFrameSlot    slots[OMNI_MOVIE_RING_FRAMES];
 } OmniMovieCache;
 
@@ -4270,10 +4371,59 @@ static OmniMovieCache omni_movie_cache[OMNI_MOVIE_CACHE_STATES];
 static void omni_movie_slot_clear(OmniMovieFrameSlot *slot)
 {
     if (!slot) return;
-    free(slot->rgb8);
-    free(slot->delta_idx);
-    free(slot->delta_val);
+    omni_aligned_free(slot->rgb8);
+    omni_aligned_free(slot->delta_idx);
+    omni_aligned_free(slot->delta_val);
     memset(slot, 0, sizeof(*slot));
+}
+
+/* Reset slot metadata while keeping bounded buffers for reuse (zero scratch
+ * allocation on the steady-state push path). */
+static void omni_movie_slot_reset(OmniMovieFrameSlot *slot)
+{
+    if (!slot) return;
+    slot->valid = false;
+    slot->frame_idx = 0;
+    slot->sequence = 0u;
+    slot->keyframe = 0u;
+    slot->is_delta = 0u;
+    slot->n_delta = 0u;
+    slot->alloc_bytes = 0u;
+}
+
+static int omni_movie_slot_ensure_rgb(OmniMovieFrameSlot *slot, uint32_t F)
+{
+    if (!slot || F == 0u) return -1;
+    if (!slot->rgb8) {
+        slot->rgb8 = (uint8_t *)omni_aligned_alloc_bytes((size_t)F);
+        if (!slot->rgb8) return -1;
+    }
+    return 0;
+}
+
+/* Grow a slot's delta buffers only when necessary; capacity stays bounded by
+ * the frame size. */
+static int omni_movie_slot_ensure_delta(OmniMovieFrameSlot *slot, uint32_t cap)
+{
+    if (!slot) return -1;
+    if (cap <= slot->delta_cap &&
+        (cap == 0u || (slot->delta_idx && slot->delta_val))) return 0;
+    if (cap > slot->delta_cap) {
+        uint32_t *idx = (uint32_t *)omni_aligned_alloc_bytes(
+            (size_t)cap * sizeof(uint32_t));
+        uint8_t *val = (uint8_t *)omni_aligned_alloc_bytes((size_t)cap);
+        if (!idx || !val) {
+            omni_aligned_free(idx);
+            omni_aligned_free(val);
+            return -1;
+        }
+        omni_aligned_free(slot->delta_idx);
+        omni_aligned_free(slot->delta_val);
+        slot->delta_idx = idx;
+        slot->delta_val = val;
+        slot->delta_cap = cap;
+    }
+    return 0;
 }
 
 static void omni_movie_cache_clear(OmniMovieCache *cache)
@@ -4281,15 +4431,9 @@ static void omni_movie_cache_clear(OmniMovieCache *cache)
     if (!cache) return;
     for (uint32_t i = 0u; i < OMNI_MOVIE_RING_FRAMES; i++)
         omni_movie_slot_clear(&cache->slots[i]);
-    cache->used = false;
-    cache->owner = NULL;
-    cache->width = 0u;
-    cache->height = 0u;
-    cache->frame_floats = 0u;
-    cache->head = 0u;
-    cache->count = 0u;
-    cache->sequence = 0u;
-    cache->since_keyframe = 0u;
+    omni_aligned_free(cache->scratch_quant);
+    omni_aligned_free(cache->scratch_prev);
+    memset(cache, 0, sizeof(*cache));
 }
 
 static OmniMovieCache *omni_movie_cache_find(const WuBuOmniMovieState *owner)
@@ -4343,6 +4487,24 @@ static OmniMovieCache *omni_movie_cache_acquire(const WuBuOmniMovieState *owner,
     return cache;
 }
 
+/* Two bounded, 64-byte aligned per-cache scratch frames reused by every push
+ * and peek call.  No heap traffic occurs on the steady-state hot path. */
+static int omni_movie_cache_ensure_scratch(OmniMovieCache *cache)
+{
+    if (!cache || cache->frame_floats == 0u) return -1;
+    if (!cache->scratch_quant) {
+        cache->scratch_quant = (uint8_t *)omni_aligned_alloc_bytes(
+            (size_t)cache->frame_floats);
+        if (!cache->scratch_quant) return -1;
+    }
+    if (!cache->scratch_prev) {
+        cache->scratch_prev = (uint8_t *)omni_aligned_alloc_bytes(
+            (size_t)cache->frame_floats);
+        if (!cache->scratch_prev) return -1;
+    }
+    return 0;
+}
+
 static const OmniMovieFrameSlot *omni_movie_cache_find_slot(
     const OmniMovieCache *cache, int32_t frame_idx)
 {
@@ -4354,7 +4516,8 @@ static const OmniMovieFrameSlot *omni_movie_cache_find_slot(
     return NULL;
 }
 
-/* Reconstruct a full RGB8 frame from a keyframe or a sparse delta chain. */
+/* Iterative reconstruct: a keyframe or a bounded sparse XOR-residual chain.
+ * Zero recursion; chain depth is capped below OMNI_MOVIE_MAX_CHAIN_DEPTH. */
 static int omni_movie_slot_reconstruct(const OmniMovieCache *cache,
                                        const OmniMovieFrameSlot *slot,
                                        uint8_t *out)
@@ -4365,14 +4528,16 @@ static int omni_movie_slot_reconstruct(const OmniMovieCache *cache,
         memcpy(out, slot->rgb8, (size_t)cache->frame_floats);
         return 0;
     }
-    const OmniMovieFrameSlot *chain[OMNI_MOVIE_RING_FRAMES];
+    const OmniMovieFrameSlot *chain[OMNI_MOVIE_MAX_CHAIN_DEPTH];
     uint32_t depth = 0u;
     const OmniMovieFrameSlot *cur = slot;
     while (cur->is_delta) {
-        if (depth >= OMNI_MOVIE_RING_FRAMES) return -1;
+        if (depth >= OMNI_MOVIE_MAX_CHAIN_DEPTH) return -1;
         chain[depth++] = cur;
-        cur = omni_movie_cache_find_slot(cache, cur->frame_idx - 1);
-        if (!cur) return -1;
+        const OmniMovieFrameSlot *prev =
+            omni_movie_cache_find_slot(cache, cur->frame_idx - 1);
+        if (!prev) return -1;
+        cur = prev;
     }
     if (!cur->rgb8) return -1;
     memcpy(out, cur->rgb8, (size_t)cache->frame_floats);
@@ -4380,51 +4545,51 @@ static int omni_movie_slot_reconstruct(const OmniMovieCache *cache,
         const OmniMovieFrameSlot *d = chain[c - 1u];
         for (uint32_t k = 0u; k < d->n_delta; k++) {
             uint32_t off = d->delta_idx[k];
-            if (off < cache->frame_floats) out[off] = d->delta_val[k];
+            if (off < cache->frame_floats) out[off] ^= d->delta_val[k];
         }
     }
     return 0;
 }
 
-static int omni_movie_cache_peek(const OmniMovieCache *cache, int32_t frame_idx,
+/* Promote the oldest surviving delta to a keyframe before its predecessor is
+ * evicted.  This keeps every surviving chain self-contained inside the ring. */
+static int omni_movie_promote_oldest(OmniMovieCache *cache, uint32_t skip_slot)
+{
+    if (!cache) return -1;
+    int32_t min_idx = INT32_MAX;
+    OmniMovieFrameSlot *oldest = NULL;
+    for (uint32_t i = 0u; i < OMNI_MOVIE_RING_FRAMES; i++) {
+        OmniMovieFrameSlot *s = &cache->slots[i];
+        if (!s->valid || i == skip_slot) continue;
+        if (s->frame_idx < min_idx) {
+            min_idx = s->frame_idx;
+            oldest = s;
+        }
+    }
+    if (!oldest || !oldest->is_delta) return 0;
+    if (omni_movie_slot_ensure_rgb(oldest, cache->frame_floats) != 0) return -1;
+    if (omni_movie_slot_reconstruct(cache, oldest, oldest->rgb8) != 0) return -1;
+    oldest->is_delta = 0u;
+    oldest->keyframe = 1u;
+    oldest->n_delta = 0u;
+    oldest->alloc_bytes = (size_t)cache->frame_floats;
+    return 0;
+}
+
+static int omni_movie_cache_peek(OmniMovieCache *cache, int32_t frame_idx,
                                  float *rgb_out)
 {
     if (!cache || !rgb_out) return -1;
     const OmniMovieFrameSlot *slot = omni_movie_cache_find_slot(cache, frame_idx);
     if (!slot) return -1;
-    uint8_t *full = (uint8_t *)omni_aligned_alloc_bytes(cache->frame_floats);
-    if (!full) return -1;
-    int rc = omni_movie_slot_reconstruct(cache, slot, full);
+    if (omni_movie_cache_ensure_scratch(cache) != 0) return -1;
+    int rc = omni_movie_slot_reconstruct(cache, slot, cache->scratch_prev);
     if (rc == 0) {
         uint32_t isa = omni_runtime_isa();
-        omni_rgb_u8_to_float(full, rgb_out, cache->frame_floats, isa);
+        omni_rgb_u8_to_float(cache->scratch_prev, rgb_out,
+                             cache->frame_floats, isa);
     }
-    omni_aligned_free(full);
     return rc;
-}
-
-/* Count changed channels between two full RGB8 frames and pack a sparse delta
- * when that is cheaper than a full frame. */
-static int omni_movie_delta_pack(const uint8_t *prev, const uint8_t *curr,
-                                 uint32_t n, uint32_t **idx_out,
-                                 uint8_t **val_out, uint32_t *count_out)
-{
-    uint32_t n_changed = 0u;
-    for (uint32_t f = 0u; f < n; f++)
-        if (prev[f] != curr[f]) n_changed++;
-    if (n_changed == 0u) {
-        *idx_out = NULL; *val_out = NULL; *count_out = 0u;
-        return 0;
-    }
-    uint32_t *idx = (uint32_t *)malloc((size_t)n_changed * sizeof(uint32_t));
-    uint8_t *val = (uint8_t *)malloc((size_t)n_changed);
-    if (!idx || !val) { free(idx); free(val); return -1; }
-    uint32_t k = 0u;
-    for (uint32_t f = 0u; f < n; f++) {
-        if (prev[f] != curr[f]) { idx[k] = f; val[k] = curr[f]; k++; }
-    }
-    *idx_out = idx; *val_out = val; *count_out = k;
-    return 0;
 }
 
 static int omni_movie_cache_store(const WuBuOmniMovieState *owner,
@@ -4435,8 +4600,8 @@ static int omni_movie_cache_store(const WuBuOmniMovieState *owner,
     if (!owner || !rgb_canvas || frame_floats == 0u) return -1;
     OmniMovieCache *cache = omni_movie_cache_acquire(owner, H, W, frame_floats);
     if (!cache) return -1;
-    uint8_t *quant = (uint8_t *)omni_aligned_alloc_bytes(frame_floats);
-    if (!quant) return -1;
+    if (omni_movie_cache_ensure_scratch(cache) != 0) return -1;
+    uint8_t *quant = cache->scratch_quant;
     for (uint32_t f = 0u; f < frame_floats; f++) {
         double v = omni_clampd((double)omni_sanitize_finite(rgb_canvas[f], 0.0f),
                                0.0, 1.0);
@@ -4450,90 +4615,113 @@ static int omni_movie_cache_store(const WuBuOmniMovieState *owner,
     uint8_t *prev_full = NULL;
     const OmniMovieFrameSlot *prev_slot =
         omni_movie_cache_find_slot(cache, frame_idx - 1);
-    if (prev_slot) {
-        prev_full = (uint8_t *)omni_aligned_alloc_bytes(frame_floats);
-        if (prev_full &&
-            omni_movie_slot_reconstruct(cache, prev_slot, prev_full) != 0) {
-            omni_aligned_free(prev_full);
-            prev_full = NULL;
-        }
+    if (prev_slot &&
+        omni_movie_slot_reconstruct(cache, prev_slot, cache->scratch_prev) == 0) {
+        prev_full = cache->scratch_prev;
     }
 
     bool is_keyframe = (prev_full == NULL);
-    if (prev_full && cache->since_keyframe >= OMNI_MOVIE_KEYFRAME_INTERVAL)
+    if (!is_keyframe &&
+        cache->since_keyframe >= omni_edge_thresholds.movie_keyframe_interval)
         is_keyframe = true;
-    /* Never evict the delta-chain base: promote the incoming frame to a
-     * keyframe whenever the slot about to be overwritten anchors the chain. */
+    /* Bounded chain depth: force a keyframe before exceeding the cap. */
     if (!is_keyframe && prev_slot) {
-        const OmniMovieFrameSlot *base = prev_slot;
-        uint32_t hops = 0u;
-        while (base->is_delta && hops < OMNI_MOVIE_RING_FRAMES) {
-            base = omni_movie_cache_find_slot(cache, base->frame_idx - 1);
-            hops++;
-            if (!base) break;
+        uint32_t depth = 0u;
+        const OmniMovieFrameSlot *cur = prev_slot;
+        while (cur && cur->is_delta && depth < OMNI_MOVIE_MAX_CHAIN_DEPTH) {
+            cur = omni_movie_cache_find_slot(cache, cur->frame_idx - 1);
+            depth++;
         }
-        if (!base || base == &cache->slots[cache->head]) is_keyframe = true;
+        if (depth >= OMNI_MOVIE_MAX_CHAIN_DEPTH) is_keyframe = true;
     }
+    /* Content-adaptive keyframe selection: forced interval above, plus a
+     * deterministic sustained-change test (occ(t) < theta for L frames). */
     if (prev_full && !is_keyframe) {
         uint32_t block = (H < W ? H : W) / 8u;
         if (block == 0u) block = 1u;
         bool kf = true;
+        size_t n_changed_blocks = 0u;
+        float mean_sad = 0.0f;
         if (wubu_omni_video_keyframe_delta(prev_full, quant, H, W, block,
-                                           0.25f, 0.05f, &kf, NULL, NULL,
-                                           NULL) != 0) {
+                                           omni_edge_thresholds.movie_keyframe_thresh,
+                                           omni_edge_thresholds.movie_block_thresh,
+                                           &kf, NULL, &n_changed_blocks,
+                                           &mean_sad) != 0) {
             kf = true;
         }
-        is_keyframe = kf;
-    }
-
-    uint8_t *delta_rgb = NULL;
-    uint32_t *delta_idx = NULL;
-    uint8_t *delta_val = NULL;
-    uint32_t n_delta = 0u;
-    bool is_delta = false;
-    if (!is_keyframe && prev_full) {
-        if (omni_movie_delta_pack(prev_full, quant, frame_floats,
-                                  &delta_idx, &delta_val, &n_delta) == 0) {
-            /* Sparse residual wins memory when smaller than RGB8 (or the
-             * frames are identical, where the delta list is empty). */
-            size_t delta_bytes = (size_t)n_delta * (sizeof(uint32_t) + 1u);
-            if (n_delta == 0u || delta_bytes < (size_t)frame_floats) {
-                is_delta = true;
-            } else {
-                free(delta_idx); free(delta_val);
-                delta_idx = NULL; delta_val = NULL; n_delta = 0u;
-            }
+        if (kf) {
+            is_keyframe = true;
+        } else {
+            uint64_t n_blocks =
+                (uint64_t)((H + block - 1u) / block) *
+                (uint64_t)((W + block - 1u) / block);
+            double occ = n_blocks
+                ? 1.0 - (double)n_changed_blocks / (double)n_blocks : 1.0;
+            double occ_thresh =
+                1.0 - (double)omni_edge_thresholds.movie_block_thresh;
+            if (occ < occ_thresh) cache->low_sim_streak++;
+            else cache->low_sim_streak = 0u;
+            if (cache->low_sim_streak >= OMNI_MOVIE_SIM_STREAK)
+                is_keyframe = true;
         }
     }
-    if (is_delta) {
-        delta_rgb = NULL;
-    } else {
-        delta_rgb = quant;
-        quant = NULL;
-        is_keyframe = true; /* full frame is the delta base too */
-    }
-    omni_aligned_free(prev_full);
 
-    uint32_t slot_idx = cache->head;
-    OmniMovieFrameSlot *slot = &cache->slots[slot_idx];
-    omni_movie_slot_clear(slot);
-    slot->rgb8 = is_delta ? NULL : delta_rgb;
-    slot->delta_idx = delta_idx;
-    slot->delta_val = delta_val;
-    slot->n_delta = n_delta;
-    slot->is_delta = is_delta ? 1u : 0u;
-    slot->keyframe = is_keyframe ? 1u : 0u;
+    /* Sparse XOR residual: store only changed offsets, and fall back to a
+     * keyframe unless the residual is strictly smaller than the keyframe. */
+    bool is_delta = false;
+    uint32_t n_delta = 0u;
+    if (!is_keyframe && prev_full) {
+        for (uint32_t f = 0u; f < frame_floats; f++)
+            if ((uint8_t)(prev_full[f] ^ quant[f]) != 0u) n_delta++;
+        uint64_t delta_bytes = (uint64_t)n_delta * (sizeof(uint32_t) + 1u);
+        if (n_delta == 0u || delta_bytes < (uint64_t)frame_floats)
+            is_delta = true;
+    }
+
+    /* Eviction: promote the oldest surviving delta before overwriting head. */
+    if (cache->count == OMNI_MOVIE_RING_FRAMES) {
+        if (omni_movie_promote_oldest(cache, cache->head) != 0) {
+            /* Fall through: the new frame is still stored safely. */
+        }
+    }
+    OmniMovieFrameSlot *slot = &cache->slots[cache->head];
+    omni_movie_slot_reset(slot);
+    if (is_delta && omni_movie_slot_ensure_delta(slot, n_delta) != 0)
+        is_delta = false;
+
+    if (is_delta) {
+        uint32_t k = 0u;
+        for (uint32_t f = 0u; f < frame_floats; f++) {
+            uint8_t x = (uint8_t)(prev_full[f] ^ quant[f]);
+            if (x != 0u) {
+                slot->delta_idx[k] = f;
+                slot->delta_val[k] = x;
+                k++;
+            }
+        }
+        slot->is_delta = 1u;
+        slot->keyframe = 0u;
+        slot->n_delta = k;
+        slot->alloc_bytes = (size_t)k * (sizeof(uint32_t) + 1u);
+    } else {
+        if (omni_movie_slot_ensure_rgb(slot, frame_floats) != 0) return -1;
+        memcpy(slot->rgb8, quant, (size_t)frame_floats);
+        slot->is_delta = 0u;
+        slot->keyframe = 1u;
+        slot->n_delta = 0u;
+        slot->alloc_bytes = (size_t)frame_floats;
+    }
     slot->valid = true;
     slot->frame_idx = frame_idx;
     slot->sequence = ++cache->sequence;
-    slot->alloc_bytes = is_delta
-        ? (size_t)n_delta * (sizeof(uint32_t) + 1u)
-        : (size_t)frame_floats;
-    if (slot->keyframe) cache->since_keyframe = 0u;
-    else cache->since_keyframe++;
+    if (slot->keyframe) {
+        cache->since_keyframe = 0u;
+        cache->low_sim_streak = 0u;
+    } else {
+        cache->since_keyframe++;
+    }
     if (cache->count < OMNI_MOVIE_RING_FRAMES) cache->count++;
     cache->head = (cache->head + 1u) % OMNI_MOVIE_RING_FRAMES;
-    omni_aligned_free(quant);
     return 0;
 }
 
@@ -4860,10 +5048,50 @@ int wubu_omni_movie_push_frame(WuBuOmniMovieState *st,
                                float *x_root_out,
                                double *max_bn2_out)
 {
-    /* Delegates to the AVX2/AVX-512F dispatched, aligned-tile implementation. */
+    /* Delegates to the AVX2/AVX-512F dispatched, aligned-tile implementation.
+     * Keyframe cadence and delta thresholds live in the WuBuConfig companion
+     * WuBuOmniEdgeThresholds (CLI --omni-edge-movie-keyframe-*). */
     return wubu_omni_movie_push_frame_scratch(st, rgb_canvas, H, W, frame_idx,
                                               x_temporal_out, x_root_out,
                                               max_bn2_out, NULL, 0u);
+}
+
+/* Compact q8 edge variant: the temporal-ball state is stored as one int8 row
+ * with a float scale, cutting the latent footprint 4x versus f32. */
+int wubu_omni_movie_push_frame_q8(WuBuOmniMovieState *st,
+                                  const float *rgb_canvas,
+                                  uint32_t H, uint32_t W,
+                                  int32_t frame_idx,
+                                  int8_t *q_temporal_out, float *scale_out,
+                                  float *x_root_out, double *max_bn2_out)
+{
+    if (!st || !q_temporal_out || !scale_out) return -1;
+    float *x_temp = (float *)omni_aligned_alloc_floats((size_t)st->d_model);
+    if (!x_temp) return -1;
+    int rc = wubu_omni_movie_push_frame(st, rgb_canvas, H, W, frame_idx,
+                                        x_temp, x_root_out, max_bn2_out);
+    if (rc == 0)
+        rc = wubu_omni_q8_quantize_rows(x_temp, 1u, st->d_model,
+                                        q_temporal_out, scale_out);
+    omni_aligned_free(x_temp);
+    return rc;
+}
+
+/* Bounded decode scratch reused across calls (3*D floats, 64-byte aligned). */
+static float *omni_movie_dec_scratch_buf = NULL;
+static size_t omni_movie_dec_scratch_cap = 0u;
+
+static float *omni_movie_dec_scratch_get(size_t need)
+{
+    if (need == 0u) return NULL;
+    if (omni_movie_dec_scratch_buf && omni_movie_dec_scratch_cap >= need)
+        return omni_movie_dec_scratch_buf;
+    float *p = (float *)omni_aligned_alloc_floats(need);
+    if (!p) return NULL;
+    omni_aligned_free(omni_movie_dec_scratch_buf);
+    omni_movie_dec_scratch_buf = p;
+    omni_movie_dec_scratch_cap = need;
+    return p;
 }
 
 /* AVX2/AVX-512F dispatched movie decoder over 64-byte aligned dec_w rows. */
@@ -4880,17 +5108,15 @@ int wubu_omni_movie_decode_frame(const WuBuOmniMovieState *st,
     if (D == 0u || F == 0u || (uint64_t)H * (uint64_t)W * 3ull != F ||
         !st->dec_w || !st->dec_b) return -1;
     if (!omni_movie_finite(x_temporal, D)) return -1;
-    const OmniMovieCache *cache = omni_movie_cache_find(st);
+    OmniMovieCache *cache = omni_movie_cache_find(st);
     if (cache && omni_movie_cache_peek(cache, frame_idx, rgb_out) == 0) return 0;
     const double c_can = omni_clampd(st->mcfg.c_level[WUBU_OMNI_LEVEL_CANVAS], st->mcfg.c_min, st->mcfg.c_max);
 
-    float *x_can   = (float *)omni_aligned_alloc_floats((size_t)D);
-    float *v_rot   = (float *)omni_aligned_alloc_floats((size_t)D);
-    float *v_unrot = (float *)omni_aligned_alloc_floats((size_t)D);
-    if (!x_can || !v_rot || !v_unrot) {
-        omni_aligned_free(x_can); omni_aligned_free(v_rot); omni_aligned_free(v_unrot);
-        return -1;
-    }
+    float *work = omni_movie_dec_scratch_get((size_t)D * 3u);
+    if (!work) return -1;
+    float *x_can   = work;
+    float *v_rot   = x_can + (size_t)D;
+    float *v_unrot = v_rot + (size_t)D;
 
     /* Inverse transport TEMPORAL -> CANVAS, log_0, inverse TMRoPE */
     wubu_omni_level_transport(&st->mcfg, WUBU_OMNI_LEVEL_TEMPORAL, WUBU_OMNI_LEVEL_CANVAS,
@@ -4907,11 +5133,26 @@ int wubu_omni_movie_decode_frame(const WuBuOmniMovieState *st,
                      omni_dot_f64_dispatch(wr, v_unrot, D, isa);
         rgb_out[f] = isfinite(acc) ? omni_clampf((float)acc, 0.0f, 1.0f) : 0.0f;
     }
-
-    omni_aligned_free(x_can);
-    omni_aligned_free(v_rot);
-    omni_aligned_free(v_unrot);
     return 0;
+}
+
+/* Decode a compact per-row int8 (q8) temporal latent back into RGB. */
+int wubu_omni_movie_decode_frame_q8(const WuBuOmniMovieState *st,
+                                    const int8_t *q_temporal,
+                                    const float *scale,
+                                    int32_t frame_idx,
+                                    float *rgb_out,
+                                    uint32_t H, uint32_t W)
+{
+    if (!st || !q_temporal || !scale || !rgb_out) return -1;
+    float *x_temp = (float *)omni_aligned_alloc_floats((size_t)st->d_model);
+    if (!x_temp) return -1;
+    int rc = wubu_omni_q8_dequantize_rows(q_temporal, scale, 1u, st->d_model,
+                                          x_temp);
+    if (rc == 0)
+        rc = wubu_omni_movie_decode_frame(st, x_temp, frame_idx, rgb_out, H, W);
+    omni_aligned_free(x_temp);
+    return rc;
 }
 
 
@@ -6393,6 +6634,8 @@ static void omni_fsq_runtime_bind(const WuBuOmniFSQCfg *cfg)
         (256.0 * (double)(cfg->n_dims + 1u) * max_levels);
     omni_fsq_rt.temp_floor = 1.0 /
         ((double)(cfg->n_dims + 1u) * max_levels + 1.0);
+    if (omni_fsq_rt.temp_floor < omni_edge_thresholds.fsq_temperature_min)
+        omni_fsq_rt.temp_floor = omni_edge_thresholds.fsq_temperature_min;
     if (cfg->codebook_size <= WUBU_OMNI_FSQ_TRACK_LIMIT) {
         omni_fsq_rt.occupancy = (uint32_t *)calloc(cfg->codebook_size, sizeof(uint32_t));
         if (omni_fsq_rt.occupancy) {
@@ -6596,6 +6839,8 @@ static void omni_fsq_ste_dispatch(const float *dzq, const float *sech2,
 
 uint32_t wubu_omni_fsq_encode(const WuBuOmniFSQCfg *cfg, const float *z_in, float *z_quant_out)
 {
+    /* FSQ thresholds live in the WuBuConfig companion WuBuOmniEdgeThresholds
+     * (CLI --omni-edge-fsq-clamp-margin / --omni-edge-fsq-temp-min). */
     if (!cfg || !z_in || !omni_fsq_config_valid(cfg)) return 0u;
     if (!omni_fsq_f32_finite(z_in, cfg->n_dims)) {
         float cleaned[8];
@@ -6611,7 +6856,8 @@ uint32_t wubu_omni_fsq_encode(const WuBuOmniFSQCfg *cfg, const float *z_in, floa
     uint32_t qi[16] = {0};
     for (uint32_t i = 0u; i < n; i++) {
         ztile[i] = omni_sanitize_finite(z_in[i], 0.0f);
-        span[i] = (float)(2.0 * (double)cfg->levels[i] + 8.0);
+        span[i] = (float)(2.0 * (double)cfg->levels[i] +
+                          omni_edge_thresholds.fsq_clamp_margin);
     }
     omni_fsq_clamp_dispatch(ztile, span, n, zclamp, isa);
 
@@ -6641,6 +6887,8 @@ uint32_t wubu_omni_fsq_encode(const WuBuOmniFSQCfg *cfg, const float *z_in, floa
 
 int wubu_omni_fsq_decode(const WuBuOmniFSQCfg *cfg, uint32_t code, float *z_out)
 {
+    /* WuBuConfig companion thresholds (CLI --omni-edge-fsq-*); q8 decode
+     * variant below stores the per-dim latent as int8 + float scale. */
     if (!z_out || !omni_fsq_config_valid(cfg) || code >= cfg->codebook_size)
         return -1;
     uint32_t qi[16] = {0};
@@ -6658,6 +6906,8 @@ int wubu_omni_fsq_decode(const WuBuOmniFSQCfg *cfg, uint32_t code, float *z_out)
 void wubu_omni_fsq_backward_ste(const WuBuOmniFSQCfg *cfg, const float *z_in,
                                 const float *dz_quant, float *dz_in)
 {
+    /* WuBuConfig companion thresholds (CLI --omni-edge-fsq-temp-min) drive the
+     * annealed straight-through gradient; q8 variant below adds int8 packing. */
     if (!cfg || !z_in || !dz_quant || !dz_in || !omni_fsq_config_valid(cfg))
         return;
     if (!omni_fsq_f32_finite(z_in, cfg->n_dims) ||
@@ -6680,7 +6930,8 @@ void wubu_omni_fsq_backward_ste(const WuBuOmniFSQCfg *cfg, const float *z_in,
     uint32_t n = cfg->n_dims;
     float sech2[16] = {0};
     for (uint32_t i = 0u; i < n; i++) {
-        double level_span = 2.0 * (double)cfg->levels[i] + 8.0;
+        double level_span = 2.0 * (double)cfg->levels[i] +
+                            omni_edge_thresholds.fsq_clamp_margin;
         double z = (double)omni_sanitize_finite(z_in[i], 0.0f);
         if (z > level_span) z = level_span;
         if (z < -level_span) z = -level_span;
@@ -6690,6 +6941,57 @@ void wubu_omni_fsq_backward_ste(const WuBuOmniFSQCfg *cfg, const float *z_in,
     omni_fsq_ste_dispatch(dz_quant, sech2, n, temp, dz_in,
                           omni_runtime_isa());
     omni_fsq_runtime_anneal();
+}
+
+/* Compact per-row int8 (q8) variants of the FSQ codec. Each stores the latent
+ * vector as one int8 row + float scale for edge deployment and returns the
+ * f32 dequantized reconstruction for relative-error measurement. */
+uint32_t wubu_omni_fsq_encode_q8(const WuBuOmniFSQCfg *cfg, const float *z_in,
+                                 int8_t *q_out, float *scale_out,
+                                 float *dequant_out)
+{
+    if (!cfg || !z_in || !q_out || !scale_out ||
+        !omni_fsq_config_valid(cfg)) return 0u;
+    float zq[8];
+    uint32_t code = wubu_omni_fsq_encode(cfg, z_in, zq);
+    if (wubu_omni_q8_quantize_rows(zq, 1u, cfg->n_dims, q_out, scale_out) != 0)
+        return 0u;
+    if (dequant_out)
+        (void)wubu_omni_q8_dequantize_rows(q_out, scale_out, 1u, cfg->n_dims,
+                                           dequant_out);
+    return code;
+}
+
+int wubu_omni_fsq_decode_q8(const WuBuOmniFSQCfg *cfg, uint32_t code,
+                            int8_t *q_out, float *scale_out,
+                            float *dequant_out)
+{
+    if (!cfg || !q_out || !scale_out) return -1;
+    float z[8];
+    if (wubu_omni_fsq_decode(cfg, code, z) != 0) return -1;
+    if (wubu_omni_q8_quantize_rows(z, 1u, cfg->n_dims, q_out, scale_out) != 0)
+        return -1;
+    if (dequant_out)
+        return wubu_omni_q8_dequantize_rows(q_out, scale_out, 1u, cfg->n_dims,
+                                            dequant_out);
+    return 0;
+}
+
+int wubu_omni_fsq_backward_ste_q8(const WuBuOmniFSQCfg *cfg,
+                                  const float *z_in, const float *dz_quant,
+                                  int8_t *q_out, float *scale_out,
+                                  float *dequant_out)
+{
+    if (!cfg || !z_in || !dz_quant || !q_out || !scale_out ||
+        !omni_fsq_config_valid(cfg)) return -1;
+    float dz[8];
+    wubu_omni_fsq_backward_ste(cfg, z_in, dz_quant, dz);
+    if (wubu_omni_q8_quantize_rows(dz, 1u, cfg->n_dims, q_out, scale_out) != 0)
+        return -1;
+    if (dequant_out)
+        return wubu_omni_q8_dequantize_rows(q_out, scale_out, 1u, cfg->n_dims,
+                                            dequant_out);
+    return 0;
 }
 
 /* Batched FSQ encode over a 64-byte aligned tile with caller-provided bounded
@@ -7284,40 +7586,62 @@ int wubu_omni_zephyr_spec_augment(uint8_t *rgb, uint32_t h, uint32_t w,
 
 /* --- OMNI-048: Adaptive frame-rate & keyframe-delta token compression --- */
 
-/* Vectorised block sum of absolute byte differences (block SAD) with a
- * scalar oracle. The whole 2D block is reduced inside one target-attributed
- * call (avoiding per-row dispatch/`vzeroupper` overhead): AVX2 uses native
- * 8-bit SAD + an SSE2 16-byte tail, AVX-512F widens to 64-bit lanes. */
+/* 64-byte aligned tile scratch reused by the keyframe-delta hot path so the
+ * SIMD kernels always consume packed, cache-line-aligned operands. */
+#define OMNI_KF_TILE_BYTES 4096u
+
+static uint8_t *omni_kf_tile_a = NULL;
+static uint8_t *omni_kf_tile_b = NULL;
+static size_t omni_kf_tile_cap = 0u;
+
+static int omni_kf_tile_ensure(size_t bytes)
+{
+    if (bytes == 0u) bytes = OMNI_KF_TILE_BYTES;
+    if (omni_kf_tile_a && omni_kf_tile_b && omni_kf_tile_cap >= bytes)
+        return 0;
+    size_t cap = OMNI_KF_TILE_BYTES;
+    while (cap < bytes) {
+        if (cap > SIZE_MAX / 2u) { cap = bytes; break; }
+        cap *= 2u;
+    }
+    uint8_t *a = (uint8_t *)omni_aligned_alloc_bytes(cap);
+    uint8_t *b = (uint8_t *)omni_aligned_alloc_bytes(cap);
+    if (!a || !b) {
+        omni_aligned_free(a);
+        omni_aligned_free(b);
+        return -1;
+    }
+    omni_aligned_free(omni_kf_tile_a);
+    omni_aligned_free(omni_kf_tile_b);
+    omni_kf_tile_a = a;
+    omni_kf_tile_b = b;
+    omni_kf_tile_cap = cap;
+    return 0;
+}
+
 #if WUBU_OMNI_X86_SIMD
 WUBU_OMNI_TARGET_AVX2
-static double omni_block_sad_avx2(const uint8_t *a, const uint8_t *b,
-                                  uint32_t y0, uint32_t y1, uint32_t w,
-                                  uint32_t x0, uint32_t row_bytes)
+static double omni_sad_bytes_avx2(const uint8_t *a, const uint8_t *b, size_t n)
 {
     __m256i acc = _mm256_setzero_si256();
     uint64_t tail = 0u;
-    for (uint32_t y = y0; y < y1; y++) {
-        size_t off = ((size_t)y * w + x0) * 3u;
-        const uint8_t *pa = a + off;
-        const uint8_t *pb = b + off;
-        uint32_t i = 0u;
-        for (; i + 32u <= row_bytes; i += 32u) {
-            __m256i va = _mm256_loadu_si256((const __m256i *)(const void *)(pa + i));
-            __m256i vb = _mm256_loadu_si256((const __m256i *)(const void *)(pb + i));
-            acc = _mm256_add_epi64(acc, _mm256_sad_epu8(va, vb));
-        }
-        for (; i + 16u <= row_bytes; i += 16u) {
-            __m128i sa = _mm_loadu_si128((const __m128i *)(const void *)(pa + i));
-            __m128i sb = _mm_loadu_si128((const __m128i *)(const void *)(pb + i));
-            __m128i sd = _mm_sad_epu8(sa, sb);
-            uint64_t lanes[2];
-            _mm_storeu_si128((__m128i *)(void *)lanes, sd);
-            tail += lanes[0] + lanes[1];
-        }
-        for (; i < row_bytes; i++) {
-            int d = (int)pa[i] - (int)pb[i];
-            tail += (uint64_t)(d < 0 ? -d : d);
-        }
+    size_t i = 0u;
+    for (; i + 32u <= n; i += 32u) {
+        __m256i va = _mm256_load_si256((const __m256i *)(const void *)(a + i));
+        __m256i vb = _mm256_load_si256((const __m256i *)(const void *)(b + i));
+        acc = _mm256_add_epi64(acc, _mm256_sad_epu8(va, vb));
+    }
+    for (; i + 16u <= n; i += 16u) {
+        __m128i sa = _mm_load_si128((const __m128i *)(const void *)(a + i));
+        __m128i sb = _mm_load_si128((const __m128i *)(const void *)(b + i));
+        __m128i sd = _mm_sad_epu8(sa, sb);
+        uint64_t lanes[2];
+        _mm_storeu_si128((__m128i *)(void *)lanes, sd);
+        tail += lanes[0] + lanes[1];
+    }
+    for (; i < n; i++) {
+        int d = (int)a[i] - (int)b[i];
+        tail += (uint64_t)(d < 0 ? -d : d);
     }
     uint64_t lanes[4];
     _mm256_storeu_si256((__m256i *)(void *)lanes, acc);
@@ -7325,53 +7649,40 @@ static double omni_block_sad_avx2(const uint8_t *a, const uint8_t *b,
 }
 
 WUBU_OMNI_TARGET_AVX512
-static double omni_block_sad_avx512(const uint8_t *a, const uint8_t *b,
-                                    uint32_t y0, uint32_t y1, uint32_t w,
-                                    uint32_t x0, uint32_t row_bytes)
+static double omni_sad_bytes_avx512(const uint8_t *a, const uint8_t *b, size_t n)
 {
     __m512i acc = _mm512_setzero_si512();
     uint64_t tail = 0u;
-    for (uint32_t y = y0; y < y1; y++) {
-        size_t off = ((size_t)y * w + x0) * 3u;
-        const uint8_t *pa = a + off;
-        const uint8_t *pb = b + off;
-        uint32_t i = 0u;
-        for (; i + 16u <= row_bytes; i += 16u) {
-            __m128i va8 = _mm_loadu_si128((const __m128i *)(const void *)(pa + i));
-            __m128i vb8 = _mm_loadu_si128((const __m128i *)(const void *)(pb + i));
-            __m512i va = _mm512_cvtepu8_epi32(va8);
-            __m512i vb = _mm512_cvtepu8_epi32(vb8);
-            __m512i d = _mm512_abs_epi32(_mm512_sub_epi32(va, vb));
-            acc = _mm512_add_epi32(acc, d);
-        }
-        for (; i < row_bytes; i++) {
-            int d = (int)pa[i] - (int)pb[i];
-            tail += (uint64_t)(d < 0 ? -d : d);
-        }
+    size_t i = 0u;
+    for (; i + 16u <= n; i += 16u) {
+        __m128i va8 = _mm_load_si128((const __m128i *)(const void *)(a + i));
+        __m128i vb8 = _mm_load_si128((const __m128i *)(const void *)(b + i));
+        __m512i va = _mm512_cvtepu8_epi32(va8);
+        __m512i vb = _mm512_cvtepu8_epi32(vb8);
+        __m512i d = _mm512_abs_epi32(_mm512_sub_epi32(va, vb));
+        acc = _mm512_add_epi32(acc, d);
     }
-    uint64_t total = (uint64_t)_mm512_reduce_add_epi32(acc) + tail;
-    return (double)total;
+    for (; i < n; i++) {
+        int d = (int)a[i] - (int)b[i];
+        tail += (uint64_t)(d < 0 ? -d : d);
+    }
+    return (double)((uint64_t)_mm512_reduce_add_epi32(acc) + tail);
 }
 #endif
 
-static double omni_block_sad_dispatch(const uint8_t *a, const uint8_t *b,
-                                      uint32_t y0, uint32_t y1, uint32_t w,
-                                      uint32_t x0, uint32_t row_bytes,
-                                      uint32_t isa)
+static double omni_sad_bytes_dispatch(const uint8_t *a, const uint8_t *b,
+                                      size_t n, uint32_t isa)
 {
 #if WUBU_OMNI_X86_SIMD
-    if (isa >= 2u) return omni_block_sad_avx512(a, b, y0, y1, w, x0, row_bytes);
-    if (isa >= 1u) return omni_block_sad_avx2(a, b, y0, y1, w, x0, row_bytes);
+    if (isa >= 2u) return omni_sad_bytes_avx512(a, b, n);
+    if (isa >= 1u) return omni_sad_bytes_avx2(a, b, n);
 #else
     (void)isa;
 #endif
     double sum = 0.0;
-    for (uint32_t y = y0; y < y1; y++) {
-        size_t off = ((size_t)y * w + x0) * 3u;
-        for (uint32_t i = 0u; i < row_bytes; i++) {
-            int d = (int)a[off + i] - (int)b[off + i];
-            sum += (double)(d < 0 ? -d : d);
-        }
+    for (size_t i = 0u; i < n; i++) {
+        int d = (int)a[i] - (int)b[i];
+        sum += (double)(d < 0 ? -d : d);
     }
     return sum;
 }
@@ -7406,11 +7717,12 @@ int wubu_omni_video_keyframe_delta(const uint8_t *prev_rgb, const uint8_t *curr_
     }
 
     uint32_t isa = omni_runtime_isa();
+    if (omni_kf_tile_ensure(OMNI_KF_TILE_BYTES) != 0) return -1;
     double total_sad = 0.0;
     size_t total_ch = (size_t)h * (size_t)w * 3u;
     size_t n_changed = 0u;
-    /* Blocked traversal keeps each tile's 3-byte pixels contiguous in L1 and
-     * hoists the row/column bounds out of the inner reduction. */
+    /* Blocked traversal packs each block row into 64-byte aligned tiles before
+     * the SIMD reduction, hoisting the tile allocation out of the inner loop. */
     for (uint32_t by = 0u; by < bh; by++) {
         uint32_t y0 = by * block_size;
         uint32_t y1 = y0 + block_size;
@@ -7421,9 +7733,22 @@ int wubu_omni_video_keyframe_delta(const uint8_t *prev_rgb, const uint8_t *curr_
             uint32_t x1 = x0 + block_size;
             if (x1 > w) x1 = w;
             size_t row_bytes = (size_t)(x1 - x0) * 3u;
-            double bsad = omni_block_sad_dispatch(prev_rgb, curr_rgb, y0, y1,
-                                                  w, x0, (uint32_t)row_bytes,
-                                                  isa);
+            double bsad = 0.0;
+            for (uint32_t y = y0; y < y1; y++) {
+                size_t base = ((size_t)y * w + x0) * 3u;
+                size_t off = 0u;
+                size_t rem = row_bytes;
+                while (rem > 0u) {
+                    size_t chunk = rem > OMNI_KF_TILE_BYTES
+                        ? OMNI_KF_TILE_BYTES : rem;
+                    memcpy(omni_kf_tile_a, prev_rgb + base + off, chunk);
+                    memcpy(omni_kf_tile_b, curr_rgb + base + off, chunk);
+                    bsad += omni_sad_bytes_dispatch(omni_kf_tile_a,
+                                                    omni_kf_tile_b, chunk, isa);
+                    off += chunk;
+                    rem -= chunk;
+                }
+            }
             double bcnt = (double)ycnt * (double)row_bytes;
             total_sad += bsad;
             double bmean = (bcnt > 0.0) ? (bsad / (bcnt * 255.0)) : 0.0;
@@ -7442,6 +7767,51 @@ int wubu_omni_video_keyframe_delta(const uint8_t *prev_rgb, const uint8_t *curr_
     if (n_changed_out)   *n_changed_out   = n_changed;
     if (mean_sad_out)    *mean_sad_out    = (float)msad;
     return 0;
+}
+
+/* Compact keyframe-delta variant: the current frame is quantized to per-row
+ * int8 (q8) scales alongside the f32 keyframe decision, so edge video state
+ * keeps a 4x smaller delta-base representation. Thresholds come from the
+ * WuBuConfig companion WuBuOmniEdgeThresholds (CLI --omni-edge-movie-*). */
+int wubu_omni_video_keyframe_delta_q8(const uint8_t *prev_rgb,
+                                      const uint8_t *curr_rgb,
+                                      uint32_t h, uint32_t w, uint32_t block_size,
+                                      float keyframe_thresh, float block_thresh,
+                                      bool *is_keyframe_out,
+                                      uint8_t *changed_mask_out,
+                                      size_t *n_changed_out,
+                                      float *mean_sad_out,
+                                      int8_t *q_out, float *scales_out,
+                                      double *rel_error_out)
+{
+    int rc = wubu_omni_video_keyframe_delta(prev_rgb, curr_rgb, h, w, block_size,
+                                            keyframe_thresh, block_thresh,
+                                            is_keyframe_out, changed_mask_out,
+                                            n_changed_out, mean_sad_out);
+    if (rc != 0 || !curr_rgb || !q_out || !scales_out) return rc;
+    uint32_t rows = h;
+    uint32_t cols = w * 3u;
+    float *dense = (float *)omni_aligned_alloc_floats((size_t)rows * cols);
+    float *rec = (float *)omni_aligned_alloc_floats((size_t)rows * cols);
+    if (!dense || !rec) {
+        omni_aligned_free(dense); omni_aligned_free(rec);
+        return -1;
+    }
+    for (uint32_t r = 0u; r < rows; r++) {
+        const uint8_t *srow = curr_rgb + (size_t)r * cols;
+        float *drow = dense + (size_t)r * cols;
+        for (uint32_t c = 0u; c < cols; c++)
+            drow[c] = (float)srow[c] * (1.0f / 255.0f);
+    }
+    rc = wubu_omni_q8_quantize_rows(dense, rows, cols, q_out, scales_out);
+    if (rc == 0 && rel_error_out) {
+        if (wubu_omni_q8_dequantize_rows(q_out, scales_out, rows, cols, rec) == 0)
+            *rel_error_out = wubu_omni_q8_rel_error(dense, rec,
+                                                    (size_t)rows * cols);
+    }
+    omni_aligned_free(dense);
+    omni_aligned_free(rec);
+    return rc;
 }
 
 /* --- OMNI-051: Synchronized A/V interleaved chunking --- */

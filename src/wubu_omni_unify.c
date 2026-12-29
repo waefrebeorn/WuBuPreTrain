@@ -492,6 +492,107 @@ void wubu_omni_unify_default_cfg(WuBuOmniUnifyCfg *cfg)
     cfg->seed = 42u;
 }
 
+/* Range validation, --omni-unify-* CLI overrides, and FNV-1a config
+ * fingerprint for the shared WuBuConfig-style unified Omni pipeline config. */
+int wubu_omni_unify_cfg_validate(WuBuOmniUnifyCfg *cfg)
+{
+    if (!cfg) return -1;
+    if (cfg->d_model == 0u) return -1;
+    if (cfg->canvas.width == 0u || cfg->canvas.height == 0u) return -1;
+    if (cfg->canvas.vbi_h > cfg->canvas.height ||
+        cfg->canvas.hbi_w > cfg->canvas.width) return -1;
+    if (cfg->patch.patch_size == 0u || cfg->patch.unshuffle_r == 0u) return -1;
+    if ((cfg->patch.patch_size % cfg->patch.unshuffle_r) != 0u) return -1;
+    if (cfg->img_h == 0u || cfg->img_w == 0u) return -1;
+    if (cfg->video_frames == 0u || cfg->video_block == 0u) return -1;
+    if (cfg->gui_viewport_w == 0u || cfg->gui_viewport_h == 0u ||
+        cfg->gui_coord_bins == 0u) return -1;
+    if (cfg->zephyr.res < 16u || (cfg->zephyr.res % 16u) != 0u) return -1;
+    if (cfg->zephyr.n_fft < 256u ||
+        (cfg->zephyr.n_fft & (cfg->zephyr.n_fft - 1u)) != 0u) return -1;
+    if (!isfinite(cfg->zephyr_min_snr_db) || cfg->zephyr_min_snr_db < 0.0)
+        return -1;
+    if (!isfinite(cfg->video_keyframe_thresh)) return -1;
+    if (cfg->video_keyframe_thresh < 0.0) cfg->video_keyframe_thresh = 0.0;
+    if (cfg->video_keyframe_thresh > 1.0) cfg->video_keyframe_thresh = 1.0;
+    if (cfg->latency_iters == 0u) return -1;
+    return 0;
+}
+
+static uint64_t uf_cfg_fnv1a(uint64_t h, const void *data, size_t n)
+{
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t i = 0u; i < n; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 0x100000001b3ULL;
+    }
+    return h;
+}
+
+uint64_t wubu_omni_unify_cfg_fingerprint(const WuBuOmniUnifyCfg *cfg)
+{
+    if (!cfg) return 0u;
+    uint64_t h = 0xcbf29ce484222325ULL;
+    h = uf_cfg_fnv1a(h, &cfg->d_model, sizeof(cfg->d_model));
+    h = uf_cfg_fnv1a(h, &cfg->zephyr.res, sizeof(cfg->zephyr.res));
+    h = uf_cfg_fnv1a(h, &cfg->zephyr.n_fft, sizeof(cfg->zephyr.n_fft));
+    h = uf_cfg_fnv1a(h, &cfg->zephyr.duration_secs,
+                     sizeof(cfg->zephyr.duration_secs));
+    h = uf_cfg_fnv1a(h, &cfg->patch.patch_size, sizeof(cfg->patch.patch_size));
+    h = uf_cfg_fnv1a(h, &cfg->patch.align_multiple,
+                     sizeof(cfg->patch.align_multiple));
+    h = uf_cfg_fnv1a(h, &cfg->img_h, sizeof(cfg->img_h));
+    h = uf_cfg_fnv1a(h, &cfg->img_w, sizeof(cfg->img_w));
+    h = uf_cfg_fnv1a(h, &cfg->video_frames, sizeof(cfg->video_frames));
+    h = uf_cfg_fnv1a(h, &cfg->video_keyframe_thresh,
+                     sizeof(cfg->video_keyframe_thresh));
+    h = uf_cfg_fnv1a(h, &cfg->zephyr_min_snr_db,
+                     sizeof(cfg->zephyr_min_snr_db));
+    h = uf_cfg_fnv1a(h, &cfg->seed, sizeof(cfg->seed));
+    return h;
+}
+
+int wubu_omni_unify_cfg_parse_cli(WuBuOmniUnifyCfg *cfg,
+                                  int argc, const char *const *argv)
+{
+    if (!cfg || argc < 0 || (!argv && argc > 0)) return -1;
+    for (int i = 0; i < argc; i++) {
+        const char *arg = argv[i];
+        if (!arg || strncmp(arg, "--omni-unify-", 13u) != 0) continue;
+        const char *eq = strchr(arg, '=');
+        if (!eq) return -1;
+        const char *val = eq + 1;
+        size_t n = (size_t)(eq - arg);
+        char name[64];
+        if (n >= sizeof(name)) return -1;
+        memcpy(name, arg, n);
+        name[n] = '\0';
+        char *end = NULL;
+        if (strcmp(name, "--omni-unify-d-model") == 0)
+            cfg->d_model = (uint32_t)strtoul(val, &end, 10);
+        else if (strcmp(name, "--omni-unify-img-h") == 0)
+            cfg->img_h = (uint32_t)strtoul(val, &end, 10);
+        else if (strcmp(name, "--omni-unify-img-w") == 0)
+            cfg->img_w = (uint32_t)strtoul(val, &end, 10);
+        else if (strcmp(name, "--omni-unify-video-frames") == 0)
+            cfg->video_frames = (uint32_t)strtoul(val, &end, 10);
+        else if (strcmp(name, "--omni-unify-zephyr-res") == 0)
+            cfg->zephyr.res = (uint32_t)strtoul(val, &end, 10);
+        else if (strcmp(name, "--omni-unify-zephyr-n-fft") == 0)
+            cfg->zephyr.n_fft = (uint32_t)strtoul(val, &end, 10);
+        else if (strcmp(name, "--omni-unify-patch-size") == 0)
+            cfg->patch.patch_size = (uint32_t)strtoul(val, &end, 10);
+        else if (strcmp(name, "--omni-unify-zephyr-min-snr") == 0)
+            cfg->zephyr_min_snr_db = strtod(val, &end);
+        else if (strcmp(name, "--omni-unify-video-keyframe-thresh") == 0)
+            cfg->video_keyframe_thresh = strtod(val, &end);
+        else
+            return -1;
+        if (!end || *end != '\0') return -1;
+    }
+    return wubu_omni_unify_cfg_validate(cfg);
+}
+
 /* ======================================================================== */
 /* OMNI-119: Per-modality live telemetry                                    */
 /* ======================================================================== */
