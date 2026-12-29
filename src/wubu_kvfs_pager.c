@@ -3205,9 +3205,16 @@ static int pager_checkpoint_verify(const WuBuKVFSPagerConfig *cfg,
                   h.data_bytes == data_bytes && h.crc32c == crc;
         if (ok) {
             const uint8_t *payload = view.data + PAGER_HEADER_BYTES;
-            uint32_t pcr = wubu_kvfs_pager_crc32c(payload, (size_t)h.data_bytes);
-            ok = (pcr == h.crc32c &&
-                  pager_get_u32(payload + h.data_bytes) == h.crc32c);
+            uint64_t need = (uint64_t)PAGER_HEADER_BYTES +
+                            (uint64_t)h.data_bytes + 4u;
+            if ((uint64_t)view.size < need) {
+                ok = false;
+            } else {
+                uint32_t pcr = wubu_kvfs_pager_crc32c(payload,
+                                                      (size_t)h.data_bytes);
+                ok = (pcr == h.crc32c &&
+                      pager_get_u32(payload + h.data_bytes) == h.crc32c);
+            }
         }
         pager_view_close(&view);
         if (!ok) {
