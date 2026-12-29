@@ -2428,14 +2428,43 @@ def render_report(docket: dict) -> str:
     return "\n".join(lines)
 
 
+def split_report_addenda(report_text: str) -> str:
+    """Return the hand-written addendum suffix of an existing report.
+
+    The generated report ends with the ``## Reproduce`` fenced block.  Anything
+    after that fence's closing line is independent addendum prose that must
+    survive regeneration instead of being silently dropped.
+    """
+    marker = report_text.find("\n## Reproduce\n")
+    if marker < 0:
+        return ""
+    fence = report_text.find("\n```\n", marker)
+    if fence < 0:
+        return ""
+    tail = report_text[fence + len("\n```\n"):]
+    heading = re.search(r"^## ", tail, re.M)
+    if heading is None:
+        return ""
+    return tail[heading.start():]
+
+
 def write_outputs(repo_root, docket: dict, docket_path: str, report_path: str) -> None:
     repo = Path(repo_root)
     docket_target = repo / docket_path
     report_target = repo / report_path
     docket_target.parent.mkdir(parents=True, exist_ok=True)
     report_target.parent.mkdir(parents=True, exist_ok=True)
+    report = render_report(docket)
+    if report_target.is_file():
+        try:
+            existing = report_target.read_text(encoding="utf-8")
+        except OSError:
+            existing = ""
+        addenda = split_report_addenda(existing)
+        if addenda:
+            report = report.rstrip("\n") + "\n\n" + addenda.lstrip("\n")
     docket_target.write_text(json.dumps(docket, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    report_target.write_text(render_report(docket), encoding="utf-8")
+    report_target.write_text(report, encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------

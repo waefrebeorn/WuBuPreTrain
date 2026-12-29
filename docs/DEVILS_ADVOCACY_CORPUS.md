@@ -348,6 +348,14 @@
 
 - Every URL above was returned by a Keenable search or fetched with `fxread` on
   2026-12-26; no URL was invented.
+- Gate S writes its regenerated docket/report into the ignored `obj/gate_run.*`
+  scratch dir, so a regression run leaves tracked files byte-identical; a manual
+  `--audit-repo` run still preserves hand-written addenda after the generated
+  `## Reproduce` block instead of dropping them (regression:
+  `tests/test_devils_advocacy_gate_hygiene.py`). The tail-owned-by-human splice
+  follows the generated-file pattern described in
+  https://hex.pm/packages/caravela/0.13.3/files/docs/regeneration.md (returned
+  by a Keenable search on 2026-12-28).
 - Where a claim is a summary by a third party (@dair_ai, @thesupermannx, AGI Hunt),
   the primary paper is listed alongside so the board can always trace to a primary
   source.

@@ -3987,6 +3987,8 @@ gate_S() {
   gate_begin S local
   local dir="${GATE_TMP}/s"
   mkdir -p "$dir"
+  local docket="${dir}/devils_advocacy_docket.json"
+  local report="${dir}/DEVILS_ADVOCACY_REPORT.md"
   local -a board_live_args=(--bin "$FAST_BIN")
   if [ -s "$LIVE_BOARD_CKPT" ]; then
     board_live_args+=(--checkpoint "$LIVE_BOARD_CKPT")
@@ -3994,6 +3996,7 @@ gate_S() {
   if python3 scripts/wubu_sniff_tests.py --self-test >"$dir/sniff.json" 2>&1 && \
      python3 scripts/wubu_devils_advocate.py --self-test --audit-repo \
        ${board_live_args[@]+"${board_live_args[@]}"} \
+       --docket "$docket" --report "$report" \
        --train-steps "$CFG_SNIFF_TRAIN_STEPS" \
        --min-sycophancy-collapse-ratio "$CFG_MIN_SYCOPHANCY_COLLAPSE_RATIO" \
        --max-sycophancy-drop-pp "$CFG_MAX_SYCOPHANCY_DROP_PP" \
@@ -4001,7 +4004,8 @@ gate_S() {
        --max-reversal-gap-pp "$CFG_MAX_REVERSAL_GAP_PP" \
        >"$dir/board.json" 2>&1 && \
      python3 - "$dir/sniff.json" "$dir/board.json" \
-       "$CFG_MIN_SNIFF_CHECKS" "$CFG_MIN_BOARD_CHECKS" "$CFG_MIN_DOCKET_CHARGES" <<'PYEOF'
+       "$CFG_MIN_SNIFF_CHECKS" "$CFG_MIN_BOARD_CHECKS" "$CFG_MIN_DOCKET_CHARGES" \
+       "$docket" <<'PYEOF'
 import json, sys
 
 sniff = json.load(open(sys.argv[1]))
@@ -4013,7 +4017,7 @@ assert sniff.get("passed") is True, "sniff self-test failed"
 assert sniff.get("n_checks", 0) >= min_sniff, "sniff self-test coverage too small"
 assert board.get("passed") is True, "devils advocate self-test failed"
 assert board.get("n_checks", 0) >= min_board, "devils advocate self-test coverage too small"
-docket = json.load(open("research/devils_advocacy_docket.json"))
+docket = json.load(open(sys.argv[6]))
 assert docket.get("n_charges", 0) >= min_docket, "docket too small"
 assert sum(docket["verdict_counts"].values()) == docket["n_charges"]
 required = ("id", "category", "critic_charge", "evidence_path",
