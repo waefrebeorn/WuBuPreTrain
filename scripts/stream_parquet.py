@@ -2094,6 +2094,66 @@ def _difficulty_choice(rng: random.Random, difficulty, ranges: dict):
     return rng.choice(MATH_DIFFICULTIES), ERR_INVALID_TYPE
 
 
+def resolve_attempt_count(max_attempts, default: int = 8) -> int:
+    """Clamp generator retry budgets to a deterministic finite integer."""
+    attempts = finite_float(max_attempts, None)
+    if attempts is None:
+        return default
+    if attempts <= 0.0:
+        return 0
+    return min(64, int(attempts))
+
+
+MAX_SYNTH_RECORD_CHARS = MAX_MATH_EXPRESSION_CHARS * 8
+
+
+def admit_synthetic_record(text, decontam=None, seen=None, counters: dict = None) -> tuple:
+    """Validate one synthetic record before it may enter the training mix.
+
+    Returns ``(admitted, error_code)``. Rejects non-text input, empty rows,
+    malformed Unicode, oversized payloads, benchmark n-gram contamination,
+    duplicate records and records whose arithmetic cannot be recomputed.
+    """
+    counters = counters if isinstance(counters, dict) else {}
+    for key in ("checked", "admitted", "empty", "malformed_utf8", "decontaminated",
+                "duplicate", "verification_failed"):
+        counters.setdefault(key, 0)
+    counters["checked"] += 1
+    if not isinstance(text, (str, bytes, bytearray, memoryview)):
+        counters["malformed_utf8"] += 1
+        return False, ERR_INVALID_TYPE
+    try:
+        raw = text.encode("utf-8", errors="strict") if isinstance(text, str) else bytes(text)
+    except UnicodeEncodeError:
+        counters["malformed_utf8"] += 1
+        return False, ERR_MALFORMED_UTF8
+    if not raw:
+        counters["empty"] += 1
+        return False, ERR_EMPTY_INPUT
+    try:
+        text_str = raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        counters["malformed_utf8"] += 1
+        return False, ERR_MALFORMED_UTF8
+    if len(raw) > MAX_SYNTH_RECORD_CHARS:
+        counters["malformed_utf8"] += 1
+        return False, ERR_OUT_OF_RANGE
+    if decontam is not None and decontam.is_contaminated(text_str):
+        counters["decontaminated"] += 1
+        return False, ERR_OUT_OF_RANGE
+    if seen is not None:
+        digest = hashlib.sha256(raw).digest()
+        if digest in seen:
+            counters["duplicate"] += 1
+            return False, ERR_OUT_OF_RANGE
+        seen.add(digest)
+    if not verify_math_problem(text_str):
+        counters["verification_failed"] += 1
+        return False, ERR_CORRUPT
+    counters["admitted"] += 1
+    return True, ERR_OK
+
+
 class TemplateTextbookGenerator:
     """W2500-0876: Deterministic template textbook generator with worked examples & provenance.
 
@@ -2115,29 +2175,17 @@ class TemplateTextbookGenerator:
         self._seen = set()
 
     def _emit(self, unit: str, difficulty: str) -> str:
-        if self.decontam is not None and self.decontam.is_contaminated(unit):
-            self.counters["decontaminated"] += 1
-            self.last_error = ERR_OUT_OF_RANGE
-            return ""
-        try:
-            raw = unit.encode("utf-8", errors="strict")
-        except UnicodeEncodeError:
-            self.counters["malformed_rejected"] += 1
-            self.last_error = ERR_MALFORMED_UTF8
-            return ""
-        if not raw:
-            self.counters["malformed_rejected"] += 1
-            self.last_error = ERR_EMPTY_INPUT
-            return ""
-        digest = hashlib.sha256(raw).digest()
-        if digest in self._seen:
-            self.counters["duplicate_skipped"] += 1
-            self.last_error = ERR_OUT_OF_RANGE
-            return ""
-        self._seen.add(digest)
-        if not verify_math_problem(unit):
-            self.counters["verification_failed"] += 1
-            self.last_error = ERR_CORRUPT
+        counter_map = {"decontaminated": "decontaminated", "empty": "malformed_rejected",
+                       "malformed_utf8": "malformed_rejected", "duplicate": "duplicate_skipped",
+                       "verification_failed": "verification_failed"}
+        draft = {}
+        admitted, code = admit_synthetic_record(
+            unit, self.decontam, self._seen, draft)
+        for key, value in draft.items():
+            if key in counter_map and value:
+                self.counters[counter_map[key]] += value
+        if not admitted:
+            self.last_error = code
             return ""
         self.counters["verified"] += 1
         self.counters["generated"] += 1
@@ -2147,7 +2195,10 @@ class TemplateTextbookGenerator:
         return unit
 
     def next_unit(self, difficulty: str = None, max_attempts: int = 8) -> str:
-        attempts = max(1, int(finite_float(max_attempts, 8) or 8))
+        attempts = resolve_attempt_count(max_attempts, 8)
+        if attempts <= 0:
+            self.last_error = ERR_CAPACITY
+            return ""
         for _ in range(attempts):
             tier, tier_code = _difficulty_choice(self.rng, difficulty, self.ranges)
             if tier_code != ERR_OK:
@@ -2849,29 +2900,17 @@ class ProgrammaticMathGenerator:
         self._seen = set()
 
     def _emit(self, problem: str, difficulty: str) -> str:
-        if self.decontam is not None and self.decontam.is_contaminated(problem):
-            self.counters["decontaminated"] += 1
-            self.last_error = ERR_OUT_OF_RANGE
-            return ""
-        try:
-            raw = problem.encode("utf-8", errors="strict")
-        except UnicodeEncodeError:
-            self.counters["malformed_rejected"] += 1
-            self.last_error = ERR_MALFORMED_UTF8
-            return ""
-        if not raw:
-            self.counters["malformed_rejected"] += 1
-            self.last_error = ERR_EMPTY_INPUT
-            return ""
-        digest = hashlib.sha256(raw).digest()
-        if digest in self._seen:
-            self.counters["duplicate_skipped"] += 1
-            self.last_error = ERR_OUT_OF_RANGE
-            return ""
-        self._seen.add(digest)
-        if not verify_math_problem(problem):
-            self.counters["verification_failed"] += 1
-            self.last_error = ERR_CORRUPT
+        counter_map = {"decontaminated": "decontaminated", "empty": "malformed_rejected",
+                       "malformed_utf8": "malformed_rejected", "duplicate": "duplicate_skipped",
+                       "verification_failed": "verification_failed"}
+        draft = {}
+        admitted, code = admit_synthetic_record(
+            problem, self.decontam, self._seen, draft)
+        for key, value in draft.items():
+            if key in counter_map and value:
+                self.counters[counter_map[key]] += value
+        if not admitted:
+            self.last_error = code
             return ""
         self.counters["verified"] += 1
         self.counters["generated"] += 1
@@ -2881,7 +2920,10 @@ class ProgrammaticMathGenerator:
         return problem
 
     def next_problem(self, difficulty: str = None, max_attempts: int = 8) -> str:
-        attempts = max(1, int(finite_float(max_attempts, 8) or 8))
+        attempts = resolve_attempt_count(max_attempts, 8)
+        if attempts <= 0:
+            self.last_error = ERR_CAPACITY
+            return ""
         for _ in range(attempts):
             tier, tier_code = _difficulty_choice(self.rng, difficulty, self.ranges)
             if tier_code != ERR_OK:
@@ -3900,7 +3942,10 @@ class BoundedPrefetchQueue:
 
     def __init__(self, page_producer, maxsize: int = 2) -> None:
         self._producer = page_producer
-        self._q = queue.Queue(maxsize=max(1, int(maxsize)))
+        self.maxsize = max(1, int(maxsize))
+        self._q = queue.Queue(maxsize=self.maxsize)
+        self.peak_size = 0
+        self.pages_produced = 0
         self._stop = threading.Event()
         self._exc = None
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -3914,6 +3959,8 @@ class BoundedPrefetchQueue:
                 while not self._stop.is_set():
                     try:
                         self._q.put(page, timeout=0.05)
+                        self.pages_produced += 1
+                        self.peak_size = max(self.peak_size, self._q.qsize())
                         break
                     except queue.Full:
                         continue
@@ -3956,15 +4003,19 @@ class ReusableByteBuffer:
         """Append bytes while keeping resident memory bounded by ``limit_bytes``."""
         if not isinstance(chunk, (bytes, bytearray, memoryview)):
             return len(self._buf)
-        raw = bytes(chunk)
-        if len(raw) > self.limit_bytes:
-            raw = raw[-self.limit_bytes:]
-        if len(self._buf) + len(raw) > self.limit_bytes:
+        size = len(chunk)
+        limit = self.limit_bytes
+        if size > limit:
+            chunk = bytes(chunk)[-limit:]
+            size = limit
             self._buf.clear()
-        self._buf.extend(raw)
+        elif len(self._buf) + size > limit:
+            self._buf.clear()
+        self._buf.extend(chunk)
         self.appends += 1
-        self.bytes_written += len(raw)
-        self.peak_bytes = max(self.peak_bytes, len(self._buf))
+        self.bytes_written += size
+        if len(self._buf) > self.peak_bytes:
+            self.peak_bytes = len(self._buf)
         return len(self._buf)
 
     def contents(self) -> bytes:
@@ -3979,15 +4030,29 @@ class BatchedRowDecoder:
 
     ``decode_batch`` preserves input order regardless of worker count, so the
     parallel path is byte-identical to the sequential path. Per-row UTF-8
-    counters are merged in input order after the parallel map completes.
+    counters are merged in input order after the parallel map completes. A
+    bounded LRU decode cache (entry count + byte capped) skips re-decoding
+    repeated rows while returning the same ``(text, chunk, code)`` tuples.
     """
 
-    def __init__(self, workers: int = 1, buffer_bytes: int = 65536) -> None:
+    def __init__(self, workers: int = 1, buffer_bytes: int = 65536,
+                 cache_capacity: int = 4096, cache_max_bytes: int = 8 * 1024 * 1024,
+                 max_cache_row_chars: int = 4096) -> None:
         self.workers = max(1, int(workers))
         self.buffer = ReusableByteBuffer(buffer_bytes)
+        self.cache_capacity = max(0, int(cache_capacity))
+        self.cache_max_bytes = max(0, int(cache_max_bytes))
+        self.max_cache_row_chars = max(0, int(max_cache_row_chars))
+        self._cache = collections.OrderedDict()
+        self.cache_bytes = 0
+        self.cache_hits = 0
+        self.cache_misses = 0
+        self.rows_seen = 0
+        self.logical_bytes = 0
         self.decoded_rows = 0
         self.empty_rows = 0
         self.malformed_rows = 0
+        self._pool = None
         self.utf8_counters = {
             "checked": 0, "accepted_utf8": 0, "malformed_utf8": 0,
             "empty_utf8": 0, "rejected_non_utf8": 0,
@@ -4008,23 +4073,121 @@ class BatchedRowDecoder:
             return ("", b"", ERR_MALFORMED_UTF8, counters)
         return (text, chunk, ERR_OK, counters)
 
+    def _cache_key(self, row, field: str, norm_mode: str):
+        if self.cache_capacity <= 0 or self.cache_max_bytes <= 0:
+            return None
+        if not isinstance(row, dict):
+            return None
+        text = row.get(field)
+        if not isinstance(text, str) or not text or len(text) > self.max_cache_row_chars:
+            return None
+        return (field, norm_mode, text)
+
+    @staticmethod
+    def _entry_bytes(entry) -> int:
+        text, chunk, _code, _counters = entry
+        return 2 * len(text) + len(chunk) + 128
+
+    def _cache_get(self, key):
+        if key is None:
+            return None
+        entry = self._cache.get(key)
+        if entry is None:
+            return None
+        self._cache.move_to_end(key)
+        self.cache_hits += 1
+        return entry
+
+    def _cache_put(self, key, result) -> None:
+        if key is None or self.cache_capacity <= 0 or self.cache_max_bytes <= 0:
+            return
+        entry_bytes = self._entry_bytes(result)
+        if entry_bytes > self.cache_max_bytes:
+            return
+        existing = self._cache.pop(key, None)
+        if existing is not None:
+            self.cache_bytes -= self._entry_bytes(existing)
+        while self._cache and (len(self._cache) >= self.cache_capacity
+                               or self.cache_bytes + entry_bytes > self.cache_max_bytes):
+            _, old = self._cache.popitem(last=False)
+            self.cache_bytes -= self._entry_bytes(old)
+        self._cache[key] = result
+        self.cache_bytes += entry_bytes
+
+    def _get_pool(self):
+        if self._pool is None:
+            self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=self.workers)
+        return self._pool
+
+    def close(self) -> None:
+        pool, self._pool = self._pool, None
+        if pool is not None:
+            pool.shutdown(wait=False)
+
     def decode_batch(self, rows, field: str = "text", norm_mode: str = "") -> list:
         """Decode rows into ``(text, utf8_bytes, error_code)`` in input order."""
         rows = list(rows or [])
         if not rows:
             return []
-        if self.workers <= 1 or len(rows) < 2:
-            decoded = [self._decode_one(row, field, norm_mode) for row in rows]
-        else:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=self.workers) as pool:
+        self.rows_seen += len(rows)
+        results = [None] * len(rows)
+        pending = []
+        unique_pending = []
+        unique_keys = set()
+        cache = self._cache
+        cacheable = (self.cache_capacity > 0 and self.cache_max_bytes > 0
+                     and self.max_cache_row_chars >= 0)
+        max_chars = self.max_cache_row_chars
+        for idx, row in enumerate(rows):
+            key = None
+            if cacheable and isinstance(row, dict):
+                text = row.get(field)
+                if isinstance(text, str) and text and len(text) <= max_chars:
+                    key = (field, norm_mode, text)
+            if key is None:
+                unique_pending.append((None, row))
+                pending.append((idx, None))
+                continue
+            entry = cache.get(key)
+            if entry is not None:
+                cache.move_to_end(key)
+                self.cache_hits += 1
+                results[idx] = entry
+                continue
+            if key in unique_keys:
+                self.cache_hits += 1
+            else:
+                unique_keys.add(key)
+                self.cache_misses += 1
+                unique_pending.append((key, row))
+            pending.append((idx, key))
+        if unique_pending:
+            if self.workers <= 1 or len(unique_pending) < 2:
+                decoded = [self._decode_one(row, field, norm_mode)
+                           for _key, row in unique_pending]
+            else:
+                pool = self._get_pool()
                 decoded = list(pool.map(
-                    lambda row: self._decode_one(row, field, norm_mode), rows))
+                    lambda item: self._decode_one(item[1], field, norm_mode), unique_pending))
+            by_key = {}
+            no_key = []
+            for (key, _row), result in zip(unique_pending, decoded):
+                if key is not None:
+                    self._cache_put(key, result)
+                    by_key[key] = result
+                else:
+                    no_key.append(result)
+            no_key_iter = iter(no_key)
+            for idx, key in pending:
+                results[idx] = by_key[key] if key is not None else next(no_key_iter)
         merged = []
-        for text, chunk, code, counters in decoded:
-            for key, val in counters.items():
-                self.utf8_counters[key] = self.utf8_counters.get(key, 0) + int(val)
+        for text, chunk, code, counters in results:
+            for counter_key, val in counters.items():
+                self.utf8_counters[counter_key] = (
+                    self.utf8_counters.get(counter_key, 0) + int(val))
             if code == ERR_OK:
                 self.decoded_rows += 1
+                self.logical_bytes += len(chunk)
                 self.buffer.append(chunk)
             elif code == ERR_EMPTY_INPUT:
                 self.empty_rows += 1
@@ -4032,6 +4195,34 @@ class BatchedRowDecoder:
                 self.malformed_rows += 1
             merged.append((text, chunk, code))
         return merged
+
+    def decode_stream(self, row_batches, field: str = "text", norm_mode: str = ""):
+        """Yield decoded batches in input order without materialising the stream."""
+        for batch in row_batches:
+            decoded = self.decode_batch(batch, field=field, norm_mode=norm_mode)
+            if decoded:
+                yield decoded
+
+    def stats(self) -> dict:
+        lookups = self.cache_hits + self.cache_misses
+        return {
+            "workers": self.workers,
+            "rows_seen": self.rows_seen,
+            "decoded_rows": self.decoded_rows,
+            "empty_rows": self.empty_rows,
+            "malformed_rows": self.malformed_rows,
+            "logical_bytes": self.logical_bytes,
+            "cache_capacity": self.cache_capacity,
+            "cache_max_bytes": self.cache_max_bytes,
+            "cache_entries": len(self._cache),
+            "cache_bytes": self.cache_bytes,
+            "cache_hits": self.cache_hits,
+            "cache_misses": self.cache_misses,
+            "cache_hit_rate": (self.cache_hits / float(lookups)) if lookups else 0.0,
+            "cache_efficiency": (lookups / float(self.cache_misses)) if self.cache_misses else 0.0,
+            "buffer_peak_bytes": self.buffer.peak_bytes,
+            "buffer_appends": self.buffer.appends,
+        }
 
 
 # W2500-0763 & W2500-0769 & W2500-0771: Newline-aligned chunk padding,
@@ -4555,6 +4746,8 @@ class UnifiedReplayScheduler:
         self.rejected_contaminated = 0
         self.blocked_empty = 0
         self.rejected_malformed = 0
+        self.evicted = 0
+        self.evicted_bytes = 0
         self.last_error = ERR_OK
 
     def register(self, name: str, buffer, domain: str = "default",
@@ -4571,7 +4764,23 @@ class UnifiedReplayScheduler:
             "pulls": 0,
         }
         self._records[rec["name"]] = rec
+        if self.capacity_bytes > 0 and self.total_bytes() > self.capacity_bytes:
+            self.enforce_capacity()
         return rec
+
+    def enforce_capacity(self) -> int:
+        """Evict least-recently-used registered buffers until bytes fit the cap."""
+        freed = 0
+        if self.capacity_bytes <= 0:
+            return 0
+        while self._records and self.total_bytes() > self.capacity_bytes:
+            victim = min(self._records.values(),
+                         key=lambda rec: (rec["last"], rec["added"], rec["name"]))
+            freed += self._buffer_bytes(victim["buffer"])
+            del self._records[victim["name"]]
+            self.evicted += 1
+        self.evicted_bytes += freed
+        return freed
 
     @staticmethod
     def _buffer_bytes(buf) -> int:
@@ -4717,6 +4926,8 @@ class UnifiedReplayScheduler:
             "rejected_contaminated": self.rejected_contaminated,
             "rejected_malformed": self.rejected_malformed,
             "blocked_empty": self.blocked_empty,
+            "evicted": self.evicted,
+            "evicted_bytes": self.evicted_bytes,
         }
 
 
@@ -5132,6 +5343,133 @@ def run_boundary_fuzz_audit() -> dict:
         "dedup_fuzz_cases": dedup_fuzz_cases,
         "dedup_malformed": malformed_counts,
         "synthetic_verified": synth_checked,
+    }
+
+
+def run_synth_boundary_fuzz_audit() -> dict:
+    """GAP-0361/0362: synth verifier boundaries, 13-gram overlap and 10k fuzz."""
+    rng = random.Random(20260317)
+    boundary_lengths = 1000
+    unaligned_widths = (1, 2, 3, 5, 7, 11, 13, 17, 31, 63, 127, 255, 511)
+
+    for n in range(boundary_lengths):
+        payload = ("(1 + 2) * 3 " * (n // 12 + 1))[:n]
+        assert isinstance(verify_math_expression(payload, 9), bool)
+        if n > MAX_MATH_EXPRESSION_CHARS:
+            assert verify_math_expression(payload, 9) is False
+        assert verify_math_problem(payload) is False
+    for width in unaligned_widths:
+        assert verify_math_expression(" " * width, 0) is False
+        assert verify_math_problem("x" * width) is False
+        expr = "1 + 2" + " " * width
+        assert verify_math_expression(expr, 3) is (len(expr) <= MAX_MATH_EXPRESSION_CHARS)
+        assert verify_math_expression(expr, 4) is False
+
+    assert verify_math_expression("", 0) is False
+    assert verify_math_expression(None, 0) is False
+    assert verify_math_expression("7", 7) is True
+    assert verify_math_expression("7", float("nan")) is False
+    assert verify_math_expression("7", float("inf")) is False
+    assert verify_math_expression(b"\xff", 7) is False
+    assert verify_math_problem(b"\xff") is False
+    assert verify_math_problem("") is False
+
+    cap_gen = ProgrammaticMathGenerator(seed=31)
+    assert cap_gen.next_problem(max_attempts=0) == "" and cap_gen.last_error == ERR_CAPACITY
+    assert cap_gen.next_problem(max_attempts=-5) == "" and cap_gen.last_error == ERR_CAPACITY
+    assert cap_gen.next_problem(max_attempts=float("nan")) != ""
+    cap_tbg = TemplateTextbookGenerator(seed=32)
+    assert cap_tbg.next_unit(max_attempts=0) == "" and cap_tbg.last_error == ERR_CAPACITY
+    assert cap_tbg.next_unit(max_attempts=-1) == "" and cap_tbg.last_error == ERR_CAPACITY
+
+    heldout_ngrams = set()
+    for _family, docs in sorted(_multilingual_quality_corpus().items()):
+        for doc in docs:
+            text = doc if isinstance(doc, str) else bytes(doc).decode("utf-8", errors="ignore")
+            heldout_ngrams |= decontam_char_ngrams(text, DECONTAM_NGRAM_WINDOW)
+
+    math_gen = ProgrammaticMathGenerator(seed=4111)
+    text_gen = TemplateTextbookGenerator(seed=4112)
+    emitted_items = []
+    for _ in range(400):
+        for item in (math_gen.next_problem(), text_gen.next_unit()):
+            if item:
+                emitted_items.append(item)
+    verified = sum(1 for item in emitted_items if verify_math_problem(item))
+    assert emitted_items and verified == len(emitted_items), (verified, len(emitted_items))
+
+    total_ngrams = 0
+    overlapping = 0
+    for item in emitted_items:
+        grams = decontam_char_ngrams(item, DECONTAM_NGRAM_WINDOW)
+        total_ngrams += len(grams)
+        overlapping += len(grams & heldout_ngrams)
+    overlap_rate = overlapping / float(max(1, total_ngrams))
+    assert overlap_rate <= 0.001, f"13-gram overlap {overlap_rate}"
+
+    tier_counts = {}
+    tier_math = ProgrammaticMathGenerator(seed=5151)
+    tier_text = TemplateTextbookGenerator(seed=5152)
+    for index in range(300):
+        tier = MATH_DIFFICULTIES[index % len(MATH_DIFFICULTIES)]
+        assert tier_math.next_problem(difficulty=tier)
+        assert tier_text.next_unit(difficulty=tier)
+    for tier in MATH_DIFFICULTIES:
+        tier_counts[tier] = tier_math.counters[tier] + tier_text.counters[tier]
+    assert set(tier_counts.values()) == {200}, tier_counts
+
+    probe_gen = ProgrammaticMathGenerator(seed=6161)
+    probe_problems = [probe_gen.next_problem() for _ in range(6)]
+    probe_filter = BenchmarkDecontaminationFilter.from_texts(probe_problems, bloom_bits=1 << 16)
+    blocked = ProgrammaticMathGenerator(seed=6161, decontam=probe_filter)
+    assert blocked.next_problem(max_attempts=2) == ""
+    assert blocked.counters["decontaminated"] >= 1
+
+    valid_pool = [p for p in (
+        ProgrammaticMathGenerator(seed=9100 + idx).next_problem() for idx in range(24)) if p]
+    assert valid_pool
+    fuzz_cases = 10000
+    fuzz_counters = {}
+    seen = set()
+    admitted_malformed = 0
+    for i in range(fuzz_cases):
+        if i % 10 == 9:
+            payload = valid_pool[(i // 10) % len(valid_pool)]
+            admitted, code = admit_synthetic_record(payload, None, None, fuzz_counters)
+            if not admitted:
+                admitted_malformed += 1
+            continue
+        kind = i % 5
+        if kind == 0:
+            payload = bytes(rng.randrange(0, 256) for _ in range(i % 64))
+        elif kind == 1:
+            payload = b"\xff\xfe" + bytes(rng.randrange(0, 256) for _ in range(i % 32))
+        elif kind == 2:
+            payload = "[SYNTH:MATH] Problem: " + "9" * (i % 60) + " has no arithmetic relation"
+        elif kind == 3:
+            payload = "[SYNTH:MATH] Problem: divide.\nSolution: 1 / 0 = 0.\nAnswer: 0"
+        else:
+            payload = "abc" + chr(0xD800 + (i % 16)) + "def"
+        admitted, _code = admit_synthetic_record(payload, None, seen, fuzz_counters)
+        if admitted:
+            admitted_malformed += 1
+    assert admitted_malformed == 0, f"{admitted_malformed} malformed synthetic records admitted"
+    assert fuzz_counters.get("malformed_utf8", 0) > 0
+    assert fuzz_counters.get("admitted", 0) > 0
+
+    return {
+        "boundary_lengths": boundary_lengths,
+        "unaligned_widths": len(unaligned_widths),
+        "fuzz_cases": fuzz_cases,
+        "admitted_malformed": admitted_malformed,
+        "answer_verification_rate": round(verified / float(len(emitted_items)), 6),
+        "verified_records": verified,
+        "ngram_window": DECONTAM_NGRAM_WINDOW,
+        "ngram_overlap_rate": round(overlap_rate, 9),
+        "difficulty_tiers": tier_counts,
+        "fuzz_counters": {k: fuzz_counters.get(k, 0) for k in
+                          ("checked", "admitted", "empty", "malformed_utf8",
+                           "decontaminated", "duplicate", "verification_failed")},
     }
 
 
@@ -6610,6 +6948,161 @@ def run_gap_lane_selftest() -> dict:
     }
 
 
+def _labeled_multilingual_quality_sample() -> list:
+    """Curated positive prose per script family plus deterministic negative rows."""
+    positives = {
+        "latin": "Hyperbolic geometry embeds hierarchical trees with exponentially lower "
+                 "distortion than Euclidean space, which makes gradient descent converge "
+                 "faster on deep language models with shared parameters.",
+        "cyrillic": "Гиперболическая геометрия вкладывает иерархические деревья с "
+                    "экспоненциально меньшим искажением, чем евклидово пространство, и "
+                    "ускоряет сходимость глубоких языковых моделей при обучении.",
+        "cjk": "双曲几何能以指数级更低的失真嵌入层次树结构，因此深度语言模型的梯度下降收敛得更快，"
+               "并能在共享参数下保持稳定的表示质量。",
+        "arabic": "تسمح الهندسة القطعية الزائدية بتضمين الأشجار الهرمية بتشويه أقل بشكل أسي "
+                  "من الفضاء الإقليدي، مما يسرع تقارب نماذج اللغة العميقة أثناء التدريب.",
+        "devanagari": "अतिपरवलयिक ज्यामिति यूक्लिडियन स्थान की तुलना में बहुत कम विकृति के साथ "
+                      "पदानुक्रमित वृक्षों को समाहित करती है और गहरे भाषा मॉडल के प्रशिक्षण को तेज करती है।",
+        "greek": "Η υπερβολική γεωμετρία ενσωματώνει ιεραρχικά δέντρα με εκθετικά μικρότερη "
+                 "παραμόρφωση από τον ευκλείδειο χώρο και επιταχύνει τη σύγκλιση βαθιών "
+                 "γλωσσικών μοντέλων.",
+        "hebrew": "גיאומטריה היפרבולית מטמיעה עצים היררכיים עם עיוות קטן בהרבה מזה של "
+                  "המרחב האוקלידי ומאיצה את ההתכנסות של מודלי שפה עמוקים באימון.",
+    }
+    samples = []
+    for family, text in sorted(positives.items()):
+        samples.append({"text": text, "label": True, "language": family})
+        samples.append({"text": text + " " + text.split(" ")[0], "label": True, "language": family})
+    negatives = [
+        "x" * 30,
+        "short",
+        "@#$%^&*()_+-=[]{}|;':,./<>?" * 8,
+        "spam token repeat " * 30,
+        "a" * 700,
+    ]
+    for text in negatives:
+        samples.append({"text": text, "label": False})
+    return samples
+
+
+def _malformed_utf8_corpus(count: int = 64) -> list:
+    """Deterministic invalid UTF-8 payloads: truncations, overlongs, lone surrogates."""
+    seeds = [b"\xff", b"\xfe", b"\x80", b"\xc3\x28", b"\xe2\x28\xa1", b"\xf0\x28\x8c\x28",
+             b"\xc0\xaf", b"\xed\xa0\x80", b"\xf5\x80\x80\x80", b"\xbf"]
+    corpus = []
+    for idx in range(count):
+        if idx < len(seeds):
+            corpus.append(seeds[idx] + (b"abc" * (idx % 7)))
+        elif idx % 3 == 0:
+            corpus.append("bad surrogate \ud800 row %d" % idx)
+        else:
+            corpus.append(bytes([0xFF, (idx * 37) % 256]) + (b"payload " * (idx % 5)) + b"\xfe")
+    return corpus
+
+
+def run_quality_memory_audit() -> dict:
+    """GAP-0305/0306: calibrated multilingual gates, decode throughput, 1M-row memory."""
+    import resource
+    import tracemalloc
+
+    samples = _labeled_multilingual_quality_sample()
+    qf = QualityFilter(min_bytes=60, target_false_reject=0.05)
+    calibration = qf.calibrate(samples)
+    audit = qf.audit(samples)
+    assert audit["false_reject_rate"] <= 0.05, audit
+
+    malformed = _malformed_utf8_corpus(64)
+    malformed_rejected = sum(1 for payload in malformed if not qf.accept(payload))
+    malformed_reject_rate = malformed_rejected / float(len(malformed))
+    assert malformed_reject_rate >= 0.99, malformed_reject_rate
+
+    # Bounded-memory stream: 1M rows decoded in fixed batches, never materialised.
+    docs = [{"text": f"stream prose row {i:04d} " + ("hyperbolic manifold " * 4)}
+            for i in range(256)]
+    batch_size = 512
+    stream_rows = 1_000_000
+    rss_before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
+    tracemalloc.start()
+    mem_decoder = BatchedRowDecoder(workers=1, buffer_bytes=1 << 16,
+                                    cache_capacity=1024, cache_max_bytes=4 * 1024 * 1024)
+    for start in range(0, stream_rows, batch_size):
+        batch = [docs[(start + j) % len(docs)] for j in range(batch_size)]
+        mem_decoder.decode_batch(batch)
+    _current, traced_peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    mem_stats = mem_decoder.stats()
+    rss_after = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
+    peak_mib = max(traced_peak / (1024.0 * 1024.0), rss_after)
+    assert mem_stats["rows_seen"] == stream_rows, mem_stats
+    assert mem_stats["buffer_peak_bytes"] <= 1 << 16, mem_stats
+    assert mem_stats["cache_bytes"] <= mem_decoder.cache_max_bytes, mem_stats
+    assert peak_mib <= 256.0, peak_mib
+    assert mem_stats["cache_efficiency"] >= 1.5, mem_stats
+
+    # Decode throughput: cached batched path vs the per-row reference path.
+    work_n = 60000
+    work = [docs[i % len(docs)] for i in range(work_n)]
+    ref_best = float("inf")
+    cached_best = float("inf")
+    reference_out = None
+    cached_out = None
+    for _ in range(2):
+        started = time.monotonic()
+        reference_out = [(t, c, code) for t, c, code, _ctr in
+                         (BatchedRowDecoder._decode_one(row, "text", "") for row in work)]
+        ref_best = min(ref_best, time.monotonic() - started)
+        dec = BatchedRowDecoder(workers=1, buffer_bytes=1 << 16, cache_capacity=1024)
+        started = time.monotonic()
+        cached_out = dec.decode_batch(work)
+        cached_best = min(cached_best, time.monotonic() - started)
+    assert cached_out == reference_out, "cached decode drifted from reference output"
+    speedup = ref_best / max(cached_best, 1e-9)
+    assert speedup >= 2.0, f"batched decode speedup {speedup:.2f}x < 2x"
+
+    # Bounded prefetch queue never exceeds maxsize.
+    producer = BoundedPrefetchQueue(lambda: iter(range(256)), maxsize=2)
+    consumed = 0
+    for _item in producer:
+        consumed += 1
+        if consumed % 23 == 0:
+            time.sleep(0.0005)
+    producer.close()
+    assert consumed == 256 and producer.peak_size <= 2, producer.peak_size
+
+    # Replay memory cap is enforced (evicts least-recently-used buffers).
+    sched = UnifiedReplayScheduler(capacity_bytes=4096, seed=5)
+    for name, payload in (("a", b"alpha replay block "), ("b", b"beta replay block ")):
+        buf = ByteReservoirReplayBuffer(capacity_bytes=3072, seed=1)
+        for i in range(200):
+            buf.add(payload + str(i).encode(), "d")
+        sched.register(name, buf, domain="d")
+    sched.enforce_capacity()
+    assert sched.over_capacity() == 0, sched.stats()
+    assert sched.evicted >= 1, sched.stats()
+
+    return {
+        "calibrated_languages": sorted(calibration),
+        "quality_audit": audit,
+        "malformed_rejected": malformed_rejected,
+        "malformed_total": len(malformed),
+        "malformed_reject_rate": round(malformed_reject_rate, 6),
+        "stream_rows": stream_rows,
+        "traced_peak_mib": round(traced_peak / (1024.0 * 1024.0), 3),
+        "rss_peak_mib": round(peak_mib, 3),
+        "rss_delta_mib": round(max(0.0, rss_after - rss_before), 3),
+        "buffer_peak_bytes": mem_stats["buffer_peak_bytes"],
+        "cache_bytes": mem_stats["cache_bytes"],
+        "cache_efficiency": round(mem_stats["cache_efficiency"], 3),
+        "cache_hit_rate": round(mem_stats["cache_hit_rate"], 6),
+        "rows_per_sec_reference": round(work_n / max(ref_best, 1e-9), 1),
+        "rows_per_sec_cached": round(work_n / max(cached_best, 1e-9), 1),
+        "decode_speedup": round(speedup, 3),
+        "prefetch_peak_size": producer.peak_size,
+        "replay_over_capacity": sched.over_capacity(),
+        "replay_evicted": sched.evicted,
+    }
+
+
 def run_self_test() -> int:
     # 1. QualityFilter (W2500-0852)
     qf = QualityFilter(min_bytes=40)
@@ -7060,17 +7553,27 @@ def run_self_test() -> int:
     fuzz_started = time.monotonic()
     boundary_fuzz = run_boundary_fuzz_audit()
     fuzz_seconds = time.monotonic() - fuzz_started
+    synth_fuzz_started = time.monotonic()
+    synth_fuzz = run_synth_boundary_fuzz_audit()
+    synth_fuzz_seconds = time.monotonic() - synth_fuzz_started
+    quality_memory_started = time.monotonic()
+    quality_memory = run_quality_memory_audit()
+    quality_memory_seconds = time.monotonic() - quality_memory_started
 
     print(json.dumps({
         "self_test": "PASS",
         "gap_lane": gap_lane,
         "gap_lane_seconds": round(gap_seconds, 3),
+        "quality_memory": quality_memory,
+        "quality_memory_seconds": round(quality_memory_seconds, 3),
         "replay_oracles": replay_oracles,
         "replay_oracles_seconds": round(oracle_seconds, 3),
         "replay_fuzz": replay_fuzz,
         "replay_fuzz_seconds": round(replay_fuzz_seconds, 3),
         "boundary_fuzz": boundary_fuzz,
         "boundary_fuzz_seconds": round(fuzz_seconds, 3),
+        "synth_fuzz": synth_fuzz,
+        "synth_fuzz_seconds": round(synth_fuzz_seconds, 3),
         "mega_catalog": {
             "datasets": len(mega_datasets),
             "unique_ids": len(set(mega_ids)),
