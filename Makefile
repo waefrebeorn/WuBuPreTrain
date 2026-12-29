@@ -771,16 +771,18 @@ eval-wubuos-create-mode: test_wubu_os_create_mode
 	  --json-out $(WUBU_GATE_DIR)/wubuos_create_mode_gate.json
 # Harness-mediated hard-link creation policy (own allowed view, regular file,
 # no cross-task alias).  Thresholds live in the gate script; CLI-overridable.
-WUBU_OS_HARDLINK_MIN_CONTRACT_CASES ?= 38
+WUBU_OS_HARDLINK_MIN_CONTRACT_CASES ?= 42
 WUBU_OS_HARDLINK_MIN_OUTSIDE_ATTEMPTS ?= 1
 WUBU_OS_HARDLINK_MIN_DIRECTORY_ATTEMPTS ?= 1
 WUBU_OS_HARDLINK_MIN_CROSS_TASK_ATTEMPTS ?= 2
+WUBU_OS_HARDLINK_MIN_TOCTOU_ATTEMPTS ?= 1000
 eval-wubuos-hardlink: test_wubu_os_hardlink
 	python3 scripts/wubu_os_hardlink_gate.py --binary ./test_wubu_os_hardlink \
 	  --min-contract-cases $(WUBU_OS_HARDLINK_MIN_CONTRACT_CASES) \
 	  --min-outside-attempts $(WUBU_OS_HARDLINK_MIN_OUTSIDE_ATTEMPTS) \
 	  --min-directory-attempts $(WUBU_OS_HARDLINK_MIN_DIRECTORY_ATTEMPTS) \
 	  --min-cross-task-attempts $(WUBU_OS_HARDLINK_MIN_CROSS_TASK_ATTEMPTS) \
+	  --min-toctou-attempts $(WUBU_OS_HARDLINK_MIN_TOCTOU_ATTEMPTS) \
 	  --json-out $(WUBU_GATE_DIR)/wubuos_hardlink_gate.json
 # Symlink creation and follow mediation for wubuos (view-scoped creation,
 # sticky-directory cross-task follow denial, deterministic decision trace).
