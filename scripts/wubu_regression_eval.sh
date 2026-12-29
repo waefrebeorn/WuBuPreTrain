@@ -4666,8 +4666,7 @@ PYDC
 gate_DD() {
   gate_wubuos_run DD wubu_os_fs_journal wubu_os_fs_journal_gate.py \
     wubu.os_fs_journal_gate_result/1 \
-    "Gate DD: wubuos crash-recovery journal path validation passed" \
-    --timeout "$CFG_GATE_WUBUOS_TIMEOUT"
+    "Gate DD: wubuos crash-recovery journal path validation passed"
 }
 
 gate_strict_test() {
