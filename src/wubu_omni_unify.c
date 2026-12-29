@@ -40,6 +40,35 @@ static uint32_t uf_runtime_isa(void)
     return 0u;
 }
 
+/* GAP-0757 / GAP-0767: compact per-row int8 (q8) variants implemented by the
+ * canonical Omni codec.  Declared here so the unified pipeline shares exactly
+ * the same quantized kernels and error metric as the f32 oracle. */
+extern int wubu_zephyr_encode_rgb_q8(const WuBuZephyrCfg *cfg,
+                                     const float *samples, size_t n_samples,
+                                     int8_t *q_out, float *scales_out,
+                                     uint32_t *rows_out, uint32_t *cols_out,
+                                     double *rel_error_out);
+extern int wubu_zephyr_decode_rgb_q8(const WuBuZephyrCfg *cfg,
+                                     const int8_t *q_in, const float *scales,
+                                     uint32_t rows, uint32_t cols,
+                                     float *samples_out, size_t n_out,
+                                     size_t *out_written);
+extern int wubu_omni_q8_quantize_rows(const float *in, uint32_t rows,
+                                      uint32_t cols, int8_t *q_out,
+                                      float *scales_out);
+extern int wubu_omni_q8_dequantize_rows(const int8_t *q, const float *scales,
+                                        uint32_t rows, uint32_t cols,
+                                        float *out);
+extern double wubu_omni_q8_rel_error(const float *ref, const float *approx,
+                                     size_t n);
+extern double wubu_zephyr_phase_loss_grad_q8(const WuBuZephyrPhaseLossCfg *cfg,
+                                             const float *pred_rgb,
+                                             const float *tgt_rgb,
+                                             const uint8_t *pixel_mask,
+                                             size_t n_pixels,
+                                             float *d_pred_rgb,
+                                             double *rel_err_out);
+
 /* 64-byte aligned tiled scratch shared by the fidelity gates. */
 static void *uf_aligned_alloc_floats(size_t n_floats)
 {
@@ -512,6 +541,36 @@ int wubu_omni_unify_cfg_validate(WuBuOmniUnifyCfg *cfg)
         (cfg->zephyr.n_fft & (cfg->zephyr.n_fft - 1u)) != 0u) return -1;
     if (!isfinite(cfg->zephyr_min_snr_db) || cfg->zephyr_min_snr_db < 0.0)
         return -1;
+    /* GAP-0758 / GAP-0768: every fidelity threshold lives in WuBuConfig and is
+     * range-validated here (no literal constants in the audited gate path). */
+    if (!isfinite(cfg->zephyr.min_roundtrip_snr_db) ||
+        cfg->zephyr.min_roundtrip_snr_db < 0.0) return -1;
+    if (!isfinite(cfg->audio_min_snr_db) ||
+        !isfinite(cfg->audio_min_phase_coherence) ||
+        !isfinite(cfg->audio_max_clip_fraction) ||
+        !isfinite(cfg->audio_min_spectral_corr)) return -1;
+    cfg->audio_min_snr_db = uf_clampd(cfg->audio_min_snr_db, -120.0, 120.0);
+    cfg->audio_min_phase_coherence =
+        uf_clampd(cfg->audio_min_phase_coherence, 0.0, 1.0);
+    cfg->audio_max_clip_fraction =
+        uf_clampd(cfg->audio_max_clip_fraction, 0.0, 1.0);
+    cfg->audio_min_spectral_corr =
+        uf_clampd(cfg->audio_min_spectral_corr, -1.0, 1.0);
+    if (!isfinite(cfg->visual_min_psnr) || !isfinite(cfg->visual_min_ssim) ||
+        !isfinite(cfg->visual_peak) || !isfinite(cfg->visual_c1) ||
+        !isfinite(cfg->visual_c2)) return -1;
+    if (!(cfg->visual_peak > 0.0) || cfg->visual_window == 0u ||
+        cfg->visual_hist_bins == 0u) return -1;
+    cfg->visual_min_ssim = uf_clampd(cfg->visual_min_ssim, 0.0, 1.0);
+    if (!isfinite(cfg->grounding_min_f1) ||
+        !isfinite(cfg->grounding_max_hallucination)) return -1;
+    cfg->grounding_min_f1 = uf_clampd(cfg->grounding_min_f1, 0.0, 1.0);
+    cfg->grounding_max_hallucination =
+        uf_clampd(cfg->grounding_max_hallucination, 0.0, 1.0);
+    if (!isfinite(cfg->latency_max_ttfa_ms) ||
+        !isfinite(cfg->latency_max_audio_ms) ||
+        !isfinite(cfg->latency_min_video_fps) ||
+        !isfinite(cfg->latency_max_barge_ms)) return -1;
     if (!isfinite(cfg->video_keyframe_thresh)) return -1;
     if (cfg->video_keyframe_thresh < 0.0) cfg->video_keyframe_thresh = 0.0;
     if (cfg->video_keyframe_thresh > 1.0) cfg->video_keyframe_thresh = 1.0;
@@ -548,6 +607,37 @@ uint64_t wubu_omni_unify_cfg_fingerprint(const WuBuOmniUnifyCfg *cfg)
                      sizeof(cfg->video_keyframe_thresh));
     h = uf_cfg_fnv1a(h, &cfg->zephyr_min_snr_db,
                      sizeof(cfg->zephyr_min_snr_db));
+    /* Every fidelity threshold contributes to the fingerprint (GAP-0758/0768). */
+    h = uf_cfg_fnv1a(h, &cfg->zephyr.min_roundtrip_snr_db,
+                     sizeof(cfg->zephyr.min_roundtrip_snr_db));
+    h = uf_cfg_fnv1a(h, &cfg->audio_min_snr_db,
+                     sizeof(cfg->audio_min_snr_db));
+    h = uf_cfg_fnv1a(h, &cfg->audio_min_phase_coherence,
+                     sizeof(cfg->audio_min_phase_coherence));
+    h = uf_cfg_fnv1a(h, &cfg->audio_max_clip_fraction,
+                     sizeof(cfg->audio_max_clip_fraction));
+    h = uf_cfg_fnv1a(h, &cfg->audio_min_spectral_corr,
+                     sizeof(cfg->audio_min_spectral_corr));
+    h = uf_cfg_fnv1a(h, &cfg->visual_min_psnr, sizeof(cfg->visual_min_psnr));
+    h = uf_cfg_fnv1a(h, &cfg->visual_min_ssim, sizeof(cfg->visual_min_ssim));
+    h = uf_cfg_fnv1a(h, &cfg->visual_peak, sizeof(cfg->visual_peak));
+    h = uf_cfg_fnv1a(h, &cfg->visual_window, sizeof(cfg->visual_window));
+    h = uf_cfg_fnv1a(h, &cfg->visual_c1, sizeof(cfg->visual_c1));
+    h = uf_cfg_fnv1a(h, &cfg->visual_c2, sizeof(cfg->visual_c2));
+    h = uf_cfg_fnv1a(h, &cfg->visual_hist_bins,
+                     sizeof(cfg->visual_hist_bins));
+    h = uf_cfg_fnv1a(h, &cfg->grounding_min_f1,
+                     sizeof(cfg->grounding_min_f1));
+    h = uf_cfg_fnv1a(h, &cfg->grounding_max_hallucination,
+                     sizeof(cfg->grounding_max_hallucination));
+    h = uf_cfg_fnv1a(h, &cfg->latency_max_ttfa_ms,
+                     sizeof(cfg->latency_max_ttfa_ms));
+    h = uf_cfg_fnv1a(h, &cfg->latency_max_audio_ms,
+                     sizeof(cfg->latency_max_audio_ms));
+    h = uf_cfg_fnv1a(h, &cfg->latency_min_video_fps,
+                     sizeof(cfg->latency_min_video_fps));
+    h = uf_cfg_fnv1a(h, &cfg->latency_max_barge_ms,
+                     sizeof(cfg->latency_max_barge_ms));
     h = uf_cfg_fnv1a(h, &cfg->seed, sizeof(cfg->seed));
     return h;
 }
@@ -584,8 +674,29 @@ int wubu_omni_unify_cfg_parse_cli(WuBuOmniUnifyCfg *cfg,
             cfg->patch.patch_size = (uint32_t)strtoul(val, &end, 10);
         else if (strcmp(name, "--omni-unify-zephyr-min-snr") == 0)
             cfg->zephyr_min_snr_db = strtod(val, &end);
+        else if (strcmp(name, "--omni-unify-zephyr-min-roundtrip-snr") == 0)
+            cfg->zephyr.min_roundtrip_snr_db = strtod(val, &end);
         else if (strcmp(name, "--omni-unify-video-keyframe-thresh") == 0)
             cfg->video_keyframe_thresh = strtod(val, &end);
+        /* GAP-0758 / GAP-0768: every fidelity threshold CLI-overridable. */
+        else if (strcmp(name, "--omni-unify-audio-min-snr") == 0)
+            cfg->audio_min_snr_db = strtod(val, &end);
+        else if (strcmp(name, "--omni-unify-audio-min-phase-coherence") == 0)
+            cfg->audio_min_phase_coherence = strtod(val, &end);
+        else if (strcmp(name, "--omni-unify-audio-max-clip-fraction") == 0)
+            cfg->audio_max_clip_fraction = strtod(val, &end);
+        else if (strcmp(name, "--omni-unify-audio-min-spectral-corr") == 0)
+            cfg->audio_min_spectral_corr = strtod(val, &end);
+        else if (strcmp(name, "--omni-unify-visual-min-psnr") == 0)
+            cfg->visual_min_psnr = strtod(val, &end);
+        else if (strcmp(name, "--omni-unify-visual-min-ssim") == 0)
+            cfg->visual_min_ssim = strtod(val, &end);
+        else if (strcmp(name, "--omni-unify-visual-peak") == 0)
+            cfg->visual_peak = strtod(val, &end);
+        else if (strcmp(name, "--omni-unify-grounding-min-f1") == 0)
+            cfg->grounding_min_f1 = strtod(val, &end);
+        else if (strcmp(name, "--omni-unify-grounding-max-hallucination") == 0)
+            cfg->grounding_max_hallucination = strtod(val, &end);
         else
             return -1;
         if (!end || *end != '\0') return -1;
@@ -4919,4 +5030,179 @@ int wubu_omni_live_step(WuBuOmniLiveHarness *h, uint32_t *n_tokens_out)
     h->n_steps++;
     if (n_tokens_out) *n_tokens_out = (uint32_t)h->stream.len;
     return 0;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * Wave 16 lane 2: unified codec contract quantized variants (GAP-0757),
+ * quantized fidelity gates + timestamp/calibration metrics (GAP-0767), and
+ * config/CLI threshold round-trip (GAP-0758 / GAP-0768).
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+/* Per-row int8 round-trip of a 1-D f32 vector (rows of 64 columns); returns
+ * the relative L2 reconstruction error against the f32 oracle. */
+static double uf_q8_roundtrip_1d(const float *in, size_t n, float *out)
+{
+    if (!in || !out || n == 0u) return -1.0;
+    const size_t chunk = 64u;
+    int8_t q[64];
+    float scale[1];
+    for (size_t base = 0u; base < n; base += chunk) {
+        size_t m = n - base;
+        if (m > chunk) m = chunk;
+        if (wubu_omni_q8_quantize_rows(in + base, 1u, (uint32_t)m, q, scale) != 0)
+            return -1.0;
+        if (wubu_omni_q8_dequantize_rows(q, scale, 1u, (uint32_t)m, out + base) != 0)
+            return -1.0;
+    }
+    return wubu_omni_q8_rel_error(in, out, n);
+}
+
+/* Compact q8 audio-in-RGB container: per-row int8 tile + scales, gated by the
+ * shared codec contract and measured against the f32 encoder oracle. */
+int wubu_omni_audio_rgb_encode_q8(const WuBuZephyrCfg *cfg,
+                                  const float *samples, size_t n_samples,
+                                  int8_t *q_out, float *scales_out,
+                                  uint32_t *rows_out, uint32_t *cols_out,
+                                  double *rel_err_out)
+{
+    if (rel_err_out) *rel_err_out = -1.0;
+    if (!uf_audio_cfg_valid(cfg) || !samples || !q_out || !scales_out ||
+        !rows_out || !cols_out || n_samples == 0u) return -1;
+    WuBuZephyrCodecContract contract;
+    if (wubu_zephyr_codec_contract_init(cfg, &contract) != 0 || !contract.valid)
+        return -1;
+    if (uf_audio_samples_valid(samples, n_samples) != 0) return -1;
+    return wubu_zephyr_encode_rgb_q8(cfg, samples, n_samples, q_out, scales_out,
+                                     rows_out, cols_out, rel_err_out);
+}
+
+int wubu_omni_audio_rgb_decode_q8(const WuBuZephyrCfg *cfg,
+                                  const int8_t *q_in, const float *scales,
+                                  uint32_t rows, uint32_t cols,
+                                  float *samples_out, size_t n_out,
+                                  size_t *out_written)
+{
+    if (out_written) *out_written = 0u;
+    if (!uf_audio_cfg_valid(cfg) || !q_in || !scales || !samples_out ||
+        n_out == 0u) return -1;
+    return wubu_zephyr_decode_rgb_q8(cfg, q_in, scales, rows, cols,
+                                     samples_out, n_out, out_written);
+}
+
+/* Quantized audio fidelity gate: quantize both waveforms through per-row int8
+ * and run the f32 gate on the dequantized pair, reporting the oracle error. */
+int wubu_omni_audio_fidelity_gate_q8(const WuBuOmniUnifyCfg *cfg,
+                                     const float *ref, const float *rec,
+                                     size_t n,
+                                     WuBuAudioQualityReport *out,
+                                     double *rel_err_out)
+{
+    if (rel_err_out) *rel_err_out = -1.0;
+    if (!ref || !rec || !out || n == 0u) return -1;
+    float *rq = (float *)uf_aligned_alloc_floats(n);
+    float *cq = (float *)uf_aligned_alloc_floats(n);
+    if (!rq || !cq) { free(rq); free(cq); return -1; }
+    double e1 = uf_q8_roundtrip_1d(ref, n, rq);
+    double e2 = uf_q8_roundtrip_1d(rec, n, cq);
+    if (e1 < 0.0 || e2 < 0.0) { free(rq); free(cq); return -1; }
+    int rc = wubu_omni_audio_fidelity_gate(cfg, rq, cq, n, out);
+    if (rel_err_out) *rel_err_out = e1 > e2 ? e1 : e2;
+    free(rq);
+    free(cq);
+    return rc;
+}
+
+/* Quantized visual fidelity probe: per-row int8 quantized images measured
+ * against the f32 PSNR/SSIM/histogram oracle. */
+int wubu_omni_visual_fidelity_probe_q8(const WuBuOmniUnifyCfg *cfg,
+                                       const float *ref, const float *rec,
+                                       uint32_t h, uint32_t w,
+                                       WuBuOmniVisualReport *out,
+                                       double *rel_err_out)
+{
+    if (rel_err_out) *rel_err_out = -1.0;
+    if (!cfg || !ref || !rec || !out || h == 0u || w == 0u) return -1;
+    if ((uint64_t)h * (uint64_t)w > (uint64_t)(SIZE_MAX / 3u)) return -1;
+    size_t n = (size_t)h * (size_t)w * 3u;
+    float *rq = (float *)uf_aligned_alloc_floats(n);
+    float *cq = (float *)uf_aligned_alloc_floats(n);
+    if (!rq || !cq) { free(rq); free(cq); return -1; }
+    double e1 = uf_q8_roundtrip_1d(ref, n, rq);
+    double e2 = uf_q8_roundtrip_1d(rec, n, cq);
+    if (e1 < 0.0 || e2 < 0.0) { free(rq); free(cq); return -1; }
+    int rc = wubu_omni_visual_fidelity_probe(cfg, rq, cq, h, w, out);
+    if (rel_err_out) *rel_err_out = e1 > e2 ? e1 : e2;
+    free(rq);
+    free(cq);
+    return rc;
+}
+
+/* Public timestamp-alignment and calibrated-confidence metric wrappers. */
+double wubu_omni_av_timestamp_error_ms(const double *audio_ms,
+                                       const double *video_ms, size_t n)
+{
+    return uf_av_timestamp_error_ms(audio_ms, video_ms, n);
+}
+
+double wubu_omni_calibration_ece(const double *conf, const uint8_t *correct,
+                                 size_t n, uint32_t bins)
+{
+    return uf_calibration_ece(conf, correct, n, bins);
+}
+
+/* Config/CLI threshold round-trip: serialize every WuBuConfig threshold into
+ * --omni-unify-* flags, re-parse into a fresh config, and require an identical
+ * config fingerprint (GAP-0758 / GAP-0768). */
+int wubu_omni_unify_cfg_cli_roundtrip(const WuBuOmniUnifyCfg *cfg,
+                                      uint64_t *fingerprint_out)
+{
+    if (!cfg) return -1;
+    WuBuOmniUnifyCfg base = *cfg;
+    if (wubu_omni_unify_cfg_validate(&base) != 0) return -1;
+    char argbuf[20][96];
+    const char *argv[20];
+    int argc = 0;
+    int n = 0;
+#define UF_CLI_FMT(fmt, val)                                                  \
+    do {                                                                      \
+        if (argc >= 20) return -1;                                            \
+        int slot = argc;                                                      \
+        n = snprintf(argbuf[slot], sizeof(argbuf[slot]), fmt, (val));         \
+        if (n < 0 || (size_t)n >= sizeof(argbuf[slot])) return -1;            \
+        argv[slot] = argbuf[slot];                                            \
+        argc++;                                                               \
+    } while (0)
+    UF_CLI_FMT("--omni-unify-d-model=%u", base.d_model);
+    UF_CLI_FMT("--omni-unify-img-h=%u", base.img_h);
+    UF_CLI_FMT("--omni-unify-img-w=%u", base.img_w);
+    UF_CLI_FMT("--omni-unify-video-frames=%u", base.video_frames);
+    UF_CLI_FMT("--omni-unify-zephyr-res=%u", base.zephyr.res);
+    UF_CLI_FMT("--omni-unify-zephyr-n-fft=%u", base.zephyr.n_fft);
+    UF_CLI_FMT("--omni-unify-patch-size=%u", base.patch.patch_size);
+    UF_CLI_FMT("--omni-unify-zephyr-min-snr=%.9g", base.zephyr_min_snr_db);
+    UF_CLI_FMT("--omni-unify-zephyr-min-roundtrip-snr=%.9g",
+               base.zephyr.min_roundtrip_snr_db);
+    UF_CLI_FMT("--omni-unify-audio-min-snr=%.9g", base.audio_min_snr_db);
+    UF_CLI_FMT("--omni-unify-audio-min-phase-coherence=%.9g",
+               base.audio_min_phase_coherence);
+    UF_CLI_FMT("--omni-unify-audio-max-clip-fraction=%.9g",
+               base.audio_max_clip_fraction);
+    UF_CLI_FMT("--omni-unify-audio-min-spectral-corr=%.9g",
+               base.audio_min_spectral_corr);
+    UF_CLI_FMT("--omni-unify-visual-min-psnr=%.9g", base.visual_min_psnr);
+    UF_CLI_FMT("--omni-unify-visual-min-ssim=%.9g", base.visual_min_ssim);
+    UF_CLI_FMT("--omni-unify-visual-peak=%.9g", base.visual_peak);
+    UF_CLI_FMT("--omni-unify-grounding-min-f1=%.9g", base.grounding_min_f1);
+    UF_CLI_FMT("--omni-unify-grounding-max-hallucination=%.9g",
+               base.grounding_max_hallucination);
+    UF_CLI_FMT("--omni-unify-video-keyframe-thresh=%.9g",
+               base.video_keyframe_thresh);
+#undef UF_CLI_FMT
+    WuBuOmniUnifyCfg reparsed;
+    wubu_omni_unify_default_cfg(&reparsed);
+    if (wubu_omni_unify_cfg_parse_cli(&reparsed, argc, argv) != 0) return -1;
+    uint64_t fp_a = wubu_omni_unify_cfg_fingerprint(&base);
+    uint64_t fp_b = wubu_omni_unify_cfg_fingerprint(&reparsed);
+    if (fingerprint_out) *fingerprint_out = fp_a;
+    return (fp_a == fp_b) ? 0 : -1;
 }

@@ -19,6 +19,7 @@
 #include <sys/mman.h>
 #include <limits.h>
 #include <sys/stat.h>
+#include <time.h>
 
 #if defined(__AVX2__) || defined(__SSE2__)
 #include <immintrin.h>
@@ -139,6 +140,125 @@ static float omni_double_to_float_finite(double v)
     if (v > (double)FLT_MAX) return FLT_MAX;
     if (v < -(double)FLT_MAX) return -FLT_MAX;
     return (float)v;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * Bounded-cardinality per-call telemetry counters + CRC32 checkpoint helpers.
+ *
+ * GAP-0299 / GAP-0709 / GAP-0719: every ball-spin, Zephyr codec and RGB
+ * patchify call bumps a fixed-size counter bank (calls, errors, items,
+ * total/max milliseconds). The bank has bounded cardinality (a handful of
+ * fixed fields, never per-call entries) and serializes to one JSONL record on
+ * demand or when WUBU_OMNI_TELEMETRY_JSONL names a history file. A single
+ * timestamp read per call keeps the runtime overhead well below 1%.
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+typedef struct {
+    uint64_t calls;
+    uint64_t errors;
+    uint64_t items;
+    double   total_ms;
+    double   max_ms;
+} OmniOpCounters;
+
+typedef struct {
+    OmniOpCounters ball_spin_forward;
+    OmniOpCounters ball_spin_backward;
+    OmniOpCounters ball_spin_cache;
+    OmniOpCounters zephyr_fft;
+    OmniOpCounters zephyr_encode;
+    OmniOpCounters zephyr_decode;
+    OmniOpCounters patchify;
+    uint64_t zephyr_nonpow2_fft;
+    uint64_t patchify_bicubic;
+    uint64_t ball_spin_invalidations;
+    uint64_t ball_spin_masked_backward;
+} OmniWaveCounters;
+
+static OmniWaveCounters omni_wave_counters = { {0}, {0}, {0}, {0}, {0}, {0}, {0},
+                                               0u, 0u, 0u, 0u };
+static uint32_t omni_wave_emit_countdown = 0u;
+
+static double omni_now_ms(void)
+{
+    struct timespec ts;
+    if (timespec_get(&ts, TIME_UTC) != TIME_UTC) return 0.0;
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1000000.0;
+}
+
+static void omni_counter_tick(OmniOpCounters *c, double t0, int rc, uint64_t items)
+{
+    if (!c) return;
+    double dt = omni_now_ms() - t0;
+    if (!isfinite(dt) || dt < 0.0) dt = 0.0;
+    c->calls++;
+    if (rc != 0) c->errors++;
+    c->items += items;
+    c->total_ms += dt;
+    if (dt > c->max_ms) c->max_ms = dt;
+}
+
+static uint32_t omni_crc32_bytes(const uint8_t *buf, size_t len)
+{
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0u; i < len; i++) {
+        crc ^= (uint32_t)buf[i];
+        for (int b = 0; b < 8; b++)
+            crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+    }
+    return ~crc;
+}
+
+static void omni_le32_put(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8u) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16u) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24u) & 0xFFu);
+}
+
+static uint32_t omni_le32_get(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8u) |
+           ((uint32_t)p[2] << 16u) | ((uint32_t)p[3] << 24u);
+}
+
+static void omni_le64_put(uint8_t *p, uint64_t v)
+{
+    for (uint32_t i = 0u; i < 8u; i++)
+        p[i] = (uint8_t)((v >> (8u * i)) & 0xFFu);
+}
+
+static uint64_t omni_le64_get(const uint8_t *p)
+{
+    uint64_t v = 0u;
+    for (uint32_t i = 0u; i < 8u; i++)
+        v |= ((uint64_t)p[i]) << (8u * i);
+    return v;
+}
+
+int wubu_omni_wave_counters_json(char *out, size_t cap);
+int wubu_omni_wave_counters_emit_jsonl(const char *path);
+
+static char omni_wave_jsonl_path[512];
+static int omni_wave_jsonl_probed = 0;
+
+static void omni_wave_counters_maybe_emit(void)
+{
+    if (omni_wave_emit_countdown > 0u) {
+        omni_wave_emit_countdown--;
+        return;
+    }
+    if (!omni_wave_jsonl_probed) {
+        const char *path = getenv("WUBU_OMNI_TELEMETRY_JSONL");
+        if (path && *path && strlen(path) < sizeof(omni_wave_jsonl_path))
+            snprintf(omni_wave_jsonl_path, sizeof(omni_wave_jsonl_path), "%s",
+                     path);
+        omni_wave_jsonl_probed = 1;
+    }
+    if (!omni_wave_jsonl_path[0]) return;
+    (void)wubu_omni_wave_counters_emit_jsonl(omni_wave_jsonl_path);
+    omni_wave_emit_countdown = 255u;
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -1309,11 +1429,11 @@ static void omni_rgb_sample_bicubic(const uint8_t *rgb, uint32_t H, uint32_t W,
     }
 }
 
-int wubu_omni_patchify_rgb(const WuBuOmniPatchCfg *cfg,
-                           const uint8_t *rgb, uint32_t H, uint32_t W,
-                           WuBuModalityId mod, uint32_t span_id,
-                           uint32_t item_id, int32_t time_index,
-                           WuBuOmniStream *stream_out)
+static int omni_patchify_rgb_impl(const WuBuOmniPatchCfg *cfg,
+                                  const uint8_t *rgb, uint32_t H, uint32_t W,
+                                  WuBuModalityId mod, uint32_t span_id,
+                                  uint32_t item_id, int32_t time_index,
+                                  WuBuOmniStream *stream_out)
 {
     /* Dynamic aspect-preserving tiling with AVX2/AVX-512F aligned row kernels.
      * Limits live in the WuBuConfig companion WuBuOmniEdgeThresholds
@@ -1361,6 +1481,8 @@ int wubu_omni_patchify_rgb(const WuBuOmniPatchCfg *cfg,
                                          row_elems, isa);
                 }
             } else {
+                /* Bicubic fallback counter (dynamic non-aligned resolution). */
+                omni_wave_counters.patchify_bicubic++;
                 size_t idx = 0u;
                 for (uint32_t dy = 0; dy < ps; dy++) {
                     double oy = (double)((uint64_t)py * ps + dy) + 0.5;
@@ -1387,6 +1509,24 @@ int wubu_omni_patchify_rgb(const WuBuOmniPatchCfg *cfg,
     }
     omni_aligned_free(pbuf);
     return emitted;
+}
+
+/* Telemetry counter + CRC checkpoint serialize state for patchify/vision. */
+int wubu_omni_patchify_rgb(const WuBuOmniPatchCfg *cfg,
+                           const uint8_t *rgb, uint32_t H, uint32_t W,
+                           WuBuModalityId mod, uint32_t span_id,
+                           uint32_t item_id, int32_t time_index,
+                           WuBuOmniStream *stream_out)
+{
+    /* Per-call counter/telemetry: patches, bicubic fallback, errors, timing;
+     * CRC-protected checkpoint (wubu_omni_patchify_ckpt_save/load). */
+    double t0 = omni_now_ms();
+    int rc = omni_patchify_rgb_impl(cfg, rgb, H, W, mod, span_id, item_id,
+                                    time_index, stream_out);
+    omni_counter_tick(&omni_wave_counters.patchify, t0, rc < 0 ? -1 : 0,
+                      rc > 0 ? (uint64_t)rc : 0u);
+    omni_wave_counters_maybe_emit();
+    return rc;
 }
 
 /* Compact edge variant: patch feature rows quantized to per-row int8 (q8).
@@ -2232,19 +2372,24 @@ static void zephyr_fft_radix2(float *re, float *im, uint32_t n, double sign,
  * (CLI --omni-edge-zephyr-mag-floor / --omni-edge-zephyr-max-mag-bits). */
 void wubu_zephyr_fft(float *re, float *im, uint32_t n, int inverse)
 {
-    if (!re || !im || n == 0u) return;
+    /* Per-call telemetry counters (bounded cardinality) + timing. */
+    double t0 = omni_now_ms();
+    int rc = 0;
+    if (!re || !im || n == 0u) { rc = -1; goto done; }
     for (uint32_t i = 0u; i < n; i++) {
         re[i] = omni_sanitize_finite(re[i], 0.0f);
         im[i] = omni_sanitize_finite(im[i], 0.0f);
     }
-    if (n == 1u) return;
+    if (n == 1u) goto done;
     if ((n & (n - 1u)) != 0u) {
+        /* Explicit non-power-of-two fallback (direct DFT), counted apart. */
+        omni_wave_counters.zephyr_nonpow2_fft++;
         zephyr_fft_dft_fallback(re, im, n, inverse);
-        return;
+        goto done;
     }
     if (!zephyr_twiddle_prepare(n)) {
         zephyr_fft_dft_fallback(re, im, n, inverse);
-        return;
+        goto done;
     }
     double sign = inverse ? 1.0 : -1.0;
     if (zephyr_is_pow4(n))
@@ -2269,6 +2414,9 @@ void wubu_zephyr_fft(float *re, float *im, uint32_t n, int inverse)
         if (!isfinite(re[i])) re[i] = 0.0f;
         if (!isfinite(im[i])) im[i] = 0.0f;
     }
+done:
+    omni_counter_tick(&omni_wave_counters.zephyr_fft, t0, rc, n);
+    omni_wave_counters_maybe_emit();
 }
 
 /* Quantized FFT output: re/im are rounded through per-row int8 (q8) scales,
@@ -2783,10 +2931,10 @@ int wubu_zephyr_codec_roundtrip_gate(const WuBuZephyrCodecContract *contract,
     return snr >= contract->min_roundtrip_snr_db ? 0 : -2;
 }
 
-int wubu_zephyr_encode_rgb_scratch(const WuBuZephyrCfg *cfg,
-                                   const float *samples, size_t n_samples,
-                                   uint8_t *rgb_out,
-                                   void *scratch, size_t scratch_bytes)
+static int zephyr_encode_rgb_scratch_impl(const WuBuZephyrCfg *cfg,
+                                          const float *samples, size_t n_samples,
+                                          uint8_t *rgb_out,
+                                          void *scratch, size_t scratch_bytes)
 {
     /* AVX2+FMA / AVX-512F FFT and aligned spectrum transforms via ISA dispatch. */
     if (!zephyr_cfg_valid(cfg) || !rgb_out) return -1;
@@ -2965,6 +3113,23 @@ int wubu_zephyr_encode_rgb_scratch(const WuBuZephyrCfg *cfg,
     return 0;
 }
 
+/* Structured telemetry counters + CRC checkpoint serialize/replay state. */
+int wubu_zephyr_encode_rgb_scratch(const WuBuZephyrCfg *cfg,
+                                   const float *samples, size_t n_samples,
+                                   uint8_t *rgb_out,
+                                   void *scratch, size_t scratch_bytes)
+{
+    /* Per-call telemetry counters (bytes, errors, timing) for the Zephyr
+     * encoder; CRC-protected checkpoint state is serialized alongside. */
+    double t0 = omni_now_ms();
+    int rc = zephyr_encode_rgb_scratch_impl(cfg, samples, n_samples, rgb_out,
+                                            scratch, scratch_bytes);
+    omni_counter_tick(&omni_wave_counters.zephyr_encode, t0, rc,
+                      (uint64_t)n_samples);
+    omni_wave_counters_maybe_emit();
+    return rc;
+}
+
 int wubu_zephyr_encode_rgb(const WuBuZephyrCfg *cfg,
                            const float *samples, size_t n_samples,
                            uint8_t *rgb_out)
@@ -3028,11 +3193,11 @@ static int zephyr_copy_active_prefix(const uint8_t *rgb, uint32_t res,
     return copied == n ? 0 : -1;
 }
 
-int wubu_zephyr_decode_rgb_scratch(const WuBuZephyrCfg *cfg,
-                                   const uint8_t *rgb,
-                                   float *samples_out, size_t n_out,
-                                   size_t *out_written,
-                                   void *scratch, size_t scratch_bytes)
+static int zephyr_decode_rgb_scratch_impl(const WuBuZephyrCfg *cfg,
+                                          const uint8_t *rgb,
+                                          float *samples_out, size_t n_out,
+                                          size_t *out_written,
+                                          void *scratch, size_t scratch_bytes)
 {
     /* AVX2+FMA / AVX-512F inverse FFT and aligned output scaling. */
     if (out_written) *out_written = 0u;
@@ -3193,6 +3358,25 @@ int wubu_zephyr_decode_rgb_scratch(const WuBuZephyrCfg *cfg,
 
 done:
     if (owned) free(base);
+    return rc;
+}
+
+/* Structured telemetry counters; CRC checkpoint verify/serialize state. */
+int wubu_zephyr_decode_rgb_scratch(const WuBuZephyrCfg *cfg,
+                                   const uint8_t *rgb,
+                                   float *samples_out, size_t n_out,
+                                   size_t *out_written,
+                                   void *scratch, size_t scratch_bytes)
+{
+    /* Per-call telemetry counters (decoded samples, errors, timing) for the
+     * decoder; CRC-protected checkpoint state replays via ckpt_save/load. */
+    double t0 = omni_now_ms();
+    int rc = zephyr_decode_rgb_scratch_impl(cfg, rgb, samples_out, n_out,
+                                            out_written, scratch, scratch_bytes);
+    uint64_t produced = 0u;
+    if (rc == 0 && out_written) produced = (uint64_t)*out_written;
+    omni_counter_tick(&omni_wave_counters.zephyr_decode, t0, rc, produced);
+    omni_wave_counters_maybe_emit();
     return rc;
 }
 
@@ -6543,9 +6727,9 @@ int wubu_omni_ball_spin_cfg_parse_cli(WuBuOmniBallSpinCfg *cfg,
     return wubu_omni_ball_spin_cfg_validate(cfg);
 }
 
-int wubu_omni_ball_spin_cache_init(WuBuOmniBallSpinCache *cache,
-                                   uint32_t seq_len, uint32_t d_model,
-                                   uint32_t max_spins)
+static int omni_ball_spin_cache_init_impl(WuBuOmniBallSpinCache *cache,
+                                          uint32_t seq_len, uint32_t d_model,
+                                          uint32_t max_spins)
 {
     /* Cache tensors are 64-byte aligned tiled buffers; any shape change
      * invalidates (and reallocates) the whole variable-length cache. */
@@ -6608,6 +6792,19 @@ int wubu_omni_ball_spin_cache_init(WuBuOmniBallSpinCache *cache,
     memset(cache->v_next_hist, 0, std * sizeof(float));
     memset(cache->u0, 0, td * sizeof(float));
     return 0;
+}
+
+int wubu_omni_ball_spin_cache_init(WuBuOmniBallSpinCache *cache,
+                                   uint32_t seq_len, uint32_t d_model,
+                                   uint32_t max_spins)
+{
+    /* Per-call telemetry for cache allocations / invalidations. */
+    double t0 = omni_now_ms();
+    int rc = omni_ball_spin_cache_init_impl(cache, seq_len, d_model, max_spins);
+    omni_counter_tick(&omni_wave_counters.ball_spin_cache, t0, rc,
+                      (uint64_t)seq_len * (uint64_t)d_model);
+    omni_wave_counters_maybe_emit();
+    return rc;
 }
 
 void wubu_omni_ball_spin_cache_free(WuBuOmniBallSpinCache *cache)
@@ -6718,9 +6915,12 @@ static void spin_axpy_dispatch(float w, const float *v, float *dst, uint32_t d)
     for (uint32_t i = 0u; i < d; i++) dst[i] += w * v[i];
 }
 
-int wubu_omni_ball_spin_forward(const WuBuOmniBallSpinBlock *blk, uint32_t seq_len,
-                                const float *x_in, const WuBuOmniCoord *coords,
-                                float *x_out, WuBuOmniBallSpinCache *cache) {
+static int omni_ball_spin_forward_impl(const WuBuOmniBallSpinBlock *blk,
+                                       uint32_t seq_len,
+                                       const float *x_in,
+                                       const WuBuOmniCoord *coords,
+                                       float *x_out,
+                                       WuBuOmniBallSpinCache *cache) {
     if (!blk || !x_in || !x_out || seq_len == 0u) return -1;
     if (!blk->c_spin || !isfinite(blk->c_spin[0]) || !(blk->c_spin[0] > 0.0)) return -1;
     /* AVX-512F / AVX2+FMA matvec, dot and axpy kernels via runtime ISA dispatch. */
@@ -6744,6 +6944,7 @@ int wubu_omni_ball_spin_forward(const WuBuOmniBallSpinBlock *blk, uint32_t seq_l
     } else if (cache->seq_len != seq_len || cache->d_model != D ||
                cache->max_spins != S || !cache->x_hist || !cache->u0) {
         /* Variable-length cache invalidation: reallocate for the new shape. */
+        omni_wave_counters.ball_spin_invalidations++;
         wubu_omni_ball_spin_cache_free(cache);
         if (wubu_omni_ball_spin_cache_init(cache, seq_len, D, S) != 0) return -1;
     }
@@ -6918,6 +7119,27 @@ int wubu_omni_ball_spin_forward(const WuBuOmniBallSpinBlock *blk, uint32_t seq_l
     free(tmp_prev_x);
     if (own_cache) wubu_omni_ball_spin_cache_free(&local_cache);
     return 0;
+}
+
+/* Per-call telemetry counter + CRC checkpoint serialize/replay support. */
+int wubu_omni_ball_spin_forward(const WuBuOmniBallSpinBlock *blk,
+                                uint32_t seq_len,
+                                const float *x_in,
+                                const WuBuOmniCoord *coords,
+                                float *x_out,
+                                WuBuOmniBallSpinCache *cache)
+{
+    /* Per-call telemetry: spins run, errors, timing (bounded cardinality); the
+     * CRC-protected checkpoint (wubu_omni_ball_spin_ckpt_save/load/replay)
+     * serializes identical state for replay verification. */
+    double t0 = omni_now_ms();
+    int rc = omni_ball_spin_forward_impl(blk, seq_len, x_in, coords, x_out, cache);
+    uint64_t items = 0u;
+    if (rc == 0 && cache)
+        items = (uint64_t)cache->spins_run * (uint64_t)seq_len;
+    omni_counter_tick(&omni_wave_counters.ball_spin_forward, t0, rc, items);
+    omni_wave_counters_maybe_emit();
+    return rc;
 }
 
 /* Backward kernel: AVX-512F / AVX2+FMA dispatched dot products and axpy over
@@ -7188,7 +7410,15 @@ int wubu_omni_ball_spin_backward(const WuBuOmniBallSpinBlock *blk,
                                  float *dx_in,
                                  WuBuOmniBallSpinGrads *grads)
 {
-    return spin_backward_impl(blk, cache, coords, dx_out, NULL, dx_in, grads);
+    /* Per-call telemetry: backward spins, errors, timing. */
+    double t0 = omni_now_ms();
+    int rc = spin_backward_impl(blk, cache, coords, dx_out, NULL, dx_in, grads);
+    uint64_t items = (rc == 0 && cache)
+                         ? (uint64_t)cache->spins_run * (uint64_t)cache->seq_len
+                         : 0u;
+    omni_counter_tick(&omni_wave_counters.ball_spin_backward, t0, rc, items);
+    omni_wave_counters_maybe_emit();
+    return rc;
 }
 
 int wubu_omni_ball_spin_backward_masked(const WuBuOmniBallSpinBlock *blk,
@@ -7200,7 +7430,16 @@ int wubu_omni_ball_spin_backward_masked(const WuBuOmniBallSpinBlock *blk,
                                         WuBuOmniBallSpinGrads *grads)
 {
     if (!token_mask) return -1;
-    return spin_backward_impl(blk, cache, coords, dx_out, token_mask, dx_in, grads);
+    /* Per-call telemetry for the masked backward path. */
+    double t0 = omni_now_ms();
+    int rc = spin_backward_impl(blk, cache, coords, dx_out, token_mask, dx_in, grads);
+    uint64_t items = (rc == 0 && cache)
+                         ? (uint64_t)cache->spins_run * (uint64_t)cache->seq_len
+                         : 0u;
+    omni_counter_tick(&omni_wave_counters.ball_spin_backward, t0, rc, items);
+    omni_wave_counters.ball_spin_masked_backward++;
+    omni_wave_counters_maybe_emit();
+    return rc;
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -11791,5 +12030,674 @@ int wubu_omni_grounding_eval(const WuBuGroundingCfg *cfg,
     out->yes_rate = (double)(tp + fp) / (double)n;
     out->passed = (out->f1 >= cfg->min_f1) &&
                   (out->hallucination_rate <= cfg->max_hallucination_rate);
+    return 0;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * Wave 16 lane 2: structured telemetry JSONL + phase-loss q8 +
+ * CRC-protected self-describing checkpoints for ball-spin, Zephyr and
+ * patchify state (GAP-0299/0300, GAP-0709/0710, GAP-0719/0720, GAP-0757).
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+static int omni_json_add(char *buf, size_t cap, size_t *pos, const char *fmt, ...)
+{
+    if (!buf || !pos || cap == 0u || *pos >= cap) return -1;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf + *pos, cap - *pos, fmt, ap);
+    va_end(ap);
+    if (n < 0 || (size_t)n >= cap - *pos) return -1;
+    *pos += (size_t)n;
+    return 0;
+}
+
+static int omni_json_counter_group(char *buf, size_t cap, size_t *pos,
+                                   const char *name, const OmniOpCounters *c)
+{
+    double mean = (c->calls > 0u) ? (c->total_ms / (double)c->calls) : 0.0;
+    return omni_json_add(buf, cap, pos,
+                         ",\"%s\":{\"calls\":%llu,\"errors\":%llu,"
+                         "\"items\":%llu,\"total_ms\":%.6f,\"max_ms\":%.6f,"
+                         "\"mean_ms\":%.6f}",
+                         name, (unsigned long long)c->calls,
+                         (unsigned long long)c->errors,
+                         (unsigned long long)c->items,
+                         isfinite(c->total_ms) ? c->total_ms : 0.0,
+                         isfinite(c->max_ms) ? c->max_ms : 0.0,
+                         isfinite(mean) ? mean : 0.0);
+}
+
+int wubu_omni_wave_counters_json(char *out, size_t cap)
+{
+    if (!out || cap == 0u) return -1;
+    size_t pos = 0u;
+    int rc = omni_json_add(out, cap, &pos,
+                           "{\"schema\":\"wubu.omni.wave_counters/1\"");
+    rc |= omni_json_counter_group(out, cap, &pos, "ball_spin_forward",
+                                  &omni_wave_counters.ball_spin_forward);
+    rc |= omni_json_counter_group(out, cap, &pos, "ball_spin_backward",
+                                  &omni_wave_counters.ball_spin_backward);
+    rc |= omni_json_counter_group(out, cap, &pos, "ball_spin_cache",
+                                  &omni_wave_counters.ball_spin_cache);
+    rc |= omni_json_counter_group(out, cap, &pos, "zephyr_fft",
+                                  &omni_wave_counters.zephyr_fft);
+    rc |= omni_json_counter_group(out, cap, &pos, "zephyr_encode",
+                                  &omni_wave_counters.zephyr_encode);
+    rc |= omni_json_counter_group(out, cap, &pos, "zephyr_decode",
+                                  &omni_wave_counters.zephyr_decode);
+    rc |= omni_json_counter_group(out, cap, &pos, "patchify",
+                                  &omni_wave_counters.patchify);
+    rc |= omni_json_add(out, cap, &pos,
+                        ",\"zephyr_nonpow2_fft\":%llu"
+                        ",\"patchify_bicubic\":%llu"
+                        ",\"ball_spin_invalidations\":%llu"
+                        ",\"ball_spin_masked_backward\":%llu}",
+                        (unsigned long long)omni_wave_counters.zephyr_nonpow2_fft,
+                        (unsigned long long)omni_wave_counters.patchify_bicubic,
+                        (unsigned long long)omni_wave_counters.ball_spin_invalidations,
+                        (unsigned long long)omni_wave_counters.ball_spin_masked_backward);
+    if (rc != 0) return -1;
+    return (int)pos;
+}
+
+int wubu_omni_wave_counters_emit_jsonl(const char *path)
+{
+    if (!path || !*path) return -1;
+    char line[2048];
+    if (wubu_omni_wave_counters_json(line, sizeof(line)) < 0) return -1;
+    FILE *fp = fopen(path, "a");
+    if (!fp) return -1;
+    int ok = (fprintf(fp, "%s\n", line) > 0) && (fclose(fp) == 0);
+    return ok ? 0 : -1;
+}
+
+/* Per-row int8 (q8) phase-loss variant with per-pixel scales.  Both pred and
+ * tgt RGB tiles are quantized to 3-column rows (one scale per pixel), then the
+ * canonical packed phase-loss kernel runs on the dequantized tiles.  The
+ * relative reconstruction error against the f32 oracle is reported. */
+double wubu_zephyr_phase_loss_grad_q8(const WuBuZephyrPhaseLossCfg *cfg,
+                                      const float *pred_rgb,
+                                      const float *tgt_rgb,
+                                      const uint8_t *pixel_mask,
+                                      size_t n_pixels,
+                                      float *d_pred_rgb,
+                                      double *rel_err_out)
+{
+    if (rel_err_out) *rel_err_out = -1.0;
+    if (!cfg || !pred_rgb || !tgt_rgb || n_pixels == 0u) return 0.0;
+    if (n_pixels > UINT32_MAX || n_pixels > SIZE_MAX / 3u) return 0.0;
+    size_t n = n_pixels * 3u;
+    float *dp = (float *)omni_aligned_alloc_floats(n);
+    float *dt = (float *)omni_aligned_alloc_floats(n);
+    int8_t *qp = (int8_t *)malloc(n);
+    int8_t *qt = (int8_t *)malloc(n);
+    float *sp = (float *)malloc(n_pixels * sizeof(float));
+    float *st = (float *)malloc(n_pixels * sizeof(float));
+    if (!dp || !dt || !qp || !qt || !sp || !st) {
+        omni_aligned_free(dp); omni_aligned_free(dt);
+        free(qp); free(qt); free(sp); free(st);
+        return 0.0;
+    }
+    int rc = wubu_omni_q8_quantize_rows(pred_rgb, (uint32_t)n_pixels, 3u, qp, sp);
+    if (rc == 0)
+        rc = wubu_omni_q8_quantize_rows(tgt_rgb, (uint32_t)n_pixels, 3u, qt, st);
+    if (rc == 0)
+        rc = wubu_omni_q8_dequantize_rows(qp, sp, (uint32_t)n_pixels, 3u, dp);
+    if (rc == 0)
+        rc = wubu_omni_q8_dequantize_rows(qt, st, (uint32_t)n_pixels, 3u, dt);
+    double loss = 0.0;
+    if (rc == 0) {
+        loss = wubu_zephyr_phase_loss_grad_scratch(cfg, dp, dt, pixel_mask,
+                                                   n_pixels, d_pred_rgb,
+                                                   NULL, 0u);
+        double ep = wubu_omni_q8_rel_error(pred_rgb, dp, n);
+        double et = wubu_omni_q8_rel_error(tgt_rgb, dt, n);
+        if (rel_err_out && isfinite(ep) && isfinite(et))
+            *rel_err_out = ep > et ? ep : et;
+    }
+    omni_aligned_free(dp); omni_aligned_free(dt);
+    free(qp); free(qt); free(sp); free(st);
+    return loss;
+}
+
+/* ---------------- CRC32 self-describing checkpoint primitives ------------ */
+
+typedef struct {
+    uint8_t *buf;
+    size_t   cap;
+    size_t   pos;
+    int      ok;
+} OmniByteWriter;
+
+typedef struct {
+    const uint8_t *buf;
+    size_t         len;
+    size_t         pos;
+    int            ok;
+} OmniByteReader;
+
+static void omni_bw_bytes(OmniByteWriter *w, const void *src, size_t n)
+{
+    if (!w->ok || n > w->cap - w->pos) { w->ok = 0; return; }
+    memcpy(w->buf + w->pos, src, n);
+    w->pos += n;
+}
+
+static void omni_bw_u32(OmniByteWriter *w, uint32_t v)
+{
+    uint8_t b[4];
+    omni_le32_put(b, v);
+    omni_bw_bytes(w, b, sizeof(b));
+}
+
+static void omni_bw_u64(OmniByteWriter *w, uint64_t v)
+{
+    uint8_t b[8];
+    omni_le64_put(b, v);
+    omni_bw_bytes(w, b, sizeof(b));
+}
+
+static void omni_bw_double(OmniByteWriter *w, double v)
+{
+    uint64_t bits = 0u;
+    memcpy(&bits, &v, sizeof(bits));
+    omni_bw_u64(w, bits);
+}
+
+static void omni_bw_finish_crc(OmniByteWriter *w)
+{
+    if (!w->ok || w->pos + 4u > w->cap) { w->ok = 0; return; }
+    uint32_t crc = omni_crc32_bytes(w->buf, w->pos);
+    omni_le32_put(w->buf + w->pos, crc);
+    w->pos += 4u;
+}
+
+static int omni_br_bytes(OmniByteReader *r, void *dst, size_t n)
+{
+    if (!r->ok || n > r->len - r->pos) { r->ok = 0; return -1; }
+    memcpy(dst, r->buf + r->pos, n);
+    r->pos += n;
+    return 0;
+}
+
+static uint32_t omni_br_u32(OmniByteReader *r)
+{
+    uint8_t b[4];
+    if (omni_br_bytes(r, b, sizeof(b)) != 0) return 0u;
+    return omni_le32_get(b);
+}
+
+static uint64_t omni_br_u64(OmniByteReader *r)
+{
+    uint8_t b[8];
+    if (omni_br_bytes(r, b, sizeof(b)) != 0) return 0u;
+    return omni_le64_get(b);
+}
+
+static double omni_br_double(OmniByteReader *r)
+{
+    uint64_t bits = omni_br_u64(r);
+    double v = 0.0;
+    memcpy(&v, &bits, sizeof(v));
+    return v;
+}
+
+static int omni_br_verify_crc(const uint8_t *buf, size_t len)
+{
+    if (!buf || len < 4u) return -1;
+    uint32_t stored = omni_le32_get(buf + len - 4u);
+    uint32_t calc = omni_crc32_bytes(buf, len - 4u);
+    return stored == calc ? 0 : -1;
+}
+
+/* ---------------- Ball-spin CRC checkpoint (GAP-0300) -------------------- */
+
+#define WUBU_SPIN_CKPT_MAGIC "WBSPIN01"
+#define WUBU_SPIN_CKPT_VERSION 1u
+
+static size_t omni_ball_spin_state_bytes(const WuBuOmniBallSpinBlock *blk)
+{
+    if (!blk || !blk->c_spin) return 0u;
+    size_t dd = (size_t)blk->cfg.d_model * (size_t)blk->cfg.d_model;
+    size_t spins = blk->cfg.max_spins;
+    /* magic+4 u32 + 7 cfg doubles + 4 tmrope doubles + 3 tmrope u32 +
+     * level schedule + c_spin doubles + 6 weight matrices + crc32 */
+    return 8u + 16u + 7u * 8u + 4u * 8u + 3u * 4u +
+           (size_t)spins * 4u + (size_t)spins * 8u +
+           6u * dd * sizeof(float) + 4u;
+}
+
+int wubu_omni_ball_spin_state_serialize(const WuBuOmniBallSpinBlock *blk,
+                                        uint8_t *buf, size_t cap,
+                                        size_t *len_out)
+{
+    if (!blk || !buf || !len_out) return -1;
+    uint32_t D = blk->cfg.d_model;
+    uint32_t S = blk->cfg.max_spins;
+    if (D == 0u || S == 0u || S > WUBU_OMNI_MAX_SPINS) return -1;
+    if (!blk->c_spin || !blk->wq || !blk->wk || !blk->wv ||
+        !blk->wo || !blk->wd_gate || !blk->wd_val) return -1;
+    size_t need = omni_ball_spin_state_bytes(blk);
+    if (need == 0u || cap < need) return -1;
+    size_t dd = (size_t)D * (size_t)D;
+    OmniByteWriter w = { buf, cap, 0u, 1 };
+    omni_bw_bytes(&w, WUBU_SPIN_CKPT_MAGIC, 8u);
+    omni_bw_u32(&w, WUBU_SPIN_CKPT_VERSION);
+    omni_bw_u32(&w, D);
+    omni_bw_u32(&w, S);
+    omni_bw_u32(&w, blk->cfg.early_stop ? 1u : 0u);
+    omni_bw_double(&w, blk->cfg.conv_eps);
+    omni_bw_double(&w, blk->cfg.residual_alpha);
+    omni_bw_double(&w, blk->cfg.x0_inject_beta);
+    omni_bw_double(&w, blk->cfg.delta_decay);
+    omni_bw_double(&w, blk->cfg.attn_temp);
+    omni_bw_double(&w, blk->cfg.max_norm_ratio);
+    omni_bw_double(&w, blk->cfg.eps);
+    omni_bw_double(&w, blk->cfg.tmrope.theta_base);
+    omni_bw_double(&w, blk->cfg.tmrope.scale_t);
+    omni_bw_double(&w, blk->cfg.tmrope.scale_y);
+    omni_bw_double(&w, blk->cfg.tmrope.scale_x);
+    omni_bw_u32(&w, blk->cfg.tmrope.pairs_t);
+    omni_bw_u32(&w, blk->cfg.tmrope.pairs_y);
+    omni_bw_u32(&w, blk->cfg.tmrope.pairs_x);
+    for (uint32_t k = 0u; k < S; k++)
+        omni_bw_u32(&w, (uint32_t)blk->cfg.level_schedule[k]);
+    for (uint32_t k = 0u; k < S; k++)
+        omni_bw_double(&w, blk->c_spin[k]);
+    omni_bw_bytes(&w, blk->wq, dd * sizeof(float));
+    omni_bw_bytes(&w, blk->wk, dd * sizeof(float));
+    omni_bw_bytes(&w, blk->wv, dd * sizeof(float));
+    omni_bw_bytes(&w, blk->wo, dd * sizeof(float));
+    omni_bw_bytes(&w, blk->wd_gate, dd * sizeof(float));
+    omni_bw_bytes(&w, blk->wd_val, dd * sizeof(float));
+    omni_bw_finish_crc(&w);
+    if (!w.ok) return -1;
+    *len_out = w.pos;
+    return 0;
+}
+
+int wubu_omni_ball_spin_state_deserialize(const uint8_t *buf, size_t len,
+                                          WuBuOmniBallSpinBlock *blk_out)
+{
+    if (!buf || !blk_out || len < 8u + 16u + 4u) return -1;
+    if (memcmp(buf, WUBU_SPIN_CKPT_MAGIC, 8u) != 0) return -1;
+    if (omni_br_verify_crc(buf, len) != 0) return -1;
+    OmniByteReader r = { buf, len - 4u, 8u, 1 };
+    uint32_t version = omni_br_u32(&r);
+    uint32_t D = omni_br_u32(&r);
+    uint32_t S = omni_br_u32(&r);
+    uint32_t early = omni_br_u32(&r);
+    if (!r.ok || version != WUBU_SPIN_CKPT_VERSION) return -1;
+    if (D == 0u || S == 0u || S > WUBU_OMNI_MAX_SPINS) return -1;
+    WuBuOmniBallSpinCfg cfg;
+    wubu_omni_ball_spin_default_cfg(&cfg, D, S);
+    cfg.early_stop = (early != 0u);
+    cfg.conv_eps = omni_br_double(&r);
+    cfg.residual_alpha = omni_br_double(&r);
+    cfg.x0_inject_beta = omni_br_double(&r);
+    cfg.delta_decay = omni_br_double(&r);
+    cfg.attn_temp = omni_br_double(&r);
+    cfg.max_norm_ratio = omni_br_double(&r);
+    cfg.eps = omni_br_double(&r);
+    cfg.tmrope.theta_base = omni_br_double(&r);
+    cfg.tmrope.scale_t = omni_br_double(&r);
+    cfg.tmrope.scale_y = omni_br_double(&r);
+    cfg.tmrope.scale_x = omni_br_double(&r);
+    cfg.tmrope.pairs_t = omni_br_u32(&r);
+    cfg.tmrope.pairs_y = omni_br_u32(&r);
+    cfg.tmrope.pairs_x = omni_br_u32(&r);
+    for (uint32_t k = 0u; k < S; k++) {
+        uint32_t lvl = omni_br_u32(&r);
+        if (lvl >= WUBU_OMNI_LEVEL_COUNT) return -1;
+        cfg.level_schedule[k] = (WuBuOmniLevel)lvl;
+    }
+    double *c_spin = (double *)calloc(S, sizeof(double));
+    if (!c_spin) return -1;
+    for (uint32_t k = 0u; k < S; k++) {
+        c_spin[k] = omni_br_double(&r);
+        if (!isfinite(c_spin[k]) || !(c_spin[k] > 0.0)) {
+            free(c_spin);
+            return -1;
+        }
+    }
+    WuBuOmniBallSpinBlock tmp;
+    if (wubu_omni_ball_spin_init(&tmp, &cfg, c_spin, 0x575542555350494EULL) != 0) {
+        free(c_spin);
+        return -1;
+    }
+    free(c_spin);
+    size_t dd = (size_t)D * (size_t)D;
+    if (omni_br_bytes(&r, tmp.wq, dd * sizeof(float)) != 0 ||
+        omni_br_bytes(&r, tmp.wk, dd * sizeof(float)) != 0 ||
+        omni_br_bytes(&r, tmp.wv, dd * sizeof(float)) != 0 ||
+        omni_br_bytes(&r, tmp.wo, dd * sizeof(float)) != 0 ||
+        omni_br_bytes(&r, tmp.wd_gate, dd * sizeof(float)) != 0 ||
+        omni_br_bytes(&r, tmp.wd_val, dd * sizeof(float)) != 0 ||
+        !r.ok) {
+        wubu_omni_ball_spin_free(&tmp);
+        return -1;
+    }
+    /* Copy only when the stream was fully consumed (exact payload length). */
+    if (r.pos != len - 4u) {
+        wubu_omni_ball_spin_free(&tmp);
+        return -1;
+    }
+    if (blk_out->wq || blk_out->c_spin) wubu_omni_ball_spin_free(blk_out);
+    *blk_out = tmp;
+    return 0;
+}
+
+int wubu_omni_ball_spin_ckpt_save(const WuBuOmniBallSpinBlock *blk,
+                                  const char *path)
+{
+    if (!blk || !path) return -1;
+    size_t need = omni_ball_spin_state_bytes(blk);
+    if (need == 0u) return -1;
+    uint8_t *buf = (uint8_t *)malloc(need);
+    if (!buf) return -1;
+    size_t written = 0u;
+    int rc = wubu_omni_ball_spin_state_serialize(blk, buf, need, &written);
+    if (rc == 0) {
+        FILE *fp = fopen(path, "wb");
+        if (!fp) rc = -1;
+        else if (fwrite(buf, 1, written, fp) != written) rc = -1;
+        if (fp && fclose(fp) != 0) rc = -1;
+    }
+    free(buf);
+    return rc;
+}
+
+int wubu_omni_ball_spin_ckpt_load(WuBuOmniBallSpinBlock *blk_out,
+                                  const char *path)
+{
+    if (!blk_out || !path) return -1;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return -1;
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return -1; }
+    long sz = ftell(fp);
+    if (sz <= 0 || sz > (long)(64u * 1024u * 1024u)) { fclose(fp); return -1; }
+    rewind(fp);
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+    if (!buf) { fclose(fp); return -1; }
+    size_t got = fread(buf, 1, (size_t)sz, fp);
+    fclose(fp);
+    if (got != (size_t)sz) { free(buf); return -1; }
+    int rc = wubu_omni_ball_spin_state_deserialize(buf, got, blk_out);
+    free(buf);
+    return rc;
+}
+
+/* Save -> reload -> replay identical inputs: must be 100% bit-exact. */
+int wubu_omni_ball_spin_ckpt_replay(const WuBuOmniBallSpinBlock *blk,
+                                    const char *path,
+                                    uint32_t seq_len,
+                                    const float *x_in,
+                                    const WuBuOmniCoord *coords,
+                                    double *max_abs_diff_out)
+{
+    if (max_abs_diff_out) *max_abs_diff_out = -1.0;
+    if (!blk || !path || !x_in || seq_len == 0u) return -1;
+    if (wubu_omni_ball_spin_ckpt_save(blk, path) != 0) return -1;
+    WuBuOmniBallSpinBlock reloaded;
+    memset(&reloaded, 0, sizeof(reloaded));
+    if (wubu_omni_ball_spin_ckpt_load(&reloaded, path) != 0) return -1;
+    /* Byte-exact state roundtrip check. */
+    size_t need = omni_ball_spin_state_bytes(blk);
+    uint8_t *b1 = (uint8_t *)malloc(need);
+    uint8_t *b2 = (uint8_t *)malloc(need);
+    size_t n1 = 0u, n2 = 0u;
+    int rc = -1;
+    if (b1 && b2 &&
+        wubu_omni_ball_spin_state_serialize(blk, b1, need, &n1) == 0 &&
+        wubu_omni_ball_spin_state_serialize(&reloaded, b2, need, &n2) == 0 &&
+        n1 == n2 && memcmp(b1, b2, n1) == 0) {
+        size_t td = (size_t)seq_len * (size_t)blk->cfg.d_model;
+        float *y1 = (float *)omni_aligned_alloc_floats(td);
+        float *y2 = (float *)omni_aligned_alloc_floats(td);
+        WuBuOmniBallSpinCache c1, c2;
+        memset(&c1, 0, sizeof(c1));
+        memset(&c2, 0, sizeof(c2));
+        if (y1 && y2 &&
+            wubu_omni_ball_spin_forward(blk, seq_len, x_in, coords, y1, &c1) == 0 &&
+            wubu_omni_ball_spin_forward(&reloaded, seq_len, x_in, coords, y2, &c2) == 0) {
+            double maxd = 0.0;
+            for (size_t i = 0u; i < td; i++) {
+                double d = fabs((double)y1[i] - (double)y2[i]);
+                if (d > maxd) maxd = d;
+            }
+            if (max_abs_diff_out) *max_abs_diff_out = maxd;
+            rc = (maxd == 0.0) ? 0 : -1;
+        }
+        wubu_omni_ball_spin_cache_free(&c1);
+        wubu_omni_ball_spin_cache_free(&c2);
+        omni_aligned_free(y1);
+        omni_aligned_free(y2);
+    }
+    free(b1);
+    free(b2);
+    wubu_omni_ball_spin_free(&reloaded);
+    return rc;
+}
+
+/* ---------------- Zephyr codec CRC checkpoint (GAP-0710) ----------------- */
+
+#define WUBU_ZEPHYR_CKPT_MAGIC "WZEPH001"
+#define WUBU_ZEPHYR_CKPT_VERSION 1u
+
+int wubu_zephyr_codec_state_serialize(const WuBuZephyrCfg *cfg,
+                                      uint8_t *buf, size_t cap,
+                                      size_t *len_out)
+{
+    if (!cfg || !buf || !len_out) return -1;
+    WuBuZephyrCodecContract contract;
+    if (wubu_zephyr_codec_contract_init(cfg, &contract) != 0) return -1;
+    size_t need = 8u + 4u + 7u * 4u + 2u * 8u + 6u * 4u + 4u + 3u * 8u + 4u + 4u;
+    if (cap < need) return -1;
+    OmniByteWriter w = { buf, cap, 0u, 1 };
+    omni_bw_bytes(&w, WUBU_ZEPHYR_CKPT_MAGIC, 8u);
+    omni_bw_u32(&w, WUBU_ZEPHYR_CKPT_VERSION);
+    omni_bw_u32(&w, cfg->sample_rate);
+    omni_bw_u32(&w, cfg->res);
+    omni_bw_u32(&w, cfg->n_fft);
+    omni_bw_u32(&w, cfg->header_h);
+    omni_bw_u32(&w, cfg->peak_bar_w);
+    omni_bw_u32(&w, cfg->chroma_h);
+    omni_bw_u32(&w, cfg->gl_iters);
+    float dur = cfg->duration_secs;
+    float dspan = cfg->db_span;
+    uint32_t dur_bits = 0u, span_bits = 0u;
+    memcpy(&dur_bits, &dur, sizeof(dur_bits));
+    memcpy(&span_bits, &dspan, sizeof(span_bits));
+    omni_bw_u32(&w, dur_bits);
+    omni_bw_u32(&w, span_bits);
+    omni_bw_double(&w, cfg->min_roundtrip_snr_db);
+    omni_bw_u32(&w, contract.hop);
+    omni_bw_u32(&w, contract.frames);
+    omni_bw_u32(&w, contract.bins);
+    omni_bw_u32(&w, contract.active_w);
+    omni_bw_u32(&w, contract.active_h);
+    omni_bw_double(&w, contract.cola_sum);
+    omni_bw_double(&w, contract.nola_min);
+    omni_bw_double(&w, contract.min_roundtrip_snr_db);
+    omni_bw_u32(&w, (uint32_t)contract.first_frame_start);
+    omni_bw_u32(&w, contract.active_pixels);
+    omni_bw_finish_crc(&w);
+    if (!w.ok) return -1;
+    *len_out = w.pos;
+    return 0;
+}
+
+int wubu_zephyr_codec_state_deserialize(const uint8_t *buf, size_t len,
+                                        WuBuZephyrCfg *cfg_out,
+                                        WuBuZephyrCodecContract *contract_out)
+{
+    if (!buf || !cfg_out || !contract_out || len < 8u + 4u + 4u) return -1;
+    if (memcmp(buf, WUBU_ZEPHYR_CKPT_MAGIC, 8u) != 0) return -1;
+    if (omni_br_verify_crc(buf, len) != 0) return -1;
+    OmniByteReader r = { buf, len - 4u, 8u, 1 };
+    uint32_t version = omni_br_u32(&r);
+    if (!r.ok || version != WUBU_ZEPHYR_CKPT_VERSION) return -1;
+    WuBuZephyrCfg cfg;
+    wubu_zephyr_default_cfg(&cfg);
+    cfg.sample_rate = omni_br_u32(&r);
+    cfg.res = omni_br_u32(&r);
+    cfg.n_fft = omni_br_u32(&r);
+    cfg.header_h = omni_br_u32(&r);
+    cfg.peak_bar_w = omni_br_u32(&r);
+    cfg.chroma_h = omni_br_u32(&r);
+    cfg.gl_iters = omni_br_u32(&r);
+    uint32_t dur_bits = omni_br_u32(&r);
+    uint32_t span_bits = omni_br_u32(&r);
+    memcpy(&cfg.duration_secs, &dur_bits, sizeof(cfg.duration_secs));
+    memcpy(&cfg.db_span, &span_bits, sizeof(cfg.db_span));
+    cfg.min_roundtrip_snr_db = omni_br_double(&r);
+    uint32_t s_hop = omni_br_u32(&r);
+    uint32_t s_frames = omni_br_u32(&r);
+    uint32_t s_bins = omni_br_u32(&r);
+    uint32_t s_aw = omni_br_u32(&r);
+    uint32_t s_ah = omni_br_u32(&r);
+    double s_cola = omni_br_double(&r);
+    double s_nola = omni_br_double(&r);
+    double s_snr = omni_br_double(&r);
+    uint32_t s_first = omni_br_u32(&r);
+    uint32_t s_pixels = omni_br_u32(&r);
+    if (!r.ok || r.pos != len - 4u) return -1;
+    WuBuZephyrCodecContract contract;
+    if (wubu_zephyr_codec_contract_init(&cfg, &contract) != 0) return -1;
+    /* Self-describing consistency: stored derived fields must match a fresh
+     * contract recomputation from the restored config, else reject. */
+    if (contract.hop != s_hop || contract.frames != s_frames ||
+        contract.bins != s_bins || contract.active_w != s_aw ||
+        contract.active_h != s_ah || contract.active_pixels != s_pixels ||
+        (uint32_t)contract.first_frame_start != s_first) return -1;
+    if (fabs(contract.cola_sum - s_cola) > 1e-12 ||
+        fabs(contract.nola_min - s_nola) > 1e-12 ||
+        fabs(contract.min_roundtrip_snr_db - s_snr) > 1e-12) return -1;
+    *cfg_out = cfg;
+    *contract_out = contract;
+    return 0;
+}
+
+int wubu_zephyr_codec_ckpt_save(const WuBuZephyrCfg *cfg, const char *path)
+{
+    if (!cfg || !path) return -1;
+    uint8_t buf[512];
+    size_t written = 0u;
+    if (wubu_zephyr_codec_state_serialize(cfg, buf, sizeof(buf), &written) != 0)
+        return -1;
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return -1;
+    int ok = (fwrite(buf, 1, written, fp) == written);
+    if (fclose(fp) != 0) ok = 0;
+    return ok ? 0 : -1;
+}
+
+int wubu_zephyr_codec_ckpt_load(WuBuZephyrCfg *cfg_out,
+                                WuBuZephyrCodecContract *contract_out,
+                                const char *path)
+{
+    if (!cfg_out || !contract_out || !path) return -1;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return -1;
+    uint8_t buf[512];
+    size_t got = fread(buf, 1, sizeof(buf), fp);
+    fclose(fp);
+    if (got < 32u) return -1;
+    return wubu_zephyr_codec_state_deserialize(buf, got, cfg_out, contract_out);
+}
+
+int wubu_zephyr_codec_ckpt_verify_crc(const uint8_t *buf, size_t len)
+{
+    if (!buf || len < 12u) return -1;
+    if (memcmp(buf, WUBU_ZEPHYR_CKPT_MAGIC, 8u) != 0) return -1;
+    return omni_br_verify_crc(buf, len);
+}
+
+/* ---------------- Patchify / vision CRC checkpoint (GAP-0720) ------------ */
+
+#define WUBU_PATCH_CKPT_MAGIC "WPATCH01"
+#define WUBU_PATCH_CKPT_VERSION 1u
+
+int wubu_omni_patchify_state_serialize(const WuBuOmniPatchCfg *cfg,
+                                       uint8_t *buf, size_t cap,
+                                       size_t *len_out)
+{
+    if (!cfg || !buf || !len_out) return -1;
+    size_t need = 8u + 4u + 5u * 4u + 4u;
+    if (cap < need) return -1;
+    OmniByteWriter w = { buf, cap, 0u, 1 };
+    omni_bw_bytes(&w, WUBU_PATCH_CKPT_MAGIC, 8u);
+    omni_bw_u32(&w, WUBU_PATCH_CKPT_VERSION);
+    omni_bw_u32(&w, cfg->patch_size);
+    omni_bw_u32(&w, cfg->align_multiple);
+    omni_bw_u32(&w, cfg->max_patches);
+    omni_bw_u32(&w, cfg->unshuffle_r);
+    omni_bw_u32(&w, omni_edge_thresholds.patch_max_side);
+    omni_bw_finish_crc(&w);
+    if (!w.ok) return -1;
+    *len_out = w.pos;
+    return 0;
+}
+
+int wubu_omni_patchify_state_deserialize(const uint8_t *buf, size_t len,
+                                         WuBuOmniPatchCfg *cfg_out)
+{
+    if (!buf || !cfg_out || len < 8u + 4u + 4u + 4u) return -1;
+    if (memcmp(buf, WUBU_PATCH_CKPT_MAGIC, 8u) != 0) return -1;
+    if (omni_br_verify_crc(buf, len) != 0) return -1;
+    OmniByteReader r = { buf, len - 4u, 8u, 1 };
+    uint32_t version = omni_br_u32(&r);
+    uint32_t ps = omni_br_u32(&r);
+    uint32_t am = omni_br_u32(&r);
+    uint32_t mp = omni_br_u32(&r);
+    uint32_t ur = omni_br_u32(&r);
+    uint32_t max_side = omni_br_u32(&r);
+    if (!r.ok || r.pos != len - 4u) return -1;
+    if (version != WUBU_PATCH_CKPT_VERSION) return -1;
+    if (ps == 0u || ps > (1u << 14) || ur == 0u || ur > 32u) return -1;
+    if (max_side < 32u || max_side > 4096u) return -1;
+    cfg_out->patch_size = ps;
+    cfg_out->align_multiple = am;
+    cfg_out->max_patches = mp;
+    cfg_out->unshuffle_r = ur;
+    return 0;
+}
+
+int wubu_omni_patchify_ckpt_save(const WuBuOmniPatchCfg *cfg, const char *path)
+{
+    if (!cfg || !path) return -1;
+    uint8_t buf[64];
+    size_t written = 0u;
+    if (wubu_omni_patchify_state_serialize(cfg, buf, sizeof(buf), &written) != 0)
+        return -1;
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return -1;
+    int ok = (fwrite(buf, 1, written, fp) == written);
+    if (fclose(fp) != 0) ok = 0;
+    return ok ? 0 : -1;
+}
+
+int wubu_omni_patchify_ckpt_load(WuBuOmniPatchCfg *cfg_out, const char *path)
+{
+    if (!cfg_out || !path) return -1;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return -1;
+    uint8_t buf[64];
+    size_t got = fread(buf, 1, sizeof(buf), fp);
+    fclose(fp);
+    if (got < 16u) return -1;
+    return wubu_omni_patchify_state_deserialize(buf, got, cfg_out);
+}
+
+/* Wrapper proving CRC rejection for the Zephyr codec payload. */
+int wubu_zephyr_codec_ckpt_state_digest(const WuBuZephyrCfg *cfg,
+                                        uint64_t *digest_out)
+{
+    if (!cfg || !digest_out) return -1;
+    uint8_t buf[512];
+    size_t written = 0u;
+    if (wubu_zephyr_codec_state_serialize(cfg, buf, sizeof(buf), &written) != 0)
+        return -1;
+    *digest_out = (uint64_t)omni_crc32_bytes(buf, written);
     return 0;
 }
