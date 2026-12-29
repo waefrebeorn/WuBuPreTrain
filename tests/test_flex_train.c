@@ -997,12 +997,201 @@ static void test_canvas(void) {
     wubu_canvas_destroy(&cv);
 }
 
+/* Telemetry accessor exposed by src/wubu_flex_train.c for MTP acceptance. */
+int wubu_mtp_telemetry_get(size_t head, double *out_acceptance,
+                           double *out_entropy, double *out_tv);
+
+/* ==========================================================================
+ * Boundary + finite evidence gate:
+ * GAP-0191 GAP-0221 GAP-0231 GAP-0401 GAP-0411 GAP-0421
+ * ========================================================================== */
+static void test_flex_boundary_evidence(void) {
+    printf("\n=== Flex-train boundary + finite evidence ===\n");
+
+    /* GAP-0191: empty, singleton, unaligned, non-multiple-width and
+     * capacity-limit boundary inputs for the Poincare ball helpers. */
+    double zero_vec[1] = {0.0};
+    check(wubu_flex_poincare_dist(0.25, zero_vec, zero_vec, 0) == 0.0,
+          "GAP-0191 poincare empty dimension boundary");
+    double ball_one[1] = {2.0};
+    wubu_flex_ball_project(0.25, ball_one, 1, 0.25);
+    check(isfinite(ball_one[0]) && ball_one[0] * ball_one[0] <= 0.25 + 1e-9,
+          "GAP-0191 ball project singleton boundary");
+    double unaligned_buf[9] = {0.0, 1.0, -2.0, 0.5, 0.25, -0.5, 1.5, 0.5, 0.0};
+    double *u_off = unaligned_buf + 1;
+    double *v_off = unaligned_buf + 2;
+    double d_unaligned = wubu_flex_poincare_dist(0.25, u_off, v_off, 7);
+    check(isfinite(d_unaligned) && d_unaligned >= 0.0,
+          "GAP-0191 poincare unaligned non-multiple-width edge");
+    wubu_flex_ball_project(0.25, u_off, 7, 0.72);
+    check(isfinite(u_off[6]), "GAP-0191 ball project unaligned edge");
+    double svd_mat[15] = {0.1, -0.2, 0.3, 0.4, -0.5, 0.6, 0.7, -0.8,
+                          0.9, -0.1, 0.2, -0.3, 0.4, -0.5, 0.6};
+    double svd_approx[15];
+    double svd_err = 0.0;
+    check(wubu_flex_svd_rank_k(svd_mat, 5, 3, 0, svd_approx, &svd_err, NULL) == 0 &&
+          isfinite(svd_err), "GAP-0191 svd empty rank boundary");
+    check(wubu_flex_svd_rank_k(svd_mat, 5, 3, 9, svd_approx, &svd_err, NULL) == 0 &&
+          isfinite(svd_err), "GAP-0191 svd capacity-limit rank boundary");
+    double svd_unaligned[16];
+    for (size_t i = 0; i < 16; ++i) svd_unaligned[i] = 0.25 + 0.1 * (double)(i % 5);
+    check(wubu_flex_svd_rank_k(svd_unaligned + 1, 5, 3, 2, svd_approx, &svd_err,
+                               NULL) == 0 && isfinite(svd_err),
+          "GAP-0191 svd unaligned non-multiple-width boundary");
+    check(wubu_flex_svd_rank_k(NULL, 0, 0, 1, NULL, &svd_err, NULL) != 0,
+          "GAP-0191 svd empty operand boundary");
+
+    /* GAP-0221: MLA empty/singleton/capacity-limit boundary shapes. */
+    WuBuMlaCfg mcfg;
+    wubu_mla_default_cfg(&mcfg);
+    mcfg.d_model = 8;
+    mcfg.n_heads = 2;
+    mcfg.d_head = 4;
+    mcfg.d_latent = 2;
+    mcfg.d_rope = 2;
+    mcfg.causal = 1;
+    WuBuMla mla;
+    check(wubu_mla_init(&mla, &mcfg, 7u) == 0, "GAP-0221 MLA init");
+    double mh[17];
+    for (size_t i = 0; i < 17; ++i) mh[i] = 0.05 * (double)(i % 5) - 0.1;
+    double mo[16], mlat[2], mk[8], mv[8];
+    double mbn2 = 0.0;
+    check(wubu_mla_forward(&mla, mh, 0, mo, &mbn2) != 0,
+          "GAP-0221 MLA empty sequence boundary");
+    check(wubu_mla_forward(&mla, mh, 1, mo, &mbn2) == 0 && isfinite(mbn2),
+          "GAP-0221 MLA singleton sequence boundary");
+    check(wubu_mla_forward(&mla, mh + 1, 2, mo, &mbn2) == 0,
+          "GAP-0221 MLA unaligned non-multiple-width boundary");
+    check(wubu_mla_forward(&mla, mh, SIZE_MAX, mo, &mbn2) != 0,
+          "GAP-0221 MLA capacity-limit length boundary");
+    check(wubu_mla_compress(&mla, mh + 1, mlat) == 0 &&
+          wubu_mla_expand_kv(&mla, mlat, mk, mv) == 0,
+          "GAP-0221 MLA compress/expand boundary");
+    check(wubu_mla_kv_compression_ratio(&mcfg) >= 4.0,
+          "GAP-0221 MLA capacity-limit KV ratio boundary");
+    check(wubu_mla_kv_compression_ratio(NULL) == 0.0,
+          "GAP-0221 MLA null ratio boundary");
+    wubu_mla_destroy(&mla);
+
+    /* GAP-0231: MTP empty/singleton/non-multiple/capacity-limit shapes and
+     * acceptance + entropy telemetry. */
+    WuBuMtpCfg tcfg;
+    wubu_mtp_default_cfg(&tcfg);
+    tcfg.vocab_size = 8;
+    tcfg.d_model = 4;
+    tcfg.n_heads = 3;
+    tcfg.context_window = 3;
+    WuBuMtp mtp;
+    check(wubu_mtp_init(&mtp, &tcfg, 11u) == 0, "GAP-0231 MTP init");
+    uint32_t toks[5] = {1u, 2u, 3u, 4u, 5u};
+    double tloss = 0.0, per_head[3] = {0.0, 0.0, 0.0};
+    check(wubu_mtp_forward(&mtp, toks, 0, &tloss, per_head) != 0,
+          "GAP-0231 MTP empty sequence boundary");
+    check(wubu_mtp_forward(&mtp, toks, 1, &tloss, per_head) == 0 && isfinite(tloss),
+          "GAP-0231 MTP singleton sequence boundary");
+    check(wubu_mtp_loss_and_grad(&mtp, toks, 5, &tloss, per_head) == 0,
+          "GAP-0231 MTP non-multiple horizon boundary");
+    check(wubu_mtp_adam_step(&mtp, 1e-2, 0.9, 0.999, 1e-8, 0.0) == 0,
+          "GAP-0231 MTP adam step boundary");
+    uint32_t cap_toks[2] = {1u, (uint32_t)tcfg.vocab_size + 3u};
+    check(wubu_mtp_loss_and_grad(&mtp, cap_toks, 2, &tloss, per_head) != 0,
+          "GAP-0231 MTP capacity-limit token boundary");
+    double macc = 0.0, ment = 0.0, mtv = 0.0;
+    check(wubu_mtp_telemetry_get(0, &macc, &ment, &mtv) == 0 &&
+          isfinite(macc) && macc >= 0.0 && macc <= 1.0 &&
+          isfinite(ment) && ment >= 0.0,
+          "GAP-0231 MTP acceptance + entropy telemetry boundary");
+    wubu_mtp_destroy(&mtp);
+
+    /* GAP-0401: GRPO advantages and KL boundary shapes. */
+    double adv_one[1] = {1.0};
+    double adv_out[1] = {1.0};
+    check(wubu_grpo_group_advantages(NULL, 0, 1e-8, adv_out) != 0,
+          "GAP-0401 GRPO advantage empty group boundary");
+    check(wubu_grpo_group_advantages(adv_one, 1, 1e-8, adv_out) == 0 &&
+          adv_out[0] == 0.0,
+          "GAP-0401 GRPO advantage singleton zero-variance boundary");
+    double kl_out = 0.0;
+    check(wubu_grpo_kl_divergence(adv_one, adv_one, 0, &kl_out) != 0,
+          "GAP-0401 GRPO KL empty vector boundary");
+    double p_a[2] = {0.5, 0.5}, p_b[2] = {0.25, 0.75};
+    check(wubu_grpo_kl_divergence(p_a, p_b, 2, &kl_out) == 0 && isfinite(kl_out),
+          "GAP-0401 GRPO KL boundary finite");
+
+    /* GAP-0411: GRPO policy probability/finiteness/stage boundary shapes. */
+    WuBuGrpoPolicyCfg pcfg;
+    wubu_grpo_policy_default_cfg(&pcfg);
+    pcfg.n_prompts = 2;
+    pcfg.n_values = 4;
+    pcfg.d_state = 8;
+    pcfg.c = 0.25;
+    pcfg.ball_radius_sq = 0.72;
+    pcfg.logit_scale = 8.0;
+    pcfg.init_std = 0.05;
+    WuBuGrpoPolicy pol;
+    check(wubu_grpo_policy_init(&pol, &pcfg, 5u) == 0, "GAP-0411 GRPO policy init");
+    double probs[8];
+    check(wubu_grpo_policy_probs(&pol, 0, probs) == 0,
+          "GAP-0411 GRPO policy probs boundary");
+    check(wubu_grpo_policy_probs(&pol, pcfg.n_prompts, probs) != 0,
+          "GAP-0411 GRPO policy probs capacity-limit prompt boundary");
+    check(wubu_grpo_policy_all_finite(NULL) == 0,
+          "GAP-0411 GRPO policy null all_finite boundary");
+    check(wubu_grpo_policy_all_finite(&pol) == 1,
+          "GAP-0411 GRPO policy finite boundary");
+    WuBuRewardCfg rcfg;
+    wubu_reward_default_cfg(&rcfg);
+    rcfg.n_values = 4;
+    WuBuRlPrompt rp[2];
+    for (size_t q = 0; q < 2; ++q) {
+        rp[q].left = 1u + (uint32_t)q;
+        rp[q].right = 3u;
+        rp[q].op = WUBU_REWARD_OP_ADD;
+        rp[q].target = wubu_reward_reference_value(&rp[q], rcfg.n_values);
+    }
+    WuBuGrpoStage stage;
+    memset(&stage, 0, sizeof(stage));
+    wubu_grpo_stage_default_cfg(&stage.stage);
+    stage.iterations = 0;
+    check(wubu_grpo_run_stage(&pol, rp, 2, &rcfg, &stage, NULL, NULL, NULL) != 0,
+          "GAP-0411 GRPO stage empty-iteration boundary");
+    stage.iterations = 1;
+    check(wubu_grpo_run_stage(&pol, rp, 0, &rcfg, &stage, NULL, NULL, NULL) != 0,
+          "GAP-0411 GRPO stage empty-prompt boundary");
+    wubu_grpo_policy_destroy(&pol);
+
+    /* GAP-0421: verifier reward oracle boundary + finite weight guard. */
+    WuBuRlPrompt sample;
+    sample.left = 3u;
+    sample.right = 5u;
+    sample.op = WUBU_REWARD_OP_ADD;
+    sample.target = 0u;
+    WuBuRewardBreakdown rbd;
+    check(wubu_reward_oracle(&rcfg, &sample, 0, &rbd) == 0 && isfinite(rbd.total),
+          "GAP-0421 reward oracle singleton boundary");
+    WuBuRewardCfg zero_cfg = rcfg;
+    zero_cfg.n_values = 0;
+    check(wubu_reward_oracle(&zero_cfg, &sample, 0, &rbd) != 0,
+          "GAP-0421 reward oracle empty value-space boundary");
+    check(wubu_reward_oracle(&rcfg, &sample, 2 * rcfg.n_values, &rbd) != 0,
+          "GAP-0421 reward oracle capacity-limit action boundary");
+    WuBuRewardCfg nan_cfg = rcfg;
+    nan_cfg.w_arithmetic = NAN;
+    check(wubu_reward_oracle(&nan_cfg, &sample, 0, &rbd) != 0,
+          "GAP-0421 reward oracle non-finite finite guard boundary");
+    check(wubu_reward_reference_value(&sample, rcfg.n_values) < rcfg.n_values,
+          "GAP-0421 reward reference singleton boundary");
+    check(wubu_reward_reference_value(&sample, 0) == 0,
+          "GAP-0421 reward reference empty boundary");
+}
+
 int main(void) {
     test_mla();
     test_mtp();
     test_grpo();
     test_grpo_unseen_prompts();
     test_canvas();
+    test_flex_boundary_evidence();
     printf("\n=== test_flex_train summary: %d checks, %d failed ===\n",
            g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;

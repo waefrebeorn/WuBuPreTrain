@@ -1056,6 +1056,104 @@ static void test_runtime_checkpoint_hooks(void)
     (void)rm_rf(dir);
 }
 
+/* ---------------- Test 11: boundary shapes ---------------- */
+
+static void test_boundary_shapes(void)
+{
+    printf("[Test 11] Boundary shapes (empty, singleton, unaligned, capacity)\n");
+    char dir[512];
+    make_test_dir(dir, sizeof(dir), "boundary");
+
+    WuBuKVFSPagerConfig cfg;
+    wubu_kvfs_pager_default_config(&cfg, 1u, 5u);
+    snprintf(cfg.dir_path, sizeof(cfg.dir_path), "%s", dir);
+    cfg.d_model = 5u;          /* non-multiple-width width */
+    cfg.page_tokens = 3u;      /* unaligned non-power-of-two capacity */
+    cfg.max_ctx = 9u;          /* exactly three pages: capacity limit */
+    cfg.max_gen = 9u;
+    cfg.ram_page_budget = 2u;
+    cfg.prefetch_depth = 0u;
+    cfg.quant_mode = WUBU_KVFS_PAGER_QUANT_INT8;
+    cfg.journal_enabled = true;
+    cfg.sync_on_write = false;
+    cfg.recover_on_open = true;
+
+    WuBuKVFSPager p;
+    CHECK(wubu_kvfs_pager_open(&p, &cfg) == 0, "boundary open empty pager");
+    CHECK(wubu_kvfs_pager_scan(&p) == 0, "boundary scan empty pager");
+    WuBuKVFSPagerRecoveryReport rr;
+    CHECK(wubu_kvfs_pager_recover(&cfg, &rr) == 0 && rr.records_scanned == 0u,
+          "boundary recover empty journal");
+
+    float k[9u * 5u], v[9u * 5u];
+    fill_vectors(k, v, 9u, 5u, 4u);
+    uint64_t pos = 99u;
+    CHECK(wubu_kvfs_pager_append_tokens(&p, 0u, k, v, 0u, &pos) != 0,
+          "boundary empty append rejected");
+    CHECK(wubu_kvfs_pager_append_tokens(&p, 0u, k, v, 1u, &pos) == 0 && pos == 0u,
+          "boundary singleton append token");
+    CHECK(wubu_kvfs_pager_append_tokens(&p, 0u, k, v, 8u, &pos) == 0 && pos == 1u,
+          "boundary unaligned append fills capacity");
+    CHECK(wubu_kvfs_pager_append_tokens(&p, 0u, k, v, 1u, NULL) != 0,
+          "boundary capacity-limit append rejected");
+    CHECK(wubu_kvfs_pager_flush(&p) == 0, "boundary flush unaligned pages");
+
+    CHECK(wubu_kvfs_pager_index_build(&p, 0u) == 0,
+          "boundary index_build unaligned corpus");
+    uint32_t pages[4];
+    float dists[4];
+    WuBuKVFSPagerRetrieveResult meta;
+    CHECK(wubu_kvfs_pager_retrieve(&p, 0u, k, 3u, pages, dists, &meta) == 0 &&
+          meta.returned == 3u, "boundary retrieve top_k at capacity");
+    CHECK(wubu_kvfs_pager_retrieve(&p, 0u, k, 99u, pages, dists, &meta) == 0 &&
+          meta.returned == 3u, "boundary retrieve capacity-limit top_k");
+    CHECK(wubu_kvfs_pager_prefetch(&p, 0u, 0u, 0u) == 0,
+          "boundary prefetch depth zero");
+    CHECK(wubu_kvfs_pager_prefetch(&p, 0u, 99u, 2u) == 0,
+          "boundary prefetch past last page");
+    CHECK(!wubu_kvfs_pager_cache_contains(&p, 0u, 99u),
+          "boundary cache_contains out-of-range page");
+    CHECK(wubu_kvfs_pager_compact(&p) == 0, "boundary compact cache");
+    CHECK(!wubu_kvfs_pager_cache_contains(&p, 0u, 0u),
+          "boundary cache_contains cleared after compact");
+    CHECK(wubu_kvfs_pager_scan(&p) == 0, "boundary scan unaligned pages");
+    WuBuKVFSPagerPageInfo info;
+    CHECK(wubu_kvfs_pager_page_info(&p, 0u, 2u, &info) == 0 && info.token_count == 3u,
+          "boundary page_info last capacity page");
+    wubu_kvfs_pager_close(&p);
+    (void)rm_rf(dir);
+
+    /* Bench-needle boundary: empty haystack rejected, singleton + unaligned ok. */
+    char bdir[512];
+    make_test_dir(bdir, sizeof(bdir), "boundary_bench");
+    WuBuKVFSPagerConfig bcfg;
+    wubu_kvfs_pager_default_config(&bcfg, 1u, 4u);
+    snprintf(bcfg.dir_path, sizeof(bcfg.dir_path), "%s", bdir);
+    bcfg.d_model = 4u;
+    bcfg.page_tokens = 1u;
+    bcfg.max_ctx = 2u;
+    bcfg.journal_enabled = false;
+    bcfg.sync_on_write = false;
+    bcfg.recover_on_open = false;
+    WuBuKVFSPagerNeedleConfig ncfg;
+    memset(&ncfg, 0, sizeof(ncfg));
+    ncfg.haystack_tokens = 0u;
+    ncfg.n_queries = 1u;
+    ncfg.seed = 42u;
+    WuBuKVFSPagerNeedleReport rep;
+    CHECK(wubu_kvfs_pager_bench_needle(&bcfg, &ncfg, &rep) != 0,
+          "boundary bench_needle empty haystack rejected");
+    ncfg.haystack_tokens = 1u;
+    ncfg.needle_tokens = 1u;
+    CHECK(wubu_kvfs_pager_bench_needle(&bcfg, &ncfg, &rep) == 0 && rep.pages == 1u,
+          "boundary bench_needle singleton haystack");
+    ncfg.haystack_tokens = 3u;
+    ncfg.n_queries = 2u;
+    CHECK(wubu_kvfs_pager_bench_needle(&bcfg, &ncfg, &rep) == 0,
+          "boundary bench_needle unaligned haystack");
+    (void)rm_rf(bdir);
+}
+
 int main(void)
 {
     test_crc_and_geometry();
@@ -1068,6 +1166,7 @@ int main(void)
     test_crc_corruption_detection();
     test_needle_benchmark();
     test_runtime_checkpoint_hooks();
+    test_boundary_shapes();
 
     printf("\n=== WuBuKVFS Pager Test Summary: %d passed, %d failed ===\n",
            g_pass, g_fail);

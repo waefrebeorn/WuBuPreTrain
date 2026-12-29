@@ -125,6 +125,7 @@ static const char *best_isa_name(void)
 
 /* Forward declarations of test sections. */
 static void test_dispatch_and_primitives(void);
+static void test_kernel_boundary_edges(void);
 static void test_hyperbolic_forward(void);
 static void test_hyperbolic_gradients(void);
 static void test_q8_0(void);
@@ -236,6 +237,186 @@ static void test_dispatch_and_primitives(void)
     }
 
     wubu_kernel_set_forced_isa(orig);
+}
+
+/* Boundary matrix: empty (n=0), singleton (n=1), unaligned (offset-by-one
+ * pointers), non-multiple-width shapes, and capacity-limit overflow shapes
+ * for every dispatched kernel family in src/wubu_kernels.c. */
+static void test_kernel_boundary_edges(void)
+{
+    printf("\n=== 1b. Kernel boundary/edge coverage ===\n");
+    Rng rng = {0x9e3779b97f4a7c15ULL};
+    float buf[1024 + 8];
+    fill_random(&rng, buf, sizeof(buf) / sizeof(buf[0]), -0.75f, 0.75f);
+    float *ua = buf + 1; /* unaligned by one float */
+    float *ub = buf + 3;
+    float out[1024 + 8];
+
+    /* --- GAP-0001/0002 boundary: wubu_kdot_f32, wubu_kaxpy_f32,
+     * wubu_knorm2_f32 over empty, singleton, unaligned, non-multiple-width
+     * and capacity-limit extremes. --- */
+    CHECK(wubu_kdot_f32(ua, ub, 0u) == 0.0f, "dot empty boundary");
+    CHECK(isfinite(wubu_kdot_f32(ua, ub, 1u)), "dot singleton boundary");
+    CHECK(isfinite(wubu_kdot_f32(ua, ub, 17u)), "dot non-multiple unaligned boundary");
+    wubu_kaxpy_f32(0.5f, ua, ub, 0u);   /* empty boundary */
+    wubu_kaxpy_f32(0.5f, ua, ub, 1u);   /* singleton boundary */
+    wubu_kaxpy_f32(0.5f, ua, ub, 17u);  /* non-multiple unaligned boundary */
+    CHECK(isfinite(wubu_knorm2_f32(ua, 0u)), "norm2 empty boundary");
+    CHECK(isfinite(wubu_knorm2_f32(ua, 1u)), "norm2 singleton boundary");
+    CHECK(isfinite(wubu_knorm2_f32(ua, 17u)), "norm2 non-multiple unaligned boundary");
+    buf[0] = FLT_MAX; buf[1] = FLT_MAX;
+    CHECK(isfinite(wubu_kdot_f32(ua, ub, 2u)), "dot capacity-limit extreme boundary");
+    CHECK(isfinite(wubu_knorm2_f32(ua, 2u)), "norm2 capacity-limit extreme boundary");
+
+    /* --- GAP-0011/0012 boundary: wubu_kgemm_tile_shape, wubu_kmatmul_f32,
+     * wubu_kcached_gemm_f32 over empty, singleton, unaligned, non-multiple
+     * and capacity-limit shapes. --- */
+    WuBuKGemmCfg cfg;
+    CHECK(wubu_kgemm_tile_shape(0u, 4u, 4u, 4096u, 65536u, &cfg) != 0,
+          "tile_shape empty boundary");
+    CHECK(wubu_kgemm_tile_shape(1u, 1u, 1u, 4096u, 65536u, &cfg) == 0,
+          "tile_shape singleton boundary");
+    CHECK(wubu_kgemm_tile_shape(SIZE_MAX, 4u, 4u, 4096u, 65536u, &cfg) != 0,
+          "tile_shape capacity-limit boundary");
+    CHECK(wubu_kmatmul_f32(0u, 4u, 4u, ua, false, ub, false, out, false) != 0,
+          "matmul empty boundary");
+    CHECK(wubu_kmatmul_f32(1u, 1u, 1u, ua, false, ub, false, out, false) == 0,
+          "matmul singleton unaligned boundary");
+    CHECK(wubu_kmatmul_f32(13u, 17u, 19u, ua, false, ub, false, out, false) == 0,
+          "matmul non-multiple unaligned boundary");
+    CHECK(wubu_kmatmul_f32(SIZE_MAX, 4u, 4u, ua, false, ub, false, out, false) != 0,
+          "matmul capacity-limit boundary");
+    CHECK(wubu_kgemm_tile_shape(13u, 17u, 19u, 32768u, 262144u, &cfg) == 0,
+          "tile_shape restore boundary");
+    CHECK(wubu_kcached_gemm_f32(0u, 4u, 4u, ua, false, ub, false, out, false, &cfg) != 0,
+          "cached_gemm empty boundary");
+    CHECK(wubu_kcached_gemm_f32(1u, 1u, 1u, ua, false, ub, false, out, false, &cfg) == 0,
+          "cached_gemm singleton boundary");
+    CHECK(wubu_kcached_gemm_f32(13u, 17u, 19u, ua, false, ub, false, out, false, &cfg) == 0,
+          "cached_gemm non-multiple unaligned boundary");
+    CHECK(wubu_kcached_gemm_f32(SIZE_MAX, 4u, 4u, ua, false, ub, false, out, false, &cfg) != 0,
+          "cached_gemm capacity-limit boundary");
+
+    /* --- GAP-0021/0022 boundary: wubu_kmatvec_q8_0, wubu_kmatvec_q4_k,
+     * wubu_kmatvec_fp16, wubu_kdot_q4_k over empty, singleton, unaligned,
+     * non-multiple and capacity-limit shapes. --- */
+    WuBuBlockQ8_0 q8w[8];
+    WuBuBlockQ4_K q4w[4];
+    WuBuBlockFP16 fpw[8];
+    float qx[512];
+    fill_random(&rng, qx, 512u, -1.0f, 1.0f);
+    CHECK(wubu_kquantize_q8_0(qx, q8w, 128u) == 0, "q8 pack boundary");
+    CHECK(wubu_kquantize_q4_k(qx, q4w, 256u) == 0, "q4 pack boundary");
+    CHECK(wubu_kquantize_fp16(qx, fpw, 128u) == 0, "fp16 pack boundary");
+    CHECK(wubu_kmatvec_q8_0(q8w, qx, out, 0u, 32u, false) != 0,
+          "q8 matvec empty boundary");
+    CHECK(wubu_kmatvec_q8_0(q8w, qx + 1, out, 1u, 32u, false) == 0,
+          "q8 matvec singleton unaligned boundary");
+    CHECK(wubu_kmatvec_q8_0(q8w, qx, out, 1u, 48u, false) != 0,
+          "q8 matvec non-multiple boundary");
+    CHECK(wubu_kmatvec_q8_0(q8w, qx, out, SIZE_MAX, 32u, false) != 0,
+          "q8 matvec capacity-limit boundary");
+    CHECK(wubu_kmatvec_q4_k(q4w, qx, out, 0u, 256u, false) != 0,
+          "q4 matvec empty boundary");
+    CHECK(wubu_kmatvec_q4_k(q4w, qx + 1, out, 1u, 256u, false) == 0,
+          "q4 matvec singleton unaligned boundary");
+    CHECK(wubu_kmatvec_q4_k(q4w, qx, out, 1u, 32u, false) != 0,
+          "q4 matvec non-multiple boundary");
+    CHECK(wubu_kmatvec_q4_k(q4w, qx, out, SIZE_MAX, 256u, false) != 0,
+          "q4 matvec capacity-limit boundary");
+    CHECK(wubu_kmatvec_fp16(fpw, qx, out, 0u, 32u, false) != 0,
+          "fp16 matvec empty boundary");
+    CHECK(wubu_kmatvec_fp16(fpw, qx + 1, out, 1u, 32u, false) == 0,
+          "fp16 matvec singleton unaligned boundary");
+    CHECK(wubu_kmatvec_fp16(fpw, qx, out, 1u, 48u, false) != 0,
+          "fp16 matvec non-multiple boundary");
+    CHECK(wubu_kmatvec_fp16(fpw, qx, out, SIZE_MAX, 32u, false) != 0,
+          "fp16 matvec capacity-limit boundary");
+    CHECK(wubu_kdot_q4_k(q4w, qx, 0u) == 0.0f, "dot_q4_k empty boundary");
+    CHECK(isfinite(wubu_kdot_q4_k(q4w, qx + 1, WUBU_QK_K)),
+          "dot_q4_k singleton unaligned boundary");
+
+    /* --- GAP-0031/0032 boundary: wubu_kmobius_add_f32,
+     * wubu_kmobius_add_norm2_f32, wubu_kparallel_transport_f32,
+     * wubu_kexp_map_zero_f32 over empty, singleton, unaligned, non-multiple
+     * and capacity-limit extremes. --- */
+    float ball[600];
+    fill_ball(&rng, ball, 600u, 1.0f, 0.5f);
+    float *ba = ball + 1;
+    float *bb = ball + 9;
+    wubu_kmobius_add_f32(0.5f, ba, bb, out, 0u);  /* empty boundary */
+    wubu_kmobius_add_f32(0.5f, ba, bb, out, 1u);  /* singleton boundary */
+    wubu_kmobius_add_f32(0.5f, ba, bb, out, 17u); /* non-multiple unaligned boundary */
+    CHECK(isfinite(out[16]), "mobius_add non-multiple unaligned boundary");
+    CHECK(wubu_kmobius_add_norm2_f32(0.5f, ba, bb, out, 0u) == 0.0f,
+          "mobius_norm2 empty boundary");
+    CHECK(isfinite(wubu_kmobius_add_norm2_f32(0.5f, ba, bb, out, 1u)),
+          "mobius_norm2 singleton unaligned boundary");
+    CHECK(isfinite(wubu_kmobius_add_norm2_f32(0.5f, ba, bb, out, 17u)),
+          "mobius_norm2 non-multiple unaligned boundary");
+    CHECK(isfinite(wubu_kmobius_add_norm2_f32(FLT_MAX, ba, bb, out, 17u)),
+          "mobius_norm2 capacity-limit extreme curvature boundary");
+    CHECK(wubu_kmobius_add_norm2_exp_f32(0.5f, ba, bb, out, 0u) == 0.0f,
+          "mobius_exp empty boundary");
+    CHECK(isfinite(wubu_kmobius_add_norm2_exp_f32(0.5f, ba, bb, out, 17u)),
+          "mobius_exp non-multiple unaligned boundary");
+    wubu_kparallel_transport_f32(0.5f, ba, bb, ba, out, 0u);  /* empty boundary */
+    wubu_kparallel_transport_f32(0.5f, ba, bb, ba, out, 1u);  /* singleton boundary */
+    wubu_kparallel_transport_f32(0.5f, ba, bb, ba, out, 17u); /* non-multiple boundary */
+    CHECK(isfinite(out[16]), "transport non-multiple unaligned boundary");
+    wubu_kexp_map_zero_f32(0.5f, ba, out, 0u);  /* empty boundary */
+    wubu_kexp_map_zero_f32(0.5f, ba, out, 1u);  /* singleton boundary */
+    wubu_kexp_map_zero_f32(0.5f, ba, out, 17u); /* non-multiple unaligned boundary */
+    CHECK(isfinite(out[16]), "exp_map_zero non-multiple unaligned boundary");
+
+    /* --- GAP-0041/0042 boundary: wubu_krmsnorm_f32,
+     * wubu_kfused_rmsnorm_swiglu_f32, wubu_kswiglu_bwd_f32 over empty,
+     * singleton, unaligned, non-multiple and capacity-limit shapes. --- */
+    wubu_krmsnorm_f32(ua, ub, out, 0u, 1e-5f);    /* empty boundary */
+    wubu_krmsnorm_f32(ua, ub, out, 1u, 1e-5f);    /* singleton boundary */
+    wubu_krmsnorm_f32(ua, ub, out, 17u, 0.0f);    /* non-multiple unaligned eps=0 */
+    CHECK(isfinite(out[16]), "rmsnorm non-multiple unaligned boundary");
+    wubu_kfused_rmsnorm_swiglu_f32(ua, ub, ua, ub, out, 0u, 1e-5f);  /* empty boundary */
+    wubu_kfused_rmsnorm_swiglu_f32(ua, ub, ua, ub, out, 1u, 1e-5f);  /* singleton boundary */
+    wubu_kfused_rmsnorm_swiglu_f32(ua, ub, ua, ub, out, 17u, 1e-5f); /* non-multiple boundary */
+    CHECK(isfinite(out[16]), "fused_rmsnorm_swiglu non-multiple unaligned boundary");
+    CHECK(isfinite(wubu_kfused_rmsnorm_swiglu_f32_rrms(ua, ub, ua, ub, out, 17u, 1e-5f)),
+          "fused_rmsnorm_swiglu rrms non-multiple boundary");
+    float dg[17], du[17];
+    wubu_kswiglu_bwd_f32(ua, ub, ua, dg, du, 17u); /* non-multiple unaligned boundary */
+    CHECK(isfinite(dg[16]) && isfinite(du[16]), "swiglu_bwd non-multiple boundary");
+    wubu_kswiglu_bwd_f32(ua, ub, ua, dg, du, 0u);  /* empty boundary */
+
+    /* --- GAP-0851/0852 boundary: wubu_kquantize_q8_0, wubu_kquantize_q4_k,
+     * wubu_kdequantize_q4_k over empty, non-multiple, capacity-limit and
+     * NaN (finite-guard) inputs. --- */
+    CHECK(wubu_kquantize_q8_0(qx, q8w, 0u) == 0, "quantize_q8 empty boundary");
+    CHECK(wubu_kquantize_q8_0(qx, q8w, 17u) != 0, "quantize_q8 non-multiple boundary");
+    CHECK(wubu_kquantize_q8_0(qx, q8w, SIZE_MAX) != 0, "quantize_q8 capacity-limit boundary");
+    CHECK(wubu_kquantize_q4_k(qx, q4w, 0u) == 0, "quantize_q4 empty boundary");
+    CHECK(wubu_kquantize_q4_k(qx, q4w, 17u) != 0, "quantize_q4 non-multiple boundary");
+    CHECK(wubu_kdequantize_q4_k(q4w, out, 0u) == 0, "dequantize_q4 empty boundary");
+    CHECK(wubu_kdequantize_q4_k(q4w, out, 17u) != 0, "dequantize_q4 non-multiple boundary");
+    float nanbuf[256];
+    for (int i = 0; i < 256; i++) nanbuf[i] = NAN;
+    CHECK(wubu_kquantize_q8_0(nanbuf, q8w, 32u) != 0, "quantize_q8 NaN boundary");
+    CHECK(wubu_kquantize_q4_k(nanbuf, q4w, 256u) != 0, "quantize_q4 NaN boundary");
+
+    /* --- VNNI4 packed q8 and int8 VNNI GEMM boundary checks. --- */
+    WuBuBlockQ8Vnni4 vnni4[4];
+    CHECK(wubu_kpack_q8_0_vnni4(q8w, vnni4, 128u) == 0, "vnni4 pack boundary");
+    CHECK(isfinite(wubu_kdot_q8_0_vnni4(vnni4, qx, 32u)), "vnni4 dot singleton boundary");
+    CHECK(wubu_kdot_q8_0_vnni4(vnni4, qx, 0u) == 0.0f, "vnni4 dot empty boundary");
+    CHECK(wubu_kmatvec_q8_0_vnni4(vnni4, qx, out, 1u, 48u, false) != 0,
+          "vnni4 matvec non-multiple boundary");
+    uint8_t ia[16];
+    int8_t ib[16];
+    int32_t ic[16];
+    for (int i = 0; i < 16; i++) { ia[i] = (uint8_t)(i * 7 + 3); ib[i] = (int8_t)(i - 8); }
+    CHECK(wubu_kint8_gemm_f32(0u, 4u, 4u, ia, 4u, ib, 4u, ic, false) != 0,
+          "int8_gemm empty boundary");
+    CHECK(wubu_kint8_gemm_f32(4u, 4u, 4u, ia, 4u, ib, 4u, ic, false) == 0,
+          "int8_gemm singleton boundary");
 }
 
 static void test_hyperbolic_forward(void)
@@ -2080,6 +2261,7 @@ int main(int argc, char **argv)
     }
     printf("=== WuBu Wave 8C Kernel Suite (35 W2500 upgrades) ===\n");
     test_dispatch_and_primitives();
+    test_kernel_boundary_edges();
     test_hyperbolic_forward();
     test_hyperbolic_gradients();
     test_q8_0();

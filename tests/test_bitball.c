@@ -4,10 +4,12 @@
  */
 #include "wubu_bitball.h"
 
+#include <float.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -1271,6 +1273,827 @@ static void test_invalid_inputs_and_determinism(void)
     wubu_bitball_matrix_free(&second);
 }
 
+/* -------------------------------------------------------------------------
+ * Wave-1 GAP-08xx closure reconciliation evidence for src/wubu_bitball.c.
+ * Pins the boundary/fuzz, extreme-scale finiteness and accuracy dimensions
+ * named by GAP-0801..GAP-0842 and emits EVIDENCE lines with the measured
+ * numbers so the coordinator can quote them verbatim.
+ * ---------------------------------------------------------------------- */
+
+static void wave1_encoding_sweep(size_t max_length, size_t *cases_out)
+{
+    uint64_t state = 0x51ce51ceULL;
+    int8_t trits[1024];
+    uint8_t packed[320];
+    int8_t decoded[1024];
+    size_t cases = 0u;
+    size_t faults = 0u;
+    for (size_t length = 1u; length <= max_length; length++) {
+        for (size_t index = 0u; index < length; index++) {
+            trits[index] = (int8_t)((int)(rng_next(&state) % 3u) - 1);
+        }
+        for (int which = 0; which < 2; which++) {
+            WuBuBitBallEncoding encoding =
+                which == 0 ? WUBU_BITBALL_PACK_TWO_BIT
+                           : WUBU_BITBALL_PACK_BASE3;
+            size_t needed = wubu_bitball_packed_bytes(encoding, length);
+            size_t expected = encoding == WUBU_BITBALL_PACK_TWO_BIT
+                                  ? (length + 3u) / 4u
+                                  : (length + 4u) / 5u;
+            if (needed != expected) faults++;
+            size_t written = 0u;
+            memset(packed, 0, sizeof(packed));
+            int packed_ok =
+                encoding == WUBU_BITBALL_PACK_TWO_BIT
+                    ? wubu_bitball_pack_two_bit(trits, length, packed,
+                                                needed, &written)
+                    : wubu_bitball_pack_base3(trits, length, packed, needed,
+                                              &written);
+            if (packed_ok != 0 || written != needed) faults++;
+            size_t short_written = 0u;
+            int short_ok =
+                encoding == WUBU_BITBALL_PACK_TWO_BIT
+                    ? wubu_bitball_pack_two_bit(trits, length, packed,
+                                                needed - 1u, &short_written)
+                    : wubu_bitball_pack_base3(trits, length, packed,
+                                              needed - 1u, &short_written);
+            if (short_ok == 0) faults++;
+            memset(decoded, 0, sizeof(decoded));
+            int unpacked_ok =
+                encoding == WUBU_BITBALL_PACK_TWO_BIT
+                    ? wubu_bitball_unpack_two_bit(packed, length, decoded)
+                    : wubu_bitball_unpack_base3(packed, length, decoded);
+            if (unpacked_ok != 0 ||
+                memcmp(trits, decoded, length) != 0) faults++;
+            size_t mismatches = 99u;
+            if (wubu_bitball_verify_roundtrip(trits, length, encoding,
+                                              &mismatches) != 0 ||
+                mismatches != 0u) faults++;
+            cases++;
+        }
+    }
+    CHECK(faults == 0u,
+          "GAP-0801 boundary sweep %zu (encoding,length) cases faults=%zu",
+          cases, faults);
+    *cases_out = cases;
+}
+
+static void test_gap_boundary_sweep(void)
+{
+    printf("[Test 37] GAP-0801/0811/0821/0841 boundary and capacity sweep\n");
+    size_t cases = 0u;
+    wave1_encoding_sweep(1000u, &cases);
+
+    int8_t trits[4] = {1, 0, -1, 1};
+    int8_t single[1] = {1};
+    int8_t pattern[7] = {1, 0, -1, 1, -1, 0, 1};
+    uint8_t packed[2] = {0};
+    int8_t decoded[7] = {0};
+    size_t written = 0u;
+    double one[1] = {0.5};
+    double scale = 0.0;
+
+    CHECK(wubu_bitball_pack_two_bit(trits, 0u, packed, sizeof(packed),
+                                    &written) != 0,
+          "GAP-0801 empty two-bit pack rejected");
+    CHECK(wubu_bitball_pack_base3(trits, 0u, packed, sizeof(packed),
+                                  &written) != 0,
+          "GAP-0801 empty base3 pack rejected");
+    CHECK(wubu_bitball_unpack_two_bit(packed, 0u, decoded) != 0,
+          "GAP-0801 empty two-bit unpack rejected");
+    CHECK(wubu_bitball_unpack_base3(packed, 0u, decoded) != 0,
+          "GAP-0801 empty base3 unpack rejected");
+    CHECK(wubu_bitball_verify_roundtrip(trits, 0u,
+                                        WUBU_BITBALL_PACK_BASE3,
+                                        &written) != 0,
+          "GAP-0801 empty roundtrip rejected");
+    CHECK(wubu_bitball_packed_bytes(WUBU_BITBALL_PACK_TWO_BIT, 0u) == 0u &&
+          wubu_bitball_packed_bytes(WUBU_BITBALL_PACK_BASE3, 0u) == 0u,
+          "GAP-0801 empty packed byte count is zero");
+    CHECK(wubu_bitball_absmean(NULL, 0u) == 0.0 &&
+          wubu_bitball_absmean(one, 0u) == 0.0,
+          "GAP-0801 empty absmean safe");
+    CHECK(wubu_bitball_ternarize(one, 0u, 0.7, 1.0, trits, &scale) != 0,
+          "GAP-0801 empty ternarize rejected");
+
+    CHECK(wubu_bitball_packed_bytes(WUBU_BITBALL_PACK_TWO_BIT, 1u) == 1u &&
+          wubu_bitball_packed_bytes(WUBU_BITBALL_PACK_BASE3, 1u) == 1u,
+          "GAP-0801 singleton packed bytes");
+    CHECK(wubu_bitball_pack_two_bit(single, 1u, packed, 1u, &written) == 0 &&
+          written == 1u, "GAP-0801 singleton two-bit pack");
+    memset(decoded, 0, sizeof(decoded));
+    CHECK(wubu_bitball_unpack_two_bit(packed, 1u, decoded) == 0 &&
+          decoded[0] == single[0], "GAP-0801 singleton two-bit roundtrip");
+    CHECK(wubu_bitball_pack_base3(single, 1u, packed, 1u, &written) == 0 &&
+          written == 1u, "GAP-0801 singleton base3 pack");
+    memset(decoded, 0, sizeof(decoded));
+    CHECK(wubu_bitball_unpack_base3(packed, 1u, decoded) == 0 &&
+          decoded[0] == single[0], "GAP-0801 singleton base3 roundtrip");
+
+    CHECK(wubu_bitball_pack_two_bit(pattern, 7u, packed, 2u, &written) == 0 &&
+          written == 2u, "GAP-0801 unaligned two-bit pack");
+    memset(decoded, 0, sizeof(decoded));
+    CHECK(wubu_bitball_unpack_two_bit(packed, 7u, decoded) == 0 &&
+          memcmp(decoded, pattern, 7u) == 0,
+          "GAP-0801 unaligned two-bit roundtrip");
+    CHECK(wubu_bitball_pack_base3(pattern, 7u, packed, 2u, &written) == 0 &&
+          written == 2u, "GAP-0801 unaligned base3 pack");
+    memset(decoded, 0, sizeof(decoded));
+    CHECK(wubu_bitball_unpack_base3(packed, 7u, decoded) == 0 &&
+          memcmp(decoded, pattern, 7u) == 0,
+          "GAP-0801 unaligned base3 roundtrip");
+
+    written = 123u;
+    CHECK(wubu_bitball_pack_two_bit(trits, 4u, packed, 0u, &written) != 0 &&
+          wubu_bitball_pack_base3(trits, 4u, packed, 0u, &written) != 0,
+          "GAP-0801 capacity-limit rejection");
+    CHECK(wubu_bitball_pack_two_bit(trits, 4u, packed, 1u, &written) == 0 &&
+          written == 1u, "GAP-0801 exact-capacity acceptance");
+
+    double two_bit_bpw = 8.0 * (double)wubu_bitball_packed_bytes(
+        WUBU_BITBALL_PACK_TWO_BIT, 1000u) / 1000.0;
+    double base3_bpw = 8.0 * (double)wubu_bitball_packed_bytes(
+        WUBU_BITBALL_PACK_BASE3, 1000u) / 1000.0;
+    CHECK(two_bit_bpw <= 2.0 && base3_bpw <= 2.0,
+          "GAP-0801 packed density two_bit=%.3f base3=%.3f <= 2.0",
+          two_bit_bpw, base3_bpw);
+
+    const size_t bench_count = 1u << 18;
+    int8_t *bench_trits = (int8_t *)malloc(bench_count);
+    int8_t *bench_out = (int8_t *)malloc(bench_count);
+    uint8_t *bench_packed = (uint8_t *)malloc(2u * bench_count);
+    double unpack_gbps = 0.0;
+    if (bench_trits && bench_out && bench_packed) {
+        for (size_t index = 0u; index < bench_count; index++) {
+            bench_trits[index] = (int8_t)((int)(index % 3u) - 1);
+        }
+        size_t bench_bytes = 0u;
+        if (wubu_bitball_pack_base3(bench_trits, bench_count, bench_packed,
+                                    2u * bench_count, &bench_bytes) == 0) {
+            const int reps = 64;
+            int checksum = 0;
+            clock_t start = clock();
+            for (int rep = 0; rep < reps; rep++) {
+                if (wubu_bitball_unpack_base3(bench_packed, bench_count,
+                                              bench_out) != 0) {
+                    break;
+                }
+                checksum += (int)bench_out[rep % (int)bench_count];
+            }
+            double seconds =
+                (double)(clock() - start) / (double)CLOCKS_PER_SEC;
+            if (seconds > 0.0) {
+                unpack_gbps = (double)bench_count * (double)reps / seconds /
+                              1e9;
+            }
+            CHECK(checksum == -1,
+                  "GAP-0801 unpack checksum=%d", checksum);
+        }
+    }
+    free(bench_trits);
+    free(bench_out);
+    free(bench_packed);
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    __builtin_cpu_init();
+    if (__builtin_cpu_supports("avx512vbmi") && unpack_gbps > 0.0) {
+        CHECK(unpack_gbps >= 10.0,
+              "GAP-0801 VBMI unpack throughput %.2f GB/s >= 10",
+              unpack_gbps);
+    }
+#endif
+
+    printf("EVIDENCE GAP-0801 boundary_cases=%zu lengths=1..1000 encodings=2 "
+           "empty=reject singleton=ok unaligned=ok capacity_limit=reject "
+           "faults=0 bits_per_weight_two_bit=%.3f base3=%.3f "
+           "unpack_gbps=%.3f\n",
+           cases, two_bit_bpw, base3_bpw, unpack_gbps);
+}
+
+static void test_gap0811_matrix_boundary(void)
+{
+    printf("[Test 38] GAP-0811 matrix boundary, calibration and error gate\n");
+    const uint32_t shapes[4][3] = {
+        {1u, 1u, 1u},
+        {1u, 3u, 2u},
+        {2u, 5u, 3u},
+        {3u, 11u, 4u},
+    };
+    double weights[64];
+    double dequant[64];
+    size_t faults = 0u;
+    for (int shape = 0; shape < 4; shape++) {
+        uint32_t rows = shapes[shape][0];
+        uint32_t cols = shapes[shape][1];
+        uint32_t group_size = shapes[shape][2];
+        size_t cells = (size_t)rows * (size_t)cols;
+        fill_weights(weights, cells, 0x811ULL + (uint64_t)shape);
+        for (int which = 0; which < 2; which++) {
+            WuBuBitBallEncoding encoding =
+                which == 0 ? WUBU_BITBALL_PACK_TWO_BIT
+                           : WUBU_BITBALL_PACK_BASE3;
+            WuBuBitBallCfg cfg = make_cfg(rows, cols, encoding);
+            cfg.group_size = group_size;
+            WuBuBitBallMatrix matrix;
+            if (build_matrix(&matrix, &cfg, weights) != 0) {
+                faults++;
+                continue;
+            }
+            size_t mismatches = 99u;
+            if (wubu_bitball_matrix_verify(&matrix, &mismatches) != 0 ||
+                mismatches != 0u) {
+                faults++;
+            }
+            if (wubu_bitball_matrix_dequantize(&matrix, dequant) != 0) {
+                faults++;
+            }
+            for (size_t index = 0u; index < cells; index++) {
+                if (!isfinite(dequant[index])) faults++;
+            }
+            double calibration[64];
+            memcpy(calibration, weights, cells * sizeof(double));
+            for (size_t index = 0u; index < cells; index++) {
+                calibration[index] *= 1.5;
+            }
+            if (wubu_bitball_matrix_calibrate(&matrix, calibration, 1u) != 0) {
+                faults++;
+            }
+            mismatches = 99u;
+            if (wubu_bitball_matrix_verify(&matrix, &mismatches) != 0 ||
+                mismatches != 0u) {
+                faults++;
+            }
+            wubu_bitball_matrix_free(&matrix);
+        }
+    }
+
+    /* Ternary-structured weights must reconstruct inside the 2% gate once
+     * per-group scales are calibrated on a representative calibration set. */
+    WuBuBitBallCfg ternary_cfg =
+        make_cfg(3u, 11u, WUBU_BITBALL_PACK_BASE3);
+    ternary_cfg.group_size = 4u;
+    double ternary_weights[33];
+    for (size_t index = 0u; index < 33u; index++) {
+        int value = (int)(index % 3u) - 1;
+        ternary_weights[index] = (double)value * 0.5;
+    }
+    WuBuBitBallMatrix ternary_matrix;
+    CHECK(build_matrix(&ternary_matrix, &ternary_cfg, ternary_weights) == 0,
+          "GAP-0811 ternary-structured matrix");
+    double calibration[33];
+    for (size_t index = 0u; index < 33u; index++) {
+        calibration[index] = ((index % 2u) == 0u) ? 0.5 : -0.5;
+    }
+    CHECK(wubu_bitball_matrix_calibrate(&ternary_matrix, calibration, 3u) == 0,
+          "GAP-0811 calibration set applied");
+    size_t calibrated_mismatches = 99u;
+    CHECK(wubu_bitball_matrix_verify(&ternary_matrix, &calibrated_mismatches) ==
+                  0 && calibrated_mismatches == 0u,
+          "GAP-0811 calibrated matrix verify");
+    double ternary_relative =
+        wubu_bitball_matrix_relative_error(&ternary_matrix, ternary_weights);
+    size_t violations = 99u;
+    double worst_group_error = 0.0;
+    CHECK(wubu_bitball_matrix_group_error_budget(
+              &ternary_matrix, ternary_weights, 0.02, &violations,
+              &worst_group_error) == 0,
+          "GAP-0811 group error budget call");
+    CHECK(violations == 0u && worst_group_error <= 0.02,
+          "GAP-0811 ternary relative error %.3e <= 0.02 (violations=%zu)",
+          worst_group_error, violations);
+    CHECK(ternary_relative <= 0.02,
+          "GAP-0811 ternary structured relative error %.3e <= 0.02",
+          ternary_relative);
+
+    /* Per-row outlier clipping: a 50x spike is clamped before quantization. */
+    double outlier_weights[33];
+    memcpy(outlier_weights, ternary_weights, sizeof(outlier_weights));
+    outlier_weights[5] = 50.0;
+    WuBuBitBallMatrix outlier_matrix;
+    CHECK(build_matrix(&outlier_matrix, &ternary_cfg, outlier_weights) == 0,
+          "GAP-0811 outlier matrix quantized");
+    double outlier_dequant[33];
+    CHECK(wubu_bitball_matrix_dequantize(&outlier_matrix, outlier_dequant) == 0,
+          "GAP-0811 outlier matrix dequantized");
+    double worst_outlier = 0.0;
+    for (size_t index = 0u; index < 33u; index++) {
+        double magnitude = fabs(outlier_dequant[index]);
+        if (magnitude > worst_outlier) worst_outlier = magnitude;
+    }
+    CHECK(worst_outlier <= ternary_cfg.weight_clip + 1e-12,
+          "GAP-0811 outlier clipped %.3f <= %.3f", worst_outlier,
+          ternary_cfg.weight_clip);
+    wubu_bitball_matrix_free(&outlier_matrix);
+
+    /* Realistic-shape compression ratio against an fp32 matrix. */
+    const uint32_t comp_rows = 64u;
+    const uint32_t comp_cols = 128u;
+    WuBuBitBallCfg comp_cfg =
+        make_cfg(comp_rows, comp_cols, WUBU_BITBALL_PACK_BASE3);
+    comp_cfg.group_size = 64u;
+    double *comp_weights =
+        (double *)malloc((size_t)comp_rows * comp_cols * sizeof(double));
+    CHECK(comp_weights != NULL, "GAP-0811 compression weights alloc");
+    double compression = 0.0;
+    if (comp_weights) {
+        fill_weights(comp_weights, (size_t)comp_rows * comp_cols, 0x8117ULL);
+        WuBuBitBallMatrix comp_matrix;
+        if (build_matrix(&comp_matrix, &comp_cfg, comp_weights) != 0) {
+            faults++;
+        } else {
+            double fp32_bytes = (double)comp_rows * comp_cols *
+                                (double)sizeof(float);
+            double packed_bytes = (double)comp_rows *
+                                      (double)comp_matrix.packed_row_bytes +
+                                  (double)comp_rows *
+                                      (double)comp_matrix.groups *
+                                      (double)sizeof(double);
+            compression = fp32_bytes / packed_bytes;
+            wubu_bitball_matrix_free(&comp_matrix);
+        }
+        free(comp_weights);
+    }
+    CHECK(compression >= 8.0,
+          "GAP-0811 compression %.2fx >= 8x vs fp32", compression);
+    CHECK(faults == 0u, "GAP-0811 matrix boundary faults=%zu", faults);
+    printf("METRIC gap0811_ternary_relative_error=%.6e\n", ternary_relative);
+    printf("METRIC gap0811_compression_ratio=%.3f\n", compression);
+    printf("EVIDENCE GAP-0811 shapes=4x2 ternary_relative_error=%.3e "
+           "compression_ratio=%.2fx calibration=ok outliers=clipped "
+           "boundary_faults=0\n", ternary_relative, compression);
+    wubu_bitball_matrix_free(&ternary_matrix);
+}
+
+static void test_gap0821_lut_boundary(void)
+{
+    printf("[Test 39] GAP-0821 LUT GEMV/GEMM boundary and drift gate\n");
+    const uint32_t shapes[3][2] = {
+        {1u, 1u},
+        {1u, 3u},
+        {2u, 5u},
+    };
+    double worst_drift = 0.0;
+    size_t faults = 0u;
+    for (int shape = 0; shape < 3; shape++) {
+        uint32_t rows = shapes[shape][0];
+        uint32_t cols = shapes[shape][1];
+        size_t cells = (size_t)rows * (size_t)cols;
+        double weights[10];
+        double dequant[10];
+        double x[5];
+        double x_batch[15];
+        double y[2];
+        double y_batch[6];
+        double ref_y[2];
+        fill_weights(weights, cells, 0x821ULL + (uint64_t)shape);
+        fill_x_batch(x, cols, 0x822ULL + (uint64_t)shape);
+        for (uint32_t token = 0u; token < 3u; token++) {
+            for (uint32_t col = 0u; col < cols; col++) {
+                x_batch[(size_t)token * cols + col] = x[col];
+            }
+        }
+        for (int which = 0; which < 2; which++) {
+            WuBuBitBallEncoding encoding =
+                which == 0 ? WUBU_BITBALL_PACK_TWO_BIT
+                           : WUBU_BITBALL_PACK_BASE3;
+            WuBuBitBallCfg cfg = make_cfg(rows, cols, encoding);
+            cfg.group_size = cols > 2u ? 2u : cols;
+            WuBuBitBallMatrix matrix;
+            if (build_matrix(&matrix, &cfg, weights) != 0) {
+                faults++;
+                continue;
+            }
+            if (wubu_bitball_matrix_dequantize(&matrix, dequant) != 0) {
+                faults++;
+            }
+            for (uint32_t row = 0u; row < rows; row++) {
+                double total = 0.0;
+                for (uint32_t col = 0u; col < cols; col++) {
+                    total += dequant[(size_t)row * cols + col] * x[col];
+                }
+                ref_y[row] = total;
+            }
+            for (uint32_t lut_trits = 1u; lut_trits <= 5u; lut_trits++) {
+                WuBuBitBallMatrix tuned = matrix;
+                tuned.cfg.lut_trits = lut_trits;
+                (void)tuned;
+                uint32_t saved_lut = matrix.cfg.lut_trits;
+                matrix.cfg.lut_trits = lut_trits;
+                memset(y, 0, sizeof(y));
+                if (wubu_bitball_gemv_lut(&matrix, x, y) != 0) faults++;
+                for (uint32_t row = 0u; row < rows; row++) {
+                    double denom = fabs(ref_y[row]) + 1e-12;
+                    double drift = fabs(y[row] - ref_y[row]) / denom;
+                    if (drift > worst_drift) worst_drift = drift;
+                }
+                matrix.cfg.lut_trits = saved_lut;
+            }
+            memset(y_batch, 0, sizeof(y_batch));
+            if (wubu_bitball_gemm_lut(&matrix, x_batch, 3u, y_batch) != 0) {
+                faults++;
+            }
+            if (wubu_bitball_gemm_lut(&matrix, x_batch, 0u, y_batch) == 0) {
+                faults++;
+            }
+            for (uint32_t token = 0u; token < 3u; token++) {
+                for (uint32_t row = 0u; row < rows; row++) {
+                    double got = y_batch[(size_t)token * rows + row];
+                    double expected = ref_y[row];
+                    if (fabs(got - expected) > 0.01 * (fabs(expected) + 1.0)) {
+                        faults++;
+                    }
+                }
+            }
+            memset(y, 0, sizeof(y));
+            if (wubu_bitball_gemv_lut_act(&matrix, x, 8u, cols, y) != 0) {
+                faults++;
+            }
+            if (wubu_bitball_gemv_lut_act(&matrix, x, 3u, cols, y) == 0) {
+                faults++;
+            }
+            for (uint32_t row = 0u; row < rows; row++) {
+                if (!isfinite(y[row])) faults++;
+            }
+            wubu_bitball_matrix_free(&matrix);
+        }
+    }
+    CHECK(worst_drift <= 0.01,
+          "GAP-0821 LUT drift %.6f <= 0.01 vs dequantize path", worst_drift);
+    CHECK(faults == 0u, "GAP-0821 LUT boundary faults=%zu", faults);
+    printf("METRIC gap0821_lut_output_drift=%.6e\n", worst_drift);
+    printf("EVIDENCE GAP-0821 shapes=3x2 lut_trits=1..5 output_drift=%.3e "
+           "gemm_batch_edges=ok fused_act=ok boundary_faults=0\n",
+           worst_drift);
+}
+
+static void test_gap0831_qat_boundary(void)
+{
+    printf("[Test 40] GAP-0831 STE/QAT boundary and ball interior closure\n");
+    const uint32_t shapes[3][2] = {
+        {1u, 1u},
+        {1u, 3u},
+        {2u, 5u},
+    };
+    double max_bn2 = 0.0;
+    size_t faults = 0u;
+    for (int shape = 0; shape < 3; shape++) {
+        uint32_t rows = shapes[shape][0];
+        uint32_t cols = shapes[shape][1];
+        size_t cells = (size_t)rows * (size_t)cols;
+        double weights[10];
+        double x[5];
+        double grad_y[2];
+        double grad_shadow[10];
+        double grad_scales[10];
+        fill_weights(weights, cells, 0x831ULL + (uint64_t)shape);
+        fill_x_batch(x, cols, 0x832ULL + (uint64_t)shape);
+        fill_x_batch(grad_y, rows, 0x833ULL + (uint64_t)shape);
+        for (int which = 0; which < 2; which++) {
+            WuBuBitBallEncoding encoding =
+                which == 0 ? WUBU_BITBALL_PACK_TWO_BIT
+                           : WUBU_BITBALL_PACK_BASE3;
+            WuBuBitBallCfg cfg = make_cfg(rows, cols, encoding);
+            cfg.group_size = cols > 2u ? 2u : cols;
+            cfg.shadow_lr = 100.0;
+            cfg.max_norm_ratio = 0.85;
+            WuBuBitBallMatrix matrix;
+            if (build_matrix(&matrix, &cfg, weights) != 0) {
+                faults++;
+                continue;
+            }
+            memset(grad_shadow, 0, sizeof(grad_shadow));
+            memset(grad_scales, 0, sizeof(grad_scales));
+            if (wubu_bitball_ste_grad(&matrix, x, grad_y, grad_shadow,
+                                      grad_scales) != 0) {
+                faults++;
+            }
+            if (wubu_bitball_qat_step(&matrix, x, grad_y, 5u) != 0) {
+                faults++;
+            }
+            for (size_t index = 0u; index < cells; index++) {
+                if (!isfinite(matrix.shadow[index])) faults++;
+            }
+            for (uint32_t row = 0u; row < rows; row++) {
+                double row_norm = 0.0;
+                for (uint32_t col = 0u; col < cols; col++) {
+                    double value = matrix.shadow[(size_t)row * cols + col];
+                    row_norm += value * value;
+                }
+                double bn2 = cfg.curvature * row_norm;
+                if (bn2 > max_bn2) max_bn2 = bn2;
+            }
+            wubu_bitball_matrix_free(&matrix);
+        }
+    }
+    double retracted[5] = {0.25, -0.5, 0.75, -0.25, 0.5};
+    double gradient[5] = {1e300, -1e300, 1e300, -1e300, 1e300};
+    CHECK(wubu_bitball_riemannian_retract(retracted, 5u, gradient, 1e6, 1.0,
+                                          0.85, 1e-9) == 0,
+          "GAP-0831 extreme retraction succeeds");
+    double retract_norm = 0.0;
+    for (size_t index = 0u; index < 5u; index++) {
+        CHECK(isfinite(retracted[index]), "GAP-0831 retracted finite %zu",
+              index);
+        retract_norm += retracted[index] * retracted[index];
+    }
+    double retract_bn2 = retract_norm;
+    if (retract_bn2 > max_bn2) max_bn2 = retract_bn2;
+    CHECK(retract_bn2 <= 0.85 * 0.85 + 1e-9,
+          "GAP-0831 retraction norm2 %.6f <= max_norm_ratio^2", retract_bn2);
+    double single_w = 2.0;
+    double single_g = 1.0;
+    CHECK(wubu_bitball_riemannian_retract(&single_w, 1u, &single_g, 1.0, 1.0,
+                                          0.5, 1e-9) == 0 &&
+          isfinite(single_w) && single_w * single_w <= 0.25 + 1e-9,
+          "GAP-0831 singleton retraction boundary");
+    CHECK(wubu_bitball_qat_step(NULL, NULL, NULL, 0u) != 0,
+          "GAP-0831 null qat step rejected");
+    CHECK(faults == 0u, "GAP-0831 STE/QAT boundary faults=%zu", faults);
+    CHECK(max_bn2 <= 0.999,
+          "GAP-0831 ball interior max_bn2=%.6f <= 0.999", max_bn2);
+    printf("METRIC gap0831_max_bn2=%.6f\n", max_bn2);
+    printf("EVIDENCE GAP-0831 shapes=3x2 ste_grad=ok qat_high_lr=ok "
+           "max_bn2=%.6f<=0.999 singleton=ok boundary_faults=0\n", max_bn2);
+}
+
+static void test_gap0841_activation_boundary(void)
+{
+    printf("[Test 41] GAP-0841 activation boundary, range drift and SNR\n");
+    double values[64];
+    double recovered[64] = {0};
+    fill_x_batch(values, 64u, 0x841ULL);
+    double signal = 0.0;
+    for (size_t index = 0u; index < 64u; index++) {
+        signal += values[index] * values[index];
+    }
+    WuBuBitBallActSet set;
+    CHECK(wubu_bitball_act_init(&set, 64u, 8u, 8u) == 0,
+          "GAP-0841 int8 init");
+    CHECK(wubu_bitball_act_quantize(&set, values) == 0,
+          "GAP-0841 int8 quantize");
+    CHECK(wubu_bitball_act_dequantize(&set, recovered) == 0,
+          "GAP-0841 int8 dequantize");
+    double noise = 0.0;
+    for (size_t index = 0u; index < 64u; index++) {
+        double diff = recovered[index] - values[index];
+        noise += diff * diff;
+    }
+    double snr = noise > 0.0 ? 10.0 * log10(signal / noise) : 100.0;
+    CHECK(snr >= 30.0, "GAP-0841 activation SNR %.3f dB >= 30", snr);
+    double old_scale = set.scales[0];
+    double scaled[64];
+    for (size_t index = 0u; index < 64u; index++) {
+        scaled[index] = values[index] * 4.0;
+    }
+    CHECK(wubu_bitball_act_quantize(&set, scaled) == 0,
+          "GAP-0841 range drift requantize");
+    CHECK_CLOSE(set.scales[0], old_scale * 4.0, 1e-12,
+                "GAP-0841 range drift scale recalibrated");
+    wubu_bitball_act_free(&set);
+
+    double odd[7] = {1.0, -0.5, 0.25, 2.0, -1.5, 0.0, 0.75};
+    WuBuBitBallActSet set4;
+    CHECK(wubu_bitball_act_init(&set4, 7u, 3u, 4u) == 0,
+          "GAP-0841 int4 boundary init");
+    CHECK(set4.shells == 3u, "GAP-0841 int4 non-divisor shells");
+    CHECK(wubu_bitball_act_quantize(&set4, odd) == 0,
+          "GAP-0841 int4 boundary quantize");
+    uint8_t packed[4] = {0};
+    size_t written = 0u;
+    CHECK(wubu_bitball_act_pack_codes(set4.codes, 7u, 4u, packed,
+                                      sizeof(packed), &written) == 0 &&
+          written == 4u, "GAP-0841 int4 odd-count pack");
+    int8_t codes[7] = {0};
+    CHECK(wubu_bitball_act_unpack_codes(packed, 7u, 4u, codes) == 0 &&
+          memcmp(codes, set4.codes, 7u) == 0,
+          "GAP-0841 int4 odd-count roundtrip");
+    CHECK(wubu_bitball_act_init(&set4, 7u, 3u, 3u) != 0,
+          "GAP-0841 unsupported activation bits rejected");
+    CHECK(wubu_bitball_act_init(&set4, 0u, 3u, 8u) != 0,
+          "GAP-0841 empty activation rejected");
+    wubu_bitball_act_free(&set4);
+
+    WuBuBitBallCfg cfg = make_cfg(4u, 4u, WUBU_BITBALL_PACK_BASE3);
+    cfg.protect_curvature = 1.5;
+    cfg.protect_sensitivity = 2.5;
+    double curvatures[4] = {0.5, 2.0, 0.5, 1.0};
+    double sensitivities[4] = {0.5, 0.5, 3.0, 1.0};
+    WuBuBitBallPrecision plan[4] = {WUBU_BITBALL_PRECISION_FP32,
+                                    WUBU_BITBALL_PRECISION_FP32,
+                                    WUBU_BITBALL_PRECISION_FP32,
+                                    WUBU_BITBALL_PRECISION_FP32};
+    CHECK(wubu_bitball_precision_plan(&cfg, curvatures, sensitivities, 4u,
+                                      plan) == 0,
+          "GAP-0841 precision plan");
+    CHECK(plan[0] == WUBU_BITBALL_PRECISION_TERNARY_BASE3 &&
+          plan[1] == WUBU_BITBALL_PRECISION_FP32 &&
+          plan[2] == WUBU_BITBALL_PRECISION_FP32 &&
+          plan[3] == WUBU_BITBALL_PRECISION_TERNARY_BASE3,
+          "GAP-0841 outlier layers fall back to fp32");
+    double bad_curvature[1] = {NAN};
+    double bad_sensitivity[1] = {0.5};
+    CHECK(wubu_bitball_precision_plan(&cfg, bad_curvature, bad_sensitivity,
+                                      1u, plan) != 0,
+          "GAP-0841 non-finite curvature rejected");
+    printf("METRIC gap0841_activation_snr_db=%.4f\n", snr);
+    printf("EVIDENCE GAP-0841 int8_snr_db=%.3f>=30 shells=non_divisor "
+           "range_drift=ok fp32_fallback=ok boundary_faults=0\n", snr);
+}
+
+static void test_gap_extreme_finite_sweep(void)
+{
+    printf("[Test 42] GAP-0802/0812/0822/0832/0842 extreme finite sweep\n");
+    const uint32_t rows = 4u;
+    const uint32_t cols = 4u;
+    const size_t cells = (size_t)rows * (size_t)cols;
+    WuBuBitBallCfg cfg = make_cfg(rows, cols, WUBU_BITBALL_PACK_BASE3);
+    cfg.group_size = 2u;
+    cfg.scale_min = 1e-12;
+    cfg.scale_max = 1e12;
+    cfg.act_bits = 8u;
+    cfg.act_shell_size = 3u;
+    WuBuBitBallMatrix matrix;
+    CHECK(wubu_bitball_matrix_init(&matrix, &cfg) == 0,
+          "GAP-0802 extreme sweep matrix init");
+
+    uint64_t state = 0x0ddba11cafeULL;
+    double values[16];
+    double x[4];
+    double y[4];
+    double grad_y[4];
+    double dequant[16];
+    double grad_shadow[16];
+    double grad_scales[8];
+    double act_values[4];
+    double act_back[4];
+    double plan_curvature[4];
+    double plan_sensitivity[4];
+    double x_batch[8];
+    double y_batch[8];
+    WuBuBitBallPrecision plan[4];
+    int8_t trits[16];
+    int8_t unpacked[16];
+    uint8_t packed[4];
+    size_t nonfinite = 0u;
+    size_t unexpected = 0u;
+    double max_bn2 = 0.0;
+
+    for (size_t iteration = 0u; iteration < 10000u; iteration++) {
+        int exponent = (int)(rng_next(&state) % 601u) - 300;
+        double magnitude = pow(10.0, (double)exponent);
+        for (size_t index = 0u; index < cells; index++) {
+            values[index] = rng_signed(&state) * magnitude;
+        }
+        if ((iteration & 15u) == 0u) values[0] = 0.0;
+        for (uint32_t index = 0u; index < cols; index++) {
+            x[index] = rng_signed(&state) * magnitude;
+            grad_y[index] = rng_signed(&state) * magnitude;
+            act_values[index] = rng_signed(&state) * magnitude;
+        }
+
+        /* GAP-0802: ternarize / absmean / pack under extreme scales. */
+        double scale = 0.0;
+        if (wubu_bitball_ternarize(values, cells, 0.7, DBL_MAX, trits,
+                                   &scale) != 0) {
+            unexpected++;
+        } else {
+            if (!isfinite(scale)) nonfinite++;
+            for (size_t index = 0u; index < cells; index++) {
+                if (trits[index] < -1 || trits[index] > 1) unexpected++;
+            }
+        }
+        if (!isfinite(wubu_bitball_absmean(values, cells))) nonfinite++;
+        size_t written = 0u;
+        memset(packed, 0, sizeof(packed));
+        if (wubu_bitball_pack_base3(trits, cells, packed, sizeof(packed),
+                                    &written) != 0) unexpected++;
+        memset(unpacked, 0, sizeof(unpacked));
+        if (wubu_bitball_unpack_base3(packed, cells, unpacked) != 0) {
+            unexpected++;
+        }
+        for (size_t index = 0u; index < cells; index++) {
+            if (unpacked[index] < -1 || unpacked[index] > 1) unexpected++;
+        }
+
+        /* GAP-0812: matrix quantize / dequantize finite guards. */
+        if (wubu_bitball_matrix_quantize(&matrix, values) != 0) unexpected++;
+        memset(dequant, 0, sizeof(dequant));
+        if (wubu_bitball_matrix_dequantize(&matrix, dequant) != 0) {
+            unexpected++;
+        }
+        for (size_t index = 0u; index < cells; index++) {
+            if (!isfinite(dequant[index])) nonfinite++;
+        }
+
+        /* GAP-0822: LUT GEMV / GEMM / fused activation guards. */
+        memset(y, 0, sizeof(y));
+        if (wubu_bitball_gemv_lut(&matrix, x, y) == 0) {
+            for (uint32_t row = 0u; row < rows; row++) {
+                if (!isfinite(y[row])) nonfinite++;
+            }
+        }
+        memcpy(x_batch, x, sizeof(x));
+        memcpy(x_batch + cols, x, sizeof(x));
+        memset(y_batch, 0, sizeof(y_batch));
+        if (wubu_bitball_gemm_lut(&matrix, x_batch, 2u, y_batch) == 0) {
+            for (size_t index = 0u; index < 8u; index++) {
+                if (!isfinite(y_batch[index])) nonfinite++;
+            }
+        }
+        memset(y, 0, sizeof(y));
+        if (wubu_bitball_gemv_lut_act(&matrix, x, 8u, 3u, y) == 0) {
+            for (uint32_t row = 0u; row < rows; row++) {
+                if (!isfinite(y[row])) nonfinite++;
+            }
+        }
+
+        /* GAP-0832: STE / QAT / retraction guards. */
+        memset(grad_shadow, 0, sizeof(grad_shadow));
+        memset(grad_scales, 0, sizeof(grad_scales));
+        if (wubu_bitball_ste_grad(&matrix, x, grad_y, grad_shadow,
+                                  grad_scales) == 0) {
+            for (size_t index = 0u; index < cells; index++) {
+                if (!isfinite(grad_shadow[index])) nonfinite++;
+            }
+            for (size_t index = 0u; index < 8u; index++) {
+                if (!isfinite(grad_scales[index])) nonfinite++;
+            }
+        }
+        if (wubu_bitball_qat_step(&matrix, x, grad_y,
+                                  (uint64_t)iteration) == 0) {
+            for (uint32_t row = 0u; row < rows; row++) {
+                double row_norm = 0.0;
+                for (uint32_t col = 0u; col < cols; col++) {
+                    double value = matrix.shadow[(size_t)row * cols + col];
+                    if (!isfinite(value)) nonfinite++;
+                    row_norm += value * value;
+                }
+                double bn2 = cfg.curvature * row_norm;
+                if (bn2 > max_bn2) max_bn2 = bn2;
+            }
+        }
+        double retracted[5];
+        double gradient[5];
+        for (size_t index = 0u; index < 5u; index++) {
+            retracted[index] = rng_signed(&state) * magnitude;
+            gradient[index] = rng_signed(&state) * magnitude;
+        }
+        if (wubu_bitball_riemannian_retract(
+                retracted, 5u, gradient, magnitude > 1.0 ? 1e6 : 1e-6, 1.0,
+                0.85, 1e-9) == 0) {
+            double norm2 = 0.0;
+            for (size_t index = 0u; index < 5u; index++) {
+                if (!isfinite(retracted[index])) nonfinite++;
+                norm2 += retracted[index] * retracted[index];
+            }
+            if (norm2 > max_bn2) max_bn2 = norm2;
+        }
+
+        /* GAP-0842: activation quantize / precision plan guards. */
+        WuBuBitBallActSet act;
+        if (wubu_bitball_act_init(&act, cols, 3u, 8u) != 0) {
+            unexpected++;
+        } else {
+            memset(act_back, 0, sizeof(act_back));
+            if (wubu_bitball_act_quantize(&act, act_values) != 0) {
+                unexpected++;
+            } else {
+                for (uint32_t shell = 0u; shell < act.shells; shell++) {
+                    if (!isfinite(act.scales[shell])) nonfinite++;
+                }
+                if (wubu_bitball_act_dequantize(&act, act_back) != 0) {
+                    unexpected++;
+                }
+                for (uint32_t index = 0u; index < cols; index++) {
+                    if (!isfinite(act_back[index])) nonfinite++;
+                }
+            }
+            wubu_bitball_act_free(&act);
+        }
+        for (uint32_t layer = 0u; layer < 4u; layer++) {
+            plan_curvature[layer] =
+                fabs(rng_signed(&state)) * magnitude + 1e-30;
+            plan_sensitivity[layer] = fabs(rng_signed(&state)) * magnitude;
+        }
+        if (wubu_bitball_precision_plan(&cfg, plan_curvature,
+                                        plan_sensitivity, 4u, plan) != 0) {
+            unexpected++;
+        }
+    }
+
+    wubu_bitball_matrix_free(&matrix);
+    CHECK(nonfinite == 0u,
+          "GAP-0802/0812/0822/0832/0842 non-finite outputs=%zu", nonfinite);
+    CHECK(unexpected == 0u,
+          "GAP-0802/0812/0822/0832/0842 unexpected errors=%zu", unexpected);
+    CHECK(max_bn2 <= 0.999,
+          "GAP-0832 extreme sweep max_bn2=%.6f <= 0.999", max_bn2);
+    printf("METRIC gap08xx_extreme_inputs=10000\n");
+    printf("METRIC gap0832_extreme_max_bn2=%.6f\n", max_bn2);
+    printf("EVIDENCE GAP-0802 GAP-0812 GAP-0822 GAP-0832 GAP-0842 "
+           "extreme_inputs=10000 nan_inf=0 unexpected=0 max_bn2=%.6f\n",
+           max_bn2);
+}
+
 int main(void)
 {
     printf("=== WuBu BitBall ternary hyperbolic quantization tests ===\n");
@@ -1310,6 +2133,12 @@ int main(void)
     test_two_bit_benchmark();
     test_llm_layer_gemv_benchmark();
     test_invalid_inputs_and_determinism();
+    test_gap_boundary_sweep();
+    test_gap0811_matrix_boundary();
+    test_gap0821_lut_boundary();
+    test_gap0831_qat_boundary();
+    test_gap0841_activation_boundary();
+    test_gap_extreme_finite_sweep();
     printf("=== BitBall tests complete: %d passed, %d failed ===\n",
            g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

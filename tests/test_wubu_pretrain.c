@@ -8,6 +8,7 @@
 #include "wubu_bench.h"
 #include "wubu_model.h"
 #include "wubu_omni.h"
+#include "wubu_kernels.h"
 #include "wubu_kvfs.h"
 
 #include <math.h>
@@ -8324,6 +8325,997 @@ static void test_euclidean_control_geometry_invariance(void)
     wubu_free(&mp_alt);
 }
 
+static void test_wave1_omni_gap_boundaries(void)
+{
+    extern double wubu_zephyr_fft_parity_error(uint32_t n, uint64_t seed, int inverse);
+    extern int wubu_omni_build_stream_boundary_mask(const WuBuOmniToken *tokens, size_t T,
+                                                    uint8_t *mask_out);
+    extern int wubu_omni_fsq_occupancy(const WuBuOmniFSQCfg *cfg, uint32_t *occupied_out,
+                                       uint32_t *dead_out, double *util_out);
+    extern double wubu_omni_fsq_temperature(const WuBuOmniFSQCfg *cfg);
+    printf("\n=== Wave 1 Omni Gap Boundaries (GAP-0291/0701/0711/0721/0731/0741) ===\n");
+    wubu_kernel_set_forced_isa(WUBU_KERNEL_ISA_SCALAR);
+
+    /* GAP-0291: ball-spin boundary coverage for empty, singleton, unaligned,
+     * non-multiple-width, capacity-limit shapes and scalar fallback. */
+    {
+        WuBuOmniBallSpinCfg cfg;
+        wubu_omni_ball_spin_default_cfg(&cfg, 4u, 2u);
+        cfg.early_stop = false;
+        WuBuOmniBallSpinBlock blk;
+        CHECK(wubu_omni_ball_spin_init(&blk, &cfg, NULL, 0xB011ULL) == 0,
+              "GAP-0291 ball_spin_init boundary setup");
+
+        WuBuOmniBallSpinCache cache;
+        CHECK(wubu_omni_ball_spin_cache_init(&cache, 0u, 4u, 2u) == -1,
+              "GAP-0291 ball_spin_cache_init empty boundary");
+        CHECK(wubu_omni_ball_spin_cache_init(&cache, 1u, 4u, WUBU_OMNI_MAX_SPINS + 1u) == -1,
+              "GAP-0291 ball_spin_cache_init capacity-limit boundary");
+        CHECK(wubu_omni_ball_spin_cache_init(&cache, 1u, 4u, 2u) == 0,
+              "GAP-0291 ball_spin_cache_init singleton boundary");
+
+        float x1[4] = { 0.12f, -0.18f, 0.07f, 0.21f };
+        float y1[4] = { 0.0f };
+        WuBuOmniCoord c1 = { 0, 0, 0 };
+        CHECK(wubu_omni_ball_spin_forward(&blk, 0u, x1, &c1, y1, &cache) == -1,
+              "GAP-0291 ball_spin_forward empty boundary");
+        CHECK(wubu_omni_ball_spin_forward(&blk, 1u, x1, &c1, y1, &cache) == 0 &&
+              cache.spins_run == 2u && cache.max_bn2 < 1.0,
+              "GAP-0291 ball_spin_forward singleton boundary (bn2=%.4f)", cache.max_bn2);
+
+        WuBuOmniBallSpinGrads grads;
+        CHECK(wubu_omni_ball_spin_grads_init(&grads, 4u, 2u) == 0,
+              "GAP-0291 ball_spin_grads_init singleton");
+        float dx1[4] = { 0.2f, -0.1f, 0.15f, 0.05f }, dxi1[4] = { 0.0f };
+        CHECK(wubu_omni_ball_spin_backward(&blk, &cache, &c1, dx1, dxi1, &grads) == 0 &&
+              isfinite(dxi1[0]) && isfinite(dxi1[3]),
+              "GAP-0291 ball_spin_backward singleton boundary");
+
+        float x3[12], y3[12];
+        WuBuOmniCoord c3[3] = { {0,0,0}, {1,0,1}, {2,1,0} };
+        for (int i = 0; i < 12; i++) x3[i] = 0.05f * (float)((i % 5) - 2);
+        CHECK(wubu_omni_ball_spin_forward(&blk, 3u, x3, c3, y3, &cache) == 0 &&
+              cache.seq_len == 3u,
+              "GAP-0291 ball_spin_forward variable-length cache invalidation boundary");
+        wubu_omni_ball_spin_grads_free(&grads);
+        wubu_omni_ball_spin_cache_free(&cache);
+        wubu_omni_ball_spin_free(&blk);
+
+        WuBuOmniBallSpinCfg cfg5;
+        wubu_omni_ball_spin_default_cfg(&cfg5, 5u, 2u);
+        cfg5.early_stop = false;
+        WuBuOmniBallSpinBlock blk5;
+        CHECK(wubu_omni_ball_spin_init(&blk5, &cfg5, NULL, 0xB012ULL) == 0,
+              "GAP-0291 ball_spin_init non-multiple width");
+        float x5[15], y5[15], dx5[15], dxi5[15];
+        WuBuOmniCoord c5[3] = { {0,0,0}, {1,0,1}, {2,1,0} };
+        for (int i = 0; i < 15; i++) {
+            x5[i] = 0.04f * (float)((i % 7) - 3);
+            dx5[i] = 0.03f * (float)((i % 5) - 2);
+        }
+        CHECK(wubu_omni_ball_spin_forward(&blk5, 3u, x5, c5, y5, NULL) == 0 &&
+              isfinite(y5[14]),
+              "GAP-0291 ball_spin_forward unaligned non-multiple-width boundary");
+        WuBuOmniBallSpinCache cache5;
+        WuBuOmniBallSpinGrads grads5;
+        CHECK(wubu_omni_ball_spin_cache_init(&cache5, 3u, 5u, 2u) == 0 &&
+              wubu_omni_ball_spin_grads_init(&grads5, 5u, 2u) == 0,
+              "GAP-0291 unaligned cache/grads init");
+        CHECK(wubu_omni_ball_spin_forward(&blk5, 3u, x5, c5, y5, &cache5) == 0 &&
+              wubu_omni_ball_spin_backward(&blk5, &cache5, c5, dx5, dxi5, &grads5) == 0,
+              "GAP-0291 ball_spin_backward unaligned non-multiple-width boundary");
+        wubu_omni_ball_spin_cache_free(&cache5);
+        wubu_omni_ball_spin_grads_free(&grads5);
+
+        extern int wubu_omni_ball_spin_backward_masked(const WuBuOmniBallSpinBlock *blk,
+                                                       const WuBuOmniBallSpinCache *cache,
+                                                       const WuBuOmniCoord *coords,
+                                                       const float *dx_out,
+                                                       const float *token_mask,
+                                                       float *dx_in,
+                                                       WuBuOmniBallSpinGrads *grads);
+        WuBuOmniBallSpinCache mcache;
+        WuBuOmniBallSpinGrads mgrads;
+        wubu_omni_ball_spin_cache_init(&mcache, 3u, 5u, 2u);
+        wubu_omni_ball_spin_grads_init(&mgrads, 5u, 2u);
+        wubu_omni_ball_spin_forward(&blk5, 3u, x5, c5, y5, &mcache);
+        float mask5[3] = { 1.0f, 0.0f, 1.0f };
+        CHECK(wubu_omni_ball_spin_backward_masked(&blk5, &mcache, c5, dx5, mask5, dxi5, &mgrads) == 0,
+              "GAP-0291 masked backward unaligned boundary");
+        CHECK(wubu_omni_ball_spin_backward_masked(&blk5, &mcache, c5, dx5, NULL, dxi5, &mgrads) == -1,
+              "GAP-0291 masked backward capacity/edge guard");
+        wubu_omni_ball_spin_cache_free(&mcache);
+        wubu_omni_ball_spin_grads_free(&mgrads);
+        wubu_omni_ball_spin_free(&blk5);
+    }
+
+    /* GAP-0701: Zephyr FFT/codec boundary coverage for empty, singleton,
+     * unaligned non-multiple lengths and capacity-limit inputs. */
+    {
+        float r0[1] = { 1.0f }, i0[1] = { 0.0f };
+        wubu_zephyr_fft(r0, i0, 0u, 0);
+        CHECK(isfinite(r0[0]), "GAP-0701 wubu_zephyr_fft empty boundary");
+        float r1[1] = { 2.5f }, i1[1] = { -1.25f };
+        wubu_zephyr_fft(r1, i1, 1u, 0);
+        CHECK(r1[0] == 2.5f && i1[0] == -1.25f,
+              "GAP-0701 wubu_zephyr_fft singleton boundary");
+        double p12 = wubu_zephyr_fft_parity_error(12u, 42ULL, 0);
+        double p100 = wubu_zephyr_fft_parity_error(100u, 77ULL, 1);
+        CHECK(p12 >= 0.0 && p12 < 1e-4 && p100 >= 0.0 && p100 < 1e-4,
+              "GAP-0701 non-power-of-two unaligned FFT fallback parity (%.2e, %.2e)", p12, p100);
+
+        WuBuZephyrCfg zcfg;
+        wubu_zephyr_default_cfg(&zcfg);
+        zcfg.res = 64u; zcfg.n_fft = 256u; zcfg.duration_secs = 0.02f;
+        uint8_t tile[64 * 64 * 3];
+        float sr[320];
+        for (int i = 0; i < 320; i++) sr[i] = 0.4f * sinf((float)i * 0.11f);
+        CHECK(wubu_zephyr_encode_rgb(&zcfg, sr, 320u, tile) == 0,
+              "GAP-0701 wubu_zephyr_encode_rgb singleton-tile boundary");
+        float rec[320];
+        size_t written = 0;
+        CHECK(wubu_zephyr_decode_rgb(&zcfg, tile, rec, 320u, &written) == 0 &&
+              written == 320u && isfinite(rec[0]) && isfinite(rec[319]),
+              "GAP-0701 wubu_zephyr_decode_rgb unaligned non-multiple output boundary");
+        CHECK(wubu_zephyr_encode_rgb(&zcfg, NULL, 1u, tile) == -1 &&
+              wubu_zephyr_encode_rgb(&zcfg, sr, 0u, NULL) == -1 &&
+              wubu_zephyr_decode_rgb(&zcfg, tile, rec, 0u, &written) == -1,
+              "GAP-0701 empty capacity-limit codec boundary");
+        WuBuZephyrCfg bad = zcfg;
+        bad.n_fft = 192u;
+        CHECK(wubu_zephyr_encode_rgb(&bad, sr, 320u, tile) == -1,
+              "GAP-0701 wubu_zephyr_encode_rgb non-power-of-two capacity-limit boundary");
+    }
+
+    /* GAP-0711: RGB patchification boundary coverage for empty, singleton,
+     * unaligned non-multiple-width and capacity-limit inputs with 2D pos masks. */
+    {
+        WuBuOmniPatchCfg pcfg;
+        wubu_omni_patch_default_cfg(&pcfg);
+        pcfg.patch_size = 8u; pcfg.align_multiple = 8u; pcfg.max_patches = 4096u;
+        WuBuOmniStream ps;
+        CHECK(wubu_omni_stream_init(&ps, 64u, 64u * 192u) == 0,
+              "GAP-0711 patch stream init");
+        uint8_t one[3] = { 10u, 20u, 30u };
+        CHECK(wubu_omni_patchify_rgb(&pcfg, one, 1u, 1u, WUBU_MOD_IMAGE, 0u, 0u, 0, &ps) == 1,
+              "GAP-0711 wubu_omni_patchify_rgb singleton boundary");
+        wubu_omni_stream_reset(&ps);
+        uint8_t img[25 * 37 * 3];
+        for (size_t i = 0; i < sizeof(img); i++) img[i] = (uint8_t)((i * 13u) & 0xFFu);
+        int np = wubu_omni_patchify_rgb(&pcfg, img, 25u, 37u, WUBU_MOD_IMAGE, 0u, 0u, 0, &ps);
+        CHECK(np == 15 && ps.len == 15u,
+              "GAP-0711 wubu_omni_patchify_rgb unaligned non-multiple-width boundary (np=%d)", np);
+        wubu_omni_stream_reset(&ps);
+        CHECK(wubu_omni_patchify_rgb(&pcfg, NULL, 8u, 8u, WUBU_MOD_IMAGE, 0u, 0u, 0, &ps) == -1 &&
+              wubu_omni_patchify_rgb(&pcfg, img, 0u, 8u, WUBU_MOD_IMAGE, 0u, 0u, 0, &ps) == -1 &&
+              wubu_omni_patchify_rgb(&pcfg, img, 8u, 0u, WUBU_MOD_IMAGE, 0u, 0u, 0, &ps) == -1,
+              "GAP-0711 wubu_omni_patchify_rgb empty boundary");
+        pcfg.max_patches = 1u;
+        CHECK(wubu_omni_patchify_rgb(&pcfg, img, 25u, 37u, WUBU_MOD_IMAGE, 0u, 0u, 0, &ps) == -1,
+              "GAP-0711 wubu_omni_patchify_rgb capacity-limit boundary");
+        pcfg.max_patches = 4096u;
+        wubu_omni_stream_free(&ps);
+
+        WuBuVisionZephyrStem stem, badstem;
+        CHECK(wubu_vision_zephyr_stem_init(&stem, 8u, 2u, 16u, 7ULL) == 0,
+              "GAP-0711 stem init");
+        CHECK(wubu_vision_zephyr_stem_init(&badstem, 5u, 2u, 16u, 7ULL) == -1,
+              "GAP-0711 stem non-multiple boundary");
+        float patch[8 * 8 * 3], out[16];
+        for (int i = 0; i < 192; i++) patch[i] = 0.01f * (float)(i % 17);
+        wubu_vision_zephyr_stem_forward(&stem, patch, out);
+        CHECK(isfinite(out[0]) && isfinite(out[15]),
+              "GAP-0711 wubu_vision_zephyr_stem_forward unaligned boundary");
+        wubu_vision_zephyr_stem_forward(&stem, NULL, out);
+        CHECK(out[0] == 0.0f,
+              "GAP-0711 wubu_vision_zephyr_stem_forward empty patch boundary");
+
+        WuBuOmniManifoldCfg mcfg;
+        wubu_omni_manifold_default_cfg(&mcfg);
+        float rgbn[3] = { 0.2f, 0.4f, 0.6f };
+        CHECK(wubu_omni_rgb_to_poincare(&stem, &mcfg, WUBU_MOD_IMAGE, rgbn, 0u, 3u,
+                                        NULL, out, NULL) == -1,
+              "GAP-0711 wubu_omni_rgb_to_poincare empty n_items boundary");
+        wubu_vision_zephyr_stem_free(&stem);
+    }
+
+    /* GAP-0721: TMRoPE boundary coverage for empty, singleton, unaligned,
+     * non-multiple head dims, discontinuity masks and capacity-limited packing. */
+    {
+        WuBuOmniTMRoPECfg rcfg;
+        wubu_omni_tmrope_default_cfg(&rcfg);
+        WuBuOmniCoord rc = { 4, 2, 3 };
+        float tin[12], tout[12], tback[12];
+        for (int i = 0; i < 12; i++) tin[i] = 0.1f * sinf((float)i + 0.3f);
+        wubu_omni_tmrope_apply(&rcfg, &rc, 0u, tin, tout);
+        CHECK(isfinite(tin[0]),
+              "GAP-0721 wubu_omni_tmrope_apply empty head_dim boundary");
+        tin[0] = 0.75f;
+        wubu_omni_tmrope_apply(&rcfg, &rc, 1u, tin, tout);
+        CHECK(fabsf(tout[0] - 0.75f) < 1e-6f,
+              "GAP-0721 wubu_omni_tmrope_apply singleton head_dim boundary");
+        wubu_omni_tmrope_apply(&rcfg, &rc, 7u, tin, tout);
+        wubu_omni_tmrope_backward(&rcfg, &rc, 7u, tout, tback);
+        double max_diff = 0.0;
+        for (int i = 0; i < 7; i++) {
+            double d = fabs((double)tback[i] - (double)tin[i]);
+            if (d > max_diff) max_diff = d;
+        }
+        CHECK(max_diff < 1e-5,
+              "GAP-0721 wubu_omni_tmrope_backward unaligned non-multiple-width boundary (err=%.2e)",
+              max_diff);
+        rcfg.scale_t = NAN;
+        wubu_omni_tmrope_apply(&rcfg, &rc, 7u, tin, tout);
+        wubu_omni_tmrope_backward(&rcfg, &rc, 7u, tout, tback);
+        CHECK(isfinite(tout[0]) && isfinite(tback[6]),
+              "GAP-0721 TMRoPE non-finite clock boundary guard");
+
+        WuBuOmniToken mt[2];
+        memset(mt, 0, sizeof(mt));
+        uint8_t mmask[4];
+        mt[0].modality = WUBU_MOD_VIDEO; mt[0].span_id = 1u; mt[0].item_id = 0u; mt[0].coord.t = -1;
+        mt[1] = mt[0]; mt[1].coord.t = 1;
+        CHECK(wubu_omni_build_stream_boundary_mask(mt, 2u, mmask) == 0 &&
+              mmask[0] == 1u && mmask[1] == 0u && mmask[2] == 0u && mmask[3] == 1u,
+              "GAP-0721 stream-boundary discontinuity mask");
+
+        WuBuOmniStream a, packed;
+        wubu_omni_stream_init(&a, 4u, 32u);
+        wubu_omni_stream_init(&packed, 4u, 32u);
+        CHECK(wubu_omni_pack_streams(NULL, 1u, 8u, &packed) == -1 &&
+              wubu_omni_pack_streams(&a, 0u, 0u, &packed) == -1,
+              "GAP-0721 wubu_omni_pack_streams empty capacity-limit boundary");
+        for (int i = 0; i < 2; i++)
+            wubu_omni_stream_push_discrete(&a, WUBU_MOD_TEXT, 0u, 0u,
+                                           (uint32_t)('a' + i), (WuBuOmniCoord){i,0,0});
+        CHECK(wubu_omni_pack_streams(&a, 1u, 1u, &packed) == 0 && packed.len == 0u,
+              "GAP-0721 wubu_omni_pack_streams capacity-limit boundary");
+        CHECK(wubu_omni_pack_streams(&a, 1u, 16u, &packed) == 1 && packed.len == 2u,
+              "GAP-0721 wubu_omni_pack_streams singleton stream boundary");
+        float badv[4] = { 0.0f, NAN, 0.0f, 0.0f };
+        wubu_omni_stream_push_continuous(&a, WUBU_MOD_IMAGE, 1u, 0u, badv, 4u, (WuBuOmniCoord){0,0,0});
+        CHECK(wubu_omni_pack_streams(&a, 1u, 16u, &packed) == -1,
+              "GAP-0721 wubu_omni_pack_streams non-finite payload boundary");
+        wubu_omni_stream_free(&a);
+        wubu_omni_stream_free(&packed);
+    }
+
+    /* GAP-0731: movie/keyframe boundary coverage for empty, singleton,
+     * unaligned non-multiple-width and capacity-limit shapes. */
+    {
+        uint8_t p0[3] = { 10u, 20u, 30u };
+        bool kf = false;
+        size_t nch = 0;
+        float sad = 0.0f;
+        CHECK(wubu_omni_video_keyframe_delta(NULL, p0, 0u, 1u, 1u, 0.25f, 0.05f, &kf, NULL, &nch, &sad) == -1 &&
+              wubu_omni_video_keyframe_delta(NULL, p0, 1u, 0u, 1u, 0.25f, 0.05f, &kf, NULL, &nch, &sad) == -1 &&
+              wubu_omni_video_keyframe_delta(NULL, p0, 1u, 1u, 0u, 0.25f, 0.05f, &kf, NULL, &nch, &sad) == -1,
+              "GAP-0731 wubu_omni_video_keyframe_delta empty capacity-limit boundary");
+        CHECK(wubu_omni_video_keyframe_delta(NULL, p0, 1u, 1u, 1u, 0.25f, 0.05f, &kf, NULL, &nch, &sad) == 0 &&
+              kf && nch == 1u,
+              "GAP-0731 wubu_omni_video_keyframe_delta singleton boundary");
+
+        uint8_t prev[5 * 7 * 3], curr[5 * 7 * 3];
+        memset(prev, 100, sizeof(prev));
+        memset(curr, 100, sizeof(curr));
+        CHECK(wubu_omni_video_keyframe_delta(prev, curr, 5u, 7u, 3u, 0.25f, 0.05f, &kf, NULL, &nch, &sad) == 0 &&
+              !kf && nch == 0u && fabsf(sad) < 1e-6f,
+              "GAP-0731 wubu_omni_video_keyframe_delta unaligned non-multiple-width boundary");
+
+        WuBuOmniCanvasLayout lay = { 4u, 4u, 1u, 1u };
+        WuBuOmniMovieState mv;
+        CHECK(wubu_omni_movie_init(&mv, NULL, &lay, 8u, 0.5, 7ULL) == 0,
+              "GAP-0731 movie init boundary");
+        float frame[4 * 4 * 3];
+        for (int i = 0; i < 48; i++) frame[i] = 0.5f + 0.3f * sinf((float)i * 0.2f);
+        float xt[8], xr[8], dec[4 * 4 * 3];
+        double bn2 = 0.0;
+        CHECK(wubu_omni_movie_push_frame(&mv, frame, 4u, 4u, 0, xt, xr, &bn2) == 0 &&
+              bn2 < 1.0 && isfinite(xt[0]),
+              "GAP-0731 wubu_omni_movie_push_frame singleton boundary");
+        CHECK(wubu_omni_movie_push_frame(&mv, frame, 3u, 4u, 1, xt, xr, NULL) == -1 &&
+              wubu_omni_movie_decode_frame(&mv, NULL, 0, dec, 4u, 4u) == -1,
+              "GAP-0731 movie push/decode capacity-limit boundary");
+        CHECK(wubu_omni_movie_decode_frame(&mv, xt, 0, dec, 4u, 4u) == 0 &&
+              isfinite(dec[0]) && isfinite(dec[47]),
+              "GAP-0731 wubu_omni_movie_decode_frame boundary");
+        wubu_omni_movie_free(&mv);
+
+        WuBuOmniCanvasLayout lay2 = { 5u, 7u, 1u, 1u };
+        WuBuOmniMovieState mv2;
+        CHECK(wubu_omni_movie_init(&mv2, NULL, &lay2, 8u, 0.5, 9ULL) == 0,
+              "GAP-0731 movie non-multiple-width init");
+        float frame2[5 * 7 * 3], xt2[8], xr2[8];
+        for (int i = 0; i < 105; i++) frame2[i] = 0.4f;
+        CHECK(wubu_omni_movie_push_frame(&mv2, frame2, 7u, 5u, 0, xt2, xr2, NULL) == 0,
+              "GAP-0731 wubu_omni_movie_push_frame unaligned non-multiple-width boundary");
+        wubu_omni_movie_free(&mv2);
+        WuBuOmniCanvasLayout bad_lay = { 0u, 4u, 0u, 0u };
+        WuBuOmniMovieState mv3;
+        CHECK(wubu_omni_movie_init(&mv3, NULL, &bad_lay, 8u, 0.5, 9ULL) == -1,
+              "GAP-0731 movie init empty boundary");
+    }
+
+    /* GAP-0741: FSQ boundary coverage for empty, singleton, unaligned,
+     * non-multiple levels and capacity-limit codebooks. */
+    {
+        WuBuOmniFSQCfg fcfg;
+        uint32_t lv0[1] = { 5u };
+        uint32_t lv1[1] = { 1u };
+        uint32_t lvbig[2] = { 65536u, 65536u };
+        CHECK(wubu_omni_fsq_init(&fcfg, lv0, 0u) == -1 &&
+              wubu_omni_fsq_init(&fcfg, lv1, 1u) == -1 &&
+              wubu_omni_fsq_init(&fcfg, lvbig, 2u) == -1,
+              "GAP-0741 wubu_omni_fsq_init empty capacity-limit boundary");
+        CHECK(wubu_omni_fsq_init(&fcfg, lv0, 1u) == 0 && fcfg.codebook_size == 5u,
+              "GAP-0741 wubu_omni_fsq_init singleton boundary");
+        float z1[1] = { 0.37f }, q1[1] = { 0.0f }, dz1[1] = { 0.0f }, dzin1[1] = { 0.0f };
+        uint32_t c1 = wubu_omni_fsq_encode(&fcfg, z1, q1);
+        CHECK(c1 < 5u && isfinite(q1[0]),
+              "GAP-0741 wubu_omni_fsq_encode singleton boundary");
+        float dec1[1];
+        CHECK(wubu_omni_fsq_decode(&fcfg, c1, dec1) == 0 && isfinite(dec1[0]) &&
+              wubu_omni_fsq_decode(&fcfg, 5u, dec1) == -1,
+              "GAP-0741 wubu_omni_fsq_decode singleton capacity-limit boundary");
+        dz1[0] = 1.0f;
+        wubu_omni_fsq_backward_ste(&fcfg, z1, dz1, dzin1);
+        CHECK(isfinite(dzin1[0]),
+              "GAP-0741 wubu_omni_fsq_backward_ste singleton boundary");
+
+        uint32_t lv3[3] = { 3u, 5u, 7u };
+        CHECK(wubu_omni_fsq_init(&fcfg, lv3, 3u) == 0 && fcfg.codebook_size == 105u,
+              "GAP-0741 FSQ non-multiple levels init");
+        float z3[3] = { 1e20f, -1e20f, NAN }, q3[3] = {0}, dq3[3] = { 1.0f, NAN, 0.5f }, di3[3] = {0};
+        uint32_t c3 = wubu_omni_fsq_encode(&fcfg, z3, q3);
+        CHECK(c3 < 105u && isfinite(q3[0]) && isfinite(q3[1]) && isfinite(q3[2]),
+              "GAP-0741 wubu_omni_fsq_encode unaligned extreme non-finite boundary");
+        wubu_omni_fsq_backward_ste(&fcfg, z3, dq3, di3);
+        CHECK(isfinite(di3[0]) && isfinite(di3[1]) && isfinite(di3[2]),
+              "GAP-0741 wubu_omni_fsq_backward_ste non-finite boundary");
+        uint32_t occ = 0u, dead = 0u;
+        double util = 0.0;
+        CHECK(wubu_omni_fsq_occupancy(&fcfg, &occ, &dead, &util) == 0 && occ >= 1u,
+              "GAP-0741 FSQ occupancy diagnostics");
+        double temp0 = wubu_omni_fsq_temperature(&fcfg);
+        wubu_omni_fsq_backward_ste(&fcfg, z3, dq3, di3);
+        double temp1 = wubu_omni_fsq_temperature(&fcfg);
+        CHECK(temp1 <= temp0 && temp1 > 0.0,
+              "GAP-0741 FSQ temperature annealing (%.6f -> %.6f)", temp0, temp1);
+        CHECK(wubu_omni_fsq_encode(NULL, z1, NULL) == 0u &&
+              wubu_omni_fsq_decode(NULL, 0u, dec1) == -1,
+              "GAP-0741 empty config boundary");
+    }
+
+    wubu_kernel_set_forced_isa(WUBU_KERNEL_ISA_AUTO);
+}
+
+static uint64_t wave1_opt_rng_next(uint64_t *state)
+{
+    *state = *state * 6364136223846793005ULL + 1442695040888963407ULL;
+    return *state;
+}
+
+static double wave1_opt_extreme(uint64_t *state)
+{
+    static const double mags[9] = {
+        0.0, 1e-300, 1e-12, 1.0, 1e12, 1e150, 1e300, 1e-6, 3.5
+    };
+    uint64_t v = wave1_opt_rng_next(state);
+    double val = mags[v % 9u];
+    if ((v >> 8) & 1u) val = -val;
+    if (((v >> 12) & 0xFu) == 0xFu) {
+        unsigned kind = (unsigned)((v >> 16) & 3u);
+        if (kind == 0u) return NAN;
+        if (kind == 1u) return INFINITY;
+        if (kind == 2u) return -INFINITY;
+    }
+    return val;
+}
+
+static float wave1_opt_extreme_f(uint64_t *state)
+{
+    static const float mags[7] = {
+        0.0f, 1e-30f, 1e-6f, 1.0f, 1e12f, 1e30f, 1e38f
+    };
+    uint64_t v = wave1_opt_rng_next(state);
+    float val = mags[v % 7u];
+    if ((v >> 8) & 1u) val = -val;
+    unsigned kind = (unsigned)((v >> 12) & 0x3Fu);
+    if (kind == 0u) return NAN;
+    if (kind == 1u) return INFINITY;
+    if (kind == 2u) return -INFINITY;
+    return val;
+}
+
+/* Wave 1 optimizer lane (src/wubu_opt.c): boundary + finite-guard regression
+ * for GAP-0101/0102, GAP-0111/0112, GAP-0121/0122, GAP-0131/0132. */
+static void test_wave1_opt_gap_boundaries(void)
+{
+    printf("\n=== Wave 1 Optimizer Gap Boundaries (GAP-0101/0102/0111/0112/0121/0122/0131/0132) ===\n");
+    wubu_kernel_set_forced_isa(WUBU_KERNEL_ISA_SCALAR);
+
+    /* GAP-0101 boundary: empty, singleton, unaligned, non-multiple-width, and
+     * capacity-limit shapes for wubu_holo_decompose, wubu_holo_reconstruct,
+     * wubu_hclip_tangent. */
+    {
+        int64_t q = 1;
+        double r = 1.0;
+        wubu_holo_decompose(0.0, &q, &r);
+        CHECK(q == 0 && r == 0.0, "GAP-0101 holo_decompose zero/empty boundary");
+        wubu_holo_decompose(WUBU_PI, &q, &r);
+        CHECK(q == 0 && fabs(r - WUBU_PI) < 1e-15, "GAP-0101 holo_decompose +pi boundary");
+        wubu_holo_decompose(-WUBU_PI, &q, &r);
+        CHECK(q == -1 && fabs(r - WUBU_PI) < 1e-15, "GAP-0101 holo_decompose -pi boundary");
+        wubu_holo_decompose(3.0 * WUBU_PI, &q, &r);
+        CHECK(fabs(((double)q * WUBU_2PI + r) - 3.0 * WUBU_PI) < 1e-12,
+              "GAP-0101 holo_decompose unaligned non-multiple-width winding");
+        wubu_holo_decompose(1e300, &q, &r);
+        CHECK(q == 0 && r == 0.0, "GAP-0101 holo_decompose capacity-limit boundary");
+        wubu_holo_decompose(NAN, &q, &r);
+        CHECK(q == 0 && r == 0.0, "GAP-0102 holo_decompose NaN finite guard");
+        wubu_holo_decompose(INFINITY, &q, &r);
+        CHECK(q == 0 && r == 0.0, "GAP-0102 holo_decompose Inf finite guard");
+        wubu_holo_decompose(1.0, NULL, NULL);
+
+        WuBuHoloGrad hg;
+        wubu_holo_zero(&hg, 1);
+        CHECK(wubu_holo_reconstruct(&hg) == 0.0,
+              "GAP-0101 holo_reconstruct empty boundary");
+        CHECK(wubu_holo_reconstruct(NULL) == 0.0,
+              "GAP-0101 holo_reconstruct empty NULL boundary");
+        hg.q = 2;
+        hg.r = -0.25;
+        CHECK(fabs(wubu_holo_reconstruct(&hg) - (2.0 * WUBU_2PI - 0.25)) < 1e-12,
+              "GAP-0101 holo_reconstruct singleton boundary");
+        hg.r = NAN;
+        CHECK(wubu_holo_reconstruct(&hg) == 0.0,
+              "GAP-0102 holo_reconstruct NaN finite guard");
+
+        const size_t dims[] = { 0u, 1u, 3u, 5u, 7u, 8u, 9u, 16u, 17u, 31u, 33u, 1023u };
+        for (size_t di = 0; di < sizeof(dims) / sizeof(dims[0]); di++) {
+            size_t d = dims[di];
+            double x[1024], g[1024];
+            for (size_t i = 0; i < d; i++) {
+                x[i] = 0.001 * (double)((i % 7u) + 1u);
+                g[i] = ((i & 1u) ? -1.0 : 1.0) * (1.0 + 0.05 * (double)(i % 11u));
+            }
+            double pre = wubu_hclip_tangent(0.5, x, g, d, 1.0);
+            CHECK(isfinite(pre) && pre >= 0.0,
+                  "GAP-0101 hclip_tangent unaligned non-multiple d=%zu", d);
+            int nonfinite = 0;
+            for (size_t i = 0; i < d; i++) if (!isfinite(g[i])) nonfinite++;
+            CHECK(nonfinite == 0, "GAP-0101 hclip_tangent d=%zu remains finite", d);
+        }
+        double x1[1] = { 0.25 }, g1[1] = { 100.0 };
+        double pre1 = wubu_hclip_tangent(0.5, x1, g1, 1u, 0.5);
+        double post1 = wubu_hclip_tangent(0.5, x1, g1, 1u, 0.5);
+        CHECK(isfinite(pre1) && isfinite(post1) && post1 <= 0.5 + 1e-9,
+              "GAP-0101 hclip_tangent singleton boundary (pre=%.3f post=%.3f)", pre1, post1);
+        double gz[4] = { 0.0, 0.0, 0.0, 0.0 };
+        CHECK(wubu_hclip_tangent(0.5, x1, gz, 0u, 1.0) == 0.0,
+              "GAP-0101 hclip_tangent empty d=0 boundary");
+        CHECK(wubu_hclip_tangent(0.5, NULL, g1, 1u, 1.0) == 0.0 &&
+              wubu_hclip_tangent(0.5, x1, NULL, 1u, 1.0) == 0.0 &&
+              wubu_hclip_tangent(0.5, x1, g1, 1u, -1.0) == 0.0,
+              "GAP-0102 hclip_tangent NULL/negative-cap finite guard");
+    }
+
+    /* GAP-0102 finite guard: 10,000 randomized extreme-scale inputs through
+     * wubu_holo_decompose, wubu_holo_reconstruct, wubu_hclip_tangent. */
+    {
+        uint64_t rng = 0x1010203040506070ULL;
+        int bad = 0;
+        for (int i = 0; i < 10000; i++) {
+            double gv = wave1_opt_extreme(&rng);
+            int64_t q = 0;
+            double r = 0.0;
+            wubu_holo_decompose(gv, &q, &r);
+            if (!isfinite(r)) bad++;
+            WuBuHoloGrad hg = { q, r };
+            if (!isfinite(wubu_holo_reconstruct(&hg))) bad++;
+            size_t d = (size_t)(i % 12);
+            double x[12], g[12];
+            for (size_t k = 0; k < d; k++) {
+                x[k] = wave1_opt_extreme(&rng);
+                g[k] = wave1_opt_extreme(&rng);
+            }
+            double c = wave1_opt_extreme(&rng);
+            double cap = wave1_opt_extreme(&rng);
+            double norm = wubu_hclip_tangent(c, x, g, d, cap);
+            if (!isfinite(norm)) bad++;
+            for (size_t k = 0; k < d; k++) if (!isfinite(g[k])) bad++;
+        }
+        CHECK(bad == 0, "GAP-0102 10k extreme finite guards holo/hclip (bad=%d)", bad);
+    }
+
+    /* GAP-0111 boundary: empty, singleton, unaligned, non-multiple-width, and
+     * capacity-limit shapes plus warmup/decay contract for wubu_lr_wsd,
+     * wubu_lr_warmup_cosine, wubu_zclip_scale. */
+    {
+        CHECK(wubu_lr_wsd(0, 0, 0.1, 0.2, 0.1, 0.1, false) == 0.1,
+              "GAP-0111 wubu_lr_wsd empty total_steps boundary");
+        CHECK(wubu_lr_warmup_cosine(0, 0, 0, 0.1, 0.01) == 0.1,
+              "GAP-0111 wubu_lr_warmup_cosine empty total_steps boundary");
+        CHECK(isfinite(wubu_lr_wsd(999999, 1000000, 0.05, 0.2, 0.1, 0.1, false)),
+              "GAP-0111 wubu_lr_wsd capacity-limit step boundary");
+        CHECK(isfinite(wubu_lr_wsd(-5, 37, 0.1, 0.2, 0.1, 0.1, false)),
+              "GAP-0111 wubu_lr_wsd negative step boundary");
+        CHECK(isfinite(wubu_lr_warmup_cosine(999999, 1000, 1000000, 0.1, 0.01)),
+              "GAP-0111 wubu_lr_warmup_cosine capacity-limit boundary");
+
+        const int totals[] = { 1, 2, 5, 37, 100, 101 };
+        const double warm[] = { 0.0, 0.1, 0.25 };
+        const double decay[] = { 0.0, 0.1, 0.2, 0.5 };
+        double seam_err = 0.0;
+        int range_bad = 0;
+        for (size_t ti = 0; ti < sizeof(totals) / sizeof(totals[0]); ti++) {
+            int total = totals[ti];
+            for (size_t wi = 0; wi < sizeof(warm) / sizeof(warm[0]); wi++) {
+                for (size_t di = 0; di < sizeof(decay) / sizeof(decay[0]); di++) {
+                    const double lr_max = 0.1, lr_min = 0.01;
+                    double wf = warm[wi], df = decay[di];
+                    int w_steps = (int)floor(wf * (double)total + 0.5);
+                    if (w_steps > total) w_steps = total;
+                    int d_steps = (int)floor(df * (double)total + 0.5);
+                    if (d_steps > total - w_steps) d_steps = total - w_steps;
+                    if (d_steps == 1 && total - w_steps >= 2) d_steps = 2;
+                    for (int step = 0; step <= total + 1; step++) {
+                        double a = wubu_lr_wsd(step, total, wf, df, lr_max, 0.1, false);
+                        double b = wubu_lr_warmup_cosine(step, w_steps, total, lr_max, lr_min);
+                        if (!isfinite(a) || a < -1e-12 || a > lr_max + 1e-12) range_bad++;
+                        if (!isfinite(b) || b < -1e-12 || b > lr_max + 1e-12) range_bad++;
+                    }
+                    if (total - w_steps >= 2 && w_steps > 0 && w_steps < total) {
+                        double e = fabs(wubu_lr_wsd(w_steps, total, wf, df, lr_max, 0.1, false) -
+                                        wubu_lr_wsd(w_steps - 1, total, wf, df, lr_max, 0.1, false));
+                        if (e > seam_err) seam_err = e;
+                    }
+                    if (total - w_steps >= 2 && d_steps > 0 && total - d_steps > 0) {
+                        int ds = total - d_steps;
+                        double e = fabs(wubu_lr_wsd(ds, total, wf, df, lr_max, 0.1, false) -
+                                        wubu_lr_wsd(ds - 1, total, wf, df, lr_max, 0.1, false));
+                        if (e > seam_err) seam_err = e;
+                    }
+                    if (w_steps > 0) {
+                        double e = fabs(wubu_lr_warmup_cosine(w_steps, w_steps, total, lr_max, lr_min) -
+                                        wubu_lr_warmup_cosine(w_steps - 1, w_steps, total, lr_max, lr_min));
+                        if (e > seam_err) seam_err = e;
+                    }
+                    {
+                        double e = fabs(wubu_lr_warmup_cosine(total + 1, w_steps, total, lr_max, lr_min) -
+                                        wubu_lr_warmup_cosine(total, w_steps, total, lr_max, lr_min));
+                        if (e > seam_err) seam_err = e;
+                    }
+                }
+            }
+        }
+        CHECK(range_bad == 0, "GAP-0111 schedule bounds on unaligned non-multiple totals (bad=%d)", range_bad);
+        CHECK(seam_err <= 1e-12, "GAP-0111 warmup/decay boundary continuity (err=%.3e)", seam_err);
+
+        WuBuZClipState zst;
+        wubu_zclip_init(&zst, 2.5, 0.9);
+        CHECK(wubu_zclip_scale(&zst, 1.0) == 1.0,
+              "GAP-0111 wubu_zclip_scale singleton first-call boundary");
+        for (int i = 0; i < 12; i++)
+            (void)wubu_zclip_scale(&zst, 1.0 + ((i & 1) ? 0.001 : -0.001));
+        double spike = wubu_zclip_scale(&zst, 1e6);
+        CHECK(isfinite(spike) && spike >= 0.0 && spike <= 1.0,
+              "GAP-0111 wubu_zclip_scale capacity-limit spike boundary (%.3e)", spike);
+        CHECK(wubu_zclip_scale(&zst, 0.0) == 1.0 &&
+              wubu_zclip_scale(&zst, NAN) == 1.0,
+              "GAP-0112 wubu_zclip_scale zero/NaN finite guard");
+        zst.z_thresh = INFINITY;
+        CHECK(wubu_zclip_scale(&zst, 1.0) == 1.0,
+              "GAP-0112 wubu_zclip_scale non-finite threshold finite guard");
+    }
+
+    /* GAP-0112 finite guard: 10,000 randomized extreme-scale inputs through
+     * wubu_lr_wsd, wubu_lr_warmup_cosine, wubu_zclip_scale. */
+    {
+        uint64_t rng = 0x111222333444ULL;
+        int bad = 0;
+        WuBuZClipState zst;
+        wubu_zclip_init(&zst, 2.5, 0.9);
+        for (int i = 0; i < 10000; i++) {
+            int total = (int)(wave1_opt_rng_next(&rng) % 20000u) - 100;
+            int step = (int)(wave1_opt_rng_next(&rng) % 2000u) - 50;
+            double wf = wave1_opt_extreme(&rng);
+            double df = wave1_opt_extreme(&rng);
+            double lmax = wave1_opt_extreme(&rng);
+            double ratio = wave1_opt_extreme(&rng);
+            double a = wubu_lr_wsd(step, total, wf, df, lmax, ratio, (i & 1) != 0);
+            double b = wubu_lr_warmup_cosine(step, total % 500, total, lmax, lmax * 0.1);
+            if (!isfinite(a)) bad++;
+            if (!isfinite(b)) bad++;
+            double gn = wave1_opt_extreme(&rng);
+            double sc = wubu_zclip_scale(&zst, gn);
+            if (!isfinite(sc) || sc < 0.0 || sc > 1.0) bad++;
+            if ((i & 255) == 255) zst.z_thresh = wave1_opt_extreme(&rng);
+        }
+        CHECK(bad == 0, "GAP-0112 10k extreme finite guards schedules/zclip (bad=%d)", bad);
+    }
+
+    /* GAP-0121 boundary: empty, singleton, unaligned, non-multiple-width, and
+     * capacity-limit shapes for wubu_newton_schulz5,
+     * wubu_ns_orient_gram_f64, wubu_newton_schulz_quintic_auto. */
+    {
+        float m1[1] = { 2.5f };
+        CHECK(wubu_newton_schulz5(NULL, 2u, 2u, 5, 3.4445, -4.7750, 2.0315, 1e-7) == -1,
+              "GAP-0121 wubu_newton_schulz5 empty NULL boundary");
+        CHECK(wubu_newton_schulz5(m1, 0u, 2u, 5, 3.4445, -4.7750, 2.0315, 1e-7) == -1,
+              "GAP-0121 wubu_newton_schulz5 empty dims boundary");
+        CHECK(wubu_newton_schulz5(m1, SIZE_MAX, 2u, 5, 3.4445, -4.7750, 2.0315, 1e-7) == -1,
+              "GAP-0121 wubu_newton_schulz5 capacity-limit overflow boundary");
+        m1[0] = 2.5f;
+        CHECK(wubu_newton_schulz5(m1, 1u, 1u, 6, 3.4445, -4.7750, 2.0315, 1e-7) == 0 &&
+              isfinite(m1[0]),
+              "GAP-0121 wubu_newton_schulz5 singleton boundary");
+        CHECK(wubu_newton_schulz5(m1, 0u, 0u, 0, 3.4445, -4.7750, 2.0315, 1e-7) == -1,
+              "GAP-0121 wubu_newton_schulz5 empty zero-steps boundary");
+
+        const size_t shapes[6][2] = {
+            { 1u, 1u }, { 1u, 7u }, { 3u, 5u }, { 5u, 3u }, { 17u, 9u }, { 33u, 8u }
+        };
+        for (size_t si = 0; si < 6u; si++) {
+            size_t R = shapes[si][0], C = shapes[si][1];
+            size_t m = (R < C) ? R : C;
+            float *mat = (float *)malloc(R * C * sizeof(float));
+            float *gram = (float *)malloc(m * m * sizeof(float));
+            CHECK(mat && gram, "GAP-0121 NS/orient buffer alloc");
+            if (!mat || !gram) { free(mat); free(gram); continue; }
+            uint64_t rng = 0x5151ULL + (uint64_t)si;
+            for (size_t i = 0; i < R * C; i++) {
+                (void)wave1_opt_rng_next(&rng);
+                mat[i] = (float)(((double)(rng >> 33) / 2147483648.0) - 1.0);
+            }
+            bool right = false;
+            CHECK(wubu_ns_orient_gram_f64(mat, R, C, &right, gram) == 0 &&
+                  right == (C < R),
+                  "GAP-0121 wubu_ns_orient_gram_f64 unaligned non-multiple %zux%zu", R, C);
+            int rc = wubu_newton_schulz_quintic_auto(mat, R, C, 1e-7);
+            double res = wubu_ns_orthogonality_residual(mat, R, C);
+            CHECK(rc == 0 && isfinite(res) && res <= 1e-3,
+                  "GAP-0121 wubu_newton_schulz_quintic_auto residual %zux%zu res=%.3e",
+                  R, C, res);
+            free(mat);
+            free(gram);
+        }
+        bool r0 = false;
+        float gr0[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        float badm[4] = { NAN, 0.0f, INFINITY, 1.0f };
+        CHECK(wubu_ns_orient_gram_f64(NULL, 2u, 2u, &r0, gr0) == -1,
+              "GAP-0122 wubu_ns_orient_gram_f64 NULL finite guard");
+        CHECK(wubu_ns_orient_gram_f64(badm, 2u, 2u, &r0, gr0) == -1,
+              "GAP-0122 wubu_ns_orient_gram_f64 NaN finite guard");
+        CHECK(wubu_newton_schulz_quintic_auto(badm, 2u, 2u, 1e-7) == -1,
+              "GAP-0122 wubu_newton_schulz_quintic_auto finite guard");
+        CHECK(wubu_newton_schulz5(badm, 2u, 2u, 5, 3.4445, -4.7750, 2.0315, 1e-7) == 0,
+              "GAP-0122 wubu_newton_schulz5 NaN finite guard");
+        float huge[4] = { 1e38f, -1e38f, 1e38f, 1e38f };
+        CHECK(wubu_newton_schulz5(huge, 2u, 2u, 5, 3.4445, -4.7750, 2.0315, 1e-7) == 0,
+              "GAP-0122 wubu_newton_schulz5 extreme finite input");
+        int bad_after = 0;
+        for (int i = 0; i < 4; i++) if (!isfinite(huge[i])) bad_after++;
+        CHECK(bad_after == 0, "GAP-0122 newton_schulz5 preserves finite values after guard");
+    }
+
+    /* GAP-0122 finite guard: 10,000 randomized extreme-scale matrices through
+     * newton_schulz5, wubu_ns_orient_gram_f64, wubu_newton_schulz_quintic_auto. */
+    {
+        uint64_t rng = 0x777766665555ULL;
+        int bad = 0;
+        for (int i = 0; i < 10000; i++) {
+            float m2[4] = {
+                wave1_opt_extreme_f(&rng), wave1_opt_extreme_f(&rng),
+                wave1_opt_extreme_f(&rng), wave1_opt_extreme_f(&rng)
+            };
+            int nf_in = 0;
+            for (int k = 0; k < 4; k++) if (!isfinite(m2[k])) nf_in++;
+            if (nf_in == 0) {
+                if ((i & 7) == 0) {
+                    int rc = wubu_newton_schulz_quintic_auto(m2, 2u, 2u, 1e-7);
+                    if (rc != 0) bad++;
+                    for (int k = 0; k < 4; k++) if (!isfinite(m2[k])) bad++;
+                }
+                bool right = false;
+                float gram[4];
+                int grc = wubu_ns_orient_gram_f64(m2, 2u, 2u, &right, gram);
+                if (grc != 0 && grc != -1) bad++;
+                if (grc == 0) {
+                    for (int k = 0; k < 4; k++) if (!isfinite(gram[k])) bad++;
+                } else {
+                    for (int k = 0; k < 4; k++) if (gram[k] != 0.0f) bad++;
+                }
+            } else {
+                bool right = false;
+                float gram[4];
+                if (wubu_newton_schulz_quintic_auto(m2, 2u, 2u, 1e-7) != -1) bad++;
+                if (wubu_ns_orient_gram_f64(m2, 2u, 2u, &right, gram) != -1) bad++;
+            }
+        }
+        CHECK(bad == 0, "GAP-0122 10k extreme finite guards Newton-Schulz (bad=%d)", bad);
+    }
+
+    /* GAP-0131 boundary: empty, singleton, unaligned, non-multiple-width, and
+     * capacity-limit shapes for wubu_cautious_mask_apply,
+     * wubu_normuon_row_normalize, wubu_muon_io_scale. */
+    {
+        double gd[8] = { 1.0, -2.0, 3.0, -4.0, 5.0, -6.0, 7.0, -8.0 };
+        float ud[8] = { 1.0f, 2.0f, -3.0f, -4.0f, 5.0f, 6.0f, -7.0f, -8.0f };
+        CHECK(wubu_cautious_mask_apply(NULL, gd, 0u) == 1.0 &&
+              wubu_cautious_mask_apply(ud, gd, 0u) == 1.0,
+              "GAP-0131 wubu_cautious_mask_apply empty boundary");
+        float u1[1] = { -1.0f };
+        double g1[1] = { 1.0 };
+        CHECK(wubu_cautious_mask_apply(u1, g1, 1u) == 0.0 && u1[0] == 0.0f,
+              "GAP-0131 wubu_cautious_mask_apply singleton boundary");
+        const size_t widths[] = { 1u, 3u, 5u, 7u, 8u, 9u, 13u, 31u, 33u };
+        for (size_t wi = 0; wi < sizeof(widths) / sizeof(widths[0]); wi++) {
+            size_t n = widths[wi];
+            float *u = (float *)malloc(n * sizeof(float));
+            double *g = (double *)malloc(n * sizeof(double));
+            CHECK(u && g, "GAP-0131 cautious mask alloc");
+            if (u && g) {
+                for (size_t i = 0; i < n; i++) {
+                    u[i] = ((i & 1u) ? -1.0f : 1.0f) * (float)(i + 1u);
+                    g[i] = 1.0;
+                }
+                double frac = wubu_cautious_mask_apply(u, g, n);
+                CHECK(isfinite(frac) && frac >= 0.0 && frac <= 1.0,
+                      "GAP-0131 wubu_cautious_mask_apply unaligned non-multiple n=%zu", n);
+            }
+            free(u);
+            free(g);
+        }
+
+        float row1[1] = { 3.0f }, rv1[1] = { 0.0f };
+        wubu_normuon_row_normalize(row1, rv1, 1u, 1u, 0.95, 1e-8);
+        CHECK(isfinite(row1[0]) && isfinite(rv1[0]),
+              "GAP-0131 wubu_normuon_row_normalize singleton boundary");
+        wubu_normuon_row_normalize(NULL, rv1, 1u, 1u, 0.95, 1e-8);
+        wubu_normuon_row_normalize(row1, rv1, 0u, 1u, 0.95, 1e-8);
+        wubu_normuon_row_normalize(row1, rv1, SIZE_MAX, 2u, 0.95, 1e-8);
+        const size_t shapes[6][2] = { {1u,3u},{3u,1u},{3u,5u},{5u,3u},{7u,9u},{17u,5u} };
+        for (size_t si = 0; si < 6u; si++) {
+            size_t R = shapes[si][0], C = shapes[si][1];
+            float *G = (float *)malloc(R * C * sizeof(float));
+            float *rv = (float *)malloc(R * sizeof(float));
+            CHECK(G && rv, "GAP-0131 normuon alloc");
+            if (!G || !rv) { free(G); free(rv); continue; }
+            for (size_t i = 0; i < R * C; i++)
+                G[i] = (float)((int)(i % 7u) - 3) * 0.5f;
+            memset(rv, 0, R * sizeof(float));
+            wubu_normuon_row_normalize(G, rv, R, C, 0.95, 1e-8);
+            int nf = 0;
+            for (size_t i = 0; i < R * C; i++) if (!isfinite(G[i])) nf++;
+            for (size_t r = 0; r < R; r++) if (!isfinite(rv[r])) nf++;
+            CHECK(nf == 0, "GAP-0131 wubu_normuon_row_normalize %zux%zu finite", R, C);
+            wubu_muon_io_scale(G, R, C, 0.5);
+            double max_rms = 0.0;
+            for (size_t r = 0; r < R; r++) {
+                double ms = 0.0;
+                for (size_t c = 0; c < C; c++) ms += (double)G[r * C + c] * (double)G[r * C + c];
+                double rms = sqrt(ms / (double)C);
+                if (rms > max_rms) max_rms = rms;
+            }
+            CHECK(isfinite(max_rms) && max_rms <= 0.5 + 1e-4,
+                  "GAP-0131 wubu_muon_io_scale %zux%zu RMS cap (%.4f)", R, C, max_rms);
+            free(G);
+            free(rv);
+        }
+        float io1[1] = { 9.0f };
+        wubu_muon_io_scale(io1, 1u, 1u, 0.5);
+        CHECK(isfinite(io1[0]) && fabsf(io1[0]) <= 0.5f + 1e-5f,
+              "GAP-0131 wubu_muon_io_scale singleton boundary");
+        wubu_muon_io_scale(NULL, 1u, 1u, 0.5);
+        wubu_muon_io_scale(io1, 0u, 1u, 0.5);
+        wubu_muon_io_scale(io1, SIZE_MAX, 2u, 0.5);
+        wubu_muon_io_scale(io1, 1u, 1u, NAN);
+        CHECK(isfinite(io1[0]), "GAP-0132 wubu_muon_io_scale invalid cap finite guard");
+    }
+
+    /* GAP-0132 finite guard: 10,000 randomized extreme-scale inputs through
+     * wubu_cautious_mask_apply, wubu_normuon_row_normalize, wubu_muon_io_scale. */
+    {
+        uint64_t rng = 0x313233343536ULL;
+        int bad = 0;
+        for (int i = 0; i < 10000; i++) {
+            float u[4], rv[2];
+            double g[4];
+            for (int k = 0; k < 4; k++) {
+                u[k] = wave1_opt_extreme_f(&rng);
+                g[k] = wave1_opt_extreme(&rng);
+            }
+            rv[0] = 0.0f;
+            rv[1] = 0.0f;
+            double frac = wubu_cautious_mask_apply(u, g, 4u);
+            if (!isfinite(frac) || frac < 0.0 || frac > 1.0) bad++;
+            wubu_normuon_row_normalize(u, rv, 2u, 2u, 0.95, 1e-8);
+            wubu_muon_io_scale(u, 2u, 2u, 0.5);
+            for (int k = 0; k < 4; k++) if (!isfinite(u[k])) bad++;
+            for (int k = 0; k < 2; k++) if (!isfinite(rv[k])) bad++;
+            double ms = ((double)u[0] * (double)u[0] + (double)u[1] * (double)u[1]) / 2.0;
+            double rms = sqrt(ms);
+            if (isfinite(rms) && rms > 0.5 + 1e-4) bad++;
+        }
+        CHECK(bad == 0, "GAP-0132 10k extreme finite guards Muon helpers (bad=%d)", bad);
+    }
+
+    wubu_kernel_set_forced_isa(WUBU_KERNEL_ISA_AUTO);
+}
+
+static void wave1_model_emit(uint8_t tok, void *ctx)
+{
+    size_t *n = (size_t *)ctx;
+    (void)tok;
+    if (n) (*n)++;
+}
+
+/* Wave 1 model lane (src/wubu_model.c): fused residual/RMSNorm matvec traffic,
+ * finite guards, and boundary coverage for GAP-0091/0092, GAP-0181/0182,
+ * GAP-0581/0582, GAP-0871/0872. */
+static void test_wave1_model_gap_boundaries(void)
+{
+    printf("\n=== Wave 1 Model Gap Boundaries (GAP-0091/0092/0181/0182/0581/0582/0871/0872) ===\n");
+    WuBuConfig cfg = wubu_preset(WUBU_SCALE_TINY);
+    cfg.n_loops = 2u;
+    cfg.max_gen = 16u;
+    WuBuModel m;
+    CHECK(wubu_init(&m, &cfg, 20261228ULL) == 0, "GAP-0091/0181 boundary model init");
+    double *grad = (double *)calloc(m.n_params, sizeof(double));
+    CHECK(grad != NULL, "GAP-0091 grad allocation");
+    if (!grad) { wubu_free(&m); return; }
+    float logits[256];
+    double bn2 = 0.0;
+    uint8_t toks[33];
+    for (size_t i = 0; i < sizeof(toks); i++) toks[i] = (uint8_t)('a' + (i % 7u));
+
+    /* GAP-0091/0092: empty, singleton, unaligned, non-multiple-width and
+     * capacity-limit shapes for the three sequence entry points. */
+    CHECK(wubu_seq_forward_backward(&m, toks, 0u, grad, &bn2) < 0.0,
+          "GAP-0091 seq_forward_backward empty boundary");
+    CHECK(wubu_seq_forward_backward_loops(&m, toks, 0u, 1u, grad, &bn2) < 0.0,
+          "GAP-0091 seq_forward_backward_loops empty boundary");
+    CHECK(wubu_seq_logits(&m, toks, 0u, 1u, logits) < 0,
+          "GAP-0091 seq_logits empty zero-length boundary");
+    for (size_t li = 0; li < 6u; li++) {
+        const size_t lens[6] = { 1u, 3u, 5u, 7u, 13u, 31u };
+        size_t L = lens[li];
+        double loss = wubu_seq_forward_backward(&m, toks, L, grad, &bn2);
+        CHECK(isfinite(loss) && bn2 < 1.0,
+              "GAP-0091 seq_forward_backward unaligned non-multiple boundary L=%zu", L);
+        double lloss = wubu_seq_forward_backward_loops(&m, toks, L, 2u, grad, &bn2);
+        CHECK(isfinite(lloss) && bn2 < 1.0,
+              "GAP-0091 seq_forward_backward_loops singleton/unaligned boundary L=%zu", L);
+        int lrc = wubu_seq_logits(&m, toks, L, 2u, logits);
+        int all_fin = (lrc == 0);
+        if (all_fin) {
+            for (size_t v = 0; v < cfg.vocab_size; v++)
+                if (!isfinite(logits[v])) { all_fin = 0; break; }
+        }
+        CHECK(all_fin, "GAP-0091 seq_logits unaligned non-multiple boundary L=%zu", L);
+    }
+    CHECK(wubu_seq_forward_backward(&m, toks, (size_t)SIZE_MAX, NULL, NULL) < 0.0,
+          "GAP-0091 seq_forward_backward capacity-limit boundary");
+    CHECK(wubu_seq_forward_backward_loops(&m, toks, 4u, WUBU_MODEL_MAX_LOOPS + 1u, grad, NULL) < 0.0,
+          "GAP-0181 seq_forward_backward_loops capacity-limit boundary");
+    CHECK(wubu_seq_logits(&m, toks, 4u, WUBU_MODEL_MAX_LOOPS + 1u, logits) < 0,
+          "GAP-0091 seq_logits capacity-limit boundary");
+
+    /* GAP-0181: deterministic seeded replay of loop curvature gradients. */
+    double bn_a = 0.0, bn_b = 0.0;
+    double *ga = (double *)calloc(m.n_params, sizeof(double));
+    double *gb = (double *)calloc(m.n_params, sizeof(double));
+    if (ga && gb) {
+        double la = wubu_seq_forward_backward_loops(&m, toks, 17u, 2u, ga, &bn_a);
+        double lb = wubu_seq_forward_backward_loops(&m, toks, 17u, 2u, gb, &bn_b);
+        CHECK(isfinite(la) && la == lb && bn_a == bn_b &&
+              memcmp(ga, gb, m.n_params * sizeof(double)) == 0,
+              "GAP-0181 deterministic loop curvature replay (loss=%.6f)", la);
+    } else {
+        CHECK(0, "GAP-0181 replay allocation");
+    }
+    free(ga); free(gb);
+
+    /* GAP-0181/0182: best-validation boundary + finite guards. */
+    WuBuModel bv;
+    memset(&bv, 0, sizeof(bv));
+    bv.best_val_bpc = 1e9;
+    CHECK(!wubu_update_best_val(NULL, 1.0, 0u), "GAP-0181 update_best_val empty NULL boundary");
+    CHECK(!wubu_update_best_val(&bv, NAN, 0u) && !wubu_update_best_val(&bv, INFINITY, 0u) &&
+          !wubu_update_best_val(&bv, -1.0, 0u),
+          "GAP-0182 update_best_val non-finite boundary guard");
+    CHECK(wubu_update_best_val(&bv, 2.5, 1u) && bv.best_val_bpc == 2.5 && bv.best_val_step == 1u,
+          "GAP-0181 update_best_val singleton boundary");
+    CHECK(!wubu_update_best_val(&bv, 0.25, 0u),
+          "GAP-0181 update_best_val stale-step capacity-limit boundary");
+
+    /* GAP-0092/0182: corrupted parameters rejected before any NaN propagates. */
+    float saved = m.params[0];
+    m.params[0] = NAN;
+    CHECK(wubu_seq_forward_backward(&m, toks, 4u, NULL, NULL) < 0.0 &&
+          wubu_seq_forward_backward_loops(&m, toks, 4u, 1u, NULL, NULL) < 0.0 &&
+          wubu_seq_logits(&m, toks, 4u, 1u, logits) < 0,
+          "GAP-0092/0182 non-finite parameter finite guard");
+    m.params[0] = saved;
+
+    /* GAP-0581/0582: generation empty, singleton, unaligned, capacity-limit and
+     * non-finite temperature / NaN logit guards. */
+    char gen[64], genb[64];
+    memset(gen, 0, sizeof(gen));
+    memset(genb, 0, sizeof(genb));
+    CHECK(wubu_generate(&m, "", 0, 0.7, 0.9, 5ULL, gen, sizeof(gen), NULL) == 0,
+          "GAP-0581 wubu_generate empty-prompt zero-token boundary");
+    CHECK(wubu_generate(&m, "A", 1, 0.7, 0.9, 5ULL, genb, sizeof(genb), NULL) == 0,
+          "GAP-0581 wubu_generate singleton prompt boundary");
+    CHECK(wubu_generate(&m, "A", 17, 0.7, 0.9, 5ULL, genb, sizeof(genb), NULL) == -5,
+          "GAP-0581 wubu_generate capacity-limit max_gen boundary");
+    CHECK(wubu_generate(&m, "A", 4, NAN, 0.9, 5ULL, genb, sizeof(genb), NULL) == -2 &&
+          wubu_generate(&m, "A", 4, 0.7, INFINITY, 5ULL, genb, sizeof(genb), NULL) == -2,
+          "GAP-0582 wubu_generate non-finite temperature/top_p finite guard");
+    CHECK(wubu_generate(&m, "A", 0, 0.0, 1.0, 5ULL, genb, sizeof(genb), NULL) == 0,
+          "GAP-0582 wubu_generate zero-temperature boundary");
+    size_t emitted = 0u;
+    uint32_t sgen = 0u;
+    CHECK(wubu_generate_stream(&m, "", 0u, 0.7, 0.9, 5ULL, wave1_model_emit, &emitted, &sgen, NULL) == 0 &&
+          sgen == 0u,
+          "GAP-0581 wubu_generate_stream empty boundary");
+    CHECK(wubu_generate_stream(&m, "A", 17u, 0.7, 0.9, 5ULL, wave1_model_emit, &emitted, &sgen, NULL) == -5,
+          "GAP-0581 wubu_generate_stream capacity-limit boundary");
+    CHECK(wubu_generate_stream(&m, "A", 4u, NAN, 0.9, 5ULL, wave1_model_emit, &emitted, &sgen, NULL) == -2,
+          "GAP-0582 wubu_generate_stream non-finite temperature finite guard");
+    memset(gen, 0, sizeof(gen));
+    CHECK(wubu_generate_speculative(&m, "A", 0, gen, sizeof(gen), NULL, NULL) == 0,
+          "GAP-0581 wubu_generate_speculative singleton boundary");
+    CHECK(wubu_generate_speculative(&m, "A", 17, gen, sizeof(gen), NULL, NULL) == -5,
+          "GAP-0581 wubu_generate_speculative capacity-limit boundary");
+    CHECK(wubu_generate_speculative(&m, NULL, 4, gen, sizeof(gen), NULL, NULL) == -1,
+          "GAP-0581 wubu_generate_speculative empty prompt boundary");
+
+    /* GAP-0871/0872: checkpoint boundary + finite guards. */
+    char ckpt[256], ckpt2[256], bad_ckpt[256];
+    snprintf(ckpt, sizeof(ckpt), "/tmp/wubu_m_wave1_%ld.wubu", (long)getpid());
+    snprintf(ckpt2, sizeof(ckpt2), "/tmp/wubu_m_wave1_%ld_b.wubu", (long)getpid());
+    snprintf(bad_ckpt, sizeof(bad_ckpt), "/tmp/wubu_m_wave1_%ld_bad.wubu", (long)getpid());
+    CHECK(wubu_save(NULL, ckpt, false) == -1 && wubu_save(&m, "", false) == -1 &&
+          wubu_save(&m, NULL, false) == -1,
+          "GAP-0871 wubu_save empty path boundary");
+    CHECK(wubu_save(&m, ckpt, false) == 0, "GAP-0871 wubu_save roundtrip singleton boundary");
+    WuBuModel mm, mc;
+    memset(&mm, 0, sizeof(mm)); memset(&mc, 0, sizeof(mc));
+    CHECK(wubu_load_mmap(&mm, ckpt) == 0 &&
+          memcmp(mm.params, m.params, m.n_params * sizeof(float)) == 0,
+          "GAP-0871 wubu_load_mmap roundtrip boundary");
+    CHECK(wubu_load_with_config(&mc, ckpt, &cfg) == 0,
+          "GAP-0871 wubu_load_with_config boundary");
+    if (mm.params) wubu_free(&mm);
+    if (mc.params) wubu_free(&mc);
+    CHECK(wubu_load_mmap(NULL, ckpt) == -1 && wubu_load(NULL, ckpt) < 0,
+          "GAP-0871 wubu_load empty model boundary");
+    WuBuConfig badcfg = cfg;
+    badcfg.c_min_base = NAN;
+    CHECK(wubu_load_with_config(&mc, ckpt, &badcfg) == -2,
+          "GAP-0872 wubu_load_with_config non-finite config finite guard");
+    float saved0 = m.params[0];
+    m.params[0] = NAN;
+    CHECK(wubu_save(&m, ckpt2, false) == -2,
+          "GAP-0872 wubu_save non-finite parameter finite guard");
+    m.params[0] = saved0;
+    /* Malformed boundary files: empty, truncated singleton header. */
+    FILE *fp = fopen(bad_ckpt, "wb");
+    if (fp) { fputs("x", fp); fclose(fp); }
+    WuBuModel bm;
+    memset(&bm, 0, sizeof(bm));
+    CHECK(wubu_load(&bm, bad_ckpt) < 0 && wubu_load_mmap(&bm, bad_ckpt) < 0,
+          "GAP-0871 wubu_load truncated singleton malformed boundary");
+    if (bm.params) wubu_free(&bm);
+    remove(ckpt); remove(ckpt2); remove(bad_ckpt);
+
+    wubu_kernel_set_forced_isa(WUBU_KERNEL_ISA_AUTO);
+    free(grad);
+    wubu_free(&m);
+}
+
 int main(void)
 {
     test_level0_register();
@@ -8361,6 +9353,9 @@ int main(void)
     test_config_fingerprint_legacy_resume();
     test_poincare_calibration_and_convergence();
     test_euclidean_control_geometry_invariance();
+    test_wave1_opt_gap_boundaries();
+    test_wave1_model_gap_boundaries();
+    test_wave1_omni_gap_boundaries();
 
     printf("\n=== WuBuPreTrain + WuBu Test Summary: %d passed, %d failed ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

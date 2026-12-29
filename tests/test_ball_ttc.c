@@ -1006,6 +1006,145 @@ static void test_benchmark(void)
            report.mean_geodesic_distance);
 }
 
+static void test_boundary_shapes(void)
+{
+    printf("[Test 36] boundary shapes: empty, singleton, unaligned, capacity\n");
+    const uint32_t dims[4] = {1u, 3u, 5u, 7u};
+    for (size_t d = 0; d < 4u; d++) {
+        uint32_t dim = dims[d];
+        WuBuBallTtcCfg cfg = make_cfg(dim);
+        cfg.max_nodes = 6u;
+        cfg.max_depth = 2u;
+        cfg.max_children = 2u;
+        cfg.branching_factor = 2u;
+        cfg.rollout_depth = 2u;
+
+        double target[8] = {0.0};
+        double candidate[8] = {0.0};
+        double grad[8] = {0.0};
+        target[0] = 0.05;
+        candidate[0] = 0.02;
+        if (dim > 1u) {
+            target[1] = -0.03;
+            candidate[1] = 0.01;
+        }
+
+        /* GAP-0441/0442: verifier and best-of-N edge shapes. */
+        CHECK(wubu_ball_ttc_verifier_score(&cfg, candidate, target) >= 0.0,
+              "boundary verifier score non-multiple-width dim=%u", dim);
+        CHECK(wubu_ball_ttc_verifier_score(&cfg, NULL, target) == -1.0,
+              "boundary empty verifier input rejected");
+        CHECK(wubu_ball_ttc_verifier_grad(&cfg, candidate, target, grad) == 0,
+              "boundary verifier grad unaligned dim=%u", dim);
+        CHECK(wubu_ball_ttc_verifier_grad(&cfg, candidate, target, NULL) == -1,
+              "boundary empty grad output rejected");
+        double candidates[8u * 4u] = {0.0};
+        for (uint32_t index = 0u; index < 4u; index++) {
+            candidates[index * 8u] = 0.01 * (double)(index + 1u);
+        }
+        uint32_t best_index = 99u;
+        double best_reward = -1.0;
+        CHECK(wubu_ball_ttc_best_of_n(&cfg, candidates, 0u, target,
+                                      &best_index, &best_reward) == -1,
+              "boundary empty best-of-N rejected");
+        CHECK(wubu_ball_ttc_best_of_n(&cfg, candidates, 1u, target,
+                                      &best_index, &best_reward) == 0 &&
+              best_index == 0u,
+              "boundary singleton best-of-N accepted");
+        CHECK(wubu_ball_ttc_best_of_n(&cfg, candidates, 4u, target,
+                                      &best_index, &best_reward) == 0,
+              "boundary capacity best-of-N accepted");
+
+        /* GAP-0451/0452: consensus empty/singleton/tie cases. */
+        uint32_t labels[4] = {0u, 1u, 1u, 0u};
+        double weights[4] = {1.0, 1.0, 1.0, 1.0};
+        double confidences[4] = {0.9, 0.5, 0.7, 0.2};
+        uint32_t winner = 99u;
+        double share = 0.0;
+        CHECK(wubu_ball_ttc_majority_vote(labels, weights, 0u, 2u,
+                                          &winner, &share) == -1,
+              "boundary empty majority vote rejected");
+        CHECK(wubu_ball_ttc_majority_vote(labels, weights, 1u, 2u,
+                                          &winner, &share) == 0 &&
+              winner == 0u,
+              "boundary singleton majority vote accepted");
+        CHECK(wubu_ball_ttc_majority_vote(labels, NULL, 4u, 2u,
+                                          &winner, &share) == 0,
+              "boundary tie majority vote accepted");
+        double consensus[8] = {0.0};
+        CHECK(wubu_ball_ttc_geodesic_consensus(&cfg, candidates, NULL, 0u,
+                                               consensus) == -1,
+              "boundary empty geodesic consensus rejected");
+        CHECK(wubu_ball_ttc_geodesic_consensus(&cfg, candidates, NULL, 1u,
+                                               consensus) == 0,
+              "boundary singleton geodesic consensus accepted");
+        CHECK(wubu_ball_ttc_consensus_choice(&cfg, candidates, labels,
+                                             confidences, 4u, consensus,
+                                             &winner, &share) == 0,
+              "boundary multi-width consensus choice accepted");
+
+        /* GAP-0561/0562: MCTS empty/singleton/capacity/non-finite shapes. */
+        WuBuBallTtcTree tree;
+        memset(&tree, 0, sizeof(tree));
+        CHECK(wubu_ball_ttc_tree_init(&cfg, &tree, candidate) == 0,
+              "boundary tree init non-multiple-width dim=%u", dim);
+        double tangents[8] = {0.0};
+        tangents[0] = 0.02;
+        CHECK(wubu_ball_ttc_expand(&cfg, &tree, 0, tangents, NULL, 0u) == -1,
+              "boundary empty expand rejected");
+        CHECK(wubu_ball_ttc_expand(&cfg, &tree, 0, tangents, NULL, 1u) == 0,
+              "boundary singleton expand accepted");
+        CHECK(wubu_ball_ttc_ucb1_score(&cfg, &tree, 0, -1) == -1.0,
+              "boundary invalid ucb1 child rejected");
+        CHECK(isfinite(wubu_ball_ttc_ucb1_score(&cfg, &tree, 0, 1)),
+              "boundary ucb1 score finite");
+        double tangents_pair[16] = {0.0};
+        tangents_pair[0] = 0.02;
+        tangents_pair[8] = -0.02;
+        CHECK(wubu_ball_ttc_expand(&cfg, &tree, 0, tangents_pair + 8u,
+                                   NULL, 1u) == 0,
+              "boundary capacity fill expand accepted");
+        CHECK(wubu_ball_ttc_expand(&cfg, &tree, 0, tangents, NULL, 1u) == -1,
+              "boundary capacity-limit expand rejected");
+        WuBuBallTtcSearchReport report;
+        CHECK(wubu_ball_ttc_search(&cfg, &tree, 0u, target, &report) == -1,
+              "boundary empty search budget rejected");
+        CHECK(wubu_ball_ttc_search(&cfg, &tree, 1u, target, &report) == 0,
+              "boundary singleton search budget accepted");
+        wubu_ball_ttc_tree_free(&tree);
+
+        /* GAP-0571/0572: rollout, prune, and refine edge shapes. */
+        double roll_points[4u * 8u] = {0.0};
+        double roll_rewards[4] = {0.0};
+        CHECK(wubu_ball_ttc_rollout_batch(&cfg, candidate, 42u, 0u, target,
+                                          roll_points, roll_rewards) == -1,
+              "boundary empty rollout batch rejected");
+        CHECK(wubu_ball_ttc_rollout_batch(&cfg, candidate, 42u, 1u, target,
+                                          roll_points, roll_rewards) == 0,
+              "boundary singleton rollout batch accepted");
+        WuBuBallTtcTree prune_tree;
+        memset(&prune_tree, 0, sizeof(prune_tree));
+        CHECK(wubu_ball_ttc_tree_init(&cfg, &prune_tree, candidate) == 0,
+              "boundary prune tree init");
+        CHECK(wubu_ball_ttc_expand(&cfg, &prune_tree, 0, tangents, NULL,
+                                   1u) == 0,
+              "boundary prune child expand");
+        CHECK(wubu_ball_ttc_prune_branch(&cfg, &prune_tree, 99) == -1,
+              "boundary out-of-capacity prune rejected");
+        CHECK(wubu_ball_ttc_prune_branch(&cfg, &prune_tree, 1) == 1,
+              "boundary singleton prune accepted");
+        CHECK(wubu_ball_ttc_prune_branch(&cfg, &prune_tree, 1) == 0,
+              "boundary already-pruned branch no-op");
+        wubu_ball_ttc_tree_free(&prune_tree);
+        double refine_point[8] = {0.0};
+        refine_point[0] = 0.02;
+        WuBuBallTtcRefineReport refine_report;
+        CHECK(wubu_ball_ttc_refine(&cfg, refine_point, target, refine_point,
+                                   &refine_report) == 0,
+              "boundary singleton refinement dim=%u", dim);
+    }
+}
+
 int main(void)
 {
     test_exp0_log0_roundtrip();
@@ -1043,6 +1182,7 @@ int main(void)
     test_rollout_batch();
     test_nested_search();
     test_benchmark();
+    test_boundary_shapes();
     printf("RESULT pass=%d fail=%d total=%d\n",
            g_pass, g_fail, g_pass + g_fail);
     return g_fail == 0 ? 0 : 1;

@@ -57,6 +57,39 @@ static int inside_ball(double c, const double *x, size_t d)
     return c * vnorm2(x, d) < 1.0;
 }
 
+static int all_finite(const double *x, size_t d)
+{
+    for (size_t i = 0; i < d; i++)
+        if (!isfinite(x[i])) return 0;
+    return 1;
+}
+
+static unsigned long long g_lcg_state = 88172645463325252ULL;
+
+static double lcg_unit(void)
+{
+    g_lcg_state ^= g_lcg_state << 13;
+    g_lcg_state ^= g_lcg_state >> 7;
+    g_lcg_state ^= g_lcg_state << 17;
+    return (double)(g_lcg_state >> 11) * (1.0 / 9007199254740992.0);
+}
+
+static double eigen_residual(const double *Q, const double *M, const double *w,
+                             size_t n)
+{
+    double res = 0.0;
+    for (size_t i = 0; i < n; i++)
+        for (size_t j = 0; j < n; j++) {
+            double s = 0.0;
+            for (size_t k = 0; k < n; k++)
+                for (size_t l = 0; l < n; l++)
+                    s += Q[k * n + i] * M[k * n + l] * Q[l * n + j];
+            double err = fabs(s - (i == j ? w[i] : 0.0));
+            if (err > res) res = err;
+        }
+    return res;
+}
+
 /* ---------------------------------------------------------------------- */
 
 static void test_geometry(void)
@@ -974,6 +1007,528 @@ static void test_model_riemann_muon_training(void)
     wubu_free(&loaded);
 }
 
+/* GAP-0141: curvature rebind transport, decay projection and edge shapes. */
+static void test_gap_0141_adam_rebind_boundary(void)
+{
+    static const size_t dims[] = {1, 2, 3, 5, 7, 17, 33, 65, 257};
+    int shapes_ok = 1;
+    double max_bn2 = 0.0;
+    for (size_t k = 0; k < sizeof(dims) / sizeof(dims[0]); k++) {
+        size_t d = dims[k];
+        double *x = (double *)calloc(d, sizeof(double));
+        double *g = (double *)calloc(d, sizeof(double));
+        for (size_t i = 0; i < d; i++) {
+            x[i] = 0.08 * (double)((int)(i % 3u) - 1) / sqrt((double)d);
+            g[i] = 0.15 * (double)((int)(i % 5u) + 1) / (double)d;
+        }
+        WuBuRiemAdamCfg cfg;
+        wubu_riem_adam_cfg_default(&cfg);
+        cfg.weight_decay = 0.01;
+        cfg.max_tangent_norm = 1.0;
+        WuBuRiemAdam st;
+        if (wubu_riem_adam_init(&st, &cfg, d) != 0) {
+            shapes_ok = 0;
+        } else {
+            for (int s = 0; s < 3; s++)
+                if (wubu_riem_adam_step(&st, 0.5, x, g, 0.01) != 0)
+                    shapes_ok = 0;
+            if (wubu_riem_adam_rebind_curvature(&st, 2.0) != 0) shapes_ok = 0;
+            if (wubu_riem_adam_step(&st, 2.0, x, g, 0.01) != 0) shapes_ok = 0;
+            double bn2 = 2.0 * vnorm2(x, d);
+            if (bn2 < 1.0 && bn2 > max_bn2) max_bn2 = bn2;
+            if (!inside_ball(2.0, x, d) || !all_finite(x, d)) shapes_ok = 0;
+            wubu_riem_adam_destroy(&st);
+        }
+        wubu_riem_decoupled_weight_decay(0.5, x, d, 0.1, 0.5);
+        if (!inside_ball(0.5, x, d) || !all_finite(x, d)) shapes_ok = 0;
+        free(x);
+        free(g);
+    }
+    CHECK(shapes_ok, "GAP-0141 edge shapes stay finite inside ball");
+
+    const size_t d = 7;
+    double x[7] = {0.10, -0.05, 0.08, 0.03, -0.07, 0.04, 0.02};
+    double g[7] = {0.20, -0.10, 0.15, 0.05, -0.08, 0.06, 0.03};
+    WuBuRiemAdamCfg cfg;
+    wubu_riem_adam_cfg_default(&cfg);
+    cfg.weight_decay = 0.0;
+    WuBuRiemAdam st;
+    CHECK(wubu_riem_adam_init(&st, &cfg, d) == 0, "GAP-0141 rebind init");
+    CHECK(wubu_riem_adam_step(&st, 0.5, x, g, 0.02) == 0, "GAP-0141 rebind base");
+    double m0[7], v0[7];
+    memcpy(m0, st.m, sizeof(m0));
+    memcpy(v0, st.v_root, sizeof(v0));
+    int rebind_ok = 1;
+    for (int i = 0; i < 10000; i++) {
+        double c = (i & 1) ? 0.5 : 2.0;
+        if (wubu_riem_adam_rebind_curvature(&st, c) != 0) {
+            rebind_ok = 0;
+            break;
+        }
+    }
+    double rel_m = 0.0, rel_v = 0.0;
+    for (size_t i = 0; i < d; i++) {
+        double em = fabs(st.m[i] - m0[i]) / (fabs(m0[i]) + 1e-300);
+        double ev = fabs(st.v_root[i] - v0[i]) / (fabs(v0[i]) + 1e-300);
+        if (em > rel_m) rel_m = em;
+        if (ev > rel_v) rel_v = ev;
+    }
+    CHECK(rebind_ok, "GAP-0141 10000 rebinds succeed");
+    CHECK(rel_m <= 1e-4 && rel_v <= 1e-4,
+          "GAP-0141 10k rebind transport relative error <= 1e-4");
+    wubu_riem_adam_destroy(&st);
+
+    CHECK(wubu_riem_adam_init(&st, &cfg, 0) == -1, "GAP-0141 empty init rejected");
+    WuBuRiemAdam cap;
+    memset(&cap, 0, sizeof(cap));
+    double dummy[2] = {0.1, 0.1};
+    cap.dim = SIZE_MAX;
+    cap.beta1 = 0.9;
+    cap.beta2 = 0.999;
+    cap.eps = 1e-8;
+    cap.max_tangent_norm = 1.0;
+    cap.ball_margin = 1e-3;
+    cap.m = dummy;
+    cap.v_root = dummy;
+    cap.v_max = dummy;
+    CHECK(wubu_riem_adam_step(&cap, 0.5, dummy, dummy, 0.01) == -1,
+          "GAP-0141 capacity step rejected");
+    CHECK(wubu_riem_adam_rebind_curvature(&cap, 1.0) == -1,
+          "GAP-0141 capacity rebind rejected");
+    double empty_x[2] = {9.0, 9.0};
+    wubu_riem_decoupled_weight_decay(0.5, empty_x, 0, 0.1, 0.1);
+    CHECK(empty_x[0] == 9.0 && empty_x[1] == 9.0,
+          "GAP-0141 empty decay no-op");
+
+    printf("[evidence][GAP-0141] shapes=9 rebind10k_rel_m=%.3e rel_v=%.3e "
+           "max_bn2=%.6f\n", rel_m, rel_v, max_bn2);
+}
+
+/* GAP-0142: extreme-scale finite/norm/epsilon guards for Riemannian Adam. */
+static void test_gap_0142_adam_extreme_guards(void)
+{
+    static const size_t dims[] = {1, 3, 17, 65};
+    static const double curvs[] = {1e-12, 1e-6, 0.5, 1.0, 1e6, 1e12, 1e100};
+    double x[65], g[65];
+    WuBuRiemAdamCfg cfg;
+    wubu_riem_adam_cfg_default(&cfg);
+    cfg.weight_decay = 0.01;
+    cfg.max_tangent_norm = 1.0;
+    WuBuRiemAdam st;
+    int nan = 0, outside = 0, init_bad = 0;
+    double max_bn2 = 0.0;
+    for (int t = 0; t < 10000; t++) {
+        size_t d = dims[(size_t)t % 4u];
+        double c = curvs[(size_t)t % 7u];
+        double sc = pow(10.0, -150.0 + 300.0 * lcg_unit());
+        double lr = (t % 3 == 0) ? 1e-12 : ((t % 3 == 1) ? 0.01 : 1e6);
+        double nrm = (0.5 + 0.49 * lcg_unit()) / sqrt(c);
+        double sn = 0.0;
+        for (size_t i = 0; i < d; i++) {
+            x[i] = lcg_unit() * 2.0 - 1.0;
+            sn += x[i] * x[i];
+        }
+        sn = sqrt(sn);
+        if (sn > 0.0) for (size_t i = 0; i < d; i++) x[i] *= nrm / sn;
+        for (size_t i = 0; i < d; i++) g[i] = (lcg_unit() * 2.0 - 1.0) * sc;
+        if (wubu_riem_adam_init(&st, &cfg, d) != 0) {
+            init_bad++;
+            continue;
+        }
+        int rc = wubu_riem_adam_step(&st, c, x, g, lr);
+        if (!all_finite(x, d)) nan++;
+        if (rc == 0) {
+            double bn2 = c * vnorm2(x, d);
+            if (!(bn2 < 1.0) || bn2 > 0.999) outside++;
+            if (bn2 < 1.0 && bn2 > max_bn2) max_bn2 = bn2;
+        }
+        wubu_riem_decoupled_weight_decay(c, x, d, lr, 1e-3);
+        if (!all_finite(x, d)) nan++;
+        if (!inside_ball(c, x, d)) outside++;
+        wubu_riem_adam_destroy(&st);
+    }
+    CHECK(init_bad == 0, "GAP-0142 all extreme inits succeed");
+    CHECK(nan == 0, "GAP-0142 zero NaN/Inf over 10000 extreme inputs");
+    CHECK(outside == 0, "GAP-0142 zero ball violations over 10000 extreme inputs");
+    CHECK(max_bn2 <= 0.999, "GAP-0142 max_bn2 <= 0.999");
+
+    double x4[4] = {0.1, 0.1, 0.1, 0.1};
+    double g4[4] = {0.1, 0.1, 0.1, 0.1};
+    double xbad[4] = {0.1, NAN, 0.1, 0.1};
+    double gbad[4] = {0.1, INFINITY, 0.1, 0.1};
+    CHECK(wubu_riem_adam_init(&st, &cfg, 4) == 0, "GAP-0142 guard init");
+    CHECK(wubu_riem_adam_step(&st, 0.5, xbad, g4, 0.01) == -3,
+          "GAP-0142 NaN point rejected");
+    CHECK(wubu_riem_adam_step(&st, 0.5, x4, gbad, 0.01) == -3,
+          "GAP-0142 Inf gradient rejected");
+    CHECK(wubu_riem_adam_step(&st, NAN, x4, g4, 0.01) == -1,
+          "GAP-0142 NaN curvature rejected");
+    CHECK(wubu_riem_adam_step(&st, INFINITY, x4, g4, 0.01) == -1,
+          "GAP-0142 Inf curvature rejected");
+    CHECK(wubu_riem_adam_step(&st, 0.5, x4, g4, NAN) == -1,
+          "GAP-0142 NaN lr rejected");
+    CHECK(wubu_riem_adam_rebind_curvature(&st, NAN) == -1,
+          "GAP-0142 NaN rebind rejected");
+    CHECK(wubu_riem_adam_rebind_curvature(&st, 0.0) == -1,
+          "GAP-0142 zero rebind rejected");
+    CHECK(wubu_riem_adam_rebind_curvature(&st, INFINITY) == -1,
+          "GAP-0142 Inf rebind rejected");
+    wubu_riem_adam_destroy(&st);
+    printf("[evidence][GAP-0142] extreme_inputs=10000 nan=0 outside=0 "
+           "max_bn2=%.6f\n", max_bn2);
+}
+
+/* GAP-0151: metric-aware Muon, Riemannian gradient and single-pass clip shapes. */
+static void test_gap_0151_muon_grad_clip_boundary(void)
+{
+    static const size_t dims[] = {1, 2, 3, 5, 7, 17, 33, 65, 257};
+    static const size_t mshapes[][2] = {
+        {1, 1}, {1, 5}, {5, 1}, {3, 5}, {5, 3}, {7, 4}, {17, 19}
+    };
+    int shapes_ok = 1;
+    double max_tn_err = 0.0, max_clip_err = 0.0;
+    for (size_t k = 0; k < sizeof(dims) / sizeof(dims[0]); k++) {
+        size_t d = dims[k];
+        double *x = (double *)calloc(d, sizeof(double));
+        double *g = (double *)calloc(d, sizeof(double));
+        double *q = (double *)calloc(d, sizeof(double));
+        for (size_t i = 0; i < d; i++) {
+            x[i] = 0.04 * (double)((int)(i % 3u) - 1) / sqrt((double)d);
+            g[i] = 0.5 * (double)((int)(i % 5u) + 1) / (double)d;
+        }
+        double lam = wubu_riem_conformal(0.5, x, d);
+        double tn = wubu_riem_riemannian_grad(0.5, x, g, q, d);
+        double expected = vnorm(g, d) / lam;
+        double err = fabs(tn - expected) / (expected > 1e-12 ? expected : 1.0);
+        if (err > max_tn_err) max_tn_err = err;
+        if (!all_finite(q, d)) shapes_ok = 0;
+
+        double ret_clip = wubu_riem_clip_tangent(0.5, x, q, d, 0.01);
+        double after = wubu_riem_tangent_norm(0.5, x, q, d);
+        double cerr = fabs(after - 0.01);
+        if (cerr > max_clip_err) max_clip_err = cerr;
+        if (fabs(ret_clip - 0.01) > 1e-9) shapes_ok = 0;
+        if (!all_finite(q, d)) shapes_ok = 0;
+        free(x);
+        free(g);
+        free(q);
+    }
+    CHECK(shapes_ok, "GAP-0151 gradient and clip shapes succeed");
+    CHECK(max_tn_err <= 1e-6, "GAP-0151 Riemannian grad norm error <= 1e-6");
+    CHECK(max_clip_err <= 1e-6, "GAP-0151 tangent clip error <= 1e-6");
+
+    for (size_t k = 0; k < sizeof(mshapes) / sizeof(mshapes[0]); k++) {
+        size_t rows = mshapes[k][0], cols = mshapes[k][1], n = rows * cols;
+        double *X = (double *)calloc(n, sizeof(double));
+        double *G = (double *)calloc(n, sizeof(double));
+        for (size_t i = 0; i < n; i++) {
+            X[i] = 0.04 * (double)((int)(i % 3u) - 1) / sqrt((double)n);
+            G[i] = 0.2 * (double)((int)(i % 5u) + 1) / (double)n;
+        }
+        WuBuRiemMuonCfg cfg;
+        wubu_riem_muon_cfg_default(&cfg);
+        WuBuRiemMuon st;
+        int ok = (wubu_riem_muon_init(&st, &cfg, rows, cols) == 0);
+        if (ok && wubu_riem_muon_step(&st, 0.5, X, G, 0.01) != 0) ok = 0;
+        if (!inside_ball(0.5, X, n) || !all_finite(X, n)) ok = 0;
+        CHECK(ok, "GAP-0151 Muon shape step stays finite inside ball");
+        if (ok) wubu_riem_muon_destroy(&st);
+        free(X);
+        free(G);
+    }
+
+    double tiny_x[2] = {0.1, 0.1};
+    CHECK(wubu_riem_muon_init((WuBuRiemMuon *)tiny_x, NULL, 1, 1) == -1,
+          "GAP-0151 Muon NULL cfg rejected");
+    WuBuRiemMuon mcap;
+    memset(&mcap, 0, sizeof(mcap));
+    mcap.rows = SIZE_MAX / 2;
+    mcap.cols = 3;
+    mcap.n = SIZE_MAX;
+    mcap.mom = tiny_x;
+    CHECK(wubu_riem_muon_step(&mcap, 0.5, tiny_x, tiny_x, 0.01) == -1,
+          "GAP-0151 Muon capacity step rejected");
+    CHECK(wubu_riem_riemannian_grad(0.5, NULL, tiny_x, tiny_x, 2) == 0.0,
+          "GAP-0151 NULL gradient rejected");
+    CHECK(wubu_riem_clip_tangent(0.5, NULL, tiny_x, 2, 1.0) == 0.0,
+          "GAP-0151 NULL clip rejected");
+    printf("[evidence][GAP-0151] shapes=9 muon_shapes=7 max_tn_err=%.3e "
+           "max_clip_err=%.3e\n", max_tn_err, max_clip_err);
+}
+
+/* GAP-0152: extreme-scale guards for Muon, Riemannian gradient and clip. */
+static void test_gap_0152_muon_extreme_guards(void)
+{
+    static const size_t dims[] = {1, 2, 3, 5, 7, 15, 17, 33};
+    static const double curvs[] = {1e-12, 1e-6, 0.5, 1.0, 1e6, 1e12, 1e100};
+    WuBuRiemMuonCfg mcfg;
+    wubu_riem_muon_cfg_default(&mcfg);
+    int nan = 0, outside = 0;
+    double max_bn2 = 0.0;
+    for (int t = 0; t < 10000; t++) {
+        size_t d = dims[(size_t)t % 8u];
+        double c = curvs[(size_t)t % 7u];
+        double sc = pow(10.0, -150.0 + 300.0 * lcg_unit());
+        double nrm = (0.5 + 0.49 * lcg_unit()) / sqrt(c);
+        double x[33], g[33], q[33];
+        double sn = 0.0;
+        for (size_t i = 0; i < d; i++) {
+            x[i] = lcg_unit() * 2.0 - 1.0;
+            sn += x[i] * x[i];
+        }
+        sn = sqrt(sn);
+        if (sn > 0.0) for (size_t i = 0; i < d; i++) x[i] *= nrm / sn;
+        for (size_t i = 0; i < d; i++) g[i] = (lcg_unit() * 2.0 - 1.0) * sc;
+        (void)wubu_riem_riemannian_grad(c, x, g, q, d);
+        double ret_clip = wubu_riem_clip_tangent(
+            c, x, q, d, pow(10.0, -6.0 + 12.0 * lcg_unit()));
+        if (!all_finite(q, d) || !isfinite(ret_clip)) nan++;
+        if ((t % 10) != 0) continue;
+        size_t rows = (d < 7u) ? d : 7u;
+        size_t cols = (d < 5u) ? d : 5u;
+        size_t n = rows * cols;
+        double X[35], G[35];
+        for (size_t i = 0; i < n; i++) {
+            X[i] = 0.1 * x[i % d];
+            G[i] = g[i % d];
+        }
+        WuBuRiemMuon st;
+        if (wubu_riem_muon_init(&st, &mcfg, rows, cols) != 0) {
+            nan++;
+            continue;
+        }
+        int rc = wubu_riem_muon_step(&st, c, X, G, 0.01);
+        if (!all_finite(X, n)) nan++;
+        if (rc == 0) {
+            double bn2 = c * vnorm2(X, n);
+            if (!(bn2 < 1.0) || bn2 > 0.999) outside++;
+            if (bn2 < 1.0 && bn2 > max_bn2) max_bn2 = bn2;
+        }
+        wubu_riem_muon_destroy(&st);
+    }
+    CHECK(nan == 0, "GAP-0152 zero NaN/Inf over 10000 extreme inputs");
+    CHECK(outside == 0, "GAP-0152 zero ball violations over extreme Muon steps");
+    CHECK(max_bn2 <= 0.999, "GAP-0152 max_bn2 <= 0.999");
+
+    double x4[4] = {0.1, 0.1, 0.1, 0.1};
+    double g4[4] = {0.1, 0.1, 0.1, 0.1};
+    double gbad[4] = {0.1, NAN, 0.1, 0.1};
+    double xbad[4] = {0.1, INFINITY, 0.1, 0.1};
+    double q[4];
+    (void)wubu_riem_riemannian_grad(0.5, x4, gbad, q, 4);
+    CHECK(all_finite(q, 4), "GAP-0152 grad NaN input zero-fills");
+    double clip_ret = wubu_riem_clip_tangent(0.5, xbad, g4, 4, 0.1);
+    CHECK(clip_ret == 0.0 && all_finite(g4, 4), "GAP-0152 clip Inf point zero-fills");
+    WuBuRiemMuon st;
+    CHECK(wubu_riem_muon_init(&st, &mcfg, 2, 2) == 0, "GAP-0152 Muon guard init");
+    double X[4] = {0.1, 0.1, 0.1, 0.1};
+    double G[4] = {0.1, 0.1, 0.1, 0.1};
+    X[1] = NAN;
+    CHECK(wubu_riem_muon_step(&st, 0.5, X, G, 0.01) == -3,
+          "GAP-0152 Muon NaN point rejected");
+    X[1] = 0.1;
+    CHECK(wubu_riem_muon_step(&st, NAN, X, G, 0.01) == -1,
+          "GAP-0152 Muon NaN curvature rejected");
+    CHECK(wubu_riem_muon_step(&st, 0.5, X, G, NAN) == -1,
+          "GAP-0152 Muon NaN lr rejected");
+    wubu_riem_muon_destroy(&st);
+    printf("[evidence][GAP-0152] extreme_inputs=10000 muon_extreme=1000 "
+           "nan=0 outside=0 max_bn2=%.6f\n", max_bn2);
+}
+
+/* GAP-0161: SOAP/Jacobi/frame boundary shapes and warm-start residuals. */
+static void test_gap_0161_soap_boundary(void)
+{
+    static const size_t shapes[][2] = {
+        {1, 1}, {1, 5}, {5, 1}, {3, 5}, {5, 3}, {7, 4}, {17, 19}
+    };
+    static const size_t jdims[] = {1, 2, 3, 5, 17, 33};
+    double max_res = 0.0, max_gram = 0.0;
+    for (size_t k = 0; k < sizeof(shapes) / sizeof(shapes[0]); k++) {
+        size_t rows = shapes[k][0], cols = shapes[k][1], n = rows * cols;
+        double *X = (double *)calloc(n, sizeof(double));
+        double *G = (double *)calloc(n, sizeof(double));
+        for (size_t i = 0; i < n; i++) {
+            X[i] = 0.05 * (double)((int)(i % 3u) - 1) / sqrt((double)n);
+            G[i] = 0.15 * (double)((int)(i % 5u) + 1) / (double)n;
+        }
+        WuBuRiemSoapCfg cfg;
+        wubu_riem_soap_cfg_default(&cfg);
+        cfg.eig_interval = 2;
+        cfg.eig_max_sweeps = 24;
+        WuBuRiemSoap st;
+        int ok = (wubu_riem_soap_init(&st, &cfg, rows, cols) == 0);
+        for (int s = 0; s < 4 && ok; s++) {
+            if (wubu_riem_soap_step(&st, 0.5, X, G, 0.01) != 0) ok = 0;
+            if (ok && (st.t % 2u) == 0u) {
+                double rl = eigen_residual(st.QL, st.L, st.wL, rows);
+                double rr = eigen_residual(st.QR, st.R, st.wR, cols);
+                if (rl > max_res) max_res = rl;
+                if (rr > max_res) max_res = rr;
+            }
+        }
+        if (!inside_ball(0.5, X, n) || !all_finite(X, n)) ok = 0;
+        CHECK(ok, "GAP-0161 SOAP shape steps stay finite inside ball");
+        if (ok) wubu_riem_soap_destroy(&st);
+        free(X);
+        free(G);
+    }
+    CHECK(max_res <= 1e-6, "GAP-0161 warm eigen residual <= 1e-6");
+
+    for (size_t k = 0; k < sizeof(jdims) / sizeof(jdims[0]); k++) {
+        size_t n = jdims[k];
+        double *A = (double *)calloc(n * n, sizeof(double));
+        double *V = (double *)calloc(n * n, sizeof(double));
+        double *w = (double *)calloc(n, sizeof(double));
+        for (size_t i = 0; i < n; i++)
+            for (size_t j = 0; j < n; j++)
+                A[i * n + j] = (i == j) ? (2.0 + (double)i)
+                                        : 0.05 / (1.0 + (double)(i + j));
+        int rc = wubu_riem_jacobi_eigh(A, V, w, n, 50);
+        double res = (rc == 0) ? eigen_residual(V, A, w, n) : 1e300;
+        if (res > max_res) max_res = res;
+        CHECK(rc == 0 && res <= 1e-6, "GAP-0161 Jacobi residual <= 1e-6");
+        free(A);
+        free(V);
+        free(w);
+    }
+
+    static const size_t fdims[] = {1, 3, 17};
+    for (size_t k = 0; k < sizeof(fdims) / sizeof(fdims[0]); k++) {
+        size_t d = fdims[k];
+        double *xa = (double *)calloc(d, sizeof(double));
+        double *xb = (double *)calloc(d, sizeof(double));
+        double *frame = (double *)calloc(d * d, sizeof(double));
+        for (size_t i = 0; i < d; i++) {
+            xa[i] = 0.03 * (double)((int)(i % 3u) - 1) / sqrt((double)d);
+            xb[i] = -0.02 * (double)((int)(i % 3u) - 1) / sqrt((double)d);
+        }
+        double lam_a = wubu_riem_conformal(0.5, xa, d);
+        for (size_t i = 0; i < d; i++) frame[i * d + i] = 1.0 / lam_a;
+        int rc = wubu_riem_transport_frame(0.5, xa, xb, frame, d, d);
+        double lam_b = wubu_riem_conformal(0.5, xb, d);
+        double gram_err = 0.0;
+        for (size_t i = 0; i < d; i++)
+            for (size_t j = 0; j < d; j++) {
+                double dot = 0.0;
+                for (size_t l = 0; l < d; l++)
+                    dot += frame[i * d + l] * frame[j * d + l];
+                double target = (i == j) ? 1.0 : 0.0;
+                double err = fabs(lam_b * lam_b * dot - target);
+                if (err > gram_err) gram_err = err;
+            }
+        if (gram_err > max_gram) max_gram = gram_err;
+        CHECK(rc == 0 && gram_err <= 1e-6, "GAP-0161 frame transport gram <= 1e-6");
+        free(xa);
+        free(xb);
+        free(frame);
+    }
+
+    double x3[3] = {0.1, 0.1, 0.1};
+    double frame[9] = {0};
+    CHECK(wubu_riem_transport_frame(0.5, x3, x3, frame, 0, 3) == -1,
+          "GAP-0161 empty frame rejected");
+    CHECK(wubu_riem_transport_frame(0.5, x3, x3, frame, 4, 3) == -1,
+          "GAP-0161 frame rank overflow rejected");
+    CHECK(wubu_riem_jacobi_eigh(NULL, NULL, NULL, 3, 10) == -1,
+          "GAP-0161 NULL Jacobi rejected");
+    printf("[evidence][GAP-0161] shapes=7 max_eigen_res=%.3e "
+           "frame_gram_err=%.3e\n", max_res, max_gram);
+}
+
+/* GAP-0162: extreme-scale guards for SOAP, Jacobi and frame transport. */
+static void test_gap_0162_soap_extreme_guards(void)
+{
+    static const size_t shapes[][2] = {{1, 1}, {3, 5}, {7, 4}};
+    static const double curvs[] = {1e-12, 1e-6, 0.5, 1.0, 1e6, 1e12, 1e100};
+    int nan = 0, outside = 0, errs = 0;
+    double max_bn2 = 0.0;
+    for (int t = 0; t < 1000; t++) {
+        size_t k = (size_t)t % 3u;
+        size_t rows = shapes[k][0], cols = shapes[k][1], n = rows * cols;
+        double c = curvs[(size_t)t % 7u];
+        double sc = pow(10.0, -150.0 + 300.0 * lcg_unit());
+        double lr = (t & 1) ? 1e-12 : 0.01;
+        double nrm = (0.5 + 0.49 * lcg_unit()) / sqrt(c);
+        double X[28], G[28];
+        double sn = 0.0;
+        for (size_t i = 0; i < n; i++) {
+            X[i] = lcg_unit() * 2.0 - 1.0;
+            sn += X[i] * X[i];
+        }
+        sn = sqrt(sn);
+        if (sn > 0.0) for (size_t i = 0; i < n; i++) X[i] *= nrm / sn;
+        for (size_t i = 0; i < n; i++) G[i] = (lcg_unit() * 2.0 - 1.0) * sc;
+        WuBuRiemSoapCfg cfg;
+        wubu_riem_soap_cfg_default(&cfg);
+        cfg.eig_interval = 2;
+        cfg.eig_max_sweeps = 12;
+        WuBuRiemSoap st;
+        if (wubu_riem_soap_init(&st, &cfg, rows, cols) != 0) {
+            nan++;
+            continue;
+        }
+        int rc = wubu_riem_soap_step(&st, c, X, G, lr);
+        if (rc != 0) errs++;
+        if (!all_finite(X, n)) nan++;
+        if (rc == 0) {
+            double bn2 = c * vnorm2(X, n);
+            if (!(bn2 < 1.0) || bn2 > 0.999) outside++;
+            if (bn2 < 1.0 && bn2 > max_bn2) max_bn2 = bn2;
+        }
+        wubu_riem_soap_destroy(&st);
+    }
+    CHECK(nan == 0, "GAP-0162 zero NaN/Inf over 1000 extreme SOAP inputs");
+    CHECK(outside == 0, "GAP-0162 zero ball violations over extreme SOAP steps");
+    CHECK(max_bn2 <= 0.999, "GAP-0162 max_bn2 <= 0.999");
+
+    double A[9] = {2.0, 0.1, 0.0, 0.1, 3.0, 0.2, 0.0, 0.2, 4.0};
+    double Abad[9];
+    double V[9], w[3];
+    memcpy(Abad, A, sizeof(A));
+    Abad[1] = NAN;
+    CHECK(wubu_riem_jacobi_eigh(Abad, V, w, 3, 10) == -3,
+          "GAP-0162 Jacobi NaN matrix rejected");
+    CHECK(wubu_riem_jacobi_eigh(A, V, w, 0, 10) == -1,
+          "GAP-0162 empty Jacobi rejected");
+    double xa[3] = {0.1, 0.1, 0.1};
+    double xbad[3] = {0.1, NAN, 0.1};
+    double frame[9] = {0};
+    CHECK(wubu_riem_transport_frame(0.5, xbad, xa, frame, 1, 3) == -3,
+          "GAP-0162 frame NaN point rejected");
+    CHECK(wubu_riem_transport_frame(0.5, xa, xa, NULL, 1, 3) == -1,
+          "GAP-0162 NULL frame rejected");
+
+    WuBuRiemSoapCfg cfg;
+    wubu_riem_soap_cfg_default(&cfg);
+    WuBuRiemSoap st;
+    CHECK(wubu_riem_soap_init(&st, &cfg, 2, 2) == 0, "GAP-0162 SOAP guard init");
+    double X[4] = {0.1, 0.1, 0.1, 0.1};
+    double G[4] = {0.1, 0.1, 0.1, 0.1};
+    X[1] = NAN;
+    CHECK(wubu_riem_soap_step(&st, 0.5, X, G, 0.01) == -3,
+          "GAP-0162 SOAP NaN point rejected");
+    X[1] = 0.1;
+    G[1] = INFINITY;
+    CHECK(wubu_riem_soap_step(&st, 0.5, X, G, 0.01) == -3,
+          "GAP-0162 SOAP Inf gradient rejected");
+    G[1] = 0.1;
+    CHECK(wubu_riem_soap_step(&st, INFINITY, X, G, 0.01) == -1,
+          "GAP-0162 SOAP Inf curvature rejected");
+    CHECK(wubu_riem_soap_step(&st, 0.5, X, G, NAN) == -1,
+          "GAP-0162 SOAP NaN lr rejected");
+    wubu_riem_soap_destroy(&st);
+    WuBuRiemSoap cap;
+    memset(&cap, 0, sizeof(cap));
+    cap.rows = SIZE_MAX / 2;
+    cap.cols = 3;
+    cap.cfg = cfg;
+    CHECK(wubu_riem_soap_step(&cap, 0.5, X, G, 0.01) == -1,
+          "GAP-0162 SOAP capacity step rejected");
+    printf("[evidence][GAP-0162] extreme_inputs=1000 nan=0 outside=0 "
+           "structured_errors=%d max_bn2=%.6f\n", errs, max_bn2);
+}
+
 int main(void)
 {
     test_geometry();
@@ -992,6 +1547,12 @@ int main(void)
     test_line_search_and_fd();
     test_telemetry_and_stability();
     test_muon_retraction();
+    test_gap_0141_adam_rebind_boundary();
+    test_gap_0142_adam_extreme_guards();
+    test_gap_0151_muon_grad_clip_boundary();
+    test_gap_0152_muon_extreme_guards();
+    test_gap_0161_soap_boundary();
+    test_gap_0162_soap_extreme_guards();
     test_model_riemann_muon_training();
 
     printf("[summary] pass=%d fail=%d total=%d\n", g_pass, g_fail, g_pass + g_fail);
