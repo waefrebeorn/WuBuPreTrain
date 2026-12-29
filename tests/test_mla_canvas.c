@@ -7,7 +7,8 @@
  * Gates:
  *   - MLA single-layer and multi-layer chained finite-difference gradients of
  *     wubu_mla_attn_backward verified to < 1e-6 relative error at non-trivial
- *     ball curvature (c != 0) and mla_rank > 0
+ *     ball curvature (c != 0) and mla_rank > 0, plus a directional-derivative
+ *     FD check and a curvature-sensitivity proof for the chained loss
  *   - MLA KV cache compression ratio >= 4x at mla_rank = d_model / 4
  *   - MLA checkpoint save/load parity (< 1e-6)
  *   - MLA 100-step training BPC drop (real optimizer steps)
@@ -344,6 +345,100 @@ static double mla_chain_fd_error(const WuBuMlaAttnCfg *cfg, double *x,
     return maxrel;
 }
 
+/* Deterministic direction for a directional-derivative check that averages
+ * out per-element FD cancellation noise. */
+static double mla_dir_value(size_t idx)
+{
+    return sin((double)(idx + 1u) * 1.6180339887498949) * 0.5;
+}
+
+static void mla_apply_direction(const WuBuMlaAttnCfg *cfg, MlaLayer *layers,
+                                size_t n_layers, double *x, size_t T,
+                                double scale)
+{
+    const size_t D = cfg->d_model, R = cfg->mla_rank, r = cfg->rope_dim;
+    const size_t H = cfg->n_heads;
+    for (size_t l = 0; l < n_layers; l++) {
+        const size_t base = l * 100000u;
+        for (size_t k = 0; k < R * D; k++) layers[l].w_dkv[k] += scale * mla_dir_value(base + k);
+        for (size_t k = 0; k < D * R; k++) layers[l].w_uk[k] += scale * mla_dir_value(base + 10000u + k);
+        for (size_t k = 0; k < D * R; k++) layers[l].w_uv[k] += scale * mla_dir_value(base + 20000u + k);
+        for (size_t k = 0; k < r * D; k++) layers[l].w_kr[k] += scale * mla_dir_value(base + 30000u + k);
+        for (size_t k = 0; k < D * D; k++) layers[l].w_q[k] += scale * mla_dir_value(base + 40000u + k);
+        for (size_t k = 0; k < D * D; k++) layers[l].w_o[k] += scale * mla_dir_value(base + 50000u + k);
+        for (size_t k = 0; k < H; k++) layers[l].lb[k] += scale * mla_dir_value(base + 60000u + k);
+    }
+    for (size_t k = 0; k < T * D; k++) x[k] += scale * mla_dir_value(70000u + k);
+}
+
+static double mla_directional_fd_error(const WuBuMlaAttnCfg *cfg, double *x,
+                                       MlaLayer *layers, size_t n_layers,
+                                       const double *tgt, size_t T, double eps)
+{
+    const size_t D = cfg->d_model, R = cfg->mla_rank, r = cfg->rope_dim;
+    const size_t H = cfg->n_heads;
+    double *dx = (double *)calloc(T * D, sizeof(double));
+    if (!dx) return INFINITY;
+    for (size_t l = 0; l < n_layers; l++) mla_layer_zero_grads(&layers[l], cfg);
+    if (mla_chain_backward(cfg, x, layers, n_layers, tgt, T, dx) != 0) {
+        free(dx);
+        return INFINITY;
+    }
+    double an = 0.0;
+    for (size_t l = 0; l < n_layers; l++) {
+        const size_t base = l * 100000u;
+        for (size_t k = 0; k < R * D; k++) an += layers[l].d_dkv[k] * mla_dir_value(base + k);
+        for (size_t k = 0; k < D * R; k++) an += layers[l].d_uk[k] * mla_dir_value(base + 10000u + k);
+        for (size_t k = 0; k < D * R; k++) an += layers[l].d_uv[k] * mla_dir_value(base + 20000u + k);
+        for (size_t k = 0; k < r * D; k++) an += layers[l].d_kr[k] * mla_dir_value(base + 30000u + k);
+        for (size_t k = 0; k < D * D; k++) an += layers[l].d_q[k] * mla_dir_value(base + 40000u + k);
+        for (size_t k = 0; k < D * D; k++) an += layers[l].d_o[k] * mla_dir_value(base + 50000u + k);
+        for (size_t k = 0; k < H; k++) an += layers[l].d_lb[k] * mla_dir_value(base + 60000u + k);
+    }
+    for (size_t k = 0; k < T * D; k++) an += dx[k] * mla_dir_value(70000u + k);
+    mla_apply_direction(cfg, layers, n_layers, x, T, 2.0 * eps);
+    double f2p = mla_chain_objective(cfg, x, layers, n_layers, tgt, T);
+    mla_apply_direction(cfg, layers, n_layers, x, T, -eps);
+    double fp = mla_chain_objective(cfg, x, layers, n_layers, tgt, T);
+    mla_apply_direction(cfg, layers, n_layers, x, T, -2.0 * eps);
+    double fm = mla_chain_objective(cfg, x, layers, n_layers, tgt, T);
+    mla_apply_direction(cfg, layers, n_layers, x, T, -eps);
+    double f2m = mla_chain_objective(cfg, x, layers, n_layers, tgt, T);
+    mla_apply_direction(cfg, layers, n_layers, x, T, 2.0 * eps);
+    double fd = (-f2p + 8.0 * fp - 8.0 * fm + f2m) / (12.0 * eps);
+    free(dx);
+    return fabs(fd - an) / (fabs(fd) + fabs(an) + 1e-12);
+}
+
+/* L2 norm of all analytic gradients for the chained MLA loss. */
+static double mla_chain_grad_norm(const WuBuMlaAttnCfg *cfg, const double *x,
+                                  MlaLayer *layers, size_t n_layers,
+                                  const double *tgt, size_t T)
+{
+    const size_t D = cfg->d_model, R = cfg->mla_rank, r = cfg->rope_dim;
+    const size_t H = cfg->n_heads;
+    double *dx = (double *)calloc(T * D, sizeof(double));
+    if (!dx) return NAN;
+    for (size_t l = 0; l < n_layers; l++) mla_layer_zero_grads(&layers[l], cfg);
+    if (mla_chain_backward(cfg, x, layers, n_layers, tgt, T, dx) != 0) {
+        free(dx);
+        return NAN;
+    }
+    double sum = 0.0;
+    for (size_t l = 0; l < n_layers; l++) {
+        for (size_t k = 0; k < R * D; k++) sum += layers[l].d_dkv[k] * layers[l].d_dkv[k];
+        for (size_t k = 0; k < D * R; k++) sum += layers[l].d_uk[k] * layers[l].d_uk[k];
+        for (size_t k = 0; k < D * R; k++) sum += layers[l].d_uv[k] * layers[l].d_uv[k];
+        for (size_t k = 0; k < r * D; k++) sum += layers[l].d_kr[k] * layers[l].d_kr[k];
+        for (size_t k = 0; k < D * D; k++) sum += layers[l].d_q[k] * layers[l].d_q[k];
+        for (size_t k = 0; k < D * D; k++) sum += layers[l].d_o[k] * layers[l].d_o[k];
+        for (size_t k = 0; k < H; k++) sum += layers[l].d_lb[k] * layers[l].d_lb[k];
+    }
+    for (size_t k = 0; k < T * D; k++) sum += dx[k] * dx[k];
+    free(dx);
+    return sqrt(sum);
+}
+
 static int check_mla_gradients(void)
 {
     WuBuMlaAttnCfg cfg;
@@ -400,6 +495,24 @@ static int check_mla_gradients(void)
     double ratio = wubu_mla_attn_kv_compression_ratio(&cfg);
     printf("[mla_canvas] MLA KV compression ratio at R=4/D=16: %.3fx\n", ratio);
     CHECK(ratio >= 4.0, "MLA KV compression ratio >= 4x");
+
+    double dir_maxrel =
+        mla_directional_fd_error(&cfg, x, layers, n_layers, tgt, T, 1e-4);
+    printf("[mla_canvas] MLA %zu-layer chained directional FD relative error = "
+           "%.3e (gate < 1e-6)\n", n_layers, dir_maxrel);
+    CHECK(isfinite(dir_maxrel) && dir_maxrel < 1e-6,
+          "MLA multi-layer chained directional FD relative error < 1e-6");
+
+    double norm_curved = mla_chain_grad_norm(&cfg, x, layers, n_layers, tgt, T);
+    WuBuMlaAttnCfg flat = cfg;
+    flat.tangent_beta = 0.0;
+    double norm_flat = mla_chain_grad_norm(&flat, x, layers, n_layers, tgt, T);
+    double curv_rel = fabs(norm_curved - norm_flat) / (norm_flat + 1e-12);
+    printf("[mla_canvas] MLA chain curvature sensitivity: |g(c=%.2f)|=%.6f "
+           "|g(c=0)|=%.6f rel=%.3e\n", cfg.tangent_beta, norm_curved,
+           norm_flat, curv_rel);
+    CHECK(isfinite(norm_curved) && isfinite(norm_flat) && curv_rel > 1e-4,
+          "MLA chain gradient depends on non-trivial ball curvature (c != 0)");
 
     for (size_t l = 0; l < n_layers; l++) mla_layer_free(&layers[l]);
     free(x);
