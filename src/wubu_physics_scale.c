@@ -840,6 +840,11 @@ int wubu_scale_nest_ball(WuBuModel *m, const WuBuScaleConfig *cfg,
         scale_copy_model_arrays(built.opt_m, &built, m->opt_m, m, layer_map, L0, &same);
         scale_copy_model_arrays(built.opt_v, &built, m->opt_v, m, layer_map, L0, &same);
     }
+    if (built.opt_muon)
+        scale_copy_model_arrays(built.opt_muon, &built, m->opt_muon, m, layer_map, L0, &same);
+    if (built.ema_params)
+        scale_copy_model_arrays(built.ema_params, &built, m->ema_params, m,
+                                layer_map, L0, &same);
 
     /* New shell: inherit the last shell's input path, zero all output paths. */
     scale_copy_layer(built.params, &built, m->params, m, L0, L0 - 1u, &same);
@@ -894,11 +899,21 @@ int wubu_scale_nest_ball(WuBuModel *m, const WuBuScaleConfig *cfg,
                 (float)scale_alpha_from_c(&built.cfg, ch, L0);
         }
     }
-    /* Zero new-shell optimizer moments. */
+    /* Zero new-shell optimizer moments; the fresh EMA shadow starts at the
+     * new shell's own parameters. */
     if (built.opt_m) {
         const size_t mb = built.off_layers + (size_t)L0 * built.layer_stride;
         memset(built.opt_m + mb, 0, built.layer_stride * sizeof(float));
         memset(built.opt_v + mb, 0, built.layer_stride * sizeof(float));
+    }
+    if (built.opt_muon) {
+        const size_t mb = built.off_layers + (size_t)L0 * built.layer_stride;
+        memset(built.opt_muon + mb, 0, built.layer_stride * sizeof(float));
+    }
+    if (built.ema_params) {
+        const size_t mb = built.off_layers + (size_t)L0 * built.layer_stride;
+        memcpy(built.ema_params + mb, built.params + mb,
+               built.layer_stride * sizeof(float));
     }
 
     scale_copy_meta(&built, m);
@@ -955,12 +970,34 @@ int wubu_scale_widen_ffn(WuBuModel *m, uint32_t new_d_ff,
     plan.fill_up = fill_up;
 
     scale_copy_model_arrays(built.params, &built, m->params, m, NULL, m->cfg.n_layers, &plan);
+    ScaleFfnPlan p2 = plan;
+    p2.fill_gate = NULL;
+    p2.fill_up = NULL;
     if (built.opt_m) {
-        ScaleFfnPlan p2 = plan;
-        p2.fill_gate = NULL;
-        p2.fill_up = NULL;
         scale_copy_model_arrays(built.opt_m, &built, m->opt_m, m, NULL, m->cfg.n_layers, &p2);
         scale_copy_model_arrays(built.opt_v, &built, m->opt_v, m, NULL, m->cfg.n_layers, &p2);
+    }
+    if (built.opt_muon)
+        scale_copy_model_arrays(built.opt_muon, &built, m->opt_muon, m, NULL,
+                                m->cfg.n_layers, &p2);
+    if (built.ema_params) {
+        scale_copy_model_arrays(built.ema_params, &built, m->ema_params, m, NULL,
+                                m->cfg.n_layers, &p2);
+        /* Newly added FFN rows/columns shadow their fresh parameters. */
+        for (uint32_t l = 0; l < m->cfg.n_layers; l++) {
+            const size_t db = built.off_layers + (size_t)l * built.layer_stride;
+            const size_t add = (size_t)new_d_ff - (size_t)F0;
+            memcpy(built.ema_params + db + built.lo_w_gate + (size_t)F0 * D,
+                   built.params + db + built.lo_w_gate + (size_t)F0 * D,
+                   add * D * sizeof(float));
+            memcpy(built.ema_params + db + built.lo_w_up + (size_t)F0 * D,
+                   built.params + db + built.lo_w_up + (size_t)F0 * D,
+                   add * D * sizeof(float));
+            for (size_t d = 0; d < D; d++)
+                memcpy(built.ema_params + db + built.lo_w_down + d * new_d_ff + F0,
+                       built.params + db + built.lo_w_down + d * new_d_ff + F0,
+                       add * sizeof(float));
+        }
     }
     free(fill_gate); free(fill_up);
 
@@ -999,6 +1036,12 @@ int wubu_scale_spin_loop(WuBuModel *m, uint32_t new_loops)
         scale_copy_model_arrays(built.opt_m, &built, m->opt_m, m, NULL, m->cfg.n_layers, &same);
         scale_copy_model_arrays(built.opt_v, &built, m->opt_v, m, NULL, m->cfg.n_layers, &same);
     }
+    if (built.opt_muon)
+        scale_copy_model_arrays(built.opt_muon, &built, m->opt_muon, m, NULL,
+                                m->cfg.n_layers, &same);
+    if (built.ema_params)
+        scale_copy_model_arrays(built.ema_params, &built, m->ema_params, m, NULL,
+                                m->cfg.n_layers, &same);
     scale_copy_meta(&built, m);
     wubu_free(m);
     *m = built;
@@ -1045,6 +1088,10 @@ int wubu_scale_fold_ffn(WuBuModel *m, uint32_t new_d_ff,
         scale_copy_global_blocks(built.opt_m, &built, m->opt_m, m);
         scale_copy_global_blocks(built.opt_v, &built, m->opt_v, m);
     }
+    if (built.opt_muon)
+        scale_copy_global_blocks(built.opt_muon, &built, m->opt_muon, m);
+    if (built.ema_params)
+        scale_copy_global_blocks(built.ema_params, &built, m->ema_params, m);
 
     const size_t D = (size_t)m->cfg.d_model;
     double e_before = 0.0, e_after = 0.0;
@@ -1086,9 +1133,27 @@ int wubu_scale_fold_ffn(WuBuModel *m, uint32_t new_d_ff,
             scale_copy_layer(built.opt_m, &built, m->opt_m, m, l, l, &plan);
             scale_copy_layer(built.opt_v, &built, m->opt_v, m, l, l, &plan);
         }
+        if (built.opt_muon)
+            scale_copy_layer(built.opt_muon, &built, m->opt_muon, m, l, l, &plan);
+        if (built.ema_params)
+            scale_copy_layer(built.ema_params, &built, m->ema_params, m, l, l, &plan);
         const size_t db = built.off_layers + l * built.layer_stride;
         memcpy(built.params + db + built.lo_w_down, w_new,
                (size_t)new_d_ff * D * sizeof(float));
+        /* The refit W_down is a fresh parameter block: its historical moments
+         * are meaningless, and its EMA shadow starts at the new weights. */
+        if (built.opt_m) {
+            memset(built.opt_m + db + built.lo_w_down, 0,
+                   (size_t)new_d_ff * D * sizeof(float));
+            memset(built.opt_v + db + built.lo_w_down, 0,
+                   (size_t)new_d_ff * D * sizeof(float));
+        }
+        if (built.opt_muon)
+            memset(built.opt_muon + db + built.lo_w_down, 0,
+                   (size_t)new_d_ff * D * sizeof(float));
+        if (built.ema_params)
+            memcpy(built.ema_params + db + built.lo_w_down, w_new,
+                   (size_t)new_d_ff * D * sizeof(float));
 
         e_before += e0_l;
         e_after += e1_l;
@@ -1132,6 +1197,10 @@ int wubu_scale_prune_ffn_naive(WuBuModel *m, uint32_t new_d_ff)
         scale_copy_global_blocks(built.opt_m, &built, m->opt_m, m);
         scale_copy_global_blocks(built.opt_v, &built, m->opt_v, m);
     }
+    if (built.opt_muon)
+        scale_copy_global_blocks(built.opt_muon, &built, m->opt_muon, m);
+    if (built.ema_params)
+        scale_copy_global_blocks(built.ema_params, &built, m->ema_params, m);
     for (size_t l = 0; l < m->cfg.n_layers; l++) {
         ScaleImpEntry *imp = (ScaleImpEntry *)calloc(F0, sizeof(ScaleImpEntry));
         uint32_t *keep = (uint32_t *)calloc(new_d_ff, sizeof(uint32_t));
@@ -1152,6 +1221,10 @@ int wubu_scale_prune_ffn_naive(WuBuModel *m, uint32_t new_d_ff)
             scale_copy_layer(built.opt_m, &built, m->opt_m, m, l, l, &plan);
             scale_copy_layer(built.opt_v, &built, m->opt_v, m, l, l, &plan);
         }
+        if (built.opt_muon)
+            scale_copy_layer(built.opt_muon, &built, m->opt_muon, m, l, l, &plan);
+        if (built.ema_params)
+            scale_copy_layer(built.ema_params, &built, m->ema_params, m, l, l, &plan);
         free(imp); free(keep);
     }
     scale_copy_meta(&built, m);
@@ -1237,6 +1310,12 @@ int wubu_scale_merge_ball(WuBuModel *m, uint32_t layer,
         scale_copy_model_arrays(built.opt_m, &built, m->opt_m, m, layer_map, nc.n_layers, &same);
         scale_copy_model_arrays(built.opt_v, &built, m->opt_v, m, layer_map, nc.n_layers, &same);
     }
+    if (built.opt_muon)
+        scale_copy_model_arrays(built.opt_muon, &built, m->opt_muon, m,
+                                layer_map, nc.n_layers, &same);
+    if (built.ema_params)
+        scale_copy_model_arrays(built.ema_params, &built, m->ema_params, m,
+                                layer_map, nc.n_layers, &same);
 
     const uint32_t parent = (victim > 0u) ? (victim - 1u) : 0u;
     const size_t D = (size_t)built.cfg.d_model;
@@ -1274,6 +1353,40 @@ int wubu_scale_merge_ball(WuBuModel *m, uint32_t layer,
             double flh = scale_curv_floor(&built.cfg, parent);
             if (cf < flh * 1.0001) cf = flh * 1.0001;
             pl[built.lo_alpha_c_heads + h] = (float)scale_alpha_from_c(&built.cfg, cf, parent);
+        }
+    }
+
+    /* The parent's absorbed projections and fused curvature are fresh
+     * parameters: sync its EMA shadow and clear stale moments there. */
+    {
+        const size_t pb = built.off_layers + (size_t)parent * built.layer_stride;
+        if (built.ema_params)
+            memcpy(built.ema_params + pb, built.params + pb,
+                   built.layer_stride * sizeof(float));
+        if (built.opt_m) {
+            memset(built.opt_m + pb + built.lo_w_out, 0, D * D * sizeof(float));
+            memset(built.opt_v + pb + built.lo_w_out, 0, D * D * sizeof(float));
+            memset(built.opt_m + pb + built.lo_w_down, 0, D * F * sizeof(float));
+            memset(built.opt_v + pb + built.lo_w_down, 0, D * F * sizeof(float));
+            if (built.cfg.attn_window > 0u) {
+                memset(built.opt_m + pb + built.lo_w_o, 0, D * D * sizeof(float));
+                memset(built.opt_v + pb + built.lo_w_o, 0, D * D * sizeof(float));
+            }
+            if (built.cfg.delta_mem != 0u) {
+                size_t DR = (size_t)built.cfg.n_heads * scale_delta_rank(&built.cfg);
+                memset(built.opt_m + pb + built.lo_delta_wo, 0, D * DR * sizeof(float));
+                memset(built.opt_v + pb + built.lo_delta_wo, 0, D * DR * sizeof(float));
+            }
+        }
+        if (built.opt_muon) {
+            memset(built.opt_muon + pb + built.lo_w_out, 0, D * D * sizeof(float));
+            memset(built.opt_muon + pb + built.lo_w_down, 0, D * F * sizeof(float));
+            if (built.cfg.attn_window > 0u)
+                memset(built.opt_muon + pb + built.lo_w_o, 0, D * D * sizeof(float));
+            if (built.cfg.delta_mem != 0u) {
+                size_t DR = (size_t)built.cfg.n_heads * scale_delta_rank(&built.cfg);
+                memset(built.opt_muon + pb + built.lo_delta_wo, 0, D * DR * sizeof(float));
+            }
         }
     }
 
