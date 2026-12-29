@@ -1635,10 +1635,12 @@ static void ttc_subtree_mark(WuBuBallTtcTree *tree, int32_t node)
 int wubu_ball_ttc_prune_branch(const WuBuBallTtcCfg *cfg,
                                WuBuBallTtcTree *tree, int32_t node)
 {
-    if (!cfg || !tree || !tree->nodes || node < 0 ||
-        (uint32_t)node >= tree->count ||
+    if (!cfg || !tree || !tree->nodes || !isfinite(cfg->eps)) return -1;
+    if (node < 0 || (uint32_t)node >= tree->count ||
         wubu_ball_ttc_cfg_validate(cfg) != 0) return -1;
     if (tree->nodes[node].pruned) return 0;
+    if (!isfinite(tree->nodes[node].value_sum) ||
+        !isfinite(tree->nodes[node].reward)) return -1;
     uint32_t visits = 0u;
     double value = 0.0;
     uint32_t newly_pruned = 0u;
@@ -1806,7 +1808,8 @@ int wubu_ball_ttc_rollout_batch(const WuBuBallTtcCfg *cfg,
                                 double *points_out, double *rewards_out)
 {
     if (!cfg || !rollouts || !target || !points_out || !rewards_out ||
-        wubu_ball_ttc_cfg_validate(cfg) != 0 ||
+        !isfinite(cfg->rollout_scale)) return -1;
+    if (wubu_ball_ttc_cfg_validate(cfg) != 0 ||
         !ttc_finite(target, cfg->dim)) return -1;
     if (start_point && !ttc_finite(start_point, cfg->dim)) return -1;
     uint32_t prefix_depth = 0u;
@@ -1882,7 +1885,8 @@ int wubu_ball_ttc_refine(const WuBuBallTtcCfg *cfg,
                          WuBuBallTtcRefineReport *report)
 {
     if (!cfg || !start_point || !target || !point_inout ||
-        wubu_ball_ttc_cfg_validate(cfg) != 0 ||
+        !isfinite(cfg->refine_step)) return -1;
+    if (wubu_ball_ttc_cfg_validate(cfg) != 0 ||
         !ttc_finite(start_point, cfg->dim) ||
         !ttc_finite(target, cfg->dim) ||
         !ttc_candidate_valid(cfg, start_point, target)) return -1;
