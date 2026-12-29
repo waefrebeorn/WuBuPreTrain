@@ -93,11 +93,15 @@ static void test_detect_buffer_bench(void)
 {
     WuBuGpuDeviceInfo info;
     WuBuGpuBackendKind kind = wubu_gpu_detect_device(&info);
-    CHECK(kind == WUBU_GPU_NONE_CPU);
+    CHECK(kind == WUBU_GPU_NONE_CPU || kind == WUBU_GPU_CUDA ||
+          kind == WUBU_GPU_HIP);
     CHECK(info.kind == kind);
-    CHECK(info.available == false);
+    CHECK(info.available == (kind != WUBU_GPU_NONE_CPU));
     CHECK(info.name[0] != '\0');
-    CHECK(strcmp(wubu_gpu_backend_name(kind), "cpu") == 0);
+    const char *detect_name = wubu_gpu_backend_name(kind);
+    CHECK(detect_name != NULL && detect_name[0] != '\0');
+    CHECK(strcmp(detect_name, "cpu") == 0 || strcmp(detect_name, "cuda") == 0 ||
+          strcmp(detect_name, "hip") == 0);
 
     WuBuGpuBuffer buf;
     CHECK(wubu_gpu_buffer_alloc(&buf, 16u * sizeof(float), true) == 0);
@@ -113,6 +117,12 @@ static void test_detect_buffer_bench(void)
     CHECK(wubu_gpu_buffer_free(&buf) == 0);
     CHECK(buf.data == NULL);
     CHECK(wubu_gpu_buffer_free(&buf) == 0);
+
+    WuBuGpuDeviceInfo cpu_info;
+    memset(&cpu_info, 0, sizeof(cpu_info));
+    CHECK(wubu_gpu_select_backend("cpu", 0, &cpu_info) == 0);
+    CHECK(cpu_info.kind == WUBU_GPU_NONE_CPU);
+    CHECK(cpu_info.available);
 
     WuBuGpuBenchConfig bcfg;
     bcfg.batch = 8u;
@@ -933,9 +943,12 @@ static void test_backend_selection_and_step(void)
     CHECK(wubu_gpu_active_kind() == WUBU_GPU_NONE_CPU);
     CHECK(wubu_gpu_select_backend("bogus", -1, &info) == -1);
     CHECK(wubu_gpu_select_backend("cpu", 1, &info) == -3);
-#if !defined(WUBU_USE_CUDA)
-    CHECK(wubu_gpu_select_backend("cuda", 0, &info) == -2);
-#endif
+    WuBuGpuDeviceInfo cuda_probe;
+    memset(&cuda_probe, 0, sizeof(cuda_probe));
+    WuBuGpuBackendKind det_kind = wubu_gpu_detect_device(&cuda_probe);
+    bool cuda_rt = (det_kind == WUBU_GPU_CUDA) && cuda_probe.available;
+    int cuda_rc = wubu_gpu_select_backend("cuda", 0, &cuda_probe);
+    CHECK(cuda_rc == (cuda_rt ? 0 : -2));
 #if !defined(WUBU_USE_HIP)
     CHECK(wubu_gpu_select_backend("rocm", 0, &info) == -2);
 #endif
