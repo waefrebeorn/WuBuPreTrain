@@ -233,6 +233,24 @@ PYEOF
         echo "[corpus-selftest] FAIL: manifest accepted tampered source" >&2
         rc=1
     fi
+
+    local bad_dir="$tmp/badutf8"
+    mkdir -p "$bad_dir"
+    python3 - "$bad_dir/malformed.txt" <<'PYEOF'
+import sys
+with open(sys.argv[1], "wb") as handle:
+    handle.write(b"ok \xff\xfe malformed unicode")
+PYEOF
+    if python3 "$CATALOG_PY" --write-corpus-manifest "$bad_dir" \
+        --corpus-origin "corpus-selftest" \
+        --corpus-source "malformed|corpus-text|rev-bad|public-domain|malformed.txt|https://example.invalid/bad" \
+        >/dev/null 2>"$bad_dir/err.log"; then
+        echo "[corpus-selftest] FAIL: malformed Unicode source accepted" >&2
+        rc=1
+    elif ! grep -q "ERR_INVALID_UTF8" "$bad_dir/err.log"; then
+        echo "[corpus-selftest] FAIL: malformed Unicode missing deterministic code" >&2
+        rc=1
+    fi
     if [ "$rc" -eq 0 ]; then
         echo "[corpus-selftest] PASS (boundary splits + provenance tamper detection)"
     else

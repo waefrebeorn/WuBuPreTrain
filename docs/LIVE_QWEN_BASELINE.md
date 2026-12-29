@@ -443,6 +443,56 @@ The 1,000-length sweep is a deterministic loop over the configured length range
 (`qwen_eval_boundary_lengths`, default 1,000) and is part of the regression
 gate.
 
+### 9.5 Measured conformance evidence (recorded 2026-12-29)
+
+All rows below are measured output from this worktree (`HEAD d24433e`,
+Python 3.14.9, 24 visible CPUs), not projections. Each suite is driven through
+`scripts/wubu_qwen_eval.py` with the default `QwenEvalConfig`
+(fingerprint `6dbc36974e01d9df1bf821b4ef762edc45400a7d4803dba730536f17b7908aab`):
+
+| Suite | Entry point | Measured result | Target | Status |
+|-------|-------------|-----------------|--------|--------|
+| Boundary sweep | `boundary_suite(cfg)` | 1,000 lengths in 0.765 s; empty/singleton/unaligned/width-13/width-31/capacity all PASS; 0 dropped rows | 1,000 lengths, 0 memory faults | PASS |
+| Malformed fuzz | `fuzz_suite(cfg)` | 1,016 fixtures in 1.158 s (seed 0); 0 false accepts; every fixture returns its expected `WUBU_E_*` code | 100% rejection, <= 2 s | PASS |
+| Differential oracle | `oracle_check_report(rep, cfg)` | 155 numeric checks, 52 discrete checks, seeds `[11, 28, 45]`, max relative error `2.089e-06` | <= 1e-4 relative, exact discrete | PASS |
+| Parallel scaling | `scaling_suite(cfg)` | workers 1/2/4 = 0.765541 / 0.487988 / 0.304732 s => **2.512x**; identical digest `810b4fdc…8c2b` for all worker counts | >= 2.0x at 4 workers, identical output | PASS |
+| Compact JSONL | `render_compact_records` + `serialize_compact_rows` | 36,769 B pretty -> 10,864 B JSONL (24 rows) => **3.38x smaller**, summary digest `29fca2f5…8944` | >= 3x smaller, schema-valid | PASS |
+| Telemetry / manifest | `build_telemetry_record`, `build_manifest`, `replay_manifest` | 11/11 telemetry fields populated; replay verifies all hashes and re-renders byte-identically | 100% fields, byte-identical replay | PASS |
+
+Reproduce with:
+
+```bash
+python3 - <<'PY'
+import sys; sys.path.insert(0, "scripts")
+import wubu_qwen_eval as q
+cfg = q.QwenEvalConfig()
+print(q.boundary_suite(cfg))
+print(q.fuzz_suite(cfg))
+print(q.oracle_check_report(q.synthetic_report(), cfg))
+print(q.scaling_suite(cfg))
+PY
+```
+
+Zero-length, singleton, unaligned, non-multiple-width and over-capacity inputs
+never leave a partially rendered table: the scalar fallback either emits the
+complete sorted table (and a deterministic digest) or raises the exact
+`WUBU_E_*` code in §9.3.
+
+### 9.6 Gap-to-evidence traceability
+
+| Gap | Contract sections | Implementing symbols |
+|-----|-------------------|----------------------|
+| GAP-0981 | §3.1–§3.5, §9.1, §9.4 | `canonical_source`, `aggregate_provenance`, `boundary_suite` |
+| GAP-0982 | §9.1–§9.3, §10.2 | `validate_report`, `validate_artifact_bytes`, `parse_artifact_bytes` |
+| GAP-0983 | §10.1 | `oracle_check_report`, `oracle_gap_vs_reference`, `wilson_ci95_oracle` |
+| GAP-0984 | §10.2 | `fuzz_suite`, `_fuzz_fixture`, `stable_digest` |
+| GAP-0985 | §11.1 | `render_records_parallel`, `scaling_suite`, `render_cache_key` |
+| GAP-0986 | §11.2 | `parse_artifact_bytes`, `verify_manifest_hashes` |
+| GAP-0987 | §12 | `compact_record`, `serialize_compact_rows` |
+| GAP-0988 | §13 | `QwenEvalConfig`, `config_from_args`, `QwenEvalConfig.fingerprint` |
+| GAP-0989 | §14 | `build_telemetry_record`, `append_telemetry` |
+| GAP-0990 | §15 | `build_manifest`, `verify_manifest_hashes`, `replay_manifest` |
+
 ---
 
 ## 10. Differential oracle & deterministic fuzz contract

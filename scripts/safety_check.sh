@@ -53,8 +53,13 @@ LOG_TAIL_BYTES = 4096
 SAFETY_CONFIG_RANGES = {
     "jobs": (1, 1024),
     "gate_timeout_seconds": (1.0, 86400.0),
+    "compile_timeout_seconds": (0.0, 3600.0),
     "artifact_budget_bytes": (1024, 1 << 30),
+    "fuzz_max_length": (1, 100000),
     "seed": (0, (1 << 32) - 1),
+    "stderr_tail_bytes": (128, 1 << 16),
+    "log_tail_bytes": (128, 1 << 16),
+    "history_max_entries": (1, 10000),
 }
 
 
@@ -148,8 +153,13 @@ def resolve_config(args, manifest):
     cfg = {
         "jobs": thresholds.get("jobs", 4),
         "gate_timeout_seconds": thresholds.get("gate_timeout_seconds", 3600.0),
+        "compile_timeout_seconds": thresholds.get("compile_timeout_seconds", 60.0),
         "artifact_budget_bytes": thresholds.get("artifact_budget_bytes", 50 * 1024 * 1024),
+        "fuzz_max_length": thresholds.get("fuzz_max_length", 1000),
         "seed": thresholds.get("seed", 42),
+        "stderr_tail_bytes": thresholds.get("stderr_tail_bytes", 2048),
+        "log_tail_bytes": thresholds.get("log_tail_bytes", LOG_TAIL_BYTES),
+        "history_max_entries": thresholds.get("history_max_entries", 128),
     }
     env_path = os.environ.get("WUBU_GATE_CONFIG", "").strip()
     if env_path:
@@ -172,7 +182,7 @@ def resolve_config(args, manifest):
 
     for key, (low, high) in SAFETY_CONFIG_RANGES.items():
         value = cfg.get(key)
-        if key == "gate_timeout_seconds":
+        if key in ("gate_timeout_seconds", "compile_timeout_seconds"):
             if not _is_finite_number(value) or not (low <= float(value) <= high):
                 emit_error(EXIT_INVALID_CONFIG, "%s out of range [%s, %s]" % (key, low, high),
                            key=key, value=str(value))
@@ -210,8 +220,9 @@ def gate_label(gate):
     return kind or "unknown"
 
 
-def run_command(cmd, env_overrides, timeout, log_dir, label):
+def run_command(cmd, env_overrides, timeout, log_dir, label, tail_bytes=LOG_TAIL_BYTES):
     """Run a command capturing bounded logs; return a gate result record."""
+    tail_bytes = max(1, int(tail_bytes))
     log_path = Path(log_dir) / ("gate_%s.log" % sha256_text(label)[:16])
     env = os.environ.copy()
     env.update({str(k): str(v) for k, v in (env_overrides or {}).items()})
@@ -238,7 +249,7 @@ def run_command(cmd, env_overrides, timeout, log_dir, label):
     tail = ""
     if log_path.exists():
         with log_path.open("rb") as handle:
-            handle.seek(max(0, full_bytes - LOG_TAIL_BYTES))
+            handle.seek(max(0, full_bytes - tail_bytes))
             tail = handle.read().decode("utf-8", errors="replace")
     status = "PASS" if (exit_code == 0 and not timed_out) else "FAIL"
     return {
@@ -253,10 +264,29 @@ def run_command(cmd, env_overrides, timeout, log_dir, label):
 def run_gate(gate, cfg, log_dir):
     cmd = build_gate_command(gate, cfg["jobs"])
     record = run_command(cmd, gate.get("env", {}), cfg["gate_timeout_seconds"], log_dir,
-                         "%s:%s" % (gate["id"], gate_label(gate)))
+                         "%s:%s" % (gate["id"], gate_label(gate)), cfg["log_tail_bytes"])
     record["id"] = gate["id"]
     record["label"] = gate_label(gate)
     return record
+
+
+def append_history_jsonl(path, record, max_entries):
+    """Append one compact counter/timing record to a bounded history JSONL."""
+    target = Path(path)
+    lines = []
+    try:
+        if target.exists():
+            lines = [line for line in target.read_text(encoding="utf-8").splitlines() if line.strip()]
+    except OSError:
+        lines = []
+    lines.append(canonical(record))
+    if len(lines) > max_entries:
+        lines = lines[-max_entries:]
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(target.name + ".tmp.%d" % os.getpid())
+    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.replace(tmp, target)
+    return len(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -450,6 +480,17 @@ def run_self_test(cfg, manifest):
         if len(canonical(archive_a)) > cfg["artifact_budget_bytes"]:
             failures.append("archive exceeds configured artifact budget")
 
+        # History JSONL cardinality must stay bounded to history_max_entries.
+        hist = Path(tmpdir) / "safety_history.jsonl"
+        cap = int(cfg["history_max_entries"])
+        for index in range(cap + 5):
+            append_history_jsonl(hist, {"schema": "wubu-safety-gate-history", "n": index}, cap)
+        rows = [line for line in hist.read_text(encoding="utf-8").splitlines() if line.strip()]
+        if len(rows) != cap:
+            failures.append("history cardinality not bounded: %d vs %d" % (len(rows), cap))
+        if rows and json.loads(rows[-1]).get("n") != cap + 4:
+            failures.append("history newest record missing")
+
     if failures:
         emit_error(EXIT_MALFORMED_INPUT, "safety_check self-test failed", failures=failures[:20])
 
@@ -473,6 +514,8 @@ def build_parser():
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--archive", default=None, help="write replayable archive JSON")
     parser.add_argument("--replay", default=None, help="replay gates from an archive JSON")
+    parser.add_argument("--history-jsonl", default=None,
+                        help="append one bounded compact counter record per run")
     parser.add_argument("--only", default=None, help="comma-separated safety gate ids to run")
     return parser
 
@@ -526,6 +569,20 @@ def main(argv):
 
     duration_ms = sum(r["duration_ms"] for r in results)
     summary = build_summary(manifest_digest, cfg, results, duration_ms)
+
+    if args.history_jsonl:
+        append_history_jsonl(args.history_jsonl, {
+            "schema": "wubu-safety-gate-history",
+            "manifest_digest": manifest_digest,
+            "config_fingerprint": cfg["fingerprint"],
+            "gates_total": summary["gates_total"],
+            "gates_passed": summary["gates_passed"],
+            "gates_failed": summary["gates_failed"],
+            "error_total": summary["error_total"],
+            "duration_ms": summary["duration_ms"],
+            "artifact_bytes": summary["artifact_bytes"],
+            "summary_digest": summary["summary_digest"],
+        }, cfg["history_max_entries"])
 
     if args.replay:
         mismatches = []

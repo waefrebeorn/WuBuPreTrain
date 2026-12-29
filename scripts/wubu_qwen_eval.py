@@ -2949,6 +2949,16 @@ def _run_language_program(language, source, timeout):
     """Compile and execute a self-contained program for one MultiPL-E language."""
     with tempfile.TemporaryDirectory(prefix="wubu_multipl_e_") as workdir:
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": workdir}
+        original_home = os.environ.get("HOME", "")
+        for toolchain_var, default_dir in (("RUSTUP_HOME", ".rustup"),
+                                           ("CARGO_HOME", ".cargo")):
+            value = os.environ.get(toolchain_var)
+            if not value and original_home:
+                candidate = os.path.join(original_home, default_dir)
+                if os.path.isdir(candidate):
+                    value = candidate
+            if value:
+                env[toolchain_var] = value
 
         def run(command, cwd=workdir):
             completed = subprocess.run(
@@ -4634,6 +4644,18 @@ def self_test(config=None):
                 "telemetry record is missing required counters")
         _assert(set(lines[-1]["error_codes"]) <= set(ERROR_EXIT_CODES),
                 "telemetry error codes escaped the closed enum")
+        error_history = os.path.join(tmpdir, "error_history.jsonl")
+        error_args = argparse.Namespace(
+            out=os.path.join(tmpdir, "err_report.json"),
+            history=error_history, fast=True)
+        _record_error_telemetry(
+            error_args, AuditError("WUBU_E_SIZE_BUDGET", "p", "d"),
+            time.monotonic() - 0.01)
+        with open(error_history, "r", encoding="utf-8") as handle:
+            error_records = [json.loads(line) for line in handle if line.strip()]
+        _assert(error_records and error_records[-1]["errors"] == 1
+                and error_records[-1]["error_codes"] == ["WUBU_E_SIZE_BUDGET"],
+                "failure telemetry did not record the audit error code")
         report["telemetry"] = "PASS"
 
     return report
@@ -5175,6 +5197,21 @@ def _emit_audit_error(exc):
     return exc.exit_code
 
 
+def _record_error_telemetry(args, exc, started):
+    """Best-effort error counter emission; never masks the audit failure."""
+    try:
+        config = config_from_args(args)
+        out_path = Path(getattr(args, "out", "") or "checkpoints/qwen_standard_eval.json")
+        history = getattr(args, "history", "") or str(
+            out_path.with_name("scorecard_history.jsonl"))
+        record = build_telemetry_record(
+            "wubu_qwen_eval", "fast" if getattr(args, "fast", False) else "full",
+            config, 0, time.monotonic() - started, 0, "", error_codes=[exc.code])
+        append_telemetry(history, record)
+    except Exception:  # pragma: no cover - telemetry must stay non-fatal
+        pass
+
+
 def main(argv=None):
     args = parse_args(argv)
     args._argv = list(sys.argv[1:] if argv is None else argv)
@@ -5226,9 +5263,11 @@ def main(argv=None):
               % (args.export_ngrams, len(payload["char_ngrams"]),
                  len(payload["word_ngrams"]), len(items_by_task)))
         return 0
+    started = time.monotonic()
     try:
         report = run_evaluation(args)
     except AuditError as exc:
+        _record_error_telemetry(args, exc, started)
         return _emit_audit_error(exc)
     except EvalError as exc:
         print("EVAL ERROR: %s" % exc, file=sys.stderr)

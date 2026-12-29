@@ -7,6 +7,8 @@
 
 static const double k_pi = 3.14159265358979323846;
 
+static double riem_clamp_finite(double v);
+
 /* Small work buffers live on the stack so scalar edge shapes never allocate. */
 #define RIEM_STACK_CAP 256u
 
@@ -243,6 +245,42 @@ static void riem_axpy3_avx512(double *out, const double *w, const double *u,
     }
     for (; i < d; i++) out[i] = w[i] + a * u[i] + b * v[i];
 }
+
+__attribute__((target("avx2,fma")))
+static void riem_scale_clamp_avx2(const double *in, double *out, double s, size_t d)
+{
+    __m256d vs = _mm256_set1_pd(s);
+    __m256d vz = _mm256_setzero_pd();
+    __m256d vmax = _mm256_set1_pd(DBL_MAX);
+    __m256d vmin = _mm256_set1_pd(-DBL_MAX);
+    size_t i = 0;
+    for (; i + 3u < d; i += 4u) {
+        __m256d v = _mm256_mul_pd(_mm256_loadu_pd(in + i), vs);
+        __m256d unord = _mm256_cmp_pd(v, v, _CMP_UNORD_Q);
+        v = _mm256_blendv_pd(v, vz, unord);
+        v = _mm256_min_pd(_mm256_max_pd(v, vmin), vmax);
+        _mm256_storeu_pd(out + i, v);
+    }
+    for (; i < d; i++) out[i] = riem_clamp_finite(in[i] * s);
+}
+
+__attribute__((target("avx512f,fma")))
+static void riem_scale_clamp_avx512(const double *in, double *out, double s, size_t d)
+{
+    __m512d vs = _mm512_set1_pd(s);
+    __m512d vz = _mm512_setzero_pd();
+    __m512d vmax = _mm512_set1_pd(DBL_MAX);
+    __m512d vmin = _mm512_set1_pd(-DBL_MAX);
+    size_t i = 0;
+    for (; i + 7u < d; i += 8u) {
+        __m512d v = _mm512_mul_pd(_mm512_loadu_pd(in + i), vs);
+        __mmask8 unord = _mm512_cmp_pd_mask(v, v, _CMP_UNORD_Q);
+        v = _mm512_mask_mov_pd(v, unord, vz);
+        v = _mm512_min_pd(_mm512_max_pd(v, vmin), vmax);
+        _mm512_storeu_pd(out + i, v);
+    }
+    for (; i < d; i++) out[i] = riem_clamp_finite(in[i] * s);
+}
 #endif /* RIEM_X86_DISPATCH */
 
 static double riem_norm2(const double *x, size_t d)
@@ -358,6 +396,23 @@ static void riem_axpy3_vec(double *out, const double *w, const double *u,
 #endif
     (void)lvl;
     for (size_t i = 0; i < d; i++) out[i] = w[i] + a * u[i] + b * v[i];
+}
+
+static void riem_scale_clamp_vec(const double *in, double *out, double s, size_t d)
+{
+    int lvl = riem_isa_level();
+#if RIEM_X86_DISPATCH
+    if (lvl >= RIEM_ISA_AVX512 && d >= 8u) {
+        riem_scale_clamp_avx512(in, out, s, d);
+        return;
+    }
+    if (lvl >= RIEM_ISA_AVX2 && d >= 4u) {
+        riem_scale_clamp_avx2(in, out, s, d);
+        return;
+    }
+#endif
+    (void)lvl;
+    for (size_t i = 0; i < d; i++) out[i] = riem_clamp_finite(in[i] * s);
 }
 
 /* ======================================================================== */
@@ -742,7 +797,10 @@ void wubu_riem_log_map(double c, const double *x, const double *y, double *out, 
         if (!isfinite(arg) || arg >= 1.0 - 1e-12) arg = 1.0 - 1e-12;
         double coeff = (2.0 / lam_x) * riem_atanh_over_u(arg);
         if (!isfinite(coeff)) coeff = 0.0;
-        for (size_t i = 0; i < d; i++) out[i] = riem_clamp_finite(coeff * u[i]);
+        for (size_t b = 0; b < d; b += RIEM_BLOCK) {
+            size_t n = d - b < RIEM_BLOCK ? d - b : RIEM_BLOCK;
+            riem_scale_clamp_vec(u + b, out + b, coeff, n);
+        }
     }
     if (buf_heap) free(buf);
 }
@@ -810,7 +868,10 @@ void wubu_riem_parallel_transport(double c, const double *x, const double *y,
     } else {
         double ratio = lam_x / lam_y;
         if (!isfinite(ratio)) ratio = 0.0;
-        for (size_t i = 0; i < d; i++) out[i] = riem_clamp_finite(ratio * gyr[i]);
+        for (size_t b = 0; b < d; b += RIEM_BLOCK) {
+            size_t n = d - b < RIEM_BLOCK ? d - b : RIEM_BLOCK;
+            riem_scale_clamp_vec(gyr + b, out + b, ratio, n);
+        }
     }
     if (buf_heap) free(buf);
 }
@@ -1003,7 +1064,10 @@ void wubu_riem_decoupled_weight_decay(double c, double *x, size_t d, double lr, 
         if (!v) return;
     }
     riem_log_zero(c, x, v, d);
-    for (size_t i = 0; i < d; i++) v[i] = riem_clamp_finite(v[i] * keep);
+    for (size_t b = 0; b < d; b += RIEM_BLOCK) {
+        size_t n = d - b < RIEM_BLOCK ? d - b : RIEM_BLOCK;
+        riem_scale_clamp_vec(v + b, v + b, keep, n);
+    }
     riem_exp_zero(c, v, x, d);
     double margin = (c > 0.0) ? 1e-6 : 0.0;
     wubu_riem_project(c, x, d, margin);
@@ -2262,7 +2326,10 @@ int wubu_riem_soap_step(WuBuRiemSoap *st, double c, double *X,
     soap_rotate_back(st->QL, st->QR, rows, cols, Y, st->amb, U);
     double scale = -lr * st->cfg.lr_scale;
     if (!isfinite(scale)) scale = 0.0;
-    for (size_t i = 0; i < n; i++) U[i] = riem_clamp_finite(U[i] * scale);
+    for (size_t b = 0; b < n; b += RIEM_BLOCK) {
+        size_t nb = n - b < RIEM_BLOCK ? n - b : RIEM_BLOCK;
+        riem_scale_clamp_vec(U + b, U + b, scale, nb);
+    }
     (void)wubu_riem_clip_tangent(c, x_old, U, n, st->cfg.max_tangent_norm);
 
     wubu_riem_exp_map(c, x_old, U, x_new, n);

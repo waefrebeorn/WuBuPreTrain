@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
+import codecs
 import collections
 import concurrent.futures
 import dataclasses
@@ -194,6 +195,24 @@ def sha256_file(path: str, chunk_size: int = 1 << 20) -> tuple[str, int]:
     return digest.hexdigest(), total
 
 
+def file_is_strict_utf8(path: str, chunk_size: int = 1 << 20) -> tuple[bool, str]:
+    """Stream-validate a file as strict UTF-8 with a bounded buffer."""
+    decoder = codecs.getincrementaldecoder("utf-8")("strict")
+    try:
+        with open(path, "rb") as handle:
+            while True:
+                chunk = handle.read(max(64, int(chunk_size)))
+                if not chunk:
+                    break
+                decoder.decode(chunk)
+        decoder.decode(b"", final=True)
+    except UnicodeDecodeError:
+        return False, ERR_INVALID_UTF8
+    except OSError:
+        return False, ERR_PROVENANCE_MISSING
+    return True, ERR_OK
+
+
 @dataclasses.dataclass(frozen=True)
 class SourceProvenance:
     """Per-source provenance record enforced before any shard is streamed."""
@@ -280,6 +299,10 @@ def verify_provenance_file(prov: SourceProvenance, path: str) -> tuple[bool, str
         return False, ERR_PROVENANCE_SHA256
     if actual_bytes != prov.bytes:
         return False, ERR_PROVENANCE_SIZE
+    if prov.kind.startswith("corpus"):
+        utf8_ok, utf8_code = file_is_strict_utf8(path)
+        if not utf8_ok:
+            return False, utf8_code
     return True, ERR_OK
 
 
@@ -435,6 +458,12 @@ def cmd_write_corpus_manifest(data_dir: str, specs: list[str], origin: str) -> i
             return 2
         path = os.path.join(data_dir, prov.relpath)
         if os.path.isfile(path):
+            if prov.kind.startswith("corpus"):
+                utf8_ok, utf8_code = file_is_strict_utf8(path)
+                if not utf8_ok:
+                    sys.stderr.write(
+                        f"[corpus-manifest] {utf8_code}: {prov.source_id} ({prov.relpath})\n")
+                    return 1
             digest, byte_count = sha256_file(path)
             prov = dataclasses.replace(prov, sha256=digest, bytes=byte_count, present=True)
         else:
@@ -1829,6 +1858,17 @@ def run_self_test() -> int:
         with open(sample, "wb") as handle:
             handle.write(b"tampered")
         check(cmd_verify_corpus_manifest(tmp) == 1, "corpus manifest detects tamper")
+        bad_utf8 = os.path.join(tmp, "bad_utf8.txt")
+        with open(bad_utf8, "wb") as handle:
+            handle.write(b"prefix \xff\xfe suffix")
+        check(file_is_strict_utf8(bad_utf8) == (False, ERR_INVALID_UTF8),
+              "corpus strict UTF-8 rejects malformed bytes")
+        check(file_is_strict_utf8(sample) == (True, ERR_OK),
+              "corpus strict UTF-8 accepts valid text")
+        bad_spec = ("badutf8|corpus-text|rev-two|public-domain|bad_utf8.txt|"
+                    "https://example.invalid/bad")
+        check(cmd_write_corpus_manifest(tmp, [bad_spec], "self-test") == 1,
+              "corpus manifest rejects malformed Unicode source")
 
     elapsed = time.perf_counter() - started
     check(elapsed <= 2.0, f"self-test runtime {elapsed:.3f}s <= 2s")

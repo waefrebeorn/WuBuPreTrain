@@ -64,7 +64,7 @@ languages and dialects.
 | MATH (4-shot CoT) | 19.48 | 32.44 | +12.96 | Qwen3 report Table 8 |
 | EvalPlus (pass@1) | 31.85 | 36.23 | +4.38 | Qwen3 report Table 8 |
 | MultiPL-E (pass@1) | 18.70 | 24.58 | +5.88 | Qwen3 report Table 8 |
-| MBPP (pass@1) | 30.30 | 36.60 | +6.80 | Qwen3 report Table 8 |
+| MBPP (pass@1) | 30.30 | 36.60 | +6.30 | Qwen3 report Table 8 |
 | CRUX-O (pass@1) | 12.10 | 27.00 | +14.90 | Qwen3 report Table 8 |
 | MGSM | 12.07 | 30.99 | +18.92 | Qwen3 report Table 8 |
 | MMMLU | 31.53 | 50.16 | +18.63 | Qwen3 report Table 8 |
@@ -413,6 +413,42 @@ the `config_fingerprint` shared with the baseline report.
   commit, binary/checkpoint hashes, seeds, config fingerprint, gate results and
   the replay command. Replay must reproduce byte-identical output or fail with
   `WUBU_E_HASH_MISMATCH`.
+
+### 6.7 Measured conformance evidence (recorded 2026-12-29)
+
+Measured from this worktree (`HEAD d24433e`, Python 3.14.9, 24 visible CPUs)
+with the default `QwenEvalConfig` fingerprint
+`6dbc36974e01d9df1bf821b4ef762edc45400a7d4803dba730536f17b7908aab`:
+
+| Check | Measured result | Target | Status |
+|-------|-----------------|--------|--------|
+| §1.2 derived deltas | 15/15 rows match `round(Qwen3 - Qwen2.5, 2)` exactly; 0 mismatches (MBPP corrected to +6.30) | 100% exact | PASS |
+| §4.3 baseline cells | 12/12 values match the recorded reference block | 100% traceable | PASS |
+| Live vs offline quarantine | 0 mixed-source cells, 0 unlabeled cells across every rendered table | 0 unlabeled offline cells | PASS |
+| Boundary sweep | 1,000 lengths in 0.765 s; empty/singleton/unaligned/width-13/width-31/capacity PASS | 1,000 lengths, 0 faults | PASS |
+| Malformed fuzz | 1,016 fixtures in 1.158 s; 0 false accepts | 100% rejection | PASS |
+| Differential oracle | 155 numeric + 52 discrete checks; max rel err `2.089e-06`; seeds `[11, 28, 45]` | <= 1e-4 / exact | PASS |
+| Parallel scaling | 0.765541 / 0.487988 / 0.304732 s at 1/2/4 workers => 2.512x, identical digest | >= 2.0x, identical | PASS |
+| Compact JSONL | 3.38x smaller (36,769 -> 10,864 B); digest `29fca2f5…8944` | >= 3x, schema-valid | PASS |
+
+The detailed reproduction commands, artifact schema and error-code enum live in
+`docs/LIVE_QWEN_BASELINE.md` §9.5; the standards tables consume the identical
+validator, oracle, fuzz, scaling and manifest paths.
+
+### 6.8 Gap-to-evidence traceability (standards side)
+
+| Gap | Standards contract sections |
+|-----|-----------------------------|
+| GAP-0981 | §1.2, §2, §3.1–§3.3, §4.3 `Source` columns + §6.1; §6.4 edge rows |
+| GAP-0982 | §6.1–§6.3 fail-closed schema, finite metrics, closed error enum |
+| GAP-0983 | §6.1 derived-column recomputation + §6.6 exact `Decimal` oracle |
+| GAP-0984 | §6.6 deterministic malformed-input fuzz corpus |
+| GAP-0985 | §6.6 parallel/cached render with deterministic ordering |
+| GAP-0986 | §6.6 streamed parse, 50 MB footprint budget |
+| GAP-0987 | §6.6 compact JSONL + summary digest |
+| GAP-0988 | §6.5 config thresholds and shared config fingerprint |
+| GAP-0989 | §6.6 telemetry counters (baseline §14) |
+| GAP-0990 | §6.6 manifest with source/binary/seeds/gates + replay |
 
 ---
 

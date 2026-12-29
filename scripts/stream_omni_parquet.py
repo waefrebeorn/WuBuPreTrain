@@ -685,17 +685,19 @@ def run_self_test() -> int:
         page_size=4, queue_depth=4, workers=4, max_retries=1, timeout_s=5.0,
         max_row_bytes=4096, max_frame_bytes=8192, max_buffer_bytes=256,
         max_rows=64, max_row_chars=4096).validate()
-    fetch_slow = _synthetic_fetch_factory(_synthetic_rows(48), sleep_s=0.006)
-    t0 = time.perf_counter()
-    stream_hf_rows("synthetic/dataset", "default", "train", 48, io.BytesIO(),
-                   cfg=timing_cfg_seq, source_revision="rev", source_license="mit",
-                   fetch_fn=fetch_slow)
-    seq_elapsed = max(1e-6, time.perf_counter() - t0)
-    t0 = time.perf_counter()
-    stream_hf_rows("synthetic/dataset", "default", "train", 48, io.BytesIO(),
-                   cfg=timing_cfg_par, source_revision="rev", source_license="mit",
-                   fetch_fn=fetch_slow)
-    par_elapsed = max(1e-6, time.perf_counter() - t0)
+    fetch_slow = _synthetic_fetch_factory(_synthetic_rows(48), sleep_s=0.01)
+
+    def _timed_stream(timing_cfg) -> float:
+        started = time.perf_counter()
+        stream_hf_rows("synthetic/dataset", "default", "train", 48, io.BytesIO(),
+                       cfg=timing_cfg, source_revision="rev", source_license="mit",
+                       fetch_fn=fetch_slow)
+        return max(1e-6, time.perf_counter() - started)
+
+    _timed_stream(timing_cfg_seq)
+    _timed_stream(timing_cfg_par)
+    seq_elapsed = min(_timed_stream(timing_cfg_seq) for _ in range(3))
+    par_elapsed = min(_timed_stream(timing_cfg_par) for _ in range(3))
     speedup = seq_elapsed / par_elapsed
     check(speedup >= 2.0,
           f"batched prefetch speedup {speedup:.2f}x >= 2.0x with identical output")

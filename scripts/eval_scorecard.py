@@ -2432,6 +2432,17 @@ def _stratified_domain_bpc(domain_bpc, config):
             )
         if config.domain_weights and name in config.domain_weights:
             weight = float(config.domain_weights[name])
+        elif config.domain_weight_mode == "sample":
+            samples = info.get("n_samples")
+            if (
+                isinstance(samples, (int, float))
+                and not isinstance(samples, bool)
+                and math.isfinite(float(samples))
+                and float(samples) > 0.0
+            ):
+                weight = float(samples)
+            else:
+                weight = 1.0
         else:
             weight = 1.0
         domains[name] = {
@@ -4125,6 +4136,43 @@ def _run_boundary_fuzz_suite(seed=2026000):
     )
     assert singleton["acc_norm"] == 100.0 and singleton["n"] == 1
     cases += 3
+    empty_bpc = _stratified_domain_bpc({}, WuBuConfig())
+    assert empty_bpc["overall_bpc"] is None and empty_bpc["domains"] == {}
+    sample_cfg = WuBuConfig(domain_weight_mode="sample")
+    sample_bpc = _stratified_domain_bpc(
+        {
+            "heavy": {"val_bpc": 2.0, "ppl": None, "n_samples": 90},
+            "light": {"val_bpc": 4.0, "ppl": None, "n_samples": 10},
+        },
+        sample_cfg,
+    )
+    assert abs(sample_bpc["overall_bpc"] - 2.2) <= 1.0e-6
+    assert abs(sample_bpc["domains"]["heavy"]["share"] - 0.9) <= 1.0e-8
+    singleton_bpc = _stratified_domain_bpc(
+        {"only": {"val_bpc": 1.5, "ppl": None, "n_samples": 7}}, sample_cfg
+    )
+    assert singleton_bpc["overall_bpc"] == 1.5
+    assert abs(singleton_bpc["domains"]["only"]["share"] - 1.0) <= 1.0e-8
+    for malformed_bpc in (
+        {"d": {"val_bpc": float("nan")}},
+        {"d": {"val_bpc": float("inf")}},
+        {"d": "not-an-object"},
+    ):
+        try:
+            _stratified_domain_bpc(malformed_bpc, WuBuConfig())
+        except ScorecardError as exc:
+            assert exc.code == ERROR_MALFORMED
+        else:
+            raise AssertionError("malformed domain BPC accepted")
+    try:
+        _stratified_domain_bpc(
+            {"d": {"val_bpc": 1.0}}, WuBuConfig(domain_weights={"d": 0.0})
+        )
+    except ScorecardError as exc:
+        assert exc.code == ERROR_INPUT
+    else:
+        raise AssertionError("zero domain BPC weight accepted")
+    cases += 6
     return {"cases": cases, "seed": seed, "passed": True}
 
 

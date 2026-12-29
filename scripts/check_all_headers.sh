@@ -197,19 +197,29 @@ MANIFEST = {
     "thresholds": {
         "jobs": 4,
         "compile_timeout_seconds": 60,
+        "gate_timeout_seconds": 3600.0,
         "artifact_budget_bytes": 50 * 1024 * 1024,
         "fuzz_max_length": 1000,
         "seed": 42,
+        "stderr_tail_bytes": 2048,
+        "log_tail_bytes": 4096,
+        "history_max_entries": 128,
     },
 }
 
 CONFIG_RANGES = {
     "jobs": (1, 1024),
     "compile_timeout_seconds": (0.0, 3600.0),
+    "gate_timeout_seconds": (1.0, 86400.0),
     "artifact_budget_bytes": (1024, 1 << 30),
     "fuzz_max_length": (1, 100000),
     "seed": (0, (1 << 32) - 1),
+    "stderr_tail_bytes": (128, 1 << 16),
+    "log_tail_bytes": (128, 1 << 16),
+    "history_max_entries": (1, 10000),
 }
+
+BENCHMARK_WORKER_COUNTS = (1, 2, 4)
 
 
 def canonical(obj):
@@ -311,8 +321,11 @@ def resolve_config(args):
 
     for key, (low, high) in CONFIG_RANGES.items():
         value = cfg.get(key)
-        if key == "compile_timeout_seconds":
-            if not _is_finite_number(value) or not (low < float(value) <= high):
+        if key in ("compile_timeout_seconds", "gate_timeout_seconds"):
+            upper_open = key == "compile_timeout_seconds"
+            ok = _is_finite_number(value) and (
+                low < float(value) <= high if upper_open else low <= float(value) <= high)
+            if not ok:
                 emit_error(EXIT_INVALID_CONFIG, "%s out of range (%s, %s]" % (key, low, high), key=key, value=str(value))
             cfg[key] = float(value)
         else:
@@ -390,7 +403,7 @@ def toolchain_identity(cc):
         return cc
 
 
-def compile_source(source, include_dirs, timeout, cc):
+def compile_source(source, include_dirs, timeout, cc, tail_bytes=STDERR_TAIL_BYTES):
     fd, path = tempfile.mkstemp(suffix=".c")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -405,7 +418,7 @@ def compile_source(source, include_dirs, timeout, cc):
             return {"ok": False, "exit_code": 124, "stderr_tail": "timeout after %ss" % timeout}
         except OSError as exc:
             return {"ok": False, "exit_code": 127, "stderr_tail": str(exc)}
-        err = (proc.stderr or "")[-STDERR_TAIL_BYTES:]
+        err = (proc.stderr or "")[-max(1, int(tail_bytes)):]
         return {"ok": proc.returncode == 0, "exit_code": proc.returncode, "stderr_tail": err}
     finally:
         try:
@@ -431,7 +444,8 @@ def _header_cache_entry(cache_dir, key):
     return None
 
 
-def compile_standalone(header_name, include_dir, timeout, cc, cc_identity, cache_dir):
+def compile_standalone(header_name, include_dir, timeout, cc, cc_identity, cache_dir,
+                       tail_bytes=STDERR_TAIL_BYTES):
     source_path = Path(include_dir) / header_name
     try:
         header_text = source_path.read_text(encoding="utf-8", errors="replace")
@@ -448,7 +462,7 @@ def compile_standalone(header_name, include_dir, timeout, cc, cc_identity, cache
             return {"header": header_name, "ok": True, "cached": True, "exit_code": 0, "stderr_tail": ""}
 
     source = '#include "%s"\nint main(void) { return 0; }\n' % header_name
-    outcome = compile_source(source, [include_dir], timeout, cc)
+    outcome = compile_source(source, [include_dir], timeout, cc, tail_bytes)
 
     if outcome["ok"] and cache_dir is not None:
         try:
@@ -469,7 +483,7 @@ def compile_all_standalone(headers, include_dir, cfg, cc, cc_identity, cache_dir
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
         futures = {
             pool.submit(compile_standalone, name, include_dir, cfg["compile_timeout_seconds"],
-                        cc, cc_identity, cache_dir): name
+                        cc, cc_identity, cache_dir, cfg["stderr_tail_bytes"]): name
             for name in headers
         }
         for future in concurrent.futures.as_completed(futures):
@@ -483,7 +497,64 @@ def compile_combined(headers, include_dir, cfg, cc):
     lines += ['#include "%s"' % name for name in headers]
     lines.append("int main(void) { return 0; }")
     return compile_source("\n".join(lines) + "\n", [include_dir],
-                          cfg["compile_timeout_seconds"], cc)
+                          cfg["compile_timeout_seconds"], cc, cfg["stderr_tail_bytes"])
+
+
+def run_benchmark_scaling(headers, include_dir, cfg, cc, cc_identity):
+    """Measure wall-clock scaling across worker counts with cache disabled.
+
+    Results are compared byte-for-byte (header order + ok flags) across worker
+    counts so parallel execution can never change the deterministic output.
+    """
+    curve = []
+    reference = None
+    baseline_ms = None
+    for workers in BENCHMARK_WORKER_COUNTS:
+        local_cfg = dict(cfg)
+        local_cfg["jobs"] = workers
+        started = time.monotonic()
+        results = compile_all_standalone(headers, include_dir, local_cfg, cc, cc_identity, None)
+        elapsed_ms = max(1, int((time.monotonic() - started) * 1000))
+        signature = [(r["header"], r["ok"]) for r in results]
+        if reference is None:
+            reference = signature
+            baseline_ms = elapsed_ms
+        elif signature != reference:
+            emit_error(EXIT_MALFORMED_INPUT, "benchmark scaling changed results",
+                       workers=workers)
+        curve.append({
+            "workers": workers,
+            "elapsed_ms": elapsed_ms,
+            "speedup": round(float(baseline_ms) / float(elapsed_ms), 3),
+        })
+    best = max(item["speedup"] for item in curve) if curve else 0.0
+    return {
+        "schema": "wubu-header-gate-scaling",
+        "ok": all(ok for _name, ok in reference),
+        "headers_total": len(headers),
+        "curve": curve,
+        "max_speedup": best,
+        "results_identical": True,
+    }
+
+
+def append_history_jsonl(path, record, max_entries):
+    """Append one compact record to a bounded-cardinality history JSONL."""
+    target = Path(path)
+    lines = []
+    try:
+        if target.exists():
+            lines = [line for line in target.read_text(encoding="utf-8").splitlines() if line.strip()]
+    except OSError:
+        lines = []
+    lines.append(canonical(record))
+    if len(lines) > max_entries:
+        lines = lines[-max_entries:]
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(target.name + ".tmp.%d" % os.getpid())
+    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.replace(tmp, target)
+    return len(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -605,6 +676,25 @@ def run_self_test(cfg):
                 failures.append("planner mismatch at length=%d width=%d" % (length, width))
                 break
 
+    # Capacity-limit boundaries: width == length, width > length, huge width,
+    # empty input, and the scalar fallback error for width < 1.
+    for width in (1, 3, fuzz_max):
+        empty = plan_batches([], width)
+        if empty != []:
+            failures.append("empty planner result for width=%d" % width)
+        exact = plan_batches(names[:width], width)
+        if exact != [names[:width]]:
+            failures.append("capacity-limit batch mismatch at width=%d" % width)
+        over = plan_batches(names[:2], width + 5)
+        if over != [names[:2]]:
+            failures.append("oversized width mismatch at width=%d" % (width + 5))
+    for bad_width in (0, -1, -1000):
+        try:
+            plan_batches(names[:3], bad_width)
+            failures.append("invalid width accepted: %d" % bad_width)
+        except ValueError:
+            pass
+
     # Tail truncation fuzz: never exceeds the cap and always keeps the suffix.
     for length in range(0, fuzz_max + 1):
         payload = "x" * length
@@ -671,6 +761,20 @@ def run_self_test(cfg):
         if bad["ok"]:
             failures.append("malformed header was accepted: broken.h")
 
+        # History JSONL must stay bounded and emit one canonical record per run.
+        hist = Path(tmpdir) / "history.jsonl"
+        cap = int(cfg["history_max_entries"])
+        for index in range(cap + 7):
+            kept = append_history_jsonl(hist, {"schema": "wubu-header-gate-history", "n": index}, cap)
+            if kept > cap:
+                failures.append("history cardinality exceeded cap at %d" % index)
+                break
+        rows = [line for line in hist.read_text(encoding="utf-8").splitlines() if line.strip()]
+        if len(rows) != min(cap + 7, cap):
+            failures.append("history line count drifted: %d" % len(rows))
+        if rows and json.loads(rows[-1]).get("n") != cap + 6:
+            failures.append("history last record not newest")
+
     if failures:
         emit_error(EXIT_MALFORMED_INPUT, "check_all_headers self-test failed", failures=failures[:20])
 
@@ -698,6 +802,10 @@ def build_parser():
     parser.add_argument("--no-cache", action="store_true")
     parser.add_argument("--archive", default=None, help="write replayable archive JSON")
     parser.add_argument("--replay", default=None, help="replay and compare against an archive JSON")
+    parser.add_argument("--history-jsonl", default=None,
+                        help="append one bounded compact counter record per run")
+    parser.add_argument("--benchmark-scaling", action="store_true",
+                        help="measure compile wall-clock scaling across worker counts")
     return parser
 
 
@@ -733,6 +841,21 @@ def main(argv):
                 payload["headers_total"], payload["regression_gates_total"], payload["safety_gates_total"]))
         return EXIT_OK
 
+    if args.benchmark_scaling:
+        headers = list(MANIFEST["headers"])
+        cc = os.environ.get("CC", "gcc")
+        cc_identity = toolchain_identity(cc)
+        payload = run_benchmark_scaling(headers, INCLUDE_DIR, cfg, cc, cc_identity)
+        if args.json:
+            sys.stdout.write(canonical(payload) + "\n")
+        else:
+            curve = ", ".join("%dw=%dms(x%.2f)" % (item["workers"], item["elapsed_ms"], item["speedup"])
+                              for item in payload["curve"])
+            print("[PASS] header compile scaling (%d headers, cache disabled): %s" % (
+                payload["headers_total"], curve))
+            print("max_speedup=%.2f" % payload["max_speedup"])
+        return EXIT_OK if payload["ok"] else EXIT_HEADER_COMPILE_FAILED
+
     headers = list(MANIFEST["headers"])
     manifest_digest = sha256_text(canonical(MANIFEST))
     cc = os.environ.get("CC", "gcc")
@@ -744,6 +867,21 @@ def main(argv):
     combined = compile_combined(headers, INCLUDE_DIR, cfg, cc)
     duration_ms = int((time.monotonic() - started) * 1000)
     summary = build_summary(cfg, manifest_digest, results, combined, duration_ms)
+
+    if args.history_jsonl:
+        append_history_jsonl(args.history_jsonl, {
+            "schema": "wubu-header-gate-history",
+            "manifest_digest": manifest_digest,
+            "config_fingerprint": cfg["fingerprint"],
+            "headers_total": summary["headers_total"],
+            "headers_ok": summary["headers_ok"],
+            "error_total": summary["headers_total"] - summary["headers_ok"],
+            "combined_tu_ok": summary["combined_tu_ok"],
+            "cache_hits": summary["cache_hits"],
+            "duration_ms": summary["duration_ms"],
+            "artifact_bytes": summary["artifact_bytes"],
+            "summary_digest": summary["summary_digest"],
+        }, cfg["history_max_entries"])
 
     if args.replay:
         archived, code, message = load_json_artifact(args.replay)
