@@ -111,7 +111,8 @@ typedef struct {
     double  *window_synthesis;
     double  *window_hann;
     double  *alpha;
-    double  *cos_table;
+    double  *dct_cos;
+    double  *dct_sin;
     double  *mel_filter;
     double  *input;
     uint32_t input_fill;
@@ -201,6 +202,13 @@ int    wubu_speech_ball_objective_grad(const WuBuSpeechCfg *cfg, uint32_t shell,
 double wubu_speech_fd_gradient_error(const WuBuSpeechCfg *cfg, uint32_t shell,
                                      const double *tangent,
                                      const double *target, double fd_eps);
+
+/* Orthonormal frame DCT-II / DCT-III (FFT-backed O(N log N)), exposed for
+ * numerical parity and complexity regression tests. */
+int wubu_speech_dct_forward(WuBuSpeechStream *stream,
+                            const double *input, double *output);
+int wubu_speech_dct_inverse(WuBuSpeechStream *stream,
+                            const double *input, double *output);
 
 /* Streaming front-end / codec. */
 int  wubu_speech_stream_init(WuBuSpeechStream *stream,
