@@ -149,6 +149,44 @@ void *wubu_hive_next(const WuBuHiveStore *h, WuBuHiveIter *it)
 
 /* ---------------- Persistent Elastic pthread Worker Pool inside WuBuHiveStore ---------------- */
 
+#define WUBU_HIVE_TASK_COMPUTE 0
+#define WUBU_HIVE_TASK_REDUCE  1
+
+typedef struct {
+    const double *const *grads;      /* active worker grads in stable_id order */
+    const size_t        *samples;    /* matching per-worker sample counts */
+    int                  n_active;
+    bool                 weighted;
+    double               inv_total_samples;
+    double              *agg;        /* output parameter vector [n_params] */
+} WuBuHiveReducePlan;
+
+static void hive_reduce_slice(const WuBuHiveReducePlan *plan, size_t begin, size_t end,
+                              double *out_norm_sq, bool *out_bad)
+{
+    double norm_sq = 0.0;
+    bool bad = false;
+    for (size_t i = begin; i < end; i++) {
+        double acc = 0.0;
+        bool row_bad = false;
+        for (int w = 0; w < plan->n_active; w++) {
+            double g = plan->grads[w][i];
+            if (!isfinite(g)) row_bad = true;
+            if (plan->weighted) acc += g * (double)plan->samples[w];
+            else acc += g;
+        }
+        if (row_bad) {
+            bad = true;
+            acc = 0.0;
+        }
+        double g = acc * plan->inv_total_samples;
+        plan->agg[i] = g;
+        norm_sq += g * g;
+    }
+    *out_norm_sq = norm_sq;
+    *out_bad = bad;
+}
+
 typedef struct {
     int                 stable_id;
     int                 rank;
@@ -170,6 +208,14 @@ typedef struct {
     bool                shutdown;
     bool                thread_alive;
     uint64_t            last_heartbeat_ns; /* W2500-1925: monotonic heartbeat timestamp */
+
+    /* Second phase of a hive step: reduce a disjoint parameter slice */
+    int                 task_mode;
+    const WuBuHiveReducePlan *reduce_plan;
+    size_t              reduce_begin;
+    size_t              reduce_end;
+    double              reduce_norm_sq;
+    bool                reduce_bad;
 } WuBuWorkerCell;
 
 static uint64_t hive_now_ns(void)
@@ -193,17 +239,32 @@ static void *persistent_worker_loop(void *arg)
             break;
         }
         seen = c->req_epoch;
-        wubu_hive_worker_fn fn = c->fn;
-        void *ctx = c->shared_ctx;
-        int rank = c->rank, aw = c->active_workers;
-        pthread_mutex_unlock(&c->mu);
+        if (c->task_mode == WUBU_HIVE_TASK_REDUCE) {
+            const WuBuHiveReducePlan *plan = c->reduce_plan;
+            size_t rb = c->reduce_begin, re = c->reduce_end;
+            pthread_mutex_unlock(&c->mu);
 
-        memset(c->local_grad, 0, c->n_params * sizeof(double));
-        c->local_loss = 0.0;
-        c->local_samples = 0;
-        fn(rank, aw, ctx, c->local_grad, c->n_params, &c->local_loss, &c->local_samples);
+            double norm_sq = 0.0;
+            bool bad = false;
+            hive_reduce_slice(plan, rb, re, &norm_sq, &bad);
 
-        pthread_mutex_lock(&c->mu);
+            pthread_mutex_lock(&c->mu);
+            c->reduce_norm_sq = norm_sq;
+            c->reduce_bad = bad;
+        } else {
+            wubu_hive_worker_fn fn = c->fn;
+            void *ctx = c->shared_ctx;
+            int rank = c->rank, aw = c->active_workers;
+            pthread_mutex_unlock(&c->mu);
+
+            memset(c->local_grad, 0, c->n_params * sizeof(double));
+            c->local_loss = 0.0;
+            c->local_samples = 0;
+            fn(rank, aw, ctx, c->local_grad, c->n_params, &c->local_loss, &c->local_samples);
+
+            pthread_mutex_lock(&c->mu);
+        }
+
         c->last_heartbeat_ns = hive_now_ns();
         c->done_epoch = seen;
         pthread_cond_signal(&c->cv_done);
@@ -232,6 +293,7 @@ static void stop_worker_cell(WuBuWorkerCell *c)
 int wubu_compute_hive_add_worker(WuBuComputeHive *hive)
 {
     if (!hive) return -1;
+    if (hive->cell_store.total_live >= (size_t)WUBU_HIVE_MAX_WORKERS) return -5;
     WuBuWorkerCell *cell = (WuBuWorkerCell *)wubu_hive_emit(&hive->cell_store);
     if (!cell) return -2;
     cell->stable_id  = hive->next_worker_id++;
@@ -346,17 +408,16 @@ int wubu_compute_hive_step(WuBuComputeHive *hive,
     if (!hive || !worker_fn || hive->active_workers <= 0) return -1;
     double t0_ms = hive_now_ms();
     int W = hive->active_workers;
+    if (W > WUBU_HIVE_MAX_WORKERS) W = WUBU_HIVE_MAX_WORKERS;
 
-    WuBuWorkerCell *stack_cells[32];
-    WuBuWorkerCell **cells = (W <= 32) ? stack_cells : (WuBuWorkerCell **)calloc((size_t)W, sizeof(WuBuWorkerCell *));
-    if (!cells) return -2;
-
+    WuBuWorkerCell *cells[WUBU_HIVE_MAX_WORKERS];
     int count = 0;
     WuBuHiveIter it;
     for (WuBuWorkerCell *c = (WuBuWorkerCell *)wubu_hive_first(&hive->cell_store, &it);
          c != NULL && count < W; c = (WuBuWorkerCell *)wubu_hive_next(&hive->cell_store, &it)) {
         cells[count++] = c;
     }
+    if (count <= 0) return -2;
     for (int i = 0; i < count; i++) {
         for (int j = i + 1; j < count; j++) {
             if (cells[j]->stable_id < cells[i]->stable_id) {
@@ -378,6 +439,7 @@ int wubu_compute_hive_step(WuBuComputeHive *hive,
             pthread_mutex_lock(&c->mu);
             c->rank = w; c->active_workers = count;
             c->fn = worker_fn; c->shared_ctx = shared_ctx;
+            c->task_mode = WUBU_HIVE_TASK_COMPUTE;
             c->req_epoch++;
             pthread_cond_signal(&c->cv_go);
             pthread_mutex_unlock(&c->mu);
@@ -391,17 +453,21 @@ int wubu_compute_hive_step(WuBuComputeHive *hive,
         }
     }
 
-    /* W2500-1810 & W2500-1808: Preflight non-finite guard + zero-sample worker skip.
-     * Fuse per-worker validation, weighted gradient accumulation, normalization and
-     * the gradient norm into one pass over the parameter vector. */
+    /* W2500-1810 & W2500-1808: Preflight non-finite guard + zero-sample worker skip. */
     size_t total_active = 0;
     double total_loss = 0.0;
     size_t total_samples = 0;
+    const double *grad_ptrs[WUBU_HIVE_MAX_WORKERS];
+    size_t sample_counts[WUBU_HIVE_MAX_WORKERS];
+    WuBuWorkerCell *active_cells[WUBU_HIVE_MAX_WORKERS];
     for (int w = 0; w < count; w++) {
         if (cells[w]->local_samples == 0) {
             hive->zero_sample_skips++;
             continue;
         }
+        grad_ptrs[total_active]     = cells[w]->local_grad;
+        sample_counts[total_active] = cells[w]->local_samples;
+        active_cells[total_active]  = cells[w];
         total_active++;
         total_loss    += cells[w]->local_loss;
         total_samples += cells[w]->local_samples;
@@ -415,41 +481,53 @@ int wubu_compute_hive_step(WuBuComputeHive *hive,
         hive->sync_rounds++;
         hive->last_step_ms = hive_now_ms() - t0_ms;
         if (out_avg_loss) *out_avg_loss = 0.0;
-        if (cells != stack_cells) free(cells);
         return 0;
     }
 
     double inv_s = 1.0 / (double)total_samples;
-    const bool weighted = (hive->weight_mode == (int)WUBU_HIVE_WEIGHT_SAMPLE_WEIGHTED);
+    size_t n_params = hive->n_params;
+    WuBuHiveReducePlan plan;
+    plan.grads             = grad_ptrs;
+    plan.samples           = sample_counts;
+    plan.n_active          = (int)total_active;
+    plan.weighted          = (hive->weight_mode == (int)WUBU_HIVE_WEIGHT_SAMPLE_WEIGHTED);
+    plan.inv_total_samples = inv_s;
+    plan.agg               = hive->agg_grad;
+
     bool bad = false;
     double norm_sq = 0.0;
-    size_t n_params = hive->n_params;
-    for (size_t i = 0; i < n_params; i++) {
-        double acc = 0.0;
-        bool row_bad = false;
-        if (weighted) {
-            for (int w = 0; w < count; w++) {
-                if (cells[w]->local_samples == 0) continue;
-                double g = cells[w]->local_grad[i];
-                if (!isfinite(g)) row_bad = true;
-                acc += g * (double)cells[w]->local_samples;
-            }
-        } else {
-            for (int w = 0; w < count; w++) {
-                if (cells[w]->local_samples == 0) continue;
-                double g = cells[w]->local_grad[i];
-                if (!isfinite(g)) row_bad = true;
-                acc += g;
-            }
+    if (total_active == 1) {
+        hive_reduce_slice(&plan, 0, n_params, &norm_sq, &bad);
+    } else {
+        /* Second phase: reduce disjoint parameter slices on the persistent workers
+         * so the whole-group reduction runs with W-way memory parallelism while the
+         * per-element worker summation order stays identical to the serial pass. */
+        size_t base = n_params / total_active;
+        size_t rem  = n_params % total_active;
+        size_t off = 0;
+        for (size_t w = 0; w < total_active; w++) {
+            size_t len = base + (w < rem ? 1u : 0u);
+            WuBuWorkerCell *c = active_cells[w];
+            pthread_mutex_lock(&c->mu);
+            c->task_mode = WUBU_HIVE_TASK_REDUCE;
+            c->reduce_plan = &plan;
+            c->reduce_begin = off;
+            c->reduce_end = off + len;
+            c->req_epoch++;
+            pthread_cond_signal(&c->cv_go);
+            pthread_mutex_unlock(&c->mu);
+            off += len;
         }
-        if (row_bad) {
-            bad = true;
-            acc = 0.0;
+        for (size_t w = 0; w < total_active; w++) {
+            WuBuWorkerCell *c = active_cells[w];
+            pthread_mutex_lock(&c->mu);
+            while (c->done_epoch < c->req_epoch) pthread_cond_wait(&c->cv_done, &c->mu);
+            norm_sq += c->reduce_norm_sq;
+            if (c->reduce_bad) bad = true;
+            pthread_mutex_unlock(&c->mu);
         }
-        double g = acc * inv_s;
-        hive->agg_grad[i] = g;
-        norm_sq += g * g;
     }
+
     for (int w = 0; w < count; w++) {
         if (cells[w]->local_samples != 0 && !isfinite(cells[w]->local_loss)) bad = true;
     }
@@ -457,7 +535,6 @@ int wubu_compute_hive_step(WuBuComputeHive *hive,
         hive->nonfinite_aborts++;
         memset(hive->agg_grad, 0, n_params * sizeof(double));
         hive->last_step_ms = hive_now_ms() - t0_ms;
-        if (cells != stack_cells) free(cells);
         return -5;
     }
 
@@ -467,7 +544,6 @@ int wubu_compute_hive_step(WuBuComputeHive *hive,
     hive->sync_rounds++;
     hive->last_step_ms   = hive_now_ms() - t0_ms;
     if (out_avg_loss) *out_avg_loss = hive->last_loss;
-    if (cells != stack_cells) free(cells);
     return 0;
 }
 

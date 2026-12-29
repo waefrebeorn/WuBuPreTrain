@@ -118,7 +118,7 @@ Zero third-party dependencies. Strictly portable `-std=c11 -O2 -Wall -Wextra -We
 | **0** | `WuBuRegister` (`src/wubu_register.c`) | Values ↔ 64-bit registers | Exact IEEE-754 `f16`, `4×16` / `8×8` symmetric & asymmetric group quantization, `WuBuPackedMatrixF16` |
 | **1** | `WuBuTiling` (`src/wubu_tiling.c`) | Tensors ↔ L1 cache tiles | Quadtree Z-order & Row-Major tiling, **4×8 AVX2+FMA** + portable **4×4 C11** GEMM microkernels (**54.1 GFLOPS** single-core), `WuBuNamedBudget` |
 | **2** | `WuBuSpace` (`src/wubu_space.c`) | Representations ↔ Nested Poincaré Balls `B_{c_i}^{d_i}` | Exact `WuBuMath` geometry: closed-form Thomas gyration, non-origin `exp_x`/`log_x`, parallel transport, Klein-Poincaré Einstein midpoint, Cayley `SO(d)` rotations (`||R^T R - I||_F ~ 2e-15`), learnable curvatures, Riemannian Adam |
-| **3** | `WuBuHive` (`src/wubu_hive.c`) | Compute ↔ Multi-core workers | **Persistent `pthread` worker pool** (condvar epoch barrier), stable-address `WuBuHiveStore` with generation counters, O(1) live elastic worker drop/join, checkpointing |
+| **3** | `WuBuHive` (`src/wubu_hive.c`) | Compute ↔ Multi-core workers | **Persistent `pthread` worker pool** (condvar epoch barrier), stable-address `WuBuHiveStore` with generation counters, O(1) live elastic worker drop/join, two-phase **parallel parameter-slice gradient reduction** (bitwise-identical to serial), checkpointing — [`docs/WUBU_HIVE.md`](docs/WUBU_HIVE.md) |
 | **Opt** | `WuBuOpt` (`src/wubu_opt.c`) | Gradients & schedules | WaefreBeorn's `WuBuMath` primitives: `WuBuHoloGrad` (`g = q·2π + r`), conformal hyperbolic tangent clipping `wubu_hclip_tangent`, linear warmup + cosine LR `wubu_lr_warmup_cosine` |
 
 ---
