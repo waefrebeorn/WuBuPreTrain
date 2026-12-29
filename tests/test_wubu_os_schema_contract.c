@@ -408,6 +408,7 @@ int main(int argc, char **argv)
                                       "changed_enum_values") && f_changed;
 
     WuBuOSSchemaFieldSpec five_fields[5];
+    memset(five_fields, 0, sizeof(five_fields));
     changed = base_schema(five_fields);
     snprintf(five_fields[4].name, sizeof(five_fields[4].name), "recursive");
     snprintf(five_fields[4].description, sizeof(five_fields[4].description),
