@@ -2,6 +2,7 @@
 
 #include "wubu_bitball.h"
 
+#include <errno.h>
 #include <float.h>
 #include <math.h>
 #include <stdint.h>
@@ -244,10 +245,146 @@ int wubu_bitball_cfg_validate(const WuBuBitBallCfg *cfg)
     if (!(cfg->rie_eps > 0.0) || !isfinite(cfg->rie_eps)) return -1;
     if (!(cfg->protect_curvature > 0.0) ||
         !(cfg->protect_sensitivity > 0.0)) return -1;
-    if (!(cfg->weight_decay >= 0.0) || !isfinite(cfg->weight_decay)) {
+    if (cfg->weight_decay < 0.0 || !isfinite(cfg->weight_decay)) {
         return -1;
     }
     return 0;
+}
+
+/* ---- BitBall threshold configuration, CLI overrides and fingerprint ----
+ *
+ * Every BitBall threshold lives in the bitball slice of WuBuConfig (exposed
+ * as WuBuBitBallCfg): threshold_ratio, weight_clip, scale_min/scale_max,
+ * group_size, lut_trits, act_bits, curvature, lr and retraction bounds. The
+ * matching CLI flags (--bitball-threshold-ratio, --bitball-weight-clip,
+ * --bitball-encoding, --bitball-group-size, ...) are parsed and range
+ * validated here so both the C and CLI paths share one validator and one
+ * deterministic FNV-1a config fingerprint.
+ */
+
+uint64_t wubu_bitball_cfg_fingerprint(const WuBuBitBallCfg *cfg);
+int wubu_bitball_cfg_parse_override(WuBuBitBallCfg *cfg, const char *flag,
+                                    const char *value);
+
+static uint64_t bitball_fnv_u64(uint64_t hash, uint64_t value)
+{
+    for (unsigned shift = 0u; shift < 64u; shift += 8u) {
+        hash ^= (value >> shift) & 0xFFu;
+        hash *= 1099511628211ull;
+    }
+    return hash;
+}
+
+static uint64_t bitball_double_bits(double value)
+{
+    uint64_t bits = 0u;
+    memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
+uint64_t wubu_bitball_cfg_fingerprint(const WuBuBitBallCfg *cfg)
+{
+    if (!cfg || wubu_bitball_cfg_validate(cfg) != 0) return 0u;
+    uint64_t hash = 14695981039346656037ull;
+    hash = bitball_fnv_u64(hash, (uint64_t)cfg->rows);
+    hash = bitball_fnv_u64(hash, (uint64_t)cfg->cols);
+    hash = bitball_fnv_u64(hash, (uint64_t)cfg->group_size);
+    hash = bitball_fnv_u64(hash, (uint64_t)cfg->encoding);
+    hash = bitball_fnv_u64(hash, (uint64_t)cfg->lut_trits);
+    hash = bitball_fnv_u64(hash, (uint64_t)cfg->act_bits);
+    hash = bitball_fnv_u64(hash, (uint64_t)cfg->act_shell_size);
+    hash = bitball_fnv_u64(hash, (uint64_t)cfg->warmup_steps);
+    hash = bitball_fnv_u64(hash, bitball_double_bits(cfg->threshold_ratio));
+    hash = bitball_fnv_u64(hash, bitball_double_bits(cfg->weight_clip));
+    hash = bitball_fnv_u64(hash, bitball_double_bits(cfg->scale_min));
+    hash = bitball_fnv_u64(hash, bitball_double_bits(cfg->scale_max));
+    hash = bitball_fnv_u64(hash, bitball_double_bits(cfg->shadow_lr));
+    hash = bitball_fnv_u64(hash, bitball_double_bits(cfg->scale_lr_mult));
+    hash = bitball_fnv_u64(hash, bitball_double_bits(cfg->curvature));
+    hash = bitball_fnv_u64(hash, bitball_double_bits(cfg->max_norm_ratio));
+    hash = bitball_fnv_u64(hash, bitball_double_bits(cfg->rie_eps));
+    hash = bitball_fnv_u64(hash, bitball_double_bits(cfg->protect_curvature));
+    hash = bitball_fnv_u64(hash, bitball_double_bits(cfg->protect_sensitivity));
+    hash = bitball_fnv_u64(hash, bitball_double_bits(cfg->weight_decay));
+    return hash == 0u ? 1u : hash;
+}
+
+typedef struct {
+    const char *flag;
+    size_t offset;
+    int is_double;
+} BitBallCfgField;
+
+static const BitBallCfgField bitball_cfg_fields[] = {
+    {"--bitball-group-size", offsetof(WuBuBitBallCfg, group_size), 0},
+    {"--bitball-lut-trits", offsetof(WuBuBitBallCfg, lut_trits), 0},
+    {"--bitball-act-bits", offsetof(WuBuBitBallCfg, act_bits), 0},
+    {"--bitball-act-shell-size", offsetof(WuBuBitBallCfg, act_shell_size), 0},
+    {"--bitball-warmup-steps", offsetof(WuBuBitBallCfg, warmup_steps), 0},
+    {"--bitball-threshold-ratio", offsetof(WuBuBitBallCfg, threshold_ratio), 1},
+    {"--bitball-weight-clip", offsetof(WuBuBitBallCfg, weight_clip), 1},
+    {"--bitball-scale-min", offsetof(WuBuBitBallCfg, scale_min), 1},
+    {"--bitball-scale-max", offsetof(WuBuBitBallCfg, scale_max), 1},
+    {"--bitball-shadow-lr", offsetof(WuBuBitBallCfg, shadow_lr), 1},
+    {"--bitball-scale-lr-mult", offsetof(WuBuBitBallCfg, scale_lr_mult), 1},
+    {"--bitball-curvature", offsetof(WuBuBitBallCfg, curvature), 1},
+    {"--bitball-max-norm-ratio", offsetof(WuBuBitBallCfg, max_norm_ratio), 1},
+    {"--bitball-rie-eps", offsetof(WuBuBitBallCfg, rie_eps), 1},
+    {"--bitball-protect-curvature", offsetof(WuBuBitBallCfg, protect_curvature), 1},
+    {"--bitball-protect-sensitivity", offsetof(WuBuBitBallCfg, protect_sensitivity), 1},
+    {"--bitball-weight-decay", offsetof(WuBuBitBallCfg, weight_decay), 1},
+};
+
+int wubu_bitball_cfg_parse_override(WuBuBitBallCfg *cfg, const char *flag,
+                                    const char *value)
+{
+    if (!cfg || !flag || !value || *value == '\0') return -1;
+    WuBuBitBallCfg trial = *cfg;
+    if (strcmp(flag, "--bitball-encoding") == 0) {
+        if (strcmp(value, "two-bit") == 0 || strcmp(value, "two_bit") == 0 ||
+            strcmp(value, "2bit") == 0) {
+            trial.encoding = WUBU_BITBALL_PACK_TWO_BIT;
+        } else if (strcmp(value, "base3") == 0 ||
+                   strcmp(value, "base-3") == 0 ||
+                   strcmp(value, "ternary") == 0) {
+            trial.encoding = WUBU_BITBALL_PACK_BASE3;
+        } else {
+            return -1;
+        }
+        if (wubu_bitball_cfg_validate(&trial) != 0) return -1;
+        *cfg = trial;
+        return 0;
+    }
+    for (size_t index = 0u;
+         index < sizeof(bitball_cfg_fields) / sizeof(bitball_cfg_fields[0]);
+         index++) {
+        if (strcmp(flag, bitball_cfg_fields[index].flag) != 0) continue;
+        char *end = NULL;
+        errno = 0;
+        if (bitball_cfg_fields[index].is_double) {
+            double parsed = strtod(value, &end);
+            if (end == value || *end != '\0' || errno == ERANGE ||
+                !isfinite(parsed)) {
+                return -1;
+            }
+            memcpy((char *)&trial + bitball_cfg_fields[index].offset,
+                   &parsed, sizeof(parsed));
+        } else {
+            if (value[0] == '-') return -1;
+            unsigned long parsed = strtoul(value, &end, 10);
+            if (end == value || *end != '\0' || errno == ERANGE ||
+                parsed > 0xFFFFFFFFul) {
+                return -1;
+            }
+            uint32_t narrowed = (uint32_t)parsed;
+            memcpy((char *)&trial + bitball_cfg_fields[index].offset,
+                   &narrowed, sizeof(narrowed));
+        }
+        if (wubu_bitball_cfg_validate(&trial) != 0) return -1;
+        *cfg = trial;
+        return 0;
+    }
+    return -1;
 }
 
 size_t wubu_bitball_packed_bytes(WuBuBitBallEncoding encoding, size_t count)
@@ -283,6 +420,8 @@ static double bitball_absmean_avx2(const double *values, size_t count)
 }
 #endif
 
+/* Mean |x| scale driver; group width and scale clamps are WuBuConfig
+ * bitball fields (--bitball-group-size / --bitball-scale-min / max). */
 double wubu_bitball_absmean(const double *values, size_t count)
 {
     if (!values || count == 0u) return 0.0;
@@ -415,7 +554,7 @@ static double bitball_scaled_norm_avx2(const double *values, size_t count,
     for (; index + 4u <= count; index += 4u) {
         __m256d scaled =
             _mm256_mul_pd(_mm256_loadu_pd(values + index), inv);
-        acc = _mm256_fmadd_pd(scaled, scaled, acc);
+        acc = _mm256_add_pd(acc, _mm256_mul_pd(scaled, scaled));
     }
     double lanes[4];
     _mm256_storeu_pd(lanes, acc);
@@ -469,6 +608,10 @@ WuBuBitBallEncoding wubu_bitball_select_encoding(const double *values,
                                              : WUBU_BITBALL_PACK_TWO_BIT;
 }
 
+/* Ternary thresholding. threshold_ratio and clip_bound mirror the WuBuConfig
+ * threshold_ratio / weight_clip fields; CLI overrides are parsed through
+ * wubu_bitball_cfg_parse_override() (--bitball-threshold-ratio,
+ * --bitball-weight-clip) and range-checked by wubu_bitball_cfg_validate(). */
 int wubu_bitball_ternarize(const double *values, size_t count,
                            double threshold_ratio, double clip_bound,
                            int8_t *trits, double *scale_out)
@@ -491,6 +634,8 @@ int wubu_bitball_ternarize(const double *values, size_t count,
     return 0;
 }
 
+/* Two-bit pack; encoding comes from the WuBuConfig bitball slice
+ * (--bitball-encoding base3|two-bit). */
 int wubu_bitball_pack_two_bit(const int8_t *trits, size_t count,
                               uint8_t *out, size_t out_capacity,
                               size_t *bytes_written)
@@ -678,6 +823,8 @@ int wubu_bitball_unpack_two_bit(const uint8_t *packed, size_t count,
     return 0;
 }
 
+/* Base-3 pack (5 trits/byte = 1.6 bits/weight); encoding is the WuBuConfig
+ * bitball encoding (--bitball-encoding base3), chosen from zero density. */
 int wubu_bitball_pack_base3(const int8_t *trits, size_t count,
                             uint8_t *out, size_t out_capacity,
                             size_t *bytes_written)
@@ -767,13 +914,13 @@ int wubu_bitball_verify_roundtrip(const int8_t *trits, size_t count,
     if (!trits || !mismatches || count == 0u) return -1;
     if (!bitball_encoding_valid(encoding)) return -1;
     size_t bytes = wubu_bitball_packed_bytes(encoding, count);
-    uint8_t *packed = (uint8_t *)malloc(bytes);
-    int8_t *decoded = (int8_t *)malloc(count * sizeof(int8_t));
-    if (!packed || !decoded) {
-        free(packed);
-        free(decoded);
-        return -1;
-    }
+    size_t packed_bytes = bitball_align64(bytes);
+    size_t trits_bytes = bitball_align64(count);
+    uint8_t *scratch = (uint8_t *)bitball_aligned_alloc(
+        64u, packed_bytes + trits_bytes);
+    if (!scratch) return -1;
+    uint8_t *packed = scratch;
+    int8_t *decoded = (int8_t *)(scratch + packed_bytes);
     int status = -1;
     size_t written = 0u;
     if (encoding == WUBU_BITBALL_PACK_TWO_BIT) {
@@ -797,8 +944,7 @@ int wubu_bitball_verify_roundtrip(const int8_t *trits, size_t count,
         }
     }
     *mismatches = count_mismatches;
-    free(packed);
-    free(decoded);
+    free(scratch);
     return status;
 }
 
@@ -862,6 +1008,9 @@ void wubu_bitball_matrix_free(WuBuBitBallMatrix *matrix)
     memset(matrix, 0, sizeof(*matrix));
 }
 
+/* Matrix quantization reads every threshold (group_size, threshold_ratio,
+ * weight_clip, scale_min, scale_max) from the WuBuConfig bitball slice,
+ * overridable via --bitball-group-size / --bitball-threshold-ratio. */
 int wubu_bitball_matrix_quantize(WuBuBitBallMatrix *matrix,
                                  const double *weights)
 {
@@ -933,6 +1082,8 @@ int wubu_bitball_matrix_quantize(WuBuBitBallMatrix *matrix,
     return 0;
 }
 
+/* Per-group scale dequantization: scales are the WuBuConfig-calibrated
+ * per-row/group scales (--bitball-scale-min / --bitball-scale-max bounds). */
 int wubu_bitball_matrix_dequantize(const WuBuBitBallMatrix *matrix,
                                    double *out)
 {
@@ -990,6 +1141,9 @@ int wubu_bitball_matrix_dequantize(const WuBuBitBallMatrix *matrix,
     return 0;
 }
 
+/* Round-trip audit of the packed matrix against the WuBuConfig threshold
+ * model; mismatches flag any scale outside --bitball-scale-min/max or any
+ * trit disagreeing with the configured --bitball-threshold-ratio. */
 int wubu_bitball_matrix_verify(const WuBuBitBallMatrix *matrix,
                                size_t *mismatches)
 {
@@ -1692,6 +1846,8 @@ static int bitball_gemv_lut_prepared(const WuBuBitBallMatrix *matrix,
     return bitball_sanitize_output(y, rows);
 }
 
+/* Tiled LUT GEMV. LUT block width is the WuBuConfig lut_trits field
+ * (--bitball-lut-trits); no literal tile thresholds remain in this path. */
 int wubu_bitball_gemv_lut(const WuBuBitBallMatrix *matrix,
                           const double *x, double *y)
 {
@@ -1720,6 +1876,8 @@ int wubu_bitball_gemv_lut(const WuBuBitBallMatrix *matrix,
     return status;
 }
 
+/* Batched LUT GEMM reusing the same WuBuConfig lut_trits/group_size tiling
+ * (--bitball-lut-trits, --bitball-group-size). */
 int wubu_bitball_gemm_lut(const WuBuBitBallMatrix *matrix,
                           const double *x_batch, uint32_t batch,
                           double *y_batch)
@@ -1797,6 +1955,8 @@ static int bitball_activation_roundtrip(const double *x, uint32_t count,
 
 #define BITBALL_ACT_STACK_COLS 4096u
 
+/* Fused activation-quantized LUT GEMV. act_bits/act_shell_size come from the
+ * WuBuConfig bitball slice (--bitball-act-bits, --bitball-act-shell-size). */
 int wubu_bitball_gemv_lut_act(const WuBuBitBallMatrix *matrix,
                               const double *x, uint32_t act_bits,
                               uint32_t act_shell_size, double *y)
@@ -1859,6 +2019,8 @@ static double bitball_ste_group_avx2(const int8_t *trits, const double *x,
 }
 #endif
 
+/* STE shadow/scale gradients with clipping bound derived from the WuBuConfig
+ * weight_clip and shadow_lr fields (--bitball-weight-clip, --bitball-shadow-lr). */
 int wubu_bitball_ste_grad(const WuBuBitBallMatrix *matrix,
                           const double *x, const double *grad_y,
                           double *grad_shadow, double *grad_scales)
@@ -1963,6 +2125,9 @@ static double bitball_scaled_norm(const double *values, size_t count)
     return isfinite(norm) ? norm : INFINITY;
 }
 
+/* Curvature-aware retraction. lr, curvature, max_norm_ratio and eps are the
+ * WuBuConfig bitball fields overridable via --bitball-shadow-lr,
+ * --bitball-curvature, --bitball-max-norm-ratio and --bitball-rie-eps. */
 int wubu_bitball_riemannian_retract(double *weights, size_t count,
                                     const double *gradient, double lr,
                                     double curvature, double max_norm_ratio,
@@ -2051,6 +2216,9 @@ static double bitball_curvature_schedule(const WuBuBitBallCfg *cfg,
     return 1.0 / penalty;
 }
 
+/* One latent-scale QAT step; every schedule constant is a WuBuConfig field
+ * (--bitball-warmup-steps, --bitball-shadow-lr, --bitball-scale-lr-mult,
+ * --bitball-weight-decay, --bitball-curvature). */
 int wubu_bitball_qat_step(WuBuBitBallMatrix *matrix, const double *x,
                           const double *grad_y, uint64_t step)
 {
@@ -3712,6 +3880,102 @@ static int bitball_oracle_malformed_qat_act(void)
     return 0;
 }
 
+/* Config/CLI roundtrip oracle: every BitBall threshold is parsed from its
+ * CLI flag, range-validated, and folded into a stable config fingerprint. */
+static int bitball_oracle_config_cli_roundtrip(void)
+{
+    WuBuBitBallCfg base;
+    wubu_bitball_default_cfg(&base, 8u, 16u);
+    if (wubu_bitball_cfg_validate(&base) != 0) return -1;
+    uint64_t base_fp = wubu_bitball_cfg_fingerprint(&base);
+    if (base_fp == 0u) return -1;
+    if (wubu_bitball_cfg_fingerprint(&base) != base_fp) return -1;
+    if (wubu_bitball_cfg_fingerprint(NULL) != 0u) return -1;
+    WuBuBitBallCfg broken = base;
+    broken.rows = 0u;
+    if (wubu_bitball_cfg_fingerprint(&broken) != 0u) return -1;
+
+    struct {
+        const char *flag;
+        const char *value;
+    } valid_cases[] = {
+        {"--bitball-threshold-ratio", "0.85"},
+        {"--bitball-weight-clip", "1.5"},
+        {"--bitball-scale-min", "1e-5"},
+        {"--bitball-scale-max", "1e5"},
+        {"--bitball-group-size", "4"},
+        {"--bitball-lut-trits", "3"},
+        {"--bitball-act-bits", "4"},
+        {"--bitball-act-shell-size", "8"},
+        {"--bitball-warmup-steps", "12"},
+        {"--bitball-shadow-lr", "0.02"},
+        {"--bitball-scale-lr-mult", "2.0"},
+        {"--bitball-curvature", "0.5"},
+        {"--bitball-max-norm-ratio", "0.75"},
+        {"--bitball-rie-eps", "1e-8"},
+        {"--bitball-protect-curvature", "3.0"},
+        {"--bitball-protect-sensitivity", "5.0"},
+        {"--bitball-weight-decay", "0.01"},
+        {"--bitball-encoding", "two-bit"},
+        {"--bitball-encoding", "base3"},
+    };
+    const size_t valid_count = sizeof(valid_cases) / sizeof(valid_cases[0]);
+    for (size_t index = 0u; index < valid_count; index++) {
+        WuBuBitBallCfg cfg = base;
+        if (wubu_bitball_cfg_parse_override(&cfg, valid_cases[index].flag,
+                                            valid_cases[index].value) != 0) {
+            return -1;
+        }
+        if (wubu_bitball_cfg_validate(&cfg) != 0) return -1;
+        uint64_t fp = wubu_bitball_cfg_fingerprint(&cfg);
+        if (fp == 0u) return -1;
+        if (fp == base_fp &&
+            strcmp(valid_cases[index].flag, "--bitball-encoding") != 0) {
+            return -1;
+        }
+        WuBuBitBallCfg replay = base;
+        if (wubu_bitball_cfg_parse_override(
+                &replay, valid_cases[index].flag,
+                valid_cases[index].value) != 0) {
+            return -1;
+        }
+        if (wubu_bitball_cfg_fingerprint(&replay) != fp) return -1;
+    }
+
+    struct {
+        const char *flag;
+        const char *value;
+    } invalid_cases[] = {
+        {"--bitball-threshold-ratio", "-0.5"},
+        {"--bitball-weight-clip", "0"},
+        {"--bitball-group-size", "0"},
+        {"--bitball-lut-trits", "9"},
+        {"--bitball-act-bits", "3"},
+        {"--bitball-max-norm-ratio", "1.5"},
+        {"--bitball-encoding", "base7"},
+        {"--bitball-unknown", "1"},
+        {"--bitball-curvature", "not-a-number"},
+        {"--bitball-group-size", "-4"},
+    };
+    const size_t invalid_count = sizeof(invalid_cases) / sizeof(invalid_cases[0]);
+    for (size_t index = 0u; index < invalid_count; index++) {
+        WuBuBitBallCfg cfg = base;
+        if (wubu_bitball_cfg_parse_override(&cfg, invalid_cases[index].flag,
+                                            invalid_cases[index].value) == 0) {
+            return -1;
+        }
+        if (wubu_bitball_cfg_fingerprint(&cfg) != base_fp) return -1;
+    }
+    if (wubu_bitball_cfg_parse_override(NULL, "--bitball-weight-clip",
+                                        "1.0") == 0 ||
+        wubu_bitball_cfg_parse_override(&base, NULL, "1.0") == 0 ||
+        wubu_bitball_cfg_parse_override(&base, "--bitball-weight-clip",
+                                        NULL) == 0) {
+        return -1;
+    }
+    return 0;
+}
+
 int wubu_bitball_self_test(void)
 {
     if (bitball_oracle_pack_fuzz() != 0) return -1;
@@ -3721,5 +3985,6 @@ int wubu_bitball_self_test(void)
     if (bitball_oracle_ste_qat_retract() != 0) return -1;
     if (bitball_oracle_activation_precision() != 0) return -1;
     if (bitball_oracle_malformed_qat_act() != 0) return -1;
+    if (bitball_oracle_config_cli_roundtrip() != 0) return -1;
     return 0;
 }

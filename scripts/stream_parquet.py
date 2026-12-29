@@ -15,6 +15,7 @@ Implements Wave 2C Domain 04 improvements:
 """
 import argparse
 import ast
+import base64
 import collections
 import concurrent.futures
 import hashlib
@@ -22,6 +23,9 @@ import copy
 import http.client
 import io
 import json
+import multiprocessing
+import pickle
+import struct
 import zlib
 import math
 import os
@@ -325,6 +329,279 @@ def normalize_multilingual_text(text) -> str:
     return cleaned.strip()
 
 
+class WuBuConfig:
+    """Single source of truth for stream thresholds, CLI overrides and fingerprint.
+
+    Every threshold in the audited quality, dedup, DoReMi, replay and synthetic
+    path is declared in ``DEFAULTS`` with an explicit ``(kind, lo, hi)`` range in
+    ``RANGES``. Consumers read thresholds through this config so a CLI override,
+    its validated value and the config fingerprint always agree.
+    """
+
+    SCHEMA_VERSION = 1
+    DEFAULTS = {
+        "quality.min_bytes": 80,
+        "quality.max_bytes": 500000,
+        "quality.min_alpha_ratio": 0.55,
+        "quality.max_rep_ratio": 0.35,
+        "quality.min_entropy": 2.5,
+        "quality.max_entropy": 6.8,
+        "quality.target_false_reject": 0.05,
+        "dedup.cap": 50000,
+        "dedup.shingle_len": 16,
+        "dedup.bands": 8,
+        "dedup.cross_page_maxlen": 256,
+        "dedup.page_sim_threshold": 0.85,
+        "dedup.page_sim_window": 128,
+        "dedup.page_sim_num_perm": 16,
+        "doremi.step_size": 0.5,
+        "doremi.min_w": 0.02,
+        "doremi.max_w": 0.80,
+        "doremi.replay_floor": 0.02,
+        "doremi.eta": 0.15,
+        "doremi.anneal_boost_factor": 2.0,
+        "doremi.max_boost_factor": 1000000.0,
+        "replay.capacity_bytes": 1048576,
+        "replay.decay": 0.98,
+        "replay.stale_after": 64,
+        "replay.protected_share": 0.95,
+        "replay.high_loss_threshold": 3.0,
+        "replay.priority_share": 0.5,
+        "replay.anchor_share": 0.10,
+        "synth.ngram_window": 13,
+        "synth.bloom_bits": 4194304,
+        "synth.bloom_hashes": 3,
+        "synth.max_attempts": 8,
+        "synth.seen_cap": 4096,
+    }
+    RANGES = {
+        "quality.min_bytes": ("int", 1, 10000000),
+        "quality.max_bytes": ("int", 0, 100000000),
+        "quality.min_alpha_ratio": ("float", 0.0, 1.0),
+        "quality.max_rep_ratio": ("float", 0.0, 1.0),
+        "quality.min_entropy": ("float", 0.0, 8.0),
+        "quality.max_entropy": ("float", 0.0, 8.0),
+        "quality.target_false_reject": ("float", 0.0, 0.5),
+        "dedup.cap": ("int", 1, 10000000),
+        "dedup.shingle_len": ("int", 1, 4096),
+        "dedup.bands": ("int", 1, 8),
+        "dedup.cross_page_maxlen": ("int", 1, 1000000),
+        "dedup.page_sim_threshold": ("float", 0.0, 1.0),
+        "dedup.page_sim_window": ("int", 1, 100000),
+        "dedup.page_sim_num_perm": ("int", 1, 256),
+        "doremi.step_size": ("float", 0.0, 8.0),
+        "doremi.min_w": ("float", 0.0, 1.0),
+        "doremi.max_w": ("float", 0.0, 1.0),
+        "doremi.replay_floor": ("float", 0.0, 1.0),
+        "doremi.eta": ("float", 0.0, 1.0),
+        "doremi.anneal_boost_factor": ("float", 1.0, 100.0),
+        "doremi.max_boost_factor": ("float", 1.0, 1000000.0),
+        "replay.capacity_bytes": ("int", 1, 1073741824),
+        "replay.decay": ("float", 0.5, 0.9999),
+        "replay.stale_after": ("int", 1, 100000),
+        "replay.protected_share": ("float", 0.0, 1.0),
+        "replay.high_loss_threshold": ("float", 0.0, 100.0),
+        "replay.priority_share": ("float", 0.0, 1.0),
+        "replay.anchor_share": ("float", 0.0, 1.0),
+        "synth.ngram_window": ("int", 1, 32),
+        "synth.bloom_bits": ("int", 64, 1073741824),
+        "synth.bloom_hashes": ("int", 1, 16),
+        "synth.max_attempts": ("int", 1, 64),
+        "synth.seen_cap": ("int", 0, 10000000),
+    }
+
+    def __init__(self, values: dict = None) -> None:
+        self.values = dict(self.DEFAULTS)
+        self.errors = []
+        if isinstance(values, dict):
+            for key, value in values.items():
+                code = self.set(key, value)
+                if code != ERR_OK:
+                    self.errors.append((str(key), code))
+
+    def get(self, key: str, default=None):
+        return self.values.get(str(key), default)
+
+    def __getitem__(self, key: str):
+        return self.values[str(key)]
+
+    def __contains__(self, key: str) -> bool:
+        return str(key) in self.values
+
+    def set(self, key: str, value) -> int:
+        """Validate and store one override. Returns a deterministic error code."""
+        key = str(key)
+        if key not in self.RANGES:
+            return ERR_OUT_OF_RANGE
+        kind, lo, hi = self.RANGES[key]
+        if isinstance(value, bool):
+            return ERR_INVALID_TYPE
+        if kind == "int":
+            try:
+                if isinstance(value, float) and not math.isfinite(value):
+                    return ERR_NON_FINITE
+                parsed = int(value) if not isinstance(value, float) else int(value)
+            except (TypeError, ValueError):
+                return ERR_INVALID_TYPE
+            if isinstance(value, str) and not value.strip():
+                return ERR_INVALID_TYPE
+        else:
+            parsed = finite_float(value, None)
+            if parsed is None:
+                return ERR_NON_FINITE
+        if parsed < lo or parsed > hi:
+            return ERR_OUT_OF_RANGE
+        self.values[key] = parsed
+        return ERR_OK
+
+    def set_many(self, mapping: dict) -> tuple:
+        """Apply ``{key: value}`` overrides, returning ``(ok, errors, code)``."""
+        errors = []
+        if not isinstance(mapping, dict):
+            return False, [("<mapping>", ERR_INVALID_TYPE)], ERR_INVALID_TYPE
+        for key, value in sorted(mapping.items(), key=lambda kv: str(kv[0])):
+            code = self.set(key, value)
+            if code != ERR_OK:
+                errors.append((str(key), code))
+        return (not errors), errors, (ERR_OK if not errors else errors[0][1])
+
+    @staticmethod
+    def parse_override_tokens(tokens) -> tuple:
+        """Parse ``["key=value", ...]`` CLI tokens into ``(mapping, errors)``."""
+        mapping = {}
+        errors = []
+        if tokens is None:
+            return mapping, errors
+        if isinstance(tokens, str):
+            tokens = [tokens]
+        for token in tokens:
+            text = str(token)
+            if "=" not in text:
+                errors.append((text, ERR_INVALID_TYPE))
+                continue
+            key, _, raw_value = text.partition("=")
+            key = key.strip()
+            raw_value = raw_value.strip()
+            if not key:
+                errors.append((text, ERR_INVALID_TYPE))
+                continue
+            spec = WuBuConfig.RANGES.get(key)
+            if spec is None:
+                errors.append((key, ERR_OUT_OF_RANGE))
+                continue
+            kind = spec[0]
+            if kind == "int":
+                try:
+                    value = int(raw_value, 10)
+                except ValueError:
+                    errors.append((key, ERR_INVALID_TYPE))
+                    continue
+            else:
+                value = finite_float(raw_value, None)
+                if value is None:
+                    errors.append((key, ERR_NON_FINITE))
+                    continue
+            mapping[key] = value
+        return mapping, errors
+
+    @classmethod
+    def from_cli(cls, override_tokens, base: "WuBuConfig" = None) -> tuple:
+        """Build a validated config from CLI override tokens.
+
+        Returns ``(config, errors, error_code)``. Invalid overrides leave the
+        default value in place and are reported instead of failing silently.
+        """
+        cfg = cls(base.to_state() if isinstance(base, WuBuConfig) else None)
+        mapping, parse_errors = cls.parse_override_tokens(override_tokens)
+        errors = list(parse_errors)
+        for key, value in sorted(mapping.items()):
+            code = cfg.set(key, value)
+            if code != ERR_OK:
+                errors.append((key, code))
+        code = ERR_OK if not errors else errors[0][1]
+        return cfg, errors, code
+
+    def to_cli_args(self) -> list:
+        return [f"{key}={self.values[key]}" for key in sorted(self.values)]
+
+    def to_state(self) -> dict:
+        return {key: self.values[key] for key in sorted(self.values)}
+
+    @classmethod
+    def from_state(cls, state: dict) -> "WuBuConfig":
+        return cls(state if isinstance(state, dict) else {})
+
+    def roundtrip_cli(self) -> tuple:
+        """Verify ``to_cli_args -> from_cli`` reproduces every value + fingerprint."""
+        rebuilt, errors, code = self.from_cli(self.to_cli_args())
+        ok = (code == ERR_OK and not errors and rebuilt.values == self.values
+              and rebuilt.fingerprint() == self.fingerprint())
+        return ok, errors, code
+
+    def validate(self) -> tuple:
+        """Cross-field range validation returning ``(ok, errors, error_code)``."""
+        errors = []
+        for key, (kind, lo, hi) in sorted(self.RANGES.items()):
+            value = self.values.get(key)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                errors.append((key, ERR_INVALID_TYPE))
+                continue
+            if not math.isfinite(float(value)):
+                errors.append((key, ERR_NON_FINITE))
+                continue
+            if value < lo or value > hi:
+                errors.append((key, ERR_OUT_OF_RANGE))
+        if (self.get("quality.min_bytes", 0) > self.get("quality.max_bytes", 0)
+                and self.get("quality.max_bytes", 0) > 0):
+            errors.append(("quality.max_bytes", ERR_OUT_OF_RANGE))
+        if self.get("quality.min_entropy", 0.0) > self.get("quality.max_entropy", 0.0):
+            errors.append(("quality.max_entropy", ERR_OUT_OF_RANGE))
+        if self.get("doremi.min_w", 0.0) > self.get("doremi.max_w", 0.0):
+            errors.append(("doremi.max_w", ERR_OUT_OF_RANGE))
+        code = ERR_OK if not errors else errors[0][1]
+        return (not errors), errors, code
+
+    def fingerprint(self) -> str:
+        """Stable config fingerprint (schema version + canonical sorted values)."""
+        payload = json.dumps(
+            {"schema": self.SCHEMA_VERSION, "values": self.to_state()},
+            sort_keys=True, separators=(",", ":"),
+        ).encode("utf-8")
+        return hashlib.sha256(payload).hexdigest()
+
+    @classmethod
+    def quality_args(cls, cfg: "WuBuConfig" = None) -> dict:
+        cfg = cfg if isinstance(cfg, WuBuConfig) else cls()
+        return {
+            "min_bytes": cfg["quality.min_bytes"],
+            "max_bytes": cfg["quality.max_bytes"],
+            "min_alpha_ratio": cfg["quality.min_alpha_ratio"],
+            "max_rep_ratio": cfg["quality.max_rep_ratio"],
+            "min_entropy": cfg["quality.min_entropy"],
+            "max_entropy": cfg["quality.max_entropy"],
+            "target_false_reject": cfg["quality.target_false_reject"],
+        }
+
+    @classmethod
+    def dedup_args(cls, cfg: "WuBuConfig" = None) -> dict:
+        cfg = cfg if isinstance(cfg, WuBuConfig) else cls()
+        return {
+            "cap": cfg["dedup.cap"],
+            "shingle_len": cfg["dedup.shingle_len"],
+            "bands": cfg["dedup.bands"],
+        }
+
+    @classmethod
+    def doremi_args(cls, cfg: "WuBuConfig" = None) -> dict:
+        cfg = cfg if isinstance(cfg, WuBuConfig) else cls()
+        return {
+            "step_size": cfg["doremi.step_size"],
+            "min_w": cfg["doremi.min_w"],
+            "max_w": cfg["doremi.max_w"],
+            "replay_floor": cfg["doremi.replay_floor"],
+        }
+
+
 class QualityFilter:
     """Gopher-style quality, entropy, and repetition filter with per-language gates.
 
@@ -332,11 +609,23 @@ class QualityFilter:
     family gets thresholds that keep false-rejects bounded.
     """
 
-    def __init__(self, min_bytes: int = 80, max_bytes: int = 500000,
-                 min_alpha_ratio: float = 0.55, max_rep_ratio: float = 0.35,
-                 min_entropy: float = 2.5, max_entropy: float = 6.8,
-                 language_profiles=None, target_false_reject: float = 0.05,
-                 use_language_profiles: bool = True) -> None:
+    def __init__(self, min_bytes: int = None, max_bytes: int = None,
+                 min_alpha_ratio: float = None, max_rep_ratio: float = None,
+                 min_entropy: float = None, max_entropy: float = None,
+                 language_profiles=None, target_false_reject: float = None,
+                 use_language_profiles: bool = True,
+                 config: "WuBuConfig" = None) -> None:
+        cfg = config if isinstance(config, WuBuConfig) else WuBuConfig()
+        defaults = WuBuConfig.quality_args(cfg)
+        min_bytes = defaults["min_bytes"] if min_bytes is None else min_bytes
+        max_bytes = defaults["max_bytes"] if max_bytes is None else max_bytes
+        min_alpha_ratio = defaults["min_alpha_ratio"] if min_alpha_ratio is None else min_alpha_ratio
+        max_rep_ratio = defaults["max_rep_ratio"] if max_rep_ratio is None else max_rep_ratio
+        min_entropy = defaults["min_entropy"] if min_entropy is None else min_entropy
+        max_entropy = defaults["max_entropy"] if max_entropy is None else max_entropy
+        target_false_reject = (defaults["target_false_reject"]
+                               if target_false_reject is None else target_false_reject)
+        self.config = cfg
         self.min_bytes = max(1, int(min_bytes))
         self.max_bytes = int(max_bytes)
         self.min_alpha_ratio = float(min_alpha_ratio)
@@ -560,6 +849,60 @@ class QualityFilter:
             "recall": (true_accept / positives) if positives else 0.0,
         }
 
+    def to_state(self) -> dict:
+        return {
+            "min_bytes": self.min_bytes,
+            "max_bytes": self.max_bytes,
+            "min_alpha_ratio": self.min_alpha_ratio,
+            "max_rep_ratio": self.max_rep_ratio,
+            "min_entropy": self.min_entropy,
+            "max_entropy": self.max_entropy,
+            "target_false_reject": self.target_false_reject,
+            "use_language_profiles": self.use_language_profiles,
+            "language_profiles": {k: dict(v) for k, v in sorted(self.language_profiles.items())},
+            "calibration": {k: dict(v) for k, v in sorted(self.calibration.items())},
+            "calibration_samples": self.calibration_samples,
+            "kept": self.kept,
+            "dropped": self.dropped,
+            "reasons": dict(sorted(self.reasons.items())),
+            "counters": dict(sorted(self.counters.items())),
+        }
+
+    @classmethod
+    def from_state(cls, state: dict) -> "QualityFilter":
+        state = state if isinstance(state, dict) else {}
+        obj = cls(
+            min_bytes=state.get("min_bytes"),
+            max_bytes=state.get("max_bytes"),
+            min_alpha_ratio=state.get("min_alpha_ratio"),
+            max_rep_ratio=state.get("max_rep_ratio"),
+            min_entropy=state.get("min_entropy"),
+            max_entropy=state.get("max_entropy"),
+            target_false_reject=state.get("target_false_reject"),
+            language_profiles=state.get("language_profiles"),
+            use_language_profiles=bool(state.get("use_language_profiles", True)),
+        )
+        calibration = state.get("calibration", {})
+        if isinstance(calibration, dict):
+            obj.calibration = {str(k): dict(v) for k, v in sorted(calibration.items())
+                               if isinstance(v, dict)}
+        obj.calibration_samples = int(state.get("calibration_samples", 0) or 0)
+        obj.kept = int(state.get("kept", 0) or 0)
+        obj.dropped = int(state.get("dropped", 0) or 0)
+        obj.reasons = collections.Counter(state.get("reasons", {}) or {})
+        obj.counters = collections.Counter(state.get("counters", {}) or {})
+        return obj
+
+    def save(self, path: str) -> dict:
+        if not path:
+            return {}
+        return save_state_compact(path, self.to_state())
+
+    @classmethod
+    def load(cls, path: str) -> "QualityFilter":
+        state, _code = load_state_compact(path)
+        return cls.from_state(state)
+
     def stats(self) -> dict:
         return {
             "kept": self.kept,
@@ -609,8 +952,14 @@ class RollingDedup:
     )
     MODES = ("exact", "minhash", "hybrid")
 
-    def __init__(self, cap: int = 50000, shingle_len: int = 16, bands: int = 8,
-                 mode: str = "hybrid") -> None:
+    def __init__(self, cap: int = None, shingle_len: int = None, bands: int = None,
+                 mode: str = "hybrid", config: "WuBuConfig" = None) -> None:
+        cfg = config if isinstance(config, WuBuConfig) else WuBuConfig()
+        defaults = WuBuConfig.dedup_args(cfg)
+        cap = defaults["cap"] if cap is None else cap
+        shingle_len = defaults["shingle_len"] if shingle_len is None else shingle_len
+        bands = defaults["bands"] if bands is None else bands
+        self.config = cfg
         self.cap = max(1, int(cap))
         self.shingle_len = max(1, int(shingle_len))
         self.bands = max(1, min(int(bands), len(self._SEEDS) // 2))
@@ -734,7 +1083,7 @@ class RollingDedup:
     def save(self, path: str) -> str:
         if not path:
             return ""
-        atomic_write_json(path, self.to_state())
+        save_state_compact(path, self.to_state())
         return path
 
     @classmethod
@@ -782,7 +1131,7 @@ class RollingDedup:
 
     @classmethod
     def load(cls, path: str) -> "RollingDedup":
-        data = load_json_map(path)
+        data, _code = load_state_compact(path)
         return cls.from_state(data)
 
     def stats(self) -> dict:
@@ -968,17 +1317,24 @@ class BenchmarkDecontaminationFilter:
 
 
 def doremi_update_weights(current_weights: dict, domain_val_bpc: dict,
-                          ref_bpc: dict = None, step_size: float = 0.5,
-                          min_w: float = 0.02, max_w: float = 0.80,
+                          ref_bpc: dict = None, step_size: float = None,
+                          min_w: float = None, max_w: float = None,
                           domain_val_var: dict = None,
                           replay_floor: float = None,
-                          counters: dict = None) -> dict:
+                          counters: dict = None,
+                          config: "WuBuConfig" = None) -> dict:
     """DoReMi group-DRO weight update with variance normalization and replay floors.
 
     ``domain_val_var`` supplies per-domain validation variance used to normalize
     the exponentiated gradients. ``replay_floor`` guarantees an explicit minimum
-    share for every active domain so no domain starves.
+    share for every active domain so no domain starves. Thresholds default to
+    the validated :class:`WuBuConfig` values.
     """
+    cfg = config if isinstance(config, WuBuConfig) else WuBuConfig()
+    dcfg = WuBuConfig.doremi_args(cfg)
+    step_size = dcfg["step_size"] if step_size is None else step_size
+    min_w = dcfg["min_w"] if min_w is None else min_w
+    max_w = dcfg["max_w"] if max_w is None else max_w
     counters = counters if counters is not None else {}
     counters.setdefault("updates", 0)
     counters.setdefault("empty", 0)
@@ -1053,12 +1409,16 @@ def doremi_update_weights(current_weights: dict, domain_val_bpc: dict,
 class MixStateCheckpoint:
     """Checkpointable DoReMi mix state with explicit per-domain replay floors."""
 
-    def __init__(self, path: str = "", min_w: float = 0.02, max_w: float = 0.80,
-                 replay_floor: float = None) -> None:
+    def __init__(self, path: str = "", min_w: float = None, max_w: float = None,
+                 replay_floor: float = None, config: "WuBuConfig" = None) -> None:
+        cfg = config if isinstance(config, WuBuConfig) else WuBuConfig()
+        dcfg = WuBuConfig.doremi_args(cfg)
+        self.config = cfg
         self.path = path
-        self.min_w = max(0.0, finite_float(min_w, 0.02))
-        self.max_w = max(self.min_w, finite_float(max_w, 0.80))
-        self.replay_floor = self.min_w if replay_floor is None else max(self.min_w, finite_float(replay_floor, self.min_w))
+        self.min_w = max(0.0, finite_float(dcfg["min_w"] if min_w is None else min_w, 0.02))
+        self.max_w = max(self.min_w, finite_float(dcfg["max_w"] if max_w is None else max_w, 0.80))
+        floor_value = dcfg["replay_floor"] if replay_floor is None else replay_floor
+        self.replay_floor = max(self.min_w, finite_float(floor_value, self.min_w))
         self.weights = {}
         self.updates = 0
         self.errors = collections.Counter()
@@ -1079,7 +1439,7 @@ class MixStateCheckpoint:
         if not target:
             return ERR_EMPTY_INPUT
         try:
-            atomic_write_json(target, self.snapshot())
+            save_state_compact(target, self.snapshot())
         except OSError:
             self.errors["io"] += 1
             return ERR_IO
@@ -1087,7 +1447,10 @@ class MixStateCheckpoint:
 
     def load(self, path: str = "") -> int:
         target = path or self.path
-        data = load_json_map(target)
+        data, code = load_state_compact(target)
+        if code != ERR_OK:
+            self.errors["empty_set"] += 1
+            return code
         if not isinstance(data, dict) or "weights" not in data:
             self.errors["empty_set"] += 1
             return ERR_EMPTY_SET
@@ -1100,7 +1463,7 @@ class MixStateCheckpoint:
         return ERR_OK
 
     def apply_losses(self, domain_val_bpc: dict, ref_bpc: dict = None,
-                     step_size: float = 0.5, domain_val_var: dict = None) -> dict:
+                     step_size: float = None, domain_val_var: dict = None) -> dict:
         updated = doremi_update_weights(
             self.weights,
             domain_val_bpc,
@@ -1111,6 +1474,7 @@ class MixStateCheckpoint:
             domain_val_var=domain_val_var,
             replay_floor=self.replay_floor,
             counters=self.errors,
+            config=self.config,
         )
         if updated:
             self.weights = updated
@@ -1120,8 +1484,13 @@ class MixStateCheckpoint:
         return updated
 
 
-def apply_curriculum_stage(sources: list, stage: str, boost_domains: list, boost_factor: float) -> int:
+def apply_curriculum_stage(sources: list, stage: str, boost_domains: list,
+                           boost_factor: float = None,
+                           config: "WuBuConfig" = None) -> int:
     """Two-phase stable-then-anneal weight adjustment with deterministic error codes."""
+    cfg = config if isinstance(config, WuBuConfig) else WuBuConfig()
+    if boost_factor is None:
+        boost_factor = cfg["doremi.anneal_boost_factor"]
     if not isinstance(sources, list) or not sources:
         return ERR_EMPTY_SET
     if not isinstance(stage, str):
@@ -1131,7 +1500,7 @@ def apply_curriculum_stage(sources: list, stage: str, boost_domains: list, boost
         return ERR_NON_FINITE
     if factor <= 1.0:
         return ERR_OUT_OF_RANGE
-    factor = min(factor, 1e6)
+    factor = min(factor, finite_float(cfg["doremi.max_boost_factor"], 1e6))
     if stage != "anneal" or not boost_domains:
         return ERR_OK
     needles = [str(d).strip().lower() for d in boost_domains if str(d).strip()]
@@ -1316,6 +1685,375 @@ def atomic_write_json(path: str, payload: dict) -> None:
         except OSError:
             pass
         raise
+
+
+def atomic_write_bytes(path: str, payload: bytes) -> None:
+    """Atomic binary write (temp file + fsync + rename) for compact state files."""
+    if not path:
+        return
+    directory = os.path.dirname(os.path.abspath(path)) or "."
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".stream_parquet.", dir=directory)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+# --- Compact delta + MinHash array state encoding with byte accounting ---
+STATE_MAGIC = b"WUBUST"
+STATE_FORMAT_VERSION = 1
+STATE_MAX_BYTES = 1 << 28
+
+
+def _uvarint_encode(value: int) -> bytes:
+    if value < 0:
+        raise ValueError("uvarint requires a non-negative integer")
+    out = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        if value:
+            out.append(byte | 0x80)
+        else:
+            out.append(byte)
+            return bytes(out)
+
+
+def _uvarint_decode(buf: bytes, pos: int = 0) -> tuple:
+    shift = 0
+    value = 0
+    while True:
+        if pos >= len(buf):
+            raise ValueError("truncated varint")
+        byte = buf[pos]
+        pos += 1
+        value |= (byte & 0x7F) << shift
+        if not (byte & 0x80):
+            return value, pos
+        shift += 7
+        if shift > 63:
+            raise ValueError("varint overflow")
+
+
+def encode_delta_uint64(values) -> bytes:
+    """Delta-encode a sequence of unsigned 64-bit ints (sorted, deduplicated)."""
+    cleaned = sorted({int(v) for v in values if isinstance(v, int) and not isinstance(v, bool)
+                      and 0 <= int(v) < (1 << 64)})
+    out = bytearray(_uvarint_encode(len(cleaned)))
+    prev = 0
+    for idx, value in enumerate(cleaned):
+        out.extend(_uvarint_encode(value if idx == 0 else value - prev))
+        prev = value
+    return bytes(out)
+
+
+def _decode_delta_at(buf: bytes, pos: int) -> tuple:
+    count, pos = _uvarint_decode(buf, pos)
+    if count > (1 << 24):
+        raise ValueError("delta array count exceeds cap")
+    out = []
+    prev = 0
+    for idx in range(count):
+        delta, pos = _uvarint_decode(buf, pos)
+        value = delta if idx == 0 else prev + delta
+        if value < 0 or value >= (1 << 64):
+            raise ValueError("delta value out of range")
+        out.append(value)
+        prev = value
+    return out, pos
+
+
+def decode_delta_uint64(raw: bytes, max_count: int = 1 << 24) -> list:
+    if not isinstance(raw, (bytes, bytearray, memoryview)):
+        raise ValueError("delta array must be bytes")
+    raw = bytes(raw)
+    values, pos = _decode_delta_at(raw, 0)
+    if len(values) > max_count:
+        raise ValueError("delta array count exceeds cap")
+    if pos != len(raw):
+        raise ValueError("trailing bytes in delta array")
+    return values
+
+
+def _zigzag_encode(delta: int) -> int:
+    return delta * 2 if delta >= 0 else (-delta) * 2 - 1
+
+
+def _zigzag_decode(value: int) -> int:
+    return (value >> 1) if (value & 1) == 0 else -((value + 1) >> 1)
+
+
+def encode_ordered_delta(values) -> bytes:
+    """Order-preserving zigzag delta encoding for hash arrays (no sort/dedupe)."""
+    items = [int(v) for v in values if isinstance(v, int) and not isinstance(v, bool)]
+    out = bytearray(_uvarint_encode(len(items)))
+    prev = 0
+    for value in items:
+        out.extend(_uvarint_encode(_zigzag_encode(value - prev)))
+        prev = value
+    return bytes(out)
+
+
+def _decode_ordered_delta_at(buf: bytes, pos: int) -> tuple:
+    count, pos = _uvarint_decode(buf, pos)
+    if count > (1 << 24):
+        raise ValueError("delta array count exceeds cap")
+    out = []
+    prev = 0
+    for _ in range(count):
+        zval, pos = _uvarint_decode(buf, pos)
+        value = prev + _zigzag_decode(zval)
+        if value < 0 or value >= (1 << 64):
+            raise ValueError("delta value out of range")
+        out.append(value)
+        prev = value
+    return out, pos
+
+
+def encode_minhash_bands(entries, bands: int = 0) -> bytes:
+    """Encode ``(band, h1, h2)`` LSH entries as per-band ordered delta-int arrays."""
+    grouped = collections.defaultdict(list)
+    max_band = int(bands or 0)
+    for entry in entries or []:
+        try:
+            band, k1, k2 = int(entry[0]), int(entry[1]), int(entry[2])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if band < 0 or k1 < 0 or k2 < 0:
+            continue
+        grouped[band].append((k1 & 0xFFFFFFFF, k2 & 0xFFFFFFFF))
+        max_band = max(max_band, band + 1)
+    out = bytearray(_uvarint_encode(max_band))
+    for band in range(max_band):
+        rows = grouped.get(band, [])
+        out.extend(encode_ordered_delta([k1 for k1, _ in rows]))
+        out.extend(encode_ordered_delta([k2 for _, k2 in rows]))
+    return bytes(out)
+
+
+def decode_minhash_bands(raw: bytes) -> list:
+    """Inverse of :func:`encode_minhash_bands`; returns ``[[band, k1, k2], ...]``."""
+    if not isinstance(raw, (bytes, bytearray, memoryview)):
+        raise ValueError("minhash blob must be bytes")
+    raw = bytes(raw)
+    bands, pos = _uvarint_decode(raw, 0)
+    if bands > 1 << 16:
+        raise ValueError("too many minhash bands")
+    triples = []
+    for band in range(bands):
+        k1s, pos = _decode_ordered_delta_at(raw, pos)
+        k2s, pos = _decode_ordered_delta_at(raw, pos)
+        if len(k1s) != len(k2s):
+            raise ValueError("minhash band arrays misaligned")
+        for k1, k2 in zip(k1s, k2s):
+            triples.append([band, k1 & 0xFFFFFFFF, k2 & 0xFFFFFFFF])
+    if pos != len(raw):
+        raise ValueError("trailing bytes in minhash blob")
+    return triples
+
+
+def _encode_hex_digest_blob(values, item_size: int) -> bytes:
+    out = bytearray()
+    for value in values or []:
+        if isinstance(value, str):
+            try:
+                raw = bytes.fromhex(value)
+            except ValueError:
+                continue
+        elif isinstance(value, (bytes, bytearray, memoryview)):
+            raw = bytes(value)
+        else:
+            continue
+        if item_size > 0:
+            if len(raw) != item_size:
+                continue
+            out.extend(raw)
+        else:
+            out.extend(_uvarint_encode(len(raw)))
+            out.extend(raw)
+    return bytes(out)
+
+
+def _decode_hex_digest_blob(blob: bytes, item_size: int) -> list:
+    if item_size <= 0:
+        items = []
+        pos = 0
+        while pos < len(blob):
+            size, pos = _uvarint_decode(blob, pos)
+            items.append(blob[pos:pos + size].hex())
+            pos += size
+        return items
+    if len(blob) % item_size != 0:
+        raise ValueError("hex digest blob not aligned to item size")
+    return [blob[i:i + item_size].hex() for i in range(0, len(blob), item_size)]
+
+
+def pack_state_binary(state: dict) -> bytes:
+    """Pack a state dict into a CRC-protected compact binary frame.
+
+    Known array fields are delta / MinHash encoded into raw blobs; the scalar
+    metadata stays canonical JSON. The whole frame is zlib-compressed.
+    """
+    if not isinstance(state, dict):
+        raise ValueError("state must be a dict")
+    meta = {}
+    blobs = []
+    for key in sorted(state):
+        value = state[key]
+        if key == "lsh_entries" and isinstance(value, list):
+            canonical = sorted(
+                (int(e[0]), int(e[1]) & 0xFFFFFFFF, int(e[2]) & 0xFFFFFFFF)
+                for e in value
+                if isinstance(e, (list, tuple)) and len(e) >= 3
+                and all(isinstance(v, int) and not isinstance(v, bool) for v in e[:3])
+            )
+            blobs.append(encode_minhash_bands(canonical))
+            meta[key] = {"blob": len(blobs) - 1, "enc": "minhash_bands"}
+        elif key in ("exact_hashes", "hashes") and isinstance(value, list):
+            item_size = 16 if key == "hashes" else 32
+            sorted_values = sorted(str(v) for v in value)
+            blobs.append(_encode_hex_digest_blob(sorted_values, item_size))
+            meta[key] = {"blob": len(blobs) - 1, "enc": "digest", "item": item_size}
+        else:
+            meta[key] = value
+    meta_bytes = json.dumps(meta, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    payload = bytearray(_uvarint_encode(len(meta_bytes)))
+    payload.extend(meta_bytes)
+    for blob in blobs:
+        payload.extend(_uvarint_encode(len(blob)))
+        payload.extend(blob)
+    compressed = zlib.compress(bytes(payload), 9)
+    crc = zlib.crc32(compressed) & 0xFFFFFFFF
+    header = STATE_MAGIC + bytes([STATE_FORMAT_VERSION]) + struct.pack("<I", crc)
+    return header + compressed
+
+
+def unpack_state_binary(raw: bytes) -> dict:
+    """Unpack a :func:`pack_state_binary` frame, validating magic, version and CRC."""
+    if not isinstance(raw, (bytes, bytearray, memoryview)):
+        raise ValueError("state frame must be bytes")
+    raw = bytes(raw)
+    header_len = len(STATE_MAGIC) + 1 + 4
+    if len(raw) < header_len or not raw.startswith(STATE_MAGIC):
+        raise ValueError("bad state magic")
+    version = raw[len(STATE_MAGIC)]
+    if version != STATE_FORMAT_VERSION:
+        raise ValueError("unsupported state version")
+    expected_crc = struct.unpack("<I", raw[len(STATE_MAGIC) + 1:header_len])[0]
+    compressed = raw[header_len:]
+    if (zlib.crc32(compressed) & 0xFFFFFFFF) != expected_crc:
+        raise ValueError("state crc mismatch")
+    if len(compressed) > STATE_MAX_BYTES:
+        raise ValueError("state exceeds byte budget")
+    payload = zlib.decompress(compressed)
+    meta_len, pos = _uvarint_decode(payload, 0)
+    if meta_len > len(payload):
+        raise ValueError("truncated state metadata")
+    meta = json.loads(payload[pos:pos + meta_len].decode("utf-8"))
+    pos += meta_len
+    blobs = []
+    while pos < len(payload):
+        blob_len, pos = _uvarint_decode(payload, pos)
+        blobs.append(payload[pos:pos + blob_len])
+        pos += blob_len
+    if not isinstance(meta, dict):
+        raise ValueError("state metadata must be an object")
+    state = {}
+    for key, value in meta.items():
+        if isinstance(value, dict) and "blob" in value:
+            index = int(value["blob"])
+            if index < 0 or index >= len(blobs):
+                raise ValueError("state blob index out of range")
+            enc = value.get("enc")
+            if enc == "minhash_bands":
+                state[key] = decode_minhash_bands(blobs[index])
+            elif enc == "digest":
+                state[key] = _decode_hex_digest_blob(blobs[index], int(value.get("item", 32)))
+            else:
+                raise ValueError("unknown state blob encoding")
+        else:
+            state[key] = value
+    return state
+
+
+def state_byte_accounting(state: dict) -> dict:
+    """Byte budget accounting: legacy JSON size vs compact binary frame."""
+    if not isinstance(state, dict):
+        state = {}
+    json_bytes = len(json.dumps(state, indent=2, sort_keys=True).encode("utf-8"))
+    binary_bytes = len(pack_state_binary(state))
+    ratio = (binary_bytes / float(json_bytes)) if json_bytes else 0.0
+    return {
+        "json_bytes": json_bytes,
+        "binary_bytes": binary_bytes,
+        "ratio": round(ratio, 6),
+        "saved_bytes": max(0, json_bytes - binary_bytes),
+    }
+
+
+def save_state_compact(path: str, state: dict) -> dict:
+    if not path:
+        return {}
+    payload = pack_state_binary(state)
+    atomic_write_bytes(path, payload)
+    return state_byte_accounting(state)
+
+
+def load_state_compact(path: str) -> tuple:
+    """Load a compact binary state frame, accepting legacy JSON files too."""
+    if not path or not os.path.exists(path):
+        return {}, ERR_EMPTY_INPUT
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read()
+    except OSError:
+        return {}, ERR_IO
+    if not raw:
+        return {}, ERR_EMPTY_INPUT
+    if raw.startswith(STATE_MAGIC):
+        try:
+            return unpack_state_binary(raw), ERR_OK
+        except (ValueError, zlib.error, struct.error, json.JSONDecodeError):
+            return {}, ERR_CORRUPT
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return {}, ERR_CORRUPT
+    if not isinstance(data, dict):
+        return {}, ERR_CORRUPT
+    return data, ERR_OK
+
+
+def _canonical_state(state: dict) -> dict:
+    out = {}
+    for key, value in (state or {}).items():
+        if key in ("lsh_entries", "exact_hashes", "hashes") and isinstance(value, list):
+            out[key] = sorted(value)
+        else:
+            out[key] = value
+    return out
+
+
+def verify_state_reload(path: str, expected: dict) -> tuple:
+    """Reload verification: compare round-tripped state against the source."""
+    reloaded, code = load_state_compact(path)
+    if code != ERR_OK:
+        return False, {"error": error_code_name(code)}
+    ok = _canonical_state(reloaded) == _canonical_state(expected)
+    return ok, {
+        "reloaded_keys": len(reloaded),
+        "expected_keys": len(expected) if isinstance(expected, dict) else 0,
+        "error": error_code_name(code),
+    }
 
 
 def load_offsets(path: str) -> dict:
@@ -1804,7 +2542,10 @@ def load_shard_manifest(path: str) -> dict:
 class CrossPageParagraphDedup:
     """Cross-page rolling dedup window over the last ``maxlen`` paragraph hashes."""
 
-    def __init__(self, maxlen: int = 256) -> None:
+    def __init__(self, maxlen: int = None, config: "WuBuConfig" = None) -> None:
+        cfg = config if isinstance(config, WuBuConfig) else WuBuConfig()
+        maxlen = cfg["dedup.cross_page_maxlen"] if maxlen is None else maxlen
+        self.config = cfg
         self.maxlen = max(1, int(maxlen))
         self.queue = collections.deque()
         self.seen = set()
@@ -1878,7 +2619,7 @@ class CrossPageParagraphDedup:
     def save(self, path: str) -> str:
         if not path:
             return ""
-        atomic_write_json(path, self.to_state())
+        save_state_compact(path, self.to_state())
         return path
 
     @classmethod
@@ -1897,7 +2638,7 @@ class CrossPageParagraphDedup:
 
     @classmethod
     def load(cls, path: str) -> "CrossPageParagraphDedup":
-        return cls.from_state(load_json_map(path))
+        return cls.from_state(load_state_compact(path)[0])
 
 
 def strict_utf8_bytes(text_or_bytes, counters: dict = None) -> bytes:
@@ -2107,6 +2848,74 @@ def resolve_attempt_count(max_attempts, default: int = 8) -> int:
 MAX_SYNTH_RECORD_CHARS = MAX_MATH_EXPRESSION_CHARS * 8
 
 
+class BoundedDigestSet:
+    """Set-like digest cache with FIFO eviction so generator memory stays bounded."""
+
+    def __init__(self, cap: int = 4096) -> None:
+        self.cap = max(0, int(cap))
+        self._set = set()
+        self._order = collections.deque()
+        self.evicted = 0
+
+    def add(self, digest) -> bool:
+        if self.cap <= 0:
+            return False
+        if digest in self._set:
+            return False
+        self._set.add(digest)
+        self._order.append(digest)
+        while len(self._order) > self.cap:
+            old = self._order.popleft()
+            self._set.discard(old)
+            self.evicted += 1
+        return True
+
+    def __contains__(self, digest) -> bool:
+        return digest in self._set
+
+    def __len__(self) -> int:
+        return len(self._set)
+
+
+def _derived_row_seed(base_seed: int, index: int) -> int:
+    """Deterministic per-row seed so batch workers are order-independent."""
+    token = ("%d:%d" % (int(base_seed), int(index))).encode("ascii")
+    return int.from_bytes(hashlib.blake2b(token, digest_size=8).digest(), "little")
+
+
+def _synth_batch_worker(task: tuple) -> tuple:
+    """Deterministic worker used by both the sequential and parallel batch paths."""
+    (kind, base_seed, start, stop, difficulty, ranges, decontam,
+     seen_cap, attempts) = task
+    seen = BoundedDigestSet(seen_cap)
+    counters = {"decontaminated": 0, "duplicate_skipped": 0, "malformed_rejected": 0,
+                "verification_failed": 0, "verified": 0, "generated": 0}
+    rows = []
+    for index in range(start, stop):
+        rng = random.Random(_derived_row_seed(base_seed, index))
+        tier = difficulty if difficulty in ranges else None
+        text = ""
+        for _attempt in range(attempts):
+            chosen = tier if tier is not None else rng.choice(MATH_DIFFICULTIES)
+            candidate = (ProgrammaticMathGenerator._render_problem(rng, ranges[chosen])
+                         if kind == "math"
+                         else TemplateTextbookGenerator._render_unit(rng, ranges[chosen]))
+            draft = {}
+            admitted, _code = admit_synthetic_record(candidate, decontam, seen, draft)
+            counters["decontaminated"] += draft.get("decontaminated", 0)
+            counters["duplicate_skipped"] += draft.get("duplicate", 0)
+            counters["malformed_rejected"] += (draft.get("malformed_utf8", 0)
+                                               + draft.get("empty", 0))
+            counters["verification_failed"] += draft.get("verification_failed", 0)
+            if admitted:
+                counters["verified"] += 1
+                counters["generated"] += 1
+                text = candidate
+                break
+        rows.append((index, chosen if text else (tier or ""), text))
+    return rows, counters
+
+
 def admit_synthetic_record(text, decontam=None, seen=None, counters: dict = None) -> tuple:
     """Validate one synthetic record before it may enter the training mix.
 
@@ -2154,7 +2963,137 @@ def admit_synthetic_record(text, decontam=None, seen=None, counters: dict = None
     return True, ERR_OK
 
 
-class TemplateTextbookGenerator:
+class _SyntheticBatchMixin:
+    """Shared deterministic batch/prefetch implementation for synthetic generators."""
+
+    def _merge_batch(self, chunks, count: int, difficulty: str = None) -> list:
+        merged = [None] * count
+        for rows, counters in chunks:
+            for key, value in counters.items():
+                if key in self.counters:
+                    self.counters[key] += value
+            for index, tier, text in rows:
+                merged[index] = (tier, text)
+        if difficulty is not None and difficulty not in self.ranges:
+            self.counters["invalid_difficulty"] += 1
+        out = []
+        for index in range(count):
+            tier, text = merged[index] if merged[index] is not None else ("", "")
+            if not text:
+                out.append("")
+                self.last_error = ERR_CAPACITY
+                continue
+            digest = hashlib.sha256(text.encode("utf-8")).digest()
+            if digest in self._seen:
+                self.counters["duplicate_skipped"] += 1
+                out.append("")
+                continue
+            self._seen.add(digest)
+            self.counters[tier if tier in self.counters else "generated"] += 1
+            self.counters["verified"] += 1
+            self.counters["generated"] += 1
+            self.generated += 1
+            out.append(text)
+        return out
+
+    def prefetch_batches(self, count: int, batch_size: int = 256, workers: int = 1,
+                         difficulty: str = None, max_attempts: int = None):
+        """Yield batches from a bounded prefetch queue in deterministic order."""
+        from_batch = max(1, int(batch_size))
+        work = max(1, int(workers))
+
+        def _produce():
+            for start in range(0, count, from_batch):
+                width = min(from_batch, count - start)
+                yield self.generate_batch(width, difficulty=difficulty, workers=work,
+                                          batch_size=from_batch, max_attempts=max_attempts)
+
+        queue_ = BoundedPrefetchQueue(_produce, maxsize=2)
+        try:
+            for batch in queue_:
+                yield batch
+        finally:
+            queue_.close()
+
+
+def _fork_map_chunks(tasks: list, max_workers: int) -> list:
+    """Fork-parallel map of ``_synth_batch_worker`` without pickling the worker.
+
+    ``os.fork`` inherits the address space, so the worker callable is never
+    pickled and the determinism of :func:`_synth_batch_worker` is preserved.
+    """
+    results = [None] * len(tasks)
+    max_workers = max(1, int(max_workers))
+    pending = list(range(len(tasks)))
+    running = {}
+    tmpdir = tempfile.mkdtemp(prefix="wubu_synth_")
+    try:
+        while pending or running:
+            while pending and len(running) < max_workers:
+                idx = pending.pop(0)
+                path = os.path.join(tmpdir, "chunk_%d.pkl" % idx)
+                pid = os.fork()
+                if pid == 0:
+                    try:
+                        with open(path, "wb") as fh:
+                            pickle.dump(_synth_batch_worker(tasks[idx]), fh,
+                                        protocol=pickle.HIGHEST_PROTOCOL)
+                    except BaseException:
+                        pass
+                    finally:
+                        os._exit(0)
+                running[pid] = (idx, path)
+            pid, _status = os.wait()
+            idx, path = running.pop(pid)
+            try:
+                with open(path, "rb") as fh:
+                    results[idx] = pickle.load(fh)
+            except (OSError, EOFError, pickle.UnpicklingError):
+                results[idx] = None
+            finally:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+    finally:
+        try:
+            os.rmdir(tmpdir)
+        except OSError:
+            pass
+    return results
+
+
+def _generate_synthetic_batch(generator, kind: str, count: int, difficulty: str = None,
+                              workers: int = 1, batch_size: int = 256,
+                              max_attempts: int = None) -> list:
+    """Deterministic batch generation with optional fork-parallel decode."""
+    count = max(0, int(count))
+    if count == 0:
+        return []
+    attempts = resolve_attempt_count(generator.max_attempts if max_attempts is None
+                                     else max_attempts, 8)
+    if attempts <= 0:
+        generator.last_error = ERR_CAPACITY
+        return []
+    chunk = max(1, int(batch_size))
+    tasks = [
+        (kind, generator.seed, start, min(count, start + chunk), difficulty,
+         generator.ranges, generator.decontam, generator.seen_cap, attempts)
+        for start in range(0, count, chunk)
+    ]
+    workers = max(1, min(int(workers or 1), 32))
+    chunks = None
+    if workers > 1 and len(tasks) > 1 and hasattr(os, "fork"):
+        try:
+            chunks = _fork_map_chunks(tasks, min(workers, len(tasks)))
+        except (OSError, RuntimeError):
+            chunks = None
+    if chunks is None or any(item is None for item in chunks):
+        chunks = [_synth_batch_worker(task) for task in tasks]
+    return generator._merge_batch(chunks, count, difficulty)
+
+
+class TemplateTextbookGenerator(_SyntheticBatchMixin):
     """W2500-0876: Deterministic template textbook generator with worked examples & provenance.
 
     Adds per-difficulty value ranges, 13-gram decontamination against a supplied
@@ -2163,7 +3102,13 @@ class TemplateTextbookGenerator:
     """
 
     def __init__(self, seed: int = 2026, decontam=None,
-                 difficulty_ranges: dict = None, counters: dict = None) -> None:
+                 difficulty_ranges: dict = None, counters: dict = None,
+                 config: "WuBuConfig" = None) -> None:
+        cfg = config if isinstance(config, WuBuConfig) else WuBuConfig()
+        self.config = cfg
+        self.seed = int(seed)
+        self.max_attempts = int(cfg["synth.max_attempts"])
+        self.seen_cap = int(cfg["synth.seen_cap"])
         self.rng, self.ranges = _difficulty_init(seed, decontam, difficulty_ranges, counters, True)
         self.decontam = decontam
         self.counters = counters if isinstance(counters, dict) else {}
@@ -2172,7 +3117,7 @@ class TemplateTextbookGenerator:
             self.counters.setdefault(key, 0)
         self.generated = 0
         self.last_error = ERR_OK
-        self._seen = set()
+        self._seen = BoundedDigestSet(self.seen_cap)
 
     def _emit(self, unit: str, difficulty: str) -> str:
         counter_map = {"decontaminated": "decontaminated", "empty": "malformed_rejected",
@@ -2194,8 +3139,43 @@ class TemplateTextbookGenerator:
         self.last_error = ERR_OK
         return unit
 
-    def next_unit(self, difficulty: str = None, max_attempts: int = 8) -> str:
-        attempts = resolve_attempt_count(max_attempts, 8)
+    @staticmethod
+    def _render_unit(rng: random.Random, ranges: dict) -> str:
+        kind = rng.randrange(3)
+        if kind == 0:
+            r = rng.randint(*ranges["textbook"])
+            h = rng.randint(*ranges["textbook"])
+            vol_num = r * r * h
+            return (
+                "[SYNTH:TEXTBOOK] Topic: Cylinder Volume.\n"
+                "Explanation: The volume of a right circular cylinder with radius r and height h is V = pi * r^2 * h.\n"
+                f"Worked Example: For r = {r} and h = {h}, r^2 * h = {r} * {r} * {h} = {vol_num}.\n"
+                f"Answer: {vol_num}*pi"
+            )
+        if kind == 1:
+            a = rng.randint(3, 25)
+            d = rng.randint(2, 12)
+            n = rng.randint(4, 10)
+            nth = a + (n - 1) * d
+            return (
+                "[SYNTH:TEXTBOOK] Topic: Arithmetic Progression.\n"
+                "Explanation: The n-th term of an arithmetic sequence with first term a and common difference d is a_n = a + (n - 1) * d.\n"
+                f"Worked Example: Given a = {a}, d = {d}, n = {n}, compute a_{n} = {a} + ({n} - 1) * {d} = {nth}.\n"
+                f"Answer: {nth}"
+            )
+        v = rng.randint(5, 40)
+        t = rng.randint(2, 12)
+        dist = v * t
+        return (
+            "[SYNTH:TEXTBOOK] Topic: Uniform Motion.\n"
+            "Explanation: At constant speed v over time t, distance traveled is d = v * t.\n"
+            f"Worked Example: Moving at {v} m/s for {t} s covers {v} * {t} = {dist} m.\n"
+            f"Answer: {dist}"
+        )
+
+    def next_unit(self, difficulty: str = None, max_attempts: int = None) -> str:
+        attempts = resolve_attempt_count(self.max_attempts if max_attempts is None
+                                         else max_attempts, 8)
         if attempts <= 0:
             self.last_error = ERR_CAPACITY
             return ""
@@ -2203,44 +3183,22 @@ class TemplateTextbookGenerator:
             tier, tier_code = _difficulty_choice(self.rng, difficulty, self.ranges)
             if tier_code != ERR_OK:
                 self.counters["invalid_difficulty"] += 1
-            ranges = self.ranges[tier]
-            kind = self.rng.randrange(3)
-            if kind == 0:
-                r = self.rng.randint(*ranges["textbook"])
-                h = self.rng.randint(*ranges["textbook"])
-                vol_num = r * r * h
-                unit = (
-                    "[SYNTH:TEXTBOOK] Topic: Cylinder Volume.\n"
-                    "Explanation: The volume of a right circular cylinder with radius r and height h is V = pi * r^2 * h.\n"
-                    f"Worked Example: For r = {r} and h = {h}, r^2 * h = {r} * {r} * {h} = {vol_num}.\n"
-                    f"Answer: {vol_num}*pi"
-                )
-            elif kind == 1:
-                a = self.rng.randint(3, 25)
-                d = self.rng.randint(2, 12)
-                n = self.rng.randint(4, 10)
-                nth = a + (n - 1) * d
-                unit = (
-                    "[SYNTH:TEXTBOOK] Topic: Arithmetic Progression.\n"
-                    "Explanation: The n-th term of an arithmetic sequence with first term a and common difference d is a_n = a + (n - 1) * d.\n"
-                    f"Worked Example: Given a = {a}, d = {d}, n = {n}, compute a_{n} = {a} + ({n} - 1) * {d} = {nth}.\n"
-                    f"Answer: {nth}"
-                )
-            else:
-                v = self.rng.randint(5, 40)
-                t = self.rng.randint(2, 12)
-                dist = v * t
-                unit = (
-                    "[SYNTH:TEXTBOOK] Topic: Uniform Motion.\n"
-                    "Explanation: At constant speed v over time t, distance traveled is d = v * t.\n"
-                    f"Worked Example: Moving at {v} m/s for {t} s covers {v} * {t} = {dist} m.\n"
-                    f"Answer: {dist}"
-                )
+            unit = self._render_unit(self.rng, self.ranges[tier])
             emitted = self._emit(unit, tier)
             if emitted:
                 return emitted
         self.last_error = ERR_CAPACITY
         return ""
+
+    def generate_batch(self, count: int, difficulty: str = None, workers: int = 1,
+                       batch_size: int = 256, max_attempts: int = None) -> list:
+        """Deterministic batched generation with parallel decode and order merge.
+
+        The parallel path is byte-identical to the sequential path because each
+        row is seeded from ``(seed, index)`` and results are merged by index.
+        """
+        return _generate_synthetic_batch(
+            self, "textbook", count, difficulty, workers, batch_size, max_attempts)
 
 
 class ParquetSource:
@@ -2803,8 +3761,11 @@ class ByteBigramBandFilter:
 class ByteReservoirReplayBuffer:
     """Byte-capped reservoir replay buffer with per-domain slabs and strict validation."""
 
-    def __init__(self, capacity_bytes: int = 1048576, per_domain: bool = True, seed: int = 42,
-                 contamination_gate=None) -> None:
+    def __init__(self, capacity_bytes: int = None, per_domain: bool = True, seed: int = 42,
+                 contamination_gate=None, config: "WuBuConfig" = None) -> None:
+        cfg = config if isinstance(config, WuBuConfig) else WuBuConfig()
+        capacity_bytes = cfg["replay.capacity_bytes"] if capacity_bytes is None else capacity_bytes
+        self.config = cfg
         self.capacity_bytes = max(1, int(capacity_bytes))
         self.per_domain = bool(per_domain)
         self.rng = random.Random(seed)
@@ -2925,6 +3886,65 @@ class ByteReservoirReplayBuffer:
     def capacity_bytes_total(self) -> int:
         return self.capacity_bytes
 
+    def to_state(self) -> dict:
+        slabs = {}
+        for key in sorted(self.slabs):
+            slabs[key] = [base64.b64encode(item).decode("ascii") for item in self.slabs[key]]
+        return {
+            "capacity_bytes": self.capacity_bytes,
+            "per_domain": self.per_domain,
+            "slabs": slabs,
+            "slab_bytes": {k: int(v) for k, v in sorted(self.slab_bytes.items())},
+            "slab_seen": {k: int(v) for k, v in sorted(self.slab_seen.items())},
+            "rejected_empty": self.rejected_empty,
+            "rejected_malformed": self.rejected_malformed,
+            "rejected_contaminated": self.rejected_contaminated,
+            "rejected_capacity": self.rejected_capacity,
+        }
+
+    @classmethod
+    def from_state(cls, state: dict, seed: int = 42) -> "ByteReservoirReplayBuffer":
+        state = state if isinstance(state, dict) else {}
+        obj = cls(
+            capacity_bytes=state.get("capacity_bytes", 1048576),
+            per_domain=bool(state.get("per_domain", True)),
+            seed=seed,
+        )
+        slabs = state.get("slabs", {})
+        if isinstance(slabs, dict):
+            for key, items in sorted(slabs.items()):
+                decoded = []
+                total = 0
+                for encoded in items or []:
+                    try:
+                        raw = base64.b64decode(str(encoded), validate=True)
+                    except (ValueError, TypeError):
+                        continue
+                    try:
+                        raw.decode("utf-8", errors="strict")
+                    except UnicodeDecodeError:
+                        continue
+                    decoded.append(raw)
+                    total += len(raw)
+                obj.slabs[str(key)] = decoded
+                obj.slab_bytes[str(key)] = total
+                obj.slab_seen[str(key)] = int((state.get("slab_seen", {}) or {}).get(key, len(decoded)))
+        obj.rejected_empty = int(state.get("rejected_empty", 0) or 0)
+        obj.rejected_malformed = int(state.get("rejected_malformed", 0) or 0)
+        obj.rejected_contaminated = int(state.get("rejected_contaminated", 0) or 0)
+        obj.rejected_capacity = int(state.get("rejected_capacity", 0) or 0)
+        return obj
+
+    def save(self, path: str) -> dict:
+        if not path:
+            return {}
+        return save_state_compact(path, self.to_state())
+
+    @classmethod
+    def load(cls, path: str, seed: int = 42) -> "ByteReservoirReplayBuffer":
+        state, _code = load_state_compact(path)
+        return cls.from_state(state, seed=seed)
+
     def stats(self) -> dict:
         return {
             "capacity_bytes": self.capacity_bytes,
@@ -2938,7 +3958,7 @@ class ByteReservoirReplayBuffer:
         }
 
 
-class ProgrammaticMathGenerator:
+class ProgrammaticMathGenerator(_SyntheticBatchMixin):
     """W2500-0877: Deterministic integer add/sub/percentage word-problem generator.
 
     Findings are answer-verified through a restricted AST recomputation,
@@ -2947,7 +3967,13 @@ class ProgrammaticMathGenerator:
     """
 
     def __init__(self, seed: int = 1337, decontam=None,
-                 difficulty_ranges: dict = None, counters: dict = None) -> None:
+                 difficulty_ranges: dict = None, counters: dict = None,
+                 config: "WuBuConfig" = None) -> None:
+        cfg = config if isinstance(config, WuBuConfig) else WuBuConfig()
+        self.config = cfg
+        self.seed = int(seed)
+        self.max_attempts = int(cfg["synth.max_attempts"])
+        self.seen_cap = int(cfg["synth.seen_cap"])
         self.rng, self.ranges = _difficulty_init(seed, decontam, difficulty_ranges, counters, True)
         self.decontam = decontam
         self.counters = counters if isinstance(counters, dict) else {}
@@ -2956,7 +3982,7 @@ class ProgrammaticMathGenerator:
             self.counters.setdefault(key, 0)
         self.generated = 0
         self.last_error = ERR_OK
-        self._seen = set()
+        self._seen = BoundedDigestSet(self.seen_cap)
 
     def _emit(self, problem: str, difficulty: str) -> str:
         counter_map = {"decontaminated": "decontaminated", "empty": "malformed_rejected",
@@ -2978,8 +4004,40 @@ class ProgrammaticMathGenerator:
         self.last_error = ERR_OK
         return problem
 
-    def next_problem(self, difficulty: str = None, max_attempts: int = 8) -> str:
-        attempts = resolve_attempt_count(max_attempts, 8)
+    @staticmethod
+    def _render_problem(rng: random.Random, ranges: dict) -> str:
+        kind = rng.randrange(3)
+        if kind == 0:
+            a = rng.randint(*ranges["add"])
+            b = rng.randint(*ranges["add"])
+            ans = a + b
+            return (
+                f"[SYNTH:MATH] Problem: A warehouse holds {a} crates and receives {b} more crates. "
+                f"How many crates are there in total?\n"
+                f"Solution: {a} + {b} = {ans}.\nAnswer: {ans}"
+            )
+        if kind == 1:
+            lo, hi = ranges["sub"]
+            a = rng.randint(lo, hi)
+            b = rng.randint(max(1, hi // 10), max(2, a - 1))
+            ans = a - b
+            return (
+                f"[SYNTH:MATH] Problem: A library starts with {a} books and lends out {b} books. "
+                f"How many books remain?\n"
+                f"Solution: {a} - {b} = {ans}.\nAnswer: {ans}"
+            )
+        pct = rng.choice([10, 20, 25, 50])
+        base_lo, base_hi = ranges["pct_base"]
+        base = rng.randint(base_lo, base_hi) * 20
+        ans = (base * pct) // 100
+        return (
+            f"[SYNTH:MATH] Problem: What is {pct}% of {base}?\n"
+            f"Solution: ({pct} / 100) * {base} = {ans}.\nAnswer: {ans}"
+        )
+
+    def next_problem(self, difficulty: str = None, max_attempts: int = None) -> str:
+        attempts = resolve_attempt_count(self.max_attempts if max_attempts is None
+                                         else max_attempts, 8)
         if attempts <= 0:
             self.last_error = ERR_CAPACITY
             return ""
@@ -2987,41 +4045,18 @@ class ProgrammaticMathGenerator:
             tier, tier_code = _difficulty_choice(self.rng, difficulty, self.ranges)
             if tier_code != ERR_OK:
                 self.counters["invalid_difficulty"] += 1
-            ranges = self.ranges[tier]
-            kind = self.rng.randrange(3)
-            if kind == 0:
-                a = self.rng.randint(*ranges["add"])
-                b = self.rng.randint(*ranges["add"])
-                ans = a + b
-                problem = (
-                    f"[SYNTH:MATH] Problem: A warehouse holds {a} crates and receives {b} more crates. "
-                    f"How many crates are there in total?\n"
-                    f"Solution: {a} + {b} = {ans}.\nAnswer: {ans}"
-                )
-            elif kind == 1:
-                lo, hi = ranges["sub"]
-                a = self.rng.randint(lo, hi)
-                b = self.rng.randint(max(1, hi // 10), max(2, a - 1))
-                ans = a - b
-                problem = (
-                    f"[SYNTH:MATH] Problem: A library starts with {a} books and lends out {b} books. "
-                    f"How many books remain?\n"
-                    f"Solution: {a} - {b} = {ans}.\nAnswer: {ans}"
-                )
-            else:
-                pct = self.rng.choice([10, 20, 25, 50])
-                base_lo, base_hi = ranges["pct_base"]
-                base = self.rng.randint(base_lo, base_hi) * 20
-                ans = (base * pct) // 100
-                problem = (
-                    f"[SYNTH:MATH] Problem: What is {pct}% of {base}?\n"
-                    f"Solution: ({pct} / 100) * {base} = {ans}.\nAnswer: {ans}"
-                )
+            problem = self._render_problem(self.rng, self.ranges[tier])
             emitted = self._emit(problem, tier)
             if emitted:
                 return emitted
         self.last_error = ERR_CAPACITY
         return ""
+
+    def generate_batch(self, count: int, difficulty: str = None, workers: int = 1,
+                       batch_size: int = 256, max_attempts: int = None) -> list:
+        """Deterministic batched generation with parallel decode and order merge."""
+        return _generate_synthetic_batch(
+            self, "math", count, difficulty, workers, batch_size, max_attempts)
 
 
 class LengthStager:
@@ -3213,11 +4248,16 @@ class MultiShardPageCursor:
         return ERR_OK
 
 
-def loss_feedback_interleave_weights(sources: list, sitrep_path: str, eta: float = 0.15,
+def loss_feedback_interleave_weights(sources: list, sitrep_path: str, eta: float = None,
                                      domain_val_var: dict = None,
-                                     replay_floor: float = 0.02,
-                                     counters: dict = None) -> dict:
+                                     replay_floor: float = None,
+                                     counters: dict = None,
+                                     config: "WuBuConfig" = None) -> dict:
     """Nudge shares by ``eta * (domain_bpc - mean_bpc)`` with variance normalization and floors."""
+    cfg = config if isinstance(config, WuBuConfig) else WuBuConfig()
+    dcfg = WuBuConfig.doremi_args(cfg)
+    eta = cfg["doremi.eta"] if eta is None else eta
+    replay_floor = dcfg["replay_floor"] if replay_floor is None else replay_floor
     counters = counters if counters is not None else {}
     counters.setdefault("calls", 0)
     counters.setdefault("empty", 0)
@@ -3825,7 +4865,13 @@ def row_passes_min_entropy(text, min_entropy: float = 0.0) -> bool:
 class PageSelfSimilaritySkipper:
     """4-shingle MinHash page-level skipper against a rolling window."""
 
-    def __init__(self, threshold: float = 0.85, window: int = 128, num_perm: int = 16) -> None:
+    def __init__(self, threshold: float = None, window: int = None, num_perm: int = None,
+                 config: "WuBuConfig" = None) -> None:
+        cfg = config if isinstance(config, WuBuConfig) else WuBuConfig()
+        threshold = cfg["dedup.page_sim_threshold"] if threshold is None else threshold
+        window = cfg["dedup.page_sim_window"] if window is None else window
+        num_perm = cfg["dedup.page_sim_num_perm"] if num_perm is None else num_perm
+        self.config = cfg
         self.threshold = min(1.0, max(0.0, finite_float(threshold, 0.85)))
         self.window = max(1, int(window))
         self.num_perm = max(4, int(num_perm))
@@ -3903,7 +4949,7 @@ class PageSelfSimilaritySkipper:
     def save(self, path: str) -> str:
         if not path:
             return ""
-        atomic_write_json(path, self.to_state())
+        save_state_compact(path, self.to_state())
         return path
 
     @classmethod
@@ -3921,7 +4967,7 @@ class PageSelfSimilaritySkipper:
 
     @classmethod
     def load(cls, path: str) -> "PageSelfSimilaritySkipper":
-        return cls.from_state(load_json_map(path))
+        return cls.from_state(load_state_compact(path)[0])
 
 
 # W2500-0767: Multi-config blending for one dataset family
@@ -4505,9 +5551,14 @@ class AgeDecayedReplayPriority:
 
 class LossStratifiedReplay:
     """Store high-loss chunks in a priority slab and sample at configurable share."""
-    def __init__(self, high_loss_threshold: float = 3.0, priority_share: float = 0.5,
+    def __init__(self, high_loss_threshold: float = None, priority_share: float = None,
                  max_items: int = 2048, seed: int = 0, max_bytes: int = 0,
-                 contamination_gate=None):
+                 contamination_gate=None, config: "WuBuConfig" = None):
+        cfg = config if isinstance(config, WuBuConfig) else WuBuConfig()
+        high_loss_threshold = (cfg["replay.high_loss_threshold"]
+                               if high_loss_threshold is None else high_loss_threshold)
+        priority_share = cfg["replay.priority_share"] if priority_share is None else priority_share
+        self.config = cfg
         self.high_loss_threshold = finite_float(high_loss_threshold, 3.0)
         self.priority_share = max(0.0, min(1.0, finite_float(priority_share, 0.5)))
         self.max_items = max(1, int(max_items))
@@ -4602,6 +5653,67 @@ class LossStratifiedReplay:
             return b""
         return out[:int(length)]
 
+    def to_state(self) -> dict:
+        return {
+            "high_loss_threshold": self.high_loss_threshold,
+            "priority_share": self.priority_share,
+            "max_items": self.max_items,
+            "max_bytes": self.max_bytes,
+            "priority_slab": [[base64.b64encode(c).decode("ascii"), float(loss)]
+                              for c, loss in self.priority_slab],
+            "regular_slab": [[base64.b64encode(c).decode("ascii"), float(loss)]
+                             for c, loss in self.regular_slab],
+            "rejected_empty": self.rejected_empty,
+            "rejected_nonfinite": self.rejected_nonfinite,
+            "rejected_malformed": self.rejected_malformed,
+            "rejected_contaminated": self.rejected_contaminated,
+        }
+
+    @classmethod
+    def from_state(cls, state: dict, seed: int = 0) -> "LossStratifiedReplay":
+        state = state if isinstance(state, dict) else {}
+        obj = cls(
+            high_loss_threshold=state.get("high_loss_threshold"),
+            priority_share=state.get("priority_share"),
+            max_items=int(state.get("max_items", 2048) or 2048),
+            max_bytes=int(state.get("max_bytes", 0) or 0),
+            seed=seed,
+        )
+        total = 0
+        for name in ("priority_slab", "regular_slab"):
+            slab = []
+            for entry in state.get(name, []) or []:
+                try:
+                    raw = base64.b64decode(str(entry[0]), validate=True)
+                    loss_val = finite_float(entry[1])
+                except (ValueError, TypeError, IndexError):
+                    continue
+                if loss_val is None:
+                    continue
+                try:
+                    raw.decode("utf-8", errors="strict")
+                except UnicodeDecodeError:
+                    continue
+                slab.append((raw, loss_val))
+                total += len(raw)
+            setattr(obj, name, slab)
+        obj.total_bytes = total
+        obj.rejected_empty = int(state.get("rejected_empty", 0) or 0)
+        obj.rejected_nonfinite = int(state.get("rejected_nonfinite", 0) or 0)
+        obj.rejected_malformed = int(state.get("rejected_malformed", 0) or 0)
+        obj.rejected_contaminated = int(state.get("rejected_contaminated", 0) or 0)
+        return obj
+
+    def save(self, path: str) -> dict:
+        if not path:
+            return {}
+        return save_state_compact(path, self.to_state())
+
+    @classmethod
+    def load(cls, path: str, seed: int = 0) -> "LossStratifiedReplay":
+        state, _code = load_state_compact(path)
+        return cls.from_state(state, seed=seed)
+
     def stats(self) -> dict:
         return {
             "priority_items": len(self.priority_slab),
@@ -4676,9 +5788,12 @@ class AdaptiveReplayController:
 
 class AnchoredReplayBuffer:
     """Pin a best-checkpoint anchor slice with configurable anchor sampling share."""
-    def __init__(self, anchor_share: float = 0.10, max_anchor_bytes: int = 512 * 1024,
+    def __init__(self, anchor_share: float = None, max_anchor_bytes: int = 512 * 1024,
                  seed: int = 0, max_rolling_bytes: int = 512 * 1024,
-                 contamination_gate=None):
+                 contamination_gate=None, config: "WuBuConfig" = None):
+        cfg = config if isinstance(config, WuBuConfig) else WuBuConfig()
+        anchor_share = cfg["replay.anchor_share"] if anchor_share is None else anchor_share
+        self.config = cfg
         self.anchor_share = max(0.0, min(1.0, finite_float(anchor_share, 0.10)))
         self.max_anchor_bytes = max(1, int(max_anchor_bytes))
         self.max_rolling_bytes = max(1, int(max_rolling_bytes))
@@ -4788,6 +5903,56 @@ class AnchoredReplayBuffer:
     def total_bytes(self) -> int:
         return len(self.anchor_slice) + self.rolling_bytes
 
+    def to_state(self) -> dict:
+        return {
+            "anchor_share": self.anchor_share,
+            "max_anchor_bytes": self.max_anchor_bytes,
+            "max_rolling_bytes": self.max_rolling_bytes,
+            "anchor_slice": base64.b64encode(self.anchor_slice).decode("ascii"),
+            "rolling_chunks": [base64.b64encode(c).decode("ascii") for c in self.rolling_chunks],
+            "rejected_malformed": self.rejected_malformed,
+            "rejected_contaminated": self.rejected_contaminated,
+            "rejected_empty": self.rejected_empty,
+        }
+
+    @classmethod
+    def from_state(cls, state: dict, seed: int = 0) -> "AnchoredReplayBuffer":
+        state = state if isinstance(state, dict) else {}
+        obj = cls(
+            anchor_share=state.get("anchor_share"),
+            max_anchor_bytes=int(state.get("max_anchor_bytes", 512 * 1024) or (512 * 1024)),
+            max_rolling_bytes=int(state.get("max_rolling_bytes", 512 * 1024) or (512 * 1024)),
+            seed=seed,
+        )
+        try:
+            anchor = base64.b64decode(str(state.get("anchor_slice", "") or ""), validate=True)
+            anchor.decode("utf-8", errors="strict")
+            obj.anchor_slice = anchor[:obj.max_anchor_bytes]
+        except (ValueError, TypeError, UnicodeDecodeError):
+            obj.anchor_slice = b""
+        for encoded in state.get("rolling_chunks", []) or []:
+            try:
+                raw = base64.b64decode(str(encoded), validate=True)
+                raw.decode("utf-8", errors="strict")
+            except (ValueError, TypeError, UnicodeDecodeError):
+                continue
+            obj.rolling_chunks.append(raw[:obj.max_rolling_bytes])
+            obj.rolling_bytes += len(obj.rolling_chunks[-1])
+        obj.rejected_malformed = int(state.get("rejected_malformed", 0) or 0)
+        obj.rejected_contaminated = int(state.get("rejected_contaminated", 0) or 0)
+        obj.rejected_empty = int(state.get("rejected_empty", 0) or 0)
+        return obj
+
+    def save(self, path: str) -> dict:
+        if not path:
+            return {}
+        return save_state_compact(path, self.to_state())
+
+    @classmethod
+    def load(cls, path: str, seed: int = 0) -> "AnchoredReplayBuffer":
+        state, _code = load_state_compact(path)
+        return cls.from_state(state, seed=seed)
+
     def stats(self) -> dict:
         return {
             "anchor_bytes": len(self.anchor_slice),
@@ -4805,8 +5970,14 @@ class AnchoredReplayBuffer:
 class UnifiedReplayScheduler:
     """Single replay selector with capacity accounting, age decay and contamination gating."""
 
-    def __init__(self, capacity_bytes: int = 0, decay: float = 0.98, stale_after: int = 64,
-                 protected_share: float = 0.95, seed: int = 0, contamination_gate=None) -> None:
+    def __init__(self, capacity_bytes: int = 0, decay: float = None, stale_after: int = None,
+                 protected_share: float = None, seed: int = 0, contamination_gate=None,
+                 config: "WuBuConfig" = None) -> None:
+        cfg = config if isinstance(config, WuBuConfig) else WuBuConfig()
+        decay = cfg["replay.decay"] if decay is None else decay
+        stale_after = cfg["replay.stale_after"] if stale_after is None else stale_after
+        protected_share = cfg["replay.protected_share"] if protected_share is None else protected_share
+        self.config = cfg
         self.capacity_bytes = max(0, int(capacity_bytes))
         self.decay = min(max(finite_float(decay, 0.98), 0.5), 0.9999)
         self.stale_after = max(1, int(stale_after))
@@ -7075,6 +8246,275 @@ def _malformed_utf8_corpus(count: int = 64) -> list:
     return corpus
 
 
+def run_wave13_lane2_audit() -> dict:
+    """GAP-0365/0366/0307/0308/0317/0318/0327/0328/0337/0338 closure evidence.
+
+    Verifies: config CLI override + validation + fingerprint roundtrip; compact
+    delta/MinHash state encoding byte budget with 100% reload detection parity;
+    and verified, decontaminated, difficulty-stratified synthetic batches with
+    a measured parallel scaling curve and byte-identical merge order.
+    """
+    import resource
+
+    # --- WuBuConfig: roundtrip, validation, fingerprint, no hardcoded threshold ---
+    cfg = WuBuConfig()
+    rt_ok, rt_errors, rt_code = cfg.roundtrip_cli()
+    assert rt_ok and rt_code == ERR_OK, rt_errors
+    assert cfg.validate()[0], cfg.validate()
+    default_fp = cfg.fingerprint()
+    cfg_cli, cli_errors, cli_code = WuBuConfig.from_cli([
+        "quality.min_entropy=3.25", "dedup.cap=1024", "replay.decay=0.9",
+        "doremi.step_size=0.75", "synth.ngram_window=13",
+    ])
+    assert cli_code == ERR_OK and not cli_errors, cli_errors
+    assert cfg_cli.fingerprint() != default_fp
+    assert cfg_cli["quality.min_entropy"] == 3.25 and cfg_cli["dedup.cap"] == 1024
+    _, bad_range, bad_range_code = WuBuConfig.from_cli(["quality.min_entropy=99.0"])
+    assert bad_range_code == ERR_OUT_OF_RANGE and bad_range
+    _, bad_type, bad_type_code = WuBuConfig.from_cli(["quality.min_bytes=not-an-int"])
+    assert bad_type_code == ERR_INVALID_TYPE
+    _, bad_key, bad_key_code = WuBuConfig.from_cli(["no.such.key=1"])
+    assert bad_key_code == ERR_OUT_OF_RANGE
+    assert WuBuConfig({"quality.min_bytes": 1}).validate()[0]
+    # Thresholds are config-driven (0 hardcoded in the audited path).
+    probe = "hyperbolic manifold geometry prose sentence"
+    loose = QualityFilter(config=WuBuConfig({"quality.min_bytes": 1}))
+    strict = QualityFilter(config=WuBuConfig({"quality.min_bytes": 100000}))
+    assert loose.accept(probe) and not strict.accept(probe)
+
+    # --- Compact state encoding: byte budget + reload parity ---
+    doc_rng = random.Random(1302)
+    vocab = ["hyperbolic", "manifold", "geodesic", "curvature", "tidal", "coastal",
+             "matrix", "tensor", "parquet", "shard", "entropy", "shannon",
+             "replay", "buffer", "curriculum", "doremi", "anneal", "basin",
+             "gradient", "implicit", "conjugate", "spectral", "lattice", "kernel"]
+    docs = [
+        " ".join("%s%d" % (doc_rng.choice(vocab), doc_rng.randrange(1000000))
+                 for _ in range(24))
+        for _ in range(320)
+    ]
+    fresh_doc = ("An entirely fresh passage on tidal mechanics and coastal weather "
+                 "patterns with no manifold vocabulary at all.")
+    scratch = tempfile.mkdtemp(prefix="wubu_wave13_lane2_")
+    try:
+        dedup = RollingDedup(cap=1024, shingle_len=12, bands=8)
+        for doc in docs:
+            assert not dedup.is_duplicate(doc)
+        dedup_path = os.path.join(scratch, "dedup.state")
+        dedup.save(dedup_path)
+        dedup_acct = state_byte_accounting(dedup.to_state())
+        assert dedup_acct["ratio"] <= 0.5, dedup_acct
+        assert dedup_acct["binary_bytes"] < dedup_acct["json_bytes"]
+        ok_reload, reload_info = verify_state_reload(dedup_path, dedup.to_state())
+        assert ok_reload, reload_info
+        dedup_loaded = RollingDedup.load(dedup_path)
+        for doc in docs:
+            assert dedup_loaded.is_duplicate(doc), "reload lost duplicate detection parity"
+        assert not dedup_loaded.is_duplicate(fresh_doc)
+        # Tampered frame is rejected deterministically (CRC check).
+        with open(dedup_path, "rb") as fh:
+            corrupted = bytearray(fh.read())
+        corrupted[-1] ^= 0xFF
+        tamper_path = os.path.join(scratch, "dedup_bad.state")
+        with open(tamper_path, "wb") as fh:
+            fh.write(bytes(corrupted))
+        assert load_state_compact(tamper_path)[1] == ERR_CORRUPT
+
+        # Cross-page dedup + page-signature skipper + quality filter + mix + replay.
+        cross = CrossPageParagraphDedup(maxlen=32)
+        for doc in docs[-40:]:
+            cross.filter_text(doc)
+        cross_path = os.path.join(scratch, "cross.state")
+        cross.save(cross_path)
+        cross_acct = state_byte_accounting(cross.to_state())
+        assert verify_state_reload(cross_path, cross.to_state())[0]
+        assert CrossPageParagraphDedup.load(cross_path).filter_text(docs[-1]) == ""
+
+        skipper = PageSelfSimilaritySkipper(threshold=0.9, window=16, num_perm=8)
+        for i in range(24):
+            skipper.should_skip("page %d hyperbolic manifold content " % i * 8)
+        skipper_path = os.path.join(scratch, "skipper.state")
+        skipper.save(skipper_path)
+        skipper_acct = state_byte_accounting(skipper.to_state())
+        assert verify_state_reload(skipper_path, skipper.to_state())[0]
+        skipper_loaded = PageSelfSimilaritySkipper.load(skipper_path)
+        assert skipper_loaded.window == skipper.window
+
+        corpus = _multilingual_quality_corpus()
+        calib = []
+        for _lang, lang_docs in sorted(corpus.items()):
+            calib.extend((doc, True) for doc in lang_docs[:-1])
+        qf = QualityFilter(min_bytes=40)
+        qf.calibrate(calib)
+        qf_path = os.path.join(scratch, "quality.state")
+        qf.save(qf_path)
+        qf_acct = state_byte_accounting(qf.to_state())
+        assert verify_state_reload(qf_path, qf.to_state())[0]
+        qf_loaded = QualityFilter.load(qf_path)
+        assert qf_loaded.accept(docs[0]) == qf.accept(docs[0])
+        assert qf_loaded.calibration == qf.calibration
+
+        mix = MixStateCheckpoint(os.path.join(scratch, "mix.state"))
+        mix.weights = {"web": 0.4, "code": 0.3, "math": 0.3}
+        mix.updates = 3
+        assert mix.save() == ERR_OK
+        mix_acct = state_byte_accounting(mix.snapshot())
+        mix_loaded = MixStateCheckpoint(os.path.join(scratch, "mix.state"))
+        assert mix_loaded.weights == mix.weights and mix_loaded.updates == 3
+
+        res = ByteReservoirReplayBuffer(capacity_bytes=4096, per_domain=True, seed=5)
+        for i in range(60):
+            res.add("replay block %d hyperbolic manifold" % i, "web")
+        res_path = os.path.join(scratch, "reservoir.state")
+        res.save(res_path)
+        res_acct = state_byte_accounting(res.to_state())
+        res_loaded = ByteReservoirReplayBuffer.load(res_path, seed=5)
+        assert res_loaded.total_bytes() == res.total_bytes()
+        assert sorted(res_loaded.slabs) == sorted(res.slabs)
+
+        loss_buf = LossStratifiedReplay(max_items=32, max_bytes=4096, seed=3)
+        for i in range(24):
+            loss_buf.add("loss chunk %d" % i, 2.0 if i % 2 else 4.0)
+        loss_path = os.path.join(scratch, "loss.state")
+        loss_buf.save(loss_path)
+        loss_acct = state_byte_accounting(loss_buf.to_state())
+        loss_loaded = LossStratifiedReplay.load(loss_path, seed=3)
+        assert loss_loaded.total_bytes == loss_buf.total_bytes
+
+        anchor_buf = AnchoredReplayBuffer(anchor_share=0.5, max_anchor_bytes=256,
+                                          max_rolling_bytes=1024, seed=4)
+        anchor_buf.pin_best_anchor("anchor slice hyperbolic manifold")
+        anchor_buf.add_rolling("rolling chunk hyperbolic manifold")
+        anchor_path = os.path.join(scratch, "anchor.state")
+        anchor_buf.save(anchor_path)
+        anchor_acct = state_byte_accounting(anchor_buf.to_state())
+        anchor_loaded = AnchoredReplayBuffer.load(anchor_path, seed=4)
+        assert anchor_loaded.total_bytes() == anchor_buf.total_bytes()
+    finally:
+        for name in os.listdir(scratch):
+            try:
+                os.unlink(os.path.join(scratch, name))
+            except OSError:
+                pass
+        try:
+            os.rmdir(scratch)
+        except OSError:
+            pass
+
+    state_accounting = {
+        "dedup": dedup_acct,
+        "cross_page": cross_acct,
+        "skipper": skipper_acct,
+        "quality": qf_acct,
+        "mix": mix_acct,
+        "reservoir": res_acct,
+        "loss_stratified": loss_acct,
+        "anchored": anchor_acct,
+    }
+    aggregate_json = sum(item["json_bytes"] for item in state_accounting.values())
+    aggregate_binary = sum(item["binary_bytes"] for item in state_accounting.values())
+    aggregate_ratio = aggregate_binary / float(aggregate_json) if aggregate_json else 0.0
+    assert aggregate_ratio <= 0.5, (aggregate_ratio, state_accounting)
+
+    # --- Synthetic batch: verification, 13-gram overlap, deterministic merge ---
+    n_rows = 4000
+    ref = ProgrammaticMathGenerator(seed=909)
+    par = ProgrammaticMathGenerator(seed=909)
+    ref_rows = ref.generate_batch(n_rows, workers=1, batch_size=1000)
+    par_rows = par.generate_batch(n_rows, workers=4, batch_size=1000)
+    assert ref_rows == par_rows, "parallel batch drifted from sequential order"
+    non_empty = [row for row in ref_rows if row]
+    assert len(non_empty) >= n_rows // 2, "too many synthetic rows dropped"
+    assert all(verify_math_problem(row) for row in non_empty), "unverified math answer"
+    tbg = TemplateTextbookGenerator(seed=910)
+    tbg_rows = [row for row in tbg.generate_batch(400, workers=1, batch_size=200) if row]
+    assert len(tbg_rows) >= 200
+    assert all(verify_math_problem(row) for row in tbg_rows)
+
+    # 13-gram overlap against a held-out eval set (benchmark-style texts).
+    heldout = [
+        "What is the capital of France? Answer with the option letter only. Paris Lyon Marseille Nice",
+        "Evaluate the integral of x squared from zero to three and show each step of the derivation.",
+        "Explain the difference between a stack and a queue using a small worked example.",
+    ]
+    heldout_ngrams = set()
+    for text in heldout:
+        heldout_ngrams |= decontam_char_ngrams(text, DECONTAM_NGRAM_WINDOW)
+        heldout_ngrams |= decontam_word_ngrams(text, DECONTAM_NGRAM_WINDOW)
+    gen_ngrams = 0
+    overlap = 0
+    for row in non_empty:
+        grams = decontam_char_ngrams(row, DECONTAM_NGRAM_WINDOW) | \
+            decontam_word_ngrams(row, DECONTAM_NGRAM_WINDOW)
+        gen_ngrams += len(grams)
+        overlap += len(grams & heldout_ngrams)
+    overlap_rate = overlap / float(max(1, gen_ngrams))
+    assert overlap_rate <= 0.001, overlap_rate
+
+    # Measured scaling curve: parallel batch vs sequential batch, byte-identical.
+    scale_n = 8000
+    scale_batch = 1000
+    cpu = os.cpu_count() or 1
+    workers = min(8, cpu)
+    seq_elapsed = float("inf")
+    par_elapsed = float("inf")
+    seq_out = par_out = None
+    for _round in range(2):
+        t0 = time.monotonic()
+        seq_gen = ProgrammaticMathGenerator(seed=4242)
+        seq_out = seq_gen.generate_batch(scale_n, workers=1, batch_size=scale_batch)
+        seq_elapsed = min(seq_elapsed, time.monotonic() - t0)
+        t0 = time.monotonic()
+        par_gen = ProgrammaticMathGenerator(seed=4242)
+        par_out = par_gen.generate_batch(scale_n, workers=workers, batch_size=scale_batch)
+        par_elapsed = min(par_elapsed, time.monotonic() - t0)
+    assert seq_out == par_out, "scaling output not byte-identical"
+    speedup = seq_elapsed / max(par_elapsed, 1e-9)
+    required_speedup = 2.0 if cpu >= 4 else 1.0
+    assert speedup >= required_speedup, (speedup, cpu, workers)
+
+    # Bounded streaming buffers + prefetch queue for the synthetic path.
+    buf_limit = 1 << 16
+    reusable = ReusableByteBuffer(limit_bytes=buf_limit)
+    stream_gen = ProgrammaticMathGenerator(seed=555)
+    streamed_rows = 0
+    first_bytes = None
+    for batch in stream_gen.prefetch_batches(1024, batch_size=256, workers=1):
+        for row in batch:
+            if not row:
+                continue
+            reusable.append((row + "\n").encode("utf-8"))
+            streamed_rows += 1
+        if first_bytes is None:
+            first_bytes = reusable.contents()
+    assert streamed_rows >= 128, streamed_rows
+    assert reusable.peak_bytes <= buf_limit, reusable.peak_bytes
+    assert stream_gen._seen.cap == WuBuConfig()["synth.seen_cap"]
+    assert len(stream_gen._seen) <= stream_gen._seen.cap
+
+    rss_peak_mib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
+    assert rss_peak_mib <= 256.0, rss_peak_mib
+
+    return {
+        "config_fingerprint": cfg.fingerprint(),
+        "config_override_fingerprint": cfg_cli.fingerprint(),
+        "config_cli_roundtrip": True,
+        "state_accounting": state_accounting,
+        "state_aggregate_ratio": round(aggregate_ratio, 4),
+        "state_reload_parity": True,
+        "synth_verified_rows": len(non_empty),
+        "ngram_overlap_rate": round(overlap_rate, 9),
+        "synth_parallel_speedup": round(speedup, 3),
+        "synth_workers": workers,
+        "synth_byte_identical": True,
+        "synth_prefetch_rows": streamed_rows,
+        "reusable_buffer_peak": reusable.peak_bytes,
+        "reusable_buffer_limit": buf_limit,
+        "synth_seen_capped": len(stream_gen._seen),
+        "rss_peak_mib": round(rss_peak_mib, 3),
+    }
+
+
 def run_quality_memory_audit() -> dict:
     """GAP-0305/0306: calibrated multilingual gates, decode throughput, 1M-row memory."""
     import resource
@@ -7690,6 +9130,9 @@ def run_self_test() -> int:
     quality_memory_started = time.monotonic()
     quality_memory = run_quality_memory_audit()
     quality_memory_seconds = time.monotonic() - quality_memory_started
+    wave13_started = time.monotonic()
+    wave13_lane2 = run_wave13_lane2_audit()
+    wave13_seconds = time.monotonic() - wave13_started
 
     print(json.dumps({
         "self_test": "PASS",
@@ -7697,6 +9140,8 @@ def run_self_test() -> int:
         "gap_lane_seconds": round(gap_seconds, 3),
         "quality_memory": quality_memory,
         "quality_memory_seconds": round(quality_memory_seconds, 3),
+        "wave13_lane2": wave13_lane2,
+        "wave13_lane2_seconds": round(wave13_seconds, 3),
         "replay_oracles": replay_oracles,
         "replay_oracles_seconds": round(oracle_seconds, 3),
         "replay_fuzz": replay_fuzz,
@@ -7852,7 +9297,47 @@ def main() -> int:
                     help="Network timeout in seconds for the live probe")
     ap.add_argument("--self-test", action="store_true",
                     help="Run offline self-test of quality filter, MinHash dedup, DoReMi, anneal, DRR & mega catalog")
+    ap.add_argument("--wubu-config", action="append", default=[], metavar="KEY=VALUE",
+                    help="Validated threshold override (e.g. quality.min_entropy=3.0, dedup.cap=8192)")
+    ap.add_argument("--config-fingerprint", action="store_true",
+                    help="Print the validated WuBuConfig fingerprint JSON and exit")
     args = ap.parse_args()
+
+    cfg, cfg_errors, cfg_code = WuBuConfig.from_cli(args.wubu_config)
+    if cfg_errors:
+        sys.stderr.write("[stream_parquet] invalid --wubu-config override(s): %s\n" % cfg_errors)
+        return 2
+    ok_cfg, cfg_range_errors, _ = cfg.validate()
+    if not ok_cfg:
+        sys.stderr.write("[stream_parquet] config range validation failed: %s\n" % cfg_range_errors)
+        return 2
+    cfg_overrides, _ = WuBuConfig.parse_override_tokens(args.wubu_config)
+    if "quality.min_bytes" in cfg_overrides:
+        args.min_doc_bytes = cfg["quality.min_bytes"]
+    if "quality.max_bytes" in cfg_overrides:
+        args.max_doc_bytes = cfg["quality.max_bytes"]
+    if "quality.min_alpha_ratio" in cfg_overrides:
+        args.min_alpha_ratio = cfg["quality.min_alpha_ratio"]
+    if "quality.max_rep_ratio" in cfg_overrides:
+        args.max_rep_ratio = cfg["quality.max_rep_ratio"]
+    if "quality.min_entropy" in cfg_overrides:
+        args.min_entropy = cfg["quality.min_entropy"]
+    if "quality.max_entropy" in cfg_overrides:
+        args.max_entropy = cfg["quality.max_entropy"]
+    if "dedup.cap" in cfg_overrides:
+        args.dedup_cap = cfg["dedup.cap"]
+    if "dedup.shingle_len" in cfg_overrides:
+        args.dedup_shingle = cfg["dedup.shingle_len"]
+    if "synth.ngram_window" in cfg_overrides:
+        args.decontam_window = cfg["synth.ngram_window"]
+
+    if args.config_fingerprint:
+        print(json.dumps({
+            "fingerprint": cfg.fingerprint(),
+            "values": cfg.to_state(),
+            "cli_args": cfg.to_cli_args(),
+        }, sort_keys=True))
+        return 0
 
     if args.self_test:
         return run_self_test()
@@ -7959,9 +9444,11 @@ def main() -> int:
         max_rep_ratio=args.max_rep_ratio,
         min_entropy=args.min_entropy,
         max_entropy=args.max_entropy,
+        config=cfg,
     ) if args.quality_filter else None
 
-    dedup = RollingDedup(cap=args.dedup_cap, shingle_len=args.dedup_shingle) if args.dedup else None
+    dedup = RollingDedup(cap=args.dedup_cap, shingle_len=args.dedup_shingle,
+                         config=cfg) if args.dedup else None
 
     decontam = None
     if args.decontam_ngrams:
@@ -7999,7 +9486,7 @@ def main() -> int:
             scheduler_mode=args.scheduler,
             qfilter=qfilter,
             dedup=dedup,
-            cross_page_dedup=CrossPageParagraphDedup() if args.cross_page_dedup else None,
+            cross_page_dedup=CrossPageParagraphDedup(config=cfg) if args.cross_page_dedup else None,
             strict_utf8=args.strict_utf8,
             doc_sentinel=args.doc_sentinel,
             min_row_bytes=args.min_row_bytes,

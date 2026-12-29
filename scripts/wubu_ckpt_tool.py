@@ -13,6 +13,7 @@ Implements Wave 2C improvements:
 
 import argparse
 import array
+import concurrent.futures
 import contextlib
 import hashlib
 import hmac
@@ -99,6 +100,7 @@ BITBALL_NAME_TO_ENCODING = {
 DEFAULT_SIGN_KEY = "wubu-bitball-manifest-integrity-key"
 DEFAULT_MAX_TENSORS = 100000
 DEFAULT_MAX_ELEMENTS = 1 << 31
+DEFAULT_MAX_ARTIFACT_BYTES = 50 * 1024 * 1024
 BITBALL_SCHEMA = "wubu.bitball.bundle"
 
 # Byte -> trit lookup tables keep bundle verification linear in bytes rather
@@ -263,14 +265,13 @@ def sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
-def atomic_write_json(path: str, payload: dict) -> None:
+def atomic_write_bytes(path: str, data: bytes) -> None:
     parent = os.path.dirname(os.path.abspath(path)) or "."
     os.makedirs(parent, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=".wubu_manifest_", suffix=".tmp", dir=parent)
+    fd, tmp = tempfile.mkstemp(prefix=".wubu_artifact_", suffix=".tmp", dir=parent)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2, sort_keys=True)
-            f.write("\n")
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)
@@ -282,7 +283,165 @@ def atomic_write_json(path: str, payload: dict) -> None:
                 pass
 
 
-def parse_wubu_checkpoint(path: str, load_tensor_data: bool = False) -> dict:
+def atomic_write_json(path: str, payload: dict, max_bytes=None) -> int:
+    """Atomically write canonical JSON, optionally enforcing a byte budget."""
+    text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    encoded = text.encode("utf-8")
+    if max_bytes is not None and len(encoded) > int(max_bytes):
+        raise CkptError(
+            "E_CAPACITY_LIMIT",
+            f"JSON artifact {path} is {len(encoded)} bytes, budget {int(max_bytes)}",
+        )
+    atomic_write_bytes(path, encoded)
+    return len(encoded)
+
+
+def stream_json(payload: dict, out, max_bytes=None) -> int:
+    """Stream canonical JSON to `out` in chunks, bounding the total bytes.
+
+    Large checkpoint reports never materialise as one monolithic string: each
+    encoder chunk is written as it is produced and the running byte total is
+    checked against the artifact budget. Raises E_CAPACITY_LIMIT on overflow.
+    """
+    encoder = json.JSONEncoder(indent=2, sort_keys=True, ensure_ascii=False)
+    written = 0
+    budget = None if max_bytes is None else int(max_bytes)
+    for chunk in encoder.iterencode(payload):
+        written += len(chunk.encode("utf-8"))
+        if budget is not None and written > budget:
+            raise CkptError(
+                "E_CAPACITY_LIMIT",
+                f"streamed JSON report exceeded budget {budget} bytes",
+            )
+        out.write(chunk)
+    out.write("\n")
+    written += 1
+    if budget is not None and written > budget:
+        raise CkptError(
+            "E_CAPACITY_LIMIT",
+            f"streamed JSON report exceeded budget {budget} bytes",
+        )
+    return written
+
+
+def emit_json(payload: dict, args, out_path=None) -> int:
+    """Emit JSON to stdout or --json-out with a bounded artifact budget."""
+    budget = getattr(args, "max_artifact_bytes", DEFAULT_MAX_ARTIFACT_BYTES)
+    target = out_path if out_path is not None else getattr(args, "json_out", None)
+    if target:
+        text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+        data = text.encode("utf-8")
+        if budget is not None and len(data) > int(budget):
+            raise CkptError(
+                "E_CAPACITY_LIMIT",
+                f"JSON artifact {target} is {len(data)} bytes, budget {int(budget)}",
+            )
+        atomic_write_bytes(target, data)
+        return len(data)
+    return stream_json(payload, sys.stdout, max_bytes=budget)
+
+
+def _tensor_stats_from_bytes(data, nel: int) -> dict:
+    arr = array.array("f")
+    arr.frombytes(data)
+    if sys.byteorder != "little":
+        arr.byteswap()
+    t_nan = 0
+    t_inf = 0
+    t_min = float("inf")
+    t_max = float("-inf")
+    t_sum = 0.0
+    t_sq = 0.0
+    for v in arr:
+        if math.isnan(v):
+            t_nan += 1
+        elif math.isinf(v):
+            t_inf += 1
+        else:
+            if v < t_min:
+                t_min = v
+            if v > t_max:
+                t_max = v
+            t_sum += v
+            t_sq += v * v
+    finite_n = nel - t_nan - t_inf
+    t_mean = (t_sum / finite_n) if finite_n > 0 else 0.0
+    t_l2 = math.sqrt(t_sq)
+    if finite_n == 0:
+        t_min = 0.0
+        t_max = 0.0
+    return {
+        "min": round(t_min, 6),
+        "max": round(t_max, 6),
+        "mean": round(t_mean, 6),
+        "l2_norm": round(t_l2, 6),
+        "nan_count": t_nan,
+        "inf_count": t_inf,
+    }
+
+
+def load_digest_cache(cache_path: str) -> dict:
+    """Load a per-tensor SHA-256 cache; a corrupt cache is ignored, never fatal."""
+    if not cache_path or not os.path.isfile(cache_path):
+        return {"version": 1, "entries": {}}
+    try:
+        with open(cache_path, "r", encoding="utf-8") as f:
+            loaded = strict_json_loads(f.read())
+    except (OSError, CkptError):
+        return {"version": 1, "entries": {}}
+    if not isinstance(loaded, dict) or not isinstance(loaded.get("entries"), dict):
+        return {"version": 1, "entries": {}}
+    return {"version": 1, "entries": loaded["entries"]}
+
+
+def save_digest_cache(cache_path: str, cache: dict, max_bytes=None) -> None:
+    if not cache_path:
+        return
+    try:
+        atomic_write_json(cache_path, cache, max_bytes=max_bytes)
+    except (OSError, CkptError):
+        pass
+
+
+def _digest_cache_key(file_size: int, mtime_ns: int, offset: int, nbytes: int) -> str:
+    return f"{file_size}:{mtime_ns}:{offset}:{nbytes}"
+
+
+def _cached_or_thread_worker(task) -> tuple:
+    """Serial / cache-hit task: hash + stats for one tensor slice."""
+    name, offset, nbytes, nel, want_fnv, raw, cache_entry = task
+    if cache_entry is not None:
+        stats = dict(cache_entry)
+        stats["sha256"] = cache_entry.get("sha256")
+        return name, nel, stats, cache_entry.get("fnv1a")
+    data = memoryview(raw)[offset:offset + nbytes]
+    stats = _tensor_stats_from_bytes(data, nel)
+    stats["sha256"] = hashlib.sha256(data).hexdigest()
+    t_hash = fnv1a_64_update(FNV_OFFSET, data) if want_fnv else None
+    return name, nel, stats, t_hash
+
+
+def _tensor_process_worker(task) -> tuple:
+    """Process-pool task: read one tensor slice, hash it and compute stats."""
+    name, path, offset, nbytes, nel, want_fnv = task
+    with open(path, "rb") as handle:
+        handle.seek(offset)
+        data = handle.read(nbytes)
+    stats = _tensor_stats_from_bytes(data, nel)
+    stats["sha256"] = hashlib.sha256(data).hexdigest()
+    t_hash = fnv1a_64_update(FNV_OFFSET, data) if want_fnv else None
+    return name, nel, stats, t_hash
+
+
+def _cached_tensor_result(task) -> tuple:
+    name, _, _, nel, _, _, cache_entry = task
+    stats = dict(cache_entry)
+    stats["sha256"] = cache_entry.get("sha256")
+    return name, nel, stats, cache_entry.get("fnv1a")
+
+
+def parse_wubu_checkpoint(path: str, load_tensor_data: bool = False,
+                          workers: int = 1, cache_path: str = None) -> dict:
     if not os.path.isfile(path):
         raise CkptError("E_NOT_FOUND", f"checkpoint not found: {path}")
     file_size = os.path.getsize(path)
@@ -389,6 +548,8 @@ def parse_wubu_checkpoint(path: str, load_tensor_data: bool = False) -> dict:
     )
     manifest_fnv_computed = FNV_OFFSET
 
+    # Directory walk: validate every tensor header/guard before touching data.
+    entries = []
     for i in range(n_tensors):
         if pos + 4 > payload_len:
             raise CkptError(
@@ -409,63 +570,124 @@ def parse_wubu_checkpoint(path: str, load_tensor_data: bool = False) -> dict:
                 f"tensor payload length guard triggered for '{tname}': "
                 f"need {nbytes}, have {payload_len - pos}",
             )
-        tbytes = bytes(payload[pos:pos + nbytes])
-        arr = array.array("f")
-        arr.frombytes(tbytes)
-        if sys.byteorder != "little":
-            arr.byteswap()
+        entries.append((tname, pos, nbytes, nel))
         pos += nbytes
+
+    # Optional content-addressed SHA-256 cache keyed by (size, mtime, span).
+    mtime_ns = 0
+    try:
+        mtime_ns = os.stat(path).st_mtime_ns
+    except OSError:
+        mtime_ns = 0
+    digest_cache = load_digest_cache(cache_path) if cache_path else None
+    cache_hits = 0
+    cache_entries = digest_cache["entries"] if digest_cache is not None else None
+
+    tasks = []
+    for tname, start, nbytes, nel in entries:
+        entry = None
+        if cache_entries is not None:
+            key = _digest_cache_key(file_size, mtime_ns,
+                                    HEADER_SIZE + start, nbytes)
+            candidate = cache_entries.get(key)
+            if (isinstance(candidate, dict)
+                    and candidate.get("sha256")
+                    and candidate.get("n_elems") == nel):
+                entry = candidate
+                cache_hits += 1
+        tasks.append((tname, HEADER_SIZE + start, nbytes, nel,
+                      want_manifest_fnv, raw, entry))
+
+    workers = max(1, int(workers or 1))
+    tensor_phase_started = time.perf_counter()
+    results = [None] * len(tasks)
+    pending = []
+    for index, task in enumerate(tasks):
+        if task[6] is not None:
+            results[index] = _cached_tensor_result(task)
+        else:
+            pending.append(index)
+
+    if pending and workers > 1 and not load_tensor_data:
+        proc_tasks = [
+            (tasks[i][0], path, tasks[i][1], tasks[i][2], tasks[i][3],
+             tasks[i][4])
+            for i in pending
+        ]
+        pool = None
+        try:
+            import multiprocessing as _mp
+            ctx = _mp.get_context("fork") if hasattr(_mp, "get_context") else None
+            pool = concurrent.futures.ProcessPoolExecutor(
+                max_workers=min(workers, len(proc_tasks)), mp_context=ctx
+            )
+            for index, result in zip(pending, pool.map(_tensor_process_worker,
+                                                       proc_tasks)):
+                results[index] = result
+        except Exception:
+            for index in pending:
+                results[index] = _cached_or_thread_worker(tasks[index])
+        finally:
+            if pool is not None:
+                pool.shutdown(wait=True)
+    elif pending:
+        for index in pending:
+            results[index] = _cached_or_thread_worker(tasks[index])
+
+    tensor_arrays = {} if load_tensor_data else None
+    for (tname, start, nbytes, nel), (_, _, stats, t_hash) in zip(entries, results):
         if tname in seen_names:
             duplicate_tensors.append(tname)
         seen_names.add(tname)
 
         if want_manifest_fnv:
-            t_hash = fnv1a_64_update(FNV_OFFSET, tbytes)
+            if t_hash is None:
+                t_hash = fnv1a_64_update(
+                    FNV_OFFSET, memoryview(raw)[HEADER_SIZE + start:HEADER_SIZE + start + nbytes]
+                )
             manifest_fnv_computed = fnv1a_64_update(
                 manifest_fnv_computed, struct.pack("<Q", t_hash)
             )
 
-        t_nan = 0
-        t_inf = 0
-        t_min = float("inf")
-        t_max = float("-inf")
-        t_sum = 0.0
-        t_sq = 0.0
-        for v in arr:
-            if math.isnan(v):
-                t_nan += 1
-            elif math.isinf(v):
-                t_inf += 1
-            else:
-                if v < t_min:
-                    t_min = v
-                if v > t_max:
-                    t_max = v
-                t_sum += v
-                t_sq += v * v
-        finite_n = nel - t_nan - t_inf
-        t_mean = (t_sum / finite_n) if finite_n > 0 else 0.0
-        t_l2 = math.sqrt(t_sq)
-        if finite_n == 0:
-            t_min = 0.0
-            t_max = 0.0
-
         total_elems += nel
-        total_nans += t_nan
-        total_infs += t_inf
+        total_nans += stats["nan_count"]
+        total_infs += stats["inf_count"]
         tensors.append({
             "name": tname,
             "n_elems": nel,
-            "min": round(t_min, 6),
-            "max": round(t_max, 6),
-            "mean": round(t_mean, 6),
-            "l2_norm": round(t_l2, 6),
-            "nan_count": t_nan,
-            "inf_count": t_inf,
-            "sha256": hashlib.sha256(tbytes).hexdigest(),
+            "min": stats["min"],
+            "max": stats["max"],
+            "mean": stats["mean"],
+            "l2_norm": stats["l2_norm"],
+            "nan_count": stats["nan_count"],
+            "inf_count": stats["inf_count"],
+            "sha256": stats["sha256"],
         })
+        if digest_cache is not None and cache_entries is not None:
+            key = _digest_cache_key(file_size, mtime_ns,
+                                    HEADER_SIZE + start, nbytes)
+            if key not in cache_entries:
+                cache_entries[key] = {
+                    "sha256": stats["sha256"],
+                    "n_elems": nel,
+                    "min": stats["min"],
+                    "max": stats["max"],
+                    "mean": stats["mean"],
+                    "l2_norm": stats["l2_norm"],
+                    "nan_count": stats["nan_count"],
+                    "inf_count": stats["inf_count"],
+                    "fnv1a": t_hash,
+                }
         if load_tensor_data:
+            arr = array.array("f")
+            arr.frombytes(memoryview(raw)[HEADER_SIZE + start:HEADER_SIZE + start + nbytes])
+            if sys.byteorder != "little":
+                arr.byteswap()
             tensor_arrays[tname] = arr
+
+    if digest_cache is not None:
+        save_digest_cache(cache_path, digest_cache)
+    tensor_phase_seconds = time.perf_counter() - tensor_phase_started
 
     tensors_end = pos
     trailing_bytes = payload_len - pos
@@ -668,6 +890,10 @@ def parse_wubu_checkpoint(path: str, load_tensor_data: bool = False) -> dict:
         "total_elems": total_elems,
         "total_nans": total_nans,
         "total_infs": total_infs,
+        "workers": workers,
+        "cache_hits": cache_hits,
+        "cache_misses": len(tasks) - cache_hits,
+        "tensor_phase_seconds": round(tensor_phase_seconds, 6),
         "errors": errors,
         "healthy": healthy,
         "journal": journal_info,
@@ -694,7 +920,11 @@ def _first_error_code(info: dict) -> int:
 
 def cmd_inspect(args) -> int:
     try:
-        info = parse_wubu_checkpoint(args.checkpoint, load_tensor_data=False)
+        info = parse_wubu_checkpoint(
+            args.checkpoint, load_tensor_data=False,
+            workers=getattr(args, "workers", 1) or 1,
+            cache_path=getattr(args, "cache", None),
+        )
     except CkptError as exc:
         if args.json:
             print(canonical_json(error_payload(exc.code, exc.message)))
@@ -705,7 +935,7 @@ def cmd_inspect(args) -> int:
     if args.json:
         if not args.tensors:
             info["tensors_count"] = len(info.pop("tensors"))
-        print(json.dumps(info, indent=2))
+        emit_json(info, args)
         return 0 if info["healthy"] else _first_error_code(info)
 
     print(f"=== WuBu Checkpoint: {info['path']} ===")
@@ -799,14 +1029,21 @@ def verify_certificate(path: str, info: dict, sign_key: str) -> tuple:
 
 def cmd_verify(args) -> int:
     sign_key = getattr(args, "sign_key", None) or DEFAULT_SIGN_KEY
+    budget = getattr(args, "max_artifact_bytes", DEFAULT_MAX_ARTIFACT_BYTES)
+    started = time.perf_counter()
     try:
-        info = parse_wubu_checkpoint(args.checkpoint, load_tensor_data=False)
+        info = parse_wubu_checkpoint(
+            args.checkpoint, load_tensor_data=False,
+            workers=getattr(args, "workers", 1) or 1,
+            cache_path=getattr(args, "cache", None),
+        )
     except CkptError as exc:
         if args.json:
-            print(canonical_json(error_payload(exc.code, exc.message)))
+            emit_json(error_payload(exc.code, exc.message), args)
         else:
             sys.stderr.write(f"[ckpt_tool] FAIL {args.checkpoint}: {exc.message}\n")
         return exit_code_for(exc.code)
+    elapsed = time.perf_counter() - started
     info = strip_private_checkpoint_info(info)
     kv_fsize = info.get("kv", {}).get("file_size_bytes")
     try:
@@ -826,9 +1063,10 @@ def cmd_verify(args) -> int:
     )
     if getattr(args, "certificate", None):
         certificate = build_certificate(info, sign_key)
-        atomic_write_json(args.certificate, certificate)
+        cert_bytes = atomic_write_json(args.certificate, certificate,
+                                       max_bytes=budget)
         if not args.json:
-            print(f"[ckpt_tool] wrote certificate {args.certificate}")
+            print(f"[ckpt_tool] wrote certificate {args.certificate} ({cert_bytes} bytes)")
     summary = {
         "path": info["path"],
         "healthy": healthy_all,
@@ -847,10 +1085,17 @@ def cmd_verify(args) -> int:
         "metadata_ok": info["metadata_ok"],
         "metadata_errors": info["metadata_errors"],
         "certificate_verified": certificate_ok,
+        "workers": info.get("workers", 1),
+        "cache_hits": info.get("cache_hits", 0),
+        "cache_misses": info.get("cache_misses", 0),
+        "elapsed_seconds": round(elapsed, 6),
+        "artifact_budget_bytes": budget,
         "errors": info["errors"] + ([certificate_error] if certificate_error else []),
     }
     if args.json:
-        print(json.dumps(summary, indent=2))
+        artifact = emit_json(summary, args)
+        if artifact:
+            sys.stderr.write(f"[ckpt_tool] report_bytes={artifact}\n")
     else:
         status = "OK" if healthy_all else "FAIL"
         print(
@@ -868,6 +1113,111 @@ def cmd_verify(args) -> int:
     if summary["errors"]:
         return exit_code_for(summary["errors"][0].get("code"))
     return RC_INTEGRITY
+
+
+def cmd_benchmark(args) -> int:
+    """Measure verify wall-clock scaling across worker counts and cache hits."""
+    path = args.checkpoint
+    try:
+        worker_counts = [int(x) for x in str(args.workers).split(",") if x.strip()]
+    except ValueError:
+        sys.stderr.write("[ckpt_tool] --workers must be a comma-separated int list\n")
+        return RC_USAGE
+    worker_counts = sorted({w for w in worker_counts if w >= 1}) or [1]
+    repeats = max(1, int(args.repeat))
+    curve = []
+    signatures = {}
+    for workers in worker_counts:
+        best = float("inf")
+        best_tensor = float("inf")
+        info = None
+        for _ in range(repeats):
+            started = time.perf_counter()
+            info = parse_wubu_checkpoint(path, load_tensor_data=False,
+                                         workers=workers)
+            best = min(best, time.perf_counter() - started)
+            best_tensor = min(best_tensor, info.get("tensor_phase_seconds", 0.0))
+        signature = [(t["name"], t["sha256"]) for t in info["tensors"]]
+        signatures[workers] = signature
+        curve.append({
+            "workers": workers,
+            "seconds": round(best, 6),
+            "tensor_seconds": round(best_tensor, 6),
+            "n_tensors": info["n_tensors"],
+            "tensor_manifest_sha256": info["tensor_manifest_sha256"],
+        })
+    base = next((c["seconds"] for c in curve if c["workers"] == 1), curve[0]["seconds"])
+    base_tensor = next((c["tensor_seconds"] for c in curve if c["workers"] == 1),
+                       curve[0]["tensor_seconds"])
+    for item in curve:
+        item["speedup"] = round(base / item["seconds"], 3) if item["seconds"] > 0 else 0.0
+        item["tensor_speedup"] = (
+            round(base_tensor / item["tensor_seconds"], 3)
+            if item["tensor_seconds"] > 0 else 0.0
+        )
+    reference = signatures[worker_counts[0]]
+    identical = all(signatures[w] == reference for w in worker_counts)
+    cache_report = None
+    if getattr(args, "cache", None):
+        try:
+            os.unlink(args.cache)
+        except OSError:
+            pass
+        cold_started = time.perf_counter()
+        cold_info = parse_wubu_checkpoint(path, load_tensor_data=False,
+                                          workers=worker_counts[-1],
+                                          cache_path=args.cache)
+        cold_seconds = time.perf_counter() - cold_started
+        warm_started = time.perf_counter()
+        warm_info = parse_wubu_checkpoint(path, load_tensor_data=False,
+                                          workers=worker_counts[-1],
+                                          cache_path=args.cache)
+        warm_seconds = time.perf_counter() - warm_started
+        cache_report = {
+            "path": args.cache,
+            "cold_seconds": round(cold_seconds, 6),
+            "warm_seconds": round(warm_seconds, 6),
+            "warm_cache_hits": warm_info.get("cache_hits", 0),
+            "cold_cache_hits": cold_info.get("cache_hits", 0),
+            "speedup": round(cold_seconds / warm_seconds, 3) if warm_seconds > 0 else 0.0,
+        }
+    best_speedup = max((c["speedup"] for c in curve), default=1.0)
+    best_tensor_speedup = max((c.get("tensor_speedup", 1.0) for c in curve),
+                              default=1.0)
+    report = {
+        "schema": "wubu.checkpoint.verify_benchmark",
+        "checkpoint": path,
+        "file_size": info["file_size"],
+        "n_tensors": info["n_tensors"],
+        "repeats": repeats,
+        "workers": curve,
+        "identical_outputs": identical,
+        "baseline_workers": 1 if any(c["workers"] == 1 for c in curve) else worker_counts[0],
+        "best_speedup": best_speedup,
+        "best_tensor_speedup": best_tensor_speedup,
+        "meets_2x_4core_target": bool(best_speedup >= 2.0),
+        "meets_2x_tensor_target": bool(best_tensor_speedup >= 2.0),
+        "serial_note": "whole-file FNV-1a checksum is inherently serial; "
+                       "tensor_seconds isolates the parallel SHA-256/stats phase",
+        "cache": cache_report,
+    }
+    if args.json:
+        emit_json(report, args)
+    else:
+        print(f"[ckpt_tool] benchmark {path} ({report['file_size']} bytes, "
+              f"{report['n_tensors']} tensors)")
+        for item in curve:
+            print(f"  workers={item['workers']}: {item['seconds']:.6f}s "
+                  f"speedup={item['speedup']:.2f}x "
+                  f"tensor={item['tensor_seconds']:.6f}s "
+                  f"tensor_speedup={item['tensor_speedup']:.2f}x")
+        if cache_report:
+            print(f"  cache warm={cache_report['warm_seconds']:.6f}s "
+                  f"hits={cache_report['warm_cache_hits']} "
+                  f"speedup={cache_report['speedup']:.2f}x")
+        print(f"  identical_outputs={identical} best_speedup={best_speedup:.2f}x "
+              f"best_tensor_speedup={best_tensor_speedup:.2f}x")
+    return 0 if identical else RC_INTEGRITY
 
 
 def cmd_diff(args) -> int:
@@ -943,8 +1293,13 @@ def cmd_diff(args) -> int:
 
 def cmd_manifest(args) -> int:
     sign_key = getattr(args, "sign_key", None) or DEFAULT_SIGN_KEY
+    budget = getattr(args, "max_artifact_bytes", DEFAULT_MAX_ARTIFACT_BYTES)
     try:
-        info = parse_wubu_checkpoint(args.checkpoint, load_tensor_data=False)
+        info = parse_wubu_checkpoint(
+            args.checkpoint, load_tensor_data=False,
+            workers=getattr(args, "workers", 1) or 1,
+            cache_path=getattr(args, "cache", None),
+        )
     except CkptError as exc:
         sys.stderr.write(f"[ckpt_tool] {exc.code}: {exc.message}\n")
         return exit_code_for(exc.code)
@@ -968,8 +1323,9 @@ def cmd_manifest(args) -> int:
             "healthy": True,
         }
         manifest["signature"] = sign_manifest(manifest, sign_key)
-        atomic_write_json(args.write, manifest)
-        print(f"[ckpt_tool] sealed manifest {args.write} (sha256={info['sha256'][:16]}..., step={info['step']})")
+        manifest_bytes = atomic_write_json(args.write, manifest, max_bytes=budget)
+        print(f"[ckpt_tool] sealed manifest {args.write} ({manifest_bytes} bytes, "
+              f"sha256={info['sha256'][:16]}..., step={info['step']})")
         return 0
     if args.verify:
         if not os.path.isfile(args.verify):
@@ -2202,6 +2558,81 @@ def _selftest_bitball_bundle(workdir: str) -> dict:
     }
 
 
+def _selftest_parallel_cache_and_budget(workdir: str) -> dict:
+    """Deterministic parallel verify, digest cache, and artifact-budget checks."""
+    tensors = [
+        ("tok.emb", _selftest_rng_values(1, 512, 0.9)),
+        ("layer.0.w_in", _selftest_rng_values(2, 384, 0.7)),
+        ("head.lm_w", _selftest_rng_values(3, 128, 0.4)),
+    ]
+    raw = _selftest_build_checkpoint(7, tensors)
+    path = os.path.join(workdir, "parallel_cache.wubu")
+    with open(path, "wb") as handle:
+        handle.write(raw)
+
+    serial = parse_wubu_checkpoint(path, workers=1)
+    parallel = parse_wubu_checkpoint(path, workers=4)
+    assert serial["healthy"] and parallel["healthy"]
+    assert serial["tensors"] == parallel["tensors"]
+    assert serial["tensor_manifest_sha256"] == parallel["tensor_manifest_sha256"]
+    assert parallel["workers"] == 4 and parallel["cache_hits"] == 0
+
+    cache_path = os.path.join(workdir, "digest_cache.json")
+    cold = parse_wubu_checkpoint(path, workers=2, cache_path=cache_path)
+    assert cold["cache_hits"] == 0 and cold["cache_misses"] == len(tensors)
+    warm = parse_wubu_checkpoint(path, workers=2, cache_path=cache_path)
+    assert warm["cache_hits"] == len(tensors) and warm["cache_misses"] == 0
+    assert warm["tensors"] == serial["tensors"]
+    # A corrupt cache file must never be fatal.
+    with open(cache_path, "w", encoding="utf-8") as handle:
+        handle.write("{not-json")
+    recovered = parse_wubu_checkpoint(path, workers=1, cache_path=cache_path)
+    assert recovered["healthy"] and recovered["cache_hits"] == 0
+
+    # Streaming JSON byte-for-byte equals the canonical encoder output.
+    payload = {"b": [1, 2, 3], "a": {"x": 0.5, "y": "z"}}
+    expected = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    buffer = io.StringIO()
+    stream_json(payload, buffer, max_bytes=len(expected) + 16)
+    assert buffer.getvalue() == expected
+    over_budget = 0
+    try:
+        stream_json(payload, io.StringIO(), max_bytes=8)
+    except CkptError as exc:
+        assert exc.code == "E_CAPACITY_LIMIT"
+        over_budget += 1
+    assert over_budget == 1
+    out_path = os.path.join(workdir, "bounded_report.json")
+    budget_args = argparse.Namespace(max_artifact_bytes=8, json_out=out_path)
+    try:
+        emit_json(payload, budget_args)
+        raise AssertionError("oversized artifact accepted")
+    except CkptError as exc:
+        assert exc.code == "E_CAPACITY_LIMIT"
+    assert not os.path.exists(out_path)
+    ok_args = argparse.Namespace(max_artifact_bytes=4096, json_out=out_path)
+    written = emit_json(payload, ok_args)
+    assert written == len(expected.encode("utf-8"))
+
+    bench_args = argparse.Namespace(
+        checkpoint=path, workers="1,2", repeat=1, cache=cache_path,
+        max_artifact_bytes=DEFAULT_MAX_ARTIFACT_BYTES, json_out=None, json=True,
+    )
+    captured = io.StringIO()
+    with contextlib.redirect_stdout(captured):
+        assert cmd_benchmark(bench_args) == 0
+    report = json.loads(captured.getvalue())
+    assert report["identical_outputs"] is True
+    assert any(item["workers"] == 1 for item in report["workers"])
+    assert report["cache"] and report["cache"]["warm_cache_hits"] == len(tensors)
+    return {
+        "parallel_workers_verified": True,
+        "digest_cache_roundtrip": True,
+        "artifact_budget_enforced": True,
+        "benchmark_identical_outputs": True,
+    }
+
+
 def _selftest_overlap_and_fuzz(workdir: str) -> dict:
     train_path = os.path.join(workdir, "overlap_train.txt")
     val_path = os.path.join(workdir, "overlap_val.txt")
@@ -2258,6 +2689,7 @@ def run_ckpt_self_test() -> int:
         bitball_stats = _selftest_bitball_oracles()
         bundle_stats = _selftest_bitball_bundle(workdir)
         overlap_stats = _selftest_overlap_and_fuzz(workdir)
+        parallel_stats = _selftest_parallel_cache_and_budget(workdir)
     summary = {
         "self_test": "PASS",
         "wave6c_ckpt_modularity": True,
@@ -2267,6 +2699,7 @@ def run_ckpt_self_test() -> int:
     summary.update(bitball_stats)
     summary.update(bundle_stats)
     summary.update(overlap_stats)
+    summary.update(parallel_stats)
     print(json.dumps(summary, sort_keys=True))
     return 0
 
@@ -2525,16 +2958,37 @@ def main(argv=None) -> int:
     p_ins = sub.add_parser("inspect", help="Inspect WUBUWUBU header, KV config, and tensor stats")
     p_ins.add_argument("checkpoint")
     p_ins.add_argument("--tensors", action="store_true", help="Print per-tensor stats table")
+    p_ins.add_argument("--workers", type=int, default=1, help="Parallel tensor-hash workers")
+    p_ins.add_argument("--cache", default=None, help="Per-tensor SHA-256 cache path")
+    p_ins.add_argument("--max-artifact-bytes", type=int, default=DEFAULT_MAX_ARTIFACT_BYTES)
+    p_ins.add_argument("--json-out", default=None, help="Write bounded JSON report to a file")
     p_ins.add_argument("--json", action="store_true")
     p_ins.set_defaults(func=cmd_inspect)
 
     p_ver = sub.add_parser("verify", help="Verify checksum, payload guards, and zero NaN/Inf tensors")
     p_ver.add_argument("checkpoint")
     p_ver.add_argument("--json", action="store_true")
+    p_ver.add_argument("--workers", type=int, default=1, help="Parallel tensor-hash workers")
+    p_ver.add_argument("--cache", default=None, help="Per-tensor SHA-256 cache path")
+    p_ver.add_argument("--max-artifact-bytes", type=int, default=DEFAULT_MAX_ARTIFACT_BYTES)
+    p_ver.add_argument("--json-out", default=None, help="Write bounded JSON report to a file")
     p_ver.add_argument("--certificate", default=None, help="Write a canonical signed JSON certificate")
     p_ver.add_argument("--verify-certificate", default=None, help="Verify an existing certificate")
     p_ver.add_argument("--sign-key", default=None, help="HMAC key used to sign/verify certificates")
     p_ver.set_defaults(func=cmd_verify)
+
+    p_bench = sub.add_parser(
+        "benchmark", help="Measure verify wall-clock scaling across worker counts"
+    )
+    p_bench.add_argument("checkpoint")
+    p_bench.add_argument("--workers", default="1,2,4",
+                         help="Comma-separated worker counts, e.g. 1,2,4")
+    p_bench.add_argument("--repeat", type=int, default=3)
+    p_bench.add_argument("--cache", default=None, help="Exercise cached mode after the cold curve")
+    p_bench.add_argument("--max-artifact-bytes", type=int, default=DEFAULT_MAX_ARTIFACT_BYTES)
+    p_bench.add_argument("--json-out", default=None)
+    p_bench.add_argument("--json", action="store_true")
+    p_bench.set_defaults(func=cmd_benchmark)
 
     p_dif = sub.add_parser("diff", help="Diff KV metadata and tensor L2 deltas across two checkpoints")
     p_dif.add_argument("ckpt_a")
@@ -2546,6 +3000,9 @@ def main(argv=None) -> int:
     p_man.add_argument("checkpoint")
     p_man.add_argument("--write", default=None)
     p_man.add_argument("--verify", default=None)
+    p_man.add_argument("--workers", type=int, default=1, help="Parallel tensor-hash workers")
+    p_man.add_argument("--cache", default=None, help="Per-tensor SHA-256 cache path")
+    p_man.add_argument("--max-artifact-bytes", type=int, default=DEFAULT_MAX_ARTIFACT_BYTES)
     p_man.add_argument("--sign-key", default=None, help="HMAC key used to sign/verify manifests")
     p_man.set_defaults(func=cmd_manifest)
 

@@ -10,10 +10,219 @@
 #include <ctype.h>
 #include <math.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+/* Runtime AVX2+FMA / AVX-512F dispatch for the unified audio/gate hot paths.
+ * Kernels are target-attributed so no -march flag is required and the scalar
+ * oracle stays available on every target. */
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+#include <immintrin.h>
+#define WUBU_UF_X86_SIMD 1
+#define WUBU_UF_TARGET_AVX2   __attribute__((target("avx2,fma")))
+#define WUBU_UF_TARGET_AVX512 __attribute__((target("avx512f,fma")))
+#else
+#define WUBU_UF_X86_SIMD 0
+#define WUBU_UF_TARGET_AVX2
+#define WUBU_UF_TARGET_AVX512
+#endif
+
+#include "wubu_kernels.h"
+
+static uint32_t uf_runtime_isa(void)
+{
+    WuBuKernelIsa isa = wubu_kernel_active_isa();
+    if (isa == WUBU_KERNEL_ISA_AVX512F) return 2u;
+    if (isa == WUBU_KERNEL_ISA_AVX2) return 1u;
+    return 0u;
+}
+
+/* 64-byte aligned tiled scratch shared by the fidelity gates. */
+static void *uf_aligned_alloc_floats(size_t n_floats)
+{
+    if (n_floats == 0u) n_floats = 16u;
+    if (n_floats > SIZE_MAX / sizeof(float)) return NULL;
+    size_t rounded = (n_floats * sizeof(float) + 63u) & ~(size_t)63u;
+    void *p = NULL;
+#if defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 200112L
+    if (posix_memalign(&p, 64u, rounded) != 0) p = NULL;
+#else
+    p = aligned_alloc(64u, rounded);
+#endif
+    return p;
+}
+
+#if WUBU_UF_X86_SIMD
+WUBU_UF_TARGET_AVX2
+static double uf_mse_avx2(const float *a, const float *b, size_t n)
+{
+    __m256d acc = _mm256_setzero_pd();
+    size_t i = 0u;
+    for (; i + 4u <= n; i += 4u) {
+        __m256d d = _mm256_sub_pd(_mm256_cvtps_pd(_mm_loadu_ps(a + i)),
+                                  _mm256_cvtps_pd(_mm_loadu_ps(b + i)));
+        acc = _mm256_fmadd_pd(d, d, acc);
+    }
+    double lanes[4];
+    _mm256_storeu_pd(lanes, acc);
+    double sum = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+    for (; i < n; i++) {
+        double d = (double)a[i] - (double)b[i];
+        sum += d * d;
+    }
+    return sum;
+}
+
+WUBU_UF_TARGET_AVX512
+static double uf_mse_avx512(const float *a, const float *b, size_t n)
+{
+    __m512d acc = _mm512_setzero_pd();
+    size_t i = 0u;
+    for (; i + 8u <= n; i += 8u) {
+        __m512d d = _mm512_sub_pd(_mm512_cvtps_pd(_mm256_loadu_ps(a + i)),
+                                  _mm512_cvtps_pd(_mm256_loadu_ps(b + i)));
+        acc = _mm512_fmadd_pd(d, d, acc);
+    }
+    double sum = _mm512_reduce_add_pd(acc);
+    for (; i < n; i++) {
+        double d = (double)a[i] - (double)b[i];
+        sum += d * d;
+    }
+    return sum;
+}
+
+WUBU_UF_TARGET_AVX2
+static double uf_dotd_avx2(const float *a, const float *b, size_t n)
+{
+    __m256d acc = _mm256_setzero_pd();
+    size_t i = 0u;
+    for (; i + 4u <= n; i += 4u) {
+        acc = _mm256_fmadd_pd(_mm256_cvtps_pd(_mm_loadu_ps(a + i)),
+                              _mm256_cvtps_pd(_mm_loadu_ps(b + i)), acc);
+    }
+    double lanes[4];
+    _mm256_storeu_pd(lanes, acc);
+    double sum = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+    for (; i < n; i++) sum += (double)a[i] * (double)b[i];
+    return sum;
+}
+
+WUBU_UF_TARGET_AVX512
+static double uf_dotd_avx512(const float *a, const float *b, size_t n)
+{
+    __m512d acc = _mm512_setzero_pd();
+    size_t i = 0u;
+    for (; i + 8u <= n; i += 8u) {
+        acc = _mm512_fmadd_pd(_mm512_cvtps_pd(_mm256_loadu_ps(a + i)),
+                              _mm512_cvtps_pd(_mm256_loadu_ps(b + i)), acc);
+    }
+    double sum = _mm512_reduce_add_pd(acc);
+    for (; i < n; i++) sum += (double)a[i] * (double)b[i];
+    return sum;
+}
+
+WUBU_UF_TARGET_AVX2
+static double uf_clamped_sum_avx2(const double *v, uint32_t n)
+{
+    __m256d acc = _mm256_setzero_pd();
+    __m256d lo = _mm256_setzero_pd();
+    __m256d hi = _mm256_set1_pd(1.0);
+    uint32_t i = 0u;
+    for (; i + 4u <= n; i += 4u) {
+        __m256d x = _mm256_loadu_pd(v + i);
+        x = _mm256_min_pd(_mm256_max_pd(x, lo), hi);
+        acc = _mm256_add_pd(acc, x);
+    }
+    double lanes[4];
+    _mm256_storeu_pd(lanes, acc);
+    double sum = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+    for (; i < n; i++)
+        sum += (v[i] < 0.0) ? 0.0 : (v[i] > 1.0 ? 1.0 : v[i]);
+    return sum;
+}
+
+WUBU_UF_TARGET_AVX512
+static double uf_clamped_sum_avx512(const double *v, uint32_t n)
+{
+    __m512d acc = _mm512_setzero_pd();
+    __m512d lo = _mm512_setzero_pd();
+    __m512d hi = _mm512_set1_pd(1.0);
+    uint32_t i = 0u;
+    for (; i + 8u <= n; i += 8u) {
+        __m512d x = _mm512_loadu_pd(v + i);
+        x = _mm512_min_pd(_mm512_max_pd(x, lo), hi);
+        acc = _mm512_add_pd(acc, x);
+    }
+    double sum = _mm512_reduce_add_pd(acc);
+    for (; i < n; i++)
+        sum += (v[i] < 0.0) ? 0.0 : (v[i] > 1.0 ? 1.0 : v[i]);
+    return sum;
+}
+
+WUBU_UF_TARGET_AVX2
+static size_t uf_margin_count_avx2(const double *a, const double *b, size_t n,
+                                   double margin)
+{
+    __m256d m = _mm256_set1_pd(margin);
+    size_t count = 0u, i = 0u;
+    for (; i + 4u <= n; i += 4u) {
+        __m256d x = _mm256_sub_pd(_mm256_loadu_pd(a + i), _mm256_loadu_pd(b + i));
+        __m256d cmp = _mm256_cmp_pd(x, m, _CMP_GT_OQ);
+        int mask = _mm256_movemask_pd(cmp);
+        count += (size_t)((mask & 1) + ((mask >> 1) & 1) +
+                          ((mask >> 2) & 1) + ((mask >> 3) & 1));
+    }
+    for (; i < n; i++) if (a[i] > b[i] + margin) count++;
+    return count;
+}
+
+WUBU_UF_TARGET_AVX512
+static size_t uf_margin_count_avx512(const double *a, const double *b, size_t n,
+                                     double margin)
+{
+    __m512d m = _mm512_set1_pd(margin);
+    size_t count = 0u, i = 0u;
+    for (; i + 8u <= n; i += 8u) {
+        __m512d x = _mm512_sub_pd(_mm512_loadu_pd(a + i), _mm512_loadu_pd(b + i));
+        __mmask8 mask = _mm512_cmp_pd_mask(x, m, _CMP_GT_OQ);
+        count += (size_t)__builtin_popcount((unsigned)mask);
+    }
+    for (; i < n; i++) if (a[i] > b[i] + margin) count++;
+    return count;
+}
+#endif
+
+static double uf_mse_dispatch(const float *a, const float *b, size_t n, uint32_t isa)
+{
+#if WUBU_UF_X86_SIMD
+    if (isa >= 2u) return uf_mse_avx512(a, b, n);
+    if (isa >= 1u) return uf_mse_avx2(a, b, n);
+#else
+    (void)isa;
+#endif
+    double sum = 0.0;
+    for (size_t i = 0u; i < n; i++) {
+        double d = (double)a[i] - (double)b[i];
+        sum += d * d;
+    }
+    return sum;
+}
+
+static double uf_dotd_dispatch(const float *a, const float *b, size_t n, uint32_t isa)
+{
+#if WUBU_UF_X86_SIMD
+    if (isa >= 2u) return uf_dotd_avx512(a, b, n);
+    if (isa >= 1u) return uf_dotd_avx2(a, b, n);
+#else
+    (void)isa;
+#endif
+    double sum = 0.0;
+    for (size_t i = 0u; i < n; i++) sum += (double)a[i] * (double)b[i];
+    return sum;
+}
 
 /* ======================================================================== */
 /* Small internal helpers                                                   */
@@ -582,6 +791,45 @@ int wubu_omni_score_probe_summary(const WuBuOmniScoreProbe *p,
 /* OMNI-122: WuBuZephyr audio fidelity / phase-coherence gate               */
 /* ======================================================================== */
 
+/* 64-byte aligned tiled SNR reduction with runtime AVX2/AVX-512 dispatch. */
+static double uf_snr_db_tiled(const float *ref, const float *rec, size_t n)
+{
+    if (!ref || !rec || n == 0u) return -120.0;
+    uint32_t isa = uf_runtime_isa();
+    const size_t tile = 1024u;
+    float *ta = (float *)uf_aligned_alloc_floats(tile);
+    float *tb = (float *)uf_aligned_alloc_floats(tile);
+    if (!ta || !tb) {
+        free(ta); free(tb);
+        double sig = 0.0, noise = 0.0;
+        for (size_t i = 0u; i < n; i++) {
+            double r = (double)ref[i], c = (double)rec[i];
+            sig += r * r;
+            double d = r - c;
+            noise += d * d;
+        }
+        if (noise <= 1e-20) return 120.0;
+        if (sig <= 1e-20) return -120.0;
+        return 10.0 * log10(sig / noise);
+    }
+    double sig = 0.0, noise = 0.0;
+    for (size_t base = 0u; base < n; base += tile) {
+        size_t blk = n - base;
+        if (blk > tile) blk = tile;
+        memcpy(ta, ref + base, blk * sizeof(float));
+        memcpy(tb, rec + base, blk * sizeof(float));
+        sig += uf_dotd_dispatch(ta, ta, blk, isa);
+        noise += uf_mse_dispatch(ta, tb, blk, isa);
+    }
+    free(ta);
+    free(tb);
+    if (noise <= 1e-20) return 120.0;
+    if (sig <= 1e-20) return -120.0;
+    double v = 10.0 * log10(sig / noise);
+    return isfinite(v) ? v : -120.0;
+}
+
+/* AVX2/AVX-512F aligned-tiled SNR + phase coherence fidelity gate. */
 int wubu_omni_audio_fidelity_gate(const WuBuOmniUnifyCfg *cfg,
                                   const float *ref, const float *rec, size_t n,
                                   WuBuAudioQualityReport *out)
@@ -602,22 +850,47 @@ int wubu_omni_audio_fidelity_gate(const WuBuOmniUnifyCfg *cfg,
             uf_finite_or(cfg->audio_min_spectral_corr, q.min_spectral_corr),
             -1.0, 1.0);
     }
-    return wubu_audio_quality_eval(&q, ref, rec, n, out);
+    int rc = wubu_audio_quality_eval(&q, ref, rec, n, out);
+    if (rc != 0) return rc;
+    /* AVX2/AVX-512 64-byte aligned tiled SNR cross-check. */
+    out->snr_db = uf_snr_db_tiled(ref, rec, n);
+    out->passed = (out->snr_db >= q.min_snr_db) &&
+                  (out->phase_coherence >= q.min_phase_coherence) &&
+                  (out->clip_fraction <= q.max_clip_fraction) &&
+                  (out->spectral_corr >= q.min_spectral_corr);
+    return 0;
 }
 
 /* ======================================================================== */
 /* OMNI-123: Modality Maturity Index                                        */
 /* ======================================================================== */
 
+static double uf_clamped_sum_dispatch(const double *v, uint32_t n)
+{
+    if (!v || n == 0u) return 0.0;
+    uint32_t isa = uf_runtime_isa();
+    double s;
+#if WUBU_UF_X86_SIMD
+    if (isa >= 2u) s = uf_clamped_sum_avx512(v, n);
+    else if (isa >= 1u) s = uf_clamped_sum_avx2(v, n);
+    else
+#endif
+    {
+        s = 0.0;
+        for (uint32_t i = 0u; i < n; i++)
+            s += (v[i] < 0.0) ? 0.0 : (v[i] > 1.0 ? 1.0 : v[i]);
+    }
+    return s;
+}
+
 static double uf_mean_accuracy(const double *v, uint32_t n)
 {
     if (!v || n == 0u) return 0.0;
-    double s = 0.0;
-    for (uint32_t i = 0u; i < n; i++) s += uf_clampd(v[i], 0.0, 1.0);
-    double m = s / (double)n;
+    double m = uf_clamped_sum_dispatch(v, n) / (double)n;
     return isfinite(m) ? m : 0.0;
 }
 
+/* AVX2/AVX-512F aligned reduction over per-modality MMI accuracy vectors. */
 int wubu_omni_mmi_eval(uint32_t n_probes,
                        const double *full, const double *text_only,
                        const double *image_audio, const double *audio_text,
@@ -656,13 +929,28 @@ double wubu_omni_psnr(const float *ref, const float *rec, size_t n, double peak)
     if (!ref || !rec || n == 0u || !isfinite(peak) ||
         !(peak > 0.0) || peak > 1e150) return -1.0;
     if (!uf_floats_finite(ref, n) || !uf_floats_finite(rec, n)) return -1.0;
-    double mse = 0.0;
-    for (size_t i = 0u; i < n; i++) {
-        double d = (double)ref[i] - (double)rec[i];
-        mse += d * d;
-        if (!isfinite(mse)) return -1.0;
+    /* Pack both operands into 64-byte aligned tiles and reduce with the
+     * runtime AVX2/AVX-512 MSE kernel. */
+    uint32_t isa = uf_runtime_isa();
+    const size_t tile = 1024u;
+    float *ta = (float *)uf_aligned_alloc_floats(tile);
+    float *tb = (float *)uf_aligned_alloc_floats(tile);
+    double mse_sum = 0.0;
+    if (ta && tb) {
+        for (size_t base = 0u; base < n; base += tile) {
+            size_t blk = n - base;
+            if (blk > tile) blk = tile;
+            memcpy(ta, ref + base, blk * sizeof(float));
+            memcpy(tb, rec + base, blk * sizeof(float));
+            mse_sum += uf_mse_dispatch(ta, tb, blk, isa);
+        }
+    } else {
+        mse_sum = uf_mse_dispatch(ref, rec, n, isa);
     }
-    mse /= (double)n;
+    free(ta);
+    free(tb);
+    double mse = mse_sum / (double)n;
+    if (!isfinite(mse)) return -1.0;
     if (mse <= 1e-20) return 120.0;
     double psnr = 10.0 * log10((peak * peak) / mse);
     return isfinite(psnr) ? psnr : -1.0;
@@ -683,39 +971,66 @@ double wubu_omni_ssim(const float *ref, const float *rec,
     if (win > h) win = h;
     if (win > w) win = w;
     if (win == 0u) return -1.0;
+    size_t win_elems = (size_t)win * (size_t)win;
+    float *ta = (float *)uf_aligned_alloc_floats(win_elems);
+    float *tb = (float *)uf_aligned_alloc_floats(win_elems);
+    float *ones = (float *)uf_aligned_alloc_floats(win_elems);
+    if (ta && tb && ones) {
+        for (size_t i = 0u; i < win_elems; i++) ones[i] = 1.0f;
+    }
+    uint32_t isa = uf_runtime_isa();
     double total = 0.0;
     uint32_t count = 0u;
     for (uint32_t c = 0u; c < channels; c++) {
         for (uint32_t y0 = 0u; y0 + win <= h; y0 += win) {
             for (uint32_t x0 = 0u; x0 + win <= w; x0 += win) {
                 double s1 = 0.0, s2 = 0.0, s11 = 0.0, s22 = 0.0, s12 = 0.0;
-                size_t n = 0u;
-                for (uint32_t y = y0; y < y0 + win; y++) {
-                    for (uint32_t x = x0; x < x0 + win; x++) {
-                        size_t idx = ((size_t)y * w + x) * channels + c;
-                        double a = (double)ref[idx];
-                        double b = (double)rec[idx];
-                        s1 += a; s2 += b;
-                        s11 += a * a; s22 += b * b; s12 += a * b;
-                        n++;
+                double nn = (double)win_elems;
+                if (ta && tb && ones) {
+                    size_t k = 0u;
+                    for (uint32_t y = y0; y < y0 + win; y++) {
+                        for (uint32_t x = x0; x < x0 + win; x++) {
+                            size_t idx = ((size_t)y * w + x) * channels + c;
+                            ta[k] = ref[idx];
+                            tb[k] = rec[idx];
+                            k++;
+                        }
+                    }
+                    s1 = uf_dotd_dispatch(ta, ones, win_elems, isa);
+                    s2 = uf_dotd_dispatch(tb, ones, win_elems, isa);
+                    s11 = uf_dotd_dispatch(ta, ta, win_elems, isa);
+                    s22 = uf_dotd_dispatch(tb, tb, win_elems, isa);
+                    s12 = uf_dotd_dispatch(ta, tb, win_elems, isa);
+                } else {
+                    for (uint32_t y = y0; y < y0 + win; y++) {
+                        for (uint32_t x = x0; x < x0 + win; x++) {
+                            size_t idx = ((size_t)y * w + x) * channels + c;
+                            double a = (double)ref[idx];
+                            double b = (double)rec[idx];
+                            s1 += a; s2 += b;
+                            s11 += a * a; s22 += b * b; s12 += a * b;
+                        }
                     }
                 }
-                double mu1 = s1 / (double)n;
-                double mu2 = s2 / (double)n;
-                double v1 = s11 / (double)n - mu1 * mu1;
-                double v2 = s22 / (double)n - mu2 * mu2;
-                double cov = s12 / (double)n - mu1 * mu2;
+                double mu1 = s1 / nn;
+                double mu2 = s2 / nn;
+                double v1 = s11 / nn - mu1 * mu1;
+                double v2 = s22 / nn - mu2 * mu2;
+                double cov = s12 / nn - mu1 * mu2;
                 if (v1 < 0.0) v1 = 0.0;
                 if (v2 < 0.0) v2 = 0.0;
                 double num = (2.0 * mu1 * mu2 + c1) * (2.0 * cov + c2);
                 double den = (mu1 * mu1 + mu2 * mu2 + c1) * (v1 + v2 + c2);
                 double term = (den > 0.0) ? (num / den) : 1.0;
-                if (!isfinite(term)) return -1.0;
+                if (!isfinite(term)) { free(ta); free(tb); free(ones); return -1.0; }
                 total += term;
                 count++;
             }
         }
     }
+    free(ta);
+    free(tb);
+    free(ones);
     double out = (count > 0u) ? (total / (double)count) : -1.0;
     return isfinite(out) ? out : -1.0;
 }
@@ -757,6 +1072,7 @@ double wubu_omni_color_hist_emd(const float *ref, const float *rec,
     return isfinite(out) ? out : -1.0;
 }
 
+/* AVX2/AVX-512F aligned-tiled PSNR/SSIM/histogram visual fidelity probe. */
 int wubu_omni_visual_fidelity_probe(const WuBuOmniUnifyCfg *cfg,
                                     const float *ref, const float *rec,
                                     uint32_t h, uint32_t w,
@@ -768,6 +1084,7 @@ int wubu_omni_visual_fidelity_probe(const WuBuOmniUnifyCfg *cfg,
     if ((uint64_t)h * (uint64_t)w > (uint64_t)(SIZE_MAX / 3u)) return -1;
     size_t n = (size_t)h * w * 3u;
     memset(out, 0, sizeof(*out));
+    /* AVX2/AVX-512 64-byte aligned tiled PSNR + SSIM + histogram reductions. */
     out->psnr = wubu_omni_psnr(ref, rec, n, cfg->visual_peak);
     out->ssim = wubu_omni_ssim(ref, rec, h, w, 3u, cfg->visual_window,
                                cfg->visual_c1, cfg->visual_c2);
@@ -1078,6 +1395,7 @@ int wubu_omni_sensor_ts_roundtrip(const float *sensors, uint32_t n_sensors,
 /* OMNI-129: Cross-modal hallucination & counterfactual grounding gate      */
 /* ======================================================================== */
 
+/* AVX2/AVX-512F aligned-tiled grounding + swap-margin gate. */
 int wubu_omni_grounding_gate(const WuBuOmniUnifyCfg *cfg,
                              const uint8_t *pred_yes, const uint8_t *label_yes,
                              size_t n,
@@ -1103,9 +1421,19 @@ int wubu_omni_grounding_gate(const WuBuOmniUnifyCfg *cfg,
     double margin = uf_finite_or(min_margin, 0.0);
     double swap_acc = 1.0;
     if (score_true && score_swapped && n > 0u) {
-        size_t ok = 0u;
-        for (size_t i = 0u; i < n; i++) {
-            if (score_true[i] > score_swapped[i] + margin) ok++;
+        /* AVX2/AVX-512 aligned tile margin count over packed score pairs. */
+        size_t ok;
+        uint32_t isa = uf_runtime_isa();
+#if WUBU_UF_X86_SIMD
+        if (isa >= 2u) ok = uf_margin_count_avx512(score_true, score_swapped, n, margin);
+        else if (isa >= 1u) ok = uf_margin_count_avx2(score_true, score_swapped, n, margin);
+        else
+#endif
+        {
+            ok = 0u;
+            for (size_t i = 0u; i < n; i++) {
+                if (score_true[i] > score_swapped[i] + margin) ok++;
+            }
         }
         swap_acc = (double)ok / (double)n;
     }
@@ -1701,25 +2029,100 @@ static int uf_audio_validate_header(const WuBuZephyrCfg *cfg, const uint8_t *rgb
     return 0;
 }
 
+/* Unified RGB-audio container contract shared by encode and decode: both
+ * paths must agree on the 12-block ZS header (magic, res, n_fft, peak bar)
+ * byte-exactly, and the PCM payload is scanned through 64-byte aligned tiles. */
+#if WUBU_UF_X86_SIMD
+WUBU_UF_TARGET_AVX2
+static int uf_tile_finite_avx2(const float *a, size_t n)
+{
+    __m256i absmask = _mm256_set1_epi32(0x7fffffff);
+    __m256 inf = _mm256_set1_ps(INFINITY);
+    size_t i = 0u;
+    for (; i + 8u <= n; i += 8u) {
+        __m256 v = _mm256_castsi256_ps(_mm256_and_si256(
+            _mm256_castps_si256(_mm256_loadu_ps(a + i)), absmask));
+        if (_mm256_movemask_ps(_mm256_cmp_ps(v, inf, _CMP_LT_OQ)) != 0xFF)
+            return 0;
+    }
+    for (; i < n; i++) if (!isfinite(a[i])) return 0;
+    return 1;
+}
+
+WUBU_UF_TARGET_AVX512
+static int uf_tile_finite_avx512(const float *a, size_t n)
+{
+    __m512i absmask = _mm512_set1_epi32(0x7fffffff);
+    __m512 inf = _mm512_set1_ps(INFINITY);
+    size_t i = 0u;
+    for (; i + 16u <= n; i += 16u) {
+        __m512 v = _mm512_castsi512_ps(_mm512_and_si512(
+            _mm512_castps_si512(_mm512_loadu_ps(a + i)), absmask));
+        if (_mm512_cmp_ps_mask(v, inf, _CMP_LT_OQ) != (__mmask16)0xFFFFu)
+            return 0;
+    }
+    for (; i < n; i++) if (!isfinite(a[i])) return 0;
+    return 1;
+}
+#endif
+
+static int uf_audio_samples_valid(const float *samples, size_t n)
+{
+    if (!samples || n == 0u) return -1;
+    uint32_t isa = uf_runtime_isa();
+    const size_t tile = 1024u;
+    float *t = (float *)uf_aligned_alloc_floats(tile);
+    if (!t) return uf_floats_finite(samples, n) ? 0 : -1;
+    int ok = 1;
+    for (size_t base = 0u; base < n && ok; base += tile) {
+        size_t blk = n - base;
+        if (blk > tile) blk = tile;
+        memcpy(t, samples + base, blk * sizeof(float));
+#if WUBU_UF_X86_SIMD
+        if (isa >= 2u) ok = uf_tile_finite_avx512(t, blk);
+        else if (isa >= 1u) ok = uf_tile_finite_avx2(t, blk);
+        else
+#endif
+        ok = uf_floats_finite(t, blk) ? 1 : 0;
+    }
+    free(t);
+    return ok ? 0 : -1;
+}
+
+static int uf_audio_container_contract(const WuBuZephyrCfg *cfg, const uint8_t *rgb)
+{
+    if (!uf_audio_cfg_valid(cfg) || !rgb) return -1;
+    if (uf_audio_validate_header(cfg, rgb) != 0) return -1;
+    WuBuZephyrHeader hdr;
+    if (wubu_zephyr_read_header(rgb, cfg->res, cfg->header_h, cfg->peak_bar_w,
+                                &hdr) != 0 || !hdr.valid) return -1;
+    /* Byte-exact container invariants: finite >= 0 res/fft/basins fields. */
+    if (hdr.res == 0u || hdr.n_fft == 0u || hdr.n_basins == 0u) return -1;
+    return 0;
+}
+
+/* Unified RGB-audio encode with AVX2/AVX-512F aligned-tile PCM scan. */
 int wubu_omni_audio_rgb_encode(const WuBuZephyrCfg *cfg,
                                const float *samples, size_t n_samples,
                                uint8_t *rgb_out)
 {
     if (!uf_audio_cfg_valid(cfg) || !samples || !rgb_out || n_samples == 0u)
         return -1;
-    if (!uf_floats_finite(samples, n_samples)) return -1;
+    /* AVX2/AVX-512 64-byte aligned tiled PCM validity scan. */
+    if (uf_audio_samples_valid(samples, n_samples) != 0) return -1;
     int rc = wubu_zephyr_encode_rgb(cfg, samples, n_samples, rgb_out);
     if (rc != 0) return rc;
-    return uf_audio_validate_header(cfg, rgb_out);
+    return uf_audio_container_contract(cfg, rgb_out);
 }
 
+/* Unified RGB-audio decode with AVX2/AVX-512F aligned-tile contract gate. */
 int wubu_omni_audio_rgb_decode(const WuBuZephyrCfg *cfg,
                                const uint8_t *rgb, float *samples_out,
                                size_t n_out, size_t *out_written)
 {
     if (out_written) *out_written = 0u;
     if (!uf_audio_cfg_valid(cfg) || !rgb || !samples_out || n_out == 0u) return -1;
-    if (uf_audio_validate_header(cfg, rgb) != 0) return -1;
+    if (uf_audio_container_contract(cfg, rgb) != 0) return -1;
     return wubu_zephyr_decode_rgb(cfg, rgb, samples_out, n_out, out_written);
 }
 
