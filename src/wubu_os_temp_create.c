@@ -21,6 +21,8 @@
 
 #define TEMP_FNV_OFFSET     1469598103934665603ULL
 #define TEMP_FNV_PRIME      1099511628211ULL
+#define TEMP_JOURNAL_LINE_MAX \
+    (WUBU_OS_TEMP_TASK_MAX * 6u + WUBU_OS_TEMP_NAME_MAX * 6u + 256u)
 
 /* ==========================================================================
  * Small deterministic helpers
@@ -220,7 +222,7 @@ static int journal_write_decision(WuBuOSTempCreator *creator,
     json_escape(d->task_id, task_esc, sizeof(task_esc));
     json_escape(d->name, name_esc, sizeof(name_esc));
     const char *verdict = d->verdict == WUBU_OS_TEMP_VERDICT_ALLOW ? "allow" : "deny";
-    char line[1024];
+    char line[TEMP_JOURNAL_LINE_MAX];
     int n = snprintf(line, sizeof(line),
                      "{\"seq\":%llu,\"op\":\"%s\",\"verdict\":\"%s\","
                      "\"reason\":\"%s\",\"errno\":%d,\"attempts\":%u,"
@@ -354,21 +356,38 @@ void wubu_os_temp_destroy(WuBuOSTempCreator *creator)
  * Bound-record lookup
  * ========================================================================== */
 
-static WuBuOSTempRecord *record_find(WuBuOSTempCreator *creator, const char *name)
+static int64_t record_find_index(const WuBuOSTempCreator *creator,
+                                  const char *name)
 {
     for (uint32_t i = 0; i < creator->record_count; i++) {
         if (strcmp(creator->records[i].name, name) == 0) {
-            return &creator->records[i];
+            return (int64_t)i;
         }
     }
-    return NULL;
+    return -1;
+}
+
+static WuBuOSTempRecord *record_find(WuBuOSTempCreator *creator, const char *name)
+{
+    int64_t idx = record_find_index(creator, name);
+    return idx < 0 ? NULL : &creator->records[(uint32_t)idx];
 }
 
 static int record_add(WuBuOSTempCreator *creator, const char *name,
                       const char *task_id, uint64_t dev, uint64_t ino)
 {
-    if (creator->record_count >= creator->record_cap) return WUBU_OS_TEMP_EBOUND;
-    WuBuOSTempRecord *r = &creator->records[creator->record_count++];
+    int64_t existing = record_find_index(creator, name);
+    uint32_t idx;
+    if (existing >= 0) {
+        /* The name was unlinked and recreated; the old inode binding is stale. */
+        idx = (uint32_t)existing;
+    } else {
+        if (creator->record_count >= creator->record_cap) {
+            return WUBU_OS_TEMP_EBOUND;
+        }
+        idx = creator->record_count++;
+    }
+    WuBuOSTempRecord *r = &creator->records[idx];
     memset(r, 0, sizeof(*r));
     snprintf(r->name, sizeof(r->name), "%s", name);
     snprintf(r->task_id, sizeof(r->task_id), "%s", task_id);
@@ -411,7 +430,8 @@ static int create_named(WuBuOSTempCreator *creator, const char *task_id,
                       WUBU_OS_TEMP_REASON_INVALID, EINVAL, 0u, 0u);
         return WUBU_OS_TEMP_EINVAL;
     }
-    if (creator->record_count >= creator->record_cap) {
+    if (record_find_index(creator, name) < 0 &&
+        creator->record_count >= creator->record_cap) {
         creator->stats.denied++;
         creator->stats.bound_rejected++;
         decision_emit(creator, out_decision, WUBU_OS_TEMP_OP_CREATE, task_id,
@@ -607,7 +627,7 @@ int wubu_os_temp_open(WuBuOSTempCreator *creator, const char *task_id,
     }
 
     int fd = openat(creator->dir_fd, name,
-                    O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+                    O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY | O_NONBLOCK);
     if (fd < 0) {
         int err = errno;
         uint8_t reason = WUBU_OS_TEMP_REASON_IO;
@@ -625,9 +645,10 @@ int wubu_os_temp_open(WuBuOSTempCreator *creator, const char *task_id,
         return WUBU_OS_TEMP_EDENIED;
     }
     struct stat st;
-    if (fstat(fd, &st) != 0 || (uint64_t)st.st_dev != rec->dev ||
-        (uint64_t)st.st_ino != rec->ino) {
-        int err = errno ? errno : ESTALE;
+    int stat_rc = fstat(fd, &st);
+    if (stat_rc != 0 || !S_ISREG(st.st_mode) ||
+        (uint64_t)st.st_dev != rec->dev || (uint64_t)st.st_ino != rec->ino) {
+        int err = stat_rc != 0 ? errno : ESTALE;
         (void)close(fd);
         creator->stats.denied++;
         creator->stats.replaced_rejected++;
