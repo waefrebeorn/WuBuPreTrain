@@ -400,6 +400,7 @@ Full methodology and tables in [`BENCHMARKS.md`](BENCHMARKS.md).
 | [`docs/WIZARD_DISTILL.md`](docs/WIZARD_DISTILL.md) | Wizard teacher-shard merge-once geodesic distillation, bit-exact rollback, and Gate AJ |
 | [`docs/PARQUET_AUTOSCALE.md`](docs/PARQUET_AUTOSCALE.md) | Physics-bounded bidirectional Parquet autoscaling and Gate AC |
 | [`docs/AETHER_SYNC_OMNI.md`](docs/AETHER_SYNC_OMNI.md) | Multi-pool AetherHub synchronization, Omni curation, and Gate AE |
+| [`docs/WAVE8B_OMNI_SYSTEMS.md`](docs/WAVE8B_OMNI_SYSTEMS.md) | Self-contained Omni systems/kernels; TMRoPE now uses contiguous M-RoPE frequency slices (`test_omni_systems_tmrope`) |
 | [`docs/KV_RECALL.md`](docs/KV_RECALL.md) | Two-regime long-context paged-KV evicted recall, two-regime attention composition, and Gate AG |
 | [`docs/LONGCTX_1M_LIVE.md`](docs/LONGCTX_1M_LIVE.md) | Live 1M-context paged-KV, 512K streaming output, NIAH/RULER and KV bytes/token-vs-recall (honest `CONFIRMED_WEAKNESS` caveats) |
 | [`docs/LONGCTX_NIAH_RETRIEVAL.md`](docs/LONGCTX_NIAH_RETRIEVAL.md) | Long-context NIAH audit, hyperbolic YaRN/NTK positional scaling, salience-preserving paged-KV retention, and 10/50/90% multi-depth tests |
