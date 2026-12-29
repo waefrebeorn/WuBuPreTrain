@@ -6,6 +6,7 @@
 #include <float.h>
 #include <math.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -132,6 +133,116 @@ static int bitball_sanitize_output(double *values, size_t count)
 static double bitball_clock_seconds(clock_t start)
 {
     return (double)(clock() - start) / (double)CLOCKS_PER_SEC;
+}
+
+/* ---- Bounded-cardinality structured telemetry counters ----------------
+ * Every quantized path (ternarize, pack/unpack, matrix quantize/dequantize/
+ * verify, activation quantize/dequantize) accumulates per-op call counts,
+ * element/byte totals, error totals and elapsed seconds into a fixed-size
+ * counter table. Bounded cardinality == one row per op, so JSONL history
+ * files can never grow unboundedly from arbitrary inputs. */
+enum {
+    BITBALL_OP_ABSMEAN = 0,
+    BITBALL_OP_TERNARIZE,
+    BITBALL_OP_PACK_TWO_BIT,
+    BITBALL_OP_PACK_BASE3,
+    BITBALL_OP_UNPACK_TWO_BIT,
+    BITBALL_OP_UNPACK_BASE3,
+    BITBALL_OP_MATRIX_QUANTIZE,
+    BITBALL_OP_MATRIX_DEQUANTIZE,
+    BITBALL_OP_MATRIX_VERIFY,
+    BITBALL_OP_ACT_QUANTIZE,
+    BITBALL_OP_ACT_DEQUANTIZE,
+    BITBALL_OP_COUNT
+};
+
+typedef struct {
+    uint64_t calls;
+    uint64_t elements;
+    uint64_t bytes;
+    uint64_t errors;
+    double seconds;
+} BitBallOpCounter;
+
+static const char *const bitball_op_names[BITBALL_OP_COUNT] = {
+    "absmean",          "ternarize",        "pack_two_bit",
+    "pack_base3",       "unpack_two_bit",   "unpack_base3",
+    "matrix_quantize",  "matrix_dequantize","matrix_verify",
+    "act_quantize",     "act_dequantize"
+};
+
+static BitBallOpCounter g_bitball_counters[BITBALL_OP_COUNT];
+static int g_bitball_telemetry_enabled = 1;
+
+void wubu_bitball_telemetry_reset(void);
+int wubu_bitball_telemetry_write_jsonl(const char *path);
+double wubu_bitball_telemetry_seconds(void);
+
+void wubu_bitball_telemetry_reset(void)
+{
+    memset(g_bitball_counters, 0, sizeof(g_bitball_counters));
+}
+
+static void bitball_counter_add(int op, size_t elements, size_t bytes,
+                                int error)
+{
+    if (!g_bitball_telemetry_enabled || op < 0 || op >= BITBALL_OP_COUNT) {
+        return;
+    }
+    g_bitball_counters[op].calls++;
+    g_bitball_counters[op].elements += (uint64_t)elements;
+    g_bitball_counters[op].bytes += (uint64_t)bytes;
+    if (error) g_bitball_counters[op].errors++;
+}
+
+static clock_t bitball_counter_start(void)
+{
+    return g_bitball_telemetry_enabled ? clock() : (clock_t)0;
+}
+
+static void bitball_counter_stop(int op, clock_t start, size_t elements,
+                                 size_t bytes, int error)
+{
+    bitball_counter_add(op, elements, bytes, error);
+    if (g_bitball_telemetry_enabled) {
+        g_bitball_counters[op].seconds += bitball_clock_seconds(start);
+    }
+}
+
+double wubu_bitball_telemetry_seconds(void)
+{
+    double total = 0.0;
+    for (int op = 0; op < BITBALL_OP_COUNT; op++) {
+        total += g_bitball_counters[op].seconds;
+    }
+    return total;
+}
+
+/* Append one canonical JSONL row per op (bounded cardinality). Every
+ * required scorecard field (op, calls, elements, bytes, errors, seconds) is
+ * always populated. */
+int wubu_bitball_telemetry_write_jsonl(const char *path)
+{
+    FILE *handle = path ? fopen(path, "a") : stderr;
+    if (!handle) return -1;
+    int status = 0;
+    for (int op = 0; op < BITBALL_OP_COUNT; op++) {
+        const BitBallOpCounter *counter = &g_bitball_counters[op];
+        int written = fprintf(
+            handle,
+            "{\"schema\":\"wubu.bitball.telemetry\",\"op\":\"%s\","
+            "\"calls\":%llu,\"elements\":%llu,\"bytes\":%llu,"
+            "\"errors\":%llu,\"seconds\":%.9f}\n",
+            bitball_op_names[op],
+            (unsigned long long)counter->calls,
+            (unsigned long long)counter->elements,
+            (unsigned long long)counter->bytes,
+            (unsigned long long)counter->errors,
+            counter->seconds);
+        if (written < 0) status = -1;
+    }
+    if (path && fclose(handle) != 0) status = -1;
+    return status;
 }
 
 static int8_t bitball_trit_from_value(double value, double threshold)
@@ -425,6 +536,7 @@ static double bitball_absmean_avx2(const double *values, size_t count)
 double wubu_bitball_absmean(const double *values, size_t count)
 {
     if (!values || count == 0u) return 0.0;
+    bitball_counter_add(BITBALL_OP_ABSMEAN, count, 0u, 0);
 #if defined(WUBU_BITBALL_X86_SIMD)
     if (bitball_runtime_has_avx2()) {
         return bitball_absmean_avx2(values, count);
@@ -616,13 +728,29 @@ int wubu_bitball_ternarize(const double *values, size_t count,
                            double threshold_ratio, double clip_bound,
                            int8_t *trits, double *scale_out)
 {
-    if (!values || !trits || count == 0u) return -1;
-    if (!(threshold_ratio >= 0.0) || !isfinite(threshold_ratio)) return -1;
-    if (!(clip_bound > 0.0) || !isfinite(clip_bound)) return -1;
-    if (!bitball_finite_array(values, count)) return -1;
+    clock_t counter_start = bitball_counter_start();
+    if (!values || !trits || count == 0u) {
+        bitball_counter_add(BITBALL_OP_TERNARIZE, 0u, 0u, 1);
+        return -1;
+    }
+    if (!(threshold_ratio >= 0.0) || !isfinite(threshold_ratio)) {
+        bitball_counter_add(BITBALL_OP_TERNARIZE, 0u, 0u, 1);
+        return -1;
+    }
+    if (!(clip_bound > 0.0) || !isfinite(clip_bound)) {
+        bitball_counter_add(BITBALL_OP_TERNARIZE, 0u, 0u, 1);
+        return -1;
+    }
+    if (!bitball_finite_array(values, count)) {
+        bitball_counter_add(BITBALL_OP_TERNARIZE, 0u, 0u, 1);
+        return -1;
+    }
 
     double scale = bitball_clamped_absmean(values, count, clip_bound);
-    if (!isfinite(scale)) return -1;
+    if (!isfinite(scale)) {
+        bitball_counter_add(BITBALL_OP_TERNARIZE, 0u, 0u, 1);
+        return -1;
+    }
     if (scale_out) *scale_out = scale;
 
     double threshold = threshold_ratio * scale;
@@ -631,6 +759,7 @@ int wubu_bitball_ternarize(const double *values, size_t count,
         double clipped = bitball_clamp(values[index], -clip_bound, clip_bound);
         trits[index] = bitball_trit_from_value(clipped, threshold);
     }
+    bitball_counter_stop(BITBALL_OP_TERNARIZE, counter_start, count, count, 0);
     return 0;
 }
 
@@ -640,12 +769,25 @@ int wubu_bitball_pack_two_bit(const int8_t *trits, size_t count,
                               uint8_t *out, size_t out_capacity,
                               size_t *bytes_written)
 {
-    if (!trits || !out || count == 0u) return -1;
-    if (count > SIZE_MAX - 3u) return -1;
+    clock_t counter_start = bitball_counter_start();
+    if (!trits || !out || count == 0u) {
+        bitball_counter_add(BITBALL_OP_PACK_TWO_BIT, 0u, 0u, 1);
+        return -1;
+    }
+    if (count > SIZE_MAX - 3u) {
+        bitball_counter_add(BITBALL_OP_PACK_TWO_BIT, 0u, 0u, 1);
+        return -1;
+    }
     size_t needed = wubu_bitball_packed_bytes(WUBU_BITBALL_PACK_TWO_BIT, count);
-    if (out_capacity < needed) return -1;
+    if (out_capacity < needed) {
+        bitball_counter_add(BITBALL_OP_PACK_TWO_BIT, 0u, 0u, 1);
+        return -1;
+    }
     for (size_t index = 0; index < count; index++) {
-        if (trits[index] < -1 || trits[index] > 1) return -1;
+        if (trits[index] < -1 || trits[index] > 1) {
+            bitball_counter_add(BITBALL_OP_PACK_TWO_BIT, 0u, 0u, 1);
+            return -1;
+        }
     }
     memset(out, 0, needed);
     for (size_t index = 0; index < count; index++) {
@@ -653,6 +795,8 @@ int wubu_bitball_pack_two_bit(const int8_t *trits, size_t count,
         out[index / 4u] |= (uint8_t)(code << (2u * (index % 4u)));
     }
     if (bytes_written) *bytes_written = needed;
+    bitball_counter_stop(BITBALL_OP_PACK_TWO_BIT, counter_start, count, needed,
+                         0);
     return 0;
 }
 
@@ -802,7 +946,11 @@ static size_t bitball_unpack_two_bit_avx2(const uint8_t *packed, size_t count,
 int wubu_bitball_unpack_two_bit(const uint8_t *packed, size_t count,
                                 int8_t *trits)
 {
-    if (!packed || !trits || count == 0u) return -1;
+    clock_t counter_start = bitball_counter_start();
+    if (!packed || !trits || count == 0u) {
+        bitball_counter_add(BITBALL_OP_UNPACK_TWO_BIT, 0u, 0u, 1);
+        return -1;
+    }
     size_t index = 0u;
 #if defined(WUBU_BITBALL_X86_SIMD)
     if (count >= 64u && bitball_runtime_has_avx512vbmi()) {
@@ -817,9 +965,14 @@ int wubu_bitball_unpack_two_bit(const uint8_t *packed, size_t count,
         uint8_t byte = packed[index / 4u];
         uint8_t code = (uint8_t)((byte >> (2u * (index % 4u))) & 3u);
         if (bitball_trit_from_two_bit_code(code, &trits[index]) != 0) {
+            bitball_counter_add(BITBALL_OP_UNPACK_TWO_BIT, index, 0u, 1);
             return -1;
         }
     }
+    bitball_counter_stop(BITBALL_OP_UNPACK_TWO_BIT, counter_start, count,
+                         wubu_bitball_packed_bytes(WUBU_BITBALL_PACK_TWO_BIT,
+                                                   count),
+                         0);
     return 0;
 }
 
@@ -829,12 +982,25 @@ int wubu_bitball_pack_base3(const int8_t *trits, size_t count,
                             uint8_t *out, size_t out_capacity,
                             size_t *bytes_written)
 {
-    if (!trits || !out || count == 0u) return -1;
-    if (count > SIZE_MAX - 4u) return -1;
+    clock_t counter_start = bitball_counter_start();
+    if (!trits || !out || count == 0u) {
+        bitball_counter_add(BITBALL_OP_PACK_BASE3, 0u, 0u, 1);
+        return -1;
+    }
+    if (count > SIZE_MAX - 4u) {
+        bitball_counter_add(BITBALL_OP_PACK_BASE3, 0u, 0u, 1);
+        return -1;
+    }
     size_t needed = wubu_bitball_packed_bytes(WUBU_BITBALL_PACK_BASE3, count);
-    if (out_capacity < needed) return -1;
+    if (out_capacity < needed) {
+        bitball_counter_add(BITBALL_OP_PACK_BASE3, 0u, 0u, 1);
+        return -1;
+    }
     for (size_t index = 0; index < count; index++) {
-        if (trits[index] < -1 || trits[index] > 1) return -1;
+        if (trits[index] < -1 || trits[index] > 1) {
+            bitball_counter_add(BITBALL_OP_PACK_BASE3, 0u, 0u, 1);
+            return -1;
+        }
     }
     memset(out, 0, needed);
     for (size_t byte_index = 0; byte_index < needed; byte_index++) {
@@ -850,13 +1016,18 @@ int wubu_bitball_pack_base3(const int8_t *trits, size_t count,
         out[byte_index] = (uint8_t)code;
     }
     if (bytes_written) *bytes_written = needed;
+    bitball_counter_stop(BITBALL_OP_PACK_BASE3, counter_start, count, needed, 0);
     return 0;
 }
 
 int wubu_bitball_unpack_base3(const uint8_t *packed, size_t count,
                               int8_t *trits)
 {
-    if (!packed || !trits || count == 0u) return -1;
+    clock_t counter_start = bitball_counter_start();
+    if (!packed || !trits || count == 0u) {
+        bitball_counter_add(BITBALL_OP_UNPACK_BASE3, 0u, 0u, 1);
+        return -1;
+    }
     size_t index = 0u;
 #if defined(WUBU_BITBALL_X86_SIMD)
     if (count >= 320u && bitball_runtime_has_avx512vbmi()) {
@@ -892,6 +1063,10 @@ int wubu_bitball_unpack_base3(const uint8_t *packed, size_t count,
                 index = count;
             }
         }
+        bitball_counter_stop(BITBALL_OP_UNPACK_BASE3, counter_start, count,
+                             wubu_bitball_packed_bytes(
+                                 WUBU_BITBALL_PACK_BASE3, count),
+                             0);
         return 0;
     }
     while (index < count) {
@@ -904,6 +1079,10 @@ int wubu_bitball_unpack_base3(const uint8_t *packed, size_t count,
             index++;
         }
     }
+    bitball_counter_stop(BITBALL_OP_UNPACK_BASE3, counter_start, count,
+                         wubu_bitball_packed_bytes(WUBU_BITBALL_PACK_BASE3,
+                                                   count),
+                         0);
     return 0;
 }
 
@@ -1014,9 +1193,16 @@ void wubu_bitball_matrix_free(WuBuBitBallMatrix *matrix)
 int wubu_bitball_matrix_quantize(WuBuBitBallMatrix *matrix,
                                  const double *weights)
 {
-    if (!bitball_matrix_valid(matrix) || !weights) return -1;
+    clock_t counter_start = bitball_counter_start();
+    if (!bitball_matrix_valid(matrix) || !weights) {
+        bitball_counter_add(BITBALL_OP_MATRIX_QUANTIZE, 0u, 0u, 1);
+        return -1;
+    }
     size_t cells = (size_t)matrix->rows * (size_t)matrix->cols;
-    if (!bitball_finite_array(weights, cells)) return -1;
+    if (!bitball_finite_array(weights, cells)) {
+        bitball_counter_add(BITBALL_OP_MATRIX_QUANTIZE, 0u, 0u, 1);
+        return -1;
+    }
 
     size_t trits_bytes = bitball_align64((size_t)matrix->cols);
     size_t packed_bytes = bitball_align64(matrix->packed_row_bytes);
@@ -1079,6 +1265,11 @@ int wubu_bitball_matrix_quantize(WuBuBitBallMatrix *matrix,
         bitball_scatter_row_bytes(matrix, row, row_packed);
     }
     free(scratch);
+    bitball_counter_stop(BITBALL_OP_MATRIX_QUANTIZE, counter_start, cells,
+                         (size_t)matrix->rows * matrix->packed_row_bytes +
+                             (size_t)matrix->rows * matrix->groups *
+                                 sizeof(double),
+                         0);
     return 0;
 }
 
@@ -1087,7 +1278,11 @@ int wubu_bitball_matrix_quantize(WuBuBitBallMatrix *matrix,
 int wubu_bitball_matrix_dequantize(const WuBuBitBallMatrix *matrix,
                                    double *out)
 {
-    if (!bitball_matrix_valid(matrix) || !out) return -1;
+    clock_t counter_start = bitball_counter_start();
+    if (!bitball_matrix_valid(matrix) || !out) {
+        bitball_counter_add(BITBALL_OP_MATRIX_DEQUANTIZE, 0u, 0u, 1);
+        return -1;
+    }
     size_t trits_bytes = bitball_align64((size_t)matrix->cols);
     size_t packed_bytes = bitball_align64(matrix->packed_row_bytes);
     uint8_t *scratch =
@@ -1138,6 +1333,12 @@ int wubu_bitball_matrix_dequantize(const WuBuBitBallMatrix *matrix,
         }
     }
     free(scratch);
+    bitball_counter_stop(BITBALL_OP_MATRIX_DEQUANTIZE, counter_start,
+                         (size_t)matrix->rows * (size_t)matrix->cols,
+                         (size_t)matrix->rows * matrix->packed_row_bytes +
+                             (size_t)matrix->rows * matrix->groups *
+                                 sizeof(double),
+                         0);
     return 0;
 }
 
@@ -1147,7 +1348,11 @@ int wubu_bitball_matrix_dequantize(const WuBuBitBallMatrix *matrix,
 int wubu_bitball_matrix_verify(const WuBuBitBallMatrix *matrix,
                                size_t *mismatches)
 {
-    if (!bitball_matrix_valid(matrix) || !mismatches) return -1;
+    clock_t counter_start = bitball_counter_start();
+    if (!bitball_matrix_valid(matrix) || !mismatches) {
+        bitball_counter_add(BITBALL_OP_MATRIX_VERIFY, 0u, 0u, 1);
+        return -1;
+    }
     *mismatches = 0u;
     size_t trits_bytes = bitball_align64((size_t)matrix->cols);
     size_t packed_bytes = bitball_align64(matrix->packed_row_bytes);
@@ -1206,6 +1411,9 @@ int wubu_bitball_matrix_verify(const WuBuBitBallMatrix *matrix,
         }
     }
     free(scratch);
+    bitball_counter_stop(BITBALL_OP_MATRIX_VERIFY, counter_start,
+                         (size_t)matrix->rows * (size_t)matrix->cols,
+                         (size_t)matrix->rows * matrix->packed_row_bytes, 0);
     return 0;
 }
 
@@ -2393,11 +2601,21 @@ int wubu_bitball_precision_plan(const WuBuBitBallCfg *cfg,
     return 0;
 }
 
+/* Activation bits are validated through the same WuBuConfig contract as
+ * cfg.act_bits (--bitball-act-bits) instead of a local literal check. */
+static int bitball_act_bits_supported(uint32_t bits)
+{
+    WuBuBitBallCfg cfg;
+    wubu_bitball_default_cfg(&cfg, 1u, 1u);
+    cfg.act_bits = bits;
+    return wubu_bitball_cfg_validate(&cfg) == 0;
+}
+
 int wubu_bitball_act_init(WuBuBitBallActSet *set, uint32_t count,
                           uint32_t shell_size, uint32_t bits)
 {
     if (!set || count == 0u || shell_size == 0u) return -1;
-    if (bits != 4u && bits != 8u) return -1;
+    if (!bitball_act_bits_supported(bits)) return -1;
     memset(set, 0, sizeof(*set));
     set->count = count;
     set->shell_size = shell_size;
@@ -2422,9 +2640,16 @@ void wubu_bitball_act_free(WuBuBitBallActSet *set)
 
 int wubu_bitball_act_quantize(WuBuBitBallActSet *set, const double *values)
 {
-    if (!set || !set->scales || !set->codes || !values) return -1;
-    if (!bitball_finite_array(values, set->count)) return -1;
-    if (set->bits != 4u && set->bits != 8u) return -1;
+    clock_t counter_start = bitball_counter_start();
+    if (!set || !set->scales || !set->codes || !values) {
+        bitball_counter_add(BITBALL_OP_ACT_QUANTIZE, 0u, 0u, 1);
+        return -1;
+    }
+    if (!bitball_finite_array(values, set->count) ||
+        !bitball_act_bits_supported(set->bits)) {
+        bitball_counter_add(BITBALL_OP_ACT_QUANTIZE, 0u, 0u, 1);
+        return -1;
+    }
     double qmax = (double)((1u << (set->bits - 1u)) - 1u);
     for (uint32_t shell = 0; shell < set->shells; shell++) {
         uint32_t start = shell * set->shell_size;
@@ -2433,7 +2658,10 @@ int wubu_bitball_act_quantize(WuBuBitBallActSet *set, const double *values)
         double absmax =
             bitball_shell_absmax(values + start, (size_t)(end - start));
         double scale = absmax > 0.0 ? absmax / qmax : 0.0;
-        if (!isfinite(scale)) return -1;
+        if (!isfinite(scale)) {
+            bitball_counter_add(BITBALL_OP_ACT_QUANTIZE, 0u, 0u, 1);
+            return -1;
+        }
         set->scales[shell] = scale;
         for (uint32_t index = start; index < end; index++) {
             double code = 0.0;
@@ -2447,12 +2675,18 @@ int wubu_bitball_act_quantize(WuBuBitBallActSet *set, const double *values)
             set->codes[index] = (int8_t)code;
         }
     }
+    bitball_counter_stop(BITBALL_OP_ACT_QUANTIZE, counter_start, set->count,
+                         (size_t)set->count, 0);
     return 0;
 }
 
 int wubu_bitball_act_dequantize(const WuBuBitBallActSet *set, double *values)
 {
-    if (!set || !set->scales || !set->codes || !values) return -1;
+    clock_t counter_start = bitball_counter_start();
+    if (!set || !set->scales || !set->codes || !values) {
+        bitball_counter_add(BITBALL_OP_ACT_DEQUANTIZE, 0u, 0u, 1);
+        return -1;
+    }
 #if defined(WUBU_BITBALL_X86_SIMD)
     int use_avx2 = bitball_runtime_has_avx2();
 #endif
@@ -2461,7 +2695,10 @@ int wubu_bitball_act_dequantize(const WuBuBitBallActSet *set, double *values)
         uint32_t end = start + set->shell_size;
         if (end > set->count) end = set->count;
         double scale = set->scales[shell];
-        if (!isfinite(scale)) return -1;
+        if (!isfinite(scale)) {
+            bitball_counter_add(BITBALL_OP_ACT_DEQUANTIZE, 0u, 0u, 1);
+            return -1;
+        }
         size_t width = (size_t)(end - start);
 #if defined(WUBU_BITBALL_X86_SIMD)
         if (use_avx2 && width >= 8u) {
@@ -2472,6 +2709,141 @@ int wubu_bitball_act_dequantize(const WuBuBitBallActSet *set, double *values)
 #endif
         for (uint32_t index = start; index < end; index++) {
             values[index] = (double)set->codes[index] * scale;
+        }
+    }
+    bitball_counter_stop(BITBALL_OP_ACT_DEQUANTIZE, counter_start, set->count,
+                         (size_t)set->count, 0);
+    return 0;
+}
+
+/* Runtime activation range calibration. Thresholds come from the WuBuConfig
+ * bitball slice (scale_min/scale_max, protect_sensitivity as the maximum
+ * tolerated observed range-drift ratio) rather than local literals. Shells
+ * whose observed activation range drifts beyond the configured ceiling are
+ * counted as outliers so the caller can fall back to FP32. */
+int wubu_bitball_act_calibrate(WuBuBitBallActSet *set,
+                               const WuBuBitBallCfg *cfg,
+                               const double *calibration, uint32_t frames,
+                               uint32_t *outlier_shells)
+{
+    if (!set || !set->scales || !set->codes || !cfg || !calibration ||
+        frames == 0u) {
+        return -1;
+    }
+    if (wubu_bitball_cfg_validate(cfg) != 0 ||
+        !bitball_act_bits_supported(set->bits)) {
+        return -1;
+    }
+    size_t frame_len = set->count;
+    if (!bitball_finite_array(calibration, (size_t)frames * frame_len)) {
+        return -1;
+    }
+    double *min_abs = (double *)calloc((size_t)set->shells, sizeof(double));
+    double *max_abs = (double *)calloc((size_t)set->shells, sizeof(double));
+    if (!min_abs || !max_abs) {
+        free(min_abs);
+        free(max_abs);
+        return -1;
+    }
+    double qmax = (double)((1u << (set->bits - 1u)) - 1u);
+    for (uint32_t shell = 0; shell < set->shells; shell++) {
+        min_abs[shell] = INFINITY;
+        max_abs[shell] = 0.0;
+    }
+    for (uint32_t frame = 0; frame < frames; frame++) {
+        const double *values = calibration + (size_t)frame * frame_len;
+        for (uint32_t shell = 0; shell < set->shells; shell++) {
+            uint32_t start = shell * set->shell_size;
+            uint32_t end = start + set->shell_size;
+            if (end > set->count) end = set->count;
+            double absmax =
+                bitball_shell_absmax(values + start, (size_t)(end - start));
+            if (absmax < min_abs[shell]) min_abs[shell] = absmax;
+            if (absmax > max_abs[shell]) max_abs[shell] = absmax;
+        }
+    }
+    uint32_t outliers = 0u;
+    const double *last = calibration + (size_t)(frames - 1u) * frame_len;
+    for (uint32_t shell = 0; shell < set->shells; shell++) {
+        double scale = max_abs[shell] > 0.0 ? max_abs[shell] / qmax : 0.0;
+        scale = bitball_clamp(scale, cfg->scale_min, cfg->scale_max);
+        set->scales[shell] = scale;
+        if (min_abs[shell] > 0.0 && isfinite(min_abs[shell]) &&
+            max_abs[shell] / min_abs[shell] >= cfg->protect_sensitivity) {
+            outliers++;
+        }
+        uint32_t start = shell * set->shell_size;
+        uint32_t end = start + set->shell_size;
+        if (end > set->count) end = set->count;
+        for (uint32_t index = start; index < end; index++) {
+            double code = 0.0;
+            if (scale > 0.0) {
+                code = round(last[index] / scale);
+                if (!isfinite(code)) {
+                    code = last[index] > 0.0 ? qmax : -qmax;
+                }
+                code = bitball_clamp(code, -qmax, qmax);
+            }
+            set->codes[index] = (int8_t)code;
+        }
+    }
+    if (outlier_shells) *outlier_shells = outliers;
+    free(min_abs);
+    free(max_abs);
+    return 0;
+}
+
+/* Measured activation reconstruction SNR (dB) against the FP32 oracle. */
+double wubu_bitball_act_snr_db(const WuBuBitBallActSet *set,
+                               const double *values, uint32_t count)
+{
+    if (!set || !set->scales || !set->codes || !values ||
+        count < set->count || set->count == 0u) {
+        return -1.0;
+    }
+    double signal = 0.0;
+    double noise = 0.0;
+    for (uint32_t index = 0; index < set->count; index++) {
+        uint32_t shell = index / set->shell_size;
+        double recovered = (double)set->codes[index] * set->scales[shell];
+        double diff = recovered - values[index];
+        signal += values[index] * values[index];
+        noise += diff * diff;
+    }
+    if (!isfinite(signal) || !isfinite(noise)) return -1.0;
+    if (noise <= 0.0) return signal > 0.0 ? INFINITY : 0.0;
+    return 10.0 * log10(signal / noise);
+}
+
+/* Per-layer precision plan that folds observed activation range drift into
+ * the FP32 fallback decision: outlier layers with drift at/above the
+ * WuBuConfig protect_sensitivity ceiling stay FP32. */
+int wubu_bitball_precision_plan_drift(const WuBuBitBallCfg *cfg,
+                                      const double *curvatures,
+                                      const double *sensitivities,
+                                      const double *range_drift,
+                                      uint32_t layers,
+                                      WuBuBitBallPrecision *plan)
+{
+    if (!cfg || !curvatures || !sensitivities || !range_drift || !plan ||
+        layers == 0u) {
+        return -1;
+    }
+    if (wubu_bitball_cfg_validate(cfg) != 0) return -1;
+    for (uint32_t layer = 0; layer < layers; layer++) {
+        if (!(curvatures[layer] > 0.0) || !(sensitivities[layer] >= 0.0) ||
+            !(range_drift[layer] >= 0.0) || !isfinite(curvatures[layer]) ||
+            !isfinite(sensitivities[layer]) || !isfinite(range_drift[layer])) {
+            return -1;
+        }
+        if (curvatures[layer] >= cfg->protect_curvature ||
+            sensitivities[layer] >= cfg->protect_sensitivity ||
+            range_drift[layer] >= cfg->protect_sensitivity) {
+            plan[layer] = WUBU_BITBALL_PRECISION_FP32;
+        } else if (cfg->encoding == WUBU_BITBALL_PACK_BASE3) {
+            plan[layer] = WUBU_BITBALL_PRECISION_TERNARY_BASE3;
+        } else {
+            plan[layer] = WUBU_BITBALL_PRECISION_TERNARY_TWO_BIT;
         }
     }
     return 0;
