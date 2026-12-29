@@ -241,10 +241,15 @@ uint64_t wubu_dataset_fingerprint(const uint8_t *data, size_t len)
 bool wubu_update_best_val(WuBuModel *m, double val_bpc, uint64_t step)
 {
     if (!m || !isfinite(val_bpc) || val_bpc < 0.0) return false;
-    const bool no_valid_best = !(m->best_val_bpc > 0.0) || !isfinite(m->best_val_bpc);
-    if (!no_valid_best && step < m->best_val_step) return false;
+    /* A stamped 0.0 BPC is a valid perfect score and must never be regressed;
+     * only the untouched sentinel (no positive score and no step stamp) is
+     * treated as "no best checkpoint yet". */
+    const bool best_valid = isfinite(m->best_val_bpc) &&
+                            (m->best_val_bpc > 0.0 ||
+                             (m->best_val_bpc == 0.0 && m->best_val_step != 0u));
+    if (best_valid && step < m->best_val_step) return false;
     const double tie_eps = (DBL_EPSILON * 16.0 > 1e-6) ? DBL_EPSILON * 16.0 : 1e-6;
-    if (no_valid_best || val_bpc < m->best_val_bpc - tie_eps) {
+    if (!best_valid || val_bpc < m->best_val_bpc - tie_eps) {
         m->best_val_bpc  = (val_bpc == 0.0) ? 0.0 : val_bpc;
         m->best_val_step = step;
         return true;
@@ -272,8 +277,10 @@ typedef struct {
     uint64_t step;
     uint64_t stream_seed;
     uint64_t grad_digest;
+    uint64_t best_val_step;
     uint32_t active_loops;
     uint32_t n_layers;
+    double   best_val_bpc;
     double   loss;
     double   grad_norm;
     double   max_ball_norm2;
@@ -339,6 +346,8 @@ static void wubu_loop_metric_record(const WuBuModel *m, uint32_t active_loops,
     rec->step       = m->step;
     rec->stream_seed = wubu_isolated_stream_seed(m->step ^ m->shuffle_seed,
                                                  0x4C4F4F505F524E47ULL);
+    rec->best_val_bpc  = m->best_val_bpc;
+    rec->best_val_step = m->best_val_step;
     rec->active_loops = active_loops;
     uint32_t nl = m->cfg.n_layers;
     if (nl > WUBU_MODEL_MAX_LAYERS) nl = WUBU_MODEL_MAX_LAYERS;
@@ -8886,6 +8895,30 @@ static void print_live_probe(const WuBuModel *m)
     }
 }
 
+/* Observe per-layer parameter energy and map it into a bounded shell squared
+ * radius for the sphere stack. Every observation stays inside the closure
+ * (0.05..0.70 < 0.80). */
+static void wubu_sphere_observe_model(const WuBuModel *m,
+                                      double obs[WUBU_SPHERE_MAX_LAYERS])
+{
+    size_t L_phys = wubu_phys_layers(&m->cfg);
+    if (L_phys == 0u) L_phys = 1u;
+    size_t stride = m->layer_stride ? m->layer_stride : 1u;
+    for (uint32_t l = 0u; l < WUBU_SPHERE_MAX_LAYERS; ++l) {
+        size_t p = ((size_t)l * L_phys) / WUBU_SPHERE_MAX_LAYERS;
+        if (p >= L_phys) p = L_phys - 1u;
+        const float *lp = m->params + m->off_layers + p * m->layer_stride;
+        double ss = 0.0;
+        for (size_t i = 0u; i < stride; ++i) {
+            ss += (double)lp[i] * (double)lp[i];
+        }
+        double mean2 = ss / (double)stride;
+        double r2 = 0.05 + 0.65 * (mean2 / (mean2 + 1.0));
+        if (r2 > 0.70) r2 = 0.70;
+        obs[l] = r2;
+    }
+}
+
 int wubu_train(WuBuModel *m,
                     const uint8_t *train_data, size_t train_len,
                     const uint8_t *val_data,   size_t val_len,
@@ -8971,6 +9004,34 @@ int wubu_train(WuBuModel *m,
     uint64_t escaped_alarms = 0ULL;
     bool stopped_by_sig = false;
     g_wubu_stop_requested = 0;
+
+    WuBuSphereStack sphere_stack;
+    bool sphere_active = false;
+    double sphere_loss_sum[WUBU_SPHERE_MAX_LAYERS];
+    double sphere_final_loss = 0.0;
+    double sphere_max_bn2 = 0.0;
+    uint64_t sphere_steps_done = 0;
+    memset(sphere_loss_sum, 0, sizeof(sphere_loss_sum));
+    if (tcfg->sphere_layers && m->cfg.d_model > 0u) {
+        size_t sdims[WUBU_MAX_SHELLS];
+        for (size_t i = 0u; i < WUBU_MAX_SHELLS; ++i) sdims[i] = m->cfg.d_model;
+        WuBuNestingChain schain;
+        memset(&schain, 0, sizeof(schain));
+        if (wubu_chain_init_golden(&schain, sdims, WUBU_MAX_SHELLS) == 0) {
+            uint32_t sdim = (m->cfg.d_model < WUBU_SPHERE_MAX_DIM)
+                                ? m->cfg.d_model : WUBU_SPHERE_MAX_DIM;
+            if (sdim == 0u) sdim = 1u;
+            uint64_t sseed = tcfg->seed ? tcfg->seed : 0x5EED5EEDULL;
+            if (wubu_sphere_stack_init_from_chain(&sphere_stack, &schain, sdim,
+                                                  0.80, sseed) == 0) {
+                sphere_active = true;
+                printf("[WuBu SPHERE] nested shell stack active: layers=%u dim=%u mode=%s\n",
+                       (unsigned)sphere_stack.cfg.n_layers, sdim,
+                       tcfg->sphere_sync ? "sync" : "async-one-step");
+                fflush(stdout);
+            }
+        }
+    }
     float *last_good_params = (tcfg->spike_rollback_mult > 0.0)
         ? (float *)malloc(m->n_params * sizeof(float)) : NULL;
     if (last_good_params) memcpy(last_good_params, m->params, m->n_params * sizeof(float));
@@ -9181,6 +9242,24 @@ int wubu_train(WuBuModel *m,
                                                 tcfg->grad_clip, tcfg->hclip_riem, step_toks,
                                                 step_loss, tcfg);
             m->schedule_steps_done++;
+            if (sphere_active) {
+                double obs[WUBU_SPHERE_MAX_LAYERS];
+                wubu_sphere_observe_model(m, obs);
+                if (wubu_sphere_stack_observe(&sphere_stack, obs) == 0) {
+                    WuBuSphereStepReport srep;
+                    int mrc = tcfg->sphere_sync
+                                  ? wubu_sphere_stack_sync_merge(&sphere_stack, &srep)
+                                  : wubu_sphere_stack_async_merge(&sphere_stack, &srep);
+                    if (mrc == 0) {
+                        sphere_final_loss = srep.total_loss;
+                        for (uint32_t l = 0u; l < srep.n_layers; ++l) {
+                            sphere_loss_sum[l] += srep.layer_loss[l];
+                        }
+                        if (srep.max_bn2 > sphere_max_bn2) sphere_max_bn2 = srep.max_bn2;
+                        sphere_steps_done++;
+                    }
+                }
+            }
         }
         m->sampler_rng = rng;
         update_ema_weights(m, tcfg->ema_decay);
@@ -9283,6 +9362,20 @@ int wubu_train(WuBuModel *m,
         else wubu_save(m, tcfg->save_path, tcfg->save_opt_state);
     }
 
+    if (sphere_active) {
+        printf("[WuBu SPHERE] steps=%llu mode=%s final_loss=%.8f max_bn2=%.6f per_layer=[",
+               (unsigned long long)sphere_steps_done,
+               tcfg->sphere_sync ? "sync" : "async-one-step",
+               sphere_final_loss, sphere_max_bn2);
+        for (uint32_t l = 0u; l < WUBU_MAX_SHELLS; ++l) {
+            double avg = sphere_steps_done
+                             ? sphere_loss_sum[l] / (double)sphere_steps_done : 0.0;
+            printf("%s%.8f", l ? "," : "", avg);
+        }
+        printf("]\n");
+        fflush(stdout);
+    }
+
     double elapsed = now_sec() - t0;
     if (out_stats) {
         memset(out_stats, 0, sizeof(*out_stats));
@@ -9303,6 +9396,13 @@ int wubu_train(WuBuModel *m,
         out_stats->stopped_by_signal   = stopped_by_sig;
         for (uint32_t l = 0; l < m->cfg.n_layers; l++) {
             out_stats->curvatures[l] = wubu_layer_curvature(m, l);
+        }
+        out_stats->sphere_steps      = sphere_steps_done;
+        out_stats->sphere_final_loss = sphere_final_loss;
+        out_stats->sphere_max_bn2    = sphere_max_bn2;
+        for (uint32_t l = 0u; l < WUBU_SPHERE_MAX_LAYERS; ++l) {
+            out_stats->sphere_layer_loss[l] = sphere_steps_done
+                ? sphere_loss_sum[l] / (double)sphere_steps_done : 0.0;
         }
     }
 
@@ -10972,6 +11072,7 @@ typedef struct {
     const WuBuModel *m;
     WuBuState st;
     float logits[WUBU_MODEL_MAX_VOCAB];
+    float scaled[WUBU_MODEL_MAX_VOCAB];
     uint64_t rng;
     size_t prompt_len;
     double lm_scale;
@@ -11064,6 +11165,14 @@ static int wubu_decode_emit(WuBuDecodeMachine *dm, uint8_t tok)
     if (dm->queue_count == WUBU_DECODE_QUEUE_CAP) wubu_decode_queue_flush(dm);
     dm->queue[(dm->queue_head + dm->queue_count) % WUBU_DECODE_QUEUE_CAP] = tok;
     dm->queue_count++;
+    /* Eager, bounded flush keeps streaming latency at one token while the
+     * ring stays capped, and makes cancellation observable immediately. */
+    wubu_decode_queue_flush(dm);
+    if (wubu_decode_stopped(dm)) {
+        dm->queue_head = 0u;
+        dm->queue_count = 0u;
+        return -4;
+    }
     return 0;
 }
 
@@ -11097,14 +11206,13 @@ static int wubu_decode_next(WuBuDecodeMachine *dm, double temperature, double to
     if (!dm || !dm->ready || !out_tok) return -1;
     if (!isfinite(dm->lm_scale) || !isfinite(temperature) || !isfinite(top_p)) return -2;
     if (wubu_decode_stopped(dm)) return -4;
-    float scaled[WUBU_MODEL_MAX_VOCAB];
     const size_t V = dm->m->cfg.vocab_size;
     if (dm->lm_scale != 1.0) {
-        for (size_t v = 0u; v < V; v++) scaled[v] = (float)((double)dm->logits[v] * dm->lm_scale);
+        for (size_t v = 0u; v < V; v++) dm->scaled[v] = (float)((double)dm->logits[v] * dm->lm_scale);
     } else {
-        memcpy(scaled, dm->logits, V * sizeof(float));
+        memcpy(dm->scaled, dm->logits, V * sizeof(float));
     }
-    int rc = sample_logits(scaled, V, temperature, top_p, &dm->rng, out_tok);
+    int rc = sample_logits(dm->scaled, V, temperature, top_p, &dm->rng, out_tok);
     if (rc != 0) return rc;
     wubu_step_token(dm->m, &dm->st, *out_tok, dm->logits);
     return 0;
@@ -14688,6 +14796,18 @@ static bool wubu_selftest_best_val_oracle(void)
         if (before_step > 0u && wubu_update_best_val(&m, 0.25, stale_step)) ok = false;
         if (m.best_val_bpc != before || m.best_val_step != before_step) ok = false;
     }
+    /* A stamped perfect BPC (0.0) is a real best checkpoint and must never
+     * be regressed by a worse score at any subsequent step. */
+    {
+        WuBuModel z;
+        memset(&z, 0, sizeof(z));
+        z.best_val_bpc = 0.0;
+        z.best_val_step = 5u;
+        if (wubu_update_best_val(&z, 1.25, 6u)) ok = false;
+        if (z.best_val_bpc != 0.0 || z.best_val_step != 5u) ok = false;
+        if (wubu_update_best_val(&z, 0.0, 4u)) ok = false;
+        if (z.best_val_step != 5u) ok = false;
+    }
     return ok;
 }
 
@@ -14729,6 +14849,8 @@ static bool wubu_selftest_loop_oracle(const WuBuConfig *cfg)
         mp->loss != first_metric.loss ||
         mp->max_ball_norm2 != first_metric.max_ball_norm2 ||
         mp->stream_seed != first_metric.stream_seed ||
+        mp->best_val_bpc != first_metric.best_val_bpc ||
+        mp->best_val_step != first_metric.best_val_step ||
         mp->n_layers != first_metric.n_layers)
         goto fail;
     for (uint32_t l = 0u; l < mp->n_layers; l++) {
@@ -14982,11 +15104,18 @@ static bool wubu_selftest_fuzz_corpus(const WuBuConfig *cfg)
     if (wubu_generate(&m, "x", 4, NAN, 1.0, 1ULL, out, sizeof(out), NULL) >= 0) ok = false;
     if (wubu_generate_speculative(&m, NULL, 4, out, sizeof(out), NULL, NULL) != -1) ok = false;
     if (wubu_generate_stream(&m, NULL, 4u, 0.0, 1.0, 1ULL, NULL, NULL, NULL, NULL) != -1) ok = false;
+    if (wubu_generate(&m, "x", 4, 0.0, NAN, 1ULL, out, sizeof(out), NULL) != -2) ok = false;
+    if (wubu_generate(&m, "x", INT_MAX, 0.0, 1.0, 1ULL, out, sizeof(out), NULL) != -5) ok = false;
+    if (wubu_generate_stream(&m, "x", (uint32_t)INT_MAX, 0.0, 1.0, 1ULL, NULL, NULL, NULL, NULL) != -5) ok = false;
+    if (wubu_save(NULL, "/tmp/wubu_model_fuzz_none.wubu", false) != -1) ok = false;
+    if (wubu_save(&m, NULL, false) != -1) ok = false;
+    if (wubu_save(&m, "", false) != -1) ok = false;
 
     /* Malformed checkpoint corpus: empty, short header, bad magic, truncated. */
-    char bad_a[256], bad_b[256];
+    char bad_a[256], bad_b[256], bad_c[256];
     snprintf(bad_a, sizeof(bad_a), "/tmp/wubu_model_fuzz_%ld_a.wubu", (long)getpid());
     snprintf(bad_b, sizeof(bad_b), "/tmp/wubu_model_fuzz_%ld_b.wubu", (long)getpid());
+    snprintf(bad_c, sizeof(bad_c), "/tmp/wubu_model_fuzz_%ld_c.wubu", (long)getpid());
     FILE *fp = fopen(bad_a, "wb");
     if (!fp) ok = false;
     else { fclose(fp); }
@@ -14994,6 +15123,10 @@ static bool wubu_selftest_fuzz_corpus(const WuBuConfig *cfg)
     memset(&tm, 0, sizeof(tm));
     if (wubu_load(&tm, bad_a) == 0) ok = false;
     if (tm.params) wubu_free(&tm);
+    memset(&tm, 0, sizeof(tm));
+    if (wubu_load_mmap(&tm, bad_a) == 0) ok = false;
+    if (tm.params) wubu_free(&tm);
+    if (wubu_load_mmap(NULL, bad_a) == 0) ok = false;
 
     fp = fopen(bad_b, "wb");
     if (!fp) ok = false;
@@ -15006,9 +15139,40 @@ static bool wubu_selftest_fuzz_corpus(const WuBuConfig *cfg)
     memset(&tm, 0, sizeof(tm));
     if (wubu_load(&tm, bad_b) == 0) ok = false;
     if (tm.params) wubu_free(&tm);
+    memset(&tm, 0, sizeof(tm));
+    if (wubu_load_with_config(&tm, bad_b, cfg) == 0) ok = false;
+    if (tm.params) wubu_free(&tm);
+
+    /* Truncated valid checkpoint: header/section intact but tensor stream cut. */
+    if (wubu_save(&m, bad_c, false) != 0) {
+        ok = false;
+    } else {
+        FILE *src = fopen(bad_c, "rb");
+        if (!src) ok = false;
+        else {
+            uint8_t head[sizeof(WuBuSelfDescHeader) + 64u];
+            size_t got = fread(head, 1, sizeof(head), src);
+            fclose(src);
+            FILE *dst = fopen(bad_b, "wb");
+            if (!dst) ok = false;
+            else {
+                if (fwrite(head, 1, got, dst) != got) ok = false;
+                fclose(dst);
+            }
+        }
+        if (ok) {
+            memset(&tm, 0, sizeof(tm));
+            if (wubu_load(&tm, bad_b) == 0) ok = false;
+            if (tm.params) wubu_free(&tm);
+            memset(&tm, 0, sizeof(tm));
+            if (wubu_load_mmap(&tm, bad_b) == 0) ok = false;
+            if (tm.params) wubu_free(&tm);
+        }
+    }
     if (wubu_load(NULL, "/nonexistent/wubu.ckpt") == 0) ok = false;
     remove(bad_a);
     remove(bad_b);
+    remove(bad_c);
 
     free(grad);
     wubu_free(&m);
@@ -15255,7 +15419,10 @@ static bool wubu_selftest_replay_100(const WuBuConfig *cfg)
         if (!mp) { ok = false; break; }
         if (mp->grad_digest != base.grad_digest || mp->grad_norm != base.grad_norm ||
             mp->loss != base.loss || mp->max_ball_norm2 != base.max_ball_norm2 ||
-            mp->stream_seed != base.stream_seed || mp->n_layers != base.n_layers) ok = false;
+            mp->stream_seed != base.stream_seed ||
+            mp->best_val_bpc != base.best_val_bpc ||
+            mp->best_val_step != base.best_val_step ||
+            mp->n_layers != base.n_layers) ok = false;
         for (uint32_t l = 0u; ok && l < base.n_layers; l++) {
             if (mp->curvature[l] != base.curvature[l]) ok = false;
         }
