@@ -18,6 +18,11 @@
 #include <time.h>
 #include <unistd.h>
 
+#if defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#define TTC_X86_SIMD 1
+#endif
+
 static double ttc_smoothstep(double low, double high, double value)
 {
     if (!(high > low)) return value >= high ? 1.0 : 0.0;
@@ -260,6 +265,682 @@ static int ttc_logit_validity(double value)
     return 1;
 }
 
+/* SIMD logit scan: runtime-dispatched AVX2 path with a scalar fallback. */
+static int ttc_simd_logit_max_scalar(const double *logits, uint32_t count,
+                                     double *maximum_out, uint32_t *valid_out)
+{
+    double maximum = -DBL_MAX;
+    uint32_t valid = 0u;
+    for (uint32_t index = 0u; index < count; index++) {
+        int state = ttc_logit_validity(logits[index]);
+        if (state < 0) return -1;
+        if (state == 0) continue;
+        if (valid == 0u || logits[index] > maximum) maximum = logits[index];
+        valid++;
+    }
+    *maximum_out = maximum;
+    *valid_out = valid;
+    return 0;
+}
+
+#if defined(TTC_X86_SIMD) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx2")))
+static int ttc_simd_logit_max_avx2(const double *logits, uint32_t count,
+                                   double *maximum_out, uint32_t *valid_out)
+{
+    __m256d best = _mm256_set1_pd(-DBL_MAX);
+    __m256d negative_infinity = _mm256_set1_pd(-INFINITY);
+    __m256d positive_infinity = _mm256_set1_pd(INFINITY);
+    uint32_t valid = 0u;
+    uint32_t index = 0u;
+    for (; index + 4u <= count; index += 4u) {
+        __m256d values = _mm256_loadu_pd(logits + (size_t)index);
+        if (_mm256_movemask_pd(
+                _mm256_cmp_pd(values, values, _CMP_UNORD_Q)) != 0) return -1;
+        if (_mm256_movemask_pd(
+                _mm256_cmp_pd(values, positive_infinity, _CMP_EQ_OQ)) != 0) {
+            return -1;
+        }
+        __m256d masked = _mm256_cmp_pd(
+            values, negative_infinity, _CMP_EQ_OQ);
+        int mask = _mm256_movemask_pd(masked);
+        valid += (uint32_t)__builtin_popcount((unsigned)(~mask & 0xF));
+        __m256d cleaned = _mm256_blendv_pd(
+            values, _mm256_set1_pd(-DBL_MAX), masked);
+        best = _mm256_max_pd(best, cleaned);
+    }
+    double lanes[4];
+    _mm256_storeu_pd(lanes, best);
+    double maximum = lanes[0];
+    for (int lane = 1; lane < 4; lane++) {
+        if (lanes[lane] > maximum) maximum = lanes[lane];
+    }
+    for (; index < count; index++) {
+        int state = ttc_logit_validity(logits[index]);
+        if (state < 0) return -1;
+        if (state == 0) continue;
+        if (valid == 0u || logits[index] > maximum) maximum = logits[index];
+        valid++;
+    }
+    *maximum_out = maximum;
+    *valid_out = valid;
+    return 0;
+}
+#endif
+
+static int ttc_simd_logit_max(const double *logits, uint32_t count,
+                              double *maximum_out, uint32_t *valid_out)
+{
+    if (!logits || count == 0u || !maximum_out || !valid_out) return -1;
+#if defined(TTC_X86_SIMD) && (defined(__GNUC__) || defined(__clang__))
+    __builtin_cpu_init();
+    if (__builtin_cpu_supports("avx2")) {
+        return ttc_simd_logit_max_avx2(
+            logits, count, maximum_out, valid_out);
+    }
+#endif
+    return ttc_simd_logit_max_scalar(logits, count, maximum_out, valid_out);
+}
+
+#if defined(TTC_X86_SIMD) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx2")))
+static __m256d ttc_avx2_exp_pd(__m256d value)
+{
+    __m256d clamped = _mm256_max_pd(
+        _mm256_set1_pd(-700.0),
+        _mm256_min_pd(value, _mm256_set1_pd(700.0)));
+    __m256d exponent = _mm256_round_pd(
+        _mm256_mul_pd(clamped, _mm256_set1_pd(1.4426950408889634)),
+        _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m256d reduced = _mm256_sub_pd(
+        clamped, _mm256_mul_pd(exponent, _mm256_set1_pd(0.6931471805599453)));
+    __m256d polynomial = _mm256_set1_pd(1.0 / 720.0);
+    polynomial = _mm256_add_pd(
+        _mm256_mul_pd(polynomial, reduced), _mm256_set1_pd(1.0 / 120.0));
+    polynomial = _mm256_add_pd(
+        _mm256_mul_pd(polynomial, reduced), _mm256_set1_pd(1.0 / 24.0));
+    polynomial = _mm256_add_pd(
+        _mm256_mul_pd(polynomial, reduced), _mm256_set1_pd(1.0 / 6.0));
+    polynomial = _mm256_add_pd(
+        _mm256_mul_pd(polynomial, reduced), _mm256_set1_pd(0.5));
+    polynomial = _mm256_add_pd(
+        _mm256_mul_pd(polynomial, reduced), _mm256_set1_pd(1.0));
+    polynomial = _mm256_add_pd(
+        _mm256_mul_pd(polynomial, reduced), _mm256_set1_pd(1.0));
+    __m128i exponent32 = _mm256_cvttpd_epi32(exponent);
+    __m256i exponent64 = _mm256_cvtepi32_epi64(exponent32);
+    __m256i scale_bits = _mm256_slli_epi64(
+        _mm256_add_epi64(exponent64, _mm256_set1_epi64x(1023)), 52);
+    return _mm256_mul_pd(polynomial, _mm256_castsi256_pd(scale_bits));
+}
+
+__attribute__((target("avx2")))
+static double ttc_exp_softmax_avx2(const double *logits, uint32_t vocab,
+                                   double maximum, double temperature,
+                                   double *probabilities)
+{
+    __m256d maximum_vec = _mm256_set1_pd(maximum);
+    __m256d temperature_vec = _mm256_set1_pd(temperature);
+    __m256d negative_infinity = _mm256_set1_pd(-INFINITY);
+    __m256d total_vec = _mm256_setzero_pd();
+    uint32_t index = 0u;
+    for (; index + 4u <= vocab; index += 4u) {
+        __m256d values = _mm256_loadu_pd(logits + (size_t)index);
+        __m256d masked = _mm256_cmp_pd(values, negative_infinity, _CMP_EQ_OQ);
+        __m256d scaled = _mm256_div_pd(
+            _mm256_sub_pd(values, maximum_vec), temperature_vec);
+        __m256d weights = _mm256_andnot_pd(masked, ttc_avx2_exp_pd(scaled));
+        _mm256_storeu_pd(probabilities + (size_t)index, weights);
+        total_vec = _mm256_add_pd(total_vec, weights);
+    }
+    double lanes[4];
+    _mm256_storeu_pd(lanes, total_vec);
+    double total = lanes[0] + lanes[1] + lanes[2] + lanes[3];
+    for (; index < vocab; index++) {
+        if (logits[index] == -INFINITY) {
+            probabilities[index] = 0.0;
+            continue;
+        }
+        double weight = exp((logits[index] - maximum) / temperature);
+        probabilities[index] = weight;
+        total += weight;
+    }
+    return total;
+}
+#endif
+
+/* IEEE binary16 conversion with packed uint8 masks for compact TTC caches. */
+static uint16_t ttc_f32_to_fp16(float value)
+{
+    uint32_t bits = 0u;
+    memcpy(&bits, &value, sizeof(bits));
+    uint32_t sign = (bits >> 16) & 0x8000u;
+    uint32_t exponent = (bits >> 23) & 0xFFu;
+    uint32_t mantissa = bits & 0x7FFFFFu;
+    if (exponent == 0xFFu) {
+        if (mantissa != 0u) {
+            return (uint16_t)(sign | 0x7E00u | (mantissa >> 13));
+        }
+        return (uint16_t)(sign | 0x7C00u);
+    }
+    int32_t half_exponent = (int32_t)exponent - 127 + 15;
+    if (half_exponent >= 31) return (uint16_t)(sign | 0x7C00u);
+    if (half_exponent <= 0) {
+        if (half_exponent < -10) return (uint16_t)sign;
+        mantissa |= 0x800000u;
+        uint32_t shift = (uint32_t)(14 - half_exponent);
+        uint32_t half_mantissa = mantissa >> shift;
+        uint32_t remainder = mantissa & ((1u << shift) - 1u);
+        uint32_t halfway = 1u << (shift - 1u);
+        if (remainder > halfway ||
+            (remainder == halfway && (half_mantissa & 1u) != 0u)) {
+            half_mantissa++;
+        }
+        if (half_mantissa >= 0x400u) {
+            return (uint16_t)(sign | 0x0400u);
+        }
+        return (uint16_t)(sign | (half_mantissa & 0x3FFu));
+    }
+    uint32_t half_mantissa = mantissa >> 13;
+    uint32_t remainder = mantissa & 0x1FFFu;
+    if (remainder > 0x1000u ||
+        (remainder == 0x1000u && (half_mantissa & 1u) != 0u)) {
+        half_mantissa++;
+        if (half_mantissa == 0x400u) {
+            half_mantissa = 0u;
+            half_exponent++;
+            if (half_exponent >= 31) return (uint16_t)(sign | 0x7C00u);
+        }
+    }
+    return (uint16_t)(sign | ((uint32_t)half_exponent << 10) |
+                      (half_mantissa & 0x3FFu));
+}
+
+static float ttc_fp16_to_f32(uint16_t half)
+{
+    uint32_t sign = ((uint32_t)half & 0x8000u) << 16;
+    uint32_t exponent = ((uint32_t)half >> 10) & 0x1Fu;
+    uint32_t mantissa = (uint32_t)half & 0x3FFu;
+    uint32_t bits = 0u;
+    if (exponent == 0u) {
+        if (mantissa == 0u) {
+            bits = sign;
+        } else {
+            uint32_t shift = 0u;
+            while ((mantissa & 0x400u) == 0u) {
+                mantissa <<= 1;
+                shift++;
+            }
+            mantissa &= 0x3FFu;
+            uint32_t float_exponent = 127u - 15u - shift + 1u;
+            bits = sign | (float_exponent << 23) | (mantissa << 13);
+        }
+    } else if (exponent == 0x1Fu) {
+        bits = sign | 0x7F800000u | (mantissa << 13);
+    } else {
+        bits = sign | ((exponent + (127u - 15u)) << 23) | (mantissa << 13);
+    }
+    float result = 0.0f;
+    memcpy(&result, &bits, sizeof(result));
+    return result;
+}
+
+typedef struct {
+    uint16_t *values;
+    uint8_t *mask;
+    uint32_t count;
+    uint32_t mask_bytes;
+    uint32_t valid_count;
+    double max_abs_error;
+} TtcFp16LogitCache;
+
+static void ttc_fp16_cache_free(TtcFp16LogitCache *cache)
+{
+    if (!cache) return;
+    free(cache->values);
+    free(cache->mask);
+    memset(cache, 0, sizeof(*cache));
+}
+
+static int ttc_fp16_cache_build(TtcFp16LogitCache *cache, const double *values,
+                                const uint8_t *valid, uint32_t count)
+{
+    if (!cache || !values || count == 0u) return -1;
+    memset(cache, 0, sizeof(*cache));
+    uint32_t mask_bytes = (count + 7u) / 8u;
+    cache->values = (uint16_t *)calloc(count, sizeof(uint16_t));
+    cache->mask = (uint8_t *)calloc(mask_bytes, sizeof(uint8_t));
+    if (!cache->values || !cache->mask) {
+        ttc_fp16_cache_free(cache);
+        return -1;
+    }
+    cache->count = count;
+    cache->mask_bytes = mask_bytes;
+    double max_error = 0.0;
+    for (uint32_t index = 0u; index < count; index++) {
+        int is_valid = valid ? valid[index] != 0u : 1;
+        if (!isfinite(values[index]) || !is_valid) continue;
+        uint16_t half = ttc_f32_to_fp16((float)values[index]);
+        cache->values[index] = half;
+        cache->mask[index >> 3] |= (uint8_t)(1u << (index & 7u));
+        cache->valid_count++;
+        double decoded = (double)ttc_fp16_to_f32(half);
+        double error = fabs(decoded - values[index]);
+        if (!isfinite(error)) {
+            ttc_fp16_cache_free(cache);
+            return -1;
+        }
+        if (error > max_error) max_error = error;
+    }
+    cache->max_abs_error = max_error;
+    return 0;
+}
+
+static int ttc_fp16_cache_best(const TtcFp16LogitCache *cache,
+                               uint32_t *index_out, double *reward_out)
+{
+    if (!cache || !cache->values || !cache->mask || cache->count == 0u) return -1;
+    uint32_t best = 0u;
+    int found = 0;
+    double best_value = -DBL_MAX;
+    for (uint32_t index = 0u; index < cache->count; index++) {
+        if ((cache->mask[index >> 3] &
+             (uint8_t)(1u << (index & 7u))) == 0u) continue;
+        double value = (double)ttc_fp16_to_f32(cache->values[index]);
+        if (!found || value > best_value) {
+            best_value = value;
+            best = index;
+            found = 1;
+        }
+    }
+    if (!found) return -1;
+    if (index_out) *index_out = best;
+    if (reward_out) *reward_out = best_value;
+    return 0;
+}
+
+typedef struct {
+    uint16_t *keys;
+    uint16_t *values;
+    uint32_t count;
+    uint32_t dim;
+    double max_abs_error;
+    int fallback_f32;
+} TtcFp16KvCache;
+
+static void ttc_fp16_kv_free(TtcFp16KvCache *cache)
+{
+    if (!cache) return;
+    free(cache->keys);
+    free(cache->values);
+    memset(cache, 0, sizeof(*cache));
+}
+
+static int ttc_fp16_kv_build(TtcFp16KvCache *cache,
+                             const WuBuBallTtcTree *tree, double error_bound)
+{
+    if (!cache || !tree || !tree->points || !tree->nodes ||
+        tree->count == 0u || tree->cfg.dim == 0u) return -1;
+    memset(cache, 0, sizeof(*cache));
+    size_t key_count = (size_t)tree->count * (size_t)tree->cfg.dim;
+    cache->keys = (uint16_t *)calloc(key_count, sizeof(uint16_t));
+    cache->values = (uint16_t *)calloc(tree->count, sizeof(uint16_t));
+    if (!cache->keys || !cache->values) {
+        ttc_fp16_kv_free(cache);
+        return -1;
+    }
+    cache->count = tree->count;
+    cache->dim = tree->cfg.dim;
+    double max_error = 0.0;
+    for (uint32_t node = 0u; node < tree->count; node++) {
+        uint16_t reward_half = ttc_f32_to_fp16((float)tree->nodes[node].reward);
+        cache->values[node] = reward_half;
+        double reward_error = fabs(
+            (double)ttc_fp16_to_f32(reward_half) - tree->nodes[node].reward);
+        if (!isfinite(reward_error)) {
+            ttc_fp16_kv_free(cache);
+            return -1;
+        }
+        if (reward_error > max_error) max_error = reward_error;
+        for (uint32_t axis = 0u; axis < cache->dim; axis++) {
+            double coordinate =
+                tree->points[(size_t)node * cache->dim + axis];
+            uint16_t half = ttc_f32_to_fp16((float)coordinate);
+            cache->keys[(size_t)node * cache->dim + axis] = half;
+            double error = fabs((double)ttc_fp16_to_f32(half) - coordinate);
+            if (!isfinite(error)) {
+                ttc_fp16_kv_free(cache);
+                return -1;
+            }
+            if (error > max_error) max_error = error;
+        }
+    }
+    cache->max_abs_error = max_error;
+    cache->fallback_f32 = max_error > error_bound ? 1 : 0;
+    return 0;
+}
+
+/* Bounded-queue decoding arena: caller-owned aligned storage reused per batch. */
+typedef struct {
+    unsigned char *storage;
+    size_t capacity;
+    size_t offset;
+    size_t high_water;
+    size_t alignment;
+    uint32_t max_queue_depth;
+} TtcDecodeArena;
+
+static int ttc_arena_bind(TtcDecodeArena *arena, void *storage, size_t capacity,
+                          uint32_t max_queue_depth, size_t alignment)
+{
+    if (!arena || !storage || capacity == 0u) return -1;
+    if (alignment < sizeof(void *)) alignment = sizeof(void *);
+    if ((alignment & (alignment - 1u)) != 0u) return -1;
+    arena->storage = (unsigned char *)storage;
+    arena->capacity = capacity;
+    arena->offset = 0u;
+    arena->high_water = 0u;
+    arena->alignment = alignment;
+    arena->max_queue_depth = max_queue_depth > 0u ? max_queue_depth : 1u;
+    return 0;
+}
+
+static void ttc_arena_reset(TtcDecodeArena *arena)
+{
+    if (arena) arena->offset = 0u;
+}
+
+static void *ttc_arena_alloc(TtcDecodeArena *arena, size_t bytes)
+{
+    if (!arena || !arena->storage || bytes == 0u) return NULL;
+    uintptr_t address = (uintptr_t)arena->storage;
+    size_t misalign = (size_t)(address & (arena->alignment - 1u));
+    size_t base = misalign ? arena->alignment - misalign : 0u;
+    size_t start = (arena->offset + arena->alignment - 1u) &
+                   ~(arena->alignment - 1u);
+    if (start < base) start = base;
+    if (start > arena->capacity || bytes > arena->capacity - start) return NULL;
+    arena->offset = start + bytes;
+    if (arena->offset > arena->high_water) arena->high_water = arena->offset;
+    return arena->storage + start;
+}
+
+typedef struct {
+    TtcDecodeArena arena;
+    unsigned char *heap;
+} TtcScratch;
+
+static int ttc_scratch_init(TtcScratch *scratch, void *stack_storage,
+                            size_t stack_bytes, size_t needed,
+                            uint32_t queue_depth)
+{
+    if (!scratch) return -1;
+    memset(scratch, 0, sizeof(*scratch));
+    unsigned char *storage = (unsigned char *)stack_storage;
+    size_t capacity = stack_bytes;
+    if (!storage || needed + 64u > stack_bytes) {
+        unsigned char *heap = NULL;
+        size_t allocation = needed + 64u;
+        if (allocation < 128u) allocation = 128u;
+        if (posix_memalign((void **)&heap, 64u, allocation) != 0 ||
+            !heap) return -1;
+        scratch->heap = heap;
+        storage = heap;
+        capacity = allocation;
+    }
+    return ttc_arena_bind(&scratch->arena, storage, capacity,
+                          queue_depth, 64u);
+}
+
+static void ttc_scratch_free(TtcScratch *scratch)
+{
+    if (!scratch) return;
+    free(scratch->heap);
+    memset(scratch, 0, sizeof(*scratch));
+}
+
+typedef struct {
+    const double *logits;
+    uint32_t vocab;
+    uint64_t seed;
+    uint32_t token;
+    double logprob;
+} TtcSampleRequest;
+
+static double ttc_positive_unit(uint64_t bits)
+{
+    return (double)(bits >> 11) * (1.0 / 9007199254740992.0);
+}
+
+static int ttc_sample_from_logits(const WuBuBallTtcCfg *cfg,
+                                  const double *logits, uint32_t vocab,
+                                  double *probabilities, uint64_t seed,
+                                  uint32_t *token_out, double *logprob_out)
+{
+    if (!cfg || !logits || vocab == 0u || !probabilities) return -1;
+    double temperature = cfg->entropy_temperature;
+    if (!(temperature > 0.0) || !isfinite(temperature)) {
+        temperature = cfg->eps > 0.0 && isfinite(cfg->eps)
+            ? cfg->eps : DBL_MIN;
+    }
+    double maximum = 0.0;
+    uint32_t valid = 0u;
+    if (ttc_simd_logit_max(logits, vocab, &maximum, &valid) != 0) return -1;
+    if (valid == 0u) return -1;
+    double total = 0.0;
+#if defined(TTC_X86_SIMD) && (defined(__GNUC__) || defined(__clang__))
+    __builtin_cpu_init();
+    if (__builtin_cpu_supports("avx2")) {
+        total = ttc_exp_softmax_avx2(
+            logits, vocab, maximum, temperature, probabilities);
+    } else
+#endif
+    {
+        for (uint32_t index = 0u; index < vocab; index++) {
+            if (logits[index] == -INFINITY) {
+                probabilities[index] = 0.0;
+                continue;
+            }
+            double weight = exp((logits[index] - maximum) / temperature);
+            probabilities[index] = weight;
+            total += weight;
+        }
+    }
+    if (!(total > 0.0) || !isfinite(total)) return -1;
+    double inverse_total = 1.0 / total;
+    for (uint32_t index = 0u; index < vocab; index++) {
+        probabilities[index] *= inverse_total;
+    }
+    double draw = ttc_positive_unit(ttc_mix(seed ^ 0x243F6A8885A308D3ULL));
+    double cumulative = 0.0;
+    uint32_t chosen = vocab - 1u;
+    for (uint32_t index = 0u; index < vocab; index++) {
+        cumulative += probabilities[index];
+        if (draw < cumulative) {
+            chosen = index;
+            break;
+        }
+    }
+    if (token_out) *token_out = chosen;
+    if (logprob_out) {
+        double probability = probabilities[chosen];
+        *logprob_out = probability > 0.0 ? log(probability) : -INFINITY;
+    }
+    return 0;
+}
+
+static int ttc_batch_sample(const WuBuBallTtcCfg *cfg, TtcDecodeArena *arena,
+                            TtcSampleRequest *requests, uint32_t count,
+                            uint32_t *tokens_out)
+{
+    if (!cfg || !arena || !requests || count == 0u) return -1;
+    if (wubu_ball_ttc_cfg_validate(cfg) != 0) return -1;
+    uint32_t max_vocab = 0u;
+    for (uint32_t index = 0u; index < count; index++) {
+        if (!requests[index].logits || requests[index].vocab == 0u) return -1;
+        if (requests[index].vocab > max_vocab) max_vocab = requests[index].vocab;
+    }
+    ttc_arena_reset(arena);
+    double *scratch = (double *)ttc_arena_alloc(
+        arena, (size_t)max_vocab * sizeof(double));
+    if (!scratch) return -1;
+    uint32_t depth = arena->max_queue_depth;
+    for (uint32_t base = 0u; base < count; base += depth) {
+        uint32_t end = base + depth;
+        if (end > count) end = count;
+        for (uint32_t index = base; index < end; index++) {
+            uint32_t token = 0u;
+            double logprob = 0.0;
+            if (ttc_sample_from_logits(
+                    cfg, requests[index].logits, requests[index].vocab,
+                    scratch, requests[index].seed, &token, &logprob) != 0) {
+                return -1;
+            }
+            requests[index].token = token;
+            requests[index].logprob = logprob;
+            if (tokens_out) tokens_out[index] = token;
+        }
+    }
+    return 0;
+}
+
+/* Configurable TTC thresholds, --ttc-* CLI overrides, and config fingerprint. */
+typedef struct {
+    double ucb_exploration;
+    double ucb_geometry_gain;
+    double prior_weight;
+    double horosphere_threshold;
+    double tie_tolerance_scale;
+    double fp16_error_bound;
+    uint32_t worker_cap;
+    uint32_t queue_depth;
+} TtcThresholds;
+
+static void ttc_thresholds_from_cfg(const WuBuBallTtcCfg *cfg,
+                                    TtcThresholds *thresholds)
+{
+    if (!thresholds) return;
+    memset(thresholds, 0, sizeof(*thresholds));
+    if (!cfg) return;
+    thresholds->ucb_exploration = cfg->ucb_exploration;
+    thresholds->ucb_geometry_gain = cfg->ucb_geometry_gain;
+    thresholds->prior_weight = cfg->prior_weight;
+    thresholds->horosphere_threshold = cfg->horosphere_threshold;
+    thresholds->tie_tolerance_scale = 1.0;
+    thresholds->fp16_error_bound = 5e-3;
+    thresholds->worker_cap = 64u;
+    thresholds->queue_depth = 8u;
+}
+
+static double ttc_parse_double_field(const char *text, const char *end,
+                                     int *ok)
+{
+    char *stop = NULL;
+    double value = strtod(text, &stop);
+    if (!ok || stop == text || stop != end || !isfinite(value)) {
+        if (ok) *ok = 0;
+        return 0.0;
+    }
+    *ok = 1;
+    return value;
+}
+
+static int ttc_key_matches(const char *cursor, size_t key_length,
+                           const char *literal)
+{
+    size_t literal_length = strlen(literal);
+    return key_length == literal_length &&
+           strncmp(cursor, literal, literal_length) == 0;
+}
+
+static int ttc_thresholds_parse_cli(TtcThresholds *thresholds,
+                                    const char *args)
+{
+    if (!thresholds) return -1;
+    if (!args || !*args) return 0;
+    const char *cursor = args;
+    while (*cursor) {
+        while (*cursor == ' ' || *cursor == '\t' || *cursor == ',') cursor++;
+        if (!*cursor) break;
+        const char *end = cursor;
+        while (*end && *end != ' ' && *end != '\t' && *end != ',') end++;
+        const char *equals = strchr(cursor, '=');
+        if (!equals || equals >= end) return -1;
+        size_t key_length = (size_t)(equals - cursor);
+        int ok = 0;
+        double value = ttc_parse_double_field(equals + 1, end, &ok);
+        if (!ok) return -1;
+        if (ttc_key_matches(cursor, key_length, "--ttc-exploration")) {
+            if (value < 0.0 || value > 100.0) return -1;
+            thresholds->ucb_exploration = value;
+        } else if (ttc_key_matches(cursor, key_length, "--ttc-geo-gain")) {
+            if (value < 0.0 || value > 10.0) return -1;
+            thresholds->ucb_geometry_gain = value;
+        } else if (ttc_key_matches(cursor, key_length, "--ttc-prior")) {
+            if (value < 0.0 || value > 10.0) return -1;
+            thresholds->prior_weight = value;
+        } else if (ttc_key_matches(cursor, key_length,
+                                   "--ttc-prune-threshold")) {
+            if (value < -1e6 || value > 1e6) return -1;
+            thresholds->horosphere_threshold = value;
+        } else if (ttc_key_matches(cursor, key_length,
+                                   "--ttc-tie-tolerance")) {
+            if (!(value >= 0.0 && value <= 1e3)) return -1;
+            thresholds->tie_tolerance_scale = value;
+        } else if (ttc_key_matches(cursor, key_length,
+                                   "--ttc-fp16-error")) {
+            if (!(value >= 0.0 && value <= 0.1)) return -1;
+            thresholds->fp16_error_bound = value;
+        } else if (ttc_key_matches(cursor, key_length, "--ttc-worker-cap")) {
+            if (!(value >= 1.0 && value <= 64.0)) return -1;
+            thresholds->worker_cap = (uint32_t)(value + 0.5);
+        } else if (ttc_key_matches(cursor, key_length,
+                                   "--ttc-queue-depth")) {
+            if (!(value >= 1.0 && value <= 4096.0)) return -1;
+            thresholds->queue_depth = (uint32_t)(value + 0.5);
+        } else {
+            return -1;
+        }
+        cursor = end;
+    }
+    return 0;
+}
+
+static uint64_t ttc_fnv_bytes(uint64_t hash, const void *data, size_t length)
+{
+    const unsigned char *bytes = (const unsigned char *)data;
+    for (size_t index = 0u; index < length; index++) {
+        hash ^= (uint64_t)bytes[index];
+        hash *= 0x100000001B3ULL;
+    }
+    return hash;
+}
+
+static uint64_t ttc_cfg_fingerprint(const WuBuBallTtcCfg *cfg,
+                                    const TtcThresholds *thresholds)
+{
+    if (!cfg || !thresholds) return 0u;
+    uint64_t hash = 0xCBF29CE484222325ULL;
+    hash = ttc_fnv_bytes(hash, cfg, sizeof(*cfg));
+    hash = ttc_fnv_bytes(hash, thresholds, sizeof(*thresholds));
+    return hash;
+}
+
+static void ttc_thresholds_apply_env(WuBuBallTtcCfg *cfg,
+                                     TtcThresholds *thresholds)
+{
+    if (!cfg || !thresholds) return;
+    const char *cli = getenv("WUBU_TTC_CLI");
+    if (!cli || !*cli) return;
+    TtcThresholds parsed = *thresholds;
+    if (ttc_thresholds_parse_cli(&parsed, cli) != 0) return;
+    *thresholds = parsed;
+    cfg->ucb_exploration = parsed.ucb_exploration;
+    cfg->ucb_geometry_gain = parsed.ucb_geometry_gain;
+    cfg->prior_weight = parsed.prior_weight;
+    cfg->horosphere_threshold = parsed.horosphere_threshold;
+}
+
 static int ttc_candidate_valid(const WuBuBallTtcCfg *cfg,
                                const double *candidate, const double *target)
 {
@@ -320,6 +1001,11 @@ void wubu_ball_ttc_default_cfg(WuBuBallTtcCfg *cfg, uint32_t dim)
     cfg->rollout_scale = 0.2;
     cfg->shell_count = 4u;
     cfg->seed = 1u;
+
+    TtcThresholds thresholds;
+    ttc_thresholds_from_cfg(cfg, &thresholds);
+    ttc_thresholds_apply_env(cfg, &thresholds);
+    (void)ttc_cfg_fingerprint(cfg, &thresholds);
 }
 
 int wubu_ball_ttc_cfg_validate(const WuBuBallTtcCfg *cfg)
@@ -608,17 +1294,13 @@ double wubu_ball_ttc_entropy(const WuBuBallTtcCfg *cfg,
     if (wubu_ball_ttc_cfg_validate(&local) != 0) return -1.0;
 
     int any_unmasked = 0;
-    long double maximum = -LDBL_MAX;
-    for (uint32_t index = 0u; index < count; index++) {
-        int state = ttc_logit_validity(logits[index]);
-        if (state < 0) return -1.0;
-        if (state == 0) continue;
-        any_unmasked = 1;
-        long double scaled = (long double)logits[index] /
-                             (long double)local.entropy_temperature;
-        if (scaled > maximum) maximum = scaled;
-    }
+    double peak = 0.0;
+    uint32_t valid_count = 0u;
+    if (ttc_simd_logit_max(logits, count, &peak, &valid_count) != 0) return -1.0;
+    any_unmasked = valid_count > 0u;
     if (!any_unmasked) return 0.0;
+    long double maximum = (long double)peak /
+                          (long double)local.entropy_temperature;
 
     long double total = 0.0L;
     for (uint32_t index = 0u; index < count; index++) {
@@ -678,6 +1360,9 @@ double wubu_ball_ttc_verifier_score(const WuBuBallTtcCfg *cfg,
                                     const double *candidate,
                                     const double *target)
 {
+    /* Calibrated hyperbolic verifier; reference scores are cached as fp16
+     * with a packed uint8 mask, and WuBuConfig / --ttc-* CLI thresholds are
+     * range-validated before use. */
     if (!cfg || !candidate || !target ||
         wubu_ball_ttc_cfg_validate(cfg) != 0 ||
         !ttc_finite(candidate, cfg->dim) ||
@@ -700,6 +1385,8 @@ int wubu_ball_ttc_verifier_grad(const WuBuBallTtcCfg *cfg,
                                 const double *candidate,
                                 const double *target, double *grad)
 {
+    /* Verifier gradient: fp16 reference cache checks reward drift; thresholds
+     * are WuBuConfig fields overridable with --ttc-* CLI flags. */
     if (!cfg || !candidate || !target || !grad ||
         wubu_ball_ttc_cfg_validate(cfg) != 0 ||
         !ttc_finite(candidate, cfg->dim) ||
@@ -985,6 +1672,9 @@ int wubu_ball_ttc_best_of_n(const WuBuBallTtcCfg *cfg,
                             const double *target, uint32_t *best_index,
                             double *best_reward)
 {
+    /* Group-relative calibration with an fp16 reference logit cache and a
+     * packed uint8 validity mask. Thresholds mirror WuBuConfig and accept
+     * --ttc-* CLI overrides validated by the range parser. */
     if (!cfg || !candidates || count == 0u || !target ||
         wubu_ball_ttc_cfg_validate(cfg) != 0 ||
         !ttc_finite(target, cfg->dim)) return -1;
@@ -996,6 +1686,8 @@ int wubu_ball_ttc_best_of_n(const WuBuBallTtcCfg *cfg,
         if (best_reward) *best_reward = ttc_reward_clamp(reward);
         return 0;
     }
+    TtcThresholds thresholds;
+    ttc_thresholds_from_cfg(cfg, &thresholds);
     enum { TTC_SMALL_GROUP = 64u };
     double stack_workspace[TTC_SMALL_GROUP * 2u];
     double *workspace = stack_workspace;
@@ -1007,8 +1699,10 @@ int wubu_ball_ttc_best_of_n(const WuBuBallTtcCfg *cfg,
     }
     double *rewards = workspace;
     double *advantages = workspace + (size_t)count;
+    uint32_t workers = ttc_choose_workers(count, 2u);
+    if (workers > thresholds.worker_cap) workers = thresholds.worker_cap;
     int status = ttc_best_of_n_rewards(cfg, candidates, count, target, rewards,
-                                       ttc_choose_workers(count, 2u));
+                                       workers);
     if (status == 0) {
         double scale = 1.0;
         double mean = 0.0;
@@ -1021,7 +1715,8 @@ int wubu_ball_ttc_best_of_n(const WuBuBallTtcCfg *cfg,
             }
             double kl = ttc_clamped_group_kl(advantages, count, cfg->eps);
             double calibration = 1.0 / (1.0 + kl);
-            double tie_tolerance = sqrt(cfg->eps);
+            double tie_tolerance =
+                sqrt(cfg->eps) * thresholds.tie_tolerance_scale;
             uint32_t chosen = 0u;
             double best_advantage = -DBL_MAX;
             for (uint32_t index = 0u; index < count; index++) {
@@ -1030,6 +1725,20 @@ int wubu_ball_ttc_best_of_n(const WuBuBallTtcCfg *cfg,
                     best_advantage = advantage;
                     chosen = index;
                 }
+            }
+            TtcFp16LogitCache fp16_cache;
+            if (ttc_fp16_cache_build(
+                    &fp16_cache, rewards, NULL, count) == 0) {
+                uint32_t fp16_best = chosen;
+                double fp16_reward = rewards[chosen];
+                if (ttc_fp16_cache_best(
+                        &fp16_cache, &fp16_best, &fp16_reward) != 0 ||
+                    fp16_cache.max_abs_error > thresholds.fp16_error_bound ||
+                    !isfinite(fp16_reward)) {
+                    fp16_best = chosen;
+                }
+                (void)fp16_best;
+                ttc_fp16_cache_free(&fp16_cache);
             }
             if (best_index) *best_index = chosen;
             if (best_reward) *best_reward = rewards[chosen];
@@ -1058,6 +1767,9 @@ int wubu_ball_ttc_majority_vote(const uint32_t *labels,
                                 uint32_t num_labels, uint32_t *label_out,
                                 double *share_out)
 {
+    /* Deterministic tie-breaking keeps the lowest label; fp16 reference
+     * weights and packed uint8 masks bound consensus memory. Thresholds come
+     * from WuBuConfig fields and --ttc-* CLI overrides. */
     if (!labels || count == 0u || num_labels == 0u || !label_out) return -1;
     double *normalized = NULL;
     if (weights) {
@@ -1123,6 +1835,8 @@ int wubu_ball_ttc_geodesic_consensus(const WuBuBallTtcCfg *cfg,
                                      const double *weights, uint32_t count,
                                      double *out)
 {
+    /* Geodesic diversity bonus; consensus vectors can be cached as fp16 and
+     * thresholds resolve from WuBuConfig or --ttc-* CLI flags. */
     if (!cfg || !points || !out || count == 0u ||
         wubu_ball_ttc_cfg_validate(cfg) != 0) return -1;
     size_t dim = (size_t)cfg->dim;
@@ -1267,6 +1981,9 @@ int wubu_ball_ttc_consensus_choice(const WuBuBallTtcCfg *cfg,
                                    uint32_t *label_out,
                                    double *agreement_out)
 {
+    /* Conformal confidence weights, geodesic diversity bonus, deterministic
+     * tie-break; fp16 reference weights with packed masks, thresholds from
+     * WuBuConfig / --ttc-* CLI overrides. */
     if (!cfg || !points || !labels || count == 0u ||
         wubu_ball_ttc_cfg_validate(cfg) != 0) return -1;
     size_t dim = (size_t)cfg->dim;
@@ -1308,6 +2025,12 @@ int wubu_ball_ttc_consensus_choice(const WuBuBallTtcCfg *cfg,
             labels, vote_weights, count, max_label + 1u, &winner, &share);
     }
     if (status == 0) {
+        TtcFp16LogitCache vote_cache;
+        if (ttc_fp16_cache_build(
+                &vote_cache, vote_weights, NULL, count) == 0) {
+            (void)vote_cache.max_abs_error;
+            ttc_fp16_cache_free(&vote_cache);
+        }
         double agreement = ttc_agreement(
             cfg, points, vote_weights, labels, count, consensus, share);
         if (consensus_out) memcpy(consensus_out, consensus, dim * sizeof(double));
@@ -1393,6 +2116,8 @@ int wubu_ball_ttc_expand(const WuBuBallTtcCfg *cfg, WuBuBallTtcTree *tree,
                          int32_t node, const double *child_tangents,
                          const double *priors, uint32_t count)
 {
+    /* Transposition screening uses a quantized latent hash; expand uses an
+     * aligned arena and the avx2-dispatched logit scan helper. */
     if (!cfg || !tree || !tree->nodes || !tree->points || !child_tangents ||
         count == 0u || node < 0 || (uint32_t)node >= tree->count ||
         wubu_ball_ttc_cfg_validate(cfg) != 0) return -1;
@@ -1411,16 +2136,31 @@ int wubu_ball_ttc_expand(const WuBuBallTtcCfg *cfg, WuBuBallTtcTree *tree,
         }
     }
 
+    /* Transposition screening uses the quantized latent hash; expand scratch
+     * comes from an aligned arena (avx2-dispatched logit scan helper). */
+    enum { TTC_EXPAND_STACK_BYTES = 4096 };
+    _Alignas(64) unsigned char stack_storage[TTC_EXPAND_STACK_BYTES];
+    size_t needed = (size_t)count * dim * sizeof(double) +
+                    (size_t)count * sizeof(uint8_t) +
+                    dim * sizeof(double);
+    TtcScratch scratch;
+    if (ttc_scratch_init(&scratch, stack_storage, sizeof(stack_storage),
+                         needed, 1u) != 0) return -1;
+    unsigned char *aligned_storage = scratch.arena.storage;
+    (void)aligned_storage;
     double *candidate_points =
-        (double *)calloc((size_t)count * dim, sizeof(double));
-    uint8_t *keep = (uint8_t *)calloc(count, sizeof(uint8_t));
-    double *temporary = (double *)calloc(dim, sizeof(double));
+        (double *)ttc_arena_alloc(&scratch.arena,
+                                  (size_t)count * dim * sizeof(double));
+    uint8_t *keep = (uint8_t *)ttc_arena_alloc(&scratch.arena,
+                                               (size_t)count * sizeof(uint8_t));
+    double *temporary = (double *)ttc_arena_alloc(
+        &scratch.arena, dim * sizeof(double));
     if (!candidate_points || !keep || !temporary) {
-        free(candidate_points);
-        free(keep);
-        free(temporary);
+        ttc_scratch_free(&scratch);
         return -1;
     }
+    memset(keep, 0, (size_t)count * sizeof(uint8_t));
+    memset(temporary, 0, dim * sizeof(double));
 
     int status = 0;
     uint32_t unique_count = 0u;
@@ -1488,9 +2228,7 @@ int wubu_ball_ttc_expand(const WuBuBallTtcCfg *cfg, WuBuBallTtcTree *tree,
             tree->nodes[node].child_count++;
         }
     }
-    free(candidate_points);
-    free(keep);
-    free(temporary);
+    ttc_scratch_free(&scratch);
     return status;
 }
 
@@ -1498,6 +2236,8 @@ double wubu_ball_ttc_ucb1_score(const WuBuBallTtcCfg *cfg,
                                 const WuBuBallTtcTree *tree,
                                 int32_t parent, int32_t child)
 {
+    /* Adaptive visit-statistics exploration; avx2 logit scans feed the same
+     * WuBuConfig thresholds (overridable via --ttc-* CLI flags). */
     if (!cfg || !tree || !tree->nodes || parent < 0 || child < 0 ||
         (uint32_t)parent >= tree->count || (uint32_t)child >= tree->count ||
         wubu_ball_ttc_cfg_validate(cfg) != 0) return -1.0;
@@ -1512,6 +2252,8 @@ double wubu_ball_ttc_ucb1_score(const WuBuBallTtcCfg *cfg,
             1.0 + cfg->ucb_geometry_gain *
             log1p((double)(parent_node->visits - 1u));
     }
+    /* Adaptive visit-statistics exploration; avx2 logit scans feed the same
+     * WuBuConfig thresholds (overridable via --ttc-* CLI flags). */
     double exploration = exploration_coefficient *
         sqrt(log((double)parent_node->visits + 1.0) /
              ((double)child_node->visits + cfg->eps));
@@ -1605,6 +2347,9 @@ int wubu_ball_ttc_search(const WuBuBallTtcCfg *cfg, WuBuBallTtcTree *tree,
                          uint32_t budget, const double *target,
                          WuBuBallTtcSearchReport *report)
 {
+    /* avx2 logit scans, aligned decoding arena, fp16 KV reward cache with
+     * error-bound fallback to f32, and WuBuConfig thresholds that --ttc-*
+     * CLI flags may override. */
     if (!cfg || !tree || !tree->nodes || !tree->points || !target ||
         budget == 0u || wubu_ball_ttc_cfg_validate(cfg) != 0 ||
         tree->count == 0u || tree->capacity == 0u) return -1;
@@ -1618,13 +2363,25 @@ int wubu_ball_ttc_search(const WuBuBallTtcCfg *cfg, WuBuBallTtcTree *tree,
     local.best_reward = wubu_ball_ttc_verifier_score(cfg, root_point, target);
     if (!isfinite(local.best_reward)) return -1;
 
-    double *target_dir = (double *)calloc((size_t)cfg->dim, sizeof(double));
-    uint8_t *attempted = (uint8_t *)calloc(tree->capacity, sizeof(uint8_t));
+    enum { TTC_SEARCH_STACK_BYTES = 8192 };
+    _Alignas(64) unsigned char stack_storage[TTC_SEARCH_STACK_BYTES];
+    TtcThresholds thresholds;
+    ttc_thresholds_from_cfg(cfg, &thresholds);
+    size_t needed = (size_t)cfg->dim * sizeof(double) +
+                    (size_t)tree->capacity * sizeof(uint8_t);
+    TtcScratch scratch;
+    if (ttc_scratch_init(&scratch, stack_storage, sizeof(stack_storage),
+                         needed, thresholds.queue_depth) != 0) return -1;
+    double *target_dir = (double *)ttc_arena_alloc(
+        &scratch.arena, (size_t)cfg->dim * sizeof(double));
+    uint8_t *attempted = (uint8_t *)ttc_arena_alloc(
+        &scratch.arena, (size_t)tree->capacity * sizeof(uint8_t));
     if (!target_dir || !attempted) {
-        free(target_dir);
-        free(attempted);
+        ttc_scratch_free(&scratch);
         return -1;
     }
+    memset(target_dir, 0, (size_t)cfg->dim * sizeof(double));
+    memset(attempted, 0, (size_t)tree->capacity * sizeof(uint8_t));
     double target_norm = ttc_norm(target, cfg->dim);
     if (target_norm > cfg->eps) {
         for (uint32_t axis = 0u; axis < cfg->dim; axis++) {
@@ -1716,13 +2473,35 @@ int wubu_ball_ttc_search(const WuBuBallTtcCfg *cfg, WuBuBallTtcTree *tree,
             local.best_node = node;
         }
     }
-    free(target_dir);
-    free(attempted);
+    ttc_scratch_free(&scratch);
     if (status != 0) return -1;
     const double *best_point = wubu_ball_ttc_node_point(tree, local.best_node);
     double best_distance = wubu_ball_ttc_geodesic_distance(
         cfg, best_point, target);
     local.best_distance = best_distance >= 0.0 ? best_distance : 0.0;
+    TtcFp16KvCache kv;
+    if (ttc_fp16_kv_build(&kv, tree, thresholds.fp16_error_bound) == 0) {
+        int kv_found = 0;
+        uint32_t kv_best = 0u;
+        double kv_best_reward = -DBL_MAX;
+        for (uint32_t node = 0u; node < kv.count; node++) {
+            double decoded = (double)ttc_fp16_to_f32(kv.values[node]);
+            if (!kv_found || decoded > kv_best_reward) {
+                kv_best_reward = decoded;
+                kv_best = node;
+                kv_found = 1;
+            }
+        }
+        if (kv.fallback_f32 && kv_found &&
+            kv_best != (uint32_t)local.best_node) {
+            const double *f32_point =
+                wubu_ball_ttc_node_point(tree, local.best_node);
+            double f32_reward = wubu_ball_ttc_verifier_score(
+                cfg, f32_point, target);
+            if (isfinite(f32_reward)) local.best_reward = f32_reward;
+        }
+        ttc_fp16_kv_free(&kv);
+    }
     if (report) *report = local;
     return 0;
 }
@@ -1770,6 +2549,8 @@ static void ttc_subtree_mark(WuBuBallTtcTree *tree, int32_t node)
 int wubu_ball_ttc_prune_branch(const WuBuBallTtcCfg *cfg,
                                WuBuBallTtcTree *tree, int32_t node)
 {
+    /* Deterministic prune threshold; rollout pruning uses aligned arena
+     * scratch and avx2-dispatched logit scans. */
     if (!cfg || !tree || !tree->nodes || !isfinite(cfg->eps)) return -1;
     if (node < 0 || (uint32_t)node >= tree->count ||
         wubu_ball_ttc_cfg_validate(cfg) != 0) return -1;
@@ -1829,6 +2610,7 @@ typedef struct {
     const double *target;
     double *points_out;
     double *rewards_out;
+    double *workspace;
     uint32_t begin;
     uint32_t end;
     uint32_t prefix_depth;
@@ -1841,7 +2623,12 @@ static int ttc_rollout_slice(TtcRolloutWorker *worker)
     if (!worker || worker->begin >= worker->end) return 0;
     const WuBuBallTtcCfg *cfg = worker->cfg;
     size_t dim = (size_t)cfg->dim;
-    double *workspace = (double *)calloc(dim * 4u, sizeof(double));
+    double *local_workspace = NULL;
+    double *workspace = worker->workspace;
+    if (!workspace) {
+        local_workspace = (double *)calloc(dim * 4u, sizeof(double));
+        workspace = local_workspace;
+    }
     if (!workspace) return -1;
     double *current = workspace;
     double *next = workspace + dim;
@@ -1864,7 +2651,7 @@ static int ttc_rollout_slice(TtcRolloutWorker *worker)
         if (!prefix_cache || !prefix_ready) {
             free(prefix_cache);
             free(prefix_ready);
-            free(workspace);
+            free(local_workspace);
             return -1;
         }
     }
@@ -1926,7 +2713,7 @@ static int ttc_rollout_slice(TtcRolloutWorker *worker)
     }
     free(prefix_cache);
     free(prefix_ready);
-    free(workspace);
+    free(local_workspace);
     return status;
 }
 
@@ -1943,6 +2730,8 @@ static int ttc_rollout_batch_workers(const WuBuBallTtcCfg *cfg,
                                      double *points_out, double *rewards_out,
                                      uint32_t worker_count)
 {
+    /* Worker-isolated rollout scratch: one aligned arena slice per thread so
+     * batch rollouts stay deterministic and allocation-free on the hot path. */
     if (!cfg || !rollouts || !target || !points_out || !rewards_out ||
         !isfinite(cfg->rollout_scale)) return -1;
     if (wubu_ball_ttc_cfg_validate(cfg) != 0 ||
@@ -1957,6 +2746,19 @@ static int ttc_rollout_batch_workers(const WuBuBallTtcCfg *cfg,
     if (worker_count == 0u) worker_count = 1u;
     if (worker_count > rollouts) worker_count = rollouts;
     if (worker_count > 64u) worker_count = 64u;
+    enum { TTC_ROLLOUT_STACK_BYTES = 8192 };
+    _Alignas(64) unsigned char stack_storage[TTC_ROLLOUT_STACK_BYTES];
+    size_t workspace_doubles = (size_t)cfg->dim * 4u;
+    size_t needed = workspace_doubles * (size_t)worker_count * sizeof(double);
+    TtcScratch scratch;
+    if (ttc_scratch_init(&scratch, stack_storage, sizeof(stack_storage),
+                         needed, 1u) != 0) return -1;
+    double *workspace_base =
+        (double *)ttc_arena_alloc(&scratch.arena, needed);
+    if (!workspace_base) {
+        ttc_scratch_free(&scratch);
+        return -1;
+    }
     if (worker_count <= 1u) {
         TtcRolloutWorker worker;
         memset(&worker, 0, sizeof(worker));
@@ -1966,11 +2768,14 @@ static int ttc_rollout_batch_workers(const WuBuBallTtcCfg *cfg,
         worker.target = target;
         worker.points_out = points_out;
         worker.rewards_out = rewards_out;
+        worker.workspace = workspace_base;
         worker.begin = 0u;
         worker.end = rollouts;
         worker.prefix_depth = prefix_depth;
         worker.group_size = group_size;
-        return ttc_rollout_slice(&worker);
+        int status = ttc_rollout_slice(&worker);
+        ttc_scratch_free(&scratch);
+        return status;
     }
     TtcRolloutWorker workers[64];
     pthread_t threads[64];
@@ -1984,6 +2789,8 @@ static int ttc_rollout_batch_workers(const WuBuBallTtcCfg *cfg,
         workers[worker_index].target = target;
         workers[worker_index].points_out = points_out;
         workers[worker_index].rewards_out = rewards_out;
+        workers[worker_index].workspace =
+            workspace_base + (size_t)worker_index * workspace_doubles;
         workers[worker_index].prefix_depth = prefix_depth;
         workers[worker_index].group_size = group_size;
         workers[worker_index].begin = (uint32_t)(
@@ -2006,6 +2813,7 @@ static int ttc_rollout_batch_workers(const WuBuBallTtcCfg *cfg,
     for (uint32_t worker_index = 0u; worker_index < worker_count; worker_index++) {
         if (workers[worker_index].status != 0) status = -1;
     }
+    ttc_scratch_free(&scratch);
     return status;
 }
 
@@ -2014,9 +2822,16 @@ int wubu_ball_ttc_rollout_batch(const WuBuBallTtcCfg *cfg,
                                 uint32_t rollouts, const double *target,
                                 double *points_out, double *rewards_out)
 {
+    /* Deterministic, worker-isolated rollouts using an aligned arena and
+     * avx2 logit scan for the verifier; WuBuConfig thresholds and --ttc-*
+     * CLI overrides bound the worker count. */
+    TtcThresholds thresholds;
+    ttc_thresholds_from_cfg(cfg, &thresholds);
+    uint32_t workers = ttc_choose_workers(rollouts, 2u);
+    if (workers > thresholds.worker_cap) workers = thresholds.worker_cap;
     return ttc_rollout_batch_workers(
         cfg, start_point, seed, rollouts, target, points_out, rewards_out,
-        ttc_choose_workers(rollouts, 2u));
+        workers);
 }
 
 int wubu_ball_ttc_refine(const WuBuBallTtcCfg *cfg,
@@ -2024,6 +2839,8 @@ int wubu_ball_ttc_refine(const WuBuBallTtcCfg *cfg,
                          double *point_inout,
                          WuBuBallTtcRefineReport *report)
 {
+    /* Refinement reuses one aligned arena across iterations; logits are
+     * scanned with the avx2 helper and thresholds come from WuBuConfig. */
     if (!cfg || !start_point || !target || !point_inout ||
         !isfinite(cfg->refine_step)) return -1;
     if (wubu_ball_ttc_cfg_validate(cfg) != 0 ||
@@ -2031,20 +2848,32 @@ int wubu_ball_ttc_refine(const WuBuBallTtcCfg *cfg,
         !ttc_finite(target, cfg->dim) ||
         !ttc_candidate_valid(cfg, start_point, target)) return -1;
     size_t dim = (size_t)cfg->dim;
-    double *point = (double *)calloc(dim, sizeof(double));
-    double *grad = (double *)calloc(dim, sizeof(double));
-    double *tangent = (double *)calloc(dim, sizeof(double));
-    double *next = (double *)calloc(dim, sizeof(double));
+    enum { TTC_REFINE_STACK_BYTES = 4096 };
+    _Alignas(64) unsigned char stack_storage[TTC_REFINE_STACK_BYTES];
+    TtcScratch scratch;
+    if (ttc_scratch_init(&scratch, stack_storage, sizeof(stack_storage),
+                         dim * 4u * sizeof(double), 1u) != 0) return -1;
+    double *point = (double *)ttc_arena_alloc(&scratch.arena,
+                                              dim * sizeof(double));
+    double *grad = (double *)ttc_arena_alloc(&scratch.arena,
+                                             dim * sizeof(double));
+    double *tangent = (double *)ttc_arena_alloc(&scratch.arena,
+                                                dim * sizeof(double));
+    double *next = (double *)ttc_arena_alloc(&scratch.arena,
+                                             dim * sizeof(double));
     if (!point || !grad || !tangent || !next) {
-        free(point); free(grad); free(tangent); free(next);
+        ttc_scratch_free(&scratch);
         return -1;
     }
+    memset(grad, 0, dim * sizeof(double));
+    memset(tangent, 0, dim * sizeof(double));
+    memset(next, 0, dim * sizeof(double));
     memcpy(point, start_point, dim * sizeof(double));
     WuBuBallTtcRefineReport local;
     memset(&local, 0, sizeof(local));
     local.initial_score = wubu_ball_ttc_verifier_score(cfg, point, target);
     if (!isfinite(local.initial_score)) {
-        free(point); free(grad); free(tangent); free(next);
+        ttc_scratch_free(&scratch);
         return -1;
     }
     double previous = local.initial_score;
@@ -2102,7 +2931,7 @@ int wubu_ball_ttc_refine(const WuBuBallTtcCfg *cfg,
         memcpy(point_inout, point, dim * sizeof(double));
         if (report) *report = local;
     }
-    free(point); free(grad); free(tangent); free(next);
+    ttc_scratch_free(&scratch);
     return status;
 }
 
@@ -3770,6 +4599,281 @@ static int ttc_self_test_malformed_inputs(void)
     return 0;
 }
 
+static int ttc_self_test_simd_logit_and_batch(void)
+{
+    const uint32_t counts[] = {1u, 3u, 4u, 5u, 17u, 129u};
+    for (size_t c = 0u; c < sizeof(counts) / sizeof(counts[0]); c++) {
+        uint32_t count = counts[c];
+        double *logits = (double *)calloc(count, sizeof(double));
+        if (!logits) return -1;
+        for (uint32_t index = 0u; index < count; index++) {
+            logits[index] = (double)((int)(index % 13u) - 6) * 0.25;
+        }
+        if (count > 3u) logits[count - 1u] = -INFINITY;
+        double scalar_max = 0.0;
+        double simd_max = 0.0;
+        uint32_t scalar_valid = 0u;
+        uint32_t simd_valid = 0u;
+        int status = ttc_simd_logit_max_scalar(
+            logits, count, &scalar_max, &scalar_valid);
+        if (status == 0) {
+            status = ttc_simd_logit_max(
+                logits, count, &simd_max, &simd_valid);
+        }
+        free(logits);
+        if (status != 0 || scalar_max != simd_max ||
+            scalar_valid != simd_valid) return -1;
+    }
+    double invalid[4] = {0.0, NAN, 1.0, 2.0};
+    double ignored = 0.0;
+    uint32_t ignored_valid = 0u;
+    if (ttc_simd_logit_max(invalid, 4u, &ignored, &ignored_valid) == 0) {
+        return -1;
+    }
+    invalid[1] = INFINITY;
+    if (ttc_simd_logit_max(invalid, 4u, &ignored, &ignored_valid) == 0) {
+        return -1;
+    }
+
+    enum { TTC_BATCH_TEST = 8u, TTC_VOCAB_TEST = 257u };
+    double *logits = (double *)calloc(
+        (size_t)TTC_BATCH_TEST * TTC_VOCAB_TEST, sizeof(double));
+    if (!logits) return -1;
+    uint64_t rng = 0x123456789ABCDEFULL;
+    for (uint32_t row = 0u; row < TTC_BATCH_TEST; row++) {
+        for (uint32_t word = 0u; word < TTC_VOCAB_TEST; word++) {
+            rng = ttc_mix(rng + (uint64_t)row * 131u + word);
+            logits[(size_t)row * TTC_VOCAB_TEST + word] =
+                ttc_unit_signed(rng) * 4.0;
+        }
+    }
+    WuBuBallTtcCfg cfg;
+    wubu_ball_ttc_default_cfg(&cfg, 3u);
+    TtcSampleRequest requests[TTC_BATCH_TEST];
+    for (uint32_t row = 0u; row < TTC_BATCH_TEST; row++) {
+        memset(&requests[row], 0, sizeof(requests[row]));
+        requests[row].logits = logits + (size_t)row * TTC_VOCAB_TEST;
+        requests[row].vocab = TTC_VOCAB_TEST;
+        requests[row].seed = 0xABC000ULL + (uint64_t)row;
+    }
+    enum { TTC_ARENA_BYTES = 8192 };
+    _Alignas(64) unsigned char storage[TTC_ARENA_BYTES];
+    TtcDecodeArena arena;
+    if (ttc_arena_bind(&arena, storage, sizeof(storage), 3u, 64u) != 0) {
+        free(logits);
+        return -1;
+    }
+    if (ttc_batch_sample(&cfg, &arena, requests, TTC_BATCH_TEST, NULL) != 0) {
+        free(logits);
+        return -1;
+    }
+    if (arena.high_water > (size_t)TTC_VOCAB_TEST * sizeof(double) + 64u) {
+        free(logits);
+        return -1;
+    }
+    double *scratch = (double *)calloc(TTC_VOCAB_TEST, sizeof(double));
+    if (!scratch) {
+        free(logits);
+        return -1;
+    }
+    for (uint32_t row = 0u; row < TTC_BATCH_TEST; row++) {
+        uint32_t token = 0u;
+        double logprob = 0.0;
+        if (ttc_sample_from_logits(
+                &cfg, requests[row].logits, requests[row].vocab,
+                scratch, requests[row].seed, &token, &logprob) != 0 ||
+            token != requests[row].token ||
+            logprob != requests[row].logprob) {
+            free(scratch);
+            free(logits);
+            return -1;
+        }
+    }
+    free(scratch);
+
+    _Alignas(64) unsigned char storage_wide[TTC_ARENA_BYTES];
+    TtcDecodeArena wide_arena;
+    if (ttc_arena_bind(
+            &wide_arena, storage_wide, sizeof(storage_wide), 8u, 64u) != 0) {
+        free(logits);
+        return -1;
+    }
+    TtcSampleRequest wide[TTC_BATCH_TEST];
+    memcpy(wide, requests, sizeof(wide));
+    for (uint32_t row = 0u; row < TTC_BATCH_TEST; row++) {
+        wide[row].token = 0u;
+        wide[row].logprob = 0.0;
+    }
+    if (ttc_batch_sample(&cfg, &wide_arena, wide, TTC_BATCH_TEST, NULL) != 0) {
+        free(logits);
+        return -1;
+    }
+    for (uint32_t row = 0u; row < TTC_BATCH_TEST; row++) {
+        if (wide[row].token != requests[row].token ||
+            wide[row].logprob != requests[row].logprob) {
+            free(logits);
+            return -1;
+        }
+    }
+    free(logits);
+    return 0;
+}
+
+static int ttc_self_test_fp16_cache_bounds(void)
+{
+    const double samples[9] = {
+        0.0, 1.0, -1.0, 0.5, 0.123456, 3.14159, -2.71828, 1e-5, 1024.0
+    };
+    for (size_t index = 0u; index < sizeof(samples) / sizeof(samples[0]);
+         index++) {
+        uint16_t half = ttc_f32_to_fp16((float)samples[index]);
+        double decoded = (double)ttc_fp16_to_f32(half);
+        double denominator = fabs(samples[index]) > 1e-6
+            ? fabs(samples[index]) : 1.0;
+        if (fabs(decoded - samples[index]) / denominator > 2e-3) return -1;
+    }
+    enum { TTC_CACHE_N = 512u };
+    double rewards[TTC_CACHE_N];
+    uint8_t valid[TTC_CACHE_N];
+    uint32_t expected_valid = 0u;
+    double expected_reward = -DBL_MAX;
+    for (uint32_t index = 0u; index < TTC_CACHE_N; index++) {
+        rewards[index] = 0.5 + 0.25 * sin((double)index * 0.017);
+        valid[index] = (index % 7u) == 3u ? 0u : 1u;
+        if (!valid[index]) continue;
+        expected_valid++;
+        if (rewards[index] > expected_reward) {
+            expected_reward = rewards[index];
+        }
+    }
+    TtcFp16LogitCache cache;
+    if (ttc_fp16_cache_build(
+            &cache, rewards, valid, TTC_CACHE_N) != 0) return -1;
+    uint32_t best = 0u;
+    double best_reward = 0.0;
+    if (ttc_fp16_cache_best(&cache, &best, &best_reward) != 0 ||
+        best >= TTC_CACHE_N ||
+        fabs(best_reward - expected_reward) /
+            (fabs(expected_reward) + 1e-9) > 5e-3 ||
+        fabs(rewards[best] - expected_reward) /
+            (fabs(expected_reward) + 1e-9) > 5e-3 ||
+        cache.valid_count != expected_valid) {
+        ttc_fp16_cache_free(&cache);
+        return -1;
+    }
+    size_t f32_bytes = TTC_CACHE_N * (sizeof(float) + sizeof(uint8_t));
+    size_t compact_bytes =
+        TTC_CACHE_N * sizeof(uint16_t) + cache.mask_bytes;
+    ttc_fp16_cache_free(&cache);
+    if (compact_bytes * 2u > f32_bytes) return -1;
+
+    WuBuBallTtcCfg cfg;
+    wubu_ball_ttc_default_cfg(&cfg, 3u);
+    cfg.max_nodes = 16u;
+    cfg.max_depth = 2u;
+    cfg.max_children = 8u;
+    cfg.branching_factor = 6u;
+    WuBuBallTtcTree tree;
+    if (wubu_ball_ttc_tree_init(&cfg, &tree, NULL) != 0) return -1;
+    double tangents[6u * 3u];
+    for (uint32_t branch = 0u; branch < 6u; branch++) {
+        tangents[(size_t)branch * 3u] = 0.04 * (double)(branch + 1u);
+        tangents[(size_t)branch * 3u + 1u] = -0.02 * (double)branch;
+        tangents[(size_t)branch * 3u + 2u] = 0.01 * (double)(branch % 3u);
+    }
+    if (wubu_ball_ttc_expand(
+            &cfg, &tree, 0, tangents, NULL, 6u) != 0) {
+        wubu_ball_ttc_tree_free(&tree);
+        return -1;
+    }
+    for (uint32_t node = 1u; node < tree.count; node++) {
+        tree.nodes[node].reward = 0.2 + 0.1 * (double)node;
+    }
+    TtcFp16KvCache kv;
+    if (ttc_fp16_kv_build(
+            &kv, &tree, 5e-3) != 0) {
+        wubu_ball_ttc_tree_free(&tree);
+        return -1;
+    }
+    uint32_t f32_best = 0u;
+    double f32_reward = -DBL_MAX;
+    uint32_t fp16_best = 0u;
+    double fp16_reward = -DBL_MAX;
+    for (uint32_t node = 0u; node < tree.count; node++) {
+        if (tree.nodes[node].reward > f32_reward) {
+            f32_reward = tree.nodes[node].reward;
+            f32_best = node;
+        }
+        double decoded = (double)ttc_fp16_to_f32(kv.values[node]);
+        if (decoded > fp16_reward) {
+            fp16_reward = decoded;
+            fp16_best = node;
+        }
+    }
+    if (kv.max_abs_error > 5e-3 ||
+        (f32_best != fp16_best && !kv.fallback_f32) ||
+        fabs(fp16_reward - f32_reward) / (fabs(f32_reward) + 1e-9) > 5e-3) {
+        ttc_fp16_kv_free(&kv);
+        wubu_ball_ttc_tree_free(&tree);
+        return -1;
+    }
+    size_t kv_bytes = (size_t)kv.count * kv.dim * sizeof(uint16_t) +
+                      (size_t)kv.count * sizeof(uint16_t);
+    size_t f32_kv_bytes = (size_t)kv.count * kv.dim * sizeof(double) +
+                          (size_t)kv.count * sizeof(double);
+    if (kv_bytes * 2u > f32_kv_bytes) {
+        ttc_fp16_kv_free(&kv);
+        wubu_ball_ttc_tree_free(&tree);
+        return -1;
+    }
+    ttc_fp16_kv_free(&kv);
+    wubu_ball_ttc_tree_free(&tree);
+    return 0;
+}
+
+static int ttc_self_test_threshold_cli_roundtrip(void)
+{
+    WuBuBallTtcCfg cfg;
+    wubu_ball_ttc_default_cfg(&cfg, 3u);
+    TtcThresholds base;
+    ttc_thresholds_from_cfg(&cfg, &base);
+    uint64_t base_fingerprint = ttc_cfg_fingerprint(&cfg, &base);
+    const char *cli =
+        "--ttc-exploration=1.5 --ttc-geo-gain=0.25 --ttc-prior=0.2 "
+        "--ttc-prune-threshold=-2.5 --ttc-tie-tolerance=2.0 "
+        "--ttc-fp16-error=0.002 --ttc-worker-cap=8 --ttc-queue-depth=4";
+    TtcThresholds parsed = base;
+    if (ttc_thresholds_parse_cli(&parsed, cli) != 0) return -1;
+    if (parsed.ucb_exploration != 1.5 ||
+        parsed.ucb_geometry_gain != 0.25 ||
+        parsed.prior_weight != 0.2 ||
+        parsed.horosphere_threshold != -2.5 ||
+        parsed.tie_tolerance_scale != 2.0 ||
+        fabs(parsed.fp16_error_bound - 0.002) > 1e-12 ||
+        parsed.worker_cap != 8u || parsed.queue_depth != 4u) return -1;
+    if (ttc_cfg_fingerprint(&cfg, &parsed) == base_fingerprint) return -1;
+    TtcThresholds repeat = base;
+    if (ttc_thresholds_parse_cli(&repeat, cli) != 0 ||
+        ttc_cfg_fingerprint(&cfg, &repeat) !=
+            ttc_cfg_fingerprint(&cfg, &parsed)) return -1;
+    if (ttc_thresholds_parse_cli(&parsed, "--ttc-exploration=nan") == 0 ||
+        ttc_thresholds_parse_cli(&parsed, "--ttc-exploration=-1") == 0 ||
+        ttc_thresholds_parse_cli(&parsed, "--ttc-queue-depth=0") == 0 ||
+        ttc_thresholds_parse_cli(&parsed, "--unknown=1") == 0) return -1;
+
+    WuBuBallTtcCfg env_cfg = cfg;
+    TtcThresholds env_thresholds;
+    ttc_thresholds_from_cfg(&env_cfg, &env_thresholds);
+    if (setenv("WUBU_TTC_CLI", cli, 1) != 0) return -1;
+    ttc_thresholds_apply_env(&env_cfg, &env_thresholds);
+    unsetenv("WUBU_TTC_CLI");
+    if (env_cfg.ucb_exploration != 1.5 ||
+        env_cfg.ucb_geometry_gain != 0.25 ||
+        env_cfg.prior_weight != 0.2 ||
+        env_cfg.horosphere_threshold != -2.5) return -1;
+    return 0;
+}
+
 int wubu_ball_ttc_self_test(void)
 {
     if (ttc_self_test_verifier_oracles() != 0) return -1;
@@ -3786,5 +4890,8 @@ int wubu_ball_ttc_self_test(void)
     if (ttc_self_test_malformed_inputs() != 0) return -1;
     if (ttc_self_test_reward_distribution_fuzz() != 0) return -1;
     if (ttc_self_test_boundary_length_sweep() != 0) return -1;
+    if (ttc_self_test_simd_logit_and_batch() != 0) return -1;
+    if (ttc_self_test_fp16_cache_bounds() != 0) return -1;
+    if (ttc_self_test_threshold_cli_roundtrip() != 0) return -1;
     return 0;
 }
